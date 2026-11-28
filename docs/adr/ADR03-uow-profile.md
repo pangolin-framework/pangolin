@@ -8,4 +8,4 @@
 
 fixture 先覆蓋選項矩陣、子視圖失效、rollback-only、父子不同 transaction ID、同 Executor busy、取消、Commit Unknown 與 callback 錯誤隔離。A01–A95 清單中的 UOW 案例目前全部 planned。
 
-M2 實作依既定 §5 契約擴充；新增 Adapter 可選 DatabaseKey／RequiresTransaction 與 Flush／BeforeCommit／Prepare／Release 完成階段，仍由 Manager 獨占責任。這些組裝擴充不授權業務端提交。變更與遷移見 [M2 說明](../release-notes/m2.md)。實際完成狀態由里程碑與同版 evidence 維護，原 M0 決策與歷史狀態保留。
+M2 實作依既定 §5 契約擴充；新增 Adapter 可選 DatabaseKey／RequiresTransaction 與 Flush／BeforeCommit／Prepare／Release 完成階段，仍由 Manager 獨占責任。這些組裝擴充不授權業務端提交。變更與遷移見 [M2 說明](../release-notes/0.1.0.md)。實際完成狀態由里程碑與同版 evidence 維護，原 M0 決策與歷史狀態保留。

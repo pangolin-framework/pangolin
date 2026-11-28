@@ -4,26 +4,17 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 本檔供開發代理理解專案與安排工作；詳細契約、驗收與排程由下列文件各自維護。文件與程式碼一律區分「規劃的行為」和「已有證據的實作」。
 
-## 目前狀態與文件權威
+## 文件權威與原則
 
-**核對日期：2026-11-24。** M0 已 Verified，來源 commit `a0b1ad099fdf7bd28240514a24c34590220019a1`，見 [M0 驗收紀錄](docs/evidence/M0.md)。M1 已 Verified，來源 `9eb10df6cd848b87fda964f0b6b61d60dc12b0a6`，見 [M1 驗收紀錄](docs/evidence/M1.md)：交付 Kernel／DI／Config／Drain 與 tenant-only Bookstore Required 交易、JWT／RLS／分程序事件薄片，Windows／Linux（含 race）同版 Gate 通過，20 份模組 README 已補齊。M2 已於來源 `23651f654389af99d8c427b11909c07bc70f58cc` 通過 UOW／Persistence／中立 Scope 核心驗收，見 [M2 驗收紀錄](docs/evidence/M2.md)。M3 已於來源 `7f17ecc76a84e65ec4d64fb39b0900fb6bb50ba7` 通過完整安全／組織治理／可靠事件／遷移及冪等的同版 Windows／Linux（含 race）驗收，見 [M3 驗收紀錄](docs/evidence/M3.md)。M4 已於來源 `43dcd79e24f5ed74a544a760301f4fec95dc2ca2` 通過 Jobs／容量背壓／觀測與活躍停機的同版 Windows／Linux（含 race）Gate，見 [M4 驗收紀錄](docs/evidence/M4.md)；分支 `codex/m4-platform-services`，重現入口見 [M4 開發指南](docs/guides/m4-development.md)。M5 已於來源 `88f32eb6f2aa02c601dbc930f3f5a7b76911e185` 通過 Cache／Settings／Features、CLI 與兩種生成 Profile 的同版 Windows／Linux（含 race）Gate，見 [M5 驗收紀錄](docs/evidence/M5.md)；M6 已於來源 `1d7ef1cf0dfdb7ee7b0211d04ad3380329883cb1` 通過同版全量發布驗收，見 [M6 驗收紀錄](docs/evidence/M6.md)。M7 已於來源 `42c2622c270d1389b9d4775abb1d584cdf75a9ad` 通過同版 SignalR 即時通訊全量驗收（Windows／pinned Linux 含完整 race，官方 client 三 Profile），見 [M7 驗收紀錄](docs/evidence/M7.md)；實作規範 §17 隨之納入既定交付導覽。文件基線 v1.3、產品目標 v0.1.0；狀態由里程碑規劃書維護，重現方式見 [M1 開發指南](docs/guides/m1-development.md)。
-
-M6 已 Verified，來源 `1d7ef1cf0dfdb7ee7b0211d04ad3380329883cb1`，分支 `codex/m6-release-acceptance`；WP18 全量 95 項需求、421 個具名情境、三組 Profile、發布清單及重建／升級／備份復原／安全／效能證據通過同版 Windows／Linux（Linux 含完整 race）Gate。重現見 [M6 開發指南](docs/guides/m6-development.md)，正式證據見 [M6 驗收紀錄](docs/evidence/M6.md)。Docusaurus 使用者內容於此 Runtime Gate 通過後更新；產品仍為 0.1.0，未建立正式發行 tag。
-
-M7 已 Verified，來源 `42c2622c270d1389b9d4775abb1d584cdf75a9ad`；同版 Windows／pinned Linux（含完整 race）累積 Gate 通過 104 項需求、593 個具名情境、三組 Profile、五項發布 drills、官方 client 依賴授權鎖與 ≥90% 原始 coverage（含 `modules/realtime/...`、`events/nats`）的 M7 增量驗收，重現見 [M7 開發指南](docs/guides/m7-development.md)，正式證據見 [M7 驗收紀錄](docs/evidence/M7.md)。產品仍為 0.1.0，未建立正式發行 tag。
-
-本檔下文的 package、介面與執行流程都是既定設計的導覽，不表示對應目錄或功能已存在。實作開始後應同步更新這段狀態；不能由文件完成推論 Runtime 可執行或品質門檻已通過。
-
-2026-11-24 後續修正已於來源 `0d811a21f8b599196f0bad2dd2ee9033d1aa184b` 通過同版 Windows／Linux（含完整 race）M5 累積 Gate：Settings 五至七層、Feature 受 Permission 限制、中立 PostgreSQL／MySQL／SQLite 資料存取與可擴充 Authentication。分支 `codex/m5-settings-multidatabase`；56 項必要單元回歸、7 項 Backend 整合映射及原 25 個正式情境均通過，見 [修正驗收](docs/evidence/M5-corrections.md)。原始 88f32eb6 證據保持歷史來源；完整登入協定與其餘引擎專用平台 Adapter 不由此推論已交付。
-
-M1 後續目錄整理已在來源 `b3bf59c03f4b66ff7389d44d8434356258a85d9a` 通過同版 Windows／Linux（含 race）回歸：共用框架 import 保留，Bookstore 專用入口／HTTP／fixture 已集中；現行位置見 [目錄指南](docs/guides/repository-layout.md)，證據見 [回歸紀錄](docs/evidence/source-layout.md)。
+產品版本以根目錄 [VERSION](VERSION) 為準（已發布 `v0.1.0`）；歷史里程碑驗收摘要見 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
 
 | 文件 | 唯一責任 | 何時閱讀 |
 |---|---|---|
-| [實作規範書](design/panGOlin-framework_實作規範書.md) | §5.7、§16 定義 95 項正式需求；相關章節定義介面、失敗與資料契約；§13 定義 A01–A95 與品質門檻；§15 定義版本範圍 | 實作、修改 API／schema、補測試、判斷產品行為前 |
-| [里程碑規劃書](design/panGOlin-framework_里程碑規劃書.md) | M0–M6、工作包、前置 Gate、唯一需求交付映射及證據 | 拆工作、確認依賴、更新進度與驗收前 |
+| [實作規範書](design/panGOlin-framework_實作規範書.md) | §5.7、§16、§17 定義正式需求；相關章節定義介面、失敗與資料契約；§13 定義驗收案例與品質門檻；§15 定義版本範圍 | 實作、修改 API／schema、補測試、判斷產品行為前 |
+| [里程碑規劃書](design/panGOlin-framework_里程碑規劃書.md) | 里程碑、工作包、前置 Gate、唯一需求交付映射及證據 | 拆工作、確認依賴、更新進度與驗收前 |
 | [架構總覽](design/panGOlin-framework_完整架構與實作規劃書.md) | 系統定位、設計理由、關係圖與閱讀入口 | 首次理解專案或討論跨模組設計時 |
 | [倉庫目錄指南](docs/guides/repository-layout.md) | 現行程式歸屬、範例與測試／工具入口 | 新增檔案、移動 package、尋找使用入口時 |
+| [開發與驗證指南](docs/guides/development.md) | 固定工具鏈、本地 CI、真實服務整合與雙平台 Gate 流程 | 建立環境、執行整合測試或發布驗證前 |
 
 - 「應該怎麼運作」以實作規範為準；「目前實際怎麼運作」由程式碼與同版本的測試證據確認。兩者不一致時指出缺陷，不直接修改規範來合理化實作。
 - 範例、圖表、本檔摘要與正式契約不一致時，修正說明性內容；正式契約有歧義時先釐清並修正唯一來源，不自行採較寬鬆的解讀。
@@ -49,7 +40,7 @@ M1 後續目錄整理已在來源 `b3bf59c03f4b66ff7389d44d8434356258a85d9a` 通
    - 涉及真實資料庫／Broker／Coverage／Linux `-race` 或 `ci.yml` 改動：`python scripts/local_ci.py --mode ci`（在本機啟動隔離 Compose 並於固定 Linux/amd64 OCI 容器跑完整 `-race` + Coverage ≥ 90% + 5 項演練 + 官方 SignalR client，結束自動清理容器）。
 2. **本機 Hook 強制把關**：
    - 啟用一次：`git config core.hooksPath .githooks`。
-   - `scripts/local_ci.py` 在乾淨工作樹通過後會於 `.cache/local-ci/<HEAD-sha>.json` 留下驗證章（必須含 `linux_docker: true`，不可用 `--no-docker` 繞過 Linux ext4 驗證）；`.githooks/pre-push` 在推送分支或 `v*` tag 前會核對該驗證章，未通過直接拒絕推送。**AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
+   - `scripts/local_ci.py` 在乾淨工作樹通過後會於 `.cache/local-ci/<HEAD-sha>.json` 留下驗證章（必須含 `linux_docker: true`，不可用 `--no-docker` 繞過 Linux ext4 驗證）；`.githooks/pre-push` 在推送 `main` 分支或 `v*` tag 前會核對該驗證章（其他開發分支不擋），未通過直接拒絕推送。**AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
 3. **禁止盲推試錯與擅自改寫遠端歷史**：
    - 未經使用者明確指示，不得自行執行 `git push`、`git push --force`、刪除或移動遠端 tag。
    - 若 GitHub Actions 出現失敗：先完整閱讀錯誤 log → **先在本機重現並驗證修復通過** → 整理成乾淨的單一提交後再請使用者確認推送；若本機環境受限無法重現，必須停止並清楚回報原因，**絕不靠連推測試**。
@@ -152,8 +143,6 @@ M1 後續目錄整理已在來源 `b3bf59c03f4b66ff7389d44d8434356258a85d9a` 通
 - Command 冪等唯一鍵包含 Tenant、Scope Kind／ID、Principal、operation、key；在業務修改前保留，與成功結果／Outbox 同交易提交。併發靠 DB 唯一約束，不以先查後寫取代。
 - Commit Unknown 用原 key 對帳；查無結果不代表確定失敗。結果查詢與重播重新驗證目前權限，不能藉快取或舊成功紀錄繞過撤權。
 
-M2 已於來源 `23651f654389af99d8c427b11909c07bc70f58cc` 通過同版 Windows／Linux（含 race）驗收，見 [M2 驗收紀錄](docs/evidence/M2.md)；開發分支為 `codex/m2-unit-of-work`，重現入口見 [M2 開發指南](docs/guides/m2-development.md)。共用 Application 政策在 `application`、交易感知 HTTP／短串流操作在 `transport/http`、可選組織 Provider 組裝在 `modules/organization`；正式完成狀態仍以同版 Gate 與里程碑維護。
-
 ## 機制與模組索引
 
 以下是目標 package 與權威章節；建檔前先確認目前實際結構。
@@ -172,8 +161,8 @@ M2 已於來源 `23651f654389af99d8c427b11909c07bc70f58cc` 通過同版 Windows�
 | 快取 | `platform/cache` | §9.3；key 含 application／version／tenant／完整 scope，權限相關結果另含 principal／revision |
 | 背景工作 | `platform/jobs` | §9.4、§14.3 |
 | Logs／Metrics／Tracing／Health | `observability` | §9.6；敏感內容遮罩，不以無界租戶／組織 labels 建 Metrics |
-| CLI、兩種 Profile 範本與 Bookstore | `cmd/pangolin`（M5 已交付）、`examples/bookstore/cmd/{api,worker}`、`examples/bookstore` | §10、§12、§13.4 |
-| 可選 SignalR 即時通訊（M7 已依同版 Gate **Verified**，來源 `42c2622c`） | `modules/realtime`（`signalr`、`jetstream`）、`events/nats` `ConnectLive`／`SubscribeLive` | 實作規範 RT-001–RT-009／A96–A104；Verified 證據見 [M7 驗收紀錄](docs/evidence/M7.md)，使用邊界見 [SignalR 現況報告](docs/evidence/SignalR-status.md) |
+| CLI、兩種 Profile 範本與 Bookstore | `cmd/pangolin`、`examples/bookstore/cmd/{api,worker}`、`examples/bookstore` | §10、§12、§13.4 |
+| 可選 SignalR 即時通訊 | `modules/realtime`（`signalr`、`jetstream`）、`events/nats` `ConnectLive`／`SubscribeLive` | 實作規範 §17（RT-001–RT-009／A96–A104） |
 
 v0.1.0 的正式範圍只由[實作規範 §15](design/panGOlin-framework_實作規範書.md#s-15)決定。Organization 對應用可選，但仍是框架發行包交付項。中立資料存取已補上 MySQL／SQLite；Redis、Blob Storage、進階 Cron 及其餘新的 DB／Broker／Transport Adapter 列在 v0.2+，沒有本次時程承諾。
 
@@ -203,7 +192,7 @@ v0.1.0 的正式範圍只由[實作規範 §15](design/panGOlin-framework_實作
 
 依據：[實作規範 §13](design/panGOlin-framework_實作規範書.md#s-13)、[里程碑規劃書](design/panGOlin-framework_里程碑規劃書.md)。
 
-目前完整工程驗證入口為統一的累積發布 Gate（`scripts/verify.py`）；Windows 使用 `scripts/check.ps1`，Linux 使用 `scripts/check.sh`，依 [M6 開發指南](docs/guides/m6-development.md) 設定連線並先盤點共用環境。`scripts/contracts.py check` 保留契約、API、import 邊界與依賴盤點。文件修改仍需檢查連結、章節、ID 與敘述一致性；品質工具測試不能代替 Runtime 驗收。從實際 module／workspace 執行適用的基礎檢查：
+目前完整工程驗證入口為統一的累積發布 Gate（`scripts/verify.py`）；Windows 使用 `scripts/check.ps1`，Linux 使用 `scripts/check.sh`，依 [開發與驗證指南](docs/guides/development.md) 設定連線並先盤點共用環境。`scripts/contracts.py check` 保留契約、API、import 邊界與依賴盤點。文件修改仍需檢查連結、章節、ID 與敘述一致性；品質工具測試不能代替 Runtime 驗收。從實際 module／workspace 執行適用的基礎檢查：
 
 ```powershell
 go env GOMOD GOWORK
@@ -248,15 +237,4 @@ go test -race ./...
 - 有程式碼與證據後更新「目前狀態」；新增詳細指南時才加入實際檔案連結，不宣稱不存在的規則檔會自動載入。
 - 現行指南描述目前有效設計，升級差異放 Release Notes／Migration Plan；ADR 保留決策理由與歷史。v0.1.0 API 變更仍需變更與遷移說明，已發布 Event Schema 不可無通知破壞。
 - 最終回報說明修改內容、驗證結果與未完成限制；不把規劃、片段編譯或工具可用性寫成產品交付完成。
-
-M3 已 Verified；實作分支 `codex/m3-security-reliable-events`，入口見 [M3 開發指南](docs/guides/m3-development.md) 與 tests/contract/m3.json。Tenant 權威、Policy、Audit、可靠事件與治理 Adapter 各附 README；正式證據見 [M3 驗收紀錄](docs/evidence/M3.md)。
-
-M4 已 Verified；`platform/jobs`、`platform/jobs/postgres` 與 `observability` 均附 README，18 個正式情境見 `tests/contract/m4.json`；容量／恢復／停機操作見 [運維手冊](docs/runbooks/operations.md)，Docusaurus 使用者指南於 Runtime Gate 通過後更新。CLI、Settings／Features／Cache 已於 M5 交付，見 [M5 驗收紀錄](docs/evidence/M5.md)。
-
-M5 已 Verified，來源 `88f32eb6f2aa02c601dbc930f3f5a7b76911e185`；分支 `codex/m5-cli-platform-services`。新增 `platform/cache`、`platform/settings`、`platform/features`、`cmd/pangolin` 與 `internal/scaffold`，各附 README；25 個情境由 tests/contract/m5.json 管理，操作見 [M5 指南](docs/guides/m5-development.md)。同版 Windows／Linux（含 race）Gate 與 25 個正式情境均通過，證據見 [M5 驗收紀錄](docs/evidence/M5.md)；Docusaurus 使用者內容在驗收後更新。
-
-2026-11-25 設計審查修正 D1–D5 已實作並通過本輪整合檢查（真實服務整合套件 m1–m6、database、m4 全套；57 個追蹤 package 的 Windows build/test/vet 與 pinned Go 1.27.4 Linux race；template bundle、API inventory 與契約盤點一致；CLI 兩種 Profile 生成回歸通過），正式 clean commit 發行 Gate 仍為 Verified 前提，本輪來源尚未提交，不能更新任何既有 Verified 狀態。D5 許可槽容量配額以 `A63/permit-*` 十項補充情境納入 `tests/contract/m4.json` 同格式映射；介面遷移與目前修正範圍見 [修正遷移指南](docs/guides/design-review-corrections.md)。新證據只適用於記錄的來源與案例，不取代發布驗收。
-
-2026-11-25 Root 裝配與建構子 DI 增補（第二設計審查修正，需求 ID A01–A95 不變）已在 `codex/design-review-corrections` 分支實作：`kernel/module` Root Type 閉環 loader、組合引擎（services.go）與有界明示操作 scope（`module.OpenScope`，root_scope.go）、`kernel/runtime/root.go` StartRoot 加法入口（Start／Stop 皆逐模組受限 Resolver）、`kernel/app` Run、`tests/rootmodules` 跨套件回歸與 `examples/moduleapp` 正式示範；CLI 兩種 Profile 生成入口改走 Root 裝配，並以獨立可 import 的 `foundation.Module` 作為 UOW／Scope 等框架契約的 Provider 擁有者（`foundation.Profile` 在同契約擁有者下替換 Profile 實作，`internal/app` 根模組只保留 HTTP／drain 組裝）——`module add` 的 `--depends persistence/authorization/organization` 別名翻譯為 foundation Type 邊，user module 經 typed constructor 注入框架服務、註冊仍是單行 `Add`；宣告依賴 `bookstore` 被明確錯誤拒絕；`rootBuilder.SetDefault` 視窗互斥已修併行寫入；Runtime 模板同步。`A01/root-*`（14）／`A02/root-*`（14）／`A46/root-*`（72，含 26 項擁有者本模組私有介面注入）／`A74/root-*`（1，Root 路徑 RequiredScopeKinds 缺 registry 的啟動拒絕，映射於 `tests/contract/m2.json`）共 101 項加法具名情境已註冊進 `tests/contract/subtests.json`（Profile 皆 required，契約總數 532＝421 原情境＋10 `A63/permit-*`＋101 root-*），映射到 kernel/module（含 services_private_test.go／private_resolution_root_test.go／services_private_correction_test.go 的私有介面 25 項＋A74 一項歸 runtime）、kernel/runtime、kernel/app、tests/rootmodules 與 internal/scaffold 的既有測試函式（`tests/contract/m1.json`，M1 映射 147；M2 closure 134）——含 Stop 期限定 Resolver 端到端負面／正向、非擁有者正向 Bind＋缺邊負面、六個 `module.OpenScope` suite、hook panic 保留原始 panic 值、Foundation typed injection、舊 app-root 擁有形狀的拒絕重現、私有介面全語意（無 Export 注入、鍵獨立、公開優先、缺漏／ambiguity／Bind／ReplaceBinding、laundering／cycle、低階 alias 轉譯與未宣告守衛、Start／Stop／OpenScope 隔離），先前所有映射缺口已補齊。**2026-11-25 freeze-blocking 私有介面修正**：規範 §2.2／§2.3／§4.3 已定義擁有者本模組私有介面注入（同模組內部介面無 Export 自動推論、module＋reflect.Type 鍵、已載入公開契約優先、私有 Bind、OpenScope 同一映射），引擎補正與測試已完成（見 `services_private.go` 與 `results/CORE-PRIVATE-FINAL.md`：四項缺口修復、kernel/module coverage 91.87%），25 項 `A46/root-private-*` 情境已註冊並映射，`kernel/module` README 已記錄私有注入語意；`module add` 生成流程不變（一般模組建構子仍單行 `Add`，內部介面不需 Export）。本輪 focused 驗證與本映射不更新任何 Verified；API package 數為 45（含 `kernel/app`，實際 Go 測試套件數與 API 數不同），發行 Gate 仍以 clean commit 累積 Gate 為準，環境已由 primary 以 setup-manifest.json 檢查 healthy。詳見 [Root DI 開發指南](docs/guides/root-module-di.md)。
-
-2026-11-26 **M7 SignalR 即時通訊正式 Gate 已 Verified**：同版 Windows／pinned Linux（含完整 `-race`）累積 M0–M6＋M7 gate 於 develop 來源 commit `42c2622c270d1389b9d4775abb1d584cdf75a9ad`（source bytes `2b35259eec8ab02fc3f3bec44e0e8eee121a64cd603700dc8b79ede993bdb85e`）通過——完整 `-race`（raw Go JSONL `41-race.log` 含完整個案明細：1391 個具名測試全數 PASS、無具名 fail／skip）、官方 `@microsoft/signalr` 10.0.0 三 Profile E2E 與全部 critical 套件 ≥90% 原始 coverage 均驗證通過。產品 VERSION 維持 `0.1.0`（realtime 子系統目標 v0.2，非 tag release）。詳細計數、命令與 gate 證據見 [M7 驗收紀錄](docs/evidence/M7.md)，重現入口見 [M7 開發指南](docs/guides/m7-development.md)。
+- Root 裝配與建構子 DI 細節見 [Root DI 開發指南](docs/guides/root-module-di.md)。

@@ -14,6 +14,6 @@
 | [API 入口](cmd/api/README.md)、[Worker 入口](cmd/worker/README.md) | 各自獨立的程序與退出／停機方式 |
 | [internal/testkit](internal/testkit/README.md) | 只供範例 E2E 使用的 crash／對帳程序 |
 
-可執行入口為 `go run ./examples/bookstore/cmd/api`、`go run ./examples/bookstore/cmd/worker`；完整環境、連線變數、固定工具、測試與停機步驟見 [M1 開發指南](../../docs/guides/m1-development.md)。
+可執行入口為 `go run ./examples/bookstore/cmd/api`、`go run ./examples/bookstore/cmd/worker`；完整環境、連線變數、固定工具、測試與停機步驟見 [M1 開發指南](../../docs/guides/development.md)。
 
 此範例只有 M1 所需薄流程，不代表完整 UOW、安全、通用事件 Adapter、CLI、冪等或 Organization 已交付。每個子模組的 README 列出其邊界及測試。

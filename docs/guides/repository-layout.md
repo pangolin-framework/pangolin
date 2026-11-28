@@ -46,9 +46,9 @@ Bookstore 專用 main 及 Handler 已集中於範例。根目錄 cmd 將保留�
 - [Bookstore](../../examples/bookstore/README.md)：業務分層、API／Worker 與設定。
 - [測試索引](../../tests/README.md)：各層測試、fixture、規範資料與結果。
 - [工具索引](../../tools/README.md)：完整 Gate、檢查命令與操作腳本。
-- [搬移對照](../release-notes/source-layout.md)：既有命令與 import 的更新方式。
+- [搬移對照](../release-notes/0.1.0.md)：既有命令與 import 的更新方式。
 - [ADR10](../adr/ADR10-source-ownership.md)：決策、相容性與驗證要求。
-- [目錄整理回歸紀錄](../evidence/source-layout.md)：搬移後的跨平台完整 Gate 與 API 比對結果。
+- [目錄整理回歸紀錄](../evidence/v0.1.0.md)：搬移後的跨平台完整 Gate 與 API 比對結果。
 
 每個模組 README 隨程式一起維護。歷史 evidence 保留當時的來源 commit／路徑；不能因本次搬移重寫舊 report、原始 profile 或 hash。
 

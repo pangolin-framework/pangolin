@@ -45,4 +45,4 @@ npm.cmd --prefix examples/realtime/client test
 docker compose -p pangolin-realtime-example -f deploy/compose/compose.yaml down --volumes
 ```
 
-模組目前驗證到的範圍與未完成驗收見 [SignalR 現況報告](../../docs/evidence/SignalR-status.md)。
+模組目前驗證到的範圍與未完成驗收見 [SignalR 現況報告](../../docs/evidence/v0.1.0.md)。

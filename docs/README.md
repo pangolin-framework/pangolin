@@ -1,10 +1,11 @@
-# 文件入口
+# 文件目錄導覽
 
-- [官方文件網站原始碼與操作方式](site/README.md)：Docusaurus 使用者教學、版本切換、本機搜尋與 Docker 部署。
-- [架構決策](adr/README.md)：工具與系統設計決策。
-- [倉庫與開發指南](guides/repository-layout.md)：程式歸屬與實作／驗證入口。
-- [M1 驗收紀錄](evidence/M1.md)：指定來源版本的實際證據，與網站教學分別維護。
+本目錄存放 panGOlin-framework 的維護文件與官方文件網站原始碼；正式產品規範與里程碑規劃位於根目錄 [`design/`](../design/)。
 
-網站原始碼位於 `site/`，對外閱讀內容位於 `site/content/`。`design/` 的正式需求與里程碑仍是產品／交付的權威來源。
-
-- [M4 驗收紀錄](evidence/M4.md)：Jobs／容量與運維觀測的同版雙平台證據、負載與恢復曲線。
+- **[官方文件網站 (`site/`)](site/README.md)**：Docusaurus 使用者教學、版本切換、本機搜尋與 Docker 部署（對外內容位於 `site/content/`）。
+- **[開發與驗證指南 (`guides/development.md`)](guides/development.md)**：固定工具鏈、本地 CI、真實服務整合與雙平台發布 Gate。
+- **[倉庫目錄指南 (`guides/repository-layout.md`)](guides/repository-layout.md)**：程式歸屬、範例與測試／工具入口。
+- **[架構決策 (`adr/`)](adr/README.md)**：長期工具選型與系統設計決策紀錄（ADR）。
+- **[發布說明 (`release-notes/`)](release-notes/0.1.0.md)**：各正式版本的交付範圍、相容性與升級說明。
+- **[版本驗收證據 (`evidence/`)](evidence/v0.1.0.md)**：各正式版本對應的同版雙平台 Gate 驗收摘要。
+- **[運維與發布手冊 (`runbooks/`)](runbooks/operations.md)**：日常運維、容量／停機與發布演練程序（含 [release.md](runbooks/release.md) 與 [安全審查](security/release-review.md)）。

@@ -147,6 +147,17 @@ class BaselineChecks(unittest.TestCase):
             local_ci.record_stamp(commit, "release", docs_verified=True, linux_docker=True, root=root)
             ok, _ = local_ci.check_stamp(commit, require_release=True, require_docs=True, root=root)
             self.assertTrue(ok)
+            # Non-main branch push is allowed without a stamp; main branch push without a stamp is blocked.
+            import io
+            from unittest import mock
+            unstamped = "d" * 40
+            with mock.patch("sys.stdin", io.StringIO(f"refs/heads/develop {unstamped} refs/heads/develop {'0'*40}\n")), \
+                 mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=root), 0)
+            with mock.patch("sys.stdin", io.StringIO(f"refs/heads/main {unstamped} refs/heads/main {'0'*40}\n")), \
+                 mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]), \
+                 mock.patch.object(local_ci, "_git", return_value=unstamped):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=root), 1)
         self.assertTrue((ROOT / ".githooks/pre-push").is_file())
         self.assertTrue((ROOT / ".github/copilot-instructions.md").is_file())
 

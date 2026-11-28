@@ -22,11 +22,11 @@ callback 返回 nil 後仍需檢查取消／rollback-only 並確認 Commit。Com
 
 回滾與完成回呼使用獨立有界 context；panic 清理後重拋。OnCompleted／OnFailed／OnDisposed 不取得舊 Executor，回呼錯誤／panic／合作式 timeout 記錄後繼續，不使已提交的 Within 返回業務失敗。hook context 重新建立，不保留舊 UOW／Executor。可靠後續工作必須走 Outbox。
 
-驗證：`go test ./persistence/uow`；真實 PostgreSQL 提交／回滾／RLS 用 [M1 整合測試](../../docs/guides/m1-development.md)，不能以 fake Resource 測試代替。
+驗證：`go test ./persistence/uow`；真實 PostgreSQL 提交／回滾／RLS 用 [M1 整合測試](../../docs/guides/development.md)，不能以 fake Resource 測試代替。
 
 Resource 由 DI 綁定 DatabaseKey，PostgreSQL 以 Pool 身分預設；同根拒絕第二個 key。可選 Flush／BeforeCommit／Prepare／Release 由 Manager 控制完成順序。完成階段的 Local Event／Flush 可透過標準 Application Command／Query 以 Required 加入同一根 UOW；RequiresNew 與外部重入仍拒絕。巢狀 Required 失敗即使被捕捉仍標記根回滾；已退出的子 view 不得污染仍有效的根。Rollback／Release 清理受 CleanupTimeout 約束，主要 cause 保留。
 
-驗收與邊界見 [M2 指南](../../docs/guides/m2-development.md)，API 變更見 [遷移說明](../../docs/release-notes/m2.md)。
+驗收與邊界見 [M2 指南](../../docs/guides/development.md)，API 變更見 [遷移說明](../../docs/release-notes/0.1.0.md)。
 
 每個新根在取得 DB 資源與 callback 前，透過 `scope.Admit` 重新查驗當前權威，Ref／Principal 不可改寫，只更新一致 revision。Bind 後撤權因此拒絕新操作；Required／RequiresNew 使用父操作已 admission 的 binding／期限。Manager 不解析 Organization 私有資料。`events/postgres.Resource` 可明示組裝 Local／Outbox 完成階段，必要稽核與成功結果仍用同一 Executor。
 

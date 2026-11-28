@@ -514,7 +514,7 @@
     "docs/release-notes/0.1.0.md",
     "deploy/docker/Dockerfile.m6-runner",
     "deploy/docker/README.md",
-    "docs/guides/m6-development.md"
+    "docs/guides/development.md"
   ],
   "drills": [
     "clean-rebuild",

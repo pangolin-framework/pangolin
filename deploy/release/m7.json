@@ -65,7 +65,7 @@
     "deploy/release/m7-client-dependencies.json",
     "deploy/release/manifest.json",
     "deploy/docker/Dockerfile.m7-runner",
-    "docs/guides/m7-development.md",
+    "docs/guides/development.md",
     "modules/realtime/README.md",
     "events/nats/README.md"
   ]

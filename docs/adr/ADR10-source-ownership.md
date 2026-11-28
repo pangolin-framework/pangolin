@@ -12,7 +12,7 @@ Bookstore 自己擁有 API／Worker main、HTTP Handler、bootstrap、Domain／A
 
 ## 相容性與驗證
 
-framework 既有公開 Port／import path 維持原樣。Bookstore Handler 的 import path 及 go run／build 入口需要遷移；對照表見 [搬移說明](../release-notes/source-layout.md)。不留會繼續讓框架依賴範例的轉接 package。
+framework 既有公開 Port／import path 維持原樣。Bookstore Handler 的 import path 及 go run／build 入口需要遷移；對照表見 [搬移說明](../release-notes/0.1.0.md)。不留會繼續讓框架依賴範例的轉接 package。
 
 更新 API snapshot、case／coverage manifest、E2E 建置路徑與所有現行文件；保留舊 commit 的 evidence 與 hash。Gate 驗證實際 go-list graph，拒絕 framework → examples 及 Application → 具體 Transport。以完整 M1 Unit／Integration／分程序 E2E／coverage／Linux race 回歸確認搬移後的行為。
 

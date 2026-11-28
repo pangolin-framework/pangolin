@@ -326,7 +326,7 @@ def validate_realtime_manifest(manifest, root=ROOT):
     assets = manifest["assets"]
     if not assets or len(set(assets)) != len(assets) or assets[0] != REALTIME_MANIFEST_REL:
         raise ValueError("realtime release assets must be a non-empty unique list starting with the manifest itself")
-    required_assets = (REALTIME_MANIFEST_REL, "deploy/release/m7-client-dependencies.json", "docs/guides/m7-development.md", REALTIME_DOCKERFILE_REL)
+    required_assets = (REALTIME_MANIFEST_REL, "deploy/release/m7-client-dependencies.json", "docs/guides/development.md", REALTIME_DOCKERFILE_REL)
     if any(name not in assets for name in required_assets):
         raise ValueError("missing realtime release asset(s): " + ", ".join(name for name in required_assets if name not in assets))
     for name in assets:

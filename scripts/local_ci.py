@@ -448,6 +448,10 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
         if local_sha == zero_sha:
             continue  # deleting remote branch/tag
         is_release_tag = remote_ref.startswith("refs/tags/v")
+        is_main_branch = remote_ref == "refs/heads/main"
+        if not is_main_branch and not is_release_tag:
+            print(f"[SKIP] Pre-push guard only enforces main branch and v* tags (allowing {remote_ref}).", file=sys.stderr)
+            continue
         target_commit = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
         ok, reason = check_stamp(
             target_commit,

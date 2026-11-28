@@ -56,7 +56,7 @@ REQUIRED_ASSETS = (
     "docs/release-notes/0.1.0.md",
     "deploy/docker/Dockerfile.m6-runner",
     "deploy/docker/README.md",
-    "docs/guides/m6-development.md",
+    "docs/guides/development.md",
 )
 EVENT_TYPE_PATTERN = r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*"
 

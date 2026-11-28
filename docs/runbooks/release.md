@@ -1,6 +1,6 @@
 # 發布演練操作手冊（Release Drills Runbook）
 
-本手冊定義 v0.1.0 發布前必須實際執行的發布演練（A72／REL-005）：乾淨重建、前向升級、備份／還原、效能基線與安全審查。可執行入口是 `scripts/release_drills.py`；演練不啟停任何服務，只使用既有的固定版本 fixture（PostgreSQL 18.7、NATS 2.15.3、測試 IdP），並對應 [M6 開發指南](../guides/m6-development.md) 的環境。操作邊界與清理責任見 [operations runbook](operations.md)；本檔不重複佇列訊號處置。
+本手冊定義 v0.1.0 發布前必須實際執行的發布演練（A72／REL-005）：乾淨重建、前向升級、備份／還原、效能基線與安全審查。可執行入口是 `scripts/release_drills.py`；演練不啟停任何服務，只使用既有的固定版本 fixture（PostgreSQL 18.7、NATS 2.15.3、測試 IdP），並對應 [M6 開發指南](../guides/development.md) 的環境。操作邊界與清理責任見 [operations runbook](operations.md)；本檔不重複佇列訊號處置。
 
 ## 執行入口與前置條件
 
