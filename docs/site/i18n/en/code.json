@@ -1,0 +1,14 @@
+{
+  "theme.SearchBar.label": {"message": "Search docs"},
+  "theme.SearchBar.seeAll": {"message": "See all results"},
+  "theme.SearchBar.noResultsText": {"message": "No matching documents found"},
+  "theme.SearchBar.searchInContext": {"message": "See all results within \"{context}\""},
+  "theme.SearchBar.seeAllOutsideContext": {"message": "See all results outside \"{context}\""},
+  "theme.SearchPage.existingResultsTitle": {"message": "Search results for \"{query}\""},
+  "theme.SearchPage.emptyResultsTitle": {"message": "Search the documentation"},
+  "theme.SearchPage.documentsFound.plurals": {"message": "One document found|{count} documents found"},
+  "theme.SearchPage.noResultsText": {"message": "No documents were found"},
+  "theme.SearchPage.searchContext.everywhere": {"message": "Everywhere"},
+  "theme.SkipToContent": {"message": "Skip to main content"},
+  "theme.navbar.mobileVersionsDropdown.label": {"message": "Versions"}
+}

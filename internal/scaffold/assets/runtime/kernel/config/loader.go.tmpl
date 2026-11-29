@@ -47,11 +47,11 @@ func (l *loader) Load(sources []Source) (Reader, error) {
 	for _, rule := range l.rules {
 		v, ok := values[rule.Key]
 		if (!ok || v == "") && rule.Required {
-			return nil, fmt.Errorf("missing configuration %s", rule.Key)
+			return nil, fmt.Errorf("missing configuration %s (provide via defaults, config file, environment variable, or CLI flag)", rule.Key)
 		}
 		if ok && rule.Validate != nil {
 			if err := rule.Validate(v); err != nil {
-				return nil, fmt.Errorf("invalid configuration %s", rule.Key)
+				return nil, fmt.Errorf("invalid configuration %s: %v", rule.Key, err)
 			}
 		}
 	}

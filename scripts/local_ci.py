@@ -54,6 +54,7 @@ DOCS_WATCH_PREFIXES = (
     "examples/basics/",
     "examples/moduleapp/",
     "scripts/docs_examples.py",
+    "scripts/check_docs_imports.py",
     "VERSION",
     ".github/workflows/docs.yml",
 )
@@ -222,6 +223,7 @@ def run_cli_cross_builds(targets: tuple[tuple[str, str, str], ...]) -> None:
 
 
 def run_docs_checks(include_versioning: bool = True, include_examples: bool = True) -> None:
+    _run_step("docs Go import path check", [sys.executable, "scripts/check_docs_imports.py"])
     site = ROOT / "docs" / "site"
     npm = _npm_executable()
     node = _node_executable()

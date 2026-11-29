@@ -21,7 +21,14 @@ module.exports = {
   trailingSlash: true,
   onBrokenLinks: 'throw',
   markdown: {hooks: {onBrokenMarkdownLinks: 'throw', onBrokenMarkdownImages: 'throw'}},
-  i18n: {defaultLocale: 'zh-Hant', locales: ['zh-Hant']},
+  i18n: {
+    defaultLocale: 'zh-Hant',
+    locales: ['zh-Hant', 'en'],
+    localeConfigs: {
+      'zh-Hant': {label: '繁體中文'},
+      en: {label: 'English'},
+    },
+  },
   customFields: {...version, docsPath},
   presets: [['classic', {
     docs: {
@@ -56,6 +63,7 @@ module.exports = {
         {type: 'docSidebar', sidebarId: 'manual', position: 'left', label: '文件'},
         {type: 'doc', docId: 'samples/index', label: '使用範例', position: 'left'},
         {type: 'docsVersionDropdown', position: 'right', dropdownItemsAfter: [{to: '/versions', label: '所有文件版本'}]},
+        {type: 'localeDropdown', position: 'right'},
         {href: 'https://github.com/pangolin-framework/pangolin', label: '原始碼', position: 'right'},
       ],
     },

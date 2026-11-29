@@ -34,7 +34,11 @@ for (const file of html) {
     const relative = decodeURIComponent(url.pathname.slice(base.length));
     const candidate = path.resolve(build, relative);
     assert(candidate === build || candidate.startsWith(build + path.sep), 'Link escapes build directory');
-    const target = existsSync(candidate) && statSync(candidate).isDirectory() ? path.join(candidate, 'index.html') : candidate;
+    let target = existsSync(candidate) && statSync(candidate).isDirectory() ? path.join(candidate, 'index.html') : candidate;
+    if (!existsSync(target) && /(?:^|\/)404\/?$/.test(relative)) {
+      const html404 = path.resolve(build, relative.replace(/\/$/, '') + '.html');
+      if (existsSync(html404)) target = html404;
+    }
     assert(existsSync(target), `Broken static link in ${route}: ${href}`);
     if (url.hash && target.endsWith('.html')) {
       const id = decodeURIComponent(url.hash.slice(1));

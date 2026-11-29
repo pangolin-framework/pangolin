@@ -60,4 +60,16 @@ const releasedIndex = readdirSync(build).find(name => /^search-index.*json$/.tes
 assert(nextIndex && releasedIndex, 'Each version must have its own search index');
 assert(readFileSync(path.join(build, 'docs/next', nextIndex), 'utf8').includes('Next fixture marker'));
 assert(!readFileSync(path.join(build, releasedIndex), 'utf8').includes('Next fixture marker'), 'Archived search must exclude current-only content');
-console.log(`Native version snapshot, matching-page switch, isolated content/search, and subpath build passed. Fixture retained at ${fixture}`);
+
+// Verify i18n (zh-Hant + en) translation parity and built locale output.
+const zhCode = JSON.parse(readFileSync(path.join(target, 'i18n/zh-Hant/code.json'), 'utf8'));
+const enCode = JSON.parse(readFileSync(path.join(target, 'i18n/en/code.json'), 'utf8'));
+for (const key of Object.keys(zhCode)) {
+  assert(enCode[key] && typeof enCode[key].message === 'string' && enCode[key].message.trim().length > 0, `Missing English translation in i18n/en/code.json for key: ${key}`);
+}
+const enNextIntro = readFileSync(path.join(build, 'en/docs/next/index.html'), 'utf8');
+assert(enNextIntro.includes('panGOlin User Guide'), 'English locale docs/next/index.html must render translated intro');
+const enReleasedIntro = readFileSync(path.join(build, `en/docs/${version}/index.html`), 'utf8');
+assert(enReleasedIntro.length > 0, 'English locale archived version must be generated');
+
+console.log(`Native version snapshot, matching-page switch, isolated content/search, i18n parity, and subpath build passed. Fixture retained at ${fixture}`);
