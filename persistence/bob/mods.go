@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/datafilter"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -61,14 +62,15 @@ func ContextualOwnerMod[Q Whereable](alias string, mode database.OwnerMode) bob.
 }
 
 // ContextualSoftDeleteMod returns a bob.ContextualModFunc that appends
-// "<alias>.<deletedAtCol> IS NULL" whenever datafilter.SoftDelete is enabled in
-// ctx. Attach this to bob query/table ContextualMods to prevent DataFilter escape.
+// "<alias>.<deletedAtCol> IS NULL" whenever
+// datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) is true. Attach this to
+// bob query/table ContextualMods to prevent DataFilter escape.
 func ContextualSoftDeleteMod[Q Whereable](alias, deletedAtCol string) bob.ContextualModFunc[Q] {
 	if deletedAtCol == "" {
 		deletedAtCol = "deleted_at"
 	}
 	return func(ctx context.Context, q Q) (context.Context, error) {
-		if !datafilter.IsEnabled(ctx, datafilter.SoftDelete) {
+		if !datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) {
 			return ctx, nil
 		}
 		var col bob.Expression
@@ -82,11 +84,11 @@ func ContextualSoftDeleteMod[Q Whereable](alias, deletedAtCol string) bob.Contex
 	}
 }
 
-// ContextualFilterMod attaches any custom datafilter.FilterName to a bob query.
-// When the filter is enabled in ctx, predicate() is appended to WHERE.
-func ContextualFilterMod[Q Whereable](name datafilter.FilterName, predicate func() bob.Expression) bob.ContextualModFunc[Q] {
+// ContextualFilterMod attaches any custom typed datafilter F to a bob query.
+// When datafilter.IsEnabled[F](ctx) is true, predicate() is appended to WHERE.
+func ContextualFilterMod[F any, Q Whereable](predicate func() bob.Expression) bob.ContextualModFunc[Q] {
 	return func(ctx context.Context, q Q) (context.Context, error) {
-		if !datafilter.IsEnabled(ctx, name) || predicate == nil {
+		if !datafilter.IsEnabled[F](ctx) || predicate == nil {
 			return ctx, nil
 		}
 		q.AppendWhere(predicate())

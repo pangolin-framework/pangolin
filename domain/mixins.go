@@ -1,7 +1,7 @@
-// Package domain provides pure, stdlib-only domain entity mixins and explicit
-// stamping helpers for auditing, soft deletion, and optimistic concurrency
-// versioning. It has zero dependencies on runtime, HTTP, persistence, or
-// external libraries.
+// Package domain provides pure, stdlib-only domain entity mixins, entity
+// capability interfaces, and explicit stamping helpers for auditing, soft
+// deletion, and optimistic concurrency versioning. It has zero dependencies on
+// runtime, HTTP, persistence, or external libraries.
 package domain
 
 import (
@@ -16,15 +16,45 @@ import (
 const InitialVersion int64 = 1
 
 var (
-	// ErrInvalidVersion reports an expected version <= 0. Repositories and
-	// QuerySpec builders must reject expected <= 0 to prevent zero-value
-	// overwrite bugs.
+	// ErrInvalidVersion reports an expected version <= 0. Repositories,
+	// EntityMeta builders, and seeders must reject expected <= 0 to prevent
+	// zero-value overwrite bugs.
 	ErrInvalidVersion = errors.New("DOMAIN_INVALID_VERSION")
 	// ErrVersionConflict reports an optimistic concurrency mismatch.
 	ErrVersionConflict = errors.New("DOMAIN_VERSION_CONFLICT")
 	// ErrInvalidTimestamp reports a zero time.Time passed to a stamping helper.
 	ErrInvalidTimestamp = errors.New("DOMAIN_INVALID_TIMESTAMP")
 )
+
+// Validatable is implemented by domain entities that enforce self-contained
+// domain invariants before persistence or seeding.
+type Validatable interface {
+	Validate() error
+}
+
+// SoftDeleteEntity is a capability interface satisfied automatically by any
+// entity embedding SoftDeletable. persistence/datafilter, persistence/database,
+// persistence/seed, and persistence/bob use this type as the compile-time
+// soft-delete filter contract.
+type SoftDeleteEntity interface {
+	IsDeleted() bool
+	softDeleteMarker()
+}
+
+// VersionedEntity is a capability interface satisfied automatically by any
+// entity embedding Versioned. Repositories and seeders use it to enforce
+// optimistic concurrency version >= 1.
+type VersionedEntity interface {
+	CurrentVersion() int64
+	versionedMarker()
+}
+
+// AuditedEntity is a capability interface satisfied automatically by any entity
+// embedding Audited.
+type AuditedEntity interface {
+	AuditInfo() Audited
+	auditedMarker()
+}
 
 // Audited records creation and last-modification timestamps and actors.
 type Audited struct {
@@ -33,6 +63,12 @@ type Audited struct {
 	UpdatedAt time.Time
 	UpdatedBy string
 }
+
+// AuditInfo returns a value copy of the audit metadata.
+func (a Audited) AuditInfo() Audited { return a }
+func (Audited) auditedMarker()       {}
+
+var _ AuditedEntity = Audited{}
 
 // StampCreated sets CreatedAt/CreatedBy and initializes UpdatedAt/UpdatedBy
 // in UTC. A zero timestamp is rejected so callers always supply an explicit clock.
@@ -68,6 +104,9 @@ type SoftDeletable struct {
 func (s SoftDeletable) IsDeleted() bool {
 	return s.DeletedAt != nil && !s.DeletedAt.IsZero()
 }
+func (SoftDeletable) softDeleteMarker() {}
+
+var _ SoftDeleteEntity = SoftDeletable{}
 
 // StampDeleted marks the entity as soft-deleted at UTC time at by actor.
 func (s *SoftDeletable) StampDeleted(at time.Time, actor string) error {
@@ -91,6 +130,12 @@ func (s *SoftDeletable) StampRestored() {
 type Versioned struct {
 	Version int64
 }
+
+// CurrentVersion returns the entity's current optimistic-concurrency version.
+func (v Versioned) CurrentVersion() int64 { return v.Version }
+func (Versioned) versionedMarker()        {}
+
+var _ VersionedEntity = Versioned{}
 
 // StampInitial initializes Version to InitialVersion (1).
 func (v *Versioned) StampInitial() {

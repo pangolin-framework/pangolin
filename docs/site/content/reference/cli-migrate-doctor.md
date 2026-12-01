@@ -196,7 +196,24 @@ PANGOLIN_API_URL='http://127.0.0.1:18281' \
 
 ---
 
-## 5. 常見錯誤與排查
+## 5. 資料種子執行：`pangolin seed`
+
+:::tip[New in v0.2.0]
+本小節為 **v0.2.0** 新增功能（不包含於 `v0.1.0`）。
+:::
+
+```text
+pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]
+```
+
+- `--dry-run`：依 `pangolin.json` 計算 Module DAG 拓撲順序並印出預計執行的模組與租戶清單，不修改資料。
+- `--tenant`：指定單一或逗號分隔的多個租戶 ID（省略為 `host`）。
+- `--module`：只執行特定模組的種子。
+- 非 `--dry-run` 會將參數轉交給專案內 `go run ./cmd/seed`（詳見 **[資料種子（Data Seeding）](../../data/seeding/)**）。
+
+---
+
+## 6. 常見錯誤與排查
 
 | 錯誤訊息 | 原因 | 處置方式 |
 |---|---|---|

@@ -38,22 +38,33 @@ type SortField struct {
 	Desc  bool
 }
 
-// ColumnValue represents one column assignment in an UPDATE statement.
+// ColumnValue represents one column assignment in an INSERT or UPDATE statement.
 type ColumnValue struct {
 	Column string
 	Value  any
 }
 
-// CustomFilter attaches a named datafilter condition to a WhereBuilder or QuerySpec.
-type CustomFilter struct {
-	Name   datafilter.FilterName
-	Column string
-	Op     string // e.g. "=", "IS NULL", "IS NOT NULL"
-	Value  any    // ignored when Op is "IS NULL" or "IS NOT NULL"
+// FilterPredicate attaches a context-checked business filter condition to a
+// WhereBuilder or QuerySpec. Construct with TypedFilter[F](column, op, value).
+type FilterPredicate struct {
+	IsEnabled func(context.Context) bool
+	Column    string
+	Op        string // e.g. "=", "IS NULL", "IS NOT NULL"
+	Value     any    // ignored when Op is "IS NULL" or "IS NOT NULL"
+}
+
+// TypedFilter binds a type-safe datafilter F to a SQL column predicate.
+func TypedFilter[F any](column, op string, value any) FilterPredicate {
+	return FilterPredicate{
+		IsEnabled: func(ctx context.Context) bool { return datafilter.IsEnabled[F](ctx) },
+		Column:    column,
+		Op:        op,
+		Value:     value,
+	}
 }
 
 // WhereBuilder builds dialect-neutral, parameterized WHERE predicates that
-// automatically bind trusted Owner, active datafilters, and optional
+// automatically bind trusted Owner, active typed datafilters, and optional
 // optimistic-concurrency version checks.
 type WhereBuilder struct {
 	dialect Dialect
@@ -113,24 +124,24 @@ func (w *WhereBuilder) ApplyOwner(ctx context.Context, mode OwnerMode) *WhereBui
 	return w
 }
 
-// ApplySoftDelete appends "<col> IS NULL" when datafilter.SoftDelete is active
-// in ctx and softDeleteCol is non-empty.
+// ApplySoftDelete appends "<col> IS NULL" when datafilter.IsEnabled[domain.SoftDeleteEntity](ctx)
+// is active and softDeleteCol is non-empty.
 func (w *WhereBuilder) ApplySoftDelete(ctx context.Context, softDeleteCol string) *WhereBuilder {
 	if w.err != nil || strings.TrimSpace(softDeleteCol) == "" {
 		return w
 	}
-	if datafilter.IsEnabled(ctx, datafilter.SoftDelete) {
+	if datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) {
 		w.IsNull(softDeleteCol)
 	}
 	return w
 }
 
-// ApplyCustomFilter appends f when datafilter.IsEnabled(ctx, f.Name) is true.
-func (w *WhereBuilder) ApplyCustomFilter(ctx context.Context, f CustomFilter) *WhereBuilder {
+// ApplyFilterPredicate appends f when f.IsEnabled(ctx) is true.
+func (w *WhereBuilder) ApplyFilterPredicate(ctx context.Context, f FilterPredicate) *WhereBuilder {
 	if w.err != nil {
 		return w
 	}
-	if !datafilter.IsEnabled(ctx, f.Name) {
+	if f.IsEnabled != nil && !f.IsEnabled(ctx) {
 		return w
 	}
 	op := strings.ToUpper(strings.TrimSpace(f.Op))
@@ -142,7 +153,7 @@ func (w *WhereBuilder) ApplyCustomFilter(ctx context.Context, f CustomFilter) *W
 	case "=", "!=", "<>", ">", ">=", "<", "<=":
 		return w.compare(f.Column, op, f.Value)
 	default:
-		w.err = fmt.Errorf("%w: unsupported custom filter operator %q", ErrInvalidQuerySpec, f.Op)
+		w.err = fmt.Errorf("%w: unsupported filter operator %q", ErrInvalidQuerySpec, f.Op)
 		return w
 	}
 }
@@ -252,7 +263,7 @@ func (w *WhereBuilder) Build() (string, []any, error) {
 }
 
 // QuerySpec defines a dialect-neutral query over one table with automatic
-// trusted Owner isolation, business datafilters, allowlisted sorting, and
+// trusted Owner isolation, typed business datafilters, allowlisted sorting, and
 // bounded pagination.
 type QuerySpec struct {
 	Table            string
@@ -260,7 +271,7 @@ type QuerySpec struct {
 	Columns          []string
 	OwnerMode        OwnerMode
 	SoftDeleteColumn string
-	CustomFilters    []CustomFilter
+	Filters          []FilterPredicate
 	AllowedSorts     map[string]string
 	Sorts            []SortField
 	Limit            int
@@ -305,8 +316,8 @@ func (q QuerySpec) buildWhere(ctx context.Context, d Dialect, initialArgOffset i
 	}
 	wb.ApplyOwner(ctx, q.OwnerMode)
 	wb.ApplySoftDelete(ctx, q.SoftDeleteColumn)
-	for _, f := range q.CustomFilters {
-		wb.ApplyCustomFilter(ctx, f)
+	for _, f := range q.Filters {
+		wb.ApplyFilterPredicate(ctx, f)
 	}
 	if q.Where != nil {
 		q.Where(wb)
@@ -461,7 +472,6 @@ func (q QuerySpec) BuildOptimisticUpdate(
 	vIdent := d.Identifier(vCol)
 	setParts = append(setParts, vIdent+" = "+vIdent+" + 1")
 
-	// Build WHERE with no table alias for portable UPDATE syntax across PG/MySQL/SQLite.
 	updateSpec := q
 	updateSpec.Alias = ""
 	origWhere := updateSpec.Where

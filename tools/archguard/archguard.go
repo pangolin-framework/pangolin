@@ -318,6 +318,36 @@ func checkRawDBAndSQL(
 			}
 		}
 
+		// Rule: seed files must stay dialect-neutral and entity-first (no hardcoded
+		// dialect-specific INSERT/ON CONFLICT/INSERT OR IGNORE raw SQL).
+		if strings.Contains(strings.ToLower(relSlash), "seed") && isQueryMethod(method) {
+			for _, arg := range call.Args {
+				lit, ok := arg.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				sqlText, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					continue
+				}
+				lower := strings.ToLower(sqlText)
+				if strings.Contains(lower, "on conflict") ||
+					strings.Contains(lower, "insert ignore") ||
+					strings.Contains(lower, "insert or ignore") ||
+					(strings.Contains(lower, "insert into") && strings.Contains(lower, "$1")) {
+					if !hasDirectiveNearLine(fset, file.Comments, line, "archguard:allow-dialect-sql") {
+						*out = append(*out, Violation{
+							Rule:        "SEED_NO_DIALECT_SQL",
+							File:        relSlash,
+							Line:        line,
+							Message:     "seeder contains hardcoded dialect-specific SQL",
+							Remediation: "use seed.EnsureEntities[T, K] with a typed Repository Port (or database.EntityMeta[T]) so seeding stays entity-safe and portable across PostgreSQL, MySQL, and SQLite",
+						})
+					}
+				}
+			}
+		}
+
 		// Rule: raw SQL targeting soft-deletable tables must reference softCol
 		// (or use QuerySpec / persistence/bob ContextualMods).
 		if len(softTables) > 0 && isQueryMethod(method) {

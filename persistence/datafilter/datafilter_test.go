@@ -6,66 +6,78 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/persistence/datafilter"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+type activeOnlyFilter interface {
+	IsActive() bool
+}
+
+type fakeTenantFilter interface {
+	TenantID() string
+}
 
 func TestSoftDeleteDefaultAndNestedScopes(t *testing.T) {
 	ctx := context.Background()
-	if !datafilter.IsEnabled(ctx, datafilter.SoftDelete) {
-		t.Fatalf("SoftDelete should be enabled by default")
+	if !datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) {
+		t.Fatalf("SoftDeleteEntity filter should be enabled by default")
 	}
 
-	err := datafilter.Disable(ctx, func(inner context.Context) error {
-		if datafilter.IsEnabled(inner, datafilter.SoftDelete) {
-			t.Fatalf("SoftDelete should be disabled inside Disable scope")
+	err := datafilter.Disable[domain.SoftDeleteEntity](ctx, func(inner context.Context) error {
+		if datafilter.IsEnabled[domain.SoftDeleteEntity](inner) {
+			t.Fatalf("SoftDeleteEntity should be disabled inside Disable scope")
 		}
-		if !datafilter.IsEnabled(ctx, datafilter.SoftDelete) {
+		if !datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) {
 			t.Fatalf("outer context must remain unmodified")
 		}
-		return datafilter.Enable(inner, func(reEnabled context.Context) error {
-			if !datafilter.IsEnabled(reEnabled, datafilter.SoftDelete) {
-				t.Fatalf("SoftDelete should be re-enabled in inner Enable scope")
+		return datafilter.Enable[domain.SoftDeleteEntity](inner, func(reEnabled context.Context) error {
+			if !datafilter.IsEnabled[domain.SoftDeleteEntity](reEnabled) {
+				t.Fatalf("SoftDeleteEntity should be re-enabled in inner Enable scope")
 			}
 			return nil
-		}, datafilter.SoftDelete)
-	}, datafilter.SoftDelete)
+		})
+	})
 	if err != nil {
 		t.Fatalf("Disable: %v", err)
 	}
-	if !datafilter.IsEnabled(ctx, datafilter.SoftDelete) {
-		t.Fatalf("SoftDelete should remain enabled after scope exit")
+	if !datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) {
+		t.Fatalf("SoftDeleteEntity should remain enabled after scope exit")
 	}
 }
 
-func TestProtectedSecurityFiltersCannotBeDisabled(t *testing.T) {
+func TestProtectedSecurityAndInvalidTypesRejected(t *testing.T) {
 	ctx := context.Background()
-	for _, forbidden := range []datafilter.FilterName{"tenant", "TENANT", "scope", "owner", "rls"} {
-		_, err := datafilter.WithDisabled(ctx, forbidden)
-		if !errors.Is(err, datafilter.ErrProtectedFilter) {
-			t.Fatalf("expected ErrProtectedFilter for %q, got %v", forbidden, err)
-		}
-		if !datafilter.IsEnabled(ctx, forbidden) {
-			t.Fatalf("protected filter %q must always report enabled", forbidden)
-		}
+
+	if _, err := datafilter.WithDisabled[any](ctx); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+		t.Fatalf("expected ErrInvalidFilterType for any, got %v", err)
+	}
+	if _, err := datafilter.WithDisabled[scope.ScopeRef](ctx); !errors.Is(err, datafilter.ErrProtectedFilter) {
+		t.Fatalf("expected ErrProtectedFilter for scope.ScopeRef, got %v", err)
+	}
+	if _, err := datafilter.WithDisabled[fakeTenantFilter](ctx); !errors.Is(err, datafilter.ErrProtectedFilter) {
+		t.Fatalf("expected ErrProtectedFilter for tenant-named filter, got %v", err)
+	}
+	if !datafilter.IsEnabled[scope.ScopeRef](ctx) {
+		t.Fatalf("protected security filter must always report enabled")
 	}
 }
 
-func TestConcurrentCustomFiltersDoNotInterfere(t *testing.T) {
+func TestConcurrentCustomTypedFiltersDoNotInterfere(t *testing.T) {
 	base := context.Background()
-	const activeOnly datafilter.FilterName = "active_only"
-
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func(disable bool) {
 			defer wg.Done()
 			if disable {
-				c, err := datafilter.WithDisabled(base, activeOnly)
-				if err != nil || datafilter.IsEnabled(c, activeOnly) {
+				c, err := datafilter.WithDisabled[activeOnlyFilter](base)
+				if err != nil || datafilter.IsEnabled[activeOnlyFilter](c) {
 					t.Errorf("expected disabled in goroutine")
 				}
 			} else {
-				if !datafilter.IsEnabled(base, activeOnly) {
+				if !datafilter.IsEnabled[activeOnlyFilter](base) {
 					t.Errorf("expected enabled in goroutine")
 				}
 			}

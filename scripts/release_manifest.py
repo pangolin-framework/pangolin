@@ -22,8 +22,8 @@ import contracts
 
 ROOT = contracts.ROOT
 BASELINE = "v1.3"
-PRODUCT_VERSION = "0.1.0"
-VERSION_SCOPE = "v0.1.0"
+PRODUCT_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8-sig").strip()
+VERSION_SCOPE = "v" + PRODUCT_VERSION
 # 431 legacy named subtests plus the 2026-11-25 supplemental root-DI families
 # (A63/permit-*, A01/A02/A46 root-* incl. Stop-resolver visibility, explicit
 # module.OpenScope suites, non-owner binding and foundation typed injection);
@@ -190,7 +190,7 @@ def check_versions(manifest, root=ROOT):
     template = root / "internal/scaffold/assets/common/go.mod.tmpl"
     if not template.is_file():
         raise ValueError("template module file missing")
-    template_match = re.search(r"require github.com/pangolin-framework/pangolin (v[0-9]+\.[0-9]+\.[0-9]+)", template.read_text(encoding="utf-8-sig"))
+    template_match = re.search(r"require github.com/pangolin-framework/pangolin (v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)", template.read_text(encoding="utf-8-sig"))
     if not template_match or template_match[1] != "v" + version:
         raise ValueError("template runtime require version differs from the runtime VERSION")
     return {"runtime": version, "cli": cli_match[1], "template": version, "template_runtime_require": template_match[1]}

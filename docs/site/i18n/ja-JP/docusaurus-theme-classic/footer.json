@@ -1,0 +1,13 @@
+{
+  "link.title.開始使用": {"message": "はじめる"},
+  "link.title.範例與教學": {"message": "サンプルとチュートリアル"},
+  "link.title.參與開發": {"message": "コミュニティ"},
+  "link.item.label.安裝與建立專案": {"message": "インストール"},
+  "link.item.label.第一個應用": {"message": "クイックスタート"},
+  "link.item.label.套件使用範例": {"message": "パッケージサンプル"},
+  "link.item.label.Bookstore": {"message": "Bookstore"},
+  "link.item.label.文件版本": {"message": "バージョン"},
+  "link.item.label.GitHub": {"message": "GitHub"},
+  "link.item.label.回報問題": {"message": "Issue を報告"},
+  "link.item.label.授權條款 (Apache-2.0)": {"message": "ライセンス (Apache-2.0)"}
+}

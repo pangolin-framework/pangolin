@@ -234,3 +234,38 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
   .pg-version-page td, .pg-version-page th {padding: .5rem;}
   .theme-doc-markdown h1 {font-size: 2rem;}
 }
+
+/* Version-added badges in sidebar (v0.2.0 current docs only). */
+.pg-sidebar-new > .menu__link,
+.pg-sidebar-updated > .menu__link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+}
+.pg-sidebar-new > .menu__link::after {
+  content: 'NEW';
+  flex-shrink: 0;
+  font-size: .64rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  line-height: 1;
+  padding: .2rem .4rem;
+  border-radius: 999px;
+  background: var(--pg-accent-soft);
+  color: var(--pg-accent);
+  border: 1px solid var(--pg-sand);
+}
+.pg-sidebar-updated > .menu__link::after {
+  content: 'v0.2';
+  flex-shrink: 0;
+  font-size: .64rem;
+  font-weight: 700;
+  letter-spacing: .02em;
+  line-height: 1;
+  padding: .2rem .38rem;
+  border-radius: 999px;
+  background: var(--pg-surface-muted);
+  color: var(--ifm-color-primary);
+  border: 1px solid var(--pg-border);
+}

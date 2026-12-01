@@ -28,7 +28,8 @@ class BaselineChecks(unittest.TestCase):
         self.assertLess(workflow.index('gh release delete "${TAG_NAME}" --yes'), workflow.index('gh release create "${ARGS[@]}"'))
 
     def test_product_version_rejects_milestone_and_module_drift(self):
-        self.assertEqual(product_version.check(ROOT), "0.1.0")
+        expected = product_version.read(ROOT)
+        self.assertEqual(product_version.check(ROOT), expected)
         paths = ("VERSION", "examples/bookstore/bootstrap/run.go", "tests/fixtures/modules.json", "docs/site/package.json", "docs/site/package-lock.json", "internal/scaffold/cli.go")
         (ROOT / ".cache").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as directory:
@@ -37,12 +38,12 @@ class BaselineChecks(unittest.TestCase):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((ROOT / name).read_bytes())
-            self.assertEqual(product_version.check(root), "0.1.0")
+            self.assertEqual(product_version.check(root), expected)
             for name in paths:
                 with self.subTest(path=name):
                     target = root / name
                     original = target.read_text(encoding="utf-8-sig")
-                    target.write_text(original.replace("0.1.0", "0.2.0", 1), encoding="utf-8")
+                    target.write_text(original.replace(expected, "9.9.9", 1), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         product_version.check(root)
                     target.write_text(original, encoding="utf-8")

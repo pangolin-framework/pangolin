@@ -11,7 +11,7 @@ import (
 
 func TestCLISeedDryRunAndExecution(t *testing.T) {
 	dir := t.TempDir()
-	proj := `{"name":"demo","version":"0.1.0","profile":"tenant-only","modules":{"bookstore":["persistence"],"persistence":[]}}`
+	proj := `{"name":"demo","version":"` + Version + `","profile":"tenant-only","modules":{"bookstore":["persistence"],"persistence":[]}}`
 	if err := os.WriteFile(filepath.Join(dir, "pangolin.json"), []byte(proj), 0o644); err != nil {
 		t.Fatalf("write pangolin.json: %v", err)
 	}

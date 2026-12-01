@@ -16,3 +16,16 @@ description: A modular application framework for Go engineers with explicit DI, 
 6. **[CLI Generated Bookstore](tutorials/generated-bookstore.md)**: Scaffold a standalone application with `pangolin new`.
 
 For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
+
+## What's New in `v0.2.0-dev`
+
+This documentation tracks the in-development **panGOlin Framework v0.2.0-dev** (the released `v0.1.0` snapshot is preserved separately under **`0.1.0`** in the version switcher):
+
+- [Modular Resource Overlay (`kernel/vfs`)](fundamentals/vfs.md)
+- [`kernel/config` `EnvSource` naming styles](fundamentals/configuration.mdx)
+- [Entity-First & Config-Driven Portability](data/entity-first.md)
+- [Type-Safe DataFilter & Query Building](data/data-filtering-and-queries.md)
+- [Optional `persistence/bob` sub-module adapter](data/bob-adapter.md)
+- [Data Seeding (`persistence/seed`) & `pangolin seed`](data/seeding.md)
+- [Architecture Guardrails (`tools/archguard`) & AI Anti-Patterns](reference/archguard-and-anti-patterns.md)
+- Multi-language documentation (`zh-Hant`, `en`, `ja-JP`)

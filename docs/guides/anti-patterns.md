@@ -17,7 +17,7 @@ This guide lists high-frequency mistakes made by developers and AI coding agents
 
 ## 3. Trying to Disable Tenant/Scope Isolation via `persistence/datafilter`
 
-- **Anti-pattern**: Calling `datafilter.Disable(ctx, fn, "tenant")` to perform cross-tenant queries.
+- **Anti-pattern**: Calling `datafilter.Disable[scope.ScopeRef](ctx, fn)` (or trying to toggle tenant/scope boundaries) to perform cross-tenant queries.
 - **Why it breaks**: Tenant and resource Scope isolation are security boundaries enforced by `CurrentOwner` + PostgreSQL `FORCE RLS`, not business filters. `datafilter` fails closed with `ErrProtectedFilter`.
 - **Correct approach**: Use an explicit, audited host/system authorization path and re-bind a controlled `scope.ScopeRef` (for example via `persistence/seed.Runner` for multi-tenant seeding).
 

@@ -119,11 +119,11 @@ func projectModuleOrder(p Project) ([]string, error) {
 	for _, name := range names {
 		deps := make([]module.Dependency, 0, len(p.Modules[name]))
 		for _, dep := range p.Modules[name] {
-			deps = append(deps, module.Dependency{Name: dep, VersionConstraint: "=0.1.0"})
+			deps = append(deps, module.Dependency{Name: dep, VersionConstraint: "=" + Version})
 		}
 		if err := reg.Register(module.Module{
 			Name:      name,
-			Version:   "0.1.0",
+			Version:   Version,
 			DependsOn: deps,
 		}); err != nil {
 			return nil, err

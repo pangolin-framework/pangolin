@@ -1,0 +1,60 @@
+---
+title: Scoped Memory Cache (Multi-Tenant Isolated Cache)
+description: Use an in-memory cache that automatically includes full Tenant/Scope keys, paired with TTL, concurrent load coalescing, and invalidation notifications to eliminate cross-tenant cache leaks.
+---
+
+> **Where you are in the architecture**: `Application / Platform Read Path` **`[ platform/cache (auto-scoped Keys + TTL + Load coalescing + Invalidation events) ]`**
+>
+> **Recommended prerequisites**: Run the [Layered Settings complete example](settings.mdx) (`go run ./platform-services`) first and observe the first line of output: `Tenant cache isolated: true`.
+
+## Why Can't Multi-Tenant Systems Just Use a Plain `map` or Hand-Concatenated Cache Keys?
+
+In a multi-tenant Go application, assembling cache keys by hand (for example `fmt.Sprintf("book:%s", id)`) is almost guaranteed to cause a security incident sooner or later:
+- Forgetting to include `tenant_id` or `scope_id` in the key -> Customer B reads Customer A's confidential data directly!
+- Forgetting to include `principal` and `authority revision` in keys for permission-dependent queries -> revoked users keep hitting stale cache entries!
+- Under high concurrency when an entry expires, 100 requests simultaneously stampede straight through to the database (Cache Stampede).
+
+`platform/cache` eliminates all three issues by design.
+
+---
+
+## 1. Automatically Isolated Cache Key Structure
+
+When creating a cache via `cache.NewMemory(application, version, capacity)`, specify the application name, data structure version, and maximum entry limit. Afterward, `Get`, `Set`, `Delete`, and `Load` only take a **trusted context** and `cache.Resource{Module, Kind, ID}`—the framework builds the full isolated key automatically:
+
+```text
+Standard resource key: application / version / tenant / scope_kind / scope_id / module / kind / id
+Private=true (permission-sensitive result): also appends principal_kind / principal_id / authority_revision
+```
+
+- **Why doesn't `Resource` let you specify `TenantID` yourself?** Because Tenant and Scope are always derived automatically from the verified `context.Context`, completely preventing human omissions or mistakes.
+- **Cache hit ≠ skipping authorization**: Any business operation must still perform the current Permission check before reading or returning cached results.
+
+---
+
+## 2. Concurrent Stampede Protection (`Load`) and Memory Safety
+
+- **TTL must be greater than zero**: `Set` and `Load` reject zero or negative TTLs.
+- **Copy-on-write safety and bounded capacity**: Memory Cache stores only byte copies (mutating the caller's slice afterward cannot corrupt the cache). When `capacity` is reached, the entry closest to expiration is evicted automatically.
+- **Concurrent load coalescing**: With `Load(ctx, resource, ttl, loader)`, if multiple requests miss the same key concurrently, the framework invokes `loader` only once and shares the result across waiters (each waiter can still cancel its own wait independently via its `ctx`). If `loader` fails, neither errors nor empty values are written into the cache.
+
+---
+
+## 3. Invalidation Notifications and Consistency Boundaries
+
+1. **Prevent stale loads from backfilling**: Calling `Delete` to remove a local cache entry also blocks any in-flight `loader` that started *before* `Delete`, preventing slow stale results from overwriting the freshly cleared entry.
+2. **Cross-node invalidation notifications**: `NewMemory` can optionally inject a `Publisher` to emit invalidation events carrying `application`/`version`/full `Scope`. Receivers must first re-authorize that Scope using current service credentials before calling `Apply` (events for a different application, version, or Scope are rejected immediately; `Apply` clears all `principal`/`revision` variants under that resource without re-publishing).
+3. **Cross-process reliability and 0.1.0 boundaries**:
+   - The Memory Adapter of `platform/cache` itself provides **no cross-process sharing or reliable delivery guarantees** (for reliable cross-process invalidation, pair it with [Outbox](../events/reliable-delivery.md)); **no Redis Adapter is provided in 0.1.0**.
+   - A `cache.Delete` failure after database commit **does not roll back the business transaction**. For consistency-critical reads, add source version verification (as in [Settings](settings.mdx)) or query the source database directly.
+
+---
+
+## 4. Observability Metrics and Resource Cleanup
+
+- Call `Stats()` to obtain `Hits`, `Misses`, `Loads`, `Coalesced`, `Invalidations`, and `Evictions` counters (without unbounded Tenant/Organization labels, preventing metric cardinality explosion).
+- This service starts no background goroutines, so it requires no separate `Close()`; its lifecycle belongs to the assembling module that created it.
+
+## Next Steps
+
+Move into background jobs and production operations: start with **[Persistent Background Jobs](jobs.md)** to learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.

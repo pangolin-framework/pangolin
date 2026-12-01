@@ -8,12 +8,13 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
 )
 
 var ErrConflict = errors.New("IDEMPOTENCY_CONFLICT")
@@ -24,6 +25,9 @@ type Config struct {
 	MaxKeyBytes, MaxBodyBytes int
 	RetryWindow, Retention    time.Duration
 	Protect, Unprotect        func([]byte) ([]byte, error)
+	// Dialect selects SQL generation for PostgreSQL, MySQL, or SQLite.
+	// A zero value defaults to database.PostgresDialect for backward compatibility.
+	Dialect database.Dialect
 }
 type Store struct {
 	config    Config
@@ -34,6 +38,7 @@ func New(c Config, authorize func(context.Context, string) error) (*Store, error
 	if c.MaxKeyBytes <= 0 || c.MaxBodyBytes <= 0 || c.RetryWindow <= 0 || c.Retention < c.RetryWindow || c.Protect == nil || c.Unprotect == nil || authorize == nil {
 		return nil, uow.ErrOptionsInvalid
 	}
+	c.Dialect = c.Dialect.Effective()
 	return &Store{c, authorize}, nil
 }
 
@@ -96,27 +101,52 @@ func (s *Store) Execute(ctx context.Context, operation, key string, body []byte,
 	if err != nil {
 		return nil, false, err
 	}
-	ex, err := postgres.Current(ctx, true)
+	if err := uow.Check(ctx, true); err != nil {
+		return nil, false, err
+	}
+	ex, err := database.Current(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	args := []any{b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key}
-	var inserted string
-	err = ex.QueryRow(ctx, `INSERT INTO pangolin_idempotency.results(tenant_id,scope_kind,scope_id,principal_kind,principal_id,operation,key,fingerprint,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+$9*interval '1 microsecond') ON CONFLICT DO NOTHING RETURNING key`, append(args, hash, s.config.Retention.Microseconds())...).Scan(&inserted)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	d := s.config.Dialect.Effective()
+	tbl := d.Table("pangolin_idempotency", "results")
+	keyCol := d.Identifier("key")
+	now := time.Now().UTC()
+	expiresAt := now.Add(s.config.Retention)
+
+	keyArgs := []any{b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key}
+	insertSQL := d.InsertIgnoreSQL(tbl, []string{
+		"tenant_id", "scope_kind", "scope_id", "principal_kind", "principal_id",
+		"operation", "key", "fingerprint", "expires_at", "created_at",
+	})
+	insertArgs := append(append([]any(nil), keyArgs...), hash, database.TimestampParam(d, expiresAt), database.TimestampParam(d, now))
+	res, err := ex.Exec(ctx, insertSQL, insertArgs...)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false, errors.Join(ErrInProgress, err)
 		}
 		return nil, false, err
 	}
-	if inserted == "" {
+	if res.RowsAffected == 0 {
 		var storedHash, result []byte
-		var expired, done bool
-		err = ex.QueryRow(ctx, `SELECT fingerprint,result,expires_at<=now(),completed FROM pangolin_idempotency.results WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3 AND principal_kind=$4 AND principal_id=$5 AND operation=$6 AND key=$7`, args...).Scan(&storedHash, &result, &expired, &done)
+		var rawExpires, rawCompleted any
+		selectSQL := fmt.Sprintf(
+			"SELECT fingerprint,result,expires_at,completed FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
+			tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), keyCol, d.Placeholder(7),
+		)
+		err = ex.QueryRow(ctx, selectSQL, keyArgs...).Scan(&storedHash, &result, &rawExpires, &rawCompleted)
 		if err != nil {
 			return nil, false, errors.Join(ErrInProgress, err)
 		}
-		if expired {
+		expTime, parseErr := database.ParseTimestamp(rawExpires)
+		if parseErr != nil {
+			return nil, false, parseErr
+		}
+		done, boolErr := database.ParseBool(rawCompleted)
+		if boolErr != nil {
+			return nil, false, boolErr
+		}
+		if !expTime.After(now) {
 			return nil, false, ErrExpired
 		}
 		if !equal(hash, storedHash) {
@@ -139,7 +169,12 @@ func (s *Store) Execute(ctx context.Context, operation, key string, body []byte,
 	if err != nil {
 		return nil, false, err
 	}
-	_, err = ex.Exec(ctx, `UPDATE pangolin_idempotency.results SET result=$8,completed=true WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3 AND principal_kind=$4 AND principal_id=$5 AND operation=$6 AND key=$7`, append(args, protected)...)
+	updateSQL := fmt.Sprintf(
+		"UPDATE %s SET result=%s,completed=%s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), keyCol, d.Placeholder(9),
+	)
+	updateArgs := append([]any{protected, true}, keyArgs...)
+	_, err = ex.Exec(ctx, updateSQL, updateArgs...)
 	return result, false, err
 }
 func equal(a, b []byte) bool {
@@ -166,20 +201,35 @@ func (s *Store) Query(ctx context.Context, operation, key string) (Result, error
 	if err != nil {
 		return Result{}, err
 	}
-	ex, err := postgres.Current(ctx, false)
+	ex, err := database.Current(ctx)
 	if err != nil {
 		return Result{}, err
 	}
+	d := s.config.Dialect.Effective()
+	tbl := d.Table("pangolin_idempotency", "results")
+	keyCol := d.Identifier("key")
+	selectSQL := fmt.Sprintf(
+		"SELECT result,expires_at,completed FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), keyCol, d.Placeholder(7),
+	)
 	var raw []byte
-	var expired, done bool
-	err = ex.QueryRow(ctx, `SELECT result,expires_at<=now(),completed FROM pangolin_idempotency.results WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3 AND principal_kind=$4 AND principal_id=$5 AND operation=$6 AND key=$7`, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key).Scan(&raw, &expired, &done)
-	if errors.Is(err, pgx.ErrNoRows) {
+	var rawExpires, rawCompleted any
+	err = ex.QueryRow(ctx, selectSQL, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key).Scan(&raw, &rawExpires, &rawCompleted)
+	if errors.Is(err, database.ErrNoRows) {
 		return Result{State: "unknown"}, nil
 	}
 	if err != nil {
 		return Result{}, err
 	}
-	if expired {
+	expTime, err := database.ParseTimestamp(rawExpires)
+	if err != nil {
+		return Result{}, err
+	}
+	done, err := database.ParseBool(rawCompleted)
+	if err != nil {
+		return Result{}, err
+	}
+	if !expTime.After(time.Now().UTC()) {
 		return Result{State: "expired"}, nil
 	}
 	if !done {
@@ -191,3 +241,25 @@ func (s *Store) Query(ctx context.Context, operation, key string) (Result, error
 
 //go:embed migrations/*.sql
 var Migrations embed.FS
+
+//go:embed migrations_mysql/*.sql
+var migrationsMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationsSQLite embed.FS
+
+// MigrationsFor returns the idempotency SQL migrations rooted directly at the
+// SQL files for engine (PostgreSQL, MySQL, or SQLite).
+func MigrationsFor(engine database.Engine) fs.FS {
+	switch engine {
+	case database.EngineMySQL:
+		sub, _ := fs.Sub(migrationsMySQL, "migrations_mysql")
+		return sub
+	case database.EngineSQLite:
+		sub, _ := fs.Sub(migrationsSQLite, "migrations_sqlite")
+		return sub
+	default:
+		sub, _ := fs.Sub(Migrations, "migrations")
+		return sub
+	}
+}

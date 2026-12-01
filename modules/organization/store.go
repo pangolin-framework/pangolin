@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -13,16 +14,16 @@ import (
 	"io/fs"
 	"regexp"
 	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
-	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
@@ -69,22 +70,30 @@ type UseCheckerFunc func(context.Context, scope.ScopeRef) (bool, error)
 func (f UseCheckerFunc) InUse(c context.Context, r scope.ScopeRef) (bool, error) { return f(c, r) }
 
 type StoreOptions struct {
-	// AuthorityPool is a separate, metadata-read-only infrastructure connection.
-	// Its role must not have any business-table bypass privileges.
+	// AuthorityPool is the PostgreSQL metadata-read-only infrastructure pool.
+	// Either AuthorityPool or AuthorityDB must be provided.
 	AuthorityPool *pgxpool.Pool
-	Manager       uow.UnitOfWorkManager
-	Identity      scope.IdentityReader
-	Tenants       TenantAccess
-	Permissions   Permission
-	Effects       Effects
-	UseChecker    UseChecker
-	Idempotency   *idempotency.Store
+	// AuthorityDB is the driver-neutral metadata-read-only infrastructure *sql.DB
+	// for PostgreSQL, MySQL, or SQLite deployments.
+	AuthorityDB *sql.DB
+	// Dialect selects SQL generation for PostgreSQL, MySQL, or SQLite.
+	// A zero value defaults to database.PostgresDialect.
+	Dialect     dbport.Dialect
+	Manager     uow.UnitOfWorkManager
+	Identity    scope.IdentityReader
+	Tenants     TenantAccess
+	Permissions Permission
+	Effects     Effects
+	UseChecker  UseChecker
+	Idempotency *idempotency.Store
 	// PrivateSchema permits an independently deployed replacement to import the
 	// logical Bundle into its own tables. It never changes the neutral catalog.
 	PrivateSchema string
 }
 type Store struct {
 	options    StoreOptions
+	authority  authorityBackend
+	dialect    dbport.Dialect
 	signingKey [32]byte
 }
 
@@ -104,7 +113,7 @@ type Snapshot struct {
 }
 
 func NewStore(o StoreOptions) (*Store, error) {
-	if o.AuthorityPool == nil || o.Manager == nil || o.Identity == nil || o.Tenants == nil || o.Permissions == nil || o.Effects == nil || o.UseChecker == nil || o.Idempotency == nil {
+	if (o.AuthorityPool == nil && o.AuthorityDB == nil) || o.Manager == nil || o.Identity == nil || o.Tenants == nil || o.Permissions == nil || o.Effects == nil || o.UseChecker == nil || o.Idempotency == nil {
 		return nil, scope.ErrInvalid
 	}
 	if o.PrivateSchema == "" {
@@ -113,7 +122,14 @@ func NewStore(o StoreOptions) (*Store, error) {
 	if !regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`).MatchString(o.PrivateSchema) {
 		return nil, scope.ErrInvalid
 	}
-	s := &Store{options: o}
+	d := o.Dialect.Effective()
+	var auth authorityBackend
+	if o.AuthorityDB != nil {
+		auth = sqlAuthority{db: o.AuthorityDB, dialect: d}
+	} else {
+		auth = pgxAuthority{pool: o.AuthorityPool}
+	}
+	s := &Store{options: o, authority: auth, dialect: d}
 	_, _ = rand.Read(s.signingKey[:])
 	return s, nil
 }
@@ -121,7 +137,31 @@ func NewStore(o StoreOptions) (*Store, error) {
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
+//go:embed migrations_mysql/*.sql
+var migrationFilesMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationFilesSQLite embed.FS
+
+// Migrations returns the PostgreSQL organization schema migrations for backward
+// compatibility. Use MigrationsFor for multi-engine deployments.
 func Migrations() fs.FS { f, _ := fs.Sub(migrationFiles, "migrations"); return f }
+
+// MigrationsFor returns the organization SQL migrations rooted directly at the
+// SQL files for engine (PostgreSQL, MySQL, or SQLite).
+func MigrationsFor(engine dbport.Engine) fs.FS {
+	switch engine {
+	case dbport.EngineMySQL:
+		f, _ := fs.Sub(migrationFilesMySQL, "migrations_mysql")
+		return f
+	case dbport.EngineSQLite:
+		f, _ := fs.Sub(migrationFilesSQLite, "migrations_sqlite")
+		return f
+	default:
+		f, _ := fs.Sub(migrationFiles, "migrations")
+		return f
+	}
+}
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -215,44 +255,121 @@ func (s *Store) Authorize(ctx context.Context, b scope.ScopeBinding, action stri
 	return s.options.Permissions.Check(ctx, snapshot, action)
 }
 
-// snapshot is one SQL statement: membership, parent, owners, restrictions and
-// Tenant qualification all come from the same PostgreSQL visibility snapshot.
+func (s *Store) tbl(schema, table string) string {
+	if schema == "pangolin_organization" {
+		schema = s.options.PrivateSchema
+	}
+	return s.dialect.Table(schema, table)
+}
+
+// snapshot reads membership, parent, owners, restrictions and Tenant
+// qualification from one consistent read-only visibility snapshot across
+// PostgreSQL, MySQL, and SQLite.
 func (s *Store) snapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (Snapshot, error) {
-	if ctx == nil || scope.Validate(ref) != nil || !validPrincipal(p) || (ref.Kind != contracts.OrganizationKind && ref.Kind != contracts.EnterpriseKind) || s.options.AuthorityPool == nil {
+	if ctx == nil || scope.Validate(ref) != nil || !validPrincipal(p) || (ref.Kind != contracts.OrganizationKind && ref.Kind != contracts.EnterpriseKind) || s.authority == nil {
 		return Snapshot{}, scope.ErrDenied
 	}
 	principal, tenant, ok := s.options.Identity(ctx)
 	if !ok || principal != p || tenant != ref.TenantID {
 		return Snapshot{}, scope.ErrDenied
 	}
+	tx, err := s.authority.BeginReadTx(ctx)
+	if err != nil {
+		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	defer func() {
+		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(clean)
+	}()
+
+	d := s.dialect
+	scopesTbl := s.tbl("pangolin", "resource_scopes")
+	tmTbl := s.tbl("pangolin_security", "tenant_memberships")
+	orgsTbl := s.tbl("pangolin_organization", "organizations")
+	entsTbl := s.tbl("pangolin_organization", "enterprises")
+	memTbl := s.tbl("pangolin_organization", "organization_memberships")
+	erTbl := s.tbl("pangolin_organization", "enterprise_roles")
+	grantsTbl := s.tbl("pangolin_organization", "scope_grants")
+	ownersTbl := s.tbl("pangolin_organization", "owners")
+	restTbl := s.tbl("pangolin_organization", "restrictions")
+
 	var result Snapshot
 	result.Ref = ref
 	result.Principal = p
-	var denied []byte
-	err := s.options.AuthorityPool.QueryRow(ctx, s.sql(`SELECT c.state,c.version,tm.revision,
+	mainSQL := fmt.Sprintf(`SELECT c.state,c.version,tm.revision,
  COALESCE(o.enterprise_id,''),COALESCE(parent.version,0),COALESCE(parent.state,'active'),
- CASE WHEN $5='service' THEN g.role WHEN $2='org.organization' THEN m.role ELSE er.role END,
- COALESCE((SELECT jsonb_agg(DISTINCT d.action ORDER BY d.action) FROM pangolin_organization.restrictions d
- WHERE d.tenant_id=$1 AND ((d.scope_kind=$2 AND d.scope_id=$3) OR (d.scope_kind='org.enterprise' AND d.scope_id=o.enterprise_id) OR (d.scope_kind='tenant' AND d.scope_id=$1))), '[]'::jsonb)
- FROM pangolin.resource_scopes c
- JOIN pangolin_security.tenant_memberships tm ON tm.tenant_id=c.tenant_id AND tm.principal_kind=$5 AND tm.principal_id=$4 AND tm.state='active'
- LEFT JOIN pangolin_organization.organizations o ON c.scope_kind='org.organization' AND o.tenant_id=c.tenant_id AND o.id=c.scope_id
- LEFT JOIN pangolin_organization.enterprises parent ON parent.tenant_id=o.tenant_id AND parent.id=o.enterprise_id
- LEFT JOIN pangolin_organization.organization_memberships m ON m.tenant_id=c.tenant_id AND m.organization_id=c.scope_id AND m.principal_id=$4 AND m.principal_kind=$5 AND m.state='active'
- LEFT JOIN pangolin_organization.enterprise_roles er ON er.tenant_id=c.tenant_id AND er.enterprise_id=c.scope_id AND er.principal_id=$4 AND er.principal_kind=$5 AND er.state='active'
- LEFT JOIN pangolin_organization.scope_grants g ON g.tenant_id=c.tenant_id AND g.scope_kind=c.scope_kind AND g.scope_id=c.scope_id AND g.principal_id=$4 AND g.principal_kind=$5 AND g.state='active'
- WHERE c.tenant_id=$1 AND c.scope_kind=$2 AND c.scope_id=$3 AND c.state='active'
+ CASE WHEN %s='service' THEN g.role WHEN %s='org.organization' THEN m.role ELSE er.role END
+ FROM %s c
+ JOIN %s tm ON tm.tenant_id=c.tenant_id AND tm.principal_kind=%s AND tm.principal_id=%s AND tm.state='active'
+ LEFT JOIN %s o ON c.scope_kind='org.organization' AND o.tenant_id=c.tenant_id AND o.id=c.scope_id
+ LEFT JOIN %s parent ON parent.tenant_id=o.tenant_id AND parent.id=o.enterprise_id
+ LEFT JOIN %s m ON m.tenant_id=c.tenant_id AND m.organization_id=c.scope_id AND m.principal_id=%s AND m.principal_kind=%s AND m.state='active'
+ LEFT JOIN %s er ON er.tenant_id=c.tenant_id AND er.enterprise_id=c.scope_id AND er.principal_id=%s AND er.principal_kind=%s AND er.state='active'
+ LEFT JOIN %s g ON g.tenant_id=c.tenant_id AND g.scope_kind=c.scope_kind AND g.scope_id=c.scope_id AND g.principal_id=%s AND g.principal_kind=%s AND g.state='active'
+ WHERE c.tenant_id=%s AND c.scope_kind=%s AND c.scope_id=%s AND c.state='active'
  AND (o.enterprise_id IS NULL OR parent.state='active')
- AND CASE WHEN $5='service' THEN g.role IS NOT NULL WHEN $2='org.organization' THEN m.role IS NOT NULL ELSE er.role IS NOT NULL END
- AND EXISTS (SELECT 1 FROM pangolin_organization.owners ow JOIN pangolin_security.tenant_memberships ot ON ot.tenant_id=ow.tenant_id AND ot.principal_kind=ow.principal_kind AND ot.principal_id=ow.principal_id AND ot.state='active'
- WHERE ow.tenant_id=c.tenant_id AND ow.scope_kind=c.scope_kind AND ow.scope_id=c.scope_id AND ow.state='active')`), ref.TenantID, ref.Kind, ref.ID, p.ID, p.Kind).Scan(&result.State, &result.Version, &result.TenantRevision, &result.ParentID, &result.ParentVersion, &result.ParentState, &result.Role, &denied)
-	if errors.Is(err, pgx.ErrNoRows) {
+ AND CASE WHEN %s='service' THEN g.role IS NOT NULL WHEN %s='org.organization' THEN m.role IS NOT NULL ELSE er.role IS NOT NULL END
+ AND EXISTS (SELECT 1 FROM %s ow JOIN %s ot ON ot.tenant_id=ow.tenant_id AND ot.principal_kind=ow.principal_kind AND ot.principal_id=ow.principal_id AND ot.state='active'
+ WHERE ow.tenant_id=c.tenant_id AND ow.scope_kind=c.scope_kind AND ow.scope_id=c.scope_id AND ow.state='active')`,
+		d.Placeholder(1), d.Placeholder(2),
+		scopesTbl, tmTbl, d.Placeholder(3), d.Placeholder(4),
+		orgsTbl, entsTbl,
+		memTbl, d.Placeholder(5), d.Placeholder(6),
+		erTbl, d.Placeholder(7), d.Placeholder(8),
+		grantsTbl, d.Placeholder(9), d.Placeholder(10),
+		d.Placeholder(11), d.Placeholder(12), d.Placeholder(13),
+		d.Placeholder(14), d.Placeholder(15),
+		ownersTbl, tmTbl,
+	)
+	err = tx.QueryRow(ctx, mainSQL,
+		p.Kind, ref.Kind,
+		p.Kind, p.ID,
+		p.ID, p.Kind,
+		p.ID, p.Kind,
+		p.ID, p.Kind,
+		ref.TenantID, ref.Kind, ref.ID,
+		p.Kind, ref.Kind,
+	).Scan(&result.State, &result.Version, &result.TenantRevision, &result.ParentID, &result.ParentVersion, &result.ParentState, &result.Role)
+	if isNoRows(err) {
 		return Snapshot{}, ErrNotFound
 	}
 	if err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
-	if err = json.Unmarshal(denied, &result.Denied); err != nil {
+
+	var restSQL string
+	var restArgs []any
+	if result.ParentID != "" {
+		restSQL = fmt.Sprintf(
+			"SELECT DISTINCT action FROM %s WHERE tenant_id=%s AND ((scope_kind=%s AND scope_id=%s) OR (scope_kind='org.enterprise' AND scope_id=%s) OR (scope_kind='tenant' AND scope_id=%s)) ORDER BY action",
+			restTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+		)
+		restArgs = []any{ref.TenantID, ref.Kind, ref.ID, result.ParentID, ref.TenantID}
+	} else {
+		restSQL = fmt.Sprintf(
+			"SELECT DISTINCT action FROM %s WHERE tenant_id=%s AND ((scope_kind=%s AND scope_id=%s) OR (scope_kind='tenant' AND scope_id=%s)) ORDER BY action",
+			restTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		restArgs = []any{ref.TenantID, ref.Kind, ref.ID, ref.TenantID}
+	}
+	rows, err := tx.Query(ctx, restSQL, restArgs...)
+	if err != nil {
+		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	defer rows.Close()
+	result.Denied = []string{}
+	for rows.Next() {
+		var action string
+		if err = rows.Scan(&action); err != nil {
+			return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+		result.Denied = append(result.Denied, action)
+	}
+	if err = rows.Err(); err != nil {
+		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	if err = tx.Commit(ctx); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
 	return result, nil
@@ -301,42 +418,152 @@ func (s *Store) emit(ctx context.Context, b scope.ScopeBinding, target scope.Sco
 	return s.options.Effects.Record(ctx, Change{Action: action, Actor: b.Principal, OperationScope: b.Ref, Target: target, Revision: version, Payload: raw})
 }
 
-type db interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-	QueryRow(context.Context, string, ...any) pgx.Row
+func isNoRows(err error) bool {
+	return errors.Is(err, dbport.ErrNoRows) || errors.Is(err, pgx.ErrNoRows)
 }
 
-var privateSchemaVar = ambient.New[string]()
-
-func (s *Store) sql(query string) string {
-	return strings.ReplaceAll(query, "pangolin_organization.", pgx.Identifier{s.options.PrivateSchema}.Sanitize()+".")
+type orgCtx struct {
+	schema  string
+	dialect dbport.Dialect
 }
 
-type schemaExecutor struct {
-	base   *postgres.Executor
-	schema string
+var orgCtxVar = ambient.New[orgCtx]()
+
+type orgExecutor struct {
+	ex      dbport.Executor
+	schema  string
+	dialect dbport.Dialect
 }
 
-func (e schemaExecutor) sql(q string) string {
-	return strings.ReplaceAll(q, "pangolin_organization.", pgx.Identifier{e.schema}.Sanitize()+".")
+func (e orgExecutor) tbl(schema, table string) string {
+	if schema == "pangolin_organization" {
+		schema = e.schema
+	}
+	return e.dialect.Table(schema, table)
 }
-func (e schemaExecutor) Exec(c context.Context, q string, args ...any) (pgconn.CommandTag, error) {
-	return e.base.Exec(c, e.sql(q), args...)
+
+func (e orgExecutor) forUpdate() string {
+	if e.dialect.Engine == dbport.EngineSQLite {
+		return ""
+	}
+	return " FOR UPDATE"
 }
-func (e schemaExecutor) QueryRow(c context.Context, q string, args ...any) pgx.Row {
-	return e.base.QueryRow(c, e.sql(q), args...)
-}
-func executor(ctx context.Context, write bool) (db, error) {
-	base, err := postgres.Current(ctx, write)
+
+func executor(ctx context.Context, write bool) (orgExecutor, error) {
+	if err := uow.Check(ctx, write); err != nil {
+		return orgExecutor{}, err
+	}
+	base, err := dbport.Current(ctx)
 	if err != nil {
-		return nil, err
+		return orgExecutor{}, err
 	}
-	schema, _ := privateSchemaVar.Current(ctx)
-	if schema == "" {
-		schema = "pangolin_organization"
+	meta, _ := orgCtxVar.Current(ctx)
+	if meta.schema == "" {
+		meta.schema = "pangolin_organization"
 	}
-	return schemaExecutor{base, schema}, nil
+	return orgExecutor{ex: base, schema: meta.schema, dialect: meta.dialect.Effective()}, nil
 }
+
 func commandValid(c contracts.Command) bool {
 	return scope.Validate(c.Target) == nil && c.ExpectedVersion > 0 && c.IdempotencyKey != "" && len(c.IdempotencyKey) <= 128 && (c.Target.Kind == contracts.OrganizationKind || c.Target.Kind == contracts.EnterpriseKind)
 }
+
+// authorityBackend abstracts the read-only infrastructure connection so both
+// PostgreSQL *pgxpool.Pool (backward compatible) and driver-neutral *sql.DB
+// (PostgreSQL, MySQL, SQLite) share one code path.
+type authorityBackend interface {
+	Query(context.Context, string, ...any) (authRows, error)
+	BeginReadTx(context.Context) (authTx, error)
+}
+
+type authRows interface {
+	Next() bool
+	Scan(...any) error
+	Close()
+	Err() error
+}
+
+type authTx interface {
+	QueryRow(context.Context, string, ...any) dbport.Row
+	Query(context.Context, string, ...any) (authRows, error)
+	Commit(context.Context) error
+	Rollback(context.Context) error
+}
+
+type pgxAuthority struct{ pool *pgxpool.Pool }
+
+func (a pgxAuthority) Query(ctx context.Context, q string, args ...any) (authRows, error) {
+	r, err := a.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgxAuthRows{r}, nil
+}
+func (a pgxAuthority) BeginReadTx(ctx context.Context) (authTx, error) {
+	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
+	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	return pgxAuthTx{tx}, nil
+}
+
+type pgxAuthRows struct{ pgx.Rows }
+type pgxAuthTx struct{ tx pgx.Tx }
+
+func (t pgxAuthTx) QueryRow(ctx context.Context, q string, args ...any) dbport.Row {
+	return t.tx.QueryRow(ctx, q, args...)
+}
+func (t pgxAuthTx) Query(ctx context.Context, q string, args ...any) (authRows, error) {
+	r, err := t.tx.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgxAuthRows{r}, nil
+}
+func (t pgxAuthTx) Commit(ctx context.Context) error   { return t.tx.Commit(ctx) }
+func (t pgxAuthTx) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
+
+type sqlAuthority struct {
+	db      *sql.DB
+	dialect dbport.Dialect
+}
+
+func (a sqlAuthority) Query(ctx context.Context, q string, args ...any) (authRows, error) {
+	r, err := a.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return sqlAuthRows{r}, nil
+}
+func (a sqlAuthority) BeginReadTx(ctx context.Context) (authTx, error) {
+	var opts *sql.TxOptions
+	if a.dialect.Engine != dbport.EngineSQLite {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
+	tx, err := a.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return sqlAuthTx{tx}, nil
+}
+
+type sqlAuthRows struct{ *sql.Rows }
+
+func (r sqlAuthRows) Close() { _ = r.Rows.Close() }
+
+type sqlAuthTx struct{ tx *sql.Tx }
+
+func (t sqlAuthTx) QueryRow(ctx context.Context, q string, args ...any) dbport.Row {
+	return t.tx.QueryRowContext(ctx, q, args...)
+}
+func (t sqlAuthTx) Query(ctx context.Context, q string, args ...any) (authRows, error) {
+	r, err := t.tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return sqlAuthRows{r}, nil
+}
+func (t sqlAuthTx) Commit(context.Context) error   { return t.tx.Commit() }
+func (t sqlAuthTx) Rollback(context.Context) error { return t.tx.Rollback() }

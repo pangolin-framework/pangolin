@@ -26,7 +26,8 @@ let links = 0;
 for (const file of html) {
   const source = readFileSync(file, 'utf8');
   const route = path.relative(build, file).replaceAll(path.sep, '/').replace(/index\.html$/, '');
-  for (const [, raw] of source.matchAll(/\bhref="([^"]+)"/g)) {
+  for (const match of source.matchAll(/\bhref=(?:"([^"]+)"|'([^']+)'|([^\s>]+))/g)) {
+    const raw = match[1] ?? match[2] ?? match[3];
     const href = raw.replaceAll('&amp;', '&');
     if (/^(?:https?:|mailto:|tel:|data:|javascript:)/i.test(href)) continue;
     const url = new URL(href, `http://docs.local${base}${route}`);
@@ -43,7 +44,8 @@ for (const file of html) {
     if (url.hash && target.endsWith('.html')) {
       const id = decodeURIComponent(url.hash.slice(1));
       const targetHtml = readFileSync(target, 'utf8');
-      assert(targetHtml.includes(`id="${id}"`), `Broken anchor in ${route}: ${href}`);
+      const hasId = targetHtml.includes(`id="${id}"`) || targetHtml.includes(`id='${id}'`) || targetHtml.includes(`id=${id} `) || targetHtml.includes(`id=${id}>`);
+      assert(hasId, `Broken anchor in ${route}: ${href}`);
     }
     links++;
   }

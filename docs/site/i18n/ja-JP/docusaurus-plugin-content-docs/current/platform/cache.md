@@ -1,0 +1,60 @@
+---
+title: Scoped Memory Cache（マルチテナント分離キャッシュ）
+description: 完全な Tenant／Scope キーを自動付与するインメモリキャッシュと、TTL・並列ロード結合（Coalescing）・無効化通知を組み合わせ、マルチテナント間でのキャッシュデータ混在を根本から防ぎます。
+---
+
+> **アーキテクチャ上の位置づけ**：`Application / Platform 読み取りパス` **`[ platform/cache（Scope キー自動付与 + TTL + Load 結合 + 無効化イベント）]`**
+>
+> **事前の推奨事項**：先に[階層型設定の完全サンプル](settings.mdx)（`go run ./platform-services`）を実行し、1 行目の出力 `Tenant cache isolated: true` を確認してください。
+
+## なぜマルチテナントシステムでは通常の `map` や手組みのキャッシュキーを使ってはいけないのか？
+
+マルチテナントの Go アプリケーションでキャッシュキーを手動で連結（例：`fmt.Sprintf("book:%s", id)`）していると、遅かれ早かれセキュリティ事故につながります。
+- `tenant_id` や `scope_id` をキーに入れ忘れる → 顧客 B が顧客 A の機密データを直接読み取ってしまう！
+- 権限に依存するクエリ結果のキーに `principal` と `authority revision` を入れ忘れる → 権限剥奪済みのユーザーが古いキャッシュにヒットし続けてしまう！
+- 高並列下でキャッシュが期限切れになった瞬間、100 件のリクエストが一斉にデータベースへ突き抜ける（Cache Stampede）。
+
+`platform/cache` はこれら 3 つの問題を設計レベルで解消します。
+
+---
+
+## 1. 自動分離されるキャッシュキー構造
+
+キャッシュ作成時に `cache.NewMemory(application, version, capacity)` でアプリケーション名・データ構造バージョン・最大件数上限を明示します。以降は `Get`、`Set`、`Delete`、`Load` に**信頼された context** と `cache.Resource{Module, Kind, ID}` を渡すだけで、フレームワークが完全な分離キーを自動生成します。
+
+```text
+通常リソースキー：application / version / tenant / scope_kind / scope_id / module / kind / id
+Private=true（権限関連結果）：さらに principal_kind / principal_id / authority_revision を付与
+```
+
+- **なぜ `Resource` で `TenantID` を手動入力できないのか？** Tenant と Scope は常に検証済みの `context.Context` から自動取得されるため、人的ミスによる記載漏れや誤指定を完全に防げます。
+- **キャッシュヒット ≠ 権限チェックの省略**：業務処理ではキャッシュ結果を読み取る・返却する前であっても、必ず現在の Permission チェックを実行する必要があります。
+
+---
+
+## 2. 並列スタンピード防止（`Load`）とメモリ保護
+
+- **TTL は 0 より大きい値のみ許可**：`Set` と `Load` はゼロまたは負数の TTL を受け付けません。
+- **値コピー汚染防止と容量上限**：Memory Cache はバイト列のコピーのみを保持します（呼び出し元が元の slice を書き換えてもキャッシュは汚染されません）。`capacity` 上限に達すると、最も有効期限が近いエントリから自動的に破棄されます。
+- **並列ロード結合（Coalescing）**：`Load(ctx, resource, ttl, loader)` を使用すると、同一キーに対して同時に複数のリクエストがミスしても `loader` は 1 回だけ呼ばれ、待機中の他リクエストへ結果が共有されます（各待機リクエストはそれぞれの `ctx` で個別にキャンセル可能です）。`loader` が失敗した場合、エラーや空値がキャッシュに書き込まれることはありません。
+
+---
+
+## 3. 無効化通知（Invalidation）と整合性境界
+
+1. **古いロードの書き戻し防止**：`Delete` でローカルキャッシュを削除すると、「`Delete` より前にすでに開始していた `loader`」の反映もブロックし、遅れて返ってきた古いデータが削除直後のキャッシュを上書きするのを防ぎます。
+2. **ノード間無効化通知**：`NewMemory` には任意で `Publisher` を注入し、`application`／`version`／完全な `Scope` を含む無効化イベントを発行できます。受信側は現在のサービス資格で該当 Scope を再認可したうえで `Apply` を呼び出します（異なるアプリ／バージョン／Scope のイベントは即座に拒否され、`Apply` は対象リソース配下のすべての `principal`/`revision` バリアントを一括削除して再発行は行いません）。
+3. **プロセス間信頼性通知と 0.1.0 の境界**：
+   - `platform/cache` の Memory Adapter 自体には**プロセス間の共有や信頼配送の保証はありません**（プロセス間で確実な無効化が必要な場合は [Outbox](../events/reliable-delivery.md) と併用してください）。**Redis Adapter は現時点（0.1.0）では未提供です**。
+   - データベースコミット後の `cache.Delete` 失敗は**業務トランザクションのロールバックを意味しません**。整合性に極めて敏感な読み取りでは、ソースバージョン照合（[Settings](settings.mdx) の手法）を組み込むか、直接ソース DB を参照してください。
+
+---
+
+## 4. 観測メトリクスとリソース解放
+
+- `Stats()` を呼び出すと `Hits`、`Misses`、`Loads`、`Coalesced`、`Invalidations`、`Evictions` の各カウンタを取得できます（無制限な Tenant／Organization ラベルは持たないため、メトリクス爆発を防ぎます）。
+- 本サービスは常駐バックグラウンド goroutine を起動しないため個別の `Close()` は不要であり、ライフサイクルは作成した組み立てモジュールが所有します。
+
+## 次のステップ
+
+次はバックグラウンドジョブと本番運用の章に進みます。まず **[永続化バックグラウンドジョブ（Jobs）](jobs.md)** から始め、時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びましょう。

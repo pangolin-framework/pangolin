@@ -19,6 +19,8 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 - 「應該怎麼運作」以實作規範為準；「目前實際怎麼運作」由程式碼與同版本的測試證據確認。兩者不一致時指出缺陷，不直接修改規範來合理化實作。
 - 範例、圖表、本檔摘要與正式契約不一致時，修正說明性內容；正式契約有歧義時先釐清並修正唯一來源，不自行採較寬鬆的解讀。
 - 需求語意變更先更新實作規範，再同步案例、交付映射與導覽。需求 ID 不因搬章節、拆 Issue 或延期而重編，也不重用已發布 ID。
+- **正式版發布後版本推進紀律**：每次正式版（例如 `v0.1.0`、`v0.2.0`）發布完成、進入下一世代開發時，必須先向使用者確認下一個預計版號，透過 Docusaurus 原生 `docs:version <prev>` 凍結已發布版本的文件快照（絕不覆蓋已發布版本），再將根目錄 [VERSION](VERSION) 及相應宣告同步升為 `<next>-dev`（例如 `0.2.0-dev`、`0.3.0-dev`）。**`main` 分支上的 hotfix（`v0.x.Z` 修錯）不列入此規則**。
+- **設定驅動跨資料庫部署原則（Configuration-Driven Database Portability）**：業務程式碼、Entity Repository 與 Data Seeding 必須保持 Entity-First 與方言中立（透過 `domain` 能力介面、`persistence/datafilter` 泛型濾鏡、`database.EntityMeta[T]` 與 `seed.EnsureEntities[T, K]`），確保企業應用在**不修改一行程式碼**的前提下，僅靠啟動組態（如 `database.driver = postgres | mysql | sqlite` + `database.DialectFromConfig`）即可靈活切換 SQL 資料庫引擎部署；禁止在 Seed 或跨引擎模組中寫死特定資料庫方言 SQL。**凡涉及資料庫相關模組或資料存取設計的改動，都必須實際針對真實資料庫（PostgreSQL / MySQL / SQLite）執行整合測試驗證，不得僅以 SQL 字串單元測試代替。**
 - 外部技術文件用於查證實作細節；本專案的交易、安全與交付保證由本專案規範決定。
 
 ## 開工前檢查

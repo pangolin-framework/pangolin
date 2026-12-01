@@ -1,0 +1,412 @@
+package database
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/events/inbox"
+	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/observability"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+// ErrCapacity signals bounded outbox/inbox queue admission saturation (HTTP 429).
+var ErrCapacity error = capacityError{}
+
+type capacityError struct{}
+
+func (capacityError) Error() string   { return "EVENT_CAPACITY_EXCEEDED" }
+func (capacityError) Code() string    { return "EVENT_CAPACITY_EXCEEDED" }
+func (capacityError) HTTPStatus() int { return 429 }
+
+//go:embed migrations_postgres/*.sql
+var migrationsPostgres embed.FS
+
+//go:embed migrations_mysql/*.sql
+var migrationsMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationsSQLite embed.FS
+
+// MigrationsFor returns the Outbox/Inbox SQL migrations rooted directly at the
+// SQL files for engine (PostgreSQL, MySQL, or SQLite).
+func MigrationsFor(engine dbport.Engine) fs.FS {
+	switch engine {
+	case dbport.EngineMySQL:
+		sub, _ := fs.Sub(migrationsMySQL, "migrations_mysql")
+		return sub
+	case dbport.EngineSQLite:
+		sub, _ := fs.Sub(migrationsSQLite, "migrations_sqlite")
+		return sub
+	default:
+		sub, _ := fs.Sub(migrationsPostgres, "migrations_postgres")
+		return sub
+	}
+}
+
+// Capacity bounds total retained rows in outbox and inbox queues when positive.
+type Capacity struct{ Outbox, Inbox int }
+
+// Store implements both outbox.Store and inbox.Store across PostgreSQL, MySQL,
+// and SQLite using *sql.DB for worker queue operations and database.Current(ctx)
+// for transactional operations inside an active Unit of Work.
+type Store struct {
+	db       *sql.DB
+	dialect  dbport.Dialect
+	policy   outbox.Policy
+	capacity Capacity
+}
+
+var _ outbox.Store = (*Store)(nil)
+var _ inbox.Store = (*Store)(nil)
+
+func NewStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy) (*Store, error) {
+	if db == nil {
+		return nil, outbox.ErrUnavailable
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	return &Store{db: db, dialect: dialect.Effective(), policy: policy}, nil
+}
+
+func NewBoundedStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy, capacity Capacity) (*Store, error) {
+	if capacity.Outbox <= 0 || capacity.Inbox <= 0 {
+		return nil, ErrCapacity
+	}
+	s, err := NewStore(db, dialect, policy)
+	if err != nil {
+		return nil, err
+	}
+	s.capacity = capacity
+	return s, nil
+}
+
+func (s *Store) outboxTable() string { return s.dialect.Table("pangolin_events", "outbox") }
+func (s *Store) inboxTable() string  { return s.dialect.Table("pangolin_events", "inbox") }
+
+func (s *Store) lockClause() string {
+	if s.dialect.Engine == dbport.EngineSQLite {
+		return ""
+	}
+	return " FOR UPDATE SKIP LOCKED"
+}
+
+func (s *Store) Append(ctx context.Context, e distributed.Envelope, raw []byte) error {
+	encoded, encodeErr := distributed.Encode(e)
+	if encodeErr != nil || !bytes.Equal(encoded, raw) {
+		return errors.Join(inbox.ErrContentConflict, encodeErr)
+	}
+	b, ok := scope.Current(ctx)
+	if !ok || b.Ref != (scope.ScopeRef{TenantID: e.TenantID, Kind: e.ScopeKind, ID: e.ScopeID}) {
+		return scope.ErrDenied
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.dialect
+	tbl := s.outboxTable()
+	if s.capacity.Outbox > 0 {
+		var count int
+		if err := ex.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&count); err != nil {
+			return err
+		}
+		if count >= s.capacity.Outbox {
+			return ErrCapacity
+		}
+	}
+	now := dbport.TimestampParam(d, time.Now().UTC())
+	query := fmt.Sprintf(
+		"INSERT INTO %s(event_id,tenant_id,scope_kind,scope_id,envelope,next_attempt_at,created_at) VALUES(%s)",
+		tbl, d.Placeholders(1, 7),
+	)
+	_, err = ex.Exec(ctx, query, e.ID, e.TenantID, e.ScopeKind, e.ScopeID, raw, now, now)
+	return err
+}
+
+func rollbackSQL(tx *sql.Tx) {
+	_ = tx.Rollback()
+}
+
+func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*outbox.Claim, error) {
+	if worker == "" || p.Validate() != nil || p != s.policy {
+		return nil, outbox.ErrUnavailable
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rollbackSQL(tx)
+	d := s.dialect
+	tbl := s.outboxTable()
+	now := time.Now().UTC()
+	nowParam := dbport.TimestampParam(d, now)
+
+	deadSQL := fmt.Sprintf(
+		"UPDATE %s SET state='dead',lease_token=NULL,locked_until=NULL,last_error='MAX_ATTEMPTS' WHERE attempts >= %s AND ((state='processing' AND locked_until <= %s) OR state='pending')",
+		tbl, d.Placeholder(1), d.Placeholder(2),
+	)
+	deadRes, err := tx.ExecContext(ctx, deadSQL, p.MaxAttempts, nowParam)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := deadRes.RowsAffected(); n > 0 {
+		slog.ErrorContext(ctx, "outbox exhausted delivery attempts", "dead_count", n)
+	}
+
+	selectSQL := fmt.Sprintf(
+		"SELECT event_id,envelope,attempts FROM %s WHERE (state='pending' AND next_attempt_at <= %s) OR (state='processing' AND locked_until <= %s) ORDER BY created_at,event_id LIMIT 1%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), s.lockClause(),
+	)
+	var eventID string
+	var raw []byte
+	var attempts int
+	err = tx.QueryRowContext(ctx, selectSQL, nowParam, nowParam).Scan(&eventID, &raw, &attempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, tx.Commit()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	token := rand.Text()
+	lockedUntil := dbport.TimestampParam(d, now.Add(p.Lease))
+	updateSQL := fmt.Sprintf(
+		"UPDATE %s SET state='processing',lease_token=%s,locked_by=%s,locked_until=%s,attempts=attempts+1 WHERE event_id=%s AND ((state='pending' AND next_attempt_at <= %s) OR (state='processing' AND locked_until <= %s))",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	res, err := tx.ExecContext(ctx, updateSQL, token, worker, lockedUntil, eventID, nowParam, nowParam)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, tx.Commit()
+	}
+	e, err := distributed.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &outbox.Claim{Envelope: e, Token: token, Attempts: attempts + 1}, nil
+}
+
+func (s *Store) Complete(ctx context.Context, c outbox.Claim, success bool, delay time.Duration, code string) error {
+	d := s.dialect
+	tbl := s.outboxTable()
+	now := time.Now().UTC()
+	state := "pending"
+	var sentAt any
+	if success {
+		state = "sent"
+		sentAt = dbport.TimestampParam(d, now)
+	} else if c.Attempts >= s.policy.MaxAttempts {
+		state = "dead"
+	}
+	nextAttempt := dbport.TimestampParam(d, now.Add(delay))
+	updateSQL := fmt.Sprintf(
+		"UPDATE %s SET state=%s,last_error=%s,next_attempt_at=%s,lease_token=NULL,locked_until=NULL,sent_at=%s WHERE event_id=%s AND lease_token=%s AND state='processing'",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	res, err := s.db.ExecContext(ctx, updateSQL, state, code, nextAttempt, sentAt, c.Envelope.ID, c.Token)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return outbox.ErrLeaseLost
+	}
+	return nil
+}
+
+func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelope, raw []byte, producer string) error {
+	if group == "" || producer == "" || producer != e.Producer {
+		return scope.ErrDenied
+	}
+	encoded, encodeErr := distributed.Encode(e)
+	if encodeErr != nil || !bytes.Equal(encoded, raw) {
+		return errors.Join(inbox.ErrContentConflict, encodeErr)
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer rollbackSQL(tx)
+	d := s.dialect
+	tbl := s.inboxTable()
+	if s.capacity.Inbox > 0 {
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&count); err != nil {
+			return err
+		}
+		if count >= s.capacity.Inbox {
+			// Still allow idempotent duplicate of an already-persisted event.
+			var exists int
+			checkSQL := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE consumer_group=%s AND event_id=%s", tbl, d.Placeholder(1), d.Placeholder(2))
+			if err := tx.QueryRowContext(ctx, checkSQL, group, e.ID).Scan(&exists); err != nil {
+				return err
+			}
+			if exists == 0 {
+				return ErrCapacity
+			}
+		}
+	}
+	hash := sha256.Sum256(raw)
+	now := dbport.TimestampParam(d, time.Now().UTC())
+	insertSQL := d.InsertIgnoreSQL(tbl, []string{
+		"consumer_group", "event_id", "tenant_id", "scope_kind", "scope_id",
+		"envelope", "fingerprint", "verified_producer", "next_attempt_at", "created_at",
+	})
+	res, err := tx.ExecContext(ctx, insertSQL, group, e.ID, e.TenantID, e.ScopeKind, e.ScopeID, raw, hash[:], producer, now, now)
+	if err != nil {
+		return err
+	}
+	var stored, storedHash []byte
+	var trusted string
+	selectSQL := fmt.Sprintf(
+		"SELECT envelope,fingerprint,verified_producer FROM %s WHERE consumer_group=%s AND event_id=%s",
+		tbl, d.Placeholder(1), d.Placeholder(2),
+	)
+	if err := tx.QueryRowContext(ctx, selectSQL, group, e.ID).Scan(&stored, &storedHash, &trusted); err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, stored) || !bytes.Equal(hash[:], storedHash) || producer != trusted {
+		return inbox.ErrContentConflict
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		observability.Record(ctx, "inbox_duplicate")
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Candidate(ctx context.Context, group string) (*inbox.Candidate, error) {
+	d := s.dialect
+	tbl := s.inboxTable()
+	now := dbport.TimestampParam(d, time.Now().UTC())
+	selectSQL := fmt.Sprintf(
+		"SELECT event_id,envelope,verified_producer,version,fingerprint FROM %s WHERE consumer_group=%s AND state='pending' AND next_attempt_at <= %s ORDER BY created_at,event_id LIMIT 1",
+		tbl, d.Placeholder(1), d.Placeholder(2),
+	)
+	c := &inbox.Candidate{Group: group}
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, selectSQL, group, now).Scan(&c.ID, &raw, &c.Producer, &c.Version, &c.Fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.Envelope, err = distributed.Decode(raw)
+	return c, err
+}
+
+func (s *Store) Lock(ctx context.Context, c inbox.Candidate) (bool, error) {
+	if err := uow.Check(ctx, true); err != nil {
+		return false, err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return false, err
+	}
+	d := s.dialect
+	tbl := s.inboxTable()
+	e := c.Envelope
+	now := dbport.TimestampParam(d, time.Now().UTC())
+	selectSQL := fmt.Sprintf(
+		"SELECT envelope,fingerprint,verified_producer FROM %s WHERE consumer_group=%s AND event_id=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state='pending' AND version=%s AND next_attempt_at <= %s%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), s.lockClause(),
+	)
+	var raw, hash []byte
+	var producer string
+	err = ex.QueryRow(ctx, selectSQL, c.Group, c.ID, e.TenantID, e.ScopeKind, e.ScopeID, c.Version, now).Scan(&raw, &hash, &producer)
+	if errors.Is(err, dbport.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	encoded, err := distributed.Encode(e)
+	if err != nil {
+		return false, err
+	}
+	actualHash := sha256.Sum256(raw)
+	if !bytes.Equal(raw, encoded) || !bytes.Equal(hash, actualHash[:]) || !bytes.Equal(hash, c.Fingerprint) || producer != c.Producer {
+		return false, inbox.ErrContentConflict
+	}
+	return true, nil
+}
+
+func (s *Store) Processed(ctx context.Context, c inbox.Candidate) error {
+	if err := uow.Check(ctx, true); err != nil {
+		return err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	b, ok := scope.Current(ctx)
+	if !ok || b.Ref != (scope.ScopeRef{TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID}) {
+		return scope.ErrDenied
+	}
+	d := s.dialect
+	tbl := s.inboxTable()
+	now := dbport.TimestampParam(d, time.Now().UTC())
+	updateSQL := fmt.Sprintf(
+		"UPDATE %s SET state='processed',processed_at=%s,version=version+1 WHERE consumer_group=%s AND event_id=%s AND version=%s AND state='pending' AND fingerprint=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
+	)
+	res, err := ex.Exec(ctx, updateSQL, now, c.Group, c.ID, c.Version, c.Fingerprint, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID)
+	if err == nil && res.RowsAffected != 1 {
+		return inbox.ErrContentConflict
+	}
+	return err
+}
+
+func (s *Store) Retry(ctx context.Context, c inbox.Candidate, maxAttempts int, delay time.Duration) error {
+	if maxAttempts <= 0 || delay < 0 || c.Group == "" || c.ID == "" {
+		return inbox.ErrUnavailable
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer rollbackSQL(tx)
+	d := s.dialect
+	e := c.Envelope
+	if d.Engine == dbport.EnginePostgres {
+		if _, err = tx.ExecContext(ctx, `SELECT set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`, e.TenantID, e.ScopeKind, e.ScopeID); err != nil {
+			return err
+		}
+	}
+	tbl := s.inboxTable()
+	nextAttempt := dbport.TimestampParam(d, time.Now().UTC().Add(delay))
+	updateSQL := fmt.Sprintf(
+		// state must be assigned before attempts: MySQL evaluates SET assignments
+		// left to right and later ones see already-updated columns.
+		"UPDATE %s SET state=CASE WHEN attempts+1 >= %s THEN 'dead' ELSE 'pending' END,attempts=attempts+1,next_attempt_at=%s,version=version+1 WHERE consumer_group=%s AND event_id=%s AND state='pending' AND version=%s AND fingerprint=%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	if _, err = tx.ExecContext(ctx, updateSQL, maxAttempts, nextAttempt, c.Group, c.ID, c.Version, c.Fingerprint); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

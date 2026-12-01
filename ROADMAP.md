@@ -9,8 +9,10 @@
 
 - **Minor 版本（`v0.x.0`）採世代主題制**：比照 ABP 等企業級模組化框架的演進節奏，每個 Minor 版本交付一組完整、有感的平台能力或模組群；開發過程在倉庫內拆分為獨立可驗收的 Milestone／工作包推進。
 - **Patch 版本（`v0.x.Z`）嚴格只用於修錯**：最尾號僅保留給 Bug 修正與安全修補，不塞入 Roadmap 新功能。
+- **正式版發布後主動推進開發版號（`-dev`）**：每次正式版發布完成後，須先向維護者確認下一個預計版號，並於開發主線／功能分支將 `VERSION` 及連動宣告更新為 `<next>-dev`（例如 `0.2.0-dev`、`0.3.0-dev`）；**`main` 上的 hotfix（`v0.x.Z`）不列入此規則**。
 - **文件網站可持續演進**：不牽涉 Runtime API 變更的文件修正與多國語言化可隨主線持續更新，並於 Minor 發版時一併定版。
 - **核心不變條件不妥協**：所有新模組皆須遵守顯式依賴注入、受控 `context.Context` / `kernel/ambient` 傳遞、嚴格工作單元與 fail-closed 租戶／Scope 隔離。
+- **設定驅動跨資料庫部署（Configuration-Driven Database Portability）**：框架內建模組、Entity Repository 與 Data Seeding 一律採 Entity-First 與方言中立設計（`domain` 能力介面 + 泛型 `datafilter` + `database.EntityMeta[T]` + `seed.EnsureEntities[T, K]`），確保企業應用**不動程式碼即可透過設定直接切換 PostgreSQL / MySQL / SQLite**，方便客戶依環境靈活部署。
 - **跨選用模組採橋接模組（Bridge Module）**：各選用模組互不相依、未裝即零感知；跨模組整合（如 `ObjectTags × ShareLinks`、`Blob × ObjectVersioning`、`RateLimiting × Organization`）一律以獨立橋接模組接縫。
 - **外部重型 Adapter 採獨立 Go sub-module**：核心 `go.mod` 維持極簡；引入大型第三方 SDK 的可選 Adapter（如 `persistence/bob`、`platform/cache/redis`、`platform/blob/s3`、`modules/identity/oidc`、外部工作流引擎橋接等）以獨立 sub-module 隔離依賴。
 

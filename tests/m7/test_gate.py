@@ -471,10 +471,13 @@ class GateInventoryTestCase(unittest.TestCase):
         names = [name for name in contracts.command(["git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.go"]).splitlines() if name.strip()]
         names = [name for name in names if (ROOT / name).is_file()
                  and ".." not in Path(name).parts and not name.startswith(("..", "/", "\\"))]
-        def nested(name):
+        def ignored_dir(name):
             parts = [part for part in name.split("/") if part]
-            return any((ROOT / Path(*parts[:index + 1]) / "go.mod").is_file() for index in range(len(parts) - 1))
-        expected = sorted({"./" + name.rsplit("/", 1)[0] if "/" in name else "./" for name in names if not nested(name)})
+            return (
+                any((ROOT / Path(*parts[:index + 1]) / "go.mod").is_file() for index in range(len(parts) - 1))
+                or any(part.startswith(("_", ".")) or part == "testdata" for part in parts[:-1])
+            )
+        expected = sorted({"./" + name.rsplit("/", 1)[0] if "/" in name else "./" for name in names if not ignored_dir(name)})
         self.assertEqual(expected, full)
         self.assertIn("./", full)
         self.assertFalse(any(x in {"./examples/basics", "./examples/moduleapp"} or x.startswith(("./examples/basics/", "./examples/moduleapp/")) for x in full))
@@ -696,8 +699,9 @@ class RealtimePreparedGateTestCase(unittest.TestCase):
                 "artifacts": {binary: "0" * 64}}
 
     def _evidence(self, database, child_race):
-        return {"status": "passed", "baseline": "v1.3", "product_version": "0.1.0",
-                "version_scope": "0.1.0-additive", "versions": {"runtime": "0.1.0"},
+        ver = release_manifest.PRODUCT_VERSION
+        return {"status": "passed", "baseline": "v1.3", "product_version": ver,
+                "version_scope": ver + "-additive", "versions": {"runtime": ver},
                 "requirements": 104, "named_subtests": 593, "profiles": 3, "closure": {},
                 "regressions": {}, "critical_packages": [], "template_profiles": ["tenant-only"],
                 "realtime_official_client": {"status": "passed", "profiles": 3, "tests": 3},
@@ -862,7 +866,7 @@ class ReleaseEvidenceImmutabilityTestCase(unittest.TestCase):
         artifact = drills / "drill-summary.json"
         artifact.write_bytes(b"fixture drill artifact\n")
         (drills / "release-drills.json").write_bytes(json.dumps(
-            {"status": "passed", "baseline": "v1.3", "product_version": "0.1.0",
+            {"status": "passed", "baseline": "v1.3", "product_version": release_manifest.PRODUCT_VERSION,
              "commit": COMMIT, "source_sha256": SOURCE, "working_tree_dirty": False,
              "evidence_class": "evidence-ready", "platform": {"GOOS": "windows", "GOARCH": "amd64"},
              "project": "pangolin-m7-fixture", "drills": entries,

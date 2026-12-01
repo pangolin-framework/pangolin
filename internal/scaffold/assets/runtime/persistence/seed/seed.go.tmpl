@@ -1,17 +1,28 @@
-// Package seed executes modular, idempotent data seeding in Module DAG
-// topological order. In multi-tenant deployments, each tenant target receives a
-// freshly bound, trusted security/scope.ScopeRef via a controlled ScopeBinder
-// (and an optional independent ReadWrite UOW), preventing cross-tenant leakage.
+// Package seed executes modular, Entity-First, dialect-neutral, idempotent data
+// seeding in Module DAG topological order.
+//
+// In multi-tenant deployments, each tenant target is detached from any outer
+// UOW and receives a freshly bound, trusted security/scope.ScopeRef via a
+// controlled ScopeBinder. Seed contributors work with strongly-typed domain
+// entities and repository ports (EnsureEntities[T, K]) rather than raw
+// dialect-specific SQL scripts, ensuring compile-time entity safety and
+// configuration-driven portability across PostgreSQL, MySQL, and SQLite.
 package seed
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
+	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/datafilter"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -23,6 +34,9 @@ var (
 	ErrDuplicateContributor = errors.New("SEED_DUPLICATE_CONTRIBUTOR")
 	// ErrMissingScopeBinder reports a scoped target run without a trusted ScopeBinder.
 	ErrMissingScopeBinder = errors.New("SEED_MISSING_SCOPE_BINDER")
+	// ErrInvalidEntity reports an entity that failed domain validation or
+	// versioned entity invariants (e.g. Version <= 0) before seeding.
+	ErrInvalidEntity = errors.New("SEED_INVALID_ENTITY")
 )
 
 // ScopeBinder installs a trusted ScopeRef binding into ctx for each tenant/scope target.
@@ -49,12 +63,33 @@ func TenantTarget(tenantID string) Target {
 	}
 }
 
+// Context carries the bound operation context, target, deterministic UTC clock,
+// configured SQL dialect, and optional DI resolver into a Contributor.
+type Context struct {
+	ctx      context.Context
+	target   Target
+	now      func() time.Time
+	dialect  database.Dialect
+	services di.Resolver
+}
+
+func (c Context) Context() context.Context  { return c.ctx }
+func (c Context) Target() Target            { return c.target }
+func (c Context) Dialect() database.Dialect { return c.dialect }
+func (c Context) Services() di.Resolver     { return c.services }
+func (c Context) Now() time.Time {
+	if c.now != nil {
+		return c.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 // Contributor registers one idempotent seed unit owned by Module.
 type Contributor struct {
 	Name   string
 	Module string
 	Order  int
-	Seed   func(ctx context.Context, target Target) error
+	Seed   func(Context) error
 }
 
 // StepRecord records one planned or executed contributor run.
@@ -84,6 +119,12 @@ type Options struct {
 	// UOW optionally wraps each contributor execution in an independent
 	// ReadWrite Unit of Work.
 	UOW uow.UnitOfWorkManager
+	// Dialect carries the configured SQL dialect (resolved from config/resource).
+	Dialect database.Dialect
+	// Clock optionally supplies a deterministic UTC time source for seeding.
+	Clock func() time.Time
+	// Services optionally exposes the sealed DI resolver to seed contributors.
+	Services di.Resolver
 	// DryRun plans all steps without executing Contributor.Seed functions.
 	DryRun bool
 	// FilterModule optionally restricts execution to a single module name.
@@ -214,7 +255,13 @@ func (r *Runner) Run(ctx context.Context, targets ...Target) (Report, error) {
 			}
 			if !r.opts.DryRun {
 				runFn := func(runCtx context.Context) error {
-					return c.Seed(runCtx, target)
+					return c.Seed(Context{
+						ctx:      runCtx,
+						target:   target,
+						now:      r.opts.Clock,
+						dialect:  r.opts.Dialect,
+						services: r.opts.Services,
+					})
 				}
 				var err error
 				if r.opts.UOW != nil {
@@ -230,4 +277,154 @@ func (r *Runner) Run(ctx context.Context, targets ...Target) (Report, error) {
 		}
 	}
 	return report, nil
+}
+
+// EntityStore is a strongly-typed, dialect-neutral repository port implemented
+// by domain modules for Entity-First seeding.
+type EntityStore[T any, K comparable] interface {
+	ExistsByKey(ctx context.Context, key K) (bool, error)
+	Create(ctx context.Context, entity T) error
+}
+
+// EnsureResult reports how many entities were created vs skipped idempotently.
+type EnsureResult struct {
+	Created  int
+	Skipped  int
+	Restored int
+}
+
+// EnsureOption customizes EnsureEntities behavior.
+type EnsureOption[T any, K comparable] func(*ensureConfig[T, K])
+
+type ensureConfig[T any, K comparable] struct {
+	restoreFn func(ctx context.Context, key K, entity T) (bool, error)
+}
+
+// WithRestoreSoftDeleted enables restoring a matching soft-deleted entity
+// instead of skipping it when T implements domain.SoftDeleteEntity.
+// restoreFn should restore the soft-deleted row if present and return true.
+func WithRestoreSoftDeleted[T any, K comparable](restoreFn func(ctx context.Context, key K, entity T) (bool, error)) EnsureOption[T, K] {
+	return func(c *ensureConfig[T, K]) {
+		c.restoreFn = restoreFn
+	}
+}
+
+var softDeleteType = reflect.TypeFor[domain.SoftDeleteEntity]()
+
+func isSoftDeleteType[T any]() bool {
+	t := reflect.TypeFor[T]()
+	if t == nil {
+		return false
+	}
+	if t.Implements(softDeleteType) {
+		return true
+	}
+	return t.Kind() != reflect.Ptr && reflect.PointerTo(t).Implements(softDeleteType)
+}
+
+func validateEntity[T any](entity T) error {
+	val := any(entity)
+	if val == nil {
+		return fmt.Errorf("%w: nil entity", ErrInvalidEntity)
+	}
+	rv := reflect.ValueOf(entity)
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return fmt.Errorf("%w: nil entity pointer", ErrInvalidEntity)
+	}
+	if ve, ok := val.(domain.VersionedEntity); ok {
+		if err := domain.ValidateExpectedVersion(ve.CurrentVersion()); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidEntity, err)
+		}
+	}
+	if validatable, ok := val.(domain.Validatable); ok {
+		if err := validatable.Validate(); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidEntity, err)
+		}
+	}
+	return nil
+}
+
+// EnsureEntities idempotently seeds strongly-typed domain entities T through
+// store without any dialect-specific SQL.
+//
+// Guarantees:
+//   - Validates every entity (domain.VersionedEntity Version >= 1 and
+//     domain.Validatable) before touching storage.
+//   - When T implements domain.SoftDeleteEntity, checks existence with
+//     datafilter.Disable[domain.SoftDeleteEntity] so intentionally soft-deleted
+//     records are treated as already seeded (preventing unique constraint
+//     collisions or resurrecting admin-deleted rows), unless
+//     WithRestoreSoftDeleted is explicitly provided.
+//   - Treats concurrent database.IsUniqueViolation errors across PostgreSQL,
+//     MySQL, and SQLite as idempotent skips.
+func EnsureEntities[T any, K comparable](
+	ctx context.Context,
+	store EntityStore[T, K],
+	entities []T,
+	keyOf func(T) K,
+	opts ...EnsureOption[T, K],
+) (EnsureResult, error) {
+	if store == nil {
+		return EnsureResult{}, fmt.Errorf("%w: nil EntityStore", ErrInvalidEntity)
+	}
+	if keyOf == nil {
+		return EnsureResult{}, fmt.Errorf("%w: nil keyOf selector", ErrInvalidEntity)
+	}
+	cfg := ensureConfig[T, K]{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	softDeletable := isSoftDeleteType[T]()
+	var res EnsureResult
+
+	for _, entity := range entities {
+		if err := validateEntity(entity); err != nil {
+			return res, err
+		}
+		key := keyOf(entity)
+
+		var exists bool
+		var err error
+		if softDeletable {
+			// Check existence including soft-deleted rows so re-seeding never
+			// collides with unique constraints or silently resurrects deleted data.
+			err = datafilter.Disable[domain.SoftDeleteEntity](ctx, func(allCtx context.Context) error {
+				var checkErr error
+				exists, checkErr = store.ExistsByKey(allCtx, key)
+				return checkErr
+			})
+		} else {
+			exists, err = store.ExistsByKey(ctx, key)
+		}
+		if err != nil {
+			return res, fmt.Errorf("seed check existence for key %v: %w", key, err)
+		}
+		if exists {
+			if softDeletable && cfg.restoreFn != nil {
+				restored, rErr := cfg.restoreFn(ctx, key, entity)
+				if rErr != nil {
+					return res, fmt.Errorf("seed restore soft-deleted key %v: %w", key, rErr)
+				}
+				if restored {
+					res.Restored++
+					continue
+				}
+			}
+			res.Skipped++
+			continue
+		}
+
+		if err := store.Create(ctx, entity); err != nil {
+			if database.IsUniqueViolation(err) {
+				res.Skipped++
+				continue
+			}
+			return res, fmt.Errorf("seed create entity key %v: %w", key, err)
+		}
+		res.Created++
+	}
+	return res, nil
 }

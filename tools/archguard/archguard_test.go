@@ -41,6 +41,12 @@ func allowed(e E) {
 }
 `)
 
+	write("modules/catalog/seed.go", `package catalog
+type E interface{ Exec(string) }
+func badSeed(e E) {
+	e.Exec("INSERT INTO categories(code) VALUES ($1) ON CONFLICT DO NOTHING")
+}
+`)
 	violations, err := archguard.Check(archguard.Config{
 		RootDir:          root,
 		ModulePath:       "example.com/app",
@@ -68,6 +74,9 @@ func allowed(e E) {
 	}
 	if gotRules["DATAFILTER_SOFT_DELETE_ESCAPE"] != 1 {
 		t.Fatalf("expected 1 DATAFILTER_SOFT_DELETE_ESCAPE (escape hatch should suppress second), got %+v", gotRules)
+	}
+	if gotRules["SEED_NO_DIALECT_SQL"] != 1 {
+		t.Fatalf("expected 1 SEED_NO_DIALECT_SQL, got %+v", gotRules)
 	}
 }
 

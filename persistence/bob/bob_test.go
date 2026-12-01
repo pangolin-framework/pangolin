@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pangobob "github.com/pangolin-framework/pangolin/persistence/bob"
+	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/datafilter"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -108,7 +109,7 @@ func TestBobExecutorWithUOWOwnerAndSoftDeleteMods(t *testing.T) {
 		}
 
 		// 2. Disabling SoftDelete reveals b2 for t-a, but NEVER leaks t-b's b3.
-		allCtx, err := datafilter.WithDisabled(txCtx, datafilter.SoftDelete)
+		allCtx, err := datafilter.WithDisabled[domain.SoftDeleteEntity](txCtx)
 		if err != nil {
 			return err
 		}

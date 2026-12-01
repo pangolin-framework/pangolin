@@ -7,12 +7,14 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"regexp"
 	"sync"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -33,9 +35,18 @@ func valid(r Record) bool {
 }
 
 // Recorder uses only the active write executor. Required audit failure fails UOW.
-type Recorder struct{}
+// A zero-value Recorder defaults to PostgreSQL dialect for backward compatibility;
+// use NewRecorder(dialect) for configuration-driven multi-database deployments.
+type Recorder struct {
+	Dialect database.Dialect
+}
 
-func (Recorder) Record(ctx context.Context, r Record) error {
+// NewRecorder returns a transactional audit Recorder configured for dialect.
+func NewRecorder(dialect database.Dialect) Recorder {
+	return Recorder{Dialect: dialect.Effective()}
+}
+
+func (rec Recorder) Record(ctx context.Context, r Record) error {
 	if !valid(r) {
 		return ErrInvalid
 	}
@@ -43,11 +54,32 @@ func (Recorder) Record(ctx context.Context, r Record) error {
 	if !ok {
 		return scope.ErrDenied
 	}
-	ex, err := postgres.Current(ctx, true)
+	ex, err := database.Current(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = ex.Exec(ctx, `INSERT INTO pangolin_audit.records(id,tenant_id,scope_kind,scope_id,principal_kind,principal_id,action,resource,result,trace,duration_ns) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, rand.Text(), b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, r.Action, r.Resource, r.Result, r.Trace, int64(r.Duration))
+	d := rec.Dialect.Effective()
+	query := fmt.Sprintf(
+		"INSERT INTO %s(id,tenant_id,scope_kind,scope_id,principal_kind,principal_id,action,resource,result,trace,duration_ns,at) VALUES(%s)",
+		d.Table("pangolin_audit", "records"),
+		d.Placeholders(1, 12),
+	)
+	_, err = ex.Exec(
+		ctx,
+		query,
+		rand.Text(),
+		b.Ref.TenantID,
+		b.Ref.Kind,
+		b.Ref.ID,
+		b.Principal.Kind,
+		b.Principal.ID,
+		r.Action,
+		r.Resource,
+		r.Result,
+		r.Trace,
+		int64(r.Duration),
+		database.TimestampParam(d, time.Now().UTC()),
+	)
 	return err
 }
 
@@ -94,3 +126,25 @@ func (l *SecurityLog) Write(ctx context.Context, r Record) error {
 
 //go:embed migrations/*.sql
 var Migrations embed.FS
+
+//go:embed migrations_mysql/*.sql
+var migrationsMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationsSQLite embed.FS
+
+// MigrationsFor returns the audit SQL migrations rooted directly at the SQL
+// files for engine (PostgreSQL, MySQL, or SQLite).
+func MigrationsFor(engine database.Engine) fs.FS {
+	switch engine {
+	case database.EngineMySQL:
+		sub, _ := fs.Sub(migrationsMySQL, "migrations_mysql")
+		return sub
+	case database.EngineSQLite:
+		sub, _ := fs.Sub(migrationsSQLite, "migrations_sqlite")
+		return sub
+	default:
+		sub, _ := fs.Sub(Migrations, "migrations")
+		return sub
+	}
+}

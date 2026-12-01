@@ -1,0 +1,109 @@
+---
+title: Layered Settings and Features (Settings)
+description: Run a complete example with zero external dependencies to master panGOlin's 5-to-7-layer settings inheritance resolution, JSON array setting keys, updates, and cache version convergence.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/platform-services.go';
+
+> **Where you are in the architecture**: `Runtime Platform Services` **`[ platform/settings (5–7 layer dynamic preferences & product settings) + platform/cache (version-verified cache) ]`**
+>
+> **Recommended prerequisites**: First distinguish between startup configuration ([kernel/config](../fundamentals/configuration.mdx)), which handles "how the process boots," and **`platform/settings`** on this page, which handles "dynamic preferences and product rules per tenant, organization, and user after the system is running."
+
+## Why Do Multi-Tenant Products Need "Layered Settings"?
+
+SaaS systems commonly face requirements like this: the site-wide default theme is light, Company A (Tenant) wants dark blue, one department underneath (Organization) has its own setting, and employee Alice wants to override it with a personal preference. Scattering `if/else` lookups across services makes maintenance painful and risks cross-tenant data leaks when a cache forgets to isolate by tenant.
+
+panGOlin consolidates layered resolution, version verification, and tenant isolation inside `platform/settings`.
+
+---
+
+## 1. Run the Complete Platform Services Example (No Docker or DB Required)
+
+Switch to **`pangolin/examples/basics`** in the example repository and run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./platform-services
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./platform-services
+```
+
+</TabItem>
+</Tabs>
+
+This program verifies **Scoped Cache, 5-layer Settings resolution, JSON array keys, Feature Quota ceilings, Permission precedence, and version convergence after a cache notification failure** all in one run, producing 8 lines of output:
+
+```text
+Tenant cache isolated: true
+Tenant setting: "blue"
+JSON array setting: "mail"
+Setting layers: [user tenant global config default]
+Effective quota: 10
+Feature cannot grant permission: true
+Stored update despite notification failure: true
+Version converged: true
+```
+
+The full source is shown below (with step-by-step comments; you can also paste it into your own project's `main.go` to run):
+
+<CodeBlock language="go" title="examples/basics/platform-services/main.go">{source}</CodeBlock>
+
+> **Security boundary reminder**: `demoContext` in this example is strictly for local CLI learning; real HTTP/Job/Consumer flows must authenticate identity, Tenant, and Scope through trusted entrypoints and never construct authorization from a request body.
+
+---
+
+## 2. In What Order Are Settings Resolved? (5-to-7-Layer Precedence)
+
+When a value is missing, resolution falls back from highest precedence to lowest. Note that **`Config`** (from read-only startup config files/JSON) and **`Global`** (runtime-updatable global storage) are two distinct layers:
+
+```text
+[ Tenant-only mode (base 5 layers) ]
+  High ──▶ User-in-Tenant ──▶ Tenant ──▶ Global ──▶ Config ──▶ Default ◀── Low
+
+[ Organization-enabled mode (full up to 7 layers) ]
+  High ──▶ User-in-Scope ──▶ Organization ──▶ Parent Enterprise (if any) ──▶ Tenant ──▶ Global ──▶ Config ──▶ Default ◀── Low
+```
+
+| Current Scope | Full Resolution Order (Highest to Lowest) |
+|---|---|
+| `tenant` | User-in-Tenant → Tenant → Global → Config → Default |
+| `org.enterprise` | User-in-Scope → Enterprise → Tenant → Global → Config → Default |
+| `org.organization` | User-in-Scope → Organization → Current Enterprise (none for standalone Org) → Tenant → Global → Config → Default |
+
+### Key Rules
+1. **Inheritance must be explicitly enabled**: Resolution walks upward to parent layers only when `settings.Definition` sets `Inherit: true`; keys without inheritance check only the current User/Scope and Default. A user's setting in Org A never leaks into Org B.
+2. **Neutral Ancestry injection**: Settings does not hard-couple to the organization module. If your project enables organizations, pass the assembled `organization.Store` as the `ancestry` parameter to `settings.New` to query the current parent layer; `tenant-only` projects simply pass `nil`.
+3. **Input validation and error handling**: `Definition.Validate` validates value formats; unknown keys, invalid values, missing trusted Scope, or authoritative source failures all return explicit errors. `Resolve` returns the final `Value`, `Version`, and precedence-ordered `Candidates` (used by Features for ceiling calculation).
+
+---
+
+## 3. How Are Settings Updated and Cache Notification Failures Handled?
+
+- **Admin Port vs. User updates**: `MemoryProvider.Put` is a low-level write intended for wiring and admin usage (never pass unvalidated HTTP-layer DTOs directly to it). Regular user updates always call `Service.Update`, which checks the `settings.write` permission first and allows modifying only the current exact Scope.
+- **Notification failure does not mean write failure**: `Update` saves the new value and increments the version number before sending cache invalidation notifications. Even if notification fails, the source data was already persisted—in this case `Update` returns a **non-zero version and an error**, signaling callers to reconcile against the latest state.
+- **Version verification prevents stale cache leftovers**: Even on a Scoped Cache hit, `Resolve` verifies the version and resolution layer against the source's atomic Snapshot (and never falls back to unverified stale values when the source fails). As shown in the last two lines of the example, even when cache invalidation notification fails, the next `Resolve` still converges to the latest value `"cream"`!
+- **Persistence note**: `MemoryProvider` lives solely in a single process's memory; cross-process persistence requires implementing a custom `Provider` (ensuring `Read` returns candidate values and versions from the same atomic Snapshot).
+
+---
+
+## 4. Flattening Rules for JSON Startup Setting Keys (Config Layer)
+
+JSON configuration is parsed into the Config layer via `config.ParseJSON`. For example, `{"Settings":{"Channels":[{"Name":"mail"}]}}` flattens to `Settings:Channels:0:Name`, corresponding to the setting name `Channels:0:Name`:
+- Array indices start at `0`, and nested arrays are always separated by colons `:`. `Settings` looks up `Settings:` plus the full name without splitting dots inside keys such as `App.Mailing.Smtp.Host` (dots are literal characters, distinct from colon paths for nested objects).
+- JSON key matching is case-insensitive; duplicate keys or flattening collisions are rejected immediately.
+- Type handling follows .NET 10 conventions: `null` and empty objects produce no string entry, empty arrays yield an empty string, `bool` becomes `True`/`False`, and numbers preserve their raw literal strings. The configuration provider returns JSON strings by default without guessing types.
+
+## Next Steps
+
+- Continue to **[Features and Quotas](features.md)** to learn how to enforce upper quota ceilings that lower layers cannot bypass after Permission allows access using `Ceiling: true`.
+- Then read **[Scoped Memory Cache](cache.md)** to apply the same multi-tenant isolated caching to your own business data.

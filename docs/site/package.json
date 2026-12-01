@@ -1,6 +1,6 @@
 {
   "name": "pangolin-framework-docs",
-  "version": "0.1.0",
+  "version": "0.2.0-dev",
   "private": true,
   "description": "panGOlin Framework 官方版本化文件",
   "engines": {"node": ">=22 <23"},
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@docusaurus/core": "3.10.2",
+    "@docusaurus/faster": "3.10.2",
     "@docusaurus/preset-classic": "3.10.2",
     "@docusaurus/theme-common": "3.10.2",
     "@easyops-cn/docusaurus-search-local": "0.55.3",

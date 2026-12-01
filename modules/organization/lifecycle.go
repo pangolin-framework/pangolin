@@ -3,11 +3,10 @@ package organization
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
 )
 
 // JoinAsOwner is an explicit audited governance operation, never an implicit
@@ -23,12 +22,14 @@ func (s *Store) JoinAsOwner(ctx context.Context, c contracts.Command) error {
 		if err := s.activeTarget(work, c.Target); err != nil {
 			return nil, err
 		}
-		ex, err := executor(work, true)
+		oe, err := executor(work, true)
 		if err != nil {
 			return nil, err
 		}
+		d := oe.dialect
 		var parent *string
-		if err = ex.QueryRow(work, `SELECT enterprise_id FROM pangolin_organization.organizations WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, c.Target.TenantID, c.Target.ID).Scan(&parent); err != nil {
+		selQ := fmt.Sprintf("SELECT enterprise_id FROM %s WHERE tenant_id=%s AND id=%s%s", oe.tbl("pangolin_organization", "organizations"), d.Placeholder(1), d.Placeholder(2), oe.forUpdate())
+		if err = oe.ex.QueryRow(work, selQ, c.Target.TenantID, c.Target.ID).Scan(&parent); err != nil {
 			return nil, err
 		}
 		if parent == nil {
@@ -45,7 +46,7 @@ func (s *Store) JoinAsOwner(ctx context.Context, c contracts.Command) error {
 		if err = s.targetPermission(work, b, ref, "enterprise.organization.join-as-owner"); err != nil {
 			return nil, err
 		}
-		if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.organization_memberships(tenant_id,organization_id,principal_kind,principal_id,role) VALUES($1,$2,$3,$4,'owner') ON CONFLICT(tenant_id,organization_id,principal_kind,principal_id) DO UPDATE SET role='owner',state='active',version=pangolin_organization.organization_memberships.version+1`, c.Target.TenantID, c.Target.ID, b.Principal.Kind, b.Principal.ID); err != nil {
+		if _, err = upsertRole(work, oe, "organization_memberships", "organization_id", c.Target.TenantID, c.Target.ID, b.Principal, "owner"); err != nil {
 			return nil, err
 		}
 		if err = owner(work, c.Target, b.Principal, true); err != nil {
@@ -59,20 +60,31 @@ func (s *Store) JoinAsOwner(ctx context.Context, c contracts.Command) error {
 	})
 	return err
 }
+
 func (s *Store) activeTarget(ctx context.Context, ref scope.ScopeRef) error {
-	ex, err := executor(ctx, false)
+	oe, err := executor(ctx, false)
 	if err != nil {
 		return err
 	}
-	var active bool
-	err = ex.QueryRow(ctx, `SELECT c.state='active' AND o.state='active' AND EXISTS(SELECT 1 FROM pangolin_organization.owners own JOIN pangolin_security.tenant_memberships tm ON tm.tenant_id=own.tenant_id AND tm.principal_kind=own.principal_kind AND tm.principal_id=own.principal_id WHERE own.tenant_id=c.tenant_id AND own.scope_kind=c.scope_kind AND own.scope_id=c.scope_id AND own.state='active' AND tm.state='active') FROM pangolin.resource_scopes c JOIN pangolin_organization.organizations o ON o.tenant_id=c.tenant_id AND o.id=c.scope_id WHERE c.tenant_id=$1 AND c.scope_kind=$2 AND c.scope_id=$3`, ref.TenantID, ref.Kind, ref.ID).Scan(&active)
-	if errors.Is(err, pgx.ErrNoRows) {
+	d := oe.dialect
+	var scopeState, orgState string
+	var validOwners int
+	q := fmt.Sprintf(
+		"SELECT c.state,o.state,(SELECT COUNT(*) FROM %s own JOIN %s tm ON tm.tenant_id=own.tenant_id AND tm.principal_kind=own.principal_kind AND tm.principal_id=own.principal_id WHERE own.tenant_id=c.tenant_id AND own.scope_kind=c.scope_kind AND own.scope_id=c.scope_id AND own.state='active' AND tm.state='active') FROM %s c JOIN %s o ON o.tenant_id=c.tenant_id AND o.id=c.scope_id WHERE c.tenant_id=%s AND c.scope_kind=%s AND c.scope_id=%s",
+		oe.tbl("pangolin_organization", "owners"),
+		oe.tbl("pangolin_security", "tenant_memberships"),
+		oe.tbl("pangolin", "resource_scopes"),
+		oe.tbl("pangolin_organization", "organizations"),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
+	err = oe.ex.QueryRow(ctx, q, ref.TenantID, ref.Kind, ref.ID).Scan(&scopeState, &orgState, &validOwners)
+	if isNoRows(err) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if !active {
+	if scopeState != "active" || orgState != "active" || validOwners <= 0 {
 		return scope.ErrDenied
 	}
 	return nil
@@ -94,12 +106,15 @@ func (s *Store) Recover(ctx context.Context, c contracts.Command, p scope.Princi
 		if _, err := s.options.Tenants.Check(work, p, c.Target.TenantID); err != nil {
 			return nil, err
 		}
-		ex, err := executor(work, true)
+		oe, err := executor(work, true)
 		if err != nil {
 			return nil, err
 		}
+		d := oe.dialect
+		scopesTbl := oe.tbl("pangolin", "resource_scopes")
 		var state string
-		if err = ex.QueryRow(work, `SELECT state FROM pangolin.resource_scopes WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3`, c.Target.TenantID, c.Target.Kind, c.Target.ID).Scan(&state); err != nil {
+		selQ := fmt.Sprintf("SELECT state FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s", scopesTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3))
+		if err = oe.ex.QueryRow(work, selQ, c.Target.TenantID, c.Target.Kind, c.Target.ID).Scan(&state); err != nil {
 			return nil, err
 		}
 		if state == "archived" {
@@ -109,20 +124,22 @@ func (s *Store) Recover(ctx context.Context, c contracts.Command, p scope.Princi
 		if c.Target.Kind == contracts.EnterpriseKind {
 			table, column = "enterprise_roles", "enterprise_id"
 		}
-		if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.`+table+`(tenant_id,`+column+`,principal_kind,principal_id,role) VALUES($1,$2,$3,$4,'owner') ON CONFLICT(tenant_id,`+column+`,principal_kind,principal_id) DO UPDATE SET role='owner',state='active',version=pangolin_organization.`+table+`.version+1`, c.Target.TenantID, c.Target.ID, p.Kind, p.ID); err != nil {
+		if _, err = upsertRole(work, oe, table, column, c.Target.TenantID, c.Target.ID, p, "owner"); err != nil {
 			return nil, err
 		}
 		if err = owner(work, c.Target, p, true); err != nil {
 			return nil, err
 		}
-		if _, err = ex.Exec(work, `UPDATE pangolin.resource_scopes SET state='active' WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3 AND state<>'archived'`, c.Target.TenantID, c.Target.Kind, c.Target.ID); err != nil {
+		updScopes := fmt.Sprintf("UPDATE %s SET state='active' WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state<>'archived'", scopesTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3))
+		if _, err = oe.ex.Exec(work, updScopes, c.Target.TenantID, c.Target.Kind, c.Target.ID); err != nil {
 			return nil, err
 		}
 		scopeTable := "organizations"
 		if c.Target.Kind == contracts.EnterpriseKind {
 			scopeTable = "enterprises"
 		}
-		if _, err = ex.Exec(work, `UPDATE pangolin_organization.`+scopeTable+` SET state='active' WHERE tenant_id=$1 AND id=$2`, c.Target.TenantID, c.Target.ID); err != nil {
+		updTarget := fmt.Sprintf("UPDATE %s SET state='active' WHERE tenant_id=%s AND id=%s", oe.tbl("pangolin_organization", scopeTable), d.Placeholder(1), d.Placeholder(2))
+		if _, err = oe.ex.Exec(work, updTarget, c.Target.TenantID, c.Target.ID); err != nil {
 			return nil, err
 		}
 		version, err := bump(work, c.Target)

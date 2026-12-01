@@ -19,14 +19,19 @@ module.exports = {
   organizationName: 'pangolin-framework',
   projectName: 'pangolin',
   trailingSlash: true,
+  future: {
+    v4: true,
+    faster: true,
+  },
   onBrokenLinks: 'throw',
   markdown: {hooks: {onBrokenMarkdownLinks: 'throw', onBrokenMarkdownImages: 'throw'}},
   i18n: {
     defaultLocale: 'zh-Hant',
-    locales: ['zh-Hant', 'en'],
+    locales: ['zh-Hant', 'en', 'ja-JP'],
     localeConfigs: {
       'zh-Hant': {label: '繁體中文'},
       en: {label: 'English'},
+      'ja-JP': {label: '日本語'},
     },
   },
   customFields: {...version, docsPath},
@@ -43,7 +48,7 @@ module.exports = {
     theme: {customCss: './src/css/custom.css'},
   }]],
   themes: [['@easyops-cn/docusaurus-search-local', {
-    hashed: 'filename', language: ['en', 'zh'], docsDir: 'content',
+    hashed: 'filename', language: ['en', 'zh', 'ja'], docsDir: 'content',
     indexBlog: false, indexPages: true, highlightSearchTermsOnTargetPage: true,
     searchBarPosition: 'right', searchResultLimits: 8,
   }]],
