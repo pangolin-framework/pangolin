@@ -4,9 +4,14 @@ package portability_test
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -17,21 +22,69 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 )
 
+func replacePGDatabase(rawDSN, dbName string) (string, error) {
+	u, err := url.Parse(rawDSN)
+	if err != nil {
+		return "", err
+	}
+	u.Path = "/" + dbName
+	return u.String(), nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func ensureMySQLParseTime(dsn string) string {
+	if strings.Contains(dsn, "parseTime=") {
+		return dsn
+	}
+	if strings.Contains(dsn, "?") {
+		return dsn + "&parseTime=true"
+	}
+	return dsn + "?parseTime=true"
+}
+
 // TestRealThreeDatabasesFullPlatformPortability verifies EVERY neutralized
 // platform module (migration, tenancy, audit, idempotency, events Outbox/Inbox,
 // jobs, and modules/organization) against live PostgreSQL, MySQL, and SQLite
 // instances using identical code driven solely by config ("database.driver").
 func TestRealThreeDatabasesFullPlatformPortability(t *testing.T) {
 	t.Run("postgres", func(t *testing.T) {
-		dsn := os.Getenv("PANGOLIN_TEST_POSTGRES_DSN")
-		if dsn == "" {
-			dsn = os.Getenv("PANGOLIN_TEST_PG_DSN")
-		}
-		if dsn == "" {
-			t.Skip("PANGOLIN_TEST_POSTGRES_DSN / PANGOLIN_TEST_PG_DSN not set")
-		}
 		ctx := context.Background()
-		pool, err := pgxpool.New(ctx, dsn)
+		explicitDSN := os.Getenv("PANGOLIN_TEST_POSTGRES_DSN")
+		if explicitDSN == "" {
+			explicitDSN = os.Getenv("PANGOLIN_TEST_PG_DSN")
+		}
+		targetDSN := explicitDSN
+		if targetDSN == "" {
+			adminDSN := os.Getenv("PANGOLIN_M1_ADMIN_DSN")
+			if adminDSN == "" {
+				adminDSN = "postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15542/pangolin_m0?sslmode=disable"
+			}
+			// Create an isolated temporary database so we never interfere with pangolin_m0.
+			bootstrapPool, err := pgxpool.New(ctx, adminDSN)
+			if err != nil {
+				t.Fatalf("pgxpool.New(admin): %v", err)
+			}
+			dbName := "portability_" + randomHex(8)
+			if _, err := bootstrapPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %q`, dbName)); err != nil {
+				bootstrapPool.Close()
+				t.Fatalf("CREATE DATABASE %s: %v", dbName, err)
+			}
+			t.Cleanup(func() {
+				_, _ = bootstrapPool.Exec(context.Background(), fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, dbName))
+				bootstrapPool.Close()
+			})
+			targetDSN, err = replacePGDatabase(adminDSN, dbName)
+			if err != nil {
+				t.Fatalf("replacePGDatabase: %v", err)
+			}
+		}
+
+		pool, err := pgxpool.New(ctx, targetDSN)
 		if err != nil {
 			t.Fatalf("pgxpool.New: %v", err)
 		}
@@ -73,8 +126,13 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 	t.Run("mysql", func(t *testing.T) {
 		dsn := os.Getenv("PANGOLIN_TEST_MYSQL_DSN")
 		if dsn == "" {
-			t.Skip("PANGOLIN_TEST_MYSQL_DSN not set")
+			dsn = os.Getenv("PANGOLIN_DATABASE_MYSQL_DSN")
 		}
+		if dsn == "" {
+			dsn = "pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts?parseTime=true"
+		}
+		dsn = ensureMySQLParseTime(dsn)
+
 		db, err := sql.Open("mysql", dsn)
 		if err != nil {
 			t.Fatalf("sql.Open mysql: %v", err)
@@ -82,12 +140,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		defer db.Close()
 		db.SetMaxOpenConns(8)
 
-		ctx := context.Background()
-		// Clean any previous tables for idempotent reruns.
-		if _, err := db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
-			t.Fatalf("mysql disable fk checks: %v", err)
-		}
-		for _, tbl := range []string{
+		tables := []string{
 			"pangolin_jobs_jobs",
 			"pangolin_idempotency_results",
 			"pangolin_events_inbox",
@@ -103,14 +156,25 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_audit_records",
 			"pangolin_security_tenant_memberships",
 			"pangolin_goose_db_version",
-		} {
-			if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+tbl+"`"); err != nil {
-				t.Fatalf("mysql drop %s: %v", tbl, err)
+		}
+		dropAll := func(ctx context.Context) error {
+			if _, err := db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
+				return err
 			}
+			for _, tbl := range tables {
+				if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+tbl+"`"); err != nil {
+					return err
+				}
+			}
+			_, err := db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1")
+			return err
 		}
-		if _, err := db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1"); err != nil {
-			t.Fatalf("mysql enable fk checks: %v", err)
+
+		ctx := context.Background()
+		if err := dropAll(ctx); err != nil {
+			t.Fatalf("mysql clean tables: %v", err)
 		}
+		t.Cleanup(func() { _ = dropAll(context.Background()) })
 
 		res, err := mysql.Wrap(db, "mysql-platform")
 		if err != nil {

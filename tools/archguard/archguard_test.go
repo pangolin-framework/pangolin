@@ -24,8 +24,20 @@ func TestArchguardDetectsViolationsAndHonorsEscapeHatches(t *testing.T) {
 	}
 
 	write("domain/book.go", `package domain
-import _ "database/sql"
+import (
+	_ "database/sql"
+	_ "net/http"
+	_ "example.com/app/persistence/postgres"
+)
 type Book struct{}
+`)
+	write("application/service.go", `package application
+import (
+	_ "net/http"
+	_ "example.com/app/persistence/mysql"
+	_ "github.com/jackc/pgx/v5"
+)
+type Service struct{}
 `)
 	write("modules/catalog/repo.go", `package catalog
 import "database/sql"
@@ -59,12 +71,15 @@ func badSeed(e E) {
 	gotRules := map[string]int{}
 	for _, v := range violations {
 		gotRules[v.Rule]++
-		if v.Remediation == "" {
-			t.Fatalf("violation missing actionable remediation: %s", v.String())
+		if v.String() == "" || v.Remediation == "" {
+			t.Fatalf("violation missing string/remediation: %s", v.String())
 		}
 	}
-	if gotRules["LAYER_DOMAIN_PURITY"] != 1 {
-		t.Fatalf("expected 1 LAYER_DOMAIN_PURITY, got %+v", gotRules)
+	if gotRules["LAYER_DOMAIN_PURITY"] != 3 {
+		t.Fatalf("expected 3 LAYER_DOMAIN_PURITY, got %+v", gotRules)
+	}
+	if gotRules["LAYER_APPLICATION_BOUNDARY"] != 2 {
+		t.Fatalf("expected 2 LAYER_APPLICATION_BOUNDARY, got %+v", gotRules)
 	}
 	if gotRules["UOW_NO_RAW_DB_OPEN"] != 1 {
 		t.Fatalf("expected 1 UOW_NO_RAW_DB_OPEN, got %+v", gotRules)

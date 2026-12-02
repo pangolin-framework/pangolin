@@ -107,3 +107,69 @@ func TestEnvSourceRejectsInvalidStyle(t *testing.T) {
 		t.Fatalf("expected ErrInvalidEnvStyle, got %v", err)
 	}
 }
+
+func TestEnvSourceFromOSAndEdgeCases(t *testing.T) {
+	t.Setenv("PANGOLIN_TEST_OS__APP__NAME", "demo")
+	src, err := config.EnvSourceFromOS(config.EnvOptions{
+		Prefix: "PANGOLIN_TEST_OS__",
+		Style:  config.EnvStyleDoubleUnderscoreUpper,
+	})
+	if err != nil {
+		t.Fatalf("EnvSourceFromOS: %v", err)
+	}
+	if src.Values["app.name"] != "demo" {
+		t.Fatalf("unexpected OS env value: %+v", src.Values)
+	}
+
+	// Empty prefix, malformed entries, blank key, case-insensitive dotnet prefix,
+	// KnownKeys matching in all three styles, and custom separator.
+	src, err = config.EnvSource(
+		[]string{"NOEQUALS", "=novalue", "pAng__Db__Host=pg", "pAng__=empty", "OTHER=skip"},
+		config.EnvOptions{
+			Prefix:    "PANG__",
+			Style:     config.EnvStyleDotNet,
+			KnownKeys: []string{"db.host"},
+		},
+	)
+	if err != nil {
+		t.Fatalf("EnvSource dotnet known keys: %v", err)
+	}
+	if src.Values["db.host"] != "pg" {
+		t.Fatalf("expected canonical db.host=pg, got %+v", src.Values)
+	}
+
+	// Double-underscore with KnownKeys & mixed case.
+	src, err = config.EnvSource(
+		[]string{"APP__Db__Host=mysql", "APP__   =blank"},
+		config.EnvOptions{
+			Prefix:    "APP__",
+			Style:     config.EnvStyleDoubleUnderscoreUpper,
+			KnownKeys: []string{"db:host"},
+		},
+	)
+	if err != nil || src.Values["db:host"] != "mysql" {
+		t.Fatalf("double underscore known key: src=%+v err=%v", src.Values, err)
+	}
+
+	// UpperSnake without KnownKeys and with custom separator.
+	src, err = config.EnvSource(
+		[]string{"DB_HOST=localhost"},
+		config.EnvOptions{
+			Style:     config.EnvStyleUpperSnake,
+			Separator: "/",
+		},
+	)
+	if err != nil || src.Values["db/host"] != "localhost" {
+		t.Fatalf("upper_snake custom sep: src=%+v err=%v", src.Values, err)
+	}
+
+	// KnownKeys collision under upper_snake fails closed.
+	_, err = config.EnvSource(nil, config.EnvOptions{
+		Style:     config.EnvStyleUpperSnake,
+		Separator: "-",
+		KnownKeys: []string{"a.b", "a-b"},
+	})
+	if !errors.Is(err, config.ErrDuplicateEnvKey) {
+		t.Fatalf("expected ErrDuplicateEnvKey for colliding KnownKeys, got %v", err)
+	}
+}

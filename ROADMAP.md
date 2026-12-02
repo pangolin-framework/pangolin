@@ -31,7 +31,7 @@
 
 ## `v0.2.0` — 平台底層補強、即時通訊與 AI 工程護欄
 
-**主題**：把 `v0.1.0` 的骨幹打磨成「工程師好上手、AI 代理不易寫歪、具備 SQL-First 輕量資料基座與即時通訊」的完整底盤。
+**主題**：把 `v0.1.0` 的骨幹打磨成「工程師好上手、AI 代理不易寫歪、具備 Entity-First 跨三庫資料基座與即時通訊」的完整底盤。
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|
@@ -49,8 +49,8 @@
 
 - **不綁定重型 ORM，也不做任意 SQL AST 攔截改寫**：GORM 反射黑箱與隱式狀態違背顯式與防 AI 跑偏原則；Ent 接管 Driver/Client/Migration 會架空現有 `persistence/uow` 與 `goose`；攔截 `Executor.Query` 改寫 SQL AST 在無 ORM 多引擎下語意風險過高（CGO、`LEFT JOIN`、CTE）。
 - **雙層共存定位（兼顧跨三引擎與 `IQueryable` 組合體感）**：
-  - **框架核心與內建模組（跨 PG / MySQL / SQLite）**：共用自建的 `persistence/datafilter` + 方言中立 `QuerySpec` / `WhereBuilder`（建在既有 `database.Dialect` 上），避免 `bob` 三方言型別不互通導致內建模組維護三份程式碼。
-  - **業務應用層（單一資料庫專案）**：提供官方可選 `persistence/bob` Adapter，以 `QueryMod` 實現跨 Service 查詢組合並透過 `ContextualMods` 防止 DataFilter 逃逸；同時保留 `sqlc` 與輕量 `QuerySpec` 供自由選擇。
+  - **框架核心與內建模組（跨 PG / MySQL / SQLite）**：共用自建的 `domain` 能力介面 + 泛型 `persistence/datafilter` + 方言中立 `database.EntityMeta[T]` / `WhereBuilder`（建在既有 `database.Dialect` 上），避免 `bob` 三方言型別不互通導致內建模組維護三份程式碼。
+  - **業務應用層（單一資料庫專案）**：提供官方可選 `persistence/bob` Adapter，以 `QueryMod` 實現跨 Service 查詢組合並透過 `ContextualMods` 防止 DataFilter 逃逸；同時保留 `sqlc` 與輕量 `EntityMeta[T]` 供自由選擇。
 - **防 DataFilter 逃逸雙防線**：95% 查詢走可組合 Query 層自動套用濾鏡；極少數複雜 Raw SQL 則靠 PostgreSQL `FORCE RLS`（守住 Tenant/Scope 安全邊界）+ 顯式逃生口與 `archguard` 靜態掃描（審查含 `deleted_at` 表是否漏條件）。
 - **樂觀鎖版號紀律**：延續 `int64` 單調遞增 `Version`（利於 Outbox / Read Model 事件亂序比新舊），強制新建實體從 `version = 1` 起算且 Repository 拒絕 `expected <= 0`，杜絕 Go 零值覆寫陷阱。
 

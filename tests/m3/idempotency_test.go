@@ -169,7 +169,7 @@ func (f *idemFixture) waitForWaiter(t *testing.T) {
 	defer tick.Stop()
 	for {
 		var waiting bool
-		err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'INSERT INTO pangolin_idempotency.results%')`).Scan(&waiting)
+		err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND (query LIKE 'INSERT INTO pangolin_idempotency.results%' OR query LIKE 'INSERT INTO "pangolin_idempotency"."results"%'))`).Scan(&waiting)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -273,11 +274,23 @@ func openConfiguredBackend(t *testing.T, ctx context.Context, cfg config.Reader)
 func TestRealThreeDatabasesConfigDrivenPortability(t *testing.T) {
 	pgDSN := os.Getenv("PANGOLIN_TEST_PG_DSN")
 	if pgDSN == "" {
+		pgDSN = os.Getenv("PANGOLIN_M1_ADMIN_DSN")
+	}
+	if pgDSN == "" {
 		pgDSN = "postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15542/pangolin_m0?sslmode=disable"
 	}
 	mysqlDSN := os.Getenv("PANGOLIN_TEST_MYSQL_DSN")
 	if mysqlDSN == "" {
+		mysqlDSN = os.Getenv("PANGOLIN_DATABASE_MYSQL_DSN")
+	}
+	if mysqlDSN == "" {
 		mysqlDSN = "pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts?parseTime=true"
+	} else if !strings.Contains(mysqlDSN, "parseTime=") {
+		if strings.Contains(mysqlDSN, "?") {
+			mysqlDSN += "&parseTime=true"
+		} else {
+			mysqlDSN += "?parseTime=true"
+		}
 	}
 	sqlitePath := filepath.Join(t.TempDir(), "real_portability.db")
 

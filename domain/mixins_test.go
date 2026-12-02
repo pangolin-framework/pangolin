@@ -26,6 +26,12 @@ func TestAuditedAndSoftDeletableMixins(t *testing.T) {
 	if err := domain.StampUpdated(&a, t1, "u2"); err != nil {
 		t.Fatalf("StampUpdated: %v", err)
 	}
+	if err := domain.StampUpdated(&a, time.Time{}, "u2"); !errors.Is(err, domain.ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp on StampUpdated, got %v", err)
+	}
+	if info := a.AuditInfo(); info.CreatedBy != "u1" || info.UpdatedBy != "u2" {
+		t.Fatalf("unexpected AuditInfo: %+v", info)
+	}
 	if !a.UpdatedAt.Equal(t1.UTC()) || a.UpdatedBy != "u2" || a.CreatedBy != "u1" {
 		t.Fatalf("unexpected updated state: %+v", a)
 	}
@@ -33,6 +39,9 @@ func TestAuditedAndSoftDeletableMixins(t *testing.T) {
 	var s domain.SoftDeletable
 	if s.IsDeleted() {
 		t.Fatalf("zero SoftDeletable should not be deleted")
+	}
+	if err := domain.StampDeleted(&s, time.Time{}, "admin"); !errors.Is(err, domain.ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp on StampDeleted, got %v", err)
 	}
 	if err := domain.StampDeleted(&s, t1, "admin"); err != nil {
 		t.Fatalf("StampDeleted: %v", err)
@@ -43,6 +52,17 @@ func TestAuditedAndSoftDeletableMixins(t *testing.T) {
 	domain.StampRestored(&s)
 	if s.IsDeleted() || s.DeletedBy != "" {
 		t.Fatalf("expected restored state, got %+v", s)
+	}
+
+	// Nil receiver guards.
+	if err := domain.StampCreated(nil, t0, "u1"); err == nil {
+		t.Fatalf("expected error on nil Audited StampCreated")
+	}
+	if err := domain.StampUpdated(nil, t0, "u1"); err == nil {
+		t.Fatalf("expected error on nil Audited StampUpdated")
+	}
+	if err := domain.StampDeleted(nil, t0, "u1"); err == nil {
+		t.Fatalf("expected error on nil SoftDeletable StampDeleted")
 	}
 }
 

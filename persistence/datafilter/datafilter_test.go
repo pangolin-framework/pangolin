@@ -62,6 +62,21 @@ func TestProtectedSecurityAndInvalidTypesRejected(t *testing.T) {
 	if !datafilter.IsEnabled[scope.ScopeRef](ctx) {
 		t.Fatalf("protected security filter must always report enabled")
 	}
+	if err := datafilter.Disable[scope.ScopeRef](ctx, func(context.Context) error { return nil }); !errors.Is(err, datafilter.ErrProtectedFilter) {
+		t.Fatalf("Disable protected filter: %v", err)
+	}
+	if err := datafilter.Enable[scope.ScopeRef](ctx, func(context.Context) error { return nil }); !errors.Is(err, datafilter.ErrProtectedFilter) {
+		t.Fatalf("Enable protected filter: %v", err)
+	}
+	if err := datafilter.Disable[*activeOnlyFilter](ctx, nil); err != nil {
+		t.Fatalf("Disable nil callback: %v", err)
+	}
+	if err := datafilter.Enable[*activeOnlyFilter](ctx, nil); err != nil {
+		t.Fatalf("Enable nil callback: %v", err)
+	}
+	if !datafilter.IsEnabled[activeOnlyFilter](nil) {
+		t.Fatalf("IsEnabled on nil ctx must default to true")
+	}
 }
 
 func TestConcurrentCustomTypedFiltersDoNotInterfere(t *testing.T) {

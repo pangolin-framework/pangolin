@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/kernel/config"
@@ -34,10 +35,10 @@ func TestEntityMetaAutoDetectsCapabilitiesAndSwitchesEnginesByConfig(t *testing.
 
 	// Zero code change: switch SQL engine purely via configuration.
 	cases := []struct {
-		driver       string
-		wantEngine   Engine
-		wantSelect   string
-		wantInsIgn   string
+		driver     string
+		wantEngine Engine
+		wantSelect string
+		wantInsIgn string
 	}{
 		{
 			driver:     "postgres",
@@ -154,5 +155,292 @@ func TestQuerySpecFailClosedAndUniqueViolationClassification(t *testing.T) {
 	}
 	if IsUniqueViolation(errors.New("connection refused")) {
 		t.Fatalf("unrelated error must not match IsUniqueViolation")
+	}
+}
+
+type plainEntity struct {
+	ID string
+}
+
+type activeOnlyFilter struct{}
+
+type sqlStateErr string
+
+func (e sqlStateErr) Error() string    { return string(e) }
+func (e sqlStateErr) SQLState() string { return string(e) }
+
+func TestDialectHelpersAndParsing(t *testing.T) {
+	// Effective normalization.
+	if (Dialect{}).Effective().Engine != EnginePostgres {
+		t.Fatalf("zero Dialect should default to Postgres")
+	}
+	if (Dialect{Engine: EngineMySQL}).Effective().Engine != EngineMySQL {
+		t.Fatalf("partial MySQL Dialect should resolve to MySQLDialect")
+	}
+	if (Dialect{Engine: Engine("unknown")}).Effective().Engine != EnginePostgres {
+		t.Fatalf("unknown partial Dialect should fall back to PostgresDialect")
+	}
+
+	// Table & InsertIgnoreSQL across all 3 engines.
+	if got := PostgresDialect.Table("", "books"); got != `"books"` {
+		t.Fatalf("Table empty schema: %q", got)
+	}
+	if got := PostgresDialect.Table("pangolin", "books"); got != `"pangolin"."books"` {
+		t.Fatalf("PG Table: %q", got)
+	}
+	if got := MySQLDialect.Table("pangolin", "books"); got != "`pangolin_books`" {
+		t.Fatalf("MySQL Table: %q", got)
+	}
+	for _, d := range []Dialect{PostgresDialect, MySQLDialect, SQLiteDialect} {
+		q := d.InsertIgnoreSQL(d.Table("s", "t"), []string{"a", "b"})
+		if q == "" {
+			t.Fatalf("InsertIgnoreSQL empty for %s", d.Engine)
+		}
+	}
+
+	// ParseTimestamp across time.Time, []byte, string layouts, invalid string, unsupported type.
+	now := time.Now().UTC().Truncate(time.Second)
+	if ts, err := ParseTimestamp(now); err != nil || !ts.Equal(now) {
+		t.Fatalf("ParseTimestamp(time.Time): %v %v", ts, err)
+	}
+	if ts, err := ParseTimestamp([]byte("2026-01-02 03:04:05")); err != nil || ts.Year() != 2026 {
+		t.Fatalf("ParseTimestamp([]byte): %v %v", ts, err)
+	}
+	if ts, err := ParseTimestamp("2026-01-02T03:04:05Z"); err != nil || ts.Year() != 2026 {
+		t.Fatalf("ParseTimestamp(string): %v %v", ts, err)
+	}
+	if _, err := ParseTimestamp("not-a-timestamp"); err == nil {
+		t.Fatalf("expected error for invalid timestamp string")
+	}
+	if _, err := ParseTimestamp(12345); err == nil {
+		t.Fatalf("expected error for unsupported timestamp type")
+	}
+
+	// ParseBool across bool, int64, uint64, []byte, string, invalid type.
+	for _, tc := range []struct {
+		in   any
+		want bool
+	}{
+		{true, true},
+		{false, false},
+		{int64(1), true},
+		{int64(0), false},
+		{uint64(1), true},
+		{[]byte("true"), true},
+		{[]byte("0"), false},
+		{"t", true},
+		{"false", false},
+	} {
+		got, err := ParseBool(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseBool(%#v) = (%v, %v), want %v", tc.in, got, err, tc.want)
+		}
+	}
+	if _, err := ParseBool(3.14); err == nil {
+		t.Fatalf("expected error for unsupported bool type")
+	}
+
+	// DialectForEngine / DialectFromConfig error paths.
+	if _, err := DialectForEngine("oracle"); !errors.Is(err, ErrUnsupportedEngine) {
+		t.Fatalf("DialectForEngine oracle: %v", err)
+	}
+	if _, err := DialectFromConfig(nil, ""); !errors.Is(err, ErrUnsupportedEngine) {
+		t.Fatalf("DialectFromConfig nil: %v", err)
+	}
+	emptyReader, _ := config.NewLoader(nil).Load(nil)
+	if _, err := DialectFromConfig(emptyReader, ""); !errors.Is(err, ErrUnsupportedEngine) {
+		t.Fatalf("DialectFromConfig missing key: %v", err)
+	}
+
+	// IsUniqueViolation nil & SQLState().
+	if IsUniqueViolation(nil) {
+		t.Fatalf("IsUniqueViolation(nil) must be false")
+	}
+	if !IsUniqueViolation(sqlStateErr("23505")) {
+		t.Fatalf("IsUniqueViolation SQLState 23505 must be true")
+	}
+}
+
+func TestEntityMetaAndWhereBuilderComprehensive(t *testing.T) {
+	// MustEntityMeta panic on invalid config.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("expected panic from MustEntityMeta with empty table")
+			}
+		}()
+		_ = MustEntityMeta[plainEntity](EntityConfig{})
+	}()
+
+	// Value-type struct (non-pointer T) still auto-detects pointer-receiver mixins.
+	valMeta := MustEntityMeta[testBookEntity](EntityConfig{
+		Table:        "books",
+		Alias:        "b",
+		OwnerMode:    OwnerModeScopeAware,
+		AllowedSorts: map[string]string{"title": "title"},
+		MaxLimit:     25,
+		Filters: []FilterPredicate{
+			TypedFilter[activeOnlyFilter]("active", "=", true),
+			{Column: "archived_at", Op: "IS NULL"},
+			{Column: "published_at", Op: "IS NOT NULL"},
+		},
+	})
+	if valMeta.Table() != "books" || !valMeta.IsSoftDeletable() || !valMeta.IsVersioned() {
+		t.Fatalf("value-type EntityMeta detection failed")
+	}
+
+	ctx := trustedContext(t, "t-1")
+
+	// Chained Where + all comparison operators + DESC sort + Offset + Count.
+	selSQL, selArgs, err := valMeta.Select("id", "title").
+		Where(func(w *WhereBuilder) {
+			w.Eq("a", 1).Neq("b", 2).Gt("c", 3).Gte("d", 4).Lt("e", 5).Lte("f", 6).Like("g", "%x%").In("h", "x", "y").In("empty_in")
+		}).
+		Where(func(w *WhereBuilder) {
+			w.IsNotNull("k")
+		}).
+		OrderBy("title", true).
+		Page(0, 10).
+		Build(ctx, PostgresDialect)
+	if err != nil {
+		t.Fatalf("chained BuildSelect: %v", err)
+	}
+	for _, want := range []string{"<>", ">", ">=", "<", "<=", "LIKE", "IN (", "1 = 0", "IS NOT NULL", "DESC", "LIMIT", "OFFSET"} {
+		if !strings.Contains(selSQL, want) {
+			t.Fatalf("expected %q in SQL: %s", want, selSQL)
+		}
+	}
+	if len(selArgs) == 0 {
+		t.Fatalf("expected non-empty args")
+	}
+
+	// Disabled typed filter is skipped.
+	noActiveCtx, _ := datafilter.WithDisabled[activeOnlyFilter](ctx)
+	cntSQL, _, err := valMeta.BuildCount(noActiveCtx, MySQLDialect, func(w *WhereBuilder) { w.Eq("status", "ok") })
+	if err != nil || strings.Contains(cntSQL, "active") {
+		t.Fatalf("BuildCount with disabled filter: sql=%s err=%v", cntSQL, err)
+	}
+
+	// BuildInsert (TenantOnly + ScopeAware) & BuildInsertIgnore error branches.
+	tenantMeta := MustEntityMeta[plainEntity](EntityConfig{
+		Table:     "tenants_items",
+		OwnerMode: OwnerModeTenantOnly,
+	})
+	insSQL, insArgs, err := tenantMeta.BuildInsert(ctx, SQLiteDialect, []ColumnValue{{Column: "id", Value: "i1"}})
+	if err != nil || !strings.Contains(insSQL, "INSERT INTO") || len(insArgs) != 2 {
+		t.Fatalf("TenantOnly BuildInsert: sql=%s args=%v err=%v", insSQL, insArgs, err)
+	}
+	if _, _, err := tenantMeta.BuildInsert(ctx, Dialect{}, []ColumnValue{{Column: "id", Value: "i1"}}); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildInsert bad dialect: %v", err)
+	}
+	if _, _, err := tenantMeta.BuildInsert(context.Background(), SQLiteDialect, []ColumnValue{{Column: "id", Value: "i1"}}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("BuildInsert missing owner: %v", err)
+	}
+	if _, _, err := tenantMeta.BuildInsert(ctx, SQLiteDialect, nil); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildInsert empty values: %v", err)
+	}
+	if _, _, err := tenantMeta.BuildInsert(ctx, SQLiteDialect, []ColumnValue{{Column: "", Value: 1}}); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildInsert empty col: %v", err)
+	}
+	badModeMeta := MustEntityMeta[plainEntity](EntityConfig{Table: "x", OwnerMode: OwnerMode(99)})
+	if _, _, err := badModeMeta.BuildInsert(ctx, SQLiteDialect, []ColumnValue{{Column: "id", Value: "1"}}); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildInsert bad OwnerMode: %v", err)
+	}
+	badEngDialect := SQLiteDialect
+	badEngDialect.Engine = Engine("oracle")
+	if _, _, err := tenantMeta.BuildInsertIgnore(ctx, badEngDialect, []ColumnValue{{Column: "id", Value: "1"}}); !errors.Is(err, ErrUnsupportedEngine) {
+		t.Fatalf("BuildInsertIgnore bad engine: %v", err)
+	}
+
+	// BuildOptimisticUpdate & BuildSoftDelete (valid + error cases).
+	updSQL, updArgs, err := valMeta.BuildOptimisticUpdate(ctx, PostgresDialect, []ColumnValue{{Column: "title", Value: "New"}}, 3, func(w *WhereBuilder) {
+		w.Eq("id", "b1")
+	})
+	if err != nil || !strings.Contains(updSQL, `"version" = "version" + 1`) || len(updArgs) == 0 {
+		t.Fatalf("BuildOptimisticUpdate: sql=%s args=%v err=%v", updSQL, updArgs, err)
+	}
+	delSQL, delArgs, err := valMeta.BuildSoftDelete(ctx, PostgresDialect, time.Now().UTC(), "u1", 3, func(w *WhereBuilder) {
+		w.Eq("id", "b1")
+	})
+	if err != nil || !strings.Contains(delSQL, `"deleted_at"`) || !strings.Contains(delSQL, `"deleted_by"`) || len(delArgs) == 0 {
+		t.Fatalf("BuildSoftDelete: sql=%s args=%v err=%v", delSQL, delArgs, err)
+	}
+	if _, _, err := valMeta.BuildSoftDelete(ctx, PostgresDialect, time.Time{}, "u1", 3, nil); !errors.Is(err, domain.ErrInvalidTimestamp) {
+		t.Fatalf("BuildSoftDelete zero time: %v", err)
+	}
+	if _, _, err := tenantMeta.BuildSoftDelete(ctx, PostgresDialect, time.Now().UTC(), "u1", 1, nil); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSoftDelete non-soft-deletable: %v", err)
+	}
+
+	// WhereBuilder & QuerySpec error guards.
+	badWB := NewWhereBuilder(Dialect{}, "")
+	if _, _, err := badWB.ApplyOwner(ctx, OwnerModeScopeAware).ApplyFilterPredicate(ctx, FilterPredicate{}).ExpectedVersion("v", 1).Eq("a", 1).In("b", 1).IsNull("c").IsNotNull("d").Build(); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("bad WhereBuilder expected ErrInvalidQuerySpec, got %v", err)
+	}
+	wb := NewWhereBuilder(PostgresDialect, "")
+	if sqlStr, _, err := wb.Build(); err != nil || sqlStr != "" {
+		t.Fatalf("empty WhereBuilder: %q %v", sqlStr, err)
+	}
+	if _, _, err := NewWhereBuilder(PostgresDialect, "").ApplyOwner(ctx, OwnerMode(99)).Build(); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("ApplyOwner unknown mode: %v", err)
+	}
+	if _, _, err := NewWhereBuilder(PostgresDialect, "").ApplyFilterPredicate(ctx, FilterPredicate{Column: "a", Op: "DROP"}).Build(); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("ApplyFilterPredicate bad op: %v", err)
+	}
+	if _, _, err := NewWhereBuilder(PostgresDialect, "").ExpectedVersion("v", 0).Build(); !errors.Is(err, domain.ErrInvalidVersion) {
+		t.Fatalf("ExpectedVersion 0: %v", err)
+	}
+	for _, fn := range []func(*WhereBuilder){
+		func(w *WhereBuilder) { w.Eq("", 1) },
+		func(w *WhereBuilder) { w.In("", 1) },
+		func(w *WhereBuilder) { w.IsNull("") },
+		func(w *WhereBuilder) { w.IsNotNull("") },
+	} {
+		w := NewWhereBuilder(PostgresDialect, "")
+		fn(w)
+		if _, _, err := w.Build(); !errors.Is(err, ErrInvalidQuerySpec) {
+			t.Fatalf("empty column expected ErrInvalidQuerySpec, got %v", err)
+		}
+	}
+
+	// QuerySpec BuildSelect / BuildCount / BuildOptimisticUpdate validation errors.
+	if _, _, err := (QuerySpec{Table: "t", Columns: []string{"id"}}).BuildSelect(ctx, Dialect{}); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSelect bad dialect: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t"}).BuildSelect(ctx, PostgresDialect); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSelect no columns: %v", err)
+	}
+	if _, _, err := (QuerySpec{Columns: []string{"id"}}).BuildSelect(ctx, PostgresDialect); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSelect no table: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t", Columns: []string{""}}).BuildSelect(ctx, PostgresDialect); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSelect empty column: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t", Columns: []string{"id"}, Limit: 999}).BuildSelect(ctx, PostgresDialect); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSelect bad limit: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t", Columns: []string{"id"}, Offset: -1}).BuildSelect(ctx, PostgresDialect); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildSelect negative offset: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t"}).BuildCount(ctx, Dialect{}); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildCount bad dialect: %v", err)
+	}
+	if _, _, err := (QuerySpec{}).BuildCount(ctx, PostgresDialect); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildCount empty table: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t"}).BuildOptimisticUpdate(ctx, Dialect{}, []ColumnValue{{Column: "a", Value: 1}}, "", 1); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildOptimisticUpdate bad dialect: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t"}).BuildOptimisticUpdate(ctx, PostgresDialect, nil, "", 1); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildOptimisticUpdate empty sets: %v", err)
+	}
+	if _, _, err := (QuerySpec{}).BuildOptimisticUpdate(ctx, PostgresDialect, []ColumnValue{{Column: "a", Value: 1}}, "", 1); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildOptimisticUpdate empty table: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t"}).BuildOptimisticUpdate(ctx, PostgresDialect, []ColumnValue{{Column: "", Value: 1}}, "", 1); !errors.Is(err, ErrInvalidQuerySpec) {
+		t.Fatalf("BuildOptimisticUpdate empty col: %v", err)
+	}
+	if _, _, err := (QuerySpec{Table: "t"}).BuildOptimisticUpdate(context.Background(), PostgresDialect, []ColumnValue{{Column: "a", Value: 1}}, "", 1); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("BuildOptimisticUpdate missing scope: %v", err)
 	}
 }

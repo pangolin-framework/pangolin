@@ -208,6 +208,9 @@ def run_go_portability_checks() -> None:
     )
     passed = test_runner.validate_tests(json_out)
     print(f"[PASS] validate_tests: {len(passed)} passed, 0 failed, 0 skipped", flush=True)
+    bob_dir = ROOT / "persistence" / "bob"
+    if (bob_dir / "go.mod").is_file():
+        _run_step("go test persistence/bob (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=bob_dir)
 
 
 def run_cli_cross_builds(targets: tuple[tuple[str, str, str], ...]) -> None:

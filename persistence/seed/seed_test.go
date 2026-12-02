@@ -335,3 +335,144 @@ type scopeBinderFunc func(context.Context, scope.ScopeRef) (context.Context, err
 func (f scopeBinderFunc) Bind(ctx context.Context, ref scope.ScopeRef) (context.Context, error) {
 	return f(ctx, ref)
 }
+
+type stubEntityStore[T any, K comparable] struct {
+	exists    bool
+	existsErr error
+	createErr error
+}
+
+func (s *stubEntityStore[T, K]) ExistsByKey(context.Context, K) (bool, error) {
+	return s.exists, s.existsErr
+}
+func (s *stubEntityStore[T, K]) Create(context.Context, T) error { return s.createErr }
+
+type simpleSeedItem struct{ ID string }
+
+func TestSeedRunnerAndEnsureEntitiesEdgeCases(t *testing.T) {
+	// ModuleOrder + FilterModule + Register validation + Ordered sorting.
+	r := seed.NewRunner(seed.Options{
+		ModuleOrder:  []string{"modA", "modB"},
+		Dialect:      database.SQLiteDialect,
+		FilterModule: "modA",
+	})
+	if err := r.Register(seed.Contributor{}); !errors.Is(err, seed.ErrInvalidContributor) {
+		t.Fatalf("empty contributor: %v", err)
+	}
+	if err := r.Register(seed.Contributor{Name: "x", Module: "unknown", Seed: func(seed.Context) error { return nil }}); !errors.Is(err, seed.ErrInvalidContributor) {
+		t.Fatalf("unknown module: %v", err)
+	}
+	okSeed := func(sc seed.Context) error {
+		_ = sc.Dialect()
+		_ = sc.Services()
+		if sc.Now().IsZero() {
+			return errors.New("zero now")
+		}
+		return nil
+	}
+	if err := r.Register(seed.Contributor{Name: "b", Module: "modA", Order: 2, Seed: okSeed}); err != nil {
+		t.Fatalf("register b: %v", err)
+	}
+	if err := r.Register(seed.Contributor{Name: "b", Module: "modA", Seed: okSeed}); !errors.Is(err, seed.ErrDuplicateContributor) {
+		t.Fatalf("duplicate contributor: %v", err)
+	}
+	if err := r.Register(seed.Contributor{Name: "a", Module: "modA", Order: 1, Seed: okSeed}); err != nil {
+		t.Fatalf("register a: %v", err)
+	}
+	if err := r.Register(seed.Contributor{Name: "c", Module: "modB", Order: 1, Seed: okSeed}); err != nil {
+		t.Fatalf("register c: %v", err)
+	}
+	ordered := r.Ordered()
+	if len(ordered) != 2 || ordered[0].Name != "a" || ordered[1].Name != "b" {
+		t.Fatalf("unexpected Filtered Ordered: %+v", ordered)
+	}
+
+	// Run guards: nil ctx, default host target, cancelled ctx, missing binder, bind error, seed error, DryRun.
+	if _, err := r.Run(nil); err == nil {
+		t.Fatalf("nil ctx should fail")
+	}
+	rep, err := r.Run(context.Background())
+	if err != nil || len(rep.Steps) != 2 || rep.Steps[0].Target != "host" {
+		t.Fatalf("host target Run: rep=%+v err=%v", rep, err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.Run(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx: %v", err)
+	}
+	if _, err := r.Run(context.Background(), seed.Target{Scope: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}); !errors.Is(err, seed.ErrMissingScopeBinder) {
+		t.Fatalf("missing binder: %v", err)
+	}
+	bindBoom := errors.New("bind-boom")
+	rBindErr := seed.NewRunner(seed.Options{
+		Binder: scopeBinderFunc(func(context.Context, scope.ScopeRef) (context.Context, error) { return nil, bindBoom }),
+	})
+	_ = rBindErr.Register(seed.Contributor{Name: "s", Module: "m", Seed: okSeed})
+	if _, err := rBindErr.Run(context.Background(), seed.TenantTarget("t1")); !errors.Is(err, bindBoom) {
+		t.Fatalf("bind error: %v", err)
+	}
+	seedBoom := errors.New("seed-boom")
+	rSeedErr := seed.NewRunner(seed.Options{})
+	_ = rSeedErr.Register(seed.Contributor{Name: "s", Module: "m", Seed: func(seed.Context) error { return seedBoom }})
+	if _, err := rSeedErr.Run(context.Background()); !errors.Is(err, seedBoom) {
+		t.Fatalf("seed error: %v", err)
+	}
+	rDry := seed.NewRunner(seed.Options{DryRun: true})
+	_ = rDry.Register(seed.Contributor{Name: "s", Module: "m", Seed: func(seed.Context) error { return seedBoom }})
+	dryRep, err := rDry.Run(context.Background(), seed.TenantTarget("t1"))
+	if err != nil || len(dryRep.Steps) != 1 || !dryRep.Steps[0].DryRun {
+		t.Fatalf("DryRun: rep=%+v err=%v", dryRep, err)
+	}
+
+	// EnsureEntities edge cases: nil store, nil keyOf, nil pointer, non-soft-deletable, ExistsByKey err,
+	// WithRestoreSoftDeleted (restored / error / false), Create unique-violation skip, Create real error.
+	ctx := context.Background()
+	validCat := newCategory("c1", "Cat 1", "sys", time.Now().UTC())
+	keyOf := func(c *Category) string { return c.Code }
+
+	if _, err := seed.EnsureEntities[*Category, string](ctx, nil, []*Category{validCat}, keyOf); !errors.Is(err, seed.ErrInvalidEntity) {
+		t.Fatalf("nil store: %v", err)
+	}
+	if _, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{}, []*Category{validCat}, nil); !errors.Is(err, seed.ErrInvalidEntity) {
+		t.Fatalf("nil keyOf: %v", err)
+	}
+	if _, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{}, []*Category{nil}, keyOf); !errors.Is(err, seed.ErrInvalidEntity) {
+		t.Fatalf("nil entity pointer: %v", err)
+	}
+
+	// Non-soft-deletable entity path.
+	plainRes, err := seed.EnsureEntities[simpleSeedItem, string](ctx, &stubEntityStore[simpleSeedItem, string]{exists: false}, []simpleSeedItem{{ID: "1"}}, func(x simpleSeedItem) string { return x.ID })
+	if err != nil || plainRes.Created != 1 {
+		t.Fatalf("plain EnsureEntities: %+v err=%v", plainRes, err)
+	}
+	// ExistsByKey error.
+	if _, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{existsErr: errors.New("db-down")}, []*Category{validCat}, keyOf); err == nil {
+		t.Fatalf("expected ExistsByKey error")
+	}
+	// WithRestoreSoftDeleted: restored=true, restored=false, error.
+	restoredRes, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{exists: true}, []*Category{validCat}, keyOf,
+		seed.WithRestoreSoftDeleted(func(context.Context, string, *Category) (bool, error) { return true, nil }),
+	)
+	if err != nil || restoredRes.Restored != 1 {
+		t.Fatalf("WithRestoreSoftDeleted true: %+v err=%v", restoredRes, err)
+	}
+	notRestoredRes, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{exists: true}, []*Category{validCat}, keyOf,
+		seed.WithRestoreSoftDeleted(func(context.Context, string, *Category) (bool, error) { return false, nil }),
+	)
+	if err != nil || notRestoredRes.Skipped != 1 {
+		t.Fatalf("WithRestoreSoftDeleted false: %+v err=%v", notRestoredRes, err)
+	}
+	if _, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{exists: true}, []*Category{validCat}, keyOf,
+		seed.WithRestoreSoftDeleted(func(context.Context, string, *Category) (bool, error) { return false, errors.New("restore-fail") }),
+	); err == nil {
+		t.Fatalf("expected restore error")
+	}
+	// Concurrent unique violation treated as idempotent skip; other Create error returned.
+	uniqRes, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{createErr: database.ErrUniqueViolation}, []*Category{validCat}, keyOf)
+	if err != nil || uniqRes.Skipped != 1 {
+		t.Fatalf("unique violation skip: %+v err=%v", uniqRes, err)
+	}
+	if _, err := seed.EnsureEntities[*Category, string](ctx, &stubEntityStore[*Category, string]{createErr: errors.New("io-err")}, []*Category{validCat}, keyOf); err == nil {
+		t.Fatalf("expected non-unique Create error")
+	}
+}
