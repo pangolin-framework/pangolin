@@ -35,15 +35,15 @@
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|
-| **SignalR 即時推播** | `modules/realtime`（SignalR Hub、逐呼叫授權、租戶隔離、交易提交後推播、官方 JS client 互通） | 已實作（M7） | 已驗證（待併入 `v0.2.0`） |
-| **模組資源疊層（`kernel/vfs`）** | 極薄的 Go 慣用 `io/fs.FS` 疊層器（不照搬 C# 重型 VFS）：各模組以 `Mount(prefix, embed.FS)` 掛載內嵌資源，依 Module DAG 拓撲順序疊加；提供 `OpenAll(path)` 逐層讀取供多語系／範本逐 key 合併，開發期可直接掛 `os.DirFS` 覆寫 | **自建（零外部依賴，純 stdlib `io/fs.FS`）** | 已實作（`feat/v0.2.0`） |
-| **Entity-First 與全平台三庫中立化** | 1. 零依賴 `domain` 能力介面與標準 Mixin（`Audited`、`SoftDeletable`、`Versioned`、`Validatable`）、型別安全泛型 `persistence/datafilter`、`database.EntityMeta[T]` 與 `DialectFromConfig`<br>2. 全平台 7 大基礎設施模組中立化（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`），不動程式碼即可切換 PostgreSQL / MySQL / SQLite（保留 v0.1.0 PG 專用版相容）並通過真實三庫整合測試 | **自建（零外部依賴）** | 已實作（`feat/v0.2.0`） |
-| **可選 `persistence/bob` 業務層 Adapter** | 針對單一資料庫業務專案（特別是 PostgreSQL），提供官方薄整合包：橋接 `uow` + `database.Executor`（於寫入 Hook 補齊 SQLite ReadOnly 寫入意圖把關），並透過 `ContextualMods` 掛載 `datafilter`，提供接近 `IQueryable` 的 `QueryMod` 跨 Service 組合能力與防 DataFilter 逃逸 | **採用 `stephenafamo/bob`（MIT）**，由 panGOlin 提供官方可選 Adapter（不綁死框架核心） | 已實作（`feat/v0.2.0`） |
-| **可選的 Config 環境變數命名風格** | `kernel/config` 提供 `EnvSource` 命名風格選項（支援 `.NET` 駝峰 + `__` 不分大小寫、`UPPER_SNAKE`、`__` 全大寫等），維持撞鍵即拒絕啟動的嚴格檢查 | **自建（零外部依賴，純 stdlib）**，不引入 Viper / Koanf | 已實作（`feat/v0.2.0`） |
-| **資料種子（Data Seeding）** | 模組與應用初始資料依 Module DAG 相依順序執行；多租戶模式下逐租戶切換受控 `ScopeRef` 並支援冪等重跑，整合 CLI `pangolin seed` | **自建（純框架機制）** | 已實作（`feat/v0.2.0`） |
-| **工程護欄與 AI 防禦** | 1. 啟動期／執行期明確可操作錯誤訊息（直接指出原因與修法，維持 HTTP 邊界不外洩內部細節）<br>2. 分層架構與 Raw SQL 逃逸自動測試護欄（`archguard`）<br>3. 防禦文件（反模式清單）與 CLI 專案範本預設內附 `AGENTS.md` | **自建**（架構護欄基於標準 `go/ast` 或 `golang.org/x/tools/go/packages`） | 已實作（`feat/v0.2.0`） |
-| **文件套件引用路徑修正與檢查** | 修正文件內過期或不一致的 Go 套件引用路徑，並於 `scripts/` 驗證管線掃描 Markdown Go `import` 比對 `go list ./...` 防止回歸 | **自建（整合進現有驗證腳本）** | 已實作（`feat/v0.2.0`） |
-| **文件多國語言化（i18n）** | Docusaurus 文件站補齊多語系（首波 `zh-Hant` + `en`），於 `check-versioning.mjs` 加入漏翻／斷鏈檢查 | **採用現有 Docusaurus 內建 i18n** | 已實作（`feat/v0.2.0`） |
+| **SignalR 即時推播** | `modules/realtime`（SignalR Hub、逐呼叫授權、租戶隔離、交易提交後推播、官方 JS client 互通） | 已實作（M7） | 已驗證交付（`v0.2.0`） |
+| **模組資源疊層（`kernel/vfs`）** | 極薄的 Go 慣用 `io/fs.FS` 疊層器（不照搬 C# 重型 VFS）：各模組以 `Mount(prefix, embed.FS)` 掛載內嵌資源，依 Module DAG 拓撲順序疊加；提供 `OpenAll(path)` 逐層讀取供多語系／範本逐 key 合併，開發期可直接掛 `os.DirFS` 覆寫 | **自建（零外部依賴，純 stdlib `io/fs.FS`）** | 已驗證交付（`v0.2.0`） |
+| **Entity-First 與全平台三庫中立化** | 1. 零依賴 `domain` 能力介面與標準 Mixin（`Audited`、`SoftDeletable`、`Versioned`、`Validatable`）、型別安全泛型 `persistence/datafilter`、`database.EntityMeta[T]` 與 `DialectFromConfig`<br>2. 全平台 7 大基礎設施模組中立化（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`），不動程式碼即可切換 PostgreSQL / MySQL / SQLite（保留 v0.1.0 PG 專用版相容）並通過真實三庫整合測試 | **自建（零外部依賴）** | 已驗證交付（`v0.2.0`） |
+| **可選 `persistence/bob` 業務層 Adapter** | 針對單一資料庫業務專案（特別是 PostgreSQL），提供官方薄整合包：橋接 `uow` + `database.Executor`（於寫入 Hook 補齊 SQLite ReadOnly 寫入意圖把關），並透過 `ContextualMods` 掛載 `datafilter`，提供接近 `IQueryable` 的 `QueryMod` 跨 Service 組合能力與防 DataFilter 逃逸 | **採用 `stephenafamo/bob`（MIT）**，由 panGOlin 提供官方可選 Adapter（不綁死框架核心） | 已驗證交付（`v0.2.0`） |
+| **可選的 Config 環境變數命名風格** | `kernel/config` 提供 `EnvSource` 命名風格選項（支援 `.NET` 駝峰 + `__` 不分大小寫、`UPPER_SNAKE`、`__` 全大寫等），維持撞鍵即拒絕啟動的嚴格檢查 | **自建（零外部依賴，純 stdlib）**，不引入 Viper / Koanf | 已驗證交付（`v0.2.0`） |
+| **資料種子（Data Seeding）** | 模組與應用初始資料依 Module DAG 相依順序執行；多租戶模式下逐租戶切換受控 `ScopeRef` 並支援冪等重跑，整合 CLI `pangolin seed` | **自建（純框架機制）** | 已驗證交付（`v0.2.0`） |
+| **工程護欄與 AI 防禦** | 1. 啟動期／執行期明確可操作錯誤訊息（直接指出原因與修法，維持 HTTP 邊界不外洩內部細節）<br>2. 分層架構與 Raw SQL 逃逸自動測試護欄（`archguard`）<br>3. 防禦文件（反模式清單）與 CLI 專案範本預設內附 `AGENTS.md` | **自建**（架構護欄基於標準 `go/ast` 或 `golang.org/x/tools/go/packages`） | 已驗證交付（`v0.2.0`） |
+| **文件套件引用路徑修正與檢查** | 修正文件內過期或不一致的 Go 套件引用路徑，並於 `scripts/` 驗證管線掃描 Markdown Go `import` 比對 `go list ./...` 防止回歸 | **自建（整合進現有驗證腳本）** | 已驗證交付（`v0.2.0`） |
+| **文件多國語言化（i18n）** | Docusaurus 文件站補齊多語系（`zh-Hant` + `en` + `ja-JP`），於 `check-versioning.mjs` 加入漏翻／斷鏈檢查 | **採用現有 Docusaurus 內建 i18n** | 已驗證交付（`v0.2.0`） |
 
 ### `v0.2.0` 資料存取與 ORM 對應架構決策摘要
 

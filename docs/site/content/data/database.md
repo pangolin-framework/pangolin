@@ -165,7 +165,7 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 | **`RequiresNew` 傳播** | ✅ 獨立連線與獨立交易 | ✅ 獨立連線與獨立交易 | ⚠️ 獨立連線；受限單一 writer，父持寫鎖時子寫入可能失敗 |
 | **支援隔離級別** | ReadCommitted / RepeatableRead / Serializable | ReadCommitted / RepeatableRead / Serializable | 僅 `Serializable`（須明示設定） |
 
-> **0.1.0 範圍邊界提醒**：三引擎共用的是「**中立資料存取與 UOW**」。框架內既有完整的 Bookstore 示範、組織治理（Organization）、Audit、可靠事件（Outbox／Inbox）與持久化 Jobs 等 Adapter，目前仍使用 PostgreSQL 專用 SQL 與 Migration——**不能只改 DSN 就當成這些進階模組已支援 MySQL 或 SQLite**。
+> **v0.2.0 三資料庫能力說明**：從 `v0.2.0` 起，全平台 7 大基礎設施模組（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`）皆已完成方言中立化並通過真實 **PostgreSQL / MySQL / SQLite** 整合驗證；搭配 [Entity-First 設計](entity-first.md)即可由設定切換引擎。惟 MySQL 與 SQLite 無原生 `FORCE RLS`，高安全隔離仍仰賴 Repository Owner 條件或 PostgreSQL `FORCE RLS`；`examples/bookstore` 與 `pangolin new` 預設範本仍以 PostgreSQL 組裝示範。
 
 ---
 

@@ -165,7 +165,7 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 | **`RequiresNew` 伝播** | ✅ 独立接続・独立トランザクション | ✅ 独立接続・独立トランザクション | ⚠️ 独立接続。単一 writer 制約により、親が書き込みロック保持中の子書き込みは失敗しうる |
 | **対応分離レベル** | ReadCommitted / RepeatableRead / Serializable | ReadCommitted / RepeatableRead / Serializable | `Serializable` のみ（明示設定が必要） |
 
-> **0.1.0 スコープ境界の注意**：3 つのエンジンが共有するのは「**中立データアクセスと UOW**」です。フレームワーク同梱の完全版 Bookstore デモ、組織ガバナンス（Organization）、Audit、高信頼イベント（Outbox／Inbox）、永続 Jobs などの Adapter は現時点で PostgreSQL 専用の SQL とマイグレーションを使用しているため、**DSN を差し替えただけでこれらの高度モジュールも MySQL／SQLite 対応になると見なさないでください**。
+> **v0.2.0 3 DB サポートの補足**：`v0.2.0` より、プラットフォーム 7 大基盤モジュール（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`）はすべて方言中立化され、実際の **PostgreSQL / MySQL / SQLite** で統合検証済みです。[Entity-First 設計](entity-first.md)と組み合わせることで設定のみでエンジンを切り替えられます。ただし MySQL・SQLite にはネイティブ `FORCE RLS` が無いため Repository の owner 条件に依存し、`examples/bookstore` および `pangolin new` 雛形は既定で PostgreSQL 構成です。
 
 ---
 

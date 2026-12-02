@@ -4,3 +4,4 @@ build/
 .cache/
 *.log
 content/_snippets/
+i18n/*/docusaurus-plugin-content-docs/current/_snippets/

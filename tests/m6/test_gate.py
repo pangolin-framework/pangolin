@@ -282,7 +282,7 @@ class ReleaseGates(unittest.TestCase):
                 "wrong-commit": lambda d: d.update(commit="c" * 40),
                 "wrong-source": lambda d: d.update(source_sha256="d" * 64),
                 "wrong-baseline": lambda d: d.update(baseline="v0"),
-                "wrong-product-version": lambda d: d.update(product_version="0.2.0"),
+                "wrong-product-version": lambda d: d.update(product_version="99.99.99"),
                 "dirty-drills-for-clean-verify": lambda d: d.update(working_tree_dirty=True, evidence_class="development-only"),
                 "wrong-evidence-class": lambda d: d.update(evidence_class="development-only"),
                 "inline-platform-mismatch": lambda d: d.update(platform="linux-amd64", platform_details={"GOOS": "linux", "GOARCH": "amd64"}),

@@ -165,7 +165,7 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 | **`RequiresNew` Propagation** | ✅ Independent connection & independent transaction | ✅ Independent connection & independent transaction | ⚠️ Independent connection; constrained by single writer—child writes may fail if parent holds write lock |
 | **Supported Isolation Levels** | ReadCommitted / RepeatableRead / Serializable | ReadCommitted / RepeatableRead / Serializable | `Serializable` only (must be explicitly configured) |
 
-> **0.1.0 Scope Boundary Reminder**: What the three engines share is **"Neutral Data Access & UOW"**. Built-in framework Adapters such as the full Bookstore demo, Organization governance, Audit, Reliable Events (Outbox/Inbox), and Persistent Jobs currently use PostgreSQL-specific SQL and Migrations—**do not assume these advanced modules support MySQL or SQLite just by swapping the DSN**.
+> **v0.2.0 Three-Database Support Note**: Starting in `v0.2.0`, all 7 core platform infrastructure modules (`persistence/migration`, `tenancy/database`, `platform/audit`, `persistence/idempotency`, `events/database`, `platform/jobs/database`, and `modules/organization`) are dialect-neutral and verified live against **PostgreSQL, MySQL, and SQLite**; combined with [Entity-First design](entity-first.md), deployments switch SQL engines purely through configuration. Note that MySQL and SQLite lack native `FORCE RLS` (relying on Repository owner predicates), and `examples/bookstore` / `pangolin new` scaffolds still default to PostgreSQL assembly.
 
 ---
 

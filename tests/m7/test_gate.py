@@ -451,7 +451,7 @@ class MappingAndManifestTestCase(unittest.TestCase):
             "missing-key": lambda m: m.pop("version_bindings"),
             "requirements-drift": lambda m: m.update(requirements=95),
             "subtests-drift": lambda m: m.update(subtests=532),
-            "version-scope-drift": lambda m: m.update(version_scope="v0.2.0"),
+            "version-scope-drift": lambda m: m.update(version_scope="v99.99.99"),
             "critical-drift": lambda m: m.update(critical_packages=["events/nats"]),
             "drill-drift": lambda m: m.update(drills=["clean-rebuild"]),
             "asset-missing": lambda m: m.update(assets=["deploy/release/m7.json"]),

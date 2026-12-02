@@ -8,14 +8,14 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.1.0** に対応しています。ヘッダーのバージョンメニューから該当バージョンのマニュアルへ切り替えられます。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.2.0** に対応しています。ヘッダーのバージョンメニューから該当バージョンのマニュアルへ切り替えられます。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
 
 ---
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.1.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.1.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.2.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

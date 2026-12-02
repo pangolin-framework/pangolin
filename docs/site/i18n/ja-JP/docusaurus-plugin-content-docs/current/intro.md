@@ -49,7 +49,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
 ```
 
-1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.1.0` パッケージを導入します。
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.2.0` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
 3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
@@ -64,12 +64,12 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## 本バージョン（v0.2.0-dev）のサポート状況
+## 本バージョン（v0.2.0）のサポート状況
 
-このドキュメントは開発中の **panGOlin Framework v0.2.0-dev** に対応しています（公開済みの `v0.1.0` ドキュメントは上部バージョンメニューの **`0.1.0`** に凍結保存されています）。
+このドキュメントは **panGOlin Framework v0.2.0** に対応しています（公開済みの `v0.1.0` ドキュメントは上部バージョンメニューの **`v0.1.0`** に凍結保存されています）。
 
 - **v0.1.0 基盤機能**：Root モジュール組み立てとコンストラクタ DI、階層化設定とグレースフルシャットダウン、UOW（`Required` / `RequiresNew`）および高レベル `CommandResult` / `QueryResult`、PostgreSQL / MySQL / SQLite 中立データアクセス、拡張可能な認証とマルチテナント / オプションの組織ガバナンス、Local Event と Outbox / Inbox 信頼配信、永続バックグラウンドジョブ（Jobs）とキャパシティバックプレッシャー、OpenTelemetry 可観測性とヘルスチェック、階層化 Settings / Features / Scoped Cache、オプションの SignalR リアルタイム通信、および `pangolin` CLI。
-- **v0.2.0-dev の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
+- **v0.2.0 の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
 - **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 
 ---

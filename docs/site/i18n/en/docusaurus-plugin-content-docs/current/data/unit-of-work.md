@@ -334,7 +334,7 @@ When the composition root calls `uow.NewManager(resource, opts)`, all four of th
 
 - **Manager never automatically re-runs callbacks**: Only when the upper layer explicitly determines "confirmed rolled back (not `Unknown`)", "Use Case is retryable", and bounded backoff is configured may the outer layer start a new root UOW to retry the entire Use Case.
 - **HTTP and Streaming**: HTTP write endpoints can use the shared `transport/http.Command` to guarantee "2xx is returned only after Commit succeeds" (it refuses to join an existing outer UOW); long-lived connections like SSE/WebSocket should call `StreamOperation` per interaction to open a short UOW—**never wrap the entire streaming connection in a single long transaction**.
-- **Explicitly not provided in 0.1.0**: Non-transactional business writes, Savepoints, Suppress (suspending a transaction for non-transactional work), distributed atomic commits across multiple databases, and implicit auto-retries. See [Feature Compatibility](../reference/compatibility.md) for full boundaries.
+- **Explicitly not provided in 0.2.0**: Non-transactional business writes, Savepoints, Suppress (suspending a transaction for non-transactional work), distributed atomic commits across multiple databases, and implicit auto-retries. See [Feature Compatibility](../reference/compatibility.md) for full boundaries.
 
 ---
 

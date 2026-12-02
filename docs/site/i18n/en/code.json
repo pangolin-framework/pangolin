@@ -11,6 +11,7 @@
   "theme.SearchPage.searchContext.everywhere": {"message": "Everywhere"},
   "theme.SkipToContent": {"message": "Skip to main content"},
   "theme.navbar.mobileVersionsDropdown.label": {"message": "Versions"},
+  "theme.navbar.versionsDropdown.allVersions": {"message": "All versions"},
   "home.meta.title": {"message": "Documentation"},
   "home.meta.description": {"message": "Official panGOlin Framework documentation: explicit modules, strict Unit of Work transactions, PostgreSQL RLS, and Outbox/Inbox for long-lived Go modular monoliths."},
   "home.hero.line1": {"message": "Explicit modules, strict transactions, reliable events,"},

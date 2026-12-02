@@ -11,6 +11,7 @@
   "theme.SearchPage.searchContext.everywhere": {"message": "所有文件"},
   "theme.SkipToContent": {"message": "跳至主要內容"},
   "theme.navbar.mobileVersionsDropdown.label": {"message": "文件版本"},
+  "theme.navbar.versionsDropdown.allVersions": {"message": "所有文件版本"},
   "home.meta.title": {"message": "官方文件"},
   "home.meta.description": {"message": "panGOlin Framework 官方文件：以顯式模組、嚴格工作單元交易、PostgreSQL RLS 與 Outbox/Inbox 打造可長期演進的 Go 單體應用。"},
   "home.hero.line1": {"message": "顯式模組、嚴格交易、可靠事件，"},

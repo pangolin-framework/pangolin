@@ -21,7 +21,7 @@ function versionState(siteDir = path.resolve(__dirname, '..')) {
   const frozen = released.includes(productVersion);
   return {
     productVersion, released,
-    currentLabel: frozen ? 'Next（開發中）' : `v${productVersion}`,
+    currentLabel: frozen ? 'Next' : `v${productVersion}`,
     currentPath: frozen ? 'next' : productVersion,
     lastVersion: frozen ? productVersion : 'current',
   };

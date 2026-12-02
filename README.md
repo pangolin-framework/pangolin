@@ -9,7 +9,7 @@
 
 <p align="center">
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
-  <a href="docs/release-notes/0.1.0.md"><img alt="Version v0.1.0" src="https://img.shields.io/badge/version-v0.1.0-355f7f" /></a>
+  <a href="docs/release-notes/0.2.0.md"><img alt="Version v0.2.0" src="https://img.shields.io/badge/version-v0.2.0-355f7f" /></a>
   <a href="https://pangolin-framework.github.io/pangolin/"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Pages-2d3f50" /></a>
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
 </p>
@@ -18,16 +18,16 @@
 
 **panGOlin** 是一個為中大型 Go 應用程式設計的模組化應用框架：先以**模組化單體（Modular Monolith）**高速交付，並透過公開 Application Port、受控 DI 可見性與版本化事件保留日後按領域拆分為獨立服務的能力。
 
-> **目前版本**：`v0.1.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)，交付範圍與檢核紀錄見 [0.1.0 發布說明](docs/release-notes/0.1.0.md) 與 [驗收紀錄](docs/evidence/)。
+> **目前版本**：`v0.2.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.2.0 發布說明](docs/release-notes/0.2.0.md) 與 [v0.2.0 驗收紀錄](docs/evidence/v0.2.0.md)。
 
 ## 核心設計特色
 
-- **編譯期模組 DAG 與可見性 DI**：以 Go 型別參照宣告模組相依（`module.Of[T]()`），啟動前自動拓撲排序與封存容器；服務預設模組內私有，跨模組共享必須由契約擁有者顯式 `Export`。
+- **編譯期模組 DAG、可見性 DI 與資源疊層**：以 Go 型別參照宣告模組相依（`module.Of[T]()`），啟動前自動拓撲排序與封存容器；服務預設模組內私有，跨模組共享必須由契約擁有者顯式 `Export`；搭配 `kernel/vfs` 模組資源疊層與 `kernel/config` `EnvSource` 環境變數命名風格。
 - **顯式 Ambient Scope 與平行工作單元（UOW）**：基於 `kernel/ambient`（`ambient.Var[T]`）的不可變 Copy-on-Write 鏈傳遞操作情境（零 GLS、零全域變數），支援 `Required` 共根交易、多 goroutine 平行 `RequiresNew` 與 `uow.Detach`，並嚴格區分 `Committed`／`RolledBack`／`UOW_COMMIT_UNKNOWN`。
-- **中立資料存取與多租戶隔離**：透過 `persistence/database` 支援 PostgreSQL、MySQL 與 SQLite；預設 fail-closed 安全管線整合可擴充登入（`security/identity`）、即時撤權租戶／資源 Scope、PostgreSQL `FORCE RLS` 與可選的 `modules/organization` 組織治理模組。
-- **交易一致的可靠事件與即時通訊**：Local Event、有界 PostgreSQL Outbox／Inbox、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`），以及可選的 SignalR 即時通訊模組（`modules/realtime`）。
-- **精簡且型別安全的日常開發封裝**：內建泛型 HTTP 端點（`transport/http.CommandEndpoint`／`QueryEndpoint`）、宣告式 `application.Runner`、`postgres.CurrentWithScope`、`outbox.ForProducer(...).PublishJSON` 與流暢註冊器 `module.Register`。
-- **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
+- **Entity-First 與全平台三資料庫可攜性**：透過零依賴 `domain` 能力介面、型別安全泛型 `persistence/datafilter`、`database.EntityMeta[T]`、`DialectFromConfig` 與 7 大中立基礎設施模組，不動一行業務程式碼即可切換 **PostgreSQL、MySQL、SQLite**（完整保留 PostgreSQL `FORCE RLS` 最高安全防線，另提供可選 `persistence/bob` 業務層子模組）。
+- **交易一致的可靠事件與即時通訊**：Local Event、有界 Outbox／Inbox（`events/database` 與 `events/postgres`）、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`）、可選 SignalR 即時通訊模組（`modules/realtime`）與模組化資料種子（`persistence/seed`）。
+- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW 與軟刪除逃逸，搭配[反模式防禦指南](docs/guides/anti-patterns.md)與 CLI 專案預設 `AGENTS.md`。
+- **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
 
 ---
 
@@ -50,11 +50,11 @@ MODULEAPP_DEADLINE=2s go run .
 
 ### 2. 用 `pangolin` CLI 建立獨立應用專案
 
-安裝 `v0.1.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移與 OpenAPI 的完整專案骨架：
+安裝 `v0.2.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移與 OpenAPI 的完整專案骨架：
 
 ```bash
 # 安裝 pangolin CLI（請確認 $(go env GOPATH)/bin 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.1.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0
 
 # 建立新專案
 pangolin new my-bookstore --template modular-monolith
@@ -82,12 +82,12 @@ node docs/site/scripts/docker.mjs up -d --build
 
 | 領域 | 核心套件 | 職責摘要 |
 |---|---|---|
-| **Kernel** | [ambient](kernel/ambient/README.md)、[module](kernel/module/README.md)、[di](kernel/di/README.md)、[config](kernel/config/README.md)、[runtime](kernel/runtime/README.md)、[app](kernel/app/README.md) | 顯式 Ambient Scope、模組 DAG、建構子 DI、分層組態與優雅停機 |
-| **Application & Transport** | [application](application/README.md)、[transport/http](transport/http/README.md) | 宣告式 `Runner`、Command／Query 交易政策、泛型 HTTP 端點與 RFC 9457 錯誤映射 |
-| **Persistence** | [uow](persistence/uow/README.md)、[database](persistence/database/README.md)、[postgres](persistence/postgres/README.md)、[mysql](persistence/mysql/README.md)、[sqlite](persistence/sqlite/README.md)、[migration](persistence/migration/README.md)、[idempotency](persistence/idempotency/README.md) | 工作單元、中立資料存取 Port、Goose 遷移與命令冪等對帳 |
-| **Security & Tenancy** | [identity](security/identity/README.md)、[authn](security/authn/README.md)、[scope](security/scope/README.md)、[policy](security/policy/README.md)、[tenancy](tenancy/README.md)、[organization](modules/organization/README.md) | 可擴充認證管線、Tenant／資源 Scope 隔離、預設拒絕權限與可選組織治理 |
-| **Events & Realtime** | [distributed](events/distributed/README.md)、[local](events/local/README.md)、[outbox](events/outbox/README.md)、[inbox](events/inbox/README.md)、[nats](events/nats/README.md)、[realtime](modules/realtime/README.md) | 版本化事件、同交易 Outbox／Inbox、NATS JetStream 與可選 SignalR 即時推播 |
-| **Platform & Observability** | [audit](platform/audit/README.md)、[settings](platform/settings/README.md)、[features](platform/features/README.md)、[cache](platform/cache/README.md)、[jobs](platform/jobs/README.md)、[observability](observability/README.md) | 同交易稽核、5–7 層設定、受權限約束的 Features、Scoped Cache、持久化 Jobs 與 OpenTelemetry |
+| **Kernel** | [ambient](kernel/ambient/README.md)、[module](kernel/module/README.md)、[di](kernel/di/README.md)、[config](kernel/config/README.md)、[vfs](kernel/vfs/README.md)、[runtime](kernel/runtime/README.md)、[app](kernel/app/README.md) | 顯式 Ambient Scope、模組 DAG、建構子 DI、分層組態／`EnvSource`、資源疊層與優雅停機 |
+| **Domain, App & Transport** | [domain](domain/README.md)、[application](application/README.md)、[transport/http](transport/http/README.md) | 零依賴 Entity Mixins、宣告式 `Runner`、Command／Query 交易政策、泛型 HTTP 端點與 RFC 9457 錯誤映射 |
+| **Persistence** | [uow](persistence/uow/README.md)、[database](persistence/database/README.md)、[datafilter](persistence/datafilter/README.md)、[seed](persistence/seed/README.md)、[bob](persistence/bob/README.md)、[postgres](persistence/postgres/README.md)、[mysql](persistence/mysql/README.md)、[sqlite](persistence/sqlite/README.md)、[migration](persistence/migration/README.md)、[idempotency](persistence/idempotency/README.md) | 工作單元、Entity-First 三庫查詢與資料濾鏡、模組化資料種子、可選 `bob` 子模組、多引擎遷移與命令冪等 |
+| **Security & Tenancy** | [identity](security/identity/README.md)、[authn](security/authn/README.md)、[scope](security/scope/README.md)、[policy](security/policy/README.md)、[tenancy](tenancy/README.md)、[tenancy/database](tenancy/database/README.md)、[organization](modules/organization/README.md) | 可擴充認證管線、Tenant／資源 Scope 隔離、預設拒絕權限與可選三庫組織治理 |
+| **Events & Realtime** | [distributed](events/distributed/README.md)、[local](events/local/README.md)、[outbox](events/outbox/README.md)、[inbox](events/inbox/README.md)、[events/database](events/database/README.md)、[nats](events/nats/README.md)、[realtime](modules/realtime/README.md) | 版本化事件、方言中立 Outbox／Inbox、NATS JetStream 與可選 SignalR 即時推播 |
+| **Platform & Guardrails** | [audit](platform/audit/README.md)、[settings](platform/settings/README.md)、[features](platform/features/README.md)、[cache](platform/cache/README.md)、[jobs](platform/jobs/README.md)、[observability](observability/README.md)、[archguard](tools/archguard/README.md) | 同交易稽核、5–7 層設定、Features、Scoped Cache、持久化 Jobs、OpenTelemetry 與靜態架構護欄 |
 | **CLI & Examples** | [cmd/pangolin](cmd/pangolin/README.md)、[examples/basics](examples/basics/README.md)、[examples/moduleapp](examples/moduleapp/README.md)、[examples/bookstore](examples/bookstore/README.md) | 專案腳手架、獨立學習範例與完整 API＋Worker 實戰示範 |
 
 ---

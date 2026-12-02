@@ -178,6 +178,7 @@ def run_static_contracts() -> None:
     _run_step("contracts.py check", [sys.executable, "scripts/contracts.py", "check"])
     _run_step("release_manifest.py --check", [sys.executable, "scripts/release_manifest.py", "--check"])
     _run_step("template_bundle.py --check", [sys.executable, "scripts/template_bundle.py", "--check"])
+    _run_step("check_release_versions.py", [sys.executable, "scripts/check_release_versions.py"])
 
 
 def run_python_gate_tests() -> None:

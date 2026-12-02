@@ -8,7 +8,9 @@ import {useAllDocsData} from '@docusaurus/plugin-content-docs/client';
 export default function Versions() {
   const {siteConfig} = useDocusaurusContext();
   const {versions} = useAllDocsData().default;
-  const {docsPath, productVersion} = siteConfig.customFields;
+  const {docsPath, productVersion, released = []} = siteConfig.customFields;
+  const isDevCurrent = version =>
+    version.name === 'current' && (released.includes(productVersion) || productVersion.includes('-'));
   return (
     <Layout
       title={translate({id: 'versions.meta.title', message: '文件版本'})}
@@ -31,9 +33,9 @@ export default function Versions() {
               <tr key={version.name}>
                 <td><strong>{version.label}</strong></td>
                 <td>
-                  {versions.length === 1 || version.name !== 'current'
-                    ? <Translate id="versions.row.stable">對應正式套件的使用指南</Translate>
-                    : <Translate id="versions.row.next">開發中版本的使用指南</Translate>}
+                  {isDevCurrent(version)
+                    ? <Translate id="versions.row.next">開發中版本的使用指南</Translate>
+                    : <Translate id="versions.row.stable">對應正式套件的使用指南</Translate>}
                 </td>
                 <td><Link to={version.path}><Translate id="versions.row.read">閱讀文件</Translate></Link></td>
               </tr>

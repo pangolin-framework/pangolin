@@ -149,7 +149,7 @@ extractor := transport.OneCredential(
 
 ## 4. State Boundaries for MFA, OIDC, and Device Login Extensions
 
-As of v0.1.0, the framework already provides the state contracts for multi-step login protocols (full protocol modules are implemented by your application or standalone modules):
+As of v0.2.0, the framework already provides the state contracts for multi-step login protocols (full protocol modules are implemented by your application or standalone modules):
 - When secondary verification (such as an OTP) is needed, return `identity.StatusChallenge` → the Pipeline returns `ChallengeError`.
 - When waiting for external approval (such as Device Login polling), return `identity.StatusPending` → the Pipeline returns `PendingError`.
 - **Neither state installs an authorizable identity**; a trusted identity is installed only after the entire protocol completes and returns `StatusAuthenticated`.

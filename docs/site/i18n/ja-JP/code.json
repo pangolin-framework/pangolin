@@ -11,6 +11,7 @@
   "theme.SearchPage.searchContext.everywhere": {"message": "すべてのドキュメント"},
   "theme.SkipToContent": {"message": "メインコンテンツへスキップ"},
   "theme.navbar.mobileVersionsDropdown.label": {"message": "バージョン"},
+  "theme.navbar.versionsDropdown.allVersions": {"message": "すべてのバージョン"},
   "home.meta.title": {"message": "公式ドキュメント"},
   "home.meta.description": {"message": "panGOlin Framework 公式ドキュメント：明示的なモジュール、厳格な Unit of Work トランザクション、PostgreSQL RLS、Outbox/Inbox で長期進化に耐える Go モジュラーモノリスを構築。"},
   "home.hero.line1": {"message": "明示的なモジュール、厳格なトランザクション、確実なイベント。"},
