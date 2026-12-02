@@ -9,8 +9,9 @@ services:
         FRAMEWORK_VERSION: "${PANGOLIN_VERSION:?Use the version injection script}"
         DOCS_URL: "${DOCS_URL:-http://localhost:18088}"
         DOCS_BASE_URL: "${DOCS_BASE_URL:-/}"
+        DOCS_CORS_ORIGIN: "${DOCS_CORS_ORIGIN:-*}"
     ports:
-      - "127.0.0.1:${PANGOLIN_DOCS_PORT:-18088}:8080"
+      - "${PANGOLIN_DOCS_BIND:-0.0.0.0}:${PANGOLIN_DOCS_PORT:-18088}:8080"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m,mode=1777

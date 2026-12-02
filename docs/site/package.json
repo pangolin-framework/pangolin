@@ -5,9 +5,9 @@
   "description": "panGOlin Framework 官方版本化文件",
   "engines": {"node": ">=22 <23"},
   "scripts": {
-    "start": "node scripts/sync-snippets.mjs && docusaurus start --host 127.0.0.1 --no-open",
+    "start": "node scripts/sync-snippets.mjs && docusaurus start --host 0.0.0.0 --no-open",
     "build": "node scripts/check-version.mjs && node scripts/sync-snippets.mjs && docusaurus build && node scripts/check-build.mjs",
-    "serve": "docusaurus serve --host 127.0.0.1 --no-open",
+    "serve": "docusaurus serve --host 0.0.0.0 --no-open",
     "docusaurus": "node scripts/sync-snippets.mjs && docusaurus",
     "test": "node --test scripts/*.test.mjs",
     "docker": "node scripts/docker.mjs"
