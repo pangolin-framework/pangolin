@@ -27,6 +27,8 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
@@ -78,6 +80,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"events":       database.MigrationsFor(dialect.Engine),
 		"idempotency":  idempotency.MigrationsFor(dialect.Engine),
 		"jobs":         jobsdb.MigrationsFor(dialect.Engine),
+		"keyring":      keyringdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -87,8 +90,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "events", DependsOn: []string{"organization"}, Directory: "events"},
 		{Module: "idempotency", DependsOn: []string{"events"}, Directory: "idempotency"},
 		{Module: "jobs", DependsOn: []string{"idempotency"}, Directory: "jobs"},
+		{Module: "keyring", DependsOn: []string{"jobs"}, Directory: "keyring"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4000001, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4200001, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -511,6 +515,46 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := organization.Reconcile(bundle, bundle); err != nil {
 		t.Fatalf("[%s] Reconcile: %v", h.Name, err)
+	}
+
+	// 8. Neutral security/keyring/database (AutoInit, EnvelopeEncryptor, Rotate, Revoke)
+	krStore, err := keyringdb.NewStore(h.AuthorityDB, dialect, nil)
+	if err != nil {
+		t.Fatalf("[%s] keyringdb.NewStore: %v", h.Name, err)
+	}
+	krMgr, err := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+	}))
+	if err != nil {
+		t.Fatalf("[%s] keyring.NewManager: %v", h.Name, err)
+	}
+	enc, err := keyring.NewAESGCMEncryptor(krMgr, true)
+	if err != nil {
+		t.Fatalf("[%s] NewAESGCMEncryptor: %v", h.Name, err)
+	}
+	secretPayload := []byte(`{"api_token":"portable-secret"}`)
+	aad := []byte(tenantID + ":settings")
+	ct, err := enc.Encrypt(ctx, keyring.PurposeSettingsEncryption, secretPayload, aad)
+	if err != nil {
+		t.Fatalf("[%s] keyring Encrypt: %v", h.Name, err)
+	}
+	k1, err := krMgr.Active(ctx, keyring.PurposeSettingsEncryption)
+	if err != nil {
+		t.Fatalf("[%s] keyring Active: %v", h.Name, err)
+	}
+	k2, err := krMgr.Rotate(ctx, keyring.PurposeSettingsEncryption, keyring.AlgAES256GCM)
+	if err != nil || k2.ID == k1.ID {
+		t.Fatalf("[%s] keyring Rotate: k2=%q err=%v", h.Name, k2.ID, err)
+	}
+	plain, err := enc.Decrypt(ctx, keyring.PurposeSettingsEncryption, ct, aad)
+	if err != nil || string(plain) != string(secretPayload) {
+		t.Fatalf("[%s] keyring Decrypt after rotate: plain=%q err=%v", h.Name, plain, err)
+	}
+	if err := krMgr.Revoke(ctx, keyring.PurposeSettingsEncryption, k1.ID); err != nil {
+		t.Fatalf("[%s] keyring Revoke: %v", h.Name, err)
+	}
+	if _, err := enc.Decrypt(ctx, keyring.PurposeSettingsEncryption, ct, aad); !errors.Is(err, keyring.ErrDecryptFailed) {
+		t.Fatalf("[%s] keyring Decrypt after revoke expected ErrDecryptFailed, got %v", h.Name, err)
 	}
 }
 

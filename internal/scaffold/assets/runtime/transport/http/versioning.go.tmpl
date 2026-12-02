@@ -1,0 +1,415 @@
+package http
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrInvalidVersion reports a malformed, duplicate, or conflicting API version
+// or route registration.
+var ErrInvalidVersion = errors.New("HTTP_INVALID_API_VERSION")
+
+var apiVersionNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+
+// APIVersion declares one versioned API route group with optional RFC 9745
+// Deprecation and RFC 8594 Sunset metadata.
+type APIVersion struct {
+	// Name is the version identifier (for example "v1" or "v2").
+	Name string
+	// Prefix is the URL path prefix (defaults to "/api/" + Name when empty).
+	Prefix string
+	// Deprecated marks every endpoint in this version as deprecated.
+	Deprecated bool
+	// DeprecatedAt optionally records the deprecation timestamp formatted as
+	// RFC 9745 "@<unix-seconds>" in the Deprecation header.
+	DeprecatedAt *time.Time
+	// SunsetAt optionally records the planned retirement date formatted as
+	// RFC 8594 HTTP-date (GMT) in the Sunset header.
+	SunsetAt *time.Time
+	// DeprecationLink optionally emits `Link: <url>; rel="deprecation"`.
+	DeprecationLink string
+	// SunsetLink optionally emits `Link: <url>; rel="sunset"`.
+	SunsetLink string
+}
+
+// RouteMeta provides optional per-route OpenAPI documentation and deprecation
+// overrides for an endpoint inside a VersionGroup.
+type RouteMeta struct {
+	Summary         string
+	Description     string
+	OperationID     string
+	Tags            []string
+	Deprecated      bool
+	DeprecatedAt    *time.Time
+	SunsetAt        *time.Time
+	DeprecationLink string
+	SunsetLink      string
+}
+
+// VersionedRoute is the immutable metadata record of one registered versioned route.
+type VersionedRoute struct {
+	Version  string
+	Method   string
+	Path     string
+	FullPath string
+	Meta     RouteMeta
+}
+
+// OpenAPIInfo supplies document-level OpenAPI metadata for OpenAPIDocuments.
+type OpenAPIInfo struct {
+	Title       string
+	Description string
+}
+
+// OpenAPIDocument is a minimal OpenAPI 3.1.0 document emitted per API version.
+type OpenAPIDocument struct {
+	OpenAPI string                    `json:"openapi"`
+	Info    OpenAPIDocInfo            `json:"info"`
+	Paths   map[string]map[string]any `json:"paths"`
+	XSunset string                    `json:"x-sunset,omitempty"`
+}
+
+// OpenAPIDocInfo is the OpenAPI info object.
+type OpenAPIDocInfo struct {
+	Title       string `json:"title"`
+	Version     string `json:"version"`
+	Description string `json:"description,omitempty"`
+}
+
+// VersionedRouter hosts coexisting versioned API groups alongside unversioned
+// framework built-in endpoints (such as /livez, /readyz, /healthz, /metrics).
+// Built-in endpoints registered via HandleUnversioned are never prefixed or
+// stamped with version/deprecation headers.
+type VersionedRouter struct {
+	mux        *http.ServeMux
+	groups     map[string]*VersionGroup
+	prefixes   map[string]string // normalized prefix -> version name
+	seenRoutes map[string]bool   // "METHOD fullPath"
+}
+
+// NewVersionedRouter creates an empty VersionedRouter.
+func NewVersionedRouter() *VersionedRouter {
+	return &VersionedRouter{
+		mux:        http.NewServeMux(),
+		groups:     map[string]*VersionGroup{},
+		prefixes:   map[string]string{},
+		seenRoutes: map[string]bool{},
+	}
+}
+
+// ServeHTTP dispatches incoming requests to versioned and unversioned routes.
+func (r *VersionedRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r == nil || r.mux == nil {
+		http.NotFound(w, req)
+		return
+	}
+	r.mux.ServeHTTP(w, req)
+}
+
+// HandleUnversioned registers a built-in framework endpoint (such as
+// "GET /livez" or "GET /readyz") directly on the router without version
+// prefixes, API-Version headers, or deprecation headers.
+func (r *VersionedRouter) HandleUnversioned(pattern string, handler http.Handler) {
+	if r == nil || r.mux == nil || handler == nil || strings.TrimSpace(pattern) == "" {
+		return
+	}
+	r.mux.Handle(pattern, handler)
+}
+
+// Group declares a new API version group. Duplicate version names or colliding
+// URL prefixes fail closed with ErrInvalidVersion.
+func (r *VersionedRouter) Group(ver APIVersion) (*VersionGroup, error) {
+	if r == nil {
+		return nil, ErrInvalidVersion
+	}
+	name := strings.TrimSpace(ver.Name)
+	if !apiVersionNamePattern.MatchString(name) {
+		return nil, fmt.Errorf("%w: invalid version name %q", ErrInvalidVersion, ver.Name)
+	}
+	if _, exists := r.groups[name]; exists {
+		return nil, fmt.Errorf("%w: duplicate version %q", ErrInvalidVersion, name)
+	}
+	prefix := strings.TrimSpace(ver.Prefix)
+	if prefix == "" {
+		prefix = "/api/" + name
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		prefix = "/" + prefix
+	}
+	prefix = strings.TrimRight(prefix, "/")
+	if prefix == "" {
+		return nil, fmt.Errorf("%w: prefix cannot be root", ErrInvalidVersion)
+	}
+	if owner, exists := r.prefixes[prefix]; exists {
+		return nil, fmt.Errorf("%w: prefix %q already owned by version %q", ErrInvalidVersion, prefix, owner)
+	}
+	ver.Name = name
+	ver.Prefix = prefix
+	if ver.DeprecatedAt != nil {
+		t := ver.DeprecatedAt.UTC()
+		ver.DeprecatedAt = &t
+		ver.Deprecated = true
+	}
+	if ver.SunsetAt != nil {
+		t := ver.SunsetAt.UTC()
+		ver.SunsetAt = &t
+	}
+	g := &VersionGroup{
+		router:  r,
+		version: ver,
+	}
+	r.groups[name] = g
+	r.prefixes[prefix] = name
+	return g, nil
+}
+
+// Versions returns all declared APIVersion descriptors sorted by name.
+func (r *VersionedRouter) Versions() []APIVersion {
+	if r == nil {
+		return nil
+	}
+	names := make([]string, 0, len(r.groups))
+	for name := range r.groups {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]APIVersion, len(names))
+	for i, name := range names {
+		out[i] = r.groups[name].version
+	}
+	return out
+}
+
+// Routes returns the routes registered under versionName sorted by path then method.
+func (r *VersionedRouter) Routes(versionName string) []VersionedRoute {
+	if r == nil {
+		return nil
+	}
+	g, ok := r.groups[versionName]
+	if !ok {
+		return nil
+	}
+	out := append([]VersionedRoute(nil), g.routes...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FullPath != out[j].FullPath {
+			return out[i].FullPath < out[j].FullPath
+		}
+		return out[i].Method < out[j].Method
+	})
+	return out
+}
+
+// OpenAPIDocuments generates one OpenAPI 3.1.0 document per declared API version.
+// Built-in unversioned endpoints are intentionally excluded.
+func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPIDocument {
+	if r == nil {
+		return nil
+	}
+	title := strings.TrimSpace(info.Title)
+	if title == "" {
+		title = "panGOlin API"
+	}
+	docs := make(map[string]*OpenAPIDocument, len(r.groups))
+	for _, ver := range r.Versions() {
+		doc := &OpenAPIDocument{
+			OpenAPI: "3.1.0",
+			Info: OpenAPIDocInfo{
+				Title:       title,
+				Version:     ver.Name,
+				Description: info.Description,
+			},
+			Paths: map[string]map[string]any{},
+		}
+		if ver.SunsetAt != nil {
+			doc.XSunset = ver.SunsetAt.UTC().Format(http.TimeFormat)
+		}
+		for _, rt := range r.Routes(ver.Name) {
+			if doc.Paths[rt.FullPath] == nil {
+				doc.Paths[rt.FullPath] = map[string]any{}
+			}
+			op := map[string]any{
+				"responses": map[string]any{
+					"200": map[string]any{"description": "OK"},
+					"400": map[string]any{"description": "Bad Request"},
+					"401": map[string]any{"description": "Unauthorized"},
+					"403": map[string]any{"description": "Forbidden"},
+				},
+			}
+			if rt.Meta.Summary != "" {
+				op["summary"] = rt.Meta.Summary
+			}
+			if rt.Meta.Description != "" {
+				op["description"] = rt.Meta.Description
+			}
+			if rt.Meta.OperationID != "" {
+				op["operationId"] = rt.Meta.OperationID
+			}
+			if len(rt.Meta.Tags) > 0 {
+				op["tags"] = append([]string(nil), rt.Meta.Tags...)
+			}
+			deprecated, _, sunset, _, _ := effectiveDeprecation(ver, rt.Meta)
+			if deprecated {
+				op["deprecated"] = true
+			}
+			if sunset != nil {
+				op["x-sunset"] = sunset.UTC().Format(http.TimeFormat)
+			}
+			doc.Paths[rt.FullPath][strings.ToLower(rt.Method)] = op
+		}
+		docs[ver.Name] = doc
+	}
+	return docs
+}
+
+// OpenAPIHandler returns an http.Handler serving version-grouped OpenAPI JSON
+// documents at "/<version>.json" (or "/openapi/<version>.json"). Unknown
+// versions return 404 Not Found.
+func (r *VersionedRouter) OpenAPIHandler(info OpenAPIInfo) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		p := strings.TrimPrefix(req.URL.Path, "/")
+		p = strings.TrimPrefix(p, "openapi/")
+		if !strings.HasSuffix(p, ".json") {
+			http.NotFound(w, req)
+			return
+		}
+		ver := strings.TrimSuffix(p, ".json")
+		docs := r.OpenAPIDocuments(info)
+		doc, ok := docs[ver]
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		raw, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if req.Method == http.MethodGet {
+			_, _ = w.Write(append(raw, '\n'))
+		}
+	})
+}
+
+// VersionGroup mounts endpoints belonging to one declared APIVersion.
+type VersionGroup struct {
+	router  *VersionedRouter
+	version APIVersion
+	routes  []VersionedRoute
+}
+
+// Version returns the APIVersion descriptor of this group.
+func (g *VersionGroup) Version() APIVersion { return g.version }
+
+// Handle registers an HTTP endpoint under this group's prefix, automatically
+// emitting API-Version plus any RFC 9745 Deprecation / RFC 8594 Sunset headers.
+func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, meta ...RouteMeta) error {
+	if g == nil || g.router == nil || handler == nil {
+		return ErrInvalidVersion
+	}
+	m := strings.ToUpper(strings.TrimSpace(method))
+	switch m {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+	default:
+		return fmt.Errorf("%w: unsupported HTTP method %q", ErrInvalidVersion, method)
+	}
+	cleanPath := strings.TrimSpace(routePath)
+	if cleanPath == "" {
+		cleanPath = "/"
+	}
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	fullPath := g.version.Prefix + cleanPath
+	if cleanPath == "/" {
+		fullPath = g.version.Prefix
+	}
+	key := m + " " + fullPath
+	if g.router.seenRoutes[key] {
+		return fmt.Errorf("%w: duplicate route %q", ErrInvalidVersion, key)
+	}
+	var rm RouteMeta
+	if len(meta) > 0 {
+		rm = meta[0]
+		if rm.DeprecatedAt != nil {
+			t := rm.DeprecatedAt.UTC()
+			rm.DeprecatedAt = &t
+			rm.Deprecated = true
+		}
+		if rm.SunsetAt != nil {
+			t := rm.SunsetAt.UTC()
+			rm.SunsetAt = &t
+		}
+	}
+
+	ver := g.version
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeVersionHeaders(w.Header(), ver, rm)
+		handler.ServeHTTP(w, r)
+	})
+	g.router.mux.Handle(key, wrapped)
+	g.router.seenRoutes[key] = true
+	g.routes = append(g.routes, VersionedRoute{
+		Version:  ver.Name,
+		Method:   m,
+		Path:     cleanPath,
+		FullPath: fullPath,
+		Meta:     rm,
+	})
+	return nil
+}
+
+func effectiveDeprecation(ver APIVersion, rm RouteMeta) (deprecated bool, depAt, sunsetAt *time.Time, depLink, sunsetLink string) {
+	deprecated = ver.Deprecated || rm.Deprecated
+	depAt = ver.DeprecatedAt
+	if rm.DeprecatedAt != nil {
+		depAt = rm.DeprecatedAt
+	}
+	sunsetAt = ver.SunsetAt
+	if rm.SunsetAt != nil {
+		sunsetAt = rm.SunsetAt
+	}
+	depLink = ver.DeprecationLink
+	if rm.DeprecationLink != "" {
+		depLink = rm.DeprecationLink
+	}
+	sunsetLink = ver.SunsetLink
+	if rm.SunsetLink != "" {
+		sunsetLink = rm.SunsetLink
+	}
+	return deprecated, depAt, sunsetAt, depLink, sunsetLink
+}
+
+func writeVersionHeaders(h http.Header, ver APIVersion, rm RouteMeta) {
+	h.Set("API-Version", ver.Name)
+	deprecated, depAt, sunsetAt, depLink, sunsetLink := effectiveDeprecation(ver, rm)
+	if deprecated {
+		if depAt != nil {
+			h.Set("Deprecation", "@"+strconv.FormatInt(depAt.UTC().Unix(), 10))
+		} else {
+			h.Set("Deprecation", "true")
+		}
+	}
+	if sunsetAt != nil {
+		h.Set("Sunset", sunsetAt.UTC().Format(http.TimeFormat))
+	}
+	if depLink != "" {
+		h.Add("Link", fmt.Sprintf("<%s>; rel=\"deprecation\"", depLink))
+	}
+	if sunsetLink != "" {
+		h.Add("Link", fmt.Sprintf("<%s>; rel=\"sunset\"", sunsetLink))
+	}
+}

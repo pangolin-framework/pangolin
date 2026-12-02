@@ -141,6 +141,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		db.SetMaxOpenConns(8)
 
 		tables := []string{
+			"pangolin_security_keyring_keys",
 			"pangolin_jobs_jobs",
 			"pangolin_idempotency_results",
 			"pangolin_events_inbox",
