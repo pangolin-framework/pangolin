@@ -24,7 +24,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0-dev"
 
 type commandError struct {
 	message string
