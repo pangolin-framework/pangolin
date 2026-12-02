@@ -37,7 +37,7 @@
 |---|---|---|---|
 | **SignalR 即時推播** | `modules/realtime`（SignalR Hub、逐呼叫授權、租戶隔離、交易提交後推播、官方 JS client 互通） | 已實作（M7） | 已驗證（待併入 `v0.2.0`） |
 | **模組資源疊層（`kernel/vfs`）** | 極薄的 Go 慣用 `io/fs.FS` 疊層器（不照搬 C# 重型 VFS）：各模組以 `Mount(prefix, embed.FS)` 掛載內嵌資源，依 Module DAG 拓撲順序疊加；提供 `OpenAll(path)` 逐層讀取供多語系／範本逐 key 合併，開發期可直接掛 `os.DirFS` 覆寫 | **自建（零外部依賴，純 stdlib `io/fs.FS`）** | 已實作（`feat/v0.2.0`） |
-| **DataFilter 與 SQL-First 輕量資料基座** | 1. `persistence/datafilter`：基於 `kernel/ambient` 管理業務濾鏡（`SoftDelete`、自訂濾鏡）；Tenant/Scope 維持由 `CurrentOwner` + `FORCE RLS` 強制，不可隨意關閉<br>2. `domain` 標準 Mixin：`Audited`、`SoftDeletable`、`Versioned`（`int64` 樂觀鎖強制從 `1` 起算、拒絕 `expected <= 0`）與顯式 `Stamp*` helper<br>3. 方言中立 `QuerySpec` / `WhereBuilder`：建於 `database.Executor` + `database.Dialect`，一套碼跨 PG / MySQL / SQLite，自動套用 Owner、DataFilter、樂觀鎖與白名單排序／分頁，供框架內建模組共用 | **自建（零外部依賴）** | 已實作（`feat/v0.2.0`） |
+| **Entity-First 與全平台三庫中立化** | 1. 零依賴 `domain` 能力介面與標準 Mixin（`Audited`、`SoftDeletable`、`Versioned`、`Validatable`）、型別安全泛型 `persistence/datafilter`、`database.EntityMeta[T]` 與 `DialectFromConfig`<br>2. 全平台 7 大基礎設施模組中立化（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`），不動程式碼即可切換 PostgreSQL / MySQL / SQLite（保留 v0.1.0 PG 專用版相容）並通過真實三庫整合測試 | **自建（零外部依賴）** | 已實作（`feat/v0.2.0`） |
 | **可選 `persistence/bob` 業務層 Adapter** | 針對單一資料庫業務專案（特別是 PostgreSQL），提供官方薄整合包：橋接 `uow` + `database.Executor`（於寫入 Hook 補齊 SQLite ReadOnly 寫入意圖把關），並透過 `ContextualMods` 掛載 `datafilter`，提供接近 `IQueryable` 的 `QueryMod` 跨 Service 組合能力與防 DataFilter 逃逸 | **採用 `stephenafamo/bob`（MIT）**，由 panGOlin 提供官方可選 Adapter（不綁死框架核心） | 已實作（`feat/v0.2.0`） |
 | **可選的 Config 環境變數命名風格** | `kernel/config` 提供 `EnvSource` 命名風格選項（支援 `.NET` 駝峰 + `__` 不分大小寫、`UPPER_SNAKE`、`__` 全大寫等），維持撞鍵即拒絕啟動的嚴格檢查 | **自建（零外部依賴，純 stdlib）**，不引入 Viper / Koanf | 已實作（`feat/v0.2.0`） |
 | **資料種子（Data Seeding）** | 模組與應用初始資料依 Module DAG 相依順序執行；多租戶模式下逐租戶切換受控 `ScopeRef` 並支援冪等重跑，整合 CLI `pangolin seed` | **自建（純框架機制）** | 已實作（`feat/v0.2.0`） |
@@ -62,11 +62,14 @@
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|
-| **帳號與登入模組（`modules/identity`）** | 帳號、角色、自簽 JWT（簽發、換發、登出）、帳號管理端與本人帳號端點、安全記錄；帳號唯一性可選租戶內唯一或全域唯一 | **模組與 JWT 皆自建**（擴充現有純 stdlib `security/authn/jwt.go` 支援簽發與 `EdDSA`/`ES256`/`RS256`）；密碼雜湊採用 **`golang.org/x/crypto/argon2`**（Argon2id） | 規劃中 |
-| **Device Key Login** | 借鏡 `porthole` 模式的可選裝置登入模組：客戶端本機產生 Ed25519 金鑰對、瀏覽器核准 URL／QR code／公鑰指紋確認／可選確認碼、Challenge-Response 簽章認證、安全輪換與即時撤銷 | **Server 端 100% 自建（純 stdlib `crypto/ed25519`）**；CLI `--qrcode` 隔離在可選 client 子套件（如 `mdp/qrterminal/v3`） | 規劃中 |
-| **API Key 模組** | 系統對系統呼叫；權限受限於建立者權限範圍內；支援零中斷輪替與到期提醒 | **100% 自建（純 stdlib）**，對接 `security/identity.Verifier` 與 `security/policy` | 規劃中 |
-| **帳號安全延伸** | 雙因素驗證（TOTP 綁定／復原碼／依租戶強制）、外部登入（Google／OIDC 換發系統 Token）、管理員代入（Impersonation，含完整稽核） | • **TOTP（RFC 6238）**：**自建（純 stdlib）**<br>• **外部登入（OIDC）**：**採用 `golang.org/x/oauth2` + `github.com/coreos/go-oidc/v3`**<br>• **代入（Impersonation）**：**自建**（擴充 `security/identity` `Actor`+`Subject` 與 `audit`） | 規劃中 |
-| **權限與設定完整化** | 權限管理端與建置／啟動期未定義權限碼檢查；設定支援加密儲存與管理端 API | **100% 自建**（不採用 Casbin；權限碼檢查結合 Module Registry 與 `archguard`；加密設定採純 stdlib AES-256-GCM + `KeyRing` 並預留 `EnvelopeEncryptor` Port） | 規劃中 |
+| **帳號與登入模組（`modules/identity`）** | 帳號、角色、自簽短效 Access JWT + **有狀態瀏覽器 Session 與 Opaque Refresh Token 輪替／重放全家族撤銷**、停權即時生效（逐請求查狀態／Revision）、密碼變更撤銷其餘 Session、新帳號待審核佇列（`pending` → `approve`/`reject`）、帳號管理端與本人帳號端點、安全記錄；帳號唯一性可選租戶內唯一或全域唯一 | **模組與 JWT 皆自建**（擴充現有純 stdlib `security/authn/jwt.go` 支援簽發與 `HS256`/`EdDSA`/`ES256`/`RS256`）；密碼雜湊採用 **`golang.org/x/crypto/argon2`**（Argon2id） | 規劃中 |
+| **Device Key Login** | 借鏡 `porthole` 模式的可選裝置登入模組：客戶端本機產生 Ed25519 金鑰對、瀏覽器核准 URL／QR code／公鑰指紋確認／可選確認碼、Challenge-Response 簽章認證、**以同一裝置金鑰對管理 HTTP 請求（Method + URI + Body + Nonce）簽章呼叫管理 API**、安全輪換與即時撤銷 | **Server 端 100% 自建（純 stdlib `crypto/ed25519`）**；CLI `--qrcode` 隔離在可選 client 子套件（如 `mdp/qrterminal/v3`） | 規劃中 |
+| **API Key 模組** | 系統對系統呼叫；權限受限於建立者權限範圍內；支援零中斷輪替、即時撤銷（含中斷既有即時連線）與到期提醒 | **100% 自建（純 stdlib）**，對接 `security/identity.Verifier` 與 `security/policy` | 規劃中 |
+| **帳號安全延伸** | 雙因素驗證（TOTP 綁定／復原碼／依租戶強制）、外部登入（Google／OIDC Auth-Code + PKCE 換發系統 Token、**未綁定帳號引導 `create`/`bind` 連結、動態 Provider 管理與群組角色同步**）、管理員代入（Impersonation，含完整稽核） | • **TOTP（RFC 6238）**：**自建（純 stdlib）**<br>• **外部登入（OIDC）**：**採用 `golang.org/x/oauth2` + `github.com/coreos/go-oidc/v3`**<br>• **代入（Impersonation）**：**自建**（擴充 `security/identity` `Actor`+`Subject` 與 `audit`） | 規劃中 |
+| **權限與設定完整化** | • **權限**：ABP 式 `PermissionDefinition`（群組／Scope／父子層級）、多 Provider Grant（`role`／`user`）持久化、自訂角色、權限管理端 API 與建置／啟動期未定義權限碼檢查<br>• **設定**：DB 持久化 Store、AES-256-GCM 加密儲存、**組態鎖定標記（`Locked`）與來源解析鏈（`Chain`）檢視**、清單設定驗證／刪除前保護 Hook、跨節點重載與管理端 API | **100% 自建**（不採用 Casbin；權限碼檢查結合 Module Registry 與 `archguard`；加密設定採純 stdlib AES-256-GCM + `KeyRing` 並預留 `EnvelopeEncryptor` Port） | 規劃中 |
+| **持久化金鑰庫（`KeyRing` + 可選 DB 自動初始化）** | 統一管理自簽 JWT、加密設定、OIDC 憑證與簽章用途等跨重啟金鑰；除環境變數／外部密鑰服務外，提供**可選 DB-backed 冪等自動初始化 Provider**，讓單一 Binary／SQLite 自架部署零手工配鑰開箱即用 | **100% 自建（純 stdlib + `persistence/database`）**，嚴禁於 API／Log／Audit 外洩金鑰值 | 規劃中 |
+| **反向代理信任、安全標頭與嵌入式 SPA 伺服（`transport/http`）** | 1. **Trusted Proxy 解析（`ClientResolver`）**：驗證可信代理網段產出不可偽造 Client IP 與 `trusted` 標記（供 Session／限流／稽核共用）<br>2. **安全標頭中介層**：預設 strict CSP、`nosniff`、`Referrer-Policy` 與管理端 `Cache-Control: no-store`<br>3. **嵌入式 SPA Handler**：建於 `kernel/vfs` 之上，支援 History Fallback、content-hashed 資源 immutable cache 與 `index.html` `no-cache` | **100% 自建（純 stdlib `net/http` + `kernel/vfs`）** | 規劃中 |
+| **單租戶模式 Preset（Single-Tenant / Host-Only）** | 針對無多租戶需求的單組織／自架系統提供開箱即用組裝預設：自動綁定固定 `host` Scope，省去每條路由處理 Tenant Hint，同時維持與多租戶一致的 Schema 保留日後平滑升級路徑 | **100% 自建**（封裝現有 `tenancy`、`security/scope` 與 `transport/http`） | 規劃中 |
 | **API 版本控管** | 端點宣告版本、同服務並存新舊版、棄用與退場日 Header 回報、OpenAPI 依版本分組（框架內建端點不受影響） | **自建**（擴充 `transport/http` 版本路由分組器、RFC 8594 `Sunset`/`Deprecation` Header 與 `pangolin generate openapi`） | 規劃中 |
 
 ---
@@ -77,9 +80,10 @@
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|
-| **快取與分散式鎖** | Typed Cache、租戶隔離與顯式 Host Key、Batch `GetMany`/`SetMany`、Stampede 防護；跨實例分散式鎖（逾時、Lease 續租、Fencing Token） | **中立 Port + PG Advisory Lock + Redis Lua 鎖自建**；Redis Client 採用 **`github.com/redis/go-redis/v9`**（獨立 Adapter／可選 sub-module 隔離） | 規劃中 |
+| **快取與分散式鎖** | Typed Cache、租戶隔離與顯式 Host Key、Batch `GetMany`/`SetMany`、Stampede 防護、**短期認證狀態原子儲存（Challenge／Device Registration／節流計數，Memory 與 Redis Lua 同契約雙後端）**；跨實例分散式鎖（逾時、Lease 續租、Fencing Token） | **中立 Port + PG Advisory Lock + Redis Lua 鎖自建**；Redis Client 採用 **`github.com/redis/go-redis/v9`**（獨立 Adapter／可選 sub-module 隔離） | 規劃中 |
 | **檔案管理（Blob Containers）、用量與配額** | Typed Blob Container（各 Container 獨立綁定 Provider 與多租戶隔離設定）、預設 Fallback Container、兩階段寫入與背景孤兒檔 GC、用量統計與依方案配額卡關 | **Container 註冊表、Local Adapter、生命週期與配額／GC 自建**；S3 相容 Adapter 採用 **`aws-sdk-go-v2/service/s3`**（獨立 sub-module 隔離） | 規劃中 |
-| **限流（Rate Limiting）** | 固定窗、滑動窗、Token Bucket、依租戶時區切日／月之日曆窗；全域／方案／租戶／組織／使用者多維度分層策略、Endpoint 綁定、標準 Header、可選 fail-open/closed 與多實例原子計數 | **自建 `platform/ratelimit`**（策略引擎 + Memory 後端 + Redis Lua 原子腳本後端） | 規劃中 |
+| **限流（Rate Limiting）與登入防爆破節流** | 固定窗、滑動窗、Token Bucket、依租戶時區切日／月之日曆窗；全域／方案／租戶／組織／使用者多維度分層策略、Endpoint 綁定、標準 Header、可選 fail-open/closed、多實例原子計數，以及**登入防爆破三維度原子預扣指數退避（`(account, source)`／`source`／`account` + 熟悉來源免誤鎖）** | **自建 `platform/ratelimit`**（策略引擎 + Memory 後端 + Redis Lua 原子腳本後端，依賴 Trusted Proxy `ClientResolver`） | 規劃中 |
+| **進階稽核管理與防篡改（`platform/audit` 延伸）** | 稽核事件分頁查詢與匯出 API、**可選 SHA-256 Hash-Chain 防篡改驗證**、保留期歸檔（寫出歸檔＋逐列校驗＋同交易刪除並寫入邊界事件），以及審計讀取自我稽核與短窗去重 | **100% 自建（純 stdlib + `persistence/database`）**，跨三資料庫支援（SQLite 搭配 `_txlock=immediate` 保序） | 規劃中 |
 | **Webhook 模組** | 各模組宣告對外事件定義與 Schema（寫進 API 文件）、租戶訂閱管理、雙密鑰重疊輪替、Standard Webhooks 簽章與收端驗簽工具、SSRF 防護、指數退避重試、熔斷自動停用與投遞保留期 | **100% 自建（純 stdlib + 複用 Outbox / Jobs）** | 規劃中 |
 | **分享碼（Share Links）** | 擁有者對單筆資源發放受限分享碼（資源型別＋ID＋允許動作集合、僅存雜湊）；支援需登入或允許匿名、效期、次數上限、即時撤銷與稽核 | **100% 自建（純 stdlib）** | 規劃中 |
 | **進階背景排程** | 擴充 `platform/jobs`：支援 5 欄位 Cron（含時區與 DST）、Misfire 策略、多實例選主防重、逐租戶依各自時區與 `ScopeRef` 展開且故障隔離 | **100% 自建（含純 stdlib 5 欄位 Cron Parser）**，不引入 `robfig/cron` | 規劃中 |
