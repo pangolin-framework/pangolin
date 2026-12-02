@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"context"
+	"errors"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
@@ -20,7 +22,7 @@ func (r *Resource) Capabilities() database.Capabilities {
 }
 
 // Dialect returns the PostgreSQL SQL generation rules.
-func (r *Resource) Dialect() database.Dialect { return database.DollarDialect }
+func (r *Resource) Dialect() database.Dialect { return database.PostgresDialect }
 
 // neutralBinder is installed by Begin next to the guarded pgx executor. Every
 // database.Current call binds a fresh view to the caller's operation context,
@@ -103,7 +105,7 @@ func (v *neutralView) QueryRow(ctx context.Context, query string, args ...any) d
 	if err != nil {
 		return failedNeutralRow{err}
 	}
-	return ex.QueryRow(ctx, query, args...)
+	return neutralRow{inner: ex.QueryRow(ctx, query, args...)}
 }
 
 func (v *neutralView) QueryRowWrite(ctx context.Context, query string, args ...any) database.Row {
@@ -114,7 +116,17 @@ func (v *neutralView) QueryRowWrite(ctx context.Context, query string, args ...a
 	if err != nil {
 		return failedNeutralRow{err}
 	}
-	return ex.QueryRow(ctx, query, args...)
+	return neutralRow{inner: ex.QueryRow(ctx, query, args...)}
+}
+
+type neutralRow struct{ inner pgx.Row }
+
+func (r neutralRow) Scan(dest ...any) error {
+	err := r.inner.Scan(dest...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.Join(database.ErrNoRows, err)
+	}
+	return err
 }
 
 type failedNeutralRow struct{ err error }

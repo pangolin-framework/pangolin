@@ -6,4 +6,4 @@
 
 `TestCapacityLoad` 以 64 個 producer 接收 10,000 筆持久化工作，再以固定 4 個 Worker 排空，保存 p95／p99、pool／heap／pending／完成數曲線。`TestActiveHTTPWorkerDrain` 使用 barrier 驗證正常及逾時停機、活躍 HTTP 和 Job、Handler 退出後才交還 lease、DB 最後關閉。A79 的 scope／撤權／替換契約隨 M3 累積回歸。
 
-完整命令與隔離環境清理見 [M4 開發指南](../../docs/guides/m4-development.md)。
+完整命令與隔離環境清理見 [M4 開發指南](../../docs/guides/development.md)。

@@ -6,4 +6,4 @@ PostgreSQL fixture 在自己的 pangolin_db_neutral schema 建表、設 FORCE RL
 
 本機整合入口：`go test -tags=integration ./tests/database`。需要 PANGOLIN_DATABASE_POSTGRES_DSN、PANGOLIN_M1_ADMIN_DSN、PANGOLIN_DATABASE_MYSQL_DSN；只在本機測試程序提供，不把實際憑證交給外部程式代理或輸出到 logs。固定版本與 Compose 接線見 deploy/compose/m5-databases.yaml。
 
-M5 累積 Gate 必須收集這些具名整合結果與並置 SQLite 結果；單獨編譯、mock、未執行的測試或只有文件不能當作交付。正式來源 0d811a21f8b599196f0bad2dd2ee9033d1aa184b 及重現結果見 [修正驗收](../../docs/evidence/M5-corrections.md)與 [M5 指南](../../docs/guides/m5-development.md)。
+M5 累積 Gate 必須收集這些具名整合結果與並置 SQLite 結果；單獨編譯、mock、未執行的測試或只有文件不能當作交付。正式來源 0d811a21f8b599196f0bad2dd2ee9033d1aa184b 及重現結果見 [修正驗收](../../docs/evidence/v0.1.0.md)與 [M5 指南](../../docs/guides/development.md)。

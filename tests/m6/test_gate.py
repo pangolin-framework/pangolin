@@ -24,7 +24,7 @@ def drill_fixture(commit="a" * 40, source="b" * 64, platform="windows-amd64", pr
     """A complete drill report matching scripts/release_drills.py's emitted shape."""
     data = {
         "interface": "python scripts/release_drills.py --output <dir> --project <project>",
-        "baseline": "v1.3", "product_version": "0.1.0",
+        "baseline": "v1.3", "product_version": release_manifest.PRODUCT_VERSION,
         "commit": commit, "source_sha256": source,
         "working_tree_dirty": dirty, "evidence_class": "development-only" if dirty else "evidence-ready",
         "platform": platform,
@@ -145,8 +145,9 @@ class ReleaseGates(unittest.TestCase):
 
     # A70/template-runtime-version
     def test_A70_template_runtime_version(self):
+        expected = release_manifest.PRODUCT_VERSION
         versions = release_manifest.check_versions(self.manifest, ROOT)
-        self.assertEqual(versions, {"runtime": "0.1.0", "cli": "0.1.0", "template": "0.1.0", "template_runtime_require": "v0.1.0"})
+        self.assertEqual(versions, {"runtime": expected, "cli": expected, "template": expected, "template_runtime_require": "v" + expected})
         with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as directory:
             root = Path(directory)
             for name in ("VERSION", "internal/scaffold/cli.go", "examples/bookstore/bootstrap/run.go", "tests/fixtures/modules.json"):
@@ -162,12 +163,12 @@ class ReleaseGates(unittest.TestCase):
 
             def drift_template():
                 text = template.read_text(encoding="utf-8-sig")
-                template.write_text(text.replace("require github.com/pangolin-framework/pangolin v0.1.0", "require github.com/pangolin-framework/pangolin v0.2.0", 1), encoding="utf-8")
+                template.write_text(text.replace("require github.com/pangolin-framework/pangolin v" + expected, "require github.com/pangolin-framework/pangolin v9.9.9", 1), encoding="utf-8")
 
             for name, mutate in {
                 "template": drift_template,
-                "runtime": lambda: (root / "VERSION").write_text("0.2.0", encoding="utf-8"),
-                "cli": lambda: (root / "internal/scaffold/cli.go").write_text((root / "internal/scaffold/cli.go").read_text(encoding="utf-8-sig").replace('"0.1.0"', '"0.2.0"', 1), encoding="utf-8"),
+                "runtime": lambda: (root / "VERSION").write_text("9.9.9", encoding="utf-8"),
+                "cli": lambda: (root / "internal/scaffold/cli.go").write_text((root / "internal/scaffold/cli.go").read_text(encoding="utf-8-sig").replace('"' + expected + '"', '"9.9.9"', 1), encoding="utf-8"),
             }.items():
                 with self.subTest(drift=name):
                     mutate()
@@ -281,7 +282,7 @@ class ReleaseGates(unittest.TestCase):
                 "wrong-commit": lambda d: d.update(commit="c" * 40),
                 "wrong-source": lambda d: d.update(source_sha256="d" * 64),
                 "wrong-baseline": lambda d: d.update(baseline="v0"),
-                "wrong-product-version": lambda d: d.update(product_version="0.2.0"),
+                "wrong-product-version": lambda d: d.update(product_version="99.99.99"),
                 "dirty-drills-for-clean-verify": lambda d: d.update(working_tree_dirty=True, evidence_class="development-only"),
                 "wrong-evidence-class": lambda d: d.update(evidence_class="development-only"),
                 "inline-platform-mismatch": lambda d: d.update(platform="linux-amd64", platform_details={"GOOS": "linux", "GOARCH": "amd64"}),

@@ -1,8 +1,8 @@
 {
   "milestone": "M7",
   "baseline": "v1.3",
-  "product_version": "0.1.0",
-  "version_scope": "v0.1.0",
+  "product_version": "0.2.0",
+  "version_scope": "v0.2.0",
   "requirements": 104,
   "subtests": 593,
   "profiles": [
@@ -47,17 +47,17 @@
   ],
   "version_bindings": {
     "runtime": {
-      "version": "0.1.0",
+      "version": "0.2.0",
       "file": "VERSION"
     },
     "cli": {
-      "version": "0.1.0",
+      "version": "0.2.0",
       "file": "internal/scaffold/cli.go"
     },
     "template": {
-      "version": "0.1.0",
+      "version": "0.2.0",
       "source": "internal/scaffold/assets",
-      "runtime_require": "v0.1.0"
+      "runtime_require": "v0.2.0"
     }
   },
   "assets": [
@@ -65,7 +65,7 @@
     "deploy/release/m7-client-dependencies.json",
     "deploy/release/manifest.json",
     "deploy/docker/Dockerfile.m7-runner",
-    "docs/guides/m7-development.md",
+    "docs/guides/development.md",
     "modules/realtime/README.md",
     "events/nats/README.md"
   ]

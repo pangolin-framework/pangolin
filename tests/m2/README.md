@@ -9,4 +9,4 @@
 - `stream_test.go`：持續 SSE 連線、兩個短交易與等待期間 Pool 無占用。
 - `test_gate.py`：真實 import graph、tenant-only build、公開交易控制邊界及驗收映射反例。
 
-連線與完整 Gate 見 [M2 開發指南](../../docs/guides/m2-development.md)。以本次專用 Compose project 執行，不使用共用資料庫。測試 ID 隨機；結束清除自己的容器、network、volumes，保留 workspace evidence。
+連線與完整 Gate 見 [M2 開發指南](../../docs/guides/development.md)。以本次專用 Compose project 執行，不使用共用資料庫。測試 ID 隨機；結束清除自己的容器、network、volumes，保留 workspace evidence。

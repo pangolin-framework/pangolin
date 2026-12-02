@@ -1,0 +1,31 @@
+---
+title: panGOlin User Guide
+slug: /
+description: A modular application framework for Go engineers with explicit DI, strict Unit of Work, fail-closed multi-tenancy, and reliable events.
+---
+
+**panGOlin** is a modular application framework for medium-to-large **Go applications**. It lets teams ship a clean **Modular Monolith** today with explicit module boundaries, strict Unit of Work transactions, fail-closed tenant/scope isolation, and reliable Outbox/Inbox events — while keeping the path open to split services later.
+
+## Quick Learning Path
+
+1. **[Installation](getting-started/installation.md)**: Create a standalone Go module and install panGOlin.
+2. **[Quickstart](getting-started/quickstart.mdx)**: Build your first module and run it with graceful shutdown.
+3. **[Architecture Overview](concepts/architecture.md)**: Understand layer boundaries, lifecycle phases, and the request pipeline.
+4. **[Greeting Application](tutorials/greeting-application.mdx)**: Combine constructor DI, layered configuration, and environment overrides.
+5. **[Bookstore Tutorial](tutorials/bookstore.md)**: Run PostgreSQL, NATS, and a demo IdP to exercise transactions, tenant isolation, and events.
+6. **[CLI Generated Bookstore](tutorials/generated-bookstore.md)**: Scaffold a standalone application with `pangolin new`.
+
+For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
+
+## What's New in `v0.2.0`
+
+This documentation covers **panGOlin Framework v0.2.0** (the released `v0.1.0` snapshot is preserved separately under **`v0.1.0`** in the version switcher):
+
+- [Modular Resource Overlay (`kernel/vfs`)](fundamentals/vfs.md)
+- [`kernel/config` `EnvSource` naming styles](fundamentals/configuration.mdx)
+- [Entity-First & Config-Driven Portability](data/entity-first.md)
+- [Type-Safe DataFilter & Query Building](data/data-filtering-and-queries.md)
+- [Optional `persistence/bob` sub-module adapter](data/bob-adapter.md)
+- [Data Seeding (`persistence/seed`) & `pangolin seed`](data/seeding.md)
+- [Architecture Guardrails (`tools/archguard`) & AI Anti-Patterns](reference/archguard-and-anti-patterns.md)
+- Multi-language documentation (`zh-Hant`, `en`, `ja-JP`)

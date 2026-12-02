@@ -79,7 +79,7 @@ def _go_sources(root=ROOT):
     def _nested(directory):
         parts = [part for part in directory.split("/") if part]
         return any((root / Path(*parts[:index + 1]) / "go.mod").is_file() for index in range(len(parts)))
-    names = [name for name in names if not _nested(posixpath.dirname(name))]
+    names = [name for name in names if not _nested(posixpath.dirname(name)) and not any(part.startswith("_") for part in Path(posixpath.dirname(name)).parts)]
     counts = {}
     for name in names:
         counts[posixpath.dirname(name)] = counts.get(posixpath.dirname(name), 0) + 1

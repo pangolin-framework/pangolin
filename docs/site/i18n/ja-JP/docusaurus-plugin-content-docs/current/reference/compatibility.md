@@ -1,0 +1,39 @@
+---
+title: 機能互換性とサポート境界
+description: panGOlin v0.2.0 で検証済み・提供済みの全機能、3 DB プラットフォーム中立化範囲、ツールチェーンバージョン、および未対応の明確な境界を一覧化します。
+---
+
+本ページは **panGOlin Framework v0.2.0** に対応しています（公開済みの `v0.1.0` 互換性マトリクスは上部バージョンメニューの **`v0.1.0`** に凍結保存されています）。本番プロジェクトへ各機能を導入する前に、下表で実際のサポート境界をご確認ください。
+
+---
+
+## 1. コアおよびプラットフォーム機能マトリクス
+
+| 機能モジュール | v0.2.0 提供・検証済み ✅ | 導入前に必ず確認すべき明確な境界 ⚠️ |
+|---|---|---|
+| **モジュールとライフサイクル** | ルート型依存 DAG、安定トポロジカルソート、3 段階 Configure、グレースフルシャットダウン Drain、`kernel/vfs` リソースオーバーレイ | 実行時の動的モジュールホットスワップは意図的に非対応 |
+| **依存性注入（DI）** | コンストラクタ自動解決、`AddSingleton`／`AddTransient`／`AddOperation`、ジェネリック `Resolve[T]`、`rt.OpenScope`、モジュール間 `Export` と明示的 `Replace` 記録 | Singleton は Operation スコープのサービスを保持不可。コンストラクタは具象型を返す必要あり |
+| **起動設定（Config）** | `defaults < file < environment < cli` マージ、`EnvSource` 命名スタイル、必須／URL バリデーション | ファイルと環境変数の読み込みはアプリのエントリポイントで明示的にマッピング |
+| **ユニットオブワーク（UOW）** | `application.CommandResult`／`QueryResult`、`Required`／`RequiresNew`、3 種類の分離レベル、Deadline、`UOW_COMMIT_UNKNOWN`、完了コールバック | 非トランザクション書き込み、Savepoint、Suppress、クロス DB アトミックコミット、暗黙リトライは非対応 |
+| **Entity-First と中立データアクセス** | `domain` 能力インターフェース、ジェネリック `persistence/datafilter`、`EntityMeta[T]`、`DialectFromConfig`、`persistence/seed`、`persistence/database` が **PostgreSQL・MySQL・SQLite** を完全サポート | エンジン差は組み立て時に `database.Admit` で誠実に検査（MySQL / SQLite にネイティブ `FORCE RLS` は無く、SQLite はトランザクション単位 ReadOnly 非対応）。`pangolin new` 雛形は既定で PostgreSQL 構成 |
+| **Application／HTTP** | 統一された Command／Query ポリシー、コミット確認後の 2xx 応答、`StreamOperation` 短命トランザクション、Problem Details | HTTP `Command` は外側 UOW への参加を拒否。ストリーミング接続を 1 本の長期トランザクションで囲むことは不可 |
+| **ログインと認証** | プロトコル中立の `identity.Verifier`／`Pipeline`、拡張可能な `CredentialExtractor`、組み込み RS256 JWT／JWKS アダプタ | MFA／OIDC／Device Login の完全フローは別モジュールで実装。Cookie 書き込み時は CSRF 対策が必須 |
+| **マルチテナントと認可** | リアルタイム資格 Authority（`tenancy/database` で **PostgreSQL / MySQL / SQLite** 対応 + `tenancy/postgres`）、新規ルート UOW での revision 再検証、デフォルト拒否 + User Deny 優先、Resource Policy、PostgreSQL FORCE RLS | Authority 障害時は Fail-closed で拒否。DTO 自己申告の Tenant／Scope は信頼禁止。MySQL / SQLite はアプリ層の Owner 強制と `database.Admit` で担保 |
+| **組織ガバナンス（オプション）** | `modules/organization`（`AuthorityDB` + `Dialect` + `MigrationsFor` で **PostgreSQL / MySQL / SQLite** 対応、`AuthorityPool` PG 後方互換・HTTP Handler・Ownerless リカバリ・Bundle v1 Provider 置換を維持） | 親層は子層データの和集合ではない。非 Tenant データ存在時は直接 `tenant-only` へダウングレード不可。PG では DB Trigger で失効同期し、MySQL / SQLite ではアプリ層同期を使用 |
+| **監査と冪等性** | `platform/audit`（`NewRecorder`）と `persistence/idempotency`（`Config.Dialect`）が **PostgreSQL / MySQL / SQLite** を完全サポート。同一トランザクション必須 Audit、独立セキュリティ拒否ログ、DB 一意制約ベースの冪等予約／リプレイ、`Unknown` 突合 | 結果プロテクタ（暗号化／エンコーディング）と保持ウィンドウはデプロイごとに明示設定が必要 |
+| **DB マイグレーション** | `migration.New(db, dialect, ...)` + Goose で **PostgreSQL（Advisory Lock）・MySQL（`GET_LOCK`）・SQLite** を完全サポート。各パッケージの `MigrationsFor(engine)` と API 起動時読み取り専用互換性チェックを提供 | デプロイ用ロールと API ロールは最小権限で分離必須。API 起動時に DDL を自動実行することは厳禁 |
+| **イベントとリアルタイム通信** | バージョン管理 Registry、Local FIFO Bus、中立 `events/database`（**PostgreSQL / MySQL / SQLite** Outbox / Inbox）と `events/postgres`（PG GUC 許可スロット付）、リース fencing、NATS JetStream、オプション SignalR リアルタイム通信 | At-least-once 配信のため外部副作用には安定した冪等キーが必要。`--realtime` プロジェクトは別途 Outbox Worker が必須。DB Trigger 許可スロットは `events/postgres` 専用。他ブローカーアダプタは未提供 |
+| **永続的バックグラウンドジョブ** | 中立 `platform/jobs/database`（**PostgreSQL / MySQL / SQLite**）と `platform/jobs/postgres`（PG GUC 許可スロット付）。単発／遅延 Job、バージョン Registry、リース、キャンセル、有界リトライ、同一トランザクション Audit リプレイ | At-least-once 実行（Handler の冪等化が必須）。複雑な Cron スケジュールは未提供 |
+| **可観測性と運用** | OpenTelemetry 明示注入、マスク済み JSON Logs、`/livez`／`/readyz`、DB レベル有界バックプレッシャーと `QUEUE_PRESSURE` アラート、`tools/archguard` 静的ガードレール | Exporter／Sampling／Retention はアプリ側で設定。Metrics に無界の Tenant／Org Labels を付与することは禁止 |
+| **設定・Features・キャッシュ** | 5〜7 層 Settings（JSON 配列キー含む）、Boolean／Quota／Enum + Ceiling、Permission 優先、Scoped Memory Cache | `MemoryProvider` と `Memory Cache` は単一プロセス内のみ有効。Redis アダプタは未提供 |
+| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi`、`upgrade` | `--preset crud` は明示的に非対応。生成プロジェクトには同一バージョンの管理対象 `framework/` バンドルを同梱（`pangolin upgrade` で検証・更新） |
+
+---
+
+## 2. 実機検証済みのツールチェーンと外部依存バージョン
+
+- **Go**: `1.27.4`
+- **3 データベース完全プラットフォーム検証環境**: PostgreSQL `18.7`、MySQL `8.4`、組み込み純粋 Go SQLite（`modernc.org/sqlite`、CGO や外部 DB プロセス不要）、および NATS `2.15.3`（JetStream FileStorage）
+- **基本チュートリアル要件**: 外部サービス不要、Go のみ（リポジトリの完全サンプル実行時は Git も必要）。
+
+> **2 種類の Bookstore に関する注意**: CLI 生成プロジェクト（HTTP 200、`id`/`title`）とリポジトリ内の `examples/bookstore`（HTTP 201、`id`/`title`/`version`）は独立した 2 つのデモです。詳細は [CLI 生成チュートリアル](../tutorials/generated-bookstore.md) および [Bookstore API リファレンス](bookstore-api.md) をご覧ください。

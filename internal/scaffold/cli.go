@@ -24,7 +24,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 type commandError struct {
 	message string
@@ -88,7 +88,7 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(c.Out, "pangolin 0.1.0\nnew NAME --template modular-monolith [--with organization] [--realtime]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud]\nmigrate create NAME --module MODULE\nmigrate status\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
+		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud]\nmigrate create NAME --module MODULE\nmigrate status\nseed [--tenant ID] [--module NAME] [--dry-run]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
 		return nil
 	}
 	if args[0] == "--version" && len(args) == 1 {
@@ -113,6 +113,8 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		}
 	case "doctor":
 		return c.doctor(ctx, args[1:])
+	case "seed":
+		return c.seed(ctx, args[1:])
 	case "generate":
 		if len(args) > 1 && args[1] == "openapi" {
 			return c.openapi(args[2:])
@@ -302,6 +304,9 @@ func (c CLI) newProject(args []string) error {
 		return err
 	}
 	if err = writeFile(filepath.Join(stage, "runtime-manifest.json"), jsonBytes(manifest)); err != nil {
+		return err
+	}
+	if err = writeFile(filepath.Join(stage, "AGENTS.md"), []byte(generatedProjectAgentsMD(name, profile, realtime))); err != nil {
 		return err
 	}
 	p := Project{Name: name, Version: Version, Profile: profile, Realtime: realtime, Modules: map[string][]string{"persistence": {}, "authorization": {}, "bookstore": {"persistence", "authorization"}}}

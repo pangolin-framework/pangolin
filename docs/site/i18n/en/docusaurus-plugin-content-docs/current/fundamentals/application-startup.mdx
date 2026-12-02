@@ -1,0 +1,132 @@
+---
+title: Application Startup & Shutdown (Lifecycle & Graceful Teardown)
+description: Learn through a real example how multiple modules start in dependency order, pass pre-start checks, and perform Quiesce, Drain, and reverse-order resource cleanup on shutdown.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/root-lifecycle.go';
+
+> **Where You Are in the Architecture**: `Pre-Startup Checks (Seal + StartupChecks) →` **`[ Ordered Start → Ready → Quiesce/Drain → Reverse-Order Stop → Cleanup ]`**
+>
+> **Prerequisites**: Read [Modules](modules.md) and [Dependency Injection](dependency-injection.mdx) first.
+
+## Why Controlled Startup Order and Draining Matter
+
+In production Go services, data corruption and 502 errors rarely happen during steady-state traffic—they happen during the **few seconds of a rolling update restart**:
+
+- **Startup race conditions**: The HTTP server starts accepting traffic before database schema compatibility is checked or an internal cache is initialized, causing the first wave of requests to fail with 500s.
+- **Brutal shutdown**: A Pod receives `SIGTERM` and exits immediately—or closes the DB pool first—while 20 in-flight HTTP writes and Outbox workers are mid-transaction, aborting commits and dropping connections.
+
+panGOlin standardizes application startup and shutdown into a strict, non-reorderable state machine:
+
+```text
+[Startup Flow]
+  1. Plan module DAG (reject cycles / duplicate names / missing dependencies)
+  2. All PreConfigure → All Configure → All PostConfigure
+  3. Merge & validate configuration + seal DI container (Seal)
+  4. Run StartupChecks (e.g., DB migration compatibility, Scope Inventory)
+  5. Start each module in dependency order (foundational resources first)
+  6. All succeed ──▶ Ready (only now advertise readiness externally)
+
+[Graceful Shutdown Flow (when ctx is canceled / SIGTERM received)]
+  1. Quiesce: Notify all Participants to stop accepting new requests and stop claiming new Jobs / Outbox rows
+  2. Drain:   Wait up to DrainTimeout for already-admitted HTTP requests and active work to finish naturally
+  3. Cancel:  If work remains after timeout, issue bounded cancellation
+  4. Stop:    Call each module's Stop in reverse dependency order (business modules first, DB / Broker last)
+  5. Cleanup: Execute DI Cleanup callbacks in reverse order within CleanupTimeout to close all resources
+```
+
+---
+
+## 1. Running the Multi-Module Startup/Shutdown Example
+
+Run from `examples/basics` in the framework source:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./root-lifecycle
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./root-lifecycle
+```
+
+</TabItem>
+</Tabs>
+
+Expected output (clearly showing that lower-level `storage` starts first and stops last, while upper-level `books` starts second and stops first):
+
+```text
+start storage
+start books
+stop books
+stop storage
+```
+
+Full source (`storage` is used here purely as an example module name and requires no database):
+
+<CodeBlock language="go" title="examples/basics/root-lifecycle/main.go">{source}</CodeBlock>
+
+### Walkthrough
+
+1. **Pass only the root module to `app.Run`**: Line 58 passes only `&booksModule{}` without putting `storageModule` into a manual slice. The loader follows `booksModule.DependsOn()`, discovers `storageModule`, and schedules it first.
+2. **Automatic rollback on startup failure**: If `storage.Start` succeeds but `books.Start` returns an error, the runtime does not leave `storage` dangling; it immediately invokes `storage.Stop` and DI Cleanup in reverse order before returning the startup error.
+3. **Signal handling for long-running production services**: The example uses `context.WithTimeout(..., time.Second)` so the CLI demo exits automatically. Production APIs or workers should listen for OS signals using the standard library:
+
+```go title="Listening for Ctrl+C and SIGTERM in Production Services ✅"
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+
+if err := app.Run(ctx, rootModule,
+	app.Sources(envSource),
+	app.StartupChecks(checkSchemaCompatibility),
+	app.Participants(httpParticipant),
+); err != nil {
+	log.Fatal(err)
+}
+```
+
+---
+
+## 2. Pre-Startup Defense: `StartupChecks`
+
+A database-backed application should never wait for the first incoming HTTP request to discover that migrations weren't run or an organization Scope Provider is missing.
+
+Checks registered via `app.StartupChecks(...)` (or `runtime.Options.StartupChecks`) run **after the DI container is sealed and before any `Module.Start` executes**:
+- If any check returns an error, the application never enters `Start` or `Ready`.
+- Typical uses include verifying database schema compatibility (`runner.CheckCompatibility`; see [Deploying Database Migrations](../data/migrations.md)) and checking full Scope Inventory (see [Resource Scopes](../security/resource-scopes.md)).
+
+---
+
+## 3. Graceful Shutdown Under Load (`Participant` & `WorkGroup`)
+
+To achieve zero-dropped-request shutdown, your HTTP server and background workers must participate in the runtime's **Quiesce / Drain** lifecycle:
+
+1. **Track in-flight work**: Create `wg := runtime.NewWorkGroup()`. Whenever a request or task arrives, call `done, ok := wg.Enter()`; if `ok == false`, the service is shutting down (quiescing), so reject new work immediately (e.g., return `503 Service Unavailable`). **Wait until the transaction has committed and connections are returned** before calling `done()`.
+2. **Register Participants**: Register HTTP servers and workers into shutdown orchestration via `app.Participants(...)`. On shutdown signal, the runtime first instructs all Participants to stop accepting new work (Quiesce), waits up to `DrainTimeout` for `WorkGroup` to reach zero so no writes are mid-flight, and only then calls module `Stop` in reverse order and closes database pools.
+3. **HTTP Server Shutdown**: Your application still wires `http.Server.Shutdown(ctx)` inside a Participant or dedicated module to stop accepting new TCP connections and release the listening port.
+
+> **Need custom `DrainTimeout` / `CleanupTimeout` budgets or `host.Ready()` probing?**
+> Construct a custom host with `runtime.New(runtime.Options{DrainTimeout: ..., CleanupTimeout: ...}, sources)` and start the same root module via `runtime.StartRoot(ctx, host, rootModule)`. `host.Ready()` becomes `true` only after all modules finish starting, making it ready to wire directly into a `/readyz` probe. CLI-generated projects use this composition pattern—see [Building Bookstore with the CLI](../tutorials/generated-bookstore.md) and the [Bookstore Tutorial](../tutorials/bookstore.md).
+
+---
+
+## Common Anti-Patterns
+
+- **❌ Anti-pattern: Manually closing a pool in `Module.Stop` when its constructor already registered `Cleanup`**
+  Every resource must have exactly one shutdown owner. If a pool is closed by a constructor-returned `Cleanup` callback, let the container close it during the final cleanup phase; if a dedicated module's `Stop` closes it, do not also register `Cleanup`.
+- **❌ Anti-pattern: Reusing the already-canceled main `ctx` for shutdown cleanup**
+  When the main `ctx` is canceled by `SIGTERM`, passing it to database teardown immediately fails with `context.Canceled`. panGOlin supplies independent, bounded cleanup contexts for both `Stop` and `Cleanup`, and your custom teardown logic should respect the deadline of the `ctx` passed to it.
+
+---
+
+## Next Steps
+
+You have mastered panGOlin's four foundational pillars (Modules, DI, Configuration, and Lifecycle)! Next, dive into the core data layer by reading **[Transactions & Unit of Work (UOW)](../data/unit-of-work.md)** to learn how `application.CommandResult` and `Within` safely manage every database transaction.

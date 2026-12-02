@@ -1,0 +1,7 @@
+{
+  "title": {"message": "panGOlin"},
+  "item.label.文件": {"message": "ドキュメント"},
+  "item.label.使用範例": {"message": "サンプル"},
+  "item.label.所有文件版本": {"message": "すべてのバージョン"},
+  "item.label.原始碼": {"message": "ソースコード"}
+}

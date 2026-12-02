@@ -8,8 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def read(root=ROOT):
     version = (root / "VERSION").read_text(encoding="utf-8-sig").strip()
-    if version != "0.1.0":
-        raise ValueError("M1-M6 framework product version must be 0.1.0")
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError(f"invalid framework product version in VERSION: {version!r}")
     return version
 
 

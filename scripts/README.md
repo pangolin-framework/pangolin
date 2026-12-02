@@ -1,6 +1,6 @@
 # 操作腳本
 
-目前完整驗證與發布 Gate 的統一入口為 `scripts/verify.py`（`--scope release` 或 `--scope realtime`）與 `scripts/linux_runner.py`（固定 OCI Linux/amd64 `-race` runner）。同版雙平台發布 Gate 為 `python scripts/verify.py gate --commit <SHA> [--scope release|realtime]`。詳見 [M6 指南](../docs/guides/m6-development.md) 與 [M7 指南](../docs/guides/m7-development.md)。
+目前完整驗證與發布 Gate 的統一入口為 `scripts/verify.py`（`--scope release` 或 `--scope realtime`）與 `scripts/linux_runner.py`（固定 OCI Linux/amd64 `-race` runner）。同版雙平台發布 Gate 為 `python scripts/verify.py gate --commit <SHA> [--scope release|realtime]`。詳見 [M6 指南](../docs/guides/development.md) 與 [M7 指南](../docs/guides/development.md)。
 
 所有腳本皆從 repository root 執行；Windows shell 使用 `login=false`。日常維護入口為 `scripts/check.ps1`（Windows）與 `scripts/check.sh`（Linux）。此目錄放操作與驗證腳本，Go 程式碼與測試 fixture 仍歸其擁有者。
 

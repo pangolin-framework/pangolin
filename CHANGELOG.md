@@ -5,6 +5,30 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-02
+
+Second minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering Entity-First configuration-driven three-database portability, platform foundations, AI engineering guardrails, SignalR realtime integration, and tri-locale versioned documentation.
+See [docs/release-notes/0.2.0.md](docs/release-notes/0.2.0.md) for the full release notes and [docs/evidence/v0.2.0.md](docs/evidence/v0.2.0.md) for verification evidence.
+
+### Added
+
+- **Entity-First & Full-Platform 3-Database Neutralization** (`domain`, `persistence/datafilter`, `persistence/database`, `persistence/migration`, `tenancy/database`, `platform/audit`, `persistence/idempotency`, `events/database`, `platform/jobs/database`, `modules/organization`):
+  - Zero-dependency `domain` capability interfaces & standard mixins (`Audited`, `SoftDeletable`, `Versioned`, `Validatable`).
+  - Type-safe generic `persistence/datafilter` built on immutable `kernel/ambient` chains with fail-closed `ErrProtectedFilter` protection for Tenant/Scope isolation.
+  - Dialect-neutral `database.EntityMeta[T]`, `WhereBuilder`, `DialectFromConfig`, `Dialect.Table`, `InsertIgnoreSQL`, `TimestampParam`/`ParseTimestamp`/`ParseBool`, and cross-engine `IsUniqueViolation`.
+  - All 7 platform infrastructure modules neutralized across **PostgreSQL 18.7, MySQL 8.4, and SQLite** with zero code changes when switching `database.driver` (retaining full backward compatibility with v0.1.0 PostgreSQL-specific packages).
+- **Optional `persistence/bob` Sub-Module** (`persistence/bob`):
+  - Isolated Go sub-module bridging `stephenafamo/bob` `QueryMod` composition with `persistence/uow`, `database.Executor`, `persistence/datafilter`, and SQLite ReadOnly write-intent guards.
+- **Platform Foundations** (`kernel/vfs`, `kernel/config`, `persistence/seed`, `cmd/pangolin`):
+  - Zero-dependency `io/fs.FS` module resource overlay (`kernel/vfs`) ordered by the Module DAG with `OpenAll` multi-layer merge and dev `os.DirFS` override support.
+  - `kernel/config` `EnvSource` naming styles (`.NET` camelCase + `__` case-insensitive, `UPPER_SNAKE`, double-underscore) with strict collision rejection.
+  - Module-DAG-ordered, multi-tenant, soft-delete-aware Entity-First data seeding (`persistence/seed` `EnsureEntities[T, K]`) integrated with `pangolin seed`.
+- **AI Engineering Guardrails & Documentation Quality** (`tools/archguard`, `docs/guides/anti-patterns.md`, `scripts/check_docs_imports.py`):
+  - Static AST architecture guard (`tools/archguard`) checking Domain/Application boundaries, raw DB/Tx UOW bypass, soft-delete query escapes, and dialect SQL in seeders, plus explicit documented escape hatches.
+  - Anti-patterns defense guide, `AGENTS.md` bundled in `pangolin new` scaffolds, and automated Go import verification across Markdown docs.
+- **Tri-Locale Versioned Documentation** (`docs/site`):
+  - Full `zh-Hant` / `en` / `ja-JP` localization (53 docs × 3 locales), frozen `0.1.0` historical snapshot, `@docusaurus/faster` build acceleration, and local preview CORS / reverse-proxy-safe redirects.
+
 ## [0.1.0] - 2026-11-27
 
 Initial v0.1.0 release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`).

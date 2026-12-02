@@ -171,6 +171,8 @@ func TestTrackedPackageInventoryRepositoryExcludesIgnoredDirectories(t *testing.
 	seed(work, ".gitignore", "/artifacts/\n")
 	seed(work, "go.mod", "module github.com/pangolin-framework/pangolin\n\ngo 1.27.0\n")
 	seed(work, "kernel/check/f.go", "package check\nfunc F() int { return 1 }\n")
+	seed(work, "docs/_snippets/a.go", "package main\nfunc main() {}\n")
+	seed(work, "docs/_snippets/b.go", "package other\nfunc B() {}\n")
 	seed(work, "artifacts/design-review/x_test.go", "package designreview\n")
 	commands := [][]string{
 		{"git", "init", "-q"},

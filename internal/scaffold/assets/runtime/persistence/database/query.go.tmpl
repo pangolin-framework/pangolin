@@ -1,0 +1,498 @@
+package database
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/persistence/datafilter"
+)
+
+// OwnerMode selects whether a table is isolated by full ScopeRef
+// (tenant_id, scope_kind, scope_id) or tenant_id only.
+type OwnerMode int
+
+const (
+	// OwnerModeScopeAware enforces exact (tenant_id, scope_kind, scope_id)
+	// predicates from database.CurrentOwner(ctx). This is the zero-value default.
+	OwnerModeScopeAware OwnerMode = iota
+	// OwnerModeTenantOnly enforces tenant_id from database.CurrentOwner(ctx).
+	OwnerModeTenantOnly
+)
+
+const DefaultMaxLimit = 100
+
+var (
+	// ErrInvalidQuerySpec reports a missing table/column, invalid pagination, or
+	// malformed query specification.
+	ErrInvalidQuerySpec = errors.New("DATABASE_INVALID_QUERY_SPEC")
+	// ErrDisallowedSort reports a sort key not present in AllowedSorts.
+	ErrDisallowedSort = errors.New("DATABASE_DISALLOWED_SORT")
+)
+
+// SortField requests ordering by a logical field mapped through AllowedSorts.
+type SortField struct {
+	Field string
+	Desc  bool
+}
+
+// ColumnValue represents one column assignment in an INSERT or UPDATE statement.
+type ColumnValue struct {
+	Column string
+	Value  any
+}
+
+// FilterPredicate attaches a context-checked business filter condition to a
+// WhereBuilder or QuerySpec. Construct with TypedFilter[F](column, op, value).
+type FilterPredicate struct {
+	IsEnabled func(context.Context) bool
+	Column    string
+	Op        string // e.g. "=", "IS NULL", "IS NOT NULL"
+	Value     any    // ignored when Op is "IS NULL" or "IS NOT NULL"
+}
+
+// TypedFilter binds a type-safe datafilter F to a SQL column predicate.
+func TypedFilter[F any](column, op string, value any) FilterPredicate {
+	return FilterPredicate{
+		IsEnabled: func(ctx context.Context) bool { return datafilter.IsEnabled[F](ctx) },
+		Column:    column,
+		Op:        op,
+		Value:     value,
+	}
+}
+
+// WhereBuilder builds dialect-neutral, parameterized WHERE predicates that
+// automatically bind trusted Owner, active typed datafilters, and optional
+// optimistic-concurrency version checks.
+type WhereBuilder struct {
+	dialect Dialect
+	alias   string
+	clauses []string
+	args    []any
+	err     error
+}
+
+// NewWhereBuilder creates a WhereBuilder using d and optional table alias.
+func NewWhereBuilder(d Dialect, alias string) *WhereBuilder {
+	if d.Placeholder == nil || d.Identifier == nil {
+		return &WhereBuilder{err: fmt.Errorf("%w: dialect requires Placeholder and Identifier functions", ErrInvalidQuerySpec)}
+	}
+	return &WhereBuilder{
+		dialect: d,
+		alias:   strings.TrimSpace(alias),
+	}
+}
+
+func (w *WhereBuilder) col(name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: empty column name", ErrInvalidQuerySpec)
+	}
+	if w.alias != "" {
+		return w.dialect.Identifier(w.alias) + "." + w.dialect.Identifier(trimmed), nil
+	}
+	return w.dialect.Identifier(trimmed), nil
+}
+
+func (w *WhereBuilder) nextPlaceholder() string {
+	return w.dialect.Placeholder(len(w.args) + 1)
+}
+
+// ApplyOwner binds the trusted Owner from ctx. Fails closed when ctx lacks a
+// valid scope binding.
+func (w *WhereBuilder) ApplyOwner(ctx context.Context, mode OwnerMode) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	owner, err := CurrentOwner(ctx)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	switch mode {
+	case OwnerModeScopeAware:
+		w.Eq("tenant_id", owner.TenantID)
+		w.Eq("scope_kind", owner.ScopeKind)
+		w.Eq("scope_id", owner.ScopeID)
+	case OwnerModeTenantOnly:
+		w.Eq("tenant_id", owner.TenantID)
+	default:
+		w.err = fmt.Errorf("%w: unknown OwnerMode %d", ErrInvalidQuerySpec, mode)
+	}
+	return w
+}
+
+// ApplySoftDelete appends "<col> IS NULL" when datafilter.IsEnabled[domain.SoftDeleteEntity](ctx)
+// is active and softDeleteCol is non-empty.
+func (w *WhereBuilder) ApplySoftDelete(ctx context.Context, softDeleteCol string) *WhereBuilder {
+	if w.err != nil || strings.TrimSpace(softDeleteCol) == "" {
+		return w
+	}
+	if datafilter.IsEnabled[domain.SoftDeleteEntity](ctx) {
+		w.IsNull(softDeleteCol)
+	}
+	return w
+}
+
+// ApplyFilterPredicate appends f when f.IsEnabled(ctx) is true.
+func (w *WhereBuilder) ApplyFilterPredicate(ctx context.Context, f FilterPredicate) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	if f.IsEnabled != nil && !f.IsEnabled(ctx) {
+		return w
+	}
+	op := strings.ToUpper(strings.TrimSpace(f.Op))
+	switch op {
+	case "IS NULL":
+		return w.IsNull(f.Column)
+	case "IS NOT NULL":
+		return w.IsNotNull(f.Column)
+	case "=", "!=", "<>", ">", ">=", "<", "<=":
+		return w.compare(f.Column, op, f.Value)
+	default:
+		w.err = fmt.Errorf("%w: unsupported filter operator %q", ErrInvalidQuerySpec, f.Op)
+		return w
+	}
+}
+
+// ExpectedVersion adds an optimistic-concurrency predicate and rejects
+// expected <= 0 via domain.ValidateExpectedVersion.
+func (w *WhereBuilder) ExpectedVersion(versionCol string, expected int64) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	if err := domain.ValidateExpectedVersion(expected); err != nil {
+		w.err = err
+		return w
+	}
+	return w.Eq(versionCol, expected)
+}
+
+func (w *WhereBuilder) compare(column, op string, value any) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	colSQL, err := w.col(column)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	ph := w.nextPlaceholder()
+	w.clauses = append(w.clauses, colSQL+" "+op+" "+ph)
+	w.args = append(w.args, value)
+	return w
+}
+
+func (w *WhereBuilder) Eq(column string, value any) *WhereBuilder  { return w.compare(column, "=", value) }
+func (w *WhereBuilder) Neq(column string, value any) *WhereBuilder { return w.compare(column, "<>", value) }
+func (w *WhereBuilder) Gt(column string, value any) *WhereBuilder  { return w.compare(column, ">", value) }
+func (w *WhereBuilder) Gte(column string, value any) *WhereBuilder { return w.compare(column, ">=", value) }
+func (w *WhereBuilder) Lt(column string, value any) *WhereBuilder  { return w.compare(column, "<", value) }
+func (w *WhereBuilder) Lte(column string, value any) *WhereBuilder { return w.compare(column, "<=", value) }
+func (w *WhereBuilder) Like(column string, pattern string) *WhereBuilder {
+	return w.compare(column, "LIKE", pattern)
+}
+
+// In adds "<column> IN ($1, $2, ...)". An empty values slice adds "1 = 0" so
+// empty IN lists never fail with invalid SQL or accidentally match all rows.
+func (w *WhereBuilder) In(column string, values ...any) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	colSQL, err := w.col(column)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	if len(values) == 0 {
+		w.clauses = append(w.clauses, "1 = 0")
+		return w
+	}
+	phs := make([]string, len(values))
+	for i, v := range values {
+		phs[i] = w.nextPlaceholder()
+		w.args = append(w.args, v)
+	}
+	w.clauses = append(w.clauses, colSQL+" IN ("+strings.Join(phs, ", ")+")")
+	return w
+}
+
+// IsNull adds "<column> IS NULL".
+func (w *WhereBuilder) IsNull(column string) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	colSQL, err := w.col(column)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	w.clauses = append(w.clauses, colSQL+" IS NULL")
+	return w
+}
+
+// IsNotNull adds "<column> IS NOT NULL".
+func (w *WhereBuilder) IsNotNull(column string) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	colSQL, err := w.col(column)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	w.clauses = append(w.clauses, colSQL+" IS NOT NULL")
+	return w
+}
+
+// Build returns the combined WHERE clause (without the leading "WHERE" keyword)
+// and ordered arguments.
+func (w *WhereBuilder) Build() (string, []any, error) {
+	if w.err != nil {
+		return "", nil, w.err
+	}
+	if len(w.clauses) == 0 {
+		return "", nil, nil
+	}
+	argsCopy := make([]any, len(w.args))
+	copy(argsCopy, w.args)
+	return strings.Join(w.clauses, " AND "), argsCopy, nil
+}
+
+// QuerySpec defines a dialect-neutral query over one table with automatic
+// trusted Owner isolation, typed business datafilters, allowlisted sorting, and
+// bounded pagination.
+type QuerySpec struct {
+	Table            string
+	Alias            string
+	Columns          []string
+	OwnerMode        OwnerMode
+	SoftDeleteColumn string
+	Filters          []FilterPredicate
+	AllowedSorts     map[string]string
+	Sorts            []SortField
+	Limit            int
+	Offset           int
+	MaxLimit         int
+	Where            func(*WhereBuilder)
+}
+
+func (q QuerySpec) effectiveMaxLimit() int {
+	if q.MaxLimit > 0 {
+		return q.MaxLimit
+	}
+	return DefaultMaxLimit
+}
+
+func (q QuerySpec) tableSQL(d Dialect) (string, error) {
+	table := strings.TrimSpace(q.Table)
+	if table == "" {
+		return "", fmt.Errorf("%w: table name is required", ErrInvalidQuerySpec)
+	}
+	t := d.Identifier(table)
+	if alias := strings.TrimSpace(q.Alias); alias != "" {
+		return t + " AS " + d.Identifier(alias), nil
+	}
+	return t, nil
+}
+
+func (q QuerySpec) columnPrefix(d Dialect) string {
+	if alias := strings.TrimSpace(q.Alias); alias != "" {
+		return d.Identifier(alias) + "."
+	}
+	return ""
+}
+
+func (q QuerySpec) buildWhere(ctx context.Context, d Dialect, initialArgOffset int) (string, []any, error) {
+	wb := NewWhereBuilder(d, q.Alias)
+	if wb.err != nil {
+		return "", nil, wb.err
+	}
+	if initialArgOffset > 0 {
+		wb.args = make([]any, initialArgOffset)
+	}
+	wb.ApplyOwner(ctx, q.OwnerMode)
+	wb.ApplySoftDelete(ctx, q.SoftDeleteColumn)
+	for _, f := range q.Filters {
+		wb.ApplyFilterPredicate(ctx, f)
+	}
+	if q.Where != nil {
+		q.Where(wb)
+	}
+	clause, allArgs, err := wb.Build()
+	if err != nil {
+		return "", nil, err
+	}
+	return clause, allArgs[initialArgOffset:], nil
+}
+
+// BuildSelect generates a SELECT statement with automatic Owner, DataFilter,
+// allowlisted ORDER BY, and bounded LIMIT/OFFSET.
+func (q QuerySpec) BuildSelect(ctx context.Context, d Dialect) (string, []any, error) {
+	if d.Placeholder == nil || d.Identifier == nil {
+		return "", nil, fmt.Errorf("%w: invalid dialect", ErrInvalidQuerySpec)
+	}
+	if len(q.Columns) == 0 {
+		return "", nil, fmt.Errorf("%w: at least one column is required", ErrInvalidQuerySpec)
+	}
+	tableSQL, err := q.tableSQL(d)
+	if err != nil {
+		return "", nil, err
+	}
+	maxLimit := q.effectiveMaxLimit()
+	if q.Limit < 0 || q.Limit > maxLimit {
+		return "", nil, fmt.Errorf("%w: limit %d outside [0, %d]", ErrInvalidQuerySpec, q.Limit, maxLimit)
+	}
+	if q.Offset < 0 {
+		return "", nil, fmt.Errorf("%w: offset must be >= 0, got %d", ErrInvalidQuerySpec, q.Offset)
+	}
+
+	prefix := q.columnPrefix(d)
+	cols := make([]string, len(q.Columns))
+	for i, c := range q.Columns {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			return "", nil, fmt.Errorf("%w: empty select column", ErrInvalidQuerySpec)
+		}
+		cols[i] = prefix + d.Identifier(trimmed)
+	}
+
+	whereSQL, args, err := q.buildWhere(ctx, d, 0)
+	if err != nil {
+		return "", nil, err
+	}
+
+	var b strings.Builder
+	b.WriteString("SELECT ")
+	b.WriteString(strings.Join(cols, ", "))
+	b.WriteString(" FROM ")
+	b.WriteString(tableSQL)
+	if whereSQL != "" {
+		b.WriteString(" WHERE ")
+		b.WriteString(whereSQL)
+	}
+
+	if len(q.Sorts) > 0 {
+		orders := make([]string, len(q.Sorts))
+		for i, s := range q.Sorts {
+			col, ok := q.AllowedSorts[s.Field]
+			if !ok || strings.TrimSpace(col) == "" {
+				return "", nil, fmt.Errorf("%w: sort field %q is not allowlisted", ErrDisallowedSort, s.Field)
+			}
+			dir := "ASC"
+			if s.Desc {
+				dir = "DESC"
+			}
+			orders[i] = prefix + d.Identifier(col) + " " + dir
+		}
+		b.WriteString(" ORDER BY ")
+		b.WriteString(strings.Join(orders, ", "))
+	}
+
+	limit := q.Limit
+	if limit == 0 {
+		limit = maxLimit
+	}
+	b.WriteString(" LIMIT ")
+	b.WriteString(d.Placeholder(len(args) + 1))
+	args = append(args, limit)
+	if q.Offset > 0 {
+		b.WriteString(" OFFSET ")
+		b.WriteString(d.Placeholder(len(args) + 1))
+		args = append(args, q.Offset)
+	}
+	return b.String(), args, nil
+}
+
+// BuildCount generates a SELECT COUNT(*) statement with automatic Owner and
+// DataFilter predicates.
+func (q QuerySpec) BuildCount(ctx context.Context, d Dialect) (string, []any, error) {
+	if d.Placeholder == nil || d.Identifier == nil {
+		return "", nil, fmt.Errorf("%w: invalid dialect", ErrInvalidQuerySpec)
+	}
+	tableSQL, err := q.tableSQL(d)
+	if err != nil {
+		return "", nil, err
+	}
+	whereSQL, args, err := q.buildWhere(ctx, d, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	var b strings.Builder
+	b.WriteString("SELECT COUNT(*) FROM ")
+	b.WriteString(tableSQL)
+	if whereSQL != "" {
+		b.WriteString(" WHERE ")
+		b.WriteString(whereSQL)
+	}
+	return b.String(), args, nil
+}
+
+// BuildOptimisticUpdate generates an UPDATE statement that enforces trusted
+// Owner isolation, active datafilters, expectedVersion >= 1, and increments
+// versionCol by 1 atomically in SQL.
+func (q QuerySpec) BuildOptimisticUpdate(
+	ctx context.Context,
+	d Dialect,
+	sets []ColumnValue,
+	versionCol string,
+	expectedVersion int64,
+) (string, []any, error) {
+	if d.Placeholder == nil || d.Identifier == nil {
+		return "", nil, fmt.Errorf("%w: invalid dialect", ErrInvalidQuerySpec)
+	}
+	if err := domain.ValidateExpectedVersion(expectedVersion); err != nil {
+		return "", nil, err
+	}
+	if len(sets) == 0 {
+		return "", nil, fmt.Errorf("%w: update requires at least one column assignment", ErrInvalidQuerySpec)
+	}
+	vCol := strings.TrimSpace(versionCol)
+	if vCol == "" {
+		vCol = "version"
+	}
+	table := strings.TrimSpace(q.Table)
+	if table == "" {
+		return "", nil, fmt.Errorf("%w: table name is required", ErrInvalidQuerySpec)
+	}
+
+	args := make([]any, 0, len(sets)+8)
+	setParts := make([]string, 0, len(sets)+1)
+	for _, cv := range sets {
+		col := strings.TrimSpace(cv.Column)
+		if col == "" {
+			return "", nil, fmt.Errorf("%w: empty update column", ErrInvalidQuerySpec)
+		}
+		setParts = append(setParts, d.Identifier(col)+" = "+d.Placeholder(len(args)+1))
+		args = append(args, cv.Value)
+	}
+	vIdent := d.Identifier(vCol)
+	setParts = append(setParts, vIdent+" = "+vIdent+" + 1")
+
+	updateSpec := q
+	updateSpec.Alias = ""
+	origWhere := updateSpec.Where
+	updateSpec.Where = func(wb *WhereBuilder) {
+		wb.ExpectedVersion(vCol, expectedVersion)
+		if origWhere != nil {
+			origWhere(wb)
+		}
+	}
+	whereSQL, whereArgs, err := updateSpec.buildWhere(ctx, d, len(args))
+	if err != nil {
+		return "", nil, err
+	}
+	args = append(args, whereArgs...)
+
+	var b strings.Builder
+	b.WriteString("UPDATE ")
+	b.WriteString(d.Identifier(table))
+	b.WriteString(" SET ")
+	b.WriteString(strings.Join(setParts, ", "))
+	b.WriteString(" WHERE ")
+	b.WriteString(whereSQL)
+	return b.String(), args, nil
+}

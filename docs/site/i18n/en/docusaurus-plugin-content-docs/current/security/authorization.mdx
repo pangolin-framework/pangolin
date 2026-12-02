@@ -1,0 +1,119 @@
+---
+title: Authorization and Resource Policies
+description: Run the full authorization example and master panGOlin's three hard security rules—deny by default, explicit user deny wins, and features never grant permissions—plus two-layer checks for sensitive use cases.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/authorization.go';
+
+> **Where You Are in the Architecture**: `Bound Tenant / Scope →` **`[ Entry Policy (Action Permission Check) → UOW → Resource Policy (Record-Specific Rules) ]`**
+>
+> **Recommended Prerequisite**: Read [Extensible Login](authentication.md) and [Multi-Tenancy & Data Isolation](multi-tenancy.md) first.
+
+**Authentication answers "who are you?", multi-tenancy answers "which boundary do you belong to?", and authorization answers "can you perform this action on this scope or record right now?"**
+
+---
+
+## 1. Run the Complete Authorization Example (No Database Required)
+
+Change into **`pangolin/examples/basics`** in the example repository and run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./authorization
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./authorization
+```
+
+</TabItem>
+</Tabs>
+
+Expected output (three lines that directly verify panGOlin's three authorization rules):
+
+```text
+read allowed
+write denied
+feature enabled: write denied
+```
+
+Full source code (with step-by-step comments):
+
+<CodeBlock language="go" title="examples/basics/authorization/main.go">{source}</CodeBlock>
+
+> **Tutorial Fixture Note**: `demoIdentity` and `demoAuthority` at the top of the example exist solely so you can practice Permission logic without a database or IdP. In production applications, replace them with verified JWT/Session identities and `tenancy/postgres.Authority`.
+
+---
+
+## 2. Authorization Evaluation Rules: Three Non-Negotiable Security Rules
+
+### Rule 1: Deny by Default — Explicit User Deny Always Wins
+
+The evaluation logic of `policy.Allowed(rules)` is simple and irreversible:
+
+```text
+1. Check if the User layer has policy.Deny ──▶ If yes, immediately return false (even if Role / Tenant / System all Allow!)
+2. Otherwise check User, Roles, Tenant, and System in order for any policy.Allow ──▶ Return true if found
+3. Otherwise ──▶ Return false by default (deny)
+```
+
+All `policy.Rules` must come from a **trusted current authoritative source**—never trust role lists passed in request headers or DTOs.
+
+### Rule 2: Feature Flags and Settings **Never** Grant Permissions
+
+Many systems accidentally introduce the fatal bug `if featureEnabled || hasPermission { allow }`. In panGOlin:
+- **Permission** decides "are you allowed to do this?" (a security question).
+- **Features / Settings** decide "is this feature enabled on the customer's plan / is there enough quota?" (a product and commercial rule).
+- The relationship is **AND**: even if a customer has paid to enable a feature, a user without the `books.write` permission is still denied (as verified by the third output line `feature enabled: write denied`).
+
+### Rule 3: Upper-Level Governance Does Not Automatically Grant Lower-Level Content Access
+
+When the organization module is enabled, an Enterprise governance admin role does **not** automatically gain access to business content inside child Organizations. See [Resource Scopes & Organization Extension](resource-scopes.md) for full owner boundary rules.
+
+---
+
+## 3. How to Check Permissions in Your Own Use Cases
+
+### Approach A: Standard & Resource-Level Checks (`policy.Require`)
+
+```go title="Checking Action Permissions and Resource-Specific Rules in a Use Case ✅"
+// 1. Check action permission only (pass nil as the fourth argument when not depending on a specific record)
+if err := policy.Require(ctx, registry, "books.write", nil); err != nil {
+	return err
+}
+
+// 2. When a decision depends on a specific record (e.g., "only the draft's author may edit"):
+// Load the record inside the UOW, then pass a ResourcePolicy function to evaluate together
+if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Context, b scope.ScopeBinding) error {
+	if draft.AuthorID != b.Principal.ID {
+		return scope.ErrDenied
+	}
+	return nil
+}); err != nil {
+	return err
+}
+```
+
+### Approach B: `application.AuthorizedCommand` for Sensitive Writes (Entrypoint Bypass Protection)
+
+For high-sensitivity writes such as deletions, transfers, or permission changes, checking only in the HTTP handler is not enough—a background job or internal service calling the Application Service directly later might skip the check.
+
+Use **`application.AuthorizedCommand`** to lock "entry check + re-check after opening a new root UOW + Resource Policy + business execution" into one standard flow:
+- Checks permission before entering;
+- Opens a new root UOW, re-verifies the authoritative revision, and **checks permission again**;
+- Returns `nil` only after everything completes and the database transaction commits successfully.
+
+> **Short-UOW Snapshot Semantics**: Every new top-level UOW re-verifies the current qualification revision before acquiring DB resources, closing the window where access is revoked right after `Bind`. Once admitted, a short UOW completes under that snapshot; both `Required` and `RequiresNew` preserve the parent binding and deadline and cannot be used to extend authorization.
+
+## Next Steps
+
+- If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.
+- If you need to partition a single Tenant into separate departments or subsidiaries (Enterprise / Organization) with isolated data, read **[Resource Scopes & Organization Extension](resource-scopes.md)** first.

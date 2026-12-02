@@ -201,17 +201,22 @@ func trackedPackageInventory(root string) ([]byte, error) {
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(name))); err != nil {
 			continue
 		}
-		// Nested modules (a go.mod inside the tree, e.g. examples/basics) are
-		// separate module units the historical `./...` patterns never crossed.
+		// Nested modules (a go.mod inside the tree, e.g. examples/basics) and
+		// underscore-prefixed documentation snippet folders are separate units
+		// the historical `./...` patterns never crossed (matching scripts/contracts.py).
 		parts := strings.Split(name, "/")
-		nested := false
-		for index := range parts[:len(parts)-1] {
+		skip := false
+		for index, part := range parts[:len(parts)-1] {
+			if strings.HasPrefix(part, "_") {
+				skip = true
+				break
+			}
 			if _, err := os.Stat(filepath.Join(root, filepath.Join(parts[:index+1]...), "go.mod")); err == nil {
-				nested = true
+				skip = true
 				break
 			}
 		}
-		if nested {
+		if skip {
 			continue
 		}
 		seed[path.Dir(name)] = true
@@ -235,7 +240,9 @@ func trackedPackageInventory(root string) ([]byte, error) {
 	// excluded by build constraints (integration-tagged tests/mN suites) only
 	// run under -tags=integration; the default-constraint coverage inventory
 	// matches the historical `./...` selection without the ignored dirs.
-	list, err := exec.Command("go", append([]string{"list", "-e", "-json"}, dirs...)...).Output()
+	listCmd := exec.Command("go", append([]string{"list", "-e", "-json"}, dirs...)...)
+	listCmd.Dir = root
+	list, err := listCmd.Output()
 	if err != nil {
 		return nil, err
 	}

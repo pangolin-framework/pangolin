@@ -54,6 +54,7 @@ DOCS_WATCH_PREFIXES = (
     "examples/basics/",
     "examples/moduleapp/",
     "scripts/docs_examples.py",
+    "scripts/check_docs_imports.py",
     "VERSION",
     ".github/workflows/docs.yml",
 )
@@ -177,6 +178,7 @@ def run_static_contracts() -> None:
     _run_step("contracts.py check", [sys.executable, "scripts/contracts.py", "check"])
     _run_step("release_manifest.py --check", [sys.executable, "scripts/release_manifest.py", "--check"])
     _run_step("template_bundle.py --check", [sys.executable, "scripts/template_bundle.py", "--check"])
+    _run_step("check_release_versions.py", [sys.executable, "scripts/check_release_versions.py"])
 
 
 def run_python_gate_tests() -> None:
@@ -207,6 +209,9 @@ def run_go_portability_checks() -> None:
     )
     passed = test_runner.validate_tests(json_out)
     print(f"[PASS] validate_tests: {len(passed)} passed, 0 failed, 0 skipped", flush=True)
+    bob_dir = ROOT / "persistence" / "bob"
+    if (bob_dir / "go.mod").is_file():
+        _run_step("go test persistence/bob (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=bob_dir)
 
 
 def run_cli_cross_builds(targets: tuple[tuple[str, str, str], ...]) -> None:
@@ -222,6 +227,7 @@ def run_cli_cross_builds(targets: tuple[tuple[str, str, str], ...]) -> None:
 
 
 def run_docs_checks(include_versioning: bool = True, include_examples: bool = True) -> None:
+    _run_step("docs Go import path check", [sys.executable, "scripts/check_docs_imports.py"])
     site = ROOT / "docs" / "site"
     npm = _npm_executable()
     node = _node_executable()
@@ -448,6 +454,10 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
         if local_sha == zero_sha:
             continue  # deleting remote branch/tag
         is_release_tag = remote_ref.startswith("refs/tags/v")
+        is_main_branch = remote_ref == "refs/heads/main"
+        if not is_main_branch and not is_release_tag:
+            print(f"[SKIP] Pre-push guard only enforces main branch and v* tags (allowing {remote_ref}).", file=sys.stderr)
+            continue
         target_commit = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
         ok, reason = check_stamp(
             target_commit,

@@ -50,14 +50,44 @@ assert(!releasedExample.includes('Next code marker'), 'Released examples must no
 assert(nextExample.includes('Next code marker'), 'Current examples must reflect their own source');
 const releasedUow = readFileSync(path.join(build, `docs/${version}/data/unit-of-work/index.html`), 'utf8');
 const nextUow = readFileSync(path.join(build, 'docs/next/data/unit-of-work/index.html'), 'utf8');
-assert(releasedUow.includes('href="/framework-test/docs/next/data/unit-of-work/"'), 'Switch must retain the corresponding doc');
-assert(nextUow.includes(`href="/framework-test/docs/${version}/data/unit-of-work/"`));
-assert(releasedUow.includes(`href="/framework-test/docs/${version}/samples/"`));
-assert(!releasedUow.includes('href="/framework-test/docs/next/samples/"'), 'Archive navigation must not jump to current samples');
-assert(!releasedUow.includes('href="/framework-test/docs/next/getting-started/installation/"'), 'Footer must retain the selected version');
+const hasHref = (html, targetHref) =>
+  html.includes(`href="${targetHref}"`) || html.includes(`href=${targetHref} `) || html.includes(`href=${targetHref}>`);
+assert(hasHref(releasedUow, '/framework-test/docs/next/data/unit-of-work/'), 'Switch must retain the corresponding doc');
+assert(hasHref(nextUow, `/framework-test/docs/${version}/data/unit-of-work/`));
+assert(hasHref(releasedUow, `/framework-test/docs/${version}/samples/`));
+assert(!hasHref(releasedUow, '/framework-test/docs/next/samples/'), 'Archive navigation must not jump to current samples');
+assert(!hasHref(releasedUow, '/framework-test/docs/next/getting-started/installation/'), 'Footer must retain the selected version');
 const nextIndex = readdirSync(path.join(build, 'docs/next')).find(name => /^search-index.*json$/.test(name));
 const releasedIndex = readdirSync(build).find(name => /^search-index.*json$/.test(name));
 assert(nextIndex && releasedIndex, 'Each version must have its own search index');
 assert(readFileSync(path.join(build, 'docs/next', nextIndex), 'utf8').includes('Next fixture marker'));
 assert(!readFileSync(path.join(build, releasedIndex), 'utf8').includes('Next fixture marker'), 'Archived search must exclude current-only content');
-console.log(`Native version snapshot, matching-page switch, isolated content/search, and subpath build passed. Fixture retained at ${fixture}`);
+
+// Verify i18n (zh-Hant + en + ja-JP) translation parity and built locale output.
+function listDocs(dir, root = dir) {
+  let out = [];
+  for (const entry of readdirSync(dir, {withFileTypes: true})) {
+    if (entry.name === '_snippets') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out = out.concat(listDocs(full, root));
+    else if (entry.name.endsWith('.md') || entry.name.endsWith('.mdx')) out.push(path.relative(root, full).replaceAll(path.sep, '/'));
+  }
+  return out.sort();
+}
+const sourceDocs = listDocs(path.join(target, 'content'));
+const zhCode = JSON.parse(readFileSync(path.join(target, 'i18n/zh-Hant/code.json'), 'utf8'));
+for (const locale of ['en', 'ja-JP']) {
+  const localeCode = JSON.parse(readFileSync(path.join(target, `i18n/${locale}/code.json`), 'utf8'));
+  for (const key of Object.keys(zhCode)) {
+    assert(localeCode[key] && typeof localeCode[key].message === 'string' && localeCode[key].message.trim().length > 0, `Missing ${locale} translation in i18n/${locale}/code.json for key: ${key}`);
+  }
+  const translatedDocs = new Set(listDocs(path.join(target, `i18n/${locale}/docusaurus-plugin-content-docs/current`)));
+  const missing = sourceDocs.filter(doc => !translatedDocs.has(doc));
+  assert.equal(missing.length, 0, `Missing ${locale} doc translations: ${missing.join(', ')}`);
+  const nextHtml = readFileSync(path.join(build, `${locale}/docs/next/index.html`), 'utf8');
+  assert(nextHtml.length > 0, `${locale} docs/next/index.html must be generated`);
+  const releasedHtml = readFileSync(path.join(build, `${locale}/docs/${version}/index.html`), 'utf8');
+  assert(releasedHtml.length > 0, `${locale} archived version must be generated`);
+}
+
+console.log(`Native version snapshot, matching-page switch, isolated content/search, 3-locale i18n 1:1 parity (${sourceDocs.length} docs x 3), and subpath build passed. Fixture retained at ${fixture}`);

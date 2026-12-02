@@ -139,6 +139,28 @@ APP_NAME='' go run ./configuration
 
 完整的內建設定鍵清單（含 UOW 逾時、觀測、HTTP 等）請見 **[設定鍵參考](../reference/configuration.md)**。
 
+## 5. 可選的環境變數命名風格（`EnvSource`）
+
+:::tip[New in v0.2.0]
+本小節為 **v0.2.0** 新增功能（不包含於 `v0.1.0`）。
+:::
+
+`kernel/config` 提供零依賴的 `EnvSource` / `EnvSourceFromOS`，可依團隊習慣選擇環境變數命名風格，同時維持**撞鍵即拒絕啟動**（`ErrDuplicateEnvKey`，絕不洩漏設定值）：
+
+| 風格常數 | 範例環境變數 | 映射結果 |
+|---|---|---|
+| `config.EnvStyleDotNet` | `PANGOLIN__Uow__DefaultTimeout=5s` | `Uow:DefaultTimeout`（不分大小寫比對與撞鍵偵測） |
+| `config.EnvStyleDoubleUnderscoreUpper` | `PANGOLIN__UOW__DEFAULT_TIMEOUT=10s` | `uow.default_timeout`（保留單底線） |
+| `config.EnvStyleUpperSnake` | `PANGOLIN_UOW_DEFAULT_TIMEOUT=15s`（搭配 `KnownKeys`） | `uow.default_timeout` |
+
+```go
+envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
+	Prefix:    "PANGOLIN_",
+	Style:     config.EnvStyleUpperSnake,
+	KnownKeys: config.KnownKeysFromRules(config.StartupRules()),
+})
+```
+
 ## 下一步
 
 接著閱讀 **[應用啟動與停止](application-startup.mdx)**，看多個模組如何按相依順序啟動，以及服務在處理請求時如何做到零資料遺失的優雅停機（Quiesce & Drain）。

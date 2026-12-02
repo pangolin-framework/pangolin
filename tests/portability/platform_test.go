@@ -1,0 +1,534 @@
+package portability_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/events/inbox"
+	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/organization"
+	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/idempotency"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/platform/jobs"
+	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
+	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
+)
+
+type configMap map[string]string
+
+func (m configMap) Lookup(key string) (string, bool) {
+	v, ok := m[key]
+	return v, ok
+}
+
+type engineHarness struct {
+	Name        string
+	Config      config.Reader
+	AdminDB     *sql.DB
+	AuthorityDB *sql.DB
+	Resource    dbport.Resource
+	Cleanup     func()
+}
+
+// runFullPlatformPortability exercises EVERY neutralized framework module using
+// identical application/platform code driven solely by config.Reader:
+//  1. persistence/migration (Apply + CheckCompatibility)
+//  2. tenancy/database (Authority.Check active/revoked/unknown)
+//  3. platform/audit (Recorder.Record commit + rollback)
+//  4. persistence/idempotency (Execute reserve/replay/conflict + Query)
+//  5. events/database (Outbox Append->Claim->Complete + Inbox Persist->Candidate->Lock->Processed + duplicate/conflict)
+//  6. platform/jobs/database (Enqueue->Claim->Finish + Cancel + Replay + Stats + Purge)
+//  7. modules/organization (CreateEnterprise, CreateOrganization, Membership, Resolve/Authorize Snapshot, Suspend/Resume/Archive, Transfer, Export/Import/Reconcile)
+func runFullPlatformPortability(t *testing.T, h engineHarness) {
+	t.Helper()
+	ctx := context.Background()
+
+	dialect, err := dbport.DialectFromConfig(h.Config, "database.driver")
+	if err != nil {
+		t.Fatalf("[%s] DialectFromConfig: %v", h.Name, err)
+	}
+	if dialect.Engine != h.Resource.Dialect().Engine {
+		t.Fatalf("[%s] dialect mismatch: config=%s resource=%s", h.Name, dialect.Engine, h.Resource.Dialect().Engine)
+	}
+
+	// 1. Multi-engine deployment migrations + read-only compatibility check
+	sources := migration.JoinFS(map[string]fs.FS{
+		"tenant":       tenancydb.MigrationsFor(dialect.Engine),
+		"audit":        audit.MigrationsFor(dialect.Engine),
+		"scope":        migration.ScopeMigrationsFor(dialect.Engine),
+		"organization": organization.MigrationsFor(dialect.Engine),
+		"events":       database.MigrationsFor(dialect.Engine),
+		"idempotency":  idempotency.MigrationsFor(dialect.Engine),
+		"jobs":         jobsdb.MigrationsFor(dialect.Engine),
+	})
+	mods := []migration.ModuleMigrations{
+		{Module: "tenant", Directory: "tenant"},
+		{Module: "audit", DependsOn: []string{"tenant"}, Directory: "audit"},
+		{Module: "scope", DependsOn: []string{"audit"}, Directory: "scope"},
+		{Module: "organization", DependsOn: []string{"scope"}, Directory: "organization"},
+		{Module: "events", DependsOn: []string{"organization"}, Directory: "events"},
+		{Module: "idempotency", DependsOn: []string{"events"}, Directory: "idempotency"},
+		{Module: "jobs", DependsOn: []string{"idempotency"}, Directory: "jobs"},
+	}
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4000001, 5000000)
+	if err != nil {
+		t.Fatalf("[%s] migration.New: %v", h.Name, err)
+	}
+	if err := runner.Apply(ctx, mods); err != nil {
+		t.Fatalf("[%s] migration.Apply: %v", h.Name, err)
+	}
+	if err := runner.CheckCompatibility(ctx); err != nil {
+		t.Fatalf("[%s] migration.CheckCompatibility: %v", h.Name, err)
+	}
+
+	// Seed tenant memberships and tenant scope catalog row using dialect-neutral SQL.
+	tenantID := "t-port"
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	bob := scope.PrincipalRef{Kind: "user", ID: "bob"}
+	svc := scope.PrincipalRef{Kind: "service", ID: "worker-1"}
+	tmTbl := dialect.Table("pangolin_security", "tenant_memberships")
+	scTbl := dialect.Table("pangolin", "resource_scopes")
+	insTM := fmt.Sprintf("INSERT INTO %s(tenant_id,principal_kind,principal_id,state,revision) VALUES(%s)", tmTbl, dialect.Placeholders(1, 5))
+	for _, p := range []struct {
+		ref   scope.PrincipalRef
+		state string
+		rev   int64
+	}{
+		{alice, "active", 1},
+		{bob, "active", 2},
+		{svc, "active", 1},
+		{scope.PrincipalRef{Kind: "user", ID: "revoked"}, "revoked", 3},
+	} {
+		if _, err := h.AdminDB.ExecContext(ctx, insTM, tenantID, p.ref.Kind, p.ref.ID, p.state, p.rev); err != nil {
+			t.Fatalf("[%s] seed tenant_membership %s: %v", h.Name, p.ref.ID, err)
+		}
+	}
+	insScope := fmt.Sprintf("INSERT INTO %s(tenant_id,scope_kind,scope_id,state,version) VALUES(%s)", scTbl, dialect.Placeholders(1, 5))
+	if _, err := h.AdminDB.ExecContext(ctx, insScope, tenantID, "tenant", tenantID, "active", 1); err != nil {
+		t.Fatalf("[%s] seed tenant scope: %v", h.Name, err)
+	}
+
+	// 2. Neutral tenancy/database Authority
+	tenantAuth := tenancydb.Authority{DB: h.AuthorityDB, Dialect: dialect}
+	rev, err := tenantAuth.Check(ctx, alice, tenantID)
+	if err != nil || rev != "1" {
+		t.Fatalf("[%s] tenantAuth.Check(alice) = (%q, %v), want (1, nil)", h.Name, rev, err)
+	}
+	if _, err := tenantAuth.Check(ctx, scope.PrincipalRef{Kind: "user", ID: "revoked"}, tenantID); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] tenantAuth.Check(revoked) = %v, want ErrDenied", h.Name, err)
+	}
+	if _, err := tenantAuth.Check(ctx, scope.PrincipalRef{Kind: "user", ID: "ghost"}, tenantID); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] tenantAuth.Check(ghost) = %v, want ErrDenied", h.Name, err)
+	}
+
+	// Build shared UOW Manager with events/database Resource (Local + Outbox).
+	eventPolicy := outbox.Policy{
+		Lease:          5 * time.Second,
+		SendTimeout:    2 * time.Second,
+		RetryInitial:   50 * time.Millisecond,
+		RetryMax:       500 * time.Millisecond,
+		MaxAttempts:    3,
+		JitterFraction: 0,
+	}
+	eventStore, err := database.NewStore(h.AuthorityDB, dialect, eventPolicy)
+	if err != nil {
+		t.Fatalf("[%s] events/database.NewStore: %v", h.Name, err)
+	}
+	eventReg, err := distributed.NewRegistry(distributed.Schema{
+		Type:     "portability.order.created",
+		Version:  1,
+		Validate: func(json.RawMessage) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("[%s] distributed.NewRegistry: %v", h.Name, err)
+	}
+	publisher, err := outbox.NewPublisher(eventReg, eventStore)
+	if err != nil {
+		t.Fatalf("[%s] outbox.NewPublisher: %v", h.Name, err)
+	}
+	localBus, err := local.NewBus(local.Limits{MaxEventsPerUOW: 32, MaxDispatchDepth: 4})
+	if err != nil {
+		t.Fatalf("[%s] local.NewBus: %v", h.Name, err)
+	}
+	res := &database.Resource{
+		Base:      h.Resource,
+		Local:     localBus,
+		Publisher: publisher,
+	}
+
+	// Build trusted tenant resolver & scope registry using neutral tenancy/database Authority.
+	var currentPrincipal scope.PrincipalRef
+	rawIdentity := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return currentPrincipal, tenantID, currentPrincipal.ID != ""
+	}
+	tenantResolver, err := tenancy.NewResolver(rawIdentity, tenantAuth)
+	if err != nil {
+		t.Fatalf("[%s] tenancy.NewResolver: %v", h.Name, err)
+	}
+	tenantProvider := tenancy.Provider{
+		Authority:  tenantAuth,
+		Permission: func(context.Context, scope.ScopeBinding, string) error { return nil },
+	}
+	reg, err := scope.NewRegistry(tenancy.Identity, tenantProvider)
+	if err != nil {
+		t.Fatalf("[%s] scope.NewRegistry: %v", h.Name, err)
+	}
+	defaultIso := uow.ReadCommitted
+	if !h.Resource.Capabilities().Supports(uow.ReadCommitted) {
+		defaultIso = uow.Serializable
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 4,
+		DefaultIsolation:    defaultIso,
+	})
+	if err != nil {
+		t.Fatalf("[%s] uow.NewManager: %v", h.Name, err)
+	}
+
+	bindTenant := func(p scope.PrincipalRef) context.Context {
+		currentPrincipal = p
+		resolved, err := tenantResolver.Resolve(ctx, tenantID, "")
+		if err != nil {
+			t.Fatalf("[%s] tenantResolver.Resolve(%s): %v", h.Name, p.ID, err)
+		}
+		bound, err := reg.Bind(resolved, scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID})
+		if err != nil {
+			t.Fatalf("[%s] reg.Bind(%s): %v", h.Name, p.ID, err)
+		}
+		return bound
+	}
+
+	// 3. Neutral platform/audit Recorder (commit + rollback)
+	auditRec := audit.NewRecorder(dialect)
+	aliceCtx := bindTenant(alice)
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		return auditRec.Record(work, audit.Record{
+			Action:   "portability.audit.test",
+			Resource: "item-1",
+			Result:   "succeeded",
+			Trace:    "trace-1",
+			Duration: 15 * time.Millisecond,
+		})
+	}); err != nil {
+		t.Fatalf("[%s] audit commit failed: %v", h.Name, err)
+	}
+	var auditCount int
+	if err := h.AdminDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+dialect.Table("pangolin_audit", "records")).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Fatalf("[%s] audit count = (%d, %v), want (1, nil)", h.Name, auditCount, err)
+	}
+
+	// 4. Neutral persistence/idempotency Store (reserve, replay, conflict, Query)
+	idem, err := idempotency.New(idempotency.Config{
+		MaxKeyBytes:  128,
+		MaxBodyBytes: 64 << 10,
+		RetryWindow:  time.Second,
+		Retention:    time.Hour,
+		Protect:      func(b []byte) ([]byte, error) { return b, nil },
+		Unprotect:    func(b []byte) ([]byte, error) { return b, nil },
+		Dialect:      dialect,
+	}, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatalf("[%s] idempotency.New: %v", h.Name, err)
+	}
+	var workCalls int
+	var firstRes []byte
+	var replayed bool
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		firstRes, replayed, err = idem.Execute(work, "order.create", "key-1", []byte(`{"sku":"A"}`), func(context.Context) ([]byte, error) {
+			workCalls++
+			return []byte(`{"id":"ord-1"}`), nil
+		})
+		return err
+	}); err != nil || replayed || workCalls != 1 || string(firstRes) != `{"id":"ord-1"}` {
+		t.Fatalf("[%s] idempotency first execute = (%s, %v, %v, calls=%d)", h.Name, firstRes, replayed, err, workCalls)
+	}
+	var secondRes []byte
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		secondRes, replayed, err = idem.Execute(work, "order.create", "key-1", []byte(`{"sku":"A"}`), func(context.Context) ([]byte, error) {
+			workCalls++
+			return []byte(`{"id":"ord-2"}`), nil
+		})
+		return err
+	}); err != nil || !replayed || workCalls != 1 || string(secondRes) != `{"id":"ord-1"}` {
+		t.Fatalf("[%s] idempotency replay = (%s, %v, %v, calls=%d)", h.Name, secondRes, replayed, err, workCalls)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		_, _, e := idem.Execute(work, "order.create", "key-1", []byte(`{"sku":"DIFF"}`), func(context.Context) ([]byte, error) {
+			return []byte(`{}`), nil
+		})
+		return e
+	}); !errors.Is(err, idempotency.ErrConflict) {
+		t.Fatalf("[%s] idempotency conflict = %v, want ErrConflict", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly, Transaction: uow.Transactional}, func(work context.Context) error {
+		qRes, e := idem.Query(work, "order.create", "key-1")
+		if e != nil || qRes.State != "succeeded" || string(qRes.Payload) != `{"id":"ord-1"}` {
+			return fmt.Errorf("unexpected query result: %+v err=%v", qRes, e)
+		}
+		miss, e := idem.Query(work, "order.create", "missing-key")
+		if e != nil || miss.State != "unknown" {
+			return fmt.Errorf("unexpected miss result: %+v err=%v", miss, e)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] idempotency.Query: %v", h.Name, err)
+	}
+
+	// 5. Neutral events/database (Outbox Append -> Claim -> Complete + Inbox Persist -> Candidate -> Lock -> Processed)
+	env := distributed.Envelope{
+		ID:            "evt-port-1",
+		Type:          "portability.order.created",
+		SchemaVersion: 1,
+		OccurredAt:    time.Now().UTC().Truncate(time.Millisecond),
+		TenantID:      tenantID,
+		ScopeKind:     "tenant",
+		ScopeID:       tenantID,
+		Producer:      "orders",
+		CorrelationID: "corr-1",
+		Payload:       json.RawMessage(`{"order":"1"}`),
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		return publisher.Publish(work, env)
+	}); err != nil {
+		t.Fatalf("[%s] outbox publish: %v", h.Name, err)
+	}
+	claim, err := eventStore.Claim(ctx, "worker-a", eventPolicy)
+	if err != nil || claim == nil || claim.Envelope.ID != env.ID || claim.Attempts != 1 {
+		t.Fatalf("[%s] outbox Claim = (%+v, %v)", h.Name, claim, err)
+	}
+	// Stale token rejected
+	stale := *claim
+	stale.Token = "wrong-token"
+	if err := eventStore.Complete(ctx, stale, true, 0, ""); !errors.Is(err, outbox.ErrLeaseLost) {
+		t.Fatalf("[%s] stale Complete = %v, want ErrLeaseLost", h.Name, err)
+	}
+	if err := eventStore.Complete(ctx, *claim, true, 0, ""); err != nil {
+		t.Fatalf("[%s] outbox Complete: %v", h.Name, err)
+	}
+	rawEnv, err := distributed.Encode(env)
+	if err != nil {
+		t.Fatalf("[%s] distributed.Encode: %v", h.Name, err)
+	}
+	if err := eventStore.Persist(ctx, "proj-1", env, rawEnv, "orders"); err != nil {
+		t.Fatalf("[%s] inbox Persist: %v", h.Name, err)
+	}
+	// Idempotent duplicate persist succeeds
+	if err := eventStore.Persist(ctx, "proj-1", env, rawEnv, "orders"); err != nil {
+		t.Fatalf("[%s] inbox duplicate Persist: %v", h.Name, err)
+	}
+	// Conflicting content with same event_id rejected
+	badEnv := env
+	badEnv.Payload = json.RawMessage(`{"order":"TAMPERED"}`)
+	badRaw, _ := distributed.Encode(badEnv)
+	if err := eventStore.Persist(ctx, "proj-1", badEnv, badRaw, "orders"); !errors.Is(err, inbox.ErrContentConflict) {
+		t.Fatalf("[%s] inbox conflict Persist = %v, want ErrContentConflict", h.Name, err)
+	}
+	cand, err := eventStore.Candidate(ctx, "proj-1")
+	if err != nil || cand == nil || cand.ID != env.ID {
+		t.Fatalf("[%s] inbox Candidate = (%+v, %v)", h.Name, cand, err)
+	}
+	svcCtx := bindTenant(svc)
+	if err := mgr.Within(svcCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		locked, e := eventStore.Lock(work, *cand)
+		if e != nil || !locked {
+			return fmt.Errorf("lock=(%v, %v)", locked, e)
+		}
+		return eventStore.Processed(work, *cand)
+	}); err != nil {
+		t.Fatalf("[%s] inbox Lock/Processed: %v", h.Name, err)
+	}
+
+	// 6. Neutral platform/jobs/database (Enqueue -> Claim -> Finish + Cancel + Stats + Purge)
+	jobReg, err := jobs.NewRegistry(64<<10, jobs.Definition{
+		Type:     "email.send",
+		Version:  1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle:   func(context.Context, jobs.Job) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("[%s] jobs.NewRegistry: %v", h.Name, err)
+	}
+	jobPolicy := jobs.Policy{
+		Lease:            10 * time.Second,
+		ExecutionTimeout: 3 * time.Second,
+		CleanupTimeout:   1 * time.Second,
+		PollInterval:     50 * time.Millisecond,
+		RetryInitial:     50 * time.Millisecond,
+		RetryMax:         500 * time.Millisecond,
+		Retention:        time.Millisecond,
+		MaxAttempts:      3,
+		Concurrency:      1,
+		BatchSize:        1,
+		MaxPending:       10,
+		JitterFraction:   0,
+	}
+	jobStore, err := jobsdb.NewStore(h.AuthorityDB, dialect, jobReg, jobPolicy, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatalf("[%s] jobsdb.NewStore: %v", h.Name, err)
+	}
+	aliceCtx = bindTenant(alice)
+	now := time.Now().UTC()
+	j1 := jobs.Job{
+		ID:       "job-1",
+		Type:     "email.send",
+		Version:  1,
+		Owner:    scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID},
+		Actor:    alice,
+		Payload:  json.RawMessage(`{"to":"a@b.c"}`),
+		DueAt:    now.Add(-time.Second),
+		Deadline: now.Add(time.Hour),
+	}
+	j2 := j1
+	j2.ID = "job-2"
+	j2.DueAt = now.Add(time.Minute)
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		if e := jobStore.Enqueue(work, j1); e != nil {
+			return e
+		}
+		return jobStore.Enqueue(work, j2)
+	}); err != nil {
+		t.Fatalf("[%s] jobStore.Enqueue: %v", h.Name, err)
+	}
+	jClaim, err := jobStore.Claim(ctx, "job-worker-1")
+	if err != nil || jClaim == nil || jClaim.Job.ID != "job-1" || jClaim.Attempts != 1 {
+		t.Fatalf("[%s] jobStore.Claim = (%+v, %v)", h.Name, jClaim, err)
+	}
+	cancelled, err := jobStore.Cancelled(ctx, *jClaim)
+	if err != nil || cancelled {
+		t.Fatalf("[%s] jobStore.Cancelled = (%v, %v), want (false, nil)", h.Name, cancelled, err)
+	}
+	if err := jobStore.Finish(ctx, *jClaim, true, 0, ""); err != nil {
+		t.Fatalf("[%s] jobStore.Finish: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		return jobStore.Cancel(work, "job-2", "trace-cancel")
+	}); err != nil {
+		t.Fatalf("[%s] jobStore.Cancel: %v", h.Name, err)
+	}
+	st, err := jobStore.Stats(ctx)
+	if err != nil || st.Pending != 0 || st.Processing != 0 || st.Dead != 0 {
+		t.Fatalf("[%s] jobStore.Stats = (%+v, %v)", h.Name, st, err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	purged, err := jobStore.Purge(ctx)
+	if err != nil || purged != 2 {
+		t.Fatalf("[%s] jobStore.Purge = (%d, %v), want (2, nil)", h.Name, purged, err)
+	}
+
+	// 7. Neutral modules/organization (Enterprise, Org, Membership, Snapshot/Resolve/Authorize, Transfer, Suspend/Resume, Export/Reconcile)
+	orgStore, err := organization.NewStore(organization.StoreOptions{
+		AuthorityDB: h.AuthorityDB,
+		Dialect:     dialect,
+		Manager:     mgr,
+		Identity:    tenancy.Identity,
+		Tenants:     tenantAuth,
+		Permissions: organization.PermissionFunc(func(context.Context, organization.Snapshot, string) error { return nil }),
+		Effects: organization.EffectsFunc(func(work context.Context, ch organization.Change) error {
+			return auditRec.Record(work, audit.Record{Action: ch.Action, Resource: ch.Target.ID, Result: "succeeded", Trace: "org-trace"})
+		}),
+		UseChecker:  organization.UseCheckerFunc(func(context.Context, scope.ScopeRef) (bool, error) { return false, nil }),
+		Idempotency: idem,
+	})
+	if err != nil {
+		t.Fatalf("[%s] organization.NewStore: %v", h.Name, err)
+	}
+	ent, err := orgStore.CreateEnterprise(aliceCtx, contracts.CreateEnterprise{
+		TenantID:       tenantID,
+		Slug:           "acme-ent",
+		IdempotencyKey: "ent-1",
+	})
+	if err != nil || ent.Version != 1 {
+		t.Fatalf("[%s] CreateEnterprise = (%+v, %v)", h.Name, ent, err)
+	}
+	org, err := orgStore.CreateOrganization(aliceCtx, contracts.CreateOrganization{
+		TenantID:       tenantID,
+		Slug:           "acme-org",
+		IdempotencyKey: "org-1",
+	})
+	if err != nil || org.Version != 1 {
+		t.Fatalf("[%s] CreateOrganization = (%+v, %v)", h.Name, org, err)
+	}
+	mem, err := orgStore.SetOrganizationMembership(aliceCtx, contracts.SetMembership{
+		Command:   contracts.Command{Target: org.Ref, ExpectedVersion: 1, IdempotencyKey: "mem-bob-1"},
+		Principal: bob,
+		Role:      "member",
+	})
+	if err != nil || mem.Role != "member" {
+		t.Fatalf("[%s] SetOrganizationMembership = (%+v, %v)", h.Name, mem, err)
+	}
+	// Resolve & Authorize org scope for bob
+	bobCtx := bindTenant(bob)
+	bobBinding, err := orgStore.Resolve(bobCtx, bob, org.Ref)
+	if err != nil {
+		t.Fatalf("[%s] orgStore.Resolve(bob): %v", h.Name, err)
+	}
+	if err := orgStore.Authorize(bobCtx, bobBinding, "books.read"); err != nil {
+		t.Fatalf("[%s] orgStore.Authorize(bob): %v", h.Name, err)
+	}
+	// Switch back to alice: transfer org into enterprise, list enterprise orgs, suspend/resume, export!
+	aliceCtx = bindTenant(alice)
+	transferred, err := orgStore.AssignEnterprise(aliceCtx, contracts.AssignEnterprise{
+		Command:      contracts.Command{Target: org.Ref, ExpectedVersion: 2, IdempotencyKey: "assign-1"},
+		EnterpriseID: &ent.Ref.ID,
+	})
+	if err != nil || transferred.EnterpriseID == nil || *transferred.EnterpriseID != ent.Ref.ID {
+		t.Fatalf("[%s] AssignEnterprise = (%+v, %v)", h.Name, transferred, err)
+	}
+	page, err := orgStore.ListEnterpriseOrganizations(aliceCtx, ent.Ref, contracts.PageRequest{Limit: 10})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Ref != org.Ref {
+		t.Fatalf("[%s] ListEnterpriseOrganizations = (%+v, %v)", h.Name, page, err)
+	}
+	if err := orgStore.Suspend(aliceCtx, contracts.Command{Target: org.Ref, ExpectedVersion: 3, IdempotencyKey: "susp-1"}); err != nil {
+		t.Fatalf("[%s] Suspend: %v", h.Name, err)
+	}
+	if err := orgStore.Resume(aliceCtx, contracts.Command{Target: org.Ref, ExpectedVersion: 4, IdempotencyKey: "res-1"}); err != nil {
+		t.Fatalf("[%s] Resume: %v", h.Name, err)
+	}
+	bundle, err := orgStore.Export(aliceCtx)
+	if err != nil || len(bundle.Enterprises) != 1 || len(bundle.Organizations) != 1 {
+		t.Fatalf("[%s] Export = (%+v, %v)", h.Name, bundle, err)
+	}
+	if err := organization.Reconcile(bundle, bundle); err != nil {
+		t.Fatalf("[%s] Reconcile: %v", h.Name, err)
+	}
+}
+
+// TestFullPlatformPortabilitySQLite runs the complete platform portability suite
+// on real embedded SQLite during standard `go test ./...` without external services.
+func TestFullPlatformPortabilitySQLite(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "platform.db")
+	res, err := sqlite.Open(sqlite.Config{Path: dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", MaxOpen: 4})
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer res.Pool().Close()
+
+	runFullPlatformPortability(t, engineHarness{
+		Name:        "sqlite",
+		Config:      configMap{"database.driver": "sqlite"},
+		AdminDB:     res.Pool(),
+		AuthorityDB: res.Pool(),
+		Resource:    res,
+	})
+}

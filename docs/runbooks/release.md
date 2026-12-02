@@ -1,6 +1,6 @@
 # 發布演練操作手冊（Release Drills Runbook）
 
-本手冊定義 v0.1.0 發布前必須實際執行的發布演練（A72／REL-005）：乾淨重建、前向升級、備份／還原、效能基線與安全審查。可執行入口是 `scripts/release_drills.py`；演練不啟停任何服務，只使用既有的固定版本 fixture（PostgreSQL 18.7、NATS 2.15.3、測試 IdP），並對應 [M6 開發指南](../guides/m6-development.md) 的環境。操作邊界與清理責任見 [operations runbook](operations.md)；本檔不重複佇列訊號處置。
+本手冊定義 v0.1.0 發布前必須實際執行的發布演練（A72／REL-005）：乾淨重建、前向升級、備份／還原、效能基線與安全審查。可執行入口是 `scripts/release_drills.py`；演練不啟停任何服務，只使用既有的固定版本 fixture（PostgreSQL 18.7、NATS 2.15.3、測試 IdP），並對應 [M6 開發指南](../guides/development.md) 的環境。操作邊界與清理責任見 [operations runbook](operations.md)；本檔不重複佇列訊號處置。
 
 ## 執行入口與前置條件
 
@@ -53,3 +53,8 @@ host-run 步驟（僅在 runner 無工具且無 Docker 時）：
 - 報告記錄 commit、`source_sha256`（與 `scripts/test_runner.py` 相同的工作樹 bytes 雜湊）、平台、project、每個命令的 argv／exit code／log hash，以及五項演練的 checks；`release_manifest.py` 對 schema 嚴格驗證（命令記錄僅含 `argv`/`exit_code`/`log`/`sha256`）。
 - 演練只建立自己的資源：唯一資料庫（測試 cleanup 刪除，含失敗路徑）、一個 JetStream stream（測試刪除）、clean-source 匯出與建置快取（演練刪除）。不操作其他 project、不碰既有資料、不做全域 prune。
 - dirty 工作樹可跑除錯，但報告標記 `development-only`；只有乾淨 commit 的演練證據可進入 release gate 的 Verified 判定。
+
+## 正式發版後版本推進（Post-Release）
+
+- 每次正式版（`vX.Y.0`）發布完成並進入下一版開發週期時，須先確認下一個預計版號，透過 Docusaurus 原生 `npm run docusaurus -- docs:version X.Y.0` 凍結該正式版的文件快照（絕不覆蓋已發布版本），再將根目錄 `VERSION`（連同 CLI、template bundle、`docs/site` 與 release manifest）更新為 `<next>-dev`（例如 `0.2.0-dev`、`0.3.0-dev`）。
+- **`main` 分支上的 hotfix（`vX.Y.Z` 修錯發布）不列入此規則**。

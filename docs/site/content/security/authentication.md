@@ -148,7 +148,7 @@ extractor := transport.OneCredential(
 
 ## 4. 擴充 MFA、OIDC 與 Device Login 的狀態邊界
 
-目前 0.1.0 已提供多步驟登入協定的狀態契約（完整協定模組需由應用或獨立模組實作）：
+目前 0.2.0 已提供多步驟登入協定的狀態契約（完整協定模組需由應用或獨立模組實作）：
 - 需要二次驗證（如 OTP）時回傳 `identity.StatusChallenge` → Pipeline 回傳 `ChallengeError`。
 - 等待外部核准（如 Device Login 輪詢）時回傳 `identity.StatusPending` → Pipeline 回傳 `PendingError`。
 - **兩者皆不會安裝可授權身分**；必須等到整個協定完成並回傳 `StatusAuthenticated` 才會安裝可信身分。

@@ -1,6 +1,6 @@
 # organization
 
-單一可選模組，封裝 Enterprise、Organization、Membership 與治理。產品版本為 `0.1.0`；`NewModule(identity, authority)` 一次註冊 `org.enterprise`／`org.organization`。核心只依賴 [中立 Scope Port](../../security/scope/README.md)，tenant-only 組裝不 import 本模組、不建立組織 migration 或路由。公開管理介面維持 [contracts.Management](contracts/README.md)，應用不能直接操作本模組的私有表。
+單一可選模組，封裝 Enterprise、Organization、Membership 與治理。產品版本對齊根目錄 [VERSION](../../VERSION)；`NewModule(identity, authority)` 一次註冊 `org.enterprise`／`org.organization`。核心只依賴 [中立 Scope Port](../../security/scope/README.md)，tenant-only 組裝不 import 本模組、不建立組織 migration 或路由。公開管理介面維持 [contracts.Management](contracts/README.md)，應用不能直接操作本模組的私有表。
 
 ## 組裝與公開 API
 

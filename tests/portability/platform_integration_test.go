@@ -1,0 +1,208 @@
+//go:build integration
+
+package portability_test
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pangolin-framework/pangolin/persistence/mysql"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+)
+
+func replacePGDatabase(rawDSN, dbName string) (string, error) {
+	u, err := url.Parse(rawDSN)
+	if err != nil {
+		return "", err
+	}
+	u.Path = "/" + dbName
+	return u.String(), nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func ensureMySQLParseTime(dsn string) string {
+	if strings.Contains(dsn, "parseTime=") {
+		return dsn
+	}
+	if strings.Contains(dsn, "?") {
+		return dsn + "&parseTime=true"
+	}
+	return dsn + "?parseTime=true"
+}
+
+// TestRealThreeDatabasesFullPlatformPortability verifies EVERY neutralized
+// platform module (migration, tenancy, audit, idempotency, events Outbox/Inbox,
+// jobs, and modules/organization) against live PostgreSQL, MySQL, and SQLite
+// instances using identical code driven solely by config ("database.driver").
+func TestRealThreeDatabasesFullPlatformPortability(t *testing.T) {
+	t.Run("postgres", func(t *testing.T) {
+		ctx := context.Background()
+		explicitDSN := os.Getenv("PANGOLIN_TEST_POSTGRES_DSN")
+		if explicitDSN == "" {
+			explicitDSN = os.Getenv("PANGOLIN_TEST_PG_DSN")
+		}
+		targetDSN := explicitDSN
+		if targetDSN == "" {
+			adminDSN := os.Getenv("PANGOLIN_M1_ADMIN_DSN")
+			if adminDSN == "" {
+				adminDSN = "postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15542/pangolin_m0?sslmode=disable"
+			}
+			// Create an isolated temporary database so we never interfere with pangolin_m0.
+			bootstrapPool, err := pgxpool.New(ctx, adminDSN)
+			if err != nil {
+				t.Fatalf("pgxpool.New(admin): %v", err)
+			}
+			dbName := "portability_" + randomHex(8)
+			if _, err := bootstrapPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %q`, dbName)); err != nil {
+				bootstrapPool.Close()
+				t.Fatalf("CREATE DATABASE %s: %v", dbName, err)
+			}
+			t.Cleanup(func() {
+				_, _ = bootstrapPool.Exec(context.Background(), fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, dbName))
+				bootstrapPool.Close()
+			})
+			targetDSN, err = replacePGDatabase(adminDSN, dbName)
+			if err != nil {
+				t.Fatalf("replacePGDatabase: %v", err)
+			}
+		}
+
+		pool, err := pgxpool.New(ctx, targetDSN)
+		if err != nil {
+			t.Fatalf("pgxpool.New: %v", err)
+		}
+		defer pool.Close()
+
+		adminDB := stdlib.OpenDBFromPool(pool)
+		defer adminDB.Close()
+
+		// Ensure standard panGOlin PostgreSQL roles exist and reset schemas for a clean run.
+		setupSQL := `
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='pangolin_app') THEN
+    CREATE ROLE pangolin_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='pangolin_worker') THEN
+    CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
+  END IF;
+END $$;
+DROP SCHEMA IF EXISTS pangolin_jobs CASCADE;
+DROP SCHEMA IF EXISTS pangolin_idempotency CASCADE;
+DROP SCHEMA IF EXISTS pangolin_events CASCADE;
+DROP SCHEMA IF EXISTS pangolin_organization CASCADE;
+DROP SCHEMA IF EXISTS pangolin_audit CASCADE;
+DROP SCHEMA IF EXISTS pangolin_security CASCADE;
+DROP SCHEMA IF EXISTS pangolin CASCADE;`
+		if _, err := adminDB.ExecContext(ctx, setupSQL); err != nil {
+			t.Fatalf("postgres setup: %v", err)
+		}
+		res := &postgres.Resource{Pool: pool, Key: "postgres-platform"}
+		runFullPlatformPortability(t, engineHarness{
+			Name:        "postgres",
+			Config:      configMap{"database.driver": "postgres"},
+			AdminDB:     adminDB,
+			AuthorityDB: adminDB,
+			Resource:    res,
+		})
+	})
+
+	t.Run("mysql", func(t *testing.T) {
+		dsn := os.Getenv("PANGOLIN_TEST_MYSQL_DSN")
+		if dsn == "" {
+			dsn = os.Getenv("PANGOLIN_DATABASE_MYSQL_DSN")
+		}
+		if dsn == "" {
+			dsn = "pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts?parseTime=true"
+		}
+		dsn = ensureMySQLParseTime(dsn)
+
+		db, err := sql.Open("mysql", dsn)
+		if err != nil {
+			t.Fatalf("sql.Open mysql: %v", err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(8)
+
+		tables := []string{
+			"pangolin_jobs_jobs",
+			"pangolin_idempotency_results",
+			"pangolin_events_inbox",
+			"pangolin_events_outbox",
+			"pangolin_organization_restrictions",
+			"pangolin_organization_scope_grants",
+			"pangolin_organization_owners",
+			"pangolin_organization_enterprise_roles",
+			"pangolin_organization_organization_memberships",
+			"pangolin_organization_organizations",
+			"pangolin_organization_enterprises",
+			"pangolin_resource_scopes",
+			"pangolin_audit_records",
+			"pangolin_security_tenant_memberships",
+			"pangolin_goose_db_version",
+		}
+		dropAll := func(ctx context.Context) error {
+			if _, err := db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
+				return err
+			}
+			for _, tbl := range tables {
+				if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+tbl+"`"); err != nil {
+					return err
+				}
+			}
+			_, err := db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1")
+			return err
+		}
+
+		ctx := context.Background()
+		if err := dropAll(ctx); err != nil {
+			t.Fatalf("mysql clean tables: %v", err)
+		}
+		t.Cleanup(func() { _ = dropAll(context.Background()) })
+
+		res, err := mysql.Wrap(db, "mysql-platform")
+		if err != nil {
+			t.Fatalf("mysql.Wrap: %v", err)
+		}
+		runFullPlatformPortability(t, engineHarness{
+			Name:        "mysql",
+			Config:      configMap{"database.driver": "mysql"},
+			AdminDB:     db,
+			AuthorityDB: db,
+			Resource:    res,
+		})
+	})
+
+	t.Run("sqlite", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "platform-integration.db")
+		res, err := sqlite.Open(sqlite.Config{Path: dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", MaxOpen: 4})
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		defer res.Pool().Close()
+
+		runFullPlatformPortability(t, engineHarness{
+			Name:        "sqlite",
+			Config:      configMap{"database.driver": "sqlite"},
+			AdminDB:     res.Pool(),
+			AuthorityDB: res.Pool(),
+			Resource:    res,
+		})
+	})
+}

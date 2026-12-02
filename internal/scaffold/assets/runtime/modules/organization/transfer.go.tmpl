@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
 )
 
 func validState(s string) bool {
@@ -130,7 +130,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err = s.tenantPermission(ctx, b, "tenant.organization.export"); err != nil {
 		return result, err
 	}
-	tx, err := s.options.AuthorityPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.authority.BeginReadTx(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -139,8 +139,10 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 		defer cancel()
 		_ = tx.Rollback(clean)
 	}()
-	read := func(query string, scan func(pgx.Rows) error) error {
-		rows, e := tx.Query(ctx, s.sql(query), b.Ref.TenantID)
+	d := s.dialect
+	p1 := d.Placeholder(1)
+	read := func(query string, scan func(authRows) error) error {
+		rows, e := tx.Query(ctx, query, b.Ref.TenantID)
 		if e != nil {
 			return e
 		}
@@ -152,7 +154,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 		}
 		return rows.Err()
 	}
-	err = read(`SELECT tenant_id,id,slug,state,version FROM pangolin_organization.enterprises WHERE tenant_id=$1 ORDER BY id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,id,slug,state,version FROM %s WHERE tenant_id=%s ORDER BY id", s.tbl("pangolin_organization", "enterprises"), p1), func(r authRows) error {
 		v := contracts.Enterprise{}
 		v.Ref.Kind = contracts.EnterpriseKind
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.ID, &v.Slug, &v.State, &v.Version)
@@ -162,7 +164,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,id,enterprise_id,slug,state,version FROM pangolin_organization.organizations WHERE tenant_id=$1 ORDER BY id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,id,enterprise_id,slug,state,version FROM %s WHERE tenant_id=%s ORDER BY id", s.tbl("pangolin_organization", "organizations"), p1), func(r authRows) error {
 		v := contracts.Organization{}
 		v.Ref.Kind = contracts.OrganizationKind
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.ID, &v.EnterpriseID, &v.Slug, &v.State, &v.Version)
@@ -172,7 +174,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,organization_id,principal_kind,principal_id,role,state,version FROM pangolin_organization.organization_memberships WHERE tenant_id=$1 ORDER BY organization_id,principal_kind,principal_id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,organization_id,principal_kind,principal_id,role,state,version FROM %s WHERE tenant_id=%s ORDER BY organization_id,principal_kind,principal_id", s.tbl("pangolin_organization", "organization_memberships"), p1), func(r authRows) error {
 		v := contracts.Membership{}
 		e := r.Scan(&v.TenantID, &v.OrganizationID, &v.Principal.Kind, &v.Principal.ID, &v.Role, &v.State, &v.Version)
 		result.Memberships = append(result.Memberships, v)
@@ -181,7 +183,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,enterprise_id,principal_kind,principal_id,role,state,version FROM pangolin_organization.enterprise_roles WHERE tenant_id=$1 ORDER BY enterprise_id,principal_kind,principal_id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,enterprise_id,principal_kind,principal_id,role,state,version FROM %s WHERE tenant_id=%s ORDER BY enterprise_id,principal_kind,principal_id", s.tbl("pangolin_organization", "enterprise_roles"), p1), func(r authRows) error {
 		v := RoleRecord{}
 		v.Ref.Kind = contracts.EnterpriseKind
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.ID, &v.Principal.Kind, &v.Principal.ID, &v.Role, &v.State, &v.Version)
@@ -191,7 +193,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,scope_kind,scope_id,principal_kind,principal_id,role,state,version FROM pangolin_organization.scope_grants WHERE tenant_id=$1 ORDER BY scope_kind,scope_id,principal_id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,scope_kind,scope_id,principal_kind,principal_id,role,state,version FROM %s WHERE tenant_id=%s ORDER BY scope_kind,scope_id,principal_id", s.tbl("pangolin_organization", "scope_grants"), p1), func(r authRows) error {
 		v := GrantRecord{}
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.Kind, &v.Ref.ID, &v.Principal.Kind, &v.Principal.ID, &v.Role, &v.State, &v.Version)
 		result.Grants = append(result.Grants, v)
@@ -200,7 +202,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,scope_kind,scope_id,action FROM pangolin_organization.restrictions WHERE tenant_id=$1 ORDER BY scope_kind,scope_id,action`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,scope_kind,scope_id,action FROM %s WHERE tenant_id=%s ORDER BY scope_kind,scope_id,action", s.tbl("pangolin_organization", "restrictions"), p1), func(r authRows) error {
 		v := Restriction{}
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.Kind, &v.Ref.ID, &v.Action)
 		result.Restrictions = append(result.Restrictions, v)
@@ -209,7 +211,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,scope_kind,scope_id,principal_kind,principal_id,state FROM pangolin_organization.owners WHERE tenant_id=$1 ORDER BY scope_kind,scope_id,principal_kind,principal_id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,scope_kind,scope_id,principal_kind,principal_id,state FROM %s WHERE tenant_id=%s ORDER BY scope_kind,scope_id,principal_kind,principal_id", s.tbl("pangolin_organization", "owners"), p1), func(r authRows) error {
 		v := OwnerRecord{}
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.Kind, &v.Ref.ID, &v.Principal.Kind, &v.Principal.ID, &v.State)
 		result.Owners = append(result.Owners, v)
@@ -218,7 +220,7 @@ func (s *Store) Export(ctx context.Context) (Bundle, error) {
 	if err != nil {
 		return result, err
 	}
-	err = read(`SELECT tenant_id,scope_kind,scope_id,state,version FROM pangolin.resource_scopes WHERE tenant_id=$1 AND scope_kind IN('org.enterprise','org.organization') ORDER BY scope_kind,scope_id`, func(r pgx.Rows) error {
+	err = read(fmt.Sprintf("SELECT tenant_id,scope_kind,scope_id,state,version FROM %s WHERE tenant_id=%s AND scope_kind IN('org.enterprise','org.organization') ORDER BY scope_kind,scope_id", s.tbl("pangolin", "resource_scopes"), p1), func(r authRows) error {
 		v := CatalogRecord{}
 		e := r.Scan(&v.Ref.TenantID, &v.Ref.Kind, &v.Ref.ID, &v.State, &v.Version)
 		result.Catalog = append(result.Catalog, v)
@@ -244,7 +246,7 @@ func (s *Store) Import(ctx context.Context, bundle Bundle) error {
 	if err = validateBundle(bundle, b.Ref.TenantID); err != nil {
 		return err
 	}
-	ctx = privateSchemaVar.With(ctx, s.options.PrivateSchema)
+	ctx = orgCtxVar.With(ctx, orgCtx{schema: s.options.PrivateSchema, dialect: s.dialect})
 	return s.options.Manager.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
 		b, err := s.actorFromContext(work)
 		if err != nil {
@@ -253,24 +255,33 @@ func (s *Store) Import(ctx context.Context, bundle Bundle) error {
 		if err = s.tenantPermission(work, b, "tenant.organization.import"); err != nil {
 			return err
 		}
-		ex, err := executor(work, true)
+		oe, err := executor(work, true)
 		if err != nil {
 			return err
 		}
+		d := oe.dialect
 		var n int
-		if err = ex.QueryRow(work, `SELECT (SELECT count(*) FROM pangolin_organization.enterprises WHERE tenant_id=$1)+(SELECT count(*) FROM pangolin_organization.organizations WHERE tenant_id=$1)`, b.Ref.TenantID).Scan(&n); err != nil {
+		countQ := fmt.Sprintf(
+			"SELECT (SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)",
+			oe.tbl("pangolin_organization", "enterprises"), d.Placeholder(1),
+			oe.tbl("pangolin_organization", "organizations"), d.Placeholder(2),
+		)
+		if err = oe.ex.QueryRow(work, countQ, b.Ref.TenantID, b.Ref.TenantID).Scan(&n); err != nil {
 			return err
 		}
 		if n != 0 {
 			return ErrConflict
 		}
+		scopesTbl := oe.tbl("pangolin", "resource_scopes")
+		insScope := d.InsertIgnoreSQL(scopesTbl, []string{"tenant_id", "scope_kind", "scope_id", "state", "version"})
+		selScope := fmt.Sprintf("SELECT state,version FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s%s", scopesTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), oe.forUpdate())
 		for _, c := range bundle.Catalog {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin.resource_scopes(tenant_id,scope_kind,scope_id,state,version) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, c.Ref.TenantID, c.Ref.Kind, c.Ref.ID, c.State, c.Version); err != nil {
+			if _, err = oe.ex.Exec(work, insScope, c.Ref.TenantID, c.Ref.Kind, c.Ref.ID, c.State, c.Version); err != nil {
 				return err
 			}
 			var state string
 			var version int64
-			if err = ex.QueryRow(work, `SELECT state,version FROM pangolin.resource_scopes WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3 FOR UPDATE`, c.Ref.TenantID, c.Ref.Kind, c.Ref.ID).Scan(&state, &version); err != nil {
+			if err = oe.ex.QueryRow(work, selScope, c.Ref.TenantID, c.Ref.Kind, c.Ref.ID).Scan(&state, &version); err != nil {
 				return err
 			}
 			if state != c.State || version != c.Version {
@@ -278,37 +289,44 @@ func (s *Store) Import(ctx context.Context, bundle Bundle) error {
 			}
 		}
 		for _, e := range bundle.Enterprises {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.enterprises(tenant_id,id,slug,state,version) VALUES($1,$2,$3,$4,$5)`, e.Ref.TenantID, e.Ref.ID, e.Slug, e.State, e.Version); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,id,slug,state,version) VALUES(%s)", oe.tbl("pangolin_organization", "enterprises"), d.Placeholders(1, 5))
+			if _, err = oe.ex.Exec(work, q, e.Ref.TenantID, e.Ref.ID, e.Slug, e.State, e.Version); err != nil {
 				return err
 			}
 		}
 		for _, o := range bundle.Organizations {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.organizations(tenant_id,id,enterprise_id,slug,state,version) VALUES($1,$2,$3,$4,$5,$6)`, o.Ref.TenantID, o.Ref.ID, o.EnterpriseID, o.Slug, o.State, o.Version); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,id,enterprise_id,slug,state,version) VALUES(%s)", oe.tbl("pangolin_organization", "organizations"), d.Placeholders(1, 6))
+			if _, err = oe.ex.Exec(work, q, o.Ref.TenantID, o.Ref.ID, o.EnterpriseID, o.Slug, o.State, o.Version); err != nil {
 				return err
 			}
 		}
 		for _, m := range bundle.Memberships {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.organization_memberships(tenant_id,organization_id,principal_kind,principal_id,role,state,version) VALUES($1,$2,$3,$4,$5,$6,$7)`, m.TenantID, m.OrganizationID, m.Principal.Kind, m.Principal.ID, m.Role, m.State, m.Version); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,organization_id,principal_kind,principal_id,role,state,version) VALUES(%s)", oe.tbl("pangolin_organization", "organization_memberships"), d.Placeholders(1, 7))
+			if _, err = oe.ex.Exec(work, q, m.TenantID, m.OrganizationID, m.Principal.Kind, m.Principal.ID, m.Role, m.State, m.Version); err != nil {
 				return err
 			}
 		}
 		for _, r := range bundle.Roles {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.enterprise_roles(tenant_id,enterprise_id,principal_kind,principal_id,role,state,version) VALUES($1,$2,$3,$4,$5,$6,$7)`, r.Ref.TenantID, r.Ref.ID, r.Principal.Kind, r.Principal.ID, r.Role, r.State, r.Version); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,enterprise_id,principal_kind,principal_id,role,state,version) VALUES(%s)", oe.tbl("pangolin_organization", "enterprise_roles"), d.Placeholders(1, 7))
+			if _, err = oe.ex.Exec(work, q, r.Ref.TenantID, r.Ref.ID, r.Principal.Kind, r.Principal.ID, r.Role, r.State, r.Version); err != nil {
 				return err
 			}
 		}
 		for _, r := range bundle.Grants {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.scope_grants(tenant_id,scope_kind,scope_id,principal_kind,principal_id,role,state,version) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, r.Ref.TenantID, r.Ref.Kind, r.Ref.ID, r.Principal.Kind, r.Principal.ID, r.Role, r.State, r.Version); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,scope_kind,scope_id,principal_kind,principal_id,role,state,version) VALUES(%s)", oe.tbl("pangolin_organization", "scope_grants"), d.Placeholders(1, 8))
+			if _, err = oe.ex.Exec(work, q, r.Ref.TenantID, r.Ref.Kind, r.Ref.ID, r.Principal.Kind, r.Principal.ID, r.Role, r.State, r.Version); err != nil {
 				return err
 			}
 		}
 		for _, r := range bundle.Restrictions {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.restrictions(tenant_id,scope_kind,scope_id,action) VALUES($1,$2,$3,$4)`, r.Ref.TenantID, r.Ref.Kind, r.Ref.ID, r.Action); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,scope_kind,scope_id,action) VALUES(%s)", oe.tbl("pangolin_organization", "restrictions"), d.Placeholders(1, 4))
+			if _, err = oe.ex.Exec(work, q, r.Ref.TenantID, r.Ref.Kind, r.Ref.ID, r.Action); err != nil {
 				return err
 			}
 		}
 		for _, o := range bundle.Owners {
-			if _, err = ex.Exec(work, `INSERT INTO pangolin_organization.owners(tenant_id,scope_kind,scope_id,principal_kind,principal_id,state) VALUES($1,$2,$3,$4,$5,$6)`, o.Ref.TenantID, o.Ref.Kind, o.Ref.ID, o.Principal.Kind, o.Principal.ID, o.State); err != nil {
+			q := fmt.Sprintf("INSERT INTO %s(tenant_id,scope_kind,scope_id,principal_kind,principal_id,state) VALUES(%s)", oe.tbl("pangolin_organization", "owners"), d.Placeholders(1, 6))
+			if _, err = oe.ex.Exec(work, q, o.Ref.TenantID, o.Ref.Kind, o.Ref.ID, o.Principal.Kind, o.Principal.ID, o.State); err != nil {
 				return err
 			}
 		}

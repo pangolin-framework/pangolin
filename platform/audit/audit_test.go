@@ -4,9 +4,27 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"strings"
 	"testing"
+
+	"github.com/pangolin-framework/pangolin/persistence/database"
 )
+
+func TestMigrationsForEngines(t *testing.T) {
+	for _, engine := range []database.Engine{
+		database.EnginePostgres,
+		database.EngineMySQL,
+		database.EngineSQLite,
+		database.Engine("unknown"),
+	} {
+		fsys := MigrationsFor(engine)
+		entries, err := fs.ReadDir(fsys, ".")
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("MigrationsFor(%q): entries=%d err=%v", engine, len(entries), err)
+		}
+	}
+}
 
 func TestSecurityLogSurvivesCanceledOperation(t *testing.T) {
 	var b bytes.Buffer

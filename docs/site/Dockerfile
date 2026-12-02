@@ -10,7 +10,8 @@ COPY docs/site/ ./
 ARG FRAMEWORK_VERSION
 ARG DOCS_URL=http://localhost:18088
 ARG DOCS_BASE_URL=/
-ENV DOCS_URL=$DOCS_URL DOCS_BASE_URL=$DOCS_BASE_URL
+ARG DOCS_CORS_ORIGIN=*
+ENV DOCS_URL=$DOCS_URL DOCS_BASE_URL=$DOCS_BASE_URL DOCS_CORS_ORIGIN=$DOCS_CORS_ORIGIN
 RUN test "$FRAMEWORK_VERSION" = "$(cat /workspace/VERSION)" && npm test && npm run build
 # Keep URL prefixes on disk so reverse proxies can forward the path unchanged.
 RUN node scripts/prepare-nginx.mjs

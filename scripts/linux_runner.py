@@ -90,7 +90,7 @@ def main(argv=None):
             environment["PANGOLIN_M7_DEMO_KEY"] = os.environ["PANGOLIN_M7_DEMO_KEY"]
             environment["npm_config_cache"] = "/cache/npm-cache"
         command = [
-            "docker", "run", "--rm", "--name", project + "-linux", "--cpus", "2", "--memory", "2g", "--network", network,
+            "docker", "run", "--rm", "--name", project + "-linux", "--cpus", "2", "--memory", "4g", "--network", network,
             "--label", "dev.pangolin.owner=pangolin-framework", "--label", purpose,
             "-v", str(contracts.ROOT) + ":/source", "-v", str(contracts.ROOT / ".cache/go-mod") + ":/gomod", "-v", cache + ":/cache",
         ]

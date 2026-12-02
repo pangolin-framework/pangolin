@@ -630,6 +630,16 @@ func (c *cursor) Next() bool {
 }
 
 func (c *cursor) Scan(dest ...any) error { return c.binding.record(c.rows.Scan(dest...)) }
+
+// Columns exposes result column names for optional query/scan adapters (such as
+// persistence/bob) without widening the core Rows interface.
+func (c *cursor) Columns() ([]string, error) {
+	if err := uow.Check(c.binding.work, false); err != nil {
+		return nil, err
+	}
+	return c.rows.Columns()
+}
+
 func (c *cursor) Err() error {
 	if v := c.err.Load(); v != nil {
 		return *v

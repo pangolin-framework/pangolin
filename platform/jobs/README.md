@@ -1,6 +1,6 @@
 # Background Jobs
 
-提供不可變的 Job Type／Payload Schema Version Registry、單次及延後執行工作、有界重試、Deadline、取消與 at-least-once Worker。持久化 Adapter 在 [postgres](postgres/README.md)。產品版本 0.1.0；複雜 Cron 不在目前範圍。
+提供不可變的 Job Type／Payload Schema Version Registry、單次及延後執行工作、有界重試、Deadline、取消與 at-least-once Worker。持久化 Adapter 提供方言中立 [database](database/README.md) 與 PostgreSQL 專用 [postgres](postgres/README.md)。產品版本對齊根目錄 [VERSION](../../VERSION)；複雜 Cron 列於後續版本。
 
 以 `NewRegistry(maxPayloadBytes, Definition{Type, Version, Validate, Handle})` 建立 Registry；重複 Type／Version、缺 Handler／Validator 或非法 payload 都拒絕。已發布版本保持不變，以新增版本處理升級。Job 保存完整 ScopeRef、Actor、Delegated、OperationID、TraceParent、DueAt 與 Deadline。Payload 不授予任何身分或 Scope 權限。
 
