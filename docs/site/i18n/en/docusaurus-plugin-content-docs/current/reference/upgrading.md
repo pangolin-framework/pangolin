@@ -8,14 +8,37 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.2.0**. Use the version dropdown in the navbar to switch documentation versions; when future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.3.0-dev** (released `v0.2.0` and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.2.0` to `v0.3.0`: Defect Fixes & New Migrations
+
+:::tip[New in v0.3.0]
+Alongside the new authentication and API governance modules, `v0.3.0` remediates **18 core audit defects (`PGL-001`–`PGL-018`)** found in `v0.2.0`, covering concurrent queue backpressure, UOW resource cleanup, version overflow, DataFilter type safety, SQLite concurrency, and `archguard` bypass hardening.
+:::
+
+| Area | `v0.2.0` Defect Fixed / Hardened Behavior | Upgrade Notes |
+|---|---|---|
+| **Outbox / Inbox / Jobs Concurrent Capacity** (`events/database`, `platform/jobs/database`) | Fixed a race where concurrent writes checking capacity via `COUNT(*)` could overshoot limits; replaced with atomic $O(1)$ `queue_counters` row locking with synchronized reclamation on `Purge`/completion across PostgreSQL, MySQL, and SQLite | Apply **`3200003_events_capacity.sql`** and **`4000002_jobs_capacity.sql`** |
+| **UOW `Begin` Cleanup & Typed-Nil Guard** (`persistence/uow`) | Fixed potential connection leaks and panics when a custom `Resource.Begin` returns an error alongside an opened `Transaction` or a Go typed-nil interface; abandoned transactions now automatically `Rollback`/`Release` within `CleanupTimeout` | Non-breaking, active automatically |
+| **Optimistic Lock Overflow Guard** (`domain`, `persistence/database`) | Added `domain.ErrVersionOverflow` and `domain.ValidateNextVersion` to prevent silent `int64` wraparound when incrementing `math.MaxInt64` | `NextVersion` returns `ErrVersionOverflow` at `MaxInt64` |
+| **DataFilter Strict Typing & Explicit Protection** (`persistence/datafilter`) | Replaced fragile type-name heuristics with explicit `datafilter.RegisterProtected[F]()`, recursive embedded-type inspection, and security capability contracts protecting `scope`/`tenancy`/`database.Owner`; rejects multi-level pointers (`**T`) and unnamed types without false-positively blocking business types containing `tenant` | Register custom security boundary types via `datafilter.RegisterProtected[T]()` |
+| **SQLite Default Pool Pragmas** (`persistence/sqlite`) | File-backed SQLite now appends `_pragma=busy_timeout(5000)` and `_pragma=journal_mode(WAL)` by default (while still enforcing `foreign_keys(1)`), eliminating immediate `SQLITE_BUSY` failures under concurrent readers/writers | Callers may override `busy_timeout`/`journal_mode` in DSN; `foreign_keys(1)` stays enforced |
+| **`tools/archguard` Semantic Hardening & Permission Check** | Added aliased-import & function-value tracking, SQL comment stripping, strict `WHERE`/`ON` soft-delete predicate verification (closing `SELECT deleted_at` / comment bypasses), mandatory non-empty `reason=...` on escape directives, and `DefinedPermissions` (`PERMISSION_UNDEFINED`) | Ensure existing escape comments include a non-empty `reason=...` |
+| **`kernel/vfs` Typed-Nil Guard & Race Fixes** | `MountLayer` rejects typed-nil `fs.FS` values before runtime panic; fixed concurrent test races in `kernel/module` and `security/keyring`, and added 8 core benchmarks | Non-breaking |
+
+### New Framework Migration Versions in `v0.3.0`
+
+- **Core capacity fixes (required when upgrading existing deployments)**: `3200003_events_capacity.sql` (`events/database`), `4000002_jobs_capacity.sql` (`platform/jobs/database`)
+- **Optional `v0.3.0` modules**: `4200001_keyring.sql`, `4300001_permissions.sql`, `4300002_settings.sql`, `4400001_identity.sql`, `4400002_identity_oidc.sql`, `4500001_apikey.sql`, `4600001_deviceauth.sql` (application migrations remain at `5000000+`)
 
 ---
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.2.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.3.0` (or `@v0.2.0`), and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

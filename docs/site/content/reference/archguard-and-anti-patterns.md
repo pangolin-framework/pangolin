@@ -49,8 +49,13 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `LAYER_APPLICATION_BOUNDARY` | 禁止 `application/` 匯入具體 DB driver 或 `transport/http` | 無 |
 | `LAYER_NO_EXAMPLES_IMPORT` | 禁止 production 套件反向匯入 `examples/` | 無 |
 | `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | 禁止業務套件直接呼叫 `sql.Open`、`pgxpool.New`、`.BeginTx()` 或 `.Pool()` | `//archguard:allow-raw-sql reason=...` |
-| `DATAFILTER_SOFT_DELETE_ESCAPE` | 掃描對 `SoftDeleteTables` 的 Raw SQL `SELECT`/`UPDATE` 是否漏寫 `deleted_at` | `//archguard:allow-soft-delete-escape reason=...` |
+| `DATAFILTER_SOFT_DELETE_ESCAPE` | 掃描對 `SoftDeleteTables` 的 Raw SQL `SELECT`/`UPDATE` 是否漏寫 `WHERE`/`ON` `deleted_at` 條件（已剔除 SQL 註解並防堵 `SELECT deleted_at` 欄位偽裝） | `//archguard:allow-soft-delete-escape reason=...` |
 | `SEED_NO_DIALECT_SQL` | 禁止在 Seed 檔案裸寫方言專屬 SQL（如 `$1` + `ON CONFLICT`、`INSERT IGNORE`、`INSERT OR IGNORE`） | `//archguard:allow-dialect-sql reason=...` |
+| `PERMISSION_UNDEFINED` | （`v0.3.0` 新增）設定 `Config.DefinedPermissions`（例如 `policyRegistry.Codes()`）後，掃描 `policy.Require` 與 `.Authorize` 中的未宣告權限碼 | `//archguard:allow-dynamic-permission reason=...` |
+
+:::tip[New in v0.3.0]
+`v0.3.0` 修復了 `v0.2.0` 中 `archguard` 可被 import 別名、函式值（如 `open := sql.Open`）、SQL 註解或 `SELECT deleted_at` 投射欄位繞過的審計缺陷，強制所有逃生註解須帶非空 `reason=...`，並新增 `PERMISSION_UNDEFINED` 靜態權限碼掃描。
+:::
 
 ## 2. 常見反模式速查
 

@@ -8,14 +8,37 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.2.0**。頁首版本選單用於切換對應版本的手冊；未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.3.0-dev** 開發線（已發布的 `v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.2.0` 升級至 `v0.3.0`：重要缺陷修正與新遷移
+
+:::tip[New in v0.3.0]
+`v0.3.0` 除新增身分認證與 API 治理模組外，亦完整修復 `v0.2.0` 程式碼審計發現的 18 項核心缺陷（`PGL-001`–`PGL-018`），涵蓋高併發容量背壓、UOW 資源回收、樂觀鎖溢位、DataFilter 安全邊界、SQLite 併發與 `archguard` 繞過防堵。
+:::
+
+| 領域 | 修正的 `v0.2.0` 缺陷與強化行為 | 升級注意 |
+|---|---|---|
+| **Outbox／Inbox／Jobs 併發容量背壓**（`events/database`、`platform/jobs/database`） | 修正 `v0.2.0` 在多工併發寫入時以 `COUNT(*)` 判斷容量可能導致超收的競態；改採獨立 $O(1)$ `queue_counters` 原子行鎖控制配額並於 `Purge`／終態時同步回收，三資料庫（PostgreSQL／MySQL／SQLite）一致生效 | 須套用新遷移 **`3200003_events_capacity.sql`** 與 **`4000002_jobs_capacity.sql`** |
+| **UOW `Begin` 異常資源回收與 Typed-Nil 防護**（`persistence/uow`） | 修正自訂 `Resource.Begin` 回傳錯誤但同時帶出已開啟 `Transaction`、或回傳 Go typed-nil interface 時可能發生的連線洩漏與 panic；現在一律於有界 `CleanupTimeout` 內自動 `Rollback`／`Release` | 無破壞性變更，自動生效 |
+| **樂觀鎖版本溢位防護**（`domain`、`persistence/database`） | 新增 `domain.ErrVersionOverflow` 與 `domain.ValidateNextVersion`，防止 `Version == math.MaxInt64` 遞增時靜默溢位為負數 | `NextVersion` 遇溢位改回 `ErrVersionOverflow` |
+| **DataFilter 嚴格型別與安全邊界保護**（`persistence/datafilter`） | 淘汰 `v0.2.0` 依賴型別名稱字串的啟發式判斷，改以顯式 `datafilter.RegisterProtected[F]()`、內嵌型別遞迴檢查與能力介面契約鎖定 `scope`／`tenancy`／`database.Owner`；拒絕多層指標（`**T`）與非具名型別，且不再誤擋名稱含 `tenant` 的合法業務型別 | 若有自訂安全邊界型別，請於初始化註冊 `datafilter.RegisterProtected[T]()` |
+| **SQLite 連線池預設強化**（`persistence/sqlite`） | 檔案型 SQLite 自動附加 `_pragma=busy_timeout(5000)` 與 `_pragma=journal_mode(WAL)`（保留強制 `foreign_keys(1)`），消除並發讀寫立即回傳 `SQLITE_BUSY` 的問題 | 呼叫端可透過 DSN 參數覆寫 `busy_timeout`／`journal_mode`，但不可關閉 `foreign_keys` |
+| **`tools/archguard` 語意強化與權限碼檢查** | 強化 import 別名與函式值追蹤、過濾 SQL 註解並要求 `deleted_at` 必在 `WHERE`/`ON` 條件子句內（防堵 `SELECT deleted_at` 與註解偽裝繞過）、強制逃生註解須帶非空 `reason=...`，並新增 `DefinedPermissions` 未定義權限碼檢查（`PERMISSION_UNDEFINED`） | 既有逃生註解若缺少 `reason=...` 需補上明確理由 |
+| **`kernel/vfs` Typed-Nil 防護與資料競爭修復** | `MountLayer` 攔截 typed-nil `fs.FS` 防止執行期 panic；同步修復 `kernel/module` 與 `security/keyring` 併發測試資料競爭，並補齊 8 項核心效能基準測試（`Benchmark`） | 無破壞性變更 |
+
+### `v0.3.0` 新增框架資料庫遷移編號一覽
+
+- **核心容量修復（既有專案升級必裝）**：`3200003_events_capacity.sql`（`events/database`）、`4000002_jobs_capacity.sql`（`platform/jobs/database`）
+- **新選用模組（依啟用項目安裝）**：`4200001_keyring.sql`、`4300001_permissions.sql`、`4300002_settings.sql`、`4400001_identity.sql`、`4400002_identity_oidc.sql`、`4500001_apikey.sql`、`4600001_deviceauth.sql`（應用自身遷移仍自 `5000000` 起算）
 
 ---
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.2.0` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.3.0`（或目前穩定版 `@v0.2.0`）在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 

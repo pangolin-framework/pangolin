@@ -47,10 +47,10 @@ module.exports = {manual: [
       'reference/cli-openapi-upgrade',
     ]},
     'reference/configuration',
-    'reference/archguard-and-anti-patterns',
+    {type: 'doc', id: 'reference/archguard-and-anti-patterns', className: 'pg-sidebar-updated'},
     'reference/bookstore-api',
     'reference/compatibility',
-    'reference/upgrading',
+    {type: 'doc', id: 'reference/upgrading', className: 'pg-sidebar-updated'},
     'reference/troubleshooting',
   ]},
 ]};
