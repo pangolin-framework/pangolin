@@ -14,11 +14,17 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-var ErrInvalid = errors.New("SETTING_INVALID")
+var (
+	ErrInvalid           = errors.New("SETTING_INVALID")
+	ErrLocked            = errors.New("SETTING_LOCKED")
+	ErrDeleteProtected   = errors.New("SETTING_DELETE_PROTECTED")
+	ErrEncryptorRequired = errors.New("SETTING_ENCRYPTOR_REQUIRED")
+)
 
 // LayerName explicitly distinguishes the standard settings layers. The
 // resolution precedence from highest to lowest is User > Organization >
@@ -47,10 +53,18 @@ type Layer struct {
 	User scope.PrincipalRef
 }
 type Definition struct {
-	Key      string
-	Default  json.RawMessage
-	Inherit  bool
-	Validate func(json.RawMessage) error
+	Key               string
+	Default           json.RawMessage
+	Inherit           bool
+	Validate          func(json.RawMessage) error
+	Group             string
+	DisplayName       string
+	Description       string
+	Encrypted         bool
+	ListItemValidator func(json.RawMessage) error
+	ListItemKey       func(json.RawMessage) (string, error)
+	BeforeItemRemove  func(ctx context.Context, layer Layer, itemKey string, item json.RawMessage) error
+	BeforeDelete      func(ctx context.Context, layer Layer, current json.RawMessage) error
 }
 type Snapshot struct {
 	Version  uint64
@@ -70,6 +84,7 @@ type Cache interface {
 	Set(context.Context, cache.Resource, []byte, time.Duration) error
 	Delete(context.Context, cache.Resource) error
 }
+
 // Result carries the winning value and every standard candidate in precedence
 // order, highest priority first, ending with the declared default.
 type Result struct {
@@ -78,20 +93,33 @@ type Result struct {
 	Candidates []json.RawMessage
 }
 type Service struct {
-	provider    Provider
-	cache       Cache
-	ancestry    Ancestry
-	ttl         time.Duration
-	definitions map[string]Definition
+	provider          Provider
+	cache             Cache
+	ancestry          Ancestry
+	ttl               time.Duration
+	definitions       map[string]Definition
+	encryptor         keyring.EnvelopeEncryptor
+	encryptionPurpose string
+	lockedKeys        map[string]bool
+	reloadMu          sync.RWMutex
+	reloadListeners   []func(context.Context, Change)
 }
 
 func New(provider Provider, c Cache, ancestry Ancestry, ttl time.Duration, definitions ...Definition) (*Service, error) {
 	if provider == nil || c == nil || ttl <= 0 {
 		return nil, ErrInvalid
 	}
-	s := &Service{provider: provider, cache: c, ancestry: ancestry, ttl: ttl, definitions: map[string]Definition{}}
+	s := &Service{
+		provider:          provider,
+		cache:             c,
+		ancestry:          ancestry,
+		ttl:               ttl,
+		definitions:       map[string]Definition{},
+		encryptionPurpose: keyring.PurposeSettingsEncryption,
+		lockedKeys:        map[string]bool{},
+	}
 	for _, d := range definitions {
-		if d.Key == "" || !json.Valid(d.Default) || d.Validate != nil && d.Validate(d.Default) != nil {
+		if d.Key == "" || validateDefinitionValue(d, d.Default) != nil {
 			return nil, ErrInvalid
 		}
 		if _, ok := s.definitions[d.Key]; ok {
@@ -205,6 +233,12 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	layers := o.addrs
 	r := cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}
 	raw, hit, cacheErr := s.cache.Get(ctx, r)
+	if dp, ok := s.provider.(DetailedProvider); ok {
+		return s.resolveDetailed(ctx, dp, d, o, r, raw, hit && cacheErr == nil)
+	}
+	if d.Encrypted {
+		return Result{}, ErrEncryptorRequired
+	}
 	// Provider snapshots are authoritative even if deletion/notification fails.
 	// Never serve an unverified old cache value during an authority outage.
 	snapshot, err := s.provider.Read(ctx, layers, key)
@@ -223,7 +257,7 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	}
 	result := Result{Version: snapshot.Version}
 	for _, value := range snapshot.Values {
-		if !json.Valid(value) || d.Validate != nil && d.Validate(value) != nil {
+		if validateDefinitionValue(d, value) != nil {
 			return Result{}, ErrInvalid
 		}
 		result.Candidates = append(result.Candidates, append(json.RawMessage(nil), value...))
@@ -312,23 +346,9 @@ func (p *MemoryProvider) Put(ctx context.Context, l Layer, key string, value jso
 // Update changes only the current exact scope. Broader/user-layer management
 // uses a separately authorized application Port, never a caller-supplied owner.
 func (s *Service) Update(ctx context.Context, a policy.Authorizer, key string, value json.RawMessage) (uint64, error) {
-	if err := policy.Require(ctx, a, "settings.write", nil); err != nil {
+	if err := policy.Require(ctx, a, PermissionWrite, nil); err != nil {
 		return 0, err
 	}
-	d, ok := s.definitions[key]
-	if !ok || !json.Valid(value) || d.Validate != nil && d.Validate(value) != nil {
-		return 0, ErrInvalid
-	}
-	w, ok := s.provider.(interface {
-		Put(context.Context, Layer, string, json.RawMessage) (uint64, error)
-	})
-	if !ok {
-		return 0, ErrInvalid
-	}
 	b, _ := scope.Current(ctx)
-	version, err := w.Put(ctx, Layer{Ref: b.Ref}, key, value)
-	if version > 0 {
-		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}))
-	}
-	return version, err
+	return s.putLayerInternal(ctx, Layer{Ref: b.Ref}, key, value)
 }

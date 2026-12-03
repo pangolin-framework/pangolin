@@ -27,10 +27,15 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
@@ -83,6 +88,8 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"idempotency":  idempotency.MigrationsFor(dialect.Engine),
 		"jobs":         jobsdb.MigrationsFor(dialect.Engine),
 		"keyring":      keyringdb.MigrationsFor(dialect.Engine),
+		"permissions":  policydb.MigrationsFor(dialect.Engine),
+		"settings":     settingsdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -93,8 +100,10 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "idempotency", DependsOn: []string{"events"}, Directory: "idempotency"},
 		{Module: "jobs", DependsOn: []string{"idempotency"}, Directory: "jobs"},
 		{Module: "keyring", DependsOn: []string{"jobs"}, Directory: "keyring"},
+		{Module: "permissions", DependsOn: []string{"keyring"}, Directory: "permissions"},
+		{Module: "settings", DependsOn: []string{"permissions"}, Directory: "settings"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4200001, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4300002, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -635,6 +644,115 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if _, err := enc.Decrypt(ctx, keyring.PurposeSettingsEncryption, ct, aad); !errors.Is(err, keyring.ErrDecryptFailed) {
 		t.Fatalf("[%s] keyring Decrypt after revoke expected ErrDecryptFailed, got %v", h.Name, err)
+	}
+
+	// 9. Neutral security/policy/database (Roles, Assignments, Multi-provider Grants, Deny precedence)
+	polStore, err := policydb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] policydb.NewStore: %v", h.Name, err)
+	}
+	polReg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(settings.RegisterPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.Add(policy.PermissionDefinition{Code: "books.read", Group: "books"})
+			b.Add(policy.PermissionDefinition{Code: "books.write", Group: "books", Parent: "books.read"})
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("[%s] policy.NewRegistry: %v", h.Name, err)
+	}
+	tenantRef := scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID}
+	for _, perm := range []string{policy.PermissionPermissionsRead, policy.PermissionPermissionsManage, settings.PermissionRead, settings.PermissionWrite, settings.PermissionWriteGlobal} {
+		if err := polStore.SetGrant(ctx, policy.Grant{
+			Scope:       tenantRef,
+			Provider:    policy.ProviderUser,
+			ProviderKey: policy.PrincipalKey(alice),
+			Permission:  perm,
+			Decision:    policy.Allow,
+		}); err != nil {
+			t.Fatalf("[%s] bootstrap policy grant %s: %v", h.Name, perm, err)
+		}
+	}
+	polMgr, err := policy.NewManager(polStore, polReg, nil)
+	if err != nil {
+		t.Fatalf("[%s] policy.NewManager: %v", h.Name, err)
+	}
+	aliceCtx = bindTenant(alice)
+	bobCtx = bindTenant(bob)
+	createdRole, err := polMgr.CreateRole(aliceCtx, "r-port-editor", "Port Editor", "portable role")
+	if err != nil || createdRole.Version != 1 {
+		t.Fatalf("[%s] CreateRole = (%+v, %v)", h.Name, createdRole, err)
+	}
+	updatedRole, err := polMgr.UpdateRole(aliceCtx, "r-port-editor", "Port Lead Editor", "updated", 1)
+	if err != nil || updatedRole.Version != 2 {
+		t.Fatalf("[%s] UpdateRole = (%+v, %v)", h.Name, updatedRole, err)
+	}
+	if err := polMgr.SetGrant(aliceCtx, policy.ProviderRole, "r-port-editor", "books.write", policy.Allow); err != nil {
+		t.Fatalf("[%s] SetGrant role: %v", h.Name, err)
+	}
+	if err := polMgr.AssignRole(aliceCtx, bob, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] AssignRole bob: %v", h.Name, err)
+	}
+	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); err != nil {
+		t.Fatalf("[%s] Authorize(bob, books.write): %v", h.Name, err)
+	}
+	if err := polMgr.SetGrant(aliceCtx, policy.ProviderUser, policy.PrincipalKey(bob), "books.read", policy.Deny); err != nil {
+		t.Fatalf("[%s] SetGrant bob deny ancestor: %v", h.Name, err)
+	}
+	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] Authorize(bob, books.write) after ancestor deny = %v, want ErrDenied", h.Name, err)
+	}
+	if err := polMgr.UnassignRole(aliceCtx, bob, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] UnassignRole bob: %v", h.Name, err)
+	}
+	if err := polMgr.DeleteRole(aliceCtx, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] DeleteRole: %v", h.Name, err)
+	}
+
+	// 10. Neutral platform/settings/database (DB Store, AES-256-GCM Encrypted Settings, Chain, Delete)
+	setStore, err := settingsdb.NewStore(h.AuthorityDB, dialect, nil)
+	if err != nil {
+		t.Fatalf("[%s] settingsdb.NewStore: %v", h.Name, err)
+	}
+	setCache, err := cache.NewMemory("port", "v1", 32)
+	if err != nil {
+		t.Fatalf("[%s] cache.NewMemory: %v", h.Name, err)
+	}
+	setSvc, err := settings.NewWithOptions(setStore, setCache, nil, time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{Key: "app.theme", Default: json.RawMessage(`"light"`), Inherit: true},
+			settings.Definition{Key: "mail.secret", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true},
+		),
+	)
+	if err != nil {
+		t.Fatalf("[%s] settings.NewWithOptions: %v", h.Name, err)
+	}
+	if _, err := setSvc.UpdateLayer(aliceCtx, polMgr.Authorizer(), settings.LayerGlobal, "app.theme", json.RawMessage(`"solar"`)); err != nil {
+		t.Fatalf("[%s] settings UpdateLayer global: %v", h.Name, err)
+	}
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), "app.theme", json.RawMessage(`"dark"`)); err != nil {
+		t.Fatalf("[%s] settings Update tenant: %v", h.Name, err)
+	}
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), "mail.secret", json.RawMessage(`"db-enc-secret"`)); err != nil {
+		t.Fatalf("[%s] settings Update encrypted: %v", h.Name, err)
+	}
+	resolvedSec, err := setSvc.Resolve(aliceCtx, "mail.secret")
+	if err != nil || string(resolvedSec.Value) != `"db-enc-secret"` {
+		t.Fatalf("[%s] settings Resolve encrypted = (%+v, %v)", h.Name, resolvedSec, err)
+	}
+	insSec, err := setSvc.Inspect(aliceCtx, "mail.secret")
+	if err != nil || string(insSec.Effective) != `"[REDACTED]"` || insSec.EffectiveLayer != settings.LayerTenant {
+		t.Fatalf("[%s] settings Inspect encrypted = (%+v, %v)", h.Name, insSec, err)
+	}
+	if _, err := setSvc.Delete(aliceCtx, polMgr.Authorizer(), "app.theme"); err != nil {
+		t.Fatalf("[%s] settings Delete tenant: %v", h.Name, err)
+	}
+	resolvedTheme, err := setSvc.Resolve(aliceCtx, "app.theme")
+	if err != nil || string(resolvedTheme.Value) != `"solar"` {
+		t.Fatalf("[%s] settings Resolve after delete = (%+v, %v)", h.Name, resolvedTheme, err)
 	}
 }
 

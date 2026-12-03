@@ -1,0 +1,284 @@
+// Package database implements a driver-neutral persistent settings.Provider
+// across PostgreSQL, MySQL, and SQLite with atomic cross-node version tracking
+// and optional change-notification publishing.
+package database
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"time"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+//go:embed migrations_postgres/*.sql
+var migrationsPostgres embed.FS
+
+//go:embed migrations_mysql/*.sql
+var migrationsMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationsSQLite embed.FS
+
+// MigrationsFor returns the settings SQL migrations rooted at the SQL files
+// for engine (PostgreSQL, MySQL, or SQLite).
+func MigrationsFor(engine dbport.Engine) fs.FS {
+	switch engine {
+	case dbport.EngineMySQL:
+		sub, _ := fs.Sub(migrationsMySQL, "migrations_mysql")
+		return sub
+	case dbport.EngineSQLite:
+		sub, _ := fs.Sub(migrationsSQLite, "migrations_sqlite")
+		return sub
+	default:
+		sub, _ := fs.Sub(migrationsPostgres, "migrations_postgres")
+		return sub
+	}
+}
+
+// Store persists scoped and global setting values in PostgreSQL, MySQL, or
+// SQLite with an atomic monotonic global version for cross-node cache validity.
+// Composition owns closing DB.
+type Store struct {
+	DB        *sql.DB
+	Dialect   dbport.Dialect
+	Publisher settings.Publisher
+	Clock     func() time.Time
+}
+
+// NewStore validates db and constructs a persistent settings Store.
+func NewStore(db *sql.DB, dialect dbport.Dialect, publisher settings.Publisher) (*Store, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: nil *sql.DB", settings.ErrInvalid)
+	}
+	return &Store{
+		DB:        db,
+		Dialect:   dialect.Effective(),
+		Publisher: publisher,
+	}, nil
+}
+
+func (s *Store) now() time.Time {
+	if s.Clock != nil {
+		return s.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Store) metaTable() string {
+	return s.Dialect.Effective().Table("pangolin_settings", "meta")
+}
+
+func (s *Store) entriesTable() string {
+	return s.Dialect.Effective().Table("pangolin_settings", "entries")
+}
+
+func validateLayer(l settings.Layer) error {
+	if l.Ref != (scope.ScopeRef{}) && scope.Validate(l.Ref) != nil {
+		return settings.ErrInvalid
+	}
+	if l.User != (scope.PrincipalRef{}) && (l.User.ID == "" || l.Ref == (scope.ScopeRef{}) || l.User.Kind != "user" && l.User.Kind != "service") {
+		return settings.ErrInvalid
+	}
+	return nil
+}
+
+// Read implements settings.Provider returning ordered candidate values for layers.
+func (s *Store) Read(ctx context.Context, layers []settings.Layer, key string) (settings.Snapshot, error) {
+	ds, err := s.ReadDetailed(ctx, layers, key)
+	if err != nil {
+		return settings.Snapshot{}, err
+	}
+	snap := settings.Snapshot{Version: ds.Version, Revision: ds.Revision}
+	for _, l := range layers {
+		if v, ok := ds.ByLayer[l]; ok {
+			snap.Values = append(snap.Values, append(json.RawMessage(nil), v...))
+		}
+	}
+	return snap, nil
+}
+
+// ReadDetailed implements settings.DetailedProvider across all three SQL engines.
+func (s *Store) ReadDetailed(ctx context.Context, layers []settings.Layer, key string) (settings.DetailedSnapshot, error) {
+	if s == nil || s.DB == nil || ctx == nil || key == "" {
+		return settings.DetailedSnapshot{}, settings.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return settings.DetailedSnapshot{}, err
+	}
+	d := s.Dialect.Effective()
+
+	var version uint64
+	if err := s.DB.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+		return settings.DetailedSnapshot{}, err
+	}
+	ds := settings.DetailedSnapshot{
+		Version: version,
+		ByLayer: make(map[settings.Layer]json.RawMessage, len(layers)),
+	}
+	if len(layers) == 0 {
+		return ds, nil
+	}
+
+	wanted := make(map[settings.Layer]bool, len(layers))
+	for _, l := range layers {
+		wanted[l] = true
+	}
+	query := fmt.Sprintf(
+		"SELECT tenant_id, scope_kind, scope_id, user_kind, user_id, value_json FROM %s WHERE setting_key = %s",
+		s.entriesTable(), d.Placeholder(1),
+	)
+	rows, err := s.DB.QueryContext(ctx, query, key)
+	if err != nil {
+		return settings.DetailedSnapshot{}, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var tid, sk, sid, uk, uid, raw string
+		if err := rows.Scan(&tid, &sk, &sid, &uk, &uid, &raw); err != nil {
+			return settings.DetailedSnapshot{}, err
+		}
+		l := settings.Layer{
+			Ref:  scope.ScopeRef{TenantID: tid, Kind: sk, ID: sid},
+			User: scope.PrincipalRef{Kind: uk, ID: uid},
+		}
+		if wanted[l] {
+			ds.ByLayer[l] = json.RawMessage(raw)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return settings.DetailedSnapshot{}, err
+	}
+	return ds, nil
+}
+
+// Put atomically stores (layer, key, value) and increments the global settings
+// version, then publishes a Change notification if Publisher is configured.
+func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value json.RawMessage) (uint64, error) {
+	if s == nil || s.DB == nil || ctx == nil || key == "" || !json.Valid(value) || validateLayer(l) != nil {
+		return 0, settings.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	d := s.Dialect.Effective()
+	//archguard:allow-raw-sql reason=infrastructure settings store atomic write and version bump outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+		return 0, err
+	}
+	var version uint64
+	if err := tx.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+		return 0, err
+	}
+
+	ts := dbport.TimestampParam(d, s.now())
+	updSQL := fmt.Sprintf(
+		"UPDATE %s SET value_json = %s, version = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s AND setting_key = %s",
+		s.entriesTable(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+	)
+	res, err := tx.ExecContext(ctx, updSQL,
+		string(value), version, ts,
+		l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
+	)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		insSQL := fmt.Sprintf(
+			"INSERT INTO %s(tenant_id, scope_kind, scope_id, user_kind, user_id, setting_key, value_json, version, updated_at) VALUES(%s)",
+			s.entriesTable(), d.Placeholders(1, 9),
+		)
+		if _, err := tx.ExecContext(ctx, insSQL,
+			l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
+			string(value), version, ts,
+		); err != nil {
+			if !dbport.IsUniqueViolation(err) {
+				return 0, err
+			}
+			if _, updErr := tx.ExecContext(ctx, updSQL,
+				string(value), version, ts,
+				l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
+			); updErr != nil {
+				return 0, updErr
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if s.Publisher != nil {
+		if err := s.Publisher.Publish(ctx, settings.Change{Layer: l, Key: key, Version: version}); err != nil {
+			return version, fmt.Errorf("setting stored at version %d; invalidation failed: %w", version, err)
+		}
+	}
+	return version, nil
+}
+
+// Delete removes the stored setting entry for (l, key) and bumps the monotonic
+// settings version so other nodes immediately observe the fallback layer.
+func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint64, error) {
+	if s == nil || s.DB == nil || ctx == nil || key == "" || validateLayer(l) != nil {
+		return 0, settings.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	d := s.Dialect.Effective()
+	//archguard:allow-raw-sql reason=infrastructure settings store atomic delete and version bump outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	delSQL := fmt.Sprintf(
+		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s AND setting_key = %s",
+		s.entriesTable(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	if _, err := tx.ExecContext(ctx, delSQL, l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+		return 0, err
+	}
+	var version uint64
+	if err := tx.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if s.Publisher != nil {
+		if err := s.Publisher.Publish(ctx, settings.Change{Layer: l, Key: key, Version: version}); err != nil {
+			return version, fmt.Errorf("setting deleted at version %d; invalidation failed: %w", version, err)
+		}
+	}
+	return version, nil
+}
+
+var (
+	_ settings.DetailedProvider = (*Store)(nil)
+	_ settings.DeleteProvider   = (*Store)(nil)
+)
