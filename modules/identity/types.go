@@ -1,0 +1,157 @@
+// Package identity implements panGOlin's optional account, login, stateful
+// browser session, opaque refresh token rotation with replay family revocation,
+// signup approval queue, RFC 6238 TOTP, impersonation, and security event log.
+package identity
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+var (
+	ErrInvalid            = errors.New("IDENTITY_INVALID")
+	ErrNotFound           = errors.New("IDENTITY_NOT_FOUND")
+	ErrConflict           = errors.New("IDENTITY_CONFLICT")
+	ErrInvalidCredentials = errors.New("IDENTITY_INVALID_CREDENTIALS")
+	ErrAccountPending     = errors.New("IDENTITY_ACCOUNT_PENDING")
+	ErrAccountSuspended   = errors.New("IDENTITY_ACCOUNT_SUSPENDED")
+	ErrTOTPRequired       = errors.New("IDENTITY_TOTP_REQUIRED")
+	ErrInvalidTOTP        = errors.New("IDENTITY_INVALID_TOTP")
+	ErrRefreshReplay      = errors.New("IDENTITY_REFRESH_REPLAY_DETECTED")
+	ErrSessionRevoked     = errors.New("IDENTITY_SESSION_REVOKED")
+)
+
+// Permission codes declared by modules/identity.
+const (
+	PermissionAccountsRead   = "identity.accounts.read"
+	PermissionAccountsManage = "identity.accounts.manage"
+	PermissionImpersonate    = "identity.impersonate"
+)
+
+// RegisterPermissions declares all modules/identity permissions in a policy.DefinitionBuilder.
+func RegisterPermissions(b *policy.DefinitionBuilder) error {
+	if b == nil {
+		return ErrInvalid
+	}
+	b.AddGroup(policy.PermissionGroup{
+		Name:        "identity",
+		DisplayName: "Identity & Accounts",
+		Description: "Manage accounts, pending signup approvals, and administrator impersonation.",
+	})
+	b.Add(policy.PermissionDefinition{Code: PermissionAccountsRead, Group: "identity", DisplayName: "Read Accounts"})
+	b.Add(policy.PermissionDefinition{Code: PermissionAccountsManage, Group: "identity", Parent: PermissionAccountsRead, DisplayName: "Manage Accounts"})
+	b.Add(policy.PermissionDefinition{Code: PermissionImpersonate, Group: "identity", Parent: PermissionAccountsManage, DisplayName: "Impersonate Accounts"})
+	return nil
+}
+
+// AccountState models the lifecycle state of a user account.
+type AccountState string
+
+const (
+	StateActive    AccountState = "active"
+	StatePending   AccountState = "pending"
+	StateSuspended AccountState = "suspended"
+	StateRejected  AccountState = "rejected"
+)
+
+// UniquenessMode controls whether username/email uniqueness is enforced per
+// tenant or globally across the deployment.
+type UniquenessMode string
+
+const (
+	UniquenessPerTenant UniquenessMode = "per_tenant"
+	UniquenessGlobal    UniquenessMode = "global"
+)
+
+// Account represents one user account. Secrets (PasswordHash, TOTPSecretEnc)
+// are never emitted in JSON responses.
+type Account struct {
+	ID            string       `json:"id"`
+	TenantID      string       `json:"tenant_id"`
+	Email         string       `json:"email"`
+	Username      string       `json:"username"`
+	DisplayName   string       `json:"display_name,omitempty"`
+	PasswordHash  string       `json:"-"`
+	State         AccountState `json:"state"`
+	Revision      int64        `json:"revision"`
+	TOTPEnabled   bool         `json:"totp_enabled"`
+	TOTPSecretEnc string       `json:"-"`
+	LastTOTPStep  int64        `json:"-"`
+	CreatedAt     time.Time    `json:"created_at"`
+	UpdatedAt     time.Time    `json:"updated_at"`
+}
+
+// Session represents a stateful browser/API login session.
+type Session struct {
+	ID         string    `json:"id"`
+	AccountID  string    `json:"account_id"`
+	TenantID   string    `json:"tenant_id"`
+	TokenHash  string    `json:"-"`
+	ClientIP   string    `json:"client_ip,omitempty"`
+	UserAgent  string    `json:"user_agent,omitempty"`
+	Revoked    bool      `json:"revoked"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+// RefreshToken tracks one opaque refresh token inside a rotation family.
+type RefreshToken struct {
+	ID        string     `json:"id"`
+	FamilyID  string     `json:"family_id"`
+	AccountID string     `json:"account_id"`
+	TenantID  string     `json:"tenant_id"`
+	SessionID string     `json:"session_id"`
+	TokenHash string     `json:"-"`
+	UsedAt    *time.Time `json:"used_at,omitempty"`
+	Revoked   bool       `json:"revoked"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// SecurityEvent records a non-secret authentication or account lifecycle event.
+type SecurityEvent struct {
+	ID        string    `json:"id"`
+	TenantID  string    `json:"tenant_id"`
+	AccountID string    `json:"account_id,omitempty"`
+	Kind      string    `json:"kind"`
+	ClientIP  string    `json:"client_ip,omitempty"`
+	Details   string    `json:"details,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Store is the driver-neutral persistence Port for modules/identity.
+type Store interface {
+	CreateAccount(ctx context.Context, acc Account, uniqueScope string) error
+	GetAccount(ctx context.Context, tenantID, accountID string) (Account, error)
+	FindAccountByIdentifier(ctx context.Context, tenantID, identifier string) (Account, error)
+	ListAccounts(ctx context.Context, tenantID string, state AccountState) ([]Account, error)
+	UpdateAccountState(ctx context.Context, tenantID, accountID string, state AccountState, expectedRev int64, now time.Time) (Account, error)
+	UpdateAccountPassword(ctx context.Context, tenantID, accountID, passwordHash string, expectedRev int64, now time.Time) (Account, error)
+
+	SetPendingTOTPSecret(ctx context.Context, tenantID, accountID, secretEnc string, now time.Time) error
+	EnableTOTP(ctx context.Context, tenantID, accountID string, step int64, recoveryHashes []string, now time.Time) error
+	DisableTOTP(ctx context.Context, tenantID, accountID string, now time.Time) error
+	UpdateLastTOTPStep(ctx context.Context, tenantID, accountID string, step int64) error
+	ConsumeRecoveryCode(ctx context.Context, tenantID, accountID, codeHash string, now time.Time) (bool, error)
+
+	CreateSession(ctx context.Context, sess Session) error
+	GetSession(ctx context.Context, tenantID, sessionID string) (Session, error)
+	GetSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)
+	ListSessions(ctx context.Context, tenantID, accountID string) ([]Session, error)
+	RevokeSession(ctx context.Context, tenantID, sessionID string) error
+	RevokeOtherSessions(ctx context.Context, tenantID, accountID, keepSessionID string) error
+	RevokeAllAccountSessions(ctx context.Context, tenantID, accountID string) error
+
+	CreateRefreshToken(ctx context.Context, rt RefreshToken) error
+	GetRefreshTokenByHash(ctx context.Context, tokenHash string) (RefreshToken, error)
+	MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string, usedAt time.Time, next RefreshToken) (bool, error)
+	RevokeRefreshFamily(ctx context.Context, familyID string) error
+	RevokeAccountRefreshTokens(ctx context.Context, tenantID, accountID, keepSessionID string) error
+
+	RecordSecurityEvent(ctx context.Context, evt SecurityEvent) error
+	ListSecurityEvents(ctx context.Context, tenantID, accountID string, limit int) ([]SecurityEvent, error)
+}

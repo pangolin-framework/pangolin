@@ -1,0 +1,393 @@
+package identity
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type accountKey struct {
+	tenantID  string
+	accountID string
+}
+
+type uniqueKey struct {
+	scope string
+	value string
+}
+
+type recoveryRecord struct {
+	hash string
+	used bool
+}
+
+// MemoryStore is a concurrency-safe in-memory implementation of Store for
+// tests and lightweight single-process deployments.
+type MemoryStore struct {
+	mu            sync.RWMutex
+	accounts      map[accountKey]Account
+	emailIndex    map[uniqueKey]accountKey
+	usernameIndex map[uniqueKey]accountKey
+	recovery      map[accountKey][]recoveryRecord
+	sessions      map[string]Session
+	sessionByHash map[string]string
+	refresh       map[string]RefreshToken
+	refreshByHash map[string]string
+	events        []SecurityEvent
+}
+
+// NewMemoryStore creates an empty in-memory identity Store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		accounts:      map[accountKey]Account{},
+		emailIndex:    map[uniqueKey]accountKey{},
+		usernameIndex: map[uniqueKey]accountKey{},
+		recovery:      map[accountKey][]recoveryRecord{},
+		sessions:      map[string]Session{},
+		sessionByHash: map[string]string{},
+		refresh:       map[string]RefreshToken{},
+		refreshByHash: map[string]string{},
+	}
+}
+
+func (m *MemoryStore) CreateAccount(_ context.Context, acc Account, uniqueScope string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: acc.TenantID, accountID: acc.ID}
+	ek := uniqueKey{scope: uniqueScope, value: strings.ToLower(acc.Email)}
+	uk := uniqueKey{scope: uniqueScope, value: strings.ToLower(acc.Username)}
+	if _, exists := m.accounts[ak]; exists {
+		return ErrConflict
+	}
+	if _, exists := m.emailIndex[ek]; exists {
+		return ErrConflict
+	}
+	if _, exists := m.usernameIndex[uk]; exists {
+		return ErrConflict
+	}
+	m.accounts[ak] = acc
+	m.emailIndex[ek] = ak
+	m.usernameIndex[uk] = ak
+	return nil
+}
+
+func (m *MemoryStore) GetAccount(_ context.Context, tenantID, accountID string) (Account, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	acc, ok := m.accounts[accountKey{tenantID: tenantID, accountID: accountID}]
+	if !ok {
+		return Account{}, ErrNotFound
+	}
+	return acc, nil
+}
+
+func (m *MemoryStore) FindAccountByIdentifier(_ context.Context, tenantID, identifier string) (Account, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	norm := strings.ToLower(strings.TrimSpace(identifier))
+	for _, acc := range m.accounts {
+		if tenantID != "" && acc.TenantID != tenantID {
+			continue
+		}
+		if strings.ToLower(acc.Email) == norm || strings.ToLower(acc.Username) == norm {
+			return acc, nil
+		}
+	}
+	return Account{}, ErrNotFound
+}
+
+func (m *MemoryStore) ListAccounts(_ context.Context, tenantID string, state AccountState) ([]Account, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []Account
+	for _, acc := range m.accounts {
+		if acc.TenantID != tenantID {
+			continue
+		}
+		if state != "" && acc.State != state {
+			continue
+		}
+		out = append(out, acc)
+	}
+	slices.SortFunc(out, func(a, b Account) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateAccountState(_ context.Context, tenantID, accountID string, state AccountState, expectedRev int64, now time.Time) (Account, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return Account{}, ErrNotFound
+	}
+	if acc.Revision != expectedRev {
+		return Account{}, ErrConflict
+	}
+	acc.State = state
+	acc.Revision++
+	acc.UpdatedAt = now
+	m.accounts[ak] = acc
+	return acc, nil
+}
+
+func (m *MemoryStore) UpdateAccountPassword(_ context.Context, tenantID, accountID, passwordHash string, expectedRev int64, now time.Time) (Account, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return Account{}, ErrNotFound
+	}
+	if acc.Revision != expectedRev {
+		return Account{}, ErrConflict
+	}
+	acc.PasswordHash = passwordHash
+	acc.Revision++
+	acc.UpdatedAt = now
+	m.accounts[ak] = acc
+	return acc, nil
+}
+
+func (m *MemoryStore) SetPendingTOTPSecret(_ context.Context, tenantID, accountID, secretEnc string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return ErrNotFound
+	}
+	acc.TOTPSecretEnc = secretEnc
+	acc.UpdatedAt = now
+	m.accounts[ak] = acc
+	return nil
+}
+
+func (m *MemoryStore) EnableTOTP(_ context.Context, tenantID, accountID string, step int64, recoveryHashes []string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return ErrNotFound
+	}
+	acc.TOTPEnabled = true
+	acc.LastTOTPStep = step
+	acc.UpdatedAt = now
+	m.accounts[ak] = acc
+	recs := make([]recoveryRecord, 0, len(recoveryHashes))
+	for _, h := range recoveryHashes {
+		recs = append(recs, recoveryRecord{hash: h})
+	}
+	m.recovery[ak] = recs
+	return nil
+}
+
+func (m *MemoryStore) DisableTOTP(_ context.Context, tenantID, accountID string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return ErrNotFound
+	}
+	acc.TOTPEnabled = false
+	acc.TOTPSecretEnc = ""
+	acc.LastTOTPStep = 0
+	acc.UpdatedAt = now
+	m.accounts[ak] = acc
+	delete(m.recovery, ak)
+	return nil
+}
+
+func (m *MemoryStore) UpdateLastTOTPStep(_ context.Context, tenantID, accountID string, step int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return ErrNotFound
+	}
+	if step > acc.LastTOTPStep {
+		acc.LastTOTPStep = step
+		m.accounts[ak] = acc
+	}
+	return nil
+}
+
+func (m *MemoryStore) ConsumeRecoveryCode(_ context.Context, tenantID, accountID, codeHash string, _ time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	recs := m.recovery[ak]
+	for i := range recs {
+		if !recs[i].used && recs[i].hash == codeHash {
+			recs[i].used = true
+			m.recovery[ak] = recs
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (m *MemoryStore) CreateSession(_ context.Context, sess Session) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sessions[sess.ID] = sess
+	m.sessionByHash[sess.TokenHash] = sess.ID
+	return nil
+}
+
+func (m *MemoryStore) GetSession(_ context.Context, tenantID, sessionID string) (Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.TenantID != tenantID {
+		return Session{}, ErrNotFound
+	}
+	return s, nil
+}
+
+func (m *MemoryStore) GetSessionByTokenHash(_ context.Context, tokenHash string) (Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	id, ok := m.sessionByHash[tokenHash]
+	if !ok {
+		return Session{}, ErrNotFound
+	}
+	return m.sessions[id], nil
+}
+
+func (m *MemoryStore) ListSessions(_ context.Context, tenantID, accountID string) ([]Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []Session
+	for _, s := range m.sessions {
+		if s.TenantID == tenantID && s.AccountID == accountID {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b Session) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) RevokeSession(_ context.Context, tenantID, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.TenantID != tenantID {
+		return ErrNotFound
+	}
+	s.Revoked = true
+	m.sessions[sessionID] = s
+	return nil
+}
+
+func (m *MemoryStore) RevokeOtherSessions(_ context.Context, tenantID, accountID, keepSessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, s := range m.sessions {
+		if s.TenantID == tenantID && s.AccountID == accountID && id != keepSessionID {
+			s.Revoked = true
+			m.sessions[id] = s
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokeAllAccountSessions(_ context.Context, tenantID, accountID string) error {
+	return m.RevokeOtherSessions(context.Background(), tenantID, accountID, "")
+}
+
+func (m *MemoryStore) CreateRefreshToken(_ context.Context, rt RefreshToken) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refresh[rt.ID] = rt
+	m.refreshByHash[rt.TokenHash] = rt.ID
+	return nil
+}
+
+func (m *MemoryStore) GetRefreshTokenByHash(_ context.Context, tokenHash string) (RefreshToken, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	id, ok := m.refreshByHash[tokenHash]
+	if !ok {
+		return RefreshToken{}, ErrNotFound
+	}
+	return m.refresh[id], nil
+}
+
+func (m *MemoryStore) MarkRefreshTokenUsedAndInsert(_ context.Context, oldID string, usedAt time.Time, next RefreshToken) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rt, ok := m.refresh[oldID]
+	if !ok || rt.UsedAt != nil || rt.Revoked {
+		return false, nil
+	}
+	t := usedAt.UTC()
+	rt.UsedAt = &t
+	m.refresh[oldID] = rt
+	m.refresh[next.ID] = next
+	m.refreshByHash[next.TokenHash] = next.ID
+	return true, nil
+}
+
+func (m *MemoryStore) RevokeRefreshFamily(_ context.Context, familyID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, rt := range m.refresh {
+		if rt.FamilyID == familyID {
+			rt.Revoked = true
+			m.refresh[id] = rt
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokeAccountRefreshTokens(_ context.Context, tenantID, accountID, keepSessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, rt := range m.refresh {
+		if rt.TenantID == tenantID && rt.AccountID == accountID && (keepSessionID == "" || rt.SessionID != keepSessionID) {
+			rt.Revoked = true
+			m.refresh[id] = rt
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) RecordSecurityEvent(_ context.Context, evt SecurityEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, evt)
+	return nil
+}
+
+func (m *MemoryStore) ListSecurityEvents(_ context.Context, tenantID, accountID string, limit int) ([]SecurityEvent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []SecurityEvent
+	for i := len(m.events) - 1; i >= 0 && len(out) < limit; i-- {
+		e := m.events[i]
+		if e.TenantID != tenantID {
+			continue
+		}
+		if accountID != "" && e.AccountID != accountID {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+var _ Store = (*MemoryStore)(nil)

@@ -1,0 +1,277 @@
+// Package database implements a driver-neutral persistent modules/apikey.Store
+// across PostgreSQL, MySQL, and SQLite.
+package database
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+//go:embed migrations_postgres/*.sql
+var migrationsPostgres embed.FS
+
+//go:embed migrations_mysql/*.sql
+var migrationsMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationsSQLite embed.FS
+
+// MigrationsFor returns the API Key SQL migrations (`4500001_apikey.sql`) for engine.
+func MigrationsFor(engine dbport.Engine) fs.FS {
+	switch engine {
+	case dbport.EngineMySQL:
+		sub, _ := fs.Sub(migrationsMySQL, "migrations_mysql")
+		return sub
+	case dbport.EngineSQLite:
+		sub, _ := fs.Sub(migrationsSQLite, "migrations_sqlite")
+		return sub
+	default:
+		sub, _ := fs.Sub(migrationsPostgres, "migrations_postgres")
+		return sub
+	}
+}
+
+// Store persists API keys in PostgreSQL, MySQL, or SQLite.
+type Store struct {
+	DB      *sql.DB
+	Dialect dbport.Dialect
+}
+
+// NewStore validates db and constructs a persistent API Key Store.
+func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
+	if db == nil {
+		return nil, apikey.ErrInvalid
+	}
+	return &Store{DB: db, Dialect: dialect.Effective()}, nil
+}
+
+func (s *Store) table() string {
+	return s.Dialect.Effective().Table("pangolin_security", "api_keys")
+}
+
+func optTS(d dbport.Dialect, t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return dbport.TimestampParam(d, *t)
+}
+
+func optStr(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+const apiKeyCols = "id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, last_used_at, created_at, updated_at"
+
+func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) {
+	var (
+		k                                                                apikey.APIKey
+		prevHash                                                         sql.NullString
+		permsJSON                                                        string
+		prevExpRaw, expRaw, notifiedRaw, revRaw, lastRaw, crtRaw, updRaw any
+	)
+	if err := scanner.Scan(
+		&k.ID, &k.Scope.TenantID, &k.Scope.Kind, &k.Scope.ID,
+		&k.Name, &k.Prefix, &k.SecretHash, &prevHash, &prevExpRaw,
+		&k.Creator.Kind, &k.Creator.ID, &permsJSON,
+		&expRaw, &notifiedRaw, &revRaw, &lastRaw, &crtRaw, &updRaw,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apikey.APIKey{}, apikey.ErrNotFound
+		}
+		return apikey.APIKey{}, err
+	}
+	if prevHash.Valid {
+		k.PrevSecretHash = prevHash.String
+	}
+	_ = json.Unmarshal([]byte(permsJSON), &k.Permissions)
+	parseOpt := func(raw any) (*time.Time, error) {
+		if raw == nil {
+			return nil, nil
+		}
+		t, err := dbport.ParseTimestamp(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &t, nil
+	}
+	var err error
+	if k.PrevExpiresAt, err = parseOpt(prevExpRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	if k.ExpiresAt, err = parseOpt(expRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	if k.ExpiryNotifiedAt, err = parseOpt(notifiedRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	if k.RevokedAt, err = parseOpt(revRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	if k.LastUsedAt, err = parseOpt(lastRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	if k.CreatedAt, err = dbport.ParseTimestamp(crtRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	if k.UpdatedAt, err = dbport.ParseTimestamp(updRaw); err != nil {
+		return apikey.APIKey{}, err
+	}
+	return k, nil
+}
+
+func (s *Store) Create(ctx context.Context, k apikey.APIKey) error {
+	d := s.Dialect.Effective()
+	permsJSON, _ := json.Marshal(k.Permissions)
+	q := fmt.Sprintf(
+		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, last_used_at, created_at, updated_at) VALUES(%s)",
+		s.table(), d.Placeholders(1, 18),
+	)
+	_, err := s.DB.ExecContext(ctx, q,
+		k.ID, k.Scope.TenantID, k.Scope.Kind, k.Scope.ID,
+		k.Name, k.Prefix, k.SecretHash, optStr(k.PrevSecretHash), optTS(d, k.PrevExpiresAt),
+		k.Creator.Kind, k.Creator.ID, string(permsJSON),
+		optTS(d, k.ExpiresAt), optTS(d, k.ExpiryNotifiedAt), optTS(d, k.RevokedAt), optTS(d, k.LastUsedAt),
+		dbport.TimestampParam(d, k.CreatedAt), dbport.TimestampParam(d, k.UpdatedAt),
+	)
+	return err
+}
+
+func (s *Store) Get(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	return scanAPIKey(s.DB.QueryRowContext(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
+}
+
+func (s *Store) FindBySecretHash(ctx context.Context, secretHash string) (apikey.APIKey, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE secret_hash = %s OR prev_secret_hash = %s",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2),
+	)
+	return scanAPIKey(s.DB.QueryRowContext(ctx, q, secretHash, secretHash))
+}
+
+func (s *Store) List(ctx context.Context, target scope.ScopeRef) ([]apikey.APIKey, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY created_at DESC, id ASC",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
+	rows, err := s.DB.QueryContext(ctx, q, target.TenantID, target.Kind, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []apikey.APIKey
+	for rows.Next() {
+		k, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET prefix = %s, secret_hash = %s, prev_secret_hash = %s, prev_expires_at = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND revoked_at IS NULL",
+		s.table(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+	)
+	res, err := s.DB.ExecContext(ctx, q,
+		newPrefix, newSecretHash, optStr(prevSecretHash), optTS(d, prevExpiresAt), dbport.TimestampParam(d, now),
+		target.TenantID, target.Kind, target.ID, keyID,
+	)
+	if err != nil {
+		return apikey.APIKey{}, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return apikey.APIKey{}, apikey.ErrNotFound
+	}
+	return s.Get(ctx, target, keyID)
+}
+
+func (s *Store) Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET revoked_at = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		s.table(),
+		d.Placeholder(1), d.Placeholder(2),
+		d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	ts := dbport.TimestampParam(d, at)
+	res, err := s.DB.ExecContext(ctx, q, ts, ts, target.TenantID, target.Kind, target.ID, keyID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := s.Get(ctx, target, keyID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET last_used_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	_, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
+	return err
+}
+
+func (s *Store) ListExpiringUnnotified(ctx context.Context, target scope.ScopeRef, now, cutoff time.Time) ([]apikey.APIKey, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND revoked_at IS NULL AND expiry_notified_at IS NULL AND expires_at IS NOT NULL AND expires_at > %s AND expires_at <= %s ORDER BY expires_at ASC",
+		apiKeyCols, s.table(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	rows, err := s.DB.QueryContext(ctx, q, target.TenantID, target.Kind, target.ID, dbport.TimestampParam(d, now), dbport.TimestampParam(d, cutoff))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []apikey.APIKey
+	for rows.Next() {
+		k, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET expiry_notified_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	_, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
+	return err
+}
+
+var _ apikey.Store = (*Store)(nil)

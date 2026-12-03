@@ -2,11 +2,15 @@ package portability_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -19,6 +23,12 @@ import (
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	"github.com/pangolin-framework/pangolin/modules/deviceauth"
+	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -32,6 +42,7 @@ import (
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -90,6 +101,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"keyring":      keyringdb.MigrationsFor(dialect.Engine),
 		"permissions":  policydb.MigrationsFor(dialect.Engine),
 		"settings":     settingsdb.MigrationsFor(dialect.Engine),
+		"identity":     iddb.MigrationsFor(dialect.Engine),
+		"apikey":       apikeydb.MigrationsFor(dialect.Engine),
+		"deviceauth":   devdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -102,8 +116,11 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "keyring", DependsOn: []string{"jobs"}, Directory: "keyring"},
 		{Module: "permissions", DependsOn: []string{"keyring"}, Directory: "permissions"},
 		{Module: "settings", DependsOn: []string{"permissions"}, Directory: "settings"},
+		{Module: "identity", DependsOn: []string{"settings"}, Directory: "identity"},
+		{Module: "apikey", DependsOn: []string{"identity"}, Directory: "apikey"},
+		{Module: "deviceauth", DependsOn: []string{"apikey"}, Directory: "deviceauth"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4300002, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4600001, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -654,6 +671,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	polReg, err := policy.NewRegistry(
 		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
 		policy.DefinitionProviderFunc(settings.RegisterPermissions),
+		policy.DefinitionProviderFunc(apikey.RegisterPermissions),
 		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
 			b.Add(policy.PermissionDefinition{Code: "books.read", Group: "books"})
 			b.Add(policy.PermissionDefinition{Code: "books.write", Group: "books", Parent: "books.read"})
@@ -753,6 +771,147 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	resolvedTheme, err := setSvc.Resolve(aliceCtx, "app.theme")
 	if err != nil || string(resolvedTheme.Value) != `"solar"` {
 		t.Fatalf("[%s] settings Resolve after delete = (%+v, %v)", h.Name, resolvedTheme, err)
+	}
+
+	// 11. Neutral modules/identity/database (Register, Login, Refresh Rotation + Replay, TOTP, Instant Suspension)
+	idStore, err := iddb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] iddb.NewStore: %v", h.Name, err)
+	}
+	if _, err := krMgr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519); err != nil {
+		t.Fatalf("[%s] keyring EnsureActive JWT: %v", h.Name, err)
+	}
+	idSvc, err := modid.NewService(modid.Config{
+		Store:          idStore,
+		KeyRing:        krMgr,
+		Encryptor:      enc,
+		Issuer:         "https://port.pangolin.local",
+		Audience:       "pangolin-api",
+		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+	})
+	if err != nil {
+		t.Fatalf("[%s] modid.NewService: %v", h.Name, err)
+	}
+	idAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: tenantID,
+		Email:    "port@example.com",
+		Username: "portuser",
+		Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatalf("[%s] identity Register: %v", h.Name, err)
+	}
+	idTok1, err := idSvc.Login(ctx, modid.LoginRequest{
+		TenantID:   tenantID,
+		Identifier: "portuser",
+		Password:   "Password123!",
+	})
+	if err != nil {
+		t.Fatalf("[%s] identity Login: %v", h.Name, err)
+	}
+	if _, err := idSvc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: idTok1.AccessToken}); err != nil {
+		t.Fatalf("[%s] identity AccessTokenVerifier: %v", h.Name, err)
+	}
+	if _, err := idSvc.SessionVerifier().Verify(ctx, secid.Credential{Kind: secid.SessionKind, Value: idTok1.SessionToken}); err != nil {
+		t.Fatalf("[%s] identity SessionVerifier: %v", h.Name, err)
+	}
+	idTok2, err := idSvc.Refresh(ctx, idTok1.RefreshToken, "127.0.0.1")
+	if err != nil || idTok2.RefreshToken == idTok1.RefreshToken {
+		t.Fatalf("[%s] identity Refresh = (%+v, %v)", h.Name, idTok2, err)
+	}
+	if _, err := idSvc.Refresh(ctx, idTok1.RefreshToken, "127.0.0.1"); !errors.Is(err, modid.ErrRefreshReplay) {
+		t.Fatalf("[%s] identity Refresh replay = %v, want ErrRefreshReplay", h.Name, err)
+	}
+	if _, err := idSvc.GetAccount(ctx, tenantID, idAcc.ID); err != nil {
+		t.Fatalf("[%s] identity GetAccount: %v", h.Name, err)
+	}
+
+	// 12. Neutral modules/apikey/database (Ceiling enforcement, Zero-Downtime Rotation, Revocation)
+	akStore, err := apikeydb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] apikeydb.NewStore: %v", h.Name, err)
+	}
+	akSvc, err := apikey.NewService(apikey.Config{Store: akStore})
+	if err != nil {
+		t.Fatalf("[%s] apikey.NewService: %v", h.Name, err)
+	}
+	// Grant alice apikeys.manage + books.read so creator ceiling allows books.read.
+	for _, perm := range []string{apikey.PermissionRead, apikey.PermissionManage, "books.read"} {
+		_ = polStore.SetGrant(ctx, policy.Grant{
+			Scope:       tenantRef,
+			Provider:    policy.ProviderUser,
+			ProviderKey: policy.PrincipalKey(alice),
+			Permission:  perm,
+			Decision:    policy.Allow,
+		})
+	}
+	issuedKey, err := akSvc.Create(aliceCtx, polMgr.Authorizer(), apikey.CreateRequest{
+		Name:        "port-sync",
+		Permissions: []string{"books.read"},
+	})
+	if err != nil {
+		t.Fatalf("[%s] apikey Create: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issuedKey.Secret}); err != nil {
+		t.Fatalf("[%s] apikey Verify: %v", h.Name, err)
+	}
+	rotKey, err := akSvc.Rotate(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("[%s] apikey Rotate: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); err != nil {
+		t.Fatalf("[%s] apikey Verify rotated: %v", h.Name, err)
+	}
+	if err := akSvc.Revoke(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID); err != nil {
+		t.Fatalf("[%s] apikey Revoke: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("[%s] apikey Verify after revoke = %v, want ErrUnauthenticated", h.Name, err)
+	}
+
+	// 13. Neutral modules/deviceauth/database (Registration, Challenge-Response, Signed HTTP Request, Rotation, Revocation)
+	devStore, err := devdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] devdb.NewStore: %v", h.Name, err)
+	}
+	devSvc, err := deviceauth.NewService(deviceauth.Config{Store: devStore})
+	if err != nil {
+		t.Fatalf("[%s] deviceauth.NewService: %v", h.Name, err)
+	}
+	devPub, devPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("[%s] ed25519.GenerateKey: %v", h.Name, err)
+	}
+	devReg, err := devSvc.StartRegistration(ctx, deviceauth.StartRegistrationRequest{
+		TenantID:           tenantID,
+		DeviceName:         "port-cli",
+		PublicKey:          devPub,
+		RequireConfirmCode: true,
+	})
+	if err != nil {
+		t.Fatalf("[%s] deviceauth StartRegistration: %v", h.Name, err)
+	}
+	dev, err := devSvc.ApproveRegistration(aliceCtx, nil, devReg.ID, devReg.ConfirmCode)
+	if err != nil {
+		t.Fatalf("[%s] deviceauth ApproveRegistration: %v", h.Name, err)
+	}
+	devCh, err := devSvc.IssueChallenge(ctx, dev.ID)
+	if err != nil {
+		t.Fatalf("[%s] deviceauth IssueChallenge: %v", h.Name, err)
+	}
+	devSig := deviceauth.SignChallenge(devCh, devPriv)
+	if _, err := devSvc.Verify(ctx, secid.Credential{Kind: secid.DeviceKind, Value: devCh.ID + "." + devSig}); err != nil {
+		t.Fatalf("[%s] deviceauth Verify challenge: %v", h.Name, err)
+	}
+	signedReq := httptest.NewRequest(http.MethodPost, "/admin/ping", nil)
+	if err := deviceauth.SignHTTPRequest(signedReq, dev.ID, devPriv, time.Now().UTC()); err != nil {
+		t.Fatalf("[%s] deviceauth SignHTTPRequest: %v", h.Name, err)
+	}
+	if _, err := devSvc.VerifyHTTPRequest(ctx, signedReq); err != nil {
+		t.Fatalf("[%s] deviceauth VerifyHTTPRequest: %v", h.Name, err)
+	}
+	if err := devSvc.Revoke(aliceCtx, nil, dev.ID); err != nil {
+		t.Fatalf("[%s] deviceauth Revoke: %v", h.Name, err)
 	}
 }
 

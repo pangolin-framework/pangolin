@@ -18,6 +18,7 @@ import (
 
 type identity struct {
 	principal  scope.PrincipalRef
+	actor      *scope.PrincipalRef
 	tenant     string
 	method     string
 	assurances []string
@@ -47,6 +48,23 @@ func Method(ctx context.Context) (string, []string, bool) {
 	return v.method, append([]string(nil), v.assurances...), true
 }
 
+// Actor returns the real acting administrator principal when the current
+// request is running under impersonation. For non-impersonated requests it
+// returns (zero, false).
+func Actor(ctx context.Context) (scope.PrincipalRef, bool) {
+	v, ok := value(ctx)
+	if !ok || v.actor == nil {
+		return scope.PrincipalRef{}, false
+	}
+	return *v.actor, true
+}
+
+// IsImpersonating reports whether ctx holds an impersonated subject identity.
+func IsImpersonating(ctx context.Context) bool {
+	_, ok := Actor(ctx)
+	return ok
+}
+
 func value(ctx context.Context) (identity, bool) {
 	return identityVar.Current(ctx)
 }
@@ -57,8 +75,14 @@ func install(ctx context.Context, result Result) (context.Context, error) {
 	if ctx == nil {
 		return nil, ErrUnauthenticated
 	}
+	var actorCopy *scope.PrincipalRef
+	if result.Actor != nil {
+		a := *result.Actor
+		actorCopy = &a
+	}
 	return identityVar.With(ctx, identity{
 		principal:  result.Principal,
+		actor:      actorCopy,
 		tenant:     result.Tenant,
 		method:     result.Method,
 		assurances: append([]string(nil), result.Assurances...),
@@ -75,6 +99,13 @@ func complete(result Result) (Result, error) {
 		if result.Challenge != nil || result.Principal.ID == "" || result.Tenant == "" || result.Method == "" ||
 			(result.Principal.Kind != PrincipalUser && result.Principal.Kind != PrincipalService) {
 			return Result{}, ErrUnauthenticated
+		}
+		if result.Actor != nil {
+			if result.Actor.ID == "" ||
+				(result.Actor.Kind != PrincipalUser && result.Actor.Kind != PrincipalService) ||
+				*result.Actor == result.Principal {
+				return Result{}, ErrUnauthenticated
+			}
 		}
 		return result, nil
 	case StatusChallenge:

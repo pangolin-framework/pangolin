@@ -14,6 +14,8 @@ const (
 	BearerKind  = "bearer"
 	SessionKind = "session"
 	ServiceKind = "service"
+	APIKeyKind  = "apikey"
+	DeviceKind  = "device"
 )
 
 // Validated principal kinds. User and service identities stay distinct: a
@@ -26,8 +28,12 @@ const (
 // Method identifiers for framework-provided verifiers. Custom verifiers use
 // their own stable, non-secret method names.
 const (
-	MethodJWT     = "jwt"
-	MethodService = "service"
+	MethodJWT           = "jwt"
+	MethodService       = "service"
+	MethodSession       = "session"
+	MethodAPIKey        = "apikey"
+	MethodDevice        = "device"
+	MethodImpersonation = "impersonation"
 )
 
 // MaxCredentialBytes bounds any single credential value accepted by the
@@ -87,6 +93,7 @@ func (e *PendingError) Unwrap() error { return ErrPending }
 type Result struct {
 	Status     Status
 	Principal  scope.PrincipalRef
+	Actor      *scope.PrincipalRef
 	Tenant     string
 	Method     string
 	Assurances []string
