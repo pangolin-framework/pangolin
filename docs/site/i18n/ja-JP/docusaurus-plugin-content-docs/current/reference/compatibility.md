@@ -26,7 +26,7 @@ description: panGOlin v0.3.0-dev で検証済み・提供済みの全機能、3 
 | **永続的バックグラウンドジョブ** | 中立 `platform/jobs/database`（**PostgreSQL / MySQL / SQLite**）と `platform/jobs/postgres`（PG GUC 許可スロット付）。単発／遅延 Job、バージョン Registry、リース、キャンセル、有界リトライ、同一トランザクション Audit リプレイ | At-least-once 実行（Handler の冪等化が必須）。複雑な Cron スケジュールは未提供 |
 | **可観測性と運用** | OpenTelemetry 明示注入、マスク済み JSON Logs、`/livez`／`/readyz`、DB レベル有界バックプレッシャーと `QUEUE_PRESSURE` アラート、`tools/archguard` 静的ガードレール | Exporter／Sampling／Retention はアプリ側で設定。Metrics に無界の Tenant／Org Labels を付与することは禁止 |
 | **設定・Features・キャッシュ** | 5〜7 層 Settings、3DB `platform/settings/database`、AES-256-GCM 暗号化設定、設定ロック（`Locked`）、解決チェーン（`Chain`）、削除前保護フック、クロスノードリロード、`platform/settings/http`、Boolean／Quota／Enum + Ceiling、Scoped Memory Cache | `Memory Cache` は単一プロセス内のみ有効。Redis アダプタは v0.4.0 で予定 |
-| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi`（`--versions`/`--deprecated`/`--sunset`/`--out-dir` 対応）、`upgrade` | `--preset crud` は明示的に非対応。生成プロジェクトには同一バージョンの管理対象 `framework/` バンドルを同梱（`pangolin upgrade` で検証・更新） |
+| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi`、`upgrade` | `--preset crud` は明示的に非対応。複数バージョン OpenAPI は実登録ルートの `VersionedRouter.OpenAPIHandler`／`WriteOpenAPIFiles` から出力します。生成プロジェクトには同一バージョンの管理対象 `framework/` バンドルを同梱（`pangolin upgrade` で検証・更新） |
 
 ---
 

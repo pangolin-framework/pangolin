@@ -1,0 +1,247 @@
+---
+title: 帳號與登入（modules/identity）
+sidebar_label: 帳號與登入（Identity）
+description: 一步步組裝 panGOlin 的 modules/identity 模組：資料庫遷移、Argon2id 密碼雜湊、短效 KeyRing JWT + 有狀態 Session、Refresh 家族防重放、RFC 6238 TOTP 2FA、受稽核的管理員代入，以及掛載開箱即用的 HTTP 端點。
+---
+
+> **你在架構中的位置**：`HTTP /auth/*, /me/*, /admin/accounts/* →` **`[ modules/identity（帳號、Session、Refresh、TOTP、Impersonation）]`** `→ security/identity.Pipeline → 業務 Endpoints`
+>
+> **前置建議**：先完成[持久化金鑰庫（KeyRing）](../keyring.md)（提供 JWT 簽章金鑰與 TOTP 加密器）與[權限與資源政策](../authorization.mdx)。
+
+:::tip[New in v0.3.0]
+`modules/identity`、`modules/identity/database` 與 `modules/identity/http` 是 **v0.3.0** 新增的標準人類帳號認證模組，支援 **PostgreSQL、MySQL 8.4 與 SQLite**。
+:::
+
+## 為什麼需要「短效 JWT + 有狀態 Session + Refresh 防重放」？
+
+純無狀態 JWT 在實務上有兩個致命痛點：**帳號被管理員停權時無法立刻失效**，以及**Refresh Token 外洩後攻擊者可默默無限換新 Token**。`modules/identity` 用以下架構一次解決這兩個問題：
+
+```text
+使用者登入（Email/Username + Argon2id 密碼 [+ TOTP]）
+   │
+   ├─► 簽發短效 Access JWT（KeyRingJWT，內含 account_revision + session_id）
+   │      └─► 每次驗證透過 AccountChecker 核對帳號狀態／Revision／Session
+   │          ➜ 停權、踢除 Session 或改密碼後，舊 JWT 「下一毫秒即刻失效」！
+   │
+   ├─► 建立有狀態 Session（DB 只存 SHA-256 雜湊）
+   │      └─► 支援列出所有登入裝置、單獨踢除、或修改密碼時保留目前裝置並踢除其餘裝置
+   │
+   └─► 簽發 Opaque Refresh Token（歸屬同一 FamilyID）
+          └─► 每次 Refresh 原子將舊 Token 標為 used 並發新 Token；
+              若有人重放已用過的舊 Token ➜ 立刻撤銷「整個 Family 與對應 Session」並寫入 SecurityEvent！
+```
+
+---
+
+## 步驟 1：套用跨三資料庫遷移（`4400001_identity.sql`）與宣告權限
+
+在你的部署遷移清單加入 `iddb.MigrationsFor(dialect.Engine)`，並在 `policy.NewRegistry` 註冊 `modid.RegisterPermissions`（會宣告 `identity.accounts.read`、`identity.accounts.manage`、`identity.impersonate` 三個權限碼）：
+
+```go title="安裝 modules/identity 資料庫遷移與權限定義 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func bootstrapIdentitySchemaAndPerms(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
+	// 1. 套用 4400001_identity.sql（自動依 dialect.Engine 挑選 PostgreSQL / MySQL / SQLite DDL）
+	sources := migration.JoinFS(map[string]fs.FS{
+		"identity": iddb.MigrationsFor(dialect.Engine),
+	})
+	runner, err := migration.New(adminDB, dialect, sources, 4400001, 5000000)
+	if err != nil {
+		return nil, err
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "identity", Directory: "identity"},
+	}); err != nil {
+		return nil, err
+	}
+
+	// 2. 將 modules/identity 的管理權限註冊進全域權限註冊表
+	return policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(modid.RegisterPermissions),
+	)
+}
+```
+
+---
+
+## 步驟 2：組裝 `Store`、`Service`、`identity.Pipeline` 與 HTTP 端點
+
+這是最核心的接入程式碼：將 `iddb.Store`、KeyRing、TOTP 加密器、必要稽核回呼組合成 `modid.Service`，再把它的兩個 Verifier 接上 `secid.Pipeline`，最後掛出開箱即用的 `/auth/*`、`/me/*` 與 `/admin/accounts/*` 端點：
+
+```go title="完整組裝 modules/identity 並掛載 HTTP 端點與 Pipeline ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"time"
+
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	idhttp "github.com/pangolin-framework/pangolin/modules/identity/http"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+func wireIdentityModule(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	kr keyring.KeyRing,
+	enc keyring.EnvelopeEncryptor,
+	authz policy.Authorizer,
+	resolveTrustedScope func(*http.Request) (context.Context, error),
+) (*modid.Service, *secid.Pipeline, http.Handler, error) {
+	// 1. 建立跨 PostgreSQL / MySQL / SQLite 的 Identity Store
+	store, err := iddb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. 建立 Identity Service（密碼雜湊預設採 OWASP Argon2id 參數）
+	svc, err := modid.NewService(modid.Config{
+		Store:           store,
+		KeyRing:         kr,
+		Encryptor:       enc, // 用來以 AES-256-GCM 加密每個使用者的 TOTP Secret
+		Issuer:          "https://auth.example.com",
+		Audience:        "my-api",
+		Uniqueness:      modid.UniquenessPerTenant, // 單一系統若需全站唯一 Email/Username 可改 UniquenessGlobal
+		RequireApproval: true,                      // 開啟新帳號註冊後進入 pending 審核佇列
+		AccessTTL:       15 * time.Minute,
+		RefreshTTL:      30 * 24 * time.Hour,
+		SessionTTL:      7 * 24 * time.Hour,
+		ImpersonationAudit: func(ctx context.Context, actor, target scope.PrincipalRef, tenantID, reason string) error {
+			// 在這裡寫入 platform/audit 必要稽核紀錄；回傳任何錯誤都會立刻阻止代入！
+			return nil
+		},
+		OnSessionRevoked: func(ctx context.Context, tenantID, accountID, sessionID string) {
+			// 選填：若啟用 modules/realtime，可在此即時斷開該 Session 的 SignalR 連線
+		},
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 3. 將 Access JWT 與 Session Verifier 註冊到統一 identity.Pipeline
+	//    後續把 pipe.AuthenticateCredential 交給 transport.EndpointConfig 即可保護所有業務 API！
+	pipe, err := secid.NewPipeline(
+		svc.AccessTokenVerifier(), // BearerKind（自動掛上即時停權／Revision 檢查）
+		svc.SessionVerifier(),     // SessionKind（驗證有狀態瀏覽器 Session）
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 4. 建立開箱即用的 HTTP 端點（自動套用 AdminSecurityHeadersConfig: Cache-Control: no-store）
+	//    ResolveContext 負責對受保護的 /me/*、/admin/* 路由執行認證與 Scope 綁定
+	handler, err := idhttp.NewHandler(idhttp.Options{
+		Service:        svc,
+		Authorizer:     authz,
+		TOTPIssuer:     "MyApp",
+		ResolveContext: resolveTrustedScope,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 搭配 transport.BearerCredentials() 或 transport.OneCredential(...) 供業務端點驗證使用
+	_ = transport.BearerCredentials()
+	return svc, pipe, handler, nil
+}
+```
+
+---
+
+## 步驟 3：`idhttp.NewHandler` 開箱即用端點清單
+
+掛載 `handler` 後，立即擁有以下三組端點（所有回應都強制加上 `Cache-Control: no-store`）：
+
+| 群組 | HTTP 路由 | 說明與所需權限 |
+|---|---|---|
+| **公開認證** | `POST /auth/register` | 建立帳號（依 `RequireApproval` 決定 `active` 或 `pending`） |
+| **公開認證** | `POST /auth/login` | Email／Username + 密碼（+ 選填 `totp_code` 或 `recovery_code`）換取 `access_token`、`refresh_token`、`session_token` |
+| **公開認證** | `POST /auth/refresh` | 原子輪替 Refresh Token；偵測重放立即撤銷整組 Family 與 Session |
+| **自助管理** | `POST /auth/logout`、`GET /me`、`POST /me/password` | 登出、查個人資料、改密碼（`keep_session_id` 可選保留目前裝置、踢除其餘裝置） |
+| **自助管理** | `GET /me/sessions`、`DELETE /me/sessions/{id}` | 列出所有登入裝置並單獨踢除 |
+| **TOTP 2FA** | `POST /me/totp/enroll`、`POST /me/totp/confirm`、`DELETE /me/totp` | 產生 `otpauth://` QR 碼 → 6 碼確認啟用並領取 **8 組一次性復原碼** → 輸入密碼關閉 |
+| **後台管理** | `GET /admin/accounts`、`GET /admin/accounts/pending` | 查詢帳號清單與待審核佇列（需 `identity.accounts.read`） |
+| **後台管理** | `POST /admin/accounts/{id}/{approve,reject,suspend,activate}` | 核准、駁回、即時停權（立即失效舊 JWT／Session）與復權（需 `identity.accounts.manage`） |
+| **管理代入** | `POST /admin/accounts/{id}/impersonate` | 填寫 `reason` 核發短效代入 JWT（需 `identity.impersonate`） |
+| **安全事件** | `GET /admin/security-events` | 查閱登入失敗、Refresh 重放、停權與代入紀錄（需 `identity.accounts.read`） |
+
+---
+
+## 步驟 4：如何在業務程式中實作 TOTP 2FA 與安全判讀代入身分？
+
+### A. TOTP 雙因素驗證完整程式碼流程
+
+```go title="在 Service 層啟用 TOTP 並用 6 碼登入 ✅"
+func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
+	// 1. 產生暫存 Secret 與 otpauth:// URI（此時尚未啟用 TOTP，前端可將 URI 繪成 QR Code）
+	enrollment, err := svc.EnrollTOTP(ctx, tenantID, accountID, "MyApp")
+	if err != nil {
+		return nil, err
+	}
+	_ = enrollment.URI // otpauth://totp/MyApp:alice@example.com?secret=...
+
+	// 2. 使用者輸入手機 Authenticator 顯示的 6 位數驗證碼後正式啟用，並領取 8 組一次性復原碼
+	recoveryCodes, err := svc.ConfirmTOTP(ctx, tenantID, accountID, totpCodeFromApp)
+	if err != nil {
+		return nil, err
+	}
+	// 請提醒使用者只會顯示這一次，務必妥善保存（DB 僅保存 SHA-256 雜湊）
+	return recoveryCodes, nil
+}
+```
+
+### B. 在下游 Handler 區分「目標使用者（Subject）」與「真實操作者（Actor）」
+
+當客服或管理員透過 `POST /admin/accounts/{id}/impersonate` 取得代入 JWT 呼叫業務 API 時：
+
+```go title="在業務 Handler 安全辨識代入請求（Subject vs Actor） ✅"
+func auditAwareHandler(ctx context.Context) (subjectID string, realActorID string, isImpersonated bool) {
+	subject, ok := secid.Identity(ctx)
+	if !ok {
+		return "", "", false
+	}
+	// 若這筆請求是管理員代入，Actor(ctx) 會回傳真實管理員的 PrincipalRef；
+	// 一般正常登入時，Actor(ctx) 會回傳與 Identity(ctx) 相同的主體（且 IsImpersonated 為 false）。
+	actor, _ := secid.Actor(ctx)
+	return subject.ID, actor.ID, actor.ID != "" && actor.ID != subject.ID
+}
+```
+
+> **安全紅線**：框架內建拒絕**自我代入**與**二次鏈式代入**（已經在代入中的 Token 絕不能再代入第三人），且若 `ImpersonationAudit` 回錯會直接中止發放 Token。
+
+---
+
+## 常見誤區
+
+- **❌ 誤區：沒有設定 `Encryptor` 就想啟用 TOTP**
+  `EnrollTOTP` 需要 `Config.Encryptor` 將每個使用者的 TOTP Secret 以 AES-256-GCM 綁定 `(tenantID, accountID)` 加密後落地；若未注入 `Encryptor`，啟用 TOTP 會明確 fail-closed 回錯。
+- **❌ 誤區：忘記在 `idhttp.Options` 傳入 `ResolveContext` 或認證中介層**
+  `/me/*` 與 `/admin/*` 端點嚴格檢查 `scope.Current(r.Context())`，若請求未經過認證與 Scope 綁定就會回 403 `SCOPE_DENIED`。請務必在 `ResolveContext` 或外層中介層先完成 `Pipeline` 認證與 Scope 綁定。
+- **❌ 誤區：自己寫 SQL 更新密碼而沒有遞增 `Revision`**
+  一律透過 `svc.ChangePassword` 或 `svc.SuspendAccount` 操作，確保帳號 `Revision` 原子遞增並同步撤銷既有 Session 與 Refresh Token。
+
+## 下一步
+
+- 想支援 Google、Microsoft Entra ID 或企業 Okta 單一登入？繼續閱讀 **[外部登入（OIDC）](oidc.md)**。
+- 需要讓外部系統或排程程式呼叫你的 API？閱讀 **[API Key 認證](api-keys.md)**。

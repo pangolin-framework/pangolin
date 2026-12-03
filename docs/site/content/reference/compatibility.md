@@ -26,7 +26,7 @@ description: 一覽 panGOlin v0.3.0-dev 所有已驗證交付的能力、三資�
 | **持久化背景工作** | 中立 `platform/jobs/database`（**PostgreSQL／MySQL／SQLite**）與 `platform/jobs/postgres`（含 PG GUC 許可槽）；單次／延後 Job、版本 Registry、租約、取消、有界重試、同交易 Audit 重送 | At-least-once 執行（Handler 需冪等）；複雜 Cron 排程尚未提供 |
 | **觀測與維運** | 明確注入 OpenTelemetry、遮罩 JSON Logs、`/livez`／`/readyz`、資料庫級有界背壓與 `QUEUE_PRESSURE` 告警、`tools/archguard` 靜態架構護欄 | Exporter／Sampling／Retention 由應用設定；Metrics 禁止放無界 Tenant／Org Labels |
 | **設定、Features 與快取** | 5–7 層 Settings（含 JSON 陣列鍵）、三庫 `platform/settings/database`、AES-256-GCM 加密設定、組態鎖定（`Locked`）、來源解析鏈（`Chain`）、清單刪除前保護 Hook、跨節點重載與 `platform/settings/http`；Boolean／Quota／Enum + Ceiling；Scoped Memory Cache | `Memory Cache` 僅存在單一程序；Redis Adapter 規劃於 v0.4.0 |
-| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi`（支援 `--versions`/`--deprecated`/`--sunset`/`--out-dir`）、`upgrade` | `--preset crud` 明示不支援；生成專案內附同版 `framework/` 受管 bundle（供 `pangolin upgrade` 驗證與升級） |
+| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi`、`upgrade` | `--preset crud` 明示不支援；多版本 OpenAPI 由實際註冊路由的 `VersionedRouter.OpenAPIHandler`／`WriteOpenAPIFiles` 輸出；生成專案內附同版 `framework/` 受管 bundle（供 `pangolin upgrade` 驗證與升級） |
 
 ---
 

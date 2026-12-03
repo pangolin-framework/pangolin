@@ -105,17 +105,115 @@ JSON 設定は `config.ParseJSON` を通じて Config 層へ取り込まれま�
 
 ---
 
-## 5. DB 永続ストア、暗号化設定、設定ロックと解決チェーン
+## 5. 本番運用の必須機能：3DB 永続化・暗号化設定・設定ロック・解決チェーン検査
 
 :::tip[New in v0.3.0]
-**v0.3.0** では 3DB 対応 `platform/settings/database`、AES-256-GCM 暗号化設定、設定ロック（`Locked`）、解決チェーン（`Chain`）検査、リスト項目の削除前保護フック、ノード間リロード、および `platform/settings/http` を追加しました。
+ローカルデモからマルチノードの本番環境へ進むと、設定の DB 永続化、SMTP／Webhook 秘密鍵の暗号化保存、運用環境変数のロック（管理画面からの誤変更防止）、そして「今どの層の値が効いているか」の可視化が必要になります。**v0.3.0** はこれら一式をまとめて提供します。
 :::
 
-- **3DB 対応ストア（`platform/settings/database`）**：`4300002_settings.sql`（`MigrationsFor(engine)`）により PostgreSQL / MySQL / SQLite へ永続化し、単調増加バージョンで複数ノード間の即時反映を保証します。
-- **AES-256-GCM 暗号化設定**：`Definition{Encrypted: true}` と `settings.WithEncryptor` を組み合わせ、`(layer, key)` を AAD に束縛して暗号化保存します。`Inspect` と管理 API では常に `"[REDACTED]"` へマスクされます。
-- **設定ロック（`Locked`）と解決チェーン（`Chain`）**：`settings.WithLockedConfiguration` でロックされたキーは更新・削除時に `ErrLocked`（HTTP `423`）を返します。`Service.Inspect(ctx, key)` で全階層の定義・有効・ロック状態を確認できます。
-- **リスト設定検証と削除前保護フック**：`ListItemValidator`、`ListItemKey`、`BeforeItemRemove`、`BeforeDelete` により参照中アイテムの削除を防止します（`ErrDeleteProtected`）。
-- **クロスノードリロードと管理 HTTP API**：`HandleChange` / `Reload` および `platform/settings/http`（`AdminSecurityHeadersConfig()` 付き）を提供します。
+### ステップバイステップで 3DB 永続化・暗号化・設定ロック付き Settings を組む
+
+```go title="3DB 対応 Store・設定ロック・AES-256-GCM 暗号化設定・管理 HTTP API の組み立て ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	settingshttp "github.com/pangolin-framework/pangolin/platform/settings/http"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupProductionSettings(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfg config.Reader,
+	enc keyring.EnvelopeEncryptor,
+	authz policy.Authorizer,
+) (*settings.Service, http.Handler, error) {
+	// ステップ 1：PostgreSQL / MySQL / SQLite 対応の永続 Store を作成（マイグレーション 4300002_settings.sql）。
+	// 書き込みごとにグローバルバージョンを原子的に加算するため、他ノードも次回 Resolve で即座に最新値を観測！
+	store, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// ステップ 2：WithLockedConfiguration で運用環境変数由来のキー（例："smtp.host"）をロック。
+	// ロックされたキーを管理 API から更新・削除しようとすると ErrLocked（HTTP 423 Locked）で明確に拒否。
+	prov, err := settings.WithLockedConfiguration(store, cfg, nil, "smtp.host")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	memCache, err := cache.NewMemory("myapp", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// ステップ 3：設定定義を宣言——暗号化設定・リスト項目キー検証・削除前保護フックを含む。
+	svc, err := settings.NewWithOptions(prov, memCache, nil, 5*time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{
+				Key:     "smtp.host",
+				Group:   "mail",
+				Default: json.RawMessage(`"localhost"`),
+				Inherit: true,
+			},
+			settings.Definition{
+				Key:       "smtp.password",
+				Group:     "mail",
+				Default:   json.RawMessage(`""`),
+				Inherit:   true,
+				Encrypted: true, // (layer, key) 束縛 AAD 付き AES-256-GCM で保存；Inspect は "[REDACTED]" を返しキャッシュ非保存！
+			},
+			settings.Definition{
+				Key:     "notify.channels",
+				Group:   "notify",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var item struct{ ID string `json:"id"` }
+					if err := json.Unmarshal(raw, &item); err != nil || item.ID == "" {
+						return "", errors.New("missing channel id")
+					}
+					return item.ID, nil
+				},
+				BeforeItemRemove: func(ctx context.Context, _ settings.Layer, itemKey string, _ json.RawMessage) error {
+					// ここで DB 上のルールが itemKey を参照中か検査し、使用中ならエラーを返して誤削除を阻止（ErrDeleteProtected）
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// ステップ 4：管理 HTTP API をマウント（GET /settings、GET/PUT/DELETE /settings/{key}、POST /settings/reload）
+	handler, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:    svc,
+		Authorizer: authz,
+	})
+	return svc, handler, err
+}
+```
+
+### なぜ管理画面では `Resolve` ではなく `Inspect` を呼ぶべきなのか？
+
+- **`Resolve(ctx, key)`** は**バックエンド業務ロジック向け**です：`Encrypted: true` の値を復号して最終有効値を返すため、そのまま管理 UI へシリアライズして返却してはいけません。
+- **`Inspect(ctx, key)`** は**管理画面 UI 向け**です：暗号化項目は常に `"[REDACTED]"` へマスクされ、`Locked` フラグ・`EffectiveLayer`・完全な `Chain` 配列（`User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default` 各層の `Defined`・`Value`・`Active`・`Locked`）を返すため、管理者が「なぜ編集不可なのか／どの層が上書きしているのか」を一目で把握できます。
+- **クロスノード即時リロード**：メッセージブローカー経由で他ノードの変更通知を受け取ったら `svc.HandleChange(ctx, change)` または `svc.Reload(ctx)` を呼ぶことで、ローカルキャッシュを即時破棄し全 `OnReload` リスナーを発火できます。
 
 ## 次のステップ
 

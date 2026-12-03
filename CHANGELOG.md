@@ -17,7 +17,7 @@ See [docs/release-notes/0.3.0.md](docs/release-notes/0.3.0.md) and [docs/evidenc
 - **HTTP Hardening, Single-Tenant Preset & API Versioning** (`transport/http`, `tenancy`, `cmd/pangolin`):
   - Trusted proxy `ClientResolver` (CIDR-validated right-to-left `X-Forwarded-For` peeling into ambient `ClientInfo`), `SecurityHeaders` (`Default` & `Admin` `Cache-Control: no-store`), `SPAHandler` over `io/fs.FS` / `*kernel/vfs.Overlay`.
   - `tenancy.NewSingleTenant` & `transport/http.WithSingleTenant` host-only preset preserving the multi-tenant DB schema for smooth upgrades.
-  - `transport/http.VersionedRouter` with RFC 9745 `Deprecation` / RFC 8594 `Sunset` / `Link` headers and `pangolin generate openapi --versions --deprecated --sunset --out-dir`.
+  - `transport/http.VersionedRouter` with RFC 9745 `Deprecation` / RFC 8594 `Sunset` / `Link` headers plus live-route-backed `OpenAPIHandler` and `WriteOpenAPIFiles`.
 - **Permissions & Settings Completion** (`security/policy/{database,http}`, `platform/settings/{database,http}`, `tools/archguard`):
   - ABP-style `policy.Registry` (`PermissionGroup`, `PermissionDefinition`, parent-child hierarchy, `AllowedScopeKinds`), cross-3-DB `GrantStore` (`4300001_permissions.sql`) for custom roles & multi-provider grants, HTTP management API, and `archguard.Config.DefinedPermissions` (`PERMISSION_UNDEFINED`).
   - Cross-3-DB `settings/database.Store` (`4300002_settings.sql`), AES-256-GCM encrypted settings (`WithEncryptor`, redacted on `Inspect`), config lock (`WithLockedConfiguration` / `ErrLocked`), full resolution `Chain` inspection, list item validation & pre-delete protection hooks, cross-node `HandleChange`/`Reload`, and management HTTP API.

@@ -28,9 +28,10 @@ import (
 
 func TestArchitectureGuardrails(t *testing.T) {
 	violations, err := archguard.Check(archguard.Config{
-		RootDir:          ".",
-		ModulePath:       "example.com/myshop",
-		SoftDeleteTables: []string{"books", "orders"},
+		RootDir:            ".",
+		ModulePath:         "example.com/myshop",
+		SoftDeleteTables:   []string{"books", "orders"},
+		DefinedPermissions: []string{"books.read", "books.write"}, // v0.3.0：policyRegistry.Codes() を渡せる
 	})
 	if err != nil {
 		t.Fatalf("archguard failed: %v", err)

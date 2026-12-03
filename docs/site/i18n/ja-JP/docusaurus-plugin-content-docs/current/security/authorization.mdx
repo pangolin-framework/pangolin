@@ -115,16 +115,76 @@ if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Conte
 
 ---
 
-## 4. 権限定義レジストリ、カスタムロール、DB 永続化と静的検査
+## 4. 本番実践：権限定義レジストリ、カスタムロール、DB 永続化と静的権限コード検査
 
 :::tip[New in v0.3.0]
-**v0.3.0** では ABP スタイルの `PermissionDefinition` レジストリ、3 データベース対応 Grant 永続化、管理 HTTP API、および未定義権限コードの静的検査を追加しました。
+先ほどのサンプルでは権限ルールを手書きしました。実際のプロジェクトでは、各モジュールが自身の権限一覧を宣言し、テナント管理者が画面からカスタムロールを作成でき、さらに CI の段階でタイプミスした権限コードを検出したくなるはずです。**v0.3.0** ではこの仕組み一式を標準搭載しました。
 :::
 
-- **権限定義レジストリ（`policy.Registry`）**：`policy.DefinitionProvider` により `PermissionGroup`・`PermissionDefinition`（親子階層 `Parent` と `AllowedScopeKinds`）を宣言し、起動時に重複・循環・Scope 整合性を検証します。
-- **3DB 対応 `GrantStore`（`security/policy/database`）**：マイグレーション `4300001_permissions.sql`（`MigrationsFor(engine)`）により PostgreSQL / MySQL / SQLite 上でカスタムロール（楽観ロック・`IsStatic` 保護・割当中削除禁止 `ErrRoleInUse`）、ロール割当、および `user`/`role`/`tenant`/`system` 付与を永続化します。
-- **管理 HTTP API（`security/policy/http`）**：`AdminSecurityHeadersConfig()`（`Cache-Control: no-store`）付きの `/permissions/*` と `/roles/*` を提供します。
-- **未定義権限コードの静的検査（`tools/archguard`）**：`registry.Codes()` を `archguard.Config.DefinedPermissions` へ渡すことで、`policy.Require` や `.Authorize` 内の未定義権限コードを `PERMISSION_UNDEFINED` として検出します。
+### ステップ 1：`policy.DefinitionProvider` で権限階層と適用 Scope を宣言する
+
+各業務モジュール内で権限グループと親子関係を集中宣言します。起動時の `Build()` で、重複コード・循環参照・「子権限が親権限より `AllowedScopeKinds` を緩めている」設定ミスを自動検出します：
+
+```go title="権限定義の宣言、3DB 対応 GrantStore、管理 HTTP API の組み立て ✅"
+package main
+
+import (
+	"database/sql"
+	"net/http"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+)
+
+func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
+	// 1. 不変の権限定義レジストリを構築（組み込み permissions.read / permissions.manage も同時登録）
+	reg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "書籍管理"}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.read",
+					Group:             "books",
+					DisplayName:       "書籍を閲覧",
+					AllowedScopeKinds: []string{"tenant", "org.organization"},
+				}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.write",
+					Group:             "books",
+					Parent:            "books.read", // books.read に明示的 Deny がある場合、子権限 books.write も自動で遮断！
+					DisplayName:       "書籍を編集",
+					AllowedScopeKinds: []string{"org.organization"},
+				})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. PostgreSQL / MySQL / SQLite 対応の永続 GrantStore を作成（マイグレーション 4300001_permissions.sql）
+	store, err := policydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 3. 管理サービスを作成（楽観ロック付きカスタムロール CRUD、静的・割当中ロールの削除保護、EffectivePermissions 照会）
+	mgr, err := policy.NewManager(store, reg, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 4. 管理 HTTP API をマウント（AdminSecurityHeadersConfig: Cache-Control: no-store を自動適用）
+	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
+	return reg, mgr, handler, err
+}
+```
+
+### ステップ 2：`reg.Codes()` を `tools/archguard` へ渡し、権限文字列のタイプミスを即座に防ぐ
+
+開発者がよくやってしまう失敗が、あるハンドラーで `"books.write"` を `"book.write"` と打ち間違え、本番公開後にボタンがずっと 403 を返して初めて気づくケースです。プロジェクトの `archguard_test.go` で `reg.Codes()` を `archguard.Config.DefinedPermissions` に渡しておけば、`go test` がすべての `policy.Require` と `.Authorize` 呼び出しを静的スキャンし、`PERMISSION_UNDEFINED` として即座に警告してくれます！
 
 ## 次のステップ
 
