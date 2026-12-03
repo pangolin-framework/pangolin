@@ -19,7 +19,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -598,13 +597,7 @@ func (c CLI) doctor(ctx context.Context, args []string) error {
 	return nil
 }
 func (c CLI) openapi(args []string) error {
-	var versionsFlag, deprecatedFlag, sunsetFlag, outDir string
-	f, err := c.flags("generate openapi", args, func(f *flag.FlagSet) {
-		f.StringVar(&versionsFlag, "versions", "", "comma-separated API versions to emit grouped OpenAPI documents (e.g. v1,v2)")
-		f.StringVar(&deprecatedFlag, "deprecated", "", "comma-separated deprecated API versions (e.g. v1)")
-		f.StringVar(&sunsetFlag, "sunset", "", "comma-separated version=RFC3339 sunset dates (e.g. v1=2027-01-01T00:00:00Z)")
-		f.StringVar(&outDir, "out-dir", "openapi", "output directory when --versions is specified")
-	})
+	f, err := c.flags("generate openapi", args, func(*flag.FlagSet) {})
 	if err != nil {
 		return err
 	}
@@ -619,138 +612,20 @@ func (c CLI) openapi(args []string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(versionsFlag) == "" {
-		var value any
-		if json.Unmarshal(raw, &value) != nil {
-			return errors.New("invalid OpenAPI template")
-		}
-		target := filepath.Join(c.Dir, "openapi.json")
-		previous, err := os.ReadFile(target)
-		if err == nil {
-			if string(previous) == string(raw) {
-				return nil
-			}
-			return errors.New("openapi.json differs; existing file preserved")
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return exclusive(target, raw)
-	}
-	return c.generateVersionedOpenAPI(raw, versionsFlag, deprecatedFlag, sunsetFlag, outDir)
-}
-
-func (c CLI) generateVersionedOpenAPI(templateRaw []byte, versionsFlag, deprecatedFlag, sunsetFlag, outDir string) error {
-	var base map[string]any
-	if err := json.Unmarshal(templateRaw, &base); err != nil {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
 		return errors.New("invalid OpenAPI template")
 	}
-	versions := []string{}
-	seenVer := map[string]bool{}
-	for _, part := range strings.Split(versionsFlag, ",") {
-		v := strings.TrimSpace(part)
-		if v == "" {
-			continue
+	target := filepath.Join(c.Dir, "openapi.json")
+	previous, err := os.ReadFile(target)
+	if err == nil {
+		if string(previous) == string(raw) {
+			return nil
 		}
-		if !projectPattern.MatchString(v) {
-			return fmt.Errorf("invalid API version %q", v)
-		}
-		if seenVer[v] {
-			return fmt.Errorf("duplicate API version %q", v)
-		}
-		seenVer[v] = true
-		versions = append(versions, v)
+		return errors.New("openapi.json differs; existing file preserved")
 	}
-	if len(versions) == 0 {
-		return errors.New("at least one API version is required")
-	}
-	deprecated := map[string]bool{}
-	for _, part := range strings.Split(deprecatedFlag, ",") {
-		if v := strings.TrimSpace(part); v != "" {
-			if !seenVer[v] {
-				return fmt.Errorf("deprecated version %q not listed in --versions", v)
-			}
-			deprecated[v] = true
-		}
-	}
-	sunsets := map[string]string{}
-	for _, part := range strings.Split(sunsetFlag, ",") {
-		item := strings.TrimSpace(part)
-		if item == "" {
-			continue
-		}
-		kv := strings.SplitN(item, "=", 2)
-		if len(kv) != 2 {
-			return fmt.Errorf("invalid --sunset entry %q; expected version=RFC3339", item)
-		}
-		v := strings.TrimSpace(kv[0])
-		if !seenVer[v] {
-			return fmt.Errorf("sunset version %q not listed in --versions", v)
-		}
-		ts, err := time.Parse(time.RFC3339, strings.TrimSpace(kv[1]))
-		if err != nil {
-			return fmt.Errorf("invalid --sunset timestamp for %q: %w", v, err)
-		}
-		sunsets[v] = ts.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
-	}
-	if err := c.safeDirectory(outDir); err != nil {
+	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	dir := filepath.Join(c.Dir, filepath.FromSlash(outDir))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	unversionedBuiltins := map[string]bool{"/livez": true, "/readyz": true, "/healthz": true, "/metrics": true}
-	for _, ver := range versions {
-		// Deep-copy base template via JSON round-trip.
-		var doc map[string]any
-		_ = json.Unmarshal(templateRaw, &doc)
-		if info, ok := doc["info"].(map[string]any); ok {
-			info["version"] = ver
-		}
-		if s, ok := sunsets[ver]; ok {
-			doc["x-sunset"] = s
-		}
-		if rawPaths, ok := doc["paths"].(map[string]any); ok {
-			groupedPaths := map[string]any{}
-			for p, opsRaw := range rawPaths {
-				if unversionedBuiltins[p] {
-					// Built-in framework health/ops endpoints are excluded from versioned API groups.
-					continue
-				}
-				versionedPath := "/api/" + ver + p
-				if ops, ok := opsRaw.(map[string]any); ok {
-					for _, opVal := range ops {
-						if op, ok := opVal.(map[string]any); ok {
-							if deprecated[ver] {
-								op["deprecated"] = true
-							}
-							if s, hasSunset := sunsets[ver]; hasSunset {
-								op["x-sunset"] = s
-							}
-						}
-					}
-				}
-				groupedPaths[versionedPath] = opsRaw
-			}
-			doc["paths"] = groupedPaths
-		}
-		encoded := jsonBytes(doc)
-		target := filepath.Join(dir, ver+".json")
-		previous, err := os.ReadFile(target)
-		if err == nil {
-			if string(previous) == string(encoded) {
-				continue
-			}
-			return fmt.Errorf("%s differs; existing file preserved", filepath.ToSlash(filepath.Join(outDir, ver+".json")))
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := exclusive(target, encoded); err != nil {
-			return err
-		}
-	}
-	fmt.Fprintf(c.Out, "Generated versioned OpenAPI (%s) in %s\n", strings.Join(versions, ", "), outDir)
-	return nil
+	return exclusive(target, raw)
 }

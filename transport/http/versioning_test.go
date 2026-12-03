@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +147,21 @@ func TestVersionedRouterCoexistenceHeadersAndOpenAPI(t *testing.T) {
 	openAPI.ServeHTTP(rr404, httptest.NewRequest(http.MethodGet, "/openapi/v99.json", nil))
 	if rr404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown version, got %d", rr404.Code)
+	}
+
+	outDir := t.TempDir()
+	files, err := router.WriteOpenAPIFiles(outDir, transporthttp.OpenAPIInfo{Title: "Bookstore API"})
+	if err != nil {
+		t.Fatalf("WriteOpenAPIFiles: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("expected 2 OpenAPI files (v1, v2), got %v", files)
+	}
+	rawV1, err := os.ReadFile(filepath.Join(outDir, "v1.json"))
+	if err != nil {
+		t.Fatalf("read v1.json: %v", err)
+	}
+	if !strings.Contains(string(rawV1), "/api/v1/books") || !strings.Contains(string(rawV1), `"deprecated": true`) {
+		t.Fatalf("unexpected v1.json content: %s", rawV1)
 	}
 }

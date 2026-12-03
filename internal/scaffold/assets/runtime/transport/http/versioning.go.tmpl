@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -302,6 +304,41 @@ func (r *VersionedRouter) OpenAPIHandler(info OpenAPIInfo) http.Handler {
 			_, _ = w.Write(append(raw, '\n'))
 		}
 	})
+}
+
+// WriteOpenAPIFiles exports one OpenAPI 3.1.0 JSON file ("<version>.json") per
+// version actually registered on r into dir, returning the written file paths
+// sorted by version name. Because routes and deprecation metadata are read
+// directly from r, the exported files stay strictly in sync with live code.
+func (r *VersionedRouter) WriteOpenAPIFiles(dir string, info OpenAPIInfo) ([]string, error) {
+	if r == nil || strings.TrimSpace(dir) == "" {
+		return nil, ErrInvalidVersion
+	}
+	docs := r.OpenAPIDocuments(info)
+	if len(docs) == 0 {
+		return nil, fmt.Errorf("%w: no API versions registered", ErrInvalidVersion)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	versions := make([]string, 0, len(docs))
+	for v := range docs {
+		versions = append(versions, v)
+	}
+	sort.Strings(versions)
+	written := make([]string, 0, len(versions))
+	for _, v := range versions {
+		raw, err := json.MarshalIndent(docs[v], "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		target := filepath.Join(dir, v+".json")
+		if err := os.WriteFile(target, append(raw, '\n'), 0o644); err != nil {
+			return nil, err
+		}
+		written = append(written, target)
+	}
+	return written, nil
 }
 
 // VersionGroup mounts endpoints belonging to one declared APIVersion.
