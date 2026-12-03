@@ -103,6 +103,20 @@ JSON 設定は `config.ParseJSON` を通じて Config 層へ取り込まれま�
 - JSON キーの照合は大文字・小文字を区別せず、重複キーやフラット化時の衝突は即座に拒否されます。
 - 型変換は .NET 10 の規約に従います。`null` と空オブジェクトは文字列値を生成せず、空配列は空文字列、`bool` は `True`/`False`、数値は元のリテラル文字列をそのまま保持します。Configuration Provider は型を推測せず、デフォルトで JSON 文字列を返します。
 
+---
+
+## 5. DB 永続ストア、暗号化設定、設定ロックと解決チェーン
+
+:::tip[New in v0.3.0]
+**v0.3.0** では 3DB 対応 `platform/settings/database`、AES-256-GCM 暗号化設定、設定ロック（`Locked`）、解決チェーン（`Chain`）検査、リスト項目の削除前保護フック、ノード間リロード、および `platform/settings/http` を追加しました。
+:::
+
+- **3DB 対応ストア（`platform/settings/database`）**：`4300002_settings.sql`（`MigrationsFor(engine)`）により PostgreSQL / MySQL / SQLite へ永続化し、単調増加バージョンで複数ノード間の即時反映を保証します。
+- **AES-256-GCM 暗号化設定**：`Definition{Encrypted: true}` と `settings.WithEncryptor` を組み合わせ、`(layer, key)` を AAD に束縛して暗号化保存します。`Inspect` と管理 API では常に `"[REDACTED]"` へマスクされます。
+- **設定ロック（`Locked`）と解決チェーン（`Chain`）**：`settings.WithLockedConfiguration` でロックされたキーは更新・削除時に `ErrLocked`（HTTP `423`）を返します。`Service.Inspect(ctx, key)` で全階層の定義・有効・ロック状態を確認できます。
+- **リスト設定検証と削除前保護フック**：`ListItemValidator`、`ListItemKey`、`BeforeItemRemove`、`BeforeDelete` により参照中アイテムの削除を防止します（`ErrDeleteProtected`）。
+- **クロスノードリロードと管理 HTTP API**：`HandleChange` / `Reload` および `platform/settings/http`（`AdminSecurityHeadersConfig()` 付き）を提供します。
+
 ## 次のステップ
 
 - 続いて **[Features とクォータ](features.md)** を読み、Permission 許可後に `Ceiling: true` を使って下位層から突破されないクォータ上限を実装する方法を学びましょう。

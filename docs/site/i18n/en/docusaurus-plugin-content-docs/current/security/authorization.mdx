@@ -113,6 +113,19 @@ Use **`application.AuthorizedCommand`** to lock "entry check + re-check after op
 
 > **Short-UOW Snapshot Semantics**: Every new top-level UOW re-verifies the current qualification revision before acquiring DB resources, closing the window where access is revoked right after `Bind`. Once admitted, a short UOW completes under that snapshot; both `Required` and `RequiresNew` preserve the parent binding and deadline and cannot be used to extend authorization.
 
+---
+
+## 4. Permission Definition Registry, Custom Roles, DB Persistence & Static Checks
+
+:::tip[New in v0.3.0]
+**v0.3.0** adds an ABP-style `PermissionDefinition` registry, cross-3-DB multi-provider grant persistence, a management HTTP API, and static undefined permission code checking.
+:::
+
+- **Permission Registry (`policy.Registry`)**: Modules declare `PermissionGroup` and `PermissionDefinition` (including `Parent` hierarchy and `AllowedScopeKinds`) via `policy.DefinitionProvider`. `Build()` rejects duplicates, cycles, and incompatible scope widening at startup; `ValidateCodes(...)` verifies required codes.
+- **Cross-3-DB `GrantStore` (`security/policy/database`)**: Migration `4300001_permissions.sql` (`MigrationsFor(engine)`) persists custom roles (with optimistic locking, `IsStatic` protection, and `ErrRoleInUse` guard), role assignments, and `user`/`role`/`tenant`/`system` grants across PostgreSQL, MySQL, and SQLite. `policy.GrantAuthorizer` enforces ancestor explicit deny propagation and exposes `EffectivePermissions`.
+- **Management HTTP API (`security/policy/http`)**: Ready-to-mount `/permissions/definitions`, `/permissions/effective`, `/permissions/grants`, and `/roles` CRUD wrapped with `AdminSecurityHeadersConfig()` (`Cache-Control: no-store`).
+- **Static Undefined Permission Check (`tools/archguard`)**: Pass `registry.Codes()` to `archguard.Config.DefinedPermissions` to flag undeclared permission codes in `policy.Require` / `.Authorize` calls with `PERMISSION_UNDEFINED`.
+
 ## Next Steps
 
 - If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.

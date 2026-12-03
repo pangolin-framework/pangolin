@@ -113,6 +113,19 @@ if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Conte
 
 > **短時間 UOW のスナップショットセマンティクス**：新しいトップレベル UOW は DB リソースを取得する前に必ず現在の資格 revision を再照合し、「`Bind` 直後に権限剥奪された」隙を塞ぎます。承認を通過した短時間 UOW はその時点のスナップショットに従って完了し、`Required` と `RequiresNew` はいずれも親の binding と期限を引き継ぐため、認可を延長する手段としては使えません。
 
+---
+
+## 4. 権限定義レジストリ、カスタムロール、DB 永続化と静的検査
+
+:::tip[New in v0.3.0]
+**v0.3.0** では ABP スタイルの `PermissionDefinition` レジストリ、3 データベース対応 Grant 永続化、管理 HTTP API、および未定義権限コードの静的検査を追加しました。
+:::
+
+- **権限定義レジストリ（`policy.Registry`）**：`policy.DefinitionProvider` により `PermissionGroup`・`PermissionDefinition`（親子階層 `Parent` と `AllowedScopeKinds`）を宣言し、起動時に重複・循環・Scope 整合性を検証します。
+- **3DB 対応 `GrantStore`（`security/policy/database`）**：マイグレーション `4300001_permissions.sql`（`MigrationsFor(engine)`）により PostgreSQL / MySQL / SQLite 上でカスタムロール（楽観ロック・`IsStatic` 保護・割当中削除禁止 `ErrRoleInUse`）、ロール割当、および `user`/`role`/`tenant`/`system` 付与を永続化します。
+- **管理 HTTP API（`security/policy/http`）**：`AdminSecurityHeadersConfig()`（`Cache-Control: no-store`）付きの `/permissions/*` と `/roles/*` を提供します。
+- **未定義権限コードの静的検査（`tools/archguard`）**：`registry.Codes()` を `archguard.Config.DefinedPermissions` へ渡すことで、`policy.Require` や `.Authorize` 内の未定義権限コードを `PERMISSION_UNDEFINED` として検出します。
+
 ## 次のステップ
 
 - プロジェクトがシンプルなマルチテナント（1 顧客 1 データ境界）の場合は、そのまま **[HTTP エントリーと監査](http-and-audit.md)** へ進み、認証・認可・トランザクション・セキュリティログを接続しましょう。

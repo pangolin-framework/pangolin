@@ -25,9 +25,19 @@ module.exports = {manual: [
     'data/idempotency',
     'data/migrations',
   ]},
-  {type: 'category', label: '身分與多租戶', items: ['security/authentication', 'security/multi-tenancy', 'security/authorization', 'security/resource-scopes', 'security/organizations', 'security/http-and-audit']},
+  {type: 'category', label: '身分與多租戶', items: [
+    'security/authentication',
+    {type: 'doc', id: 'security/identity-and-auth-modules', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'security/keyring', className: 'pg-sidebar-new'},
+    'security/multi-tenancy',
+    {type: 'doc', id: 'security/authorization', className: 'pg-sidebar-updated'},
+    'security/resource-scopes',
+    'security/organizations',
+    'security/http-and-audit',
+    {type: 'doc', id: 'security/api-governance-and-hardening', className: 'pg-sidebar-new'},
+  ]},
   {type: 'category', label: '事件', items: ['events/integration-events', 'events/reliable-delivery', 'platform/realtime']},
-  {type: 'category', label: '設定、功能與快取', items: ['platform/settings', 'platform/features', 'platform/cache']},
+  {type: 'category', label: '設定、功能與快取', items: [{type: 'doc', id: 'platform/settings', className: 'pg-sidebar-updated'}, 'platform/features', 'platform/cache']},
   {type: 'category', label: '背景工作與維運', items: ['platform/jobs', 'platform/observability', 'platform/operations', 'platform/backup-restore']},
   {type: 'category', label: '參考與疑難排解', items: [
     {type: 'category', label: 'pangolin CLI 參考', link: {type: 'doc', id: 'reference/cli'}, items: [

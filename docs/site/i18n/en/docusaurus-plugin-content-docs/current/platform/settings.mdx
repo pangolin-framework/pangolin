@@ -103,6 +103,20 @@ JSON configuration is parsed into the Config layer via `config.ParseJSON`. For e
 - JSON key matching is case-insensitive; duplicate keys or flattening collisions are rejected immediately.
 - Type handling follows .NET 10 conventions: `null` and empty objects produce no string entry, empty arrays yield an empty string, `bool` becomes `True`/`False`, and numbers preserve their raw literal strings. The configuration provider returns JSON strings by default without guessing types.
 
+---
+
+## 5. Persistent DB Store, Encrypted Settings, Config Locks & Resolution Chain
+
+:::tip[New in v0.3.0]
+**v0.3.0** adds `platform/settings/database` (PostgreSQL / MySQL / SQLite), AES-256-GCM encrypted settings, config locks (`Locked`), full resolution `Chain` inspection, list-item validation & pre-delete hooks, cross-node reload, and `platform/settings/http`.
+:::
+
+- **Cross-3-DB Store (`platform/settings/database`)**: Migration `4300002_settings.sql` (`MigrationsFor(engine)`) persists settings with an atomic global version counter so peer nodes observe changes immediately.
+- **AES-256-GCM Encrypted Settings**: Mark `Definition{Encrypted: true}` and wire `settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption)` to seal values with `(layer, key)`-bound AAD. `Inspect` and HTTP management responses always mask secrets as `"[REDACTED]"` and never cache decrypted secrets.
+- **Config Lock (`Locked`) & Resolution `Chain`**: `settings.WithLockedConfiguration` locks config-provided keys so runtime writes/deletes fail closed with `ErrLocked` (HTTP `423 Locked`); `Service.Inspect(ctx, key)` reports `Defined`, `Value`, `Active`, and `Locked` across every standard layer.
+- **List Validation & Pre-Delete Hooks**: `ListItemValidator`, `ListItemKey`, `BeforeItemRemove`, and `BeforeDelete` block deleting referenced items (`ErrDeleteProtected`).
+- **Cross-Node Reload & Management API**: `HandleChange` / `Reload` evict caches and invoke `OnReload` listeners; `platform/settings/http` exposes `/settings` and `/settings/{key}` wrapped with `AdminSecurityHeadersConfig()`.
+
 ## Next Steps
 
 - Continue to **[Features and Quotas](features.md)** to learn how to enforce upper quota ceilings that lower layers cannot bypass after Permission allows access using `Ceiling: true`.

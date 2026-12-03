@@ -103,6 +103,20 @@ JSON 設定透過 `config.ParseJSON` 解析進入 Config 層，例如 `{"Setting
 - JSON Key 比對不區分大小寫，重複或攤平衝突直接拒絕。
 - 型別遵循 .NET 10 慣例：`null` 與空物件不產出字串值、空陣列為空字串、`bool` 為 `True`/`False`、數值保留原字面字串；Configuration Provider 預設回傳 JSON string，不猜測型別。
 
+---
+
+## 5. 跨三庫持久化、加密設定、組態鎖定與解析鏈檢視
+
+:::tip[New in v0.3.0]
+**v0.3.0** 新增 `platform/settings/database` 跨三庫持久化 Store、AES-256-GCM 加密設定、組態鎖定標記（`Locked`）、來源解析鏈（`Chain`）、清單項目刪除前保護 Hook、跨節點重載與 `platform/settings/http` 管理端 API。
+:::
+
+- **跨三資料庫 Store（`platform/settings/database`）**：遷移檔 `4300002_settings.sql`（`MigrationsFor(engine)`）提供 PostgreSQL、MySQL 與 SQLite 持久化與原子全域版本號，讓多節點不須等待 TTL 即可感知更新。
+- **AES-256-GCM 加密設定**：於 `Definition{Encrypted: true}` 搭配 `settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption)` 儲存密文並綁定 `(layer, key)` AAD；呼叫 `Inspect` 或管理端 HTTP API 時一律遮罩為 `"[REDACTED]"`，且絕不將明文寫入快取。
+- **組態鎖定標記（`Locked`）與解析鏈（`Chain`）**：透過 `settings.WithLockedConfiguration` 鎖定由環境變數／組態指定的鍵，鎖定鍵在寫入或刪除時回傳 `ErrLocked`（HTTP `423 Locked`）；`Service.Inspect(ctx, key)` 回傳每個標準層級的 `Defined`、`Value`、`Active` 與 `Locked` 狀態。
+- **清單設定驗證與刪除前保護**：透過 `Definition.ListItemValidator`、`ListItemKey`、`BeforeItemRemove` 與 `BeforeDelete` 攔截移除仍被業務引用的項目（`ErrDeleteProtected`）。
+- **跨節點重載與管理端 API**：`HandleChange`／`Reload` 觸發快取清除與 `OnReload` 監聽器；`platform/settings/http` 提供 `GET/PUT/DELETE /settings/{key}` 與 `POST /settings/reload`（自動套用 `AdminSecurityHeadersConfig()`）。
+
 ## 下一步
 
 - 接著閱讀 **[Features 與配額](features.md)**，學會如何在 Permission 允許後用 `Ceiling: true` 實作不可被下層突破的配額上限。

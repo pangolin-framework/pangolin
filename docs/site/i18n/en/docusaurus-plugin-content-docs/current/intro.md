@@ -29,3 +29,4 @@ This documentation tracks **panGOlin Framework v0.3.0-dev** (the released `v0.2.
 - [Data Seeding (`persistence/seed`) & `pangolin seed`](data/seeding.md)
 - [Architecture Guardrails (`tools/archguard`) & AI Anti-Patterns](reference/archguard-and-anti-patterns.md)
 - Multi-language documentation (`zh-Hant`, `en`, `ja-JP`)
+- **v0.3.0 Additions**: [Built-in Auth Modules (`modules/identity`, TOTP, Impersonation, `modules/identity/oidc`, `modules/apikey`, `modules/deviceauth`)](security/identity-and-auth-modules.md), [Persistent KeyRing & Envelope Encryption (`security/keyring`)](security/keyring.md), [Permission Definition Registry, Custom Roles & ArchGuard Checks](security/authorization.mdx), [Encrypted Persistent Settings, Config Locks & Resolution Chain](platform/settings.mdx), and [HTTP Hardening, Single-Tenant Preset & API Versioning](security/api-governance-and-hardening.md)

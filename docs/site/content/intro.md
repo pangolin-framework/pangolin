@@ -70,6 +70,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 - **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
 - **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。
+- **v0.3.0 新增能力**：[內建認證模組（`modules/identity`、TOTP、Impersonation、`modules/identity/oidc`、`modules/apikey`、`modules/deviceauth`）](security/identity-and-auth-modules.md)、[持久化金鑰庫與信封加密（`security/keyring`）](security/keyring.md)、[權限定義註冊表、自訂角色與靜態權限碼掃描](security/authorization.mdx)、[持久化加密設定、組態鎖定與解析鏈檢視](platform/settings.mdx)，以及[反向代理信任、安全標頭、嵌入式 SPA、單租戶預設與 API 版本控管](security/api-governance-and-hardening.md)。
 - **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 
 ---

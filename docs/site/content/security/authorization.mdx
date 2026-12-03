@@ -113,6 +113,19 @@ if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Conte
 
 > **短 UOW 快照語意提醒**：每個新頂層 UOW 在取得 DB 資源前都會重新核對當前資格 revision，防堵「Bind 後立刻被撤權」的空窗；已通過准入的短 UOW 則按當下快照完成，`Required` 與 `RequiresNew` 均保留父 binding 與期限，不會藉此延長授權。
 
+---
+
+## 4. 權限定義註冊表、自訂角色、DB 持久化與靜態權限碼檢查
+
+:::tip[New in v0.3.0]
+**v0.3.0** 補齊 ABP 風格的權限定義、多 Provider Grant 持久化、管理端 HTTP API 與建置／測試期未定義權限碼檢查。
+:::
+
+- **權限定義註冊表（`policy.Registry`）**：透過 `policy.DefinitionProvider` 宣告 `PermissionGroup` 與 `PermissionDefinition`（含父子層級 `Parent` 與 `AllowedScopeKinds`），啟動期以 `Build()` 驗證重複、循環與 Scope 相容性，並可用 `ValidateCodes(...)` 檢查模組宣告的所有權限碼。
+- **跨三資料庫 GrantStore（`security/policy/database`）**：遷移檔 `4300001_permissions.sql`（`MigrationsFor(engine)`）於 PostgreSQL、MySQL 與 SQLite 持久化自訂角色（含樂觀鎖版本、`IsStatic` 保護與指派中防刪除 `ErrRoleInUse`）、角色指派與多 Provider（`user`／`role`／`tenant`／`system`）授權決策；搭配 `policy.GrantAuthorizer` 自動套用父層顯式 Deny 阻斷子權限與 `EffectivePermissions` 查詢。
+- **管理端 HTTP API（`security/policy/http`）**：開箱即用 `/permissions/definitions`、`/permissions/effective`、`/permissions/grants` 與 `/roles` CRUD，自動套用 `AdminSecurityHeadersConfig()`（`Cache-Control: no-store`）。
+- **靜態未定義權限碼掃描（`tools/archguard`）**：將 `registry.Codes()` 傳入 `archguard.Config.DefinedPermissions`，CI 階段自動掃描 `policy.Require` 與 `.Authorize` 呼叫中的字串常值與常數，發現未宣告權限碼即報 `PERMISSION_UNDEFINED`。
+
 ## 下一步
 
 - 如果你的專案是單純多租戶（一客戶一資料邊界），直接前往 **[HTTP 入口與稽核](http-and-audit.md)** 把認證、授權、交易與安全日誌串起來。
