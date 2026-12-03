@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -361,6 +363,84 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		return eventStore.Processed(work, *cand)
 	}); err != nil {
 		t.Fatalf("[%s] inbox Lock/Processed: %v", h.Name, err)
+	}
+
+	// 5b. Concurrent bounded Outbox/Inbox atomic capacity + duplicate-when-full + Purge (PGL-001/PGL-002)
+	const capLimit = 4 // 1 row already present in outbox & inbox -> 3 slots remain
+	boundedEvents, err := database.NewBoundedStore(h.AuthorityDB, dialect, eventPolicy, database.Capacity{Outbox: capLimit, Inbox: capLimit})
+	if err != nil {
+		t.Fatalf("[%s] NewBoundedStore: %v", h.Name, err)
+	}
+	aliceCapCtx := bindTenant(alice)
+	const raceWorkers = 10
+	var outOK, outFull, inOK, inFull atomic.Int32
+	var capWG sync.WaitGroup
+	capWG.Add(raceWorkers)
+	for i := 0; i < raceWorkers; i++ {
+		go func(idx int) {
+			defer capWG.Done()
+			e := env
+			e.ID = fmt.Sprintf("ev-cap-out-%02d", idx)
+			raw, _ := distributed.Encode(e)
+			err := mgr.Within(aliceCapCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+				return boundedEvents.Append(work, e, raw)
+			})
+			switch {
+			case err == nil:
+				outOK.Add(1)
+			case errors.Is(err, database.ErrCapacity):
+				outFull.Add(1)
+			default:
+				t.Errorf("[%s] concurrent outbox Append %d: %v", h.Name, idx, err)
+			}
+		}(i)
+	}
+	capWG.Wait()
+	if outOK.Load() != 3 || outFull.Load() != raceWorkers-3 {
+		t.Fatalf("[%s] concurrent outbox capacity: ok=%d full=%d want ok=3 full=%d", h.Name, outOK.Load(), outFull.Load(), raceWorkers-3)
+	}
+	capWG.Add(raceWorkers)
+	for i := 0; i < raceWorkers; i++ {
+		go func(idx int) {
+			defer capWG.Done()
+			e := env
+			e.ID = fmt.Sprintf("ev-cap-in-%02d", idx)
+			raw, _ := distributed.Encode(e)
+			err := boundedEvents.Persist(ctx, "proj-1", e, raw, "orders")
+			switch {
+			case err == nil:
+				inOK.Add(1)
+			case errors.Is(err, database.ErrCapacity):
+				inFull.Add(1)
+			default:
+				t.Errorf("[%s] concurrent inbox Persist %d: %v", h.Name, idx, err)
+			}
+		}(i)
+	}
+	capWG.Wait()
+	if inOK.Load() != 3 || inFull.Load() != raceWorkers-3 {
+		t.Fatalf("[%s] concurrent inbox capacity: ok=%d full=%d want ok=3 full=%d", h.Name, inOK.Load(), inFull.Load(), raceWorkers-3)
+	}
+	// Duplicate inbox redelivery when full must succeed without consuming capacity.
+	if err := boundedEvents.Persist(ctx, "proj-1", env, rawEnv, "orders"); err != nil {
+		t.Fatalf("[%s] duplicate inbox when full failed: %v", h.Name, err)
+	}
+	// Purge the 1 sent outbox + 1 processed inbox row -> restores 1 slot each.
+	future := time.Now().UTC().Add(time.Hour)
+	evPurged, err := boundedEvents.Purge(ctx, future, future)
+	if err != nil || evPurged != 2 {
+		t.Fatalf("[%s] Purge = (%d, %v), want (2, nil)", h.Name, evPurged, err)
+	}
+	ePost := env
+	ePost.ID = "ev-cap-post-purge"
+	rawPost, _ := distributed.Encode(ePost)
+	if err := mgr.Within(bindTenant(alice), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		return boundedEvents.Append(work, ePost, rawPost)
+	}); err != nil {
+		t.Fatalf("[%s] post-purge outbox Append: %v", h.Name, err)
+	}
+	if err := boundedEvents.Persist(ctx, "proj-1", ePost, rawPost, "orders"); err != nil {
+		t.Fatalf("[%s] post-purge inbox Persist: %v", h.Name, err)
 	}
 
 	// 6. Neutral platform/jobs/database (Enqueue -> Claim -> Finish + Cancel + Stats + Purge)

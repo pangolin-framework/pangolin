@@ -323,6 +323,7 @@ func (s *Store) Rotate(ctx context.Context, next keyring.Key) error {
 		return err
 	}
 	d := s.Dialect.Effective()
+	//archguard:allow-raw-sql reason=infrastructure keyring rotation transaction outside any business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

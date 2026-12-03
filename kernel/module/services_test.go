@@ -1395,6 +1395,9 @@ func TestServicesProvenanceWindows(t *testing.T) {
 	c.Revoke("app")
 	// A revoke during a concurrent in-flight mutation must not interleave:
 	// the epoch check and the mutation are serialized under the session lock.
+	// Either the concurrent Add runs before Revoke (hitting the duplicate svcB
+	// check) or after Revoke (hitting the revoked-handle check); once Revoke
+	// returns, any subsequent call on the revoked handle MUST report "revoked".
 	syncHandle, _ := c.Services("app")
 	done := make(chan error, 1)
 	go func() {
@@ -1402,9 +1405,12 @@ func TestServicesProvenanceWindows(t *testing.T) {
 	}()
 	c.Revoke("app")
 	if err := <-done; err == nil {
-		t.Fatal("expected post-revoke async mutation rejection")
-	} else if !strings.Contains(err.Error(), "revoked") {
-		t.Fatalf("unexpected post-revoke error %v", err)
+		t.Fatal("expected concurrent async mutation rejection")
+	} else if !strings.Contains(err.Error(), "revoked") && !strings.Contains(err.Error(), "registered by module app") {
+		t.Fatalf("unexpected concurrent revoke error %v", err)
+	}
+	if err := syncHandle.Add(func() *svcB { return nil }); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("expected deterministic post-revoke error, got %v", err)
 	}
 	container := seal(t, c)
 	if _, err := container.Resolve(context.Background(), Service[*svcA]()); err != nil {

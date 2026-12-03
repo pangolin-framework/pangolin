@@ -348,6 +348,7 @@ func TestJobsStoreFullLifecycle(t *testing.T) {
 	}
 
 	_, _ = db.ExecContext(authCtx, `DELETE FROM pangolin_jobs_jobs`)
+	_, _ = db.ExecContext(authCtx, `UPDATE pangolin_jobs_queue_counters SET used_count = 0 WHERE queue = 'jobs'`)
 	jCancel := makeJob("job-cancel-pend", time.Now().UTC().Add(time.Hour))
 	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 		return store.Enqueue(txCtx, jCancel)

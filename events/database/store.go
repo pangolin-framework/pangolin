@@ -94,8 +94,9 @@ func NewBoundedStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy, c
 	return s, nil
 }
 
-func (s *Store) outboxTable() string { return s.dialect.Table("pangolin_events", "outbox") }
-func (s *Store) inboxTable() string  { return s.dialect.Table("pangolin_events", "inbox") }
+func (s *Store) outboxTable() string   { return s.dialect.Table("pangolin_events", "outbox") }
+func (s *Store) inboxTable() string    { return s.dialect.Table("pangolin_events", "inbox") }
+func (s *Store) countersTable() string { return s.dialect.Table("pangolin_events", "queue_counters") }
 
 func (s *Store) lockClause() string {
 	if s.dialect.Engine == dbport.EngineSQLite {
@@ -122,13 +123,30 @@ func (s *Store) Append(ctx context.Context, e distributed.Envelope, raw []byte) 
 	}
 	d := s.dialect
 	tbl := s.outboxTable()
+	counterTbl := s.countersTable()
+	// Atomically reserve one outbox slot under the database row write lock inside
+	// the active UOW transaction. Avoids both O(N) COUNT(*) scans and Read-Committed
+	// check-then-act races across concurrent connections/processes, and stays
+	// unaffected by per-tenant PostgreSQL FORCE RLS visibility.
 	if s.capacity.Outbox > 0 {
-		var count int
-		if err := ex.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&count); err != nil {
+		reserveSQL := fmt.Sprintf(
+			"UPDATE %s SET used_count = used_count + 1 WHERE queue = %s AND used_count < %s",
+			counterTbl, d.Placeholder(1), d.Placeholder(2),
+		)
+		res, err := ex.Exec(ctx, reserveSQL, "outbox", s.capacity.Outbox)
+		if err != nil {
 			return err
 		}
-		if count >= s.capacity.Outbox {
+		if res.RowsAffected != 1 {
 			return ErrCapacity
+		}
+	} else {
+		incSQL := fmt.Sprintf(
+			"UPDATE %s SET used_count = used_count + 1 WHERE queue = %s",
+			counterTbl, d.Placeholder(1),
+		)
+		if _, err := ex.Exec(ctx, incSQL, "outbox"); err != nil {
+			return err
 		}
 	}
 	now := dbport.TimestampParam(d, time.Now().UTC())
@@ -252,25 +270,13 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 	defer rollbackSQL(tx)
 	d := s.dialect
 	tbl := s.inboxTable()
-	if s.capacity.Inbox > 0 {
-		var count int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&count); err != nil {
-			return err
-		}
-		if count >= s.capacity.Inbox {
-			// Still allow idempotent duplicate of an already-persisted event.
-			var exists int
-			checkSQL := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE consumer_group=%s AND event_id=%s", tbl, d.Placeholder(1), d.Placeholder(2))
-			if err := tx.QueryRowContext(ctx, checkSQL, group, e.ID).Scan(&exists); err != nil {
-				return err
-			}
-			if exists == 0 {
-				return ErrCapacity
-			}
-		}
-	}
+	counterTbl := s.countersTable()
 	hash := sha256.Sum256(raw)
 	now := dbport.TimestampParam(d, time.Now().UTC())
+	// Insert first inside tx so idempotent duplicates (RowsAffected == 0) never
+	// touch capacity counters and succeed even when the queue is saturated.
+	// For newly inserted rows (RowsAffected == 1), atomically reserve one slot in
+	// queue_counters; if saturated, return ErrCapacity so defer rolls back the insert.
 	insertSQL := d.InsertIgnoreSQL(tbl, []string{
 		"consumer_group", "event_id", "tenant_id", "scope_kind", "scope_id",
 		"envelope", "fingerprint", "verified_producer", "next_attempt_at", "created_at",
@@ -278,6 +284,33 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 	res, err := tx.ExecContext(ctx, insertSQL, group, e.ID, e.TenantID, e.ScopeKind, e.ScopeID, raw, hash[:], producer, now, now)
 	if err != nil {
 		return err
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if inserted == 1 {
+		if s.capacity.Inbox > 0 {
+			reserveSQL := fmt.Sprintf(
+				"UPDATE %s SET used_count = used_count + 1 WHERE queue = %s AND used_count < %s",
+				counterTbl, d.Placeholder(1), d.Placeholder(2),
+			)
+			cRes, err := tx.ExecContext(ctx, reserveSQL, "inbox", s.capacity.Inbox)
+			if err != nil {
+				return err
+			}
+			if n, _ := cRes.RowsAffected(); n != 1 {
+				return ErrCapacity
+			}
+		} else {
+			incSQL := fmt.Sprintf(
+				"UPDATE %s SET used_count = used_count + 1 WHERE queue = %s",
+				counterTbl, d.Placeholder(1),
+			)
+			if _, err := tx.ExecContext(ctx, incSQL, "inbox"); err != nil {
+				return err
+			}
+		}
 	}
 	var stored, storedHash []byte
 	var trusted string
@@ -291,7 +324,7 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 	if !bytes.Equal(raw, stored) || !bytes.Equal(hash[:], storedHash) || producer != trusted {
 		return inbox.ErrContentConflict
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if inserted == 0 {
 		observability.Record(ctx, "inbox_duplicate")
 	}
 	return tx.Commit()
@@ -409,4 +442,80 @@ func (s *Store) Retry(ctx context.Context, c inbox.Candidate, maxAttempts int, d
 		return err
 	}
 	return tx.Commit()
+}
+
+// Purge deletes confirmed terminal outbox (sent/dead) and inbox (processed/dead)
+// rows strictly older than the respective non-zero cutoffs and atomically
+// restores queue_counters capacity within the same database transaction.
+func (s *Store) Purge(ctx context.Context, outboxBefore, inboxBefore time.Time) (int64, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return 0, outbox.ErrUnavailable
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue retention purge transaction outside any business UOW
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer rollbackSQL(tx)
+
+	d := s.dialect
+	counterTbl := s.countersTable()
+	var totalDeleted int64
+
+	if !outboxBefore.IsZero() {
+		cutoff := dbport.TimestampParam(d, outboxBefore.UTC())
+		delSQL := fmt.Sprintf(
+			"DELETE FROM %s WHERE state IN ('sent','dead') AND ((sent_at IS NOT NULL AND sent_at < %s) OR (sent_at IS NULL AND created_at < %s))",
+			s.outboxTable(), d.Placeholder(1), d.Placeholder(2),
+		)
+		res, err := tx.ExecContext(ctx, delSQL, cutoff, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if deleted > 0 {
+			decSQL := fmt.Sprintf(
+				"UPDATE %s SET used_count = CASE WHEN used_count > %s THEN used_count - %s ELSE 0 END WHERE queue = %s",
+				counterTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+			)
+			if _, err := tx.ExecContext(ctx, decSQL, deleted, deleted, "outbox"); err != nil {
+				return 0, err
+			}
+			totalDeleted += deleted
+		}
+	}
+
+	if !inboxBefore.IsZero() {
+		cutoff := dbport.TimestampParam(d, inboxBefore.UTC())
+		delSQL := fmt.Sprintf(
+			"DELETE FROM %s WHERE state IN ('processed','dead') AND ((processed_at IS NOT NULL AND processed_at < %s) OR (processed_at IS NULL AND created_at < %s))",
+			s.inboxTable(), d.Placeholder(1), d.Placeholder(2),
+		)
+		res, err := tx.ExecContext(ctx, delSQL, cutoff, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if deleted > 0 {
+			decSQL := fmt.Sprintf(
+				"UPDATE %s SET used_count = CASE WHEN used_count > %s THEN used_count - %s ELSE 0 END WHERE queue = %s",
+				counterTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+			)
+			if _, err := tx.ExecContext(ctx, decSQL, deleted, deleted, "inbox"); err != nil {
+				return 0, err
+			}
+			totalDeleted += deleted
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return totalDeleted, nil
 }

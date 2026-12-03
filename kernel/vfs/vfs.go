@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -70,10 +71,23 @@ func (b *Builder) Mount(prefix string, fsys fs.FS) error {
 	return b.MountLayer("", prefix, fsys)
 }
 
+func isNilFS(fsys fs.FS) bool {
+	if fsys == nil {
+		return true
+	}
+	v := reflect.ValueOf(fsys)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // MountLayer appends fsys under prefix with an explicit layer label (for
 // example a module name or "dev-override").
 func (b *Builder) MountLayer(layer, prefix string, fsys fs.FS) error {
-	if fsys == nil {
+	if isNilFS(fsys) {
 		return fmt.Errorf("%w: mount %q requires a non-nil fs.FS", ErrNilFS, prefix)
 	}
 	norm, err := normalizePrefix(prefix)

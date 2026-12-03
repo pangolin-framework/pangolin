@@ -50,18 +50,30 @@ type Resource struct {
 	resource *database.SQLResource
 }
 
-// withForeignKeys appends the foreign_keys pragma so every connection the
-// pool ever opens enforces referential integrity. A DSN parameter applies
-// per connection, which plain Exec on the first connection cannot provide.
-// The pragma is appended after the caller's parameters on purpose: the
-// adapter guarantees composite-owner referential integrity on all pooled
-// connections, so a caller cannot silently weaken it.
-func withForeignKeys(dsn string) string {
-	suffix := "?_pragma=foreign_keys(1)"
-	if strings.Contains(dsn, "?") {
-		suffix = "&_pragma=foreign_keys(1)"
+// withDefaultPragmas appends safe per-connection SQLite pragmas:
+//   - busy_timeout(5000) unless the caller already specified busy_timeout, so
+//     pooled writers wait cleanly under brief lock contention instead of
+//     failing immediately with SQLITE_BUSY.
+//   - journal_mode(WAL) for file-backed databases unless the caller already
+//     specified journal_mode, allowing concurrent readers alongside a writer.
+//   - foreign_keys(1) ALWAYS appended last so callers cannot silently weaken
+//     composite-owner referential integrity on any pooled connection.
+func withDefaultPragmas(dsn string, memory bool) string {
+	lower := strings.ToLower(dsn)
+	appendPragma := func(current, pragma string) string {
+		sep := "?"
+		if strings.Contains(current, "?") {
+			sep = "&"
+		}
+		return current + sep + "_pragma=" + pragma
 	}
-	return dsn + suffix
+	if !strings.Contains(lower, "busy_timeout") {
+		dsn = appendPragma(dsn, "busy_timeout(5000)")
+	}
+	if !memory && !strings.Contains(lower, "journal_mode") {
+		dsn = appendPragma(dsn, "journal_mode(WAL)")
+	}
+	return appendPragma(dsn, "foreign_keys(1)")
 }
 
 // Open validates the configuration and opens the real pool.
@@ -73,7 +85,7 @@ func Open(c Config) (*Resource, error) {
 	if c.Memory {
 		dsn = "file:" + url.PathEscape(c.Path) + "?mode=memory&cache=shared"
 	}
-	dsn = withForeignKeys(dsn)
+	dsn = withDefaultPragmas(dsn, c.Memory)
 	opened, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

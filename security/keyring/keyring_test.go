@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,7 +132,8 @@ func TestManagerLifecycleAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryStore: %v", err)
 	}
-	tick := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	baseTick := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	var tickStep atomic.Int64
 	mgr, err := keyring.NewManager(
 		store,
 		keyring.WithAutoInit(map[string]keyring.Algorithm{
@@ -139,8 +141,8 @@ func TestManagerLifecycleAndConcurrency(t *testing.T) {
 			keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
 		}),
 		keyring.WithClock(func() time.Time {
-			tick = tick.Add(time.Second)
-			return tick
+			n := tickStep.Add(1)
+			return baseTick.Add(time.Duration(n) * time.Second)
 		}),
 	)
 	if err != nil {

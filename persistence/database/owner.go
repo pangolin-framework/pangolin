@@ -4,8 +4,13 @@ import (
 	"context"
 	"strings"
 
+	"github.com/pangolin-framework/pangolin/persistence/datafilter"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+func init() {
+	_ = datafilter.RegisterProtected[Owner]()
+}
 
 // Owner is the exact trusted owner of scoped rows: tenant, scope kind and
 // scope id. All three parts come from the trusted scope binding; a value

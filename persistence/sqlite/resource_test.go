@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,5 +232,76 @@ func TestForeignKeysOnEveryPooledConnection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("connection %d rejected a valid owner row: %v", i, err)
 		}
+	}
+}
+
+// TestConcurrentFileWritesRespectDefaultBusyTimeout verifies that a default
+// file-backed SQLite resource enables WAL and busy_timeout on every pooled
+// connection so concurrent multi-connection writers serialize cleanly instead
+// of immediately failing with SQLITE_BUSY.
+func TestConcurrentFileWritesRespectDefaultBusyTimeout(t *testing.T) {
+	r, err := Open(Config{Path: filepath.Join(t.TempDir(), "concurrent.db"), MaxOpen: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Pool().Close() }()
+	ctx := context.Background()
+	if _, err := r.Pool().ExecContext(ctx, "CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := uow.NewManager(r, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         50 * time.Millisecond,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{ID: "alice", Kind: "user"}, "tenant-a", true
+	})
+	boundCtx, err := resolver.Bind(ctx, scope.ScopeRef{TenantID: "tenant-a", Kind: "tenant", ID: "tenant-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	const workers, perWorker = 8, 10
+	errs := make(chan error, workers*perWorker)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < perWorker; i++ {
+				err := m.Within(boundCtx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+					ex, err := database.Current(c)
+					if err != nil {
+						return err
+					}
+					_, err = ex.Exec(c, "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", fmt.Sprintf("k-%d-%d", w, i), i)
+					return err
+				})
+				if err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent file-backed SQLite write failed: %v", err)
+	}
+	var count int
+	if err := r.Pool().QueryRowContext(ctx, "SELECT COUNT(*) FROM kv").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != workers*perWorker {
+		t.Fatalf("committed rows = %d, want %d", count, workers*perWorker)
 	}
 }

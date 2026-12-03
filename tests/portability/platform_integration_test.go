@@ -146,6 +146,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_idempotency_results",
 			"pangolin_events_inbox",
 			"pangolin_events_outbox",
+			"pangolin_events_queue_counters",
 			"pangolin_organization_restrictions",
 			"pangolin_organization_scope_grants",
 			"pangolin_organization_owners",
