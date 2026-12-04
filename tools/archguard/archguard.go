@@ -309,7 +309,56 @@ func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath stri
 				Remediation: "depend on domain/application ports and persistence/uow instead of concrete DB drivers or transport adapters",
 			})
 		}
+
+		// Rule: optional business modules (objecttags, objectversioning) must stay
+		// strictly decoupled from sibling optional modules outside dedicated bridge packages.
+		if msg, rem := checkModuleBridgeIsolation(relSlash, imp, modulePath); msg != "" {
+			*out = append(*out, Violation{
+				Rule:        "MODULE_BRIDGE_ISOLATION",
+				File:        relSlash,
+				Line:        line,
+				Message:     msg,
+				Remediation: rem,
+			})
+		}
 	}
+}
+
+func checkModuleBridgeIsolation(relSlash, imp, modulePath string) (string, string) {
+	prefix := strings.TrimSuffix(modulePath, "/")
+	if prefix == "" {
+		return "", ""
+	}
+	inObjectTagsCore := (relSlash == "modules/objecttags" || strings.HasPrefix(relSlash, "modules/objecttags/")) &&
+		!strings.HasPrefix(relSlash, "modules/objecttags/sharelink/")
+	if inObjectTagsCore {
+		for _, forbidden := range []string{
+			prefix + "/modules/sharelink",
+			prefix + "/modules/objectversioning",
+			prefix + "/platform/blob",
+		} {
+			if imp == forbidden || strings.HasPrefix(imp, forbidden+"/") {
+				return fmt.Sprintf("objecttags core imports sibling optional module %q", imp),
+					"keep cross-module integrations inside dedicated bridge packages (e.g. modules/objecttags/sharelink)"
+			}
+		}
+	}
+
+	inObjectVersioningCore := (relSlash == "modules/objectversioning" || strings.HasPrefix(relSlash, "modules/objectversioning/")) &&
+		!strings.HasPrefix(relSlash, "modules/objectversioning/blob/")
+	if inObjectVersioningCore {
+		for _, forbidden := range []string{
+			prefix + "/platform/blob",
+			prefix + "/modules/objecttags",
+			prefix + "/modules/sharelink",
+		} {
+			if imp == forbidden || strings.HasPrefix(imp, forbidden+"/") {
+				return fmt.Sprintf("objectversioning core imports sibling optional module %q", imp),
+					"keep cross-module integrations inside dedicated bridge packages (e.g. modules/objectversioning/blob)"
+			}
+		}
+	}
+	return "", ""
 }
 
 func isForbiddenInDomain(imp, modulePath string) bool {

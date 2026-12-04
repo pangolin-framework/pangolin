@@ -59,6 +59,18 @@ func badSeed(e E) {
 	e.Exec("INSERT INTO categories(code) VALUES ($1) ON CONFLICT DO NOTHING")
 }
 `)
+	write("modules/objecttags/bad.go", `package objecttags
+import _ "example.com/app/modules/sharelink"
+`)
+	write("modules/objecttags/sharelink/ok.go", `package sharelink
+import _ "example.com/app/modules/sharelink"
+`)
+	write("modules/objectversioning/bad.go", `package objectversioning
+import _ "example.com/app/platform/blob"
+`)
+	write("modules/objectversioning/blob/ok.go", `package blob
+import _ "example.com/app/platform/blob"
+`)
 	violations, err := archguard.Check(archguard.Config{
 		RootDir:          root,
 		ModulePath:       "example.com/app",
@@ -92,6 +104,9 @@ func badSeed(e E) {
 	}
 	if gotRules["SEED_NO_DIALECT_SQL"] != 1 {
 		t.Fatalf("expected 1 SEED_NO_DIALECT_SQL, got %+v", gotRules)
+	}
+	if gotRules["MODULE_BRIDGE_ISOLATION"] != 2 {
+		t.Fatalf("expected 2 MODULE_BRIDGE_ISOLATION, got %+v", gotRules)
 	}
 }
 

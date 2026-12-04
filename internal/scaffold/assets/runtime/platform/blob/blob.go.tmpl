@@ -103,6 +103,16 @@ type MetadataStore interface {
 // Returning a negative value means unlimited; returning ErrQuotaExceeded denies.
 type QuotaChecker func(ctx context.Context, tenantID, quotaFeature string) (int64, error)
 
+// OverwritePolicy is an optional hook invoked by Container.Overwrite when
+// replacing an existing committed blob. When nil (default), Overwrite marks
+// the previous object for deletion (in-place replacement). Returning
+// preserveOld=true retains the previous physical storage key (for example, so
+// modules/objectversioning/blob can archive historical snapshots and reclaim
+// them later on prune).
+type OverwritePolicy interface {
+	BeforeOverwrite(ctx context.Context, existing, replacement Object) (preserveOld bool, err error)
+}
+
 // ContainerConfig declares one named Blob Container.
 type ContainerConfig struct {
 	Name           string
@@ -136,6 +146,7 @@ type Registry struct {
 	defaultProvider Provider
 	store           MetadataStore
 	quota           QuotaChecker
+	overwritePolicy OverwritePolicy
 	now             func() time.Time
 
 	mu         sync.RWMutex
@@ -148,6 +159,11 @@ type RegistryOption func(*Registry)
 // WithQuotaChecker attaches a tenant plan quota resolver (e.g. features.PlanEvaluator.GetNumericForTenant).
 func WithQuotaChecker(fn QuotaChecker) RegistryOption {
 	return func(r *Registry) { r.quota = fn }
+}
+
+// WithOverwritePolicy attaches an optional OverwritePolicy hook (nil = default in-place overwrite).
+func WithOverwritePolicy(p OverwritePolicy) RegistryOption {
+	return func(r *Registry) { r.overwritePolicy = p }
 }
 
 // WithClock overrides the clock used for staging TTL and GC timestamps.
@@ -401,6 +417,50 @@ func (c *Container) Open(ctx context.Context, id string) (Object, io.ReadCloser,
 		return Object{}, nil, err
 	}
 	return obj, rc, nil
+}
+
+// Provider returns the physical storage Provider bound to this container.
+func (c *Container) Provider() Provider { return c.provider }
+
+// Overwrite replaces an existing committed blob with new content. If an
+// OverwritePolicy is attached to the Registry and returns preserveOld=true,
+// the previous physical object is kept intact instead of marked deleting.
+func (c *Container) Overwrite(ctx context.Context, existingID, logicalName, contentType string, r io.Reader) (Object, error) {
+	if ctx == nil || strings.TrimSpace(existingID) == "" || strings.TrimSpace(logicalName) == "" || r == nil {
+		return Object{}, ErrInvalid
+	}
+	tenantID, scopeKind, scopeID, err := c.owner(ctx)
+	if err != nil {
+		return Object{}, err
+	}
+	existing, found, err := c.registry.store.Get(ctx, existingID, c.cfg.Name, tenantID, scopeKind, scopeID)
+	if err != nil {
+		return Object{}, err
+	}
+	if !found || existing.State != StateCommitted {
+		return Object{}, ErrNotFound
+	}
+	staged, err := c.Stage(ctx, logicalName, contentType, r)
+	if err != nil {
+		return Object{}, err
+	}
+	replacement, err := c.Commit(ctx, staged.ID)
+	if err != nil {
+		return Object{}, err
+	}
+	preserveOld := false
+	if c.registry.overwritePolicy != nil {
+		preserveOld, err = c.registry.overwritePolicy.BeforeOverwrite(ctx, existing, replacement)
+		if err != nil {
+			return Object{}, err
+		}
+	}
+	if !preserveOld {
+		if _, err := c.registry.store.MarkDeleting(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID); err != nil {
+			return Object{}, err
+		}
+	}
+	return replacement, nil
 }
 
 // MarkDeleting marks an object for deletion (safe inside a UOW transaction);

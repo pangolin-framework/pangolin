@@ -103,6 +103,14 @@ DO $$ BEGIN
     CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
   END IF;
 END $$;
+DROP SCHEMA IF EXISTS pangolin_tenantdb CASCADE;
+DROP SCHEMA IF EXISTS pangolin_definitions CASCADE;
+DROP SCHEMA IF EXISTS pangolin_processmanager CASCADE;
+DROP SCHEMA IF EXISTS pangolin_workflow CASCADE;
+DROP SCHEMA IF EXISTS pangolin_objectversioning CASCADE;
+DROP SCHEMA IF EXISTS pangolin_objecttags CASCADE;
+DROP SCHEMA IF EXISTS pangolin_sequence CASCADE;
+DROP SCHEMA IF EXISTS pangolin_statemachine CASCADE;
 DROP SCHEMA IF EXISTS pangolin_sharelink CASCADE;
 DROP SCHEMA IF EXISTS pangolin_webhook CASCADE;
 DROP SCHEMA IF EXISTS pangolin_blob CASCADE;
@@ -150,6 +158,20 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		db.SetMaxOpenConns(8)
 
 		tables := []string{
+			"pangolin_tenantdb_databases",
+			"pangolin_definitions_entries",
+			"pangolin_processmanager_instances",
+			"pangolin_workflow_errors",
+			"pangolin_workflow_subscriptions",
+			"pangolin_workflow_events",
+			"pangolin_workflow_instances",
+			"pangolin_objectversioning_pins",
+			"pangolin_objectversioning_labels",
+			"pangolin_objectversioning_versions",
+			"pangolin_objecttags_links",
+			"pangolin_objecttags_tags",
+			"pangolin_sequence_sequences",
+			"pangolin_statemachine_history",
 			"pangolin_sharelink_links",
 			"pangolin_webhook_deliveries",
 			"pangolin_webhook_subscriptions",

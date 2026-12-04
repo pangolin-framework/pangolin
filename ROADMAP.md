@@ -98,12 +98,12 @@
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|
-| **狀態機（State Machine）** | 宣告式狀態圖（States / Triggers / Guard / 權限 / OnEntry & OnExit）與啟動期圖形檢查；非法轉換回傳結構化原因；狀態變更、遷移歷史與業務資料同一 UOW 交易落盤並發事件；支援反查當前可執行轉換清單 | **100% 自建（零外部依賴）** | 規劃中 |
-| **發號機（`SequenceCodes` + `SerialNumber`）** | 雙層設計：<br>1. **程式定義序列（`SequenceCodes`）**：如 `M-{yyyy}-{seq:4}`，期間由最細日期欄位自動推導、依租戶時區計算、計數隨呼叫端 UOW 提交或回滾、支援 `Widen`/`Throw` 溢位策略<br>2. **租戶自組里程表發號機（`SerialNumber`）**：結構化片段清單（常值／日期／`CodeSet` 與 `ContextValue` 欄位／數字・英文・自訂符號盤），所有盤等價單一 `int64` 計數、定義存於 Settings（Host G 層／租戶 T 層整棵取代＋Revision 失效） | **100% 自建（純 stdlib + `platform/settings` + `uow`）** | 規劃中 |
-| **物件標籤（`ObjectTags`）** | 兩張表無 FK（租戶共用標籤目錄＋多型指派）；標籤權限（`View`/`Manage`）與資源可見性嚴格解耦；區分內部存取範圍（`DataAccessScope`）與跨區間分享範圍（`CrossBoundaryAccessScope`，與分享碼走獨立橋接模組）；支援前向篩選、一句 SQL 取整頁標籤（防 N+1）、跨型別反查與定期清孤兒 | **100% 自建**（透過 `QuerySpec` / `persistence/bob` 子查詢對接） | 規劃中 |
-| **物件版本（`ObjectVersioning`）** | 三張表無 FK（線性序號快照／具名 Label 如 `published`／案件 Pin 引用）；只在明確操作產版（`Commit`/`Publish`/`Restore`）不攔存檔；支援 `CollectionKey` 排序正規化 JSON + SHA-256 去重、樹狀扁平節點 diff、`Reconciler` 子集合對帳還原、依生效時間（As-Of）取版、受保護版本（最新版／Label／Pin／EffectiveFrom）免修剪與週期修剪；檔案覆寫留版採獨立橋接模組 | **100% 自建（純 stdlib + 泛型 `Reconciler`）** | 規劃中 |
-| **長流程（Workflow）與流程管理（Process Manager / Saga）** | **先定義中立契約**（`IWorkflowRuntime`/`IWorkflowStore`、`IProcessManager`/`IProcessInstance`）：單體多步驟持久化暫停／等待事件與時間／單步退回，以及跨服務事件驅動 Saga（Correlation ID、逾時、補償、同租戶推進） | **中立契約 + 預設輕量 DB-backed 引擎自建**（建於 `uow` + `outbox`/`inbox` + `jobs`）；外部重型引擎（如 Temporal `go.temporal.io/sdk`）保留為**獨立 sub-module 橋接** | 規劃中 |
-| **多服務部署與進階多租戶** | 1. 下游呼叫安全傳遞原請求身分／租戶／語言／Trace<br>2. **Dynamic Definition Store**：多服務共用平台 DB 時依服務命名空間寫入各自權限／設定／功能／多語系定義，互不覆蓋<br>3. **Per-Tenant 獨立 DB 路由**：共享與獨立 DB 混合部署、有界 Pool Cache 與逐 DB 遷移／種子<br>4. **實體擴充欄位（`ObjectExtensionManager`）**：建於 `domain.ExtraProperties`，不改模組原始碼宣告式擴充欄位與驗證 | **100% 自建** | 規劃中 |
+| **狀態機（State Machine）** | 宣告式狀態圖（States / Triggers / Guard / 權限 / OnEntry & OnExit）與啟動期圖形檢查；非法轉換回傳結構化原因；狀態變更、遷移歷史與業務資料同一 UOW 交易落盤並發事件；支援反查當前可執行轉換清單 | **100% 自建（零外部依賴）** | 已實作（`0.5.0-dev`） |
+| **發號機（`SequenceCodes` + `SerialNumber`）** | 雙層設計：<br>1. **程式定義序列（`SequenceCodes`）**：如 `M-{yyyy}-{seq:4}`，期間由最細日期欄位自動推導、依租戶時區計算、計數隨呼叫端 UOW 提交或回滾、支援 `Widen`/`Throw` 溢位策略<br>2. **租戶自組里程表發號機（`SerialNumber`）**：結構化片段清單（常值／日期／`CodeSet` 與 `ContextValue` 欄位／數字・英文・自訂符號盤），所有盤等價單一 `int64` 計數、定義存於 Settings（Host G 層／租戶 T 層整棵取代＋Revision 失效） | **100% 自建（純 stdlib + `platform/settings` + `uow`）** | 已實作（`0.5.0-dev`） |
+| **物件標籤（`ObjectTags`）** | 兩張表無 FK（租戶共用標籤目錄＋多型指派）；標籤權限（`View`/`Manage`）與資源可見性嚴格解耦；區分內部存取範圍（`DataAccessScope`）與跨區間分享範圍（`CrossBoundaryAccessScope`，與分享碼走獨立橋接模組）；支援前向篩選、一句 SQL 取整頁標籤（防 N+1）、跨型別反查與定期清孤兒 | **100% 自建**（透過 `QuerySpec` / `persistence/bob` 子查詢對接） | 已實作（`0.5.0-dev`） |
+| **物件版本（`ObjectVersioning`）** | 三張表無 FK（線性序號快照／具名 Label 如 `published`／案件 Pin 引用）；只在明確操作產版（`Commit`/`Publish`/`Restore`）不攔存檔；支援 `CollectionKey` 排序正規化 JSON + SHA-256 去重、樹狀扁平節點 diff、`Reconciler` 子集合對帳還原、依生效時間（As-Of）取版、受保護版本（最新版／Label／Pin／EffectiveFrom）免修剪與週期修剪；檔案覆寫留版採獨立橋接模組 | **100% 自建（純 stdlib + 泛型 `Reconciler`）** | 已實作（`0.5.0-dev`） |
+| **長流程（Workflow）與流程管理（Process Manager / Saga）** | **先定義中立契約**（`IWorkflowRuntime`/`IWorkflowStore`、`IProcessManager`/`IProcessInstance`）：單體多步驟持久化暫停／等待事件與時間／單步退回，以及跨服務事件驅動 Saga（Correlation ID、逾時、補償、同租戶推進） | **中立契約 + 預設輕量 DB-backed 引擎自建**（建於 `uow` + `outbox`/`inbox` + `jobs`）；外部重型引擎（如 Temporal `go.temporal.io/sdk`）保留為**獨立 sub-module 橋接** | 已實作（`0.5.0-dev`） |
+| **多服務部署與進階多租戶** | 1. 下游呼叫安全傳遞原請求身分／租戶／語言／Trace<br>2. **Dynamic Definition Store**：多服務共用平台 DB 時依服務命名空間寫入各自權限／設定／功能／多語系定義，互不覆蓋<br>3. **Per-Tenant 獨立 DB 路由**：共享與獨立 DB 混合部署、有界 Pool Cache 與逐 DB 遷移／種子<br>4. **實體擴充欄位（`ObjectExtensionManager`）**：建於 `domain.ExtraProperties`，不改模組原始碼宣告式擴充欄位與驗證 | **100% 自建** | 已實作（`0.5.0-dev`） |
 
 ---
 

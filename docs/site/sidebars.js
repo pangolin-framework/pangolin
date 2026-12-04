@@ -58,11 +58,19 @@ module.exports = {manual: [
     'platform/i18n-and-timezones',
     'platform/blob-storage',
   ]},
+  {type: 'category', label: '業務文件與工作流', items: [
+    {type: 'doc', id: 'platform/state-machine', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'platform/serial-numbers', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'modules/object-tags', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'modules/object-versioning', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'modules/workflow-and-saga', className: 'pg-sidebar-new'},
+  ]},
   {type: 'category', label: '背景工作與維運', items: [
     'platform/jobs',
     'platform/observability',
     'platform/operations',
     'platform/backup-restore',
+    {type: 'doc', id: 'platform/multi-service-and-tenant-db', className: 'pg-sidebar-new'},
   ]},
   {type: 'category', label: '參考與疑難排解', items: [
     {type: 'category', label: 'pangolin CLI 參考', link: {type: 'doc', id: 'reference/cli'}, items: [
