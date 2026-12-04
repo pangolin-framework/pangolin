@@ -103,6 +103,11 @@ DO $$ BEGIN
     CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
   END IF;
 END $$;
+DROP SCHEMA IF EXISTS pangolin_sharelink CASCADE;
+DROP SCHEMA IF EXISTS pangolin_webhook CASCADE;
+DROP SCHEMA IF EXISTS pangolin_blob CASCADE;
+DROP SCHEMA IF EXISTS pangolin_features CASCADE;
+DROP SCHEMA IF EXISTS pangolin_i18n CASCADE;
 DROP SCHEMA IF EXISTS pangolin_deviceauth CASCADE;
 DROP SCHEMA IF EXISTS pangolin_apikey CASCADE;
 DROP SCHEMA IF EXISTS pangolin_identity CASCADE;
@@ -145,6 +150,22 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		db.SetMaxOpenConns(8)
 
 		tables := []string{
+			"pangolin_sharelink_links",
+			"pangolin_webhook_deliveries",
+			"pangolin_webhook_subscriptions",
+			"pangolin_jobs_cron_dispatches",
+			"pangolin_jobs_cron_states",
+			"pangolin_audit_archives",
+			"pangolin_audit_chain_links",
+			"pangolin_audit_chain_heads",
+			"pangolin_blob_objects",
+			"pangolin_features_tenant_overrides",
+			"pangolin_features_tenant_editions",
+			"pangolin_features_edition_features",
+			"pangolin_features_editions",
+			"pangolin_i18n_tenant_timezones",
+			"pangolin_i18n_overrides",
+			"pangolin_i18n_meta",
 			"pangolin_deviceauth_request_nonces",
 			"pangolin_deviceauth_challenges",
 			"pangolin_deviceauth_devices",

@@ -56,3 +56,13 @@ The `features` service itself holds no background goroutines or resources requir
 ## Next Steps
 
 Head to **[Scoped Memory Cache](cache.md)** to learn how business data caches can benefit from the same full Scope isolation and concurrent stampede protection (Singleflight).
+
+
+## Editions & Plans
+
+:::tip[New in v0.4.0]
+`v0.4.0` extends `platform/features` with cross-3-DB `platform/features/database` (migration `4700002_editions.sql`) and `platform/features/http` management endpoints.
+:::
+
+- Modules declare `Group` and typed `FeatureDefinition` (`Toggle`, `Numeric`, `Selection`, bounds/custom `Validator`, i18n keys, and optional required `Permission`) via `features.NewDefinitionBuilder()`.
+- `features.PlanEvaluator` resolves values in `Default < Edition < Tenant` order while always evaluating security permissions first, and exposes `RequireFeature`, `RequireQuota`, and `RequireFeatureMiddleware`.

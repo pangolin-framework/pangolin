@@ -104,3 +104,14 @@ Many systems write "operation audits" and "login/permission denial logs" to the 
 ## Next Steps
 
 Your security and entrypoint defenses are now in place! Next, move into event-driven architecture: start with **[Using Integration Events](../events/integration-events.mdx)**, then learn **[Assembling Reliable Event Delivery](../events/reliable-delivery.md)**.
+
+
+## SHA-256 Hash-Chain, Retention Archival & Query/Export API
+
+:::tip[New in v0.4.0]
+`v0.4.0` extends `platform/audit` with optional SHA-256 hash chaining (migration `4700004_audit_chain.sql`), tamper verification, verify-before-delete archival, deduplicated read self-auditing, and `platform/audit/http` endpoints.
+:::
+
+- **`audit.Manager`**: with `audit.WithHashChain(true)`, atomically links every audit record per tenant into a deterministic SHA-256 chain across PostgreSQL, MySQL 8.4, and SQLite (`_txlock=immediate`); `VerifyChain` detects any row tampering or sequence gap.
+- **Verify-Before-Delete Archival (`ArchiveBefore`)**: exports records to `ArchiveSink`, reads them back to verify row-by-row SHA-256 integrity, and only then deletes archived rows and writes a chained boundary anchor in a single transaction.
+- **Query, Export & Self-Auditing**: `Query`, `Export` (`jsonl`/`csv`), and `platform/audit/http` record audit reads with short-window deduplication.

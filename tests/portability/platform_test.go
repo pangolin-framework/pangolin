@@ -1,6 +1,7 @@
 package portability_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -31,13 +33,23 @@ import (
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
+	"github.com/pangolin-framework/pangolin/modules/sharelink"
+	shdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
+	"github.com/pangolin-framework/pangolin/modules/webhook"
+	whdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/platform/blob"
+	blobdb "github.com/pangolin-framework/pangolin/platform/blob/database"
 	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/features"
+	featdb "github.com/pangolin-framework/pangolin/platform/features/database"
+	"github.com/pangolin-framework/pangolin/platform/i18n"
+	i18ndb "github.com/pangolin-framework/pangolin/platform/i18n/database"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
 	"github.com/pangolin-framework/pangolin/platform/settings"
@@ -104,6 +116,13 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"identity":     iddb.MigrationsFor(dialect.Engine),
 		"apikey":       apikeydb.MigrationsFor(dialect.Engine),
 		"deviceauth":   devdb.MigrationsFor(dialect.Engine),
+		"i18n":         i18ndb.MigrationsFor(dialect.Engine),
+		"features":     featdb.MigrationsFor(dialect.Engine),
+		"blob":         blobdb.MigrationsFor(dialect.Engine),
+		"audit-chain":  audit.ChainMigrationsFor(dialect.Engine),
+		"jobs-cron":    jobsdb.CronMigrationsFor(dialect.Engine),
+		"webhook":      whdb.MigrationsFor(dialect.Engine),
+		"sharelink":    shdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -119,8 +138,15 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "identity", DependsOn: []string{"settings"}, Directory: "identity"},
 		{Module: "apikey", DependsOn: []string{"identity"}, Directory: "apikey"},
 		{Module: "deviceauth", DependsOn: []string{"apikey"}, Directory: "deviceauth"},
+		{Module: "i18n", DependsOn: []string{"deviceauth"}, Directory: "i18n"},
+		{Module: "features", DependsOn: []string{"i18n"}, Directory: "features"},
+		{Module: "blob", DependsOn: []string{"features"}, Directory: "blob"},
+		{Module: "audit-chain", DependsOn: []string{"blob"}, Directory: "audit-chain"},
+		{Module: "jobs-cron", DependsOn: []string{"audit-chain"}, Directory: "jobs-cron"},
+		{Module: "webhook", DependsOn: []string{"jobs-cron"}, Directory: "webhook"},
+		{Module: "sharelink", DependsOn: []string{"webhook"}, Directory: "sharelink"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4600001, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4700007, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -912,6 +938,171 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := devSvc.Revoke(aliceCtx, nil, dev.ID); err != nil {
 		t.Fatalf("[%s] deviceauth Revoke: %v", h.Name, err)
+	}
+
+	// 14. Neutral platform/i18n/database (4700001: overrides + tenant timezone)
+	i18nStore, err := i18ndb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] i18ndb.NewStore: %v", h.Name, err)
+	}
+	if err := i18nStore.SetOverride(ctx, i18n.Override{
+		TenantID: tenantID, Resource: "app", Locale: "zh-Hant", Key: "welcome", Value: "歡迎",
+	}); err != nil {
+		t.Fatalf("[%s] i18n SetOverride: %v", h.Name, err)
+	}
+	if err := i18nStore.SetTenantTimezone(ctx, tenantID, "Asia/Taipei"); err != nil {
+		t.Fatalf("[%s] i18n SetTenantTimezone: %v", h.Name, err)
+	}
+	if tz, ok, err := i18nStore.GetTenantTimezone(ctx, tenantID); err != nil || !ok || tz != "Asia/Taipei" {
+		t.Fatalf("[%s] i18n GetTenantTimezone: %q %v %v", h.Name, tz, ok, err)
+	}
+
+	// 15. Neutral platform/features/database (4700002: Editions + Default < Edition < Tenant)
+	featStore, err := featdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] featdb.NewStore: %v", h.Name, err)
+	}
+	featReg, err := features.NewDefinitionBuilder().
+		AddGroup(features.Group{Name: "storage"}).
+		Add(features.FeatureDefinition{Name: "storage.max_bytes", Group: "storage", Kind: features.Numeric, DefaultValue: "100"}).
+		Build()
+	if err != nil {
+		t.Fatalf("[%s] features Build: %v", h.Name, err)
+	}
+	if err := featStore.UpsertEdition(ctx, features.Edition{
+		ID: "ed-pro", Code: "pro", DisplayName: "Pro",
+		Features: map[string]string{"storage.max_bytes": "1024"},
+	}); err != nil {
+		t.Fatalf("[%s] UpsertEdition: %v", h.Name, err)
+	}
+	if err := featStore.AssignTenantEdition(ctx, tenantID, "ed-pro"); err != nil {
+		t.Fatalf("[%s] AssignTenantEdition: %v", h.Name, err)
+	}
+	planEval, err := features.NewPlanEvaluator(featReg, featStore, nil)
+	if err != nil {
+		t.Fatalf("[%s] NewPlanEvaluator: %v", h.Name, err)
+	}
+	if lim, err := planEval.GetNumeric(aliceCtx, "storage.max_bytes"); err != nil || lim != 1024 {
+		t.Fatalf("[%s] PlanEvaluator GetNumeric = %d, err=%v", h.Name, lim, err)
+	}
+
+	// 16. Neutral platform/blob/database (4700003: Stage -> Commit -> Open -> Usage -> MarkDeleting -> Orphan GC)
+	blobMeta, err := blobdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] blobdb.NewStore: %v", h.Name, err)
+	}
+	blobReg, err := blob.NewRegistry(blob.NewMemoryProvider(), blobMeta,
+		blob.WithQuotaChecker(planEval.GetNumericForTenant),
+	)
+	if err != nil {
+		t.Fatalf("[%s] blob.NewRegistry: %v", h.Name, err)
+	}
+	if err := blobReg.Register(blob.ContainerConfig{Name: "docs", QuotaFeature: "storage.max_bytes"}); err != nil {
+		t.Fatalf("[%s] blob Register: %v", h.Name, err)
+	}
+	docsCont, _ := blobReg.Container("docs")
+	stagedBlob, err := docsCont.Stage(aliceCtx, "hello.txt", "text/plain", bytes.NewBufferString("portability-blob"))
+	if err != nil {
+		t.Fatalf("[%s] blob Stage: %v", h.Name, err)
+	}
+	if _, err := docsCont.Commit(aliceCtx, stagedBlob.ID); err != nil {
+		t.Fatalf("[%s] blob Commit: %v", h.Name, err)
+	}
+	_, brc, err := docsCont.Open(aliceCtx, stagedBlob.ID)
+	if err != nil {
+		t.Fatalf("[%s] blob Open: %v", h.Name, err)
+	}
+	blobData, _ := io.ReadAll(brc)
+	_ = brc.Close()
+	if string(blobData) != "portability-blob" {
+		t.Fatalf("[%s] blob payload mismatch: %q", h.Name, blobData)
+	}
+	if _, err := docsCont.MarkDeleting(aliceCtx, stagedBlob.ID); err != nil {
+		t.Fatalf("[%s] blob MarkDeleting: %v", h.Name, err)
+	}
+	if gcRep, err := blobReg.CollectOrphans(ctx, 20); err != nil || gcRep.Deleted != 1 {
+		t.Fatalf("[%s] blob CollectOrphans: %+v err=%v", h.Name, gcRep, err)
+	}
+
+	// 17. Neutral platform/audit Hash-Chain (4700004: Record + VerifyChain)
+	auditMgr, err := audit.NewManager(h.AuthorityDB, dialect, audit.WithHashChain(true))
+	if err != nil {
+		t.Fatalf("[%s] audit.NewManager: %v", h.Name, err)
+	}
+	for i := range 2 {
+		if _, err := auditMgr.Record(aliceCtx, audit.Record{
+			Action: "port.check", Resource: fmt.Sprintf("res:%d", i), Result: "ok", Trace: "tr-port",
+		}); err != nil {
+			t.Fatalf("[%s] auditMgr.Record %d: %v", h.Name, i, err)
+		}
+	}
+	if chainRep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !chainRep.Valid || chainRep.VerifiedCount != 2 {
+		t.Fatalf("[%s] auditMgr.VerifyChain: %+v err=%v", h.Name, chainRep, err)
+	}
+
+	// 18. Neutral platform/jobs/database CronStore (4700005: idempotent dispatch & watermark)
+	cronStore, err := jobsdb.NewCronStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] jobsdb.NewCronStore: %v", h.Name, err)
+	}
+	fireAt := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	fresh, err := cronStore.MarkDispatched(ctx, "daily-report", tenantID, fireAt, "cron:daily-report:"+tenantID+":1")
+	if err != nil || !fresh {
+		t.Fatalf("[%s] cronStore.MarkDispatched 1: fresh=%v err=%v", h.Name, fresh, err)
+	}
+	dup, err := cronStore.MarkDispatched(ctx, "daily-report", tenantID, fireAt, "cron:daily-report:"+tenantID+":1")
+	if err != nil || dup {
+		t.Fatalf("[%s] cronStore.MarkDispatched dup expected false: dup=%v err=%v", h.Name, dup, err)
+	}
+	if last, ok, err := cronStore.GetLastFired(ctx, "daily-report", tenantID); err != nil || !ok || !last.Equal(fireAt) {
+		t.Fatalf("[%s] cronStore.GetLastFired: %v %v %v", h.Name, last, ok, err)
+	}
+
+	// 19. Neutral modules/webhook/database (4700006: create, rotate, publish, prune)
+	whStore, err := whdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] whdb.NewStore: %v", h.Name, err)
+	}
+	whReg, _ := webhook.NewEventRegistry(webhook.EventDefinition{Name: "port.ping", Version: "v1"})
+	whSvc, err := webhook.NewService(whReg, whStore, webhook.DefaultDeliveryPolicy())
+	if err != nil {
+		t.Fatalf("[%s] webhook.NewService: %v", h.Name, err)
+	}
+	whSub, _, err := whSvc.CreateSubscription(aliceCtx, "https://hooks.example.com/port", []string{"port.ping"})
+	if err != nil {
+		t.Fatalf("[%s] webhook CreateSubscription: %v", h.Name, err)
+	}
+	if _, _, err := whSvc.RotateSecret(aliceCtx, whSub.ID, time.Hour); err != nil {
+		t.Fatalf("[%s] webhook RotateSecret: %v", h.Name, err)
+	}
+	if cnt, err := whSvc.Publish(aliceCtx, "port.ping", json.RawMessage(`{"ok":true}`)); err != nil || cnt != 1 {
+		t.Fatalf("[%s] webhook Publish: cnt=%d err=%v", h.Name, cnt, err)
+	}
+
+	// 20. Neutral modules/sharelink/database (4700007: create, atomic redeem, revoke)
+	shStore, err := shdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] shdb.NewStore: %v", h.Name, err)
+	}
+	shSvc, err := sharelink.NewService(shStore)
+	if err != nil {
+		t.Fatalf("[%s] sharelink.NewService: %v", h.Name, err)
+	}
+	shLink, shTok, err := shSvc.Create(aliceCtx, sharelink.CreateRequest{
+		ResourceType: "doc", ResourceID: "d-1", AllowedActions: []string{"read"},
+		AllowAnonymous: true, MaxUses: 1, TTL: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("[%s] sharelink Create: %v", h.Name, err)
+	}
+	if g, err := shSvc.Redeem(ctx, shTok, "read"); err != nil || g.RemainingUses != 0 {
+		t.Fatalf("[%s] sharelink Redeem 1: %+v err=%v", h.Name, g, err)
+	}
+	if _, err := shSvc.Redeem(ctx, shTok, "read"); !errors.Is(err, sharelink.ErrUsageExhausted) {
+		t.Fatalf("[%s] sharelink Redeem 2 expected ErrUsageExhausted, got %v", h.Name, err)
+	}
+	if err := shSvc.Revoke(aliceCtx, shLink.ID); err != nil {
+		t.Fatalf("[%s] sharelink Revoke: %v", h.Name, err)
 	}
 }
 

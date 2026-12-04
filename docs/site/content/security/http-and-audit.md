@@ -104,3 +104,14 @@ getBook, err := transport.QueryEndpoint(endpoints, func(ctx context.Context, in 
 ## 下一步
 
 安全與入口防線全部就位！接下來進入事件驅動架構：先從 **[使用 Integration Event](../events/integration-events.mdx)** 開始，再學會 **[組裝可靠事件配送](../events/reliable-delivery.md)**。
+
+
+## SHA-256 Hash-Chain 防篡改、保留期歸檔與查詢匯出 API
+
+:::tip[New in v0.4.0]
+`v0.4.0` 擴充 `platform/audit` 支援可選 SHA-256 Hash-Chain（遷移 `4700004_audit_chain.sql`）、驗鏈、先校驗後刪除之保留期歸檔、審計讀取自我稽核去重，以及 `platform/audit/http` 查詢／匯出端點。
+:::
+
+- **`audit.Manager`**：啟用 `audit.WithHashChain(true)` 後於同一交易鎖定租戶鏈頭並串接 SHA-256 雜湊鏈（跨 PostgreSQL／MySQL 8.4／SQLite，SQLite 搭配 `_txlock=immediate` 保序）；呼叫 `VerifyChain` 可立即偵測任何列篡改或序號缺口。
+- **先驗證再刪除歸檔（`ArchiveBefore`）**：將超期紀錄寫出至 `ArchiveSink` 後**先讀回逐列校驗 SHA-256**，確認無誤才在同一交易內刪除舊列並寫入銜接雜湊鏈的邊界錨點事件。
+- **查詢／匯出與自我稽核**：`Query`、`Export`（`jsonl`／`csv`）與 `platform/audit/http` 自動以短時間窗去重記錄稽核讀取行為，避免分頁翻查造成稽核風暴。

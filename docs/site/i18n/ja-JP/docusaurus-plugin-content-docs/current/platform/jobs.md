@@ -147,3 +147,14 @@ panGOlin は無制限なキューを拒否するため、すべてのパラメ�
 
 - **[オブザーバビリティとヘルスチェック](observability.mdx)** へ進み、バックグラウンドジョブと API 間の完全なトレース追跡とキュー滞留アラートの監視方法を学びましょう。
 - 容量上限 429 や Broker 切断が発生した際の緊急対応は **[容量・停止・復旧](operations.md)** を参照してください。
+
+
+## 5 フィールド Cron・タイムゾーン／DST・テナント別展開
+
+:::tip[New in v0.4.0]
+`v0.4.0` では `platform/jobs` に純標準ライブラリ製 5 フィールド Cron パーサ（`robfig/cron` 不使用）と `CronScheduler`、および 3 データベース対応 `CronStore`（マイグレーション `4700005_jobs_cron.sql`）を追加しました。
+:::
+
+- **IANA タイムゾーンと DST 対応**：`jobs.ParseCron` と `CronSchedule.Next(after, loc)` は夏時間のスキップ・重複を正確に処理し、`@hourly`／`@daily`／`@weekly`／`@monthly`／`@yearly` にも対応します。
+- **Misfire とマルチインスタンス重複防止**：`MisfireSkip`・`MisfireFireOnce`・有界 `MisfireFireAll` に加え、`platform/lock.Locker` リーダー選出と冪等な `dispatch_key` で重複発火を防ぎます。
+- **テナント別障害分離ファンアウト**：`PerTenant: true` により各テナントのタイムゾーンと正確な `ScopeRef` で個別展開し、1 テナントの障害が他へ波及しません。

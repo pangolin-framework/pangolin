@@ -147,3 +147,14 @@ Call `store.Enqueue(work, job)` inside an authorized writable UOW callback:
 
 - Continue to **[Observability and Health Checks](observability.mdx)** to trace end-to-end flows between background jobs and APIs and monitor queue backlog alerts.
 - How do you respond to a full-capacity 429 or Broker outage? See **[Capacity, Shutdown, and Recovery](operations.md)**.
+
+
+## 5-Field Cron, Timezones/DST & Per-Tenant Fan-Out
+
+:::tip[New in v0.4.0]
+`v0.4.0` extends `platform/jobs` with a pure-stdlib 5-field Cron parser (no `robfig/cron`), leader-elected `CronScheduler`, and cross-3-DB `CronStore` (migration `4700005_jobs_cron.sql`).
+:::
+
+- **IANA Timezone & DST Safety**: `jobs.ParseCron` and `CronSchedule.Next(after, loc)` accurately handle spring-forward gaps and fall-back overlaps, plus standard `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly` macros.
+- **Misfire & Multi-Instance Deduplication**: supports `MisfireSkip`, `MisfireFireOnce`, and bounded `MisfireFireAll` with `platform/lock.Locker` leader election and idempotent `dispatch_key` guards.
+- **Per-Tenant Isolated Fan-Out**: when `PerTenant: true`, expands jobs per tenant timezone and exact `ScopeRef` with strict per-tenant failure isolation.

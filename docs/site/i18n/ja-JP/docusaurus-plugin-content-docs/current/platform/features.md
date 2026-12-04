@@ -56,3 +56,13 @@ panGOlin は `platform/features` において次の 2 つの保護を強制し�
 ## 次のステップ
 
 **[Scoped Memory Cache](cache.md)** へ進み、業務データのキャッシュにも同様の完全な Scope 分離と並列スタンピード防止（Singleflight）保護を適用する方法を学びましょう。
+
+
+## プラン・クォータ管理（Editions / Plans）
+
+:::tip[New in v0.4.0]
+`v0.4.0` では `platform/features` を拡張し、3 データベース対応の `platform/features/database`（マイグレーション `4700002_editions.sql`）と `platform/features/http` 管理エンドポイントを追加しました。
+:::
+
+- 各モジュールは `features.NewDefinitionBuilder()` で `Group` と型付き `FeatureDefinition`（`Toggle`・`Numeric`・`Selection`・バリデータ・多言語キー・必須 `Permission`）を宣言できます。
+- `features.PlanEvaluator` はセキュリティ権限を常に先に検証したうえで `Default < Edition < Tenant` の順に解決し、`RequireFeature`・`RequireQuota`・`RequireFeatureMiddleware` を提供します。
