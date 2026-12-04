@@ -1,0 +1,34 @@
+# v0.4.0 infrastructure overlay: Redis 7.4 and S3-compatible MinIO for real
+# integration testing of platform/cache/redis and platform/blob/s3.
+# Start with: docker compose -p pangolin-v04 -f deploy/compose/v04-infra.yaml up -d --wait
+services:
+  redis:
+    image: ${PANGOLIN_V04_REDIS_IMAGE:-redis:7.4-alpine}
+    restart: "no"
+    cpus: 0.5
+    mem_limit: 256m
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${PANGOLIN_V04_REDIS_PORT:-26379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  minio:
+    image: ${PANGOLIN_V04_MINIO_IMAGE:-minio/minio:RELEASE.2025-02-18T16-25-55Z}
+    restart: "no"
+    cpus: 0.5
+    mem_limit: 512m
+    environment:
+      MINIO_ROOT_USER: ${PANGOLIN_V04_S3_ACCESS_KEY:-pangolin}
+      MINIO_ROOT_PASSWORD: ${PANGOLIN_V04_S3_SECRET_KEY:-pangolin-local-secret}
+    command: ["server", "/data"]
+    ports:
+      - "127.0.0.1:${PANGOLIN_V04_S3_PORT:-29000}:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
