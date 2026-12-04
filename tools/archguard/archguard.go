@@ -69,6 +69,11 @@ type Config struct {
 	// Authorizer.Authorize, and RequirePermission. Populate it directly from
 	// policy.Registry.Codes().
 	DefinedPermissions []string
+	// DefinedI18nKeys, when non-empty, enables build-time missing translation
+	// key checking (rule I18N_KEY_MISSING) across calls to Localize(ctx, res, key)
+	// and T(ctx, res, key). Populate it directly from i18n.Manager.Keys()
+	// ("resource:key" entries).
+	DefinedI18nKeys []string
 }
 
 // DefaultAllowRawSQLDirs returns standard infrastructure paths allowed to
@@ -186,6 +191,12 @@ func Check(cfg Config) ([]Violation, error) {
 			definedPerms[trimmed] = struct{}{}
 		}
 	}
+	definedI18n := map[string]struct{}{}
+	for _, k := range cfg.DefinedI18nKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			definedI18n[trimmed] = struct{}{}
+		}
+	}
 
 	for _, dirKey := range dirOrder {
 		files := byDir[dirKey]
@@ -198,6 +209,9 @@ func Check(cfg Config) ([]Violation, error) {
 			}
 			if len(definedPerms) > 0 {
 				checkUndefinedPermissions(fset, pf, pkgConsts, cfg.ModulePath, definedPerms, &violations)
+			}
+			if len(definedI18n) > 0 {
+				checkMissingI18nKeys(fset, pf, pkgConsts, definedI18n, &violations)
 			}
 		}
 	}
@@ -1059,6 +1073,46 @@ func checkUndefinedPermissions(
 			Line:        line,
 			Message:     fmt.Sprintf("permission code %q is not declared in policy.Registry", code),
 			Remediation: "register the permission in a policy.DefinitionProvider, or annotate intentional dynamic checks with //archguard:allow-dynamic-permission reason=...",
+		})
+		return true
+	})
+}
+
+func checkMissingI18nKeys(
+	fset *token.FileSet,
+	pf parsedFile,
+	pkgConsts map[string]string,
+	defined map[string]struct{},
+	out *[]Violation,
+) {
+	ast.Inspect(pf.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 3 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || (sel.Sel.Name != "Localize" && sel.Sel.Name != "T") {
+			return true
+		}
+		res, ok1 := resolveStringArg(call.Args[1], pkgConsts)
+		key, ok2 := resolveStringArg(call.Args[2], pkgConsts)
+		if !ok1 || !ok2 || strings.TrimSpace(res) == "" || strings.TrimSpace(key) == "" {
+			return true
+		}
+		full := res + ":" + key
+		if _, exists := defined[full]; exists {
+			return true
+		}
+		line := fset.Position(call.Pos()).Line
+		if hasDirectiveNearLine(fset, pf.file.Comments, line, "archguard:allow-dynamic-i18n") {
+			return true
+		}
+		*out = append(*out, Violation{
+			Rule:        "I18N_KEY_MISSING",
+			File:        pf.relSlash,
+			Line:        line,
+			Message:     fmt.Sprintf("localization key %q is not defined in i18n resources", full),
+			Remediation: "add the key to the resource's VFS JSON bundle, or annotate intentional dynamic keys with //archguard:allow-dynamic-i18n reason=...",
 		})
 		return true
 	})
