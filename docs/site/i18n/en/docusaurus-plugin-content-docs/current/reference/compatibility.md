@@ -1,15 +1,15 @@
 ---
 title: Feature Compatibility & Support Boundaries
-description: Overview of all verified capabilities, three-database platform neutralization, toolchain versions, and explicit boundaries in panGOlin v0.4.0.
+description: Overview of all verified capabilities, three-database platform neutralization, toolchain versions, and explicit boundaries on the panGOlin v0.5.0-dev track.
 ---
 
-This page covers **panGOlin Framework v0.4.0** (released `v0.3.0`, `v0.2.0`, and `v0.1.0` matrices are preserved separately under **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher). Before adopting a capability in production, check its verified support boundaries below.
+This page covers the **panGOlin Framework v0.5.0-dev** development track (released `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` matrices are preserved separately under **`v0.4.0`**, **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher). Before adopting a capability in production, check its verified support boundaries below.
 
 ---
 
 ## 1. Core & Platform Capability Matrix
 
-| Capability | Delivered & Verified in v0.4.0 ✅ | Explicit Boundaries to Note Before Adoption ⚠️ |
+| Capability | Delivered & Verified on v0.5.0-dev (from v0.4.0) ✅ | Explicit Boundaries to Note Before Adoption ⚠️ |
 |---|---|---|
 | **Modules & Lifecycle** | Root type-dependency DAG, stable topological sort, three-stage Configure, graceful shutdown drain, `kernel/vfs` resource overlay | Runtime dynamic module hot-swapping is intentionally not supported |
 | **Dependency Injection (DI)** | Constructor auto-wiring, `AddSingleton` / `AddTransient` / `AddOperation`, generic `Resolve[T]`, `rt.OpenScope`, cross-module `Export`, explicit `Replace` tracking | Singletons must not capture Operation-scoped services; constructors must return concrete types |

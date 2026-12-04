@@ -64,9 +64,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 本版本（v0.4.0）支援現況
+## 本版本（v0.5.0-dev）支援現況
 
-本文件對應 **panGOlin Framework v0.4.0**（已發布版本 `v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中）。
+本文件對應 **panGOlin Framework v0.5.0-dev** 開發軌道（已發布版本 `v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中）。
 
 - **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
 - **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。

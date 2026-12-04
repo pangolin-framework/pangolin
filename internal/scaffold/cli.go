@@ -24,7 +24,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/module"
 )
 
-const Version = "0.4.0"
+const Version = "0.5.0-dev"
 
 type commandError struct {
 	message string
