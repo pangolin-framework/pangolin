@@ -176,7 +176,10 @@ func TestSettingsManagementHTTPComprehensive(t *testing.T) {
 				Inherit: true,
 				ListItemKey: func(raw json.RawMessage) (string, error) {
 					var m map[string]string
-					return m["id"], json.Unmarshal(raw, &m)
+					if err := json.Unmarshal(raw, &m); err != nil {
+						return "", err
+					}
+					return m["id"], nil
 				},
 				BeforeItemRemove: func(_ context.Context, _ settings.Layer, id string, _ json.RawMessage) error {
 					if id == "keep" {
