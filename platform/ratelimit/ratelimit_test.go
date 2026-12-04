@@ -503,4 +503,45 @@ func TestValidationAndHTTPLoginHelpers(t *testing.T) {
 	if err := mls.RecordSuccess(cancelled, "", "a", "s", DefaultLoginThrottlePolicy(), now); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+
+	// Extra edge coverage: error interface methods, explicit cost/burst, Validate branches, empty tenant loginKeys, RecordSuccess decrement.
+	type httpErr interface {
+		Code() string
+		HTTPStatus() int
+	}
+	if he, ok := ErrRateLimited.(httpErr); !ok || he.Code() != "RATE_LIMIT_EXCEEDED" || he.HTTPStatus() != http.StatusTooManyRequests {
+		t.Fatal("rateLimitError methods")
+	}
+	rCustom := Rule{Name: "custom", Dimension: DimensionGlobal, Algorithm: TokenBucket, Limit: 10, Burst: 15, Cost: 2, Window: time.Minute}
+	if rCustom.effectiveCost() != 2 || rCustom.effectiveBurst() != 15 {
+		t.Fatal("custom cost/burst")
+	}
+	for _, mod := range []func(*LoginThrottlePolicy){
+		func(p *LoginThrottlePolicy) { p.AccountSourceThreshold = 0 },
+		func(p *LoginThrottlePolicy) { p.SourceThreshold = 0 },
+		func(p *LoginThrottlePolicy) { p.AccountThreshold = 0 },
+	} {
+		p := DefaultLoginThrottlePolicy()
+		mod(&p)
+		if err := p.Validate(); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	// Empty tenant uses _global key; 2 attempts + RecordSuccess decrements counter cleanly.
+	_, _ = mls.Reserve(ctx, "", "acct", "1.1.1.1", DefaultLoginThrottlePolicy(), now)
+	_, _ = mls.Reserve(ctx, "", "acct", "1.1.1.1", DefaultLoginThrottlePolicy(), now)
+	if err := mls.RecordSuccess(ctx, "", "acct", "1.1.1.1", DefaultLoginThrottlePolicy(), now); err != nil {
+		t.Fatal(err)
+	}
+	// Dimension rules skipped when subject fields empty.
+	engAll, _ := NewEngine(NewMemoryStore(), []Rule{
+		{Name: "ed", Dimension: DimensionEdition, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
+		{Name: "tn", Dimension: DimensionTenant, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
+		{Name: "og", Dimension: DimensionOrganization, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
+		{Name: "us", Dimension: DimensionUser, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
+		{Name: "ip", Dimension: DimensionIP, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
+	})
+	if d, err := engAll.Allow(ctx, Subject{}); err != nil || !d.Allowed {
+		t.Fatal(d, err)
+	}
 }

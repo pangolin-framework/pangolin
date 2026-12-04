@@ -92,11 +92,14 @@ func (s *EphemeralStore) GetAndDelete(ctx context.Context, key string) ([]byte, 
 		return nil, false, cache.ErrInvalid
 	}
 	res, err := scriptGetAndDelete.Run(ctx, s.client, []string{s.k(key)}).Result()
-	if errors.Is(err, goredis.Nil) || res == nil {
+	if errors.Is(err, goredis.Nil) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if res == nil {
+		return nil, false, nil
 	}
 	switch v := res.(type) {
 	case string:

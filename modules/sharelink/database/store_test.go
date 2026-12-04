@@ -66,4 +66,37 @@ func TestSQLiteShareLinkStore(t *testing.T) {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
 		}
 	}
+	// ConsumeUse on missing, revoked, and expired links.
+	if _, err := st.ConsumeUse(ctx, "missing", now); !errors.Is(err, sharelink.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := st.ConsumeUse(ctx, "l1", now); !errors.Is(err, sharelink.ErrRevoked) {
+		t.Fatal(err)
+	}
+	expLink := link
+	expLink.ID = "l-exp"
+	expLink.TokenHash = sharelink.HashToken("tok-exp")
+	past := now.Add(-time.Minute)
+	expLink.ExpiresAt = &past
+	_ = st.Insert(ctx, expLink)
+	if _, err := st.ConsumeUse(ctx, "l-exp", now); !errors.Is(err, sharelink.ErrExpired) {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.GetByTokenHash(ctx, "no-such-hash"); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	// Closed DB errors.
+	_ = res.Pool().Close()
+	if _, _, err := st.GetByTokenHash(ctx, "x"); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.ConsumeUse(ctx, "l1", now); err == nil {
+		t.Fatal("expected error")
+	}
+	if err := st.Revoke(ctx, "t1", "tenant", "t1", "l1", now); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.ListByOwner(ctx, "t1", "tenant", "t1", "", ""); err == nil {
+		t.Fatal("expected error")
+	}
 }

@@ -86,6 +86,10 @@ func TestShareLinkHTTPHandlerCoverage(t *testing.T) {
 		{h, http.MethodPost, "/share-links", `{bad`, true, http.StatusBadRequest},
 		{h, http.MethodPost, "/share-links/redeem", `{bad`, false, http.StatusBadRequest},
 		{deniedH, http.MethodGet, "/share-links", "", true, http.StatusForbidden},
+		{deniedH, http.MethodPost, "/share-links", `{}`, true, http.StatusForbidden},
+		{deniedH, http.MethodDelete, "/share-links/x", "", true, http.StatusForbidden},
+		{h, http.MethodPost, "/share-links", `{"resource_type":""}`, true, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links/redeem", `{"token":"","action":""}`, false, http.StatusBadRequest},
 	} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
@@ -96,5 +100,17 @@ func TestShareLinkHTTPHandlerCoverage(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, rec.Code, tc.want)
 		}
+	}
+	// Closed DB triggers 500 on list & 400 on revoke error.
+	_ = res.Pool().Close()
+	recListErr := httptest.NewRecorder()
+	h.ServeHTTP(recListErr, httptest.NewRequest(http.MethodGet, "/share-links", nil).WithContext(ctx))
+	if recListErr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on closed DB list, got %d", recListErr.Code)
+	}
+	recRevErr := httptest.NewRecorder()
+	h.ServeHTTP(recRevErr, httptest.NewRequest(http.MethodDelete, "/share-links/x", nil).WithContext(ctx))
+	if recRevErr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on closed DB revoke, got %d", recRevErr.Code)
 	}
 }

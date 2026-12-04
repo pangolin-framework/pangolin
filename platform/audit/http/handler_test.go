@@ -79,4 +79,16 @@ func TestAuditHTTPHandlerCoverage(t *testing.T) {
 			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, rec.Code, tc.want)
 		}
 	}
+	// Closed DB triggers 500 error branches in queryRecords & verifyChain.
+	_ = res.Pool().Close()
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/audit/records"},
+		{http.MethodPost, "/audit/verify"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil).WithContext(ctx))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s on closed DB: got %d want 500", tc.method, tc.path, rec.Code)
+		}
+	}
 }

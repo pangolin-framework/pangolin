@@ -82,11 +82,29 @@ func TestWebhookHTTPHandlerCoverage(t *testing.T) {
 		{h, http.MethodPost, "/webhooks/subscriptions", `{bad`, http.StatusBadRequest},
 		{h, http.MethodPost, "/webhooks/subscriptions", `{"target_url":"http://127.0.0.1/x","events":["ev.1"]}`, http.StatusBadRequest},
 		{deniedH, http.MethodGet, "/webhooks/events", "", http.StatusForbidden},
+		{deniedH, http.MethodPost, "/webhooks/subscriptions", `{}`, http.StatusForbidden},
+		{deniedH, http.MethodGet, "/webhooks/subscriptions", "", http.StatusForbidden},
+		{deniedH, http.MethodPost, "/webhooks/subscriptions/x/rotate", `{}`, http.StatusForbidden},
+		{deniedH, http.MethodDelete, "/webhooks/subscriptions/x", "", http.StatusForbidden},
+		{deniedH, http.MethodGet, "/webhooks/subscriptions/x/deliveries", "", http.StatusForbidden},
 	} {
 		rec := httptest.NewRecorder()
 		tc.handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)).WithContext(ctx))
 		if rec.Code != tc.want {
 			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+	// Closed DB triggers 500 error branches.
+	_ = res.Pool().Close()
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/webhooks/subscriptions"},
+		{http.MethodDelete, "/webhooks/subscriptions/x"},
+		{http.MethodGet, "/webhooks/subscriptions/x/deliveries"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil).WithContext(ctx))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s on closed DB: got %d want 500", tc.method, tc.path, rec.Code)
 		}
 	}
 }

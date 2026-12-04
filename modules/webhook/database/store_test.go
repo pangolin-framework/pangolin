@@ -90,4 +90,30 @@ func TestSQLiteWebhookStore(t *testing.T) {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
 		}
 	}
+	if _, ok, err := st.GetSubscription(ctx, "t1", "missing"); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	if list, err := st.ListSubscriptionDeliveries(ctx, "t1", "s1", 0); err != nil || len(list) != 0 {
+		t.Fatal(list, err)
+	}
+	// Closed DB errors.
+	_ = res.Pool().Close()
+	if _, _, err := st.GetSubscription(ctx, "t1", "s1"); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.ListSubscriptions(ctx, "t1"); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.FindActiveSubscriptions(ctx, "t1", "a.b"); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.ListDueDeliveries(ctx, now, 10); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.ListSubscriptionDeliveries(ctx, "t1", "s1", 10); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := st.PruneDeliveries(ctx, now); err == nil {
+		t.Fatal("expected error")
+	}
 }
