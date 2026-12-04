@@ -8,7 +8,7 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.3.0-dev** (released `v0.2.0` and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.3.0** (earlier `v0.2.0` and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
 
 ---
 

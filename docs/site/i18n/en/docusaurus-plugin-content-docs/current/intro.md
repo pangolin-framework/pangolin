@@ -17,9 +17,9 @@ description: A modular application framework for Go engineers with explicit DI, 
 
 For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
 
-## Development Track (`v0.3.0-dev`)
+## Release Scope (`v0.3.0`)
 
-This documentation tracks **panGOlin Framework v0.3.0-dev** (the released `v0.2.0` and `v0.1.0` snapshots are preserved separately under **`v0.2.0`** and **`v0.1.0`** in the version switcher), building on the `v0.2.0` deliverables:
+This documentation covers **panGOlin Framework v0.3.0** (earlier `v0.2.0` and `v0.1.0` snapshots are preserved separately under **`v0.2.0`** and **`v0.1.0`** in the version switcher), building on the `v0.2.0` deliverables:
 
 - [Modular Resource Overlay (`kernel/vfs`)](fundamentals/vfs.md)
 - [`kernel/config` `EnvSource` naming styles](fundamentals/configuration.mdx)

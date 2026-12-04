@@ -5,10 +5,10 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (`0.3.0-dev`)
+## [0.3.0] - 2026-12-04
 
-Third minor release development line delivering ready-to-use authentication for users, devices, and systems, persistent KeyRing & envelope encryption, permissions & encrypted/locked settings management, HTTP hardening, single-tenant preset, and API versioning.
-See [docs/release-notes/0.3.0.md](docs/release-notes/0.3.0.md) and [docs/evidence/v0.3.0.md](docs/evidence/v0.3.0.md).
+Third minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering ready-to-use authentication for users, devices, and systems, persistent KeyRing & envelope encryption, permissions & encrypted/locked settings management, HTTP hardening, single-tenant preset, API versioning, and 18 `v0.2.0` audit defect remediations.
+See [docs/release-notes/0.3.0.md](docs/release-notes/0.3.0.md) for the full release notes and [docs/evidence/v0.3.0.md](docs/evidence/v0.3.0.md) for verification evidence.
 
 ### Added
 

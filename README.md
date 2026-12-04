@@ -9,7 +9,7 @@
 
 <p align="center">
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
-  <a href="docs/release-notes/0.2.0.md"><img alt="Version v0.2.0" src="https://img.shields.io/badge/version-v0.2.0-355f7f" /></a>
+  <a href="docs/release-notes/0.3.0.md"><img alt="Version v0.3.0" src="https://img.shields.io/badge/version-v0.3.0-355f7f" /></a>
   <a href="https://pangolin-framework.github.io/pangolin/"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Pages-2d3f50" /></a>
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
 </p>
@@ -18,15 +18,16 @@
 
 **panGOlin** 是一個為中大型 Go 應用程式設計的模組化應用框架：先以**模組化單體（Modular Monolith）**高速交付，並透過公開 Application Port、受控 DI 可見性與版本化事件保留日後按領域拆分為獨立服務的能力。
 
-> **目前版本**：`v0.2.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.2.0 發布說明](docs/release-notes/0.2.0.md) 與 [v0.2.0 驗收紀錄](docs/evidence/v0.2.0.md)。
+> **目前版本**：`v0.3.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.3.0 發布說明](docs/release-notes/0.3.0.md) 與 [v0.3.0 驗收紀錄](docs/evidence/v0.3.0.md)。
 
 ## 核心設計特色
 
 - **編譯期模組 DAG、可見性 DI 與資源疊層**：以 Go 型別參照宣告模組相依（`module.Of[T]()`），啟動前自動拓撲排序與封存容器；服務預設模組內私有，跨模組共享必須由契約擁有者顯式 `Export`；搭配 `kernel/vfs` 模組資源疊層與 `kernel/config` `EnvSource` 環境變數命名風格。
 - **顯式 Ambient Scope 與平行工作單元（UOW）**：基於 `kernel/ambient`（`ambient.Var[T]`）的不可變 Copy-on-Write 鏈傳遞操作情境（零 GLS、零全域變數），支援 `Required` 共根交易、多 goroutine 平行 `RequiresNew` 與 `uow.Detach`，並嚴格區分 `Committed`／`RolledBack`／`UOW_COMMIT_UNKNOWN`。
-- **Entity-First 與全平台三資料庫可攜性**：透過零依賴 `domain` 能力介面、型別安全泛型 `persistence/datafilter`、`database.EntityMeta[T]`、`DialectFromConfig` 與 7 大中立基礎設施模組，不動一行業務程式碼即可切換 **PostgreSQL、MySQL、SQLite**（完整保留 PostgreSQL `FORCE RLS` 最高安全防線，另提供可選 `persistence/bob` 業務層子模組）。
-- **交易一致的可靠事件與即時通訊**：Local Event、有界 Outbox／Inbox（`events/database` 與 `events/postgres`）、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`）、可選 SignalR 即時通訊模組（`modules/realtime`）與模組化資料種子（`persistence/seed`）。
-- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW 與軟刪除逃逸，搭配[反模式防禦指南](docs/guides/anti-patterns.md)與 CLI 專案預設 `AGENTS.md`。
+- **Entity-First 與全平台三資料庫可攜性**：透過零依賴 `domain` 能力介面、型別安全泛型 `persistence/datafilter`、`database.EntityMeta[T]`、`DialectFromConfig` 與全平台中立基礎設施模組，不動一行業務程式碼即可切換 **PostgreSQL、MySQL、SQLite**（完整保留 PostgreSQL `FORCE RLS` 最高安全防線，另提供可選 `persistence/bob` 業務層子模組）。
+- **開箱即用的「人、裝置、系統」認證、金鑰庫與 API 治理**：內建可選 `modules/identity`（Argon2id、短效 JWT + 有狀態 Session、Refresh 防重放、TOTP 2FA、受稽核代入）、獨立子模組 `modules/identity/oidc`、`modules/apikey`（建立者權限天花板）、`modules/deviceauth`（純標準庫 Ed25519）、跨三庫持久化 `security/keyring`、ABP 式權限註冊表與自訂角色、加密與組態鎖定 Settings，以及 `transport/http` 反向代理信任、安全標頭、嵌入式 SPA、單租戶預設與 `VersionedRouter`。
+- **交易一致的可靠事件與即時通訊**：Local Event、有界 Outbox／Inbox（$O(1)$ `queue_counters` 併發容量背壓）、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`）、可選 SignalR 即時通訊模組（`modules/realtime`）與模組化資料種子（`persistence/seed`）。
+- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW、軟刪除逃逸與未定義權限碼（`PERMISSION_UNDEFINED`），搭配[反模式防禦指南](docs/guides/anti-patterns.md)與 CLI 專案預設 `AGENTS.md`。
 - **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
 
 ---
@@ -50,11 +51,11 @@ MODULEAPP_DEADLINE=2s go run .
 
 ### 2. 用 `pangolin` CLI 建立獨立應用專案
 
-安裝 `v0.2.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移與 OpenAPI 的完整專案骨架：
+安裝 `v0.3.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移與 OpenAPI 的完整專案骨架：
 
 ```bash
 # 安裝 pangolin CLI（請確認 $(go env GOPATH)/bin 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
 
 # 建立新專案
 pangolin new my-bookstore --template modular-monolith

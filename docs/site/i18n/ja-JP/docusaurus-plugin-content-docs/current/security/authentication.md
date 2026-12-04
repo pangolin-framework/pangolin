@@ -146,7 +146,7 @@ extractor := transport.OneCredential(
 
 ## 4. MFA・OIDC・Device Login 拡張時の状態境界
 
-現在の v0.2.0 では、マルチステップログインプロトコル向けの状態契約がすでに用意されています（完全なプロトコルモジュールはアプリケーションまたは独立モジュールで実装します）：
+panGOlin はマルチステップログインプロトコル向けの状態契約を基盤層で提供しており、`v0.3.0` 以降はすぐ使える[組み込み認証モジュール](auth-modules/overview.md)（`modules/identity` TOTP・`modules/identity/oidc`・`modules/apikey`・`modules/deviceauth`）も同梱しています。独自プロトコルを拡張する際は次の状態ルールに従います：
 - 二段階認証（OTP など）が必要な場合は `identity.StatusChallenge` を返却 → Pipeline は `ChallengeError` を返します。
 - 外部承認待ち（Device Login のポーリングなど）の場合は `identity.StatusPending` を返却 → Pipeline は `PendingError` を返します。
 - **どちらの状態でも認可可能な ID はインストールされません**。プロトコル全体が完了し `StatusAuthenticated` が返された時点で初めて信頼済み ID がインストールされます。
