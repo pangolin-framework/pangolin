@@ -290,9 +290,16 @@ func TestPostgresLockerErrorsAndDefaultFencing(t *testing.T) {
 	}
 }
 
-// TestRealPostgresAdvisoryLock exercises real PostgreSQL when PANGOLIN_POSTGRES_DSN is set.
+// TestRealPostgresAdvisoryLock exercises real PostgreSQL when a Postgres DSN
+// (PANGOLIN_POSTGRES_DSN, PANGOLIN_DATABASE_POSTGRES_DSN, or PANGOLIN_M1_APP_DSN) is set.
 func TestRealPostgresAdvisoryLock(t *testing.T) {
 	dsn := os.Getenv("PANGOLIN_POSTGRES_DSN")
+	if dsn == "" {
+		dsn = os.Getenv("PANGOLIN_DATABASE_POSTGRES_DSN")
+	}
+	if dsn == "" {
+		dsn = os.Getenv("PANGOLIN_M1_APP_DSN")
+	}
 	if dsn == "" {
 		t.Skip("PANGOLIN_POSTGRES_DSN not set")
 	}
