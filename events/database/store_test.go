@@ -177,9 +177,124 @@ func TestResourceForwardingAndGuards(t *testing.T) {
 	}
 	defer sqlRes.Pool().Close()
 	wrapped := &database.Resource{Base: sqlRes}
-	if wrapped.DatabaseKey() != sqlRes.DatabaseKey() || wrapped.Capabilities().Backend != "sqlite" || wrapped.Dialect().Engine != dbport.EngineSQLite {
+	if wrapped.DatabaseKey() != sqlRes.DatabaseKey() || wrapped.RequiresTransaction() != sqlRes.RequiresTransaction() || wrapped.Capabilities().Backend != "sqlite" || wrapped.Dialect().Engine != dbport.EngineSQLite {
 		t.Fatalf("wrapped sqlite Resource forwarding mismatch")
 	}
+
+	// cleanupBaseTx paths: Begin fails with non-nil tx (transactional & non-transactional), and nil ctx returned with non-nil tx.
+	var rolledBack, released int
+	trackedTx := &trackingTx{onRollback: func() { rolledBack++ }, onRelease: func() { released++ }}
+	if _, _, err := (&database.Resource{Base: customBeginRes{tx: trackedTx, err: boom}}).Begin(nil, uow.EffectiveOptions{Transactional: true}); !errors.Is(err, boom) {
+		t.Fatalf("expected boom with transactional cleanup, got %v", err)
+	}
+	if _, _, err := (&database.Resource{Base: customBeginRes{tx: trackedTx, err: boom}}).Begin(ctx, uow.EffectiveOptions{Transactional: false}); !errors.Is(err, boom) {
+		t.Fatalf("expected boom with non-transactional cleanup, got %v", err)
+	}
+	if _, _, err := (&database.Resource{Base: customBeginRes{nilCtx: true, tx: trackedTx}}).Begin(ctx, uow.EffectiveOptions{Transactional: true}); !errors.Is(err, uow.ErrOptionsInvalid) {
+		t.Fatalf("expected ErrOptionsInvalid on nil ctx, got %v", err)
+	}
+	if rolledBack != 2 || released != 1 {
+		t.Fatalf("cleanupBaseTx counts rolledBack=%d released=%d, want 2, 1", rolledBack, released)
+	}
+
+	// Local drain error and Outbox flush error in BeforeCommit.
+	_, _, authCtx := setupSQLiteEvents(t, "ev_res_outbox_fail")
+	localFailErr := errors.New("local-handler-boom")
+	type localEv struct{}
+	errBus, err := local.NewBus(local.Limits{MaxEventsPerUOW: 8, MaxDispatchDepth: 4}, local.Handler{
+		Event:  localEv{},
+		Handle: func(context.Context, any) error { return localFailErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resLocalFail := &database.Resource{Base: stubBaseResource{tx: &stubTx{}}, Local: errBus}
+	localMgr, err := uow.NewManager(resLocalFail, uow.DefaultOptions{
+		DefaultTimeout:      2 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = localMgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return errBus.Enqueue(txCtx, localEv{})
+	})
+	if !errors.Is(err, localFailErr) {
+		t.Fatalf("expected local drain error, got %v", err)
+	}
+
+	outboxFailErr := errors.New("outbox-append-boom")
+	evReg, err := distributed.NewRegistry(distributed.Schema{Type: "books.created", Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := outbox.NewPublisher(evReg, failingOutboxStore{err: outboxFailErr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resOutboxFail := &database.Resource{Base: stubBaseResource{tx: &stubTx{}}, Publisher: pub}
+	uowMgr, err := uow.NewManager(resOutboxFail, uow.DefaultOptions{
+		DefaultTimeout:      2 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = uowMgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		env, _ := makeEnvelope(t, "ev-fail-flush")
+		return pub.Publish(txCtx, env)
+	})
+	if !errors.Is(err, outboxFailErr) {
+		t.Fatalf("expected outbox flush error in BeforeCommit, got %v", err)
+	}
+}
+
+type trackingTx struct {
+	onRollback func()
+	onRelease  func()
+}
+
+func (t *trackingTx) Commit(context.Context) error { return nil }
+func (t *trackingTx) Rollback(context.Context) error {
+	if t.onRollback != nil {
+		t.onRollback()
+	}
+	return nil
+}
+func (t *trackingTx) Release(context.Context) error {
+	if t.onRelease != nil {
+		t.onRelease()
+	}
+	return nil
+}
+
+type customBeginRes struct {
+	nilCtx bool
+	tx     uow.Transaction
+	err    error
+}
+
+func (c customBeginRes) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	if c.nilCtx {
+		return nil, c.tx, c.err
+	}
+	return ctx, c.tx, c.err
+}
+
+type failingOutboxStore struct{ err error }
+
+func (f failingOutboxStore) Append(context.Context, distributed.Envelope, []byte) error { return f.err }
+func (f failingOutboxStore) Claim(context.Context, string, outbox.Policy) (*outbox.Claim, error) {
+	return nil, f.err
+}
+func (f failingOutboxStore) Complete(context.Context, outbox.Claim, bool, time.Duration, string) error {
+	return f.err
 }
 
 func setupSQLiteEvents(t *testing.T, name string) (*sql.DB, uow.UnitOfWorkManager, context.Context) {
@@ -484,5 +599,225 @@ func TestStoreOutboxAndInboxFullLifecycle(t *testing.T) {
 	}
 	if err := store2.Retry(authCtx2, *cDeadCand, 2, 0); err == nil {
 		t.Fatalf("Retry on closed DB should fail")
+	}
+}
+
+func TestStorePurgeAndErrorEdges(t *testing.T) {
+	policy := outbox.Policy{
+		Lease:          2 * time.Second,
+		SendTimeout:    2 * time.Second,
+		RetryInitial:   50 * time.Millisecond,
+		RetryMax:       500 * time.Millisecond,
+		MaxAttempts:    2,
+		JitterFraction: 0,
+	}
+
+	// Purge validation errors: nil store, nil ctx.
+	var nilStore *database.Store
+	if _, err := nilStore.Purge(context.Background(), time.Now(), time.Now()); !errors.Is(err, outbox.ErrUnavailable) {
+		t.Fatalf("nilStore.Purge = %v", err)
+	}
+
+	db, mgr, authCtx := setupSQLiteEvents(t, "ev_purge_full")
+	store, err := database.NewBoundedStore(db, dbport.SQLiteDialect, policy, database.Capacity{Outbox: 2, Inbox: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Purge(nil, time.Now(), time.Now()); !errors.Is(err, outbox.ErrUnavailable) {
+		t.Fatalf("Purge nil ctx = %v", err)
+	}
+
+	// Append + send one outbox row, persist + process one inbox row.
+	env1, raw1 := makeEnvelope(t, "ev-purge-1")
+	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return store.Append(txCtx, env1, raw1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c1, err := store.Claim(authCtx, "w1", policy)
+	if err != nil || c1 == nil {
+		t.Fatalf("Claim: %+v %v", c1, err)
+	}
+	if err := store.Complete(authCtx, *c1, true, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Persist(authCtx, "grp", env1, raw1, "bookstore"); err != nil {
+		t.Fatal(err)
+	}
+	cand, err := store.Candidate(authCtx, "grp")
+	if err != nil || cand == nil {
+		t.Fatalf("Candidate: %+v %v", cand, err)
+	}
+	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		ok, err := store.Lock(txCtx, *cand)
+		if err != nil || !ok {
+			return errors.New("lock failed")
+		}
+		return store.Processed(txCtx, *cand)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Purge both outbox and inbox rows using a future cutoff.
+	future := time.Now().UTC().Add(time.Hour)
+	deleted, err := store.Purge(authCtx, future, future)
+	if err != nil || deleted != 2 {
+		t.Fatalf("Purge = (%d, %v), want (2, nil)", deleted, err)
+	}
+
+	// MySQL dialect uses pangolin_events_outbox + " FOR UPDATE SKIP LOCKED", exercising lockClause() non-SQLite branch!
+	mysqlStore, err := database.NewStore(db, dbport.MySQLDialect, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mysqlStore.Claim(authCtx, "w1", policy); err == nil {
+		t.Fatal("expected SQLite syntax error on MySQL FOR UPDATE SKIP LOCKED")
+	}
+
+	// Corrupt envelope bytes in outbox triggers distributed.Decode error in Claim.
+	if _, err := db.ExecContext(authCtx, `INSERT INTO pangolin_events_outbox(event_id,tenant_id,scope_kind,scope_id,envelope,next_attempt_at,created_at) VALUES('bad-ev','t1','tenant','t1',X'626164','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(authCtx, "w1", policy); err == nil {
+		t.Fatal("expected Decode error on corrupt outbox envelope")
+	}
+
+	// Non-DB UOW manager exercises dbport.Current(ctx) errors in Append, Lock, Processed.
+	noDBMgr, err := uow.NewManager(stubBaseResource{tx: minimalTx{}}, uow.DefaultOptions{
+		DefaultTimeout:      2 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = noDBMgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := store.Append(txCtx, env1, raw1); err == nil {
+			t.Fatal("expected dbport.Current error in Append")
+		}
+		return nil
+	})
+	_ = noDBMgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, err := store.Lock(txCtx, *cand); err == nil {
+			t.Fatal("expected dbport.Current error in Lock")
+		}
+		return nil
+	})
+	_ = noDBMgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := store.Processed(txCtx, *cand); err == nil {
+			t.Fatal("expected dbport.Current error in Processed")
+		}
+		return nil
+	})
+
+	// Processed with mismatched scope inside a valid DB UOW returns scope.ErrDenied.
+	wrongScopeCand := *cand
+	wrongScopeCand.Envelope.TenantID = "other-tenant"
+	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := store.Processed(txCtx, wrongScopeCand); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("Processed mismatched scope = %v, want ErrDenied", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock with un-encodable envelope when matching DB row exists triggers distributed.Encode error.
+	env2, raw2 := makeEnvelope(t, "ev-lock-enc")
+	if err := store.Persist(authCtx, "grp", env2, raw2, "bookstore"); err != nil {
+		t.Fatal(err)
+	}
+	cand2, err := store.Candidate(authCtx, "grp")
+	if err != nil || cand2 == nil {
+		t.Fatalf("Candidate2: %+v %v", cand2, err)
+	}
+	badEnvCand := *cand2
+	badEnvCand.Envelope.Type = ""
+	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, err := store.Lock(txCtx, badEnvCand); err == nil {
+			t.Fatal("expected distributed.Encode error in Lock")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dropped queue_counters triggers counter update error paths in Append (bounded & unbounded), Persist (bounded & unbounded), and Purge (outbox & inbox).
+	dbCnt, mgrCnt, authCnt := setupSQLiteEvents(t, "ev_drop_counters")
+	boundedCnt, _ := database.NewBoundedStore(dbCnt, dbport.SQLiteDialect, policy, database.Capacity{Outbox: 5, Inbox: 5})
+	unboundedCnt, _ := database.NewStore(dbCnt, dbport.SQLiteDialect, policy)
+	// Seed one sent outbox row and one processed inbox row BEFORE dropping queue_counters.
+	if err := mgrCnt.Within(authCnt, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return boundedCnt.Append(txCtx, env1, raw1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cc, _ := boundedCnt.Claim(authCnt, "w1", policy)
+	_ = boundedCnt.Complete(authCnt, *cc, true, 0, "")
+	_ = boundedCnt.Persist(authCnt, "grp", env1, raw1, "bookstore")
+	cnd, _ := boundedCnt.Candidate(authCnt, "grp")
+	_ = mgrCnt.Within(authCnt, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, _ = boundedCnt.Lock(txCtx, *cnd)
+		return boundedCnt.Processed(txCtx, *cnd)
+	})
+	if _, err := dbCnt.ExecContext(authCnt, `DROP TABLE pangolin_events_queue_counters`); err != nil {
+		t.Fatal(err)
+	}
+	_ = mgrCnt.Within(authCnt, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := boundedCnt.Append(txCtx, env2, raw2); err == nil {
+			t.Fatal("expected bounded Append counter error")
+		}
+		return nil
+	})
+	_ = mgrCnt.Within(authCnt, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := unboundedCnt.Append(txCtx, env2, raw2); err == nil {
+			t.Fatal("expected unbounded Append counter error")
+		}
+		return nil
+	})
+	if err := boundedCnt.Persist(authCnt, "grp", env2, raw2, "bookstore"); err == nil {
+		t.Fatal("expected bounded Persist counter error")
+	}
+	if err := unboundedCnt.Persist(authCnt, "grp", env2, raw2, "bookstore"); err == nil {
+		t.Fatal("expected unbounded Persist counter error")
+	}
+	if _, err := boundedCnt.Purge(authCnt, future, time.Time{}); err == nil {
+		t.Fatal("expected Purge outbox counter error")
+	}
+	if _, err := boundedCnt.Purge(authCnt, time.Time{}, future); err == nil {
+		t.Fatal("expected Purge inbox counter error")
+	}
+
+	// Dropped outbox & inbox tables trigger SQL error paths in Claim, Persist, Lock, Retry, Purge.
+	dbDrop, mgrDrop, authDrop := setupSQLiteEvents(t, "ev_drop_tables")
+	sDrop, _ := database.NewStore(dbDrop, dbport.SQLiteDialect, policy)
+	_, _ = dbDrop.ExecContext(authDrop, `DROP TABLE pangolin_events_outbox`)
+	_, _ = dbDrop.ExecContext(authDrop, `DROP TABLE pangolin_events_inbox`)
+	if _, err := sDrop.Claim(authDrop, "w1", policy); err == nil {
+		t.Fatal("expected Claim error on dropped outbox")
+	}
+	if err := sDrop.Persist(authDrop, "grp", env1, raw1, "bookstore"); err == nil {
+		t.Fatal("expected Persist error on dropped inbox")
+	}
+	if err := sDrop.Retry(authDrop, *cand, 2, 0); err == nil {
+		t.Fatal("expected Retry error on dropped inbox")
+	}
+	if _, err := sDrop.Purge(authDrop, future, time.Time{}); err == nil {
+		t.Fatal("expected Purge outbox delete error")
+	}
+	if _, err := sDrop.Purge(authDrop, time.Time{}, future); err == nil {
+		t.Fatal("expected Purge inbox delete error")
+	}
+	_ = mgrDrop.Within(authDrop, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, err := sDrop.Lock(txCtx, *cand); err == nil {
+			t.Fatal("expected Lock error on dropped inbox")
+		}
+		return nil
+	})
+	_ = dbDrop.Close()
+	if _, err := sDrop.Purge(authDrop, future, future); err == nil {
+		t.Fatal("expected Purge BeginTx error on closed DB")
 	}
 }

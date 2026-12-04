@@ -3,10 +3,13 @@ package http_test
 import (
 	"crypto/tls"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/vfs"
 	transporthttp "github.com/pangolin-framework/pangolin/transport/http"
@@ -239,5 +242,174 @@ func TestSPAHandlerOverVFSOverlay(t *testing.T) {
 	spa.ServeHTTP(rrPost, httptest.NewRequest(http.MethodPost, "/", nil))
 	if rrPost.Code != http.StatusMethodNotAllowed || rrPost.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("expected 405 for POST, got %d allow=%q", rrPost.Code, rrPost.Header().Get("Allow"))
+	}
+}
+
+type unreadableFileFS struct {
+	base fs.FS
+	fail string
+}
+
+func (u unreadableFileFS) Open(name string) (fs.File, error) {
+	if name == u.fail {
+		return nil, errors.New("read failed")
+	}
+	return u.base.Open(name)
+}
+
+func (u unreadableFileFS) Stat(name string) (fs.FileInfo, error) {
+	return fs.Stat(u.base, name)
+}
+
+func TestProxySecurityHeadersAndSPAEdges(t *testing.T) {
+	// Proxy config validation errors.
+	if _, err := transporthttp.NewClientResolver([]string{""}); !errors.Is(err, transporthttp.ErrInvalidProxyConfig) {
+		t.Fatalf("empty CIDR = %v", err)
+	}
+	if _, err := transporthttp.NewClientResolver([]string{"10.0.0.0/99"}); !errors.Is(err, transporthttp.ErrInvalidProxyConfig) {
+		t.Fatalf("bad CIDR = %v", err)
+	}
+
+	var nilResolver *transporthttp.ClientResolver
+	if nilResolver.IsTrusted(netip.MustParseAddr("127.0.0.1")) {
+		t.Fatal("nil resolver must not trust any addr")
+	}
+	rNoOpts, err := transporthttp.NewClientResolver(
+		[]string{"10.0.0.0/8", "127.0.0.1"},
+		transporthttp.WithTrustXRealIP(false),
+		transporthttp.WithTrustForwardedProto(false),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rNoOpts.IsTrusted(netip.Addr{}) {
+		t.Fatal("invalid addr must not be trusted")
+	}
+	// Resolve nil request.
+	if info := rNoOpts.Resolve(nil); info.Scheme != "http" || info.Trusted {
+		t.Fatalf("Resolve(nil) = %+v", info)
+	}
+	// Resolve with TLS, disabled X-Real-IP & X-Forwarded-Proto, and bare/empty/invalid RemoteAddr.
+	reqTLS := httptest.NewRequest(http.MethodGet, "https://app.local/", nil)
+	reqTLS.TLS = &tls.ConnectionState{}
+	reqTLS.RemoteAddr = "127.0.0.1"
+	reqTLS.Header.Set("X-Forwarded-Proto", "http, https")
+	reqTLS.Header.Set("X-Real-IP", "203.0.113.5")
+	infoTLS := rNoOpts.Resolve(reqTLS)
+	if infoTLS.Scheme != "https" || infoTLS.Trusted || infoTLS.IP.String() != "127.0.0.1" {
+		t.Fatalf("TLS with disabled X-Real-IP/Proto = %+v", infoTLS)
+	}
+
+	// Empty and malformed RemoteAddr.
+	for _, ra := range []string{"", "not-an-ip:1234"} {
+		req := httptest.NewRequest(http.MethodGet, "http://app.local/", nil)
+		req.RemoteAddr = ra
+		if info := rNoOpts.Resolve(req); info.DirectIP.IsValid() || info.Trusted {
+			t.Fatalf("RemoteAddr=%q -> %+v", ra, info)
+		}
+	}
+
+	// All XFF hops trusted -> selects leftmost valid hop; multi-value X-Forwarded-Proto exercises comma splitting.
+	rTrust, _ := transporthttp.NewClientResolver([]string{"10.0.0.0/8"}, transporthttp.WithTrustForwardedHost(true))
+	reqAllTrusted := httptest.NewRequest(http.MethodGet, "http://internal/", nil)
+	reqAllTrusted.RemoteAddr = "10.0.0.2:1234"
+	reqAllTrusted.Header.Set("X-Forwarded-For", "10.0.0.9, 10.0.0.8")
+	reqAllTrusted.Header.Set("X-Forwarded-Proto", "https, http")
+	reqAllTrusted.Header.Set("X-Forwarded-Host", "bad/host")
+	infoAll := rTrust.Resolve(reqAllTrusted)
+	if !infoAll.Trusted || infoAll.IP.String() != "10.0.0.9" || infoAll.Scheme != "https" || infoAll.Host != "internal" {
+		t.Fatalf("all-trusted XFF = %+v", infoAll)
+	}
+
+	// ClientMiddleware(nil next) returns 404.
+	rrNilNext := httptest.NewRecorder()
+	transporthttp.ClientMiddleware(rTrust)(nil).ServeHTTP(rrNilNext, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rrNilNext.Code != http.StatusNotFound {
+		t.Fatalf("ClientMiddleware(nil) = %d", rrNilNext.Code)
+	}
+
+	// SecurityHeaders zero config normalizes defaults, sets Permissions-Policy, and handles nil next.
+	rrSecNil := httptest.NewRecorder()
+	transporthttp.SecurityHeaders(transporthttp.SecurityHeadersConfig{})(nil).ServeHTTP(rrSecNil, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rrSecNil.Code != http.StatusNotFound {
+		t.Fatalf("SecurityHeaders(nil) = %d", rrSecNil.Code)
+	}
+	zeroSec := transporthttp.SecurityHeaders(transporthttp.SecurityHeadersConfig{
+		PermissionsPolicy: "geolocation=()",
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	rrZero := httptest.NewRecorder()
+	zeroSec.ServeHTTP(rrZero, httptest.NewRequest(http.MethodGet, "http://app.local/", nil))
+	if rrZero.Header().Get("Content-Security-Policy") != transporthttp.DefaultStrictCSP ||
+		rrZero.Header().Get("Permissions-Policy") != "geolocation=()" ||
+		rrZero.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("zero SecurityHeaders unexpected: %v", rrZero.Header())
+	}
+
+	// SPAHandler edge cases: invalid index path, directory index, custom options, unreadable file, HEAD, non-hex/no-ext files, empty API prefix.
+	baseFS := fstest.MapFS{
+		"index.html":             {Data: []byte("<html>ok</html>"), ModTime: time.Now()},
+		"subdir/page.html":       {Data: []byte("<html>sub</html>")},
+		"plainfile":              {Data: []byte("plain text content")},
+		"app.short.js":           {Data: []byte("short")},
+		"app.zzzzzzzz.js":        {Data: []byte("nonhex")},
+		"broken.txt":             {Data: []byte("boom")},
+		"custom/custom-asset.js": {Data: []byte("custom")},
+	}
+	if _, err := transporthttp.NewSPAHandler(transporthttp.SPAConfig{FS: baseFS, IndexFile: "../escape.html"}); !errors.Is(err, transporthttp.ErrInvalidSPAConfig) {
+		t.Fatalf("invalid index file = %v", err)
+	}
+	if _, err := transporthttp.NewSPAHandler(transporthttp.SPAConfig{FS: baseFS, IndexFile: "subdir"}); !errors.Is(err, transporthttp.ErrInvalidSPAConfig) {
+		t.Fatalf("dir index file = %v", err)
+	}
+
+	// Custom IsHashedAsset & cache controls.
+	spaCustom, err := transporthttp.NewSPAHandler(transporthttp.SPAConfig{
+		FS:                    unreadableFileFS{base: baseFS, fail: "broken.txt"},
+		APIPrefixes:           []string{"", "/api/"},
+		ImmutablePrefixes:     []string{"/custom/"},
+		ImmutableCacheControl: "public, max-age=100, immutable",
+		StaticCacheControl:    "public, max-age=60",
+		IndexCacheControl:     "no-store",
+		IsHashedAsset:         func(p string) bool { return p == "/custom/custom-asset.js" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// HEAD request returns 200 with empty body.
+	rrHead := httptest.NewRecorder()
+	spaCustom.ServeHTTP(rrHead, httptest.NewRequest(http.MethodHead, "/", nil))
+	if rrHead.Code != http.StatusOK || rrHead.Body.Len() != 0 || rrHead.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("HEAD / = code=%d len=%d cc=%q", rrHead.Code, rrHead.Body.Len(), rrHead.Header().Get("Cache-Control"))
+	}
+	// Unreadable file returns 404.
+	rrBroken := httptest.NewRecorder()
+	spaCustom.ServeHTTP(rrBroken, httptest.NewRequest(http.MethodGet, "/broken.txt", nil))
+	if rrBroken.Code != http.StatusNotFound {
+		t.Fatalf("unreadable file = %d, want 404", rrBroken.Code)
+	}
+	// Extensionless file uses http.DetectContentType.
+	rrPlain := httptest.NewRecorder()
+	spaCustom.ServeHTTP(rrPlain, httptest.NewRequest(http.MethodGet, "/plainfile", nil))
+	if rrPlain.Code != http.StatusOK || rrPlain.Header().Get("Content-Type") == "" {
+		t.Fatalf("plainfile = code=%d ct=%q", rrPlain.Code, rrPlain.Header().Get("Content-Type"))
+	}
+	// Custom hashed asset gets custom ImmutableCacheControl.
+	rrCustom := httptest.NewRecorder()
+	spaCustom.ServeHTTP(rrCustom, httptest.NewRequest(http.MethodGet, "/custom/custom-asset.js", nil))
+	if rrCustom.Code != http.StatusOK || rrCustom.Header().Get("Cache-Control") != "public, max-age=100, immutable" {
+		t.Fatalf("custom asset = code=%d cc=%q", rrCustom.Code, rrCustom.Header().Get("Cache-Control"))
+	}
+
+	// Default IsHashedAsset edge cases: .html, no-ext, short segment, non-hex segment.
+	spaDefault, err := transporthttp.NewSPAHandler(transporthttp.SPAConfig{FS: baseFS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/subdir/page.html", "/plainfile", "/app.short.js", "/app.zzzzzzzz.js"} {
+		rr := httptest.NewRecorder()
+		spaDefault.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, p, nil))
+		if rr.Code != http.StatusOK || rr.Header().Get("Cache-Control") != "public, max-age=3600" {
+			t.Fatalf("non-hashed %s: code=%d cc=%q", p, rr.Code, rr.Header().Get("Cache-Control"))
+		}
 	}
 }

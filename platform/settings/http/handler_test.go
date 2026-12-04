@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -20,6 +22,31 @@ import (
 type allowAll struct{}
 
 func (allowAll) Authorize(context.Context, string) error { return nil }
+
+type denyAll struct{}
+
+func (denyAll) Authorize(context.Context, string) error { return scope.ErrDenied }
+
+type funcAuthorizer func(context.Context, string) error
+
+func (f funcAuthorizer) Authorize(ctx context.Context, perm string) error { return f(ctx, perm) }
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("boom read") }
+func (errReader) Close() error             { return nil }
+
+type failingProvider struct {
+	err error
+}
+
+func (f failingProvider) Read(context.Context, []settings.Layer, string) (settings.Snapshot, error) {
+	return settings.Snapshot{}, f.err
+}
+
+func (f failingProvider) Put(context.Context, settings.Layer, string, json.RawMessage) (uint64, error) {
+	return 0, f.err
+}
 
 type staticTenant struct{}
 
@@ -107,5 +134,264 @@ func TestSettingsManagementHTTP(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /settings/reload = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSettingsManagementHTTPComprehensive(t *testing.T) {
+	// NewHandler validation errors.
+	if _, err := settingshttp.NewHandler(settingshttp.Options{}); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("NewHandler empty = %v, want ErrInvalid", err)
+	}
+
+	c, _ := cache.NewMemory("app", "v", 32)
+	mem := settings.NewMemoryProvider(nil)
+	var reloadedKeys []string
+	svc, err := settings.NewWithOptions(mem, c, nil, time.Minute,
+		settings.WithReloadListener(func(_ context.Context, ch settings.Change) {
+			reloadedKeys = append(reloadedKeys, ch.Key)
+		}),
+		settings.WithDefinitions(
+			settings.Definition{
+				Key:     "theme",
+				Default: json.RawMessage(`"light"`),
+				Inherit: true,
+			},
+			settings.Definition{
+				Key:     "protected.key",
+				Default: json.RawMessage(`"init"`),
+				Inherit: true,
+				BeforeDelete: func(context.Context, settings.Layer, json.RawMessage) error {
+					return settings.ErrDeleteProtected
+				},
+			},
+			settings.Definition{
+				Key:       "secret.noenc",
+				Default:   json.RawMessage(`""`),
+				Inherit:   true,
+				Encrypted: true,
+			},
+			settings.Definition{
+				Key:     "items",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var m map[string]string
+					return m["id"], json.Unmarshal(raw, &m)
+				},
+				BeforeItemRemove: func(_ context.Context, _ settings.Layer, id string, _ json.RawMessage) error {
+					if id == "keep" {
+						return settings.ErrDeleteProtected
+					}
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := settingshttp.NewHandler(settingshttp.Options{Service: svc}); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("NewHandler nil authorizer = %v, want ErrInvalid", err)
+	}
+
+	reg, _ := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "t1", true
+	}, staticTenant{})
+	boundCtx, _ := reg.Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+
+	// ResolveContext error and success + custom MaxBodyBytes.
+	var resolveErr error
+	var resolveOut context.Context
+	h, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:      svc,
+		Authorizer:   allowAll{},
+		MaxBodyBytes: 64,
+		ResolveContext: func(r *http.Request) (context.Context, error) {
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			if resolveOut != nil {
+				return resolveOut, nil
+			}
+			return r.Context(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ResolveContext returning error -> 500 or mapped error.
+	resolveErr = errors.New("resolver failed")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("ResolveContext internal err = %d, want 500", rec.Code)
+	}
+	resolveErr = nil
+
+	// Missing scope in context -> 403 Forbidden.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing scope = %d, want 403", rec.Code)
+	}
+
+	// ResolveContext injecting valid bound context -> GET /settings returns 200.
+	resolveOut = boundCtx
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /settings = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Settings []settings.Inspection `json:"settings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil || len(listResp.Settings) != 4 {
+		t.Fatalf("GET /settings payload = (%+v, %v)", listResp, err)
+	}
+
+	// Unknown route -> 404.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings/a/b/c", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown route = %d, want 404", rec.Code)
+	}
+
+	// GET /settings/{key} for unknown key -> 400 Bad Request.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings/does.not.exist", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET unknown key = %d, want 400", rec.Code)
+	}
+
+	// PUT decode errors: read error, oversized body, empty body, bad JSON, unknown field, trailing tokens.
+	badBodies := []struct {
+		name string
+		body io.Reader
+	}{
+		{"read-error", errReader{}},
+		{"too-large", bytes.NewBuffer(bytes.Repeat([]byte("a"), 65))},
+		{"empty", bytes.NewBufferString("   ")},
+		{"bad-json", bytes.NewBufferString("{bad")},
+		{"unknown-field", bytes.NewBufferString(`{"value":"dark","extra":1}`)},
+		{"trailing-json", bytes.NewBufferString(`{"value":"dark"}{}`)},
+	}
+	for _, tc := range badBodies {
+		req := httptest.NewRequest(http.MethodPut, "/settings/theme", tc.body)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT %s = %d, want 400", tc.name, rec.Code)
+		}
+	}
+
+	// PUT with ?layer=global query parameter and body without layer.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/theme?layer=global", bytes.NewBufferString(`{"value":"ocean"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT ?layer=global = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// PUT with explicit layer in body.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/theme", bytes.NewBufferString(`{"layer":"tenant","value":"dark"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT body layer=tenant = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// PUT encrypted key without encryptor -> 503 Service Unavailable.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/secret.noenc", bytes.NewBufferString(`{"value":"abc"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PUT encrypted without encryptor = %d, want 503", rec.Code)
+	}
+
+	// PUT list items then attempt to remove protected item -> 409 Conflict.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/items", bytes.NewBufferString(`{"value":[{"id":"keep"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT items = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/items", bytes.NewBufferString(`{"value":[]}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("PUT remove protected item = %d, want 409", rec.Code)
+	}
+
+	// DELETE /settings/{key} success and protected conflict.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/settings/theme?layer=tenant", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE theme = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/protected.key", bytes.NewBufferString(`{"value":"v1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT protected.key = %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/settings/protected.key", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("DELETE protected.key = %d, want 409", rec.Code)
+	}
+
+	// POST /settings/reload with keys, invalid JSON, and unknown key error.
+	reloadedKeys = nil
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings/reload", bytes.NewBufferString(`{"keys":["theme"]}`)))
+	if rec.Code != http.StatusOK || len(reloadedKeys) != 1 || reloadedKeys[0] != "theme" {
+		t.Fatalf("POST reload with keys = %d keys=%v", rec.Code, reloadedKeys)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings/reload", bytes.NewBufferString(`{"bad":1}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST reload bad json = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings/reload", bytes.NewBufferString(`{"keys":["unknown.key"]}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST reload unknown key = %d, want 400", rec.Code)
+	}
+
+	// Authorization denials on every route.
+	deniedH, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:    svc,
+		Authorizer: denyAll{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/settings", ""},
+		{http.MethodGet, "/settings/theme", ""},
+		{http.MethodPut, "/settings/theme", `{"value":"dark"}`},
+		{http.MethodDelete, "/settings/theme", ""},
+		{http.MethodPost, "/settings/reload", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)).WithContext(boundCtx)
+		rec = httptest.NewRecorder()
+		deniedH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("denied %s %s = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Failing provider error on ListInspections (GET /settings) -> 500.
+	failSvc, err := settings.NewWithOptions(failingProvider{err: errors.New("db down")}, c, nil, time.Minute,
+		settings.WithDefinitions(settings.Definition{Key: "theme", Default: json.RawMessage(`"light"`), Inherit: true}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failH, err := settingshttp.NewHandler(settingshttp.Options{Service: failSvc, Authorizer: allowAll{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	failH.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings", nil).WithContext(boundCtx))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /settings provider err = %d, want 500", rec.Code)
 	}
 }

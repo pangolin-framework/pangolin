@@ -100,4 +100,30 @@ func TestSingleTenantEndpointsIntegration(t *testing.T) {
 	if rrScope.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for foreign X-Scope-Kind, got %d", rrScope.Code)
 	}
+
+	// 4. Request attempting to spoof a foreign X-Scope-ID fails closed (403).
+	reqScopeID := httptest.NewRequest(http.MethodGet, "/items", nil)
+	reqScopeID.Header.Set("Authorization", "Bearer good-token")
+	reqScopeID.Header.Set("X-Scope-ID", "other-tenant")
+	rrScopeID := httptest.NewRecorder()
+	handler.ServeHTTP(rrScopeID, reqScopeID)
+	if rrScopeID.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign X-Scope-ID, got %d", rrScopeID.Code)
+	}
+
+	// 5. SingleTenantResolvers fails closed when SingleTenant or *http.Request is nil.
+	rtNil, rsNil := transporthttp.SingleTenantResolvers(nil)
+	if _, err := rtNil(context.Background(), req); err != scope.ErrDenied {
+		t.Fatalf("nil st resolveTenant = %v", err)
+	}
+	if _, err := rsNil(context.Background(), req); err != scope.ErrDenied {
+		t.Fatalf("nil st resolveScope = %v", err)
+	}
+	rtValid, rsValid := transporthttp.SingleTenantResolvers(st)
+	if _, err := rtValid(context.Background(), nil); err != scope.ErrDenied {
+		t.Fatalf("nil req resolveTenant = %v", err)
+	}
+	if _, err := rsValid(context.Background(), nil); err != scope.ErrDenied {
+		t.Fatalf("nil req resolveScope = %v", err)
+	}
 }

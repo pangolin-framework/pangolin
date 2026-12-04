@@ -3,6 +3,7 @@ package database_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"path/filepath"
 	"testing"
@@ -148,5 +149,200 @@ func TestMigrationsForReturnsAllEngines(t *testing.T) {
 		if err != nil || len(entries) == 0 {
 			t.Fatalf("MigrationsFor(%s) = (%v, %v)", eng, entries, err)
 		}
+	}
+}
+
+func openMigratedSQLiteStore(t *testing.T, pub settings.Publisher) (*settingsdb.Store, func()) {
+	t.Helper()
+	ctx := context.Background()
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "settings.db"),
+		MaxOpen: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"settings": settingsdb.MigrationsFor(dialect.Engine),
+	}), 4300003, 5000000)
+	if err != nil {
+		res.Pool().Close()
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "settings", Directory: "settings"}}); err != nil {
+		res.Pool().Close()
+		t.Fatal(err)
+	}
+	store, err := settingsdb.NewStore(res.Pool(), dialect, pub)
+	if err != nil {
+		res.Pool().Close()
+		t.Fatal(err)
+	}
+	return store, func() { _ = res.Pool().Close() }
+}
+
+func TestStoreCRUDAndErrorPaths(t *testing.T) {
+	// NewStore nil DB.
+	if _, err := settingsdb.NewStore(nil, dbport.Dialect{}, nil); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("NewStore(nil) = %v, want ErrInvalid", err)
+	}
+
+	pubErr := errors.New("publish boom")
+	var failPublish bool
+	store, cleanup := openMigratedSQLiteStore(t, settings.PublisherFunc(func(context.Context, settings.Change) error {
+		if failPublish {
+			return pubErr
+		}
+		return nil
+	}))
+	defer cleanup()
+
+	fixedNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	store.Clock = func() time.Time { return fixedNow }
+
+	ctx := context.Background()
+	globalLayer := settings.Layer{}
+	tenantLayer := settings.Layer{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}
+	userLayer := settings.Layer{
+		Ref:  scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},
+		User: scope.PrincipalRef{Kind: "user", ID: "u1"},
+	}
+	otherTenant := settings.Layer{Ref: scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}}
+
+	// Put insert + Put in-place update (affected > 0).
+	v1, err := store.Put(ctx, globalLayer, "k1", json.RawMessage(`"g1"`))
+	if err != nil || v1 == 0 {
+		t.Fatalf("Put global insert = (%d, %v)", v1, err)
+	}
+	v2, err := store.Put(ctx, globalLayer, "k1", json.RawMessage(`"g2"`))
+	if err != nil || v2 <= v1 {
+		t.Fatalf("Put global update = (%d, %v)", v2, err)
+	}
+	if _, err := store.Put(ctx, tenantLayer, "k1", json.RawMessage(`"t1v"`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, userLayer, "k1", json.RawMessage(`"u1v"`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, otherTenant, "k1", json.RawMessage(`"t2v"`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read directly (including layer order and filtering out non-requested otherTenant).
+	snap, err := store.Read(ctx, []settings.Layer{userLayer, tenantLayer, globalLayer}, "k1")
+	if err != nil {
+		t.Fatalf("Read = %v", err)
+	}
+	if len(snap.Values) != 3 || string(snap.Values[0]) != `"u1v"` || string(snap.Values[1]) != `"t1v"` || string(snap.Values[2]) != `"g2"` {
+		t.Fatalf("unexpected Read snapshot: %+v", snap)
+	}
+
+	// ReadDetailed with empty layers returns version and empty ByLayer.
+	dsEmpty, err := store.ReadDetailed(ctx, nil, "k1")
+	if err != nil || dsEmpty.Version == 0 || len(dsEmpty.ByLayer) != 0 {
+		t.Fatalf("ReadDetailed empty layers = (%+v, %v)", dsEmpty, err)
+	}
+
+	// Publisher error on Put and Delete still returns persisted version + error.
+	failPublish = true
+	if v, err := store.Put(ctx, tenantLayer, "k1", json.RawMessage(`"t1v2"`)); v == 0 || !errors.Is(err, pubErr) {
+		t.Fatalf("Put publish err = (%d, %v)", v, err)
+	}
+	if v, err := store.Delete(ctx, tenantLayer, "k1"); v == 0 || !errors.Is(err, pubErr) {
+		t.Fatalf("Delete publish err = (%d, %v)", v, err)
+	}
+	failPublish = false
+
+	// Validation errors on Read / ReadDetailed / Put / Delete.
+	var nilStore *settingsdb.Store
+	if _, err := nilStore.Read(ctx, []settings.Layer{globalLayer}, "k1"); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("nilStore.Read = %v", err)
+	}
+	if _, err := store.ReadDetailed(nil, []settings.Layer{globalLayer}, "k1"); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("ReadDetailed nil ctx = %v", err)
+	}
+	if _, err := store.ReadDetailed(ctx, []settings.Layer{globalLayer}, ""); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("ReadDetailed empty key = %v", err)
+	}
+	badRefLayer := settings.Layer{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: ""}}
+	badUserLayer := settings.Layer{Ref: tenantLayer.Ref, User: scope.PrincipalRef{Kind: "alien", ID: "u1"}}
+	badUserNoRef := settings.Layer{User: scope.PrincipalRef{Kind: "user", ID: "u1"}}
+	for _, bl := range []settings.Layer{badRefLayer, badUserLayer, badUserNoRef} {
+		if _, err := store.Put(ctx, bl, "k1", json.RawMessage(`1`)); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("Put bad layer %+v = %v", bl, err)
+		}
+		if _, err := store.Delete(ctx, bl, "k1"); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("Delete bad layer %+v = %v", bl, err)
+		}
+	}
+	if _, err := store.Put(ctx, globalLayer, "k1", json.RawMessage(`{invalid`)); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("Put invalid json = %v", err)
+	}
+
+	// Canceled context on ReadDetailed / Put / Delete.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.ReadDetailed(canceledCtx, []settings.Layer{globalLayer}, "k1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReadDetailed canceled = %v", err)
+	}
+	if _, err := store.Put(canceledCtx, globalLayer, "k1", json.RawMessage(`1`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Put canceled = %v", err)
+	}
+	if _, err := store.Delete(canceledCtx, globalLayer, "k1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Delete canceled = %v", err)
+	}
+
+	// DB error paths: dropped entries table, missing meta row, dropped meta table, closed DB.
+	s2, cleanup2 := openMigratedSQLiteStore(t, nil)
+	defer cleanup2()
+	if _, err := s2.DB.ExecContext(ctx, "DROP TABLE pangolin_settings_entries"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.ReadDetailed(ctx, []settings.Layer{globalLayer}, "k1"); err == nil {
+		t.Fatal("expected ReadDetailed error after dropping entries table")
+	}
+	if _, err := s2.Put(ctx, globalLayer, "k1", json.RawMessage(`1`)); err == nil {
+		t.Fatal("expected Put error after dropping entries table")
+	}
+	if _, err := s2.Delete(ctx, globalLayer, "k1"); err == nil {
+		t.Fatal("expected Delete error after dropping entries table")
+	}
+
+	s3, cleanup3 := openMigratedSQLiteStore(t, nil)
+	defer cleanup3()
+	if _, err := s3.DB.ExecContext(ctx, "DELETE FROM pangolin_settings_meta"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s3.ReadDetailed(ctx, []settings.Layer{globalLayer}, "k1"); err == nil {
+		t.Fatal("expected ReadDetailed error with missing meta row")
+	}
+	if _, err := s3.Put(ctx, globalLayer, "k1", json.RawMessage(`1`)); err == nil {
+		t.Fatal("expected Put error with missing meta row")
+	}
+	if _, err := s3.Delete(ctx, globalLayer, "k1"); err == nil {
+		t.Fatal("expected Delete error with missing meta row")
+	}
+
+	s4, cleanup4 := openMigratedSQLiteStore(t, nil)
+	defer cleanup4()
+	if _, err := s4.DB.ExecContext(ctx, "DROP TABLE pangolin_settings_meta"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s4.Put(ctx, globalLayer, "k1", json.RawMessage(`1`)); err == nil {
+		t.Fatal("expected Put error after dropping meta table")
+	}
+	if _, err := s4.Delete(ctx, globalLayer, "k1"); err == nil {
+		t.Fatal("expected Delete error after dropping meta table")
+	}
+
+	// Closed DB triggers BeginTx error.
+	s5, _ := openMigratedSQLiteStore(t, nil)
+	_ = s5.DB.Close()
+	if _, err := s5.Put(ctx, globalLayer, "k1", json.RawMessage(`1`)); err == nil {
+		t.Fatal("expected Put error on closed DB")
+	}
+	if _, err := s5.Delete(ctx, globalLayer, "k1"); err == nil {
+		t.Fatal("expected Delete error on closed DB")
 	}
 }

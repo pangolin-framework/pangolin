@@ -218,4 +218,404 @@ func TestListValidationPreDeleteHooksAndReload(t *testing.T) {
 	if err != nil || !reg.Has(PermissionRead) || !reg.Has(PermissionWrite) || !reg.Has(PermissionWriteGlobal) || !reg.Has(PermissionWriteUser) {
 		t.Fatalf("RegisterPermissions failed: reg=%v err=%v", reg, err)
 	}
+	if err := RegisterPermissions(nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("RegisterPermissions(nil) = %v, want ErrInvalid", err)
+	}
+}
+
+type stubEncryptor struct {
+	encErr error
+	decOut []byte
+	decErr error
+	decRaw bool
+}
+
+func (e stubEncryptor) Encrypt(_ context.Context, _ string, plaintext, _ []byte) ([]byte, error) {
+	if e.encErr != nil {
+		return nil, e.encErr
+	}
+	return append([]byte("enc:"), plaintext...), nil
+}
+
+func (e stubEncryptor) Decrypt(_ context.Context, _ string, ciphertext, _ []byte) ([]byte, error) {
+	if e.decErr != nil {
+		return nil, e.decErr
+	}
+	if e.decRaw {
+		return e.decOut, nil
+	}
+	return []byte(strings.TrimPrefix(string(ciphertext), "enc:")), nil
+}
+
+type plainOnlyProvider struct {
+	mu      map[string]Snapshot
+	readErr error
+}
+
+func (p plainOnlyProvider) Read(_ context.Context, _ []Layer, key string) (Snapshot, error) {
+	if p.readErr != nil {
+		return Snapshot{}, p.readErr
+	}
+	return p.mu[key], nil
+}
+
+type failingDetailedProvider struct {
+	err error
+}
+
+func (f failingDetailedProvider) Read(context.Context, []Layer, string) (Snapshot, error) {
+	return Snapshot{}, f.err
+}
+
+func (f failingDetailedProvider) ReadDetailed(context.Context, []Layer, string) (DetailedSnapshot, error) {
+	return DetailedSnapshot{}, f.err
+}
+
+func TestManagementOptionsAndEdgeCases(t *testing.T) {
+	ctx := contextFor(t, "tenant", "tenant")
+	b, _ := scope.Current(ctx)
+	c, _ := cache.NewMemory("app", "v", 64)
+	mem := NewMemoryProvider(nil)
+
+	// NewWithOptions validation and nil option handling.
+	if _, err := NewWithOptions(nil, c, nil, time.Minute); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("NewWithOptions nil provider = %v", err)
+	}
+	if _, err := NewWithOptions(mem, c, nil, time.Minute, WithDefinitions(Definition{Key: "", Default: json.RawMessage(`1`)})); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithDefinitions empty key = %v", err)
+	}
+	if _, err := NewWithOptions(mem, c, nil, time.Minute,
+		WithDefinitions(Definition{Key: "dup", Default: json.RawMessage(`1`)}, Definition{Key: "dup", Default: json.RawMessage(`2`)}),
+	); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithDefinitions duplicate = %v", err)
+	}
+	if _, err := NewWithOptions(mem, c, nil, time.Minute, WithEncryptor(nil, "")); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithEncryptor nil = %v", err)
+	}
+	if _, err := NewWithOptions(mem, c, nil, time.Minute, WithLockedKeys(" ")); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithLockedKeys blank = %v", err)
+	}
+	if _, err := NewWithOptions(mem, c, nil, time.Minute, WithReloadListener(nil)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithReloadListener nil = %v", err)
+	}
+
+	// Build service with nil option, WithLockedKeys, WithEncryptor(empty purpose), OnReload.
+	var onReloadCalls []string
+	svc, err := NewWithOptions(mem, c, nil, time.Minute,
+		nil,
+		WithEncryptor(stubEncryptor{}, ""),
+		WithLockedKeys("locked.via.opt"),
+		WithDefinitions(
+			Definition{
+				Key:     "validated",
+				Default: json.RawMessage(`"ok"`),
+				Inherit: true,
+				Validate: func(v json.RawMessage) error {
+					if string(v) == `"bad"` {
+						return errors.New("bad")
+					}
+					return nil
+				},
+			},
+			Definition{Key: "locked.via.opt", Default: json.RawMessage(`"def"`), Inherit: true},
+			Definition{Key: "secret", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true},
+			Definition{
+				Key:     "list",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var m map[string]string
+					if err := json.Unmarshal(raw, &m); err != nil {
+						return "", err
+					}
+					return m["id"], nil
+				},
+				BeforeItemRemove: func(_ context.Context, _ Layer, _ string, _ json.RawMessage) error {
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// OnReload edge cases and registration.
+	var nilSvc *Service
+	nilSvc.OnReload(func(context.Context, Change) {})
+	svc.OnReload(nil)
+	svc.OnReload(func(_ context.Context, ch Change) {
+		onReloadCalls = append(onReloadCalls, ch.Key)
+	})
+
+	// HandleChange & Reload edge cases.
+	if err := nilSvc.HandleChange(ctx, Change{Key: "validated"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nilSvc.HandleChange = %v", err)
+	}
+	if err := svc.HandleChange(nil, Change{Key: "validated"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("HandleChange nil ctx = %v", err)
+	}
+	if err := svc.HandleChange(ctx, Change{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("HandleChange empty key = %v", err)
+	}
+	// HandleChange without bound scope still notifies listeners.
+	if err := svc.HandleChange(context.Background(), Change{Key: "validated"}); err != nil {
+		t.Fatalf("HandleChange unbound = %v", err)
+	}
+	if err := nilSvc.Reload(ctx); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nilSvc.Reload = %v", err)
+	}
+	if err := svc.Reload(ctx, "no.such.key"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Reload unknown key = %v", err)
+	}
+	if err := svc.Reload(ctx, "validated"); err != nil {
+		t.Fatalf("Reload explicit key = %v", err)
+	}
+	if len(onReloadCalls) < 2 {
+		t.Fatalf("expected OnReload calls, got %v", onReloadCalls)
+	}
+
+	// UpdateLayer across LayerUser, LayerGlobal, own layer, invalid layer, unbound ctx, denied auth, unknown key, locked key, validate error.
+	if _, err := svc.UpdateLayer(context.Background(), allow(true), LayerTenant, "validated", json.RawMessage(`"x"`)); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("UpdateLayer unbound = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerConfig, "validated", json.RawMessage(`"x"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateLayer bad layer = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(false), LayerGlobal, "validated", json.RawMessage(`"x"`)); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("UpdateLayer denied = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerUser, "validated", json.RawMessage(`"u"`)); err != nil {
+		t.Fatalf("UpdateLayer user = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerGlobal, "validated", json.RawMessage(`"g"`)); err != nil {
+		t.Fatalf("UpdateLayer global = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), "", "unknown", json.RawMessage(`"x"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateLayer unknown key = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerTenant, "locked.via.opt", json.RawMessage(`"x"`)); !errors.Is(err, ErrLocked) {
+		t.Fatalf("UpdateLayer locked via opt = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerTenant, "validated", json.RawMessage(`"bad"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateLayer Validate reject = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerTenant, "list", json.RawMessage(`"not-an-array"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateLayer non-array list = %v", err)
+	}
+	if _, err := svc.UpdateLayer(ctx, allow(true), LayerTenant, "list", json.RawMessage(`[{"id":"   "}]`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateLayer empty list item key = %v", err)
+	}
+
+	// ListInspections & Inspect error paths.
+	list, err := svc.ListInspections(ctx)
+	if err != nil || len(list) != 4 {
+		t.Fatalf("ListInspections = (%d, %v)", len(list), err)
+	}
+	if _, err := svc.ListInspections(context.Background()); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("ListInspections unbound = %v", err)
+	}
+	if _, err := svc.Inspect(ctx, "unknown"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Inspect unknown = %v", err)
+	}
+	orgCtx := contextFor(t, "org.organization", "o1")
+	if _, err := svc.Inspect(orgCtx, "validated"); !errors.Is(err, scope.ErrAuthorityUnavailable) {
+		t.Fatalf("Inspect org without ancestry = %v", err)
+	}
+
+	// Delete & DeleteLayer error paths.
+	if _, err := svc.Delete(context.Background(), allow(true), "validated"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("Delete unbound = %v", err)
+	}
+	if _, err := svc.DeleteLayer(context.Background(), allow(true), LayerTenant, "validated"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("DeleteLayer unbound = %v", err)
+	}
+	if _, err := svc.DeleteLayer(ctx, allow(true), LayerConfig, "validated"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("DeleteLayer bad layer = %v", err)
+	}
+	if _, err := svc.DeleteLayer(ctx, allow(false), LayerTenant, "validated"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("DeleteLayer denied = %v", err)
+	}
+	if _, err := svc.DeleteLayer(ctx, allow(true), LayerTenant, "unknown"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("DeleteLayer unknown = %v", err)
+	}
+	if _, err := svc.DeleteLayer(ctx, allow(true), LayerTenant, "locked.via.opt"); !errors.Is(err, ErrLocked) {
+		t.Fatalf("DeleteLayer locked = %v", err)
+	}
+
+	// Encrypted seal/open error paths.
+	badEncSvc, _ := NewWithOptions(mem, c, nil, time.Minute,
+		WithEncryptor(stubEncryptor{encErr: errors.New("enc fail"), decRaw: true, decOut: []byte("not-json")}, ""),
+		WithDefinitions(Definition{Key: "sec", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true}),
+	)
+	if _, err := badEncSvc.Update(ctx, allow(true), "sec", json.RawMessage(`"x"`)); err == nil {
+		t.Fatal("expected sealValue encrypt error")
+	}
+	// Stored malformed envelope -> ErrInvalid on openValue.
+	_, _ = mem.Put(ctx, Layer{Ref: b.Ref}, "sec", json.RawMessage(`{"__pangolin_enc":""}`))
+	if _, err := badEncSvc.Resolve(ctx, "sec"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty ciphertext envelope = %v, want ErrInvalid", err)
+	}
+	if _, err := badEncSvc.Inspect(ctx, "sec"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Inspect malformed envelope = %v, want ErrInvalid", err)
+	}
+	// Stored envelope decrypting to invalid JSON -> ErrInvalid.
+	_, _ = mem.Put(ctx, Layer{Ref: b.Ref}, "sec", json.RawMessage(`{"__pangolin_enc":"abc"}`))
+	if _, err := badEncSvc.Resolve(ctx, "sec"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("decrypted non-json = %v, want ErrInvalid", err)
+	}
+	// Open without encryptor -> ErrEncryptorRequired.
+	noEncSvc, _ := New(mem, c, nil, time.Minute, Definition{Key: "sec", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true})
+	if _, err := noEncSvc.Resolve(ctx, "sec"); !errors.Is(err, ErrEncryptorRequired) {
+		t.Fatalf("openValue without encryptor = %v, want ErrEncryptorRequired", err)
+	}
+
+	// Stored invalid plaintext triggers validateDefinitionValue in resolveDetailed & Inspect.
+	_, _ = mem.Put(ctx, Layer{Ref: b.Ref}, "validated", json.RawMessage(`"bad"`))
+	if _, err := svc.Resolve(ctx, "validated"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("resolveDetailed stored invalid value = %v", err)
+	}
+	if _, err := svc.Inspect(ctx, "validated"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Inspect stored invalid value = %v", err)
+	}
+
+	// ConfigValue invalid in resolveDetailed (both locked and unlocked) and Inspect.
+	badCfgR, _ := config.ParseJSON([]byte(`{"Settings":{"validated":"bad"}}`))
+	badCfgUnlocked, _ := WithConfiguration(NewMemoryProvider(nil), badCfgR, nil)
+	badCfgLocked, _ := WithLockedConfiguration(NewMemoryProvider(nil), badCfgR, nil, "validated")
+	defVal := Definition{Key: "validated", Default: json.RawMessage(`"ok"`), Inherit: true, Validate: func(v json.RawMessage) error {
+		if string(v) == `"bad"` {
+			return errors.New("bad")
+		}
+		return nil
+	}}
+	for _, p := range []Provider{badCfgUnlocked, badCfgLocked} {
+		cs, _ := New(p, c, nil, time.Minute, defVal)
+		if _, err := cs.Resolve(ctx, "validated"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Resolve invalid config = %v", err)
+		}
+		if _, err := cs.Inspect(ctx, "validated"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Inspect invalid config = %v", err)
+		}
+	}
+
+	// checkRemovedListItems defensive branches.
+	defList := Definition{
+		Key:     "l",
+		Default: json.RawMessage(`[]`),
+		ListItemKey: func(raw json.RawMessage) (string, error) {
+			var m map[string]string
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return "", err
+			}
+			return m["id"], nil
+		},
+		BeforeItemRemove: func(context.Context, Layer, string, json.RawMessage) error { return nil },
+	}
+	if err := checkRemovedListItems(ctx, defList, Layer{}, json.RawMessage(`"not-arr"`), json.RawMessage(`[]`)); err != nil {
+		t.Fatalf("non-array prevRaw = %v", err)
+	}
+	if err := checkRemovedListItems(ctx, defList, Layer{}, json.RawMessage(`[]`), json.RawMessage(`"not-arr"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("non-array nextRaw = %v", err)
+	}
+	if err := checkRemovedListItems(ctx, defList, Layer{}, json.RawMessage(`[]`), json.RawMessage(`[123]`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("bad item in nextRaw = %v", err)
+	}
+	if err := checkRemovedListItems(ctx, defList, Layer{}, json.RawMessage(`[123]`), json.RawMessage(`[]`)); err != nil {
+		t.Fatalf("bad item in prevRaw should be skipped, got %v", err)
+	}
+
+	// Non-DetailedProvider Resolve (cache miss + cache hit + invalid value + encrypted) & Inspect & Put/Delete unsupported.
+	plain := plainOnlyProvider{mu: map[string]Snapshot{
+		"k":   {Version: 7, Values: []json.RawMessage{json.RawMessage(`"v7"`)}},
+		"bad": {Version: 1, Values: []json.RawMessage{json.RawMessage(`"bad"`)}},
+	}}
+	cPlain, _ := cache.NewMemory("app", "v", 16)
+	plainSvc, _ := New(plain, cPlain, nil, time.Minute,
+		Definition{Key: "k", Default: json.RawMessage(`"def"`), Inherit: true},
+		Definition{Key: "bad", Default: json.RawMessage(`"ok"`), Inherit: true, Validate: func(v json.RawMessage) error {
+			if string(v) == `"bad"` {
+				return errors.New("bad")
+			}
+			return nil
+		}},
+		Definition{Key: "enc", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true},
+	)
+	res1, err := plainSvc.Resolve(ctx, "k")
+	if err != nil || string(res1.Value) != `"v7"` {
+		t.Fatalf("plain Resolve miss = (%+v, %v)", res1, err)
+	}
+	res2, err := plainSvc.Resolve(ctx, "k")
+	if err != nil || string(res2.Value) != `"v7"` {
+		t.Fatalf("plain Resolve hit = (%+v, %v)", res2, err)
+	}
+	if _, err := plainSvc.Resolve(ctx, "bad"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("plain Resolve bad value = %v", err)
+	}
+	if _, err := plainSvc.Resolve(ctx, "enc"); !errors.Is(err, ErrEncryptorRequired) {
+		t.Fatalf("plain Resolve encrypted = %v", err)
+	}
+	if ins, err := plainSvc.Inspect(ctx, "k"); err != nil || ins.Version != 7 {
+		t.Fatalf("plain Inspect = (%+v, %v)", ins, err)
+	}
+	if _, err := plainSvc.Update(ctx, allow(true), "k", json.RawMessage(`"x"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("plain Update = %v", err)
+	}
+	if _, err := plainSvc.Delete(ctx, allow(true), "k"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("plain Delete = %v", err)
+	}
+	if _, exists, err := plainSvc.readLayerPlaintext(ctx, Definition{Key: "k"}, Layer{}); exists || err != nil {
+		t.Fatalf("plain readLayerPlaintext = (%v, %v)", exists, err)
+	}
+
+	// Plain provider error on Inspect, DetailedProvider error on Resolve / Inspect / readLayerPlaintext (BeforeItemRemove + BeforeDelete).
+	plainErrSvc, _ := New(plainOnlyProvider{readErr: errors.New("plain down")}, cPlain, nil, time.Minute, Definition{Key: "k", Default: json.RawMessage(`"def"`), Inherit: true})
+	if _, err := plainErrSvc.Inspect(ctx, "k"); err == nil {
+		t.Fatal("expected plain Inspect error")
+	}
+	detErr := errors.New("detailed down")
+	detErrSvc, _ := New(failingDetailedProvider{err: detErr}, cPlain, nil, time.Minute,
+		Definition{
+			Key: "k", Default: json.RawMessage(`[]`), Inherit: true,
+			ListItemKey:      func(json.RawMessage) (string, error) { return "id", nil },
+			BeforeItemRemove: func(context.Context, Layer, string, json.RawMessage) error { return nil },
+			BeforeDelete:     func(context.Context, Layer, json.RawMessage) error { return nil },
+		},
+	)
+	if _, err := detErrSvc.Resolve(ctx, "k"); !errors.Is(err, detErr) {
+		t.Fatalf("detErrSvc.Resolve = %v", err)
+	}
+	if _, err := detErrSvc.Inspect(ctx, "k"); !errors.Is(err, detErr) {
+		t.Fatalf("detErrSvc.Inspect = %v", err)
+	}
+	if _, err := detErrSvc.Update(ctx, allow(true), "k", json.RawMessage(`[]`)); !errors.Is(err, detErr) {
+		t.Fatalf("detErrSvc.Update readLayerPlaintext = %v", err)
+	}
+	if _, err := detErrSvc.Delete(ctx, allow(true), "k"); !errors.Is(err, detErr) {
+		t.Fatalf("detErrSvc.Delete readLayerPlaintext = %v", err)
+	}
+
+	// MemoryProvider Read / ReadDetailed / Delete edge cases.
+	pubFail := errors.New("pub fail")
+	mp := NewMemoryProvider(PublisherFunc(func(context.Context, Change) error { return pubFail }))
+	if _, err := mp.Read(nil, nil, "k"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("mp.Read(nil) = %v", err)
+	}
+	if _, err := mp.ReadDetailed(nil, nil, "k"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("mp.ReadDetailed(nil) = %v", err)
+	}
+	if _, err := mp.Delete(nil, Layer{}, "k"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("mp.Delete(nil) = %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := mp.ReadDetailed(canceledCtx, nil, "k"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mp.ReadDetailed(canceled) = %v", err)
+	}
+	if _, err := mp.Delete(canceledCtx, Layer{}, "k"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mp.Delete(canceled) = %v", err)
+	}
+	if v, err := mp.Delete(ctx, Layer{}, "k"); v == 0 || !errors.Is(err, pubFail) {
+		t.Fatalf("mp.Delete publish fail = (%d, %v)", v, err)
+	}
 }
