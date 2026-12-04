@@ -18,9 +18,11 @@ import (
 // converted value is appended after the base snapshot so Global overrides
 // Config.
 type ConfigurationProvider struct {
-	base          Provider
-	configuration config.Reader
-	converters    map[string]func(string) (json.RawMessage, error)
+	base           Provider
+	configuration  config.Reader
+	converters     map[string]func(string) (json.RawMessage, error)
+	lockConfigured bool
+	lockedKeys     map[string]bool
 }
 type conversionError struct{ cause error }
 
@@ -40,6 +42,69 @@ func WithConfiguration(base Provider, configuration config.Reader, converters ma
 	}
 	return p, nil
 }
+
+// WithLockedConfiguration behaves like WithConfiguration while marking
+// configured keys as locked so runtime mutable layers cannot override them and
+// Update/Delete calls return ErrLocked. When lockKeys is empty, every key
+// present under Settings:<key> in configuration is locked; otherwise only the
+// named keys are locked.
+func WithLockedConfiguration(base Provider, configuration config.Reader, converters map[string]func(string) (json.RawMessage, error), lockKeys ...string) (*ConfigurationProvider, error) {
+	p, err := WithConfiguration(base, configuration, converters)
+	if err != nil {
+		return nil, err
+	}
+	if len(lockKeys) == 0 {
+		p.lockConfigured = true
+	} else {
+		p.lockedKeys = make(map[string]bool, len(lockKeys))
+		for _, k := range lockKeys {
+			if k == "" {
+				return nil, ErrInvalid
+			}
+			p.lockedKeys[k] = true
+		}
+	}
+	return p, nil
+}
+
+// IsLocked reports whether key is locked by configuration.
+func (p *ConfigurationProvider) IsLocked(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	if p.lockedKeys[key] {
+		return true
+	}
+	if p.lockConfigured {
+		_, found := p.configuration.Lookup("Settings:" + key)
+		return found
+	}
+	return false
+}
+
+func (p *ConfigurationProvider) readConfig(key string) (json.RawMessage, bool, string, error) {
+	value, found := p.configuration.Lookup("Settings:" + key)
+	if !found {
+		return nil, false, "", nil
+	}
+	var (
+		encoded json.RawMessage
+		err     error
+	)
+	if convert := p.converters[key]; convert != nil {
+		encoded, err = convert(value)
+	} else {
+		encoded, err = json.Marshal(value)
+	}
+	if err != nil {
+		return nil, true, value, conversionError{err}
+	}
+	if !json.Valid(encoded) {
+		return nil, true, value, ErrInvalid
+	}
+	return append(json.RawMessage(nil), encoded...), true, value, nil
+}
+
 func (p *ConfigurationProvider) Read(ctx context.Context, layers []Layer, key string) (Snapshot, error) {
 	snapshot, err := p.base.Read(ctx, layers, key)
 	if err != nil {
@@ -50,31 +115,70 @@ func (p *ConfigurationProvider) Read(ctx context.Context, layers []Layer, key st
 	if !slices.Contains(layers, Layer{}) {
 		return snapshot, nil
 	}
-	value, found := p.configuration.Lookup("Settings:" + key)
-	stamp, _ := json.Marshal([]any{snapshot.Revision, found, value})
+	encoded, found, rawVal, err := p.readConfig(key)
+	locked := p.IsLocked(key)
+	stamp, _ := json.Marshal([]any{snapshot.Revision, found, rawVal, locked})
 	snapshot.Revision = fmt.Sprintf("%x", sha256.Sum256(stamp))
+	if err != nil {
+		return Snapshot{}, err
+	}
 	if !found {
 		return snapshot, nil
 	}
-	var encoded json.RawMessage
-	if convert := p.converters[key]; convert != nil {
-		encoded, err = convert(value)
+	if locked {
+		snapshot.Values = append([]json.RawMessage{encoded}, snapshot.Values...)
 	} else {
-		encoded, err = json.Marshal(value)
+		snapshot.Values = append(snapshot.Values, encoded)
 	}
-	if err != nil {
-		return Snapshot{}, conversionError{err}
-	}
-	if !json.Valid(encoded) {
-		return Snapshot{}, ErrInvalid
-	}
-	snapshot.Values = append(snapshot.Values, append(json.RawMessage(nil), encoded...))
 	return snapshot, nil
 }
-// Put delegates unchanged to the base provider: the Config layer is read-only
-// configuration, so writes address the base store (the empty Layer writes
-// Global) and never store a configuration value.
+
+// ReadDetailed implements DetailedProvider so Service.Inspect can render the
+// exact Config layer value and Locked flag alongside mutable layers.
+func (p *ConfigurationProvider) ReadDetailed(ctx context.Context, layers []Layer, key string) (DetailedSnapshot, error) {
+	var ds DetailedSnapshot
+	if dp, ok := p.base.(DetailedProvider); ok {
+		var err error
+		ds, err = dp.ReadDetailed(ctx, layers, key)
+		if err != nil {
+			return DetailedSnapshot{}, err
+		}
+	} else {
+		snap, err := p.base.Read(ctx, layers, key)
+		if err != nil {
+			return DetailedSnapshot{}, err
+		}
+		ds = DetailedSnapshot{
+			Version:  snap.Version,
+			Revision: snap.Revision,
+			ByLayer:  map[Layer]json.RawMessage{},
+		}
+	}
+	if !slices.Contains(layers, Layer{}) {
+		ds.Locked = ds.Locked || p.lockedKeys[key]
+		return ds, nil
+	}
+	encoded, found, rawVal, err := p.readConfig(key)
+	locked := ds.Locked || p.IsLocked(key)
+	stamp, _ := json.Marshal([]any{ds.Revision, found, rawVal, locked})
+	ds.Revision = fmt.Sprintf("%x", sha256.Sum256(stamp))
+	ds.Locked = locked
+	if err != nil {
+		return DetailedSnapshot{}, err
+	}
+	if found {
+		ds.ConfigFound = true
+		ds.ConfigValue = encoded
+	}
+	return ds, nil
+}
+
+// Put delegates unchanged to the base provider unless key is locked by
+// configuration, in which case Put fails closed with ErrLocked.
 func (p *ConfigurationProvider) Put(ctx context.Context, layer Layer, key string, value json.RawMessage) (uint64, error) {
+	if p.IsLocked(key) {
+		return 0, ErrLocked
+	}
 	w, ok := p.base.(interface {
 		Put(context.Context, Layer, string, json.RawMessage) (uint64, error)
 	})
@@ -82,4 +186,16 @@ func (p *ConfigurationProvider) Put(ctx context.Context, layer Layer, key string
 		return 0, ErrInvalid
 	}
 	return w.Put(ctx, layer, key, value)
+}
+
+// Delete delegates to the base provider unless key is locked by configuration.
+func (p *ConfigurationProvider) Delete(ctx context.Context, layer Layer, key string) (uint64, error) {
+	if p.IsLocked(key) {
+		return 0, ErrLocked
+	}
+	d, ok := p.base.(DeleteProvider)
+	if !ok {
+		return 0, ErrInvalid
+	}
+	return d.Delete(ctx, layer, key)
 }

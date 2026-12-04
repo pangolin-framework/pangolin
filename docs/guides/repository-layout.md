@@ -65,3 +65,11 @@ M5 的 Cache／Settings／Features 在 platform 下；CLI main 在 cmd/pangolin�
 Root 裝配／建構子 DI 增補落在 kernel/module（root_types.go、root_loader.go、services.go）、kernel/runtime/root.go 與 kernel/app，新增 tests/rootmodules 與 examples/moduleapp；完整入口與現況見 [Root DI 指南](root-module-di.md)。
 
 顯式不可變 Ambient Scope 原語位於 `kernel/ambient`（零框架內部依賴，僅依賴標準庫 `context`），供 `persistence/{uow,database,postgres}`、`security/{identity,scope}`、`tenancy`、`events/{local,outbox}`、`observability` 與 `modules/organization` 統一以 package-private `ambient.Var[T]` 管理環境狀態，並支撐 `persistence/uow` 的 Copy-on-Write 平行 `RequiresNew` 與 `uow.Detach`。
+
+v0.3.0 新增身分認證、金鑰管理、權限／設定管理與 HTTP 治理套件：
+- `security/keyring` 與 `security/keyring/database`（`4200001_keyring.sql`）：純標準庫持久化金鑰庫與 AES-256-GCM 信封加密，支援三資料庫冪等自動初始化。
+- `security/authn`（`KeyRingJWT`）與 `security/identity`（`Impersonator` / `Actor`）：自簽 `HS256`/`EdDSA`/`ES256`/`RS256` JWT 與受稽核的管理員代入。
+- `security/policy`（`Registry` / `GrantStore` / `Manager`）、`security/policy/database`（`4300001_permissions.sql`）與 `security/policy/http`：ABP 式權限定義、自訂角色、多 Provider Grant 與管理端 API；`tools/archguard` 支援 `DefinedPermissions` 靜態掃描。
+- `platform/settings`（加密設定、`WithLockedConfiguration`、`Inspect` 解析鏈、清單刪除前保護與跨節點重載）、`platform/settings/database`（`4300002_settings.sql`）與 `platform/settings/http`。
+- `tenancy`（`SingleTenant` Preset）與 `transport/http`（`ClientResolver`、`SecurityHeaders`、`SPAHandler`、`VersionedRouter` 與 `WithSingleTenant`）。
+- `modules/identity`（`database` `4400001_identity.sql` + `http`）、獨立子模組 `modules/identity/oidc`（`4400002_identity_oidc.sql`）、`modules/apikey`（`database` `4500001_apikey.sql`）與 `modules/deviceauth`（`database` `4600001_deviceauth.sql`）。

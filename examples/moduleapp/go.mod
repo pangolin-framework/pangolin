@@ -4,6 +4,6 @@ go 1.27.0
 
 toolchain go1.27.4
 
-require github.com/pangolin-framework/pangolin v0.2.0
+require github.com/pangolin-framework/pangolin v0.3.0
 
 replace github.com/pangolin-framework/pangolin => ../..

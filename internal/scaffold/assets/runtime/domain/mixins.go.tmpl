@@ -7,6 +7,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -22,6 +23,9 @@ var (
 	ErrInvalidVersion = errors.New("DOMAIN_INVALID_VERSION")
 	// ErrVersionConflict reports an optimistic concurrency mismatch.
 	ErrVersionConflict = errors.New("DOMAIN_VERSION_CONFLICT")
+	// ErrVersionOverflow reports an optimistic concurrency version at math.MaxInt64
+	// that cannot be incremented without overflowing int64.
+	ErrVersionOverflow = errors.New("DOMAIN_VERSION_OVERFLOW")
 	// ErrInvalidTimestamp reports a zero time.Time passed to a stamping helper.
 	ErrInvalidTimestamp = errors.New("DOMAIN_INVALID_TIMESTAMP")
 )
@@ -151,13 +155,29 @@ func ValidateExpectedVersion(expected int64) error {
 	return nil
 }
 
-// NextVersion verifies expected > 0 and matches v.Version, returning expected+1.
+// ValidateNextVersion validates that expected >= 1 and can be incremented by 1
+// without overflowing int64.
+func ValidateNextVersion(expected int64) error {
+	if err := ValidateExpectedVersion(expected); err != nil {
+		return err
+	}
+	if expected == math.MaxInt64 {
+		return fmt.Errorf("%w: version %d cannot be incremented without int64 overflow", ErrVersionOverflow, expected)
+	}
+	return nil
+}
+
+// NextVersion verifies expected > 0, matches v.Version, and will not overflow
+// int64, returning expected+1.
 func (v Versioned) NextVersion(expected int64) (int64, error) {
 	if err := ValidateExpectedVersion(expected); err != nil {
 		return 0, err
 	}
 	if v.Version != expected {
 		return 0, fmt.Errorf("%w: expected version %d, actual %d", ErrVersionConflict, expected, v.Version)
+	}
+	if expected == math.MaxInt64 {
+		return 0, fmt.Errorf("%w: version %d cannot be incremented without int64 overflow", ErrVersionOverflow, expected)
 	}
 	return expected + 1, nil
 }

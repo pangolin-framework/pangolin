@@ -350,3 +350,114 @@ func TestConfigurationBelowGlobal(t *testing.T) {
 		t.Fatal("config must be a distinct layer below global", got)
 	}
 }
+
+type readOnlyProvider struct {
+	snap Snapshot
+	err  error
+}
+
+func (r readOnlyProvider) Read(context.Context, []Layer, string) (Snapshot, error) {
+	if r.err != nil {
+		return Snapshot{}, r.err
+	}
+	return r.snap, nil
+}
+
+func TestConfigurationProviderLockedAndDetailedEdges(t *testing.T) {
+	ctx := context.Background()
+	r, _ := config.ParseJSON([]byte(`{"Settings":{"a":"from-cfg","b":"val-b"}}`))
+	base := NewMemoryProvider(nil)
+
+	// conversionError Error() and Unwrap().
+	cause := errors.New("parse boom")
+	badConv, _ := WithConfiguration(base, r, map[string]func(string) (json.RawMessage, error){
+		"a": func(string) (json.RawMessage, error) { return nil, cause },
+	})
+	_, err := badConv.Read(ctx, []Layer{{}}, "a")
+	if err == nil || err.Error() != "SETTING_CONFIGURATION_INVALID" || !errors.Is(err, cause) {
+		t.Fatalf("unexpected conversion error: %v", err)
+	}
+	if _, err := badConv.ReadDetailed(ctx, []Layer{{}}, "a"); !errors.Is(err, cause) {
+		t.Fatalf("ReadDetailed conversion error = %v", err)
+	}
+
+	// WithLockedConfiguration errors and auto-lock mode (empty lockKeys).
+	if _, err := WithLockedConfiguration(nil, r, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithLockedConfiguration nil base = %v", err)
+	}
+	if _, err := WithLockedConfiguration(base, r, nil, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("WithLockedConfiguration empty lockKey = %v", err)
+	}
+	autoLocked, err := WithLockedConfiguration(base, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nilCP *ConfigurationProvider
+	if nilCP.IsLocked("a") || autoLocked.IsLocked("") {
+		t.Fatal("nil receiver or empty key should not be locked")
+	}
+	if !autoLocked.IsLocked("a") || autoLocked.IsLocked("missing") {
+		t.Fatal("autoLocked should lock configured keys only")
+	}
+	explicitLocked, _ := WithLockedConfiguration(base, r, nil, "a")
+	if explicitLocked.IsLocked("b") || !explicitLocked.IsLocked("a") {
+		t.Fatal("explicitLocked should lock only named keys")
+	}
+
+	// Read with locked key prepends config value; Read without global layer skips config; Read for missing key skips config.
+	_, _ = base.Put(ctx, Layer{}, "a", json.RawMessage(`"global-a"`))
+	snapLocked, err := explicitLocked.Read(ctx, []Layer{{}}, "a")
+	if err != nil || len(snapLocked.Values) != 2 || string(snapLocked.Values[0]) != `"from-cfg"` {
+		t.Fatalf("locked Read = (%+v, %v)", snapLocked, err)
+	}
+	snapNoGlobal, err := explicitLocked.Read(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "a")
+	if err != nil || len(snapNoGlobal.Values) != 0 {
+		t.Fatalf("no-global Read = (%+v, %v)", snapNoGlobal, err)
+	}
+	snapMissing, err := explicitLocked.Read(ctx, []Layer{{}}, "missing")
+	if err != nil || len(snapMissing.Values) != 0 {
+		t.Fatalf("missing Read = (%+v, %v)", snapMissing, err)
+	}
+
+	// ReadDetailed without global layer preserves locked flag.
+	dsNoGlobal, err := explicitLocked.ReadDetailed(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "a")
+	if err != nil || !dsNoGlobal.Locked || dsNoGlobal.ConfigFound {
+		t.Fatalf("no-global ReadDetailed = (%+v, %v)", dsNoGlobal, err)
+	}
+
+	// Delete delegates when unlocked, returns ErrLocked when locked.
+	if _, err := explicitLocked.Delete(ctx, Layer{}, "a"); !errors.Is(err, ErrLocked) {
+		t.Fatalf("locked Delete = %v, want ErrLocked", err)
+	}
+	if v, err := explicitLocked.Delete(ctx, Layer{}, "b"); err != nil || v == 0 {
+		t.Fatalf("unlocked Delete = (%d, %v)", v, err)
+	}
+
+	// Read-only base provider (does not implement DetailedProvider, Put, or Delete).
+	roOK, _ := WithConfiguration(readOnlyProvider{snap: Snapshot{Version: 3, Values: []json.RawMessage{json.RawMessage(`"ro"`)}}}, r, nil)
+	dsRO, err := roOK.ReadDetailed(ctx, []Layer{{}}, "a")
+	if err != nil || dsRO.Version != 3 || !dsRO.ConfigFound || string(dsRO.ConfigValue) != `"from-cfg"` {
+		t.Fatalf("readOnly ReadDetailed = (%+v, %v)", dsRO, err)
+	}
+	if _, err := roOK.Put(ctx, Layer{}, "b", json.RawMessage(`1`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("readOnly Put = %v, want ErrInvalid", err)
+	}
+	if _, err := roOK.Delete(ctx, Layer{}, "b"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("readOnly Delete = %v, want ErrInvalid", err)
+	}
+
+	// Base error propagation on Read and ReadDetailed (both non-Detailed and Detailed).
+	baseErr := errors.New("base failure")
+	roFail, _ := WithConfiguration(readOnlyProvider{err: baseErr}, r, nil)
+	if _, err := roFail.Read(ctx, []Layer{{}}, "a"); !errors.Is(err, baseErr) {
+		t.Fatalf("roFail.Read = %v", err)
+	}
+	if _, err := roFail.ReadDetailed(ctx, []Layer{{}}, "a"); !errors.Is(err, baseErr) {
+		t.Fatalf("roFail.ReadDetailed = %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := explicitLocked.ReadDetailed(canceledCtx, []Layer{{}}, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("detailed base ReadDetailed cancel = %v", err)
+	}
+}

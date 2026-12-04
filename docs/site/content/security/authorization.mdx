@@ -113,6 +113,79 @@ if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Conte
 
 > **短 UOW 快照語意提醒**：每個新頂層 UOW 在取得 DB 資源前都會重新核對當前資格 revision，防堵「Bind 後立刻被撤權」的空窗；已通過准入的短 UOW 則按當下快照完成，`Required` 與 `RequiresNew` 均保留父 binding 與期限，不會藉此延長授權。
 
+---
+
+## 4. 進階實戰：權限定義註冊表、自訂角色、DB 持久化與靜態權限碼檢查
+
+:::tip[New in v0.3.0]
+在前面的範例中我們手寫了權限規則；在真實專案裡，你會希望由各模組宣告自己的權限清單、讓租戶管理員在畫面上建立自訂角色，並且在 CI 階段就揪出打錯字的權限碼。**v0.3.0** 已將這整套機制開箱即用補齊。
+:::
+
+### 步驟 1：用 `policy.DefinitionProvider` 宣告權限階層與適用 Scope
+
+在每個業務模組中集中宣告權限群組與父子關係。啟動期呼叫 `Build()` 時，框架會自動抓出重複碼、循環相依與「子權限比父權限放寬 `AllowedScopeKinds`」的設定錯誤：
+
+```go title="宣告權限定義、接上跨三庫 GrantStore 與管理端 HTTP API ✅"
+package main
+
+import (
+	"database/sql"
+	"net/http"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+)
+
+func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
+	// 1. 建立不可變的權限定義註冊表（同時註冊內建 permissions.read / permissions.manage）
+	reg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "書籍管理"}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.read",
+					Group:             "books",
+					DisplayName:       "瀏覽書籍",
+					AllowedScopeKinds: []string{"tenant", "org.organization"},
+				}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.write",
+					Group:             "books",
+					Parent:            "books.read", // 若使用者對 books.read 被顯式 Deny，子權限 books.write 也會一併被擋！
+					DisplayName:       "編輯書籍",
+					AllowedScopeKinds: []string{"org.organization"},
+				})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. 建立跨 PostgreSQL / MySQL / SQLite 的持久化 GrantStore（遷移檔 4300001_permissions.sql）
+	store, err := policydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 3. 建立管理服務（含自訂角色樂觀鎖 CRUD、靜態角色與指派中防刪除保護、EffectivePermissions 查詢）
+	mgr, err := policy.NewManager(store, reg, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 4. 掛載管理端 HTTP API（自動套用 AdminSecurityHeadersConfig: Cache-Control: no-store）
+	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
+	return reg, mgr, handler, err
+}
+```
+
+### 步驟 2：把 `reg.Codes()` 交給 `tools/archguard`，在寫錯權限字串時立刻攔截
+
+開發者最容易犯的錯，是在某支 Handler 裡把 `"books.write"` 拼成 `"book.write"`——直到上線後才發現按鈕永遠 403。只要在專案的 `archguard_test.go` 把 `reg.Codes()` 傳給 `archguard.Config.DefinedPermissions`，`go test` 就會在靜態階段掃描所有 `policy.Require` 與 `.Authorize` 呼叫並報出 `PERMISSION_UNDEFINED`！
+
 ## 下一步
 
 - 如果你的專案是單純多租戶（一客戶一資料邊界），直接前往 **[HTTP 入口與稽核](http-and-audit.md)** 把認證、授權、交易與安全日誌串起來。

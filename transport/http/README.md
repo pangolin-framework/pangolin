@@ -27,3 +27,11 @@ Challenge／Pending 分別映射 AUTHENTICATION_CHALLENGE_REQUIRED／AUTHENTICAT
 - `NewEndpoints(EndpointConfig)` 在啟動期綁定一次共用元件（`Timeout`、`MaxBodyBytes`、`Manager`、`Authenticate`／`AuthenticateCredential`、`Credentials`、`ResolveTenant`、`ResolveScope`、`Authorize`、`Rejected`），搭配 `CommandEndpoint[Req, Res]` 與 `QueryEndpoint[Res]` 直接產出 `http.Handler`，免去每條路由於請求期重建 `Pipeline` 與手動 `any` 轉型。沿用與 `Pipeline` 相同的嚴格順序與安全護欄，內建嚴格 JSON 解碼（`DisallowUnknownFields`、拒絕 trailing tokens、可選 `Validate() error` 自動回 `422 VALIDATION_FAILED`），並支援 `WithPermission`、`WithEntry`、`WithStatus`、`WithIdempotencyHeader`、`WithResourcePolicy[Req]`、`WithResourceCheck`、`WithTimeout`、`WithMaxBodyBytes`；未設定任何入口檢查或缺少 `Authorize` 時啟動拒絕（fail-closed）。
 - `NewProblemError(status, code, cause)` 提供標準 `*ProblemError`（實作 `HTTPStatus() int`、`Code() string`、`Unwrap() error`），直接對接 `WriteError`，不洩漏內部 cause。
 - `NewServerParticipant(work, extra...)` 提供內建 `runtime.Participant` 實作，支援 `Attach(*http.Server)`、`Add(extra...)`、`Wrap(http.Handler)`，統一處理關閉 Keep-Alive、停止 WorkGroup 接入與有界 Drain／Cancel。
+
+## 反向代理信任、安全標頭、嵌入式 SPA、單租戶 Preset 與 API 版本控管
+
+- **Trusted Proxy（`NewClientResolver` / `ClientMiddleware` / `ClientFromContext`）**：驗證可信代理 CIDR 後由右至左剝離 `X-Forwarded-For`（或回退 `X-Real-IP`），產出不可偽造的 `ClientInfo`（含 `IP`、`DirectIP`、`Trusted`、`Scheme`、`Host`）並存入私有 `ambient.Var`。非可信來源一律忽略轉發標頭。
+- **安全標頭（`SecurityHeaders` / `DefaultSecurityHeadersConfig` / `AdminSecurityHeadersConfig`）**：預設套用 strict CSP、`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`X-Frame-Options: DENY`、HTTPS HSTS；管理端預設額外附加 `Cache-Control: no-store` 與 `Referrer-Policy: no-referrer`。
+- **嵌入式 SPA 伺服（`NewSPAHandler`）**：建於 `io/fs.FS`（相容 `*kernel/vfs.Overlay` 與 `embed.FS`），支援 History API fallback、`index.html` `no-cache` + ETag、content-hashed 資源 `immutable` cache，並嚴格排除 API 與缺失 chunk 路徑不回退 HTML。
+- **單租戶模式（`SingleTenantResolvers` / `WithSingleTenant`）**：直接對接 `tenancy.SingleTenant`，免除每條路由的 Tenant／Scope Hint 處理，同時對偽造外來 `X-Tenant-ID`／`X-Scope-*` 標頭維持 fail-closed。
+- **API 版本控管（`NewVersionedRouter` / `VersionGroup`）**：支援同服務並存多版本前綴路由、群組與單路由層級的 RFC 9745 `Deprecation` / RFC 8594 `Sunset` / `Link` 標頭、`HandleUnversioned` 保護框架內建端點不受影響，以及依版本分組產出 OpenAPI 3.1 文件（`OpenAPIDocuments` / `OpenAPIHandler`）。

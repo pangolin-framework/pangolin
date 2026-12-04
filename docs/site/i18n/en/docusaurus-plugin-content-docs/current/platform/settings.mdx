@@ -103,6 +103,118 @@ JSON configuration is parsed into the Config layer via `config.ParseJSON`. For e
 - JSON key matching is case-insensitive; duplicate keys or flattening collisions are rejected immediately.
 - Type handling follows .NET 10 conventions: `null` and empty objects produce no string entry, empty arrays yield an empty string, `bool` becomes `True`/`False`, and numbers preserve their raw literal strings. The configuration provider returns JSON strings by default without guessing types.
 
+---
+
+## 5. Production Essentials: Cross-3-DB Persistence, Encrypted Settings, Config Locks & Resolution Chain
+
+:::tip[New in v0.3.0]
+Moving from a local demo to multi-node production requires persisting settings to a database, encrypting SMTP/webhook secrets, locking ops environment variables against UI edits, and showing admins which layer currently wins. **v0.3.0** delivers this complete stack.
+:::
+
+### Step-by-Step: Wire Cross-3-DB, Encrypted, and Config-Locked Settings
+
+```go title="Wire cross-3-DB store, config locking, AES-256-GCM encrypted settings & management HTTP API ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	settingshttp "github.com/pangolin-framework/pangolin/platform/settings/http"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupProductionSettings(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfg config.Reader,
+	enc keyring.EnvelopeEncryptor,
+	authz policy.Authorizer,
+) (*settings.Service, http.Handler, error) {
+	// Step 1: Create the cross-3-DB store for PostgreSQL / MySQL / SQLite (migration 4300002_settings.sql).
+	// Every write atomically increments a global version counter so peer nodes observe changes on their very next Resolve!
+	store, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Step 2: Lock ops-controlled keys (such as "smtp.host") via WithLockedConfiguration.
+	// Any UI/API attempt to modify or delete a locked key fails closed with ErrLocked (HTTP 423 Locked).
+	prov, err := settings.WithLockedConfiguration(store, cfg, nil, "smtp.host")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	memCache, err := cache.NewMemory("myapp", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Step 3: Declare setting definitions — including encrypted secrets, list item keys, and pre-delete hooks.
+	svc, err := settings.NewWithOptions(prov, memCache, nil, 5*time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{
+				Key:     "smtp.host",
+				Group:   "mail",
+				Default: json.RawMessage(`"localhost"`),
+				Inherit: true,
+			},
+			settings.Definition{
+				Key:       "smtp.password",
+				Group:     "mail",
+				Default:   json.RawMessage(`""`),
+				Inherit:   true,
+				Encrypted: true, // Sealed with AES-256-GCM bound to (layer, key); Inspect returns "[REDACTED]" and never caches plaintext!
+			},
+			settings.Definition{
+				Key:     "notify.channels",
+				Group:   "notify",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var item struct{ ID string `json:"id"` }
+					if err := json.Unmarshal(raw, &item); err != nil || item.ID == "" {
+						return "", errors.New("missing channel id")
+					}
+					return item.ID, nil
+				},
+				BeforeItemRemove: func(ctx context.Context, _ settings.Layer, itemKey string, _ json.RawMessage) error {
+					// Check whether any active rule still references itemKey; return an error to block deletion (ErrDeleteProtected)
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Step 4: Mount the management HTTP API (GET /settings, GET/PUT/DELETE /settings/{key}, POST /settings/reload)
+	handler, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:    svc,
+		Authorizer: authz,
+	})
+	return svc, handler, err
+}
+```
+
+### Why Should Admin UIs Call `Inspect` Instead of `Resolve`?
+
+- **`Resolve(ctx, key)`** is for **backend business code**: it decrypts `Encrypted: true` secrets and returns the final effective value. Never serialize raw `Resolve` output directly to an admin UI.
+- **`Inspect(ctx, key)`** is for **admin dashboards**: it masks every encrypted value as `"[REDACTED]"` and returns `Locked`, `EffectiveLayer`, and the complete `Chain` array (`Defined`, `Value`, `Active`, `Locked` for every layer from `User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default`) so admins see at a glance why a setting is locked or which layer overrides it.
+- **Cross-Node Instant Reload**: When your message broker delivers a remote setting change, call `svc.HandleChange(ctx, change)` or `svc.Reload(ctx)` to evict local caches and invoke all `OnReload` listeners immediately.
+
 ## Next Steps
 
 - Continue to **[Features and Quotas](features.md)** to learn how to enforce upper quota ceilings that lower layers cannot bypass after Permission allows access using `Ceiling: true`.

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sync"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/observability"
@@ -300,11 +302,17 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	work = scopeVar.With(work, v)
 	work, tx, beginErr := m.resource.Begin(work, effective)
 	if beginErr != nil {
+		if !isNilTransaction(tx) {
+			cleanupAbandonedTx(ctx, tx, effective.Transactional, m.defaults.CleanupTimeout)
+		}
 		r.active = false
 		v.active = false
 		return fail(errors.New("UOW_BEGIN_FAILED"), id, NotStarted, beginErr)
 	}
-	if work == nil || tx == nil {
+	if work == nil || isNilTransaction(tx) {
+		if !isNilTransaction(tx) {
+			cleanupAbandonedTx(ctx, tx, effective.Transactional, m.defaults.CleanupTimeout)
+		}
 		r.active = false
 		v.active = false
 		return fail(ErrOptionsInvalid, id, NotStarted, errors.New("invalid resource result"))
@@ -563,3 +571,43 @@ func (v *view) addHook(i int, f func(context.Context, Completion) error) error {
 func (v *view) OnCompleted(f func(context.Context, Completion) error) error { return v.addHook(0, f) }
 func (v *view) OnFailed(f func(context.Context, Completion) error) error    { return v.addHook(1, f) }
 func (v *view) OnDisposed(f func(context.Context, Completion) error) error  { return v.addHook(2, f) }
+
+func isNilTransaction(tx Transaction) bool {
+	if tx == nil {
+		return true
+	}
+	v := reflect.ValueOf(tx)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+func cleanupAbandonedTx(base context.Context, tx Transaction, transactional bool, timeout time.Duration) {
+	if isNilTransaction(tx) {
+		return
+	}
+	if base == nil {
+		base = context.Background()
+	}
+	cleanup, done := context.WithTimeout(context.WithoutCancel(base), timeout)
+	defer done()
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("UOW abandoned Begin transaction cleanup panicked", "panic", r)
+		}
+	}()
+	if transactional {
+		if err := tx.Rollback(cleanup); err != nil {
+			slog.Error("UOW abandoned Begin transaction rollback failed", "error", err)
+		}
+		return
+	}
+	if releaser, ok := tx.(interface{ Release(context.Context) error }); ok {
+		if err := releaser.Release(cleanup); err != nil {
+			slog.Error("UOW abandoned Begin resource release failed", "error", err)
+		}
+	}
+}

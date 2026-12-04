@@ -113,6 +113,79 @@ Use **`application.AuthorizedCommand`** to lock "entry check + re-check after op
 
 > **Short-UOW Snapshot Semantics**: Every new top-level UOW re-verifies the current qualification revision before acquiring DB resources, closing the window where access is revoked right after `Bind`. Once admitted, a short UOW completes under that snapshot; both `Required` and `RequiresNew` preserve the parent binding and deadline and cannot be used to extend authorization.
 
+---
+
+## 4. Production Deep Dive: Permission Registry, Custom Roles, DB Persistence & Static Checks
+
+:::tip[New in v0.3.0]
+In the earlier example we wrote permission rules by hand. In a real project, you want each module to declare its own permissions, let tenant admins create custom roles from a UI, and catch typoed permission strings in CI. **v0.3.0** ships this entire stack out of the box.
+:::
+
+### Step 1: Declare Permission Hierarchies & Allowed Scopes via `policy.DefinitionProvider`
+
+Declare permission groups and parent-child hierarchies inside each business module. When `Build()` runs at startup, the framework automatically catches duplicate codes, dependency cycles, and child permissions that illegally widen their parent's `AllowedScopeKinds`:
+
+```go title="Declare permission definitions, wire cross-3-DB GrantStore & management HTTP API ✅"
+package main
+
+import (
+	"database/sql"
+	"net/http"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+)
+
+func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
+	// 1. Build an immutable permission registry (also registers built-in permissions.read / permissions.manage)
+	reg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "Book Management"}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.read",
+					Group:             "books",
+					DisplayName:       "View Books",
+					AllowedScopeKinds: []string{"tenant", "org.organization"},
+				}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.write",
+					Group:             "books",
+					Parent:            "books.read", // Explicit Deny on books.read automatically blocks child books.write too!
+					DisplayName:       "Edit Books",
+					AllowedScopeKinds: []string{"org.organization"},
+				})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. Create the cross-3-DB GrantStore for PostgreSQL / MySQL / SQLite (migration 4300001_permissions.sql)
+	store, err := policydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 3. Create the Manager (optimistic-locked custom role CRUD, static & in-use delete guards, EffectivePermissions)
+	mgr, err := policy.NewManager(store, reg, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 4. Mount the management HTTP API (auto-wrapped with AdminSecurityHeadersConfig: Cache-Control: no-store)
+	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
+	return reg, mgr, handler, err
+}
+```
+
+### Step 2: Feed `reg.Codes()` to `tools/archguard` to Catch Typoed Permission Strings
+
+One of the easiest bugs to ship is typing `"book.write"` instead of `"books.write"` in a handler—only to discover in production that a button always returns 403. Pass `reg.Codes()` to `archguard.Config.DefinedPermissions` in your project's `archguard_test.go`, and `go test` will statically scan every `policy.Require` and `.Authorize` call and flag typos with `PERMISSION_UNDEFINED`!
+
 ## Next Steps
 
 - If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.

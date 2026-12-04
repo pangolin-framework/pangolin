@@ -4,6 +4,8 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
@@ -29,15 +31,49 @@ func (r *Resource) RequiresTransaction() bool {
 	}
 	return true
 }
+func isNilTx(tx uow.Transaction) bool {
+	if tx == nil {
+		return true
+	}
+	v := reflect.ValueOf(tx)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+func cleanupBaseTx(base context.Context, tx uow.Transaction, transactional bool) {
+	if isNilTx(tx) {
+		return
+	}
+	if base == nil {
+		base = context.Background()
+	}
+	cleanup, done := context.WithTimeout(context.WithoutCancel(base), 5*time.Second)
+	defer done()
+	if transactional {
+		_ = tx.Rollback(cleanup)
+		return
+	}
+	if releaser, ok := tx.(interface{ Release(context.Context) error }); ok {
+		_ = releaser.Release(cleanup)
+	}
+}
+
 func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
 	if r.Base == nil {
 		return nil, nil, uow.ErrOptionsInvalid
 	}
+	origCtx := ctx
 	ctx, tx, err := r.Base.Begin(ctx, o)
 	if err != nil {
+		cleanupBaseTx(origCtx, tx, o.Transactional)
 		return nil, nil, err
 	}
-	if ctx == nil || tx == nil {
+	if ctx == nil || isNilTx(tx) {
+		cleanupBaseTx(origCtx, tx, o.Transactional)
 		return nil, nil, uow.ErrOptionsInvalid
 	}
 	t := &transaction{Transaction: tx, before: append([]func(context.Context) error(nil), r.Before...)}

@@ -49,7 +49,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   8. 用 CLI 生成獨立專案 ──▶ 9. 依需求深入資料存取、多租戶、可靠事件與背景工作
 ```
 
-1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.2.0` 套件。
+1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.3.0` 套件。
 2. **[第一個應用](getting-started/quickstart.mdx)**：寫出第一個模組並透過 `app.Run` 啟動與優雅停機。
 3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
@@ -64,12 +64,13 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 本版本（v0.2.0）支援現況
+## 本版本（v0.3.0）支援現況
 
-本文件對應 **panGOlin Framework v0.2.0**（已發布的 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.1.0`** 歷史快照中）。
+本文件對應 **panGOlin Framework v0.3.0** 正式版（前版 `v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.2.0`**／**`v0.1.0`** 歷史快照中）。
 
 - **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
 - **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。
+- **v0.3.0 新增能力與 `v0.2.0` 缺陷修正**：[內建認證模組總覽](security/auth-modules/overview.md)（[帳號與登入](security/auth-modules/accounts.md)、[OIDC](security/auth-modules/oidc.md)、[API Key](security/auth-modules/api-keys.md)、[裝置金鑰](security/auth-modules/device-login.md)）、[持久化金鑰庫（`security/keyring`）](security/keyring.md)、[單租戶模式預設](security/single-tenant.md)、[權限定義註冊表與自訂角色](security/authorization.mdx)、[持久化加密設定與組態鎖定](platform/settings.mdx)、[HTTP 安全強化與 SPA](security/http-hardening.md)、[API 版本控管與 OpenAPI](security/api-versioning.md)，以及[18 項 `v0.2.0` 核心審計缺陷修正（`PGL-001`–`PGL-018`）與升級遷移指南](reference/upgrading.md)。
 - **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 
 ---

@@ -1,0 +1,12 @@
+{
+  "sidebar.manual.category.開始使用": {"message": "Getting Started"},
+  "sidebar.manual.category.循序教學": {"message": "Tutorials"},
+  "sidebar.manual.category.基礎功能": {"message": "Fundamentals"},
+  "sidebar.manual.category.資料存取": {"message": "Data Access"},
+  "sidebar.manual.category.身分與多租戶": {"message": "Security & Multi-Tenancy"},
+  "sidebar.manual.category.事件": {"message": "Events & Realtime"},
+  "sidebar.manual.category.設定、功能與快取": {"message": "Settings, Features & Cache"},
+  "sidebar.manual.category.背景工作與維運": {"message": "Jobs & Operations"},
+  "sidebar.manual.category.參考與疑難排解": {"message": "Reference & Troubleshooting"},
+  "sidebar.manual.category.pangolin CLI 參考": {"message": "pangolin CLI Reference"}
+}

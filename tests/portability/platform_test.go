@@ -2,12 +2,18 @@ package portability_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +23,12 @@ import (
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	"github.com/pangolin-framework/pangolin/modules/deviceauth"
+	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -25,8 +37,16 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
@@ -78,6 +98,12 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"events":       database.MigrationsFor(dialect.Engine),
 		"idempotency":  idempotency.MigrationsFor(dialect.Engine),
 		"jobs":         jobsdb.MigrationsFor(dialect.Engine),
+		"keyring":      keyringdb.MigrationsFor(dialect.Engine),
+		"permissions":  policydb.MigrationsFor(dialect.Engine),
+		"settings":     settingsdb.MigrationsFor(dialect.Engine),
+		"identity":     iddb.MigrationsFor(dialect.Engine),
+		"apikey":       apikeydb.MigrationsFor(dialect.Engine),
+		"deviceauth":   devdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -87,8 +113,14 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "events", DependsOn: []string{"organization"}, Directory: "events"},
 		{Module: "idempotency", DependsOn: []string{"events"}, Directory: "idempotency"},
 		{Module: "jobs", DependsOn: []string{"idempotency"}, Directory: "jobs"},
+		{Module: "keyring", DependsOn: []string{"jobs"}, Directory: "keyring"},
+		{Module: "permissions", DependsOn: []string{"keyring"}, Directory: "permissions"},
+		{Module: "settings", DependsOn: []string{"permissions"}, Directory: "settings"},
+		{Module: "identity", DependsOn: []string{"settings"}, Directory: "identity"},
+		{Module: "apikey", DependsOn: []string{"identity"}, Directory: "apikey"},
+		{Module: "deviceauth", DependsOn: []string{"apikey"}, Directory: "deviceauth"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4000001, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4600001, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -359,6 +391,84 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		t.Fatalf("[%s] inbox Lock/Processed: %v", h.Name, err)
 	}
 
+	// 5b. Concurrent bounded Outbox/Inbox atomic capacity + duplicate-when-full + Purge (PGL-001/PGL-002)
+	const capLimit = 4 // 1 row already present in outbox & inbox -> 3 slots remain
+	boundedEvents, err := database.NewBoundedStore(h.AuthorityDB, dialect, eventPolicy, database.Capacity{Outbox: capLimit, Inbox: capLimit})
+	if err != nil {
+		t.Fatalf("[%s] NewBoundedStore: %v", h.Name, err)
+	}
+	aliceCapCtx := bindTenant(alice)
+	const raceWorkers = 10
+	var outOK, outFull, inOK, inFull atomic.Int32
+	var capWG sync.WaitGroup
+	capWG.Add(raceWorkers)
+	for i := 0; i < raceWorkers; i++ {
+		go func(idx int) {
+			defer capWG.Done()
+			e := env
+			e.ID = fmt.Sprintf("ev-cap-out-%02d", idx)
+			raw, _ := distributed.Encode(e)
+			err := mgr.Within(aliceCapCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+				return boundedEvents.Append(work, e, raw)
+			})
+			switch {
+			case err == nil:
+				outOK.Add(1)
+			case errors.Is(err, database.ErrCapacity):
+				outFull.Add(1)
+			default:
+				t.Errorf("[%s] concurrent outbox Append %d: %v", h.Name, idx, err)
+			}
+		}(i)
+	}
+	capWG.Wait()
+	if outOK.Load() != 3 || outFull.Load() != raceWorkers-3 {
+		t.Fatalf("[%s] concurrent outbox capacity: ok=%d full=%d want ok=3 full=%d", h.Name, outOK.Load(), outFull.Load(), raceWorkers-3)
+	}
+	capWG.Add(raceWorkers)
+	for i := 0; i < raceWorkers; i++ {
+		go func(idx int) {
+			defer capWG.Done()
+			e := env
+			e.ID = fmt.Sprintf("ev-cap-in-%02d", idx)
+			raw, _ := distributed.Encode(e)
+			err := boundedEvents.Persist(ctx, "proj-1", e, raw, "orders")
+			switch {
+			case err == nil:
+				inOK.Add(1)
+			case errors.Is(err, database.ErrCapacity):
+				inFull.Add(1)
+			default:
+				t.Errorf("[%s] concurrent inbox Persist %d: %v", h.Name, idx, err)
+			}
+		}(i)
+	}
+	capWG.Wait()
+	if inOK.Load() != 3 || inFull.Load() != raceWorkers-3 {
+		t.Fatalf("[%s] concurrent inbox capacity: ok=%d full=%d want ok=3 full=%d", h.Name, inOK.Load(), inFull.Load(), raceWorkers-3)
+	}
+	// Duplicate inbox redelivery when full must succeed without consuming capacity.
+	if err := boundedEvents.Persist(ctx, "proj-1", env, rawEnv, "orders"); err != nil {
+		t.Fatalf("[%s] duplicate inbox when full failed: %v", h.Name, err)
+	}
+	// Purge the 1 sent outbox + 1 processed inbox row -> restores 1 slot each.
+	future := time.Now().UTC().Add(time.Hour)
+	evPurged, err := boundedEvents.Purge(ctx, future, future)
+	if err != nil || evPurged != 2 {
+		t.Fatalf("[%s] Purge = (%d, %v), want (2, nil)", h.Name, evPurged, err)
+	}
+	ePost := env
+	ePost.ID = "ev-cap-post-purge"
+	rawPost, _ := distributed.Encode(ePost)
+	if err := mgr.Within(bindTenant(alice), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		return boundedEvents.Append(work, ePost, rawPost)
+	}); err != nil {
+		t.Fatalf("[%s] post-purge outbox Append: %v", h.Name, err)
+	}
+	if err := boundedEvents.Persist(ctx, "proj-1", ePost, rawPost, "orders"); err != nil {
+		t.Fatalf("[%s] post-purge inbox Persist: %v", h.Name, err)
+	}
+
 	// 6. Neutral platform/jobs/database (Enqueue -> Claim -> Finish + Cancel + Stats + Purge)
 	jobReg, err := jobs.NewRegistry(64<<10, jobs.Definition{
 		Type:     "email.send",
@@ -511,6 +621,297 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := organization.Reconcile(bundle, bundle); err != nil {
 		t.Fatalf("[%s] Reconcile: %v", h.Name, err)
+	}
+
+	// 8. Neutral security/keyring/database (AutoInit, EnvelopeEncryptor, Rotate, Revoke)
+	krStore, err := keyringdb.NewStore(h.AuthorityDB, dialect, nil)
+	if err != nil {
+		t.Fatalf("[%s] keyringdb.NewStore: %v", h.Name, err)
+	}
+	krMgr, err := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+	}))
+	if err != nil {
+		t.Fatalf("[%s] keyring.NewManager: %v", h.Name, err)
+	}
+	enc, err := keyring.NewAESGCMEncryptor(krMgr, true)
+	if err != nil {
+		t.Fatalf("[%s] NewAESGCMEncryptor: %v", h.Name, err)
+	}
+	secretPayload := []byte(`{"api_token":"portable-secret"}`)
+	aad := []byte(tenantID + ":settings")
+	ct, err := enc.Encrypt(ctx, keyring.PurposeSettingsEncryption, secretPayload, aad)
+	if err != nil {
+		t.Fatalf("[%s] keyring Encrypt: %v", h.Name, err)
+	}
+	k1, err := krMgr.Active(ctx, keyring.PurposeSettingsEncryption)
+	if err != nil {
+		t.Fatalf("[%s] keyring Active: %v", h.Name, err)
+	}
+	k2, err := krMgr.Rotate(ctx, keyring.PurposeSettingsEncryption, keyring.AlgAES256GCM)
+	if err != nil || k2.ID == k1.ID {
+		t.Fatalf("[%s] keyring Rotate: k2=%q err=%v", h.Name, k2.ID, err)
+	}
+	plain, err := enc.Decrypt(ctx, keyring.PurposeSettingsEncryption, ct, aad)
+	if err != nil || string(plain) != string(secretPayload) {
+		t.Fatalf("[%s] keyring Decrypt after rotate: plain=%q err=%v", h.Name, plain, err)
+	}
+	if err := krMgr.Revoke(ctx, keyring.PurposeSettingsEncryption, k1.ID); err != nil {
+		t.Fatalf("[%s] keyring Revoke: %v", h.Name, err)
+	}
+	if _, err := enc.Decrypt(ctx, keyring.PurposeSettingsEncryption, ct, aad); !errors.Is(err, keyring.ErrDecryptFailed) {
+		t.Fatalf("[%s] keyring Decrypt after revoke expected ErrDecryptFailed, got %v", h.Name, err)
+	}
+
+	// 9. Neutral security/policy/database (Roles, Assignments, Multi-provider Grants, Deny precedence)
+	polStore, err := policydb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] policydb.NewStore: %v", h.Name, err)
+	}
+	polReg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(settings.RegisterPermissions),
+		policy.DefinitionProviderFunc(apikey.RegisterPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.Add(policy.PermissionDefinition{Code: "books.read", Group: "books"})
+			b.Add(policy.PermissionDefinition{Code: "books.write", Group: "books", Parent: "books.read"})
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("[%s] policy.NewRegistry: %v", h.Name, err)
+	}
+	tenantRef := scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID}
+	for _, perm := range []string{policy.PermissionPermissionsRead, policy.PermissionPermissionsManage, settings.PermissionRead, settings.PermissionWrite, settings.PermissionWriteGlobal} {
+		if err := polStore.SetGrant(ctx, policy.Grant{
+			Scope:       tenantRef,
+			Provider:    policy.ProviderUser,
+			ProviderKey: policy.PrincipalKey(alice),
+			Permission:  perm,
+			Decision:    policy.Allow,
+		}); err != nil {
+			t.Fatalf("[%s] bootstrap policy grant %s: %v", h.Name, perm, err)
+		}
+	}
+	polMgr, err := policy.NewManager(polStore, polReg, nil)
+	if err != nil {
+		t.Fatalf("[%s] policy.NewManager: %v", h.Name, err)
+	}
+	aliceCtx = bindTenant(alice)
+	bobCtx = bindTenant(bob)
+	createdRole, err := polMgr.CreateRole(aliceCtx, "r-port-editor", "Port Editor", "portable role")
+	if err != nil || createdRole.Version != 1 {
+		t.Fatalf("[%s] CreateRole = (%+v, %v)", h.Name, createdRole, err)
+	}
+	updatedRole, err := polMgr.UpdateRole(aliceCtx, "r-port-editor", "Port Lead Editor", "updated", 1)
+	if err != nil || updatedRole.Version != 2 {
+		t.Fatalf("[%s] UpdateRole = (%+v, %v)", h.Name, updatedRole, err)
+	}
+	if err := polMgr.SetGrant(aliceCtx, policy.ProviderRole, "r-port-editor", "books.write", policy.Allow); err != nil {
+		t.Fatalf("[%s] SetGrant role: %v", h.Name, err)
+	}
+	if err := polMgr.AssignRole(aliceCtx, bob, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] AssignRole bob: %v", h.Name, err)
+	}
+	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); err != nil {
+		t.Fatalf("[%s] Authorize(bob, books.write): %v", h.Name, err)
+	}
+	if err := polMgr.SetGrant(aliceCtx, policy.ProviderUser, policy.PrincipalKey(bob), "books.read", policy.Deny); err != nil {
+		t.Fatalf("[%s] SetGrant bob deny ancestor: %v", h.Name, err)
+	}
+	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] Authorize(bob, books.write) after ancestor deny = %v, want ErrDenied", h.Name, err)
+	}
+	if err := polMgr.UnassignRole(aliceCtx, bob, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] UnassignRole bob: %v", h.Name, err)
+	}
+	if err := polMgr.DeleteRole(aliceCtx, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] DeleteRole: %v", h.Name, err)
+	}
+
+	// 10. Neutral platform/settings/database (DB Store, AES-256-GCM Encrypted Settings, Chain, Delete)
+	setStore, err := settingsdb.NewStore(h.AuthorityDB, dialect, nil)
+	if err != nil {
+		t.Fatalf("[%s] settingsdb.NewStore: %v", h.Name, err)
+	}
+	setCache, err := cache.NewMemory("port", "v1", 32)
+	if err != nil {
+		t.Fatalf("[%s] cache.NewMemory: %v", h.Name, err)
+	}
+	setSvc, err := settings.NewWithOptions(setStore, setCache, nil, time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{Key: "app.theme", Default: json.RawMessage(`"light"`), Inherit: true},
+			settings.Definition{Key: "mail.secret", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true},
+		),
+	)
+	if err != nil {
+		t.Fatalf("[%s] settings.NewWithOptions: %v", h.Name, err)
+	}
+	if _, err := setSvc.UpdateLayer(aliceCtx, polMgr.Authorizer(), settings.LayerGlobal, "app.theme", json.RawMessage(`"solar"`)); err != nil {
+		t.Fatalf("[%s] settings UpdateLayer global: %v", h.Name, err)
+	}
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), "app.theme", json.RawMessage(`"dark"`)); err != nil {
+		t.Fatalf("[%s] settings Update tenant: %v", h.Name, err)
+	}
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), "mail.secret", json.RawMessage(`"db-enc-secret"`)); err != nil {
+		t.Fatalf("[%s] settings Update encrypted: %v", h.Name, err)
+	}
+	resolvedSec, err := setSvc.Resolve(aliceCtx, "mail.secret")
+	if err != nil || string(resolvedSec.Value) != `"db-enc-secret"` {
+		t.Fatalf("[%s] settings Resolve encrypted = (%+v, %v)", h.Name, resolvedSec, err)
+	}
+	insSec, err := setSvc.Inspect(aliceCtx, "mail.secret")
+	if err != nil || string(insSec.Effective) != `"[REDACTED]"` || insSec.EffectiveLayer != settings.LayerTenant {
+		t.Fatalf("[%s] settings Inspect encrypted = (%+v, %v)", h.Name, insSec, err)
+	}
+	if _, err := setSvc.Delete(aliceCtx, polMgr.Authorizer(), "app.theme"); err != nil {
+		t.Fatalf("[%s] settings Delete tenant: %v", h.Name, err)
+	}
+	resolvedTheme, err := setSvc.Resolve(aliceCtx, "app.theme")
+	if err != nil || string(resolvedTheme.Value) != `"solar"` {
+		t.Fatalf("[%s] settings Resolve after delete = (%+v, %v)", h.Name, resolvedTheme, err)
+	}
+
+	// 11. Neutral modules/identity/database (Register, Login, Refresh Rotation + Replay, TOTP, Instant Suspension)
+	idStore, err := iddb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] iddb.NewStore: %v", h.Name, err)
+	}
+	if _, err := krMgr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519); err != nil {
+		t.Fatalf("[%s] keyring EnsureActive JWT: %v", h.Name, err)
+	}
+	idSvc, err := modid.NewService(modid.Config{
+		Store:          idStore,
+		KeyRing:        krMgr,
+		Encryptor:      enc,
+		Issuer:         "https://port.pangolin.local",
+		Audience:       "pangolin-api",
+		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+	})
+	if err != nil {
+		t.Fatalf("[%s] modid.NewService: %v", h.Name, err)
+	}
+	idAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: tenantID,
+		Email:    "port@example.com",
+		Username: "portuser",
+		Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatalf("[%s] identity Register: %v", h.Name, err)
+	}
+	idTok1, err := idSvc.Login(ctx, modid.LoginRequest{
+		TenantID:   tenantID,
+		Identifier: "portuser",
+		Password:   "Password123!",
+	})
+	if err != nil {
+		t.Fatalf("[%s] identity Login: %v", h.Name, err)
+	}
+	if _, err := idSvc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: idTok1.AccessToken}); err != nil {
+		t.Fatalf("[%s] identity AccessTokenVerifier: %v", h.Name, err)
+	}
+	if _, err := idSvc.SessionVerifier().Verify(ctx, secid.Credential{Kind: secid.SessionKind, Value: idTok1.SessionToken}); err != nil {
+		t.Fatalf("[%s] identity SessionVerifier: %v", h.Name, err)
+	}
+	idTok2, err := idSvc.Refresh(ctx, idTok1.RefreshToken, "127.0.0.1")
+	if err != nil || idTok2.RefreshToken == idTok1.RefreshToken {
+		t.Fatalf("[%s] identity Refresh = (%+v, %v)", h.Name, idTok2, err)
+	}
+	if _, err := idSvc.Refresh(ctx, idTok1.RefreshToken, "127.0.0.1"); !errors.Is(err, modid.ErrRefreshReplay) {
+		t.Fatalf("[%s] identity Refresh replay = %v, want ErrRefreshReplay", h.Name, err)
+	}
+	if _, err := idSvc.GetAccount(ctx, tenantID, idAcc.ID); err != nil {
+		t.Fatalf("[%s] identity GetAccount: %v", h.Name, err)
+	}
+
+	// 12. Neutral modules/apikey/database (Ceiling enforcement, Zero-Downtime Rotation, Revocation)
+	akStore, err := apikeydb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] apikeydb.NewStore: %v", h.Name, err)
+	}
+	akSvc, err := apikey.NewService(apikey.Config{Store: akStore})
+	if err != nil {
+		t.Fatalf("[%s] apikey.NewService: %v", h.Name, err)
+	}
+	// Grant alice apikeys.manage + books.read so creator ceiling allows books.read.
+	for _, perm := range []string{apikey.PermissionRead, apikey.PermissionManage, "books.read"} {
+		_ = polStore.SetGrant(ctx, policy.Grant{
+			Scope:       tenantRef,
+			Provider:    policy.ProviderUser,
+			ProviderKey: policy.PrincipalKey(alice),
+			Permission:  perm,
+			Decision:    policy.Allow,
+		})
+	}
+	issuedKey, err := akSvc.Create(aliceCtx, polMgr.Authorizer(), apikey.CreateRequest{
+		Name:        "port-sync",
+		Permissions: []string{"books.read"},
+	})
+	if err != nil {
+		t.Fatalf("[%s] apikey Create: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issuedKey.Secret}); err != nil {
+		t.Fatalf("[%s] apikey Verify: %v", h.Name, err)
+	}
+	rotKey, err := akSvc.Rotate(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("[%s] apikey Rotate: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); err != nil {
+		t.Fatalf("[%s] apikey Verify rotated: %v", h.Name, err)
+	}
+	if err := akSvc.Revoke(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID); err != nil {
+		t.Fatalf("[%s] apikey Revoke: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("[%s] apikey Verify after revoke = %v, want ErrUnauthenticated", h.Name, err)
+	}
+
+	// 13. Neutral modules/deviceauth/database (Registration, Challenge-Response, Signed HTTP Request, Rotation, Revocation)
+	devStore, err := devdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] devdb.NewStore: %v", h.Name, err)
+	}
+	devSvc, err := deviceauth.NewService(deviceauth.Config{Store: devStore})
+	if err != nil {
+		t.Fatalf("[%s] deviceauth.NewService: %v", h.Name, err)
+	}
+	devPub, devPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("[%s] ed25519.GenerateKey: %v", h.Name, err)
+	}
+	devReg, err := devSvc.StartRegistration(ctx, deviceauth.StartRegistrationRequest{
+		TenantID:           tenantID,
+		DeviceName:         "port-cli",
+		PublicKey:          devPub,
+		RequireConfirmCode: true,
+	})
+	if err != nil {
+		t.Fatalf("[%s] deviceauth StartRegistration: %v", h.Name, err)
+	}
+	dev, err := devSvc.ApproveRegistration(aliceCtx, nil, devReg.ID, devReg.ConfirmCode)
+	if err != nil {
+		t.Fatalf("[%s] deviceauth ApproveRegistration: %v", h.Name, err)
+	}
+	devCh, err := devSvc.IssueChallenge(ctx, dev.ID)
+	if err != nil {
+		t.Fatalf("[%s] deviceauth IssueChallenge: %v", h.Name, err)
+	}
+	devSig := deviceauth.SignChallenge(devCh, devPriv)
+	if _, err := devSvc.Verify(ctx, secid.Credential{Kind: secid.DeviceKind, Value: devCh.ID + "." + devSig}); err != nil {
+		t.Fatalf("[%s] deviceauth Verify challenge: %v", h.Name, err)
+	}
+	signedReq := httptest.NewRequest(http.MethodPost, "/admin/ping", nil)
+	if err := deviceauth.SignHTTPRequest(signedReq, dev.ID, devPriv, time.Now().UTC()); err != nil {
+		t.Fatalf("[%s] deviceauth SignHTTPRequest: %v", h.Name, err)
+	}
+	if _, err := devSvc.VerifyHTTPRequest(ctx, signedReq); err != nil {
+		t.Fatalf("[%s] deviceauth VerifyHTTPRequest: %v", h.Name, err)
+	}
+	if err := devSvc.Revoke(aliceCtx, nil, dev.ID); err != nil {
+		t.Fatalf("[%s] deviceauth Revoke: %v", h.Name, err)
 	}
 }
 

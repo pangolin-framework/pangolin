@@ -5,6 +5,34 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-04
+
+Third minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering ready-to-use authentication for users, devices, and systems, persistent KeyRing & envelope encryption, permissions & encrypted/locked settings management, HTTP hardening, single-tenant preset, API versioning, and 18 `v0.2.0` audit defect remediations.
+See [docs/release-notes/0.3.0.md](docs/release-notes/0.3.0.md) for the full release notes and [docs/evidence/v0.3.0.md](docs/evidence/v0.3.0.md) for verification evidence.
+
+### Added
+
+- **Persistent KeyRing & Envelope Encryption** (`security/keyring`, `security/keyring/database`, migration `4200001_keyring.sql`):
+  - Pure-stdlib `KeyRing` / `Manager` supporting `AES-256-GCM`, `HS256`, `EdDSA` (Ed25519), `ES256`, `RS256`, redacted `SecretBytes`/`Key`, atomic race-free DB auto-initialization (`WithAutoInit`), rotation, revocation, and `AESGCMEncryptor` (`pgk1:...`) across PostgreSQL, MySQL 8.4, and SQLite.
+- **HTTP Hardening, Single-Tenant Preset & API Versioning** (`transport/http`, `tenancy`, `cmd/pangolin`):
+  - Trusted proxy `ClientResolver` (CIDR-validated right-to-left `X-Forwarded-For` peeling into ambient `ClientInfo`), `SecurityHeaders` (`Default` & `Admin` `Cache-Control: no-store`), `SPAHandler` over `io/fs.FS` / `*kernel/vfs.Overlay`.
+  - `tenancy.NewSingleTenant` & `transport/http.WithSingleTenant` host-only preset preserving the multi-tenant DB schema for smooth upgrades.
+  - `transport/http.VersionedRouter` with RFC 9745 `Deprecation` / RFC 8594 `Sunset` / `Link` headers plus live-route-backed `OpenAPIHandler` and `WriteOpenAPIFiles`.
+- **Permissions & Settings Completion** (`security/policy/{database,http}`, `platform/settings/{database,http}`, `tools/archguard`):
+  - ABP-style `policy.Registry` (`PermissionGroup`, `PermissionDefinition`, parent-child hierarchy, `AllowedScopeKinds`), cross-3-DB `GrantStore` (`4300001_permissions.sql`) for custom roles & multi-provider grants, HTTP management API, and `archguard.Config.DefinedPermissions` (`PERMISSION_UNDEFINED`).
+  - Cross-3-DB `settings/database.Store` (`4300002_settings.sql`), AES-256-GCM encrypted settings (`WithEncryptor`, redacted on `Inspect`), config lock (`WithLockedConfiguration` / `ErrLocked`), full resolution `Chain` inspection, list item validation & pre-delete protection hooks, cross-node `HandleChange`/`Reload`, and management HTTP API.
+- **Account, TOTP, Impersonation & External OIDC Modules** (`security/authn`, `security/identity`, `modules/identity`, `modules/identity/oidc`):
+  - Pure-stdlib `authn.KeyRingJWT` (`HS256`/`EdDSA`/`ES256`/`RS256`) with per-request `AccountChecker` for instant suspension; `identity.Impersonator` (`Actor` + `Subject` with mandatory audit, forbidding self/chained impersonation).
+  - `modules/identity` (`4400001_identity.sql`) with Argon2id (`golang.org/x/crypto/argon2`), per-tenant/global uniqueness, stateful browser sessions, opaque refresh token rotation with replay family revocation, signup approval queue (`pending` → `approve`/`reject`), password-change revocation of other sessions, RFC 6238 TOTP + recovery codes, security events, and `/auth`, `/me`, `/admin` HTTP endpoints.
+  - Isolated Go sub-module `modules/identity/oidc` (`4400002_identity_oidc.sql`) using `golang.org/x/oauth2` + `github.com/coreos/go-oidc/v3` for Auth-Code + PKCE, dynamic KeyRing-encrypted providers, unbound `create`/`bind` flows, and group-to-role sync.
+- **API Key & Device Key Login Modules** (`modules/apikey`, `modules/deviceauth`):
+  - Pure-stdlib `modules/apikey` (`4500001_apikey.sql`) with creator permission ceiling (`ErrPermissionEscalation`), zero-downtime rotation, instant revocation with realtime disconnect hook (`OnRevoked`), and expiration reminders.
+  - Pure-stdlib Ed25519 `modules/deviceauth` (`4600001_deviceauth.sql`) with browser approval URL/fingerprint/confirm code, Challenge-Response `identity.Verifier`, signed management HTTP requests (`Method + URI + Body + Timestamp + Nonce` with replay window), key rotation, and instant revocation.
+
+### Fixed
+
+- Remediated audit items `PGL-001`..`PGL-018` ($O(1)$ `queue_counters` capacity migrations, `domain.ErrVersionOverflow`, `tools/archguard` semantic hardening, UOW `Begin` leak/typed-nil fix, `persistence/datafilter` strict typing + `RegisterProtected`, SQLite `busy_timeout(5000)` + `WAL`, `kernel/vfs` typed-nil guard, core benchmarks, and test race fixes).
+
 ## [0.2.0] - 2026-12-02
 
 Second minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering Entity-First configuration-driven three-database portability, platform foundations, AI engineering guardrails, SignalR realtime integration, and tri-locale versioned documentation.

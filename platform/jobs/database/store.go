@@ -68,7 +68,8 @@ func NewStore(db *sql.DB, dialect dbport.Dialect, registry *jobs.Registry, polic
 	return &Store{db: db, dialect: dialect.Effective(), registry: registry, policy: policy, authorize: authorize}, nil
 }
 
-func (s *Store) table() string { return s.dialect.Table("pangolin_jobs", "jobs") }
+func (s *Store) table() string         { return s.dialect.Table("pangolin_jobs", "jobs") }
+func (s *Store) countersTable() string { return s.dialect.Table("pangolin_jobs", "queue_counters") }
 
 func (s *Store) lockClause() string {
 	if s.dialect.Engine == dbport.EngineSQLite {
@@ -104,13 +105,30 @@ func (s *Store) Enqueue(ctx context.Context, j jobs.Job) (returned error) {
 	}
 	d := s.dialect
 	tbl := s.table()
+	counterTbl := s.countersTable()
+	// Atomically reserve one job slot under the database row write lock inside
+	// the active UOW transaction. Avoids both O(N) COUNT(*) scans and
+	// Read-Committed check-then-act races across concurrent connections/processes,
+	// and stays unaffected by per-tenant PostgreSQL FORCE RLS visibility.
 	if s.policy.MaxPending > 0 {
-		var count int
-		if err := ex.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&count); err != nil {
+		reserveSQL := fmt.Sprintf(
+			"UPDATE %s SET used_count = used_count + 1 WHERE queue = %s AND used_count < %s",
+			counterTbl, d.Placeholder(1), d.Placeholder(2),
+		)
+		res, err := ex.Exec(ctx, reserveSQL, "jobs", s.policy.MaxPending)
+		if err != nil {
 			return err
 		}
-		if count >= s.policy.MaxPending {
+		if res.RowsAffected != 1 {
 			return jobs.ErrCapacity
+		}
+	} else {
+		incSQL := fmt.Sprintf(
+			"UPDATE %s SET used_count = used_count + 1 WHERE queue = %s",
+			counterTbl, d.Placeholder(1),
+		)
+		if _, err := ex.Exec(ctx, incSQL, "jobs"); err != nil {
+			return err
 		}
 	}
 	raw, err := json.Marshal(j)
@@ -390,17 +408,40 @@ func (s *Store) manage(ctx context.Context, id, trace string, replay bool) (retu
 	return audit.NewRecorder(d).Record(ctx, audit.Record{Action: action, Resource: id, Result: "accepted", Trace: trace})
 }
 
-// Purge removes terminal records only after the configured safe replay window.
+// Purge removes terminal records only after the configured safe replay window
+// and atomically releases their reserved capacity slots in the same transaction.
 func (s *Store) Purge(ctx context.Context) (int64, error) {
+	//archguard:allow-raw-sql reason=infrastructure queue purge and counter decrement transaction outside any business UOW
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer rollbackSQL(tx)
 	d := s.dialect
 	tbl := s.table()
 	cutoff := dbport.TimestampParam(d, time.Now().UTC().Add(-s.policy.Retention))
 	query := fmt.Sprintf("DELETE FROM %s WHERE state IN('succeeded','cancelled') AND finished_at < %s", tbl, d.Placeholder(1))
-	res, err := s.db.ExecContext(ctx, query, cutoff)
+	res, err := tx.ExecContext(ctx, query, cutoff)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if deleted > 0 {
+		decSQL := fmt.Sprintf(
+			"UPDATE %s SET used_count = CASE WHEN used_count > %s THEN used_count - %s ELSE 0 END WHERE queue = %s",
+			s.countersTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		)
+		if _, err := tx.ExecContext(ctx, decSQL, deleted, deleted, "jobs"); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
 type Stats struct {

@@ -103,6 +103,118 @@ JSON 設定透過 `config.ParseJSON` 解析進入 Config 層，例如 `{"Setting
 - JSON Key 比對不區分大小寫，重複或攤平衝突直接拒絕。
 - 型別遵循 .NET 10 慣例：`null` 與空物件不產出字串值、空陣列為空字串、`bool` 為 `True`/`False`、數值保留原字面字串；Configuration Provider 預設回傳 JSON string，不猜測型別。
 
+---
+
+## 5. 正式環境必備：跨三庫持久化、加密設定、組態鎖定與解析鏈檢視
+
+:::tip[New in v0.3.0]
+當專案從單機示範走進正式多節點環境，你會需要把設定落地到資料庫、加密儲存 SMTP／Webhook 密鑰、把維運環境變數鎖定不讓後台亂改，並讓管理介面清楚顯示「這個設定目前到底吃哪一層的值」。**v0.3.0** 一次補齊這整套能力。
+:::
+
+### 一步步組裝跨三庫加密與組態鎖定 Settings
+
+```go title="組裝跨三庫 Store、組態鎖定、AES-256-GCM 加密設定與管理端 HTTP API ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	settingshttp "github.com/pangolin-framework/pangolin/platform/settings/http"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupProductionSettings(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfg config.Reader,
+	enc keyring.EnvelopeEncryptor,
+	authz policy.Authorizer,
+) (*settings.Service, http.Handler, error) {
+	// 步驟 1：建立跨 PostgreSQL / MySQL / SQLite 的持久化 Store（遷移檔 4300002_settings.sql）。
+	// 每次寫入會原子遞增全域版本號，其他節點下一次 Resolve 就能立即看到最新值，不需等快取過期！
+	store, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 步驟 2：用 WithLockedConfiguration 鎖定維運環境變數指定的鍵（如 "smtp.host"）。
+	// 被鎖定的鍵在管理 API 嘗試修改或刪除時會明確回傳 ErrLocked（HTTP 423 Locked）。
+	prov, err := settings.WithLockedConfiguration(store, cfg, nil, "smtp.host")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	memCache, err := cache.NewMemory("myapp", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 步驟 3：宣告設定定義——包含加密設定、清單項目驗證與刪除前保護 Hook。
+	svc, err := settings.NewWithOptions(prov, memCache, nil, 5*time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{
+				Key:     "smtp.host",
+				Group:   "mail",
+				Default: json.RawMessage(`"localhost"`),
+				Inherit: true,
+			},
+			settings.Definition{
+				Key:       "smtp.password",
+				Group:     "mail",
+				Default:   json.RawMessage(`""`),
+				Inherit:   true,
+				Encrypted: true, // 以 AES-256-GCM 綁定 (layer, key) 密文落盤；Inspect 回 "[REDACTED]" 且不入快取！
+			},
+			settings.Definition{
+				Key:     "notify.channels",
+				Group:   "notify",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var item struct{ ID string `json:"id"` }
+					if err := json.Unmarshal(raw, &item); err != nil || item.ID == "" {
+						return "", errors.New("missing channel id")
+					}
+					return item.ID, nil
+				},
+				BeforeItemRemove: func(ctx context.Context, _ settings.Layer, itemKey string, _ json.RawMessage) error {
+					// 在這裡檢查資料庫是否仍有規則引用 itemKey；若仍在使用，回錯即可阻擋誤刪（ErrDeleteProtected）
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 步驟 4：掛載管理端 HTTP API（GET /settings、GET/PUT/DELETE /settings/{key}、POST /settings/reload）
+	handler, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:    svc,
+		Authorizer: authz,
+	})
+	return svc, handler, err
+}
+```
+
+### 為什麼管理介面應該呼叫 `Inspect` 而不是 `Resolve`？
+
+- **`Resolve(ctx, key)`** 是給**後端業務程式**用的：它會解密 `Encrypted: true` 的明文並回傳最終生效值，絕不應直接整包序列化回傳給前端管理畫面。
+- **`Inspect(ctx, key)`** 是給**管理後台 UI** 用的：它會把加密欄位一律遮罩成 `"[REDACTED]"`，同時回傳 `Locked` 旗標、`EffectiveLayer` 與完整的 `Chain` 陣列（每一層 `User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default` 各自的 `Defined`、`Value`、`Active`、`Locked`），讓管理員一眼看懂為什麼某個設定目前無法修改、或被哪一層覆蓋。
+- **跨節點即時重載**：搭配訊息佇列收到遠端變更通知時，呼叫 `svc.HandleChange(ctx, change)` 或 `svc.Reload(ctx)`，即可立即清除本機快取並觸發所有 `OnReload` 監聽器。
+
 ## 下一步
 
 - 接著閱讀 **[Features 與配額](features.md)**，學會如何在 Permission 允許後用 `Ceiling: true` 實作不可被下層突破的配額上限。

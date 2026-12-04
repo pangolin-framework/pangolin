@@ -186,12 +186,24 @@ func (w *WhereBuilder) compare(column, op string, value any) *WhereBuilder {
 	return w
 }
 
-func (w *WhereBuilder) Eq(column string, value any) *WhereBuilder  { return w.compare(column, "=", value) }
-func (w *WhereBuilder) Neq(column string, value any) *WhereBuilder { return w.compare(column, "<>", value) }
-func (w *WhereBuilder) Gt(column string, value any) *WhereBuilder  { return w.compare(column, ">", value) }
-func (w *WhereBuilder) Gte(column string, value any) *WhereBuilder { return w.compare(column, ">=", value) }
-func (w *WhereBuilder) Lt(column string, value any) *WhereBuilder  { return w.compare(column, "<", value) }
-func (w *WhereBuilder) Lte(column string, value any) *WhereBuilder { return w.compare(column, "<=", value) }
+func (w *WhereBuilder) Eq(column string, value any) *WhereBuilder {
+	return w.compare(column, "=", value)
+}
+func (w *WhereBuilder) Neq(column string, value any) *WhereBuilder {
+	return w.compare(column, "<>", value)
+}
+func (w *WhereBuilder) Gt(column string, value any) *WhereBuilder {
+	return w.compare(column, ">", value)
+}
+func (w *WhereBuilder) Gte(column string, value any) *WhereBuilder {
+	return w.compare(column, ">=", value)
+}
+func (w *WhereBuilder) Lt(column string, value any) *WhereBuilder {
+	return w.compare(column, "<", value)
+}
+func (w *WhereBuilder) Lte(column string, value any) *WhereBuilder {
+	return w.compare(column, "<=", value)
+}
 func (w *WhereBuilder) Like(column string, pattern string) *WhereBuilder {
 	return w.compare(column, "LIKE", pattern)
 }
@@ -444,7 +456,7 @@ func (q QuerySpec) BuildOptimisticUpdate(
 	if d.Placeholder == nil || d.Identifier == nil {
 		return "", nil, fmt.Errorf("%w: invalid dialect", ErrInvalidQuerySpec)
 	}
-	if err := domain.ValidateExpectedVersion(expectedVersion); err != nil {
+	if err := domain.ValidateNextVersion(expectedVersion); err != nil {
 		return "", nil, err
 	}
 	if len(sets) == 0 {

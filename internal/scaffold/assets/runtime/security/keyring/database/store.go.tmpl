@@ -1,0 +1,404 @@
+// Package database implements a driver-neutral persistent keyring.Store across
+// PostgreSQL, MySQL, and SQLite with atomic idempotent auto-initialization and
+// optional key-encryption-key (KEK) wrapping.
+package database
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io/fs"
+	"strings"
+	"time"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+)
+
+//go:embed migrations_postgres/*.sql
+var migrationsPostgres embed.FS
+
+//go:embed migrations_mysql/*.sql
+var migrationsMySQL embed.FS
+
+//go:embed migrations_sqlite/*.sql
+var migrationsSQLite embed.FS
+
+// MigrationsFor returns the keyring SQL migrations rooted directly at the SQL
+// files for engine (PostgreSQL, MySQL, or SQLite).
+func MigrationsFor(engine dbport.Engine) fs.FS {
+	switch engine {
+	case dbport.EngineMySQL:
+		sub, _ := fs.Sub(migrationsMySQL, "migrations_mysql")
+		return sub
+	case dbport.EngineSQLite:
+		sub, _ := fs.Sub(migrationsSQLite, "migrations_sqlite")
+		return sub
+	default:
+		sub, _ := fs.Sub(migrationsPostgres, "migrations_postgres")
+		return sub
+	}
+}
+
+// Store persists versioned keyring entries in PostgreSQL, MySQL, or SQLite.
+// Composition owns closing the injected *sql.DB. When Wrapper is configured,
+// raw key material is envelope-encrypted before writing and decrypted on read.
+type Store struct {
+	DB      *sql.DB
+	Dialect dbport.Dialect
+	// Wrapper is an optional master KEK EnvelopeEncryptor. When nil, key
+	// material is stored base64-encoded for zero-config single-binary / SQLite
+	// self-hosted deployments. Rows stored with Wrapper require Wrapper on read.
+	Wrapper keyring.EnvelopeEncryptor
+}
+
+// NewStore validates db and constructs a persistent keyring Store.
+func NewStore(db *sql.DB, dialect dbport.Dialect, wrapper keyring.EnvelopeEncryptor) (*Store, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: nil *sql.DB", keyring.ErrInvalid)
+	}
+	return &Store{
+		DB:      db,
+		Dialect: dialect.Effective(),
+		Wrapper: wrapper,
+	}, nil
+}
+
+func (s *Store) table() string {
+	return s.Dialect.Effective().Table("pangolin_security", "keyring_keys")
+}
+
+func (s *Store) encodeMaterial(ctx context.Context, k keyring.Key) (wrapped bool, encoded string, err error) {
+	raw := k.Material.Bytes()
+	if len(raw) == 0 {
+		return false, "", fmt.Errorf("%w: empty material", keyring.ErrInvalid)
+	}
+	if s.Wrapper == nil {
+		return false, base64.RawStdEncoding.EncodeToString(raw), nil
+	}
+	aad := []byte(k.Purpose + ":" + k.ID + ":" + string(k.Algorithm))
+	sealed, err := s.Wrapper.Encrypt(ctx, "keyring.wrap", raw, aad)
+	if err != nil {
+		return false, "", err
+	}
+	return true, string(sealed), nil
+}
+
+func (s *Store) decodeMaterial(ctx context.Context, purpose, keyID string, alg keyring.Algorithm, wrapped bool, encoded string) (keyring.SecretBytes, error) {
+	if wrapped {
+		if s.Wrapper == nil {
+			return keyring.SecretBytes{}, fmt.Errorf("%w: key %q is wrapped but no Wrapper is configured", keyring.ErrDecryptFailed, keyID)
+		}
+		aad := []byte(purpose + ":" + keyID + ":" + string(alg))
+		plain, err := s.Wrapper.Decrypt(ctx, "keyring.wrap", []byte(encoded), aad)
+		if err != nil {
+			return keyring.SecretBytes{}, err
+		}
+		return keyring.NewSecretBytes(plain), nil
+	}
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil || len(raw) == 0 {
+		return keyring.SecretBytes{}, fmt.Errorf("%w: corrupted stored key material", keyring.ErrDecryptFailed)
+	}
+	return keyring.NewSecretBytes(raw), nil
+}
+
+func (s *Store) scanKey(ctx context.Context, scanner interface{ Scan(...any) error }) (keyring.Key, error) {
+	var (
+		purpose      string
+		keyID        string
+		alg          string
+		state        string
+		wrappedRaw   any
+		materialData string
+		createdRaw   any
+		expiresRaw   any
+	)
+	if err := scanner.Scan(&purpose, &keyID, &alg, &state, &wrappedRaw, &materialData, &createdRaw, &expiresRaw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return keyring.Key{}, keyring.ErrKeyNotFound
+		}
+		return keyring.Key{}, err
+	}
+	wrapped, err := dbport.ParseBool(wrappedRaw)
+	if err != nil {
+		return keyring.Key{}, err
+	}
+	createdAt, err := dbport.ParseTimestamp(createdRaw)
+	if err != nil {
+		return keyring.Key{}, err
+	}
+	var expiresAt *time.Time
+	if expiresRaw != nil {
+		t, err := dbport.ParseTimestamp(expiresRaw)
+		if err != nil {
+			return keyring.Key{}, err
+		}
+		expiresAt = &t
+	}
+	material, err := s.decodeMaterial(ctx, purpose, keyID, keyring.Algorithm(alg), wrapped, materialData)
+	if err != nil {
+		return keyring.Key{}, err
+	}
+	return keyring.Key{
+		ID:        keyID,
+		Purpose:   purpose,
+		Algorithm: keyring.Algorithm(alg),
+		State:     keyring.State(state),
+		CreatedAt: createdAt,
+		ExpiresAt: expiresAt,
+		Material:  material,
+	}, nil
+}
+
+// Active returns the single active key for purpose or keyring.ErrKeyNotFound.
+func (s *Store) Active(ctx context.Context, purpose string) (keyring.Key, error) {
+	if s == nil || s.DB == nil || ctx == nil {
+		return keyring.Key{}, keyring.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return keyring.Key{}, err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"SELECT purpose, key_id, algorithm, state, wrapped, material_data, created_at, expires_at FROM %s WHERE active_purpose = %s",
+		s.table(), d.Placeholder(1),
+	)
+	return s.scanKey(ctx, s.DB.QueryRowContext(ctx, query, purpose))
+}
+
+// Get retrieves one key by (purpose, keyID).
+func (s *Store) Get(ctx context.Context, purpose, keyID string) (keyring.Key, error) {
+	if s == nil || s.DB == nil || ctx == nil {
+		return keyring.Key{}, keyring.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return keyring.Key{}, err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"SELECT purpose, key_id, algorithm, state, wrapped, material_data, created_at, expires_at FROM %s WHERE purpose = %s AND key_id = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2),
+	)
+	return s.scanKey(ctx, s.DB.QueryRowContext(ctx, query, purpose, keyID))
+}
+
+// List returns safe metadata for all keys under purpose ordered newest first.
+func (s *Store) List(ctx context.Context, purpose string) ([]keyring.KeyMetadata, error) {
+	if s == nil || s.DB == nil || ctx == nil {
+		return nil, keyring.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"SELECT purpose, key_id, algorithm, state, created_at, expires_at FROM %s WHERE purpose = %s ORDER BY created_at DESC, key_id ASC",
+		s.table(), d.Placeholder(1),
+	)
+	rows, err := s.DB.QueryContext(ctx, query, purpose)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []keyring.KeyMetadata
+	for rows.Next() {
+		var (
+			p, kid, alg, state string
+			createdRaw         any
+			expiresRaw         any
+		)
+		if err := rows.Scan(&p, &kid, &alg, &state, &createdRaw, &expiresRaw); err != nil {
+			return nil, err
+		}
+		createdAt, err := dbport.ParseTimestamp(createdRaw)
+		if err != nil {
+			return nil, err
+		}
+		var expiresAt *time.Time
+		if expiresRaw != nil {
+			t, err := dbport.ParseTimestamp(expiresRaw)
+			if err != nil {
+				return nil, err
+			}
+			expiresAt = &t
+		}
+		out = append(out, keyring.KeyMetadata{
+			ID:        kid,
+			Purpose:   p,
+			Algorithm: keyring.Algorithm(alg),
+			State:     keyring.State(state),
+			CreatedAt: createdAt,
+			ExpiresAt: expiresAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PutIfNoActive atomically inserts key as active if and only if no active key
+// exists for key.Purpose. Concurrent callers across multiple instances converge
+// on the single winning row via the UNIQUE(active_purpose) constraint.
+func (s *Store) PutIfNoActive(ctx context.Context, key keyring.Key) (keyring.Key, bool, error) {
+	if s == nil || s.DB == nil || ctx == nil {
+		return keyring.Key{}, false, keyring.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return keyring.Key{}, false, err
+	}
+	if err := keyring.ValidateKey(key); err != nil {
+		return keyring.Key{}, false, err
+	}
+	if key.State != keyring.StateActive {
+		return keyring.Key{}, false, fmt.Errorf("%w: PutIfNoActive requires active key", keyring.ErrInvalid)
+	}
+	wrapped, materialData, err := s.encodeMaterial(ctx, key)
+	if err != nil {
+		return keyring.Key{}, false, err
+	}
+	d := s.Dialect.Effective()
+	cols := []string{"purpose", "key_id", "algorithm", "state", "active_purpose", "wrapped", "material_data", "created_at", "expires_at"}
+	query := d.InsertIgnoreSQL(s.table(), cols)
+	var expParam any
+	if key.ExpiresAt != nil {
+		expParam = dbport.TimestampParam(d, *key.ExpiresAt)
+	}
+	res, err := s.DB.ExecContext(ctx, query,
+		key.Purpose,
+		key.ID,
+		string(key.Algorithm),
+		string(keyring.StateActive),
+		key.Purpose,
+		boolParam(d, wrapped),
+		materialData,
+		dbport.TimestampParam(d, key.CreatedAt),
+		expParam,
+	)
+	if err != nil {
+		if dbport.IsUniqueViolation(err) {
+			existing, readErr := s.Active(ctx, key.Purpose)
+			if readErr != nil {
+				return keyring.Key{}, false, readErr
+			}
+			return existing, false, nil
+		}
+		return keyring.Key{}, false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return keyring.Key{}, false, err
+	}
+	if affected == 1 {
+		return key.Clone(), true, nil
+	}
+	existing, err := s.Active(ctx, key.Purpose)
+	if err != nil {
+		return keyring.Key{}, false, err
+	}
+	return existing, false, nil
+}
+
+// Rotate atomically demotes any existing active key for next.Purpose to
+// retiring and inserts next as the new active key inside one transaction.
+func (s *Store) Rotate(ctx context.Context, next keyring.Key) error {
+	if s == nil || s.DB == nil || ctx == nil {
+		return keyring.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := keyring.ValidateKey(next); err != nil {
+		return err
+	}
+	if next.State != keyring.StateActive {
+		return fmt.Errorf("%w: Rotate requires active next key", keyring.ErrInvalid)
+	}
+	wrapped, materialData, err := s.encodeMaterial(ctx, next)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	//archguard:allow-raw-sql reason=infrastructure keyring rotation transaction outside any business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	demoteSQL := fmt.Sprintf(
+		"UPDATE %s SET state = %s, active_purpose = NULL WHERE active_purpose = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2),
+	)
+	if _, err := tx.ExecContext(ctx, demoteSQL, string(keyring.StateRetiring), next.Purpose); err != nil {
+		return err
+	}
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO %s(purpose, key_id, algorithm, state, active_purpose, wrapped, material_data, created_at, expires_at) VALUES(%s)",
+		s.table(), d.Placeholders(1, 9),
+	)
+	var expParam any
+	if next.ExpiresAt != nil {
+		expParam = dbport.TimestampParam(d, *next.ExpiresAt)
+	}
+	if _, err := tx.ExecContext(ctx, insertSQL,
+		next.Purpose,
+		next.ID,
+		string(next.Algorithm),
+		string(keyring.StateActive),
+		next.Purpose,
+		boolParam(d, wrapped),
+		materialData,
+		dbport.TimestampParam(d, next.CreatedAt),
+		expParam,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Revoke transitions (purpose, keyID) to StateRevoked and clears active_purpose.
+func (s *Store) Revoke(ctx context.Context, purpose, keyID string) error {
+	if s == nil || s.DB == nil || ctx == nil {
+		return keyring.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"UPDATE %s SET state = %s, active_purpose = NULL WHERE purpose = %s AND key_id = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
+	res, err := s.DB.ExecContext(ctx, query, string(keyring.StateRevoked), purpose, keyID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		// Check whether the row exists (MySQL reports 0 rows affected if already revoked).
+		if _, err := s.Get(ctx, purpose, keyID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func boolParam(d dbport.Dialect, b bool) any {
+	if d.Effective().Engine == dbport.EnginePostgres {
+		return b
+	}
+	if b {
+		return 1
+	}
+	return 0
+}
+
+var _ keyring.Store = (*Store)(nil)

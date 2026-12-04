@@ -1,12 +1,12 @@
 ---
 title: 安裝與建立專案
-description: 準備 Go 環境，建立獨立的應用專案並透過標準 Go module 安裝 panGOlin v0.2.0 套件與 CLI。
+description: 準備 Go 環境，建立獨立的應用專案並透過標準 Go module 安裝 panGOlin v0.3.0 套件與 CLI。
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-完成這一頁後，你會在自己的工作目錄下建立一個全新的 Go 專案 **`hello-pangolin`**，並安裝 `panGOlin v0.2.0` 公開套件（需要專案腳手架時，也可一併安裝 `pangolin` CLI）。
+完成這一頁後，你會在自己的工作目錄下建立一個全新的 Go 專案 **`hello-pangolin`**，並安裝 `panGOlin v0.3.0` 公開套件（需要專案腳手架時，也可一併安裝 `pangolin` CLI）。
 
 ---
 
@@ -33,7 +33,7 @@ import TabItem from '@theme/TabItem';
 mkdir hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.2.0
+go get github.com/pangolin-framework/pangolin@v0.3.0
 ```
 
 </TabItem>
@@ -43,13 +43,13 @@ go get github.com/pangolin-framework/pangolin@v0.2.0
 mkdir -p hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.2.0
+go get github.com/pangolin-framework/pangolin@v0.3.0
 ```
 
 </TabItem>
 </Tabs>
 
-完成後 `go.mod` 會鎖定 `github.com/pangolin-framework/pangolin v0.2.0`。
+完成後 `go.mod` 會鎖定 `github.com/pangolin-framework/pangolin v0.3.0`。
 
 > **此時先不要執行 `go mod tidy`**：因為 `hello-pangolin` 裡還沒有任何 `.go` 檔案，現在執行 `go mod tidy` 會把尚未被 import 的 `require` 自動清掉。下一頁寫完 `main.go` 後再執行 `go mod tidy` 即可。
 
@@ -63,7 +63,7 @@ go get github.com/pangolin-framework/pangolin@v0.2.0
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
 pangolin --version
 ```
 
@@ -71,7 +71,7 @@ pangolin --version
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.2.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
 pangolin --version
 ```
 
@@ -88,4 +88,4 @@ pangolin --version
 
 - **從零手寫第一個應用（最推薦給新手）**：保持終端機在 `hello-pangolin`，直接前往 **[第一個應用](quickstart.mdx)**，3 分鐘跑出 `Hello, panGOlin!`。
 - **想直接生成完整專案骨架**：如果你想跳過手動組裝，直接用框架 CLI 生成一個具備登入、PostgreSQL 與多租戶隔離的獨立專案，請前往 **[用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)**（完整指令見 [pangolin CLI 參考](../reference/cli.md)）。
-- **想直接執行倉庫內的現成範例**：clone `v0.2.0` 範例倉庫後切到 `pangolin/examples/basics` 執行 `go run ./hello`，所有免資料庫範例都整理在 **[套件使用範例總覽](../samples/index.md)**。
+- **想直接執行倉庫內的現成範例**：clone `v0.3.0` 範例倉庫後切到 `pangolin/examples/basics` 執行 `go run ./hello`，所有免資料庫範例都整理在 **[套件使用範例總覽](../samples/index.md)**。

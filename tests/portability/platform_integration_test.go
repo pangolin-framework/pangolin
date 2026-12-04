@@ -103,6 +103,10 @@ DO $$ BEGIN
     CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
   END IF;
 END $$;
+DROP SCHEMA IF EXISTS pangolin_deviceauth CASCADE;
+DROP SCHEMA IF EXISTS pangolin_apikey CASCADE;
+DROP SCHEMA IF EXISTS pangolin_identity CASCADE;
+DROP SCHEMA IF EXISTS pangolin_settings CASCADE;
 DROP SCHEMA IF EXISTS pangolin_jobs CASCADE;
 DROP SCHEMA IF EXISTS pangolin_idempotency CASCADE;
 DROP SCHEMA IF EXISTS pangolin_events CASCADE;
@@ -141,10 +145,27 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		db.SetMaxOpenConns(8)
 
 		tables := []string{
+			"pangolin_deviceauth_request_nonces",
+			"pangolin_deviceauth_challenges",
+			"pangolin_deviceauth_devices",
+			"pangolin_deviceauth_registrations",
+			"pangolin_security_api_keys",
+			"pangolin_identity_security_events",
+			"pangolin_identity_refresh_tokens",
+			"pangolin_identity_sessions",
+			"pangolin_identity_totp_recovery_codes",
+			"pangolin_identity_accounts",
+			"pangolin_settings_entries",
+			"pangolin_settings_meta",
+			"pangolin_security_permission_grants",
+			"pangolin_security_role_assignments",
+			"pangolin_security_roles",
+			"pangolin_security_keyring_keys",
 			"pangolin_jobs_jobs",
 			"pangolin_idempotency_results",
 			"pangolin_events_inbox",
 			"pangolin_events_outbox",
+			"pangolin_events_queue_counters",
 			"pangolin_organization_restrictions",
 			"pangolin_organization_scope_grants",
 			"pangolin_organization_owners",

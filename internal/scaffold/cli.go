@@ -20,11 +20,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pangolin-framework/pangolin/kernel/module"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pangolin-framework/pangolin/kernel/module"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 type commandError struct {
 	message string

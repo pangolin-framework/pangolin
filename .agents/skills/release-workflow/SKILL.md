@@ -50,15 +50,32 @@ description: >-
 
 ---
 
-## 二、正式發版前驗證 Gate（僅於發版／合併 `main` 前執行）
+## 二、發版前實質成品審閱（禁止以腳本 PASS 代替判斷）
 
-**嚴禁把 GitHub Actions 當作除錯環境，也禁止在平時改文件時反覆跑 CI。** 只有在準備合併 `main` 或打 `vX.Y.0` tag 前，於乾淨工作樹執行：
+**自動化腳本（`check_release_versions.py`、`check-build.mjs`、`local_ci.py`）只是防止已知錯誤重演的最低底線，絕不等於發版品質保證！** 許多致命的語意、視覺、多語系與使用者體驗問題（例如正式版在 `/versions/` 被錯標成「開發中版本」、英文選單顯示 `Next` 或夾雜中文、文件描述仍停在舊版能力邊界、`llms.txt` 內文連結指向 `.mdx` 導致 404 等），靠死規則與 regex 永遠抓不完，必須由代理親自檢視實際成品並做實質判斷。
+
+**在合併 `main`、打 tag 或宣稱可發版前，代理必須以「真實使用者視角」親自逐項審閱實際產出物：**
+
+1. **實查三語系建置後網站（`zh-Hant` / `en` / `ja-JP`）**：
+   - 親自檢視每個語系的 **首頁（`/`）**、**版本頁（`/versions/`）**、**404 頁** 與 **核心文件頁** 的實際渲染結果（含導覽列、版本下拉選單每一項、語系選單、側邊欄、頁尾、`<title>` 與 `<meta>`）。
+   - 實質判斷：版本號顯示是否一致且語意正確（正式版不得出現 `Next` 或「開發中」字樣）？英文與日文頁面是否自然且無任何中文 UI／殘留文字？連結與導覽是否合理？
+2. **實查生成的 AI 與使用者文件成品**：
+   - 實際閱讀建置產出的三語系 `llms.txt`、`llms-full.txt` 與抽查單頁 `.md` 鏡像，確認版號、摘要、展開後的程式碼範例與內文連結全部有效且語意符合本版實際能力。
+   - 實際閱讀倉庫入口文件（`README.md`、`CHANGELOG.md`、`docs/README.md`、`docs/release-notes/X.Y.0.md`、`docs/evidence/vX.Y.0.md`），確認敘述、版本號、連結與本版實際交付內容完全一致。
+3. **先完成實質審閱與修正，最後才跑正式發版 Gate**：
+   - 嚴禁把「腳本回傳 exit code 0」當成檢查完成的藉口；凡是站在真實 Go 開發者角度看來「怪異、不一致、過時、誤導或失禮」的地方，必須先修完再進發版 Gate。
+
+---
+
+## 三、正式發版前驗證 Gate（僅於發版／合併 `main` 前執行）
+
+**嚴禁把 GitHub Actions 當作除錯環境，也禁止在平時改文件時反覆跑 CI。** 只有在完成上方「實質成品審閱」並準備合併 `main` 或打 `vX.Y.0` tag 前，於乾淨工作樹執行：
 
 1. 確認發版資產與文件建置（五平台 CLI + 三語系 GitHub Pages + 版本快照 + 版本一致性檢查）：
    ```powershell
    python scripts/local_ci.py --mode release
    ```
-   *(其中 `docs/site/scripts/check-build.mjs` 會直接檢核建置後的 `/versions` 頁面，確保所有已發布與現行版號皆一致帶有 `v` 前綴。)*
+   *(其中 `docs/site/scripts/check-build.mjs` 作為基本回歸底線，檢核建置後 `/versions`、三語系版本選單、基本語系洩漏與 `llms.txt` 連結。)*
 2. 若涉及真實資料庫／Broker／Coverage ≥ 90%／`-race`／5 項演練：
    ```powershell
    python scripts/local_ci.py --mode ci
@@ -71,7 +88,7 @@ description: >-
 
 ---
 
-## 三、遠端操作保護
+## 四、遠端操作保護
 
 - 未經維護者明確指示，**禁止執行 `git push`、`git push --force`、刪除或移動遠端 tag**。
 - 正式版發版與打 tag 完成後，立刻回到「正式版發布後版本推進紀律」：先向維護者確認下一個預計版號 → 凍結剛發布正式版的 Docusaurus 快照 → 推進開發主線至 `<next>-dev`。

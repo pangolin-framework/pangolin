@@ -28,9 +28,10 @@ import (
 
 func TestArchitectureGuardrails(t *testing.T) {
 	violations, err := archguard.Check(archguard.Config{
-		RootDir:          ".",
-		ModulePath:       "example.com/myshop",
-		SoftDeleteTables: []string{"books", "orders"},
+		RootDir:            ".",
+		ModulePath:         "example.com/myshop",
+		SoftDeleteTables:   []string{"books", "orders"},
+		DefinedPermissions: []string{"books.read", "books.write"}, // v0.3.0：policyRegistry.Codes() を渡せる
 	})
 	if err != nil {
 		t.Fatalf("archguard failed: %v", err)
@@ -49,8 +50,13 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `LAYER_APPLICATION_BOUNDARY` | `application/` が具体的な DB ドライバや `transport/http` を import することを禁止 | なし |
 | `LAYER_NO_EXAMPLES_IMPORT` | production パッケージが `examples/` を逆 import することを禁止 | なし |
 | `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | 業務パッケージが `sql.Open`、`pgxpool.New`、`.BeginTx()`、`.Pool()` を直接呼び出すことを禁止 | `//archguard:allow-raw-sql reason=...` |
-| `DATAFILTER_SOFT_DELETE_ESCAPE` | `SoftDeleteTables` に対する Raw SQL `SELECT`/`UPDATE` で `deleted_at` 条件が漏れていないかを検査 | `//archguard:allow-soft-delete-escape reason=...` |
+| `DATAFILTER_SOFT_DELETE_ESCAPE` | `SoftDeleteTables` に対する Raw SQL `SELECT`/`UPDATE` で `WHERE`/`ON` 句内の `deleted_at` 条件漏れを検査（SQL コメント除去および `SELECT deleted_at` 偽装対策済み） | `//archguard:allow-soft-delete-escape reason=...` |
 | `SEED_NO_DIALECT_SQL` | Seed ファイル内での方言固有 SQL（`$1` + `ON CONFLICT`、`INSERT IGNORE`、`INSERT OR IGNORE` 等）の直書きを禁止 | `//archguard:allow-dialect-sql reason=...` |
+| `PERMISSION_UNDEFINED` | （`v0.3.0` 新規）`Config.DefinedPermissions`（例：`policyRegistry.Codes()`）指定時、`policy.Require` や `.Authorize` 内の未定義権限コードを検出 | `//archguard:allow-dynamic-permission reason=...` |
+
+:::tip[New in v0.3.0]
+`v0.3.0` では `v0.2.0` における `archguard` の迂回不具合（import エイリアス、関数値 `open := sql.Open`、SQL コメント偽装、`SELECT deleted_at` 射影列偽装）を修正し、全エスケープコメントに空でない `reason=...` を必須化したうえで `PERMISSION_UNDEFINED` 静的権限検査を追加しました。
+:::
 
 ## 2. よくあるアンチパターン早見表
 

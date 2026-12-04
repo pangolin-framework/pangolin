@@ -149,7 +149,7 @@ extractor := transport.OneCredential(
 
 ## 4. State Boundaries for MFA, OIDC, and Device Login Extensions
 
-As of v0.2.0, the framework already provides the state contracts for multi-step login protocols (full protocol modules are implemented by your application or standalone modules):
+panGOlin defines the underlying state contracts for multi-step login protocols and ships ready-to-use [Built-in Auth Modules](auth-modules/overview.md) (`modules/identity` TOTP, `modules/identity/oidc`, `modules/apikey`, `modules/deviceauth`) starting in `v0.3.0`. When authoring custom external protocols, follow these state rules:
 - When secondary verification (such as an OTP) is needed, return `identity.StatusChallenge` → the Pipeline returns `ChallengeError`.
 - When waiting for external approval (such as Device Login polling), return `identity.StatusPending` → the Pipeline returns `PendingError`.
 - **Neither state installs an authorizable identity**; a trusted identity is installed only after the entire protocol completes and returns `StatusAuthenticated`.
