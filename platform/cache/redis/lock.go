@@ -1,0 +1,151 @@
+package redis
+
+import (
+	"context"
+	"crypto/rand"
+	"sync"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/pangolin-framework/pangolin/platform/lock"
+)
+
+var (
+	// Atomically acquires the lock key with NX PX and increments the monotonic fencing counter.
+	scriptLockAcquire = goredis.NewScript(`
+local ok = redis.call("SET", KEYS[1], ARGV[1], "NX", "PX", tonumber(ARGV[2]))
+if not ok then
+  return 0
+end
+return redis.call("INCR", KEYS[2])
+`)
+
+	scriptLockRenew = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`)
+
+	scriptLockRelease = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+)
+
+// Locker implements platform/lock.Locker using atomic Redis Lua scripts with
+// lease renewal and strictly monotonic cross-instance fencing tokens.
+type Locker struct {
+	client goredis.UniversalClient
+	prefix string
+}
+
+// NewLocker creates a Redis Lua distributed Locker.
+func NewLocker(client goredis.UniversalClient, opts ...Option) (*Locker, error) {
+	if client == nil {
+		return nil, lock.ErrInvalid
+	}
+	return &Locker{
+		client: client,
+		prefix: resolvePrefix(opts),
+	}, nil
+}
+
+func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lock.Lease, error) {
+	if ctx == nil || !lock.ValidKey(key) || ttl <= 0 {
+		return nil, lock.ErrInvalid
+	}
+	tok := rand.Text()
+	ms := max(int64(1), ttl.Milliseconds())
+	// Use Redis hash tags {key} so lock and fence keys always map to the same Redis Cluster slot.
+	lockKey := l.prefix + "lk:{" + key + "}"
+	fenceKey := l.prefix + "lkf:{" + key + "}"
+
+	fence, err := scriptLockAcquire.Run(ctx, l.client, []string{lockKey, fenceKey}, tok, ms).Int64()
+	if err != nil {
+		return nil, err
+	}
+	if fence == 0 {
+		return nil, lock.ErrNotAcquired
+	}
+	return &redisLease{
+		client:  l.client,
+		key:     key,
+		lockKey: lockKey,
+		token:   tok,
+		fence:   uint64(fence),
+		expires: time.Now().Add(ttl),
+	}, nil
+}
+
+type redisLease struct {
+	client   goredis.UniversalClient
+	key      string
+	lockKey  string
+	token    string
+	fence    uint64
+	mu       sync.Mutex
+	expires  time.Time
+	released bool
+}
+
+func (l *redisLease) Key() string          { return l.key }
+func (l *redisLease) Token() string        { return l.token }
+func (l *redisLease) FencingToken() uint64 { return l.fence }
+func (l *redisLease) ExpiresAt() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.expires
+}
+
+func (l *redisLease) Renew(ctx context.Context, ttl time.Duration) error {
+	if ctx == nil || ttl <= 0 {
+		return lock.ErrInvalid
+	}
+	l.mu.Lock()
+	if l.released {
+		l.mu.Unlock()
+		return lock.ErrLeaseLost
+	}
+	l.mu.Unlock()
+
+	ms := max(int64(1), ttl.Milliseconds())
+	n, err := scriptLockRenew.Run(ctx, l.client, []string{l.lockKey}, l.token, ms).Int64()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return lock.ErrLeaseLost
+	}
+	l.mu.Lock()
+	l.expires = time.Now().Add(ttl)
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *redisLease) Release(ctx context.Context) error {
+	if ctx == nil {
+		return lock.ErrInvalid
+	}
+	l.mu.Lock()
+	if l.released {
+		l.mu.Unlock()
+		return nil
+	}
+	l.released = true
+	l.mu.Unlock()
+
+	n, err := scriptLockRelease.Run(ctx, l.client, []string{l.lockKey}, l.token).Int64()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return lock.ErrLeaseLost
+	}
+	return nil
+}
+
+var _ lock.Locker = (*Locker)(nil)

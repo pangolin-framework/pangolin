@@ -104,3 +104,14 @@ getBook, err := transport.QueryEndpoint(endpoints, func(ctx context.Context, in 
 ## 次のステップ
 
 セキュリティとエントリーの防御線が整いました！次はイベント駆動アーキテクチャに進みましょう：まず **[Integration Event の利用](../events/integration-events.mdx)** から始め、続けて **[信頼性の高いイベント配送の組み立て](../events/reliable-delivery.md)** を学びます。
+
+
+## SHA-256 ハッシュチェーン改ざん検知・保持期限アーカイブ・検索／エクスポート API
+
+:::tip[New in v0.4.0]
+`v0.4.0` では `platform/audit` にオプションの SHA-256 ハッシュチェーン（マイグレーション `4700004_audit_chain.sql`）、改ざん検証、検証後削除アーカイブ、重複排除付き自己監査、および `platform/audit/http` を追加しました。
+:::
+
+- **`audit.Manager`**：`audit.WithHashChain(true)` でテナント単位の SHA-256 ハッシュチェーンを同一トランザクション内で連結し（PostgreSQL／MySQL 8.4／SQLite 対応）、`VerifyChain` で改ざんや欠番を即座に検知します。
+- **検証後削除アーカイブ（`ArchiveBefore`）**：`ArchiveSink` への書き出し後に必ず読み戻して行単位の SHA-256 を照合し、検証成功後にのみ同一トランザクションで旧行削除と境界アンカー記録を行います。
+- **検索・エクスポートと自己監査**：`Query`・`Export`（`jsonl`／`csv`）・`platform/audit/http` は短時間窓の重複排除付きで監査ログ閲覧自体も記録します。

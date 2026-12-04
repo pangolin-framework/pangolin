@@ -47,6 +47,7 @@ LIVE_SKIP_PATTERN = (
     "TestReceiverDrainDeadline|"
     "TestReceiverNoClientAckAndRedelivery|"
     "TestRealtimePublish|"
+    "TestRealPostgresAdvisoryLock|"
     "TestCleanupStreamLive)"
 )
 DOCS_WATCH_PREFIXES = (

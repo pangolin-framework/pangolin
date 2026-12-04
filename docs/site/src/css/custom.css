@@ -235,7 +235,7 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
   .theme-doc-markdown h1 {font-size: 2rem;}
 }
 
-/* Version-added badges in sidebar (v0.3.0 current docs only). */
+/* Version-added badges in sidebar (v0.4.0 current docs only). */
 .pg-sidebar-new > .menu__link,
 .pg-sidebar-updated > .menu__link {
   display: flex;
@@ -257,7 +257,7 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
   border: 1px solid var(--pg-sand);
 }
 .pg-sidebar-updated > .menu__link::after {
-  content: 'v0.3';
+  content: 'v0.4';
   flex-shrink: 0;
   font-size: .64rem;
   font-weight: 700;

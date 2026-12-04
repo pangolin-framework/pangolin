@@ -1,0 +1,221 @@
+---
+title: Layered Settings and Features (Settings)
+description: Run a complete example with zero external dependencies to master panGOlin's 5-to-7-layer settings inheritance resolution, JSON array setting keys, updates, and cache version convergence.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/platform-services.go';
+
+> **Where you are in the architecture**: `Runtime Platform Services` **`[ platform/settings (5–7 layer dynamic preferences & product settings) + platform/cache (version-verified cache) ]`**
+>
+> **Recommended prerequisites**: First distinguish between startup configuration ([kernel/config](../fundamentals/configuration.mdx)), which handles "how the process boots," and **`platform/settings`** on this page, which handles "dynamic preferences and product rules per tenant, organization, and user after the system is running."
+
+## Why Do Multi-Tenant Products Need "Layered Settings"?
+
+SaaS systems commonly face requirements like this: the site-wide default theme is light, Company A (Tenant) wants dark blue, one department underneath (Organization) has its own setting, and employee Alice wants to override it with a personal preference. Scattering `if/else` lookups across services makes maintenance painful and risks cross-tenant data leaks when a cache forgets to isolate by tenant.
+
+panGOlin consolidates layered resolution, version verification, and tenant isolation inside `platform/settings`.
+
+---
+
+## 1. Run the Complete Platform Services Example (No Docker or DB Required)
+
+Switch to **`pangolin/examples/basics`** in the example repository and run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./platform-services
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./platform-services
+```
+
+</TabItem>
+</Tabs>
+
+This program verifies **Scoped Cache, 5-layer Settings resolution, JSON array keys, Feature Quota ceilings, Permission precedence, and version convergence after a cache notification failure** all in one run, producing 8 lines of output:
+
+```text
+Tenant cache isolated: true
+Tenant setting: "blue"
+JSON array setting: "mail"
+Setting layers: [user tenant global config default]
+Effective quota: 10
+Feature cannot grant permission: true
+Stored update despite notification failure: true
+Version converged: true
+```
+
+The full source is shown below (with step-by-step comments; you can also paste it into your own project's `main.go` to run):
+
+<CodeBlock language="go" title="examples/basics/platform-services/main.go">{source}</CodeBlock>
+
+> **Security boundary reminder**: `demoContext` in this example is strictly for local CLI learning; real HTTP/Job/Consumer flows must authenticate identity, Tenant, and Scope through trusted entrypoints and never construct authorization from a request body.
+
+---
+
+## 2. In What Order Are Settings Resolved? (5-to-7-Layer Precedence)
+
+When a value is missing, resolution falls back from highest precedence to lowest. Note that **`Config`** (from read-only startup config files/JSON) and **`Global`** (runtime-updatable global storage) are two distinct layers:
+
+```text
+[ Tenant-only mode (base 5 layers) ]
+  High ──▶ User-in-Tenant ──▶ Tenant ──▶ Global ──▶ Config ──▶ Default ◀── Low
+
+[ Organization-enabled mode (full up to 7 layers) ]
+  High ──▶ User-in-Scope ──▶ Organization ──▶ Parent Enterprise (if any) ──▶ Tenant ──▶ Global ──▶ Config ──▶ Default ◀── Low
+```
+
+| Current Scope | Full Resolution Order (Highest to Lowest) |
+|---|---|
+| `tenant` | User-in-Tenant → Tenant → Global → Config → Default |
+| `org.enterprise` | User-in-Scope → Enterprise → Tenant → Global → Config → Default |
+| `org.organization` | User-in-Scope → Organization → Current Enterprise (none for standalone Org) → Tenant → Global → Config → Default |
+
+### Key Rules
+1. **Inheritance must be explicitly enabled**: Resolution walks upward to parent layers only when `settings.Definition` sets `Inherit: true`; keys without inheritance check only the current User/Scope and Default. A user's setting in Org A never leaks into Org B.
+2. **Neutral Ancestry injection**: Settings does not hard-couple to the organization module. If your project enables organizations, pass the assembled `organization.Store` as the `ancestry` parameter to `settings.New` to query the current parent layer; `tenant-only` projects simply pass `nil`.
+3. **Input validation and error handling**: `Definition.Validate` validates value formats; unknown keys, invalid values, missing trusted Scope, or authoritative source failures all return explicit errors. `Resolve` returns the final `Value`, `Version`, and precedence-ordered `Candidates` (used by Features for ceiling calculation).
+
+---
+
+## 3. How Are Settings Updated and Cache Notification Failures Handled?
+
+- **Admin Port vs. User updates**: `MemoryProvider.Put` is a low-level write intended for wiring and admin usage (never pass unvalidated HTTP-layer DTOs directly to it). Regular user updates always call `Service.Update`, which checks the `settings.write` permission first and allows modifying only the current exact Scope.
+- **Notification failure does not mean write failure**: `Update` saves the new value and increments the version number before sending cache invalidation notifications. Even if notification fails, the source data was already persisted—in this case `Update` returns a **non-zero version and an error**, signaling callers to reconcile against the latest state.
+- **Version verification prevents stale cache leftovers**: Even on a Scoped Cache hit, `Resolve` verifies the version and resolution layer against the source's atomic Snapshot (and never falls back to unverified stale values when the source fails). As shown in the last two lines of the example, even when cache invalidation notification fails, the next `Resolve` still converges to the latest value `"cream"`!
+- **Persistence note**: `MemoryProvider` lives solely in a single process's memory; cross-process persistence requires implementing a custom `Provider` (ensuring `Read` returns candidate values and versions from the same atomic Snapshot).
+
+---
+
+## 4. Flattening Rules for JSON Startup Setting Keys (Config Layer)
+
+JSON configuration is parsed into the Config layer via `config.ParseJSON`. For example, `{"Settings":{"Channels":[{"Name":"mail"}]}}` flattens to `Settings:Channels:0:Name`, corresponding to the setting name `Channels:0:Name`:
+- Array indices start at `0`, and nested arrays are always separated by colons `:`. `Settings` looks up `Settings:` plus the full name without splitting dots inside keys such as `App.Mailing.Smtp.Host` (dots are literal characters, distinct from colon paths for nested objects).
+- JSON key matching is case-insensitive; duplicate keys or flattening collisions are rejected immediately.
+- Type handling follows .NET 10 conventions: `null` and empty objects produce no string entry, empty arrays yield an empty string, `bool` becomes `True`/`False`, and numbers preserve their raw literal strings. The configuration provider returns JSON strings by default without guessing types.
+
+---
+
+## 5. Production Essentials: Cross-3-DB Persistence, Encrypted Settings, Config Locks & Resolution Chain
+
+:::tip[New in v0.3.0]
+Moving from a local demo to multi-node production requires persisting settings to a database, encrypting SMTP/webhook secrets, locking ops environment variables against UI edits, and showing admins which layer currently wins. **v0.3.0** delivers this complete stack.
+:::
+
+### Step-by-Step: Wire Cross-3-DB, Encrypted, and Config-Locked Settings
+
+```go title="Wire cross-3-DB store, config locking, AES-256-GCM encrypted settings & management HTTP API ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	settingshttp "github.com/pangolin-framework/pangolin/platform/settings/http"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupProductionSettings(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfg config.Reader,
+	enc keyring.EnvelopeEncryptor,
+	authz policy.Authorizer,
+) (*settings.Service, http.Handler, error) {
+	// Step 1: Create the cross-3-DB store for PostgreSQL / MySQL / SQLite (migration 4300002_settings.sql).
+	// Every write atomically increments a global version counter so peer nodes observe changes on their very next Resolve!
+	store, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Step 2: Lock ops-controlled keys (such as "smtp.host") via WithLockedConfiguration.
+	// Any UI/API attempt to modify or delete a locked key fails closed with ErrLocked (HTTP 423 Locked).
+	prov, err := settings.WithLockedConfiguration(store, cfg, nil, "smtp.host")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	memCache, err := cache.NewMemory("myapp", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Step 3: Declare setting definitions — including encrypted secrets, list item keys, and pre-delete hooks.
+	svc, err := settings.NewWithOptions(prov, memCache, nil, 5*time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{
+				Key:     "smtp.host",
+				Group:   "mail",
+				Default: json.RawMessage(`"localhost"`),
+				Inherit: true,
+			},
+			settings.Definition{
+				Key:       "smtp.password",
+				Group:     "mail",
+				Default:   json.RawMessage(`""`),
+				Inherit:   true,
+				Encrypted: true, // Sealed with AES-256-GCM bound to (layer, key); Inspect returns "[REDACTED]" and never caches plaintext!
+			},
+			settings.Definition{
+				Key:     "notify.channels",
+				Group:   "notify",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var item struct{ ID string `json:"id"` }
+					if err := json.Unmarshal(raw, &item); err != nil || item.ID == "" {
+						return "", errors.New("missing channel id")
+					}
+					return item.ID, nil
+				},
+				BeforeItemRemove: func(ctx context.Context, _ settings.Layer, itemKey string, _ json.RawMessage) error {
+					// Check whether any active rule still references itemKey; return an error to block deletion (ErrDeleteProtected)
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Step 4: Mount the management HTTP API (GET /settings, GET/PUT/DELETE /settings/{key}, POST /settings/reload)
+	handler, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:    svc,
+		Authorizer: authz,
+	})
+	return svc, handler, err
+}
+```
+
+### Why Should Admin UIs Call `Inspect` Instead of `Resolve`?
+
+- **`Resolve(ctx, key)`** is for **backend business code**: it decrypts `Encrypted: true` secrets and returns the final effective value. Never serialize raw `Resolve` output directly to an admin UI.
+- **`Inspect(ctx, key)`** is for **admin dashboards**: it masks every encrypted value as `"[REDACTED]"` and returns `Locked`, `EffectiveLayer`, and the complete `Chain` array (`Defined`, `Value`, `Active`, `Locked` for every layer from `User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default`) so admins see at a glance why a setting is locked or which layer overrides it.
+- **Cross-Node Instant Reload**: When your message broker delivers a remote setting change, call `svc.HandleChange(ctx, change)` or `svc.Reload(ctx)` to evict local caches and invoke all `OnReload` listeners immediately.
+
+## Next Steps
+
+- Continue to **[Features and Quotas](features.md)** to learn how to enforce upper quota ceilings that lower layers cannot bypass after Permission allows access using `Ceiling: true`.
+- Then read **[Scoped Memory Cache](cache.md)** to apply the same multi-tenant isolated caching to your own business data.

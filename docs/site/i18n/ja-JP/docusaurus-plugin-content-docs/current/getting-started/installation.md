@@ -1,12 +1,12 @@
 ---
 title: インストールとプロジェクト作成
-description: Go 環境を準備し、独立したアプリケーションプロジェクトを作成して標準 Go module から panGOlin v0.3.0 パッケージと CLI をインストールします。
+description: Go 環境を準備し、独立したアプリケーションプロジェクトを作成して標準 Go module から panGOlin v0.4.0 パッケージと CLI をインストールします。
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-このページを完了すると、作業ディレクトリ配下に新しい Go プロジェクト **`hello-pangolin`** が作成され、`panGOlin v0.3.0` の公開パッケージ（および必要に応じてプロジェクト雛形生成用の `pangolin` CLI）がインストールされた状態になります。
+このページを完了すると、作業ディレクトリ配下に新しい Go プロジェクト **`hello-pangolin`** が作成され、`panGOlin v0.4.0` の公開パッケージ（および必要に応じてプロジェクト雛形生成用の `pangolin` CLI）がインストールされた状態になります。
 
 ---
 
@@ -33,7 +33,7 @@ import TabItem from '@theme/TabItem';
 mkdir hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.3.0
+go get github.com/pangolin-framework/pangolin@v0.4.0
 ```
 
 </TabItem>
@@ -43,13 +43,13 @@ go get github.com/pangolin-framework/pangolin@v0.3.0
 mkdir -p hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.3.0
+go get github.com/pangolin-framework/pangolin@v0.4.0
 ```
 
 </TabItem>
 </Tabs>
 
-完了すると、`go.mod` に `github.com/pangolin-framework/pangolin v0.3.0` が固定されます。
+完了すると、`go.mod` に `github.com/pangolin-framework/pangolin v0.4.0` が固定されます。
 
 > **この時点ではまだ `go mod tidy` を実行しないでください**：`hello-pangolin` 内にはまだ `.go` ファイルが存在しないため、今 `go mod tidy` を実行すると未 import の `require` 行が自動的に削除されてしまいます。次のページで `main.go` を作成してから `go mod tidy` を実行します。
 
@@ -63,7 +63,7 @@ go get github.com/pangolin-framework/pangolin@v0.3.0
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
 pangolin --version
 ```
 
@@ -71,7 +71,7 @@ pangolin --version
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
 pangolin --version
 ```
 

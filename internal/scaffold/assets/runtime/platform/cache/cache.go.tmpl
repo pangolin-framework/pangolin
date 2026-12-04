@@ -17,17 +17,33 @@ var ErrInvalid = errors.New("CACHE_INVALID")
 type Resource struct {
 	Module, Kind, ID string
 	Private          bool // Include the current principal and authority revision.
+	Host             bool // Explicit host-global key independent of tenant/scope binding; incompatible with Private.
+}
+
+// HostResource constructs an explicit host-global cache Resource.
+func HostResource(module, kind, id string) Resource {
+	return Resource{Module: module, Kind: kind, ID: id, Host: true}
 }
 
 // Key derives security fields from a trusted binding, never from resource DTOs.
+// Host resources (r.Host == true) produce a 6-segment key disjoint from 8/11-segment
+// scoped keys and must not set r.Private.
 func Key(ctx context.Context, application, version string, r Resource) (string, error) {
-	b, ok := scope.Current(ctx)
-	if !ok {
-		return "", scope.ErrDenied
-	}
-	parts := []string{application, version, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, r.Module, r.Kind, r.ID}
-	if r.Private {
-		parts = append(parts, b.Principal.Kind, b.Principal.ID, b.AuthorityRevision)
+	var parts []string
+	if r.Host {
+		if r.Private {
+			return "", ErrInvalid
+		}
+		parts = []string{application, version, "host", r.Module, r.Kind, r.ID}
+	} else {
+		b, ok := scope.Current(ctx)
+		if !ok {
+			return "", scope.ErrDenied
+		}
+		parts = []string{application, version, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, r.Module, r.Kind, r.ID}
+		if r.Private {
+			parts = append(parts, b.Principal.Kind, b.Principal.ID, b.AuthorityRevision)
+		}
 	}
 	for i, p := range parts {
 		if strings.TrimSpace(p) != p || p == "" {
@@ -151,8 +167,12 @@ func (m *Memory) Delete(ctx context.Context, r Resource) error {
 	m.stats.Invalidations++
 	m.mu.Unlock()
 	if m.publisher != nil {
-		b, _ := scope.Current(ctx)
-		return m.publisher.Publish(ctx, Invalidation{Application: m.application, Version: m.version, Scope: b.Ref, Resource: r})
+		var ref scope.ScopeRef
+		if !r.Host {
+			b, _ := scope.Current(ctx)
+			ref = b.Ref
+		}
+		return m.publisher.Publish(ctx, Invalidation{Application: m.application, Version: m.version, Scope: ref, Resource: r})
 	}
 	return nil
 }
@@ -161,9 +181,18 @@ func (m *Memory) Delete(ctx context.Context, r Resource) error {
 // It removes all principal/revision variants of that exact resource and never
 // republishes. A publisher outage is bounded by the caller's source version/TTL.
 func (m *Memory) Apply(ctx context.Context, event Invalidation) error {
-	b, ok := scope.Current(ctx)
-	if !ok || b.Ref != event.Scope || event.Application != m.application || event.Version != m.version {
+	if event.Application != m.application || event.Version != m.version {
 		return scope.ErrDenied
+	}
+	if event.Resource.Host {
+		if event.Scope != (scope.ScopeRef{}) || event.Resource.Private {
+			return scope.ErrDenied
+		}
+	} else {
+		b, ok := scope.Current(ctx)
+		if !ok || b.Ref != event.Scope {
+			return scope.ErrDenied
+		}
 	}
 	r := event.Resource
 	r.Private = false

@@ -1,5 +1,5 @@
 {
-  "modules": [{"name":"a","version":"0.3.0","depends_on":[]},{"name":"b","version":"0.3.0","depends_on":["a"]},{"name":"c","version":"0.3.0","depends_on":["a"]}],
+  "modules": [{"name":"a","version":"0.4.0","depends_on":[]},{"name":"b","version":"0.4.0","depends_on":["a"]},{"name":"c","version":"0.4.0","depends_on":["a"]}],
   "layers": [["a"],["b","c"]],
   "phases": ["pre:a","pre:b","pre:c","configure:a","configure:b","configure:c","post:a","post:b","post:c","seal","start:a","start:b","start:c","ready"],
   "partial_start_failure": {"failing_module":"c","expected_cleanup":["partial:c","stop:b","stop:a"],"ready":false},

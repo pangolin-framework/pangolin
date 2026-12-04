@@ -17,9 +17,9 @@ description: A modular application framework for Go engineers with explicit DI, 
 
 For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
 
-## Release Scope (`v0.3.0`)
+## Release Scope (`v0.4.0`)
 
-This documentation covers **panGOlin Framework v0.3.0** (earlier `v0.2.0` and `v0.1.0` snapshots are preserved separately under **`v0.2.0`** and **`v0.1.0`** in the version switcher), building on the `v0.2.0` deliverables:
+This documentation covers **panGOlin Framework v0.4.0** (released `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots are preserved separately under **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher), building on the `v0.3.0` deliverables:
 
 - [Modular Resource Overlay (`kernel/vfs`)](fundamentals/vfs.md)
 - [`kernel/config` `EnvSource` naming styles](fundamentals/configuration.mdx)
@@ -30,3 +30,4 @@ This documentation covers **panGOlin Framework v0.3.0** (earlier `v0.2.0` and `v
 - [Architecture Guardrails (`tools/archguard`) & AI Anti-Patterns](reference/archguard-and-anti-patterns.md)
 - Multi-language documentation (`zh-Hant`, `en`, `ja-JP`)
 - **v0.3.0 Additions & `v0.2.0` Defect Fixes**: [Built-in Auth Modules Overview](security/auth-modules/overview.md) ([Accounts & Login](security/auth-modules/accounts.md), [OIDC](security/auth-modules/oidc.md), [API Keys](security/auth-modules/api-keys.md), [Device Login](security/auth-modules/device-login.md)), [Persistent KeyRing (`security/keyring`)](security/keyring.md), [Single-Tenant Preset](security/single-tenant.md), [Permission Definition Registry & Custom Roles](security/authorization.mdx), [Encrypted Persistent Settings & Config Locks](platform/settings.mdx), [HTTP Hardening & SPA](security/http-hardening.md), [API Versioning & OpenAPI](security/api-versioning.md), and [18 `v0.2.0` Audit Defect Fixes (`PGL-001`–`PGL-018`) & Upgrade Guide](reference/upgrading.md)
+- **v0.4.0 Additions (Distributed Infrastructure & SaaS Operations)**: [Typed/Batch/Ephemeral Cache & isolated `platform/cache/redis` sub-module](platform/cache.md), [Distributed Locks (Memory / PG Advisory Lock / Redis Lua + Fencing Tokens)](platform/distributed-locks-and-redis.md), [Multi-Dimensional Rate Limiting & Login Throttling](platform/rate-limiting.md), [Runtime i18n (VFS + DB overrides + `archguard` key check) & Tenant Timezones](platform/i18n-and-timezones.md), [Editions & Plans (`platform/features`)](platform/features.md), [Blob Containers (Local + isolated `platform/blob/s3` + Quota & Orphan GC)](platform/blob-storage.md), [Audit SHA-256 Hash-Chain / Verify-Before-Delete Archival & Stdlib 5-Field Cron Scheduling](platform/jobs.md), and [Outgoing Webhooks (SSRF protection / dual-secret rotation) & Share Links](platform/webhooks-and-sharelinks.md)

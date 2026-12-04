@@ -1,0 +1,84 @@
+---
+title: panGOlin ユーザーガイド
+slug: /
+description: Go エンジニア向けのモジュラーアプリケーションフレームワーク入門ガイド：メンタルモデルの構築、境界設計の理解、そしてプロジェクトへの段階的な導入を解説します。
+---
+
+**panGOlin** は、中〜大規模な **Go アプリケーション** 向けに設計されたモジュラーアプリケーションフレームワークです。まずは「**モジュラーモノリス（Modular Monolith）**」として堅牢にリリースしつつ、明確なインターフェース契約、トランザクション境界、マルチテナント分離、そして信頼性の高いイベント機構によって、将来のサービス分割に向けた柔軟性を維持できます。
+
+基本的な Go（struct、interface、`context.Context`、`error` ハンドリング）は書けるものの、機能の増加とともにプロジェクトがグローバル変数、いたるところに引き回される `*sql.Tx`、無秩序な import の絡み合ったコードベースへ肥大化するのを防ぎたい——このガイドはまさにそんな開発者のために書かれています。
+
+---
+
+## panGOlin はどのような課題を解決するのか？
+
+フレームワークによる制約のない Go プロジェクトでは、チーム規模や業務要件の拡大に伴って共通の課題が表面化しがちです。panGOlin は明確かつ検証可能な仕組みでそれぞれを解決します：
+
+| プロジェクト成長に伴う課題 | panGOlin のアプローチ | 学習の入口 |
+|---|---|---|
+| `main.go` が肥大化し、モジュール同士が循環 import し、起動・停止順序が破綻する | **Module DAG とライフサイクル**：コンパイル時にモジュール依存関係を宣言し、自動トポロジカルソートで起動、逆順でグレースフルシャットダウン | [最初のアプリケーション](getting-started/quickstart.mdx) → [機能モジュール](fundamentals/modules.md) |
+| サービス同士が直接 `New` し合ってテスト困難になり、グローバル変数に状態が混入する | **コンストラクタ DI と可視性境界**：未 Export のサービスは他モジュールから不可視。Singleton / Transient / Operation の各ライフタイムに対応 | [依存性注入 (DI)](fundamentals/dependency-injection.mdx) |
+| ローカル・テスト・本番設定が散在し、起動後に環境変数の不足に気づく | **階層化設定と起動時バリデーション**：`デフォルト < ファイル < 環境変数 < CLI` の優先順位で、必須設定が欠けていれば起動前に即時失敗 | [アプリケーション設定](fundamentals/configuration.mdx) |
+| サービス間呼び出しで `*sql.Tx` を引き回し、子サービスのエラー握りつぶしで中途半端なコミットが起きる | **Unit of Work (UOW) と高レベル Façade**：`application.CommandResult` / `Within` がトランザクションのライフサイクルを排他管理し、`Required` / `RequiresNew` に対応 | [トランザクションと UOW](data/unit-of-work.md) |
+| ビジネスロジックが特定の DB ドライバに密結合し、DB 変更やテストのコストが高騰する | **中立データアクセス Port**：`persistence/database` に統一し、PostgreSQL / MySQL / SQLite アダプタを選択可能 | [中立データアクセスと DB 選択](data/database.md) |
+| マルチテナント SaaS で `WHERE tenant_id = ?` の書き漏れやリクエストヘッダによるなりすましが起きる | **信頼できる Context + 認可 + DB RLS の二重防御**：認証検証、Tenant / Scope 解決、明示的 Deny 優先、および PostgreSQL RLS | [拡張可能な認証](security/authentication.md) → [マルチテナント](security/multi-tenancy.md) |
+| DB 書き込み後に直接メッセージ送信し、「DB はロールバックされたのにイベントだけ送信済み」になる | **Local Event + Outbox / Inbox**：イベントを業務書き込みと同一トランザクションで保存し、バックグラウンド Worker が確実に配信・重複排除 | [イベント形式](events/integration-events.mdx) → [信頼性の高い配信](events/reliable-delivery.md) |
+| 顧客・組織・ユーザー単位で設定やクォータ、キャッシュを切り替えたいが、テナント間汚染が怖い | **階層化 Settings・Features・Scoped Cache**：5〜7 層の継承解決、Feature による権限昇格の禁止、キャッシュキーへの完全な Scope 付与 | [階層化設定と Features](platform/settings.mdx) → [キャッシュ](platform/cache.md) |
+| 新規プロジェクトのたびに数百行の起動ワイヤリングや設定ファイルを手動コピーしている | **pangolin CLI**：認証・DB・テナント分離を備えた独立プロジェクトを一発生成し、モジュール雛形追加や診断もサポート | [CLI で自分の Bookstore を作る](tutorials/generated-bookstore.md) |
+
+---
+
+## はじめて導入する方向けの推奨学習ルート
+
+以下の 4 段階に沿って進めることをおすすめします。**ステップ 1〜3 は Go と Git のみで動作し、Docker やデータベースは不要です**：
+
+```text
+[ステージ 1：外部サービスなしでスタート（約 20 分）]
+  1. インストールとプロジェクト作成 ──▶ 2. 最初のアプリ (hello) ──▶ 3. アーキテクチャ概要の把握
+          │
+          ▼
+[ステージ 2：コアの組み立てを習得（約 30 分）]
+  4. 設定可能な挨拶サービス ──▶ 5. 機能モジュールと DI（マルチモジュール Contract 例含む）
+          │
+          ▼
+[ステージ 3：実データベースとセキュリティフローを体験（要 Docker）]
+  6. Bookstore フル API ──▶ 7. トランザクション伝播の実験 (Required vs RequiresNew)
+          │
+          ▼
+[ステージ 4：実プロジェクトへの導入]
+  8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
+```
+
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.3.0` パッケージを導入します。
+2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
+3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。
+4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
+5. **[Bookstore チュートリアル](tutorials/bookstore.md)**：実際の PostgreSQL、NATS、デモ IdP を起動し、トランザクション、クロステナント 403 ブロック、バックグラウンドイベント投影を体験します。
+6. **[CLI で自分の Bookstore を作る](tutorials/generated-bookstore.md)**：`pangolin` CLI を使ってそのまま開発できる独立プロジェクトのスケルトンを生成します。
+
+> **2 種類の Bookstore サンプルの違いについて**：チュートリアルを進める際は以下の違いにご注意ください——
+> - **リポジトリ同梱サンプル**（`examples/bookstore`、[Bookstore チュートリアル](tutorials/bookstore.md)）：書籍作成時に **HTTP 201** を返し、レスポンス JSON に `version` フィールドが含まれ、独立したイベント Worker が付属します。
+> - **CLI 生成の独立プロジェクト**（[CLI で自分の Bookstore を作る](tutorials/generated-bookstore.md)）：作成・取得ともに **HTTP 200** を返し、レスポンス項目は `id` と `title` のみのシンプルな構成で、新規プロジェクトのクリーンな出発点に適しています。
+
+基礎をすでに把握しており、特定機能のサンプルだけをすぐ実行したい場合は **[パッケージサンプル一覧](samples/index.md)** に直接お進みください。
+
+---
+
+## 本バージョン（v0.3.0）のサポート状況
+
+このドキュメントは **panGOlin Framework v0.3.0** 正式リリースに対応しています（前版の `v0.2.0` と `v0.1.0` ドキュメントは上部バージョンメニューの **`v0.2.0`**／**`v0.1.0`** に凍結保存されています）。
+
+- **v0.1.0 基盤機能**：Root モジュール組み立てとコンストラクタ DI、階層化設定とグレースフルシャットダウン、UOW（`Required` / `RequiresNew`）および高レベル `CommandResult` / `QueryResult`、PostgreSQL / MySQL / SQLite 中立データアクセス、拡張可能な認証とマルチテナント / オプションの組織ガバナンス、Local Event と Outbox / Inbox 信頼配信、永続バックグラウンドジョブ（Jobs）とキャパシティバックプレッシャー、OpenTelemetry 可観測性とヘルスチェック、階層化 Settings / Features / Scoped Cache、オプションの SignalR リアルタイム通信、および `pangolin` CLI。
+- **v0.2.0 の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
+- **v0.3.0 の新機能と `v0.2.0` 不具合修正**：[組み込み認証モジュール概要](security/auth-modules/overview.md)（[アカウントとログイン](security/auth-modules/accounts.md)、[OIDC](security/auth-modules/oidc.md)、[API Key](security/auth-modules/api-keys.md)、[デバイス鍵](security/auth-modules/device-login.md)）、[永続キーリング（`security/keyring`）](security/keyring.md)、[シングルテナント設定](security/single-tenant.md)、[権限定義レジストリとカスタムロール](security/authorization.mdx)、[暗号化永続設定と設定ロック](platform/settings.mdx)、[HTTP セキュリティ強化と SPA](security/http-hardening.md)、[API バージョニングと OpenAPI](security/api-versioning.md)、および [18 件の `v0.2.0` 監査不具合修正（`PGL-001`–`PGL-018`）とアップグレードガイド](reference/upgrading.md)。
+- **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
+
+---
+
+## 設計上の着想と謝辞
+
+panGOlin Framework は独立してメンテナンスされている Go モジュラーアプリケーションフレームワークです。モジュラーモノリスのレイヤ分割、Unit of Work、マルチテナントおよびリソース Scope 分離、階層化設定・機能フラグ、ならびにドキュメント構成などの設計において、[ABP Framework](https://abp.io/) をはじめとするオープンソースのエンタープライズフレームワークの設計思想から多くを学んでおり、ここに謝意を表します。
+
+## ライセンス
+
+panGOlin Framework は **Apache License, Version 2.0** のもとで公開されています（詳細はリポジトリルートの `LICENSE` および `NOTICE` を参照してください）。`pangolin` CLI で生成された業務アプリケーションコードのライセンスはユーザーが自由に決定できますが、同梱される `framework/` パッケージのソースコードには引き続き Apache-2.0 とその帰属表示が適用されます。

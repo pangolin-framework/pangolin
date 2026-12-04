@@ -56,3 +56,13 @@ panGOlin 在 `platform/features` 強制執行兩項保護：
 ## 下一步
 
 前往 **[Scoped Memory Cache](cache.md)**，學習如何讓業務資料快取也享有同樣的完整 Scope 隔離與併發防擊穿（Singleflight）保護。
+
+
+## 方案與配額管理（Editions / Plans）
+
+:::tip[New in v0.4.0]
+`v0.4.0` 擴充 `platform/features` 並新增跨三資料庫 `platform/features/database`（遷移 `4700002_editions.sql`）與 `platform/features/http` 管理端點。
+:::
+
+- 各模組可透過 `features.NewDefinitionBuilder()` 宣告 `Group` 與型別化 `FeatureDefinition`（`Toggle`、`Numeric`、`Selection`、上下限與自訂 `Validator`、多語系鍵與前置 `Permission`）。
+- `features.PlanEvaluator` 依 `Default < Edition < Tenant` 分層解析，維持「權限永遠先於功能開關」原則，並提供 `RequireFeature`、`RequireQuota` 與 `RequireFeatureMiddleware`。

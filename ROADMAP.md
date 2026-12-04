@@ -74,21 +74,21 @@
 
 ---
 
-## `v0.4.0` — 分散式基礎設施與 SaaS 營運
+## `v0.4.0` — 分散式基礎設施與 SaaS 營運（已發布）
 
 **主題**：補齊多實例水平擴展與商業 SaaS 營運所需的基礎設施 Adapter 與營運模組。
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|
-| **快取與分散式鎖** | Typed Cache、租戶隔離與顯式 Host Key、Batch `GetMany`/`SetMany`、Stampede 防護、**短期認證狀態原子儲存（Challenge／Device Registration／節流計數，Memory 與 Redis Lua 同契約雙後端）**；跨實例分散式鎖（逾時、Lease 續租、Fencing Token） | **中立 Port + PG Advisory Lock + Redis Lua 鎖自建**；Redis Client 採用 **`github.com/redis/go-redis/v9`**（獨立 Adapter／可選 sub-module 隔離） | 規劃中 |
-| **檔案管理（Blob Containers）、用量與配額** | Typed Blob Container（各 Container 獨立綁定 Provider 與多租戶隔離設定）、預設 Fallback Container、兩階段寫入與背景孤兒檔 GC、用量統計與依方案配額卡關 | **Container 註冊表、Local Adapter、生命週期與配額／GC 自建**；S3 相容 Adapter 採用 **`aws-sdk-go-v2/service/s3`**（獨立 sub-module 隔離） | 規劃中 |
-| **限流（Rate Limiting）與登入防爆破節流** | 固定窗、滑動窗、Token Bucket、依租戶時區切日／月之日曆窗；全域／方案／租戶／組織／使用者多維度分層策略、Endpoint 綁定、標準 Header、可選 fail-open/closed、多實例原子計數，以及**登入防爆破三維度原子預扣指數退避（`(account, source)`／`source`／`account` + 熟悉來源免誤鎖）** | **自建 `platform/ratelimit`**（策略引擎 + Memory 後端 + Redis Lua 原子腳本後端，依賴 Trusted Proxy `ClientResolver`） | 規劃中 |
-| **進階稽核管理與防篡改（`platform/audit` 延伸）** | 稽核事件分頁查詢與匯出 API、**可選 SHA-256 Hash-Chain 防篡改驗證**、保留期歸檔（寫出歸檔＋逐列校驗＋同交易刪除並寫入邊界事件），以及審計讀取自我稽核與短窗去重 | **100% 自建（純 stdlib + `persistence/database`）**，跨三資料庫支援（SQLite 搭配 `_txlock=immediate` 保序） | 規劃中 |
-| **Webhook 模組** | 各模組宣告對外事件定義與 Schema（寫進 API 文件）、租戶訂閱管理、雙密鑰重疊輪替、Standard Webhooks 簽章與收端驗簽工具、SSRF 防護、指數退避重試、熔斷自動停用與投遞保留期 | **100% 自建（純 stdlib + 複用 Outbox / Jobs）** | 規劃中 |
-| **分享碼（Share Links）** | 擁有者對單筆資源發放受限分享碼（資源型別＋ID＋允許動作集合、僅存雜湊）；支援需登入或允許匿名、效期、次數上限、即時撤銷與稽核 | **100% 自建（純 stdlib）** | 規劃中 |
-| **進階背景排程** | 擴充 `platform/jobs`：支援 5 欄位 Cron（含時區與 DST）、Misfire 策略、多實例選主防重、逐租戶依各自時區與 `ScopeRef` 展開且故障隔離 | **100% 自建（含純 stdlib 5 欄位 Cron Parser）**，不引入 `robfig/cron` | 規劃中 |
-| **方案與配額管理（Editions / Plans）** | 擴充 `platform/features`：各模組宣告 Feature Group、型別（Toggle/Numeric/Selection）、驗證器與多語系名稱；`Default < Edition < Tenant` 分層解析與 `RequireFeature` 守衛 | **100% 自建** | 規劃中 |
-| **Runtime 多語系與租戶時區** | 建於 `kernel/vfs` 之上：各模組定義獨立 Localization Resource、支援下游模組依虛擬路徑合併與局部覆寫、Resource 繼承與語系回退鏈、DB 系統／租戶動態覆寫與快取失效、建置期缺翻譯檢查、租戶時區 | **合併引擎、DB 覆寫與 `archguard` 檢查自建**；`Accept-Language` BCP-47 協商採用官方 **`golang.org/x/text/language`**；時區用純 stdlib `time/tzdata` | 規劃中 |
+| **快取與分散式鎖** | Typed Cache、租戶隔離與顯式 Host Key、Batch `GetMany`/`SetMany`、Stampede 防護、**短期認證狀態原子儲存（Challenge／Device Registration／節流計數，Memory 與 Redis Lua 同契約雙後端）**；跨實例分散式鎖（逾時、Lease 續租、Fencing Token） | **中立 Port + PG Advisory Lock + Redis Lua 鎖自建**；Redis Client 採用 **`github.com/redis/go-redis/v9`**（獨立 Adapter／可選 sub-module 隔離） | 已交付（`v0.4.0`） |
+| **檔案管理（Blob Containers）、用量與配額** | Typed Blob Container（各 Container 獨立綁定 Provider 與多租戶隔離設定）、預設 Fallback Container、兩階段寫入與背景孤兒檔 GC、用量統計與依方案配額卡關 | **Container 註冊表、Local Adapter、生命週期與配額／GC 自建**；S3 相容 Adapter 採用 **`aws-sdk-go-v2/service/s3`**（獨立 sub-module 隔離） | 已交付（`v0.4.0`） |
+| **限流（Rate Limiting）與登入防爆破節流** | 固定窗、滑動窗、Token Bucket、依租戶時區切日／月之日曆窗；全域／方案／租戶／組織／使用者多維度分層策略、Endpoint 綁定、標準 Header、可選 fail-open/closed、多實例原子計數，以及**登入防爆破三維度原子預扣指數退避（`(account, source)`／`source`／`account` + 熟悉來源免誤鎖）** | **自建 `platform/ratelimit`**（策略引擎 + Memory 後端 + Redis Lua 原子腳本後端，依賴 Trusted Proxy `ClientResolver`） | 已交付（`v0.4.0`） |
+| **進階稽核管理與防篡改（`platform/audit` 延伸）** | 稽核事件分頁查詢與匯出 API、**可選 SHA-256 Hash-Chain 防篡改驗證**、保留期歸檔（寫出歸檔＋逐列校驗＋同交易刪除並寫入邊界事件），以及審計讀取自我稽核與短窗去重 | **100% 自建（純 stdlib + `persistence/database`）**，跨三資料庫支援（SQLite 搭配 `_txlock=immediate` 保序） | 已交付（`v0.4.0`） |
+| **Webhook 模組** | 各模組宣告對外事件定義與 Schema（寫進 API 文件）、租戶訂閱管理、雙密鑰重疊輪替、Standard Webhooks 簽章與收端驗簽工具、SSRF 防護、指數退避重試、熔斷自動停用與投遞保留期 | **100% 自建（純 stdlib + 複用 Outbox / Jobs）** | 已交付（`v0.4.0`） |
+| **分享碼（Share Links）** | 擁有者對單筆資源發放受限分享碼（資源型別＋ID＋允許動作集合、僅存雜湊）；支援需登入或允許匿名、效期、次數上限、即時撤銷與稽核 | **100% 自建（純 stdlib）** | 已交付（`v0.4.0`） |
+| **進階背景排程** | 擴充 `platform/jobs`：支援 5 欄位 Cron（含時區與 DST）、Misfire 策略、多實例選主防重、逐租戶依各自時區與 `ScopeRef` 展開且故障隔離 | **100% 自建（含純 stdlib 5 欄位 Cron Parser）**，不引入 `robfig/cron` | 已交付（`v0.4.0`） |
+| **方案與配額管理（Editions / Plans）** | 擴充 `platform/features`：各模組宣告 Feature Group、型別（Toggle/Numeric/Selection）、驗證器與多語系名稱；`Default < Edition < Tenant` 分層解析與 `RequireFeature` 守衛 | **100% 自建** | 已交付（`v0.4.0`） |
+| **Runtime 多語系與租戶時區** | 建於 `kernel/vfs` 之上：各模組定義獨立 Localization Resource、支援下游模組依虛擬路徑合併與局部覆寫、Resource 繼承與語系回退鏈、DB 系統／租戶動態覆寫與快取失效、建置期缺翻譯檢查、租戶時區 | **合併引擎、DB 覆寫與 `archguard` 檢查自建**；`Accept-Language` BCP-47 協商採用官方 **`golang.org/x/text/language`**；時區用純 stdlib `time/tzdata` | 已交付（`v0.4.0`） |
 
 ---
 

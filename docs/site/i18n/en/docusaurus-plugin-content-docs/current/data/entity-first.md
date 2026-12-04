@@ -1,6 +1,6 @@
 ---
 title: Entity-First & Config-Driven Portability
-description: Understand panGOlin v0.3.0's core data design principle—building one codebase that deploys across PostgreSQL, MySQL, and SQLite via zero-dependency domain interfaces, EntityMeta[T], and DialectFromConfig.
+description: Understand panGOlin v0.4.0's core data design principle—building one codebase that deploys across PostgreSQL, MySQL, and SQLite via zero-dependency domain interfaces, EntityMeta[T], and DialectFromConfig.
 ---
 
 :::tip[New in v0.2.0]
