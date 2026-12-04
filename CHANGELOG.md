@@ -5,6 +5,34 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-04
+
+Fourth minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering distributed infrastructure adapters and SaaS operational modules: Typed/Batch/Ephemeral cache + isolated Redis Lua sub-module, distributed locks, multi-dimensional rate limiting & atomic login brute-force throttling, runtime i18n & tenant timezones, Editions/Plans management, Blob containers (Local + isolated S3 sub-module) with quota & orphan GC, audit SHA-256 hash-chain & verify-before-delete archival, pure-stdlib 5-field Cron scheduler, outgoing Webhooks with SSRF protection, and Share Links.
+See [docs/release-notes/0.4.0.md](docs/release-notes/0.4.0.md) for the full release notes and [docs/evidence/v0.4.0.md](docs/evidence/v0.4.0.md) for verification evidence.
+
+### Added
+
+- **Cache Extensions, Ephemeral State & Isolated Redis Sub-Module** (`platform/cache`, `platform/cache/redis`):
+  - Added `Store` port, generic `Typed[T]`, explicit `HostResource` key space, batch `GetMany`/`SetMany`, and `EphemeralStore` (`SetNX`, `GetAndDelete`, `CompareAndSwap`, `IncrementWindow`) for multi-instance auth challenges, device registrations, and counters.
+  - Added isolated Go sub-module `platform/cache/redis` (`github.com/redis/go-redis/v9`) implementing `Cache` (with singleflight stampede protection + write fencing), `EphemeralStore`, `Locker`, `RateLimitStore`, and `LoginThrottleStore` via atomic Redis Lua scripts with Redis Cluster `{hash-tag}` slot co-location.
+- **Distributed Locks** (`platform/lock`, `platform/lock/postgres`, `platform/cache/redis`):
+  - Neutral `Locker`/`Lease` port with strictly monotonic cross-instance `FencingToken`, lease renewal (`Renew`), and `WithLock` helper across Memory, PostgreSQL session advisory locks (`platform/lock/postgres`), and Redis Lua (`platform/cache/redis`).
+- **Multi-Dimensional Rate Limiting & Login Brute-Force Throttling** (`platform/ratelimit`, `platform/cache/redis`):
+  - Fixed Window, Sliding Window, Token Bucket, and tenant-timezone CalendarDay/CalendarMonth (DST-aware) algorithms with layered Global/Edition/Tenant/Organization/User/IP rules, standard HTTP rate-limit header middleware, and configurable `FailClosed`/`FailOpen` failure modes.
+  - Three-dimensional atomic pre-deduction `LoginThrottler` (`(account, source)`, `source`, `account`) with familiar-source exemption, backed by Memory or a single atomic Redis Lua script.
+- **Runtime i18n & Tenant Timezones** (`platform/i18n`, `platform/i18n/database`, `tools/archguard`, migration `4700001_i18n.sql`):
+  - Built on `kernel/vfs` with per-module Localization Resources, virtual-path overlay merge, resource inheritance, BCP-47 `Accept-Language` negotiation (`golang.org/x/text/language`), tenant IANA timezone storage (`time/tzdata`), cross-3-DB dynamic overrides, and `archguard` `I18N_KEY_MISSING` static scanning.
+- **Editions & Plans Management** (`platform/features`, `platform/features/database`, `platform/features/http`, migration `4700002_editions.sql`):
+  - Extended `platform/features` with Feature Groups, Toggle/Numeric/Selection value types, validators, `Default < Edition < Tenant` three-layer resolution, `RequireFeature` HTTP guard, cross-3-DB Editions store, and management HTTP API.
+- **Blob Containers, Quotas & Orphan GC** (`platform/blob`, `platform/blob/local`, `platform/blob/database`, `platform/blob/s3`, migration `4700003_blob.sql`):
+  - Typed Blob Containers with per-container provider binding, default fallback container, two-phase `pending` → `ready` writes, background orphan GC, edition-backed quota enforcement, path-traversal-safe atomic `platform/blob/local`, and isolated `platform/blob/s3` sub-module (`aws-sdk-go-v2/service/s3`).
+- **Audit Hash-Chain / Archival & Pure-Stdlib 5-Field Cron** (`platform/audit`, `platform/audit/http`, `platform/jobs`, `platform/jobs/database`, migrations `4700004_audit_chain.sql` & `4700005_jobs_cron.sql`):
+  - Opt-in SHA-256 Hash-Chain tamper-evident audit ledger (`VerifyChain`), verify-before-delete `ArchiveBefore` (write JSONL archive + read-back digest verification + atomic delete with chained boundary event), paginated Query/JSONL/CSV Export, self-audit deduplication, and `platform/audit/http`.
+  - Pure-stdlib 5-field Cron parser & scheduler (no `robfig/cron`) with timezone/DST handling, configurable Misfire policies, multi-instance leader dedup, and per-tenant fault-isolated schedule expansion.
+- **Outgoing Webhooks & Share Links Modules** (`modules/webhook`, `modules/sharelink`, migrations `4700006_webhook.sql` & `4700007_sharelink.sql`):
+  - `modules/webhook`: event registry, tenant subscriptions, `KeyRing` envelope encryption with dual-secret overlap rotation, Standard Webhooks signing & verification helpers, DNS-level SSRF protection, exponential backoff retries, circuit breaker auto-disable, and management HTTP API.
+  - `modules/sharelink`: SHA-256 hashed resource share codes scoped by `(resource_type, resource_id, allowed_actions)` with optional anonymous access, expiry, max-use limits, instant revocation, and management HTTP API.
+
 ## [0.3.0] - 2026-12-04
 
 Third minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering ready-to-use authentication for users, devices, and systems, persistent KeyRing & envelope encryption, permissions & encrypted/locked settings management, HTTP hardening, single-tenant preset, API versioning, and 18 `v0.2.0` audit defect remediations.

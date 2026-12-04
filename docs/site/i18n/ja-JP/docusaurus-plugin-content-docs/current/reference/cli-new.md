@@ -79,7 +79,7 @@ CLI のインストール、プロジェクト作成、単体テスト実行、D
 
 ```powershell
 # 1. pangolin CLI をインストール（既にインストール済みの場合はスキップ）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
 
 # 2. 作成先の親ディレクトリでプロジェクトを作成（必要に応じて --with organization や --realtime を追加）
 pangolin new bookstore --template modular-monolith
@@ -98,7 +98,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. pangolin CLI をインストール（既にインストール済みの場合はスキップ）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
 
 # 2. 作成先の親ディレクトリでプロジェクトを作成（必要に応じて --with organization や --realtime を追加）
 pangolin new bookstore --template modular-monolith
@@ -119,9 +119,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - `pangolin new` が成功すると次のように出力されます。
   ```text
-  Created bookstore profile tenant-only runtime 0.3.0
+  Created bookstore profile tenant-only runtime 0.4.0
   ```
-  （`--with organization` を付けた場合は `Created bookstore-org profile organization-enabled runtime 0.3.0`）
+  （`--with organization` を付けた場合は `Created bookstore-org profile organization-enabled runtime 0.4.0`）
 - `/readyz` ヘルスチェックは HTTP **`204`** を返します。
 
 ### 複数の生成プロジェクトを同時に起動する（カスタムポート）

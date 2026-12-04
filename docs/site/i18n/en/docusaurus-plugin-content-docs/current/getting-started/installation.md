@@ -1,12 +1,12 @@
 ---
 title: Installation and Project Setup
-description: Set up your Go environment, create a standalone application module, and install the panGOlin v0.3.0 package and CLI.
+description: Set up your Go environment, create a standalone application module, and install the panGOlin v0.4.0 package and CLI.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-After completing this page, you will have a brand-new Go project **`hello-pangolin`** in your working directory with the public `panGOlin v0.3.0` module installed (and optionally the `pangolin` CLI for project scaffolding).
+After completing this page, you will have a brand-new Go project **`hello-pangolin`** in your working directory with the public `panGOlin v0.4.0` module installed (and optionally the `pangolin` CLI for project scaffolding).
 
 ---
 
@@ -33,7 +33,7 @@ Create your own **`hello-pangolin`** project in any working directory and add `v
 mkdir hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.3.0
+go get github.com/pangolin-framework/pangolin@v0.4.0
 ```
 
 </TabItem>
@@ -43,13 +43,13 @@ go get github.com/pangolin-framework/pangolin@v0.3.0
 mkdir -p hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.3.0
+go get github.com/pangolin-framework/pangolin@v0.4.0
 ```
 
 </TabItem>
 </Tabs>
 
-Once finished, `go.mod` will pin `github.com/pangolin-framework/pangolin v0.3.0`.
+Once finished, `go.mod` will pin `github.com/pangolin-framework/pangolin v0.4.0`.
 
 > **Do not run `go mod tidy` yet**: because `hello-pangolin` does not contain any `.go` files yet, running `go mod tidy` now will remove the unused `require` entry. You will run `go mod tidy` after creating `main.go` on the next page.
 
@@ -63,7 +63,7 @@ If you want to use the framework CLI to scaffold a complete modular monolith pro
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
 pangolin --version
 ```
 
@@ -71,7 +71,7 @@ pangolin --version
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.3.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
 pangolin --version
 ```
 

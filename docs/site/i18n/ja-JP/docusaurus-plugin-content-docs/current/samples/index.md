@@ -8,7 +8,7 @@ import TabItem from '@theme/TabItem';
 
 このページでは、すぐに実行できる panGOlin の全サンプルプログラムをまとめています。まずは**外部サービスの起動が不要**な基礎サンプルから動かし、期待どおりの挙動を確認してから自分のプロジェクトへパターンを取り入れてみてください。
 
-> **サンプルリポジトリの取得**：まだソースコードを取得していない場合は、`git clone --branch v0.3.0 https://github.com/pangolin-framework/pangolin.git` を実行してください。特記がない限り、ステージ 1 のサンプルは `pangolin/examples/basics` ディレクトリから実行します：
+> **サンプルリポジトリの取得**：まだソースコードを取得していない場合は、`git clone --branch v0.4.0 https://github.com/pangolin-framework/pangolin.git` を実行してください。特記がない限り、ステージ 1 のサンプルは `pangolin/examples/basics` ディレクトリから実行します：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">

@@ -107,7 +107,7 @@ pangolin upgrade verify
 - **`upgrade plan` / `--dry-run`**:
   ```text
   current version: 0.2.0
-  target version: 0.3.0
+  target version: 0.4.0
   framework/... unchanged
   ...
   api inventory: 0 public Go file(s) changed
@@ -116,7 +116,7 @@ pangolin upgrade verify
   ```
 - **`upgrade runtime`**（末尾に作成されたバックアップパスとロールバック案内が出力されます）:
   ```text
-  upgraded runtime to 0.3.0
+  upgraded runtime to 0.4.0
   backup: .pangolin-backup/20261127T080000Z
   rollback: ...
   ```
