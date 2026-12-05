@@ -1,0 +1,14 @@
+{
+  "sidebar.manual.category.開始使用": {"message": "はじめる"},
+  "sidebar.manual.category.循序教學": {"message": "チュートリアル"},
+  "sidebar.manual.category.基礎功能": {"message": "基本機能"},
+  "sidebar.manual.category.資料存取": {"message": "データアクセス"},
+  "sidebar.manual.category.身分與多租戶": {"message": "認証とマルチテナント"},
+  "sidebar.manual.category.內建認證模組": {"message": "組み込み認証モジュール"},
+  "sidebar.manual.category.事件": {"message": "イベントとリアルタイム"},
+  "sidebar.manual.category.設定、功能與快取": {"message": "設定・機能・キャッシュ"},
+  "sidebar.manual.category.業務文件與工作流": {"message": "業務ドキュメントとワークフロー"},
+  "sidebar.manual.category.背景工作與維運": {"message": "バックグラウンドジョブと運用"},
+  "sidebar.manual.category.參考與疑難排解": {"message": "リファレンスとトラブルシューティング"},
+  "sidebar.manual.category.pangolin CLI 參考": {"message": "pangolin CLI リファレンス"}
+}

@@ -1,0 +1,117 @@
+---
+title: 組み込み認証モジュール概要
+sidebar_label: 組み込み認証モジュール
+description: 呼び出し主体の種類に応じて panGOlin の組み込み認証モジュール（アカウント・OIDC・API Key・デバイス鍵）を選び、4 モジュールすべてが単一の security/identity.Pipeline を共有する仕組みを理解します。
+---
+
+> **アーキテクチャ上の位置づけ**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/deviceauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+>
+> **前提のおすすめ**：先に[拡張可能なログインと本人確認](../authentication.md)と[永続キーリング（KeyRing）](../keyring.md)をお読みください。
+
+:::tip[New in v0.3.0]
+**v0.3.0** では「人・デバイス・システム」3 種類の主体に対応する 4 つの選択式認証モジュールを提供します。すべて **PostgreSQL 18.7・MySQL 8.4・SQLite** の実データベースで統合検証済みです。
+:::
+
+## 1. 呼び出し主体から導入するモジュールを選ぶ
+
+4 モジュールをすべて一度に導入する必要はありません。API の呼び出し元に合わせて必要なモジュールだけを選んでください：
+
+| 呼び出し主体は誰か？ | 対応モジュール | 発行される主体タイプ | マイグレーション | 導入ガイド |
+|---|---|---|---|---|
+| **一般ユーザー（パスワード／ブラウザ／アプリ）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [アカウントとログイン](accounts.md) |
+| **Google／企業 SSO でログインするユーザー** | `modules/identity/oidc`（独立 Go サブモジュール） | `PrincipalUser` | `4400002_identity_oidc.sql` | [OIDC 外部ログイン](oidc.md) |
+| **外部システム／CI／定期バッチ（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認証](api-keys.md) |
+| **開発者 CLI／デスクトップ／エッジ端末** | `modules/deviceauth` | `PrincipalUser` | `4600001_deviceauth.sql` | [デバイス鍵ログイン](device-login.md) |
+
+---
+
+## 2. 4 モジュールが 1 本の HTTP Pipeline を共有する仕組み
+
+すべての認証モジュールは共通インターフェース **`security/identity.Verifier`** を実装しており、Composition Root で 1 本の **`security/identity.Pipeline`** へまとめて登録できます：
+
+```text
+着信 HTTP リクエスト
+  │
+  ▼  transport.OneCredential(...)（1 リクエスト最大 1 種類の資格情報のみ許可）
+  ├─ Authorization: Bearer <jwt>         ──► idSvc.AccessTokenVerifier()  (BearerKind)
+  ├─ Cookie: pangolin_sid=<session>      ──► idSvc.SessionVerifier()      (SessionKind)
+  ├─ X-API-Key: pgak_...                 ──► apiKeySvc                    (APIKeyKind)
+  └─ X-Device-Challenge: <id>.<sig>      ──► devSvc                       (DeviceKind)
+  │
+  ▼  security/identity.Pipeline.AuthenticateCredential(...)
+  └─ 不変の Principal を context.Context へ装着
+     ➜ 下流の Tenant Resolver・Scope Registry・Permission・UOW は認証方式を意識不要！
+```
+
+### 複数モジュールを 1 本の `Pipeline` へ統合するコード例
+
+```go title="Composition Root で複数の認証モジュールを 1 本の Pipeline へ統合 ✅"
+package main
+
+import (
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	"github.com/pangolin-framework/pangolin/modules/deviceauth"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+func buildUnifiedAuthPipeline(
+	idSvc *modid.Service,
+	apiKeySvc *apikey.Service,
+	devSvc *deviceauth.Service,
+	baseAuthz policy.Authorizer,
+	mgr uow.UnitOfWorkManager,
+) (*secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
+	// 1. 4 つの Verifier を 1 本の Pipeline へ登録（それぞれ固有の Kind を担当）
+	pipe, err := secid.NewPipeline(
+		idSvc.AccessTokenVerifier(), // Kind: BearerKind
+		idSvc.SessionVerifier(),     // Kind: SessionKind
+		apiKeySvc,                   // Kind: APIKeyKind（*apikey.Service が Verifier を直接実装）
+		devSvc,                      // Kind: DeviceKind（*deviceauth.Service が Verifier を直接実装）
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. apiKeySvc.Authorizer で基本認可器をラップ：
+	//    - API Key（PrincipalService）は発行時に許可された権限リスト内のみ許可；
+	//    - 一般ユーザー（PrincipalUser）は通常どおり baseAuthz へ委譲。
+	unifiedAuthz := apiKeySvc.Authorizer(baseAuthz)
+
+	// 3. 資格情報抽出器を合成：OneCredential により複数資格情報の混在は即座に拒否（fail-closed）
+	extractAPIKey := func(r *http.Request) (secid.Credential, bool, error) {
+		v := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if v == "" {
+			return secid.Credential{}, false, nil
+		}
+		return secid.Credential{Kind: secid.APIKeyKind, Value: v}, true, nil
+	}
+	credentials := transport.OneCredential(
+		transport.BearerCredentials(),
+		transport.CookieCredentials("pangolin_sid"),
+		extractAPIKey,
+	)
+
+	_ = mgr
+	_ = time.Second
+	return pipe, unifiedAuthz, credentials, nil
+}
+```
+
+---
+
+## 3. モジュール別の詳細実装ガイド
+
+必要なモジュールを選んでください。各ページに**マイグレーション・Store 構築・Service 設定・HTTP 接続・呼び出しコード**一式を掲載しています：
+
+1. **[アカウントとログイン（`modules/identity`）](accounts.md)** — 登録承認キュー、Argon2id パスワード、短命 JWT + ステートフル Session、Refresh 再送検知、TOTP 2FA、監査付き代理操作、組み込み HTTP エンドポイント。
+2. **[OIDC 外部ログイン（`modules/identity/oidc`）](oidc.md)** — 独立サブモジュール導入、Auth-Code + PKCE、動的暗号化 Provider、未紐付け `create`/`bind` HTTP 実装、グループロール同期。
+3. **[API Key 認証（`modules/apikey`）](api-keys.md)** — 作成者権限上限、ゼロダウンタイム輪換、`OnRevoked` フック、期限通知ジョブ、`Pipeline`／`Authorizer` 接続。
+4. **[デバイス鍵ログイン（`modules/deviceauth`）](device-login.md)** — ローカル Ed25519 鍵ペア、ブラウザ承認 URL と公開鍵指紋確認、Challenge-Response、HTTP 署名ミドルウェア、二重証明鍵輪換。

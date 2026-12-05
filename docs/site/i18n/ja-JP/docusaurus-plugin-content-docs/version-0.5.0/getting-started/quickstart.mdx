@@ -1,0 +1,110 @@
+---
+title: 最初のアプリケーション
+description: 自分のプロジェクトに main.go を作成し、Root 組み立てと app.Run で最初の panGOlin モジュールを起動してグレースフルシャットダウンを実行します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/hello.go';
+
+> **アーキテクチャ上の現在地**：**`[ エントリーポイント main.go + 最小 Module ライフサイクル ]`**（データベース・設定ファイル・ネットワークサービス不要）
+>
+> **前提条件**：[インストールとプロジェクト作成](installation.md) を完了していること。以下の操作はすべて自分の **`hello-pangolin`** ディレクトリ内で実行します。
+
+このページでは、panGOlin Runtime によって駆動される最初の Go アプリケーションを作成します。最小限の `hello` モジュールを定義し、`app.Run` に渡して起動・メッセージ出力を行い、1 秒後に自動でグレースフルシャットダウンする流れを体験します。
+
+---
+
+## なぜ `main()` に `fmt.Println` だけ書かないのか？
+
+プログラムが本当に `fmt.Println` の 1 行だけで終わるなら、フレームワークは不要です。しかし実務のプロジェクトではすぐに次のような要件が重なります：
+- 複数の機能モジュールを依存関係順に起動する（例：最初に DB 接続、次に業務サービス起動、最後に HTTP ポート開放）。
+- 終了シグナルを受信した際、処理中のリクエストを落とさずに逆順でリソースを解放する。
+- いかなるリソースも開く前に、設定とサービス依存関係を一括検証する。
+
+panGOlin はこの一連の骨組みを極めてシンプルなエントリーポイントに集約します：**Module struct を定義する → `app.Run(ctx, root)` に渡す**。この最小サンプルは、余計な要素を排してその核となる骨格を掴むためのものです。
+
+---
+
+## 1. `main.go` を作成する
+
+**`hello-pangolin`** ディレクトリに `main.go` を作成し、以下の完全なプログラムを貼り付けます（ステップごとのコメント付き）：
+
+<CodeBlock language="go" title="hello-pangolin/main.go">{source}</CodeBlock>
+
+### コードの解説：各セクションの役割
+
+1. **`type helloModule struct { module.Base }`**（ステップ 1）
+   - panGOlin では、**モジュールは単なる通常の Go struct** です。複雑な基底クラスの継承やマジックアノテーションのスキャンは不要です。
+   - `module.Base` を埋め込むことで `ModuleMetadata()` が自動的に実装され、モジュールの `Name`（一意識別子）と `Version`（他モジュールがバージョン制約を宣言する際に使用）を提供できます。
+2. **`func (m *helloModule) Start(context.Context, module.Runtime) error`**（ステップ 2）
+   - `Start` は任意実装のライフサイクルメソッドです（他に `PreConfigure`、`Configure`、`PostConfigure`、`Stop` があり、不要なものは書かなくて構いません）。
+   - Runtime がすべてのモジュールと設定を検証し終えると、依存関係順に各モジュールの `Start` を呼び出します。`nil` 以外のエラーを返すと起動は即座に中断され、作成済みリソースが自動回収されます。
+3. **`ctx, stop := context.WithTimeout(...)`**（ステップ 3）
+   - `app.Run` は**ブロッキング**呼び出しです。全モジュールの起動完了後、`ctx` がキャンセルまたはタイムアウトするまで待機し続けます。
+   - 本番の HTTP サーバやバックグラウンド Worker では `signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)` を使い、停止シグナルを受けるまで常駐させます。ここでは CLI チュートリアルが自動終了するよう、あえて 1 秒のタイムアウトで停止シグナルを模擬しています。
+4. **`app.Run(ctx, root)`**（ステップ 4）
+   - panGOlin が推奨する **Root 組み立てエントリーポイント** です。最上位のルートモジュールを渡すだけで、組み込みデフォルト値（UOW デフォルトタイムアウト含む）の適用 → 依存モジュールの収集 → 設定と DI の封印（Seal） → 起動 → `ctx` 終了待機 → 逆順シャットダウンまでを自動実行します。
+
+---
+
+## 2. 依存関係を整理して実行する
+
+ターミナルの作業ディレクトリが **`hello-pangolin`** であることを確認し、次を実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go mod tidy
+go run .
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go mod tidy
+go run .
+```
+
+</TabItem>
+</Tabs>
+
+1 秒以内に次の出力が表示され、その後プログラムが正常終了（exit code 0）するはずです：
+
+```text
+Hello, panGOlin!
+```
+
+> **`go mod tidy` でパッケージ取得エラーが出る場合**：ネットワークと `go env GOPROXY` の設定が Go module proxy または GitHub に接続できるか確認し、[インストールページ](installation.md) に戻って `go.mod` に `github.com/pangolin-framework/pangolin v0.5.0` が含まれているか確かめてください。
+
+---
+
+## 3. 出力メッセージを変更してみる
+
+`Start` メソッド内の `fmt.Println` を見つけ、メッセージを変更してみましょう：
+
+```go title="Start メソッドを変更"
+func (m *helloModule) Start(context.Context, module.Runtime) error {
+	fmt.Println("Hello, my application!")
+	return nil
+}
+```
+
+もう一度 `go run .` を実行し、ターミナルに `Hello, my application!` が出力されることを確認してください。
+
+---
+
+## よくある質問（初心者 FAQ）
+
+- **メッセージ表示後、終了するまで約 1 秒間止まったように見えるのはなぜですか？**
+  `Start` 完了後にアプリケーションは「稼働中（Ready）」状態に入り、`ctx` の終了を待機するためです。1 秒の期限が来て初めて `app.Run` がシャットダウン処理に入り、正常終了します。
+- **うっかり `Name` を空のままにするとどうなりますか？**
+  `Name: "hello"` を `Name: ""` に変えて再実行してみてください——どの `Start` も呼ばれる前に `app.Run` が即座に拒否し、明確なモジュール検証エラーを返します。これは panGOlin の「実行時に不正な状態を持ち込まず、起動 0 秒目で確実に失敗させる」という基本方針の表れです。
+
+## 次のステップ
+
+1. 5 分ほどかけて **[アプリケーションの構成（アーキテクチャ概要）](../concepts/architecture.md)** を読み、「モジュール・DI・トランザクション・マルチテナント・イベント」を 1 枚の全体図として繋げましょう。
+2. 続けて **[設定可能な挨拶サービスの構築](../tutorials/greeting-application.mdx)** に進み、同じ `hello-pangolin` プロジェクトに独自のサービス（DI）と環境変数設定を追加します。
