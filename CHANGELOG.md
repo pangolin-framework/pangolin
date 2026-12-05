@@ -5,6 +5,32 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-05
+
+Fifth minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering business document modules, workflow/saga engines, multi-service evolution primitives, and AI module-contract guardrails with zero new third-party dependencies in root `go.mod`: declarative state machine with 3-DB transition history, two-layer atomic sequences & mixed-radix odometer serial numbers with `OverflowTiers`, FK-free object tags & object versioning with isolated ShareLink/Blob bridge packages, DB-backed workflow engine & event-driven Process Manager Saga, signed cross-service context propagation, service-namespaced dynamic definitions, hybrid per-tenant database routing, `domain.ExtraProperties`, and `archguard` module-contract enforcement.
+See [docs/release-notes/0.5.0.md](docs/release-notes/0.5.0.md) for the full release notes and [docs/evidence/v0.5.0.md](docs/evidence/v0.5.0.md) for verification evidence.
+
+### Added
+
+- **Declarative State Machine & 3-DB History** (`platform/statemachine`, `platform/statemachine/database`, migration `4800001_statemachine_history.sql`):
+  - Generic zero-dependency `Definition[E, S, T]`, `Builder`, and `Runner` with startup graph validation, `UnreachableStates()`, Mermaid `stateDiagram-v2` export, strict writable UOW + tenant ownership boundaries, sync/async guards, `RequirePermission`, `CanFire`/`PermittedTriggers`, same-transaction `StateChangedEvent`, and 3-DB transition history.
+- **Atomic 3-DB Sequences & Mixed-Radix Odometer Serial Numbers** (`platform/sequence`, `modules/serialnumber`, `modules/serialnumber/http`, migration `4800002_sequence.sql`):
+  - Atomic 3-DB sequence counters with rollback reclamation and static `CodeGenerator` (`M-{yyyy}-{seq:4}`, tenant-timezone period rollover, `OverflowWiden`/`OverflowReject`).
+  - Tenant-configurable mixed-radix odometer dispenser stored in flattened `platform/settings` (zero new tables) with multi-tier `OverflowTiers` + static pairwise disjointness proof, `StructureHash`/`TierEpoch` live tail-append without counter cutover, `CapacityWarningEvent`, and management HTTP API.
+- **Object Tags & ShareLink Bridge** (`modules/objecttags`, `modules/objecttags/{database,http,sharelink}`, migration `4800003_objecttags.sql`):
+  - FK-free two-table polymorphic tagging decoupling tag permissions from resource visibility (`DataAccessScope`), N+1-free batch reads, forward filtering/reverse lookup, orphan cleanup, and isolated `modules/objecttags/sharelink` `CrossBoundaryAccessScope` bridge.
+- **Object Versioning & Blob Overwrite Bridge** (`modules/objectversioning`, `modules/objectversioning/{database,http,blob}`, `platform/blob`, migration `4800004_objectversioning.sql`):
+  - Explicit-action (`Commit`/`Publish`/`Restore`) linear snapshots with `CollectionKey` canonical JSON + SHA-256 deduplication, RFC 6902 key-aligned `Diff`, generic `Reconcile[T, K]`, labels, case pins, `GetAsOf`, protected `Prune`, optional `platform/blob.OverwritePolicy`, and isolated `modules/objectversioning/blob` bridge.
+- **DB-Backed Workflow Engine & Event-Driven Saga** (`modules/workflow`, `modules/processmanager`, migrations `4800005_workflow.sql` & `4800006_processmanager.sql`):
+  - Neutral workflow contracts + pure-Go DB-backed `Engine` (`Step`, `Branch`, `WaitForEvent`, `WaitUntil`, `StepBack`, `Compensate`, `lock.Locker` + optimistic versioning, inactive-tenant deferral).
+  - Event-driven `processmanager` Saga (`HandleInboxEvent`, effectively-once `timeout_token` via `TimeoutJobDefinition`, and reverse compensation).
+- **Multi-Service Evolution, Per-Tenant DB Routing & Entity Extensions** (`transport/http/propagation`, `platform/definitions`, `persistence/tenantdb`, `persistence/uow`, `domain`, migrations `4800007_dynamic_definitions.sql` & `4800008_tenant_databases.sql`):
+  - `security/keyring`-signed (`HS256`/`EdDSA`) `X-Pangolin-Context` propagation (`RoundTripper` + `Middleware`) restoring `identity` (including `Actor`), `scope`, `i18n`, and `observability`.
+  - Service-namespaced dynamic definition sync (`platform/definitions`), backward-compatible `uow.ResourceResolver` + hybrid `persistence/tenantdb` router (envelope-encrypted DSNs, bounded LRU/`IdleTTL` `PoolCache`, deduplicated `MigrateAll`/`SeedAll`), and zero-dependency `domain.ExtraProperties` / `ExtensionManager`.
+- **AI Module-Contract Guardrails & Scaffold Hardening** (`tools/archguard`, `internal/scaffold`):
+  - Added `MODULE_BRIDGE_ISOLATION` and opt-in `Config.EnforceModuleContracts` (`MODULE_CONTRACT_MISSING`, `MODULE_UNREGISTERED`, `MODULE_PRIVATE_IMPORT`, `MODULE_PRIVATE_PORT_EXPORT`).
+  - `pangolin new` now bundles `framework/tools/archguard` and generates a pre-wired `archguard_test.go`, Rule 0 `AGENTS.md`, and `.github/copilot-instructions.md`.
+
 ## [0.4.0] - 2026-12-04
 
 Fourth minor release of **panGOlin Framework** (`github.com/pangolin-framework/pangolin`), delivering distributed infrastructure adapters and SaaS operational modules: Typed/Batch/Ephemeral cache + isolated Redis Lua sub-module, distributed locks, multi-dimensional rate limiting & atomic login brute-force throttling, runtime i18n & tenant timezones, Editions/Plans management, Blob containers (Local + isolated S3 sub-module) with quota & orphan GC, audit SHA-256 hash-chain & verify-before-delete archival, pure-stdlib 5-field Cron scheduler, outgoing Webhooks with SSRF protection, and Share Links.

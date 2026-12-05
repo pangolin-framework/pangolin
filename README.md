@@ -13,7 +13,7 @@
   <a href="https://pkg.go.dev/github.com/pangolin-framework/pangolin"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/pangolin-framework/pangolin.svg" /></a>
   <a href="https://goreportcard.com/report/github.com/pangolin-framework/pangolin"><img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/pangolin-framework/pangolin" /></a>
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
-  <a href="docs/release-notes/0.4.0.md"><img alt="Version v0.4.0" src="https://img.shields.io/badge/version-v0.4.0-355f7f" /></a>
+  <a href="docs/release-notes/0.5.0.md"><img alt="Version v0.5.0" src="https://img.shields.io/badge/version-v0.5.0-355f7f" /></a>
   <img alt="Coverage 93%+" src="https://img.shields.io/badge/coverage-93%25%2B-2e7d32" />
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
 </p>
@@ -31,7 +31,7 @@
 
 **panGOlin** 是一個為中大型 Go 應用程式設計的模組化應用框架：先以**模組化單體（Modular Monolith）**高速交付，並透過公開 Application Port、受控 DI 可見性與版本化事件保留日後按領域拆分為獨立服務的能力。
 
-> **目前版本**：`v0.4.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.4.0 發布說明](docs/release-notes/0.4.0.md) 與 [v0.4.0 驗收紀錄](docs/evidence/v0.4.0.md)。
+> **目前版本**：`v0.5.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.5.0 發布說明](docs/release-notes/0.5.0.md) 與 [v0.5.0 驗收紀錄](docs/evidence/v0.5.0.md)。
 
 ## 核心設計特色
 
@@ -65,11 +65,11 @@ MODULEAPP_DEADLINE=2s go run .
 
 ### 2. 用 `pangolin` CLI 建立獨立應用專案
 
-安裝 `v0.4.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移與 OpenAPI 的完整專案骨架：
+安裝 `v0.5.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
 
 ```bash
 # 安裝 pangolin CLI（請確認 $(go env GOPATH)/bin 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.4.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
 
 # 建立新專案
 pangolin new my-bookstore --template modular-monolith

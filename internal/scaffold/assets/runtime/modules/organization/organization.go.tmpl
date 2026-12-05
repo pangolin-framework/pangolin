@@ -65,7 +65,7 @@ func NewModule(identity scope.IdentityReader, authority Authority) (module.Modul
 	if err != nil {
 		return module.Module{}, err
 	}
-	return module.Module{Name: "organization", Version: "0.5.0-dev", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
+	return module.Module{Name: "organization", Version: "0.5.0", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
 		return b.Provide(di.Provider{Key: scope.RegistryKey, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return registry, nil, nil }})
 	}}, nil
 }
