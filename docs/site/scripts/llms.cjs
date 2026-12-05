@@ -5,8 +5,9 @@ const LOCALE_COPY = {
   'zh-Hant': {
     summary:
       'panGOlin Framework 是為中大型 Go 應用程式設計的模組化單體框架，強調編譯期模組 DAG、明確建構子 DI、嚴格工作單元（UOW）、預設拒絕的多租戶／資源 Scope 隔離、Entity-First 三資料庫可攜性（PostgreSQL / MySQL / SQLite），以及 Outbox / Inbox 可靠事件。',
-    invariantsTitle: '核心架構不變條件（AI 開發必讀）',
+    invariantsTitle: '核心架構不變條件（AI 開發必讀 — 寫程式前請先停下來讀完第 0 條）',
     invariants: [
+      '【第 0 條：禁止把 panGOlin 當一般 Go 工具庫只切資料夾】每個業務領域都必須在 `modules/<name>/` 實作 panGOlin Module 契約（`ModuleMetadata() module.Metadata`、`DependsOn() []module.Ref`、`Configure(b module.RootBuilder) error`），並透過 `module.Of[m_<name>.Module]()` 註冊進 `modules/registry.go`（建議先跑 `pangolin module add <name> --preset service`）；`internal/` 的 `books` 僅為根應用示範，絕不可照抄 `internal/` 切資料夾或在 `main.go` 手動 `NewRepo`/`NewService` 硬串。`Export(...)` 只暴露公開 Service／Port／`contracts`，絕不 Export 私有 `*Repository`/`*Store`，亦不可跨模組 import 他模組私有子套件（由 `archguard_test.go` 的 `EnforceModuleContracts` 自動把關，禁止刪除或跳過測試）。',
       '模組與 DI：所有模組於編譯期明確註冊，不提供動態熱插拔；依賴僅透過建構子與公開 Port 注入，未 Export 的服務對其他模組不可見。',
       '分層邊界：Domain 只依賴標準庫與薄基元；Application 不 import 具體 DB／Broker／HTTP Adapter；跨模組禁止直接存取他模組私有資料表，只走公開 Port 或事件。',
       '工作單元（UOW）：業務讀寫一律透過 `UnitOfWorkManager.Within`（或 `application.CommandResult` / `QueryResult`），不可退回 Pool 自動提交或跨 goroutine 共用單一 Executor。',
@@ -27,8 +28,9 @@ const LOCALE_COPY = {
   en: {
     summary:
       'panGOlin Framework is a modular monolith application framework for medium-to-large Go systems featuring compile-time module DAGs, explicit constructor DI, strict Unit of Work (UOW) transactions, fail-closed multi-tenancy and resource scopes, Entity-First three-database portability (PostgreSQL / MySQL / SQLite), and reliable Outbox / Inbox events.',
-    invariantsTitle: 'Core Architectural Invariants (Read Before Generating Code)',
+    invariantsTitle: 'Core Architectural Invariants (STOP — Read Rule 0 Before Generating Code)',
     invariants: [
+      '[RULE 0 — DO NOT TREAT panGOlin AS PLAIN GO UTILITY PACKAGES] Never add a business domain by just splitting folders under `internal/` or wiring `NewRepo`/`NewService` manually in `main.go`. Every business domain MUST live under `modules/<name>/` and implement the panGOlin Module Contract (`ModuleMetadata() module.Metadata`, `DependsOn() []module.Ref`, `Configure(b module.RootBuilder) error`), registered via `module.Of[m_<name>.Module]()` in `modules/registry.go` (prefer `pangolin module add <name> --preset service`). `Export(...)` ONLY public Application Services/Ports/`contracts` — NEVER export private `*Repository`/`*Store` and NEVER import another module\'s private subpackages (enforced automatically by `archguard_test.go` `EnforceModuleContracts`; never delete or skip it).',
       'Modules & DI: Modules are registered explicitly at compile time with no runtime hot-swapping; inject dependencies via constructors and exported Ports only.',
       'Layer Boundaries: Domain depends only on stdlib and thin primitives; Application must not import concrete DB, Broker, or HTTP adapters; never query another module\'s private tables directly.',
       'Unit of Work (UOW): All business reads and writes run inside `UnitOfWorkManager.Within` (or `application.CommandResult` / `QueryResult`); never fall back to pool autocommit or share one Executor across goroutines.',
@@ -49,8 +51,9 @@ const LOCALE_COPY = {
   'ja-JP': {
     summary:
       'panGOlin Framework は中〜大規模 Go アプリケーション向けのモジュラーモノリスフレームワークです。コンパイル時モジュール DAG、明示的コンストラクタ DI、厳格な Unit of Work（UOW）、Fail-closed なマルチテナント／リソース Scope 分離、Entity-First の 3 DB 可搬性（PostgreSQL / MySQL / SQLite）、および Outbox / Inbox 信頼配信を提供します。',
-    invariantsTitle: 'コアアーキテクチャ不変条件（AI 開発必読）',
+    invariantsTitle: 'コアアーキテクチャ不変条件（AI 開発必読 — コード生成前に第 0 条を必ず確認）',
     invariants: [
+      '【第 0 条：panGOlin を単なる Go ユーティリティ集としてフォルダ分割しない】新規業務ドメインを `internal/` へのフォルダ分割や `main.go` での手動 `NewRepo`/`NewService` 組み立てで追加してはなりません。すべての業務ドメインは `modules/<name>/` 配下に配置し、panGOlin Module 契約（`ModuleMetadata() module.Metadata`・`DependsOn() []module.Ref`・`Configure(b module.RootBuilder) error`）を実装して `modules/registry.go` へ `module.Of[m_<name>.Module]()` で登録します（`pangolin module add <name> --preset service` を推奨）。`Export(...)` は公開 Service／Port／`contracts` のみに限定し、内部 `*Repository`/`*Store` の Export や他モジュール内部パッケージの直接 import は禁止です（`archguard_test.go` の `EnforceModuleContracts` が自動検査します）。',
       'モジュールと DI：すべてのモジュールはコンパイル時に明示登録し、動的ホットスワップは非対応。依存はコンストラクタと公開 Port 経由でのみ注入します。',
       'レイヤ境界：Domain は標準ライブラリと薄いプリミティブのみに依存し、Application は具体的な DB／Broker／HTTP アダプタを import しません。他モジュールのプライベートテーブルへの直接アクセスは禁止です。',
       'Unit of Work（UOW）：業務の読み書きは必ず `UnitOfWorkManager.Within`（または `application.CommandResult` / `QueryResult`）内で行い、Pool 自動コミットへのフォールバックや単一 Executor の並列共有は禁止です。',

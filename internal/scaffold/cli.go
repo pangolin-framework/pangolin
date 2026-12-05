@@ -309,6 +309,12 @@ func (c CLI) newProject(args []string) error {
 	if err = writeFile(filepath.Join(stage, "AGENTS.md"), []byte(generatedProjectAgentsMD(name, profile, realtime))); err != nil {
 		return err
 	}
+	if err = writeFile(filepath.Join(stage, ".github", "copilot-instructions.md"), []byte(generatedCopilotInstructionsMD(name))); err != nil {
+		return err
+	}
+	if err = writeFile(filepath.Join(stage, "archguard_test.go"), []byte(generatedArchguardTest(name))); err != nil {
+		return err
+	}
 	p := Project{Name: name, Version: Version, Profile: profile, Realtime: realtime, Modules: map[string][]string{"persistence": {}, "authorization": {}, "bookstore": {"persistence", "authorization"}}}
 	if with != "" {
 		p.Modules["organization"] = []string{"persistence", "authorization"}
