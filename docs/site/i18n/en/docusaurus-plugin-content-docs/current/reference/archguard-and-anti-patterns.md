@@ -56,9 +56,9 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `I18N_KEY_MISSING` | (New in `v0.4.0`) When `Config.DefinedI18nKeys` is set, statically flags missing localization keys | `//archguard:allow-dynamic-i18n reason=...` |
 | `MODULE_BRIDGE_ISOLATION` | (New in `v0.5.0`) Keeps optional modules (`objecttags`, `objectversioning`) decoupled from sibling optional modules outside dedicated bridge packages | None |
 | `MODULE_CONTRACT_MISSING` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Flags any `modules/<name>/` directory containing Go code with no type implementing `ModuleMetadata() module.Metadata` | None |
-| `MODULE_UNREGISTERED` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Flags modules defining `ModuleMetadata()` that are never wired via `module.Of[...]` in `modules/registry.go` or a root module | None |
+| `MODULE_UNREGISTERED` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Flags modules defining `ModuleMetadata()` that are never wired via `module.Of[...]` nor instantiated as a root module (`&m.Module{}` in `StartRoot` or a `ForRoot` `[]any`) outside their own package | `//archguard:allow-unregistered-module reason=...` (intentionally optional/conditional modules only) |
 | `MODULE_PRIVATE_IMPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids sibling modules from importing private subpackages (only `contracts` allowed) and forbids external packages from importing a module's `infrastructure/` or `database/` directly | None |
-| `MODULE_PRIVATE_PORT_EXPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids `Export(...)` from leaking internal persistence ports (`*Repository`, `*Store`, `*DAO`) | None |
+| `MODULE_PRIVATE_PORT_EXPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids `Export(...)` of adapter types from `infrastructure/`, `database/`, or `internal/`, and of `*Repository` / `*DAO` persistence ports; public interfaces in `contracts/` (e.g. `contracts.ObjectStore`) stay exportable | None |
 
 :::tip[New in v0.5.0]
 Projects scaffolded with `pangolin new` now ship a pre-wired `archguard_test.go` (`EnforceModuleContracts: true`), an upgraded `AGENTS.md` (with Rule 0 module-contract examples), and `.github/copilot-instructions.md` so `go test ./...` mechanically blocks plain-Go folder splitting and over-exporting.

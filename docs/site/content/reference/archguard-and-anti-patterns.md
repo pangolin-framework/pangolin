@@ -56,9 +56,9 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `I18N_KEY_MISSING` | （`v0.4.0` 新增）設定 `Config.DefinedI18nKeys` 後，靜態掃描缺失的多語系翻譯鍵 | `//archguard:allow-dynamic-i18n reason=...` |
 | `MODULE_BRIDGE_ISOLATION` | （`v0.5.0` 新增）防止可選模組（如 `objecttags`、`objectversioning`）在獨立橋接包以外直接耦合其他選用模組 | 無 |
 | `MODULE_CONTRACT_MISSING` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）`modules/<name>/` 有 Go 程式卻未定義實作 `ModuleMetadata() module.Metadata` 的型別，防堵「只切資料夾不寫模組契約」 | 無 |
-| `MODULE_UNREGISTERED` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）定義了 `ModuleMetadata()` 卻未被 `modules/registry.go` 或根模組 `DependsOn()` 透過 `module.Of[...]` 註冊 | 無 |
+| `MODULE_UNREGISTERED` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）定義了 `ModuleMetadata()` 卻從未透過 `module.Of[...]` 註冊，也未在模組套件外以 `&m.Module{}` 作為根模組組裝（如 `StartRoot`、`ForRoot` 的 `[]any`） | `//archguard:allow-unregistered-module reason=...`（僅限刻意的選用／條件啟用模組） |
 | `MODULE_PRIVATE_IMPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止跨模組直接 import 他模組私有子套件（僅允許 `contracts` 或公開契約），並禁止外部直接 import 模組的 `infrastructure/` 或 `database/` | 無 |
-| `MODULE_PRIVATE_PORT_EXPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止模組在 `Export(...)` 洩漏私有持久化 Port（`*Repository`、`*Store`、`*DAO`） | 無 |
+| `MODULE_PRIVATE_PORT_EXPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止 `Export(...)` 匯出來自 `infrastructure/`、`database/`、`internal/` 的轉接器型別，或名稱為 `*Repository`／`*DAO` 的持久化 Port；`contracts/` 內的公開介面（如 `contracts.ObjectStore`）不受限制 | 無 |
 
 :::tip[New in v0.5.0]
 `pangolin new` 生成專案預設即內建 `archguard_test.go`（開啟 `EnforceModuleContracts: true`）、強化版 `AGENTS.md`（含第 0 條模組契約對照）與 `.github/copilot-instructions.md`，在 `go test ./...` 階段機械式攔截傳統 Go 切資料夾與越界匯出行為。

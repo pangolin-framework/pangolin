@@ -56,9 +56,9 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `I18N_KEY_MISSING` | （`v0.4.0` 新規）`Config.DefinedI18nKeys` 指定時、未定義の翻訳キーを静的検出 | `//archguard:allow-dynamic-i18n reason=...` |
 | `MODULE_BRIDGE_ISOLATION` | （`v0.5.0` 新規）オプションモジュール（`objecttags`・`objectversioning`）が独立ブリッジ以外で他オプションモジュールと直接結合することを禁止 | なし |
 | `MODULE_CONTRACT_MISSING` | （`v0.5.0` 新規、`EnforceModuleContracts: true`）`modules/<name>/` 配下に Go コードがあるのに `ModuleMetadata() module.Metadata` を実装する型が無い場合を検出 | なし |
-| `MODULE_UNREGISTERED` | （`v0.5.0` 新規、`EnforceModuleContracts: true`）`ModuleMetadata()` を定義したのに `modules/registry.go` やルートモジュールの `DependsOn()` へ `module.Of[...]` 登録されていないモジュールを検出 | なし |
+| `MODULE_UNREGISTERED` | （`v0.5.0` 新規、`EnforceModuleContracts: true`）`ModuleMetadata()` を定義したのに `module.Of[...]` で登録されず、モジュール外でルートモジュール（`StartRoot` や `ForRoot` の `[]any` 内の `&m.Module{}`）としても組み立てられていないモジュールを検出 | `//archguard:allow-unregistered-module reason=...`（意図的なオプション／条件付きモジュールのみ） |
 | `MODULE_PRIVATE_IMPORT` | （`v0.5.0` 新規、`EnforceModuleContracts: true`）他モジュールの非公開サブパッケージ（`contracts` 以外）への import、および外部からの `infrastructure/`・`database/` 直接 import を禁止 | なし |
-| `MODULE_PRIVATE_PORT_EXPORT` | （`v0.5.0` 新規、`EnforceModuleContracts: true`）`Export(...)` で内部永続化ポート（`*Repository`・`*Store`・`*DAO`）を漏洩させることを禁止 | なし |
+| `MODULE_PRIVATE_PORT_EXPORT` | （`v0.5.0` 新規、`EnforceModuleContracts: true`）`infrastructure/`・`database/`・`internal/` 由来のアダプタ型や `*Repository`／`*DAO` 永続化ポートの `Export(...)` を禁止。`contracts/` の公開インターフェース（例：`contracts.ObjectStore`）は対象外 | なし |
 
 :::tip[New in v0.5.0]
 `pangolin new` で生成されるプロジェクトには、`EnforceModuleContracts: true` を有効にした `archguard_test.go`、第 0 条モジュール契約対照入りの `AGENTS.md`、および `.github/copilot-instructions.md` が標準同梱され、`go test ./...` で従来の Go 流フォルダ分割を機械的に遮断します。

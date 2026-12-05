@@ -77,9 +77,10 @@ type Config struct {
 	// EnforceModuleContracts, when true, enforces panGOlin module-contract
 	// compliance across user business modules under ModuleRootDirs (default:
 	// ["modules"]). It catches plain-Go folder splitting that omits
-	// ModuleMetadata(), dead modules never wired via module.Of[...], cross-module
-	// imports of private subpackages, and modules exporting private persistence
-	// ports (*Repository, *Store, *DAO).
+	// ModuleMetadata(), dead modules never wired via module.Of[...] or root
+	// instantiation (escape: //archguard:allow-unregistered-module reason=...),
+	// cross-module imports of private subpackages, and Export(...) of
+	// infrastructure/database adapters or *Repository/*DAO ports.
 	EnforceModuleContracts bool
 	// ModuleRootDirs lists top-level directories containing user business
 	// modules when EnforceModuleContracts is enabled. Defaults to ["modules"].
@@ -1185,13 +1186,15 @@ func checkMissingI18nKeys(
 }
 
 type discoveredModule struct {
-	root       string // e.g. "modules"
-	name       string // e.g. "orders"
-	relDir     string // e.g. "modules/orders"
-	sampleFile string
-	hasMeta    bool
-	metaFile   string
-	metaLine   int
+	root              string // e.g. "modules"
+	name              string // e.g. "orders"
+	relDir            string // e.g. "modules/orders"
+	sampleFile        string
+	hasMeta           bool
+	metaFile          string
+	metaLine          int
+	metaType          string // receiver type name implementing ModuleMetadata (e.g. "Module")
+	allowUnregistered bool   // //archguard:allow-unregistered-module reason=... next to ModuleMetadata
 }
 
 func checkModuleContracts(
@@ -1240,12 +1243,16 @@ func checkModuleContracts(
 		// Inspect the module root package itself for ModuleMetadata() and Export().
 		if dirKey == relDir {
 			for _, pf := range byDir[dirKey] {
-				if line, found := findModuleMetadataMethod(fset, pf.file); found {
+				if line, typeName, found := findModuleMetadataMethod(fset, pf.file); found {
 					dm.hasMeta = true
 					dm.metaFile = pf.relSlash
 					dm.metaLine = line
+					dm.metaType = typeName
+					if hasDirectiveNearLine(fset, pf.file.Comments, line, "archguard:allow-unregistered-module") {
+						dm.allowUnregistered = true
+					}
 				}
-				checkModulePrivatePortExports(fset, pf, name, out)
+				checkModulePrivatePortExports(fset, pf, name, relDir, modulePath, out)
 			}
 		}
 	}
@@ -1321,13 +1328,13 @@ func checkModuleContracts(
 			})
 			continue
 		}
-		if !registered[relDir] {
+		if !registered[relDir] && !dm.allowUnregistered {
 			*out = append(*out, Violation{
 				Rule:        "MODULE_UNREGISTERED",
 				File:        dm.metaFile,
 				Line:        dm.metaLine,
-				Message:     fmt.Sprintf("module %q defines ModuleMetadata() but is never registered via module.Of[...] in modules/registry.go or a root module DependsOn()", dm.relDir),
-				Remediation: fmt.Sprintf("add module.Of[%s.Module]() to modules/registry.go (UserRoot.DependsOn) or run 'pangolin module add %s --preset service'", dm.name, dm.name),
+				Message:     fmt.Sprintf("module %q defines ModuleMetadata() but is never registered via module.Of[...] or instantiated as a root module (&%s.%s{}) outside its own package", dm.relDir, dm.name, dm.metaType),
+				Remediation: fmt.Sprintf("add module.Of[%s.%s]() to modules/registry.go (UserRoot.DependsOn) or a root module DependsOn(); for intentionally optional/conditional modules annotate ModuleMetadata with //archguard:allow-unregistered-module reason=...", dm.name, dm.metaType),
 			})
 		}
 	}
@@ -1379,7 +1386,7 @@ func resolveImportedModule(imp, modulePath string, cleanRoots []string) (relDir,
 	return "", "", false
 }
 
-func findModuleMetadataMethod(fset *token.FileSet, file *ast.File) (int, bool) {
+func findModuleMetadataMethod(fset *token.FileSet, file *ast.File) (int, string, bool) {
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || fn.Name == nil || fn.Name.Name != "ModuleMetadata" {
@@ -1391,19 +1398,27 @@ func findModuleMetadataMethod(fset *token.FileSet, file *ast.File) (int, bool) {
 		if fn.Type.Params != nil && len(fn.Type.Params.List) != 0 {
 			continue
 		}
-		resType := fn.Type.Results.List[0].Type
-		switch rt := resType.(type) {
+		matched := false
+		switch rt := fn.Type.Results.List[0].Type.(type) {
 		case *ast.SelectorExpr:
-			if rt.Sel != nil && rt.Sel.Name == "Metadata" {
-				return fset.Position(fn.Pos()).Line, true
-			}
+			matched = rt.Sel != nil && rt.Sel.Name == "Metadata"
 		case *ast.Ident:
-			if rt.Name == "Metadata" {
-				return fset.Position(fn.Pos()).Line, true
-			}
+			matched = rt.Name == "Metadata"
 		}
+		if !matched {
+			continue
+		}
+		recv := fn.Recv.List[0].Type
+		if star, ok := recv.(*ast.StarExpr); ok {
+			recv = star.X
+		}
+		typeName := "Module"
+		if ident, ok := recv.(*ast.Ident); ok {
+			typeName = ident.Name
+		}
+		return fset.Position(fn.Pos()).Line, typeName, true
 	}
-	return 0, false
+	return 0, "", false
 }
 
 func collectWiredModules(
@@ -1432,42 +1447,60 @@ func collectWiredModules(
 		return
 	}
 	ast.Inspect(pf.file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		// Match module.Of[alias.Module]()
-		if idx, ok := call.Fun.(*ast.IndexExpr); ok {
-			if sel, ok := idx.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Of" {
-				if argSel, ok := idx.Index.(*ast.SelectorExpr); ok {
-					if ident, ok := argSel.X.(*ast.Ident); ok {
-						if relDir, found := aliasToMod[ident.Name]; found {
-							registered[relDir] = true
-						}
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			// Root instantiation anywhere outside the module package:
+			// &alias.Module{} handed to StartRoot, returned from ForRoot, or
+			// collected in a []any root slice.
+			if s, ok := node.Type.(*ast.SelectorExpr); ok {
+				if ident, ok := s.X.(*ast.Ident); ok {
+					if relDir, found := aliasToMod[ident.Name]; found && s.Sel.Name == mods[relDir].metaType {
+						registered[relDir] = true
 					}
 				}
 			}
-		}
-		// Match StartRoot(..., &alias.Module{}) or ForRoot returning alias.Module
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "StartRoot" {
-			for _, arg := range call.Args {
-				ast.Inspect(arg, func(inner ast.Node) bool {
-					if s, ok := inner.(*ast.SelectorExpr); ok {
-						if ident, ok := s.X.(*ast.Ident); ok {
+		case *ast.CallExpr:
+			// module.Of[alias.Module]() typed dependency edge.
+			if idx, ok := node.Fun.(*ast.IndexExpr); ok {
+				if sel, ok := idx.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Of" {
+					if argSel, ok := idx.Index.(*ast.SelectorExpr); ok {
+						if ident, ok := argSel.X.(*ast.Ident); ok {
 							if relDir, found := aliasToMod[ident.Name]; found {
 								registered[relDir] = true
 							}
 						}
 					}
-					return true
-				})
+				}
+			}
+			// runtime.StartRoot(..., alias.New()) style root constructors.
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "StartRoot" {
+				for _, arg := range node.Args {
+					ast.Inspect(arg, func(inner ast.Node) bool {
+						if s, ok := inner.(*ast.SelectorExpr); ok {
+							if ident, ok := s.X.(*ast.Ident); ok {
+								if relDir, found := aliasToMod[ident.Name]; found {
+									registered[relDir] = true
+								}
+							}
+						}
+						return true
+					})
+				}
 			}
 		}
 		return true
 	})
 }
 
-func checkModulePrivatePortExports(fset *token.FileSet, pf parsedFile, modName string, out *[]Violation) {
+// privateAdapterSubpackages are module subpackages whose types are adapters
+// and must never cross the module boundary through Export(...).
+var privateAdapterSubpackages = map[string]bool{"infrastructure": true, "database": true, "internal": true}
+
+func checkModulePrivatePortExports(fset *token.FileSet, pf parsedFile, modName, modRelDir, modulePath string, out *[]Violation) {
+	modImport := modRelDir
+	if modulePath != "" {
+		modImport = modulePath + "/" + modRelDir
+	}
 	ast.Inspect(pf.file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -1478,34 +1511,56 @@ func checkModulePrivatePortExports(fset *token.FileSet, pf parsedFile, modName s
 			return true
 		}
 		for _, arg := range call.Args {
-			typeName := extractExportedTypeName(arg)
+			qualifier, typeName := extractExportedType(arg)
 			if typeName == "" {
 				continue
 			}
-			lower := strings.ToLower(typeName)
-			if strings.HasSuffix(lower, "repository") || strings.HasSuffix(lower, "repo") || strings.HasSuffix(lower, "store") || strings.HasSuffix(lower, "dao") {
-				line := fset.Position(arg.Pos()).Line
-				*out = append(*out, Violation{
-					Rule:        "MODULE_PRIVATE_PORT_EXPORT",
-					File:        pf.relSlash,
-					Line:        line,
-					Message:     fmt.Sprintf("module %q exports internal persistence type %q", modName, typeName),
-					Remediation: "keep repositories/stores module-private; Export only public application services, query ports, or contracts",
-				})
+			subpkg := ""
+			if qualifier != "" {
+				imp := pf.imports[qualifier]
+				switch {
+				case strings.HasPrefix(imp, modImport+"/"):
+					subpkg = strings.TrimPrefix(imp, modImport+"/")
+				case modulePath == "" && strings.Contains(imp, "/"+modRelDir+"/"):
+					subpkg = imp[strings.Index(imp, "/"+modRelDir+"/")+len(modRelDir)+2:]
+				}
 			}
+			firstSub := strings.SplitN(subpkg, "/", 2)[0]
+			if firstSub == "contracts" {
+				// Public contract types (e.g. contracts.ObjectStore) are always exportable.
+				continue
+			}
+			reason := ""
+			lower := strings.ToLower(typeName)
+			switch {
+			case privateAdapterSubpackages[firstSub]:
+				reason = fmt.Sprintf("adapter type %s.%s from private subpackage %q", qualifier, typeName, firstSub)
+			case strings.HasSuffix(lower, "repository") || strings.HasSuffix(lower, "dao"):
+				reason = fmt.Sprintf("persistence port %q", typeName)
+			}
+			if reason == "" {
+				continue
+			}
+			*out = append(*out, Violation{
+				Rule:        "MODULE_PRIVATE_PORT_EXPORT",
+				File:        pf.relSlash,
+				Line:        fset.Position(arg.Pos()).Line,
+				Message:     fmt.Sprintf("module %q exports %s", modName, reason),
+				Remediation: "keep infrastructure/database adapters and *Repository/*DAO ports module-private; Export only application services, query ports, or types declared in the module's contracts/ package",
+			})
 		}
 		return true
 	})
 }
 
-func extractExportedTypeName(expr ast.Expr) string {
+func extractExportedType(expr ast.Expr) (qualifier, name string) {
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
-		return ""
+		return "", ""
 	}
 	idx, ok := call.Fun.(*ast.IndexExpr)
 	if !ok {
-		return ""
+		return "", ""
 	}
 	t := idx.Index
 	for {
@@ -1517,10 +1572,13 @@ func extractExportedTypeName(expr ast.Expr) string {
 	}
 	switch v := t.(type) {
 	case *ast.SelectorExpr:
-		return v.Sel.Name
+		if ident, ok := v.X.(*ast.Ident); ok {
+			return ident.Name, v.Sel.Name
+		}
+		return "", v.Sel.Name
 	case *ast.Ident:
-		return v.Name
+		return "", v.Name
 	default:
-		return ""
+		return "", ""
 	}
 }

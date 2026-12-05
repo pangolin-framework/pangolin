@@ -28,7 +28,7 @@ This project was scaffolded with **panGOlin Framework** (profile: «%s»).
    - **Preferred command**: run «pangolin module add <name> --preset service» (or write «modules/<name>/module.go» and register «module.Of[m_<name>.Module]()» in «modules/registry.go» under «UserRoot.DependsOn()»).
    - **Strict visibility & export discipline**:
      - Export ONLY public Application Services, Query Ports, or «modules/<name>/contracts» types via «Export(...)».
-     - **NEVER export private persistence adapters/ports** («*Repository», «*Store», «*DAO») — keep them module-private.
+     - **NEVER export adapters from «infrastructure/» / «database/» or any «*Repository» / «*DAO» port** — keep persistence module-private (public contract interfaces such as «contracts.ObjectStore» are fine).
      - **NEVER import another module's private subpackages** («infrastructure/», «database/», «internal/», «domain/», «application/»); cross-module dependencies MUST declare «DependsOn()» + «module.Of[...]» and import only «modules/<other>/contracts» or exported interfaces.
 
    **WRONG (Plain Go habit — FAILS «archguard_test.go»)**:
@@ -94,7 +94,7 @@ Always read and follow `+"`AGENTS.md`"+` at the repository root before creating 
 
 1. **Never treat panGOlin as plain Go utility packages**: every new business domain MUST live under `+"`modules/<name>/`"+` and implement `+"`ModuleMetadata() module.Metadata`"+`, `+"`DependsOn() []module.Ref`"+`, and `+"`Configure(b module.RootBuilder) error`"+`, registered via `+"`module.Of[m_<name>.Module]()`"+` in `+"`modules/registry.go`"+`.
 2. **Never copy `+"`internal/`"+` for new domains**: `+"`internal/`"+` holds only the root starter demo (`+"`books`"+`). Prefer `+"`pangolin module add <name> --preset service`"+`.
-3. **Never export private repositories/stores** (`+"`*Repository`"+`, `+"`*Store`"+`, `+"`*DAO`"+`) from `+"`Export(...)`"+`, and **never import another module's private subpackages** (`+"`infrastructure/`"+`, `+"`database/`"+`, `+"`internal/`"+`).
+3. **Never export persistence adapters** (types from `+"`infrastructure/`"+` or `+"`database/`"+`, or any `+"`*Repository`"+` / `+"`*DAO`"+`) from `+"`Export(...)`"+`, and **never import another module's private subpackages** (`+"`infrastructure/`"+`, `+"`database/`"+`, `+"`internal/`"+`). Optional modules that are intentionally not registered must carry `+"`//archguard:allow-unregistered-module reason=...`"+`.
 4. **Always use `+"`persistence/uow`"+` + `+"`database.Current(ctx)`"+`** — never call `+"`sql.Open`"+`, `+"`pgxpool.New`"+`, or `+"`BeginTx`"+` in business modules.
 5. **Never delete, skip, or weaken `+"`archguard_test.go`"+`**. Run `+"`go test ./...`"+` and fix every reported `+"`archguard`"+` violation.
 `, projectName)
