@@ -1,0 +1,91 @@
+---
+title: Using Integration Events (Versioned Event Contracts)
+description: Learn the standard Event Envelope structure through a dependency-free example and understand why cross-process events must use the two-phase "same-transaction Outbox → Broker → Inbox deduplication" pattern.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/event-envelope.go';
+
+> **Where You Are in the Architecture**: `Inside Application Write Transaction →` **`[ Build Versioned distributed.Envelope → Write to Outbox ]`** `→ Worker Delivers to NATS JetStream → Consumer Inbox Deduplicates & Processes`
+>
+> **Recommended Prerequisite**: Understand transaction boundaries in [Unit of Work](../data/unit-of-work.md). The basic example on this page **does not require NATS or a database**.
+
+## Why Not Call `nats.Publish(...)` Directly Inside a Service?
+
+After "creating a book" succeeds, you may want to update a search index, send a notification email, or notify another microservice. Many developers call `nats.Publish(...)` right after writing to the DB in `CreateBook`—which immediately causes the **"Dual-Write Problem"** in production:
+
+- **Case A (Publish before Commit)**: The NATS message is sent, and a millisecond later the DB commit fails and rolls back → downstream services receive a phantom event for a book that never existed!
+- **Case B (Commit before Publish)**: The DB write succeeds, and right before `nats.Publish` runs, the network blips or the pod restarts → the data is persisted, but the notification vanishes forever!
+
+panGOlin solves the dual-write problem completely with a **standardized Event Envelope + Outbox / Inbox pattern**:
+
+```text
+[Same Business DB Transaction]                    [Independent Background Dispatcher]        [Downstream Consumer]
+  1. INSERT INTO books ...                     3. Outbox Worker claims via short tx       5. Inbox Receiver verifies signature &
+  2. INSERT INTO outbox (Envelope)  ──Commit─▶ 4. Sends to NATS JetStream outside tx ───▶    persists/deduplicates before ACK
+     (All-or-nothing, never split!)               (Marks sent only after durable ACK)     6. Inbox Worker processes inside same tx
+```
+
+---
+
+## 1. Build and Encode/Decode a Standard Event Hands-On (No NATS Required)
+
+Change into **`pangolin/examples/basics`** in the example repository and run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./event-envelope
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./event-envelope
+```
+
+</TabItem>
+</Tabs>
+
+Expected output:
+
+```text
+event-1 / bookstore.book_created / schema 1
+{"id":"book-1","title":"Go in Action"}
+```
+
+Full source code (demonstrating Envelope creation, encoding, and decoding):
+
+<CodeBlock language="go" title="examples/basics/event-envelope/main.go">{source}</CodeBlock>
+
+---
+
+## 2. Causal Meaning of Each Field in `distributed.Envelope`
+
+| Field | Purpose & Rules | Why Can't It Be Omitted? |
+|---|---|---|
+| `ID` | Globally stable unique identifier for this event | Retries must **preserve the original ID** so downstream Inboxes can deduplicate by `(consumer_group, event_id)`. |
+| `Type`, `SchemaVersion` | Semantic event name and payload version (e.g., `bookstore.book_created` + `1`) | Allows the system to evolve over time **without breaking older consumers**; published versions are never mutated in place. |
+| `TenantID`, `ScopeKind`, `ScopeID` | Trusted resource owner of this operation | Must be populated from a verified [Scope context](../security/multi-tenancy.md) (**event fields alone never grant permissions**; consumers still re-authorize at execution time). |
+| `OccurredAt` | UTC timestamp when the event occurred | Aids ordering, debugging, and audit reconciliation. |
+| `CorrelationID`, `CausationID` | Links the entire request chain (Correlation) and immediate trigger (Causation) | Traces "which request caused this event" across asynchronous service boundaries. |
+| `Producer`, `Payload` | Publishing module name and versioned JSON payload | Consumers verify producer identity through trusted Broker connections/ACLs rather than trusting self-reported fields alone. |
+
+---
+
+## 3. Practical Operation and NATS JetStream Adapter Essentials
+
+1. **Strict Schema Validation in Registry**: When using the generic Outbox/Inbox, explicitly register every `distributed.Schema{Type, Version, Required, Validate}` in `distributed.Registry`; unregistered or invalid events are rejected at write or receive time.
+2. **Broker ACK ≠ Business Completion**: `events/nats` connects via `Connect`, provisions `FileStorage` streams via `Provision`, and awaits JetStream persistence confirmation in `Send`. Remember: **a publish ACK only means the Broker durably accepted the message—it does not mean downstream consumers have finished processing it**.
+3. **Two-Phase Consumption Guarantee**: After `Subscribe` / `Next` receives a message, the generic Inbox Receiver validates the full Envelope and persists it to the Inbox table before sending ACK to NATS; then an independent Inbox Worker executes business logic and marks the record `processed` within the same business transaction.
+4. **Connection Ownership & Recovery**: `stream`, `subject`, and `durable consumer` settings must match consistently, and the connection must be closed by its single owning module after shutdown draining. In the current release, if the Broker connection drops, recovery occurs via process restart—the framework does not automatically rerun business callbacks in the background.
+
+> Want to experience a complete end-to-end API + NATS + Worker event flow? Run the **[Bookstore Tutorial](../tutorials/bookstore.md)** (the demo automatically provisions the dedicated `BOOKSTORE_DEMO` stream).
+
+## Next Steps
+
+Head to **[Assembling Reliable Event Delivery](reliable-delivery.md)** for a drop-in `setup/events.go` assembly file and a deep dive into Local Events, Outbox Workers, Inbox Workers, and capacity backpressure.

@@ -53,13 +53,20 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `DATAFILTER_SOFT_DELETE_ESCAPE` | Scans raw SQL `SELECT`/`UPDATE` against `SoftDeleteTables` for missing `deleted_at` conditions in `WHERE`/`ON` (strips SQL comments and blocks `SELECT deleted_at` spoofing) | `//archguard:allow-soft-delete-escape reason=...` |
 | `SEED_NO_DIALECT_SQL` | Forbids hardcoding dialect-specific SQL (`$1` + `ON CONFLICT`, `INSERT IGNORE`, `INSERT OR IGNORE`) inside seed files | `//archguard:allow-dialect-sql reason=...` |
 | `PERMISSION_UNDEFINED` | (New in `v0.3.0`) When `Config.DefinedPermissions` is set (e.g., `policyRegistry.Codes()`), flags undeclared permission strings in `policy.Require` and `.Authorize` calls | `//archguard:allow-dynamic-permission reason=...` |
+| `I18N_KEY_MISSING` | (New in `v0.4.0`) When `Config.DefinedI18nKeys` is set, statically flags missing localization keys | `//archguard:allow-dynamic-i18n reason=...` |
+| `MODULE_BRIDGE_ISOLATION` | (New in `v0.5.0`) Keeps optional modules (`objecttags`, `objectversioning`) decoupled from sibling optional modules outside dedicated bridge packages | None |
+| `MODULE_CONTRACT_MISSING` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Flags any `modules/<name>/` directory containing Go code with no type implementing `ModuleMetadata() module.Metadata` | None |
+| `MODULE_UNREGISTERED` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Flags modules defining `ModuleMetadata()` that are never wired via `module.Of[...]` nor instantiated as a root module (`&m.Module{}` in `StartRoot` or a `ForRoot` `[]any`) outside their own package | `//archguard:allow-unregistered-module reason=...` (intentionally optional/conditional modules only) |
+| `MODULE_PRIVATE_IMPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids sibling modules from importing private subpackages (only `contracts` allowed) and forbids external packages from importing a module's `infrastructure/` or `database/` directly | None |
+| `MODULE_PRIVATE_PORT_EXPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids `Export(...)` of adapter types from `infrastructure/`, `database/`, or `internal/`, and of `*Repository` / `*DAO` persistence ports; public interfaces in `contracts/` (e.g. `contracts.ObjectStore`) stay exportable | None |
 
-:::tip[New in v0.3.0]
-`v0.3.0` closes `v0.2.0` audit bypasses (aliased imports, function values such as `open := sql.Open`, SQL comment injection, and `SELECT deleted_at` projection spoofing), requires non-empty `reason=...` on every escape directive, and adds `PERMISSION_UNDEFINED` static permission-code checking.
+:::tip[New in v0.5.0]
+Projects scaffolded with `pangolin new` now ship a pre-wired `archguard_test.go` (`EnforceModuleContracts: true`), an upgraded `AGENTS.md` (with Rule 0 module-contract examples), and `.github/copilot-instructions.md` so `go test ./...` mechanically blocks plain-Go folder splitting and over-exporting.
 :::
 
 ## 2. Common Anti-Patterns Quick Reference
 
+- **Anti-Pattern #0 — Treating panGOlin as plain Go utility packages (splitting folders without implementing the Module Contract)**: Never drop new business domains into `internal/` or wire `NewRepo`/`NewService` manually in `main.go`. Always create `modules/<name>/module.go` (prefer `pangolin module add <name> --preset service`) implementing `ModuleMetadata()`, `DependsOn()`, and `Configure()`, register it in `modules/registry.go`, and never `Export` private repositories.
 - **Bypassing UOW to touch the DB pool/transaction directly**: Use `UnitOfWorkManager.Within` + `database.Current(ctx)` instead.
 - **Trusting `tenant_id` from a request DTO as the Owner**: Use `database.CurrentOwner(ctx)` or `database.ResolveOwner(ctx, hint)`.
 - **Trying to disable Tenant/Scope isolation with `datafilter.Disable`**: Tenant/Scope is a security boundary and cannot be disabled; cross-tenant work must use an independently authorized top-level operation and `ScopeBinder`.

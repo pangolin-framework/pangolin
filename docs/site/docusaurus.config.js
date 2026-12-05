@@ -92,7 +92,17 @@ module.exports = {
     };
   }],
   themeConfig: {
-    image: 'img/social-card.svg',
+    image: 'img/social-card.jpg',
+    metadata: [
+      {
+        name: 'keywords',
+        content: 'panGOlin, Go, Golang, modular monolith, Go framework, dependency injection, unit of work, multi-tenant, PostgreSQL RLS, outbox, inbox, workflow, saga, clean architecture',
+      },
+      {name: 'twitter:card', content: 'summary_large_image'},
+      {property: 'og:type', content: 'website'},
+      {property: 'og:image:width', content: '1200'},
+      {property: 'og:image:height', content: '630'},
+    ],
     colorMode: {defaultMode: 'light', respectPrefersColorScheme: false},
     navbar: {
       title: 'panGOlin', logo: {alt: 'panGOlin Framework', src: 'img/logo.svg'},

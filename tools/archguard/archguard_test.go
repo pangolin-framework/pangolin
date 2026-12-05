@@ -59,6 +59,18 @@ func badSeed(e E) {
 	e.Exec("INSERT INTO categories(code) VALUES ($1) ON CONFLICT DO NOTHING")
 }
 `)
+	write("modules/objecttags/bad.go", `package objecttags
+import _ "example.com/app/modules/sharelink"
+`)
+	write("modules/objecttags/sharelink/ok.go", `package sharelink
+import _ "example.com/app/modules/sharelink"
+`)
+	write("modules/objectversioning/bad.go", `package objectversioning
+import _ "example.com/app/platform/blob"
+`)
+	write("modules/objectversioning/blob/ok.go", `package blob
+import _ "example.com/app/platform/blob"
+`)
 	violations, err := archguard.Check(archguard.Config{
 		RootDir:          root,
 		ModulePath:       "example.com/app",
@@ -92,6 +104,9 @@ func badSeed(e E) {
 	}
 	if gotRules["SEED_NO_DIALECT_SQL"] != 1 {
 		t.Fatalf("expected 1 SEED_NO_DIALECT_SQL, got %+v", gotRules)
+	}
+	if gotRules["MODULE_BRIDGE_ISOLATION"] != 2 {
+		t.Fatalf("expected 2 MODULE_BRIDGE_ISOLATION, got %+v", gotRules)
 	}
 }
 
@@ -224,5 +239,258 @@ func (emb *Embedded) exercise(ctx context.Context, a Authz, sp ScopeProv, loc Lo
 	// Empty RootDir error path.
 	if _, err := archguard.Check(archguard.Config{}); err == nil {
 		t.Fatal("expected error for empty RootDir")
+	}
+}
+
+func TestEnforceModuleContracts(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Plain Go folder without ModuleMetadata() -> MODULE_CONTRACT_MISSING.
+	write("modules/fake/service.go", `package fake
+type Service struct{}
+`)
+
+	// 2. Module with ModuleMetadata() but never wired via module.Of[...] -> MODULE_UNREGISTERED.
+	write("modules/orphan/module.go", `package orphan
+import "github.com/pangolin-framework/pangolin/kernel/module"
+type Module struct{}
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "orphan"} }
+`)
+
+	// 3. Registered module exporting private repository port -> MODULE_PRIVATE_PORT_EXPORT.
+	write("modules/orders/contracts/contracts.go", `package contracts
+type OrderDTO struct{ ID string }
+`)
+	write("modules/orders/infrastructure/repo.go", `package infrastructure
+type OrderRepository struct{}
+`)
+	write("modules/orders/module.go", `package orders
+import (
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	"example.com/shop/modules/orders/infrastructure"
+)
+type OrderService struct{}
+type Module struct{}
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "orders"} }
+func (m *Module) Configure(b module.RootBuilder) error {
+	return module.Register(b.Services()).
+		Export(
+			module.Service[*OrderService](),
+			module.Contract[infrastructure.OrderRepository](),
+		).Err()
+}
+`)
+
+	// 4. Sibling module importing contracts (allowed) AND private infrastructure (forbidden).
+	write("modules/billing/module.go", `package billing
+import (
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	_ "example.com/shop/modules/orders/contracts"
+	_ "example.com/shop/modules/orders/infrastructure"
+)
+type Module struct{}
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "billing"} }
+`)
+
+	// 5. Direct StartRoot registration path.
+	write("modules/direct/module.go", `package direct
+type Metadata struct{}
+type Module struct{}
+func (m *Module) ModuleMetadata() Metadata { return Metadata{} }
+`)
+
+	// 6. Registry wiring orders & billing via module.Of[...].
+	write("modules/registry.go", `package modules
+import (
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	m_billing "example.com/shop/modules/billing"
+	m_orders "example.com/shop/modules/orders"
+)
+type UserRoot struct{}
+func (UserRoot) DependsOn() []module.Ref {
+	return []module.Ref{
+		module.Of[m_orders.Module](),
+		module.Of[m_billing.Module](),
+	}
+}
+`)
+
+	// 7. External app wiring direct via StartRoot (valid) and importing orders/infrastructure (forbidden).
+	write("internal/app/app.go", `package app
+import (
+	"github.com/pangolin-framework/pangolin/kernel/runtime"
+	m_direct "example.com/shop/modules/direct"
+	_ "example.com/shop/modules/orders/infrastructure"
+)
+func boot() { _ = runtime.StartRoot(nil, nil, &m_direct.Module{}) }
+`)
+
+	violations, err := archguard.Check(archguard.Config{
+		RootDir:                root,
+		ModulePath:             "example.com/shop",
+		EnforceModuleContracts: true,
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	counts := map[string]int{}
+	for _, v := range violations {
+		counts[v.Rule]++
+	}
+	if counts["MODULE_CONTRACT_MISSING"] != 1 {
+		t.Fatalf("expected 1 MODULE_CONTRACT_MISSING, got %+v (%v)", counts, violations)
+	}
+	if counts["MODULE_UNREGISTERED"] != 1 {
+		t.Fatalf("expected 1 MODULE_UNREGISTERED, got %+v (%v)", counts, violations)
+	}
+	if counts["MODULE_PRIVATE_IMPORT"] != 2 {
+		t.Fatalf("expected 2 MODULE_PRIVATE_IMPORT, got %+v (%v)", counts, violations)
+	}
+	if counts["MODULE_PRIVATE_PORT_EXPORT"] != 1 {
+		t.Fatalf("expected 1 MODULE_PRIVATE_PORT_EXPORT, got %+v (%v)", counts, violations)
+	}
+}
+
+// TestModuleContractsNoFalsePositives pins the refined boundaries: public
+// contract types named *Store and legitimately composed root modules must
+// pass, while adapter-package exports and unannotated dead modules still fail.
+func TestModuleContractsNoFalsePositives(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Allowed: contracts.ObjectStore, root-level FileStore and GitRepo service names.
+	write("modules/blob/contracts/contracts.go", "package contracts\ntype ObjectStore interface{ Put() }\n")
+	write("modules/blob/module.go", `package blob
+import (
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	"example.com/shop/modules/blob/contracts"
+)
+type FileStore struct{}
+type GitRepo struct{}
+type Module struct{}
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "blob"} }
+func (m *Module) Configure(b module.RootBuilder) error {
+	return module.Register(b.Services()).Export(
+		module.Contract[contracts.ObjectStore](),
+		module.Service[*FileStore](),
+		module.Service[*GitRepo](),
+	).Err()
+}
+`)
+
+	// Still forbidden: adapter from infrastructure/ even without a *Repository name,
+	// and a root-package *Repository / *DAO port.
+	write("modules/ledger/infrastructure/store.go", "package infrastructure\ntype Store struct{}\n")
+	write("modules/ledger/module.go", `package ledger
+import (
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	"example.com/shop/modules/ledger/infrastructure"
+)
+type LedgerRepository struct{}
+type AuditDAO struct{}
+type Module struct{}
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "ledger"} }
+func (m *Module) Configure(b module.RootBuilder) error {
+	return module.Register(b.Services()).Export(
+		module.Service[*infrastructure.Store](),
+		module.Service[*LedgerRepository](),
+		module.Service[*AuditDAO](),
+	).Err()
+}
+`)
+
+	// Registered through a ForRoot-style []any root slice (composite literal).
+	write("modules/worker/module.go", `package worker
+import "github.com/pangolin-framework/pangolin/kernel/module"
+type Root struct{}
+func (Root) ModuleMetadata() module.Metadata { return module.Metadata{Name: "worker"} }
+`)
+
+	// Intentionally optional module with a justified escape directive.
+	write("modules/beta/module.go", `package beta
+import "github.com/pangolin-framework/pangolin/kernel/module"
+type Module struct{}
+//archguard:allow-unregistered-module reason=enabled only by the beta worker binary
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "beta"} }
+`)
+
+	// Directive without a reason does not exempt the module.
+	write("modules/dead/module.go", `package dead
+import "github.com/pangolin-framework/pangolin/kernel/module"
+type Module struct{}
+//archguard:allow-unregistered-module
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "dead"} }
+`)
+
+	// A composite literal of a non-module type must not count as registration.
+	write("modules/notes/module.go", `package notes
+import "github.com/pangolin-framework/pangolin/kernel/module"
+type Input struct{}
+type Module struct{}
+func (m *Module) ModuleMetadata() module.Metadata { return module.Metadata{Name: "notes"} }
+`)
+
+	write("modules/registry.go", `package modules
+import (
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	m_blob "example.com/shop/modules/blob"
+	m_ledger "example.com/shop/modules/ledger"
+	m_notes "example.com/shop/modules/notes"
+	m_worker "example.com/shop/modules/worker"
+)
+type UserRoot struct{}
+func (UserRoot) DependsOn() []module.Ref {
+	return []module.Ref{module.Of[m_blob.Module](), module.Of[m_ledger.Module]()}
+}
+func ForRoot() []any { return []any{&UserRoot{}, m_worker.Root{}} }
+var _ = m_notes.Input{}
+`)
+
+	violations, err := archguard.Check(archguard.Config{
+		RootDir:                root,
+		ModulePath:             "example.com/shop",
+		EnforceModuleContracts: true,
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	counts := map[string]int{}
+	unregistered := map[string]bool{}
+	for _, v := range violations {
+		counts[v.Rule]++
+		if v.Rule == "MODULE_UNREGISTERED" {
+			unregistered[v.File] = true
+		}
+		if v.Rule == "MODULE_PRIVATE_PORT_EXPORT" && strings.HasPrefix(v.File, "modules/blob/") {
+			t.Fatalf("false positive on public contract/service export: %v", v)
+		}
+	}
+	if counts["MODULE_PRIVATE_PORT_EXPORT"] != 3 {
+		t.Fatalf("expected 3 MODULE_PRIVATE_PORT_EXPORT (ledger only), got %+v (%v)", counts, violations)
+	}
+	if len(unregistered) != 2 || !unregistered["modules/dead/module.go"] || !unregistered["modules/notes/module.go"] {
+		t.Fatalf("expected MODULE_UNREGISTERED only for dead and notes, got %v (%v)", unregistered, violations)
+	}
+	if counts["MODULE_CONTRACT_MISSING"] != 0 || counts["MODULE_PRIVATE_IMPORT"] != 0 {
+		t.Fatalf("unexpected contract/import violations: %+v (%v)", counts, violations)
 	}
 }

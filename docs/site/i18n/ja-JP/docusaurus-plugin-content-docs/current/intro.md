@@ -49,7 +49,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
 ```
 
-1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.4.0` パッケージを導入します。
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.5.0` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
 3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
@@ -64,14 +64,15 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## 本バージョン（v0.4.0）のサポート状況
+## 本バージョン（v0.5.0）のサポート状況
 
-このドキュメントは **panGOlin Framework v0.4.0** に対応しています（リリース済みの `v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています）。
+このドキュメントは **panGOlin Framework v0.5.0** 正式リリースに対応しています（リリース済みの `v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています）。
 
 - **v0.1.0 基盤機能**：Root モジュール組み立てとコンストラクタ DI、階層化設定とグレースフルシャットダウン、UOW（`Required` / `RequiresNew`）および高レベル `CommandResult` / `QueryResult`、PostgreSQL / MySQL / SQLite 中立データアクセス、拡張可能な認証とマルチテナント / オプションの組織ガバナンス、Local Event と Outbox / Inbox 信頼配信、永続バックグラウンドジョブ（Jobs）とキャパシティバックプレッシャー、OpenTelemetry 可観測性とヘルスチェック、階層化 Settings / Features / Scoped Cache、オプションの SignalR リアルタイム通信、および `pangolin` CLI。
 - **v0.2.0 の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
 - **v0.3.0 の新機能と `v0.2.0` 不具合修正**：[組み込み認証モジュール概要](security/auth-modules/overview.md)（[アカウントとログイン](security/auth-modules/accounts.md)、[OIDC](security/auth-modules/oidc.md)、[API Key](security/auth-modules/api-keys.md)、[デバイス鍵](security/auth-modules/device-login.md)）、[永続キーリング（`security/keyring`）](security/keyring.md)、[シングルテナント設定](security/single-tenant.md)、[権限定義レジストリとカスタムロール](security/authorization.mdx)、[暗号化永続設定と設定ロック](platform/settings.mdx)、[HTTP セキュリティ強化と SPA](security/http-hardening.md)、[API バージョニングと OpenAPI](security/api-versioning.md)、および [18 件の `v0.2.0` 監査不具合修正（`PGL-001`–`PGL-018`）とアップグレードガイド](reference/upgrading.md)。
 - **v0.4.0 の新機能（分散インフラと SaaS 運用）**：[Typed / Batch / Ephemeral キャッシュと独立 `platform/cache/redis` サブモジュール](platform/cache.md)、[分散ロック（Memory / PG Advisory Lock / Redis Lua + Fencing Token）](platform/distributed-locks-and-redis.md)、[多次元レート制限とログイン総当たり防御](platform/rate-limiting.md)、[実行時 i18n（VFS + DB 上書き + `archguard` 静的キー検査）とテナントタイムゾーン](platform/i18n-and-timezones.md)、[エディション／プラン管理（`platform/features`）](platform/features.md)、[Blob コンテナストレージ（Local + 独立 `platform/blob/s3` + クォータと孤立ファイル GC）](platform/blob-storage.md)、[監査 SHA-256 ハッシュチェーン／検証後アーカイブ／クエリエクスポートと標準ライブラリ 5 フィールド Cron](platform/jobs.md)、および [Outgoing Webhooks（SSRF 防御／署名鍵ローテーション）と Share Links](platform/webhooks-and-sharelinks.md)。
+- **v0.5.0 の新機能（業務ドキュメント・ワークフロー・マルチサービス展開）**：[宣言的ステートマシンと 3 DB 遷移履歴（`platform/statemachine`）](platform/state-machine.md)、[3 DB アトミック採番とオドメーター発番（`platform/sequence` + `modules/serialnumber`、`OverflowTiers` 対応）](platform/serial-numbers.md)、[オブジェクトタグと独立 ShareLink ブリッジ（`modules/objecttags`）](modules/object-tags.md)、[オブジェクトバージョン管理・正規化重複排除・Blob 上書き保持ブリッジ（`modules/objectversioning`）](modules/object-versioning.md)、[DB 駆動ワークフローエンジンとイベント駆動 Saga（`modules/workflow` + `modules/processmanager`）](modules/workflow-and-saga.md)、および [署名付き Context 伝播・動的定義ストア・Per-Tenant DB ルーティング・エンティティ拡張（`ExtraProperties`）](platform/multi-service-and-tenant-db.md)。
 - **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 
 ---

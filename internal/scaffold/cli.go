@@ -24,7 +24,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/module"
 )
 
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 type commandError struct {
 	message string
@@ -307,6 +307,12 @@ func (c CLI) newProject(args []string) error {
 		return err
 	}
 	if err = writeFile(filepath.Join(stage, "AGENTS.md"), []byte(generatedProjectAgentsMD(name, profile, realtime))); err != nil {
+		return err
+	}
+	if err = writeFile(filepath.Join(stage, ".github", "copilot-instructions.md"), []byte(generatedCopilotInstructionsMD(name))); err != nil {
+		return err
+	}
+	if err = writeFile(filepath.Join(stage, "archguard_test.go"), []byte(generatedArchguardTest(name))); err != nil {
 		return err
 	}
 	p := Project{Name: name, Version: Version, Profile: profile, Realtime: realtime, Modules: map[string][]string{"persistence": {}, "authorization": {}, "bookstore": {"persistence", "authorization"}}}

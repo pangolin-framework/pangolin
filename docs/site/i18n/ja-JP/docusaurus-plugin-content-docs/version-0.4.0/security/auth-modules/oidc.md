@@ -1,0 +1,249 @@
+---
+title: OIDC 外部ログイン（modules/identity/oidc）
+sidebar_label: OIDC 外部ログイン
+description: 独立サブモジュール modules/identity/oidc の導入、4400002 マイグレーション、KeyRing 暗号化による動的 Provider 管理、Auth-Code + PKCE と未紐付け create/bind HTTP 実装、IdP グループロール同期を完全解説します。
+---
+
+> **アーキテクチャ上の位置づけ**：`ユーザーが Google / 企業 SSO をクリック →` **`[ modules/identity/oidc（Auth-Code + PKCE + 動的 Provider + グループ同期）]`** `→ modules/identity が標準トークンを発行`
+>
+> **前提のおすすめ**：先に[永続キーリング（KeyRing）](../keyring.md)と[アカウントとログイン](accounts.md)を完了してください。
+
+:::tip[New in v0.3.0]
+`modules/identity/oidc` は **v0.3.0** で追加された**独立 Go サブモジュール**です。外部 SSO を使わないアプリのルート `go.mod` から `golang.org/x/oauth2` と `github.com/coreos/go-oidc/v3` を隔離します。
+:::
+
+## なぜ「メールアドレスが一致したら自動統合」をしてはいけないのか？
+
+OIDC コールバックで `id_token.email == local_user.email` だけを見て既存ローカルアカウントへ自動統合すると、メール検証が緩い IdP を悪用して他人のローカルアカウントを乗っ取られる危険があります。
+
+`modules/identity/oidc` は安全な明示的 2 段階 **Unbound `create`／`bind` フロー** を採用しています：
+
+```text
+1. GET /auth/oidc/{provider}/start
+      └─► oidcSvc.BeginAuth(ctx, tenantID, providerID)
+          使い捨て state + nonce + PKCE code_verifier (S256) を生成し IdP 認可画面へリダイレクト
+
+2. GET /auth/oidc/{provider}/callback?state=...&code=...
+      └─► oidcSvc.HandleCallback(ctx, tenantID, providerID, state, code, ip, ua)
+          ├─ state/nonce 検証、PKCE verifier でトークン交換、ID Token 署名検証
+          ├─ [紐付け済み (tenant, provider, sub)]
+          │     ➜ IdP グループを panGOlin ロールへ同期
+          │     ➜ CallbackAuthenticated + 標準 AuthTokens を返却
+          └─ [未紐付け]
+                ➜ 短命の使い捨て LinkTicket を発行（Status == CallbackUnbound）
+                ├─ 「新規アカウント作成」選択 ➜ POST /auth/oidc/complete-create（CompleteUnboundCreate）
+                └─ 「既存アカウントへ紐付け」選択 ➜ 既存アカウントでログイン後 ➜ POST /auth/oidc/complete-bind（CompleteUnboundBind）
+```
+
+---
+
+## ステップ 1：独立サブモジュールの追加とマイグレーション（`4400002_identity_oidc.sql`）
+
+```bash
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc
+```
+
+`4400001_identity.sql` の後に `oidc.MigrationsFor(dialect.Engine)` を適用します：
+
+```go title="OIDC マイグレーションを 3DB マイグレーション一覧へ追加 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+
+	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	"github.com/pangolin-framework/pangolin/modules/identity/oidc"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+)
+
+func migrateIdentityWithOIDC(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) error {
+	sources := migration.JoinFS(map[string]fs.FS{
+		"identity":      iddb.MigrationsFor(dialect.Engine),
+		"identity_oidc": oidc.MigrationsFor(dialect.Engine),
+	})
+	runner, err := migration.New(adminDB, dialect, sources, 4400001, 5000000)
+	if err != nil {
+		return err
+	}
+	return runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "identity", Directory: "identity"},
+		{Module: "identity_oidc", Directory: "identity_oidc"},
+	})
+}
+```
+
+---
+
+## ステップ 2：`oidc.Service` の組み立てと動的 Provider 登録
+
+```go title="OIDC Service の構築とテナント別動的 Provider の登録 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/identity/oidc"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupOIDC(
+	ctx context.Context,
+	db *sql.DB,
+	dialect dbport.Dialect,
+	idSvc *modid.Service,
+	enc keyring.EnvelopeEncryptor,
+	roleStore policy.GrantStore, // グループロール同期が不要なら nil
+) (*oidc.Service, error) {
+	// 1. 3DB 対応の OIDC Store を作成
+	store, err := oidc.NewDBStore(db, dialect)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. OIDC Service を作成
+	svc, err := oidc.NewService(oidc.Config{
+		Store:     store,
+		Identity:  idSvc,
+		Encryptor: enc,       // keyring.PurposeOIDCSecret で client_secret を自動暗号化
+		RoleStore: roleStore, // OIDC ログインごとに GroupRoleMap に従ってロールを自動同期
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. 例：テナント "acme" 向けに動的 OIDC Provider を登録（実運用では管理画面から実行）
+	_, err = svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		TenantID:     "acme",
+		ID:           "google",
+		Name:         "Google Workspace",
+		IssuerURL:    "https://accounts.google.com",
+		ClientID:     "123456.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-your-secret-from-env", // 自動暗号化保存；JSON 応答には一切出力されません
+		RedirectURL:  "https://app.example.com/auth/oidc/google/callback",
+		Scopes:       []string{"openid", "email", "profile"},
+		GroupClaim:   "groups",
+		GroupRoleMap: map[string]string{
+			"eng-admins": "role-admin", // IdP グループ "eng-admins" を panGOlin ロール "role-admin" へ同期
+		},
+		Enabled: true,
+	})
+	return svc, err
+}
+```
+
+---
+
+## ステップ 3：開始・コールバック・未紐付け `create`/`bind` の HTTP ハンドラー実装
+
+```go title="OIDC 開始・コールバック・新規作成・既存紐付けの 4 エンドポイントをマウント ✅"
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"github.com/pangolin-framework/pangolin/modules/identity/oidc"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
+	// 1. 外部ログイン開始：IdP 認可画面へリダイレクト
+	mux.HandleFunc("GET /auth/oidc/{provider}/start", func(w http.ResponseWriter, r *http.Request) {
+		tenantID := r.URL.Query().Get("tenant_id")
+		res, err := oidcSvc.BeginAuth(r.Context(), tenantID, r.PathValue("provider"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, res.AuthURL, http.StatusFound)
+	})
+
+	// 2. IdP コールバック処理：紐付け済みなら Tokens、未紐付けなら LinkTicket を返却
+	mux.HandleFunc("GET /auth/oidc/{provider}/callback", func(w http.ResponseWriter, r *http.Request) {
+		tenantID := r.URL.Query().Get("tenant_id")
+		state := r.URL.Query().Get("state")
+		code := r.URL.Query().Get("code")
+		clientIP := r.RemoteAddr
+		if ci, ok := transport.ClientFromContext(r.Context()); ok && ci.IP.IsValid() {
+			clientIP = ci.IP.String()
+		}
+
+		res, err := oidcSvc.HandleCallback(r.Context(), tenantID, r.PathValue("provider"), state, code, clientIP, r.UserAgent())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+
+	// 3. 未紐付け選択肢 A：LinkTicket で新規アカウントを作成してログイン完了
+	mux.HandleFunc("POST /auth/oidc/complete-create", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			TenantID   string `json:"tenant_id"`
+			LinkTicket string `json:"link_ticket"`
+			Username   string `json:"username"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		tokens, acc, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{"account": acc, "tokens": tokens})
+	})
+
+	// 4. 未紐付け選択肢 B：「認証済みの現在アカウント」へ紐付け（ボディの account_id を決して信頼しない！）
+	mux.HandleFunc("POST /auth/oidc/complete-bind", func(w http.ResponseWriter, r *http.Request) {
+		b, ok := scope.Current(r.Context())
+		if !ok {
+			http.Error(w, "login required before binding", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			LinkTicket string `json:"link_ticket"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		tokens, err := oidcSvc.CompleteUnboundBind(r.Context(), b.Ref.TenantID, req.LinkTicket, b.Principal.ID, r.RemoteAddr, r.UserAgent())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(tokens)
+	})
+}
+```
+
+---
+
+## よくある落とし穴
+
+- **❌ 落とし穴：`POST /auth/oidc/complete-bind` でリクエストボディから `account_id` を受け取る**
+  未認証リクエストから `account_id` を指定できると、誰でも自分の Google アカウントを管理者へ紐付けられてしまいます。必ず先に既存アカウントへログインさせ、`scope.Current(r.Context()).Principal.ID` のみを使ってください。
+- **❌ 落とし穴：複数レプリカ構成で `/auth/oidc/` のスティッキーセッションを忘れる**
+  `BeginAuth` の短命 `state` と `LinkTicket` はメモリ上に保持されます。複数インスタンス構成ではリバースプロキシで `/auth/oidc/` に短時間の session affinity を設定してください。
+- **❌ 落とし穴：Provider の他項目を更新する際に `ClientSecret` を空にして秘密が消えるのではと心配する**
+  既存 Provider に対して `ClientSecret == ""` で `UpsertProvider` を呼んだ場合、DB 内の既存 `ClientSecretEnc` が自動で保持されます。
+
+## 次のステップ
+
+- 外部システム・Webhook・CI/CD 向け認証には **[API Key 認証](api-keys.md)** へ進みましょう。

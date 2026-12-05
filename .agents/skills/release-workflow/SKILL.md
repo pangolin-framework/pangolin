@@ -88,7 +88,20 @@ description: >-
 
 ---
 
-## 四、遠端操作保護
+## 四、Git 提交、合併與 Tag 格式硬規範（嚴禁自創格式）
 
-- 未經維護者明確指示，**禁止執行 `git push`、`git push --force`、刪除或移動遠端 tag**。
-- 正式版發版與打 tag 完成後，立刻回到「正式版發布後版本推進紀律」：先向維護者確認下一個預計版號 → 凍結剛發布正式版的 Docusaurus 快照 → 推進開發主線至 `<next>-dev`。
+每次正式版發布一律嚴格比照歷版（`v0.1.0`、`v0.2.0`、`v0.3.0`、`v0.4.0`）的固定格式，**禁止代理自行發明 commit 標題或改用 `--ff-only`**：
+
+1. **`develop` 切版準備 commit**（切換 `VERSION`、manifests、runtime bundle、release notes、evidence、docs）：
+   - 固定格式：`release(vX.Y.0): cut vX.Y.0 manifests, runtime bundle, release notes, evidence, and docs`
+2. **合併 `develop` 至 `main`（一律使用 `--no-ff`）**：
+   - 必須執行 `git checkout main && git merge --no-ff develop -m "release vX.Y.0"`
+   - `main` 的 first-parent 歷史必須保持單純整齊的 `release vX.Y.0` 節點，**嚴禁使用 `--ff-only`**，也**嚴禁在 `main` 上直接追加零碎修復 commit**。
+3. **執行正式發版 Gate 的正確順序（避免浪費 CI 時間）**：
+   - 先在 `main` 建好 `--no-ff -m "release vX.Y.0"` 合併節點後，再對**最終將推送的那個 `main` commit SHA** 跑一次 `python scripts/local_ci.py --mode release` 簽發驗證章（不要先對 `develop` 跑一次又對 `main` 合併節點重跑一次）。
+4. **Annotated Tag**：
+   - 建於 `main` 的 `release vX.Y.0` 合併節點上：`git tag -a vX.Y.0 -m "panGOlin Framework vX.Y.0"`
+5. **同步 `develop` 與遠端操作保護**：
+   - 合併完成後將 `develop` fast-forward 至 `main`（`git checkout develop && git merge --ff-only main`），確保下一版快照與 `-dev` 推進從 `release vX.Y.0` 節點接續。
+   - 未經維護者明確指示，**禁止執行 `git push`、`git push --force`、刪除或移動遠端 tag**。
+   - 正式版發版與打 tag 完成後，立刻回到「正式版發布後版本推進紀律」：先向維護者確認下一個預計版號 → 凍結剛發布正式版的 Docusaurus 快照（`docs(versioning): freeze vX.Y.0 tri-locale Docusaurus snapshot`）→ 推進開發主線至 `<next>-dev`（`chore(version): advance develop to <next>-dev`）。

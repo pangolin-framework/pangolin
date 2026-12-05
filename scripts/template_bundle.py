@@ -6,7 +6,7 @@ import json
 
 ROOT=Path(__file__).resolve().parents[1]
 DEST=ROOT/'internal/scaffold/assets'
-OWNERS=('application','domain','kernel','persistence','security','tenancy','events','platform','observability','transport','modules')
+OWNERS=('application','domain','kernel','persistence','security','tenancy','events','platform','observability','transport','modules','tools/archguard')
 
 def _in_submodule(p: Path, owner_root: Path) -> bool:
     cur = p.parent

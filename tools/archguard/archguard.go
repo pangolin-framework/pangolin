@@ -74,6 +74,17 @@ type Config struct {
 	// and T(ctx, res, key). Populate it directly from i18n.Manager.Keys()
 	// ("resource:key" entries).
 	DefinedI18nKeys []string
+	// EnforceModuleContracts, when true, enforces panGOlin module-contract
+	// compliance across user business modules under ModuleRootDirs (default:
+	// ["modules"]). It catches plain-Go folder splitting that omits
+	// ModuleMetadata(), dead modules never wired via module.Of[...] or root
+	// instantiation (escape: //archguard:allow-unregistered-module reason=...),
+	// cross-module imports of private subpackages, and Export(...) of
+	// infrastructure/database adapters or *Repository/*DAO ports.
+	EnforceModuleContracts bool
+	// ModuleRootDirs lists top-level directories containing user business
+	// modules when EnforceModuleContracts is enabled. Defaults to ["modules"].
+	ModuleRootDirs []string
 }
 
 // DefaultAllowRawSQLDirs returns standard infrastructure paths allowed to
@@ -215,6 +226,13 @@ func Check(cfg Config) ([]Violation, error) {
 			}
 		}
 	}
+	if cfg.EnforceModuleContracts {
+		modRoots := cfg.ModuleRootDirs
+		if len(modRoots) == 0 {
+			modRoots = []string{"modules"}
+		}
+		checkModuleContracts(fset, byDir, dirOrder, cfg.ModulePath, modRoots, &violations)
+	}
 	return violations, nil
 }
 
@@ -309,7 +327,56 @@ func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath stri
 				Remediation: "depend on domain/application ports and persistence/uow instead of concrete DB drivers or transport adapters",
 			})
 		}
+
+		// Rule: optional business modules (objecttags, objectversioning) must stay
+		// strictly decoupled from sibling optional modules outside dedicated bridge packages.
+		if msg, rem := checkModuleBridgeIsolation(relSlash, imp, modulePath); msg != "" {
+			*out = append(*out, Violation{
+				Rule:        "MODULE_BRIDGE_ISOLATION",
+				File:        relSlash,
+				Line:        line,
+				Message:     msg,
+				Remediation: rem,
+			})
+		}
 	}
+}
+
+func checkModuleBridgeIsolation(relSlash, imp, modulePath string) (string, string) {
+	prefix := strings.TrimSuffix(modulePath, "/")
+	if prefix == "" {
+		return "", ""
+	}
+	inObjectTagsCore := (relSlash == "modules/objecttags" || strings.HasPrefix(relSlash, "modules/objecttags/")) &&
+		!strings.HasPrefix(relSlash, "modules/objecttags/sharelink/")
+	if inObjectTagsCore {
+		for _, forbidden := range []string{
+			prefix + "/modules/sharelink",
+			prefix + "/modules/objectversioning",
+			prefix + "/platform/blob",
+		} {
+			if imp == forbidden || strings.HasPrefix(imp, forbidden+"/") {
+				return fmt.Sprintf("objecttags core imports sibling optional module %q", imp),
+					"keep cross-module integrations inside dedicated bridge packages (e.g. modules/objecttags/sharelink)"
+			}
+		}
+	}
+
+	inObjectVersioningCore := (relSlash == "modules/objectversioning" || strings.HasPrefix(relSlash, "modules/objectversioning/")) &&
+		!strings.HasPrefix(relSlash, "modules/objectversioning/blob/")
+	if inObjectVersioningCore {
+		for _, forbidden := range []string{
+			prefix + "/platform/blob",
+			prefix + "/modules/objecttags",
+			prefix + "/modules/sharelink",
+		} {
+			if imp == forbidden || strings.HasPrefix(imp, forbidden+"/") {
+				return fmt.Sprintf("objectversioning core imports sibling optional module %q", imp),
+					"keep cross-module integrations inside dedicated bridge packages (e.g. modules/objectversioning/blob)"
+			}
+		}
+	}
+	return "", ""
 }
 
 func isForbiddenInDomain(imp, modulePath string) bool {
@@ -1116,4 +1183,402 @@ func checkMissingI18nKeys(
 		})
 		return true
 	})
+}
+
+type discoveredModule struct {
+	root              string // e.g. "modules"
+	name              string // e.g. "orders"
+	relDir            string // e.g. "modules/orders"
+	sampleFile        string
+	hasMeta           bool
+	metaFile          string
+	metaLine          int
+	metaType          string // receiver type name implementing ModuleMetadata (e.g. "Module")
+	allowUnregistered bool   // //archguard:allow-unregistered-module reason=... next to ModuleMetadata
+}
+
+func checkModuleContracts(
+	fset *token.FileSet,
+	byDir map[string][]parsedFile,
+	dirOrder []string,
+	modulePath string,
+	modRoots []string,
+	out *[]Violation,
+) {
+	cleanRoots := make([]string, 0, len(modRoots))
+	for _, r := range modRoots {
+		trimmed := strings.Trim(filepath.ToSlash(strings.TrimSpace(r)), "/")
+		if trimmed != "" {
+			cleanRoots = append(cleanRoots, trimmed)
+		}
+	}
+	if len(cleanRoots) == 0 {
+		return
+	}
+
+	modOrder := make([]string, 0)
+	mods := map[string]*discoveredModule{}
+
+	for _, dirKey := range dirOrder {
+		root, name, ok := matchModuleDir(dirKey, cleanRoots)
+		if !ok {
+			continue
+		}
+		relDir := root + "/" + name
+		dm, exists := mods[relDir]
+		if !exists {
+			sample := relDir
+			if len(byDir[dirKey]) > 0 {
+				sample = byDir[dirKey][0].relSlash
+			}
+			dm = &discoveredModule{
+				root:       root,
+				name:       name,
+				relDir:     relDir,
+				sampleFile: sample,
+			}
+			mods[relDir] = dm
+			modOrder = append(modOrder, relDir)
+		}
+		// Inspect the module root package itself for ModuleMetadata() and Export().
+		if dirKey == relDir {
+			for _, pf := range byDir[dirKey] {
+				if line, typeName, found := findModuleMetadataMethod(fset, pf.file); found {
+					dm.hasMeta = true
+					dm.metaFile = pf.relSlash
+					dm.metaLine = line
+					dm.metaType = typeName
+					if hasDirectiveNearLine(fset, pf.file.Comments, line, "archguard:allow-unregistered-module") {
+						dm.allowUnregistered = true
+					}
+				}
+				checkModulePrivatePortExports(fset, pf, name, relDir, modulePath, out)
+			}
+		}
+	}
+
+	// Build set of module relDirs wired via module.Of[...] or StartRoot outside their own package.
+	registered := map[string]bool{}
+	for _, dirKey := range dirOrder {
+		for _, pf := range byDir[dirKey] {
+			srcRoot, srcMod, srcInMod := matchModuleDir(dirKey, cleanRoots)
+			srcRelDir := ""
+			if srcInMod {
+				srcRelDir = srcRoot + "/" + srcMod
+			}
+
+			// 1. Detect module.Of[alias.Type]() / StartRoot wiring referencing another module.
+			collectWiredModules(pf, srcRelDir, modulePath, mods, registered)
+
+			// 2. Enforce MODULE_PRIVATE_IMPORT across module boundaries.
+			for _, spec := range pf.file.Imports {
+				imp, err := strconv.Unquote(spec.Path.Value)
+				if err != nil || imp == "" {
+					continue
+				}
+				tgtRelDir, subpkg, ok := resolveImportedModule(imp, modulePath, cleanRoots)
+				if !ok || subpkg == "" {
+					continue
+				}
+				// Importing own subpackages inside the same module is allowed.
+				if srcRelDir == tgtRelDir {
+					continue
+				}
+				// Public contracts subpackage is explicitly allowed for cross-module use.
+				if subpkg == "contracts" || strings.HasPrefix(subpkg, "contracts/") {
+					continue
+				}
+				line := fset.Position(spec.Pos()).Line
+				// Sibling modules may never import another module's internal/domain/application/infrastructure packages.
+				if srcInMod {
+					*out = append(*out, Violation{
+						Rule:        "MODULE_PRIVATE_IMPORT",
+						File:        pf.relSlash,
+						Line:        line,
+						Message:     fmt.Sprintf("module %q imports private subpackage %q of module %q", srcRelDir, imp, tgtRelDir),
+						Remediation: fmt.Sprintf("depend on %q via DependsOn() + module.Of[...] and import only %q/contracts or exported service interfaces", tgtRelDir, tgtRelDir),
+					})
+					continue
+				}
+				// Even outside modules/ (e.g. internal/app or cmd), never directly import a module's persistence/infrastructure adapter.
+				firstSub := strings.SplitN(subpkg, "/", 2)[0]
+				if firstSub == "infrastructure" || firstSub == "database" || firstSub == "internal" {
+					*out = append(*out, Violation{
+						Rule:        "MODULE_PRIVATE_IMPORT",
+						File:        pf.relSlash,
+						Line:        line,
+						Message:     fmt.Sprintf("external package imports private persistence/internal subpackage %q of module %q", imp, tgtRelDir),
+						Remediation: fmt.Sprintf("wire adapters inside %s/module.go (Configure) and resolve only exported services through DI", tgtRelDir),
+					})
+				}
+			}
+		}
+	}
+
+	// Emit MODULE_CONTRACT_MISSING or MODULE_UNREGISTERED in deterministic order.
+	for _, relDir := range modOrder {
+		dm := mods[relDir]
+		if !dm.hasMeta {
+			*out = append(*out, Violation{
+				Rule:        "MODULE_CONTRACT_MISSING",
+				File:        dm.sampleFile,
+				Line:        1,
+				Message:     fmt.Sprintf("directory %q contains Go code but defines no type implementing ModuleMetadata() module.Metadata", dm.relDir),
+				Remediation: fmt.Sprintf("run 'pangolin module add %s --preset service' or define type Module struct{} in %s/module.go implementing ModuleMetadata() module.Metadata, DependsOn() []module.Ref, and Configure(b module.RootBuilder) error", dm.name, dm.relDir),
+			})
+			continue
+		}
+		if !registered[relDir] && !dm.allowUnregistered {
+			*out = append(*out, Violation{
+				Rule:        "MODULE_UNREGISTERED",
+				File:        dm.metaFile,
+				Line:        dm.metaLine,
+				Message:     fmt.Sprintf("module %q defines ModuleMetadata() but is never registered via module.Of[...] or instantiated as a root module (&%s.%s{}) outside its own package", dm.relDir, dm.name, dm.metaType),
+				Remediation: fmt.Sprintf("add module.Of[%s.%s]() to modules/registry.go (UserRoot.DependsOn) or a root module DependsOn(); for intentionally optional/conditional modules annotate ModuleMetadata with //archguard:allow-unregistered-module reason=...", dm.name, dm.metaType),
+			})
+		}
+	}
+}
+
+func matchModuleDir(dirKey string, cleanRoots []string) (root, name string, ok bool) {
+	for _, r := range cleanRoots {
+		prefix := r + "/"
+		if !strings.HasPrefix(dirKey, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(dirKey, prefix)
+		if rest == "" {
+			continue
+		}
+		seg := strings.SplitN(rest, "/", 2)[0]
+		if seg == "" || seg == "." {
+			continue
+		}
+		return r, seg, true
+	}
+	return "", "", false
+}
+
+func resolveImportedModule(imp, modulePath string, cleanRoots []string) (relDir, subpkg string, ok bool) {
+	trimmed := imp
+	if modulePath != "" {
+		if !strings.HasPrefix(imp, modulePath+"/") {
+			return "", "", false
+		}
+		trimmed = strings.TrimPrefix(imp, modulePath+"/")
+	}
+	for _, r := range cleanRoots {
+		prefix := r + "/"
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(trimmed, prefix)
+		parts := strings.SplitN(rest, "/", 2)
+		if parts[0] == "" {
+			continue
+		}
+		sub := ""
+		if len(parts) == 2 {
+			sub = parts[1]
+		}
+		return r + "/" + parts[0], sub, true
+	}
+	return "", "", false
+}
+
+func findModuleMetadataMethod(fset *token.FileSet, file *ast.File) (int, string, bool) {
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || fn.Name == nil || fn.Name.Name != "ModuleMetadata" {
+			continue
+		}
+		if fn.Type == nil || fn.Type.Results == nil || len(fn.Type.Results.List) != 1 {
+			continue
+		}
+		if fn.Type.Params != nil && len(fn.Type.Params.List) != 0 {
+			continue
+		}
+		matched := false
+		switch rt := fn.Type.Results.List[0].Type.(type) {
+		case *ast.SelectorExpr:
+			matched = rt.Sel != nil && rt.Sel.Name == "Metadata"
+		case *ast.Ident:
+			matched = rt.Name == "Metadata"
+		}
+		if !matched {
+			continue
+		}
+		recv := fn.Recv.List[0].Type
+		if star, ok := recv.(*ast.StarExpr); ok {
+			recv = star.X
+		}
+		typeName := "Module"
+		if ident, ok := recv.(*ast.Ident); ok {
+			typeName = ident.Name
+		}
+		return fset.Position(fn.Pos()).Line, typeName, true
+	}
+	return 0, "", false
+}
+
+func collectWiredModules(
+	pf parsedFile,
+	srcRelDir string,
+	modulePath string,
+	mods map[string]*discoveredModule,
+	registered map[string]bool,
+) {
+	aliasToMod := map[string]string{}
+	for alias, imp := range pf.imports {
+		for relDir := range mods {
+			if relDir == srcRelDir {
+				continue
+			}
+			want := relDir
+			if modulePath != "" {
+				want = modulePath + "/" + relDir
+			}
+			if imp == want || (modulePath == "" && strings.HasSuffix(imp, "/"+relDir)) {
+				aliasToMod[alias] = relDir
+			}
+		}
+	}
+	if len(aliasToMod) == 0 {
+		return
+	}
+	ast.Inspect(pf.file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			// Root instantiation anywhere outside the module package:
+			// &alias.Module{} handed to StartRoot, returned from ForRoot, or
+			// collected in a []any root slice.
+			if s, ok := node.Type.(*ast.SelectorExpr); ok {
+				if ident, ok := s.X.(*ast.Ident); ok {
+					if relDir, found := aliasToMod[ident.Name]; found && s.Sel.Name == mods[relDir].metaType {
+						registered[relDir] = true
+					}
+				}
+			}
+		case *ast.CallExpr:
+			// module.Of[alias.Module]() typed dependency edge.
+			if idx, ok := node.Fun.(*ast.IndexExpr); ok {
+				if sel, ok := idx.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Of" {
+					if argSel, ok := idx.Index.(*ast.SelectorExpr); ok {
+						if ident, ok := argSel.X.(*ast.Ident); ok {
+							if relDir, found := aliasToMod[ident.Name]; found {
+								registered[relDir] = true
+							}
+						}
+					}
+				}
+			}
+			// runtime.StartRoot(..., alias.New()) style root constructors.
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "StartRoot" {
+				for _, arg := range node.Args {
+					ast.Inspect(arg, func(inner ast.Node) bool {
+						if s, ok := inner.(*ast.SelectorExpr); ok {
+							if ident, ok := s.X.(*ast.Ident); ok {
+								if relDir, found := aliasToMod[ident.Name]; found {
+									registered[relDir] = true
+								}
+							}
+						}
+						return true
+					})
+				}
+			}
+		}
+		return true
+	})
+}
+
+// privateAdapterSubpackages are module subpackages whose types are adapters
+// and must never cross the module boundary through Export(...).
+var privateAdapterSubpackages = map[string]bool{"infrastructure": true, "database": true, "internal": true}
+
+func checkModulePrivatePortExports(fset *token.FileSet, pf parsedFile, modName, modRelDir, modulePath string, out *[]Violation) {
+	modImport := modRelDir
+	if modulePath != "" {
+		modImport = modulePath + "/" + modRelDir
+	}
+	ast.Inspect(pf.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Export" {
+			return true
+		}
+		for _, arg := range call.Args {
+			qualifier, typeName := extractExportedType(arg)
+			if typeName == "" {
+				continue
+			}
+			subpkg := ""
+			if qualifier != "" {
+				imp := pf.imports[qualifier]
+				switch {
+				case strings.HasPrefix(imp, modImport+"/"):
+					subpkg = strings.TrimPrefix(imp, modImport+"/")
+				case modulePath == "" && strings.Contains(imp, "/"+modRelDir+"/"):
+					subpkg = imp[strings.Index(imp, "/"+modRelDir+"/")+len(modRelDir)+2:]
+				}
+			}
+			firstSub := strings.SplitN(subpkg, "/", 2)[0]
+			if firstSub == "contracts" {
+				// Public contract types (e.g. contracts.ObjectStore) are always exportable.
+				continue
+			}
+			reason := ""
+			lower := strings.ToLower(typeName)
+			switch {
+			case privateAdapterSubpackages[firstSub]:
+				reason = fmt.Sprintf("adapter type %s.%s from private subpackage %q", qualifier, typeName, firstSub)
+			case strings.HasSuffix(lower, "repository") || strings.HasSuffix(lower, "dao"):
+				reason = fmt.Sprintf("persistence port %q", typeName)
+			}
+			if reason == "" {
+				continue
+			}
+			*out = append(*out, Violation{
+				Rule:        "MODULE_PRIVATE_PORT_EXPORT",
+				File:        pf.relSlash,
+				Line:        fset.Position(arg.Pos()).Line,
+				Message:     fmt.Sprintf("module %q exports %s", modName, reason),
+				Remediation: "keep infrastructure/database adapters and *Repository/*DAO ports module-private; Export only application services, query ports, or types declared in the module's contracts/ package",
+			})
+		}
+		return true
+	})
+}
+
+func extractExportedType(expr ast.Expr) (qualifier, name string) {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return "", ""
+	}
+	idx, ok := call.Fun.(*ast.IndexExpr)
+	if !ok {
+		return "", ""
+	}
+	t := idx.Index
+	for {
+		star, ok := t.(*ast.StarExpr)
+		if !ok {
+			break
+		}
+		t = star.X
+	}
+	switch v := t.(type) {
+	case *ast.SelectorExpr:
+		if ident, ok := v.X.(*ast.Ident); ok {
+			return ident.Name, v.Sel.Name
+		}
+		return "", v.Sel.Name
+	case *ast.Ident:
+		return "", v.Name
+	default:
+		return "", ""
+	}
 }

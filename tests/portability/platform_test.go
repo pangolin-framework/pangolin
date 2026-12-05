@@ -31,29 +31,45 @@ import (
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	"github.com/pangolin-framework/pangolin/modules/objecttags"
+	otdb "github.com/pangolin-framework/pangolin/modules/objecttags/database"
+	"github.com/pangolin-framework/pangolin/modules/objectversioning"
+	ovdb "github.com/pangolin-framework/pangolin/modules/objectversioning/database"
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
+	"github.com/pangolin-framework/pangolin/modules/processmanager"
+	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
+	"github.com/pangolin-framework/pangolin/modules/serialnumber"
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	shdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
 	"github.com/pangolin-framework/pangolin/modules/webhook"
 	whdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
+	"github.com/pangolin-framework/pangolin/modules/workflow"
+	wfdb "github.com/pangolin-framework/pangolin/modules/workflow/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/tenantdb"
+	tdbstore "github.com/pangolin-framework/pangolin/persistence/tenantdb/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/platform/blob"
 	blobdb "github.com/pangolin-framework/pangolin/platform/blob/database"
 	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/definitions"
+	defdb "github.com/pangolin-framework/pangolin/platform/definitions/database"
 	"github.com/pangolin-framework/pangolin/platform/features"
 	featdb "github.com/pangolin-framework/pangolin/platform/features/database"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	i18ndb "github.com/pangolin-framework/pangolin/platform/i18n/database"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	"github.com/pangolin-framework/pangolin/platform/sequence"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	"github.com/pangolin-framework/pangolin/platform/statemachine"
+	smdb "github.com/pangolin-framework/pangolin/platform/statemachine/database"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
@@ -121,8 +137,16 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"blob":         blobdb.MigrationsFor(dialect.Engine),
 		"audit-chain":  audit.ChainMigrationsFor(dialect.Engine),
 		"jobs-cron":    jobsdb.CronMigrationsFor(dialect.Engine),
-		"webhook":      whdb.MigrationsFor(dialect.Engine),
-		"sharelink":    shdb.MigrationsFor(dialect.Engine),
+		"webhook":          whdb.MigrationsFor(dialect.Engine),
+		"sharelink":        shdb.MigrationsFor(dialect.Engine),
+		"statemachine":     smdb.MigrationsFor(dialect.Engine),
+		"sequence":         sequence.MigrationsFor(dialect.Engine),
+		"objecttags":       otdb.MigrationsFor(dialect.Engine),
+		"objectversioning": ovdb.MigrationsFor(dialect.Engine),
+		"workflow":         wfdb.MigrationsFor(dialect.Engine),
+		"processmanager":   pmdb.MigrationsFor(dialect.Engine),
+		"definitions":      defdb.MigrationsFor(dialect.Engine),
+		"tenantdb":         tdbstore.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -145,8 +169,16 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "jobs-cron", DependsOn: []string{"audit-chain"}, Directory: "jobs-cron"},
 		{Module: "webhook", DependsOn: []string{"jobs-cron"}, Directory: "webhook"},
 		{Module: "sharelink", DependsOn: []string{"webhook"}, Directory: "sharelink"},
+		{Module: "statemachine", DependsOn: []string{"sharelink"}, Directory: "statemachine"},
+		{Module: "sequence", DependsOn: []string{"statemachine"}, Directory: "sequence"},
+		{Module: "objecttags", DependsOn: []string{"sequence"}, Directory: "objecttags"},
+		{Module: "objectversioning", DependsOn: []string{"objecttags"}, Directory: "objectversioning"},
+		{Module: "workflow", DependsOn: []string{"objectversioning"}, Directory: "workflow"},
+		{Module: "processmanager", DependsOn: []string{"workflow"}, Directory: "processmanager"},
+		{Module: "definitions", DependsOn: []string{"processmanager"}, Directory: "definitions"},
+		{Module: "tenantdb", DependsOn: []string{"definitions"}, Directory: "tenantdb"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4700007, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4800008, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -1103,6 +1135,222 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := shSvc.Revoke(aliceCtx, shLink.ID); err != nil {
 		t.Fatalf("[%s] sharelink Revoke: %v", h.Name, err)
+	}
+
+	// 21. Neutral platform/statemachine/database (4800001: transactional transition + history)
+	type portDoc struct {
+		ID     string
+		Tenant string
+		State  string
+	}
+	smStore := smdb.NewHistoryStore(dialect)
+	smRec := smdb.NewHistoryRecorder[*portDoc, string, string](smStore)
+	smDef, err := statemachine.NewBuilder[*portDoc, string, string](
+		"port_doc",
+		func(d *portDoc) string { return d.State },
+		func(d *portDoc, s string) { d.State = s },
+	).
+		WithEntityID(func(d *portDoc) string { return d.ID }).
+		WithTenantID(func(d *portDoc) string { return d.Tenant }).
+		Initial("draft").
+		State("draft").Permit("publish", "published").
+		State("published").
+		Build()
+	if err != nil {
+		t.Fatalf("[%s] statemachine Build: %v", h.Name, err)
+	}
+	smRunner, _ := statemachine.NewRunner(smDef,
+		statemachine.WithEntityType[*portDoc, string, string]("port_doc"),
+		statemachine.WithOnTransition[*portDoc, string, string](smRec.OnTransition),
+	)
+	pDoc := &portDoc{ID: "pd-1", Tenant: tenantID, State: "draft"}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		_, err := smRunner.Fire(uctx, pDoc, "publish", statemachine.WithReason("portability"))
+		return err
+	}); err != nil {
+		t.Fatalf("[%s] statemachine Fire: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(uctx context.Context) error {
+		page, err := smStore.List(uctx, smdb.HistoryFilter{EntityType: "port_doc", EntityID: "pd-1"})
+		if err != nil || page.Total != 1 || page.Items[0].ToState != "published" {
+			return fmt.Errorf("unexpected history: %+v err=%v", page, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] statemachine history List: %v", h.Name, err)
+	}
+
+	// 22. Neutral platform/sequence (4800002) + CodeGenerator + modules/serialnumber (OverflowTiers over settings/database)
+	seqStore := sequence.NewStore(dialect)
+	codeGen, _ := sequence.NewCodeGenerator(seqStore, sequence.WithClock(func() time.Time { return fireAt }))
+	_ = codeGen.Define("port_mem", "M-{yyyy}-{seq:4}")
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		code, err := codeGen.Next(uctx, "port_mem")
+		if err != nil || code != "M-2026-0001" {
+			return fmt.Errorf("code=%q err=%v", code, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] sequence CodeGenerator: %v", h.Name, err)
+	}
+	// Rollback must reclaim sequence number!
+	_ = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		_, _ = codeGen.Next(uctx, "port_mem")
+		return errors.New("reclaim")
+	})
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		code, err := codeGen.Next(uctx, "port_mem")
+		if err != nil || code != "M-2026-0002" {
+			return fmt.Errorf("expected reclaimed M-2026-0002, got %q err=%v", code, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] sequence rollback reclaim: %v", h.Name, err)
+	}
+	snSetStore, _ := settingsdb.NewStore(h.AuthorityDB, dialect, nil)
+	snSvc, _ := serialnumber.NewService(snSetStore, seqStore, serialnumber.NewValueSourceRegistry())
+	if _, err := snSvc.SaveDispenser(aliceCtx, serialnumber.Definition{
+		Name: "port_sn",
+		Segments: []serialnumber.Segment{
+			serialnumber.LiteralSegment("P-"),
+			serialnumber.DiskSegment(serialnumber.DiskDigit),
+		},
+		OverflowTiers: []serialnumber.OverflowTier{
+			{Disks: []serialnumber.DiskSpec{{Kind: serialnumber.DiskAlpha}}},
+		},
+	}, false); err != nil {
+		t.Fatalf("[%s] serialnumber SaveDispenser: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		batch, err := snSvc.NextBatch(uctx, "port_sn", nil, 11)
+		if err != nil || len(batch) != 11 || batch[9] != "P-9" || batch[10] != "P-A" {
+			return fmt.Errorf("batch=%v err=%v", batch, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] serialnumber NextBatch across tier: %v", h.Name, err)
+	}
+
+	// 23. Neutral modules/objecttags/database (4800003: tag CRUD, assign, batch, search, cascade delete)
+	otStore, _ := otdb.NewStore(h.AuthorityDB, dialect)
+	otSvc, _ := objecttags.NewService(otStore)
+	_ = otSvc.RegisterTaggable(objecttags.TaggableSpec{
+		Type: "book",
+		VisibleFilter: func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) {
+			return req.CandidateIDs, nil
+		},
+	})
+	tg, err := otSvc.CreateTag(aliceCtx, "Featured", nil)
+	if err != nil {
+		t.Fatalf("[%s] objecttags CreateTag: %v", h.Name, err)
+	}
+	if err := otSvc.AssignTags(aliceCtx, "book", "bk-1", []string{tg.ID}); err != nil {
+		t.Fatalf("[%s] objecttags AssignTags: %v", h.Name, err)
+	}
+	if bm, err := otSvc.BatchTagsForObjects(aliceCtx, "book", []string{"bk-1"}); err != nil || len(bm["bk-1"]) != 1 {
+		t.Fatalf("[%s] objecttags BatchTags: %+v err=%v", h.Name, bm, err)
+	}
+	if sp, err := otSvc.Search(aliceCtx, objecttags.SearchRequest{TagIDs: []string{tg.ID}}); err != nil || sp.Total != 1 {
+		t.Fatalf("[%s] objecttags Search: %+v err=%v", h.Name, sp, err)
+	}
+	if err := otSvc.DeleteTag(aliceCtx, tg.ID); err != nil {
+		t.Fatalf("[%s] objecttags DeleteTag: %v", h.Name, err)
+	}
+
+	// 24. Neutral modules/objectversioning/database (4800004: commit, publish, label, pin, as-of, restore, prune)
+	ovStore, _ := ovdb.NewStore(h.AuthorityDB, dialect)
+	ovSvc, _ := objectversioning.NewService(ovStore)
+	ov1, _, err := ovSvc.Commit(aliceCtx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "doc-1", State: map[string]any{"v": 1}})
+	if err != nil {
+		t.Fatalf("[%s] objectversioning Commit: %v", h.Name, err)
+	}
+	effAt := fireAt.Add(time.Minute)
+	ov2, err := ovSvc.Publish(aliceCtx, objectversioning.PublishRequest{ObjectType: "doc", ObjectID: "doc-1", State: map[string]any{"v": 2}, EffectiveFrom: &effAt})
+	if err != nil {
+		t.Fatalf("[%s] objectversioning Publish: %v", h.Name, err)
+	}
+	if err := ovSvc.Pin(aliceCtx, ov2.ID, "audit-1"); err != nil {
+		t.Fatalf("[%s] objectversioning Pin: %v", h.Name, err)
+	}
+	if gotAsOf, err := ovSvc.GetAsOf(aliceCtx, "doc", "doc-1", effAt.Add(time.Second)); err != nil || gotAsOf.ID != ov2.ID {
+		t.Fatalf("[%s] objectversioning GetAsOf: %+v err=%v", h.Name, gotAsOf, err)
+	}
+	if _, err := ovSvc.Restore(aliceCtx, objectversioning.RestoreRequest{ObjectType: "doc", ObjectID: "doc-1", TargetVersionID: ov1.ID}); err != nil {
+		t.Fatalf("[%s] objectversioning Restore: %v", h.Name, err)
+	}
+	if pr, err := ovSvc.Prune(aliceCtx, "doc", "doc-1", objectversioning.KeepLast(1), nil); err != nil || pr.Pruned != 1 {
+		t.Fatalf("[%s] objectversioning Prune: %+v err=%v", h.Name, pr, err)
+	}
+
+	// 25. Neutral modules/workflow/database (4800005: start, wait-event, publish-event, complete)
+	wfStore, _ := wfdb.NewStore(h.AuthorityDB, dialect)
+	wfEng, _ := workflow.NewEngine(wfStore, workflow.WithUOWManager(mgr))
+	_ = wfEng.Register(workflow.NewDefinition("port_wf").
+		Step("s1", func(context.Context, *workflow.StepContext) error { return nil }).
+		WaitForEvent("w1", "port.go", func(sc *workflow.StepContext) string { return sc.InstanceID }))
+	wfInst, err := wfEng.Start(aliceCtx, "port_wf", map[string]int{"x": 1})
+	if err != nil {
+		t.Fatalf("[%s] workflow Start: %v", h.Name, err)
+	}
+	if _, err := wfEng.StepOnce(aliceCtx, tenantID, wfInst.ID); err != nil {
+		t.Fatalf("[%s] workflow StepOnce 1: %v", h.Name, err)
+	}
+	if _, err := wfEng.StepOnce(aliceCtx, tenantID, wfInst.ID); err != nil {
+		t.Fatalf("[%s] workflow StepOnce 2: %v", h.Name, err)
+	}
+	if woken, err := wfEng.PublishEvent(aliceCtx, "port.go", wfInst.ID, map[string]bool{"ok": true}); err != nil || woken != 1 {
+		t.Fatalf("[%s] workflow PublishEvent: woken=%d err=%v", h.Name, woken, err)
+	}
+	if doneWF, err := wfEng.StepOnce(aliceCtx, tenantID, wfInst.ID); err != nil || doneWF.Status != workflow.StatusCompleted {
+		t.Fatalf("[%s] workflow Complete: %+v err=%v", h.Name, doneWF, err)
+	}
+
+	// 26. Neutral modules/processmanager/database (4800006: atomic Saga advancement in UOW)
+	pmStore, _ := pmdb.NewStore(h.AuthorityDB, dialect)
+	pmRunner, _ := processmanager.NewRunner(pmStore)
+	_ = pmRunner.Register(processmanager.NewDefinition("port_saga", "init").
+		OnStartEvent("saga.start", func(_ context.Context, sc *processmanager.SagaContext, _ distributed.Envelope) error {
+			sc.SetState("done")
+			sc.Complete()
+			return nil
+		}))
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return pmRunner.HandleInboxEvent(uctx, distributed.Envelope{
+			TenantID: tenantID, Type: "saga.start", CorrelationID: "corr-port-1",
+		})
+	}); err != nil {
+		t.Fatalf("[%s] processmanager HandleInboxEvent: %v", h.Name, err)
+	}
+	if pmInst, err := pmRunner.Get(aliceCtx, "port_saga", "corr-port-1"); err != nil || !pmInst.Completed {
+		t.Fatalf("[%s] processmanager Get: %+v err=%v", h.Name, pmInst, err)
+	}
+
+	// 27. Neutral platform/definitions/database (4800007: multi-namespace publish & composite read)
+	defStore, _ := defdb.NewStore(h.AuthorityDB, dialect)
+	defPub, _ := definitions.NewPublisher(defStore, nil)
+	defReader, _ := definitions.NewCompositeReader(defStore)
+	if pr, err := defPub.PublishNamespace(ctx, "port-svc", definitions.Bundle{
+		Permissions: []policy.PermissionDefinition{{Code: "port.read", Group: "port", DisplayName: "Port Read"}},
+	}); err != nil || pr.Skipped || pr.Upserted != 1 {
+		t.Fatalf("[%s] definitions PublishNamespace: %+v err=%v", h.Name, pr, err)
+	}
+	if cat, err := defReader.Read(ctx); err != nil || len(cat.Permissions) != 1 {
+		t.Fatalf("[%s] definitions CompositeRead: %+v err=%v", h.Name, cat, err)
+	}
+
+	// 28. Neutral persistence/tenantdb/database (4800008: encrypted DSN routing catalog)
+	tdbStore, _ := tdbstore.NewStore(h.AuthorityDB, dialect)
+	if err := tdbStore.Upsert(ctx, tenantdb.Record{
+		TenantID: "t-dedicated", Driver: dialect.Engine, EncryptedDSN: "pgk1:sealed-dsn",
+		State: tenantdb.StateActive, UpdatedAt: fireAt,
+	}); err != nil {
+		t.Fatalf("[%s] tenantdb Upsert: %v", h.Name, err)
+	}
+	if gotRec, ok, err := tdbStore.Get(ctx, "t-dedicated"); err != nil || !ok || gotRec.Driver != dialect.Engine {
+		t.Fatalf("[%s] tenantdb Get: %+v ok=%v err=%v", h.Name, gotRec, ok, err)
+	}
+	if err := tdbStore.Delete(ctx, "t-dedicated"); err != nil {
+		t.Fatalf("[%s] tenantdb Delete: %v", h.Name, err)
 	}
 }
 

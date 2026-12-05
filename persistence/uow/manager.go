@@ -26,8 +26,18 @@ type Transaction interface {
 type Resource interface {
 	Begin(context.Context, EffectiveOptions) (context.Context, Transaction, error)
 }
+
+// ResourceResolver dynamically resolves the single Resource for a new root UOW
+// based on the admitted context (for example, per-tenant dedicated database
+// routing via persistence/tenantdb). Each root UOW still binds strictly to one
+// DatabaseKey; cross-database atomicity is never promised.
+type ResourceResolver interface {
+	Resolve(context.Context) (Resource, error)
+}
+
 type manager struct {
 	resource Resource
+	resolver ResourceResolver
 	defaults DefaultOptions
 	key      string
 	rls      bool
@@ -113,6 +123,9 @@ func NewManager(resource Resource, defaults DefaultOptions) (UnitOfWorkManager, 
 		return nil, fail(ErrOptionsInvalid, "", NotStarted, nil)
 	}
 	m := &manager{resource: resource, defaults: defaults, key: "resource:" + rand.Text(), rls: true}
+	if rr, ok := resource.(ResourceResolver); ok {
+		m.resolver = rr
+	}
 	if p, ok := resource.(interface{ DatabaseKey() string }); ok {
 		m.key = p.DatabaseKey()
 		if m.key == "" {
@@ -123,6 +136,15 @@ func NewManager(resource Resource, defaults DefaultOptions) (UnitOfWorkManager, 
 		m.rls = p.RequiresTransaction()
 	}
 	return m, nil
+}
+
+// NewRoutingManager constructs a UnitOfWorkManager that resolves one Resource
+// per root UOW via resolver (such as persistence/tenantdb.TenantResourceRouter).
+func NewRoutingManager(resolver ResourceResolver, defaults DefaultOptions) (UnitOfWorkManager, error) {
+	if resolver == nil || defaults.DefaultTimeout <= 0 || defaults.CleanupTimeout <= 0 || defaults.HookTimeout <= 0 || defaults.MaxRequiresNewDepth <= 0 || defaults.DefaultIsolation > Serializable {
+		return nil, fail(ErrOptionsInvalid, "", NotStarted, nil)
+	}
+	return &manager{resolver: resolver, defaults: defaults, key: "routing:" + rand.Text(), rls: true}, nil
 }
 func currentView(ctx context.Context) *view {
 	v, _ := scopeVar.Current(ctx)
@@ -257,12 +279,33 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		ctx = admitted
 		b, _ = scope.Current(ctx)
 	}
+	activeRes := m.resource
+	resKey := m.key
+	resRLS := m.rls
+	if m.resolver != nil {
+		resolved, resErr := m.resolver.Resolve(ctx)
+		if resErr != nil || resolved == nil {
+			if resErr == nil {
+				resErr = errors.New("nil resolved resource")
+			}
+			return reject(errors.New("UOW_RESOURCE_RESOLVE_FAILED"), resErr)
+		}
+		activeRes = resolved
+		resKey = m.key
+		if p, ok := resolved.(interface{ DatabaseKey() string }); ok && p.DatabaseKey() != "" {
+			resKey = p.DatabaseKey()
+		}
+		resRLS = true
+		if p, ok := resolved.(interface{ RequiresTransaction() bool }); ok {
+			resRLS = p.RequiresTransaction()
+		}
+	}
 	mode := o.Mode
 	if mode == AccessDefault {
 		mode = ReadOnly
 	}
-	transactional := o.Transaction == Transactional || o.Transaction == TransactionAuto && (mode == ReadWrite || m.rls)
-	if !transactional && (mode == ReadWrite || m.rls || o.Isolation != IsolationDefault) {
+	transactional := o.Transaction == Transactional || o.Transaction == TransactionAuto && (mode == ReadWrite || resRLS)
+	if !transactional && (mode == ReadWrite || resRLS || o.Isolation != IsolationDefault) {
 		return reject(ErrOptionsInvalid, nil)
 	}
 	isolation := o.Isolation
@@ -287,7 +330,7 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		return reject(e, e)
 	}
 	id := rand.Text()
-	effective := EffectiveOptions{Mode: mode, Transactional: transactional, Isolation: isolation, DatabaseKey: m.key, ResourceScopeKind: b.Ref.Kind, ResourceScopeID: b.Ref.ID}
+	effective := EffectiveOptions{Mode: mode, Transactional: transactional, Isolation: isolation, DatabaseKey: resKey, ResourceScopeKind: b.Ref.Kind, ResourceScopeID: b.Ref.ID}
 	effective.Deadline, _ = work.Deadline()
 	r := &operation{id: id, options: effective, binding: b, active: true}
 	if p != nil {
@@ -300,7 +343,7 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	work = clearSlots(work)
 	work = completingVar.Clear(work)
 	work = scopeVar.With(work, v)
-	work, tx, beginErr := m.resource.Begin(work, effective)
+	work, tx, beginErr := activeRes.Begin(work, effective)
 	if beginErr != nil {
 		if !isNilTransaction(tx) {
 			cleanupAbandonedTx(ctx, tx, effective.Transactional, m.defaults.CleanupTimeout)

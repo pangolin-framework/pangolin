@@ -200,4 +200,41 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	if _, err := regGCListFail.CollectOrphans(ctx, 10); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
+	// Overwrite + OverwritePolicy coverage.
+	ovMeta := blob.NewMemoryMetadataStore()
+	ovProv := blob.NewMemoryProvider()
+	regOv, _ := blob.NewRegistry(ovProv, ovMeta, blob.WithOverwritePolicy(overwritePolicyFunc(func(context.Context, blob.Object, blob.Object) (bool, error) {
+		return true, nil
+	})))
+	co, _ := regOv.Container("docs")
+	if co.Provider() != ovProv {
+		t.Fatal("Provider mismatch")
+	}
+	if _, err := co.Overwrite(nil, "id", "a", "text/plain", bytes.NewBufferString("x")); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := co.Overwrite(context.Background(), "id", "a", "text/plain", bytes.NewBufferString("x")); err == nil {
+		t.Fatal("expected error for unscoped overwrite")
+	}
+	if _, err := co.Overwrite(ctx, "missing", "a", "text/plain", bytes.NewBufferString("x")); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatal(err)
+	}
+	st1, _ := co.Stage(ctx, "f.txt", "text/plain", bytes.NewBufferString("v1"))
+	cm1, _ := co.Commit(ctx, st1.ID)
+	if _, err := co.Overwrite(ctx, cm1.ID, "f.txt", "text/plain", bytes.NewBufferString("v2")); err != nil {
+		t.Fatal(err)
+	}
+	regOvErr, _ := blob.NewRegistry(ovProv, ovMeta, blob.WithOverwritePolicy(overwritePolicyFunc(func(context.Context, blob.Object, blob.Object) (bool, error) {
+		return false, boom
+	})))
+	coErr, _ := regOvErr.Container("docs")
+	if _, err := coErr.Overwrite(ctx, cm1.ID, "f.txt", "text/plain", bytes.NewBufferString("v3")); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+}
+
+type overwritePolicyFunc func(context.Context, blob.Object, blob.Object) (bool, error)
+
+func (f overwritePolicyFunc) BeforeOverwrite(ctx context.Context, a, b blob.Object) (bool, error) {
+	return f(ctx, a, b)
 }

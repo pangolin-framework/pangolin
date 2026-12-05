@@ -67,9 +67,23 @@ func TestCLINewGeneratesAgentsMD(t *testing.T) {
 		t.Fatalf("expected generated AGENTS.md: %v", err)
 	}
 	text := string(raw)
-	for _, want := range []string{"myshop", "persistence/uow", "database.CurrentOwner", "tools/archguard", "pangolin seed"} {
+	for _, want := range []string{"myshop", "ModuleMetadata", "pangolin module add", "persistence/uow", "database.CurrentOwner", "tools/archguard", "pangolin seed"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated AGENTS.md missing %q", want)
 		}
+	}
+	copilotRaw, err := os.ReadFile(filepath.Join(dir, "myshop", ".github", "copilot-instructions.md"))
+	if err != nil {
+		t.Fatalf("expected generated .github/copilot-instructions.md: %v", err)
+	}
+	if !strings.Contains(string(copilotRaw), "ModuleMetadata") || !strings.Contains(string(copilotRaw), "archguard_test.go") {
+		t.Fatalf("generated copilot-instructions.md missing module contract guardrail")
+	}
+	guardRaw, err := os.ReadFile(filepath.Join(dir, "myshop", "archguard_test.go"))
+	if err != nil {
+		t.Fatalf("expected generated archguard_test.go: %v", err)
+	}
+	if !strings.Contains(string(guardRaw), "EnforceModuleContracts: true") {
+		t.Fatalf("generated archguard_test.go missing EnforceModuleContracts: true")
 	}
 }

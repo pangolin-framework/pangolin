@@ -53,13 +53,20 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `DATAFILTER_SOFT_DELETE_ESCAPE` | 掃描對 `SoftDeleteTables` 的 Raw SQL `SELECT`/`UPDATE` 是否漏寫 `WHERE`/`ON` `deleted_at` 條件（已剔除 SQL 註解並防堵 `SELECT deleted_at` 欄位偽裝） | `//archguard:allow-soft-delete-escape reason=...` |
 | `SEED_NO_DIALECT_SQL` | 禁止在 Seed 檔案裸寫方言專屬 SQL（如 `$1` + `ON CONFLICT`、`INSERT IGNORE`、`INSERT OR IGNORE`） | `//archguard:allow-dialect-sql reason=...` |
 | `PERMISSION_UNDEFINED` | （`v0.3.0` 新增）設定 `Config.DefinedPermissions`（例如 `policyRegistry.Codes()`）後，掃描 `policy.Require` 與 `.Authorize` 中的未宣告權限碼 | `//archguard:allow-dynamic-permission reason=...` |
+| `I18N_KEY_MISSING` | （`v0.4.0` 新增）設定 `Config.DefinedI18nKeys` 後，靜態掃描缺失的多語系翻譯鍵 | `//archguard:allow-dynamic-i18n reason=...` |
+| `MODULE_BRIDGE_ISOLATION` | （`v0.5.0` 新增）防止可選模組（如 `objecttags`、`objectversioning`）在獨立橋接包以外直接耦合其他選用模組 | 無 |
+| `MODULE_CONTRACT_MISSING` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）`modules/<name>/` 有 Go 程式卻未定義實作 `ModuleMetadata() module.Metadata` 的型別，防堵「只切資料夾不寫模組契約」 | 無 |
+| `MODULE_UNREGISTERED` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）定義了 `ModuleMetadata()` 卻從未透過 `module.Of[...]` 註冊，也未在模組套件外以 `&m.Module{}` 作為根模組組裝（如 `StartRoot`、`ForRoot` 的 `[]any`） | `//archguard:allow-unregistered-module reason=...`（僅限刻意的選用／條件啟用模組） |
+| `MODULE_PRIVATE_IMPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止跨模組直接 import 他模組私有子套件（僅允許 `contracts` 或公開契約），並禁止外部直接 import 模組的 `infrastructure/` 或 `database/` | 無 |
+| `MODULE_PRIVATE_PORT_EXPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止 `Export(...)` 匯出來自 `infrastructure/`、`database/`、`internal/` 的轉接器型別，或名稱為 `*Repository`／`*DAO` 的持久化 Port；`contracts/` 內的公開介面（如 `contracts.ObjectStore`）不受限制 | 無 |
 
-:::tip[New in v0.3.0]
-`v0.3.0` 修復了 `v0.2.0` 中 `archguard` 可被 import 別名、函式值（如 `open := sql.Open`）、SQL 註解或 `SELECT deleted_at` 投射欄位繞過的審計缺陷，強制所有逃生註解須帶非空 `reason=...`，並新增 `PERMISSION_UNDEFINED` 靜態權限碼掃描。
+:::tip[New in v0.5.0]
+`pangolin new` 生成專案預設即內建 `archguard_test.go`（開啟 `EnforceModuleContracts: true`）、強化版 `AGENTS.md`（含第 0 條模組契約對照）與 `.github/copilot-instructions.md`，在 `go test ./...` 階段機械式攔截傳統 Go 切資料夾與越界匯出行為。
 :::
 
 ## 2. 常見反模式速查
 
+- **反模式 #0 — 把 panGOlin 當一般 Go 工具函式庫，只切資料夾不實作模組契約**：不可把新業務塞進 `internal/` 或在 `main.go` 手動 `NewRepo`/`NewService` 硬串；一律使用 `pangolin module add <name> --preset service` 或於 `modules/<name>/module.go` 實作 `ModuleMetadata()`、`DependsOn()`、`Configure()` 並掛進 `modules/registry.go`，且絕不 `Export` 私有 Repository。
 - **繞過 UOW 直接操作 Pool／交易**：改用 `UnitOfWorkManager.Within` + `database.Current(ctx)`。
 - **把 DTO 的 `tenant_id` 當作 Owner**：改用 `database.CurrentOwner(ctx)` 或 `database.ResolveOwner(ctx, hint)`。
 - **試圖用 `datafilter.Disable` 關閉 Tenant/Scope 隔離**：Tenant/Scope 屬安全邊界不可關閉；跨租戶工作須走獨立受控授權與 `ScopeBinder`。
