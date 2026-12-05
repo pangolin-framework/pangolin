@@ -1,0 +1,23 @@
+name: Feature Request（功能建議）
+description: 提出新模組、平台能力或 CLI 工具鏈改進建議
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用情境與痛點 / Problem Statement
+      description: 你正在解決什麼業務或工程問題？現有機制哪裡不足？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建議方向 / Proposed Solution
+      description: 希望新增或調整的公開 Port、模組能力或設定介面。
+    validations:
+      required: true
+  - type: textarea
+    id: portability
+    attributes:
+      label: 跨資料庫／零依賴考量 / Portability & Dependencies
+      description: 是否涉及資料庫 Schema、外部套件依賴或跨選用模組橋接？

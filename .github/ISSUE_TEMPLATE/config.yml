@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions（問答與架構討論 / Q&A & Ideas）
+    url: https://github.com/pangolin-framework/pangolin/discussions
+    about: 使用疑問、架構設計討論或功能發想請先到 Discussions 交流。
+  - name: 官方多語系文件（Documentation）
+    url: https://pangolin-framework.github.io/pangolin/
+    about: 完整繁體中文、English 與 日本語使用指南。
+  - name: 安全漏洞私下回報（Security Advisory）
+    url: https://github.com/pangolin-framework/pangolin/security/advisories/new
+    about: 安全漏洞請勿公開開 Issue，請使用私密回報管道。

@@ -8,10 +8,23 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/pangolin-framework/pangolin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/pangolin-framework/pangolin/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/pangolin-framework/pangolin/actions/workflows/docs.yml"><img alt="Docs" src="https://github.com/pangolin-framework/pangolin/actions/workflows/docs.yml/badge.svg" /></a>
+  <a href="https://pkg.go.dev/github.com/pangolin-framework/pangolin"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/pangolin-framework/pangolin.svg" /></a>
+  <a href="https://goreportcard.com/report/github.com/pangolin-framework/pangolin"><img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/pangolin-framework/pangolin" /></a>
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
   <a href="docs/release-notes/0.4.0.md"><img alt="Version v0.4.0" src="https://img.shields.io/badge/version-v0.4.0-355f7f" /></a>
-  <a href="https://pangolin-framework.github.io/pangolin/"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Pages-2d3f50" /></a>
+  <img alt="Coverage 93%+" src="https://img.shields.io/badge/coverage-93%25%2B-2e7d32" />
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
+</p>
+
+<p align="center">
+  <a href="https://pangolin-framework.github.io/pangolin/">繁體中文文件</a> ·
+  <a href="https://pangolin-framework.github.io/pangolin/en/">English Docs</a> ·
+  <a href="https://pangolin-framework.github.io/pangolin/ja-JP/">日本語ドキュメント</a> ·
+  <a href="https://github.com/pangolin-framework/pangolin/discussions">GitHub Discussions</a> ·
+  <a href="CONTRIBUTING.md">參與貢獻</a> ·
+  <a href="SECURITY.md">安全回報</a>
 </p>
 
 ---
