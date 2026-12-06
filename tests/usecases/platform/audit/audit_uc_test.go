@@ -176,7 +176,9 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			}
 		})
 
-		t.Run("negative-tampering-row-returns-ErrTampered-with-seq", func(t *testing.T) {
+		var tamperedRep audit.ChainReport
+		var tamperedErr error
+		t.Run("negative-tamper-detected-in-report", func(t *testing.T) {
 			linksTbl := env.Observer.Table("pangolin_audit", "chain_links")
 			audTbl := env.Observer.Table("pangolin_audit", "records")
 			// Find record_id at seq=3 and tamper its action in records table!
@@ -187,12 +189,16 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			p1 := env.Observer.Placeholder(1)
 			env.Observer.Exec(t, fmt.Sprintf("UPDATE %s SET action='TAMPERED' WHERE id=%s", audTbl, p1), recID)
 
-			rep, err := mgr.VerifyChain(ctx, "t-alpha")
-			if !errors.Is(err, audit.ErrTampered) {
-				t.Fatalf("VerifyChain after tamper err = %v, want ErrTampered", err)
+			tamperedRep, tamperedErr = mgr.VerifyChain(ctx, "t-alpha")
+			if tamperedRep.Valid || tamperedRep.BrokenAtSeq != 3 || tamperedRep.Reason == "" {
+				t.Fatalf("VerifyChain report = %+v, want Valid=false BrokenAtSeq=3 and non-empty Reason", tamperedRep)
 			}
-			if rep.Valid || rep.BrokenAtSeq != 3 {
-				t.Fatalf("VerifyChain report = %+v, want Valid=false BrokenAtSeq=3", rep)
+		})
+
+		// DEFECT(UC-AUD-03): detection works in ChainReport, but exported ErrTampered sentinel is never returned (dead API / fail-open for errors.Is callers).
+		t.Run("negative-tamper-returns-ErrTampered-sentinel", func(t *testing.T) {
+			if !errors.Is(tamperedErr, audit.ErrTampered) {
+				t.Fatalf("VerifyChain after tamper err = %v, want ErrTampered", tamperedErr)
 			}
 		})
 
