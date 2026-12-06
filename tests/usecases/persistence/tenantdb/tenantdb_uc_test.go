@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,6 +267,73 @@ func TestUC_TDB_04_DisabledOrSuspendedTenantRoutingRejected(t *testing.T) {
 			return nil
 		}); err != nil {
 			t.Fatalf("re-activated tenant routing failed: %v", err)
+		}
+	})
+}
+
+func TestUC_TDB_03_PoolCacheConcurrentOpenOnceAndEvictClosesOnce(t *testing.T) {
+	// DEFECT(UC-TDB-03): PoolCache.Acquire releases c.mu before invoking c.opener without singleflight/per-key deduplication, so 16 concurrent acquires on the same tenant open multiple pools (openCount > 1).
+	t.Run("happy-16-concurrent-opens-same-tenant-build-one-pool", func(t *testing.T) {
+		var openCount, closeCount atomic.Int64
+		pc, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			IdleTTL:  time.Minute,
+			Opener: func(_ context.Context, _ database.Engine, dsn string) (database.Resource, func() error, error) {
+				openCount.Add(1)
+				res, err := sqlite.Open(sqlite.Config{Path: ":memory:", MaxOpen: 1, Key: dsn})
+				if err != nil {
+					return nil, nil, err
+				}
+				return res, func() error {
+					closeCount.Add(1)
+					return res.Pool().Close()
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPoolCache: %v", err)
+		}
+		defer func() { _ = pc.Close() }()
+
+		errs := ucharness.RunBarrier(16, func(int) error {
+			h, err := pc.Acquire(context.Background(), "t-alpha", database.EngineSQLite, "dsn-1")
+			if err != nil {
+				return err
+			}
+			h.Release()
+			return nil
+		})
+		if len(errs) > 0 || openCount.Load() != 1 {
+			t.Fatalf("errs=%v openCount=%d, want 1", errs, openCount.Load())
+		}
+	})
+
+	t.Run("happy-eviction-and-close-close-each-pool-once", func(t *testing.T) {
+		var closes atomic.Int64
+		pc, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 1,
+			IdleTTL:  time.Minute,
+			Opener: func(_ context.Context, _ database.Engine, dsn string) (database.Resource, func() error, error) {
+				res, _ := sqlite.Open(sqlite.Config{Path: ":memory:", MaxOpen: 1, Key: dsn})
+				return res, func() error {
+					closes.Add(1)
+					return res.Pool().Close()
+				}, nil
+			},
+		})
+		h1, _ := pc.Acquire(context.Background(), "t1", database.EngineSQLite, "d1")
+		h1.Release()
+		h2, _ := pc.Acquire(context.Background(), "t2", database.EngineSQLite, "d2")
+		h2.Release()
+		_ = pc.Close()
+		if closes.Load() != 2 {
+			t.Fatalf("expected exactly 2 closes (1 evicted + 1 on Close), got %d", closes.Load())
+		}
+	})
+
+	t.Run("negative-invalid-cache-config-rejected", func(t *testing.T) {
+		if _, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{MaxPools: 0}); err == nil {
+			t.Fatal("expected MaxPools=0 to fail")
 		}
 	})
 }

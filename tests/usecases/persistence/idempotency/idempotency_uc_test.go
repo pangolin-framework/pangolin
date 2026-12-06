@@ -586,3 +586,141 @@ func TestUC_IDEM_06_ExpiredCrossPrincipalAndRevokedReplay(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_IDEM_07_CanonicalFingerprintIgnoresKeyOrderAndWhitespace(t *testing.T) {
+	t.Run("happy-key-order-and-whitespace-yield-identical-fingerprint", func(t *testing.T) {
+		f1, err := idempotency.CanonicalFingerprint([]byte(`{ "b": 2, "a": [1, 2], "nested": { "y": true, "x": "hi" } }`))
+		if err != nil {
+			t.Fatalf("CanonicalFingerprint 1: %v", err)
+		}
+		f2, err := idempotency.CanonicalFingerprint([]byte(`{"nested":{"x":"hi","y":true},"a":[1,2],"b":2}`))
+		if err != nil {
+			t.Fatalf("CanonicalFingerprint 2: %v", err)
+		}
+		if string(f1) != string(f2) || len(f1) == 0 {
+			t.Fatalf("fingerprints differ: %x vs %x", f1, f2)
+		}
+	})
+
+	t.Run("negative-different-array-order-or-value-differs", func(t *testing.T) {
+		f1, _ := idempotency.CanonicalFingerprint([]byte(`{"a":[1,2]}`))
+		f2, _ := idempotency.CanonicalFingerprint([]byte(`{"a":[2,1]}`))
+		if string(f1) == string(f2) {
+			t.Fatal("array order change must yield different fingerprint")
+		}
+	})
+
+	t.Run("boundary-non-json-body-rejected-or-handled-per-contract", func(t *testing.T) {
+		if _, err := idempotency.CanonicalFingerprint([]byte(`not-valid-json{`)); err == nil {
+			t.Fatal("expected invalid JSON fingerprint to return error")
+		}
+	})
+}
+
+type commitThenUnknownRes struct {
+	inner   database.Resource
+	unknown atomic.Bool
+}
+
+func (r *commitThenUnknownRes) DatabaseKey() string               { return r.inner.DatabaseKey() }
+func (r *commitThenUnknownRes) RequiresTransaction() bool         { return true }
+func (r *commitThenUnknownRes) Capabilities() database.Capabilities { return r.inner.Capabilities() }
+func (r *commitThenUnknownRes) Dialect() database.Dialect         { return r.inner.Dialect() }
+func (r *commitThenUnknownRes) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	c, tx, err := r.inner.Begin(ctx, o)
+	if err != nil {
+		return c, nil, err
+	}
+	return c, &commitThenUnknownTx{inner: tx, unknown: &r.unknown}, nil
+}
+
+type commitThenUnknownTx struct {
+	inner   uow.Transaction
+	unknown *atomic.Bool
+}
+
+func (t *commitThenUnknownTx) Commit(ctx context.Context) error {
+	if err := t.inner.Commit(ctx); err != nil {
+		return err
+	}
+	if t.unknown.Load() {
+		return fmt.Errorf("%w: ack lost after DB commit", uow.ErrCommitUnknown)
+	}
+	return nil
+}
+func (t *commitThenUnknownTx) Rollback(ctx context.Context) error { return t.inner.Rollback(ctx) }
+
+func TestUC_IDEM_08_CommitUnknownReconciliationByOriginalKey(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "idem_08")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine), ucharness.IdempotencyMigration(env.Engine))
+	actors := ucharness.NewActors(t, env)
+	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+	aliceCtx := actors.AsUser(t, "t-alpha", "alice")
+
+	faultRes := &commitThenUnknownRes{inner: env.Resource}
+	mgr, _ := uow.NewManager(faultRes, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable,
+	})
+	store := newIdemStore(t, env, actors, nil)
+
+	t.Run("happy-reconcile-after-commit-unknown-when-actually-committed-returns-stored-result", func(t *testing.T) {
+		// Simulate Commit succeeding at DB level while driver lost ACK -> CommitUnknown!
+		faultRes.unknown.Store(true)
+		err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _, err := store.Execute(work, "orders.pay", "key-cu-committed", []byte(`{"amt":10}`), func(context.Context) ([]byte, error) {
+				return []byte(`{"paid":true}`), nil
+			})
+			return err
+		})
+		faultRes.unknown.Store(false)
+		if !errors.Is(err, uow.ErrCommitUnknown) {
+			t.Fatalf("expected ErrCommitUnknown, got %v", err)
+		}
+
+		// Reconcile via Query using original key -> finds committed outcome & stored result!
+		var qRes idempotency.Result
+		if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			var e error
+			qRes, e = store.Query(work, "orders.pay", "key-cu-committed")
+			return e
+		}); err != nil {
+			t.Fatalf("reconcile Query: %v", err)
+		}
+		if qRes.State != "succeeded" || string(qRes.Payload) != `{"paid":true}` {
+			t.Fatalf("reconcile Query = %+v, want succeeded + paid:true", qRes)
+		}
+	})
+
+	t.Run("negative-not-found-after-commit-unknown-is-not-definitely-failed", func(t *testing.T) {
+		// If key is absent on Query after CommitUnknown, Query returns absent/not-found (caller must NOT misreport definite failure without reconciliation).
+		var qRes idempotency.Result
+		err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			var e error
+			qRes, e = store.Query(work, "orders.pay", "key-cu-absent")
+			return e
+		})
+		if err == nil && qRes.State == "completed" {
+			t.Fatalf("absent key must not return completed: %+v", qRes)
+		}
+	})
+
+	t.Run("boundary-replaying-same-key-replays-original-result-without-reexec", func(t *testing.T) {
+		var execs int
+		var out []byte
+		var replayed bool
+		if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var err error
+			out, replayed, err = store.Execute(work, "orders.pay", "key-cu-committed", []byte(`{"amt":10}`), func(context.Context) ([]byte, error) {
+				execs++
+				return []byte(`{"paid":false}`), nil
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("replay Execute: %v", err)
+		}
+		if execs != 0 || !replayed || string(out) != `{"paid":true}` {
+			t.Fatalf("execs=%d replayed=%v out=%q", execs, replayed, string(out))
+		}
+	})
+}

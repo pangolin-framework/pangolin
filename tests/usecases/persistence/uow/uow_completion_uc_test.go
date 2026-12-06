@@ -783,3 +783,54 @@ func (t *postCommitCancelTx) Commit(ctx context.Context) error {
 	return err
 }
 func (t *postCommitCancelTx) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
+
+func TestUC_UOW_17_LifecycleObserversOnFailedAndOnDisposed(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "uow_17")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+	mgr := env.NewUOW()
+	actors := ucharness.NewActors(t, env)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("happy-commit-runs-OnDisposed-once-and-OnFailed-zero", func(t *testing.T) {
+		var failed, disposed, completed atomic.Int64
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			sc, _ := uow.Current(work)
+			_ = sc.OnCompleted(func(context.Context, uow.Completion) error { completed.Add(1); return nil })
+			_ = sc.OnFailed(func(context.Context, uow.Completion) error { failed.Add(1); return nil })
+			_ = sc.OnDisposed(func(context.Context, uow.Completion) error { disposed.Add(1); return nil })
+			return nil
+		})
+		if err != nil || completed.Load() != 1 || failed.Load() != 0 || disposed.Load() != 1 {
+			t.Fatalf("err=%v completed=%d failed=%d disposed=%d, want 1/0/1", err, completed.Load(), failed.Load(), disposed.Load())
+		}
+	})
+
+	t.Run("negative-rollback-runs-OnFailed-once-and-OnDisposed-once", func(t *testing.T) {
+		var failed, disposed, completed atomic.Int64
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			sc, _ := uow.Current(work)
+			_ = sc.OnCompleted(func(context.Context, uow.Completion) error { completed.Add(1); return nil })
+			_ = sc.OnFailed(func(context.Context, uow.Completion) error { failed.Add(1); return nil })
+			_ = sc.OnDisposed(func(context.Context, uow.Completion) error { disposed.Add(1); return nil })
+			return errors.New("abort")
+		})
+		if err == nil || completed.Load() != 0 || failed.Load() != 1 || disposed.Load() != 1 {
+			t.Fatalf("err=%v completed=%d failed=%d disposed=%d, want 0/1/1", err, completed.Load(), failed.Load(), disposed.Load())
+		}
+	})
+
+	t.Run("boundary-nested-required-onfailed-runs-once-when-root-fails", func(t *testing.T) {
+		var failed, disposed atomic.Int64
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return mgr.Within(work, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Required}, func(inner context.Context) error {
+				sc, _ := uow.Current(inner)
+				_ = sc.OnFailed(func(context.Context, uow.Completion) error { failed.Add(1); return nil })
+				_ = sc.OnDisposed(func(context.Context, uow.Completion) error { disposed.Add(1); return nil })
+				return errors.New("inner-abort")
+			})
+		})
+		if failed.Load() != 1 || disposed.Load() != 1 {
+			t.Fatalf("nested failed=%d disposed=%d, want 1/1", failed.Load(), disposed.Load())
+		}
+	})
+}

@@ -686,3 +686,112 @@ func TestUC_DB_07_InvalidQuerySpecAndInjectionRejection(t *testing.T) {
 		})
 	})
 }
+
+func TestUC_DB_08_UTCTimestampMicrosecondAndBoolParsing(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		env.Observer.Exec(t, `CREATE TABLE IF NOT EXISTS uc_db08_types (id TEXT PRIMARY KEY, ts TEXT NOT NULL, flag INTEGER NOT NULL)`)
+		if env.Engine == ucharness.Postgres {
+			env.Observer.Exec(t, `DROP TABLE IF EXISTS uc_db08_types`)
+			env.Observer.Exec(t, `CREATE TABLE uc_db08_types (id TEXT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL, flag BOOLEAN NOT NULL)`)
+		} else if env.Engine == ucharness.MySQL {
+			env.Observer.Exec(t, `DROP TABLE IF EXISTS uc_db08_types`)
+			env.Observer.Exec(t, "CREATE TABLE uc_db08_types (id VARCHAR(64) PRIMARY KEY, ts DATETIME(6) NOT NULL, flag TINYINT(1) NOT NULL) ENGINE=InnoDB")
+		}
+
+		// Supply non-UTC timezone (+08:00) with microsecond precision!
+		locPlus8 := time.FixedZone("UTC+8", 8*3600)
+		inTime := time.Date(2026, 6, 15, 18, 30, 45, 123456000, locPlus8)
+
+		t.Run("happy-timestamp-utc-microsecond-and-bool-roundtrip", func(t *testing.T) {
+			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, err := database.Current(work)
+				if err != nil {
+					return err
+				}
+				q := fmt.Sprintf("INSERT INTO uc_db08_types(id,ts,flag) VALUES(%s)", env.Dialect.Placeholders(1, 3))
+				_, err = ex.Exec(work, q, "r1", database.TimestampParam(env.Dialect, inTime), true)
+				return err
+			}); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+
+			var rawTS, rawFlag any
+			p1 := env.Observer.Placeholder(1)
+			if err := env.Observer.Row("SELECT ts, flag FROM uc_db08_types WHERE id="+p1, "r1").Scan(&rawTS, &rawFlag); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			gotTS, err := database.ParseTimestamp(rawTS)
+			if err != nil {
+				t.Fatalf("ParseTimestamp(%T=%v): %v", rawTS, rawTS, err)
+			}
+			if !gotTS.Equal(inTime.UTC()) || gotTS.Location() != time.UTC {
+				t.Fatalf("gotTS=%v (%s), want %v UTC", gotTS, gotTS.Location(), inTime.UTC())
+			}
+			gotFlag, err := database.ParseBool(rawFlag)
+			if err != nil || !gotFlag {
+				t.Fatalf("ParseBool(%T=%v) = (%v, %v)", rawFlag, rawFlag, gotFlag, err)
+			}
+		})
+
+		t.Run("negative-invalid-timestamp-and-unsupported-bool-type-rejected", func(t *testing.T) {
+			if _, err := database.ParseTimestamp("not-a-ts"); err == nil {
+				t.Fatal("expected invalid timestamp string to fail")
+			}
+			if _, err := database.ParseBool(struct{}{}); err == nil {
+				t.Fatal("expected unsupported bool type to fail")
+			}
+			if b, err := database.ParseBool("maybe"); err != nil || b {
+				t.Fatalf("ParseBool('maybe') = (%v, %v), want (false, nil)", b, err)
+			}
+		})
+
+		t.Run("boundary-zero-false-bool-parses-cleanly", func(t *testing.T) {
+			if b, err := database.ParseBool(int64(0)); err != nil || b {
+				t.Fatalf("ParseBool(0) = (%v, %v)", b, err)
+			}
+			if b, err := database.ParseBool(int64(1)); err != nil || !b {
+				t.Fatalf("ParseBool(1) = (%v, %v)", b, err)
+			}
+		})
+	})
+}
+
+func TestUC_DB_09_AdmitRejectsUnsupportedCapabilities(t *testing.T) {
+	sqliteCaps := database.Capabilities{
+		Backend:    "sqlite",
+		Isolations: []uow.Isolation{uow.Serializable},
+	}
+	pgCaps := database.Capabilities{
+		Backend:             "postgres",
+		RowLevelSecurity:    true,
+		TransactionReadOnly: true,
+		Isolations:          []uow.Isolation{uow.ReadCommitted, uow.Serializable},
+	}
+
+	t.Run("negative-rls-required-on-sqlite-returns-ErrCapabilityRequired", func(t *testing.T) {
+		err := database.Admit(sqliteCaps, database.Requirements{RowLevelSecurity: true})
+		if !errors.Is(err, database.ErrCapabilityRequired) {
+			t.Fatalf("Admit RLS on SQLite err = %v, want ErrCapabilityRequired", err)
+		}
+	})
+
+	t.Run("negative-unsupported-isolation-returns-ErrCapabilityRequired", func(t *testing.T) {
+		err := database.Admit(sqliteCaps, database.Requirements{Isolation: uow.ReadCommitted})
+		if !errors.Is(err, database.ErrCapabilityRequired) {
+			t.Fatalf("Admit ReadCommitted on SQLite err = %v, want ErrCapabilityRequired", err)
+		}
+	})
+
+	t.Run("happy-postgres-satisfies-rls-readonly-and-readcommitted", func(t *testing.T) {
+		if err := database.Admit(pgCaps, database.Requirements{
+			RowLevelSecurity: true, TransactionReadOnly: true, Isolation: uow.ReadCommitted,
+		}); err != nil {
+			t.Fatalf("Admit on PG caps failed: %v", err)
+		}
+	})
+}

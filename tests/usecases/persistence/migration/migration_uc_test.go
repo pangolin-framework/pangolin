@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"testing"
+	"testing/fstest"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -318,5 +319,70 @@ func TestUC_MIG_05_CompatibilityCheckFailsClosedWithoutMigrating(t *testing.T) {
 		if err := r.CheckCompatibility(context.Background()); err != nil {
 			t.Fatalf("CheckCompatibility(3000001..3000001): %v", err)
 		}
+	})
+}
+
+func TestUC_MIG_06_TamperedAppliedMigrationChecksumRejected(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		fs1 := fstest.MapFS{
+			"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_t (id TEXT PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
+		}
+		r1, err := migration.New(env.DB, env.Dialect, fs1, 3000001, 3000001)
+		if err != nil {
+			t.Fatalf("migration.New 1: %v", err)
+		}
+		mods := []migration.ModuleMigrations{{Module: "tenancy", Directory: "tenancy"}}
+
+		t.Run("happy-reapplying-unmodified-migration-is-idempotent", func(t *testing.T) {
+			if err := r1.Apply(context.Background(), mods); err != nil {
+				t.Fatalf("first Apply: %v", err)
+			}
+			if err := r1.Apply(context.Background(), mods); err != nil {
+				t.Fatalf("idempotent re-Apply: %v", err)
+			}
+		})
+
+		// DEFECT(UC-MIG-06): persistence/migration uses goose/v3 without content checksum tracking; modifying an already-applied migration's SQL succeeds silently instead of failing checksum check.
+		t.Run("negative-tampered-applied-migration-content-rejected", func(t *testing.T) {
+			fsTampered := fstest.MapFS{
+				"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_tampered (id TEXT PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
+			}
+			r2, err := migration.New(env.DB, env.Dialect, fsTampered, 3000001, 3000001)
+			if err != nil {
+				t.Fatalf("migration.New 2: %v", err)
+			}
+			if err := r2.Apply(context.Background(), mods); err == nil {
+				t.Fatal("expected Apply to reject tampered already-applied migration content (checksum mismatch)")
+			}
+		})
+
+		t.Run("boundary-version-outside-runner-range-fails-compatibility", func(t *testing.T) {
+			rOut, _ := migration.New(env.DB, env.Dialect, fs1, 3000002, 3000005)
+			if err := rOut.CheckCompatibility(context.Background()); !errors.Is(err, migration.ErrIncompatible) {
+				t.Fatalf("out-of-range CheckCompatibility err = %v, want ErrIncompatible", err)
+			}
+		})
+	})
+}
+
+func TestUC_MIG_07_MySQLNonRootTriggerCreationWithLogBinOn(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.MySQL}, func(t *testing.T, env *ucharness.Env) {
+		t.Run("happy-apply-all-migrations-including-triggers-under-mysql", func(t *testing.T) {
+			ucharness.MigrateAll(t, env)
+		})
+
+		t.Run("negative-invalid-scope-dependency-rejected", func(t *testing.T) {
+			r, _ := migration.New(env.DB, env.Dialect, ucharness.TenancyMigration(env.Engine).FS, 3000001, 4800035)
+			if err := r.Apply(context.Background(), []migration.ModuleMigrations{{Module: "bad", DependsOn: []string{"missing"}, Directory: "tenancy"}}); err == nil {
+				t.Fatal("expected missing dependency to fail")
+			}
+		})
+
+		t.Run("boundary-check-compatibility-passes-after-migrate", func(t *testing.T) {
+			r, _ := migration.New(env.DB, env.Dialect, ucharness.TenancyMigration(env.Engine).FS, 3000001, 4800035)
+			if err := r.CheckCompatibility(context.Background()); err != nil {
+				t.Fatalf("CheckCompatibility: %v", err)
+			}
+		})
 	})
 }

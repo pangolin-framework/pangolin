@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/seed"
@@ -330,3 +332,135 @@ func TestUC_SEED_03_TenantTargetAndHostTargetIsolation(t *testing.T) {
 		})
 	})
 }
+
+func TestUC_SEED_02_SoftDeletedEntityRestoredWithOption(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "seed_02")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine))
+	migrateSeedItems(t, env)
+	mgr := env.NewUOW()
+	actors := ucharness.NewActors(t, env)
+	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+	store := seedEntityStore{dialect: env.Dialect}
+
+	// Seed item then soft-delete it via SQL.
+	_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		_, err := seed.EnsureEntities(work, store, []seedEntity{{ID: "sd-1", Title: "Deleted", Versioned: domain.Versioned{Version: 1}}}, func(e seedEntity) string { return e.ID })
+		return err
+	})
+	env.Observer.Exec(t, "UPDATE uc_seed_items SET deleted_at='2026-06-01T00:00:00Z', deleted_by='admin' WHERE id='sd-1'")
+
+	t.Run("negative-default-ensure-skips-soft-deleted-without-resurrecting", func(t *testing.T) {
+		var res seed.EnsureResult
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var e error
+			res, e = seed.EnsureEntities(work, store, []seedEntity{{ID: "sd-1", Title: "Deleted", Versioned: domain.Versioned{Version: 1}}}, func(e seedEntity) string { return e.ID })
+			return e
+		})
+		if err != nil || res.Created != 0 {
+			t.Fatalf("default EnsureEntities = (%+v, %v), want Created=0", res, err)
+		}
+		if env.Observer.Count(t, "uc_seed_items", "id='sd-1' AND deleted_at IS NOT NULL") != 1 {
+			t.Fatal("soft-deleted row resurrected unexpectedly")
+		}
+	})
+
+	t.Run("happy-with-restore-soft-deleted-restores-record", func(t *testing.T) {
+		var res seed.EnsureResult
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var e error
+			res, e = seed.EnsureEntities(work, store, []seedEntity{{ID: "sd-1", Title: "Restored", Versioned: domain.Versioned{Version: 1}}}, func(e seedEntity) string { return e.ID },
+				seed.WithRestoreSoftDeleted(func(ctx context.Context, key string, _ seedEntity) (bool, error) {
+					exec, err := database.Current(ctx)
+					if err != nil {
+						return false, err
+					}
+					_, err = exec.Exec(ctx, "UPDATE uc_seed_items SET deleted_at=NULL, deleted_by='' WHERE id=?", key)
+					return err == nil, err
+				}),
+			)
+			return e
+		})
+		if err != nil || res.Restored != 1 {
+			t.Fatalf("WithRestoreSoftDeleted = (%+v, %v), want Restored=1", res, err)
+		}
+		if env.Observer.Count(t, "uc_seed_items", "id='sd-1' AND deleted_at IS NULL") != 1 {
+			t.Fatal("expected deleted_at cleared after restore")
+		}
+	})
+
+	t.Run("boundary-invalid-entity-rejected-before-db-touch", func(t *testing.T) {
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, e := seed.EnsureEntities(work, store, []seedEntity{{ID: "bad", Versioned: domain.Versioned{Version: 0}}}, func(e seedEntity) string { return e.ID })
+			return e
+		})
+		if err == nil {
+			t.Fatal("expected version=0 entity to fail")
+		}
+	})
+}
+
+func TestUC_SEED_04_ContributorsOrderedStepFailureRollsBackOnlyThatStepAndInvalidContributor(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite}, func(t *testing.T, env *ucharness.Env) {
+		migrateSeedItems(t, env)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+		actors.GrantTenant(t, "t-alpha", scope.PrincipalRef{ID: "alice", Kind: "user"}, 1)
+		store := seedEntityStore{dialect: env.Dialect}
+
+		runner := seed.NewRunner(seed.Options{
+			ModuleOrder: []string{"m1", "m2"},
+			Binder:      actorScopeBinder{actors: actors, userID: "alice"},
+			UOW:         mgr,
+			Dialect:     env.Dialect,
+			Clock:       func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) },
+		})
+
+		t.Run("negative-invalid-contributor-rejected", func(t *testing.T) {
+			if err := runner.Register(seed.Contributor{Name: "", Module: "m1", Seed: func(seed.Context) error { return nil }}); !errors.Is(err, seed.ErrInvalidContributor) {
+				t.Fatalf("empty name err = %v, want ErrInvalidContributor", err)
+			}
+			if err := runner.Register(seed.Contributor{Name: "nilfn", Module: "m1", Seed: nil}); !errors.Is(err, seed.ErrInvalidContributor) {
+				t.Fatalf("nil Seed fn err = %v, want ErrInvalidContributor", err)
+			}
+		})
+
+		t.Run("happy-step1-commits-even-when-step2-fails-and-rolls-back-step2", func(t *testing.T) {
+			_ = runner.Register(seed.Contributor{
+				Name: "step-1", Module: "m1", Order: 1,
+				Seed: func(sc seed.Context) error {
+					_, err := seed.EnsureEntities(sc.Context(), store, []seedEntity{{ID: "s4-1", Title: "Keep", Versioned: domain.Versioned{Version: 1}}}, func(e seedEntity) string { return e.ID })
+					return err
+				},
+			})
+			_ = runner.Register(seed.Contributor{
+				Name: "step-2-fail", Module: "m2", Order: 1,
+				Seed: func(sc seed.Context) error {
+					if err := store.Create(sc.Context(), seedEntity{ID: "s4-2-rb", Title: "Drop", Versioned: domain.Versioned{Version: 1}}); err != nil {
+						return err
+					}
+					return errors.New("step2-boom")
+				},
+			})
+
+			if _, runErr := runner.Run(context.Background(), seed.TenantTarget("t-alpha")); runErr == nil {
+				t.Fatal("expected step2 failure")
+			}
+			if env.Observer.Count(t, "uc_seed_items", "id='s4-1'") != 1 {
+				t.Fatal("step1 should remain committed")
+			}
+			if env.Observer.Count(t, "uc_seed_items", "id='s4-2-rb'") != 0 {
+				t.Fatal("step2 should be rolled back")
+			}
+		})
+
+		t.Run("boundary-duplicate-contributor-name-rejected", func(t *testing.T) {
+			if err := runner.Register(seed.Contributor{Name: "step-1", Module: "m1", Seed: func(seed.Context) error { return nil }}); err == nil {
+				t.Fatal("expected duplicate contributor registration to fail")
+			}
+		})
+	})
+}
+
+var _ = config.Source{}

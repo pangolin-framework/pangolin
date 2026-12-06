@@ -267,3 +267,63 @@ func TestUC_DF_02_ProtectedFilterCannotBeDisabled(t *testing.T) {
 		_ = fmt.Sprint("ok")
 	})
 }
+
+func TestUC_DF_03_NestedEnableDisableAndConcurrentGoroutinesIsolated(t *testing.T) {
+	type customFilter struct{}
+
+	t.Run("happy-nested-disable-enable-restores-outer-frame", func(t *testing.T) {
+		base := context.Background()
+		if !datafilter.IsEnabled[customFilter](base) {
+			t.Fatal("default filter should be enabled")
+		}
+		err := datafilter.Disable[customFilter](base, func(disCtx context.Context) error {
+			if datafilter.IsEnabled[customFilter](disCtx) {
+				return errors.New("expected disabled inside Disable")
+			}
+			return datafilter.Enable[customFilter](disCtx, func(enCtx context.Context) error {
+				if !datafilter.IsEnabled[customFilter](enCtx) {
+					return errors.New("expected enabled inside nested Enable")
+				}
+				if datafilter.IsEnabled[customFilter](disCtx) {
+					return errors.New("outer Disable mutated by inner Enable")
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatalf("nested Disable/Enable: %v", err)
+		}
+		if !datafilter.IsEnabled[customFilter](base) {
+			t.Fatal("base ctx mutated")
+		}
+	})
+
+	t.Run("happy-parallel-goroutines-have-independent-filter-states", func(t *testing.T) {
+		errs := ucharness.RunBarrier(16, func(idx int) error {
+			base := context.Background()
+			if idx%2 == 0 {
+				return datafilter.Enable[customFilter](base, func(ctx context.Context) error {
+					if !datafilter.IsEnabled[customFilter](ctx) {
+						return errors.New("even expected enabled")
+					}
+					return nil
+				})
+			}
+			return datafilter.Disable[customFilter](base, func(ctx context.Context) error {
+				if datafilter.IsEnabled[customFilter](ctx) {
+					return errors.New("odd expected disabled")
+				}
+				return nil
+			})
+		})
+		if len(errs) > 0 {
+			t.Fatalf("concurrent datafilter errs: %v", errs)
+		}
+	})
+
+	t.Run("negative-non-struct-primitive-filter-type-rejected", func(t *testing.T) {
+		if err := datafilter.Enable[string](context.Background(), func(context.Context) error { return nil }); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("primitive filter err = %v, want ErrInvalidFilterType", err)
+		}
+	})
+}

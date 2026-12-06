@@ -2,10 +2,12 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -260,6 +262,41 @@ func TestUC_PG_03_PoolReuseDoesNotLeakTransactionLocalSetting(t *testing.T) {
 			}
 			if seenUpper != "T-ALPHA" {
 				t.Fatalf("seenUpper = %q, want T-ALPHA", seenUpper)
+			}
+		})
+	})
+}
+
+func TestUC_PG_04_MapErrorUniqueSerializationDeadlock(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		_ = env
+		t.Run("happy-maps-unique-23505-to-ErrConflict", func(t *testing.T) {
+			pgErr := &pgconn.PgError{Code: "23505", Message: "duplicate key"}
+			if mapped := postgres.MapError(pgErr); !errors.Is(mapped, database.ErrConflict) {
+				t.Fatalf("23505 mapped = %v, want ErrConflict", mapped)
+			}
+		})
+
+		t.Run("happy-maps-serialization-40001-and-deadlock-40P01-preserving-cause", func(t *testing.T) {
+			serErr := &pgconn.PgError{Code: "40001", Message: "serialization failure"}
+			dlErr := &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
+			mSer := postgres.MapError(serErr)
+			mDL := postgres.MapError(dlErr)
+			if mSer == nil || !errors.Is(mSer, serErr) {
+				t.Fatalf("40001 mapped=%v", mSer)
+			}
+			if mDL == nil || !errors.Is(mDL, dlErr) {
+				t.Fatalf("40P01 mapped=%v", mDL)
+			}
+		})
+
+		t.Run("boundary-nil-and-unknown-error-pass-through-unchanged", func(t *testing.T) {
+			if postgres.MapError(nil) != nil {
+				t.Fatal("MapError(nil) != nil")
+			}
+			raw := errors.New("other")
+			if postgres.MapError(raw) != raw {
+				t.Fatal("unknown error modified")
 			}
 		})
 	})

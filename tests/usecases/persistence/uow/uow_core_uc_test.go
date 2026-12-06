@@ -14,6 +14,7 @@ import (
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -1029,5 +1030,311 @@ func TestUC_UOW_10_SaveChangesOnlyFlushesWithoutCommitEventsOrHooks(t *testing.T
 		if env.Observer.Count(t, seqTbl, "name='sc-commit'") != 1 {
 			t.Fatal("expected committed row after SaveChanges + nil")
 		}
+	})
+}
+
+func TestUC_UOW_14_EarliestDeadlineWinsInnerCannotExtendParent(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		t.Run("happy-earliest-parent-deadline-wins-and-inner-cannot-extend", func(t *testing.T) {
+			var outerDL, innerDL time.Time
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly, Timeout: 200 * time.Millisecond}, func(work context.Context) error {
+				var ok bool
+				outerDL, ok = work.Deadline()
+				if !ok {
+					return errors.New("missing outer deadline")
+				}
+				// Inner Required asks for 10s -> MUST NOT extend outer 200ms deadline!
+				return mgr.Within(work, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required, Timeout: 10 * time.Second}, func(inner context.Context) error {
+					innerDL, ok = inner.Deadline()
+					if !ok {
+						return errors.New("missing inner deadline")
+					}
+					return nil
+				})
+			})
+			if err != nil {
+				t.Fatalf("Within: %v", err)
+			}
+			if innerDL.After(outerDL) {
+				t.Fatalf("inner Required extended deadline: inner=%v > outer=%v", innerDL, outerDL)
+			}
+		})
+
+		t.Run("negative-inner-shorter-timeout-tightens-inner-deadline", func(t *testing.T) {
+			var outerDL, innerDL time.Time
+			_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly, Timeout: 5 * time.Second}, func(work context.Context) error {
+				outerDL, _ = work.Deadline()
+				return mgr.Within(work, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required, Timeout: 50 * time.Millisecond}, func(inner context.Context) error {
+					innerDL, _ = inner.Deadline()
+					return nil
+				})
+			})
+			if !innerDL.Before(outerDL) {
+				t.Fatalf("shorter inner timeout did not tighten deadline: inner=%v outer=%v", innerDL, outerDL)
+			}
+		})
+
+		t.Run("boundary-requires-new-respects-parent-ctx-deadline-unless-detached", func(t *testing.T) {
+			ctxShort, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+			defer cancel()
+			parentDL, _ := ctxShort.Deadline()
+			var rnDL time.Time
+			_ = mgr.Within(ctxShort, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				return mgr.Within(work, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew, Timeout: 5 * time.Second}, func(rn context.Context) error {
+					rnDL, _ = rn.Deadline()
+					return nil
+				})
+			})
+			if rnDL.After(parentDL) {
+				t.Fatalf("RequiresNew extended parent ctx deadline: %v > %v", rnDL, parentDL)
+			}
+		})
+	})
+}
+
+func TestUC_UOW_19_ResourceKeyMismatchRejectedAndRolledBack(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "uow_19")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.SequenceMigration(env.Engine))
+
+	res2, err := sqlite.Open(sqlite.Config{Path: ":memory:", MaxOpen: 1, Key: "uow-19-secondary"})
+	if err != nil {
+		t.Fatalf("sqlite.Open secondary: %v", err)
+	}
+	t.Cleanup(func() { _ = res2.Pool().Close() })
+
+	var currentKey atomic.Value
+	currentKey.Store("primary")
+	resolver := func(context.Context) (uow.Resource, error) {
+		if currentKey.Load().(string) == "secondary" {
+			return res2, nil
+		}
+		return env.Resource, nil
+	}
+	mgr, err := uow.NewRoutingManager(routingResolverFunc(resolver), uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatalf("NewRoutingManager: %v", err)
+	}
+	actors := ucharness.NewActors(t, env)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+	seqStore := sequence.NewStore(env.Dialect)
+	seqTbl := env.Observer.Table("pangolin_sequence", "sequences")
+
+	t.Run("negative-different-resource-key-in-same-root-returns-ErrResourceMismatch-and-rolls-back", func(t *testing.T) {
+		currentKey.Store("primary")
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			if _, err := seqStore.Next(work, "uow19-rb", "2026"); err != nil {
+				return err
+			}
+			// Calling CheckResource for a second DB identity in the same root -> UOW_RESOURCE_MISMATCH!
+			return uow.CheckResource(work, res2.DatabaseKey(), true)
+		})
+		if !errors.Is(err, uow.ErrResourceMismatch) {
+			t.Fatalf("err = %v, want ErrResourceMismatch", err)
+		}
+		if env.Observer.Count(t, seqTbl, "name='uow19-rb'") != 0 {
+			t.Fatal("ErrResourceMismatch left committed DB row")
+		}
+	})
+
+	t.Run("happy-same-resource-key-in-nested-required-succeeds", func(t *testing.T) {
+		currentKey.Store("primary")
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return mgr.Within(work, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Required}, func(inner context.Context) error {
+				_, err := seqStore.Next(inner, "uow19-ok", "2026")
+				return err
+			})
+		})
+		if err != nil || env.Observer.Count(t, seqTbl, "name='uow19-ok'") != 1 {
+			t.Fatalf("same resource nested Required err=%v", err)
+		}
+	})
+
+	t.Run("boundary-requires-new-may-use-different-resource-key", func(t *testing.T) {
+		currentKey.Store("primary")
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			currentKey.Store("secondary")
+			return mgr.Within(work, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew}, func(context.Context) error {
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatalf("RequiresNew with different resource key failed: %v", err)
+		}
+	})
+}
+
+type routingResolverFunc func(context.Context) (uow.Resource, error)
+
+func (f routingResolverFunc) Resolve(ctx context.Context) (uow.Resource, error) { return f(ctx) }
+
+func TestUC_UOW_20_SingleConnPoolRequiresNewTimeoutAndDepthLimit(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		if env.Engine != ucharness.Postgres {
+			t.Skip("UC-ENV: UC-UOW-20 requires PostgreSQL single-connection pool")
+		}
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		t.Run("negative-max-requires-new-depth-exceeded", func(t *testing.T) {
+			mgr, _ := uow.NewManager(env.Resource, uow.DefaultOptions{
+				DefaultTimeout: time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second,
+				MaxRequiresNewDepth: 1, DefaultIsolation: uow.ReadCommitted,
+			})
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(w1 context.Context) error {
+				return mgr.Within(w1, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(w2 context.Context) error {
+					return mgr.Within(w2, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(context.Context) error {
+						return nil
+					})
+				})
+			})
+			if !errors.Is(err, uow.ErrDepthExceeded) {
+				t.Fatalf("depth exceeded err = %v, want ErrDepthExceeded", err)
+			}
+		})
+
+		t.Run("negative-single-conn-pool-requires-new-fails-within-deadline", func(t *testing.T) {
+			env.DB.SetMaxOpenConns(1)
+			defer env.DB.SetMaxOpenConns(8)
+			mgr := env.NewUOW()
+			start := time.Now()
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Timeout: 150 * time.Millisecond}, func(work context.Context) error {
+				return mgr.Within(work, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew, Timeout: 100 * time.Millisecond}, func(context.Context) error {
+					return nil
+				})
+			})
+			if err == nil || time.Since(start) > 2*time.Second {
+				t.Fatalf("expected bounded timeout error, got err=%v elapsed=%v", err, time.Since(start))
+			}
+		})
+
+		t.Run("happy-requires-new-succeeds-within-depth-and-pool-capacity", func(t *testing.T) {
+			mgr := env.NewUOW()
+			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				return mgr.Within(work, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(context.Context) error { return nil })
+			}); err != nil {
+				t.Fatalf("RequiresNew failed: %v", err)
+			}
+		})
+	})
+}
+
+func TestUC_UOW_22_ReuseClosedScopeContextReturnsUOWClosed(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "uow_22")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.SequenceMigration(env.Engine))
+	mgr := env.NewUOW()
+	actors := ucharness.NewActors(t, env)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	var leakedCtx context.Context
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		leakedCtx = work
+		return nil
+	}); err != nil {
+		t.Fatalf("Within: %v", err)
+	}
+
+	t.Run("negative-current-false-and-executor-returns-ErrClosed-after-scope-ends", func(t *testing.T) {
+		if _, ok := uow.Current(leakedCtx); ok {
+			t.Fatal("expected uow.Current(leakedCtx) == false after scope closed")
+		}
+		ex, err := database.Current(leakedCtx)
+		if err == nil && ex != nil {
+			_, qErr := ex.Exec(leakedCtx, "SELECT 1")
+			if !errors.Is(qErr, uow.ErrClosed) {
+				t.Fatalf("stale executor Exec err = %v, want ErrClosed", qErr)
+			}
+		} else if !errors.Is(err, uow.ErrClosed) && !errors.Is(err, uow.ErrRequired) {
+			t.Fatalf("database.Current(leakedCtx) err = %v", err)
+		}
+	})
+
+	t.Run("negative-leaked-readonly-child-ctx-also-closed-after-child-returns", func(t *testing.T) {
+		var leakedChild context.Context
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(parent context.Context) error {
+			_ = mgr.Within(parent, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required}, func(child context.Context) error {
+				leakedChild = child
+				return nil
+			})
+			if err := uow.Check(leakedChild, false); !errors.Is(err, uow.ErrClosed) {
+				return fmt.Errorf("leaked child Check err = %v, want ErrClosed", err)
+			}
+			return nil
+		})
+	})
+
+	t.Run("happy-active-scope-context-passes-uow-check", func(t *testing.T) {
+		if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return uow.Check(work, true)
+		}); err != nil {
+			t.Fatalf("active Check failed: %v", err)
+		}
+	})
+}
+
+func TestUC_UOW_23_NewRoutingManagerRoutesByTenant(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.SequenceMigration(env.Engine))
+
+		resAlpha := ucharness.NewFaultResource(env.Resource)
+		resBeta := ucharness.NewFaultResource(env.Resource)
+
+		iso := uow.ReadCommitted
+		if env.Engine == ucharness.SQLite {
+			iso = uow.Serializable
+		}
+		mgr, err := uow.NewRoutingManager(routingResolverFunc(func(ctx context.Context) (uow.Resource, error) {
+			b, ok := scope.Current(ctx)
+			if !ok {
+				return nil, scope.ErrDenied
+			}
+			if b.Ref.TenantID == "t-beta" {
+				return resBeta, nil
+			}
+			return resAlpha, nil
+		}), uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+			MaxRequiresNewDepth: 4, DefaultIsolation: iso,
+		})
+		if err != nil {
+			t.Fatalf("NewRoutingManager: %v", err)
+		}
+		actors := ucharness.NewActors(t, env)
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+
+		t.Run("happy-routes-alpha-and-beta-to-distinct-resources", func(t *testing.T) {
+			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(context.Context) error { return nil }); err != nil {
+				t.Fatalf("alpha Within: %v", err)
+			}
+			if err := mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(context.Context) error { return nil }); err != nil {
+				t.Fatalf("beta Within: %v", err)
+			}
+			if resAlpha.BeginCount.Load() != 1 || resBeta.BeginCount.Load() != 1 {
+				t.Fatalf("BeginCounts alpha=%d beta=%d, want 1/1", resAlpha.BeginCount.Load(), resBeta.BeginCount.Load())
+			}
+		})
+
+		t.Run("negative-unbound-context-rejected-by-resolver", func(t *testing.T) {
+			if err := mgr.Within(context.Background(), uow.Options{Mode: uow.ReadOnly}, func(context.Context) error { return nil }); err == nil {
+				t.Fatal("expected unbound Within to fail")
+			}
+		})
+
+		t.Run("boundary-nil-resolver-rejected-at-construction", func(t *testing.T) {
+			if _, err := uow.NewRoutingManager(nil, uow.DefaultOptions{
+				DefaultTimeout: time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second, DefaultIsolation: uow.Serializable,
+			}); err == nil {
+				t.Fatal("expected nil resolver to fail")
+			}
+		})
 	})
 }

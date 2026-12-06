@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -91,6 +92,53 @@ func TestUC_SQ_01_Concurrent8WritersNoSQLiteBusy(t *testing.T) {
 			if len(errs) > 0 {
 				t.Fatalf("concurrent readers+writers errors: %v", errs)
 			}
+		})
+	})
+}
+
+func TestUC_SQ_02_ForeignKeysEnforced(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		env.Observer.Exec(t, `CREATE TABLE uc_sq02_parent (id TEXT PRIMARY KEY)`)
+		env.Observer.Exec(t, `CREATE TABLE uc_sq02_child (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES uc_sq02_parent(id))`)
+		env.Observer.Exec(t, `INSERT INTO uc_sq02_parent(id) VALUES ('p1')`)
+
+		t.Run("happy-valid-fk-reference-commits", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, _ := database.Current(work)
+				_, err := ex.Exec(work, `INSERT INTO uc_sq02_child(id, parent_id) VALUES ('c1', 'p1')`)
+				return err
+			})
+			if err != nil || env.Observer.Count(t, "uc_sq02_child", "id='c1'") != 1 {
+				t.Fatalf("valid FK err=%v", err)
+			}
+		})
+
+		t.Run("negative-dangling-fk-reference-rejected-with-zero-residue", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, _ := database.Current(work)
+				_, err := ex.Exec(work, `INSERT INTO uc_sq02_child(id, parent_id) VALUES ('c-bad', 'no-such-parent')`)
+				return err
+			})
+			if err == nil || env.Observer.Count(t, "uc_sq02_child", "id='c-bad'") != 0 {
+				t.Fatalf("expected FK violation, got err=%v", err)
+			}
+		})
+
+		t.Run("boundary-deleting-referenced-parent-rejected", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, _ := database.Current(work)
+				_, err := ex.Exec(work, `DELETE FROM uc_sq02_parent WHERE id='p1'`)
+				return err
+			})
+			if err == nil || env.Observer.Count(t, "uc_sq02_parent", "id='p1'") != 1 {
+				t.Fatalf("expected parent delete with child FK to fail, err=%v", err)
+			}
+			_ = errors.New("")
 		})
 	})
 }
