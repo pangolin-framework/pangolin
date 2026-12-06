@@ -136,6 +136,26 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 			t.Fatalf("expected started=%v stopped=%v", started.Load(), stopped.Load())
 		}
 	})
+
+	t.Run("negative-nil-root-module-rejected", func(t *testing.T) {
+		if err := app.Run(context.Background(), nil); err == nil {
+			t.Fatal("expected app.Run(nil) to fail")
+		}
+	})
+
+	t.Run("boundary-startup-check-failure-aborts-before-start", func(t *testing.T) {
+		var started atomic.Bool
+		err := app.Run(
+			context.Background(),
+			&failingConfigApp{started: &started},
+			app.StartupChecks(func(context.Context, module.Runtime) error {
+				return io.ErrUnexpectedEOF
+			}),
+		)
+		if err == nil || started.Load() {
+			t.Fatalf("expected StartupCheck failure before Start (err=%v, started=%v)", err, started.Load())
+		}
+	})
 }
 
 type failingConfigApp struct {
@@ -186,6 +206,23 @@ func TestUC_APP_02_InvalidConfigFailsBeforeModuleStart(t *testing.T) {
 		}
 		if started.Load() {
 			t.Fatal("Start must not be called when uow.default_timeout is invalid")
+		}
+	})
+
+	t.Run("happy-valid-config-starts-and-stops-cleanly", func(t *testing.T) {
+		var started atomic.Bool
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err := app.Run(
+			ctx,
+			&failingConfigApp{started: &started},
+			app.Sources(config.Source{
+				Name:   "environment",
+				Values: map[string]string{"uow.default_timeout": "3s"},
+			}),
+		)
+		if err != nil || !started.Load() {
+			t.Fatalf("valid config Run = (err=%v, started=%v)", err, started.Load())
 		}
 	})
 }

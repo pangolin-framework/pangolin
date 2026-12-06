@@ -593,9 +593,14 @@ func TestUC_DB_06_ConfigDrivenPortability(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("listIDs: %v", err)
 		}
-		if !reflect.DeepEqual(got, []string{"p1", "p2"}) {
-			t.Fatalf("engine %s listIDs = %v, want [p1 p2]", env.Name, got)
-		}
+		t.Run("happy-same-repo-consistent-across-driver", func(t *testing.T) {
+			if !reflect.DeepEqual(got, []string{"p1", "p2"}) {
+				t.Fatalf("engine %s listIDs = %v, want [p1 p2]", env.Name, got)
+			}
+			if env.Observer.Count(t, "uc_items", "tenant_id='t-alpha'") != 2 {
+				t.Fatalf("expected 2 rows in DB")
+			}
+		})
 		resultsByEngine[env.Name] = got
 	})
 

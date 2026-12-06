@@ -385,6 +385,51 @@ func TestUC_UOW_04_ParallelRequiresNewUnderSharedParent(t *testing.T) {
 				t.Fatalf("expected 9 committed sequence rows, got %d", cnt)
 			}
 		})
+
+		t.Run("negative-failed-parallel-child-rolls-back-without-corrupting-siblings", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(parentWork context.Context) error {
+				errs := ucharness.RunBarrier(8, func(idx int) error {
+					return mgr.Within(parentWork, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew}, func(childWork context.Context) error {
+						_, _ = repo.Next(childWork, fmt.Sprintf("par-fail-%d", idx), "2026")
+						if idx == 3 {
+							return errors.New("child-3-abort")
+						}
+						return nil
+					})
+				})
+				if len(errs) != 1 {
+					return fmt.Errorf("expected 1 child error, got %v", errs)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("parent Within failed: %v", err)
+			}
+			if env.Observer.Count(t, seqTbl, "name='par-fail-3'") != 0 {
+				t.Fatal("failed child 3 left residue")
+			}
+			if env.Observer.Count(t, seqTbl, "name LIKE 'par-fail-%'") != 7 {
+				t.Fatal("expected 7 sibling RequiresNew rows committed")
+			}
+		})
+
+		t.Run("boundary-requiresnew-depth-limit-enforced", func(t *testing.T) {
+			var recurse func(context.Context, int) error
+			recurse = func(c context.Context, depth int) error {
+				if depth > 6 {
+					return nil
+				}
+				return mgr.Within(c, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(next context.Context) error {
+					return recurse(next, depth+1)
+				})
+			}
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				return recurse(work, 1)
+			})
+			if !errors.Is(err, uow.ErrDepthExceeded) {
+				t.Fatalf("deep RequiresNew err = %v, want ErrDepthExceeded", err)
+			}
+		})
 	})
 }
 
@@ -441,6 +486,21 @@ func TestUC_UOW_05_DetachTopLevelReadmission(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatal("expected detached re-admission to fail after tenant revocation")
+		}
+	})
+
+	t.Run("boundary-detach-preserves-tenant-and-scope-binding", func(t *testing.T) {
+		actors.GrantTenant(t, "t-alpha", scope.PrincipalRef{ID: "alice", Kind: "user"}, 2)
+		freshCtx := actors.AsUser(t, "t-alpha", "alice")
+		var detached scope.ScopeBinding
+		var ok bool
+		_ = mgr.Within(freshCtx, uow.Options{Mode: uow.ReadOnly}, func(outer context.Context) error {
+			d := uow.Detach(outer)
+			detached, ok = scope.Current(d)
+			return nil
+		})
+		if !ok || detached.Ref.TenantID != "t-alpha" || detached.Principal.ID != "alice" {
+			t.Fatalf("detached scope binding lost: ok=%v binding=%+v", ok, detached)
 		}
 	})
 }
@@ -545,76 +605,135 @@ func TestUC_UOW_07_PropagationRejectsTenantIdentityScopeSwitch(t *testing.T) {
 
 	actors := ucharness.NewActors(t, env, ucharness.WithScopeProviders(customScopeProvider{kind: "org.organization"}))
 	alphaAlice := actors.AsUser(t, "t-alpha", "alice")
+	actors.GrantTenant(t, "t-beta", scope.PrincipalRef{ID: "alice", Kind: "user"}, 1)
+	actors.GrantTenant(t, "t-alpha", scope.PrincipalRef{ID: "bob", Kind: "user"}, 1)
 
-	// Verify inside active UOW: re-binding tenant/identity/scope on an active work ctx fails with mismatch and BeginCount == 1.
-	t.Run("negative-rebinding-scope-under-active-UOW-triggers-mismatch-no-second-begin", func(t *testing.T) {
-		for _, prop := range []uow.Propagation{uow.Required, uow.RequiresNew} {
-			fault.BeginCount.Store(0)
-			var nestedErr error
-			_ = mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
-				// Re-bind a different scope on the active work context using real Registry.Bind.
-				otherScopeCtx, bindErr := actors.Registry.Bind(work, scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "org-1"})
-				if bindErr != nil {
-					return bindErr
-				}
-				nestedErr = mgr.Within(otherScopeCtx, uow.Options{Mode: uow.ReadOnly, Propagation: prop}, func(context.Context) error {
-					return nil
-				})
-				return nestedErr
+	t.Run("negative-required-tenant-switch-returns-ErrTenantMismatch-and-poisons-root", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		var nestedErr error
+		outerErr := mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			betaOnWork, err := actors.TryAsUser(work, "t-beta", "alice")
+			if err != nil {
+				return err
+			}
+			nestedErr = mgr.Within(betaOnWork, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required}, func(context.Context) error {
+				return nil
 			})
-			if !errors.Is(nestedErr, uow.ErrScopeMismatch) {
-				t.Fatalf("prop=%v err = %v, want ErrScopeMismatch", prop, nestedErr)
-			}
-			if fault.BeginCount.Load() != 1 {
-				t.Fatalf("prop=%v BeginCount = %d, want 1", prop, fault.BeginCount.Load())
-			}
+			return nil // swallow to prove root is rollback-only
+		})
+		if !errors.Is(nestedErr, uow.ErrTenantMismatch) || !errors.Is(outerErr, uow.ErrRollbackOnly) {
+			t.Fatalf("nestedErr=%v outerErr=%v, want ErrTenantMismatch + ErrRollbackOnly", nestedErr, outerErr)
 		}
-
-		// Tenant switch under active UOW via Registry/Resolver on work context.
-		for _, prop := range []uow.Propagation{uow.Required, uow.RequiresNew} {
-			fault.BeginCount.Store(0)
-			var nestedErr error
-			_ = mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
-				// Bind t-beta on active work context (simulating mid-UOW tenant switch attempt).
-				actors.GrantTenant(t, "t-beta", scope.PrincipalRef{ID: "alice", Kind: "user"}, 1)
-				betaOnWork, err := actors.TryAsUser(work, "t-beta", "alice")
-				if err != nil {
-					return err
-				}
-				nestedErr = mgr.Within(betaOnWork, uow.Options{Mode: uow.ReadOnly, Propagation: prop}, func(context.Context) error {
-					return nil
-				})
-				return nestedErr
-			})
-			if !errors.Is(nestedErr, uow.ErrTenantMismatch) {
-				t.Fatalf("tenant switch prop=%v err = %v, want ErrTenantMismatch", prop, nestedErr)
-			}
-			if fault.BeginCount.Load() != 1 {
-				t.Fatalf("tenant switch prop=%v BeginCount = %d, want 1", prop, fault.BeginCount.Load())
-			}
+		if fault.BeginCount.Load() != 1 {
+			t.Fatalf("BeginCount=%d, want 1", fault.BeginCount.Load())
 		}
+	})
 
-		// Identity switch under active UOW.
-		actors.GrantTenant(t, "t-alpha", scope.PrincipalRef{ID: "bob", Kind: "user"}, 1)
-		for _, prop := range []uow.Propagation{uow.Required, uow.RequiresNew} {
-			fault.BeginCount.Store(0)
-			var nestedErr error
-			_ = mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
-				bobOnWork, err := actors.TryAsUser(work, "t-alpha", "bob")
-				if err != nil {
-					return err
-				}
-				nestedErr = mgr.Within(bobOnWork, uow.Options{Mode: uow.ReadOnly, Propagation: prop}, func(context.Context) error {
-					return nil
-				})
-				return nestedErr
+	t.Run("negative-requiresnew-tenant-switch-returns-ErrTenantMismatch-zero-second-begin", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		var nestedErr error
+		_ = mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			betaOnWork, err := actors.TryAsUser(work, "t-beta", "alice")
+			if err != nil {
+				return err
+			}
+			nestedErr = mgr.Within(betaOnWork, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(context.Context) error {
+				return nil
 			})
-			if !errors.Is(nestedErr, uow.ErrIdentityMismatch) {
-				t.Fatalf("identity switch prop=%v err = %v, want ErrIdentityMismatch", prop, nestedErr)
+			return nestedErr
+		})
+		if !errors.Is(nestedErr, uow.ErrTenantMismatch) || fault.BeginCount.Load() != 1 {
+			t.Fatalf("nestedErr=%v BeginCount=%d, want ErrTenantMismatch/1", nestedErr, fault.BeginCount.Load())
+		}
+	})
+
+	t.Run("negative-required-identity-switch-returns-ErrIdentityMismatch-and-poisons-root", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		var nestedErr error
+		outerErr := mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			bobOnWork, err := actors.TryAsUser(work, "t-alpha", "bob")
+			if err != nil {
+				return err
 			}
-			if fault.BeginCount.Load() != 1 {
-				t.Fatalf("identity switch prop=%v BeginCount = %d, want 1", prop, fault.BeginCount.Load())
+			nestedErr = mgr.Within(bobOnWork, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required}, func(context.Context) error {
+				return nil
+			})
+			return nil
+		})
+		if !errors.Is(nestedErr, uow.ErrIdentityMismatch) || !errors.Is(outerErr, uow.ErrRollbackOnly) {
+			t.Fatalf("nestedErr=%v outerErr=%v, want ErrIdentityMismatch + ErrRollbackOnly", nestedErr, outerErr)
+		}
+		if fault.BeginCount.Load() != 1 {
+			t.Fatalf("BeginCount=%d, want 1", fault.BeginCount.Load())
+		}
+	})
+
+	t.Run("negative-requiresnew-identity-switch-returns-ErrIdentityMismatch-zero-second-begin", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		var nestedErr error
+		_ = mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			bobOnWork, err := actors.TryAsUser(work, "t-alpha", "bob")
+			if err != nil {
+				return err
 			}
+			nestedErr = mgr.Within(bobOnWork, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(context.Context) error {
+				return nil
+			})
+			return nestedErr
+		})
+		if !errors.Is(nestedErr, uow.ErrIdentityMismatch) || fault.BeginCount.Load() != 1 {
+			t.Fatalf("nestedErr=%v BeginCount=%d, want ErrIdentityMismatch/1", nestedErr, fault.BeginCount.Load())
+		}
+	})
+
+	t.Run("negative-required-scope-switch-returns-ErrScopeMismatch-and-poisons-root", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		var nestedErr error
+		outerErr := mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			otherScopeCtx, bindErr := actors.Registry.Bind(work, scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "org-1"})
+			if bindErr != nil {
+				return bindErr
+			}
+			nestedErr = mgr.Within(otherScopeCtx, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required}, func(context.Context) error {
+				return nil
+			})
+			return nil
+		})
+		if !errors.Is(nestedErr, uow.ErrScopeMismatch) || !errors.Is(outerErr, uow.ErrRollbackOnly) {
+			t.Fatalf("nestedErr=%v outerErr=%v, want ErrScopeMismatch + ErrRollbackOnly", nestedErr, outerErr)
+		}
+		if fault.BeginCount.Load() != 1 {
+			t.Fatalf("BeginCount=%d, want 1", fault.BeginCount.Load())
+		}
+	})
+
+	t.Run("negative-requiresnew-scope-switch-returns-ErrScopeMismatch-zero-second-begin", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		var nestedErr error
+		_ = mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			otherScopeCtx, bindErr := actors.Registry.Bind(work, scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "org-1"})
+			if bindErr != nil {
+				return bindErr
+			}
+			nestedErr = mgr.Within(otherScopeCtx, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(context.Context) error {
+				return nil
+			})
+			return nestedErr
+		})
+		if !errors.Is(nestedErr, uow.ErrScopeMismatch) || fault.BeginCount.Load() != 1 {
+			t.Fatalf("nestedErr=%v BeginCount=%d, want ErrScopeMismatch/1", nestedErr, fault.BeginCount.Load())
+		}
+	})
+
+	t.Run("boundary-same-tenant-identity-scope-required-succeeds", func(t *testing.T) {
+		fault.BeginCount.Store(0)
+		err := mgr.Within(alphaAlice, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			return mgr.Within(work, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required}, func(context.Context) error {
+				return nil
+			})
+		})
+		if err != nil || fault.BeginCount.Load() != 1 {
+			t.Fatalf("same scope nested = (err=%v, begin=%d)", err, fault.BeginCount.Load())
 		}
 	})
 }
@@ -681,6 +800,29 @@ func TestUC_UOW_08_NoScopeOrNoWritableTxRefusesPoolAutocommit(t *testing.T) {
 				t.Fatalf("expected 0 rows (no autocommit fallback), got %d", cnt)
 			}
 			_ = seqStore
+		})
+
+		t.Run("boundary-readonly-nontransactional-allows-reads-on-non-rls-engine", func(t *testing.T) {
+			if env.Engine == ucharness.Postgres {
+				// Postgres requires transactions for RLS even on reads; ReadOnly TransactionAuto opens tx.
+				err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+					exec, _ := database.Current(work)
+					var cnt int64
+					return exec.QueryRow(work, fmt.Sprintf("SELECT COUNT(*) FROM %s", seqTbl)).Scan(&cnt)
+				})
+				if err != nil {
+					t.Fatalf("PG RO read: %v", err)
+				}
+				return
+			}
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly, Transaction: uow.NonTransactional}, func(work context.Context) error {
+				exec, _ := database.Current(work)
+				var cnt int64
+				return exec.QueryRow(work, fmt.Sprintf("SELECT COUNT(*) FROM %s", seqTbl)).Scan(&cnt)
+			})
+			if err != nil {
+				t.Fatalf("NonTransactional RO read: %v", err)
+			}
 		})
 	})
 }
@@ -847,6 +989,45 @@ func TestUC_UOW_10_SaveChangesOnlyFlushesWithoutCommitEventsOrHooks(t *testing.T
 		}
 		if env.Observer.Count(t, seqTbl, "name='savechanges-seq'") != 0 || env.Observer.Count(t, outTbl, "") != 0 {
 			t.Fatal("expected full rollback after SaveChanges + outer error")
+		}
+	})
+
+	t.Run("negative-savechanges-after-rollback-only-rejected", func(t *testing.T) {
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			sc, _ := uow.Current(work)
+			_ = sc.SetRollbackOnly(errors.New("poisoned"))
+			return sc.SaveChanges(work)
+		})
+		if !errors.Is(err, uow.ErrRollbackOnly) {
+			t.Fatalf("SaveChanges on rollback-only err = %v, want ErrRollbackOnly", err)
+		}
+	})
+
+	t.Run("boundary-savechanges-then-nil-commits-and-drains-once", func(t *testing.T) {
+		handlerRan.Store(0)
+		completedRan.Store(0)
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			sc, _ := uow.Current(work)
+			_ = sc.OnCompleted(func(context.Context, uow.Completion) error {
+				completedRan.Add(1)
+				return nil
+			})
+			if _, err := seqStore.Next(work, "sc-commit", "2026"); err != nil {
+				return err
+			}
+			if err := bus.Enqueue(work, testEvt{Name: "ev2"}); err != nil {
+				return err
+			}
+			return sc.SaveChanges(work)
+		})
+		if err != nil {
+			t.Fatalf("SaveChanges + commit: %v", err)
+		}
+		if handlerRan.Load() != 1 || completedRan.Load() != 1 {
+			t.Fatalf("handler=%d completed=%d, want 1/1", handlerRan.Load(), completedRan.Load())
+		}
+		if env.Observer.Count(t, seqTbl, "name='sc-commit'") != 1 {
+			t.Fatal("expected committed row after SaveChanges + nil")
 		}
 	})
 }

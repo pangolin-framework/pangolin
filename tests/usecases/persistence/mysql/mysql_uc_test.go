@@ -84,6 +84,17 @@ func TestUC_MY_01_OpenEnforcesClientFoundRowsParseTimeUTC(t *testing.T) {
 				t.Fatal("expected mysql.Open with empty DSN to fail")
 			}
 		})
+
+		t.Run("boundary-wrap-existing-pool-reports-capabilities-truthfully", func(t *testing.T) {
+			wrapped, err := mysql.Wrap(env.DB, "uc-my-wrap")
+			if err != nil {
+				t.Fatalf("mysql.Wrap: %v", err)
+			}
+			caps := wrapped.Capabilities()
+			if caps.RowLevelSecurity || !caps.TransactionReadOnly {
+				t.Fatalf("unexpected MySQL capabilities: %+v", caps)
+			}
+		})
 	})
 }
 
@@ -119,6 +130,30 @@ func TestUC_MY_02_CaseSensitiveIDCollation(t *testing.T) {
 				t.Fatalf("expected 2 distinct rows for abc and ABC, got %d", cnt)
 			}
 			_ = fmt.Sprint("ok")
+		})
+
+		t.Run("negative-same-case-collides-in-unique-constraint", func(t *testing.T) {
+			err := mgr.Within(lowerCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				exec, _ := database.Current(work)
+				_, err := exec.Exec(work, "INSERT INTO pangolin_sequence_sequences (tenant_id, name, period, value) VALUES ('t-alpha', 'abc', '2026', 99)")
+				return err
+			})
+			if !database.IsUniqueViolation(err) {
+				t.Fatalf("duplicate exact-case insert err = %v, want IsUniqueViolation", err)
+			}
+		})
+
+		t.Run("boundary-case-variant-tenant-ids-t-alpha-vs-T-ALPHA-isolated", func(t *testing.T) {
+			upperCtx := actors.AsUser(t, "T-ALPHA", "alice")
+			var nUpperTenant int64
+			err := mgr.Within(upperCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var e error
+				nUpperTenant, e = seqStore.Next(work, "abc", "2026")
+				return e
+			})
+			if err != nil || nUpperTenant != 1 {
+				t.Fatalf("T-ALPHA Next = (%d, %v), want (1, nil)", nUpperTenant, err)
+			}
 		})
 	})
 }

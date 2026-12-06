@@ -110,6 +110,24 @@ func TestUC_IDEM_01_AtomicSaveAndReplayOnce(t *testing.T) {
 				t.Fatalf("empty key err = %v, want ErrOptionsInvalid", err)
 			}
 		})
+
+		t.Run("boundary-rollback-leaves-zero-idempotency-record", func(t *testing.T) {
+			errFail := errors.New("fail-after-idem-reserve")
+			_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, _, err := store.Execute(work, "orders.create", "rb-idem-1", body, func(context.Context) ([]byte, error) {
+					return []byte(`{"ok":true}`), nil
+				})
+				if err != nil {
+					return err
+				}
+				return errFail
+			})
+			keyCol := env.Dialect.Identifier("key")
+			p1 := env.Observer.Placeholder(1)
+			if cnt := env.Observer.Count(t, idemTbl, fmt.Sprintf("%s=%s", keyCol, p1), "rb-idem-1"); cnt != 0 {
+				t.Fatalf("expected 0 idempotency rows after rollback, got %d", cnt)
+			}
+		})
 	})
 }
 
@@ -177,6 +195,49 @@ func TestUC_IDEM_02_ConcurrentSameKeySamePayload(t *testing.T) {
 				t.Fatalf("Observer seq value = %d, want 1", seqVal)
 			}
 		})
+
+		t.Run("negative-concurrent-different-payload-only-one-succeeds", func(t *testing.T) {
+			var okCount, rejectCount atomic.Int64
+			errs := ucharness.RunBarrier(4, func(idx int) error {
+				payload := []byte(fmt.Sprintf(`{"n":%d}`, idx))
+				err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					_, _, e := store.Execute(work, "orders.create", "conc-diff-payload", payload, func(context.Context) ([]byte, error) {
+						return []byte(`{"done":true}`), nil
+					})
+					return e
+				})
+				if err == nil {
+					okCount.Add(1)
+					return nil
+				}
+				if errors.Is(err, idempotency.ErrConflict) || errors.Is(err, idempotency.ErrInProgress) {
+					rejectCount.Add(1)
+					return nil
+				}
+				return err
+			})
+			if len(errs) > 0 || okCount.Load() != 1 || rejectCount.Load() != 3 {
+				t.Fatalf("ok=%d reject=%d errs=%v, want 1/3/nil", okCount.Load(), rejectCount.Load(), errs)
+			}
+		})
+
+		t.Run("boundary-concurrent-replays-after-commit-all-replay", func(t *testing.T) {
+			var reps atomic.Int64
+			errs := ucharness.RunBarrier(8, func(int) error {
+				return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					_, rep, e := store.Execute(work, "orders.create", "conc-key-1", body, func(context.Context) ([]byte, error) {
+						return []byte(`{"never":true}`), nil
+					})
+					if rep {
+						reps.Add(1)
+					}
+					return e
+				})
+			})
+			if len(errs) > 0 || reps.Load() != 8 {
+				t.Fatalf("reps=%d errs=%v, want 8/nil", reps.Load(), errs)
+			}
+		})
 	})
 }
 
@@ -200,6 +261,20 @@ func TestUC_IDEM_03_SameKeyDifferentPayloadConflict(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("initial Execute: %v", err)
 		}
+
+		t.Run("happy-same-payload-replays-without-conflict", func(t *testing.T) {
+			var rep bool
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var e error
+				_, rep, e = store.Execute(work, "orders.create", "k-conflict", []byte(`{"amount":100}`), func(context.Context) ([]byte, error) {
+					return []byte(`{"never":true}`), nil
+				})
+				return e
+			})
+			if err != nil || !rep {
+				t.Fatalf("same payload replay = (rep=%v, err=%v), want (true, nil)", rep, err)
+			}
+		})
 
 		t.Run("negative-different-payload-returns-ErrConflict", func(t *testing.T) {
 			var ran atomic.Bool
@@ -285,6 +360,41 @@ func TestUC_IDEM_04_RolledBackKeyReusable(t *testing.T) {
 			t.Fatalf("reuse after rollback = (%q, rep=%v, err=%v)", string(res), rep, err)
 		}
 	})
+
+	t.Run("negative-committed-key-cannot-switch-payload", func(t *testing.T) {
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _, e := store.Execute(work, "orders.create", "retry-key", []byte(`{"v":2}`), func(context.Context) ([]byte, error) {
+				return []byte(`{}`), nil
+			})
+			return e
+		})
+		if !errors.Is(err, idempotency.ErrConflict) {
+			t.Fatalf("err = %v, want ErrConflict", err)
+		}
+	})
+
+	t.Run("boundary-panic-inside-work-releases-key", func(t *testing.T) {
+		func() {
+			defer func() { _ = recover() }()
+			_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, _, _ = store.Execute(work, "orders.create", "panic-key", []byte(`{"v":1}`), func(context.Context) ([]byte, error) {
+					panic("boom")
+				})
+				return nil
+			})
+		}()
+		var rep bool
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var e error
+			_, rep, e = store.Execute(work, "orders.create", "panic-key", []byte(`{"v":1}`), func(context.Context) ([]byte, error) {
+				return []byte(`{"ok":true}`), nil
+			})
+			return e
+		})
+		if err != nil || rep {
+			t.Fatalf("reuse after panic = (rep=%v, err=%v), want (false, nil)", rep, err)
+		}
+	})
 }
 
 type stubOrgProvider struct{}
@@ -341,6 +451,38 @@ func TestUC_IDEM_05_KeyIsolationAcrossTenantOrgPrincipalOperation(t *testing.T) 
 			idemTbl := env.Observer.Table("pangolin_idempotency", "results")
 			if cnt := env.Observer.Count(t, idemTbl, ""); cnt != int64(len(contexts)) {
 				t.Fatalf("Observer total rows = %d, want %d", cnt, len(contexts))
+			}
+		})
+
+		t.Run("negative-cross-tenant-query-cannot-see-other-tenant-result", func(t *testing.T) {
+			var res idempotency.Result
+			if err := mgr.Within(contexts[2].ctx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				var err error
+				res, err = store.Query(work, "op.one", "Inv-1")
+				return err
+			}); err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			// t-beta has its own record, never t-alpha's payload.
+			if string(res.Payload) == fmt.Sprintf(`{"label":%q,"i":%d}`, contexts[0].label, 0) {
+				t.Fatalf("t-beta Query returned t-alpha payload: %s", string(res.Payload))
+			}
+		})
+
+		t.Run("boundary-case-variant-key-inv-1-isolated-from-Inv-1", func(t *testing.T) {
+			var got []byte
+			var rep bool
+			if err := mgr.Within(contexts[0].ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var err error
+				got, rep, err = store.Execute(work, "op.one", "inv-1", []byte(`{"x":1}`), func(context.Context) ([]byte, error) {
+					return []byte(`{"lower":true}`), nil
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("lower inv-1 Execute: %v", err)
+			}
+			if rep || string(got) != `{"lower":true}` {
+				t.Fatalf("lower inv-1 = (%q, rep=%v), want fresh execution", string(got), rep)
 			}
 		})
 	})

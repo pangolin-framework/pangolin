@@ -274,6 +274,27 @@ func TestUC_MOD_03_PhaseOrderingAcrossAllModules(t *testing.T) {
 			t.Fatalf("expected PostConfigure error to prevent Start (err=%v, started=%v)", err, started)
 		}
 	})
+
+	t.Run("boundary-single-module-lifecycle-completes-cleanly", func(t *testing.T) {
+		var seq []string
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		err := host.Start(context.Background(), []module.Module{{
+			Name:          "solo",
+			Version:       "0.1.0",
+			PreConfigure:  func(module.Builder) error { seq = append(seq, "pre"); return nil },
+			Configure:     func(module.Builder) error { seq = append(seq, "cfg"); return nil },
+			PostConfigure: func(module.Builder) error { seq = append(seq, "post"); return nil },
+			Start:         func(context.Context, module.Runtime) error { seq = append(seq, "start"); return nil },
+			Stop:          func(context.Context, module.Runtime) error { seq = append(seq, "stop"); return nil },
+		}})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		_ = host.Stop(context.Background())
+		if !reflect.DeepEqual(seq, []string{"pre", "cfg", "post", "start", "stop"}) {
+			t.Fatalf("solo lifecycle = %v", seq)
+		}
+	})
 }
 
 // Cross-module contract fixtures for UC-MOD-04
@@ -451,5 +472,39 @@ func TestUC_MOD_06_RequiredScopeKindsMissingProvider(t *testing.T) {
 		if started {
 			t.Fatal("Start must not run when RequiredScopeKinds is partially unsatisfied")
 		}
+	})
+
+	t.Run("happy-satisfied-required-scope-kinds-starts-and-ready", func(t *testing.T) {
+		var started bool
+		host, err := runtime.New(runtime.Options{
+			DrainTimeout:   time.Second,
+			CleanupTimeout: time.Second,
+		}, defaultModSources())
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		err = host.Start(context.Background(), []module.Module{{
+			Name:               "tenant-consumer",
+			Version:            "0.1.0",
+			RequiredScopeKinds: []string{"tenant"},
+			Configure: func(b module.Builder) error {
+				return b.Provide(di.Provider{
+					Key:      scope.RegistryKey,
+					Lifetime: di.Singleton,
+					Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+						reg, err := scope.NewRegistry(tenancy.Identity, scope.TenantScopeProvider{Identity: tenancy.Identity})
+						return reg, nil, err
+					},
+				})
+			},
+			Start: func(context.Context, module.Runtime) error {
+				started = true
+				return nil
+			},
+		}})
+		if err != nil || !started || !host.Ready() {
+			t.Fatalf("expected satisfied RequiredScopeKinds to start (err=%v, started=%v, ready=%v)", err, started, host.Ready())
+		}
+		_ = host.Stop(context.Background())
 	})
 }

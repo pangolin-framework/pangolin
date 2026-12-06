@@ -82,6 +82,43 @@ func TestUC_PG_01_RLSEnforcedWithoutTenantWhereClause(t *testing.T) {
 				t.Fatalf("RLS leaked tenants: got %v, want [t-alpha]", got)
 			}
 		})
+
+		t.Run("negative-app-role-cannot-insert-foreign-tenant-row", func(t *testing.T) {
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, _ := postgres.Current(work, true)
+				if _, err := ex.Exec(work, "SET LOCAL ROLE pangolin_app"); err != nil {
+					return err
+				}
+				_, err := ex.Exec(work, "INSERT INTO pangolin_sequence.sequences (tenant_id, name, period, value) VALUES ('t-beta', 'forged', '2026', 1)")
+				return err
+			})
+			if err == nil {
+				t.Fatal("expected RLS WITH CHECK to reject foreign tenant insert under pangolin_app")
+			}
+			if env.Observer.Count(t, "pangolin_sequence.sequences", "name='forged'") != 0 {
+				t.Fatal("failed RLS insert left residue")
+			}
+		})
+
+		t.Run("boundary-app-role-without-tenant-setting-sees-zero-rows", func(t *testing.T) {
+			var cnt int64
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				ex, _ := postgres.Current(work, false)
+				if _, err := ex.Exec(work, "SET LOCAL ROLE pangolin_app"); err != nil {
+					return err
+				}
+				if _, err := ex.Exec(work, "SELECT set_config('app.tenant_id', '', true)"); err != nil {
+					return err
+				}
+				return ex.QueryRow(work, "SELECT COUNT(*) FROM pangolin_sequence.sequences").Scan(&cnt)
+			})
+			if err != nil {
+				t.Fatalf("empty setting RLS query: %v", err)
+			}
+			if cnt != 0 {
+				t.Fatalf("expected 0 rows when app.tenant_id is empty, got %d", cnt)
+			}
+		})
 	})
 }
 
@@ -144,6 +181,17 @@ func TestUC_PG_02_CrossTenantCompositeFKRejected(t *testing.T) {
 				t.Fatal("expected org-ok persisted")
 			}
 		})
+
+		t.Run("boundary-standalone-org-null-enterprise-allowed", func(t *testing.T) {
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, _ := postgres.Current(work, true)
+				_, err := ex.Exec(work, "INSERT INTO pangolin_organization.organizations (tenant_id, id, enterprise_id, slug, state, version) VALUES ('t-alpha', 'org-solo', NULL, 'solo', 'active', 1)")
+				return err
+			})
+			if err != nil {
+				t.Fatalf("standalone org with NULL enterprise_id failed: %v", err)
+			}
+		})
 	})
 }
 
@@ -186,6 +234,33 @@ func TestUC_PG_03_PoolReuseDoesNotLeakTransactionLocalSetting(t *testing.T) {
 				t.Fatalf("pool connection leaked app.tenant_id = %q", leftover)
 			}
 			_ = fmt.Sprint("ok")
+		})
+
+		t.Run("negative-aborted-tx-does-not-leak-tenant-setting", func(t *testing.T) {
+			_ = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				return fmt.Errorf("abort-tx")
+			})
+			var leftover string
+			if err := env.Observer.Row("SELECT COALESCE(current_setting('app.tenant_id', true), '')").Scan(&leftover); err != nil {
+				t.Fatalf("pool scan after abort: %v", err)
+			}
+			if leftover != "" {
+				t.Fatalf("aborted tx leaked app.tenant_id = %q", leftover)
+			}
+		})
+
+		t.Run("boundary-case-variant-tenant-ids-never-collide-on-reuse", func(t *testing.T) {
+			upperCtx := actors.AsUser(t, "T-ALPHA", "alice")
+			var seenUpper string
+			if err := mgr.Within(upperCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				ex, _ := postgres.Current(work, false)
+				return ex.QueryRow(work, "SELECT COALESCE(current_setting('app.tenant_id', true), '')").Scan(&seenUpper)
+			}); err != nil {
+				t.Fatalf("upperCtx query: %v", err)
+			}
+			if seenUpper != "T-ALPHA" {
+				t.Fatalf("seenUpper = %q, want T-ALPHA", seenUpper)
+			}
 		})
 	})
 }

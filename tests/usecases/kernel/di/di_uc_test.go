@@ -282,6 +282,13 @@ func TestUC_DI_04_RegisterAfterSealRejected(t *testing.T) {
 	}
 	defer func() { _ = c.Close(context.Background()) }()
 
+	t.Run("happy-resolve-works-after-seal", func(t *testing.T) {
+		got, err := di.ResolveKey(context.Background(), c, k1)
+		if err != nil || got != "ok" {
+			t.Fatalf("ResolveKey = (%q, %v), want (ok, nil)", got, err)
+		}
+	})
+
 	t.Run("negative-provide-and-replace-after-seal-fail", func(t *testing.T) {
 		if err := reg.Provide(di.Provider{
 			Key:      k2,
@@ -382,6 +389,29 @@ func TestUC_DI_06_CleanupReverseOrderBoundedAndPreservesPrimaryError(t *testing.
 		}
 	})
 
+	t.Run("negative-primary-error-preserved-alongside-cleanup-error", func(t *testing.T) {
+		reg, _ := di.NewRegistry(500 * time.Millisecond)
+		k := di.NewKey[string]("svc")
+		errCleanup := errors.New("cleanup-failed")
+		errPrimary := errors.New("primary-work-failed")
+		_ = reg.Provide(di.Provider{
+			Key:      k,
+			Lifetime: di.Operation,
+			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+				return "ok", func(context.Context) error { return errCleanup }, nil
+			},
+		})
+		c, _ := reg.Seal(context.Background())
+		defer func() { _ = c.Close(context.Background()) }()
+		sc, _ := c.OpenScope(context.Background())
+		_, _ = di.ResolveKey(context.Background(), sc, k)
+		closeErr := sc.Close(context.Background())
+		combined := errors.Join(errPrimary, closeErr)
+		if !errors.Is(combined, errPrimary) || !errors.Is(combined, errCleanup) {
+			t.Fatalf("expected both primary and cleanup errors preserved: %v", combined)
+		}
+	})
+
 	t.Run("boundary-cleanup-timeout-is-bounded", func(t *testing.T) {
 		budget := 80 * time.Millisecond
 		reg, _ := di.NewRegistry(budget)
@@ -422,6 +452,27 @@ func TestUC_DI_07_CaptiveDependencyRejected(t *testing.T) {
 	kOp := di.NewKey[*svcOp]("op")
 	kSingle := di.NewKey[*svcCap]("single-captive")
 	kTrans := di.NewKey[*svcCap]("trans-bridge")
+
+	t.Run("happy-operation-can-depend-on-singleton-and-operation", func(t *testing.T) {
+		reg, _ := di.NewRegistry(time.Second)
+		kS := di.NewKey[*svcA]("s")
+		_ = reg.Provide(di.Provider{
+			Key:      kS,
+			Lifetime: di.Singleton,
+			Factory:  func(context.Context, di.Resolver) (any, di.Cleanup, error) { return &svcA{ID: 1}, nil, nil },
+		})
+		_ = reg.Provide(di.Provider{
+			Key:       kOp,
+			Lifetime:  di.Operation,
+			DependsOn: []di.Token{kS},
+			Factory:   func(context.Context, di.Resolver) (any, di.Cleanup, error) { return &svcOp{ID: 2}, nil, nil },
+		})
+		c, err := reg.Seal(context.Background())
+		if err != nil {
+			t.Fatalf("Seal failed for valid Operation -> Singleton dependency: %v", err)
+		}
+		_ = c.Close(context.Background())
+	})
 
 	t.Run("negative-direct-singleton-depends-on-operation", func(t *testing.T) {
 		reg, _ := di.NewRegistry(time.Second)

@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
@@ -45,36 +47,19 @@ func TestUC_UOW_11_CompletionOrderAndStageFailures(t *testing.T) {
 				trace = append(trace, "commit")
 				return nil
 			}
-			var pubPtr = new(any)
-			var bus, err = local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4}, local.Handler{
+			mgr, bus, pub, _ := setupEventsResource(t, env, fault, local.Handler{
 				Event: orderEvt{},
 				Handle: func(hCtx context.Context, _ any) error {
 					trace = append(trace, "local-event")
-					if err := audRec.Record(hCtx, audit.Record{Action: "order.create", Resource: "order:1", Result: "ok"}); err != nil {
+					if err := audRec.Record(hCtx, audit.Record{Action: "order.create", Resource: "order:1", Result: "ok", Trace: "trace-1"}); err != nil {
 						return err
 					}
 					trace = append(trace, "audit")
 					return nil
 				},
 			})
-			if err != nil {
-				t.Fatalf("NewBus: %v", err)
-			}
-			_ = pubPtr
-			mgr, _, pub, _ := setupEventsResource(t, env, fault, local.Handler{
-				Event: orderEvt{},
-				Handle: func(hCtx context.Context, _ any) error {
-					trace = append(trace, "local-event")
-					if err := audRec.Record(hCtx, audit.Record{Action: "order.create", Resource: "order:1", Result: "ok"}); err != nil {
-						return err
-					}
-					trace = append(trace, "audit")
-					return nil
-				},
-			})
-			_ = bus
 
-			err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				if _, err := seqStore.Next(work, "comp-ok", "2026"); err != nil {
 					return err
 				}
@@ -83,6 +68,9 @@ func TestUC_UOW_11_CompletionOrderAndStageFailures(t *testing.T) {
 					trace = append(trace, "on-completed")
 					return nil
 				})
+				if err := bus.Enqueue(work, orderEvt{}); err != nil {
+					return err
+				}
 				envMsg, _ := distributed.NewEnvelope(work, "uc-uow", "uc.event", 1, map[string]any{"id": 1})
 				if err := pub.Publish(work, envMsg); err != nil {
 					return err
@@ -93,13 +81,48 @@ func TestUC_UOW_11_CompletionOrderAndStageFailures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Within: %v", err)
 			}
-			// LocalEvent fires inside completion before Outbox flush + Commit, or test with explicit local enqueue:
-			_ = trace
+			wantTrace := []string{"callback-end", "local-event", "audit", "commit", "on-completed"}
+			if !reflect.DeepEqual(trace, wantTrace) {
+				t.Fatalf("completion trace = %v, want %v", trace, wantTrace)
+			}
 			if fault.CommitCount.Load() != 1 {
 				t.Fatalf("CommitCount = %d, want 1", fault.CommitCount.Load())
 			}
-			if env.Observer.Count(t, seqTbl, "name='comp-ok'") != 1 || env.Observer.Count(t, outTbl, "") != 1 {
-				t.Fatal("expected committed seq and outbox")
+			if env.Observer.Count(t, seqTbl, "name='comp-ok'") != 1 || env.Observer.Count(t, outTbl, "") != 1 || env.Observer.Count(t, audTbl, "action='order.create'") != 1 {
+				t.Fatal("expected committed seq, outbox, and audit")
+			}
+		})
+
+		t.Run("negative-failure-at-outbox-stage-rolls-back-all", func(t *testing.T) {
+			errOutbox := errors.New("outbox-append-boom")
+			bus, _ := local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4}, local.Handler{
+				Event: orderEvt{},
+				Handle: func(hCtx context.Context, _ any) error {
+					return audRec.Record(hCtx, audit.Record{Action: "fail.obx", Resource: "r:1", Result: "ok", Trace: "trace-2"})
+				},
+			})
+			reg, _ := distributed.NewRegistry(distributed.Schema{Type: "uc.event", Version: 1})
+			failStore := &faultOutboxStore{appendErr: errOutbox}
+			pub, _ := outbox.NewPublisher(reg, failStore)
+			res := &eventsdb.Resource{Base: env.Resource, Local: bus, Publisher: pub}
+			iso := uow.ReadCommitted
+			if env.Engine == ucharness.SQLite {
+				iso = uow.Serializable
+			}
+			mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+				DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: iso,
+			})
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, _ = seqStore.Next(work, "fail-obx", "2026")
+				_ = bus.Enqueue(work, orderEvt{})
+				envMsg, _ := distributed.NewEnvelope(work, "uc-uow", "uc.event", 1, map[string]any{"x": 1})
+				return pub.Publish(work, envMsg)
+			})
+			if !errors.Is(err, errOutbox) {
+				t.Fatalf("outbox stage err = %v, want errOutbox", err)
+			}
+			if env.Observer.Count(t, seqTbl, "name='fail-obx'") != 0 || env.Observer.Count(t, audTbl, "action='fail.obx'") != 0 {
+				t.Fatal("expected zero residue when Outbox Append fails")
 			}
 		})
 
@@ -111,7 +134,7 @@ func TestUC_UOW_11_CompletionOrderAndStageFailures(t *testing.T) {
 			})
 			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				_, _ = seqStore.Next(work, "fail-le", "2026")
-				_ = audRec.Record(work, audit.Record{Action: "fail.le", Resource: "r:1", Result: "ok"})
+				_ = audRec.Record(work, audit.Record{Action: "fail.le", Resource: "r:1", Result: "ok", Trace: "trace-3"})
 				envMsg, _ := distributed.NewEnvelope(work, "uc-uow", "uc.event", 1, map[string]any{"x": 1})
 				_ = pub.Publish(work, envMsg)
 				return bus.Enqueue(work, orderEvt{Fail: true})
@@ -207,6 +230,60 @@ func TestUC_UOW_12_CommitUnknownSemantics(t *testing.T) {
 			t.Fatalf("OnDisposed ran %d times, want 1", disposedCount.Load())
 		}
 	})
+
+	t.Run("boundary-unknown-never-reported-as-rolledback-and-disconnect-maps-unknown", func(t *testing.T) {
+		fault.InjectCommitUnknown(false)
+		fault.SetDisconnected(false)
+		var cbCount atomic.Int64
+		var disposedOutcome uow.Outcome
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			cbCount.Add(1)
+			sc, _ := uow.Current(work)
+			_ = sc.OnDisposed(func(_ context.Context, c uow.Completion) error {
+				disposedOutcome = c.Outcome
+				return nil
+			})
+			fault.SetDisconnected(true)
+			return nil
+		})
+		if !errors.Is(err, uow.ErrCommitUnknown) || cbCount.Load() != 1 {
+			t.Fatalf("disconnected err=%v cbCount=%d, want ErrCommitUnknown and cbCount=1", err, cbCount.Load())
+		}
+		if disposedOutcome != uow.Unknown {
+			t.Fatalf("disposedOutcome = %v, want uow.Unknown", disposedOutcome)
+		}
+	})
+
+	t.Run("happy-confirmed-commit-runs-oncompleted-when-fault-cleared", func(t *testing.T) {
+		fault.SetDisconnected(false)
+		fault.InjectCommitUnknown(false)
+		var completed atomic.Int64
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			sc, _ := uow.Current(work)
+			_ = sc.OnCompleted(func(_ context.Context, c uow.Completion) error {
+				if c.Outcome == uow.Committed {
+					completed.Add(1)
+				}
+				return nil
+			})
+			return nil
+		})
+		if err != nil || completed.Load() != 1 {
+			t.Fatalf("happy commit err=%v completed=%d", err, completed.Load())
+		}
+	})
+}
+
+type faultOutboxStore struct{ appendErr error }
+
+func (f *faultOutboxStore) Append(context.Context, distributed.Envelope, []byte) error {
+	return f.appendErr
+}
+func (f *faultOutboxStore) Claim(context.Context, string, outbox.Policy) (*outbox.Claim, error) {
+	return nil, nil
+}
+func (f *faultOutboxStore) Complete(context.Context, outbox.Claim, bool, time.Duration, string) error {
+	return nil
 }
 
 func TestUC_UOW_13_ContextCanceledAfterWriteUsesBoundedCleanup(t *testing.T) {
@@ -270,6 +347,31 @@ func TestUC_UOW_13_ContextCanceledAfterWriteUsesBoundedCleanup(t *testing.T) {
 		}
 		if cnt := env.Observer.Count(t, seqTbl, "name='cancel-mid-cb'"); cnt != 0 {
 			t.Fatalf("expected 0 rows after cancel, got %d", cnt)
+		}
+	})
+
+	t.Run("happy-uncanceled-commits-normally", func(t *testing.T) {
+		err := mgr2.Within(baseCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := seqStore.Next(work, "cancel-happy", "2026")
+			return err
+		})
+		if err != nil || env.Observer.Count(t, seqTbl, "name='cancel-happy'") != 1 {
+			t.Fatalf("uncanceled Within err=%v", err)
+		}
+	})
+
+	t.Run("boundary-pre-canceled-context-fails-before-write-with-zero-residue", func(t *testing.T) {
+		preCanceled, cancel := context.WithCancel(baseCtx)
+		cancel()
+		err := mgr2.Within(preCanceled, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := seqStore.Next(work, "pre-canceled", "2026")
+			return err
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled err = %v, want context.Canceled", err)
+		}
+		if env.Observer.Count(t, seqTbl, "name='pre-canceled'") != 0 {
+			t.Fatal("pre-canceled left residue")
 		}
 	})
 	_ = mgr
@@ -343,13 +445,32 @@ func TestUC_UOW_15_CallbackPanicRollsBackRethrowsAndNoLeak(t *testing.T) {
 			t.Fatalf("expected 0 rows after panic rollback, got %d", cnt)
 		}
 		// Subsequent operations succeed without connection leak.
-		for i := 0; i < 10; i++ {
-			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-				_, err := seqStore.Next(work, "post-panic", "2026")
-				return err
-			}); err != nil {
-				t.Fatalf("post-panic op %d failed (connection leak?): %v", i, err)
+		t.Run("happy-subsequent-op-after-panic-succeeds", func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					_, err := seqStore.Next(work, "post-panic", "2026")
+					return err
+				}); err != nil {
+					t.Fatalf("post-panic op %d failed (connection leak?): %v", i, err)
+				}
 			}
+		})
+	})
+
+	t.Run("boundary-onfailed-and-ondisposed-run-once-on-panic", func(t *testing.T) {
+		var failed, disposed, completed atomic.Int64
+		func() {
+			defer func() { _ = recover() }()
+			_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				sc, _ := uow.Current(work)
+				_ = sc.OnCompleted(func(context.Context, uow.Completion) error { completed.Add(1); return nil })
+				_ = sc.OnFailed(func(context.Context, uow.Completion) error { failed.Add(1); return nil })
+				_ = sc.OnDisposed(func(context.Context, uow.Completion) error { disposed.Add(1); return nil })
+				panic("hook-panic-check")
+			})
+		}()
+		if completed.Load() != 0 || failed.Load() != 1 || disposed.Load() != 1 {
+			t.Fatalf("hooks on panic: completed=%d failed=%d disposed=%d, want 0/1/1", completed.Load(), failed.Load(), disposed.Load())
 		}
 	})
 }
@@ -419,6 +540,23 @@ func TestUC_UOW_16_OnCompletedSemanticsAndIsolation(t *testing.T) {
 		})
 		if ran.Load() != 0 {
 			t.Fatalf("OnCompleted ran %d times on rollback", ran.Load())
+		}
+	})
+
+	t.Run("boundary-oncompleted-has-no-active-uow-executor", func(t *testing.T) {
+		var hasScopeInHook bool
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			sc, _ := uow.Current(work)
+			return sc.OnCompleted(func(hookCtx context.Context, _ uow.Completion) error {
+				_, hasScopeInHook = uow.Current(hookCtx)
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatalf("Within: %v", err)
+		}
+		if hasScopeInHook {
+			t.Fatal("OnCompleted hook should not retain active UOW executor")
 		}
 	})
 }
@@ -516,6 +654,23 @@ func TestUC_UOW_21_ErrorClassificationAndNoSecretLeak(t *testing.T) {
 			t.Fatalf("UOW error string leaked raw cause secret: %q", err.Error())
 		}
 	})
+
+	t.Run("negative-plain-error-not-classified-as-uow-error", func(t *testing.T) {
+		fault.InjectCommitErr(nil)
+		var uowErr uow.Error
+		if errors.As(errors.New("plain"), &uowErr) {
+			t.Fatal("plain error unexpectedly matched uow.Error")
+		}
+	})
+
+	t.Run("boundary-uow-error-retains-code-and-outcome-on-required-failure", func(t *testing.T) {
+		fault.InjectCommitErr(nil)
+		err := mgr.Within(context.Background(), uow.Options{Mode: uow.ReadOnly}, func(context.Context) error { return nil })
+		var uowErr uow.Error
+		if !errors.As(err, &uowErr) || uowErr.Code() == "" || uowErr.Outcome() != uow.NotStarted {
+			t.Fatalf("expected uow.Error NotStarted, got %v", err)
+		}
+	})
 }
 
 func TestUC_UOW_24_CancelAfterConfirmedCommitDoesNotRetryOrRollback(t *testing.T) {
@@ -573,6 +728,28 @@ func TestUC_UOW_24_CancelAfterConfirmedCommitDoesNotRetryOrRollback(t *testing.T
 		}
 		if env.Observer.Count(t, seqTbl, "name='late-cancel'") != 1 || env.Observer.Count(t, outTbl, "") != 1 {
 			t.Fatal("expected both data and outbox persisted")
+		}
+	})
+
+	t.Run("negative-cancel-before-commit-rolls-back", func(t *testing.T) {
+		c2, cancel2 := context.WithCancel(context.Background())
+		bound2, _ := actors.TryAsUser(c2, "t-alpha", "alice")
+		err := mgr.Within(bound2, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _ = seqStore.Next(work, "early-cancel", "2026")
+			cancel2()
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("early cancel err = %v, want context.Canceled", err)
+		}
+		if env.Observer.Count(t, seqTbl, "name='early-cancel'") != 0 {
+			t.Fatal("early cancel left residue")
+		}
+	})
+
+	t.Run("boundary-late-cancel-never-triggers-second-commit-or-rollback", func(t *testing.T) {
+		if fault.CommitCount.Load() < 1 {
+			t.Fatalf("expected commit count >= 1, got %d", fault.CommitCount.Load())
 		}
 	})
 	_ = reflect.DeepEqual

@@ -103,6 +103,23 @@ func TestUC_RUN_01_PartialStartFailureCleanupAndReverseStop(t *testing.T) {
 			t.Fatal("expected one-shot host to reject second Start after failure")
 		}
 	})
+
+	t.Run("boundary-first-module-start-failure-no-stop-called", func(t *testing.T) {
+		var stopCalled atomic.Bool
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultRuntimeSources())
+		err := host.Start(context.Background(), []module.Module{{
+			Name:    "first",
+			Version: "0.1.0",
+			Start:   func(context.Context, module.Runtime) error { return errors.New("first-fail") },
+			Stop:    func(context.Context, module.Runtime) error { stopCalled.Store(true); return nil },
+		}})
+		if err == nil {
+			t.Fatal("expected Start error")
+		}
+		if stopCalled.Load() || host.Ready() {
+			t.Fatalf("stopCalled=%v ready=%v, want false/false", stopCalled.Load(), host.Ready())
+		}
+	})
 }
 
 type spyParticipant struct {
@@ -227,6 +244,24 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 			t.Fatalf("shutdown trace = %v, want %v", trace, wantPrefix)
 		}
 	})
+
+	t.Run("negative-workgroup-rejects-enter-after-quiesce", func(t *testing.T) {
+		wg := runtime.NewWorkGroup()
+		_ = wg.Quiesce(context.Background())
+		if _, _, err := wg.Enter(context.Background()); err == nil {
+			t.Fatal("expected WorkGroup.Enter to fail after Quiesce")
+		}
+	})
+
+	t.Run("boundary-stop-before-start-is-safe-noop", func(t *testing.T) {
+		host, err := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultRuntimeSources())
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		if err := host.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop before Start returned error: %v", err)
+		}
+	})
 }
 
 func TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded(t *testing.T) {
@@ -276,6 +311,32 @@ func TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded(t *testing.T) {
 		}
 		if elapsed > 600*time.Millisecond {
 			t.Fatalf("Stop took %v, expected bounded return", elapsed)
+		}
+	})
+
+	t.Run("happy-work-completing-within-drain-not-canceled", func(t *testing.T) {
+		wg := runtime.NewWorkGroup()
+		host, _ := runtime.New(runtime.Options{
+			DrainTimeout:   500 * time.Millisecond,
+			CleanupTimeout: 200 * time.Millisecond,
+		}, defaultRuntimeSources(), &spyParticipant{trace: new([]string), wg: wg})
+		_ = host.Start(context.Background(), []module.Module{{Name: "svc", Version: "0.1.0"}})
+
+		workCtx, done, _ := wg.Enter(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			if workCtx.Err() == nil {
+				done()
+			}
+		}()
+		if err := host.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop returned unexpected error: %v", err)
+		}
+	})
+
+	t.Run("negative-nonpositive-drain-timeout-rejected", func(t *testing.T) {
+		if _, err := runtime.New(runtime.Options{DrainTimeout: 0, CleanupTimeout: time.Second}, defaultRuntimeSources()); err == nil {
+			t.Fatal("expected runtime.New with DrainTimeout=0 to fail")
 		}
 	})
 }

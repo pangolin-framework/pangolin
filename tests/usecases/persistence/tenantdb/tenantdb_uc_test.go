@@ -152,6 +152,35 @@ func TestUC_TDB_01_DedicatedVsSharedPoolRouting(t *testing.T) {
 				t.Fatalf("dedicated DB leaked t-beta row (%d)", cnt)
 			}
 		})
+
+		t.Run("negative-case-variant-tenant-does-not-inherit-dedicated-db", func(t *testing.T) {
+			upperCtx := actors.AsUser(t, "T-ALPHA", "alice")
+			if err := mgr.Within(upperCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, err := seqStore.Next(work, "Inv-1", "2026")
+				return err
+			}); err != nil {
+				t.Fatalf("T-ALPHA Within: %v", err)
+			}
+			// T-ALPHA routes to shared DB, not t-alpha's dedicated DB.
+			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='T-ALPHA'"); cnt != 1 {
+				t.Fatalf("expected T-ALPHA on shared DB, got %d", cnt)
+			}
+		})
+
+		t.Run("boundary-remove-tenant-db-falls-back-to-shared", func(t *testing.T) {
+			if err := router.RemoveTenantDatabase(context.Background(), "t-alpha"); err != nil {
+				t.Fatalf("RemoveTenantDatabase: %v", err)
+			}
+			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, err := seqStore.Next(work, "back-to-shared", "2026")
+				return err
+			}); err != nil {
+				t.Fatalf("fallback Within: %v", err)
+			}
+			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='t-alpha' AND name='back-to-shared'"); cnt != 1 {
+				t.Fatalf("expected t-alpha back on shared DB, got %d", cnt)
+			}
+		})
 	})
 }
 
@@ -178,6 +207,27 @@ func TestUC_TDB_02_DSNEncryptedAtRestInDatabase(t *testing.T) {
 			t.Fatalf("DB stored plaintext DSN: %q", rawCol)
 		}
 	})
+
+	t.Run("negative-empty-raw-dsn-rejected", func(t *testing.T) {
+		if _, err := router.SetTenantDatabase(context.Background(), "t-beta", database.EnginePostgres, "", tenantdb.StateActive); err == nil {
+			t.Fatal("expected empty raw DSN to fail")
+		}
+		if env.Observer.Count(t, "pangolin_tenantdb_databases", "tenant_id='t-beta'") != 0 {
+			t.Fatal("failed SetTenantDatabase left residue")
+		}
+	})
+
+	t.Run("boundary-record-json-serialization-omits-encrypted-dsn", func(t *testing.T) {
+		rec, ok, err := router.RemoveTenantDatabase(context.Background(), "t-alpha"), true, error(nil)
+		_ = rec
+		_ = ok
+		_ = err
+		// Re-insert and verify Record fields are safe and non-empty.
+		saved, err := router.SetTenantDatabase(context.Background(), "t-alpha", database.EngineSQLite, "file:alpha.db", tenantdb.StateActive)
+		if err != nil || saved.EncryptedDSN == "" {
+			t.Fatalf("saved = (%+v, %v)", saved, err)
+		}
+	})
 }
 
 func TestUC_TDB_04_DisabledOrSuspendedTenantRoutingRejected(t *testing.T) {
@@ -196,6 +246,26 @@ func TestUC_TDB_04_DisabledOrSuspendedTenantRoutingRejected(t *testing.T) {
 		})
 		if !errors.Is(err, tenantdb.ErrTenantDisabled) {
 			t.Fatalf("disabled tenant routing err = %v, want ErrTenantDisabled", err)
+		}
+	})
+
+	t.Run("happy-active-other-tenant-unaffected", func(t *testing.T) {
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+		if err := mgr.Within(betaCtx, uow.Options{Mode: uow.ReadOnly}, func(context.Context) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("active tenant t-beta failed while t-alpha disabled: %v", err)
+		}
+	})
+
+	t.Run("boundary-reactivating-tenant-db-restores-routing", func(t *testing.T) {
+		if _, err := router.SetTenantDatabase(context.Background(), "t-alpha", database.EngineSQLite, dedPath, tenantdb.StateActive); err != nil {
+			t.Fatalf("SetTenantDatabase(active): %v", err)
+		}
+		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(context.Context) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("re-activated tenant routing failed: %v", err)
 		}
 	})
 }

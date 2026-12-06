@@ -49,5 +49,48 @@ func TestUC_SQ_01_Concurrent8WritersNoSQLiteBusy(t *testing.T) {
 				t.Fatalf("Observer count = %d, want 8", cnt)
 			}
 		})
+
+		t.Run("negative-concurrent-rollbacks-leave-zero-residue", func(t *testing.T) {
+			errs := ucharness.RunBarrier(8, func(idx int) error {
+				err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					if _, err := seqStore.Next(work, fmt.Sprintf("sq-rb-%d", idx), "2026"); err != nil {
+						return err
+					}
+					return fmt.Errorf("rollback-%d", idx)
+				})
+				if err == nil {
+					return fmt.Errorf("expected rollback error")
+				}
+				return nil
+			})
+			if len(errs) > 0 {
+				t.Fatalf("unexpected barrier errors: %v", errs)
+			}
+			if cnt := env.Observer.Count(t, tbl, "name LIKE 'sq-rb-%'"); cnt != 0 {
+				t.Fatalf("rolled-back writers left %d rows", cnt)
+			}
+		})
+
+		t.Run("boundary-concurrent-readers-and-writers-no-busy", func(t *testing.T) {
+			errs := ucharness.RunBarrier(8, func(idx int) error {
+				if idx%2 == 0 {
+					return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+						_, err := seqStore.Next(work, fmt.Sprintf("sq-rw-%d", idx), "2026")
+						return err
+					})
+				}
+				return mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+					exec, err := database.Current(work)
+					if err != nil {
+						return err
+					}
+					var c int64
+					return exec.QueryRow(work, fmt.Sprintf("SELECT COUNT(*) FROM %s", tbl)).Scan(&c)
+				})
+			})
+			if len(errs) > 0 {
+				t.Fatalf("concurrent readers+writers errors: %v", errs)
+			}
+		})
 	})
 }

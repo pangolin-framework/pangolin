@@ -56,6 +56,13 @@ func TestUC_MIG_01_EmptyDBAppliesAllInDependencyOrder(t *testing.T) {
 				t.Fatal("expected Apply to reject missing dependency")
 			}
 		})
+
+		t.Run("boundary-invalid-version-bounds-rejected", func(t *testing.T) {
+			sources := map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}
+			if _, err := migration.New(env.DB, env.Dialect, migration.JoinFS(sources), 4800035, 3000001); err == nil {
+				t.Fatal("expected migration.New with min > max to fail")
+			}
+		})
 	})
 }
 
@@ -81,6 +88,30 @@ func TestUC_MIG_02_IdempotentRepeatApply(t *testing.T) {
 
 			if firstCount == 0 || secondCount != firstCount {
 				t.Fatalf("ledger count changed across repeat apply: first=%d second=%d", firstCount, secondCount)
+			}
+		})
+
+		t.Run("negative-check-compatibility-fails-outside-version-window", func(t *testing.T) {
+			fsMap := map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}
+			r, err := migration.New(env.DB, env.Dialect, migration.JoinFS(fsMap), 4800035, 4800035)
+			if err != nil {
+				t.Fatalf("migration.New: %v", err)
+			}
+			if err := r.CheckCompatibility(context.Background()); !errors.Is(err, migration.ErrIncompatible) {
+				t.Fatalf("err = %v, want ErrIncompatible", err)
+			}
+		})
+
+		t.Run("boundary-repeat-check-compatibility-is-idempotent", func(t *testing.T) {
+			fsMap := map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}
+			r, err := migration.New(env.DB, env.Dialect, migration.JoinFS(fsMap), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+			if err != nil {
+				t.Fatalf("migration.New: %v", err)
+			}
+			for i := 0; i < 2; i++ {
+				if err := r.CheckCompatibility(context.Background()); err != nil {
+					t.Fatalf("CheckCompatibility #%d: %v", i, err)
+				}
 			}
 		})
 	})
@@ -113,6 +144,32 @@ func TestUC_MIG_03_ConcurrentRunnersSerialized(t *testing.T) {
 			_ = env.Observer.Row(fmt.Sprintf("SELECT MAX(version_id) FROM %s", ledgerTbl)).Scan(&maxVer)
 			if maxVer != 4800035 {
 				t.Fatalf("max applied version = %d, want 4800035", maxVer)
+			}
+		})
+
+		t.Run("negative-concurrent-incompatible-bounds-rejected", func(t *testing.T) {
+			errs := ucharness.RunBarrier(2, func(int) error {
+				r, err := migration.New(env.DB, env.Dialect, joined, 4800099, 4800099)
+				if err != nil {
+					return err
+				}
+				return r.CheckCompatibility(context.Background())
+			})
+			if len(errs) != 2 {
+				t.Fatalf("expected 2 ErrIncompatible errors, got %v", errs)
+			}
+		})
+
+		t.Run("boundary-repeat-concurrent-apply-remains-idempotent", func(t *testing.T) {
+			errs := ucharness.RunBarrier(2, func(int) error {
+				r, err := migration.New(env.DB, env.Dialect, joined, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+				if err != nil {
+					return err
+				}
+				return r.Apply(context.Background(), mm)
+			})
+			if len(errs) > 0 {
+				t.Fatalf("repeat concurrent Apply errors: %v", errs)
 			}
 		})
 	})
@@ -150,6 +207,30 @@ func TestUC_MIG_04_UpgradeFrom4800008To4800035PreservesData(t *testing.T) {
 			}
 			if rev != 7 {
 				t.Fatalf("legacy row revision = %d, want 7", rev)
+			}
+		})
+
+		t.Run("negative-old-binary-max-4800008-rejected-after-upgrade", func(t *testing.T) {
+			rOld, err := migration.New(env.DB, env.Dialect, migration.JoinFS(v1Map), 3000001, 4800008)
+			if err != nil {
+				t.Fatalf("migration.New(4800008): %v", err)
+			}
+			if err := rOld.CheckCompatibility(context.Background()); !errors.Is(err, migration.ErrIncompatible) {
+				t.Fatalf("old binary compatibility err = %v, want ErrIncompatible", err)
+			}
+		})
+
+		t.Run("boundary-upgraded-schema-passes-exact-4800035-window", func(t *testing.T) {
+			allMap := map[string]fs.FS{}
+			for _, m := range baseMods {
+				allMap[m.Module] = m.FS
+			}
+			rNew, err := migration.New(env.DB, env.Dialect, migration.JoinFS(allMap), 4800035, 4800035)
+			if err != nil {
+				t.Fatalf("migration.New(4800035): %v", err)
+			}
+			if err := rNew.CheckCompatibility(context.Background()); err != nil {
+				t.Fatalf("CheckCompatibility(4800035..4800035): %v", err)
 			}
 		})
 	})
@@ -220,6 +301,22 @@ func TestUC_MIG_05_CompatibilityCheckFailsClosedWithoutMigrating(t *testing.T) {
 		}
 		if err := r.CheckCompatibility(context.Background()); !errors.Is(err, migration.ErrIncompatible) {
 			t.Fatalf("empty DB CheckCompatibility err = %v, want ErrIncompatible", err)
+		}
+	})
+
+	t.Run("happy-exact-current-version-passes-compatibility", func(t *testing.T) {
+		r, err := migration.New(
+			env.DB,
+			env.Dialect,
+			migration.JoinFS(map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}),
+			3000001,
+			3000001,
+		)
+		if err != nil {
+			t.Fatalf("migration.New: %v", err)
+		}
+		if err := r.CheckCompatibility(context.Background()); err != nil {
+			t.Fatalf("CheckCompatibility(3000001..3000001): %v", err)
 		}
 	})
 }
