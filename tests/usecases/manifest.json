@@ -196,5 +196,50 @@
     "engines": [],
     "status": "pass",
     "spec": []
+  },
+  {
+    "id": "UC-DOM-02",
+    "priority": "P0",
+    "test": "tests/usecases/domain.TestUC_DOM_02_VersionedOptimisticConcurrency",
+    "subtests": ["happy-initial-version-1-and-monotonic-increment", "negative-zero-negative-expected-version-and-stale-mismatch-rejected", "boundary-max-int64-overflow-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": []
+  },
+  {
+    "id": "UC-APPL-01",
+    "priority": "P0",
+    "test": "tests/usecases/application.TestUC_APPL_01_CommandReadWriteAndQueryReadOnly",
+    "subtests": ["happy-command-writes-and-commits-with-tenant-isolation", "negative-write-inside-query-rejected-with-zero-residue", "boundary-command-callback-error-rolls-back-cleanly"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "pass",
+    "spec": ["A13", "A19"]
+  },
+  {
+    "id": "UC-APPL-02",
+    "priority": "P0",
+    "test": "tests/usecases/application.TestUC_APPL_02_AuthorizedCommandDeniedZeroBegin",
+    "subtests": ["negative-entry-denied-skips-begin-and-callback", "happy-entry-and-resource-policy-allow-commits", "boundary-resource-policy-denial-rolls-back"],
+    "engines": ["sqlite"],
+    "status": "pass",
+    "spec": ["A13", "A19"]
+  },
+  {
+    "id": "UC-APPL-03",
+    "priority": "P0",
+    "test": "tests/usecases/application.TestUC_APPL_03_CommandResultCommitFailureReturnsZeroResult",
+    "subtests": ["negative-commit-failure-returns-zero-and-no-persisted-data", "boundary-commit-unknown-returns-zero-value", "happy-commit-success-returns-result"],
+    "engines": ["sqlite"],
+    "status": "pass",
+    "spec": ["A13", "A19"]
+  },
+  {
+    "id": "UC-APPL-04",
+    "priority": "P0",
+    "test": "tests/usecases/application.TestUC_APPL_04_RunnerCommandSpecIdempotency",
+    "subtests": ["happy-first-execution-and-replay-once", "negative-same-key-different-payload-returns-conflict", "boundary-missing-idempotency-executor-fails-closed"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "pass",
+    "spec": ["A13", "A19"]
   }
 ]

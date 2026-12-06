@@ -1,4 +1,4 @@
-package uharness
+package ucharness
 
 import (
 	"bytes"
