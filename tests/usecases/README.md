@@ -1,38 +1,60 @@
-# panGOlin Framework Use-Case Test Suite
+# panGOlin Use-Case & Journey Test Suite
 
-黑箱使用案例驗收測試套件，依據 [`USE_CASES.md`](./USE_CASES.md) 與 `design/panGOlin-framework_實作規範書.md` 實作，僅透過公開 API 測試。
+Black-box verification suite covering all 392 entries in [USE_CASES.md](USE_CASES.md) (`257` P0 UCs, `9` P0 cross-module journeys, `116` P1 UCs, `10` P2 UCs).
 
-## 執行方式
+## Layout
 
-### 1. SQLite 快速模式（免外部服務）
+- `tests/usecases/<area>/`: black-box `<pkg>_test` suites using public APIs and `tests/usecases/internal/ucharness`.
+- Optional sub-modules (each with its own `go.mod`):
+  - `persistence/bob/bob_uc_test.go`
+  - `modules/identity/oidc/oidc_uc_test.go` & `modules/identity/oidc/oidc_p1_uc_test.go`
+  - `platform/blob/s3/s3_uc_test.go`
+  - `platform/cache/redis/redis_uc_test.go`
+- `tests/usecases/variants_guard_test.go`: AST guard enforcing `>= 3` named `t.Run` subtests per `TestUC_*`.
+- `tests/usecases/manifest.json`: machine-readable catalog mapping every UC ID to its test function, subtests, engines, and status.
+- `tests/usecases/defects.md`: confirmed framework defects (kept RED in tests, never skipped).
+- `tests/usecases/deviations.md`: documented differences between `USE_CASES.md` phrasing and the authoritative spec/implementation.
 
-```bash
-go test -race -count=1 ./tests/usecases/...
+## Running Modes
+
+### 1. SQLite Fast Mode (Default, No External Services)
+
+Runs all SQLite and pure-Go tests (PostgreSQL/MySQL/external-service-only tests skip cleanly with `UC-ENV:`):
+
+```powershell
+go test -count=1 ./tests/usecases/...
 ```
 
-穩定性驗證（R8）：
+Run the 4 optional sub-modules separately:
 
-```bash
-go test -race -count=3 ./tests/usecases/...
+```powershell
+go -C persistence/bob test -count=1 -run TestUC_ .
+go -C modules/identity/oidc test -count=1 -run TestUC_ .
+go -C platform/blob/s3 test -count=1 -run TestUC_ .
+go -C platform/cache/redis test -count=1 -run TestUC_ .
 ```
 
-### 2. 三資料庫模式（SQLite + PostgreSQL 18.7 + MySQL 8.4）
+### 2. Three-Database Mode (SQLite + PostgreSQL + MySQL)
 
-啟動隔離 Compose 專案（避免干擾主工作區 `local_ci.py`）：
+Set the target DSNs before running `go test`:
 
-```bash
-docker compose -p pangolin-uc -f deploy/compose/m1.yaml -f deploy/compose/m5-databases.yaml up -d --wait
+```powershell
+$env:PANGOLIN_TEST_POSTGRES_DSN = "postgres://app:secret@127.0.0.1:5432/pangolin?sslmode=disable"
+$env:PANGOLIN_TEST_MYSQL_DSN    = "app:secret@tcp(127.0.0.1:3306)/pangolin?parseTime=true&multiStatements=true"
+# Optional: fail instead of UC-ENV skipping if PG or MySQL DSN is missing:
+$env:PANGOLIN_UC_REQUIRE_ALL_ENGINES = "1"
+
+go test -count=1 ./tests/usecases/...
 ```
 
-設定環境變數後執行（設定 `PANGOLIN_UC_REQUIRE_ALL_ENGINES=1` 時缺任一引擎直接 FAIL）：
+### 3. External Services Mode (NATS JetStream, S3/MinIO, Redis)
 
-```bash
-export PANGOLIN_TEST_POSTGRES_DSN="postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15542/pangolin_m0?sslmode=disable"
-export PANGOLIN_TEST_MYSQL_DSN="pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts?parseTime=true"
-export PANGOLIN_UC_REQUIRE_ALL_ENGINES=1
-go test -race -count=1 ./tests/usecases/...
-```
+Set the corresponding service environment variables to execute `[X]` integration tests instead of `UC-ENV:` skipping:
 
-### 3. 外部服務模式（NATS / Redis / S3 / SignalR）
-
-可搭配 `deploy/compose/v04-infra.yaml`（`-p pangolin-uc-infra`）與 `PANGOLIN_TEST_NATS_URL`、`PANGOLIN_TEST_REDIS_ADDR`、`PANGOLIN_TEST_S3_ENDPOINT` 等環境變數執行可選整合與 sub-module 測試。
+- **NATS JetStream** (`UC-NATS-01..03`, `UC-RTM-06`):
+  - `PANGOLIN_NATS_URL` (e.g. `nats://127.0.0.1:4222`)
+  - `PANGOLIN_REALTIME_NATS_URL` (e.g. `nats://127.0.0.1:4222`)
+- **S3 / MinIO** (`UC-BLB-08` in `platform/blob/s3`):
+  - `PANGOLIN_S3_ENDPOINT`, `PANGOLIN_S3_BUCKET`, `PANGOLIN_S3_REGION`, `PANGOLIN_S3_ACCESS_KEY`, `PANGOLIN_S3_SECRET_KEY`
+- **Redis** (`UC-CCH-06` in `platform/cache/redis`):
+  - `PANGOLIN_REDIS_ADDR` (e.g. `127.0.0.1:6379`)
