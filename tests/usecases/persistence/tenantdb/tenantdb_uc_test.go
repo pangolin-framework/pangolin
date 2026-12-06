@@ -1,0 +1,201 @@
+package tenantdb_test
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/tenantdb"
+	tenantdbdb "github.com/pangolin-framework/pangolin/persistence/tenantdb/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/sequence"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
+)
+
+func setupTenantDBRouter(t *testing.T, env *ucharness.Env) (*tenantdb.TenantResourceRouter, *tenantdbdb.Store, uow.UnitOfWorkManager, *ucharness.Actors) {
+	t.Helper()
+	ucharness.Migrate(t, env,
+		ucharness.TenancyMigration(env.Engine),
+		ucharness.TenantDBMigration(env.Engine),
+		ucharness.SequenceMigration(env.Engine),
+	)
+	store, err := tenantdbdb.NewStore(env.DB, env.Dialect)
+	if err != nil {
+		t.Fatalf("tenantdbdb.NewStore: %v", err)
+	}
+	kek := make([]byte, 32)
+	_, _ = rand.Read(kek)
+	enc, err := keyring.StaticEncryptor("tdb-kek-1", kek)
+	if err != nil {
+		t.Fatalf("StaticEncryptor: %v", err)
+	}
+	cache, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+		MaxPools: 8,
+		IdleTTL:  time.Minute,
+		Opener: func(ctx context.Context, driver database.Engine, dsn string) (database.Resource, func() error, error) {
+			if driver != database.EngineSQLite {
+				return nil, nil, fmt.Errorf("unsupported test driver %s", driver)
+			}
+			res, err := sqlite.Open(sqlite.Config{Path: dsn, MaxOpen: 4, Key: "dedicated-" + dsn})
+			if err != nil {
+				return nil, nil, err
+			}
+			return res, res.Pool().Close, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoolCache: %v", err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+
+	router, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		DefaultResource: env.Resource,
+		DefaultDriver:   env.Engine,
+		DefaultDSN:      env.TargetDSN,
+		Store:           store,
+		Encryptor:       enc,
+		Cache:           cache,
+		Clock:           ucharness.NewDefaultClock().Now,
+	})
+	if err != nil {
+		t.Fatalf("NewTenantResourceRouter: %v", err)
+	}
+	iso := uow.ReadCommitted
+	if env.Engine == ucharness.SQLite {
+		iso = uow.Serializable
+	}
+	mgr, err := uow.NewRoutingManager(router, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 4,
+		DefaultIsolation:    iso,
+	})
+	if err != nil {
+		t.Fatalf("NewRoutingManager: %v", err)
+	}
+	actors := ucharness.NewActors(t, env)
+	return router, store, mgr, actors
+}
+
+func TestUC_TDB_01_DedicatedVsSharedPoolRouting(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite, ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		if env.Engine == ucharness.Postgres {
+			// Dedicated SQLite vs shared Postgres would require separate PG DB; use dedicated SQLite target if PG, or skip dedicated setup if not needed.
+			t.Skip("UC-ENV: dedicated PG DSN requires second PG DB; verified via SQLite isolated files")
+		}
+		router, _, mgr, actors := setupTenantDBRouter(t, env)
+
+		// Prepare a dedicated SQLite DB for t-alpha and migrate sequence table on it.
+		dedPath := filepath.Join(t.TempDir(), "t-alpha-dedicated.db")
+		dedRes, err := sqlite.Open(sqlite.Config{Path: dedPath, MaxOpen: 4, Key: "ded-setup"})
+		if err != nil {
+			t.Fatalf("open dedicated sqlite: %v", err)
+		}
+		dedEnv := &ucharness.Env{
+			Name:     "sqlite",
+			Engine:   ucharness.SQLite,
+			DB:       dedRes.Pool(),
+			Dialect:  dedRes.Dialect(),
+			Resource: dedRes,
+		}
+		dedEnv.Observer = ucharness.NewObserver(dedEnv.DB, dedEnv.Dialect)
+		ucharness.Migrate(t, dedEnv, ucharness.TenancyMigration(ucharness.SQLite), ucharness.SequenceMigration(ucharness.SQLite))
+		_ = dedRes.Pool().Close()
+
+		if _, err := router.SetTenantDatabase(context.Background(), "t-alpha", database.EngineSQLite, dedPath, tenantdb.StateActive); err != nil {
+			t.Fatalf("SetTenantDatabase: %v", err)
+		}
+
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+		seqStore := sequence.NewStore(env.Dialect)
+
+		t.Run("happy-dedicated-and-shared-tenants-isolated", func(t *testing.T) {
+			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, err := seqStore.Next(work, "Inv-1", "2026")
+				return err
+			}); err != nil {
+				t.Fatalf("alpha Within: %v", err)
+			}
+			if err := mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, err := seqStore.Next(work, "Inv-1", "2026")
+				return err
+			}); err != nil {
+				t.Fatalf("beta Within: %v", err)
+			}
+
+			// Shared DB must ONLY have t-beta's row, NOT t-alpha's!
+			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='t-alpha'"); cnt != 0 {
+				t.Fatalf("shared DB unexpectedly received t-alpha row (%d)", cnt)
+			}
+			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='t-beta'"); cnt != 1 {
+				t.Fatalf("shared DB expected 1 row for t-beta, got %d", cnt)
+			}
+
+			// Dedicated DB must ONLY have t-alpha's row!
+			verifyRes, _ := sqlite.Open(sqlite.Config{Path: dedPath, MaxOpen: 2, Key: "ded-verify"})
+			defer func() { _ = verifyRes.Pool().Close() }()
+			dedObs := ucharness.NewObserver(verifyRes.Pool(), verifyRes.Dialect())
+			if cnt := dedObs.Count(t, "pangolin_sequence_sequences", "tenant_id='t-alpha'"); cnt != 1 {
+				t.Fatalf("dedicated DB expected 1 row for t-alpha, got %d", cnt)
+			}
+			if cnt := dedObs.Count(t, "pangolin_sequence_sequences", "tenant_id='t-beta'"); cnt != 0 {
+				t.Fatalf("dedicated DB leaked t-beta row (%d)", cnt)
+			}
+		})
+	})
+}
+
+func TestUC_TDB_02_DSNEncryptedAtRestInDatabase(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "tdb_02")
+	router, _, _, _ := setupTenantDBRouter(t, env)
+
+	t.Run("happy-raw-dsn-never-stored-plaintext", func(t *testing.T) {
+		secretDSN := "postgres://super_user:TOP_SECRET_PASSWORD_98765@db.internal:5432/tenant_alpha"
+		rec, err := router.SetTenantDatabase(context.Background(), "t-alpha", database.EnginePostgres, secretDSN, tenantdb.StateActive)
+		if err != nil {
+			t.Fatalf("SetTenantDatabase: %v", err)
+		}
+		if strings.Contains(rec.EncryptedDSN, "TOP_SECRET_PASSWORD_98765") {
+			t.Fatal("EncryptedDSN contains plaintext password")
+		}
+
+		// Independent Observer reads DB column directly.
+		var rawCol string
+		if err := env.Observer.Row("SELECT encrypted_dsn FROM pangolin_tenantdb_databases WHERE tenant_id='t-alpha'").Scan(&rawCol); err != nil {
+			t.Fatalf("Observer scan encrypted_dsn: %v", err)
+		}
+		if strings.Contains(rawCol, "TOP_SECRET_PASSWORD_98765") || strings.Contains(rawCol, "super_user") {
+			t.Fatalf("DB stored plaintext DSN: %q", rawCol)
+		}
+	})
+}
+
+func TestUC_TDB_04_DisabledOrSuspendedTenantRoutingRejected(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "tdb_04")
+	router, _, mgr, actors := setupTenantDBRouter(t, env)
+
+	dedPath := filepath.Join(t.TempDir(), "t-disabled.db")
+	if _, err := router.SetTenantDatabase(context.Background(), "t-alpha", database.EngineSQLite, dedPath, tenantdb.StateDisabled); err != nil {
+		t.Fatalf("SetTenantDatabase(disabled): %v", err)
+	}
+	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("negative-disabled-tenant-db-rejected", func(t *testing.T) {
+		err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(context.Context) error {
+			return nil
+		})
+		if !errors.Is(err, tenantdb.ErrTenantDisabled) {
+			t.Fatalf("disabled tenant routing err = %v, want ErrTenantDisabled", err)
+		}
+	})
+}

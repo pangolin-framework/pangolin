@@ -1,0 +1,191 @@
+package postgres_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/sequence"
+	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
+)
+
+func TestUC_PG_01_RLSEnforcedWithoutTenantWhereClause(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.SequenceMigration(env.Engine),
+		)
+
+		// Verify pangolin_app role does NOT have BYPASSRLS or SUPERUSER.
+		var bypass, super bool
+		if err := env.Observer.Row("SELECT rolbypassrls, rolsuper FROM pg_roles WHERE rolname='pangolin_app'").Scan(&bypass, &super); err != nil {
+			t.Fatalf("query pg_roles: %v", err)
+		}
+		if bypass || super {
+			t.Fatalf("pangolin_app must not have BYPASSRLS (%v) or SUPERUSER (%v)", bypass, super)
+		}
+
+		// Grant pangolin_app to the connected user or SET LOCAL ROLE inside UOW?
+		// Note: superuser can SET LOCAL ROLE pangolin_app inside tx; use a dedicated app role pool if configured or SET LOCAL ROLE.
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+		seqStore := sequence.NewStore(env.Dialect)
+
+		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := seqStore.Next(work, "rls-seq", "2026")
+			return err
+		}); err != nil {
+			t.Fatalf("alpha seed: %v", err)
+		}
+		if err := mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := seqStore.Next(work, "rls-seq", "2026")
+			return err
+		}); err != nil {
+			t.Fatalf("beta seed: %v", err)
+		}
+
+		t.Run("happy-select-without-tenant-where-returns-only-current-tenant-under-app-role", func(t *testing.T) {
+			var got []string
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				ex, err := postgres.Current(work, false)
+				if err != nil {
+					return err
+				}
+				if _, err := ex.Exec(work, "SET LOCAL ROLE pangolin_app"); err != nil {
+					return err
+				}
+				// Deliberately omit WHERE tenant_id=... to prove PostgreSQL FORCE RLS filters rows!
+				rows, err := ex.Query(work, "SELECT tenant_id FROM pangolin_sequence.sequences WHERE name='rls-seq'")
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var tid string
+					if err := rows.Scan(&tid); err != nil {
+						return err
+					}
+					got = append(got, tid)
+				}
+				return rows.Err()
+			})
+			if err != nil {
+				t.Fatalf("RLS query: %v", err)
+			}
+			if len(got) != 1 || got[0] != "t-alpha" {
+				t.Fatalf("RLS leaked tenants: got %v, want [t-alpha]", got)
+			}
+		})
+	})
+}
+
+func TestUC_PG_02_CrossTenantCompositeFKRejected(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.OrganizationMigration(env.Engine),
+		)
+
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+
+		// Insert enterprise in t-alpha.
+		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			ex, err := postgres.Current(work, true)
+			if err != nil {
+				return err
+			}
+			_, err = ex.Exec(work, "INSERT INTO pangolin_organization.enterprises (tenant_id, id, slug, state, version) VALUES ('t-alpha', 'ent-1', 'ent-alpha', 'active', 1)")
+			return err
+		}); err != nil {
+			t.Fatalf("seed enterprise: %v", err)
+		}
+
+		t.Run("negative-cross-tenant-fk-rejected-zero-residue", func(t *testing.T) {
+			betaCtx := actors.AsUser(t, "t-beta", "bob")
+			err := mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, err := postgres.Current(work, true)
+				if err != nil {
+					return err
+				}
+				// t-beta org tries to reference t-alpha's ent-1 via composite FK (tenant_id, enterprise_id).
+				_, err = ex.Exec(work, "INSERT INTO pangolin_organization.organizations (tenant_id, id, enterprise_id, slug, state, version) VALUES ('t-beta', 'org-bad', 'ent-1', 'bad', 'active', 1)")
+				return err
+			})
+			if err == nil {
+				t.Fatal("expected composite FK violation for cross-tenant enterprise reference")
+			}
+			if env.Observer.Count(t, "pangolin_organization.organizations", "id='org-bad'") != 0 {
+				t.Fatal("failed FK insert left residue")
+			}
+		})
+
+		t.Run("happy-same-tenant-fk-succeeds", func(t *testing.T) {
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				ex, err := postgres.Current(work, true)
+				if err != nil {
+					return err
+				}
+				_, err = ex.Exec(work, "INSERT INTO pangolin_organization.organizations (tenant_id, id, enterprise_id, slug, state, version) VALUES ('t-alpha', 'org-ok', 'ent-1', 'ok', 'active', 1)")
+				return err
+			})
+			if err != nil {
+				t.Fatalf("same-tenant FK insert failed: %v", err)
+			}
+			if env.Observer.Count(t, "pangolin_organization.organizations", "id='org-ok'") != 1 {
+				t.Fatal("expected org-ok persisted")
+			}
+		})
+	})
+}
+
+func TestUC_PG_03_PoolReuseDoesNotLeakTransactionLocalSetting(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		mgr := env.NewUOW(uow.DefaultOptions{
+			DefaultTimeout:      5 * time.Second,
+			CleanupTimeout:      2 * time.Second,
+			HookTimeout:         time.Second,
+			MaxRequiresNewDepth: 4,
+			DefaultIsolation:    uow.ReadCommitted,
+		})
+		actors := ucharness.NewActors(t, env)
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+
+		t.Run("happy-sequential-tenants-never-see-prior-app-tenant-id", func(t *testing.T) {
+			for i := 0; i < 5; i++ {
+				var seenA, seenB string
+				_ = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					ex, _ := postgres.Current(work, true)
+					return ex.QueryRow(work, "SELECT COALESCE(current_setting('app.tenant_id', true), '')").Scan(&seenA)
+				})
+				_ = mgr.Within(betaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+					ex, _ := postgres.Current(work, false)
+					return ex.QueryRow(work, "SELECT COALESCE(current_setting('app.tenant_id', true), '')").Scan(&seenB)
+				})
+				if seenA != "t-alpha" || seenB != "t-beta" {
+					t.Fatalf("iteration %d: seenA=%q seenB=%q", i, seenA, seenB)
+				}
+			}
+
+			// Direct pool query outside transaction has no leftover app.tenant_id.
+			var leftover string
+			if err := env.Observer.Row("SELECT COALESCE(current_setting('app.tenant_id', true), '')").Scan(&leftover); err != nil {
+				t.Fatalf("pool scan: %v", err)
+			}
+			if leftover != "" {
+				t.Fatalf("pool connection leaked app.tenant_id = %q", leftover)
+			}
+			_ = fmt.Sprint("ok")
+		})
+	})
+}

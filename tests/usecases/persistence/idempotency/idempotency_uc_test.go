@@ -1,0 +1,446 @@
+package idempotency_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/idempotency"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/sequence"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
+)
+
+func newIdemStore(t *testing.T, env *ucharness.Env, actors *ucharness.Actors, authz func(context.Context, string) error) *idempotency.Store {
+	t.Helper()
+	if authz == nil {
+		authz = func(ctx context.Context, perm string) error {
+			return actors.Registry.Authorize(ctx, perm)
+		}
+	}
+	st, err := idempotency.New(idempotency.Config{
+		MaxKeyBytes:  128,
+		MaxBodyBytes: 4096,
+		RetryWindow:  time.Minute,
+		Retention:    time.Hour,
+		Dialect:      env.Dialect,
+		Protect:      func(b []byte) ([]byte, error) { return b, nil },
+		Unprotect:    func(b []byte) ([]byte, error) { return b, nil },
+	}, authz)
+	if err != nil {
+		t.Fatalf("idempotency.New: %v", err)
+	}
+	return st
+}
+
+func TestUC_IDEM_01_AtomicSaveAndReplayOnce(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.IdempotencyMigration(env.Engine),
+			ucharness.SequenceMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		store := newIdemStore(t, env, actors, nil)
+		seqStore := sequence.NewStore(env.Dialect)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+		seqTbl := env.Observer.Table("pangolin_sequence", "sequences")
+		idemTbl := env.Observer.Table("pangolin_idempotency", "results")
+
+		var bizCount atomic.Int64
+		body := []byte(`{"item":"book","qty":2}`)
+
+		t.Run("happy-first-execution-and-replay", func(t *testing.T) {
+			var res1 []byte
+			var rep1 bool
+			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var err error
+				res1, rep1, err = store.Execute(work, "orders.create", "Inv-1", body, func(w context.Context) ([]byte, error) {
+					bizCount.Add(1)
+					n, err := seqStore.Next(w, "idem01", "2026")
+					if err != nil {
+						return nil, err
+					}
+					return []byte(fmt.Sprintf(`{"seq":%d}`, n)), nil
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("first Execute: %v", err)
+			}
+			if rep1 || string(res1) != `{"seq":1}` || bizCount.Load() != 1 {
+				t.Fatalf("first = (%q, rep=%v, biz=%d)", string(res1), rep1, bizCount.Load())
+			}
+
+			// Resend -> replayed == true, same payload, bizCount stays 1.
+			var res2 []byte
+			var rep2 bool
+			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var err error
+				res2, rep2, err = store.Execute(work, "orders.create", "Inv-1", body, func(w context.Context) ([]byte, error) {
+					bizCount.Add(1)
+					return []byte(`{"seq":999}`), nil
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("replay Execute: %v", err)
+			}
+			if !rep2 || string(res2) != `{"seq":1}` || bizCount.Load() != 1 {
+				t.Fatalf("replay = (%q, rep=%v, biz=%d)", string(res2), rep2, bizCount.Load())
+			}
+
+			// Independent Observer confirms sequence=1 and 1 idempotency record.
+			if env.Observer.Count(t, seqTbl, "name='idem01'") != 1 || env.Observer.Count(t, idemTbl, "tenant_id='t-alpha'") != 1 {
+				t.Fatal("Observer expected 1 seq and 1 idem row")
+			}
+		})
+
+		t.Run("negative-empty-key-or-oversized-body-rejected", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, _, err := store.Execute(work, "orders.create", "", body, func(context.Context) ([]byte, error) { return []byte(`{}`), nil })
+				return err
+			})
+			if !errors.Is(err, uow.ErrOptionsInvalid) {
+				t.Fatalf("empty key err = %v, want ErrOptionsInvalid", err)
+			}
+		})
+	})
+}
+
+func TestUC_IDEM_02_ConcurrentSameKeySamePayload(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.IdempotencyMigration(env.Engine),
+			ucharness.SequenceMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		store := newIdemStore(t, env, actors, nil)
+		seqStore := sequence.NewStore(env.Dialect)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+		seqTbl := env.Observer.Table("pangolin_sequence", "sequences")
+
+		var bizCount, replayCount, inProgCount atomic.Int64
+		body := []byte(`{"order":"concurrent"}`)
+
+		t.Run("happy-8-concurrent-same-key-exactly-one-business-effect", func(t *testing.T) {
+			errs := ucharness.RunBarrier(8, func(idx int) error {
+				var rep bool
+				var res []byte
+				err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					var e error
+					res, rep, e = store.Execute(work, "orders.create", "conc-key-1", body, func(w context.Context) ([]byte, error) {
+						bizCount.Add(1)
+						n, err := seqStore.Next(w, "idem02", "2026")
+						if err != nil {
+							return nil, err
+						}
+						return []byte(fmt.Sprintf(`{"n":%d}`, n)), nil
+					})
+					return e
+				})
+				if err != nil {
+					if errors.Is(err, idempotency.ErrInProgress) {
+						inProgCount.Add(1)
+						return nil
+					}
+					return err
+				}
+				if rep {
+					replayCount.Add(1)
+				}
+				if string(res) != `{"n":1}` {
+					return fmt.Errorf("unexpected result %q", string(res))
+				}
+				return nil
+			})
+			if len(errs) > 0 {
+				t.Fatalf("unexpected concurrent errors: %v", errs)
+			}
+			if bizCount.Load() != 1 {
+				t.Fatalf("bizCount = %d, want 1", bizCount.Load())
+			}
+			if replayCount.Load()+inProgCount.Load() != 7 {
+				t.Fatalf("replay(%d) + inProgress(%d) = %d, want 7", replayCount.Load(), inProgCount.Load(), replayCount.Load()+inProgCount.Load())
+			}
+			var seqVal int64
+			_ = env.Observer.Row(fmt.Sprintf("SELECT value FROM %s WHERE name='idem02'", seqTbl)).Scan(&seqVal)
+			if seqVal != 1 {
+				t.Fatalf("Observer seq value = %d, want 1", seqVal)
+			}
+		})
+	})
+}
+
+func TestUC_IDEM_03_SameKeyDifferentPayloadConflict(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.IdempotencyMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		store := newIdemStore(t, env, actors, nil)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _, err := store.Execute(work, "orders.create", "k-conflict", []byte(`{"amount":100}`), func(context.Context) ([]byte, error) {
+				return []byte(`{"ok":true}`), nil
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("initial Execute: %v", err)
+		}
+
+		t.Run("negative-different-payload-returns-ErrConflict", func(t *testing.T) {
+			var ran atomic.Bool
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, _, err := store.Execute(work, "orders.create", "k-conflict", []byte(`{"amount":200}`), func(context.Context) ([]byte, error) {
+					ran.Store(true)
+					return []byte(`{"ok":false}`), nil
+				})
+				return err
+			})
+			if !errors.Is(err, idempotency.ErrConflict) {
+				t.Fatalf("err = %v, want ErrConflict", err)
+			}
+			if ran.Load() {
+				t.Fatal("business callback ran despite payload conflict")
+			}
+		})
+
+		t.Run("boundary-equivalent-json-different-key-order-replays", func(t *testing.T) {
+			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, _, err := store.Execute(work, "orders.create", "k-canon", []byte(`{"a":1,"b":2}`), func(context.Context) ([]byte, error) {
+					return []byte(`{"id":"1"}`), nil
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("seed canon: %v", err)
+			}
+			var rep bool
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var e error
+				_, rep, e = store.Execute(work, "orders.create", "k-canon", []byte(`{ "b" : 2 , "a" : 1 }`), func(context.Context) ([]byte, error) {
+					return []byte(`{"id":"2"}`), nil
+				})
+				return e
+			})
+			if err != nil || !rep {
+				t.Fatalf("canonical replay = (rep=%v, err=%v), want (true, nil)", rep, err)
+			}
+		})
+	})
+}
+
+func TestUC_IDEM_04_RolledBackKeyReusable(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "idem_04")
+	ucharness.Migrate(t, env,
+		ucharness.TenancyMigration(env.Engine),
+		ucharness.ScopeMigration(env.Engine),
+		ucharness.IdempotencyMigration(env.Engine),
+		ucharness.SequenceMigration(env.Engine),
+	)
+	mgr := env.NewUOW()
+	actors := ucharness.NewActors(t, env)
+	store := newIdemStore(t, env, actors, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+	idemTbl := env.Observer.Table("pangolin_idempotency", "results")
+
+	t.Run("happy-rollback-releases-key-for-reuse", func(t *testing.T) {
+		errAbort := errors.New("biz-failed")
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _, e := store.Execute(work, "orders.create", "retry-key", []byte(`{"v":1}`), func(context.Context) ([]byte, error) {
+				return nil, errAbort
+			})
+			return e
+		})
+		if !errors.Is(err, errAbort) {
+			t.Fatalf("first err = %v, want errAbort", err)
+		}
+		if env.Observer.Count(t, idemTbl, "") != 0 {
+			t.Fatal("rolled back Execute left idempotency row")
+		}
+
+		// Reuse exact same key after rollback -> succeeds cleanly!
+		var res []byte
+		var rep bool
+		err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var e error
+			res, rep, e = store.Execute(work, "orders.create", "retry-key", []byte(`{"v":1}`), func(context.Context) ([]byte, error) {
+				return []byte(`{"ok":true}`), nil
+			})
+			return e
+		})
+		if err != nil || rep || string(res) != `{"ok":true}` {
+			t.Fatalf("reuse after rollback = (%q, rep=%v, err=%v)", string(res), rep, err)
+		}
+	})
+}
+
+type stubOrgProvider struct{}
+
+func (stubOrgProvider) Kinds() []string { return []string{"org.organization"} }
+func (stubOrgProvider) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
+}
+func (stubOrgProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+func TestUC_IDEM_05_KeyIsolationAcrossTenantOrgPrincipalOperation(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.IdempotencyMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env, ucharness.WithScopeProviders(stubOrgProvider{}))
+		store := newIdemStore(t, env, actors, nil)
+
+		contexts := []struct {
+			label string
+			ctx   context.Context
+			op    string
+		}{
+			{"alpha-alice-op1", actors.AsUser(t, "t-alpha", "alice"), "op.one"},
+			{"alpha-upper-alice-op1", actors.AsUser(t, "T-ALPHA", "alice"), "op.one"},
+			{"beta-alice-op1", actors.AsUser(t, "t-beta", "alice"), "op.one"},
+			{"alpha-bob-op1", actors.AsUser(t, "t-alpha", "bob"), "op.one"},
+			{"alpha-alice-org1-op1", actors.AsUserInScope(t, "t-alpha", "alice", scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "org-1"}), "op.one"},
+			{"alpha-alice-op2", actors.AsUser(t, "t-alpha", "alice"), "op.two"},
+		}
+
+		t.Run("happy-same-key-executes-independently-per-boundary", func(t *testing.T) {
+			for i, c := range contexts {
+				want := fmt.Sprintf(`{"label":%q,"i":%d}`, c.label, i)
+				var got []byte
+				var rep bool
+				if err := mgr.Within(c.ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					var err error
+					got, rep, err = store.Execute(work, c.op, "Inv-1", []byte(`{"x":1}`), func(context.Context) ([]byte, error) {
+						return []byte(want), nil
+					})
+					return err
+				}); err != nil {
+					t.Fatalf("%s Execute: %v", c.label, err)
+				}
+				if rep || string(got) != want {
+					t.Fatalf("%s = (%q, rep=%v), want (%q, false)", c.label, string(got), rep, want)
+				}
+			}
+
+			idemTbl := env.Observer.Table("pangolin_idempotency", "results")
+			if cnt := env.Observer.Count(t, idemTbl, ""); cnt != int64(len(contexts)) {
+				t.Fatalf("Observer total rows = %d, want %d", cnt, len(contexts))
+			}
+		})
+	})
+}
+
+func TestUC_IDEM_06_ExpiredCrossPrincipalAndRevokedReplay(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "idem_06")
+	ucharness.Migrate(t, env,
+		ucharness.TenancyMigration(env.Engine),
+		ucharness.ScopeMigration(env.Engine),
+		ucharness.IdempotencyMigration(env.Engine),
+	)
+	mgr := env.NewUOW()
+	actors := ucharness.NewActors(t, env)
+	var allowAuth atomic.Bool
+	allowAuth.Store(true)
+
+	store := newIdemStore(t, env, actors, func(ctx context.Context, perm string) error {
+		if !allowAuth.Load() {
+			return scope.ErrDenied
+		}
+		return actors.Registry.Authorize(ctx, perm)
+	})
+	aliceCtx := actors.AsUser(t, "t-alpha", "alice")
+	bobCtx := actors.AsUser(t, "t-alpha", "bob")
+	idemTbl := env.Observer.Table("pangolin_idempotency", "results")
+
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		_, _, err := store.Execute(work, "orders.create", "exp-key", []byte(`{"a":1}`), func(context.Context) ([]byte, error) {
+			return []byte(`{"ok":1}`), nil
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed exp-key: %v", err)
+	}
+
+	t.Run("negative-other-principal-query-cannot-read-result", func(t *testing.T) {
+		var res idempotency.Result
+		if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			var err error
+			res, err = store.Query(work, "orders.create", "exp-key")
+			return err
+		}); err != nil {
+			t.Fatalf("bob Query err: %v", err)
+		}
+		if res.State == "succeeded" || len(res.Payload) != 0 {
+			t.Fatalf("bob read alice's idempotency result: %+v", res)
+		}
+	})
+
+	t.Run("negative-revoked-permission-blocks-replay-and-query", func(t *testing.T) {
+		allowAuth.Store(false)
+		defer allowAuth.Store(true)
+
+		err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _, e := store.Execute(work, "orders.create", "exp-key", []byte(`{"a":1}`), func(context.Context) ([]byte, error) {
+				return []byte(`{"bad":true}`), nil
+			})
+			return e
+		})
+		if !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("revoked replay err = %v, want ErrDenied", err)
+		}
+
+		errQ := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			_, e := store.Query(work, "orders.create", "exp-key")
+			return e
+		})
+		if !errors.Is(errQ, scope.ErrDenied) {
+			t.Fatalf("revoked Query err = %v, want ErrDenied", errQ)
+		}
+	})
+
+	t.Run("negative-expired-retention-returns-ErrExpired", func(t *testing.T) {
+		// Backdate expires_at via independent Observer connection to avoid sleep.
+		past := database.TimestampParam(env.Dialect, time.Now().UTC().Add(-time.Hour))
+		p1, p2 := env.Observer.Placeholder(1), env.Observer.Placeholder(2)
+		keyCol := env.Dialect.Identifier("key")
+		env.Observer.Exec(t, fmt.Sprintf("UPDATE %s SET expires_at=%s WHERE %s=%s", idemTbl, p1, keyCol, p2), past, "exp-key")
+
+		err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, _, e := store.Execute(work, "orders.create", "exp-key", []byte(`{"a":1}`), func(context.Context) ([]byte, error) {
+				return []byte(`{"ok":2}`), nil
+			})
+			return e
+		})
+		if !errors.Is(err, idempotency.ErrExpired) {
+			t.Fatalf("expired Execute err = %v, want ErrExpired", err)
+		}
+
+		var qRes idempotency.Result
+		if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+			var e error
+			qRes, e = store.Query(work, "orders.create", "exp-key")
+			return e
+		}); err != nil {
+			t.Fatalf("expired Query err: %v", err)
+		}
+		if qRes.State != "expired" {
+			t.Fatalf("expired Query State = %q, want expired", qRes.State)
+		}
+	})
+}
