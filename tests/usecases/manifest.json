@@ -1,1 +1,200 @@
-[]
+[
+  {
+    "id": "UC-AMB-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/ambient.TestUC_AMB_01_CopyOnWriteNesting",
+    "subtests": ["happy-bind-child-leaves-parent-unchanged", "negative-clear-detaches-without-mutating-parent", "boundary-nil-parent-handled-safely"],
+    "engines": [],
+    "status": "pass",
+    "spec": []
+  },
+  {
+    "id": "UC-AMB-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/ambient.TestUC_AMB_02_VarIsolationAndNoContextWithValueForgery",
+    "subtests": ["happy-same-type-vars-isolated", "negative-forged-context-with-value-unreadable", "boundary-zero-value-var-reads-absent"],
+    "engines": [],
+    "status": "pass",
+    "spec": []
+  },
+  {
+    "id": "UC-CFG-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_01_LayerPrecedenceAndFallback",
+    "subtests": ["happy-four-layers-highest-wins-and-fallback-stepwise", "negative-unknown-layer-or-input-mutation-after-load", "boundary-reverse-source-order-still-respects-layer-precedence"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A47", "CFG-001"]
+  },
+  {
+    "id": "UC-CFG-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_02_RequiredKeyMissingOrEmpty",
+    "subtests": ["happy-all-required-valid", "negative-missing-key-names-key-and-hides-secret", "boundary-empty-required-value-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A47", "CFG-001"]
+  },
+  {
+    "id": "UC-CFG-03",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_03_JSONDuplicateKeyAndInvalidJSON",
+    "subtests": ["happy-valid-nested-json-flatmap", "negative-duplicate-key-and-invalid-json", "boundary-trailing-tokens-and-empty-input"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A47", "CFG-001"]
+  },
+  {
+    "id": "UC-DI-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/di.TestUC_DI_01_LifetimesSingletonTransientOperation",
+    "subtests": ["happy-singleton-transient-operation-semantics", "negative-operation-resolved-outside-scope-rejected", "boundary-resolve-from-closed-scope-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A46", "MOD-003"]
+  },
+  {
+    "id": "UC-DI-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/di.TestUC_DI_02_MissingProviderAndCycleBeforeSeal",
+    "subtests": ["negative-missing-provider-names-path", "negative-cycle-detected-with-path", "boundary-self-dependency-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A46", "MOD-003"]
+  },
+  {
+    "id": "UC-DI-03",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/di.TestUC_DI_03_DuplicateAndExplicitReplace",
+    "subtests": ["happy-explicit-replace-succeeds-and-uses-replacement", "negative-duplicate-without-replace-rejected", "boundary-replace-empty-reason-or-missing-key-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A46", "MOD-003"]
+  },
+  {
+    "id": "UC-DI-04",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/di.TestUC_DI_04_RegisterAfterSealRejected",
+    "subtests": ["negative-provide-and-replace-after-seal-fail", "boundary-double-seal-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A46", "MOD-003"]
+  },
+  {
+    "id": "UC-DI-06",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/di.TestUC_DI_06_CleanupReverseOrderBoundedAndPreservesPrimaryError",
+    "subtests": ["happy-reverse-order-each-once-and-error-joining", "boundary-cleanup-timeout-is-bounded"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A46", "MOD-003"]
+  },
+  {
+    "id": "UC-DI-07",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/di.TestUC_DI_07_CaptiveDependencyRejected",
+    "subtests": ["negative-direct-singleton-depends-on-operation", "boundary-transitive-singleton-transient-operation-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A46", "MOD-003"]
+  },
+  {
+    "id": "UC-MOD-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/module.TestUC_MOD_01_RootClosureAndStableTopologicalOrder",
+    "subtests": ["happy-transitive-closure-and-lexicographic-tiebreak", "negative-pointer-type-or-nil-rejected", "boundary-version-constraint-satisfied-vs-unsatisfied"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A01", "A46", "A74"]
+  },
+  {
+    "id": "UC-MOD-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/module.TestUC_MOD_02_InvalidGraphFailsWithoutAnyStart",
+    "subtests": ["duplicate-module-name", "missing-dependency", "incompatible-version", "dependency-cycle"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A01", "A46", "A74"]
+  },
+  {
+    "id": "UC-MOD-03",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/module.TestUC_MOD_03_PhaseOrderingAcrossAllModules",
+    "subtests": ["happy-all-pre-all-conf-all-post-seal-then-start", "negative-hook-error-aborts-before-later-phases"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A01", "A46", "A74"]
+  },
+  {
+    "id": "UC-MOD-04",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/module.TestUC_MOD_04_CrossModuleContractVisibility",
+    "subtests": ["happy-direct-dependent-resolves-exported-contract", "negative-unrelated-module-cannot-resolve-exported-contract", "negative-direct-dependent-cannot-resolve-unexported-private-service"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A01", "A46", "A74"]
+  },
+  {
+    "id": "UC-MOD-06",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/module.TestUC_MOD_06_RequiredScopeKindsMissingProvider",
+    "subtests": ["negative-missing-required-scope-kind-blocks-start", "boundary-partial-scope-kinds-missing-one-provider-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A01", "A46", "A74"]
+  },
+  {
+    "id": "UC-RUN-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/runtime.TestUC_RUN_01_PartialStartFailureCleanupAndReverseStop",
+    "subtests": ["happy-partial-start-cleans-up-self-and-stops-started-in-reverse", "negative-restart-after-failed-start-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A02", "A15", "OPS-001"]
+  },
+  {
+    "id": "UC-RUN-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/runtime.TestUC_RUN_02_GracefulShutdownOrder",
+    "subtests": ["happy-ready-false-quiesce-drain-cancel-reverse-stop"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A02", "A15", "OPS-001"]
+  },
+  {
+    "id": "UC-RUN-03",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/runtime.TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded",
+    "subtests": ["boundary-hung-work-gets-canceled-and-stop-returns-bounded"],
+    "engines": [],
+    "status": "pass",
+    "spec": ["A02", "A15", "OPS-001"]
+  },
+  {
+    "id": "UC-APP-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/app.TestUC_APP_01_RunServesHTTPAndStopsCleanly",
+    "subtests": ["happy-run-serves-http-and-exits-nil-on-cancel"],
+    "engines": [],
+    "status": "pass",
+    "spec": []
+  },
+  {
+    "id": "UC-APP-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/app.TestUC_APP_02_InvalidConfigFailsBeforeModuleStart",
+    "subtests": ["negative-empty-mandatory-config-fails-before-start", "boundary-invalid-uow-timeout-config-fails-before-start"],
+    "engines": [],
+    "status": "pass",
+    "spec": []
+  },
+  {
+    "id": "UC-VFS-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/vfs.TestUC_VFS_02_PathTraversalAndInvalidPrefixRejected",
+    "subtests": ["happy-clean-mount-and-read", "negative-traversal-and-invalid-prefixes-rejected", "boundary-nil-fs-rejected"],
+    "engines": [],
+    "status": "pass",
+    "spec": []
+  }
+]
