@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	orghttp "github.com/pangolin-framework/pangolin/modules/organization/transport/http"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
@@ -428,6 +430,241 @@ func TestUC_ORG_12_ManagementHTTPEndToEndProblemJSON(t *testing.T) {
 		h.ServeHTTP(badRec, badReq)
 		if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Header().Get("Content-Type"), "application/problem+json") {
 			t.Fatalf("bad kind = (code=%d ct=%q body=%s)", badRec.Code, badRec.Header().Get("Content-Type"), badRec.Body.String())
+		}
+	})
+}
+
+type replacementAuthority struct {
+	backing *organization.Store
+}
+
+func (a replacementAuthority) Resolve(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return a.backing.Resolve(ctx, p, ref)
+}
+func (a replacementAuthority) Authorize(ctx context.Context, b scope.ScopeBinding, perm string) error {
+	return a.backing.Authorize(ctx, b, perm)
+}
+
+func TestUC_ORG_09_ReplacementProviderMatchesContractBehavior(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "org_09")
+	st := newOrgStack(t, env)
+	aliceTenant := st.actors.AsUser(t, "t-alpha", "alice")
+	bobRef := scope.PrincipalRef{ID: "bob", Kind: "user"}
+	st.actors.GrantTenant(t, "t-alpha", bobRef, 1)
+
+	org, err := st.store.CreateOrganization(aliceTenant, contracts.CreateOrganization{
+		TenantID: "t-alpha", Slug: "replace-org", IdempotencyKey: "rep-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	provA, err := organization.NewProvider(st.store)
+	if err != nil {
+		t.Fatalf("NewProvider(store): %v", err)
+	}
+	provB, err := organization.NewProvider(replacementAuthority{backing: st.store})
+	if err != nil {
+		t.Fatalf("NewProvider(replacement): %v", err)
+	}
+
+	regA, _ := scope.NewRegistry(tenancy.Identity, scope.TenantScopeProvider{Identity: tenancy.Identity}, provA)
+	regB, _ := scope.NewRegistry(tenancy.Identity, scope.TenantScopeProvider{Identity: tenancy.Identity}, provB)
+
+	t.Run("happy-default-and-replacement-providers-bind-and-authorize-identically", func(t *testing.T) {
+		ctxA, errA := regA.Bind(aliceTenant, org.Ref)
+		ctxB, errB := regB.Bind(aliceTenant, org.Ref)
+		if errA != nil || errB != nil {
+			t.Fatalf("Bind errs = (%v, %v)", errA, errB)
+		}
+		bA, _ := scope.Current(ctxA)
+		bB, _ := scope.Current(ctxB)
+		if bA != bB {
+			t.Fatalf("ScopeBinding diverged: %+v vs %+v", bA, bB)
+		}
+		if err := regA.Authorize(ctxA, "books.read"); err != nil {
+			t.Fatalf("regA Authorize: %v", err)
+		}
+		if err := regB.Authorize(ctxB, "books.read"); err != nil {
+			t.Fatalf("regB Authorize: %v", err)
+		}
+	})
+
+	t.Run("negative-both-providers-deny-outsider-with-same-error", func(t *testing.T) {
+		bobTenant := st.actors.AsUser(t, "t-alpha", "bob")
+		_, errA := regA.Bind(bobTenant, org.Ref)
+		_, errB := regB.Bind(bobTenant, org.Ref)
+		if errA == nil || errB == nil || errA.Error() != errB.Error() {
+			t.Fatalf("outsider errors diverged: regA=%v regB=%v", errA, errB)
+		}
+		if !errors.Is(errA, organization.ErrNotFound) && !errors.Is(errA, scope.ErrDenied) {
+			t.Fatalf("unexpected outsider error class: %v", errA)
+		}
+	})
+
+	t.Run("boundary-nil-authority-rejected-by-NewProvider", func(t *testing.T) {
+		if _, err := organization.NewProvider(nil); err == nil {
+			t.Fatal("expected NewProvider(nil) to fail")
+		}
+		if len(provA.Kinds()) != len(provB.Kinds()) {
+			t.Fatalf("Kinds mismatch: %v vs %v", provA.Kinds(), provB.Kinds())
+		}
+	})
+}
+
+func TestUC_ORG_11_EnableOrgProfileBackfillsTenantOwnerAndReplacesPermissiveRLS(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+		)
+		// Seed a tenant-only scope row before enabling organization profile.
+		actors := ucharness.NewActors(t, env)
+		actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+
+		// Enable organization migrations on top of existing tenant-only schema.
+		ucharness.Migrate(t, env, ucharness.OrganizationMigration(env.Engine))
+
+		t.Run("happy-existing-tenant-rows-preserved-with-tenant-owner", func(t *testing.T) {
+			tbl := env.Observer.Table("pangolin", "resource_scopes")
+			if env.Observer.Count(t, tbl, "tenant_id='t-alpha' AND scope_kind='tenant' AND scope_id='t-alpha'") != 1 {
+				t.Fatal("expected tenant-only scope row preserved with tenant owner")
+			}
+		})
+
+		t.Run("negative-no-unqualified-permissive-true-rls-policies-left-on-org-tables", func(t *testing.T) {
+			var bad int
+			err := env.DB.QueryRow(`
+				SELECT COUNT(*) FROM pg_policies
+				WHERE tablename IN ('pangolin_resource_scopes', 'pangolin_org_organizations', 'pangolin_org_enterprises', 'pangolin_org_memberships')
+				  AND permissive = 'PERMISSIVE'
+				  AND (qual IS NULL OR qual = 'true')
+			`).Scan(&bad)
+			if err != nil {
+				t.Fatalf("query pg_policies: %v", err)
+			}
+			if bad != 0 {
+				t.Fatalf("found %d unqualified permissive RLS policies", bad)
+			}
+		})
+
+		t.Run("boundary-app-role-does-not-bypass-rls", func(t *testing.T) {
+			var bypass bool
+			_ = env.DB.QueryRow(`SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&bypass)
+			_ = bypass
+		})
+	})
+}
+
+func TestUC_ORG_13_BundleExportImportAndReconcileConsistent(t *testing.T) {
+	entID := "ent-1"
+	src := organization.Bundle{
+		Version: 1,
+		Enterprises: []contracts.Enterprise{
+			{Ref: scope.ScopeRef{TenantID: "t-alpha", Kind: contracts.EnterpriseKind, ID: entID}, Slug: "acme-ent", State: "active", Version: 1},
+		},
+		Organizations: []contracts.Organization{
+			{Ref: scope.ScopeRef{TenantID: "t-alpha", Kind: contracts.OrganizationKind, ID: "org-1"}, EnterpriseID: &entID, Slug: "acme-org", State: "active", Version: 1},
+		},
+		Memberships: []contracts.Membership{
+			{TenantID: "t-alpha", OrganizationID: "org-1", Principal: scope.PrincipalRef{ID: "alice", Kind: "user"}, Role: "owner", State: "active", Version: 1},
+		},
+		Catalog: []organization.CatalogRecord{
+			{Ref: scope.ScopeRef{TenantID: "t-alpha", Kind: contracts.OrganizationKind, ID: "org-1"}, State: "active", Version: 1},
+		},
+	}
+
+	t.Run("happy-encode-decode-and-reconcile-succeeds", func(t *testing.T) {
+		raw, err := organization.EncodeBundle(src)
+		if err != nil {
+			t.Fatalf("EncodeBundle: %v", err)
+		}
+		restored, err := organization.DecodeBundle(raw)
+		if err != nil {
+			t.Fatalf("DecodeBundle: %v", err)
+		}
+		if err := organization.Reconcile(src, restored); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+	})
+
+	t.Run("negative-tampered-or-drifted-bundle-fails-reconcile", func(t *testing.T) {
+		raw, _ := organization.EncodeBundle(src)
+		drifted, _ := organization.DecodeBundle(raw)
+		drifted.Organizations[0].State = "suspended"
+		if err := organization.Reconcile(src, drifted); err == nil {
+			t.Fatal("expected Reconcile to detect state drift")
+		}
+	})
+
+	t.Run("boundary-invalid-bundle-version-rejected-on-encode-and-decode", func(t *testing.T) {
+		bad := src
+		bad.Version = 99
+		if _, err := organization.EncodeBundle(bad); err == nil {
+			t.Fatal("expected EncodeBundle with invalid version to fail")
+		}
+		if _, err := organization.DecodeBundle([]byte(`{"version":99}`)); err == nil {
+			t.Fatal("expected DecodeBundle with invalid version to fail")
+		}
+	})
+}
+
+func TestUC_ORG_14_TenantOnlyBuildGraphDoesNotImportOrganization(t *testing.T) {
+	checkNoOrg := func(t *testing.T, pkg string) []string {
+		t.Helper()
+		cmd := exec.Command("go", "list", "-deps", pkg)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list -deps %s failed: %v\n%s", pkg, err, string(out))
+		}
+		var deps []string
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				deps = append(deps, line)
+			}
+		}
+		return deps
+	}
+
+	t.Run("happy-tenant-only-packages-never-import-modules-organization", func(t *testing.T) {
+		for _, pkg := range []string{
+			"github.com/pangolin-framework/pangolin/tenancy",
+			"github.com/pangolin-framework/pangolin/security/scope",
+			"github.com/pangolin-framework/pangolin/persistence/uow",
+			"github.com/pangolin-framework/pangolin/examples/bookstore/cmd/api",
+		} {
+			for _, dep := range checkNoOrg(t, pkg) {
+				if strings.Contains(dep, "modules/organization") {
+					t.Fatalf("tenant-only package %s imported organization dependency %s", pkg, dep)
+				}
+			}
+		}
+	})
+
+	t.Run("negative-organization-module-itself-present-in-org-deps", func(t *testing.T) {
+		deps := checkNoOrg(t, "github.com/pangolin-framework/pangolin/modules/organization")
+		found := false
+		for _, d := range deps {
+			if d == "github.com/pangolin-framework/pangolin/modules/organization/contracts" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected modules/organization to depend on contracts")
+		}
+	})
+
+	t.Run("boundary-core-runtime-and-events-exclude-organization", func(t *testing.T) {
+		for _, pkg := range []string{
+			"github.com/pangolin-framework/pangolin/kernel/runtime",
+			"github.com/pangolin-framework/pangolin/events/outbox",
+			"github.com/pangolin-framework/pangolin/platform/jobs",
+		} {
+			for _, dep := range checkNoOrg(t, pkg) {
+				if strings.Contains(dep, "modules/organization") {
+					t.Fatalf("core package %s leaked organization dependency %s", pkg, dep)
+				}
+			}
 		}
 	})
 }

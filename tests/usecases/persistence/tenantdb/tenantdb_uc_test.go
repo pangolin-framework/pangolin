@@ -337,3 +337,66 @@ func TestUC_TDB_03_PoolCacheConcurrentOpenOnceAndEvictClosesOnce(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_TDB_05_BatchMigratePartialFailureReport(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "tdb_05")
+	router, _, _, actors := setupTenantDBRouter(t, env)
+	adminCtx := actors.AsUser(t, "t-alpha", "admin")
+
+	dir := t.TempDir()
+	dsnA := filepath.Join(dir, "t-a.db")
+	dsnB := filepath.Join(dir, "t-b.db")
+	dsnC := filepath.Join(dir, "t-c.db")
+
+	// t-alpha and t-gamma have distinct DSNs; t-beta shares t-alpha's DSN (deduplicated).
+	if _, err := router.SetTenantDatabase(adminCtx, "t-alpha", database.EngineSQLite, dsnA, tenantdb.StateActive); err != nil {
+		t.Fatalf("SetTenantDatabase(t-alpha): %v", err)
+	}
+	if _, err := router.SetTenantDatabase(adminCtx, "t-beta", database.EngineSQLite, dsnA, tenantdb.StateActive); err != nil {
+		t.Fatalf("SetTenantDatabase(t-beta): %v", err)
+	}
+	if _, err := router.SetTenantDatabase(adminCtx, "t-gamma", database.EngineSQLite, dsnB, tenantdb.StateActive); err != nil {
+		t.Fatalf("SetTenantDatabase(t-gamma): %v", err)
+	}
+	if _, err := router.SetTenantDatabase(adminCtx, "t-delta", database.EngineSQLite, dsnC, tenantdb.StateDisabled); err != nil {
+		t.Fatalf("SetTenantDatabase(t-delta): %v", err)
+	}
+
+	t.Run("happy-deduplicates-shared-dsn-and-skips-suspended-targets", func(t *testing.T) {
+		var visited []string
+		rep, err := router.MigrateAll(adminCtx, func(_ context.Context, target tenantdb.TargetDB) error {
+			visited = append(visited, target.DSN)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("MigrateAll: %v", err)
+		}
+		// Memory env has empty DefaultDSN, so dsnA + dsnB = 2 executed; t-beta (dsnA) deduplicated = 1; t-delta (disabled) skipped.
+		if rep.TargetsExecuted != 2 || rep.Deduplicated != 1 || len(visited) != 2 {
+			t.Fatalf("BatchReport = %+v visited=%v, want Executed=2 Deduplicated=1", rep, visited)
+		}
+	})
+
+	t.Run("negative-partial-failure-reports-completed-targets-before-abort", func(t *testing.T) {
+		errMig := errors.New("migration-boom")
+		// dsnA (1) succeeds, t-beta deduplicated (1), dsnB (2) fails -> BatchReport records TargetsExecuted=1, Deduplicated=1 and returns errMig.
+		rep, err := router.MigrateAll(adminCtx, func(_ context.Context, target tenantdb.TargetDB) error {
+			if target.DSN == dsnB {
+				return errMig
+			}
+			return nil
+		})
+		if !errors.Is(err, errMig) {
+			t.Fatalf("MigrateAll partial fail err = %v, want errMig", err)
+		}
+		if rep.TargetsExecuted != 1 || rep.Deduplicated != 1 {
+			t.Fatalf("partial BatchReport = %+v, want TargetsExecuted=1 Deduplicated=1", rep)
+		}
+	})
+
+	t.Run("boundary-nil-migrateFn-returns-ErrInvalid", func(t *testing.T) {
+		if _, err := router.MigrateAll(adminCtx, nil); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("MigrateAll(nil) err = %v, want ErrInvalid", err)
+		}
+	})
+}

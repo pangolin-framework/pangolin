@@ -327,3 +327,53 @@ func TestUC_DF_03_NestedEnableDisableAndConcurrentGoroutinesIsolated(t *testing.
 		}
 	})
 }
+
+func TestUC_DF_04_InvalidFilterTypeRejected(t *testing.T) {
+	type validFilter struct{}
+
+	t.Run("negative-primitives-slices-maps-and-double-pointer-rejected", func(t *testing.T) {
+		ctx := context.Background()
+		if err := datafilter.Disable[int](ctx, func(context.Context) error { return nil }); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("Disable[int] err = %v, want ErrInvalidFilterType", err)
+		}
+		if err := datafilter.Disable[[]string](ctx, func(context.Context) error { return nil }); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("Disable[[]string] err = %v, want ErrInvalidFilterType", err)
+		}
+		if err := datafilter.Disable[map[string]any](ctx, func(context.Context) error { return nil }); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("Disable[map] err = %v, want ErrInvalidFilterType", err)
+		}
+		if _, err := datafilter.WithDisabled[**validFilter](ctx); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("WithDisabled[**validFilter] err = %v, want ErrInvalidFilterType", err)
+		}
+		if err := datafilter.RegisterProtected[int](); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("RegisterProtected[int] err = %v, want ErrInvalidFilterType", err)
+		}
+	})
+
+	t.Run("happy-single-pointer-normalizes-to-struct-filter", func(t *testing.T) {
+		err := datafilter.Disable[*validFilter](context.Background(), func(ctx context.Context) error {
+			if datafilter.IsEnabled[validFilter](ctx) {
+				return errors.New("expected validFilter disabled via *validFilter")
+			}
+			if datafilter.IsEnabled[*validFilter](ctx) {
+				return errors.New("expected *validFilter disabled")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Disable[*validFilter]: %v", err)
+		}
+	})
+
+	t.Run("boundary-invalid-type-WithEnabled-and-WithDisabled-reject-without-panic", func(t *testing.T) {
+		if _, err := datafilter.WithEnabled[int](context.Background()); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("WithEnabled[int] err = %v, want ErrInvalidFilterType", err)
+		}
+		if _, err := datafilter.WithDisabled[int](context.Background()); !errors.Is(err, datafilter.ErrInvalidFilterType) {
+			t.Fatalf("WithDisabled[int] err = %v, want ErrInvalidFilterType", err)
+		}
+		if datafilter.IsProtected[**validFilter]() {
+			t.Fatal("IsProtected[**validFilter] should be false")
+		}
+	})
+}

@@ -235,3 +235,34 @@ func TestUC_SCP_05_ProviderCrossTenantBindingRejected(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_SCP_06_MatchOwnerMismatchReturnsErrDenied(t *testing.T) {
+	actors := ucharness.NewActors(t, nil)
+	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("happy-matching-owner-passes", func(t *testing.T) {
+		if err := scope.MatchOwner(alphaCtx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}); err != nil {
+			t.Fatalf("MatchOwner(matching): %v", err)
+		}
+	})
+
+	t.Run("negative-tenant-kind-or-id-mismatch-returns-ErrDenied", func(t *testing.T) {
+		mismatches := []scope.ScopeRef{
+			{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"},
+			{TenantID: "T-ALPHA", Kind: "tenant", ID: "T-ALPHA"},
+			{TenantID: "t-alpha", Kind: "org.organization", ID: "org-1"},
+			{TenantID: "t-alpha", Kind: "tenant", ID: "other"},
+		}
+		for _, ref := range mismatches {
+			if err := scope.MatchOwner(alphaCtx, ref); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("MatchOwner(%+v) err = %v, want ErrDenied", ref, err)
+			}
+		}
+	})
+
+	t.Run("boundary-unbound-context-returns-ErrDenied", func(t *testing.T) {
+		if err := scope.MatchOwner(context.Background(), scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("MatchOwner(unbound) err = %v, want ErrDenied", err)
+		}
+	})
+}

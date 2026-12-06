@@ -215,3 +215,61 @@ func TestUC_AMB_04_ScopeResultPropagatesErrorAndZeroValue(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_AMB_05_Deep1000NestedBindingsReadAccurately(t *testing.T) {
+	v := ambient.New[int]()
+	chain := make([]context.Context, 1001)
+	chain[0] = context.Background()
+	for i := 1; i <= 1000; i++ {
+		chain[i] = v.With(chain[i-1], i)
+	}
+
+	t.Run("happy-1000-layers-preserve-every-frame-value-and-depth", func(t *testing.T) {
+		if got, ok := v.Current(chain[1000]); !ok || got != 1000 {
+			t.Fatalf("layer 1000 = (%d, %v), want (1000, true)", got, ok)
+		}
+		if d := v.Depth(chain[1000]); d != 1000 {
+			t.Fatalf("layer 1000 Depth = %d, want 1000", d)
+		}
+		// Spot-check parent frames across the entire 1000-frame chain.
+		for _, idx := range []int{1, 250, 500, 750, 999} {
+			if got, ok := v.Current(chain[idx]); !ok || got != idx {
+				t.Fatalf("layer %d = (%d, %v), want (%d, true)", idx, got, ok, idx)
+			}
+			if d := v.Depth(chain[idx]); d != idx {
+				t.Fatalf("layer %d Depth = %d, want %d", idx, d, idx)
+			}
+		}
+	})
+
+	t.Run("negative-clearing-layer-1000-leaves-layer-999-intact", func(t *testing.T) {
+		cleared := v.Clear(chain[1000])
+		if _, ok := v.Current(cleared); ok {
+			t.Fatal("expected cleared leaf context to have no active value")
+		}
+		if got, ok := v.Current(chain[999]); !ok || got != 999 {
+			t.Fatalf("layer 999 mutated = (%d, %v)", got, ok)
+		}
+	})
+
+	t.Run("boundary-concurrent-goroutines-fork-from-depth-1000-independently", func(t *testing.T) {
+		errs := ucharness.RunBarrier(8, func(idx int) error {
+			branch := chain[1000]
+			for step := 1; step <= 10; step++ {
+				branch = v.With(branch, 1000+idx*100+step)
+			}
+			got, ok := v.Current(branch)
+			want := 1000 + idx*100 + 10
+			if !ok || got != want {
+				return fmt.Errorf("branch %d got (%d,%v), want %d", idx, got, ok, want)
+			}
+			if rootVal, ok := v.Current(chain[1000]); !ok || rootVal != 1000 {
+				return fmt.Errorf("shared 1000-layer base mutated: (%d,%v)", rootVal, ok)
+			}
+			return nil
+		})
+		if len(errs) > 0 {
+			t.Fatalf("concurrent 1000-depth fork errs: %v", errs)
+		}
+	})
+}

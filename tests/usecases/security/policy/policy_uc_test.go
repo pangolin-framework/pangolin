@@ -426,3 +426,127 @@ func TestUC_POL_07_HostCrossTenantPathAndAudit(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_POL_04_UnregisteredPermissionRejectedAndHierarchyInferred(t *testing.T) {
+	b := policy.NewDefinitionBuilder()
+	_ = policy.RegisterManagementPermissions(b)
+	b.AddGroup(policy.PermissionGroup{Name: "billing"})
+	b.Add(policy.PermissionDefinition{Code: "billing.read", Group: "billing"})
+	b.Add(policy.PermissionDefinition{Code: "billing.invoices.write", Group: "billing", Parent: "billing.read"})
+	b.Add(policy.PermissionDefinition{Code: "billing.invoices.refund", Group: "billing", Parent: "billing.invoices.write"})
+	reg, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	t.Run("happy-parent-child-hierarchy-and-ancestor-deny-propagation", func(t *testing.T) {
+		anc := reg.Ancestors("billing.invoices.refund")
+		if len(anc) != 2 || anc[0] != "billing.invoices.write" || anc[1] != "billing.read" {
+			t.Fatalf("Ancestors(billing.invoices.refund) = %v, want [billing.invoices.write billing.read]", anc)
+		}
+		children := reg.Children("billing.read")
+		if len(children) != 1 || children[0].Code != "billing.invoices.write" {
+			t.Fatalf("Children(billing.read) = %+v", children)
+		}
+
+		// Explicitly allowing child while explicitly denying ancestor -> ancestor Deny wins in GrantAuthorizer!
+		mem := policy.NewMemoryGrantStore()
+		env := ucharness.OpenSQLiteMemory(t, "pol_04")
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		actors := ucharness.NewActors(t, env)
+		aliceCtx := actors.AsUser(t, "t-alpha", "alice")
+		ref := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
+		pKey := policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"})
+		_ = mem.SetGrant(aliceCtx, policy.Grant{Scope: ref, Provider: policy.ProviderUser, ProviderKey: pKey, Permission: "billing.invoices.refund", Decision: policy.Allow})
+		_ = mem.SetGrant(aliceCtx, policy.Grant{Scope: ref, Provider: policy.ProviderUser, ProviderKey: pKey, Permission: "billing.read", Decision: policy.Deny})
+
+		auth := &policy.GrantAuthorizer{Store: mem, Registry: reg}
+		if err := auth.Authorize(aliceCtx, "billing.invoices.refund"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("child permission with denied ancestor err = %v, want ErrDenied", err)
+		}
+	})
+
+	t.Run("negative-unregistered-permission-in-ValidateCode-and-ValidateGrant-rejected", func(t *testing.T) {
+		if err := reg.ValidateCode("billing.unknown"); !errors.Is(err, policy.ErrUndefinedPermission) {
+			t.Fatalf("ValidateCode err = %v, want ErrUndefinedPermission", err)
+		}
+		mem := policy.NewMemoryGrantStore()
+		mgr, _ := policy.NewManager(mem, reg, nil)
+		env := ucharness.OpenSQLiteMemory(t, "pol_04_mgr")
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+		actors := ucharness.NewActors(t, env)
+		adminCtx := actors.AsUser(t, "t-alpha", "admin")
+		_ = mem.SetGrant(adminCtx, policy.Grant{
+			Scope: scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}, Provider: policy.ProviderUser,
+			ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "admin", Kind: "user"}), Permission: policy.PermissionPermissionsManage, Decision: policy.Allow,
+		})
+		if err := mgr.SetGrant(adminCtx, policy.ProviderUser, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "billing.nonexistent", policy.Allow); !errors.Is(err, policy.ErrUndefinedPermission) {
+			t.Fatalf("SetGrant unregistered code err = %v, want ErrUndefinedPermission", err)
+		}
+		if err := policy.ValidateGrant(policy.Grant{}); !errors.Is(err, policy.ErrInvalid) {
+			t.Fatalf("ValidateGrant(empty) err = %v, want ErrInvalid", err)
+		}
+	})
+
+	t.Run("boundary-cyclic-parent-hierarchy-rejected-at-Build", func(t *testing.T) {
+		cb := policy.NewDefinitionBuilder()
+		cb.Add(policy.PermissionDefinition{Code: "a.one", Group: "g", Parent: "a.two"})
+		cb.Add(policy.PermissionDefinition{Code: "a.two", Group: "g", Parent: "a.one"})
+		if _, err := cb.Build(); !errors.Is(err, policy.ErrInvalid) {
+			t.Fatalf("cyclic hierarchy Build err = %v, want ErrInvalid", err)
+		}
+	})
+}
+
+func TestUC_POL_08_RequireRejectsWhenPermissionAllowsButResourcePolicyDenies(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "pol_08")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+	actors := ucharness.NewActors(t, env)
+	aliceCtx := actors.AsUser(t, "t-alpha", "alice")
+
+	mem := policy.NewMemoryGrantStore()
+	b := policy.NewDefinitionBuilder()
+	b.Add(policy.PermissionDefinition{Code: "orders.approve", Group: "orders"})
+	reg, _ := b.Build()
+	_ = mem.SetGrant(aliceCtx, policy.Grant{
+		Scope:       scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"},
+		Provider:    policy.ProviderUser,
+		ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}),
+		Permission:  "orders.approve",
+		Decision:    policy.Allow,
+	})
+	auth := &policy.GrantAuthorizer{Store: mem, Registry: reg}
+	errOwnerMismatch := errors.New("not resource owner")
+
+	t.Run("negative-permission-allows-but-resource-policy-denies", func(t *testing.T) {
+		err := policy.Require(aliceCtx, auth, "orders.approve", func(context.Context) error {
+			return errOwnerMismatch
+		})
+		if !errors.Is(err, errOwnerMismatch) {
+			t.Fatalf("Require err = %v, want errOwnerMismatch", err)
+		}
+	})
+
+	t.Run("happy-permission-and-resource-policy-both-allow", func(t *testing.T) {
+		var resourceChecked atomic.Bool
+		err := policy.Require(aliceCtx, auth, "orders.approve", func(context.Context) error {
+			resourceChecked.Store(true)
+			return nil
+		})
+		if err != nil || !resourceChecked.Load() {
+			t.Fatalf("Require = (err=%v checked=%v)", err, resourceChecked.Load())
+		}
+	})
+
+	t.Run("boundary-permission-denied-short-circuits-before-resource-policy", func(t *testing.T) {
+		var resourceCalled atomic.Bool
+		bobCtx := actors.AsUser(t, "t-alpha", "bob")
+		err := policy.Require(bobCtx, auth, "orders.approve", func(context.Context) error {
+			resourceCalled.Store(true)
+			return nil
+		})
+		if !errors.Is(err, scope.ErrDenied) || resourceCalled.Load() {
+			t.Fatalf("denied permission still ran ResourcePolicy? err=%v called=%v", err, resourceCalled.Load())
+		}
+	})
+}

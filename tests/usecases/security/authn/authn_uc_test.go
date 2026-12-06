@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/security/authn"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
+	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 	phttp "github.com/pangolin-framework/pangolin/transport/http"
 )
@@ -322,6 +324,64 @@ func TestUC_AUTHN_03_KeyRingJWTSignVerifyRotateRevoke(t *testing.T) {
 		clk.Advance(10 * time.Minute)
 		if _, err := jwtSvc.ParseAndVerify(ctx, tok3); !errors.Is(err, authn.ErrUnauthenticated) {
 			t.Fatalf("expired token err = %v, want ErrUnauthenticated", err)
+		}
+	})
+}
+
+type stubServiceVerifier struct{}
+
+func (stubServiceVerifier) Verify(_ context.Context, raw string) (scope.PrincipalRef, string, error) {
+	switch raw {
+	case "svc-worker-secret":
+		return scope.PrincipalRef{ID: "worker-1", Kind: identity.PrincipalService}, "t-alpha", nil
+	case "forged-user-kind":
+		// Malicious/buggy adapter returns a user kind instead of service.
+		return scope.PrincipalRef{ID: "alice", Kind: identity.PrincipalUser}, "t-alpha", nil
+	default:
+		return scope.PrincipalRef{}, "", authn.ErrUnauthenticated
+	}
+}
+
+func TestUC_AUTHN_04_ServiceAuthenticatorAcceptsOnlyServicePrincipal(t *testing.T) {
+	svcAuth, err := authn.NewServiceAuthenticator(stubServiceVerifier{})
+	if err != nil {
+		t.Fatalf("NewServiceAuthenticator: %v", err)
+	}
+	pipeline, err := identity.NewPipeline(svcAuth)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+
+	t.Run("happy-valid-service-credential-installs-service-principal", func(t *testing.T) {
+		ctx, err := pipeline.AuthenticateCredential(context.Background(), identity.Credential{
+			Kind:  svcAuth.Kind(),
+			Value: "svc-worker-secret",
+		})
+		if err != nil {
+			t.Fatalf("AuthenticateCredential: %v", err)
+		}
+		prin, ten, ok := authn.Identity(ctx)
+		if !ok || prin.Kind != identity.PrincipalService || prin.ID != "worker-1" || ten != "t-alpha" {
+			t.Fatalf("Identity = (%+v, %q, %v)", prin, ten, ok)
+		}
+	})
+
+	t.Run("negative-user-principal-kind-rejected-fail-closed", func(t *testing.T) {
+		ctx, err := svcAuth.Authenticate(context.Background(), "forged-user-kind")
+		if !errors.Is(err, authn.ErrUnauthenticated) {
+			t.Fatalf("user kind via ServiceAuthenticator err = %v, want ErrUnauthenticated", err)
+		}
+		if _, _, ok := authn.Identity(ctx); ok {
+			t.Fatal("rejected credential must not install identity")
+		}
+	})
+
+	t.Run("boundary-nil-verifier-and-unknown-credential-rejected", func(t *testing.T) {
+		if _, err := authn.NewServiceAuthenticator(nil); err == nil {
+			t.Fatal("expected NewServiceAuthenticator(nil) to fail")
+		}
+		if _, err := svcAuth.Authenticate(context.Background(), "unknown"); !errors.Is(err, authn.ErrUnauthenticated) {
+			t.Fatalf("unknown credential err = %v, want ErrUnauthenticated", err)
 		}
 	})
 }

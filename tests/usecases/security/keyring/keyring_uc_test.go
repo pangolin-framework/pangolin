@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
@@ -273,5 +277,136 @@ func TestUC_KR_04_SecretBytesAndKeyRedactedEverywhere(t *testing.T) {
 				t.Fatalf("Zero() did not zero all bytes: %v", sbCopy.Bytes())
 			}
 		}
+	})
+}
+
+func TestUC_KR_05_StaticStoreFromConfigAndKeyLengthValidation(t *testing.T) {
+	raw32 := make([]byte, 32)
+	for i := range raw32 {
+		raw32[i] = byte(i + 1)
+	}
+	b64Val := "base64:" + base64.StdEncoding.EncodeToString(raw32)
+	hexVal := "hex:" + hex.EncodeToString(raw32)
+
+	t.Run("happy-loads-base64-and-hex-keys-from-config-reader", func(t *testing.T) {
+		r, err := config.NewLoader(nil).Load([]config.Source{{
+			Name: "environment",
+			Values: map[string]string{
+				"keys.settings": b64Val,
+				"keys.signing":  hexVal,
+			},
+		}})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		st, err := keyring.LoadStaticStoreFromConfig(r,
+			keyring.ConfigKeySpec{ConfigKey: "keys.settings", KeyID: "k-set", Purpose: keyring.PurposeSettingsEncryption, Algorithm: keyring.AlgAES256GCM},
+			keyring.ConfigKeySpec{ConfigKey: "keys.signing", KeyID: "k-sig", Purpose: keyring.PurposeRequestSigning, Algorithm: keyring.AlgHS256},
+		)
+		if err != nil {
+			t.Fatalf("LoadStaticStoreFromConfig: %v", err)
+		}
+		k, err := st.Active(context.Background(), keyring.PurposeSettingsEncryption)
+		if err != nil || k.ID != "k-set" || !bytes.Equal(k.Material.Bytes(), raw32) {
+			t.Fatalf("Active = (%+v, %v)", k, err)
+		}
+	})
+
+	t.Run("negative-invalid-aes256-key-length-and-missing-key-rejected", func(t *testing.T) {
+		short16 := "base64:" + base64.StdEncoding.EncodeToString(make([]byte, 16))
+		r, _ := config.NewLoader(nil).Load([]config.Source{{
+			Name:   "environment",
+			Values: map[string]string{"keys.bad": short16},
+		}})
+		if _, err := keyring.LoadStaticStoreFromConfig(r, keyring.ConfigKeySpec{
+			ConfigKey: "keys.bad", KeyID: "k-bad", Purpose: keyring.PurposeSettingsEncryption, Algorithm: keyring.AlgAES256GCM,
+		}); !errors.Is(err, keyring.ErrInvalid) {
+			t.Fatalf("16-byte AES-256-GCM key err = %v, want ErrInvalid", err)
+		}
+
+		// Missing required config key fails closed with ErrKeyNotFound.
+		if _, err := keyring.LoadStaticStoreFromConfig(r, keyring.ConfigKeySpec{
+			ConfigKey: "keys.absent", KeyID: "k-miss", Purpose: keyring.PurposeSettingsEncryption, Algorithm: keyring.AlgAES256GCM,
+		}); !errors.Is(err, keyring.ErrKeyNotFound) {
+			t.Fatalf("missing key err = %v, want ErrKeyNotFound", err)
+		}
+	})
+
+	t.Run("boundary-direct-NewStaticStore-rejects-wrong-length-material", func(t *testing.T) {
+		if _, err := keyring.NewStaticStore(keyring.Key{
+			ID: "k1", Purpose: keyring.PurposeSettingsEncryption, Algorithm: keyring.AlgAES256GCM, State: keyring.StateActive, Material: keyring.NewSecretBytes([]byte("short")),
+		}); !errors.Is(err, keyring.ErrInvalid) {
+			t.Fatalf("NewStaticStore short key err = %v, want ErrInvalid", err)
+		}
+	})
+}
+
+func TestUC_KR_06_AutoInitConcurrentCreatesExactlyOneKey(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.KeyringMigration(env.Engine),
+		)
+		store, err := keyringdb.NewStore(env.DB, env.Dialect, nil)
+		if err != nil {
+			t.Fatalf("keyringdb.NewStore: %v", err)
+		}
+		kr, err := keyring.NewManager(store, keyring.WithAutoInit(map[string]keyring.Algorithm{
+			keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		}))
+		if err != nil {
+			t.Fatalf("keyring.NewManager: %v", err)
+		}
+		enc, err := keyring.NewAESGCMEncryptor(kr, true)
+		if err != nil {
+			t.Fatalf("NewAESGCMEncryptor: %v", err)
+		}
+
+		t.Run("happy-16-concurrent-encrypts-autoinit-single-key-in-db", func(t *testing.T) {
+			ciphertexts := make([][]byte, 16)
+			errs := ucharness.RunBarrier(16, func(idx int) error {
+				ct, err := enc.Encrypt(context.Background(), keyring.PurposeSettingsEncryption, []byte(fmt.Sprintf("val-%d", idx)), []byte("t-alpha"))
+				if err != nil {
+					return err
+				}
+				ciphertexts[idx] = ct
+				return nil
+			})
+			if len(errs) > 0 {
+				t.Fatalf("concurrent AutoInit Encrypt errs: %v", errs)
+			}
+			list, err := kr.List(context.Background(), keyring.PurposeSettingsEncryption)
+			if err != nil || len(list) != 1 {
+				t.Fatalf("List = (len=%d, %v), want 1 key", len(list), err)
+			}
+			tbl := env.Observer.Table("pangolin_security", "keyring_keys")
+			if cnt := env.Observer.Count(t, tbl, "purpose='settings.encryption'"); cnt != 1 {
+				t.Fatalf("Observer keyring_keys count = %d, want 1", cnt)
+			}
+			for i, ct := range ciphertexts {
+				pt, err := enc.Decrypt(context.Background(), keyring.PurposeSettingsEncryption, ct, []byte("t-alpha"))
+				if err != nil || string(pt) != fmt.Sprintf("val-%d", i) {
+					t.Fatalf("Decrypt[%d] = (%q, %v)", i, string(pt), err)
+				}
+			}
+		})
+
+		t.Run("negative-unconfigured-purpose-with-autoinit-false-fails", func(t *testing.T) {
+			noAuto, _ := keyring.NewAESGCMEncryptor(kr, false)
+			if _, err := noAuto.Encrypt(context.Background(), "uninitialized.purpose", []byte("x"), nil); err == nil {
+				t.Fatal("expected uninitialized purpose without autoInit to fail")
+			}
+		})
+
+		t.Run("boundary-subsequent-EnsureActive-returns-same-key-id", func(t *testing.T) {
+			k1, err := kr.EnsureActive(context.Background(), keyring.PurposeSettingsEncryption, keyring.AlgAES256GCM)
+			if err != nil {
+				t.Fatalf("EnsureActive: %v", err)
+			}
+			k2, err := kr.Active(context.Background(), keyring.PurposeSettingsEncryption)
+			if err != nil || k1.ID != k2.ID {
+				t.Fatalf("EnsureActive key mismatch: %s vs %s (%v)", k1.ID, k2.ID, err)
+			}
+		})
 	})
 }

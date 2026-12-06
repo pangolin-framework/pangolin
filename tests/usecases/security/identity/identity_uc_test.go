@@ -297,3 +297,92 @@ func TestUC_IDN_04_ImpersonationAuditAndDetachesUOW(t *testing.T) {
 		_ = sequence.NewStore(env.Dialect)
 	})
 }
+
+func TestUC_IDN_03_MFAChallengeAndPendingStatusPropagatedWithoutIdentity(t *testing.T) {
+	v := stubVerifier{
+		kind: "bearer",
+		fn: func(_ context.Context, c identity.Credential) (identity.Result, error) {
+			switch c.Value {
+			case "needs-mfa":
+				return identity.Result{
+					Status:    identity.StatusChallenge,
+					Principal: scope.PrincipalRef{ID: "alice", Kind: identity.PrincipalUser},
+					Tenant:    "t-alpha",
+					Challenge: &identity.Challenge{
+						ID:      "chal-1",
+						Reason:  "totp-required",
+						Methods: []string{"totp", "webauthn"},
+					},
+				}, nil
+			case "push-pending":
+				return identity.Result{
+					Status:    identity.StatusPending,
+					Principal: scope.PrincipalRef{ID: "alice", Kind: identity.PrincipalUser},
+					Tenant:    "t-alpha",
+					Challenge: &identity.Challenge{
+						ID:      "pend-1",
+						Reason:  "approve-on-device",
+						Methods: []string{"push"},
+					},
+				}, nil
+			case "mfa-ok":
+				return identity.Result{
+					Status:     identity.StatusAuthenticated,
+					Principal:  scope.PrincipalRef{ID: "alice", Kind: identity.PrincipalUser},
+					Tenant:     "t-alpha",
+					Method:     "password+totp",
+					Assurances: []string{"mfa", "phishing-resistant"},
+				}, nil
+			default:
+				return identity.Result{}, identity.ErrUnauthenticated
+			}
+		},
+	}
+	p, err := identity.NewPipeline(v)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+
+	t.Run("negative-challenge-propagates-ChallengeError-and-installs-no-identity", func(t *testing.T) {
+		outCtx, err := p.Authenticate(context.Background(), "needs-mfa")
+		var ce *identity.ChallengeError
+		if !errors.As(err, &ce) {
+			t.Fatalf("err = %v, want *identity.ChallengeError", err)
+		}
+		if ce.Challenge.ID != "chal-1" || ce.Challenge.Reason != "totp-required" || len(ce.Challenge.Methods) != 2 {
+			t.Fatalf("Challenge = %+v", ce.Challenge)
+		}
+		if _, _, ok := identity.Identity(outCtx); ok {
+			t.Fatal("Challenge status must not install usable identity")
+		}
+	})
+
+	t.Run("negative-pending-propagates-PendingError-and-installs-no-identity", func(t *testing.T) {
+		outCtx, err := p.Authenticate(context.Background(), "push-pending")
+		var pe *identity.PendingError
+		if !errors.As(err, &pe) {
+			t.Fatalf("err = %v, want *identity.PendingError", err)
+		}
+		if pe.Challenge.ID != "pend-1" || pe.Challenge.Reason != "approve-on-device" {
+			t.Fatalf("Pending Challenge = %+v", pe.Challenge)
+		}
+		if _, _, ok := identity.Identity(outCtx); ok {
+			t.Fatal("Pending status must not install usable identity")
+		}
+	})
+
+	t.Run("happy-completed-stepup-installs-identity-with-mfa-assurances", func(t *testing.T) {
+		outCtx, err := p.Authenticate(context.Background(), "mfa-ok")
+		if err != nil {
+			t.Fatalf("mfa-ok err = %v", err)
+		}
+		prin, ten, ok := identity.Identity(outCtx)
+		if !ok || prin.ID != "alice" || ten != "t-alpha" {
+			t.Fatalf("Identity = (%+v, %q, %v)", prin, ten, ok)
+		}
+		method, assurances, mOK := identity.Method(outCtx)
+		if !mOK || method != "password+totp" || len(assurances) != 2 {
+			t.Fatalf("Method = (%q, %v, %v)", method, assurances, mOK)
+		}
+	})
+}

@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/sequence"
 	"github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
@@ -261,6 +264,153 @@ func TestUC_TEN_04_SingleTenantModeRejectsForeignHintsAndDefaultsToHost(t *testi
 		if rec.Code != http.StatusOK || resolvedTenant != "host" {
 			t.Fatalf("explicit host hint status=%d tenant=%q", rec.Code, resolvedTenant)
 		}
+	})
+}
+
+func TestUC_TEN_05_HostTenantOperationsOnlyAllowHostPrincipal(t *testing.T) {
+	t.Run("happy-host-principal-resolves-host-tenant-and-runs-host-op", func(t *testing.T) {
+		st, err := tenancy.NewSingleTenant(tenancy.SingleTenantOptions{
+			Identity: identity.Identity,
+			Permission: func(context.Context, scope.ScopeBinding, string) error {
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewSingleTenant: %v", err)
+		}
+		pipe, _ := identity.NewPipeline(singleTenantVerifier{})
+		authCtx, err := pipe.Authenticate(context.Background(), "host-alice")
+		if err != nil {
+			t.Fatalf("Authenticate: %v", err)
+		}
+		resCtx, err := st.ResolveTenant(authCtx)
+		if err != nil {
+			t.Fatalf("ResolveTenant: %v", err)
+		}
+		boundCtx, err := st.Registry().Bind(resCtx, st.ScopeRef())
+		if err != nil {
+			t.Fatalf("Registry.Bind: %v", err)
+		}
+		b, ok := scope.Current(boundCtx)
+		if !ok || b.Ref != (scope.ScopeRef{TenantID: tenancy.DefaultHostTenantID, Kind: "tenant", ID: tenancy.DefaultHostTenantID}) {
+			t.Fatalf("unexpected host binding: (%+v, %v)", b, ok)
+		}
+
+		var ran atomic.Bool
+		hostOp := policy.Host{
+			Identity: tenancy.Identity,
+			Check: func(_ context.Context, p scope.PrincipalRef, _, _ string) error {
+				if p.ID == "alice" {
+					return nil
+				}
+				return scope.ErrDenied
+			},
+			Audit: func(context.Context, scope.PrincipalRef, string, string) error { return nil },
+		}
+		if err := hostOp.Run(boundCtx, "t-alpha", "host.inspect", func(_ context.Context, tid string) error {
+			ran.Store(tid == "t-alpha")
+			return nil
+		}); err != nil || !ran.Load() {
+			t.Fatalf("hostOp.Run = (%v, ran=%v)", err, ran.Load())
+		}
+	})
+
+	t.Run("negative-non-host-tenant-principal-rejected-by-host-authority-and-single-tenant", func(t *testing.T) {
+		hostAuth, err := tenancy.NewStaticHostAuthority(tenancy.DefaultHostTenantID, "rev-1")
+		if err != nil {
+			t.Fatalf("NewStaticHostAuthority: %v", err)
+		}
+		if _, err := hostAuth.Check(context.Background(), scope.PrincipalRef{ID: "eve", Kind: "user"}, "t-alpha"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("StaticHostAuthority(t-alpha) err = %v, want ErrDenied", err)
+		}
+
+		st, _ := tenancy.NewSingleTenant(tenancy.SingleTenantOptions{Identity: identity.Identity})
+		nonHostPipe, _ := identity.NewPipeline(actorVerifierFunc(func() (scope.PrincipalRef, string) {
+			return scope.PrincipalRef{ID: "eve", Kind: "user"}, "t-alpha"
+		}))
+		eveCtx, _ := nonHostPipe.Authenticate(context.Background(), "tok")
+		if _, err := st.ResolveTenant(eveCtx); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("SingleTenant ResolveTenant for foreign-tenant principal err = %v, want ErrDenied", err)
+		}
+	})
+
+	t.Run("boundary-invalid-principal-kind-rejected-by-host-authority", func(t *testing.T) {
+		hostAuth, _ := tenancy.NewStaticHostAuthority("", "")
+		if _, err := hostAuth.Check(context.Background(), scope.PrincipalRef{ID: "anon", Kind: "anonymous"}, tenancy.DefaultHostTenantID); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("StaticHostAuthority(anonymous) err = %v, want ErrDenied", err)
+		}
+	})
+}
+
+type actorVerifierFunc func() (scope.PrincipalRef, string)
+
+func (actorVerifierFunc) Kind() string { return "bearer" }
+func (f actorVerifierFunc) Verify(context.Context, identity.Credential) (identity.Result, error) {
+	p, ten := f()
+	return identity.Result{Status: identity.StatusAuthenticated, Principal: p, Tenant: ten, Method: identity.MethodJWT}, nil
+}
+
+func TestUC_TEN_06_CaseSensitiveTenantIDsStayDistinct(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.SequenceMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+
+		lowerCtx := actors.AsUser(t, "t-alpha", "alice")
+		upperCtx := actors.AsUser(t, "T-ALPHA", "alice")
+
+		t.Run("happy-lower-and-upper-case-tenants-resolve-and-isolate-independently", func(t *testing.T) {
+			_, tLower, ok1 := tenancy.Identity(lowerCtx)
+			_, tUpper, ok2 := tenancy.Identity(upperCtx)
+			if !ok1 || !ok2 || tLower != "t-alpha" || tUpper != "T-ALPHA" || tLower == tUpper {
+				t.Fatalf("tenancy.Identity = (%q/%v, %q/%v)", tLower, ok1, tUpper, ok2)
+			}
+
+			seq := sequence.NewStore(env.Dialect)
+			var nLower, nUpper int64
+			if err := mgr.Within(lowerCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var err error
+				nLower, err = seq.Next(work, "order", "default")
+				return err
+			}); err != nil {
+				t.Fatalf("seq lower: %v", err)
+			}
+			if err := mgr.Within(upperCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				var err error
+				nUpper, err = seq.Next(work, "order", "default")
+				return err
+			}); err != nil {
+				t.Fatalf("seq upper: %v", err)
+			}
+			// Independent sequences mean both start at 1 (never merged into one row!).
+			if nLower != 1 || nUpper != 1 {
+				t.Fatalf("sequences collided across case-different tenants: lower=%d upper=%d", nLower, nUpper)
+			}
+		})
+
+		t.Run("negative-case-different-hint-rejected-with-ErrDenied", func(t *testing.T) {
+			pipeCtx, err := actors.Pipeline.AuthenticateCredential(context.Background(), identity.Credential{
+				Kind:  "uc-test-actor",
+				Value: `{"principal_id":"alice","principal_kind":"user","tenant":"t-alpha"}`,
+			})
+			if err != nil {
+				t.Fatalf("AuthenticateCredential: %v", err)
+			}
+			if _, err := actors.Resolver.Resolve(pipeCtx, "", "T-ALPHA"); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("Resolve(t-alpha with T-ALPHA hint) err = %v, want ErrDenied", err)
+			}
+		})
+
+		t.Run("boundary-ScopeRef-and-Observer-preserve-exact-case-distinctly", func(t *testing.T) {
+			tbl := env.Observer.Table("pangolin_security", "tenant_memberships")
+			if env.Observer.Count(t, tbl, "tenant_id='t-alpha'") != 1 || env.Observer.Count(t, tbl, "tenant_id='T-ALPHA'") != 1 {
+				t.Fatalf("expected 1 membership each for t-alpha and T-ALPHA")
+			}
+		})
 	})
 }
 

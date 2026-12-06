@@ -337,3 +337,72 @@ func TestUC_CFG_06_ValidationFailureNeverExposesSecretValue(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_CFG_07_SealedReaderImmutableAgainstExternalMutation(t *testing.T) {
+	t.Run("happy-mutating-source-map-and-slice-after-load-does-not-affect-reader", func(t *testing.T) {
+		values := map[string]string{"app.name": "pangolin", "app.env": "prod"}
+		rules := []config.Rule{
+			{Key: "app.name", Required: true},
+			{Key: "app.env", Required: true},
+		}
+		sources := []config.Source{{Name: "defaults", Values: values}}
+		loader := config.NewLoader(rules)
+
+		r, err := loader.Load(sources)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+
+		// Mutate the original map, slice, and rules slice after sealing.
+		values["app.name"] = "tampered"
+		delete(values, "app.env")
+		sources[0] = config.Source{Name: "defaults", Values: map[string]string{"app.name": "replaced"}}
+		rules[0].Key = "corrupted.key"
+
+		if got, ok := r.Lookup("app.name"); !ok || got != "pangolin" {
+			t.Fatalf("Lookup(app.name) = (%q, %v), want pangolin", got, ok)
+		}
+		if got, ok := r.Lookup("app.env"); !ok || got != "prod" {
+			t.Fatalf("Lookup(app.env) = (%q, %v), want prod", got, ok)
+		}
+	})
+
+	t.Run("negative-mutating-known-keys-and-env-slice-leaves-reader-intact", func(t *testing.T) {
+		rules := []config.Rule{{Key: "http.addr", Required: true}}
+		keys1 := config.KnownKeysFromRules(rules)
+		keys1[0] = "evil.key"
+		keys2 := config.KnownKeysFromRules(rules)
+		if len(keys2) != 1 || keys2[0] != "http.addr" {
+			t.Fatalf("KnownKeysFromRules mutated: %v", keys2)
+		}
+
+		environ := []string{"APP__HTTP__ADDR=:9090"}
+		src, err := config.EnvSource(environ, config.EnvOptions{Prefix: "APP__", Style: config.EnvStyleDotNet})
+		if err != nil {
+			t.Fatalf("EnvSource: %v", err)
+		}
+		environ[0] = "APP__HTTP__ADDR=:6666"
+		r, err := config.NewLoader(nil).Load([]config.Source{src})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		src.Values["HTTP:ADDR"] = ":7777"
+		if got, ok := r.Lookup("HTTP:ADDR"); !ok || got != ":9090" {
+			t.Fatalf("Lookup(HTTP:ADDR) = (%q, %v), want :9090", got, ok)
+		}
+	})
+
+	t.Run("boundary-parsejson-buffer-mutation-after-parse-does-not-affect-reader", func(t *testing.T) {
+		raw := []byte(`{"app":{"name":"immutable"}}`)
+		r, err := config.ParseJSON(raw)
+		if err != nil {
+			t.Fatalf("ParseJSON: %v", err)
+		}
+		for i := range raw {
+			raw[i] = 'X'
+		}
+		if got, ok := r.Lookup("app:name"); !ok || got != "immutable" {
+			t.Fatalf("Lookup(app:name) after raw mutation = (%q, %v)", got, ok)
+		}
+	})
+}

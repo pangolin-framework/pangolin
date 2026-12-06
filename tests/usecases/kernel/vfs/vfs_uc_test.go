@@ -105,3 +105,89 @@ func TestUC_VFS_01_LaterModuleOverridesSamePathEarlierInherited(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_VFS_03_NotExistAndStableWalkDirOrder(t *testing.T) {
+	baseFS := fstest.MapFS{
+		"z.txt":     {Data: []byte("base-z")},
+		"sub/b.txt": {Data: []byte("base-b")},
+		"a.txt":     {Data: []byte("base-a")},
+	}
+	overrideFS := fstest.MapFS{
+		"sub/a.txt": {Data: []byte("over-sub-a")},
+		"m.txt":     {Data: []byte("over-m")},
+		"a.txt":     {Data: []byte("over-a")},
+	}
+
+	b := vfs.NewBuilder()
+	if err := b.Mount("assets", baseFS); err != nil {
+		t.Fatalf("Mount base: %v", err)
+	}
+	if err := b.Mount("assets", overrideFS); err != nil {
+		t.Fatalf("Mount override: %v", err)
+	}
+	ov := b.Build()
+
+	collect := func(t *testing.T) []string {
+		t.Helper()
+		var paths []string
+		err := fs.WalkDir(ov, ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			paths = append(paths, p)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WalkDir: %v", err)
+		}
+		return paths
+	}
+
+	t.Run("happy-walkdir-merged-view-order-is-stable-and-deterministic", func(t *testing.T) {
+		first := collect(t)
+		for i := 0; i < 5; i++ {
+			next := collect(t)
+			if len(next) != len(first) {
+				t.Fatalf("WalkDir len changed: %v vs %v", next, first)
+			}
+			for j := range first {
+				if next[j] != first[j] {
+					t.Fatalf("WalkDir order drifted at %d: %v vs %v", j, next, first)
+				}
+			}
+		}
+		// Must be strictly sorted lexicographically and deduplicate overridden a.txt.
+		want := []string{".", "assets", "assets/a.txt", "assets/m.txt", "assets/sub", "assets/sub/a.txt", "assets/sub/b.txt", "assets/z.txt"}
+		if len(first) != len(want) {
+			t.Fatalf("WalkDir entries = %v, want %v", first, want)
+		}
+		for i := range want {
+			if first[i] != want[i] {
+				t.Fatalf("WalkDir[%d] = %q, want %q (full=%v)", i, first[i], want[i], first)
+			}
+		}
+	})
+
+	t.Run("negative-missing-open-stat-and-walkdir-return-ErrNotExist", func(t *testing.T) {
+		if _, err := ov.Open("assets/does-not-exist.txt"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Open missing err = %v, want fs.ErrNotExist", err)
+		}
+		if _, err := fs.Stat(ov, "unknown/file.txt"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Stat missing err = %v, want fs.ErrNotExist", err)
+		}
+		err := fs.WalkDir(ov, "missing-root", func(_ string, _ fs.DirEntry, err error) error { return err })
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("WalkDir missing err = %v, want fs.ErrNotExist", err)
+		}
+	})
+
+	t.Run("boundary-readall-preserves-base-to-override-layer-order", func(t *testing.T) {
+		layers, err := ov.ReadAll("assets/a.txt")
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if len(layers) != 2 || string(layers[0].Data) != "base-a" || string(layers[1].Data) != "over-a" {
+			t.Fatalf("ReadAll layers = %+v", layers)
+		}
+	})
+}
