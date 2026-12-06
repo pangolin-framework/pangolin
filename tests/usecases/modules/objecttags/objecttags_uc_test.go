@@ -166,6 +166,12 @@ func TestUC_TAG_02_AssignTagsRespectsVisibleFilter(t *testing.T) {
 			}
 		})
 
+		t.Run("negative-checkvisible-write-rejects-hidden-object-manual-guard", func(t *testing.T) {
+			if err := svc.CheckVisible(alphaCtx, "doc", "secret-1", false); !errors.Is(err, objecttags.ErrNotFound) {
+				t.Fatalf("CheckVisible hidden err = %v, want ErrNotFound", err)
+			}
+		})
+
 		// DEFECT(UC-TAG-02): Service.AssignTags does not invoke TaggableSpec.VisibleFilter (only HTTP CheckVisible and Search enforce visibility), allowing direct Go callers to tag objects rejected by VisibleFilter.
 		t.Run("negative-service-AssignTags-rejects-hidden-object", func(t *testing.T) {
 			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
@@ -176,6 +182,26 @@ func TestUC_TAG_02_AssignTagsRespectsVisibleFilter(t *testing.T) {
 			}
 			if env.Observer.Count(t, linksTbl, "object_id='secret-1'") != 0 {
 				t.Fatal("hidden object left link row")
+			}
+		})
+
+		// DEFECT(UC-TAG-02): Service.ReplaceTags also bypasses VisibleFilter on hidden objects.
+		t.Run("negative-service-ReplaceTags-rejects-hidden-object", func(t *testing.T) {
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				return svc.ReplaceTags(work, "doc", "secret-1", []string{tag.ID})
+			})
+			if err == nil {
+				t.Fatal("expected Service.ReplaceTags on VisibleFilter-rejected object to fail")
+			}
+		})
+
+		// DEFECT(UC-TAG-02): Service.UnassignTags also bypasses VisibleFilter on hidden objects.
+		t.Run("negative-service-UnassignTags-rejects-hidden-object", func(t *testing.T) {
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				return svc.UnassignTags(work, "doc", "secret-1", []string{tag.ID})
+			})
+			if err == nil {
+				t.Fatal("expected Service.UnassignTags on VisibleFilter-rejected object to fail")
 			}
 		})
 
