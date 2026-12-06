@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,15 +21,33 @@ import (
 // HTTPApp wires a real test IdP, authn.Validator, tenancy.Resolver, scope.Registry,
 // and transport/http.Endpoints + Pipeline for end-to-end HTTP tests.
 type HTTPApp struct {
-	IdP       *idp.Server
-	IdPServer *httptest.Server
-	Validator *authn.Validator
-	Resolver  *tenancy.Resolver
-	Registry  *scope.Registry
-	Endpoints *phttp.Endpoints
-	Config    phttp.EndpointConfig
-	Audience  string
-	Actors    *Actors
+	IdP        *idp.Server
+	IdPURL     string
+	IdPClient  *http.Client
+	JWKSFetches atomic.Int64
+	Validator  *authn.Validator
+	Resolver   *tenancy.Resolver
+	Registry   *scope.Registry
+	Endpoints  *phttp.Endpoints
+	Config     phttp.EndpointConfig
+	Audience   string
+	Actors     *Actors
+}
+
+type handlerTransport struct {
+	h          http.Handler
+	onJWKS     func()
+}
+
+func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/jwks.json" && t.onJWKS != nil {
+		t.onJWKS()
+	}
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, r)
+	resp := rec.Result()
+	resp.Request = r
+	return resp, nil
 }
 
 // HTTPAppOptions customizes HTTPApp assembly.
@@ -63,24 +82,32 @@ func NewHTTPApp(t *testing.T, env *Env, manager uow.UnitOfWorkManager, opts ...H
 		opt.TenantHeader = "X-Tenant-ID"
 	}
 
-	var idpSrv *httptest.Server
-	var idpFixture *idp.Server
-	idpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		idpFixture.Handler().ServeHTTP(w, r)
-	}))
-	var err error
-	idpFixture, err = idp.New(idpSrv.URL)
+	idpURL := "http://test-idp.local"
+	idpFixture, err := idp.New(idpURL)
 	if err != nil {
-		idpSrv.Close()
 		t.Fatalf("idp.New: %v", err)
 	}
-	t.Cleanup(idpSrv.Close)
+
+	app := &HTTPApp{
+		IdP:      idpFixture,
+		IdPURL:   idpURL,
+		Audience: opt.Audience,
+	}
+	idpClient := &http.Client{
+		Transport: handlerTransport{
+			h: idpFixture.Handler(),
+			onJWKS: func() {
+				app.JWKSFetches.Add(1)
+			},
+		},
+	}
+	app.IdPClient = idpClient
 
 	policy := authn.DefaultKeyPolicy()
 	if opt.KeyPolicy != nil {
 		policy = *opt.KeyPolicy
 	}
-	validator := authn.NewValidatorWithPolicy(idpSrv.URL, opt.Audience, idpSrv.URL+"/jwks.json", idpSrv.Client(), policy)
+	validator := authn.NewValidatorWithPolicy(idpURL, opt.Audience, idpURL+"/jwks.json", idpClient, policy)
 
 	var actorsOpts []ActorsOption
 	if len(opt.ScopeProviders) > 0 {
@@ -127,17 +154,13 @@ func NewHTTPApp(t *testing.T, env *Env, manager uow.UnitOfWorkManager, opts ...H
 		t.Fatalf("phttp.NewEndpoints: %v", err)
 	}
 
-	return &HTTPApp{
-		IdP:       idpFixture,
-		IdPServer: idpSrv,
-		Validator: validator,
-		Resolver:  actors.Resolver,
-		Registry:  actors.Registry,
-		Endpoints: ep,
-		Config:    epCfg,
-		Audience:  opt.Audience,
-		Actors:    actors,
-	}
+	app.Validator = validator
+	app.Resolver = actors.Resolver
+	app.Registry = actors.Registry
+	app.Endpoints = ep
+	app.Config = epCfg
+	app.Actors = actors
+	return app
 }
 
 // IssueToken mints a real RS256 JWT from the test IdP and ensures tenant membership if active.
@@ -154,7 +177,7 @@ func (a *HTTPApp) IssueRawToken(t *testing.T, subject, tenantID string) string {
 		"subject":   subject,
 		"tenant_id": tenantID,
 	})
-	resp, err := a.IdPServer.Client().Post(a.IdPServer.URL+"/token", "application/json", bytes.NewReader(body))
+	resp, err := a.IdPClient.Post(a.IdPURL+"/token", "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("POST /token: %v", err)
 	}
@@ -174,7 +197,7 @@ func (a *HTTPApp) IssueRawToken(t *testing.T, subject, tenantID string) string {
 // RotateKey triggers key rotation on the test IdP.
 func (a *HTTPApp) RotateKey(t *testing.T) {
 	t.Helper()
-	resp, err := a.IdPServer.Client().Post(a.IdPServer.URL+"/rotate", "application/json", nil)
+	resp, err := a.IdPClient.Post(a.IdPURL+"/rotate", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST /rotate: %v", err)
 	}
