@@ -275,10 +275,10 @@ func TestCursorNextCheckErrorAndCloseErrorPreserved(t *testing.T) {
 	}
 	_ = captured
 
-	// 2. When uow.Check fails inside Next() (canceled ctx), Next() stores the check error AND joins closeErr.
-	cancelCtx, cancel := context.WithCancel(ctx)
+	// 2. When uow.Check fails inside Next() (canceled work ctx), Next() stores the check error AND joins closeErr
+	// without racing database/sql's background awaitDone goroutine on stmtCtx.
 	var rowsAfterCancel Rows
-	err = m.Within(cancelCtx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+	err = m.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
 		ex, err := Current(c)
 		if err != nil {
 			return err
@@ -288,8 +288,14 @@ func TestCursorNextCheckErrorAndCloseErrorPreserved(t *testing.T) {
 			return err
 		}
 		rowsAfterCancel = rows
-		cancel()
-		if rows.Next() {
+		canceledWork, cancelWork := context.WithCancel(c)
+		cancelWork()
+		cur := rows.(*cursor)
+		origWork := cur.binding.work
+		cur.binding.work = canceledWork
+		ok := rows.Next()
+		cur.binding.work = origWork
+		if ok {
 			t.Fatalf("Next() returned true after context canceled")
 		}
 		if !errors.Is(rows.Err(), context.Canceled) {
@@ -300,8 +306,8 @@ func TestCursorNextCheckErrorAndCloseErrorPreserved(t *testing.T) {
 		}
 		return nil
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from Within, got %v", err)
+	if !errors.Is(err, uow.ErrRollbackOnly) {
+		t.Fatalf("expected uow.ErrRollbackOnly from Within after cursor close error, got %v", err)
 	}
 	_ = rowsAfterCancel
 }

@@ -271,7 +271,17 @@ func TestPropagationHS256AndEdDSARoundTripAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tampered := tokValid[:len(tokValid)-2] + "AA"
+	tamperSig := func(tok string) string {
+		parts := strings.Split(tok, ".")
+		sig, decErr := base64.RawURLEncoding.DecodeString(parts[2])
+		if decErr != nil || len(sig) == 0 {
+			t.Fatalf("decode signature: %v", decErr)
+		}
+		sig[0] ^= 0xFF
+		parts[2] = base64.RawURLEncoding.EncodeToString(sig)
+		return strings.Join(parts, ".")
+	}
+	tampered := tamperSig(tokValid)
 	if _, err := s3.Verify(context.Background(), tampered); !errors.Is(err, propagation.ErrInvalidToken) {
 		t.Fatalf("tampered HS256 expected ErrInvalidToken, got %v", err)
 	}
@@ -293,7 +303,7 @@ func TestPropagationHS256AndEdDSARoundTripAndSecurity(t *testing.T) {
 	_, _ = ringEd.EnsureActive(context.Background(), propagation.PurposePropagation, keyring.AlgEd25519)
 	sEd, _ := propagation.NewSigner(ringEd, "svc-ed")
 	tokEd, _ := sEd.SignFromContext(scopeOnlyCtx)
-	if _, err := sEd.Verify(context.Background(), tokEd[:len(tokEd)-2]+"AA"); !errors.Is(err, propagation.ErrInvalidToken) {
+	if _, err := sEd.Verify(context.Background(), tamperSig(tokEd)); !errors.Is(err, propagation.ErrInvalidToken) {
 		t.Fatalf("tampered EdDSA expected ErrInvalidToken, got %v", err)
 	}
 	// Identity-only context (without scope) derives tenant scope.

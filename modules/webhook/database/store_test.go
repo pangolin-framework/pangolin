@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -271,5 +273,81 @@ func TestSQLiteWebhookStore(t *testing.T) {
 	}
 	if _, _, err := st.RecordDeliveryFailure(ctx, "t1", "tenant", "t1", "s1", 5, now); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestSQLiteConcurrentClaimDueDeliveries(t *testing.T) {
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "wh-conc.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	d := res.Dialect()
+	r, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"wh": whdb.MigrationsFor(d.Engine),
+	}), 4700006, 5000000)
+	ctx := context.Background()
+	if err := r.Apply(ctx, []migration.ModuleMigrations{{Module: "wh", Directory: "wh"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := whdb.NewStore(res.Pool(), d)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	sub := webhook.Subscription{
+		ID: "s-conc", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		TargetURL: "https://example.com/hook", Events: []string{"a.b"},
+		PrimarySecret: "whsec_1", Active: true, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	const total = 12
+	for i := range total {
+		del := webhook.Delivery{
+			ID: fmt.Sprintf("d-%d", i), SubscriptionID: "s-conc", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			EventName: "a.b", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+			NextAttemptAt: now, CreatedAt: now,
+		}
+		if err := st.EnqueueDelivery(ctx, del); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seen := map[string]int{}
+	errs := make([]error, 0)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			claimed, claimErr := st.ClaimDueDeliveries(ctx, now.Add(time.Second), now.Add(time.Minute), 4)
+			mu.Lock()
+			defer mu.Unlock()
+			if claimErr != nil {
+				errs = append(errs, claimErr)
+				return
+			}
+			for _, c := range claimed {
+				seen[c.ID]++
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if len(errs) > 0 || len(seen) != total {
+		t.Fatalf("concurrent claim errs=%v claimed=%d want %d", errs, len(seen), total)
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("delivery %s claimed %d times", id, n)
+		}
+	}
+	// Exercise SQLite withWriteTx rollback path when inner query fails on dropped table.
+	if _, err := res.Pool().ExecContext(ctx, "DROP TABLE pangolin_webhook_deliveries"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimDueDeliveries(ctx, now, now.Add(time.Minute), 5); err == nil {
+		t.Fatal("expected error after table drop")
 	}
 }

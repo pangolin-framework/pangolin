@@ -417,13 +417,14 @@ func TestUC_DI_06_CleanupReverseOrderBoundedAndPreservesPrimaryError(t *testing.
 		budget := 80 * time.Millisecond
 		reg, _ := di.NewRegistry(budget)
 		kHang := di.NewKey[string]("hanging")
-		var observedDeadline bool
+		var observedDeadline atomic.Bool
 		_ = reg.Provide(di.Provider{
 			Key:      kHang,
 			Lifetime: di.Operation,
 			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
 				return "x", func(ctx context.Context) error {
-					_, observedDeadline = ctx.Deadline()
+					_, ok := ctx.Deadline()
+					observedDeadline.Store(ok)
 					<-ctx.Done()
 					return ctx.Err()
 				}, nil
@@ -437,7 +438,7 @@ func TestUC_DI_06_CleanupReverseOrderBoundedAndPreservesPrimaryError(t *testing.
 		start := time.Now()
 		err := sc.Close(context.Background())
 		elapsed := time.Since(start)
-		if !observedDeadline {
+		if !observedDeadline.Load() {
 			t.Fatal("cleanup ctx had no deadline")
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {

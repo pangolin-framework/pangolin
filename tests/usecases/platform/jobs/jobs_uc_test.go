@@ -545,8 +545,15 @@ func TestUC_JOB_08_TwoCronSchedulersLeaderLockEnqueuesOncePerTick(t *testing.T) 
 	locker := lock.NewMemory(lock.WithClock(clk.Now))
 
 	var enqueued atomic.Int64
+	var holdLeader atomic.Bool
+	inLeader := make(chan struct{}, 1)
+	releaseLeader := make(chan struct{})
 	enqueueFn := func(context.Context, jobs.Job) error {
 		enqueued.Add(1)
+		if holdLeader.CompareAndSwap(true, false) {
+			inLeader <- struct{}{}
+			<-releaseLeader
+		}
 		return nil
 	}
 
@@ -563,26 +570,32 @@ func TestUC_JOB_08_TwoCronSchedulersLeaderLockEnqueuesOncePerTick(t *testing.T) 
 
 	t.Run("happy-two-schedulers-same-tick-enqueue-once", func(t *testing.T) {
 		enqueued.Store(0)
-		var leaders atomic.Int64
-		errs := ucharness.RunBarrier(2, func(idx int) error {
-			s := s1
-			if idx == 1 {
-				s = s2
-			}
-			rep, err := s.Tick(context.Background())
-			if err != nil {
-				return err
-			}
-			if rep.Leader {
-				leaders.Add(1)
-			}
-			return nil
-		})
-		if len(errs) > 0 {
-			t.Fatalf("concurrent Tick errors: %v", errs)
+		holdLeader.Store(true)
+		type tickRes struct {
+			rep jobs.TickReport
+			err error
 		}
-		if leaders.Load() != 1 || enqueued.Load() != 1 {
-			t.Fatalf("leaders=%d enqueued=%d, want 1/1", leaders.Load(), enqueued.Load())
+		res1Ch := make(chan tickRes, 1)
+		go func() {
+			rep, err := s1.Tick(context.Background())
+			res1Ch <- tickRes{rep: rep, err: err}
+		}()
+		<-inLeader
+		rep2, err2 := s2.Tick(context.Background())
+		close(releaseLeader)
+		res1 := <-res1Ch
+		if res1.err != nil || err2 != nil {
+			t.Fatalf("concurrent Tick errors: s1=%v s2=%v", res1.err, err2)
+		}
+		leaders := 0
+		if res1.rep.Leader {
+			leaders++
+		}
+		if rep2.Leader {
+			leaders++
+		}
+		if leaders != 1 || enqueued.Load() != 1 {
+			t.Fatalf("leaders=%d enqueued=%d, want 1/1", leaders, enqueued.Load())
 		}
 	})
 

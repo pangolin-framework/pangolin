@@ -143,7 +143,7 @@ func TestUC_AUD_02_SecurityLogSurvivesRollbackAndRedactsSensitiveFields(t *testi
 	})
 }
 
-// DEFECT(UC-AUD-03): audit.Manager.VerifyChain detects tampering in ChainReport (Valid=false, BrokenAtSeq=3) but returns nil error instead of audit.ErrTampered.
+// Regression(UC-AUD-03): audit.Manager.VerifyChain detects tampering in ChainReport and returns audit.ErrTampered.
 func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		ucharness.Migrate(t, env,
@@ -197,7 +197,7 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			}
 		})
 
-		// DEFECT(UC-AUD-03): detection works in ChainReport, but exported ErrTampered sentinel is never returned (dead API / fail-open for errors.Is callers).
+		// Regression(UC-AUD-03): VerifyChain returns ErrTampered alongside ChainReport{Valid: false}.
 		t.Run("negative-tamper-returns-ErrTampered-sentinel", func(t *testing.T) {
 			if !errors.Is(tamperedErr, audit.ErrTampered) {
 				t.Fatalf("VerifyChain after tamper err = %v, want ErrTampered", tamperedErr)

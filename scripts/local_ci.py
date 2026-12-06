@@ -201,16 +201,25 @@ def run_python_gate_tests() -> None:
 
 def run_go_portability_checks() -> None:
     go_dirs = contracts.go_packages(ROOT)
+    unit_dirs = [p for p in go_dirs if not test_runner.is_usecase_package(p)]
     build_dirs = contracts.go_build_packages(ROOT)
     _run_step("go build (tracked packages)", ["go", "build", *build_dirs])
     _run_step("go vet (tracked packages)", ["go", "vet", *go_dirs])
     json_out = _run_step(
         "go test -json (service-free unit suite)",
-        ["go", "test", "-count=1", "-json", "-skip", LIVE_SKIP_PATTERN, *go_dirs],
+        ["go", "test", "-count=1", "-json", "-skip", LIVE_SKIP_PATTERN, *unit_dirs],
         capture=True,
     )
     passed = test_runner.validate_tests(json_out)
     print(f"[PASS] validate_tests: {len(passed)} passed, 0 failed, 0 skipped", flush=True)
+    if (ROOT / "tests" / "usecases").is_dir():
+        uc_out = _run_step(
+            "go test -json (392 black-box use-case suite)",
+            ["go", "test", "-count=1", "-json", "./tests/usecases/..."],
+            capture=True,
+        )
+        uc_passed = test_runner.validate_usecase_tests(uc_out)
+        print(f"[PASS] validate_usecase_tests: {len(uc_passed)} passed, 0 failed, 0 unmarked skips", flush=True)
     for rel_submod in ("persistence/bob", "modules/identity/oidc", "platform/blob/s3", "platform/cache/redis"):
         sub_dir = ROOT / rel_submod
         if (sub_dir / "go.mod").is_file():

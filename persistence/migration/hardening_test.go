@@ -89,6 +89,8 @@ type migFakeConfig struct {
 	maxVersionErr    error
 	lastLockName     string
 	execQueries      []string
+	checksumRows     [][]driver.Value
+	appliedVersions  []int64
 	connCloses       atomic.Int64
 }
 
@@ -199,6 +201,14 @@ func (s *migFakeStmt) Query(args []driver.Value) (driver.Rows, error) {
 			return nil, s.cfg.maxVersionErr
 		}
 		return &migFakeRows{cols: []string{"v"}, rows: [][]driver.Value{{s.cfg.maxVersion}}}, nil
+	case strings.Contains(q, "migration_checksums"):
+		return &migFakeRows{cols: []string{"version_id", "sha256"}, rows: s.cfg.checksumRows}, nil
+	case strings.Contains(q, "SELECT version_id FROM"):
+		rows := make([][]driver.Value, 0, len(s.cfg.appliedVersions))
+		for _, v := range s.cfg.appliedVersions {
+			rows = append(rows, []driver.Value{v})
+		}
+		return &migFakeRows{cols: []string{"version_id"}, rows: rows}, nil
 	case strings.Contains(q, "SELECT version_id, is_applied"):
 		return &migFakeRows{cols: []string{"version_id", "is_applied"}, rows: [][]driver.Value{{int64(0), true}}}, nil
 	case strings.Contains(q, "SELECT COUNT(*)"):

@@ -126,7 +126,7 @@ func TestUC_CLI_05_MigrateAndDoctorOnSQLite(t *testing.T) {
 		}
 	})
 
-	// DEFECT(UC-CLI-05): internal/scaffold/cli.go hardcodes sql.Open("pgx", dsn) and pangolin.goose_db_version, so migrate status fails on real SQLite DBs.
+	// Regression(UC-CLI-05): internal/scaffold supports SQLite/MySQL/Postgres DSNs and version ledger tables for migrate status.
 	t.Run("happy-migrate-status-reports-applied-sqlite-migrations", func(t *testing.T) {
 		work := t.TempDir()
 		if code, out := runCLI(t, bin, work, "new", "sqstatus", "--template", "modular-monolith"); code != 0 {

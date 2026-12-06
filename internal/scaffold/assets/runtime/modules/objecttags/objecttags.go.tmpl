@@ -472,19 +472,24 @@ func cleanIDList(ids []string) ([]string, error) {
 	return out, nil
 }
 
-// AssignTags attaches tagIDs to (objectType, objectID).
+// AssignTags attaches tagIDs to (objectType, objectID) after verifying the
+// object is visible under DataAccessScope (TaggableSpec.VisibleFilter).
 func (s *Service) AssignTags(ctx context.Context, objectType, objectID string, tagIDs []string) error {
 	owner, err := activeOwner(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := s.requireTaggable(objectType); err != nil {
+	spec, err := s.requireTaggable(objectType)
+	if err != nil {
 		return err
 	}
 	objectID = strings.TrimSpace(objectID)
 	clean, err := cleanIDList(tagIDs)
 	if objectID == "" || err != nil || len(clean) == 0 {
 		return ErrInvalid
+	}
+	if err := s.checkVisibleSpec(ctx, owner, spec, objectID, false); err != nil {
+		return err
 	}
 	for _, tid := range clean {
 		if _, found, err := s.store.GetTag(ctx, owner, tid); err != nil {
@@ -493,16 +498,18 @@ func (s *Service) AssignTags(ctx context.Context, objectType, objectID string, t
 			return ErrNotFound
 		}
 	}
-	return s.store.AssignLinks(ctx, owner, strings.TrimSpace(objectType), objectID, clean, s.now().UTC())
+	return s.store.AssignLinks(ctx, owner, spec.Type, objectID, clean, s.now().UTC())
 }
 
-// UnassignTags detaches tagIDs from (objectType, objectID).
+// UnassignTags detaches tagIDs from (objectType, objectID) after verifying the
+// object is visible under DataAccessScope (TaggableSpec.VisibleFilter).
 func (s *Service) UnassignTags(ctx context.Context, objectType, objectID string, tagIDs []string) error {
 	owner, err := activeOwner(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := s.requireTaggable(objectType); err != nil {
+	spec, err := s.requireTaggable(objectType)
+	if err != nil {
 		return err
 	}
 	objectID = strings.TrimSpace(objectID)
@@ -510,16 +517,21 @@ func (s *Service) UnassignTags(ctx context.Context, objectType, objectID string,
 	if objectID == "" || err != nil || len(clean) == 0 {
 		return ErrInvalid
 	}
-	return s.store.UnassignLinks(ctx, owner, strings.TrimSpace(objectType), objectID, clean)
+	if err := s.checkVisibleSpec(ctx, owner, spec, objectID, false); err != nil {
+		return err
+	}
+	return s.store.UnassignLinks(ctx, owner, spec.Type, objectID, clean)
 }
 
-// ReplaceTags replaces the full tag set assigned to (objectType, objectID).
+// ReplaceTags replaces the full tag set assigned to (objectType, objectID)
+// after verifying the object is visible under DataAccessScope (TaggableSpec.VisibleFilter).
 func (s *Service) ReplaceTags(ctx context.Context, objectType, objectID string, tagIDs []string) error {
 	owner, err := activeOwner(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := s.requireTaggable(objectType); err != nil {
+	spec, err := s.requireTaggable(objectType)
+	if err != nil {
 		return err
 	}
 	objectID = strings.TrimSpace(objectID)
@@ -527,6 +539,9 @@ func (s *Service) ReplaceTags(ctx context.Context, objectType, objectID string, 
 	if objectID == "" || err != nil {
 		return ErrInvalid
 	}
+	if err := s.checkVisibleSpec(ctx, owner, spec, objectID, false); err != nil {
+		return err
+	}
 	for _, tid := range clean {
 		if _, found, err := s.store.GetTag(ctx, owner, tid); err != nil {
 			return err
@@ -534,7 +549,31 @@ func (s *Service) ReplaceTags(ctx context.Context, objectType, objectID string, 
 			return ErrNotFound
 		}
 	}
-	return s.store.ReplaceLinks(ctx, owner, strings.TrimSpace(objectType), objectID, clean, s.now().UTC())
+	return s.store.ReplaceLinks(ctx, owner, spec.Type, objectID, clean, s.now().UTC())
+}
+
+func (s *Service) checkVisibleSpec(ctx context.Context, owner scope.ScopeRef, spec TaggableSpec, oid string, allowCrossBoundary bool) error {
+	rs := DataAccessScope
+	if allowCrossBoundary {
+		var err error
+		rs, err = s.readSource.ResolveReadSource(ctx, spec.Type)
+		if err != nil {
+			return err
+		}
+	}
+	visible, err := spec.VisibleFilter(ctx, VisibilityRequest{
+		Owner:        owner,
+		ObjectType:   spec.Type,
+		CandidateIDs: []string{oid},
+		ReadSource:   rs,
+	})
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(visible, oid) {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // CheckVisible verifies that objectID of registered objectType is visible to
@@ -555,26 +594,7 @@ func (s *Service) CheckVisible(ctx context.Context, objectType, objectID string,
 	if oid == "" {
 		return ErrInvalid
 	}
-	rs := DataAccessScope
-	if allowCrossBoundary {
-		rs, err = s.readSource.ResolveReadSource(ctx, spec.Type)
-		if err != nil {
-			return err
-		}
-	}
-	visible, err := spec.VisibleFilter(ctx, VisibilityRequest{
-		Owner:        owner,
-		ObjectType:   spec.Type,
-		CandidateIDs: []string{oid},
-		ReadSource:   rs,
-	})
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(visible, oid) {
-		return ErrNotFound
-	}
-	return nil
+	return s.checkVisibleSpec(ctx, owner, spec, oid, allowCrossBoundary)
 }
 
 // BatchTagsForObjects loads tags for an entire page of objectIDs in one SQL query.

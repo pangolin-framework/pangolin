@@ -213,7 +213,7 @@ func TestAuditHashChainTamperArchivalSelfAuditAndHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	repTampered, err := mgr.VerifyChain(ctx, "t1")
-	if err != nil || repTampered.Valid || repTampered.BrokenAtSeq != fresh.Seq {
-		t.Fatalf("expected tamper detection at seq %d, got %+v err=%v", fresh.Seq, repTampered, err)
+	if !errors.Is(err, audit.ErrTampered) || repTampered.Valid || repTampered.BrokenAtSeq != fresh.Seq {
+		t.Fatalf("expected ErrTampered at seq %d, got %+v err=%v", fresh.Seq, repTampered, err)
 	}
 }

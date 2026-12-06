@@ -157,7 +157,7 @@ func (h *Handler) verifyChain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rep, err := h.manager.VerifyChain(r.Context(), b.Ref.TenantID)
-	if err != nil {
+	if err != nil && !errors.Is(err, audit.ErrTampered) {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Chain verification failed.")
 		return
 	}

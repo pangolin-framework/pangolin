@@ -217,6 +217,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_resource_scopes",
 			"pangolin_audit_records",
 			"pangolin_security_tenant_memberships",
+			"pangolin_migration_checksums",
 			"pangolin_goose_db_version",
 		}
 		dropAll := func(ctx context.Context) error {

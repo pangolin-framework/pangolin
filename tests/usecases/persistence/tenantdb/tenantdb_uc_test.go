@@ -272,7 +272,7 @@ func TestUC_TDB_04_DisabledOrSuspendedTenantRoutingRejected(t *testing.T) {
 }
 
 func TestUC_TDB_03_PoolCacheConcurrentOpenOnceAndEvictClosesOnce(t *testing.T) {
-	// DEFECT(UC-TDB-03): PoolCache.Acquire releases c.mu before invoking c.opener without singleflight/per-key deduplication, so 16 concurrent acquires on the same tenant open multiple pools (openCount > 1).
+	// Regression(UC-TDB-03): PoolCache.Acquire deduplicates concurrent opens per key via singleflight so 16 concurrent acquires open exactly one pool.
 	t.Run("happy-16-concurrent-opens-same-tenant-build-one-pool", func(t *testing.T) {
 		var openCount, closeCount atomic.Int64
 		pc, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{

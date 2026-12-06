@@ -73,7 +73,7 @@ func TestUC_DEF_01_CompositeReaderMergesServicesAndRejectsKeyConflict(t *testing
 			}
 		})
 
-		// DEFECT(UC-DEF-01): Neither PublishNamespace nor CompositeDefinitionReader.Read checks cross-service (Kind, Name) key conflicts; rogue-svc publishing "orders.read" succeeds and Read() returns duplicate entries instead of failing.
+		// Regression(UC-DEF-01): PublishNamespace and CompositeDefinitionReader.Read reject cross-service (Kind, Name) key conflicts.
 		t.Run("negative-different-services-conflicting-key-rejected", func(t *testing.T) {
 			pubErr := func() error {
 				if _, err := pub.PublishNamespace(ctx, "rogue-svc", definitions.Bundle{

@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 )
 
 type HTTPDoer interface {
@@ -662,7 +664,8 @@ func (c CLI) readMigrationLedger(ctx context.Context, dsn string) ([]MigrationLe
 	defer db.Close()
 	ledgerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := db.QueryContext(ledgerCtx, "SELECT version_id,is_applied FROM pangolin.goose_db_version ORDER BY id")
+	_, _, table := scaffoldSQLSpec(dsn)
+	rows, err := db.QueryContext(ledgerCtx, "SELECT version_id,is_applied FROM "+table+" ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -670,7 +673,12 @@ func (c CLI) readMigrationLedger(ctx context.Context, dsn string) ([]MigrationLe
 	entries := []MigrationLedgerEntry{}
 	for rows.Next() {
 		var entry MigrationLedgerEntry
-		if err = rows.Scan(&entry.Version, &entry.Applied); err != nil {
+		var rawApplied any
+		if err = rows.Scan(&entry.Version, &rawApplied); err != nil {
+			return nil, err
+		}
+		entry.Applied, err = dbport.ParseBool(rawApplied)
+		if err != nil {
 			return nil, err
 		}
 		entries = append(entries, entry)

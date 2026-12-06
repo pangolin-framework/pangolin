@@ -313,11 +313,11 @@ func TestDefinitionsV051AuditRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("DEF-3_SnapshotFingerprintNeverDivergesAndDeterministicCrossServiceOrder", func(t *testing.T) {
-		// Store returns stale fp1 before ListAll returns entries with two services sharing "shared.perm" in reverse order!
+	t.Run("DEF-3_SnapshotFingerprintNeverDivergesAndRejectsCrossServiceConflict", func(t *testing.T) {
+		// Store returns stale fp1 before ListAll returns distinct entries in reverse order.
 		entries := []definitions.Entry{
-			{ServiceNamespace: "svc-b", Kind: definitions.KindPermission, Name: "shared.perm", ContentHash: "hb", PayloadJSON: `{"code":"shared.perm","display_name":"from-b"}`},
-			{ServiceNamespace: "svc-a", Kind: definitions.KindPermission, Name: "shared.perm", ContentHash: "ha", PayloadJSON: `{"code":"shared.perm","display_name":"from-a"}`},
+			{ServiceNamespace: "svc-b", Kind: definitions.KindPermission, Name: "orders.write", ContentHash: "hb", PayloadJSON: `{"code":"orders.write","display_name":"from-b"}`},
+			{ServiceNamespace: "svc-a", Kind: definitions.KindPermission, Name: "orders.read", ContentHash: "ha", PayloadJSON: `{"code":"orders.read","display_name":"from-a"}`},
 		}
 		rs := &racingStore{fp1: "stale-pre-list-fp", fp2: "stale-pre-list-fp", entries: entries}
 		rRace, _ := definitions.NewCompositeReader(rs)
@@ -329,15 +329,34 @@ func TestDefinitionsV051AuditRegressions(t *testing.T) {
 		if cat.Fingerprint == "stale-pre-list-fp" || cat.Fingerprint == "" {
 			t.Fatalf("fingerprint diverged from snapshot: %q", cat.Fingerprint)
 		}
-		// Cross-service duplicate names must be ordered deterministically by ServiceNamespace (svc-a before svc-b)!
-		if len(cat.Permissions) != 2 || cat.Permissions[0].DisplayName != "from-a" || cat.Permissions[1].DisplayName != "from-b" {
-			t.Fatalf("expected deterministic (svc-a, svc-b) order, got %+v", cat.Permissions)
+		if len(cat.Permissions) != 2 || cat.Permissions[0].Code != "orders.read" || cat.Permissions[1].Code != "orders.write" {
+			t.Fatalf("expected deterministic sorted order, got %+v", cat.Permissions)
 		}
 		// Next read with matching actual fingerprint hits cache!
 		rs.fp2 = cat.Fingerprint
 		cat2, err := rRace.Read(ctx)
 		if err != nil || cat2.Fingerprint != cat.Fingerprint {
 			t.Fatalf("expected cache hit with actual fingerprint: %+v %v", cat2, err)
+		}
+
+		// Cross-service duplicate (Kind, Name) MUST be rejected by CompositeDefinitionReader.Read AND Publisher.PublishNamespace!
+		conflictEntries := []definitions.Entry{
+			{ServiceNamespace: "svc-b", Kind: definitions.KindPermission, Name: "shared.perm", ContentHash: "hb", PayloadJSON: `{"code":"shared.perm","display_name":"from-b"}`},
+			{ServiceNamespace: "svc-a", Kind: definitions.KindPermission, Name: "shared.perm", ContentHash: "ha", PayloadJSON: `{"code":"shared.perm","display_name":"from-a"}`},
+		}
+		rConflict, _ := definitions.NewCompositeReader(&racingStore{fp1: "fp-c", fp2: "fp-c", entries: conflictEntries})
+		if _, err := rConflict.Read(ctx); !errors.Is(err, definitions.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid on cross-service duplicate in CompositeReader.Read, got %v", err)
+		}
+		if _, err := pub.PublishNamespace(ctx, "svc-rogue", definitions.Bundle{
+			Permissions: []policy.PermissionDefinition{{Code: "orders.edit", Group: "orders"}},
+		}); !errors.Is(err, definitions.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid on cross-service duplicate in PublishNamespace, got %v", err)
+		}
+		if err := st.ApplyNamespaceChanges(ctx, "svc-rogue", []definitions.Entry{{
+			ServiceNamespace: "svc-rogue", Kind: definitions.KindPermission, Name: "orders.edit", ContentHash: "h", PayloadJSON: `{"code":"orders.edit"}`, UpdatedAt: now,
+		}}, nil); !errors.Is(err, definitions.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid on cross-service duplicate in Store.ApplyNamespaceChanges, got %v", err)
 		}
 	})
 }

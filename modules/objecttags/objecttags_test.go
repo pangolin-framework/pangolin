@@ -116,7 +116,8 @@ func TestObjectTagsEndToEndAndSQLiteStore(t *testing.T) {
 	}
 
 	// Register two object types with distinct visibility and existence rules.
-	visibleBooks := map[string]bool{"b1": true, "b2": false}
+	// b2 starts visible when tagged and later becomes hidden / hard-deleted (orphan).
+	visibleBooks := map[string]bool{"b1": true, "b2": true}
 	existingBooks := map[string]bool{"b1": true} // b2 was hard-deleted -> orphan!
 	if err := svc.RegisterTaggable(objecttags.TaggableSpec{
 		Type: "book",
@@ -189,6 +190,17 @@ func TestObjectTagsEndToEndAndSQLiteStore(t *testing.T) {
 	}
 	if err := svc.AssignTags(ctxT1, "book", "b2", []string{tUrgent.ID}); err != nil {
 		t.Fatal(err)
+	}
+	// Revoke visibility for b2 after assignment; write mutations on hidden objects must fail closed.
+	visibleBooks["b2"] = false
+	if err := svc.AssignTags(ctxT1, "book", "b2", []string{tVIP.ID}); !errors.Is(err, objecttags.ErrNotFound) {
+		t.Fatalf("expected AssignTags on hidden b2 to fail with ErrNotFound, got %v", err)
+	}
+	if err := svc.ReplaceTags(ctxT1, "book", "b2", []string{tVIP.ID}); !errors.Is(err, objecttags.ErrNotFound) {
+		t.Fatalf("expected ReplaceTags on hidden b2 to fail with ErrNotFound, got %v", err)
+	}
+	if err := svc.UnassignTags(ctxT1, "book", "b2", []string{tUrgent.ID}); !errors.Is(err, objecttags.ErrNotFound) {
+		t.Fatalf("expected UnassignTags on hidden b2 to fail with ErrNotFound, got %v", err)
 	}
 	if err := svc.AssignTags(ctxT1, "invoice", "i1", []string{tUrgent.ID}); err != nil {
 		t.Fatal(err)

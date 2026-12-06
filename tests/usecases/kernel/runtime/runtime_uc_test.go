@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,12 +124,27 @@ func TestUC_RUN_01_PartialStartFailureCleanupAndReverseStop(t *testing.T) {
 }
 
 type spyParticipant struct {
-	trace       *[]string
+	mu          sync.Mutex
+	trace       []string
 	wg          *runtime.WorkGroup
 	quiesceOnce atomic.Int64
 	drainOnce   atomic.Int64
 	cancelOnce  atomic.Int64
 	hostReadyFn func() bool
+}
+
+func (p *spyParticipant) record(ev string) {
+	p.mu.Lock()
+	p.trace = append(p.trace, ev)
+	p.mu.Unlock()
+}
+
+func (p *spyParticipant) snapshot() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.trace))
+	copy(out, p.trace)
+	return out
 }
 
 func (p *spyParticipant) Quiesce(ctx context.Context) error {
@@ -138,34 +154,32 @@ func (p *spyParticipant) Quiesce(ctx context.Context) error {
 		ready = p.hostReadyFn()
 	}
 	if ready {
-		*p.trace = append(*p.trace, "quiesce-while-still-ready!")
+		p.record("quiesce-while-still-ready!")
 	} else {
-		*p.trace = append(*p.trace, "quiesce")
+		p.record("quiesce")
 	}
 	return p.wg.Quiesce(ctx)
 }
 
 func (p *spyParticipant) Drain(ctx context.Context) error {
 	p.drainOnce.Add(1)
-	*p.trace = append(*p.trace, "drain-start")
+	p.record("drain-start")
 	err := p.wg.Drain(ctx)
-	*p.trace = append(*p.trace, "drain-end")
+	p.record("drain-end")
 	return err
 }
 
 func (p *spyParticipant) Cancel() {
 	p.cancelOnce.Add(1)
-	*p.trace = append(*p.trace, "cancel")
+	p.record("cancel")
 	p.wg.Cancel()
 }
 
 func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 	t.Run("happy-ready-false-quiesce-drain-cancel-reverse-stop", func(t *testing.T) {
-		var trace []string
 		wg := runtime.NewWorkGroup()
 		var host runtime.Host
 		part := &spyParticipant{
-			trace:       &trace,
 			wg:          wg,
 			hostReadyFn: func() bool { return host.Ready() },
 		}
@@ -186,7 +200,7 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 				Version: "0.1.0",
 				Stop: func(context.Context, module.Runtime) error {
 					stopCountA.Add(1)
-					trace = append(trace, "stop:mod-a")
+					part.record("stop:mod-a")
 					return nil
 				},
 			},
@@ -196,7 +210,7 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 				DependsOn: []module.Dependency{{Name: "mod-a", VersionConstraint: "=0.1.0"}},
 				Stop: func(context.Context, module.Runtime) error {
 					stopCountB.Add(1)
-					trace = append(trace, "stop:mod-b")
+					part.record("stop:mod-b")
 					return nil
 				},
 			},
@@ -216,7 +230,7 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 		}
 		go func() {
 			time.Sleep(20 * time.Millisecond)
-			trace = append(trace, "work-done")
+			part.record("work-done")
 			done()
 		}()
 
@@ -240,8 +254,8 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 		}
 
 		wantPrefix := []string{"quiesce", "drain-start", "work-done", "drain-end", "stop:mod-b", "stop:mod-a"}
-		if !reflect.DeepEqual(trace, wantPrefix) {
-			t.Fatalf("shutdown trace = %v, want %v", trace, wantPrefix)
+		if got := part.snapshot(); !reflect.DeepEqual(got, wantPrefix) {
+			t.Fatalf("shutdown trace = %v, want %v", got, wantPrefix)
 		}
 	})
 
@@ -270,7 +284,7 @@ func TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded(t *testing.T) {
 		host, err := runtime.New(runtime.Options{
 			DrainTimeout:   60 * time.Millisecond,
 			CleanupTimeout: 100 * time.Millisecond,
-		}, defaultRuntimeSources(), &spyParticipant{trace: new([]string), wg: wg})
+		}, defaultRuntimeSources(), &spyParticipant{wg: wg})
 		if err != nil {
 			t.Fatalf("runtime.New: %v", err)
 		}
@@ -319,7 +333,7 @@ func TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded(t *testing.T) {
 		host, _ := runtime.New(runtime.Options{
 			DrainTimeout:   500 * time.Millisecond,
 			CleanupTimeout: 200 * time.Millisecond,
-		}, defaultRuntimeSources(), &spyParticipant{trace: new([]string), wg: wg})
+		}, defaultRuntimeSources(), &spyParticipant{wg: wg})
 		_ = host.Start(context.Background(), []module.Module{{Name: "svc", Version: "0.1.0"}})
 
 		workCtx, done, _ := wg.Enter(context.Background())

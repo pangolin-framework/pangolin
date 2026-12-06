@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 
@@ -129,8 +130,18 @@ func (s *Store) ApplyNamespaceChanges(ctx context.Context, serviceNamespace stri
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	conflictSQL := fmt.Sprintf(
+		"SELECT service_namespace FROM %s WHERE kind = %s AND name = %s AND service_namespace <> %s LIMIT 1",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
 	upsertSQL := s.upsertSQL(d)
 	for _, e := range upserts {
+		var otherNS string
+		if err := tx.QueryRowContext(ctx, conflictSQL, string(e.Kind), e.Name, serviceNamespace).Scan(&otherNS); err == nil {
+			return fmt.Errorf("%w: %s definition %q already owned by service_namespace %q", definitions.ErrInvalid, e.Kind, e.Name, otherNS)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		ts := dbport.TimestampParam(d, e.UpdatedAt.UTC())
 		if _, err := tx.ExecContext(ctx, upsertSQL, serviceNamespace, string(e.Kind), e.Name, e.ContentHash, e.PayloadJSON, ts); err != nil {
 			return err

@@ -14,14 +14,20 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/kernel/module"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	_ "modernc.org/sqlite"
 )
 
 const Version = "0.5.1"
@@ -328,11 +334,25 @@ func (c CLI) newProject(args []string) error {
 	if err = writeRegistry(stage, p); err != nil {
 		return err
 	}
-	if err = os.Rename(stage, target); err != nil {
+	if err = renameProjectStage(stage, target); err != nil {
 		return err
 	}
 	fmt.Fprintln(c.Out, "Created", name, "profile", profile, "runtime", Version)
 	return nil
+}
+
+// renameProjectStage retries transient Windows antivirus/indexer directory locks
+// on freshly staged project trees without masking real filesystem errors.
+func renameProjectStage(stage, target string) error {
+	err := os.Rename(stage, target)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for i := 0; i < 6 && errors.Is(err, os.ErrPermission); i++ {
+		time.Sleep(25 * time.Millisecond)
+		err = os.Rename(stage, target)
+	}
+	return err
 }
 
 // registryBytes emits the version-bound generated modules root file in the
@@ -559,8 +579,92 @@ func migrationEntryName(filename string) (string, bool) {
 	return trimmed[idx+1:], true
 }
 
+func isWindowsDrivePath(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	c := s[0]
+	return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+}
+
+func trimSQLitePrefix(dsn string) string {
+	lower := strings.ToLower(dsn)
+	if strings.HasPrefix(lower, "sqlite3://") {
+		return dsn[len("sqlite3://"):]
+	}
+	if strings.HasPrefix(lower, "sqlite://") {
+		return dsn[len("sqlite://"):]
+	}
+	return dsn
+}
+
+func normalizeMySQLDSN(dsn string) string {
+	lower := strings.ToLower(dsn)
+	if !strings.HasPrefix(lower, "mysql://") {
+		return dsn
+	}
+	u, err := url.Parse(dsn)
+	if err != nil || u.Host == "" {
+		return strings.TrimPrefix(dsn, "mysql://")
+	}
+	var b strings.Builder
+	if u.User != nil {
+		b.WriteString(u.User.String())
+		b.WriteByte('@')
+	}
+	b.WriteString("tcp(")
+	b.WriteString(u.Host)
+	b.WriteString(")")
+	if u.Path != "" {
+		b.WriteString(u.Path)
+	} else {
+		b.WriteByte('/')
+	}
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	return b.String()
+}
+
+func scaffoldSQLSpec(dsn string) (driverName, openDSN, versionTable string) {
+	trimmed := strings.TrimSpace(dsn)
+	lower := strings.ToLower(trimmed)
+	driverHint := strings.ToLower(strings.TrimSpace(os.Getenv("PANGOLIN_MIGRATION_DRIVER")))
+	if driverHint == "" {
+		driverHint = strings.ToLower(strings.TrimSpace(os.Getenv("PANGOLIN_DATABASE_DRIVER")))
+	}
+	switch driverHint {
+	case "postgres", "postgresql", "pgx":
+		return "pgx", trimmed, "pangolin.goose_db_version"
+	case "mysql":
+		return "mysql", normalizeMySQLDSN(trimmed), "pangolin_goose_db_version"
+	case "sqlite", "sqlite3":
+		return "sqlite", trimSQLitePrefix(trimmed), "pangolin_goose_db_version"
+	}
+	switch {
+	case strings.HasPrefix(lower, "postgres://"), strings.HasPrefix(lower, "postgresql://"):
+		return "pgx", trimmed, "pangolin.goose_db_version"
+	case strings.HasPrefix(lower, "mysql://"), strings.Contains(lower, "@tcp("), strings.Contains(lower, "@unix("):
+		return "mysql", normalizeMySQLDSN(trimmed), "pangolin_goose_db_version"
+	case strings.HasPrefix(lower, "sqlite://"), strings.HasPrefix(lower, "sqlite3://"),
+		strings.HasPrefix(lower, "file:"), lower == ":memory:",
+		strings.HasSuffix(lower, ".db"), strings.HasSuffix(lower, ".sqlite"), strings.HasSuffix(lower, ".sqlite3"),
+		strings.HasPrefix(trimmed, "/"), strings.HasPrefix(trimmed, "./"), strings.HasPrefix(trimmed, "../"),
+		strings.HasPrefix(trimmed, `.\`), strings.HasPrefix(trimmed, `..\`),
+		isWindowsDrivePath(trimmed):
+		return "sqlite", trimSQLitePrefix(trimmed), "pangolin_goose_db_version"
+	default:
+		if info, err := os.Stat(trimmed); err == nil && !info.IsDir() {
+			return "sqlite", trimmed, "pangolin_goose_db_version"
+		}
+		return "pgx", trimmed, "pangolin.goose_db_version"
+	}
+}
+
 var openScaffoldSQL = func(dsn string) (*sql.DB, error) {
-	return sql.Open("pgx", dsn)
+	driverName, openDSN, _ := scaffoldSQLSpec(dsn)
+	return sql.Open(driverName, openDSN)
 }
 
 func (c CLI) status(ctx context.Context, args []string) error {
@@ -583,15 +687,20 @@ func (c CLI) status(ctx context.Context, args []string) error {
 		return commandError{"invalid migration connection", err}
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, "SELECT version_id,is_applied FROM pangolin.goose_db_version ORDER BY id")
+	_, _, table := scaffoldSQLSpec(dsn)
+	rows, err := db.QueryContext(ctx, "SELECT version_id,is_applied FROM "+table+" ORDER BY id")
 	if err != nil {
 		return commandError{"migration status unavailable; apply deployment migrations first", err}
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var version int64
-		var applied bool
-		if err = rows.Scan(&version, &applied); err != nil {
+		var rawApplied any
+		if err = rows.Scan(&version, &rawApplied); err != nil {
+			return err
+		}
+		applied, err := dbport.ParseBool(rawApplied)
+		if err != nil {
 			return err
 		}
 		fmt.Fprintf(c.Out, "%d applied=%t\n", version, applied)

@@ -72,11 +72,13 @@ func TestObjectTagsShareLinkBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Internal DataAccessScope sees only "doc-internal"; "doc-shared" requires sharelink grant!
+	// Internal DataAccessScope sees "doc-internal" (plus "doc-shared" during owner setup);
+	// once visibility is restricted for external viewers, "doc-shared" requires a sharelink grant!
+	docSharedInternalVisible := true
 	baseFilter := func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) {
 		var out []string
 		for _, id := range req.CandidateIDs {
-			if id == "doc-internal" {
+			if id == "doc-internal" || (id == "doc-shared" && docSharedInternalVisible) {
 				out = append(out, id)
 			}
 		}
@@ -100,6 +102,7 @@ func TestObjectTagsShareLinkBridge(t *testing.T) {
 	if err := otSvc.AssignTags(ctx, "doc", "doc-shared", []string{tag.ID}); err != nil {
 		t.Fatal(err)
 	}
+	docSharedInternalVisible = false
 
 	// Without share grant, only doc-internal is visible.
 	page1, err := otSvc.Search(ctx, objecttags.SearchRequest{TagIDs: []string{tag.ID}})

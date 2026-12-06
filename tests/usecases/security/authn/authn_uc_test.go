@@ -74,8 +74,13 @@ func TestUC_AUTHN_01_RS256ValidationAndAttackVectors(t *testing.T) {
 	t.Run("negative-tampered-alg-none-hs256-wrong-iss-aud-expired-return-401", func(t *testing.T) {
 		validTok := app.IssueToken(t, "alice", "t-alpha")
 		parts := strings.Split(validTok, ".")
-		// Tamper signature by flipping last char.
-		tampered := parts[0] + "." + parts[1] + "." + parts[2][:len(parts[2])-2] + "AA"
+		// Tamper signature byte deterministically (avoiding trailing base64 padding bits).
+		sig, decErr := base64.RawURLEncoding.DecodeString(parts[2])
+		if decErr != nil || len(sig) == 0 {
+			t.Fatalf("decode signature: %v", decErr)
+		}
+		sig[0] ^= 0xFF
+		tampered := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(sig)
 
 		now := time.Now().Unix()
 		algNone := forgeUnsignedOrHS256JWT(

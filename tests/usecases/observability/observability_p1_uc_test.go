@@ -15,7 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// DEFECT(UC-OBS-01): observability.Start records operation_id in JSON logs only and omits attribute "operation_id" on the OpenTelemetry span.
+// Regression(UC-OBS-01): observability.Start records operation_id in both JSON logs and OpenTelemetry span attributes.
 func TestUC_OBS_01_SpanCarriesOperationIDAndTraceParentRestore(t *testing.T) {
 	sr := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))

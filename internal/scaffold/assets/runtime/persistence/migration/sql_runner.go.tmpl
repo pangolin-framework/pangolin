@@ -100,12 +100,29 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 		defer sqliteMigrationMu.Unlock()
 	}
 
+	digests, err := checksumsForBundle(files)
+	if err != nil {
+		return err
+	}
+	checksumTable := checksumTableName(r.dialect.Engine)
+	if err := ensureChecksumTable(ctx, r.db, checksumTable); err != nil {
+		return err
+	}
+	recorded, err := verifyRecordedChecksums(ctx, r.db, checksumTable, digests)
+	if err != nil {
+		return err
+	}
+
 	provider, err := goose.NewProvider(r.gooseDialect(), r.db, files, goose.WithTableName(r.versionTableName()))
 	if err != nil {
 		return err
 	}
-	_, err = provider.Up(ctx)
-	return err
+	_, upErr := provider.Up(ctx)
+	recordErr := recordAppliedChecksums(ctx, r.db, r.dialect, r.versionTableName(), checksumTable, digests, recorded)
+	if upErr != nil {
+		return upErr
+	}
+	return recordErr
 }
 
 func (r *SQLRunner) CheckCompatibility(ctx context.Context) error {

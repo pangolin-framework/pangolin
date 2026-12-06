@@ -100,9 +100,13 @@ func TestUC_RTM_06_TwoNodesJetStreamRoutesToOwnClientsControlExcluded(t *testing
 			t.Fatalf("JetStream: %v", err)
 		}
 		if _, err := js.AddStream(&natsgo.StreamConfig{
-			Name:     stream,
-			Subjects: []string{subject},
-			Storage:  natsgo.MemoryStorage,
+			Name:       stream,
+			Subjects:   []string{subject},
+			Storage:    natsgo.FileStorage,
+			Retention:  natsgo.LimitsPolicy,
+			MaxBytes:   4 << 20,
+			MaxMsgSize: 1 << 20,
+			MaxAge:     time.Hour,
 		}); err != nil {
 			t.Fatalf("AddStream: %v", err)
 		}
@@ -182,7 +186,8 @@ func TestUC_RTM_06_TwoNodesJetStreamRoutesToOwnClientsControlExcluded(t *testing
 		ev := distributed.Envelope{
 			ID: "rtm-js-1", Type: realtime.EventType, SchemaVersion: 1,
 			OccurredAt: time.Now().UTC(), TenantID: "t-alpha", ScopeKind: "tenant", ScopeID: "t-alpha",
-			Producer: "api-node-1", Payload: json.RawMessage(`{"channel":"orders","user_id":"alice","data":{"ok":true}}`),
+			CorrelationID: "rtm-js-1", Producer: "api-node-1",
+			Payload: json.RawMessage(`{"channel":"orders","user_id":"alice","data":{"ok":true}}`),
 		}
 		if err := route.Send(context.Background(), ev); err != nil {
 			t.Fatalf("route.Send: %v", err)

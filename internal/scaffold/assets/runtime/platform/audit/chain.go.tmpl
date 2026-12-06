@@ -843,7 +843,7 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 					rep.Reason = fmt.Sprintf("sequence gap: expected 1, got %d", rec.Seq)
 				}
 				_ = rows.Close()
-				return rep, nil
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 			}
 		}
 		if rec.Seq != expectedSeq {
@@ -851,14 +851,14 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 			rep.BrokenAtSeq = rec.Seq
 			rep.Reason = fmt.Sprintf("sequence gap: expected %d, got %d", expectedSeq, rec.Seq)
 			_ = rows.Close()
-			return rep, nil
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 		}
 		if rec.PrevHash != expectedPrev {
 			rep.Valid = false
 			rep.BrokenAtSeq = rec.Seq
 			rep.Reason = "prev_hash mismatch"
 			_ = rows.Close()
-			return rep, nil
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 		}
 		computed := ComputeEntryHash(rec.Seq, rec.PrevHash, rec)
 		if computed != rec.EntryHash {
@@ -866,7 +866,7 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 			rep.BrokenAtSeq = rec.Seq
 			rep.Reason = "entry_hash tamper detected"
 			_ = rows.Close()
-			return rep, nil
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 		}
 		rep.VerifiedCount++
 		rep.LastSeq = rec.Seq
@@ -887,19 +887,19 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 			rep.Valid = false
 			rep.BrokenAtSeq = headLastSeq
 			rep.Reason = fmt.Sprintf("chain links missing for head seq %d", headLastSeq)
-			return rep, nil
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 		}
 		if rep.LastSeq != headLastSeq || rep.LastHash != headLastHash {
 			rep.Valid = false
 			rep.BrokenAtSeq = headLastSeq
 			rep.Reason = fmt.Sprintf("chain head mismatch: expected seq %d, verified %d", headLastSeq, rep.LastSeq)
-			return rep, nil
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 		}
 	} else if rep.VerifiedCount > 0 {
 		rep.Valid = false
 		rep.BrokenAtSeq = rep.LastSeq
 		rep.Reason = "chain head missing or reset"
-		return rep, nil
+		return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 	}
 
 	// Detect unlinked rows in records (forged rows or deleted chain_links).
@@ -924,7 +924,7 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 	if unlinked > 0 {
 		rep.Valid = false
 		rep.Reason = fmt.Sprintf("unlinked audit records detected: %d", unlinked)
-		return rep, nil
+		return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 	}
 
 	return rep, nil

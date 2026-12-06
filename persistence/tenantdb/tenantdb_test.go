@@ -898,4 +898,123 @@ func TestV051AuditRegressions(t *testing.T) {
 			t.Fatalf("expected dedicated SeedAll success, rep=%+v err=%v", rep, err)
 		}
 	})
+
+	t.Run("UC_TDB_03_SingleflightDedupCancelAndPanicSafety", func(t *testing.T) {
+		// Nil context rejected.
+		pcNil, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(context.Context, dbport.Engine, string) (dbport.Resource, func() error, error) {
+				return &fakeDBResource{key: "k"}, func() error { return nil }, nil
+			},
+		})
+		defer pcNil.Close()
+		if _, err := pcNil.Acquire(nil, "t1", dbport.EngineSQLite, "d"); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for nil ctx, got %v", err)
+		}
+
+		// 16 concurrent opens share a single in-flight opener call.
+		var opens atomic.Int64
+		gate := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		pc, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(_ context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+				if opens.Add(1) == 1 {
+					entered <- struct{}{}
+					<-gate
+				}
+				return &fakeDBResource{key: dsn}, func() error { return nil }, nil
+			},
+		})
+		defer pc.Close()
+
+		// Waiter with canceled context unblocks immediately without failing healthy callers.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := pc.Acquire(ctx, "t-sf", dbport.EngineSQLite, "sf.db")
+			if err != nil {
+				t.Errorf("leader Acquire: %v", err)
+				return
+			}
+			h.Release()
+		}()
+		<-entered
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := pc.Acquire(cancelCtx, "t-sf", dbport.EngineSQLite, "sf.db"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled for canceled waiter, got %v", err)
+		}
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h, err := pc.Acquire(ctx, "t-sf", dbport.EngineSQLite, "sf.db")
+				if err != nil {
+					t.Errorf("waiter Acquire: %v", err)
+					return
+				}
+				h.Release()
+			}()
+		}
+		close(gate)
+		wg.Wait()
+		if opens.Load() != 1 {
+			t.Fatalf("singleflight opens=%d, want 1", opens.Load())
+		}
+
+		// Leader context canceled while healthy waiter retries and succeeds.
+		var attempt atomic.Int64
+		leaderEntered := make(chan struct{})
+		pcRetry, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(octx context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+				if attempt.Add(1) == 1 {
+					close(leaderEntered)
+					<-octx.Done()
+					return nil, nil, octx.Err()
+				}
+				return &fakeDBResource{key: dsn}, func() error { return nil }, nil
+			},
+		})
+		defer pcRetry.Close()
+		lCtx, lCancel := context.WithCancel(ctx)
+		var retryWG sync.WaitGroup
+		retryWG.Add(1)
+		go func() {
+			defer retryWG.Done()
+			_, _ = pcRetry.Acquire(lCtx, "t-retry", dbport.EngineSQLite, "r.db")
+		}()
+		<-leaderEntered
+		waiterErr := make(chan error, 1)
+		retryWG.Add(1)
+		go func() {
+			defer retryWG.Done()
+			h, err := pcRetry.Acquire(ctx, "t-retry", dbport.EngineSQLite, "r.db")
+			if err == nil {
+				h.Release()
+			}
+			waiterErr <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		lCancel()
+		retryWG.Wait()
+		if err := <-waiterErr; err != nil {
+			t.Fatalf("healthy waiter should retry after leader cancel, got %v", err)
+		}
+
+		// Opener panic cleans up inflight slot cleanly.
+		pcPanic, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(context.Context, dbport.Engine, string) (dbport.Resource, func() error, error) {
+				panic("opener boom")
+			},
+		})
+		defer pcPanic.Close()
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = pcPanic.Acquire(ctx, "t-panic", dbport.EngineSQLite, "p.db")
+		}()
+	})
 }

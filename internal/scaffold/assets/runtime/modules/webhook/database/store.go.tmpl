@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -84,44 +85,30 @@ type stdRows struct{ *sql.Rows }
 
 func (r stdRows) Close() { _ = r.Rows.Close() }
 
-type dbRunner struct{ db *sql.DB }
+type stdDB interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
 
-func (r dbRunner) exec(ctx context.Context, q string, args ...any) (int64, error) {
+type stdRunner struct{ db stdDB }
+
+func (r stdRunner) exec(ctx context.Context, q string, args ...any) (int64, error) {
 	res, err := r.db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
-func (r dbRunner) query(ctx context.Context, q string, args ...any) (dbport.Rows, error) {
+func (r stdRunner) query(ctx context.Context, q string, args ...any) (dbport.Rows, error) {
 	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
 	return stdRows{rows}, nil
 }
-func (r dbRunner) queryRow(ctx context.Context, q string, args ...any) dbport.Row {
+func (r stdRunner) queryRow(ctx context.Context, q string, args ...any) dbport.Row {
 	return r.db.QueryRowContext(ctx, q, args...)
-}
-
-type txRunner struct{ tx *sql.Tx }
-
-func (r txRunner) exec(ctx context.Context, q string, args ...any) (int64, error) {
-	res, err := r.tx.ExecContext(ctx, q, args...)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-func (r txRunner) query(ctx context.Context, q string, args ...any) (dbport.Rows, error) {
-	rows, err := r.tx.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	return stdRows{rows}, nil
-}
-func (r txRunner) queryRow(ctx context.Context, q string, args ...any) dbport.Row {
-	return r.tx.QueryRowContext(ctx, q, args...)
 }
 
 func (s *Store) runner(ctx context.Context) (sqlRunner, bool, error) {
@@ -132,7 +119,53 @@ func (s *Store) runner(ctx context.Context) (sqlRunner, bool, error) {
 	if err != nil && !errors.Is(err, uow.ErrRequired) {
 		return nil, false, err
 	}
-	return dbRunner{db: s.DB}, false, nil
+	return stdRunner{db: s.DB}, false, nil
+}
+
+// withWriteTx runs fn inside an atomic database write transaction outside any
+// active business UOW. On SQLite it opens BEGIN IMMEDIATE on a dedicated
+// *sql.Conn so concurrent dispatchers wait cleanly under busy_timeout instead
+// of aborting with SQLITE_BUSY on a DEFERRED read->write lock upgrade.
+func (s *Store) withWriteTx(ctx context.Context, fn func(sqlRunner) error) error {
+	if s.Dialect.Effective().Engine == dbport.EngineSQLite {
+		conn, err := s.DB.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			_ = conn.Close()
+			return err
+		}
+		committed := false
+		defer func() {
+			if committed {
+				return
+			}
+			if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				return
+			}
+			_ = conn.Close()
+		}()
+		if err := fn(stdRunner{db: conn}); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return conn.Close()
+	}
+	//archguard:allow-raw-sql reason=infrastructure-webhook-atomic-write-tx
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(stdRunner{db: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateSubscription(ctx context.Context, sub webhook.Subscription) error {
@@ -253,26 +286,17 @@ func (s *Store) DeleteSubscription(ctx context.Context, tenantID, scopeKind, sco
 		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		s.subsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	if inUOW {
+	run := func(r sqlRunner) error {
 		if _, err := r.exec(ctx, qDelDeliveries, tenantID, scopeKind, scopeID, id); err != nil {
 			return err
 		}
-		_, err = r.exec(ctx, qDelSub, tenantID, scopeKind, scopeID, id)
+		_, err := r.exec(ctx, qDelSub, tenantID, scopeKind, scopeID, id)
 		return err
 	}
-	//archguard:allow-raw-sql reason=infrastructure-webhook-delete-sub-and-deliveries-tx
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	if inUOW {
+		return run(r)
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, qDelDeliveries, tenantID, scopeKind, scopeID, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, qDelSub, tenantID, scopeKind, scopeID, id); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withWriteTx(ctx, run)
 }
 
 func (s *Store) FindActiveSubscriptions(ctx context.Context, tenantID, scopeKind, scopeID, eventName string) ([]webhook.Subscription, error) {
@@ -425,20 +449,13 @@ func (s *Store) ClaimDueDeliveries(ctx context.Context, now, leaseUntil time.Tim
 	if inUOW {
 		return runClaim(r)
 	}
-	//archguard:allow-raw-sql reason=infrastructure-webhook-atomic-delivery-claim-tx
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	out, err := runClaim(txRunner{tx: tx})
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	var out []webhook.Delivery
+	err = s.withWriteTx(ctx, func(txr sqlRunner) error {
+		var claimErr error
+		out, claimErr = runClaim(txr)
+		return claimErr
+	})
+	return out, err
 }
 
 // RecordDeliverySuccess resets consecutive_failures without touching signing secrets.
@@ -512,20 +529,13 @@ func (s *Store) RecordDeliveryFailure(ctx context.Context, tenantID, scopeKind, 
 	if inUOW {
 		return run(r)
 	}
-	//archguard:allow-raw-sql reason=infrastructure-webhook-atomic-circuit-breaker-tx
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return false, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	opened, active, err := run(txRunner{tx: tx})
-	if err != nil {
-		return false, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, false, err
-	}
-	return opened, active, nil
+	var opened, active bool
+	err = s.withWriteTx(ctx, func(txr sqlRunner) error {
+		var runErr error
+		opened, active, runErr = run(txr)
+		return runErr
+	})
+	return opened, active, err
 }
 
 func (s *Store) ListSubscriptionDeliveries(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, limit int) ([]webhook.Delivery, error) {

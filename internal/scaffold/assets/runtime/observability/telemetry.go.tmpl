@@ -126,7 +126,11 @@ func Start(ctx context.Context, operation string) (context.Context, func(error))
 		attrs := []attribute.KeyValue{attribute.String("module", t.module), attribute.String("operation", operation), attribute.String("result", result)}
 		t.count.Add(ctx, 1, metric.WithAttributes(attrs...))
 		t.latency.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(attrs...))
-		fields := []any{"module", t.module, "code", result, "operation", operation, "trace_id", span.SpanContext().TraceID().String(), "operation_id", OperationID(ctx)}
+		opID := OperationID(ctx)
+		if opID != "" {
+			span.SetAttributes(attribute.String("operation_id", opID))
+		}
+		fields := []any{"module", t.module, "code", result, "operation", operation, "trace_id", span.SpanContext().TraceID().String(), "operation_id", opID}
 		if msg, ok := messageVar.Current(ctx); ok {
 			fields = append(fields, msg.kind+"_id", msg.id)
 			span.SetAttributes(attribute.String(msg.kind+"_id", msg.id))

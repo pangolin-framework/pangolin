@@ -325,7 +325,7 @@ func TestUC_MIG_05_CompatibilityCheckFailsClosedWithoutMigrating(t *testing.T) {
 func TestUC_MIG_06_TamperedAppliedMigrationChecksumRejected(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		fs1 := fstest.MapFS{
-			"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_t (id TEXT PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
+			"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_t (id VARCHAR(64) PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
 		}
 		r1, err := migration.New(env.DB, env.Dialect, fs1, 3000001, 3000001)
 		if err != nil {
@@ -342,10 +342,10 @@ func TestUC_MIG_06_TamperedAppliedMigrationChecksumRejected(t *testing.T) {
 			}
 		})
 
-		// DEFECT(UC-MIG-06): persistence/migration uses goose/v3 without content checksum tracking; modifying an already-applied migration's SQL succeeds silently instead of failing checksum check.
+		// Regression(UC-MIG-06): persistence/migration tracks content SHA-256 checksums and rejects tampered already-applied migrations.
 		t.Run("negative-tampered-applied-migration-content-rejected", func(t *testing.T) {
 			fsTampered := fstest.MapFS{
-				"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_tampered (id TEXT PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
+				"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_tampered (id VARCHAR(64) PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
 			}
 			r2, err := migration.New(env.DB, env.Dialect, fsTampered, 3000001, 3000001)
 			if err != nil {

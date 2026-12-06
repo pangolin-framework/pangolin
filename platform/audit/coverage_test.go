@@ -135,14 +135,14 @@ func TestAuditChainAndPlainCoverageEdges(t *testing.T) {
 	// Corrupt prev_hash on seq 2.
 	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_audit_chain_links SET prev_hash = 'bad' WHERE tenant_id = 't-gap' AND seq = 2")
 	repPrev, err := chainMgr.VerifyChain(ctx, "t-gap")
-	if err != nil || repPrev.Valid || repPrev.BrokenAtSeq != 2 {
-		t.Fatalf("expected prev_hash mismatch at seq 2, got %+v %v", repPrev, err)
+	if !errors.Is(err, audit.ErrTampered) || repPrev.Valid || repPrev.BrokenAtSeq != 2 {
+		t.Fatalf("expected ErrTampered prev_hash mismatch at seq 2, got %+v %v", repPrev, err)
 	}
 	// Delete seq 1 -> sequence gap at seq 2.
 	_, _ = res.Pool().ExecContext(ctx, "DELETE FROM pangolin_audit_chain_links WHERE tenant_id = 't-gap' AND seq = 1")
 	repGap, err := chainMgr.VerifyChain(ctx, "t-gap")
-	if err != nil || repGap.Valid || repGap.BrokenAtSeq != 2 {
-		t.Fatalf("expected seq gap at seq 2, got %+v %v", repGap, err)
+	if !errors.Is(err, audit.ErrTampered) || repGap.Valid || repGap.BrokenAtSeq != 2 {
+		t.Fatalf("expected ErrTampered seq gap at seq 2, got %+v %v", repGap, err)
 	}
 	if _, err := chainMgr.VerifyChain(ctx, ""); !errors.Is(err, audit.ErrInvalid) {
 		t.Fatal(err)

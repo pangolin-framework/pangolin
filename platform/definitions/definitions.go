@@ -239,6 +239,20 @@ func (p *Publisher) PublishNamespace(ctx context.Context, serviceNamespace strin
 	if err != nil {
 		return PublishResult{}, err
 	}
+	if len(desired) > 0 {
+		all, err := p.store.ListAll(ctx)
+		if err != nil {
+			return PublishResult{}, err
+		}
+		for _, e := range all {
+			if e.ServiceNamespace != ns && seen[EntryKey{Kind: e.Kind, Name: e.Name}] {
+				return PublishResult{}, fmt.Errorf(
+					"%w: %s definition %q already owned by service_namespace %q",
+					ErrInvalid, e.Kind, e.Name, e.ServiceNamespace,
+				)
+			}
+		}
+	}
 	sort.Slice(existing, func(i, j int) bool {
 		if existing[i].Kind != existing[j].Kind {
 			return existing[i].Kind < existing[j].Kind
@@ -428,8 +442,17 @@ func (r *CompositeDefinitionReader) Read(ctx context.Context) (CompositeCatalog,
 	})
 
 	nsSet := map[string]struct{}{}
+	ownerByKey := make(map[EntryKey]string, len(ordered))
 	cat := CompositeCatalog{Fingerprint: actualFP}
 	for _, e := range ordered {
+		k := EntryKey{Kind: e.Kind, Name: e.Name}
+		if prevNS, exists := ownerByKey[k]; exists && prevNS != e.ServiceNamespace {
+			return CompositeCatalog{}, fmt.Errorf(
+				"%w: cross-service conflict on %s definition %q between %q and %q",
+				ErrInvalid, e.Kind, e.Name, prevNS, e.ServiceNamespace,
+			)
+		}
+		ownerByKey[k] = e.ServiceNamespace
 		nsSet[e.ServiceNamespace] = struct{}{}
 		switch e.Kind {
 		case KindPermission:

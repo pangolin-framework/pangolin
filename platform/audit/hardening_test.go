@@ -158,8 +158,8 @@ func TestVerifyChainMaxOpenOneAndTamperVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	repMeta, err := mgr.VerifyChain(ctx, "t1")
-	if err != nil || repMeta.Valid || repMeta.BrokenAtSeq != 2 {
-		t.Fatalf("expected boundary_meta tamper at seq 2, got %+v err=%v", repMeta, err)
+	if !errors.Is(err, audit.ErrTampered) || repMeta.Valid || repMeta.BrokenAtSeq != 2 {
+		t.Fatalf("expected ErrTampered boundary_meta tamper at seq 2, got %+v err=%v", repMeta, err)
 	}
 	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_audit_chain_links SET boundary_meta = '' WHERE record_id = ?", recs[1].ID)
 
@@ -167,8 +167,8 @@ func TestVerifyChainMaxOpenOneAndTamperVectors(t *testing.T) {
 	_, _ = res.Pool().ExecContext(ctx, "DELETE FROM pangolin_audit_chain_links WHERE record_id = ?", recs[0].ID)
 	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_audit_chain_links SET is_boundary = 1 WHERE record_id = ?", recs[1].ID)
 	repFakeBoundary, err := mgr.VerifyChain(ctx, "t1")
-	if err != nil || repFakeBoundary.Valid || repFakeBoundary.BrokenAtSeq != 2 {
-		t.Fatalf("expected fake boundary rejection at seq 2, got %+v err=%v", repFakeBoundary, err)
+	if !errors.Is(err, audit.ErrTampered) || repFakeBoundary.Valid || repFakeBoundary.BrokenAtSeq != 2 {
+		t.Fatalf("expected ErrTampered fake boundary rejection at seq 2, got %+v err=%v", repFakeBoundary, err)
 	}
 
 	// C2: Tail truncation caught by head.last_seq mismatch.
@@ -180,16 +180,16 @@ func TestVerifyChainMaxOpenOneAndTamperVectors(t *testing.T) {
 	_, _ = res2.Pool().ExecContext(ctx2, "DELETE FROM pangolin_audit_chain_links WHERE record_id = ?", r2.ID)
 	_, _ = res2.Pool().ExecContext(ctx2, "DELETE FROM pangolin_audit_records WHERE id = ?", r2.ID)
 	repTail, err := mgr2.VerifyChain(ctx2, "t2")
-	if err != nil || repTail.Valid || repTail.BrokenAtSeq != 2 {
-		t.Fatalf("expected tail truncation failure, got %+v err=%v", repTail, err)
+	if !errors.Is(err, audit.ErrTampered) || repTail.Valid || repTail.BrokenAtSeq != 2 {
+		t.Fatalf("expected ErrTampered tail truncation failure, got %+v err=%v", repTail, err)
 	}
 
 	// C2: Full wipe of links/records while chain_heads has last_seq > 0 must fail.
 	_, _ = res2.Pool().ExecContext(ctx2, "DELETE FROM pangolin_audit_chain_links WHERE record_id = ?", r1.ID)
 	_, _ = res2.Pool().ExecContext(ctx2, "DELETE FROM pangolin_audit_records WHERE id = ?", r1.ID)
 	repWipe, err := mgr2.VerifyChain(ctx2, "t2")
-	if err != nil || repWipe.Valid || repWipe.BrokenAtSeq != 2 {
-		t.Fatalf("expected full wipe detection, got %+v err=%v", repWipe, err)
+	if !errors.Is(err, audit.ErrTampered) || repWipe.Valid || repWipe.BrokenAtSeq != 2 {
+		t.Fatalf("expected ErrTampered full wipe detection, got %+v err=%v", repWipe, err)
 	}
 
 	// C2: Forged unlinked record inserted while chain is active must fail!
@@ -205,16 +205,16 @@ func TestVerifyChainMaxOpenOneAndTamperVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	repUnlinked, err := mgr3.VerifyChain(ctx3, "t3")
-	if err != nil || repUnlinked.Valid || !strings.Contains(repUnlinked.Reason, "unlinked") {
-		t.Fatalf("expected unlinked detection, got %+v err=%v", repUnlinked, err)
+	if !errors.Is(err, audit.ErrTampered) || repUnlinked.Valid || !strings.Contains(repUnlinked.Reason, "unlinked") {
+		t.Fatalf("expected ErrTampered unlinked detection, got %+v err=%v", repUnlinked, err)
 	}
 
 	// C2: Full wipe of chain_heads + chain_links leaving unlinked records must fail!
 	_, _ = res3.Pool().ExecContext(ctx3, "DELETE FROM pangolin_audit_chain_links")
 	_, _ = res3.Pool().ExecContext(ctx3, "DELETE FROM pangolin_audit_chain_heads")
 	repAllUnlinked, err := mgr3.VerifyChain(ctx3, "t3")
-	if err != nil || repAllUnlinked.Valid || !strings.Contains(repAllUnlinked.Reason, "unlinked") {
-		t.Fatalf("expected unlinked detection after head wipe, got %+v err=%v", repAllUnlinked, err)
+	if !errors.Is(err, audit.ErrTampered) || repAllUnlinked.Valid || !strings.Contains(repAllUnlinked.Reason, "unlinked") {
+		t.Fatalf("expected ErrTampered unlinked detection after head wipe, got %+v err=%v", repAllUnlinked, err)
 	}
 
 	// C2: Links present with missing chain_heads must fail!
@@ -223,8 +223,8 @@ func TestVerifyChainMaxOpenOneAndTamperVectors(t *testing.T) {
 	_, _ = mgr4.Record(ctx4, audit.Record{Action: "a", Resource: "r:1", Result: "ok", Trace: "t"})
 	_, _ = res4.Pool().ExecContext(ctx4, "DELETE FROM pangolin_audit_chain_heads WHERE tenant_id = 't4'")
 	repNoHead, err := mgr4.VerifyChain(ctx4, "t4")
-	if err != nil || repNoHead.Valid {
-		t.Fatalf("expected missing head failure, got %+v err=%v", repNoHead, err)
+	if !errors.Is(err, audit.ErrTampered) || repNoHead.Valid {
+		t.Fatalf("expected ErrTampered missing head failure, got %+v err=%v", repNoHead, err)
 	}
 
 	// C2: Propagate archive table query errors (do not swallow qArch errors).
@@ -249,18 +249,18 @@ func TestVerifyChainMaxOpenOneAndTamperVectors(t *testing.T) {
 	}
 	// Tamper archive last_hash -> VerifyChain must reject!
 	_, _ = res5.Pool().ExecContext(ctx5, "UPDATE pangolin_audit_archives SET last_hash = 'tampered' WHERE tenant_id = 't5'")
-	if repBadHash, err := mgr5.VerifyChain(ctx5, "t5"); err != nil || repBadHash.Valid {
-		t.Fatalf("expected archive last_hash mismatch rejection, got %+v err=%v", repBadHash, err)
+	if repBadHash, err := mgr5.VerifyChain(ctx5, "t5"); !errors.Is(err, audit.ErrTampered) || repBadHash.Valid {
+		t.Fatalf("expected ErrTampered archive last_hash mismatch rejection, got %+v err=%v", repBadHash, err)
 	}
 	// Empty archive last_hash -> VerifyChain must reject!
 	_, _ = res5.Pool().ExecContext(ctx5, "UPDATE pangolin_audit_archives SET last_hash = '' WHERE tenant_id = 't5'")
-	if repEmptyHash, err := mgr5.VerifyChain(ctx5, "t5"); err != nil || repEmptyHash.Valid {
-		t.Fatalf("expected empty archive last_hash rejection, got %+v err=%v", repEmptyHash, err)
+	if repEmptyHash, err := mgr5.VerifyChain(ctx5, "t5"); !errors.Is(err, audit.ErrTampered) || repEmptyHash.Valid {
+		t.Fatalf("expected ErrTampered empty archive last_hash rejection, got %+v err=%v", repEmptyHash, err)
 	}
 	// Archive last_seq shifted -> sequence gap after archive!
 	_, _ = res5.Pool().ExecContext(ctx5, "UPDATE pangolin_audit_archives SET last_seq = 99, last_hash = 'abc' WHERE tenant_id = 't5'")
-	if repArchGap, err := mgr5.VerifyChain(ctx5, "t5"); err != nil || repArchGap.Valid {
-		t.Fatalf("expected archive seq gap rejection, got %+v err=%v", repArchGap, err)
+	if repArchGap, err := mgr5.VerifyChain(ctx5, "t5"); !errors.Is(err, audit.ErrTampered) || repArchGap.Valid {
+		t.Fatalf("expected ErrTampered archive seq gap rejection, got %+v err=%v", repArchGap, err)
 	}
 }
 

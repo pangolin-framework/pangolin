@@ -1300,3 +1300,86 @@ func (r *fakeScaffoldRows) Next(dest []driver.Value) error {
 	r.idx++
 	return nil
 }
+
+func TestScaffoldMultiDBSpecAndSQLiteStatusLedger(t *testing.T) {
+	// Driver & version-table resolution across postgres, mysql, sqlite, and env overrides.
+	t.Setenv("PANGOLIN_MIGRATION_DRIVER", "")
+	t.Setenv("PANGOLIN_DATABASE_DRIVER", "")
+	for _, tc := range []struct {
+		dsn        string
+		wantDriver string
+		wantTable  string
+	}{
+		{"postgres://u:p@127.0.0.1:5432/db", "pgx", "pangolin.goose_db_version"},
+		{"postgresql://u:p@127.0.0.1:5432/db", "pgx", "pangolin.goose_db_version"},
+		{"u:p@tcp(127.0.0.1:3306)/db?parseTime=true", "mysql", "pangolin_goose_db_version"},
+		{"mysql://u:p@127.0.0.1:3306/db?parseTime=true", "mysql", "pangolin_goose_db_version"},
+		{"mysql://127.0.0.1:3306", "mysql", "pangolin_goose_db_version"},
+		{"mysql://bad\x7furl", "mysql", "pangolin_goose_db_version"},
+		{"sqlite:///tmp/a.db", "sqlite", "pangolin_goose_db_version"},
+		{"sqlite3://:memory:", "sqlite", "pangolin_goose_db_version"},
+		{":memory:", "sqlite", "pangolin_goose_db_version"},
+		{"file:memdb?mode=memory", "sqlite", "pangolin_goose_db_version"},
+		{"/tmp/local.db", "sqlite", "pangolin_goose_db_version"},
+		{`C:\temp\local.sqlite`, "sqlite", "pangolin_goose_db_version"},
+		{"unknown-dsn", "pgx", "pangolin.goose_db_version"},
+	} {
+		drv, _, tbl := scaffoldSQLSpec(tc.dsn)
+		if drv != tc.wantDriver || tbl != tc.wantTable {
+			t.Fatalf("scaffoldSQLSpec(%q) = (%q, %q), want (%q, %q)", tc.dsn, drv, tbl, tc.wantDriver, tc.wantTable)
+		}
+	}
+	if got := normalizeMySQLDSN("mysql://u:p@127.0.0.1:3306/db?parseTime=true"); got != "u:p@tcp(127.0.0.1:3306)/db?parseTime=true" {
+		t.Fatalf("normalizeMySQLDSN = %q", got)
+	}
+	if isWindowsDrivePath("ab") || isWindowsDrivePath("1:\\foo") {
+		t.Fatal("invalid windows drive path accepted")
+	}
+	// Existing regular file without .db extension still detected as sqlite.
+	extless := filepath.Join(t.TempDir(), "sqlitefile")
+	if err := os.WriteFile(extless, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if drv, _, tbl := scaffoldSQLSpec(extless); drv != "sqlite" || tbl != "pangolin_goose_db_version" {
+		t.Fatalf("existing file spec = (%q, %q)", drv, tbl)
+	}
+	// Explicit env driver hints.
+	for envVal, wantDrv := range map[string]string{"postgres": "pgx", "mysql": "mysql", "sqlite": "sqlite"} {
+		t.Setenv("PANGOLIN_MIGRATION_DRIVER", envVal)
+		if drv, _, _ := scaffoldSQLSpec("opaque"); drv != wantDrv {
+			t.Fatalf("env %s -> %q, want %q", envVal, drv, wantDrv)
+		}
+	}
+	t.Setenv("PANGOLIN_MIGRATION_DRIVER", "")
+	t.Setenv("PANGOLIN_DATABASE_DRIVER", "sqlite")
+	if drv, _, _ := scaffoldSQLSpec("opaque"); drv != "sqlite" {
+		t.Fatalf("PANGOLIN_DATABASE_DRIVER=sqlite -> %q", drv)
+	}
+	t.Setenv("PANGOLIN_DATABASE_DRIVER", "")
+
+	// Real SQLite DB end-to-end: pingDatabase, readMigrationLedger, and migrate status.
+	dbPath := filepath.Join(t.TempDir(), "scaffold_real.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE pangolin_goose_db_version (id INTEGER PRIMARY KEY AUTOINCREMENT, version_id INTEGER NOT NULL, is_applied INTEGER NOT NULL); INSERT INTO pangolin_goose_db_version (version_id, is_applied) VALUES (3000001, 1);`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	if err := (CLI{}).pingDatabase(context.Background(), dbPath); err != nil {
+		t.Fatalf("pingDatabase sqlite: %v", err)
+	}
+	entries, err := (CLI{}).readMigrationLedger(context.Background(), dbPath)
+	if err != nil || len(entries) != 1 || entries[0].Version != 3000001 || !entries[0].Applied {
+		t.Fatalf("readMigrationLedger sqlite = (%+v, %v)", entries, err)
+	}
+	dir := create(t, false)
+	t.Setenv("PANGOLIN_MIGRATION_DSN", dbPath)
+	var statusOut bytes.Buffer
+	if err := (CLI{Dir: dir, Out: &statusOut, Err: &statusOut}).status(context.Background(), nil); err != nil || !strings.Contains(statusOut.String(), "3000001 applied=true") {
+		t.Fatalf("status sqlite = (%v, %q)", err, statusOut.String())
+	}
+}

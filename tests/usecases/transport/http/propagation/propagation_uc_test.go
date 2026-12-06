@@ -2,8 +2,10 @@ package propagation_test
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,11 +198,15 @@ func TestUC_PROP_02_ExpiredSkewTamperedCallerAndPurposeRejected(t *testing.T) {
 	})
 
 	t.Run("negative-expired-past-skew-and-tampered-token-rejected", func(t *testing.T) {
-		// 1. Tamper signature character.
-		tampered := tok[:len(tok)-1] + "X"
-		if tampered == tok {
-			tampered = tok[:len(tok)-1] + "Y"
+		// 1. Tamper signature byte deterministically (avoiding trailing base64 padding bits).
+		parts := strings.Split(tok, ".")
+		sig, decErr := base64.RawURLEncoding.DecodeString(parts[2])
+		if decErr != nil || len(sig) == 0 {
+			t.Fatalf("decode signature: %v", decErr)
 		}
+		sig[0] ^= 0xFF
+		parts[2] = base64.RawURLEncoding.EncodeToString(sig)
+		tampered := strings.Join(parts, ".")
 		if code := sendTok(tampered); code != http.StatusUnauthorized {
 			t.Fatalf("tampered code=%d, want 401", code)
 		}

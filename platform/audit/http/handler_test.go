@@ -117,6 +117,14 @@ func TestAuditHTTPHandlerCoverage(t *testing.T) {
 		t.Fatalf("CSV formula was not sanitized: rows=%v err=%v", parsedCSV, err)
 	}
 
+	// Tampered chain returns 200 OK with valid=false report (not 500 Internal Error).
+	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_audit_records SET action = 'TAMPERED' WHERE tenant_id = 't1'")
+	recTamper := httptest.NewRecorder()
+	h.ServeHTTP(recTamper, httptest.NewRequest(http.MethodPost, "/audit/verify", nil).WithContext(ctx))
+	if recTamper.Code != http.StatusOK || !strings.Contains(recTamper.Body.String(), `"valid":false`) {
+		t.Fatalf("tampered /audit/verify: got %d body=%s", recTamper.Code, recTamper.Body.String())
+	}
+
 	// H3: Closed DB triggers 500 error branches in queryRecords, exportRecords (buffered!), & verifyChain.
 	_ = res.Pool().Close()
 	for _, tc := range []struct{ method, path string }{

@@ -345,10 +345,11 @@ func (d *drillDatabase) serverVersion(t *testing.T) string {
 }
 
 // rlsInventory reports [row_level_security, force] for every owner-scoped
-// table. Deployment metadata (goose_db_version) and the tenant authority
-// membership catalog (pangolin_security.tenant_memberships, readable only by
-// the dedicated authority role path per migration 3000001) are excluded; the
-// exclusion and its remaining risk are recorded by the security review drill.
+// table. Deployment metadata (goose_db_version, migration_checksums) and the
+// tenant authority membership catalog (pangolin_security.tenant_memberships,
+// readable only by the dedicated authority role path per migration 3000001)
+// are excluded; the exclusion and its remaining risk are recorded by the
+// security review drill.
 func (d *drillDatabase) rlsInventory(t *testing.T) map[string][2]bool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -356,7 +357,7 @@ func (d *drillDatabase) rlsInventory(t *testing.T) map[string][2]bool {
 	conn, err := pgx.Connect(ctx, dsnWithDatabase(t, d.adminDSN, d.name))
 	must(t, err)
 	defer conn.Close(ctx)
-	rows, err := conn.Query(ctx, `SELECT n.nspname||'.'||c.relname,c.relrowsecurity,c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='r' AND n.nspname LIKE 'pangolin%' AND c.relname NOT IN ('goose_db_version','tenant_memberships') ORDER BY 1`)
+	rows, err := conn.Query(ctx, `SELECT n.nspname||'.'||c.relname,c.relrowsecurity,c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='r' AND n.nspname LIKE 'pangolin%' AND c.relname NOT IN ('goose_db_version','migration_checksums','tenant_memberships') ORDER BY 1`)
 	must(t, err)
 	result := map[string][2]bool{}
 	for rows.Next() {
