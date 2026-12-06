@@ -233,7 +233,7 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	layers := o.addrs
 	r := cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}
 	raw, hit, cacheErr := s.cache.Get(ctx, r)
-	if dp, ok := s.provider.(DetailedProvider); ok {
+	if dp, ok := s.provider.(DetailedProvider); ok && isDetailedProvider(dp) {
 		return s.resolveDetailed(ctx, dp, d, o, r, raw, hit && cacheErr == nil)
 	}
 	if d.Encrypted {
@@ -245,13 +245,19 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	locked := s.isLocked(d.Key)
 	if hit && cacheErr == nil {
 		var cached struct {
 			Result   Result
 			Layers   []Layer
 			Revision string
+			Locked   bool
 		}
-		if json.Unmarshal(raw, &cached) == nil && cached.Result.Version == snapshot.Version && cached.Revision == snapshot.Revision && slices.Equal(cached.Layers, layers) {
+		if json.Unmarshal(raw, &cached) == nil &&
+			cached.Result.Version == snapshot.Version &&
+			cached.Revision == snapshot.Revision &&
+			cached.Locked == locked &&
+			slices.Equal(cached.Layers, layers) {
 			return cached.Result, nil
 		}
 	}
@@ -268,7 +274,8 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 		Result   Result
 		Layers   []Layer
 		Revision string
-	}{result, layers, snapshot.Revision})
+		Locked   bool
+	}{result, layers, snapshot.Revision, locked})
 	// Cache is optional acceleration; authoritative reads remain usable.
 	_ = s.cache.Set(ctx, r, encoded, s.ttl)
 	return result, nil

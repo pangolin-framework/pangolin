@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -152,6 +153,11 @@ func (r *SQLRunner) CheckCompatibility(ctx context.Context) error {
 // MySQLLocker acquires a session-bound MySQL advisory lock via GET_LOCK / RELEASE_LOCK.
 type MySQLLocker struct{ DB *sql.DB }
 
+func mysqlLockName(dbName string, key int64) string {
+	sum := sha256.Sum256([]byte(dbName))
+	return fmt.Sprintf("pangolin_mig_%x_%x", sum[:8], uint64(key))
+}
+
 func (l MySQLLocker) Acquire(ctx context.Context, key int64) (Lock, error) {
 	if ctx == nil || l.DB == nil {
 		return nil, errors.New("migration lock requires database and context")
@@ -160,11 +166,15 @@ func (l MySQLLocker) Acquire(ctx context.Context, key int64) (Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	lockName := fmt.Sprintf("pangolin_migration_%x", key)
+	var dbName string
+	if err := conn.QueryRowContext(ctx, "SELECT COALESCE(DATABASE(), '')").Scan(&dbName); err != nil {
+		discard(conn)
+		return nil, err
+	}
+	lockName := mysqlLockName(dbName, key)
 	var acquired sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 60)", lockName).Scan(&acquired); err != nil || !acquired.Valid || acquired.Int64 != 1 {
 		discard(conn)
-		_ = conn.Close()
 		if err != nil {
 			return nil, err
 		}
@@ -188,11 +198,18 @@ func (l *mysqlLock) Release(ctx context.Context) error {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		var released sql.NullInt64
-		if err := l.conn.QueryRowContext(cleanup, "SELECT RELEASE_LOCK(?)", l.name).Scan(&released); err != nil || !released.Valid || released.Int64 != 1 {
+		err := l.conn.QueryRowContext(cleanup, "SELECT RELEASE_LOCK(?)", l.name).Scan(&released)
+		if err != nil {
 			discard(l.conn)
 			l.err = err
+			return
 		}
-		l.err = errors.Join(l.err, l.conn.Close())
+		if !released.Valid || released.Int64 != 1 {
+			discard(l.conn)
+			l.err = fmt.Errorf("mysql migration lock %q was not released (result=%v)", l.name, released)
+			return
+		}
+		l.err = l.conn.Close()
 	})
 	return l.err
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -119,24 +120,24 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 
 	// 1. Multi-engine deployment migrations + read-only compatibility check
 	sources := migration.JoinFS(map[string]fs.FS{
-		"tenant":       tenancydb.MigrationsFor(dialect.Engine),
-		"audit":        audit.MigrationsFor(dialect.Engine),
-		"scope":        migration.ScopeMigrationsFor(dialect.Engine),
-		"organization": organization.MigrationsFor(dialect.Engine),
-		"events":       database.MigrationsFor(dialect.Engine),
-		"idempotency":  idempotency.MigrationsFor(dialect.Engine),
-		"jobs":         jobsdb.MigrationsFor(dialect.Engine),
-		"keyring":      keyringdb.MigrationsFor(dialect.Engine),
-		"permissions":  policydb.MigrationsFor(dialect.Engine),
-		"settings":     settingsdb.MigrationsFor(dialect.Engine),
-		"identity":     iddb.MigrationsFor(dialect.Engine),
-		"apikey":       apikeydb.MigrationsFor(dialect.Engine),
-		"deviceauth":   devdb.MigrationsFor(dialect.Engine),
-		"i18n":         i18ndb.MigrationsFor(dialect.Engine),
-		"features":     featdb.MigrationsFor(dialect.Engine),
-		"blob":         blobdb.MigrationsFor(dialect.Engine),
-		"audit-chain":  audit.ChainMigrationsFor(dialect.Engine),
-		"jobs-cron":    jobsdb.CronMigrationsFor(dialect.Engine),
+		"tenant":           tenancydb.MigrationsFor(dialect.Engine),
+		"audit":            audit.MigrationsFor(dialect.Engine),
+		"scope":            migration.ScopeMigrationsFor(dialect.Engine),
+		"organization":     organization.MigrationsFor(dialect.Engine),
+		"events":           database.MigrationsFor(dialect.Engine),
+		"idempotency":      idempotency.MigrationsFor(dialect.Engine),
+		"jobs":             jobsdb.MigrationsFor(dialect.Engine),
+		"keyring":          keyringdb.MigrationsFor(dialect.Engine),
+		"permissions":      policydb.MigrationsFor(dialect.Engine),
+		"settings":         settingsdb.MigrationsFor(dialect.Engine),
+		"identity":         iddb.MigrationsFor(dialect.Engine),
+		"apikey":           apikeydb.MigrationsFor(dialect.Engine),
+		"deviceauth":       devdb.MigrationsFor(dialect.Engine),
+		"i18n":             i18ndb.MigrationsFor(dialect.Engine),
+		"features":         featdb.MigrationsFor(dialect.Engine),
+		"blob":             blobdb.MigrationsFor(dialect.Engine),
+		"audit-chain":      audit.ChainMigrationsFor(dialect.Engine),
+		"jobs-cron":        jobsdb.CronMigrationsFor(dialect.Engine),
 		"webhook":          whdb.MigrationsFor(dialect.Engine),
 		"sharelink":        shdb.MigrationsFor(dialect.Engine),
 		"statemachine":     smdb.MigrationsFor(dialect.Engine),
@@ -170,15 +171,15 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "webhook", DependsOn: []string{"jobs-cron"}, Directory: "webhook"},
 		{Module: "sharelink", DependsOn: []string{"webhook"}, Directory: "sharelink"},
 		{Module: "statemachine", DependsOn: []string{"sharelink"}, Directory: "statemachine"},
-		{Module: "sequence", DependsOn: []string{"statemachine"}, Directory: "sequence"},
-		{Module: "objecttags", DependsOn: []string{"sequence"}, Directory: "objecttags"},
-		{Module: "objectversioning", DependsOn: []string{"objecttags"}, Directory: "objectversioning"},
-		{Module: "workflow", DependsOn: []string{"objectversioning"}, Directory: "workflow"},
-		{Module: "processmanager", DependsOn: []string{"workflow"}, Directory: "processmanager"},
-		{Module: "definitions", DependsOn: []string{"processmanager"}, Directory: "definitions"},
-		{Module: "tenantdb", DependsOn: []string{"definitions"}, Directory: "tenantdb"},
+		{Module: "sequence", DependsOn: []string{"sharelink"}, Directory: "sequence"},
+		{Module: "objecttags", DependsOn: []string{"sharelink"}, Directory: "objecttags"},
+		{Module: "objectversioning", DependsOn: []string{"sharelink"}, Directory: "objectversioning"},
+		{Module: "workflow", DependsOn: []string{"sharelink"}, Directory: "workflow"},
+		{Module: "processmanager", DependsOn: []string{"sharelink"}, Directory: "processmanager"},
+		{Module: "definitions", DependsOn: []string{"sharelink"}, Directory: "definitions"},
+		{Module: "tenantdb", DependsOn: []string{"sharelink"}, Directory: "tenantdb"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4800008, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4800035, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -266,8 +267,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 
 	// Build trusted tenant resolver & scope registry using neutral tenancy/database Authority.
 	var currentPrincipal scope.PrincipalRef
+	currentTenant := tenantID
 	rawIdentity := func(context.Context) (scope.PrincipalRef, string, bool) {
-		return currentPrincipal, tenantID, currentPrincipal.ID != ""
+		return currentPrincipal, currentTenant, currentPrincipal.ID != ""
 	}
 	tenantResolver, err := tenancy.NewResolver(rawIdentity, tenantAuth)
 	if err != nil {
@@ -645,14 +647,35 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err != nil || mem.Role != "member" {
 		t.Fatalf("[%s] SetOrganizationMembership = (%+v, %v)", h.Name, mem, err)
 	}
-	// Resolve & Authorize org scope for bob
+	// Resolve & Authorize org scope for bob: must reject mismatched tenant-bound context
+	// and succeed once org.Ref is bound via an org-aware scope.Registry.
 	bobCtx := bindTenant(bob)
 	bobBinding, err := orgStore.Resolve(bobCtx, bob, org.Ref)
 	if err != nil {
 		t.Fatalf("[%s] orgStore.Resolve(bob): %v", h.Name, err)
 	}
-	if err := orgStore.Authorize(bobCtx, bobBinding, "books.read"); err != nil {
-		t.Fatalf("[%s] orgStore.Authorize(bob): %v", h.Name, err)
+	if err := orgStore.Authorize(bobCtx, bobBinding, "books.read"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] orgStore.Authorize(bob with tenant ctx) = %v, want ErrDenied", h.Name, err)
+	}
+	orgProvider, err := organization.NewProvider(orgStore)
+	if err != nil {
+		t.Fatalf("[%s] organization.NewProvider: %v", h.Name, err)
+	}
+	orgScopeReg, err := scope.NewRegistry(tenancy.Identity, tenantProvider, orgProvider)
+	if err != nil {
+		t.Fatalf("[%s] scope.NewRegistry(org): %v", h.Name, err)
+	}
+	currentPrincipal = bob
+	bobResolved, err := tenantResolver.Resolve(ctx, tenantID, "")
+	if err != nil {
+		t.Fatalf("[%s] tenantResolver.Resolve(bob for org): %v", h.Name, err)
+	}
+	bobOrgCtx, err := orgScopeReg.Bind(bobResolved, org.Ref)
+	if err != nil {
+		t.Fatalf("[%s] orgScopeReg.Bind(bob, org): %v", h.Name, err)
+	}
+	if err := orgStore.Authorize(bobOrgCtx, bobBinding, "books.read"); err != nil {
+		t.Fatalf("[%s] orgStore.Authorize(bobOrgCtx): %v", h.Name, err)
 	}
 	// Switch back to alice: transfer org into enterprise, list enterprise orgs, suspend/resume, export!
 	aliceCtx = bindTenant(alice)
@@ -1230,6 +1253,26 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}); err != nil {
 		t.Fatalf("[%s] serialnumber NextBatch across tier: %v", h.Name, err)
 	}
+	// Verify cross-database int64 overflow protection on PostgreSQL, MySQL 8.4, and SQLite.
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		br1, err := seqStore.NextBatch(uctx, "port_max", "", math.MaxInt64-1)
+		if err != nil || br1.End != math.MaxInt64-1 {
+			return fmt.Errorf("br1=%+v err=%v", br1, err)
+		}
+		br2, err := seqStore.NextBatch(uctx, "port_max", "", 1)
+		if err != nil || br2.End != math.MaxInt64 {
+			return fmt.Errorf("br2=%+v err=%v", br2, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] sequence reach MaxInt64: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		_, err := seqStore.Next(uctx, "port_max", "")
+		return err
+	}); !errors.Is(err, sequence.ErrOverflow) {
+		t.Fatalf("[%s] expected sequence.ErrOverflow past MaxInt64, got %v", h.Name, err)
+	}
 
 	// 23. Neutral modules/objecttags/database (4800003: tag CRUD, assign, batch, search, cascade delete)
 	otStore, _ := otdb.NewStore(h.AuthorityDB, dialect)
@@ -1271,6 +1314,15 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := ovSvc.Pin(aliceCtx, ov2.ID, "audit-1"); err != nil {
 		t.Fatalf("[%s] objectversioning Pin: %v", h.Name, err)
+	}
+	// Verify repeated SetLabel inside one UOW succeeds cleanly on PG/MySQL/SQLite (v0.5.1 atomic UPSERT).
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		if err := ovSvc.SetLabel(uctx, "doc", "doc-1", "stable", ov2.ID); err != nil {
+			return err
+		}
+		return ovSvc.SetLabel(uctx, "doc", "doc-1", "stable", ov2.ID)
+	}); err != nil {
+		t.Fatalf("[%s] objectversioning idempotent SetLabel in UOW: %v", h.Name, err)
 	}
 	if gotAsOf, err := ovSvc.GetAsOf(aliceCtx, "doc", "doc-1", effAt.Add(time.Second)); err != nil || gotAsOf.ID != ov2.ID {
 		t.Fatalf("[%s] objectversioning GetAsOf: %+v err=%v", h.Name, gotAsOf, err)
@@ -1321,11 +1373,17 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}); err != nil {
 		t.Fatalf("[%s] processmanager HandleInboxEvent: %v", h.Name, err)
 	}
-	if pmInst, err := pmRunner.Get(aliceCtx, "port_saga", "corr-port-1"); err != nil || !pmInst.Completed {
-		t.Fatalf("[%s] processmanager Get: %+v err=%v", h.Name, pmInst, err)
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(uctx context.Context) error {
+		pmInst, err := pmRunner.Get(uctx, "port_saga", "corr-port-1")
+		if err != nil || !pmInst.Completed {
+			return fmt.Errorf("inst=%+v err=%v", pmInst, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] processmanager Get: %v", h.Name, err)
 	}
 
-	// 27. Neutral platform/definitions/database (4800007: multi-namespace publish & composite read)
+	// 27. Neutral platform/definitions/database (4800007 + 4800013: multi-namespace publish, atomic upsert & case-sensitive isolation)
 	defStore, _ := defdb.NewStore(h.AuthorityDB, dialect)
 	defPub, _ := definitions.NewPublisher(defStore, nil)
 	defReader, _ := definitions.NewCompositeReader(defStore)
@@ -1334,11 +1392,22 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}); err != nil || pr.Skipped || pr.Upserted != 1 {
 		t.Fatalf("[%s] definitions PublishNamespace: %+v err=%v", h.Name, pr, err)
 	}
-	if cat, err := defReader.Read(ctx); err != nil || len(cat.Permissions) != 1 {
+	// Verify repeated ApplyNamespaceChanges with identical entry & case-distinct namespace (v0.5.1).
+	defEntry := definitions.Entry{
+		ServiceNamespace: "Port-Svc", Kind: definitions.KindPermission, Name: "port.case",
+		ContentHash: "h1", PayloadJSON: `{"code":"port.case","group":"port","display_name":"Case"}`, UpdatedAt: fireAt,
+	}
+	if err := defStore.ApplyNamespaceChanges(ctx, "Port-Svc", []definitions.Entry{defEntry}, nil); err != nil {
+		t.Fatalf("[%s] definitions ApplyNamespaceChanges 1: %v", h.Name, err)
+	}
+	if err := defStore.ApplyNamespaceChanges(ctx, "Port-Svc", []definitions.Entry{defEntry}, nil); err != nil {
+		t.Fatalf("[%s] definitions ApplyNamespaceChanges idempotent 2: %v", h.Name, err)
+	}
+	if cat, err := defReader.Read(ctx); err != nil || len(cat.Permissions) != 2 {
 		t.Fatalf("[%s] definitions CompositeRead: %+v err=%v", h.Name, cat, err)
 	}
 
-	// 28. Neutral persistence/tenantdb/database (4800008: encrypted DSN routing catalog)
+	// 28. Neutral persistence/tenantdb/database (4800008 + 4800014: encrypted DSN routing catalog & case-sensitive isolation)
 	tdbStore, _ := tdbstore.NewStore(h.AuthorityDB, dialect)
 	if err := tdbStore.Upsert(ctx, tenantdb.Record{
 		TenantID: "t-dedicated", Driver: dialect.Engine, EncryptedDSN: "pgk1:sealed-dsn",
@@ -1349,9 +1418,255 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if gotRec, ok, err := tdbStore.Get(ctx, "t-dedicated"); err != nil || !ok || gotRec.Driver != dialect.Engine {
 		t.Fatalf("[%s] tenantdb Get: %+v ok=%v err=%v", h.Name, gotRec, ok, err)
 	}
+	if _, ok, err := tdbStore.Get(ctx, "T-Dedicated"); err != nil || ok {
+		t.Fatalf("[%s] tenantdb case-sensitive Get(T-Dedicated): ok=%v err=%v", h.Name, ok, err)
+	}
 	if err := tdbStore.Delete(ctx, "t-dedicated"); err != nil {
 		t.Fatalf("[%s] tenantdb Delete: %v", h.Name, err)
 	}
+
+	// 29. Hostile 3-DB Boundary & Concurrency Assertions (v0.5.1):
+	//     (a) Case-sensitive ID/key isolation across PG / MySQL utf8mb4_bin / SQLite
+	//     (b) Organization persistent ownerless trigger on sole-owner revocation + reinstatement
+	//     (c) Concurrent hash-chained audit writes + ArchiveBefore + VerifyChain (zero MySQL 1213 deadlock)
+	//     (d) Concurrent sequence.NextBatch disjoint contiguous ranges (zero MySQL 1213 deadlock)
+	//     (e) Webhook cross-scope isolation within the same tenant (tenant scope vs org scope)
+
+	// (a) Case-sensitive ID/key isolation across tenancy, idempotency, policy, and sequence.
+	caseUpperTenant := "T-CaseIso"
+	caseLowerTenant := "t-caseiso"
+	caseUser := scope.PrincipalRef{Kind: "user", ID: "Carol"}
+	for _, tid := range []string{caseUpperTenant, caseLowerTenant} {
+		if _, err := h.AdminDB.ExecContext(ctx, insTM, tid, caseUser.Kind, caseUser.ID, "active", 1); err != nil {
+			t.Fatalf("[%s] seed case tenant %s: %v", h.Name, tid, err)
+		}
+		if _, err := h.AdminDB.ExecContext(ctx, insScope, tid, "tenant", tid, "active", 1); err != nil {
+			t.Fatalf("[%s] seed case scope %s: %v", h.Name, tid, err)
+		}
+	}
+	if revU, err := tenantAuth.Check(ctx, caseUser, caseUpperTenant); err != nil || revU != "1" {
+		t.Fatalf("[%s] case-sensitive tenantAuth upper = (%q, %v)", h.Name, revU, err)
+	}
+	if _, err := tenantAuth.Check(ctx, scope.PrincipalRef{Kind: "user", ID: "carol"}, caseUpperTenant); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] case-sensitive tenantAuth lowercase principal must be denied, got %v", h.Name, err)
+	}
+	var caseIdemCalls int
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
+		if _, rep, err := idem.Execute(work, "case.op", "Key-Case", []byte(`{"k":1}`), func(context.Context) ([]byte, error) {
+			caseIdemCalls++
+			return []byte(`"upper"`), nil
+		}); err != nil || rep {
+			return fmt.Errorf("upper idem: rep=%v err=%v", rep, err)
+		}
+		if _, rep, err := idem.Execute(work, "case.op", "key-case", []byte(`{"k":2}`), func(context.Context) ([]byte, error) {
+			caseIdemCalls++
+			return []byte(`"lower"`), nil
+		}); err != nil || rep {
+			return fmt.Errorf("lower idem: rep=%v err=%v", rep, err)
+		}
+		return nil
+	}); err != nil || caseIdemCalls != 2 {
+		t.Fatalf("[%s] case-sensitive idempotency calls=%d err=%v", h.Name, caseIdemCalls, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		v1, err := seqStore.Next(uctx, "CaseSeq", "ScopeA")
+		if err != nil {
+			return err
+		}
+		v2, err := seqStore.Next(uctx, "caseseq", "ScopeA")
+		if err != nil {
+			return err
+		}
+		if v1 != 1 || v2 != 1 {
+			return fmt.Errorf("case-sensitive sequences collided: v1=%d v2=%d", v1, v2)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] case-sensitive sequence: %v", h.Name, err)
+	}
+
+	// (b) Organization persistent ownerless trigger on PG / MySQL / SQLite.
+	currentPrincipal = caseUser
+	currentTenant = caseLowerTenant
+	carolRes, err := tenantResolver.Resolve(ctx, caseLowerTenant, "")
+	if err != nil {
+		t.Fatalf("[%s] resolve carol: %v", h.Name, err)
+	}
+	carolCtx, err := reg.Bind(carolRes, scope.ScopeRef{TenantID: caseLowerTenant, Kind: "tenant", ID: caseLowerTenant})
+	if err != nil {
+		t.Fatalf("[%s] bind carol: %v", h.Name, err)
+	}
+	soleOrg, err := orgStore.CreateOrganization(carolCtx, contracts.CreateOrganization{
+		TenantID:       caseLowerTenant,
+		Slug:           "sole-owner-org",
+		IdempotencyKey: "sole-org-1",
+	})
+	if err != nil {
+		t.Fatalf("[%s] CreateOrganization(soleOrg): %v", h.Name, err)
+	}
+	updTM := fmt.Sprintf("UPDATE %s SET state = %s, revision = revision + 1 WHERE tenant_id = %s AND principal_kind = %s AND principal_id = %s",
+		tmTbl, dialect.Placeholder(1), dialect.Placeholder(2), dialect.Placeholder(3), dialect.Placeholder(4))
+	if _, err := h.AdminDB.ExecContext(ctx, updTM, "revoked", caseLowerTenant, caseUser.Kind, caseUser.ID); err != nil {
+		t.Fatalf("[%s] revoke carol tenant membership: %v", h.Name, err)
+	}
+	selScopeState := fmt.Sprintf("SELECT state, version FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+		scTbl, dialect.Placeholder(1), dialect.Placeholder(2), dialect.Placeholder(3))
+	var gotScopeState string
+	var gotScopeVer int64
+	if err := h.AdminDB.QueryRowContext(ctx, selScopeState, caseLowerTenant, "org.organization", soleOrg.Ref.ID).Scan(&gotScopeState, &gotScopeVer); err != nil || gotScopeState != "ownerless" {
+		t.Fatalf("[%s] ownerless trigger after revocation = (%q, %d, %v), want ownerless", h.Name, gotScopeState, gotScopeVer, err)
+	}
+	// Reinstate Carol: ownerless state MUST persist and Resume MUST be rejected with ErrConflict!
+	if _, err := h.AdminDB.ExecContext(ctx, updTM, "active", caseLowerTenant, caseUser.Kind, caseUser.ID); err != nil {
+		t.Fatalf("[%s] reinstate carol tenant membership: %v", h.Name, err)
+	}
+	if err := h.AdminDB.QueryRowContext(ctx, selScopeState, caseLowerTenant, "org.organization", soleOrg.Ref.ID).Scan(&gotScopeState, &gotScopeVer); err != nil || gotScopeState != "ownerless" {
+		t.Fatalf("[%s] ownerless state must persist after reinstatement, got (%q, %d, %v)", h.Name, gotScopeState, gotScopeVer, err)
+	}
+	carolRes2, err := tenantResolver.Resolve(ctx, caseLowerTenant, "")
+	if err != nil {
+		t.Fatalf("[%s] re-resolve carol: %v", h.Name, err)
+	}
+	carolCtx2, err := reg.Bind(carolRes2, scope.ScopeRef{TenantID: caseLowerTenant, Kind: "tenant", ID: caseLowerTenant})
+	if err != nil {
+		t.Fatalf("[%s] re-bind carol: %v", h.Name, err)
+	}
+	if err := orgStore.Resume(carolCtx2, contracts.Command{Target: soleOrg.Ref, ExpectedVersion: gotScopeVer, IdempotencyKey: "sole-res-1"}); !errors.Is(err, organization.ErrConflict) {
+		t.Fatalf("[%s] Resume on ownerless org = %v, want organization.ErrConflict", h.Name, err)
+	}
+	currentTenant = tenantID
+
+	// (c) Concurrent hash-chained audit writes + ArchiveBefore + VerifyChain.
+	{
+		var wg sync.WaitGroup
+		auditErrs := make(chan error, 12)
+		startAudit := make(chan struct{})
+		for g := range 4 {
+			wg.Add(1)
+			go func(gid int) {
+				defer wg.Done()
+				<-startAudit
+				for j := range 3 {
+					if _, err := auditMgr.Record(aliceCtx, audit.Record{
+						Action:   "port.concurrent",
+						Resource: fmt.Sprintf("g%d-r%d", gid, j),
+						Result:   "ok",
+						Trace:    "tr-conc",
+					}); err != nil {
+						auditErrs <- err
+						return
+					}
+				}
+			}(g)
+		}
+		close(startAudit)
+		wg.Wait()
+		close(auditErrs)
+		for err := range auditErrs {
+			t.Fatalf("[%s] concurrent auditMgr.Record failed: %v", h.Name, err)
+		}
+		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid || rep.VerifiedCount != 14 {
+			t.Fatalf("[%s] VerifyChain after concurrent writes: %+v err=%v", h.Name, rep, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		archiveCutoff := time.Now().UTC()
+		time.Sleep(5 * time.Millisecond)
+		if _, err := auditMgr.Record(aliceCtx, audit.Record{
+			Action: "port.post_archive", Resource: "res:post", Result: "ok", Trace: "tr-post",
+		}); err != nil {
+			t.Fatalf("[%s] auditMgr.Record post-cutoff: %v", h.Name, err)
+		}
+		sink := &portArchiveSink{blobs: map[string][]byte{}}
+		archRes, err := auditMgr.ArchiveBefore(ctx, tenantID, archiveCutoff, sink)
+		if err != nil || archRes.ArchivedCount != 14 {
+			t.Fatalf("[%s] auditMgr.ArchiveBefore: %+v err=%v", h.Name, archRes, err)
+		}
+		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid {
+			t.Fatalf("[%s] VerifyChain after ArchiveBefore: %+v err=%v", h.Name, rep, err)
+		}
+	}
+
+	// (d) Concurrent sequence.NextBatch disjoint contiguous allocation.
+	{
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		seen := map[int64]bool{}
+		seqErrs := make(chan error, 4)
+		startSeq := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startSeq
+				err := mgr.Within(uow.Detach(aliceCtx), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+					br, err := seqStore.NextBatch(uctx, "port_conc", "", 5)
+					if err != nil {
+						return err
+					}
+					if br.End-br.Start+1 != 5 {
+						return fmt.Errorf("unexpected batch range %+v", br)
+					}
+					mu.Lock()
+					for v := br.Start; v <= br.End; v++ {
+						if seen[v] {
+							mu.Unlock()
+							return fmt.Errorf("duplicate sequence value %d", v)
+						}
+						seen[v] = true
+					}
+					mu.Unlock()
+					return nil
+				})
+				if err != nil {
+					seqErrs <- err
+				}
+			}()
+		}
+		close(startSeq)
+		wg.Wait()
+		close(seqErrs)
+		for err := range seqErrs {
+			t.Fatalf("[%s] concurrent seqStore.NextBatch failed: %v", h.Name, err)
+		}
+		if len(seen) != 20 {
+			t.Fatalf("[%s] concurrent sequence count = %d, want 20", h.Name, len(seen))
+		}
+		for v := int64(1); v <= 20; v++ {
+			if !seen[v] {
+				t.Fatalf("[%s] concurrent sequence missing value %d", h.Name, v)
+			}
+		}
+	}
+
+	// (e) Webhook cross-scope isolation within the same tenant (tenant scope vs org scope).
+	if _, _, err := whSvc.RotateSecret(bobOrgCtx, whSub.ID, time.Hour); !errors.Is(err, webhook.ErrNotFound) {
+		t.Fatalf("[%s] webhook cross-scope RotateSecret = %v, want ErrNotFound", h.Name, err)
+	}
+	if cnt, err := whSvc.Publish(bobOrgCtx, "port.ping", json.RawMessage(`{"scope":"org"}`)); err != nil || cnt != 0 {
+		t.Fatalf("[%s] webhook cross-scope Publish = (%d, %v), want (0, nil)", h.Name, cnt, err)
+	}
+}
+
+type portArchiveSink struct {
+	mu    sync.Mutex
+	blobs map[string][]byte
+}
+
+func (s *portArchiveSink) Write(_ context.Context, archiveID string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blobs[archiveID] = append([]byte(nil), data...)
+	return nil
+}
+
+func (s *portArchiveSink) Read(_ context.Context, archiveID string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.blobs[archiveID]
+	if !ok {
+		return nil, errors.New("archive not found")
+	}
+	return append([]byte(nil), b...), nil
 }
 
 // TestFullPlatformPortabilitySQLite runs the complete platform portability suite

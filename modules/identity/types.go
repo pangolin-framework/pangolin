@@ -69,47 +69,51 @@ const (
 // Account represents one user account. Secrets (PasswordHash, TOTPSecretEnc)
 // are never emitted in JSON responses.
 type Account struct {
-	ID            string       `json:"id"`
-	TenantID      string       `json:"tenant_id"`
-	Email         string       `json:"email"`
-	Username      string       `json:"username"`
-	DisplayName   string       `json:"display_name,omitempty"`
-	PasswordHash  string       `json:"-"`
-	State         AccountState `json:"state"`
-	Revision      int64        `json:"revision"`
-	TOTPEnabled   bool         `json:"totp_enabled"`
-	TOTPSecretEnc string       `json:"-"`
-	LastTOTPStep  int64        `json:"-"`
-	CreatedAt     time.Time    `json:"created_at"`
-	UpdatedAt     time.Time    `json:"updated_at"`
+	ID                   string       `json:"id"`
+	TenantID             string       `json:"tenant_id"`
+	Email                string       `json:"email"`
+	Username             string       `json:"username"`
+	DisplayName          string       `json:"display_name,omitempty"`
+	PasswordHash         string       `json:"-"`
+	State                AccountState `json:"state"`
+	Revision             int64        `json:"revision"`
+	TOTPEnabled          bool         `json:"totp_enabled"`
+	TOTPSecretEnc        string       `json:"-"`
+	PendingTOTPSecretEnc string       `json:"-"`
+	LastTOTPStep         int64        `json:"-"`
+	CreatedAt            time.Time    `json:"created_at"`
+	UpdatedAt            time.Time    `json:"updated_at"`
 }
 
 // Session represents a stateful browser/API login session.
 type Session struct {
-	ID         string    `json:"id"`
-	AccountID  string    `json:"account_id"`
-	TenantID   string    `json:"tenant_id"`
-	TokenHash  string    `json:"-"`
-	ClientIP   string    `json:"client_ip,omitempty"`
-	UserAgent  string    `json:"user_agent,omitempty"`
-	Revoked    bool      `json:"revoked"`
-	ExpiresAt  time.Time `json:"expires_at"`
-	CreatedAt  time.Time `json:"created_at"`
-	LastSeenAt time.Time `json:"last_seen_at"`
+	ID              string    `json:"id"`
+	AccountID       string    `json:"account_id"`
+	TenantID        string    `json:"tenant_id"`
+	AccountRevision int64     `json:"account_revision,omitempty"`
+	TokenHash       string    `json:"-"`
+	ClientIP        string    `json:"client_ip,omitempty"`
+	UserAgent       string    `json:"user_agent,omitempty"`
+	Revoked         bool      `json:"revoked"`
+	MFAVerified     bool      `json:"mfa_verified"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
 }
 
 // RefreshToken tracks one opaque refresh token inside a rotation family.
 type RefreshToken struct {
-	ID        string     `json:"id"`
-	FamilyID  string     `json:"family_id"`
-	AccountID string     `json:"account_id"`
-	TenantID  string     `json:"tenant_id"`
-	SessionID string     `json:"session_id"`
-	TokenHash string     `json:"-"`
-	UsedAt    *time.Time `json:"used_at,omitempty"`
-	Revoked   bool       `json:"revoked"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	CreatedAt time.Time  `json:"created_at"`
+	ID              string     `json:"id"`
+	FamilyID        string     `json:"family_id"`
+	AccountID       string     `json:"account_id"`
+	TenantID        string     `json:"tenant_id"`
+	SessionID       string     `json:"session_id"`
+	AccountRevision int64      `json:"account_revision,omitempty"`
+	TokenHash       string     `json:"-"`
+	UsedAt          *time.Time `json:"used_at,omitempty"`
+	Revoked         bool       `json:"revoked"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 // SecurityEvent records a non-secret authentication or account lifecycle event.

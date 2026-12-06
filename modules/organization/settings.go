@@ -2,6 +2,7 @@ package organization
 
 import (
 	"context"
+	"errors"
 
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -14,15 +15,23 @@ func (s *Store) Parent(ctx context.Context, b scope.ScopeBinding) (scope.ScopeRe
 	if !ok || current != b || b.Ref.Kind != "org.organization" {
 		return scope.ScopeRef{}, false, scope.ErrDenied
 	}
-	fresh := b
-	if uow.Check(ctx, false) != nil {
-		var err error
-		fresh, err = s.Resolve(ctx, b.Principal, b.Ref)
-		if err != nil {
+	var snapshot Snapshot
+	var err error
+	uowErr := uow.Check(ctx, false)
+	if uowErr == nil {
+		snapshot, err = s.verify(b)
+	} else {
+		if !errors.Is(uowErr, uow.ErrRequired) {
+			return scope.ScopeRef{}, false, uowErr
+		}
+		if _, err = s.verify(b); err != nil {
 			return scope.ScopeRef{}, false, err
 		}
+		snapshot, err = s.snapshot(ctx, b.Principal, b.Ref)
+		if err == nil && s.sign(snapshot) != b.AuthorityRevision {
+			return scope.ScopeRef{}, false, scope.ErrDenied
+		}
 	}
-	snapshot, err := s.verify(fresh)
 	if err != nil {
 		return scope.ScopeRef{}, false, err
 	}

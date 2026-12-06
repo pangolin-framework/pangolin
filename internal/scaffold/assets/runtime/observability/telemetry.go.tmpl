@@ -8,12 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"regexp"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
@@ -116,6 +117,7 @@ func Start(ctx context.Context, operation string) (context.Context, func(error))
 	ctx, span := t.tracer.Start(ctx, operation)
 	return ctx, func(err error) {
 		defer func() { _ = recover() }() // Telemetry cannot rewrite a confirmed business outcome.
+		defer span.End()
 		result := "succeeded"
 		if err != nil {
 			result = "failed"
@@ -138,7 +140,6 @@ func Start(ctx context.Context, operation string) (context.Context, func(error))
 			}
 		}
 		t.logger.InfoContext(ctx, "operation completed", fields...)
-		span.End()
 	}
 }
 func (t *Telemetry) Job(ctx context.Context, result string, duration time.Duration) {
@@ -174,6 +175,12 @@ type response struct {
 }
 
 func (w *response) WriteHeader(status int) {
+	if status >= 100 && status <= 199 && status != http.StatusSwitchingProtocols {
+		if w.status == 0 {
+			w.ResponseWriter.WriteHeader(status)
+		}
+		return
+	}
 	if w.status == 0 {
 		w.status = status
 		w.ResponseWriter.WriteHeader(status)
@@ -186,7 +193,23 @@ func (w *response) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 func (w *response) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func isNilHandler(h http.Handler) bool {
+	if h == nil {
+		return true
+	}
+	v := reflect.ValueOf(h)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func (t *Telemetry) HTTP(next http.Handler) http.Handler {
+	if isNilHandler(next) {
+		next = http.NotFoundHandler()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := t.Context(Restore(r.Context(), r.Header.Get("traceparent")))
 		ctx = WithOperation(ctx, rand.Text())

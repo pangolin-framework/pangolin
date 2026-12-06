@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ func openStore(t *testing.T) (*defdb.Store, func()) {
 		t.Fatal(err)
 	}
 	d := res.Dialect()
-	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"defs": defdb.MigrationsFor(d.Engine)}), 4800007, 5000000)
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"defs": defdb.MigrationsFor(d.Engine)}), 4800013, 5000000)
 	if err != nil {
 		res.Pool().Close()
 		t.Fatal(err)
@@ -165,4 +166,178 @@ func TestDynamicDefinitionsMultiServicePublishPruneAndCompositeReader(t *testing
 		}
 		_ = st.ApplyNamespaceChanges(ctx, "bad-svc", nil, []definitions.EntryKey{{Kind: kind, Name: "bad"}})
 	}
+}
+
+// --- Regression tests for v0.5.1 audit fixes (DEF-2, DEF-3, DEF-4) ---
+
+type racingStore struct {
+	fpCalls int
+	fp1     string
+	fp2     string
+	entries []definitions.Entry
+}
+
+func (s *racingStore) ListNamespace(context.Context, string) ([]definitions.Entry, error) {
+	return nil, nil
+}
+func (s *racingStore) ApplyNamespaceChanges(context.Context, string, []definitions.Entry, []definitions.EntryKey) error {
+	return nil
+}
+func (s *racingStore) Fingerprint(context.Context) (string, error) {
+	s.fpCalls++
+	if s.fpCalls == 1 {
+		return s.fp1, nil
+	}
+	return s.fp2, nil
+}
+func (s *racingStore) ListAll(context.Context) ([]definitions.Entry, error) {
+	return s.entries, nil
+}
+
+func TestDefinitionsV051AuditRegressions(t *testing.T) {
+	ctx := context.Background()
+	st, cleanup := openStore(t)
+	defer cleanup()
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+	pub, _ := definitions.NewPublisher(st, func() time.Time { return now })
+	reader, _ := definitions.NewCompositeReader(st)
+
+	t.Run("DEF-2_EntryNameValidation", func(t *testing.T) {
+		longName := strings.Repeat("a", 192)
+		for _, bad := range []string{longName, "bad\x00name", "bad\nname", "bad\rname"} {
+			if _, err := pub.PublishNamespace(ctx, "svc-v", definitions.Bundle{
+				Permissions: []policy.PermissionDefinition{{Code: bad}},
+			}); !errors.Is(err, definitions.ErrInvalid) {
+				t.Fatalf("name %q expected ErrInvalid, got %v", bad, err)
+			}
+		}
+		ok191 := strings.Repeat("a", 191)
+		if _, err := pub.PublishNamespace(ctx, "svc-v", definitions.Bundle{
+			Permissions: []policy.PermissionDefinition{{Code: ok191}},
+		}); err != nil {
+			t.Fatalf("191-char name should succeed: %v", err)
+		}
+		// Clean up
+		_, _ = pub.PublishNamespace(ctx, "svc-v", definitions.Bundle{})
+	})
+
+	t.Run("DEF-4_TrimmedNamesSortedScopeKindsAndCanonicalSettingJSON", func(t *testing.T) {
+		minVal := int64(1)
+		maxVal := int64(10)
+		b1 := definitions.Bundle{
+			Permissions: []policy.PermissionDefinition{
+				{Code: "  orders.edit  ", Group: "orders", AllowedScopeKinds: []string{"tenant", "org.enterprise", "org.organization"}},
+			},
+			Settings: []definitions.SettingMetadata{
+				{Key: "  orders.cfg  ", Default: json.RawMessage(` { "b" : 2 , "a" : 1 } `)},
+				{Key: "orders.empty_default", Default: json.RawMessage("   ")},
+			},
+			Features: []features.FeatureDefinition{
+				{Name: "  orders.feat  ", Group: "orders", Kind: features.Numeric, DefaultValue: "5", Min: &minVal, Max: &maxVal, Options: []string{"1", "5"}},
+			},
+			I18n: []i18n.Resource{
+				{Name: "  orders_i18n  ", VirtualPath: "locales/orders", DefaultLocale: "en", BaseResources: []string{"common"}},
+			},
+		}
+		origScopes := append([]string(nil), b1.Permissions[0].AllowedScopeKinds...)
+		res1, err := pub.PublishNamespace(ctx, "svc-canon", b1)
+		if err != nil || res1.Skipped || res1.Upserted != 5 {
+			t.Fatalf("publish 1: %+v %v", res1, err)
+		}
+		// Caller slice MUST NOT be mutated!
+		if b1.Permissions[0].AllowedScopeKinds[0] != origScopes[0] {
+			t.Fatalf("caller AllowedScopeKinds was mutated in place: %v", b1.Permissions[0].AllowedScopeKinds)
+		}
+
+		// Reordered AllowedScopeKinds + differently-formatted equivalent JSON MUST produce identical hash & Skip!
+		b2 := definitions.Bundle{
+			Permissions: []policy.PermissionDefinition{
+				{Code: "orders.edit", Group: "orders", AllowedScopeKinds: []string{"org.organization", "tenant", "org.enterprise"}},
+			},
+			Settings: []definitions.SettingMetadata{
+				{Key: "orders.cfg", Default: json.RawMessage(`{"a":1,"b":2}`)},
+				{Key: "orders.empty_default"},
+			},
+			Features: []features.FeatureDefinition{
+				{Name: "orders.feat", Group: "orders", Kind: features.Numeric, DefaultValue: "5", Min: &minVal, Max: &maxVal, Options: []string{"1", "5"}},
+			},
+			I18n: []i18n.Resource{
+				{Name: "orders_i18n", VirtualPath: "locales/orders", DefaultLocale: "en", BaseResources: []string{"common"}},
+			},
+		}
+		res2, err := pub.PublishNamespace(ctx, "svc-canon", b2)
+		if err != nil || !res2.Skipped || res2.Hash != res1.Hash {
+			t.Fatalf("re-publish with canonical equivalent bundle must skip: res2=%+v err=%v", res2, err)
+		}
+
+		// Verify trimmed names were written back onto marshaled payloads!
+		cat, err := reader.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cat.Permissions[0].Code != "orders.edit" ||
+			cat.Settings[0].Key != "orders.cfg" ||
+			cat.Features[0].Name != "orders.feat" ||
+			cat.I18n[0].Name != "orders_i18n" {
+			t.Fatalf("trimmed names not persisted in payloads: %+v", cat)
+		}
+
+		// Malformed & trailing JSON in SettingMetadata.Default rejected with ErrInvalid.
+		for _, badJSON := range []string{`{invalid`, `{"a":1} trailing`} {
+			if _, err := pub.PublishNamespace(ctx, "svc-badjson", definitions.Bundle{
+				Settings: []definitions.SettingMetadata{{Key: "k", Default: json.RawMessage(badJSON)}},
+			}); !errors.Is(err, definitions.ErrInvalid) {
+				t.Fatalf("bad default JSON %q expected ErrInvalid, got %v", badJSON, err)
+			}
+		}
+
+		// DEF-3: Deep clone cache isolation (mutating returned slices/pointers must not corrupt cached snapshot!).
+		cat.Namespaces[0] = "MUTATED"
+		cat.Permissions[0].AllowedScopeKinds[0] = "MUTATED"
+		cat.Settings[0].Default[0] = 'X'
+		*cat.Features[0].Min = 999
+		cat.Features[0].Options[0] = "MUTATED"
+		cat.I18n[0].BaseResources[0] = "MUTATED"
+
+		catAgain, err := reader.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if catAgain.Namespaces[0] == "MUTATED" ||
+			catAgain.Permissions[0].AllowedScopeKinds[0] == "MUTATED" ||
+			catAgain.Settings[0].Default[0] == 'X' ||
+			*catAgain.Features[0].Min == 999 ||
+			catAgain.Features[0].Options[0] == "MUTATED" ||
+			catAgain.I18n[0].BaseResources[0] == "MUTATED" {
+			t.Fatalf("cache was corrupted by caller mutation: %+v", catAgain)
+		}
+	})
+
+	t.Run("DEF-3_SnapshotFingerprintNeverDivergesAndDeterministicCrossServiceOrder", func(t *testing.T) {
+		// Store returns stale fp1 before ListAll returns entries with two services sharing "shared.perm" in reverse order!
+		entries := []definitions.Entry{
+			{ServiceNamespace: "svc-b", Kind: definitions.KindPermission, Name: "shared.perm", ContentHash: "hb", PayloadJSON: `{"code":"shared.perm","display_name":"from-b"}`},
+			{ServiceNamespace: "svc-a", Kind: definitions.KindPermission, Name: "shared.perm", ContentHash: "ha", PayloadJSON: `{"code":"shared.perm","display_name":"from-a"}`},
+		}
+		rs := &racingStore{fp1: "stale-pre-list-fp", fp2: "stale-pre-list-fp", entries: entries}
+		rRace, _ := definitions.NewCompositeReader(rs)
+		cat, err := rRace.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Returned fingerprint MUST match actual entries (NOT stale "stale-pre-list-fp")!
+		if cat.Fingerprint == "stale-pre-list-fp" || cat.Fingerprint == "" {
+			t.Fatalf("fingerprint diverged from snapshot: %q", cat.Fingerprint)
+		}
+		// Cross-service duplicate names must be ordered deterministically by ServiceNamespace (svc-a before svc-b)!
+		if len(cat.Permissions) != 2 || cat.Permissions[0].DisplayName != "from-a" || cat.Permissions[1].DisplayName != "from-b" {
+			t.Fatalf("expected deterministic (svc-a, svc-b) order, got %+v", cat.Permissions)
+		}
+		// Next read with matching actual fingerprint hits cache!
+		rs.fp2 = cat.Fingerprint
+		cat2, err := rRace.Read(ctx)
+		if err != nil || cat2.Fingerprint != cat.Fingerprint {
+			t.Fatalf("expected cache hit with actual fingerprint: %+v %v", cat2, err)
+		}
+	})
 }

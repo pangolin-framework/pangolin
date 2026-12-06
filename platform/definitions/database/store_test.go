@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,9 +18,13 @@ import (
 
 func TestDefinitionsStoreSQLite(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(defdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(defdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("migrations %s: %v %v", eng, entries, err)
 		}
+	}
+	mysqlMig, err := fs.ReadFile(defdb.MigrationsFor(dbport.EngineMySQL), "4800013_definitions_v051.sql")
+	if err != nil || !strings.Contains(string(mysqlMig), "utf8mb4_bin") {
+		t.Fatalf("expected mysql v051 utf8mb4_bin migration, got %q %v", string(mysqlMig), err)
 	}
 	if _, err := defdb.NewStore(nil, dbport.SQLiteDialect); !errors.Is(err, definitions.ErrInvalid) {
 		t.Fatal(err)
@@ -30,7 +35,7 @@ func TestDefinitionsStoreSQLite(t *testing.T) {
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"defs": defdb.MigrationsFor(d.Engine)}), 4800007, 5000000)
+	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"defs": defdb.MigrationsFor(d.Engine)}), 4800013, 5000000)
 	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "defs", Directory: "defs"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -83,5 +88,10 @@ func TestDefinitionsStoreSQLite(t *testing.T) {
 	}
 	if err := st2.ApplyNamespaceChanges(ctx, "svc", nil, []definitions.EntryKey{{Kind: definitions.KindPermission, Name: "p1"}}); err == nil {
 		t.Fatal("expected SQL error on unmigrated delete")
+	}
+	// Exercise MySQL dialect UPSERT branch (ON DUPLICATE KEY UPDATE) via unmigrated sqlite DB (expected syntax/table error).
+	stMySQL, _ := defdb.NewStore(res2.Pool(), dbport.MySQLDialect)
+	if err := stMySQL.ApplyNamespaceChanges(ctx, "svc", []definitions.Entry{e}, nil); err == nil {
+		t.Fatal("expected SQL error for MySQL dialect statement on unmigrated sqlite")
 	}
 }

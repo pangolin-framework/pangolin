@@ -266,9 +266,6 @@ func (l *memLease) Release(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	l.locker.mu.Lock()
 	defer l.locker.mu.Unlock()
 	l.mu.Lock()

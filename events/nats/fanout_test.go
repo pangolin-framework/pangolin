@@ -80,8 +80,9 @@ func TestSubscribeLiveGuards(t *testing.T) {
 	if sub == nil || sub.name == "" {
 		t.Fatal("live consumer not allocated")
 	}
-	// The stub has no server-side pull subscription: Close relays the
+	// Stub returns a non-nil pullSub whose Unsubscribe fails -> Close relays the
 	// unsubscribe failure instead of masking it.
+	sub.sub = &stubPullSub{unsubErr: errors.New("unsubscribe failed")}
 	if err := sub.Close(context.Background()); err == nil {
 		t.Fatal("close masked the failed unsubscribe")
 	}

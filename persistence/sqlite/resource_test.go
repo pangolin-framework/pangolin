@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -305,3 +307,247 @@ func TestConcurrentFileWritesRespectDefaultBusyTimeout(t *testing.T) {
 		t.Fatalf("committed rows = %d, want %d", count, workers*perWorker)
 	}
 }
+
+func TestWithDefaultPragmasStripsForeignKeyBypassesAndIgnoresPathSubstrings(t *testing.T) {
+	// 1. Malformed query fails closed.
+	if _, err := Open(Config{Path: filepath.Join(t.TempDir(), "bad.db") + "?%zz"}); !errors.Is(err, uow.ErrOptionsInvalid) {
+		t.Fatalf("malformed query accepted: %v", err)
+	}
+
+	// 2. Adversarial DSNs attempting to disable foreign_keys via _fk, _foreign_keys,
+	// or _pragma MUST all still enforce PRAGMA foreign_keys = 1 on real SQLite.
+	adversarialQueries := []string{
+		"?_fk=0",
+		"?_foreign_keys=0",
+		"?_FK=off&_FOREIGN_KEYS=false",
+		"?_pragma=foreign_keys(0)",
+		"?_pragma=foreign_keys=off",
+		"?_pragma=FOREIGN_KEYS(OFF)",
+		"?_pragma=main.foreign_keys=0",
+		"?_fk=0&_foreign_keys=0&_pragma=foreign_keys(0)&_pragma=foreign_keys=off&_pragma=temp_store(memory)",
+	}
+	for i, qs := range adversarialQueries {
+		t.Run(fmt.Sprintf("adv-%d", i), func(t *testing.T) {
+			r, err := Open(Config{Path: filepath.Join(t.TempDir(), "adv.db") + qs, MaxOpen: 2})
+			if err != nil {
+				t.Fatalf("Open(%s): %v", qs, err)
+			}
+			defer func() { _ = r.Pool().Close() }()
+			var fk int
+			if err := r.Pool().QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+				t.Fatalf("foreign_keys bypassed by %s: fk=%d err=%v", qs, fk, err)
+			}
+			if _, err := r.Pool().Exec("CREATE TABLE p(id TEXT PRIMARY KEY); CREATE TABLE c(pid TEXT REFERENCES p(id));"); err != nil {
+				t.Fatalf("schema: %v", err)
+			}
+			if _, err := r.Pool().Exec("INSERT INTO c(pid) VALUES('missing-parent')"); err == nil {
+				t.Fatalf("foreign key violation accepted under %s", qs)
+			}
+		})
+	}
+
+	// 3. Path containing "busy_timeout" and "journal_mode" must NOT prevent query defaults.
+	trickyDir := filepath.Join(t.TempDir(), "busy_timeout_journal_mode")
+	if err := os.MkdirAll(trickyDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	rPath, err := Open(Config{Path: filepath.Join(trickyDir, "app.db")})
+	if err != nil {
+		t.Fatalf("Open tricky path: %v", err)
+	}
+	defer func() { _ = rPath.Pool().Close() }()
+	if rPath.Pool().Stats().MaxOpenConnections != defaultFileMaxOpen {
+		t.Fatalf("default file MaxOpen = %d, want %d", rPath.Pool().Stats().MaxOpenConnections, defaultFileMaxOpen)
+	}
+	var timeout int
+	if err := rPath.Pool().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 5000 {
+		t.Fatalf("busy_timeout not defaulted for tricky path: got %d err=%v", timeout, err)
+	}
+	var jmode string
+	if err := rPath.Pool().QueryRow("PRAGMA journal_mode").Scan(&jmode); err != nil || !strings.EqualFold(jmode, "wal") {
+		t.Fatalf("journal_mode not defaulted to WAL for tricky path: got %q err=%v", jmode, err)
+	}
+
+	// 4. Caller-supplied query pragmas for busy_timeout and journal_mode are respected.
+	rCustom, err := Open(Config{Path: filepath.Join(t.TempDir(), "custom.db") + "?_pragma=busy_timeout(1234)&_pragma=main.journal_mode(DELETE)"})
+	if err != nil {
+		t.Fatalf("Open custom pragmas: %v", err)
+	}
+	defer func() { _ = rCustom.Pool().Close() }()
+	if err := rCustom.Pool().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 1234 {
+		t.Fatalf("custom busy_timeout = %d, want 1234 (err=%v)", timeout, err)
+	}
+	if err := rCustom.Pool().QueryRow("PRAGMA journal_mode").Scan(&jmode); err != nil || !strings.EqualFold(jmode, "delete") {
+		t.Fatalf("custom journal_mode = %q, want delete (err=%v)", jmode, err)
+	}
+
+	// 5. Shorthand _busy_timeout and _journal_mode query params are also respected.
+	rShort, err := Open(Config{Path: filepath.Join(t.TempDir(), "short.db") + "?_busy_timeout=2345&_journal_mode=TRUNCATE"})
+	if err != nil {
+		t.Fatalf("Open shorthand pragmas: %v", err)
+	}
+	defer func() { _ = rShort.Pool().Close() }()
+	if err := rShort.Pool().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 2345 {
+		t.Fatalf("shorthand busy_timeout = %d, want 2345 (err=%v)", timeout, err)
+	}
+	if err := rShort.Pool().QueryRow("PRAGMA journal_mode").Scan(&jmode); err != nil || !strings.EqualFold(jmode, "truncate") {
+		t.Fatalf("shorthand journal_mode = %q, want truncate (err=%v)", jmode, err)
+	}
+}
+
+func TestConcurrentReadThenWriteAndNestedRequiresNewOnFileSQLite(t *testing.T) {
+	r, err := Open(Config{Path: filepath.Join(t.TempDir(), "rw_nested.db"), MaxOpen: 6})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = r.Pool().Close() }()
+
+	ctx := context.Background()
+	if _, err := r.Pool().ExecContext(ctx, "CREATE TABLE counter(id INTEGER PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO counter VALUES(1, 0);"); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+
+	m, err := uow.NewManager(r, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         50 * time.Millisecond,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	resolver := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{ID: "alice", Kind: "user"}, "tenant-a", true
+	})
+	boundCtx, err := resolver.Bind(ctx, scope.ScopeRef{TenantID: "tenant-a", Kind: "tenant", ID: "tenant-a"})
+	if err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+
+	// 1. Concurrent read-then-write UOWs serialize cleanly with zero SQLITE_BUSY upgrades.
+	const workers, iters = 8, 8
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, workers*iters)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < iters; i++ {
+				err := m.Within(boundCtx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+					ex, err := database.Current(c)
+					if err != nil {
+						return err
+					}
+					var cur int
+					if err := ex.QueryRow(c, "SELECT v FROM counter WHERE id = 1").Scan(&cur); err != nil {
+						return err
+					}
+					_, err = ex.Exec(c, "UPDATE counter SET v = ? WHERE id = 1", cur+1)
+					return err
+				})
+				if err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent read-then-write failed: %v", err)
+	}
+	var total int
+	if err := r.Pool().QueryRowContext(ctx, "SELECT v FROM counter WHERE id = 1").Scan(&total); err != nil {
+		t.Fatalf("query total: %v", err)
+	}
+	if total != workers*iters {
+		t.Fatalf("counter = %d, want %d", total, workers*iters)
+	}
+
+	// 2. Nested RequiresNew ReadWrite inside parent ReadWrite commits independently of parent rollback.
+	sentinel := errors.New("rollback-parent")
+	err = m.Within(boundCtx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		if err := m.Within(c, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew}, func(child context.Context) error {
+			ex, err := database.Current(child)
+			if err != nil {
+				return err
+			}
+			_, err = ex.Exec(child, "UPDATE counter SET v = v + 10 WHERE id = 1")
+			return err
+		}); err != nil {
+			return err
+		}
+		ex, err := database.Current(c)
+		if err != nil {
+			return err
+		}
+		if _, err := ex.Exec(c, "UPDATE counter SET v = v + 100 WHERE id = 1"); err != nil {
+			return err
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected parent rollback sentinel, got %v", err)
+	}
+	if err := r.Pool().QueryRowContext(ctx, "SELECT v FROM counter WHERE id = 1").Scan(&total); err != nil {
+		t.Fatalf("query total after nested RequiresNew: %v", err)
+	}
+	if total != workers*iters+10 {
+		t.Fatalf("counter after nested RequiresNew = %d, want %d", total, workers*iters+10)
+	}
+
+	// 3. Blocked ReadWrite waiter respects context cancellation without leaking write semaphore.
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	doneHolder := make(chan error, 1)
+	go func() {
+		doneHolder <- m.Within(boundCtx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+	shortCtx, cancel := context.WithTimeout(boundCtx, 30*time.Millisecond)
+	defer cancel()
+	if err := m.Within(shortCtx, uow.Options{Mode: uow.ReadWrite}, func(context.Context) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while writer holds lock, got %v", err)
+	}
+	close(release)
+	if err := <-doneHolder; err != nil {
+		t.Fatalf("holder failed: %v", err)
+	}
+
+	// 4. Begin error releases writeSem cleanly; writeLockTx delegates Release & CommitFailureOutcome.
+	if _, _, err := r.Begin(context.Background(), uow.EffectiveOptions{Mode: uow.ReadWrite, Transactional: true, DatabaseKey: r.DatabaseKey()}); !errors.Is(err, uow.ErrResourceMismatch) {
+		t.Fatalf("expected ErrResourceMismatch on missing scope, got %v", err)
+	}
+	// Verify writeLockTx fallback methods when inner tx is minimal.
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{}
+	wt := &writeLockTx{inner: stubMinimalTx{}, sem: sem}
+	if err := wt.Prepare(ctx); err != nil {
+		t.Fatalf("minimal Prepare: %v", err)
+	}
+	if wt.CommitFailureOutcome(errors.New("x")) != uow.Unknown {
+		t.Fatalf("minimal CommitFailureOutcome not Unknown")
+	}
+	if err := wt.Release(ctx); err != nil {
+		t.Fatalf("minimal Release: %v", err)
+	}
+	select {
+	case sem <- struct{}{}:
+		<-sem
+	default:
+		t.Fatalf("writeLockTx.Release did not release semaphore")
+	}
+}
+
+type stubMinimalTx struct{}
+
+func (stubMinimalTx) Commit(context.Context) error   { return nil }
+func (stubMinimalTx) Rollback(context.Context) error { return nil }

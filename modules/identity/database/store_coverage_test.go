@@ -180,12 +180,12 @@ func TestStoreAccountsAndTOTPCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// UpdateLastTOTPStep: increases forward, ignores non-increasing step
+	// UpdateLastTOTPStep: increases forward, rejects non-increasing step (replay guard)
 	if err := store.UpdateLastTOTPStep(ctx, "t1", a1.ID, 105); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateLastTOTPStep(ctx, "t1", a1.ID, 102); err != nil {
-		t.Fatal(err)
+	if err := store.UpdateLastTOTPStep(ctx, "t1", a1.ID, 102); !errors.Is(err, modid.ErrInvalidTOTP) {
+		t.Fatalf("UpdateLastTOTPStep replay = %v, want ErrInvalidTOTP", err)
 	}
 	got, err = store.GetAccount(ctx, "t1", a1.ID)
 	if err != nil || !got.TOTPEnabled || got.LastTOTPStep != 105 {
@@ -269,9 +269,27 @@ func TestStoreSessionsRefreshAndEventsCoverage(t *testing.T) {
 		t.Fatal("expected s1 revoked when keepSessionID is empty")
 	}
 
+	// Create an active session s4 for refresh token rotation tests (s1..s3 are revoked above).
+	s4 := modid.Session{ID: "ses_4", AccountID: acc.ID, TenantID: "t1", AccountRevision: 1, TokenHash: "sh4", ClientIP: "4.4.4.4", UserAgent: "ua4", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0, LastSeenAt: t0}
+	s5 := modid.Session{ID: "ses_5", AccountID: acc.ID, TenantID: "t1", AccountRevision: 1, TokenHash: "sh5", ClientIP: "5.5.5.5", UserAgent: "ua5", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0, LastSeenAt: t0}
+	if err := store.CreateSession(ctx, s4); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, s5); err != nil {
+		t.Fatal(err)
+	}
+
 	// Refresh tokens
-	rt1 := modid.RefreshToken{ID: "rt_1", FamilyID: "fam_1", AccountID: acc.ID, TenantID: "t1", SessionID: s1.ID, TokenHash: "rh1", ExpiresAt: t0.Add(time.Hour), CreatedAt: t0}
-	rt2 := modid.RefreshToken{ID: "rt_2", FamilyID: "fam_2", AccountID: acc.ID, TenantID: "t1", SessionID: s2.ID, TokenHash: "rh2", ExpiresAt: t0.Add(time.Hour), CreatedAt: t0}
+	rtRevokedSess := modid.RefreshToken{ID: "rt_rev_sess", FamilyID: "fam_rev", AccountID: acc.ID, TenantID: "t1", SessionID: s1.ID, AccountRevision: 1, TokenHash: "rh_rev", ExpiresAt: t0.Add(time.Hour), CreatedAt: t0}
+	if err := store.CreateRefreshToken(ctx, rtRevokedSess); err != nil {
+		t.Fatal(err)
+	}
+	if rotated, err := store.MarkRefreshTokenUsedAndInsert(ctx, rtRevokedSess.ID, t0.Add(time.Minute), modid.RefreshToken{ID: "rt_rev_next", FamilyID: "fam_rev", AccountID: acc.ID, TenantID: "t1", SessionID: s1.ID, TokenHash: "rh_rev2", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0}); !errors.Is(err, modid.ErrSessionRevoked) || rotated {
+		t.Fatalf("rotate on revoked session = (%v, %v), want (false, ErrSessionRevoked)", rotated, err)
+	}
+
+	rt1 := modid.RefreshToken{ID: "rt_1", FamilyID: "fam_1", AccountID: acc.ID, TenantID: "t1", SessionID: s4.ID, AccountRevision: 1, TokenHash: "rh1", ExpiresAt: t0.Add(time.Hour), CreatedAt: t0}
+	rt2 := modid.RefreshToken{ID: "rt_2", FamilyID: "fam_2", AccountID: acc.ID, TenantID: "t1", SessionID: s5.ID, AccountRevision: 1, TokenHash: "rh2", ExpiresAt: t0.Add(time.Hour), CreatedAt: t0}
 	if err := store.CreateRefreshToken(ctx, rt1); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +301,7 @@ func TestStoreSessionsRefreshAndEventsCoverage(t *testing.T) {
 	}
 
 	// Rotate rt1 -> rt1b
-	rt1b := modid.RefreshToken{ID: "rt_1b", FamilyID: "fam_1", AccountID: acc.ID, TenantID: "t1", SessionID: s1.ID, TokenHash: "rh1b", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0.Add(time.Minute)}
+	rt1b := modid.RefreshToken{ID: "rt_1b", FamilyID: "fam_1", AccountID: acc.ID, TenantID: "t1", SessionID: s4.ID, AccountRevision: 1, TokenHash: "rh1b", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0.Add(time.Minute)}
 	rotated, err := store.MarkRefreshTokenUsedAndInsert(ctx, rt1.ID, t0.Add(time.Minute), rt1b)
 	if err != nil || !rotated {
 		t.Fatalf("MarkRefreshTokenUsedAndInsert = (%v, %v)", rotated, err)
@@ -294,7 +312,7 @@ func TestStoreSessionsRefreshAndEventsCoverage(t *testing.T) {
 		t.Fatalf("used RefreshToken = (%+v, %v)", usedRT, err)
 	}
 	// Rotating already-used rt1 returns (false, nil)
-	rotated, err = store.MarkRefreshTokenUsedAndInsert(ctx, rt1.ID, t0.Add(2*time.Minute), modid.RefreshToken{ID: "rt_1c", FamilyID: "fam_1", AccountID: acc.ID, TenantID: "t1", SessionID: s1.ID, TokenHash: "rh1c", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0})
+	rotated, err = store.MarkRefreshTokenUsedAndInsert(ctx, rt1.ID, t0.Add(2*time.Minute), modid.RefreshToken{ID: "rt_1c", FamilyID: "fam_1", AccountID: acc.ID, TenantID: "t1", SessionID: s4.ID, TokenHash: "rh1c", ExpiresAt: t0.Add(2 * time.Hour), CreatedAt: t0})
 	if err != nil || rotated {
 		t.Fatalf("re-rotate used token = (%v, %v), want (false, nil)", rotated, err)
 	}
@@ -303,14 +321,14 @@ func TestStoreSessionsRefreshAndEventsCoverage(t *testing.T) {
 		t.Fatalf("duplicate next ID = (%v, %v), want error", rotated, err)
 	}
 
-	// RevokeAccountRefreshTokens keeping s1 (revokes rt2, keeps rt1b)
-	if err := store.RevokeAccountRefreshTokens(ctx, "t1", acc.ID, s1.ID); err != nil {
+	// RevokeAccountRefreshTokens keeping s4 (revokes rt2, keeps rt1b)
+	if err := store.RevokeAccountRefreshTokens(ctx, "t1", acc.ID, s4.ID); err != nil {
 		t.Fatal(err)
 	}
 	gotRT1b, _ := store.GetRefreshTokenByHash(ctx, rt1b.TokenHash)
 	gotRT2, _ := store.GetRefreshTokenByHash(ctx, rt2.TokenHash)
 	if gotRT1b.Revoked || !gotRT2.Revoked {
-		t.Fatalf("after RevokeAccountRefreshTokens(keep s1): rt1b=%v rt2=%v", gotRT1b.Revoked, gotRT2.Revoked)
+		t.Fatalf("after RevokeAccountRefreshTokens(keep s4): rt1b=%v rt2=%v", gotRT1b.Revoked, gotRT2.Revoked)
 	}
 	// RevokeAccountRefreshTokens with empty keepSessionID revokes all
 	if err := store.RevokeAccountRefreshTokens(ctx, "t1", acc.ID, ""); err != nil {

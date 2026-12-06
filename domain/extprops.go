@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"math/big"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,7 +35,14 @@ func NewExtraProperties(initial map[string]any) ExtraProperties {
 	}
 	cp := make(map[string]any, len(initial))
 	for k, v := range initial {
-		cp[k] = cloneValue(v)
+		tk := strings.TrimSpace(k)
+		if tk == "" || v == nil {
+			continue
+		}
+		cp[tk] = cloneValue(v)
+	}
+	if len(cp) == 0 {
+		return ExtraProperties{}
 	}
 	return ExtraProperties{values: cp}
 }
@@ -170,6 +180,9 @@ func (e ExtraProperties) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON decodes a JSON object into ExtraProperties preserving exact integer numbers.
 func (e *ExtraProperties) UnmarshalJSON(data []byte) error {
+	if e == nil {
+		return fmt.Errorf("%w: nil ExtraProperties receiver", ErrInvalidExtension)
+	}
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" || trimmed == "null" {
 		e.values = nil
@@ -181,24 +194,102 @@ func (e *ExtraProperties) UnmarshalJSON(data []byte) error {
 	if err := dec.Decode(&m); err != nil {
 		return err
 	}
-	e.values = m
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("%w: trailing JSON data", ErrInvalidExtension)
+	}
+	if len(m) == 0 {
+		e.values = nil
+		return nil
+	}
+	cleaned := make(map[string]any, len(m))
+	for k, v := range m {
+		tk := strings.TrimSpace(k)
+		if tk == "" || v == nil {
+			continue
+		}
+		cleaned[tk] = v
+	}
+	if len(cleaned) == 0 {
+		e.values = nil
+		return nil
+	}
+	e.values = cleaned
 	return nil
 }
 
 func cloneValue(v any) any {
+	if v == nil {
+		return nil
+	}
 	switch tv := v.(type) {
 	case map[string]any:
+		if tv == nil {
+			return map[string]any(nil)
+		}
 		cp := make(map[string]any, len(tv))
 		for k, val := range tv {
 			cp[k] = cloneValue(val)
 		}
 		return cp
 	case []any:
+		if tv == nil {
+			return []any(nil)
+		}
 		cp := make([]any, len(tv))
 		for i, val := range tv {
 			cp[i] = cloneValue(val)
 		}
 		return cp
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v
+		}
+		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			elem := rv.Index(i)
+			if elem.CanInterface() {
+				cloned := cloneValue(elem.Interface())
+				if cloned != nil {
+					cv := reflect.ValueOf(cloned)
+					if cv.Type().AssignableTo(cp.Type().Elem()) {
+						cp.Index(i).Set(cv)
+						continue
+					}
+				} else {
+					continue
+				}
+			}
+			cp.Index(i).Set(elem)
+		}
+		return cp.Interface()
+	case reflect.Map:
+		if rv.IsNil() {
+			return v
+		}
+		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			mk := iter.Key()
+			mv := iter.Value()
+			if mv.CanInterface() {
+				cloned := cloneValue(mv.Interface())
+				if cloned != nil {
+					cv := reflect.ValueOf(cloned)
+					if cv.Type().AssignableTo(cp.Type().Elem()) {
+						cp.SetMapIndex(mk, cv)
+						continue
+					}
+				} else {
+					cp.SetMapIndex(mk, reflect.Zero(cp.Type().Elem()))
+					continue
+				}
+			}
+			cp.SetMapIndex(mk, mv)
+		}
+		return cp.Interface()
 	default:
 		return v
 	}
@@ -220,6 +311,10 @@ func asInt64(v any) (int64, bool) {
 		if uint64(tv) <= math.MaxInt64 {
 			return int64(tv), true
 		}
+	case uint8:
+		return int64(tv), true
+	case uint16:
+		return int64(tv), true
 	case uint32:
 		return int64(tv), true
 	case uint64:
@@ -231,7 +326,7 @@ func asInt64(v any) (int64, bool) {
 			return i, true
 		}
 	case float64:
-		if !math.IsNaN(tv) && !math.IsInf(tv, 0) && math.Trunc(tv) == tv && tv >= math.MinInt64 && tv <= math.MaxInt64 {
+		if !math.IsNaN(tv) && !math.IsInf(tv, 0) && math.Trunc(tv) == tv && tv >= -9223372036854775808.0 && tv < 9223372036854775808.0 {
 			return int64(tv), true
 		}
 	}
@@ -241,13 +336,16 @@ func asInt64(v any) (int64, bool) {
 func asFloat64(v any) (float64, bool) {
 	switch tv := v.(type) {
 	case float32:
-		return float64(tv), true
+		f := float64(tv)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
 	case float64:
 		if !math.IsNaN(tv) && !math.IsInf(tv, 0) {
 			return tv, true
 		}
 	case json.Number:
-		if f, err := strconv.ParseFloat(tv.String(), 64); err == nil {
+		if f, err := strconv.ParseFloat(tv.String(), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return f, true
 		}
 	default:
@@ -320,6 +418,34 @@ func NewExtensionManager() *ExtensionManager {
 	}
 }
 
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func clonePropertyDefinition(d PropertyDefinition) PropertyDefinition {
+	d.MinLength = cloneIntPtr(d.MinLength)
+	d.MaxLength = cloneIntPtr(d.MaxLength)
+	d.MinValue = cloneFloat64Ptr(d.MinValue)
+	d.MaxValue = cloneFloat64Ptr(d.MaxValue)
+	if d.Enum != nil {
+		d.Enum = append([]string(nil), d.Enum...)
+	}
+	d.Default = cloneValue(d.Default)
+	return d
+}
+
 // Register declares an extension property on entityType.
 func (m *ExtensionManager) Register(entityType string, def PropertyDefinition) error {
 	if m == nil {
@@ -338,9 +464,16 @@ func (m *ExtensionManager) Register(entityType string, def PropertyDefinition) e
 	if def.MinLength != nil && def.MaxLength != nil && *def.MinLength > *def.MaxLength {
 		return fmt.Errorf("%w: minLength > maxLength", ErrInvalidExtension)
 	}
+	if def.MinValue != nil && (math.IsNaN(*def.MinValue) || math.IsInf(*def.MinValue, 0)) {
+		return fmt.Errorf("%w: minValue must be finite", ErrInvalidExtension)
+	}
+	if def.MaxValue != nil && (math.IsNaN(*def.MaxValue) || math.IsInf(*def.MaxValue, 0)) {
+		return fmt.Errorf("%w: maxValue must be finite", ErrInvalidExtension)
+	}
 	if def.MinValue != nil && def.MaxValue != nil && *def.MinValue > *def.MaxValue {
 		return fmt.Errorf("%w: minValue > maxValue", ErrInvalidExtension)
 	}
+	def = clonePropertyDefinition(def)
 	if def.Default != nil {
 		if msg := validatePropValue(def, def.Default); msg != "" {
 			return fmt.Errorf("%w: invalid default for %q: %s", ErrInvalidExtension, def.Name, msg)
@@ -368,7 +501,7 @@ func (m *ExtensionManager) Definitions(entityType string) []PropertyDefinition {
 	defs := m.entities[strings.TrimSpace(entityType)]
 	out := make([]PropertyDefinition, 0, len(defs))
 	for _, d := range defs {
-		out = append(out, d)
+		out = append(out, clonePropertyDefinition(d))
 	}
 	m.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -431,7 +564,14 @@ func (m *ExtensionManager) ValidateExtraProperties(entityType string, props Extr
 	return nil
 }
 
+func cmpInt64Float64(i int64, bound float64) int {
+	bi := new(big.Float).SetPrec(128).SetInt64(i)
+	bf := new(big.Float).SetPrec(128).SetFloat64(bound)
+	return bi.Cmp(bf)
+}
+
 func validatePropValue(d PropertyDefinition, val any) string {
+	var normalized any = val
 	switch d.Type {
 	case PropString:
 		s, ok := val.(string)
@@ -447,18 +587,19 @@ func validatePropValue(d PropertyDefinition, val any) string {
 		if len(d.Enum) > 0 && !slices.Contains(d.Enum, s) {
 			return fmt.Sprintf("must be one of %v", d.Enum)
 		}
+		normalized = s
 	case PropInt64:
 		i, ok := asInt64(val)
 		if !ok {
 			return "must be an integer"
 		}
-		f := float64(i)
-		if d.MinValue != nil && f < *d.MinValue {
+		if d.MinValue != nil && cmpInt64Float64(i, *d.MinValue) < 0 {
 			return fmt.Sprintf("must be >= %v", *d.MinValue)
 		}
-		if d.MaxValue != nil && f > *d.MaxValue {
+		if d.MaxValue != nil && cmpInt64Float64(i, *d.MaxValue) > 0 {
 			return fmt.Sprintf("must be <= %v", *d.MaxValue)
 		}
+		normalized = i
 	case PropFloat:
 		f, ok := asFloat64(val)
 		if !ok {
@@ -470,13 +611,16 @@ func validatePropValue(d PropertyDefinition, val any) string {
 		if d.MaxValue != nil && f > *d.MaxValue {
 			return fmt.Sprintf("must be <= %v", *d.MaxValue)
 		}
+		normalized = f
 	case PropBool:
-		if _, ok := val.(bool); !ok {
+		b, ok := val.(bool)
+		if !ok {
 			return "must be a boolean"
 		}
+		normalized = b
 	}
 	if d.Validator != nil {
-		if err := d.Validator(val); err != nil {
+		if err := d.Validator(normalized); err != nil {
 			return err.Error()
 		}
 	}

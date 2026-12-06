@@ -4,12 +4,14 @@ package local
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/platform/blob"
@@ -32,29 +34,69 @@ func New(rootDir string) (*Provider, error) {
 	if err := os.MkdirAll(abs, 0o750); err != nil {
 		return nil, err
 	}
-	return &Provider{root: abs}, nil
+	realRoot, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+	r, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.Close()
+	return &Provider{root: realRoot}, nil
 }
 
-func (p *Provider) resolvePath(key string) (string, error) {
-	if strings.TrimSpace(key) == "" || strings.ContainsRune(key, 0) || strings.Contains(key, "\\") {
+func validateRelKey(key string) (string, error) {
+	if strings.TrimSpace(key) == "" ||
+		strings.ContainsRune(key, 0) ||
+		strings.Contains(key, "\\") ||
+		strings.HasPrefix(key, "/") ||
+		strings.HasSuffix(key, "/") ||
+		filepath.VolumeName(key) != "" {
 		return "", blob.ErrInvalid
 	}
-	clean := path.Clean("/" + key)
-	rel := strings.TrimPrefix(clean, "/")
-	if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
-		return "", blob.ErrInvalid
-	}
-	// Reject raw traversal segments explicitly.
 	for _, seg := range strings.Split(key, "/") {
 		if seg == ".." || seg == "." || seg == "" {
 			return "", blob.ErrInvalid
 		}
 	}
-	full := filepath.Join(p.root, filepath.FromSlash(rel))
-	if !strings.HasPrefix(full, p.root+string(filepath.Separator)) {
-		return "", blob.ErrInvalid
+	return path.Clean(key), nil
+}
+
+func isWithinRoot(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
 	}
-	return full, nil
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (p *Provider) renameConfined(root *os.Root, dir, tmpRel, rel string) error {
+	if runtime.GOOS != "windows" {
+		return wrapEscapeErr(root.Rename(tmpRel, rel))
+	}
+	parentPath := p.root
+	if dir != "." {
+		parentPath = filepath.Join(p.root, filepath.FromSlash(dir))
+	}
+	realParent, err := filepath.EvalSymlinks(parentPath)
+	if err != nil || !isWithinRoot(p.root, realParent) {
+		return blob.ErrInvalid
+	}
+	return os.Rename(
+		filepath.Join(realParent, path.Base(tmpRel)),
+		filepath.Join(realParent, path.Base(rel)),
+	)
+}
+
+func wrapEscapeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "escapes from parent") {
+		return fmt.Errorf("%w: %v", blob.ErrInvalid, err)
+	}
+	return err
 }
 
 func (p *Provider) Put(ctx context.Context, storageKey string, r io.Reader, _ int64, _ string) error {
@@ -64,33 +106,56 @@ func (p *Provider) Put(ctx context.Context, storageKey string, r io.Reader, _ in
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target, err := p.resolvePath(storageKey)
+	rel, err := validateRelKey(storageKey)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".pgblob-*")
+	root, err := os.OpenRoot(p.root)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
+	defer root.Close()
+
+	dir := path.Dir(rel)
+	if dir != "." {
+		if err := root.MkdirAll(dir, 0o750); err != nil {
+			return wrapEscapeErr(err)
+		}
+	}
+	if fi, err := root.Lstat(rel); err == nil {
+		if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return blob.ErrInvalid
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return wrapEscapeErr(err)
+	}
+
+	tmpRel := ".pgblob-" + rand.Text()
+	if dir != "." {
+		tmpRel = dir + "/" + tmpRel
+	}
+	tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return wrapEscapeErr(err)
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = root.Remove(tmpRel)
 		}
 	}()
 	if _, err := io.Copy(tmp, r); err != nil {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := p.renameConfined(root, dir, tmpRel, rel); err != nil {
 		return err
 	}
 	cleanup = false
@@ -104,16 +169,32 @@ func (p *Provider) Get(ctx context.Context, storageKey string) (io.ReadCloser, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	target, err := p.resolvePath(storageKey)
+	rel, err := validateRelKey(storageKey)
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(target)
+	root, err := os.OpenRoot(p.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	fi, err := root.Lstat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, blob.ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, wrapEscapeErr(err)
+	}
+	if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return nil, blob.ErrInvalid
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, blob.ErrNotFound
+		}
+		return nil, wrapEscapeErr(err)
 	}
 	return f, nil
 }
@@ -125,15 +206,31 @@ func (p *Provider) Delete(ctx context.Context, storageKey string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target, err := p.resolvePath(storageKey)
+	rel, err := validateRelKey(storageKey)
 	if err != nil {
 		return err
 	}
-	err = os.Remove(target)
+	root, err := os.OpenRoot(p.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	fi, err := root.Lstat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return wrapEscapeErr(err)
+	}
+	if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return blob.ErrInvalid
+	}
+	err = root.Remove(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return wrapEscapeErr(err)
 }
 
 func (p *Provider) Exists(ctx context.Context, storageKey string) (bool, error) {
@@ -143,16 +240,25 @@ func (p *Provider) Exists(ctx context.Context, storageKey string) (bool, error) 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	target, err := p.resolvePath(storageKey)
+	rel, err := validateRelKey(storageKey)
 	if err != nil {
 		return false, err
 	}
-	_, err = os.Stat(target)
+	root, err := os.OpenRoot(p.root)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+
+	fi, err := root.Lstat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, wrapEscapeErr(err)
+	}
+	if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return false, blob.ErrInvalid
 	}
 	return true, nil
 }

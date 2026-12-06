@@ -178,7 +178,7 @@ func TestWebhookSSRFDualSecretRotationBackoffCircuitBreakerAndHTTP(t *testing.T)
 	}
 	rep, err := svc.DeliverDue(ctx, 10)
 	if err != nil || rep.Succeeded != 1 {
-		dels, _ := store.ListSubscriptionDeliveries(ctx, "t1", sub.ID, 5)
+		dels, _ := store.ListSubscriptionDeliveries(ctx, "t1", "tenant", "t1", sub.ID, 5)
 		t.Fatalf("DeliverDue failed: %+v err=%v dels=%+v", rep, err, dels)
 	}
 	// Receiver verifies with BOTH secret1 (secondary during overlap) and secret2 (primary)!
@@ -204,7 +204,7 @@ func TestWebhookSSRFDualSecretRotationBackoffCircuitBreakerAndHTTP(t *testing.T)
 	if rep2.Dead != 1 || rep2.CircuitOpened != 1 {
 		t.Fatalf("attempt 2 expected circuit breaker open + dead: %+v", rep2)
 	}
-	subAfter, _, _ := store.GetSubscription(ctx, "t1", sub.ID)
+	subAfter, _, _ := store.GetSubscription(ctx, "t1", "tenant", "t1", sub.ID)
 	if subAfter.Active || subAfter.DisabledReason != "circuit_breaker" {
 		t.Fatalf("expected subscription disabled by circuit_breaker, got %+v", subAfter)
 	}

@@ -165,12 +165,89 @@ type checkpoint struct {
 }
 
 type engineState struct {
-	Data             json.RawMessage `json:"data"`
-	EventPayload     json.RawMessage `json:"event_payload,omitempty"`
-	CompletedSteps   []string        `json:"completed_steps,omitempty"`
-	Checkpoints      []checkpoint    `json:"checkpoints,omitempty"`
-	WaitingTimerStep string          `json:"waiting_timer_step,omitempty"`
-	WaitingEventStep string          `json:"waiting_event_step,omitempty"`
+	Data              json.RawMessage `json:"data"`
+	EventPayload      json.RawMessage `json:"event_payload,omitempty"`
+	CompletedSteps    []string        `json:"completed_steps,omitempty"`
+	CompensatedSteps  []string        `json:"compensated_steps,omitempty"`
+	Checkpoints       []checkpoint    `json:"checkpoints,omitempty"`
+	WaitingTimerStep  string          `json:"waiting_timer_step,omitempty"`
+	WaitingEventStep  string          `json:"waiting_event_step,omitempty"`
+	SuspendedFrom     Status          `json:"suspended_from,omitempty"`
+	EventReceivedStep string          `json:"event_received_step,omitempty"`
+	TimerFireAt       *time.Time      `json:"timer_fire_at,omitempty"`
+}
+
+func cloneEngineState(es engineState) engineState {
+	out := es
+	if es.Data != nil {
+		out.Data = append(json.RawMessage(nil), es.Data...)
+	}
+	if es.EventPayload != nil {
+		out.EventPayload = append(json.RawMessage(nil), es.EventPayload...)
+	}
+	if es.CompletedSteps != nil {
+		out.CompletedSteps = append([]string(nil), es.CompletedSteps...)
+	}
+	if es.CompensatedSteps != nil {
+		out.CompensatedSteps = append([]string(nil), es.CompensatedSteps...)
+	}
+	if es.Checkpoints != nil {
+		out.Checkpoints = make([]checkpoint, len(es.Checkpoints))
+		for i, cp := range es.Checkpoints {
+			out.Checkpoints[i] = checkpoint{
+				Step: cp.Step,
+				Data: append(json.RawMessage(nil), cp.Data...),
+			}
+		}
+	}
+	if es.TimerFireAt != nil {
+		t := *es.TimerFireAt
+		out.TimerFireAt = &t
+	}
+	return out
+}
+
+func cloneInstance(inst Instance) Instance {
+	out := inst
+	if inst.NextWakeAt != nil {
+		t := *inst.NextWakeAt
+		out.NextWakeAt = &t
+	}
+	if inst.CompletedAt != nil {
+		t := *inst.CompletedAt
+		out.CompletedAt = &t
+	}
+	return out
+}
+
+func eventLockKey(tenantID, scopeKind, scopeID, eventName, eventKey string) string {
+	return fmt.Sprintf("wf:ev:%s:%s:%s:%s:%s", tenantID, scopeKind, scopeID, eventName, eventKey)
+}
+
+func matchesOwner(inst Instance, ref scope.ScopeRef) bool {
+	return inst.TenantID == ref.TenantID && inst.ScopeKind == ref.Kind && inst.ScopeID == ref.ID
+}
+
+const maxRetryBackoff = time.Hour
+
+func calcRetryBackoff(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if base >= maxRetryBackoff {
+		return maxRetryBackoff
+	}
+	backoff := base
+	for i := 1; i < attempt; i++ {
+		if backoff >= maxRetryBackoff/2 {
+			return maxRetryBackoff
+		}
+		backoff *= 2
+	}
+	if backoff > maxRetryBackoff {
+		return maxRetryBackoff
+	}
+	return backoff
 }
 
 // StepContext exposes workflow instance data, incoming event payload, and
@@ -254,7 +331,7 @@ func (d *Definition) appendStep(s *stepDef) *Definition {
 	}
 	if len(d.order) > 0 {
 		prev := d.steps[d.order[len(d.order)-1]]
-		if prev.kind != kindBranch && prev.nextStep == "" {
+		if prev != nil && prev.kind != kindBranch && prev.nextStep == "" {
 			prev.nextStep = s.name
 		}
 	}
@@ -304,11 +381,16 @@ func (d *Definition) Validate() error {
 	if d == nil || d.Name == "" || len(d.order) == 0 {
 		return fmt.Errorf("%w: workflow name and at least one step required", ErrInvalid)
 	}
+	seen := make(map[string]bool, len(d.order))
 	for _, name := range d.order {
-		s := d.steps[name]
-		if s.name == "" {
+		if name == "" {
 			return fmt.Errorf("%w: empty step name", ErrInvalid)
 		}
+		if seen[name] {
+			return fmt.Errorf("%w: duplicate step name %q", ErrInvalid, name)
+		}
+		seen[name] = true
+		s := d.steps[name]
 		if s.nextStep != "" {
 			if _, ok := d.steps[s.nextStep]; !ok {
 				return fmt.Errorf("%w: step %q points to unknown step %q", ErrInvalid, s.name, s.nextStep)
@@ -338,17 +420,17 @@ func (d *Definition) Validate() error {
 
 // Engine is the pure-Go DB-backed implementation of Runtime.
 type Engine struct {
-	store          Store
-	uowMgr         uow.UnitOfWorkManager
-	locker         lock.Locker
-	outbox         OutboxPublisher
-	tenantActive   TenantActiveChecker
-	scopeBinder    ScopeBinder
-	now            func() time.Time
-	lockTTL        time.Duration
-	maxRetries     int
-	retryBackoff   time.Duration
-	deferDelay     time.Duration
+	store        Store
+	uowMgr       uow.UnitOfWorkManager
+	locker       lock.Locker
+	outbox       OutboxPublisher
+	tenantActive TenantActiveChecker
+	scopeBinder  ScopeBinder
+	now          func() time.Time
+	lockTTL      time.Duration
+	maxRetries   int
+	retryBackoff time.Duration
+	deferDelay   time.Duration
 
 	mu   sync.RWMutex
 	defs map[string]*Definition
@@ -448,6 +530,21 @@ func (e *Engine) withinTx(ctx context.Context, fn func(context.Context) error) e
 	return e.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
 }
 
+func (e *Engine) withinReadOnly(ctx context.Context, fn func(context.Context) error) error {
+	if e.uowMgr == nil {
+		return fn(ctx)
+	}
+	return e.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, fn)
+}
+
+func (e *Engine) acquireEventLock(ctx context.Context, ref scope.ScopeRef, eventName, eventKey string) (lock.Lease, error) {
+	key := eventLockKey(ref.TenantID, ref.Kind, ref.ID, eventName, eventKey)
+	return lock.AcquireWait(ctx, e.locker, key, e.lockTTL,
+		lock.WithRetryInterval(2*time.Millisecond),
+		lock.WithMaxRetryInterval(50*time.Millisecond),
+	)
+}
+
 // Start creates and persists a new workflow instance in StatusRunning.
 func (e *Engine) Start(ctx context.Context, workflowName string, initialData any) (Instance, error) {
 	if ctx == nil {
@@ -469,7 +566,10 @@ func (e *Engine) Start(ctx context.Context, workflowName string, initialData any
 		}
 		rawData = m
 	}
-	stBytes, _ := json.Marshal(engineState{Data: rawData})
+	stBytes, err := json.Marshal(engineState{Data: rawData})
+	if err != nil {
+		return Instance{}, err
+	}
 	now := e.now().UTC()
 	inst := Instance{
 		ID:           "wfi_" + rand.Text(),
@@ -497,7 +597,12 @@ func (e *Engine) Start(ctx context.Context, workflowName string, initialData any
 // PublishEvent records an external event scoped to the active tenant and wakes
 // any waiting workflow instances subscribed to (tenant_id, eventName, eventKey).
 func (e *Engine) PublishEvent(ctx context.Context, eventName, eventKey string, payload any) (int, error) {
-	if ctx == nil || strings.TrimSpace(eventName) == "" || strings.TrimSpace(eventKey) == "" {
+	if ctx == nil {
+		return 0, ErrInvalid
+	}
+	eventName = strings.TrimSpace(eventName)
+	eventKey = strings.TrimSpace(eventKey)
+	if eventName == "" || eventKey == "" {
 		return 0, ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
@@ -512,36 +617,49 @@ func (e *Engine) PublishEvent(ctx context.Context, eventName, eventKey string, p
 		}
 		rawPayload = m
 	}
-	now := e.now().UTC()
-	ev := EventRecord{
-		ID:          "wfe_" + rand.Text(),
-		TenantID:    b.Ref.TenantID,
-		EventName:   strings.TrimSpace(eventName),
-		EventKey:    strings.TrimSpace(eventKey),
-		PayloadJSON: string(rawPayload),
-		PublishedAt: now,
+	evLease, err := e.acquireEventLock(ctx, b.Ref, eventName, eventKey)
+	if err != nil {
+		return 0, err
 	}
+	defer func() { _ = evLease.Release(context.WithoutCancel(ctx)) }()
+
+	now := e.now().UTC()
 	woken := 0
 	if err := e.withinTx(ctx, func(txCtx context.Context) error {
+		woken = 0
+		ev := EventRecord{
+			ID:          "wfe_" + rand.Text(),
+			TenantID:    b.Ref.TenantID,
+			EventName:   eventName,
+			EventKey:    eventKey,
+			PayloadJSON: string(rawPayload),
+			PublishedAt: now,
+		}
 		subs, err := e.store.FindSubscriptions(txCtx, b.Ref.TenantID, ev.EventName, ev.EventKey)
 		if err != nil {
 			return err
 		}
-		if len(subs) > 0 {
-			ev.ConsumedAt = &now
-		}
-		if err := e.store.InsertEvent(txCtx, ev); err != nil {
-			return err
-		}
 		for _, sub := range subs {
 			inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, sub.InstanceID)
-			if err != nil || !found || inst.Status != StatusWaiting {
+			if err != nil {
+				return err
+			}
+			if !found || !matchesOwner(inst, b.Ref) || inst.Status != StatusWaiting {
+				continue
+			}
+			if inst.WaitEventName != ev.EventName || inst.WaitEventKey != ev.EventKey {
 				continue
 			}
 			var es engineState
-			_ = json.Unmarshal([]byte(inst.StateJSON), &es)
+			if err := json.Unmarshal([]byte(inst.StateJSON), &es); err != nil {
+				return err
+			}
 			es.EventPayload = rawPayload
-			stBytes, _ := json.Marshal(es)
+			es.EventReceivedStep = inst.CurrentStep
+			stBytes, err := json.Marshal(es)
+			if err != nil {
+				return err
+			}
 
 			prevVer := inst.Version
 			inst.StateJSON = string(stBytes)
@@ -559,7 +677,10 @@ func (e *Engine) PublishEvent(ctx context.Context, eventName, eventKey string, p
 			}
 			woken++
 		}
-		return nil
+		if woken > 0 {
+			ev.ConsumedAt = &now
+		}
+		return e.store.InsertEvent(txCtx, ev)
 	}); err != nil {
 		return 0, err
 	}
@@ -568,21 +689,11 @@ func (e *Engine) PublishEvent(ctx context.Context, eventName, eventKey string, p
 
 // Suspend pauses a running or waiting instance.
 func (e *Engine) Suspend(ctx context.Context, instanceID string) error {
-	return e.transitionStatus(ctx, instanceID, []Status{StatusRunning, StatusWaiting}, StatusSuspended)
-}
-
-// Resume resumes a suspended instance back to StatusRunning.
-func (e *Engine) Resume(ctx context.Context, instanceID string) error {
-	return e.transitionStatus(ctx, instanceID, []Status{StatusSuspended}, StatusRunning)
-}
-
-// Terminate permanently terminates a non-terminal instance.
-func (e *Engine) Terminate(ctx context.Context, instanceID, _ string) error {
-	return e.transitionStatus(ctx, instanceID, []Status{StatusRunning, StatusWaiting, StatusSuspended}, StatusTerminated)
-}
-
-func (e *Engine) transitionStatus(ctx context.Context, instanceID string, allowedFrom []Status, target Status) error {
-	if ctx == nil || strings.TrimSpace(instanceID) == "" {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
 		return ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
@@ -590,34 +701,182 @@ func (e *Engine) transitionStatus(ctx context.Context, instanceID string, allowe
 		return scope.ErrDenied
 	}
 	return e.withinTx(ctx, func(txCtx context.Context) error {
-		inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, strings.TrimSpace(instanceID))
+		inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, id)
 		if err != nil {
 			return err
 		}
-		if !found {
+		if !found || !matchesOwner(inst, b.Ref) {
 			return ErrNotFound
 		}
-		okFrom := false
-		for _, s := range allowedFrom {
-			if inst.Status == s {
-				okFrom = true
-				break
-			}
-		}
-		if !okFrom {
+		if inst.Status != StatusRunning && inst.Status != StatusWaiting {
 			return ErrStateTransition
+		}
+		var es engineState
+		if err := json.Unmarshal([]byte(inst.StateJSON), &es); err != nil {
+			return err
+		}
+		es.SuspendedFrom = inst.Status
+		stBytes, err := json.Marshal(es)
+		if err != nil {
+			return err
 		}
 		now := e.now().UTC()
 		prevVer := inst.Version
-		inst.Status = target
+		inst.Status = StatusSuspended
+		inst.StateJSON = string(stBytes)
 		inst.UpdatedAt = now
 		inst.Version++
-		if target == StatusRunning {
+		return e.store.UpdateInstance(txCtx, inst, prevVer)
+	})
+}
+
+// Resume resumes a suspended instance back to StatusRunning.
+func (e *Engine) Resume(ctx context.Context, instanceID string) error {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
+
+	// Pre-check whether the suspended instance is waiting on an event so we can
+	// serialize Resume with concurrent PublishEvent on the same (owner, event, key).
+	var preInst Instance
+	if err := e.withinReadOnly(ctx, func(roCtx context.Context) error {
+		got, found, err := e.store.GetInstance(roCtx, b.Ref.TenantID, id)
+		if err != nil {
+			return err
+		}
+		if !found || !matchesOwner(got, b.Ref) {
+			return ErrNotFound
+		}
+		preInst = got
+		return nil
+	}); err != nil {
+		return err
+	}
+	if preInst.Status != StatusSuspended {
+		return ErrStateTransition
+	}
+	if preInst.WaitEventName != "" && preInst.WaitEventKey != "" {
+		evLease, err := e.acquireEventLock(ctx, b.Ref, preInst.WaitEventName, preInst.WaitEventKey)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = evLease.Release(context.WithoutCancel(ctx)) }()
+	}
+
+	return e.withinTx(ctx, func(txCtx context.Context) error {
+		inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, id)
+		if err != nil {
+			return err
+		}
+		if !found || !matchesOwner(inst, b.Ref) {
+			return ErrNotFound
+		}
+		if inst.Status != StatusSuspended {
+			return ErrStateTransition
+		}
+		var es engineState
+		if err := json.Unmarshal([]byte(inst.StateJSON), &es); err != nil {
+			return err
+		}
+		now := e.now().UTC()
+		if es.SuspendedFrom == StatusWaiting && es.EventReceivedStep == "" &&
+			es.WaitingEventStep != "" && inst.WaitEventName != "" && inst.WaitEventKey != "" {
+			ev, foundEv, err := e.store.ConsumeUnconsumedEvent(txCtx, b.Ref.TenantID, inst.WaitEventName, inst.WaitEventKey, now)
+			if err != nil {
+				return err
+			}
+			if foundEv {
+				es.EventPayload = json.RawMessage(ev.PayloadJSON)
+				es.EventReceivedStep = es.WaitingEventStep
+				inst.WaitEventName = ""
+				inst.WaitEventKey = ""
+				if err := e.store.DeleteSubscriptionsForInstance(txCtx, b.Ref.TenantID, inst.ID); err != nil {
+					return err
+				}
+			}
+		}
+		if es.SuspendedFrom == StatusWaiting && es.EventReceivedStep == "" {
+			inst.Status = StatusWaiting
+			if es.TimerFireAt != nil {
+				t := *es.TimerFireAt
+				inst.NextWakeAt = &t
+			} else {
+				inst.NextWakeAt = nil
+			}
+		} else {
+			inst.Status = StatusRunning
 			inst.NextWakeAt = &now
 		}
-		if target == StatusTerminated {
-			inst.CompletedAt = &now
-			_ = e.store.DeleteSubscriptionsForInstance(txCtx, b.Ref.TenantID, inst.ID)
+		es.SuspendedFrom = ""
+		stBytes, err := json.Marshal(es)
+		if err != nil {
+			return err
+		}
+		prevVer := inst.Version
+		inst.StateJSON = string(stBytes)
+		inst.UpdatedAt = now
+		inst.Version++
+		return e.store.UpdateInstance(txCtx, inst, prevVer)
+	})
+}
+
+// Terminate permanently terminates a non-terminal instance.
+func (e *Engine) Terminate(ctx context.Context, instanceID, _ string) error {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
+	return e.withinTx(ctx, func(txCtx context.Context) error {
+		inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, id)
+		if err != nil {
+			return err
+		}
+		if !found || !matchesOwner(inst, b.Ref) {
+			return ErrNotFound
+		}
+		if inst.Status != StatusRunning && inst.Status != StatusWaiting && inst.Status != StatusSuspended {
+			return ErrStateTransition
+		}
+		var es engineState
+		if err := json.Unmarshal([]byte(inst.StateJSON), &es); err != nil {
+			return err
+		}
+		es.SuspendedFrom = ""
+		es.WaitingEventStep = ""
+		es.WaitingTimerStep = ""
+		es.EventReceivedStep = ""
+		es.TimerFireAt = nil
+		stBytes, err := json.Marshal(es)
+		if err != nil {
+			return err
+		}
+		now := e.now().UTC()
+		prevVer := inst.Version
+		inst.Status = StatusTerminated
+		inst.StateJSON = string(stBytes)
+		inst.WaitEventName = ""
+		inst.WaitEventKey = ""
+		inst.NextWakeAt = nil
+		inst.CompletedAt = &now
+		inst.UpdatedAt = now
+		inst.Version++
+		if err := e.store.DeleteSubscriptionsForInstance(txCtx, b.Ref.TenantID, inst.ID); err != nil {
+			return err
 		}
 		return e.store.UpdateInstance(txCtx, inst, prevVer)
 	})
@@ -626,7 +885,11 @@ func (e *Engine) transitionStatus(ctx context.Context, instanceID string, allowe
 // StepBack rewinds the workflow instance by one completed step using its
 // persisted checkpoint snapshot and sets Status back to StatusRunning.
 func (e *Engine) StepBack(ctx context.Context, instanceID string) (Instance, error) {
-	if ctx == nil || strings.TrimSpace(instanceID) == "" {
+	if ctx == nil {
+		return Instance{}, ErrInvalid
+	}
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
 		return Instance{}, ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
@@ -635,11 +898,11 @@ func (e *Engine) StepBack(ctx context.Context, instanceID string) (Instance, err
 	}
 	var updated Instance
 	err := e.withinTx(ctx, func(txCtx context.Context) error {
-		inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, strings.TrimSpace(instanceID))
+		inst, found, err := e.store.GetInstance(txCtx, b.Ref.TenantID, id)
 		if err != nil {
 			return err
 		}
-		if !found {
+		if !found || !matchesOwner(inst, b.Ref) {
 			return ErrNotFound
 		}
 		if inst.Status == StatusCompleted || inst.Status == StatusTerminated || inst.Status == StatusCompensated {
@@ -657,10 +920,26 @@ func (e *Engine) StepBack(ctx context.Context, instanceID string) (Instance, err
 		if len(es.CompletedSteps) > 0 && es.CompletedSteps[len(es.CompletedSteps)-1] == cp.Step {
 			es.CompletedSteps = es.CompletedSteps[:len(es.CompletedSteps)-1]
 		}
+		if len(es.CompensatedSteps) > 0 {
+			filtered := es.CompensatedSteps[:0]
+			for _, name := range es.CompensatedSteps {
+				if name != cp.Step {
+					filtered = append(filtered, name)
+				}
+			}
+			es.CompensatedSteps = filtered
+		}
 		es.Data = cp.Data
+		es.EventPayload = nil
+		es.EventReceivedStep = ""
 		es.WaitingTimerStep = ""
 		es.WaitingEventStep = ""
-		stBytes, _ := json.Marshal(es)
+		es.TimerFireAt = nil
+		es.SuspendedFrom = ""
+		stBytes, err := json.Marshal(es)
+		if err != nil {
+			return err
+		}
 
 		now := e.now().UTC()
 		prevVer := inst.Version
@@ -670,6 +949,8 @@ func (e *Engine) StepBack(ctx context.Context, instanceID string) (Instance, err
 		inst.WaitEventName = ""
 		inst.WaitEventKey = ""
 		inst.NextWakeAt = &now
+		inst.RetryCount = 0
+		inst.CompletedAt = nil
 		inst.UpdatedAt = now
 		inst.Version++
 		if err := e.store.UpdateInstance(txCtx, inst, prevVer); err != nil {
@@ -686,19 +967,31 @@ func (e *Engine) StepBack(ctx context.Context, instanceID string) (Instance, err
 
 // Get retrieves one instance owned by the active tenant.
 func (e *Engine) Get(ctx context.Context, instanceID string) (Instance, error) {
-	if ctx == nil || strings.TrimSpace(instanceID) == "" {
+	if ctx == nil {
+		return Instance{}, ErrInvalid
+	}
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
 		return Instance{}, ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
 	if !ok {
 		return Instance{}, scope.ErrDenied
 	}
-	inst, found, err := e.store.GetInstance(ctx, b.Ref.TenantID, strings.TrimSpace(instanceID))
+	var inst Instance
+	err := e.withinReadOnly(ctx, func(roCtx context.Context) error {
+		got, found, err := e.store.GetInstance(roCtx, b.Ref.TenantID, id)
+		if err != nil {
+			return err
+		}
+		if !found || !matchesOwner(got, b.Ref) {
+			return ErrNotFound
+		}
+		inst = got
+		return nil
+	})
 	if err != nil {
 		return Instance{}, err
-	}
-	if !found {
-		return Instance{}, ErrNotFound
 	}
 	return inst, nil
 }
@@ -712,50 +1005,88 @@ func (e *Engine) List(ctx context.Context, filter ListFilter) ([]Instance, error
 	if !ok {
 		return nil, scope.ErrDenied
 	}
-	return e.store.ListInstances(ctx, b.Ref.TenantID, filter)
+	var out []Instance
+	err := e.withinReadOnly(ctx, func(roCtx context.Context) error {
+		list, err := e.store.ListInstances(roCtx, b.Ref.TenantID, filter)
+		if err != nil {
+			return err
+		}
+		filtered := make([]Instance, 0, len(list))
+		for _, inst := range list {
+			if matchesOwner(inst, b.Ref) {
+				filtered = append(filtered, inst)
+			}
+		}
+		out = filtered
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // StepOnce advances instanceID by exactly one step under a distributed lock and
 // transactional UOW with optimistic version checking.
 func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Instance, error) {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(instanceID) == "" {
+	if ctx == nil {
 		return Instance{}, ErrInvalid
 	}
+	tenantID = strings.TrimSpace(tenantID)
+	instanceID = strings.TrimSpace(instanceID)
+	if tenantID == "" || instanceID == "" {
+		return Instance{}, ErrInvalid
+	}
+	if b, hasScope := scope.Current(ctx); hasScope && b.Ref.TenantID != tenantID {
+		return Instance{}, scope.ErrDenied
+	}
+
 	lease, err := e.locker.Acquire(ctx, "wf:inst:"+instanceID, e.lockTTL)
 	if err != nil {
 		return Instance{}, err
 	}
 	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
 
-	inst, found, err := e.store.GetInstance(ctx, tenantID, instanceID)
+	var inst Instance
+	var found bool
+	if _, hasScope := scope.Current(ctx); hasScope {
+		err = e.withinReadOnly(ctx, func(roCtx context.Context) error {
+			var gErr error
+			inst, found, gErr = e.store.GetInstance(roCtx, tenantID, instanceID)
+			return gErr
+		})
+	} else {
+		inst, found, err = e.store.GetInstance(ctx, tenantID, instanceID)
+	}
 	if err != nil {
 		return Instance{}, err
 	}
 	if !found {
 		return Instance{}, ErrNotFound
 	}
-	if inst.Status != StatusRunning && inst.Status != StatusWaiting {
-		return inst, nil
-	}
 
-	now := e.now().UTC()
-	// Defer execution if tenant is suspended/inactive.
-	if e.tenantActive != nil {
-		active, err := e.tenantActive(ctx, inst.TenantID)
+	expectedRef := scope.ScopeRef{TenantID: inst.TenantID, Kind: inst.ScopeKind, ID: inst.ScopeID}
+	workCtx := ctx
+	if b, hasScope := scope.Current(workCtx); hasScope {
+		if b.Ref != expectedRef {
+			return Instance{}, scope.ErrDenied
+		}
+	} else {
+		if e.scopeBinder == nil {
+			return Instance{}, scope.ErrDenied
+		}
+		workCtx, err = e.scopeBinder(workCtx, expectedRef)
 		if err != nil {
 			return Instance{}, err
 		}
-		if !active {
-			wake := now.Add(e.deferDelay)
-			prevVer := inst.Version
-			inst.NextWakeAt = &wake
-			inst.UpdatedAt = now
-			inst.Version++
-			if err := e.store.UpdateInstance(ctx, inst, prevVer); err != nil {
-				return Instance{}, err
-			}
-			return inst, nil
+		bound, ok := scope.Current(workCtx)
+		if !ok || bound.Ref != expectedRef {
+			return Instance{}, scope.ErrDenied
 		}
+	}
+
+	if inst.Status != StatusRunning && inst.Status != StatusWaiting {
+		return inst, nil
 	}
 
 	def, err := e.getDef(inst.WorkflowName)
@@ -767,43 +1098,139 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 		return Instance{}, fmt.Errorf("%w: unknown step %q", ErrInvalid, inst.CurrentStep)
 	}
 
-	workCtx := ctx
-	if _, hasScope := scope.Current(workCtx); !hasScope && e.scopeBinder != nil {
-		workCtx, err = e.scopeBinder(workCtx, scope.ScopeRef{
-			TenantID: inst.TenantID, Kind: inst.ScopeKind, ID: inst.ScopeID,
-		})
+	var es engineState
+	if err := json.Unmarshal([]byte(inst.StateJSON), &es); err != nil {
+		return Instance{}, err
+	}
+
+	now := e.now().UTC()
+
+	// Check WaitUntil not-yet-due and WaitForEvent waiting guards BEFORE tenantActive
+	// deferral so suspended tenants never overwrite timer deadlines or spin event waits.
+	if step.kind == kindWaitUntil && es.WaitingTimerStep == step.name {
+		fireAt := es.TimerFireAt
+		if fireAt == nil && inst.Status == StatusWaiting && inst.NextWakeAt != nil {
+			t := *inst.NextWakeAt
+			fireAt = &t
+		}
+		if fireAt != nil && now.Before(*fireAt) {
+			if inst.Status == StatusWaiting && inst.NextWakeAt != nil && inst.NextWakeAt.Equal(*fireAt) {
+				return inst, nil
+			}
+			var repaired Instance
+			if err := e.withinTx(workCtx, func(txCtx context.Context) error {
+				instCopy := cloneInstance(inst)
+				prevVer := instCopy.Version
+				t := *fireAt
+				instCopy.Status = StatusWaiting
+				instCopy.NextWakeAt = &t
+				instCopy.UpdatedAt = now
+				instCopy.Version++
+				if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
+					return err
+				}
+				repaired = instCopy
+				return nil
+			}); err != nil {
+				return Instance{}, err
+			}
+			return repaired, nil
+		}
+	}
+	if step.kind == kindWaitEvent && es.WaitingEventStep == step.name && es.EventReceivedStep != step.name {
+		if inst.Status == StatusWaiting && inst.NextWakeAt == nil {
+			return inst, nil
+		}
+		var repaired Instance
+		if err := e.withinTx(workCtx, func(txCtx context.Context) error {
+			instCopy := cloneInstance(inst)
+			prevVer := instCopy.Version
+			instCopy.Status = StatusWaiting
+			instCopy.NextWakeAt = nil
+			instCopy.UpdatedAt = now
+			instCopy.Version++
+			if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
+				return err
+			}
+			repaired = instCopy
+			return nil
+		}); err != nil {
+			return Instance{}, err
+		}
+		return repaired, nil
+	}
+
+	// Defer execution if tenant is suspended/inactive.
+	if e.tenantActive != nil {
+		active, err := e.tenantActive(workCtx, inst.TenantID)
 		if err != nil {
 			return Instance{}, err
 		}
-	}
-
-	var es engineState
-	_ = json.Unmarshal([]byte(inst.StateJSON), &es)
-
-	// If waiting on a timer whose NextWakeAt has not arrived yet, do nothing.
-	if inst.Status == StatusWaiting && step.kind == kindWaitUntil {
-		if inst.NextWakeAt != nil && now.Before(*inst.NextWakeAt) {
-			return inst, nil
+		if !active {
+			deferred := now.Add(e.deferDelay)
+			wake := deferred
+			if inst.NextWakeAt != nil && inst.NextWakeAt.After(deferred) {
+				wake = *inst.NextWakeAt
+			}
+			var deferredInst Instance
+			if err := e.withinTx(workCtx, func(txCtx context.Context) error {
+				instCopy := cloneInstance(inst)
+				prevVer := instCopy.Version
+				instCopy.NextWakeAt = &wake
+				instCopy.UpdatedAt = now
+				instCopy.Version++
+				if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
+					return err
+				}
+				deferredInst = instCopy
+				return nil
+			}); err != nil {
+				return Instance{}, err
+			}
+			return deferredInst, nil
 		}
 	}
-	// If waiting on an event that hasn't arrived, stay waiting.
-	if inst.Status == StatusWaiting && step.kind == kindWaitEvent {
-		return inst, nil
-	}
 
-	var updated Instance
-	stepErr := e.withinTx(workCtx, func(txCtx context.Context) error {
-		sc := &StepContext{
+	// For a fresh WaitForEvent entry, resolve eventKey and serialize against
+	// PublishEvent on the per-(owner, eventName, eventKey) lock (consistent order:
+	// wf:inst -> wf:ev) so neither side can miss the other under MVCC.
+	var waitEventKey string
+	if step.kind == kindWaitEvent && es.EventReceivedStep != step.name && es.WaitingEventStep != step.name {
+		preSC := &StepContext{
 			InstanceID:   inst.ID,
 			TenantID:     inst.TenantID,
-			Scope:        scope.ScopeRef{TenantID: inst.TenantID, Kind: inst.ScopeKind, ID: inst.ScopeID},
+			Scope:        expectedRef,
 			StepName:     step.name,
 			Data:         append(json.RawMessage(nil), es.Data...),
 			EventPayload: append(json.RawMessage(nil), es.EventPayload...),
 			outbox:       e.outbox,
 		}
-		prevVer := inst.Version
-		preData := append(json.RawMessage(nil), es.Data...)
+		waitEventKey = strings.TrimSpace(step.eventKeyFn(preSC))
+		if waitEventKey == "" {
+			return Instance{}, fmt.Errorf("%w: empty event key for step %q", ErrInvalid, step.name)
+		}
+		evLease, err := e.acquireEventLock(workCtx, expectedRef, step.eventName, waitEventKey)
+		if err != nil {
+			return Instance{}, err
+		}
+		defer func() { _ = evLease.Release(context.WithoutCancel(workCtx)) }()
+	}
+
+	var updated Instance
+	stepErr := e.withinTx(workCtx, func(txCtx context.Context) error {
+		instCopy := cloneInstance(inst)
+		esCopy := cloneEngineState(es)
+		sc := &StepContext{
+			InstanceID:   instCopy.ID,
+			TenantID:     instCopy.TenantID,
+			Scope:        expectedRef,
+			StepName:     step.name,
+			Data:         append(json.RawMessage(nil), esCopy.Data...),
+			EventPayload: append(json.RawMessage(nil), esCopy.EventPayload...),
+			outbox:       e.outbox,
+		}
+		prevVer := instCopy.Version
+		preData := append(json.RawMessage(nil), esCopy.Data...)
 		nextStep := step.nextStep
 
 		switch step.kind {
@@ -811,10 +1238,10 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 			if err := step.taskFn(txCtx, sc); err != nil {
 				return err
 			}
-			es.Data = sc.Data
-			es.EventPayload = nil
-			es.Checkpoints = append(es.Checkpoints, checkpoint{Step: step.name, Data: preData})
-			es.CompletedSteps = append(es.CompletedSteps, step.name)
+			esCopy.Data = sc.Data
+			esCopy.EventPayload = nil
+			esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
+			esCopy.CompletedSteps = append(esCopy.CompletedSteps, step.name)
 
 		case kindBranch:
 			target, err := step.branchFn(txCtx, sc)
@@ -826,100 +1253,116 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 					return fmt.Errorf("%w: branch %q returned unknown step %q", ErrInvalid, step.name, target)
 				}
 			}
-			es.Data = sc.Data
-			es.Checkpoints = append(es.Checkpoints, checkpoint{Step: step.name, Data: preData})
+			esCopy.Data = sc.Data
+			esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 			nextStep = target
 
 		case kindWaitEvent:
-			if es.WaitingEventStep == step.name {
-				// Resumed after event arrived!
-				es.WaitingEventStep = ""
-				es.Checkpoints = append(es.Checkpoints, checkpoint{Step: step.name, Data: preData})
+			if esCopy.EventReceivedStep == step.name {
+				esCopy.WaitingEventStep = ""
+				esCopy.EventReceivedStep = ""
+				esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 			} else {
-				eventKey := strings.TrimSpace(step.eventKeyFn(sc))
-				// Check if an unconsumed event already exists for this tenant!
-				if ev, found, err := e.store.ConsumeUnconsumedEvent(txCtx, inst.TenantID, step.eventName, eventKey, now); err != nil {
+				ev, foundEv, err := e.store.ConsumeUnconsumedEvent(txCtx, instCopy.TenantID, step.eventName, waitEventKey, now)
+				if err != nil {
 					return err
-				} else if found {
-					es.EventPayload = json.RawMessage(ev.PayloadJSON)
-					es.Checkpoints = append(es.Checkpoints, checkpoint{Step: step.name, Data: preData})
+				}
+				if foundEv {
+					esCopy.EventPayload = json.RawMessage(ev.PayloadJSON)
+					esCopy.WaitingEventStep = ""
+					esCopy.EventReceivedStep = ""
+					esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 				} else {
-					es.WaitingEventStep = step.name
-					stBytes, _ := json.Marshal(es)
-					inst.Status = StatusWaiting
-					inst.StateJSON = string(stBytes)
-					inst.WaitEventName = step.eventName
-					inst.WaitEventKey = eventKey
-					inst.NextWakeAt = nil
-					inst.UpdatedAt = now
-					inst.Version++
-					if err := e.store.UpdateInstance(txCtx, inst, prevVer); err != nil {
+					esCopy.WaitingEventStep = step.name
+					esCopy.EventReceivedStep = ""
+					stBytes, err := json.Marshal(esCopy)
+					if err != nil {
+						return err
+					}
+					instCopy.Status = StatusWaiting
+					instCopy.StateJSON = string(stBytes)
+					instCopy.WaitEventName = step.eventName
+					instCopy.WaitEventKey = waitEventKey
+					instCopy.NextWakeAt = nil
+					instCopy.UpdatedAt = now
+					instCopy.Version++
+					if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
 						return err
 					}
 					if err := e.store.UpsertSubscription(txCtx, Subscription{
 						ID:         "wfs_" + rand.Text(),
-						TenantID:   inst.TenantID,
-						InstanceID: inst.ID,
+						TenantID:   instCopy.TenantID,
+						InstanceID: instCopy.ID,
 						EventName:  step.eventName,
-						EventKey:   eventKey,
+						EventKey:   waitEventKey,
 						CreatedAt:  now,
 					}); err != nil {
 						return err
 					}
-					updated = inst
+					updated = instCopy
 					return nil
 				}
 			}
 
 		case kindWaitUntil:
-			if es.WaitingTimerStep == step.name {
-				// Timer expired; advance to next step.
-				es.WaitingTimerStep = ""
-				es.Checkpoints = append(es.Checkpoints, checkpoint{Step: step.name, Data: preData})
+			if esCopy.WaitingTimerStep == step.name {
+				esCopy.WaitingTimerStep = ""
+				esCopy.TimerFireAt = nil
+				esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 			} else {
 				delay := step.delayFn(sc)
 				if delay > 0 {
 					wake := now.Add(delay)
-					es.WaitingTimerStep = step.name
-					stBytes, _ := json.Marshal(es)
-					inst.Status = StatusWaiting
-					inst.StateJSON = string(stBytes)
-					inst.NextWakeAt = &wake
-					inst.UpdatedAt = now
-					inst.Version++
-					if err := e.store.UpdateInstance(txCtx, inst, prevVer); err != nil {
+					esCopy.WaitingTimerStep = step.name
+					esCopy.TimerFireAt = &wake
+					stBytes, err := json.Marshal(esCopy)
+					if err != nil {
 						return err
 					}
-					updated = inst
+					instCopy.Status = StatusWaiting
+					instCopy.StateJSON = string(stBytes)
+					instCopy.NextWakeAt = &wake
+					instCopy.UpdatedAt = now
+					instCopy.Version++
+					if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
+						return err
+					}
+					updated = instCopy
 					return nil
 				}
-				es.Checkpoints = append(es.Checkpoints, checkpoint{Step: step.name, Data: preData})
+				esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 			}
 		}
 
-		stBytes, _ := json.Marshal(es)
-		inst.StateJSON = string(stBytes)
-		inst.RetryCount = 0
-		inst.UpdatedAt = now
-		inst.Version++
-		if nextStep == "" {
-			inst.CurrentStep = ""
-			inst.Status = StatusCompleted
-			inst.NextWakeAt = nil
-			inst.CompletedAt = &now
-		} else {
-			inst.CurrentStep = nextStep
-			inst.Status = StatusRunning
-			inst.NextWakeAt = &now
-		}
-		if err := e.store.UpdateInstance(txCtx, inst, prevVer); err != nil {
+		stBytes, err := json.Marshal(esCopy)
+		if err != nil {
 			return err
 		}
-		updated = inst
+		instCopy.StateJSON = string(stBytes)
+		instCopy.RetryCount = 0
+		instCopy.UpdatedAt = now
+		instCopy.Version++
+		if nextStep == "" {
+			instCopy.CurrentStep = ""
+			instCopy.Status = StatusCompleted
+			instCopy.NextWakeAt = nil
+			instCopy.CompletedAt = &now
+		} else {
+			instCopy.CurrentStep = nextStep
+			instCopy.Status = StatusRunning
+			instCopy.NextWakeAt = &now
+		}
+		if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
+			return err
+		}
+		updated = instCopy
 		return nil
 	})
 
 	if stepErr != nil {
+		if errors.Is(stepErr, ErrConflict) {
+			return Instance{}, stepErr
+		}
 		return e.handleStepFailure(workCtx, def, inst, es, step.name, stepErr)
 	}
 	return updated, nil
@@ -928,65 +1371,157 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 func (e *Engine) handleStepFailure(ctx context.Context, def *Definition, inst Instance, es engineState, stepName string, stepErr error) (Instance, error) {
 	now := e.now().UTC()
 	attempt := inst.RetryCount + 1
-	_ = e.store.InsertError(ctx, ErrorRecord{
-		ID:         "wferr_" + rand.Text(),
-		TenantID:   inst.TenantID,
-		InstanceID: inst.ID,
-		StepName:   stepName,
-		Message:    stepErr.Error(),
-		Attempt:    attempt,
-		OccurredAt: now,
-	})
-
-	prevVer := inst.Version
-	inst.RetryCount = attempt
-	inst.UpdatedAt = now
-	inst.Version++
 
 	if attempt <= e.maxRetries {
-		backoff := e.retryBackoff * time.Duration(1<<(attempt-1))
-		wake := now.Add(backoff)
-		inst.NextWakeAt = &wake
-		if err := e.store.UpdateInstance(ctx, inst, prevVer); err != nil {
+		var updated Instance
+		if err := e.withinTx(ctx, func(txCtx context.Context) error {
+			if err := e.store.InsertError(txCtx, ErrorRecord{
+				ID:         "wferr_" + rand.Text(),
+				TenantID:   inst.TenantID,
+				InstanceID: inst.ID,
+				StepName:   stepName,
+				Message:    stepErr.Error(),
+				Attempt:    attempt,
+				OccurredAt: now,
+			}); err != nil {
+				return err
+			}
+			instCopy := cloneInstance(inst)
+			prevVer := instCopy.Version
+			wake := now.Add(calcRetryBackoff(e.retryBackoff, attempt))
+			instCopy.RetryCount = attempt
+			instCopy.NextWakeAt = &wake
+			instCopy.UpdatedAt = now
+			instCopy.Version++
+			if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
+				return err
+			}
+			updated = instCopy
+			return nil
+		}); err != nil {
 			return Instance{}, err
 		}
-		return inst, stepErr
+		return updated, stepErr
 	}
 
 	// Retries exhausted -> run reverse Compensate chain across completed steps!
-	compensated := false
-	sc := &StepContext{
-		InstanceID: inst.ID,
-		TenantID:   inst.TenantID,
-		Scope:      scope.ScopeRef{TenantID: inst.TenantID, Kind: inst.ScopeKind, ID: inst.ScopeID},
-		Data:       append(json.RawMessage(nil), es.Data...),
-		outbox:     e.outbox,
+	curInst := cloneInstance(inst)
+	curState := cloneEngineState(es)
+	compensatedSet := make(map[string]bool, len(curState.CompensatedSteps))
+	for _, name := range curState.CompensatedSteps {
+		compensatedSet[name] = true
 	}
-	for i := len(es.CompletedSteps) - 1; i >= 0; i-- {
-		sName := es.CompletedSteps[i]
-		if sDef, ok := def.steps[sName]; ok && sDef.compensate != nil {
-			sc.StepName = sName
-			if cErr := e.withinTx(ctx, func(txCtx context.Context) error {
-				return sDef.compensate(txCtx, sc)
-			}); cErr == nil {
-				compensated = true
+
+	requiredComps := 0
+	failedComps := 0
+	var compErrors []ErrorRecord
+	ref := scope.ScopeRef{TenantID: curInst.TenantID, Kind: curInst.ScopeKind, ID: curInst.ScopeID}
+
+	for i := len(curState.CompletedSteps) - 1; i >= 0; i-- {
+		sName := curState.CompletedSteps[i]
+		sDef, ok := def.steps[sName]
+		if !ok || sDef.compensate == nil {
+			continue
+		}
+		requiredComps++
+		if compensatedSet[sName] {
+			continue
+		}
+		var nextInst Instance
+		var nextState engineState
+		cErr := e.withinTx(ctx, func(txCtx context.Context) error {
+			sc := &StepContext{
+				InstanceID: curInst.ID,
+				TenantID:   curInst.TenantID,
+				Scope:      ref,
+				StepName:   sName,
+				Data:       append(json.RawMessage(nil), curState.Data...),
+				outbox:     e.outbox,
+			}
+			if err := sDef.compensate(txCtx, sc); err != nil {
+				return err
+			}
+			esNext := cloneEngineState(curState)
+			esNext.Data = sc.Data
+			esNext.CompensatedSteps = append(esNext.CompensatedSteps, sName)
+			stBytes, err := json.Marshal(esNext)
+			if err != nil {
+				return err
+			}
+			instNext := cloneInstance(curInst)
+			prevVer := instNext.Version
+			instNext.StateJSON = string(stBytes)
+			instNext.UpdatedAt = now
+			instNext.Version++
+			if err := e.store.UpdateInstance(txCtx, instNext, prevVer); err != nil {
+				return err
+			}
+			nextInst = instNext
+			nextState = esNext
+			return nil
+		})
+		if cErr != nil {
+			failedComps++
+			compErrors = append(compErrors, ErrorRecord{
+				ID:         "wferr_" + rand.Text(),
+				TenantID:   curInst.TenantID,
+				InstanceID: curInst.ID,
+				StepName:   sName + ":compensate",
+				Message:    cErr.Error(),
+				Attempt:    attempt,
+				OccurredAt: now,
+			})
+			continue
+		}
+		curInst = nextInst
+		curState = nextState
+		compensatedSet[sName] = true
+	}
+
+	var finalInst Instance
+	if err := e.withinTx(ctx, func(txCtx context.Context) error {
+		if err := e.store.InsertError(txCtx, ErrorRecord{
+			ID:         "wferr_" + rand.Text(),
+			TenantID:   curInst.TenantID,
+			InstanceID: curInst.ID,
+			StepName:   stepName,
+			Message:    stepErr.Error(),
+			Attempt:    attempt,
+			OccurredAt: now,
+		}); err != nil {
+			return err
+		}
+		for _, rec := range compErrors {
+			if err := e.store.InsertError(txCtx, rec); err != nil {
+				return err
 			}
 		}
-	}
-	es.Data = sc.Data
-	stBytes, _ := json.Marshal(es)
-	inst.StateJSON = string(stBytes)
-	inst.NextWakeAt = nil
-	inst.CompletedAt = &now
-	if compensated {
-		inst.Status = StatusCompensated
-	} else {
-		inst.Status = StatusFailed
-	}
-	if err := e.store.UpdateInstance(ctx, inst, prevVer); err != nil {
+		stBytes, err := json.Marshal(curState)
+		if err != nil {
+			return err
+		}
+		instNext := cloneInstance(curInst)
+		prevVer := instNext.Version
+		instNext.RetryCount = attempt
+		instNext.StateJSON = string(stBytes)
+		instNext.NextWakeAt = nil
+		instNext.CompletedAt = &now
+		instNext.UpdatedAt = now
+		instNext.Version++
+		if requiredComps > 0 && failedComps == 0 {
+			instNext.Status = StatusCompensated
+		} else {
+			instNext.Status = StatusFailed
+		}
+		if err := e.store.UpdateInstance(txCtx, instNext, prevVer); err != nil {
+			return err
+		}
+		finalInst = instNext
+		return nil
+	}); err != nil {
 		return Instance{}, err
 	}
-	return inst, stepErr
+	return finalInst, stepErr
 }
 
 // PollDue advances up to limit due workflow instances.

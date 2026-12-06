@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -127,14 +128,37 @@ func (s *Store) ReadDetailed(ctx context.Context, layers []settings.Layer, key s
 	}
 
 	wanted := make(map[settings.Layer]bool, len(layers))
+	uniqueLayers := make([]settings.Layer, 0, len(layers))
 	for _, l := range layers {
-		wanted[l] = true
+		if !wanted[l] {
+			wanted[l] = true
+			uniqueLayers = append(uniqueLayers, l)
+		}
 	}
+
+	var where strings.Builder
+	args := make([]any, 0, 1+len(uniqueLayers)*5)
+	args = append(args, key)
+	where.WriteString("setting_key = ")
+	where.WriteString(d.Placeholder(1))
+	where.WriteString(" AND (")
+	paramIdx := 2
+	for i, l := range uniqueLayers {
+		if i > 0 {
+			where.WriteString(" OR ")
+		}
+		fmt.Fprintf(&where, "(tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s)",
+			d.Placeholder(paramIdx), d.Placeholder(paramIdx+1), d.Placeholder(paramIdx+2), d.Placeholder(paramIdx+3), d.Placeholder(paramIdx+4))
+		paramIdx += 5
+		args = append(args, l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID)
+	}
+	where.WriteString(")")
+
 	query := fmt.Sprintf(
-		"SELECT tenant_id, scope_kind, scope_id, user_kind, user_id, value_json FROM %s WHERE setting_key = %s",
-		s.entriesTable(), d.Placeholder(1),
+		"SELECT tenant_id, scope_kind, scope_id, user_kind, user_id, value_json FROM %s WHERE %s",
+		s.entriesTable(), where.String(),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, key)
+	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return settings.DetailedSnapshot{}, err
 	}
@@ -185,43 +209,26 @@ func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value jso
 	}
 
 	ts := dbport.TimestampParam(d, s.now())
-	updSQL := fmt.Sprintf(
-		"UPDATE %s SET value_json = %s, version = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s AND setting_key = %s",
-		s.entriesTable(),
-		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
-		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-		d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
-	)
-	res, err := tx.ExecContext(ctx, updSQL,
-		string(value), version, ts,
-		l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
-	)
-	if err != nil {
-		return 0, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if affected == 0 {
-		insSQL := fmt.Sprintf(
-			"INSERT INTO %s(tenant_id, scope_kind, scope_id, user_kind, user_id, setting_key, value_json, version, updated_at) VALUES(%s)",
+	var upsertSQL string
+	switch d.Engine {
+	case dbport.EngineMySQL:
+		upsertSQL = fmt.Sprintf(
+			"INSERT INTO %s(tenant_id, scope_kind, scope_id, user_kind, user_id, setting_key, value_json, version, updated_at) VALUES(%s) "+
+				"ON DUPLICATE KEY UPDATE value_json = VALUES(value_json), version = VALUES(version), updated_at = VALUES(updated_at)",
 			s.entriesTable(), d.Placeholders(1, 9),
 		)
-		if _, err := tx.ExecContext(ctx, insSQL,
-			l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
-			string(value), version, ts,
-		); err != nil {
-			if !dbport.IsUniqueViolation(err) {
-				return 0, err
-			}
-			if _, updErr := tx.ExecContext(ctx, updSQL,
-				string(value), version, ts,
-				l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
-			); updErr != nil {
-				return 0, updErr
-			}
-		}
+	default:
+		upsertSQL = fmt.Sprintf(
+			"INSERT INTO %s(tenant_id, scope_kind, scope_id, user_kind, user_id, setting_key, value_json, version, updated_at) VALUES(%s) "+
+				"ON CONFLICT (tenant_id, scope_kind, scope_id, user_kind, user_id, setting_key) DO UPDATE SET value_json = EXCLUDED.value_json, version = EXCLUDED.version, updated_at = EXCLUDED.updated_at",
+			s.entriesTable(), d.Placeholders(1, 9),
+		)
+	}
+	if _, err := tx.ExecContext(ctx, upsertSQL,
+		l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
+		string(value), version, ts,
+	); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -251,6 +258,14 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Acquire meta(id=1) row lock FIRST, matching Put lock order to eliminate AB-BA deadlocks.
+	if _, err := tx.ExecContext(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+		return 0, err
+	}
+	var version uint64
+	if err := tx.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+		return 0, err
+	}
 	delSQL := fmt.Sprintf(
 		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s AND setting_key = %s",
 		s.entriesTable(),
@@ -258,13 +273,6 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
 	if _, err := tx.ExecContext(ctx, delSQL, l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key); err != nil {
-		return 0, err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
-		return 0, err
-	}
-	var version uint64
-	if err := tx.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

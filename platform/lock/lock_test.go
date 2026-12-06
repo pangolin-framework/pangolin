@@ -163,9 +163,15 @@ func TestLockValidationAndConcurrency(t *testing.T) {
 	if err := held.Release(nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("nil ctx release: %v", err)
 	}
-	if err := held.Release(cancelled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled release: %v", err)
+	// Release MUST clean up even when caller's ctx is already canceled.
+	if err := held.Release(cancelled); err != nil {
+		t.Fatalf("cancelled release should still unlock, got %v", err)
 	}
+	reacq, err := locker.Acquire(ctx, "busy", time.Minute)
+	if err != nil {
+		t.Fatalf("lock leaked after cancelled release: %v", err)
+	}
+	_ = reacq.Release(ctx)
 
 	// Concurrent acquisition race: exactly one winner while held.
 	var winners atomic.Int32

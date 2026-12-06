@@ -47,7 +47,7 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"ov": ovdb.MigrationsFor(d.Engine)}), 4800004, 5000000)
+	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"ov": ovdb.MigrationsFor(d.Engine)}), 4800010, 5000000)
 	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "ov", Directory: "ov"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,11 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 		t.Fatalf("expected 2 archived blob versions, got %d %v", len(versions), err)
 	}
 
-	// Prune with KeepLast(1) + PruneCleanup -> physically deletes o1's blob and removes v1 row!
+	// Prune with KeepLast(1) + PruneCleanup -> physically deletes o1's blob AND reclaims o1's metadata quota!
+	usageBefore, err := c.Usage(ctx)
+	if err != nil || usageBefore.ObjectCount != 3 || usageBefore.CommittedBytes != 24 {
+		t.Fatalf("usageBefore: %+v %v", usageBefore, err)
+	}
 	rep, err := ovSvc.Prune(ctx, ovblob.ObjectTypeBlob, "docs:report.pdf", objectversioning.KeepLast(1), ovblob.PruneCleanup(reg))
 	if err != nil || rep.Pruned != 1 {
 		t.Fatalf("Prune: %+v %v", rep, err)
@@ -107,6 +111,22 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 	}
 	if exists, _ := memProv.Exists(ctx, o2.StorageKey); !exists {
 		t.Fatal("expected retained o2 physical blob to still exist")
+	}
+	usageAfter, err := c.Usage(ctx)
+	if err != nil || usageAfter.ObjectCount != 2 || usageAfter.CommittedBytes != 16 {
+		t.Fatalf("expected metadata quota reclaimed (2 objs / 16 bytes), got %+v %v", usageAfter, err)
+	}
+
+	// Delimiter injection in container name rejected by ObjectID and BeforeOverwrite!
+	if _, err := ovblob.ObjectID("a:b", "f.pdf"); !errors.Is(err, objectversioning.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on ':' in container name, got %v", err)
+	}
+	if _, err := hook.BeforeOverwrite(ctx, pblob.Object{ID: "x", Container: "a:b", LogicalName: "f.pdf"}, o2); !errors.Is(err, objectversioning.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on ':' container in BeforeOverwrite, got %v", err)
+	}
+	// PruneCleanup tolerates already-deleted metadata record cleanly.
+	if err := ovblob.PruneCleanup(reg)(ctx, objectversioning.Version{Content: `{"object_id":"already-gone","container":"docs","storage_key":"missing-key"}`}); err != nil {
+		t.Fatalf("expected nil on missing record/key in PruneCleanup, got %v", err)
 	}
 
 	// Bad JSON / missing fields in PruneCleanup.

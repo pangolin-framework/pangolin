@@ -255,6 +255,16 @@ func (m *MemoryGrantStore) ListGrants(ctx context.Context, target scope.ScopeRef
 	return out, nil
 }
 
+func mergeUserDecision(current, next Decision) Decision {
+	if current == Deny || next == Deny {
+		return Deny
+	}
+	if current == Allow || next == Allow {
+		return Allow
+	}
+	return Abstain
+}
+
 func (m *MemoryGrantStore) SnapshotRules(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (Rules, error) {
 	if ctx == nil || permission == "" || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return Rules{}, ErrInvalid
@@ -267,9 +277,12 @@ func (m *MemoryGrantStore) SnapshotRules(ctx context.Context, target scope.Scope
 
 	var rules Rules
 	if g, ok := m.grants[grantKey{scope: target, provider: ProviderUser, providerKey: PrincipalKey(principal), permission: permission}]; ok {
-		rules.User = g.Decision
-	} else if g, ok := m.grants[grantKey{scope: target, provider: ProviderUser, providerKey: principal.ID, permission: permission}]; ok {
-		rules.User = g.Decision
+		rules.User = mergeUserDecision(rules.User, g.Decision)
+	}
+	if principal.Kind == "user" {
+		if g, ok := m.grants[grantKey{scope: target, provider: ProviderUser, providerKey: principal.ID, permission: permission}]; ok {
+			rules.User = mergeUserDecision(rules.User, g.Decision)
+		}
 	}
 	if len(roleIDs) > 0 {
 		rules.Roles = make([]Decision, 0, len(roleIDs))

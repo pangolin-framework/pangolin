@@ -3,11 +3,12 @@ package nats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/nats-io/nats.go"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 )
 
 type Broker struct {
@@ -88,17 +89,37 @@ func (b *Broker) Subscribe(durable string) (*Subscription, error) {
 	return &Subscription{s}, nil
 }
 
-type Subscription struct{ subscription *nats.Subscription }
+type pullSub interface {
+	Fetch(batch int, opts ...nats.PullOpt) ([]*nats.Msg, error)
+	Unsubscribe() error
+}
+
+type Subscription struct{ subscription pullSub }
 
 func (s *Subscription) Next(ctx context.Context) (*Delivery, error) {
+	if s == nil || s.subscription == nil {
+		return nil, errors.New("subscription closed")
+	}
 	messages, e := s.subscription.Fetch(1, nats.Context(ctx))
 	if e != nil {
 		return nil, e
 	}
-	event, e := distributed.Decode(messages[0].Data)
-	if e != nil {
-		return nil, e
+	if len(messages) != 1 || messages[0] == nil {
+		return nil, errors.New("empty JetStream delivery")
 	}
-	return &Delivery{event, messages[0]}, nil
+	msg := messages[0]
+	event, e := distributed.Decode(msg.Data)
+	if e != nil {
+		return nil, errors.Join(e, msg.Term())
+	}
+	return &Delivery{event, msg}, nil
+}
+
+// Close releases the underlying pull subscription.
+func (s *Subscription) Close() error {
+	if s == nil || s.subscription == nil {
+		return nil
+	}
+	return s.subscription.Unsubscribe()
 }
 func (b *Broker) Close() { b.connection.Close() }

@@ -5,7 +5,6 @@ package portability_test
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -14,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/persistence/mysql"
@@ -150,12 +148,12 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		}
 		dsn = ensureMySQLParseTime(dsn)
 
-		db, err := sql.Open("mysql", dsn)
+		res, err := mysql.Open(mysql.Config{DSN: dsn, MaxOpen: 8, Key: "mysql-platform"})
 		if err != nil {
-			t.Fatalf("sql.Open mysql: %v", err)
+			t.Fatalf("mysql.Open: %v", err)
 		}
+		db := res.Pool()
 		defer db.Close()
-		db.SetMaxOpenConns(8)
 
 		tables := []string{
 			"pangolin_tenantdb_databases",
@@ -240,10 +238,6 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		}
 		t.Cleanup(func() { _ = dropAll(context.Background()) })
 
-		res, err := mysql.Wrap(db, "mysql-platform")
-		if err != nil {
-			t.Fatalf("mysql.Wrap: %v", err)
-		}
 		runFullPlatformPortability(t, engineHarness{
 			Name:        "mysql",
 			Config:      configMap{"database.driver": "mysql"},

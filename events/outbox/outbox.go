@@ -187,6 +187,15 @@ func (w *Worker) Dispatch(ctx context.Context) (sent bool, dispatchErr error) {
 			slog.ErrorContext(ctx, "outbox delivery dead", "event_id", claim.Envelope.ID, "attempts", claim.Attempts)
 		}
 	}
-	finishErr := w.store.Complete(ctx, *claim, err == nil, w.policy.Backoff(claim.Attempts), code)
+	cleanupTimeout := 5 * time.Second
+	if w.policy.Lease > 0 && w.policy.Lease < cleanupTimeout {
+		cleanupTimeout = w.policy.Lease
+	}
+	if cleanupTimeout < time.Second {
+		cleanupTimeout = time.Second
+	}
+	completeCtx, stopComplete := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer stopComplete()
+	finishErr := w.store.Complete(completeCtx, *claim, err == nil, w.policy.Backoff(claim.Attempts), code)
 	return err == nil && finishErr == nil, errors.Join(err, finishErr)
 }

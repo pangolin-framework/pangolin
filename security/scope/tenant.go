@@ -38,6 +38,13 @@ func Current(ctx context.Context) (ScopeBinding, bool) {
 	return bindingVar.Current(ctx)
 }
 
+// Clear returns a derived context with any active scope binding and admitter
+// cleared, without mutating ctx. Identity-boundary transitions such as
+// impersonation call Clear so stale scope bindings cannot carry over.
+func Clear(ctx context.Context) context.Context {
+	return admitterVar.Clear(bindingVar.Clear(ctx))
+}
+
 // IdentityReader is supplied by the trusted authentication adapter at composition.
 type IdentityReader func(context.Context) (PrincipalRef, string, bool)
 type tenantResolver struct{ identity IdentityReader }
@@ -47,7 +54,7 @@ type tenantResolver struct{ identity IdentityReader }
 func NewTenantResolver(identity IdentityReader) ScopeResolver { return &tenantResolver{identity} }
 func (r *tenantResolver) Bind(ctx context.Context, ref ScopeRef) (context.Context, error) {
 	if ctx == nil || r.identity == nil {
-		return nil, fmt.Errorf("scope identity required")
+		return nil, fmt.Errorf("%w: scope identity required", ErrDenied)
 	}
 	if e := Validate(ref); e != nil {
 		return nil, e
@@ -57,7 +64,7 @@ func (r *tenantResolver) Bind(ctx context.Context, ref ScopeRef) (context.Contex
 	}
 	p, tenant, ok := r.identity(ctx)
 	if !ok || p.ID == "" || (p.Kind != "user" && p.Kind != "service") || tenant == "" || ref.TenantID != tenant || ref.Kind != "tenant" || ref.ID != tenant {
-		return nil, fmt.Errorf("scope access denied")
+		return nil, fmt.Errorf("%w: scope access denied", ErrDenied)
 	}
 	b := ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "tenant-only-m1"}
 	return bindingVar.With(admitterVar.With(ctx, r), b), nil

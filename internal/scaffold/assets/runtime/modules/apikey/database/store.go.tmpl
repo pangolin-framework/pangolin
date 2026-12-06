@@ -189,23 +189,34 @@ func (s *Store) List(ctx context.Context, target scope.ScopeRef) ([]apikey.APIKe
 	return out, rows.Err()
 }
 
-func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
+func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
 	d := s.Dialect.Effective()
+	tsNow := dbport.TimestampParam(d, now)
 	q := fmt.Sprintf(
-		"UPDATE %s SET prefix = %s, secret_hash = %s, prev_secret_hash = %s, prev_expires_at = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND revoked_at IS NULL",
+		"UPDATE %s SET prefix = %s, secret_hash = %s, prev_secret_hash = %s, prev_expires_at = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND secret_hash = %s AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > %s)",
 		s.table(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
-		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9), d.Placeholder(10), d.Placeholder(11),
 	)
 	res, err := s.DB.ExecContext(ctx, q,
-		newPrefix, newSecretHash, optStr(prevSecretHash), optTS(d, prevExpiresAt), dbport.TimestampParam(d, now),
-		target.TenantID, target.Kind, target.ID, keyID,
+		newPrefix, newSecretHash, optStr(prevSecretHash), optTS(d, prevExpiresAt), tsNow,
+		target.TenantID, target.Kind, target.ID, keyID, expectedSecretHash, tsNow,
 	)
 	if err != nil {
 		return apikey.APIKey{}, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return apikey.APIKey{}, apikey.ErrNotFound
+		cur, err := s.Get(ctx, target, keyID)
+		if err != nil {
+			return apikey.APIKey{}, err
+		}
+		if cur.RevokedAt != nil {
+			return apikey.APIKey{}, apikey.ErrRevoked
+		}
+		if cur.ExpiresAt != nil && !cur.ExpiresAt.After(now) {
+			return apikey.APIKey{}, apikey.ErrExpired
+		}
+		return apikey.APIKey{}, apikey.ErrConflict
 	}
 	return s.Get(ctx, target, keyID)
 }
@@ -213,7 +224,7 @@ func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, newPre
 func (s *Store) Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET revoked_at = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		"UPDATE %s SET revoked_at = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND revoked_at IS NULL",
 		s.table(),
 		d.Placeholder(1), d.Placeholder(2),
 		d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
@@ -267,10 +278,31 @@ func (s *Store) ListExpiringUnnotified(ctx context.Context, target scope.ScopeRe
 func (s *Store) MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET expiry_notified_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		"UPDATE %s SET expiry_notified_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND expiry_notified_at IS NULL AND revoked_at IS NULL",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	_, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
+	res, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		if _, err := s.Get(ctx, target, keyID); err != nil {
+			return err
+		}
+		return apikey.ErrConflict
+	}
+	return nil
+}
+
+// ReleaseExpiryNotificationClaim clears expiry_notified_at when the caller's
+// OnExpiring hook fails, matching claimedAt so another worker's claim is untouched.
+func (s *Store) ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET expiry_notified_at = NULL WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND expiry_notified_at = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	_, err := s.DB.ExecContext(ctx, q, target.TenantID, target.Kind, target.ID, keyID, dbport.TimestampParam(d, claimedAt))
 	return err
 }
 

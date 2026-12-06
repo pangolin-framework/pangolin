@@ -47,6 +47,12 @@ func WithPrefix(prefix string) Option {
 	return func(c *config) { c.prefix = prefix }
 }
 
+var hashTagReplacer = strings.NewReplacer("%", "%25", "{", "%7B", "}", "%7D", ":", "%3A")
+
+func escapeHashTag(s string) string {
+	return hashTagReplacer.Replace(s)
+}
+
 func resolvePrefix(opts []Option) string {
 	cfg := config{prefix: "pg:"}
 	for _, opt := range opts {
@@ -137,21 +143,25 @@ func (c *Cache) GetMany(ctx context.Context, resources []cache.Resource) (map[ca
 		}
 		keys[i] = k
 	}
-	raws, err := c.client.MGet(ctx, keys...).Result()
-	if err != nil {
+	pipe := c.client.Pipeline()
+	cmds := make([]*goredis.StringCmd, len(keys))
+	for i, k := range keys {
+		cmds[i] = pipe.Get(ctx, k)
+	}
+	_, err := pipe.Exec(ctx)
+	if err != nil && !errors.Is(err, goredis.Nil) {
 		return nil, err
 	}
 	out := make(map[cache.Resource][]byte, len(resources))
-	for i, raw := range raws {
-		if raw == nil {
+	for i, cmd := range cmds {
+		val, cerr := cmd.Bytes()
+		if errors.Is(cerr, goredis.Nil) {
 			continue
 		}
-		switch v := raw.(type) {
-		case string:
-			out[resources[i]] = []byte(v)
-		case []byte:
-			out[resources[i]] = append([]byte(nil), v...)
+		if cerr != nil {
+			return nil, cerr
 		}
+		out[resources[i]] = val
 	}
 	return out, nil
 }

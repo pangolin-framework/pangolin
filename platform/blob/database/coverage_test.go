@@ -63,16 +63,73 @@ func TestSQLiteBlobStoreUOWAndErrorBranches(t *testing.T) {
 	if err := st.InsertStaged(ctx, obj); err != nil {
 		t.Fatal(err)
 	}
+	var closedCtx context.Context
 	if err := mgr.Within(scopedCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		closedCtx = txCtx
 		if _, err := st.Commit(txCtx, "u1", "docs", "t1", "tenant", "t1", now); err != nil {
 			return err
 		}
+		// Usage inside UOW must execute via UOW executor so PG FORCE RLS sees transaction settings!
+		if u, err := st.Usage(txCtx, "docs", "t1"); err != nil || u.CommittedBytes != 10 || u.ObjectCount != 1 {
+			t.Fatalf("UOW Usage: %+v %v", u, err)
+		}
+		if _, err := st.MarkDeletingIfCommitted(txCtx, "u1", "docs", "t1", "tenant", "t1"); err != nil {
+			return err
+		}
+		// Second MarkDeletingIfCommitted must return ErrStateConflict!
+		if _, err := st.MarkDeletingIfCommitted(txCtx, "u1", "docs", "t1", "tenant", "t1"); !errors.Is(err, blob.ErrStateConflict) {
+			t.Fatalf("expected ErrStateConflict on second MarkDeletingIfCommitted, got %v", err)
+		}
+		// Idempotent MarkDeleting on already-deleting row (MySQL RowsAffected == 0 case) must succeed!
 		if _, err := st.MarkDeleting(txCtx, "u1", "docs", "t1", "tenant", "t1"); err != nil {
 			return err
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := st.MarkDeletingIfCommitted(ctx, "missing", "docs", "t1", "tenant", "t1"); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// DB-UOW: closed UOW context MUST fail closed with uow.ErrClosed on EVERY method!
+	if err := st.InsertStaged(closedCtx, obj); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("InsertStaged closed UOW: %v", err)
+	}
+	if _, err := st.Commit(closedCtx, "u1", "docs", "t1", "tenant", "t1", now); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("Commit closed UOW: %v", err)
+	}
+	if _, _, err := st.Get(closedCtx, "u1", "docs", "t1", "tenant", "t1"); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("Get closed UOW: %v", err)
+	}
+	if _, err := st.MarkDeleting(closedCtx, "u1", "docs", "t1", "tenant", "t1"); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("MarkDeleting closed UOW: %v", err)
+	}
+	if _, err := st.MarkDeletingIfCommitted(closedCtx, "u1", "docs", "t1", "tenant", "t1"); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("MarkDeletingIfCommitted closed UOW: %v", err)
+	}
+	if err := st.DeleteRecord(closedCtx, "u1"); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("DeleteRecord closed UOW: %v", err)
+	}
+	if _, err := st.ListOrphans(closedCtx, now, 10); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("ListOrphans closed UOW: %v", err)
+	}
+	if _, err := st.Usage(closedCtx, "docs", "t1"); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("Usage closed UOW: %v", err)
+	}
+
+	// Corrupted timestamps must return parse errors rather than swallowing them.
+	_, _ = res.Pool().Exec("UPDATE pangolin_blob_objects SET committed_at = 'bad-ts' WHERE id = 'u1'")
+	if _, _, err := st.Get(ctx, "u1", "docs", "t1", "tenant", "t1"); err == nil {
+		t.Fatal("expected parse error for bad committed_at")
+	}
+	_, _ = res.Pool().Exec("UPDATE pangolin_blob_objects SET created_at = 'bad-ts' WHERE id = 'u1'")
+	if _, _, err := st.Get(ctx, "u1", "docs", "t1", "tenant", "t1"); err == nil {
+		t.Fatal("expected parse error for bad created_at")
+	}
+	_, _ = res.Pool().Exec("UPDATE pangolin_blob_objects SET expires_at = 'bad-ts' WHERE id = 'u1'")
+	if _, _, err := st.Get(ctx, "u1", "docs", "t1", "tenant", "t1"); err == nil {
+		t.Fatal("expected parse error for bad expires_at")
 	}
 	if _, err := st.Commit(ctx, "missing", "docs", "t1", "tenant", "t1", now); !errors.Is(err, blob.ErrNotFound) {
 		t.Fatal(err)

@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/coreos/go-oidc/v3 v3.17.0
-	github.com/pangolin-framework/pangolin v0.5.0
+	github.com/pangolin-framework/pangolin v0.5.1
 	golang.org/x/oauth2 v0.35.0
 )
 

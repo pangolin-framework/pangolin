@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -161,10 +162,14 @@ func (m *MemoryEphemeral) GetAndDelete(ctx context.Context, key string) ([]byte,
 	if !ok {
 		return nil, false, nil
 	}
-	delete(m.entries, key)
-	if !now.Before(e.expires) || e.isInt {
+	if !now.Before(e.expires) {
+		delete(m.entries, key)
 		return nil, false, nil
 	}
+	if e.isInt {
+		return nil, false, nil
+	}
+	delete(m.entries, key)
 	return append([]byte(nil), e.value...), true, nil
 }
 
@@ -221,6 +226,9 @@ func (m *MemoryEphemeral) IncrementWindow(ctx context.Context, key string, delta
 	e, ok := m.entries[key]
 	if ok && now.Before(e.expires) {
 		if !e.isInt {
+			return WindowCounter{}, ErrInvalid
+		}
+		if delta > math.MaxInt64-e.counter {
 			return WindowCounter{}, ErrInvalid
 		}
 		e.counter += delta

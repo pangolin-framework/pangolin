@@ -110,11 +110,46 @@ func TestSQLiteI18nStoreLifecycle(t *testing.T) {
 		t.Fatalf("expected updated Asia/Taipei, got %q", tz)
 	}
 
-	// Verify MigrationsFor returns all 3 engines.
+	// Verify MigrationsFor returns all 3 engines (4700001 + 4800031).
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
 		entries, err := fs.ReadDir(i18ndb.MigrationsFor(eng), ".")
-		if err != nil || len(entries) != 1 {
+		if err != nil || len(entries) != 2 {
 			t.Fatalf("engine %s migrations missing: %v %v", eng, entries, err)
+		}
+	}
+
+	// Barrier concurrency: interleaved SetOverride + DeleteOverride + SetTenantTimezone without deadlocks.
+	start := make(chan struct{})
+	errCh := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		go func(id int) {
+			<-start
+			for j := 0; j < 10; j++ {
+				switch id % 3 {
+				case 0:
+					if err := store.SetOverride(ctx, i18n.Override{TenantID: "t-conc", Resource: "orders", Locale: "en", Key: "k", Value: "v"}); err != nil {
+						errCh <- err
+						return
+					}
+				case 1:
+					if err := store.DeleteOverride(ctx, "t-conc", "orders", "en", "k"); err != nil {
+						errCh <- err
+						return
+					}
+				default:
+					if err := store.SetTenantTimezone(ctx, "t-conc", "UTC"); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}
+			errCh <- nil
+		}(i)
+	}
+	close(start)
+	for i := 0; i < 6; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
 		}
 	}
 }

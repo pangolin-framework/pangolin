@@ -110,7 +110,6 @@ func (l PostgresLocker) Acquire(ctx context.Context, key int64) (Lock, error) {
 		return nil, err
 	}
 	if err = locker.SessionLock(ctx, conn); err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
 	return &sessionLock{conn: conn, locker: locker}, nil
@@ -129,7 +128,9 @@ func (l *sessionLock) Release(ctx context.Context) error {
 			ctx = context.Background()
 		}
 		l.err = l.locker.SessionUnlock(ctx, l.conn)
-		l.err = errors.Join(l.err, l.conn.Close())
+		if l.err == nil {
+			l.err = l.conn.Close()
+		}
 	})
 	return l.err
 }
@@ -266,14 +267,14 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 	}
 	files := &bundleFS{files: map[string][]byte{}}
 	versions := map[int64]string{}
-	maxima := map[string]int64{}
+	minima := map[string]int64{}
 	for _, m := range ordered {
 		directory, err := fs.ReadDir(source, m.Directory)
 		if err != nil {
 			return nil, fmt.Errorf("migration directory %s: %w", m.Module, err)
 		}
 		count := 0
-		var minimum, maximum int64
+		var minimum int64
 		for _, entry := range directory {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 				continue
@@ -296,19 +297,16 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 			if minimum == 0 || version < minimum {
 				minimum = version
 			}
-			if version > maximum {
-				maximum = version
-			}
 		}
 		if count == 0 {
 			return nil, fmt.Errorf("no SQL migrations for %s", m.Module)
 		}
 		for _, dep := range m.DependsOn {
-			if minimum <= maxima[dep] {
+			if minimum <= minima[dep] {
 				return nil, fmt.Errorf("migration versions for %s precede dependency %s", m.Module, dep)
 			}
 		}
-		maxima[m.Module] = maximum
+		minima[m.Module] = minimum
 	}
 	if len(files.files) == 0 {
 		return nil, errors.New("migration modules required")

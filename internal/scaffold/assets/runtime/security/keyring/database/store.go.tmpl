@@ -71,15 +71,25 @@ func (s *Store) table() string {
 	return s.Dialect.Effective().Table("pangolin_security", "keyring_keys")
 }
 
+func wrapAADV2(purpose, keyID string, alg keyring.Algorithm) []byte {
+	a := string(alg)
+	return []byte(fmt.Sprintf("v2|%d:%s|%d:%s|%d:%s", len(purpose), purpose, len(keyID), keyID, len(a), a))
+}
+
+func wrapAADLegacy(purpose, keyID string, alg keyring.Algorithm) []byte {
+	return []byte(purpose + ":" + keyID + ":" + string(alg))
+}
+
 func (s *Store) encodeMaterial(ctx context.Context, k keyring.Key) (wrapped bool, encoded string, err error) {
 	raw := k.Material.Bytes()
 	if len(raw) == 0 {
 		return false, "", fmt.Errorf("%w: empty material", keyring.ErrInvalid)
 	}
+	defer clear(raw)
 	if s.Wrapper == nil {
 		return false, base64.RawStdEncoding.EncodeToString(raw), nil
 	}
-	aad := []byte(k.Purpose + ":" + k.ID + ":" + string(k.Algorithm))
+	aad := wrapAADV2(k.Purpose, k.ID, k.Algorithm)
 	sealed, err := s.Wrapper.Encrypt(ctx, "keyring.wrap", raw, aad)
 	if err != nil {
 		return false, "", err
@@ -92,18 +102,27 @@ func (s *Store) decodeMaterial(ctx context.Context, purpose, keyID string, alg k
 		if s.Wrapper == nil {
 			return keyring.SecretBytes{}, fmt.Errorf("%w: key %q is wrapped but no Wrapper is configured", keyring.ErrDecryptFailed, keyID)
 		}
-		aad := []byte(purpose + ":" + keyID + ":" + string(alg))
-		plain, err := s.Wrapper.Decrypt(ctx, "keyring.wrap", []byte(encoded), aad)
+		plain, err := s.Wrapper.Decrypt(ctx, "keyring.wrap", []byte(encoded), wrapAADV2(purpose, keyID, alg))
+		if err != nil && errors.Is(err, keyring.ErrDecryptFailed) {
+			if legacyPlain, legacyErr := s.Wrapper.Decrypt(ctx, "keyring.wrap", []byte(encoded), wrapAADLegacy(purpose, keyID, alg)); legacyErr == nil {
+				plain, err = legacyPlain, nil
+			}
+		}
 		if err != nil {
 			return keyring.SecretBytes{}, err
 		}
-		return keyring.NewSecretBytes(plain), nil
+		secret := keyring.NewSecretBytes(plain)
+		clear(plain)
+		return secret, nil
 	}
 	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimSpace(encoded))
 	if err != nil || len(raw) == 0 {
+		clear(raw)
 		return keyring.SecretBytes{}, fmt.Errorf("%w: corrupted stored key material", keyring.ErrDecryptFailed)
 	}
-	return keyring.NewSecretBytes(raw), nil
+	secret := keyring.NewSecretBytes(raw)
+	clear(raw)
+	return secret, nil
 }
 
 func (s *Store) scanKey(ctx context.Context, scanner interface{ Scan(...any) error }) (keyring.Key, error) {
@@ -383,8 +402,17 @@ func (s *Store) Revoke(ctx context.Context, purpose, keyID string) error {
 		return err
 	}
 	if affected == 0 {
-		// Check whether the row exists (MySQL reports 0 rows affected if already revoked).
-		if _, err := s.Get(ctx, purpose, keyID); err != nil {
+		// Check whether the row exists (MySQL reports 0 rows affected if already revoked)
+		// without fetching or decrypting key material.
+		existsSQL := fmt.Sprintf(
+			"SELECT 1 FROM %s WHERE purpose = %s AND key_id = %s",
+			s.table(), d.Placeholder(1), d.Placeholder(2),
+		)
+		var one int
+		if err := s.DB.QueryRowContext(ctx, existsSQL, purpose, keyID).Scan(&one); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return keyring.ErrKeyNotFound
+			}
 			return err
 		}
 	}

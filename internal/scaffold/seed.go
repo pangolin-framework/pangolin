@@ -2,8 +2,6 @@ package scaffold
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -31,7 +29,7 @@ func (c CLI) seed(ctx context.Context, args []string) error {
 		return commandError{message: "seed takes no positional arguments; use --tenant, --module, or --dry-run"}
 	}
 
-	proj, err := c.readProject()
+	proj, err := c.project()
 	if err != nil {
 		return fmt.Errorf("seed requires a panGOlin project (pangolin.json): %w", err)
 	}
@@ -62,6 +60,9 @@ func (c CLI) seed(ctx context.Context, args []string) error {
 		return nil
 	}
 
+	if err := c.safeDirectory(filepath.Join("cmd", "seed")); err != nil {
+		return commandError{message: fmt.Sprintf("unsafe seed entrypoint: %v", err), cause: err}
+	}
 	seedEntry := filepath.Join(c.Dir, "cmd", "seed")
 	if info, statErr := os.Stat(seedEntry); statErr != nil || !info.IsDir() {
 		return commandError{
@@ -92,21 +93,6 @@ func (c CLI) seed(ctx context.Context, args []string) error {
 		return fmt.Errorf("seed execution failed: %w", err)
 	}
 	return nil
-}
-
-func (c CLI) readProject() (Project, error) {
-	data, err := os.ReadFile(filepath.Join(c.Dir, "pangolin.json"))
-	if err != nil {
-		return Project{}, err
-	}
-	var p Project
-	if err := json.Unmarshal(data, &p); err != nil {
-		return Project{}, err
-	}
-	if p.Name == "" {
-		return Project{}, errors.New("invalid pangolin.json: missing project name")
-	}
-	return p, nil
 }
 
 func projectModuleOrder(p Project) ([]string, error) {

@@ -17,11 +17,12 @@ import (
 )
 
 type fakeS3Transport struct {
-	mu          sync.Mutex
-	buckets     map[string]bool
-	objects     map[string][]byte
-	forceStatus int
-	forceBody   string
+	mu               sync.Mutex
+	buckets          map[string]bool
+	objects          map[string][]byte
+	forceStatus      int
+	forceBody        string
+	lastCreateBucket string
 }
 
 func newFakeS3Transport() *fakeS3Transport {
@@ -69,6 +70,12 @@ func (f *fakeS3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			return resp(http.StatusNotFound, ""), nil
 		case http.MethodPut:
+			if req.Body != nil {
+				b, _ := io.ReadAll(req.Body)
+				f.lastCreateBucket = string(b)
+			} else {
+				f.lastCreateBucket = ""
+			}
 			if f.buckets[bucket] {
 				return resp(http.StatusConflict, `<Error><Code>BucketAlreadyOwnedByYou</Code><Message>owned</Message></Error>`), nil
 			}
@@ -223,13 +230,76 @@ func TestHermeticS3ProviderUnitCoverage(t *testing.T) {
 	}
 	tr.forceStatus = 0
 
-	// Empty prefix objectKey path.
+	// Empty prefix objectKey path and strict segment validation.
 	noPref, err := NewWithClient(prov.client, "my-bucket", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if noPref.objectKey("/a/b") != "a/b" {
-		t.Fatalf("unexpected key: %s", noPref.objectKey("/a/b"))
+	if k, err := noPref.objectKey("/a/b"); err != nil || k != "a/b" {
+		t.Fatalf("unexpected key: %q err=%v", k, err)
+	}
+	for _, bad := range []string{"", " ", "/", "//", "../secret", "a/../b", "a\\b", "a\x00b", "a//b", "a/./b", "a/"} {
+		if _, err := prov.objectKey(bad); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("objectKey(%q) expected ErrInvalid, got %v", bad, err)
+		}
+		if err := prov.Put(ctx, bad, bytes.NewReader([]byte("x")), 1, ""); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("Put(%q) expected ErrInvalid, got %v", bad, err)
+		}
+		if _, err := prov.Get(ctx, bad); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("Get(%q) expected ErrInvalid, got %v", bad, err)
+		}
+		if err := prov.Delete(ctx, bad); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("Delete(%q) expected ErrInvalid, got %v", bad, err)
+		}
+		if _, err := prov.Exists(ctx, bad); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("Exists(%q) expected ErrInvalid, got %v", bad, err)
+		}
+	}
+	if _, err := NewWithClient(prov.client, "my-bucket", "../bad"); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("bad prefix expected ErrInvalid, got %v", err)
+	}
+	if _, err := New(Config{Endpoint: "http://s3.local.test", Bucket: "b", KeyPrefix: "a\\b"}); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("backslash prefix expected ErrInvalid, got %v", err)
+	}
+
+	// EnsureBucket sends LocationConstraint when region != "us-east-1", and omits it for "us-east-1".
+	trRegion := newFakeS3Transport()
+	apProv, err := New(Config{
+		Endpoint:        "http://s3.local.test",
+		Region:          "ap-northeast-1",
+		Bucket:          "tokyo-bucket",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		UsePathStyle:    true,
+		HTTPClient:      &http.Client{Transport: trRegion},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := apProv.EnsureBucket(ctx); err != nil {
+		t.Fatalf("ap-northeast-1 EnsureBucket: %v", err)
+	}
+	if !strings.Contains(trRegion.lastCreateBucket, "<LocationConstraint>ap-northeast-1</LocationConstraint>") {
+		t.Fatalf("expected LocationConstraint in CreateBucket body, got %q", trRegion.lastCreateBucket)
+	}
+	trUS := newFakeS3Transport()
+	usProv, err := New(Config{
+		Endpoint:        "http://s3.local.test",
+		Region:          "us-east-1",
+		Bucket:          "us-bucket",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		UsePathStyle:    true,
+		HTTPClient:      &http.Client{Transport: trUS},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := usProv.EnsureBucket(ctx); err != nil {
+		t.Fatalf("us-east-1 EnsureBucket: %v", err)
+	}
+	if strings.Contains(trUS.lastCreateBucket, "LocationConstraint") {
+		t.Fatalf("us-east-1 must NOT send LocationConstraint, got %q", trUS.lastCreateBucket)
 	}
 
 	// isNotFound branch coverage.

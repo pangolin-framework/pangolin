@@ -105,6 +105,21 @@ func scanEntries(rows *sql.Rows) ([]definitions.Entry, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) upsertSQL(d dbport.Dialect) string {
+	if d.Engine == dbport.EngineMySQL {
+		return fmt.Sprintf(
+			"INSERT INTO %s (service_namespace, kind, name, content_hash, payload_json, updated_at) VALUES (%s) "+
+				"ON DUPLICATE KEY UPDATE content_hash = VALUES(content_hash), payload_json = VALUES(payload_json), updated_at = VALUES(updated_at)",
+			s.table(), d.Placeholders(1, 6),
+		)
+	}
+	return fmt.Sprintf(
+		"INSERT INTO %s (service_namespace, kind, name, content_hash, payload_json, updated_at) VALUES (%s) "+
+			"ON CONFLICT (service_namespace, kind, name) DO UPDATE SET content_hash = EXCLUDED.content_hash, payload_json = EXCLUDED.payload_json, updated_at = EXCLUDED.updated_at",
+		s.table(), d.Placeholders(1, 6),
+	)
+}
+
 func (s *Store) ApplyNamespaceChanges(ctx context.Context, serviceNamespace string, upserts []definitions.Entry, deleteKeys []definitions.EntryKey) error {
 	d := s.Dialect.Effective()
 	//archguard:allow-raw-sql reason=startup dynamic definition namespace publish outside business UOW
@@ -114,26 +129,11 @@ func (s *Store) ApplyNamespaceChanges(ctx context.Context, serviceNamespace stri
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	updSQL := fmt.Sprintf(
-		"UPDATE %s SET content_hash = %s, payload_json = %s, updated_at = %s WHERE service_namespace = %s AND kind = %s AND name = %s",
-		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
-		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-	)
-	insSQL := fmt.Sprintf(
-		"INSERT INTO %s (service_namespace, kind, name, content_hash, payload_json, updated_at) VALUES (%s)",
-		s.table(), d.Placeholders(1, 6),
-	)
+	upsertSQL := s.upsertSQL(d)
 	for _, e := range upserts {
 		ts := dbport.TimestampParam(d, e.UpdatedAt.UTC())
-		res, err := tx.ExecContext(ctx, updSQL, e.ContentHash, e.PayloadJSON, ts, serviceNamespace, string(e.Kind), e.Name)
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, upsertSQL, serviceNamespace, string(e.Kind), e.Name, e.ContentHash, e.PayloadJSON, ts); err != nil {
 			return err
-		}
-		aff, _ := res.RowsAffected()
-		if aff == 0 {
-			if _, err := tx.ExecContext(ctx, insSQL, serviceNamespace, string(e.Kind), e.Name, e.ContentHash, e.PayloadJSON, ts); err != nil {
-				return err
-			}
 		}
 	}
 

@@ -31,10 +31,17 @@ func Allowed(r Rules) bool {
 	if r.User == Allow {
 		return true
 	}
+	roleAllow := false
 	for _, d := range r.Roles {
-		if d == Allow {
-			return true
+		if d == Deny {
+			return false
 		}
+		if d == Allow {
+			roleAllow = true
+		}
+	}
+	if roleAllow {
+		return true
 	}
 	if r.Tenant != Abstain {
 		return r.Tenant == Allow

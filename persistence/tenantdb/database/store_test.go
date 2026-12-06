@@ -17,9 +17,14 @@ import (
 
 func TestTenantDBStoreSQLite(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(tdbstore.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		entries, err := fs.ReadDir(tdbstore.MigrationsFor(eng), ".")
+		if err != nil || len(entries) != 2 {
 			t.Fatalf("migrations %s: %v %v", eng, entries, err)
 		}
+	}
+	mysqlV051, err := fs.ReadFile(tdbstore.MigrationsFor(dbport.EngineMySQL), "4800014_tenantdb_v051.sql")
+	if err != nil || len(mysqlV051) == 0 {
+		t.Fatalf("missing mysql v051 migration: %v", err)
 	}
 	if _, err := tdbstore.NewStore(nil, dbport.SQLiteDialect); !errors.Is(err, tenantdb.ErrInvalid) {
 		t.Fatal(err)
@@ -30,7 +35,7 @@ func TestTenantDBStoreSQLite(t *testing.T) {
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"tdb": tdbstore.MigrationsFor(d.Engine)}), 4800008, 5000000)
+	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"tdb": tdbstore.MigrationsFor(d.Engine)}), 4800014, 5000000)
 	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "tdb", Directory: "tdb"}}); err != nil {
 		t.Fatal(err)
 	}

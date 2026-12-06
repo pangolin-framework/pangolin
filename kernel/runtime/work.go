@@ -24,7 +24,7 @@ func NewWorkGroup() *WorkGroup {
 func (g *WorkGroup) Enter(ctx context.Context) (context.Context, func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if ctx == nil || g.closed {
+	if contextIsNil(ctx) || g.closed {
 		return nil, nil, fmt.Errorf("work admission closed")
 	}
 	if e := ctx.Err(); e != nil {
@@ -58,6 +58,9 @@ func (g *WorkGroup) Quiesce(context.Context) error {
 	return nil
 }
 func (g *WorkGroup) Drain(ctx context.Context) error {
+	if contextIsNil(ctx) {
+		return fmt.Errorf("drain context required")
+	}
 	g.mu.Lock()
 	empty := g.empty
 	g.mu.Unlock()

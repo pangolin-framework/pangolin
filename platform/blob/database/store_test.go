@@ -69,8 +69,46 @@ func TestSQLiteBlobStore(t *testing.T) {
 	if err := st.DeleteRecord(ctx, "b1"); err != nil {
 		t.Fatal(err)
 	}
+	// Expired staged object: Commit rejects with ErrStateConflict, ClaimExpiredStaged claims once, DeleteRecord only deletes deleting rows.
+	pastExp := now.Add(-time.Minute)
+	expObj := blob.Object{
+		ID: "b-exp", Container: "docs", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		LogicalName: "exp.txt", StorageKey: "t1/tenant/t1/docs/b-exp", ContentType: "text/plain",
+		SizeBytes: 5, SHA256: "h2", State: blob.StateStaged, ExpiresAt: &pastExp, CreatedAt: now.Add(-2 * time.Minute),
+	}
+	if err := st.InsertStaged(ctx, expObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, "b-exp", "docs", "t1", "tenant", "t1", now); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("expired Commit expected ErrStateConflict, got %v", err)
+	}
+	// DeleteRecord must NOT delete a staged row.
+	if err := st.DeleteRecord(ctx, "b-exp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.Get(ctx, "b-exp", "docs", "t1", "tenant", "t1"); err != nil || !ok {
+		t.Fatalf("DeleteRecord must not delete non-deleting row: ok=%v err=%v", ok, err)
+	}
+	claimed, err := st.ClaimExpiredStaged(ctx, "b-exp", now)
+	if err != nil || !claimed {
+		t.Fatalf("ClaimExpiredStaged first expected true: %v %v", claimed, err)
+	}
+	claimed2, err := st.ClaimExpiredStaged(ctx, "b-exp", now)
+	if err != nil || claimed2 {
+		t.Fatalf("ClaimExpiredStaged second expected false: %v %v", claimed2, err)
+	}
+	if err := st.DeleteRecord(ctx, "b-exp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.Get(ctx, "b-exp", "docs", "t1", "tenant", "t1"); err != nil || ok {
+		t.Fatalf("expected deleted after ClaimExpiredStaged + DeleteRecord: ok=%v err=%v", ok, err)
+	}
+	// Exercise Postgres Usage SQL branch cleanly.
+	pgSt, _ := blobdb.NewStore(res.Pool(), dbport.Dialect{Engine: dbport.EnginePostgres})
+	_, _ = pgSt.Usage(ctx, "docs", "t1")
+
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(blobdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(blobdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
 		}
 	}

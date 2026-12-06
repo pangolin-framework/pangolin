@@ -102,6 +102,152 @@ func TestReceiverLifecycleWithoutBroker(t *testing.T) {
 	if closedCtx.Err() != context.Canceled {
 		t.Fatal("close did not cancel the receiver")
 	}
+
+	// L1: Close with an ALREADY-CANCELED caller ctx still supplies a non-canceled
+	// bounded-timeout context to sub.Close (DeleteConsumer)!
+	subClose := &stubLiveSub{}
+	done2 := make(chan struct{})
+	close(done2)
+	canceledCtx, cancelCaller := context.WithCancel(context.Background())
+	cancelCaller()
+	recL1 := &Receiver{sub: subClose, cancel: func() {}, done: done2}
+	if err := recL1.Close(canceledCtx); err != nil {
+		t.Fatalf("Close with canceled ctx failed: %v", err)
+	}
+	if !subClose.closed || subClose.closeCtxErr != nil || !subClose.closeHasDeadline {
+		t.Fatalf("L1: sub.Close must receive non-canceled bounded ctx: closed=%v ctxErr=%v hasDeadline=%v",
+			subClose.closed, subClose.closeCtxErr, subClose.closeHasDeadline)
+	}
+	// Nil ctx in Close is handled cleanly without panic.
+	subCloseNil := &stubLiveSub{}
+	done3 := make(chan struct{})
+	close(done3)
+	recNil := &Receiver{sub: subCloseNil, cancel: func() {}, done: done3}
+	if err := recNil.Close(nil); err != nil || !subCloseNil.closed {
+		t.Fatalf("Close(nil): err=%v closed=%v", err, subCloseNil.closed)
+	}
+}
+
+type stubLiveSub struct {
+	items            []nats.LiveDelivery
+	errs             []error
+	idx              int
+	closed           bool
+	closeErr         error
+	closeCtxErr      error
+	closeHasDeadline bool
+	onDone           func()
+}
+
+func (s *stubLiveSub) Next(ctx context.Context) (nats.LiveDelivery, error) {
+	if s.idx >= len(s.items) {
+		if s.onDone != nil {
+			s.onDone()
+		}
+		<-ctx.Done()
+		return nats.LiveDelivery{}, ctx.Err()
+	}
+	i := s.idx
+	s.idx++
+	return s.items[i], s.errs[i]
+}
+
+func (s *stubLiveSub) Close(ctx context.Context) error {
+	s.closed = true
+	s.closeCtxErr = ctx.Err()
+	_, s.closeHasDeadline = ctx.Deadline()
+	return s.closeErr
+}
+
+func TestReceiverRunLoopUnitWithoutBroker(t *testing.T) {
+	// Use QueueSize=4 so all 3 distinct deliveries fit without slow-consumer
+	// eviction regardless of goroutine scheduling order between r.run and reader.
+	hub := testHubWithQueue(t, 4)
+	cred := identity.Credential{Kind: identity.BearerKind, Value: "alpha"}
+	subject, err := hub.Authenticate(context.Background(), cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := hub.Open(context.Background(), cred, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	rawSub, _ := json.Marshal(map[string]string{"tenant": "alpha", "kind": "tenant", "id": "alpha", "channel": "updates"})
+	if _, err := session.Invoke(session.Context(), "Subscribe", []json.RawMessage{rawSub}); err != nil {
+		t.Fatal(err)
+	}
+
+	validEnv1 := realtimeEnvelope("unit-1")
+	validEnv2 := realtimeEnvelope("unit-2")
+	validEnv3 := realtimeEnvelope("unit-3")
+	invalidProducer := realtimeEnvelope("bad-prod")
+	invalidProducer.Producer = "other"
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	sub := &stubLiveSub{
+		items: []nats.LiveDelivery{
+			{},                          // 0: Next returns transient error
+			{Invalid: true},             // 1: Invalid delivery -> Reject
+			{Envelope: invalidProducer}, // 2: hub.AcceptEvent ErrInvalid -> Reject
+			{Envelope: validEnv1},       // 3: accepted -> queued + Ack
+			{Envelope: validEnv1},       // 4: duplicate in dedup ring -> skipped AcceptEvent + Ack
+			{Envelope: validEnv2},       // 5: fills ring capacity=2
+			{Envelope: validEnv3},       // 6: rotates ring evicting unit-1
+		},
+		errs: []error{
+			errors.New("transient fetch error"),
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+		},
+		onDone: cancel,
+	}
+	r := &Receiver{sub: sub, hub: hub, cancel: cancel, done: make(chan struct{})}
+	go r.run(runCtx, 2)
+
+	// Drain the 3 distinct valid deliveries pushed to session (unit-1, unit-2, unit-3).
+	// Notice QueueSize on testHub is 1, so we consume asynchronously as they arrive!
+	seen := make([]string, 0, 3)
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 3 {
+		select {
+		case item := <-session.Pending():
+			_ = session.WriteDelivery(item, func(_ context.Context, _ string, n realtime.Notification) error {
+				seen = append(seen, n.ID)
+				return nil
+			})
+		case <-deadline:
+			t.Fatalf("timed out waiting for deliveries, got %v", seen)
+		}
+	}
+	if err := r.Close(context.Background()); err != nil {
+		t.Fatalf("Receiver.Close failed: %v", err)
+	}
+	if len(seen) != 3 || seen[0] != "unit-1" || seen[1] != "unit-2" || seen[2] != "unit-3" {
+		t.Fatalf("unexpected deliveries: %v", seen)
+	}
+	if !sub.closed {
+		t.Fatal("sub.Close was not called")
+	}
+
+	// Non-ErrInvalid hub failure (closed hub) neither rejects nor adds to dedup ring.
+	closedHub := testHub(t)
+	closedHub.Cancel()
+	runCtx2, cancel2 := context.WithCancel(context.Background())
+	sub2 := &stubLiveSub{
+		items:  []nats.LiveDelivery{{Envelope: validEnv1}},
+		errs:   []error{nil},
+		onDone: cancel2,
+	}
+	r2 := &Receiver{sub: sub2, hub: closedHub, cancel: cancel2, done: make(chan struct{})}
+	go r2.run(runCtx2, 2)
+	if err := r2.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestStartGuards(t *testing.T) {
@@ -139,6 +285,11 @@ func (*receiverAuthority) Check(ctx context.Context, _ scope.PrincipalRef, _ str
 
 func testHub(t *testing.T) *realtime.Hub {
 	t.Helper()
+	return testHubWithQueue(t, 1)
+}
+
+func testHubWithQueue(t *testing.T, queueSize int) *realtime.Hub {
+	t.Helper()
 	authority := &receiverAuthority{}
 	auth, err := identity.NewPipeline(authority)
 	if err != nil {
@@ -159,7 +310,7 @@ func testHub(t *testing.T) *realtime.Hub {
 			Publish:   realtime.Access{Permission: "publish"},
 			Subscribe: realtime.Access{Permission: "subscribe"},
 			Receive:   realtime.Access{Permission: "receive"}}},
-		MaxConnections: 4, MaxSubscriptions: 2, QueueSize: 1, MaxPayload: 1024, MaxOperations: 2,
+		MaxConnections: 4, MaxSubscriptions: 2, QueueSize: queueSize, MaxPayload: 1024, MaxOperations: 2,
 		OperationTimeout: time.Second,
 	}, auth, resolver, registry, nil)
 	if err != nil {

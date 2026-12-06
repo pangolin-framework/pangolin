@@ -76,7 +76,9 @@ func (s *Store) tenantOverridesTable() string {
 }
 
 func (s *Store) UpsertEdition(ctx context.Context, ed features.Edition) error {
-	if ctx == nil || strings.TrimSpace(ed.ID) == "" || strings.TrimSpace(ed.Code) == "" {
+	ed.ID = strings.TrimSpace(ed.ID)
+	ed.Code = strings.TrimSpace(ed.Code)
+	if ctx == nil || ed.ID == "" || ed.Code == "" {
 		return features.ErrInvalid
 	}
 	d := s.Dialect.Effective()
@@ -88,23 +90,53 @@ func (s *Store) UpsertEdition(ctx context.Context, ed features.Edition) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var upsertEd string
+	// Explicit secondary unique `code` conflict check so MySQL never silently
+	// overwrites a different edition row via ON DUPLICATE KEY UPDATE and PG
+	// never poisons the transaction with 25P02.
+	var conflictID string
+	qConflict := fmt.Sprintf("SELECT id FROM %s WHERE code = %s AND id <> %s", s.editionsTable(), d.Placeholder(1), d.Placeholder(2))
+	err = tx.QueryRowContext(ctx, qConflict, ed.Code, ed.ID).Scan(&conflictID)
+	if err == nil {
+		return fmt.Errorf("%w: duplicate edition code", features.ErrInvalid)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
 	switch d.Engine {
 	case dbport.EngineMySQL:
-		upsertEd = fmt.Sprintf(
-			"INSERT INTO %s (id, code, display_name, description, updated_at) VALUES (%s) "+
-				"ON DUPLICATE KEY UPDATE code = VALUES(code), display_name = VALUES(display_name), description = VALUES(description), updated_at = VALUES(updated_at)",
-			s.editionsTable(), d.Placeholders(1, 5),
-		)
+		var exists int
+		qExists := fmt.Sprintf("SELECT 1 FROM %s WHERE id = %s", s.editionsTable(), d.Placeholder(1))
+		err = tx.QueryRowContext(ctx, qExists, ed.ID).Scan(&exists)
+		switch {
+		case err == nil:
+			qUpd := fmt.Sprintf(
+				"UPDATE %s SET code = %s, display_name = %s, description = %s, updated_at = %s WHERE id = %s",
+				s.editionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			)
+			if _, err := tx.ExecContext(ctx, qUpd, ed.Code, ed.DisplayName, ed.Description, ts, ed.ID); err != nil {
+				return err
+			}
+		case errors.Is(err, sql.ErrNoRows):
+			qInsEd := fmt.Sprintf(
+				"INSERT INTO %s (id, code, display_name, description, updated_at) VALUES (%s)",
+				s.editionsTable(), d.Placeholders(1, 5),
+			)
+			if _, err := tx.ExecContext(ctx, qInsEd, ed.ID, ed.Code, ed.DisplayName, ed.Description, ts); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
 	default:
-		upsertEd = fmt.Sprintf(
+		upsertEd := fmt.Sprintf(
 			"INSERT INTO %s (id, code, display_name, description, updated_at) VALUES (%s) "+
 				"ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, display_name = EXCLUDED.display_name, description = EXCLUDED.description, updated_at = EXCLUDED.updated_at",
 			s.editionsTable(), d.Placeholders(1, 5),
 		)
-	}
-	if _, err := tx.ExecContext(ctx, upsertEd, ed.ID, ed.Code, ed.DisplayName, ed.Description, ts); err != nil {
-		return err
+		if _, err := tx.ExecContext(ctx, upsertEd, ed.ID, ed.Code, ed.DisplayName, ed.Description, ts); err != nil {
+			return err
+		}
 	}
 
 	qDel := fmt.Sprintf("DELETE FROM %s WHERE edition_id = %s", s.editionFeaturesTable(), d.Placeholder(1))
@@ -121,14 +153,22 @@ func (s *Store) UpsertEdition(ctx context.Context, ed features.Edition) error {
 }
 
 func (s *Store) GetEdition(ctx context.Context, id string) (features.Edition, bool, error) {
-	if ctx == nil || strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if ctx == nil || id == "" {
 		return features.Edition{}, false, features.ErrInvalid
 	}
 	d := s.Dialect.Effective()
+	//archguard:allow-raw-sql reason=infrastructure-edition-read-tx
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return features.Edition{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	q := fmt.Sprintf("SELECT id, code, display_name, description, updated_at FROM %s WHERE id = %s", s.editionsTable(), d.Placeholder(1))
 	var ed features.Edition
 	var rawAt any
-	err := s.DB.QueryRowContext(ctx, q, id).Scan(&ed.ID, &ed.Code, &ed.DisplayName, &ed.Description, &rawAt)
+	err = tx.QueryRowContext(ctx, q, id).Scan(&ed.ID, &ed.Code, &ed.DisplayName, &ed.Description, &rawAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return features.Edition{}, false, nil
 	}
@@ -138,17 +178,20 @@ func (s *Store) GetEdition(ctx context.Context, id string) (features.Edition, bo
 	if parsed, err := dbport.ParseTimestamp(rawAt); err == nil {
 		ed.UpdatedAt = parsed
 	}
-	ed.Features, err = s.loadEditionFeatures(ctx, ed.ID)
+	ed.Features, err = s.loadEditionFeaturesTx(ctx, tx, ed.ID)
 	if err != nil {
+		return features.Edition{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return features.Edition{}, false, err
 	}
 	return ed, true, nil
 }
 
-func (s *Store) loadEditionFeatures(ctx context.Context, editionID string) (map[string]string, error) {
+func (s *Store) loadEditionFeaturesTx(ctx context.Context, tx *sql.Tx, editionID string) (map[string]string, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf("SELECT feature_name, feature_value FROM %s WHERE edition_id = %s", s.editionFeaturesTable(), d.Placeholder(1))
-	rows, err := s.DB.QueryContext(ctx, q, editionID)
+	rows, err := tx.QueryContext(ctx, q, editionID)
 	if err != nil {
 		return nil, err
 	}
@@ -168,8 +211,15 @@ func (s *Store) ListEditions(ctx context.Context) ([]features.Edition, error) {
 	if ctx == nil {
 		return nil, features.ErrInvalid
 	}
+	//archguard:allow-raw-sql reason=infrastructure-edition-list-tx
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	q := fmt.Sprintf("SELECT id, code, display_name, description, updated_at FROM %s ORDER BY code", s.editionsTable())
-	rows, err := s.DB.QueryContext(ctx, q)
+	rows, err := tx.QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -193,16 +243,20 @@ func (s *Store) ListEditions(ctx context.Context) ([]features.Edition, error) {
 		return nil, err
 	}
 	for i := range out {
-		out[i].Features, err = s.loadEditionFeatures(ctx, out[i].ID)
+		out[i].Features, err = s.loadEditionFeaturesTx(ctx, tx, out[i].ID)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
 func (s *Store) DeleteEdition(ctx context.Context, id string) error {
-	if ctx == nil || strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if ctx == nil || id == "" {
 		return features.ErrInvalid
 	}
 	d := s.Dialect.Effective()
@@ -226,16 +280,30 @@ func (s *Store) DeleteEdition(ctx context.Context, id string) error {
 }
 
 func (s *Store) AssignTenantEdition(ctx context.Context, tenantID, editionID string) error {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(editionID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	editionID = strings.TrimSpace(editionID)
+	if ctx == nil || tenantID == "" || editionID == "" {
 		return features.ErrInvalid
-	}
-	if _, found, err := s.GetEdition(ctx, editionID); err != nil {
-		return err
-	} else if !found {
-		return features.ErrNotFound
 	}
 	d := s.Dialect.Effective()
 	ts := dbport.TimestampParam(d, s.now())
+	//archguard:allow-raw-sql reason=infrastructure-edition-assign-tx
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	qCheck := fmt.Sprintf("SELECT 1 FROM %s WHERE id = %s", s.editionsTable(), d.Placeholder(1))
+	err = tx.QueryRowContext(ctx, qCheck, editionID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return features.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
 	var q string
 	switch d.Engine {
 	case dbport.EngineMySQL:
@@ -249,12 +317,15 @@ func (s *Store) AssignTenantEdition(ctx context.Context, tenantID, editionID str
 			s.tenantEditionsTable(), d.Placeholders(1, 3),
 		)
 	}
-	_, err := s.DB.ExecContext(ctx, q, tenantID, editionID, ts)
-	return err
+	if _, err := tx.ExecContext(ctx, q, tenantID, editionID, ts); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetTenantEdition(ctx context.Context, tenantID string) (string, bool, error) {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	if ctx == nil || tenantID == "" {
 		return "", false, features.ErrInvalid
 	}
 	d := s.Dialect.Effective()
@@ -271,7 +342,9 @@ func (s *Store) GetTenantEdition(ctx context.Context, tenantID string) (string, 
 }
 
 func (s *Store) SetTenantOverride(ctx context.Context, tenantID, featureName, value string) error {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(featureName) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	featureName = strings.TrimSpace(featureName)
+	if ctx == nil || tenantID == "" || featureName == "" {
 		return features.ErrInvalid
 	}
 	d := s.Dialect.Effective()
@@ -294,7 +367,9 @@ func (s *Store) SetTenantOverride(ctx context.Context, tenantID, featureName, va
 }
 
 func (s *Store) DeleteTenantOverride(ctx context.Context, tenantID, featureName string) error {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(featureName) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	featureName = strings.TrimSpace(featureName)
+	if ctx == nil || tenantID == "" || featureName == "" {
 		return features.ErrInvalid
 	}
 	d := s.Dialect.Effective()
@@ -304,7 +379,8 @@ func (s *Store) DeleteTenantOverride(ctx context.Context, tenantID, featureName 
 }
 
 func (s *Store) ListTenantOverrides(ctx context.Context, tenantID string) (map[string]string, error) {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	if ctx == nil || tenantID == "" {
 		return nil, features.ErrInvalid
 	}
 	d := s.Dialect.Effective()

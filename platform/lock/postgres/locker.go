@@ -6,10 +6,13 @@ package postgres
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,19 +79,60 @@ func New(db *sql.DB, opts ...Option) (*Locker, error) {
 // AdvisoryKey maps a prefix and lock key deterministically into a signed 64-bit
 // PostgreSQL advisory lock identifier using FNV-1a.
 func AdvisoryKey(prefix, key string) int64 {
-	h := fnv.New64a()
-	if prefix != "" {
-		_, _ = h.Write([]byte(prefix))
-		_, _ = h.Write([]byte{0})
-	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(prefix)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(prefix))
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(key)))
+	_, _ = h.Write(lenBuf[:])
 	_, _ = h.Write([]byte(key))
-	return int64(h.Sum64())
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return int64(binary.BigEndian.Uint64(sum[:8]))
+}
+
+func validSQLIdentPart(s string) bool {
+	if s == "" || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validQualifiedTable(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 1 && len(parts) != 2 {
+		return false
+	}
+	for _, p := range parts {
+		if !validSQLIdentPart(p) {
+			return false
+		}
+	}
+	return true
 }
 
 // TableFencing returns a FencingSource backed by a two-column PostgreSQL table
 // (lock_key text PRIMARY KEY, fence bigint NOT NULL) that yields strictly
 // monotonic cross-instance fencing tokens.
 func TableFencing(qualifiedTable string) FencingSource {
+	if !validQualifiedTable(qualifiedTable) {
+		return func(context.Context, *sql.Conn, string) (uint64, error) {
+			return 0, lock.ErrInvalid
+		}
+	}
 	query := fmt.Sprintf(
 		"INSERT INTO %s (lock_key, fence) VALUES ($1, 1) ON CONFLICT (lock_key) DO UPDATE SET fence = %s.fence + 1 RETURNING fence",
 		qualifiedTable, qualifiedTable,
@@ -127,7 +171,13 @@ func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lo
 	if l.fencing != nil {
 		fence, err = l.fencing(ctx, conn, key)
 		if err != nil {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock($1)", advKey)
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			var unlocked bool
+			uerr := conn.QueryRowContext(cleanupCtx, "SELECT pg_advisory_unlock($1)", advKey).Scan(&unlocked)
+			cancel()
+			if uerr != nil || !unlocked {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
 			_ = conn.Close()
 			return nil, err
 		}
@@ -144,19 +194,42 @@ func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lo
 		fence:   fence,
 		expires: now.Add(ttl),
 	}
+	lease.mu.Lock()
+	lease.armTimerLocked(ttl)
+	lease.mu.Unlock()
 	return lease, nil
 }
 
 type pgLease struct {
-	locker   *Locker
-	conn     *sql.Conn
-	key      string
-	advKey   int64
-	token    string
-	fence    uint64
-	mu       sync.Mutex
-	expires  time.Time
-	released bool
+	locker         *Locker
+	conn           *sql.Conn
+	key            string
+	advKey         int64
+	token          string
+	fence          uint64
+	mu             sync.Mutex
+	expires        time.Time
+	timer          *time.Timer
+	timerGen       uint64
+	closed         bool
+	expiredByTimer bool
+}
+
+func (l *pgLease) armTimerLocked(ttl time.Duration) {
+	if l.timer != nil {
+		l.timer.Stop()
+	}
+	l.timerGen++
+	gen := l.timerGen
+	l.timer = time.AfterFunc(ttl, func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.closed || l.timerGen != gen {
+			return
+		}
+		l.expiredByTimer = true
+		_ = l.closeLocked(context.Background())
+	})
 }
 
 func (l *pgLease) Key() string          { return l.key }
@@ -177,16 +250,17 @@ func (l *pgLease) Renew(ctx context.Context, ttl time.Duration) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.released || !l.locker.now().Before(l.expires) {
-		l.closeLocked(context.WithoutCancel(ctx))
+	if l.closed || !l.locker.now().Before(l.expires) {
+		_ = l.closeLocked(context.WithoutCancel(ctx))
 		return lock.ErrLeaseLost
 	}
 	var alive int
 	if err := l.conn.QueryRowContext(ctx, "SELECT 1").Scan(&alive); err != nil {
-		l.closeLocked(context.WithoutCancel(ctx))
+		_ = l.closeLocked(context.WithoutCancel(ctx))
 		return errors.Join(lock.ErrLeaseLost, err)
 	}
 	l.expires = l.locker.now().Add(ttl)
+	l.armTimerLocked(ttl)
 	return nil
 }
 
@@ -194,12 +268,13 @@ func (l *pgLease) Release(ctx context.Context) error {
 	if ctx == nil {
 		return lock.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.released {
+	if l.closed {
+		if l.expiredByTimer {
+			l.expiredByTimer = false
+			return lock.ErrLeaseLost
+		}
 		return nil
 	}
 	expired := !l.locker.now().Before(l.expires)
@@ -211,14 +286,21 @@ func (l *pgLease) Release(ctx context.Context) error {
 }
 
 func (l *pgLease) closeLocked(ctx context.Context) error {
-	if l.released {
+	if l.timer != nil {
+		l.timer.Stop()
+		l.timer = nil
+	}
+	if l.closed {
 		return nil
 	}
-	l.released = true
+	l.closed = true
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	var unlocked bool
 	unlockErr := l.conn.QueryRowContext(cleanupCtx, "SELECT pg_advisory_unlock($1)", l.advKey).Scan(&unlocked)
+	if unlockErr != nil || !unlocked {
+		_ = l.conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
 	closeErr := l.conn.Close()
 	if unlockErr != nil {
 		return errors.Join(unlockErr, closeErr)

@@ -3,7 +3,10 @@
 package http
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -41,7 +44,7 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, perm string)
 	return true
 }
 
-func parseFilter(r *http.Request) audit.QueryFilter {
+func parseFilter(r *http.Request) (audit.QueryFilter, error) {
 	q := r.URL.Query()
 	f := audit.QueryFilter{
 		Action:      q.Get("action"),
@@ -49,31 +52,55 @@ func parseFilter(r *http.Request) audit.QueryFilter {
 		Result:      q.Get("result"),
 		PrincipalID: q.Get("principal_id"),
 	}
-	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
+	if raw := q.Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return audit.QueryFilter{}, fmt.Errorf("limit must be a positive integer")
+		}
 		f.Limit = v
 	}
-	if v, err := strconv.Atoi(q.Get("offset")); err == nil && v >= 0 {
+	if raw := q.Get("offset"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			return audit.QueryFilter{}, fmt.Errorf("offset must be a non-negative integer")
+		}
 		f.Offset = v
 	}
-	if v := q.Get("from"); v != "" {
-		if t, err := time.Parse(time.RFC3339, v); err == nil {
-			f.From = &t
+	if raw := q.Get("from"); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return audit.QueryFilter{}, fmt.Errorf("from must be an RFC3339 timestamp")
 		}
+		f.From = &t
 	}
-	if v := q.Get("to"); v != "" {
-		if t, err := time.Parse(time.RFC3339, v); err == nil {
-			f.To = &t
+	if raw := q.Get("to"); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return audit.QueryFilter{}, fmt.Errorf("to must be an RFC3339 timestamp")
 		}
+		f.To = &t
 	}
-	return f
+	if f.From != nil && f.To != nil && f.From.After(*f.To) {
+		return audit.QueryFilter{}, fmt.Errorf("from must not be after to")
+	}
+	return f, nil
 }
 
 func (h *Handler) queryRecords(w http.ResponseWriter, r *http.Request) {
 	if !h.authorize(w, r, audit.PermissionRecordsRead) {
 		return
 	}
-	page, err := h.manager.Query(r.Context(), parseFilter(r))
+	filter, err := parseFilter(r)
 	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_FILTER", err.Error())
+		return
+	}
+	page, err := h.manager.Query(r.Context(), filter)
+	if err != nil {
+		if errors.Is(err, scope.ErrDenied) {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Audit query failed.")
 		return
 	}
@@ -94,13 +121,30 @@ func (h *Handler) exportRecords(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_FORMAT", "format must be jsonl or csv")
 		return
 	}
+	filter, err := parseFilter(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_FILTER", err.Error())
+		return
+	}
+	var buf bytes.Buffer
+	if _, err := h.manager.Export(r.Context(), filter, format, &buf); err != nil {
+		if errors.Is(err, scope.ErrDenied) {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Audit export failed.")
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if format == "csv" {
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="audit-export.csv"`)
 	} else {
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="audit-export.jsonl"`)
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = h.manager.Export(r.Context(), parseFilter(r), format, w)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (h *Handler) verifyChain(w http.ResponseWriter, r *http.Request) {
@@ -108,8 +152,8 @@ func (h *Handler) verifyChain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, ok := scope.Current(r.Context())
-	if !ok {
-		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Missing scope.")
+	if !ok || b.Ref.Kind != "tenant" || b.Ref.ID != b.Ref.TenantID {
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Chain verification requires tenant scope.")
 		return
 	}
 	rep, err := h.manager.VerifyChain(r.Context(), b.Ref.TenantID)

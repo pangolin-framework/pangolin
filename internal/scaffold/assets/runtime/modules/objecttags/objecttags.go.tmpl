@@ -97,7 +97,7 @@ const (
 type ReadSource uint8
 
 const (
-	DataAccessScope          ReadSource = 1 << iota
+	DataAccessScope ReadSource = 1 << iota
 	CrossBoundaryAccessScope
 )
 
@@ -141,8 +141,8 @@ type ImpactItem struct {
 
 // ImpactReport summarizes objects affected before deleting a tag.
 type ImpactReport struct {
-	TagID string       `json:"tag_id"`
-	Total int64        `json:"total"`
+	TagID  string       `json:"tag_id"`
+	Total  int64        `json:"total"`
 	ByType []ImpactItem `json:"by_type"`
 }
 
@@ -229,19 +229,19 @@ func PredicateSQL(dialect dbport.Dialect, mode MatchMode, objectType, objectIDEx
 	}
 
 	baseCond := fmt.Sprintf(
-		"l.tenant_id = %s AND l.scope_kind = %s AND l.scope_id = %s AND l.object_type = %s AND l.object_id = %s AND l.tag_id IN (%s)",
+		"_pg_ot_l.tenant_id = %s AND _pg_ot_l.scope_kind = %s AND _pg_ot_l.scope_id = %s AND _pg_ot_l.object_type = %s AND _pg_ot_l.object_id = %s AND _pg_ot_l.tag_id IN (%s)",
 		p1, p2, p3, p4, objectIDExpr, inPH,
 	)
 
 	switch mode {
 	case MatchAnyOf, "":
-		return fmt.Sprintf("EXISTS (SELECT 1 FROM %s l WHERE %s)", linksTable, baseCond), args, nil
+		return fmt.Sprintf("EXISTS (SELECT 1 FROM %s _pg_ot_l WHERE %s)", linksTable, baseCond), args, nil
 	case MatchNoneOf:
-		return fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s l WHERE %s)", linksTable, baseCond), args, nil
+		return fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s _pg_ot_l WHERE %s)", linksTable, baseCond), args, nil
 	case MatchAllOf:
 		countPH := d.Placeholder(startParam + 4 + len(cleanIDs))
 		args = append(args, len(cleanIDs))
-		return fmt.Sprintf("(SELECT COUNT(DISTINCT l.tag_id) FROM %s l WHERE %s) = %s", linksTable, baseCond, countPH), args, nil
+		return fmt.Sprintf("(SELECT COUNT(DISTINCT _pg_ot_l.tag_id) FROM %s _pg_ot_l WHERE %s) = %s", linksTable, baseCond, countPH), args, nil
 	default:
 		return "", nil, fmt.Errorf("%w: unsupported match mode %q", ErrInvalid, mode)
 	}
@@ -537,6 +537,46 @@ func (s *Service) ReplaceTags(ctx context.Context, objectType, objectID string, 
 	return s.store.ReplaceLinks(ctx, owner, strings.TrimSpace(objectType), objectID, clean, s.now().UTC())
 }
 
+// CheckVisible verifies that objectID of registered objectType is visible to
+// the caller according to TaggableSpec.VisibleFilter. When allowCrossBoundary
+// is true (read paths), the configured ReadSourceResolver is consulted; write
+// paths should pass false so only DataAccessScope visibility is accepted.
+// Returns ErrNotFound if the object is not visible.
+func (s *Service) CheckVisible(ctx context.Context, objectType, objectID string, allowCrossBoundary bool) error {
+	owner, err := activeOwner(ctx)
+	if err != nil {
+		return err
+	}
+	spec, err := s.requireTaggable(objectType)
+	if err != nil {
+		return err
+	}
+	oid := strings.TrimSpace(objectID)
+	if oid == "" {
+		return ErrInvalid
+	}
+	rs := DataAccessScope
+	if allowCrossBoundary {
+		rs, err = s.readSource.ResolveReadSource(ctx, spec.Type)
+		if err != nil {
+			return err
+		}
+	}
+	visible, err := spec.VisibleFilter(ctx, VisibilityRequest{
+		Owner:        owner,
+		ObjectType:   spec.Type,
+		CandidateIDs: []string{oid},
+		ReadSource:   rs,
+	})
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(visible, oid) {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // BatchTagsForObjects loads tags for an entire page of objectIDs in one SQL query.
 func (s *Service) BatchTagsForObjects(ctx context.Context, objectType string, objectIDs []string) (map[string][]Tag, error) {
 	owner, err := activeOwner(ctx)
@@ -582,12 +622,17 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchPage, er
 			specs = append(specs, sp)
 		}
 	} else {
+		seenTypes := make(map[string]bool, len(req.ObjectTypes))
 		for _, ot := range req.ObjectTypes {
 			sp, ok := s.taggables[strings.TrimSpace(ot)]
 			if !ok {
 				s.mu.RUnlock()
 				return SearchPage{}, fmt.Errorf("%w: %s", ErrUnregistered, ot)
 			}
+			if seenTypes[sp.Type] {
+				continue
+			}
+			seenTypes[sp.Type] = true
 			specs = append(specs, sp)
 		}
 	}

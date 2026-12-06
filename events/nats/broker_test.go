@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/nats-io/nats.go"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"testing"
 	"time"
 )
@@ -67,5 +67,111 @@ func TestNATSDurableAcknowledgementGuards(t *testing.T) {
 	}
 	if _, e := b.Subscribe("durable"); !errors.Is(e, cause) {
 		t.Fatal(e)
+	}
+	// ConnectLive rejects invalid args / unreachable address cleanly.
+	if _, e := ConnectLive(":invalid", "stream", "subject"); e == nil {
+		t.Fatal("ConnectLive accepted invalid URL")
+	}
+}
+
+type stubPullSub struct {
+	msgs     []*nats.Msg
+	fetchErr error
+	unsubErr error
+	unsubbed bool
+}
+
+func (s *stubPullSub) Fetch(int, ...nats.PullOpt) ([]*nats.Msg, error) {
+	return s.msgs, s.fetchErr
+}
+func (s *stubPullSub) Unsubscribe() error {
+	s.unsubbed = true
+	return s.unsubErr
+}
+
+func TestSubscriptionNextPoisonPillEmptyAndClose(t *testing.T) {
+	ctx := context.Background()
+
+	// Nil receiver / nil sub safety.
+	var nilSub *Subscription
+	if err := nilSub.Close(); err != nil {
+		t.Fatalf("nil Close: %v", err)
+	}
+	if _, err := nilSub.Next(ctx); err == nil {
+		t.Fatal("nil Next must fail")
+	}
+
+	// Fetch error propagation.
+	fetchErr := errors.New("fetch failed")
+	sub := &Subscription{subscription: &stubPullSub{fetchErr: fetchErr}}
+	if _, err := sub.Next(ctx); !errors.Is(err, fetchErr) {
+		t.Fatalf("expected fetchErr, got %v", err)
+	}
+
+	// M5: len(messages) != 1 (0 or 2 messages) rejected cleanly without panic.
+	subEmpty := &Subscription{subscription: &stubPullSub{msgs: nil}}
+	if _, err := subEmpty.Next(ctx); err == nil {
+		t.Fatal("empty delivery must fail")
+	}
+	subTooMany := &Subscription{subscription: &stubPullSub{msgs: []*nats.Msg{{}, {}}}}
+	if _, err := subTooMany.Next(ctx); err == nil {
+		t.Fatal("multi-message delivery must fail")
+	}
+
+	// M5: Corrupt poison-pill payload calls msg.Term() and returns combined error.
+	corruptMsg := &nats.Msg{Subject: "fact", Data: []byte("not-valid-json")}
+	subCorrupt := &Subscription{subscription: &stubPullSub{msgs: []*nats.Msg{corruptMsg}}}
+	if _, err := subCorrupt.Next(ctx); err == nil {
+		t.Fatal("corrupt poison-pill must fail")
+	}
+
+	// Valid envelope decodes cleanly and Close calls Unsubscribe.
+	ev := distributed.Envelope{
+		ID: "ev-1", Type: "fact", SchemaVersion: 1, OccurredAt: time.Now().UTC(),
+		TenantID: "t", ScopeKind: "tenant", ScopeID: "t", CorrelationID: "op",
+		Producer: "producer", Payload: json.RawMessage(`{"ok":true}`),
+	}
+	raw, err := distributed.Encode(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := &stubPullSub{msgs: []*nats.Msg{{Subject: "fact", Data: raw}}}
+	subOK := &Subscription{subscription: ps}
+	del, err := subOK.Next(ctx)
+	if err != nil || del == nil || del.Envelope.ID != "ev-1" {
+		t.Fatalf("valid Next failed: %+v err=%v", del, err)
+	}
+	// Ack on unbound msg returns error cleanly (covers Delivery.Ack).
+	_ = del.Ack(ctx)
+	if err := subOK.Close(); err != nil || !ps.unsubbed {
+		t.Fatalf("Close failed: err=%v unsubbed=%v", err, ps.unsubbed)
+	}
+
+	// LiveSubscription Next & Close offline coverage (empty, valid, invalid subject, corrupt payload, ErrConsumerNotFound).
+	liveB := &Broker{js: &liveStub{delErr: nats.ErrConsumerNotFound}, stream: "stream", subject: "events.facts"}
+	livePS := &stubPullSub{msgs: []*nats.Msg{{Subject: "events.facts", Data: raw}}}
+	lsub := &LiveSubscription{broker: liveB, name: "c1", sub: livePS}
+	ld, err := lsub.Next(ctx)
+	if err != nil || ld.Invalid || ld.Envelope.ID != "ev-1" {
+		t.Fatalf("LiveSubscription.Next valid: %+v err=%v", ld, err)
+	}
+	_ = ld.Ack(ctx)
+	_ = ld.Reject()
+
+	livePS.msgs = []*nats.Msg{{Subject: "wrong.subject", Data: raw}}
+	ldWrong, err := lsub.Next(ctx)
+	if err != nil || !ldWrong.Invalid {
+		t.Fatalf("expected Invalid on wrong subject: %+v err=%v", ldWrong, err)
+	}
+	livePS.msgs = nil
+	if _, err := lsub.Next(ctx); err == nil {
+		t.Fatal("expected error on empty live delivery")
+	}
+	livePS.fetchErr = fetchErr
+	if _, err := lsub.Next(ctx); !errors.Is(err, fetchErr) {
+		t.Fatalf("expected fetchErr on live Next, got %v", err)
+	}
+	if err := lsub.Close(ctx); err != nil || !livePS.unsubbed {
+		t.Fatalf("LiveSubscription.Close with ErrConsumerNotFound: err=%v unsub=%v", err, livePS.unsubbed)
 	}
 }

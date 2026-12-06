@@ -53,7 +53,7 @@ func New(hub realtime.Gateway, options Options) (*Endpoint, error) {
 	if hub == nil || !strings.HasPrefix(options.Path, "/") || strings.HasSuffix(options.Path, "/") ||
 		strings.ContainsAny(options.Path, "?#") || options.NegotiationLimit <= 0 || options.HandshakeConcurrency <= 0 ||
 		options.NegotiationTTL <= 0 || options.HandshakeTimeout <= 0 || options.WriteTimeout <= 0 ||
-		options.KeepAlive <= 0 || options.ReadTimeout <= options.KeepAlive || options.MaxMessage <= 0 || options.MaxMessage > 1<<20 {
+		options.KeepAlive <= 0 || options.ReadTimeout <= options.KeepAlive || options.MaxMessage < 3 || options.MaxMessage > 1<<20 {
 		return nil, realtime.ErrInvalid
 	}
 	for _, value := range options.Origins {
@@ -158,21 +158,27 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
+	released := false
+	releaseAdmit := func() {
+		if !released {
+			released = true
+			<-e.admit
+		}
+	}
+	defer releaseAdmit()
 	if negotiate {
-		defer func() { <-e.admit }()
 		e.negotiate(w, r, credential)
 		return
 	}
 	select {
 	case e.wires <- struct{}{}:
 	default:
-		<-e.admit
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
 	defer func() { <-e.wires }()
 	conn, session := e.upgrade(w, r, credential, query.Get("id"))
-	<-e.admit
+	releaseAdmit()
 	if conn != nil {
 		e.serve(conn, session)
 	}

@@ -89,6 +89,8 @@ type PoolCache struct {
 	now      func() time.Time
 
 	mu      sync.Mutex
+	closed  bool
+	epoch   map[string]uint64
 	entries map[string]*poolEntry
 	lru     *list.List
 }
@@ -121,6 +123,7 @@ func NewPoolCache(cfg CacheConfig) (*PoolCache, error) {
 		idleTTL:  cfg.IdleTTL,
 		opener:   cfg.Opener,
 		now:      nowFn,
+		epoch:    make(map[string]uint64),
 		entries:  make(map[string]*poolEntry),
 		lru:      list.New(),
 	}, nil
@@ -157,6 +160,10 @@ func (c *PoolCache) Acquire(ctx context.Context, tenantID string, driver dbport.
 	now := c.now().UTC()
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: pool cache closed", ErrInvalid)
+	}
 	if e, ok := c.entries[key]; ok {
 		e.activeTx++
 		e.lastUsed = now
@@ -164,6 +171,7 @@ func (c *PoolCache) Acquire(ctx context.Context, tenantID string, driver dbport.
 		c.mu.Unlock()
 		return &PoolHandle{cache: c, entry: e}, nil
 	}
+	startEpoch := c.epoch[tenantID]
 	c.mu.Unlock()
 
 	res, closeFn, err := c.opener(ctx, driver, dsn)
@@ -173,6 +181,29 @@ func (c *PoolCache) Acquire(ctx context.Context, tenantID string, driver dbport.
 
 	var toClose []func() error
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return nil, fmt.Errorf("%w: pool cache closed", ErrInvalid)
+	}
+	if c.epoch[tenantID] != startEpoch {
+		// Tenant was evicted while opener ran; return an already-evicted handle
+		// without inserting into c.entries so it closes immediately upon Release.
+		entry := &poolEntry{
+			key:      key,
+			driver:   driver,
+			dsn:      dsn,
+			res:      res,
+			closeFn:  closeFn,
+			activeTx: 1,
+			lastUsed: now,
+			evicted:  true,
+		}
+		c.mu.Unlock()
+		return &PoolHandle{cache: c, entry: entry}, nil
+	}
 	if existing, ok := c.entries[key]; ok {
 		existing.activeTx++
 		existing.lastUsed = now
@@ -195,17 +226,33 @@ func (c *PoolCache) Acquire(ctx context.Context, tenantID string, driver dbport.
 	entry.elem = c.lru.PushFront(entry)
 	c.entries[key] = entry
 
-	// Enforce MaxPools via LRU eviction.
+	// Enforce MaxPools via LRU eviction, preferring the oldest idle (activeTx == 0)
+	// entry before falling back to an active entry.
 	for c.lru.Len() > c.maxPools {
-		back := c.lru.Back()
-		if back == nil {
+		var victimElem *list.Element
+		for elem := c.lru.Back(); elem != nil; elem = elem.Prev() {
+			e := elem.Value.(*poolEntry)
+			if e == entry {
+				continue
+			}
+			if e.activeTx == 0 {
+				victimElem = elem
+				break
+			}
+		}
+		if victimElem == nil {
+			for elem := c.lru.Back(); elem != nil; elem = elem.Prev() {
+				if elem.Value.(*poolEntry) != entry {
+					victimElem = elem
+					break
+				}
+			}
+		}
+		if victimElem == nil {
 			break
 		}
-		victim := back.Value.(*poolEntry)
-		if victim == entry {
-			break
-		}
-		c.lru.Remove(back)
+		victim := victimElem.Value.(*poolEntry)
+		c.lru.Remove(victimElem)
 		delete(c.entries, victim.key)
 		victim.evicted = true
 		if victim.activeTx == 0 && !victim.closed && victim.closeFn != nil {
@@ -244,6 +291,7 @@ func (c *PoolCache) EvictTenant(tenantID string) {
 	prefix := tenantID + "\x00"
 	var toClose []func() error
 	c.mu.Lock()
+	c.epoch[tenantID]++
 	for k, e := range c.entries {
 		if strings.HasPrefix(k, prefix) {
 			c.lru.Remove(e.elem)
@@ -287,10 +335,11 @@ func (c *PoolCache) ReapIdle() int {
 	return len(toClose)
 }
 
-// Close evicts and closes all idle pools in the cache.
+// Close marks the cache closed and evicts/closes all idle pools in the cache.
 func (c *PoolCache) Close() error {
 	var toClose []func() error
 	c.mu.Lock()
+	c.closed = true
 	for k, e := range c.entries {
 		c.lru.Remove(e.elem)
 		delete(c.entries, k)
@@ -321,15 +370,35 @@ func (c *PoolCache) Size() int {
 // hold the pool alive for the exact lifetime of the UOW transaction.
 type leasedResource struct {
 	handle *PoolHandle
+	once   sync.Once
 }
 
 func (r *leasedResource) DatabaseKey() string       { return r.handle.Resource().DatabaseKey() }
 func (r *leasedResource) RequiresTransaction() bool { return r.handle.Resource().RequiresTransaction() }
+func (r *leasedResource) Release() {
+	if r == nil || r.handle == nil {
+		return
+	}
+	r.once.Do(func() {
+		r.handle.Release()
+	})
+}
 func (r *leasedResource) Begin(ctx context.Context, opts uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
 	work, tx, err := r.handle.Resource().Begin(ctx, opts)
 	if err != nil {
-		r.handle.Release()
+		if tx != nil {
+			if opts.Transactional {
+				_ = tx.Rollback(ctx)
+			} else if rel, ok := tx.(interface{ Release(context.Context) error }); ok {
+				_ = rel.Release(ctx)
+			}
+		}
+		r.Release()
 		return nil, nil, err
+	}
+	if work == nil || tx == nil {
+		r.Release()
+		return work, tx, nil
 	}
 	return work, &leasedTx{inner: tx, handle: r.handle}, nil
 }
@@ -340,7 +409,6 @@ type leasedTx struct {
 }
 
 func (t *leasedTx) Commit(ctx context.Context) error {
-	defer t.handle.Release()
 	return t.inner.Commit(ctx)
 }
 func (t *leasedTx) Rollback(ctx context.Context) error {
@@ -353,6 +421,30 @@ func (t *leasedTx) Release(ctx context.Context) error {
 		return rel.Release(ctx)
 	}
 	return nil
+}
+func (t *leasedTx) Flush(ctx context.Context) error {
+	if f, ok := t.inner.(interface{ Flush(context.Context) error }); ok {
+		return f.Flush(ctx)
+	}
+	return nil
+}
+func (t *leasedTx) BeforeCommit(ctx context.Context) error {
+	if f, ok := t.inner.(interface{ BeforeCommit(context.Context) error }); ok {
+		return f.BeforeCommit(ctx)
+	}
+	return nil
+}
+func (t *leasedTx) Prepare(ctx context.Context) error {
+	if f, ok := t.inner.(interface{ Prepare(context.Context) error }); ok {
+		return f.Prepare(ctx)
+	}
+	return nil
+}
+func (t *leasedTx) CommitFailureOutcome(err error) uow.Outcome {
+	if f, ok := t.inner.(interface{ CommitFailureOutcome(error) uow.Outcome }); ok {
+		return f.CommitFailureOutcome(err)
+	}
+	return uow.Unknown
 }
 
 // RouterConfig configures TenantResourceRouter.
@@ -415,12 +507,14 @@ func (r *TenantResourceRouter) SetTenantDatabase(ctx context.Context, tenantID s
 	}
 	tid := strings.TrimSpace(tenantID)
 	dsn := strings.TrimSpace(rawDSN)
-	if tid == "" || dsn == "" {
+	if tid == "" || dsn == "" || strings.ContainsRune(tid, '\x00') {
 		return Record{}, ErrInvalid
 	}
-	if _, err := dbport.DialectForEngine(string(driver)); err != nil {
+	dialect, err := dbport.DialectForEngine(string(driver))
+	if err != nil {
 		return Record{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	driver = dialect.Engine
 	if state == "" {
 		state = StateActive
 	}
@@ -448,10 +542,13 @@ func (r *TenantResourceRouter) SetTenantDatabase(ctx context.Context, tenantID s
 // RemoveTenantDatabase deletes tenantID's dedicated routing entry (returning it
 // to the shared default DB) and evicts its cached pool.
 func (r *TenantResourceRouter) RemoveTenantDatabase(ctx context.Context, tenantID string) error {
-	if r == nil || ctx == nil || strings.TrimSpace(tenantID) == "" {
+	if r == nil || ctx == nil {
 		return ErrInvalid
 	}
 	tid := strings.TrimSpace(tenantID)
+	if tid == "" || strings.ContainsRune(tid, '\x00') {
+		return ErrInvalid
+	}
 	if err := r.store.Delete(ctx, tid); err != nil {
 		return err
 	}
@@ -479,6 +576,9 @@ func (r *TenantResourceRouter) Resolve(ctx context.Context) (uow.Resource, error
 	}
 	if !found {
 		return r.defaultRes, nil
+	}
+	if rec.TenantID != tid {
+		return nil, fmt.Errorf("%w: tenant_id mismatch %q != %q", ErrInvalid, rec.TenantID, tid)
 	}
 	if rec.State != StateActive {
 		return nil, fmt.Errorf("%w: tenant %q database is %s", ErrTenantDisabled, tid, rec.State)
@@ -581,6 +681,9 @@ func (r *TenantResourceRouter) SeedAll(ctx context.Context, tenantIDs []string, 
 		}
 		target := TargetDB{Driver: r.defaultDriver, DSN: r.defaultDSN, IsDefault: true}
 		if found {
+			if rec.TenantID != tid {
+				return rep, fmt.Errorf("%w: tenant_id mismatch %q != %q", ErrInvalid, rec.TenantID, tid)
+			}
 			if rec.State != StateActive {
 				continue
 			}
@@ -589,6 +692,8 @@ func (r *TenantResourceRouter) SeedAll(ctx context.Context, tenantIDs []string, 
 				return rep, err
 			}
 			target = TargetDB{Driver: rec.Driver, DSN: string(plain)}
+		} else if strings.TrimSpace(r.defaultDSN) == "" {
+			return rep, fmt.Errorf("%w: default DSN not configured for tenant %q", ErrInvalid, tid)
 		}
 		if err := seedFn(ctx, tid, target); err != nil {
 			return rep, err

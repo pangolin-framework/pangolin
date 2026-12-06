@@ -410,19 +410,49 @@ func TestConfigurationProviderLockedAndDetailedEdges(t *testing.T) {
 	if err != nil || len(snapLocked.Values) != 2 || string(snapLocked.Values[0]) != `"from-cfg"` {
 		t.Fatalf("locked Read = (%+v, %v)", snapLocked, err)
 	}
-	snapNoGlobal, err := explicitLocked.Read(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "a")
-	if err != nil || len(snapNoGlobal.Values) != 0 {
-		t.Fatalf("no-global Read = (%+v, %v)", snapNoGlobal, err)
+	// Unlocked key without global layer skips config; locked key without global layer STILL enforces config lock!
+	snapUnlockedNoGlobal, err := explicitLocked.Read(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "b")
+	if err != nil || len(snapUnlockedNoGlobal.Values) != 0 {
+		t.Fatalf("unlocked no-global Read = (%+v, %v)", snapUnlockedNoGlobal, err)
+	}
+	snapLockedNoGlobal, err := explicitLocked.Read(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "a")
+	if err != nil || len(snapLockedNoGlobal.Values) != 1 || string(snapLockedNoGlobal.Values[0]) != `"from-cfg"` {
+		t.Fatalf("locked no-global Read = (%+v, %v)", snapLockedNoGlobal, err)
 	}
 	snapMissing, err := explicitLocked.Read(ctx, []Layer{{}}, "missing")
 	if err != nil || len(snapMissing.Values) != 0 {
 		t.Fatalf("missing Read = (%+v, %v)", snapMissing, err)
 	}
 
-	// ReadDetailed without global layer preserves locked flag.
-	dsNoGlobal, err := explicitLocked.ReadDetailed(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "a")
-	if err != nil || !dsNoGlobal.Locked || dsNoGlobal.ConfigFound {
-		t.Fatalf("no-global ReadDetailed = (%+v, %v)", dsNoGlobal, err)
+	// ReadDetailed without global layer enforces locked config for BOTH explicitLocked and autoLocked (Inherit: false).
+	dsUnlockedNoGlobal, err := explicitLocked.ReadDetailed(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "b")
+	if err != nil || dsUnlockedNoGlobal.Locked || dsUnlockedNoGlobal.ConfigFound {
+		t.Fatalf("unlocked no-global ReadDetailed = (%+v, %v)", dsUnlockedNoGlobal, err)
+	}
+	for _, lp := range []*ConfigurationProvider{explicitLocked, autoLocked} {
+		dsNoGlobal, err := lp.ReadDetailed(ctx, []Layer{{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}}, "a")
+		if err != nil || !dsNoGlobal.Locked || !dsNoGlobal.ConfigFound || string(dsNoGlobal.ConfigValue) != `"from-cfg"` {
+			t.Fatalf("locked no-global ReadDetailed = (%+v, %v)", dsNoGlobal, err)
+		}
+	}
+	// End-to-end Service.Resolve and Service.Inspect for Inherit: false under autoLocked WithLockedConfiguration.
+	tCtx := contextFor(t, "tenant", "tenant")
+	tb, _ := scope.Current(tCtx)
+	baseNonInherit := NewMemoryProvider(nil)
+	_, _ = baseNonInherit.Put(tCtx, Layer{Ref: tb.Ref}, "a", json.RawMessage(`"tenant-stale"`))
+	autoLockedNonInherit, _ := WithLockedConfiguration(baseNonInherit, r, nil)
+	cLock, _ := cache.NewMemory("app", "v", 16)
+	svcNonInherit, err := New(autoLockedNonInherit, cLock, nil, time.Minute, Definition{Key: "a", Default: json.RawMessage(`"def"`), Inherit: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resNI, err := svcNonInherit.Resolve(tCtx, "a")
+	if err != nil || string(resNI.Value) != `"from-cfg"` {
+		t.Fatalf("Inherit:false locked Resolve = (%+v, %v), want from-cfg", resNI, err)
+	}
+	insNI, err := svcNonInherit.Inspect(tCtx, "a")
+	if err != nil || !insNI.Locked || insNI.EffectiveLayer != LayerConfig || string(insNI.Effective) != `"from-cfg"` {
+		t.Fatalf("Inherit:false locked Inspect = (%+v, %v)", insNI, err)
 	}
 
 	// Delete delegates when unlocked, returns ErrLocked when locked.
@@ -433,11 +463,30 @@ func TestConfigurationProviderLockedAndDetailedEdges(t *testing.T) {
 		t.Fatalf("unlocked Delete = (%d, %v)", v, err)
 	}
 
-	// Read-only base provider (does not implement DetailedProvider, Put, or Delete).
+	// Read-only base provider (does not implement DetailedProvider, Put, or Delete):
+	// ConfigurationProvider MUST NOT drop snap.Values on Resolve, ReadDetailed, or Inspect!
 	roOK, _ := WithConfiguration(readOnlyProvider{snap: Snapshot{Version: 3, Values: []json.RawMessage{json.RawMessage(`"ro"`)}}}, r, nil)
 	dsRO, err := roOK.ReadDetailed(ctx, []Layer{{}}, "a")
-	if err != nil || dsRO.Version != 3 || !dsRO.ConfigFound || string(dsRO.ConfigValue) != `"from-cfg"` {
+	if err != nil || dsRO.Version != 3 || !dsRO.ConfigFound || string(dsRO.ConfigValue) != `"from-cfg"` || string(dsRO.ByLayer[Layer{}]) != `"ro"` {
 		t.Fatalf("readOnly ReadDetailed = (%+v, %v)", dsRO, err)
+	}
+	cRO, _ := cache.NewMemory("app", "v", 16)
+	svcRO, err := New(roOK, cRO, nil, time.Minute, Definition{Key: "a", Default: json.RawMessage(`"def"`), Inherit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resRO, err := svcRO.Resolve(tCtx, "a")
+	if err != nil || string(resRO.Value) != `"ro"` || len(resRO.Candidates) != 3 {
+		t.Fatalf("ConfigurationProvider over non-DetailedProvider dropped snap.Values: (%+v, %v)", resRO, err)
+	}
+	// Nested ConfigurationProvider over non-DetailedProvider also preserves snap.Values and reports !supportsDetailed().
+	roNested, _ := WithConfiguration(roOK, r, nil)
+	if roNested.supportsDetailed() {
+		t.Fatal("nested ConfigurationProvider over non-DetailedProvider must not report supportsDetailed")
+	}
+	var nilCP2 *ConfigurationProvider
+	if nilCP2.supportsDetailed() {
+		t.Fatal("nil ConfigurationProvider must not report supportsDetailed")
 	}
 	if _, err := roOK.Put(ctx, Layer{}, "b", json.RawMessage(`1`)); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("readOnly Put = %v, want ErrInvalid", err)

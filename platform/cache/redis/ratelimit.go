@@ -171,26 +171,59 @@ end
 return {1, "", 0, is_fam and 1 or 0}
 `)
 
-	// Atomically clears account_source streak, refunds 1 attempt from source/account, and marks familiar.
+	// Atomically clears account_source streak, refunds 1 attempt from source
+	// (and account ONLY if not already familiar), recomputes/clears nextAllowed,
+	// and marks familiar.
+	// ARGV:
+	//   1=nowMs 2=famTTL
+	//   3=srcThresh 4=srcBaseMs 5=srcMaxMs
+	//   6=accThresh 7=accBaseMs 8=accMaxMs
 	scriptLoginSuccess = goredis.NewScript(`
 local now_ms = tonumber(ARGV[1])
 local fam_ttl = tonumber(ARGV[2])
+local was_fam = redis.call("EXISTS", KEYS[4]) == 1
 redis.call("DEL", KEYS[1])
 
-local function refund(k)
-  local vals = redis.call("HMGET", k, "attempts", "exp")
+local function calc_backoff(att, thresh, base_ms, max_ms)
+  if att < thresh then return 0 end
+  local exp = att - thresh
+  if exp > 30 then return max_ms end
+  local d = base_ms * (2 ^ exp)
+  if d > max_ms then return max_ms end
+  return math.floor(d)
+end
+
+local function refund(k, thresh, base_ms, max_ms)
+  local vals = redis.call("HMGET", k, "attempts", "exp", "next")
   local att = tonumber(vals[1]) or 0
   local exp = tonumber(vals[2]) or 0
-  if exp > now_ms and att > 0 then
-    if att > 1 then
-      redis.call("HSET", k, "attempts", att - 1)
-    else
-      redis.call("DEL", k)
+  local nxt = tonumber(vals[3]) or 0
+  if exp <= now_ms and nxt <= now_ms then
+    redis.call("DEL", k)
+    return
+  end
+  if att <= 1 then
+    redis.call("DEL", k)
+    return
+  end
+  att = att - 1
+  if att < thresh then
+    nxt = 0
+  elseif nxt > now_ms then
+    local delay = calc_backoff(att, thresh, base_ms, max_ms)
+    if delay <= 0 then
+      nxt = 0
+    elseif now_ms + delay < nxt then
+      nxt = now_ms + delay
     end
   end
+  redis.call("HMSET", k, "attempts", att, "next", nxt)
 end
-refund(KEYS[2])
-refund(KEYS[3])
+
+refund(KEYS[2], tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5]))
+if not was_fam then
+  refund(KEYS[3], tonumber(ARGV[6]), tonumber(ARGV[7]), tonumber(ARGV[8]))
+end
 redis.call("SET", KEYS[4], "1", "PX", fam_ttl)
 return 1
 `)
@@ -253,9 +286,10 @@ func (s *RateLimitStore) AllowSlidingWindow(ctx context.Context, key string, lim
 	resetAt := time.Unix(0, (winID+1)*winNS).UTC()
 	ttlMS := max(int64(1), (2*window).Milliseconds()+1000)
 
-	// Hash-tag {key} ensures previous and current window keys live on the same Redis Cluster slot.
-	prevKey := fmt.Sprintf("%srl:sw:{%s}:%d", s.prefix, key, winID-1)
-	curKey := fmt.Sprintf("%srl:sw:{%s}:%d", s.prefix, key, winID)
+	// Hash-tag {key} (with {/} escaped) ensures previous and current window keys live on the same Redis Cluster slot.
+	tag := escapeHashTag(key)
+	prevKey := fmt.Sprintf("%srl:sw:{%s}:%d", s.prefix, tag, winID-1)
+	curKey := fmt.Sprintf("%srl:sw:{%s}:%d", s.prefix, tag, winID)
 
 	res, err := scriptSlidingWindow.Run(ctx, s.client, []string{prevKey, curKey}, limit, cost, strconv.FormatFloat(prevWeight, 'f', 12, 64), ttlMS).Int64Slice()
 	if err != nil {
@@ -285,13 +319,23 @@ func (s *RateLimitStore) AllowTokenBucket(ctx context.Context, key string, limit
 	if ctx == nil || key == "" || limit <= 0 || burst <= 0 || cost <= 0 || refillWindow <= 0 {
 		return ratelimit.Decision{}, ratelimit.ErrInvalid
 	}
-	ratePerMS := float64(limit) / float64(refillWindow.Milliseconds())
-	fullRefillMS := int64(math.Ceil(float64(burst) / ratePerMS))
+	windowMS := float64(refillWindow) / float64(time.Millisecond)
+	ratePerMS := float64(limit) / windowMS
+	if ratePerMS <= 0 || math.IsInf(ratePerMS, 0) || math.IsNaN(ratePerMS) {
+		return ratelimit.Decision{}, ratelimit.ErrInvalid
+	}
+	fullRefillF := math.Ceil(float64(burst) / ratePerMS)
+	var fullRefillMS int64
+	if math.IsInf(fullRefillF, 0) || math.IsNaN(fullRefillF) || fullRefillF > float64(math.MaxInt64/4) {
+		fullRefillMS = math.MaxInt64 / 4
+	} else {
+		fullRefillMS = int64(fullRefillF)
+	}
 	ttlMS := max(int64(1000), fullRefillMS*2)
 	rk := s.prefix + "rl:tb:" + key
 
 	res, err := scriptTokenBucket.Run(ctx, s.client, []string{rk},
-		strconv.FormatFloat(ratePerMS, 'f', 12, 64), burst, cost, now.UnixMilli(), ttlMS,
+		strconv.FormatFloat(ratePerMS, 'g', 17, 64), burst, cost, now.UnixMilli(), ttlMS,
 	).Int64Slice()
 	if err != nil {
 		return ratelimit.Decision{}, err
@@ -356,16 +400,19 @@ func NewLoginThrottleStore(client goredis.UniversalClient, opts ...Option) (*Log
 }
 
 func (s *LoginThrottleStore) keys(tenantID, accountHash, sourceKey string) []string {
-	if tenantID == "" {
-		tenantID = "_global"
+	tenantPart := "g"
+	if tenantID != "" {
+		tenantPart = "t_" + escapeHashTag(tenantID)
 	}
-	// Hash-tag {tenantID} keeps all 4 keys on one Redis Cluster slot for atomic Lua execution.
-	tag := "{" + tenantID + "}"
+	accPart := escapeHashTag(accountHash)
+	srcPart := escapeHashTag(sourceKey)
+	// Hash-tag {tenantPart} keeps all 4 keys on one Redis Cluster slot for atomic Lua execution.
+	tag := "{" + tenantPart + "}"
 	return []string{
-		s.prefix + "lt:" + tag + ":as:" + accountHash + ":" + sourceKey,
-		s.prefix + "lt:" + tag + ":src:" + sourceKey,
-		s.prefix + "lt:" + tag + ":acc:" + accountHash,
-		s.prefix + "lt:" + tag + ":fam:" + accountHash + ":" + sourceKey,
+		s.prefix + "lt:" + tag + ":as:" + accPart + ":" + srcPart,
+		s.prefix + "lt:" + tag + ":src:" + srcPart,
+		s.prefix + "lt:" + tag + ":acc:" + accPart,
+		s.prefix + "lt:" + tag + ":fam:" + accPart + ":" + srcPart,
 	}
 }
 
@@ -403,6 +450,8 @@ func (s *LoginThrottleStore) RecordSuccess(ctx context.Context, tenantID, accoun
 	}
 	_, err := scriptLoginSuccess.Run(ctx, s.client, s.keys(tenantID, accountHash, sourceKey),
 		now.UnixMilli(), max(int64(1), p.FamiliarTTL.Milliseconds()),
+		p.SourceThreshold, p.SourceBaseDelay.Milliseconds(), p.SourceMaxDelay.Milliseconds(),
+		p.AccountThreshold, p.AccountBaseDelay.Milliseconds(), p.AccountMaxDelay.Milliseconds(),
 	).Result()
 	return err
 }

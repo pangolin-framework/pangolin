@@ -15,11 +15,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	"github.com/pangolin-framework/pangolin/security/identity"
@@ -39,12 +41,12 @@ const (
 )
 
 var (
-	ErrInvalidConfig    = errors.New("PROPAGATION_INVALID_CONFIG")
-	ErrMissingHeader    = errors.New("PROPAGATION_MISSING_HEADER")
-	ErrInvalidToken     = errors.New("PROPAGATION_INVALID_TOKEN")
-	ErrExpiredToken     = errors.New("PROPAGATION_EXPIRED_TOKEN")
-	ErrUntrustedCaller  = errors.New("PROPAGATION_UNTRUSTED_CALLER")
-	ErrAuthorityFailed  = errors.New("PROPAGATION_AUTHORITY_FAILED")
+	ErrInvalidConfig   = errors.New("PROPAGATION_INVALID_CONFIG")
+	ErrMissingHeader   = errors.New("PROPAGATION_MISSING_HEADER")
+	ErrInvalidToken    = errors.New("PROPAGATION_INVALID_TOKEN")
+	ErrExpiredToken    = errors.New("PROPAGATION_EXPIRED_TOKEN")
+	ErrUntrustedCaller = errors.New("PROPAGATION_UNTRUSTED_CALLER")
+	ErrAuthorityFailed = errors.New("PROPAGATION_AUTHORITY_FAILED")
 )
 
 type tokenHeader struct {
@@ -69,13 +71,14 @@ type Claims struct {
 
 // Signer signs and verifies short-lived context propagation tokens via KeyRing.
 type Signer struct {
-	ring           keyring.KeyRing
-	purpose        string
-	serviceName    string
-	allowedCallers []string
-	ttl            time.Duration
-	clockSkew      time.Duration
-	now            func() time.Time
+	ring                keyring.KeyRing
+	purpose             string
+	serviceName         string
+	allowedCallers      []string
+	allowlistConfigured bool
+	ttl                 time.Duration
+	clockSkew           time.Duration
+	now                 func() time.Time
 }
 
 // Option customizes Signer.
@@ -90,6 +93,7 @@ func WithPurpose(purpose string) Option {
 }
 func WithAllowedCallers(services ...string) Option {
 	return func(s *Signer) {
+		s.allowlistConfigured = true
 		for _, svc := range services {
 			if t := strings.TrimSpace(svc); t != "" && !slices.Contains(s.allowedCallers, t) {
 				s.allowedCallers = append(s.allowedCallers, t)
@@ -137,6 +141,9 @@ func NewSigner(ring keyring.KeyRing, serviceName string, opts ...Option) (*Signe
 			opt(s)
 		}
 	}
+	if s.allowlistConfigured && len(s.allowedCallers) == 0 {
+		return nil, ErrInvalidConfig
+	}
 	return s, nil
 }
 
@@ -151,6 +158,11 @@ func (s *Signer) SignFromContext(ctx context.Context) (string, error) {
 	principal, tenant, hasID := identity.Identity(ctx)
 	if !hasScope && !hasID {
 		return "", ErrInvalidToken
+	}
+	if hasScope && hasID {
+		if b.Principal != principal || b.Ref.TenantID != tenant {
+			return "", ErrInvalidToken
+		}
 	}
 	if !hasID {
 		principal = b.Principal
@@ -189,6 +201,9 @@ func (s *Signer) SignFromContext(ctx context.Context) (string, error) {
 
 // Sign signs claims using the active HS256 or EdDSA key in KeyRing.
 func (s *Signer) Sign(ctx context.Context, claims Claims) (string, error) {
+	if s == nil || ctx == nil {
+		return "", ErrInvalidConfig
+	}
 	key, err := s.ring.Active(ctx, s.purpose)
 	if err != nil {
 		return "", err
@@ -202,11 +217,15 @@ func (s *Signer) Sign(ctx context.Context, claims Claims) (string, error) {
 		return "", err
 	}
 	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payBytes)
-	sig, err := signBytes(key, []byte(signingInput))
+	sig, err := signBytes(key, []byte(signingInput), s.now().UTC())
 	if err != nil {
 		return "", err
 	}
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func validPrincipalKind(kind string) bool {
+	return kind == identity.PrincipalUser || kind == identity.PrincipalService
 }
 
 // Verify checks signature, expiry, replay window, and allowed caller service allowlist.
@@ -241,7 +260,8 @@ func (s *Signer) Verify(ctx context.Context, token string) (Claims, error) {
 	if string(key.Algorithm) != hdr.Alg {
 		return Claims{}, ErrInvalidToken
 	}
-	if err := verifyBytes(key, []byte(parts[0]+"."+parts[1]), sigRaw); err != nil {
+	now := s.now().UTC()
+	if err := verifyBytes(key, []byte(parts[0]+"."+parts[1]), sigRaw, now); err != nil {
 		return Claims{}, ErrInvalidToken
 	}
 
@@ -249,28 +269,54 @@ func (s *Signer) Verify(ctx context.Context, token string) (Claims, error) {
 	if err := json.Unmarshal(payRaw, &claims); err != nil {
 		return Claims{}, ErrInvalidToken
 	}
+	if strings.TrimSpace(claims.CallerService) == "" {
+		return Claims{}, ErrInvalidToken
+	}
 	if len(s.allowedCallers) > 0 && !slices.Contains(s.allowedCallers, claims.CallerService) {
 		return Claims{}, fmt.Errorf("%w: caller %q not allowlisted", ErrUntrustedCaller, claims.CallerService)
 	}
-	nowUnix := s.now().UTC().Unix()
-	skew := int64(s.clockSkew.Seconds())
+	if claims.IssuedAt <= 0 || claims.ExpiresAt <= claims.IssuedAt {
+		return Claims{}, ErrInvalidToken
+	}
+	maxTTL := int64(math.Ceil(s.ttl.Seconds()))
+	if claims.ExpiresAt-claims.IssuedAt > maxTTL {
+		return Claims{}, ErrInvalidToken
+	}
+	nowUnix := now.Unix()
+	skew := int64(math.Ceil(s.clockSkew.Seconds()))
 	if claims.ExpiresAt+skew < nowUnix || claims.IssuedAt-skew > nowUnix {
 		return Claims{}, ErrExpiredToken
 	}
-	if claims.Principal.ID == "" || claims.TenantID == "" || scope.Validate(claims.Scope) != nil || claims.Scope.TenantID != claims.TenantID {
+	if claims.Principal.ID == "" || !validPrincipalKind(claims.Principal.Kind) ||
+		claims.TenantID == "" || scope.Validate(claims.Scope) != nil || claims.Scope.TenantID != claims.TenantID {
 		return Claims{}, ErrInvalidToken
+	}
+	if claims.Actor != nil {
+		if claims.Actor.ID == "" || !validPrincipalKind(claims.Actor.Kind) || *claims.Actor == claims.Principal {
+			return Claims{}, ErrInvalidToken
+		}
 	}
 	return claims, nil
 }
 
-func signBytes(key keyring.Key, msg []byte) ([]byte, error) {
-	raw := key.Material.Bytes()
+func signBytes(key keyring.Key, msg []byte, now time.Time) ([]byte, error) {
+	if key.State == keyring.StateRevoked {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, keyring.ErrKeyRevoked)
+	}
+	if key.ExpiresAt != nil && !now.Before(*key.ExpiresAt) {
+		return nil, fmt.Errorf("%w: key expired", ErrInvalidConfig)
+	}
 	switch key.Algorithm {
 	case keyring.AlgHS256:
+		raw, err := key.SymmetricKey()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
 		mac := hmac.New(sha256.New, raw)
 		mac.Write(msg)
 		return mac.Sum(nil), nil
 	case keyring.AlgEd25519:
+		raw := key.Material.Bytes()
 		if len(raw) != ed25519.PrivateKeySize {
 			return nil, ErrInvalidConfig
 		}
@@ -280,10 +326,19 @@ func signBytes(key keyring.Key, msg []byte) ([]byte, error) {
 	}
 }
 
-func verifyBytes(key keyring.Key, msg, sig []byte) error {
-	raw := key.Material.Bytes()
+func verifyBytes(key keyring.Key, msg, sig []byte, now time.Time) error {
+	if key.State == keyring.StateRevoked {
+		return ErrInvalidToken
+	}
+	if key.ExpiresAt != nil && !now.Before(*key.ExpiresAt) {
+		return ErrInvalidToken
+	}
 	switch key.Algorithm {
 	case keyring.AlgHS256:
+		raw, err := key.SymmetricKey()
+		if err != nil {
+			return ErrInvalidToken
+		}
 		mac := hmac.New(sha256.New, raw)
 		mac.Write(msg)
 		expected := mac.Sum(nil)
@@ -292,10 +347,16 @@ func verifyBytes(key keyring.Key, msg, sig []byte) error {
 		}
 		return nil
 	case keyring.AlgEd25519:
-		if len(raw) != ed25519.PrivateKeySize {
+		raw := key.Material.Bytes()
+		var pub ed25519.PublicKey
+		switch len(raw) {
+		case ed25519.PublicKeySize:
+			pub = ed25519.PublicKey(raw)
+		case ed25519.PrivateKeySize:
+			pub = ed25519.PrivateKey(raw).Public().(ed25519.PublicKey)
+		default:
 			return ErrInvalidToken
 		}
-		pub := ed25519.PrivateKey(raw).Public().(ed25519.PublicKey)
 		if !ed25519.Verify(pub, msg, sig) {
 			return ErrInvalidToken
 		}
@@ -338,33 +399,42 @@ type AuthorityValidator func(ctx context.Context, claims Claims) error
 
 // MiddlewareConfig configures the inbound context verification middleware.
 type MiddlewareConfig struct {
-	Signer         *Signer
-	ScopeResolver  scope.ScopeResolver
-	Validate       AuthorityValidator
-	RequireHeader  bool // default true when constructed via Middleware; rejects unsigned requests with 401
+	Signer        *Signer
+	ScopeResolver scope.ScopeResolver
+	Validate      AuthorityValidator
+	// AllowMissingHeader opts in to passing requests without HeaderContext
+	// through to next. The zero value (false) fails closed with HTTP 401.
+	AllowMissingHeader bool
+	// RequireHeader is retained for source compatibility; missing headers are
+	// rejected by default unless AllowMissingHeader is explicitly set to true
+	// (and RequireHeader is false).
+	RequireHeader bool
 }
 
-type propagatedVerifier struct {
-	signer *Signer
-}
+var verifiedClaimsVar = ambient.New[Claims]()
+
+type propagatedVerifier struct{}
 
 func (propagatedVerifier) Kind() string { return identity.ServiceKind }
 
-func (v propagatedVerifier) Verify(ctx context.Context, cred identity.Credential) (identity.Result, error) {
-	claims, err := v.signer.Verify(ctx, cred.Value)
-	if err != nil {
-		return identity.Result{}, err
+func (propagatedVerifier) Verify(ctx context.Context, _ identity.Credential) (identity.Result, error) {
+	claims, ok := verifiedClaimsVar.Current(ctx)
+	if !ok {
+		return identity.Result{}, ErrInvalidToken
 	}
 	assurances := []string{"propagated:" + claims.CallerService}
 	method := identity.MethodService
+	var actorCopy *scope.PrincipalRef
 	if claims.Actor != nil {
 		method = identity.MethodImpersonation
 		assurances = append(assurances, "impersonated")
+		ac := *claims.Actor
+		actorCopy = &ac
 	}
 	return identity.Result{
 		Status:     identity.StatusAuthenticated,
 		Principal:  claims.Principal,
-		Actor:      claims.Actor,
+		Actor:      actorCopy,
 		Tenant:     claims.TenantID,
 		Method:     method,
 		Assurances: assurances,
@@ -379,28 +449,43 @@ func Middleware(cfg MiddlewareConfig) (func(http.Handler) http.Handler, error) {
 	if cfg.Signer == nil || cfg.ScopeResolver == nil {
 		return nil, ErrInvalidConfig
 	}
-	pipe, err := identity.NewPipeline(propagatedVerifier{signer: cfg.Signer})
+	pipe, err := identity.NewPipeline(propagatedVerifier{})
 	if err != nil {
 		return nil, err
 	}
+	allowMissing := cfg.AllowMissingHeader && !cfg.RequireHeader
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rawTok := strings.TrimSpace(r.Header.Get(HeaderContext))
-			if rawTok == "" {
-				if cfg.RequireHeader {
+			vals := r.Header.Values(HeaderContext)
+			if len(vals) == 0 {
+				if !allowMissing {
 					http.Error(w, ErrMissingHeader.Error(), http.StatusUnauthorized)
 					return
 				}
-				next.ServeHTTP(w, r)
+				r2 := r.Clone(r.Context())
+				r2.Header.Del(HeaderContext)
+				next.ServeHTTP(w, r2)
+				return
+			}
+			if len(vals) > 1 {
+				http.Error(w, ErrInvalidToken.Error(), http.StatusUnauthorized)
+				return
+			}
+			rawTok := strings.TrimSpace(vals[0])
+			if rawTok == "" {
+				http.Error(w, ErrInvalidToken.Error(), http.StatusUnauthorized)
 				return
 			}
 			claims, err := cfg.Signer.Verify(r.Context(), rawTok)
 			if err != nil {
-				status := http.StatusUnauthorized
-				if errors.Is(err, ErrUntrustedCaller) {
-					status = http.StatusForbidden
+				switch {
+				case errors.Is(err, ErrUntrustedCaller):
+					http.Error(w, ErrUntrustedCaller.Error(), http.StatusForbidden)
+				case errors.Is(err, ErrExpiredToken):
+					http.Error(w, ErrExpiredToken.Error(), http.StatusUnauthorized)
+				default:
+					http.Error(w, ErrInvalidToken.Error(), http.StatusUnauthorized)
 				}
-				http.Error(w, err.Error(), status)
 				return
 			}
 			if cfg.Validate != nil {
@@ -409,14 +494,16 @@ func Middleware(cfg MiddlewareConfig) (func(http.Handler) http.Handler, error) {
 					return
 				}
 			}
-			ctx, err := pipe.AuthenticateCredential(r.Context(), identity.Credential{Kind: identity.ServiceKind, Value: rawTok})
+			authCtx := verifiedClaimsVar.With(r.Context(), claims)
+			ctx, err := pipe.AuthenticateCredential(authCtx, identity.Credential{Kind: identity.ServiceKind, Value: rawTok})
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusUnauthorized)
+				http.Error(w, ErrInvalidToken.Error(), http.StatusUnauthorized)
 				return
 			}
+			ctx = verifiedClaimsVar.Clear(ctx)
 			ctx, err = cfg.ScopeResolver.Bind(ctx, claims.Scope)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusForbidden)
+				http.Error(w, ErrAuthorityFailed.Error(), http.StatusForbidden)
 				return
 			}
 			if claims.Locale != "" {
@@ -433,7 +520,9 @@ func Middleware(cfg MiddlewareConfig) (func(http.Handler) http.Handler, error) {
 			if claims.OperationID != "" {
 				ctx = observability.WithOperation(ctx, claims.OperationID)
 			}
-			next.ServeHTTP(w, r.WithContext(ctx))
+			r2 := r.Clone(ctx)
+			r2.Header.Del(HeaderContext)
+			next.ServeHTTP(w, r2)
 		})
 	}, nil
 }

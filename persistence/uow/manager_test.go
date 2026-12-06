@@ -228,3 +228,117 @@ func TestOptionAndBeginRejections(t *testing.T) {
 		t.Fatal("begin error")
 	}
 }
+
+type releasableTestResource struct {
+	key      string
+	rls      bool
+	tx       *testTx
+	beginErr error
+	nilWork  bool
+	released int
+}
+
+func (r *releasableTestResource) DatabaseKey() string       { return r.key }
+func (r *releasableTestResource) RequiresTransaction() bool { return r.rls }
+func (r *releasableTestResource) Release()                  { r.released++ }
+func (r *releasableTestResource) Begin(ctx context.Context, _ EffectiveOptions) (context.Context, Transaction, error) {
+	if r.beginErr != nil {
+		return nil, nil, r.beginErr
+	}
+	if r.nilWork {
+		return nil, r.tx, nil
+	}
+	return ctx, r.tx, nil
+}
+
+type funcResolver func(context.Context) (Resource, error)
+
+func (f funcResolver) Resolve(ctx context.Context) (Resource, error) { return f(ctx) }
+
+func TestRoutingManagerNestedRequiredAndPreBeginRelease(t *testing.T) {
+	ctx := testContext(t)
+	tx := &testTx{}
+	res := &releasableTestResource{key: "tenant-db-a", rls: true, tx: tx}
+	rm1, err := NewRoutingManager(funcResolver(func(context.Context) (Resource, error) {
+		return res, nil
+	}), defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm2, err := NewRoutingManager(funcResolver(func(context.Context) (Resource, error) {
+		return res, nil
+	}), defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticOther, err := NewManager(&releasableTestResource{key: "other-db", rls: true, tx: &testTx{}}, defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// UOW-1: nested Required on the same routing manager succeeds.
+	err = rm1.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(root context.Context) error {
+		return rm1.Within(root, Options{Mode: ReadWrite, Propagation: Required}, func(nested context.Context) error {
+			return rm1.Within(nested, Options{Mode: ReadOnly, Propagation: Required}, func(ro context.Context) error {
+				return Check(ro, false)
+			})
+		})
+	})
+	if err != nil || tx.commits != 1 || res.released != 0 {
+		t.Fatalf("nested required on routing manager failed: err=%v commits=%d released=%d", err, tx.commits, res.released)
+	}
+
+	// Joining with a different routing manager must fail with ErrResourceMismatch.
+	err = rm1.Within(ctx, Options{Mode: ReadWrite}, func(root context.Context) error {
+		return rm2.Within(root, Options{Mode: ReadWrite, Propagation: Required}, func(context.Context) error {
+			t.Fatal("other routing manager should not join")
+			return nil
+		})
+	})
+	if !errors.Is(err, ErrResourceMismatch) {
+		t.Fatalf("expected ErrResourceMismatch for different routing manager, got %v", err)
+	}
+
+	// Joining with a static manager having a different DatabaseKey must fail with ErrResourceMismatch.
+	err = rm1.Within(ctx, Options{Mode: ReadWrite}, func(root context.Context) error {
+		return staticOther.Within(root, Options{Mode: ReadWrite, Propagation: Required}, func(context.Context) error {
+			t.Fatal("other static manager should not join")
+			return nil
+		})
+	})
+	if !errors.Is(err, ErrResourceMismatch) {
+		t.Fatalf("expected ErrResourceMismatch for different static manager, got %v", err)
+	}
+
+	// TDB-3: pre-Begin ErrOptionsInvalid releases resolved resource.
+	resOpt := &releasableTestResource{key: "tenant-db-a", rls: true, tx: &testTx{}}
+	rmOpt, _ := NewRoutingManager(funcResolver(func(context.Context) (Resource, error) { return resOpt, nil }), defaults())
+	err = rmOpt.Within(ctx, Options{Mode: ReadOnly, Transaction: NonTransactional}, func(context.Context) error {
+		t.Fatal("should not run")
+		return nil
+	})
+	if !errors.Is(err, ErrOptionsInvalid) || resOpt.released != 1 {
+		t.Fatalf("expected ErrOptionsInvalid + 1 release, got err=%v released=%d", err, resOpt.released)
+	}
+
+	// TDB-3: pre-Begin cancelled context releases resolved resource.
+	resCancel := &releasableTestResource{key: "tenant-db-a", rls: true, tx: &testTx{}}
+	rmCancel, _ := NewRoutingManager(funcResolver(func(context.Context) (Resource, error) { return resCancel, nil }), defaults())
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	err = rmCancel.Within(cctx, Options{Mode: ReadWrite}, func(context.Context) error {
+		t.Fatal("should not run")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || resCancel.released != 1 {
+		t.Fatalf("expected context.Canceled + 1 release, got err=%v released=%d", err, resCancel.released)
+	}
+
+	// TDB-3: Begin failure / nil work also releases resolved resource.
+	resNilWork := &releasableTestResource{key: "tenant-db-a", rls: true, tx: &testTx{}, nilWork: true}
+	rmNilWork, _ := NewRoutingManager(funcResolver(func(context.Context) (Resource, error) { return resNilWork, nil }), defaults())
+	err = rmNilWork.Within(ctx, Options{Mode: ReadWrite}, func(context.Context) error { return nil })
+	if !errors.Is(err, ErrOptionsInvalid) || resNilWork.released != 1 {
+		t.Fatalf("expected ErrOptionsInvalid + 1 release on nil work, got err=%v released=%d", err, resNilWork.released)
+	}
+}

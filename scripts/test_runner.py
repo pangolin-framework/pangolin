@@ -53,6 +53,15 @@ def database_packages(milestone, path):
     return ["./tests/database"]
 
 
+def portability_packages(milestone, path):
+    """M5+ acceptance also runs the real 3-DB full platform portability suite."""
+    if int(milestone[1:]) < 5:
+        return []
+    if not path.is_dir():
+        raise ValueError("3-database portability acceptance requires the tests/portability suite")
+    return ["./tests/portability"]
+
+
 def regression_names(field):
     return list(field.values()) if isinstance(field, dict) else list(field)
 
@@ -215,7 +224,7 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
             execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/" + name, "-p", "test_*.py"], name + "-regression")
         unit = execute(["go", "test", "-count=1", "-json", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *go_dirs], "unit")
         report["tests"] = validate_tests(unit, [*mapping["go_tests"].values(), *(test for extra in increments for test in [*extra["unit_tests"].values(), *extra.get("regression_tests", [])])])
-        integration = execute(["go", "test", "-p=1", "-count=1", "-json", "-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), "./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database")], "integration")
+        integration = execute(["go", "test", "-p=1", "-count=1", "-json", "-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), "./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database"), *portability_packages(milestone, ROOT / "tests/portability")], "integration")
         report["integration_tests"] = validate_tests(integration, required_integration_tests(increments))
         report["e2e"] = e2e.run(output, args.project, packages, execute)
         report["commands"].append({"name": "e2e", "exit_code": 0})
@@ -250,6 +259,7 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         merge_profiles(profiles, output / "merged.out")
         counts = execute(["go", "run", "./tools/check", "-coverage", str(output / "merged.out")], "coverage")
         (output / "coverage.json").write_text(json.dumps(json.loads(counts.splitlines()[0]), indent=2) + "\n", encoding="utf-8")
+        execute([sys.executable, "scripts/test_quality_gate.py", "--check-static", "--check-coverage", str(output / "coverage.json")], "quality-gate")
         execute(["go", "tool", "cover", "-html=" + str(output / "merged.out"), "-o=" + str(output / "coverage.html")], "coverage-html")
         execute(["go", "mod", "verify"], "go-module-verify")
         if milestone in ("M5", "M6", "M7") and (os.name == "nt" or os.getenv("PANGOLIN_M5_COMPOSE") == "1"):

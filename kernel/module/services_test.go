@@ -1751,8 +1751,8 @@ func TestServicesRevocationAndCancellationFailurePaths(t *testing.T) {
 		mu.Lock()
 		ran := len(order)
 		mu.Unlock()
-		if ran != 0 {
-			t.Fatalf("returned cleanup must run only through container paths; saw %d", ran)
+		if ran != 1 {
+			t.Fatalf("returned cleanup must run through container cleanup path on constructor error; saw %d", ran)
 		}
 	})
 	t.Run("lifecycle resolver survives revocation and rejects revoked epochs only", func(t *testing.T) {

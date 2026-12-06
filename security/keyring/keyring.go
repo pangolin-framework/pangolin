@@ -270,10 +270,12 @@ func (k Key) Signer() (crypto.Signer, error) {
 	switch k.Algorithm {
 	case AlgEd25519:
 		if len(raw) != ed25519.PrivateKeySize {
+			clear(raw)
 			return nil, fmt.Errorf("%w: invalid Ed25519 private key length", ErrInvalid)
 		}
 		return ed25519.PrivateKey(raw), nil
 	case AlgES256:
+		defer clear(raw)
 		parsed, err := x509.ParsePKCS8PrivateKey(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid ES256 private key: %v", ErrInvalid, err)
@@ -284,6 +286,7 @@ func (k Key) Signer() (crypto.Signer, error) {
 		}
 		return ecKey, nil
 	case AlgRS256:
+		defer clear(raw)
 		parsed, err := x509.ParsePKCS8PrivateKey(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid RS256 private key: %v", ErrInvalid, err)
@@ -294,6 +297,7 @@ func (k Key) Signer() (crypto.Signer, error) {
 		}
 		return rsaKey, nil
 	default:
+		clear(raw)
 		return nil, fmt.Errorf("%w: algorithm %q is not an asymmetric signer", ErrInvalid, k.Algorithm)
 	}
 }
@@ -303,6 +307,9 @@ func (k Key) PublicKey() (crypto.PublicKey, error) {
 	signer, err := k.Signer()
 	if err != nil {
 		return nil, err
+	}
+	if priv, ok := signer.(ed25519.PrivateKey); ok {
+		defer clear(priv)
 	}
 	return signer.Public(), nil
 }
@@ -329,12 +336,18 @@ func ValidateKey(k Key) error {
 	probe.State = StateActive
 	switch k.Algorithm {
 	case AlgAES256GCM, AlgHS256:
-		if _, err := probe.SymmetricKey(); err != nil {
+		sym, err := probe.SymmetricKey()
+		if err != nil {
 			return err
 		}
+		clear(sym)
 	case AlgEd25519, AlgES256, AlgRS256:
-		if _, err := probe.Signer(); err != nil {
+		signer, err := probe.Signer()
+		if err != nil {
 			return err
+		}
+		if priv, ok := signer.(ed25519.PrivateKey); ok {
+			clear(priv)
 		}
 	}
 	return nil
@@ -403,13 +416,15 @@ func GenerateKey(purpose string, alg Algorithm, now time.Time) (Key, error) {
 		material = der
 	}
 
+	secret := NewSecretBytes(material)
+	clear(material)
 	return Key{
 		ID:        kid,
 		Purpose:   purpose,
 		Algorithm: alg,
 		State:     StateActive,
 		CreatedAt: now,
-		Material:  NewSecretBytes(material),
+		Material:  secret,
 	}, nil
 }
 

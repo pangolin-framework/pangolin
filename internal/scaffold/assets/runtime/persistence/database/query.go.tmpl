@@ -443,6 +443,16 @@ func (q QuerySpec) BuildCount(ctx context.Context, d Dialect) (string, []any, er
 	return b.String(), args, nil
 }
 
+func isProtectedOwnerColumn(col string, mode OwnerMode) bool {
+	lower := strings.ToLower(strings.TrimSpace(col))
+	switch mode {
+	case OwnerModeTenantOnly:
+		return lower == "tenant_id"
+	default:
+		return lower == "tenant_id" || lower == "scope_kind" || lower == "scope_id"
+	}
+}
+
 // BuildOptimisticUpdate generates an UPDATE statement that enforces trusted
 // Owner isolation, active datafilters, expectedVersion >= 1, and increments
 // versionCol by 1 atomically in SQL.
@@ -466,6 +476,9 @@ func (q QuerySpec) BuildOptimisticUpdate(
 	if vCol == "" {
 		vCol = "version"
 	}
+	if isProtectedOwnerColumn(vCol, q.OwnerMode) {
+		return "", nil, fmt.Errorf("%w: version column cannot be owner column %q", ErrInvalidQuerySpec, vCol)
+	}
 	table := strings.TrimSpace(q.Table)
 	if table == "" {
 		return "", nil, fmt.Errorf("%w: table name is required", ErrInvalidQuerySpec)
@@ -477,6 +490,12 @@ func (q QuerySpec) BuildOptimisticUpdate(
 		col := strings.TrimSpace(cv.Column)
 		if col == "" {
 			return "", nil, fmt.Errorf("%w: empty update column", ErrInvalidQuerySpec)
+		}
+		if isProtectedOwnerColumn(col, q.OwnerMode) {
+			return "", nil, fmt.Errorf("%w: cannot update owner column %q", ErrInvalidQuerySpec, col)
+		}
+		if strings.EqualFold(col, vCol) {
+			return "", nil, fmt.Errorf("%w: cannot manually update version column %q", ErrInvalidQuerySpec, col)
 		}
 		setParts = append(setParts, d.Identifier(col)+" = "+d.Placeholder(len(args)+1))
 		args = append(args, cv.Value)

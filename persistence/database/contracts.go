@@ -344,14 +344,32 @@ func IsUniqueViolation(err error) bool {
 	if errors.As(err, &sqlState) && sqlState.SQLState() == "23505" {
 		return true
 	}
+	return matchUniqueViolationMessage(err)
+}
+
+func matchUniqueViolationMessage(err error) bool {
+	if err == nil {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "sqlstate 23505") ||
+	if strings.Contains(msg, "sqlstate 23505") ||
 		strings.Contains(msg, "duplicate key value violates unique constraint") ||
 		strings.Contains(msg, "error 1062") ||
 		strings.Contains(msg, "duplicate entry") ||
 		strings.Contains(msg, "unique constraint failed") ||
 		strings.Contains(msg, "sqlite_constraint_unique") ||
-		strings.Contains(msg, "sqlite_constraint_primarykey")
+		strings.Contains(msg, "sqlite_constraint_primarykey") {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if matchUniqueViolationMessage(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return matchUniqueViolationMessage(errors.Unwrap(err))
 }
 
 // Resource is the driver-neutral UOW resource Port. Begin installs the

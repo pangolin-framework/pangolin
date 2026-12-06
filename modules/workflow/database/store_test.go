@@ -31,7 +31,7 @@ func scopedCtx(t *testing.T, tenantID string) context.Context {
 
 func TestWorkflowStoreSQLiteAndUOW(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(wfdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(wfdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("migrations %s: %v %v", eng, entries, err)
 		}
 	}
@@ -44,7 +44,7 @@ func TestWorkflowStoreSQLiteAndUOW(t *testing.T) {
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wf": wfdb.MigrationsFor(d.Engine)}), 4800005, 5000000)
+	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wf": wfdb.MigrationsFor(d.Engine)}), 4800011, 5000000)
 	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "wf", Directory: "wf"}}); err != nil {
 		t.Fatal(err)
 	}

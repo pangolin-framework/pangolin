@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
-	"github.com/go-sql-driver/mysql"
 )
 
 func TestCapabilitiesAreTruthful(t *testing.T) {
@@ -142,5 +143,54 @@ func TestBeginRejectsMissingScope(t *testing.T) {
 	// network at all.
 	if _, _, err := r.Begin(context.Background(), uow.EffectiveOptions{Transactional: true, DatabaseKey: r.DatabaseKey()}); !errors.Is(err, uow.ErrResourceMismatch) {
 		t.Fatalf("missing scope accepted: %v", err)
+	}
+}
+
+func TestNormalizeDSNConfigEnforcesSafetyFlagsWithoutMutatingCaller(t *testing.T) {
+	// 1. Plain string DSN gets ClientFoundRows, ParseTime, and UTC enforced.
+	cfg, err := normalizeDSNConfig(Config{DSN: "user:pass@tcp(127.0.0.1:3306)/app"})
+	if err != nil {
+		t.Fatalf("normalizeDSNConfig plain DSN: %v", err)
+	}
+	if !cfg.ClientFoundRows || !cfg.ParseTime || cfg.Loc != time.UTC {
+		t.Fatalf("safety flags not enforced on plain DSN: foundRows=%v parseTime=%v loc=%v", cfg.ClientFoundRows, cfg.ParseTime, cfg.Loc)
+	}
+
+	// 2. Adversarial DSN attempting to disable ClientFoundRows, ParseTime, and UTC is overridden.
+	adv, err := normalizeDSNConfig(Config{DSN: "user:pass@tcp(127.0.0.1:3306)/app?clientFoundRows=false&parseTime=false&loc=Local"})
+	if err != nil {
+		t.Fatalf("normalizeDSNConfig adversarial DSN: %v", err)
+	}
+	if !adv.ClientFoundRows || !adv.ParseTime || adv.Loc != time.UTC {
+		t.Fatalf("adversarial DSN disabled safety flags: foundRows=%v parseTime=%v loc=%v", adv.ClientFoundRows, adv.ParseTime, adv.Loc)
+	}
+
+	// 3. DSNConfig is shallow-copied so caller's struct is never mutated.
+	orig := mysql.NewConfig()
+	orig.User = "u"
+	orig.Passwd = "p"
+	orig.Net = "tcp"
+	orig.Addr = "127.0.0.1:3306"
+	orig.DBName = "app"
+	orig.ClientFoundRows = false
+	orig.ParseTime = false
+	orig.Loc = time.Local
+
+	norm, err := normalizeDSNConfig(Config{DSNConfig: orig})
+	if err != nil {
+		t.Fatalf("normalizeDSNConfig DSNConfig: %v", err)
+	}
+	if !norm.ClientFoundRows || !norm.ParseTime || norm.Loc != time.UTC {
+		t.Fatalf("DSNConfig safety flags not enforced: foundRows=%v parseTime=%v loc=%v", norm.ClientFoundRows, norm.ParseTime, norm.Loc)
+	}
+	if orig.ClientFoundRows || orig.ParseTime || orig.Loc != time.Local {
+		t.Fatalf("caller DSNConfig was mutated: foundRows=%v parseTime=%v loc=%v", orig.ClientFoundRows, orig.ParseTime, orig.Loc)
+	}
+
+	// 4. Invalid TLSConfig fails closed via mysql.NewConnector.
+	bad := mysql.NewConfig()
+	bad.TLSConfig = "nonexistent-custom-tls-profile"
+	if _, err := Open(Config{DSNConfig: bad}); err == nil {
+		t.Fatalf("invalid TLSConfig accepted")
 	}
 }

@@ -69,6 +69,9 @@ func newTestServiceAndClock(t *testing.T, store modid.Store, requireApproval boo
 		RequireApproval: requireApproval,
 		PasswordParams:  modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
 		Clock:           func() time.Time { return now },
+		ImpersonationAudit: func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string, string) error {
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

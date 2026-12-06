@@ -32,7 +32,7 @@ func scopedCtx(t *testing.T, tenantID string) context.Context {
 
 func TestProcessManagerStoreSQLiteAndUOW(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(pmdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(pmdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("migrations %s: %v %v", eng, entries, err)
 		}
 	}
@@ -46,7 +46,7 @@ func TestProcessManagerStoreSQLiteAndUOW(t *testing.T) {
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"pm": pmdb.MigrationsFor(d.Engine)}), 4800006, 5000000)
+	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"pm": pmdb.MigrationsFor(d.Engine)}), 4800012, 5000000)
 	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "pm", Directory: "pm"}}); err != nil {
 		t.Fatal(err)
 	}

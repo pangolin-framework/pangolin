@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/identity"
 )
@@ -48,7 +48,7 @@ func notifyRejected(f func(context.Context, error), ctx context.Context, err err
 }
 
 func NewPipeline(o PipelineOptions) (*Pipeline, error) {
-	if o.Timeout <= 0 || o.MaxBodyBytes <= 0 || o.Manager == nil || (o.Authenticate == nil) == (o.AuthenticateCredential == nil) || o.ResolveTenant == nil || o.ResolveScope == nil || o.Entry == nil || o.Decode == nil || o.Work == nil {
+	if o.Timeout <= 0 || o.MaxBodyBytes <= 0 || isNilInterface(o.Manager) || (o.Authenticate == nil) == (o.AuthenticateCredential == nil) || o.ResolveTenant == nil || o.ResolveScope == nil || o.Entry == nil || o.Decode == nil || o.Work == nil {
 		return nil, uow.ErrOptionsInvalid
 	}
 	return &Pipeline{o}, nil
@@ -121,14 +121,8 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(err)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, o.MaxBodyBytes))
+	raw, err := readBoundedBody(w, r, o.MaxBodyBytes)
 	if err != nil {
-		var large *http.MaxBytesError
-		if errors.As(err, &large) {
-			err = ErrBodyTooLarge
-		} else {
-			err = ErrValidation
-		}
 		fail(err)
 		return
 	}
@@ -149,8 +143,12 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		command(o.Manager, work, o.Rejected).ServeHTTP(w, r)
 		return
 	}
+	if _, exists := o.Manager.Current(ctx); exists {
+		fail(uow.ErrBusy)
+		return
+	}
 	var result any
-	err = o.Manager.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { var e error; result, e = work(c); return e })
+	err = application.Query(ctx, o.Manager, func(c context.Context) error { var e error; result, e = work(c); return e })
 	if err != nil {
 		fail(err)
 		return

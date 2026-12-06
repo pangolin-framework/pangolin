@@ -232,13 +232,16 @@ func TestStoreRegistrationDeviceChallengeAndNonceFlows(t *testing.T) {
 		t.Fatalf("ListDevices t2 = (%+v, %v)", emptyDevs, err)
 	}
 
-	// RotateDeviceKey updates public key and fingerprint.
-	rotated, err := store.RotateDeviceKey(ctx, dev1.ID, pub2, fp2, now.Add(5*time.Minute))
+	// RotateDeviceKey updates public key and fingerprint with CAS.
+	rotated, err := store.RotateDeviceKey(ctx, dev1.ID, fp1, pub2, fp2, now.Add(5*time.Minute))
 	if err != nil || rotated.Fingerprint != fp2 {
 		t.Fatalf("RotateDeviceKey = (%+v, %v)", rotated, err)
 	}
-	if _, err := store.RotateDeviceKey(ctx, "missing", pub2, fp2, now); !errors.Is(err, deviceauth.ErrRevoked) {
-		t.Fatalf("RotateDeviceKey missing = %v, want ErrRevoked", err)
+	if _, err := store.RotateDeviceKey(ctx, dev1.ID, fp1, pub1, fp1, now.Add(6*time.Minute)); !errors.Is(err, deviceauth.ErrConflict) {
+		t.Fatalf("RotateDeviceKey stale fp = %v, want ErrConflict", err)
+	}
+	if _, err := store.RotateDeviceKey(ctx, "missing", fp1, pub2, fp2, now); !errors.Is(err, deviceauth.ErrNotFound) {
+		t.Fatalf("RotateDeviceKey missing = %v, want ErrNotFound", err)
 	}
 
 	// Challenge creation & single-use consumption (happy path, replay, expiry).
@@ -297,12 +300,12 @@ func TestStoreRegistrationDeviceChallengeAndNonceFlows(t *testing.T) {
 		t.Fatalf("RecordRequestNonce unknown device succeeded, want error")
 	}
 
-	// RevokeDevice: missing -> ErrNotFound, wrong scope -> existing device lookup returns nil, right scope -> revokes.
+	// RevokeDevice: missing -> ErrNotFound, wrong scope -> ErrNotFound, right scope -> revokes.
 	if err := store.RevokeDevice(ctx, t1, "missing", now); !errors.Is(err, deviceauth.ErrNotFound) {
 		t.Fatalf("RevokeDevice missing = %v, want ErrNotFound", err)
 	}
-	if err := store.RevokeDevice(ctx, t2, dev1.ID, now); err != nil {
-		t.Fatalf("RevokeDevice wrong scope = %v", err)
+	if err := store.RevokeDevice(ctx, t2, dev1.ID, now); !errors.Is(err, deviceauth.ErrNotFound) {
+		t.Fatalf("RevokeDevice wrong scope = %v, want ErrNotFound", err)
 	}
 	if err := store.RevokeDevice(ctx, t1, dev1.ID, now.Add(10*time.Minute)); err != nil {
 		t.Fatalf("RevokeDevice t1: %v", err)
@@ -312,7 +315,7 @@ func TestStoreRegistrationDeviceChallengeAndNonceFlows(t *testing.T) {
 		t.Fatalf("revoked device = (%+v, %v)", revDev, err)
 	}
 	// Rotating revoked device returns ErrRevoked.
-	if _, err := store.RotateDeviceKey(ctx, dev1.ID, pub1, fp1, now); !errors.Is(err, deviceauth.ErrRevoked) {
+	if _, err := store.RotateDeviceKey(ctx, dev1.ID, fp2, pub1, fp1, now); !errors.Is(err, deviceauth.ErrRevoked) {
 		t.Fatalf("RotateDeviceKey revoked = %v, want ErrRevoked", err)
 	}
 }
@@ -437,7 +440,7 @@ func TestStoreCorruptRowsAndClosedDBErrorBranches(t *testing.T) {
 	if _, err := store.ListDevices(ctx, t1, alice); err == nil {
 		t.Fatalf("ListDevices closed DB succeeded")
 	}
-	if _, err := store.RotateDeviceKey(ctx, "any", pub, fp, now); err == nil {
+	if _, err := store.RotateDeviceKey(ctx, "any", fp, pub, fp, now); err == nil {
 		t.Fatalf("RotateDeviceKey closed DB succeeded")
 	}
 	if err := store.RevokeDevice(ctx, t1, "any", now); err == nil {

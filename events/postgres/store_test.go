@@ -5,11 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func testPolicy() outbox.Policy {
@@ -44,7 +44,10 @@ func TestStoreGuardsAndUnavailableDatabase(t *testing.T) {
 		func() error { _, e := s.Claim(ctx, "", testPolicy()); return e }, func() error { _, e := s.Claim(ctx, "worker", testPolicy()); return e },
 		func() error { return s.Complete(ctx, outbox.Claim{Envelope: event, Token: "token"}, true, 0, "") },
 		func() error { return s.Persist(ctx, "", event, raw, "producer") }, func() error { return s.Persist(ctx, "group", event, []byte(`{}`), "producer") }, func() error { return s.Persist(ctx, "group", event, raw, "producer") },
-		func() error { _, e := s.Candidate(ctx, "group"); return e }, func() error { _, e := s.Lock(ctx, c); return e }, func() error { return s.Processed(ctx, c) },
+		func() error { _, e := s.Candidate(ctx, "group"); return e },
+		func() error { _, e := s.Candidates(ctx, "group", 0); return e },
+		func() error { _, e := s.Candidates(ctx, "group", 4); return e },
+		func() error { _, e := s.Lock(ctx, c); return e }, func() error { return s.Processed(ctx, c) },
 		func() error { return s.Retry(ctx, c, 0, 0) }, func() error { return s.Retry(ctx, c, 2, 0) },
 	} {
 		if err := fn(); err == nil {

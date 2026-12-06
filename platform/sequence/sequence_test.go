@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,29 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/sequence"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+type hostScopeProvider struct{}
+
+func (hostScopeProvider) Kinds() []string { return []string{"host"} }
+func (hostScopeProvider) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "r1"}, nil
+}
+func (hostScopeProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+func hostScopedCtx(t *testing.T) context.Context {
+	t.Helper()
+	reg, err := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "host-admin"}, "host", true
+	}, hostScopeProvider{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(context.Background(), scope.ScopeRef{TenantID: "host", Kind: "host", ID: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
 
 func scopedCtx(t *testing.T, tenantID string) context.Context {
 	t.Helper()
@@ -37,7 +62,7 @@ func openSQLiteSeq(t *testing.T) (*sequence.Store, uow.UnitOfWorkManager, func()
 		t.Fatal(err)
 	}
 	d := res.Dialect()
-	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"seq": sequence.MigrationsFor(d.Engine)}), 4800002, 5000000)
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"seq": sequence.MigrationsFor(d.Engine)}), 4800009, 5000000)
 	if err != nil {
 		res.Pool().Close()
 		t.Fatal(err)
@@ -62,9 +87,20 @@ func openSQLiteSeq(t *testing.T) (*sequence.Store, uow.UnitOfWorkManager, func()
 
 func TestStoreAtomicRollbackAndBatch(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		entries, err := fs.ReadDir(sequence.MigrationsFor(eng), ".")
-		if err != nil || len(entries) != 1 {
+		fsys := sequence.MigrationsFor(eng)
+		entries, err := fs.ReadDir(fsys, ".")
+		if err != nil || len(entries) != 2 {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
+		}
+		raw, err := fs.ReadFile(fsys, "4800009_sequence_v051.sql")
+		if err != nil {
+			t.Fatalf("missing 4800009_sequence_v051.sql for %s: %v", eng, err)
+		}
+		if eng == dbport.EnginePostgres && (!strings.Contains(string(raw), "app.scope_kind") || !strings.Contains(string(raw), "'host'")) {
+			t.Fatalf("postgres v051 migration missing host RLS predicate: %s", string(raw))
+		}
+		if eng == dbport.EngineMySQL && !strings.Contains(string(raw), "utf8mb4_bin") {
+			t.Fatalf("mysql v051 migration missing utf8mb4_bin collation: %s", string(raw))
 		}
 	}
 	if (sequence.BatchRange{Start: 5, End: 4}).Count() != 0 {
@@ -117,10 +153,25 @@ func TestStoreAtomicRollbackAndBatch(t *testing.T) {
 		if err != nil || br.Start != 3 || br.End != 7 || br.Count() != 5 {
 			t.Fatalf("batch=%+v err=%v", br, err)
 		}
-		// Host sequence is independent of tenant sequence.
+		// Tenant context MUST be denied on NextBatchHost (SEQ-1).
+		if _, err := store.NextBatchHost(uctx, "order", "2026", 2); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("expected scope.ErrDenied for tenant calling NextBatchHost, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host scope context CAN allocate Host sequences independently of tenant sequences.
+	hostCtx := hostScopedCtx(t)
+	if err := mgr.Within(hostCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
 		hbr, err := store.NextBatchHost(uctx, "order", "2026", 2)
 		if err != nil || hbr.Start != 1 || hbr.End != 2 {
 			t.Fatalf("host batch=%+v err=%v", hbr, err)
+		}
+		hv, err := store.Next(uctx, "order", "2026")
+		if err != nil || hv != 3 {
+			t.Fatalf("host next=%d err=%v", hv, err)
 		}
 		return nil
 	}); err != nil {
@@ -222,6 +273,9 @@ func TestCodeGeneratorValidationTimezoneAndOverflow(t *testing.T) {
 	if _, err := gen.NextBatch(ctxT1, "member", 0); !errors.Is(err, sequence.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid, got %v", err)
 	}
+	if _, err := gen.NextBatch(ctxT1, "member", sequence.MaxBatchSize+1); !errors.Is(err, sequence.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for count > MaxBatchSize, got %v", err)
+	}
 
 	if err := mgr.Within(ctxT1, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
 		c1, err := gen.Next(uctx, "member")
@@ -290,17 +344,23 @@ func (r fakeRow) Scan(dest ...any) error {
 }
 
 type fakeExec struct {
-	key     string
-	val     int64
-	queries []string
+	key          string
+	val          int64
+	lastInsertID int64
+	queries      []string
 }
 
 func (e *fakeExec) DatabaseKey() string { return e.key }
 func (e *fakeExec) Exec(_ context.Context, q string, args ...any) (dbport.ExecResult, error) {
 	e.queries = append(e.queries, q)
-	if len(args) > 0 {
-		if delta, ok := args[0].(int64); ok {
-			e.val += delta
+	if len(args) >= 5 {
+		if delta, ok := args[3].(int64); ok {
+			if maxBefore, ok := args[4].(int64); ok && e.val > maxBefore {
+				e.lastInsertID = 0
+			} else {
+				e.val += delta
+				e.lastInsertID = e.val
+			}
 		}
 	}
 	return dbport.ExecResult{RowsAffected: 1}, nil
@@ -318,13 +378,13 @@ func (e *fakeExec) QueryWrite(context.Context, string, ...any) (dbport.Rows, err
 func (e *fakeExec) Query(context.Context, string, ...any) (dbport.Rows, error)      { return nil, nil }
 func (e *fakeExec) QueryRow(_ context.Context, q string, _ ...any) dbport.Row {
 	e.queries = append(e.queries, q)
-	return fakeRow{val: e.val}
+	return fakeRow{val: e.lastInsertID}
 }
 
 type fakeBinder struct{ exec *fakeExec }
 
-func (b fakeBinder) DatabaseKey() string                            { return b.exec.key }
-func (b fakeBinder) Bind(context.Context) (dbport.Executor, error)  { return b.exec, nil }
+func (b fakeBinder) DatabaseKey() string                           { return b.exec.key }
+func (b fakeBinder) Bind(context.Context) (dbport.Executor, error) { return b.exec, nil }
 
 type fakeRes struct {
 	exec *fakeExec
@@ -343,12 +403,16 @@ func (r fakeRes) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Con
 
 type fakeTZStore struct{ tz string }
 
-func (f fakeTZStore) Version(context.Context) (int64, error)                                   { return 1, nil }
-func (f fakeTZStore) ListOverrides(context.Context, string) ([]i18n.Override, error)           { return nil, nil }
-func (f fakeTZStore) SetOverride(context.Context, i18n.Override) error                         { return nil }
-func (f fakeTZStore) DeleteOverride(context.Context, string, string, string, string) error     { return nil }
-func (f fakeTZStore) GetTenantTimezone(context.Context, string) (string, bool, error)          { return f.tz, true, nil }
-func (f fakeTZStore) SetTenantTimezone(context.Context, string, string) error                  { return nil }
+func (f fakeTZStore) Version(context.Context) (int64, error)                         { return 1, nil }
+func (f fakeTZStore) ListOverrides(context.Context, string) ([]i18n.Override, error) { return nil, nil }
+func (f fakeTZStore) SetOverride(context.Context, i18n.Override) error               { return nil }
+func (f fakeTZStore) DeleteOverride(context.Context, string, string, string, string) error {
+	return nil
+}
+func (f fakeTZStore) GetTenantTimezone(context.Context, string) (string, bool, error) {
+	return f.tz, true, nil
+}
+func (f fakeTZStore) SetTenantTimezone(context.Context, string, string) error { return nil }
 
 func TestStorePostgresAndMySQLDialectSQLAndI18nTimezone(t *testing.T) {
 	for _, d := range []dbport.Dialect{dbport.PostgresDialect, dbport.MySQLDialect} {
@@ -372,6 +436,14 @@ func TestStorePostgresAndMySQLDialectSQLAndI18nTimezone(t *testing.T) {
 		}
 		if len(exec.queries) == 0 {
 			t.Fatalf("expected SQL executed for %s", d.Engine)
+		}
+		if d.Engine == dbport.EngineMySQL {
+			if len(exec.queries) != 2 ||
+				!strings.Contains(exec.queries[0], "ON DUPLICATE KEY UPDATE") ||
+				strings.Contains(exec.queries[0], "INSERT IGNORE") ||
+				!strings.Contains(exec.queries[1], "LAST_INSERT_ID()") {
+				t.Fatalf("expected atomic MySQL ON DUPLICATE KEY UPDATE + LAST_INSERT_ID(), got %v", exec.queries)
+			}
 		}
 	}
 
@@ -442,3 +514,142 @@ func TestStorePostgresAndMySQLDialectSQLAndI18nTimezone(t *testing.T) {
 		t.Fatal("unexpected error text")
 	}
 }
+
+func TestStoreInt64OverflowGuardSQLite(t *testing.T) {
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "overflow.db"), MaxOpen: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	d := res.Dialect()
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"seq": sequence.MigrationsFor(d.Engine)}), 4800009, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "seq", Directory: "seq"}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 4,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := sequence.NewStore(d)
+	ctx := scopedCtx(t, "t1")
+
+	// Advance counter to MaxInt64 - 2, then reserve the last 2 exact int64 values.
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		br1, err := store.NextBatch(uctx, "maxed", "", math.MaxInt64-2)
+		if err != nil || br1.Start != 1 || br1.End != math.MaxInt64-2 {
+			t.Fatalf("br1=%+v err=%v", br1, err)
+		}
+		br2, err := store.NextBatch(uctx, "maxed", "", 2)
+		if err != nil || br2.Start != math.MaxInt64-1 || br2.End != math.MaxInt64 {
+			t.Fatalf("br2=%+v err=%v", br2, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next increment MUST fail with sequence.ErrOverflow and MUST NOT promote SQLite INTEGER to REAL!
+	err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		_, err := store.Next(uctx, "maxed", "")
+		return err
+	})
+	if !errors.Is(err, sequence.ErrOverflow) {
+		t.Fatalf("expected sequence.ErrOverflow at MaxInt64, got %v", err)
+	}
+
+	// Verify the stored SQLite value remains an exact integer equal to MaxInt64.
+	var typ string
+	var val int64
+	if err := res.Pool().QueryRowContext(
+		context.Background(),
+		"SELECT typeof(value), value FROM pangolin_sequence_sequences WHERE tenant_id = ? AND name = ? AND period = ?",
+		"t1", "maxed", "",
+	).Scan(&typ, &val); err != nil {
+		t.Fatal(err)
+	}
+	if typ != "integer" || val != math.MaxInt64 {
+		t.Fatalf("SQLite value corrupted on overflow: typeof=%q value=%d", typ, val)
+	}
+
+	// Verify PostgreSQL (dbport.ErrNoRows) and MySQL (RowsAffected == 0) map cleanly to ErrOverflow.
+	pgExec := &overflowFakeExec{key: "pg-ov", pgNoRows: true}
+	pgMgr, _ := uow.NewManager(fakeResExec{exec: pgExec}, uow.DefaultOptions{
+		DefaultTimeout:      time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+	})
+	pgStore := sequence.NewStore(dbport.PostgresDialect)
+	if err := pgMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		_, err := pgStore.Next(uctx, "maxed", "")
+		return err
+	}); !errors.Is(err, sequence.ErrOverflow) {
+		t.Fatalf("expected PostgreSQL ErrOverflow on ErrNoRows, got %v", err)
+	}
+
+	myExec := &overflowFakeExec{key: "my-ov", mysqlOverflow: true}
+	myMgr, _ := uow.NewManager(fakeResExec{exec: myExec}, uow.DefaultOptions{
+		DefaultTimeout:      time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+	})
+	myStore := sequence.NewStore(dbport.MySQLDialect)
+	if err := myMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		_, err := myStore.Next(uctx, "maxed", "")
+		return err
+	}); !errors.Is(err, sequence.ErrOverflow) {
+		t.Fatalf("expected MySQL ErrOverflow on LAST_INSERT_ID()==0, got %v", err)
+	}
+}
+
+type overflowFakeExec struct {
+	key           string
+	pgNoRows      bool
+	mysqlOverflow bool
+}
+
+func (e *overflowFakeExec) DatabaseKey() string { return e.key }
+func (e *overflowFakeExec) Exec(_ context.Context, _ string, _ ...any) (dbport.ExecResult, error) {
+	return dbport.ExecResult{RowsAffected: 1}, nil
+}
+func (e *overflowFakeExec) QueryRowWrite(_ context.Context, _ string, _ ...any) dbport.Row {
+	if e.pgNoRows {
+		return fakeRow{err: dbport.ErrNoRows}
+	}
+	return fakeRow{val: 1}
+}
+func (e *overflowFakeExec) QueryWrite(context.Context, string, ...any) (dbport.Rows, error) {
+	return nil, nil
+}
+func (e *overflowFakeExec) Query(context.Context, string, ...any) (dbport.Rows, error) {
+	return nil, nil
+}
+func (e *overflowFakeExec) QueryRow(context.Context, string, ...any) dbport.Row {
+	if e.mysqlOverflow {
+		return fakeRow{val: 0}
+	}
+	return fakeRow{val: 1}
+}
+
+type fakeResExec struct{ exec dbport.Executor }
+
+func (r fakeResExec) DatabaseKey() string       { return r.exec.DatabaseKey() }
+func (r fakeResExec) RequiresTransaction() bool { return false }
+func (r fakeResExec) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	return dbport.WithExecutor(ctx, fakeBinderExec{exec: r.exec}), fakeTx{}, nil
+}
+
+type fakeBinderExec struct{ exec dbport.Executor }
+
+func (b fakeBinderExec) DatabaseKey() string                           { return b.exec.DatabaseKey() }
+func (b fakeBinderExec) Bind(context.Context) (dbport.Executor, error) { return b.exec, nil }

@@ -148,6 +148,32 @@ func TestEditionsCoverageEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// RequireQuota rejects negative projected usage even when limit is negative (unlimited).
+	regUnlim, err := NewDefinitionBuilder().
+		AddGroup(Group{Name: "g"}).
+		Add(FeatureDefinition{Name: "q", Group: "g", Kind: Numeric, DefaultValue: "-1"}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	evalUnlim, _ := NewPlanEvaluator(regUnlim, store, nil)
+	if err := evalUnlim.RequireQuota(ctxT1, "q", -1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for negative projectedUsage, got %v", err)
+	}
+	if err := evalUnlim.RequireQuota(ctxT1, "q", 0); err != nil {
+		t.Fatalf("expected nil for zero projectedUsage on unlimited quota, got %v", err)
+	}
+	// Duplicate code rejection and trimmed IDs in MemoryEditionStore.
+	if err := store.UpsertEdition(context.Background(), Edition{ID: "  e-trim  ", Code: "  code-trim  "}); err != nil {
+		t.Fatal(err)
+	}
+	if ed, ok, err := store.GetEdition(context.Background(), "e-trim"); err != nil || !ok || ed.Code != "code-trim" {
+		t.Fatalf("trimmed GetEdition: %+v ok=%v err=%v", ed, ok, err)
+	}
+	if err := store.UpsertEdition(context.Background(), Edition{ID: "e-other", Code: "code-trim"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on duplicate code in memory store, got %v", err)
+	}
+
 	// DeleteEdition removes tenant binding too.
 	_ = store.DeleteEdition(context.Background(), "e1")
 	if _, ok, _ := store.GetEdition(context.Background(), "e1"); ok {

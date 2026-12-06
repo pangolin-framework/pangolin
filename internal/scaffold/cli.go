@@ -24,7 +24,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/module"
 )
 
-const Version = "0.5.0"
+const Version = "0.5.1"
 
 type commandError struct {
 	message string
@@ -348,7 +348,7 @@ func registryBytes(p Project) ([]byte, error) {
 	sort.Strings(names)
 	var imports, refs strings.Builder
 	for _, name := range names {
-		if name == "persistence" || name == "authorization" || name == "bookstore" || name == "organization" || (name == "realtime" && p.Realtime) {
+		if name == "persistence" || name == "authorization" || name == "bookstore" || (name == "organization" && p.Profile == "organization-enabled") || (name == "realtime" && p.Realtime) {
 			continue
 		}
 		fmt.Fprintf(&imports, "m_%s %q\n", name, "example.com/"+p.Name+"/modules/"+name)
@@ -518,7 +518,7 @@ func (c CLI) createMigration(args []string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), "_"+name+".sql") {
+		if existing, ok := migrationEntryName(entry.Name()); ok && existing == name {
 			return errors.New("migration already exists")
 		}
 	}
@@ -541,6 +541,28 @@ func (c CLI) createMigration(args []string) error {
 	}
 	return exclusive(filepath.Join(dir, fmt.Sprintf("%d_%s.sql", maximum+1, name)), []byte("-- +goose Up\n-- Add forward-only SQL, owner constraints, grants and FORCE RLS here.\n\n-- +goose Down\nSELECT 1;\n"))
 }
+
+func migrationEntryName(filename string) (string, bool) {
+	if !strings.HasSuffix(filename, ".sql") {
+		return "", false
+	}
+	trimmed := strings.TrimSuffix(filename, ".sql")
+	idx := strings.IndexByte(trimmed, '_')
+	if idx <= 0 {
+		return "", false
+	}
+	for i := 0; i < idx; i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return "", false
+		}
+	}
+	return trimmed[idx+1:], true
+}
+
+var openScaffoldSQL = func(dsn string) (*sql.DB, error) {
+	return sql.Open("pgx", dsn)
+}
+
 func (c CLI) status(ctx context.Context, args []string) error {
 	f, err := c.flags("migrate status", args, func(*flag.FlagSet) {})
 	if err != nil {
@@ -556,7 +578,7 @@ func (c CLI) status(ctx context.Context, args []string) error {
 	if dsn == "" {
 		return errors.New("PANGOLIN_MIGRATION_DSN required")
 	}
-	db, err := sql.Open("pgx", dsn)
+	db, err := openScaffoldSQL(dsn)
 	if err != nil {
 		return commandError{"invalid migration connection", err}
 	}

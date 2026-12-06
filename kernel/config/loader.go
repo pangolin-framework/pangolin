@@ -85,7 +85,7 @@ func StartupRules() []Rule {
 func URL(schemes ...string) func(string) error {
 	return func(s string) error {
 		u, e := url.Parse(s)
-		if e == nil && u.Host != "" {
+		if e == nil && u.Host != "" && u.Hostname() != "" {
 			for _, scheme := range schemes {
 				if u.Scheme == scheme {
 					return nil

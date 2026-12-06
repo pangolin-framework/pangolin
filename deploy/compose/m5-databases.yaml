@@ -14,6 +14,7 @@ services:
   mysql:
     <<: *mysql-limits
     image: ${PANGOLIN_M5_MYSQL_IMAGE:-mysql:8.4@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902}
+    command: ["--log-bin-trust-function-creators=1"]
     mem_limit: 512m
     environment:
       MYSQL_DATABASE: pangolin_db_contracts

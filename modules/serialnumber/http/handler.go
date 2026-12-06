@@ -9,7 +9,10 @@ import (
 
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+const maxRequestBodyBytes int64 = 64 << 10
 
 // Handler serves serial number catalog, source value search, rule validation,
 // and dispenser CRUD endpoints.
@@ -52,32 +55,76 @@ func (h *Handler) catalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.service.Catalog())
 }
 
+func parsePositiveIntParam(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, serialnumber.ErrInvalid
+	}
+	return v, nil
+}
+
+func parseLayerParam(raw string) (hostLayer bool, ok bool) {
+	switch raw {
+	case "", "tenant":
+		return false, true
+	case "global":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
 func (h *Handler) sourceValues(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, serialnumber.PermissionRead) {
 		return
 	}
 	q := r.URL.Query()
-	page, _ := strconv.Atoi(q.Get("page"))
-	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	page, err := parsePositiveIntParam(q.Get("page"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", "Invalid page parameter.")
+		return
+	}
+	pageSize, err := parsePositiveIntParam(q.Get("page_size"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", "Invalid page_size parameter.")
+		return
+	}
 	res, err := h.service.ListSourceValues(r.Context(), r.PathValue("source"), q.Get("q"), page, pageSize)
 	if err != nil {
 		if errors.Is(err, serialnumber.ErrUnknownSource) {
-			writeErr(w, http.StatusNotFound, "SERIALNUMBER_UNKNOWN_SOURCE", err.Error())
+			writeErr(w, http.StatusNotFound, "SERIALNUMBER_UNKNOWN_SOURCE", "Unknown source.")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func decodeDefinitionBody(w http.ResponseWriter, r *http.Request) (serialnumber.Definition, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var def serialnumber.Definition
+	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "Request body too large.")
+			return serialnumber.Definition{}, false
+		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return serialnumber.Definition{}, false
+	}
+	return def, true
 }
 
 func (h *Handler) validate(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, serialnumber.PermissionRead) {
 		return
 	}
-	var def serialnumber.Definition
-	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	def, ok := decodeDefinitionBody(w, r)
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.service.Validate(def))
@@ -89,7 +136,7 @@ func (h *Handler) listDispensers(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := h.service.ListDispensers(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"dispensers": items})
@@ -101,49 +148,78 @@ func (h *Handler) getDispenser(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := h.service.GetDispenser(r.Context(), r.PathValue("name"))
 	if err != nil {
-		if errors.Is(err, serialnumber.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "SERIALNUMBER_NOT_FOUND", "Dispenser not found.")
-			return
-		}
-		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
 }
 
+func (h *Handler) authorizeLayerMutation(w http.ResponseWriter, r *http.Request) (hostLayer bool, ok bool) {
+	hostLayer, valid := parseLayerParam(r.URL.Query().Get("layer"))
+	if !valid {
+		if !h.auth(w, r, serialnumber.PermissionManage) {
+			return false, false
+		}
+		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", "Invalid layer parameter.")
+		return false, false
+	}
+	perm := serialnumber.PermissionManage
+	if hostLayer {
+		perm = serialnumber.PermissionManageGlobal
+	}
+	if !h.auth(w, r, perm) {
+		return false, false
+	}
+	return hostLayer, true
+}
+
 func (h *Handler) putDispenser(w http.ResponseWriter, r *http.Request) {
-	if !h.auth(w, r, serialnumber.PermissionManage) {
+	hostLayer, ok := h.authorizeLayerMutation(w, r)
+	if !ok {
 		return
 	}
-	var def serialnumber.Definition
-	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	def, ok := decodeDefinitionBody(w, r)
+	if !ok {
 		return
 	}
 	def.Name = r.PathValue("name")
-	hostLayer := r.URL.Query().Get("layer") == "global"
 	view, err := h.service.SaveDispenser(r.Context(), def, hostLayer)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
 }
 
 func (h *Handler) deleteDispenser(w http.ResponseWriter, r *http.Request) {
-	if !h.auth(w, r, serialnumber.PermissionManage) {
+	hostLayer, ok := h.authorizeLayerMutation(w, r)
+	if !ok {
 		return
 	}
-	hostLayer := r.URL.Query().Get("layer") == "global"
 	if err := h.service.DeleteDispenser(r.Context(), r.PathValue("name"), hostLayer); err != nil {
-		if errors.Is(err, serialnumber.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "SERIALNUMBER_NOT_FOUND", "Dispenser not found.")
-			return
-		}
-		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeServiceErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, scope.ErrDenied):
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+	case errors.Is(err, serialnumber.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "SERIALNUMBER_NOT_FOUND", "Dispenser not found.")
+	case errors.Is(err, serialnumber.ErrOverflow):
+		writeErr(w, http.StatusConflict, "SERIALNUMBER_OVERFLOW", "Serial number capacity exhausted.")
+	case errors.Is(err, serialnumber.ErrUnknownSource):
+		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_UNKNOWN_SOURCE", "Unknown value source.")
+	case errors.Is(err, serialnumber.ErrInvalidValue):
+		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID_VALUE", "Invalid field value.")
+	case errors.Is(err, serialnumber.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_INVALID", "Invalid serial number request.")
+	default:
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Internal server error.")
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

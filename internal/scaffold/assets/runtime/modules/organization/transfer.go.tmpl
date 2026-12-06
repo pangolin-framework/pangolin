@@ -1,10 +1,13 @@
 package organization
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
@@ -30,19 +33,23 @@ func validateBundle(b Bundle, tenant string) error {
 		refs[c.Ref] = c
 	}
 	seen := map[scope.ScopeRef]bool{}
+	entSlugs := map[string]bool{}
 	for _, e := range b.Enterprises {
 		c, ok := refs[e.Ref]
-		if !ok || e.Ref.Kind != contracts.EnterpriseKind || !validSlug(e.Slug) || e.State != c.State || e.Version != c.Version || seen[e.Ref] {
+		if !ok || e.Ref.Kind != contracts.EnterpriseKind || !validSlug(e.Slug) || e.State != c.State || e.Version != c.Version || seen[e.Ref] || entSlugs[e.Slug] {
 			return scope.ErrInvalid
 		}
 		seen[e.Ref] = true
+		entSlugs[e.Slug] = true
 	}
+	orgSlugs := map[string]bool{}
 	for _, o := range b.Organizations {
 		c, ok := refs[o.Ref]
-		if !ok || o.Ref.Kind != contracts.OrganizationKind || !validSlug(o.Slug) || o.State != c.State || o.Version != c.Version || seen[o.Ref] {
+		if !ok || o.Ref.Kind != contracts.OrganizationKind || !validSlug(o.Slug) || o.State != c.State || o.Version != c.Version || seen[o.Ref] || orgSlugs[o.Slug] {
 			return scope.ErrInvalid
 		}
 		seen[o.Ref] = true
+		orgSlugs[o.Slug] = true
 		if o.EnterpriseID != nil {
 			if _, ok = refs[scope.ScopeRef{TenantID: tenant, Kind: contracts.EnterpriseKind, ID: *o.EnterpriseID}]; !ok {
 				return scope.ErrInvalid
@@ -52,42 +59,87 @@ func validateBundle(b Bundle, tenant string) error {
 	if len(seen) != len(refs) {
 		return scope.ErrInvalid
 	}
-	for _, m := range b.Memberships {
-		if _, ok := refs[scope.ScopeRef{TenantID: m.TenantID, Kind: contracts.OrganizationKind, ID: m.OrganizationID}]; !ok || !validPrincipal(m.Principal) || (m.Role != "owner" && m.Role != "member") || (m.State != "active" && m.State != "revoked") || m.Version < 1 {
-			return scope.ErrInvalid
-		}
-	}
-	for _, r := range b.Roles {
-		if _, ok := refs[r.Ref]; !ok || r.Ref.Kind != contracts.EnterpriseKind || !validPrincipal(r.Principal) || (r.Role != "owner" && r.Role != "manager") || (r.State != "active" && r.State != "revoked") || r.Version < 1 {
-			return scope.ErrInvalid
-		}
-	}
-	for _, g := range b.Grants {
-		if _, ok := refs[g.Ref]; !ok || g.Principal.Kind != "service" || !validPrincipal(g.Principal) || g.Role == "" || (g.State != "active" && g.State != "revoked") || g.Version < 1 {
-			return scope.ErrInvalid
-		}
-	}
-	type ownerKey struct {
+	type memberKey struct {
 		Ref       scope.ScopeRef
 		Principal scope.PrincipalRef
 	}
-	expectedOwners := map[ownerKey]bool{}
+	seenMemberships := map[memberKey]bool{}
+	for _, m := range b.Memberships {
+		orgRef := scope.ScopeRef{TenantID: m.TenantID, Kind: contracts.OrganizationKind, ID: m.OrganizationID}
+		if m.TenantID != tenant {
+			return scope.ErrInvalid
+		}
+		if _, ok := refs[orgRef]; !ok || !validUserPrincipal(m.Principal) || (m.Role != "owner" && m.Role != "member") || (m.State != "active" && m.State != "revoked") || m.Version < 1 {
+			return scope.ErrInvalid
+		}
+		mk := memberKey{Ref: orgRef, Principal: m.Principal}
+		if seenMemberships[mk] {
+			return scope.ErrInvalid
+		}
+		seenMemberships[mk] = true
+	}
+	seenRoles := map[memberKey]bool{}
+	for _, r := range b.Roles {
+		if r.Ref.TenantID != tenant {
+			return scope.ErrInvalid
+		}
+		if _, ok := refs[r.Ref]; !ok || r.Ref.Kind != contracts.EnterpriseKind || !validUserPrincipal(r.Principal) || (r.Role != "owner" && r.Role != "manager") || (r.State != "active" && r.State != "revoked") || r.Version < 1 {
+			return scope.ErrInvalid
+		}
+		rk := memberKey{Ref: r.Ref, Principal: r.Principal}
+		if seenRoles[rk] {
+			return scope.ErrInvalid
+		}
+		seenRoles[rk] = true
+	}
+	seenGrants := map[memberKey]bool{}
+	for _, g := range b.Grants {
+		if g.Ref.TenantID != tenant {
+			return scope.ErrInvalid
+		}
+		if _, ok := refs[g.Ref]; !ok || g.Principal.Kind != "service" || !validPrincipal(g.Principal) || strings.TrimSpace(g.Role) == "" || strings.TrimSpace(g.Role) != g.Role || (g.State != "active" && g.State != "revoked") || g.Version < 1 {
+			return scope.ErrInvalid
+		}
+		gk := memberKey{Ref: g.Ref, Principal: g.Principal}
+		if seenGrants[gk] {
+			return scope.ErrInvalid
+		}
+		seenGrants[gk] = true
+	}
+	expectedOwners := map[memberKey]bool{}
+	activeOwnerCount := map[scope.ScopeRef]int{}
 	for _, m := range b.Memberships {
 		if m.Role == "owner" && m.State == "active" {
-			expectedOwners[ownerKey{scope.ScopeRef{TenantID: m.TenantID, Kind: contracts.OrganizationKind, ID: m.OrganizationID}, m.Principal}] = true
+			ref := scope.ScopeRef{TenantID: m.TenantID, Kind: contracts.OrganizationKind, ID: m.OrganizationID}
+			expectedOwners[memberKey{ref, m.Principal}] = true
+			activeOwnerCount[ref]++
 		}
 	}
 	for _, r := range b.Roles {
 		if r.Role == "owner" && r.State == "active" {
-			expectedOwners[ownerKey{r.Ref, r.Principal}] = true
+			expectedOwners[memberKey{r.Ref, r.Principal}] = true
+			activeOwnerCount[r.Ref]++
 		}
 	}
-	for _, o := range b.Owners {
-		if _, ok := refs[o.Ref]; !ok || !validPrincipal(o.Principal) || (o.State != "active" && o.State != "revoked") {
+	for ref, c := range refs {
+		if c.State == "active" && activeOwnerCount[ref] == 0 {
 			return scope.ErrInvalid
 		}
+	}
+	seenOwners := map[memberKey]bool{}
+	for _, o := range b.Owners {
+		if o.Ref.TenantID != tenant {
+			return scope.ErrInvalid
+		}
+		if _, ok := refs[o.Ref]; !ok || !validUserPrincipal(o.Principal) || (o.State != "active" && o.State != "revoked") {
+			return scope.ErrInvalid
+		}
+		key := memberKey{o.Ref, o.Principal}
+		if seenOwners[key] {
+			return scope.ErrInvalid
+		}
+		seenOwners[key] = true
 		if o.State == "active" {
-			key := ownerKey{o.Ref, o.Principal}
 			if !expectedOwners[key] {
 				return scope.ErrInvalid
 			}
@@ -97,14 +149,24 @@ func validateBundle(b Bundle, tenant string) error {
 	if len(expectedOwners) != 0 {
 		return scope.ErrInvalid
 	}
+	type restKey struct {
+		Ref    scope.ScopeRef
+		Action string
+	}
+	seenRest := map[restKey]bool{}
 	for _, r := range b.Restrictions {
 		_, ok := refs[r.Ref]
 		if r.Ref == (scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant}) {
 			ok = true
 		}
-		if !ok || r.Action == "" {
+		if !ok || strings.TrimSpace(r.Action) == "" || strings.TrimSpace(r.Action) != r.Action {
 			return scope.ErrInvalid
 		}
+		rk := restKey{Ref: r.Ref, Action: r.Action}
+		if seenRest[rk] {
+			return scope.ErrInvalid
+		}
+		seenRest[rk] = true
 	}
 	return nil
 }
@@ -113,8 +175,16 @@ func validateBundle(b Bundle, tenant string) error {
 // authenticate and protect the file separately; it is never an authority token.
 func DecodeBundle(raw []byte) (Bundle, error) {
 	var b Bundle
-	if len(raw) > 16<<20 || json.Unmarshal(raw, &b) != nil || b.Version != 1 {
+	if len(raw) == 0 || len(raw) > 16<<20 {
 		return b, scope.ErrInvalid
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&b); err != nil || b.Version != 1 {
+		return Bundle{}, scope.ErrInvalid
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return Bundle{}, scope.ErrInvalid
 	}
 	return b, nil
 }
@@ -262,11 +332,16 @@ func (s *Store) Import(ctx context.Context, bundle Bundle) error {
 		d := oe.dialect
 		var n int
 		countQ := fmt.Sprintf(
-			"SELECT (SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)",
+			"SELECT (SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)+(SELECT COUNT(*) FROM %s WHERE tenant_id=%s)",
 			oe.tbl("pangolin_organization", "enterprises"), d.Placeholder(1),
 			oe.tbl("pangolin_organization", "organizations"), d.Placeholder(2),
+			oe.tbl("pangolin_organization", "organization_memberships"), d.Placeholder(3),
+			oe.tbl("pangolin_organization", "enterprise_roles"), d.Placeholder(4),
+			oe.tbl("pangolin_organization", "scope_grants"), d.Placeholder(5),
+			oe.tbl("pangolin_organization", "restrictions"), d.Placeholder(6),
+			oe.tbl("pangolin_organization", "owners"), d.Placeholder(7),
 		)
-		if err = oe.ex.QueryRow(work, countQ, b.Ref.TenantID, b.Ref.TenantID).Scan(&n); err != nil {
+		if err = oe.ex.QueryRow(work, countQ, b.Ref.TenantID, b.Ref.TenantID, b.Ref.TenantID, b.Ref.TenantID, b.Ref.TenantID, b.Ref.TenantID, b.Ref.TenantID).Scan(&n); err != nil {
 			return err
 		}
 		if n != 0 {
@@ -287,6 +362,17 @@ func (s *Store) Import(ctx context.Context, bundle Bundle) error {
 			if state != c.State || version != c.Version {
 				return ErrConflict
 			}
+		}
+		var catalogCount int
+		catCountQ := fmt.Sprintf(
+			"SELECT COUNT(*) FROM %s WHERE tenant_id=%s AND scope_kind IN('org.enterprise','org.organization')",
+			scopesTbl, d.Placeholder(1),
+		)
+		if err = oe.ex.QueryRow(work, catCountQ, b.Ref.TenantID).Scan(&catalogCount); err != nil {
+			return err
+		}
+		if catalogCount != len(bundle.Catalog) {
+			return ErrConflict
 		}
 		for _, e := range bundle.Enterprises {
 			q := fmt.Sprintf("INSERT INTO %s(tenant_id,id,slug,state,version) VALUES(%s)", oe.tbl("pangolin_organization", "enterprises"), d.Placeholders(1, 5))

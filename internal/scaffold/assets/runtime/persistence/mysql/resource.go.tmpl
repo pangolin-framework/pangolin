@@ -8,10 +8,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
-	"github.com/go-sql-driver/mysql"
 )
 
 // Capabilities is the truthful MySQL contract: no engine row-level security,
@@ -44,25 +45,38 @@ type Resource struct {
 	resource *database.SQLResource
 }
 
+func normalizeDSNConfig(c Config) (*mysql.Config, error) {
+	var cfg *mysql.Config
+	if c.DSNConfig != nil {
+		copied := *c.DSNConfig
+		cfg = &copied
+	} else {
+		parsed, err := mysql.ParseDSN(c.DSN)
+		if err != nil {
+			return nil, err
+		}
+		cfg = parsed
+	}
+	cfg.ClientFoundRows = true
+	cfg.ParseTime = true
+	cfg.Loc = time.UTC
+	return cfg, nil
+}
+
 // Open validates the configuration and opens the real pool.
 func Open(c Config) (*Resource, error) {
 	if c.DSN == "" && c.DSNConfig == nil {
 		return nil, uow.ErrOptionsInvalid
 	}
-	var opened *sql.DB
-	var err error
-	if c.DSNConfig != nil {
-		connector, cerr := mysql.NewConnector(c.DSNConfig)
-		if cerr != nil {
-			return nil, cerr
-		}
-		opened = sql.OpenDB(connector)
-	} else {
-		opened, err = sql.Open("mysql", c.DSN)
-		if err != nil {
-			return nil, err
-		}
+	cfg, err := normalizeDSNConfig(c)
+	if err != nil {
+		return nil, err
 	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	opened := sql.OpenDB(connector)
 	if c.MaxOpen > 0 {
 		opened.SetMaxOpenConns(c.MaxOpen)
 	}

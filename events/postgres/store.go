@@ -11,15 +11,15 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/observability"
 	persistence "github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 //go:embed migrations/*.sql
@@ -90,8 +90,9 @@ func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*out
 	var raw []byte
 	var attempt int
 	err = tx.QueryRow(ctx, `UPDATE pangolin_events.outbox SET state='processing',lease_token=$1,locked_by=$2,locked_until=now()+$3*interval '1 microsecond',attempts=attempts+1
- WHERE event_id=(SELECT event_id FROM pangolin_events.outbox WHERE (state='pending' AND next_attempt_at<=now()) OR (state='processing' AND locked_until<=now()) ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1)
- RETURNING envelope,attempts`, token, worker, p.Lease.Microseconds()).Scan(&raw, &attempt)
+ WHERE event_id=(SELECT event_id FROM pangolin_events.outbox WHERE attempts < $4 AND ((state='pending' AND next_attempt_at<=now()) OR (state='processing' AND locked_until<=now())) ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1)
+ AND attempts < $4
+ RETURNING envelope,attempts`, token, worker, p.Lease.Microseconds(), p.MaxAttempts).Scan(&raw, &attempt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, tx.Commit(ctx)
 	}
@@ -159,17 +160,39 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 	return tx.Commit(ctx)
 }
 func (s *Store) Candidate(ctx context.Context, group string) (*inbox.Candidate, error) {
-	c := &inbox.Candidate{Group: group}
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `SELECT event_id,envelope,verified_producer,version,fingerprint FROM pangolin_events.inbox WHERE consumer_group=$1 AND state='pending' AND next_attempt_at<=now() ORDER BY created_at,event_id LIMIT 1`, group).Scan(&c.ID, &raw, &c.Producer, &c.Version, &c.Fingerprint)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+	list, err := s.Candidates(ctx, group, 1)
+	if err != nil || len(list) == 0 {
+		return nil, err
 	}
+	c := list[0]
+	return &c, nil
+}
+func (s *Store) Candidates(ctx context.Context, group string, limit int) ([]inbox.Candidate, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	rows, err := s.pool.Query(ctx, `SELECT event_id,envelope,verified_producer,version,fingerprint FROM pangolin_events.inbox WHERE consumer_group=$1 AND state='pending' AND next_attempt_at<=now() ORDER BY created_at,event_id LIMIT $2`, group, limit)
 	if err != nil {
 		return nil, err
 	}
-	c.Envelope, err = distributed.Decode(raw)
-	return c, err
+	defer rows.Close()
+	var out []inbox.Candidate
+	for rows.Next() {
+		c := inbox.Candidate{Group: group}
+		var raw []byte
+		if err := rows.Scan(&c.ID, &raw, &c.Producer, &c.Version, &c.Fingerprint); err != nil {
+			return nil, err
+		}
+		c.Envelope, err = distributed.Decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) Lock(ctx context.Context, c inbox.Candidate) (bool, error) {
 	ex, err := persistence.Current(ctx, true)

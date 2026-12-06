@@ -6,12 +6,14 @@
 package definitions
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -161,8 +163,8 @@ func (p *Publisher) PublishNamespace(ctx context.Context, serviceNamespace strin
 
 	add := func(kind Kind, name string, payload any) error {
 		name = strings.TrimSpace(name)
-		if name == "" {
-			return fmt.Errorf("%w: empty %s definition name", ErrInvalid, kind)
+		if name == "" || len(name) > 191 || strings.ContainsAny(name, "\x00\n\r") {
+			return fmt.Errorf("%w: invalid %s definition name %q", ErrInvalid, kind, name)
 		}
 		k := EntryKey{Kind: kind, Name: name}
 		if seen[k] {
@@ -186,21 +188,40 @@ func (p *Publisher) PublishNamespace(ctx context.Context, serviceNamespace strin
 	}
 
 	for _, perm := range bundle.Permissions {
+		perm.Code = strings.TrimSpace(perm.Code)
+		if len(perm.AllowedScopeKinds) > 0 {
+			kinds := make([]string, len(perm.AllowedScopeKinds))
+			copy(kinds, perm.AllowedScopeKinds)
+			sort.Strings(kinds)
+			perm.AllowedScopeKinds = kinds
+		}
 		if err := add(KindPermission, perm.Code, perm); err != nil {
 			return PublishResult{}, err
 		}
 	}
 	for _, st := range bundle.Settings {
+		st.Key = strings.TrimSpace(st.Key)
+		if len(bytes.TrimSpace(st.Default)) > 0 {
+			canon, err := canonicalizeJSON(st.Default)
+			if err != nil {
+				return PublishResult{}, fmt.Errorf("%w: invalid setting %q default JSON: %v", ErrInvalid, st.Key, err)
+			}
+			st.Default = canon
+		} else {
+			st.Default = nil
+		}
 		if err := add(KindSetting, st.Key, st); err != nil {
 			return PublishResult{}, err
 		}
 	}
 	for _, ft := range bundle.Features {
+		ft.Name = strings.TrimSpace(ft.Name)
 		if err := add(KindFeature, ft.Name, ft); err != nil {
 			return PublishResult{}, err
 		}
 	}
 	for _, res := range bundle.I18n {
+		res.Name = strings.TrimSpace(res.Name)
 		if err := add(KindI18n, res.Name, res); err != nil {
 			return PublishResult{}, err
 		}
@@ -277,6 +298,100 @@ func NewCompositeReader(store Store) (*CompositeDefinitionReader, error) {
 	return &CompositeDefinitionReader{store: store}, nil
 }
 
+func canonicalizeJSON(raw json.RawMessage) (json.RawMessage, error) {
+	var decoded any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("trailing JSON data")
+	}
+	canon, err := json.Marshal(decoded)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(canon), nil
+}
+
+func entriesFingerprint(entries []Entry) string {
+	sorted := make([]Entry, len(entries))
+	copy(sorted, entries)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].ServiceNamespace != sorted[j].ServiceNamespace {
+			return sorted[i].ServiceNamespace < sorted[j].ServiceNamespace
+		}
+		if sorted[i].Kind != sorted[j].Kind {
+			return sorted[i].Kind < sorted[j].Kind
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+	h := sha256.New()
+	for _, e := range sorted {
+		h.Write([]byte(e.ServiceNamespace + "\x00" + string(e.Kind) + "\x00" + e.Name + "\x00" + e.ContentHash + "\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func cloneStrings(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	cp := make([]string, len(src))
+	copy(cp, src)
+	return cp
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneCatalog(c CompositeCatalog) CompositeCatalog {
+	out := CompositeCatalog{
+		Fingerprint: c.Fingerprint,
+		Namespaces:  cloneStrings(c.Namespaces),
+	}
+	if c.Permissions != nil {
+		out.Permissions = make([]policy.PermissionDefinition, len(c.Permissions))
+		for i, p := range c.Permissions {
+			p.AllowedScopeKinds = cloneStrings(p.AllowedScopeKinds)
+			out.Permissions[i] = p
+		}
+	}
+	if c.Settings != nil {
+		out.Settings = make([]SettingMetadata, len(c.Settings))
+		for i, s := range c.Settings {
+			if s.Default != nil {
+				s.Default = append(json.RawMessage(nil), s.Default...)
+			}
+			out.Settings[i] = s
+		}
+	}
+	if c.Features != nil {
+		out.Features = make([]features.FeatureDefinition, len(c.Features))
+		for i, f := range c.Features {
+			f.Min = cloneInt64Ptr(f.Min)
+			f.Max = cloneInt64Ptr(f.Max)
+			f.Options = cloneStrings(f.Options)
+			out.Features[i] = f
+		}
+	}
+	if c.I18n != nil {
+		out.I18n = make([]i18n.Resource, len(c.I18n))
+		for i, r := range c.I18n {
+			r.BaseResources = cloneStrings(r.BaseResources)
+			out.I18n[i] = r
+		}
+	}
+	return out
+}
+
 // Read returns the merged CompositeCatalog across all service namespaces,
 // automatically refreshing when the underlying store fingerprint changes.
 func (r *CompositeDefinitionReader) Read(ctx context.Context) (CompositeCatalog, error) {
@@ -289,7 +404,7 @@ func (r *CompositeDefinitionReader) Read(ctx context.Context) (CompositeCatalog,
 	}
 	r.mu.RLock()
 	if r.cached != nil && r.fingerprint == fp {
-		out := *r.cached
+		out := cloneCatalog(*r.cached)
 		r.mu.RUnlock()
 		return out, nil
 	}
@@ -299,9 +414,22 @@ func (r *CompositeDefinitionReader) Read(ctx context.Context) (CompositeCatalog,
 	if err != nil {
 		return CompositeCatalog{}, err
 	}
+	actualFP := entriesFingerprint(entries)
+	ordered := make([]Entry, len(entries))
+	copy(ordered, entries)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Kind != ordered[j].Kind {
+			return ordered[i].Kind < ordered[j].Kind
+		}
+		if ordered[i].Name != ordered[j].Name {
+			return ordered[i].Name < ordered[j].Name
+		}
+		return ordered[i].ServiceNamespace < ordered[j].ServiceNamespace
+	})
+
 	nsSet := map[string]struct{}{}
-	cat := CompositeCatalog{Fingerprint: fp}
-	for _, e := range entries {
+	cat := CompositeCatalog{Fingerprint: actualFP}
+	for _, e := range ordered {
 		nsSet[e.ServiceNamespace] = struct{}{}
 		switch e.Kind {
 		case KindPermission:
@@ -334,14 +462,14 @@ func (r *CompositeDefinitionReader) Read(ctx context.Context) (CompositeCatalog,
 		cat.Namespaces = append(cat.Namespaces, ns)
 	}
 	sort.Strings(cat.Namespaces)
-	sort.Slice(cat.Permissions, func(i, j int) bool { return cat.Permissions[i].Code < cat.Permissions[j].Code })
-	sort.Slice(cat.Settings, func(i, j int) bool { return cat.Settings[i].Key < cat.Settings[j].Key })
-	sort.Slice(cat.Features, func(i, j int) bool { return cat.Features[i].Name < cat.Features[j].Name })
-	sort.Slice(cat.I18n, func(i, j int) bool { return cat.I18n[i].Name < cat.I18n[j].Name })
+	sort.SliceStable(cat.Permissions, func(i, j int) bool { return cat.Permissions[i].Code < cat.Permissions[j].Code })
+	sort.SliceStable(cat.Settings, func(i, j int) bool { return cat.Settings[i].Key < cat.Settings[j].Key })
+	sort.SliceStable(cat.Features, func(i, j int) bool { return cat.Features[i].Name < cat.Features[j].Name })
+	sort.SliceStable(cat.I18n, func(i, j int) bool { return cat.I18n[i].Name < cat.I18n[j].Name })
 
 	r.mu.Lock()
-	r.fingerprint = fp
-	cp := cat
+	r.fingerprint = actualFP
+	cp := cloneCatalog(cat)
 	r.cached = &cp
 	r.mu.Unlock()
 	return cat, nil

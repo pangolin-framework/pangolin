@@ -71,7 +71,7 @@ func (c SecurityHeadersConfig) normalized() SecurityHeadersConfig {
 func SecurityHeaders(cfg SecurityHeadersConfig) func(http.Handler) http.Handler {
 	eff := cfg.normalized()
 	return func(next http.Handler) http.Handler {
-		if next == nil {
+		if isNilInterface(next) {
 			return http.NotFoundHandler()
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +102,7 @@ func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if info, ok := ClientFromContext(r.Context()); ok && info.Scheme == "https" {
+	if info, ok := ClientFromContext(r.Context()); ok && info.Trusted && info.Scheme == "https" {
 		return true
 	}
 	return false

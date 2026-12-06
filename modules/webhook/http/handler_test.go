@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/modules/webhook"
@@ -30,7 +31,7 @@ func (a authStub) Authorize(context.Context, string) error {
 
 type scopeStub struct{}
 
-func (scopeStub) Kinds() []string { return []string{"tenant"} }
+func (scopeStub) Kinds() []string { return []string{"tenant", "org.organization"} }
 func (scopeStub) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
 	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
 }
@@ -80,7 +81,13 @@ func TestWebhookHTTPHandlerCoverage(t *testing.T) {
 		{h, http.MethodGet, "/webhooks/subscriptions/" + created.Subscription.ID + "/deliveries", "", http.StatusOK},
 		{h, http.MethodDelete, "/webhooks/subscriptions/" + created.Subscription.ID, "", http.StatusNoContent},
 		{h, http.MethodPost, "/webhooks/subscriptions", `{bad`, http.StatusBadRequest},
+		{h, http.MethodPost, "/webhooks/subscriptions", `{"target_url":"https://hooks.example.com/a","events":["ev.1"]}{"extra":1}`, http.StatusBadRequest},
 		{h, http.MethodPost, "/webhooks/subscriptions", `{"target_url":"http://127.0.0.1/x","events":["ev.1"]}`, http.StatusBadRequest},
+		{h, http.MethodPost, "/webhooks/subscriptions", `{"target_url":"https://hooks.example.com/a","events":[]}`, http.StatusBadRequest},
+		{h, http.MethodPost, "/webhooks/subscriptions/x/rotate", `{"grace_seconds":9223372036854775807}`, http.StatusBadRequest},
+		{h, http.MethodPost, "/webhooks/subscriptions/x/rotate", `{"grace_seconds":-1}`, http.StatusBadRequest},
+		{h, http.MethodPost, "/webhooks/subscriptions/missing/rotate", ``, http.StatusNotFound},
+		{h, http.MethodPost, "/webhooks/subscriptions", `{"target_url":"https://hooks.example.com/` + strings.Repeat("a", 70*1024) + `","events":["ev.1"]}`, http.StatusRequestEntityTooLarge},
 		{deniedH, http.MethodGet, "/webhooks/events", "", http.StatusForbidden},
 		{deniedH, http.MethodPost, "/webhooks/subscriptions", `{}`, http.StatusForbidden},
 		{deniedH, http.MethodGet, "/webhooks/subscriptions", "", http.StatusForbidden},
@@ -91,20 +98,51 @@ func TestWebhookHTTPHandlerCoverage(t *testing.T) {
 		rec := httptest.NewRecorder()
 		tc.handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)).WithContext(ctx))
 		if rec.Code != tc.want {
-			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, rec.Code, tc.want)
+			t.Fatalf("%s %s: got %d want %d body=%s", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+			t.Fatalf("missing admin security header Cache-Control no-store, got %q", got)
 		}
 	}
-	// Closed DB triggers 500 error branches.
+	// Cross-scope isolation in HTTP handler (org-a vs org-b inside same tenant t1).
+	orgACtx, _ := sr.Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: "org.organization", ID: "org-a"})
+	orgBCtx, _ := sr.Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: "org.organization", ID: "org-b"})
+	recA := httptest.NewRecorder()
+	h.ServeHTTP(recA, httptest.NewRequest(http.MethodPost, "/webhooks/subscriptions", bytes.NewBufferString(`{"target_url":"https://hooks.example.com/orga","events":["ev.1"]}`)).WithContext(orgACtx))
+	if recA.Code != http.StatusCreated {
+		t.Fatalf("create org-a: %d", recA.Code)
+	}
+	var createdA struct {
+		Subscription webhook.Subscription `json:"subscription"`
+	}
+	_ = json.Unmarshal(recA.Body.Bytes(), &createdA)
+	recBList := httptest.NewRecorder()
+	h.ServeHTTP(recBList, httptest.NewRequest(http.MethodGet, "/webhooks/subscriptions", nil).WithContext(orgBCtx))
+	if recBList.Code != http.StatusOK || strings.Contains(recBList.Body.String(), createdA.Subscription.ID) {
+		t.Fatalf("cross-scope list leaked org-a subscription to org-b: %s", recBList.Body.String())
+	}
+	recBRot := httptest.NewRecorder()
+	h.ServeHTTP(recBRot, httptest.NewRequest(http.MethodPost, "/webhooks/subscriptions/"+createdA.Subscription.ID+"/rotate", bytes.NewBufferString(`{}`)).WithContext(orgBCtx))
+	if recBRot.Code != http.StatusNotFound {
+		t.Fatalf("cross-scope rotate expected 404, got %d", recBRot.Code)
+	}
+
+	// Closed DB triggers sanitized 500 error branches (never leaking sql: database is closed!).
 	_ = res.Pool().Close()
-	for _, tc := range []struct{ method, path string }{
-		{http.MethodGet, "/webhooks/subscriptions"},
-		{http.MethodDelete, "/webhooks/subscriptions/x"},
-		{http.MethodGet, "/webhooks/subscriptions/x/deliveries"},
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/webhooks/subscriptions", ""},
+		{http.MethodPost, "/webhooks/subscriptions", `{"target_url":"https://hooks.example.com/x","events":["ev.1"]}`},
+		{http.MethodPost, "/webhooks/subscriptions/x/rotate", `{}`},
+		{http.MethodDelete, "/webhooks/subscriptions/x", ""},
+		{http.MethodGet, "/webhooks/subscriptions/x/deliveries", ""},
 	} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil).WithContext(ctx))
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)).WithContext(ctx))
 		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("%s %s on closed DB: got %d want 500", tc.method, tc.path, rec.Code)
+			t.Fatalf("%s %s on closed DB: got %d want 500 body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "database is closed") {
+			t.Fatalf("%s %s leaked raw DB error: %s", tc.method, tc.path, rec.Body.String())
 		}
 	}
 }

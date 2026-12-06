@@ -89,37 +89,64 @@ func NewWorker(store Store, manager uow.UnitOfWorkManager, group string, bind fu
 	}
 	return &Worker{store, manager, group, bind, handler, maxAttempts, retry}, nil
 }
+
+const defaultCandidateBatch = 8
+
+type candidateBatchStore interface {
+	Candidates(context.Context, string, int) ([]Candidate, error)
+}
+
 func (w *Worker) Process(ctx context.Context) (processed bool, err error) {
 	if ctx == nil {
 		return false, ErrUnavailable
 	}
-	candidate, err := w.store.Candidate(ctx, w.group)
-	if err != nil || candidate == nil {
-		return false, err
+	var candidates []Candidate
+	if batchStore, ok := w.store.(candidateBatchStore); ok {
+		candidates, err = batchStore.Candidates(ctx, w.group, defaultCandidateBatch)
+		if err != nil || len(candidates) == 0 {
+			return false, err
+		}
+	} else {
+		candidate, err := w.store.Candidate(ctx, w.group)
+		if err != nil || candidate == nil {
+			return false, err
+		}
+		candidates = []Candidate{*candidate}
 	}
+	for _, candidate := range candidates {
+		done, handled, cerr := w.processCandidate(ctx, candidate)
+		if handled || cerr != nil {
+			return done, cerr
+		}
+	}
+	return false, nil
+}
+
+func (w *Worker) processCandidate(ctx context.Context, candidate Candidate) (processed bool, handled bool, err error) {
 	ctx = observability.WithOperation(observability.Restore(ctx, candidate.Envelope.TraceParent), candidate.Envelope.CorrelationID)
 	ctx = observability.WithMessage(ctx, "event", candidate.Envelope.ID)
 	ctx, finish := observability.Start(ctx, "consumer")
 	defer func() { finish(err) }()
-	bound, err := w.bind(ctx, *candidate)
+	bound, err := w.bind(ctx, candidate)
 	if err != nil {
 		slog.ErrorContext(ctx, "inbox scope authorization rejected", "event_id", candidate.ID, "consumer_group", w.group)
-		return false, w.retryFailure(ctx, *candidate, err)
+		return false, true, w.retryFailure(ctx, candidate, err)
 	}
 	b, ok := scope.Current(bound)
 	if !ok || b.Principal.Kind != "service" || b.Ref != (scope.ScopeRef{TenantID: candidate.Envelope.TenantID, Kind: candidate.Envelope.ScopeKind, ID: candidate.Envelope.ScopeID}) {
 		slog.ErrorContext(ctx, "inbox scope binding mismatch", "event_id", candidate.ID, "consumer_group", w.group)
-		return false, w.retryFailure(ctx, *candidate, scope.ErrDenied)
+		return false, true, w.retryFailure(ctx, candidate, scope.ErrDenied)
 	}
 	err = w.manager.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
-		locked, err := w.store.Lock(work, *candidate)
+		locked, err := w.store.Lock(work, candidate)
 		if err != nil || !locked {
 			return err
 		}
+		handled = true
 		if err = w.handler(work, candidate.Envelope); err != nil {
 			return err
 		}
-		if err = w.store.Processed(work, *candidate); err != nil {
+		if err = w.store.Processed(work, candidate); err != nil {
 			return err
 		}
 		processed = true
@@ -127,12 +154,13 @@ func (w *Worker) Process(ctx context.Context) (processed bool, err error) {
 	})
 	if err != nil {
 		processed = false
+		handled = true
 		var failure uow.Error
 		if errors.As(err, &failure) && (failure.Outcome() == uow.RolledBack || failure.Outcome() == uow.NotStarted) {
-			err = w.retryFailure(ctx, *candidate, err)
+			err = w.retryFailure(ctx, candidate, err)
 		}
 	}
-	return processed, err
+	return processed, handled, err
 }
 func (w *Worker) retryFailure(ctx context.Context, candidate Candidate, cause error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)

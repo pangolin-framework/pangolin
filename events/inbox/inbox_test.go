@@ -182,3 +182,75 @@ func TestExternalIdentity(t *testing.T) {
 		}
 	}
 }
+
+type batchStore struct {
+	store
+	candidates []Candidate
+	batchErr   error
+	lockByID   map[string]bool
+	processed  []string
+}
+
+func (b *batchStore) Candidates(context.Context, string, int) ([]Candidate, error) {
+	return b.candidates, b.batchErr
+}
+func (b *batchStore) Lock(_ context.Context, c Candidate) (bool, error) {
+	if b.lockErr != nil {
+		return false, b.lockErr
+	}
+	return b.lockByID[c.ID], nil
+}
+func (b *batchStore) Processed(_ context.Context, c Candidate) error {
+	b.processed = append(b.processed, c.ID)
+	return b.processedErr
+}
+
+func TestWorkerSkipsLockedHeadOfLineCandidate(t *testing.T) {
+	ev1 := fact()
+	ev1.ID = "ev-locked"
+	ev2 := fact()
+	ev2.ID = "ev-ready"
+
+	bs := &batchStore{
+		candidates: []Candidate{
+			{Group: "g", ID: ev1.ID, Envelope: ev1, Version: 1},
+			{Group: "g", ID: ev2.ID, Envelope: ev2, Version: 1},
+		},
+		lockByID: map[string]bool{
+			ev1.ID: false, // Locked by another concurrent worker.
+			ev2.ID: true,  // Free for this worker!
+		},
+	}
+	var handled []string
+	w, err := NewWorker(bs, manager(t), "g",
+		func(context.Context, Candidate) (context.Context, error) { return bound(t, "service", "t"), nil },
+		func(_ context.Context, e distributed.Envelope) error {
+			handled = append(handled, e.ID)
+			return nil
+		}, 3, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// M2: Worker skips locked ev-locked and processes ev-ready without head-of-line blocking!
+	ok, err := w.Process(context.Background())
+	if err != nil || !ok || len(handled) != 1 || handled[0] != ev2.ID || len(bs.processed) != 1 || bs.processed[0] != ev2.ID {
+		t.Fatalf("expected ev-ready processed past locked head: ok=%v err=%v handled=%v processed=%v", ok, err, handled, bs.processed)
+	}
+
+	// All candidates locked -> returns (false, nil).
+	bs.lockByID[ev2.ID] = false
+	if ok, err := w.Process(context.Background()); err != nil || ok {
+		t.Fatalf("expected (false, nil) when all candidates locked, got (%v, %v)", ok, err)
+	}
+
+	// Nil context and Candidates error propagation.
+	if _, err := w.Process(nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("nil ctx expected ErrUnavailable, got %v", err)
+	}
+	boom := errors.New("candidates boom")
+	bs.batchErr = boom
+	if _, err := w.Process(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("expected batchErr propagation, got %v", err)
+	}
+}

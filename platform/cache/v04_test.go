@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -318,6 +319,33 @@ func TestMemoryEphemeralContract(t *testing.T) {
 	}
 	if ok, err := store.CompareAndSwap(ctx, "evict:e", []byte("v"), []byte("v2"), time.Second); err != nil || ok {
 		t.Fatalf("expected expired CAS false, got ok=%v err=%v", ok, err)
+	}
+
+	// GetAndDelete on a live integer counter MUST NOT delete it!
+	if c, err := store.IncrementWindow(ctx, "int-keep", 5, time.Minute); err != nil || c.Count != 5 {
+		t.Fatalf("IncrementWindow int-keep: %+v %v", c, err)
+	}
+	if v, ok, err := store.GetAndDelete(ctx, "int-keep"); err != nil || ok || v != nil {
+		t.Fatalf("GetAndDelete on int counter should miss without error: %q %v %v", v, ok, err)
+	}
+	if c, err := store.IncrementWindow(ctx, "int-keep", 2, time.Minute); err != nil || c.Count != 7 {
+		t.Fatalf("int-keep was deleted by GetAndDelete! got %+v err=%v", c, err)
+	}
+	// Expired GetAndDelete still cleans up cleanly.
+	now = now.Add(2 * time.Minute)
+	if _, ok, err := store.GetAndDelete(ctx, "int-keep"); err != nil || ok {
+		t.Fatalf("expected expired GetAndDelete miss, got ok=%v err=%v", ok, err)
+	}
+
+	// IncrementWindow guards against int64 overflow.
+	if c, err := store.IncrementWindow(ctx, "int-ov", math.MaxInt64-1, time.Minute); err != nil || c.Count != math.MaxInt64-1 {
+		t.Fatalf("IncrementWindow near max: %+v %v", c, err)
+	}
+	if _, err := store.IncrementWindow(ctx, "int-ov", 2, time.Minute); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on int64 overflow, got %v", err)
+	}
+	if c, err := store.IncrementWindow(ctx, "int-ov", 1, time.Minute); err != nil || c.Count != math.MaxInt64 {
+		t.Fatalf("exact MaxInt64 increment failed: %+v %v", c, err)
 	}
 }
 

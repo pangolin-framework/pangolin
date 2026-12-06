@@ -3,6 +3,8 @@ package bob
 import (
 	"context"
 	"fmt"
+	"io"
+	"reflect"
 
 	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -12,6 +14,77 @@ import (
 	"github.com/stephenafamo/bob/clause"
 	"github.com/stephenafamo/bob/expr"
 )
+
+// groupedConditions renders one or more WHERE expressions joined by AND inside
+// explicit parentheses so caller OR predicates can never weaken tenant, scope,
+// soft-delete, or business-filter isolation through SQL operator precedence.
+type groupedConditions []any
+
+func (g groupedConditions) WriteSQL(ctx context.Context, w io.StringWriter, d bob.Dialect, start int) ([]any, error) {
+	return bob.ExpressSlice(ctx, w, d, start, g, "(", " AND ", ")")
+}
+
+var clauseWhereType = reflect.TypeFor[clause.Where]()
+
+func extractWhere(q any) (*clause.Where, bool) {
+	if q == nil {
+		return nil, false
+	}
+	if w, ok := q.(*clause.Where); ok {
+		return w, w != nil
+	}
+	rv := reflect.ValueOf(q)
+	if rv.Kind() != reflect.Ptr || rv.IsNil() {
+		return nil, false
+	}
+	return findWhereInStruct(rv.Elem())
+}
+
+func findWhereInStruct(rv reflect.Value) (*clause.Where, bool) {
+	if rv.Kind() != reflect.Struct {
+		return nil, false
+	}
+	rt := rv.Type()
+	for i := 0; i < rv.NumField(); i++ {
+		f := rv.Field(i)
+		sf := rt.Field(i)
+		if sf.Type == clauseWhereType && f.CanAddr() && f.Addr().CanInterface() {
+			return f.Addr().Interface().(*clause.Where), true
+		}
+		if sf.Anonymous {
+			ft := sf.Type
+			if ft.Kind() == reflect.Ptr && !f.IsNil() {
+				if f.CanInterface() {
+					if w, ok := f.Interface().(*clause.Where); ok {
+						return w, true
+					}
+				}
+				if w, ok := findWhereInStruct(f.Elem()); ok {
+					return w, true
+				}
+			} else if ft.Kind() == reflect.Struct {
+				if w, ok := findWhereInStruct(f); ok {
+					return w, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func appendIsolatedWhere(q Whereable, preds ...any) {
+	if len(preds) == 0 {
+		return
+	}
+	if w, ok := extractWhere(q); ok && len(w.Conditions) > 0 {
+		for i, cond := range w.Conditions {
+			if _, alreadyGrouped := cond.(groupedConditions); !alreadyGrouped {
+				w.Conditions[i] = groupedConditions{cond}
+			}
+		}
+	}
+	q.AppendWhere(groupedConditions(preds))
+}
 
 // Whereable is any bob query type that accepts WHERE clauses (SELECT, UPDATE,
 // DELETE across psql/mysql/sqlite dialects).
@@ -47,13 +120,13 @@ func ContextualOwnerMod[Q Whereable](alias string, mode database.OwnerMode) bob.
 		}
 		switch mode {
 		case database.OwnerModeScopeAware:
-			q.AppendWhere(
+			appendIsolatedWhere(q,
 				expr.OP("=", quote("tenant_id"), expr.Arg(owner.TenantID)),
 				expr.OP("=", quote("scope_kind"), expr.Arg(owner.ScopeKind)),
 				expr.OP("=", quote("scope_id"), expr.Arg(owner.ScopeID)),
 			)
 		case database.OwnerModeTenantOnly:
-			q.AppendWhere(expr.OP("=", quote("tenant_id"), expr.Arg(owner.TenantID)))
+			appendIsolatedWhere(q, expr.OP("=", quote("tenant_id"), expr.Arg(owner.TenantID)))
 		default:
 			return ctx, fmt.Errorf("%w: unknown OwnerMode %d", database.ErrInvalidQuerySpec, mode)
 		}
@@ -79,7 +152,7 @@ func ContextualSoftDeleteMod[Q Whereable](alias, deletedAtCol string) bob.Contex
 		} else {
 			col = expr.Quote(deletedAtCol)
 		}
-		q.AppendWhere(expr.Join{Exprs: []bob.Expression{col, expr.Raw("IS NULL")}, Sep: " "})
+		appendIsolatedWhere(q, expr.Join{Exprs: []bob.Expression{col, expr.Raw("IS NULL")}, Sep: " "})
 		return ctx, nil
 	}
 }
@@ -91,7 +164,11 @@ func ContextualFilterMod[F any, Q Whereable](predicate func() bob.Expression) bo
 		if !datafilter.IsEnabled[F](ctx) || predicate == nil {
 			return ctx, nil
 		}
-		q.AppendWhere(predicate())
+		pred := predicate()
+		if pred == nil {
+			return ctx, nil
+		}
+		appendIsolatedWhere(q, pred)
 		return ctx, nil
 	}
 }

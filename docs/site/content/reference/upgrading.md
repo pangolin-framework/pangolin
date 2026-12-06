@@ -8,7 +8,32 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.5.0** 正式版（前版 `v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.5.1** 正式版（前版 `v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.5.0` 升級至 `v0.5.1`：安全與正確性強化補丁與附加遷移
+
+:::tip[New in v0.5.1]
+`v0.5.1` 為全倉庫（涵蓋 `v0.5.0` 與 `v0.1.0`–`v0.4.0` 全部既有模組）安全、正確性與七維度測試驗收標準強化補丁版本。所有已發布之 `3000001`–`4800008` 遷移檔案均嚴格維持不可變，全部資料庫補強一律透過向後相容附加補丁遷移 **`4800009`–`4800035`** 套用，既有的 `v0.5.0` 資料庫可零重灌平滑升級。
+:::
+
+| 領域 | `v0.5.1` 強化重點 | 升級注意 |
+|---|---|---|
+| **發號機與三庫序列**（`modules/serialnumber`、`platform/sequence`） | 新增可變寬字盤靜態單射性證明（`AMBIGUOUS_DISK_SYMBOLS`）、DP `Start` 解析、長度前綴 `CounterKey`、96-bit `StructureHash`、三庫 `int64` 溢位保護、MySQL 無死鎖單語句 UPSERT、`PermissionManageGlobal` 與安全分頁上限 | 套用 **`4800009_sequence_v051.sql`**（PG Host RLS + MySQL `utf8mb4_bin`）；既有非單射自訂字盤將於編譯期被拒絕 |
+| **物件版本、標籤、Blob 與狀態機**（`modules/objectversioning`、`modules/objecttags`、`platform/blob`、`platform/statemachine`） | 版本管理三表補齊完整 `(tenant_id, scope_kind, scope_id)` 擁有者隔離與原生原子 `UpsertLabel`；`objecttags` 讀寫統一執行 `CheckVisible`；`blob` 封鎖路徑穿越並僅於交易提交後觸發刪除；狀態機補齊 `CanFire`/`PermittedTriggers` 租戶檢查與失敗 fail-closed | 套用 **`4800010_objectversioning_v051.sql`** 與 **`4800033_blob_v051.sql`** |
+| **工作流與 Saga**（`modules/workflow`、`modules/processmanager`） | 修復 `Suspend`/`Resume` 閘門、交易回滾狀態污染、跨事件配送競態與補償錯誤遺失；`processmanager` 補齊 `ScheduleTimeout` 真實 `jobs/database.Store` 寫入、提交後卸載取消與完整 Scope 擁有者隔離 | 套用 **`4800011_workflow_v051.sql`** 與 **`4800012_processmanager_v051.sql`** |
+| **跨服務傳播、UOW 路由、定義庫、多庫與擴充屬性**（`transport/http/propagation`、`persistence/uow`、`persistence/tenantdb`、`platform/definitions`、`domain`） | `propagation.Middleware` 改為預設 fail-closed（缺標頭回 401，舊寬鬆行為需顯式設 `AllowMissingHeader: true`）；修正 `NewRoutingManager` 巢狀 `Required` 與 `leasedTx.Commit` 死鎖／鉤子轉發；`Impersonate` 自動清理殘留 UOW／Scope／Tenancy；`definitions` 改為原生原子 UPSERT；強化 `ExtraProperties` `int64`/`NaN`/`Inf` 邊界與 `archguard` 跨模組偵測 | 套用 **`4800013_definitions_v051.sql`** 與 **`4800014_tenantdb_v051.sql`**；公開路由若共用 `propagation.Middleware` 請確認設定 `AllowMissingHeader: true` |
+| **核心引擎、權限、組織治理與認證模組**（`persistence/*`、`security/*`、`tenancy`、`modules/{organization,identity,apikey,deviceauth}`） | 修補 `persistence/bob` SQL `OR` 優先級隔離、`mysql.Open` 強制 `ClientFoundRows`/`ParseTime`/`UTC`、`sqlite` 嚴格 `_foreign_keys=1`、`policy` Deny 優先級與 PG `FORCE RLS`、`organization` 三庫永久 `ownerless` 觸發器與 `Resume()` 擁有者驗證、`identity` 原子 TOTP 防重放與 Session 修訂號、`oidc` SSRF／`email_verified` 防護、`apikey` 旋轉權限上限＋CAS，以及 `deviceauth` `confirm_code_hash` 遮罩與防爆破 | 套用 **`4800015`–`4800018`**、**`4800024`–`4800025`**、**`4800027`–`4800030`**；開啟 `log_bin=ON` 之 MySQL 8.4 執行 `4800017` 建立觸發器需具備 `SUPER` 或於參數群組設定 `log_bin_trust_function_creators = 1` |
+| **事件、排程、稽核、SaaS 模組與 CLI**（`events/*`、`modules/realtime`、`platform/{audit,jobs,settings,i18n,features}`、`modules/{webhook,sharelink}`、`internal/scaffold`） | `audit` 升級 `pangolin-audit-v2` 長度前綴雜湊／PG `FORCE RLS`／防 MySQL 1213 死鎖與 CSV 注入中和；`jobs` Cron 先入列與鎖序 `Purge`；`events/inbox` 防隊頭阻塞；`webhook` 同租戶跨 Scope 隔離與 SSRF 防護；`sharelink` 納入 UOW；`i18n` 拒絕主機 `Local` 時區；`scaffold` 備份符號連結防護 | 套用 **`4800019`–`4800023`**、**`4800026`**、**`4800031`–`4800032`**、**`4800034`–`4800035`** |
+
+### `v0.5.1` 附加補丁遷移一覽（不改動既有 `3000001`–`4800008`）
+
+- **`v0.5.0` 模組補丁（`4800009`–`4800014`）**：`4800009_sequence_v051.sql`、`4800010_objectversioning_v051.sql`、`4800011_workflow_v051.sql`、`4800012_processmanager_v051.sql`、`4800013_definitions_v051.sql`、`4800014_tenantdb_v051.sql`
+- **核心租戶、Scope、組織與冪等（`4800015`–`4800018`）**：`4800015_tenancy_v051.sql`（MySQL）、`4800016_scope_catalog_v051.sql`（MySQL）、`4800017_organization_v051.sql`（MySQL／SQLite）、`4800018_idempotency_v051.sql`（MySQL）
+- **事件、排程與稽核雜湊鏈（`4800019`–`4800023`）**：`4800019_events_v051.sql`、`4800020_jobs_v051.sql`、`4800021_jobs_cron_v051.sql`、`4800022_audit_v051.sql`（MySQL）、`4800023_audit_chain_v051.sql`
+- **金鑰、權限、設定與認證（`4800024`–`4800030`）**：`4800024_keyring_v051.sql`、`4800025_permissions_v051.sql`、`4800026_settings_v051.sql`、`4800027_identity_v051.sql`、`4800028_identity_oidc_v051.sql`、`4800029_apikey_v051.sql`、`4800030_deviceauth_v051.sql`
+- **i18n、Editions、Blob、Webhook 與 ShareLink（`4800031`–`4800035`）**：`4800031_i18n_v051.sql`、`4800032_editions_v051.sql`、`4800033_blob_v051.sql`、`4800034_webhook_v051.sql`、`4800035_sharelink_v051.sql`
 
 ---
 
@@ -37,8 +62,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.5.0`（或目前穩定版 `@v0.2.0`）在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.5.1` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 
