@@ -2,6 +2,7 @@ package vfs_test
 
 import (
 	"errors"
+	"io/fs"
 	"testing"
 	"testing/fstest"
 
@@ -57,6 +58,50 @@ func TestUC_VFS_02_PathTraversalAndInvalidPrefixRejected(t *testing.T) {
 		b := vfs.NewBuilder()
 		if err := b.Mount("locales", nil); !errors.Is(err, vfs.ErrNilFS) {
 			t.Fatalf("Mount(nil) err = %v, want ErrNilFS", err)
+		}
+	})
+}
+
+func TestUC_VFS_01_LaterModuleOverridesSamePathEarlierInherited(t *testing.T) {
+	baseFS := fstest.MapFS{
+		"en.json":    {Data: []byte(`{"base":true}`)},
+		"shared.txt": {Data: []byte("from-base")},
+	}
+	overrideFS := fstest.MapFS{
+		"en.json":     {Data: []byte(`{"override":true}`)},
+		"feature.txt": {Data: []byte("from-override")},
+	}
+
+	b := vfs.NewBuilder()
+	_ = b.Mount("locales", baseFS)
+	_ = b.Mount("locales", overrideFS)
+	ov := b.Build()
+
+	t.Run("happy-later-mount-overrides-same-path-and-inherits-unoverridden", func(t *testing.T) {
+		enData, err := fs.ReadFile(ov, "locales/en.json")
+		if err != nil || string(enData) != `{"override":true}` {
+			t.Fatalf("en.json = (%q, %v), want override", string(enData), err)
+		}
+		sharedData, err := fs.ReadFile(ov, "locales/shared.txt")
+		if err != nil || string(sharedData) != "from-base" {
+			t.Fatalf("shared.txt = (%q, %v), want from-base", string(sharedData), err)
+		}
+		featData, err := fs.ReadFile(ov, "locales/feature.txt")
+		if err != nil || string(featData) != "from-override" {
+			t.Fatalf("feature.txt = (%q, %v), want from-override", string(featData), err)
+		}
+	})
+
+	t.Run("negative-missing-file-returns-ErrNotExist", func(t *testing.T) {
+		if _, err := fs.ReadFile(ov, "locales/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("missing file err = %v, want ErrNotExist", err)
+		}
+	})
+
+	t.Run("boundary-empty-overlay-has-no-files", func(t *testing.T) {
+		empty := vfs.NewBuilder().Build()
+		if _, err := fs.ReadFile(empty, "locales/en.json"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("empty overlay err = %v, want ErrNotExist", err)
 		}
 	})
 }

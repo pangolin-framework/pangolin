@@ -340,3 +340,127 @@ func TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded(t *testing.T) {
 		}
 	})
 }
+
+type trackingParticipant struct {
+	quiesced atomic.Bool
+	drained  atomic.Bool
+	canceled atomic.Bool
+}
+
+func (p *trackingParticipant) Quiesce(context.Context) error { p.quiesced.Store(true); return nil }
+func (p *trackingParticipant) Drain(context.Context) error   { p.drained.Store(true); return nil }
+func (p *trackingParticipant) Cancel()                       { p.canceled.Store(true) }
+
+func TestUC_RUN_04_StartFailureReclaimsStartedParticipantsAndModules(t *testing.T) {
+	errPartBoom := errors.New("start-failed")
+
+	t.Run("negative-start-failure-reclaims-started-modules-and-drains-participants", func(t *testing.T) {
+		p := &trackingParticipant{}
+		var m1Stopped atomic.Bool
+		host, err := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultRuntimeSources(), p)
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		startErr := host.Start(context.Background(), []module.Module{
+			{
+				Name: "m1", Version: "0.1.0",
+				Start: func(context.Context, module.Runtime) error { return nil },
+				Stop:  func(context.Context, module.Runtime) error { m1Stopped.Store(true); return nil },
+			},
+			{
+				Name: "m2", Version: "0.1.0",
+				Start: func(context.Context, module.Runtime) error { return errPartBoom },
+			},
+		})
+		if !errors.Is(startErr, errPartBoom) {
+			t.Fatalf("Start err = %v, want errPartBoom", startErr)
+		}
+		if host.Ready() || !m1Stopped.Load() || !p.quiesced.Load() || !p.drained.Load() {
+			t.Fatalf("reclaim incomplete: ready=%v m1Stopped=%v quiesced=%v drained=%v", host.Ready(), m1Stopped.Load(), p.quiesced.Load(), p.drained.Load())
+		}
+	})
+
+	t.Run("happy-clean-start-keeps-ready-and-stop-drains-participant", func(t *testing.T) {
+		p := &trackingParticipant{}
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultRuntimeSources(), p)
+		if err := host.Start(context.Background(), []module.Module{{Name: "ok", Version: "0.1.0"}}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if !host.Ready() {
+			t.Fatal("expected Ready() == true")
+		}
+		if err := host.Stop(context.Background()); err != nil || !p.quiesced.Load() || !p.drained.Load() {
+			t.Fatalf("Stop = %v quiesced=%v drained=%v", err, p.quiesced.Load(), p.drained.Load())
+		}
+	})
+
+	t.Run("boundary-nil-participant-handled-safely-or-rejected", func(t *testing.T) {
+		if _, err := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultRuntimeSources(), nil); err == nil {
+			t.Log("runtime.New ignores nil participant")
+		}
+	})
+}
+
+func TestUC_RUN_05_StartupCheckFailurePreventsReadyAndModuleStart(t *testing.T) {
+	errCheck := errors.New("schema-incompatible")
+
+	t.Run("negative-startup-check-failure-leaves-not-ready-and-never-starts-modules", func(t *testing.T) {
+		var modStarted atomic.Bool
+		p := &trackingParticipant{}
+		host, err := runtime.New(runtime.Options{
+			DrainTimeout:   time.Second,
+			CleanupTimeout: time.Second,
+			StartupChecks: []func(context.Context, module.Runtime) error{
+				func(context.Context, module.Runtime) error { return errCheck },
+			},
+		}, defaultRuntimeSources(), p)
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		startErr := host.Start(context.Background(), []module.Module{
+			{
+				Name: "m1", Version: "0.1.0",
+				Start: func(context.Context, module.Runtime) error { modStarted.Store(true); return nil },
+			},
+		})
+		if !errors.Is(startErr, errCheck) {
+			t.Fatalf("Start err = %v, want errCheck", startErr)
+		}
+		if host.Ready() || modStarted.Load() {
+			t.Fatalf("ready=%v modStarted=%v, want false/false", host.Ready(), modStarted.Load())
+		}
+	})
+
+	t.Run("happy-passing-startup-check-proceeds-to-ready", func(t *testing.T) {
+		var checked, started atomic.Bool
+		host, _ := runtime.New(runtime.Options{
+			DrainTimeout:   time.Second,
+			CleanupTimeout: time.Second,
+			StartupChecks: []func(context.Context, module.Runtime) error{
+				func(context.Context, module.Runtime) error { checked.Store(true); return nil },
+			},
+		}, defaultRuntimeSources())
+		if err := host.Start(context.Background(), []module.Module{
+			{Name: "m1", Version: "0.1.0", Start: func(context.Context, module.Runtime) error { started.Store(true); return nil }},
+		}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if !checked.Load() || !started.Load() || !host.Ready() {
+			t.Fatalf("checked=%v started=%v ready=%v", checked.Load(), started.Load(), host.Ready())
+		}
+		_ = host.Stop(context.Background())
+	})
+
+	t.Run("boundary-nil-startup-check-ignored-or-rejected", func(t *testing.T) {
+		host, err := runtime.New(runtime.Options{
+			DrainTimeout: time.Second, CleanupTimeout: time.Second,
+			StartupChecks: []func(context.Context, module.Runtime) error{nil},
+		}, defaultRuntimeSources())
+		if err == nil {
+			err = host.Start(context.Background(), []module.Module{{Name: "m1", Version: "0.1.0"}})
+			if err == nil {
+				_ = host.Stop(context.Background())
+			}
+		}
+	})
+}

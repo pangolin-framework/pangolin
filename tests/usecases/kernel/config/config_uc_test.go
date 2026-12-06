@@ -221,3 +221,119 @@ func TestUC_CFG_03_JSONDuplicateKeyAndInvalidJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_CFG_04_DotNetEnvFlatteningDuplicateCollisionAndInvalidStyle(t *testing.T) {
+	t.Run("happy-dotnet-double-underscore-flattens-to-colon-keys", func(t *testing.T) {
+		src, err := config.EnvSource([]string{
+			"PANGOLIN__Database__Driver=postgres",
+			"PANGOLIN__HTTP__ListenAddr=:8080",
+		}, config.EnvOptions{
+			Prefix: "PANGOLIN__",
+			Style:  config.EnvStyleDotNet,
+		})
+		if err != nil {
+			t.Fatalf("EnvSource: %v", err)
+		}
+		if src.Values["Database:Driver"] != "postgres" || src.Values["HTTP:ListenAddr"] != ":8080" {
+			t.Fatalf("unexpected flattened values: %+v", src.Values)
+		}
+	})
+
+	t.Run("negative-case-different-duplicate-env-key-returns-ErrDuplicateEnvKey", func(t *testing.T) {
+		_, err := config.EnvSource([]string{
+			"PANGOLIN__Auth__Secret=secret-one",
+			"PANGOLIN__AUTH__SECRET=secret-two",
+		}, config.EnvOptions{
+			Prefix: "PANGOLIN__",
+			Style:  config.EnvStyleDotNet,
+		})
+		if !errors.Is(err, config.ErrDuplicateEnvKey) {
+			t.Fatalf("duplicate env key err = %v, want ErrDuplicateEnvKey", err)
+		}
+	})
+
+	t.Run("boundary-invalid-env-style-returns-ErrInvalidEnvStyle", func(t *testing.T) {
+		_, err := config.EnvSource([]string{"PANGOLIN__A__B=1"}, config.EnvOptions{
+			Prefix: "PANGOLIN__",
+			Style:  config.EnvNamingStyle("bogus-style"),
+		})
+		if !errors.Is(err, config.ErrInvalidEnvStyle) {
+			t.Fatalf("invalid env style err = %v, want ErrInvalidEnvStyle", err)
+		}
+	})
+}
+
+func TestUC_CFG_05_URLHttpsRejectsHTTPFileAndEmptyHost(t *testing.T) {
+	validateHTTPS := config.URL("https")
+
+	t.Run("happy-valid-https-url-passes", func(t *testing.T) {
+		if err := validateHTTPS("https://api.example.com:8443/v1"); err != nil {
+			t.Fatalf("valid https URL failed: %v", err)
+		}
+	})
+
+	t.Run("negative-http-file-and-empty-host-rejected", func(t *testing.T) {
+		for _, bad := range []string{
+			"http://api.example.com/v1",
+			"file:///etc/passwd",
+			"https:///no-host",
+			"",
+		} {
+			if err := validateHTTPS(bad); err == nil {
+				t.Fatalf("URL(%q) unexpectedly passed", bad)
+			}
+		}
+	})
+
+	t.Run("boundary-url-error-never-embeds-userinfo-password", func(t *testing.T) {
+		err := validateHTTPS("http://admin:supersecretpw@evil.local/hook")
+		if err == nil || strings.Contains(err.Error(), "supersecretpw") {
+			t.Fatalf("URL error leaked credential: %v", err)
+		}
+	})
+}
+
+func TestUC_CFG_06_ValidationFailureNeverExposesSecretValue(t *testing.T) {
+	loader := config.NewLoader([]config.Rule{
+		{Key: "database.dsn", Required: true, Validate: config.URL("postgres")},
+	})
+
+	t.Run("negative-invalid-dsn-secret-absent-from-error", func(t *testing.T) {
+		_, err := loader.Load([]config.Source{{
+			Name:   "environment",
+			Values: map[string]string{"database.dsn": "mysql://root:top-secret-pw-99@db.local/app"},
+		}})
+		if err == nil {
+			t.Fatal("expected validation failure")
+		}
+		if strings.Contains(err.Error(), "top-secret-pw-99") || strings.Contains(err.Error(), "mysql://") {
+			t.Fatalf("config error leaked secret value: %v", err)
+		}
+		if !strings.Contains(err.Error(), "database.dsn") {
+			t.Fatalf("expected error to mention key database.dsn: %v", err)
+		}
+	})
+
+	t.Run("negative-duplicate-env-secret-absent-from-error", func(t *testing.T) {
+		_, err := config.EnvSource([]string{
+			"APP__Token=raw-secret-alpha",
+			"APP__TOKEN=raw-secret-beta",
+		}, config.EnvOptions{Prefix: "APP__", Style: config.EnvStyleDotNet})
+		if err == nil || strings.Contains(err.Error(), "raw-secret-alpha") || strings.Contains(err.Error(), "raw-secret-beta") {
+			t.Fatalf("EnvSource duplicate error leaked secret: %v", err)
+		}
+	})
+
+	t.Run("happy-valid-postgres-dsn-loads-successfully", func(t *testing.T) {
+		r, err := loader.Load([]config.Source{{
+			Name:   "environment",
+			Values: map[string]string{"database.dsn": "postgres://app:pw@db.local:5432/pangolin"},
+		}})
+		if err != nil {
+			t.Fatalf("valid load failed: %v", err)
+		}
+		if got, ok := r.Lookup("database.dsn"); !ok || !strings.HasPrefix(got, "postgres://") {
+			t.Fatalf("Lookup = (%q, %v)", got, ok)
+		}
+	})
+}

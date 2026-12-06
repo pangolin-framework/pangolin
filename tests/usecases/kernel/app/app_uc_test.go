@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -223,6 +224,56 @@ func TestUC_APP_02_InvalidConfigFailsBeforeModuleStart(t *testing.T) {
 		)
 		if err != nil || !started.Load() {
 			t.Fatalf("valid config Run = (err=%v, started=%v)", err, started.Load())
+		}
+	})
+}
+
+func TestUC_APP_03_StartupChecksErrorWrappedWithCause(t *testing.T) {
+	errCause := errors.New("db-migration-out-of-date")
+
+	t.Run("negative-startup-check-failure-returns-wrapped-cause-without-starting-root", func(t *testing.T) {
+		var started atomic.Bool
+		err := app.Run(
+			context.Background(),
+			&failingConfigApp{started: &started},
+			app.StartupChecks(func(context.Context, module.Runtime) error {
+				return errCause
+			}),
+		)
+		if !errors.Is(err, errCause) || started.Load() {
+			t.Fatalf("Run = (err=%v, started=%v), want errors.Is(errCause) and started=false", err, started.Load())
+		}
+	})
+
+	t.Run("happy-passing-startup-check-starts-and-stops-on-cancel", func(t *testing.T) {
+		var started, checked atomic.Bool
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := app.Run(
+			ctx,
+			&failingConfigApp{started: &started},
+			app.StartupChecks(func(context.Context, module.Runtime) error {
+				checked.Store(true)
+				return nil
+			}),
+		)
+		if err != nil || !checked.Load() || !started.Load() {
+			t.Fatalf("Run = (err=%v, checked=%v, started=%v)", err, checked.Load(), started.Load())
+		}
+	})
+
+	t.Run("boundary-second-startup-check-short-circuits-on-first-failure", func(t *testing.T) {
+		var started, secondCalled atomic.Bool
+		err := app.Run(
+			context.Background(),
+			&failingConfigApp{started: &started},
+			app.StartupChecks(
+				func(context.Context, module.Runtime) error { return errCause },
+				func(context.Context, module.Runtime) error { secondCalled.Store(true); return nil },
+			),
+		)
+		if !errors.Is(err, errCause) || secondCalled.Load() {
+			t.Fatalf("err=%v secondCalled=%v", err, secondCalled.Load())
 		}
 	})
 }

@@ -508,3 +508,146 @@ func TestUC_MOD_06_RequiredScopeKindsMissingProvider(t *testing.T) {
 		_ = host.Stop(context.Background())
 	})
 }
+
+func TestUC_MOD_05_OpenScopeOperationServicesCleanedOnScopeClose(t *testing.T) {
+	type opSvc struct{ ID int }
+	kOp := di.NewKey[*opSvc]("op")
+
+	t.Run("happy-operation-service-cleaned-on-scope-close", func(t *testing.T) {
+		var closed atomic.Int64
+		host, err := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		if err := host.Start(context.Background(), []module.Module{{
+			Name:    "op-mod",
+			Version: "0.1.0",
+			Configure: func(b module.Builder) error {
+				return b.Provide(di.Provider{
+					Key:      kOp,
+					Lifetime: di.Operation,
+					Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+						return &opSvc{ID: 1}, func(context.Context) error { closed.Add(1); return nil }, nil
+					},
+				})
+			},
+			Start: func(ctx context.Context, rt module.Runtime) error {
+				sc, err := rt.OpenScope(ctx)
+				if err != nil {
+					return err
+				}
+				v1, err := di.ResolveKey(ctx, sc, kOp)
+				if err != nil || v1.ID != 1 {
+					return err
+				}
+				return sc.Close(ctx)
+			},
+		}}); err != nil {
+			t.Fatalf("host.Start: %v", err)
+		}
+		_ = host.Stop(context.Background())
+		if closed.Load() != 1 {
+			t.Fatalf("operation cleanup count=%d, want 1", closed.Load())
+		}
+	})
+
+	t.Run("negative-two-scopes-isolate-operation-instances", func(t *testing.T) {
+		var seq atomic.Int64
+		var p1, p2 *opSvc
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		_ = host.Start(context.Background(), []module.Module{{
+			Name:    "op-iso",
+			Version: "0.1.0",
+			Configure: func(b module.Builder) error {
+				return b.Provide(di.Provider{
+					Key: kOp, Lifetime: di.Operation,
+					Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+						return &opSvc{ID: int(seq.Add(1))}, nil, nil
+					},
+				})
+			},
+			Start: func(ctx context.Context, rt module.Runtime) error {
+				s1, _ := rt.OpenScope(ctx)
+				s2, _ := rt.OpenScope(ctx)
+				p1, _ = di.ResolveKey(ctx, s1, kOp)
+				p2, _ = di.ResolveKey(ctx, s2, kOp)
+				_ = s1.Close(ctx)
+				return s2.Close(ctx)
+			},
+		}})
+		_ = host.Stop(context.Background())
+		if p1 == nil || p2 == nil || p1 == p2 {
+			t.Fatalf("scopes shared operation instance: p1=%v p2=%v", p1, p2)
+		}
+	})
+
+	t.Run("boundary-resolve-after-scope-close-fails", func(t *testing.T) {
+		var postCloseErr error
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		_ = host.Start(context.Background(), []module.Module{{
+			Name:    "op-closed",
+			Version: "0.1.0",
+			Configure: func(b module.Builder) error {
+				return b.Provide(di.Provider{
+					Key: kOp, Lifetime: di.Operation,
+					Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return &opSvc{ID: 1}, nil, nil },
+				})
+			},
+			Start: func(ctx context.Context, rt module.Runtime) error {
+				sc, _ := rt.OpenScope(ctx)
+				_ = sc.Close(ctx)
+				_, postCloseErr = di.ResolveKey(ctx, sc, kOp)
+				return nil
+			},
+		}})
+		_ = host.Stop(context.Background())
+		if postCloseErr == nil {
+			t.Fatal("expected Resolve on closed scope to fail")
+		}
+	})
+}
+
+func TestUC_MOD_07_LifecycleHookPanicPreservesOriginalPanicValue(t *testing.T) {
+	t.Run("negative-start-panic-repanics-original-value", func(t *testing.T) {
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = host.Start(context.Background(), []module.Module{{
+				Name:    "panic-start",
+				Version: "0.1.0",
+				Start:   func(context.Context, module.Runtime) error { panic("start-boom-val") },
+			}})
+		}()
+		if recovered != "start-boom-val" {
+			t.Fatalf("Start panic = %v, want 'start-boom-val'", recovered)
+		}
+	})
+
+	t.Run("negative-configure-panic-repanics-original-value", func(t *testing.T) {
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = host.Start(context.Background(), []module.Module{{
+				Name:      "panic-cfg",
+				Version:   "0.1.0",
+				Configure: func(module.Builder) error { panic("cfg-boom-val") },
+			}})
+		}()
+		if recovered != "cfg-boom-val" {
+			t.Fatalf("Configure panic = %v, want 'cfg-boom-val'", recovered)
+		}
+	})
+
+	t.Run("boundary-normal-hook-does-not-panic", func(t *testing.T) {
+		host, _ := runtime.New(runtime.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, defaultModSources())
+		if err := host.Start(context.Background(), []module.Module{{
+			Name: "ok-mod", Version: "0.1.0",
+			Start: func(context.Context, module.Runtime) error { return nil },
+		}}); err != nil {
+			t.Fatalf("host.Start: %v", err)
+		}
+		_ = host.Stop(context.Background())
+	})
+}

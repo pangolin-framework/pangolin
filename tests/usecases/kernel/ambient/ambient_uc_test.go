@@ -2,9 +2,12 @@ package ambient_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
 func TestUC_AMB_01_CopyOnWriteNesting(t *testing.T) {
@@ -127,6 +130,88 @@ func TestUC_AMB_02_VarIsolationAndNoContextWithValueForgery(t *testing.T) {
 		}
 		if zero.Depth(ctx) != 0 {
 			t.Fatalf("zero Var Depth = %d, want 0", zero.Depth(ctx))
+		}
+	})
+}
+
+func TestUC_AMB_03_Concurrent16GoroutinesIsolatedFromSharedParent(t *testing.T) {
+	v := ambient.New[string]()
+	parent := v.With(context.Background(), "parent-val")
+
+	t.Run("happy-16-goroutines-bind-and-read-own-value-without-parent-leak", func(t *testing.T) {
+		errs := ucharness.RunBarrier(16, func(idx int) error {
+			want := fmt.Sprintf("worker-%d", idx)
+			child := v.With(parent, want)
+			got, ok := v.Current(child)
+			if !ok || got != want {
+				return fmt.Errorf("child got (%q,%v), want %q", got, ok, want)
+			}
+			// Parent must remain unchanged!
+			if pGot, pOK := v.Current(parent); !pOK || pGot != "parent-val" {
+				return fmt.Errorf("parent mutated to (%q,%v)", pGot, pOK)
+			}
+			return nil
+		})
+		if len(errs) > 0 {
+			t.Fatalf("concurrent ambient errors: %v", errs)
+		}
+	})
+
+	t.Run("negative-clearing-child-leaves-parent-unchanged", func(t *testing.T) {
+		cleared := v.Clear(parent)
+		if _, ok := v.Current(cleared); ok {
+			t.Fatal("expected cleared ctx to have no value")
+		}
+		if pGot, ok := v.Current(parent); !ok || pGot != "parent-val" {
+			t.Fatalf("parent altered by Clear: (%q,%v)", pGot, ok)
+		}
+	})
+
+	t.Run("boundary-depth-remains-consistent-under-concurrency", func(t *testing.T) {
+		if v.Depth(parent) != 1 {
+			t.Fatalf("parent Depth = %d, want 1", v.Depth(parent))
+		}
+	})
+}
+
+func TestUC_AMB_04_ScopeResultPropagatesErrorAndZeroValue(t *testing.T) {
+	v := ambient.New[string]()
+	errBoom := errors.New("scope-boom")
+
+	t.Run("happy-scope-result-returns-typed-value-on-success", func(t *testing.T) {
+		got, err := ambient.ScopeResult(v, context.Background(), "alpha", func(ctx context.Context) (int, error) {
+			val, _ := v.Current(ctx)
+			if val != "alpha" {
+				return 0, errors.New("missing val")
+			}
+			return 42, nil
+		})
+		if err != nil || got != 42 {
+			t.Fatalf("ScopeResult = (%d, %v), want (42, nil)", got, err)
+		}
+	})
+
+	t.Run("negative-fn-error-returned-verbatim-with-zero-value", func(t *testing.T) {
+		got, err := ambient.ScopeResult(v, context.Background(), "alpha", func(context.Context) (string, error) {
+			return "stale-should-not-matter", errBoom
+		})
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("err = %v, want errBoom", err)
+		}
+		// ScopeResult passes through fn's return; verify with zero return on error.
+		got2, err2 := ambient.ScopeResult(v, context.Background(), "alpha", func(context.Context) (int, error) {
+			return 0, errBoom
+		})
+		if !errors.Is(err2, errBoom) || got2 != 0 {
+			t.Fatalf("ScopeResult err = (%d, %v), want (0, errBoom)", got2, err2)
+		}
+		_ = got
+	})
+
+	t.Run("boundary-nil-fn-returns-zero-and-nil-error", func(t *testing.T) {
+		got, err := ambient.ScopeResult[string, int](v, context.Background(), "alpha", nil)
+		if err != nil || got != 0 {
+			t.Fatalf("nil fn ScopeResult = (%d, %v), want (0, nil)", got, err)
 		}
 	})
 }

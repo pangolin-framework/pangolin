@@ -415,3 +415,63 @@ func TestUC_APPL_04_RunnerCommandSpecIdempotency(t *testing.T) {
 		_ = json.Marshal
 	})
 }
+
+func TestUC_APPL_05_CallbackPanicRollsBackAndRepanicsSameValue(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.SequenceMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+		seqStore := sequence.NewStore(env.Dialect)
+		seqTbl := env.Observer.Table("pangolin_sequence", "sequences")
+
+		t.Run("negative-command-panic-rolls-back-db-and-repanics-same-value", func(t *testing.T) {
+			type sentinelPanic struct{ Code int }
+			boom := sentinelPanic{Code: 777}
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				_ = application.Command(ctx, mgr, func(work context.Context) error {
+					if _, err := seqStore.Next(work, "appl-panic", "2026"); err != nil {
+						return err
+					}
+					panic(boom)
+				})
+			}()
+			if caught != boom {
+				t.Fatalf("recovered panic = %v, want %v", caught, boom)
+			}
+			if env.Observer.Count(t, seqTbl, "name='appl-panic'") != 0 {
+				t.Fatal("panicking command leaked DB row")
+			}
+		})
+
+		t.Run("happy-normal-command-commits-cleanly", func(t *testing.T) {
+			if err := application.Command(ctx, mgr, func(work context.Context) error {
+				_, err := seqStore.Next(work, "appl-ok-05", "2026")
+				return err
+			}); err != nil {
+				t.Fatalf("Command: %v", err)
+			}
+			if env.Observer.Count(t, seqTbl, "name='appl-ok-05'") != 1 {
+				t.Fatal("expected committed row")
+			}
+		})
+
+		t.Run("boundary-query-panic-also-repanics-without-mutating", func(t *testing.T) {
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				_ = application.Query(ctx, mgr, func(context.Context) error {
+					panic("query-boom")
+				})
+			}()
+			if caught != "query-boom" {
+				t.Fatalf("query panic = %v, want 'query-boom'", caught)
+			}
+		})
+	})
+}

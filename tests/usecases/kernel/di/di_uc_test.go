@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/di"
+	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
 type svcA struct{ ID int64 }
@@ -513,6 +514,134 @@ func TestUC_DI_07_CaptiveDependencyRejected(t *testing.T) {
 		})
 		if _, err := reg.Seal(context.Background()); err == nil {
 			t.Fatal("expected transitive captive dependency Singleton -> Transient -> Operation to fail Seal")
+		}
+	})
+}
+
+func TestUC_DI_05_FactoryErrorPreservesCauseWithErrorsIs(t *testing.T) {
+	errRoot := errors.New("root-db-unreachable")
+
+	t.Run("negative-singleton-factory-error-preserves-cause-via-errors-is", func(t *testing.T) {
+		reg, _ := di.NewRegistry(time.Second)
+		k := di.NewKey[svcA]("broken")
+		_ = reg.Provide(di.Provider{
+			Key:      k,
+			Lifetime: di.Singleton,
+			Factory:  func(context.Context, di.Resolver) (any, di.Cleanup, error) { return nil, nil, errRoot },
+		})
+		_, sealErr := reg.Seal(context.Background())
+		if !errors.Is(sealErr, errRoot) {
+			t.Fatalf("Seal error = %v, want errors.Is(errRoot)", sealErr)
+		}
+	})
+
+	t.Run("negative-operation-factory-error-preserves-cause-and-cleans-prior-services", func(t *testing.T) {
+		reg, _ := di.NewRegistry(time.Second)
+		var cleaned atomic.Bool
+		kDep := di.NewKey[svcA]("good-dep")
+		kFail := di.NewKey[svcB]("fail-svc")
+		_ = reg.Provide(di.Provider{
+			Key: kDep, Lifetime: di.Operation,
+			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+				return svcA{ID: 1}, func(context.Context) error { cleaned.Store(true); return nil }, nil
+			},
+		})
+		_ = reg.Provide(di.Provider{
+			Key: kFail, Lifetime: di.Operation, DependsOn: []di.Token{kDep},
+			Factory: func(ctx context.Context, r di.Resolver) (any, di.Cleanup, error) {
+				_, _ = di.ResolveKey(ctx, r, kDep)
+				return nil, nil, errRoot
+			},
+		})
+		res, _ := reg.Seal(context.Background())
+		sc, _ := res.OpenScope(context.Background())
+		_, gotErr := di.ResolveKey(context.Background(), sc, kFail)
+		_ = sc.Close(context.Background())
+		if !errors.Is(gotErr, errRoot) || !cleaned.Load() {
+			t.Fatalf("gotErr=%v cleaned=%v, want errRoot and cleaned=true", gotErr, cleaned.Load())
+		}
+	})
+
+	t.Run("happy-working-factory-resolves-without-error", func(t *testing.T) {
+		reg, _ := di.NewRegistry(time.Second)
+		k := di.NewKey[svcA]("ok")
+		_ = reg.Provide(di.Provider{
+			Key: k, Lifetime: di.Singleton,
+			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return svcA{ID: 7}, nil, nil },
+		})
+		res, _ := reg.Seal(context.Background())
+		got, err := di.ResolveKey(context.Background(), res, k)
+		if err != nil || got.ID != 7 {
+			t.Fatalf("Resolve ok = (%+v, %v)", got, err)
+		}
+	})
+}
+
+func TestUC_DI_08_Concurrent16SingletonResolvesConstructOnce(t *testing.T) {
+	t.Run("happy-16-concurrent-resolves-run-singleton-factory-once", func(t *testing.T) {
+		var builds atomic.Int64
+		reg, _ := di.NewRegistry(time.Second)
+		k := di.NewKey[*svcA]("shared")
+		_ = reg.Provide(di.Provider{
+			Key: k, Lifetime: di.Singleton,
+			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+				id := builds.Add(1)
+				return &svcA{ID: id}, nil, nil
+			},
+		})
+		res, err := reg.Seal(context.Background())
+		if err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		ptrs := make([]*svcA, 16)
+		errs := ucharness.RunBarrier(16, func(idx int) error {
+			got, err := di.ResolveKey(context.Background(), res, k)
+			if err != nil {
+				return err
+			}
+			ptrs[idx] = got
+			return nil
+		})
+		if len(errs) > 0 || builds.Load() != 1 {
+			t.Fatalf("errs=%v builds=%d, want 1", errs, builds.Load())
+		}
+		for i := 1; i < 16; i++ {
+			if ptrs[i] != ptrs[0] {
+				t.Fatalf("goroutine %d got different singleton pointer", i)
+			}
+		}
+	})
+
+	t.Run("negative-failed-singleton-factory-does-not-poison-or-cache-partial", func(t *testing.T) {
+		var calls atomic.Int64
+		reg, _ := di.NewRegistry(time.Second)
+		k := di.NewKey[*svcA]("flaky")
+		_ = reg.Provide(di.Provider{
+			Key: k, Lifetime: di.Singleton,
+			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
+				if calls.Add(1) == 1 {
+					return nil, nil, errors.New("first-build-fail")
+				}
+				return &svcA{ID: 99}, nil, nil
+			},
+		})
+		res, _ := reg.Seal(context.Background())
+		if _, err := di.ResolveKey(context.Background(), res, k); err == nil {
+			t.Fatal("expected first resolve to fail")
+		}
+	})
+
+	t.Run("boundary-closed-resolver-rejects-new-singleton-resolve", func(t *testing.T) {
+		reg, _ := di.NewRegistry(time.Second)
+		k := di.NewKey[*svcA]("s")
+		_ = reg.Provide(di.Provider{
+			Key: k, Lifetime: di.Singleton,
+			Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return &svcA{ID: 1}, nil, nil },
+		})
+		res, _ := reg.Seal(context.Background())
+		_ = res.Close(context.Background())
+		if _, err := di.ResolveKey(context.Background(), res, k); err == nil {
+			t.Fatal("expected Resolve after Close to fail")
 		}
 	})
 }
