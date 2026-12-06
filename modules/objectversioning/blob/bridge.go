@@ -28,6 +28,18 @@ type SnapshotPayload struct {
 	SHA256      string `json:"sha256"`
 }
 
+// ObjectID returns the canonical unambiguous objectversioning ObjectID for a
+// blob in container with logicalName. Container names must not contain ':' so
+// container boundaries cannot be spoofed by delimiter injection.
+func ObjectID(container, logicalName string) (string, error) {
+	c := strings.TrimSpace(container)
+	n := strings.TrimSpace(logicalName)
+	if c == "" || n == "" || strings.Contains(c, ":") || strings.Contains(c, "/") || strings.Contains(c, "\\") {
+		return "", objectversioning.ErrInvalid
+	}
+	return c + ":" + n, nil
+}
+
 // OverwriteHook implements platform/blob.OverwritePolicy by snapshotting the
 // overwritten blob's storage_key into modules/objectversioning.Service.
 type OverwriteHook struct {
@@ -45,10 +57,14 @@ func NewOverwriteHook(versions *objectversioning.Service) (*OverwriteHook, error
 
 // BeforeOverwrite archives existing as a historical version under object ID
 // "<container>:<logicalName>" and returns preserveOld=true so the physical file
-// remains available until PruneCleanup reclaims it.
+// remains available until PruneCleanup reclaims both storage and metadata quota.
 func (h *OverwriteHook) BeforeOverwrite(ctx context.Context, existing, _ pblob.Object) (bool, error) {
 	if h == nil || h.versions == nil {
 		return false, objectversioning.ErrInvalid
+	}
+	objectID, err := ObjectID(existing.Container, existing.LogicalName)
+	if err != nil {
+		return false, err
 	}
 	payload := SnapshotPayload{
 		ObjectID:    existing.ID,
@@ -59,7 +75,6 @@ func (h *OverwriteHook) BeforeOverwrite(ctx context.Context, existing, _ pblob.O
 		SizeBytes:   existing.SizeBytes,
 		SHA256:      existing.SHA256,
 	}
-	objectID := existing.Container + ":" + existing.LogicalName
 	if _, _, err := h.versions.Commit(ctx, objectversioning.CommitRequest{
 		ObjectType: h.objectType,
 		ObjectID:   objectID,
@@ -72,7 +87,8 @@ func (h *OverwriteHook) BeforeOverwrite(ctx context.Context, existing, _ pblob.O
 }
 
 // PruneCleanup returns an objectversioning.OnPrunedHook that physically deletes
-// the archived blob storage_key from registry before the version row is removed.
+// the archived blob storage_key from registry AND removes its metadata record
+// so tenant storage quota is properly reclaimed.
 func PruneCleanup(registry *pblob.Registry) objectversioning.OnPrunedHook {
 	return func(ctx context.Context, v objectversioning.Version) error {
 		if registry == nil {
@@ -91,6 +107,11 @@ func PruneCleanup(registry *pblob.Registry) objectversioning.OnPrunedHook {
 		}
 		if err := c.Provider().Delete(ctx, snap.StorageKey); err != nil && !errors.Is(err, pblob.ErrNotFound) {
 			return err
+		}
+		if oid := strings.TrimSpace(snap.ObjectID); oid != "" {
+			if err := c.DeleteRecord(ctx, oid); err != nil && !errors.Is(err, pblob.ErrNotFound) {
+				return err
+			}
 		}
 		return nil
 	}

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,7 +15,17 @@ import (
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+type uowScopeProv struct{}
+
+func (uowScopeProv) Kinds() []string { return []string{"tenant"} }
+func (uowScopeProv) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
+}
+func (uowScopeProv) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
 
 func TestSQLiteShareLinkStore(t *testing.T) {
 	if _, err := shdb.NewStore(nil, dbport.Dialect{Engine: dbport.EngineSQLite}); !errors.Is(err, sharelink.ErrInvalid) {
@@ -62,10 +74,87 @@ func TestSQLiteShareLinkStore(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(shdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(shdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
 		}
 	}
+	// Barrier concurrency: 6 goroutines race to ConsumeUse on MaxUses=2 link -> exactly 2 succeed!
+	concLink := link
+	concLink.ID = "l-conc"
+	concLink.TokenHash = sharelink.HashToken("tok-conc")
+	concLink.MaxUses = 2
+	if err := st.Insert(ctx, concLink); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var okCnt, exhCnt atomic.Int32
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := st.ConsumeUse(ctx, "l-conc", now)
+			if err == nil {
+				okCnt.Add(1)
+			} else if errors.Is(err, sharelink.ErrUsageExhausted) {
+				exhCnt.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCnt.Load() != 2 || exhCnt.Load() != 4 {
+		t.Fatalf("concurrent ConsumeUse: ok=%d exhausted=%d want 2/4", okCnt.Load(), exhCnt.Load())
+	}
+
+	// Exercise UOW transaction routing + closed-UOW fail-closed on ALL methods!
+	mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second,
+		MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	sr, _ := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, "t1", true
+	}, uowScopeProv{})
+	scopedCtx, _ := sr.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	var closedCtx context.Context
+	if err := mgr.Within(scopedCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		closedCtx = txCtx
+		uLink := link
+		uLink.ID = "l-uow"
+		uLink.TokenHash = sharelink.HashToken("tok-uow")
+		if err := st.Insert(txCtx, uLink); err != nil {
+			return err
+		}
+		if _, err := st.ListByOwner(txCtx, "t1", "tenant", "t1", "doc", "d1"); err != nil {
+			return err
+		}
+		if _, ok, err := st.GetByTokenHash(txCtx, uLink.TokenHash); err != nil || !ok {
+			return errors.New("uow get failed")
+		}
+		return st.Revoke(txCtx, "t1", "tenant", "t1", "l-uow", now)
+	}); err != nil {
+		t.Fatalf("UOW sharelink ops failed: %v", err)
+	}
+	if err := st.Insert(closedCtx, link); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("closed UOW Insert: %v", err)
+	}
+	if _, _, err := st.GetByTokenHash(closedCtx, "x"); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("closed UOW GetByTokenHash: %v", err)
+	}
+	if _, err := st.ConsumeUse(closedCtx, "l1", now); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("closed UOW ConsumeUse: %v", err)
+	}
+	if err := st.Revoke(closedCtx, "t1", "tenant", "t1", "l1", now); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("closed UOW Revoke: %v", err)
+	}
+	if _, err := st.ListByOwner(closedCtx, "t1", "tenant", "t1", "", ""); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("closed UOW ListByOwner: %v", err)
+	}
+	// Exercise PostgreSQL SECURITY DEFINER function SQL branch cleanly.
+	pgSt, _ := shdb.NewStore(res.Pool(), dbport.Dialect{Engine: dbport.EnginePostgres})
+	_, _, _ = pgSt.GetByTokenHash(ctx, "h")
+	_, _ = pgSt.ConsumeUse(ctx, "l1", now)
 	// ConsumeUse on missing, revoked, and expired links.
 	if _, err := st.ConsumeUse(ctx, "missing", now); !errors.Is(err, sharelink.ErrNotFound) {
 		t.Fatal(err)

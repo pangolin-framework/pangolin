@@ -79,7 +79,7 @@ The steps below show how to install the CLI, scaffold a project, run unit tests,
 
 ```powershell
 # 1. Install the pangolin CLI (skip if already installed)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
 
 # 2. Create the project from the target parent directory (optionally add --with organization or --realtime)
 pangolin new bookstore --template modular-monolith
@@ -98,7 +98,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. Install the pangolin CLI (skip if already installed)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
 
 # 2. Create the project from the target parent directory (optionally add --with organization or --realtime)
 pangolin new bookstore --template modular-monolith
@@ -119,9 +119,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - When `pangolin new` succeeds, it prints:
   ```text
-  Created bookstore profile tenant-only runtime 0.5.0
+  Created bookstore profile tenant-only runtime 0.5.1
   ```
-  (With `--with organization`, it prints `Created bookstore-org profile organization-enabled runtime 0.5.0`.)
+  (With `--with organization`, it prints `Created bookstore-org profile organization-enabled runtime 0.5.1`.)
 - The `/readyz` health check returns HTTP **`204`**.
 
 ### Running Multiple Generated Projects Simultaneously (Custom Ports)

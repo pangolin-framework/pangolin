@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
@@ -158,7 +159,78 @@ func (s *Store) Append(ctx context.Context, e distributed.Envelope, raw []byte) 
 	return err
 }
 
-func rollbackSQL(tx *sql.Tx) {
+type txExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	Commit() error
+	Rollback() error
+}
+
+type sqliteImmediateTx struct {
+	conn   *sql.Conn
+	ctx    context.Context
+	closed bool
+}
+
+func (t *sqliteImmediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.conn.ExecContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) Commit() error {
+	if t.closed {
+		return sql.ErrTxDone
+	}
+	t.closed = true
+	_, err := t.conn.ExecContext(context.WithoutCancel(t.ctx), "COMMIT")
+	if err != nil {
+		if _, rbErr := t.conn.ExecContext(context.WithoutCancel(t.ctx), "ROLLBACK"); rbErr != nil {
+			_ = t.conn.Raw(func(any) error { return driver.ErrBadConn })
+		} else {
+			_ = t.conn.Close()
+		}
+		return err
+	}
+	return t.conn.Close()
+}
+
+func (t *sqliteImmediateTx) Rollback() error {
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	_, err := t.conn.ExecContext(context.WithoutCancel(t.ctx), "ROLLBACK")
+	if err != nil {
+		_ = t.conn.Raw(func(any) error { return driver.ErrBadConn })
+		return err
+	}
+	return t.conn.Close()
+}
+
+// beginWriteTx opens a write transaction. On SQLite it issues BEGIN IMMEDIATE
+// on a dedicated *sql.Conn so concurrent Claim/Persist/Retry/Purge/Append
+// transactions wait cleanly under busy_timeout instead of hitting immediate
+// SQLITE_BUSY on a DEFERRED->RESERVED lock upgrade.
+func (s *Store) beginWriteTx(ctx context.Context) (txExecutor, error) {
+	if s.dialect.Engine == dbport.EngineSQLite {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return &sqliteImmediateTx{conn: conn, ctx: ctx}, nil
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue claim/persist/retry/purge transaction outside any business UOW
+	return s.db.BeginTx(ctx, nil)
+}
+
+func rollbackSQL(tx txExecutor) {
 	_ = tx.Rollback()
 }
 
@@ -166,8 +238,7 @@ func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*out
 	if worker == "" || p.Validate() != nil || p != s.policy {
 		return nil, outbox.ErrUnavailable
 	}
-	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -190,13 +261,13 @@ func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*out
 	}
 
 	selectSQL := fmt.Sprintf(
-		"SELECT event_id,envelope,attempts FROM %s WHERE (state='pending' AND next_attempt_at <= %s) OR (state='processing' AND locked_until <= %s) ORDER BY created_at,event_id LIMIT 1%s",
-		tbl, d.Placeholder(1), d.Placeholder(2), s.lockClause(),
+		"SELECT event_id,envelope,attempts FROM %s WHERE attempts < %s AND ((state='pending' AND next_attempt_at <= %s) OR (state='processing' AND locked_until <= %s)) ORDER BY created_at,event_id LIMIT 1%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), s.lockClause(),
 	)
 	var eventID string
 	var raw []byte
 	var attempts int
-	err = tx.QueryRowContext(ctx, selectSQL, nowParam, nowParam).Scan(&eventID, &raw, &attempts)
+	err = tx.QueryRowContext(ctx, selectSQL, p.MaxAttempts, nowParam, nowParam).Scan(&eventID, &raw, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, tx.Commit()
 	}
@@ -207,10 +278,10 @@ func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*out
 	token := rand.Text()
 	lockedUntil := dbport.TimestampParam(d, now.Add(p.Lease))
 	updateSQL := fmt.Sprintf(
-		"UPDATE %s SET state='processing',lease_token=%s,locked_by=%s,locked_until=%s,attempts=attempts+1 WHERE event_id=%s AND ((state='pending' AND next_attempt_at <= %s) OR (state='processing' AND locked_until <= %s))",
-		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		"UPDATE %s SET state='processing',lease_token=%s,locked_by=%s,locked_until=%s,attempts=attempts+1 WHERE event_id=%s AND attempts < %s AND ((state='pending' AND next_attempt_at <= %s) OR (state='processing' AND locked_until <= %s))",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
-	res, err := tx.ExecContext(ctx, updateSQL, token, worker, lockedUntil, eventID, nowParam, nowParam)
+	res, err := tx.ExecContext(ctx, updateSQL, token, worker, lockedUntil, eventID, p.MaxAttempts, nowParam, nowParam)
 	if err != nil {
 		return nil, err
 	}
@@ -262,8 +333,7 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 	if encodeErr != nil || !bytes.Equal(encoded, raw) {
 		return errors.Join(inbox.ErrContentConflict, encodeErr)
 	}
-	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return err
 	}
@@ -331,29 +401,59 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 }
 
 func (s *Store) Candidate(ctx context.Context, group string) (*inbox.Candidate, error) {
+	list, err := s.Candidates(ctx, group, 1)
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	c := list[0]
+	return &c, nil
+}
+
+// Candidates returns up to limit due pending inbox candidates for group so
+// concurrent inbox workers can skip locked rows without head-of-line blocking.
+func (s *Store) Candidates(ctx context.Context, group string, limit int) ([]inbox.Candidate, error) {
+	if limit <= 0 {
+		limit = 1
+	}
 	d := s.dialect
 	tbl := s.inboxTable()
 	now := dbport.TimestampParam(d, time.Now().UTC())
 	selectSQL := fmt.Sprintf(
-		"SELECT event_id,envelope,verified_producer,version,fingerprint FROM %s WHERE consumer_group=%s AND state='pending' AND next_attempt_at <= %s ORDER BY created_at,event_id LIMIT 1",
-		tbl, d.Placeholder(1), d.Placeholder(2),
+		"SELECT event_id,envelope,verified_producer,version,fingerprint FROM %s WHERE consumer_group=%s AND state='pending' AND next_attempt_at <= %s ORDER BY created_at,event_id LIMIT %s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	c := &inbox.Candidate{Group: group}
-	var raw []byte
-	err := s.db.QueryRowContext(ctx, selectSQL, group, now).Scan(&c.ID, &raw, &c.Producer, &c.Version, &c.Fingerprint)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+	rows, err := s.db.QueryContext(ctx, selectSQL, group, now, limit)
 	if err != nil {
 		return nil, err
 	}
-	c.Envelope, err = distributed.Decode(raw)
-	return c, err
+	defer func() { _ = rows.Close() }()
+	var out []inbox.Candidate
+	for rows.Next() {
+		c := inbox.Candidate{Group: group}
+		var raw []byte
+		if err := rows.Scan(&c.ID, &raw, &c.Producer, &c.Version, &c.Fingerprint); err != nil {
+			return nil, err
+		}
+		c.Envelope, err = distributed.Decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) Lock(ctx context.Context, c inbox.Candidate) (bool, error) {
 	if err := uow.Check(ctx, true); err != nil {
 		return false, err
+	}
+	if b, ok := scope.Current(ctx); ok {
+		if b.Ref != (scope.ScopeRef{TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID}) {
+			return false, scope.ErrDenied
+		}
 	}
 	ex, err := dbport.Current(ctx)
 	if err != nil {
@@ -417,8 +517,7 @@ func (s *Store) Retry(ctx context.Context, c inbox.Candidate, maxAttempts int, d
 	if maxAttempts <= 0 || delay < 0 || c.Group == "" || c.ID == "" {
 		return inbox.ErrUnavailable
 	}
-	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return err
 	}
@@ -451,8 +550,7 @@ func (s *Store) Purge(ctx context.Context, outboxBefore, inboxBefore time.Time) 
 	if s == nil || s.db == nil || ctx == nil {
 		return 0, outbox.ErrUnavailable
 	}
-	//archguard:allow-raw-sql reason=infrastructure queue retention purge transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -460,9 +558,20 @@ func (s *Store) Purge(ctx context.Context, outboxBefore, inboxBefore time.Time) 
 
 	d := s.dialect
 	counterTbl := s.countersTable()
+	lockSuffix := ""
+	if d.Engine != dbport.EngineSQLite {
+		lockSuffix = " FOR UPDATE"
+	}
 	var totalDeleted int64
 
 	if !outboxBefore.IsZero() {
+		// Lock queue_counters BEFORE deleting from outbox so Purge matches
+		// Append's lock order (queue_counters -> outbox), preventing deadlocks.
+		var curUsed int64
+		lockCounterSQL := fmt.Sprintf("SELECT used_count FROM %s WHERE queue = %s%s", counterTbl, d.Placeholder(1), lockSuffix)
+		if err := tx.QueryRowContext(ctx, lockCounterSQL, "outbox").Scan(&curUsed); err != nil {
+			return 0, err
+		}
 		cutoff := dbport.TimestampParam(d, outboxBefore.UTC())
 		delSQL := fmt.Sprintf(
 			"DELETE FROM %s WHERE state IN ('sent','dead') AND ((sent_at IS NOT NULL AND sent_at < %s) OR (sent_at IS NULL AND created_at < %s))",
@@ -489,6 +598,11 @@ func (s *Store) Purge(ctx context.Context, outboxBefore, inboxBefore time.Time) 
 	}
 
 	if !inboxBefore.IsZero() {
+		var curUsed int64
+		lockCounterSQL := fmt.Sprintf("SELECT used_count FROM %s WHERE queue = %s%s", counterTbl, d.Placeholder(1), lockSuffix)
+		if err := tx.QueryRowContext(ctx, lockCounterSQL, "inbox").Scan(&curUsed); err != nil {
+			return 0, err
+		}
 		cutoff := dbport.TimestampParam(d, inboxBefore.UTC())
 		delSQL := fmt.Sprintf(
 			"DELETE FROM %s WHERE state IN ('processed','dead') AND ((processed_at IS NOT NULL AND processed_at < %s) OR (processed_at IS NULL AND created_at < %s))",

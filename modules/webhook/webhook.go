@@ -220,18 +220,36 @@ func VerifySignature(secret string, headers http.Header, body []byte, tolerance 
 	return ErrInvalidSignature
 }
 
+var blockedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved / Class E
+	netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use (RFC 8215)
+	netip.MustParsePrefix("100::/64"),           // Discard-only (RFC 6666)
+	netip.MustParsePrefix("2001::/32"),          // Teredo (RFC 4380)
+	netip.MustParsePrefix("2002::/16"),          // 6to4 (RFC 3056)
+	netip.MustParsePrefix("::/96"),              // IPv4-compatible IPv6
+	netip.MustParsePrefix("fec0::/10"),          // Deprecated site-local IPv6
+}
+
 // IsBlockedIP reports whether ip belongs to loopback, private RFC1918, ULA,
-// link-local/cloud metadata, CGNAT, multicast, or unspecified ranges.
+// link-local/cloud metadata, CGNAT, NAT64, tunneling, reserved, multicast, or unspecified ranges.
 func IsBlockedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || !ip.IsGlobalUnicast() {
 		return true
 	}
-	// Block CGNAT 100.64.0.0/10 and benchmark 198.18.0.0/15 explicitly.
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	bench := netip.MustParsePrefix("198.18.0.0/15")
-	return cgnat.Contains(ip) || bench.Contains(ip)
+	for _, pfx := range blockedIPPrefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateTargetURL checks scheme, userinfo, and literal IP restrictions before persisting.
@@ -252,9 +270,12 @@ func ValidateTargetURL(rawURL string, allowHTTP, allowPrivate bool) error {
 	default:
 		return fmt.Errorf("%w: unsupported scheme %q", ErrSSRFBlocked, u.Scheme)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
 		return ErrInvalid
+	}
+	if strings.ContainsRune(host, '%') {
+		return fmt.Errorf("%w: IPv6 zone identifier blocked", ErrSSRFBlocked)
 	}
 	if !allowPrivate {
 		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
@@ -343,31 +364,45 @@ type Delivery struct {
 	ID             string          `json:"id"`
 	SubscriptionID string          `json:"subscription_id"`
 	TenantID       string          `json:"tenant_id"`
+	ScopeKind      string          `json:"scope_kind"`
+	ScopeID        string          `json:"scope_id"`
 	EventName      string          `json:"event_name"`
 	Payload        json.RawMessage `json:"payload"`
 	Status         DeliveryStatus  `json:"status"`
 	Attempts       int             `json:"attempts"`
 	NextAttemptAt  time.Time       `json:"next_attempt_at"`
+	LeaseToken     string          `json:"-"`
+	LeaseUntil     *time.Time      `json:"-"`
 	LastHTTPStatus int             `json:"last_http_status,omitempty"`
 	LastError      string          `json:"last_error,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
 }
 
-// Store persists webhook subscriptions and delivery logs.
+// Store persists webhook subscriptions and delivery logs scoped strictly by
+// (tenant_id, scope_kind, scope_id).
 type Store interface {
 	CreateSubscription(ctx context.Context, sub Subscription) error
-	GetSubscription(ctx context.Context, tenantID, id string) (Subscription, bool, error)
-	ListSubscriptions(ctx context.Context, tenantID string) ([]Subscription, error)
+	GetSubscription(ctx context.Context, tenantID, scopeKind, scopeID, id string) (Subscription, bool, error)
+	ListSubscriptions(ctx context.Context, tenantID, scopeKind, scopeID string) ([]Subscription, error)
 	UpdateSubscription(ctx context.Context, sub Subscription) error
-	DeleteSubscription(ctx context.Context, tenantID, id string) error
-	FindActiveSubscriptions(ctx context.Context, tenantID, eventName string) ([]Subscription, error)
+	DeleteSubscription(ctx context.Context, tenantID, scopeKind, scopeID, id string) error
+	FindActiveSubscriptions(ctx context.Context, tenantID, scopeKind, scopeID, eventName string) ([]Subscription, error)
 
 	EnqueueDelivery(ctx context.Context, d Delivery) error
 	ListDueDeliveries(ctx context.Context, now time.Time, limit int) ([]Delivery, error)
-	ListSubscriptionDeliveries(ctx context.Context, tenantID, subscriptionID string, limit int) ([]Delivery, error)
+	ListSubscriptionDeliveries(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, limit int) ([]Delivery, error)
 	UpdateDelivery(ctx context.Context, d Delivery) error
 	PruneDeliveries(ctx context.Context, completedBefore time.Time) (int64, error)
+}
+
+// LeaseStore is optionally implemented by Store backends to atomically claim
+// due deliveries with a lease token/expiry and apply targeted failure/success
+// updates without overwriting secret columns.
+type LeaseStore interface {
+	ClaimDueDeliveries(ctx context.Context, now, leaseUntil time.Time, limit int) ([]Delivery, error)
+	RecordDeliverySuccess(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, updatedAt time.Time) error
+	RecordDeliveryFailure(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, threshold int, updatedAt time.Time) (opened bool, active bool, err error)
 }
 
 // DeliveryPolicy controls retries, circuit breaking, and delivery retention.
@@ -537,7 +572,7 @@ func (s *Service) RotateSecret(ctx context.Context, subscriptionID string, grace
 	if !ok {
 		return Subscription{}, "", scope.ErrDenied
 	}
-	sub, found, err := s.store.GetSubscription(ctx, b.Ref.TenantID, subscriptionID)
+	sub, found, err := s.store.GetSubscription(ctx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, subscriptionID)
 	if err != nil {
 		return Subscription{}, "", err
 	}
@@ -577,7 +612,7 @@ func (s *Service) Publish(ctx context.Context, eventName string, payload json.Ra
 	if _, exists := s.registry.Get(eventName); !exists {
 		return 0, fmt.Errorf("%w: unknown event %q", ErrInvalid, eventName)
 	}
-	subs, err := s.store.FindActiveSubscriptions(ctx, b.Ref.TenantID, eventName)
+	subs, err := s.store.FindActiveSubscriptions(ctx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, eventName)
 	if err != nil {
 		return 0, err
 	}
@@ -588,6 +623,8 @@ func (s *Service) Publish(ctx context.Context, eventName string, payload json.Ra
 			ID:             "msg_" + rand.Text(),
 			SubscriptionID: sub.ID,
 			TenantID:       sub.TenantID,
+			ScopeKind:      sub.ScopeKind,
+			ScopeID:        sub.ScopeID,
 			EventName:      eventName,
 			Payload:        append(json.RawMessage(nil), payload...),
 			Status:         DeliveryPending,
@@ -605,11 +642,11 @@ func (s *Service) Publish(ctx context.Context, eventName string, payload json.Ra
 
 // DispatchReport summarizes one batch of webhook delivery attempts.
 type DispatchReport struct {
-	Attempted      int
-	Succeeded      int
-	Retried        int
-	Dead           int
-	CircuitOpened  int
+	Attempted     int
+	Succeeded     int
+	Retried       int
+	Dead          int
+	CircuitOpened int
 }
 
 // DeliverDue sends signed HTTP POST requests for due deliveries, handling
@@ -621,16 +658,36 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 	if limit <= 0 {
 		limit = 50
 	}
-	now := s.now().UTC()
-	due, err := s.store.ListDueDeliveries(ctx, now, limit)
+	claimNow := s.now().UTC()
+	leaseDur := 30 * time.Second
+	if s.client != nil && s.client.Timeout > 0 && s.client.Timeout*2 > leaseDur {
+		leaseDur = s.client.Timeout * 2
+	}
+	leaseStore, hasLease := s.store.(LeaseStore)
+	var due []Delivery
+	var err error
+	if hasLease {
+		due, err = leaseStore.ClaimDueDeliveries(ctx, claimNow, claimNow.Add(leaseDur), limit)
+	} else {
+		due, err = s.store.ListDueDeliveries(ctx, claimNow, limit)
+	}
 	if err != nil {
 		return DispatchReport{}, err
 	}
 	var rep DispatchReport
 	for _, del := range due {
 		rep.Attempted++
-		sub, found, err := s.store.GetSubscription(ctx, del.TenantID, del.SubscriptionID)
-		if err != nil || !found || !sub.Active {
+		now := s.now().UTC()
+		sub, found, err := s.store.GetSubscription(ctx, del.TenantID, del.ScopeKind, del.ScopeID, del.SubscriptionID)
+		if err != nil {
+			// Transient lookup failure: retry with backoff instead of marking permanently dead!
+			del.LastError = "transient subscription lookup error"
+			del.NextAttemptAt = now.Add(s.policy.BaseBackoff)
+			_ = s.store.UpdateDelivery(ctx, del)
+			rep.Retried++
+			continue
+		}
+		if !found || !sub.Active {
 			del.Status = DeliveryDead
 			del.LastError = "subscription inactive or removed"
 			t := now
@@ -641,18 +698,21 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 		}
 
 		statusCode, sendErr := s.sendSigned(ctx, sub, del, now)
+		doneAt := s.now().UTC()
 		del.Attempts++
 		del.LastHTTPStatus = statusCode
 
 		if sendErr == nil && statusCode >= 200 && statusCode < 300 {
 			del.Status = DeliverySucceeded
 			del.LastError = ""
-			t := now
+			t := doneAt
 			del.CompletedAt = &t
 			_ = s.store.UpdateDelivery(ctx, del)
-			if sub.ConsecutiveFailures > 0 {
+			if hasLease {
+				_ = leaseStore.RecordDeliverySuccess(ctx, sub.TenantID, sub.ScopeKind, sub.ScopeID, sub.ID, doneAt)
+			} else if sub.ConsecutiveFailures > 0 {
 				sub.ConsecutiveFailures = 0
-				sub.UpdatedAt = now
+				sub.UpdatedAt = doneAt
 				_ = s.store.UpdateSubscription(ctx, sub)
 			}
 			rep.Succeeded++
@@ -665,27 +725,46 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 			del.LastError = fmt.Sprintf("http status %d", statusCode)
 		}
 
-		// Update subscription circuit breaker.
-		sub.ConsecutiveFailures++
-		sub.UpdatedAt = now
-		if sub.ConsecutiveFailures >= s.policy.CircuitBreakerThreshold {
-			sub.Active = false
-			sub.DisabledReason = "circuit_breaker"
-			rep.CircuitOpened++
+		// Update subscription circuit breaker atomically without clobbering secrets.
+		subActive := sub.Active
+		if hasLease {
+			opened, stillActive, recErr := leaseStore.RecordDeliveryFailure(ctx, sub.TenantID, sub.ScopeKind, sub.ScopeID, sub.ID, s.policy.CircuitBreakerThreshold, doneAt)
+			if recErr == nil {
+				subActive = stillActive
+				if opened {
+					rep.CircuitOpened++
+				}
+			}
+		} else {
+			sub.ConsecutiveFailures++
+			sub.UpdatedAt = doneAt
+			if sub.ConsecutiveFailures >= s.policy.CircuitBreakerThreshold {
+				sub.Active = false
+				sub.DisabledReason = "circuit_breaker"
+				rep.CircuitOpened++
+			}
+			subActive = sub.Active
+			_ = s.store.UpdateSubscription(ctx, sub)
 		}
-		_ = s.store.UpdateSubscription(ctx, sub)
 
-		if del.Attempts >= s.policy.MaxAttempts || !sub.Active {
+		if del.Attempts >= s.policy.MaxAttempts || !subActive {
 			del.Status = DeliveryDead
-			t := now
+			t := doneAt
 			del.CompletedAt = &t
 			rep.Dead++
 		} else {
-			backoff := s.policy.BaseBackoff << (del.Attempts - 1)
+			shift := del.Attempts - 1
+			if shift < 0 {
+				shift = 0
+			}
+			if shift > 30 {
+				shift = 30
+			}
+			backoff := s.policy.BaseBackoff << uint(shift)
 			if backoff <= 0 || backoff > s.policy.MaxBackoff {
 				backoff = s.policy.MaxBackoff
 			}
-			del.NextAttemptAt = now.Add(backoff)
+			del.NextAttemptAt = doneAt.Add(backoff)
 			rep.Retried++
 		}
 		_ = s.store.UpdateDelivery(ctx, del)

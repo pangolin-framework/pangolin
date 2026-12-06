@@ -72,11 +72,13 @@ func TestObjectTagsShareLinkBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Internal DataAccessScope sees only "doc-internal"; "doc-shared" requires sharelink grant!
+	// Internal DataAccessScope sees "doc-internal" (plus "doc-shared" during owner setup);
+	// once visibility is restricted for external viewers, "doc-shared" requires a sharelink grant!
+	docSharedInternalVisible := true
 	baseFilter := func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) {
 		var out []string
 		for _, id := range req.CandidateIDs {
-			if id == "doc-internal" {
+			if id == "doc-internal" || (id == "doc-shared" && docSharedInternalVisible) {
 				out = append(out, id)
 			}
 		}
@@ -100,6 +102,7 @@ func TestObjectTagsShareLinkBridge(t *testing.T) {
 	if err := otSvc.AssignTags(ctx, "doc", "doc-shared", []string{tag.ID}); err != nil {
 		t.Fatal(err)
 	}
+	docSharedInternalVisible = false
 
 	// Without share grant, only doc-internal is visible.
 	page1, err := otSvc.Search(ctx, objecttags.SearchRequest{TagIDs: []string{tag.ID}})
@@ -135,5 +138,39 @@ func TestObjectTagsShareLinkBridge(t *testing.T) {
 	page2, err := otSvc.Search(sharedCtx, objecttags.SearchRequest{TagIDs: []string{tag.ID}})
 	if err != nil || page2.Total != 2 {
 		t.Fatalf("with grant expected 2 hits, got %+v %v", page2, err)
+	}
+
+	// Cross-owner grant MUST NOT enable CrossBoundaryAccessScope or widen VisibleFilter!
+	ctxT2 := scopedCtx(t, "t2")
+	forgedCtx := otsl.WithGrant(ctxT2, grant) // t1 grant attached to t2 context
+	if rs, err := bridge.ResolveReadSource(forgedCtx, "doc"); err != nil || rs != objecttags.DataAccessScope {
+		t.Fatalf("cross-owner grant must stay DataAccessScope, got %v %v", rs, err)
+	}
+	if rs, err := bridge.ResolveReadSource(otsl.WithGrant(context.Background(), grant), "doc"); err != nil || rs != objecttags.DataAccessScope {
+		t.Fatalf("unscoped ctx with grant must stay DataAccessScope, got %v %v", rs, err)
+	}
+
+	// Non-read action grant (e.g. "delete") MUST NOT enable CrossBoundaryAccessScope or widen VisibleFilter!
+	writeGrant := grant
+	writeGrant.Action = "delete"
+	writeCtx := otsl.WithGrant(ctx, writeGrant)
+	if rs, err := bridge.ResolveReadSource(writeCtx, "doc"); err != nil || rs != objecttags.DataAccessScope {
+		t.Fatalf("delete-action grant must stay DataAccessScope, got %v %v", rs, err)
+	}
+	wrapped := bridge.WrapVisibleFilter(baseFilter)
+	vis, err := wrapped(writeCtx, objecttags.VisibilityRequest{
+		Owner:        grant.Owner,
+		ObjectType:   "doc",
+		CandidateIDs: []string{"doc-internal", "doc-shared"},
+		ReadSource:   objecttags.DataAccessScope | objecttags.CrossBoundaryAccessScope,
+	})
+	if err != nil || len(vis) != 1 || vis[0] != "doc-internal" {
+		t.Fatalf("delete-action grant must not widen WrapVisibleFilter: %v %v", vis, err)
+	}
+	// View / List actions are permitted read actions.
+	viewGrant := grant
+	viewGrant.Action = "view"
+	if rs, err := bridge.ResolveReadSource(otsl.WithGrant(ctx, viewGrant), "doc"); err != nil || rs&objecttags.CrossBoundaryAccessScope == 0 {
+		t.Fatalf("view-action grant should enable CrossBoundaryAccessScope, got %v %v", rs, err)
 	}
 }

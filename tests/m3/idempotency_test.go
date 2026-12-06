@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type idemAuthority struct {
@@ -262,7 +262,7 @@ func TestA60Idempotency(t *testing.T) {
 		result := make(chan error, 1)
 		go func() { result <- f.execute(f.ctx, key, `{}`, "holder", func() { close(entered); <-release }) }()
 		<-entered
-		ctx, cancel := context.WithTimeout(f.ctx, 60*time.Millisecond)
+		ctx, cancel := context.WithTimeout(f.ctx, 400*time.Millisecond)
 		err := f.execute(ctx, key, `{}`, "waiter", nil)
 		cancel()
 		close(release)

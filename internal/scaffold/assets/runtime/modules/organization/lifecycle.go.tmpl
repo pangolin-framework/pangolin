@@ -16,6 +16,9 @@ func (s *Store) JoinAsOwner(ctx context.Context, c contracts.Command) error {
 		return scope.ErrInvalid
 	}
 	_, err := s.run(ctx, c.Target.TenantID, "enterprise.organization.join-as-owner", c.IdempotencyKey, c, func(work context.Context, b scope.ScopeBinding) (any, error) {
+		if !validUserPrincipal(b.Principal) {
+			return nil, scope.ErrDenied
+		}
 		if err := lockTarget(work, c); err != nil {
 			return nil, err
 		}
@@ -70,7 +73,7 @@ func (s *Store) activeTarget(ctx context.Context, ref scope.ScopeRef) error {
 	var scopeState, orgState string
 	var validOwners int
 	q := fmt.Sprintf(
-		"SELECT c.state,o.state,(SELECT COUNT(*) FROM %s own JOIN %s tm ON tm.tenant_id=own.tenant_id AND tm.principal_kind=own.principal_kind AND tm.principal_id=own.principal_id WHERE own.tenant_id=c.tenant_id AND own.scope_kind=c.scope_kind AND own.scope_id=c.scope_id AND own.state='active' AND tm.state='active') FROM %s c JOIN %s o ON o.tenant_id=c.tenant_id AND o.id=c.scope_id WHERE c.tenant_id=%s AND c.scope_kind=%s AND c.scope_id=%s",
+		"SELECT c.state,o.state,(SELECT COUNT(*) FROM %s own JOIN %s tm ON tm.tenant_id=own.tenant_id AND tm.principal_kind=own.principal_kind AND tm.principal_id=own.principal_id WHERE own.tenant_id=c.tenant_id AND own.scope_kind=c.scope_kind AND own.scope_id=c.scope_id AND own.principal_kind='user' AND own.state='active' AND tm.state='active') FROM %s c JOIN %s o ON o.tenant_id=c.tenant_id AND o.id=c.scope_id WHERE c.tenant_id=%s AND c.scope_kind=%s AND c.scope_id=%s",
 		oe.tbl("pangolin_organization", "owners"),
 		oe.tbl("pangolin_security", "tenant_memberships"),
 		oe.tbl("pangolin", "resource_scopes"),
@@ -93,7 +96,7 @@ func (s *Store) activeTarget(ctx context.Context, ref scope.ScopeRef) error {
 // Recover establishes a new effective owner after Tenant revocation. It requires
 // dedicated Tenant recovery permission and records Audit/Outbox atomically.
 func (s *Store) Recover(ctx context.Context, c contracts.Command, p scope.PrincipalRef) error {
-	if !commandValid(c) || !validPrincipal(p) {
+	if !commandValid(c) || !validUserPrincipal(p) {
 		return scope.ErrInvalid
 	}
 	_, err := s.run(ctx, c.Target.TenantID, "tenant.scope.recover", c.IdempotencyKey, recoveryInput{c, p}, func(work context.Context, b scope.ScopeBinding) (any, error) {

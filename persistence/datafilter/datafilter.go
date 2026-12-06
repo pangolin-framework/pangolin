@@ -130,9 +130,18 @@ func isProtectedType(t reflect.Type, visited map[reflect.Type]bool) bool {
 	}
 	visited[t] = true
 
-	// 1. Exact registered protected type identity.
+	// 1. Exact registered protected type identity or implementation of any
+	// registered non-empty protected interface.
 	protectedMu.RLock()
 	_, registered := protectedTypes[t]
+	if !registered {
+		for p := range protectedTypes {
+			if p.Kind() == reflect.Interface && p.NumMethod() > 0 && implementsContract(t, p) {
+				registered = true
+				break
+			}
+		}
+	}
 	protectedMu.RUnlock()
 	if registered {
 		return true

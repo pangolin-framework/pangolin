@@ -14,6 +14,7 @@ import (
 	"time"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -62,6 +63,86 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	}, nil
 }
 
+type sqlRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdRows struct{ *sql.Rows }
+
+func (r stdRows) Close() { _ = r.Rows.Close() }
+
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryExec interface {
+	exec(ctx context.Context, query string, args ...any) (int64, error)
+	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryRow(ctx context.Context, query string, args ...any) dbport.Row
+}
+
+type uowExec struct{ ex dbport.Executor }
+
+func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.ex.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
+
+func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.ex.QueryRow(ctx, query, args...)
+}
+
+type stdExec struct{ db sqlDBLike }
+
+func (e stdExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	rows, err := e.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.db.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
+	ex, err := dbport.Current(ctx)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		return uowExec{ex: ex}, true, nil
+	}
+	if !errors.Is(err, uow.ErrRequired) {
+		return nil, false, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, false, cerr
+	}
+	return stdExec{db: s.DB}, false, nil
+}
+
 func (s *Store) now() time.Time {
 	if s.Clock != nil {
 		return s.Clock().UTC()
@@ -91,15 +172,57 @@ func boolParam(d dbport.Dialect, b bool) any {
 	return 0
 }
 
+func mergeUserDecision(current, next policy.Decision) policy.Decision {
+	if current == policy.Deny || next == policy.Deny {
+		return policy.Deny
+	}
+	if current == policy.Allow || next == policy.Allow {
+		return policy.Allow
+	}
+	return policy.Abstain
+}
+
+func isForeignKeyViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqlState interface{ SQLState() string }
+	if errors.As(err, &sqlState) && sqlState.SQLState() == "23503" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlstate 23503") ||
+		strings.Contains(msg, "violates foreign key constraint") ||
+		strings.Contains(msg, "foreign key constraint failed") ||
+		strings.Contains(msg, "sqlite_constraint_foreignkey") ||
+		strings.Contains(msg, "error 1451") ||
+		strings.Contains(msg, "error 1452") ||
+		strings.Contains(msg, "a foreign key constraint fails")
+}
+
+func (s *Store) upsertGrantSQL(d dbport.Dialect) string {
+	if d.Engine == dbport.EngineMySQL {
+		return fmt.Sprintf(
+			"INSERT INTO %s(tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision, updated_at) VALUES(%s) ON DUPLICATE KEY UPDATE decision = VALUES(decision), updated_at = VALUES(updated_at)",
+			s.grantsTable(), d.Placeholders(1, 8),
+		)
+	}
+	return fmt.Sprintf(
+		"INSERT INTO %s(tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision, updated_at) VALUES(%s) ON CONFLICT (tenant_id, scope_kind, scope_id, provider, provider_key, permission) DO UPDATE SET decision = EXCLUDED.decision, updated_at = EXCLUDED.updated_at",
+		s.grantsTable(), d.Placeholders(1, 8),
+	)
+}
+
 // SetGrant inserts, updates, or deletes (when Decision == Abstain) one grant.
 func (s *Store) SetGrant(ctx context.Context, g policy.Grant) error {
 	if s == nil || s.DB == nil || ctx == nil {
 		return policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := policy.ValidateGrant(g); err != nil {
 		return err
 	}
-	if err := policy.ValidateGrant(g); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
@@ -110,50 +233,17 @@ func (s *Store) SetGrant(ctx context.Context, g policy.Grant) error {
 			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 			d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 		)
-		_, err := s.DB.ExecContext(ctx, delSQL, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission)
+		_, err := exec.exec(ctx, delSQL, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission)
 		return err
 	}
 
-	now := s.now()
-	ts := dbport.TimestampParam(d, now)
-	//archguard:allow-raw-sql reason=infrastructure permission grant upsert outside business UOW
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	updSQL := fmt.Sprintf(
-		"UPDATE %s SET decision = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND provider = %s AND provider_key = %s AND permission = %s",
-		s.grantsTable(),
-		d.Placeholder(1), d.Placeholder(2),
-		d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
-		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
+	ts := dbport.TimestampParam(d, s.now())
+	upsertSQL := s.upsertGrantSQL(d)
+	_, err = exec.exec(ctx, upsertSQL,
+		g.Scope.TenantID, g.Scope.Kind, g.Scope.ID,
+		string(g.Provider), g.ProviderKey, g.Permission, g.Decision.String(), ts,
 	)
-	res, err := tx.ExecContext(ctx, updSQL, g.Decision.String(), ts, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission)
-	if err != nil {
-		return err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		insSQL := fmt.Sprintf(
-			"INSERT INTO %s(tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision, updated_at) VALUES(%s)",
-			s.grantsTable(), d.Placeholders(1, 8),
-		)
-		if _, err := tx.ExecContext(ctx, insSQL, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission, g.Decision.String(), ts); err != nil {
-			if !dbport.IsUniqueViolation(err) {
-				return err
-			}
-			// Row already existed with identical decision (MySQL RowsAffected == 0).
-			if _, updErr := tx.ExecContext(ctx, updSQL, g.Decision.String(), ts, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission); updErr != nil {
-				return updErr
-			}
-		}
-	}
-	return tx.Commit()
+	return err
 }
 
 // ListGrants lists grants matching target scope and optional provider/key filters.
@@ -161,11 +251,12 @@ func (s *Store) ListGrants(ctx context.Context, target scope.ScopeRef, provider 
 	if s == nil || s.DB == nil || ctx == nil {
 		return nil, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if provider != "" && !provider.Valid() {
 		return nil, policy.ErrInvalid
+	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
 	}
 	d := s.Dialect.Effective()
 	var conds []string
@@ -189,7 +280,7 @@ func (s *Store) ListGrants(ctx context.Context, target scope.ScopeRef, provider 
 		"SELECT tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision, updated_at FROM %s WHERE %s ORDER BY provider ASC, provider_key ASC, permission ASC",
 		s.grantsTable(), strings.Join(conds, " AND "),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, args...)
+	rows, err := exec.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +293,15 @@ func (s *Store) ListGrants(ctx context.Context, target scope.ScopeRef, provider 
 		)
 		if err := rows.Scan(&tid, &sk, &sid, &prov, &pkey, &perm, &dec, &updatedRaw); err != nil {
 			return nil, err
+		}
+		if tid != target.TenantID || sk != target.Kind || sid != target.ID {
+			continue
+		}
+		if provider != "" && policy.ProviderKind(prov) != provider {
+			continue
+		}
+		if providerKey != "" && pkey != providerKey {
+			continue
 		}
 		decision, err := policy.ParseDecision(dec)
 		if err != nil {
@@ -232,16 +332,17 @@ func (s *Store) SnapshotRules(ctx context.Context, target scope.ScopeRef, princi
 	if s == nil || s.DB == nil || ctx == nil || permission == "" || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return policy.Rules{}, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return policy.Rules{}, err
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT tenant_id, scope_kind, scope_id, provider, provider_key, decision FROM %s WHERE permission = %s AND ((tenant_id = %s AND scope_kind = %s AND scope_id = %s) OR (tenant_id = '' AND scope_kind = '' AND scope_id = '' AND provider = 'system' AND provider_key = 'system'))",
+		"SELECT tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision FROM %s WHERE permission = %s AND ((tenant_id = %s AND scope_kind = %s AND scope_id = %s) OR (tenant_id = '' AND scope_kind = '' AND scope_id = '' AND provider = 'system' AND provider_key = 'system'))",
 		s.grantsTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, permission, target.TenantID, target.Kind, target.ID)
+	rows, err := exec.query(ctx, query, permission, target.TenantID, target.Kind, target.ID)
 	if err != nil {
 		return policy.Rules{}, err
 	}
@@ -252,37 +353,45 @@ func (s *Store) SnapshotRules(ctx context.Context, target scope.ScopeRef, princi
 		roleSet[rid] = true
 	}
 	canonicalPrincipal := policy.PrincipalKey(principal)
-	var (
-		rules           policy.Rules
-		hasCanonicalUsr bool
-	)
+	var rules policy.Rules
 	for rows.Next() {
-		var tid, sk, sid, prov, pkey, dec string
-		if err := rows.Scan(&tid, &sk, &sid, &prov, &pkey, &dec); err != nil {
+		var tid, sk, sid, prov, pkey, perm, dec string
+		if err := rows.Scan(&tid, &sk, &sid, &prov, &pkey, &perm, &dec); err != nil {
 			return policy.Rules{}, err
+		}
+		if perm != permission {
+			continue
 		}
 		decision, err := policy.ParseDecision(dec)
 		if err != nil {
 			return policy.Rules{}, err
 		}
+		isTargetScope := tid == target.TenantID && sk == target.Kind && sid == target.ID
+		isSystemScope := tid == "" && sk == "" && sid == ""
 		switch policy.ProviderKind(prov) {
 		case policy.ProviderUser:
-			if pkey == canonicalPrincipal {
-				rules.User = decision
-				hasCanonicalUsr = true
-			} else if pkey == principal.ID && !hasCanonicalUsr {
-				rules.User = decision
+			if !isTargetScope {
+				continue
+			}
+			if pkey == canonicalPrincipal || (principal.Kind == "user" && pkey == principal.ID) {
+				rules.User = mergeUserDecision(rules.User, decision)
 			}
 		case policy.ProviderRole:
+			if !isTargetScope {
+				continue
+			}
 			if roleSet[pkey] {
 				rules.Roles = append(rules.Roles, decision)
 			}
 		case policy.ProviderTenant:
+			if !isTargetScope {
+				continue
+			}
 			if pkey == target.TenantID {
 				rules.Tenant = decision
 			}
 		case policy.ProviderSystem:
-			if tid == "" && sk == "" && sid == "" && pkey == "system" {
+			if isSystemScope && pkey == "system" {
 				rules.System = decision
 			}
 		}
@@ -298,7 +407,8 @@ func (s *Store) CreateRole(ctx context.Context, r policy.Role) (policy.Role, err
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(r.Scope) != nil || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Name) == "" {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return policy.Role{}, err
 	}
 	r.ID = strings.TrimSpace(r.ID)
@@ -313,7 +423,7 @@ func (s *Store) CreateRole(ctx context.Context, r policy.Role) (policy.Role, err
 		s.rolesTable(), d.Placeholders(1, 11),
 	)
 	ts := dbport.TimestampParam(d, now)
-	if _, err := s.DB.ExecContext(ctx, insSQL,
+	if _, err := exec.exec(ctx, insSQL,
 		r.Scope.TenantID, r.Scope.Kind, r.Scope.ID,
 		r.ID, r.Name, strings.ToLower(r.Name), r.Description,
 		boolParam(d, r.IsStatic), r.Version, ts, ts,
@@ -331,7 +441,8 @@ func (s *Store) UpdateRole(ctx context.Context, r policy.Role, expectedVersion i
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(r.Scope) != nil || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Name) == "" || expectedVersion <= 0 {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return policy.Role{}, err
 	}
 	r.ID = strings.TrimSpace(r.ID)
@@ -355,7 +466,7 @@ func (s *Store) UpdateRole(ctx context.Context, r policy.Role, expectedVersion i
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9), d.Placeholder(10),
 	)
-	res, err := s.DB.ExecContext(ctx, updSQL,
+	affected, err := exec.exec(ctx, updSQL,
 		r.Name, strings.ToLower(r.Name), r.Description, nextVersion, dbport.TimestampParam(d, now),
 		r.Scope.TenantID, r.Scope.Kind, r.Scope.ID, r.ID, expectedVersion,
 	)
@@ -363,10 +474,6 @@ func (s *Store) UpdateRole(ctx context.Context, r policy.Role, expectedVersion i
 		if dbport.IsUniqueViolation(err) {
 			return policy.Role{}, fmt.Errorf("%w: %w", policy.ErrConflict, err)
 		}
-		return policy.Role{}, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
 		return policy.Role{}, err
 	}
 	if affected == 0 {
@@ -385,23 +492,39 @@ func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID st
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
 		return err
 	}
-	d := s.Dialect.Effective()
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.deleteRoleWith(ctx, exec, target, roleID)
+	}
 	//archguard:allow-raw-sql reason=infrastructure permission store atomic role deletion outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.deleteRoleWith(ctx, stdExec{db: tx}, target, roleID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) deleteRoleWith(ctx context.Context, exec queryExec, target scope.ScopeRef, roleID string) error {
+	d := s.Dialect.Effective()
 	var staticRaw any
 	selSQL := fmt.Sprintf(
 		"SELECT is_static FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
 		s.rolesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	if err := tx.QueryRowContext(ctx, selSQL, target.TenantID, target.Kind, target.ID, roleID).Scan(&staticRaw); err != nil {
+	if d.Engine == dbport.EnginePostgres || d.Engine == dbport.EngineMySQL {
+		selSQL += " FOR UPDATE"
+	}
+	if err := exec.queryRow(ctx, selSQL, target.TenantID, target.Kind, target.ID, roleID).Scan(&staticRaw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return policy.ErrNotFound
 		}
@@ -420,7 +543,7 @@ func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID st
 		"SELECT COUNT(*) FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
 		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	if err := tx.QueryRowContext(ctx, cntSQL, target.TenantID, target.Kind, target.ID, roleID).Scan(&assignedCount); err != nil {
+	if err := exec.queryRow(ctx, cntSQL, target.TenantID, target.Kind, target.ID, roleID).Scan(&assignedCount); err != nil {
 		return err
 	}
 	if assignedCount > 0 {
@@ -431,7 +554,7 @@ func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID st
 		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND provider = 'role' AND provider_key = %s",
 		s.grantsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	if _, err := tx.ExecContext(ctx, delGrantsSQL, target.TenantID, target.Kind, target.ID, roleID); err != nil {
+	if _, err := exec.exec(ctx, delGrantsSQL, target.TenantID, target.Kind, target.ID, roleID); err != nil {
 		return err
 	}
 
@@ -439,10 +562,13 @@ func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID st
 		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
 		s.rolesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	if _, err := tx.ExecContext(ctx, delRoleSQL, target.TenantID, target.Kind, target.ID, roleID); err != nil {
+	if _, err := exec.exec(ctx, delRoleSQL, target.TenantID, target.Kind, target.ID, roleID); err != nil {
+		if isForeignKeyViolation(err) {
+			return fmt.Errorf("%w: %w", policy.ErrRoleInUse, err)
+		}
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func scanRole(scanner interface{ Scan(...any) error }) (policy.Role, error) {
@@ -487,7 +613,8 @@ func (s *Store) GetRole(ctx context.Context, target scope.ScopeRef, roleID strin
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return policy.Role{}, err
 	}
 	d := s.Dialect.Effective()
@@ -495,7 +622,14 @@ func (s *Store) GetRole(ctx context.Context, target scope.ScopeRef, roleID strin
 		"SELECT tenant_id, scope_kind, scope_id, role_id, name, description, is_static, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
 		s.rolesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	return scanRole(s.DB.QueryRowContext(ctx, query, target.TenantID, target.Kind, target.ID, roleID))
+	role, err := scanRole(exec.queryRow(ctx, query, target.TenantID, target.Kind, target.ID, roleID))
+	if err != nil {
+		return policy.Role{}, err
+	}
+	if role.Scope != target || role.ID != roleID {
+		return policy.Role{}, policy.ErrNotFound
+	}
+	return role, nil
 }
 
 // ListRoles lists all roles inside target sorted by Name, ID.
@@ -503,7 +637,8 @@ func (s *Store) ListRoles(ctx context.Context, target scope.ScopeRef) ([]policy.
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
 		return nil, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return nil, err
 	}
 	d := s.Dialect.Effective()
@@ -511,7 +646,7 @@ func (s *Store) ListRoles(ctx context.Context, target scope.ScopeRef) ([]policy.
 		"SELECT tenant_id, scope_kind, scope_id, role_id, name, description, is_static, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY name ASC, role_id ASC",
 		s.rolesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, target.TenantID, target.Kind, target.ID)
+	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -522,6 +657,9 @@ func (s *Store) ListRoles(ctx context.Context, target scope.ScopeRef) ([]policy.
 		if err != nil {
 			return nil, err
 		}
+		if r.Scope != target {
+			continue
+		}
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -530,26 +668,48 @@ func (s *Store) ListRoles(ctx context.Context, target scope.ScopeRef) ([]policy.
 	return out, nil
 }
 
+func (s *Store) assignRoleSQL(d dbport.Dialect) string {
+	if d.Engine == dbport.EngineMySQL {
+		return fmt.Sprintf(
+			"INSERT INTO %s(tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, assigned_at) VALUES(%s)",
+			s.assignmentsTable(), d.Placeholders(1, 7),
+		)
+	}
+	return fmt.Sprintf(
+		"INSERT INTO %s(tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, assigned_at) VALUES(%s) ON CONFLICT (tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id) DO NOTHING",
+		s.assignmentsTable(), d.Placeholders(1, 7),
+	)
+}
+
 // AssignRole idempotently assigns a role to a principal in the same exact scope.
 func (s *Store) AssignRole(ctx context.Context, a policy.RoleAssignment) error {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(a.Scope) != nil || strings.TrimSpace(a.RoleID) == "" || a.Principal.ID == "" || (a.Principal.Kind != "user" && a.Principal.Kind != "service") {
 		return policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return err
 	}
 	if _, err := s.GetRole(ctx, a.Scope, a.RoleID); err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
-	cols := []string{"tenant_id", "scope_kind", "scope_id", "principal_kind", "principal_id", "role_id", "assigned_at"}
-	query := d.InsertIgnoreSQL(s.assignmentsTable(), cols)
-	_, err := s.DB.ExecContext(ctx, query,
+	query := s.assignRoleSQL(d)
+	_, err = exec.exec(ctx, query,
 		a.Scope.TenantID, a.Scope.Kind, a.Scope.ID,
 		a.Principal.Kind, a.Principal.ID, a.RoleID,
 		dbport.TimestampParam(d, s.now()),
 	)
-	return err
+	if err != nil {
+		if d.Engine == dbport.EngineMySQL && dbport.IsUniqueViolation(err) {
+			return nil
+		}
+		if isForeignKeyViolation(err) {
+			return fmt.Errorf("%w: %w", policy.ErrNotFound, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // UnassignRole removes a role assignment from a principal.
@@ -557,7 +717,8 @@ func (s *Store) UnassignRole(ctx context.Context, target scope.ScopeRef, princip
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" || principal.ID == "" {
 		return policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
@@ -567,7 +728,7 @@ func (s *Store) UnassignRole(ctx context.Context, target scope.ScopeRef, princip
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	_, err := s.DB.ExecContext(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, roleID)
+	_, err = exec.exec(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, roleID)
 	return err
 }
 
@@ -576,26 +737,30 @@ func (s *Store) PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, pri
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return nil, policy.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return nil, err
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s ORDER BY role_id ASC",
+		"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s ORDER BY role_id ASC",
 		s.assignmentsTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID)
+	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var rid string
-		if err := rows.Scan(&rid); err != nil {
+		var tid, sk, sid, pk, pid, rid string
+		if err := rows.Scan(&tid, &sk, &sid, &pk, &pid, &rid); err != nil {
 			return nil, err
+		}
+		if tid != target.TenantID || sk != target.Kind || sid != target.ID || pk != principal.Kind || pid != principal.ID {
+			continue
 		}
 		out = append(out, rid)
 	}

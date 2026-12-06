@@ -345,6 +345,21 @@ func (s *Service) openValue(ctx context.Context, d Definition, layer Layer, stor
 	return json.RawMessage(plain), nil
 }
 
+type detailedCapable interface {
+	supportsDetailed() bool
+}
+
+func isDetailedProvider(p Provider) bool {
+	dp, ok := p.(DetailedProvider)
+	if !ok {
+		return false
+	}
+	if dc, ok := dp.(detailedCapable); ok {
+		return dc.supportsDetailed()
+	}
+	return true
+}
+
 func (s *Service) isLocked(key string) bool {
 	if s.lockedKeys[key] {
 		return true
@@ -454,7 +469,13 @@ func (s *Service) Inspect(ctx context.Context, key string) (Inspection, error) {
 		if err != nil {
 			return Inspection{}, err
 		}
-		ds = DetailedSnapshot{Version: snap.Version, ByLayer: map[Layer]json.RawMessage{}}
+		byLayer := make(map[Layer]json.RawMessage, len(snap.Values))
+		for i, v := range snap.Values {
+			if i < len(o.addrs) {
+				byLayer[o.addrs[i]] = append(json.RawMessage(nil), v...)
+			}
+		}
+		ds = DetailedSnapshot{Version: snap.Version, ByLayer: byLayer}
 	}
 	locked := ds.Locked || s.isLocked(key)
 
@@ -465,12 +486,14 @@ func (s *Service) Inspect(ctx context.Context, key string) (Inspection, error) {
 		return append(json.RawMessage(nil), val...)
 	}
 
-	chain := make([]ChainEntry, 0, len(o.names))
+	chain := make([]ChainEntry, 0, len(o.names)+1)
+	hasConfigLayer := false
 	addrIdx := 0
 	for _, name := range o.names {
 		entry := ChainEntry{Layer: name}
 		switch name {
 		case LayerConfig:
+			hasConfigLayer = true
 			if ds.ConfigFound {
 				if validateDefinitionValue(d, ds.ConfigValue) != nil {
 					return Inspection{}, ErrInvalid
@@ -500,6 +523,17 @@ func (s *Service) Inspect(ctx context.Context, key string) (Inspection, error) {
 			}
 		}
 		chain = append(chain, entry)
+	}
+	if locked && ds.ConfigFound && !hasConfigLayer {
+		if validateDefinitionValue(d, ds.ConfigValue) != nil {
+			return Inspection{}, ErrInvalid
+		}
+		chain = append([]ChainEntry{{
+			Layer:   LayerConfig,
+			Defined: true,
+			Value:   mask(ds.ConfigValue),
+			Locked:  true,
+		}}, chain...)
 	}
 
 	// Determine the winning Active layer.
@@ -631,10 +665,10 @@ func (s *Service) putLayerInternal(ctx context.Context, layer Layer, key string,
 }
 
 func (s *Service) readLayerPlaintext(ctx context.Context, d Definition, layer Layer) (json.RawMessage, bool, error) {
-	dp, ok := s.provider.(DetailedProvider)
-	if !ok {
-		return nil, false, nil
+	if !isDetailedProvider(s.provider) {
+		return nil, false, ErrInvalid
 	}
+	dp := s.provider.(DetailedProvider)
 	ds, err := dp.ReadDetailed(ctx, []Layer{layer}, d.Key)
 	if err != nil {
 		return nil, false, err

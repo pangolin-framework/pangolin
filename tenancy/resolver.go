@@ -7,8 +7,15 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
+	secidentity "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+func init() {
+	secidentity.RegisterContextCleaner(func(ctx context.Context) context.Context {
+		return identityVar.Clear(ctx)
+	})
+}
 
 var ErrHintConflict = errors.New("TENANT_HINT_CONFLICT")
 
@@ -101,7 +108,10 @@ func (p Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permissio
 	if !bound || current != b || b.Ref.Kind != "tenant" || scope.Validate(b.Ref) != nil {
 		return scope.ErrDenied
 	}
-	if uow.Check(ctx, false) != nil {
+	if err := uow.Check(ctx, false); err != nil {
+		if !errors.Is(err, uow.ErrRequired) {
+			return err
+		}
 		if latest, err := p.Resolve(ctx, b.Principal, b.Ref); err != nil {
 			return err
 		} else if latest != b {

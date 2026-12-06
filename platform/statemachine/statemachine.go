@@ -417,6 +417,9 @@ func (b *Builder[E, S, T]) Build() (*Definition[E, S, T], error) {
 				if r.action == nil {
 					errs = append(errs, fmt.Sprintf("state %v internal trigger %v has nil action", s, r.trigger))
 				}
+				if r.transAction != nil {
+					errs = append(errs, fmt.Sprintf("state %v internal trigger %v does not support WithAction", s, r.trigger))
+				}
 			case ruleIgnore:
 				if ignoreSeen[r.trigger] {
 					errs = append(errs, fmt.Sprintf("state %v duplicate Ignore for trigger %v", s, r.trigger))
@@ -435,10 +438,9 @@ func (b *Builder[E, S, T]) Build() (*Definition[E, S, T], error) {
 				}
 			}
 
-			if !r.hasConditions() {
-				if unguardedSeen[r.trigger] {
-					errs = append(errs, fmt.Sprintf("state %v has duplicate unguarded transition for trigger %v", s, r.trigger))
-				}
+			if unguardedSeen[r.trigger] {
+				errs = append(errs, fmt.Sprintf("state %v has transition declared after unguarded transition for trigger %v", s, r.trigger))
+			} else if !r.hasConditions() {
 				unguardedSeen[r.trigger] = true
 			}
 
@@ -663,14 +665,35 @@ func (r *Runner[E, S, T]) entityID(entity E) string {
 	return ""
 }
 
+func (r *Runner[E, S, T]) checkTenant(ctx context.Context, entity E) (scope.ScopeBinding, error) {
+	binding, hasScope := scope.Current(ctx)
+	entTenant := r.entityTenant(entity)
+	if r.def.getTenantID != nil {
+		if entTenant == "" {
+			return scope.ScopeBinding{}, fmt.Errorf("%w: entity tenant is empty", ErrTenantMismatch)
+		}
+		if !hasScope || binding.Ref.TenantID != entTenant {
+			return scope.ScopeBinding{}, fmt.Errorf("%w: entity tenant %q does not match active scope", ErrTenantMismatch, entTenant)
+		}
+	} else if entTenant != "" {
+		if !hasScope || binding.Ref.TenantID != entTenant {
+			return scope.ScopeBinding{}, fmt.Errorf("%w: entity tenant %q does not match active scope", ErrTenantMismatch, entTenant)
+		}
+	}
+	return binding, nil
+}
+
 func (r *Runner[E, S, T]) checkRule(ctx context.Context, entity E, rule *transitionRule[E, S, T]) ([]GuardFailure, error) {
 	var unmet []GuardFailure
 	for _, perm := range rule.permissions {
 		if err := policy.Require(ctx, r.authorizer, perm, nil); err != nil {
+			if !errors.Is(err, scope.ErrDenied) {
+				return nil, err
+			}
 			unmet = append(unmet, GuardFailure{
 				Guard:  "permission:" + perm,
 				Code:   "PERMISSION_DENIED",
-				Reason: err.Error(),
+				Reason: "permission denied",
 			})
 		}
 	}
@@ -711,11 +734,9 @@ func (r *Runner[E, S, T]) Fire(ctx context.Context, entity E, trigger T, opts ..
 	if !ok || !activeUOW.Options().Transactional {
 		return Transition[E, S, T]{}, fmt.Errorf("%w: transactional writable unit of work required", ErrBoundary)
 	}
-	binding, hasScope := scope.Current(ctx)
-	if entTenant := r.entityTenant(entity); entTenant != "" {
-		if !hasScope || binding.Ref.TenantID != entTenant {
-			return Transition[E, S, T]{}, fmt.Errorf("%w: entity tenant %q does not match active scope", ErrTenantMismatch, entTenant)
-		}
+	binding, err := r.checkTenant(ctx, entity)
+	if err != nil {
+		return Transition[E, S, T]{}, err
 	}
 
 	var cfg fireConfig
@@ -784,7 +805,7 @@ func (r *Runner[E, S, T]) Fire(ctx context.Context, entity E, trigger T, opts ..
 	now := r.now().UTC()
 	if matched.kind == ruleInternal {
 		if err := matched.action(ctx, entity); err != nil {
-			return Transition[E, S, T]{}, err
+			return Transition[E, S, T]{}, uow.Fail(ctx, err)
 		}
 		return Transition[E, S, T]{
 			Machine:    r.def.name,
@@ -832,14 +853,14 @@ func (r *Runner[E, S, T]) Fire(ctx context.Context, entity E, trigger T, opts ..
 
 	for _, exitFn := range spec.onExit {
 		if err := exitFn(ctx, tr); err != nil {
-			return Transition[E, S, T]{}, err
+			return Transition[E, S, T]{}, uow.Fail(ctx, err)
 		}
 	}
 
 	r.def.setState(entity, target)
 	revert := func(err error) (Transition[E, S, T], error) {
 		r.def.setState(entity, from)
-		return Transition[E, S, T]{}, err
+		return Transition[E, S, T]{}, uow.Fail(ctx, err)
 	}
 
 	if matched.transAction != nil {
@@ -876,6 +897,9 @@ func (r *Runner[E, S, T]) CanFire(ctx context.Context, entity E, trigger T) (boo
 	if ctx == nil {
 		return false, nil, fmt.Errorf("%w: nil context", ErrBoundary)
 	}
+	if _, err := r.checkTenant(ctx, entity); err != nil {
+		return false, nil, err
+	}
 	from := r.def.getState(entity)
 	spec, ok := r.def.states[from]
 	if !ok {
@@ -911,6 +935,9 @@ func (r *Runner[E, S, T]) CanFire(ctx context.Context, entity E, trigger T) (boo
 func (r *Runner[E, S, T]) PermittedTriggers(ctx context.Context, entity E) ([]TriggerInfo[S, T], error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: nil context", ErrBoundary)
+	}
+	if _, err := r.checkTenant(ctx, entity); err != nil {
+		return nil, err
 	}
 	from := r.def.getState(entity)
 	spec, ok := r.def.states[from]

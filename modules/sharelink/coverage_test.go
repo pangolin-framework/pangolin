@@ -92,4 +92,61 @@ func TestShareLinkCoverageEdges(t *testing.T) {
 	if g, err := svc.Redeem(ctx, tok, "read"); err != nil || g.ResourceID != "1" {
 		t.Fatalf("redeem via IdentityReader failed: %+v %v", g, err)
 	}
+
+	// Verify Redeem audit result labels distinguish revoked / expired / exhausted / not_found / error!
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{sharelink.ErrUsageExhausted, "exhausted"},
+		{sharelink.ErrRevoked, "revoked"},
+		{sharelink.ErrExpired, "expired"},
+		{sharelink.ErrNotFound, "not_found"},
+		{errors.New("db transient"), "error"},
+	} {
+		var gotResult string
+		stubS := consumeErrStore{
+			link: sharelink.Link{
+				ID: "l-aud", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+				ResourceType: "doc", ResourceID: "1", AllowedActions: []string{"read"},
+				AllowAnonymous: true,
+			},
+			consumeErr: tc.err,
+		}
+		audSvc, _ := sharelink.NewService(stubS, sharelink.WithAudit(auditCaptureFunc(func(_ context.Context, ev sharelink.AuditEvent) error {
+			gotResult = ev.Result
+			return nil
+		})))
+		if _, err := audSvc.Redeem(ctx, "tok", "read"); !errors.Is(err, tc.err) {
+			t.Fatalf("expected %v, got %v", tc.err, err)
+		}
+		if gotResult != tc.want {
+			t.Fatalf("audit result for %v = %q, want %q", tc.err, gotResult, tc.want)
+		}
+	}
+}
+
+type auditCaptureFunc func(context.Context, sharelink.AuditEvent) error
+
+func (f auditCaptureFunc) RecordShareLinkAudit(ctx context.Context, ev sharelink.AuditEvent) error {
+	return f(ctx, ev)
+}
+
+type consumeErrStore struct {
+	link       sharelink.Link
+	consumeErr error
+}
+
+func (c consumeErrStore) Insert(context.Context, sharelink.Link) error { return nil }
+func (c consumeErrStore) GetByTokenHash(context.Context, string) (sharelink.Link, bool, error) {
+	return c.link, true, nil
+}
+func (c consumeErrStore) ConsumeUse(context.Context, string, time.Time) (sharelink.Link, error) {
+	return sharelink.Link{}, c.consumeErr
+}
+func (c consumeErrStore) Revoke(context.Context, string, string, string, string, time.Time) error {
+	return nil
+}
+func (c consumeErrStore) ListByOwner(context.Context, string, string, string, string, string) ([]sharelink.Link, error) {
+	return nil, nil
 }

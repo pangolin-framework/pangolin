@@ -175,14 +175,15 @@ func (s *Store) DeleteOverride(ctx context.Context, tenantID, resource, locale, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Acquire meta(id=1) row lock FIRST, matching SetOverride/SetTenantTimezone lock order.
+	if _, err := s.bumpVersionTx(ctx, tx); err != nil {
+		return err
+	}
 	qDel := fmt.Sprintf(
 		"DELETE FROM %s WHERE tenant_id = %s AND resource = %s AND locale = %s AND text_key = %s",
 		s.overridesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	if _, err := tx.ExecContext(ctx, qDel, strings.TrimSpace(tenantID), strings.TrimSpace(resource), i18n.NormalizeLocale(locale), strings.TrimSpace(key)); err != nil {
-		return err
-	}
-	if _, err := s.bumpVersionTx(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()

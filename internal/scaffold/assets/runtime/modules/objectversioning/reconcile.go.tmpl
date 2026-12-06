@@ -28,13 +28,22 @@ func Reconcile[T any, K comparable](
 ) ReconcilePlan[T] {
 	curMap := make(map[K]T, len(current))
 	for _, item := range current {
-		curMap[keyFn(item)] = item
+		k := keyFn(item)
+		if existing, exists := curMap[k]; exists && isSoftDeleted != nil {
+			if !isSoftDeleted(existing) && isSoftDeleted(item) {
+				continue
+			}
+		}
+		curMap[k] = item
 	}
 	snapKeys := make(map[K]struct{}, len(snapshot))
 	var plan ReconcilePlan[T]
 
 	for _, desired := range snapshot {
 		k := keyFn(desired)
+		if _, dup := snapKeys[k]; dup {
+			continue
+		}
 		snapKeys[k] = struct{}{}
 		existing, found := curMap[k]
 		if !found {

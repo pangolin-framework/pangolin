@@ -8,7 +8,32 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.5.0** 正式リリースに対応しています（前版の `v0.2.0` と `v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.5.1** 正式リリースに対応しています（前版の `v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.5.0` から `v0.5.1` へのアップグレード：セキュリティ・正確性強化パッチと追加マイグレーション
+
+:::tip[New in v0.5.1]
+`v0.5.1` は **`v0.5.0` および `v0.1.0`–`v0.4.0` 全モジュール** を対象とした包括的なセキュリティ・正確性・7 次元テスト品質ゲート強化パッチリリースです。リリース済みの `3000001`–`4800008` マイグレーションファイルは一切変更せず、スキーマ補正はすべて後方互換な追加パッチマイグレーション **`4800009`–`4800035`** として提供されます。
+:::
+
+| 領域 | `v0.5.1` 強化ポイント | アップグレード時の注意 |
+|---|---|---|
+| **発番機と 3DB シーケンス**（`modules/serialnumber`、`platform/sequence`） | 可変幅カスタム文字盤の静的単射性証明（`AMBIGUOUS_DISK_SYMBOLS`）、DP `Start` 解析、長さプレフィックス付き `CounterKey`、96-bit `StructureHash`、3DB `int64` オーバーフロー保護、MySQL 単一文デッドロック回避、`PermissionManageGlobal`、ページネーション上限制御を追加 | **`4800009_sequence_v051.sql`**（PG Host RLS + MySQL `utf8mb4_bin`）を適用。曖昧なカスタム文字盤はコンパイル時に拒否されます |
+| **オブジェクトバージョン・タグ・Blob・ステートマシン**（`modules/objectversioning`、`modules/objecttags`、`platform/blob`、`platform/statemachine`） | バージョン管理 3 テーブルに完全な `(tenant_id, scope_kind, scope_id)` 所有者分離とネイティブ原子 `UpsertLabel` を追加。`objecttags` の読み書きで `CheckVisible` を強制。`blob` のパストラバーサル防止とコミット後削除。`statemachine` の `CanFire`/`PermittedTriggers` テナント検証と fail-closed 化 | **`4800010_objectversioning_v051.sql`** と **`4800033_blob_v051.sql`** を適用 |
+| **ワークフローと Saga**（`modules/workflow`、`modules/processmanager`） | `Suspend`/`Resume` ゲート・トランザクション状態分離・並列イベント配送・補償エラー記録を強化。`processmanager` の `ScheduleTimeout` 実 `jobs/database.Store` 連携・コミット後キャンセル・完全な Scope 所有者分離を修正 | **`4800011_workflow_v051.sql`** と **`4800012_processmanager_v051.sql`** を適用 |
+| **文脈伝播・UOW ルーティング・定義ストア・マルチ DB・拡張属性**（`transport/http/propagation`、`persistence/uow`、`persistence/tenantdb`、`platform/definitions`、`domain`） | `propagation.Middleware` を既定 fail-closed 化（ヘッダー欠損時は 401、公開混在ルートでは `AllowMissingHeader: true` を明示設定）。`NewRoutingManager` の入れ子 `Required` と `leasedTx.Commit` デッドロック／フック転送を修正。`Impersonate` 時に残存 UOW／Scope／Tenancy を自動クリア。`definitions` のネイティブ原子 UPSERT、`ExtraProperties` の `int64`/`NaN`/`Inf` 検証、`archguard` 検査を強化 | **`4800013_definitions_v051.sql`** と **`4800014_tenantdb_v051.sql`** を適用。公開ルートで `propagation.Middleware` を共用する場合は `AllowMissingHeader: true` を明示設定してください |
+| **永続化コア・認可・組織ガバナンス・認証モジュール**（`persistence/*`、`security/*`、`tenancy`、`modules/{organization,identity,apikey,deviceauth}`） | `persistence/bob` の SQL `OR` 優先度分離バグ修正、`mysql.Open` の `ClientFoundRows`/`ParseTime`/`UTC` および `sqlite` `_foreign_keys=1` 強制、`policy` Deny 優先＋PG `FORCE RLS`、`organization` の 3DB 永続 `ownerless` トリガーと `Resume()` 所有者検証、`identity` 原子 TOTP リプレイ防止・セッション版数、`oidc` SSRF／`email_verified` 検証、`apikey` 回転権限上限＋CAS、`deviceauth` `confirm_code_hash` マスクと総当たりロックアウト | **`4800015`–`4800018`**・**`4800024`–`4800025`**・**`4800027`–`4800030`** を適用。`log_bin=ON` の MySQL 8.4 で `4800017` のトリガー作成を行う場合は `SUPER` 権限または `log_bin_trust_function_creators = 1` が必要です |
+| **イベント・ジョブ／Cron・監査・SaaS・CLI**（`events/*`、`modules/realtime`、`platform/{audit,jobs,settings,i18n,features}`、`modules/{webhook,sharelink}`、`internal/scaffold`） | `audit` を `pangolin-audit-v2` 長さプレフィックスハッシュ・PG `FORCE RLS`・MySQL デッドロック回避 X-lock・CSV 注入中和へ強化。`jobs` Cron の先エンキュー化とロック順序 `Purge`、`inbox.Candidates()` の HoL ブロッキング回避、`webhook` 同一テナント内 Scope 分離と SSRF 検証、`sharelink` の UOW 参加、`i18n` のホスト依存 `Local` 拒否、`scaffold` バックアップシンボリックリンク検証 | **`4800019`–`4800023`**・**`4800026`**・**`4800031`–`4800032`**・**`4800034`–`4800035`** を適用 |
+
+### `v0.5.1` 追加パッチマイグレーション一覧（既存の `3000001`–`4800008` は不変）
+
+- **`v0.5.0` モジュールパッチ（`4800009`–`4800014`）**：`4800009_sequence_v051.sql`、`4800010_objectversioning_v051.sql`、`4800011_workflow_v051.sql`、`4800012_processmanager_v051.sql`、`4800013_definitions_v051.sql`、`4800014_tenantdb_v051.sql`
+- **テナント・Scope・組織・冪等性（`4800015`–`4800018`）**：`4800015_tenancy_v051.sql`（MySQL）、`4800016_scope_catalog_v051.sql`（MySQL）、`4800017_organization_v051.sql`（MySQL／SQLite）、`4800018_idempotency_v051.sql`（MySQL）
+- **イベント・ジョブ／Cron・監査チェーン（`4800019`–`4800023`）**：`4800019_events_v051.sql`、`4800020_jobs_v051.sql`、`4800021_jobs_cron_v051.sql`、`4800022_audit_v051.sql`（MySQL）、`4800023_audit_chain_v051.sql`
+- **キーリング・権限・設定・認証（`4800024`–`4800030`）**：`4800024_keyring_v051.sql`、`4800025_permissions_v051.sql`、`4800026_settings_v051.sql`、`4800027_identity_v051.sql`、`4800028_identity_oidc_v051.sql`、`4800029_apikey_v051.sql`、`4800030_deviceauth_v051.sql`
+- **i18n・Editions・Blob・Webhook・ShareLink（`4800031`–`4800035`）**：`4800031_i18n_v051.sql`、`4800032_editions_v051.sql`、`4800033_blob_v051.sql`、`4800034_webhook_v051.sql`、`4800035_sharelink_v051.sql`
 
 ---
 
@@ -37,8 +62,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.5.0`（または `@v0.2.0`）で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.5.1` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

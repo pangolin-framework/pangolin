@@ -439,7 +439,22 @@ func (s *session) Rollback(ctx context.Context) error {
 
 // Release is a no-op: transactional connections are finished by Commit and
 // Rollback, and the busy path is cleaned up when the work context ends.
-func (s *session) Release(context.Context) error { return nil }
+func (s *session) Release(ctx context.Context) error {
+	if !s.pooled {
+		return nil
+	}
+	if !s.mu.TryLock() {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		waitCleanup(ctx, s.scheduleCleanup())
+		if !s.mu.TryLock() {
+			return uow.ErrBusy
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
 
 // view is one executor binding of a session to a specific operation context.
 // It preserves the postgres semantics: using it with a different context is
@@ -500,10 +515,7 @@ func (v *view) Exec(ctx context.Context, query string, args ...any) (ExecResult,
 	if err != nil {
 		return ExecResult{}, v.record(err)
 	}
-	insertID, err := res.LastInsertId()
-	if err != nil {
-		return ExecResult{}, v.record(err)
-	}
+	insertID, _ := res.LastInsertId()
 	return ExecResult{RowsAffected: affected, LastInsertID: insertID}, nil
 }
 
@@ -596,16 +608,36 @@ type cursor struct {
 	err atomic.Pointer[error]
 }
 
+func (c *cursor) appendErr(err error) {
+	if err == nil {
+		return
+	}
+	for {
+		prev := c.err.Load()
+		if prev == nil {
+			if c.err.CompareAndSwap(nil, &err) {
+				return
+			}
+			continue
+		}
+		joined := errors.Join(*prev, err)
+		if c.err.CompareAndSwap(prev, &joined) {
+			return
+		}
+	}
+}
+
 func (c *cursor) Close() {
 	c.once.Do(func() {
 		// Read the true driver outcome BEFORE ending the owner: ending
 		// cancels the statement context, and Rows.awaitDone would then
 		// close the rows asynchronously with a false context error.
-		c.rows.Close()
-		if err := c.rows.Err(); err != nil {
-			c.err.Store(&err)
+		closeErr := c.rows.Close()
+		combined := errors.Join(c.rows.Err(), closeErr)
+		if combined != nil {
+			c.appendErr(combined)
+			_ = c.binding.record(combined)
 		}
-		_ = c.binding.record(c.rows.Err())
 		// Ending the owner now cancels the statement context harmlessly;
 		// the rows are already closed by the explicit Close above.
 		// Unregister before unlocking: a busy cleanup that races this
@@ -618,7 +650,8 @@ func (c *cursor) Close() {
 }
 
 func (c *cursor) Next() bool {
-	if uow.Check(c.binding.work, false) != nil {
+	if err := uow.Check(c.binding.work, false); err != nil {
+		c.err.CompareAndSwap(nil, &err)
 		c.Close()
 		return false
 	}
@@ -667,9 +700,11 @@ func (r *singleRow) Scan(dest ...any) error {
 	r.scanned = true
 	defer r.once.Do(r.binding.session.mu.Unlock)
 	if err := uow.Check(r.binding.work, false); err != nil {
-		// The view ended first; the cleanup path owns the statement.
+		// The view ended first; close the underlying *sql.Row before releasing
+		// the session lock so its driver rows cannot pin the connection.
 		r.owner.end()
 		r.binding.session.clearBusy(r.owner)
+		_ = r.row.Scan()
 		return err
 	}
 	err := r.binding.record(r.row.Scan(dest...))

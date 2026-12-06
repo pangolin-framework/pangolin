@@ -284,23 +284,31 @@ func (v *Validator) refreshKeys(ctx context.Context) bool {
 	v.fetching = done
 	v.keysMu.Unlock()
 
-	fetchCtx, cancel := context.WithTimeout(ctx, v.policy.FetchTimeout)
-	keys, err := v.fetchKeys(fetchCtx)
-	cancel()
-	fetchedAt := v.now()
-	v.keysMu.Lock()
-	v.fetching = nil
-	// An authoritative document (any error-free response whose keys member
-	// is a present array, including an empty one for withdrawal) installs
-	// here; a cancelled, timed out, failed or malformed fetch never alters
-	// the existing key set.
-	if err == nil && keys != nil {
-		v.keys = keys
-		v.keysFetchedAt = fetchedAt
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), v.policy.FetchTimeout)
+		keys, err := v.fetchKeys(fetchCtx)
+		cancel()
+		fetchedAt := v.now()
+		v.keysMu.Lock()
+		v.fetching = nil
+		// An authoritative document (any error-free response whose keys member
+		// is a present array, including an empty one for withdrawal) installs
+		// here; a timed out, failed or malformed fetch never alters the
+		// existing key set.
+		if err == nil && keys != nil {
+			v.keys = keys
+			v.keysFetchedAt = fetchedAt
+		}
+		close(done)
+		v.keysMu.Unlock()
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
 	}
-	close(done)
-	v.keysMu.Unlock()
-	return true
 }
 
 // fetchKeys performs one bounded JWKS fetch without holding the state mutex.

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pangolin-framework/pangolin/application"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -122,10 +123,11 @@ func WithStatus(code int) EndpointOption {
 // true, a missing or blank header fails with 400 MALFORMED_REQUEST before UOW admission.
 func WithIdempotencyHeader(header string, required bool) EndpointOption {
 	return func(o *endpointOptions) error {
-		if strings.TrimSpace(header) == "" {
+		trimmed := strings.TrimSpace(header)
+		if trimmed == "" {
 			return uow.ErrOptionsInvalid
 		}
-		o.idempotencyHeader = header
+		o.idempotencyHeader = trimmed
 		o.idempotencyRequired = required
 		return nil
 	}
@@ -248,8 +250,15 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 		}
 		idemKey := ""
 		if resolved.idempotencyHeader != "" {
-			idemKey = cloned.Header.Get(resolved.idempotencyHeader)
-			if resolved.idempotencyRequired && strings.TrimSpace(idemKey) == "" {
+			values := cloned.Header.Values(resolved.idempotencyHeader)
+			if len(values) > 1 {
+				fail(NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation))
+				return
+			}
+			if len(values) == 1 {
+				idemKey = strings.TrimSpace(values[0])
+			}
+			if resolved.idempotencyRequired && idemKey == "" {
 				fail(NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation))
 				return
 			}
@@ -343,8 +352,13 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 			return
 		}
 
+		if _, exists := cfg.Manager.Current(ctx); exists {
+			fail(uow.ErrBusy)
+			return
+		}
+
 		var result Res
-		err = cfg.Manager.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		err = application.Query(ctx, cfg.Manager, func(c context.Context) error {
 			if resolved.resourceCheck != nil {
 				if err := resolved.resourceCheck(c, cloned); err != nil {
 					return err
@@ -460,16 +474,23 @@ func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byt
 
 func decodeStrictJSON[Req any](raw []byte) (Req, error) {
 	var body Req
-	if len(bytes.TrimSpace(raw)) == 0 || !json.Valid(raw) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || !json.Valid(trimmed) {
 		return body, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := rejectDuplicateJSONKeys(trimmed); err != nil {
+		return body, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", errors.Join(ErrValidation, err))
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
 		return body, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", errors.Join(ErrValidation, err))
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return body, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation)
+	}
+	if isNilInterface(body) {
 		return body, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation)
 	}
 	if v, ok := any(body).(interface{ Validate() error }); ok {
@@ -484,6 +505,77 @@ func decodeStrictJSON[Req any](raw []byte) (Req, error) {
 		}
 	}
 	return body, nil
+}
+
+func rejectDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	type frame struct {
+		isObj     bool
+		expectKey bool
+		seen      map[string]struct{}
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				if len(stack) > 0 && stack[len(stack)-1].isObj {
+					stack[len(stack)-1].expectKey = true
+				}
+				stack = append(stack, frame{isObj: true, expectKey: true, seen: map[string]struct{}{}})
+			case '[':
+				if len(stack) > 0 && stack[len(stack)-1].isObj {
+					stack[len(stack)-1].expectKey = true
+				}
+				stack = append(stack, frame{isObj: false})
+			case '}', ']':
+				if len(stack) == 0 {
+					return ErrValidation
+				}
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if len(stack) > 0 && stack[len(stack)-1].isObj {
+			top := &stack[len(stack)-1]
+			if top.expectKey {
+				key, ok := tok.(string)
+				if !ok {
+					return ErrValidation
+				}
+				folded := canonicalFold(key)
+				if _, dup := top.seen[folded]; dup {
+					return ErrValidation
+				}
+				top.seen[folded] = struct{}{}
+				top.expectKey = false
+			} else {
+				top.expectKey = true
+			}
+		}
+	}
+}
+
+func canonicalFold(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < minR {
+				minR = next
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
 }
 
 func writeResultWithStatus(w http.ResponseWriter, r *http.Request, status int, result any) {

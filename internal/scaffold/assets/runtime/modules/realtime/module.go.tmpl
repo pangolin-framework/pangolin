@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -64,11 +65,16 @@ func (m *Module) Stop(ctx context.Context, runtime module.Runtime) error {
 	if err != nil {
 		return err
 	}
-	hub := service.(*Hub)
-	_ = hub.Quiesce(ctx)
-	hub.Cancel()
-	if m.stopIngress != nil {
-		return m.stopIngress(ctx)
+	hub, ok := service.(*Hub)
+	if !ok || hub == nil {
+		return fmt.Errorf("%w: realtime service must be *Hub", ErrInvalid)
 	}
-	return nil
+	var stopErr error
+	if m.stopIngress != nil {
+		stopErr = m.stopIngress(ctx)
+	}
+	quiesceErr := hub.Quiesce(ctx)
+	drainErr := hub.Drain(ctx)
+	hub.Cancel()
+	return errors.Join(stopErr, quiesceErr, drainErr)
 }

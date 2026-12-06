@@ -259,6 +259,22 @@ func (p plainOnlyProvider) Read(_ context.Context, _ []Layer, key string) (Snaps
 	return p.mu[key], nil
 }
 
+type plainMutableProvider struct {
+	plainOnlyProvider
+	putCalled bool
+	delCalled bool
+}
+
+func (p *plainMutableProvider) Put(context.Context, Layer, string, json.RawMessage) (uint64, error) {
+	p.putCalled = true
+	return 1, nil
+}
+
+func (p *plainMutableProvider) Delete(context.Context, Layer, string) (uint64, error) {
+	p.delCalled = true
+	return 1, nil
+}
+
 type failingDetailedProvider struct {
 	err error
 }
@@ -564,8 +580,37 @@ func TestManagementOptionsAndEdgeCases(t *testing.T) {
 	if _, err := plainSvc.Delete(ctx, allow(true), "k"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("plain Delete = %v", err)
 	}
-	if _, exists, err := plainSvc.readLayerPlaintext(ctx, Definition{Key: "k"}, Layer{}); exists || err != nil {
-		t.Fatalf("plain readLayerPlaintext = (%v, %v)", exists, err)
+	if _, exists, err := plainSvc.readLayerPlaintext(ctx, Definition{Key: "k"}, Layer{}); exists || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("plain readLayerPlaintext = (%v, %v), want (false, ErrInvalid)", exists, err)
+	}
+	// BeforeDelete & BeforeItemRemove MUST fail closed on non-DetailedProvider (both direct and wrapped in ConfigurationProvider).
+	cfgPlain, _ := config.ParseJSON([]byte(`{"Settings":{}}`))
+	for _, wrap := range []bool{false, true} {
+		pm := &plainMutableProvider{plainOnlyProvider: plainOnlyProvider{mu: map[string]Snapshot{}}}
+		var prov Provider = pm
+		if wrap {
+			prov, _ = WithConfiguration(pm, cfgPlain, nil)
+		}
+		protSvc, err := New(prov, cPlain, nil, time.Minute, Definition{
+			Key:              "prot",
+			Default:          json.RawMessage(`[]`),
+			Inherit:          true,
+			ListItemKey:      func(json.RawMessage) (string, error) { return "id", nil },
+			BeforeItemRemove: func(context.Context, Layer, string, json.RawMessage) error { return nil },
+			BeforeDelete:     func(context.Context, Layer, json.RawMessage) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := protSvc.Update(ctx, allow(true), "prot", json.RawMessage(`[]`)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("wrap=%v Update with BeforeItemRemove on non-DetailedProvider must fail closed, got %v", wrap, err)
+		}
+		if _, err := protSvc.Delete(ctx, allow(true), "prot"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("wrap=%v Delete with BeforeDelete on non-DetailedProvider must fail closed, got %v", wrap, err)
+		}
+		if pm.putCalled || pm.delCalled {
+			t.Fatalf("wrap=%v non-DetailedProvider Put/Delete must NOT be called when hooks fail closed", wrap)
+		}
 	}
 
 	// Plain provider error on Inspect, DetailedProvider error on Resolve / Inspect / readLayerPlaintext (BeforeItemRemove + BeforeDelete).

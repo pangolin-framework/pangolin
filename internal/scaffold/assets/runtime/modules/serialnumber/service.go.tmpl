@@ -20,12 +20,20 @@ import (
 )
 
 const (
-	keyRevision = "SerialNumber:Revision"
-	keyIndex    = "SerialNumber:Index"
+	keyRevision      = "SerialNumber:Revision"
+	keyIndex         = "SerialNumber:Index"
+	writingRevPrefix = "writing:"
+
+	// MaxBatchSize caps the number of serial numbers allocated in one NextBatch call.
+	MaxBatchSize int64 = 10000
 )
 
 func dispenserLeafKey(name, field string) string {
 	return "SerialNumber:Dispensers:" + name + ":" + field
+}
+
+func dispenserMaxEpochKey(name string) string {
+	return "SerialNumber:MaxEpoch:" + name
 }
 
 var dispenserLeafFields = []string{
@@ -64,6 +72,7 @@ type Service struct {
 	i18nMgr  *i18n.Manager
 	now      func() time.Time
 
+	writeMu sync.Mutex
 	cacheMu sync.RWMutex
 	cache   map[settings.Layer]*cachedLayer
 }
@@ -193,76 +202,160 @@ func (s *Service) readLayerDispenser(ctx context.Context, layer settings.Layer, 
 		return Definition{}, false, err
 	}
 
-	readField := func(field string, dest any) error {
-		snap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, field))
+	leafReads := []struct {
+		field string
+		dest  any
+	}{
+		{"DisplayName", &def.DisplayName},
+		{"Period", &def.Period},
+		{"Start", &def.Start},
+		{"OverflowPolicy", &def.OverflowPolicy},
+		{"OverflowTiers", &def.OverflowTiers},
+		{"WarningThresholds", &def.WarningThresholds},
+		{"TierEpoch", &def.TierEpoch},
+	}
+	for _, lr := range leafReads {
+		snap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, lr.field))
 		if err != nil {
-			return err
+			return Definition{}, false, err
 		}
 		if raw, exists := snap.ByLayer[layer]; exists && len(raw) > 0 && string(raw) != "null" {
-			return json.Unmarshal(raw, dest)
+			if err := json.Unmarshal(raw, lr.dest); err != nil {
+				return Definition{}, false, err
+			}
 		}
-		return nil
-	}
-	if err := readField("DisplayName", &def.DisplayName); err != nil {
-		return Definition{}, false, err
-	}
-	if err := readField("Period", &def.Period); err != nil {
-		return Definition{}, false, err
-	}
-	if err := readField("Start", &def.Start); err != nil {
-		return Definition{}, false, err
-	}
-	if err := readField("OverflowPolicy", &def.OverflowPolicy); err != nil {
-		return Definition{}, false, err
-	}
-	if err := readField("OverflowTiers", &def.OverflowTiers); err != nil {
-		return Definition{}, false, err
-	}
-	if err := readField("WarningThresholds", &def.WarningThresholds); err != nil {
-		return Definition{}, false, err
-	}
-	if err := readField("TierEpoch", &def.TierEpoch); err != nil {
-		return Definition{}, false, err
 	}
 	return def, true, nil
 }
 
-func (s *Service) loadLayer(ctx context.Context, layer settings.Layer) (map[string]*CompiledTemplate, error) {
-	rev, err := s.readLayerRevision(ctx, layer)
+func (s *Service) readLayerMaxEpoch(ctx context.Context, layer settings.Layer, name string) (int, bool, error) {
+	snap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, dispenserMaxEpochKey(name))
 	if err != nil {
-		return nil, err
+		return 0, false, err
 	}
-	s.cacheMu.RLock()
-	if cl, ok := s.cache[layer]; ok && cl.revision == rev {
-		res := cl.dispensers
-		s.cacheMu.RUnlock()
-		return res, nil
+	raw, ok := snap.ByLayer[layer]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return 0, false, nil
 	}
-	s.cacheMu.RUnlock()
+	var epoch int
+	if err := json.Unmarshal(raw, &epoch); err != nil {
+		return 0, false, err
+	}
+	return epoch, true, nil
+}
 
-	names, err := s.readLayerIndex(ctx, layer)
-	if err != nil {
-		return nil, err
-	}
-	loaded := make(map[string]*CompiledTemplate, len(names))
-	for _, name := range names {
-		def, found, err := s.readLayerDispenser(ctx, layer, name)
+func (s *Service) loadLayer(ctx context.Context, layer settings.Layer) (map[string]*CompiledTemplate, error) {
+	const maxSeqlockAttempts = 3
+	var lastLoaded map[string]*CompiledTemplate
+	for attempt := 0; attempt < maxSeqlockAttempts; attempt++ {
+		rev1, err := s.readLayerRevision(ctx, layer)
 		if err != nil {
 			return nil, err
 		}
-		if !found {
-			continue
+		if !strings.HasPrefix(rev1, writingRevPrefix) {
+			s.cacheMu.RLock()
+			if cl, ok := s.cache[layer]; ok && cl.revision == rev1 {
+				res := cl.dispensers
+				s.cacheMu.RUnlock()
+				return res, nil
+			}
+			s.cacheMu.RUnlock()
 		}
-		ct, rep := Compile(def, s.sources)
-		if !rep.Valid {
-			continue
+
+		names, err := s.readLayerIndex(ctx, layer)
+		if err != nil {
+			return nil, err
 		}
-		loaded[name] = ct
+		loaded := make(map[string]*CompiledTemplate, len(names))
+		for _, name := range names {
+			def, found, err := s.readLayerDispenser(ctx, layer, name)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				continue
+			}
+			ct, rep := Compile(def, s.sources)
+			if !rep.Valid {
+				continue
+			}
+			loaded[name] = ct
+		}
+
+		rev2, err := s.readLayerRevision(ctx, layer)
+		if err != nil {
+			return nil, err
+		}
+		if rev1 == rev2 && !strings.HasPrefix(rev1, writingRevPrefix) {
+			s.cacheMu.Lock()
+			s.cache[layer] = &cachedLayer{revision: rev1, dispensers: loaded}
+			s.cacheMu.Unlock()
+			return loaded, nil
+		}
+		lastLoaded = loaded
 	}
-	s.cacheMu.Lock()
-	s.cache[layer] = &cachedLayer{revision: rev, dispensers: loaded}
-	s.cacheMu.Unlock()
-	return loaded, nil
+	return lastLoaded, nil
+}
+
+func (s *Service) computeNextTierEpoch(ctx context.Context, layer settings.Layer, def Definition) (tierEpoch, prevMax int, hasMax bool, err error) {
+	prev, found, err := s.readLayerDispenser(ctx, layer, def.Name)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	prevMax, hasMax, err = s.readLayerMaxEpoch(ctx, layer, def.Name)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if found {
+		if overflowTiersPrefixMatches(prev.OverflowTiers, def.OverflowTiers) {
+			return prev.TierEpoch, prevMax, hasMax, nil
+		}
+		base := prev.TierEpoch
+		if hasMax && prevMax > base {
+			base = prevMax
+		}
+		return base + 1, prevMax, hasMax, nil
+	}
+
+	var prevGlobal Definition
+	var foundGlobal bool
+	var globalMax int
+	var hasGlobalMax bool
+	if layer != globalLayer() {
+		prevGlobal, foundGlobal, err = s.readLayerDispenser(ctx, globalLayer(), def.Name)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		globalMax, hasGlobalMax, err = s.readLayerMaxEpoch(ctx, globalLayer(), def.Name)
+		if err != nil {
+			return 0, 0, false, err
+		}
+	}
+
+	switch {
+	case hasMax:
+		base := prevMax
+		if foundGlobal && prevGlobal.TierEpoch > base {
+			base = prevGlobal.TierEpoch
+		}
+		if hasGlobalMax && globalMax > base {
+			base = globalMax
+		}
+		return base + 1, prevMax, hasMax, nil
+	case foundGlobal:
+		if overflowTiersPrefixMatches(prevGlobal.OverflowTiers, def.OverflowTiers) {
+			return prevGlobal.TierEpoch, prevMax, hasMax, nil
+		}
+		base := prevGlobal.TierEpoch
+		if hasGlobalMax && globalMax > base {
+			base = globalMax
+		}
+		return base + 1, prevMax, hasMax, nil
+	case hasGlobalMax:
+		return globalMax + 1, prevMax, hasMax, nil
+	default:
+		return 0, prevMax, hasMax, nil
+	}
 }
 
 // SaveDispenser validates and persists def as flattened keys in either the
@@ -273,26 +366,29 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 	if s == nil || ctx == nil {
 		return DispenserView{}, ErrInvalid
 	}
-	var layer settings.Layer
+	tLayer, _, err := tenantLayerFromCtx(ctx)
+	if err != nil {
+		return DispenserView{}, err
+	}
+	layer := tLayer
 	if hostLayer {
 		layer = globalLayer()
-	} else {
-		var err error
-		layer, _, err = tenantLayerFromCtx(ctx)
-		if err != nil {
-			return DispenserView{}, err
-		}
 	}
 
 	def.Name = strings.TrimSpace(def.Name)
-	// Preserve or bump TierEpoch based on existing definition in the target layer.
-	if prev, found, err := s.readLayerDispenser(ctx, layer, def.Name); err == nil && found {
-		if overflowTiersPrefixMatches(prev.OverflowTiers, def.OverflowTiers) {
-			def.TierEpoch = prev.TierEpoch
-		} else {
-			def.TierEpoch = prev.TierEpoch + 1
-		}
+	def.TierEpoch = 0
+	if !validDispenserName.MatchString(def.Name) {
+		return DispenserView{}, fmt.Errorf("%w: dispenser name must match ^[A-Za-z0-9_-]{1,64}$", ErrInvalid)
 	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tierEpoch, prevMax, hasMax, err := s.computeNextTierEpoch(ctx, layer, def)
+	if err != nil {
+		return DispenserView{}, err
+	}
+	def.TierEpoch = tierEpoch
 
 	ct, rep := Compile(def, s.sources)
 	if !rep.Valid {
@@ -300,44 +396,40 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 	}
 	def = ct.Def
 
-	// Bump revision first so concurrent writers serialize on the layer revision row.
-	newRev := rand.Text()
-	revJSON, _ := json.Marshal(newRev)
-	if _, err := s.settings.Put(ctx, layer, keyRevision, revJSON); err != nil {
+	// Mark layer revision as in-flight so concurrent readers detect mutation and
+	// avoid caching torn multi-key snapshots.
+	writingRevJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
+	if _, err := s.settings.Put(ctx, layer, keyRevision, writingRevJSON); err != nil {
 		return DispenserView{}, err
 	}
 
-	writeField := func(field string, val any) error {
-		raw, err := json.Marshal(val)
+	leafWrites := []struct {
+		field string
+		val   any
+	}{
+		{"DisplayName", def.DisplayName},
+		{"Segments", def.Segments},
+		{"Period", def.Period},
+		{"Start", def.Start},
+		{"OverflowPolicy", def.OverflowPolicy},
+		{"OverflowTiers", def.OverflowTiers},
+		{"WarningThresholds", def.WarningThresholds},
+		{"TierEpoch", def.TierEpoch},
+	}
+	for _, lw := range leafWrites {
+		raw, err := json.Marshal(lw.val)
 		if err != nil {
-			return err
+			return DispenserView{}, err
 		}
-		_, err = s.settings.Put(ctx, layer, dispenserLeafKey(def.Name, field), raw)
-		return err
+		if _, err := s.settings.Put(ctx, layer, dispenserLeafKey(def.Name, lw.field), raw); err != nil {
+			return DispenserView{}, err
+		}
 	}
-	if err := writeField("DisplayName", def.DisplayName); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("Segments", def.Segments); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("Period", def.Period); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("Start", def.Start); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("OverflowPolicy", def.OverflowPolicy); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("OverflowTiers", def.OverflowTiers); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("WarningThresholds", def.WarningThresholds); err != nil {
-		return DispenserView{}, err
-	}
-	if err := writeField("TierEpoch", def.TierEpoch); err != nil {
-		return DispenserView{}, err
+	if !hasMax || def.TierEpoch > prevMax {
+		rawMax, _ := json.Marshal(def.TierEpoch)
+		if _, err := s.settings.Put(ctx, layer, dispenserMaxEpochKey(def.Name), rawMax); err != nil {
+			return DispenserView{}, err
+		}
 	}
 
 	names, err := s.readLayerIndex(ctx, layer)
@@ -352,9 +444,8 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 			return DispenserView{}, err
 		}
 	}
-	// Final revision bump ensures readers observe the complete flattened tree.
-	finalRev := rand.Text()
-	finalRevJSON, _ := json.Marshal(finalRev)
+	// Final committed revision bump ensures readers observe the complete flattened tree.
+	finalRevJSON, _ := json.Marshal(rand.Text())
 	if _, err := s.settings.Put(ctx, layer, keyRevision, finalRevJSON); err != nil {
 		return DispenserView{}, err
 	}
@@ -390,16 +481,17 @@ func (s *Service) DeleteDispenser(ctx context.Context, name string, hostLayer bo
 	if name == "" {
 		return ErrInvalid
 	}
-	var layer settings.Layer
+	tLayer, _, err := tenantLayerFromCtx(ctx)
+	if err != nil {
+		return err
+	}
+	layer := tLayer
 	if hostLayer {
 		layer = globalLayer()
-	} else {
-		var err error
-		layer, _, err = tenantLayerFromCtx(ctx)
-		if err != nil {
-			return err
-		}
 	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	names, err := s.readLayerIndex(ctx, layer)
 	if err != nil {
@@ -409,14 +501,26 @@ func (s *Service) DeleteDispenser(ctx context.Context, name string, hostLayer bo
 		return ErrNotFound
 	}
 
-	revJSON, _ := json.Marshal(rand.Text())
-	if _, err := s.settings.Put(ctx, layer, keyRevision, revJSON); err != nil {
+	// Preserve monotonic high-water TierEpoch across delete so recreating the
+	// same dispenser name never collides with a previously consumed sequence counter.
+	prev, foundPrev, err := s.readLayerDispenser(ctx, layer, name)
+	if err != nil {
 		return err
 	}
-	for _, field := range dispenserLeafFields {
-		if _, err := s.settings.Delete(ctx, layer, dispenserLeafKey(name, field)); err != nil {
+	curMax, hasMax, err := s.readLayerMaxEpoch(ctx, layer, name)
+	if err != nil {
+		return err
+	}
+	if foundPrev && (!hasMax || prev.TierEpoch > curMax) {
+		rawMax, _ := json.Marshal(prev.TierEpoch)
+		if _, err := s.settings.Put(ctx, layer, dispenserMaxEpochKey(name), rawMax); err != nil {
 			return err
 		}
+	}
+
+	revJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
+	if _, err := s.settings.Put(ctx, layer, keyRevision, revJSON); err != nil {
+		return err
 	}
 	nextNames := make([]string, 0, len(names)-1)
 	for _, n := range names {
@@ -427,6 +531,11 @@ func (s *Service) DeleteDispenser(ctx context.Context, name string, hostLayer bo
 	idxJSON, _ := json.Marshal(nextNames)
 	if _, err := s.settings.Put(ctx, layer, keyIndex, idxJSON); err != nil {
 		return err
+	}
+	for _, field := range dispenserLeafFields {
+		if _, err := s.settings.Delete(ctx, layer, dispenserLeafKey(name, field)); err != nil {
+			return err
+		}
 	}
 	revJSON2, _ := json.Marshal(rand.Text())
 	if _, err := s.settings.Put(ctx, layer, keyRevision, revJSON2); err != nil {
@@ -585,7 +694,7 @@ func (s *Service) Next(ctx context.Context, name string, inputs map[string]strin
 // enqueuing CapacityWarningEvent into events/local when crossing configured
 // WarningThresholds.
 func (s *Service) NextBatch(ctx context.Context, name string, inputs map[string]string, count int64) ([]string, error) {
-	if s == nil || ctx == nil || count <= 0 {
+	if s == nil || ctx == nil || count <= 0 || count > MaxBatchSize {
 		return nil, ErrInvalid
 	}
 	if err := uow.Check(ctx, true); err != nil {
@@ -623,11 +732,14 @@ func (s *Service) NextBatch(ctx context.Context, name string, inputs map[string]
 
 	startOffset := batch.Start - 1
 	endOffset := batch.End - 1
+	if ct.Def.OverflowPolicy != OverflowWrap && endOffset >= ct.effectiveCapacity {
+		return nil, fmt.Errorf("%w: dispenser %q exhausted effective capacity %d", ErrOverflow, ct.Def.Name, ct.effectiveCapacity)
+	}
 
 	out := make([]string, 0, count)
 	lastTier := 0
-	for off := startOffset; off <= endOffset; off++ {
-		code, tierIdx, err := ct.Render(off, localTime, fieldTexts)
+	for i := int64(0); i < count; i++ {
+		code, tierIdx, err := ct.Render(startOffset+i, localTime, fieldTexts)
 		if err != nil {
 			return nil, err
 		}
@@ -638,9 +750,10 @@ func (s *Service) NextBatch(ctx context.Context, name string, inputs map[string]
 	if s.localBus != nil && len(ct.thresholds) > 0 && ct.effectiveCapacity > 0 {
 		usedBefore := startOffset
 		usedAfter := endOffset + 1
+		q, r := ct.effectiveCapacity/100, ct.effectiveCapacity%100
 		for _, pct := range ct.thresholds {
-			// Ceiling threshold: ceil(effectiveCapacity * pct / 100), minimum 1.
-			thresholdUsed := (ct.effectiveCapacity*int64(pct) + 99) / 100
+			// Overflow-safe ceiling threshold: ceil(effectiveCapacity * pct / 100), minimum 1.
+			thresholdUsed := q*int64(pct) + (r*int64(pct)+99)/100
 			if thresholdUsed < 1 {
 				thresholdUsed = 1
 			}

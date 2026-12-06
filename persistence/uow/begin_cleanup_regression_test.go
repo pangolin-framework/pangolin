@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -123,4 +125,82 @@ func TestPGL006BeginInvalidResultCleansUpAndRejectsTypedNil(t *testing.T) {
 			t.Fatalf("PGL-006 REPRODUCED: leaked non-tx resource; releases=%d want 1", tx.releases.Load())
 		}
 	})
+}
+
+type staticVerifier struct{ res identity.Result }
+
+func (v staticVerifier) Kind() string { return identity.BearerKind }
+func (v staticVerifier) Verify(context.Context, identity.Credential) (identity.Result, error) {
+	return v.res, nil
+}
+
+func TestImpersonateDetachesActiveUOWAndSlots(t *testing.T) {
+	pipe, err := identity.NewPipeline(staticVerifier{res: identity.Result{
+		Status:    identity.StatusAuthenticated,
+		Principal: scope.PrincipalRef{Kind: identity.PrincipalUser, ID: "admin-1"},
+		Tenant:    "t-imp",
+		Method:    identity.MethodJWT,
+	}})
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	authCtx, err := pipe.Authenticate(context.Background(), "tok")
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	resolver := scope.NewTenantResolver(identity.Identity)
+	boundCtx, err := resolver.Bind(authCtx, scope.ScopeRef{TenantID: "t-imp", Kind: "tenant", ID: "t-imp"})
+	if err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	slot := ambient.New[string]()
+	tx := &trackedTx{}
+	mgr, err := uow.NewManager(faultyBeginResource{
+		fn: func(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+			ctx = slot.With(ctx, "actor-executor")
+			ctx = uow.AttachSlot(ctx, slot)
+			return ctx, tx, nil
+		},
+	}, uow.DefaultOptions{
+		DefaultTimeout:      time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 4,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	imp := &identity.Impersonator{
+		Authorize: func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string) error { return nil },
+		Audit:     func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string, string) error { return nil },
+	}
+	err = mgr.Within(boundCtx, uow.Options{Mode: uow.ReadWrite}, func(uowCtx context.Context) error {
+		if _, ok := uow.Current(uowCtx); !ok {
+			t.Fatalf("expected active UOW in callback")
+		}
+		if v, ok := slot.Current(uowCtx); !ok || v != "actor-executor" {
+			t.Fatalf("expected attached slot in callback, got (%q, %v)", v, ok)
+		}
+		impCtx, err := imp.Impersonate(uowCtx, identity.ImpersonationRequest{
+			Target: scope.PrincipalRef{Kind: identity.PrincipalUser, ID: "victim-1"},
+			Tenant: "t-imp",
+			Reason: "support",
+		})
+		if err != nil {
+			return err
+		}
+		if _, ok := uow.Current(impCtx); ok {
+			t.Fatalf("Impersonate leaked active UOW into impersonated context")
+		}
+		if _, ok := slot.Current(impCtx); ok {
+			t.Fatalf("Impersonate leaked UOW resource slot into impersonated context")
+		}
+		if _, ok := scope.Current(impCtx); ok {
+			t.Fatalf("Impersonate leaked prior ScopeBinding into impersonated context")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Within: %v", err)
+	}
 }

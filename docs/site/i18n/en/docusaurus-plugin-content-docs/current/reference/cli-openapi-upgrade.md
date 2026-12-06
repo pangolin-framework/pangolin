@@ -107,7 +107,7 @@ pangolin upgrade verify
 - **`upgrade plan` / `--dry-run`**:
   ```text
   current version: 0.2.0
-  target version: 0.5.0
+  target version: 0.5.1
   framework/... unchanged
   ...
   api inventory: 0 public Go file(s) changed
@@ -116,7 +116,7 @@ pangolin upgrade verify
   ```
 - **`upgrade runtime`** (prints the created backup path and rollback instructions at the end):
   ```text
-  upgraded runtime to 0.5.0
+  upgraded runtime to 0.5.1
   backup: .pangolin-backup/20261127T080000Z
   rollback: ...
   ```

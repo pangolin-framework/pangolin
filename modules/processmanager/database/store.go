@@ -15,6 +15,8 @@ import (
 
 	"github.com/pangolin-framework/pangolin/modules/processmanager"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 //go:embed migrations_postgres/*.sql
@@ -90,7 +92,10 @@ func (r dbRunner) exec(ctx context.Context, q string, args ...any) (int64, error
 	if err != nil {
 		return 0, err
 	}
-	aff, _ := res.RowsAffected()
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
 	return aff, nil
 }
 func (r dbRunner) query(ctx context.Context, q string, args ...any) (dbport.Rows, error) {
@@ -104,14 +109,21 @@ func (r dbRunner) queryRow(ctx context.Context, q string, args ...any) dbport.Ro
 	return r.db.QueryRowContext(ctx, q, args...)
 }
 
-func (s *Store) runner(ctx context.Context) sqlRunner {
-	if exec, err := dbport.Current(ctx); err == nil && exec != nil {
-		return uowRunner{e: exec}
+func (s *Store) runner(ctx context.Context) (sqlRunner, error) {
+	exec, err := dbport.Current(ctx)
+	if err == nil && exec != nil {
+		return uowRunner{e: exec}, nil
 	}
-	return dbRunner{db: s.DB}
+	if errors.Is(err, uow.ErrRequired) {
+		return dbRunner{db: s.DB}, nil
+	}
+	return nil, err
 }
 
-const pmCols = "id, tenant_id, scope_kind, scope_id, process_type, correlation_id, state, version, timeout_token, data_json, completed, failed, created_at, updated_at"
+const (
+	pmCols           = "id, tenant_id, scope_kind, scope_id, process_type, correlation_id, state, version, timeout_token, data_json, completed, failed, created_at, updated_at"
+	defaultListLimit = 200
+)
 
 func scanInstance(r dbport.Row) (processmanager.Instance, error) {
 	var inst processmanager.Instance
@@ -127,25 +139,42 @@ func scanInstance(r dbport.Row) (processmanager.Instance, error) {
 	if dataStr != "" {
 		inst.Data = json.RawMessage(dataStr)
 	}
-	if b, err := dbport.ParseBool(rawCompleted); err == nil {
-		inst.Completed = b
+	completed, err := dbport.ParseBool(rawCompleted)
+	if err != nil {
+		return processmanager.Instance{}, err
 	}
-	if b, err := dbport.ParseBool(rawFailed); err == nil {
-		inst.Failed = b
+	inst.Completed = completed
+	failed, err := dbport.ParseBool(rawFailed)
+	if err != nil {
+		return processmanager.Instance{}, err
 	}
-	if ts, err := dbport.ParseTimestamp(rawCreated); err == nil {
-		inst.CreatedAt = ts
+	inst.Failed = failed
+	createdAt, err := dbport.ParseTimestamp(rawCreated)
+	if err != nil {
+		return processmanager.Instance{}, err
 	}
-	if ts, err := dbport.ParseTimestamp(rawUpdated); err == nil {
-		inst.UpdatedAt = ts
+	inst.CreatedAt = createdAt
+	updatedAt, err := dbport.ParseTimestamp(rawUpdated)
+	if err != nil {
+		return processmanager.Instance{}, err
 	}
+	inst.UpdatedAt = updatedAt
 	return inst, nil
 }
 
 func (s *Store) Insert(ctx context.Context, inst processmanager.Instance) error {
+	r, err := s.runner(ctx)
+	if err != nil {
+		return err
+	}
+	if b, ok := scope.Current(ctx); ok {
+		if b.Ref.TenantID != inst.TenantID || b.Ref.Kind != inst.ScopeKind || b.Ref.ID != inst.ScopeID {
+			return scope.ErrDenied
+		}
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", s.table(), pmCols, d.Placeholders(1, 14))
-	_, err := s.runner(ctx).exec(ctx, q,
+	_, err = r.exec(ctx, q,
 		inst.ID, inst.TenantID, inst.ScopeKind, inst.ScopeID,
 		inst.ProcessType, inst.CorrelationID, inst.State, inst.Version,
 		inst.TimeoutToken, string(inst.Data), inst.Completed, inst.Failed,
@@ -158,10 +187,25 @@ func (s *Store) Insert(ctx context.Context, inst processmanager.Instance) error 
 }
 
 func (s *Store) GetByCorrelation(ctx context.Context, tenantID, processType, correlationID string) (processmanager.Instance, bool, error) {
+	r, err := s.runner(ctx)
+	if err != nil {
+		return processmanager.Instance{}, false, err
+	}
 	d := s.Dialect.Effective()
-	q := fmt.Sprintf("SELECT %s FROM %s WHERE tenant_id = %s AND process_type = %s AND correlation_id = %s",
-		pmCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3))
-	inst, err := scanInstance(s.runner(ctx).queryRow(ctx, q, tenantID, processType, correlationID))
+	var row dbport.Row
+	if b, ok := scope.Current(ctx); ok {
+		if b.Ref.TenantID != tenantID {
+			return processmanager.Instance{}, false, scope.ErrDenied
+		}
+		q := fmt.Sprintf("SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND process_type = %s AND correlation_id = %s",
+			pmCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5))
+		row = r.queryRow(ctx, q, tenantID, b.Ref.Kind, b.Ref.ID, processType, correlationID)
+	} else {
+		q := fmt.Sprintf("SELECT %s FROM %s WHERE tenant_id = %s AND process_type = %s AND correlation_id = %s",
+			pmCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3))
+		row = r.queryRow(ctx, q, tenantID, processType, correlationID)
+	}
+	inst, err := scanInstance(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return processmanager.Instance{}, false, nil
 	}
@@ -172,19 +216,28 @@ func (s *Store) GetByCorrelation(ctx context.Context, tenantID, processType, cor
 }
 
 func (s *Store) Update(ctx context.Context, inst processmanager.Instance, expectedVersion int64) error {
+	r, err := s.runner(ctx)
+	if err != nil {
+		return err
+	}
+	if b, ok := scope.Current(ctx); ok {
+		if b.Ref.TenantID != inst.TenantID || b.Ref.Kind != inst.ScopeKind || b.Ref.ID != inst.ScopeID {
+			return scope.ErrDenied
+		}
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET state = %s, version = %s, timeout_token = %s, data_json = %s, completed = %s, failed = %s, updated_at = %s "+
-			"WHERE tenant_id = %s AND id = %s AND version = %s",
+			"WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND version = %s",
 		s.table(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 		d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
-		d.Placeholder(8), d.Placeholder(9), d.Placeholder(10),
+		d.Placeholder(8), d.Placeholder(9), d.Placeholder(10), d.Placeholder(11), d.Placeholder(12),
 	)
-	aff, err := s.runner(ctx).exec(ctx, q,
+	aff, err := r.exec(ctx, q,
 		inst.State, inst.Version, inst.TimeoutToken, string(inst.Data),
 		inst.Completed, inst.Failed, dbport.TimestampParam(d, inst.UpdatedAt.UTC()),
-		inst.TenantID, inst.ID, expectedVersion,
+		inst.TenantID, inst.ScopeKind, inst.ScopeID, inst.ID, expectedVersion,
 	)
 	if err != nil {
 		return err
@@ -196,10 +249,25 @@ func (s *Store) Update(ctx context.Context, inst processmanager.Instance, expect
 }
 
 func (s *Store) List(ctx context.Context, tenantID, processType, state string) ([]processmanager.Instance, error) {
+	r, err := s.runner(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	where := []string{fmt.Sprintf("tenant_id = %s", d.Placeholder(1))}
 	args := []any{tenantID}
 	idx := 2
+	if b, ok := scope.Current(ctx); ok {
+		if b.Ref.TenantID != tenantID {
+			return nil, scope.ErrDenied
+		}
+		where = append(where, fmt.Sprintf("scope_kind = %s", d.Placeholder(idx)))
+		args = append(args, b.Ref.Kind)
+		idx++
+		where = append(where, fmt.Sprintf("scope_id = %s", d.Placeholder(idx)))
+		args = append(args, b.Ref.ID)
+		idx++
+	}
 	if strings.TrimSpace(processType) != "" {
 		where = append(where, fmt.Sprintf("process_type = %s", d.Placeholder(idx)))
 		args = append(args, strings.TrimSpace(processType))
@@ -208,9 +276,12 @@ func (s *Store) List(ctx context.Context, tenantID, processType, state string) (
 	if strings.TrimSpace(state) != "" {
 		where = append(where, fmt.Sprintf("state = %s", d.Placeholder(idx)))
 		args = append(args, strings.TrimSpace(state))
+		idx++
 	}
-	q := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY updated_at DESC", pmCols, s.table(), strings.Join(where, " AND "))
-	rows, err := s.runner(ctx).query(ctx, q, args...)
+	args = append(args, defaultListLimit)
+	q := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY updated_at DESC LIMIT %s",
+		pmCols, s.table(), strings.Join(where, " AND "), d.Placeholder(idx))
+	rows, err := r.query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

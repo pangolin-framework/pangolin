@@ -325,7 +325,18 @@ func (s *Service) Redeem(ctx context.Context, rawToken, action string) (Grant, e
 
 	updated, err := s.store.ConsumeUse(ctx, link.ID, now)
 	if err != nil {
-		return deny("exhausted", err)
+		reason := "error"
+		switch {
+		case errors.Is(err, ErrUsageExhausted):
+			reason = "exhausted"
+		case errors.Is(err, ErrRevoked):
+			reason = "revoked"
+		case errors.Is(err, ErrExpired):
+			reason = "expired"
+		case errors.Is(err, ErrNotFound):
+			reason = "not_found"
+		}
+		return deny(reason, err)
 	}
 	rem := int64(-1)
 	if updated.MaxUses > 0 {

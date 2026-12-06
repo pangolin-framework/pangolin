@@ -27,6 +27,9 @@ const (
 // MaxCodeRules caps the number of static rules registered on one CodeGenerator.
 const MaxCodeRules = 256
 
+// MaxBatchSize caps the number of formatted codes allocated in one NextBatch call.
+const MaxBatchSize int64 = 10000
+
 var validRuleName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type tokenKind uint8
@@ -349,7 +352,7 @@ func (g *CodeGenerator) Next(ctx context.Context, name string) (string, error) {
 // NextBatch allocates and renders count consecutive codes for the named rule
 // using a single point-in-time read in the tenant timezone.
 func (g *CodeGenerator) NextBatch(ctx context.Context, name string, count int64) ([]string, error) {
-	if g == nil || ctx == nil || count <= 0 {
+	if g == nil || ctx == nil || count <= 0 || count > MaxBatchSize {
 		return nil, ErrInvalid
 	}
 	g.mu.RLock()
@@ -369,8 +372,8 @@ func (g *CodeGenerator) NextBatch(ctx context.Context, name string, count int64)
 		return nil, fmt.Errorf("%w: rule %q sequence %d exceeds max %d", ErrOverflow, rule.name, batch.End, rule.maxValue)
 	}
 	out := make([]string, 0, count)
-	for v := batch.Start; v <= batch.End; v++ {
-		out = append(out, renderCode(rule, nowLocal, v))
+	for i := int64(0); i < count; i++ {
+		out = append(out, renderCode(rule, nowLocal, batch.Start+i))
 	}
 	return out, nil
 }

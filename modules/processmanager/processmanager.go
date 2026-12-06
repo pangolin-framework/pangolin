@@ -95,23 +95,29 @@ type sagaEnvelope struct {
 // SagaContext exposes state, data, Outbox publishing, timeout scheduling,
 // completion, and compensation triggers to Saga event/timeout handlers.
 type SagaContext struct {
-	ctx        context.Context
-	inst       *Instance
-	env        *sagaEnvelope
-	outbox     OutboxPublisher
-	timeouts   TimeoutScheduler
-	now        time.Time
-	compensate bool
-	compReason string
+	ctx            context.Context
+	inst           *Instance
+	env            *sagaEnvelope
+	outbox         OutboxPublisher
+	timeouts       TimeoutScheduler
+	now            time.Time
+	compensate     bool
+	compReason     string
+	pendingCancels []string
 }
 
-func (sc *SagaContext) State() string            { return sc.inst.State }
-func (sc *SagaContext) SetState(s string)        { sc.inst.State = strings.TrimSpace(s) }
-func (sc *SagaContext) CorrelationID() string    { return sc.inst.CorrelationID }
-func (sc *SagaContext) TenantID() string         { return sc.inst.TenantID }
-func (sc *SagaContext) TimeoutToken() string     { return sc.inst.TimeoutToken }
-func (sc *SagaContext) RecordStep(name string)   { sc.env.CompletedSteps = append(sc.env.CompletedSteps, name) }
-func (sc *SagaContext) Data() json.RawMessage    { return sc.env.Payload }
+func (sc *SagaContext) State() string         { return sc.inst.State }
+func (sc *SagaContext) SetState(s string)     { sc.inst.State = strings.TrimSpace(s) }
+func (sc *SagaContext) CorrelationID() string { return sc.inst.CorrelationID }
+func (sc *SagaContext) TenantID() string      { return sc.inst.TenantID }
+func (sc *SagaContext) TimeoutToken() string  { return sc.inst.TimeoutToken }
+func (sc *SagaContext) RecordStep(name string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed != "" {
+		sc.env.CompletedSteps = append(sc.env.CompletedSteps, trimmed)
+	}
+}
+func (sc *SagaContext) Data() json.RawMessage { return sc.env.Payload }
 func (sc *SagaContext) DecodeData(dest any) error {
 	if len(sc.env.Payload) == 0 {
 		return nil
@@ -135,6 +141,50 @@ func (sc *SagaContext) Publish(event any) error {
 	return sc.outbox.Publish(sc.ctx, event)
 }
 
+func (sc *SagaContext) queueCancel(jobID string) {
+	if jobID == "" || sc.timeouts == nil {
+		return
+	}
+	for _, existing := range sc.pendingCancels {
+		if existing == jobID {
+			return
+		}
+	}
+	sc.pendingCancels = append(sc.pendingCancels, jobID)
+}
+
+func detachedHookContext(base, hookCtx context.Context) (context.Context, context.CancelFunc) {
+	detached := uow.Detach(context.WithoutCancel(base))
+	if deadline, ok := hookCtx.Deadline(); ok {
+		return context.WithDeadline(detached, deadline)
+	}
+	return context.WithCancel(detached)
+}
+
+func (sc *SagaContext) registerPendingCancels() {
+	if len(sc.pendingCancels) == 0 || sc.timeouts == nil {
+		return
+	}
+	ids := append([]string(nil), sc.pendingCancels...)
+	timeouts := sc.timeouts
+	baseCtx := sc.ctx
+	if active, ok := uow.Current(baseCtx); ok {
+		_ = active.OnCompleted(func(hookCtx context.Context, _ uow.Completion) error {
+			cancelCtx, stop := detachedHookContext(baseCtx, hookCtx)
+			defer stop()
+			for _, id := range ids {
+				_ = timeouts.CancelTimeout(cancelCtx, id)
+			}
+			return nil
+		})
+		return
+	}
+	cancelCtx := uow.Detach(context.WithoutCancel(baseCtx))
+	for _, id := range ids {
+		_ = timeouts.CancelTimeout(cancelCtx, id)
+	}
+}
+
 // ScheduleTimeout creates a fresh unique timeout_token (job_id), schedules the
 // timeout job via TimeoutScheduler, and stores the token on the Instance so
 // any earlier pending timeouts become stale and safely ignored.
@@ -145,23 +195,37 @@ func (sc *SagaContext) ScheduleTimeout(delay time.Duration) (string, error) {
 	if sc.timeouts == nil {
 		return "", fmt.Errorf("%w: timeout scheduler not configured", ErrInvalid)
 	}
-	// Best-effort cancel previous token if present.
-	if prev := sc.inst.TimeoutToken; prev != "" {
-		_ = sc.timeouts.CancelTimeout(sc.ctx, prev)
+	b, ok := scope.Current(sc.ctx)
+	if !ok {
+		return "", scope.ErrDenied
+	}
+	expectedRef := scope.ScopeRef{TenantID: sc.inst.TenantID, Kind: sc.inst.ScopeKind, ID: sc.inst.ScopeID}
+	if b.Ref != expectedRef {
+		return "", scope.ErrDenied
+	}
+	// Clear TimeoutToken before scheduling and queue best-effort post-commit cancel
+	// so cancelling an already-terminal job can never poison the active business UOW.
+	prev := sc.inst.TimeoutToken
+	sc.inst.TimeoutToken = ""
+	if prev != "" {
+		sc.queueCancel(prev)
 	}
 	jobID := "pmto_" + rand.Text()
-	payloadBytes, _ := json.Marshal(TimeoutPayload{
+	payloadBytes, err := json.Marshal(TimeoutPayload{
 		ProcessType:   sc.inst.ProcessType,
 		CorrelationID: sc.inst.CorrelationID,
 		JobID:         jobID,
 	})
+	if err != nil {
+		return "", err
+	}
 	due := sc.now.Add(delay)
 	j := jobs.Job{
 		ID:       jobID,
 		Type:     TimeoutJobType,
 		Version:  1,
-		Owner:    scope.ScopeRef{TenantID: sc.inst.TenantID, Kind: sc.inst.ScopeKind, ID: sc.inst.ScopeID},
-		Actor:    scope.PrincipalRef{Kind: "service", ID: "processmanager"},
+		Owner:    b.Ref,
+		Actor:    b.Principal,
 		Payload:  payloadBytes,
 		DueAt:    due,
 		Deadline: due.Add(5 * time.Minute),
@@ -178,7 +242,7 @@ func (sc *SagaContext) CancelTimeout() error {
 	prev := sc.inst.TimeoutToken
 	sc.inst.TimeoutToken = ""
 	if prev != "" && sc.timeouts != nil {
-		return sc.timeouts.CancelTimeout(sc.ctx, prev)
+		sc.queueCancel(prev)
 	}
 	return nil
 }
@@ -194,6 +258,7 @@ func (sc *SagaContext) Complete() {
 func (sc *SagaContext) TriggerCompensation(reason string) {
 	sc.compensate = true
 	sc.compReason = strings.TrimSpace(reason)
+	_ = sc.CancelTimeout()
 }
 
 // Correlator extracts the same-tenant correlation ID for an incoming Envelope.
@@ -356,6 +421,10 @@ func requireWritableTx(ctx context.Context) (scope.ScopeBinding, error) {
 	return b, nil
 }
 
+func matchesOwner(inst Instance, ref scope.ScopeRef) bool {
+	return inst.TenantID == ref.TenantID && inst.ScopeKind == ref.Kind && inst.ScopeID == ref.ID
+}
+
 // HandleInboxEvent advances every registered Saga subscribed to env.Type inside
 // the caller's active writable transactional UOW (matching events/inbox.Worker).
 func (r *Runner) HandleInboxEvent(ctx context.Context, env distributed.Envelope) error {
@@ -363,8 +432,19 @@ func (r *Runner) HandleInboxEvent(ctx context.Context, env distributed.Envelope)
 	if err != nil {
 		return err
 	}
-	if env.TenantID != "" && env.TenantID != b.Ref.TenantID {
-		return ErrTenantMismatch
+	envTenant := strings.TrimSpace(env.TenantID)
+	if envTenant == "" {
+		return fmt.Errorf("%w: missing envelope tenant_id", scope.ErrDenied)
+	}
+	if envTenant != b.Ref.TenantID {
+		return errors.Join(ErrTenantMismatch, scope.ErrDenied)
+	}
+	envScopeKind := strings.TrimSpace(env.ScopeKind)
+	envScopeID := strings.TrimSpace(env.ScopeID)
+	if envScopeKind != "" || envScopeID != "" {
+		if envScopeKind != b.Ref.Kind || envScopeID != b.Ref.ID {
+			return fmt.Errorf("%w: envelope scope mismatch", scope.ErrDenied)
+		}
 	}
 
 	r.mu.RLock()
@@ -408,7 +488,10 @@ func (r *Runner) advanceWithEvent(ctx context.Context, b scope.ScopeBinding, def
 		if !def.startEvents[env.Type] {
 			return nil // ignore non-start event for non-existent instance
 		}
-		seBytes, _ := json.Marshal(sagaEnvelope{Payload: json.RawMessage(`{}`)})
+		seBytes, err := json.Marshal(sagaEnvelope{Payload: json.RawMessage(`{}`)})
+		if err != nil {
+			return err
+		}
 		inst = Instance{
 			ID:            "pmi_" + rand.Text(),
 			TenantID:      b.Ref.TenantID,
@@ -422,13 +505,19 @@ func (r *Runner) advanceWithEvent(ctx context.Context, b scope.ScopeBinding, def
 			CreatedAt:     now,
 			UpdatedAt:     now,
 		}
+	} else if !matchesOwner(inst, b.Ref) {
+		return scope.ErrDenied
 	}
 	if inst.Completed {
 		return nil
 	}
 
 	var se sagaEnvelope
-	_ = json.Unmarshal(inst.Data, &se)
+	if len(inst.Data) > 0 {
+		if err := json.Unmarshal(inst.Data, &se); err != nil {
+			return err
+		}
+	}
 	if len(se.Payload) == 0 {
 		se.Payload = json.RawMessage(`{}`)
 	}
@@ -452,14 +541,24 @@ func (r *Runner) advanceWithEvent(ctx context.Context, b scope.ScopeBinding, def
 		}
 	}
 
-	rawEnv, _ := json.Marshal(se)
+	rawEnv, err := json.Marshal(se)
+	if err != nil {
+		return err
+	}
 	inst.Data = rawEnv
 	inst.UpdatedAt = now
 	if isNew {
-		return r.store.Insert(ctx, inst)
+		if err := r.store.Insert(ctx, inst); err != nil {
+			return err
+		}
+	} else {
+		inst.Version++
+		if err := r.store.Update(ctx, inst, prevVer); err != nil {
+			return err
+		}
 	}
-	inst.Version++
-	return r.store.Update(ctx, inst, prevVer)
+	sc.registerPendingCancels()
+	return nil
 }
 
 func runCompensations(ctx context.Context, def *Definition, sc *SagaContext) error {
@@ -503,13 +602,23 @@ func (r *Runner) HandleTimeout(ctx context.Context, processType, correlationID, 
 	if err != nil {
 		return false, err
 	}
+	if found && !matchesOwner(inst, b.Ref) {
+		return false, scope.ErrDenied
+	}
 	// Stale / already completed / rescheduled timeout token => effectively-once no-op!
 	if !found || inst.Completed || inst.TimeoutToken != jid {
 		return false, nil
 	}
 
 	var se sagaEnvelope
-	_ = json.Unmarshal(inst.Data, &se)
+	if len(inst.Data) > 0 {
+		if err := json.Unmarshal(inst.Data, &se); err != nil {
+			return false, err
+		}
+	}
+	if len(se.Payload) == 0 {
+		se.Payload = json.RawMessage(`{}`)
+	}
 	now := r.now().UTC()
 	prevVer := inst.Version
 	inst.TimeoutToken = ""
@@ -532,13 +641,17 @@ func (r *Runner) HandleTimeout(ctx context.Context, processType, correlationID, 
 			return false, err
 		}
 	}
-	rawEnv, _ := json.Marshal(se)
+	rawEnv, err := json.Marshal(se)
+	if err != nil {
+		return false, err
+	}
 	inst.Data = rawEnv
 	inst.UpdatedAt = now
 	inst.Version++
 	if err := r.store.Update(ctx, inst, prevVer); err != nil {
 		return false, err
 	}
+	sc.registerPendingCancels()
 	return true, nil
 }
 
@@ -553,8 +666,8 @@ func (r *Runner) TimeoutJobDefinition(mgr uow.UnitOfWorkManager) jobs.Definition
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return err
 			}
-			if p.ProcessType == "" || p.CorrelationID == "" || p.JobID == "" {
-				return errors.New("invalid timeout payload")
+			if strings.TrimSpace(p.ProcessType) == "" || strings.TrimSpace(p.CorrelationID) == "" || strings.TrimSpace(p.JobID) == "" {
+				return fmt.Errorf("%w: invalid timeout payload", ErrInvalid)
 			}
 			return nil
 		},
@@ -563,12 +676,21 @@ func (r *Runner) TimeoutJobDefinition(mgr uow.UnitOfWorkManager) jobs.Definition
 			if err := json.Unmarshal(j.Payload, &p); err != nil {
 				return err
 			}
+			pt := strings.TrimSpace(p.ProcessType)
+			cid := strings.TrimSpace(p.CorrelationID)
+			pJobID := strings.TrimSpace(p.JobID)
+			if pt == "" || cid == "" || pJobID == "" {
+				return fmt.Errorf("%w: invalid timeout payload", ErrInvalid)
+			}
+			if strings.TrimSpace(j.ID) == "" || pJobID != strings.TrimSpace(j.ID) {
+				return fmt.Errorf("%w: timeout job_id mismatch", scope.ErrDenied)
+			}
 			if mgr == nil {
-				_, err := r.HandleTimeout(ctx, p.ProcessType, p.CorrelationID, p.JobID)
+				_, err := r.HandleTimeout(ctx, pt, cid, pJobID)
 				return err
 			}
 			return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
-				_, err := r.HandleTimeout(txCtx, p.ProcessType, p.CorrelationID, p.JobID)
+				_, err := r.HandleTimeout(txCtx, pt, cid, pJobID)
 				return err
 			})
 		},
@@ -588,7 +710,7 @@ func (r *Runner) Get(ctx context.Context, processType, correlationID string) (In
 	if err != nil {
 		return Instance{}, err
 	}
-	if !found {
+	if !found || !matchesOwner(inst, b.Ref) {
 		return Instance{}, ErrNotFound
 	}
 	return inst, nil

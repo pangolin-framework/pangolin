@@ -3,8 +3,8 @@ title: 長流程工作流與事件驅動 Saga（Workflow & ProcessManager）
 description: 契約先行、零重型依賴的純 Go 資料庫驅動長流程引擎（等待事件／時間／分支／單步退回／補償）與事件驅動 Process Manager（Saga）。
 ---
 
-:::tip[New in v0.5.0]
-`v0.5.0` 新增 `modules/workflow`（遷移 `4800005_workflow.sql`）與 `modules/processmanager`（遷移 `4800006_processmanager.sql`），完整支援 PostgreSQL（含 `FORCE RLS`）、MySQL 8.4 與 SQLite，並保留未來以獨立 sub-module 橋接外部引擎的中立契約。
+:::tip[New in v0.5.0 · Updated in v0.5.1]
+`v0.5.0` 新增 `modules/workflow`（遷移 `4800005_workflow.sql`）與 `modules/processmanager`（遷移 `4800006_processmanager.sql`），完整支援 PostgreSQL（含 `FORCE RLS`）、MySQL 8.4 與 SQLite，並保留未來以獨立 sub-module 橋接外部引擎的中立契約。`v0.5.1` 新增補丁遷移 `4800011_workflow_v051.sql` 與 `4800012_processmanager_v051.sql` 補齊完整 Scope 隔離，並修補 `Suspend`/`Resume` 閘門保護、交易狀態隔離、事件競爭與 `ScheduleTimeout` 真實 `jobs/database.Store` 整合。
 :::
 
 ## DB-Backed 長流程引擎（`modules/workflow`）
@@ -25,12 +25,12 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/lock"
 )
 
-func buildWorkflowEngine(store *wfdb.Store, locker lock.Locker) *workflow.Engine {
+func buildWorkflowEngine(store *wfdb.Store, locker lock.Locker) (*workflow.Engine, error) {
 	return workflow.NewEngine(store, workflow.WithLocker(locker))
 }
 
-func startApproval(ctx context.Context, eng *workflow.Engine, req workflow.StartRequest) (workflow.Instance, error) {
-	return eng.Start(ctx, req)
+func startApproval(ctx context.Context, eng *workflow.Engine, initialData any) (workflow.Instance, error) {
+	return eng.Start(ctx, "expense-approval", initialData)
 }
 ```
 
@@ -52,11 +52,11 @@ import (
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 )
 
-func buildProcessRunner(store *pmdb.Store) *processmanager.Runner {
+func buildProcessRunner(store *pmdb.Store) (*processmanager.Runner, error) {
 	return processmanager.NewRunner(store)
 }
 
-func onPaymentTimeout(ctx context.Context, runner *processmanager.Runner, instanceID, token string) error {
-	return runner.HandleTimeout(ctx, instanceID, token)
+func onPaymentTimeout(ctx context.Context, runner *processmanager.Runner, correlationID, jobID string) (bool, error) {
+	return runner.HandleTimeout(ctx, "order-saga", correlationID, jobID)
 }
 ```

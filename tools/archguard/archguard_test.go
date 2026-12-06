@@ -127,6 +127,7 @@ func TestFrameworkRepositorySelfCheck(t *testing.T) {
 			"platform/jobs",
 			"platform/settings",
 			"platform/audit",
+			"tests/usecases/internal/ucharness",
 		),
 	})
 	if err != nil {

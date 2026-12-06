@@ -6,7 +6,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 文件權威與原則
 
-產品版本以根目錄 [VERSION](VERSION) 為準（`v0.5.0`，前版 `v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
+產品版本以根目錄 [VERSION](VERSION) 為準（`v0.5.1`，前版 `v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
 
 | 文件 | 唯一責任 | 何時閱讀 |
 |---|---|---|
@@ -39,7 +39,8 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
    - 一般程式／測試改動：`python scripts/local_ci.py --mode fast`（先跑本機 Windows `windows-portability`，再將原始碼複製進固定 Linux 容器的原生 ext4 `/work` 搭配 Linux named volume `GOMODCACHE` 跑契約、授權大小寫檢查、全部 M0–M7 Python 測試、Go build/vet/unit 與 CLI 交叉編譯；有改文件時自動跑 Docusaurus 與範例）。
    - 文件網站或範例改動：`python scripts/local_ci.py --mode docs`（於 Linux Docker 容器內完整重現 `.github/workflows/docs.yml`，含 `/pangolin/` 子路徑建置、`check-versioning.mjs` 與 `docs_examples.py`）。
    - 修改 `.github/workflows/`、發版設定或準備打 `v*.*.*` tag：`python scripts/local_ci.py --mode release`（於 Linux Docker 容器內完整重現 `.github/workflows/release.yml` 的五平台 CLI 建置與 Pages 建置）。
-   - 涉及真實資料庫／Broker／Coverage／Linux `-race` 或 `ci.yml` 改動：`python scripts/local_ci.py --mode ci`（在本機啟動隔離 Compose 並於固定 Linux/amd64 OCI 容器跑完整 `-race` + Coverage ≥ 90% + 5 項演練 + 官方 SignalR client，結束自動清理容器）。
+   - 涉及真實資料庫／Broker／Coverage／Linux `-race` 或 `ci.yml` 改動：`python scripts/local_ci.py --mode ci`（在本機啟動隔離 Compose 並於固定 Linux/amd64 OCI 容器跑完整 `-race` + 原始 Coverage 全倉 ≥ 92%／全框架套件逐一 ≥ 90% + `./tests/portability` 真三庫測試 + 5 項演練 + 官方 SignalR client，結束自動清理容器）。
+   - **七維度測試驗收標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：自 `v0.5.1` 起，品質閘門強制查核 T1 覆蓋率（全倉原始 statement ≥ 92.00%、全框架 production package 逐一 ≥ 90.00%，含 4 個可選子模組）、T2 原生 `Fuzz*`（22 支）、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入測試、T5 真實三資料庫跨引擎測試（PostgreSQL 18.7 / MySQL 8.4 / SQLite）、T6 契約／ArchGuard／獨立文件範例編譯／E2E／演練，以及 T7 `Benchmark*` 冒煙（11 套件）。
 2. **本機 Hook 強制把關**：
    - 啟用一次：`git config core.hooksPath .githooks`。
    - `scripts/local_ci.py` 在乾淨工作樹通過後會於 `.cache/local-ci/<HEAD-sha>.json` 留下驗證章（必須含 `linux_docker: true`，不可用 `--no-docker` 繞過 Linux ext4 驗證）；`.githooks/pre-push` 在推送 `main` 分支或 `v*` tag 前會核對該驗證章（其他開發分支不擋），未通過直接拒絕推送。**AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**

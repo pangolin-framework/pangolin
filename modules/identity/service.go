@@ -71,8 +71,13 @@ type AuthTokens struct {
 // Service implements account lifecycle, login, session & refresh rotation,
 // instant suspension, TOTP 2FA, approval queue, impersonation, and security events.
 type Service struct {
-	cfg StoreConfig
-	jwt *authn.KeyRingJWT
+	cfg       StoreConfig
+	jwt       *authn.KeyRingJWT
+	dummyHash string
+}
+
+type sessionRevisionAdvancer interface {
+	AdvanceSessionRevision(ctx context.Context, tenantID, accountID, sessionID string, expectedRev, newRev int64) error
 }
 
 type StoreConfig struct {
@@ -106,8 +111,20 @@ func NewService(cfg Config) (*Service, error) {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
 	}
 	cfg.PasswordParams = cfg.PasswordParams.normalized()
+	dummyPW := "pangolin-dummy-timing-guard"
+	if cfg.PasswordParams.MinLength > len(dummyPW) {
+		n := cfg.PasswordParams.MinLength
+		if n > maxPasswordBytes {
+			n = maxPasswordBytes
+		}
+		dummyPW = strings.Repeat("x", n)
+	}
+	dummyHash, err := HashPassword(dummyPW, cfg.PasswordParams)
+	if err != nil {
+		return nil, err
+	}
 
-	s := &Service{cfg: StoreConfig{Config: cfg}}
+	s := &Service{cfg: StoreConfig{Config: cfg}, dummyHash: dummyHash}
 	jwtSvc, err := authn.NewKeyRingJWT(cfg.KeyRing, authn.KeyRingJWTConfig{
 		Purpose:        keyring.PurposeJWTSigning,
 		Issuer:         cfg.Issuer,
@@ -133,7 +150,7 @@ func (s *Service) uniquenessScope(tenantID string) string {
 }
 
 // checkTokenAccountStatus runs on every verified Access JWT so account suspension,
-// password changes, and session revocations take effect immediately.
+// password changes, actor suspension, and session revocations take effect immediately.
 func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.TokenClaims) error {
 	acc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Subject)
 	if err != nil || acc.State != StateActive {
@@ -142,9 +159,18 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	if claims.AccountRevision > 0 && acc.Revision != claims.AccountRevision {
 		return ErrSessionRevoked
 	}
+	if claims.Actor != nil && claims.Actor.Kind == secid.PrincipalUser {
+		actorAcc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Actor.ID)
+		if err != nil || actorAcc.State != StateActive {
+			return ErrAccountSuspended
+		}
+	}
 	if claims.SessionID != "" {
 		sess, err := s.cfg.Store.GetSession(ctx, claims.TenantID, claims.SessionID)
 		if err != nil || sess.Revoked || !sess.ExpiresAt.After(s.now()) {
+			return ErrSessionRevoked
+		}
+		if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
 			return ErrSessionRevoked
 		}
 	}
@@ -174,7 +200,7 @@ func (v sessionVerifier) Verify(ctx context.Context, cred secid.Credential) (sec
 		return secid.Result{}, secid.ErrUnauthenticated
 	}
 	assurances := []string{"session"}
-	if acc.TOTPEnabled {
+	if sess.MFAVerified {
 		assurances = append(assurances, "mfa")
 	}
 	return secid.Result{
@@ -199,7 +225,29 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if err != nil || acc.State != StateActive {
 		return Session{}, Account{}, ErrAccountSuspended
 	}
+	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
+		return Session{}, Account{}, ErrSessionRevoked
+	}
 	return sess, acc, nil
+}
+
+func validateEmailAndUsername(rawEmail, rawUsername string) (string, string, error) {
+	email := strings.ToLower(strings.TrimSpace(rawEmail))
+	at := strings.IndexByte(email, '@')
+	if email == "" || len(email) > 254 || strings.ContainsAny(email, " \t\r\n") || at <= 0 || at >= len(email)-1 || strings.LastIndexByte(email, '@') != at {
+		return "", "", fmt.Errorf("%w: invalid email", ErrInvalid)
+	}
+	username := strings.TrimSpace(rawUsername)
+	if username == "" {
+		username = email
+	}
+	if len(username) > 255 || strings.ContainsAny(username, "\r\n") {
+		return "", "", fmt.Errorf("%w: invalid username", ErrInvalid)
+	}
+	if strings.Contains(username, "@") && !strings.EqualFold(username, email) {
+		return "", "", fmt.Errorf("%w: username cannot contain '@' unless matching email", ErrInvalid)
+	}
+	return email, username, nil
 }
 
 // Register creates a new user account in StateActive (or StatePending when RequireApproval is true).
@@ -207,13 +255,9 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (Account, e
 	if ctx == nil || strings.TrimSpace(req.TenantID) == "" || strings.TrimSpace(req.Email) == "" {
 		return Account{}, ErrInvalid
 	}
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if !strings.Contains(email, "@") || len(email) > 254 {
-		return Account{}, fmt.Errorf("%w: invalid email", ErrInvalid)
-	}
-	username := strings.TrimSpace(req.Username)
-	if username == "" {
-		username = email
+	email, username, err := validateEmailAndUsername(req.Email, req.Username)
+	if err != nil {
+		return Account{}, err
 	}
 	hash, err := HashPassword(req.Password, s.cfg.PasswordParams)
 	if err != nil {
@@ -254,17 +298,28 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 		return AuthTokens{}, ErrInvalidCredentials
 	}
 	lookupTenant := strings.TrimSpace(req.TenantID)
-	if s.cfg.Uniqueness == UniquenessGlobal {
-		lookupTenant = ""
-	} else if lookupTenant == "" {
+	if s.cfg.Uniqueness != UniquenessGlobal && lookupTenant == "" {
 		return AuthTokens{}, ErrInvalidCredentials
 	}
 
 	acc, err := s.cfg.Store.FindAccountByIdentifier(ctx, lookupTenant, req.Identifier)
 	if err != nil {
+		if len(req.Password) <= maxPasswordBytes {
+			_, _ = VerifyPassword(req.Password, s.dummyHash)
+		}
 		return AuthTokens{}, ErrInvalidCredentials
 	}
-	if req.TenantID != "" && acc.TenantID != strings.TrimSpace(req.TenantID) {
+	if lookupTenant != "" && acc.TenantID != lookupTenant {
+		if len(req.Password) <= maxPasswordBytes {
+			_, _ = VerifyPassword(req.Password, s.dummyHash)
+		}
+		return AuthTokens{}, ErrInvalidCredentials
+	}
+	if acc.PasswordHash == "" {
+		if len(req.Password) <= maxPasswordBytes {
+			_, _ = VerifyPassword(req.Password, s.dummyHash)
+		}
+		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_password")
 		return AuthTokens{}, ErrInvalidCredentials
 	}
 	ok, err := VerifyPassword(req.Password, acc.PasswordHash)
@@ -282,6 +337,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 	}
 
 	amr := []string{"pwd"}
+	mfaVerified := false
 	totpRequired := acc.TOTPEnabled
 	if !totpRequired && s.cfg.RequireTOTP != nil && s.cfg.RequireTOTP(ctx, acc.TenantID) {
 		totpRequired = true
@@ -295,7 +351,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 			return AuthTokens{}, ErrTOTPRequired
 		}
 		if req.TOTPCode != "" {
-			secret, err := s.openTOTPSecret(ctx, acc)
+			secret, err := s.openTOTPSecret(ctx, acc, acc.TOTPSecretEnc)
 			if err != nil {
 				return AuthTokens{}, ErrInvalidTOTP
 			}
@@ -304,8 +360,15 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 				s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_totp")
 				return AuthTokens{}, ErrInvalidTOTP
 			}
-			_ = s.cfg.Store.UpdateLastTOTPStep(ctx, acc.TenantID, acc.ID, step)
+			if err := s.cfg.Store.UpdateLastTOTPStep(ctx, acc.TenantID, acc.ID, step); err != nil {
+				if errors.Is(err, ErrInvalidTOTP) {
+					s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "totp_replay")
+					return AuthTokens{}, ErrInvalidTOTP
+				}
+				return AuthTokens{}, err
+			}
 			amr = append(amr, "totp")
+			mfaVerified = true
 		} else {
 			consumed, err := s.cfg.Store.ConsumeRecoveryCode(ctx, acc.TenantID, acc.ID, hashOpaqueToken(normalizeRecoveryCode(req.RecoveryCode)), s.now())
 			if err != nil || !consumed {
@@ -313,13 +376,14 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 				return AuthTokens{}, ErrInvalidTOTP
 			}
 			amr = append(amr, "recovery")
+			mfaVerified = true
 		}
 	}
 
-	return s.issueSessionAndTokens(ctx, acc, amr, req.ClientIP, req.UserAgent)
+	return s.issueSessionAndTokens(ctx, acc, amr, mfaVerified, req.ClientIP, req.UserAgent)
 }
 
-func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []string, clientIP, userAgent string) (AuthTokens, error) {
+func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []string, mfaVerified bool, clientIP, userAgent string) (AuthTokens, error) {
 	now := s.now()
 	sessID, err := generateID("ses")
 	if err != nil {
@@ -330,15 +394,17 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		return AuthTokens{}, err
 	}
 	sess := Session{
-		ID:         sessID,
-		AccountID:  acc.ID,
-		TenantID:   acc.TenantID,
-		TokenHash:  hashOpaqueToken(sessToken),
-		ClientIP:   clientIP,
-		UserAgent:  userAgent,
-		ExpiresAt:  now.Add(s.cfg.SessionTTL),
-		CreatedAt:  now,
-		LastSeenAt: now,
+		ID:              sessID,
+		AccountID:       acc.ID,
+		TenantID:        acc.TenantID,
+		AccountRevision: acc.Revision,
+		TokenHash:       hashOpaqueToken(sessToken),
+		ClientIP:        clientIP,
+		UserAgent:       userAgent,
+		MFAVerified:     mfaVerified,
+		ExpiresAt:       now.Add(s.cfg.SessionTTL),
+		CreatedAt:       now,
+		LastSeenAt:      now,
 	}
 	if err := s.cfg.Store.CreateSession(ctx, sess); err != nil {
 		return AuthTokens{}, err
@@ -357,14 +423,15 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		return AuthTokens{}, err
 	}
 	rt := RefreshToken{
-		ID:        rtID,
-		FamilyID:  familyID,
-		AccountID: acc.ID,
-		TenantID:  acc.TenantID,
-		SessionID: sess.ID,
-		TokenHash: hashOpaqueToken(rtPlain),
-		ExpiresAt: now.Add(s.cfg.RefreshTTL),
-		CreatedAt: now,
+		ID:              rtID,
+		FamilyID:        familyID,
+		AccountID:       acc.ID,
+		TenantID:        acc.TenantID,
+		SessionID:       sess.ID,
+		AccountRevision: acc.Revision,
+		TokenHash:       hashOpaqueToken(rtPlain),
+		ExpiresAt:       now.Add(s.cfg.RefreshTTL),
+		CreatedAt:       now,
 	}
 	if err := s.cfg.Store.CreateRefreshToken(ctx, rt); err != nil {
 		return AuthTokens{}, err
@@ -408,11 +475,14 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	now := s.now()
 	if rt.UsedAt != nil {
 		// Replay attack detected: revoke the entire family + session!
-		_ = s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
-		_ = s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
+		famErr := s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
+		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
 		if s.cfg.OnSessionRevoked != nil {
 			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
+		}
+		if famErr != nil || sessErr != nil {
+			return AuthTokens{}, errors.Join(ErrRefreshReplay, famErr, sessErr)
 		}
 		return AuthTokens{}, ErrRefreshReplay
 	}
@@ -423,8 +493,14 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	if err != nil || acc.State != StateActive {
 		return AuthTokens{}, ErrAccountSuspended
 	}
+	if rt.AccountRevision > 0 && rt.AccountRevision != acc.Revision {
+		return AuthTokens{}, ErrSessionRevoked
+	}
 	sess, err := s.cfg.Store.GetSession(ctx, rt.TenantID, rt.SessionID)
 	if err != nil || sess.Revoked || !sess.ExpiresAt.After(now) {
+		return AuthTokens{}, ErrSessionRevoked
+	}
+	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
 		return AuthTokens{}, ErrSessionRevoked
 	}
 
@@ -437,30 +513,37 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		return AuthTokens{}, err
 	}
 	nextRT := RefreshToken{
-		ID:        nextID,
-		FamilyID:  rt.FamilyID,
-		AccountID: rt.AccountID,
-		TenantID:  rt.TenantID,
-		SessionID: rt.SessionID,
-		TokenHash: hashOpaqueToken(nextPlain),
-		ExpiresAt: now.Add(s.cfg.RefreshTTL),
-		CreatedAt: now,
+		ID:              nextID,
+		FamilyID:        rt.FamilyID,
+		AccountID:       rt.AccountID,
+		TenantID:        rt.TenantID,
+		SessionID:       rt.SessionID,
+		AccountRevision: acc.Revision,
+		TokenHash:       hashOpaqueToken(nextPlain),
+		ExpiresAt:       now.Add(s.cfg.RefreshTTL),
+		CreatedAt:       now,
 	}
 	rotated, err := s.cfg.Store.MarkRefreshTokenUsedAndInsert(ctx, rt.ID, now, nextRT)
 	if err != nil {
 		return AuthTokens{}, err
 	}
 	if !rotated {
-		// Concurrent replay race: revoke entire family.
-		_ = s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
-		_ = s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
+		// Concurrent replay race: revoke entire family + session.
+		famErr := s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
+		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
+		if s.cfg.OnSessionRevoked != nil {
+			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
+		}
+		if famErr != nil || sessErr != nil {
+			return AuthTokens{}, errors.Join(ErrRefreshReplay, famErr, sessErr)
+		}
 		return AuthTokens{}, ErrRefreshReplay
 	}
 
 	accessExp := now.Add(s.cfg.AccessTTL)
 	amr := []string{"refresh"}
-	if acc.TOTPEnabled {
+	if sess.MFAVerified {
 		amr = append(amr, "mfa")
 	}
 	accessJWT, err := s.jwt.Sign(ctx, authn.TokenClaims{
@@ -504,8 +587,19 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 	if err != nil {
 		return Account{}, err
 	}
-	_ = s.cfg.Store.RevokeOtherSessions(ctx, tenantID, accountID, keepSessionID)
-	_ = s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, keepSessionID)
+	if keepSessionID != "" {
+		if adv, ok := s.cfg.Store.(sessionRevisionAdvancer); ok {
+			if err := adv.AdvanceSessionRevision(ctx, tenantID, accountID, keepSessionID, acc.Revision, updated.Revision); err != nil {
+				return Account{}, err
+			}
+		}
+	}
+	if err := s.cfg.Store.RevokeOtherSessions(ctx, tenantID, accountID, keepSessionID); err != nil {
+		return Account{}, err
+	}
+	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, keepSessionID); err != nil {
+		return Account{}, err
+	}
 	s.recordEvent(ctx, tenantID, accountID, "password.changed", clientIP, "")
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
@@ -566,12 +660,19 @@ func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, a
 	if err != nil {
 		return Account{}, err
 	}
+	if acc.State != StateActive {
+		return Account{}, fmt.Errorf("%w: account is not active", ErrInvalid)
+	}
 	updated, err := s.cfg.Store.UpdateAccountState(ctx, b.Ref.TenantID, accountID, StateSuspended, acc.Revision, s.now())
 	if err != nil {
 		return Account{}, err
 	}
-	_ = s.cfg.Store.RevokeAllAccountSessions(ctx, b.Ref.TenantID, accountID)
-	_ = s.cfg.Store.RevokeAccountRefreshTokens(ctx, b.Ref.TenantID, accountID, "")
+	if err := s.cfg.Store.RevokeAllAccountSessions(ctx, b.Ref.TenantID, accountID); err != nil {
+		return Account{}, err
+	}
+	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, b.Ref.TenantID, accountID, ""); err != nil {
+		return Account{}, err
+	}
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.suspended", "", reason)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
@@ -588,6 +689,9 @@ func (s *Service) ActivateAccount(ctx context.Context, authz policy.Authorizer, 
 	acc, err := s.cfg.Store.GetAccount(ctx, b.Ref.TenantID, accountID)
 	if err != nil {
 		return Account{}, err
+	}
+	if acc.State != StateSuspended {
+		return Account{}, fmt.Errorf("%w: account is not suspended", ErrInvalid)
 	}
 	updated, err := s.cfg.Store.UpdateAccountState(ctx, b.Ref.TenantID, accountID, StateActive, acc.Revision, s.now())
 	if err != nil {
@@ -642,6 +746,9 @@ func (s *Service) EnrollTOTP(ctx context.Context, tenantID, accountID, issuer st
 	if err != nil {
 		return TOTPEnrollment{}, err
 	}
+	if acc.TOTPEnabled {
+		return TOTPEnrollment{}, ErrConflict
+	}
 	enr, err := GenerateTOTPSecret(issuer, acc.Email)
 	if err != nil {
 		return TOTPEnrollment{}, err
@@ -663,7 +770,10 @@ func (s *Service) ConfirmTOTP(ctx context.Context, tenantID, accountID, code str
 	if err != nil {
 		return nil, err
 	}
-	secret, err := s.openTOTPSecret(ctx, acc)
+	if acc.TOTPEnabled {
+		return nil, ErrConflict
+	}
+	secret, err := s.openTOTPSecret(ctx, acc, acc.PendingTOTPSecretEnc)
 	if err != nil {
 		return nil, ErrInvalidTOTP
 	}
@@ -722,10 +832,11 @@ func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targ
 		return "", ErrAccountSuspended
 	}
 	targetRef := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: target.ID}
-	if s.cfg.ImpersonationAudit != nil {
-		if err := s.cfg.ImpersonationAudit(ctx, b.Principal, targetRef, b.Ref.TenantID, reason); err != nil {
-			return "", errors.Join(secid.ErrImpersonationAuditFailed, err)
-		}
+	if s.cfg.ImpersonationAudit == nil {
+		return "", secid.ErrImpersonationAuditFailed
+	}
+	if err := s.cfg.ImpersonationAudit(ctx, b.Principal, targetRef, b.Ref.TenantID, reason); err != nil {
+		return "", errors.Join(secid.ErrImpersonationAuditFailed, err)
 	}
 	actor := b.Principal
 	now := s.now()
@@ -756,9 +867,9 @@ func (s *Service) CreateExternalAccount(ctx context.Context, tenantID, email, us
 	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(email) == "" {
 		return Account{}, ErrInvalid
 	}
-	email = strings.ToLower(strings.TrimSpace(email))
-	if username == "" {
-		username = email
+	normEmail, normUsername, err := validateEmailAndUsername(email, username)
+	if err != nil {
+		return Account{}, err
 	}
 	id, err := generateID("usr")
 	if err != nil {
@@ -772,8 +883,8 @@ func (s *Service) CreateExternalAccount(ctx context.Context, tenantID, email, us
 	acc := Account{
 		ID:          id,
 		TenantID:    strings.TrimSpace(tenantID),
-		Email:       email,
-		Username:    username,
+		Email:       normEmail,
+		Username:    normUsername,
 		DisplayName: strings.TrimSpace(displayName),
 		State:       state,
 		Revision:    1,
@@ -800,7 +911,7 @@ func (s *Service) IssueTokensForExternalLogin(ctx context.Context, tenantID, acc
 	case StateSuspended, StateRejected:
 		return AuthTokens{}, ErrAccountSuspended
 	}
-	return s.issueSessionAndTokens(ctx, acc, []string{"oidc:" + provider}, clientIP, userAgent)
+	return s.issueSessionAndTokens(ctx, acc, []string{"oidc:" + provider}, false, clientIP, userAgent)
 }
 
 func (s *Service) totpAAD(acc Account) []byte {
@@ -818,19 +929,19 @@ func (s *Service) sealTOTPSecret(ctx context.Context, acc Account, secret string
 	return "enc:" + string(ct), nil
 }
 
-func (s *Service) openTOTPSecret(ctx context.Context, acc Account) (string, error) {
-	if strings.HasPrefix(acc.TOTPSecretEnc, "enc:") {
+func (s *Service) openTOTPSecret(ctx context.Context, acc Account, sealed string) (string, error) {
+	if strings.HasPrefix(sealed, "enc:") {
 		if s.cfg.Encryptor == nil {
 			return "", ErrInvalid
 		}
-		plain, err := s.cfg.Encryptor.Decrypt(ctx, keyring.PurposeSettingsEncryption, []byte(strings.TrimPrefix(acc.TOTPSecretEnc, "enc:")), s.totpAAD(acc))
+		plain, err := s.cfg.Encryptor.Decrypt(ctx, keyring.PurposeSettingsEncryption, []byte(strings.TrimPrefix(sealed, "enc:")), s.totpAAD(acc))
 		if err != nil {
 			return "", err
 		}
 		return string(plain), nil
 	}
-	if strings.HasPrefix(acc.TOTPSecretEnc, "plain:") {
-		return strings.TrimPrefix(acc.TOTPSecretEnc, "plain:"), nil
+	if strings.HasPrefix(sealed, "plain:") {
+		return strings.TrimPrefix(sealed, "plain:"), nil
 	}
 	return "", ErrInvalid
 }

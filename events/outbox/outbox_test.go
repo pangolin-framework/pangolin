@@ -186,3 +186,51 @@ func TestDeliveryPolicyAndWorker(t *testing.T) {
 		t.Fatal(e, ok)
 	}
 }
+
+type ctxCapturingStore struct {
+	claim       *Claim
+	ctxErr      error
+	hasDeadline bool
+	called      bool
+}
+
+func (s *ctxCapturingStore) Append(context.Context, distributed.Envelope, []byte) error { return nil }
+func (s *ctxCapturingStore) Claim(context.Context, string, Policy) (*Claim, error) {
+	return s.claim, nil
+}
+func (s *ctxCapturingStore) Complete(ctx context.Context, _ Claim, _ bool, _ time.Duration, _ string) error {
+	s.called = true
+	s.ctxErr = ctx.Err()
+	_, s.hasDeadline = ctx.Deadline()
+	return ctx.Err()
+}
+
+type cancelAfterSendBroker struct{ cancel context.CancelFunc }
+
+func (b cancelAfterSendBroker) Send(context.Context, distributed.Envelope) error {
+	b.cancel()
+	return nil
+}
+
+func TestWorkerCompleteUsesBoundedUncanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &ctxCapturingStore{claim: &Claim{Envelope: fact(), Token: "tok", Attempts: 1}}
+	p := validPolicy()
+	p.Lease = 2 * time.Second
+	w, err := NewWorker(s, cancelAfterSendBroker{cancel: cancel}, p, "w-cleanup", func(context.Context, distributed.Envelope) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := w.Dispatch(ctx)
+	if err != nil || !ok {
+		t.Fatalf("M1: Complete failed when caller ctx canceled right after Send: ok=%v err=%v", ok, err)
+	}
+	if !s.called || s.ctxErr != nil {
+		t.Fatalf("M1: Complete saw canceled context: called=%v err=%v", s.called, s.ctxErr)
+	}
+	if !s.hasDeadline {
+		t.Fatal("M1: Complete context must have a bounded timeout deadline")
+	}
+}

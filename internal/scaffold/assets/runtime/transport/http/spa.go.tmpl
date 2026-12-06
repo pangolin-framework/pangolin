@@ -60,8 +60,11 @@ type SPAHandler struct {
 // NewSPAHandler validates cfg (verifying that IndexFile exists and is a regular
 // file in cfg.FS) and returns an immutable SPAHandler.
 func NewSPAHandler(cfg SPAConfig) (*SPAHandler, error) {
-	if cfg.FS == nil {
+	if isNilInterface(cfg.FS) {
 		return nil, fmt.Errorf("%w: nil FS", ErrInvalidSPAConfig)
+	}
+	if strings.ContainsAny(cfg.IndexFile, "\\\x00") {
+		return nil, fmt.Errorf("%w: invalid index file %q", ErrInvalidSPAConfig, cfg.IndexFile)
 	}
 	indexFile := strings.TrimPrefix(strings.TrimSpace(cfg.IndexFile), "/")
 	if indexFile == "" {
@@ -74,9 +77,17 @@ func NewSPAHandler(cfg SPAConfig) (*SPAHandler, error) {
 	if err != nil || info.IsDir() {
 		return nil, fmt.Errorf("%w: index file %q must exist as a regular file", ErrInvalidSPAConfig, indexFile)
 	}
-	immutablePrefixes := cfg.ImmutablePrefixes
-	if immutablePrefixes == nil {
-		immutablePrefixes = []string{"/assets/"}
+	apiPrefixes, err := normalizeSPAPrefixes(cfg.APIPrefixes)
+	if err != nil {
+		return nil, err
+	}
+	rawImmutable := cfg.ImmutablePrefixes
+	if rawImmutable == nil {
+		rawImmutable = []string{"/assets/"}
+	}
+	immutablePrefixes, err := normalizeSPAPrefixes(rawImmutable)
+	if err != nil {
+		return nil, err
 	}
 	immCache := cfg.ImmutableCacheControl
 	if immCache == "" {
@@ -93,8 +104,8 @@ func NewSPAHandler(cfg SPAConfig) (*SPAHandler, error) {
 	h := &SPAHandler{
 		fsys:                  cfg.FS,
 		indexFile:             indexFile,
-		apiPrefixes:           append([]string(nil), cfg.APIPrefixes...),
-		immutablePrefixes:     append([]string(nil), immutablePrefixes...),
+		apiPrefixes:           apiPrefixes,
+		immutablePrefixes:     immutablePrefixes,
 		immutableCacheControl: immCache,
 		staticCacheControl:    staticCache,
 		indexCacheControl:     indexCache,
@@ -107,8 +118,38 @@ func NewSPAHandler(cfg SPAConfig) (*SPAHandler, error) {
 	return h, nil
 }
 
+func normalizeSPAPrefixes(prefixes []string) ([]string, error) {
+	out := make([]string, 0, len(prefixes))
+	for _, raw := range prefixes {
+		if strings.ContainsAny(raw, "\\\x00") {
+			return nil, fmt.Errorf("%w: invalid prefix %q", ErrInvalidSPAConfig, raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if hasTraversalSegment(trimmed) {
+			return nil, fmt.Errorf("%w: invalid prefix %q", ErrInvalidSPAConfig, raw)
+		}
+		hasTrailing := strings.HasSuffix(trimmed, "/")
+		cleaned := path.Clean("/" + trimmed)
+		if cleaned == "/" {
+			return nil, fmt.Errorf("%w: prefix %q cannot be root", ErrInvalidSPAConfig, raw)
+		}
+		if hasTrailing {
+			cleaned += "/"
+		}
+		out = append(out, cleaned)
+	}
+	return out, nil
+}
+
 // ServeHTTP serves static files from FS or falls back to IndexFile for SPA routes.
 func (h *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h == nil || isNilInterface(h.fsys) || r == nil || r.URL == nil {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)

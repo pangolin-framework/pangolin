@@ -38,8 +38,13 @@ func (r Route) Send(ctx context.Context, event distributed.Envelope) error {
 	return nil
 }
 
+type liveSubscription interface {
+	Next(context.Context) (nats.LiveDelivery, error)
+	Close(context.Context) error
+}
+
 type Receiver struct {
-	sub      *nats.LiveSubscription
+	sub      liveSubscription
 	hub      *realtime.Hub
 	cancel   context.CancelFunc
 	done     chan struct{}
@@ -112,14 +117,36 @@ func (r *Receiver) Drain(ctx context.Context) error {
 	select {
 	case <-r.done:
 		return nil
+	default:
+	}
+	if ctx == nil {
+		<-r.done
+		return nil
+	}
+	select {
+	case <-r.done:
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
+const closeCleanupTimeout = 2 * time.Second
+
 func (r *Receiver) Close(ctx context.Context) error {
 	r.cancel()
 	err := r.Drain(ctx)
-	r.cleanup.Do(func() { r.closeErr = r.sub.Close(ctx) })
+	r.cleanup.Do(func() {
+		if r.sub == nil {
+			return
+		}
+		base := ctx
+		if base == nil {
+			base = context.Background()
+		}
+		cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(base), closeCleanupTimeout)
+		defer stop()
+		r.closeErr = r.sub.Close(cleanupCtx)
+	})
 	return errors.Join(err, r.closeErr)
 }

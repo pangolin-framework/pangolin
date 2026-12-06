@@ -119,10 +119,53 @@ func (r *VersionedRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // "GET /livez" or "GET /readyz") directly on the router without version
 // prefixes, API-Version headers, or deprecation headers.
 func (r *VersionedRouter) HandleUnversioned(pattern string, handler http.Handler) {
-	if r == nil || r.mux == nil || handler == nil || strings.TrimSpace(pattern) == "" {
+	if r == nil || r.mux == nil || isNilInterface(handler) || strings.TrimSpace(pattern) == "" {
 		return
 	}
+	_ = r.registerMux(pattern, handler)
+}
+
+func (r *VersionedRouter) registerMux(pattern string, handler http.Handler) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("%w: %v", ErrInvalidVersion, rec)
+		}
+	}()
 	r.mux.Handle(pattern, handler)
+	return nil
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := t.UTC()
+	return &cp
+}
+
+func cloneAPIVersion(ver APIVersion) APIVersion {
+	ver.DeprecatedAt = cloneTimePtr(ver.DeprecatedAt)
+	ver.SunsetAt = cloneTimePtr(ver.SunsetAt)
+	return ver
+}
+
+func cloneRouteMeta(rm RouteMeta) RouteMeta {
+	if rm.Tags != nil {
+		rm.Tags = append([]string(nil), rm.Tags...)
+	}
+	rm.DeprecatedAt = cloneTimePtr(rm.DeprecatedAt)
+	rm.SunsetAt = cloneTimePtr(rm.SunsetAt)
+	return rm
+}
+
+func hasInvalidPatternChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '\\' {
+			return true
+		}
+	}
+	return false
 }
 
 // Group declares a new API version group. Duplicate version names or colliding
@@ -149,19 +192,17 @@ func (r *VersionedRouter) Group(ver APIVersion) (*VersionGroup, error) {
 	if prefix == "" {
 		return nil, fmt.Errorf("%w: prefix cannot be root", ErrInvalidVersion)
 	}
+	if hasInvalidPatternChars(prefix) {
+		return nil, fmt.Errorf("%w: invalid prefix %q", ErrInvalidVersion, ver.Prefix)
+	}
 	if owner, exists := r.prefixes[prefix]; exists {
 		return nil, fmt.Errorf("%w: prefix %q already owned by version %q", ErrInvalidVersion, prefix, owner)
 	}
+	ver = cloneAPIVersion(ver)
 	ver.Name = name
 	ver.Prefix = prefix
 	if ver.DeprecatedAt != nil {
-		t := ver.DeprecatedAt.UTC()
-		ver.DeprecatedAt = &t
 		ver.Deprecated = true
-	}
-	if ver.SunsetAt != nil {
-		t := ver.SunsetAt.UTC()
-		ver.SunsetAt = &t
 	}
 	g := &VersionGroup{
 		router:  r,
@@ -184,7 +225,7 @@ func (r *VersionedRouter) Versions() []APIVersion {
 	sort.Strings(names)
 	out := make([]APIVersion, len(names))
 	for i, name := range names {
-		out[i] = r.groups[name].version
+		out[i] = cloneAPIVersion(r.groups[name].version)
 	}
 	return out
 }
@@ -198,7 +239,11 @@ func (r *VersionedRouter) Routes(versionName string) []VersionedRoute {
 	if !ok {
 		return nil
 	}
-	out := append([]VersionedRoute(nil), g.routes...)
+	out := make([]VersionedRoute, len(g.routes))
+	for i, rt := range g.routes {
+		rt.Meta = cloneRouteMeta(rt.Meta)
+		out[i] = rt
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].FullPath != out[j].FullPath {
 			return out[i].FullPath < out[j].FullPath
@@ -349,12 +394,17 @@ type VersionGroup struct {
 }
 
 // Version returns the APIVersion descriptor of this group.
-func (g *VersionGroup) Version() APIVersion { return g.version }
+func (g *VersionGroup) Version() APIVersion {
+	if g == nil {
+		return APIVersion{}
+	}
+	return cloneAPIVersion(g.version)
+}
 
 // Handle registers an HTTP endpoint under this group's prefix, automatically
 // emitting API-Version plus any RFC 9745 Deprecation / RFC 8594 Sunset headers.
 func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, meta ...RouteMeta) error {
-	if g == nil || g.router == nil || handler == nil {
+	if g == nil || g.router == nil || g.router.mux == nil || isNilInterface(handler) {
 		return ErrInvalidVersion
 	}
 	m := strings.ToUpper(strings.TrimSpace(method))
@@ -370,6 +420,9 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 	if !strings.HasPrefix(cleanPath, "/") {
 		cleanPath = "/" + cleanPath
 	}
+	if hasInvalidPatternChars(cleanPath) {
+		return fmt.Errorf("%w: invalid route path %q", ErrInvalidVersion, routePath)
+	}
 	fullPath := g.version.Prefix + cleanPath
 	if cleanPath == "/" {
 		fullPath = g.version.Prefix
@@ -380,24 +433,21 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 	}
 	var rm RouteMeta
 	if len(meta) > 0 {
-		rm = meta[0]
+		rm = cloneRouteMeta(meta[0])
 		if rm.DeprecatedAt != nil {
-			t := rm.DeprecatedAt.UTC()
-			rm.DeprecatedAt = &t
 			rm.Deprecated = true
-		}
-		if rm.SunsetAt != nil {
-			t := rm.SunsetAt.UTC()
-			rm.SunsetAt = &t
 		}
 	}
 
-	ver := g.version
+	ver := cloneAPIVersion(g.version)
+	rmForHandler := cloneRouteMeta(rm)
 	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeVersionHeaders(w.Header(), ver, rm)
+		writeVersionHeaders(w.Header(), ver, rmForHandler)
 		handler.ServeHTTP(w, r)
 	})
-	g.router.mux.Handle(key, wrapped)
+	if err := g.router.registerMux(key, wrapped); err != nil {
+		return err
+	}
 	g.router.seenRoutes[key] = true
 	g.routes = append(g.routes, VersionedRoute{
 		Version:  ver.Name,

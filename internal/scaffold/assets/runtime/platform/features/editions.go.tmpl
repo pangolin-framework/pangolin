@@ -245,11 +245,11 @@ type EditionStore interface {
 
 // ResolvedFeature captures the winning value and layer ("default", "edition", "tenant").
 type ResolvedFeature struct {
-	Name      string `json:"name"`
+	Name      string    `json:"name"`
 	Kind      ValueKind `json:"kind"`
-	Value     string `json:"value"`
-	Source    string `json:"source"`
-	EditionID string `json:"edition_id,omitempty"`
+	Value     string    `json:"value"`
+	Source    string    `json:"source"`
+	EditionID string    `json:"edition_id,omitempty"`
 }
 
 // PlanEvaluator resolves features across Default < Edition < Tenant layers
@@ -412,6 +412,9 @@ func (e *PlanEvaluator) RequireFeature(ctx context.Context, featureName string) 
 // RequireQuota enforces that projectedUsage does not exceed the tenant's Numeric
 // feature limit (negative limits represent unlimited quota).
 func (e *PlanEvaluator) RequireQuota(ctx context.Context, featureName string, projectedUsage int64) error {
+	if projectedUsage < 0 {
+		return fmt.Errorf("%w: projected usage must be non-negative", ErrInvalid)
+	}
 	limit, err := e.GetNumeric(ctx, featureName)
 	if err != nil {
 		return err
@@ -473,11 +476,18 @@ func NewMemoryEditionStore() *MemoryEditionStore {
 }
 
 func (m *MemoryEditionStore) UpsertEdition(_ context.Context, ed Edition) error {
-	if strings.TrimSpace(ed.ID) == "" || strings.TrimSpace(ed.Code) == "" {
+	ed.ID = strings.TrimSpace(ed.ID)
+	ed.Code = strings.TrimSpace(ed.Code)
+	if ed.ID == "" || ed.Code == "" {
 		return ErrInvalid
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for existingID, existing := range m.editions {
+		if existingID != ed.ID && existing.Code == ed.Code {
+			return fmt.Errorf("%w: duplicate edition code", ErrInvalid)
+		}
+	}
 	copied := ed
 	copied.Features = make(map[string]string, len(ed.Features))
 	for k, v := range ed.Features {
@@ -491,6 +501,7 @@ func (m *MemoryEditionStore) UpsertEdition(_ context.Context, ed Edition) error 
 }
 
 func (m *MemoryEditionStore) GetEdition(_ context.Context, id string) (Edition, bool, error) {
+	id = strings.TrimSpace(id)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	ed, ok := m.editions[id]
@@ -522,6 +533,7 @@ func (m *MemoryEditionStore) ListEditions(_ context.Context) ([]Edition, error) 
 }
 
 func (m *MemoryEditionStore) DeleteEdition(_ context.Context, id string) error {
+	id = strings.TrimSpace(id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.editions, id)
@@ -534,7 +546,9 @@ func (m *MemoryEditionStore) DeleteEdition(_ context.Context, id string) error {
 }
 
 func (m *MemoryEditionStore) AssignTenantEdition(_ context.Context, tenantID, editionID string) error {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(editionID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	editionID = strings.TrimSpace(editionID)
+	if tenantID == "" || editionID == "" {
 		return ErrInvalid
 	}
 	m.mu.Lock()
@@ -547,6 +561,7 @@ func (m *MemoryEditionStore) AssignTenantEdition(_ context.Context, tenantID, ed
 }
 
 func (m *MemoryEditionStore) GetTenantEdition(_ context.Context, tenantID string) (string, bool, error) {
+	tenantID = strings.TrimSpace(tenantID)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	edID, ok := m.tenantEditions[tenantID]
@@ -554,7 +569,9 @@ func (m *MemoryEditionStore) GetTenantEdition(_ context.Context, tenantID string
 }
 
 func (m *MemoryEditionStore) SetTenantOverride(_ context.Context, tenantID, featureName, value string) error {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(featureName) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	featureName = strings.TrimSpace(featureName)
+	if tenantID == "" || featureName == "" {
 		return ErrInvalid
 	}
 	m.mu.Lock()
@@ -567,6 +584,8 @@ func (m *MemoryEditionStore) SetTenantOverride(_ context.Context, tenantID, feat
 }
 
 func (m *MemoryEditionStore) DeleteTenantOverride(_ context.Context, tenantID, featureName string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	featureName = strings.TrimSpace(featureName)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.tenantOverrides[tenantID], featureName)
@@ -574,6 +593,7 @@ func (m *MemoryEditionStore) DeleteTenantOverride(_ context.Context, tenantID, f
 }
 
 func (m *MemoryEditionStore) ListTenantOverrides(_ context.Context, tenantID string) (map[string]string, error) {
+	tenantID = strings.TrimSpace(tenantID)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	src := m.tenantOverrides[tenantID]

@@ -55,7 +55,7 @@ func TestLiveS3Provider(t *testing.T) {
 	}
 
 	key := "tenant-a/invoices/obj-" + time.Now().Format("150405.000000")
-	payload := []byte("hello real S3 MinIO from panGOlin v0.5.0")
+	payload := []byte("hello real S3 MinIO from panGOlin v0.5.1")
 	if err := prov.Put(ctx, key, bytes.NewReader(payload), int64(len(payload)), "text/plain"); err != nil {
 		t.Fatalf("Put failed: %v", err)
 	}

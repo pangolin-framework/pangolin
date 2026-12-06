@@ -267,11 +267,16 @@ func (r *ValueSourceRegistry) ListValues(ctx context.Context, sourceName, query 
 			})
 		}
 		total := len(filtered)
-		start := (page - 1) * pageSize
-		if start > total {
-			start = total
+		if total == 0 || page-1 > (total-1)/pageSize {
+			return ValuePage{
+				Items:    []ValueItem{},
+				Total:    total,
+				Page:     page,
+				PageSize: pageSize,
+			}, nil
 		}
-		end := min(start+pageSize, total)
+		start := (page - 1) * pageSize
+		end := start + min(pageSize, total-start)
 		return ValuePage{
 			Items:    slices.Clone(filtered[start:end]),
 			Total:    total,

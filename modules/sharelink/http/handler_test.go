@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
@@ -89,7 +90,13 @@ func TestShareLinkHTTPHandlerCoverage(t *testing.T) {
 		{deniedH, http.MethodPost, "/share-links", `{}`, true, http.StatusForbidden},
 		{deniedH, http.MethodDelete, "/share-links/x", "", true, http.StatusForbidden},
 		{h, http.MethodPost, "/share-links", `{"resource_type":""}`, true, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links", `{"resource_type":"doc","resource_id":"d1","allowed_actions":["read"],"ttl_seconds":9223372036854775807}`, true, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links", `{"resource_type":"doc","resource_id":"d1","allowed_actions":["read"],"ttl_seconds":-5}`, true, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links", `{"resource_type":"doc","resource_id":"d1","allowed_actions":["read"]}{"extra":1}`, true, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links", `{"resource_type":"doc","resource_id":"` + strings.Repeat("a", 70*1024) + `","allowed_actions":["read"]}`, true, http.StatusRequestEntityTooLarge},
 		{h, http.MethodPost, "/share-links/redeem", `{"token":"","action":""}`, false, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links/redeem", ``, false, http.StatusBadRequest},
+		{h, http.MethodPost, "/share-links/redeem", `{"token":"` + strings.Repeat("x", 70*1024) + `","action":"read"}`, false, http.StatusRequestEntityTooLarge},
 	} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
@@ -98,19 +105,34 @@ func TestShareLinkHTTPHandlerCoverage(t *testing.T) {
 		}
 		tc.handler.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
-			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, rec.Code, tc.want)
+			t.Fatalf("%s %s: got %d want %d body=%s", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+			t.Fatalf("missing admin Cache-Control no-store header, got %q", got)
 		}
 	}
-	// Closed DB triggers 500 on list & 400 on revoke error.
+	// Closed DB triggers sanitized 500 across create, list, revoke, and redeem (never leaking raw DB error!).
 	_ = res.Pool().Close()
-	recListErr := httptest.NewRecorder()
-	h.ServeHTTP(recListErr, httptest.NewRequest(http.MethodGet, "/share-links", nil).WithContext(ctx))
-	if recListErr.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 on closed DB list, got %d", recListErr.Code)
-	}
-	recRevErr := httptest.NewRecorder()
-	h.ServeHTTP(recRevErr, httptest.NewRequest(http.MethodDelete, "/share-links/x", nil).WithContext(ctx))
-	if recRevErr.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on closed DB revoke, got %d", recRevErr.Code)
+	for _, tc := range []struct {
+		method, path, body string
+		withCtx            bool
+	}{
+		{http.MethodPost, "/share-links", `{"resource_type":"doc","resource_id":"d1","allowed_actions":["read"]}`, true},
+		{http.MethodGet, "/share-links", "", true},
+		{http.MethodDelete, "/share-links/x", "", true},
+		{http.MethodPost, "/share-links/redeem", `{"token":"tok","action":"read"}`, false},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		if tc.withCtx {
+			req = req.WithContext(ctx)
+		}
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s closed DB expected 500, got %d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "database is closed") {
+			t.Fatalf("%s %s leaked raw DB error: %s", tc.method, tc.path, rec.Body.String())
+		}
 	}
 }

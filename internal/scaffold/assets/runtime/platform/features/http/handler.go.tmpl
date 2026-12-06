@@ -5,10 +5,22 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/pangolin-framework/pangolin/platform/features"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+const (
+	maxJSONBodyBytes = 64 << 10
+	defaultPageLimit = 100
+	maxPageLimit     = 500
 )
 
 // Handler serves edition and feature management routes behind policy.Authorizer.
@@ -18,6 +30,7 @@ type Handler struct {
 	evaluator  *features.PlanEvaluator
 	authorizer policy.Authorizer
 	mux        *http.ServeMux
+	handler    http.Handler
 }
 
 // NewHandler creates an authorized editions/features HTTP handler.
@@ -40,21 +53,106 @@ func NewHandler(reg *features.Registry, store features.EditionStore, eval *featu
 	h.mux.HandleFunc("GET /tenants/{tenantID}/features", h.resolveTenantFeatures)
 	h.mux.HandleFunc("PUT /tenants/{tenantID}/features/{name}", h.setTenantOverride)
 	h.mux.HandleFunc("DELETE /tenants/{tenantID}/features/{name}", h.deleteTenantOverride)
+	h.handler = transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(h.mux)
 	return h, nil
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.handler.ServeHTTP(w, r) }
 
-func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, perm string) bool {
+func isHostAdminScope(b scope.ScopeBinding) bool {
+	return b.Ref.TenantID == tenancy.DefaultHostTenantID &&
+		b.Ref.Kind == "tenant" &&
+		b.Ref.ID == tenancy.DefaultHostTenantID
+}
+
+func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, perm string) (scope.ScopeBinding, bool) {
+	b, ok := scope.Current(r.Context())
+	if !ok {
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		return scope.ScopeBinding{}, false
+	}
 	if err := policy.Require(r.Context(), h.authorizer, perm, nil); err != nil {
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		return scope.ScopeBinding{}, false
+	}
+	return b, true
+}
+
+func (h *Handler) authorizeHost(w http.ResponseWriter, r *http.Request, perm string) bool {
+	b, ok := h.authorize(w, r, perm)
+	if !ok {
+		return false
+	}
+	if !isHostAdminScope(b) {
 		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
 		return false
 	}
 	return true
 }
 
+func (h *Handler) authorizeTenant(w http.ResponseWriter, r *http.Request, perm string) (string, bool) {
+	b, ok := h.authorize(w, r, perm)
+	if !ok {
+		return "", false
+	}
+	rawTenant := r.PathValue("tenantID")
+	tenantID := strings.TrimSpace(rawTenant)
+	if tenantID == "" || tenantID != rawTenant {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid tenant identifier.")
+		return "", false
+	}
+	if !isHostAdminScope(b) && b.Ref.TenantID != tenantID {
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		return "", false
+	}
+	return tenantID, true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	defer r.Body.Close()
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body too large.")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload.")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload.")
+		return false
+	}
+	return true
+}
+
+func parsePagination(r *http.Request) (limit, offset int, ok bool) {
+	limit = defaultPageLimit
+	offset = 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return 0, 0, false
+		}
+		if n > maxPageLimit {
+			n = maxPageLimit
+		}
+		limit = n
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return 0, 0, false
+		}
+		offset = n
+	}
+	return limit, offset, true
+}
+
 func (h *Handler) getDefinitions(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsRead) {
+	if _, ok := h.authorize(w, r, features.PermissionEditionsRead); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -64,7 +162,12 @@ func (h *Handler) getDefinitions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listEditions(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsRead) {
+	if _, ok := h.authorize(w, r, features.PermissionEditionsRead); !ok {
+		return
+	}
+	limit, offset, ok := parsePagination(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid pagination parameters.")
 		return
 	}
 	list, err := h.store.ListEditions(r.Context())
@@ -72,42 +175,70 @@ func (h *Handler) listEditions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list editions.")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"editions": list})
+	total := len(list)
+	var page []features.Edition
+	if offset >= total {
+		page = []features.Edition{}
+	} else {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = list[offset:end]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"editions": page,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+	})
 }
 
 func (h *Handler) upsertEdition(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsManage) {
+	if !h.authorizeHost(w, r, features.PermissionEditionsManage) {
 		return
 	}
 	var ed features.Edition
-	if err := json.NewDecoder(r.Body).Decode(&ed); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload.")
+	if !decodeJSON(w, r, &ed) {
 		return
 	}
-	ed.ID = r.PathValue("id")
+	ed.ID = strings.TrimSpace(r.PathValue("id"))
+	ed.Code = strings.TrimSpace(ed.Code)
+	if ed.ID == "" || ed.Code == "" {
+		writeErr(w, http.StatusBadRequest, "EDITION_INVALID", "Edition id and code are required.")
+		return
+	}
 	for name, val := range ed.Features {
 		def, ok := h.registry.Get(name)
 		if !ok {
-			writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", "Unknown feature: "+name)
+			writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", "Unknown feature.")
 			return
 		}
 		if err := def.ValidateValue(val); err != nil {
-			writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", err.Error())
+			writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", "Invalid feature value.")
 			return
 		}
 	}
 	if err := h.store.UpsertEdition(r.Context(), ed); err != nil {
-		writeErr(w, http.StatusBadRequest, "EDITION_INVALID", err.Error())
+		if errors.Is(err, features.ErrInvalid) {
+			writeErr(w, http.StatusBadRequest, "EDITION_INVALID", "Invalid edition payload.")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save edition.")
 		return
 	}
 	writeJSON(w, http.StatusOK, ed)
 }
 
 func (h *Handler) deleteEdition(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsManage) {
+	if !h.authorizeHost(w, r, features.PermissionEditionsManage) {
 		return
 	}
-	if err := h.store.DeleteEdition(r.Context(), r.PathValue("id")); err != nil {
+	if err := h.store.DeleteEdition(r.Context(), strings.TrimSpace(r.PathValue("id"))); err != nil {
+		if errors.Is(err, features.ErrInvalid) {
+			writeErr(w, http.StatusBadRequest, "EDITION_INVALID", "Invalid edition identifier.")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to delete edition.")
 		return
 	}
@@ -115,32 +246,41 @@ func (h *Handler) deleteEdition(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) assignTenantEdition(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsManage) {
+	tenantID, ok := h.authorizeTenant(w, r, features.PermissionEditionsManage)
+	if !ok {
 		return
 	}
 	var body struct {
 		EditionID string `json:"edition_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.EditionID == "" {
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	body.EditionID = strings.TrimSpace(body.EditionID)
+	if body.EditionID == "" {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "edition_id is required.")
 		return
 	}
-	if err := h.store.AssignTenantEdition(r.Context(), r.PathValue("tenantID"), body.EditionID); err != nil {
+	if err := h.store.AssignTenantEdition(r.Context(), tenantID, body.EditionID); err != nil {
 		if errors.Is(err, features.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "EDITION_NOT_FOUND", "Edition not found.")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, "EDITION_INVALID", err.Error())
+		if errors.Is(err, features.ErrInvalid) {
+			writeErr(w, http.StatusBadRequest, "EDITION_INVALID", "Invalid edition assignment.")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to assign edition.")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) resolveTenantFeatures(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsRead) {
+	tenantID, ok := h.authorizeTenant(w, r, features.PermissionEditionsRead)
+	if !ok {
 		return
 	}
-	tenantID := r.PathValue("tenantID")
 	defs := h.registry.Definitions()
 	resolved := make([]features.ResolvedFeature, 0, len(defs))
 	for _, d := range defs {
@@ -155,7 +295,8 @@ func (h *Handler) resolveTenantFeatures(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) setTenantOverride(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsManage) {
+	tenantID, ok := h.authorizeTenant(w, r, features.PermissionEditionsManage)
+	if !ok {
 		return
 	}
 	name := r.PathValue("name")
@@ -167,26 +308,30 @@ func (h *Handler) setTenantOverride(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Value string `json:"value"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	if err := def.ValidateValue(body.Value); err != nil {
-		writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", err.Error())
+		writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", "Invalid feature value.")
 		return
 	}
-	if err := h.store.SetTenantOverride(r.Context(), r.PathValue("tenantID"), name, body.Value); err != nil {
-		writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", err.Error())
+	if err := h.store.SetTenantOverride(r.Context(), tenantID, name, body.Value); err != nil {
+		if errors.Is(err, features.ErrInvalid) {
+			writeErr(w, http.StatusBadRequest, "FEATURE_INVALID", "Invalid tenant override.")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save override.")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) deleteTenantOverride(w http.ResponseWriter, r *http.Request) {
-	if !h.authorize(w, r, features.PermissionEditionsManage) {
+	tenantID, ok := h.authorizeTenant(w, r, features.PermissionEditionsManage)
+	if !ok {
 		return
 	}
-	if err := h.store.DeleteTenantOverride(r.Context(), r.PathValue("tenantID"), r.PathValue("name")); err != nil {
+	if err := h.store.DeleteTenantOverride(r.Context(), tenantID, r.PathValue("name")); err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to delete override.")
 		return
 	}

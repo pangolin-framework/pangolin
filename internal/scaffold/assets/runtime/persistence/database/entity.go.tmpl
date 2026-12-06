@@ -31,17 +31,17 @@ type EntityConfig struct {
 // typed SoftDeleteEntity datafilters, and VersionedEntity optimistic locks
 // across PostgreSQL, MySQL, and SQLite.
 type EntityMeta[T any] struct {
-	table           string
-	alias           string
-	ownerMode       OwnerMode
-	softDelete      bool
-	softDeleteCol   string
-	deletedByCol    string
-	versioned       bool
-	versionCol      string
-	allowedSorts    map[string]string
-	maxLimit        int
-	filters         []FilterPredicate
+	table         string
+	alias         string
+	ownerMode     OwnerMode
+	softDelete    bool
+	softDeleteCol string
+	deletedByCol  string
+	versioned     bool
+	versionCol    string
+	allowedSorts  map[string]string
+	maxLimit      int
+	filters       []FilterPredicate
 }
 
 var (
@@ -228,6 +228,15 @@ func (m *EntityMeta[T]) buildInsert(ctx context.Context, d Dialect, values []Col
 	default:
 		return "", nil, fmt.Errorf("%w: unknown OwnerMode %d", ErrInvalidQuerySpec, m.ownerMode)
 	}
+	for _, cv := range values {
+		col := strings.TrimSpace(cv.Column)
+		if col == "" {
+			return "", nil, fmt.Errorf("%w: empty insert column", ErrInvalidQuerySpec)
+		}
+		if isProtectedOwnerColumn(col, m.ownerMode) {
+			return "", nil, fmt.Errorf("%w: cannot specify owner column %q in insert values", ErrInvalidQuerySpec, col)
+		}
+	}
 	all = append(all, values...)
 
 	cols := make([]string, len(all))
@@ -305,7 +314,7 @@ func (m *EntityMeta[T]) BuildSoftDelete(
 		return "", nil, fmt.Errorf("%w: deletedAt must be non-zero", domain.ErrInvalidTimestamp)
 	}
 	sets := []ColumnValue{
-		{Column: m.softDeleteCol, Value: deletedAt.UTC()},
+		{Column: m.softDeleteCol, Value: TimestampParam(d, deletedAt)},
 		{Column: m.deletedByCol, Value: deletedBy},
 	}
 	return m.BuildOptimisticUpdate(ctx, d, sets, expectedVersion, whereFn)

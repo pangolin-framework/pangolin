@@ -6,6 +6,7 @@
 package serialnumber
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	PermissionRead   = "serialnumber.read"
-	PermissionManage = "serialnumber.manage"
+	PermissionRead         = "serialnumber.read"
+	PermissionManage       = "serialnumber.manage"
+	PermissionManageGlobal = "serialnumber.manage.global"
 )
 
 // RegisterPermissions declares serialnumber management permissions.
@@ -39,6 +41,12 @@ func RegisterPermissions(b *policy.DefinitionBuilder) error {
 		Group:       "serialnumber",
 		Parent:      PermissionRead,
 		DisplayName: "Manage Serial Number Dispensers",
+	})
+	b.Add(policy.PermissionDefinition{
+		Code:        PermissionManageGlobal,
+		Group:       "serialnumber",
+		Parent:      PermissionManage,
+		DisplayName: "Manage Global Serial Number Dispensers",
 	})
 	return nil
 }
@@ -178,19 +186,52 @@ func DiskSegment(kind DiskKind, symbols ...string) Segment {
 	return Segment{Type: SegmentDisk, Kind: kind, Symbols: symbols}
 }
 
+func canonicalSegmentKey(k string) string {
+	switch strings.ToLower(k) {
+	case "inkey", "in_key":
+		return "inkey"
+	default:
+		return strings.ToLower(k)
+	}
+}
+
 func (s *Segment) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
 		return err
 	}
-	var typeVal string
-	for k, v := range raw {
-		if strings.EqualFold(k, "type") {
-			if err := json.Unmarshal(v, &typeVal); err != nil {
-				return fmt.Errorf("%w: invalid segment type", ErrInvalid)
-			}
-			break
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("%w: segment must be a JSON object", ErrInvalid)
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
 		}
+		k := keyTok.(string)
+		canon := canonicalSegmentKey(k)
+		if _, dup := fields[canon]; dup {
+			return fmt.Errorf("%w: duplicate segment key %q", ErrInvalid, k)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return err
+		}
+		fields[canon] = val
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+
+	typeRaw, ok := fields["type"]
+	if !ok {
+		return fmt.Errorf("%w: segment missing type", ErrInvalid)
+	}
+	var typeVal string
+	if err := json.Unmarshal(typeRaw, &typeVal); err != nil {
+		return fmt.Errorf("%w: invalid segment type", ErrInvalid)
 	}
 	if strings.TrimSpace(typeVal) == "" {
 		return fmt.Errorf("%w: segment missing type", ErrInvalid)
@@ -208,33 +249,34 @@ func (s *Segment) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("%w: unknown segment type %q", ErrInvalid, typeVal)
 	}
-	for k, v := range raw {
-		switch strings.ToLower(k) {
-		case "type":
-		case "value":
-			if err := json.Unmarshal(v, &out.Value); err != nil {
-				return err
-			}
-		case "format":
-			if err := json.Unmarshal(v, &out.Format); err != nil {
-				return err
-			}
-		case "source":
-			if err := json.Unmarshal(v, &out.Source); err != nil {
-				return err
-			}
-		case "inkey", "in_key":
-			if err := json.Unmarshal(v, &out.InKey); err != nil {
-				return err
-			}
-		case "kind":
-			if err := json.Unmarshal(v, &out.Kind); err != nil {
-				return err
-			}
-		case "symbols":
-			if err := json.Unmarshal(v, &out.Symbols); err != nil {
-				return err
-			}
+	if v, ok := fields["value"]; ok {
+		if err := json.Unmarshal(v, &out.Value); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["format"]; ok {
+		if err := json.Unmarshal(v, &out.Format); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["source"]; ok {
+		if err := json.Unmarshal(v, &out.Source); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["inkey"]; ok {
+		if err := json.Unmarshal(v, &out.InKey); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["kind"]; ok {
+		if err := json.Unmarshal(v, &out.Kind); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["symbols"]; ok {
+		if err := json.Unmarshal(v, &out.Symbols); err != nil {
+			return err
 		}
 	}
 	*s = out

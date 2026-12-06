@@ -169,6 +169,9 @@ func validSlug(s string) bool { return slugPattern.MatchString(s) }
 func validPrincipal(p scope.PrincipalRef) bool {
 	return p.ID != "" && strings.TrimSpace(p.ID) == p.ID && (p.Kind == "user" || p.Kind == "service")
 }
+func validUserPrincipal(p scope.PrincipalRef) bool {
+	return p.Kind == "user" && p.ID != "" && strings.TrimSpace(p.ID) == p.ID
+}
 func newID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
@@ -233,16 +236,26 @@ func (s *Store) Authorize(ctx context.Context, b scope.ScopeBinding, action stri
 	if ctx == nil || action == "" || scope.Validate(b.Ref) != nil || !validPrincipal(b.Principal) || s.options.Permissions == nil {
 		return scope.ErrDenied
 	}
+	current, ok := scope.Current(ctx)
+	if !ok || current != b {
+		return scope.ErrDenied
+	}
 	var snapshot Snapshot
 	var err error
-	if uow.Check(ctx, false) == nil {
-		current, _ := scope.Current(ctx)
-		if current != b {
-			return scope.ErrDenied
-		}
+	uowErr := uow.Check(ctx, false)
+	if uowErr == nil {
 		snapshot, err = s.verify(b)
 	} else {
+		if !errors.Is(uowErr, uow.ErrRequired) {
+			return uowErr
+		}
+		if _, err = s.verify(b); err != nil {
+			return err
+		}
 		snapshot, err = s.snapshot(ctx, b.Principal, b.Ref)
+		if err == nil && s.sign(snapshot) != b.AuthorityRevision {
+			return scope.ErrDenied
+		}
 	}
 	if err != nil {
 		return err
@@ -266,7 +279,11 @@ func (s *Store) tbl(schema, table string) string {
 // qualification from one consistent read-only visibility snapshot across
 // PostgreSQL, MySQL, and SQLite.
 func (s *Store) snapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (Snapshot, error) {
-	if ctx == nil || scope.Validate(ref) != nil || !validPrincipal(p) || (ref.Kind != contracts.OrganizationKind && ref.Kind != contracts.EnterpriseKind) || s.authority == nil {
+	return s.snapshotWithStates(ctx, p, ref, "active")
+}
+
+func (s *Store) snapshotWithStates(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef, allowedStates ...string) (Snapshot, error) {
+	if ctx == nil || scope.Validate(ref) != nil || !validPrincipal(p) || (ref.Kind != contracts.OrganizationKind && ref.Kind != contracts.EnterpriseKind) || s.authority == nil || len(allowedStates) == 0 {
 		return Snapshot{}, scope.ErrDenied
 	}
 	principal, tenant, ok := s.options.Identity(ctx)
@@ -294,6 +311,11 @@ func (s *Store) snapshot(ctx context.Context, p scope.PrincipalRef, ref scope.Sc
 	ownersTbl := s.tbl("pangolin_organization", "owners")
 	restTbl := s.tbl("pangolin_organization", "restrictions")
 
+	statePlaceholders := make([]string, len(allowedStates))
+	for i := range allowedStates {
+		statePlaceholders[i] = d.Placeholder(14 + i)
+	}
+	nextPH := 14 + len(allowedStates)
 	var result Snapshot
 	result.Ref = ref
 	result.Principal = p
@@ -307,30 +329,34 @@ func (s *Store) snapshot(ctx context.Context, p scope.PrincipalRef, ref scope.Sc
  LEFT JOIN %s m ON m.tenant_id=c.tenant_id AND m.organization_id=c.scope_id AND m.principal_id=%s AND m.principal_kind=%s AND m.state='active'
  LEFT JOIN %s er ON er.tenant_id=c.tenant_id AND er.enterprise_id=c.scope_id AND er.principal_id=%s AND er.principal_kind=%s AND er.state='active'
  LEFT JOIN %s g ON g.tenant_id=c.tenant_id AND g.scope_kind=c.scope_kind AND g.scope_id=c.scope_id AND g.principal_id=%s AND g.principal_kind=%s AND g.state='active'
- WHERE c.tenant_id=%s AND c.scope_kind=%s AND c.scope_id=%s AND c.state='active'
+ WHERE c.tenant_id=%s AND c.scope_kind=%s AND c.scope_id=%s AND c.state IN (%s)
  AND (o.enterprise_id IS NULL OR parent.state='active')
  AND CASE WHEN %s='service' THEN g.role IS NOT NULL WHEN %s='org.organization' THEN m.role IS NOT NULL ELSE er.role IS NOT NULL END
  AND EXISTS (SELECT 1 FROM %s ow JOIN %s ot ON ot.tenant_id=ow.tenant_id AND ot.principal_kind=ow.principal_kind AND ot.principal_id=ow.principal_id AND ot.state='active'
- WHERE ow.tenant_id=c.tenant_id AND ow.scope_kind=c.scope_kind AND ow.scope_id=c.scope_id AND ow.state='active')`,
+ WHERE ow.tenant_id=c.tenant_id AND ow.scope_kind=c.scope_kind AND ow.scope_id=c.scope_id AND ow.principal_kind='user' AND ow.state='active')`,
 		d.Placeholder(1), d.Placeholder(2),
 		scopesTbl, tmTbl, d.Placeholder(3), d.Placeholder(4),
 		orgsTbl, entsTbl,
 		memTbl, d.Placeholder(5), d.Placeholder(6),
 		erTbl, d.Placeholder(7), d.Placeholder(8),
 		grantsTbl, d.Placeholder(9), d.Placeholder(10),
-		d.Placeholder(11), d.Placeholder(12), d.Placeholder(13),
-		d.Placeholder(14), d.Placeholder(15),
+		d.Placeholder(11), d.Placeholder(12), d.Placeholder(13), strings.Join(statePlaceholders, ","),
+		d.Placeholder(nextPH), d.Placeholder(nextPH+1),
 		ownersTbl, tmTbl,
 	)
-	err = tx.QueryRow(ctx, mainSQL,
+	mainArgs := []any{
 		p.Kind, ref.Kind,
 		p.Kind, p.ID,
 		p.ID, p.Kind,
 		p.ID, p.Kind,
 		p.ID, p.Kind,
 		ref.TenantID, ref.Kind, ref.ID,
-		p.Kind, ref.Kind,
-	).Scan(&result.State, &result.Version, &result.TenantRevision, &result.ParentID, &result.ParentVersion, &result.ParentState, &result.Role)
+	}
+	for _, st := range allowedStates {
+		mainArgs = append(mainArgs, st)
+	}
+	mainArgs = append(mainArgs, p.Kind, ref.Kind)
+	err = tx.QueryRow(ctx, mainSQL, mainArgs...).Scan(&result.State, &result.Version, &result.TenantRevision, &result.ParentID, &result.ParentVersion, &result.ParentState, &result.Role)
 	if isNoRows(err) {
 		return Snapshot{}, ErrNotFound
 	}
@@ -396,10 +422,13 @@ func (s *Store) tenantPermission(ctx context.Context, b scope.ScopeBinding, acti
 	return s.options.Permissions.Check(ctx, Snapshot{Ref: b.Ref, Principal: b.Principal, Role: "tenant", State: "active"}, action)
 }
 func (s *Store) targetPermission(ctx context.Context, b scope.ScopeBinding, target scope.ScopeRef, action string) error {
+	return s.targetPermissionWithStates(ctx, b, target, action, "active")
+}
+func (s *Store) targetPermissionWithStates(ctx context.Context, b scope.ScopeBinding, target scope.ScopeRef, action string, allowedStates ...string) error {
 	if target.TenantID != b.Ref.TenantID {
 		return ErrNotFound
 	}
-	snapshot, err := s.snapshot(ctx, b.Principal, target)
+	snapshot, err := s.snapshotWithStates(ctx, b.Principal, target, allowedStates...)
 	if err != nil {
 		return err
 	}

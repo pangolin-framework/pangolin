@@ -589,14 +589,25 @@ func copyUpgradeFile(source, destination string) error {
 	return writeFile(destination, raw)
 }
 
-func timestampBackupName(root string) (string, string, error) {
+var upgradeRename = os.Rename
+
+type upgradeSwapState struct {
+	frameworkMoved bool
+	manifestMoved  bool
+	pangolinMoved  bool
+}
+
+func (c CLI) timestampBackupName() (string, string, error) {
+	if err := c.safeDirectory(".pangolin-backup"); err != nil {
+		return "", "", fmt.Errorf("create upgrade backup: %w", err)
+	}
 	base := time.Now().UTC().Format("20060102T150405Z")
 	for suffix := 0; suffix < 1000; suffix++ {
 		name := base
 		if suffix > 0 {
 			name = fmt.Sprintf("%s-%03d", base, suffix)
 		}
-		absolute := filepath.Join(root, ".pangolin-backup", name)
+		absolute := filepath.Join(c.Dir, ".pangolin-backup", name)
 		if _, err := os.Lstat(absolute); errors.Is(err, os.ErrNotExist) {
 			if err := os.MkdirAll(absolute, 0755); err != nil {
 				return "", "", err
@@ -617,54 +628,68 @@ func removeUpgradePath(path string) error {
 }
 
 func restoreUpgradeBackup(c CLI, stage, backup string) error {
+	return restoreUpgradeBackupState(c, stage, backup, upgradeSwapState{
+		frameworkMoved: true,
+		manifestMoved:  true,
+		pangolinMoved:  true,
+	})
+}
+
+func restoreUpgradeBackupState(c CLI, stage, backup string, state upgradeSwapState) error {
 	var rollbackErrors []error
 	frameworkOld := filepath.Join(stage, "old-framework")
 	manifestOld := filepath.Join(stage, "old-manifest")
 	pangolinOld := filepath.Join(stage, "old-pangolin")
 
-	frameworkTarget := filepath.Join(c.Dir, "framework")
-	if err := removeUpgradePath(frameworkTarget); err != nil {
-		rollbackErrors = append(rollbackErrors, fmt.Errorf("remove framework during rollback: %w", err))
-	}
-	if _, err := os.Lstat(frameworkOld); err == nil {
-		if err := os.Rename(frameworkOld, frameworkTarget); err != nil {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore framework rename: %w", err))
-			if copyErr := copyUpgradeDirectory(filepath.Join(backup, "framework"), frameworkTarget); copyErr != nil {
-				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore framework backup: %w", copyErr))
-			}
+	if state.frameworkMoved {
+		frameworkTarget := filepath.Join(c.Dir, "framework")
+		if err := removeUpgradePath(frameworkTarget); err != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("remove framework during rollback: %w", err))
 		}
-	} else if copyErr := copyUpgradeDirectory(filepath.Join(backup, "framework"), frameworkTarget); copyErr != nil {
-		rollbackErrors = append(rollbackErrors, fmt.Errorf("restore framework backup: %w", copyErr))
+		if _, err := os.Lstat(frameworkOld); err == nil {
+			if err := upgradeRename(frameworkOld, frameworkTarget); err != nil {
+				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore framework rename: %w", err))
+				if copyErr := copyUpgradeDirectory(filepath.Join(backup, "framework"), frameworkTarget); copyErr != nil {
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore framework backup: %w", copyErr))
+				}
+			}
+		} else if copyErr := copyUpgradeDirectory(filepath.Join(backup, "framework"), frameworkTarget); copyErr != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore framework backup: %w", copyErr))
+		}
 	}
 
-	manifestTarget := filepath.Join(c.Dir, "runtime-manifest.json")
-	if err := os.Remove(manifestTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
-		rollbackErrors = append(rollbackErrors, fmt.Errorf("remove manifest during rollback: %w", err))
-	}
-	if _, err := os.Lstat(manifestOld); err == nil {
-		if err := os.Rename(manifestOld, manifestTarget); err != nil {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore manifest rename: %w", err))
-			if copyErr := copyUpgradeFile(filepath.Join(backup, "runtime-manifest.json"), manifestTarget); copyErr != nil {
-				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore manifest backup: %w", copyErr))
-			}
+	if state.manifestMoved {
+		manifestTarget := filepath.Join(c.Dir, "runtime-manifest.json")
+		if err := os.Remove(manifestTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("remove manifest during rollback: %w", err))
 		}
-	} else if copyErr := copyUpgradeFile(filepath.Join(backup, "runtime-manifest.json"), manifestTarget); copyErr != nil {
-		rollbackErrors = append(rollbackErrors, fmt.Errorf("restore manifest backup: %w", copyErr))
+		if _, err := os.Lstat(manifestOld); err == nil {
+			if err := upgradeRename(manifestOld, manifestTarget); err != nil {
+				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore manifest rename: %w", err))
+				if copyErr := copyUpgradeFile(filepath.Join(backup, "runtime-manifest.json"), manifestTarget); copyErr != nil {
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore manifest backup: %w", copyErr))
+				}
+			}
+		} else if copyErr := copyUpgradeFile(filepath.Join(backup, "runtime-manifest.json"), manifestTarget); copyErr != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore manifest backup: %w", copyErr))
+		}
 	}
 
-	pangolinTarget := filepath.Join(c.Dir, "pangolin.json")
-	if err := os.Remove(pangolinTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
-		rollbackErrors = append(rollbackErrors, fmt.Errorf("remove pangolin.json during rollback: %w", err))
-	}
-	if _, err := os.Lstat(pangolinOld); err == nil {
-		if err := os.Rename(pangolinOld, pangolinTarget); err != nil {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore pangolin.json rename: %w", err))
-			if copyErr := copyUpgradeFile(filepath.Join(backup, "pangolin.json"), pangolinTarget); copyErr != nil {
-				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore pangolin.json backup: %w", copyErr))
-			}
+	if state.pangolinMoved {
+		pangolinTarget := filepath.Join(c.Dir, "pangolin.json")
+		if err := os.Remove(pangolinTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("remove pangolin.json during rollback: %w", err))
 		}
-	} else if copyErr := copyUpgradeFile(filepath.Join(backup, "pangolin.json"), pangolinTarget); copyErr != nil {
-		rollbackErrors = append(rollbackErrors, fmt.Errorf("restore pangolin.json backup: %w", copyErr))
+		if _, err := os.Lstat(pangolinOld); err == nil {
+			if err := upgradeRename(pangolinOld, pangolinTarget); err != nil {
+				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore pangolin.json rename: %w", err))
+				if copyErr := copyUpgradeFile(filepath.Join(backup, "pangolin.json"), pangolinTarget); copyErr != nil {
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore pangolin.json backup: %w", copyErr))
+				}
+			}
+		} else if copyErr := copyUpgradeFile(filepath.Join(backup, "pangolin.json"), pangolinTarget); copyErr != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore pangolin.json backup: %w", copyErr))
+		}
 	}
 	return errors.Join(rollbackErrors...)
 }
@@ -731,7 +756,7 @@ func (c CLI) upgradeRuntime(ctx context.Context) (retErr error) {
 	}
 	defer os.RemoveAll(stage)
 
-	backupName, backup, err := timestampBackupName(c.Dir)
+	backupName, backup, err := c.timestampBackupName()
 	if err != nil {
 		return err
 	}
@@ -812,71 +837,42 @@ func (c CLI) upgradeRuntime(ctx context.Context) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(frameworkTarget, frameworkOld); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		primary := fmt.Errorf("apply upgrade framework: %w", err)
-		if rollbackErr != nil {
+	if err := upgradeRename(frameworkTarget, frameworkOld); err != nil {
+		// Nothing has been moved yet; leave live targets untouched.
+		return fmt.Errorf("apply upgrade framework: %w", err)
+	}
+	state := upgradeSwapState{frameworkMoved: true}
+	rollback := func(primary error) error {
+		if rollbackErr := restoreUpgradeBackupState(c, stage, backup, state); rollbackErr != nil {
 			return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
 		}
 		return primary
 	}
-	if err := os.Rename(manifestTarget, manifestOld); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		primary := fmt.Errorf("apply upgrade manifest: %w", err)
-		if rollbackErr != nil {
-			return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
-		}
-		return primary
+	if err := upgradeRename(manifestTarget, manifestOld); err != nil {
+		return rollback(fmt.Errorf("apply upgrade manifest: %w", err))
 	}
-	if err := os.Rename(pangolinTarget, pangolinOld); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		primary := fmt.Errorf("apply upgrade project: %w", err)
-		if rollbackErr != nil {
-			return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
-		}
-		return primary
+	state.manifestMoved = true
+	if err := upgradeRename(pangolinTarget, pangolinOld); err != nil {
+		return rollback(fmt.Errorf("apply upgrade project: %w", err))
 	}
+	state.pangolinMoved = true
 	if err := ctx.Err(); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		if rollbackErr != nil {
-			return errors.Join(err, fmt.Errorf("rollback: %w", rollbackErr))
-		}
-		return err
+		return rollback(err)
 	}
-	if err := os.Rename(stagedFramework, frameworkTarget); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		primary := fmt.Errorf("apply staged framework: %w", err)
-		if rollbackErr != nil {
-			return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
-		}
-		return primary
+	if err := upgradeRename(stagedFramework, frameworkTarget); err != nil {
+		return rollback(fmt.Errorf("apply staged framework: %w", err))
 	}
-	if err := os.Rename(stagedManifest, manifestTarget); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		primary := fmt.Errorf("apply staged manifest: %w", err)
-		if rollbackErr != nil {
-			return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
-		}
-		return primary
+	if err := upgradeRename(stagedManifest, manifestTarget); err != nil {
+		return rollback(fmt.Errorf("apply staged manifest: %w", err))
 	}
-	if err := os.Rename(stagedPangolin, pangolinTarget); err != nil {
-		rollbackErr := restoreUpgradeBackup(c, stage, backup)
-		primary := fmt.Errorf("apply staged project: %w", err)
-		if rollbackErr != nil {
-			return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
-		}
-		return primary
+	if err := upgradeRename(stagedPangolin, pangolinTarget); err != nil {
+		return rollback(fmt.Errorf("apply staged project: %w", err))
 	}
 
 	for relative, expected := range targetManifest {
 		raw, err := os.ReadFile(filepath.Join(c.Dir, filepath.FromSlash(relative)))
 		if err != nil || upgradeDigestBytes(raw) != expected {
-			rollbackErr := restoreUpgradeBackup(c, stage, backup)
-			primary := fmt.Errorf("verify installed upgrade: checksum mismatch: %s", relative)
-			if rollbackErr != nil {
-				return errors.Join(primary, fmt.Errorf("rollback: %w", rollbackErr))
-			}
-			return primary
+			return rollback(fmt.Errorf("verify installed upgrade: checksum mismatch: %s", relative))
 		}
 	}
 

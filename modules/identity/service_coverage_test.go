@@ -265,8 +265,15 @@ func TestMemoryStoreFullCoverage(t *testing.T) {
 	if err := st.UpdateLastTOTPStep(ctx, "t1", "missing", 10); !errors.Is(err, modid.ErrNotFound) {
 		t.Fatalf("UpdateLastTOTPStep missing = %v", err)
 	}
-	_ = st.EnableTOTP(ctx, "t1", "u1", 10, []string{"rh"}, t0)
-	_ = st.UpdateLastTOTPStep(ctx, "t1", "u1", 5) // lower step is no-op
+	if err := st.SetPendingTOTPSecret(ctx, "t1", "u1", "plain:SEC", t0); err != nil {
+		t.Fatalf("SetPendingTOTPSecret = %v", err)
+	}
+	if err := st.EnableTOTP(ctx, "t1", "u1", 10, []string{"rh"}, t0); err != nil {
+		t.Fatalf("EnableTOTP = %v", err)
+	}
+	if err := st.UpdateLastTOTPStep(ctx, "t1", "u1", 5); !errors.Is(err, modid.ErrInvalidTOTP) {
+		t.Fatalf("lower step = %v, want ErrInvalidTOTP", err)
+	}
 	_ = st.DisableTOTP(ctx, "t1", "u1", t0)
 	gotU1, _ := st.GetAccount(ctx, "t1", "u1")
 	if gotU1.TOTPEnabled || gotU1.LastTOTPStep != 0 {
@@ -406,15 +413,22 @@ func TestServiceAllEdgeCasesAndWorkflows(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	adminAcc, err := svc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Email: "admin@example.com", Username: "admin", Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// GetAccount & ListAccounts
 	if got, err := svc.GetAccount(ctx, "t1", acc.ID); err != nil || got.ID != acc.ID {
 		t.Fatalf("GetAccount = (%+v, %v)", got, err)
 	}
-	adminCtx := bindAdmin(t, "t1", "admin-1")
+	adminCtx := bindAdmin(t, "t1", adminAcc.ID)
 	if _, err := svc.ListAccounts(adminCtx, denyAll{}, ""); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("ListAccounts denied = %v", err)
 	}
-	if list, err := svc.ListAccounts(adminCtx, allowAll{}, modid.StateActive); err != nil || len(list) != 2 {
+	if list, err := svc.ListAccounts(adminCtx, allowAll{}, modid.StateActive); err != nil || len(list) != 3 {
 		t.Fatalf("ListAccounts = (%d, %v)", len(list), err)
 	}
 
@@ -750,13 +764,39 @@ func TestPendingRejectExternalAndPlainTOTP(t *testing.T) {
 		t.Fatalf("ConfirmTOTP plain: %v", err)
 	}
 
+	// Live TOTP cannot be overwritten by EnrollTOTP or SetPendingTOTPSecret while enabled.
+	if err := mem.SetPendingTOTPSecret(ctx, "t1", acc.ID, "enc:ciphertext", now); !errors.Is(err, modid.ErrConflict) {
+		t.Fatalf("SetPendingTOTPSecret while enabled = %v, want ErrConflict", err)
+	}
+	if _, err := svc.EnrollTOTP(ctx, "t1", acc.ID, "panGOlin"); !errors.Is(err, modid.ErrConflict) {
+		t.Fatalf("EnrollTOTP while enabled = %v, want ErrConflict", err)
+	}
+	if _, err := svc.ConfirmTOTP(ctx, "t1", acc.ID, code); !errors.Is(err, modid.ErrConflict) {
+		t.Fatalf("ConfirmTOTP while enabled = %v, want ErrConflict", err)
+	}
+
 	// Simulate enc: secret opened by a service with Encryptor==nil -> ErrInvalidTOTP
-	_ = mem.SetPendingTOTPSecret(ctx, "t1", acc.ID, "enc:ciphertext", now)
-	if _, err := svc.Login(ctx, modid.LoginRequest{TenantID: "t1", Identifier: "plain@example.com", Password: "Password123!", TOTPCode: "123456"}); !errors.Is(err, modid.ErrInvalidTOTP) {
+	accEnc, err := svc.Register(ctx, modid.RegisterRequest{TenantID: "t1", Email: "encuser@example.com", Password: "Password123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.ApproveAccount(adminCtx, allowAll{}, accEnc.ID)
+	if err := mem.SetPendingTOTPSecret(ctx, "t1", accEnc.ID, "enc:ciphertext", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.EnableTOTP(ctx, "t1", accEnc.ID, 1, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Login(ctx, modid.LoginRequest{TenantID: "t1", Identifier: "encuser@example.com", Password: "Password123!", TOTPCode: "123456"}); !errors.Is(err, modid.ErrInvalidTOTP) {
 		t.Fatalf("Login with enc secret and nil Encryptor = %v, want ErrInvalidTOTP", err)
 	}
 
 	// Service with failing Encryptor exercises sealTOTPSecret & openTOTPSecret error branches
+	accFailEnc, err := svc.Register(ctx, modid.RegisterRequest{TenantID: "t1", Email: "failenc@example.com", Password: "Password123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.ApproveAccount(adminCtx, allowAll{}, accFailEnc.ID)
 	failEncSvc, err := modid.NewService(modid.Config{
 		Store:          mem,
 		KeyRing:        krMgr,
@@ -769,10 +809,13 @@ func TestPendingRejectExternalAndPlainTOTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := failEncSvc.EnrollTOTP(ctx, "t1", acc.ID, "panGOlin"); err == nil {
+	if _, err := failEncSvc.EnrollTOTP(ctx, "t1", accFailEnc.ID, "panGOlin"); err == nil {
 		t.Fatal("expected EnrollTOTP encrypt error")
 	}
-	if _, err := failEncSvc.ConfirmTOTP(ctx, "t1", acc.ID, "123456"); !errors.Is(err, modid.ErrInvalidTOTP) {
+	if err := mem.SetPendingTOTPSecret(ctx, "t1", accFailEnc.ID, "enc:ciphertext", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failEncSvc.ConfirmTOTP(ctx, "t1", accFailEnc.ID, "123456"); !errors.Is(err, modid.ErrInvalidTOTP) {
 		t.Fatalf("ConfirmTOTP decrypt error = %v, want ErrInvalidTOTP", err)
 	}
 }

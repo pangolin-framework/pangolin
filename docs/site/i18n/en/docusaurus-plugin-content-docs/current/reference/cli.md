@@ -19,7 +19,7 @@ Install version `v0.2.0` of the `pangolin` CLI using standard `go install`, and 
 
 ```powershell
 # Install the v0.2.0 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
 
 # Verify version and help output
 pangolin --version
@@ -31,7 +31,7 @@ pangolin --help
 
 ```bash
 # Install the v0.2.0 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
 
 # Verify version and help output
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.5.0) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
+You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.5.1) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
 
 ---
 

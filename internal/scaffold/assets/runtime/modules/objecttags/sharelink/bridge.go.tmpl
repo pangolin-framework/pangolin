@@ -14,6 +14,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/modules/objecttags"
 	sl "github.com/pangolin-framework/pangolin/modules/sharelink"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 var grantVar = ambient.New[sl.Grant]()
@@ -28,6 +29,15 @@ func WithGrant(ctx context.Context, grant sl.Grant) context.Context {
 // CurrentGrant returns the verified sharelink.Grant carried on ctx, if any.
 func CurrentGrant(ctx context.Context) (sl.Grant, bool) {
 	return grantVar.Current(ctx)
+}
+
+func isAllowedReadAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "read", "view", "list":
+		return true
+	default:
+		return false
+	}
 }
 
 // Bridge implements objecttags.ReadSourceResolver and wraps TaggableSpec
@@ -65,13 +75,22 @@ func (b *Bridge) RedeemAndAttach(ctx context.Context, rawToken, action string) (
 }
 
 // ResolveReadSource returns DataAccessScope | CrossBoundaryAccessScope when
-// objectType is shareable and ctx carries a verified Grant for objectType.
+// objectType is shareable and ctx carries a verified read/view/list Grant
+// matching both objectType and the active scope owner.
 func (b *Bridge) ResolveReadSource(ctx context.Context, objectType string) (objecttags.ReadSource, error) {
 	rs := objecttags.DataAccessScope
-	if b == nil || !b.shareableTypes[strings.TrimSpace(objectType)] {
+	ot := strings.TrimSpace(objectType)
+	if b == nil || !b.shareableTypes[ot] {
 		return rs, nil
 	}
-	if grant, ok := CurrentGrant(ctx); ok && grant.ResourceType == strings.TrimSpace(objectType) {
+	binding, hasScope := scope.Current(ctx)
+	if !hasScope {
+		return rs, nil
+	}
+	if grant, ok := CurrentGrant(ctx); ok &&
+		grant.ResourceType == ot &&
+		grant.Owner == binding.Ref &&
+		isAllowedReadAction(grant.Action) {
 		rs |= objecttags.CrossBoundaryAccessScope
 	}
 	return rs, nil
@@ -79,8 +98,8 @@ func (b *Bridge) ResolveReadSource(ctx context.Context, objectType string) (obje
 
 // WrapVisibleFilter wraps an application's internal VisibleFilter so that when
 // CrossBoundaryAccessScope is enabled in req.ReadSource and ctx holds a verified
-// Grant matching req.Owner and req.ObjectType, the granted ResourceID is unioned
-// into the visible IDs (without widening any other object).
+// read/view/list Grant matching req.Owner and req.ObjectType, the granted
+// ResourceID is unioned into the visible IDs (without widening any other object).
 func (b *Bridge) WrapVisibleFilter(base func(context.Context, objecttags.VisibilityRequest) ([]string, error)) func(context.Context, objecttags.VisibilityRequest) ([]string, error) {
 	return func(ctx context.Context, req objecttags.VisibilityRequest) ([]string, error) {
 		var out []string
@@ -95,7 +114,7 @@ func (b *Bridge) WrapVisibleFilter(base func(context.Context, objecttags.Visibil
 			return out, nil
 		}
 		grant, ok := CurrentGrant(ctx)
-		if !ok || grant.ResourceType != req.ObjectType || grant.Owner != req.Owner {
+		if !ok || grant.ResourceType != req.ObjectType || grant.Owner != req.Owner || !isAllowedReadAction(grant.Action) {
 			return out, nil
 		}
 		if slices.Contains(req.CandidateIDs, grant.ResourceID) && !slices.Contains(out, grant.ResourceID) {

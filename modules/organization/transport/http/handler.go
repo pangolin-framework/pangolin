@@ -195,5 +195,5 @@ func NewHandler(o Options) (http.Handler, error) {
 			p.ServeHTTP(w, r)
 		})
 	}
-	return mux, nil
+	return transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(mux), nil
 }

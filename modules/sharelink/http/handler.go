@@ -3,19 +3,29 @@
 package http
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+const (
+	maxJSONBodyBytes = 64 << 10
+	maxTTLSeconds    = 10 * 365 * 24 * 3600 // 10 years; prevents time.Duration overflow
 )
 
 type Handler struct {
 	service    *sharelink.Service
 	authorizer policy.Authorizer
 	mux        *http.ServeMux
+	handler    http.Handler
 }
 
 func NewHandler(svc *sharelink.Service, auth policy.Authorizer) (*Handler, error) {
@@ -27,14 +37,44 @@ func NewHandler(svc *sharelink.Service, auth policy.Authorizer) (*Handler, error
 	h.mux.HandleFunc("GET /share-links", h.list)
 	h.mux.HandleFunc("DELETE /share-links/{id}", h.revoke)
 	h.mux.HandleFunc("POST /share-links/redeem", h.redeem)
+	h.handler = transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(h.mux)
 	return h, nil
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.handler.ServeHTTP(w, r) }
 
 func (h *Handler) auth(w http.ResponseWriter, r *http.Request, perm string) bool {
 	if err := policy.Require(r.Context(), h.authorizer, perm, nil); err != nil {
 		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		return false
+	}
+	return true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	defer r.Body.Close()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body too large.")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
 		return false
 	}
 	return true
@@ -52,8 +92,11 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		MaxUses        int64    `json:"max_uses"`
 		TTLSeconds     int64    `json:"ttl_seconds"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.TTLSeconds < 0 || body.TTLSeconds > maxTTLSeconds {
+		writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid ttl_seconds.")
 		return
 	}
 	link, token, err := h.service.Create(r.Context(), sharelink.CreateRequest{
@@ -65,7 +108,14 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		TTL:            time.Duration(body.TTLSeconds) * time.Second,
 	})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", err.Error())
+		switch {
+		case errors.Is(err, sharelink.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid share link request.")
+		case errors.Is(err, scope.ErrDenied):
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		default:
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create share link.")
+		}
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"link": link, "token": token})
@@ -89,11 +139,16 @@ func (h *Handler) revoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.Revoke(r.Context(), r.PathValue("id")); err != nil {
-		if errors.Is(err, sharelink.ErrNotFound) {
+		switch {
+		case errors.Is(err, sharelink.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "SHARELINK_NOT_FOUND", "Share link not found.")
-			return
+		case errors.Is(err, sharelink.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid share link identifier.")
+		case errors.Is(err, scope.ErrDenied):
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		default:
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to revoke share link.")
 		}
-		writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -104,8 +159,7 @@ func (h *Handler) redeem(w http.ResponseWriter, r *http.Request) {
 		Token  string `json:"token"`
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	grant, err := h.service.Redeem(r.Context(), body.Token, body.Action)
@@ -115,11 +169,18 @@ func (h *Handler) redeem(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "SHARELINK_NOT_FOUND", "Invalid share token.")
 		case errors.Is(err, sharelink.ErrAuthRequired):
 			writeErr(w, http.StatusUnauthorized, "SHARELINK_AUTH_REQUIRED", "Authentication required.")
-		case errors.Is(err, sharelink.ErrRevoked), errors.Is(err, sharelink.ErrExpired),
-			errors.Is(err, sharelink.ErrUsageExhausted), errors.Is(err, sharelink.ErrActionDenied):
-			writeErr(w, http.StatusForbidden, err.Error(), "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrRevoked):
+			writeErr(w, http.StatusForbidden, "SHARELINK_REVOKED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrExpired):
+			writeErr(w, http.StatusForbidden, "SHARELINK_EXPIRED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrUsageExhausted):
+			writeErr(w, http.StatusForbidden, "SHARELINK_USAGE_EXHAUSTED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrActionDenied):
+			writeErr(w, http.StatusForbidden, "SHARELINK_ACTION_DENIED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid redeem request.")
 		default:
-			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", err.Error())
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to redeem share link.")
 		}
 		return
 	}

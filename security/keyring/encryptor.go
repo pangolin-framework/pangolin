@@ -58,6 +58,13 @@ func (e *AESGCMEncryptor) Encrypt(ctx context.Context, purpose string, plaintext
 	if err != nil {
 		return nil, err
 	}
+	defer key.Material.Zero()
+	if key.Purpose != purpose || key.State != StateActive {
+		return nil, fmt.Errorf("%w: key purpose or state mismatch", ErrInvalid)
+	}
+	if key.Algorithm != AlgAES256GCM {
+		return nil, fmt.Errorf("%w: expected %s key, got %q", ErrInvalid, AlgAES256GCM, key.Algorithm)
+	}
 	return sealAESGCM(key, purpose, plaintext, aad)
 }
 
@@ -80,6 +87,16 @@ func (e *AESGCMEncryptor) Decrypt(ctx context.Context, purpose string, ciphertex
 			return nil, fmt.Errorf("%w: %w", ErrDecryptFailed, err)
 		}
 		return nil, err
+	}
+	defer key.Material.Zero()
+	if key.ID != kid || key.Purpose != purpose {
+		return nil, ErrDecryptFailed
+	}
+	if key.State != StateActive && key.State != StateRetiring {
+		return nil, fmt.Errorf("%w: %w", ErrDecryptFailed, ErrKeyRevoked)
+	}
+	if key.Algorithm != AlgAES256GCM {
+		return nil, fmt.Errorf("%w: expected %s key, got %q", ErrInvalid, AlgAES256GCM, key.Algorithm)
 	}
 	return openAESGCM(key, purpose, nonce, sealed, aad)
 }
@@ -147,10 +164,14 @@ func buildGCMAD(purpose, kid string, aad []byte) []byte {
 }
 
 func sealAESGCM(key Key, purpose string, plaintext, aad []byte) ([]byte, error) {
+	if key.Algorithm != AlgAES256GCM {
+		return nil, fmt.Errorf("%w: expected %s key, got %q", ErrInvalid, AlgAES256GCM, key.Algorithm)
+	}
 	raw, err := key.SymmetricKey()
 	if err != nil {
 		return nil, err
 	}
+	defer clear(raw)
 	block, err := aes.NewCipher(raw)
 	if err != nil {
 		return nil, err
@@ -196,10 +217,14 @@ func parseEnvelope(ciphertext []byte) (kid string, nonce, sealed []byte, err err
 }
 
 func openAESGCM(key Key, purpose string, nonce, sealed, aad []byte) ([]byte, error) {
+	if key.Algorithm != AlgAES256GCM {
+		return nil, fmt.Errorf("%w: expected %s key, got %q", ErrInvalid, AlgAES256GCM, key.Algorithm)
+	}
 	raw, err := key.SymmetricKey()
 	if err != nil {
 		return nil, err
 	}
+	defer clear(raw)
 	block, err := aes.NewCipher(raw)
 	if err != nil {
 		return nil, err

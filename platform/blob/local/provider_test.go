@@ -117,12 +117,76 @@ func TestLocalProviderLifecycleAndErrors(t *testing.T) {
 	if _, err := local.New(filepath.Join(blockingFile, "sub")); err == nil {
 		t.Fatal("expected New error when parent is a file")
 	}
-	// Put onto an existing non-empty directory triggers Rename error and cleans up temp file.
+	// Put onto an existing non-empty directory triggers error and cleans up temp file.
 	if err := prov.Put(ctx, "existingdir/nested.txt", bytes.NewBufferString("x"), 1, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := prov.Put(ctx, "existingdir", bytes.NewBufferString("y"), 1, ""); err == nil {
-		t.Fatal("expected Rename error when target is a non-empty directory")
+	if err := prov.Put(ctx, "existingdir", bytes.NewBufferString("y"), 1, ""); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when Put target is a directory, got %v", err)
+	}
+	// Get, Delete, and Exists MUST reject directories with ErrInvalid (never delete a directory!).
+	if _, err := prov.Get(ctx, "existingdir"); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on Get directory, got %v", err)
+	}
+	if err := prov.Delete(ctx, "existingdir"); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on Delete directory, got %v", err)
+	}
+	if _, err := prov.Exists(ctx, "existingdir"); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on Exists directory, got %v", err)
+	}
+	// Verify directory contents are still intact after rejected Delete!
+	if ok, err := prov.Exists(ctx, "existingdir/nested.txt"); err != nil || !ok {
+		t.Fatalf("nested file should remain intact after rejected directory Delete: %v %v", ok, err)
+	}
+
+	// Symlink escape confinement test (skipped only if OS denies unprivileged symlink creation).
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := t.TempDir()
+	symProv, err := local.New(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(rootDir, "escape")
+	if err := os.Symlink(outsideDir, symLink); err == nil {
+		if _, err := symProv.Get(ctx, "escape/secret.txt"); err == nil {
+			t.Fatal("symlink escape on Get MUST be blocked")
+		}
+		if err := symProv.Put(ctx, "escape/pwn.txt", bytes.NewBufferString("bad"), 3, ""); err == nil {
+			t.Fatal("symlink escape on Put MUST be blocked")
+		}
+		if err := symProv.Delete(ctx, "escape/secret.txt"); err == nil {
+			t.Fatal("symlink escape on Delete MUST be blocked")
+		}
+		if _, err := symProv.Exists(ctx, "escape/secret.txt"); err == nil {
+			t.Fatal("symlink escape on Exists MUST be blocked")
+		}
+		if _, err := os.Stat(outsideFile); err != nil {
+			t.Fatalf("outside secret file was tampered with: %v", err)
+		}
+	}
+
+	// Missing root dir after construction fails cleanly across all 4 methods.
+	vanishingDir := filepath.Join(t.TempDir(), "vanish")
+	vanishProv, err := local.New(vanishingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(vanishingDir)
+	if err := vanishProv.Put(ctx, "a", bytes.NewBufferString("x"), 1, ""); err == nil {
+		t.Fatal("expected Put error on removed root")
+	}
+	if _, err := vanishProv.Get(ctx, "a"); err == nil {
+		t.Fatal("expected Get error on removed root")
+	}
+	if err := vanishProv.Delete(ctx, "a"); err == nil {
+		t.Fatal("expected Delete error on removed root")
+	}
+	if _, err := vanishProv.Exists(ctx, "a"); err == nil {
+		t.Fatal("expected Exists error on removed root")
 	}
 }
 

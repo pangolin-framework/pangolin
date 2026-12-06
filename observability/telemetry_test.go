@@ -92,6 +92,15 @@ func TestA66Observability(t *testing.T) {
 		if len(spans) != 1 || strings.Contains(spans[0].Status().Description, "secret") {
 			t.Fatal(spans)
 		}
+		var sawOpID bool
+		for _, kv := range spans[0].Attributes() {
+			if string(kv.Key) == "operation_id" && kv.Value.AsString() == "operation-1" {
+				sawOpID = true
+			}
+		}
+		if !sawOpID {
+			t.Fatalf("span missing operation_id attribute: %+v", spans[0].Attributes())
+		}
 		q := tm.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "secret"})
 		tm.TraceQueryEnd(q, nil, pgx.TraceQueryEndData{Err: errors.New("private")})
 		tm.TraceQueryEnd(context.Background(), nil, pgx.TraceQueryEndData{})

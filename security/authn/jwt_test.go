@@ -417,10 +417,19 @@ func TestJWKSCancelledLeaderBoundsAttempts(t *testing.T) {
 	if fixture.attempts() != 1 {
 		t.Fatal(fixture.attempts())
 	}
+	// The cancelled leader must not poison the in-flight fetch: once released,
+	// honest callers benefit from k2 without another fetch.
+	if _, e = v.Authenticate(context.Background(), mint(t, key, "k2", bearerClaims(*clock))); e != nil {
+		t.Fatal("unpoisoned fetch must serve k2", e)
+	}
+	if fixture.attempts() != 1 {
+		t.Fatal(fixture.attempts())
+	}
 	*clock = clock.Add(6 * time.Second)
+	fixture.serve(http.StatusOK, jwksDocument(t, rsaJWK("k2", key), rsaJWK("k9", key)))
 	// An independent client is allowed one retry after the cooldown; the
 	// refreshed set then serves it without further fetches.
-	retry := mint(t, key, "k2", bearerClaims(*clock))
+	retry := mint(t, key, "k9", bearerClaims(*clock))
 	if _, e = v.Authenticate(context.Background(), retry); e != nil {
 		t.Fatal("cooldown retry", e)
 	}

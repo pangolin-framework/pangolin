@@ -59,7 +59,7 @@ func openPM(t *testing.T) (*pmdb.Store, uow.UnitOfWorkManager, func()) {
 		t.Fatal(err)
 	}
 	d := res.Dialect()
-	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"pm": pmdb.MigrationsFor(d.Engine)}), 4800006, 5000000)
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"pm": pmdb.MigrationsFor(d.Engine)}), 4800012, 5000000)
 	if err != nil {
 		res.Pool().Close()
 		t.Fatal(err)
@@ -120,7 +120,9 @@ func TestSagaLifecycleOutboxTimeoutTokensAndCompensation(t *testing.T) {
 
 	def := processmanager.NewDefinition("order_fulfillment", "pending").
 		CorrelateBy("order.created", func(env distributed.Envelope) (string, error) {
-			var p struct{ OrderID string `json:"order_id"` }
+			var p struct {
+				OrderID string `json:"order_id"`
+			}
 			if err := json.Unmarshal(env.Payload, &p); err != nil {
 				return "", err
 			}
@@ -346,6 +348,6 @@ func TestSagaLifecycleOutboxTimeoutTokensAndCompensation(t *testing.T) {
 		// TimeoutJobDefinition with nil mgr runs inside caller's UOW.
 		jd := plainRunner.TimeoutJobDefinition(nil)
 		_ = jd.Validate(json.RawMessage(`{bad`))
-		return jd.Handle(uctx, jobs.Job{Payload: json.RawMessage(`{"process_type":"plain","correlation_id":"p-1","job_id":"j1"}`)})
+		return jd.Handle(uctx, jobs.Job{ID: "j1", Payload: json.RawMessage(`{"process_type":"plain","correlation_id":"p-1","job_id":"j1"}`)})
 	})
 }

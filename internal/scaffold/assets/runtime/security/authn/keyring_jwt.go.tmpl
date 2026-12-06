@@ -126,6 +126,10 @@ func (j *KeyRingJWT) Sign(ctx context.Context, claims TokenClaims) (string, erro
 	if err != nil {
 		return "", err
 	}
+	defer key.Material.Zero()
+	if key.State != keyring.StateActive {
+		return "", keyring.ErrKeyRevoked
+	}
 	header := struct {
 		Alg string `json:"alg"`
 		Typ string `json:"typ"`
@@ -181,7 +185,11 @@ func (j *KeyRingJWT) ParseAndVerify(ctx context.Context, token string) (TokenCla
 	}
 
 	key, err := j.kr.Get(ctx, j.cfg.Purpose, header.Kid)
-	if err != nil || key.State == keyring.StateRevoked || key.Algorithm != alg {
+	if err != nil {
+		return TokenClaims{}, identity.ErrUnauthenticated
+	}
+	defer key.Material.Zero()
+	if (key.State != keyring.StateActive && key.State != keyring.StateRetiring) || key.Algorithm != alg {
 		return TokenClaims{}, identity.ErrUnauthenticated
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
@@ -304,6 +312,7 @@ func signJWTInput(key keyring.Key, input []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer clear(raw)
 		mac := hmac.New(sha256.New, raw)
 		_, _ = mac.Write(input)
 		return mac.Sum(nil), nil
@@ -313,6 +322,7 @@ func signJWTInput(key keyring.Key, input []byte) ([]byte, error) {
 			return nil, err
 		}
 		priv := signer.(ed25519.PrivateKey)
+		defer clear(priv)
 		return ed25519.Sign(priv, input), nil
 	case keyring.AlgES256:
 		signer, err := key.Signer()
@@ -349,6 +359,7 @@ func verifyJWTInput(key keyring.Key, input, sig []byte) error {
 		if err != nil {
 			return err
 		}
+		defer clear(raw)
 		mac := hmac.New(sha256.New, raw)
 		_, _ = mac.Write(input)
 		if !hmac.Equal(mac.Sum(nil), sig) {

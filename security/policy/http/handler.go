@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
 	transport "github.com/pangolin-framework/pangolin/transport/http"
 )
 
@@ -81,13 +83,26 @@ func NewHandler(opts Options) (http.Handler, error) {
 		}
 	}
 
-	decode := func(r *http.Request, dst any) error {
+	requireManage := func(w http.ResponseWriter, r *http.Request) bool {
+		if err := policy.Require(r.Context(), opts.Manager.Authorizer(), policy.PermissionPermissionsManage, nil); err != nil {
+			writeError(w, err)
+			return false
+		}
+		return true
+	}
+
+	decode := func(w http.ResponseWriter, r *http.Request, dst any) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		defer r.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+		raw, err := io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return transport.ErrBodyTooLarge
+			}
 			return policy.ErrInvalid
 		}
-		if int64(len(raw)) > maxBody || len(bytes.TrimSpace(raw)) == 0 {
+		if len(bytes.TrimSpace(raw)) == 0 {
 			return policy.ErrInvalid
 		}
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -137,8 +152,11 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("PUT /permissions/grants", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
 		var req grantSetRequest
-		if err := decode(r, &req); err != nil {
+		if err := decode(w, r, &req); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -162,8 +180,11 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("POST /roles", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
 		var req roleCreateRequest
-		if err := decode(r, &req); err != nil {
+		if err := decode(w, r, &req); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -176,8 +197,11 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("PUT /roles/{id}", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
 		var req roleUpdateRequest
-		if err := decode(r, &req); err != nil {
+		if err := decode(w, r, &req); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -198,8 +222,11 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("POST /roles/{id}/assignments", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
 		var req assignmentRequest
-		if err := decode(r, &req); err != nil {
+		if err := decode(w, r, &req); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -211,8 +238,11 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("DELETE /roles/{id}/assignments", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
 		var req assignmentRequest
-		if err := decode(r, &req); err != nil {
+		if err := decode(w, r, &req); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -235,10 +265,50 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	code := "INTERNAL_ERROR"
+	var maxErr *http.MaxBytesError
 	switch {
+	case errors.Is(err, identity.ErrUnauthenticated):
+		status = http.StatusUnauthorized
+		code = identity.ErrUnauthenticated.Error()
+	case errors.Is(err, identity.ErrChallengeRequired):
+		status = http.StatusUnauthorized
+		code = identity.ErrChallengeRequired.Error()
+	case errors.Is(err, identity.ErrPending):
+		status = http.StatusUnauthorized
+		code = identity.ErrPending.Error()
 	case errors.Is(err, scope.ErrDenied):
 		status = http.StatusForbidden
 		code = scope.ErrDenied.Error()
+	case errors.Is(err, transport.ErrCookieUnsafeMethod):
+		status = http.StatusForbidden
+		code = transport.ErrCookieUnsafeMethod.Error()
+	case errors.Is(err, scope.ErrAuthorityUnavailable):
+		status = http.StatusServiceUnavailable
+		code = scope.ErrAuthorityUnavailable.Error()
+	case errors.Is(err, transport.ErrBodyTooLarge), errors.As(err, &maxErr):
+		status = http.StatusRequestEntityTooLarge
+		code = transport.ErrBodyTooLarge.Error()
+	case errors.Is(err, scope.ErrInvalid):
+		status = http.StatusBadRequest
+		code = scope.ErrInvalid.Error()
+	case errors.Is(err, scope.ErrRequired):
+		status = http.StatusBadRequest
+		code = scope.ErrRequired.Error()
+	case errors.Is(err, scope.ErrHintConflict):
+		status = http.StatusBadRequest
+		code = scope.ErrHintConflict.Error()
+	case errors.Is(err, scope.ErrKindUnsupported):
+		status = http.StatusBadRequest
+		code = scope.ErrKindUnsupported.Error()
+	case errors.Is(err, tenancy.ErrHintConflict):
+		status = http.StatusBadRequest
+		code = tenancy.ErrHintConflict.Error()
+	case errors.Is(err, transport.ErrAmbiguousCredential):
+		status = http.StatusBadRequest
+		code = transport.ErrAmbiguousCredential.Error()
+	case errors.Is(err, transport.ErrValidation):
+		status = http.StatusBadRequest
+		code = transport.ErrValidation.Error()
 	case errors.Is(err, policy.ErrUndefinedPermission):
 		status = http.StatusBadRequest
 		code = policy.ErrUndefinedPermission.Error()

@@ -141,10 +141,10 @@ func (e *Engine) Allow(ctx context.Context, sub Subject) (Decision, error) {
 	}
 
 	e.mu.RLock()
-	rules := make([]Rule, 0, len(e.defaults)+4)
-	rules = append(rules, e.defaults...)
+	defaultRules := slices.Clone(e.defaults)
+	var endpointRules []Rule
 	if sub.Endpoint != "" {
-		rules = append(rules, e.endpoints[sub.Endpoint]...)
+		endpointRules = slices.Clone(e.endpoints[sub.Endpoint])
 	}
 	e.mu.RUnlock()
 
@@ -152,33 +152,43 @@ func (e *Engine) Allow(ctx context.Context, sub Subject) (Decision, error) {
 	var tightest Decision
 	hasDecision := false
 
-	for _, r := range rules {
-		dimKey, applies := dimensionKey(r, sub)
-		if !applies {
-			continue
-		}
-		endpointPart := "*"
-		if sub.Endpoint != "" {
-			endpointPart = url.PathEscape(sub.Endpoint)
-		}
-		key := fmt.Sprintf("rl:%s:%s:%s", url.PathEscape(r.Name), endpointPart, dimKey)
-		dec, err := e.evalRule(ctx, key, r, sub, now)
-		if err != nil {
-			if e.onError != nil {
-				e.onError(ctx, err)
+	type ruleGroup struct {
+		rules        []Rule
+		endpointPart string
+	}
+	groups := make([]ruleGroup, 0, 2)
+	if len(defaultRules) > 0 {
+		groups = append(groups, ruleGroup{rules: defaultRules, endpointPart: "*"})
+	}
+	if len(endpointRules) > 0 {
+		groups = append(groups, ruleGroup{rules: endpointRules, endpointPart: url.PathEscape(sub.Endpoint)})
+	}
+
+	for _, grp := range groups {
+		for _, r := range grp.rules {
+			dimKey, applies := dimensionKey(r, sub)
+			if !applies {
+				continue
 			}
-			if e.failureMode == FailOpen {
-				return Decision{Allowed: true}, nil
+			key := fmt.Sprintf("rl:%s:%s:%s", url.PathEscape(r.Name), grp.endpointPart, dimKey)
+			dec, err := e.evalRule(ctx, key, r, sub, now)
+			if err != nil {
+				if e.onError != nil {
+					e.onError(ctx, err)
+				}
+				if e.failureMode == FailOpen {
+					return Decision{Allowed: true}, nil
+				}
+				return Decision{Allowed: false}, errors.Join(ErrBackendUnavailable, err)
 			}
-			return Decision{Allowed: false}, errors.Join(ErrBackendUnavailable, err)
-		}
-		dec.Rule = r.Name
-		if !dec.Allowed {
-			return dec, nil
-		}
-		if !hasDecision || dec.Remaining < tightest.Remaining {
-			tightest = dec
-			hasDecision = true
+			dec.Rule = r.Name
+			if !dec.Allowed {
+				return dec, nil
+			}
+			if !hasDecision || dec.Remaining < tightest.Remaining {
+				tightest = dec
+				hasDecision = true
+			}
 		}
 	}
 

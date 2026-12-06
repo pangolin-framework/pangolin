@@ -8,7 +8,32 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.5.0** (earlier `v0.2.0` and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.5.1** (earlier `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.5.0` to `v0.5.1`: Security & Correctness Patch and Additive Migrations
+
+:::tip[New in v0.5.1]
+`v0.5.1` is a comprehensive full-repository security, correctness, and 7-dimension quality-gate hardening release covering **both `v0.5.0` and pre-`v0.5.0` (`v0.1.0`–`v0.4.0`) modules**. All previously released `3000001`–`4800008` migrations remain strictly immutable; schema updates are delivered via backward-compatible additive patch migrations **`4800009`–`4800035`**.
+:::
+
+| Area | `v0.5.1` Hardening Highlights | Upgrade Notes |
+|---|---|---|
+| **Serial Numbers & 3-DB Sequences** (`modules/serialnumber`, `platform/sequence`) | Added static injectivity prover for variable-width custom disks (`AMBIGUOUS_DISK_SYMBOLS`), DP `Start` parsing, length-prefixed `CounterKey`, 96-bit `StructureHash`, 3-DB `int64` overflow guards, deadlock-free MySQL single-statement UPSERT, `PermissionManageGlobal`, and bounded pagination | Apply **`4800009_sequence_v051.sql`** (PG Host RLS + MySQL `utf8mb4_bin`); ambiguous custom disks are now rejected at compile time |
+| **Object Versioning, Tags, Blob & State Machine** (`modules/objectversioning`, `modules/objecttags`, `platform/blob`, `platform/statemachine`) | Full `(tenant_id, scope_kind, scope_id)` owner isolation and native atomic `UpsertLabel` on versioning tables; `CheckVisible` enforced on `objecttags` reads/writes; `blob` path traversal guard & post-commit deletion; `statemachine` tenant checks in `CanFire`/`PermittedTriggers` and fail-closed authorizer errors | Apply **`4800010_objectversioning_v051.sql`** and **`4800033_blob_v051.sql`** |
+| **Workflow & Process Manager** (`modules/workflow`, `modules/processmanager`) | Hardened `Suspend`/`Resume` gates, transactional state isolation, concurrent event delivery, and compensation error tracking; fixed `processmanager` `ScheduleTimeout` persistence against `jobs/database.Store`, post-commit detached timeout cancellation, and full owner scope isolation | Apply **`4800011_workflow_v051.sql`** and **`4800012_processmanager_v051.sql`** |
+| **Propagation, UOW Routing, Definitions, TenantDB & ExtProps** (`transport/http/propagation`, `persistence/uow`, `persistence/tenantdb`, `platform/definitions`, `domain`) | `propagation.Middleware` is now fail-closed by default (returns 401 on missing header; set `AllowMissingHeader: true` explicitly for mixed public/propagated routes); fixed nested `Required` under `NewRoutingManager` and `leasedTx.Commit` deadlock/hook forwarding; `Impersonate` auto-clears active UOW/Scope/Tenancy; native atomic UPSERT in `definitions`; hardened `ExtraProperties` `int64`/`NaN`/`Inf` bounds and `archguard` checks | Apply **`4800013_definitions_v051.sql`** and **`4800014_tenantdb_v051.sql`**; explicitly set `AllowMissingHeader: true` if unauthenticated routes pass through `propagation.Middleware` |
+| **Core Persistence, Security, Organization & Auth Modules** (`persistence/*`, `security/*`, `tenancy`, `modules/{organization,identity,apikey,deviceauth}`) | Fixed `persistence/bob` SQL `OR`-precedence isolation, enforced `mysql.Open` `ClientFoundRows`/`ParseTime`/`UTC` and `sqlite` `_foreign_keys=1`, hardened `policy` Deny precedence + PG `FORCE RLS`, added MySQL/SQLite persistent `ownerless` triggers + `Resume()` owner check in `organization`, atomic TOTP anti-replay & session revision checks in `identity`, OIDC `email_verified`/SSRF guards, `apikey` rotate ceiling + CAS, and `deviceauth` `confirm_code_hash` redaction + brute-force lockout | Apply **`4800015`–`4800018`**, **`4800024`–`4800025`**, and **`4800027`–`4800030`**; on MySQL 8.4 with `log_bin=ON`, applying trigger migration `4800017` requires `SUPER` or `log_bin_trust_function_creators = 1` |
+| **Events, Jobs/Cron, Audit, SaaS & CLI** (`events/*`, `modules/realtime`, `platform/{audit,jobs,settings,i18n,features}`, `modules/{webhook,sharelink}`, `internal/scaffold`) | Upgraded `audit` to `pangolin-audit-v2` length-prefixed hashes, PG `FORCE RLS`, deadlock-free MySQL X-lock, and CSV injection neutralization; enqueue-first Cron & lock-ordered `jobs.Purge`; `inbox.Candidates()` avoiding head-of-line blocking; `webhook` cross-scope isolation & SSRF validation; `sharelink` UOW participation; `i18n` rejecting host `Local` TZ; `scaffold` backup symlink rejection | Apply **`4800019`–`4800023`**, **`4800026`**, **`4800031`–`4800032`**, and **`4800034`–`4800035`** |
+
+### Additive Patch Migrations in `v0.5.1` (original `3000001`–`4800008` unchanged)
+
+- **`v0.5.0` module patches (`4800009`–`4800014`)**: `4800009_sequence_v051.sql`, `4800010_objectversioning_v051.sql`, `4800011_workflow_v051.sql`, `4800012_processmanager_v051.sql`, `4800013_definitions_v051.sql`, `4800014_tenantdb_v051.sql`
+- **Tenancy, Scope, Organization & Idempotency (`4800015`–`4800018`)**: `4800015_tenancy_v051.sql` (MySQL), `4800016_scope_catalog_v051.sql` (MySQL), `4800017_organization_v051.sql` (MySQL/SQLite), `4800018_idempotency_v051.sql` (MySQL)
+- **Events, Jobs/Cron & Audit Chain (`4800019`–`4800023`)**: `4800019_events_v051.sql`, `4800020_jobs_v051.sql`, `4800021_jobs_cron_v051.sql`, `4800022_audit_v051.sql` (MySQL), `4800023_audit_chain_v051.sql`
+- **KeyRing, Permissions, Settings & Auth (`4800024`–`4800030`)**: `4800024_keyring_v051.sql`, `4800025_permissions_v051.sql`, `4800026_settings_v051.sql`, `4800027_identity_v051.sql`, `4800028_identity_oidc_v051.sql`, `4800029_apikey_v051.sql`, `4800030_deviceauth_v051.sql`
+- **i18n, Editions, Blob, Webhook & ShareLink (`4800031`–`4800035`)**: `4800031_i18n_v051.sql`, `4800032_editions_v051.sql`, `4800033_blob_v051.sql`, `4800034_webhook_v051.sql`, `4800035_sharelink_v051.sql`
 
 ---
 
@@ -37,8 +62,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.5.0` (or `@v0.2.0`), and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.5.1`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

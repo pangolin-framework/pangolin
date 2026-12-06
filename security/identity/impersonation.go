@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -16,6 +17,23 @@ var (
 	// so impersonation failed closed.
 	ErrImpersonationAuditFailed = errors.New("IMPERSONATION_AUDIT_FAILED")
 )
+
+var (
+	contextCleanersMu sync.RWMutex
+	contextCleaners   []func(context.Context) context.Context
+)
+
+// RegisterContextCleaner registers a context cleaner invoked by Impersonate
+// before installing the impersonated identity so downstream resolved contexts
+// (such as tenancy identity bindings) cannot survive an identity switch.
+func RegisterContextCleaner(fn func(context.Context) context.Context) {
+	if fn == nil {
+		return
+	}
+	contextCleanersMu.Lock()
+	contextCleaners = append(contextCleaners, fn)
+	contextCleanersMu.Unlock()
+}
 
 // ImpersonationRequest describes an administrator acting as another principal.
 type ImpersonationRequest struct {
@@ -33,8 +51,9 @@ type Impersonator struct {
 }
 
 // Impersonate validates the acting identity, checks authorization, records the
-// mandatory audit trail, and returns a new context whose Subject is req.Target
-// and whose Actor is the original authenticated principal.
+// mandatory audit trail, clears any prior scope and registered downstream
+// bindings, and returns a new context whose Subject is req.Target and whose
+// Actor is the original authenticated principal.
 func (i *Impersonator) Impersonate(ctx context.Context, req ImpersonationRequest) (context.Context, error) {
 	if i == nil || ctx == nil || i.Authorize == nil || i.Audit == nil {
 		return nil, ErrImpersonationDenied
@@ -50,9 +69,12 @@ func (i *Impersonator) Impersonate(ctx context.Context, req ImpersonationRequest
 	if !ok || actor.ID == "" {
 		return nil, ErrUnauthenticated
 	}
+	if req.Target.ID == "" || strings.TrimSpace(req.Target.ID) != req.Target.ID || strings.ContainsAny(req.Target.ID, " \t\r\n") {
+		return nil, ErrImpersonationDenied
+	}
 	req.Tenant = strings.TrimSpace(req.Tenant)
 	req.Reason = strings.TrimSpace(req.Reason)
-	if req.Target.ID == "" || (req.Target.Kind != PrincipalUser && req.Target.Kind != PrincipalService) || req.Tenant == "" || req.Reason == "" {
+	if (req.Target.Kind != PrincipalUser && req.Target.Kind != PrincipalService) || req.Tenant == "" || req.Tenant == "*" || req.Reason == "" {
 		return nil, ErrImpersonationDenied
 	}
 	if actor == req.Target {
@@ -61,8 +83,14 @@ func (i *Impersonator) Impersonate(ctx context.Context, req ImpersonationRequest
 	if err := i.Authorize(ctx, actor, req.Target, req.Tenant); err != nil {
 		return nil, errors.Join(ErrImpersonationDenied, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := i.Audit(ctx, actor, req.Target, req.Tenant, req.Reason); err != nil {
 		return nil, errors.Join(ErrImpersonationAuditFailed, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	_, assurances, _ := Method(ctx)
 	actorCopy := actor
@@ -77,5 +105,14 @@ func (i *Impersonator) Impersonate(ctx context.Context, req ImpersonationRequest
 	if err != nil {
 		return nil, err
 	}
-	return install(ctx, res)
+	cleanCtx := scope.Clear(ctx)
+	contextCleanersMu.RLock()
+	cleaners := append([]func(context.Context) context.Context(nil), contextCleaners...)
+	contextCleanersMu.RUnlock()
+	for _, clean := range cleaners {
+		if next := clean(cleanCtx); next != nil {
+			cleanCtx = next
+		}
+	}
+	return install(cleanCtx, res)
 }

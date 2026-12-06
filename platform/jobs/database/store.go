@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -78,6 +79,87 @@ func (s *Store) lockClause() string {
 	return " FOR UPDATE SKIP LOCKED"
 }
 
+type txExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	Commit() error
+	Rollback() error
+}
+
+type sqliteImmediateTx struct {
+	conn   *sql.Conn
+	ctx    context.Context
+	closed bool
+}
+
+func (t *sqliteImmediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.conn.ExecContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) Commit() error {
+	if t.closed {
+		return sql.ErrTxDone
+	}
+	t.closed = true
+	_, err := t.conn.ExecContext(context.WithoutCancel(t.ctx), "COMMIT")
+	if err != nil {
+		if _, rbErr := t.conn.ExecContext(context.WithoutCancel(t.ctx), "ROLLBACK"); rbErr != nil {
+			_ = t.conn.Raw(func(any) error { return driver.ErrBadConn })
+		} else {
+			_ = t.conn.Close()
+		}
+		return err
+	}
+	return t.conn.Close()
+}
+
+func (t *sqliteImmediateTx) Rollback() error {
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	_, err := t.conn.ExecContext(context.WithoutCancel(t.ctx), "ROLLBACK")
+	if err != nil {
+		_ = t.conn.Raw(func(any) error { return driver.ErrBadConn })
+		return err
+	}
+	return t.conn.Close()
+}
+
+// beginWriteTx opens a write transaction. On SQLite it issues BEGIN IMMEDIATE
+// on a dedicated *sql.Conn so concurrent Claim/Finish/Purge/Enqueue workers
+// wait cleanly under busy_timeout instead of hitting DEFERRED->RESERVED SQLITE_BUSY.
+func (s *Store) beginWriteTx(ctx context.Context) (txExecutor, error) {
+	if s.dialect.Engine == dbport.EngineSQLite {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return &sqliteImmediateTx{conn: conn, ctx: ctx}, nil
+	}
+	//archguard:allow-raw-sql reason=infrastructure queue claim/finish/purge transaction outside any business UOW
+	return s.db.BeginTx(ctx, nil)
+}
+
+func rollbackTx(tx txExecutor) {
+	_ = tx.Rollback()
+}
+
+func tsPlaceholder(d dbport.Dialect, n int) string {
+	if d.Engine == dbport.EnginePostgres {
+		return d.Placeholder(n) + "::timestamptz"
+	}
+	return d.Placeholder(n)
+}
+
 // Enqueue derives ownership and attribution from a trusted binding and participates
 // in its business UOW.
 func (s *Store) Enqueue(ctx context.Context, j jobs.Job) (returned error) {
@@ -145,24 +227,35 @@ func (s *Store) Enqueue(ctx context.Context, j jobs.Job) (returned error) {
 	return err
 }
 
-func rollbackSQL(tx *sql.Tx) {
-	_ = tx.Rollback()
-}
-
 func (s *Store) Claim(ctx context.Context, name string) (*jobs.Claim, error) {
 	if name == "" {
 		return nil, jobs.ErrInvalid
 	}
-	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer rollbackSQL(tx)
 	d := s.dialect
 	tbl := s.table()
 	now := time.Now().UTC()
 	nowParam := dbport.TimestampParam(d, now)
+
+	if d.Engine == dbport.EngineSQLite {
+		// Cheap lock-free read probe so idle worker polls do not start a
+		// BEGIN IMMEDIATE write transaction when no due work exists.
+		var probe string
+		probeSQL := fmt.Sprintf(
+			"SELECT id FROM %s WHERE state IN('pending','processing') AND ((state='pending' AND due_at <= %s) OR (state='processing' AND locked_until <= %s)) LIMIT 1",
+			tbl, d.Placeholder(1), d.Placeholder(2),
+		)
+		if err := s.db.QueryRowContext(ctx, probeSQL, nowParam, nowParam).Scan(&probe); errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
+	}
+
+	tx, err := s.beginWriteTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rollbackTx(tx)
 
 	selectSQL := fmt.Sprintf(
 		"SELECT id,tenant_id,scope_kind,scope_id,document,fingerprint,attempts,deadline,cancel_requested FROM %s WHERE state IN('pending','processing') AND ((state='pending' AND due_at <= %s) OR (state='processing' AND locked_until <= %s)) ORDER BY due_at,id LIMIT 1%s",
@@ -257,17 +350,20 @@ func (s *Store) Finish(ctx context.Context, c jobs.Claim, success bool, delay ti
 		code = "JOB_EXECUTION_FAILED"
 	}
 
-	//archguard:allow-raw-sql reason=infrastructure queue claim/read-snapshot transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer rollbackSQL(tx)
+	defer rollbackTx(tx)
 
+	lockSuffix := ""
+	if d.Engine != dbport.EngineSQLite {
+		lockSuffix = " FOR UPDATE"
+	}
 	var rawCancel any
 	checkSQL := fmt.Sprintf(
-		"SELECT cancel_requested FROM %s WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s",
-		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		"SELECT cancel_requested FROM %s WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s%s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), lockSuffix,
 	)
 	err = tx.QueryRowContext(ctx, checkSQL, c.Job.ID, c.Token, nowParam).Scan(&rawCancel)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -276,34 +372,44 @@ func (s *Store) Finish(ctx context.Context, c jobs.Claim, success bool, delay ti
 	if err != nil {
 		return err
 	}
-	cancelRequested, err := dbport.ParseBool(rawCancel)
-	if err != nil {
+	if _, err := dbport.ParseBool(rawCancel); err != nil {
 		return err
 	}
-	finalState := state
-	if cancelRequested {
-		finalState = "cancelled"
-	}
-	var finishedAt any
-	if finalState == "cancelled" || finalState == "succeeded" || finalState == "dead" {
-		finishedAt = nowParam
+
+	var nonCancelFinished any
+	if state == "succeeded" || state == "dead" {
+		nonCancelFinished = nowParam
 	}
 	dueAt := dbport.TimestampParam(d, now.Add(delay))
+	// Compute state and finished_at atomically from cancel_requested inside the
+	// UPDATE statement under row lock so a concurrent Cancel() can never be lost.
 	updateSQL := fmt.Sprintf(
-		"UPDATE %s SET state=%s,due_at=%s,last_error=%s,lease_token=NULL,locked_until=NULL,finished_at=%s WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s",
-		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+		"UPDATE %s SET state=CASE WHEN cancel_requested=%s THEN 'cancelled' ELSE %s END,due_at=%s,last_error=%s,lease_token=NULL,locked_until=NULL,finished_at=CASE WHEN cancel_requested=%s THEN %s ELSE %s END WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s",
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		d.Placeholder(5), tsPlaceholder(d, 6), tsPlaceholder(d, 7),
+		d.Placeholder(8), d.Placeholder(9), d.Placeholder(10),
 	)
-	res, err := tx.ExecContext(ctx, updateSQL, finalState, dueAt, code, finishedAt, c.Job.ID, c.Token, nowParam)
+	res, err := tx.ExecContext(ctx, updateSQL,
+		true, state, dueAt, code,
+		true, nowParam, nonCancelFinished,
+		c.Job.ID, c.Token, nowParam,
+	)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return jobs.ErrLeaseLost
 	}
+
+	var committedState string
+	readStateSQL := fmt.Sprintf("SELECT state FROM %s WHERE id=%s", tbl, d.Placeholder(1))
+	if err := tx.QueryRowContext(ctx, readStateSQL, c.Job.ID).Scan(&committedState); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if finalState == "cancelled" {
+	if committedState == "cancelled" {
 		return jobs.ErrCancelled
 	}
 	return nil
@@ -335,7 +441,7 @@ func (s *Store) Release(ctx context.Context, c jobs.Claim) error {
 	nowParam := dbport.TimestampParam(d, now)
 	updateSQL := fmt.Sprintf(
 		"UPDATE %s SET state=CASE WHEN cancel_requested=%s THEN 'cancelled' WHEN attempts >= %s OR deadline <= %s THEN 'dead' ELSE 'pending' END,due_at=%s,lease_token=NULL,locked_until=NULL,finished_at=CASE WHEN cancel_requested=%s OR attempts >= %s OR deadline <= %s THEN %s ELSE NULL END WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s",
-		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9), d.Placeholder(10), d.Placeholder(11),
+		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), tsPlaceholder(d, 8), d.Placeholder(9), d.Placeholder(10), d.Placeholder(11),
 	)
 	res, err := s.db.ExecContext(ctx, updateSQL, true, s.policy.MaxAttempts, nowParam, nowParam, true, s.policy.MaxAttempts, nowParam, nowParam, c.Job.ID, c.Token, nowParam)
 	if err != nil {
@@ -402,6 +508,21 @@ func (s *Store) manage(ctx context.Context, id, trace string, replay bool) (retu
 	if err != nil {
 		return err
 	}
+	if res.RowsAffected == 0 && !replay {
+		// MySQL reports 0 affected rows for an idempotent re-cancel of a
+		// processing job that already has cancel_requested = true. Verify owner
+		// and state so PostgreSQL, MySQL, and SQLite behave identically.
+		var rawCancel any
+		checkSQL := fmt.Sprintf(
+			"SELECT cancel_requested FROM %s WHERE id=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state='processing'",
+			tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		if scanErr := ex.QueryRow(ctx, checkSQL, id, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID).Scan(&rawCancel); scanErr == nil {
+			if already, perr := dbport.ParseBool(rawCancel); perr == nil && already {
+				res.RowsAffected = 1
+			}
+		}
+	}
 	if res.RowsAffected != 1 {
 		return jobs.ErrInvalid
 	}
@@ -411,14 +532,31 @@ func (s *Store) manage(ctx context.Context, id, trace string, replay bool) (retu
 // Purge removes terminal records only after the configured safe replay window
 // and atomically releases their reserved capacity slots in the same transaction.
 func (s *Store) Purge(ctx context.Context) (int64, error) {
-	//archguard:allow-raw-sql reason=infrastructure queue purge and counter decrement transaction outside any business UOW
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return 0, err
 	}
-	defer rollbackSQL(tx)
+	defer rollbackTx(tx)
 	d := s.dialect
 	tbl := s.table()
+	counterTbl := s.countersTable()
+
+	// Lock queue_counters BEFORE deleting from pangolin_jobs so Purge acquires
+	// locks in the exact same order as Enqueue (queue_counters -> jobs),
+	// preventing MySQL/PostgreSQL lock-order deadlocks.
+	lockSuffix := ""
+	if d.Engine != dbport.EngineSQLite {
+		lockSuffix = " FOR UPDATE"
+	}
+	var currentUsed int64
+	lockCounterSQL := fmt.Sprintf(
+		"SELECT used_count FROM %s WHERE queue = %s%s",
+		counterTbl, d.Placeholder(1), lockSuffix,
+	)
+	if err := tx.QueryRowContext(ctx, lockCounterSQL, "jobs").Scan(&currentUsed); err != nil {
+		return 0, err
+	}
+
 	cutoff := dbport.TimestampParam(d, time.Now().UTC().Add(-s.policy.Retention))
 	query := fmt.Sprintf("DELETE FROM %s WHERE state IN('succeeded','cancelled') AND finished_at < %s", tbl, d.Placeholder(1))
 	res, err := tx.ExecContext(ctx, query, cutoff)
@@ -432,7 +570,7 @@ func (s *Store) Purge(ctx context.Context) (int64, error) {
 	if deleted > 0 {
 		decSQL := fmt.Sprintf(
 			"UPDATE %s SET used_count = CASE WHEN used_count > %s THEN used_count - %s ELSE 0 END WHERE queue = %s",
-			s.countersTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+			counterTbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		)
 		if _, err := tx.ExecContext(ctx, decSQL, deleted, deleted, "jobs"); err != nil {
 			return 0, err

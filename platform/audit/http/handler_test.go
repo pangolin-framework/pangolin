@@ -2,11 +2,13 @@ package http_test
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -27,7 +29,7 @@ func (a stubAuth) Authorize(context.Context, string) error {
 
 type stubProv struct{}
 
-func (stubProv) Kinds() []string { return []string{"tenant"} }
+func (stubProv) Kinds() []string { return []string{"tenant", "org.organization"} }
 func (stubProv) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
 	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
 }
@@ -45,44 +47,89 @@ func TestAuditHTTPHandlerCoverage(t *testing.T) {
 	d := res.Dialect()
 	r, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
 		"audit": audit.MigrationsFor(d.Engine), "chain": audit.ChainMigrationsFor(d.Engine),
-	}), 4700004, 5000000)
-	_ = r.Apply(context.Background(), []migration.ModuleMigrations{{Module: "audit", Directory: "audit"}, {Module: "chain", Directory: "chain"}})
+	}), 4800023, 5000000)
+	if err := r.Apply(context.Background(), []migration.ModuleMigrations{{Module: "audit", Directory: "audit"}, {Module: "chain", Directory: "chain"}}); err != nil {
+		t.Fatal(err)
+	}
 
 	mgr, _ := audit.NewManager(res.Pool(), d, audit.WithHashChain(true))
 	h, _ := audithttp.NewHandler(mgr, stubAuth{})
 	deniedH, _ := audithttp.NewHandler(mgr, stubAuth{deny: true})
 
 	reg, _ := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
-		return scope.PrincipalRef{Kind: "user", ID: "auditor"}, "t1", true
+		return scope.PrincipalRef{Kind: "user", ID: "=HYPERLINK(1)"}, "t1", true
 	}, stubProv{})
 	ctx, _ := reg.Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
-	_, _ = mgr.Record(ctx, audit.Record{Action: "x.act", Resource: "x:1", Result: "ok", Trace: "t"})
+	orgCtx, _ := reg.Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: "org.organization", ID: "org-1"})
+	_, _ = mgr.Record(ctx, audit.Record{Action: "x.act", Resource: "x:1", Result: "ok", Trace: "-t"})
 
 	for _, tc := range []struct {
 		handler http.Handler
+		reqCtx  context.Context
 		method  string
 		path    string
 		want    int
 	}{
-		{h, http.MethodGet, "/audit/records?limit=5&offset=0&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z", http.StatusOK},
-		{h, http.MethodGet, "/audit/export?format=csv", http.StatusOK},
-		{h, http.MethodGet, "/audit/export", http.StatusOK},
-		{h, http.MethodGet, "/audit/export?format=xml", http.StatusBadRequest},
-		{h, http.MethodPost, "/audit/verify", http.StatusOK},
-		{deniedH, http.MethodGet, "/audit/records", http.StatusForbidden},
-		{deniedH, http.MethodGet, "/audit/export", http.StatusForbidden},
-		{deniedH, http.MethodPost, "/audit/verify", http.StatusForbidden},
+		{h, ctx, http.MethodGet, "/audit/records?limit=5&offset=0&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z", http.StatusOK},
+		{h, ctx, http.MethodGet, "/audit/export?format=csv", http.StatusOK},
+		{h, ctx, http.MethodGet, "/audit/export", http.StatusOK},
+		{h, ctx, http.MethodGet, "/audit/export?format=xml", http.StatusBadRequest},
+		// M10: invalid filter parameters return 400 Bad Request on both /records and /export.
+		{h, ctx, http.MethodGet, "/audit/records?limit=0", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?limit=abc", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?offset=-1", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?offset=abc", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?from=not-a-date", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?to=not-a-date", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?from=2030-01-01T00:00:00Z&to=2020-01-01T00:00:00Z", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/export?format=csv&from=invalid", http.StatusBadRequest},
+		// H3: verify requires tenant scope (403 on org scope or missing scope); records/export return 403 on missing scope.
+		{h, ctx, http.MethodPost, "/audit/verify", http.StatusOK},
+		{h, orgCtx, http.MethodPost, "/audit/verify", http.StatusForbidden},
+		{h, context.Background(), http.MethodPost, "/audit/verify", http.StatusForbidden},
+		{h, context.Background(), http.MethodGet, "/audit/records", http.StatusForbidden},
+		{h, context.Background(), http.MethodGet, "/audit/export?format=csv", http.StatusForbidden},
+		{deniedH, ctx, http.MethodGet, "/audit/records", http.StatusForbidden},
+		{deniedH, ctx, http.MethodGet, "/audit/export", http.StatusForbidden},
+		{deniedH, ctx, http.MethodPost, "/audit/verify", http.StatusForbidden},
 	} {
 		rec := httptest.NewRecorder()
-		tc.handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil).WithContext(ctx))
+		tc.handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil).WithContext(tc.reqCtx))
 		if rec.Code != tc.want {
-			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, rec.Code, tc.want)
+			t.Fatalf("%s %s: got %d want %d body=%s", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
 		}
 	}
-	// Closed DB triggers 500 error branches in queryRecords & verifyChain.
+
+	// H2: Verify CSV attachment headers, nosniff, and formula sanitization.
+	csvRec := httptest.NewRecorder()
+	h.ServeHTTP(csvRec, httptest.NewRequest(http.MethodGet, "/audit/export?format=csv&action=x.act", nil).WithContext(ctx))
+	if csvRec.Code != http.StatusOK {
+		t.Fatalf("csv export status: %d", csvRec.Code)
+	}
+	if got := csvRec.Header().Get("Content-Disposition"); got != `attachment; filename="audit-export.csv"` {
+		t.Fatalf("unexpected Content-Disposition: %q", got)
+	}
+	if got := csvRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("unexpected X-Content-Type-Options: %q", got)
+	}
+	parsedCSV, err := csv.NewReader(strings.NewReader(csvRec.Body.String())).ReadAll()
+	if err != nil || len(parsedCSV) < 2 || !strings.HasPrefix(parsedCSV[1][5], "'=HYPERLINK") {
+		t.Fatalf("CSV formula was not sanitized: rows=%v err=%v", parsedCSV, err)
+	}
+
+	// Tampered chain returns 200 OK with valid=false report (not 500 Internal Error).
+	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_audit_records SET action = 'TAMPERED' WHERE tenant_id = 't1'")
+	recTamper := httptest.NewRecorder()
+	h.ServeHTTP(recTamper, httptest.NewRequest(http.MethodPost, "/audit/verify", nil).WithContext(ctx))
+	if recTamper.Code != http.StatusOK || !strings.Contains(recTamper.Body.String(), `"valid":false`) {
+		t.Fatalf("tampered /audit/verify: got %d body=%s", recTamper.Code, recTamper.Body.String())
+	}
+
+	// H3: Closed DB triggers 500 error branches in queryRecords, exportRecords (buffered!), & verifyChain.
 	_ = res.Pool().Close()
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/audit/records"},
+		{http.MethodGet, "/audit/export?format=csv"},
 		{http.MethodPost, "/audit/verify"},
 	} {
 		rec := httptest.NewRecorder()

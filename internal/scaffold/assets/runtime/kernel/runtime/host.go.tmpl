@@ -49,7 +49,7 @@ func New(options Options, sources []config.Source, participants ...Participant) 
 		}
 	}
 	for _, p := range participants {
-		if p == nil {
+		if isNilInterface(p) {
 			return nil, fmt.Errorf("nil drain participant")
 		}
 	}
@@ -85,17 +85,21 @@ type view struct {
 }
 
 func (v view) Services() di.Resolver { return v.services }
-func contextIsNil(ctx context.Context) bool {
-	if ctx == nil {
+func isNilInterface(value any) bool {
+	if value == nil {
 		return true
 	}
-	value := reflect.ValueOf(ctx)
-	switch value.Kind() {
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
-		return value.IsNil()
+		return rv.IsNil()
 	default:
 		return false
 	}
+}
+
+func contextIsNil(ctx context.Context) bool {
+	return isNilInterface(ctx)
 }
 
 func (v view) Config() config.Reader { return v.reader }
@@ -191,26 +195,48 @@ func (h *host) Start(ctx context.Context, modules []module.Module) (err error) {
 }
 func (h *host) cleanup(ctx context.Context) error {
 	h.ready.Store(false)
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.options.CleanupTimeout)
+	base := context.Background()
+	if !contextIsNil(ctx) {
+		base = context.WithoutCancel(ctx)
+	}
+	cleanup, cancel := context.WithTimeout(base, h.options.CleanupTimeout)
 	defer cancel()
 	var err error
+	var panicked bool
+	var firstPanic any
+	runStop := func(stop func(context.Context, module.Runtime) error, rt module.Runtime) {
+		defer func() {
+			if r := recover(); r != nil {
+				if !panicked {
+					panicked = true
+					firstPanic = r
+				}
+			}
+		}()
+		err = errors.Join(err, stop(cleanup, rt))
+	}
 	for i := len(h.started) - 1; i >= 0; i-- {
 		m := h.started[i]
 		if m.Stop != nil {
-			err = errors.Join(err, m.Stop(cleanup, view{h.container, h.reader}))
+			runStop(m.Stop, view{h.container, h.reader})
 		}
 	}
 	h.started = nil
 	for i := len(h.rootStarted) - 1; i >= 0; i-- {
 		e := h.rootStarted[i]
 		if e.stop != nil {
-			err = errors.Join(err, e.stop(cleanup, view{e.services, e.reader}))
+			runStop(e.stop, view{e.services, e.reader})
 		}
 	}
 	h.rootStarted = nil
 	if h.container != nil {
-		err = errors.Join(err, h.container.Close(cleanup))
+		closeCtx, closeCancel := context.WithTimeout(base, h.options.CleanupTimeout)
+		err = errors.Join(err, h.container.Close(closeCtx))
+		closeCancel()
 		h.container = nil
+	}
+	if panicked {
+		panic(firstPanic)
 	}
 	return err
 }
@@ -275,7 +301,7 @@ func (h *host) checkScopeKinds(ctx context.Context, ordered []module.Module) err
 func (h *host) Stop(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ctx == nil {
+	if contextIsNil(ctx) {
 		return fmt.Errorf("runtime context required")
 	}
 	if h.stopped {

@@ -180,6 +180,7 @@ def run_static_contracts() -> None:
     _run_step("release_manifest.py --check", [sys.executable, "scripts/release_manifest.py", "--check"])
     _run_step("template_bundle.py --check", [sys.executable, "scripts/template_bundle.py", "--check"])
     _run_step("check_release_versions.py", [sys.executable, "scripts/check_release_versions.py"])
+    _run_step("test_quality_gate.py --check-static", [sys.executable, "scripts/test_quality_gate.py", "--check-static"])
 
 
 def run_python_gate_tests() -> None:
@@ -200,19 +201,30 @@ def run_python_gate_tests() -> None:
 
 def run_go_portability_checks() -> None:
     go_dirs = contracts.go_packages(ROOT)
+    unit_dirs = [p for p in go_dirs if not test_runner.is_usecase_package(p)]
     build_dirs = contracts.go_build_packages(ROOT)
     _run_step("go build (tracked packages)", ["go", "build", *build_dirs])
     _run_step("go vet (tracked packages)", ["go", "vet", *go_dirs])
     json_out = _run_step(
         "go test -json (service-free unit suite)",
-        ["go", "test", "-count=1", "-json", "-skip", LIVE_SKIP_PATTERN, *go_dirs],
+        ["go", "test", "-count=1", "-json", "-skip", LIVE_SKIP_PATTERN, *unit_dirs],
         capture=True,
     )
     passed = test_runner.validate_tests(json_out)
     print(f"[PASS] validate_tests: {len(passed)} passed, 0 failed, 0 skipped", flush=True)
-    bob_dir = ROOT / "persistence" / "bob"
-    if (bob_dir / "go.mod").is_file():
-        _run_step("go test persistence/bob (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=bob_dir)
+    if (ROOT / "tests" / "usecases").is_dir():
+        uc_out = _run_step(
+            "go test -json (392 black-box use-case suite)",
+            ["go", "test", "-count=1", "-json", "./tests/usecases/..."],
+            capture=True,
+        )
+        uc_passed = test_runner.validate_usecase_tests(uc_out)
+        print(f"[PASS] validate_usecase_tests: {len(uc_passed)} passed, 0 failed, 0 unmarked skips", flush=True)
+    for rel_submod in ("persistence/bob", "modules/identity/oidc", "platform/blob/s3", "platform/cache/redis"):
+        sub_dir = ROOT / rel_submod
+        if (sub_dir / "go.mod").is_file():
+            _run_step(f"go test {rel_submod} (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=sub_dir)
+    _run_step("test_quality_gate.py --run-bench", [sys.executable, "scripts/test_quality_gate.py", "--run-bench"])
 
 
 def run_cli_cross_builds(targets: tuple[tuple[str, str, str], ...]) -> None:
@@ -510,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_static_contracts()
                 run_python_gate_tests()
                 run_go_portability_checks()
+                _run_step("test_quality_gate.py --run-fuzz (1s smoke)", [sys.executable, "scripts/test_quality_gate.py", "--run-fuzz", "--fuzztime", "1s"])
                 run_cli_cross_builds(RELEASE_TARGETS)
                 run_docs_checks(include_versioning=True, include_examples=True)
                 docs_verified = True
