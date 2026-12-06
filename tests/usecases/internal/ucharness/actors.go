@@ -218,6 +218,38 @@ func (a *Actors) GrantTenant(t *testing.T, tenant string, p scope.PrincipalRef, 
 	}
 }
 
+// EnsureScope registers a scope ref as active in the neutral resource_scopes catalog table.
+func (a *Actors) EnsureScope(t *testing.T, ref scope.ScopeRef) {
+	t.Helper()
+	if a.env == nil || a.env.DB == nil {
+		return
+	}
+	tbl := a.env.Dialect.Table("pangolin", "resource_scopes")
+	var query string
+	switch a.env.Engine {
+	case Postgres:
+		query = fmt.Sprintf(
+			"INSERT INTO %s (tenant_id, scope_kind, scope_id, state, version) VALUES ($1, $2, $3, 'active', 1) "+
+				"ON CONFLICT (tenant_id, scope_kind, scope_id) DO NOTHING",
+			tbl,
+		)
+	case MySQL:
+		query = fmt.Sprintf(
+			"INSERT IGNORE INTO %s (tenant_id, scope_kind, scope_id, state, version) VALUES (?, ?, ?, 'active', 1)",
+			tbl,
+		)
+	default:
+		query = fmt.Sprintf(
+			"INSERT INTO %s (tenant_id, scope_kind, scope_id, state, version) VALUES (?, ?, ?, 'active', 1) "+
+				"ON CONFLICT (tenant_id, scope_kind, scope_id) DO NOTHING",
+			tbl,
+		)
+	}
+	if _, err := a.env.DB.ExecContext(context.Background(), query, ref.TenantID, ref.Kind, ref.ID); err != nil {
+		t.Fatalf("EnsureScope(%+v): %v", ref, err)
+	}
+}
+
 // RevokeTenant marks a principal's tenant membership as revoked.
 func (a *Actors) RevokeTenant(t *testing.T, tenant string, p scope.PrincipalRef) {
 	t.Helper()
