@@ -12,6 +12,8 @@ import (
 
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
@@ -338,6 +340,83 @@ func TestUC_SEQ_05_CodeGeneratorYearResetAndOverflowPolicies(t *testing.T) {
 		}
 		if widened != "M-2027-10000" {
 			t.Fatalf("widened = %q, want M-2027-10000", widened)
+		}
+	})
+}
+
+type hostScopeProvider struct{}
+
+func (hostScopeProvider) Kinds() []string { return []string{"host"} }
+func (hostScopeProvider) Resolve(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: principal, AuthorityRevision: "1"}, nil
+}
+func (hostScopeProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+func TestUC_SEQ_06_NextBatchHostAndMaxBatchSizeEnforced(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "seq_06")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.SequenceMigration(env.Engine))
+	mgr := env.NewUOW()
+	actors := ucharness.NewActors(t, env, ucharness.WithScopeProviders(hostScopeProvider{}))
+	hostCtx := actors.AsUserInScope(t, tenancy.DefaultHostTenantID, "host-admin", scope.ScopeRef{
+		TenantID: tenancy.DefaultHostTenantID, Kind: "host", ID: tenancy.DefaultHostTenantID,
+	})
+	tenantCtx := actors.AsUser(t, "t-alpha", "alice")
+	store := sequence.NewStore(env.Dialect)
+
+	t.Run("happy-NextBatchHost-allocates-contiguous-host-range", func(t *testing.T) {
+		var r1, r2 sequence.BatchRange
+		err := mgr.Within(hostCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var e error
+			r1, e = store.NextBatchHost(work, "global-ticket", "2026", 5)
+			if e != nil {
+				return e
+			}
+			r2, e = store.NextBatchHost(work, "global-ticket", "2026", 3)
+			return e
+		})
+		if err != nil {
+			t.Fatalf("NextBatchHost: %v", err)
+		}
+		if r1.Start != 1 || r1.End != 5 || r2.Start != 6 || r2.End != 8 {
+			t.Fatalf("ranges = (%+v, %+v), want [1..5] and [6..8]", r1, r2)
+		}
+	})
+
+	t.Run("negative-batch-exceeding-MaxBatchSize-rejected", func(t *testing.T) {
+		gen, err := sequence.NewCodeGenerator(store)
+		if err != nil {
+			t.Fatalf("NewCodeGenerator: %v", err)
+		}
+		if err := gen.Define("code-rule", "C-{yyyy}-{seq:4}"); err != nil {
+			t.Fatalf("Define: %v", err)
+		}
+		if _, err := gen.NextBatch(tenantCtx, "code-rule", sequence.MaxBatchSize+1); !errors.Is(err, sequence.ErrInvalid) {
+			t.Fatalf("CodeGenerator.NextBatch(>MaxBatchSize) err = %v, want ErrInvalid", err)
+		}
+		if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, e := store.NextBatchHost(work, "tenant-item", "2026", 1)
+			return e
+		}); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("non-host NextBatchHost err = %v, want scope.ErrDenied", err)
+		}
+	})
+
+	t.Run("boundary-exact-MaxBatchSize-via-NextBatchHost-and-zero-rejected", func(t *testing.T) {
+		err := mgr.Within(hostCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			r, e := store.NextBatchHost(work, "global-max", "2026", sequence.MaxBatchSize)
+			if e != nil || r.Count() != sequence.MaxBatchSize {
+				return fmt.Errorf("exact MaxBatchSize got (%+v, %v)", r, e)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("exact MaxBatchSize: %v", err)
+		}
+		if err := mgr.Within(hostCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, e := store.NextBatchHost(work, "global-zero", "2026", 0)
+			return e
+		}); !errors.Is(err, sequence.ErrInvalid) {
+			t.Fatalf("zero batch err = %v, want ErrInvalid", err)
 		}
 	})
 }

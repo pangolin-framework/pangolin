@@ -3,6 +3,7 @@ package cache_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -181,5 +182,119 @@ func TestUC_CCH_04_InvalidationPublishFailureAndVersionBump(t *testing.T) {
 			t.Fatalf("version bump did not change cache key: %q", v1Key)
 		}
 		_ = scope.ScopeRef{}
+	})
+}
+
+func TestUC_CCH_03_CapacityLimitEnforcesBoundedEviction(t *testing.T) {
+	actors := ucharness.NewActors(t, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("happy-evicts-when-exceeding-capacity-and-tracks-eviction-stat", func(t *testing.T) {
+		m, err := cache.NewMemory("app", "v1", 3)
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		for i := 1; i <= 5; i++ {
+			res := cache.Resource{Module: "m", Kind: "item", ID: fmt.Sprintf("k-%d", i)}
+			if err := m.Set(ctx, res, []byte(fmt.Sprintf("v-%d", i)), time.Minute); err != nil {
+				t.Fatalf("Set(%d): %v", i, err)
+			}
+		}
+		stats := m.Stats()
+		if stats.Evictions < 2 {
+			t.Fatalf("Evictions = %d, want >= 2 when inserting 5 items into capacity 3", stats.Evictions)
+		}
+		// Count surviving entries: must not exceed capacity 3.
+		alive := 0
+		for i := 1; i <= 5; i++ {
+			res := cache.Resource{Module: "m", Kind: "item", ID: fmt.Sprintf("k-%d", i)}
+			if _, ok, _ := m.Get(ctx, res); ok {
+				alive++
+			}
+		}
+		if alive > 3 {
+			t.Fatalf("alive entries = %d, exceeded capacity 3", alive)
+		}
+	})
+
+	t.Run("negative-nonpositive-capacity-rejected", func(t *testing.T) {
+		if _, err := cache.NewMemory("app", "v1", 0); !errors.Is(err, cache.ErrInvalid) {
+			t.Fatalf("capacity=0 err = %v, want ErrInvalid", err)
+		}
+		if _, err := cache.NewMemory("app", "v1", -5); !errors.Is(err, cache.ErrInvalid) {
+			t.Fatalf("capacity=-5 err = %v, want ErrInvalid", err)
+		}
+	})
+
+	t.Run("boundary-capacity-one-retains-only-latest-entry", func(t *testing.T) {
+		m, _ := cache.NewMemory("app", "v1", 1)
+		r1 := cache.Resource{Module: "m", Kind: "k", ID: "1"}
+		r2 := cache.Resource{Module: "m", Kind: "k", ID: "2"}
+		_ = m.Set(ctx, r1, []byte("one"), time.Minute)
+		_ = m.Set(ctx, r2, []byte("two"), time.Minute)
+		if _, ok1, _ := m.Get(ctx, r1); ok1 {
+			t.Fatal("expected first item evicted at capacity=1")
+		}
+		if v2, ok2, _ := m.Get(ctx, r2); !ok2 || string(v2) != "two" {
+			t.Fatalf("second item = (%q, %v)", string(v2), ok2)
+		}
+	})
+}
+
+func TestUC_CCH_05_EphemeralStoreAtomicGetAndDeleteAndTTLExpiry(t *testing.T) {
+	clk := ucharness.NewClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	eph, err := cache.NewMemoryEphemeral(16, cache.WithEphemeralClock(clk.Now))
+	if err != nil {
+		t.Fatalf("NewMemoryEphemeral: %v", err)
+	}
+	ctx := context.Background()
+
+	t.Run("happy-atomic-GetAndDelete-succeeds-once-under-16-goroutines", func(t *testing.T) {
+		ok, err := eph.SetNX(ctx, "one-time-tok", []byte("payload-secret"), time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("SetNX = (%v, %v)", ok, err)
+		}
+		var winners atomic.Int64
+		errs := ucharness.RunBarrier(16, func(int) error {
+			val, found, err := eph.GetAndDelete(ctx, "one-time-tok")
+			if err != nil {
+				return err
+			}
+			if found {
+				if string(val) != "payload-secret" {
+					return fmt.Errorf("unexpected val %q", string(val))
+				}
+				winners.Add(1)
+			}
+			return nil
+		})
+		if len(errs) > 0 || winners.Load() != 1 {
+			t.Fatalf("errs=%v winners=%d, want 1 atomic winner", errs, winners.Load())
+		}
+	})
+
+	t.Run("negative-expired-ttl-key-disappears", func(t *testing.T) {
+		ok, err := eph.SetNX(ctx, "short-ttl", []byte("temp"), 30*time.Second)
+		if err != nil || !ok {
+			t.Fatalf("SetNX = (%v, %v)", ok, err)
+		}
+		clk.Advance(31 * time.Second)
+		if _, found, _ := eph.Get(ctx, "short-ttl"); found {
+			t.Fatal("expected expired key to disappear")
+		}
+		if _, found, _ := eph.GetAndDelete(ctx, "short-ttl"); found {
+			t.Fatal("expected expired key GetAndDelete to return false")
+		}
+	})
+
+	t.Run("boundary-SetNX-false-while-unexpired-and-true-after-expiry", func(t *testing.T) {
+		_, _ = eph.SetNX(ctx, "nx-key", []byte("first"), 10*time.Second)
+		if again, _ := eph.SetNX(ctx, "nx-key", []byte("second"), 10*time.Second); again {
+			t.Fatal("SetNX should fail while key is still live")
+		}
+		clk.Advance(11 * time.Second)
+		if afterExp, err := eph.SetNX(ctx, "nx-key", []byte("reclaimed"), 10*time.Second); err != nil || !afterExp {
+			t.Fatalf("SetNX after TTL = (%v, %v), want (true, nil)", afterExp, err)
+		}
 	})
 }

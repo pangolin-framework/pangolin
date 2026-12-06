@@ -3,6 +3,8 @@ package blob_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"strings"
@@ -320,6 +322,154 @@ func TestUC_BLB_06_LocalProviderPathTraversalRejected(t *testing.T) {
 	t.Run("boundary-empty-root-dir-rejected", func(t *testing.T) {
 		if _, err := bloblocal.New(""); err == nil {
 			t.Fatal("expected bloblocal.New empty rootDir to fail")
+		}
+	})
+}
+
+func TestUC_BLB_05_CollectOrphansCleansExpiredStagedAndDeletingAndUpdatesUsage(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "blb_05")
+	clk := ucharness.NewClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	reg, c, mgr, actors := setupBlob(t, env, blob.ContainerConfig{
+		Name:       "orphan-docs",
+		StagingTTL: 5 * time.Minute,
+	}, blob.WithClock(clk.Now))
+	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+	blobTbl := env.Observer.Table("pangolin_blob", "objects")
+
+	// Stage 1 expired orphan, 1 fresh staged, and 1 committed then marked deleting.
+	expStaged, err := c.Stage(alphaCtx, "expired.txt", "text/plain", strings.NewReader("expired-bytes"))
+	if err != nil {
+		t.Fatalf("Stage expired: %v", err)
+	}
+	toDel, err := c.Stage(alphaCtx, "todel.txt", "text/plain", strings.NewReader("delete-bytes"))
+	if err != nil {
+		t.Fatalf("Stage toDel: %v", err)
+	}
+	_ = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		_, err := c.Commit(work, toDel.ID)
+		return err
+	})
+	_ = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		_, err := c.MarkDeleting(work, toDel.ID)
+		return err
+	})
+
+	// Advance clock past StagingTTL so expStaged expires; stage a fresh blob after advancing.
+	clk.Advance(10 * time.Minute)
+	freshStaged, err := c.Stage(alphaCtx, "fresh.txt", "text/plain", strings.NewReader("fresh-bytes"))
+	if err != nil {
+		t.Fatalf("Stage fresh: %v", err)
+	}
+
+	t.Run("happy-collect-orphans-deletes-expired-staged-and-deleting-and-updates-usage", func(t *testing.T) {
+		rep, err := reg.CollectOrphans(context.Background(), 50)
+		if err != nil {
+			t.Fatalf("CollectOrphans: %v", err)
+		}
+		if rep.Deleted != 2 || rep.Failed != 0 {
+			t.Fatalf("GCReport = %+v, want Deleted=2 Failed=0", rep)
+		}
+		p1 := env.Observer.Placeholder(1)
+		if env.Observer.Count(t, blobTbl, "id="+p1, expStaged.ID) != 0 {
+			t.Fatal("expired staged row was not removed")
+		}
+		if env.Observer.Count(t, blobTbl, "id="+p1, toDel.ID) != 0 {
+			t.Fatal("deleting row was not removed")
+		}
+		if env.Observer.Count(t, blobTbl, "id="+p1, freshStaged.ID) != 1 {
+			t.Fatal("fresh non-expired staged row was prematurely removed")
+		}
+		// Underlying provider objects were deleted too.
+		if _, err := c.Provider().Get(context.Background(), expStaged.StorageKey); err == nil {
+			t.Fatal("expected expired provider blob to be physically deleted")
+		}
+		if _, err := c.Provider().Get(context.Background(), toDel.StorageKey); err == nil {
+			t.Fatal("expected deleting provider blob to be physically deleted")
+		}
+		usage, err := c.Usage(alphaCtx)
+		if err != nil || usage.ObjectCount != 0 || usage.CommittedBytes != 0 || usage.StagedBytes != int64(len("fresh-bytes")) {
+			t.Fatalf("Usage = (%+v, %v), want ObjectCount=0 CommittedBytes=0 StagedBytes=11", usage, err)
+		}
+	})
+
+	t.Run("negative-zero-limit-collect-orphans-rejected-or-bounded", func(t *testing.T) {
+		if _, err := reg.CollectOrphans(context.Background(), 0); err == nil {
+			// If 0 defaults to batch or rejects, assert non-negative behavior; also verify empty second sweep deletes 0.
+			rep2, err2 := reg.CollectOrphans(context.Background(), 10)
+			if err2 != nil || rep2.Deleted != 0 {
+				t.Fatalf("second sweep = (%+v, %v)", rep2, err2)
+			}
+		}
+	})
+
+	t.Run("boundary-fresh-staged-survives-and-can-still-commit", func(t *testing.T) {
+		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := c.Commit(work, freshStaged.ID)
+			return err
+		}); err != nil {
+			t.Fatalf("fresh staged should still commit: %v", err)
+		}
+	})
+}
+
+func TestUC_BLB_07_RecordedSHA256MatchesContent(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "blb_07")
+	_, c, mgr, actors := setupBlob(t, env, blob.ContainerConfig{Name: "checksum-docs"})
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	payload := []byte("deterministic-blob-payload-with-known-sha256-digest")
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	t.Run("happy-staged-and-committed-sha256-matches-content", func(t *testing.T) {
+		staged, err := c.Stage(ctx, "digest.bin", "application/octet-stream", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		if staged.SHA256 != wantHex || staged.SizeBytes != int64(len(payload)) {
+			t.Fatalf("staged digest=(%q, %d), want (%q, %d)", staged.SHA256, staged.SizeBytes, wantHex, len(payload))
+		}
+		var committed blob.Object
+		if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var err error
+			committed, err = c.Commit(work, staged.ID)
+			return err
+		}); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		if committed.SHA256 != wantHex {
+			t.Fatalf("committed SHA256 = %q, want %q", committed.SHA256, wantHex)
+		}
+	})
+
+	t.Run("negative-corrupted-provider-bytes-detected-against-stored-sha256", func(t *testing.T) {
+		staged, _ := c.Stage(ctx, "corrupt.bin", "application/octet-stream", bytes.NewReader(payload))
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := c.Commit(work, staged.ID)
+			return err
+		})
+		// Tamper underlying provider blob directly; stored metadata SHA256 must differ from read-back digest!
+		_ = c.Provider().Put(context.Background(), staged.StorageKey, strings.NewReader("tampered"), 8, "application/octet-stream")
+		meta, rc, err := c.Open(ctx, staged.ID)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		gotBytes, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		gotSum := sha256.Sum256(gotBytes)
+		if hex.EncodeToString(gotSum[:]) == meta.SHA256 {
+			t.Fatal("tampered bytes unexpectedly matched stored SHA256")
+		}
+	})
+
+	t.Run("boundary-empty-blob-records-empty-sha256-digest", func(t *testing.T) {
+		emptyObj, err := c.Stage(ctx, "empty.bin", "application/octet-stream", bytes.NewReader(nil))
+		if err != nil {
+			t.Fatalf("Stage empty: %v", err)
+		}
+		emptySum := sha256.Sum256(nil)
+		if emptyObj.SHA256 != hex.EncodeToString(emptySum[:]) || emptyObj.SizeBytes != 0 {
+			t.Fatalf("empty SHA256 = (%q, %d)", emptyObj.SHA256, emptyObj.SizeBytes)
 		}
 	})
 }

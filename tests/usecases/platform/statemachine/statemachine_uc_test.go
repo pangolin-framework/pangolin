@@ -352,3 +352,205 @@ func TestUC_SM_05_ActionErrorRollsBackHistoryAndLocalEvents(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_SM_06_EmitsStateChangedEventLocalEventInSameUOW(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "sm_06")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine))
+
+	var gotEvents []statemachine.StateChangedEvent[*orderEntity, string, string]
+	bus, _ := local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4}, local.Handler{
+		Event: statemachine.StateChangedEvent[*orderEntity, string, string]{},
+		Handle: func(_ context.Context, ev any) error {
+			e := ev.(statemachine.StateChangedEvent[*orderEntity, string, string])
+			gotEvents = append(gotEvents, e)
+			return nil
+		},
+	})
+	res := &eventsdb.Resource{Base: env.Resource, Local: bus}
+	mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5e9, CleanupTimeout: 2e9, HookTimeout: 1e9, MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable,
+	})
+	actors := ucharness.NewActors(t, env)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	def := buildOrderDef()
+	runner, _ := statemachine.NewRunner(
+		def,
+		statemachine.WithLocalBus[*orderEntity, string, string](bus),
+		statemachine.WithEntityType[*orderEntity, string, string]("order"),
+	)
+
+	t.Run("happy-transition-emits-StateChangedEvent-with-from-to-trigger-and-reason", func(t *testing.T) {
+		gotEvents = nil
+		ord := &orderEntity{ID: "o-ev-1", TenantID: "t-alpha", State: "draft"}
+		if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := runner.Fire(work, ord, "submit", statemachine.WithReason("customer-checkout"))
+			return err
+		}); err != nil {
+			t.Fatalf("Fire: %v", err)
+		}
+		if len(gotEvents) != 1 {
+			t.Fatalf("expected 1 StateChangedEvent, got %d", len(gotEvents))
+		}
+		ev := gotEvents[0]
+		if ev.Transition.From != "draft" || ev.Transition.To != "pending" || ev.Transition.Trigger != "submit" || ev.Transition.Reason != "customer-checkout" {
+			t.Fatalf("unexpected StateChangedEvent: %+v", ev)
+		}
+	})
+
+	t.Run("negative-failed-guard-emits-zero-local-events", func(t *testing.T) {
+		gotEvents = nil
+		ord := &orderEntity{ID: "o-ev-2", TenantID: "t-alpha", State: "paid"} // no submit trigger from paid
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_, err := runner.Fire(work, ord, "submit")
+			return err
+		})
+		if len(gotEvents) != 0 {
+			t.Fatalf("expected 0 events on invalid transition, got %d", len(gotEvents))
+		}
+	})
+
+	t.Run("boundary-uow-rollback-suppresses-local-event-delivery", func(t *testing.T) {
+		gotEvents = nil
+		ord := &orderEntity{ID: "o-ev-3", TenantID: "t-alpha", State: "draft"}
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			if _, err := runner.Fire(work, ord, "submit"); err != nil {
+				return err
+			}
+			return errors.New("abort-after-fire")
+		})
+		if len(gotEvents) != 0 {
+			t.Fatalf("rolled-back UOW still delivered %d StateChangedEvents", len(gotEvents))
+		}
+	})
+}
+
+func TestUC_SM_07_InvalidGraphReturnsErrInvalidGraphAtBuild(t *testing.T) {
+	t.Run("negative-unreachable-state-or-missing-initial-returns-ErrInvalidGraph", func(t *testing.T) {
+		// Initial state missing / never defined.
+		bNoInit := statemachine.NewBuilder[*orderEntity, string, string](
+			"no-init",
+			func(o *orderEntity) string { return o.State },
+			func(o *orderEntity, s string) { o.State = s },
+		)
+		bNoInit.State("draft").Permit("go", "done")
+		bNoInit.State("done")
+		if _, err := bNoInit.Build(); !errors.Is(err, statemachine.ErrInvalidGraph) {
+			t.Fatalf("missing Initial err = %v, want ErrInvalidGraph", err)
+		}
+
+		// Transition points to undeclared target state.
+		bBadTarget := statemachine.NewBuilder[*orderEntity, string, string](
+			"bad-target",
+			func(o *orderEntity) string { return o.State },
+			func(o *orderEntity, s string) { o.State = s },
+		).Initial("draft")
+		bBadTarget.State("draft").Permit("go", "ghost_state")
+		if _, err := bBadTarget.Build(); !errors.Is(err, statemachine.ErrInvalidGraph) {
+			t.Fatalf("undeclared target err = %v, want ErrInvalidGraph", err)
+		}
+	})
+
+	t.Run("negative-unreachable-orphan-state-returns-ErrInvalidGraph", func(t *testing.T) {
+		bOrphan := statemachine.NewBuilder[*orderEntity, string, string](
+			"orphan",
+			func(o *orderEntity) string { return o.State },
+			func(o *orderEntity, s string) { o.State = s },
+		).Initial("draft").RejectUnreachable()
+		bOrphan.State("draft").Permit("go", "done")
+		bOrphan.State("done")
+		bOrphan.State("island") // unreachable from Initial!
+		if _, err := bOrphan.Build(); !errors.Is(err, statemachine.ErrInvalidGraph) {
+			t.Fatalf("unreachable state err = %v, want ErrInvalidGraph", err)
+		}
+	})
+
+	t.Run("happy-valid-graph-builds-and-exports-mermaid", func(t *testing.T) {
+		def := buildOrderDef()
+		if len(def.UnreachableStates()) != 0 || len(def.States()) != 3 || def.Mermaid() == "" {
+			t.Fatalf("unexpected valid graph: states=%v unreachable=%v", def.States(), def.UnreachableStates())
+		}
+	})
+}
+
+func TestUC_SM_08_HistoryPaginatedQueryAndTenantIsolation(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.StateMachineMigration(env.Engine),
+		)
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+		histStore := smdb.NewHistoryStore(env.Dialect)
+		rec := smdb.NewHistoryRecorder[*orderEntity, string, string](histStore)
+
+		b := statemachine.NewBuilder[*orderEntity, string, string](
+			"ticket",
+			func(o *orderEntity) string { return o.State },
+			func(o *orderEntity, s string) { o.State = s },
+		).Initial("open").WithEntityID(func(o *orderEntity) string { return o.ID }).WithTenantID(func(o *orderEntity) string { return o.TenantID })
+		b.State("open").Permit("triage", "triaged")
+		b.State("triaged").Permit("resolve", "resolved")
+		b.State("resolved").Permit("close", "closed")
+		b.State("closed")
+		def, _ := b.Build()
+		runner, _ := statemachine.NewRunner(def, statemachine.WithOnTransition(rec.OnTransition), statemachine.WithEntityType[*orderEntity, string, string]("ticket"))
+
+		// Record 3 transitions in t-alpha and 1 in t-beta.
+		_ = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			tkt := &orderEntity{ID: "tkt-a1", TenantID: "t-alpha", State: "open"}
+			for _, trig := range []string{"triage", "resolve", "close"} {
+				if _, err := runner.Fire(work, tkt, trig); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		_ = mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			tkt := &orderEntity{ID: "tkt-b1", TenantID: "t-beta", State: "open"}
+			_, err := runner.Fire(work, tkt, "triage")
+			return err
+		})
+
+		t.Run("happy-paginated-list-returns-ordered-pages-within-alpha-tenant", func(t *testing.T) {
+			var p1, p2 smdb.HistoryPage
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				var e error
+				p1, e = histStore.List(work, smdb.HistoryFilter{MachineName: "ticket", EntityID: "tkt-a1", Limit: 2, Offset: 0})
+				if e != nil {
+					return e
+				}
+				p2, e = histStore.List(work, smdb.HistoryFilter{MachineName: "ticket", EntityID: "tkt-a1", Limit: 2, Offset: 2})
+				return e
+			})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if p1.Total != 3 || len(p1.Items) != 2 || len(p2.Items) != 1 {
+				t.Fatalf("pages = (p1=%+v, p2=%+v), want total=3, len=2 and 1", p1, p2)
+			}
+		})
+
+		t.Run("negative-beta-tenant-sees-only-beta-history-never-alpha", func(t *testing.T) {
+			var pb smdb.HistoryPage
+			_ = mgr.Within(betaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+				var e error
+				pb, e = histStore.List(work, smdb.HistoryFilter{Limit: 10})
+				return e
+			})
+			if pb.Total != 1 || pb.Items[0].EntityID != "tkt-b1" {
+				t.Fatalf("beta history leaked or missing: %+v", pb)
+			}
+		})
+
+		t.Run("boundary-query-outside-uow-rejected", func(t *testing.T) {
+			if _, err := histStore.List(alphaCtx, smdb.HistoryFilter{Limit: 10}); !errors.Is(err, uow.ErrRequired) {
+				t.Fatalf("List outside UOW err = %v, want ErrRequired", err)
+			}
+			_ = scope.ScopeRef{}
+		})
+	})
+}

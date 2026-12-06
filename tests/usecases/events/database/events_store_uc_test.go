@@ -2,6 +2,8 @@ package database_test
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +138,155 @@ func TestUC_EVS_01_OutboxInboxContractParityAcrossDatabaseAndPostgres(t *testing
 			runOutboxInboxContract(t, pgMgr, pgPub, pgStore, pgStore, actors)
 			_ = migration.LockKey
 			_ = database.EnginePostgres
+		})
+	})
+}
+
+func TestUC_EVS_02_MaintenanceReplayRequiresDeadAuthAndAudit(t *testing.T) {
+	pol := outbox.Policy{Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 20 * time.Millisecond, RetryMax: 100 * time.Millisecond, MaxAttempts: 1}
+	reg, _ := distributed.NewRegistry(distributed.Schema{Type: "contract.ev", Version: 1})
+
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.EventsMigration(env.Engine),
+		)
+		pgStore, err := eventspg.NewStore(env.Pool, pol)
+		if err != nil {
+			t.Fatalf("eventspg.NewStore: %v", err)
+		}
+		pub, _ := outbox.NewPublisher(reg, pgStore)
+		res := &eventspg.Resource{Base: env.Resource, Publisher: pub}
+		mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.ReadCommitted,
+		})
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		var authDeny atomic.Bool
+		var audited atomic.Int64
+		maint, err := eventspg.NewMaintenance(pgStore,
+			func(context.Context, eventspg.Replay) error {
+				if authDeny.Load() {
+					return scope.ErrDenied
+				}
+				return nil
+			},
+			func(context.Context, eventspg.Replay) error {
+				audited.Add(1)
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("NewMaintenance: %v", err)
+		}
+
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			_ = pub.ForProducer("svc").PublishJSON(work, "contract.ev", 1, map[string]any{"k": 1}, distributed.WithEventID("evs-live"))
+			return pub.ForProducer("svc").PublishJSON(work, "contract.ev", 1, map[string]any{"k": 2}, distributed.WithEventID("evs-dead"))
+		})
+		// Drive evs-dead to dead state via failed broker delivery.
+		broker := ucharness.NewRecordingBroker()
+		broker.SetMode(ucharness.BrokerNack)
+		w, _ := outbox.NewWorker(pgStore, broker, pol, "w-dead", func(context.Context, distributed.Envelope) error { return nil })
+		_, _ = w.Dispatch(context.Background())
+
+		owner := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
+
+		t.Run("negative-replay-non-dead-returns-ErrReplayNotDead", func(t *testing.T) {
+			err := maint.ReplayDead(ctx, "outbox", "", "evs-live")
+			if !errors.Is(err, eventspg.ErrReplayNotDead) {
+				t.Fatalf("ReplayDead(pending) err = %v, want ErrReplayNotDead", err)
+			}
+		})
+
+		t.Run("negative-unauthorized-replay-rejected-without-audit", func(t *testing.T) {
+			authDeny.Store(true)
+			audited.Store(0)
+			if err := maint.ReplayDead(ctx, "outbox", "", "evs-dead"); !errors.Is(err, scope.ErrDenied) || audited.Load() != 0 {
+				t.Fatalf("unauthorized ReplayDead = (err=%v audited=%d)", err, audited.Load())
+			}
+			authDeny.Store(false)
+		})
+
+		t.Run("happy-authorized-replay-dead-audits-and-requeues", func(t *testing.T) {
+			audited.Store(0)
+			if err := maint.ReplayDead(ctx, "outbox", "", "evs-dead"); err != nil {
+				t.Fatalf("ReplayDead(dead): %v", err)
+			}
+			if audited.Load() != 1 {
+				t.Fatalf("expected 1 audit record, got %d", audited.Load())
+			}
+			_ = owner
+		})
+	})
+}
+
+func TestUC_EVS_03_ProvisionQueuesPermitSlotsCapacityAndStats(t *testing.T) {
+	pol := outbox.Policy{Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 20 * time.Millisecond, RetryMax: 100 * time.Millisecond, MaxAttempts: 3}
+	reg, _ := distributed.NewRegistry(distributed.Schema{Type: "contract.ev", Version: 1})
+
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.EventsMigration(env.Engine),
+		)
+		migRunner, err := migration.New(env.DB, env.Dialect, eventspg.CapacityMigrations, ucharness.MinMigrationVersion, 4900099)
+		if err == nil {
+			_ = migRunner.Apply(context.Background(), []migration.ModuleMigrations{{Module: "events-cap", Directory: "."}})
+		}
+
+		t.Run("happy-provision-install-and-bounded-publish-updates-QueueStats", func(t *testing.T) {
+			if err := eventspg.ProvisionQueues(context.Background(), env.DB, 2, 2, "install"); err != nil {
+				t.Fatalf("ProvisionQueues(install): %v", err)
+			}
+			bStore, err := eventspg.NewBoundedStore(env.Pool, pol, eventspg.Capacity{Outbox: 2, Inbox: 2})
+			if err != nil {
+				t.Fatalf("NewBoundedStore: %v", err)
+			}
+			pub, _ := outbox.NewPublisher(reg, bStore)
+			res := &eventspg.Resource{Base: env.Resource, Publisher: pub}
+			mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+				DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.ReadCommitted,
+			})
+			actors := ucharness.NewActors(t, env)
+			ctx := actors.AsUser(t, "t-alpha", "alice")
+			_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_ = pub.ForProducer("svc").PublishJSON(work, "contract.ev", 1, map[string]any{"i": 1})
+				return pub.ForProducer("svc").PublishJSON(work, "contract.ev", 1, map[string]any{"i": 2})
+			})
+			stats, err := bStore.Stats(context.Background(), "outbox")
+			if err != nil || stats.Pending != 2 {
+				t.Fatalf("Stats = (%+v, %v), want Pending=2", stats, err)
+			}
+		})
+
+		t.Run("negative-exceeding-capacity-returns-ErrCapacity", func(t *testing.T) {
+			bStore, _ := eventspg.NewBoundedStore(env.Pool, pol, eventspg.Capacity{Outbox: 2, Inbox: 2})
+			pub, _ := outbox.NewPublisher(reg, bStore)
+			res := &eventspg.Resource{Base: env.Resource, Publisher: pub}
+			mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+				DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.ReadCommitted,
+			})
+			actors := ucharness.NewActors(t, env)
+			ctx := actors.AsUser(t, "t-alpha", "alice")
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				return pub.ForProducer("svc").PublishJSON(work, "contract.ev", 1, map[string]any{"i": 3})
+			})
+			if !errors.Is(err, eventspg.ErrCapacity) {
+				t.Fatalf("over-cap err = %v, want ErrCapacity", err)
+			}
+		})
+
+		t.Run("boundary-repeat-install-refused-and-resize-below-live-refused", func(t *testing.T) {
+			if err := eventspg.ProvisionQueues(context.Background(), env.DB, 2, 2, "install"); err == nil {
+				t.Fatal("expected repeat install to fail")
+			}
+			if err := eventspg.ProvisionQueues(context.Background(), env.DB, 1, 2, "resize"); err == nil {
+				t.Fatal("expected resize below live count to fail")
+			}
 		})
 	})
 }

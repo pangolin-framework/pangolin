@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	jobspg "github.com/pangolin-framework/pangolin/platform/jobs/postgres"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -599,5 +601,190 @@ func TestUC_JOB_08_TwoCronSchedulersLeaderLockEnqueuesOncePerTick(t *testing.T) 
 		if _, err := jobs.NewCronScheduler(nil, cronStore, enqueueFn); err == nil {
 			t.Fatal("expected nil locker to fail")
 		}
+	})
+}
+
+func TestUC_JOB_06_OversizedPayloadRejected(t *testing.T) {
+	reg, err := jobs.NewRegistry(64, jobs.Definition{
+		Type: "small.job", Version: 1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle:   func(context.Context, jobs.Job) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	actors := ucharness.NewActors(t, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("negative-payload-exceeding-maxBytes-rejected", func(t *testing.T) {
+		j := makeJob(ctx, "job-big", "small.job", fmt.Sprintf(`{"pad":%q}`, string(make([]byte, 128))), false)
+		if err := reg.Validate(j); err == nil {
+			t.Fatal("expected oversized payload (>64 bytes) to be rejected")
+		}
+	})
+
+	t.Run("happy-payload-within-maxBytes-accepted", func(t *testing.T) {
+		j := makeJob(ctx, "job-ok", "small.job", `{"ok":1}`, false)
+		if err := reg.Validate(j); err != nil {
+			t.Fatalf("small payload Validate err = %v", err)
+		}
+	})
+
+	t.Run("boundary-exact-maxBytes-accepted-and-plus-one-rejected", func(t *testing.T) {
+		// {"x":"..."} where total bytes == 64 vs 65
+		exact := fmt.Sprintf(`{"x":"%s"}`, string(make([]byte, 64-8)))
+		exact = fmt.Sprintf(`{"x":"%056d"}`, 0)
+		j64 := makeJob(ctx, "job-64", "small.job", exact, false)
+		if err := reg.Validate(j64); err != nil {
+			t.Fatalf("exact 64 bytes err = %v", err)
+		}
+		j65 := makeJob(ctx, "job-65", "small.job", fmt.Sprintf(`{"x":"%057d"}`, 0), false)
+		if err := reg.Validate(j65); err == nil {
+			t.Fatal("expected 65 bytes (>64) to be rejected")
+		}
+	})
+}
+
+func TestUC_JOB_09_GracefulWorkerShutdownStopsClaimAndDrainsInflight(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "job_09")
+	pol := defaultJobPolicy()
+	pol.PollInterval = 10 * time.Millisecond
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var count atomic.Int64
+	store, reg, mgr, actors := setupJobs(t, env, pol, jobs.Definition{
+		Type: "drain.job", Version: 1,
+		Handle: func(context.Context, jobs.Job) error {
+			if count.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return nil
+		},
+	})
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+	svcRef := scope.PrincipalRef{ID: "worker", Kind: "service"}
+	actors.GrantTenant(t, "t-alpha", svcRef, 1)
+
+	_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		return store.Enqueue(work, makeJob(work, "job-drain-1", "drain.job", `{}`, false))
+	})
+
+	w, err := jobs.NewWorker(store, reg, pol, "w-drain", func(_ context.Context, j jobs.Job) (context.Context, error) {
+		return actors.TryAsPrincipal(context.Background(), j.Owner.TenantID, svcRef, j.Owner)
+	}, func(context.Context, jobs.Job) error { return nil }, nil)
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	t.Run("happy-quiesce-stops-new-claims-and-drain-waits-for-inflight", func(t *testing.T) {
+		w.Start()
+		<-started
+
+		if err := w.Quiesce(context.Background()); err != nil {
+			t.Fatalf("Quiesce: %v", err)
+		}
+		// Enqueue a second job AFTER Quiesce: stopped claiming must leave it pending!
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return store.Enqueue(work, makeJob(work, "job-drain-2", "drain.job", `{}`, false))
+		})
+
+		close(release)
+		dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := w.Drain(dctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		jobsTbl := env.Observer.Table("pangolin_jobs", "jobs")
+		if env.Observer.Count(t, jobsTbl, "id='job-drain-1' AND state='succeeded'") != 1 {
+			t.Fatal("in-flight job-drain-1 did not finish cleanly")
+		}
+		if env.Observer.Count(t, jobsTbl, "id='job-drain-2' AND state='pending'") != 1 {
+			t.Fatal("quiesced worker claimed job-drain-2 after shutdown started")
+		}
+	})
+
+	t.Run("negative-drain-on-expired-ctx-while-blocked-times-out", func(t *testing.T) {
+		blockStart := make(chan struct{})
+		blockDone := make(chan struct{})
+		s2, r2, m2, a2 := setupJobs(t, ucharness.OpenSQLiteMemory(t, "job_09_to"), pol, jobs.Definition{
+			Type: "block.job", Version: 1,
+			Handle: func(context.Context, jobs.Job) error {
+				close(blockStart)
+				<-blockDone
+				return nil
+			},
+		})
+		a2.GrantTenant(t, "t-alpha", svcRef, 1)
+		c2 := a2.AsUser(t, "t-alpha", "alice")
+		_ = m2.Within(c2, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return s2.Enqueue(work, makeJob(work, "job-block-1", "block.job", `{}`, false))
+		})
+		w2, _ := jobs.NewWorker(s2, r2, pol, "w-to", func(_ context.Context, j jobs.Job) (context.Context, error) {
+			return a2.TryAsPrincipal(context.Background(), j.Owner.TenantID, svcRef, j.Owner)
+		}, func(context.Context, jobs.Job) error { return nil }, nil)
+		w2.Start()
+		<-blockStart
+		toCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := w2.Drain(toCtx); err == nil {
+			t.Fatal("expected Drain on blocked job to time out")
+		}
+		close(blockDone)
+		_ = w2.Drain(context.Background())
+	})
+
+	t.Run("boundary-cancel-stops-worker-safely", func(t *testing.T) {
+		w.Cancel()
+	})
+}
+
+func TestUC_JOB_10_PGUnprovisionedBoundedQueueReturnsErrCapacityUnprovisioned(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.JobsMigration(env.Engine),
+		)
+		migRunner, err := migration.New(env.DB, env.Dialect, jobspg.Migrations, ucharness.MinMigrationVersion, 4900099)
+		if err == nil {
+			_ = migRunner.Apply(context.Background(), []migration.ModuleMigrations{{Module: "jobs-pg", Directory: "."}})
+		}
+		pol := defaultJobPolicy()
+		pol.MaxPending = 5
+		reg, _ := jobs.NewRegistry(4096, jobs.Definition{Type: "pg.job", Version: 1, Handle: func(context.Context, jobs.Job) error { return nil }})
+		pgStore, err := jobspg.NewStore(env.Pool, reg, pol, func(context.Context, string) error { return nil })
+		if err != nil {
+			t.Fatalf("jobspg.NewStore: %v", err)
+		}
+		mgr := env.NewUOW()
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+
+		t.Run("negative-unprovisioned-queue-returns-ErrCapacityUnprovisioned", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				return pgStore.Enqueue(work, makeJob(work, "pg-j1", "pg.job", `{}`, false))
+			})
+			if !errors.Is(err, jobspg.ErrCapacityUnprovisioned) {
+				t.Fatalf("unprovisioned Enqueue err = %v, want ErrCapacityUnprovisioned", err)
+			}
+		})
+
+		t.Run("happy-after-ProvisionQueue-enqueue-succeeds", func(t *testing.T) {
+			if err := jobspg.ProvisionQueue(context.Background(), env.DB, 5, "install"); err != nil {
+				t.Fatalf("ProvisionQueue: %v", err)
+			}
+			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				return pgStore.Enqueue(work, makeJob(work, "pg-j2", "pg.job", `{}`, false))
+			}); err != nil {
+				t.Fatalf("post-provision Enqueue err = %v", err)
+			}
+		})
+
+		t.Run("boundary-zero-capacity-provision-rejected", func(t *testing.T) {
+			if err := jobspg.ProvisionQueue(context.Background(), env.DB, 0, "install"); err == nil {
+				t.Fatal("expected ProvisionQueue capacity=0 to fail")
+			}
+		})
 	})
 }

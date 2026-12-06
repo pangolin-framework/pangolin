@@ -10,9 +10,12 @@ import (
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
+	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
@@ -353,4 +356,160 @@ func TestUC_OBX_05_BrokerNackUnroutableTimeoutNeverMarksSent(t *testing.T) {
 		})
 	}
 	_ = atomic.Int64{}
+}
+
+func TestUC_OBX_06_BoundedCapacityFullReturnsErrCapacityAndFailsBusinessTx(t *testing.T) {
+	pol := defaultOutboxPolicy()
+	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite, ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+			ucharness.EventsMigration(env.Engine),
+			ucharness.SequenceMigration(env.Engine),
+		)
+		reg, _ := distributed.NewRegistry(distributed.Schema{Type: "order.placed", Version: 1})
+		bStore, err := eventsdb.NewBoundedStore(env.DB, env.Dialect, pol, eventsdb.Capacity{Outbox: 2, Inbox: 2})
+		if err != nil {
+			t.Fatalf("NewBoundedStore: %v", err)
+		}
+		pub, _ := outbox.NewPublisher(reg, bStore)
+		res := &eventsdb.Resource{Base: env.Resource, Publisher: pub}
+		iso := uow.ReadCommitted
+		if env.Engine == ucharness.SQLite {
+			iso = uow.Serializable
+		}
+		mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: iso,
+		})
+		actors := ucharness.NewActors(t, env)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+		seq := sequence.NewStore(env.Dialect)
+		outTbl := env.Observer.Table("pangolin_events", "outbox")
+		seqTbl := env.Observer.Table("pangolin_sequence", "sequences")
+
+		t.Run("happy-publishes-up-to-bounded-capacity", func(t *testing.T) {
+			for i := 1; i <= 2; i++ {
+				if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					return pub.ForProducer("orders").PublishJSON(work, "order.placed", 1, map[string]any{"i": i})
+				}); err != nil {
+					t.Fatalf("publish #%d: %v", i, err)
+				}
+			}
+			if cnt := env.Observer.Count(t, outTbl, ""); cnt != 2 {
+				t.Fatalf("outbox count = %d, want 2", cnt)
+			}
+		})
+
+		t.Run("negative-third-publish-returns-ErrCapacity-and-rolls-back-business-tx", func(t *testing.T) {
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				if _, err := seq.Next(work, "cap-fail-seq", "2026"); err != nil {
+					return err
+				}
+				return pub.ForProducer("orders").PublishJSON(work, "order.placed", 1, map[string]any{"i": 3})
+			})
+			if !errors.Is(err, eventsdb.ErrCapacity) {
+				t.Fatalf("over-capacity err = %v, want eventsdb.ErrCapacity", err)
+			}
+			if env.Observer.Count(t, seqTbl, "name='cap-fail-seq'") != 0 {
+				t.Fatal("business sequence write survived ErrCapacity")
+			}
+			if cnt := env.Observer.Count(t, outTbl, ""); cnt != 2 {
+				t.Fatalf("outbox count mutated to %d, want 2", cnt)
+			}
+		})
+
+		t.Run("boundary-inbox-capacity-enforced-by-same-bounded-store", func(t *testing.T) {
+			rcv, _ := inbox.NewReceiver(bStore, reg, "cap-grp", func(_ context.Context, e distributed.Envelope) (string, error) {
+				return e.Producer, nil
+			}, func(context.Context, error) {})
+			for i := 1; i <= 2; i++ {
+				ev, _ := distributed.NewEnvelope(ctx, "orders", "order.placed", 1, map[string]any{"k": i},
+					distributed.WithEventID(fmt.Sprintf("ibx-cap-%d", i)), distributed.WithCorrelationID("c"), distributed.WithCausationID("c"))
+				if err := rcv.Receive(context.Background(), ev, func(context.Context) error { return nil }); err != nil {
+					t.Fatalf("inbox Receive #%d: %v", i, err)
+				}
+			}
+			ev3, _ := distributed.NewEnvelope(ctx, "orders", "order.placed", 1, map[string]any{"k": 3},
+				distributed.WithEventID("ibx-cap-3"), distributed.WithCorrelationID("c"), distributed.WithCausationID("c"))
+			if err := rcv.Receive(context.Background(), ev3, func(context.Context) error { return nil }); !errors.Is(err, eventsdb.ErrCapacity) {
+				t.Fatalf("3rd inbox Receive err = %v, want ErrCapacity", err)
+			}
+		})
+	})
+}
+
+func TestUC_OBX_07_PurgeRetentionDeletesOnlyTerminalRecords(t *testing.T) {
+	pol := defaultOutboxPolicy()
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		mgr, pub, store, actors := setupOutbox(t, env, pol)
+		ctx := actors.AsUser(t, "t-alpha", "alice")
+		outTbl := env.Observer.Table("pangolin_events", "outbox")
+		inTbl := env.Observer.Table("pangolin_events", "inbox")
+
+		// Seed 1 outbox event and dispatch it (terminal sent), THEN seed 1 pending outbox event.
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return pub.ForProducer("orders").PublishJSON(work, "order.placed", 1, map[string]any{"k": "sent"}, distributed.WithEventID("obx-purge-sent"))
+		})
+		broker := ucharness.NewRecordingBroker()
+		w, _ := outbox.NewWorker(store, broker, pol, "w-purge", func(context.Context, distributed.Envelope) error { return nil })
+		// Dispatch once -> marks obx-purge-sent as sent.
+		if sent, err := w.Dispatch(context.Background()); err != nil || !sent {
+			t.Fatalf("Dispatch obx-purge-sent = (%v, %v)", sent, err)
+		}
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return pub.ForProducer("orders").PublishJSON(work, "order.placed", 1, map[string]any{"k": "pending"}, distributed.WithEventID("obx-purge-pending"))
+		})
+
+		// Seed 2 inbox records: one processed (terminal), one pending (non-terminal).
+		reg, _ := distributed.NewRegistry(distributed.Schema{Type: "order.placed", Version: 1})
+		rcv, _ := inbox.NewReceiver(store, reg, "purge-grp", func(_ context.Context, e distributed.Envelope) (string, error) {
+			return e.Producer, nil
+		}, func(context.Context, error) {})
+		evDone, _ := distributed.NewEnvelope(ctx, "orders", "order.placed", 1, map[string]any{"k": 1},
+			distributed.WithEventID("ibx-purge-done"), distributed.WithCorrelationID("c"), distributed.WithCausationID("c"))
+		evPend, _ := distributed.NewEnvelope(ctx, "orders", "order.placed", 1, map[string]any{"k": 2},
+			distributed.WithEventID("ibx-purge-pend"), distributed.WithCorrelationID("c"), distributed.WithCausationID("c"))
+		_ = rcv.Receive(context.Background(), evDone, func(context.Context) error { return nil })
+		svcRef := scope.PrincipalRef{ID: "worker", Kind: "service"}
+		actors.GrantTenant(t, "t-alpha", svcRef, 1)
+		wIn, _ := inbox.NewWorker(store, mgr, "purge-grp", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
+			return actors.TryAsPrincipal(context.Background(), c.Envelope.TenantID, svcRef, scope.ScopeRef{
+				TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID,
+			})
+		}, func(context.Context, distributed.Envelope) error { return nil }, 3, 10*time.Millisecond)
+		if processed, err := wIn.Process(context.Background()); err != nil || !processed {
+			t.Fatalf("wIn.Process(evDone) = (%v, %v)", processed, err)
+		}
+		_ = rcv.Receive(context.Background(), evPend, func(context.Context) error { return nil })
+
+		t.Run("happy-purge-before-future-cutoff-deletes-terminal-and-keeps-pending", func(t *testing.T) {
+			n, err := store.Purge(context.Background(), time.Now().UTC().Add(time.Hour), time.Now().UTC().Add(time.Hour))
+			if err != nil {
+				t.Fatalf("Purge: %v", err)
+			}
+			if n < 2 {
+				t.Fatalf("Purge deleted %d rows, want >=2 (1 sent outbox + 1 processed inbox)", n)
+			}
+			if env.Observer.Count(t, outTbl, "event_id='obx-purge-sent'") != 0 || env.Observer.Count(t, outTbl, "event_id='obx-purge-pending'") != 1 {
+				t.Fatal("outbox Purge did not strictly target terminal records")
+			}
+			if env.Observer.Count(t, inTbl, "state='processed'") != 0 || env.Observer.Count(t, inTbl, "state='pending'") != 1 {
+				t.Fatal("inbox Purge did not strictly target terminal records")
+			}
+		})
+
+		t.Run("negative-past-cutoff-deletes-zero-records", func(t *testing.T) {
+			n, err := store.Purge(context.Background(), time.Now().UTC().Add(-24*time.Hour), time.Now().UTC().Add(-24*time.Hour))
+			if err != nil || n != 0 {
+				t.Fatalf("past cutoff Purge = (%d, %v), want (0, nil)", n, err)
+			}
+		})
+
+		t.Run("boundary-pending-records-survive-repeated-purges", func(t *testing.T) {
+			_, _ = store.Purge(context.Background(), time.Now().UTC().Add(2*time.Hour), time.Now().UTC().Add(2*time.Hour))
+			if env.Observer.Count(t, outTbl, "event_id='obx-purge-pending'") != 1 || env.Observer.Count(t, inTbl, "state='pending'") != 1 {
+				t.Fatal("pending rows must survive repeated purges")
+			}
+		})
+	})
 }

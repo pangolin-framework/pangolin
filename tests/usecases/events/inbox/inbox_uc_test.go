@@ -390,3 +390,46 @@ func TestUC_IBX_06_ServiceReauthorizesScopeAndQuarantinesRevoked(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_IBX_05_ExternalKeyStableAcrossRetriesAndDistinctByOperation(t *testing.T) {
+	actors := ucharness.NewActors(t, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+	ev := makeEnvelope(ctx, "ev-ext-1", "orders-svc", map[string]any{"amount": 100})
+
+	t.Run("happy-identical-event-group-operation-produces-identical-key", func(t *testing.T) {
+		k1, err1 := inbox.ExternalKey("billing-grp", ev, "stripe.charge")
+		k2, err2 := inbox.ExternalKey("billing-grp", ev, "stripe.charge")
+		if err1 != nil || err2 != nil || k1 == "" || k1 != k2 {
+			t.Fatalf("ExternalKey unstable: (%q, %v) vs (%q, %v)", k1, err1, k2, err2)
+		}
+		// Distinct operation or consumer group produces distinct key.
+		kOtherOp, _ := inbox.ExternalKey("billing-grp", ev, "stripe.refund")
+		kOtherGrp, _ := inbox.ExternalKey("audit-grp", ev, "stripe.charge")
+		if k1 == kOtherOp || k1 == kOtherGrp {
+			t.Fatalf("ExternalKey collided across operation/group: %q / %q / %q", k1, kOtherOp, kOtherGrp)
+		}
+	})
+
+	t.Run("negative-empty-group-event-id-or-operation-rejected", func(t *testing.T) {
+		if _, err := inbox.ExternalKey("", ev, "stripe.charge"); err == nil {
+			t.Fatal("expected empty group to fail")
+		}
+		if _, err := inbox.ExternalKey("billing-grp", ev, ""); err == nil {
+			t.Fatal("expected empty operation to fail")
+		}
+		noID := ev
+		noID.ID = ""
+		if _, err := inbox.ExternalKey("billing-grp", noID, "stripe.charge"); err == nil {
+			t.Fatal("expected empty event ID to fail")
+		}
+	})
+
+	t.Run("boundary-different-tenant-same-event-id-yields-distinct-keys", func(t *testing.T) {
+		betaEv := makeEnvelope(actors.AsUser(t, "t-beta", "bob"), "ev-ext-1", "orders-svc", map[string]any{"amount": 100})
+		kA, _ := inbox.ExternalKey("billing-grp", ev, "charge")
+		kB, _ := inbox.ExternalKey("billing-grp", betaEv, "charge")
+		if kA == kB {
+			t.Fatalf("ExternalKey collided across tenants: %q == %q", kA, kB)
+		}
+	})
+}

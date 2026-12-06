@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	audithttp "github.com/pangolin-framework/pangolin/platform/audit/http"
@@ -302,3 +304,144 @@ type stubAuditAuthz struct {
 }
 
 func (a stubAuditAuthz) Authorize(ctx context.Context, p string) error { return a.fn(ctx, p) }
+
+type memArchiveSink struct {
+	blobs map[string][]byte
+}
+
+func (s *memArchiveSink) Write(_ context.Context, id string, data []byte) error {
+	if s.blobs == nil {
+		s.blobs = map[string][]byte{}
+	}
+	s.blobs[id] = append([]byte(nil), data...)
+	return nil
+}
+func (s *memArchiveSink) Read(_ context.Context, id string) ([]byte, error) {
+	b, ok := s.blobs[id]
+	if !ok {
+		return nil, errors.New("archive not found")
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func TestUC_AUD_04_ArchiveBeforePreservesContinuousChainVerification(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		ucharness.Migrate(t, env,
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.AuditMigration(env.Engine),
+			ucharness.AuditChainMigration(env.Engine),
+		)
+		clk := ucharness.NewClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
+		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk.Now))
+		if err != nil {
+			t.Fatalf("audit.NewManager: %v", err)
+		}
+		actors := ucharness.NewActors(t, env)
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+		betaCtx := actors.AsUser(t, "t-beta", "bob")
+
+		for i := 1; i <= 3; i++ {
+			if _, err := mgr.Record(alphaCtx, audit.Record{
+				Action: "doc.edit", Resource: fmt.Sprintf("doc-%d", i), Result: "ok", Trace: "tr",
+			}); err != nil {
+				t.Fatalf("Record old %d: %v", i, err)
+			}
+			clk.Advance(time.Minute)
+		}
+		cutoff := clk.Now()
+		clk.Advance(time.Minute)
+		for i := 4; i <= 5; i++ {
+			if _, err := mgr.Record(alphaCtx, audit.Record{
+				Action: "doc.edit", Resource: fmt.Sprintf("doc-%d", i), Result: "ok", Trace: "tr",
+			}); err != nil {
+				t.Fatalf("Record new %d: %v", i, err)
+			}
+			clk.Advance(time.Minute)
+		}
+		_, _ = mgr.Record(betaCtx, audit.Record{Action: "beta.keep", Resource: "b1", Result: "ok", Trace: "tb"})
+
+		t.Run("happy-archive-before-deletes-prefix-writes-boundary-and-chain-stays-valid", func(t *testing.T) {
+			sink := &memArchiveSink{}
+			res, err := mgr.ArchiveBefore(context.Background(), "t-alpha", cutoff, sink)
+			if err != nil {
+				t.Fatalf("ArchiveBefore: %v", err)
+			}
+			if res.ArchivedCount != 3 || res.FirstSeq != 1 || res.LastSeq != 3 || len(sink.blobs[res.ArchiveID]) == 0 {
+				t.Fatalf("ArchiveResult = %+v", res)
+			}
+			rep, err := mgr.VerifyChain(context.Background(), "t-alpha")
+			if err != nil || !rep.Valid {
+				t.Fatalf("VerifyChain after ArchiveBefore = (%+v, %v), want Valid=true", rep, err)
+			}
+			// Beta tenant rows remain untouched.
+			betaPage, err := mgr.Query(betaCtx, audit.QueryFilter{Limit: 10})
+			if err != nil || betaPage.Total != 1 {
+				t.Fatalf("beta records affected: (%+v, %v)", betaPage, err)
+			}
+		})
+
+		t.Run("negative-nil-sink-or-future-zero-match-rejected-or-noop", func(t *testing.T) {
+			if _, err := mgr.ArchiveBefore(context.Background(), "t-alpha", cutoff, nil); !errors.Is(err, audit.ErrInvalid) {
+				t.Fatalf("nil sink err = %v, want ErrInvalid", err)
+			}
+			noopRes, err := mgr.ArchiveBefore(context.Background(), "t-alpha", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), &memArchiveSink{})
+			if err != nil || noopRes.ArchivedCount != 0 {
+				t.Fatalf("ancient cutoff = (%+v, %v), want count=0", noopRes, err)
+			}
+		})
+
+		t.Run("boundary-invalid-empty-tenant-rejected", func(t *testing.T) {
+			if _, err := mgr.ArchiveBefore(context.Background(), "", cutoff, &memArchiveSink{}); !errors.Is(err, audit.ErrInvalid) {
+				t.Fatalf("empty tenant err = %v, want ErrInvalid", err)
+			}
+			_ = database.EngineSQLite
+		})
+	})
+}
+
+func TestUC_AUD_06_TokenAndPasswordFieldsExcludedAndRejected(t *testing.T) {
+	var buf bytes.Buffer
+	secLog, err := audit.NewSecurityLog(&buf)
+	if err != nil {
+		t.Fatalf("NewSecurityLog: %v", err)
+	}
+	actors := ucharness.NewActors(t, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("happy-audit-entry-and-stored-record-schema-contain-no-token-or-password-fields", func(t *testing.T) {
+		buf.Reset()
+		if err := secLog.Write(ctx, audit.Record{
+			Action: "auth.login", Resource: "session.main", Result: "ok", Trace: "tr-1",
+		}); err != nil {
+			t.Fatalf("SecurityLog.Write: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+			t.Fatalf("Unmarshal security log: %v", err)
+		}
+		recMap, _ := m["record"].(map[string]any)
+		for _, forbidden := range []string{"token", "password", "secret", "authorization", "payload"} {
+			if _, ok := recMap[forbidden]; ok {
+				t.Fatalf("audit Record JSON contains forbidden field %q", forbidden)
+			}
+		}
+	})
+
+	t.Run("negative-raw-bearer-token-or-password-kv-rejected-with-ErrInvalid", func(t *testing.T) {
+		for _, bad := range []audit.Record{
+			{Action: "auth.login", Resource: "Bearer eyJhbGciOiJSUzI1NiJ9.secret", Result: "ok", Trace: "t1"},
+			{Action: "auth.login", Resource: "password=super-secret-pw", Result: "ok", Trace: "t1"},
+			{Action: "auth.login", Resource: "https://admin:pw@db.local", Result: "ok", Trace: "t1"},
+		} {
+			if err := secLog.Write(ctx, bad); !errors.Is(err, audit.ErrInvalid) {
+				t.Fatalf("SecurityLog.Write(%+v) err = %v, want ErrInvalid", bad, err)
+			}
+		}
+	})
+
+	t.Run("boundary-nil-writer-rejected-on-NewSecurityLog", func(t *testing.T) {
+		if _, err := audit.NewSecurityLog(nil); !errors.Is(err, audit.ErrInvalid) {
+			t.Fatalf("NewSecurityLog(nil) err = %v, want ErrInvalid", err)
+		}
+	})
+}

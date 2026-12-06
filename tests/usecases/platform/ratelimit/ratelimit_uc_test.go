@@ -289,3 +289,54 @@ func TestUC_RL_05_LoginThrottlerThreeDimensionsBackoffResetAndHashedAccount(t *t
 		}
 	})
 }
+
+func TestUC_RL_03_CalendarWindowSwitchesAtTenantTimezoneMidnight(t *testing.T) {
+	tpe, err := time.LoadLocation("Asia/Taipei")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	// 2026-06-14 15:59:30 UTC == 2026-06-14 23:59:30 Asia/Taipei; 60s later is 2026-06-15 00:00:30 Asia/Taipei!
+	clk := ucharness.NewClock(time.Date(2026, 6, 14, 15, 59, 30, 0, time.UTC))
+	store := ratelimit.NewMemoryStore()
+	eng, err := ratelimit.NewEngine(store, []ratelimit.Rule{
+		{Name: "daily-quota", Dimension: ratelimit.DimensionTenant, Algorithm: ratelimit.CalendarDay, Limit: 1},
+	}, ratelimit.WithClock(clk.Now))
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	t.Run("happy-calendar-day-resets-at-tenant-midnight-not-utc-midnight", func(t *testing.T) {
+		sub := ratelimit.Subject{TenantID: "t-alpha", Location: tpe}
+		d1, err := eng.Allow(context.Background(), sub)
+		if err != nil || !d1.Allowed {
+			t.Fatalf("before midnight Allow = (%+v, %v)", d1, err)
+		}
+		dBlocked, _ := eng.Allow(context.Background(), sub)
+		if dBlocked.Allowed {
+			t.Fatal("2nd request before Taipei midnight should be blocked")
+		}
+
+		// Advance 60s across Asia/Taipei midnight (still June 14 in UTC!).
+		clk.Advance(time.Minute)
+		dAfter, err := eng.Allow(context.Background(), sub)
+		if err != nil || !dAfter.Allowed {
+			t.Fatalf("after Taipei midnight Allow = (%+v, %v), want Allowed=true", dAfter, err)
+		}
+	})
+
+	t.Run("negative-different-timezone-has-different-calendar-boundary", func(t *testing.T) {
+		ny, _ := time.LoadLocation("America/New_York")
+		now := time.Date(2026, 6, 14, 16, 5, 0, 0, time.UTC)
+		lblTPE, _, err1 := ratelimit.CalendarWindowBounds(ratelimit.CalendarDay, tpe, now)
+		lblNY, _, err2 := ratelimit.CalendarWindowBounds(ratelimit.CalendarDay, ny, now)
+		if err1 != nil || err2 != nil || lblTPE == lblNY {
+			t.Fatalf("expected distinct labels for TPE vs NY at 16:05 UTC: %q vs %q (%v/%v)", lblTPE, lblNY, err1, err2)
+		}
+	})
+
+	t.Run("boundary-non-calendar-algorithm-returns-ErrInvalid-in-CalendarWindowBounds", func(t *testing.T) {
+		if _, _, err := ratelimit.CalendarWindowBounds(ratelimit.FixedWindow, time.UTC, time.Now()); !errors.Is(err, ratelimit.ErrInvalid) {
+			t.Fatalf("non-calendar CalendarWindowBounds err = %v, want ErrInvalid", err)
+		}
+	})
+}

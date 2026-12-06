@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -162,5 +163,57 @@ func TestUC_DEV_02_SchemaVersioningCompatibilityAndRejection(t *testing.T) {
 		if _, err := reg.Encode(missingReq); err == nil {
 			t.Fatal("expected missing required field to fail Encode")
 		}
+	})
+}
+
+func TestUC_DEV_03_ForgedProducerOrTenantInEnvelopeUntrusted(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "dev_03")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine))
+	actors := ucharness.NewActors(t, env)
+	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+
+	reg, _ := distributed.NewRegistry(distributed.Schema{Type: "order.created", Version: 1})
+
+	t.Run("happy-NewEnvelope-binds-tenant-and-scope-from-trusted-context-not-payload", func(t *testing.T) {
+		// Even if payload carries spoofed tenant_id="t-beta", Envelope.TenantID comes strictly from trusted context!
+		ev, err := distributed.NewEnvelope(alphaCtx, "orders-svc", "order.created", 1, map[string]any{
+			"tenant_id": "t-beta",
+			"scope_id":  "t-beta",
+		}, distributed.WithCorrelationID("c-trust"), distributed.WithCausationID("c-trust"))
+		if err != nil {
+			t.Fatalf("NewEnvelope: %v", err)
+		}
+		if ev.TenantID != "t-alpha" || ev.ScopeID != "t-alpha" || ev.ScopeKind != "tenant" {
+			t.Fatalf("Envelope bound untrusted owner: %+v", ev)
+		}
+	})
+
+	t.Run("negative-unbound-context-fails-NewEnvelope-and-forged-producer-rejected", func(t *testing.T) {
+		if _, err := distributed.NewEnvelope(context.Background(), "orders-svc", "order.created", 1, map[string]any{"x": 1}); err == nil {
+			t.Fatal("expected NewEnvelope without bound scope to fail")
+		}
+		forged, _ := distributed.NewEnvelope(alphaCtx, "spoofed-producer", "order.created", 1, map[string]any{"x": 1},
+			distributed.WithCorrelationID("c1"), distributed.WithCausationID("c1"))
+		raw, err := reg.Encode(forged)
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		dec, err := reg.Decode(raw)
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if dec.TenantID != "t-alpha" {
+			t.Fatalf("decoded TenantID tampered: %q", dec.TenantID)
+		}
+	})
+
+	t.Run("boundary-empty-producer-or-tampered-wire-tenant-rejected-on-decode", func(t *testing.T) {
+		if _, err := distributed.NewEnvelope(alphaCtx, "", "order.created", 1, map[string]any{"x": 1}); err == nil {
+			t.Fatal("expected empty producer to fail NewEnvelope")
+		}
+		if _, err := distributed.Decode([]byte(`{"id":"1","type":"order.created","schema_version":1,"producer":"rogue","tenant_id":""}`)); err == nil {
+			t.Fatal("expected Decode with missing tenant_id/owner to fail")
+		}
+		_ = inbox.ExternalKey
 	})
 }

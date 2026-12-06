@@ -6,13 +6,16 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/platform/features"
 	featuresdb "github.com/pangolin-framework/pangolin/platform/features/database"
+	featureshttp "github.com/pangolin-framework/pangolin/platform/features/http"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
@@ -236,3 +239,93 @@ func TestUC_FEA_03_RequireFeatureMiddleware(t *testing.T) {
 		}
 	})
 }
+
+func TestUC_FEA_04_EditionsHTTPEndpointsRequirePermissionAndIsolateTenants(t *testing.T) {
+	fb := features.NewDefinitionBuilder()
+	fb.AddGroup(features.Group{Name: "pro"})
+	fb.Add(features.FeatureDefinition{Name: "pro.analytics", Group: "pro", Kind: features.Toggle, DefaultValue: "false"})
+	reg, _ := fb.Build()
+	store := features.NewMemoryEditionStore()
+	eval, _ := features.NewPlanEvaluator(reg, store, nil)
+
+	var denyAll atomic.Bool
+	auth := featAuthzFunc(func(_ context.Context, perm string) error {
+		if denyAll.Load() {
+			return scope.ErrDenied
+		}
+		_ = perm
+		return nil
+	})
+	h, err := featureshttp.NewHandler(reg, store, eval, auth)
+	if err != nil {
+		t.Fatalf("featureshttp.NewHandler: %v", err)
+	}
+	actors := ucharness.NewActors(t, nil)
+	hostCtx := actors.AsHost(t, "host-admin")
+	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+	betaCtx := actors.AsUser(t, "t-beta", "bob")
+
+	t.Run("happy-host-creates-edition-assigns-tenant-and-tenant-reads-own-features", func(t *testing.T) {
+		denyAll.Store(false)
+		edReq := httptest.NewRequest(http.MethodPut, "/editions/pro", strings.NewReader(`{"id":"pro","code":"pro","name":"Pro","features":{"pro.analytics":"true"}}`)).WithContext(hostCtx)
+		edRec := httptest.NewRecorder()
+		h.ServeHTTP(edRec, edReq)
+		if edRec.Code != http.StatusOK && edRec.Code != http.StatusCreated {
+			t.Fatalf("PUT /editions/pro status=%d body=%s", edRec.Code, edRec.Body.String())
+		}
+
+		assignReq := httptest.NewRequest(http.MethodPut, "/tenants/t-alpha/edition", strings.NewReader(`{"edition_id":"pro"}`)).WithContext(hostCtx)
+		assignRec := httptest.NewRecorder()
+		h.ServeHTTP(assignRec, assignReq)
+		if assignRec.Code != http.StatusOK && assignRec.Code != http.StatusNoContent {
+			t.Fatalf("PUT /tenants/t-alpha/edition status=%d body=%s", assignRec.Code, assignRec.Body.String())
+		}
+
+		getAlpha := httptest.NewRequest(http.MethodGet, "/tenants/t-alpha/features", nil).WithContext(alphaCtx)
+		recAlpha := httptest.NewRecorder()
+		h.ServeHTTP(recAlpha, getAlpha)
+		if recAlpha.Code != http.StatusOK || !strings.Contains(recAlpha.Body.String(), `"pro.analytics"`) {
+			t.Fatalf("GET alpha features status=%d body=%s", recAlpha.Code, recAlpha.Body.String())
+		}
+	})
+
+	t.Run("negative-cross-tenant-and-non-host-edition-mutation-forbidden", func(t *testing.T) {
+		// Regular tenant cannot upsert editions (requires host scope).
+		nonHostEd := httptest.NewRequest(http.MethodPut, "/editions/hack", strings.NewReader(`{"name":"Hack"}`)).WithContext(alphaCtx)
+		nonHostRec := httptest.NewRecorder()
+		h.ServeHTTP(nonHostRec, nonHostEd)
+		if nonHostRec.Code != http.StatusForbidden {
+			t.Fatalf("non-host PUT /editions status=%d, want 403", nonHostRec.Code)
+		}
+
+		// Beta tenant cannot read alpha's features.
+		crossReq := httptest.NewRequest(http.MethodGet, "/tenants/t-alpha/features", nil).WithContext(betaCtx)
+		crossRec := httptest.NewRecorder()
+		h.ServeHTTP(crossRec, crossReq)
+		if crossRec.Code != http.StatusForbidden {
+			t.Fatalf("cross-tenant GET features status=%d, want 403", crossRec.Code)
+		}
+
+		// Missing permission returns 403 even on own tenant.
+		denyAll.Store(true)
+		deniedReq := httptest.NewRequest(http.MethodGet, "/tenants/t-alpha/features", nil).WithContext(alphaCtx)
+		deniedRec := httptest.NewRecorder()
+		h.ServeHTTP(deniedRec, deniedReq)
+		if deniedRec.Code != http.StatusForbidden {
+			t.Fatalf("denied permission status=%d, want 403", deniedRec.Code)
+		}
+	})
+
+	t.Run("boundary-unscoped-request-rejected", func(t *testing.T) {
+		denyAll.Store(false)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/editions/definitions", nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("unscoped GET /editions/definitions status=%d, want 403", rec.Code)
+		}
+	})
+}
+
+type featAuthzFunc func(context.Context, string) error
+
+func (f featAuthzFunc) Authorize(ctx context.Context, p string) error { return f(ctx, p) }

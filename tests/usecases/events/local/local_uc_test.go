@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,6 +268,61 @@ func TestUC_LEV_03_EventAndDepthLimitsEnforcedWithRollback(t *testing.T) {
 		}
 		if env.Observer.Count(t, seqTbl, "name='limit-exact-ok'") != 1 {
 			t.Fatal("expected committed row at exact limit")
+		}
+	})
+}
+
+func TestUC_LEV_04_PublishOutsideUOWReturnsErrQueueRequired(t *testing.T) {
+	env := ucharness.OpenSQLiteMemory(t, "lev_04")
+	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
+	actors := ucharness.NewActors(t, env)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	var ran atomic.Bool
+	mgr, bus := newLocalMgr(t, env, local.Limits{MaxEventsPerUOW: 8, MaxDispatchDepth: 4}, local.Handler{
+		Event: evtA{},
+		Handle: func(context.Context, any) error {
+			ran.Store(true)
+			return nil
+		},
+	})
+
+	t.Run("negative-enqueue-outside-uow-rejected-and-unattached-uow-returns-ErrQueueRequired", func(t *testing.T) {
+		ran.Store(false)
+		if err := bus.Enqueue(ctx, evtA{ID: "outside"}); !errors.Is(err, uow.ErrRequired) {
+			t.Fatalf("Enqueue outside UOW err = %v, want uow.ErrRequired", err)
+		}
+		plainMgr := env.NewUOW()
+		if err := plainMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return bus.Enqueue(work, evtA{ID: "no-queue"})
+		}); !errors.Is(err, local.ErrQueueRequired) {
+			t.Fatalf("Enqueue in UOW without attached local queue err = %v, want local.ErrQueueRequired", err)
+		}
+		if ran.Load() {
+			t.Fatal("handler must not execute when queue missing")
+		}
+	})
+
+	t.Run("negative-enqueue-with-closed-uow-ctx-rejected", func(t *testing.T) {
+		var captured context.Context
+		_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			captured = work
+			return nil
+		})
+		if err := bus.Enqueue(captured, evtA{ID: "stale"}); err == nil {
+			t.Fatal("expected Enqueue on closed UOW ctx to fail")
+		}
+	})
+
+	t.Run("happy-enqueue-inside-uow-dispatches-once", func(t *testing.T) {
+		ran.Store(false)
+		if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			return bus.Enqueue(work, evtA{ID: "inside"})
+		}); err != nil {
+			t.Fatalf("Within: %v", err)
+		}
+		if !ran.Load() {
+			t.Fatal("expected local handler to execute on UOW completion")
 		}
 	})
 }

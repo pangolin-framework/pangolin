@@ -416,3 +416,133 @@ func TestUC_SET_06_HTTPPermissionsAndSecretRedaction(t *testing.T) {
 type authzFunc func(context.Context, string) error
 
 func (f authzFunc) Authorize(ctx context.Context, p string) error { return f(ctx, p) }
+
+type failingDeleteCache struct {
+	inner cache.Store
+	err   error
+	fail  bool
+}
+
+func (c *failingDeleteCache) Get(ctx context.Context, r cache.Resource) ([]byte, bool, error) {
+	return c.inner.Get(ctx, r)
+}
+func (c *failingDeleteCache) Set(ctx context.Context, r cache.Resource, val []byte, ttl time.Duration) error {
+	return c.inner.Set(ctx, r, val, ttl)
+}
+func (c *failingDeleteCache) Delete(ctx context.Context, r cache.Resource) error {
+	if c.fail {
+		return c.err
+	}
+	return c.inner.Delete(ctx, r)
+}
+
+func TestUC_SET_04_CacheNotificationFailureReportedAndConvergesAfterTTL(t *testing.T) {
+	errPub := errors.New("cache-invalidation-bus-down")
+	clk := ucharness.NewDefaultClock()
+	_ = clk
+	memCache, _ := cache.NewMemory("app", "v1", 64)
+	fc := &failingDeleteCache{inner: memCache, err: errPub}
+	prov := settings.NewMemoryProvider(settings.PublisherFunc(func(context.Context, settings.Change) error {
+		return errPub
+	}))
+	svc, err := settings.NewWithOptions(prov, fc, nil, 40*time.Millisecond, settings.WithDefinitions(
+		settings.Definition{Key: "ui.theme", Default: json.RawMessage(`"light"`), Inherit: true},
+	))
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	actors := ucharness.NewActors(t, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("happy-initial-resolve-warms-cache", func(t *testing.T) {
+		r, err := svc.Resolve(ctx, "ui.theme")
+		if err != nil || string(r.Value) != `"light"` {
+			t.Fatalf("initial Resolve = (%+v, %v)", r, err)
+		}
+	})
+
+	t.Run("negative-update-reports-notification-failure-with-new-version-and-converges-after-TTL", func(t *testing.T) {
+		fc.fail = true
+		ver, err := svc.Update(ctx, allowAllAuthz{}, "ui.theme", json.RawMessage(`"dark"`))
+		if ver == 0 || !errors.Is(err, errPub) {
+			t.Fatalf("Update = (ver=%d, err=%v), want version>0 and wrapped errPub", ver, err)
+		}
+		// Before TTL expires, cached stale value may still be returned; wait past TTL (40ms) -> converges to "dark"!
+		time.Sleep(60 * time.Millisecond)
+		rAfter, err := svc.Resolve(ctx, "ui.theme")
+		if err != nil || string(rAfter.Value) != `"dark"` {
+			t.Fatalf("Resolve after TTL = (%s, %v), want \"dark\"", string(rAfter.Value), err)
+		}
+	})
+
+	t.Run("boundary-healthy-cache-delete-clears-immediately-when-provider-succeeds", func(t *testing.T) {
+		fc.fail = false
+		cleanProv := settings.NewMemoryProvider(nil)
+		cleanSvc, _ := settings.NewWithOptions(cleanProv, memCache, nil, time.Minute, settings.WithDefinitions(
+			settings.Definition{Key: "ui.theme", Default: json.RawMessage(`"light"`)},
+		))
+		_, _ = cleanSvc.Resolve(ctx, "ui.theme")
+		if _, err := cleanSvc.Update(ctx, allowAllAuthz{}, "ui.theme", json.RawMessage(`"solarized"`)); err != nil {
+			t.Fatalf("clean Update: %v", err)
+		}
+		if r, _ := cleanSvc.Resolve(ctx, "ui.theme"); string(r.Value) != `"solarized"` {
+			t.Fatalf("expected immediate cache refresh to solarized, got %s", string(r.Value))
+		}
+	})
+}
+
+func TestUC_SET_07_DefinitionValidationRejectsWrongTypeOrDisallowedValue(t *testing.T) {
+	prov := settings.NewMemoryProvider(nil)
+	memCache, _ := cache.NewMemory("app", "v1", 64)
+	svc, err := settings.NewWithOptions(prov, memCache, nil, time.Minute, settings.WithDefinitions(
+		settings.Definition{
+			Key:     "export.format",
+			Default: json.RawMessage(`"csv"`),
+			Validate: func(raw json.RawMessage) error {
+				var s string
+				if err := json.Unmarshal(raw, &s); err != nil {
+					return fmt.Errorf("%w: must be string", settings.ErrInvalid)
+				}
+				if s != "csv" && s != "jsonl" {
+					return fmt.Errorf("%w: unsupported format %q", settings.ErrInvalid, s)
+				}
+				return nil
+			},
+		},
+	))
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	actors := ucharness.NewActors(t, nil)
+	ctx := actors.AsUser(t, "t-alpha", "alice")
+
+	t.Run("negative-wrong-type-and-disallowed-enum-value-rejected-without-overwriting", func(t *testing.T) {
+		if _, err := svc.Update(ctx, allowAllAuthz{}, "export.format", json.RawMessage(`123`)); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("numeric Update err = %v, want ErrInvalid", err)
+		}
+		if _, err := svc.Update(ctx, allowAllAuthz{}, "export.format", json.RawMessage(`"xml"`)); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("disallowed value Update err = %v, want ErrInvalid", err)
+		}
+		if r, _ := svc.Resolve(ctx, "export.format"); string(r.Value) != `"csv"` {
+			t.Fatalf("value mutated after rejected updates: %s", string(r.Value))
+		}
+	})
+
+	t.Run("happy-valid-allowed-value-persisted", func(t *testing.T) {
+		if _, err := svc.Update(ctx, allowAllAuthz{}, "export.format", json.RawMessage(`"jsonl"`)); err != nil {
+			t.Fatalf("valid Update err = %v", err)
+		}
+		if r, _ := svc.Resolve(ctx, "export.format"); string(r.Value) != `"jsonl"` {
+			t.Fatalf("got %s, want \"jsonl\"", string(r.Value))
+		}
+	})
+
+	t.Run("boundary-undefined-key-and-invalid-json-rejected", func(t *testing.T) {
+		if _, err := svc.Update(ctx, allowAllAuthz{}, "unknown.key", json.RawMessage(`"x"`)); err == nil {
+			t.Fatal("expected undefined setting key to fail")
+		}
+		if _, err := svc.Update(ctx, allowAllAuthz{}, "export.format", json.RawMessage(`{bad`)); err == nil {
+			t.Fatal("expected invalid JSON to fail")
+		}
+	})
+}
