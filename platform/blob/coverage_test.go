@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/platform/blob"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 type failingProvider struct {
@@ -237,4 +240,286 @@ type overwritePolicyFunc func(context.Context, blob.Object, blob.Object) (bool, 
 
 func (f overwritePolicyFunc) BeforeOverwrite(ctx context.Context, a, b blob.Object) (bool, error) {
 	return f(ctx, a, b)
+}
+
+func TestV051AuditRegressionsBlob(t *testing.T) {
+	memProv := blob.NewMemoryProvider()
+	memMeta := blob.NewMemoryMetadataStore()
+	reg, err := blob.NewRegistry(memProv, memMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// BLOB-1a: Strict container name validation in Register and Container.
+	badNames := []string{
+		"", ".", "..", "a..b", "a/b", `a\b`, "a:b", "a\x00b",
+		"-lead", ".lead", "has space", strings.Repeat("a", 129),
+	}
+	for _, name := range badNames {
+		if err := reg.Register(blob.ContainerConfig{Name: name}); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("Register(%q) expected ErrInvalid, got %v", name, err)
+		}
+		if _, err := reg.Container(name); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("Container(%q) expected ErrInvalid, got %v", name, err)
+		}
+	}
+	// Valid container names succeed.
+	if err := reg.Register(blob.ContainerConfig{Name: "App.Files_v1-prod", MaxObjectBytes: math.MaxInt64}); err != nil {
+		t.Fatalf("valid container name failed: %v", err)
+	}
+
+	// BLOB-1b: Path traversal in tenantID / scopeKind / scopeID rejected before path.Join.
+	for _, ref := range []scope.ScopeRef{
+		{TenantID: "../evil", Kind: "tenant", ID: "../evil"},
+		{TenantID: "t1", Kind: "ten/ant", ID: "id1"},
+		{TenantID: "t1", Kind: "org.organization", ID: `a\b`},
+		{TenantID: "t1", Kind: "org.organization", ID: "a\x00b"},
+	} {
+		badCtx := customScope(t, ref)
+		c, _ := reg.Container("App.Files_v1-prod")
+		if _, err := c.Stage(badCtx, "f.txt", "text/plain", bytes.NewBufferString("x")); !errors.Is(err, blob.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for scope %+v, got %v", ref, err)
+		}
+	}
+
+	// BLOB-2a: MaxObjectBytes == math.MaxInt64 does not overflow LimitReader.
+	ctx := tenantScope(t, "t1")
+	cMax, _ := reg.Container("App.Files_v1-prod")
+	objMax, err := cMax.Stage(ctx, "ok.txt", "text/plain", bytes.NewBufferString("hello"))
+	if err != nil || objMax.SizeBytes != 5 {
+		t.Fatalf("MaxInt64 MaxObjectBytes stage failed: %+v %v", objMax, err)
+	}
+
+	// BLOB-2b: Quota overflow check (usage + n would overflow int64 if added directly).
+	ovfMeta := blob.NewMemoryMetadataStore()
+	_ = ovfMeta.InsertStaged(ctx, blob.Object{
+		ID: "huge-1", Container: "qovf", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		SizeBytes: math.MaxInt64 - 2, State: blob.StateCommitted,
+	})
+	regOvf, _ := blob.NewRegistry(blob.NewMemoryProvider(), ovfMeta, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
+		return math.MaxInt64, nil
+	}))
+	_ = regOvf.Register(blob.ContainerConfig{Name: "qovf", QuotaFeature: "cap"})
+	cOvf, _ := regOvf.Container("qovf")
+	if _, err := cOvf.Stage(ctx, "over.txt", "text/plain", bytes.NewBufferString("12345")); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("quota overflow check expected ErrQuotaExceeded, got %v", err)
+	}
+
+	// BLOB-2c: Overwrite runs BeforeOverwrite BEFORE Commit; on error, staged blob is marked deleting
+	// and collected by CollectOrphans (no committed blob leak!).
+	boom := errors.New("archive-failed")
+	ovProv := blob.NewMemoryProvider()
+	ovMeta := blob.NewMemoryMetadataStore()
+	failHook := true
+	regOv, _ := blob.NewRegistry(ovProv, ovMeta, blob.WithOverwritePolicy(overwritePolicyFunc(func(_ context.Context, _ blob.Object, replacement blob.Object) (bool, error) {
+		if replacement.State != blob.StateStaged {
+			t.Errorf("expected replacement to be StateStaged in BeforeOverwrite, got %s", replacement.State)
+		}
+		if failHook {
+			return false, boom
+		}
+		return false, nil
+	})))
+	co, _ := regOv.Container("docs")
+	s1, _ := co.Stage(ctx, "f.txt", "text/plain", bytes.NewBufferString("v1"))
+	o1, _ := co.Commit(ctx, s1.ID)
+	if _, err := co.Overwrite(ctx, o1.ID, "f.txt", "text/plain", bytes.NewBufferString("v2")); !errors.Is(err, boom) {
+		t.Fatalf("expected boom, got %v", err)
+	}
+	// Staged replacement must be marked deleting and collectable by CollectOrphans immediately!
+	gcRep, err := regOv.CollectOrphans(ctx, 20)
+	if err != nil || gcRep.Deleted != 1 {
+		t.Fatalf("failed overwrite staged blob should be GC'd: %+v %v", gcRep, err)
+	}
+	// Usage should only reflect o1 (2 bytes), zero leaked bytes!
+	u, _ := co.Usage(ctx)
+	if u.CommittedBytes != 2 || u.StagedBytes != 0 || u.ObjectCount != 1 {
+		t.Fatalf("unexpected usage after failed overwrite GC: %+v", u)
+	}
+
+	// BLOB-2d: Concurrent Overwrite race when preserveOld == false -> MarkDeletingIfCommitted returns ErrStateConflict!
+	raceReg, _ := blob.NewRegistry(ovProv, ovMeta, blob.WithOverwritePolicy(overwritePolicyFunc(func(pctx context.Context, existing, _ blob.Object) (bool, error) {
+		// Simulate concurrent overwriter transitioning existing to deleting before this call finishes.
+		_, _ = co.MarkDeleting(pctx, existing.ID)
+		return false, nil
+	})))
+	cRace, _ := raceReg.Container("docs")
+	if _, err := cRace.Overwrite(ctx, o1.ID, "f.txt", "text/plain", bytes.NewBufferString("v3")); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("concurrent overwrite expected ErrStateConflict, got %v", err)
+	}
+
+	// BLOB-2e: Container.DeleteRecord removes owned record and ignores missing record.
+	sDel, _ := co.Stage(ctx, "del.txt", "text/plain", bytes.NewBufferString("1234"))
+	oDel, _ := co.Commit(ctx, sDel.ID)
+	if err := co.DeleteRecord(nil, oDel.ID); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatal(err)
+	}
+	if err := co.DeleteRecord(context.Background(), oDel.ID); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if err := co.DeleteRecord(ctx, oDel.ID); err != nil {
+		t.Fatalf("DeleteRecord failed: %v", err)
+	}
+	if err := co.DeleteRecord(ctx, oDel.ID); err != nil {
+		t.Fatalf("idempotent DeleteRecord failed: %v", err)
+	}
+	if _, _, err := co.Open(ctx, oDel.ID); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteRecord, got %v", err)
+	}
+
+	// BLOB-3a: Reject reserved TenantID == "_host" on multi-tenant container!
+	hostSpoofCtx := customScope(t, scope.ScopeRef{TenantID: "_host", Kind: "tenant", ID: "_host"})
+	if _, err := co.Stage(hostSpoofCtx, "spoof.txt", "text/plain", bytes.NewBufferString("x")); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for reserved _host tenant, got %v", err)
+	}
+
+	// BLOB-3b: Max size enforcement on streaming (non-Len) io.Reader stops cleanly with ErrObjectTooLarge.
+	_ = reg.Register(blob.ContainerConfig{Name: "small", MaxObjectBytes: 4})
+	cSmall, _ := reg.Container("small")
+	streamReader := io.NopCloser(strings.NewReader("0123456789"))
+	if _, err := cSmall.Stage(ctx, "stream.bin", "application/octet-stream", streamReader); !errors.Is(err, blob.ErrObjectTooLarge) {
+		t.Fatalf("streaming reader expected ErrObjectTooLarge, got %v", err)
+	}
+	if _, err := cSmall.Stage(ctx, "sized.bin", "application/octet-stream", bytes.NewReader([]byte("0123456789"))); !errors.Is(err, blob.ErrObjectTooLarge) {
+		t.Fatalf("sized reader expected ErrObjectTooLarge, got %v", err)
+	}
+
+	// BLOB-3c: Commit rejects expired staged blob & DeleteRecord only deletes StateDeleting!
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	gcExpProv := blob.NewMemoryProvider()
+	gcExpMeta := blob.NewMemoryMetadataStore()
+	gcExpReg, _ := blob.NewRegistry(gcExpProv, gcExpMeta, blob.WithClock(func() time.Time { return now }))
+	_ = gcExpReg.Register(blob.ContainerConfig{Name: "gc", StagingTTL: 5 * time.Minute})
+	cGC, _ := gcExpReg.Container("gc")
+	expStaged, err := cGC.Stage(ctx, "exp.txt", "text/plain", bytes.NewBufferString("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Direct DeleteRecord on staged/committed must NOT delete the record.
+	_ = gcExpMeta.DeleteRecord(ctx, expStaged.ID)
+	if _, ok, _ := gcExpMeta.Get(ctx, expStaged.ID, "gc", "t1", "tenant", "t1"); !ok {
+		t.Fatal("DeleteRecord deleted non-deleting staged record")
+	}
+	// Advance clock to exact expiry -> Commit MUST fail with ErrStateConflict!
+	now = now.Add(5 * time.Minute)
+	if _, err := cGC.Commit(ctx, expStaged.ID); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("Commit on expired staged blob expected ErrStateConflict, got %v", err)
+	}
+	// CollectOrphans atomically claims expired staged -> deleting -> deletes bytes & record.
+	if rep, err := gcExpReg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 1 {
+		t.Fatalf("CollectOrphans on expired staged: %+v %v", rep, err)
+	}
+	if exists, _ := gcExpProv.Exists(ctx, expStaged.StorageKey); exists {
+		t.Fatal("expired staged bytes should be deleted")
+	}
+
+	// BLOB-3d: Barrier concurrency race between Commit and CollectOrphans:
+	// NEVER end up with a committed object whose physical bytes were deleted!
+	for iter := 0; iter < 15; iter++ {
+		t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		var curMu = make(chan struct{}, 1)
+		curMu <- struct{}{}
+		curTime := t0
+		getNow := func() time.Time {
+			<-curMu
+			v := curTime
+			curMu <- struct{}{}
+			return v
+		}
+		p := blob.NewMemoryProvider()
+		m := blob.NewMemoryMetadataStore()
+		rr, _ := blob.NewRegistry(p, m, blob.WithClock(getNow))
+		_ = rr.Register(blob.ContainerConfig{Name: "race", StagingTTL: time.Second})
+		cr, _ := rr.Container("race")
+		st, err := cr.Stage(ctx, "r.txt", "text/plain", bytes.NewBufferString("payload"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Advance clock past TTL so CollectOrphans sees it as orphan, while Commit also races.
+		<-curMu
+		curTime = t0.Add(2 * time.Second)
+		curMu <- struct{}{}
+
+		start := make(chan struct{})
+		commitErrCh := make(chan error, 1)
+		gcErrCh := make(chan error, 1)
+		go func() {
+			<-start
+			_, err := cr.Commit(ctx, st.ID)
+			commitErrCh <- err
+		}()
+		go func() {
+			<-start
+			_, err := rr.CollectOrphans(ctx, 10)
+			gcErrCh <- err
+		}()
+		close(start)
+		cErr := <-commitErrCh
+		gErr := <-gcErrCh
+		if gErr != nil {
+			t.Fatalf("GC err: %v", gErr)
+		}
+		if cErr == nil {
+			// If Commit won, physical bytes MUST still exist!
+			if ok, _ := p.Exists(ctx, st.StorageKey); !ok {
+				t.Fatal("DATA LOSS: Commit succeeded but CollectOrphans deleted physical bytes!")
+			}
+		}
+	}
+
+	// BLOB-3e: ClaimExpiredStaged returning false (committed concurrently) skips physical delete!
+	commitWonProv := blob.NewMemoryProvider()
+	commitWonMeta := blob.NewMemoryMetadataStore()
+	_ = commitWonProv.Put(ctx, "k-won", bytes.NewBufferString("keep"), 4, "text/plain")
+	// Store object as committed, but fake ListOrphans returning stale snapshot with StateStaged.
+	_ = commitWonMeta.InsertStaged(ctx, blob.Object{
+		ID: "won1", Container: "files", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		StorageKey: "k-won", State: blob.StateCommitted,
+	})
+	staleStore := staleOrphanStore{
+		MemoryMetadataStore: commitWonMeta,
+		orphans: []blob.Object{{
+			ID: "won1", Container: "files", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			StorageKey: "k-won", State: blob.StateStaged,
+		}},
+	}
+	staleReg, _ := blob.NewRegistry(commitWonProv, staleStore, blob.WithClock(func() time.Time { return now }))
+	if rep, err := staleReg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 0 {
+		t.Fatalf("stale orphan must NOT be deleted when ClaimExpiredStaged returns false: %+v %v", rep, err)
+	}
+	if ok, _ := commitWonProv.Exists(ctx, "k-won"); !ok {
+		t.Fatal("physical bytes for concurrently committed blob were deleted!")
+	}
+}
+
+type staleOrphanStore struct {
+	*blob.MemoryMetadataStore
+	orphans []blob.Object
+}
+
+func (s staleOrphanStore) ListOrphans(context.Context, time.Time, int) ([]blob.Object, error) {
+	return s.orphans, nil
+}
+
+type anyScopeProv struct{ kind string }
+
+func (p anyScopeProv) Kinds() []string { return []string{p.kind} }
+func (p anyScopeProv) Resolve(_ context.Context, pr scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: pr, AuthorityRevision: "1"}, nil
+}
+func (anyScopeProv) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+func customScope(t *testing.T, ref scope.ScopeRef) context.Context {
+	t.Helper()
+	r, err := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, ref.TenantID, true
+	}, anyScopeProv{kind: ref.Kind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := r.Bind(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
 }

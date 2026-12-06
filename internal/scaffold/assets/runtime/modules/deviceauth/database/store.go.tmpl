@@ -81,14 +81,18 @@ func boolParam(d dbport.Dialect, b bool) any {
 
 func (s *Store) CreateRegistration(ctx context.Context, reg deviceauth.Registration) error {
 	d := s.Dialect.Effective()
+	codeHash := reg.ConfirmCodeHash
+	if codeHash == "" && reg.ConfirmCode != "" {
+		codeHash = deviceauth.HashConfirmCode(reg.ConfirmCode)
+	}
 	q := fmt.Sprintf(
-		"INSERT INTO %s(id, tenant_id, device_name, public_key_b64, fingerprint, confirm_code, approval_url, status, device_id, expires_at, created_at) VALUES(%s)",
-		s.regTable(), d.Placeholders(1, 11),
+		"INSERT INTO %s(id, tenant_id, device_name, public_key_b64, fingerprint, confirm_code, confirm_code_hash, failed_attempts, approval_url, status, device_id, expires_at, created_at) VALUES(%s)",
+		s.regTable(), d.Placeholders(1, 13),
 	)
 	_, err := s.DB.ExecContext(ctx, q,
 		reg.ID, reg.TenantID, reg.DeviceName,
 		base64.RawStdEncoding.EncodeToString(reg.PublicKey),
-		reg.Fingerprint, reg.ConfirmCode, reg.ApprovalURL, reg.Status, reg.DeviceID,
+		reg.Fingerprint, "", codeHash, reg.FailedAttempts, reg.ApprovalURL, reg.Status, reg.DeviceID,
 		dbport.TimestampParam(d, reg.ExpiresAt), dbport.TimestampParam(d, reg.CreatedAt),
 	)
 	return err
@@ -97,23 +101,28 @@ func (s *Store) CreateRegistration(ctx context.Context, reg deviceauth.Registrat
 func (s *Store) GetRegistration(ctx context.Context, id string) (deviceauth.Registration, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT id, tenant_id, device_name, public_key_b64, fingerprint, confirm_code, approval_url, status, device_id, expires_at, created_at FROM %s WHERE id = %s",
+		"SELECT id, tenant_id, device_name, public_key_b64, fingerprint, confirm_code, confirm_code_hash, failed_attempts, approval_url, status, device_id, expires_at, created_at FROM %s WHERE id = %s",
 		s.regTable(), d.Placeholder(1),
 	)
 	var (
 		reg                deviceauth.Registration
 		pubB64             string
+		legacyCode         string
 		expRaw, createdRaw any
 	)
 	if err := s.DB.QueryRowContext(ctx, q, id).Scan(
 		&reg.ID, &reg.TenantID, &reg.DeviceName, &pubB64, &reg.Fingerprint,
-		&reg.ConfirmCode, &reg.ApprovalURL, &reg.Status, &reg.DeviceID, &expRaw, &createdRaw,
+		&legacyCode, &reg.ConfirmCodeHash, &reg.FailedAttempts, &reg.ApprovalURL, &reg.Status, &reg.DeviceID, &expRaw, &createdRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return deviceauth.Registration{}, deviceauth.ErrNotFound
 		}
 		return deviceauth.Registration{}, err
 	}
+	if reg.ConfirmCodeHash == "" && legacyCode != "" {
+		reg.ConfirmCodeHash = deviceauth.HashConfirmCode(legacyCode)
+	}
+	reg.ConfirmCode = ""
 	pub, err := base64.RawStdEncoding.DecodeString(pubB64)
 	if err != nil {
 		return deviceauth.Registration{}, err
@@ -172,6 +181,23 @@ func (s *Store) RejectRegistration(ctx context.Context, regID string) error {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf("UPDATE %s SET status = 'rejected' WHERE id = %s AND status = 'pending'", s.regTable(), d.Placeholder(1))
 	_, err := s.DB.ExecContext(ctx, q, regID)
+	return err
+}
+
+// RecordFailedConfirmAttempt atomically increments failed_attempts and auto-rejects
+// the pending registration once failed_attempts reaches maxAttempts.
+// NOTE: status is assigned BEFORE failed_attempts so MySQL's left-to-right SET
+// evaluation matches PostgreSQL and SQLite semantics identically.
+func (s *Store) RecordFailedConfirmAttempt(ctx context.Context, regID string, maxAttempts int) error {
+	d := s.Dialect.Effective()
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	q := fmt.Sprintf(
+		"UPDATE %s SET status = CASE WHEN failed_attempts + 1 >= %s THEN 'rejected' ELSE status END, failed_attempts = failed_attempts + 1 WHERE id = %s AND status = 'pending'",
+		s.regTable(), d.Placeholder(1), d.Placeholder(2),
+	)
+	_, err := s.DB.ExecContext(ctx, q, maxAttempts, regID)
 	return err
 }
 
@@ -244,18 +270,25 @@ func (s *Store) ListDevices(ctx context.Context, target scope.ScopeRef, owner sc
 	return out, rows.Err()
 }
 
-func (s *Store) RotateDeviceKey(ctx context.Context, deviceID string, newPub []byte, newFingerprint string, now time.Time) (deviceauth.Device, error) {
+func (s *Store) RotateDeviceKey(ctx context.Context, deviceID, expectedFingerprint string, newPub []byte, newFingerprint string, now time.Time) (deviceauth.Device, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET public_key_b64 = %s, fingerprint = %s, updated_at = %s WHERE id = %s AND revoked = %s",
-		s.devTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+		"UPDATE %s SET public_key_b64 = %s, fingerprint = %s, updated_at = %s WHERE id = %s AND fingerprint = %s AND revoked = %s",
+		s.devTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	res, err := s.DB.ExecContext(ctx, q, base64.RawStdEncoding.EncodeToString(newPub), newFingerprint, dbport.TimestampParam(d, now), deviceID, boolParam(d, false))
+	res, err := s.DB.ExecContext(ctx, q, base64.RawStdEncoding.EncodeToString(newPub), newFingerprint, dbport.TimestampParam(d, now), deviceID, expectedFingerprint, boolParam(d, false))
 	if err != nil {
 		return deviceauth.Device{}, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return deviceauth.Device{}, deviceauth.ErrRevoked
+		cur, err := s.GetDevice(ctx, deviceID)
+		if err != nil {
+			return deviceauth.Device{}, err
+		}
+		if cur.Revoked {
+			return deviceauth.Device{}, deviceauth.ErrRevoked
+		}
+		return deviceauth.Device{}, deviceauth.ErrConflict
 	}
 	return s.GetDevice(ctx, deviceID)
 }
@@ -271,8 +304,12 @@ func (s *Store) RevokeDevice(ctx context.Context, target scope.ScopeRef, deviceI
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := s.GetDevice(ctx, deviceID); err != nil {
+		dev, err := s.GetDevice(ctx, deviceID)
+		if err != nil {
 			return err
+		}
+		if dev.Scope != target {
+			return deviceauth.ErrNotFound
 		}
 	}
 	return nil
@@ -355,6 +392,16 @@ func (s *Store) RecordRequestNonce(ctx context.Context, deviceID, nonce string, 
 		return false, err
 	}
 	return n == 1, nil
+}
+
+func (s *Store) PruneExpiredNonces(ctx context.Context, now time.Time) (int64, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("DELETE FROM %s WHERE expires_at <= %s", s.nonceTable(), d.Placeholder(1))
+	res, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 var _ deviceauth.Store = (*Store)(nil)

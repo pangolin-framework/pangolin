@@ -5,6 +5,8 @@ package signalr
 // tests/contract/m7.json.
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/realtime"
+	"github.com/pangolin-framework/pangolin/security/identity"
 )
 
 func TestNewRejectsInvalidOptions(t *testing.T) {
@@ -32,6 +35,7 @@ func TestNewRejectsInvalidOptions(t *testing.T) {
 		"zero-keepalive":     func(o *Options) { o.KeepAlive = 0 },
 		"read-under-keep":    func(o *Options) { o.ReadTimeout = time.Second },
 		"zero-message":       func(o *Options) { o.MaxMessage = 0 },
+		"tiny-message":       func(o *Options) { o.MaxMessage = 2 },
 		"oversize-message":   func(o *Options) { o.MaxMessage = 1<<20 + 1 },
 		"origin-with-path":   func(o *Options) { o.Origins = []string{"https://portal.example/path"} },
 		"origin-with-query":  func(o *Options) { o.Origins = []string{"https://portal.example/?x=1"} },
@@ -183,5 +187,58 @@ func TestServeHTTPRoutingGuards(t *testing.T) {
 	}
 	for i := 0; i < gateway.ConnectionLimit(); i++ {
 		<-endpoint.wires
+	}
+}
+
+type panickingOpenGateway struct {
+	stubGateway
+}
+
+func (*panickingOpenGateway) Open(context.Context, identity.Credential, realtime.Subject) (*realtime.Session, error) {
+	panic("simulated gateway panic during upgrade")
+}
+
+// M9: A panic during upgrade MUST release the e.admit handshake slot via defer
+// instead of permanently leaking HandshakeConcurrency capacity.
+func TestUpgradePanicReleasesAdmitSemaphore(t *testing.T) {
+	opts := stubOptions()
+	opts.HandshakeConcurrency = 1
+	endpoint, err := New(&panickingOpenGateway{}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. Negotiate a valid ticket.
+	negRec := serveProbe(endpoint, "/rt/negotiate?negotiateVersion=1", "alpha")
+	if negRec.Code != http.StatusOK {
+		t.Fatalf("negotiate failed: %d", negRec.Code)
+	}
+	var body struct {
+		ConnectionToken string `json:"connectionToken"`
+	}
+	if err := json.Unmarshal(negRec.Body.Bytes(), &body); err != nil || body.ConnectionToken == "" {
+		t.Fatalf("decode negotiate: %v %q", err, negRec.Body.String())
+	}
+	// 2. Trigger upgrade which panics inside hub.Open; catch the panic cleanly.
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/rt?id="+body.ConnectionToken, nil)
+	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Authorization", "Bearer alpha")
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		endpoint.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	if !panicked {
+		t.Fatal("expected simulated panic during Open")
+	}
+	// 3. With HandshakeConcurrency=1, a follow-up negotiate MUST succeed (200, NOT 429),
+	// proving e.admit was released cleanly on panic!
+	afterRec := serveProbe(endpoint, "/rt/negotiate?negotiateVersion=1", "alpha")
+	if afterRec.Code != http.StatusOK {
+		t.Fatalf("M9: admit semaphore leaked after upgrade panic (got %d, want 200)", afterRec.Code)
 	}
 }

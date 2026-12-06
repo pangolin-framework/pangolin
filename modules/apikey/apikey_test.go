@@ -217,11 +217,11 @@ func (s *stubStore) FindBySecretHash(ctx context.Context, secretHash string) (ap
 func (s *stubStore) List(ctx context.Context, target scope.ScopeRef) ([]apikey.APIKey, error) {
 	return s.base.List(ctx, target)
 }
-func (s *stubStore) Rotate(ctx context.Context, target scope.ScopeRef, keyID, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
+func (s *stubStore) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
 	if s.rotateErr != nil {
 		return apikey.APIKey{}, s.rotateErr
 	}
-	return s.base.Rotate(ctx, target, keyID, newPrefix, newSecretHash, prevSecretHash, prevExpiresAt, now)
+	return s.base.Rotate(ctx, target, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash, prevExpiresAt, now)
 }
 func (s *stubStore) Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
 	return s.base.Revoke(ctx, target, keyID, at)
@@ -240,6 +240,14 @@ func (s *stubStore) MarkExpiryNotified(ctx context.Context, target scope.ScopeRe
 		return s.markExpiryNotifiedErr
 	}
 	return s.base.MarkExpiryNotified(ctx, target, keyID, at)
+}
+func (s *stubStore) ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error {
+	if rel, ok := s.base.(interface {
+		ReleaseExpiryNotificationClaim(context.Context, scope.ScopeRef, string, time.Time) error
+	}); ok {
+		return rel.ReleaseExpiryNotificationClaim(ctx, target, keyID, claimedAt)
+	}
+	return nil
 }
 
 func newTestSQLiteStore(t *testing.T) apikey.Store {

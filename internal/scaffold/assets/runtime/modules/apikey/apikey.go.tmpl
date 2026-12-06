@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -26,6 +27,7 @@ import (
 var (
 	ErrInvalid              = errors.New("APIKEY_INVALID")
 	ErrNotFound             = errors.New("APIKEY_NOT_FOUND")
+	ErrConflict             = errors.New("APIKEY_CONFLICT")
 	ErrRevoked              = errors.New("APIKEY_REVOKED")
 	ErrExpired              = errors.New("APIKEY_EXPIRED")
 	ErrPermissionEscalation = errors.New("APIKEY_PERMISSION_ESCALATION")
@@ -82,11 +84,15 @@ type Store interface {
 	Get(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error)
 	FindBySecretHash(ctx context.Context, secretHash string) (APIKey, error)
 	List(ctx context.Context, target scope.ScopeRef) ([]APIKey, error)
-	Rotate(ctx context.Context, target scope.ScopeRef, keyID, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (APIKey, error)
+	Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (APIKey, error)
 	Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
 	TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
 	ListExpiringUnnotified(ctx context.Context, target scope.ScopeRef, now, cutoff time.Time) ([]APIKey, error)
 	MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
+}
+
+type expiryNotificationReleaser interface {
+	ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error
 }
 
 // Config configures the API Key Service.
@@ -205,6 +211,12 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 	if existing.ExpiresAt != nil && !existing.ExpiresAt.After(now) {
 		return IssuedKey{}, ErrExpired
 	}
+	// Prevent privilege escalation via rotation: caller must hold every permission granted to the key.
+	for _, p := range existing.Permissions {
+		if err := authz.Authorize(ctx, p); err != nil {
+			return IssuedKey{}, fmt.Errorf("%w: caller lacks permission %q", ErrPermissionEscalation, p)
+		}
+	}
 	prefix, rawSecret := generateAPIKeySecret()
 	var prevExp *time.Time
 	var prevHash string
@@ -213,7 +225,7 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 		prevExp = &t
 		prevHash = existing.SecretHash
 	}
-	updated, err := s.cfg.Store.Rotate(ctx, b.Ref, keyID, prefix, HashSecret(rawSecret), prevHash, prevExp, now)
+	updated, err := s.cfg.Store.Rotate(ctx, b.Ref, keyID, existing.SecretHash, prefix, HashSecret(rawSecret), prevHash, prevExp, now)
 	if err != nil {
 		return IssuedKey{}, err
 	}
@@ -258,13 +270,20 @@ func (s *Service) NotifyExpiring(ctx context.Context, target scope.ScopeRef, win
 	}
 	var notified []APIKey
 	for _, k := range keys {
+		// Atomically claim expiry notification before invoking the side-effect hook so concurrent workers cannot double-notify.
+		if err := s.cfg.Store.MarkExpiryNotified(ctx, target, k.ID, now); err != nil {
+			if errors.Is(err, ErrConflict) {
+				continue
+			}
+			return notified, err
+		}
 		if s.cfg.OnExpiring != nil {
 			if err := s.cfg.OnExpiring(ctx, k); err != nil {
+				if rel, ok := s.cfg.Store.(expiryNotificationReleaser); ok {
+					_ = rel.ReleaseExpiryNotificationClaim(ctx, target, k.ID, now)
+				}
 				return notified, err
 			}
-		}
-		if err := s.cfg.Store.MarkExpiryNotified(ctx, target, k.ID, now); err != nil {
-			return notified, err
 		}
 		notified = append(notified, k)
 	}
@@ -293,9 +312,9 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 	if k.ExpiresAt != nil && !k.ExpiresAt.After(now) {
 		return secid.Result{}, secid.ErrUnauthenticated
 	}
-	// If matched via previous rotated secret, enforce grace period strictly.
-	if k.SecretHash != hash {
-		if k.PrevSecretHash != hash || k.PrevExpiresAt == nil || !k.PrevExpiresAt.After(now) {
+	// If matched via previous rotated secret, enforce grace period strictly in constant time.
+	if subtle.ConstantTimeCompare([]byte(k.SecretHash), []byte(hash)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(k.PrevSecretHash), []byte(hash)) != 1 || k.PrevExpiresAt == nil || !k.PrevExpiresAt.After(now) {
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 	}
@@ -321,6 +340,10 @@ type keyAuthorizer struct {
 	base policy.Authorizer
 }
 
+func rulesExplicitlyDenied(r policy.Rules) bool {
+	return r.User == policy.Deny || slices.Contains(r.Roles, policy.Deny) || r.Tenant == policy.Deny || r.System == policy.Deny
+}
+
 func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error {
 	b, ok := scope.Current(ctx)
 	if !ok {
@@ -334,6 +357,42 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 		}
 		if !slices.Contains(k.Permissions, permission) {
 			return scope.ErrDenied
+		}
+		if a.base != nil {
+			if ga, ok := a.base.(*policy.GrantAuthorizer); ok {
+				if ga == nil || ga.Store == nil {
+					return scope.ErrDenied
+				}
+				if ga.Registry != nil {
+					if err := ga.Registry.ValidateForScope(permission, b.Ref.Kind); err != nil {
+						return scope.ErrDenied
+					}
+				}
+				roleIDs, err := ga.Store.PrincipalRoleIDs(ctx, b.Ref, b.Principal)
+				if err != nil {
+					return err
+				}
+				if ga.Registry != nil {
+					for _, anc := range ga.Registry.Ancestors(permission) {
+						ancRules, err := ga.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, anc)
+						if err != nil {
+							return err
+						}
+						if rulesExplicitlyDenied(ancRules) {
+							return scope.ErrDenied
+						}
+					}
+				}
+				rules, err := ga.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, permission)
+				if err != nil {
+					return err
+				}
+				if rulesExplicitlyDenied(rules) {
+					return scope.ErrDenied
+				}
+			} else if err := a.base.Authorize(ctx, permission); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

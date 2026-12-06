@@ -112,7 +112,7 @@ func Command(m uow.UnitOfWorkManager, work func(context.Context) (any, error)) h
 }
 func command(m uow.UnitOfWorkManager, work func(context.Context) (any, error), rejected func(context.Context, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if m == nil || work == nil {
+		if isNilInterface(m) || work == nil {
 			WriteError(w, r, uow.ErrOptionsInvalid)
 			return
 		}
@@ -151,7 +151,7 @@ func command(m uow.UnitOfWorkManager, work func(context.Context) (any, error), r
 // StreamOperation runs one independent short query. Invoke it separately for
 // each SSE/WebSocket operation; the connection context contains no DB executor.
 func StreamOperation(ctx context.Context, m uow.UnitOfWorkManager, work func(context.Context) error) error {
-	if m == nil {
+	if isNilInterface(ctx) || isNilInterface(m) {
 		return uow.ErrOptionsInvalid
 	}
 	if _, ok := m.Current(ctx); ok {

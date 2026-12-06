@@ -1,0 +1,194 @@
+package di
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSealCleanupSucceedsWhenCallerContextExpired(t *testing.T) {
+	t.Run("error after caller deadline still cleans prior singletons", func(t *testing.T) {
+		r, err := NewRegistry(500 * time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cleaned atomic.Bool
+		kA := NewKey[*int]("a-singleton")
+		kZ := NewKey[*int]("z-expiring")
+		if err := r.Provide(Provider{kA, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
+			v := 1
+			return &v, func(cctx context.Context) error {
+				time.Sleep(20 * time.Millisecond)
+				if cctx.Err() != nil {
+					return cctx.Err()
+				}
+				cleaned.Store(true)
+				return nil
+			}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Provide(Provider{kZ, Singleton, nil, func(ctx context.Context, _ Resolver) (any, Cleanup, error) {
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		sealCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err = r.Seal(sealCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if !cleaned.Load() {
+			t.Fatal("singleton A cleanup did not complete because Close inherited expired Seal context")
+		}
+	})
+
+	t.Run("panic after caller deadline still cleans prior singletons before re-panicking", func(t *testing.T) {
+		r, err := NewRegistry(500 * time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cleaned atomic.Bool
+		kA := NewKey[*int]("a-singleton")
+		kZ := NewKey[*int]("z-panicking")
+		if err := r.Provide(Provider{kA, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
+			v := 1
+			return &v, func(cctx context.Context) error {
+				time.Sleep(20 * time.Millisecond)
+				cleaned.Store(true)
+				return nil
+			}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Provide(Provider{kZ, Singleton, nil, func(ctx context.Context, _ Resolver) (any, Cleanup, error) {
+			<-ctx.Done()
+			panic("seal-panic-after-deadline")
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		sealCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = r.Seal(sealCtx)
+		}()
+		if recovered != "seal-panic-after-deadline" {
+			t.Fatalf("recovered = %v, want seal-panic-after-deadline", recovered)
+		}
+		if !cleaned.Load() {
+			t.Fatal("singleton A cleanup did not complete on Seal panic with expired context")
+		}
+	})
+}
+
+func TestWaitCloseIgnoresExpiredOrCanceledDeadlineAndHonorsLiveDeadline(t *testing.T) {
+	makeContainer := func(cleanupDelay time.Duration) (Container, *atomic.Bool) {
+		r, err := NewRegistry(500 * time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cleaned atomic.Bool
+		k := NewKey[*int]("svc")
+		if err := r.Provide(Provider{k, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
+			v := 1
+			return &v, func(context.Context) error {
+				time.Sleep(cleanupDelay)
+				cleaned.Store(true)
+				return nil
+			}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := r.Seal(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, &cleaned
+	}
+
+	// 1. Already-expired deadline context must NOT abort waitClose prematurely.
+	c1, cleaned1 := makeContainer(20 * time.Millisecond)
+	expiredCtx, cancel1 := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel1()
+	if err := c1.Close(expiredCtx); err != nil {
+		t.Fatalf("Close(expiredCtx) = %v, want nil", err)
+	}
+	if !cleaned1.Load() {
+		t.Fatal("Close(expiredCtx) returned before cleanup finished")
+	}
+
+	// 2. Canceled context with a future deadline must NOT copy deadline and must complete cleanly.
+	c2, cleaned2 := makeContainer(20 * time.Millisecond)
+	canceledCtx, cancel2 := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	cancel2()
+	if err := c2.Close(canceledCtx); err != nil {
+		t.Fatalf("Close(canceledCtx) = %v, want nil", err)
+	}
+	if !cleaned2.Load() {
+		t.Fatal("Close(canceledCtx) returned before cleanup finished")
+	}
+
+	// 3. Live context with shorter remaining deadline MUST bound waitClose.
+	c3, _ := makeContainer(150 * time.Millisecond)
+	liveShort, cancel3 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel3()
+	if err := c3.Close(liveShort); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close(liveShort) = %v, want DeadlineExceeded", err)
+	}
+	// Subsequent Close with background context waits for completion cleanly.
+	if err := c3.Close(context.Background()); err != nil {
+		t.Fatalf("follow-up Close = %v", err)
+	}
+}
+
+func TestDICloseConcurrencyWithExpiredContexts(t *testing.T) {
+	r, err := NewRegistry(500 * time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	k := NewKey[*int]("conc")
+	if err := r.Provide(Provider{k, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
+		v := 1
+		return &v, func(context.Context) error {
+			time.Sleep(15 * time.Millisecond)
+			calls.Add(1)
+			return nil
+		}, nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := r.Seal(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expired, cancelExp := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExp()
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+
+	var wg sync.WaitGroup
+	ctxs := []context.Context{expired, canceled, context.Background(), nil}
+	for i := 0; i < 16; i++ {
+		ctx := ctxs[i%len(ctxs)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Close(ctx); err != nil {
+				t.Errorf("concurrent Close(%v) = %v", ctx, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", got)
+	}
+}

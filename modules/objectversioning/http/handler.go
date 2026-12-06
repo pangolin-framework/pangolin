@@ -3,13 +3,23 @@
 package http
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+const (
+	maxBodyBytes     = 1 << 20
+	defaultListLimit = 100
+	maxListLimit     = 500
 )
 
 // Handler serves object version listing, commit, publish, restore, diff, as-of,
@@ -49,16 +59,71 @@ func (h *Handler) auth(w http.ResponseWriter, r *http.Request, perm string) bool
 	return true
 }
 
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "Request body too large.")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return false
+	}
+	return true
+}
+
+func isNullOrEmptyRaw(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, objectversioning.PermissionRead) {
 		return
+	}
+	q := r.URL.Query()
+	limit := defaultListLimit
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 {
+			writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid limit.")
+			return
+		}
+		if v > maxListLimit {
+			v = maxListLimit
+		}
+		limit = v
+	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid offset.")
+			return
+		}
+		offset = v
 	}
 	items, err := h.service.List(r.Context(), r.PathValue("type"), r.PathValue("id"))
 	if err != nil {
 		mapVerErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"versions": items})
+	total := len(items)
+	if offset > total {
+		offset = total
+	}
+	end := min(offset+limit, total)
+	page := items[offset:end]
+	if page == nil {
+		page = []objectversioning.Version{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"versions": page,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+	})
 }
 
 func (h *Handler) commit(w http.ResponseWriter, r *http.Request) {
@@ -70,14 +135,17 @@ func (h *Handler) commit(w http.ResponseWriter, r *http.Request) {
 		EffectiveFrom *time.Time      `json:"effective_from"`
 		Note          string          `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
+	}
+	var state any
+	if !isNullOrEmptyRaw(body.State) {
+		state = body.State
 	}
 	v, created, err := h.service.Commit(r.Context(), objectversioning.CommitRequest{
 		ObjectType:    r.PathValue("type"),
 		ObjectID:      r.PathValue("id"),
-		State:         body.State,
+		State:         state,
 		EffectiveFrom: body.EffectiveFrom,
 		Note:          body.Note,
 	})
@@ -102,14 +170,17 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		EffectiveFrom *time.Time      `json:"effective_from"`
 		Note          string          `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
+	}
+	var state any
+	if !isNullOrEmptyRaw(body.State) {
+		state = body.State
 	}
 	v, err := h.service.Publish(r.Context(), objectversioning.PublishRequest{
 		ObjectType:    r.PathValue("type"),
 		ObjectID:      r.PathValue("id"),
-		State:         body.State,
+		State:         state,
 		Label:         body.Label,
 		EffectiveFrom: body.EffectiveFrom,
 		Note:          body.Note,
@@ -130,12 +201,11 @@ func (h *Handler) restore(w http.ResponseWriter, r *http.Request) {
 		CurrentState    json.RawMessage `json:"current_state"`
 		Note            string          `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	var cur any
-	if len(body.CurrentState) > 0 {
+	if !isNullOrEmptyRaw(body.CurrentState) {
 		cur = body.CurrentState
 	}
 	v, err := h.service.Restore(r.Context(), objectversioning.RestoreRequest{
@@ -156,8 +226,28 @@ func (h *Handler) diff(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, objectversioning.PermissionRead) {
 		return
 	}
+	ot := strings.TrimSpace(r.PathValue("type"))
+	oid := strings.TrimSpace(r.PathValue("id"))
+	if ot == "" || oid == "" {
+		mapVerErr(w, objectversioning.ErrInvalid)
+		return
+	}
 	q := r.URL.Query()
-	ops, err := h.service.DiffVersions(r.Context(), q.Get("from"), q.Get("to"))
+	fromV, err := h.service.GetByID(r.Context(), q.Get("from"))
+	if err != nil {
+		mapVerErr(w, err)
+		return
+	}
+	toV, err := h.service.GetByID(r.Context(), q.Get("to"))
+	if err != nil {
+		mapVerErr(w, err)
+		return
+	}
+	if fromV.ObjectType != ot || fromV.ObjectID != oid || toV.ObjectType != ot || toV.ObjectID != oid {
+		mapVerErr(w, objectversioning.ErrNotFound)
+		return
+	}
+	ops, err := objectversioning.Diff(fromV.Content, toV.Content)
 	if err != nil {
 		mapVerErr(w, err)
 		return
@@ -189,8 +279,7 @@ func (h *Handler) setLabel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		VersionID string `json:"version_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	if err := h.service.SetLabel(r.Context(), r.PathValue("type"), r.PathValue("id"), r.PathValue("label"), body.VersionID); err != nil {
@@ -236,12 +325,16 @@ func (h *Handler) unpin(w http.ResponseWriter, r *http.Request) {
 
 func mapVerErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, scope.ErrDenied):
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+	case errors.Is(err, objectversioning.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, "OBJECTVERSIONING_INVALID", "Invalid request.")
 	case errors.Is(err, objectversioning.ErrNotFound):
-		writeErr(w, http.StatusNotFound, "OBJECTVERSIONING_NOT_FOUND", err.Error())
+		writeErr(w, http.StatusNotFound, "OBJECTVERSIONING_NOT_FOUND", "Not found.")
 	case errors.Is(err, objectversioning.ErrVersionConflict):
-		writeErr(w, http.StatusConflict, "OBJECTVERSIONING_CONFLICT", err.Error())
+		writeErr(w, http.StatusConflict, "OBJECTVERSIONING_CONFLICT", "Version conflict.")
 	default:
-		writeErr(w, http.StatusBadRequest, "OBJECTVERSIONING_INVALID", err.Error())
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Internal server error.")
 	}
 }
 

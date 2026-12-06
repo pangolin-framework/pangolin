@@ -5,6 +5,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 // AuthorizedCommand is an explicit sensitive-use-case boundary, including direct
@@ -26,6 +27,9 @@ func AuthorizedCommandResult[T any](ctx context.Context, m uow.UnitOfWorkManager
 	var zero T
 	if work == nil || isNilInterface(m) || isNilInterface(ctx) {
 		return zero, uow.ErrOptionsInvalid
+	}
+	if isNilInterface(a) {
+		return zero, scope.ErrDenied
 	}
 	if err := policy.Require(ctx, a, action, nil); err != nil {
 		return zero, err
@@ -58,6 +62,9 @@ func AuthorizedQueryResult[T any](ctx context.Context, m uow.UnitOfWorkManager, 
 	var zero T
 	if work == nil || isNilInterface(m) || isNilInterface(ctx) {
 		return zero, uow.ErrOptionsInvalid
+	}
+	if isNilInterface(a) {
+		return zero, scope.ErrDenied
 	}
 	if err := policy.Require(ctx, a, action, nil); err != nil {
 		return zero, err

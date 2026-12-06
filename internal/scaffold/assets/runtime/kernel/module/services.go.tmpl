@@ -221,13 +221,7 @@ func canonicalTokenName(t reflect.Type) string {
 		return "<nil>"
 	}
 	if t.Name() != "" && t.PkgPath() != "" {
-		name := t.PkgPath() + "." + t.Name()
-		if display := t.String(); len(display) > len(name) {
-			// Generic instantiations append their type arguments; keep them
-			// so distinct instantiations stay distinct.
-			name += display[len(name):]
-		}
-		return name
+		return t.PkgPath() + "." + t.Name()
 	}
 	if t.Kind() == reflect.Pointer {
 		return "*" + canonicalTokenName(t.Elem())
@@ -865,18 +859,27 @@ func (c *composition) replaceContractLocked(owner string, contract di.Token, con
 	}
 	var contributions []*entry
 	var ownerLocal []*entry
+	willExclude := map[*entry]bool{}
 	direct, directExists := c.entries[key]
+	hasDirect := directExists && !direct.isCtor
 	for _, e := range c.sortedEntriesLocked() {
 		if e.contract == key {
 			contributions = append(contributions, e)
+			willExclude[e] = true
 			continue
 		}
-		if e.contract == zeroTokenKey && e.isCtor && e.owner == def.owner && implementsOrExact(e.typ, def.typ) {
+		if e.contract == zeroTokenKey && e.isCtor && e.owner == def.owner && !e.excluded[key] && implementsOrExact(e.typ, def.typ) {
 			ownerLocal = append(ownerLocal, e)
+			willExclude[e] = true
 		}
 	}
-	if len(contributions) == 0 && len(ownerLocal) == 0 && !(directExists && !direct.isCtor) {
+	if len(contributions) == 0 && len(ownerLocal) == 0 && !hasDirect {
 		return fmt.Errorf("module %s: ReplaceContract of %s requires an existing implementation to replace; declare the first contribution with Add(..., As(%s))", owner, key.name, key.name)
+	}
+	if existing, ok := c.entries[built.entry.key]; ok {
+		if !existing.excluded[key] && !willExclude[existing] {
+			return fmt.Errorf("service %s is registered by module %s and module %s", built.entry.key.name, existing.owner, owner)
+		}
 	}
 	oldOwner := "<none>"
 	previousTypes := make([]string, 0, len(contributions)+len(ownerLocal)+1)
@@ -895,18 +898,21 @@ func (c *composition) replaceContractLocked(owner string, contract di.Token, con
 		previousTypes = append(previousTypes, e.typ.String())
 		e.excludeContract(key)
 	}
-	if directExists && !direct.isCtor && oldOwner == "<none>" {
-		oldOwner = direct.owner
-		previousTypes = append(previousTypes, direct.typ.String())
-	}
-	if existing, ok := c.entries[built.entry.key]; ok {
-		if !existing.excluded[key] {
-			return fmt.Errorf("service %s is registered by module %s and module %s", built.entry.key.name, existing.owner, owner)
+	if hasDirect {
+		if oldOwner == "<none>" {
+			oldOwner = direct.owner
 		}
-		// The replacement re-uses the identity of an excluded previous
-		// implementation of the same contract; the new entry takes the slot.
-		delete(c.entries, built.entry.key)
+		previousTypes = append(previousTypes, direct.typ.String())
+		delete(c.entries, key)
 	}
+	delete(c.bindings, key)
+	for ak := range c.privateBindings {
+		if ak.param == key {
+			delete(c.privateBindings, ak)
+		}
+	}
+	// Replace an excluded previous implementation sharing the exact service key, if present.
+	delete(c.entries, built.entry.key)
 	built.entry.contract = key
 	c.entries[built.entry.key] = built.entry
 	c.logLocked("module %s replaced contract %s implementations [%s] (module %s) with %s owned by module %s, contract owner %s unchanged: %s", owner, key.name, strings.Join(previousTypes, ", "), oldOwner, built.entry.typ, owner, def.owner, reason)
@@ -998,7 +1004,7 @@ func finishCall(out []reflect.Value, errIndex int, hasCleanup bool, ft reflect.T
 	}
 	if errIndex >= 0 && !isNilValue(out[errIndex]) {
 		if err, ok := out[errIndex].Interface().(error); ok && err != nil {
-			return nil, nil, err
+			return nil, cleanup, err
 		}
 	}
 	_ = ft
@@ -1319,19 +1325,17 @@ func (c *composition) checkLaunderingLocked(resolved map[tokenKey]*resolvedContr
 			if e.owner != aliasKey.owner {
 				continue
 			}
-			consumes := false
-			for _, dep := range e.declaredKeys {
+			n := nodes[e.key]
+			changed := false
+			for i, dep := range n.deps {
 				if dep == aliasKey.param {
-					consumes = true
-					break
+					n.deps[i] = aliasId
+					changed = true
 				}
 			}
-			if !consumes {
-				continue
+			if changed {
+				nodes[e.key] = n
 			}
-			n := nodes[e.key]
-			n.deps = append(n.deps, aliasId)
-			nodes[e.key] = n
 		}
 		nodes[aliasId] = node{alias.selected.lifetime, []tokenKey{alias.selected.key}, aliasKey.owner}
 	}

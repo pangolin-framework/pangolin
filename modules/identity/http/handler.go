@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
@@ -18,6 +19,45 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 	transport "github.com/pangolin-framework/pangolin/transport/http"
 )
+
+const (
+	defaultPageLimit = 100
+	maxPageLimit     = 500
+)
+
+func parsePagination(r *http.Request) (limit, offset int, err error) {
+	limit = defaultPageLimit
+	offset = 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || n <= 0 {
+			return 0, 0, modid.ErrInvalid
+		}
+		if n > maxPageLimit {
+			n = maxPageLimit
+		}
+		limit = n
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		n, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || n < 0 {
+			return 0, 0, modid.ErrInvalid
+		}
+		offset = n
+	}
+	return limit, offset, nil
+}
+
+func paginateSlice[T any](items []T, limit, offset int) []T {
+	if offset >= len(items) {
+		return []T{}
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end]
+}
 
 // Options configures the modules/identity HTTP handler.
 type Options struct {
@@ -135,6 +175,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 	})
 
 	mux.HandleFunc("POST /auth/logout", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		if secid.IsImpersonating(r.Context()) {
+			writeError(w, secid.ErrImpersonationDenied)
+			return
+		}
 		var req struct {
 			SessionID string `json:"session_id"`
 		}
@@ -160,6 +204,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("POST /me/password", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		if secid.IsImpersonating(r.Context()) {
+			writeError(w, secid.ErrImpersonationDenied)
+			return
+		}
 		var req struct {
 			CurrentPassword string `json:"current_password"`
 			NewPassword     string `json:"new_password"`
@@ -178,18 +226,30 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("GET /me/sessions", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		limit, offset, err := parsePagination(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
 		sessions, err := opts.Service.ListSessions(r.Context(), b.Ref.TenantID, b.Principal.ID)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		if sessions == nil {
-			sessions = []modid.Session{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+		page := paginateSlice(sessions, limit, offset)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sessions": page,
+			"total":    len(sessions),
+			"limit":    limit,
+			"offset":   offset,
+		})
 	}))
 
 	mux.HandleFunc("DELETE /me/sessions/{id}", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		if secid.IsImpersonating(r.Context()) {
+			writeError(w, secid.ErrImpersonationDenied)
+			return
+		}
 		if err := opts.Service.RevokeSession(r.Context(), b.Ref.TenantID, b.Principal.ID, r.PathValue("id")); err != nil {
 			writeError(w, err)
 			return
@@ -198,6 +258,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("POST /me/totp/enroll", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		if secid.IsImpersonating(r.Context()) {
+			writeError(w, secid.ErrImpersonationDenied)
+			return
+		}
 		enr, err := opts.Service.EnrollTOTP(r.Context(), b.Ref.TenantID, b.Principal.ID, totpIssuer)
 		if err != nil {
 			writeError(w, err)
@@ -207,6 +271,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("POST /me/totp/confirm", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		if secid.IsImpersonating(r.Context()) {
+			writeError(w, secid.ErrImpersonationDenied)
+			return
+		}
 		var req struct {
 			Code string `json:"code"`
 		}
@@ -223,6 +291,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("DELETE /me/totp", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+		if secid.IsImpersonating(r.Context()) {
+			writeError(w, secid.ErrImpersonationDenied)
+			return
+		}
 		var req struct {
 			Password string `json:"password"`
 		}
@@ -239,28 +311,44 @@ func NewHandler(opts Options) (http.Handler, error) {
 
 	// --- Admin Management Endpoints ---
 	mux.HandleFunc("GET /admin/accounts", withScope(func(w http.ResponseWriter, r *http.Request, _ scope.ScopeBinding) {
+		limit, offset, err := parsePagination(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
 		state := modid.AccountState(strings.TrimSpace(r.URL.Query().Get("state")))
 		list, err := opts.Service.ListAccounts(r.Context(), opts.Authorizer, state)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		if list == nil {
-			list = []modid.Account{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"accounts": list})
+		page := paginateSlice(list, limit, offset)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"accounts": page,
+			"total":    len(list),
+			"limit":    limit,
+			"offset":   offset,
+		})
 	}))
 
 	mux.HandleFunc("GET /admin/accounts/pending", withScope(func(w http.ResponseWriter, r *http.Request, _ scope.ScopeBinding) {
+		limit, offset, err := parsePagination(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
 		list, err := opts.Service.ListAccounts(r.Context(), opts.Authorizer, modid.StatePending)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		if list == nil {
-			list = []modid.Account{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"accounts": list})
+		page := paginateSlice(list, limit, offset)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"accounts": page,
+			"total":    len(list),
+			"limit":    limit,
+			"offset":   offset,
+		})
 	}))
 
 	mux.HandleFunc("POST /admin/accounts/{id}/approve", withScope(func(w http.ResponseWriter, r *http.Request, _ scope.ScopeBinding) {
@@ -276,7 +364,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 		var req struct {
 			Reason string `json:"reason"`
 		}
-		_ = decode(r, &req)
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
 		acc, err := opts.Service.RejectAccount(r.Context(), opts.Authorizer, r.PathValue("id"), req.Reason)
 		if err != nil {
 			writeError(w, err)
@@ -289,7 +380,10 @@ func NewHandler(opts Options) (http.Handler, error) {
 		var req struct {
 			Reason string `json:"reason"`
 		}
-		_ = decode(r, &req)
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
 		acc, err := opts.Service.SuspendAccount(r.Context(), opts.Authorizer, r.PathValue("id"), req.Reason)
 		if err != nil {
 			writeError(w, err)
@@ -356,21 +450,42 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, modid.ErrInvalid):
 		status = http.StatusBadRequest
 		code = modid.ErrInvalid.Error()
-	case errors.Is(err, modid.ErrInvalidCredentials), errors.Is(err, modid.ErrSessionRevoked), errors.Is(err, modid.ErrRefreshReplay), errors.Is(err, modid.ErrInvalidTOTP):
+	case errors.Is(err, modid.ErrInvalidCredentials):
 		status = http.StatusUnauthorized
-		code = err.Error()
+		code = modid.ErrInvalidCredentials.Error()
+	case errors.Is(err, modid.ErrSessionRevoked):
+		status = http.StatusUnauthorized
+		code = modid.ErrSessionRevoked.Error()
+	case errors.Is(err, modid.ErrRefreshReplay):
+		status = http.StatusUnauthorized
+		code = modid.ErrRefreshReplay.Error()
+	case errors.Is(err, modid.ErrInvalidTOTP):
+		status = http.StatusUnauthorized
+		code = modid.ErrInvalidTOTP.Error()
 	case errors.Is(err, modid.ErrTOTPRequired):
 		status = http.StatusPreconditionRequired
 		code = modid.ErrTOTPRequired.Error()
-	case errors.Is(err, scope.ErrDenied), errors.Is(err, modid.ErrAccountPending), errors.Is(err, modid.ErrAccountSuspended), errors.Is(err, secid.ErrImpersonationDenied):
+	case errors.Is(err, secid.ErrImpersonationDenied):
 		status = http.StatusForbidden
-		code = err.Error()
+		code = secid.ErrImpersonationDenied.Error()
+	case errors.Is(err, modid.ErrAccountPending):
+		status = http.StatusForbidden
+		code = modid.ErrAccountPending.Error()
+	case errors.Is(err, modid.ErrAccountSuspended):
+		status = http.StatusForbidden
+		code = modid.ErrAccountSuspended.Error()
+	case errors.Is(err, scope.ErrDenied):
+		status = http.StatusForbidden
+		code = scope.ErrDenied.Error()
 	case errors.Is(err, modid.ErrNotFound):
 		status = http.StatusNotFound
 		code = modid.ErrNotFound.Error()
 	case errors.Is(err, modid.ErrConflict):
 		status = http.StatusConflict
 		code = modid.ErrConflict.Error()
+	case errors.Is(err, secid.ErrImpersonationAuditFailed):
+		status = http.StatusServiceUnavailable
+		code = secid.ErrImpersonationAuditFailed.Error()
 	}
 	writeJSON(w, status, map[string]string{"code": code})
 }

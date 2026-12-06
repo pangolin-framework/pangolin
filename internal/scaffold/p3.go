@@ -3,7 +3,6 @@ package scaffold
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 )
 
 type HTTPDoer interface {
@@ -46,7 +47,7 @@ func validModuleCandidates(p Project, self string) []string {
 		add("realtime")
 	}
 	for name := range p.Modules {
-		if name != "persistence" && name != "authorization" && name != "organization" && name != "realtime" {
+		if name != "persistence" && name != "authorization" && !(name == "organization" && p.Profile == "organization-enabled") && !(name == "realtime" && p.Realtime) {
 			add(name)
 		}
 	}
@@ -124,7 +125,7 @@ func (c CLI) writePresetModule(stage, name, preset string, p Project, dependenci
 				imports.WriteString("\t\"github.com/pangolin-framework/pangolin/modules/realtime\"\n")
 				continue
 			}
-			if dependency != "persistence" && dependency != "authorization" && dependency != "organization" && dependency != name && namePattern.MatchString(dependency) {
+			if dependency != "persistence" && dependency != "authorization" && !(dependency == "organization" && p.Profile == "organization-enabled") && dependency != name && namePattern.MatchString(dependency) {
 				imports.WriteString("\tm_" + dependency + " \"example.com/" + p.Name + "/modules/" + dependency + "\"\n")
 			}
 		}
@@ -136,7 +137,7 @@ func (c CLI) writePresetModule(stage, name, preset string, p Project, dependenci
 				moduleRefs.WriteString(", module.Of[realtime.Module]()")
 				continue
 			}
-			if dependency == "persistence" || dependency == "authorization" || dependency == "organization" {
+			if dependency == "persistence" || dependency == "authorization" || (dependency == "organization" && p.Profile == "organization-enabled") {
 				continue
 			}
 			if dependency != name && namePattern.MatchString(dependency) {
@@ -342,8 +343,12 @@ func TestServiceStatus(t *testing.T) {
 			refs.WriteString("module.Of[realtime.Module](),")
 			continue
 		}
+		if dependency == "organization" && p.Profile == "organization-enabled" {
+			framework = true
+			continue
+		}
 		switch dependency {
-		case "persistence", "authorization", "organization":
+		case "persistence", "authorization":
 			framework = true
 		case "bookstore":
 			continue
@@ -521,6 +526,9 @@ func regularProjectFile(path string) bool {
 }
 
 func (c CLI) checkRuntimeManifest(p Project) error {
+	if err := c.safeDirectory("framework"); err != nil {
+		return errors.New("bundled runtime missing")
+	}
 	if !regularProjectFile(filepath.Join(c.Dir, "framework", "go.mod")) {
 		return errors.New("bundled runtime missing")
 	}
@@ -528,7 +536,11 @@ func (c CLI) checkRuntimeManifest(p Project) error {
 	if err != nil || !strings.Contains(string(raw), "module github.com/pangolin-framework/pangolin") {
 		return errors.New("bundled runtime missing")
 	}
-	manifestRaw, err := os.ReadFile(filepath.Join(c.Dir, "runtime-manifest.json"))
+	manifestPath := filepath.Join(c.Dir, "runtime-manifest.json")
+	if !regularProjectFile(manifestPath) {
+		return errors.New("runtime manifest missing")
+	}
+	manifestRaw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return errors.New("runtime manifest missing")
 	}
@@ -537,10 +549,18 @@ func (c CLI) checkRuntimeManifest(p Project) error {
 		return errors.New("runtime manifest missing")
 	}
 	for path, expected := range manifest {
-		if !strings.HasPrefix(path, "framework/") || strings.Contains(path, "..") || filepath.IsAbs(path) {
+		if err := validateUpgradeRelativePath(path); err != nil {
 			return errors.New("invalid runtime manifest path")
 		}
-		raw, err = os.ReadFile(filepath.Join(c.Dir, filepath.FromSlash(path)))
+		relOS := filepath.FromSlash(path)
+		if err := c.safeDirectory(filepath.Dir(relOS)); err != nil {
+			return errors.New("invalid runtime manifest path")
+		}
+		fullPath := filepath.Join(c.Dir, relOS)
+		if !regularProjectFile(fullPath) {
+			return errors.New("bundled runtime checksum mismatch")
+		}
+		raw, err = os.ReadFile(fullPath)
 		if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != expected {
 			return errors.New("bundled runtime checksum mismatch")
 		}
@@ -623,7 +643,7 @@ func (c CLI) pingDatabase(ctx context.Context, dsn string) error {
 	if c.PingDatabase != nil {
 		return c.PingDatabase(ctx, dsn)
 	}
-	db, err := sql.Open("pgx", dsn)
+	db, err := openScaffoldSQL(dsn)
 	if err != nil {
 		return err
 	}
@@ -637,14 +657,15 @@ func (c CLI) readMigrationLedger(ctx context.Context, dsn string) ([]MigrationLe
 	if c.ReadMigrationLedger != nil {
 		return c.ReadMigrationLedger(ctx, dsn)
 	}
-	db, err := sql.Open("pgx", dsn)
+	db, err := openScaffoldSQL(dsn)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 	ledgerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := db.QueryContext(ledgerCtx, "SELECT version_id,is_applied FROM pangolin.goose_db_version ORDER BY id")
+	_, _, table := scaffoldSQLSpec(dsn)
+	rows, err := db.QueryContext(ledgerCtx, "SELECT version_id,is_applied FROM "+table+" ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -652,7 +673,12 @@ func (c CLI) readMigrationLedger(ctx context.Context, dsn string) ([]MigrationLe
 	entries := []MigrationLedgerEntry{}
 	for rows.Next() {
 		var entry MigrationLedgerEntry
-		if err = rows.Scan(&entry.Version, &entry.Applied); err != nil {
+		var rawApplied any
+		if err = rows.Scan(&entry.Version, &rawApplied); err != nil {
+			return nil, err
+		}
+		entry.Applied, err = dbport.ParseBool(rawApplied)
+		if err != nil {
 			return nil, err
 		}
 		entries = append(entries, entry)

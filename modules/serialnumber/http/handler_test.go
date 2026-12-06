@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
@@ -58,10 +60,19 @@ func TestSerialNumberHTTPHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth := fakeAuth{allow: map[string]bool{
-		serialnumber.PermissionRead:   true,
-		serialnumber.PermissionManage: true,
+		serialnumber.PermissionRead:         true,
+		serialnumber.PermissionManage:       true,
+		serialnumber.PermissionManageGlobal: true,
 	}}
 	h, err := snhttp.NewHandler(svc, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tenant-only manager without PermissionManageGlobal.
+	hTenantOnly, err := snhttp.NewHandler(svc, fakeAuth{allow: map[string]bool{
+		serialnumber.PermissionRead:   true,
+		serialnumber.PermissionManage: true,
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +182,7 @@ func TestSerialNumberHTTPHandler(t *testing.T) {
 		{http.MethodGet, "/serial-numbers/dispensers"},
 		{http.MethodGet, "/serial-numbers/dispensers/ord"},
 		{http.MethodPut, "/serial-numbers/dispensers/ord"},
+		{http.MethodPut, "/serial-numbers/dispensers/ord?layer=bogus"},
 		{http.MethodDelete, "/serial-numbers/dispensers/ord"},
 	} {
 		rr = httptest.NewRecorder()
@@ -179,4 +191,134 @@ func TestSerialNumberHTTPHandler(t *testing.T) {
 			t.Fatalf("%s %s expected 403, got %d", tc.method, tc.path, rr.Code)
 		}
 	}
+
+	// SN-1: Tenant user with only PermissionManage MUST be forbidden on ?layer=global.
+	rr = httptest.NewRecorder()
+	hTenantOnly.ServeHTTP(rr, scopedReq(t, http.MethodPut, "/serial-numbers/dispensers/ord?layer=global", defBody))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("tenant-only PUT ?layer=global expected 403, got %d %s", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	hTenantOnly.ServeHTTP(rr, scopedReq(t, http.MethodDelete, "/serial-numbers/dispensers/ord?layer=global", nil))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("tenant-only DELETE ?layer=global expected 403, got %d %s", rr.Code, rr.Body.String())
+	}
+	// Explicit ?layer=tenant succeeds for tenant-only manager, while unknown ?layer= returns 400.
+	rr = httptest.NewRecorder()
+	hTenantOnly.ServeHTTP(rr, scopedReq(t, http.MethodPut, "/serial-numbers/dispensers/ord?layer=tenant", defBody))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("tenant-only PUT ?layer=tenant expected 200, got %d %s", rr.Code, rr.Body.String())
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/serial-numbers/dispensers/ord?layer=bogus"},
+		{http.MethodDelete, "/serial-numbers/dispensers/ord?layer=GLOBAL"},
+	} {
+		rr = httptest.NewRecorder()
+		h.ServeHTTP(rr, scopedReq(t, tc.method, tc.path, defBody))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s expected 400, got %d %s", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// SN-2: Malformed / negative / zero pagination params return 400; MaxInt page returns 200 empty without panic.
+	for _, qs := range []string{
+		"page=abc",
+		"page=-1",
+		"page=0",
+		"page_size=abc",
+		"page_size=-5",
+		"page_size=0",
+	} {
+		rr = httptest.NewRecorder()
+		h.ServeHTTP(rr, scopedReq(t, http.MethodGet, "/serial-numbers/sources/branch/values?"+qs, nil))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("source values ?%s expected 400, got %d %s", qs, rr.Code, rr.Body.String())
+		}
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, http.MethodGet, "/serial-numbers/sources/branch/values?page=9223372036854775807&page_size=20", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("MaxInt page expected 200, got %d %s", rr.Code, rr.Body.String())
+	}
+	var vp serialnumber.ValuePage
+	if err := json.Unmarshal(rr.Body.Bytes(), &vp); err != nil || len(vp.Items) != 0 || vp.Total != 1 {
+		t.Fatalf("unexpected MaxInt page response: %+v err=%v", vp, err)
+	}
+
+	// SN-6: Request bodies exceeding 64 KiB are rejected with 413 Request Entity Too Large.
+	oversized := []byte(`{"name":"ord","displayName":"` + strings.Repeat("A", 65<<10) + `"}`)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/serial-numbers/validate"},
+		{http.MethodPut, "/serial-numbers/dispensers/ord"},
+	} {
+		rr = httptest.NewRecorder()
+		h.ServeHTTP(rr, scopedReq(t, tc.method, tc.path, oversized))
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized %s %s expected 413, got %d %s", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Sanitized HTTP error mapping: unscoped -> 403, internal errors -> 500 without leaking err.Error(),
+	// plus ErrOverflow/ErrInvalidValue/ErrUnknownSource mappings.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/serial-numbers/dispensers", nil))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("unscoped list expected 403, got %d", rr.Code)
+	}
+
+	errSources := serialnumber.NewValueSourceRegistry()
+	_ = errSources.RegisterContextValue("ov", "ov", errListSource{err: serialnumber.ErrOverflow})
+	_ = errSources.RegisterContextValue("iv", "iv", errListSource{err: serialnumber.ErrInvalidValue})
+	_ = errSources.RegisterContextValue("boom", "boom", errListSource{err: errors.New("secret-db-password-leak")})
+	errSvc, err := serialnumber.NewService(failingSettings{err: errors.New("secret-db-password-leak")}, fakeCounter{}, errSources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errH, err := snhttp.NewHandler(errSvc, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, path string
+		body         []byte
+		wantStatus   int
+	}{
+		{http.MethodGet, "/serial-numbers/sources/ov/values", nil, http.StatusConflict},
+		{http.MethodGet, "/serial-numbers/sources/iv/values", nil, http.StatusBadRequest},
+		{http.MethodGet, "/serial-numbers/sources/boom/values", nil, http.StatusInternalServerError},
+		{http.MethodGet, "/serial-numbers/dispensers", nil, http.StatusInternalServerError},
+		{http.MethodGet, "/serial-numbers/dispensers/ord", nil, http.StatusInternalServerError},
+		{http.MethodPut, "/serial-numbers/dispensers/ord", defBody, http.StatusInternalServerError},
+		{http.MethodDelete, "/serial-numbers/dispensers/ord", nil, http.StatusInternalServerError},
+	} {
+		rr = httptest.NewRecorder()
+		errH.ServeHTTP(rr, scopedReq(t, tc.method, tc.path, tc.body))
+		if rr.Code != tc.wantStatus {
+			t.Fatalf("%s %s expected %d, got %d %s", tc.method, tc.path, tc.wantStatus, rr.Code, rr.Body.String())
+		}
+		if strings.Contains(rr.Body.String(), "secret-db-password-leak") {
+			t.Fatalf("%s %s leaked raw internal error: %s", tc.method, tc.path, rr.Body.String())
+		}
+	}
+}
+
+type errListSource struct{ err error }
+
+func (e errListSource) Resolve(context.Context, map[string]string) (serialnumber.Value, error) {
+	return serialnumber.Value{}, e.err
+}
+func (e errListSource) List(context.Context, string, int, int) (serialnumber.ValuePage, error) {
+	return serialnumber.ValuePage{}, e.err
+}
+
+type failingSettings struct{ err error }
+
+func (f failingSettings) ReadDetailed(context.Context, []settings.Layer, string) (settings.DetailedSnapshot, error) {
+	return settings.DetailedSnapshot{}, f.err
+}
+func (f failingSettings) Put(context.Context, settings.Layer, string, json.RawMessage) (uint64, error) {
+	return 0, f.err
+}
+func (f failingSettings) Delete(context.Context, settings.Layer, string) (uint64, error) {
+	return 0, f.err
 }

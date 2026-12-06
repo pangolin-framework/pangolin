@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path"
 	"strings"
@@ -194,9 +195,54 @@ func NewRegistry(defaultProvider Provider, store MetadataStore, opts ...Registry
 	return r, nil
 }
 
+// CommittedTransitionStore is optionally implemented by MetadataStore backends
+// to atomically transition a blob from StateCommitted to StateDeleting,
+// returning ErrStateConflict if the blob is no longer committed.
+type CommittedTransitionStore interface {
+	MarkDeletingIfCommitted(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, error)
+}
+
+// ExpiredStagedClaimStore is optionally implemented by MetadataStore backends
+// to atomically transition an expired StateStaged row to StateDeleting before
+// CollectOrphans deletes physical bytes, preventing Commit vs GC races.
+type ExpiredStagedClaimStore interface {
+	ClaimExpiredStaged(ctx context.Context, id string, now time.Time) (bool, error)
+}
+
+func validContainerName(name string) bool {
+	if len(name) == 0 || len(name) > 128 || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validKeySegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." ||
+		strings.Contains(seg, "/") ||
+		strings.Contains(seg, "\\") ||
+		strings.Contains(seg, "..") ||
+		strings.ContainsRune(seg, 0) {
+		return false
+	}
+	return true
+}
+
 // Register declares a named container with its own provider or fallback binding.
 func (r *Registry) Register(cfg ContainerConfig) error {
-	if strings.TrimSpace(cfg.Name) != cfg.Name || cfg.Name == "" || strings.Contains(cfg.Name, "/") {
+	if !validContainerName(cfg.Name) {
 		return ErrInvalid
 	}
 	if cfg.MaxObjectBytes < 0 {
@@ -215,7 +261,7 @@ func (r *Registry) Register(cfg ContainerConfig) error {
 // explicitly registered, it resolves through the default fallback container
 // using defaultProvider and MultiTenant=true.
 func (r *Registry) Container(containerName string) (*Container, error) {
-	if strings.TrimSpace(containerName) != containerName || containerName == "" || strings.Contains(containerName, "/") {
+	if !validContainerName(containerName) {
 		return nil, ErrInvalid
 	}
 	r.mu.RLock()
@@ -264,16 +310,37 @@ func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, err
 	if limit <= 0 {
 		limit = 100
 	}
-	orphans, err := r.store.ListOrphans(ctx, r.now().UTC(), limit)
+	now := r.now().UTC()
+	orphans, err := r.store.ListOrphans(ctx, now, limit)
 	if err != nil {
 		return GCReport{}, err
 	}
 	rep := GCReport{Scanned: len(orphans)}
+	claimer, hasClaimer := r.store.(ExpiredStagedClaimStore)
 	for _, obj := range orphans {
 		c, err := r.Container(obj.Container)
 		if err != nil {
 			rep.Failed++
 			continue
+		}
+		if obj.State == StateStaged {
+			if hasClaimer {
+				claimed, err := claimer.ClaimExpiredStaged(ctx, obj.ID, now)
+				if err != nil {
+					rep.Failed++
+					continue
+				}
+				if !claimed {
+					// Concurrent Commit won or another GC worker already claimed it;
+					// never delete physical bytes.
+					continue
+				}
+			} else {
+				if _, err := r.store.MarkDeleting(ctx, obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID); err != nil {
+					rep.Failed++
+					continue
+				}
+			}
 		}
 		if err := c.provider.Delete(ctx, obj.StorageKey); err != nil && !errors.Is(err, ErrNotFound) {
 			rep.Failed++
@@ -295,6 +362,21 @@ type Container struct {
 	provider Provider
 }
 
+type boundedBuffer struct {
+	buf *bytes.Buffer
+	max int64
+	n   int64
+}
+
+func (w *boundedBuffer) Write(p []byte) (int, error) {
+	if w.max > 0 && int64(len(p)) > w.max-w.n {
+		return 0, ErrObjectTooLarge
+	}
+	n, err := w.buf.Write(p)
+	w.n += int64(n)
+	return n, err
+}
+
 func (c *Container) owner(ctx context.Context) (tenantID, scopeKind, scopeID string, err error) {
 	if !c.cfg.isMultiTenant() {
 		return "_host", "host", "_host", nil
@@ -302,6 +384,12 @@ func (c *Container) owner(ctx context.Context) (tenantID, scopeKind, scopeID str
 	b, ok := scope.Current(ctx)
 	if !ok {
 		return "", "", "", scope.ErrDenied
+	}
+	if b.Ref.TenantID == "_host" {
+		return "", "", "", ErrInvalid
+	}
+	if !validKeySegment(b.Ref.TenantID) || !validKeySegment(b.Ref.Kind) || !validKeySegment(b.Ref.ID) {
+		return "", "", "", ErrInvalid
 	}
 	return b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, nil
 }
@@ -318,22 +406,32 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 		return Object{}, err
 	}
 
-	// Read with optional size cap (buffering through SHA-256 so providers get exact size).
+	// Enforce max size before buffering when the reader exposes its length,
+	// and bound memory strictly via boundedBuffer while streaming.
+	if c.cfg.MaxObjectBytes > 0 {
+		if sized, ok := r.(interface{ Len() int }); ok && int64(sized.Len()) > c.cfg.MaxObjectBytes {
+			return Object{}, ErrObjectTooLarge
+		}
+	}
 	var buf bytes.Buffer
+	bw := &boundedBuffer{buf: &buf, max: c.cfg.MaxObjectBytes}
 	hasher := sha256.New()
 	reader := r
-	if c.cfg.MaxObjectBytes > 0 {
+	if c.cfg.MaxObjectBytes > 0 && c.cfg.MaxObjectBytes < math.MaxInt64 {
 		reader = io.LimitReader(r, c.cfg.MaxObjectBytes+1)
 	}
-	n, err := io.Copy(io.MultiWriter(&buf, hasher), reader)
+	n, err := io.Copy(io.MultiWriter(bw, hasher), reader)
 	if err != nil {
+		if errors.Is(err, ErrObjectTooLarge) {
+			return Object{}, ErrObjectTooLarge
+		}
 		return Object{}, err
 	}
 	if c.cfg.MaxObjectBytes > 0 && n > c.cfg.MaxObjectBytes {
 		return Object{}, ErrObjectTooLarge
 	}
 
-	// Quota gate against committed + staged bytes before writing to storage.
+	// Quota gate against committed + staged bytes before writing to storage (overflow-safe).
 	if c.cfg.QuotaFeature != "" && c.registry.quota != nil && c.cfg.isMultiTenant() {
 		limitBytes, err := c.registry.quota(ctx, tenantID, c.cfg.QuotaFeature)
 		if err != nil {
@@ -344,8 +442,10 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 			if err != nil {
 				return Object{}, err
 			}
-			if usage.CommittedBytes+usage.StagedBytes+n > limitBytes {
-				return Object{}, fmt.Errorf("%w: %d > %d", ErrQuotaExceeded, usage.CommittedBytes+usage.StagedBytes+n, limitBytes)
+			if usage.CommittedBytes > limitBytes ||
+				usage.StagedBytes > limitBytes-usage.CommittedBytes ||
+				n > limitBytes-usage.CommittedBytes-usage.StagedBytes {
+				return Object{}, fmt.Errorf("%w: quota limit %d exceeded", ErrQuotaExceeded, limitBytes)
 			}
 		}
 	}
@@ -424,7 +524,9 @@ func (c *Container) Provider() Provider { return c.provider }
 
 // Overwrite replaces an existing committed blob with new content. If an
 // OverwritePolicy is attached to the Registry and returns preserveOld=true,
-// the previous physical object is kept intact instead of marked deleting.
+// the previous physical object is kept intact until reclaimed (for example via
+// DeleteRecord after physical deletion). BeforeOverwrite executes before Commit
+// so failures clean up the staged replacement without leaking a committed blob.
 func (c *Container) Overwrite(ctx context.Context, existingID, logicalName, contentType string, r io.Reader) (Object, error) {
 	if ctx == nil || strings.TrimSpace(existingID) == "" || strings.TrimSpace(logicalName) == "" || r == nil {
 		return Object{}, ErrInvalid
@@ -444,23 +546,54 @@ func (c *Container) Overwrite(ctx context.Context, existingID, logicalName, cont
 	if err != nil {
 		return Object{}, err
 	}
-	replacement, err := c.Commit(ctx, staged.ID)
-	if err != nil {
-		return Object{}, err
+	cleanupStaged := func() {
+		_, _ = c.registry.store.MarkDeleting(ctx, staged.ID, c.cfg.Name, tenantID, scopeKind, scopeID)
 	}
 	preserveOld := false
 	if c.registry.overwritePolicy != nil {
-		preserveOld, err = c.registry.overwritePolicy.BeforeOverwrite(ctx, existing, replacement)
+		preserveOld, err = c.registry.overwritePolicy.BeforeOverwrite(ctx, existing, staged)
 		if err != nil {
+			cleanupStaged()
 			return Object{}, err
 		}
 	}
 	if !preserveOld {
-		if _, err := c.registry.store.MarkDeleting(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID); err != nil {
+		if tr, ok := c.registry.store.(CommittedTransitionStore); ok {
+			_, err = tr.MarkDeletingIfCommitted(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID)
+		} else {
+			_, err = c.registry.store.MarkDeleting(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID)
+		}
+		if err != nil {
+			cleanupStaged()
 			return Object{}, err
 		}
 	}
+	replacement, err := c.Commit(ctx, staged.ID)
+	if err != nil {
+		cleanupStaged()
+		return Object{}, err
+	}
 	return replacement, nil
+}
+
+// DeleteRecord removes the metadata record for id owned by the active scope
+// (used after external physical cleanup such as modules/objectversioning/blob
+// PruneCleanup so tenant quota is properly reclaimed). Returns nil if absent.
+func (c *Container) DeleteRecord(ctx context.Context, id string) error {
+	if ctx == nil || strings.TrimSpace(id) == "" {
+		return ErrInvalid
+	}
+	tenantID, scopeKind, scopeID, err := c.owner(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := c.registry.store.MarkDeleting(ctx, id, c.cfg.Name, tenantID, scopeKind, scopeID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return c.registry.store.DeleteRecord(ctx, id)
 }
 
 // MarkDeleting marks an object for deletion (safe inside a UOW transaction);
@@ -560,13 +693,13 @@ func (m *MemoryMetadataStore) Commit(_ context.Context, id, container, tenantID,
 	if !ok || obj.Container != container || obj.TenantID != tenantID || obj.ScopeKind != scopeKind || obj.ScopeID != scopeID {
 		return Object{}, ErrNotFound
 	}
-	if obj.State != StateStaged {
+	nowUTC := committedAt.UTC()
+	if obj.State != StateStaged || (obj.ExpiresAt != nil && !obj.ExpiresAt.UTC().After(nowUTC)) {
 		return Object{}, ErrStateConflict
 	}
 	obj.State = StateCommitted
 	obj.ExpiresAt = nil
-	t := committedAt.UTC()
-	obj.CommittedAt = &t
+	obj.CommittedAt = &nowUTC
 	m.objects[id] = obj
 	return obj, nil
 }
@@ -593,10 +726,39 @@ func (m *MemoryMetadataStore) MarkDeleting(_ context.Context, id, container, ten
 	return obj, nil
 }
 
+func (m *MemoryMetadataStore) MarkDeletingIfCommitted(_ context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[id]
+	if !ok || obj.Container != container || obj.TenantID != tenantID || obj.ScopeKind != scopeKind || obj.ScopeID != scopeID {
+		return Object{}, ErrNotFound
+	}
+	if obj.State != StateCommitted {
+		return Object{}, ErrStateConflict
+	}
+	obj.State = StateDeleting
+	m.objects[id] = obj
+	return obj, nil
+}
+
+func (m *MemoryMetadataStore) ClaimExpiredStaged(_ context.Context, id string, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[id]
+	if !ok || obj.State != StateStaged || obj.ExpiresAt == nil || now.UTC().Before(obj.ExpiresAt.UTC()) {
+		return false, nil
+	}
+	obj.State = StateDeleting
+	m.objects[id] = obj
+	return true, nil
+}
+
 func (m *MemoryMetadataStore) DeleteRecord(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.objects, id)
+	if obj, ok := m.objects[id]; ok && obj.State == StateDeleting {
+		delete(m.objects, id)
+	}
 	return nil
 }
 
@@ -635,6 +797,8 @@ func (m *MemoryMetadataStore) Usage(_ context.Context, container, tenantID strin
 }
 
 var (
-	_ Provider      = (*MemoryProvider)(nil)
-	_ MetadataStore = (*MemoryMetadataStore)(nil)
+	_ Provider                 = (*MemoryProvider)(nil)
+	_ MetadataStore            = (*MemoryMetadataStore)(nil)
+	_ CommittedTransitionStore = (*MemoryMetadataStore)(nil)
+	_ ExpiredStagedClaimStore  = (*MemoryMetadataStore)(nil)
 )

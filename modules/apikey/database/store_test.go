@@ -200,20 +200,20 @@ func TestStoreCRUDRotateRevokeTouchAndExpiryNotifications(t *testing.T) {
 
 	// Rotate with grace period, then rotate without grace period.
 	graceExp := now.Add(2 * time.Hour)
-	rot1, err := store.Rotate(ctx, t1, "ak_noexp", "pgak_rot1", apikey.HashSecret("sec-rot1"), apikey.HashSecret("sec-noexp"), &graceExp, now.Add(20*time.Minute))
+	rot1, err := store.Rotate(ctx, t1, "ak_noexp", apikey.HashSecret("sec-noexp"), "pgak_rot1", apikey.HashSecret("sec-rot1"), apikey.HashSecret("sec-noexp"), &graceExp, now.Add(20*time.Minute))
 	if err != nil || rot1.Prefix != "pgak_rot1" || rot1.PrevSecretHash != apikey.HashSecret("sec-noexp") || rot1.PrevExpiresAt == nil {
 		t.Fatalf("Rotate with grace = (%+v, %v)", rot1, err)
 	}
-	rot2, err := store.Rotate(ctx, t1, "ak_noexp", "pgak_rot2", apikey.HashSecret("sec-rot2"), "", nil, now.Add(25*time.Minute))
+	rot2, err := store.Rotate(ctx, t1, "ak_noexp", apikey.HashSecret("sec-rot1"), "pgak_rot2", apikey.HashSecret("sec-rot2"), "", nil, now.Add(25*time.Minute))
 	if err != nil || rot2.Prefix != "pgak_rot2" || rot2.PrevSecretHash != "" || rot2.PrevExpiresAt != nil {
 		t.Fatalf("Rotate without grace = (%+v, %v)", rot2, err)
 	}
 	// Rotate missing key returns ErrNotFound.
-	if _, err := store.Rotate(ctx, t1, "missing", "p", "h", "", nil, now); !errors.Is(err, apikey.ErrNotFound) {
+	if _, err := store.Rotate(ctx, t1, "missing", "exp", "p", "h", "", nil, now); !errors.Is(err, apikey.ErrNotFound) {
 		t.Fatalf("Rotate missing = %v, want ErrNotFound", err)
 	}
 	// Rotate with colliding secret_hash triggers DB exec error.
-	if _, err := store.Rotate(ctx, t1, "ak_noexp", "pgak_dup", k1.SecretHash, "", nil, now); err == nil {
+	if _, err := store.Rotate(ctx, t1, "ak_noexp", apikey.HashSecret("sec-rot2"), "pgak_dup", k1.SecretHash, "", nil, now); err == nil {
 		t.Fatalf("Rotate duplicate secret_hash succeeded, want error")
 	}
 
@@ -230,9 +230,9 @@ func TestStoreCRUDRotateRevokeTouchAndExpiryNotifications(t *testing.T) {
 	if err != nil || revKey.RevokedAt == nil || revKey.PrevSecretHash != "" || revKey.PrevExpiresAt != nil {
 		t.Fatalf("Revoke state mismatch: %+v, err=%v", revKey, err)
 	}
-	// Rotating an already revoked key returns ErrNotFound.
-	if _, err := store.Rotate(ctx, t1, "ak_1", "pgak_x", apikey.HashSecret("x"), "", nil, now); !errors.Is(err, apikey.ErrNotFound) {
-		t.Fatalf("Rotate revoked key = %v, want ErrNotFound", err)
+	// Rotating an already revoked key returns ErrRevoked.
+	if _, err := store.Rotate(ctx, t1, "ak_1", k1.SecretHash, "pgak_x", apikey.HashSecret("x"), "", nil, now); !errors.Is(err, apikey.ErrRevoked) {
+		t.Fatalf("Rotate revoked key = %v, want ErrRevoked", err)
 	}
 }
 
@@ -317,7 +317,7 @@ func TestStoreScanAndClosedDBErrorBranches(t *testing.T) {
 	if _, err := store.List(ctx, t1); err == nil {
 		t.Fatalf("List on closed DB succeeded")
 	}
-	if _, err := store.Rotate(ctx, t1, "any", "p", "h", "", nil, now); err == nil {
+	if _, err := store.Rotate(ctx, t1, "any", "exp", "p", "h", "", nil, now); err == nil {
 		t.Fatalf("Rotate on closed DB succeeded")
 	}
 	if err := store.Revoke(ctx, t1, "any", now); err == nil {

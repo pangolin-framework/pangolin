@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/nats-io/nats.go"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 )
 
 // LiveDelivery belongs to an independent consumer for one live node.
@@ -26,7 +26,7 @@ func (d LiveDelivery) Reject() error                 { return d.msg.Term() }
 type LiveSubscription struct {
 	broker *Broker
 	name   string
-	sub    *nats.Subscription
+	sub    pullSub
 	once   sync.Once
 	err    error
 }
@@ -78,7 +78,10 @@ func (s *LiveSubscription) Next(ctx context.Context) (LiveDelivery, error) {
 // by the caller that opened the Broker.
 func (s *LiveSubscription) Close(ctx context.Context) error {
 	s.once.Do(func() {
-		unsubscribe := s.sub.Unsubscribe()
+		var unsubscribe error
+		if s.sub != nil {
+			unsubscribe = s.sub.Unsubscribe()
+		}
 		remove := s.broker.js.DeleteConsumer(s.broker.stream, s.name, nats.Context(ctx))
 		if errors.Is(remove, nats.ErrConsumerNotFound) {
 			remove = nil

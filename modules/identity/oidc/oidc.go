@@ -10,11 +10,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -32,10 +35,18 @@ var (
 	ErrInvalid          = errors.New("OIDC_INVALID")
 	ErrProviderNotFound = errors.New("OIDC_PROVIDER_NOT_FOUND")
 	ErrProviderDisabled = errors.New("OIDC_PROVIDER_DISABLED")
+	ErrLinkNotFound     = errors.New("OIDC_LINK_NOT_FOUND")
 	ErrStateInvalid     = errors.New("OIDC_STATE_INVALID")
 	ErrTicketInvalid    = errors.New("OIDC_LINK_TICKET_INVALID")
 	ErrConflict         = errors.New("OIDC_CONFLICT")
 )
+
+const (
+	defaultMaxPendingStates  = 4096
+	defaultMaxPendingTickets = 4096
+)
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // ProviderConfig stores dynamic OIDC provider settings for one tenant.
 // ClientSecret is accepted on writes, encrypted at rest via EnvelopeEncryptor
@@ -64,6 +75,7 @@ type ExternalLink struct {
 	ExternalSubject string    `json:"external_subject"`
 	AccountID       string    `json:"account_id"`
 	Email           string    `json:"email,omitempty"`
+	SyncedRoles     []string  `json:"synced_roles,omitempty"`
 	LinkedAt        time.Time `json:"linked_at"`
 }
 
@@ -76,6 +88,7 @@ type Store interface {
 
 	GetLink(ctx context.Context, tenantID, providerID, subject string) (ExternalLink, error)
 	CreateLink(ctx context.Context, link ExternalLink) error
+	UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID, subject string, roles []string) error
 	ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error)
 	DeleteLink(ctx context.Context, tenantID, providerID, subject string) error
 }
@@ -97,13 +110,14 @@ const (
 
 // CallbackResult is returned by HandleCallback.
 type CallbackResult struct {
-	Status      CallbackStatus    `json:"status"`
-	Tokens      *modid.AuthTokens `json:"tokens,omitempty"`
-	LinkTicket  string            `json:"link_ticket,omitempty"`
-	ProviderID  string            `json:"provider_id,omitempty"`
-	Email       string            `json:"email,omitempty"`
-	DisplayName string            `json:"display_name,omitempty"`
-	Groups      []string          `json:"groups,omitempty"`
+	Status        CallbackStatus    `json:"status"`
+	Tokens        *modid.AuthTokens `json:"tokens,omitempty"`
+	LinkTicket    string            `json:"link_ticket,omitempty"`
+	ProviderID    string            `json:"provider_id,omitempty"`
+	Email         string            `json:"email,omitempty"`
+	EmailVerified bool              `json:"email_verified"`
+	DisplayName   string            `json:"display_name,omitempty"`
+	Groups        []string          `json:"groups,omitempty"`
 }
 
 type authPendingState struct {
@@ -115,25 +129,29 @@ type authPendingState struct {
 }
 
 type pendingLinkTicket struct {
-	TenantID    string
-	ProviderID  string
-	Subject     string
-	Email       string
-	DisplayName string
-	Groups      []string
-	ExpiresAt   time.Time
+	TenantID      string
+	ProviderID    string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	DisplayName   string
+	Groups        []string
+	ExpiresAt     time.Time
 }
 
 // Config configures the OIDC Service.
 type Config struct {
-	Store      Store
-	Identity   *modid.Service
-	Encryptor  keyring.EnvelopeEncryptor
-	RoleStore  policy.GrantStore
-	HTTPClient *http.Client
-	StateTTL   time.Duration
-	TicketTTL  time.Duration
-	Clock      func() time.Time
+	Store                           Store
+	Identity                        *modid.Service
+	Encryptor                       keyring.EnvelopeEncryptor
+	RoleStore                       policy.GrantStore
+	HTTPClient                      *http.Client
+	StateTTL                        time.Duration
+	TicketTTL                       time.Duration
+	MaxPendingStates                int
+	MaxPendingTickets               int
+	AllowInsecureLoopbackForTesting bool
+	Clock                           func() time.Time
 }
 
 // Service orchestrates OIDC Auth-Code + PKCE login, dynamic provider
@@ -151,13 +169,19 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, ErrInvalid
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+		cfg.HTTPClient = safeHTTPClient(cfg.AllowInsecureLoopbackForTesting)
 	}
 	if cfg.StateTTL <= 0 {
 		cfg.StateTTL = 10 * time.Minute
 	}
 	if cfg.TicketTTL <= 0 {
 		cfg.TicketTTL = 15 * time.Minute
+	}
+	if cfg.MaxPendingStates <= 0 {
+		cfg.MaxPendingStates = defaultMaxPendingStates
+	}
+	if cfg.MaxPendingTickets <= 0 {
+		cfg.MaxPendingTickets = defaultMaxPendingTickets
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
@@ -167,6 +191,94 @@ func NewService(cfg Config) (*Service, error) {
 		states:  map[string]authPendingState{},
 		tickets: map[string]pendingLinkTicket{},
 	}, nil
+}
+
+func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return allowLoopback
+	}
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if cgnatPrefix.Contains(ip) {
+		return false
+	}
+	return true
+}
+
+func validateProviderURL(raw string, allowLoopback bool) error {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("%w: invalid provider url", ErrInvalid)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("%w: invalid provider url", ErrInvalid)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return fmt.Errorf("%w: invalid provider url host", ErrInvalid)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	isLocalHost := host == "localhost" || strings.HasSuffix(host, ".localhost")
+	ip, ipErr := netip.ParseAddr(host)
+	isLoopbackHost := isLocalHost || (ipErr == nil && ip.Unmap().IsLoopback())
+
+	switch scheme {
+	case "https":
+	case "http":
+		if !allowLoopback || !isLoopbackHost {
+			return fmt.Errorf("%w: provider url must use https", ErrInvalid)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported url scheme %q", ErrInvalid, u.Scheme)
+	}
+	if isLocalHost && !allowLoopback {
+		return fmt.Errorf("%w: loopback host not allowed", ErrInvalid)
+	}
+	if ipErr == nil && !isAllowedRemoteIP(ip, allowLoopback) {
+		return fmt.Errorf("%w: non-public ip host not allowed", ErrInvalid)
+	}
+	return nil
+}
+
+func safeHTTPClient(allowLoopback bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid dial address", ErrInvalid)
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("%w: no ips resolved for %q", ErrInvalid, host)
+			}
+			for _, ip := range ips {
+				if !isAllowedRemoteIP(ip, allowLoopback) {
+					return nil, fmt.Errorf("%w: blocked remote ip %s", ErrInvalid, ip)
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("%w: too many redirects", ErrInvalid)
+			}
+			return validateProviderURL(req.URL.String(), allowLoopback)
+		},
+	}
 }
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
@@ -186,6 +298,12 @@ func (s *Service) UpsertProvider(ctx context.Context, p ProviderConfig) (Provide
 	p.RedirectURL = strings.TrimSpace(p.RedirectURL)
 	if p.TenantID == "" || p.ID == "" || p.Name == "" || p.IssuerURL == "" || p.ClientID == "" || p.RedirectURL == "" {
 		return ProviderConfig{}, ErrInvalid
+	}
+	if err := validateProviderURL(p.IssuerURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+		return ProviderConfig{}, err
+	}
+	if err := validateProviderURL(p.RedirectURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+		return ProviderConfig{}, err
 	}
 	if len(p.Scopes) == 0 {
 		p.Scopes = []string{gooidc.ScopeOpenID, "email", "profile"}
@@ -248,18 +366,32 @@ func (s *Service) BeginAuth(ctx context.Context, tenantID, providerID string) (A
 	if err != nil {
 		return AuthStartResult{}, err
 	}
-	state := randomToken(24)
-	nonce := randomToken(24)
+	if err := validateProviderURL(provider.Endpoint().AuthURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+		return AuthStartResult{}, err
+	}
+	state, err := randomToken(24)
+	if err != nil {
+		return AuthStartResult{}, err
+	}
+	nonce, err := randomToken(24)
+	if err != nil {
+		return AuthStartResult{}, err
+	}
 	verifier := oauth2.GenerateVerifier()
 
+	now := s.now()
 	s.mu.Lock()
-	s.pruneExpiredLocked(s.now())
+	s.pruneExpiredLocked(now)
+	if len(s.states) >= s.cfg.MaxPendingStates {
+		s.mu.Unlock()
+		return AuthStartResult{}, fmt.Errorf("%w: pending auth state capacity exceeded", ErrConflict)
+	}
 	s.states[state] = authPendingState{
 		TenantID:     tenantID,
 		ProviderID:   providerID,
 		Nonce:        nonce,
 		CodeVerifier: verifier,
-		ExpiresAt:    s.now().Add(s.cfg.StateTTL),
+		ExpiresAt:    now.Add(s.cfg.StateTTL),
 	}
 	s.mu.Unlock()
 
@@ -311,6 +443,9 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 	if err != nil {
 		return CallbackResult{}, err
 	}
+	if err := validateProviderURL(provider.Endpoint().TokenURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+		return CallbackResult{}, err
+	}
 	oauthCfg := &oauth2.Config{
 		ClientID:     p.ClientID,
 		ClientSecret: string(secretPlain),
@@ -340,12 +475,23 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 		return CallbackResult{}, err
 	}
 	email := extractStringClaim(rawClaims, "email")
+	emailVerified := extractBoolClaim(rawClaims, "email_verified")
 	displayName := extractStringClaim(rawClaims, "name")
 	groups := extractStringSliceClaim(rawClaims, p.GroupClaim)
 
 	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, idToken.Subject)
 	if err == nil {
-		if err := s.syncGroupRoles(ctx, p, link.AccountID, groups); err != nil {
+		acc, err := s.cfg.Identity.GetAccount(ctx, tenantID, link.AccountID)
+		if err != nil {
+			return CallbackResult{}, err
+		}
+		switch acc.State {
+		case modid.StatePending:
+			return CallbackResult{}, modid.ErrAccountPending
+		case modid.StateSuspended, modid.StateRejected:
+			return CallbackResult{}, modid.ErrAccountSuspended
+		}
+		if err := s.syncGroupRoles(ctx, p, link, groups); err != nil {
 			return CallbackResult{}, err
 		}
 		tokens, err := s.cfg.Identity.IssueTokensForExternalLogin(ctx, tenantID, link.AccountID, providerID, clientIP, userAgent)
@@ -353,37 +499,51 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 			return CallbackResult{}, err
 		}
 		return CallbackResult{
-			Status:      CallbackAuthenticated,
-			Tokens:      &tokens,
-			ProviderID:  providerID,
-			Email:       email,
-			DisplayName: displayName,
-			Groups:      groups,
+			Status:        CallbackAuthenticated,
+			Tokens:        &tokens,
+			ProviderID:    providerID,
+			Email:         email,
+			EmailVerified: emailVerified,
+			DisplayName:   displayName,
+			Groups:        groups,
 		}, nil
+	}
+	if !errors.Is(err, ErrLinkNotFound) {
+		return CallbackResult{}, err
 	}
 
 	// Unbound external subject: issue short-lived LinkTicket for create/bind flow.
-	ticket := "olt_" + randomToken(24)
+	rawTicket, err := randomToken(24)
+	if err != nil {
+		return CallbackResult{}, err
+	}
+	ticket := "olt_" + rawTicket
 	s.mu.Lock()
 	s.pruneExpiredLocked(now)
+	if len(s.tickets) >= s.cfg.MaxPendingTickets {
+		s.mu.Unlock()
+		return CallbackResult{}, fmt.Errorf("%w: pending link ticket capacity exceeded", ErrConflict)
+	}
 	s.tickets[ticket] = pendingLinkTicket{
-		TenantID:    tenantID,
-		ProviderID:  providerID,
-		Subject:     idToken.Subject,
-		Email:       email,
-		DisplayName: displayName,
-		Groups:      groups,
-		ExpiresAt:   now.Add(s.cfg.TicketTTL),
+		TenantID:      tenantID,
+		ProviderID:    providerID,
+		Subject:       idToken.Subject,
+		Email:         email,
+		EmailVerified: emailVerified,
+		DisplayName:   displayName,
+		Groups:        groups,
+		ExpiresAt:     now.Add(s.cfg.TicketTTL),
 	}
 	s.mu.Unlock()
 
 	return CallbackResult{
-		Status:      CallbackUnbound,
-		LinkTicket:  ticket,
-		ProviderID:  providerID,
-		Email:       email,
-		DisplayName: displayName,
-		Groups:      groups,
+		Status:        CallbackUnbound,
+		LinkTicket:    ticket,
+		ProviderID:    providerID,
+		Email:         email,
+		EmailVerified: emailVerified,
+		DisplayName:   displayName,
+		Groups:        groups,
 	}, nil
 }
 
@@ -398,55 +558,87 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 	if err != nil {
 		return modid.AuthTokens{}, modid.Account{}, err
 	}
+	if !p.Enabled {
+		return modid.AuthTokens{}, modid.Account{}, ErrProviderDisabled
+	}
 	acc, err := s.cfg.Identity.CreateExternalAccount(ctx, t.TenantID, t.Email, username, t.DisplayName)
 	if err != nil {
 		return modid.AuthTokens{}, modid.Account{}, err
 	}
-	if err := s.cfg.Store.CreateLink(ctx, ExternalLink{
+	if acc.State != modid.StateActive {
+		return modid.AuthTokens{}, acc, modid.ErrAccountPending
+	}
+	link := ExternalLink{
 		TenantID:        t.TenantID,
 		ProviderID:      t.ProviderID,
 		ExternalSubject: t.Subject,
 		AccountID:       acc.ID,
 		Email:           t.Email,
 		LinkedAt:        s.now(),
-	}); err != nil {
+	}
+	if err := s.cfg.Store.CreateLink(ctx, link); err != nil {
 		return modid.AuthTokens{}, modid.Account{}, err
 	}
-	if err := s.syncGroupRoles(ctx, p, acc.ID, t.Groups); err != nil {
+	if err := s.syncGroupRoles(ctx, p, link, t.Groups); err != nil {
 		return modid.AuthTokens{}, acc, err
-	}
-	if acc.State != modid.StateActive {
-		return modid.AuthTokens{}, acc, modid.ErrAccountPending
 	}
 	tokens, err := s.cfg.Identity.IssueTokensForExternalLogin(ctx, t.TenantID, acc.ID, t.ProviderID, clientIP, userAgent)
 	return tokens, acc, err
 }
 
 // CompleteUnboundBind consumes linkTicket, binds the external identity to an
-// existing active panGOlin accountID, syncs group roles, and issues tokens.
+// existing active panGOlin accountID owned by the authenticated caller with a
+// verified matching email, syncs group roles, and issues tokens.
 func (s *Service) CompleteUnboundBind(ctx context.Context, tenantID, linkTicket, accountID, clientIP, userAgent string) (modid.AuthTokens, error) {
+	if ctx == nil || strings.TrimSpace(accountID) == "" {
+		return modid.AuthTokens{}, ErrInvalid
+	}
+	if secid.IsImpersonating(ctx) {
+		return modid.AuthTokens{}, secid.ErrImpersonationDenied
+	}
+	b, ok := scope.Current(ctx)
+	if !ok || b.Ref.TenantID != tenantID || b.Principal.Kind != secid.PrincipalUser || b.Principal.ID != accountID {
+		return modid.AuthTokens{}, scope.ErrDenied
+	}
 	t, err := s.consumeTicket(tenantID, linkTicket)
 	if err != nil {
 		return modid.AuthTokens{}, err
+	}
+	if !t.EmailVerified || strings.TrimSpace(t.Email) == "" {
+		return modid.AuthTokens{}, fmt.Errorf("%w: verified external email is required to bind account", ErrInvalid)
 	}
 	p, err := s.cfg.Store.GetProvider(ctx, t.TenantID, t.ProviderID)
 	if err != nil {
 		return modid.AuthTokens{}, err
 	}
-	if _, err := s.cfg.Identity.GetAccount(ctx, t.TenantID, accountID); err != nil {
+	if !p.Enabled {
+		return modid.AuthTokens{}, ErrProviderDisabled
+	}
+	acc, err := s.cfg.Identity.GetAccount(ctx, t.TenantID, accountID)
+	if err != nil {
 		return modid.AuthTokens{}, err
 	}
-	if err := s.cfg.Store.CreateLink(ctx, ExternalLink{
+	switch acc.State {
+	case modid.StatePending:
+		return modid.AuthTokens{}, modid.ErrAccountPending
+	case modid.StateSuspended, modid.StateRejected:
+		return modid.AuthTokens{}, modid.ErrAccountSuspended
+	}
+	if !strings.EqualFold(strings.TrimSpace(acc.Email), strings.TrimSpace(t.Email)) {
+		return modid.AuthTokens{}, scope.ErrDenied
+	}
+	link := ExternalLink{
 		TenantID:        t.TenantID,
 		ProviderID:      t.ProviderID,
 		ExternalSubject: t.Subject,
 		AccountID:       accountID,
 		Email:           t.Email,
 		LinkedAt:        s.now(),
-	}); err != nil {
+	}
+	if err := s.cfg.Store.CreateLink(ctx, link); err != nil {
 		return modid.AuthTokens{}, err
 	}
-	if err := s.syncGroupRoles(ctx, p, accountID, t.Groups); err != nil {
+	if err := s.syncGroupRoles(ctx, p, link, t.Groups); err != nil {
 		return modid.AuthTokens{}, err
 	}
 	return s.cfg.Identity.IssueTokensForExternalLogin(ctx, t.TenantID, accountID, t.ProviderID, clientIP, userAgent)
@@ -464,12 +656,15 @@ func (s *Service) consumeTicket(tenantID, ticket string) (pendingLinkTicket, err
 	return t, nil
 }
 
-func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, accountID string, groups []string) error {
-	if s.cfg.RoleStore == nil || len(p.GroupRoleMap) == 0 {
+func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link ExternalLink, groups []string) error {
+	if s.cfg.RoleStore == nil {
+		return nil
+	}
+	if len(p.GroupRoleMap) == 0 && len(link.SyncedRoles) == 0 {
 		return nil
 	}
 	tenantScope := scope.ScopeRef{TenantID: p.TenantID, Kind: "tenant", ID: p.TenantID}
-	principal := scope.PrincipalRef{Kind: "user", ID: accountID}
+	principal := scope.PrincipalRef{Kind: "user", ID: link.AccountID}
 
 	desired := map[string]bool{}
 	for _, g := range groups {
@@ -483,11 +678,29 @@ func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, accountI
 			managedRoles[roleID] = true
 		}
 	}
+	for _, roleID := range link.SyncedRoles {
+		if roleID != "" {
+			managedRoles[roleID] = true
+		}
+	}
 	current, err := s.cfg.RoleStore.PrincipalRoleIDs(ctx, tenantScope, principal)
 	if err != nil {
 		return err
 	}
+	// Unassign removed or unmapped OIDC roles BEFORE assigning newly granted ones.
+	for _, roleID := range current {
+		if managedRoles[roleID] && !desired[roleID] {
+			if err := s.cfg.RoleStore.UnassignRole(ctx, tenantScope, principal, roleID); err != nil {
+				return err
+			}
+		}
+	}
+	desiredList := make([]string, 0, len(desired))
 	for roleID := range desired {
+		desiredList = append(desiredList, roleID)
+	}
+	slices.Sort(desiredList)
+	for _, roleID := range desiredList {
 		if !slices.Contains(current, roleID) {
 			if err := s.cfg.RoleStore.AssignRole(ctx, policy.RoleAssignment{
 				Scope:     tenantScope,
@@ -498,14 +711,7 @@ func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, accountI
 			}
 		}
 	}
-	for _, roleID := range current {
-		if managedRoles[roleID] && !desired[roleID] {
-			if err := s.cfg.RoleStore.UnassignRole(ctx, tenantScope, principal, roleID); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return s.cfg.Store.UpdateLinkSyncedRoles(ctx, link.TenantID, link.ProviderID, link.ExternalSubject, desiredList)
 }
 
 func (s *Service) pruneExpiredLocked(now time.Time) {
@@ -519,6 +725,18 @@ func (s *Service) pruneExpiredLocked(now time.Time) {
 			delete(s.tickets, k)
 		}
 	}
+}
+
+func extractBoolClaim(claims map[string]json.RawMessage, key string) bool {
+	raw, ok := claims[key]
+	if !ok {
+		return false
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return false
+	}
+	return b
 }
 
 func extractStringClaim(claims map[string]json.RawMessage, key string) string {
@@ -550,14 +768,10 @@ func extractStringSliceClaim(claims map[string]json.RawMessage, key string) []st
 	return nil
 }
 
-func randomToken(nBytes int) string {
+func randomToken(nBytes int) (string, error) {
 	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func randomHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }

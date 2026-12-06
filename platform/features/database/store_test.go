@@ -85,3 +85,98 @@ func TestSQLiteEditionsStore(t *testing.T) {
 		t.Fatal("edition should be deleted")
 	}
 }
+
+func TestSQLiteEditionsCodeCollisionTrimmingAndConcurrency(t *testing.T) {
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "editions_conc.db"),
+		MaxOpen: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"features": featdb.MigrationsFor(dialect.Engine),
+	}), 4700002, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "features", Directory: "features"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := featdb.NewStore(res.Pool(), dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Trimmed IDs work identically across write/read/assign/override/delete.
+	if err := store.UpsertEdition(ctx, features.Edition{
+		ID: "  ed-1  ", Code: "  starter  ", DisplayName: "Starter",
+		Features: map[string]string{"f1": "v1", "f2": "v2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertEdition(ctx, features.Edition{
+		ID: "ed-2", Code: "starter", DisplayName: "Collision",
+	}); !errors.Is(err, features.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on duplicate code, got %v", err)
+	}
+	ed, found, err := store.GetEdition(ctx, "ed-1")
+	if err != nil || !found || ed.ID != "ed-1" || ed.Code != "starter" || len(ed.Features) != 2 {
+		t.Fatalf("unexpected GetEdition: %+v found=%v err=%v", ed, found, err)
+	}
+	if err := store.AssignTenantEdition(ctx, " t1 ", " ed-1 "); err != nil {
+		t.Fatal(err)
+	}
+	if gotID, ok, err := store.GetTenantEdition(ctx, "t1"); err != nil || !ok || gotID != "ed-1" {
+		t.Fatalf("trimmed GetTenantEdition: %q %v %v", gotID, ok, err)
+	}
+
+	// Barrier concurrency: concurrent UpsertEdition + GetEdition + ListEditions never observe torn feature sets.
+	start := make(chan struct{})
+	errCh := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		go func(idx int) {
+			<-start
+			for j := 0; j < 10; j++ {
+				if idx%2 == 0 {
+					_ = store.UpsertEdition(ctx, features.Edition{
+						ID: "ed-1", Code: "starter", DisplayName: "Starter",
+						Features: map[string]string{"f1": "v1", "f2": "v2"},
+					})
+				} else {
+					e, ok, err := store.GetEdition(ctx, "ed-1")
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if ok && len(e.Features) != 2 {
+						errCh <- errors.New("torn edition features snapshot")
+						return
+					}
+					list, err := store.ListEditions(ctx)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					for _, item := range list {
+						if item.ID == "ed-1" && len(item.Features) != 2 {
+							errCh <- errors.New("torn list editions features snapshot")
+							return
+						}
+					}
+				}
+			}
+			errCh <- nil
+		}(i)
+	}
+	close(start)
+	for i := 0; i < 4; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

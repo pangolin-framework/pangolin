@@ -22,6 +22,7 @@ type fakePGState struct {
 	held        map[int64]int // advKey -> connID
 	fences      map[string]int64
 	nextConnID  int
+	closedConns int
 	failAcquire error
 	failRenew   error
 	failUnlock  error
@@ -47,6 +48,7 @@ func (c *fakePGConn) Begin() (driver.Tx, error)           { return nil, errors.N
 func (c *fakePGConn) Close() error {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
+	c.state.closedConns++
 	for k, owner := range c.state.held {
 		if owner == c.id {
 			delete(c.state.held, k)
@@ -254,16 +256,31 @@ func TestPostgresLockerErrorsAndDefaultFencing(t *testing.T) {
 	if err := lease.Release(nil); !errors.Is(err, lock.ErrInvalid) {
 		t.Fatalf("nil ctx release: %v", err)
 	}
-	if err := lease.Release(cancelled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled release: %v", err)
+	// Release with a canceled context MUST still unlock via context.WithoutCancel!
+	if err := lease.Release(cancelled); err != nil {
+		t.Fatalf("cancelled release should still unlock cleanly, got %v", err)
+	}
+	// Re-acquire immediately proves no lock leaked after canceled release.
+	leaseRe, err := l.Acquire(ctx, "default-fence", time.Minute)
+	if err != nil {
+		t.Fatalf("lock leaked after cancelled release: %v", err)
 	}
 
-	// Unlock false maps to ErrLeaseLost.
+	// Unlock false maps to ErrLeaseLost AND discards the connection (ErrBadConn).
+	st.mu.Lock()
+	closedBefore := st.closedConns
 	st.unlockFalse = true
-	if err := lease.Release(ctx); !errors.Is(err, lock.ErrLeaseLost) {
+	st.mu.Unlock()
+	if err := leaseRe.Release(ctx); !errors.Is(err, lock.ErrLeaseLost) {
 		t.Fatalf("expected ErrLeaseLost on unlock=false, got %v", err)
 	}
+	st.mu.Lock()
+	closedAfter := st.closedConns
 	st.unlockFalse = false
+	st.mu.Unlock()
+	if closedAfter <= closedBefore {
+		t.Fatalf("expected connection discarded via ErrBadConn on unlock=false (before=%d after=%d)", closedBefore, closedAfter)
+	}
 
 	// FencingSource failure unlocks and returns error.
 	boom := errors.New("fence error")
@@ -278,15 +295,88 @@ func TestPostgresLockerErrorsAndDefaultFencing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lock leaked after fencing failure: %v", err)
 	}
+	st.mu.Lock()
+	closedBefore = st.closedConns
 	st.failUnlock = errors.New("unlock err")
+	st.mu.Unlock()
 	if err := leaseAfter.Release(ctx); err == nil {
 		t.Fatal("expected unlock error")
 	}
+	st.mu.Lock()
+	closedAfter = st.closedConns
 	st.failUnlock = nil
+	st.mu.Unlock()
+	if closedAfter <= closedBefore {
+		t.Fatalf("expected connection discarded via ErrBadConn on unlock error (before=%d after=%d)", closedBefore, closedAfter)
+	}
 
 	st.failAcquire = errors.New("acquire err")
 	if _, err := l.Acquire(ctx, "fail-acq", time.Minute); err == nil {
 		t.Fatal("expected acquire error")
+	}
+}
+
+func TestPostgresLockerTTLExpiryTimerAndValidation(t *testing.T) {
+	db, _ := openFakePG(t)
+	db.SetMaxOpenConns(1) // Pool of 1 proves dropped lease doesn't exhaust pool!
+	l, err := New(db, WithKeyPrefix("ttl-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1. Dropped lease auto-releases on TTL timer expiry without deadlocking pool.
+	l1, err := l.Acquire(ctx, "dropped", 30*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait for expiration timer to fire and return connection to pool.
+	time.Sleep(90 * time.Millisecond)
+	l2, err := l.Acquire(ctx, "dropped", 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected re-acquire after timer expiry, got %v", err)
+	}
+	if err := l1.Renew(ctx, time.Second); !errors.Is(err, lock.ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost on expired l1.Renew, got %v", err)
+	}
+	if err := l1.Release(ctx); !errors.Is(err, lock.ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost on first l1.Release after timer expiry, got %v", err)
+	}
+	if err := l1.Release(ctx); err != nil {
+		t.Fatalf("expected idempotent nil on second l1.Release, got %v", err)
+	}
+
+	// 2. Renew resets expiration timer so lease stays alive past original TTL.
+	if err := l2.Renew(ctx, 250*time.Millisecond); err != nil {
+		t.Fatalf("renew failed: %v", err)
+	}
+	_ = l2.Release(ctx)
+
+	// 3. AdvisoryKey length-prefixed SHA-256 prevents boundary ambiguity.
+	if AdvisoryKey("a\x00b", "c") == AdvisoryKey("a", "b\x00c") {
+		t.Fatal("length-prefixed SHA-256 should prevent NUL boundary collision")
+	}
+	if AdvisoryKey("ab", "c") == AdvisoryKey("a", "bc") {
+		t.Fatal("length-prefixed SHA-256 should prevent concatenation collision")
+	}
+
+	// 4. TableFencing rejects invalid/malicious table identifiers.
+	for _, bad := range []string{
+		"",
+		"a.b.c",
+		"fences; DROP TABLE users",
+		"1invalid",
+		"schema.1bad",
+		"schema.\"quoted\"",
+		" a.b",
+		"a.",
+		".b",
+		strings.Repeat("a", 64),
+	} {
+		fn := TableFencing(bad)
+		if _, err := fn(ctx, nil, "k"); !errors.Is(err, lock.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for TableFencing(%q), got %v", bad, err)
+		}
 	}
 }
 

@@ -39,12 +39,12 @@ func (f *fakeOutbox) Publish(_ context.Context, ev any) error {
 
 func openWF(t *testing.T) (*wfdb.Store, uow.UnitOfWorkManager, func()) {
 	t.Helper()
-	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "wf.db"), MaxOpen: 2})
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "wf.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", MaxOpen: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := res.Dialect()
-	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wf": wfdb.MigrationsFor(d.Engine)}), 4800005, 5000000)
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wf": wfdb.MigrationsFor(d.Engine)}), 4800011, 5000000)
 	if err != nil {
 		res.Pool().Close()
 		t.Fatal(err)

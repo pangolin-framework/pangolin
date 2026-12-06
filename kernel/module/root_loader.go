@@ -147,14 +147,7 @@ func derivedModuleName(instanceType reflect.Type, declared string) string {
 		return name
 	}
 	if pkg := instanceType.PkgPath(); pkg != "" && instanceType.Name() != "" {
-		qualified := pkg + "." + instanceType.Name()
-		// reflect renders instantiated generics with their type arguments
-		// (pkg.Generic[int]); keep that identity so distinct instantiations
-		// derive distinct, collision-safe names.
-		if display := instanceType.String(); len(display) > len(qualified) {
-			qualified += display[len(qualified):]
-		}
-		return qualified
+		return pkg + "." + instanceType.Name()
 	}
 	// Unnamed or synthetic types keep reflect's rendering; the name-collision
 	// check rejects any resulting duplicate deterministically.

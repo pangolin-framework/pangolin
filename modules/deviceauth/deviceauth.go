@@ -31,12 +31,15 @@ import (
 var (
 	ErrInvalid        = errors.New("DEVICEAUTH_INVALID")
 	ErrNotFound       = errors.New("DEVICEAUTH_NOT_FOUND")
+	ErrConflict       = errors.New("DEVICEAUTH_CONFLICT")
 	ErrExpired        = errors.New("DEVICEAUTH_EXPIRED")
 	ErrRevoked        = errors.New("DEVICEAUTH_REVOKED")
 	ErrInvalidCode    = errors.New("DEVICEAUTH_INVALID_CONFIRM_CODE")
 	ErrInvalidSig     = errors.New("DEVICEAUTH_INVALID_SIGNATURE")
 	ErrReplayDetected = errors.New("DEVICEAUTH_REPLAY_DETECTED")
 )
+
+const defaultMaxConfirmAttempts = 5
 
 const (
 	PermissionManage = "deviceauth.devices.manage"
@@ -71,19 +74,32 @@ func PublicKeyFingerprint(pub ed25519.PublicKey) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
+// HashConfirmCode normalizes a confirmation code (trim, strip '-', uppercase)
+// and computes its SHA-256 hex digest for at-rest storage and constant-time comparison.
+func HashConfirmCode(code string) string {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(code), "-", ""))
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:])
+}
+
 // Registration tracks one pending browser-approved device enrollment.
 type Registration struct {
-	ID          string    `json:"id"`
-	TenantID    string    `json:"tenant_id"`
-	DeviceName  string    `json:"device_name"`
-	PublicKey   []byte    `json:"public_key"`
-	Fingerprint string    `json:"fingerprint"`
-	ConfirmCode string    `json:"confirm_code,omitempty"`
-	ApprovalURL string    `json:"approval_url"`
-	Status      string    `json:"status"` // "pending" | "approved" | "rejected"
-	DeviceID    string    `json:"device_id,omitempty"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	TenantID        string    `json:"tenant_id"`
+	DeviceName      string    `json:"device_name"`
+	PublicKey       []byte    `json:"public_key"`
+	Fingerprint     string    `json:"fingerprint"`
+	ConfirmCode     string    `json:"confirm_code,omitempty"`
+	ConfirmCodeHash string    `json:"-"`
+	FailedAttempts  int       `json:"-"`
+	ApprovalURL     string    `json:"approval_url"`
+	Status          string    `json:"status"` // "pending" | "approved" | "rejected"
+	DeviceID        string    `json:"device_id,omitempty"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // Device represents an approved Ed25519 client device bound to a principal and scope.
@@ -114,10 +130,11 @@ type Store interface {
 	GetRegistration(ctx context.Context, id string) (Registration, error)
 	ApproveRegistration(ctx context.Context, regID string, device Device) error
 	RejectRegistration(ctx context.Context, regID string) error
+	RecordFailedConfirmAttempt(ctx context.Context, regID string, maxAttempts int) error
 
 	GetDevice(ctx context.Context, deviceID string) (Device, error)
 	ListDevices(ctx context.Context, target scope.ScopeRef, owner scope.PrincipalRef) ([]Device, error)
-	RotateDeviceKey(ctx context.Context, deviceID string, newPub []byte, newFingerprint string, now time.Time) (Device, error)
+	RotateDeviceKey(ctx context.Context, deviceID, expectedFingerprint string, newPub []byte, newFingerprint string, now time.Time) (Device, error)
 	RevokeDevice(ctx context.Context, target scope.ScopeRef, deviceID string, now time.Time) error
 
 	CreateChallenge(ctx context.Context, ch Challenge) error
@@ -126,18 +143,20 @@ type Store interface {
 	// RecordRequestNonce atomically records (deviceID, nonce) if unused and returns
 	// true on first use or false if already seen (replay).
 	RecordRequestNonce(ctx context.Context, deviceID, nonce string, expiresAt time.Time) (bool, error)
+	PruneExpiredNonces(ctx context.Context, now time.Time) (int64, error)
 }
 
 // Config configures the Device Key Login Service.
 type Config struct {
-	Store           Store
-	ApprovalBaseURL string
-	RegistrationTTL time.Duration
-	ChallengeTTL    time.Duration
-	ReplayWindow    time.Duration
-	MaxBodyBytes    int64
-	Clock           func() time.Time
-	OnRevoked       func(ctx context.Context, tenantID, deviceID string)
+	Store              Store
+	ApprovalBaseURL    string
+	RegistrationTTL    time.Duration
+	ChallengeTTL       time.Duration
+	ReplayWindow       time.Duration
+	MaxBodyBytes       int64
+	MaxConfirmAttempts int
+	Clock              func() time.Time
+	OnRevoked          func(ctx context.Context, tenantID, deviceID string)
 }
 
 // Service implements browser-approved Ed25519 device registration, Challenge-Response
@@ -166,6 +185,9 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
+	}
+	if cfg.MaxConfirmAttempts <= 0 {
+		cfg.MaxConfirmAttempts = defaultMaxConfirmAttempts
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
@@ -216,18 +238,21 @@ func (s *Service) StartRegistration(ctx context.Context, req StartRegistrationRe
 
 	now := s.now()
 	reg := Registration{
-		ID:          id,
-		TenantID:    req.TenantID,
-		DeviceName:  req.DeviceName,
-		PublicKey:   append([]byte(nil), req.PublicKey...),
-		Fingerprint: fp,
-		ConfirmCode: confirmCode,
-		ApprovalURL: u.String(),
-		Status:      "pending",
-		ExpiresAt:   now.Add(s.cfg.RegistrationTTL),
-		CreatedAt:   now,
+		ID:              id,
+		TenantID:        req.TenantID,
+		DeviceName:      req.DeviceName,
+		PublicKey:       append([]byte(nil), req.PublicKey...),
+		Fingerprint:     fp,
+		ConfirmCode:     confirmCode,
+		ConfirmCodeHash: HashConfirmCode(confirmCode),
+		ApprovalURL:     u.String(),
+		Status:          "pending",
+		ExpiresAt:       now.Add(s.cfg.RegistrationTTL),
+		CreatedAt:       now,
 	}
-	if err := s.cfg.Store.CreateRegistration(ctx, reg); err != nil {
+	stored := reg
+	stored.ConfirmCode = ""
+	if err := s.cfg.Store.CreateRegistration(ctx, stored); err != nil {
 		return Registration{}, err
 	}
 	return reg, nil
@@ -236,13 +261,18 @@ func (s *Service) StartRegistration(ctx context.Context, req StartRegistrationRe
 // ApproveRegistration approves a pending registration inside the authenticated
 // user's trusted scope, checking the optional confirmation code and activating the device.
 func (s *Service) ApproveRegistration(ctx context.Context, authz policy.Authorizer, registrationID, confirmCode string) (Device, error) {
+	if secid.IsImpersonating(ctx) {
+		return Device{}, secid.ErrImpersonationDenied
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return Device{}, scope.ErrDenied
+	}
 	if authz != nil {
 		if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
 			return Device{}, err
 		}
-	}
-	b, ok := scope.Current(ctx)
-	if !ok {
+	} else if b.Principal.Kind != secid.PrincipalUser || strings.TrimSpace(b.Principal.ID) == "" {
 		return Device{}, scope.ErrDenied
 	}
 	reg, err := s.cfg.Store.GetRegistration(ctx, registrationID)
@@ -259,10 +289,16 @@ func (s *Service) ApproveRegistration(ctx context.Context, authz policy.Authoriz
 	if !reg.ExpiresAt.After(now) {
 		return Device{}, ErrExpired
 	}
-	if reg.ConfirmCode != "" {
-		want := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(reg.ConfirmCode), "-", ""))
-		got := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(confirmCode), "-", ""))
-		if subtle.ConstantTimeCompare([]byte(want), []byte(got)) != 1 {
+	wantHash := reg.ConfirmCodeHash
+	if wantHash == "" && reg.ConfirmCode != "" {
+		wantHash = HashConfirmCode(reg.ConfirmCode)
+	}
+	if wantHash != "" {
+		gotHash := HashConfirmCode(confirmCode)
+		if subtle.ConstantTimeCompare([]byte(wantHash), []byte(gotHash)) != 1 {
+			if err := s.cfg.Store.RecordFailedConfirmAttempt(ctx, reg.ID, s.cfg.MaxConfirmAttempts); err != nil {
+				return Device{}, err
+			}
 			return Device{}, ErrInvalidCode
 		}
 	}
@@ -288,11 +324,14 @@ func (s *Service) ApproveRegistration(ctx context.Context, authz policy.Authoriz
 }
 
 // PollRegistration checks the current status of a device registration.
+// Plaintext ConfirmCode is NEVER returned from PollRegistration.
 func (s *Service) PollRegistration(ctx context.Context, registrationID string) (Registration, error) {
 	reg, err := s.cfg.Store.GetRegistration(ctx, registrationID)
 	if err != nil {
 		return Registration{}, err
 	}
+	reg.ConfirmCode = ""
+	reg.ConfirmCodeHash = ""
 	if reg.Status == "pending" && !reg.ExpiresAt.After(s.now()) {
 		reg.Status = "expired"
 	}
@@ -405,7 +444,7 @@ func CanonicalHTTPPayload(method, requestURI string, body []byte, timestamp int6
 // SignHTTPRequest signs an outbound HTTP request with the device's Ed25519
 // private key (Method + URI + Body + Timestamp + Nonce) for calling management APIs.
 func SignHTTPRequest(req *http.Request, deviceID string, priv ed25519.PrivateKey, now time.Time) error {
-	if req == nil || deviceID == "" || len(priv) != ed25519.PrivateKeySize {
+	if req == nil || req.URL == nil || deviceID == "" || len(priv) != ed25519.PrivateKeySize {
 		return ErrInvalid
 	}
 	var body []byte
@@ -440,8 +479,13 @@ func SignHTTPRequest(req *http.Request, deviceID string, priv ed25519.PrivateKey
 // and Ed25519 signature over Method + URI + Body + Timestamp + Nonce), restores
 // r.Body for downstream handlers, and returns the verified Device.
 func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Device, error) {
-	if s == nil || r == nil || ctx == nil {
+	if s == nil || r == nil || r.URL == nil || ctx == nil {
 		return Device{}, ErrInvalid
+	}
+	for _, h := range []string{HeaderDeviceID, HeaderDeviceTimestamp, HeaderDeviceNonce, HeaderDeviceSignature} {
+		if len(r.Header.Values(h)) != 1 {
+			return Device{}, ErrInvalidSig
+		}
 	}
 	deviceID := strings.TrimSpace(r.Header.Get(HeaderDeviceID))
 	tsStr := strings.TrimSpace(r.Header.Get(HeaderDeviceTimestamp))
@@ -455,7 +499,8 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Devic
 		return Device{}, ErrInvalidSig
 	}
 	now := s.now()
-	skew := now.Sub(time.Unix(ts, 0).UTC())
+	reqTime := time.Unix(ts, 0).UTC()
+	skew := now.Sub(reqTime)
 	if skew < 0 {
 		skew = -skew
 	}
@@ -486,7 +531,11 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Devic
 	if !ed25519.Verify(ed25519.PublicKey(dev.PublicKey), payload, sig) {
 		return Device{}, ErrInvalidSig
 	}
-	fresh, err := s.cfg.Store.RecordRequestNonce(ctx, deviceID, nonce, now.Add(s.cfg.ReplayWindow))
+	nonceBase := now
+	if reqTime.After(nonceBase) {
+		nonceBase = reqTime
+	}
+	fresh, err := s.cfg.Store.RecordRequestNonce(ctx, deviceID, nonce, nonceBase.Add(s.cfg.ReplayWindow))
 	if err != nil {
 		return Device{}, err
 	}
@@ -496,13 +545,27 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Devic
 	return dev, nil
 }
 
+// PruneExpiredNonces removes expired HTTP request nonces up to the current clock time.
+func (s *Service) PruneExpiredNonces(ctx context.Context) (int64, error) {
+	if s == nil || ctx == nil {
+		return 0, ErrInvalid
+	}
+	return s.cfg.Store.PruneExpiredNonces(ctx, s.now())
+}
+
 // RotationProofPayload constructs the dual-proof signing input for safe key rotation.
 func RotationProofPayload(deviceID, targetFingerprint string) []byte {
 	return []byte("PANGOLIN-DEV-ROTATE-V1\n" + deviceID + "\n" + targetFingerprint)
 }
 
+func sha256HexBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 // RotateKey safely rotates a device's Ed25519 public key after verifying dual
-// proof-of-possession from both the current private key and the new private key.
+// proof-of-possession from both the current private key and the new private key,
+// burning both proofs against replay/swap rollback and enforcing fingerprint CAS.
 func (s *Service) RotateKey(ctx context.Context, deviceID string, newPub ed25519.PublicKey, oldProofSig, newProofSig []byte) (Device, error) {
 	if deviceID == "" || len(newPub) != ed25519.PublicKeySize {
 		return Device{}, ErrInvalid
@@ -524,19 +587,48 @@ func (s *Service) RotateKey(ctx context.Context, deviceID string, newPub ed25519
 	if len(newProofSig) != ed25519.SignatureSize || !ed25519.Verify(newPub, RotationProofPayload(deviceID, dev.Fingerprint), newProofSig) {
 		return Device{}, ErrInvalidSig
 	}
-	return s.cfg.Store.RotateDeviceKey(ctx, deviceID, append([]byte(nil), newPub...), newFP, s.now())
+	now := s.now()
+	proofExpiry := now.AddDate(100, 0, 0)
+	freshOld, err := s.cfg.Store.RecordRequestNonce(ctx, deviceID, "rot_sig:"+sha256HexBytes(oldProofSig), proofExpiry)
+	if err != nil {
+		return Device{}, err
+	}
+	if !freshOld {
+		return Device{}, ErrReplayDetected
+	}
+	freshNew, err := s.cfg.Store.RecordRequestNonce(ctx, deviceID, "rot_sig:"+sha256HexBytes(newProofSig), proofExpiry)
+	if err != nil {
+		return Device{}, err
+	}
+	if !freshNew {
+		return Device{}, ErrReplayDetected
+	}
+	return s.cfg.Store.RotateDeviceKey(ctx, deviceID, dev.Fingerprint, append([]byte(nil), newPub...), newFP, now)
 }
 
 // Revoke immediately revokes deviceID so all future challenges and signed HTTP
-// requests fail closed.
+// requests fail closed. When authz is nil, only the non-impersonated device
+// owner in the matching scope may self-revoke.
 func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, deviceID string) error {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
 	if authz != nil {
 		if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
 			return err
 		}
+	} else if secid.IsImpersonating(ctx) {
+		return secid.ErrImpersonationDenied
 	}
-	b, ok := scope.Current(ctx)
-	if !ok {
+	dev, err := s.cfg.Store.GetDevice(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	if dev.Scope != b.Ref {
+		return ErrNotFound
+	}
+	if authz == nil && dev.Owner != b.Principal {
 		return scope.ErrDenied
 	}
 	if err := s.cfg.Store.RevokeDevice(ctx, b.Ref, deviceID, s.now()); err != nil {

@@ -23,7 +23,7 @@ func TestSQLiteCronStoreCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(jobsdb.CronMigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(jobsdb.CronMigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("CronMigrationsFor(%s): %v %v", eng, entries, err)
 		}
 	}

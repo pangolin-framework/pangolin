@@ -29,6 +29,41 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
+type staticTenant struct{}
+
+func (staticTenant) Kinds() []string { return []string{"tenant"} }
+func (staticTenant) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
+}
+func (staticTenant) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+type handlerRoundTripper struct {
+	handler http.Handler
+}
+
+func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.handler.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func bindUserScope(t *testing.T, tenantID, userID string) context.Context {
+	t.Helper()
+	reg, err := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: userID}, tenantID, true
+	}, staticTenant{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(context.Background(), scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
+
 func signRS256(t *testing.T, priv *rsa.PrivateKey, kid string, claims map[string]any) string {
 	t.Helper()
 	h, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid})
@@ -91,15 +126,16 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 			return
 		}
 		idTok := signRS256(t, rsaKey, kid, map[string]any{
-			"iss":    serverURL,
-			"sub":    currentSub,
-			"aud":    "client-1",
-			"exp":    now.Add(time.Hour).Unix(),
-			"iat":    now.Unix(),
-			"nonce":  expectedNonce,
-			"email":  currentEmail,
-			"name":   "Alice OIDC",
-			"groups": currentGroups,
+			"iss":            serverURL,
+			"sub":            currentSub,
+			"aud":            "client-1",
+			"exp":            now.Add(time.Hour).Unix(),
+			"iat":            now.Unix(),
+			"nonce":          expectedNonce,
+			"email":          currentEmail,
+			"email_verified": true,
+			"name":           "Alice OIDC",
+			"groups":         currentGroups,
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -108,9 +144,8 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 			"id_token":     idTok,
 		})
 	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	serverURL = srv.URL
+	serverURL = "https://idp.test"
+	httpClient := &http.Client{Transport: handlerRoundTripper{handler: mux}}
 
 	// Set up SQLite DB with identity + OIDC migrations.
 	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "oidc.db"), MaxOpen: 2})
@@ -166,7 +201,7 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 		Identity:   idSvc,
 		Encryptor:  enc,
 		RoleStore:  roleStore,
-		HTTPClient: srv.Client(),
+		HTTPClient: httpClient,
 		Clock:      func() time.Time { return now },
 	})
 	if err != nil {
@@ -256,7 +291,8 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 	if err != nil || cb3.Status != oidc.CallbackUnbound {
 		t.Fatalf("HandleCallback(bob unbound) = (%+v, %v)", cb3, err)
 	}
-	bindTokens, err := oidcSvc.CompleteUnboundBind(ctx, "t1", cb3.LinkTicket, localAcc.ID, "127.0.0.1", "test")
+	bobCtx := bindUserScope(t, "t1", localAcc.ID)
+	bindTokens, err := oidcSvc.CompleteUnboundBind(bobCtx, "t1", cb3.LinkTicket, localAcc.ID, "127.0.0.1", "test")
 	if err != nil || bindTokens.AccessToken == "" {
 		t.Fatalf("CompleteUnboundBind = (%+v, %v)", bindTokens, err)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -133,4 +134,195 @@ func TestI18nCoverageEdges(t *testing.T) {
 	if rec2.Header().Get("Content-Language") != "ja" {
 		t.Fatalf("expected ja from query, got %q", rec2.Header().Get("Content-Language"))
 	}
+}
+
+type blockingOverrideStore struct {
+	versionFn func(ctx context.Context) (int64, error)
+	listFn    func(ctx context.Context, tenantID string) ([]Override, error)
+	tzFn      func(ctx context.Context, tenantID string) (string, bool, error)
+}
+
+func (b *blockingOverrideStore) Version(ctx context.Context) (int64, error) {
+	return b.versionFn(ctx)
+}
+func (b *blockingOverrideStore) ListOverrides(ctx context.Context, tenantID string) ([]Override, error) {
+	return b.listFn(ctx, tenantID)
+}
+func (b *blockingOverrideStore) SetOverride(context.Context, Override) error { return nil }
+func (b *blockingOverrideStore) DeleteOverride(context.Context, string, string, string, string) error {
+	return nil
+}
+func (b *blockingOverrideStore) GetTenantTimezone(ctx context.Context, tenantID string) (string, bool, error) {
+	return b.tzFn(ctx, tenantID)
+}
+func (b *blockingOverrideStore) SetTenantTimezone(context.Context, string, string) error { return nil }
+
+func TestI18nHardeningAndConcurrency(t *testing.T) {
+	// 1. ParseLocation rejects "Local" / "local" (host-dependent non-IANA).
+	for _, bad := range []string{"Local", "local", " LOCAL "} {
+		if _, err := ParseLocation(bad); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("ParseLocation(%q) = %v, want ErrInvalid", bad, err)
+		}
+	}
+
+	// 2. Resource.DefaultLocale validated (invalid rejected) and loaded from VFS even if outside supportedLocales.
+	if _, err := NewManager(nil, "en", []string{"en"}, []Resource{
+		{Name: "bad", DefaultLocale: "invalid_locale_tag_1234567890"},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid Resource.DefaultLocale = %v, want ErrInvalid", err)
+	}
+	resFS := fstest.MapFS{
+		"locales/custom/fr.json": {Data: []byte(`{"hi":"Bonjour {a} {b}"}`)},
+	}
+	vb := vfs.NewBuilder()
+	_ = vb.Mount("", resFS)
+	mgr, err := NewManager(vb.Build(), "en", []string{"en"}, []Resource{
+		{Name: "custom", VirtualPath: "locales/custom", DefaultLocale: "fr"},
+	})
+	if err != nil {
+		t.Fatalf("NewManager with resource-specific DefaultLocale failed: %v", err)
+	}
+	// 3. Single-pass strings.NewReplacer prevents second-order placeholder substitution.
+	got, ok := mgr.Localize(context.Background(), "custom", "hi", map[string]any{
+		"a": "{b}",
+		"b": "SECRET",
+	})
+	if !ok || got != "Bonjour {b} SECRET" {
+		t.Fatalf("second-order placeholder substitution bug: got %q ok=%v", got, ok)
+	}
+
+	// 4. ListOverrides runs OUTSIDE m.mu.Lock() AND monotonic overrideVer prevents stale overwrite!
+	inSlowList := make(chan struct{})
+	releaseSlowList := make(chan struct{})
+	var callNum int
+	var verMu = make(chan struct{}, 1)
+	verMu <- struct{}{}
+	slowStore := &blockingOverrideStore{
+		versionFn: func(context.Context) (int64, error) {
+			<-verMu
+			callNum++
+			n := callNum
+			verMu <- struct{}{}
+			if n == 1 {
+				return 1, nil // Slow goroutine sees stale version 1
+			}
+			return 2, nil // Fast goroutine sees newer version 2
+		},
+		listFn: func(_ context.Context, tenantID string) ([]Override, error) {
+			if tenantID == "t-slow" {
+				close(inSlowList)
+				<-releaseSlowList
+				return []Override{{TenantID: "t-slow", Resource: "custom", Locale: "fr", Key: "hi", Value: "STALE-V1"}}, nil
+			}
+			if tenantID == "t-fast" {
+				return []Override{{TenantID: "t-fast", Resource: "custom", Locale: "fr", Key: "hi", Value: "FRESH-V2"}}, nil
+			}
+			return []Override{{TenantID: "", Resource: "custom", Locale: "fr", Key: "hi", Value: "SYS-V2"}}, nil
+		},
+		tzFn: func(context.Context, string) (string, bool, error) {
+			return "UTC", true, nil
+		},
+	}
+	mgrConc, err := NewManager(vb.Build(), "en", []string{"en"}, []Resource{
+		{Name: "custom", VirtualPath: "locales/custom", DefaultLocale: "fr"},
+	}, WithOverrideStore(slowStore))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowDone := make(chan error, 1)
+	go func() {
+		slowDone <- mgrConc.ensureOverrides(context.Background(), "t-slow")
+	}()
+	// Wait until slow goroutine is inside ListOverrides("t-slow").
+	<-inSlowList
+	// Because ListOverrides runs OUTSIDE m.mu.Lock(), fast goroutine advances overrideVer to 2 immediately without deadlock!
+	if err := mgrConc.ensureOverrides(context.Background(), "t-fast"); err != nil {
+		t.Fatalf("fast ensureOverrides failed while slow ListOverrides in flight: %v", err)
+	}
+	close(releaseSlowList)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow ensureOverrides err: %v", err)
+	}
+	mgrConc.mu.RLock()
+	gotVer := mgrConc.overrideVer
+	_, hasStale := mgrConc.overrides["t-slow"]
+	mgrConc.mu.RUnlock()
+	if gotVer != 2 || hasStale {
+		t.Fatalf("monotonic overrideVer violated: ver=%d hasStale=%v", gotVer, hasStale)
+	}
+
+	// 5. Stale GetTenantTimezone does NOT poison tzCache if overrideVer/Invalidate changed during DB I/O.
+	inTZ := make(chan struct{})
+	releaseTZ := make(chan struct{})
+	tzCalls := 0
+	tzStore := &blockingOverrideStore{
+		versionFn: func(context.Context) (int64, error) { return 1, nil },
+		listFn:    func(context.Context, string) ([]Override, error) { return nil, nil },
+		tzFn: func(context.Context, string) (string, bool, error) {
+			tzCalls++
+			if tzCalls == 1 {
+				close(inTZ)
+				<-releaseTZ
+				return "America/New_York", true, nil
+			}
+			return "Asia/Tokyo", true, nil
+		},
+	}
+	mgrTZ, _ := NewManager(nil, "en", []string{"en"}, nil, WithOverrideStore(tzStore))
+	tzDone := make(chan struct{})
+	go func() {
+		_, _ = mgrTZ.ResolveTenantTimezone(context.Background(), "t-tz")
+		close(tzDone)
+	}()
+	<-inTZ
+	// Invalidate while GetTenantTimezone is in flight!
+	mgrTZ.Invalidate()
+	close(releaseTZ)
+	<-tzDone
+	// Subsequent call must observe Asia/Tokyo, NOT stale America/New_York cached before Invalidate!
+	loc, err := mgrTZ.ResolveTenantTimezone(context.Background(), "t-tz")
+	if err != nil || loc.String() != "Asia/Tokyo" {
+		t.Fatalf("stale timezone poisoned tzCache: got %v err=%v", loc, err)
+	}
+}
+
+func FuzzLocalizeAndNegotiate(f *testing.F) {
+	f.Add("zh-TW,zh;q=0.9,en;q=0.8", "hello", "user", "{other}", "world")
+	f.Add("ja-JP;q=0.5,en-US", "greet", "a", "{b}", "{a}")
+	f.Add("", "missing", "", "", "")
+	f.Add(";;;invalid;;;", "greet", "name", "Ada", "ignored")
+
+	baseFS := fstest.MapFS{
+		"locales/app/en.json":      {Data: []byte(`{"hello":"Hello {user} and {other}","greet":"Hi {a} {b} {name}"}`)},
+		"locales/app/zh-Hant.json": {Data: []byte(`{"hello":"你好 {user} 與 {other}"}`)},
+	}
+	vb := vfs.NewBuilder()
+	_ = vb.Mount("", baseFS)
+	mgr, err := NewManager(vb.Build(), "en", []string{"en", "zh-Hant", "ja"}, []Resource{
+		{Name: "app", VirtualPath: "locales/app"},
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	f.Fuzz(func(t *testing.T, acceptLang, key, argKey, argVal1, argVal2 string) {
+		loc := mgr.Negotiate(acceptLang)
+		if loc == "" {
+			t.Fatal("Negotiate returned empty locale")
+		}
+		ctx := WithLocale(context.Background(), loc)
+		_ = FallbackChain(loc, mgr.DefaultLocale())
+		_, _ = mgr.Localize(ctx, "app", key, map[string]any{
+			argKey:  argVal1,
+			"other": argVal2,
+			"b":     argVal2,
+		})
+		// ParseLocation must never accept "Local" regardless of input.
+		if parsed, err := ParseLocation(acceptLang); err == nil && parsed == time.Local && !strings.EqualFold(strings.TrimSpace(acceptLang), "UTC") {
+			// time.LoadLocation never returns time.Local unless input was "Local".
+			if strings.EqualFold(strings.TrimSpace(acceptLang), "Local") {
+				t.Fatalf("ParseLocation unexpectedly accepted Local")
+			}
+		}
+	})
 }

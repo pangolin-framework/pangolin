@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -255,6 +256,9 @@ func (r *Runner) Run(ctx context.Context, targets ...Target) (Report, error) {
 			}
 			if !r.opts.DryRun {
 				runFn := func(runCtx context.Context) error {
+					if r.opts.UOW != nil {
+						runCtx = runnerUOWVar.With(runCtx, r.opts.UOW)
+					}
 					return c.Seed(Context{
 						ctx:      runCtx,
 						target:   target,
@@ -309,7 +313,14 @@ func WithRestoreSoftDeleted[T any, K comparable](restoreFn func(ctx context.Cont
 	}
 }
 
-var softDeleteType = reflect.TypeFor[domain.SoftDeleteEntity]()
+var (
+	softDeleteType = reflect.TypeFor[domain.SoftDeleteEntity]()
+	runnerUOWVar   = ambient.New[uow.UnitOfWorkManager]()
+)
+
+type conflictSafeStore[T any] interface {
+	CreateIfNotExists(ctx context.Context, entity T) (created bool, err error)
+}
 
 func isSoftDeleteType[T any]() bool {
 	t := reflect.TypeFor[T]()
@@ -331,14 +342,32 @@ func validateEntity[T any](entity T) error {
 	if rv.Kind() == reflect.Ptr && rv.IsNil() {
 		return fmt.Errorf("%w: nil entity pointer", ErrInvalidEntity)
 	}
+	var ptrVal any
+	if rv.Kind() != reflect.Ptr {
+		ptr := reflect.New(rv.Type())
+		ptr.Elem().Set(rv)
+		ptrVal = ptr.Interface()
+	}
 	if ve, ok := val.(domain.VersionedEntity); ok {
 		if err := domain.ValidateExpectedVersion(ve.CurrentVersion()); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidEntity, err)
+		}
+	} else if ptrVal != nil {
+		if ve, ok := ptrVal.(domain.VersionedEntity); ok {
+			if err := domain.ValidateExpectedVersion(ve.CurrentVersion()); err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidEntity, err)
+			}
 		}
 	}
 	if validatable, ok := val.(domain.Validatable); ok {
 		if err := validatable.Validate(); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidEntity, err)
+		}
+	} else if ptrVal != nil {
+		if validatable, ok := ptrVal.(domain.Validatable); ok {
+			if err := validatable.Validate(); err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidEntity, err)
+			}
 		}
 	}
 	return nil
@@ -404,7 +433,12 @@ func EnsureEntities[T any, K comparable](
 		}
 		if exists {
 			if softDeletable && cfg.restoreFn != nil {
-				restored, rErr := cfg.restoreFn(ctx, key, entity)
+				var restored bool
+				rErr := datafilter.Disable[domain.SoftDeleteEntity](ctx, func(allCtx context.Context) error {
+					var fnErr error
+					restored, fnErr = cfg.restoreFn(allCtx, key, entity)
+					return fnErr
+				})
 				if rErr != nil {
 					return res, fmt.Errorf("seed restore soft-deleted key %v: %w", key, rErr)
 				}
@@ -417,8 +451,43 @@ func EnsureEntities[T any, K comparable](
 			continue
 		}
 
+		if safeStore, ok := store.(conflictSafeStore[T]); ok {
+			created, err := safeStore.CreateIfNotExists(ctx, entity)
+			if err != nil {
+				return res, fmt.Errorf("seed create entity key %v: %w", key, err)
+			}
+			if created {
+				res.Created++
+			} else {
+				res.Skipped++
+			}
+			continue
+		}
+
+		if mgr, ok := runnerUOWVar.Current(ctx); ok && mgr != nil {
+			var createErr error
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew}, func(createCtx context.Context) error {
+				createErr = store.Create(createCtx, entity)
+				return createErr
+			})
+			if err != nil {
+				if database.IsUniqueViolation(createErr) || database.IsUniqueViolation(err) {
+					res.Skipped++
+					continue
+				}
+				return res, fmt.Errorf("seed create entity key %v: %w", key, err)
+			}
+			res.Created++
+			continue
+		}
+
 		if err := store.Create(ctx, entity); err != nil {
 			if database.IsUniqueViolation(err) {
+				if activeUOW, inUOW := uow.Current(ctx); inUOW {
+					if saveErr := activeUOW.SaveChanges(ctx); errors.Is(saveErr, uow.ErrRollbackOnly) {
+						return res, fmt.Errorf("seed create entity key %v poisoned active UOW on unique violation: %w", key, err)
+					}
+				}
 				res.Skipped++
 				continue
 			}

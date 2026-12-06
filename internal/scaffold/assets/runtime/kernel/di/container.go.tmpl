@@ -129,14 +129,14 @@ func (r *registry) Seal(ctx context.Context) (Container, error) {
 	c := &container{providers: r.providers, singletons: map[tokenID]any{}, singletonFlights: map[tokenID]*flight{}, timeout: r.timeout, scopes: map[*operation]bool{}, lifeCtx: lifeCtx, lifeCancel: cancel, activeZero: closedSignal(), closeDone: make(chan struct{})}
 	defer func() {
 		if p := recover(); p != nil {
-			_ = c.Close(ctx)
+			_ = c.Close(context.Background())
 			panic(p)
 		}
 	}()
 	for _, id := range ids {
 		if r.providers[id].Lifetime == Singleton {
 			if _, e := c.resolve(ctx, id, nil); e != nil {
-				return nil, errors.Join(e, c.Close(ctx))
+				return nil, errors.Join(e, c.Close(context.Background()))
 			}
 		}
 	}
@@ -516,8 +516,8 @@ func (c *container) Close(ctx context.Context) error {
 
 func waitClose(ctx context.Context, done <-chan struct{}, timeout time.Duration, result func() error) error {
 	base := context.Background()
-	if ctx != nil {
-		if deadline, ok := ctx.Deadline(); ok {
+	if ctx != nil && ctx.Err() == nil {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 0 {
 			var cancel context.CancelFunc
 			base, cancel = context.WithDeadline(base, deadline)
 			defer cancel()

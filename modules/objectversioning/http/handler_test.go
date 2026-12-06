@@ -50,7 +50,7 @@ func TestObjectVersioningHTTPHandler(t *testing.T) {
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"ov": ovdb.MigrationsFor(d.Engine)}), 4800004, 5000000)
+	mig, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"ov": ovdb.MigrationsFor(d.Engine)}), 4800010, 5000000)
 	if err := mig.Apply(context.Background(), []migration.ModuleMigrations{{Module: "ov", Directory: "ov"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -186,11 +186,91 @@ func TestObjectVersioningHTTPHandler(t *testing.T) {
 		{"PUT", "/object-versions/doc/d1/labels/x", []byte(`{bad`), http.StatusBadRequest},
 		{"PUT", "/object-versions/doc/d1/labels/x", []byte(`{"version_id":"missing"}`), http.StatusNotFound},
 		{"POST", "/object-versions/versions/missing/pins/h1", nil, http.StatusNotFound},
+		{"POST", "/object-versions/doc/d1/commit", []byte(`{"state":null}`), http.StatusBadRequest},
+		{"POST", "/object-versions/doc/d1/publish", []byte(`{"state":null}`), http.StatusBadRequest},
+		{"GET", "/object-versions/doc/d1?limit=0", nil, http.StatusBadRequest},
+		{"GET", "/object-versions/doc/d1?limit=abc", nil, http.StatusBadRequest},
+		{"GET", "/object-versions/doc/d1?offset=-1", nil, http.StatusBadRequest},
+		{"GET", "/object-versions/doc/d1?offset=abc", nil, http.StatusBadRequest},
 	} {
 		rr = httptest.NewRecorder()
 		h.ServeHTTP(rr, scopedReq(t, tc.m, tc.p, tc.body))
 		if rr.Code != tc.want {
 			t.Fatalf("%s %s expected %d, got %d (%s)", tc.m, tc.p, tc.want, rr.Code, rr.Body.String())
 		}
+	}
+
+	// OV-3 IDOR: diffing versions belonging to another object must return 404!
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "POST", "/object-versions/doc/d2/commit", []byte(`{"state":{"b":1}}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("d2 commit: %d", rr.Code)
+	}
+	var d2v1 struct {
+		Version objectversioning.Version `json:"version"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &d2v1)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-versions/doc/d1/diff?from="+commitResp.Version.ID+"&to="+d2v1.Version.ID, nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("cross-object diff expected 404, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-versions/doc/d1/diff?from="+d2v1.Version.ID+"&to="+d2v1.Version.ID, nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("IDOR wrong URL object diff expected 404, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// Restore with "current_state": null treats CurrentState as omitted (no safety snapshot created).
+	beforeList, _ := svc.List(scopedReq(t, "GET", "/", nil).Context(), "doc", "d1")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "POST", "/object-versions/doc/d1/restore", []byte(`{"target_version_id":"`+commitResp.Version.ID+`","current_state":null}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("restore with null current_state: %d %s", rr.Code, rr.Body.String())
+	}
+	afterList, _ := svc.List(scopedReq(t, "GET", "/", nil).Context(), "doc", "d1")
+	if len(afterList) != len(beforeList)+1 {
+		t.Fatalf("expected exactly +1 version when current_state is null, got %d -> %d", len(beforeList), len(afterList))
+	}
+
+	// Pagination on GET /object-versions/{type}/{id} with limit/offset + clamping + past-end empty array.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-versions/doc/d1?limit=1&offset=1", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("paged list: %d", rr.Code)
+	}
+	var paged struct {
+		Versions []objectversioning.Version `json:"versions"`
+		Total    int                        `json:"total"`
+		Limit    int                        `json:"limit"`
+		Offset   int                        `json:"offset"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &paged)
+	if len(paged.Versions) != 1 || paged.Total != len(afterList) || paged.Limit != 1 || paged.Offset != 1 {
+		t.Fatalf("unexpected page: %+v", paged)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-versions/doc/d1?limit=9999&offset=9999", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clamped list: %d", rr.Code)
+	}
+
+	// Oversized body (> 1 MiB) returns 413 Request Entity Too Large.
+	huge := bytes.Repeat([]byte("a"), (1<<20)+64)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "POST", "/object-versions/doc/d1/commit", append([]byte(`{"state":"`), append(huge, []byte(`"}`)...)...)))
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body expected 413, got %d", rr.Code)
+	}
+
+	// Closed DB must map to 500 with generic sanitized message (never leak raw DB error).
+	_ = res.Pool().Close()
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-versions/doc/d1", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("closed db expected 500, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if !bytes.Contains(rr.Body.Bytes(), []byte("Internal server error.")) || bytes.Contains(rr.Body.Bytes(), []byte("closed")) {
+		t.Fatalf("500 response leaked raw error: %s", rr.Body.String())
 	}
 }

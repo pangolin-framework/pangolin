@@ -21,21 +21,37 @@ func SingleTenantResolvers(st *tenancy.SingleTenant) (
 		if st == nil || r == nil {
 			return nil, scope.ErrDenied
 		}
-		return st.ResolveTenantWithHints(ctx, "", r.Header.Get("X-Tenant-ID"))
+		tenantHint, err := singleHeaderValue(r.Header.Values("X-Tenant-ID"))
+		if err != nil {
+			return nil, err
+		}
+		return st.ResolveTenantWithHints(ctx, "", tenantHint)
 	}
 	resolveScope = func(ctx context.Context, r *http.Request) (context.Context, error) {
 		if st == nil || r == nil {
 			return nil, scope.ErrDenied
 		}
-		if kind := strings.TrimSpace(r.Header.Get("X-Scope-Kind")); kind != "" && kind != "tenant" {
+		kind, err := singleHeaderValue(r.Header.Values("X-Scope-Kind"))
+		if err != nil || (kind != "" && kind != "tenant") {
 			return nil, scope.ErrDenied
 		}
-		if id := strings.TrimSpace(r.Header.Get("X-Scope-ID")); id != "" && id != st.TenantID() {
+		id, err := singleHeaderValue(r.Header.Values("X-Scope-ID"))
+		if err != nil || (id != "" && id != st.TenantID()) {
 			return nil, scope.ErrDenied
 		}
 		return st.Bind(ctx)
 	}
 	return resolveTenant, resolveScope
+}
+
+func singleHeaderValue(values []string) (string, error) {
+	if len(values) == 0 {
+		return "", nil
+	}
+	if len(values) > 1 {
+		return "", scope.ErrDenied
+	}
+	return strings.TrimSpace(values[0]), nil
 }
 
 // WithSingleTenant returns a copy of base configured with st's ResolveTenant,

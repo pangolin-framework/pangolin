@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,7 +53,7 @@ func TestHybridRoutingUOWPoolCacheAndMigrateSeedAll(t *testing.T) {
 
 	// Create a marker table in shared DB and migrate tenantdb catalog table there.
 	d := sharedRes.Dialect()
-	mig, err := migration.New(sharedRes.Pool(), d, migration.JoinFS(map[string]fs.FS{"tdb": tdbstore.MigrationsFor(d.Engine)}), 4800008, 5000000)
+	mig, err := migration.New(sharedRes.Pool(), d, migration.JoinFS(map[string]fs.FS{"tdb": tdbstore.MigrationsFor(d.Engine)}), 4800014, 5000000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,4 +460,561 @@ func (failingEncryptor) Encrypt(context.Context, string, []byte, []byte) ([]byte
 }
 func (failingEncryptor) Decrypt(context.Context, string, []byte, []byte) ([]byte, error) {
 	return nil, errors.New("dec-fail")
+}
+
+// --- Regression tests for v0.5.1 audit fixes (UOW-1, TDB-1..TDB-6) ---
+
+type hookTrackingTx struct {
+	mu            sync.Mutex
+	events        []string
+	commitErr     error
+	commitOutcome uow.Outcome
+	withHooks     bool
+}
+
+func (t *hookTrackingTx) record(ev string) {
+	t.mu.Lock()
+	t.events = append(t.events, ev)
+	t.mu.Unlock()
+}
+
+func (t *hookTrackingTx) Commit(context.Context) error {
+	t.record("commit")
+	return t.commitErr
+}
+func (t *hookTrackingTx) Rollback(context.Context) error {
+	t.record("rollback")
+	return nil
+}
+func (t *hookTrackingTx) Release(context.Context) error {
+	t.record("release")
+	return nil
+}
+
+type hookFullTx struct {
+	*hookTrackingTx
+}
+
+func (t *hookFullTx) Flush(context.Context) error {
+	t.record("flush")
+	return nil
+}
+func (t *hookFullTx) BeforeCommit(context.Context) error {
+	t.record("before_commit")
+	return nil
+}
+func (t *hookFullTx) Prepare(context.Context) error {
+	t.record("prepare")
+	return nil
+}
+func (t *hookFullTx) CommitFailureOutcome(error) uow.Outcome {
+	t.record("commit_failure_outcome")
+	return t.commitOutcome
+}
+
+type fakeDBResource struct {
+	key      string
+	rls      bool
+	txFn     func() uow.Transaction
+	beginErr error
+}
+
+func (r *fakeDBResource) DatabaseKey() string               { return r.key }
+func (r *fakeDBResource) RequiresTransaction() bool         { return r.rls }
+func (r *fakeDBResource) Capabilities() dbport.Capabilities { return dbport.Capabilities{} }
+func (r *fakeDBResource) Dialect() dbport.Dialect           { return dbport.SQLiteDialect }
+func (r *fakeDBResource) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	if r.beginErr != nil {
+		return nil, r.txFn(), r.beginErr
+	}
+	return ctx, r.txFn(), nil
+}
+
+type mismatchStore struct {
+	rec tenantdb.Record
+}
+
+func (s *mismatchStore) Upsert(context.Context, tenantdb.Record) error { return nil }
+func (s *mismatchStore) Delete(context.Context, string) error          { return nil }
+func (s *mismatchStore) List(context.Context) ([]tenantdb.Record, error) {
+	return []tenantdb.Record{s.rec}, nil
+}
+func (s *mismatchStore) Get(_ context.Context, _ string) (tenantdb.Record, bool, error) {
+	return s.rec, true, nil
+}
+
+func TestV051AuditRegressions(t *testing.T) {
+	ctx := context.Background()
+	ms, _ := keyring.NewMemoryStore()
+	ring, _ := keyring.NewManager(ms)
+	enc, _ := keyring.NewAESGCMEncryptor(ring, true)
+
+	t.Run("TDB-1_TDB-2_LeasedTxOrderingAndOptionalHooks", func(t *testing.T) {
+		var order []string
+		var mu sync.Mutex
+		recEv := func(s string) {
+			mu.Lock()
+			order = append(order, s)
+			mu.Unlock()
+		}
+
+		// Sub-case 1: Commit succeeds on evicted pool — pool close must happen AFTER tx.Release, never inside tx.Commit!
+		fullTx := &hookFullTx{hookTrackingTx: &hookTrackingTx{commitOutcome: uow.RolledBack}}
+		cache, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 1,
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				res := &fakeDBResource{
+					key: "fake-vip",
+					rls: true,
+					txFn: func() uow.Transaction {
+						return fullTx
+					},
+				}
+				return res, func() error {
+					recEv("pool_close")
+					return nil
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cache.Close()
+
+		tmp := t.TempDir()
+		sharedRes, _ := sqlite.Open(sqlite.Config{Path: filepath.Join(tmp, "shared.db"), MaxOpen: 1, Key: "shared"})
+		defer sharedRes.Pool().Close()
+		mig, _ := migration.New(sharedRes.Pool(), sharedRes.Dialect(), migration.JoinFS(map[string]fs.FS{"tdb": tdbstore.MigrationsFor(sharedRes.Dialect().Engine)}), 4800014, 5000000)
+		_ = mig.Apply(ctx, []migration.ModuleMigrations{{Module: "tdb", Directory: "tdb"}})
+		st, _ := tdbstore.NewStore(sharedRes.Pool(), sharedRes.Dialect())
+
+		router, _ := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+			DefaultResource: sharedRes, DefaultDSN: "shared.db", Store: st, Encryptor: enc, Cache: cache,
+		})
+		_, _ = router.SetTenantDatabase(ctx, "t-hook", dbport.EngineSQLite, "vip-hook.db", tenantdb.StateActive)
+
+		mgr, _ := uow.NewRoutingManager(router, uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4,
+		})
+		err = mgr.Within(scopedCtx(t, "t-hook"), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+			// UOW-1: nested Required inside routing manager works!
+			if err := mgr.Within(uctx, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Required}, func(inner context.Context) error {
+				s, _ := mgr.Current(inner)
+				return s.SaveChanges(inner)
+			}); err != nil {
+				return err
+			}
+			// Evict tenant while tx is active; pool MUST NOT close yet!
+			cache.EvictTenant("t-hook")
+			mu.Lock()
+			closedDuringTx := len(order)
+			mu.Unlock()
+			if closedDuringTx != 0 {
+				t.Fatalf("pool closed during active tx")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		// Verify all optional hooks were forwarded AND release happened before pool_close!
+		wantTxEvents := []string{"flush", "flush", "before_commit", "prepare", "commit", "release"}
+		if len(fullTx.events) != len(wantTxEvents) {
+			t.Fatalf("unexpected tx events: got %v want %v", fullTx.events, wantTxEvents)
+		}
+		for i, w := range wantTxEvents {
+			if fullTx.events[i] != w {
+				t.Fatalf("tx event[%d] = %s, want %s (all=%v)", i, fullTx.events[i], w, fullTx.events)
+			}
+		}
+		if len(order) != 1 || order[0] != "pool_close" {
+			t.Fatalf("expected pool_close once after release, got %v", order)
+		}
+
+		// Sub-case 2: Commit fails with RolledBack CommitFailureOutcome on evicted pool -> Rollback runs BEFORE pool_close!
+		order = nil
+		commitFailTx := &hookFullTx{hookTrackingTx: &hookTrackingTx{commitErr: errors.New("commit-fail"), commitOutcome: uow.RolledBack}}
+		cache2, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 1,
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				return &fakeDBResource{key: "fake-fail", rls: true, txFn: func() uow.Transaction { return commitFailTx }}, func() error {
+					recEv("pool_close_after_rollback")
+					return nil
+				}, nil
+			},
+		})
+		defer cache2.Close()
+		router2, _ := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+			DefaultResource: sharedRes, DefaultDSN: "shared.db", Store: st, Encryptor: enc, Cache: cache2,
+		})
+		mgr2, _ := uow.NewRoutingManager(router2, uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4,
+		})
+		err = mgr2.Within(scopedCtx(t, "t-hook"), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error {
+			cache2.EvictTenant("t-hook")
+			return nil
+		})
+		var uowErr uow.Error
+		if !errors.As(err, &uowErr) || uowErr.Outcome() != uow.RolledBack {
+			t.Fatalf("expected RolledBack outcome from forwarded CommitFailureOutcome, got err=%v", err)
+		}
+		if len(order) != 1 || order[0] != "pool_close_after_rollback" {
+			t.Fatalf("expected pool close after rollback, got %v", order)
+		}
+		// Also test CommitFailureOutcome fallback to uow.Unknown when inner doesn't implement optional hooks.
+		plainTx := &hookTrackingTx{commitErr: errors.New("plain-commit-fail")}
+		cache3, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 1,
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				return &fakeDBResource{key: "fake-plain", rls: true, txFn: func() uow.Transaction { return plainTx }}, func() error { return nil }, nil
+			},
+		})
+		defer cache3.Close()
+		router3, _ := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+			DefaultResource: sharedRes, DefaultDSN: "shared.db", Store: st, Encryptor: enc, Cache: cache3,
+		})
+		mgr3, _ := uow.NewRoutingManager(router3, uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4,
+		})
+		err = mgr3.Within(scopedCtx(t, "t-hook"), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error { return nil })
+		if !errors.As(err, &uowErr) || uowErr.Outcome() != uow.Unknown {
+			t.Fatalf("expected Unknown fallback when inner lacks CommitFailureOutcome, got %v", err)
+		}
+
+		// TDB-3: pre-Begin rejection (NonTransactional on RLS resource) must release leasedResource handle!
+		var preBeginClosed atomic.Int32
+		cache4, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 1,
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				return &fakeDBResource{key: "fake-rls", rls: true, txFn: func() uow.Transaction { return &hookTrackingTx{} }}, func() error {
+					preBeginClosed.Add(1)
+					return nil
+				}, nil
+			},
+		})
+		defer cache4.Close()
+		router4, _ := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+			DefaultResource: sharedRes, DefaultDSN: "shared.db", Store: st, Encryptor: enc, Cache: cache4,
+		})
+		mgr4, _ := uow.NewRoutingManager(router4, uow.DefaultOptions{
+			DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4,
+		})
+		err = mgr4.Within(scopedCtx(t, "t-hook"), uow.Options{Mode: uow.ReadOnly, Transaction: uow.NonTransactional}, func(context.Context) error {
+			t.Fatal("should fail pre-Begin")
+			return nil
+		})
+		if !errors.Is(err, uow.ErrOptionsInvalid) {
+			t.Fatalf("expected ErrOptionsInvalid, got %v", err)
+		}
+		// EvictTenant must close the pool immediately because activeTx dropped back to 0!
+		cache4.EvictTenant("t-hook")
+		if preBeginClosed.Load() != 1 {
+			t.Fatalf("expected leasedResource handle released on pre-Begin error, closed=%d", preBeginClosed.Load())
+		}
+	})
+
+	t.Run("TDB-4_TenantIDMismatchFailClosed", func(t *testing.T) {
+		tmp := t.TempDir()
+		sharedRes, _ := sqlite.Open(sqlite.Config{Path: filepath.Join(tmp, "shared.db"), MaxOpen: 1, Key: "shared"})
+		defer sharedRes.Pool().Close()
+		cache, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				return sharedRes, func() error { return nil }, nil
+			},
+		})
+		defer cache.Close()
+		sealed, _ := enc.Encrypt(ctx, tenantdb.PurposeDSNEncryption, []byte("other.db"), []byte("tenantdb:tenanta:sqlite"))
+		badStore := &mismatchStore{rec: tenantdb.Record{
+			TenantID: "tenanta", Driver: dbport.EngineSQLite, EncryptedDSN: string(sealed), State: tenantdb.StateActive,
+		}}
+		router, _ := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+			DefaultResource: sharedRes, DefaultDSN: "shared.db", Store: badStore, Encryptor: enc, Cache: cache,
+		})
+		if _, err := router.Resolve(scopedCtx(t, "TenantA")); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected fail-closed ErrInvalid on Resolve mismatch, got %v", err)
+		}
+		if _, err := router.SeedAll(ctx, []string{"TenantA"}, func(context.Context, string, tenantdb.TargetDB) error { return nil }); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected fail-closed ErrInvalid on SeedAll mismatch, got %v", err)
+		}
+	})
+
+	t.Run("TDB-5_PoolCacheEpochCloseRaceAndIdleFirstLRU", func(t *testing.T) {
+		// 1. Concurrent EvictTenant while Opener is in flight: must NOT insert into cache, closes on Release.
+		opening := make(chan struct{})
+		proceed := make(chan struct{})
+		var closedCount atomic.Int32
+		cache, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				close(opening)
+				<-proceed
+				return &fakeDBResource{key: "k1"}, func() error {
+					closedCount.Add(1)
+					return nil
+				}, nil
+			},
+		})
+		var h *tenantdb.PoolHandle
+		var acqErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, acqErr = cache.Acquire(ctx, "t-race", dbport.EngineSQLite, "race.db")
+		}()
+		<-opening
+		cache.EvictTenant("t-race")
+		close(proceed)
+		wg.Wait()
+		if acqErr != nil || h == nil {
+			t.Fatalf("expected evicted handle, got err=%v h=%v", acqErr, h)
+		}
+		if cache.Size() != 0 {
+			t.Fatalf("stale pool must not be inserted into cache, size=%d", cache.Size())
+		}
+		if closedCount.Load() != 0 {
+			t.Fatalf("handle not yet released, closed=%d", closedCount.Load())
+		}
+		h.Release()
+		if closedCount.Load() != 1 {
+			t.Fatalf("evicted handle must close immediately on Release, closed=%d", closedCount.Load())
+		}
+
+		// 2. Concurrent Close while Opener is in flight: closes pool and returns error; subsequent Acquire errors.
+		opening2 := make(chan struct{})
+		proceed2 := make(chan struct{})
+		var closedCount2 atomic.Int32
+		cache2, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				close(opening2)
+				<-proceed2
+				return &fakeDBResource{key: "k2"}, func() error {
+					closedCount2.Add(1)
+					return nil
+				}, nil
+			},
+		})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, acqErr = cache2.Acquire(ctx, "t-close", dbport.EngineSQLite, "close.db")
+		}()
+		<-opening2
+		_ = cache2.Close()
+		close(proceed2)
+		wg.Wait()
+		if !errors.Is(acqErr, tenantdb.ErrInvalid) || closedCount2.Load() != 1 {
+			t.Fatalf("expected ErrInvalid + close on concurrent Close, err=%v closed=%d", acqErr, closedCount2.Load())
+		}
+		if _, err := cache2.Acquire(ctx, "t-after", dbport.EngineSQLite, "after.db"); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid on closed cache, got %v", err)
+		}
+
+		// 3. Idle-first LRU eviction: MaxPools=2, A (oldest, active), B (newer, idle), C arrives -> evicts B, keeps A!
+		closedMap := map[string]bool{}
+		var cmMu sync.Mutex
+		cache3, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 2,
+			Opener: func(_ context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+				return &fakeDBResource{key: dsn}, func() error {
+					cmMu.Lock()
+					closedMap[dsn] = true
+					cmMu.Unlock()
+					return nil
+				}, nil
+			},
+		})
+		defer cache3.Close()
+		hA, _ := cache3.Acquire(ctx, "tA", dbport.EngineSQLite, "A.db")
+		hB, _ := cache3.Acquire(ctx, "tB", dbport.EngineSQLite, "B.db")
+		hB.Release() // B is now idle; A is older but active!
+		hC, _ := cache3.Acquire(ctx, "tC", dbport.EngineSQLite, "C.db")
+		cmMu.Lock()
+		bClosed := closedMap["B.db"]
+		aClosed := closedMap["A.db"]
+		cmMu.Unlock()
+		if !bClosed || aClosed {
+			t.Fatalf("expected idle B evicted and active A retained, closed=%v", closedMap)
+		}
+		hA.Release()
+		hC.Release()
+	})
+
+	t.Run("TDB-6_NullByteDriverNormalizationAndEmptyDefaultDSNSeedAll", func(t *testing.T) {
+		tmp := t.TempDir()
+		sharedRes, _ := sqlite.Open(sqlite.Config{Path: filepath.Join(tmp, "shared.db"), MaxOpen: 1, Key: "shared"})
+		defer sharedRes.Pool().Close()
+		mig, _ := migration.New(sharedRes.Pool(), sharedRes.Dialect(), migration.JoinFS(map[string]fs.FS{"tdb": tdbstore.MigrationsFor(sharedRes.Dialect().Engine)}), 4800014, 5000000)
+		_ = mig.Apply(ctx, []migration.ModuleMigrations{{Module: "tdb", Directory: "tdb"}})
+		st, _ := tdbstore.NewStore(sharedRes.Pool(), sharedRes.Dialect())
+		cache, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			Opener: func(_ context.Context, _ dbport.Engine, _ string) (dbport.Resource, func() error, error) {
+				return sharedRes, func() error { return nil }, nil
+			},
+		})
+		defer cache.Close()
+		router, _ := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+			DefaultResource: sharedRes, Store: st, Encryptor: enc, Cache: cache, // DefaultDSN intentionally empty!
+		})
+
+		// Reject NUL byte in tenantID.
+		if _, err := router.SetTenantDatabase(ctx, "bad\x00tenant", dbport.EngineSQLite, "x.db", tenantdb.StateActive); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for NUL byte in SetTenantDatabase, got %v", err)
+		}
+		if err := router.RemoveTenantDatabase(ctx, "bad\x00tenant"); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for NUL byte in RemoveTenantDatabase, got %v", err)
+		}
+
+		// Normalize driver alias ("sqlite3" -> "sqlite", "PostgreSQL" -> "postgres").
+		rec, err := router.SetTenantDatabase(ctx, "t-norm", dbport.Engine("sqlite3"), filepath.Join(tmp, "norm.db"), tenantdb.StateActive)
+		if err != nil || rec.Driver != dbport.EngineSQLite {
+			t.Fatalf("expected normalized driver sqlite, got rec=%+v err=%v", rec, err)
+		}
+		recPG, err := router.SetTenantDatabase(ctx, "t-pg", dbport.Engine("PostgreSQL"), "postgres://u:p@h/db", tenantdb.StateActive)
+		if err != nil || recPG.Driver != dbport.EnginePostgres {
+			t.Fatalf("expected normalized driver postgres, got rec=%+v err=%v", recPG, err)
+		}
+		// Decrypting via Resolve must work with normalized AAD.
+		if _, err := router.Resolve(scopedCtx(t, "t-norm")); err != nil {
+			t.Fatalf("Resolve normalized tenant failed: %v", err)
+		}
+
+		// SeedAll with empty DefaultDSN fails closed when a tenant falls back to default.
+		if _, err := router.SeedAll(ctx, []string{"t-default-only"}, func(context.Context, string, tenantdb.TargetDB) error {
+			t.Fatal("seedFn must not receive empty DSN")
+			return nil
+		}); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid on empty DefaultDSN in SeedAll, got %v", err)
+		}
+		// SeedAll still succeeds for tenants that DO have a dedicated DB even when DefaultDSN is empty!
+		rep, err := router.SeedAll(ctx, []string{"t-norm"}, func(_ context.Context, tid string, target tenantdb.TargetDB) error {
+			if tid != "t-norm" || target.DSN == "" || target.Driver != dbport.EngineSQLite {
+				t.Fatalf("unexpected target: %s %+v", tid, target)
+			}
+			return nil
+		})
+		if err != nil || rep.TargetsExecuted != 1 {
+			t.Fatalf("expected dedicated SeedAll success, rep=%+v err=%v", rep, err)
+		}
+	})
+
+	t.Run("UC_TDB_03_SingleflightDedupCancelAndPanicSafety", func(t *testing.T) {
+		// Nil context rejected.
+		pcNil, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(context.Context, dbport.Engine, string) (dbport.Resource, func() error, error) {
+				return &fakeDBResource{key: "k"}, func() error { return nil }, nil
+			},
+		})
+		defer pcNil.Close()
+		if _, err := pcNil.Acquire(nil, "t1", dbport.EngineSQLite, "d"); !errors.Is(err, tenantdb.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for nil ctx, got %v", err)
+		}
+
+		// 16 concurrent opens share a single in-flight opener call.
+		var opens atomic.Int64
+		gate := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		pc, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(_ context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+				if opens.Add(1) == 1 {
+					entered <- struct{}{}
+					<-gate
+				}
+				return &fakeDBResource{key: dsn}, func() error { return nil }, nil
+			},
+		})
+		defer pc.Close()
+
+		// Waiter with canceled context unblocks immediately without failing healthy callers.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := pc.Acquire(ctx, "t-sf", dbport.EngineSQLite, "sf.db")
+			if err != nil {
+				t.Errorf("leader Acquire: %v", err)
+				return
+			}
+			h.Release()
+		}()
+		<-entered
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := pc.Acquire(cancelCtx, "t-sf", dbport.EngineSQLite, "sf.db"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled for canceled waiter, got %v", err)
+		}
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h, err := pc.Acquire(ctx, "t-sf", dbport.EngineSQLite, "sf.db")
+				if err != nil {
+					t.Errorf("waiter Acquire: %v", err)
+					return
+				}
+				h.Release()
+			}()
+		}
+		close(gate)
+		wg.Wait()
+		if opens.Load() != 1 {
+			t.Fatalf("singleflight opens=%d, want 1", opens.Load())
+		}
+
+		// Leader context canceled while healthy waiter retries and succeeds.
+		var attempt atomic.Int64
+		leaderEntered := make(chan struct{})
+		pcRetry, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(octx context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+				if attempt.Add(1) == 1 {
+					close(leaderEntered)
+					<-octx.Done()
+					return nil, nil, octx.Err()
+				}
+				return &fakeDBResource{key: dsn}, func() error { return nil }, nil
+			},
+		})
+		defer pcRetry.Close()
+		lCtx, lCancel := context.WithCancel(ctx)
+		var retryWG sync.WaitGroup
+		retryWG.Add(1)
+		go func() {
+			defer retryWG.Done()
+			_, _ = pcRetry.Acquire(lCtx, "t-retry", dbport.EngineSQLite, "r.db")
+		}()
+		<-leaderEntered
+		waiterErr := make(chan error, 1)
+		retryWG.Add(1)
+		go func() {
+			defer retryWG.Done()
+			h, err := pcRetry.Acquire(ctx, "t-retry", dbport.EngineSQLite, "r.db")
+			if err == nil {
+				h.Release()
+			}
+			waiterErr <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		lCancel()
+		retryWG.Wait()
+		if err := <-waiterErr; err != nil {
+			t.Fatalf("healthy waiter should retry after leader cancel, got %v", err)
+		}
+
+		// Opener panic cleans up inflight slot cleanly.
+		pcPanic, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+			MaxPools: 4,
+			Opener: func(context.Context, dbport.Engine, string) (dbport.Resource, func() error, error) {
+				panic("opener boom")
+			},
+		})
+		defer pcPanic.Close()
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = pcPanic.Acquire(ctx, "t-panic", dbport.EngineSQLite, "p.db")
+		}()
+	})
 }

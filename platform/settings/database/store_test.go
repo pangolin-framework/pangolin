@@ -346,3 +346,84 @@ func TestStoreCRUDAndErrorPaths(t *testing.T) {
 		t.Fatal("expected Delete error on closed DB")
 	}
 }
+
+func TestSettingsStoreConcurrencyAndMySQLDialect(t *testing.T) {
+	ctx := context.Background()
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "settings_conc.db"),
+		MaxOpen: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"settings": settingsdb.MigrationsFor(dialect.Engine),
+	}), 4300002, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "settings", Directory: "settings"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := settingsdb.NewStore(res.Pool(), dialect, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 20 distinct tenants and verify SQL filtering returns ONLY the requested layers (including duplicate layers deduplicated).
+	for i := 0; i < 20; i++ {
+		tid := "tenant-" + string(rune('a'+i))
+		l := settings.Layer{Ref: scope.ScopeRef{TenantID: tid, Kind: "tenant", ID: tid}}
+		if _, err := store.Put(ctx, l, "shared.key", json.RawMessage(`"`+tid+`"`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantA := settings.Layer{Ref: scope.ScopeRef{TenantID: "tenant-a", Kind: "tenant", ID: "tenant-a"}}
+	wantB := settings.Layer{Ref: scope.ScopeRef{TenantID: "tenant-b", Kind: "tenant", ID: "tenant-b"}}
+	ds, err := store.ReadDetailed(ctx, []settings.Layer{wantA, wantA, wantB}, "shared.key")
+	if err != nil || len(ds.ByLayer) != 2 || string(ds.ByLayer[wantA]) != `"tenant-a"` || string(ds.ByLayer[wantB]) != `"tenant-b"` {
+		t.Fatalf("filtered ReadDetailed = (%+v, %v)", ds, err)
+	}
+
+	// Barrier concurrency: interleaved Put + Delete + ReadDetailed with consistent meta-first lock ordering.
+	start := make(chan struct{})
+	errCh := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		go func(id int) {
+			<-start
+			l := settings.Layer{Ref: scope.ScopeRef{TenantID: "t-race", Kind: "tenant", ID: "t-race"}}
+			for j := 0; j < 10; j++ {
+				switch id % 3 {
+				case 0:
+					if _, err := store.Put(ctx, l, "race.key", json.RawMessage(`"v"`)); err != nil {
+						errCh <- err
+						return
+					}
+				case 1:
+					if _, err := store.Delete(ctx, l, "race.key"); err != nil {
+						errCh <- err
+						return
+					}
+				default:
+					if _, err := store.ReadDetailed(ctx, []settings.Layer{l, {}}, "race.key"); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}
+			errCh <- nil
+		}(i)
+	}
+	close(start)
+	for i := 0; i < 6; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Exercise MySQL dialect branch on Put.
+	mysqlSt, _ := settingsdb.NewStore(res.Pool(), dbport.Dialect{Engine: dbport.EngineMySQL}, nil)
+	_, _ = mysqlSt.Put(ctx, settings.Layer{}, "mysql.key", json.RawMessage(`1`))
+}

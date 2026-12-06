@@ -87,11 +87,19 @@ func (m *MemoryStore) FindAccountByIdentifier(_ context.Context, tenantID, ident
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	norm := strings.ToLower(strings.TrimSpace(identifier))
+	if norm == "" {
+		return Account{}, ErrNotFound
+	}
+	isEmail := strings.Contains(norm, "@")
 	for _, acc := range m.accounts {
 		if tenantID != "" && acc.TenantID != tenantID {
 			continue
 		}
-		if strings.ToLower(acc.Email) == norm || strings.ToLower(acc.Username) == norm {
+		if isEmail {
+			if strings.ToLower(acc.Email) == norm {
+				return acc, nil
+			}
+		} else if strings.ToLower(acc.Username) == norm {
 			return acc, nil
 		}
 	}
@@ -164,7 +172,10 @@ func (m *MemoryStore) SetPendingTOTPSecret(_ context.Context, tenantID, accountI
 	if !ok {
 		return ErrNotFound
 	}
-	acc.TOTPSecretEnc = secretEnc
+	if acc.TOTPEnabled {
+		return ErrConflict
+	}
+	acc.PendingTOTPSecretEnc = secretEnc
 	acc.UpdatedAt = now
 	m.accounts[ak] = acc
 	return nil
@@ -178,6 +189,14 @@ func (m *MemoryStore) EnableTOTP(_ context.Context, tenantID, accountID string, 
 	if !ok {
 		return ErrNotFound
 	}
+	if acc.TOTPEnabled {
+		return ErrConflict
+	}
+	if acc.PendingTOTPSecretEnc == "" {
+		return ErrInvalidTOTP
+	}
+	acc.TOTPSecretEnc = acc.PendingTOTPSecretEnc
+	acc.PendingTOTPSecretEnc = ""
 	acc.TOTPEnabled = true
 	acc.LastTOTPStep = step
 	acc.UpdatedAt = now
@@ -200,6 +219,7 @@ func (m *MemoryStore) DisableTOTP(_ context.Context, tenantID, accountID string,
 	}
 	acc.TOTPEnabled = false
 	acc.TOTPSecretEnc = ""
+	acc.PendingTOTPSecretEnc = ""
 	acc.LastTOTPStep = 0
 	acc.UpdatedAt = now
 	m.accounts[ak] = acc
@@ -215,10 +235,11 @@ func (m *MemoryStore) UpdateLastTOTPStep(_ context.Context, tenantID, accountID 
 	if !ok {
 		return ErrNotFound
 	}
-	if step > acc.LastTOTPStep {
-		acc.LastTOTPStep = step
-		m.accounts[ak] = acc
+	if !acc.TOTPEnabled || step <= acc.LastTOTPStep {
+		return ErrInvalidTOTP
 	}
+	acc.LastTOTPStep = step
+	m.accounts[ak] = acc
 	return nil
 }
 
@@ -240,6 +261,9 @@ func (m *MemoryStore) ConsumeRecoveryCode(_ context.Context, tenantID, accountID
 func (m *MemoryStore) CreateSession(_ context.Context, sess Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if sess.AccountRevision <= 0 {
+		sess.AccountRevision = 1
+	}
 	m.sessions[sess.ID] = sess
 	m.sessionByHash[sess.TokenHash] = sess.ID
 	return nil
@@ -287,6 +311,12 @@ func (m *MemoryStore) RevokeSession(_ context.Context, tenantID, sessionID strin
 	}
 	s.Revoked = true
 	m.sessions[sessionID] = s
+	for id, rt := range m.refresh {
+		if rt.TenantID == tenantID && rt.SessionID == sessionID {
+			rt.Revoked = true
+			m.refresh[id] = rt
+		}
+	}
 	return nil
 }
 
@@ -309,6 +339,9 @@ func (m *MemoryStore) RevokeAllAccountSessions(_ context.Context, tenantID, acco
 func (m *MemoryStore) CreateRefreshToken(_ context.Context, rt RefreshToken) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if rt.AccountRevision <= 0 {
+		rt.AccountRevision = 1
+	}
 	m.refresh[rt.ID] = rt
 	m.refreshByHash[rt.TokenHash] = rt.ID
 	return nil
@@ -328,12 +361,32 @@ func (m *MemoryStore) MarkRefreshTokenUsedAndInsert(_ context.Context, oldID str
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rt, ok := m.refresh[oldID]
-	if !ok || rt.UsedAt != nil || rt.Revoked {
+	if !ok {
 		return false, nil
+	}
+	if rt.UsedAt != nil {
+		return false, nil
+	}
+	sess, ok := m.sessions[rt.SessionID]
+	if !ok || sess.TenantID != rt.TenantID || sess.Revoked || !sess.ExpiresAt.After(usedAt) {
+		return false, ErrSessionRevoked
+	}
+	acc, ok := m.accounts[accountKey{tenantID: rt.TenantID, accountID: rt.AccountID}]
+	if !ok || acc.State != StateActive {
+		return false, ErrAccountSuspended
+	}
+	if (sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision) || (rt.AccountRevision > 0 && rt.AccountRevision != acc.Revision) {
+		return false, ErrSessionRevoked
+	}
+	if rt.Revoked || !rt.ExpiresAt.After(usedAt) {
+		return false, ErrSessionRevoked
 	}
 	t := usedAt.UTC()
 	rt.UsedAt = &t
 	m.refresh[oldID] = rt
+	if next.AccountRevision <= 0 {
+		next.AccountRevision = acc.Revision
+	}
 	m.refresh[next.ID] = next
 	m.refreshByHash[next.TokenHash] = next.ID
 	return true, nil
@@ -345,6 +398,30 @@ func (m *MemoryStore) RevokeRefreshFamily(_ context.Context, familyID string) er
 	for id, rt := range m.refresh {
 		if rt.FamilyID == familyID {
 			rt.Revoked = true
+			m.refresh[id] = rt
+			if sess, ok := m.sessions[rt.SessionID]; ok && sess.TenantID == rt.TenantID {
+				sess.Revoked = true
+				m.sessions[rt.SessionID] = sess
+			}
+		}
+	}
+	return nil
+}
+
+// AdvanceSessionRevision updates an active kept session (and its unrevoked refresh
+// tokens) from expectedRev to newRev after an authenticated password change.
+func (m *MemoryStore) AdvanceSessionRevision(_ context.Context, tenantID, accountID, sessionID string, expectedRev, newRev int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.TenantID != tenantID || s.AccountID != accountID || s.Revoked || s.AccountRevision != expectedRev {
+		return nil
+	}
+	s.AccountRevision = newRev
+	m.sessions[sessionID] = s
+	for id, rt := range m.refresh {
+		if rt.TenantID == tenantID && rt.AccountID == accountID && rt.SessionID == sessionID && !rt.Revoked && rt.AccountRevision == expectedRev {
+			rt.AccountRevision = newRev
 			m.refresh[id] = rt
 		}
 	}

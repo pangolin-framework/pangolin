@@ -85,11 +85,15 @@ func NewClientResolver(trustedCIDRs []string, opts ...ClientResolverOption) (*Cl
 			if err != nil {
 				return nil, fmt.Errorf("%w: invalid CIDR %q: %v", ErrInvalidProxyConfig, raw, err)
 			}
-			prefixes = append(prefixes, p.Masked())
+			p = p.Masked()
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+			}
+			prefixes = append(prefixes, p)
 			continue
 		}
 		addr, err := netip.ParseAddr(s)
-		if err != nil {
+		if err != nil || addr.Zone() != "" {
 			return nil, fmt.Errorf("%w: invalid IP %q: %v", ErrInvalidProxyConfig, raw, err)
 		}
 		addr = addr.Unmap()
@@ -114,7 +118,7 @@ func (cr *ClientResolver) IsTrusted(addr netip.Addr) bool {
 	if cr == nil || !addr.IsValid() {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	for _, p := range cr.trusted {
 		if p.Contains(addr) {
 			return true
@@ -146,60 +150,77 @@ func (cr *ClientResolver) Resolve(req *http.Request) ClientInfo {
 		return info
 	}
 
-	if cr.trustFwdProto {
-		if proto := firstHeaderToken(req.Header.Get("X-Forwarded-Proto")); proto == "https" || proto == "http" {
-			info.Scheme = proto
-		}
-	}
-	if cr.trustFwdHost {
-		if h := firstHeaderToken(req.Header.Get("X-Forwarded-Host")); h != "" && !strings.ContainsAny(h, "/\\ \t\r\n") {
-			info.Host = h
-		}
-	}
-
-	// Collect all X-Forwarded-For values in header order and peel right-to-left.
+	// Resolve and validate forwarded client IP BEFORE applying forwarded
+	// Scheme/Host so malformed or conflicting proxy chains fail closed cleanly
+	// without honoring spoofed X-Forwarded-Proto or X-Forwarded-Host headers.
 	xffValues := req.Header.Values("X-Forwarded-For")
 	if len(xffValues) > 0 {
 		var hops []string
 		for _, line := range xffValues {
 			for _, part := range strings.Split(line, ",") {
 				trimmed := strings.TrimSpace(part)
-				if trimmed != "" {
-					hops = append(hops, trimmed)
+				if trimmed == "" {
+					// Empty/comma-only XFF or empty segment between commas fails closed;
+					// do not fall back to X-Real-IP and do not honor forwarded Scheme/Host.
+					return info
 				}
+				hops = append(hops, trimmed)
 			}
 		}
-		if len(hops) > 0 {
-			var leftmostValid netip.Addr
-			for i := len(hops) - 1; i >= 0; i-- {
-				addr, err := parseIPToken(hops[i])
-				if err != nil {
-					// Malformed hop in XFF chain fails closed to DirectIP, Trusted=false.
-					return info
-				}
-				leftmostValid = addr
-				if !cr.IsTrusted(addr) {
-					info.IP = addr
-					info.Trusted = true
-					return info
-				}
-			}
-			// Every hop in XFF was a trusted proxy; use the leftmost valid hop.
-			if leftmostValid.IsValid() {
-				info.IP = leftmostValid
-				info.Trusted = true
+		var leftmostValid netip.Addr
+		foundClient := false
+		for i := len(hops) - 1; i >= 0; i-- {
+			addr, err := parseIPToken(hops[i])
+			if err != nil {
+				// Malformed hop in XFF chain fails closed to DirectIP, Trusted=false.
 				return info
+			}
+			leftmostValid = addr
+			if !cr.IsTrusted(addr) {
+				info.IP = addr
+				info.Trusted = true
+				foundClient = true
+				break
+			}
+		}
+		if !foundClient {
+			// Every hop in XFF was a trusted proxy; use the leftmost valid hop.
+			if !leftmostValid.IsValid() {
+				return info
+			}
+			info.IP = leftmostValid
+			info.Trusted = true
+		}
+	} else if cr.trustXRealIP {
+		xRealValues := req.Header.Values("X-Real-IP")
+		if len(xRealValues) > 0 {
+			var resolved netip.Addr
+			for _, raw := range xRealValues {
+				addr, err := parseIPToken(raw)
+				if err != nil {
+					return info
+				}
+				if resolved.IsValid() && resolved != addr {
+					// Conflicting X-Real-IP header lines fail closed.
+					return info
+				}
+				resolved = addr
+			}
+			if resolved.IsValid() {
+				info.IP = resolved
+				info.Trusted = true
 			}
 		}
 	}
 
-	if cr.trustXRealIP {
-		if raw := strings.TrimSpace(req.Header.Get("X-Real-IP")); raw != "" {
-			if addr, err := parseIPToken(raw); err == nil {
-				info.IP = addr
-				info.Trusted = true
-				return info
-			}
+	if cr.trustFwdProto {
+		if proto, ok := resolveForwardedProto(req.Header.Values("X-Forwarded-Proto")); ok {
+			info.Scheme = proto
+		}
+	}
+	if cr.trustFwdHost {
+		if h, ok := resolveForwardedHost(req.Header.Values("X-Forwarded-Host")); ok {
+			info.Host = h
 		}
 	}
 
@@ -210,7 +231,7 @@ func (cr *ClientResolver) Resolve(req *http.Request) ClientInfo {
 // request context via a package-private ambient.Var.
 func ClientMiddleware(resolver *ClientResolver) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		if next == nil {
+		if isNilInterface(next) {
 			return http.NotFoundHandler()
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -226,31 +247,220 @@ func parseRemoteAddr(remoteAddr string) netip.Addr {
 	if trimmed == "" {
 		return netip.Addr{}
 	}
-	host, _, err := net.SplitHostPort(trimmed)
-	if err == nil {
-		trimmed = host
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	} else if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		host = trimmed[1 : len(trimmed)-1]
 	}
-	addr, err := parseIPToken(trimmed)
+	addr, err := netip.ParseAddr(host)
 	if err != nil {
 		return netip.Addr{}
 	}
-	return addr
+	return addr.WithZone("").Unmap()
 }
 
 func parseIPToken(raw string) (netip.Addr, error) {
 	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimPrefix(trimmed, "[")
-	trimmed = strings.TrimSuffix(trimmed, "]")
+	if trimmed == "" {
+		return netip.Addr{}, errors.New("empty IP token")
+	}
+	bracketed := false
+	if strings.HasPrefix(trimmed, "[") {
+		bracketed = true
+		if strings.HasSuffix(trimmed, "]") {
+			inner := trimmed[1 : len(trimmed)-1]
+			if strings.ContainsAny(inner, "[]") {
+				return netip.Addr{}, errors.New("unbalanced brackets")
+			}
+			trimmed = inner
+		} else {
+			host, port, err := net.SplitHostPort(trimmed)
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			if !isValidPort(port) {
+				return netip.Addr{}, errors.New("invalid port")
+			}
+			trimmed = host
+		}
+	} else if strings.ContainsAny(trimmed, "[]") {
+		return netip.Addr{}, errors.New("unbalanced brackets")
+	} else if strings.Count(trimmed, ":") == 1 {
+		host, port, err := net.SplitHostPort(trimmed)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		if !isValidPort(port) {
+			return netip.Addr{}, errors.New("invalid port")
+		}
+		trimmed = host
+	}
+	if strings.Contains(trimmed, "%") {
+		return netip.Addr{}, errors.New("IPv6 zone ID forbidden")
+	}
 	addr, err := netip.ParseAddr(trimmed)
 	if err != nil {
 		return netip.Addr{}, err
 	}
+	if bracketed && !addr.Is6() {
+		return netip.Addr{}, errors.New("brackets only valid for IPv6")
+	}
+	if addr.Zone() != "" {
+		return netip.Addr{}, errors.New("IPv6 zone ID forbidden")
+	}
 	return addr.Unmap(), nil
 }
 
-func firstHeaderToken(v string) string {
-	if idx := strings.IndexByte(v, ','); idx >= 0 {
-		v = v[:idx]
+func resolveForwardedProto(values []string) (string, bool) {
+	if len(values) == 0 {
+		return "", false
 	}
-	return strings.ToLower(strings.TrimSpace(v))
+	selected := ""
+	for _, line := range values {
+		parts := strings.Split(line, ",")
+		lineProto := ""
+		for i, part := range parts {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok != "http" && tok != "https" {
+				return "", false
+			}
+			if i == 0 {
+				lineProto = tok
+			}
+		}
+		if selected == "" {
+			selected = lineProto
+		} else if selected != lineProto {
+			return "", false
+		}
+	}
+	return selected, selected != ""
+}
+
+func resolveForwardedHost(values []string) (string, bool) {
+	if len(values) == 0 {
+		return "", false
+	}
+	selected := ""
+	for _, line := range values {
+		parts := strings.Split(line, ",")
+		lineHost := ""
+		for i, part := range parts {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if !isValidForwardedHost(tok) {
+				return "", false
+			}
+			if i == 0 {
+				lineHost = tok
+			}
+		}
+		if selected == "" {
+			selected = lineHost
+		} else if selected != lineHost {
+			return "", false
+		}
+	}
+	return selected, selected != ""
+}
+
+func isValidForwardedHost(h string) bool {
+	if h == "" || len(h) > 260 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '@', '?', '#', '/', '\\', '%':
+			return false
+		}
+	}
+	if strings.HasPrefix(h, "[") {
+		var ipLiteral string
+		if strings.HasSuffix(h, "]") {
+			ipLiteral = h[1 : len(h)-1]
+			if strings.ContainsAny(ipLiteral, "[]") {
+				return false
+			}
+		} else {
+			host, port, err := net.SplitHostPort(h)
+			if err != nil || !isValidPort(port) {
+				return false
+			}
+			ipLiteral = host
+		}
+		addr, err := netip.ParseAddr(ipLiteral)
+		return err == nil && addr.Is6() && addr.Zone() == ""
+	}
+	if strings.ContainsAny(h, "[]") {
+		return false
+	}
+	host := h
+	if colons := strings.Count(h, ":"); colons > 1 {
+		return false
+	} else if colons == 1 {
+		var port string
+		var err error
+		host, port, err = net.SplitHostPort(h)
+		if err != nil || !isValidPort(port) {
+			return false
+		}
+	}
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Is4()
+	}
+	return isValidHostname(host)
+}
+
+func isValidHostname(host string) bool {
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isAlpha := c >= 'a' && c <= 'z'
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit && c != '-' {
+				return false
+			}
+		}
+	}
+	last := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+func isValidPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 || port[0] == '0' {
+		return false
+	}
+	val := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		val = val*10 + int(c-'0')
+	}
+	return val >= 1 && val <= 65535
 }

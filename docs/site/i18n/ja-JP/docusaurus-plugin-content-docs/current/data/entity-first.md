@@ -1,6 +1,6 @@
 ---
 title: Entity-First と設定駆動の DB 可搬性
-description: panGOlin v0.5.0 の中核データ設計原則：依存ゼロの domain 能力インターフェース、EntityMeta[T]、DialectFromConfig により、1 つのコードベースで PostgreSQL / MySQL / SQLite へ展開します。
+description: panGOlin v0.5.1 の中核データ設計原則：依存ゼロの domain 能力インターフェース、EntityMeta[T]、DialectFromConfig により、1 つのコードベースで PostgreSQL / MySQL / SQLite へ展開します。
 ---
 
 :::tip[New in v0.2.0]

@@ -19,12 +19,12 @@ type docState string
 type docTrigger string
 
 const (
-	stateDraft     docState = "draft"
-	stateReview    docState = "review"
-	stateApproved  docState = "approved"
-	stateRejected  docState = "rejected"
-	stateArchived  docState = "archived"
-	stateOrphan    docState = "orphan"
+	stateDraft    docState = "draft"
+	stateReview   docState = "review"
+	stateApproved docState = "approved"
+	stateRejected docState = "rejected"
+	stateArchived docState = "archived"
+	stateOrphan   docState = "orphan"
 
 	trigSubmit  docTrigger = "submit"
 	trigApprove docTrigger = "approve"
@@ -36,12 +36,12 @@ const (
 )
 
 type orderDoc struct {
-	ID       string
-	Tenant   string
-	State    docState
-	Amount   int
-	Notes    []string
-	Urgent   bool
+	ID     string
+	Tenant string
+	State  docState
+	Amount int
+	Notes  []string
+	Urgent bool
 }
 
 func (o *orderDoc) GetID() string       { return o.ID }
@@ -562,4 +562,266 @@ func TestRunnerAdditionalErrorPaths(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+type customErrAuth struct {
+	fn func(ctx context.Context, perm string) error
+}
+
+func (a customErrAuth) Authorize(ctx context.Context, perm string) error { return a.fn(ctx, perm) }
+
+func TestSM1TenantFailClosedAuthInfraAndUOWFail(t *testing.T) {
+	// 1. Explicit WithTenantID rejects empty tenant on Fire, CanFire, PermittedTriggers.
+	def, err := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("strict-tenant",
+		func(o *orderDoc) docState { return o.State },
+		func(o *orderDoc, s docState) { o.State = s },
+	).
+		WithTenantID(func(o *orderDoc) string { return o.Tenant }).
+		Initial(stateDraft).
+		State(stateDraft).
+		Permit(trigSubmit, stateReview).
+		State(stateReview).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := statemachine.NewRunner(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := scopedCtx(t, "t1", "u1")
+	emptyTenantDoc := &orderDoc{ID: "d0", Tenant: "", State: stateDraft}
+	foreignDoc := &orderDoc{ID: "d2", Tenant: "t2", State: stateDraft}
+
+	if _, _, err := runner.CanFire(ctx, emptyTenantDoc, trigSubmit); !errors.Is(err, statemachine.ErrTenantMismatch) {
+		t.Fatalf("CanFire empty tenant expected ErrTenantMismatch, got %v", err)
+	}
+	if _, err := runner.PermittedTriggers(ctx, emptyTenantDoc); !errors.Is(err, statemachine.ErrTenantMismatch) {
+		t.Fatalf("PermittedTriggers empty tenant expected ErrTenantMismatch, got %v", err)
+	}
+	if _, _, err := runner.CanFire(ctx, foreignDoc, trigSubmit); !errors.Is(err, statemachine.ErrTenantMismatch) {
+		t.Fatalf("CanFire foreign tenant expected ErrTenantMismatch, got %v", err)
+	}
+	if _, err := runner.PermittedTriggers(ctx, foreignDoc); !errors.Is(err, statemachine.ErrTenantMismatch) {
+		t.Fatalf("PermittedTriggers foreign tenant expected ErrTenantMismatch, got %v", err)
+	}
+	if _, _, err := runner.CanFire(context.Background(), &orderDoc{ID: "d1", Tenant: "t1", State: stateDraft}, trigSubmit); !errors.Is(err, statemachine.ErrTenantMismatch) {
+		t.Fatalf("CanFire unscoped expected ErrTenantMismatch, got %v", err)
+	}
+	mgr, _ := newUOWManager(t, nil)
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		if _, err := runner.Fire(uctx, emptyTenantDoc, trigSubmit); !errors.Is(err, statemachine.ErrTenantMismatch) {
+			t.Fatalf("Fire empty tenant expected ErrTenantMismatch, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. checkRule: sanitized permission denied reason + infra error stops fallback rule.
+	infraErr := errors.New("policy db unreachable")
+	fallbackCalled := false
+	defFallback, err := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("fb",
+		func(o *orderDoc) docState { return o.State },
+		func(o *orderDoc, s docState) { o.State = s },
+	).
+		Initial(stateDraft).
+		State(stateDraft).
+		Permit(trigSubmit, stateReview, statemachine.RequirePermission[*orderDoc, docState, docTrigger]("docs.submit")).
+		Permit(trigSubmit, stateApproved, statemachine.WithGuard[*orderDoc, docState, docTrigger]("fb_guard", func(context.Context, *orderDoc) (statemachine.GuardResult, error) {
+			fallbackCalled = true
+			return statemachine.GuardOK(), nil
+		})).
+		State(stateReview).
+		State(stateApproved).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrapped ErrDenied must be sanitized so secret detail never leaks.
+	sanitizedRunner, _ := statemachine.NewRunner(defFallback, statemachine.WithAuthorizer[*orderDoc, docState, docTrigger](customErrAuth{
+		fn: func(context.Context, string) error {
+			return errors.Join(scope.ErrDenied, errors.New("secret-internal-role-dump"))
+		},
+	}))
+	// Test with single-rule machine to inspect unmet guard reason cleanly.
+	defSinglePerm, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("sp",
+		func(o *orderDoc) docState { return o.State },
+		func(o *orderDoc, s docState) { o.State = s },
+	).Initial(stateDraft).State(stateDraft).
+		Permit(trigSubmit, stateReview, statemachine.RequirePermission[*orderDoc, docState, docTrigger]("docs.submit")).
+		State(stateReview).Build()
+	singleRunner, _ := statemachine.NewRunner(defSinglePerm, statemachine.WithAuthorizer[*orderDoc, docState, docTrigger](customErrAuth{
+		fn: func(context.Context, string) error {
+			return errors.Join(scope.ErrDenied, errors.New("secret-internal-role-dump"))
+		},
+	}))
+	ok, unmet, err := singleRunner.CanFire(ctx, &orderDoc{Tenant: "t1", State: stateDraft}, trigSubmit)
+	if err != nil || ok || len(unmet) != 1 || unmet[0].Reason != "permission denied" || strings.Contains(unmet[0].Reason, "secret") {
+		t.Fatalf("expected sanitized permission denied, got ok=%v unmet=%+v err=%v", ok, unmet, err)
+	}
+	_ = sanitizedRunner
+
+	// Infra error must propagate immediately without invoking fallback rule!
+	infraRunner, _ := statemachine.NewRunner(defFallback, statemachine.WithAuthorizer[*orderDoc, docState, docTrigger](customErrAuth{
+		fn: func(context.Context, string) error { return infraErr },
+	}))
+	doc := &orderDoc{ID: "d1", Tenant: "t1", State: stateDraft}
+	if _, _, err := infraRunner.CanFire(ctx, doc, trigSubmit); !errors.Is(err, infraErr) || fallbackCalled {
+		t.Fatalf("CanFire infra err=%v fallbackCalled=%v", err, fallbackCalled)
+	}
+	if _, err := infraRunner.PermittedTriggers(ctx, doc); !errors.Is(err, infraErr) || fallbackCalled {
+		t.Fatalf("PermittedTriggers infra err=%v fallbackCalled=%v", err, fallbackCalled)
+	}
+	_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		if _, err := infraRunner.Fire(uctx, doc, trigSubmit); !errors.Is(err, infraErr) || fallbackCalled {
+			t.Fatalf("Fire infra err=%v fallbackCalled=%v", err, fallbackCalled)
+		}
+		return nil
+	})
+
+	// 3. Every hook/action/enqueue error poisons UOW via uow.Fail even if callback returns nil!
+	boom := errors.New("hook-failure")
+	cases := []struct {
+		name  string
+		build func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger)
+	}{
+		{
+			name: "onExit",
+			build: func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger) {
+				d, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("m",
+					func(o *orderDoc) docState { return o.State }, func(o *orderDoc, s docState) { o.State = s },
+				).Initial(stateDraft).State(stateDraft).
+					OnExit(func(context.Context, statemachine.Transition[*orderDoc, docState, docTrigger]) error { return boom }).
+					Permit(trigSubmit, stateReview).State(stateReview).Build()
+				r, _ := statemachine.NewRunner(d)
+				return r, trigSubmit
+			},
+		},
+		{
+			name: "transAction",
+			build: func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger) {
+				d, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("m",
+					func(o *orderDoc) docState { return o.State }, func(o *orderDoc, s docState) { o.State = s },
+				).Initial(stateDraft).State(stateDraft).
+					Permit(trigSubmit, stateReview, statemachine.WithAction[*orderDoc, docState, docTrigger](func(context.Context, statemachine.Transition[*orderDoc, docState, docTrigger]) error { return boom })).
+					State(stateReview).Build()
+				r, _ := statemachine.NewRunner(d)
+				return r, trigSubmit
+			},
+		},
+		{
+			name: "onEntry",
+			build: func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger) {
+				d, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("m",
+					func(o *orderDoc) docState { return o.State }, func(o *orderDoc, s docState) { o.State = s },
+				).Initial(stateDraft).State(stateDraft).Permit(trigSubmit, stateReview).
+					State(stateReview).OnEntry(func(context.Context, statemachine.Transition[*orderDoc, docState, docTrigger]) error { return boom }).Build()
+				r, _ := statemachine.NewRunner(d)
+				return r, trigSubmit
+			},
+		},
+		{
+			name: "onTransition",
+			build: func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger) {
+				d, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("m",
+					func(o *orderDoc) docState { return o.State }, func(o *orderDoc, s docState) { o.State = s },
+				).Initial(stateDraft).State(stateDraft).Permit(trigSubmit, stateReview).State(stateReview).Build()
+				r, _ := statemachine.NewRunner(d, statemachine.WithOnTransition[*orderDoc, docState, docTrigger](func(context.Context, statemachine.Transition[*orderDoc, docState, docTrigger]) error { return boom }))
+				return r, trigSubmit
+			},
+		},
+		{
+			name: "localBusEnqueue",
+			build: func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger) {
+				d, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("m",
+					func(o *orderDoc) docState { return o.State }, func(o *orderDoc, s docState) { o.State = s },
+				).Initial(stateDraft).State(stateDraft).Permit(trigSubmit, stateReview).State(stateReview).Build()
+				r, _ := statemachine.NewRunner(d, statemachine.WithLocalBus[*orderDoc, docState, docTrigger](errBus{err: boom}))
+				return r, trigSubmit
+			},
+		},
+		{
+			name: "internalAction",
+			build: func() (*statemachine.Runner[*orderDoc, docState, docTrigger], docTrigger) {
+				d, _ := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("m",
+					func(o *orderDoc) docState { return o.State }, func(o *orderDoc, s docState) { o.State = s },
+				).Initial(stateDraft).State(stateDraft).
+					InternalTransition(trigTouch, func(context.Context, *orderDoc) error { return boom }).Build()
+				r, _ := statemachine.NewRunner(d)
+				return r, trigTouch
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, trig := tc.build()
+			m, res := newUOWManager(t, nil)
+			d := &orderDoc{ID: "d1", Tenant: "t1", State: stateDraft}
+			wErr := m.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+				if _, err := r.Fire(uctx, d, trig); !errors.Is(err, boom) {
+					t.Fatalf("expected boom, got %v", err)
+				}
+				return nil // swallow error: UOW MUST STILL ROLL BACK!
+			})
+			if !errors.Is(wErr, uow.ErrRollbackOnly) {
+				t.Fatalf("expected uow.ErrRollbackOnly, got %v", wErr)
+			}
+			if res.tx.committed || !res.tx.rolledBack {
+				t.Fatalf("expected tx rolled back (committed=%v rolledBack=%v)", res.tx.committed, res.tx.rolledBack)
+			}
+			if d.State != stateDraft {
+				t.Fatalf("expected state reverted to draft, got %s", d.State)
+			}
+		})
+	}
+}
+
+func TestSM2BuildGraphValidation(t *testing.T) {
+	// InternalTransition with WithAction must be rejected.
+	_, err := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("int-act",
+		func(o *orderDoc) docState { return o.State },
+		func(o *orderDoc, s docState) { o.State = s },
+	).
+		Initial(stateDraft).
+		State(stateDraft).
+		InternalTransition(trigTouch, func(context.Context, *orderDoc) error { return nil },
+			statemachine.WithAction[*orderDoc, docState, docTrigger](func(context.Context, statemachine.Transition[*orderDoc, docState, docTrigger]) error { return nil }),
+		).
+		Build()
+	if !errors.Is(err, statemachine.ErrInvalidGraph) {
+		t.Fatalf("expected ErrInvalidGraph for internal transition with WithAction, got %v", err)
+	}
+
+	// Guarded rule declared after an unguarded rule for same (state, trigger) must be rejected.
+	_, err = statemachine.NewBuilder[*orderDoc, docState, docTrigger]("shadowed",
+		func(o *orderDoc) docState { return o.State },
+		func(o *orderDoc, s docState) { o.State = s },
+	).
+		Initial(stateDraft).
+		State(stateDraft).
+		Permit(trigSubmit, stateReview).
+		Permit(trigSubmit, stateApproved, statemachine.WithSyncGuard[*orderDoc, docState, docTrigger]("g", func(*orderDoc) statemachine.GuardResult { return statemachine.GuardOK() })).
+		State(stateReview).
+		State(stateApproved).
+		Build()
+	if !errors.Is(err, statemachine.ErrInvalidGraph) {
+		t.Fatalf("expected ErrInvalidGraph for guarded rule after unguarded rule, got %v", err)
+	}
+
+	// Guarded rule followed by unguarded fallback rule is valid!
+	if _, err := statemachine.NewBuilder[*orderDoc, docState, docTrigger]("guarded-then-fallback",
+		func(o *orderDoc) docState { return o.State },
+		func(o *orderDoc, s docState) { o.State = s },
+	).
+		Initial(stateDraft).
+		State(stateDraft).
+		Permit(trigSubmit, stateApproved, statemachine.WithSyncGuard[*orderDoc, docState, docTrigger]("g", func(*orderDoc) statemachine.GuardResult { return statemachine.GuardOK() })).
+		Permit(trigSubmit, stateReview).
+		State(stateReview).
+		State(stateApproved).
+		Build(); err != nil {
+		t.Fatalf("expected guarded + fallback to succeed, got %v", err)
+	}
 }

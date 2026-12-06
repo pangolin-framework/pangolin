@@ -3,8 +3,8 @@ title: Workflows & Event-Driven Sagas (Workflow & ProcessManager)
 description: Contract-first, zero-heavy-dependency DB-backed workflow engine (WaitForEvent, WaitUntil, Branch, StepBack, Compensate) and event-driven Process Manager (Saga).
 ---
 
-:::tip[New in v0.5.0]
-`v0.5.0` adds `modules/workflow` (migration `4800005_workflow.sql`) and `modules/processmanager` (migration `4800006_processmanager.sql`) across PostgreSQL (with `FORCE RLS`), MySQL 8.4, and SQLite, while keeping neutral runtime contracts open for external workflow engine sub-modules.
+:::tip[New in v0.5.0 · Updated in v0.5.1]
+`v0.5.0` adds `modules/workflow` (migration `4800005_workflow.sql`) and `modules/processmanager` (migration `4800006_processmanager.sql`) across PostgreSQL (with `FORCE RLS`), MySQL 8.4, and SQLite, while keeping neutral runtime contracts open for external workflow engine sub-modules. `v0.5.1` adds patch migrations `4800011_workflow_v051.sql` and `4800012_processmanager_v051.sql` for full scope owner isolation and hardens `Suspend`/`Resume` gates, transactional state isolation, event delivery races, and `ScheduleTimeout` integration with `jobs/database.Store`.
 :::
 
 ## DB-Backed Workflow Engine (`modules/workflow`)
@@ -25,12 +25,12 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/lock"
 )
 
-func buildWorkflowEngine(store *wfdb.Store, locker lock.Locker) *workflow.Engine {
+func buildWorkflowEngine(store *wfdb.Store, locker lock.Locker) (*workflow.Engine, error) {
 	return workflow.NewEngine(store, workflow.WithLocker(locker))
 }
 
-func startApproval(ctx context.Context, eng *workflow.Engine, req workflow.StartRequest) (workflow.Instance, error) {
-	return eng.Start(ctx, req)
+func startApproval(ctx context.Context, eng *workflow.Engine, initialData any) (workflow.Instance, error) {
+	return eng.Start(ctx, "expense-approval", initialData)
 }
 ```
 
@@ -52,11 +52,11 @@ import (
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 )
 
-func buildProcessRunner(store *pmdb.Store) *processmanager.Runner {
+func buildProcessRunner(store *pmdb.Store) (*processmanager.Runner, error) {
 	return processmanager.NewRunner(store)
 }
 
-func onPaymentTimeout(ctx context.Context, runner *processmanager.Runner, instanceID, token string) error {
-	return runner.HandleTimeout(ctx, instanceID, token)
+func onPaymentTimeout(ctx context.Context, runner *processmanager.Runner, correlationID, jobID string) (bool, error) {
+	return runner.HandleTimeout(ctx, "order-saga", correlationID, jobID)
 }
 ```

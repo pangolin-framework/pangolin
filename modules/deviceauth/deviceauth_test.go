@@ -239,6 +239,9 @@ func (s *stubDevStore) ApproveRegistration(ctx context.Context, regID string, de
 func (s *stubDevStore) RejectRegistration(ctx context.Context, regID string) error {
 	return s.base.RejectRegistration(ctx, regID)
 }
+func (s *stubDevStore) RecordFailedConfirmAttempt(ctx context.Context, regID string, maxAttempts int) error {
+	return s.base.RecordFailedConfirmAttempt(ctx, regID, maxAttempts)
+}
 func (s *stubDevStore) GetDevice(ctx context.Context, deviceID string) (deviceauth.Device, error) {
 	if s.getDevErr != nil {
 		return deviceauth.Device{}, s.getDevErr
@@ -248,8 +251,8 @@ func (s *stubDevStore) GetDevice(ctx context.Context, deviceID string) (deviceau
 func (s *stubDevStore) ListDevices(ctx context.Context, target scope.ScopeRef, owner scope.PrincipalRef) ([]deviceauth.Device, error) {
 	return s.base.ListDevices(ctx, target, owner)
 }
-func (s *stubDevStore) RotateDeviceKey(ctx context.Context, deviceID string, newPub []byte, newFingerprint string, now time.Time) (deviceauth.Device, error) {
-	return s.base.RotateDeviceKey(ctx, deviceID, newPub, newFingerprint, now)
+func (s *stubDevStore) RotateDeviceKey(ctx context.Context, deviceID, expectedFingerprint string, newPub []byte, newFingerprint string, now time.Time) (deviceauth.Device, error) {
+	return s.base.RotateDeviceKey(ctx, deviceID, expectedFingerprint, newPub, newFingerprint, now)
 }
 func (s *stubDevStore) RevokeDevice(ctx context.Context, target scope.ScopeRef, deviceID string, now time.Time) error {
 	if s.revokeDevErr != nil {
@@ -274,6 +277,9 @@ func (s *stubDevStore) RecordRequestNonce(ctx context.Context, deviceID, nonce s
 		return false, s.recordNonceErr
 	}
 	return s.base.RecordRequestNonce(ctx, deviceID, nonce, expiresAt)
+}
+func (s *stubDevStore) PruneExpiredNonces(ctx context.Context, now time.Time) (int64, error) {
+	return s.base.PruneExpiredNonces(ctx, now)
 }
 
 func newTestDevStore(t *testing.T) deviceauth.Store {

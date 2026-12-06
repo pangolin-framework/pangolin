@@ -27,7 +27,7 @@ import TabItem from '@theme/TabItem';
 
 ## 事前準備
 
-- [最初のアプリケーション](../getting-started/quickstart.mdx) を完了し、`v0.5.0` リポジトリを取得済みであること（`git clone --branch v0.5.0 https://github.com/pangolin-framework/pangolin.git`）。
+- [最初のアプリケーション](../getting-started/quickstart.mdx) を完了し、`v0.5.1` リポジトリを取得済みであること（`git clone --branch v0.5.1 https://github.com/pangolin-framework/pangolin.git`）。
 - **Docker Desktop**（または利用可能な Docker Linux Engine）と Docker Compose。
 - **ターミナル環境**：Windows では **PowerShell**（PowerShell 7 `pwsh` 推奨）、Linux / macOS では **Bash** と `curl`（下のタブは 1 度選択するとサイト全体で同期されます）。
 - ローカルの以下 4 つの loopback ポートが他プロセスに使用されていないこと：`15542`（PostgreSQL）、`14322`（NATS）、`18180`（デモ IdP）、`18181`（Bookstore API）。

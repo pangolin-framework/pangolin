@@ -5,6 +5,7 @@ package organization
 import (
 	"context"
 	"encoding/hex"
+	"slices"
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/kernel/di"
@@ -57,11 +58,21 @@ func (p *Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permissi
 // NewModule registers both kinds together; no standalone Enterprise module exists.
 // A deployment chooses this module or its replacement, never two authorities.
 func NewModule(identity scope.IdentityReader, authority Authority) (module.Module, error) {
+	return NewModuleWithTenantProvider(identity, scope.TenantScopeProvider{Identity: identity}, authority)
+}
+
+// NewModuleWithTenantProvider registers the organization scope provider
+// alongside a caller-supplied tenant ScopeProvider (such as tenancy.Provider)
+// in one sealed scope.Registry.
+func NewModuleWithTenantProvider(identity scope.IdentityReader, tenantProvider scope.ScopeProvider, authority Authority) (module.Module, error) {
+	if tenantProvider == nil || !slices.Contains(tenantProvider.Kinds(), "tenant") {
+		return module.Module{}, scope.ErrInvalid
+	}
 	provider, err := NewProvider(authority)
 	if err != nil {
 		return module.Module{}, err
 	}
-	registry, err := scope.NewRegistry(identity, scope.TenantScopeProvider{Identity: identity}, provider)
+	registry, err := scope.NewRegistry(identity, tenantProvider, provider)
 	if err != nil {
 		return module.Module{}, err
 	}

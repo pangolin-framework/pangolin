@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	_ "modernc.org/sqlite"
@@ -45,35 +47,87 @@ type Config struct {
 	Memory bool
 }
 
+const defaultFileMaxOpen = 4
+
+var activeWriteResourceVar = ambient.New[*Resource]()
+
 // Resource is a real SQLite database resource on the neutral Port.
 type Resource struct {
 	resource *database.SQLResource
+	writeSem chan struct{}
 }
 
-// withDefaultPragmas appends safe per-connection SQLite pragmas:
-//   - busy_timeout(5000) unless the caller already specified busy_timeout, so
-//     pooled writers wait cleanly under brief lock contention instead of
-//     failing immediately with SQLITE_BUSY.
-//   - journal_mode(WAL) for file-backed databases unless the caller already
-//     specified journal_mode, allowing concurrent readers alongside a writer.
-//   - foreign_keys(1) ALWAYS appended last so callers cannot silently weaken
-//     composite-owner referential integrity on any pooled connection.
-func withDefaultPragmas(dsn string, memory bool) string {
-	lower := strings.ToLower(dsn)
-	appendPragma := func(current, pragma string) string {
-		sep := "?"
-		if strings.Contains(current, "?") {
-			sep = "&"
+func pragmaMatches(pragma, target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(pragma))
+	if strings.HasPrefix(lower, target) {
+		rest := lower[len(target):]
+		return rest == "" || rest[0] == '(' || rest[0] == '=' || rest[0] == ' ' || rest[0] == '\t'
+	}
+	if dot := strings.IndexByte(lower, '.'); dot >= 0 {
+		rest := strings.TrimSpace(lower[dot+1:])
+		if strings.HasPrefix(rest, target) {
+			tail := rest[len(target):]
+			return tail == "" || tail[0] == '(' || tail[0] == '=' || tail[0] == ' ' || tail[0] == '\t'
 		}
-		return current + sep + "_pragma=" + pragma
 	}
-	if !strings.Contains(lower, "busy_timeout") {
-		dsn = appendPragma(dsn, "busy_timeout(5000)")
+	return false
+}
+
+// withDefaultPragmas parses DSN query parameters strictly via url.ParseQuery,
+// strips any caller foreign_keys overrides (_fk, _foreign_keys, or _pragma),
+// checks only query params (never filesystem path substrings) for busy_timeout
+// and journal_mode, and enforces _foreign_keys=1 on every pooled connection.
+func withDefaultPragmas(dsn string, memory bool) (string, error) {
+	base, rawQuery, hasQuery := strings.Cut(dsn, "?")
+	q := url.Values{}
+	if hasQuery {
+		parsed, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid sqlite dsn query: %v", uow.ErrOptionsInvalid, err)
+		}
+		q = parsed
 	}
-	if !memory && !strings.Contains(lower, "journal_mode") {
-		dsn = appendPragma(dsn, "journal_mode(WAL)")
+	for k := range q {
+		lk := strings.ToLower(k)
+		if lk == "_fk" || lk == "_foreign_keys" {
+			delete(q, k)
+		}
 	}
-	return appendPragma(dsn, "foreign_keys(1)")
+	var hasBusyTimeout, hasJournalMode bool
+	if q.Has("_busy_timeout") || q.Has("_timeout") {
+		hasBusyTimeout = true
+	}
+	if q.Has("_journal_mode") || q.Has("_journal") {
+		hasJournalMode = true
+	}
+	if pragmas, ok := q["_pragma"]; ok {
+		kept := make([]string, 0, len(pragmas))
+		for _, p := range pragmas {
+			if strings.Contains(strings.ToLower(p), "foreign_keys") {
+				continue
+			}
+			if pragmaMatches(p, "busy_timeout") {
+				hasBusyTimeout = true
+			}
+			if pragmaMatches(p, "journal_mode") {
+				hasJournalMode = true
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) == 0 {
+			q.Del("_pragma")
+		} else {
+			q["_pragma"] = kept
+		}
+	}
+	if !hasBusyTimeout {
+		q.Set("_busy_timeout", "5000")
+	}
+	if !memory && !hasJournalMode {
+		q.Set("_journal_mode", "WAL")
+	}
+	q.Set("_foreign_keys", "1")
+	return base + "?" + q.Encode(), nil
 }
 
 // Open validates the configuration and opens the real pool.
@@ -85,13 +139,19 @@ func Open(c Config) (*Resource, error) {
 	if c.Memory {
 		dsn = "file:" + url.PathEscape(c.Path) + "?mode=memory&cache=shared"
 	}
-	dsn = withDefaultPragmas(dsn, c.Memory)
+	var err error
+	dsn, err = withDefaultPragmas(dsn, c.Memory)
+	if err != nil {
+		return nil, err
+	}
 	opened, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	if c.MaxOpen > 0 {
 		opened.SetMaxOpenConns(c.MaxOpen)
+	} else if !c.Memory {
+		opened.SetMaxOpenConns(defaultFileMaxOpen)
 	}
 	inner, err := database.NewSQLResource(opened, database.SQLConfig{
 		Backend:       "sqlite",
@@ -106,10 +166,75 @@ func Open(c Config) (*Resource, error) {
 		_ = opened.Close()
 		return nil, err
 	}
-	return &Resource{resource: inner}, nil
+	var writeSem chan struct{}
+	if !c.Memory {
+		writeSem = make(chan struct{}, 1)
+	}
+	return &Resource{resource: inner, writeSem: writeSem}, nil
+}
+
+type writeLockTx struct {
+	inner uow.Transaction
+	sem   chan struct{}
+	once  sync.Once
+}
+
+func (t *writeLockTx) release() {
+	t.once.Do(func() { <-t.sem })
+}
+
+func (t *writeLockTx) Prepare(ctx context.Context) error {
+	if p, ok := t.inner.(interface{ Prepare(context.Context) error }); ok {
+		return p.Prepare(ctx)
+	}
+	return nil
+}
+
+func (t *writeLockTx) Commit(ctx context.Context) error {
+	err := t.inner.Commit(ctx)
+	t.release()
+	return err
+}
+
+func (t *writeLockTx) Rollback(ctx context.Context) error {
+	err := t.inner.Rollback(ctx)
+	t.release()
+	return err
+}
+
+func (t *writeLockTx) Release(ctx context.Context) error {
+	var err error
+	if rel, ok := t.inner.(interface{ Release(context.Context) error }); ok {
+		err = rel.Release(ctx)
+	}
+	t.release()
+	return err
+}
+
+func (t *writeLockTx) CommitFailureOutcome(err error) uow.Outcome {
+	if c, ok := t.inner.(interface{ CommitFailureOutcome(error) uow.Outcome }); ok {
+		return c.CommitFailureOutcome(err)
+	}
+	return uow.Unknown
 }
 
 func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	if r.writeSem != nil && o.Mode == uow.ReadWrite {
+		if active, ok := activeWriteResourceVar.Current(ctx); !ok || active != r {
+			select {
+			case r.writeSem <- struct{}{}:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			nextCtx, tx, err := r.resource.Begin(ctx, o)
+			if err != nil {
+				<-r.writeSem
+				return nil, nil, err
+			}
+			nextCtx = activeWriteResourceVar.With(nextCtx, r)
+			return nextCtx, &writeLockTx{inner: tx, sem: r.writeSem}, nil
+		}
+	}
 	return r.resource.Begin(ctx, o)
 }
 func (r *Resource) DatabaseKey() string                 { return r.resource.DatabaseKey() }

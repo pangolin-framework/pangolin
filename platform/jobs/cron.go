@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -28,14 +30,14 @@ const (
 // CronSchedule is a compiled 5-field POSIX cron expression
 // (minute, hour, day-of-month, month, day-of-week).
 type CronSchedule struct {
-	expr      string
-	minutes   uint64 // bits 0..59
-	hours     uint32 // bits 0..23
-	dom       uint32 // bits 1..31
-	months    uint16 // bits 1..12
-	dow       uint8  // bits 0..6 (0 = Sunday)
-	domWild   bool
-	dowWild   bool
+	expr    string
+	minutes uint64 // bits 0..59
+	hours   uint32 // bits 0..23
+	dom     uint32 // bits 1..31
+	months  uint16 // bits 1..12
+	dow     uint8  // bits 0..6 (0 = Sunday)
+	domWild bool
+	dowWild bool
 }
 
 // String returns the canonical cron expression string.
@@ -98,25 +100,40 @@ func ParseCron(expr string) (CronSchedule, error) {
 	}, nil
 }
 
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseCronField(field string, minVal, maxVal int, allowSevenAsZero bool) (uint64, error) {
 	if field == "" {
 		return 0, errors.New("empty field")
 	}
+	maxStep := maxVal - minVal + 1
 	var mask uint64
 	for _, part := range strings.Split(field, ",") {
 		if part == "" {
 			return 0, errors.New("empty list item")
 		}
 		step := 1
+		hasStep := false
 		rangePart := part
 		if strings.Contains(part, "/") {
+			hasStep = true
 			pieces := strings.Split(part, "/")
-			if len(pieces) != 2 {
+			if len(pieces) != 2 || !isASCIIDigits(pieces[1]) {
 				return 0, fmt.Errorf("invalid step %q", part)
 			}
 			var err error
 			step, err = strconv.Atoi(pieces[1])
-			if err != nil || step <= 0 {
+			if err != nil || step <= 0 || step > maxStep {
 				return 0, fmt.Errorf("invalid step value %q", pieces[1])
 			}
 			rangePart = pieces[0]
@@ -132,35 +149,29 @@ func parseCronField(field string, minVal, maxVal int, allowSevenAsZero bool) (ui
 				return 0, fmt.Errorf("invalid range %q", rangePart)
 			}
 			var err error
-			start, err = parseCronNum(bounds[0], minVal, maxVal, allowSevenAsZero)
+			start, err = parseCronNumRaw(bounds[0], minVal, maxVal, allowSevenAsZero)
 			if err != nil {
 				return 0, err
 			}
-			end, err = parseCronNum(bounds[1], minVal, maxVal, allowSevenAsZero)
+			end, err = parseCronNumRaw(bounds[1], minVal, maxVal, allowSevenAsZero)
 			if err != nil {
 				return 0, err
-			}
-			if allowSevenAsZero && bounds[1] == "7" && start <= 6 {
-				// Allow "5-7" meaning Fri(5), Sat(6), Sun(0).
-				for v := start; v <= 6; v += step {
-					mask |= 1 << uint(v)
-				}
-				if (7-start)%step == 0 {
-					mask |= 1 << 0
-				}
-				continue
 			}
 			if end < start {
 				return 0, fmt.Errorf("range end < start in %q", rangePart)
 			}
 		default:
-			v, err := parseCronNum(rangePart, minVal, maxVal, allowSevenAsZero)
+			v, err := parseCronNumRaw(rangePart, minVal, maxVal, allowSevenAsZero)
 			if err != nil {
 				return 0, err
 			}
 			start = v
-			if strings.Contains(part, "/") {
-				end = maxVal
+			if hasStep {
+				if allowSevenAsZero && start == 7 {
+					end = 7
+				} else {
+					end = maxVal
+				}
 			} else {
 				end = v
 			}
@@ -180,16 +191,20 @@ func parseCronField(field string, minVal, maxVal int, allowSevenAsZero bool) (ui
 	return mask, nil
 }
 
-func parseCronNum(s string, minVal, maxVal int, allowSevenAsZero bool) (int, error) {
+func parseCronNumRaw(s string, minVal, maxVal int, allowSevenAsZero bool) (int, error) {
+	if !isASCIIDigits(s) {
+		return 0, fmt.Errorf("invalid number %q", s)
+	}
 	v, err := strconv.Atoi(s)
 	if err != nil {
 		return 0, fmt.Errorf("invalid number %q", s)
 	}
-	if allowSevenAsZero && v == 7 {
-		return 0, nil
+	hi := maxVal
+	if allowSevenAsZero {
+		hi = 7
 	}
-	if v < minVal || v > maxVal {
-		return 0, fmt.Errorf("value %d outside [%d,%d]", v, minVal, maxVal)
+	if v < minVal || v > hi {
+		return 0, fmt.Errorf("value %d outside [%d,%d]", v, minVal, hi)
 	}
 	return v, nil
 }
@@ -211,7 +226,7 @@ func (c CronSchedule) matchDay(day, dow int) bool {
 
 // Next returns the next activation instant strictly after `after` in loc,
 // accurately navigating DST spring-forward gaps and fall-back overlaps.
-// Returns the zero time if no match exists within 5 years (e.g. Feb 31).
+// Returns the zero time if no match exists within 8 years (e.g. Feb 31).
 func (c CronSchedule) Next(after time.Time, loc *time.Location) time.Time {
 	if loc == nil {
 		loc = time.UTC
@@ -220,7 +235,7 @@ func (c CronSchedule) Next(after time.Time, loc *time.Location) time.Time {
 	base := after.In(loc).Truncate(time.Minute).Add(time.Minute)
 	year, month, day := base.Date()
 	hour, minute, _ := base.Clock()
-	maxYear := year + 5
+	maxYear := year + 8
 
 	for year <= maxYear {
 		// Match month.
@@ -286,8 +301,24 @@ func (c CronSchedule) Next(after time.Time, loc *time.Location) time.Time {
 		// the target wall-clock, skip the nonexistent wall-clock minute cleanly.
 		cY, cM, cD := cand.Date()
 		cH, cMin, _ := cand.Clock()
-		if cY == year && cM == month && cD == day && cH == hour && cMin == minute && cand.After(after) {
-			return cand
+		if cY == year && cM == month && cD == day && cH == hour && cMin == minute {
+			if cand.After(after) {
+				return cand
+			}
+			// DST fall-back ambiguous second hour: Go's time.Date resolves
+			// ambiguous wall times to the earlier (DST) offset. When cand <= after,
+			// probe the post-transition offset and return it if it shares the
+			// exact same wall clock and is strictly after `after`.
+			_, off1 := cand.Zone()
+			_, off2 := cand.Add(3 * time.Hour).Zone()
+			if off1 > off2 {
+				alt := cand.Add(time.Duration(off1-off2) * time.Second)
+				aY, aM, aD := alt.Date()
+				aH, aMin, _ := alt.Clock()
+				if aY == year && aM == month && aD == day && aH == hour && aMin == minute && alt.After(after) {
+					return alt
+				}
+			}
 		}
 
 		// Advance 1 wall-clock minute and continue search.
@@ -311,12 +342,12 @@ type ScheduledJob struct {
 	JobType         string
 	SchemaVersion   int
 	Payload         json.RawMessage
-	DeadlineWindow  time.Duration // Added to fire time to compute Job.Deadline (default 5m).
+	DeadlineWindow  time.Duration // Added to max(fireAt, now) to compute Job.Deadline (default 5m).
 	PerTenant       bool          // When true, expands independently per tenant timezone & ScopeRef.
 	FixedOwner      scope.ScopeRef
 	Actor           scope.PrincipalRef
-	Misfire         MisfirePolicy // Defaults to MisfireFireOnce.
-	MaxMisfireBurst int           // Cap for MisfireFireAll (default 10).
+	Misfire         MisfirePolicy  // Defaults to MisfireFireOnce.
+	MaxMisfireBurst int            // Cap for MisfireFireAll (default 10).
 	Timezone        *time.Location // Used when PerTenant == false (default UTC).
 }
 
@@ -354,14 +385,14 @@ type TickReport struct {
 // CronScheduler coordinates recurring jobs with multi-instance leader election,
 // DST-aware cron evaluation, misfire handling, and per-tenant fault-isolated fan-out.
 type CronScheduler struct {
-	locker     lock.Locker
-	leaderKey  string
-	leaderTTL  time.Duration
-	state      CronStateStore
-	enqueue    EnqueueFunc
-	tenants    TenantEnumerator
-	timezones  TimezoneResolver
-	now        func() time.Time
+	locker    lock.Locker
+	leaderKey string
+	leaderTTL time.Duration
+	state     CronStateStore
+	enqueue   EnqueueFunc
+	tenants   TenantEnumerator
+	timezones TimezoneResolver
+	now       func() time.Time
 
 	mu        sync.RWMutex
 	schedules []compiledSchedule
@@ -529,6 +560,15 @@ func (s *CronScheduler) Tick(ctx context.Context) (TickReport, error) {
 	return rep, nil
 }
 
+func buildDispatchKey(prefix, scheduleName, tenantID string, unixSec int64) string {
+	raw := fmt.Sprintf("%s:%s:%s:%d", prefix, scheduleName, tenantID, unixSec)
+	if len(raw) <= 160 {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("%s:h:%x:%d", prefix, sum[:24], unixSec)
+}
+
 func (s *CronScheduler) evalOne(ctx context.Context, cs compiledSchedule, owner scope.ScopeRef, loc *time.Location, now time.Time, rep *TickReport) {
 	last, hasLast, err := s.state.GetLastFired(ctx, cs.def.Name, owner.TenantID)
 	if err != nil {
@@ -540,21 +580,38 @@ func (s *CronScheduler) evalOne(ctx context.Context, cs compiledSchedule, owner 
 		last = now.Add(-time.Minute)
 	}
 
-	// Collect all due occurrences in (last, now] up to a safe bound.
-	var due []time.Time
+	// Advance cursor all the way through now in O(1) memory using a bounded
+	// ring buffer retaining only the latest occurrences needed by the policy.
+	keep := 1
+	if cs.def.Misfire == MisfireFireAll {
+		keep = cs.def.MaxMisfireBurst
+	}
+	ring := make([]time.Time, keep)
+	totalDue := 0
 	cursor := last
-	const maxScan = 1000
-	for range maxScan {
+	for {
 		next := cs.cron.Next(cursor, loc)
-		if next.IsZero() || next.After(now) {
+		if next.IsZero() || next.After(now) || !next.After(cursor) {
 			break
 		}
-		due = append(due, next.UTC())
+		ring[totalDue%keep] = next.UTC()
+		totalDue++
 		cursor = next
 	}
-	if len(due) == 0 {
+	if totalDue == 0 {
 		return
 	}
+
+	kept := min(totalDue, keep)
+	due := make([]time.Time, kept)
+	startIdx := 0
+	if totalDue > keep {
+		startIdx = totalDue % keep
+	}
+	for i := range kept {
+		due[i] = ring[(startIdx+i)%keep]
+	}
+	olderSkipped := totalDue - kept
 
 	var toFire []time.Time
 	switch cs.def.Misfire {
@@ -563,34 +620,31 @@ func (s *CronScheduler) evalOne(ctx context.Context, cs compiledSchedule, owner 
 		latest := due[len(due)-1]
 		if now.Sub(latest) < time.Minute {
 			toFire = []time.Time{latest}
-			rep.Skipped += len(due) - 1
+			rep.Skipped += olderSkipped
 		} else {
 			// Advance watermark past skipped misfires without enqueuing.
-			_, _ = s.state.MarkDispatched(ctx, cs.def.Name, owner.TenantID, latest, fmt.Sprintf("skip:%s:%s:%d", cs.def.Name, owner.TenantID, latest.Unix()))
-			rep.Skipped += len(due)
+			skipKey := buildDispatchKey("skip", cs.def.Name, owner.TenantID, latest.Unix())
+			if _, err := s.state.MarkDispatched(ctx, cs.def.Name, owner.TenantID, latest, skipKey); err != nil {
+				rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: owner.TenantID, Err: err})
+				return
+			}
+			rep.Skipped += totalDue
 			return
 		}
 	case MisfireFireOnce:
 		// Coalesce all missed occurrences into the most recent due occurrence.
 		toFire = []time.Time{due[len(due)-1]}
-		rep.Skipped += len(due) - 1
+		rep.Skipped += olderSkipped
 	case MisfireFireAll:
-		if len(due) > cs.def.MaxMisfireBurst {
-			rep.Skipped += len(due) - cs.def.MaxMisfireBurst
-			due = due[len(due)-cs.def.MaxMisfireBurst:]
-		}
 		toFire = due
+		rep.Skipped += olderSkipped
 	}
 
 	for _, fireAt := range toFire {
-		dispatchKey := fmt.Sprintf("cron:%s:%s:%d", cs.def.Name, owner.TenantID, fireAt.Unix())
-		fresh, err := s.state.MarkDispatched(ctx, cs.def.Name, owner.TenantID, fireAt, dispatchKey)
-		if err != nil {
-			rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: owner.TenantID, Err: err})
-			return
-		}
-		if !fresh {
-			continue
+		dispatchKey := buildDispatchKey("cron", cs.def.Name, owner.TenantID, fireAt.Unix())
+		deadlineBase := fireAt
+		if now.After(deadlineBase) {
+			deadlineBase = now
 		}
 		job := Job{
 			ID:          dispatchKey,
@@ -600,14 +654,30 @@ func (s *CronScheduler) evalOne(ctx context.Context, cs compiledSchedule, owner 
 			Actor:       cs.def.Actor,
 			Payload:     cs.def.Payload,
 			DueAt:       fireAt,
-			Deadline:    fireAt.Add(cs.def.DeadlineWindow),
+			Deadline:    deadlineBase.Add(cs.def.DeadlineWindow),
 			OperationID: dispatchKey,
 		}
+		// Enqueue BEFORE marking dispatched so a transient ErrCapacity or DB
+		// failure never advances the watermark or permanently drops the job.
+		// Unique/PK violations on deterministic job.ID == dispatchKey mean the
+		// job was already enqueued on an earlier interrupted attempt.
+		alreadyEnqueued := false
 		if err := s.enqueue(ctx, job); err != nil {
+			if dbport.IsUniqueViolation(err) {
+				alreadyEnqueued = true
+			} else {
+				rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: owner.TenantID, Err: err})
+				return
+			}
+		}
+		fresh, err := s.state.MarkDispatched(ctx, cs.def.Name, owner.TenantID, fireAt, dispatchKey)
+		if err != nil {
 			rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: owner.TenantID, Err: err})
 			return
 		}
-		rep.Dispatched++
+		if fresh && !alreadyEnqueued {
+			rep.Dispatched++
+		}
 	}
 }
 

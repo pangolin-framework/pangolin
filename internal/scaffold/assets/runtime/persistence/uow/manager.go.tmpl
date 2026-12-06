@@ -12,8 +12,13 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/observability"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+func init() {
+	identity.RegisterContextCleaner(Detach)
+}
 
 // Transaction is owned exclusively by Manager, never exposed to application code.
 type Transaction interface {
@@ -52,6 +57,7 @@ var (
 type operation struct {
 	mu                 sync.Mutex
 	id                 string
+	owner              *manager
 	options            EffectiveOptions
 	binding            scope.ScopeBinding
 	active, completing bool
@@ -282,6 +288,7 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	activeRes := m.resource
 	resKey := m.key
 	resRLS := m.rls
+	handedOff := false
 	if m.resolver != nil {
 		resolved, resErr := m.resolver.Resolve(ctx)
 		if resErr != nil || resolved == nil {
@@ -289,6 +296,13 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 				resErr = errors.New("nil resolved resource")
 			}
 			return reject(errors.New("UOW_RESOURCE_RESOLVE_FAILED"), resErr)
+		}
+		if rel, ok := resolved.(interface{ Release() }); ok {
+			defer func() {
+				if !handedOff {
+					rel.Release()
+				}
+			}()
 		}
 		activeRes = resolved
 		resKey = m.key
@@ -332,7 +346,7 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	id := rand.Text()
 	effective := EffectiveOptions{Mode: mode, Transactional: transactional, Isolation: isolation, DatabaseKey: resKey, ResourceScopeKind: b.Ref.Kind, ResourceScopeID: b.Ref.ID}
 	effective.Deadline, _ = work.Deadline()
-	r := &operation{id: id, options: effective, binding: b, active: true}
+	r := &operation{id: id, owner: m, options: effective, binding: b, active: true}
 	if p != nil {
 		r.depth = p.root.depth + 1
 	}
@@ -360,6 +374,7 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		v.active = false
 		return fail(ErrOptionsInvalid, id, NotStarted, errors.New("invalid resource result"))
 	}
+	handedOff = true
 	if flusher, ok := tx.(interface{ Flush(context.Context) error }); ok {
 		r.flush = flusher.Flush
 	}
@@ -499,7 +514,11 @@ func markRollback(v *view, cause error) {
 }
 func (m *manager) join(ctx context.Context, p *view, o Options, callback func(context.Context) error) (err error) {
 	conflict := func(code error) error { markRollback(p, code); return fail(code, p.root.id, NotStarted, nil) }
-	if m.key != p.options.DatabaseKey {
+	if m.resolver != nil {
+		if p.root.owner != m {
+			return conflict(ErrResourceMismatch)
+		}
+	} else if m.key != p.options.DatabaseKey {
 		return conflict(ErrResourceMismatch)
 	}
 	if !p.options.Transactional && o.Isolation != IsolationDefault {

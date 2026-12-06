@@ -19,7 +19,7 @@ import TabItem from '@theme/TabItem';
 
 ```powershell
 # 安裝 v0.2.0 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
 
 # 驗證版本與說明
 pangolin --version
@@ -31,7 +31,7 @@ pangolin --help
 
 ```bash
 # 安裝 v0.2.0 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
 
 # 驗證版本與說明
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.5.0) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
+也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.5.1) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
 
 ---
 

@@ -70,6 +70,21 @@ func boolParam(d dbport.Dialect, b bool) any {
 	return 0
 }
 
+func (s *DBStore) upsertProviderSQL(d dbport.Dialect) string {
+	if d.Engine == dbport.EngineMySQL {
+		return fmt.Sprintf(
+			"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, enabled, created_at, updated_at) VALUES(%s) "+
+				"ON DUPLICATE KEY UPDATE name = VALUES(name), issuer_url = VALUES(issuer_url), client_id = VALUES(client_id), client_secret_enc = VALUES(client_secret_enc), redirect_url = VALUES(redirect_url), scopes_json = VALUES(scopes_json), group_claim = VALUES(group_claim), group_role_map_json = VALUES(group_role_map_json), enabled = VALUES(enabled), updated_at = VALUES(updated_at)",
+			s.providersTable(), d.Placeholders(1, 13),
+		)
+	}
+	return fmt.Sprintf(
+		"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, enabled, created_at, updated_at) VALUES(%s) "+
+			"ON CONFLICT (tenant_id, provider_id) DO UPDATE SET name = EXCLUDED.name, issuer_url = EXCLUDED.issuer_url, client_id = EXCLUDED.client_id, client_secret_enc = EXCLUDED.client_secret_enc, redirect_url = EXCLUDED.redirect_url, scopes_json = EXCLUDED.scopes_json, group_claim = EXCLUDED.group_claim, group_role_map_json = EXCLUDED.group_role_map_json, enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at",
+		s.providersTable(), d.Placeholders(1, 13),
+	)
+}
+
 func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
 	d := s.Dialect.Effective()
 	scopesJSON, _ := json.Marshal(p.Scopes)
@@ -77,43 +92,11 @@ func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
 	updTS := dbport.TimestampParam(d, p.UpdatedAt)
 	crtTS := dbport.TimestampParam(d, p.CreatedAt)
 
-	//archguard:allow-raw-sql reason=infrastructure oidc provider upsert outside business UOW
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	updSQL := fmt.Sprintf(
-		"UPDATE %s SET name = %s, issuer_url = %s, client_id = %s, client_secret_enc = %s, redirect_url = %s, scopes_json = %s, group_claim = %s, group_role_map_json = %s, enabled = %s, updated_at = %s WHERE tenant_id = %s AND provider_id = %s",
-		s.providersTable(),
-		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
-		d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
-		d.Placeholder(9), d.Placeholder(10), d.Placeholder(11), d.Placeholder(12),
+	_, err := s.DB.ExecContext(ctx, s.upsertProviderSQL(d),
+		p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL,
+		string(scopesJSON), p.GroupClaim, string(mapJSON), boolParam(d, p.Enabled), crtTS, updTS,
 	)
-	res, err := tx.ExecContext(ctx, updSQL,
-		p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL,
-		string(scopesJSON), p.GroupClaim, string(mapJSON), boolParam(d, p.Enabled), updTS,
-		p.TenantID, p.ID,
-	)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		insSQL := fmt.Sprintf(
-			"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, enabled, created_at, updated_at) VALUES(%s)",
-			s.providersTable(), d.Placeholders(1, 13),
-		)
-		if _, err := tx.ExecContext(ctx, insSQL,
-			p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL,
-			string(scopesJSON), p.GroupClaim, string(mapJSON), boolParam(d, p.Enabled), crtTS, updTS,
-		); err != nil {
-			if !dbport.IsUniqueViolation(err) {
-				return err
-			}
-		}
-	}
-	return tx.Commit()
+	return err
 }
 
 func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, error) {
@@ -195,23 +178,40 @@ func (s *DBStore) DeleteProvider(ctx context.Context, tenantID, providerID strin
 	return err
 }
 
+func marshalSyncedRoles(roles []string) string {
+	if len(roles) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(roles)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
 func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID, subject string) (ExternalLink, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT tenant_id, provider_id, external_subject, account_id, email, linked_at FROM %s WHERE tenant_id = %s AND provider_id = %s AND external_subject = %s",
+		"SELECT tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND provider_id = %s AND external_subject = %s",
 		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
 	var l ExternalLink
+	var syncedJSON string
 	var tsRaw any
-	if err := s.DB.QueryRowContext(ctx, q, tenantID, providerID, subject).Scan(&l.TenantID, &l.ProviderID, &l.ExternalSubject, &l.AccountID, &l.Email, &tsRaw); err != nil {
+	if err := s.DB.QueryRowContext(ctx, q, tenantID, providerID, subject).Scan(
+		&l.TenantID, &l.ProviderID, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw,
+	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ExternalLink{}, ErrProviderNotFound
+			return ExternalLink{}, ErrLinkNotFound
 		}
 		return ExternalLink{}, err
 	}
 	ts, err := dbport.ParseTimestamp(tsRaw)
 	if err != nil {
 		return ExternalLink{}, err
+	}
+	if syncedJSON != "" {
+		_ = json.Unmarshal([]byte(syncedJSON), &l.SyncedRoles)
 	}
 	l.LinkedAt = ts
 	return l, nil
@@ -220,11 +220,12 @@ func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID, subject str
 func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"INSERT INTO %s(tenant_id, provider_id, external_subject, account_id, email, linked_at) VALUES(%s)",
-		s.linksTable(), d.Placeholders(1, 6),
+		"INSERT INTO %s(tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at) VALUES(%s)",
+		s.linksTable(), d.Placeholders(1, 7),
 	)
 	if _, err := s.DB.ExecContext(ctx, q,
 		link.TenantID, link.ProviderID, link.ExternalSubject, link.AccountID, link.Email,
+		marshalSyncedRoles(link.SyncedRoles),
 		dbport.TimestampParam(d, link.LinkedAt),
 	); err != nil {
 		if dbport.IsUniqueViolation(err) {
@@ -235,10 +236,28 @@ func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 	return nil
 }
 
+func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID, subject string, roles []string) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET synced_roles_json = %s WHERE tenant_id = %s AND provider_id = %s AND external_subject = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	res, err := s.DB.ExecContext(ctx, q, marshalSyncedRoles(roles), tenantID, providerID, subject)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := s.GetLink(ctx, tenantID, providerID, subject); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT tenant_id, provider_id, external_subject, account_id, email, linked_at FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY linked_at ASC",
+		"SELECT tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY linked_at ASC",
 		s.linksTable(), d.Placeholder(1), d.Placeholder(2),
 	)
 	rows, err := s.DB.QueryContext(ctx, q, tenantID, accountID)
@@ -249,13 +268,17 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 	var out []ExternalLink
 	for rows.Next() {
 		var l ExternalLink
+		var syncedJSON string
 		var tsRaw any
-		if err := rows.Scan(&l.TenantID, &l.ProviderID, &l.ExternalSubject, &l.AccountID, &l.Email, &tsRaw); err != nil {
+		if err := rows.Scan(&l.TenantID, &l.ProviderID, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw); err != nil {
 			return nil, err
 		}
 		ts, err := dbport.ParseTimestamp(tsRaw)
 		if err != nil {
 			return nil, err
+		}
+		if syncedJSON != "" {
+			_ = json.Unmarshal([]byte(syncedJSON), &l.SyncedRoles)
 		}
 		l.LinkedAt = ts
 		out = append(out, l)

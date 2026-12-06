@@ -9,5 +9,14 @@
   "github.com/pangolin-framework/pangolin/examples/bookstore/infrastructure/internal/bookdb/queries.sql.go": "generated: sqlc v1.31.1",
   "github.com/pangolin-framework/pangolin/examples/bookstore/infrastructure/internal/scopeddb/db.go": "generated: sqlc v1.31.1",
   "github.com/pangolin-framework/pangolin/examples/bookstore/infrastructure/internal/scopeddb/models.go": "generated: sqlc v1.31.1",
-  "github.com/pangolin-framework/pangolin/examples/bookstore/infrastructure/internal/scopeddb/scoped-queries.sql.go": "generated: sqlc v1.31.1"
+  "github.com/pangolin-framework/pangolin/examples/bookstore/infrastructure/internal/scopeddb/scoped-queries.sql.go": "generated: sqlc v1.31.1",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/actors.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/barrier.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/broker.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/clock.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/engines.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/fault.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/httpapp.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/migrate.go": "test fixture",
+  "github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/observer.go": "test fixture"
 }

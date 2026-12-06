@@ -202,28 +202,60 @@ type throttleCounter struct {
 
 // MemoryLoginThrottleStore is a thread-safe in-process LoginThrottleStore.
 type MemoryLoginThrottleStore struct {
-	mu       sync.Mutex
-	counters map[string]throttleCounter
-	familiar map[string]time.Time
+	mu         sync.Mutex
+	counters   map[string]throttleCounter
+	familiar   map[string]time.Time
+	maxEntries int
+	ops        uint64
 }
 
 // NewMemoryLoginThrottleStore creates an in-process LoginThrottleStore.
 func NewMemoryLoginThrottleStore() *MemoryLoginThrottleStore {
 	return &MemoryLoginThrottleStore{
-		counters: make(map[string]throttleCounter),
-		familiar: make(map[string]time.Time),
+		counters:   make(map[string]throttleCounter),
+		familiar:   make(map[string]time.Time),
+		maxEntries: defaultMemoryMaxEntries,
 	}
 }
 
+var loginKeyReplacer = strings.NewReplacer("%", "%25", ":", "%3A", "{", "%7B", "}", "%7D")
+
+func escapeLoginKeyPart(s string) string {
+	return loginKeyReplacer.Replace(s)
+}
+
 func loginKeys(tenantID, accountHash, sourceKey string) (asKey, srcKey, accKey, famKey string) {
-	if tenantID == "" {
-		tenantID = "_global"
+	tenantPart := "g"
+	if tenantID != "" {
+		tenantPart = "t_" + escapeLoginKeyPart(tenantID)
 	}
-	asKey = "lt:as:" + tenantID + ":" + accountHash + ":" + sourceKey
-	srcKey = "lt:src:" + tenantID + ":" + sourceKey
-	accKey = "lt:acc:" + tenantID + ":" + accountHash
-	famKey = "lt:fam:" + tenantID + ":" + accountHash + ":" + sourceKey
+	escAcc := escapeLoginKeyPart(accountHash)
+	escSrc := escapeLoginKeyPart(sourceKey)
+	asKey = "lt:as:" + tenantPart + ":" + escAcc + ":" + escSrc
+	srcKey = "lt:src:" + tenantPart + ":" + escSrc
+	accKey = "lt:acc:" + tenantPart + ":" + escAcc
+	famKey = "lt:fam:" + tenantPart + ":" + escAcc + ":" + escSrc
 	return
+}
+
+func (m *MemoryLoginThrottleStore) gcExpiredLocked(now time.Time) {
+	for k, c := range m.counters {
+		if !now.Before(c.expiresAt) && !now.Before(c.nextAllowed) {
+			delete(m.counters, k)
+		}
+	}
+	for k, exp := range m.familiar {
+		if !now.Before(exp) {
+			delete(m.familiar, k)
+		}
+	}
+}
+
+func (m *MemoryLoginThrottleStore) maybeGCLocked(now time.Time) {
+	m.ops++
+	if m.ops%memoryGCInterval == 0 {
+		m.gcExpiredLocked(now)
+	}
 }
 
 func (m *MemoryLoginThrottleStore) getActive(key string, now time.Time) throttleCounter {
@@ -244,6 +276,7 @@ func (m *MemoryLoginThrottleStore) Reserve(ctx context.Context, tenantID, accoun
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybeGCLocked(now)
 
 	asKey, srcKey, accKey, famKey := loginKeys(tenantID, accountHash, sourceKey)
 
@@ -281,6 +314,28 @@ func (m *MemoryLoginThrottleStore) Reserve(ctx context.Context, tenantID, accoun
 			RetryAfter:     maxRetry,
 			FamiliarSource: isFamiliar,
 		}, nil
+	}
+
+	// Capacity guard: never evict active brute-force counters; fail closed if full after GC.
+	if m.maxEntries > 0 {
+		needed := 0
+		if _, ok := m.counters[asKey]; !ok {
+			needed++
+		}
+		if _, ok := m.counters[srcKey]; !ok {
+			needed++
+		}
+		if !isFamiliar {
+			if _, ok := m.counters[accKey]; !ok {
+				needed++
+			}
+		}
+		if needed > 0 && len(m.counters)+needed > m.maxEntries {
+			m.gcExpiredLocked(now)
+			if len(m.counters)+needed > m.maxEntries {
+				return LoginDecision{}, ErrBackendUnavailable
+			}
+		}
 	}
 
 	// 2. Atomically pre-deduct (increment) all 3 dimensions and schedule backoff
@@ -321,18 +376,61 @@ func (m *MemoryLoginThrottleStore) RecordSuccess(ctx context.Context, tenantID, 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybeGCLocked(now)
 
 	asKey, srcKey, accKey, famKey := loginKeys(tenantID, accountHash, sourceKey)
+
+	famExp, famOK := m.familiar[famKey]
+	wasFamiliar := famOK && now.Before(famExp)
+
 	delete(m.counters, asKey)
 
-	// Refund the single pre-deducted attempt from source and account counters.
-	for _, k := range []string{srcKey, accKey} {
-		if c, ok := m.counters[k]; ok && now.Before(c.expiresAt) {
-			if c.attempts > 1 {
-				c.attempts--
-				m.counters[k] = c
-			} else {
-				delete(m.counters, k)
+	refund := func(k string, threshold int64, base, maxD time.Duration) {
+		c, ok := m.counters[k]
+		if !ok || (!now.Before(c.expiresAt) && !now.Before(c.nextAllowed)) {
+			delete(m.counters, k)
+			return
+		}
+		if c.attempts <= 1 {
+			delete(m.counters, k)
+			return
+		}
+		c.attempts--
+		if c.attempts < threshold {
+			c.nextAllowed = time.Time{}
+		} else if now.Before(c.nextAllowed) {
+			delay := BackoffDelay(c.attempts, threshold, base, maxD)
+			if delay <= 0 {
+				c.nextAllowed = time.Time{}
+			} else if candidate := now.Add(delay); candidate.Before(c.nextAllowed) {
+				c.nextAllowed = candidate
+			}
+		}
+		m.counters[k] = c
+	}
+
+	// Refund the single pre-deducted attempt from source, and from account ONLY
+	// when the source was not already familiar (since familiar Reserve skipped accKey).
+	refund(srcKey, policy.SourceThreshold, policy.SourceBaseDelay, policy.SourceMaxDelay)
+	if !wasFamiliar {
+		refund(accKey, policy.AccountThreshold, policy.AccountBaseDelay, policy.AccountMaxDelay)
+	}
+
+	// Bound familiar map size fail-safely (evicting earliest-expiring familiar entry only tightens protection).
+	if m.maxEntries > 0 {
+		if _, exists := m.familiar[famKey]; !exists && len(m.familiar) >= m.maxEntries {
+			m.gcExpiredLocked(now)
+			if len(m.familiar) >= m.maxEntries {
+				var victim string
+				var earliest time.Time
+				for k, exp := range m.familiar {
+					if victim == "" || exp.Before(earliest) {
+						victim, earliest = k, exp
+					}
+				}
+				if victim != "" {
+					delete(m.familiar, victim)
+				}
 			}
 		}
 	}

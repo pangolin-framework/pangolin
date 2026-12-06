@@ -146,17 +146,19 @@ func TestHandlerAllRoutesAndErrorMapping(t *testing.T) {
 		t.Fatalf("GET roles alice: %d", rec.Code)
 	}
 
-	// Decode error branches on POST /roles: read error, empty, oversize, unknown field, trailing data.
+	// Decode error branches on POST /roles: read error, empty, unknown field, trailing data.
 	for name, body := range map[string]any{
 		"read_err":      errReader{},
 		"empty":         "   ",
-		"oversize":      `{"id":"` + strings.Repeat("a", 300) + `","name":"X"}`,
 		"unknown_field": `{"id":"r1","name":"R1","extra":1}`,
 		"trailing":      `{"id":"r1","name":"R1"}{"id":"r2"}`,
 	} {
 		if rec := doReq(http.MethodPost, "/roles", "admin", body); rec.Code != http.StatusBadRequest {
 			t.Fatalf("POST /roles %s: got %d want 400 body=%s", name, rec.Code, rec.Body.String())
 		}
+	}
+	if rec := doReq(http.MethodPost, "/roles", "admin", `{"id":"`+strings.Repeat("a", 300)+`","name":"X"}`); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST /roles oversize: got %d want 413 body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Create role, duplicate conflict (409), list roles (non-empty), update role (200 + 400 + 404 + 409).

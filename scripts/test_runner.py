@@ -25,6 +25,34 @@ def source_hash():
     return digest.hexdigest()
 
 
+def is_usecase_package(package):
+    return package == "./tests/usecases" or package.startswith("./tests/usecases/")
+
+
+def validate_usecase_tests(text):
+    """Validate black-box use-case suite JSON events: zero failures, non-empty passes,
+    and every skipped test must carry an explicit UC-ENV: environment marker."""
+    events = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    if not events or any(e.get("Action") == "fail" for e in events):
+        raise ValueError("use-case test failure or missing JSON events")
+    env_marked = set()
+    for e in events:
+        if e.get("Action") == "output" and e.get("Test") and "UC-ENV:" in (e.get("Output") or ""):
+            env_marked.add((e.get("Package", ""), e.get("Test", "")))
+    for e in events:
+        if e.get("Action") == "skip" and e.get("Test"):
+            pkg, test = e.get("Package", ""), e.get("Test", "")
+            if (pkg, test) not in env_marked and not any(
+                mp == pkg and (mt == test or mt.startswith(test + "/"))
+                for mp, mt in env_marked
+            ):
+                raise ValueError(f"unmarked use-case skip: {pkg}:{test}")
+    passed = sorted({e.get("Package", "") + ":" + e.get("Test", "") for e in events if e.get("Action") == "pass" and e.get("Test")})
+    if not passed:
+        raise ValueError("no passing use-case tests recorded")
+    return passed
+
+
 def validate_tests(text, required=()):
     events = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
     if not events or any(e.get("Action") == "fail" or e.get("Action") == "skip" and e.get("Test") for e in events):
@@ -51,6 +79,15 @@ def database_packages(milestone, path):
     if not path.is_dir():
         raise ValueError("database acceptance requires the tests/database backend suite")
     return ["./tests/database"]
+
+
+def portability_packages(milestone, path):
+    """M5+ acceptance also runs the real 3-DB full platform portability suite."""
+    if int(milestone[1:]) < 5:
+        return []
+    if not path.is_dir():
+        raise ValueError("3-database portability acceptance requires the tests/portability suite")
+    return ["./tests/portability"]
 
 
 def regression_names(field):
@@ -207,16 +244,39 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         execute(["go", "vet", *go_dirs], "vet")
         execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/m0", "-p", "test_*.py"], "m0-regression")
         execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/m1", "-p", "test_*.py"], "m1-regression")
-        packages = ",".join(p for p in contracts.command(["go", "list", *go_dirs]).splitlines() if "/internal/testkit/" not in p and "/infrastructure/internal/" not in p)
+        packages = ",".join(p for p in contracts.command(["go", "list", *go_dirs]).splitlines() if "/internal/testkit/" not in p and "/infrastructure/internal/" not in p and "/tests/usecases/" not in p and not p.endswith("/tests/usecases"))
         if prepare:
             report["prepare"] = prepare(report, output, execute, packages) or report.get("prepare")
         for extra in increments:
             name = extra["milestone"].lower()
             execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/" + name, "-p", "test_*.py"], name + "-regression")
-        unit = execute(["go", "test", "-count=1", "-json", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *go_dirs], "unit")
+        unit_dirs = [p for p in go_dirs if not is_usecase_package(p)]
+        unit = execute(["go", "test", "-count=1", "-json", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *unit_dirs], "unit")
         report["tests"] = validate_tests(unit, [*mapping["go_tests"].values(), *(test for extra in increments for test in [*extra["unit_tests"].values(), *extra.get("regression_tests", [])])])
-        integration = execute(["go", "test", "-p=1", "-count=1", "-json", "-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), "./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database")], "integration")
+        if (ROOT / "tests/usecases").is_dir():
+            uc_env = contracts.go_environment(ROOT)
+            for key in ("PANGOLIN_TEST_POSTGRES_DSN", "PANGOLIN_TEST_PG_DSN", "PANGOLIN_M1_ADMIN_DSN", "PANGOLIN_TEST_MYSQL_DSN", "PANGOLIN_DATABASE_MYSQL_DSN", "PANGOLIN_UC_REQUIRE_ALL_ENGINES"):
+                uc_env.pop(key, None)
+            uc_cmd = ["go", "test", "-count=1", "-json"]
+            if args.race:
+                uc_cmd.append("-race")
+            uc_cmd.append("./tests/usecases/...")
+            uc_out = execute(uc_cmd, "usecases", env=uc_env)
+            report["usecase_tests"] = validate_usecase_tests(uc_out)
+        integration = execute(["go", "test", "-p=1", "-count=1", "-json", "-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), "./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database"), *portability_packages(milestone, ROOT / "tests/portability")], "integration")
         report["integration_tests"] = validate_tests(integration, required_integration_tests(increments))
+        if (ROOT / "tests/usecases").is_dir() and os.getenv("PANGOLIN_M1_ADMIN_DSN") and os.getenv("PANGOLIN_DATABASE_MYSQL_DSN"):
+            uc3_env = contracts.go_environment(ROOT)
+            uc3_env["PANGOLIN_UC_REQUIRE_ALL_ENGINES"] = "1"
+            uc3_out = execute([
+                "go", "test", "-p=1", "-count=1", "-json",
+                "-run", "^(TestUC_TAG_02|TestUC_AUD_03|TestUC_MIG_06|TestUC_DEF_01)",
+                "./tests/usecases/modules/objecttags",
+                "./tests/usecases/platform/audit",
+                "./tests/usecases/persistence/migration",
+                "./tests/usecases/platform/definitions",
+            ], "usecases-3db", env=uc3_env)
+            validate_tests(uc3_out)
         report["e2e"] = e2e.run(output, args.project, packages, execute)
         report["commands"].append({"name": "e2e", "exit_code": 0})
         profiles = [output / "unit.out", output / "integration.out", output / "e2e.out"]
@@ -250,12 +310,14 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         merge_profiles(profiles, output / "merged.out")
         counts = execute(["go", "run", "./tools/check", "-coverage", str(output / "merged.out")], "coverage")
         (output / "coverage.json").write_text(json.dumps(json.loads(counts.splitlines()[0]), indent=2) + "\n", encoding="utf-8")
+        execute([sys.executable, "scripts/test_quality_gate.py", "--check-static", "--check-coverage", str(output / "coverage.json")], "quality-gate")
         execute(["go", "tool", "cover", "-html=" + str(output / "merged.out"), "-o=" + str(output / "coverage.html")], "coverage-html")
         execute(["go", "mod", "verify"], "go-module-verify")
         if milestone in ("M5", "M6", "M7") and (os.name == "nt" or os.getenv("PANGOLIN_M5_COMPOSE") == "1"):
             execute([sys.executable, "scripts/templates_verify.py", "compose", "--output", str(output), "--project", args.project], "templates-compose")
         if args.race:
-            race = execute(["go", "test", "-p=1", "-count=1", "-json", "-race", "-tags=integration", *contracts.go_packages(tags=True)], "race")
+            race_dirs = [p for p in contracts.go_packages(tags=True) if not is_usecase_package(p)]
+            race = execute(["go", "test", "-p=1", "-count=1", "-json", "-race", "-tags=integration", *race_dirs], "race")
             validate_tests(race)
         validate_commands(report["commands"], args.race)
         if extra_steps:

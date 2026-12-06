@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 )
@@ -64,12 +65,28 @@ func (r *PostgresRunner) Apply(ctx context.Context, modules []ModuleMigrations) 
 	if _, err = owned.(*sessionLock).conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS pangolin"); err != nil {
 		return err
 	}
+	digests, err := checksumsForBundle(files)
+	if err != nil {
+		return err
+	}
+	checksumTable := checksumTableName(database.EnginePostgres)
+	if err := ensureChecksumTable(ctx, r.db, checksumTable); err != nil {
+		return err
+	}
+	recorded, err := verifyRecordedChecksums(ctx, r.db, checksumTable, digests)
+	if err != nil {
+		return err
+	}
 	provider, err := goose.NewProvider(goose.DialectPostgres, r.db, files, goose.WithTableName("pangolin.goose_db_version"))
 	if err != nil {
 		return err
 	}
-	_, err = provider.Up(ctx)
-	return err
+	_, upErr := provider.Up(ctx)
+	recordErr := recordAppliedChecksums(ctx, r.db, database.PostgresDialect, "pangolin.goose_db_version", checksumTable, digests, recorded)
+	if upErr != nil {
+		return upErr
+	}
+	return recordErr
 }
 
 func (r *PostgresRunner) CheckCompatibility(ctx context.Context) error {
@@ -110,7 +127,6 @@ func (l PostgresLocker) Acquire(ctx context.Context, key int64) (Lock, error) {
 		return nil, err
 	}
 	if err = locker.SessionLock(ctx, conn); err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
 	return &sessionLock{conn: conn, locker: locker}, nil
@@ -129,7 +145,9 @@ func (l *sessionLock) Release(ctx context.Context) error {
 			ctx = context.Background()
 		}
 		l.err = l.locker.SessionUnlock(ctx, l.conn)
-		l.err = errors.Join(l.err, l.conn.Close())
+		if l.err == nil {
+			l.err = l.conn.Close()
+		}
 	})
 	return l.err
 }
@@ -266,14 +284,14 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 	}
 	files := &bundleFS{files: map[string][]byte{}}
 	versions := map[int64]string{}
-	maxima := map[string]int64{}
+	minima := map[string]int64{}
 	for _, m := range ordered {
 		directory, err := fs.ReadDir(source, m.Directory)
 		if err != nil {
 			return nil, fmt.Errorf("migration directory %s: %w", m.Module, err)
 		}
 		count := 0
-		var minimum, maximum int64
+		var minimum int64
 		for _, entry := range directory {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 				continue
@@ -296,19 +314,16 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 			if minimum == 0 || version < minimum {
 				minimum = version
 			}
-			if version > maximum {
-				maximum = version
-			}
 		}
 		if count == 0 {
 			return nil, fmt.Errorf("no SQL migrations for %s", m.Module)
 		}
 		for _, dep := range m.DependsOn {
-			if minimum <= maxima[dep] {
+			if minimum <= minima[dep] {
 				return nil, fmt.Errorf("migration versions for %s precede dependency %s", m.Module, dep)
 			}
 		}
-		maxima[m.Module] = maximum
+		minima[m.Module] = minimum
 	}
 	if len(files.files) == 0 {
 		return nil, errors.New("migration modules required")

@@ -60,9 +60,10 @@ func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lo
 	}
 	tok := rand.Text()
 	ms := max(int64(1), ttl.Milliseconds())
-	// Use Redis hash tags {key} so lock and fence keys always map to the same Redis Cluster slot.
-	lockKey := l.prefix + "lk:{" + key + "}"
-	fenceKey := l.prefix + "lkf:{" + key + "}"
+	// Use Redis hash tags {key} (with {/} escaped) so lock and fence keys always map to the same Redis Cluster slot.
+	tag := escapeHashTag(key)
+	lockKey := l.prefix + "lk:{" + tag + "}"
+	fenceKey := l.prefix + "lkf:{" + tag + "}"
 
 	fence, err := scriptLockAcquire.Run(ctx, l.client, []string{lockKey, fenceKey}, tok, ms).Int64()
 	if err != nil {
@@ -87,6 +88,7 @@ type redisLease struct {
 	lockKey  string
 	token    string
 	fence    uint64
+	opMu     sync.Mutex
 	mu       sync.Mutex
 	expires  time.Time
 	released bool
@@ -130,18 +132,22 @@ func (l *redisLease) Release(ctx context.Context) error {
 	if ctx == nil {
 		return lock.ErrInvalid
 	}
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
 	l.mu.Lock()
 	if l.released {
 		l.mu.Unlock()
 		return nil
 	}
-	l.released = true
 	l.mu.Unlock()
 
 	n, err := scriptLockRelease.Run(ctx, l.client, []string{l.lockKey}, l.token).Int64()
 	if err != nil {
 		return err
 	}
+	l.mu.Lock()
+	l.released = true
+	l.mu.Unlock()
 	if n == 0 {
 		return lock.ErrLeaseLost
 	}

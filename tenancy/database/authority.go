@@ -53,22 +53,35 @@ func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant strin
 	}
 	d := a.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT revision FROM %s WHERE tenant_id=%s AND principal_kind=%s AND principal_id=%s AND state='active'",
+		"SELECT tenant_id, principal_kind, principal_id, state, revision FROM %s WHERE tenant_id=%s AND principal_kind=%s AND principal_id=%s AND state='active'",
 		d.Table("pangolin_security", "tenant_memberships"),
 		d.Placeholder(1),
 		d.Placeholder(2),
 		d.Placeholder(3),
 	)
-	var revision int64
-	err := a.DB.QueryRowContext(ctx, query, tenant, p.Kind, p.ID).Scan(&revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", scope.ErrDenied
-	}
+	rows, err := a.DB.QueryContext(ctx, query, tenant, p.Kind, p.ID)
 	if err != nil {
 		return "", errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
-	if revision <= 0 {
-		return "", scope.ErrAuthorityUnavailable
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			gotTenant, gotKind, gotID, gotState string
+			revision                            int64
+		)
+		if err := rows.Scan(&gotTenant, &gotKind, &gotID, &gotState, &revision); err != nil {
+			return "", errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+		if gotTenant != tenant || gotKind != p.Kind || gotID != p.ID || gotState != "active" {
+			continue
+		}
+		if revision <= 0 {
+			return "", scope.ErrAuthorityUnavailable
+		}
+		return strconv.FormatInt(revision, 10), nil
 	}
-	return strconv.FormatInt(revision, 10), nil
+	if err := rows.Err(); err != nil {
+		return "", errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	return "", scope.ErrDenied
 }

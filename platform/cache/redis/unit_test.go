@@ -3,6 +3,9 @@ package redis
 import (
 	"context"
 	"errors"
+	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -112,12 +115,32 @@ func (f *fakeRedisClient) MGet(ctx context.Context, keys ...string) *goredis.Sli
 
 type fakePipeline struct {
 	goredis.Pipeliner
-	f   *fakeRedisClient
-	ops []func()
+	f       *fakeRedisClient
+	ops     []func() error
+	perCmdE map[string]error
+}
+
+func (p *fakePipeline) Get(ctx context.Context, key string) *goredis.StringCmd {
+	cmd := goredis.NewStringCmd(ctx, "get", key)
+	p.ops = append(p.ops, func() error {
+		if p.perCmdE != nil {
+			if err, ok := p.perCmdE[key]; ok {
+				cmd.SetErr(err)
+				return err
+			}
+		}
+		res := p.f.Get(ctx, key)
+		cmd.SetVal(res.Val())
+		cmd.SetErr(res.Err())
+		return res.Err()
+	})
+	return cmd
 }
 
 func (p *fakePipeline) Set(ctx context.Context, key string, value any, ttl time.Duration) *goredis.StatusCmd {
-	p.ops = append(p.ops, func() { _ = p.f.Set(ctx, key, value, ttl) })
+	p.ops = append(p.ops, func() error {
+		return p.f.Set(ctx, key, value, ttl).Err()
+	})
 	return goredis.NewStatusResult("OK", nil)
 }
 
@@ -128,10 +151,13 @@ func (p *fakePipeline) Exec(ctx context.Context) ([]goredis.Cmder, error) {
 	if err != nil {
 		return nil, err
 	}
+	var firstErr error
 	for _, fn := range p.ops {
-		fn()
+		if cerr := fn(); cerr != nil && firstErr == nil {
+			firstErr = cerr
+		}
 	}
-	return nil, nil
+	return nil, firstErr
 }
 
 func (f *fakeRedisClient) Pipeline() goredis.Pipeliner {
@@ -536,5 +562,118 @@ func TestHermeticEphemeralLockerRateLimitLogin(t *testing.T) {
 	}
 	if err := lt.RecordSuccess(ctx, "t1", "acc", "src", pol, now); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestRedisFixesSubMsHashTagReleaseRetryAndPipelineGetMany(t *testing.T) {
+	f := newFakeRedis()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	// 1. Sub-ms TokenBucket refillWindow computes finite ratePerMS (no +Inf/NaN).
+	rl, _ := NewRateLimitStore(f, WithPrefix("r:"))
+	var capturedRate string
+	f.scriptFn = func(_ string, _ []string, args []any) (any, error) {
+		capturedRate, _ = args[0].(string)
+		return []any{int64(1), int64(9), int64(1)}, nil
+	}
+	d, err := rl.AllowTokenBucket(ctx, "subms", 10, 10, 1, 500*time.Microsecond, now)
+	if err != nil || !d.Allowed {
+		t.Fatalf("sub-ms token bucket failed: %+v err=%v", d, err)
+	}
+	parsed, err := strconv.ParseFloat(capturedRate, 64)
+	if err != nil || math.IsInf(parsed, 0) || math.IsNaN(parsed) || parsed != 20.0 {
+		t.Fatalf("expected ratePerMS=20 for 10 per 0.5ms, got %q (parsed=%v err=%v)", capturedRate, parsed, err)
+	}
+
+	// 2. Hash-tag escaping in Locker, SlidingWindow, and LoginThrottleStore + disjoint "" vs "_global".
+	lkr, _ := NewLocker(f, WithPrefix("l:"))
+	var lockKeys []string
+	f.scriptFn = func(_ string, keys []string, _ []any) (any, error) {
+		lockKeys = append([]string(nil), keys...)
+		return int64(1), nil
+	}
+	lease, err := lkr.Acquire(ctx, "bad{tag}:key}", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range lockKeys {
+		// Exactly one '{' and one '}' wrapping the escaped hash tag.
+		if strings.Count(k, "{") != 1 || strings.Count(k, "}") != 1 {
+			t.Fatalf("unescaped hash tag in lock key: %q", k)
+		}
+	}
+
+	// 3. redisLease.Release MUST NOT set l.released=true on transient error, allowing retry.
+	releaseCalls := 0
+	f.scriptFn = func(_ string, _ []string, _ []any) (any, error) {
+		releaseCalls++
+		if releaseCalls == 1 {
+			return nil, errors.New("transient network timeout")
+		}
+		return int64(1), nil
+	}
+	if err := lease.Release(ctx); err == nil {
+		t.Fatal("expected first Release transient error")
+	}
+	if err := lease.Release(ctx); err != nil {
+		t.Fatalf("expected second Release retry to succeed, got %v", err)
+	}
+	if releaseCalls != 2 {
+		t.Fatalf("expected 2 release attempts, got %d", releaseCalls)
+	}
+	// Third Release is now idempotent (no additional script call).
+	if err := lease.Release(ctx); err != nil || releaseCalls != 2 {
+		t.Fatalf("expected idempotent 3rd release, err=%v calls=%d", err, releaseCalls)
+	}
+
+	// SlidingWindow hash-tag escaping.
+	var swKeys []string
+	f.scriptFn = func(_ string, keys []string, _ []any) (any, error) {
+		swKeys = append([]string(nil), keys...)
+		return []any{int64(1), int64(4), int64(0)}, nil
+	}
+	if _, err := rl.AllowSlidingWindow(ctx, "k{inject}x", 5, 1, time.Minute, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range swKeys {
+		if strings.Count(k, "{") != 1 || strings.Count(k, "}") != 1 {
+			t.Fatalf("unescaped hash tag in sliding window key: %q", k)
+		}
+	}
+
+	// LoginThrottleStore keys: disjoint "" vs "_global", escaped {/}/:, and RecordSuccess passes policy thresholds.
+	lt, _ := NewLoginThrottleStore(f, WithPrefix("lt:"))
+	keysGlobal := lt.keys("", "acc:1", "2001:db8::{1}")
+	keysLit := lt.keys("_global", "acc:1", "2001:db8::{1}")
+	for i := range keysGlobal {
+		if keysGlobal[i] == keysLit[i] {
+			t.Fatalf("global and _global redis keys collided: %q", keysGlobal[i])
+		}
+		if strings.Count(keysGlobal[i], "{") != 1 || strings.Count(keysGlobal[i], "}") != 1 {
+			t.Fatalf("unescaped hash tag in login key: %q", keysGlobal[i])
+		}
+	}
+	var rsArgs []any
+	f.scriptFn = func(_ string, _ []string, args []any) (any, error) {
+		rsArgs = append([]any(nil), args...)
+		return int64(1), nil
+	}
+	pol := ratelimit.DefaultLoginThrottlePolicy()
+	if err := lt.RecordSuccess(ctx, "t{1}", "acc", "src", pol, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(rsArgs) != 8 {
+		t.Fatalf("expected 8 ARGV passed to scriptLoginSuccess (now, famTTL, src/acc thresholds & delays), got %d", len(rsArgs))
+	}
+
+	// 4. Cache.GetMany with Pipeline handles mix of misses and real per-command error.
+	c, _ := NewCache(f, "app", "v1", WithPrefix("pipe:"))
+	rHit := cache.HostResource("books", "hit", "1")
+	rMiss := cache.HostResource("books", "miss", "1")
+	_ = c.Set(ctx, rHit, []byte("ok"), time.Minute)
+	got, err := c.GetMany(ctx, []cache.Resource{rMiss, rHit})
+	if err != nil || len(got) != 1 || string(got[rHit]) != "ok" {
+		t.Fatalf("pipeline GetMany mix failed: %+v err=%v", got, err)
 	}
 }

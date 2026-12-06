@@ -1,0 +1,153 @@
+{
+  "schema_version": "1.0",
+  "introduced_in": "v0.5.1",
+  "overall_statement_coverage_min": 92,
+  "framework_package_coverage_min": 90,
+  "framework_package_prefixes": [
+    "domain",
+    "application",
+    "kernel",
+    "transport",
+    "persistence",
+    "security",
+    "tenancy",
+    "events",
+    "platform",
+    "modules",
+    "observability",
+    "tools/archguard"
+  ],
+  "per_package_exempt_packages": [],
+  "optional_submodules": [
+    "persistence/bob",
+    "modules/identity/oidc",
+    "platform/blob/s3",
+    "platform/cache/redis"
+  ],
+  "dimensions": {
+    "T1_unit_and_coverage": {
+      "description": "Raw unrounded integer statement coverage >= 92.00% overall AND >= 90.00% on every handwritten framework production package across all subsystems, plus unit suites on all optional sub-modules."
+    },
+    "T2_fuzz_and_property": {
+      "description": "Go native Fuzz* targets and property/invariant suites protecting parsers, encoders, canonicalizers, tokens, crypto, SQL builders, cron schedules, filters, and SSRF validators.",
+      "fuzz_targets": [
+        "domain:FuzzExtraPropertiesJSONAndValidate",
+        "kernel/module:FuzzModuleRegistryRegisterAndPlan",
+        "kernel/vfs:FuzzVFSPathLookup",
+        "kernel/vfs:FuzzOverlayPathAndReadDir",
+        "transport/http:FuzzClientResolverAndDecodeStrictJSON",
+        "transport/http:FuzzSPAHandlerPath",
+        "transport/http/propagation:FuzzVerifyContextToken",
+        "persistence/database:FuzzQuerySpecBuildAndIdentifiers",
+        "persistence/datafilter:FuzzFilterProtectedTypes",
+        "security/authn:FuzzKeyRingJWTParseAndVerify",
+        "security/keyring:FuzzAESGCMEnvelopeDecrypt",
+        "security/policy:FuzzPolicyGrantEvaluation",
+        "platform/audit:FuzzComputeEntryHashAndCSV",
+        "platform/jobs:FuzzParseCron",
+        "platform/i18n:FuzzLocalizeAndNegotiate",
+        "platform/ratelimit:FuzzRateLimitAllowAndLoginThrottle",
+        "modules/identity:FuzzVerifyPasswordAndTOTP",
+        "modules/deviceauth:FuzzVerifyHTTPRequestSignature",
+        "modules/serialnumber:FuzzCompileRenderAndStartRoundTrip",
+        "modules/serialnumber:FuzzCounterKeyDistinct",
+        "modules/objectversioning:FuzzCanonicalizeAndDiff",
+        "modules/webhook:FuzzValidateTargetURLAndSSRF"
+      ]
+    },
+    "T3_adversarial_security": {
+      "description": "Negative security tests asserting fail-closed behavior across tenant/scope isolation, OR-precedence SQL injection, impersonation detach, deny precedence, TOTP/refresh/API-key/deviceauth abuse, audit tampering, CSV injection, and SSRF.",
+      "required_tests": [
+        "persistence/uow:TestPGL006BeginInvalidResultCleansUpAndRejectsTypedNil",
+        "persistence/uow:TestImpersonateDetachesActiveUOWAndSlots",
+        "persistence/bob:TestBobORPrecedenceIsolationBypassBlocked",
+        "persistence/database:TestBuildOptimisticUpdateRejectsOwnerAndVersionColumns",
+        "persistence/idempotency:TestIdempotencyCompletionRowsAffectedZeroAndCaseMismatchFailClosed",
+        "transport/http:TestClientResolverHardeningAndAdversarialHeaders",
+        "transport/http:TestSingleTenantDuplicateHeadersFailClosed",
+        "transport/http:TestSPAHandlerHardeningAndPrefixValidation",
+        "security/authn:TestKeyRingJWTWhitelistsActiveAndRetiringStatesOnly",
+        "security/identity:TestImpersonateClearsStaleScopeAndRegisteredCleaners",
+        "security/keyring:TestAESGCMEncryptorRejectsHS256AndWrongMetadata",
+        "security/policy:TestAllowedRoleDenyPrecedence",
+        "security/policy:TestSnapshotRulesExplicitDenyAndServiceCollision",
+        "modules/organization:TestSQLiteOwnerlessTriggerPersistenceAndResumeGuard",
+        "modules/identity:TestTOTPLiveOverwriteBlockedAndPendingPromotion",
+        "modules/identity:TestImpersonationMandatoryAuditAndActorSuspension",
+        "modules/apikey:TestAPIKeyRotatePrivilegeEscalationBlocked",
+        "modules/apikey:TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies",
+        "modules/deviceauth:TestConfirmCodeRedactionAndBruteForceLockout",
+        "modules/deviceauth:TestHigh11AuthzNilSelfServiceImpersonationCrossUserAndCrossTenantRevoke",
+        "platform/audit:TestComputeEntryHashCanonicalCollisionAndBoundaryTamper",
+        "platform/audit:TestVerifyChainMaxOpenOneAndTamperVectors",
+        "modules/webhook:TestWebhookHardeningSSRFScopesLeaseAndConcurrency",
+        "modules/workflow:TestW3_StepOnceCrossTenantAndCrossScopeDenied",
+        "modules/workflow:TestW7_SameTenantDifferentScopeIsolation"
+      ]
+    },
+    "T4_concurrency_race_fault": {
+      "description": "Barrier-synchronized multi-goroutine concurrency, -race, CAS, single-flight cancellation, and fault-injection suites verifying zero races, zero deadlocks, and fail-closed recovery.",
+      "required_tests": [
+        "persistence/uow:TestConcurrentRequiresNewFromSingleParent",
+        "persistence/uow:TestDetachClearsSlotsAndReAdmitsConcurrently",
+        "persistence/uow:TestM2FailureObservers",
+        "transport/http:TestTransportHTTPConcurrency",
+        "security/authn:TestJWKSCancelledLeaderDoesNotPoisonJoiners",
+        "security/authn:TestKeyRingJWTConcurrentSignVerifyAndRotate",
+        "security/identity:TestImpersonateConcurrent",
+        "security/keyring:TestAESGCMEncryptorConcurrentEncryptDecryptRotate",
+        "security/policy:TestMemoryGrantStoreConcurrentAdversarial",
+        "modules/organization:TestSQLiteConcurrentOrganizationGovernance",
+        "modules/organization:TestSQLiteAuthorityFaultInjectionAndReauthTOCTOU",
+        "modules/identity:TestConcurrentTOTPReplayRace",
+        "modules/apikey:TestAPIKeyConcurrentRotateCASAndNotifyExpiringRace",
+        "modules/deviceauth:TestHigh12RotateKeyProofSwapReplayAndConcurrentCAS",
+        "platform/audit:TestAuditMonotonicTimestampPrefixArchiveAndConcurrency",
+        "platform/jobs:TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors",
+        "modules/workflow:TestW5_ConcurrentPublishEventAndWaitForEventNoLostEvents"
+      ]
+    },
+    "T5_real_3db_portability": {
+      "description": "Real PostgreSQL 18.7, MySQL 8.4, and SQLite portability and hostile-boundary tests (case sensitivity, triggers, concurrent audit/sequence deadlock checks, cross-scope isolation).",
+      "required_tests": [
+        "tests/portability:TestFullPlatformPortabilitySQLite",
+        "tests/portability:TestRealThreeDatabasesFullPlatformPortability",
+        "tests/database:TestDatabasePostgresCommitRollbackContract",
+        "tests/database:TestDatabaseMySQLCommitRollbackContract",
+        "tests/database:TestDatabaseCapabilityAdmissionContract"
+      ]
+    },
+    "T6_contract_archguard_docs_e2e": {
+      "description": "Frozen API contract checks, ArchGuard static AST guardrails, standalone Go doc-example compilation, tri-locale Docusaurus build/versioning, multi-process E2E, and 5 executable release drills.",
+      "required_scripts_or_tests": [
+        "scripts/contracts.py",
+        "scripts/check_docs_imports.py",
+        "scripts/docs_examples.py",
+        "scripts/e2e.py",
+        "scripts/templates_verify.py",
+        "scripts/release_drills.py",
+        "scripts/release_manifest.py",
+        "scripts/check_release_versions.py",
+        "tools/archguard:TestFrameworkRepositorySelfCheck",
+        "tools/archguard:TestArchguardDetectsViolationsAndHonorsEscapeHatches",
+        "tools/archguard:TestArchguardV051AuditRegressions"
+      ]
+    },
+    "T7_benchmark_and_resource_leak": {
+      "description": "Compiled and smoke-executed Go Benchmark* suites (-benchtime=1x) preventing performance regression bit-rot across critical hot paths.",
+      "benchmark_packages": [
+        "kernel/ambient",
+        "kernel/di",
+        "kernel/module",
+        "kernel/vfs",
+        "persistence/uow",
+        "persistence/datafilter",
+        "security/policy",
+        "events/local",
+        "events/database",
+        "modules/serialnumber",
+        "modules/objectversioning"
+      ]
+    }
+  }
+}

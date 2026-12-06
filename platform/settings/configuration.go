@@ -105,18 +105,33 @@ func (p *ConfigurationProvider) readConfig(key string) (json.RawMessage, bool, s
 	return append(json.RawMessage(nil), encoded...), true, value, nil
 }
 
+func (p *ConfigurationProvider) supportsDetailed() bool {
+	if p == nil {
+		return false
+	}
+	dp, ok := p.base.(DetailedProvider)
+	if !ok {
+		return false
+	}
+	if dc, ok := dp.(detailedCapable); ok {
+		return dc.supportsDetailed()
+	}
+	return true
+}
+
 func (p *ConfigurationProvider) Read(ctx context.Context, layers []Layer, key string) (Snapshot, error) {
 	snapshot, err := p.base.Read(ctx, layers, key)
 	if err != nil {
 		return Snapshot{}, err
 	}
+	locked := p.IsLocked(key)
 	// The Config layer participates whenever the standard order consults the
-	// Global address; non-inheriting definitions never reach it.
-	if !slices.Contains(layers, Layer{}) {
+	// Global address, OR when the key is locked by WithLockedConfiguration
+	// (enforcing configuration locks even on Inherit: false settings).
+	if !slices.Contains(layers, Layer{}) && !locked {
 		return snapshot, nil
 	}
 	encoded, found, rawVal, err := p.readConfig(key)
-	locked := p.IsLocked(key)
 	stamp, _ := json.Marshal([]any{snapshot.Revision, found, rawVal, locked})
 	snapshot.Revision = fmt.Sprintf("%x", sha256.Sum256(stamp))
 	if err != nil {
@@ -148,18 +163,23 @@ func (p *ConfigurationProvider) ReadDetailed(ctx context.Context, layers []Layer
 		if err != nil {
 			return DetailedSnapshot{}, err
 		}
+		byLayer := make(map[Layer]json.RawMessage, len(snap.Values))
+		for i, v := range snap.Values {
+			if i < len(layers) {
+				byLayer[layers[i]] = append(json.RawMessage(nil), v...)
+			}
+		}
 		ds = DetailedSnapshot{
 			Version:  snap.Version,
 			Revision: snap.Revision,
-			ByLayer:  map[Layer]json.RawMessage{},
+			ByLayer:  byLayer,
 		}
 	}
-	if !slices.Contains(layers, Layer{}) {
-		ds.Locked = ds.Locked || p.lockedKeys[key]
+	locked := ds.Locked || p.IsLocked(key)
+	if !slices.Contains(layers, Layer{}) && !locked {
 		return ds, nil
 	}
 	encoded, found, rawVal, err := p.readConfig(key)
-	locked := ds.Locked || p.IsLocked(key)
 	stamp, _ := json.Marshal([]any{ds.Revision, found, rawVal, locked})
 	ds.Revision = fmt.Sprintf("%x", sha256.Sum256(stamp))
 	ds.Locked = locked

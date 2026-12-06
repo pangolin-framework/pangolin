@@ -6,14 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var executorVar = ambient.New[*transaction]()
@@ -196,6 +197,9 @@ func (r *row) Scan(dest ...any) error {
 	r.scanned = true
 	defer r.once.Do(r.executor.tx.mu.Unlock)
 	if err := uow.Check(r.executor.ctx, r.executor.write); err != nil {
+		if r.Row != nil {
+			_ = r.Row.Scan()
+		}
 		return err
 	}
 	return r.executor.record(r.Row.Scan(dest...))
@@ -215,16 +219,65 @@ type rows struct {
 	pgx.Rows
 	executor *Executor
 	once     sync.Once
+	err      atomic.Pointer[error]
 }
 
 // pgx.Rows includes Conn; hide it so a cursor cannot bypass the UOW owner.
 func (r *rows) Conn() *pgx.Conn { return nil }
 
+// Columns exposes result column names for optional query/scan adapters (such as
+// persistence/bob) without widening the core database.Rows interface.
+func (r *rows) Columns() ([]string, error) {
+	if err := uow.Check(r.executor.ctx, r.executor.write); err != nil {
+		return nil, err
+	}
+	fds := r.Rows.FieldDescriptions()
+	cols := make([]string, len(fds))
+	for i, fd := range fds {
+		cols[i] = string(fd.Name)
+	}
+	return cols, nil
+}
+
+func (r *rows) appendErr(err error) {
+	if err == nil {
+		return
+	}
+	for {
+		prev := r.err.Load()
+		if prev == nil {
+			if r.err.CompareAndSwap(nil, &err) {
+				return
+			}
+			continue
+		}
+		joined := errors.Join(*prev, err)
+		if r.err.CompareAndSwap(prev, &joined) {
+			return
+		}
+	}
+}
+
+func (r *rows) Err() error {
+	if stored := r.err.Load(); stored != nil {
+		return *stored
+	}
+	return r.Rows.Err()
+}
+
 func (r *rows) Close() {
-	r.once.Do(func() { r.Rows.Close(); r.executor.record(r.Rows.Err()); r.executor.tx.mu.Unlock() })
+	r.once.Do(func() {
+		r.Rows.Close()
+		if err := r.Rows.Err(); err != nil {
+			r.appendErr(err)
+			r.executor.record(err)
+		}
+		r.executor.tx.mu.Unlock()
+	})
 }
 func (r *rows) Next() bool {
 	if err := uow.Check(r.executor.ctx, r.executor.write); err != nil {
+		r.err.CompareAndSwap(nil, &err)
 		r.Close()
 		return false
 	}

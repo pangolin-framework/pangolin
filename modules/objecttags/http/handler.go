@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/pangolin-framework/pangolin/modules/objecttags"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+const maxBodyBytes = 1 << 20
 
 // Handler serves tag catalog, impact, object assignment, and cross-type search endpoints.
 type Handler struct {
@@ -45,13 +49,27 @@ func (h *Handler) auth(w http.ResponseWriter, r *http.Request, perm string) bool
 	return true
 }
 
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "Request body too large.")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return false
+	}
+	return true
+}
+
 func (h *Handler) listTags(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, objecttags.PermissionView) {
 		return
 	}
 	tags, err := h.service.ListTags(r.Context(), r.URL.Query().Get("q"))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		mapTagErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
@@ -65,8 +83,7 @@ func (h *Handler) createTag(w http.ResponseWriter, r *http.Request) {
 		Name  string          `json:"name"`
 		Extra json.RawMessage `json:"extra"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	tag, err := h.service.CreateTag(r.Context(), body.Name, body.Extra)
@@ -85,8 +102,7 @@ func (h *Handler) updateTag(w http.ResponseWriter, r *http.Request) {
 		Name  string          `json:"name"`
 		Extra json.RawMessage `json:"extra"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	tag, err := h.service.UpdateTag(r.Context(), r.PathValue("id"), body.Name, body.Extra)
@@ -124,8 +140,13 @@ func (h *Handler) objectTags(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, objecttags.PermissionView) {
 		return
 	}
-	id := r.PathValue("id")
-	byObj, err := h.service.BatchTagsForObjects(r.Context(), r.PathValue("type"), []string{id})
+	ot := strings.TrimSpace(r.PathValue("type"))
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := h.service.CheckVisible(r.Context(), ot, id, true); err != nil {
+		mapTagErr(w, err)
+		return
+	}
+	byObj, err := h.service.BatchTagsForObjects(r.Context(), ot, []string{id})
 	if err != nil {
 		mapTagErr(w, err)
 		return
@@ -140,11 +161,16 @@ func (h *Handler) replaceObjectTags(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TagIDs []string `json:"tag_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if err := h.service.ReplaceTags(r.Context(), r.PathValue("type"), r.PathValue("id"), body.TagIDs); err != nil {
+	ot := strings.TrimSpace(r.PathValue("type"))
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := h.service.CheckVisible(r.Context(), ot, id, false); err != nil {
+		mapTagErr(w, err)
+		return
+	}
+	if err := h.service.ReplaceTags(r.Context(), ot, id, body.TagIDs); err != nil {
 		mapTagErr(w, err)
 		return
 	}
@@ -156,8 +182,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req objecttags.SearchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	page, err := h.service.Search(r.Context(), req)
@@ -170,12 +195,18 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 
 func mapTagErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, scope.ErrDenied):
+		writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+	case errors.Is(err, objecttags.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, "OBJECTTAGS_INVALID", "Invalid request.")
+	case errors.Is(err, objecttags.ErrUnregistered):
+		writeErr(w, http.StatusBadRequest, "OBJECTTAGS_UNREGISTERED_TYPE", "Unregistered object type.")
 	case errors.Is(err, objecttags.ErrNotFound):
-		writeErr(w, http.StatusNotFound, "OBJECTTAGS_NOT_FOUND", err.Error())
+		writeErr(w, http.StatusNotFound, "OBJECTTAGS_NOT_FOUND", "Not found.")
 	case errors.Is(err, objecttags.ErrConflict):
-		writeErr(w, http.StatusConflict, "OBJECTTAGS_CONFLICT", err.Error())
+		writeErr(w, http.StatusConflict, "OBJECTTAGS_CONFLICT", "Conflict.")
 	default:
-		writeErr(w, http.StatusBadRequest, "OBJECTTAGS_INVALID", err.Error())
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Internal server error.")
 	}
 }
 

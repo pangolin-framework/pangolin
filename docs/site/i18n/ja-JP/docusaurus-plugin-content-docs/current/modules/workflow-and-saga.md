@@ -3,8 +3,8 @@ title: ワークフローとイベント駆動 Saga（Workflow & ProcessManager�
 description: 契約ファースト・重い外部依存なしの純粋 Go DB 駆動ワークフローエンジン（WaitForEvent・WaitUntil・Branch・StepBack・Compensate）とイベント駆動 Process Manager（Saga）。
 ---
 
-:::tip[New in v0.5.0]
-`v0.5.0` では `modules/workflow`（マイグレーション `4800005_workflow.sql`）と `modules/processmanager`（マイグレーション `4800006_processmanager.sql`）を追加し、PostgreSQL（`FORCE RLS` 含む）・MySQL 8.4・SQLite をサポートしつつ、将来の外部ワークフローエンジン連携に向けた中立契約を維持します。
+:::tip[New in v0.5.0 · Updated in v0.5.1]
+`v0.5.0` では `modules/workflow`（マイグレーション `4800005_workflow.sql`）と `modules/processmanager`（マイグレーション `4800006_processmanager.sql`）を追加し、PostgreSQL（`FORCE RLS` 含む）・MySQL 8.4・SQLite をサポートしつつ、将来の外部ワークフローエンジン連携に向けた中立契約を維持します。`v0.5.1` ではパッチマイグレーション `4800011_workflow_v051.sql` と `4800012_processmanager_v051.sql` で完全な Scope 所有者分離を追加し、`Suspend`/`Resume` ゲート保護・トランザクション状態分離・イベント配送競合・`ScheduleTimeout` の `jobs/database.Store` 連携を強化しました。
 :::
 
 ## DB 駆動ワークフローエンジン（`modules/workflow`）
@@ -25,12 +25,12 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/lock"
 )
 
-func buildWorkflowEngine(store *wfdb.Store, locker lock.Locker) *workflow.Engine {
+func buildWorkflowEngine(store *wfdb.Store, locker lock.Locker) (*workflow.Engine, error) {
 	return workflow.NewEngine(store, workflow.WithLocker(locker))
 }
 
-func startApproval(ctx context.Context, eng *workflow.Engine, req workflow.StartRequest) (workflow.Instance, error) {
-	return eng.Start(ctx, req)
+func startApproval(ctx context.Context, eng *workflow.Engine, initialData any) (workflow.Instance, error) {
+	return eng.Start(ctx, "expense-approval", initialData)
 }
 ```
 
@@ -52,11 +52,11 @@ import (
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 )
 
-func buildProcessRunner(store *pmdb.Store) *processmanager.Runner {
+func buildProcessRunner(store *pmdb.Store) (*processmanager.Runner, error) {
 	return processmanager.NewRunner(store)
 }
 
-func onPaymentTimeout(ctx context.Context, runner *processmanager.Runner, instanceID, token string) error {
-	return runner.HandleTimeout(ctx, instanceID, token)
+func onPaymentTimeout(ctx context.Context, runner *processmanager.Runner, correlationID, jobID string) (bool, error) {
+	return runner.HandleTimeout(ctx, "order-saga", correlationID, jobID)
 }
 ```

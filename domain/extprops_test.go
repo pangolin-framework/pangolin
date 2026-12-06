@@ -3,6 +3,7 @@ package domain_test
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -253,4 +254,243 @@ func TestExtensionManagerValidationDefaultsAndFiltering(t *testing.T) {
 		t.Fatal("nil manager")
 	}
 	nilMgr.ApplyDefaults("A", &props)
+}
+
+// --- Regression tests for v0.5.1 audit fixes (EXT-1..EXT-5) ---
+
+func TestExtraPropertiesV051AuditRegressions(t *testing.T) {
+	t.Run("EXT-1_AsInt64Float64BoundaryAndUint8Uint16", func(t *testing.T) {
+		ep := domain.NewExtraProperties(map[string]any{
+			"u8":            uint8(255),
+			"u16":           uint16(65535),
+			"overflow_f64":  float64(1 << 63), // 9223372036854775808.0 must NOT wrap to MinInt64!
+			"min_int64_f64": -9223372036854775808.0,
+			"max_safe_f64":  9223372036854774784.0, // 2^63 - 1024
+		})
+		if v, ok := ep.GetInt64("u8"); !ok || v != 255 {
+			t.Fatalf("uint8: got %d %v", v, ok)
+		}
+		if v, ok := ep.GetInt64("u16"); !ok || v != 65535 {
+			t.Fatalf("uint16: got %d %v", v, ok)
+		}
+		if v, ok := ep.GetInt64("overflow_f64"); ok {
+			t.Fatalf("float64(1<<63) must be rejected, got %d", v)
+		}
+		if v, ok := ep.GetInt64("min_int64_f64"); !ok || v != math.MinInt64 {
+			t.Fatalf("min_int64_f64: got %d %v", v, ok)
+		}
+		if v, ok := ep.GetInt64("max_safe_f64"); !ok || v != 9223372036854774784 {
+			t.Fatalf("max_safe_f64: got %d %v", v, ok)
+		}
+	})
+
+	t.Run("EXT-2_RejectNaNAndInfInFloatAndBounds", func(t *testing.T) {
+		ep := domain.NewExtraProperties(map[string]any{
+			"f32_nan":  float32(math.NaN()),
+			"f32_pinf": float32(math.Inf(1)),
+			"f32_ninf": float32(math.Inf(-1)),
+			"f64_nan":  math.NaN(),
+			"f64_inf":  math.Inf(1),
+			"num_nan":  json.Number("NaN"),
+			"num_pinf": json.Number("Inf"),
+			"num_ninf": json.Number("-Inf"),
+		})
+		for _, k := range []string{"f32_nan", "f32_pinf", "f32_ninf", "f64_nan", "f64_inf", "num_nan", "num_pinf", "num_ninf"} {
+			if v, ok := ep.GetFloat64(k); ok {
+				t.Fatalf("%s expected rejected non-finite float, got %v", k, v)
+			}
+		}
+
+		mgr := domain.NewExtensionManager()
+		nanV := math.NaN()
+		posInf := math.Inf(1)
+		negInf := math.Inf(-1)
+		for _, def := range []domain.PropertyDefinition{
+			{Name: "a", Type: domain.PropFloat, MinValue: &nanV},
+			{Name: "b", Type: domain.PropFloat, MaxValue: &nanV},
+			{Name: "c", Type: domain.PropInt64, MinValue: &negInf},
+			{Name: "d", Type: domain.PropInt64, MaxValue: &posInf},
+		} {
+			if err := mgr.Register("Order", def); !errors.Is(err, domain.ErrInvalidExtension) {
+				t.Fatalf("expected ErrInvalidExtension for non-finite bound %+v, got %v", def, err)
+			}
+		}
+	})
+
+	t.Run("EXT-3_NormalizedValidatorArgsAndExactLargeInt64Bounds", func(t *testing.T) {
+		mgr := domain.NewExtensionManager()
+		bound := float64(1 << 53) // 9007199254740992.0 (exact in float64)
+		var sawInt64 bool
+		var sawFloat64 bool
+		if err := mgr.Register("Ledger", domain.PropertyDefinition{
+			Name:     "big_id",
+			Type:     domain.PropInt64,
+			MinValue: &bound,
+			MaxValue: &bound,
+			Validator: func(v any) error {
+				_, ok := v.(int64)
+				if !ok {
+					return errors.New("expected normalized int64")
+				}
+				sawInt64 = true
+				return nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Register("Ledger", domain.PropertyDefinition{
+			Name: "rate",
+			Type: domain.PropFloat,
+			Validator: func(v any) error {
+				_, ok := v.(float64)
+				if !ok {
+					return errors.New("expected normalized float64")
+				}
+				sawFloat64 = true
+				return nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// JSON-decoded json.Number must reach Validator as normalized int64 / float64!
+		var exact domain.ExtraProperties
+		if err := json.Unmarshal([]byte(`{"big_id":9007199254740992,"rate":1.25}`), &exact); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.ValidateExtraProperties("Ledger", exact); err != nil {
+			t.Fatalf("exact 2^53 should pass: %v", err)
+		}
+		if !sawInt64 || !sawFloat64 {
+			t.Fatalf("validators did not receive normalized values: int64=%v float64=%v", sawInt64, sawFloat64)
+		}
+
+		// 2^53 + 1 must FAIL MaxValue == 2^53 (lossy float64(i) previously rounded it down to 2^53!).
+		var above domain.ExtraProperties
+		if err := json.Unmarshal([]byte(`{"big_id":9007199254740993}`), &above); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.ValidateExtraProperties("Ledger", above); !errors.Is(err, domain.ErrExtensionValidation) {
+			t.Fatalf("2^53+1 must fail MaxValue == 2^53, got %v", err)
+		}
+
+		// 2^53 - 1 must FAIL MinValue == 2^53.
+		var below domain.ExtraProperties
+		if err := json.Unmarshal([]byte(`{"big_id":9007199254740991}`), &below); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.ValidateExtraProperties("Ledger", below); !errors.Is(err, domain.ErrExtensionValidation) {
+			t.Fatalf("2^53-1 must fail MinValue == 2^53, got %v", err)
+		}
+	})
+
+	t.Run("EXT-4_DeepCloneTypedSlicesMapsAndPropertyDefinitions", func(t *testing.T) {
+		tags := []string{"a", "b"}
+		matrix := [][]string{{"x"}}
+		nestedMap := map[string][]string{"k": {"v1"}, "nilVal": nil}
+		var nilSlice []string
+		var nilMap map[string]int
+
+		ep := domain.NewExtraProperties(map[string]any{
+			"tags":      tags,
+			"matrix":    matrix,
+			"nestedMap": nestedMap,
+			"nilSlice":  nilSlice,
+			"nilMap":    nilMap,
+			"anyNil":    []any{nil, "ok"},
+		})
+		// Mutate originals!
+		tags[0] = "MUTATED"
+		matrix[0][0] = "MUTATED"
+		nestedMap["k"][0] = "MUTATED"
+		nestedMap["extra"] = []string{"added"}
+
+		gotTags, _ := ep.Get("tags")
+		if gotTags.([]string)[0] != "a" {
+			t.Fatalf("typed slice was not deep-copied: %v", gotTags)
+		}
+		gotMatrix, _ := ep.Get("matrix")
+		if gotMatrix.([][]string)[0][0] != "x" {
+			t.Fatalf("nested typed slice was not deep-copied: %v", gotMatrix)
+		}
+		gotMap, _ := ep.Get("nestedMap")
+		if gotMap.(map[string][]string)["k"][0] != "v1" || len(gotMap.(map[string][]string)) != 2 {
+			t.Fatalf("typed map was not deep-copied: %v", gotMap)
+		}
+		// Mutate returned Get copy -> must not affect stored value!
+		gotTags.([]string)[0] = "MUTATED_GET"
+		gotTags2, _ := ep.Get("tags")
+		if gotTags2.([]string)[0] != "a" {
+			t.Fatalf("Get return mutation leaked into ExtraProperties: %v", gotTags2)
+		}
+
+		// PropertyDefinition deep clone on Register and Definitions().
+		mgr := domain.NewExtensionManager()
+		minL, maxL := 2, 5
+		enum := []string{"gold", "silver"}
+		if err := mgr.Register("Member", domain.PropertyDefinition{
+			Name:      "level",
+			Type:      domain.PropString,
+			MinLength: &minL,
+			MaxLength: &maxL,
+			Enum:      enum,
+			Default:   "gold",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		minL = 99
+		maxL = 1
+		enum[0] = "MUTATED"
+
+		defs := mgr.Definitions("Member")
+		if len(defs) != 1 || *defs[0].MinLength != 2 || *defs[0].MaxLength != 5 || defs[0].Enum[0] != "gold" {
+			t.Fatalf("Register did not clone PropertyDefinition: %+v", defs)
+		}
+		*defs[0].MinLength = 77
+		defs[0].Enum[0] = "MUTATED_OUT"
+
+		defs2 := mgr.Definitions("Member")
+		if *defs2[0].MinLength != 2 || defs2[0].Enum[0] != "gold" {
+			t.Fatalf("Definitions() did not clone PropertyDefinition: %+v", defs2)
+		}
+	})
+
+	t.Run("EXT-5_TrimDropNilAndRejectTrailingJSON", func(t *testing.T) {
+		var nilEP *domain.ExtraProperties
+		if err := nilEP.UnmarshalJSON([]byte(`{"a":1}`)); !errors.Is(err, domain.ErrInvalidExtension) {
+			t.Fatalf("nil UnmarshalJSON expected ErrInvalidExtension, got %v", err)
+		}
+
+		ep := domain.NewExtraProperties(map[string]any{
+			"  trimmed  ": "ok",
+			"   ":         "drop-empty",
+			"drop_nil":    nil,
+		})
+		if len(ep.Keys()) != 1 || !ep.Has("trimmed") || ep.Has("drop_nil") {
+			t.Fatalf("NewExtraProperties normalization failed: %v", ep.Keys())
+		}
+		epAllDropped := domain.NewExtraProperties(map[string]any{"": "x", "y": nil})
+		if len(epAllDropped.Keys()) != 0 {
+			t.Fatalf("expected empty after dropping invalid entries, got %v", epAllDropped.Keys())
+		}
+
+		var u domain.ExtraProperties
+		if err := u.UnmarshalJSON([]byte(`{"  k  ":"v","   ":"drop","n":null}`)); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := u.GetString("k"); !ok || v != "v" || len(u.Keys()) != 1 {
+			t.Fatalf("UnmarshalJSON normalization failed: keys=%v v=%q", u.Keys(), v)
+		}
+		if err := u.UnmarshalJSON([]byte(`{}`)); err != nil || len(u.Keys()) != 0 {
+			t.Fatalf("empty object UnmarshalJSON failed: %v %v", err, u.Keys())
+		}
+		if err := u.UnmarshalJSON([]byte(`{"n":null}`)); err != nil || len(u.Keys()) != 0 {
+			t.Fatalf("all-nil object UnmarshalJSON failed: %v %v", err, u.Keys())
+		}
+		for _, trailing := range []string{`{"a":1} garbage`, `{"a":1}{"b":2}`} {
+			if err := u.UnmarshalJSON([]byte(trailing)); err == nil {
+				t.Fatalf("expected error for trailing JSON %q", trailing)
+			}
+		}
+	})
 }

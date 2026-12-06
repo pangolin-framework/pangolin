@@ -87,8 +87,21 @@ func TestIdentityFullLifecycle(t *testing.T) {
 		t.Fatalf("pending Login = %v, want ErrAccountPending", err)
 	}
 
-	// 2. Admin approves account.
-	adminCtx := bindAdmin(t, "t1", "admin-1")
+	// 2. Admin approves account (create an active admin account so actor verification passes).
+	adminAcc, err := svc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1",
+		Email:    "admin@example.com",
+		Username: "admin",
+		Password: "AdminPassword123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrapCtx := bindAdmin(t, "t1", "bootstrap-admin")
+	if _, err := svc.ApproveAccount(bootstrapCtx, allowAll{}, adminAcc.ID); err != nil {
+		t.Fatal(err)
+	}
+	adminCtx := bindAdmin(t, "t1", adminAcc.ID)
 	acc, err = svc.ApproveAccount(adminCtx, allowAll{}, acc.ID)
 	if err != nil || acc.State != modid.StateActive {
 		t.Fatalf("ApproveAccount = (%+v, %v)", acc, err)
@@ -187,7 +200,7 @@ func TestIdentityFullLifecycle(t *testing.T) {
 		t.Fatalf("Authenticate impersonation JWT: %v", err)
 	}
 	actor, ok := secid.Actor(impCtx)
-	if !ok || actor.ID != "admin-1" {
+	if !ok || actor.ID != adminAcc.ID {
 		t.Fatalf("Actor = (%+v, %v)", actor, ok)
 	}
 

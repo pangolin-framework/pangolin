@@ -70,8 +70,8 @@ func TimezoneFromContext(ctx context.Context) *time.Location {
 // "America/New_York", "UTC") using Go's embedded time/tzdata database.
 func ParseLocation(iana string) (*time.Location, error) {
 	s := strings.TrimSpace(iana)
-	if s == "" {
-		return nil, fmt.Errorf("%w: empty timezone", ErrInvalid)
+	if s == "" || strings.EqualFold(s, "Local") {
+		return nil, fmt.Errorf("%w: invalid timezone %q", ErrInvalid, iana)
 	}
 	loc, err := time.LoadLocation(s)
 	if err != nil {
@@ -174,8 +174,9 @@ type Manager struct {
 	staticTexts map[string]map[string]map[string]string
 	store       OverrideStore
 
-	mu          sync.RWMutex
-	overrideVer int64
+	mu            sync.RWMutex
+	overrideVer   int64
+	invalidateGen uint64
 	// overrides[tenantID][resource][locale][key] = value (tenantID == "" for system)
 	overrides map[string]map[string]map[string]map[string]string
 	tzCache   map[string]*time.Location
@@ -227,6 +228,7 @@ func NewManager(overlay *vfs.Overlay, defaultLocale string, supportedLocales []s
 		matcher:       language.NewMatcher(tags),
 		resources:     make(map[string]Resource, len(resources)),
 		staticTexts:   make(map[string]map[string]map[string]string, len(resources)),
+		overrideVer:   -1,
 		overrides:     make(map[string]map[string]map[string]map[string]string),
 		tzCache:       make(map[string]*time.Location),
 	}
@@ -243,10 +245,14 @@ func NewManager(overlay *vfs.Overlay, defaultLocale string, supportedLocales []s
 		if _, dup := m.resources[r.Name]; dup {
 			return nil, fmt.Errorf("%w: duplicate resource %q", ErrInvalid, r.Name)
 		}
-		if r.DefaultLocale == "" {
+		if strings.TrimSpace(r.DefaultLocale) == "" {
 			r.DefaultLocale = defLoc
 		} else {
-			r.DefaultLocale = NormalizeLocale(r.DefaultLocale)
+			norm := NormalizeLocale(r.DefaultLocale)
+			if _, err := language.Parse(norm); err != nil {
+				return nil, fmt.Errorf("%w: invalid resource %q default locale %q: %v", ErrInvalid, r.Name, r.DefaultLocale, err)
+			}
+			r.DefaultLocale = norm
 		}
 		r.BaseResources = slices.Clone(r.BaseResources)
 		m.resources[r.Name] = r
@@ -258,13 +264,18 @@ func NewManager(overlay *vfs.Overlay, defaultLocale string, supportedLocales []s
 		return nil, err
 	}
 
-	// Load and merge VFS JSON files in Module DAG order for every resource & locale.
+	// Load and merge VFS JSON files in Module DAG order for every resource & locale
+	// (including each resource's own DefaultLocale even if outside supportedLocales).
 	if overlay != nil {
 		for name, res := range m.resources {
 			if strings.TrimSpace(res.VirtualPath) == "" {
 				continue
 			}
-			for _, loc := range m.supported {
+			localesToLoad := m.supported
+			if !slices.Contains(localesToLoad, res.DefaultLocale) {
+				localesToLoad = append(slices.Clone(m.supported), res.DefaultLocale)
+			}
+			for _, loc := range localesToLoad {
 				filePath := path.Join(res.VirtualPath, loc+".json")
 				layers, err := overlay.ReadAll(filePath)
 				if err != nil {
@@ -439,64 +450,101 @@ func (m *Manager) CheckCompleteness(targetLocales ...string) []MissingTranslatio
 func (m *Manager) Invalidate() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.invalidateGen++
 	m.overrideVer = -1
 	m.overrides = make(map[string]map[string]map[string]map[string]string)
 	m.tzCache = make(map[string]*time.Location)
+}
+
+func buildOverrideBucket(list []Override) map[string]map[string]map[string]string {
+	bucket := make(map[string]map[string]map[string]string)
+	for _, o := range list {
+		loc := NormalizeLocale(o.Locale)
+		if bucket[o.Resource] == nil {
+			bucket[o.Resource] = make(map[string]map[string]string)
+		}
+		if bucket[o.Resource][loc] == nil {
+			bucket[o.Resource][loc] = make(map[string]string)
+		}
+		bucket[o.Resource][loc][o.Key] = o.Value
+	}
+	return bucket
 }
 
 func (m *Manager) ensureOverrides(ctx context.Context, tenantID string) error {
 	if m.store == nil {
 		return nil
 	}
+	m.mu.RLock()
+	startGen := m.invalidateGen
+	m.mu.RUnlock()
+
 	ver, err := m.store.Version(ctx)
 	if err != nil {
 		return err
 	}
+
 	m.mu.RLock()
-	sameVer := m.overrideVer == ver
+	curVer := m.overrideVer
+	curGen := m.invalidateGen
 	_, hasSys := m.overrides[""]
 	_, hasTenant := m.overrides[tenantID]
 	m.mu.RUnlock()
-	if sameVer && hasSys && (tenantID == "" || hasTenant) {
+
+	if curGen == startGen && ver <= curVer && hasSys && (tenantID == "" || hasTenant) {
 		return nil
+	}
+	if ver < curVer && curGen == startGen {
+		// Another goroutine already advanced the cache to a newer version; do not
+		// regress to an older version snapshot.
+		return nil
+	}
+
+	// Determine which buckets to fetch completely OUTSIDE m.mu.Lock().
+	versionAdvancing := ver > curVer || curGen != startGen
+	needSys := versionAdvancing || !hasSys
+	needTenant := tenantID != "" && (versionAdvancing || !hasTenant)
+
+	var sysBucket map[string]map[string]map[string]string
+	var tenantBucket map[string]map[string]map[string]string
+	if needSys {
+		list, err := m.store.ListOverrides(ctx, "")
+		if err != nil {
+			return err
+		}
+		sysBucket = buildOverrideBucket(list)
+	}
+	if needTenant {
+		list, err := m.store.ListOverrides(ctx, tenantID)
+		if err != nil {
+			return err
+		}
+		tenantBucket = buildOverrideBucket(list)
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.overrideVer != ver {
+	if m.invalidateGen != curGen {
+		// Invalidate() occurred during our DB fetch; do not commit pre-invalidation data.
+		return nil
+	}
+	if ver < m.overrideVer {
+		// Never regress monotonic overrideVer with an older snapshot.
+		return nil
+	}
+	if ver > m.overrideVer {
+		if !needSys || (tenantID != "" && !needTenant) {
+			return nil
+		}
 		m.overrides = make(map[string]map[string]map[string]map[string]string)
 		m.tzCache = make(map[string]*time.Location)
 		m.overrideVer = ver
 	}
-	loadBucket := func(tid string) error {
-		if _, ok := m.overrides[tid]; ok {
-			return nil
-		}
-		list, err := m.store.ListOverrides(ctx, tid)
-		if err != nil {
-			return err
-		}
-		bucket := make(map[string]map[string]map[string]string)
-		for _, o := range list {
-			loc := NormalizeLocale(o.Locale)
-			if bucket[o.Resource] == nil {
-				bucket[o.Resource] = make(map[string]map[string]string)
-			}
-			if bucket[o.Resource][loc] == nil {
-				bucket[o.Resource][loc] = make(map[string]string)
-			}
-			bucket[o.Resource][loc][o.Key] = o.Value
-		}
-		m.overrides[tid] = bucket
-		return nil
+	if needSys {
+		m.overrides[""] = sysBucket
 	}
-	if err := loadBucket(""); err != nil {
-		return err
-	}
-	if tenantID != "" {
-		if err := loadBucket(tenantID); err != nil {
-			return err
-		}
+	if needTenant {
+		m.overrides[tenantID] = tenantBucket
 	}
 	return nil
 }
@@ -533,9 +581,16 @@ func (m *Manager) Localize(ctx context.Context, resource, key string, args ...ma
 		return key, false
 	}
 	if len(args) > 0 && len(args[0]) > 0 {
-		for k, v := range args[0] {
-			val = strings.ReplaceAll(val, "{"+k+"}", fmt.Sprint(v))
+		keys := make([]string, 0, len(args[0]))
+		for k := range args[0] {
+			keys = append(keys, k)
 		}
+		sort.Strings(keys)
+		pairs := make([]string, 0, len(keys)*2)
+		for _, k := range keys {
+			pairs = append(pairs, "{"+k+"}", fmt.Sprint(args[0][k]))
+		}
+		val = strings.NewReplacer(pairs...).Replace(val)
 	}
 	return val, true
 }
@@ -597,6 +652,8 @@ func (m *Manager) ResolveTenantTimezone(ctx context.Context, tenantID string) (*
 		return time.UTC, err
 	}
 	m.mu.RLock()
+	loadedVer := m.overrideVer
+	loadedGen := m.invalidateGen
 	if loc, ok := m.tzCache[tenantID]; ok {
 		m.mu.RUnlock()
 		return loc, nil
@@ -616,7 +673,9 @@ func (m *Manager) ResolveTenantTimezone(ctx context.Context, tenantID string) (*
 		loc = parsed
 	}
 	m.mu.Lock()
-	m.tzCache[tenantID] = loc
+	if m.overrideVer == loadedVer && m.invalidateGen == loadedGen {
+		m.tzCache[tenantID] = loc
+	}
 	m.mu.Unlock()
 	return loc, nil
 }

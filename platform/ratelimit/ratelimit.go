@@ -96,6 +96,13 @@ func (r Rule) Validate() error {
 	if r.Cost < 0 || r.Burst < 0 {
 		return ErrInvalid
 	}
+	if r.Algorithm == TokenBucket {
+		if r.effectiveCost() > r.effectiveBurst() {
+			return ErrInvalid
+		}
+	} else if r.effectiveCost() > r.Limit {
+		return ErrInvalid
+	}
 	return nil
 }
 

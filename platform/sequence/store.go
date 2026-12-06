@@ -6,6 +6,7 @@ package sequence
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -142,7 +143,7 @@ func (s *Store) NextBatch(ctx context.Context, name, period string, count int64)
 }
 
 // NextBatchHost atomically reserves count numbers in the Host layer (tenant_id = "")
-// within the caller's writable transactional UOW.
+// within the caller's writable transactional UOW. Requires an active host scope.
 func (s *Store) NextBatchHost(ctx context.Context, name, period string, count int64) (BatchRange, error) {
 	if s == nil || ctx == nil {
 		return BatchRange{}, fmt.Errorf("%w: nil store or context", ErrInvalid)
@@ -159,6 +160,10 @@ func (s *Store) NextBatchHost(ctx context.Context, name, period string, count in
 	if !ok || !activeUOW.Options().Transactional {
 		return BatchRange{}, fmt.Errorf("%w: transactional writable UOW required", ErrBoundary)
 	}
+	b, ok := scope.Current(ctx)
+	if !ok || b.Ref.Kind != "host" {
+		return BatchRange{}, scope.ErrDenied
+	}
 	return s.nextBatchInTenant(ctx, "", name, period, count)
 }
 
@@ -169,54 +174,56 @@ func (s *Store) nextBatchInTenant(ctx context.Context, tenantID, name, period st
 	}
 	d := s.Dialect.Effective()
 	tbl := s.table()
+	maxBefore := math.MaxInt64 - count
 	var endVal int64
 
 	switch d.Engine {
 	case dbport.EngineMySQL:
-		insSQL := fmt.Sprintf(
-			"INSERT IGNORE INTO %s (tenant_id, name, period, value) VALUES (?, ?, ?, 0)",
+		upsertSQL := fmt.Sprintf(
+			"INSERT INTO %s (tenant_id, name, period, value) VALUES (?, ?, ?, CAST(LAST_INSERT_ID(?) AS SIGNED)) "+
+				"ON DUPLICATE KEY UPDATE value = IF(value <= ?, CAST(LAST_INSERT_ID(value + ?) AS SIGNED), IF(LAST_INSERT_ID(0) = 0, value, 0))",
 			tbl,
 		)
-		if _, err := exec.Exec(ctx, insSQL, tenantID, name, period); err != nil {
+		if _, err := exec.Exec(ctx, upsertSQL, tenantID, name, period, count, maxBefore, count); err != nil {
 			return BatchRange{}, err
 		}
-		updSQL := fmt.Sprintf(
-			"UPDATE %s SET value = value + ? WHERE tenant_id = ? AND name = ? AND period = ?",
-			tbl,
-		)
-		if _, err := exec.Exec(ctx, updSQL, count, tenantID, name, period); err != nil {
+		if err := exec.QueryRow(ctx, "SELECT CAST(LAST_INSERT_ID() AS SIGNED)").Scan(&endVal); err != nil {
 			return BatchRange{}, err
 		}
-		selSQL := fmt.Sprintf(
-			"SELECT value FROM %s WHERE tenant_id = ? AND name = ? AND period = ?",
-			tbl,
-		)
-		if err := exec.QueryRow(ctx, selSQL, tenantID, name, period).Scan(&endVal); err != nil {
-			return BatchRange{}, err
+		if endVal == 0 {
+			return BatchRange{}, fmt.Errorf("%w: sequence %q overflows int64", ErrOverflow, name)
 		}
 	case dbport.EngineSQLite:
 		q := fmt.Sprintf(
 			"INSERT INTO %s (tenant_id, name, period, value) VALUES (?, ?, ?, ?) "+
 				"ON CONFLICT (tenant_id, name, period) DO UPDATE SET value = value + excluded.value "+
+				"WHERE typeof(value) = 'integer' AND value <= ? "+
 				"RETURNING value",
 			tbl,
 		)
-		if err := exec.QueryRowWrite(ctx, q, tenantID, name, period, count).Scan(&endVal); err != nil {
+		if err := exec.QueryRowWrite(ctx, q, tenantID, name, period, count, maxBefore).Scan(&endVal); err != nil {
+			if errors.Is(err, dbport.ErrNoRows) {
+				return BatchRange{}, fmt.Errorf("%w: sequence %q overflows int64", ErrOverflow, name)
+			}
 			return BatchRange{}, err
 		}
 	default: // PostgreSQL
 		q := fmt.Sprintf(
 			"INSERT INTO %s AS s (tenant_id, name, period, value) VALUES ($1, $2, $3, $4) "+
 				"ON CONFLICT (tenant_id, name, period) DO UPDATE SET value = s.value + EXCLUDED.value "+
+				"WHERE s.value <= $5 "+
 				"RETURNING value",
 			tbl,
 		)
-		if err := exec.QueryRowWrite(ctx, q, tenantID, name, period, count).Scan(&endVal); err != nil {
+		if err := exec.QueryRowWrite(ctx, q, tenantID, name, period, count, maxBefore).Scan(&endVal); err != nil {
+			if errors.Is(err, dbport.ErrNoRows) {
+				return BatchRange{}, fmt.Errorf("%w: sequence %q overflows int64", ErrOverflow, name)
+			}
 			return BatchRange{}, err
 		}
 	}
 
-	if endVal < count || endVal > math.MaxInt64 {
+	if endVal < count {
 		return BatchRange{}, ErrOverflow
 	}
 	return BatchRange{Start: endVal - count + 1, End: endVal}, nil

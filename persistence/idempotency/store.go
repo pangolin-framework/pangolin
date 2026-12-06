@@ -34,8 +34,18 @@ type Store struct {
 	authorize func(context.Context, string) error
 }
 
+const (
+	maxTenantIDLen      = 128
+	maxScopeKindLen     = 64
+	maxScopeIDLen       = 128
+	maxPrincipalKindLen = 32
+	maxPrincipalIDLen   = 128
+	maxOperationLen     = 128
+	maxKeyLen           = 128
+)
+
 func New(c Config, authorize func(context.Context, string) error) (*Store, error) {
-	if c.MaxKeyBytes <= 0 || c.MaxBodyBytes <= 0 || c.RetryWindow <= 0 || c.Retention < c.RetryWindow || c.Protect == nil || c.Unprotect == nil || authorize == nil {
+	if c.MaxKeyBytes <= 0 || c.MaxKeyBytes > maxKeyLen || c.MaxBodyBytes <= 0 || c.RetryWindow <= 0 || c.Retention < c.RetryWindow || c.Protect == nil || c.Unprotect == nil || authorize == nil {
 		return nil, uow.ErrOptionsInvalid
 	}
 	c.Dialect = c.Dialect.Effective()
@@ -66,13 +76,27 @@ func (s *Store) identity(ctx context.Context, operation, key string) (scope.Scop
 	if !ok {
 		return b, scope.ErrDenied
 	}
-	if operation == "" || key == "" || len(key) > s.config.MaxKeyBytes {
+	if operation == "" || key == "" || len(operation) > maxOperationLen || len(key) > s.config.MaxKeyBytes || len(key) > maxKeyLen {
+		return b, uow.ErrOptionsInvalid
+	}
+	if len(b.Ref.TenantID) > maxTenantIDLen || len(b.Ref.Kind) > maxScopeKindLen || len(b.Ref.ID) > maxScopeIDLen ||
+		len(b.Principal.Kind) > maxPrincipalKindLen || len(b.Principal.ID) > maxPrincipalIDLen {
 		return b, uow.ErrOptionsInvalid
 	}
 	if err := s.authorize(ctx, operation); err != nil {
 		return b, err
 	}
 	return b, nil
+}
+
+func sameIdentity(b scope.ScopeBinding, operation, key, tenantID, scopeKind, scopeID, principalKind, principalID, gotOp, gotKey string) bool {
+	return tenantID == b.Ref.TenantID &&
+		scopeKind == b.Ref.Kind &&
+		scopeID == b.Ref.ID &&
+		principalKind == b.Principal.Kind &&
+		principalID == b.Principal.ID &&
+		gotOp == operation &&
+		gotKey == key
 }
 
 // Execute requires an existing write UOW. A pending key is never independently
@@ -128,15 +152,19 @@ func (s *Store) Execute(ctx context.Context, operation, key string, body []byte,
 		return nil, false, err
 	}
 	if res.RowsAffected == 0 {
+		var gotTenant, gotScopeKind, gotScopeID, gotPrincipalKind, gotPrincipalID, gotOp, gotKey string
 		var storedHash, result []byte
 		var rawExpires, rawCompleted any
 		selectSQL := fmt.Sprintf(
-			"SELECT fingerprint,result,expires_at,completed FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
-			tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), keyCol, d.Placeholder(7),
+			"SELECT tenant_id,scope_kind,scope_id,principal_kind,principal_id,operation,%s,fingerprint,result,expires_at,completed FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
+			keyCol, tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), keyCol, d.Placeholder(7),
 		)
-		err = ex.QueryRow(ctx, selectSQL, keyArgs...).Scan(&storedHash, &result, &rawExpires, &rawCompleted)
+		err = ex.QueryRow(ctx, selectSQL, keyArgs...).Scan(&gotTenant, &gotScopeKind, &gotScopeID, &gotPrincipalKind, &gotPrincipalID, &gotOp, &gotKey, &storedHash, &result, &rawExpires, &rawCompleted)
 		if err != nil {
 			return nil, false, errors.Join(ErrInProgress, err)
+		}
+		if !sameIdentity(b, operation, key, gotTenant, gotScopeKind, gotScopeID, gotPrincipalKind, gotPrincipalID, gotOp, gotKey) {
+			return nil, false, ErrConflict
 		}
 		expTime, parseErr := database.ParseTimestamp(rawExpires)
 		if parseErr != nil {
@@ -174,8 +202,14 @@ func (s *Store) Execute(ctx context.Context, operation, key string, body []byte,
 		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), keyCol, d.Placeholder(9),
 	)
 	updateArgs := append([]any{protected, true}, keyArgs...)
-	_, err = ex.Exec(ctx, updateSQL, updateArgs...)
-	return result, false, err
+	updRes, err := ex.Exec(ctx, updateSQL, updateArgs...)
+	if err != nil {
+		return nil, false, err
+	}
+	if updRes.RowsAffected != 1 {
+		return nil, false, fmt.Errorf("idempotency completion updated %d rows, want 1", updRes.RowsAffected)
+	}
+	return result, false, nil
 }
 func equal(a, b []byte) bool {
 	if len(a) != len(b) {
@@ -209,17 +243,21 @@ func (s *Store) Query(ctx context.Context, operation, key string) (Result, error
 	tbl := d.Table("pangolin_idempotency", "results")
 	keyCol := d.Identifier("key")
 	selectSQL := fmt.Sprintf(
-		"SELECT result,expires_at,completed FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
-		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), keyCol, d.Placeholder(7),
+		"SELECT tenant_id,scope_kind,scope_id,principal_kind,principal_id,operation,%s,result,expires_at,completed FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND operation=%s AND %s=%s",
+		keyCol, tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), keyCol, d.Placeholder(7),
 	)
+	var gotTenant, gotScopeKind, gotScopeID, gotPrincipalKind, gotPrincipalID, gotOp, gotKey string
 	var raw []byte
 	var rawExpires, rawCompleted any
-	err = ex.QueryRow(ctx, selectSQL, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key).Scan(&raw, &rawExpires, &rawCompleted)
+	err = ex.QueryRow(ctx, selectSQL, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key).Scan(&gotTenant, &gotScopeKind, &gotScopeID, &gotPrincipalKind, &gotPrincipalID, &gotOp, &gotKey, &raw, &rawExpires, &rawCompleted)
 	if errors.Is(err, database.ErrNoRows) {
 		return Result{State: "unknown"}, nil
 	}
 	if err != nil {
 		return Result{}, err
+	}
+	if !sameIdentity(b, operation, key, gotTenant, gotScopeKind, gotScopeID, gotPrincipalKind, gotPrincipalID, gotOp, gotKey) {
+		return Result{State: "unknown"}, nil
 	}
 	expTime, err := database.ParseTimestamp(rawExpires)
 	if err != nil {

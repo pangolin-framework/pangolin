@@ -54,9 +54,9 @@ func TestScanAccountParseErrors(t *testing.T) {
 		s    fakeScanner
 	}{
 		{"scan err", fakeScanner{err: errors.New("boom")}},
-		{"bad bool", fakeScanner{vals: []any{"id", "t1", "e", "u", "d", "p", "active", int64(1), struct{}{}, "", int64(0), now, now}}},
-		{"bad created", fakeScanner{vals: []any{"id", "t1", "e", "u", "d", "p", "active", int64(1), true, "", int64(0), "not-a-time", now}}},
-		{"bad updated", fakeScanner{vals: []any{"id", "t1", "e", "u", "d", "p", "active", int64(1), true, "", int64(0), now, "not-a-time"}}},
+		{"bad bool", fakeScanner{vals: []any{"id", "t1", "e", "u", "d", "p", "active", int64(1), struct{}{}, "", "", int64(0), now, now}}},
+		{"bad created", fakeScanner{vals: []any{"id", "t1", "e", "u", "d", "p", "active", int64(1), true, "", "", int64(0), "not-a-time", now}}},
+		{"bad updated", fakeScanner{vals: []any{"id", "t1", "e", "u", "d", "p", "active", int64(1), true, "", "", int64(0), now, "not-a-time"}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,10 +74,11 @@ func TestScanSessionParseErrors(t *testing.T) {
 		s    fakeScanner
 	}{
 		{"scan err", fakeScanner{err: errors.New("boom")}},
-		{"bad bool", fakeScanner{vals: []any{"id", "a", "t1", "h", "ip", "ua", struct{}{}, now, now, now}}},
-		{"bad exp", fakeScanner{vals: []any{"id", "a", "t1", "h", "ip", "ua", false, "not-a-time", now, now}}},
-		{"bad created", fakeScanner{vals: []any{"id", "a", "t1", "h", "ip", "ua", false, now, "not-a-time", now}}},
-		{"bad seen", fakeScanner{vals: []any{"id", "a", "t1", "h", "ip", "ua", false, now, now, "not-a-time"}}},
+		{"bad rev bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", struct{}{}, false, now, now, now}}},
+		{"bad mfa bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, struct{}{}, now, now, now}}},
+		{"bad exp", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, "not-a-time", now, now}}},
+		{"bad created", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, now, "not-a-time", now}}},
+		{"bad seen", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, now, now, "not-a-time"}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,4 +87,18 @@ func TestScanSessionParseErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestForUpdateSuffixAllDialects(t *testing.T) {
+	if s := forUpdateSuffix(dbport.Dialect{Engine: dbport.EnginePostgres}); s != " FOR UPDATE" {
+		t.Fatalf("pg forUpdateSuffix = %q", s)
+	}
+	if s := forUpdateSuffix(dbport.Dialect{Engine: dbport.EngineMySQL}); s != " FOR UPDATE" {
+		t.Fatalf("mysql forUpdateSuffix = %q", s)
+	}
+	if s := forUpdateSuffix(dbport.Dialect{Engine: dbport.EngineSQLite}); s != "" {
+		t.Fatalf("sqlite forUpdateSuffix = %q", s)
+	}
+	st := &Store{Dialect: dbport.Dialect{Engine: dbport.EnginePostgres}}
+	st.lockSQLiteWrite(st.Dialect)()
 }

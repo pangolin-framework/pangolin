@@ -151,15 +151,16 @@ type RetentionPolicy struct {
 	KeepDailyFor time.Duration
 }
 
-func KeepAll() RetentionPolicy        { return RetentionPolicy{Kind: RetentionKeepAll} }
-func KeepLast(n int) RetentionPolicy  { return RetentionPolicy{Kind: RetentionKeepLast, KeepLastN: n} }
+func KeepAll() RetentionPolicy       { return RetentionPolicy{Kind: RetentionKeepAll} }
+func KeepLast(n int) RetentionPolicy { return RetentionPolicy{Kind: RetentionKeepLast, KeepLastN: n} }
 func Tiered(keepAllFor, keepDailyFor time.Duration) RetentionPolicy {
 	return RetentionPolicy{Kind: RetentionTiered, KeepAllFor: keepAllFor, KeepDailyFor: keepDailyFor}
 }
 
-// OnPrunedHook is called outside the row deletion for external artifact cleanup
-// (e.g. modules/objectversioning/blob deleting historical physical blobs). If
-// it returns an error, the version row is NOT deleted.
+// OnPrunedHook is called after a version row has been atomically deleted by
+// the guarded SQL delete for external artifact cleanup (e.g.
+// modules/objectversioning/blob deleting historical physical blobs and
+// reclaiming metadata quota).
 type OnPrunedHook func(ctx context.Context, v Version) error
 
 // PruneReport summarizes one Prune execution.
@@ -173,19 +174,19 @@ type PruneReport struct {
 // Store is the persistence contract implemented by modules/objectversioning/database.
 type Store interface {
 	InsertVersion(ctx context.Context, v Version) error
-	GetLatestVersion(ctx context.Context, tenantID, objectType, objectID string) (Version, bool, error)
-	GetVersionByID(ctx context.Context, tenantID, versionID string) (Version, bool, error)
-	ListVersions(ctx context.Context, tenantID, objectType, objectID string) ([]Version, error)
-	GetAsOf(ctx context.Context, tenantID, objectType, objectID string, at time.Time) (Version, bool, error)
-	DeleteVersion(ctx context.Context, tenantID, versionID string) error
+	GetLatestVersion(ctx context.Context, owner scope.ScopeRef, objectType, objectID string) (Version, bool, error)
+	GetVersionByID(ctx context.Context, owner scope.ScopeRef, versionID string) (Version, bool, error)
+	ListVersions(ctx context.Context, owner scope.ScopeRef, objectType, objectID string) ([]Version, error)
+	GetAsOf(ctx context.Context, owner scope.ScopeRef, objectType, objectID string, at time.Time) (Version, bool, error)
+	DeleteVersion(ctx context.Context, owner scope.ScopeRef, versionID string) (bool, error)
 
 	UpsertLabel(ctx context.Context, label Label) error
-	GetLabel(ctx context.Context, tenantID, objectType, objectID, label string) (Label, bool, error)
-	ListLabels(ctx context.Context, tenantID, objectType, objectID string) ([]Label, error)
+	GetLabel(ctx context.Context, owner scope.ScopeRef, objectType, objectID, label string) (Label, bool, error)
+	ListLabels(ctx context.Context, owner scope.ScopeRef, objectType, objectID string) ([]Label, error)
 
 	InsertPin(ctx context.Context, pin Pin) error
-	DeletePin(ctx context.Context, tenantID, versionID, holder string) error
-	ListPinnedVersionIDs(ctx context.Context, tenantID string, versionIDs []string) (map[string]bool, error)
+	DeletePin(ctx context.Context, owner scope.ScopeRef, versionID, holder string) error
+	ListPinnedVersionIDs(ctx context.Context, owner scope.ScopeRef, versionIDs []string) (map[string]bool, error)
 }
 
 // Service manages explicit object versioning, labels, pins, diff, restore, and pruning.
@@ -249,7 +250,7 @@ func (s *Service) Commit(ctx context.Context, req CommitRequest) (Version, bool,
 		return Version{}, false, err
 	}
 
-	latest, hasLatest, err := s.store.GetLatestVersion(ctx, b.Ref.TenantID, ot, oid)
+	latest, hasLatest, err := s.store.GetLatestVersion(ctx, b.Ref, ot, oid)
 	if err != nil {
 		return Version{}, false, err
 	}
@@ -325,7 +326,7 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest) (Version, err
 	if ot == "" || oid == "" || targetID == "" {
 		return Version{}, ErrInvalid
 	}
-	target, found, err := s.store.GetVersionByID(ctx, b.Ref.TenantID, targetID)
+	target, found, err := s.store.GetVersionByID(ctx, b.Ref, targetID)
 	if err != nil {
 		return Version{}, err
 	}
@@ -345,7 +346,7 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest) (Version, err
 		}
 	}
 
-	latest, hasLatest, err := s.store.GetLatestVersion(ctx, b.Ref.TenantID, ot, oid)
+	latest, hasLatest, err := s.store.GetLatestVersion(ctx, b.Ref, ot, oid)
 	if err != nil {
 		return Version{}, err
 	}
@@ -383,10 +384,10 @@ func (s *Service) List(ctx context.Context, objectType, objectID string) ([]Vers
 	if strings.TrimSpace(objectType) == "" || strings.TrimSpace(objectID) == "" {
 		return nil, ErrInvalid
 	}
-	return s.store.ListVersions(ctx, b.Ref.TenantID, strings.TrimSpace(objectType), strings.TrimSpace(objectID))
+	return s.store.ListVersions(ctx, b.Ref, strings.TrimSpace(objectType), strings.TrimSpace(objectID))
 }
 
-// GetByID retrieves one version owned by the active tenant.
+// GetByID retrieves one version owned by the active scope.
 func (s *Service) GetByID(ctx context.Context, versionID string) (Version, error) {
 	b, err := activeBinding(ctx)
 	if err != nil {
@@ -395,7 +396,7 @@ func (s *Service) GetByID(ctx context.Context, versionID string) (Version, error
 	if strings.TrimSpace(versionID) == "" {
 		return Version{}, ErrInvalid
 	}
-	v, found, err := s.store.GetVersionByID(ctx, b.Ref.TenantID, strings.TrimSpace(versionID))
+	v, found, err := s.store.GetVersionByID(ctx, b.Ref, strings.TrimSpace(versionID))
 	if err != nil {
 		return Version{}, err
 	}
@@ -405,7 +406,8 @@ func (s *Service) GetByID(ctx context.Context, versionID string) (Version, error
 	return v, nil
 }
 
-// DiffVersions computes a key-aligned RFC 6902 diff between two stored versions.
+// DiffVersions computes a key-aligned RFC 6902 diff between two stored versions
+// belonging to the same object within the active scope.
 func (s *Service) DiffVersions(ctx context.Context, fromVersionID, toVersionID string, rules ...CollectionKeyRule) ([]DiffOp, error) {
 	fromV, err := s.GetByID(ctx, fromVersionID)
 	if err != nil {
@@ -414,6 +416,9 @@ func (s *Service) DiffVersions(ctx context.Context, fromVersionID, toVersionID s
 	toV, err := s.GetByID(ctx, toVersionID)
 	if err != nil {
 		return nil, err
+	}
+	if fromV.ObjectType != toV.ObjectType || fromV.ObjectID != toV.ObjectID {
+		return nil, ErrNotFound
 	}
 	return Diff(fromV.Content, toV.Content, rules...)
 }
@@ -428,7 +433,7 @@ func (s *Service) SetLabel(ctx context.Context, objectType, objectID, label, ver
 	if ot == "" || oid == "" || lbl == "" || vid == "" {
 		return ErrInvalid
 	}
-	v, found, err := s.store.GetVersionByID(ctx, b.Ref.TenantID, vid)
+	v, found, err := s.store.GetVersionByID(ctx, b.Ref, vid)
 	if err != nil {
 		return err
 	}
@@ -453,7 +458,7 @@ func (s *Service) GetByLabel(ctx context.Context, objectType, objectID, label st
 	if err != nil {
 		return Version{}, err
 	}
-	lbl, found, err := s.store.GetLabel(ctx, b.Ref.TenantID, strings.TrimSpace(objectType), strings.TrimSpace(objectID), strings.TrimSpace(label))
+	lbl, found, err := s.store.GetLabel(ctx, b.Ref, strings.TrimSpace(objectType), strings.TrimSpace(objectID), strings.TrimSpace(label))
 	if err != nil {
 		return Version{}, err
 	}
@@ -473,7 +478,7 @@ func (s *Service) Pin(ctx context.Context, versionID, holder string) error {
 	if vid == "" || h == "" {
 		return ErrInvalid
 	}
-	if _, found, err := s.store.GetVersionByID(ctx, b.Ref.TenantID, vid); err != nil {
+	if _, found, err := s.store.GetVersionByID(ctx, b.Ref, vid); err != nil {
 		return err
 	} else if !found {
 		return ErrNotFound
@@ -498,7 +503,7 @@ func (s *Service) Unpin(ctx context.Context, versionID, holder string) error {
 	if vid == "" || h == "" {
 		return ErrInvalid
 	}
-	return s.store.DeletePin(ctx, b.Ref.TenantID, vid, h)
+	return s.store.DeletePin(ctx, b.Ref, vid, h)
 }
 
 // GetAsOf returns the latest version whose EffectiveFrom <= at.
@@ -510,7 +515,7 @@ func (s *Service) GetAsOf(ctx context.Context, objectType, objectID string, at t
 	if strings.TrimSpace(objectType) == "" || strings.TrimSpace(objectID) == "" || at.IsZero() {
 		return Version{}, ErrInvalid
 	}
-	v, found, err := s.store.GetAsOf(ctx, b.Ref.TenantID, strings.TrimSpace(objectType), strings.TrimSpace(objectID), at.UTC())
+	v, found, err := s.store.GetAsOf(ctx, b.Ref, strings.TrimSpace(objectType), strings.TrimSpace(objectID), at.UTC())
 	if err != nil {
 		return Version{}, err
 	}
@@ -520,10 +525,30 @@ func (s *Service) GetAsOf(ctx context.Context, objectType, objectID string, at t
 	return v, nil
 }
 
+func validateRetentionPolicy(p RetentionPolicy) error {
+	switch p.Kind {
+	case RetentionKeepAll:
+		return nil
+	case RetentionKeepLast:
+		if p.KeepLastN < 0 {
+			return ErrInvalid
+		}
+		return nil
+	case RetentionTiered:
+		if p.KeepAllFor < 0 || p.KeepDailyFor < 0 {
+			return ErrInvalid
+		}
+		return nil
+	default:
+		return ErrInvalid
+	}
+}
+
 // Prune evaluates versions of (objectType, objectID) under policy while
 // ALWAYS protecting: (1) latest version, (2) labeled versions, (3) pinned
-// versions, and (4) versions with EffectiveFrom != nil. External cleanup hook
-// onPruned is invoked before deleting each row; hook failures preserve the row.
+// versions, and (4) versions with EffectiveFrom != nil. Guarded SQL deletion
+// runs atomically before invoking onPruned so concurrently pinned/labeled/latest
+// artifacts are never physically deleted.
 func (s *Service) Prune(ctx context.Context, objectType, objectID string, policy RetentionPolicy, onPruned OnPrunedHook) (PruneReport, error) {
 	b, err := activeBinding(ctx)
 	if err != nil {
@@ -533,7 +558,10 @@ func (s *Service) Prune(ctx context.Context, objectType, objectID string, policy
 	if ot == "" || oid == "" {
 		return PruneReport{}, ErrInvalid
 	}
-	versions, err := s.store.ListVersions(ctx, b.Ref.TenantID, ot, oid)
+	if err := validateRetentionPolicy(policy); err != nil {
+		return PruneReport{}, err
+	}
+	versions, err := s.store.ListVersions(ctx, b.Ref, ot, oid)
 	if err != nil {
 		return PruneReport{}, err
 	}
@@ -546,7 +574,7 @@ func (s *Service) Prune(ctx context.Context, objectType, objectID string, policy
 	// Ensure deterministic newest-first order by Number DESC.
 	sort.Slice(versions, func(i, j int) bool { return versions[i].Number > versions[j].Number })
 
-	labels, err := s.store.ListLabels(ctx, b.Ref.TenantID, ot, oid)
+	labels, err := s.store.ListLabels(ctx, b.Ref, ot, oid)
 	if err != nil {
 		return rep, err
 	}
@@ -559,7 +587,7 @@ func (s *Service) Prune(ctx context.Context, objectType, objectID string, policy
 	for i, v := range versions {
 		allIDs[i] = v.ID
 	}
-	pinned, err := s.store.ListPinnedVersionIDs(ctx, b.Ref.TenantID, allIDs)
+	pinned, err := s.store.ListPinnedVersionIDs(ctx, b.Ref, allIDs)
 	if err != nil {
 		return rep, err
 	}
@@ -583,7 +611,7 @@ func (s *Service) Prune(ctx context.Context, objectType, objectID string, policy
 			age := now.Sub(v.CreatedAt)
 			if age <= policy.KeepAllFor {
 				keep = true
-			} else if age <= policy.KeepAllFor+policy.KeepDailyFor {
+			} else if age-policy.KeepAllFor <= policy.KeepDailyFor {
 				dayKey := v.CreatedAt.UTC().Format("2006-01-02")
 				if !keptDay[dayKey] {
 					keptDay[dayKey] = true
@@ -595,15 +623,20 @@ func (s *Service) Prune(ctx context.Context, objectType, objectID string, policy
 			rep.Protected++
 			continue
 		}
+		deleted, err := s.store.DeleteVersion(ctx, b.Ref, v.ID)
+		if err != nil {
+			rep.Failed++
+			continue
+		}
+		if !deleted {
+			rep.Protected++
+			continue
+		}
 		if onPruned != nil {
 			if err := onPruned(ctx, v); err != nil {
 				rep.Failed++
 				continue
 			}
-		}
-		if err := s.store.DeleteVersion(ctx, b.Ref.TenantID, v.ID); err != nil {
-			rep.Failed++
-			continue
 		}
 		rep.Pruned++
 	}

@@ -58,7 +58,13 @@ func TestObjectTagsHTTPHandler(t *testing.T) {
 	_ = svc.RegisterTaggable(objecttags.TaggableSpec{
 		Type: "doc",
 		VisibleFilter: func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) {
-			return req.CandidateIDs, nil
+			var out []string
+			for _, id := range req.CandidateIDs {
+				if id != "hidden" {
+					out = append(out, id)
+				}
+			}
+			return out, nil
 		},
 	})
 	auth := fakeAuth{allow: map[string]bool{
@@ -190,5 +196,43 @@ func TestObjectTagsHTTPHandler(t *testing.T) {
 	h.ServeHTTP(rr, scopedReq(t, "POST", "/object-tags/search", []byte(`{"tag_ids":[]}`)))
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("search empty tags: %d", rr.Code)
+	}
+
+	// OT-1: VisibleFilter enforced on GET and PUT /object-tags/objects/{type}/{id} -> 404 for hidden object!
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-tags/objects/doc/hidden", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("hidden object GET expected 404, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "PUT", "/object-tags/objects/doc/hidden", []byte(`{"tag_ids":[]}`)))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("hidden object PUT expected 404, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// Trimmed path ID indexes byObj[id] properly (not null).
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-tags/objects/doc/%20d1%20", nil))
+	if rr.Code != http.StatusOK || bytes.Contains(rr.Body.Bytes(), []byte(`"tags":null`)) {
+		t.Fatalf("trimmed id GET failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Oversized request body (> 1 MiB) returns 413.
+	huge := bytes.Repeat([]byte("a"), (1<<20)+64)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "POST", "/object-tags", append([]byte(`{"name":"`), append(huge, []byte(`"}`)...)...)))
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body expected 413, got %d", rr.Code)
+	}
+
+	// Closed DB maps to 500 with sanitized message (never leaks raw DB error!).
+	_ = res.Pool().Close()
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, "GET", "/object-tags", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("closed db expected 500, got %d", rr.Code)
+	}
+	if !bytes.Contains(rr.Body.Bytes(), []byte("Internal server error.")) || bytes.Contains(rr.Body.Bytes(), []byte("closed")) {
+		t.Fatalf("500 response leaked raw error: %s", rr.Body.String())
 	}
 }

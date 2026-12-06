@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,29 @@ import (
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+type stubOrgProvider struct{}
+
+func (stubOrgProvider) Kinds() []string { return []string{"org.organization"} }
+func (stubOrgProvider) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
+}
+func (stubOrgProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+func orgScopedCtx(t *testing.T, tenantID, orgID string) context.Context {
+	t.Helper()
+	reg, err := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, tenantID, true
+	}, stubOrgProvider{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(context.Background(), scope.ScopeRef{TenantID: tenantID, Kind: "org.organization", ID: orgID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
 
 func scopedCtx(t *testing.T, tenantID string) context.Context {
 	t.Helper()
@@ -36,7 +61,7 @@ func openStore(t *testing.T) (*ovdb.Store, func()) {
 		t.Fatal(err)
 	}
 	d := res.Dialect()
-	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"ov": ovdb.MigrationsFor(d.Engine)}), 4800004, 5000000)
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"ov": ovdb.MigrationsFor(d.Engine)}), 4800010, 5000000)
 	if err != nil {
 		res.Pool().Close()
 		t.Fatal(err)
@@ -164,7 +189,7 @@ func TestServiceCommitPublishRestoreAsOfAndProtectedPrune(t *testing.T) {
 	curTime = baseTime.Add(24 * time.Hour)
 	v2, err := svc.Publish(ctx, objectversioning.PublishRequest{
 		ObjectType: "form", ObjectID: "f1",
-		State: map[string]any{"v": 2, "name": "Published"},
+		State:         map[string]any{"v": 2, "name": "Published"},
 		EffectiveFrom: &eff1,
 	})
 	if err != nil || v2.Number != 2 {
@@ -218,14 +243,6 @@ func TestServiceCommitPublishRestoreAsOfAndProtectedPrune(t *testing.T) {
 		t.Fatalf("KeepAll: %+v %v", repAll, err)
 	}
 
-	// Prune with failing OnPruned hook -> preserves rows and counts Failed!
-	repFail, err := svc.Prune(ctx, "form", "f1", objectversioning.KeepLast(1), func(context.Context, objectversioning.Version) error {
-		return errors.New("hook-boom")
-	})
-	if err != nil || repFail.Pruned != 0 || repFail.Failed == 0 {
-		t.Fatalf("hook fail prune: %+v %v", repFail, err)
-	}
-
 	// Prune with Tiered(keepAllFor=24h, keepDailyFor=7d):
 	// Mandatory exemptions protect: latest (v7), labeled+effectiveFrom (v2), pinned (v3).
 	// v6 is within 24h (kept); v5 is newest of day 4 within 7d (kept); v4 & v1 are pruned!
@@ -236,6 +253,16 @@ func TestServiceCommitPublishRestoreAsOfAndProtectedPrune(t *testing.T) {
 	})
 	if err != nil || repTiered.Pruned != 2 {
 		t.Fatalf("Tiered prune expected 2 pruned (v4, v1), got %+v %v (pruned=%v, v4=%s v5=%s)", repTiered, err, prunedIDs, v4.ID, v5.ID)
+	}
+
+	// Prune with failing OnPruned hook on separate object -> counts Failed after guarded delete!
+	_, _, _ = svc.Commit(ctx, objectversioning.CommitRequest{ObjectType: "form", ObjectID: "f-hook", State: map[string]any{"v": 1}})
+	_, _, _ = svc.Commit(ctx, objectversioning.CommitRequest{ObjectType: "form", ObjectID: "f-hook", State: map[string]any{"v": 2}})
+	repFail, err := svc.Prune(ctx, "form", "f-hook", objectversioning.KeepLast(1), func(context.Context, objectversioning.Version) error {
+		return errors.New("hook-boom")
+	})
+	if err != nil || repFail.Pruned != 0 || repFail.Failed != 1 {
+		t.Fatalf("hook fail prune: %+v %v", repFail, err)
 	}
 
 	// Unpin v3 then KeepLast(1) prunes v3, v5, v6; leaves v7 (latest) and v2 (labeled + EffectiveFrom).
@@ -338,4 +365,205 @@ func TestServiceCommitPublishRestoreAsOfAndProtectedPrune(t *testing.T) {
 	if _, err := svc.Prune(context.Background(), "a", "b", objectversioning.KeepAll(), nil); !errors.Is(err, scope.ErrDenied) {
 		t.Fatal(err)
 	}
+}
+
+func TestV051AuditRegressionsObjectVersioning(t *testing.T) {
+	// OV-4a: Trailing JSON tokens rejected.
+	for _, bad := range []string{`{"a":1}{"b":2}`, `{"a":1} trailing`, `{"a":1} null`, `123 456`} {
+		if _, _, err := objectversioning.Canonicalize(bad); !errors.Is(err, objectversioning.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for trailing JSON %q, got %v", bad, err)
+		}
+	}
+
+	// OV-4b: Number canonicalization (-0, 1.0, 1e0, 1e1, arbitrary precision, extreme exponents) & no spurious Diff.
+	pairs := [][2]string{
+		{`{"n":-0}`, `{"n":0}`},
+		{`{"n":-0.00e+10}`, `{"n":0}`},
+		{`{"n":1}`, `{"n":1.0}`},
+		{`{"n":1}`, `{"n":1e0}`},
+		{`{"n":10}`, `{"n":1e1}`},
+		{`{"n":0.05}`, `{"n":5.00e-2}`},
+		{`{"n":-12.3}`, `{"n":-1.2300e1}`},
+		{`{"n":90071992547409931234567890}`, `{"n":90071992547409931234567890.0}`},
+		{`{"n":1e2000}`, `{"n":10e1999}`},
+		{`{"n":1.2e-2000}`, `{"n":0.12e-1999}`},
+	}
+	for _, p := range pairs {
+		c1, h1, err1 := objectversioning.Canonicalize(p[0])
+		c2, h2, err2 := objectversioning.Canonicalize(p[1])
+		if err1 != nil || err2 != nil || c1 != c2 || h1 != h2 {
+			t.Fatalf("number canonical mismatch for %s vs %s: (%q,%s,%v) vs (%q,%s,%v)", p[0], p[1], c1, h1, err1, c2, h2, err2)
+		}
+		ops, err := objectversioning.Diff(p[0], p[1])
+		if err != nil || len(ops) != 0 {
+			t.Fatalf("expected 0 diff ops for %s vs %s, got %+v %v", p[0], p[1], ops, err)
+		}
+	}
+
+	// OV-4c: Type-tagged keyString (1 vs "1", true vs "true", null vs "null") never collide,
+	// duplicate keys fall back cleanly to index-aligned diff, strict weak order across permutations.
+	ruleItems := objectversioning.CollectionKey("/items", "id")
+	typedA := `{"items":[{"id":1,"v":"num"},{"id":"1","v":"str"},{"id":true,"v":"bool"},{"id":"true","v":"bstr"},{"id":null,"v":"nil"},{"id":false,"v":"f"}]}`
+	typedB := `{"items":[{"id":"1","v":"str-mod"},{"id":1,"v":"num"},{"id":true,"v":"bool"},{"id":"true","v":"bstr"},{"id":null,"v":"nil"},{"id":false,"v":"f"}]}`
+	opsTyped, err := objectversioning.Diff(typedA, typedB, ruleItems)
+	if err != nil || len(opsTyped) != 1 || opsTyped[0].Op != "replace" || !strings.Contains(opsTyped[0].Path, "s:1") {
+		t.Fatalf("expected 1 typed-key diff op on s:1, got %+v %v", opsTyped, err)
+	}
+
+	// Duplicate keys in diffKeyedSlice -> fall back to index-aligned diff (must not drop items).
+	dupA := `{"items":[{"id":"x","v":1},{"id":"x","v":2}]}`
+	dupB := `{"items":[{"id":"x","v":1},{"id":"x","v":3}]}`
+	opsDup, err := objectversioning.Diff(dupA, dupB, ruleItems)
+	if err != nil || len(opsDup) != 1 || opsDup[0].Path != "/items/1/v" {
+		t.Fatalf("expected index-aligned fallback on duplicate keys, got %+v %v", opsDup, err)
+	}
+
+	// Strict weak order: mixed maps with key, maps without key, and primitives across permutations.
+	perm1 := `{"items":[{"id":"2"}, "prim-b", {"no_id":1}, {"id":"1"}, 42, {"id":"1","extra":true}]}`
+	perm2 := `{"items":[42, {"id":"1","extra":true}, {"no_id":1}, {"id":"2"}, {"id":"1"}, "prim-b"]}`
+	cp1, hp1, err := objectversioning.Canonicalize(perm1, ruleItems)
+	cp2, hp2, err2 := objectversioning.Canonicalize(perm2, ruleItems)
+	if err != nil || err2 != nil || cp1 != cp2 || hp1 != hp2 {
+		t.Fatalf("strict weak order failed: %s vs %s (%v/%v)", cp1, cp2, err, err2)
+	}
+
+	// OV-4d: Nested wildcard CollectionKey + escaping '/' and ']' in DiffOp.Path.
+	wildRules := []objectversioning.CollectionKeyRule{
+		objectversioning.CollectionKey("/orders", "id"),
+		objectversioning.CollectionKey("/orders/*/items", "sku"),
+	}
+	wA := `{"orders":[{"id":"o/1]a","items":[{"sku":"b/2]","q":2},{"sku":"a","q":1}]}]}`
+	wB := `{"orders":[{"id":"o/1]a","items":[{"sku":"a","q":1},{"sku":"b/2]","q":2}]}]}`
+	cwA, hwA, err := objectversioning.Canonicalize(wA, wildRules...)
+	cwB, hwB, err2 := objectversioning.Canonicalize(wB, wildRules...)
+	if err != nil || err2 != nil || cwA != cwB || hwA != hwB {
+		t.Fatalf("nested wildcard canonicalize failed: %s vs %s (%v/%v)", cwA, cwB, err, err2)
+	}
+	wC := `{"orders":[{"id":"o/1]a","items":[{"sku":"a","q":1},{"sku":"b/2]","q":9}]}]}`
+	opsWild, err := objectversioning.Diff(wA, wC, wildRules...)
+	if err != nil || len(opsWild) != 1 {
+		t.Fatalf("nested wildcard diff failed: %+v %v", opsWild, err)
+	}
+	wantPath := "/orders[id=s:o~11~2a]/items[sku=s:b~12~2]/q"
+	if opsWild[0].Path != wantPath {
+		t.Fatalf("expected escaped wildcard path %q, got %q", wantPath, opsWild[0].Path)
+	}
+
+	// OV-6: Reconcile never overwrites active row with soft-deleted row & deduplicates snapshot keys.
+	type child struct {
+		Key     string
+		Val     int
+		Deleted bool
+	}
+	recPlan := objectversioning.Reconcile(
+		[]child{
+			{Key: "k1", Val: 1, Deleted: false},
+			{Key: "k1", Val: 99, Deleted: true}, // historical soft-deleted row with same key
+			{Key: "k2", Val: 2, Deleted: true},
+			{Key: "k2", Val: 2, Deleted: false},
+		},
+		[]child{
+			{Key: "k1", Val: 10},
+			{Key: "k1", Val: 20}, // duplicate snapshot key
+			{Key: "k2", Val: 2},
+			{Key: "k3", Val: 3},
+			{Key: "k3", Val: 4}, // duplicate snapshot key
+		},
+		func(c child) string { return c.Key },
+		func(c child) bool { return c.Deleted },
+		func(a, b child) bool { return a.Val == b.Val },
+	)
+	if len(recPlan.ReviveSoftDeleted) != 0 || len(recPlan.Update) != 1 || recPlan.Update[0].Snapshot.Val != 10 || len(recPlan.Add) != 1 || recPlan.Add[0].Val != 3 {
+		t.Fatalf("OV-6 Reconcile failed: %+v", recPlan)
+	}
+
+	// OV-1, OV-3, OV-5 on real SQLite store with v0.5.1 migration.
+	st, cleanup := openStore(t)
+	defer cleanup()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	svc, _ := objectversioning.NewService(st, objectversioning.WithClock(func() time.Time { return now }))
+
+	// OV-1: Two scopes in the same tenant with identical (object_type, object_id) are strictly isolated!
+	org1Ctx := orgScopedCtx(t, "t1", "org-1")
+	org2Ctx := orgScopedCtx(t, "t1", "org-2")
+	o1v1, _, err := svc.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "shared-id", State: map[string]any{"org": 1}})
+	if err != nil || o1v1.Number != 1 {
+		t.Fatalf("org1 commit: %+v %v", o1v1, err)
+	}
+	o2v1, _, err := svc.Commit(org2Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "shared-id", State: map[string]any{"org": 2}})
+	if err != nil || o2v1.Number != 1 {
+		t.Fatalf("org2 commit should start at number 1 independently: %+v %v", o2v1, err)
+	}
+	if err := svc.SetLabel(org1Ctx, "doc", "shared-id", "published", o1v1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetLabel(org2Ctx, "doc", "shared-id", "published", o2v1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetByID(org1Ctx, o2v1.ID); !errors.Is(err, objectversioning.ErrNotFound) {
+		t.Fatalf("org1 must not read org2 version: %v", err)
+	}
+	if got, err := svc.GetByLabel(org1Ctx, "doc", "shared-id", "published"); err != nil || got.ID != o1v1.ID {
+		t.Fatalf("org1 label isolated: %+v %v", got, err)
+	}
+
+	// OV-3: DiffVersions across different objects fails with ErrNotFound!
+	d1v1, _, _ := svc.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "d1", State: map[string]any{"a": 1}})
+	d2v1, _, _ := svc.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "d2", State: map[string]any{"a": 2}})
+	if _, err := svc.DiffVersions(org1Ctx, d1v1.ID, d2v1.ID); !errors.Is(err, objectversioning.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound diffing across objects, got %v", err)
+	}
+
+	// OV-5: Invalid retention policies rejected; Tiered overflow avoided; TOCTOU protection prevents onPruned on concurrently protected row!
+	for _, badPol := range []objectversioning.RetentionPolicy{
+		{Kind: objectversioning.RetentionKind(99)},
+		objectversioning.KeepLast(-1),
+		objectversioning.Tiered(-time.Hour, time.Hour),
+		objectversioning.Tiered(time.Hour, -time.Hour),
+	} {
+		if _, err := svc.Prune(org1Ctx, "doc", "d1", badPol, nil); !errors.Is(err, objectversioning.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for policy %+v, got %v", badPol, err)
+		}
+	}
+
+	// Tiered duration overflow: KeepAllFor + KeepDailyFor would overflow int64 if added directly!
+	curTime := now.Add(-48 * time.Hour)
+	svcTime, _ := objectversioning.NewService(st, objectversioning.WithClock(func() time.Time { return curTime }))
+	_, _, _ = svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "ovf", State: map[string]any{"v": 1}})
+	curTime = now
+	_, _, _ = svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "ovf", State: map[string]any{"v": 2}})
+	repOvf, err := svcTime.Prune(org1Ctx, "doc", "ovf", objectversioning.Tiered(time.Hour, math.MaxInt64), nil)
+	if err != nil || repOvf.Pruned != 0 || repOvf.Protected != 2 {
+		t.Fatalf("Tiered overflow pruned version that should be kept: %+v %v", repOvf, err)
+	}
+
+	// TOCTOU race: concurrent Pin happens AFTER ListPinnedVersionIDs and BEFORE DeleteVersion ->
+	// guarded DeleteVersion returns (false, nil) and onPruned MUST NOT run!
+	r1, _, _ := svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "race", State: map[string]any{"v": 1}})
+	_, _, _ = svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "race", State: map[string]any{"v": 2}})
+	racerStore := &pinBeforeDeleteStore{Store: st, targetID: r1.ID}
+	racerSvc, _ := objectversioning.NewService(racerStore, objectversioning.WithClock(func() time.Time { return now }))
+	hookCalled := false
+	repRace, err := racerSvc.Prune(org1Ctx, "doc", "race", objectversioning.KeepLast(1), func(context.Context, objectversioning.Version) error {
+		hookCalled = true
+		return nil
+	})
+	if err != nil || repRace.Pruned != 0 || repRace.Protected != 2 || hookCalled {
+		t.Fatalf("TOCTOU pin failed to protect version/blob: rep=%+v hookCalled=%v err=%v", repRace, hookCalled, err)
+	}
+}
+
+type pinBeforeDeleteStore struct {
+	objectversioning.Store
+	targetID string
+}
+
+func (s *pinBeforeDeleteStore) DeleteVersion(ctx context.Context, owner scope.ScopeRef, versionID string) (bool, error) {
+	if versionID == s.targetID {
+		_ = s.Store.InsertPin(ctx, objectversioning.Pin{
+			TenantID: owner.TenantID, ScopeKind: owner.Kind, ScopeID: owner.ID,
+			VersionID: versionID, Holder: "concurrent-pin", CreatedAt: time.Now().UTC(),
+		})
+	}
+	return s.Store.DeleteVersion(ctx, owner, versionID)
 }

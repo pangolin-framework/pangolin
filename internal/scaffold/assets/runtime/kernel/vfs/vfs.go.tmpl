@@ -162,11 +162,18 @@ func (o *Overlay) Layers() []MountSpec {
 	return out
 }
 
+func validOverlayPath(name string) bool {
+	if strings.ContainsAny(name, "\\\x00") {
+		return false
+	}
+	return fs.ValidPath(name)
+}
+
 // Open opens the named file from the highest-precedence layer that contains it.
 // If name refers to a directory across one or more layers (including synthetic
 // prefix directories), Open returns a merged fs.ReadDirFile.
 func (o *Overlay) Open(name string) (fs.File, error) {
-	if !fs.ValidPath(name) {
+	if !validOverlayPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
 	if o == nil {
@@ -219,7 +226,7 @@ func (o *Overlay) Open(name string) (fs.File, error) {
 
 // Stat returns FileInfo for the highest-precedence match at name.
 func (o *Overlay) Stat(name string) (fs.FileInfo, error) {
-	if !fs.ValidPath(name) {
+	if !validOverlayPath(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
 	}
 	if o == nil {
@@ -262,7 +269,7 @@ func (o *Overlay) Stat(name string) (fs.FileInfo, error) {
 
 // ReadFile reads the named file from the highest-precedence layer.
 func (o *Overlay) ReadFile(name string) ([]byte, error) {
-	if !fs.ValidPath(name) {
+	if !validOverlayPath(name) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: fs.ErrInvalid}
 	}
 	f, err := o.Open(name)
@@ -284,7 +291,7 @@ func (o *Overlay) ReadFile(name string) ([]byte, error) {
 // sorted by filename. When the same entry exists in multiple layers, the
 // highest-precedence layer wins.
 func (o *Overlay) ReadDir(name string) ([]fs.DirEntry, error) {
-	if !fs.ValidPath(name) {
+	if !validOverlayPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
 	}
 	if o == nil {
@@ -298,7 +305,7 @@ func (o *Overlay) ReadDir(name string) ([]fs.DirEntry, error) {
 // (application / dev override). Returns fs.ErrNotExist if no layer contains
 // the file. If an error occurs midway, any already-opened files are closed.
 func (o *Overlay) OpenAll(name string) ([]LayerFile, error) {
-	if !fs.ValidPath(name) {
+	if !validOverlayPath(name) {
 		return nil, &fs.PathError{Op: "openall", Path: name, Err: fs.ErrInvalid}
 	}
 	if o == nil {
@@ -375,6 +382,7 @@ func (o *Overlay) ReadAll(name string) ([]LayerData, error) {
 func (o *Overlay) readDirEntries(name string) ([]fs.DirEntry, error) {
 	byName := map[string]fs.DirEntry{}
 	foundDir := name == "."
+	shadowedByFile := false
 
 	// Iterate base-to-top so higher-precedence layers overwrite lower ones.
 	for _, m := range o.mounts {
@@ -382,9 +390,10 @@ func (o *Overlay) readDirEntries(name string) ([]fs.DirEntry, error) {
 		switch kind {
 		case matchPrefixParent:
 			foundDir = true
+			shadowedByFile = false
 			child := nextPrefixSegment(m.prefix, name)
 			if child != "" {
-				if _, exists := byName[child]; !exists {
+				if existing, exists := byName[child]; !exists || !existing.IsDir() {
 					byName[child] = syntheticDirEntry{name: child}
 				}
 			}
@@ -394,15 +403,20 @@ func (o *Overlay) readDirEntries(name string) ([]fs.DirEntry, error) {
 				if errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
-				// If a lower/higher layer has a regular file at this path,
-				// skip if another layer already established it as a directory.
 				info, statErr := fs.Stat(m.fsys, rel)
 				if statErr == nil && !info.IsDir() {
+					// A higher-precedence regular file shadows any lower directory.
+					if name != "." {
+						foundDir = false
+						shadowedByFile = true
+					}
+					clear(byName)
 					continue
 				}
 				return nil, err
 			}
 			foundDir = true
+			shadowedByFile = false
 			for _, e := range entries {
 				byName[e.Name()] = e
 			}
@@ -410,6 +424,9 @@ func (o *Overlay) readDirEntries(name string) ([]fs.DirEntry, error) {
 	}
 
 	if !foundDir {
+		if shadowedByFile {
+			return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+		}
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 
@@ -467,12 +484,12 @@ func nextPrefixSegment(prefix, dir string) string {
 }
 
 func normalizePrefix(prefix string) (string, error) {
+	if strings.ContainsAny(prefix, "\\\x00") {
+		return "", fmt.Errorf("%w: prefix %q contains forbidden characters", ErrInvalidPrefix, prefix)
+	}
 	trimmed := strings.TrimSpace(prefix)
 	if trimmed == "" || trimmed == "." || trimmed == "/" {
 		return "", nil
-	}
-	if strings.Contains(trimmed, "\\") {
-		return "", fmt.Errorf("%w: prefix %q must use forward slashes", ErrInvalidPrefix, prefix)
 	}
 	trimmed = strings.Trim(trimmed, "/")
 	if trimmed == "" || trimmed == "." {
@@ -516,10 +533,11 @@ func (d *mergedDirFile) ReadDir(n int) ([]fs.DirEntry, error) {
 	if d.offset >= len(d.entries) {
 		return nil, io.EOF
 	}
-	end := d.offset + n
-	if end > len(d.entries) {
-		end = len(d.entries)
+	remaining := len(d.entries) - d.offset
+	if n > remaining {
+		n = remaining
 	}
+	end := d.offset + n
 	out := d.entries[d.offset:end]
 	d.offset = end
 	return out, nil

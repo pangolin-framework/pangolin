@@ -91,6 +91,25 @@ func TestSQLRunnerLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("CheckCompatibility after Apply: %v", err)
 	}
 
+	// Tampered applied migration content must be rejected by Apply (checksum mismatch).
+	tamperedFS := migration.JoinFS(map[string]fs.FS{
+		"base": fstest.MapFS{
+			"000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE demo_items_tampered (id TEXT PRIMARY KEY);\n")},
+		},
+		"extra": modFS,
+	})
+	tamperedRunner, err := migration.New(db, database.SQLiteDialect, tamperedFS, 1, 2)
+	if err != nil {
+		t.Fatalf("New tamperedRunner: %v", err)
+	}
+	if err := tamperedRunner.Apply(ctx, mods); !errors.Is(err, migration.ErrIncompatible) {
+		t.Fatalf("expected ErrIncompatible on tampered applied migration, got %v", err)
+	}
+	// Idempotent re-apply of original unmodified content still succeeds.
+	if err := r.Apply(ctx, mods); err != nil {
+		t.Fatalf("re-Apply original after failed tamper: %v", err)
+	}
+
 	// Version out of bounds -> ErrIncompatible.
 	tooHigh, err := migration.New(db, database.SQLiteDialect, sources, 5, 10)
 	if err != nil {
