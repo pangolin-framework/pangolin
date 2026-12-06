@@ -29,6 +29,42 @@ def is_usecase_package(package):
     return package == "./tests/usecases" or package.startswith("./tests/usecases/")
 
 
+def integration_tagged_packages(root=ROOT, exclude=()):
+    """Return tracked Go package dirs containing //go:build integration files not in exclude."""
+    excluded = set(exclude)
+    dirs = set()
+    out = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.go"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if out.returncode != 0:
+        return []
+    for raw in out.stdout.splitlines():
+        rel = raw.strip().replace("\\", "/")
+        if not rel or rel.startswith(("artifacts/", ".cache/", "docs/")):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            head = path.read_text(encoding="utf-8", errors="replace")[:512]
+        except OSError:
+            continue
+        if any(
+            (line.startswith("//go:build") or line.startswith("// +build")) and "integration" in line
+            for line in head.splitlines()
+        ):
+            parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            pkg_dir = "./" + parent if parent else "./"
+            if pkg_dir not in excluded and not is_usecase_package(pkg_dir):
+                dirs.add(pkg_dir)
+    return sorted(dirs)
+
+
 def validate_usecase_tests(text):
     """Validate black-box use-case suite JSON events: zero failures, non-empty passes,
     and every skipped test must carry an explicit UC-ENV: environment marker."""
@@ -251,7 +287,11 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
             name = extra["milestone"].lower()
             execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/" + name, "-p", "test_*.py"], name + "-regression")
         unit_dirs = [p for p in go_dirs if not is_usecase_package(p)]
-        unit = execute(["go", "test", "-count=1", "-json", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *unit_dirs], "unit")
+        unit_cmd = ["go", "test", "-count=1", "-json"]
+        if args.race:
+            unit_cmd.append("-race")
+        unit_cmd.extend(["-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *unit_dirs])
+        unit = execute(unit_cmd, "unit")
         report["tests"] = validate_tests(unit, [*mapping["go_tests"].values(), *(test for extra in increments for test in [*extra["unit_tests"].values(), *extra.get("regression_tests", [])])])
         if (ROOT / "tests/usecases").is_dir():
             uc_env = contracts.go_environment(ROOT)
@@ -263,7 +303,12 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
             uc_cmd.append("./tests/usecases/...")
             uc_out = execute(uc_cmd, "usecases", env=uc_env)
             report["usecase_tests"] = validate_usecase_tests(uc_out)
-        integration = execute(["go", "test", "-p=1", "-count=1", "-json", "-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), "./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database"), *portability_packages(milestone, ROOT / "tests/portability")], "integration")
+        integration_dirs = ["./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database"), *portability_packages(milestone, ROOT / "tests/portability")]
+        integration_cmd = ["go", "test", "-p=1", "-count=1", "-json"]
+        if args.race:
+            integration_cmd.append("-race")
+        integration_cmd.extend(["-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), *integration_dirs])
+        integration = execute(integration_cmd, "integration")
         report["integration_tests"] = validate_tests(integration, required_integration_tests(increments))
         if (ROOT / "tests/usecases").is_dir() and os.getenv("PANGOLIN_M1_ADMIN_DSN") and os.getenv("PANGOLIN_DATABASE_MYSQL_DSN"):
             uc3_env = contracts.go_environment(ROOT)
@@ -316,7 +361,11 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         if milestone in ("M5", "M6", "M7") and (os.name == "nt" or os.getenv("PANGOLIN_M5_COMPOSE") == "1"):
             execute([sys.executable, "scripts/templates_verify.py", "compose", "--output", str(output), "--project", args.project], "templates-compose")
         if args.race:
-            race_dirs = [p for p in contracts.go_packages(tags=True) if not is_usecase_package(p)]
+            # unit, usecases, and integration already ran with -race -covermode=atomic;
+            # run only the remaining //go:build integration packages (e.g. persistence/seed,
+            # tests/designcorrections) here so zero tests are executed twice.
+            extra_race_dirs = integration_tagged_packages(ROOT, exclude=integration_dirs)
+            race_dirs = extra_race_dirs or [p for p in contracts.go_packages(tags=True) if not is_usecase_package(p)]
             race = execute(["go", "test", "-p=1", "-count=1", "-json", "-race", "-tags=integration", *race_dirs], "race")
             validate_tests(race)
         validate_commands(report["commands"], args.race)

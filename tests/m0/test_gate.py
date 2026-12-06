@@ -148,6 +148,36 @@ class BaselineChecks(unittest.TestCase):
             local_ci.record_stamp(commit, "release", docs_verified=True, linux_docker=True, root=root)
             ok, _ = local_ci.check_stamp(commit, require_release=True, require_docs=True, root=root)
             self.assertTrue(ok)
+            # Identical tree_sha (--no-ff merge commit to main) inherits verified stamp with zero re-runs.
+            shared_tree = "e" * 40
+            merge_commit = "f" * 40
+            different_tree = "1" * 40
+            local_ci.record_stamp(commit, "release", docs_verified=True, linux_docker=True, root=root, tree_sha=shared_tree)
+            ok, reason = local_ci.check_stamp(merge_commit, require_release=True, require_docs=True, root=root, tree_sha=shared_tree)
+            self.assertTrue(ok)
+            self.assertIn("identical tree", reason)
+            ok, _ = local_ci.check_stamp(merge_commit, require_release=True, require_docs=True, root=root, tree_sha=different_tree)
+            self.assertFalse(ok)
+            # Atomic gate cache hit/miss and linux_docker enforcement.
+            local_ci.record_gate_pass("fuzz", "abc123", linux_docker=False, root=root)
+            self.assertTrue(local_ci.is_gate_cached("fuzz", "abc123", require_linux_docker=False, root=root))
+            self.assertFalse(local_ci.is_gate_cached("fuzz", "abc123", require_linux_docker=True, root=root))
+            local_ci.record_gate_pass("fuzz", "abc123", linux_docker=True, root=root)
+            self.assertTrue(local_ci.is_gate_cached("fuzz", "abc123", require_linux_docker=True, root=root))
+            # Pure narrative/evidence edits must NOT invalidate go_hash; Go edits MUST invalidate go_hash.
+            (root / "pkg").mkdir()
+            (root / "docs" / "evidence").mkdir(parents=True)
+            (root / "pkg" / "a.go").write_text("package pkg\n", encoding="utf-8")
+            (root / "docs" / "evidence" / "v0.5.1.md").write_text("v1\n", encoding="utf-8")
+            h1 = local_ci.compute_scope_hashes(root)
+            (root / "docs" / "evidence" / "v0.5.1.md").write_text("v2 measured results\n", encoding="utf-8")
+            h2 = local_ci.compute_scope_hashes(root)
+            self.assertEqual(h1["go_hash"], h2["go_hash"])
+            self.assertNotEqual(h1["tree_sha"], h2["tree_sha"])
+            self.assertNotEqual(h1["docs_hash"], h2["docs_hash"])
+            (root / "pkg" / "a.go").write_text("package pkg\n// changed\n", encoding="utf-8")
+            h3 = local_ci.compute_scope_hashes(root)
+            self.assertNotEqual(h2["go_hash"], h3["go_hash"])
             # Non-main branch push is allowed without a stamp; main branch push without a stamp is blocked.
             import io
             from unittest import mock
@@ -157,8 +187,18 @@ class BaselineChecks(unittest.TestCase):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=root), 0)
             with mock.patch("sys.stdin", io.StringIO(f"refs/heads/main {unstamped} refs/heads/main {'0'*40}\n")), \
                  mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]), \
-                 mock.patch.object(local_ci, "_git", return_value=unstamped):
+                 mock.patch.object(local_ci, "_git", return_value=unstamped), \
+                 mock.patch.object(local_ci, "_git_tree_sha", return_value=None):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=root), 1)
+            with mock.patch("sys.stdin", io.StringIO(f"refs/tags/v0.5.1 {merge_commit} refs/tags/v0.5.1 {'0'*40}\n")), \
+                 mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]), \
+                 mock.patch.object(local_ci, "_git", return_value=merge_commit), \
+                 mock.patch.object(local_ci, "_git_tree_sha", return_value=shared_tree):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=root), 0)
+        # Single-pass -race + atomic coverage: integration_tagged_packages returns only extra tagged dirs.
+        extra = test_runner.integration_tagged_packages(ROOT, exclude={"./tests/m1", "./tests/m2", "./tests/m3", "./tests/m4", "./tests/m5", "./tests/m6", "./tests/m7", "./tests/database", "./tests/portability"})
+        self.assertIn("./persistence/seed", extra)
+        self.assertNotIn("./tests/m1", extra)
         self.assertTrue((ROOT / ".githooks/pre-push").is_file())
         self.assertTrue((ROOT / ".github/copilot-instructions.md").is_file())
 

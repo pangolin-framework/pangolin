@@ -84,7 +84,7 @@ description: >-
    ```powershell
    python scripts/local_ci.py --mode fast
    ```
-4. 本機 Hook（`.githooks/pre-push`）在推送 `main` 或 `v*` tag 前會核對 `.cache/local-ci/<HEAD-sha>.json`（必須含 `linux_docker: true`）。**禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
+4. 本機 Hook（`.githooks/pre-push`）在推送 `main` 或 `v*` tag 前會核對 `.cache/local-ci/<HEAD-sha>.json` 或等價樹雜湊 `.cache/local-ci/trees/<tree-sha>.json`（必須含 `linux_docker: true`）。`local_ci.py` 同時依 `go_hash`／`docs_hash`／`tree_sha` 快取各原子關卡（`--only`／`--pkg`／`--keep-compose` 供局部驗證，已過關不重複重跑，除非 `--force`）。**禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
 
 ---
 
@@ -97,8 +97,10 @@ description: >-
 2. **合併 `develop` 至 `main`（一律使用 `--no-ff`）**：
    - 必須執行 `git checkout main && git merge --no-ff develop -m "release vX.Y.0"`
    - `main` 的 first-parent 歷史必須保持單純整齊的 `release vX.Y.0` 節點，**嚴禁使用 `--ff-only`**，也**嚴禁在 `main` 上直接追加零碎修復 commit**。
-3. **執行正式發版 Gate 的正確順序（避免浪費 CI 時間）**：
-   - 先在 `main` 建好 `--no-ff -m "release vX.Y.0"` 合併節點後，再對**最終將推送的那個 `main` commit SHA** 跑一次 `python scripts/local_ci.py --mode release` 簽發驗證章（不要先對 `develop` 跑一次又對 `main` 合併節點重跑一次）。
+3. **執行正式發版 Gate 的正確順序（零重複浪費 CI 時間）**：
+   - 局部除錯一律用 `python scripts/local_ci.py --only <gate> --pkg <pkg>` 或 `--keep-compose`，**嚴禁每修一個局部問題就重跑整套 `--mode ci`／`--mode release`**。
+   - 先在準備分支或 `main` 合併節點跑完 `--mode ci`（單趟 `-race -covermode=atomic`），回填實測數據進 `docs/evidence/vX.Y.Z.md` 不會使 `go_hash` 失效；接著跑一次 `--mode release` 只會補跑尚未快取的 `fuzz`、`cli-release`、`docs` 與 `contracts`/`python`。
+   - 合併至 `main`（`--no-ff -m "release vX.Y.Z"`）若檔案樹與已驗分支完全一致（相同 `tree_sha`），`.githooks/pre-push` 會直接沿用 `.cache/local-ci/trees/<tree-sha>.json` 驗證章，無須對相同檔案樹重跑第二次 `--mode release`。
 4. **Annotated Tag**：
    - 建於 `main` 的 `release vX.Y.0` 合併節點上：`git tag -a vX.Y.0 -m "panGOlin Framework vX.Y.0"`
 5. **同步 `develop` 與遠端操作保護**：
