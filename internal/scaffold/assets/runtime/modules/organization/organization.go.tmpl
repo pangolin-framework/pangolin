@@ -76,7 +76,7 @@ func NewModuleWithTenantProvider(identity scope.IdentityReader, tenantProvider s
 	if err != nil {
 		return module.Module{}, err
 	}
-	return module.Module{Name: "organization", Version: "0.6.0", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
+	return module.Module{Name: "organization", Version: "0.7.0-dev", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
 		return b.Provide(di.Provider{Key: scope.RegistryKey, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return registry, nil, nil }})
 	}}, nil
 }
