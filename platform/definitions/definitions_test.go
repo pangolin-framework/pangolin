@@ -70,7 +70,7 @@ func TestDynamicDefinitionsMultiServicePublishPruneAndCompositeReader(t *testing
 			{Code: "orders.legacy", Group: "orders", DisplayName: "Legacy"},
 		},
 		Settings: []definitions.SettingMetadata{
-			definitions.ProjectSetting(settings.Definition{Key: "orders.tax_rate", Default: json.RawMessage(`0.05`), Inherit: true}),
+			definitions.ProjectSetting(settings.Definition{Key: "orders.tax_rate", Default: json.RawMessage(`0.05`), Inherit: true, DisallowUserLayer: true}),
 		},
 		Features: []features.FeatureDefinition{
 			{Name: "orders.bulk_export", Group: "orders", Kind: features.Toggle, DefaultValue: "false"},
@@ -102,7 +102,7 @@ func TestDynamicDefinitionsMultiServicePublishPruneAndCompositeReader(t *testing
 
 	// CompositeDefinitionReader merges both namespaces and caches by fingerprint!
 	cat1, err := reader.Read(ctx)
-	if err != nil || len(cat1.Namespaces) != 2 || len(cat1.Permissions) != 3 || len(cat1.Settings) != 1 || len(cat1.Features) != 1 || len(cat1.I18n) != 1 {
+	if err != nil || len(cat1.Namespaces) != 2 || len(cat1.Permissions) != 3 || len(cat1.Settings) != 1 || !cat1.Settings[0].DisallowUserLayer || len(cat1.Features) != 1 || len(cat1.I18n) != 1 {
 		t.Fatalf("composite 1: %+v %v", cat1, err)
 	}
 	// Cache hit path!

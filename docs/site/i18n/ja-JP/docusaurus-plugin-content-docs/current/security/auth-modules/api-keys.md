@@ -157,8 +157,95 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 		Permissions: []string{"books.read"},
 		ExpiresAt:   &exp,
 	})
-	// 注意：issued.Secret（pgak_<8hex>_<random>）はこの 1 回だけ返却され、DB には SHA-256 ハッシュのみ保存！
+	// 注意：issued.Secret（標準形式 <prefix><random>、既定 pgak_<32 Base62>）はこの 1 回だけ返却され、DB には SHA-256 ハッシュのみ保存！
 	return issued, err
+}
+```
+
+---
+
+## ステップ 3.5：カスタムプレフィックス・鍵長調整と `platform/settings` 連動
+
+:::tip[New in v0.7.0]
+**v0.7.0** より `modules/apikey` は業界標準の **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）形式を採用し、DB の `APIKey.Prefix` には非機密の表示ヒントとして `<prefix><random[:8]>` を保存します（DB マイグレーション不要、既発行の旧形式キーもそのまま検証可能で `Rotate` によりゼロダウンタイム移行できます）。
+:::
+
+- **プレフィックス規約（`ValidatePrefix`）**：既定は `"pgak_"`。1〜32 文字の ASCII で先頭は `[A-Za-z0-9]`、以降は `[A-Za-z0-9_-]` を許可します（例：`"acme_live_"`、`"sk-acme-"`）。
+- **鍵長規約（`ValidateSecretLength`）**：ランダム Base62 本体の文字数を指定します（既定 `32`、上限 `128`、下限 **`30`** により 8 文字の表示ヒントを除いても 128-bit 以上の未公開エントロピーを保証）。
+- **マルチテナント `platform/settings` 連動**：`apikey.SettingDefinitions()` で `apikeys.prefix` と `apikeys.secret_length` を登録し、`apikey.Config.Settings` へ `*settings.Service` を注入します：
+  - 解決順：`Locked Config > Organization > Enterprise > Tenant > Global > Config > Default`（`DisallowUserLayer: true` により、`settings.write.user` を持つ一般ユーザーによるテナントポリシーの弱体化を防止）。
+  - 設定ストア障害や未登録キーは **fail-closed** で拒否し、既定値へ暗黙フォールバックしません。
+  - テナントがプレフィックスや鍵長を変更した後に `Rotate` を実行すると最新ポリシーで新シークレットが発行され、旧シークレットも `gracePeriod` 中は有効です。
+
+```go title="platform/settings でテナントごとの API Key プレフィックスと鍵長を設定 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func wireTenantConfigurableAPIKeys(
+	ctx context.Context,
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfgReader config.Reader,
+	tenantAdminAuthz policy.Authorizer,
+) (*apikey.Service, *settings.Service, error) {
+	// 1. apikeys.prefix / apikeys.secret_length の定義と Config コンバーターを登録
+	defs, err := apikey.SettingDefinitions()
+	if err != nil {
+		return nil, nil, err
+	}
+	setStore, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	prov, err := settings.WithConfiguration(setStore, cfgReader, apikey.SettingConverters())
+	if err != nil {
+		return nil, nil, err
+	}
+	memCache, err := cache.NewMemory("app", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+	setSvc, err := settings.NewWithOptions(prov, memCache, nil, time.Minute, settings.WithDefinitions(defs...))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 2. setSvc を apikey.Service に注入（静的設定の場合は Config.DefaultPrefix / DefaultSecretLength を使用）
+	akStore, err := apikeydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, err
+	}
+	akSvc, err := apikey.NewService(apikey.Config{
+		Store:    akStore,
+		Settings: setSvc,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 3. テナント管理者が実行時にプレフィックスと鍵長を更新（他テナントや既存キーには影響なし）
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeyPrefix, json.RawMessage(`"acme_live_"`)); err != nil {
+		return nil, nil, err
+	}
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeySecretLength, json.RawMessage(`48`)); err != nil {
+		return nil, nil, err
+	}
+	return akSvc, setSvc, nil
 }
 ```
 
@@ -204,7 +291,7 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 - **❌ 落とし穴：同一リクエストに `Authorization: Bearer ...` と `X-API-Key: ...` を両方送る**
   `transport.OneCredential` は fail-closed 設計のため `ErrAmbiguousCredential`（401）で即拒否します。
 - **❌ 落とし穴：平文シークレットをログに出したり、一覧 API で再表示しようとする**
-  `APIKey.SecretHash` と `PrevSecretHash` は `json:"-"` が付いており、一覧では識別用の `Prefix`（例：`pgak_a1b2c3d4`）のみ表示します。
+  `APIKey.SecretHash` と `PrevSecretHash` は `json:"-"` が付いており、一覧では識別用の `Prefix` ヒント（例：`pgak_7xK9mPqR`、`acme_live_7xK9mPqR`）のみ表示します。
 
 ## 次のステップ
 

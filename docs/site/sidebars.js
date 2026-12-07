@@ -30,7 +30,7 @@ module.exports = {manual: [
     {type: 'category', label: '內建認證模組', link: {type: 'doc', id: 'security/auth-modules/overview'}, items: [
       'security/auth-modules/accounts',
       'security/auth-modules/oidc',
-      'security/auth-modules/api-keys',
+      {type: 'doc', id: 'security/auth-modules/api-keys', className: 'pg-sidebar-updated'},
       'security/auth-modules/pubkey-auth',
       'security/auth-modules/device-login',
     ]},

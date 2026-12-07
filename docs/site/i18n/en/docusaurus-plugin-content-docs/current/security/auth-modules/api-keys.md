@@ -159,8 +159,95 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 		Permissions: []string{"books.read"},
 		ExpiresAt:   &exp,
 	})
-	// Note: issued.Secret (pgak_<8hex>_<random>) is returned ONCE here; the DB stores only its SHA-256 hash!
+	// Note: issued.Secret (<prefix><random>, default pgak_<32 Base62>) is returned ONCE here; the DB stores only its SHA-256 hash!
 	return issued, err
+}
+```
+
+---
+
+## Step 3.5: Custom Prefix, Configurable Length, and `platform/settings` Integration
+
+:::tip[New in v0.7.0]
+Starting in **v0.7.0**, `modules/apikey` uses the industry-standard **`<prefix><random>`** unbiased Base62 (`[0-9A-Za-z]`) format, storing `<prefix><random[:8]>` as the non-secret `APIKey.Prefix` display hint (zero database migrations, and previously issued keys continue verifying cleanly and upgrade smoothly via `Rotate`).
+:::
+
+- **Prefix rules (`ValidatePrefix`)**: Defaults to `"pgak_"`. Accepts 1–32 ASCII characters starting with `[A-Za-z0-9]` followed by `[A-Za-z0-9_-]` (for example `"acme_live_"` or `"sk-acme-"`).
+- **Length rules (`ValidateSecretLength`)**: Controls the Base62 random body character length (default `32`, max `128`, min **`30`** so at least 128 bits of unexposed entropy remain after the 8-character display hint).
+- **Multi-tenant `platform/settings` integration**: Register `apikey.SettingDefinitions()` (`apikeys.prefix`, `apikeys.secret_length`) into `settings.Service` and pass `Settings: setSvc` to `apikey.Config`:
+  - Resolution order: `Locked Config > Organization > Enterprise > Tenant > Global > Config > Default` (`DisallowUserLayer: true` prevents end users holding `settings.write.user` from weakening tenant policy).
+  - Settings outages or unregistered keys **fail closed** (no silent fallback to defaults).
+  - After updating a tenant's prefix or length, `Rotate` mints the new secret under the updated policy while keeping the prior secret valid for `gracePeriod`.
+
+```go title="Configure per-tenant API Key prefix and secret length via platform/settings ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func wireTenantConfigurableAPIKeys(
+	ctx context.Context,
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfgReader config.Reader,
+	tenantAdminAuthz policy.Authorizer,
+) (*apikey.Service, *settings.Service, error) {
+	// 1. Register apikeys.prefix and apikeys.secret_length with configuration converters
+	defs, err := apikey.SettingDefinitions()
+	if err != nil {
+		return nil, nil, err
+	}
+	setStore, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	prov, err := settings.WithConfiguration(setStore, cfgReader, apikey.SettingConverters())
+	if err != nil {
+		return nil, nil, err
+	}
+	memCache, err := cache.NewMemory("app", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+	setSvc, err := settings.NewWithOptions(prov, memCache, nil, time.Minute, settings.WithDefinitions(defs...))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 2. Wire setSvc into apikey.Service (for static apps, set Config.DefaultPrefix / DefaultSecretLength instead)
+	akStore, err := apikeydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, err
+	}
+	akSvc, err := apikey.NewService(apikey.Config{
+		Store:    akStore,
+		Settings: setSvc,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 3. Tenant admins customize prefix and secret length at runtime without invalidating existing keys
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeyPrefix, json.RawMessage(`"acme_live_"`)); err != nil {
+		return nil, nil, err
+	}
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeySecretLength, json.RawMessage(`48`)); err != nil {
+		return nil, nil, err
+	}
+	return akSvc, setSvc, nil
 }
 ```
 
@@ -206,7 +293,7 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 - **❌ Pitfall: Sending both `Authorization: Bearer ...` and `X-API-Key: ...` in the same request**
   `transport.OneCredential` fails closed with `ErrAmbiguousCredential` (401) rather than guessing which credential was intended.
 - **❌ Pitfall: Logging plaintext secrets or trying to display them again later**
-  `APIKey.SecretHash` and `PrevSecretHash` carry `json:"-"`; list UIs display only the non-secret `Prefix` (e.g., `pgak_a1b2c3d4`).
+  `APIKey.SecretHash` and `PrevSecretHash` carry `json:"-"`; list UIs display only the non-secret `Prefix` hint (e.g., `pgak_7xK9mPqR` or `acme_live_7xK9mPqR`).
 
 ## Next Steps
 

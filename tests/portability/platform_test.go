@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -824,12 +825,17 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err != nil {
 		t.Fatalf("[%s] cache.NewMemory: %v", h.Name, err)
 	}
+	akSettingDefs, err := apikey.SettingDefinitions()
+	if err != nil {
+		t.Fatalf("[%s] apikey.SettingDefinitions: %v", h.Name, err)
+	}
 	setSvc, err := settings.NewWithOptions(setStore, setCache, nil, time.Minute,
 		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
 		settings.WithDefinitions(
 			settings.Definition{Key: "app.theme", Default: json.RawMessage(`"light"`), Inherit: true},
 			settings.Definition{Key: "mail.secret", Default: json.RawMessage(`""`), Inherit: true, Encrypted: true},
 		),
+		settings.WithDefinitions(akSettingDefs...),
 	)
 	if err != nil {
 		t.Fatalf("[%s] settings.NewWithOptions: %v", h.Name, err)
@@ -912,17 +918,18 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		t.Fatalf("[%s] identity GetAccount: %v", h.Name, err)
 	}
 
-	// 12. Neutral modules/apikey/database (Ceiling enforcement, Zero-Downtime Rotation, Revocation)
+	// 12. Neutral modules/apikey/database (Settings-driven Prefix/Length, Ceiling enforcement, Zero-Downtime Rotation, Revocation)
 	akStore, err := apikeydb.NewStore(h.AuthorityDB, dialect)
 	if err != nil {
 		t.Fatalf("[%s] apikeydb.NewStore: %v", h.Name, err)
 	}
-	akSvc, err := apikey.NewService(apikey.Config{Store: akStore})
+	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, Settings: setSvc})
 	if err != nil {
 		t.Fatalf("[%s] apikey.NewService: %v", h.Name, err)
 	}
-	// Grant alice apikeys.manage + books.read so creator ceiling allows books.read.
-	for _, perm := range []string{apikey.PermissionRead, apikey.PermissionManage, "books.read"} {
+	// Grant alice apikeys.manage + books.read + settings.write.user so creator ceiling allows books.read
+	// and we prove DisallowUserLayer rejects LayerUser even when the caller holds settings.write.user.
+	for _, perm := range []string{apikey.PermissionRead, apikey.PermissionManage, settings.PermissionWriteUser, "books.read"} {
 		_ = polStore.SetGrant(ctx, policy.Grant{
 			Scope:       tenantRef,
 			Provider:    policy.ProviderUser,
@@ -931,6 +938,19 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 			Decision:    policy.Allow,
 		})
 	}
+	// Verify DisallowUserLayer blocks user-layer policy override on real DB settings store.
+	if _, err := setSvc.UpdateLayer(aliceCtx, polMgr.Authorizer(), settings.LayerUser, apikey.SettingKeySecretLength, json.RawMessage(`30`)); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("[%s] apikey LayerUser override = %v, want settings.ErrInvalid", h.Name, err)
+	}
+	// Configure max 32-char prefix (40-char stored APIKey.Prefix within MySQL VARCHAR(64)) and 48-char secret length.
+	maxPrefix := "acme_port_" + strings.Repeat("a", apikey.MaxPrefixLength-11) + "_"
+	maxPrefixJSON, _ := json.Marshal(maxPrefix)
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), apikey.SettingKeyPrefix, maxPrefixJSON); err != nil {
+		t.Fatalf("[%s] settings Update apikeys.prefix: %v", h.Name, err)
+	}
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), apikey.SettingKeySecretLength, json.RawMessage(`48`)); err != nil {
+		t.Fatalf("[%s] settings Update apikeys.secret_length: %v", h.Name, err)
+	}
 	issuedKey, err := akSvc.Create(aliceCtx, polMgr.Authorizer(), apikey.CreateRequest{
 		Name:        "port-sync",
 		Permissions: []string{"books.read"},
@@ -938,12 +958,28 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err != nil {
 		t.Fatalf("[%s] apikey Create: %v", h.Name, err)
 	}
+	if !strings.HasPrefix(issuedKey.Secret, maxPrefix) || len(issuedKey.Secret) != len(maxPrefix)+48 || len(issuedKey.Key.Prefix) != len(maxPrefix)+apikey.DisplayHintLength {
+		t.Fatalf("[%s] apikey Create format mismatch: prefix=%q secret_len=%d", h.Name, issuedKey.Key.Prefix, len(issuedKey.Secret))
+	}
 	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issuedKey.Secret}); err != nil {
 		t.Fatalf("[%s] apikey Verify: %v", h.Name, err)
+	}
+	// Update tenant settings and rotate with grace period: new key adopts new prefix/length while old key remains valid.
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), apikey.SettingKeyPrefix, json.RawMessage(`"acme-v2-"`)); err != nil {
+		t.Fatalf("[%s] settings Update apikeys.prefix v2: %v", h.Name, err)
+	}
+	if _, err := setSvc.Update(aliceCtx, polMgr.Authorizer(), apikey.SettingKeySecretLength, json.RawMessage(`64`)); err != nil {
+		t.Fatalf("[%s] settings Update apikeys.secret_length v2: %v", h.Name, err)
 	}
 	rotKey, err := akSvc.Rotate(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("[%s] apikey Rotate: %v", h.Name, err)
+	}
+	if !strings.HasPrefix(rotKey.Secret, "acme-v2-") || len(rotKey.Secret) != len("acme-v2-")+64 || !strings.HasPrefix(rotKey.Secret, rotKey.Key.Prefix) {
+		t.Fatalf("[%s] apikey Rotate format mismatch: prefix=%q secret_len=%d", h.Name, rotKey.Key.Prefix, len(rotKey.Secret))
+	}
+	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issuedKey.Secret}); err != nil {
+		t.Fatalf("[%s] apikey Verify old secret during grace: %v", h.Name, err)
 	}
 	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); err != nil {
 		t.Fatalf("[%s] apikey Verify rotated: %v", h.Name, err)

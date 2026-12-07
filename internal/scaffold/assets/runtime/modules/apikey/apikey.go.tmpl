@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -36,7 +35,62 @@ var (
 const (
 	PermissionRead   = "apikeys.read"
 	PermissionManage = "apikeys.manage"
+
+	// DefaultPrefix is the default literal API Key prefix in the standard
+	// <prefix><random> wire format.
+	DefaultPrefix = "pgak_"
+	// MinPrefixLength and MaxPrefixLength bound custom API Key prefixes.
+	// Keeping prefixes <= 32 characters guarantees APIKey.Prefix (<prefix><8-char hint>)
+	// fits within MySQL VARCHAR(64) without schema changes.
+	MinPrefixLength = 1
+	MaxPrefixLength = 32
+
+	// DefaultSecretLength is the default number of random Base62 characters
+	// generated after the prefix (190.5 bits total; 142.9 bits unexposed after DisplayHintLength).
+	DefaultSecretLength = 32
+	// MinSecretLength enforces >= 128 bits of unexposed entropy after DisplayHintLength
+	// ((30 - 8) * log2(62) = 131.0 bits >= 128 bits).
+	MinSecretLength = 30
+	// MaxSecretLength caps the random body length to prevent oversized headers and DoS.
+	MaxSecretLength = 128
+
+	// DisplayHintLength is the number of leading characters of the random Base62 body
+	// appended to the configured prefix to form the non-secret APIKey.Prefix display hint.
+	DisplayHintLength = 8
 )
+
+const base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// ValidatePrefix validates an API Key literal prefix.
+// Prefixes must be 1..32 ASCII characters, start with an alphanumeric character
+// [A-Za-z0-9], and contain only [A-Za-z0-9_-].
+func ValidatePrefix(prefix string) error {
+	if len(prefix) < MinPrefixLength || len(prefix) > MaxPrefixLength {
+		return fmt.Errorf("%w: prefix length must be between %d and %d", ErrInvalid, MinPrefixLength, MaxPrefixLength)
+	}
+	if !isASCIIAlphaNum(prefix[0]) {
+		return fmt.Errorf("%w: prefix must start with an ASCII letter or digit", ErrInvalid)
+	}
+	for i := 1; i < len(prefix); i++ {
+		c := prefix[i]
+		if !isASCIIAlphaNum(c) && c != '_' && c != '-' {
+			return fmt.Errorf("%w: prefix contains invalid character %q", ErrInvalid, c)
+		}
+	}
+	return nil
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// ValidateSecretLength validates the length of the random Base62 secret body.
+func ValidateSecretLength(length int) error {
+	if length < MinSecretLength || length > MaxSecretLength {
+		return fmt.Errorf("%w: secret length must be between %d and %d", ErrInvalid, MinSecretLength, MaxSecretLength)
+	}
+	return nil
+}
 
 // RegisterPermissions declares modules/apikey permissions in policy.DefinitionBuilder.
 func RegisterPermissions(b *policy.DefinitionBuilder) error {
@@ -99,6 +153,16 @@ type expiryNotificationReleaser interface {
 type Config struct {
 	Store Store
 	Clock func() time.Time
+	// DefaultPrefix sets the API Key literal prefix used when Settings is nil
+	// (defaults to DefaultPrefix = "pgak_").
+	DefaultPrefix string
+	// DefaultSecretLength sets the Base62 random body length used when Settings
+	// is nil (defaults to DefaultSecretLength = 32).
+	DefaultSecretLength int
+	// Settings optionally resolves tenant/scope/global/config prefix and secret
+	// length through platform/settings (register apikey.SettingDefinitions in
+	// settings.Service). When set, resolution failures fail closed.
+	Settings SettingsResolver
 	// OnRevoked is called immediately upon Revoke (e.g. to disconnect active realtime sessions).
 	OnRevoked func(ctx context.Context, target scope.ScopeRef, keyID string)
 	// OnExpiring is called by NotifyExpiring for each key nearing expiration.
@@ -115,6 +179,16 @@ type Service struct {
 func NewService(cfg Config) (*Service, error) {
 	if cfg.Store == nil {
 		return nil, ErrInvalid
+	}
+	if cfg.DefaultPrefix == "" {
+		cfg.DefaultPrefix = DefaultPrefix
+	} else if err := ValidatePrefix(cfg.DefaultPrefix); err != nil {
+		return nil, err
+	}
+	if cfg.DefaultSecretLength == 0 {
+		cfg.DefaultSecretLength = DefaultSecretLength
+	} else if err := ValidateSecretLength(cfg.DefaultSecretLength); err != nil {
+		return nil, err
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
@@ -170,8 +244,13 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	}
 	slices.Sort(dedup)
 
+	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
+	if err != nil {
+		return IssuedKey{}, err
+	}
+
 	id := newID("ak")
-	prefix, rawSecret := generateAPIKeySecret()
+	prefix, rawSecret := generateAPIKeySecret(keyPrefix, secretLength)
 	key := APIKey{
 		ID:          id,
 		Scope:       b.Ref,
@@ -217,7 +296,11 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 			return IssuedKey{}, fmt.Errorf("%w: caller lacks permission %q", ErrPermissionEscalation, p)
 		}
 	}
-	prefix, rawSecret := generateAPIKeySecret()
+	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
+	if err != nil {
+		return IssuedKey{}, err
+	}
+	prefix, rawSecret := generateAPIKeySecret(keyPrefix, secretLength)
 	var prevExp *time.Time
 	var prevHash string
 	if gracePeriod > 0 {
@@ -408,14 +491,30 @@ func HashSecret(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func generateAPIKeySecret() (prefix, secret string) {
-	var pBytes [4]byte
-	var sBytes [24]byte
-	_, _ = rand.Read(pBytes[:])
-	_, _ = rand.Read(sBytes[:])
-	prefix = "pgak_" + hex.EncodeToString(pBytes[:])
-	secret = prefix + "_" + base64.RawURLEncoding.EncodeToString(sBytes[:])
-	return prefix, secret
+func randomBase62(length int) string {
+	// 248 = 62 * 4 is the largest multiple of 62 fitting in a byte, giving
+	// exact uniform selection across all 62 symbols with zero modulo bias.
+	const maxUnbiasedByte = 248
+	out := make([]byte, 0, length)
+	buf := make([]byte, length+length/8+8)
+	for len(out) < length {
+		_, _ = rand.Read(buf)
+		for _, b := range buf {
+			if b >= maxUnbiasedByte {
+				continue
+			}
+			out = append(out, base62Alphabet[b%62])
+			if len(out) == length {
+				break
+			}
+		}
+	}
+	return string(out)
+}
+
+func generateAPIKeySecret(keyPrefix string, secretLength int) (displayPrefix, secret string) {
+	body := randomBase62(secretLength)
+	return keyPrefix + body[:DisplayHintLength], keyPrefix + body
 }
 
 func newID(prefix string) string {
