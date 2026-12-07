@@ -8,7 +8,21 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.5.1** 正式版（前版 `v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.6.0** 正式版（前版 `v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.5.1` 升級至 `v0.6.0`：公鑰帶外認證新模組與稽核四層正交擴充
+
+:::tip[New in v0.6.0]
+`v0.6.0` 新增標準化的 **`modules/pubkeyauth`**（Public-Key Challenge-Response Authentication with Out-of-Band Enrollment + RFC 10027 Section 6.1.16 反向確認碼）、宣告舊版 **`modules/deviceauth`** 作廢，並以四層正交擴充強化 **`platform/audit`** 與 **`platform/audit/http`**。所有既有 `3000001`–`4800035` 遷移維持不可變，新功能以附加遷移 **`4900001_pubkeyauth.sql`** 與 **`4900002_audit_v060.sql`** 交付。
+:::
+
+| 領域 | `v0.6.0` 變更重點 | 升級注意 |
+|---|---|---|
+| **公鑰帶外註冊與挑戰—回應認證**（`modules/pubkeyauth`、`modules/pubkeyauth/database`、`security/identity`） | 新設獨立認證模組，嚴格實作 Public-Key Challenge-Response Authentication with Out-of-Band Enrollment：註冊期不回傳確認碼、瀏覽器核准依政策於核准當下產生一次性確認碼（`awaiting_confirmation` → `ConfirmEnrollment`）、手動匯入公鑰（`ImportKey`）、可設定 `Protocol`（Audience / Domain Tag / 3 標頭 / 編碼）、先驗 Ed25519 簽章再原子消耗單次 32-byte Challenge、雙重證明輪換與 `security/identity.PublicKeyKind` | 啟用者套用 **`4900001_pubkeyauth.sql`**；`migration.New` 上限保持 `5000000` |
+| **舊版裝置認證模組作廢**（`modules/deviceauth`、`modules/deviceauth/database`） | 標註 Go `// Deprecated:` 與文件棄用警語；保留套件與既有測試以確保自 `v0.5.1` 平滑編譯升級，不再新增功能 | 新專案與既有部署請改遷至 [`modules/pubkeyauth`](../security/auth-modules/pubkey-auth.md) |
+| **稽核四層正交擴充**（`platform/audit`、`platform/audit/http`） | `Record.Extra` 整合 `domain.ExtraProperties` 與 `ExtensionManager`、fail-closed 敏感鍵防護與 `WithExtraRedactor`、`WithEnricher`、`WithWriteHook`、跨三庫 B-Tree 索引表 `record_attributes`（`WithIndexedProperties`）、`Actions[]`／`Attributes`／`seq` Keyset `Cursor`/`Order`、`ExportWithCursor`、`WithCSVExtraColumns`、`pangolin-audit-v3`（空 `Extra` 與 `v2` 位元級一致）、`WithEntryHasher`/`WithGenesisHash`/`WithLegacyVerifyHashers`，以及 `platform/audit/http` 自訂標頭／參數／投影選項 | 啟用 `audit.Manager` 的部署套用 **`4900002_audit_v060.sql`**（已收錄於 `audit.ChainMigrationsFor(engine)`）；`audit.Migrations` 維持 `3000002` 不變 |
 
 ---
 
@@ -62,8 +76,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.5.1` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.6.0` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 

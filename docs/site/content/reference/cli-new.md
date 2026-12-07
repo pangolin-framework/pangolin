@@ -79,7 +79,7 @@ bookstore/
 
 ```powershell
 # 1. 安裝 pangolin CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
 
 # 2. 在目標上層目錄建立專案（可依需求加上 --with organization 或 --realtime）
 pangolin new bookstore --template modular-monolith
@@ -98,7 +98,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. 安裝 pangolin CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
 
 # 2. 在目標上層目錄建立專案（可依需求加上 --with organization 或 --realtime）
 pangolin new bookstore --template modular-monolith
@@ -119,9 +119,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - `pangolin new` 成功時印出：
   ```text
-  Created bookstore profile tenant-only runtime 0.5.1
+  Created bookstore profile tenant-only runtime 0.6.0
   ```
-  （加上 `--with organization` 則為 `Created bookstore-org profile organization-enabled runtime 0.5.1`）
+  （加上 `--with organization` 則為 `Created bookstore-org profile organization-enabled runtime 0.6.0`）
 - `/readyz` 健康檢查回傳 HTTP **`204`**。
 
 ### 同時啟動多個生成專案（自訂 Port）

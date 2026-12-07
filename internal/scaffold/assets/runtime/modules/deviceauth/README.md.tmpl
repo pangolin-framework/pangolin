@@ -1,8 +1,6 @@
-# `modules/deviceauth`
+# `modules/deviceauth` (Deprecated)
 
-Optional `porthole`-inspired Device Key Login module built 100% on the Go standard library (`crypto/ed25519`).
+> **Deprecated as of `v0.6.0` (scheduled for removal in `v1.0.0`).**
+> Do not adopt `modules/deviceauth` for new integrations. Use [`modules/pubkeyauth`](../pubkeyauth/README.md) (**Public-Key Challenge-Response Authentication with Out-of-Band Enrollment** with RFC 10027 Request Initiation Verification, audience-bound NUL-delimited Ed25519 signatures, and manual public-key import) instead.
 
-- **Browser Approval Flow**: Local Ed25519 key generation, SHA-256 public key fingerprint, optional human confirmation code, and browser approval URL.
-- **Challenge-Response Auth**: Single-use nonce challenge signing implementing `security/identity.Verifier` (`DeviceKind`).
-- **HTTP Request Signing**: `SignHTTPRequest` / `VerifyHTTPRequest` signs `Method + URI + Body + Timestamp + Nonce` with replay window protection for management APIs.
-- **Rotation & Revocation**: Safe public key rotation with optional grace period and instant revocation.
+Legacy Ed25519 device key module retained in `v0.6.x` solely for compile compatibility with `v0.3.0`–`v0.5.1` callers.

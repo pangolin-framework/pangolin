@@ -4,7 +4,7 @@ sidebar_label: 組み込み認証モジュール
 description: 呼び出し主体の種類に応じて panGOlin の組み込み認証モジュール（アカウント・OIDC・API Key・デバイス鍵）を選び、4 モジュールすべてが単一の security/identity.Pipeline を共有する仕組みを理解します。
 ---
 
-> **アーキテクチャ上の位置づけ**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/deviceauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+> **アーキテクチャ上の位置づけ**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
 >
 > **前提のおすすめ**：先に[拡張可能なログインと本人確認](../authentication.md)と[永続キーリング（KeyRing）](../keyring.md)をお読みください。
 
@@ -21,7 +21,7 @@ description: 呼び出し主体の種類に応じて panGOlin の組み込み認
 | **一般ユーザー（パスワード／ブラウザ／アプリ）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [アカウントとログイン](accounts.md) |
 | **Google／企業 SSO でログインするユーザー** | `modules/identity/oidc`（独立 Go サブモジュール） | `PrincipalUser` | `4400002_identity_oidc.sql` | [OIDC 外部ログイン](oidc.md) |
 | **外部システム／CI／定期バッチ（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認証](api-keys.md) |
-| **開発者 CLI／デスクトップ／エッジ端末** | `modules/deviceauth` | `PrincipalUser` | `4600001_deviceauth.sql` | [デバイス鍵ログイン](device-login.md) |
+| **開発者 CLI／Daemon／デスクトップ（公開鍵チャレンジ・レスポンス）** | `modules/pubkeyauth`（v0.6.0 新設、非推奨化された `modules/deviceauth` の後継） | `PrincipalUser` | `4900001_pubkeyauth.sql` | [公開鍵アウトオブバンド認証](pubkey-auth.md) |
 
 ---
 
@@ -36,7 +36,7 @@ description: 呼び出し主体の種類に応じて panGOlin の組み込み認
   ├─ Authorization: Bearer <jwt>         ──► idSvc.AccessTokenVerifier()  (BearerKind)
   ├─ Cookie: pangolin_sid=<session>      ──► idSvc.SessionVerifier()      (SessionKind)
   ├─ X-API-Key: pgak_...                 ──► apiKeySvc                    (APIKeyKind)
-  └─ X-Device-Challenge: <id>.<sig>      ──► devSvc                       (DeviceKind)
+  └─ 公開鍵チャレンジ: <kid>.<ch>.<sig>  ──► pubKeySvc                    (PublicKeyKind)
   │
   ▼  security/identity.Pipeline.AuthenticateCredential(...)
   └─ 不変の Principal を context.Context へ装着
@@ -54,8 +54,8 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/apikey"
-	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -65,7 +65,7 @@ import (
 func buildUnifiedAuthPipeline(
 	idSvc *modid.Service,
 	apiKeySvc *apikey.Service,
-	devSvc *deviceauth.Service,
+	pubKeySvc *pubkeyauth.Service,
 	baseAuthz policy.Authorizer,
 	mgr uow.UnitOfWorkManager,
 ) (*secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
@@ -74,7 +74,7 @@ func buildUnifiedAuthPipeline(
 		idSvc.AccessTokenVerifier(), // Kind: BearerKind
 		idSvc.SessionVerifier(),     // Kind: SessionKind
 		apiKeySvc,                   // Kind: APIKeyKind（*apikey.Service が Verifier を直接実装）
-		devSvc,                      // Kind: DeviceKind（*deviceauth.Service が Verifier を直接実装）
+		pubKeySvc,                   // Kind: PublicKeyKind（*pubkeyauth.Service が Verifier を直接実装）
 	)
 	if err != nil {
 		return nil, nil, nil, err
@@ -114,4 +114,4 @@ func buildUnifiedAuthPipeline(
 1. **[アカウントとログイン（`modules/identity`）](accounts.md)** — 登録承認キュー、Argon2id パスワード、短命 JWT + ステートフル Session、Refresh 再送検知、TOTP 2FA、監査付き代理操作、組み込み HTTP エンドポイント。
 2. **[OIDC 外部ログイン（`modules/identity/oidc`）](oidc.md)** — 独立サブモジュール導入、Auth-Code + PKCE、動的暗号化 Provider、未紐付け `create`/`bind` HTTP 実装、グループロール同期。
 3. **[API Key 認証（`modules/apikey`）](api-keys.md)** — 作成者権限上限、ゼロダウンタイム輪換、`OnRevoked` フック、期限通知ジョブ、`Pipeline`／`Authorizer` 接続。
-4. **[デバイス鍵ログイン（`modules/deviceauth`）](device-login.md)** — ローカル Ed25519 鍵ペア、ブラウザ承認 URL と公開鍵指紋確認、Challenge-Response、HTTP 署名ミドルウェア、二重証明鍵輪換。
+4. **[公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証（`modules/pubkeyauth`・v0.6.0 新設）](pubkey-auth.md)** — ローカル Ed25519 鍵ペア、アウトオブバンド登録、RFC 10027 Section 6.1.16 確認コード、手動公開鍵インポート、3 ヘッダー NUL 区切り Audience 結合チャレンジ検証、二重証明鍵輪換（非推奨となった [`modules/deviceauth`](device-login.md) の後継）。

@@ -27,7 +27,7 @@ After completing this tutorial, you will see a real multi-tenant panGOlin system
 
 ## Prerequisites
 
-- Complete [Your First Application](../getting-started/quickstart.mdx) and clone the `v0.5.1` repository (`git clone --branch v0.5.1 https://github.com/pangolin-framework/pangolin.git`).
+- Complete [Your First Application](../getting-started/quickstart.mdx) and clone the `v0.6.0` repository (`git clone --branch v0.6.0 https://github.com/pangolin-framework/pangolin.git`).
 - **Docker Desktop** (or a working Docker Linux Engine) with Docker Compose.
 - **Terminal**: **PowerShell** on Windows (PowerShell 7 `pwsh` recommended); **Bash** and `curl` on Linux/macOS (selecting a tab once syncs across the page).
 - Make sure these 4 loopback ports are free on your machine: `15542` (PostgreSQL), `14322` (NATS), `18180` (Demo IdP), and `18181` (Bookstore API).

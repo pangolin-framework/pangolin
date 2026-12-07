@@ -11,11 +11,12 @@ import (
 // Credential kinds select the registered verifier. Transport adapters own
 // extraction; a credential value never carries parsed identity claims.
 const (
-	BearerKind  = "bearer"
-	SessionKind = "session"
-	ServiceKind = "service"
-	APIKeyKind  = "apikey"
-	DeviceKind  = "device"
+	BearerKind    = "bearer"
+	SessionKind   = "session"
+	ServiceKind   = "service"
+	APIKeyKind    = "apikey"
+	DeviceKind    = "device"
+	PublicKeyKind = "pubkey"
 )
 
 // Validated principal kinds. User and service identities stay distinct: a
@@ -33,6 +34,7 @@ const (
 	MethodSession       = "session"
 	MethodAPIKey        = "apikey"
 	MethodDevice        = "device"
+	MethodPublicKey     = "pubkey"
 	MethodImpersonation = "impersonation"
 )
 

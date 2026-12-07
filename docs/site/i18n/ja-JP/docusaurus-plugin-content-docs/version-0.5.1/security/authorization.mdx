@@ -1,0 +1,192 @@
+---
+title: 認可とリソースポリシー（Authorization）
+description: 完全な認可サンプルを実行し、panGOlin の三大セキュリティ鉄則（デフォルト拒否・明示的 User Deny 優先・Feature は権限を付与しない）と、高機密ユースケース向け二重チェックの実装方法を習得します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/authorization.go';
+
+> **アーキテクチャ上の位置づけ**：`バインド済み Tenant / Scope →` **`[ Entry Policy（アクション権限チェック）→ UOW → Resource Policy（特定レコードのルールチェック）]`**
+>
+> **事前準備**：先に[拡張可能なログイン](authentication.md)と[マルチテナンシーとデータ分離](multi-tenancy.md)をお読みください。
+
+**認証（Authentication）は「あなたが誰か」に答え、マルチテナンシーは「どの境界に属するか」に答え、認可（Authorization）は「この Scope／このレコードに対して今この操作を行えるか」に答えます。**
+
+---
+
+## 1. 完全な認可サンプルを実行する（データベース不要）
+
+サンプルリポジトリの **`pangolin/examples/basics`** に移動し、次を実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./authorization
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./authorization
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力（panGOlin の三大認可鉄則を直接検証する 3 行）：
+
+```text
+read allowed
+write denied
+feature enabled: write denied
+```
+
+完全なプログラムは以下のとおりです（ステップごとのコメント付き）：
+
+<CodeBlock language="go" title="examples/basics/authorization/main.go">{source}</CodeBlock>
+
+> **チュートリアル用 Fixture の説明**：サンプル冒頭の `demoIdentity` と `demoAuthority` は、データベースや IdP がない環境で Permission ロジックを練習するためのものです。本番アプリでは検証済みの JWT / Session ID と `tenancy/postgres.Authority` に置き換えてください。
+
+---
+
+## 2. 認可判定ルール：妥協なき 3 つのセキュリティ鉄則
+
+### 鉄則 1：デフォルト拒否（Deny by Default）、User の明示的 Deny が常に勝つ
+
+`policy.Allowed(rules)` の評価ロジックは極めてシンプルかつ不可逆です：
+
+```text
+1. まず User レイヤーが policy.Deny かを確認 ──▶ 該当すれば即座に false を返す（Role / Tenant / System がすべて Allow でも無効！）
+2. 次に User、Roles、Tenant、System の順にいずれか 1 つでも policy.Allow があるか探索 ──▶ 見つかれば true を返す
+3. それ以外 ──▶ デフォルトで false（拒否）を返す
+```
+
+すべての `policy.Rules` は**信頼できる現在の権威ソース**から取得しなければならず、リクエストヘッダーや DTO から渡されたロール一覧を信じてはいけません。
+
+### 鉄則 2：Feature Flag と Settings は**決して**権限を付与しない
+
+多くのシステムで `if featureEnabled || hasPermission { allow }` という致命的なバグが誤って書かれがちです。panGOlin では明確に役割が分かれています：
+- **Permission** は「操作する権限があるか」（セキュリティ要件）を決定します。
+- **Feature / Settings** は「この顧客プランで該当機能が有効か／クオータが足りているか」（製品・ビジネスルール）を決定します。
+- 両者の関係は **AND（論理積）** です：顧客が課金して機能を有効にしていても、`books.write` 権限を持たないユーザーは依然として拒否されます（上記の 3 行目出力 `feature enabled: write denied` がまさにこのルールを実証しています）。
+
+### 鉄則 3：上位レイヤーのガバナンス権限は下位コンテンツ権限を自動付与しない
+
+プロジェクトで組織モジュールを有効にしている場合でも、Enterprise のガバナンス管理者ロールは配下 Organization の業務コンテンツへのアクセス権を**自動的に取得しません**。完全な owner 境界については[リソース Scope と組織拡張](resource-scopes.md)をご覧ください。
+
+---
+
+## 3. 自身の Use Case で権限チェックをどう書くか？
+
+### 方式 A：通常チェックおよびリソース単位チェック（`policy.Require`）
+
+```go title="Use Case 内でのアクション権限と特定リソースルールのチェック ✅"
+// 1. アクション権限のみをチェック（特定レコードに依存しない場合、第 4 引数に nil を渡す）
+if err := policy.Require(ctx, registry, "books.write", nil); err != nil {
+	return err
+}
+
+// 2. 特定レコードに応じて判定する場合（例：「下書きの作成者本人のみ編集可能」）：
+// UOW 内でレコードを読み込んだ後、ResourcePolicy 関数を渡して合わせてチェックする
+if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Context, b scope.ScopeBinding) error {
+	if draft.AuthorID != b.Principal.ID {
+		return scope.ErrDenied
+	}
+	return nil
+}); err != nil {
+	return err
+}
+```
+
+### 方式 B：高機密書き込み向けの `application.AuthorizedCommand`（エントリー迂回防止）
+
+削除・送金・権限変更など機密性の高い書き込み処理では、HTTP ハンドラー側だけのチェックでは不十分です——将来バックグラウンドジョブや別の内部サービスが Application Service を直接呼び出した際に検証漏れが起きる可能性があるためです。
+
+**`application.AuthorizedCommand`** を使うことで、「エントリー時チェック + 新しいルート UOW 開始後の再チェック + Resource Policy + 業務実行」を 1 つの標準フローに固定できます：
+- 進入前にまず 1 度目の権限チェックを実施；
+- 新しいルート UOW を開き、権威ある revision の再検証を完了した後に**もう一度チェック**；
+- すべてが完了し、データベースの Commit が成功して初めて `nil` を返却。
+
+> **短時間 UOW のスナップショットセマンティクス**：新しいトップレベル UOW は DB リソースを取得する前に必ず現在の資格 revision を再照合し、「`Bind` 直後に権限剥奪された」隙を塞ぎます。承認を通過した短時間 UOW はその時点のスナップショットに従って完了し、`Required` と `RequiresNew` はいずれも親の binding と期限を引き継ぐため、認可を延長する手段としては使えません。
+
+---
+
+## 4. 本番実践：権限定義レジストリ、カスタムロール、DB 永続化と静的権限コード検査
+
+:::tip[New in v0.3.0]
+先ほどのサンプルでは権限ルールを手書きしました。実際のプロジェクトでは、各モジュールが自身の権限一覧を宣言し、テナント管理者が画面からカスタムロールを作成でき、さらに CI の段階でタイプミスした権限コードを検出したくなるはずです。**v0.3.0** ではこの仕組み一式を標準搭載しました。
+:::
+
+### ステップ 1：`policy.DefinitionProvider` で権限階層と適用 Scope を宣言する
+
+各業務モジュール内で権限グループと親子関係を集中宣言します。起動時の `Build()` で、重複コード・循環参照・「子権限が親権限より `AllowedScopeKinds` を緩めている」設定ミスを自動検出します：
+
+```go title="権限定義の宣言、3DB 対応 GrantStore、管理 HTTP API の組み立て ✅"
+package main
+
+import (
+	"database/sql"
+	"net/http"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+)
+
+func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
+	// 1. 不変の権限定義レジストリを構築（組み込み permissions.read / permissions.manage も同時登録）
+	reg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "書籍管理"}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.read",
+					Group:             "books",
+					DisplayName:       "書籍を閲覧",
+					AllowedScopeKinds: []string{"tenant", "org.organization"},
+				}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.write",
+					Group:             "books",
+					Parent:            "books.read", // books.read に明示的 Deny がある場合、子権限 books.write も自動で遮断！
+					DisplayName:       "書籍を編集",
+					AllowedScopeKinds: []string{"org.organization"},
+				})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. PostgreSQL / MySQL / SQLite 対応の永続 GrantStore を作成（マイグレーション 4300001_permissions.sql）
+	store, err := policydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 3. 管理サービスを作成（楽観ロック付きカスタムロール CRUD、静的・割当中ロールの削除保護、EffectivePermissions 照会）
+	mgr, err := policy.NewManager(store, reg, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 4. 管理 HTTP API をマウント（AdminSecurityHeadersConfig: Cache-Control: no-store を自動適用）
+	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
+	return reg, mgr, handler, err
+}
+```
+
+### ステップ 2：`reg.Codes()` を `tools/archguard` へ渡し、権限文字列のタイプミスを即座に防ぐ
+
+開発者がよくやってしまう失敗が、あるハンドラーで `"books.write"` を `"book.write"` と打ち間違え、本番公開後にボタンがずっと 403 を返して初めて気づくケースです。プロジェクトの `archguard_test.go` で `reg.Codes()` を `archguard.Config.DefinedPermissions` に渡しておけば、`go test` がすべての `policy.Require` と `.Authorize` 呼び出しを静的スキャンし、`PERMISSION_UNDEFINED` として即座に警告してくれます！
+
+## 次のステップ
+
+- プロジェクトがシンプルなマルチテナント（1 顧客 1 データ境界）の場合は、そのまま **[HTTP エントリーと監査](http-and-audit.md)** へ進み、認証・認可・トランザクション・セキュリティログを接続しましょう。
+- 1 つの Tenant 配下で部門や子会社（Enterprise / Organization）ごとにデータを分離する必要がある場合は、先に **[リソース Scope と組織拡張](resource-scopes.md)** をお読みください。

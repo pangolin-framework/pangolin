@@ -1,8 +1,9 @@
-// Package deviceauth implements Ed25519 device key login (inspired by porthole):
-// local client keypair generation, browser approval URL with public-key
-// fingerprint and optional confirmation code, Challenge-Response auth,
-// Ed25519 HTTP management request signing (Method + URI + Body + Timestamp +
-// Nonce with replay protection), dual-proof key rotation, and instant revocation.
+// Package deviceauth implements legacy Ed25519 device key login.
+//
+// Deprecated: As of v0.6.0, modules/deviceauth is deprecated and scheduled for
+// removal in v1.0.0. Use github.com/pangolin-framework/pangolin/modules/pubkeyauth
+// (Public-Key Challenge-Response Authentication with Out-of-Band Enrollment and
+// RFC 10027 Request Initiation Verification) instead.
 package deviceauth
 
 import (
@@ -159,14 +160,18 @@ type Config struct {
 	OnRevoked          func(ctx context.Context, tenantID, deviceID string)
 }
 
-// Service implements browser-approved Ed25519 device registration, Challenge-Response
-// login, HTTP management request signing verification, safe rotation, and revocation.
+// Service implements legacy browser-approved Ed25519 device registration,
+// Challenge-Response login, HTTP request signing, rotation, and revocation.
+//
+// Deprecated: Use github.com/pangolin-framework/pangolin/modules/pubkeyauth.Service instead.
 type Service struct {
 	cfg      Config
 	pipeline *secid.Pipeline
 }
 
-// NewService constructs a Device Key Login Service.
+// NewService constructs a legacy Device Key Login Service.
+//
+// Deprecated: Use github.com/pangolin-framework/pangolin/modules/pubkeyauth.NewService instead.
 func NewService(cfg Config) (*Service, error) {
 	if cfg.Store == nil {
 		return nil, ErrInvalid

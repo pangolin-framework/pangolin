@@ -1,0 +1,110 @@
+---
+title: Your First Application
+description: Create main.go in your own project, wire a root module with app.Run, and verify graceful shutdown.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/hello.go';
+
+> **Where you are in the architecture**: **`[ Application Entry main.go + Minimal Module Lifecycle ]`** (no database, config file, or network service required)
+>
+> **Prerequisites**: Complete [Installation and Project Setup](installation.md). All commands below run inside your own **`hello-pangolin`** directory.
+
+This page walks you through writing your first Go application driven by the panGOlin runtime: we define a minimal `hello` module, hand it to `app.Run` to start, print a message, and shut down gracefully after 1 second.
+
+---
+
+## Why not just put `fmt.Println` in `main()`?
+
+If an application really only ever ran a single `fmt.Println`, it would not need a framework. In real systems, however, you quickly need to:
+- Start multiple modules in dependency order (for example: connect to the database first, start business services second, then open the HTTP port).
+- Release all resources in reverse order on a shutdown signal without dropping in-flight requests.
+- Validate configuration and service dependencies up front before any resource is opened.
+
+panGOlin distills this entire lifecycle into a minimal entry point: **define a Module struct -> pass it to `app.Run(ctx, root)`**. This smallest example lets you see that core skeleton without any noise.
+
+---
+
+## 1. Create `main.go`
+
+In your **`hello-pangolin`** directory, create `main.go` with the following complete program (annotated step by step):
+
+<CodeBlock language="go" title="hello-pangolin/main.go">{source}</CodeBlock>
+
+### Walkthrough: What Each Part Does
+
+1. **`type helloModule struct { module.Base }`** (Step 1)
+   - In panGOlin, **a module is just a plain Go struct** — no heavy base-class inheritance or magic annotation scanning.
+   - Embedding `module.Base` implements `ModuleMetadata()` for you, providing the module's `Name` (unique identifier) and `Version` (used when other modules declare version constraints).
+2. **`func (m *helloModule) Start(context.Context, module.Runtime) error`** (Step 2)
+   - `Start` is an optional lifecycle method (others are `PreConfigure`, `Configure`, `PostConfigure`, and `Stop` — omit any you do not need).
+   - Once the runtime validates all modules and configuration, it calls each module's `Start` in dependency order. Returning a non-`nil` error immediately aborts startup and cleans up already-created resources.
+3. **`ctx, stop := context.WithTimeout(...)`** (Step 3)
+   - `app.Run` is **blocking**: once all modules finish starting, it waits until `ctx` is canceled or expires.
+   - Production HTTP servers or background workers use `signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)` to stay running until a stop signal arrives; here we use a 1-second timeout so the CLI tutorial exits automatically.
+4. **`app.Run(ctx, root)`** (Step 4)
+   - This is panGOlin's recommended **Root assembly entry point**. Pass it your top-level root module and it automatically applies built-in defaults (including default UOW timeouts), collects transitive dependencies, seals configuration and DI, starts modules, waits for `ctx` completion, and shuts down in reverse order.
+
+---
+
+## 2. Tidy Dependencies and Run
+
+Make sure your terminal is inside **`hello-pangolin`**, then run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go mod tidy
+go run .
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go mod tidy
+go run .
+```
+
+</TabItem>
+</Tabs>
+
+Within 1 second you should see the following output, followed by a clean exit (exit code 0):
+
+```text
+Hello, panGOlin!
+```
+
+> **If `go mod tidy` fails to download packages**: verify that your network and `go env GOPROXY` can reach the Go module proxy or GitHub, and check [Installation](installation.md) to ensure `go.mod` includes `github.com/pangolin-framework/pangolin v0.5.1`.
+
+---
+
+## 3. Try Modifying the Output
+
+Find `fmt.Println` inside `Start` and change the message:
+
+```go title="Modify the Start method"
+func (m *helloModule) Start(context.Context, module.Runtime) error {
+	fmt.Println("Hello, my application!")
+	return nil
+}
+```
+
+Run `go run .` again and confirm the terminal prints `Hello, my application!`.
+
+---
+
+## Frequently Asked Questions (FAQ)
+
+- **Why does the program pause for about 1 second after printing before exiting?**
+  Because once `Start` finishes, the application enters the `Ready` state and waits for `ctx` to end. After the 1-second deadline expires, `app.Run` runs the shutdown sequence and returns cleanly.
+- **What happens if `Name` is accidentally left empty?**
+  Try changing `Name: "hello"` to `Name: ""` and running again — `app.Run` rejects the module before any `Start` runs and reports a clear validation error. This reflects panGOlin's core principle: fail cleanly at second 0 rather than carrying invalid state into runtime.
+
+## Next Steps
+
+1. Spend 5 minutes reading **[Structuring Your Application (Architecture Overview)](../concepts/architecture.md)** to connect modules, DI, transactions, multi-tenancy, and events into one complete map.
+2. Continue to **[Building a Configurable Greeting Service](../tutorials/greeting-application.mdx)** to add your own service (DI) and environment variable configuration to the same `hello-pangolin` project.

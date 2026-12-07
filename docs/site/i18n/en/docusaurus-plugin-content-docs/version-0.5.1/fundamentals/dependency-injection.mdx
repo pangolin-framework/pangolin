@@ -1,0 +1,211 @@
+---
+title: Dependency Injection
+description: Register services with plain constructors, choose the right Singleton / Transient / Operation lifetime, and enforce cross-module boundaries using dedicated contracts packages and Export.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/root-greeting.go';
+import containerSource from '../_snippets/dependency-injection.go';
+import contracts from '../_snippets/moduleapp-contracts.go';
+import catalog from '../_snippets/moduleapp-catalog.go';
+import appRoot from '../_snippets/moduleapp-app.go';
+
+> **Where You Are in the Architecture**: `Module.Configure` **`[ Register Constructors & Export Contracts ]`** `→ Seal (Static Graph & Lifetime Checks) → Module.Start / Operation Scope` **`[ module.Resolve[T] ]`**
+>
+> **Prerequisites**: Read [Modules](modules.md) first to understand the module dependency graph (`DependsOn`).
+
+## Why Controlled Dependency Injection?
+
+In typical Go projects, manually wiring `NewA(NewB(NewC(db)))` inside `main.go` feels simple at first, but once you grow past five modules, three problems emerge:
+
+1. **Wiring Explosion & Resource Leaks**: Remembering who created which connection pool, who calls `Close()`, and whether teardown happens in exact reverse order becomes completely manual.
+2. **Captive Dependencies (Lifetime Mismatches)**: Accidentally storing a per-request object (carrying request state) inside a field of a globally shared Singleton service causes data races and cross-request data corruption.
+3. **Broken Module Boundaries**: Module A reaches directly into Module B's internal concrete struct, so refactoring B's internals breaks the entire codebase.
+
+panGOlin's DI design combines Go simplicity with strict boundaries:
+- **Plain Go Constructors**: Write `NewService(s *store.Store) *Service` with zero framework struct tags; the container resolves and injects parameters by type automatically.
+- **Pre-Startup Sealing (`Seal`)**: Duplicate registrations, missing dependencies, dependency cycles, and Singleton-capturing-Operation bugs are all rejected statically before any constructor runs.
+- **Private by Default, Explicit `Export`**: Services without `Export` are visible only inside their own module, preserving strict module encapsulation.
+
+---
+
+## 1. Single-Module Basics: Registration and Resolution
+
+Run the minimal DI example from `examples/basics` in the framework source:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./root-greeting
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./root-greeting
+```
+
+</TabItem>
+</Tabs>
+
+Expected output is `Hello, World!` (or `Hello, Reader!` when `APP_NAME=Reader` is set). Full source:
+
+<CodeBlock language="go" title="examples/basics/root-greeting/main.go">{source}</CodeBlock>
+
+### 4 Core Rules for Registration and Resolution
+
+1. **Constructors are plain functions**: Three signatures are supported—`func(...) T`, `func(...) (T, error)`, or `func(...) (T, func(context.Context) error, error)` (where the second return value is a `Cleanup` function). A constructor may optionally accept at most one `context.Context` parameter; all remaining parameters are resolved from DI automatically.
+2. **Specify lifetimes with high-level helpers or the fluent registrar**:
+   - `module.AddSingleton(b.Services(), NewSvc)`: Shared single instance across the entire application.
+   - `module.AddTransient(b.Services(), NewSvc)`: Creates a fresh instance on every resolution (the default when no option is specified).
+   - `module.AddOperation(b.Services(), NewSvc)`: Bound to a single operation scope and cleaned up when the scope closes.
+   - To register a concrete implementation for an interface contract and `Export` that contract in one call, use `module.AddAndExportSingleton[MyContract](b.Services(), NewSvc)` (`AddAndExportTransient` and `AddAndExportOperation` are also available).
+   - When a module has multiple registrations, you can use the error-accumulating fluent registrar `module.Register(b.Services()).Singleton(NewA).Singleton(NewB, module.As(Contract)).Export(Contract).Err()`, which short-circuits on the first error and returns it from `.Err()`.
+3. **Resolution key = constructor's exact concrete return type**: Constructors must return a concrete type (such as `*GreetingService`), never an interface directly. This cleanly separates implementation ownership from contract publication.
+4. **Type-safe generic resolution with zero `any` assertions**:
+   - Resolve module contracts or services using `module.Resolve[*GreetingService](ctx, rt.Services())` (or `module.Resolve[contracts.Catalog](ctx, scope)`).
+   - Resolve named low-level keys `di.Key[T]` using `di.ResolveKey(ctx, rt.Services(), myKey)`, which checks `ctx`, `resolver`, and runtime type automatically.
+
+> **Automatic Cleanup**: If your constructor returns a `Cleanup` function (for example, to close a connection pool or file), the container invokes it automatically in reverse order during application shutdown (or Operation Scope `Close`)—do not close it a second time in `Module.Stop`.
+
+---
+
+## 2. Choosing the Right Lifetime
+
+Choosing the wrong lifetime is the easiest way to introduce subtle concurrency bugs. Use this table to decide:
+
+| Lifetime | Creation & Sharing Scope | Ideal Use Cases | Strict Rules & Safeguards |
+|---|---|---|---|
+| **Singleton** (`AddSingleton`) | One shared instance created after sealing, cleaned up on shutdown | Stateless application services, thread-safe DB pools, configuration readers | **Cannot depend on Operation services** (including indirectly through Transient services); rejected at `Seal` to prevent Captive Dependencies. |
+| **Transient** (`AddTransient` / default) | New instance created on every resolution | Lightweight stateless calculators, one-off assemblers | Never assume two resolutions return the same pointer. |
+| **Operation** (`AddOperation`) | Created once per `rt.OpenScope(ctx)`, shared within that scope, cleaned up on `scope.Close(ctx)` | Per-request/per-task working buffers, short-lived resources | **Cannot be resolved from the root resolver**; must be resolved from an explicitly opened `scope` and closed by the caller with `defer scope.Close(ctx)` (repeated `Close` calls are safe). |
+
+```go title="Correct Operation Scope Usage ✅"
+func (m *Module) Start(ctx context.Context, rt module.Runtime) error {
+	// 1. Open an Operation Scope bound to this module's identity via rt.OpenScope
+	scope, err := rt.OpenScope(ctx)
+	if err != nil {
+		return err
+	}
+	// 2. Ensure all Operation services are released when finished (bounded and idempotent Cleanup)
+	defer scope.Close(ctx)
+
+	// 3. Resolve Operation services or exported contracts from scope
+	svc, err := module.Resolve[contracts.Catalog](ctx, scope)
+	if err != nil {
+		return err
+	}
+	_ = svc
+	return nil
+}
+```
+
+> **Security Guarantee**: The scope created by `rt.OpenScope(ctx)` locks in the owning module's identity at creation time—it never leaks the underlying sealed container or bypasses module visibility checks.
+
+---
+
+## 3. Cross-Module Interface Contracts: Safely Exposing Capabilities
+
+Within the same module, registering concrete `*MyService` types is sufficient. When **Module A (`app`)** needs to call **Module B (`catalog`)**, panGOlin enforces clear visibility rules:
+
+```text
+[ module: catalog ]                                  [ module: app ]
+  ├─ Internal impl *catalog.Service (private)          ├─ DependsOn: [catalog, pricing]
+  ├─ Export(contracts.Catalog)  ────────────────────▶  ├─ ✅ Can resolve contracts.Catalog
+  └─ Depends on store.Module                           └─ ❌ Cannot resolve *pricing.Prices (not Exported)
+```
+
+The three files below come directly from the runnable `examples/moduleapp` demonstration included in the framework:
+
+### Step A: Place Public Interfaces and Pure-Value DTOs in a Dedicated `contracts` Package
+
+<CodeBlock language="go" title="examples/moduleapp/catalog/contracts/contracts.go">{contracts}</CodeBlock>
+
+### Step B: Have the Contract Owner Module Register the Implementation and Call `Export`
+
+<CodeBlock language="go" title="examples/moduleapp/catalog/module.go (Contract Owner)">{catalog}</CodeBlock>
+
+### Step C: Declare Direct Dependencies in the Consumer Module and Resolve via Generics
+
+<CodeBlock language="go" title="examples/moduleapp/app/module.go (Consumer Module & App Root)">{appRoot}</CodeBlock>
+
+### Running `examples/moduleapp`
+
+Change into **`pangolin/examples/moduleapp`** in the repository and run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+# In non-interactive environments, set a 2-second deadline for automatic shutdown
+$env:MODULEAPP_DEADLINE = '2s'
+go run .
+Remove-Item Env:MODULEAPP_DEADLINE
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+# In non-interactive environments, set a 2-second deadline for automatic shutdown
+MODULEAPP_DEADLINE=2s go run .
+```
+
+</TabItem>
+</Tabs>
+
+Expected output (showing layered dependency planning, resolved concrete types per module, and reverse-order shutdown):
+
+```text
+planned layers:
+  0: [store]
+  1: [catalog pricing]
+  2: [app]
+start store (shared instance 0)
+start catalog via *catalog.Service: demo/true="root-composed"
+start pricing via *pricing.Prices: 12.00 EUR
+start app: catalog ready with 1 entry via *catalog.Service
+stop app
+stop pricing
+stop catalog
+stop store
+```
+
+### Four Iron Rules for Cross-Module Contracts
+
+1. **Single Owner**: Only **one module** across the entire application may call `Export` for a given interface contract, preventing multiple modules from fighting over contract ownership.
+2. **Direct Dependency Required**: A consumer module must explicitly list the contract owner in `DependsOn()` to see that contract; transitive dependencies do not automatically grant visibility.
+3. **Explicit Contribution Only**: If another module wants to provide an alternative implementation for a contract, it must directly depend on the contract owner and declare `module.As(module.Contract[MyContract]())` at registration—**merely implementing the same Go methods never automatically makes a type a cross-module implementation**.
+4. **Replacements Must Record a Reason**: Using `Replace` / `ReplaceBinding` / `ReplaceContract` requires a non-empty `reason` string. The framework keeps a full replacement provenance trail so implementations are never silently overwritten without trace.
+
+---
+
+## Common Anti-Patterns
+
+- **❌ Anti-pattern: Constructor returns an interface directly `func NewService() contracts.Catalog`**
+  Rejected at `Seal`. **✅ Do this instead**: Have the constructor return a concrete type `*Service`, then let the contract owner call `b.Services().Export(module.Contract[contracts.Catalog]())`.
+- **❌ Anti-pattern: Holding an Operation service inside a Singleton, or using `MustResolve` in production `Start`**
+  Singleton capturing Operation is rejected at `Seal`; production code must use `module.Resolve[T]`, which returns an `error` (`module.MustResolve[T]` is reserved for test fixtures).
+
+---
+
+<details>
+<summary>Advanced Reference: Using the Low-Level DI Container Directly (<code>kernel/di</code>) in Standalone Tools or Tests</summary>
+
+If you are writing a standalone CLI utility or test helper without Root module composition, you can use `kernel/di`'s `Registry` / `Container` directly:
+
+<CodeBlock language="go" title="examples/basics/dependency-injection/main.go (Standalone Low-Level Container)">{containerSource}</CodeBlock>
+
+Run `go run ./dependency-injection` from `examples/basics`; expected output is `Hello, Alice!`. When using the low-level container directly, you must manually declare all dependency keys in `Provider.DependsOn`, call `Seal` manually, and call `container.Close` with a bounded context before exiting.
+
+</details>
+
+---
+
+## Next Steps
+
+Once your services are cleanly wired, continue to **[Application Configuration](configuration.mdx)** to enforce required startup parameters and validation rules.

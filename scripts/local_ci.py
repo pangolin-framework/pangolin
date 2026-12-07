@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,8 @@ import test_runner
 
 ROOT = contracts.ROOT
 STAMP_DIR = ROOT / ".cache" / "local-ci"
+TREE_STAMP_DIR = STAMP_DIR / "trees"
+GATE_CACHE_DIR = STAMP_DIR / "gates"
 LINUX_IMAGE = "pangolin-local-ci-runner:0.1.0"
 LINUX_DOCKERFILE = "deploy/docker/Dockerfile.m7-runner"
 LINUX_GOMOD_VOLUME = "pangolin-local-ci-gomod"
@@ -59,6 +62,50 @@ DOCS_WATCH_PREFIXES = (
     "VERSION",
     ".github/workflows/docs.yml",
 )
+# Pure narrative/site files that cannot affect Go compilation, Go tests, Fuzz, or CLI builds.
+# Updating release notes, evidence summaries, CHANGELOG, or docs/site never invalidates go_hash.
+GO_HASH_EXCLUDED_PREFIXES = (
+    "docs/evidence/",
+    "docs/release-notes/",
+    "docs/site/",
+    "docs/guides/",
+    "docs/runbooks/",
+    "docs/reviews/",
+    "docs/adr/",
+    "docs/assets/",
+    ".agents/",
+)
+GO_HASH_EXCLUDED_FILES = frozenset({
+    "docs/README.md",
+    "CHANGELOG.md",
+    "README.md",
+    "AGENTS.md",
+    ".github/copilot-instructions.md",
+    "tests/usecases/defects.md",
+    "tests/usecases/README.md",
+})
+ATOMIC_GATES = (
+    "contracts",
+    "python",
+    "go-host",
+    "go-linux-fast",
+    "go-linux-ci",
+    "fuzz",
+    "cli-fast",
+    "cli-release",
+    "docs",
+)
+GATE_SCOPE_KEY = {
+    "contracts": "tree_sha",
+    "python": "tree_sha",
+    "go-host": "go_hash",
+    "go-linux-fast": "go_hash",
+    "go-linux-ci": "go_hash",
+    "fuzz": "go_hash",
+    "cli-fast": "go_hash",
+    "cli-release": "go_hash",
+    "docs": "docs_hash",
+}
 RELEASE_TARGETS = (
     ("linux", "amd64", ""),
     ("linux", "arm64", ""),
@@ -87,6 +134,136 @@ def _git(*args: str, root: Path = ROOT) -> str:
 
 def _working_tree_clean(root: Path = ROOT) -> bool:
     return not _git("status", "--porcelain", root=root)
+
+
+def _git_tree_sha(rev: str = "HEAD", root: Path = ROOT) -> str | None:
+    probe = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if probe.returncode == 0:
+        out = probe.stdout.strip()
+        if re.fullmatch(r"[0-9a-f]{40}", out):
+            return out
+    return None
+
+
+def _is_go_hash_excluded(rel: str) -> bool:
+    if rel in GO_HASH_EXCLUDED_FILES:
+        return True
+    return any(rel.startswith(prefix) for prefix in GO_HASH_EXCLUDED_PREFIXES)
+
+
+def _is_docs_hash_included(rel: str) -> bool:
+    if rel == "README.md":
+        return True
+    return any(rel == prefix or rel.startswith(prefix) for prefix in DOCS_WATCH_PREFIXES)
+
+
+def compute_scope_hashes(root: Path = ROOT) -> dict[str, str]:
+    """Compute deterministic content hashes for full tree, Go/code scope, and docs scope.
+
+    Pure documentation/evidence edits change tree_sha and docs_hash without invalidating
+    go_hash, and identical-tree merges (--no-ff to main) share the exact same tree_sha.
+    """
+    top = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "rev-parse", "--show-toplevel"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    in_own_repo = top.returncode == 0 and Path(top.stdout.strip()).resolve() == root.resolve()
+    files: list[str] = []
+    if in_own_repo:
+        listed = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if listed.returncode == 0:
+            files = sorted({line.strip().replace("\\", "/") for line in listed.stdout.splitlines() if line.strip()})
+    if not files:
+        files = sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and not (set(p.relative_to(root).parts) & {".git", ".cache", "artifacts", "node_modules"})
+        )
+    full_h = hashlib.sha256()
+    go_h = hashlib.sha256()
+    docs_h = hashlib.sha256()
+    for rel in files:
+        if rel.startswith((".cache/", "artifacts/")):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        blob = hashlib.sha256(path.read_bytes()).hexdigest()
+        entry = f"{rel}\0{blob}\n".encode("utf-8")
+        full_h.update(entry)
+        if not _is_go_hash_excluded(rel):
+            go_h.update(entry)
+        if _is_docs_hash_included(rel):
+            docs_h.update(entry)
+    clean = False
+    if in_own_repo:
+        try:
+            clean = _working_tree_clean(root)
+        except (OSError, subprocess.SubprocessError):
+            clean = False
+    git_tree = _git_tree_sha("HEAD", root) if (in_own_repo and clean) else None
+    return {
+        "tree_sha": git_tree or full_h.hexdigest(),
+        "go_hash": go_h.hexdigest(),
+        "docs_hash": docs_h.hexdigest(),
+    }
+
+
+def _gate_cache_dir(root: Path = ROOT) -> Path:
+    override = os.getenv("PANGOLIN_LOCAL_CI_GATE_CACHE")
+    if override:
+        return Path(override)
+    return root / ".cache" / "local-ci" / "gates"
+
+
+def gate_cache_path(gate: str, scope_hash: str, root: Path = ROOT) -> Path:
+    return _gate_cache_dir(root) / f"{gate}-{scope_hash}.json"
+
+
+def is_gate_cached(gate: str, scope_hash: str, require_linux_docker: bool = False, root: Path = ROOT) -> bool:
+    path = gate_cache_path(gate, scope_hash, root)
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return False
+    if data.get("gate") != gate or data.get("scope_hash") != scope_hash:
+        return False
+    if require_linux_docker and not data.get("linux_docker"):
+        return False
+    return True
+
+
+def record_gate_pass(gate: str, scope_hash: str, linux_docker: bool, root: Path = ROOT) -> Path:
+    path = gate_cache_path(gate, scope_hash, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "gate": gate,
+        "scope_hash": scope_hash,
+        "linux_docker": bool(linux_docker),
+        "verified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def _changed_files_since_upstream(root: Path = ROOT) -> list[str]:
@@ -199,7 +376,10 @@ def run_python_gate_tests() -> None:
         )
 
 
-def run_go_portability_checks() -> None:
+def run_go_portability_checks(pkgs: list[str] | None = None) -> None:
+    if pkgs:
+        _run_step(f"go test targeted ({' '.join(pkgs)})", ["go", "test", "-count=1", "-v", *pkgs])
+        return
     go_dirs = contracts.go_packages(ROOT)
     unit_dirs = [p for p in go_dirs if not test_runner.is_usecase_package(p)]
     build_dirs = contracts.go_build_packages(ROOT)
@@ -225,6 +405,13 @@ def run_go_portability_checks() -> None:
         if (sub_dir / "go.mod").is_file():
             _run_step(f"go test {rel_submod} (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=sub_dir)
     _run_step("test_quality_gate.py --run-bench", [sys.executable, "scripts/test_quality_gate.py", "--run-bench"])
+
+
+def run_fuzz_smoke() -> None:
+    _run_step(
+        "test_quality_gate.py --run-fuzz (1s smoke)",
+        [sys.executable, "scripts/test_quality_gate.py", "--run-fuzz", "--fuzztime", "1s"],
+    )
 
 
 def run_cli_cross_builds(targets: tuple[tuple[str, str, str], ...]) -> None:
@@ -283,15 +470,26 @@ def _ensure_linux_runner_image() -> None:
         )
 
 
-def run_in_linux_docker(mode: str, run_docs: bool) -> None:
+def run_in_linux_docker(
+    mode: str,
+    run_docs: bool,
+    gates: list[str] | None = None,
+    pkgs: list[str] | None = None,
+    hashes: dict[str, str] | None = None,
+) -> None:
     """Copy tracked+untracked repo files onto container-local Linux ext4 /work and run local_ci.py inside."""
     _ensure_linux_runner_image()
-    inner_mode = mode
-    inner_flags = ["--in-container", "--no-stamp", "--mode", inner_mode]
-    if run_docs and inner_mode == "fast":
+    gate_cache_host = _gate_cache_dir(ROOT)
+    gate_cache_host.mkdir(parents=True, exist_ok=True)
+    inner_flags = ["--in-container", "--no-stamp", "--mode", mode]
+    if gates:
+        inner_flags.extend(["--gates", ",".join(gates)])
+    elif run_docs and mode == "fast":
         inner_flags.append("--docs")
-    elif not run_docs and inner_mode == "fast":
+    elif not run_docs and mode == "fast":
         inner_flags.append("--skip-docs")
+    for pkg in (pkgs or []):
+        inner_flags.extend(["--pkg", pkg])
     inner_cmd = " ".join(inner_flags)
     # Copy repo into native Linux ext4 /work (excluding host caches/artifacts/node_modules)
     # and mount a Linux ext4 named volume at /work/.cache/go-mod so BOTH source files and
@@ -309,32 +507,46 @@ def run_in_linux_docker(mode: str, run_docs: bool) -> None:
         "mkdir -p /work/.cache/go-mod /work/.cache/go-tmp /cache/go-build /cache/npm\n"
         "export GOCACHE=/cache/go-build\n"
         "export npm_config_cache=/cache/npm\n"
+        "export PANGOLIN_LOCAL_CI_GATE_CACHE=/gate-cache\n"
         f"python3 scripts/local_ci.py {inner_cmd}\n"
     )
-    _run_step(
-        f"Linux ext4 Docker CI ({mode})",
-        [
-            "docker", "run", "--rm",
-            "--label", "dev.pangolin.owner=pangolin-framework",
-            "--label", "dev.pangolin.purpose=local-ci-run",
-            "-v", f"{ROOT}:/source:ro",
-            "-v", f"{LINUX_GOMOD_VOLUME}:/work/.cache/go-mod",
-            "-v", f"{LINUX_GOCACHE_VOLUME}:/cache/go-build",
-            "-v", f"{LINUX_NPM_VOLUME}:/cache/npm",
-            LINUX_IMAGE,
-            "sh", "-c", script,
-        ],
-    )
+    docker_argv = [
+        "docker", "run", "--rm",
+        "--label", "dev.pangolin.owner=pangolin-framework",
+        "--label", "dev.pangolin.purpose=local-ci-run",
+        "-v", f"{ROOT}:/source:ro",
+        "-v", f"{gate_cache_host}:/gate-cache",
+        "-v", f"{LINUX_GOMOD_VOLUME}:/work/.cache/go-mod",
+        "-v", f"{LINUX_GOCACHE_VOLUME}:/cache/go-build",
+        "-v", f"{LINUX_NPM_VOLUME}:/cache/npm",
+    ]
+    if hashes:
+        for key in ("tree_sha", "go_hash", "docs_hash"):
+            if hashes.get(key):
+                docker_argv.extend(["-e", f"PANGOLIN_LOCAL_CI_{key.upper()}={hashes[key]}"])
+    docker_argv.extend([LINUX_IMAGE, "sh", "-c", script])
+    label = ",".join(gates) if gates else mode
+    _run_step(f"Linux ext4 Docker CI ({label})", docker_argv)
 
 
-def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = True) -> None:
-    if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
-        raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
-    compose = [
+def _compose_cmd(project: str) -> list[str]:
+    return [
         "docker", "compose", "-p", project,
         "-f", "deploy/compose/m1.yaml",
         "-f", "deploy/compose/m5-databases.yaml",
     ]
+
+
+def down_docker_ci(project: str) -> None:
+    if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
+        raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
+    _run_step(f"docker compose down ({project})", [*_compose_cmd(project), "down", "--volumes", "--rmi", "local"])
+
+
+def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = True, keep_compose: bool = False) -> None:
+    if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
+        raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
+    compose = _compose_cmd(project)
     linux_sqlc = ROOT / ".cache" / "linux-bin" / "sqlc"
     if linux_container and not linux_sqlc.is_file():
         _ensure_linux_runner_image()
@@ -391,34 +603,77 @@ def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = 
                 verify_argv.append("--race")
             _run_step(f"verify.py ({scope})", verify_argv, env=fixture_env)
     finally:
-        subprocess.run([*compose, "down", "--volumes", "--rmi", "local"], cwd=ROOT, check=False)
+        if not keep_compose:
+            subprocess.run([*compose, "down", "--volumes", "--rmi", "local"], cwd=ROOT, check=False)
+        else:
+            print(f"[KEEP] Keeping compose project '{project}' alive (tear down later with --down-compose).", flush=True)
 
 
 def stamp_path(commit: str, root: Path = ROOT) -> Path:
     return root / ".cache" / "local-ci" / f"{commit}.json"
 
 
-def record_stamp(commit: str, mode: str, docs_verified: bool, linux_docker: bool, root: Path = ROOT) -> Path:
-    path = stamp_path(commit, root)
+def tree_stamp_path(tree_sha: str, root: Path = ROOT) -> Path:
+    return root / ".cache" / "local-ci" / "trees" / f"{tree_sha}.json"
+
+
+def _merge_stamp_file(path: Path, key_field: str, key_value: str, commit: str, tree_sha: str | None, mode: str, docs_verified: bool, linux_docker: bool) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"commit": commit, "modes": [], "docs_verified": False, "linux_docker": False}
+    data = {key_field: key_value, "commit": commit, "tree_sha": tree_sha, "modes": [], "docs_verified": False, "linux_docker": False}
     if path.is_file():
         try:
             existing = json.loads(path.read_text(encoding="utf-8"))
-            if existing.get("commit") == commit:
+            if existing.get(key_field) == key_value:
                 data = existing
         except (ValueError, OSError):
             pass
     modes = sorted(set(data.get("modes", [])) | {mode})
     data.update(
         commit=commit,
+        tree_sha=tree_sha or data.get("tree_sha"),
         modes=modes,
         docs_verified=bool(data.get("docs_verified")) or docs_verified,
         linux_docker=bool(data.get("linux_docker")) or linux_docker,
         verified_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    data[key_field] = key_value
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return path
+
+
+def record_stamp(
+    commit: str,
+    mode: str,
+    docs_verified: bool,
+    linux_docker: bool,
+    root: Path = ROOT,
+    tree_sha: str | None = None,
+) -> Path:
+    if tree_sha is None:
+        tree_sha = _git_tree_sha(commit, root)
+    path = _merge_stamp_file(stamp_path(commit, root), "commit", commit, commit, tree_sha, mode, docs_verified, linux_docker)
+    if tree_sha:
+        _merge_stamp_file(tree_stamp_path(tree_sha, root), "tree_sha", tree_sha, commit, tree_sha, mode, docs_verified, linux_docker)
+    return path
+
+
+def _validate_stamp_payload(
+    data: dict,
+    label: str,
+    require_release: bool,
+    require_docs: bool,
+    require_linux_docker: bool,
+) -> tuple[bool, str]:
+    modes = set(data.get("modes") or [])
+    if require_linux_docker and not data.get("linux_docker"):
+        return False, f"Linux ext4 Docker verification required on {label} (do not pass --no-docker before pushing)"
+    if require_release and "release" not in modes:
+        return False, f"tag push requires 'python scripts/local_ci.py --mode release' on {label} (recorded modes: {sorted(modes)})"
+    if require_docs and not data.get("docs_verified"):
+        return False, f"docs changes require docs verification on {label} (run 'python scripts/local_ci.py --mode docs' or '--docs')"
+    if not modes:
+        return False, f"stamp for {label} records no completed modes"
+    return True, f"verified modes={sorted(modes)} docs={bool(data.get('docs_verified'))} linux_docker={bool(data.get('linux_docker'))}"
 
 
 def check_stamp(
@@ -427,26 +682,29 @@ def check_stamp(
     require_docs: bool = False,
     require_linux_docker: bool = True,
     root: Path = ROOT,
+    tree_sha: str | None = None,
 ) -> tuple[bool, str]:
-    path = stamp_path(commit, root)
-    if not path.is_file():
-        return False, f"no local CI pass stamp for commit {commit[:7]}"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as error:
-        return False, f"unreadable local CI stamp: {error}"
-    if data.get("commit") != commit:
-        return False, f"stamp commit mismatch for {commit[:7]}"
-    modes = set(data.get("modes") or [])
-    if require_linux_docker and not data.get("linux_docker"):
-        return False, f"Linux ext4 Docker verification required on {commit[:7]} (do not pass --no-docker before pushing)"
-    if require_release and "release" not in modes:
-        return False, f"tag push requires 'python scripts/local_ci.py --mode release' on {commit[:7]} (recorded modes: {sorted(modes)})"
-    if require_docs and not data.get("docs_verified"):
-        return False, f"docs changes require docs verification on {commit[:7]} (run 'python scripts/local_ci.py --mode docs' or '--docs')"
-    if not modes:
-        return False, f"stamp for {commit[:7]} records no completed modes"
-    return True, f"verified modes={sorted(modes)} docs={bool(data.get('docs_verified'))} linux_docker={bool(data.get('linux_docker'))}"
+    candidates: list[tuple[Path, str, str]] = [(stamp_path(commit, root), "commit", commit)]
+    if tree_sha:
+        candidates.append((tree_stamp_path(tree_sha, root), "tree_sha", tree_sha))
+    last_reason = f"no local CI pass stamp for commit {commit[:7]}"
+    for path, field, expected in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as error:
+            last_reason = f"unreadable local CI stamp: {error}"
+            continue
+        if data.get(field) != expected:
+            last_reason = f"stamp {field} mismatch for {commit[:7]}"
+            continue
+        ok, reason = _validate_stamp_payload(data, commit[:7], require_release, require_docs, require_linux_docker)
+        if ok:
+            via = f" via identical tree {tree_sha[:7]}" if field == "tree_sha" else ""
+            return True, reason + via
+        last_reason = reason
+    return False, last_reason
 
 
 def _verify_prepush_stdin(root: Path = ROOT) -> int:
@@ -472,12 +730,14 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
             print(f"[SKIP] Pre-push guard only enforces main branch and v* tags (allowing {remote_ref}).", file=sys.stderr)
             continue
         target_commit = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
+        target_tree = _git_tree_sha(target_commit, root)
         ok, reason = check_stamp(
             target_commit,
             require_release=is_release_tag,
             require_docs=needs_docs or is_release_tag,
             require_linux_docker=True,
             root=root,
+            tree_sha=target_tree,
         )
         if not ok:
             print(f"[BLOCKED] Pre-push guard rejected {local_ref} -> {remote_ref}: {reason}", file=sys.stderr)
@@ -492,6 +752,54 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
     return 0
 
 
+def _run_container_gates(gates: list[str], pkgs: list[str] | None, hashes: dict[str, str]) -> None:
+    for gate in gates:
+        if gate == "contracts":
+            run_static_contracts()
+        elif gate == "python":
+            run_python_gate_tests()
+        elif gate == "go-linux-fast":
+            run_go_portability_checks(pkgs=pkgs)
+        elif gate == "fuzz":
+            run_fuzz_smoke()
+        elif gate == "cli-fast":
+            run_cli_cross_builds(FAST_TARGETS)
+        elif gate == "cli-release":
+            run_cli_cross_builds(RELEASE_TARGETS)
+        elif gate == "docs":
+            run_docs_checks(include_versioning=True, include_examples=True)
+        else:
+            raise ValueError(f"unsupported container gate: {gate}")
+        if not pkgs and gate in GATE_SCOPE_KEY:
+            scope_hash = hashes.get(GATE_SCOPE_KEY[gate], "")
+            if scope_hash:
+                record_gate_pass(gate, scope_hash, linux_docker=True, root=ROOT)
+                if gate == "cli-release":
+                    record_gate_pass("cli-fast", scope_hash, linux_docker=True, root=ROOT)
+
+
+def _container_hashes() -> dict[str, str]:
+    env_hashes = {
+        "tree_sha": os.getenv("PANGOLIN_LOCAL_CI_TREE_SHA", ""),
+        "go_hash": os.getenv("PANGOLIN_LOCAL_CI_GO_HASH", ""),
+        "docs_hash": os.getenv("PANGOLIN_LOCAL_CI_DOCS_HASH", ""),
+    }
+    if all(env_hashes.values()):
+        return env_hashes
+    return compute_scope_hashes(ROOT)
+
+
+def _filter_uncached_gates(gates: list[str], hashes: dict[str, str], require_linux_docker: bool, force: bool) -> list[str]:
+    missing: list[str] = []
+    for gate in gates:
+        scope_hash = hashes[GATE_SCOPE_KEY[gate]]
+        if not force and is_gate_cached(gate, scope_hash, require_linux_docker=require_linux_docker, root=ROOT):
+            print(f"[CACHED PASS] {gate} ({GATE_SCOPE_KEY[gate]}={scope_hash[:12]})", flush=True)
+        else:
+            missing.append(gate)
+    return missing
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("fast", "docs", "release", "ci"), default="fast")
@@ -502,77 +810,172 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project", default="pangolin-release-local", help="isolated Compose project name for --mode ci")
     parser.add_argument("--scope", choices=("release", "realtime"), default="realtime", help="verification scope for --mode ci")
     parser.add_argument("--race", action="store_true", help="enable -race during --mode ci --host-only-ci")
+    parser.add_argument("--only", action="append", default=[], help="run only specific atomic gate(s): " + ",".join(ATOMIC_GATES))
+    parser.add_argument("--pkg", action="append", default=[], help="target specific Go package(s) for fast local debugging (implies --no-stamp)")
+    parser.add_argument("--force", action="store_true", help="bypass atomic gate cache and re-run all selected gates")
+    parser.add_argument("--keep-compose", action="store_true", help="keep Docker Compose fixture containers running after --mode ci for fast retries")
+    parser.add_argument("--down-compose", action="store_true", help="tear down Docker Compose fixture containers for --project and exit")
     parser.add_argument("--no-stamp", action="store_true", help="do not write .cache/local-ci/<sha>.json stamp")
     parser.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gates", default="", help=argparse.SUPPRESS)
     parser.add_argument("--check-prepush", action="store_true", help="internal entrypoint invoked by .githooks/pre-push")
     args = parser.parse_args(argv)
 
     if args.check_prepush:
         return _verify_prepush_stdin(ROOT)
+    if args.down_compose:
+        down_docker_ci(args.project)
+        return 0
 
     started = time.monotonic()
     docs_verified = False
     linux_docker_verified = False
+    selected_only: list[str] = []
+    for item in args.only:
+        for part in item.split(","):
+            part = part.strip()
+            if part:
+                if part not in ATOMIC_GATES:
+                    parser.error(f"unknown gate '{part}'; choose from {', '.join(ATOMIC_GATES)}")
+                selected_only.append(part)
+    targeted_pkgs = list(args.pkg or [])
     try:
         if args.in_container:
+            hashes = _container_hashes()
+            if args.gates:
+                gates = [g.strip() for g in args.gates.split(",") if g.strip()]
+            elif args.mode == "docs":
+                gates = ["docs"]
+            elif args.mode == "release":
+                gates = ["contracts", "python", "go-linux-fast", "fuzz", "cli-release", "docs"]
+            else:
+                gates = ["contracts", "python", "go-linux-fast", "cli-fast"]
+                if args.docs:
+                    gates.append("docs")
+            _run_container_gates(gates, pkgs=targeted_pkgs or None, hashes=hashes)
+            docs_verified = "docs" in gates
+        elif selected_only:
+            hashes = compute_scope_hashes(ROOT)
+            host_gates = [g for g in selected_only if g == "go-host"]
+            ci_gates = [g for g in selected_only if g == "go-linux-ci"]
+            linux_gates = [g for g in selected_only if g not in ("go-host", "go-linux-ci")]
+            if host_gates:
+                if targeted_pkgs or args.force or not is_gate_cached("go-host", hashes["go_hash"], root=ROOT):
+                    run_go_portability_checks(pkgs=targeted_pkgs or None)
+                    if not targeted_pkgs:
+                        record_gate_pass("go-host", hashes["go_hash"], linux_docker=False, root=ROOT)
+                else:
+                    print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
+            if ci_gates:
+                if args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
+                    run_docker_ci(args.project, args.scope, args.race, linux_container=not args.host_only_ci, keep_compose=args.keep_compose)
+                    if not args.host_only_ci:
+                        record_gate_pass("go-linux-ci", hashes["go_hash"], linux_docker=True, root=ROOT)
+                        record_gate_pass("go-linux-fast", hashes["go_hash"], linux_docker=True, root=ROOT)
+                        record_gate_pass("contracts", hashes["tree_sha"], linux_docker=True, root=ROOT)
+                        record_gate_pass("python", hashes["tree_sha"], linux_docker=True, root=ROOT)
+                else:
+                    print(f"[CACHED PASS] go-linux-ci (go_hash={hashes['go_hash'][:12]})", flush=True)
+            if linux_gates:
+                to_run = linux_gates if (targeted_pkgs or args.force) else _filter_uncached_gates(linux_gates, hashes, require_linux_docker=not args.no_docker, force=False)
+                if to_run:
+                    if args.no_docker:
+                        _run_container_gates(to_run, pkgs=targeted_pkgs or None, hashes=hashes)
+                    else:
+                        run_in_linux_docker(args.mode, run_docs="docs" in to_run, gates=to_run, pkgs=targeted_pkgs or None, hashes=hashes)
+            elapsed = time.monotonic() - started
+            print(f"[PASS] Targeted gates ({','.join(selected_only)}) passed in {elapsed:.1f}s.", flush=True)
+            return 0
+        else:
+            hashes = compute_scope_hashes(ROOT)
             if args.mode == "docs":
-                run_docs_checks(include_versioning=True, include_examples=True)
+                to_run = _filter_uncached_gates(["docs"], hashes, require_linux_docker=not args.no_docker, force=args.force)
+                if to_run:
+                    if args.no_docker:
+                        run_docs_checks(include_versioning=True, include_examples=True)
+                        record_gate_pass("docs", hashes["docs_hash"], linux_docker=False, root=ROOT)
+                    else:
+                        run_in_linux_docker("docs", run_docs=True, gates=to_run, hashes=hashes)
+                linux_docker_verified = not args.no_docker
                 docs_verified = True
             elif args.mode == "release":
-                run_static_contracts()
-                run_python_gate_tests()
-                run_go_portability_checks()
-                _run_step("test_quality_gate.py --run-fuzz (1s smoke)", [sys.executable, "scripts/test_quality_gate.py", "--run-fuzz", "--fuzztime", "1s"])
-                run_cli_cross_builds(RELEASE_TARGETS)
-                run_docs_checks(include_versioning=True, include_examples=True)
+                if args.force or not is_gate_cached("go-host", hashes["go_hash"], root=ROOT):
+                    run_go_portability_checks()
+                    record_gate_pass("go-host", hashes["go_hash"], linux_docker=False, root=ROOT)
+                else:
+                    print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
+                linux_gates = ["contracts", "python", "go-linux-fast", "fuzz", "cli-release", "docs"]
+                to_run = _filter_uncached_gates(linux_gates, hashes, require_linux_docker=not args.no_docker, force=args.force)
+                if to_run:
+                    if args.no_docker:
+                        for gate in to_run:
+                            if gate == "contracts":
+                                run_static_contracts()
+                            elif gate == "python":
+                                run_python_gate_tests()
+                            elif gate == "go-linux-fast":
+                                run_go_portability_checks()
+                            elif gate == "fuzz":
+                                run_fuzz_smoke()
+                            elif gate == "cli-release":
+                                run_cli_cross_builds(RELEASE_TARGETS)
+                            elif gate == "docs":
+                                run_docs_checks(include_versioning=True, include_examples=True)
+                            record_gate_pass(gate, hashes[GATE_SCOPE_KEY[gate]], linux_docker=False, root=ROOT)
+                    else:
+                        run_in_linux_docker("release", run_docs="docs" in to_run, gates=to_run, hashes=hashes)
+                linux_docker_verified = not args.no_docker
                 docs_verified = True
-            else:
-                run_static_contracts()
-                run_python_gate_tests()
-                run_go_portability_checks()
-                run_cli_cross_builds(FAST_TARGETS)
-                if args.docs:
-                    run_docs_checks(include_versioning=True, include_examples=True)
-                    docs_verified = True
-        elif args.mode == "docs":
-            if args.no_docker:
-                run_docs_checks(include_versioning=True, include_examples=True)
-            else:
-                run_in_linux_docker("docs", run_docs=True)
-                linux_docker_verified = True
-            docs_verified = True
-        elif args.mode == "release":
-            run_go_portability_checks()
-            if args.no_docker:
-                run_static_contracts()
-                run_python_gate_tests()
-                run_cli_cross_builds(RELEASE_TARGETS)
-                run_docs_checks(include_versioning=True, include_examples=True)
-            else:
-                run_in_linux_docker("release", run_docs=True)
-                linux_docker_verified = True
-            docs_verified = True
-        elif args.mode == "ci":
-            run_go_portability_checks()
-            run_docker_ci(args.project, args.scope, args.race, linux_container=not args.host_only_ci)
-            linux_docker_verified = not args.host_only_ci
-            should_run_docs = args.docs or (not args.skip_docs and docs_changed(_changed_files_since_upstream(ROOT)))
-            if should_run_docs:
-                run_in_linux_docker("docs", run_docs=True)
-                docs_verified = True
-        else:  # fast
-            should_run_docs = args.docs or (not args.skip_docs and docs_changed(_changed_files_since_upstream(ROOT)))
-            run_go_portability_checks()
-            if args.no_docker:
-                run_static_contracts()
-                run_python_gate_tests()
-                run_cli_cross_builds(FAST_TARGETS)
+            elif args.mode == "ci":
+                if args.force or not is_gate_cached("go-host", hashes["go_hash"], root=ROOT):
+                    run_go_portability_checks()
+                    record_gate_pass("go-host", hashes["go_hash"], linux_docker=False, root=ROOT)
+                else:
+                    print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
+                if args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
+                    run_docker_ci(args.project, args.scope, args.race, linux_container=not args.host_only_ci, keep_compose=args.keep_compose)
+                    if not args.host_only_ci:
+                        record_gate_pass("go-linux-ci", hashes["go_hash"], linux_docker=True, root=ROOT)
+                        record_gate_pass("go-linux-fast", hashes["go_hash"], linux_docker=True, root=ROOT)
+                        record_gate_pass("contracts", hashes["tree_sha"], linux_docker=True, root=ROOT)
+                        record_gate_pass("python", hashes["tree_sha"], linux_docker=True, root=ROOT)
+                else:
+                    print(f"[CACHED PASS] go-linux-ci (go_hash={hashes['go_hash'][:12]})", flush=True)
+                linux_docker_verified = not args.host_only_ci
+                should_run_docs = args.docs or (not args.skip_docs and docs_changed(_changed_files_since_upstream(ROOT)))
                 if should_run_docs:
-                    run_docs_checks(include_versioning=True, include_examples=True)
+                    to_run = _filter_uncached_gates(["docs"], hashes, require_linux_docker=True, force=args.force)
+                    if to_run:
+                        run_in_linux_docker("docs", run_docs=True, gates=to_run, hashes=hashes)
                     docs_verified = True
-            else:
-                run_in_linux_docker("fast", run_docs=should_run_docs)
-                linux_docker_verified = True
+            else:  # fast
+                should_run_docs = args.docs or (not args.skip_docs and docs_changed(_changed_files_since_upstream(ROOT)))
+                if args.force or not is_gate_cached("go-host", hashes["go_hash"], root=ROOT):
+                    run_go_portability_checks()
+                    record_gate_pass("go-host", hashes["go_hash"], linux_docker=False, root=ROOT)
+                else:
+                    print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
+                linux_gates = ["contracts", "python", "go-linux-fast", "cli-fast"]
+                if should_run_docs:
+                    linux_gates.append("docs")
+                to_run = _filter_uncached_gates(linux_gates, hashes, require_linux_docker=not args.no_docker, force=args.force)
+                if to_run:
+                    if args.no_docker:
+                        for gate in to_run:
+                            if gate == "contracts":
+                                run_static_contracts()
+                            elif gate == "python":
+                                run_python_gate_tests()
+                            elif gate == "go-linux-fast":
+                                run_go_portability_checks()
+                            elif gate == "cli-fast":
+                                run_cli_cross_builds(FAST_TARGETS)
+                            elif gate == "docs":
+                                run_docs_checks(include_versioning=True, include_examples=True)
+                            record_gate_pass(gate, hashes[GATE_SCOPE_KEY[gate]], linux_docker=False, root=ROOT)
+                    else:
+                        run_in_linux_docker("fast", run_docs="docs" in to_run, gates=to_run, hashes=hashes)
+                linux_docker_verified = not args.no_docker
                 docs_verified = should_run_docs
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"[FAIL] Local CI ({args.mode}) failed: {error}", file=sys.stderr)
@@ -584,11 +987,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     commit = _git("rev-parse", "HEAD")
     clean = _working_tree_clean()
-    if not args.no_stamp and clean:
-        path = record_stamp(commit, args.mode, docs_verified, linux_docker_verified)
+    if not args.no_stamp and not targeted_pkgs and clean:
+        tree_sha = _git_tree_sha(commit, ROOT)
+        path = record_stamp(commit, args.mode, docs_verified, linux_docker_verified, tree_sha=tree_sha)
         print(
             f"[PASS] Local CI ({args.mode}) passed in {elapsed:.1f}s; "
-            f"recorded stamp {path.relative_to(ROOT)} (linux_docker={linux_docker_verified})",
+            f"recorded stamp {path.relative_to(ROOT)} (tree={(tree_sha or '')[:7]}, linux_docker={linux_docker_verified})",
             flush=True,
         )
     elif not clean:

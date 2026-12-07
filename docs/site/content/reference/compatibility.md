@@ -1,15 +1,15 @@
 ---
 title: 功能相容性與支援邊界
-description: 一覽 panGOlin v0.5.1 正式版本所有已驗證交付的能力、三資料庫中立化範圍、工具鏈版本與尚未涵蓋的明確邊界，協助團隊評估導入範圍。
+description: 一覽 panGOlin v0.6.0 所有已驗證交付的能力、三資料庫中立化範圍、工具鏈版本與尚未涵蓋的明確邊界，協助團隊評估導入範圍。
 ---
 
-本頁對應 **panGOlin Framework v0.5.1** 正式版本（已發布版本 `v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整相容矩陣保留於版本選單的 **`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 快照中）。在將某項能力導入正式專案前，請先透過下表核對實際支援邊界。
+本頁對應 **panGOlin Framework v0.6.0** 正式版（已發布版本 `v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整相容矩陣保留於版本選單的 **`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 快照中）。在將某項能力導入正式專案前，請先透過下表核對實際支援邊界。
 
 ---
 
 ## 1. 核心與平台能力矩陣
 
-| 能力模組 | v0.5.1（承襲 v0.4.0）已交付並經驗證 ✅ | 導入前務必注意的明確邊界 ⚠️ |
+| 能力模組 | v0.6.0 已交付並經驗證 ✅ | 導入前務必注意的明確邊界 ⚠️ |
 |---|---|---|
 | **模組與生命週期** | Root Type 相依 DAG、穩定拓撲排序、三段 Configure、優雅停機 Drain、`kernel/vfs` 模組資源疊層 | 刻意不提供執行期動態熱插拔模組 |
 | **依賴注入（DI）** | 建構子自動解析、`AddSingleton`／`AddTransient`／`AddOperation`、泛型 `Resolve[T]`、`rt.OpenScope`、跨模組 `Export` 與顯式 `Replace` 紀錄 | Singleton 不可捕獲 Operation 服務；建構子必須回傳具象型別 |
@@ -17,11 +17,11 @@ description: 一覽 panGOlin v0.5.1 正式版本所有已驗證交付的能力�
 | **工作單元（UOW）** | `application.CommandResult`／`QueryResult`、`Required`／`RequiresNew`、三種隔離級別、Deadline、`UOW_COMMIT_UNKNOWN` 與完成回呼 | 不提供非交易寫入、Savepoint、Suppress、跨資料庫原子提交或隱式重試 |
 | **Entity-First 與中立資料存取** | `domain` 能力介面、泛型 `persistence/datafilter`、`EntityMeta[T]`、`DialectFromConfig`、`persistence/seed` 與 `persistence/database` 全面支援 **PostgreSQL、MySQL、SQLite** | 能力差異於組裝期由 `database.Admit` 誠實檢核（MySQL／SQLite 無原生 `FORCE RLS`，SQLite 無交易級 ReadOnly）；CLI 範例專案 `pangolin new` 預設仍以 PostgreSQL 組裝 |
 | **Application／HTTP** | 統一 Command／Query 政策、提交後才回應 2xx、`StreamOperation` 短交易、Problem Details、可信反向代理 `ClientResolver`、安全標頭（`Default`/`Admin`）、嵌入式 `SPAHandler` 與 `VersionedRouter`（RFC 9745/8594 `Deprecation`/`Sunset`） | HTTP `Command` 拒絕加入外層 UOW；串流連線不可用單筆長交易包住 |
-| **登入、金鑰與認證模組** | 協定中立 `identity.Verifier`／`Pipeline`、RS256 JWKS、`security/authn.KeyRingJWT`（`HS256`/`EdDSA`/`ES256`/`RS256`）、`security/keyring`（三庫自動初始化與 AES-256-GCM 信封加密）、`modules/identity`（Argon2id、Session、Refresh 輪替防重放、審核佇列、TOTP、Impersonation）、獨立子模組 `modules/identity/oidc`、`modules/apikey` 與 `modules/deviceauth`（Ed25519 + HTTP 請求簽章） | Cookie 寫入須自備 CSRF 保護；`modules/identity/oidc` 為獨立 Go sub-module；裝置登入 CLI QR code 應隔離於客戶端工具 |
+| **登入、金鑰與認證模組** | 協定中立 `identity.Verifier`／`Pipeline`、RS256 JWKS、`security/authn.KeyRingJWT`（`HS256`/`EdDSA`/`ES256`/`RS256`）、`security/keyring`（三庫自動初始化與 AES-256-GCM 信封加密）、`modules/identity`（Argon2id、Session、Refresh 輪替防重放、審核佇列、TOTP、Impersonation）、獨立子模組 `modules/identity/oidc`、`modules/apikey`，以及 **`modules/pubkeyauth`**（v0.6.0 新增：公鑰帶外註冊 + RFC 10027 確認碼 + 手動匯入 + 3 標頭單次 Challenge Ed25519 驗證；舊版 `modules/deviceauth` 已於 v0.6.0 作廢） | Cookie 寫入須自備 CSRF 保護；`modules/identity/oidc` 為獨立 Go sub-module；`modules/pubkeyauth` 非 OAuth 2.0 Device Flow（RFC 8628） |
 | **多租戶、單租戶與授權** | 即時資格 Authority（`tenancy/database` 支援 **PostgreSQL／MySQL／SQLite**）、單租戶 Preset（`tenancy.NewSingleTenant`）、新根 UOW revision 重驗、預設拒絕 + User Deny 優先、ABP 式 `policy.Registry`、三庫 `security/policy/database` 自訂角色與多 Provider Grant、`security/policy/http` 與 `archguard` 未定義權限碼靜態掃描 | 權威故障預設拒絕；絕不信任請求 DTO 自報 Tenant／Scope；MySQL／SQLite 無引擎級 RLS，由應用層 Owner 過濾與 `database.Admit` 把關 |
 | **組織治理（可選）** | `modules/organization`（透過 `AuthorityDB` + `Dialect` + `MigrationsFor` 支援 **PostgreSQL／MySQL／SQLite**，三庫均具 DB Trigger 同步撤權轉入永久 `ownerless`，並保留 `AuthorityPool` PG 相容路徑、HTTP Handler、Ownerless 復原、Bundle v1 Provider 替換） | 父層無子層資料聯集；已有非 Tenant 資料時不可直接降回 `tenant-only`；開啟 `log_bin=ON` 之 MySQL 8.4 套用 `4800017` 觸發器需 `SUPER` 或 `log_bin_trust_function_creators = 1` |
-| **稽核與冪等** | `platform/audit`（`NewRecorder`、SHA-256 Hash-Chain、`VerifyChain`、驗證後刪除歸檔 `ArchiveBefore`、查詢／匯出 API、自我稽核去重、`platform/audit/http`）與 `persistence/idempotency` 全面支援 **PostgreSQL／MySQL／SQLite** | 結果保護器（加密／編碼）與保留視窗須由部署明確配置；SQLite 寫入端須使用 `_txlock=immediate` 保序 |
-| **資料庫遷移** | `migration.New(db, dialect, ...)` 搭配 Goose 全面支援 **PostgreSQL（Advisory Lock）、MySQL（`GET_LOCK`）與 SQLite**，含 28 項全平台持久化模組 `MigrationsFor(engine)` 與 API 啟動唯讀相容性檢查 | 部署與 API 必須分開最小權限角色；API 啟動絕不自動執行 DDL |
+| **稽核與冪等** | `platform/audit`（`NewRecorder`、SHA-256 Hash-Chain `v2`/`v3`、可插拔 `WithEntryHasher`/`WithGenesisHash`/`WithLegacyVerifyHashers`、`domain.ExtraProperties` + 敏感鍵防護、`WithEnricher`、`WithWriteHook`、跨三庫 B-Tree 索引表 `record_attributes`、`Actions[]`/`Attributes`/Keyset `Cursor`、`ExportWithCursor`、`WithCSVExtraColumns`、`VerifyChain`、驗證後刪除歸檔 `ArchiveBefore`、自我稽核去重、`platform/audit/http` 自訂選項）與 `persistence/idempotency` 全面支援 **PostgreSQL／MySQL／SQLite** | 結果保護器（加密／編碼）與保留視窗須由部署明確配置；SQLite 寫入端須使用 `_txlock=immediate` 保序；`record_attributes` 僅索引顯式宣告於 `WithIndexedProperties` 之頂層純量鍵 |
+| **資料庫遷移** | `migration.New(db, dialect, ...)` 搭配 Goose 全面支援 **PostgreSQL（Advisory Lock）、MySQL（`GET_LOCK`）與 SQLite**，含 29 項全平台持久化模組 `MigrationsFor(engine)` 與 API 啟動唯讀相容性檢查 | 部署與 API 必須分開最小權限角色；API 啟動絕不自動執行 DDL |
 | **事件與即時通訊** | 版本化 Registry、Local FIFO Bus、中立 `events/database`（**PostgreSQL／MySQL／SQLite** Outbox／Inbox）與 `events/postgres`（含 PG GUC 許可槽背壓）、租約 fencing、NATS JetStream、可選 SignalR 即時通訊 | At-least-once 配送，外部副作用需穩定冪等鍵；`--realtime` 專案須另跑 Outbox Worker；PG 級 Trigger 容量許可槽僅限 `events/postgres`；其他 Broker Adapter 尚未提供 |
 | **持久化背景工作與排程** | 中立 `platform/jobs/database`（**PostgreSQL／MySQL／SQLite**）與 `platform/jobs/postgres`；單次／延後 Job、純標準庫 5 欄位 Cron 排程（時區／DST／Misfire／Per-Tenant 隔離／選主防重）、版本 Registry、租約、取消、有界重試、同交易 Audit 重送 | At-least-once 執行（Handler 需冪等）；Cron 刻意不支援秒級 6 欄位與非標準方言 |
 | **觀測與維運** | 明確注入 OpenTelemetry、遮罩 JSON Logs、`/livez`／`/readyz`、資料庫級有界背壓與 `QUEUE_PRESSURE` 告警、`tools/archguard` 靜態架構護欄（含 `PERMISSION_UNDEFINED` 與 `I18N_KEY_MISSING`） | Exporter／Sampling／Retention 由應用設定；Metrics 禁止放無界 Tenant／Org Labels |

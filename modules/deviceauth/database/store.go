@@ -1,5 +1,9 @@
-// Package database implements a driver-neutral persistent modules/deviceauth.Store
+// Package database implements a legacy persistent modules/deviceauth.Store
 // across PostgreSQL, MySQL, and SQLite.
+//
+// Deprecated: As of v0.6.0, modules/deviceauth/database is deprecated and
+// scheduled for removal in v1.0.0. Use
+// github.com/pangolin-framework/pangolin/modules/pubkeyauth/database instead.
 package database
 
 import (
@@ -41,14 +45,17 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 	}
 }
 
-// Store persists device registrations, approved Ed25519 devices, single-use
-// challenges, and signed HTTP request nonces across PostgreSQL, MySQL, and SQLite.
+// Store persists legacy device registrations, devices, challenges, and request nonces.
+//
+// Deprecated: Use github.com/pangolin-framework/pangolin/modules/pubkeyauth/database.Store instead.
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
 }
 
-// NewStore validates db and constructs a persistent deviceauth Store.
+// NewStore validates db and constructs a legacy persistent deviceauth Store.
+//
+// Deprecated: Use github.com/pangolin-framework/pangolin/modules/pubkeyauth/database.NewStore instead.
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil *sql.DB", deviceauth.ErrInvalid)

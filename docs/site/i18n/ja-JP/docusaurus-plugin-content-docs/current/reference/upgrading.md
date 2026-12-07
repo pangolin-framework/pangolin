@@ -8,7 +8,21 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.5.1** 正式リリースに対応しています（前版の `v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.6.0** 正式リリースに対応しています（前版の `v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.5.1` から `v0.6.0` へのアップグレード：`modules/pubkeyauth` 新設と監査 4 層拡張
+
+:::tip[New in v0.6.0]
+`v0.6.0` では **`modules/pubkeyauth`**（Public-Key Challenge-Response Authentication with Out-of-Band Enrollment、RFC 10027 Section 6.1.16 準拠）を新設し、旧 **`modules/deviceauth`** を正式に非推奨化（Deprecated）するとともに、**`platform/audit`** と **`platform/audit/http`** を 4 層の直交拡張機構で強化しました。既存の `3000001`–`4800035` マイグレーションは一切変更せず、追加マイグレーション **`4900001_pubkeyauth.sql`** と **`4900002_audit_v060.sql`** として提供します。
+:::
+
+| 領域 | `v0.6.0` の主な変更点 | アップグレード時の注意 |
+|---|---|---|
+| **公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証**（`modules/pubkeyauth`、`modules/pubkeyauth/database`、`security/identity`） | 登録時に確認コードを発行せず、承認時にポリシーに応じて使い捨て確認コードを生成（`awaiting_confirmation` → `ConfirmEnrollment` + `*InvalidCodeError{AttemptsLeft}`）、手動公開鍵インポート（`ImportKey`）、設定可能な `Protocol`（Audience・ドメインタグ・3 ヘッダー・エンコーディング）、署名検証後に使い捨て 32-byte チャレンジを原子的消費、Audience 結合二重証明鍵輪換、および `security/identity.PublicKeyKind` を追加 | `modules/pubkeyauth` 導入時に **`4900001_pubkeyauth.sql`** を適用 |
+| **旧デバイス認証モジュールの非推奨化**（`modules/deviceauth`、`modules/deviceauth/database`） | Go ドキュメントとマニュアルで `// Deprecated:` を明記。`v0.5.1` 後方互換のためコンパイルと既存テストのみ維持 | 新規・既存システムとも [`modules/pubkeyauth`](../security/auth-modules/pubkey-auth.md) へ移行してください |
+| **監査 4 層直交拡張**（`platform/audit`、`platform/audit/http`） | `Record.Extra`（`domain.ExtraProperties` + `ExtensionManager`）、fail-closed 機密キー防御と `WithExtraRedactor`、`WithEnricher`、同一トランザクション `WithWriteHook`、3DB 共通 B-Tree インデックステーブル `record_attributes`（`WithIndexedProperties`）、複数アクション `Actions[]`／`Attributes`／`seq` Keyset `Cursor`／`Order`、`ExportWithCursor`、`WithCSVExtraColumns`、`pangolin-audit-v3`（`Extra` 空時は `v2` とビット一致）、`WithEntryHasher`／`WithGenesisHash`／`WithLegacyVerifyHashers`、および `platform/audit/http` カスタマイズオプションを追加 | `audit.ChainMigrationsFor(engine)` 経由で **`4900002_audit_v060.sql`** を適用（基本 `audit.Migrations` は `3000002` のまま維持） |
 
 ---
 
@@ -62,8 +76,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.5.1` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.6.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

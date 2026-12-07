@@ -95,7 +95,7 @@ python scripts/verify.py gate --commit <完整來源 SHA> --scope realtime
   - **T5 真實三資料庫跨引擎測試**：透過 `./tests/database` 與 `./tests/portability` 在真實 PostgreSQL 18.7、MySQL 8.4（含 `utf8mb4_bin` 與 `ownerless` 觸發器）與 SQLite 驗證 29 區跨引擎與對抗邊界案例。
   - **T6 契約、架構護欄、獨立文件編譯與 E2E**：整合 `contracts.py`、`tools/archguard`、`check_docs_imports.py`（含獨立 `package example` Go 區塊編譯）、三語 Docusaurus 建置／版本驗證、分程序 E2E 與 5 項發布演練。
   - **T7 效能基準防退化**：透過 `scripts/test_quality_gate.py --run-bench` 編譯並冒煙執行全部 11 個 `Benchmark*` 套件（`-benchtime=1x`）。
-- **來源紀律**：正式 Verified Gate 必須為乾淨工作樹且兩平台來源 bytes SHA-256 完全一致；dirty run 僅供除錯（標記 `development-only`）。
+- **來源與快取紀律**：正式 Verified Gate 必須為乾淨工作樹且兩平台來源 bytes SHA-256 完全一致；dirty run 僅供除錯（標記 `development-only`）。`scripts/local_ci.py` 支援分領域內容雜湊快取（`tree_sha` / `go_hash` / `docs_hash`）、單趟 `-race -covermode=atomic`、等價樹 `pre-push` 驗證章，以及 `--only <gate>`、`--pkg <pkg>`、`--keep-compose`、`--down-compose`、`--force` 局部除錯選項，避免對未變更範圍重複執行測試。
 
 ## 4. 清理隔離環境
 

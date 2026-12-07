@@ -27,8 +27,8 @@ import TabItem from '@theme/TabItem';
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# ステップ 1：pangolin v0.3.0 CLI をインストール（導入済みなら省略可）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
+# ステップ 1：pangolin v0.6.0 CLI をインストール（導入済みなら省略可）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
 
 # ステップ 2：独立プロジェクト bookstore を生成
 pangolin new bookstore --template modular-monolith
@@ -42,8 +42,8 @@ go test ./...
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# ステップ 1：pangolin v0.3.0 CLI をインストール（導入済みなら省略可）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.5.1
+# ステップ 1：pangolin v0.6.0 CLI をインストール（導入済みなら省略可）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
 
 # ステップ 2：独立プロジェクト bookstore を生成
 pangolin new bookstore --template modular-monolith
@@ -56,9 +56,9 @@ go test ./...
 </TabItem>
 </Tabs>
 
-`Created bookstore profile tenant-only runtime 0.5.1` とテスト成功の出力が表示されるはずです。以降のコマンドはすべて自分の **`bookstore`** ディレクトリ内で実行します。
+`Created bookstore profile tenant-only runtime 0.6.0` とテスト成功の出力が表示されるはずです。以降のコマンドはすべて自分の **`bookstore`** ディレクトリ内で実行します。
 
-> **マネージド Runtime Bundle について**：`pangolin new` が生成するプロジェクトには、CLI と同バージョン（`0.3.0`）の `framework/` バンドルと `runtime-manifest.json` ハッシュマニフェストが同梱され、再現可能なオフラインビルドと整合性検証を保証します。将来のアップグレードには必ず [安全なアップグレードワークフロー](../reference/upgrading.md)（`pangolin upgrade`）を使用し、一部ファイルだけを手動で差し替えないでください。
+> **マネージド Runtime Bundle について**：`pangolin new` が生成するプロジェクトには、CLI と同バージョン（`0.6.0`）の `framework/` バンドルと `runtime-manifest.json` ハッシュマニフェストが同梱され、再現可能なオフラインビルドと整合性検証を保証します。将来のアップグレードには必ず [安全なアップグレードワークフロー](../reference/upgrading.md)（`pangolin upgrade`）を使用し、一部ファイルだけを手動で差し替えないでください。
 
 ---
 

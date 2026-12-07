@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
@@ -40,6 +41,8 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	"github.com/pangolin-framework/pangolin/modules/processmanager"
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
+	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
+	pkdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	shdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
@@ -148,6 +151,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"processmanager":   pmdb.MigrationsFor(dialect.Engine),
 		"definitions":      defdb.MigrationsFor(dialect.Engine),
 		"tenantdb":         tdbstore.MigrationsFor(dialect.Engine),
+		"pubkeyauth":       pkdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -178,8 +182,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "processmanager", DependsOn: []string{"sharelink"}, Directory: "processmanager"},
 		{Module: "definitions", DependsOn: []string{"sharelink"}, Directory: "definitions"},
 		{Module: "tenantdb", DependsOn: []string{"sharelink"}, Directory: "tenantdb"},
+		{Module: "pubkeyauth", DependsOn: []string{"sharelink"}, Directory: "pubkeyauth"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4800035, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4900002, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -1095,6 +1100,122 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		t.Fatalf("[%s] auditMgr.VerifyChain: %+v err=%v", h.Name, chainRep, err)
 	}
 
+	// 17b. v0.6.0 audit ExtraProperties + indexed record_attributes + multi-action + keyset cursor across all 3 DBs
+	auditExtMgr, err := audit.NewManager(h.AuthorityDB, dialect,
+		audit.WithHashChain(true),
+		audit.WithIndexedProperties("credential_id", "source"),
+	)
+	if err != nil {
+		t.Fatalf("[%s] auditExtMgr: %v", h.Name, err)
+	}
+	for _, ev := range []struct{ act, cid, src string }{
+		{"port.role.grant", "pk_port_1", "claim"},
+		{"port.role.revoke", "pk_port_1", "manual"},
+	} {
+		if _, err := auditExtMgr.Record(aliceCtx, audit.Record{
+			Action: ev.act, Resource: "user:bob", Result: "ok", Trace: "tr-v060",
+			Extra: domain.NewExtraProperties(map[string]any{"credential_id": ev.cid, "source": ev.src}),
+		}); err != nil {
+			t.Fatalf("[%s] auditExtMgr.Record %s: %v", h.Name, ev.act, err)
+		}
+	}
+	extPage, err := auditExtMgr.Query(aliceCtx, audit.QueryFilter{
+		Actions:    []string{"port.role.grant", "port.role.revoke"},
+		Attributes: map[string]string{"credential_id": "pk_port_1"},
+		Limit:      1,
+		Order:      audit.OrderDesc,
+	})
+	if err != nil || extPage.Total != 2 || len(extPage.Records) != 1 || extPage.NextCursor == "" {
+		t.Fatalf("[%s] auditExtMgr Query page 1: %+v err=%v", h.Name, extPage, err)
+	}
+	extPage2, err := auditExtMgr.Query(aliceCtx, audit.QueryFilter{
+		Actions:    []string{"port.role.grant", "port.role.revoke"},
+		Attributes: map[string]string{"credential_id": "pk_port_1"},
+		Limit:      1,
+		Order:      audit.OrderDesc,
+		Cursor:     extPage.NextCursor,
+	})
+	if err != nil || len(extPage2.Records) != 1 || extPage2.NextCursor != "" {
+		t.Fatalf("[%s] auditExtMgr Query page 2: %+v err=%v", h.Name, extPage2, err)
+	}
+	if chainRep2, err := auditExtMgr.VerifyChain(ctx, tenantID); err != nil || !chainRep2.Valid {
+		t.Fatalf("[%s] auditExtMgr VerifyChain: %+v err=%v", h.Name, chainRep2, err)
+	}
+
+	// 17c. v0.6.0 modules/pubkeyauth/database (4900001: Out-of-Band Enrollment + RFC 10027 Confirm + Challenge/HTTP Signing + ImportKey + Rotate + Revoke)
+	pkStore, err := pkdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] pkdb.NewStore: %v", h.Name, err)
+	}
+	pkSvc, err := pubkeyauth.NewService(pubkeyauth.Config{
+		Store: pkStore,
+		Protocol: pubkeyauth.Protocol{
+			Audience:        "https://port.example.com",
+			ChallengeDomain: "port-device-key-challenge-v2",
+			RequestDomain:   "port-device-key-request-v1",
+			Headers: pubkeyauth.HeaderNames{
+				KeyID:     "X-Port-Key-Id",
+				Challenge: "X-Port-Challenge",
+				Signature: "X-Port-Signature",
+			},
+		},
+		MaxConfirmAttempts: 3,
+	})
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth.NewService: %v", h.Name, err)
+	}
+	pkPub1, pkPriv1, _ := ed25519.GenerateKey(rand.Reader)
+	pkEnr, err := pkSvc.StartEnrollment(ctx, pubkeyauth.StartEnrollmentRequest{
+		TenantID: tenantID, PublicKey: pkPub1, Hostname: "port-cli", Label: "Laptop", RegisteredFrom: "198.51.100.2", RegisteredFromTrusted: true,
+	})
+	if err != nil || pkEnr.Status != pubkeyauth.StatusPending {
+		t.Fatalf("[%s] pubkeyauth StartEnrollment: %+v err=%v", h.Name, pkEnr, err)
+	}
+	pkAppr, err := pkSvc.ApproveEnrollment(aliceCtx, nil, pubkeyauth.ApproveEnrollmentRequest{
+		Handle: pkEnr.Handle, RequireConfirmCode: true,
+	})
+	if err != nil || pkAppr.Status != pubkeyauth.StatusAwaitingConfirmation || pkAppr.ConfirmCode == "" {
+		t.Fatalf("[%s] pubkeyauth ApproveEnrollment: %+v err=%v", h.Name, pkAppr, err)
+	}
+	if _, err := pkSvc.ConfirmEnrollment(ctx, pkEnr.Handle, "WRONG-CODE"); !errors.Is(err, pubkeyauth.ErrInvalidCode) {
+		t.Fatalf("[%s] pubkeyauth wrong confirm: %v", h.Name, err)
+	}
+	pkConf, err := pkSvc.ConfirmEnrollment(ctx, pkEnr.Handle, pkAppr.ConfirmCode)
+	if err != nil || pkConf.Status != pubkeyauth.StatusApproved {
+		t.Fatalf("[%s] pubkeyauth ConfirmEnrollment: %+v err=%v", h.Name, pkConf, err)
+	}
+	pkCh1, err := pkSvc.IssueChallenge(ctx, pkConf.KeyID)
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth IssueChallenge: %v", h.Name, err)
+	}
+	pkWSReq := httptest.NewRequest(http.MethodGet, "/v1/connect", nil)
+	if err := pkSvc.Protocol().SignChallengeRequest(pkWSReq, pkConf.KeyID, pkCh1.Challenge, pkPriv1); err != nil {
+		t.Fatalf("[%s] pubkeyauth SignChallengeRequest: %v", h.Name, err)
+	}
+	if _, _, err := pkSvc.VerifyChallengeRequest(ctx, pkWSReq); err != nil {
+		t.Fatalf("[%s] pubkeyauth VerifyChallengeRequest: %v", h.Name, err)
+	}
+	pkCh2, err := pkSvc.IssueChallenge(ctx, pkConf.KeyID)
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth IssueChallenge 2: %v", h.Name, err)
+	}
+	pkAPIReq := httptest.NewRequest(http.MethodPost, "/v1/admin/ping", bytes.NewReader([]byte(`{"ok":true}`)))
+	if err := pkSvc.Protocol().SignHTTPRequest(pkAPIReq, pkConf.KeyID, pkCh2.Challenge, pkPriv1); err != nil {
+		t.Fatalf("[%s] pubkeyauth SignHTTPRequest: %v", h.Name, err)
+	}
+	if _, _, err := pkSvc.VerifyHTTPRequest(ctx, pkAPIReq); err != nil {
+		t.Fatalf("[%s] pubkeyauth VerifyHTTPRequest: %v", h.Name, err)
+	}
+	pkPub2, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := pkSvc.ImportKey(aliceCtx, nil, pubkeyauth.ImportKeyRequest{
+		PublicKey: pkPub2, Hostname: "manual-box", Label: "Imported",
+	}); err != nil {
+		t.Fatalf("[%s] pubkeyauth ImportKey: %v", h.Name, err)
+	}
+	if err := pkSvc.RevokeKey(aliceCtx, nil, pkConf.KeyID); err != nil {
+		t.Fatalf("[%s] pubkeyauth RevokeKey: %v", h.Name, err)
+	}
+
 	// 18. Neutral platform/jobs/database CronStore (4700005: idempotent dispatch & watermark)
 	cronStore, err := jobsdb.NewCronStore(h.AuthorityDB, dialect)
 	if err != nil {
@@ -1565,7 +1686,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		for err := range auditErrs {
 			t.Fatalf("[%s] concurrent auditMgr.Record failed: %v", h.Name, err)
 		}
-		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid || rep.VerifiedCount != 14 {
+		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid || rep.VerifiedCount != 18 {
 			t.Fatalf("[%s] VerifyChain after concurrent writes: %+v err=%v", h.Name, rep, err)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -1578,8 +1699,16 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		}
 		sink := &portArchiveSink{blobs: map[string][]byte{}}
 		archRes, err := auditMgr.ArchiveBefore(ctx, tenantID, archiveCutoff, sink)
-		if err != nil || archRes.ArchivedCount != 14 {
+		if err != nil || archRes.ArchivedCount != 18 {
 			t.Fatalf("[%s] auditMgr.ArchiveBefore: %+v err=%v", h.Name, archRes, err)
+		}
+		var orphanAttrs int
+		if err := h.AdminDB.QueryRowContext(ctx, fmt.Sprintf(
+			"SELECT COUNT(*) FROM %s a LEFT JOIN %s r ON r.id = a.record_id WHERE r.id IS NULL",
+			dialect.Table("pangolin_audit", "record_attributes"),
+			dialect.Table("pangolin_audit", "records"),
+		)).Scan(&orphanAttrs); err != nil || orphanAttrs != 0 {
+			t.Fatalf("[%s] orphan audit record_attributes after archive = %d err=%v", h.Name, orphanAttrs, err)
 		}
 		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid {
 			t.Fatalf("[%s] VerifyChain after ArchiveBefore: %+v err=%v", h.Name, rep, err)

@@ -208,4 +208,4 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 
 ## 次のステップ
 
-- CLI ツールやデスクトップ向けにパスワードレスの Ed25519 デバイス認証を組みたい場合は **[デバイス鍵ログイン](device-login.md)** へ進みましょう。
+- CLI ツールやデスクトップ向けにパスワードレスの Ed25519 公開鍵認証を組みたい場合は **[公開鍵アウトオブバンド認証（`modules/pubkeyauth`）](pubkey-auth.md)** へ進みましょう。

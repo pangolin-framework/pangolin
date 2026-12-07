@@ -47,7 +47,7 @@ func TestAuditChainAndPlainCoverageEdges(t *testing.T) {
 		t.Fatal("NewRecorder dialect")
 	}
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(audit.ChainMigrationsFor(eng), "."); err != nil || len(entries) != 2 {
+		if entries, err := fs.ReadDir(audit.ChainMigrationsFor(eng), "."); err != nil || len(entries) != 3 {
 			t.Fatalf("ChainMigrationsFor(%s): %v %v", eng, entries, err)
 		}
 		wantBase := 1

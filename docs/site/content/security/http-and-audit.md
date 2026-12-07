@@ -115,3 +115,84 @@ getBook, err := transport.QueryEndpoint(endpoints, func(ctx context.Context, in 
 - **`audit.Manager`**：啟用 `audit.WithHashChain(true)` 後於同一交易鎖定租戶鏈頭並串接 SHA-256 雜湊鏈（跨 PostgreSQL／MySQL 8.4／SQLite，SQLite 搭配 `_txlock=immediate` 保序）；呼叫 `VerifyChain` 可立即偵測任何列篡改或序號缺口。
 - **先驗證再刪除歸檔（`ArchiveBefore`）**：將超期紀錄寫出至 `ArchiveSink` 後**先讀回逐列校驗 SHA-256**，確認無誤才在同一交易內刪除舊列並寫入銜接雜湊鏈的邊界錨點事件。
 - **查詢／匯出與自我稽核**：`Query`、`Export`（`jsonl`／`csv`）與 `platform/audit/http` 自動以短時間窗去重記錄稽核讀取行為，避免分頁翻查造成稽核風暴。
+
+---
+
+## 結構化擴充屬性、索引屬性表、遊標分頁與可插拔雜湊器
+
+:::tip[New in v0.6.0]
+`v0.6.0` 在不破壞既有關聯表結構且不寫死業務欄位的前提下，為 `platform/audit` 與 `platform/audit/http` 新增四層正交擴充機制與附加遷移 **`4900002_audit_v060.sql`**（含於 `audit.ChainMigrationsFor(engine)`，跨 PostgreSQL／MySQL 8.4／SQLite）：
+:::
+
+1. **核心層（`Record.Extra` + `domain.ExtraProperties` + 安全防護）**：
+   - `audit.Record` 與 `audit.StoredRecord` 實作 `domain.HasExtraProperties`，沿用框架標準 `domain.ExtraProperties` 與 `domain.ExtensionManager`（實體鍵 `audit.ExtensionEntityType = "audit.record"`，透過 `audit.WithExtensionManager` 套用預設值與驗證規則）。
+   - 內建 **fail-closed 敏感鍵防護**：預設拒絕 `password`、`secret`、`token`、`authorization`、`cookie`、`private_key`、`api_key`、`bearer ` 值等敏感資料（回傳 `audit.ErrSensitiveExtraKey`），支援以 `WithSensitiveKeys` 擴充禁止清單、以 `WithExtraRedactor` 改為主動遮罩或剔除，以及 `WithMaxExtraBytes`（預設 64 KiB）與深度限制防爆載。
+   - 支援 `WithEnricher` 於驗證與雜湊前自 `context.Context` 自動補齊請求來源、用戶端版本或主體屬性；亦支援同交易 `WithWriteHook` 寫入自訂附屬表（回錯即回滾整筆稽核交易）。
+2. **索引與查詢／匯出層（跨三庫 `record_attributes` + Keyset 遊標）**：
+   - 透過 `audit.WithIndexedProperties("credential_id", "target_type", ...)` 宣告欲加速查詢的頂層擴充鍵，寫入稽核當下即於同一交易抽出至跨三庫 B-Tree 索引表 `pangolin_audit_record_attributes`（`ArchiveBefore` 歸檔刪除舊列時會同步清理，不留孤兒列）。
+   - `QueryFilter` 新增多動作篩選 `Actions []string`（支援重複參數或逗號分隔）、屬性精確篩選 `Attributes map[string]string`、單調 `seq` Keyset 遊標 `Cursor` 與排序方向 `Order`（`audit.OrderDesc`／`audit.OrderAsc`），並與 `Offset` 互斥防混用。
+   - 新增 `ExportWithCursor`（回傳 `nextCursor` 供大資料量穩定翻頁匯出）與 `WithCSVExtraColumns(...)`（將指定擴充鍵輸出為經過公式注入中和的 CSV 欄位）。
+3. **可插拔雜湊鏈層（`pangolin-audit-v3` 與歷史雜湊相容）**：
+   - 當 `Record.Extra` 為空時，`ComputeEntryHash` 與 `v0.5.1` 的 `pangolin-audit-v2` 維持**位元級一致**；當 `Extra` 非空時自動升版為 `pangolin-audit-v3` 並鎖入正規化排序 JSON。
+   - 對於承接既有機關／產品歷史雜湊鏈的部署，可透過 `WithEntryHasher`、`WithGenesisHash`（支援空字串 `""`）與 `WithLegacyVerifyHashers` 無縫對齊既有鏈格式與歷史紀錄驗鏈。
+4. **HTTP 層自訂選項（`platform/audit/http`）**：
+   - `audithttp.NewHandler(mgr, authz, ...)` 支援 `WithNextCursorHeader`（預設 `X-Audit-Next-Cursor`）、`WithActionQueryParam`（如支援 `event_type` 查詢參數）、`WithFilterParser`（把自訂 Query Param 映射進 `filter.Attributes`）與 `WithRecordProjector`（自訂 JSON／JSONL 輸出視圖）。
+
+```go title="v0.6.0：組裝含擴充屬性、索引表、敏感鍵防護、遊標與 HTTP 選項的 Audit Manager ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"strings"
+
+	"github.com/pangolin-framework/pangolin/domain"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/audit"
+	audithttp "github.com/pangolin-framework/pangolin/platform/audit/http"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupExtendedAudit(db *sql.DB, dialect dbport.Dialect, authz policy.Authorizer) (*audit.Manager, http.Handler, error) {
+	extMgr := domain.NewExtensionManager()
+	extMgr.Define(audit.ExtensionEntityType, domain.PropertyDef{
+		Name: "credential_id",
+		Type: domain.PropString,
+	})
+
+	mgr, err := audit.NewManager(db, dialect,
+		audit.WithHashChain(true),
+		audit.WithExtensionManager(extMgr),
+		audit.WithIndexedProperties("credential_id", "client_kind"),
+		audit.WithEnricher(func(_ context.Context, r *audit.Record) error {
+			if _, ok := r.Extra.Get("client_kind"); !ok {
+				r.Extra.Set("client_kind", "cli")
+			}
+			return nil
+		}),
+		audit.WithCSVExtraColumns("credential_id", "client_kind"),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	handler, err := audithttp.NewHandler(mgr, authz,
+		audithttp.WithNextCursorHeader("X-Audit-Next-Cursor"),
+		audithttp.WithActionQueryParam("action", "event_type"),
+		audithttp.WithFilterParser(func(r *http.Request, f *audit.QueryFilter) error {
+			if cid := strings.TrimSpace(r.URL.Query().Get("credential_id")); cid != "" {
+				if f.Attributes == nil {
+					f.Attributes = map[string]string{}
+				}
+				f.Attributes["credential_id"] = cid
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mgr, handler, nil
+}
+```

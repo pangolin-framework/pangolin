@@ -107,6 +107,17 @@
 
 ---
 
+## `v0.6.0` — 公鑰帶外認證標準化與稽核四層正交擴充
+
+**主題**：新增嚴格遵循 **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment**（RFC 10027 Section 6.1.16）的 `modules/pubkeyauth` 取代作廢的舊版 `modules/deviceauth`，並以通用四層正交架構擴充 `platform/audit` 與 `platform/audit/http`。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`）** | 帶外註冊不回傳確認碼、瀏覽器核准依帳號政策於核准當下產生一次性確認碼（`awaiting_confirmation` → `ConfirmEnrollment` + `*InvalidCodeError{AttemptsLeft}`）、手動公鑰匯入（`ImportKey`）、可設定 `Protocol`（Audience / Domain Tag / 3 標頭 / 編碼）、先驗簽再原子消耗單次 32-byte Challenge、雙重證明輪換、`security/identity.PublicKeyKind`；舊版 `modules/deviceauth` 宣告作廢 | **100% 自建（純 stdlib `crypto/ed25519`）**，跨三資料庫遷移 `4900001_pubkeyauth.sql` | 已交付（`v0.6.0`） |
+| **稽核四層正交擴充（`platform/audit` + `platform/audit/http`）** | `Record.Extra`（`domain.ExtraProperties` + `ExtensionManager`）、fail-closed 敏感鍵防護與 `WithExtraRedactor`、`WithEnricher`、同交易 `WithWriteHook`、跨三庫 B-Tree 索引表 `record_attributes`（`WithIndexedProperties`）、多動作 `Actions[]`／`Attributes`／Keyset `Cursor`/`Order`、`ExportWithCursor`、`WithCSVExtraColumns`、`pangolin-audit-v3`、可插拔 `WithEntryHasher`/`WithGenesisHash`/`WithLegacyVerifyHashers`，以及 `platform/audit/http` 自訂標頭／參數／投影選項 | **100% 自建（純 stdlib + `domain.ExtraProperties`）**，附加遷移 `4900002_audit_v060.sql` | 已交付（`v0.6.0`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。
