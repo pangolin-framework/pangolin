@@ -148,7 +148,7 @@ extractor := transport.OneCredential(
 
 ## 4. 擴充 MFA、OIDC 與 Device Login 的狀態邊界
 
-panGOlin 在底層提供多步驟登入協定的狀態契約，並自 `v0.3.0` 起附帶完整的[內建認證模組](auth-modules/overview.md)（`modules/identity` TOTP、`modules/identity/oidc`、`modules/apikey`、`modules/deviceauth`）；若你需要自建其他外部協定，可直接使用以下狀態契約：
+panGOlin 在底層提供多步驟登入協定的狀態契約，並附帶完整的[內建認證模組](auth-modules/overview.md)（`modules/identity` TOTP、`modules/identity/oidc`、`modules/apikey`、v0.6.0 新增的 `modules/pubkeyauth` 公鑰帶外註冊與挑戰—回應認證，以及已於 v0.6.0 作廢的舊版 `modules/deviceauth`）；若你需要自建其他外部協定，可直接使用以下狀態契約：
 - 需要二次驗證（如 OTP）時回傳 `identity.StatusChallenge` → Pipeline 回傳 `ChallengeError`。
 - 等待外部核准（如 Device Login 輪詢）時回傳 `identity.StatusPending` → Pipeline 回傳 `PendingError`。
 - **兩者皆不會安裝可授權身分**；必須等到整個協定完成並回傳 `StatusAuthenticated` 才會安裝可信身分。

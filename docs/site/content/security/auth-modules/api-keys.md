@@ -212,4 +212,4 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 
 ## 下一步
 
-- 想為 CLI 工具或本機桌面端打造免密碼的 Ed25519 裝置登入與簽章管理 API？接著閱讀 **[裝置金鑰登入](device-login.md)**。
+- 想為 CLI 工具或本機桌面端打造免密碼的 Ed25519 公鑰帶外註冊與挑戰—回應認證？接著閱讀 **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`）](pubkey-auth.md)**。

@@ -13,6 +13,7 @@ import (
 	objectversioningdb "github.com/pangolin-framework/pangolin/modules/objectversioning/database"
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	processmanagerdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
+	pubkeyauthdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	sharelinkdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
 	webhookdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	workflowdb "github.com/pangolin-framework/pangolin/modules/workflow/database"
@@ -43,7 +44,7 @@ type MigrationSource struct {
 
 const (
 	MinMigrationVersion int64 = 3000001
-	MaxMigrationVersion int64 = 4800035
+	MaxMigrationVersion int64 = 4900002
 )
 
 // Migrate applies real framework migrations via migration.New(..., JoinFS(...)).
@@ -142,6 +143,10 @@ func DeviceAuthMigration(e database.Engine) MigrationSource {
 	return MigrationSource{Module: "deviceauth", DependsOn: []string{"tenancy"}, FS: deviceauthdb.MigrationsFor(e)}
 }
 
+func PubKeyAuthMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "pubkeyauth", DependsOn: []string{"tenancy"}, FS: pubkeyauthdb.MigrationsFor(e)}
+}
+
 func I18nMigration(e database.Engine) MigrationSource {
 	return MigrationSource{Module: "i18n", DependsOn: []string{"tenancy"}, FS: i18ndb.MigrationsFor(e)}
 }
@@ -225,5 +230,6 @@ func AllFrameworkMigrations(e database.Engine) []MigrationSource {
 		ProcessManagerMigration(e),
 		DefinitionsMigration(e),
 		TenantDBMigration(e),
+		PubKeyAuthMigration(e),
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -21,14 +22,21 @@ import (
 var ErrInvalid = errors.New("AUDIT_INVALID")
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,160}$`)
 
-// Record has no token, raw request, SQL, error text or arbitrary payload fields.
+// Record carries structured, validated audit metadata.
+// Core identifier fields remain strictly bounded; optional structured
+// extensions live in Extra (domain.ExtraProperties) guarded against sensitive
+// keys and size/depth abuse.
 type Record struct {
-	Action   string        `json:"action"`
-	Resource string        `json:"resource"`
-	Result   string        `json:"result"`
-	Trace    string        `json:"trace"`
-	Duration time.Duration `json:"duration_ns"`
+	Action   string                 `json:"action"`
+	Resource string                 `json:"resource"`
+	Result   string                 `json:"result"`
+	Trace    string                 `json:"trace"`
+	Duration time.Duration          `json:"duration_ns"`
+	Extra    domain.ExtraProperties `json:"extra_properties,omitzero"`
 }
+
+// GetExtraProperties implements domain.HasExtraProperties.
+func (r *Record) GetExtraProperties() *domain.ExtraProperties { return &r.Extra }
 
 func valid(r Record) bool {
 	return identifier.MatchString(r.Action) && identifier.MatchString(r.Resource) && identifier.MatchString(r.Result) && identifier.MatchString(r.Trace) && r.Duration >= 0
@@ -59,10 +67,38 @@ func (rec Recorder) Record(ctx context.Context, r Record) error {
 		return err
 	}
 	d := rec.Dialect.Effective()
+	if len(r.Extra.Keys()) == 0 {
+		query := fmt.Sprintf(
+			"INSERT INTO %s(id,tenant_id,scope_kind,scope_id,principal_kind,principal_id,action,resource,result,trace,duration_ns,at) VALUES(%s)",
+			d.Table("pangolin_audit", "records"),
+			d.Placeholders(1, 12),
+		)
+		_, err = ex.Exec(
+			ctx,
+			query,
+			rand.Text(),
+			b.Ref.TenantID,
+			b.Ref.Kind,
+			b.Ref.ID,
+			b.Principal.Kind,
+			b.Principal.ID,
+			r.Action,
+			r.Resource,
+			r.Result,
+			r.Trace,
+			int64(r.Duration),
+			database.TimestampParam(d, time.Now().UTC()),
+		)
+		return err
+	}
+	_, extraJSON, err := prepareExtraProperties(r.Extra, extraGuardConfig{})
+	if err != nil {
+		return err
+	}
 	query := fmt.Sprintf(
-		"INSERT INTO %s(id,tenant_id,scope_kind,scope_id,principal_kind,principal_id,action,resource,result,trace,duration_ns,at) VALUES(%s)",
+		"INSERT INTO %s(id,tenant_id,scope_kind,scope_id,principal_kind,principal_id,action,resource,result,trace,duration_ns,at,extra_properties) VALUES(%s)",
 		d.Table("pangolin_audit", "records"),
-		d.Placeholders(1, 12),
+		d.Placeholders(1, 13),
 	)
 	_, err = ex.Exec(
 		ctx,
@@ -79,6 +115,7 @@ func (rec Recorder) Record(ctx context.Context, r Record) error {
 		r.Trace,
 		int64(r.Duration),
 		database.TimestampParam(d, time.Now().UTC()),
+		extraJSON,
 	)
 	return err
 }
@@ -110,6 +147,15 @@ func NewSecurityLog(writer io.Writer, identity ...scope.IdentityReader) (*Securi
 func (l *SecurityLog) Write(ctx context.Context, r Record) error {
 	if ctx == nil || l == nil || !valid(r) {
 		return ErrInvalid
+	}
+	if len(r.Extra.Keys()) > 0 {
+		cleanExtra, _, err := prepareExtraProperties(r.Extra, extraGuardConfig{})
+		if err != nil {
+			return err
+		}
+		r.Extra = cleanExtra
+	} else {
+		r.Extra = domain.ExtraProperties{}
 	}
 	b, bound := scope.Current(ctx)
 	if !bound && l.identity != nil {

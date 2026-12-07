@@ -1,6 +1,6 @@
 ---
-title: Device Key Login (modules/deviceauth)
-sidebar_label: Device Key Login
+title: Device Key Login (modules/deviceauth, Deprecated)
+sidebar_label: Device Key Login (Deprecated)
 description: Complete guide to wiring panGOlin's modules/deviceauth—cross-3-DB migrations, browser approval URL + fingerprint verification, Challenge-Response, Ed25519 HTTP request signing middleware, CLI signing code, and dual-proof key rotation.
 ---
 
@@ -8,8 +8,10 @@ description: Complete guide to wiring panGOlin's modules/deviceauth—cross-3-DB
 >
 > **Recommended Prerequisites**: Read [Built-in Auth Modules Overview](overview.md) and [Accounts & Login](accounts.md) (browser approval requires a signed-in user).
 
-:::tip[New in v0.3.0]
-`modules/deviceauth` and `modules/deviceauth/database` are added in **v0.3.0** (inspired by `gh auth login` / `porthole`), built with 100% Go stdlib `crypto/ed25519` across **PostgreSQL, MySQL 8.4, and SQLite**.
+:::caution[Deprecated in v0.6.0]
+`modules/deviceauth` and `modules/deviceauth/database` are **deprecated as of v0.6.0** and retained only for backward compilation compatibility with v0.5.1. Do **not** adopt them in new deployments: their registration-time confirmation code direction and fixed 4-header timestamp/nonce format do not match **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment** or **RFC 10027 Section 6.1.16**.
+
+Migrate to **[Public-Key Challenge-Response Authentication with Out-of-Band Enrollment (`modules/pubkeyauth`)](pubkey-auth.md)**.
 :::
 
 ## How Device Key Login Works

@@ -4,7 +4,7 @@ sidebar_label: 內建認證模組
 description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 內建認證模組（帳號與登入、OIDC、API Key、裝置金鑰），並看懂四個模組如何共用同一條 security/identity.Pipeline。
 ---
 
-> **你在架構中的位置**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/deviceauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+> **你在架構中的位置**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
 >
 > **前置建議**：先閱讀[可擴充登入與身分驗證](../authentication.md)與[持久化金鑰庫（KeyRing）](../keyring.md)。
 
@@ -21,7 +21,7 @@ description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 
 | **一般人類使用者（密碼 / 瀏覽器 / App）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [帳號與登入（Identity）](accounts.md) |
 | **用 Google / 企業 SSO 登入的使用者** | `modules/identity/oidc`（獨立 Go 子模組） | `PrincipalUser` | `4400002_identity_oidc.sql` | [外部登入（OIDC）](oidc.md) |
 | **外部系統 / CI / 背景排程（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認證](api-keys.md) |
-| **開發者 CLI / 桌面端 / 邊緣裝置** | `modules/deviceauth` | `PrincipalUser` | `4600001_deviceauth.sql` | [裝置金鑰登入](device-login.md) |
+| **開發者 CLI / Daemon / 桌面端（公鑰挑戰—回應）** | `modules/pubkeyauth`（v0.6.0 新增，取代已作廢的 `modules/deviceauth`） | `PrincipalUser` | `4900001_pubkeyauth.sql` | [公鑰帶外註冊與挑戰—回應認證](pubkey-auth.md) |
 
 ---
 
@@ -38,7 +38,7 @@ HTTP 請求進來
   ├─ Authorization: Bearer <jwt>         ──► idSvc.AccessTokenVerifier()  (BearerKind)
   ├─ Cookie: pangolin_sid=<session>      ──► idSvc.SessionVerifier()      (SessionKind)
   ├─ X-API-Key: pgak_...                 ──► apiKeySvc                    (APIKeyKind)
-  └─ X-Device-Challenge: <id>.<sig>      ──► devSvc                       (DeviceKind)
+  └─ 公鑰挑戰憑證: <kid>.<ch>.<sig>      ──► pubKeySvc                    (PublicKeyKind)
   │
   ▼  security/identity.Pipeline.AuthenticateCredential(...)
   └─ 安裝不可變的 Principal 到 context.Context
@@ -56,8 +56,8 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/apikey"
-	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -67,7 +67,7 @@ import (
 func buildUnifiedAuthPipeline(
 	idSvc *modid.Service,
 	apiKeySvc *apikey.Service,
-	devSvc *deviceauth.Service,
+	pubKeySvc *pubkeyauth.Service,
 	baseAuthz policy.Authorizer,
 	mgr uow.UnitOfWorkManager,
 ) (*secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
@@ -76,7 +76,7 @@ func buildUnifiedAuthPipeline(
 		idSvc.AccessTokenVerifier(), // Kind: BearerKind
 		idSvc.SessionVerifier(),     // Kind: SessionKind
 		apiKeySvc,                   // Kind: APIKeyKind（*apikey.Service 直接實作 Verifier）
-		devSvc,                      // Kind: DeviceKind（*deviceauth.Service 直接實作 Verifier）
+		pubKeySvc,                   // Kind: PublicKeyKind（*pubkeyauth.Service 直接實作 Verifier）
 	)
 	if err != nil {
 		return nil, nil, nil, err
@@ -117,4 +117,4 @@ func buildUnifiedAuthPipeline(
 1. **[帳號與登入（`modules/identity`）](accounts.md)** — 註冊審核佇列、Argon2id 密碼、短效 JWT + 有狀態 Session、Refresh 防重放、TOTP 2FA、管理員代入與開箱即用 HTTP 端點。
 2. **[外部登入（`modules/identity/oidc`）](oidc.md)** — 獨立 Go 子模組安裝、Auth-Code + PKCE、動態加密 Provider、未綁定 `create`/`bind` HTTP 實作與群組角色同步。
 3. **[API Key 認證（`modules/apikey`）](api-keys.md)** — 建立者權限天花板、零停機輪換寬限期、`OnRevoked` 鉤子、到期提醒排程與完整 `Pipeline`／`Authorizer` 串接。
-4. **[裝置金鑰登入（`modules/deviceauth`）](device-login.md)** — 本機 Ed25519 金鑰對、瀏覽器核准 URL 與公鑰指紋、Challenge-Response、HTTP 簽章中介層與雙重證明金鑰輪換。
+4. **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`，v0.6.0 新增）](pubkey-auth.md)** — 本機 Ed25519 金鑰對、帶外註冊、RFC 10027 Section 6.1.16 反向確認碼、手動匯入公鑰、三標頭 NUL 分隔 Audience 綁定單次挑戰驗證與雙重證明金鑰輪換（取代已作廢的 [`modules/deviceauth`](device-login.md)）。

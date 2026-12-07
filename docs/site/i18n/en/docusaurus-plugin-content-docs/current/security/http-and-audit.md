@@ -115,3 +115,84 @@ Your security and entrypoint defenses are now in place! Next, move into event-dr
 - **`audit.Manager`**: with `audit.WithHashChain(true)`, atomically links every audit record per tenant into a deterministic SHA-256 chain across PostgreSQL, MySQL 8.4, and SQLite (`_txlock=immediate`); `VerifyChain` detects any row tampering or sequence gap.
 - **Verify-Before-Delete Archival (`ArchiveBefore`)**: exports records to `ArchiveSink`, reads them back to verify row-by-row SHA-256 integrity, and only then deletes archived rows and writes a chained boundary anchor in a single transaction.
 - **Query, Export & Self-Auditing**: `Query`, `Export` (`jsonl`/`csv`), and `platform/audit/http` record audit reads with short-window deduplication.
+
+---
+
+## Structured ExtraProperties, Indexed Attributes, Cursor Pagination & Pluggable Hashers
+
+:::tip[New in v0.6.0]
+`v0.6.0` adds four orthogonal extension layers to `platform/audit` and `platform/audit/http` via additive migration **`4900002_audit_v060.sql`** (bundled in `audit.ChainMigrationsFor(engine)` across PostgreSQL, MySQL 8.4, and SQLite) without hardcoding domain-specific columns into core audit tables:
+:::
+
+1. **Core Layer (`Record.Extra` + `domain.ExtraProperties` + Sensitive-Key Guard)**:
+   - `audit.Record` and `audit.StoredRecord` implement `domain.HasExtraProperties`, integrating directly with panGOlin's `domain.ExtraProperties` and `domain.ExtensionManager` (`audit.ExtensionEntityType = "audit.record"` via `audit.WithExtensionManager`).
+   - Built-in **fail-closed sensitive-key guard** rejects keys/values shaped like `password`, `secret`, `token`, `authorization`, `cookie`, `private_key`, `api_key`, or `bearer ` prefixes (`audit.ErrSensitiveExtraKey`). Customize via `WithSensitiveKeys`, switch to redaction/dropping via `WithExtraRedactor`, and bound payload size via `WithMaxExtraBytes` (default 64 KiB) and nesting depth limits.
+   - Register context-aware `WithEnricher` hooks (run before validation and hashing) and same-transaction `WithWriteHook` sidecar writers (any error rolls back the entire audit transaction).
+2. **Indexing, Query & Export Layer (Cross-3-DB `record_attributes` + Keyset Cursors)**:
+   - Declare queryable top-level extra keys with `audit.WithIndexedProperties("credential_id", "target_type", ...)`. Scalar values are indexed in the same transaction into the cross-DB B-Tree table `pangolin_audit_record_attributes` (and cleaned automatically during `ArchiveBefore` with zero orphan rows).
+   - `QueryFilter` adds multi-action `Actions []string`, exact attribute filtering `Attributes map[string]string`, monotonic `seq` keyset `Cursor`, and `Order` (`audit.OrderDesc` / `audit.OrderAsc`), mutually exclusive with `Offset`.
+   - Use `ExportWithCursor` for stable paginated exports and `WithCSVExtraColumns(...)` to append formula-sanitized extra columns to CSV output.
+3. **Pluggable Hash-Chain Layer (`pangolin-audit-v3` & Legacy Chain Interop)**:
+   - When `Record.Extra` is empty, `ComputeEntryHash` stays bit-for-bit identical to `v0.5.1` (`pangolin-audit-v2`); when non-empty, it upgrades to `pangolin-audit-v3` committing to canonical key-sorted JSON.
+   - Deployments migrating pre-existing hash chains can plug in `WithEntryHasher`, `WithGenesisHash` (including `""`), and `WithLegacyVerifyHashers`.
+4. **HTTP Customization Layer (`platform/audit/http`)**:
+   - `audithttp.NewHandler(mgr, authz, ...)` supports `WithNextCursorHeader` (default `X-Audit-Next-Cursor`), `WithActionQueryParam` (e.g., `event_type`), `WithFilterParser` (mapping query parameters into `filter.Attributes`), and `WithRecordProjector` (custom JSON/JSONL response views).
+
+```go title="v0.6.0: Configure Audit Manager with ExtraProperties, Indexed Attributes, Cursor & HTTP Options ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"strings"
+
+	"github.com/pangolin-framework/pangolin/domain"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/audit"
+	audithttp "github.com/pangolin-framework/pangolin/platform/audit/http"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupExtendedAudit(db *sql.DB, dialect dbport.Dialect, authz policy.Authorizer) (*audit.Manager, http.Handler, error) {
+	extMgr := domain.NewExtensionManager()
+	extMgr.Define(audit.ExtensionEntityType, domain.PropertyDef{
+		Name: "credential_id",
+		Type: domain.PropString,
+	})
+
+	mgr, err := audit.NewManager(db, dialect,
+		audit.WithHashChain(true),
+		audit.WithExtensionManager(extMgr),
+		audit.WithIndexedProperties("credential_id", "client_kind"),
+		audit.WithEnricher(func(_ context.Context, r *audit.Record) error {
+			if _, ok := r.Extra.Get("client_kind"); !ok {
+				r.Extra.Set("client_kind", "cli")
+			}
+			return nil
+		}),
+		audit.WithCSVExtraColumns("credential_id", "client_kind"),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	handler, err := audithttp.NewHandler(mgr, authz,
+		audithttp.WithNextCursorHeader("X-Audit-Next-Cursor"),
+		audithttp.WithActionQueryParam("action", "event_type"),
+		audithttp.WithFilterParser(func(r *http.Request, f *audit.QueryFilter) error {
+			if cid := strings.TrimSpace(r.URL.Query().Get("credential_id")); cid != "" {
+				if f.Attributes == nil {
+					f.Attributes = map[string]string{}
+				}
+				f.Attributes["credential_id"] = cid
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mgr, handler, nil
+}
+```

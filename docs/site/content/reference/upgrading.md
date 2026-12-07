@@ -12,6 +12,20 @@ import TabItem from '@theme/TabItem';
 
 ---
 
+## 從 `v0.5.1` 升級至 `v0.6.0`：公鑰帶外認證新模組與稽核四層正交擴充
+
+:::tip[New in v0.6.0]
+`v0.6.0` 新增標準化的 **`modules/pubkeyauth`**（Public-Key Challenge-Response Authentication with Out-of-Band Enrollment + RFC 10027 Section 6.1.16 反向確認碼）、宣告舊版 **`modules/deviceauth`** 作廢，並以四層正交擴充強化 **`platform/audit`** 與 **`platform/audit/http`**。所有既有 `3000001`–`4800035` 遷移維持不可變，新功能以附加遷移 **`4900001_pubkeyauth.sql`** 與 **`4900002_audit_v060.sql`** 交付。
+:::
+
+| 領域 | `v0.6.0` 變更重點 | 升級注意 |
+|---|---|---|
+| **公鑰帶外註冊與挑戰—回應認證**（`modules/pubkeyauth`、`modules/pubkeyauth/database`、`security/identity`） | 新設獨立認證模組，嚴格實作 Public-Key Challenge-Response Authentication with Out-of-Band Enrollment：註冊期不回傳確認碼、瀏覽器核准依政策於核准當下產生一次性確認碼（`awaiting_confirmation` → `ConfirmEnrollment`）、手動匯入公鑰（`ImportKey`）、可設定 `Protocol`（Audience / Domain Tag / 3 標頭 / 編碼）、先驗 Ed25519 簽章再原子消耗單次 32-byte Challenge、雙重證明輪換與 `security/identity.PublicKeyKind` | 啟用者套用 **`4900001_pubkeyauth.sql`**；`migration.New` 上限保持 `5000000` |
+| **舊版裝置認證模組作廢**（`modules/deviceauth`、`modules/deviceauth/database`） | 標註 Go `// Deprecated:` 與文件棄用警語；保留套件與既有測試以確保自 `v0.5.1` 平滑編譯升級，不再新增功能 | 新專案與既有部署請改遷至 [`modules/pubkeyauth`](../security/auth-modules/pubkey-auth.md) |
+| **稽核四層正交擴充**（`platform/audit`、`platform/audit/http`） | `Record.Extra` 整合 `domain.ExtraProperties` 與 `ExtensionManager`、fail-closed 敏感鍵防護與 `WithExtraRedactor`、`WithEnricher`、`WithWriteHook`、跨三庫 B-Tree 索引表 `record_attributes`（`WithIndexedProperties`）、`Actions[]`／`Attributes`／`seq` Keyset `Cursor`/`Order`、`ExportWithCursor`、`WithCSVExtraColumns`、`pangolin-audit-v3`（空 `Extra` 與 `v2` 位元級一致）、`WithEntryHasher`/`WithGenesisHash`/`WithLegacyVerifyHashers`，以及 `platform/audit/http` 自訂標頭／參數／投影選項 | 啟用 `audit.Manager` 的部署套用 **`4900002_audit_v060.sql`**（已收錄於 `audit.ChainMigrationsFor(engine)`）；`audit.Migrations` 維持 `3000002` 不變 |
+
+---
+
 ## 從 `v0.5.0` 升級至 `v0.5.1`：安全與正確性強化補丁與附加遷移
 
 :::tip[New in v0.5.1]

@@ -12,6 +12,20 @@ This guide corresponds to **panGOlin v0.5.1** (earlier `v0.4.0`, `v0.3.0`, `v0.2
 
 ---
 
+## Upgrading from `v0.5.1` to `v0.6.0`: `modules/pubkeyauth` & Four-Layer Audit Extensions
+
+:::tip[New in v0.6.0]
+`v0.6.0` introduces **`modules/pubkeyauth`** (Public-Key Challenge-Response Authentication with Out-of-Band Enrollment following RFC 10027 Section 6.1.16), formally deprecates legacy **`modules/deviceauth`**, and extends **`platform/audit`** and **`platform/audit/http`** with four orthogonal extension layers. All existing `3000001`–`4800035` migrations remain strictly immutable; new schemas ship as additive migrations **`4900001_pubkeyauth.sql`** and **`4900002_audit_v060.sql`**.
+:::
+
+| Area | `v0.6.0` Highlights | Upgrade Notes |
+|---|---|---|
+| **Public-Key Challenge-Response Auth with Out-of-Band Enrollment** (`modules/pubkeyauth`, `modules/pubkeyauth/database`, `security/identity`) | New standalone auth module implementing out-of-band Ed25519 enrollment with NO code at registration, approval-time confirmation code generation (`awaiting_confirmation` → `ConfirmEnrollment` with typed `*InvalidCodeError{AttemptsLeft}`), manual key import (`ImportKey`), configurable `Protocol` (Audience / Domain Tags / 3 headers / encodings), verify-before-consume single-use 32-byte challenges, audience-bound dual-proof rotation, and `security/identity.PublicKeyKind` | Apply **`4900001_pubkeyauth.sql`** when adopting `modules/pubkeyauth` |
+| **Legacy Device Auth Deprecation** (`modules/deviceauth`, `modules/deviceauth/database`) | Marked `// Deprecated:` in Go docstrings and documentation; retained compiling with tests for `v0.5.1` compatibility with no further feature work | Migrate new and existing deployments to [`modules/pubkeyauth`](../security/auth-modules/pubkey-auth.md) |
+| **Four-Layer Audit Extensions** (`platform/audit`, `platform/audit/http`) | `Record.Extra` built on `domain.ExtraProperties` + `ExtensionManager`, fail-closed sensitive-key guard + `WithExtraRedactor`, `WithEnricher`, same-tx `WithWriteHook`, cross-3-DB B-Tree index table `record_attributes` (`WithIndexedProperties`), multi-action `Actions[]` / `Attributes` / `seq` keyset `Cursor` / `Order`, `ExportWithCursor`, `WithCSVExtraColumns`, `pangolin-audit-v3` (bit-identical `v2` when `Extra` is empty), `WithEntryHasher` / `WithGenesisHash` / `WithLegacyVerifyHashers`, and `platform/audit/http` header/query/projector options | Apply **`4900002_audit_v060.sql`** via `audit.ChainMigrationsFor(engine)`; base `audit.Migrations` stays frozen at `3000002` |
+
+---
+
 ## Upgrading from `v0.5.0` to `v0.5.1`: Security & Correctness Patch and Additive Migrations
 
 :::tip[New in v0.5.1]

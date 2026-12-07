@@ -115,3 +115,84 @@ getBook, err := transport.QueryEndpoint(endpoints, func(ctx context.Context, in 
 - **`audit.Manager`**：`audit.WithHashChain(true)` でテナント単位の SHA-256 ハッシュチェーンを同一トランザクション内で連結し（PostgreSQL／MySQL 8.4／SQLite 対応）、`VerifyChain` で改ざんや欠番を即座に検知します。
 - **検証後削除アーカイブ（`ArchiveBefore`）**：`ArchiveSink` への書き出し後に必ず読み戻して行単位の SHA-256 を照合し、検証成功後にのみ同一トランザクションで旧行削除と境界アンカー記録を行います。
 - **検索・エクスポートと自己監査**：`Query`・`Export`（`jsonl`／`csv`）・`platform/audit/http` は短時間窓の重複排除付きで監査ログ閲覧自体も記録します。
+
+---
+
+## 構造化拡張属性・インデックス属性テーブル・カーソルページネーション・プラガブルハッシュ
+
+:::tip[New in v0.6.0]
+`v0.6.0` では、コア監査テーブルに特定アプリ固有カラムを埋め込むことなく、`platform/audit` と `platform/audit/http` に 4 層の直交拡張機構と追加マイグレーション **`4900002_audit_v060.sql`**（`audit.ChainMigrationsFor(engine)` 同梱、PostgreSQL／MySQL 8.4／SQLite 対応）を追加しました：
+:::
+
+1. **コア層（`Record.Extra` + `domain.ExtraProperties` + 機密キー防御）**：
+   - `audit.Record` および `audit.StoredRecord` は `domain.HasExtraProperties` を実装し、フレームワーク標準の `domain.ExtraProperties` と `domain.ExtensionManager`（エンティティキー `audit.ExtensionEntityType = "audit.record"`、`audit.WithExtensionManager` で既定値適用と検証）をそのまま利用できます。
+   - **fail-closed 機密キー防御**を標準搭載し、`password`・`secret`・`token`・`authorization`・`cookie`・`private_key`・`api_key`・`bearer ` 値などを自動拒否します（`audit.ErrSensitiveExtraKey`）。`WithSensitiveKeys` による追加、`WithExtraRedactor` によるマスク／除去切替、`WithMaxExtraBytes`（既定 64 KiB）とネスト深度上限をサポートします。
+   - 検証・ハッシュ計算前に `context.Context` から属性を補完する `WithEnricher`、および同一トランザクションでサイドカーテーブルへ書き込む `WithWriteHook`（エラー時は監査トランザクション全体をロールバック）を提供します。
+2. **インデックス・検索・エクスポート層（3DB 共通 `record_attributes` + Keyset カーソル）**：
+   - `audit.WithIndexedProperties("credential_id", "target_type", ...)` で検索対象の上位キーを宣言すると、同一トランザクション内で 3DB 共通 B-Tree インデックステーブル `pangolin_audit_record_attributes` へ自動抽出されます（`ArchiveBefore` でのアーカイブ削除時も孤児行を残さず同期削除）。
+   - `QueryFilter` に複数アクション `Actions []string`、属性完全一致 `Attributes map[string]string`、単調増加 `seq` Keyset カーソル `Cursor`、並び順 `Order`（`audit.OrderDesc`／`audit.OrderAsc`）を追加（`Offset` との同時指定は不可）。
+   - ページネーション対応の `ExportWithCursor` と、数式インジェクション無害化済み拡張列を CSV に追加する `WithCSVExtraColumns(...)` を提供します。
+3. **プラガブルハッシュチェーン層（`pangolin-audit-v3` とレガシーチェーン互換）**：
+   - `Record.Extra` が空の場合は `v0.5.1` の `pangolin-audit-v2` と**ビット単位で完全一致**し、非空の場合は正規化ソート済み JSON をコミットする `pangolin-audit-v3` へ自動アップグレードします。
+   - 既存の監査ハッシュチェーンを引き継ぐ環境向けに `WithEntryHasher`、`WithGenesisHash`（空文字 `""` 対応）、`WithLegacyVerifyHashers` を提供します。
+4. **HTTP カスタマイズ層（`platform/audit/http`）**：
+   - `audithttp.NewHandler(mgr, authz, ...)` で `WithNextCursorHeader`（既定 `X-Audit-Next-Cursor`）、`WithActionQueryParam`（例：`event_type`）、`WithFilterParser`（クエリパラメータを `filter.Attributes` へ変換）、`WithRecordProjector`（JSON／JSONL 出力射影）を指定できます。
+
+```go title="v0.6.0：拡張属性・インデックス属性・カーソル・HTTP オプション付き Audit Manager の組み立て ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"strings"
+
+	"github.com/pangolin-framework/pangolin/domain"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/audit"
+	audithttp "github.com/pangolin-framework/pangolin/platform/audit/http"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupExtendedAudit(db *sql.DB, dialect dbport.Dialect, authz policy.Authorizer) (*audit.Manager, http.Handler, error) {
+	extMgr := domain.NewExtensionManager()
+	extMgr.Define(audit.ExtensionEntityType, domain.PropertyDef{
+		Name: "credential_id",
+		Type: domain.PropString,
+	})
+
+	mgr, err := audit.NewManager(db, dialect,
+		audit.WithHashChain(true),
+		audit.WithExtensionManager(extMgr),
+		audit.WithIndexedProperties("credential_id", "client_kind"),
+		audit.WithEnricher(func(_ context.Context, r *audit.Record) error {
+			if _, ok := r.Extra.Get("client_kind"); !ok {
+				r.Extra.Set("client_kind", "cli")
+			}
+			return nil
+		}),
+		audit.WithCSVExtraColumns("credential_id", "client_kind"),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	handler, err := audithttp.NewHandler(mgr, authz,
+		audithttp.WithNextCursorHeader("X-Audit-Next-Cursor"),
+		audithttp.WithActionQueryParam("action", "event_type"),
+		audithttp.WithFilterParser(func(r *http.Request, f *audit.QueryFilter) error {
+			if cid := strings.TrimSpace(r.URL.Query().Get("credential_id")); cid != "" {
+				if f.Attributes == nil {
+					f.Attributes = map[string]string{}
+				}
+				f.Attributes["credential_id"] = cid
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mgr, handler, nil
+}
+```

@@ -72,4 +72,8 @@ v0.3.0 新增身分認證、金鑰管理、權限／設定管理與 HTTP 治理�
 - `security/policy`（`Registry` / `GrantStore` / `Manager`）、`security/policy/database`（`4300001_permissions.sql`）與 `security/policy/http`：ABP 式權限定義、自訂角色、多 Provider Grant 與管理端 API；`tools/archguard` 支援 `DefinedPermissions` 靜態掃描。
 - `platform/settings`（加密設定、`WithLockedConfiguration`、`Inspect` 解析鏈、清單刪除前保護與跨節點重載）、`platform/settings/database`（`4300002_settings.sql`）與 `platform/settings/http`。
 - `tenancy`（`SingleTenant` Preset）與 `transport/http`（`ClientResolver`、`SecurityHeaders`、`SPAHandler`、`VersionedRouter` 與 `WithSingleTenant`）。
-- `modules/identity`（`database` `4400001_identity.sql` + `http`）、獨立子模組 `modules/identity/oidc`（`4400002_identity_oidc.sql`）、`modules/apikey`（`database` `4500001_apikey.sql`）與 `modules/deviceauth`（`database` `4600001_deviceauth.sql`）。
+- `modules/identity`（`database` `4400001_identity.sql` + `http`）、獨立子模組 `modules/identity/oidc`（`4400002_identity_oidc.sql`）、`modules/apikey`（`database` `4500001_apikey.sql`）與舊版 `modules/deviceauth`（`database` `4600001_deviceauth.sql`，已於 `v0.6.0` 宣告作廢）。
+
+v0.6.0 新增公鑰帶外認證模組與稽核四層正交擴充：
+- `modules/pubkeyauth` 與 `modules/pubkeyauth/database`（`4900001_pubkeyauth.sql`）：實作 **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment**（遵循 RFC 10027 Section 6.1.16 反向確認碼、手動公鑰匯入、可設定 3 標頭 NUL 分隔 Audience 綁定單次 Challenge 驗證與雙重證明輪換），搭配 `security/identity.PublicKeyKind`，取代已作廢的 `modules/deviceauth`。
+- `platform/audit`（附加遷移 `4900002_audit_v060.sql` 於 `ChainMigrationsFor`）與 `platform/audit/http`：新增 `domain.ExtraProperties` 整合、敏感鍵防護與 Redactor、`WithEnricher`、`WithWriteHook`、跨三庫 B-Tree 索引表 `record_attributes`、多動作與 Keyset 遊標查詢／匯出、`WithCSVExtraColumns`、可插拔雜湊鏈（`WithEntryHasher` / `WithGenesisHash` / `WithLegacyVerifyHashers`）與 HTTP 端點客製化選項。

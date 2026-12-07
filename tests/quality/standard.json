@@ -49,6 +49,7 @@
         "platform/ratelimit:FuzzRateLimitAllowAndLoginThrottle",
         "modules/identity:FuzzVerifyPasswordAndTOTP",
         "modules/deviceauth:FuzzVerifyHTTPRequestSignature",
+        "modules/pubkeyauth:FuzzVerifyChallengeAndHTTPRequest",
         "modules/serialnumber:FuzzCompileRenderAndStartRoundTrip",
         "modules/serialnumber:FuzzCounterKeyDistinct",
         "modules/objectversioning:FuzzCanonicalizeAndDiff",
@@ -78,8 +79,10 @@
         "modules/apikey:TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies",
         "modules/deviceauth:TestConfirmCodeRedactionAndBruteForceLockout",
         "modules/deviceauth:TestHigh11AuthzNilSelfServiceImpersonationCrossUserAndCrossTenantRevoke",
+        "modules/pubkeyauth:TestConfirmCodeRedactionBruteForceLockoutAndAttemptsLeft",
         "platform/audit:TestComputeEntryHashCanonicalCollisionAndBoundaryTamper",
         "platform/audit:TestVerifyChainMaxOpenOneAndTamperVectors",
+        "platform/audit:TestAuditExtraPropertiesSensitiveKeyGuardAndTamper",
         "modules/webhook:TestWebhookHardeningSSRFScopesLeaseAndConcurrency",
         "modules/workflow:TestW3_StepOnceCrossTenantAndCrossScopeDenied",
         "modules/workflow:TestW7_SameTenantDifferentScopeIsolation"
@@ -102,7 +105,9 @@
         "modules/identity:TestConcurrentTOTPReplayRace",
         "modules/apikey:TestAPIKeyConcurrentRotateCASAndNotifyExpiringRace",
         "modules/deviceauth:TestHigh12RotateKeyProofSwapReplayAndConcurrentCAS",
+        "modules/pubkeyauth:TestConcurrentEnrollmentConfirmationChallengeAndRotateKeyCAS",
         "platform/audit:TestAuditMonotonicTimestampPrefixArchiveAndConcurrency",
+        "platform/audit:TestAuditConcurrentExtraIndexedAttributesAndCursor",
         "platform/jobs:TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors",
         "modules/workflow:TestW5_ConcurrentPublishEventAndWaitForEventNoLostEvents"
       ]

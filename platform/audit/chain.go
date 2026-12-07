@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -92,26 +93,31 @@ func ChainMigrationsFor(engine dbport.Engine) fs.FS {
 	}
 }
 
-// StoredRecord represents one persisted audit record plus optional hash-chain metadata.
+// StoredRecord represents one persisted audit record plus optional extra
+// properties and hash-chain metadata.
 type StoredRecord struct {
-	ID            string    `json:"id"`
-	TenantID      string    `json:"tenant_id"`
-	ScopeKind     string    `json:"scope_kind"`
-	ScopeID       string    `json:"scope_id"`
-	PrincipalKind string    `json:"principal_kind"`
-	PrincipalID   string    `json:"principal_id"`
-	Action        string    `json:"action"`
-	Resource      string    `json:"resource"`
-	Result        string    `json:"result"`
-	Trace         string    `json:"trace"`
-	DurationNS    int64     `json:"duration_ns"`
-	At            time.Time `json:"at"`
-	Seq           int64     `json:"seq,omitempty"`
-	PrevHash      string    `json:"prev_hash,omitempty"`
-	EntryHash     string    `json:"entry_hash,omitempty"`
-	IsBoundary    bool      `json:"is_boundary,omitempty"`
-	BoundaryMeta  string    `json:"boundary_meta,omitempty"`
+	ID            string                 `json:"id"`
+	TenantID      string                 `json:"tenant_id"`
+	ScopeKind     string                 `json:"scope_kind"`
+	ScopeID       string                 `json:"scope_id"`
+	PrincipalKind string                 `json:"principal_kind"`
+	PrincipalID   string                 `json:"principal_id"`
+	Action        string                 `json:"action"`
+	Resource      string                 `json:"resource"`
+	Result        string                 `json:"result"`
+	Trace         string                 `json:"trace"`
+	DurationNS    int64                  `json:"duration_ns"`
+	At            time.Time              `json:"at"`
+	Extra         domain.ExtraProperties `json:"extra_properties,omitzero"`
+	Seq           int64                  `json:"seq,omitempty"`
+	PrevHash      string                 `json:"prev_hash,omitempty"`
+	EntryHash     string                 `json:"entry_hash,omitempty"`
+	IsBoundary    bool                   `json:"is_boundary,omitempty"`
+	BoundaryMeta  string                 `json:"boundary_meta,omitempty"`
 }
+
+// GetExtraProperties implements domain.HasExtraProperties.
+func (r *StoredRecord) GetExtraProperties() *domain.ExtraProperties { return &r.Extra }
 
 func writeLenPrefixed(h hash.Hash, s string) {
 	var lenBuf [8]byte
@@ -121,15 +127,23 @@ func writeLenPrefixed(h hash.Hash, s string) {
 }
 
 // ComputeEntryHash computes the deterministic SHA-256 hash-chain link for rec.
+// When rec.Extra is empty, the digest matches the v0.5.1 "pangolin-audit-v2"
+// canonical encoding bit-for-bit. When rec.Extra is non-empty, "pangolin-audit-v3"
+// commits to the canonical key-sorted JSON of rec.Extra as well.
 func ComputeEntryHash(seq int64, prevHash string, rec StoredRecord) string {
 	// Normalize timestamp to UTC microseconds so PostgreSQL, MySQL DATETIME(6),
 	// and SQLite produce bit-identical hashes across all 3 database engines.
 	// Canonical length-prefixed encoding guarantees injectivity even when
 	// arbitrary control bytes (such as \x1f or \x00) appear in identifiers,
-	// and commits to IsBoundary and BoundaryMeta as well.
+	// and commits to IsBoundary, BoundaryMeta, and ExtraProperties.
 	atMicros := rec.At.UTC().UnixMicro()
+	extraJSON := canonicalExtraJSON(rec.Extra)
 	h := sha256.New()
-	writeLenPrefixed(h, "pangolin-audit-v2")
+	if extraJSON == "" {
+		writeLenPrefixed(h, "pangolin-audit-v2")
+	} else {
+		writeLenPrefixed(h, "pangolin-audit-v3")
+	}
 	writeLenPrefixed(h, strconv.FormatInt(seq, 10))
 	writeLenPrefixed(h, prevHash)
 	writeLenPrefixed(h, rec.ID)
@@ -146,27 +160,35 @@ func ComputeEntryHash(seq int64, prevHash string, rec StoredRecord) string {
 	writeLenPrefixed(h, strconv.FormatInt(atMicros, 10))
 	writeLenPrefixed(h, strconv.FormatBool(rec.IsBoundary))
 	writeLenPrefixed(h, rec.BoundaryMeta)
+	if extraJSON != "" {
+		writeLenPrefixed(h, extraJSON)
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 // QueryFilter filters paginated audit queries within the active tenant/scope.
 type QueryFilter struct {
 	Action      string
+	Actions     []string
 	Resource    string
 	Result      string
 	PrincipalID string
+	Attributes  map[string]string
 	From        *time.Time
 	To          *time.Time
 	Limit       int
 	Offset      int
+	Cursor      string
+	Order       SortOrder
 }
 
 // QueryPage returns one page of matching audit records.
 type QueryPage struct {
-	Records []StoredRecord `json:"records"`
-	Total   int64          `json:"total"`
-	Limit   int            `json:"limit"`
-	Offset  int            `json:"offset"`
+	Records    []StoredRecord `json:"records"`
+	Total      int64          `json:"total"`
+	Limit      int            `json:"limit"`
+	Offset     int            `json:"offset"`
+	NextCursor string         `json:"next_cursor,omitempty"`
 }
 
 // ChainReport summarizes SHA-256 hash-chain integrity verification for a tenant.
@@ -209,6 +231,19 @@ type Manager struct {
 	SelfAuditDedup   time.Duration
 	Clock            func() time.Time
 
+	indexedProperties   []string
+	enrichers           []Enricher
+	extensionMgr        *domain.ExtensionManager
+	extraSensitiveKeys  map[string]struct{}
+	extraRedactor       ExtraRedactor
+	maxExtraBytes       int
+	writeHooks          []WriteHook
+	entryHasher         EntryHasher
+	legacyVerifyHashers []EntryHasher
+	customGenesis       string
+	hasCustomGenesis    bool
+	csvExtraColumns     []string
+
 	dedupMu   sync.Mutex
 	dedupSeen map[string]time.Time
 }
@@ -216,7 +251,7 @@ type Manager struct {
 // ManagerOption configures audit Manager.
 type ManagerOption func(*Manager)
 
-// WithHashChain enables SHA-256 hash chaining on RecordChained writes.
+// WithHashChain enables SHA-256 hash chaining on Record writes.
 func WithHashChain(enabled bool) ManagerOption {
 	return func(m *Manager) { m.HashChainEnabled = enabled }
 }
@@ -233,6 +268,115 @@ func WithManagerClock(now func() time.Time) ManagerOption {
 		if now != nil {
 			m.Clock = now
 		}
+	}
+}
+
+// WithIndexedProperties declares top-level ExtraProperties keys whose scalar
+// values are extracted into the cross-DB record_attributes B-Tree index table
+// inside the same transaction as the audit record write.
+func WithIndexedProperties(keys ...string) ManagerOption {
+	return func(m *Manager) {
+		combined := append([]string{}, m.indexedProperties...)
+		for _, k := range keys {
+			tk := strings.TrimSpace(k)
+			if tk != "" && len(tk) <= maxAttrKeyLength {
+				combined = append(combined, tk)
+			}
+		}
+		m.indexedProperties = dedupStrings(combined)
+	}
+}
+
+// WithEnricher registers a context-aware Record enricher invoked before
+// validation, hashing, and persistence.
+func WithEnricher(fn Enricher) ManagerOption {
+	return func(m *Manager) {
+		if fn != nil {
+			m.enrichers = append(m.enrichers, fn)
+		}
+	}
+}
+
+// WithExtensionManager wires a panGOlin domain.ExtensionManager to apply
+// defaults and validate Record.Extra under ExtensionEntityType ("audit.record").
+func WithExtensionManager(em *domain.ExtensionManager) ManagerOption {
+	return func(m *Manager) { m.extensionMgr = em }
+}
+
+// WithSensitiveKeys appends project-specific sensitive key names to the
+// fail-closed ExtraProperties sensitive-key guard.
+func WithSensitiveKeys(keys ...string) ManagerOption {
+	return func(m *Manager) {
+		if m.extraSensitiveKeys == nil {
+			m.extraSensitiveKeys = make(map[string]struct{})
+		}
+		for _, k := range keys {
+			collapsed, _ := normalizeKeyTokens(k)
+			if collapsed != "" {
+				m.extraSensitiveKeys[collapsed] = struct{}{}
+			}
+		}
+	}
+}
+
+// WithExtraRedactor configures an optional redactor for sensitive ExtraProperties
+// keys instead of fail-closed rejection.
+func WithExtraRedactor(fn ExtraRedactor) ManagerOption {
+	return func(m *Manager) { m.extraRedactor = fn }
+}
+
+// WithMaxExtraBytes sets the maximum serialized JSON byte size for Record.Extra
+// (default 64 KiB).
+func WithMaxExtraBytes(n int) ManagerOption {
+	return func(m *Manager) {
+		if n > 0 {
+			m.maxExtraBytes = n
+		}
+	}
+}
+
+// WithWriteHook registers a same-transaction sidecar persistence hook invoked
+// after the audit record and indexed attributes are written.
+func WithWriteHook(fn WriteHook) ManagerOption {
+	return func(m *Manager) {
+		if fn != nil {
+			m.writeHooks = append(m.writeHooks, fn)
+		}
+	}
+}
+
+// WithEntryHasher overrides the hash-chain digest function used by both Record
+// and VerifyChain, enabling seamless integration with pre-existing hash chains.
+func WithEntryHasher(fn EntryHasher) ManagerOption {
+	return func(m *Manager) { m.entryHasher = fn }
+}
+
+// WithGenesisHash overrides the genesis prev_hash expected at seq=1 (including
+// empty string "" for legacy chains that start from an empty previous hash).
+func WithGenesisHash(genesis string) ManagerOption {
+	return func(m *Manager) {
+		m.customGenesis = genesis
+		m.hasCustomGenesis = true
+	}
+}
+
+// WithLegacyVerifyHashers registers fallback EntryHashers tried by VerifyChain
+// when verifying historical records produced under an earlier hash format.
+func WithLegacyVerifyHashers(hashers ...EntryHasher) ManagerOption {
+	return func(m *Manager) {
+		for _, fn := range hashers {
+			if fn != nil {
+				m.legacyVerifyHashers = append(m.legacyVerifyHashers, fn)
+			}
+		}
+	}
+}
+
+// WithCSVExtraColumns appends named ExtraProperties keys as additional
+// formula-sanitized columns in CSV exports.
+func WithCSVExtraColumns(keys ...string) ManagerOption {
+	return func(m *Manager) {
+		m.csvExtraColumns = dedupStrings(append(append([]string{}, m.csvExtraColumns...), keys...))
 	}
 }
 
@@ -273,6 +417,44 @@ func (m *Manager) linksTable() string {
 }
 func (m *Manager) archivesTable() string {
 	return m.Dialect.Effective().Table("pangolin_audit", "archives")
+}
+func (m *Manager) attrsTable() string {
+	return m.Dialect.Effective().Table("pangolin_audit", "record_attributes")
+}
+
+func (m *Manager) effectiveGenesisHash() string {
+	if m.hasCustomGenesis {
+		return m.customGenesis
+	}
+	return GenesisHash
+}
+
+func (m *Manager) computeEntryHash(seq int64, prevHash string, rec StoredRecord) string {
+	if m.entryHasher != nil {
+		return m.entryHasher(seq, prevHash, rec)
+	}
+	return ComputeEntryHash(seq, prevHash, rec)
+}
+
+func (m *Manager) matchesEntryHash(seq int64, prevHash string, rec StoredRecord) bool {
+	if m.computeEntryHash(seq, prevHash, rec) == rec.EntryHash {
+		return true
+	}
+	for _, fn := range m.legacyVerifyHashers {
+		if fn(seq, prevHash, rec) == rec.EntryHash {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) extraGuard() extraGuardConfig {
+	return extraGuardConfig{
+		maxBytes:     m.maxExtraBytes,
+		extraBlocked: m.extraSensitiveKeys,
+		redactor:     m.extraRedactor,
+		extensionMgr: m.extensionMgr,
+	}
 }
 
 func readOnlyTxOpts(d dbport.Dialect) *sql.TxOptions {
@@ -325,23 +507,45 @@ func (r txChainRunner) queryRow(ctx context.Context, query string, args ...any) 
 	return r.tx.QueryRowContext(ctx, query, args...)
 }
 
+type writeExecAdapter struct{ runner chainRunner }
+
+func (w writeExecAdapter) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+	return w.runner.exec(ctx, query, args...)
+}
+
 // Record persists an audit record and, when HashChainEnabled is true, appends
 // it atomically to the tenant's SHA-256 hash chain.
-// When an active Unit of Work executor is present on ctx, Record participates
-// in that transaction (failing closed on non-ErrRequired UOW errors).
+// Enrichers, ExtensionManager defaults/validation, fail-closed sensitive-key
+// guards, declared indexed record_attributes, and WriteHooks all participate
+// atomically in the active UOW or standalone transaction.
 // For SQLite multi-writer serialization, configure the DSN with _txlock=immediate.
 func (m *Manager) Record(ctx context.Context, r Record) (StoredRecord, error) {
-	if ctx == nil || !valid(r) {
+	if ctx == nil {
 		return StoredRecord{}, ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
 	if !ok {
 		return StoredRecord{}, scope.ErrDenied
 	}
+	r.Extra = r.Extra.Clone()
+	for _, enrich := range m.enrichers {
+		if err := enrich(ctx, &r); err != nil {
+			return StoredRecord{}, err
+		}
+	}
+	if !valid(r) {
+		return StoredRecord{}, ErrInvalid
+	}
+	cleanExtra, extraJSON, err := prepareExtraProperties(r.Extra, m.extraGuard())
+	if err != nil {
+		return StoredRecord{}, err
+	}
+	r.Extra = cleanExtra
+
 	ex, err := dbport.Current(ctx)
 	if err == nil {
 		rec := newStoredRecord(b, r, false, "")
-		if err := m.insertRecord(ctx, uowChainRunner{ex: ex}, &rec, false, ""); err != nil {
+		if err := m.insertRecordWithExtra(ctx, uowChainRunner{ex: ex}, &rec, extraJSON, false, "", true); err != nil {
 			return StoredRecord{}, err
 		}
 		return rec, nil
@@ -349,7 +553,7 @@ func (m *Manager) Record(ctx context.Context, r Record) (StoredRecord, error) {
 	if !errors.Is(err, uow.ErrRequired) {
 		return StoredRecord{}, err
 	}
-	return m.recordStandaloneWithBinding(ctx, b, r, false, "")
+	return m.recordStandaloneWithExtra(ctx, b, r, extraJSON, false, "", true)
 }
 
 func newStoredRecord(b scope.ScopeBinding, r Record, isBoundary bool, boundaryMeta string) StoredRecord {
@@ -365,12 +569,17 @@ func newStoredRecord(b scope.ScopeBinding, r Record, isBoundary bool, boundaryMe
 		Result:        r.Result,
 		Trace:         r.Trace,
 		DurationNS:    int64(r.Duration),
+		Extra:         r.Extra.Clone(),
 		IsBoundary:    isBoundary,
 		BoundaryMeta:  boundaryMeta,
 	}
 }
 
 func (m *Manager) recordStandaloneWithBinding(ctx context.Context, b scope.ScopeBinding, r Record, isBoundary bool, boundaryMeta string) (StoredRecord, error) {
+	return m.recordStandaloneWithExtra(ctx, b, r, "{}", isBoundary, boundaryMeta, false)
+}
+
+func (m *Manager) recordStandaloneWithExtra(ctx context.Context, b scope.ScopeBinding, r Record, extraJSON string, isBoundary bool, boundaryMeta string, runHooks bool) (StoredRecord, error) {
 	rec := newStoredRecord(b, r, isBoundary, boundaryMeta)
 
 	//archguard:allow-raw-sql reason=infrastructure-audit-hash-chain-tx
@@ -383,7 +592,7 @@ func (m *Manager) recordStandaloneWithBinding(ctx context.Context, b scope.Scope
 	if err := m.setPGRLS(ctx, tx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
 		return StoredRecord{}, err
 	}
-	if err := m.insertRecord(ctx, txChainRunner{tx: tx}, &rec, isBoundary, boundaryMeta); err != nil {
+	if err := m.insertRecordWithExtra(ctx, txChainRunner{tx: tx}, &rec, extraJSON, isBoundary, boundaryMeta, runHooks); err != nil {
 		return StoredRecord{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -393,13 +602,30 @@ func (m *Manager) recordStandaloneWithBinding(ctx context.Context, b scope.Scope
 }
 
 func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *StoredRecord, isBoundary bool, boundaryMeta string) error {
+	extraJSON := canonicalExtraJSON(rec.Extra)
+	if extraJSON == "" {
+		extraJSON = "{}"
+	}
+	return m.insertRecordWithExtra(ctx, runner, rec, extraJSON, isBoundary, boundaryMeta, false)
+}
+
+func (m *Manager) insertRecordWithExtra(ctx context.Context, runner chainRunner, rec *StoredRecord, extraJSON string, isBoundary bool, boundaryMeta string, runHooks bool) error {
 	d := m.Dialect.Effective()
 	rec.IsBoundary = isBoundary
 	rec.BoundaryMeta = boundaryMeta
 
 	if !m.HashChainEnabled {
 		rec.At = m.now()
-		return m.insertRecordRow(ctx, runner, d, rec)
+		if err := m.insertRecordRow(ctx, runner, d, rec, extraJSON); err != nil {
+			return err
+		}
+		if err := m.insertIndexedAttributes(ctx, runner, d, rec); err != nil {
+			return err
+		}
+		if runHooks {
+			return m.runWriteHooks(ctx, runner, *rec)
+		}
+		return nil
 	}
 
 	// Acquire the tenant chain_heads row lock FIRST so:
@@ -407,6 +633,7 @@ func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *Sto
 	//  2. MySQL uses ON DUPLICATE KEY UPDATE to acquire an X-lock directly without S->X upgrade deadlock (Error 1213),
 	//  3. PostgreSQL takes FOR UPDATE first on the hot path and only inserts genesis on sql.ErrNoRows.
 	now := m.now()
+	genesis := m.effectiveGenesisHash()
 	var lastSeq int64
 	var lastHash string
 	var rawUpdatedAt any
@@ -417,7 +644,7 @@ func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *Sto
 			"INSERT INTO %s (tenant_id, last_seq, last_hash, updated_at) VALUES (%s) ON DUPLICATE KEY UPDATE updated_at = updated_at",
 			m.headsTable(), d.Placeholders(1, 4),
 		)
-		if _, err := runner.exec(ctx, qUpsert, rec.TenantID, int64(0), GenesisHash, dbport.TimestampParam(d, now)); err != nil {
+		if _, err := runner.exec(ctx, qUpsert, rec.TenantID, int64(0), genesis, dbport.TimestampParam(d, now)); err != nil {
 			return err
 		}
 		qHead := fmt.Sprintf("SELECT last_seq, last_hash, updated_at FROM %s WHERE tenant_id = %s FOR UPDATE", m.headsTable(), d.Placeholder(1))
@@ -429,7 +656,7 @@ func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *Sto
 			m.headsTable(),
 			[]string{"tenant_id", "last_seq", "last_hash", "updated_at"},
 		)
-		if _, err := runner.exec(ctx, initSQL, rec.TenantID, int64(0), GenesisHash, dbport.TimestampParam(d, now)); err != nil {
+		if _, err := runner.exec(ctx, initSQL, rec.TenantID, int64(0), genesis, dbport.TimestampParam(d, now)); err != nil {
 			return err
 		}
 		qHead := fmt.Sprintf("SELECT last_seq, last_hash, updated_at FROM %s WHERE tenant_id = %s", m.headsTable(), d.Placeholder(1))
@@ -444,7 +671,7 @@ func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *Sto
 				m.headsTable(),
 				[]string{"tenant_id", "last_seq", "last_hash", "updated_at"},
 			)
-			if _, err := runner.exec(ctx, initSQL, rec.TenantID, int64(0), GenesisHash, dbport.TimestampParam(d, now)); err != nil {
+			if _, err := runner.exec(ctx, initSQL, rec.TenantID, int64(0), genesis, dbport.TimestampParam(d, now)); err != nil {
 				return err
 			}
 			err = runner.queryRow(ctx, qHead, rec.TenantID).Scan(&lastSeq, &lastHash, &rawUpdatedAt)
@@ -465,9 +692,12 @@ func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *Sto
 	rec.At = now
 	rec.Seq = lastSeq + 1
 	rec.PrevHash = lastHash
-	rec.EntryHash = ComputeEntryHash(rec.Seq, rec.PrevHash, *rec)
+	rec.EntryHash = m.computeEntryHash(rec.Seq, rec.PrevHash, *rec)
 
-	if err := m.insertRecordRow(ctx, runner, d, rec); err != nil {
+	if err := m.insertRecordRow(ctx, runner, d, rec, extraJSON); err != nil {
+		return err
+	}
+	if err := m.insertIndexedAttributes(ctx, runner, d, rec); err != nil {
 		return err
 	}
 
@@ -483,21 +713,60 @@ func (m *Manager) insertRecord(ctx context.Context, runner chainRunner, rec *Sto
 		"UPDATE %s SET last_seq = %s, last_hash = %s, updated_at = %s WHERE tenant_id = %s",
 		m.headsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	_, err = runner.exec(ctx, qUpdHead, rec.Seq, rec.EntryHash, dbport.TimestampParam(d, rec.At), rec.TenantID)
-	return err
+	if _, err := runner.exec(ctx, qUpdHead, rec.Seq, rec.EntryHash, dbport.TimestampParam(d, rec.At), rec.TenantID); err != nil {
+		return err
+	}
+	if runHooks {
+		return m.runWriteHooks(ctx, runner, *rec)
+	}
+	return nil
 }
 
-func (m *Manager) insertRecordRow(ctx context.Context, runner chainRunner, d dbport.Dialect, rec *StoredRecord) error {
+func (m *Manager) insertRecordRow(ctx context.Context, runner chainRunner, d dbport.Dialect, rec *StoredRecord, extraJSON string) error {
+	if extraJSON == "" {
+		extraJSON = "{}"
+	}
 	qRec := fmt.Sprintf(
-		"INSERT INTO %s (id, tenant_id, scope_kind, scope_id, principal_kind, principal_id, action, resource, result, trace, duration_ns, at) VALUES (%s)",
-		m.recordsTable(), d.Placeholders(1, 12),
+		"INSERT INTO %s (id, tenant_id, scope_kind, scope_id, principal_kind, principal_id, action, resource, result, trace, duration_ns, at, extra_properties) VALUES (%s)",
+		m.recordsTable(), d.Placeholders(1, 13),
 	)
 	_, err := runner.exec(ctx, qRec,
 		rec.ID, rec.TenantID, rec.ScopeKind, rec.ScopeID,
 		rec.PrincipalKind, rec.PrincipalID, rec.Action, rec.Resource,
 		rec.Result, rec.Trace, rec.DurationNS, dbport.TimestampParam(d, rec.At),
+		extraJSON,
 	)
 	return err
+}
+
+func (m *Manager) insertIndexedAttributes(ctx context.Context, runner chainRunner, d dbport.Dialect, rec *StoredRecord) error {
+	attrs := extractIndexedAttributes(rec.Extra, m.indexedProperties)
+	if len(attrs) == 0 {
+		return nil
+	}
+	qAttr := fmt.Sprintf(
+		"INSERT INTO %s (record_id, tenant_id, attr_key, attr_value) VALUES (%s)",
+		m.attrsTable(), d.Placeholders(1, 4),
+	)
+	for _, kv := range attrs {
+		if _, err := runner.exec(ctx, qAttr, rec.ID, rec.TenantID, kv.Key, kv.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) runWriteHooks(ctx context.Context, runner chainRunner, rec StoredRecord) error {
+	if len(m.writeHooks) == 0 {
+		return nil
+	}
+	ex := writeExecAdapter{runner: runner}
+	for _, hook := range m.writeHooks {
+		if err := hook(ctx, ex, rec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) selfAuditRead(ctx context.Context, b scope.ScopeBinding, action, filterSig string) {
@@ -566,6 +835,30 @@ func (m *Manager) query(ctx context.Context, b scope.ScopeBinding, f QueryFilter
 	}
 	offset := max(0, f.Offset)
 
+	order := f.Order
+	if order == "" {
+		order = OrderDesc
+	}
+	if order != OrderDesc && order != OrderAsc {
+		return QueryPage{}, fmt.Errorf("%w: invalid order %q", ErrInvalid, f.Order)
+	}
+
+	var (
+		hasCursor bool
+		cursorSeq int64
+	)
+	if trimmedCursor := strings.TrimSpace(f.Cursor); trimmedCursor != "" {
+		if !m.HashChainEnabled || offset > 0 {
+			return QueryPage{}, fmt.Errorf("%w: cursor requires hash chain and zero offset", ErrInvalid)
+		}
+		v, err := strconv.ParseInt(trimmedCursor, 10, 64)
+		if err != nil || v <= 0 {
+			return QueryPage{}, fmt.Errorf("%w: invalid cursor %q", ErrInvalid, f.Cursor)
+		}
+		hasCursor = true
+		cursorSeq = v
+	}
+
 	d := m.Dialect.Effective()
 	where := []string{
 		fmt.Sprintf("r.tenant_id = %s", d.Placeholder(1)),
@@ -579,8 +872,17 @@ func (m *Manager) query(ctx context.Context, b scope.ScopeBinding, f QueryFilter
 		args = append(args, val)
 		nextIdx++
 	}
-	if f.Action != "" {
-		addCond("r.action", "=", f.Action)
+	actions := effectiveActionFilter(f.Action, f.Actions)
+	if len(actions) == 1 {
+		addCond("r.action", "=", actions[0])
+	} else if len(actions) > 1 {
+		phs := make([]string, len(actions))
+		for i, act := range actions {
+			phs[i] = d.Placeholder(nextIdx)
+			args = append(args, act)
+			nextIdx++
+		}
+		where = append(where, fmt.Sprintf("r.action IN (%s)", strings.Join(phs, ", ")))
 	}
 	if f.Resource != "" {
 		addCond("r.resource", "=", f.Resource)
@@ -596,6 +898,22 @@ func (m *Manager) query(ctx context.Context, b scope.ScopeBinding, f QueryFilter
 	}
 	if f.To != nil {
 		addCond("r.at", "<=", dbport.TimestampParam(d, f.To.UTC()))
+	}
+	attrKeys := sortedAttributeKeys(f.Attributes)
+	for _, k := range attrKeys {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(f.Attributes[k])
+		if tk == "" || len(tk) > maxAttrKeyLength || tv == "" || len(tv) > maxAttrValueLength {
+			return QueryPage{}, fmt.Errorf("%w: invalid attribute filter %q", ErrInvalid, k)
+		}
+		kPh := d.Placeholder(nextIdx)
+		vPh := d.Placeholder(nextIdx + 1)
+		where = append(where, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM %s a WHERE a.record_id = r.id AND a.tenant_id = r.tenant_id AND a.attr_key = %s AND a.attr_value = %s)",
+			m.attrsTable(), kPh, vPh,
+		))
+		args = append(args, tk, tv)
+		nextIdx += 2
 	}
 	whereSQL := strings.Join(where, " AND ")
 
@@ -616,28 +934,69 @@ func (m *Manager) query(ctx context.Context, b scope.ScopeBinding, f QueryFilter
 		return QueryPage{}, err
 	}
 
+	rowWhere := whereSQL
+	rowArgs := append([]any{}, args...)
+	rowIdx := nextIdx
+	if hasCursor {
+		if order == OrderAsc {
+			rowWhere += fmt.Sprintf(" AND l.seq > %s", d.Placeholder(rowIdx))
+		} else {
+			rowWhere += fmt.Sprintf(" AND l.seq < %s", d.Placeholder(rowIdx))
+		}
+		rowArgs = append(rowArgs, cursorSeq)
+		rowIdx++
+	}
+
+	fetchLimit := limit
+	if m.HashChainEnabled {
+		fetchLimit = limit + 1
+	}
+
 	var qRows string
 	if m.HashChainEnabled {
-		qRows = fmt.Sprintf(
-			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, "+
-				"COALESCE(l.seq, 0), COALESCE(l.prev_hash, ''), COALESCE(l.entry_hash, ''), COALESCE(l.is_boundary, %s), COALESCE(l.boundary_meta, '') "+
-				"FROM %s r LEFT JOIN %s l ON l.record_id = r.id WHERE %s ORDER BY r.at DESC, r.id DESC LIMIT %s OFFSET %s",
-			boolFalseLiteral(d), m.recordsTable(), m.linksTable(), whereSQL, d.Placeholder(nextIdx), d.Placeholder(nextIdx+1),
-		)
+		orderSQL := "COALESCE(l.seq, 0) DESC, r.at DESC, r.id DESC"
+		if order == OrderAsc {
+			orderSQL = "COALESCE(l.seq, 0) ASC, r.at ASC, r.id ASC"
+		}
+		joinType := "LEFT JOIN"
+		if hasCursor {
+			joinType = "INNER JOIN"
+		}
+		if hasCursor {
+			qRows = fmt.Sprintf(
+				"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, COALESCE(r.extra_properties, '{}'), "+
+					"COALESCE(l.seq, 0), COALESCE(l.prev_hash, ''), COALESCE(l.entry_hash, ''), COALESCE(l.is_boundary, %s), COALESCE(l.boundary_meta, '') "+
+					"FROM %s r %s %s l ON l.record_id = r.id WHERE %s ORDER BY %s LIMIT %s",
+				boolFalseLiteral(d), m.recordsTable(), joinType, m.linksTable(), rowWhere, orderSQL, d.Placeholder(rowIdx),
+			)
+			rowArgs = append(rowArgs, fetchLimit)
+		} else {
+			qRows = fmt.Sprintf(
+				"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, COALESCE(r.extra_properties, '{}'), "+
+					"COALESCE(l.seq, 0), COALESCE(l.prev_hash, ''), COALESCE(l.entry_hash, ''), COALESCE(l.is_boundary, %s), COALESCE(l.boundary_meta, '') "+
+					"FROM %s r %s %s l ON l.record_id = r.id WHERE %s ORDER BY %s LIMIT %s OFFSET %s",
+				boolFalseLiteral(d), m.recordsTable(), joinType, m.linksTable(), rowWhere, orderSQL, d.Placeholder(rowIdx), d.Placeholder(rowIdx+1),
+			)
+			rowArgs = append(rowArgs, fetchLimit, offset)
+		}
 	} else {
+		orderSQL := "r.at DESC, r.id DESC"
+		if order == OrderAsc {
+			orderSQL = "r.at ASC, r.id ASC"
+		}
 		qRows = fmt.Sprintf(
-			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at "+
-				"FROM %s r WHERE %s ORDER BY r.at DESC, r.id DESC LIMIT %s OFFSET %s",
-			m.recordsTable(), whereSQL, d.Placeholder(nextIdx), d.Placeholder(nextIdx+1),
+			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, COALESCE(r.extra_properties, '{}') "+
+				"FROM %s r WHERE %s ORDER BY %s LIMIT %s OFFSET %s",
+			m.recordsTable(), rowWhere, orderSQL, d.Placeholder(rowIdx), d.Placeholder(rowIdx+1),
 		)
+		rowArgs = append(rowArgs, fetchLimit, offset)
 	}
-	rowArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := tx.QueryContext(ctx, qRows, rowArgs...)
 	if err != nil {
 		return QueryPage{}, err
 	}
 
-	records := make([]StoredRecord, 0, limit)
+	records := make([]StoredRecord, 0, fetchLimit)
 	for rows.Next() {
 		rec, err := scanStoredRecord(rows, m.HashChainEnabled)
 		if err != nil {
@@ -654,13 +1013,21 @@ func (m *Manager) query(ctx context.Context, b scope.ScopeBinding, f QueryFilter
 	}
 	_ = tx.Rollback()
 
+	var nextCursor string
+	if m.HashChainEnabled && len(records) > limit {
+		records = records[:limit]
+		if last := records[len(records)-1]; last.Seq > 0 {
+			nextCursor = strconv.FormatInt(last.Seq, 10)
+		}
+	}
+
 	if selfAudit {
 		// Self-audit the read after query completes (deduplicated within short window).
-		filterSig := fmt.Sprintf("%s|%s|%s|%s", f.Action, f.Resource, f.Result, f.PrincipalID)
+		filterSig := fmt.Sprintf("%s|%s|%s|%s|%s|%s", strings.Join(actions, ","), f.Resource, f.Result, f.PrincipalID, strings.Join(attrKeys, ","), f.Cursor)
 		m.selfAuditRead(ctx, b, "audit.records.read", filterSig)
 	}
 
-	return QueryPage{Records: records, Total: total, Limit: limit, Offset: offset}, nil
+	return QueryPage{Records: records, Total: total, Limit: limit, Offset: offset, NextCursor: nextCursor}, nil
 }
 
 func sanitizeCSVCell(s string) string {
@@ -680,22 +1047,44 @@ func sanitizeCSVCell(s string) string {
 	return s
 }
 
+func formatCSVExtraValue(extra domain.ExtraProperties, key string) string {
+	v, ok := extra.Get(key)
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := formatScalarAttr(v); ok {
+		return s
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 // Export writes matching audit records as JSONL ("jsonl") or CSV ("csv") to w
 // and records a deduplicated self-audit export event.
 func (m *Manager) Export(ctx context.Context, f QueryFilter, format string, w io.Writer) (int, error) {
+	n, _, err := m.ExportWithCursor(ctx, f, format, w)
+	return n, err
+}
+
+// ExportWithCursor writes matching audit records as JSONL or CSV to w, returning
+// both the exported record count and the next seq keyset cursor (empty when exhausted).
+func (m *Manager) ExportWithCursor(ctx context.Context, f QueryFilter, format string, w io.Writer) (int, string, error) {
 	if ctx == nil || w == nil || (format != "jsonl" && format != "csv") {
-		return 0, ErrInvalid
+		return 0, "", ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
 	if !ok {
-		return 0, scope.ErrDenied
+		return 0, "", scope.ErrDenied
 	}
 	if f.Limit <= 0 {
 		f.Limit = 500
 	}
 	page, err := m.query(ctx, b, f, false)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 
 	switch format {
@@ -703,16 +1092,20 @@ func (m *Manager) Export(ctx context.Context, f QueryFilter, format string, w io
 		enc := json.NewEncoder(w)
 		for _, rec := range page.Records {
 			if err := enc.Encode(rec); err != nil {
-				return 0, err
+				return 0, "", err
 			}
 		}
 	case "csv":
 		cw := csv.NewWriter(w)
-		if err := cw.Write([]string{"id", "tenant_id", "scope_kind", "scope_id", "principal_kind", "principal_id", "action", "resource", "result", "trace", "duration_ns", "at", "seq", "entry_hash"}); err != nil {
-			return 0, err
+		header := []string{"id", "tenant_id", "scope_kind", "scope_id", "principal_kind", "principal_id", "action", "resource", "result", "trace", "duration_ns", "at", "seq", "entry_hash"}
+		for _, col := range m.csvExtraColumns {
+			header = append(header, sanitizeCSVCell(col))
+		}
+		if err := cw.Write(header); err != nil {
+			return 0, "", err
 		}
 		for _, rec := range page.Records {
-			if err := cw.Write([]string{
+			row := []string{
 				sanitizeCSVCell(rec.ID),
 				sanitizeCSVCell(rec.TenantID),
 				sanitizeCSVCell(rec.ScopeKind),
@@ -727,17 +1120,22 @@ func (m *Manager) Export(ctx context.Context, f QueryFilter, format string, w io
 				sanitizeCSVCell(rec.At.UTC().Format(time.RFC3339Nano)),
 				sanitizeCSVCell(strconv.FormatInt(rec.Seq, 10)),
 				sanitizeCSVCell(rec.EntryHash),
-			}); err != nil {
-				return 0, err
+			}
+			for _, col := range m.csvExtraColumns {
+				row = append(row, sanitizeCSVCell(formatCSVExtraValue(rec.Extra, col)))
+			}
+			if err := cw.Write(row); err != nil {
+				return 0, "", err
 			}
 		}
 		cw.Flush()
 		if err := cw.Error(); err != nil {
-			return 0, err
+			return 0, "", err
 		}
 	}
-	m.selfAuditRead(ctx, b, "audit.records.export", format+"|"+f.Action+"|"+f.Resource)
-	return len(page.Records), nil
+	actions := effectiveActionFilter(f.Action, f.Actions)
+	m.selfAuditRead(ctx, b, "audit.records.export", format+"|"+strings.Join(actions, ",")+"|"+f.Resource+"|"+f.Cursor)
+	return len(page.Records), page.NextCursor, nil
 }
 
 // VerifyChain checks the SHA-256 hash chain for tenantID from the earliest
@@ -796,7 +1194,7 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 	}
 
 	q := fmt.Sprintf(
-		"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, "+
+		"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, COALESCE(r.extra_properties, '{}'), "+
 			"l.seq, l.prev_hash, l.entry_hash, l.is_boundary, l.boundary_meta "+
 			"FROM %s l INNER JOIN %s r ON r.id = l.record_id WHERE l.tenant_id = %s ORDER BY l.seq ASC",
 		m.linksTable(), m.recordsTable(), d.Placeholder(1),
@@ -824,7 +1222,7 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 			firstAt = rec.At
 			if rec.Seq == 1 {
 				expectedSeq = 1
-				expectedPrev = GenesisHash
+				expectedPrev = m.effectiveGenesisHash()
 			} else if hasArchive && archivedLastSeq > 0 && archivedLastHash != "" && rec.Seq == archivedLastSeq+1 && rec.PrevHash == archivedLastHash {
 				expectedSeq = archivedLastSeq + 1
 				expectedPrev = archivedLastHash
@@ -860,8 +1258,7 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 			_ = rows.Close()
 			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
 		}
-		computed := ComputeEntryHash(rec.Seq, rec.PrevHash, rec)
-		if computed != rec.EntryHash {
+		if !m.matchesEntryHash(rec.Seq, rec.PrevHash, rec) {
 			rep.Valid = false
 			rep.BrokenAtSeq = rec.Seq
 			rep.Reason = "entry_hash tamper detected"
@@ -957,7 +1354,7 @@ func (m *Manager) ArchiveBefore(ctx context.Context, tenantID string, cutoff tim
 	var rows *sql.Rows
 	if m.HashChainEnabled {
 		q := fmt.Sprintf(
-			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, "+
+			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, COALESCE(r.extra_properties, '{}'), "+
 				"l.seq, l.prev_hash, l.entry_hash, l.is_boundary, l.boundary_meta "+
 				"FROM %s l INNER JOIN %s r ON r.id = l.record_id WHERE l.tenant_id = %s ORDER BY l.seq ASC",
 			m.linksTable(), m.recordsTable(), d.Placeholder(1),
@@ -965,7 +1362,7 @@ func (m *Manager) ArchiveBefore(ctx context.Context, tenantID string, cutoff tim
 		rows, err = readTx.QueryContext(ctx, q, tenantID)
 	} else {
 		q := fmt.Sprintf(
-			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at "+
+			"SELECT r.id, r.tenant_id, r.scope_kind, r.scope_id, r.principal_kind, r.principal_id, r.action, r.resource, r.result, r.trace, r.duration_ns, r.at, COALESCE(r.extra_properties, '{}') "+
 				"FROM %s r WHERE r.tenant_id = %s AND r.at < %s ORDER BY r.at ASC, r.id ASC",
 			m.recordsTable(), d.Placeholder(1), d.Placeholder(2),
 		)
@@ -1088,6 +1485,10 @@ func (m *Manager) ArchiveBefore(ctx context.Context, tenantID string, cutoff tim
 	}
 
 	for _, rec := range batch {
+		qDelAttrs := fmt.Sprintf("DELETE FROM %s WHERE record_id = %s AND tenant_id = %s", m.attrsTable(), d.Placeholder(1), d.Placeholder(2))
+		if _, err := tx.ExecContext(ctx, qDelAttrs, rec.ID, tenantID); err != nil {
+			return ArchiveResult{}, err
+		}
 		if m.HashChainEnabled {
 			qDelLink := fmt.Sprintf("DELETE FROM %s WHERE record_id = %s AND tenant_id = %s", m.linksTable(), d.Placeholder(1), d.Placeholder(2))
 			res, err := tx.ExecContext(ctx, qDelLink, rec.ID, tenantID)
@@ -1183,12 +1584,13 @@ func boolFalseLiteral(d dbport.Dialect) string {
 func scanStoredRecord(rows *sql.Rows, withChain bool) (StoredRecord, error) {
 	var rec StoredRecord
 	var rawAt any
+	var rawExtra string
 	if withChain {
 		var rawBoundary any
 		if err := rows.Scan(
 			&rec.ID, &rec.TenantID, &rec.ScopeKind, &rec.ScopeID,
 			&rec.PrincipalKind, &rec.PrincipalID, &rec.Action, &rec.Resource,
-			&rec.Result, &rec.Trace, &rec.DurationNS, &rawAt,
+			&rec.Result, &rec.Trace, &rec.DurationNS, &rawAt, &rawExtra,
 			&rec.Seq, &rec.PrevHash, &rec.EntryHash, &rawBoundary, &rec.BoundaryMeta,
 		); err != nil {
 			return StoredRecord{}, err
@@ -1202,9 +1604,14 @@ func scanStoredRecord(rows *sql.Rows, withChain bool) (StoredRecord, error) {
 		if err := rows.Scan(
 			&rec.ID, &rec.TenantID, &rec.ScopeKind, &rec.ScopeID,
 			&rec.PrincipalKind, &rec.PrincipalID, &rec.Action, &rec.Resource,
-			&rec.Result, &rec.Trace, &rec.DurationNS, &rawAt,
+			&rec.Result, &rec.Trace, &rec.DurationNS, &rawAt, &rawExtra,
 		); err != nil {
 			return StoredRecord{}, err
+		}
+	}
+	if trimmed := strings.TrimSpace(rawExtra); trimmed != "" && trimmed != "{}" {
+		if err := rec.Extra.UnmarshalJSON([]byte(trimmed)); err != nil {
+			return StoredRecord{}, fmt.Errorf("audit: parse extra_properties: %w", err)
 		}
 	}
 	t, err := dbport.ParseTimestamp(rawAt)

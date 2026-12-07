@@ -1,6 +1,6 @@
 ---
-title: 裝置金鑰登入（modules/deviceauth）
-sidebar_label: 裝置金鑰登入
+title: 裝置金鑰登入（modules/deviceauth，已作廢）
+sidebar_label: 裝置金鑰登入（已作廢）
 description: 完整教學如何組裝 panGOlin 的 modules/deviceauth 模組：跨三庫遷移、瀏覽器核准 URL 與公鑰指紋確認、Challenge-Response 接入 identity.Pipeline、Ed25519 HTTP 請求簽章中介層、CLI 端簽章程式碼與雙重證明金鑰輪換。
 ---
 
@@ -8,8 +8,10 @@ description: 完整教學如何組裝 panGOlin 的 modules/deviceauth 模組：�
 >
 > **前置建議**：先閱讀[內建認證模組總覽](overview.md)與[帳號與登入（Identity）](accounts.md)（瀏覽器核准階段需由已登入使用者授權）。
 
-:::tip[New in v0.3.0]
-`modules/deviceauth` 與 `modules/deviceauth/database` 是 **v0.3.0** 新增的免密碼裝置認證模組（靈感來自 `gh auth login`／`porthole`），100% 純 Go 標準庫 `crypto/ed25519` 實作，支援 **PostgreSQL、MySQL 8.4 與 SQLite**。
+:::caution[Deprecated in v0.6.0]
+`modules/deviceauth` 與 `modules/deviceauth/database` 已於 **v0.6.0** 宣告作廢，僅保留作為舊版相容維持編譯與既有測試，**新專案請勿再導入**。其註冊期先產生確認碼的方向與固定 4 標頭時間窗簽章格式不符合 **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment** 與 **RFC 10027 Section 6.1.16** 規範。
+
+請全面改用新模組 **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`）](pubkey-auth.md)**。
 :::
 
 ## 它解決了什麼問題？整體運作流程

@@ -210,4 +210,4 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 
 ## Next Steps
 
-- Building a developer CLI or desktop client that authenticates without passwords? Continue to **[Device Key Login](device-login.md)**.
+- Building a developer CLI or desktop client with passwordless Ed25519 authentication? Continue to **[Public-Key Challenge-Response Auth with Out-of-Band Enrollment (`modules/pubkeyauth`)](pubkey-auth.md)**.

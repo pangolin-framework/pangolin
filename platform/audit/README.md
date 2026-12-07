@@ -1,9 +1,10 @@
 # Audit
 
-`Recorder.Record(ctx, Record)` 在目前可寫 UOW 的 PostgreSQL Executor 保存 Actor、完整 owner、Action、Resource、Result、Trace、Duration。必填必要稽核時，任何錯誤都需向外回傳，使業務、Audit 與 Outbox 一起回滾。部署以 `Migrations` 內 `migrations` 子目錄安裝資料表與 FORCE RLS，保留政策由部署設定。
+`Recorder.Record(ctx, Record)` 在目前可寫 UOW 的資料庫 Executor 保存 Actor、完整 owner、Action、Resource、Result、Trace、Duration 與可選結構化 `Extra`（`domain.ExtraProperties`）。必填必要稽核時，任何錯誤都需向外回傳，使業務、Audit 與 Outbox 一起回滾。
 
-`NewSecurityLog(writer).Write(ctx, record)` 直接輸出結構化 JSON，獨立於業務交易，即使 request 取消或交易回滾仍可寫入。呼叫者處理 writer 錯誤及告警；這不是可靠背景工作。Record 不提供任意 payload／原始錯誤欄位，識別欄位限長並拒絕空白／換行，不記錄 Token、憑證、SQL 或 request body。Principal ID 應採系統不透明識別碼。
+`NewSecurityLog(writer).Write(ctx, record)` 直接輸出結構化 JSON，獨立於業務交易，即使 request 取消或交易回滾仍可寫入。核心識別欄位限長並拒絕空白／換行；`Record.Extra` 預設採 fail-closed 敏感鍵守衛（遞迴拒絕 `password`/`secret`/`token`/`authorization`/`private_key`/`api_key`/`cookie`/`Bearer ` 等與大小／深度超限），不記錄憑證、Token、SQL 或原始錯誤文字。
 
-本套件不關閉 injected writer／Pool，由組裝擁有者清理。`go test ./platform/audit`；原子提交／回滾／故障以 `tests/m3` 真實 PostgreSQL 驗收。非必要 Telemetry callback 由 UOW observer 隔離，不翻轉已確認 Commit。
-
-在 Scope 尚未成功選取的拒絕路徑，以 `NewSecurityLog(writer, trustedIdentityReader)` 保留已驗證 Actor；沒有 binding 時不把 header／route hint 當作可信 owner。未驗證身分仍可記錄匿名拒絕。HTTP Pipeline 每階段保留最新可信 context，SecurityLog 的 writer／identity 只由組裝注入。
+`Manager`（需套用 `MigrationsFor` 與 `ChainMigrationsFor`，含 `4700004_audit_chain.sql`、`4800023_audit_chain_v051.sql` 與 `4900002_audit_v060.sql`）支援：
+- **通用四層擴充**：`Extra`（`domain.ExtraProperties`）、`WithExtensionManager`（宣告式預設值與 Schema 驗證）、`WithEnricher`、`WithIndexedProperties`（三庫 B-Tree 索引附表 `record_attributes`）、`WithWriteHook`（同交易 Sidecar 寫入）、`WithSensitiveKeys` / `WithExtraRedactor`。
+- **多事件與游標分頁**：`QueryFilter.Actions`（多選）、`QueryFilter.Attributes`（索引屬性過濾）、`QueryFilter.Cursor` + `Order`（`seq` keyset cursor）與 `ExportWithCursor` / `WithCSVExtraColumns`。
+- **可插拔雜湊鏈與歸檔**：預設與 `v0.5.1` `pangolin-audit-v2` 完全相容（含 `Extra` 時自動升級 `pangolin-audit-v3`），另提供 `WithEntryHasher`、`WithGenesisHash`、`WithLegacyVerifyHashers` 對接既有歷史雜湊鏈，以及先校驗再刪除的 `ArchiveBefore`（同交易清理 `record_attributes`）。

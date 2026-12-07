@@ -1,6 +1,6 @@
 ---
-title: デバイス鍵ログイン（modules/deviceauth）
-sidebar_label: デバイス鍵ログイン
+title: デバイス鍵ログイン（modules/deviceauth・非推奨）
+sidebar_label: デバイス鍵ログイン（非推奨）
 description: panGOlin の modules/deviceauth を完全解説：3DB マイグレーション、ブラウザ承認 URL と公開鍵指紋照合、Challenge-Response、Ed25519 HTTP リクエスト署名ミドルウェア、CLI 署名コード、二重証明鍵輪換。
 ---
 
@@ -8,8 +8,10 @@ description: panGOlin の modules/deviceauth を完全解説：3DB マイグレ�
 >
 > **前提のおすすめ**：先に[組み込み認証モジュール概要](overview.md)と[アカウントとログイン](accounts.md)（ブラウザ承認にはログイン済みユーザーが必要）をお読みください。
 
-:::tip[New in v0.3.0]
-`modules/deviceauth` と `modules/deviceauth/database` は **v0.3.0** で追加されたパスワードレス端末認証モジュール（`gh auth login`／`porthole` に着想）です。100% Go 標準ライブラリ `crypto/ed25519` で実装され、**PostgreSQL・MySQL 8.4・SQLite** に対応します。
+:::caution[Deprecated in v0.6.0]
+`modules/deviceauth` と `modules/deviceauth/database` は **v0.6.0** で非推奨（Deprecated）となり、v0.5.1 との後方互換維持のためにのみ残されています。**新規プロジェクトでは導入しないでください**。登録時に確認コードを発行する向きや固定 4 ヘッダー形式は **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment** および **RFC 10027 Section 6.1.16** に適合しません。
+
+後継モジュール **[公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証（`modules/pubkeyauth`）](pubkey-auth.md)** をご利用ください。
 :::
 
 ## デバイス鍵ログインの仕組み
