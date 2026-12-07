@@ -1,0 +1,151 @@
+---
+title: Version Selection & Safe Upgrade Guide
+description: How to pin panGOlin dependency versions, standard pre-upgrade checks, and safely upgrading generated projects with pangolin upgrade.
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+> **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
+
+This guide corresponds to **panGOlin v0.6.0** (earlier `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.5.1` to `v0.6.0`: `modules/pubkeyauth` & Four-Layer Audit Extensions
+
+:::tip[New in v0.6.0]
+`v0.6.0` introduces **`modules/pubkeyauth`** (Public-Key Challenge-Response Authentication with Out-of-Band Enrollment following RFC 10027 Section 6.1.16), formally deprecates legacy **`modules/deviceauth`**, and extends **`platform/audit`** and **`platform/audit/http`** with four orthogonal extension layers. All existing `3000001`–`4800035` migrations remain strictly immutable; new schemas ship as additive migrations **`4900001_pubkeyauth.sql`** and **`4900002_audit_v060.sql`**.
+:::
+
+| Area | `v0.6.0` Highlights | Upgrade Notes |
+|---|---|---|
+| **Public-Key Challenge-Response Auth with Out-of-Band Enrollment** (`modules/pubkeyauth`, `modules/pubkeyauth/database`, `security/identity`) | New standalone auth module implementing out-of-band Ed25519 enrollment with NO code at registration, approval-time confirmation code generation (`awaiting_confirmation` → `ConfirmEnrollment` with typed `*InvalidCodeError{AttemptsLeft}`), manual key import (`ImportKey`), configurable `Protocol` (Audience / Domain Tags / 3 headers / encodings), verify-before-consume single-use 32-byte challenges, audience-bound dual-proof rotation, and `security/identity.PublicKeyKind` | Apply **`4900001_pubkeyauth.sql`** when adopting `modules/pubkeyauth` |
+| **Legacy Device Auth Deprecation** (`modules/deviceauth`, `modules/deviceauth/database`) | Marked `// Deprecated:` in Go docstrings and documentation; retained compiling with tests for `v0.5.1` compatibility with no further feature work | Migrate new and existing deployments to [`modules/pubkeyauth`](../security/auth-modules/pubkey-auth.md) |
+| **Four-Layer Audit Extensions** (`platform/audit`, `platform/audit/http`) | `Record.Extra` built on `domain.ExtraProperties` + `ExtensionManager`, fail-closed sensitive-key guard + `WithExtraRedactor`, `WithEnricher`, same-tx `WithWriteHook`, cross-3-DB B-Tree index table `record_attributes` (`WithIndexedProperties`), multi-action `Actions[]` / `Attributes` / `seq` keyset `Cursor` / `Order`, `ExportWithCursor`, `WithCSVExtraColumns`, `pangolin-audit-v3` (bit-identical `v2` when `Extra` is empty), `WithEntryHasher` / `WithGenesisHash` / `WithLegacyVerifyHashers`, and `platform/audit/http` header/query/projector options | Apply **`4900002_audit_v060.sql`** via `audit.ChainMigrationsFor(engine)`; base `audit.Migrations` stays frozen at `3000002` |
+
+---
+
+## Upgrading from `v0.5.0` to `v0.5.1`: Security & Correctness Patch and Additive Migrations
+
+:::tip[New in v0.5.1]
+`v0.5.1` is a comprehensive full-repository security, correctness, and 7-dimension quality-gate hardening release covering **both `v0.5.0` and pre-`v0.5.0` (`v0.1.0`–`v0.4.0`) modules**. All previously released `3000001`–`4800008` migrations remain strictly immutable; schema updates are delivered via backward-compatible additive patch migrations **`4800009`–`4800035`**.
+:::
+
+| Area | `v0.5.1` Hardening Highlights | Upgrade Notes |
+|---|---|---|
+| **Serial Numbers & 3-DB Sequences** (`modules/serialnumber`, `platform/sequence`) | Added static injectivity prover for variable-width custom disks (`AMBIGUOUS_DISK_SYMBOLS`), DP `Start` parsing, length-prefixed `CounterKey`, 96-bit `StructureHash`, 3-DB `int64` overflow guards, deadlock-free MySQL single-statement UPSERT, `PermissionManageGlobal`, and bounded pagination | Apply **`4800009_sequence_v051.sql`** (PG Host RLS + MySQL `utf8mb4_bin`); ambiguous custom disks are now rejected at compile time |
+| **Object Versioning, Tags, Blob & State Machine** (`modules/objectversioning`, `modules/objecttags`, `platform/blob`, `platform/statemachine`) | Full `(tenant_id, scope_kind, scope_id)` owner isolation and native atomic `UpsertLabel` on versioning tables; `CheckVisible` enforced on `objecttags` reads/writes; `blob` path traversal guard & post-commit deletion; `statemachine` tenant checks in `CanFire`/`PermittedTriggers` and fail-closed authorizer errors | Apply **`4800010_objectversioning_v051.sql`** and **`4800033_blob_v051.sql`** |
+| **Workflow & Process Manager** (`modules/workflow`, `modules/processmanager`) | Hardened `Suspend`/`Resume` gates, transactional state isolation, concurrent event delivery, and compensation error tracking; fixed `processmanager` `ScheduleTimeout` persistence against `jobs/database.Store`, post-commit detached timeout cancellation, and full owner scope isolation | Apply **`4800011_workflow_v051.sql`** and **`4800012_processmanager_v051.sql`** |
+| **Propagation, UOW Routing, Definitions, TenantDB & ExtProps** (`transport/http/propagation`, `persistence/uow`, `persistence/tenantdb`, `platform/definitions`, `domain`) | `propagation.Middleware` is now fail-closed by default (returns 401 on missing header; set `AllowMissingHeader: true` explicitly for mixed public/propagated routes); fixed nested `Required` under `NewRoutingManager` and `leasedTx.Commit` deadlock/hook forwarding; `Impersonate` auto-clears active UOW/Scope/Tenancy; native atomic UPSERT in `definitions`; hardened `ExtraProperties` `int64`/`NaN`/`Inf` bounds and `archguard` checks | Apply **`4800013_definitions_v051.sql`** and **`4800014_tenantdb_v051.sql`**; explicitly set `AllowMissingHeader: true` if unauthenticated routes pass through `propagation.Middleware` |
+| **Core Persistence, Security, Organization & Auth Modules** (`persistence/*`, `security/*`, `tenancy`, `modules/{organization,identity,apikey,deviceauth}`) | Fixed `persistence/bob` SQL `OR`-precedence isolation, enforced `mysql.Open` `ClientFoundRows`/`ParseTime`/`UTC` and `sqlite` `_foreign_keys=1`, hardened `policy` Deny precedence + PG `FORCE RLS`, added MySQL/SQLite persistent `ownerless` triggers + `Resume()` owner check in `organization`, atomic TOTP anti-replay & session revision checks in `identity`, OIDC `email_verified`/SSRF guards, `apikey` rotate ceiling + CAS, and `deviceauth` `confirm_code_hash` redaction + brute-force lockout | Apply **`4800015`–`4800018`**, **`4800024`–`4800025`**, and **`4800027`–`4800030`**; on MySQL 8.4 with `log_bin=ON`, applying trigger migration `4800017` requires `SUPER` or `log_bin_trust_function_creators = 1` |
+| **Events, Jobs/Cron, Audit, SaaS & CLI** (`events/*`, `modules/realtime`, `platform/{audit,jobs,settings,i18n,features}`, `modules/{webhook,sharelink}`, `internal/scaffold`) | Upgraded `audit` to `pangolin-audit-v2` length-prefixed hashes, PG `FORCE RLS`, deadlock-free MySQL X-lock, and CSV injection neutralization; enqueue-first Cron & lock-ordered `jobs.Purge`; `inbox.Candidates()` avoiding head-of-line blocking; `webhook` cross-scope isolation & SSRF validation; `sharelink` UOW participation; `i18n` rejecting host `Local` TZ; `scaffold` backup symlink rejection | Apply **`4800019`–`4800023`**, **`4800026`**, **`4800031`–`4800032`**, and **`4800034`–`4800035`** |
+
+### Additive Patch Migrations in `v0.5.1` (original `3000001`–`4800008` unchanged)
+
+- **`v0.5.0` module patches (`4800009`–`4800014`)**: `4800009_sequence_v051.sql`, `4800010_objectversioning_v051.sql`, `4800011_workflow_v051.sql`, `4800012_processmanager_v051.sql`, `4800013_definitions_v051.sql`, `4800014_tenantdb_v051.sql`
+- **Tenancy, Scope, Organization & Idempotency (`4800015`–`4800018`)**: `4800015_tenancy_v051.sql` (MySQL), `4800016_scope_catalog_v051.sql` (MySQL), `4800017_organization_v051.sql` (MySQL/SQLite), `4800018_idempotency_v051.sql` (MySQL)
+- **Events, Jobs/Cron & Audit Chain (`4800019`–`4800023`)**: `4800019_events_v051.sql`, `4800020_jobs_v051.sql`, `4800021_jobs_cron_v051.sql`, `4800022_audit_v051.sql` (MySQL), `4800023_audit_chain_v051.sql`
+- **KeyRing, Permissions, Settings & Auth (`4800024`–`4800030`)**: `4800024_keyring_v051.sql`, `4800025_permissions_v051.sql`, `4800026_settings_v051.sql`, `4800027_identity_v051.sql`, `4800028_identity_oidc_v051.sql`, `4800029_apikey_v051.sql`, `4800030_deviceauth_v051.sql`
+- **i18n, Editions, Blob, Webhook & ShareLink (`4800031`–`4800035`)**: `4800031_i18n_v051.sql`, `4800032_editions_v051.sql`, `4800033_blob_v051.sql`, `4800034_webhook_v051.sql`, `4800035_sharelink_v051.sql`
+
+---
+
+## Upgrading from `v0.2.0` to `v0.3.0`: Defect Fixes & New Migrations
+
+:::tip[New in v0.3.0]
+Alongside the new authentication and API governance modules, `v0.3.0` remediates **18 core audit defects (`PGL-001`–`PGL-018`)** found in `v0.2.0`, covering concurrent queue backpressure, UOW resource cleanup, version overflow, DataFilter type safety, SQLite concurrency, and `archguard` bypass hardening.
+:::
+
+| Area | `v0.2.0` Defect Fixed / Hardened Behavior | Upgrade Notes |
+|---|---|---|
+| **Outbox / Inbox / Jobs Concurrent Capacity** (`events/database`, `platform/jobs/database`) | Fixed a race where concurrent writes checking capacity via `COUNT(*)` could overshoot limits; replaced with atomic $O(1)$ `queue_counters` row locking with synchronized reclamation on `Purge`/completion across PostgreSQL, MySQL, and SQLite | Apply **`3200003_events_capacity.sql`** and **`4000002_jobs_capacity.sql`** |
+| **UOW `Begin` Cleanup & Typed-Nil Guard** (`persistence/uow`) | Fixed potential connection leaks and panics when a custom `Resource.Begin` returns an error alongside an opened `Transaction` or a Go typed-nil interface; abandoned transactions now automatically `Rollback`/`Release` within `CleanupTimeout` | Non-breaking, active automatically |
+| **Optimistic Lock Overflow Guard** (`domain`, `persistence/database`) | Added `domain.ErrVersionOverflow` and `domain.ValidateNextVersion` to prevent silent `int64` wraparound when incrementing `math.MaxInt64` | `NextVersion` returns `ErrVersionOverflow` at `MaxInt64` |
+| **DataFilter Strict Typing & Explicit Protection** (`persistence/datafilter`) | Replaced fragile type-name heuristics with explicit `datafilter.RegisterProtected[F]()`, recursive embedded-type inspection, and security capability contracts protecting `scope`/`tenancy`/`database.Owner`; rejects multi-level pointers (`**T`) and unnamed types without false-positively blocking business types containing `tenant` | Register custom security boundary types via `datafilter.RegisterProtected[T]()` |
+| **SQLite Default Pool Pragmas** (`persistence/sqlite`) | File-backed SQLite now appends `_pragma=busy_timeout(5000)` and `_pragma=journal_mode(WAL)` by default (while still enforcing `foreign_keys(1)`), eliminating immediate `SQLITE_BUSY` failures under concurrent readers/writers | Callers may override `busy_timeout`/`journal_mode` in DSN; `foreign_keys(1)` stays enforced |
+| **`tools/archguard` Semantic Hardening & Permission Check** | Added aliased-import & function-value tracking, SQL comment stripping, strict `WHERE`/`ON` soft-delete predicate verification (closing `SELECT deleted_at` / comment bypasses), mandatory non-empty `reason=...` on escape directives, and `DefinedPermissions` (`PERMISSION_UNDEFINED`) | Ensure existing escape comments include a non-empty `reason=...` |
+| **`kernel/vfs` Typed-Nil Guard & Race Fixes** | `MountLayer` rejects typed-nil `fs.FS` values before runtime panic; fixed concurrent test races in `kernel/module` and `security/keyring`, and added 8 core benchmarks | Non-breaking |
+
+### New Framework Migration Versions in `v0.3.0`
+
+- **Core capacity fixes (required when upgrading existing deployments)**: `3200003_events_capacity.sql` (`events/database`), `4000002_jobs_capacity.sql` (`platform/jobs/database`)
+- **Optional `v0.3.0` modules**: `4200001_keyring.sql`, `4300001_permissions.sql`, `4300002_settings.sql`, `4400001_identity.sql`, `4400002_identity_oidc.sql`, `4500001_apikey.sql`, `4600001_deviceauth.sql` (application migrations remain at `5000000+`)
+
+---
+
+## 1. How to Pin Dependencies Deterministically
+
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.6.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+
+---
+
+## 2. Four Standard Checks Before Upgrading Any App
+
+1. Review target version documentation and API/required-config changes (remember that **event `SchemaVersion` is independent of the framework version**—never mutate existing published event formats in place during a framework upgrade).
+2. Update dependencies in an isolated test environment first and run the full test suite.
+3. Verify database schema compatibility; if schema changes are included, always take and verify a backup per [Backup, Restore, and Upgrade Checks](../platform/backup-restore.md).
+4. Confirm your rollback plan, run deployment migrations first, and then roll out API and Worker binaries.
+
+---
+
+## 3. Safe Upgrade Workflow for CLI-Generated Projects (`pangolin upgrade`)
+
+For projects created with `pangolin new`, the framework provides a four-step workflow designed around **preview first, zero silent overwrites, automatic backups, and verifiable rollback** (run with the target version's matching CLI from the generated project root; for complete flags, expected output, and rollback commands, see [Specs & Upgrades CLI Reference](cli-openapi-upgrade.md)):
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+# Step 1: Read-only preview of version differences and per-file classifications (zero writes)
+pangolin upgrade plan
+
+# Step 2: Read-only dry run for conflicts or missing files; exits non-zero on conflict (zero writes)
+pangolin upgrade --dry-run
+
+# Step 3: Safely apply new framework/ and manifest when conflict-free (auto-backups to .pangolin-backup/<UTC>/)
+pangolin upgrade runtime
+
+# Step 4: Read-only check of version, all checksums, and build / test / vet with -mod=readonly
+pangolin upgrade verify
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+# Step 1: Read-only preview of version differences and per-file classifications (zero writes)
+pangolin upgrade plan
+
+# Step 2: Read-only dry run for conflicts or missing files; exits non-zero on conflict (zero writes)
+pangolin upgrade --dry-run
+
+# Step 3: Safely apply new framework/ and manifest when conflict-free (auto-backups to .pangolin-backup/<UTC>/)
+pangolin upgrade runtime
+
+# Step 4: Read-only check of version, all checksums, and build / test / vet with -mod=readonly
+pangolin upgrade verify
+```
+
+</TabItem>
+</Tabs>
+
+### Understanding the 7 Three-Way Diff Classifications in `plan`
+
+| Classification | State (Base / Local / Target) | `upgrade runtime` Behavior |
+|---|---|---|
+| `unchanged` | All three match identically | Untouched |
+| `update` | Unmodified locally; updated in target release | Safely updated to target version |
+| `keep` | Local file already matches target version | Local file preserved |
+| `add` | New managed file added in target release | Added automatically |
+| `remove` | Existed in base, unmodified locally, removed in target | Safely removed |
+| `conflict` | Both local and target changed the file, or a changed managed file was deleted locally | **Refuses to apply**; prints only path and SHA-256 (never leaks file contents), never silently overwrites |
+| `missing` | Unchanged between base and target, but deleted locally | **Refuses to apply**; prompts to restore or resolve |
+
+- If `runtime` introduces new SQL migrations, run `go run ./cmd/migrate` after verification passes and before starting the API.
+- If a failure occurs mid-apply, the CLI automatically attempts to restore from `.pangolin-backup/<UTC>/` and prints explicit rollback instructions (see [Specs & Upgrades CLI Reference](cli-openapi-upgrade.md#3-automatic-recovery-and-manual-rollback) for Windows PowerShell and Bash manual restore steps).
+- **Items still requiring human review**: The API/migration/settings change counts in `plan` are classification summaries only—DB migrations, event schema compatibility, profile switches, and third-party compatibility still require engineer review.
+
+### Do Not Switch Organization Profile via Config Edits
+`tenant-only` and `organization` have distinct dependency graphs and database schemas and cannot be switched by editing `pangolin.json`. Enabling organizations on an existing project requires [forward migration and inventory checks](../data/migrations.md); API startup refuses to become ready if the database profile does not match.

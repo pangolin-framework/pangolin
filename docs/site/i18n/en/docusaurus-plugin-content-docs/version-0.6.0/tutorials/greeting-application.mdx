@@ -1,0 +1,127 @@
+---
+title: Building a Configurable Greeting Service
+description: Extend your first application by registering constructor-based DI services, declaring module defaults, and overriding configuration with environment variables.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/root-greeting.go';
+
+> **Where you are in the architecture**: `Entry main.go ->` **`[ Module.Configure (declare defaults + register DI constructors) -> Module.Start (read config + resolve services) ]`**
+>
+> **Prerequisites**: Complete [Your First Application](../getting-started/quickstart.mdx). This page continues in your **`hello-pangolin`** project with no extra packages or database needed.
+
+In the previous example, we hardcoded `fmt.Println("Hello, panGOlin!")` inside `Start`. In real projects, business logic belongs in a **Service** and environment-specific values (names, connection strings, timeouts) belong in **Configuration**. This tutorial connects both to a panGOlin module.
+
+---
+
+## Three Key Principles You Will Learn
+
+1. **Why register services in `Configure` instead of calling `NewGreetingService()` directly in `Start`?**
+   Letting the DI container manage services allows the runtime to resolve constructor dependencies automatically, enforce lifetimes (Singleton / Transient / Operation), run resource cleanup in reverse order during shutdown, and swap implementations cleanly in tests or extensions.
+2. **Why doesn't `GreetingService` need an interface inside the same module?**
+   Creating premature interfaces for everything in Go adds unnecessary boilerplate. panGOlin lets you register and resolve a concrete type `*GreetingService` directly within the same module; **only extract an interface into a `contracts` package and `Export` it when another module needs to call it** (see [Dependency Injection](../fundamentals/dependency-injection.mdx)).
+3. **How does configuration precedence work?**
+   ```text
+   Lowest priority ──────────────────────────────────────────────────────────▶ Highest priority
+   Built-in & module defaults (SetDefault) < File (file) < Env vars (environment) < CLI flags (cli)
+   ```
+   Sources on the right automatically override those on the left. Modules provide safe local defaults, and operators override them with environment variables at deployment time without changing code.
+
+---
+
+## 1. Replace `hello-pangolin/main.go`
+
+Overwrite `main.go` from the previous page with the complete program below (follow the inline step comments):
+
+<CodeBlock language="go" title="hello-pangolin/main.go">{source}</CodeBlock>
+
+### Walkthrough: `Configure` vs. `Start`
+
+1. **`b.SetDefault("app.name", "World")`** (inside `Configure`)
+   - Each module declares the configuration keys and defaults it owns. If two modules declare conflicting defaults for the same key, startup fails immediately instead of silently overwriting one another.
+2. **`module.AddSingleton(b.Services(), NewGreetingService)`** (inside `Configure`)
+   - Registers a constructor using the typed generic helper; the lookup key is the constructor's exact return type `*GreetingService`.
+   - `AddSingleton` creates one shared instance for the lifetime of the app; use `module.AddTransient` for a fresh instance on every resolution, or `module.AddOperation` for per-request/operation isolation (all support `module.As(contract)` to contribute an interface implementation).
+3. **`rt.Config().Lookup("app.name")`** (inside `Start`)
+   - By `Start`, all configuration layers have been merged, validated, and frozen read-only, so `Lookup` returns the effective value.
+4. **`module.Resolve[*GreetingService](ctx, rt.Services())`** (inside `Start`)
+   - Type-safe generic resolution checks types at compile time, eliminating manual `value.(*GreetingService)` assertions.
+5. **`app.Sources(config.Source{Name: "environment", Values: env})`** (inside `main`)
+   - panGOlin never silently scrapes every environment variable on the host. The application entry explicitly maps which environment variables feed which config keys, preventing accidental overrides from misspelled or sensitive variables.
+
+---
+
+## 2. Run and Test Environment Variable Overrides
+
+In **`hello-pangolin`**, run the default configuration first:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run .
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run .
+```
+
+</TabItem>
+</Tabs>
+
+Expected output (using the module default `"World"`):
+
+```text
+Hello, World!
+```
+
+Now inject `APP_NAME=Reader` to override the default and run again:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:APP_NAME = 'Reader'
+go run .
+Remove-Item Env:APP_NAME
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+APP_NAME=Reader go run .
+```
+
+</TabItem>
+</Tabs>
+
+Now you should see:
+
+```text
+Hello, Reader!
+```
+
+> **Tip**: You can also run `go run ./root-greeting` from `examples/basics` in the framework source repository to get the exact same output.
+
+---
+
+## Common Beginner Pitfalls
+
+- **Do not store `b.Services()` on a struct to register services later in `Start`**: Registration privileges are revoked immediately after `Configure` returns; calling them later is rejected so the service graph is fully locked before startup.
+- **Do not resolve services inside `Configure`**: Other modules may not have registered their services yet. Keep all resolution and runtime execution inside `Start` or request handling.
+
+---
+
+## Next Steps
+
+You have mastered panGOlin's single-module development loop! Next, you can:
+
+- Explore multi-module splits and cross-module contracts: read **[Modules](../fundamentals/modules.md)** and **[Dependency Injection](../fundamentals/dependency-injection.mdx)**.
+- Add required-field checks and URL validation to configuration: read **[Configuration](../fundamentals/configuration.mdx)**.
+- Experience a full API with JWT auth, PostgreSQL transactions, and background events: go to the **[Bookstore Tutorial](bookstore.md)**.
