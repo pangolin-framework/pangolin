@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/pangolin-framework/pangolin v0.5.1
+	github.com/pangolin-framework/pangolin v0.6.0
 	github.com/stephenafamo/bob v0.51.0
 	github.com/stephenafamo/scan v0.9.0
 )

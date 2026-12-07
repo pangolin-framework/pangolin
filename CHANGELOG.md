@@ -5,6 +5,34 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-07
+
+Introduces **`modules/pubkeyauth`** (implementing **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment** following **RFC 10027 Section 6.1.16 Request Initiation Verification**), formally deprecates legacy **`modules/deviceauth`**, and delivers four orthogonal extension layers for **`platform/audit`** and **`platform/audit/http`** via additive migrations `4900001_pubkeyauth.sql` and `4900002_audit_v060.sql` without modifying any previously released migrations (`3000001`–`4800035`).
+See [docs/release-notes/0.6.0.md](docs/release-notes/0.6.0.md) for the full release notes and [docs/evidence/v0.6.0.md](docs/evidence/v0.6.0.md) for verification evidence.
+
+### Added
+
+- **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment (`modules/pubkeyauth`, `modules/pubkeyauth/database`, `security/identity`, migration `4900001_pubkeyauth.sql`)**:
+  - New pure-stdlib (`crypto/ed25519`) authentication module implementing out-of-band Ed25519 public-key enrollment with **NO confirmation code generated or returned at registration** (`StartEnrollment`), OpenSSH `SHA256:...` fingerprint, `Hostname`/`Label`/`RegisteredFrom`/`RegisteredFromTrusted`, configurable `ApprovalURLBuilder` (default `?handle=<handle>`), `PollIntervalSeconds`, and `ExpiresInSeconds`.
+  - **RFC 10027 Section 6.1.16 (Request Initiation Verification)**: authenticated browser `ApproveEnrollment` requires no code input in the browser; when account policy sets `RequireConfirmCode: true`, the server generates a one-time confirmation code at approval time (persisting only its SHA-256 hash), transitions the enrollment to `awaiting_confirmation`, and returns the plaintext code ONCE to the browser for the user to enter into the CLI/desktop client via `ConfirmEnrollment` (constant-time SHA-256 verification, atomic brute-force lockout, typed `*InvalidCodeError{AttemptsLeft}` wrapping `ErrInvalidCode`).
+  - Manual public-key import (`ImportKey`) allowing authenticated users to bind Ed25519 public keys directly without browser polling.
+  - Configurable `Protocol` (`Audience`, `ChallengeDomain`, `RequestDomain`, `RotationDomain`, 3 `HeaderNames`, and `ChallengeEncoding`/`SignatureEncoding`) supporting single-use 32-byte server challenges (`IssueChallenge`, no `challenge_id` on wire) and NUL-delimited, audience-bound Ed25519 verification for control channels (`VerifyChallenge`, `VerifyChallengeRequest`) and HTTP management APIs (`VerifyHTTPRequest`, verifying signature BEFORE consuming the challenge and restoring `r.Body`).
+  - Audience-bound dual-proof `RotateKey` (with burned rotation proofs and fingerprint CAS), `ListKeys`/`GetKey`/`RevokeKey` (with `OnRevoked` hook), `PruneExpiredChallenges`, client signing helpers (`SignChallenge`, `SignChallengeRequest`, `SignHTTPRequest`), and `security/identity.Verifier` (`PublicKeyKind = "pubkey"`, `MethodPublicKey = "pubkey"`).
+  - Full PostgreSQL 18.7 (`FORCE RLS`), MySQL 8.4 (`utf8mb4_bin`), and SQLite (`CHECK` constraints) persistence, native `FuzzVerifyChallengeAndHTTPRequest`, adversarial/concurrency tests, 3-DB portability coverage, black-box use cases, and tri-locale documentation (`zh-Hant` / `en` / `ja-JP`).
+- **Four-Layer Orthogonal Extensions for `platform/audit` & `platform/audit/http` (migration `4900002_audit_v060.sql` in `ChainMigrationsFor`)**:
+  - **Core layer**: `Record.Extra` and `StoredRecord.Extra` implementing `domain.HasExtraProperties` (`domain.ExtraProperties` + `WithExtensionManager` under `audit.ExtensionEntityType = "audit.record"`), fail-closed sensitive-key guard (`ErrSensitiveExtraKey`, `WithSensitiveKeys`, `WithExtraRedactor`, `WithMaxExtraBytes`), context-aware `WithEnricher`, and same-transaction `WithWriteHook`.
+  - **Indexing, query & export layer**: cross-3-DB B-Tree index side-table `pangolin_audit_record_attributes` populated via `WithIndexedProperties(...)` and cleaned automatically by `ArchiveBefore`, `QueryFilter` multi-action `Actions []string`, exact attribute filtering `Attributes map[string]string`, monotonic `seq` keyset `Cursor` and `Order` (`OrderAsc`/`OrderDesc`), `ExportWithCursor`, and `WithCSVExtraColumns(...)` (with CSV formula neutralization).
+  - **Pluggable hash-chain layer**: `ComputeEntryHash` remains bit-for-bit identical to `v0.5.1` (`pangolin-audit-v2`) when `Extra` is empty and upgrades to `pangolin-audit-v3` with canonical key-sorted JSON when non-empty; added `WithEntryHasher`, `WithGenesisHash` (including `""`), and `WithLegacyVerifyHashers` for pre-existing chains.
+  - **HTTP customization layer**: `platform/audit/http.NewHandler` options `WithNextCursorHeader`, `WithActionQueryParam`, `WithFilterParser`, and `WithRecordProjector`.
+
+### Deprecated
+
+- **`modules/deviceauth` & `modules/deviceauth/database`**: Formally deprecated in favor of `modules/pubkeyauth` (retained compiling with existing tests for `v0.5.1` backward compatibility; marked `// Deprecated:` in Go doc comments, READMEs, and tri-locale active docs).
+
+### Fixed
+
+- Restored `docs/site/versions.json` listing all 5 frozen documentation snapshots (`0.5.1`, `0.4.0`, `0.3.0`, `0.2.0`, `0.1.0`).
+
 ## [0.5.1] - 2026-12-06
 
 Comprehensive full-repository security, correctness, and testing-standard hardening patch release for **panGOlin Framework v0.5.x**, resolving all verified audit findings across **both `v0.5.0` and pre-`v0.5.0` (`v0.1.0`–`v0.4.0`) modules**, adding backward-compatible additive migrations `4800009`–`4800035` without mutating any previously released migration (`3000001`–`4800008`), fixing all tri-locale `v0.5.0` documentation API examples (with standalone Go compilation in `scripts/check_docs_imports.py`), and raising the engineering quality gate to a 7-dimension standard (`tests/quality/standard.json` + `scripts/test_quality_gate.py`, overall raw coverage ≥ 92.00%, every framework package ≥ 90.00%, 22 Go native `Fuzz*` targets, 11 `Benchmark*` suites, and real 3-DB portability in CI).

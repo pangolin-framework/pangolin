@@ -221,17 +221,17 @@ func TestUC_MIG_04_UpgradeFrom4800008To4800035PreservesData(t *testing.T) {
 			}
 		})
 
-		t.Run("boundary-upgraded-schema-passes-exact-4800035-window", func(t *testing.T) {
+		t.Run("boundary-upgraded-schema-passes-exact-max-window", func(t *testing.T) {
 			allMap := map[string]fs.FS{}
 			for _, m := range baseMods {
 				allMap[m.Module] = m.FS
 			}
-			rNew, err := migration.New(env.DB, env.Dialect, migration.JoinFS(allMap), 4800035, 4800035)
+			rNew, err := migration.New(env.DB, env.Dialect, migration.JoinFS(allMap), ucharness.MaxMigrationVersion, ucharness.MaxMigrationVersion)
 			if err != nil {
-				t.Fatalf("migration.New(4800035): %v", err)
+				t.Fatalf("migration.New(%d): %v", ucharness.MaxMigrationVersion, err)
 			}
 			if err := rNew.CheckCompatibility(context.Background()); err != nil {
-				t.Fatalf("CheckCompatibility(4800035..4800035): %v", err)
+				t.Fatalf("CheckCompatibility(%d..%d): %v", ucharness.MaxMigrationVersion, ucharness.MaxMigrationVersion, err)
 			}
 		})
 	})

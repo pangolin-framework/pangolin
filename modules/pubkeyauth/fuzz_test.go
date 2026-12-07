@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -55,10 +56,11 @@ func FuzzVerifyChallengeAndHTTPRequest(f *testing.F) {
 	f.Add(key.ID, "not-valid-b64!!!", "sig", "/x", "body", false)
 
 	f.Fuzz(func(t *testing.T, keyID, challenge, sig, target, body string, dupHeader bool) {
-		if target == "" || target[0] != '/' || strings.ContainsAny(target, "\r\n ") {
-			target = "/fuzz"
+		req, err := http.NewRequest(http.MethodPost, "https://fuzz.local"+target, strings.NewReader(body))
+		if err != nil {
+			req, _ = http.NewRequest(http.MethodPost, "https://fuzz.local/fuzz", strings.NewReader(body))
+			req.URL = &url.URL{Scheme: "https", Host: "fuzz.local", Path: "/fuzz", RawPath: target}
 		}
-		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
 		req.Header.Set(pubkeyauth.DefaultHeaderKeyID, keyID)
 		req.Header.Set(pubkeyauth.DefaultHeaderChallenge, challenge)
 		req.Header.Set(pubkeyauth.DefaultHeaderSignature, sig)
