@@ -201,6 +201,20 @@ class BaselineChecks(unittest.TestCase):
         self.assertNotIn("./tests/m1", extra)
         self.assertTrue((ROOT / ".githooks/pre-push").is_file())
         self.assertTrue((ROOT / ".github/copilot-instructions.md").is_file())
+        # --pkg with --only go-linux-ci (and --mode ci --pkg without --only) MUST forward pkgs to run_docker_ci
+        # and MUST NOT record a full go-linux-ci gate cache stamp.
+        from unittest import mock as _mock
+        for argv in (
+            ["--mode", "ci", "--only", "go-linux-ci", "--pkg", "./tests/portability"],
+            ["--mode", "ci", "--pkg", "./tests/portability"],
+        ):
+            with _mock.patch.object(local_ci, "compute_scope_hashes", return_value={"tree_sha": "a" * 40, "go_hash": "b" * 40, "docs_hash": "c" * 40}), \
+                 _mock.patch.object(local_ci, "run_docker_ci") as m_ci, \
+                 _mock.patch.object(local_ci, "record_gate_pass") as m_rec:
+                self.assertEqual(local_ci.main(argv), 0)
+                m_ci.assert_called_once()
+                self.assertEqual(m_ci.call_args.kwargs.get("pkgs"), ["./tests/portability"])
+                m_rec.assert_not_called()
 
     def test_same_commit_logs_and_required_commands_are_enforced(self):
         (ROOT / ".cache").mkdir(exist_ok=True)

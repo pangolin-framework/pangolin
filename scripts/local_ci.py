@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -543,12 +544,19 @@ def down_docker_ci(project: str) -> None:
     _run_step(f"docker compose down ({project})", [*_compose_cmd(project), "down", "--volumes", "--rmi", "local"])
 
 
-def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = True, keep_compose: bool = False) -> None:
+def run_docker_ci(
+    project: str,
+    scope: str,
+    race: bool,
+    linux_container: bool = True,
+    keep_compose: bool = False,
+    pkgs: list[str] | None = None,
+) -> None:
     if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
         raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
     compose = _compose_cmd(project)
     linux_sqlc = ROOT / ".cache" / "linux-bin" / "sqlc"
-    if linux_container and not linux_sqlc.is_file():
+    if linux_container and not pkgs and not linux_sqlc.is_file():
         _ensure_linux_runner_image()
         linux_sqlc.parent.mkdir(parents=True, exist_ok=True)
         _run_step(
@@ -581,9 +589,61 @@ def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = 
         "PANGOLIN_M1_WORKER_DSN": "postgres://pangolin_worker:local-worker-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
         "PANGOLIN_M1_NATS_URL": "nats://127.0.0.1:14322",
         "PANGOLIN_M1_ISSUER": "http://127.0.0.1:18180",
+        "PANGOLIN_DATABASE_POSTGRES_DSN": "postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
+        "PANGOLIN_DATABASE_MYSQL_DSN": "pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts",
     }
     try:
-        if linux_container:
+        if pkgs:
+            # Targeted package debugging against live Compose DBs/Broker: run ONLY the
+            # requested Go package(s) — never the full 15-minute release gate or drills.
+            if linux_container:
+                _ensure_linux_runner_image()
+                pkg_args = " ".join(shlex.quote(p) for p in pkgs)
+                script = (
+                    "set -eu\n"
+                    "mkdir -p /work/.cache/go-tmp\n"
+                    "tar -C /source "
+                    "--exclude='./.cache' --exclude='./artifacts' --exclude='./%TEMP%' "
+                    "--exclude='./docs/site/node_modules' --exclude='./docs/site/build' --exclude='./docs/site/.docusaurus' --exclude='./docs/site/.cache' "
+                    "--exclude='./examples/realtime/client/node_modules' "
+                    "-cf - . | tar -C /work -xf -\n"
+                    "cd /work\n"
+                    "mkdir -p /work/.cache/go-mod /work/.cache/go-tmp /cache/go-build\n"
+                    "export GOMODCACHE=/work/.cache/go-mod GOCACHE=/cache/go-build GOTMPDIR=/work/.cache/go-tmp\n"
+                    f"go test -v -count=1 -race -tags=integration {pkg_args}\n"
+                )
+                container_env = {
+                    "PANGOLIN_M1_ADMIN_DSN": "postgres://pangolin_bootstrap:local-bootstrap-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_M1_APP_DSN": "postgres://pangolin_app:local-app-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_M1_WORKER_DSN": "postgres://pangolin_worker:local-worker-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_M1_NATS_URL": "nats://nats:4222",
+                    "PANGOLIN_M1_ISSUER": "http://127.0.0.1:18180",
+                    "PANGOLIN_M1_TOKEN_URL": "http://test-idp:8080/token",
+                    "PANGOLIN_JWKS_URL": "http://test-idp:8080/jwks.json",
+                    "PANGOLIN_DATABASE_POSTGRES_DSN": "postgres://pangolin_app:local-app-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_DATABASE_MYSQL_DSN": "pangolin_database:local-database-only@tcp(mysql:3306)/pangolin_db_contracts",
+                    "CGO_ENABLED": "1",
+                    "GOTOOLCHAIN": "local",
+                }
+                docker_argv = [
+                    "docker", "run", "--rm", "--network", f"{project}_default",
+                    "--label", "dev.pangolin.owner=pangolin-framework",
+                    "--label", "dev.pangolin.purpose=local-ci-targeted",
+                    "-v", f"{ROOT}:/source:ro",
+                    "-v", f"{LINUX_GOMOD_VOLUME}:/work/.cache/go-mod",
+                    "-v", f"{LINUX_GOCACHE_VOLUME}:/cache/go-build",
+                ]
+                for key, value in container_env.items():
+                    docker_argv.extend(["-e", f"{key}={value}"])
+                docker_argv.extend([LINUX_IMAGE, "sh", "-c", script])
+                _run_step(f"targeted Linux integration go test ({', '.join(pkgs)})", docker_argv)
+            else:
+                go_argv = ["go", "test", "-v", "-count=1", "-tags=integration"]
+                if race:
+                    go_argv.append("-race")
+                go_argv.extend(pkgs)
+                _run_step(f"targeted host integration go test ({', '.join(pkgs)})", go_argv, env=fixture_env)
+        elif linux_container:
             drills_dir = ROOT / "artifacts" / f"local-ci-drills-{project}"
             if drills_dir.exists():
                 shutil.rmtree(drills_dir)
@@ -839,6 +899,13 @@ def main(argv: list[str] | None = None) -> int:
                     parser.error(f"unknown gate '{part}'; choose from {', '.join(ATOMIC_GATES)}")
                 selected_only.append(part)
     targeted_pkgs = list(args.pkg or [])
+    if targeted_pkgs and not selected_only and not args.in_container:
+        if args.mode == "ci":
+            selected_only = ["go-linux-ci"]
+        elif args.no_docker:
+            selected_only = ["go-host"]
+        else:
+            selected_only = ["go-linux-fast"]
     try:
         if args.in_container:
             hashes = _container_hashes()
@@ -867,9 +934,16 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
             if ci_gates:
-                if args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
-                    run_docker_ci(args.project, args.scope, args.race, linux_container=not args.host_only_ci, keep_compose=args.keep_compose)
-                    if not args.host_only_ci:
+                if targeted_pkgs or args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
+                    run_docker_ci(
+                        args.project,
+                        args.scope,
+                        args.race,
+                        linux_container=not args.host_only_ci,
+                        keep_compose=args.keep_compose,
+                        pkgs=targeted_pkgs or None,
+                    )
+                    if not args.host_only_ci and not targeted_pkgs:
                         record_gate_pass("go-linux-ci", hashes["go_hash"], linux_docker=True, root=ROOT)
                         record_gate_pass("go-linux-fast", hashes["go_hash"], linux_docker=True, root=ROOT)
                         record_gate_pass("contracts", hashes["tree_sha"], linux_docker=True, root=ROOT)
