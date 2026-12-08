@@ -846,7 +846,7 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 	// MigrationsFor returns embedded files for all 3 engines.
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
 		entries, err := fs.ReadDir(pkdb.MigrationsFor(eng), ".")
-		if err != nil || len(entries) != 1 {
+		if err != nil || len(entries) != 2 {
 			t.Fatalf("MigrationsFor(%s) = (%v, %v)", eng, entries, err)
 		}
 	}

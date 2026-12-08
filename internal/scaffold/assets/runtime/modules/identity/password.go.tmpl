@@ -88,11 +88,11 @@ const (
 
 // VerifyPassword compares password against a PHC-encoded Argon2id hash in constant time.
 func VerifyPassword(password, encoded string) (bool, error) {
-	if password == "" || encoded == "" {
-		return false, nil
-	}
 	if len(password) > maxPasswordBytes {
 		return false, fmt.Errorf("%w: password length exceeds %d bytes", ErrInvalid, maxPasswordBytes)
+	}
+	if password == "" || encoded == "" {
+		return false, nil
 	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {

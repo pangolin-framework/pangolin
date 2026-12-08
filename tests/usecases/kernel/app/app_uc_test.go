@@ -124,6 +124,11 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 			t.Fatalf("GET /ping = (%d, %q), want (200, pong)", resp.StatusCode, string(body))
 		}
 
+		// addrCh is signaled inside miniHTTPApp.Start before host.Start
+		// finishes its trailing ctx.Err() check and ready.Store(true); allow
+		// app.Run to transition past StartRoot into <-ctx.Done() before cancel.
+		time.Sleep(150 * time.Millisecond)
+
 		cancel()
 		select {
 		case err := <-runDone:
@@ -161,11 +166,15 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 
 type failingConfigApp struct {
 	module.Base
-	started *atomic.Bool
+	started   *atomic.Bool
+	startedCh chan struct{}
 }
 
 func (m *failingConfigApp) Start(context.Context, module.Runtime) error {
 	m.started.Store(true)
+	if m.startedCh != nil {
+		close(m.startedCh)
+	}
 	return nil
 }
 
@@ -212,11 +221,20 @@ func TestUC_APP_02_InvalidConfigFailsBeforeModuleStart(t *testing.T) {
 
 	t.Run("happy-valid-config-starts-and-stops-cleanly", func(t *testing.T) {
 		var started atomic.Bool
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		startedCh := make(chan struct{})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		go func() {
+			select {
+			case <-startedCh:
+				time.Sleep(100 * time.Millisecond)
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 		err := app.Run(
 			ctx,
-			&failingConfigApp{started: &started},
+			&failingConfigApp{started: &started, startedCh: startedCh},
 			app.Sources(config.Source{
 				Name:   "environment",
 				Values: map[string]string{"uow.default_timeout": "3s"},
@@ -247,11 +265,20 @@ func TestUC_APP_03_StartupChecksErrorWrappedWithCause(t *testing.T) {
 
 	t.Run("happy-passing-startup-check-starts-and-stops-on-cancel", func(t *testing.T) {
 		var started, checked atomic.Bool
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		startedCh := make(chan struct{})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		go func() {
+			select {
+			case <-startedCh:
+				time.Sleep(100 * time.Millisecond)
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 		err := app.Run(
 			ctx,
-			&failingConfigApp{started: &started},
+			&failingConfigApp{started: &started, startedCh: startedCh},
 			app.StartupChecks(func(context.Context, module.Runtime) error {
 				checked.Store(true)
 				return nil

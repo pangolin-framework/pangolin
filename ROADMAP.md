@@ -118,6 +118,18 @@
 
 ---
 
+## `v0.7.0` — 全模組 UOW 對齊、認證／權限／API Key 企業強化與離線稽核驗證
+
+**主題**：補齊實戰導入回饋的核心缺陷（OIDC `RequireApproval` 連結保存、六組 DB Store 納入 UOW 交易邊界、保留當前 Session 修訂號同步），並在 `v1.0.0` 凍結前完成 `identity`、`oidc`、`policy`、`pubkeyauth`、`apikey` 與 `audit` 的企業營運能力演進。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **核心缺陷修復與六組 DB Store UOW 對齊** | 1. 修復 OIDC `RequireApproval` 情境 `CompleteUnboundCreate` 先落地 `ExternalLink` 再回傳 `ErrAccountPending`<br>2. 六組 DB Store（`identity/database`、`identity/oidc`、`pubkeyauth/database`、`apikey/database`、`keyring/database`、`settings/database`）全面感知 `persistence/database.Current(ctx)`，解決 SQLite `MaxOpen(1)` 死鎖並支援單一 UOW 跨模組原子提交／回滾（`settings/database` 通知延遲至 `uow.Committed`）<br>3. 修復 `ChangePassword`／`RevokeAllOtherSessions` 保留當前 Session（`KeepSessionID`）後既有 Access Token 被誤判撤銷（`BUG-03`） | **100% 自建**，零新第三方依賴 | 已交付（`v0.7.0`） |
+| **帳號生命週期、企業 OIDC 與權限管理強化** | `modules/identity` 新增 `AllowOptionalEmail`、`UpdateProfile`/`AdminUpdateAccount`、`DeleteAccount` + `OnAccountDeleted`、`ResetPassword`/`ResetPasswordSystem`、動態 `TTLResolver`、`IdleTimeout`、`SessionTouchInterval` 與自訂權限碼；`modules/identity/oidc` 新增內網／自簽 CA TLS、群組白名單、`RegistrationMode`、可插拔 `StateStore` 與帳號連結查詢／解綁；`security/policy` 新增角色名反查、批次計數、持有人列表與原子級聯刪除 `DeleteRoleCascade` | **100% 自建**，附加三庫遷移 `4910001_identity_optional_email.sql` 與 `4910002_oidc_enterprise.sql` | 已交付（`v0.7.0`） |
+| **公鑰認證、標準化 API Key 與離線稽核驗證** | `modules/pubkeyauth` 新增 `RevokeKeyWithReason`、`ListKeysForOwner`、`GetEnrollmentForViewer`、`AllowPaddedBase64`、`AllowEmptyDeviceLabel` 與自訂管理權限碼；`modules/apikey` 升級標準 `<prefix><random>` Base62 格式＋`platform/settings` 連動、`RevokeWithReason`、`ListByCreator`、`AllowEmptyName` 與自訂權限碼；`platform/audit` 新增 `PreviewArchiveBefore`、`ChainReport.ArchivedThroughSeq`/`ArchivedArchiveID` 與 `VerifyArchiveChain` | **100% 自建**，附加三庫遷移 `4910003_pubkeyauth_revoke_meta.sql` 與 `4910004_apikey_revoke_reason.sql` | 已交付（`v0.7.0`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。

@@ -232,6 +232,22 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 
 ---
 
+## v0.7.0 強化：帳號生命週期、選填 Email、動態 TTL／閒置逾時與 UOW 交易整合
+
+:::tip[New in v0.7.0]
+`v0.7.0` 透過附加跨三庫遷移 **`4910001_identity_optional_email.sql`** 與介面演進，新增以下能力（同時 `modules/identity/database` 全方法自動感知 `persistence/uow` 目前交易，於 SQLite `MaxOpen(1)` 下可與其他模組同 UOW 原子提交／回滾）：
+:::
+
+- **選填 Email（`Config.AllowOptionalEmail`）**：開放純 `username` 本地帳號（如內網管理帳號）；當 `Email == ""` 時資料庫 `email_norm` 存 `NULL`，多筆空 Email 帳號可同租戶共存，且 `EnrollTOTP` 自動改以 `Username` 作為帳戶標籤。
+- **完整帳號生命週期**：
+  - `UpdateProfile`／`AdminUpdateAccount`：樂觀鎖更新 `DisplayName` 與 `Email` 且**不遞增 `Revision`**（避免無故踢除線上 Session）。
+  - `DeleteAccount`（含 `Config.OnAccountDeleted` 回呼）：拒絕代入操作，刪除帳號並由資料庫外鍵級聯清理 Session、Refresh Token 與復原碼。
+  - `ResetPassword`（管理員，拒絕代入）與 `ResetPasswordSystem`（CLI／Bootstrap 無主體重設），以及 `RegisterRequest.InitialState` 與 `CreateExternalAccountWithOptions`。
+- **動態 TTL、閒置逾時與節流觸達**：支援 `Config.TTLResolver` 動態計算 Access／Refresh／Session TTL、`Config.IdleTimeout` 滑動閒置期限與 `Config.SessionTouchInterval`（預設 `30s`，唯讀 UOW 內安全跳過寫入）。
+- **可自訂權限碼（`Config.Permissions`）**：允許產品依自身命名空間覆寫預設 `identity.accounts.*`／`identity.impersonate` 權限碼。
+
+---
+
 ## 常見誤區
 
 - **❌ 誤區：沒有設定 `Encryptor` 就想啟用 TOTP**

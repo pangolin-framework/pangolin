@@ -44,8 +44,8 @@ Private=true（権限関連結果）：さらに principal_kind / principal_id /
 
 1. **古いロードの書き戻し防止**：`Delete` でローカルキャッシュを削除すると、「`Delete` より前にすでに開始していた `loader`」の反映もブロックし、遅れて返ってきた古いデータが削除直後のキャッシュを上書きするのを防ぎます。
 2. **ノード間無効化通知**：`NewMemory` には任意で `Publisher` を注入し、`application`／`version`／完全な `Scope` を含む無効化イベントを発行できます。受信側は現在のサービス資格で該当 Scope を再認可したうえで `Apply` を呼び出します（異なるアプリ／バージョン／Scope のイベントは即座に拒否され、`Apply` は対象リソース配下のすべての `principal`/`revision` バリアントを一括削除して再発行は行いません）。
-3. **プロセス間信頼性通知と 0.2.0 の境界**：
-   - `platform/cache` の Memory Adapter 自体には**プロセス間の共有や信頼配送の保証はありません**（プロセス間で確実な無効化が必要な場合は [Outbox](../events/reliable-delivery.md) と併用してください）。**Redis Adapter は現時点（0.2.0）では未提供です**。
+3. **プロセス間信頼性通知とマルチノードの境界**：
+   - `platform/cache` の Memory Adapter 自体には**プロセス間の共有や信頼配送の保証はありません**（プロセス間で確実な無効化が必要な場合は [Outbox](../events/reliable-delivery.md) と併用し、複数インスタンス間の共有キャッシュには独立サブモジュール `platform/cache/redis` を利用してください。詳細は [分散ロックと Redis キャッシュ](distributed-locks-and-redis.md) を参照）。
    - データベースコミット後の `cache.Delete` 失敗は**業務トランザクションのロールバックを意味しません**。整合性に極めて敏感な読み取りでは、ソースバージョン照合（[Settings](settings.mdx) の手法）を組み込むか、直接ソース DB を参照してください。
 
 ---

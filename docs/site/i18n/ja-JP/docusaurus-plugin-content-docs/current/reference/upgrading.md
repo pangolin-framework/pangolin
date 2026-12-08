@@ -8,7 +8,23 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.6.0** 正式リリースに対応しています（前版の `v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.7.0** 正式リリースに対応しています（公開済みの `v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.6.0` から `v0.7.0` へのアップグレード：UOW 全ストア統一、エンタープライズ認証・認可とオフライン監査検証
+
+:::tip[New in v0.7.0]
+`v0.7.0` では OIDC `RequireApproval` 時の `ExternalLink` 未保存バグ修正と 6 つの主要 DB ストアの `persistence/uow` 対応（SQLite `MaxOpen(1)` デッドロック解消・原子的ロールバック対応）を実施し、`v1.0.0` 前に `identity.Store`・`policy.GrantStore`・`pubkeyauth.Store`・`apikey.Store` インターフェースを整理しました。既存の `3000001`–`4900002` マイグレーションは一切変更せず、追加マイグレーション **`4910001`–`4910004`** として提供します（アプリ独自マイグレーション基準は引き続き `5000000+`）。
+:::
+
+| 領域 | `v0.7.0` の主な変更点 | アップグレード時の注意 |
+|---|---|---|
+| **UOW 対応 DB ストア統一**（`identity/database`、`identity/oidc`、`pubkeyauth/database`、`apikey/database`、`keyring/database`、`settings/database`） | 6 ストアすべてが `persistence/database.Current(ctx)` の既存 UOW トランザクションへ自動参加し、SQLite `MaxOpen(1)` でもデッドロックせず原子的ロールバックを実現；`settings/database` は無効化通知を `uow.Committed` 後へ遅延 | `identity.Store`・`policy.GrantStore`・`pubkeyauth.Store`・`apikey.Store` の独自実装がある場合は追加メソッドの実装が必要 |
+| **アカウントライフサイクルと任意 Email**（`modules/identity`、`modules/identity/database`） | `ChangePassword`／`RevokeAllOtherSessions` で保持した現在セッション（`KeepSessionID`）の既存アクセストークンが失効誤判定される不具合を修正；`AllowOptionalEmail`（空メール複数共存）、`UpdateProfile`／`AdminUpdateAccount`（`Revision` 維持）、`DeleteAccount` + `OnAccountDeleted`、`ResetPassword`／`ResetPasswordSystem`、`RegisterRequest.InitialState`、`CreateExternalAccountWithOptions`、動的 `TTLResolver`、`IdleTimeout`、`SessionTouchInterval`、カスタム `Permissions` を追加 | 導入時に **`4910001_identity_optional_email.sql`** を適用（SQLite は外部キー子表を保持する安全な 12-step 再構築を実行） |
+| **エンタープライズ OIDC と連携管理**（`modules/identity/oidc`） | `RequireApproval` 下で `ExternalLink` を先保存するよう修正；`AllowPrivateNetworks`／`AllowLoopback`、Provider 別 `CAPEM`／`InsecureSkipVerify`／`HTTPClientForProvider`、`AllowedGroups`、`RegistrationMode`、差し替え可能 `StateStore`、`PeekLinkTicket`、`CompleteUnboundBindForAccount`、`ListAccountLinks`、`UnbindAccountLink` を追加 | 導入時に **`4910002_oidc_enterprise.sql`** を適用 |
+| **ポリシー検索・集計とカスケード削除**（`security/policy`、`security/policy/database`） | `GetRoleByName`、`RoleHolderCounts`、`RoleHolders`、`ListRoleAssignments`、`DeleteRoleCascade`、`WithPermissionCodes` を追加 | DB マイグレーション不要 |
+| **公開鍵認証・API Key・オフライン監査検証**（`modules/pubkeyauth`、`modules/apikey`、`platform/audit`） | `pubkeyauth` に `RevokeKeyWithReason`・`ListKeysForOwner`・`GetEnrollmentForViewer`・`AllowPaddedBase64`・`AllowEmptyDeviceLabel`・`PermissionManage`、`apikey` に Base62 設定連動・`RevokeWithReason`・`ListByCreator`・`AllowEmptyName`・`Permissions`、`audit` に `PreviewArchiveBefore`・`ChainReport.ArchivedThroughSeq`/`ArchivedArchiveID`・`VerifyArchiveChain` を追加 | 導入モジュールに応じて **`4910003_pubkeyauth_revoke_meta.sql`**・**`4910004_apikey_revoke_reason.sql`** を適用（`audit` はマイグレーション不要） |
 
 ---
 
@@ -76,8 +92,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.6.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.7.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

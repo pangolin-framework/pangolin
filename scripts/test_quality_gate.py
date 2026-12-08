@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 
+import check_release_versions
 import contracts
 
 ROOT = contracts.ROOT
@@ -96,6 +97,15 @@ def check_static(root: Path = ROOT) -> dict:
     prefixes = std.get("framework_package_prefixes") or []
     if not prefixes:
         raise ValueError("framework_package_prefixes must be non-empty")
+
+    if (root / "go.mod").is_file():
+        discovered_submods = sorted(s.rel_dir for s in check_release_versions.discover_publishable_submodules(root))
+        declared_submods = sorted(std.get("optional_submodules") or [])
+        if declared_submods != discovered_submods:
+            raise ValueError(
+                f"tests/quality/standard.json optional_submodules {declared_submods} does not match "
+                f"dynamically discovered publishable Go sub-modules {discovered_submods}"
+            )
 
     dims = std.get("dimensions") or {}
     missing_dims = [d for d in REQUIRED_DIMENSIONS if d not in dims]

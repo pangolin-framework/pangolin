@@ -196,3 +196,15 @@ func setupExtendedAudit(db *sql.DB, dialect dbport.Dialect, authz policy.Authori
 	return mgr, handler, nil
 }
 ```
+
+---
+
+## v0.7.0 強化：アーカイブのドライラン事前確認とオフラインアーカイブ連続性検証
+
+:::tip[New in v0.7.0]
+`v0.7.0` では DB マイグレーション不要で `platform/audit.Manager` のアーカイブ運用とオフライン監査検証を強化しました：
+:::
+
+- **ドライラン事前確認（`PreviewArchiveBefore`）**：読み取り専用トランザクション（PG RLS 適用）で指定 `cutoff` に対して `ArchiveBefore` がアーカイブ・削除する連続プレフィックス件数を正確に返します（書き込み・削除・`ArchiveSink` 呼び出し一切なし）。
+- **`ChainReport` のアーカイブアンカー情報**：`VerifyChain` が `pangolin_audit_archives` から `ArchivedThroughSeq` と `ArchivedArchiveID` を直接設定し、オンラインチェーン開始点と直近アーカイブ境界を明示します。
+- **アーカイブ＋オンラインチェーン一気通貫検証（`VerifyArchiveChain`）**：`ArchiveSink` の JSONL 束、DB レシートの SHA-256／シーケンス範囲、テナント一致、Genesis からの `seq`／`prev_hash` 連続性、各行 `entry_hash`（カスタム／レガシーハッシャー対応）、さらにオンライン `chain_links` 先頭との接続性を検証します。`DB == nil` と明示的 `archiveIDs` による完全オフライン検証にも対応します。

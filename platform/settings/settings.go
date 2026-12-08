@@ -56,6 +56,7 @@ type Definition struct {
 	Key               string
 	Default           json.RawMessage
 	Inherit           bool
+	DisallowUserLayer bool
 	Validate          func(json.RawMessage) error
 	Group             string
 	DisplayName       string
@@ -152,12 +153,15 @@ type standardOrder struct {
 	addrs []Layer
 }
 
-func (s *Service) order(ctx context.Context, b scope.ScopeBinding, inherit bool) (standardOrder, error) {
-	o := standardOrder{
-		names: []LayerName{LayerUser, ownLayerName(b.Ref.Kind)},
-		addrs: []Layer{{Ref: b.Ref, User: b.Principal}, {Ref: b.Ref}},
+func (s *Service) order(ctx context.Context, b scope.ScopeBinding, d Definition) (standardOrder, error) {
+	var o standardOrder
+	if !d.DisallowUserLayer {
+		o.names = append(o.names, LayerUser)
+		o.addrs = append(o.addrs, Layer{Ref: b.Ref, User: b.Principal})
 	}
-	if !inherit {
+	o.names = append(o.names, ownLayerName(b.Ref.Kind))
+	o.addrs = append(o.addrs, Layer{Ref: b.Ref})
+	if !d.Inherit {
 		o.names = append(o.names, LayerDefault)
 		return o, nil
 	}
@@ -206,7 +210,7 @@ func (s *Service) Layers(ctx context.Context, key string) ([]LayerName, error) {
 	if !ok {
 		return nil, ErrInvalid
 	}
-	o, err := s.order(ctx, b, d.Inherit)
+	o, err := s.order(ctx, b, d)
 	if err != nil {
 		return nil, err
 	}
@@ -214,9 +218,10 @@ func (s *Service) Layers(ctx context.Context, key string) ([]LayerName, error) {
 }
 
 // Resolve returns the highest-priority standard value for key, walking the
-// explicit standard layers: the owner-local user layer, the own-scope layer,
-// then for inheriting definitions the enterprise parent, tenant, Global and
-// Config, and finally the declared default.
+// explicit standard layers: the owner-local user layer (unless
+// DisallowUserLayer is set), the own-scope layer, then for inheriting
+// definitions the enterprise parent, tenant, Global and Config, and finally
+// the declared default.
 func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	b, ok := scope.Current(ctx)
 	if !ok {
@@ -226,7 +231,7 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	if !ok {
 		return Result{}, ErrInvalid
 	}
-	o, err := s.order(ctx, b, d.Inherit)
+	o, err := s.order(ctx, b, d)
 	if err != nil {
 		return Result{}, err
 	}

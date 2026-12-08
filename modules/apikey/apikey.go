@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -36,7 +35,62 @@ var (
 const (
 	PermissionRead   = "apikeys.read"
 	PermissionManage = "apikeys.manage"
+
+	// DefaultPrefix is the default literal API Key prefix in the standard
+	// <prefix><random> wire format.
+	DefaultPrefix = "pgak_"
+	// MinPrefixLength and MaxPrefixLength bound custom API Key prefixes.
+	// Keeping prefixes <= 32 characters guarantees APIKey.Prefix (<prefix><8-char hint>)
+	// fits within MySQL VARCHAR(64) without schema changes.
+	MinPrefixLength = 1
+	MaxPrefixLength = 32
+
+	// DefaultSecretLength is the default number of random Base62 characters
+	// generated after the prefix (190.5 bits total; 142.9 bits unexposed after DisplayHintLength).
+	DefaultSecretLength = 32
+	// MinSecretLength enforces >= 128 bits of unexposed entropy after DisplayHintLength
+	// ((30 - 8) * log2(62) = 131.0 bits >= 128 bits).
+	MinSecretLength = 30
+	// MaxSecretLength caps the random body length to prevent oversized headers and DoS.
+	MaxSecretLength = 128
+
+	// DisplayHintLength is the number of leading characters of the random Base62 body
+	// appended to the configured prefix to form the non-secret APIKey.Prefix display hint.
+	DisplayHintLength = 8
 )
+
+const base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// ValidatePrefix validates an API Key literal prefix.
+// Prefixes must be 1..32 ASCII characters, start with an alphanumeric character
+// [A-Za-z0-9], and contain only [A-Za-z0-9_-].
+func ValidatePrefix(prefix string) error {
+	if len(prefix) < MinPrefixLength || len(prefix) > MaxPrefixLength {
+		return fmt.Errorf("%w: prefix length must be between %d and %d", ErrInvalid, MinPrefixLength, MaxPrefixLength)
+	}
+	if !isASCIIAlphaNum(prefix[0]) {
+		return fmt.Errorf("%w: prefix must start with an ASCII letter or digit", ErrInvalid)
+	}
+	for i := 1; i < len(prefix); i++ {
+		c := prefix[i]
+		if !isASCIIAlphaNum(c) && c != '_' && c != '-' {
+			return fmt.Errorf("%w: prefix contains invalid character %q", ErrInvalid, c)
+		}
+	}
+	return nil
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// ValidateSecretLength validates the length of the random Base62 secret body.
+func ValidateSecretLength(length int) error {
+	if length < MinSecretLength || length > MaxSecretLength {
+		return fmt.Errorf("%w: secret length must be between %d and %d", ErrInvalid, MinSecretLength, MaxSecretLength)
+	}
+	return nil
+}
 
 // RegisterPermissions declares modules/apikey permissions in policy.DefinitionBuilder.
 func RegisterPermissions(b *policy.DefinitionBuilder) error {
@@ -51,6 +105,13 @@ func RegisterPermissions(b *policy.DefinitionBuilder) error {
 	b.Add(policy.PermissionDefinition{Code: PermissionRead, Group: "apikeys", DisplayName: "Read API Keys"})
 	b.Add(policy.PermissionDefinition{Code: PermissionManage, Group: "apikeys", Parent: PermissionRead, DisplayName: "Manage API Keys"})
 	return nil
+}
+
+// PermissionCodes optionally overrides the default modules/apikey permission
+// codes checked by Service methods. Zero-value fields fall back to package defaults.
+type PermissionCodes struct {
+	Read   string
+	Manage string
 }
 
 // APIKey stores non-secret API Key metadata and secret hashes. Plaintext key
@@ -68,6 +129,7 @@ type APIKey struct {
 	ExpiresAt        *time.Time         `json:"expires_at,omitempty"`
 	ExpiryNotifiedAt *time.Time         `json:"expiry_notified_at,omitempty"`
 	RevokedAt        *time.Time         `json:"revoked_at,omitempty"`
+	RevokeReason     string             `json:"revoke_reason,omitempty"`
 	LastUsedAt       *time.Time         `json:"last_used_at,omitempty"`
 	CreatedAt        time.Time          `json:"created_at"`
 	UpdatedAt        time.Time          `json:"updated_at"`
@@ -84,8 +146,10 @@ type Store interface {
 	Get(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error)
 	FindBySecretHash(ctx context.Context, secretHash string) (APIKey, error)
 	List(ctx context.Context, target scope.ScopeRef) ([]APIKey, error)
+	ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]APIKey, error)
 	Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (APIKey, error)
 	Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
+	RevokeWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, at time.Time) error
 	TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
 	ListExpiringUnnotified(ctx context.Context, target scope.ScopeRef, now, cutoff time.Time) ([]APIKey, error)
 	MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
@@ -99,6 +163,20 @@ type expiryNotificationReleaser interface {
 type Config struct {
 	Store Store
 	Clock func() time.Time
+	// DefaultPrefix sets the API Key literal prefix used when Settings is nil
+	// (defaults to DefaultPrefix = "pgak_").
+	DefaultPrefix string
+	// DefaultSecretLength sets the Base62 random body length used when Settings
+	// is nil (defaults to DefaultSecretLength = 32).
+	DefaultSecretLength int
+	// Settings optionally resolves tenant/scope/global/config prefix and secret
+	// length through platform/settings (register apikey.SettingDefinitions in
+	// settings.Service). When set, resolution failures fail closed.
+	Settings SettingsResolver
+	// AllowEmptyName permits creating API keys with an empty Name/label (defaults to false).
+	AllowEmptyName bool
+	// Permissions optionally overrides PermissionRead and PermissionManage.
+	Permissions *PermissionCodes
 	// OnRevoked is called immediately upon Revoke (e.g. to disconnect active realtime sessions).
 	OnRevoked func(ctx context.Context, target scope.ScopeRef, keyID string)
 	// OnExpiring is called by NotifyExpiring for each key nearing expiration.
@@ -116,6 +194,16 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.Store == nil {
 		return nil, ErrInvalid
 	}
+	if cfg.DefaultPrefix == "" {
+		cfg.DefaultPrefix = DefaultPrefix
+	} else if err := ValidatePrefix(cfg.DefaultPrefix); err != nil {
+		return nil, err
+	}
+	if cfg.DefaultSecretLength == 0 {
+		cfg.DefaultSecretLength = DefaultSecretLength
+	} else if err := ValidateSecretLength(cfg.DefaultSecretLength); err != nil {
+		return nil, err
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -123,6 +211,20 @@ func NewService(cfg Config) (*Service, error) {
 }
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
+
+func (s *Service) permRead() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.Read) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.Read)
+	}
+	return PermissionRead
+}
+
+func (s *Service) permManage() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.Manage) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.Manage)
+	}
+	return PermissionManage
+}
 
 // CreateRequest requests a new API Key scoped to the caller's active ScopeBinding.
 type CreateRequest struct {
@@ -140,12 +242,12 @@ type IssuedKey struct {
 // Create verifies the caller holds apikeys.manage AND every single requested
 // permission (enforcing creator permission ceiling), then persists a new key.
 func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req CreateRequest) (IssuedKey, error) {
-	if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
 	b, _ := scope.Current(ctx)
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || len(req.Permissions) == 0 {
+	if (!s.cfg.AllowEmptyName && req.Name == "") || len(req.Permissions) == 0 {
 		return IssuedKey{}, ErrInvalid
 	}
 	now := s.now()
@@ -170,8 +272,13 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	}
 	slices.Sort(dedup)
 
+	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
+	if err != nil {
+		return IssuedKey{}, err
+	}
+
 	id := newID("ak")
-	prefix, rawSecret := generateAPIKeySecret()
+	prefix, rawSecret := generateAPIKeySecret(keyPrefix, secretLength)
 	key := APIKey{
 		ID:          id,
 		Scope:       b.Ref,
@@ -193,7 +300,7 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 // Rotate generates a fresh secret for keyID while keeping the previous secret
 // valid for gracePeriod so clients can switch with zero downtime.
 func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID string, gracePeriod time.Duration) (IssuedKey, error) {
-	if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
 	if gracePeriod < 0 {
@@ -217,7 +324,11 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 			return IssuedKey{}, fmt.Errorf("%w: caller lacks permission %q", ErrPermissionEscalation, p)
 		}
 	}
-	prefix, rawSecret := generateAPIKeySecret()
+	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
+	if err != nil {
+		return IssuedKey{}, err
+	}
+	prefix, rawSecret := generateAPIKeySecret(keyPrefix, secretLength)
 	var prevExp *time.Time
 	var prevHash string
 	if gracePeriod > 0 {
@@ -235,11 +346,17 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 // Revoke immediately revokes keyID and triggers OnRevoked (e.g. to disconnect
 // live realtime sessions).
 func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, keyID string) error {
-	if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+	return s.RevokeWithReason(ctx, authz, keyID, "")
+}
+
+// RevokeWithReason immediately revokes keyID, records a non-secret revocation
+// reason, and triggers OnRevoked.
+func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer, keyID, reason string) error {
+	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return err
 	}
 	b, _ := scope.Current(ctx)
-	if err := s.cfg.Store.Revoke(ctx, b.Ref, keyID, s.now()); err != nil {
+	if err := s.cfg.Store.RevokeWithReason(ctx, b.Ref, keyID, strings.TrimSpace(reason), s.now()); err != nil {
 		return err
 	}
 	if s.cfg.OnRevoked != nil {
@@ -250,11 +367,34 @@ func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, keyID str
 
 // List lists all API Keys inside the active scope.
 func (s *Service) List(ctx context.Context, authz policy.Authorizer) ([]APIKey, error) {
-	if err := policy.Require(ctx, authz, PermissionRead, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permRead(), nil); err != nil {
 		return nil, err
 	}
 	b, _ := scope.Current(ctx)
 	return s.cfg.Store.List(ctx, b.Ref)
+}
+
+// ListByCreator lists all API Keys created by creator inside the active scope.
+// Self-lookup (creator == current principal) is permitted without the admin read
+// permission; viewing another creator's keys requires authz holding the read
+// permission.
+func (s *Service) ListByCreator(ctx context.Context, authz policy.Authorizer, creator scope.PrincipalRef) ([]APIKey, error) {
+	if ctx == nil || strings.TrimSpace(creator.Kind) == "" || strings.TrimSpace(creator.ID) == "" {
+		return nil, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, scope.ErrDenied
+	}
+	if creator != b.Principal {
+		if authz == nil {
+			return nil, scope.ErrDenied
+		}
+		if err := policy.Require(ctx, authz, s.permRead(), nil); err != nil {
+			return nil, err
+		}
+	}
+	return s.cfg.Store.ListByCreator(ctx, b.Ref, creator)
 }
 
 // NotifyExpiring finds active keys in target expiring within window that have
@@ -408,14 +548,30 @@ func HashSecret(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func generateAPIKeySecret() (prefix, secret string) {
-	var pBytes [4]byte
-	var sBytes [24]byte
-	_, _ = rand.Read(pBytes[:])
-	_, _ = rand.Read(sBytes[:])
-	prefix = "pgak_" + hex.EncodeToString(pBytes[:])
-	secret = prefix + "_" + base64.RawURLEncoding.EncodeToString(sBytes[:])
-	return prefix, secret
+func randomBase62(length int) string {
+	// 248 = 62 * 4 is the largest multiple of 62 fitting in a byte, giving
+	// exact uniform selection across all 62 symbols with zero modulo bias.
+	const maxUnbiasedByte = 248
+	out := make([]byte, 0, length)
+	buf := make([]byte, length+length/8+8)
+	for len(out) < length {
+		_, _ = rand.Read(buf)
+		for _, b := range buf {
+			if b >= maxUnbiasedByte {
+				continue
+			}
+			out = append(out, base62Alphabet[b%62])
+			if len(out) == length {
+				break
+			}
+		}
+	}
+	return string(out)
+}
+
+func generateAPIKeySecret(keyPrefix string, secretLength int) (displayPrefix, secret string) {
+	body := randomBase62(secretLength)
+	return keyPrefix + body[:DisplayHintLength], keyPrefix + body
 }
 
 func newID(prefix string) string {

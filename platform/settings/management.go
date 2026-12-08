@@ -249,17 +249,18 @@ type ChainEntry struct {
 // ordered layer-by-layer resolution chain for a setting. Secret values are
 // masked as "[REDACTED]" to prevent accidental leakage over management APIs.
 type Inspection struct {
-	Key            string          `json:"key"`
-	Group          string          `json:"group,omitempty"`
-	DisplayName    string          `json:"display_name,omitempty"`
-	Description    string          `json:"description,omitempty"`
-	Inherit        bool            `json:"inherit"`
-	Encrypted      bool            `json:"encrypted"`
-	Locked         bool            `json:"locked"`
-	Version        uint64          `json:"version"`
-	EffectiveLayer LayerName       `json:"effective_layer"`
-	Effective      json.RawMessage `json:"effective"`
-	Chain          []ChainEntry    `json:"chain"`
+	Key               string          `json:"key"`
+	Group             string          `json:"group,omitempty"`
+	DisplayName       string          `json:"display_name,omitempty"`
+	Description       string          `json:"description,omitempty"`
+	Inherit           bool            `json:"inherit"`
+	DisallowUserLayer bool            `json:"disallow_user_layer,omitempty"`
+	Encrypted         bool            `json:"encrypted"`
+	Locked            bool            `json:"locked"`
+	Version           uint64          `json:"version"`
+	EffectiveLayer    LayerName       `json:"effective_layer"`
+	Effective         json.RawMessage `json:"effective"`
+	Chain             []ChainEntry    `json:"chain"`
 }
 
 type encryptedEnvelope struct {
@@ -360,6 +361,15 @@ func isDetailedProvider(p Provider) bool {
 	return true
 }
 
+// IsLocked reports whether key is locked against runtime mutations by
+// WithLockedKeys or a LockChecker provider (such as WithLockedConfiguration).
+func (s *Service) IsLocked(key string) bool {
+	if s == nil || key == "" {
+		return false
+	}
+	return s.isLocked(key)
+}
+
 func (s *Service) isLocked(key string) bool {
 	if s.lockedKeys[key] {
 		return true
@@ -454,7 +464,7 @@ func (s *Service) Inspect(ctx context.Context, key string) (Inspection, error) {
 	if !ok {
 		return Inspection{}, ErrInvalid
 	}
-	o, err := s.order(ctx, b, d.Inherit)
+	o, err := s.order(ctx, b, d)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -563,17 +573,18 @@ func (s *Service) Inspect(ctx context.Context, key string) (Inspection, error) {
 	}
 
 	return Inspection{
-		Key:            d.Key,
-		Group:          d.Group,
-		DisplayName:    d.DisplayName,
-		Description:    d.Description,
-		Inherit:        d.Inherit,
-		Encrypted:      d.Encrypted,
-		Locked:         locked,
-		Version:        ds.Version,
-		EffectiveLayer: effLayer,
-		Effective:      effVal,
-		Chain:          chain,
+		Key:               d.Key,
+		Group:             d.Group,
+		DisplayName:       d.DisplayName,
+		Description:       d.Description,
+		Inherit:           d.Inherit,
+		DisallowUserLayer: d.DisallowUserLayer,
+		Encrypted:         d.Encrypted,
+		Locked:            locked,
+		Version:           ds.Version,
+		EffectiveLayer:    effLayer,
+		Effective:         effVal,
+		Chain:             chain,
 	}, nil
 }
 
@@ -628,6 +639,9 @@ func (s *Service) UpdateLayer(ctx context.Context, a policy.Authorizer, layerNam
 func (s *Service) putLayerInternal(ctx context.Context, layer Layer, key string, value json.RawMessage) (uint64, error) {
 	d, ok := s.definitions[key]
 	if !ok {
+		return 0, ErrInvalid
+	}
+	if d.DisallowUserLayer && layer.User != (scope.PrincipalRef{}) {
 		return 0, ErrInvalid
 	}
 	if s.isLocked(key) {
@@ -739,6 +753,9 @@ func (s *Service) DeleteLayer(ctx context.Context, a policy.Authorizer, layerNam
 	}
 	d, ok := s.definitions[key]
 	if !ok {
+		return 0, ErrInvalid
+	}
+	if d.DisallowUserLayer && layer.User != (scope.PrincipalRef{}) {
 		return 0, ErrInvalid
 	}
 	if s.isLocked(key) {

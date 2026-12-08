@@ -162,17 +162,24 @@ def check_module_docs(mapping):
 def merge_profiles(paths, output):
     blocks = {}
     for path in paths:
-        lines = path.read_text().splitlines()
-        if not lines or lines[0] != "mode: atomic":
-            raise ValueError("missing atomic suite profile")
-        for line in lines[1:]:
-            location, statements, count = line.rsplit(" ", 2)
-            statements, count = int(statements), int(count)
-            if location in blocks and blocks[location][0] != statements:
-                raise ValueError("coverage block metadata drift")
-            previous = blocks.get(location, (statements, 0))
-            blocks[location] = (statements, max(count, previous[1]))
-    output.write_text("mode: atomic\n" + "\n".join(f"{k} {s} {c}" for k, (s, c) in sorted(blocks.items())) + "\n")
+        with Path(path).open("r", encoding="utf-8") as handle:
+            header = handle.readline().strip()
+            if header != "mode: atomic":
+                raise ValueError("missing atomic suite profile")
+            for raw in handle:
+                line = raw.strip()
+                if not line:
+                    continue
+                location, statements, count = line.rsplit(" ", 2)
+                statements, count = int(statements), int(count)
+                if location in blocks and blocks[location][0] != statements:
+                    raise ValueError("coverage block metadata drift")
+                previous = blocks.get(location, (statements, 0))
+                blocks[location] = (statements, max(count, previous[1]))
+    with Path(output).open("w", encoding="utf-8") as handle:
+        handle.write("mode: atomic\n")
+        for k, (s, c) in sorted(blocks.items()):
+            handle.write(f"{k} {s} {c}\n")
 
 
 def validate_commands(commands, race):

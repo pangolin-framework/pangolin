@@ -24,12 +24,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
+import check_release_versions
 import contracts
 import test_runner
 
@@ -400,10 +402,9 @@ def run_go_portability_checks(pkgs: list[str] | None = None) -> None:
         )
         uc_passed = test_runner.validate_usecase_tests(uc_out)
         print(f"[PASS] validate_usecase_tests: {len(uc_passed)} passed, 0 failed, 0 unmarked skips", flush=True)
-    for rel_submod in ("persistence/bob", "modules/identity/oidc", "platform/blob/s3", "platform/cache/redis"):
-        sub_dir = ROOT / rel_submod
-        if (sub_dir / "go.mod").is_file():
-            _run_step(f"go test {rel_submod} (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=sub_dir)
+    for sub in check_release_versions.discover_publishable_submodules(ROOT):
+        sub_dir = ROOT / sub.rel_dir
+        _run_step(f"go test {sub.rel_dir} (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=sub_dir)
     _run_step("test_quality_gate.py --run-bench", [sys.executable, "scripts/test_quality_gate.py", "--run-bench"])
 
 
@@ -543,12 +544,19 @@ def down_docker_ci(project: str) -> None:
     _run_step(f"docker compose down ({project})", [*_compose_cmd(project), "down", "--volumes", "--rmi", "local"])
 
 
-def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = True, keep_compose: bool = False) -> None:
+def run_docker_ci(
+    project: str,
+    scope: str,
+    race: bool,
+    linux_container: bool = True,
+    keep_compose: bool = False,
+    pkgs: list[str] | None = None,
+) -> None:
     if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
         raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
     compose = _compose_cmd(project)
     linux_sqlc = ROOT / ".cache" / "linux-bin" / "sqlc"
-    if linux_container and not linux_sqlc.is_file():
+    if linux_container and not pkgs and not linux_sqlc.is_file():
         _ensure_linux_runner_image()
         linux_sqlc.parent.mkdir(parents=True, exist_ok=True)
         _run_step(
@@ -581,9 +589,61 @@ def run_docker_ci(project: str, scope: str, race: bool, linux_container: bool = 
         "PANGOLIN_M1_WORKER_DSN": "postgres://pangolin_worker:local-worker-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
         "PANGOLIN_M1_NATS_URL": "nats://127.0.0.1:14322",
         "PANGOLIN_M1_ISSUER": "http://127.0.0.1:18180",
+        "PANGOLIN_DATABASE_POSTGRES_DSN": "postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
+        "PANGOLIN_DATABASE_MYSQL_DSN": "pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts",
     }
     try:
-        if linux_container:
+        if pkgs:
+            # Targeted package debugging against live Compose DBs/Broker: run ONLY the
+            # requested Go package(s) — never the full 15-minute release gate or drills.
+            if linux_container:
+                _ensure_linux_runner_image()
+                pkg_args = " ".join(shlex.quote(p) for p in pkgs)
+                script = (
+                    "set -eu\n"
+                    "mkdir -p /work/.cache/go-tmp\n"
+                    "tar -C /source "
+                    "--exclude='./.cache' --exclude='./artifacts' --exclude='./%TEMP%' "
+                    "--exclude='./docs/site/node_modules' --exclude='./docs/site/build' --exclude='./docs/site/.docusaurus' --exclude='./docs/site/.cache' "
+                    "--exclude='./examples/realtime/client/node_modules' "
+                    "-cf - . | tar -C /work -xf -\n"
+                    "cd /work\n"
+                    "mkdir -p /work/.cache/go-mod /work/.cache/go-tmp /cache/go-build\n"
+                    "export GOMODCACHE=/work/.cache/go-mod GOCACHE=/cache/go-build GOTMPDIR=/work/.cache/go-tmp\n"
+                    f"go test -v -count=1 -race -tags=integration {pkg_args}\n"
+                )
+                container_env = {
+                    "PANGOLIN_M1_ADMIN_DSN": "postgres://pangolin_bootstrap:local-bootstrap-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_M1_APP_DSN": "postgres://pangolin_app:local-app-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_M1_WORKER_DSN": "postgres://pangolin_worker:local-worker-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_M1_NATS_URL": "nats://nats:4222",
+                    "PANGOLIN_M1_ISSUER": "http://127.0.0.1:18180",
+                    "PANGOLIN_M1_TOKEN_URL": "http://test-idp:8080/token",
+                    "PANGOLIN_JWKS_URL": "http://test-idp:8080/jwks.json",
+                    "PANGOLIN_DATABASE_POSTGRES_DSN": "postgres://pangolin_app:local-app-only@postgres:5432/pangolin_m0?sslmode=disable",
+                    "PANGOLIN_DATABASE_MYSQL_DSN": "pangolin_database:local-database-only@tcp(mysql:3306)/pangolin_db_contracts",
+                    "CGO_ENABLED": "1",
+                    "GOTOOLCHAIN": "local",
+                }
+                docker_argv = [
+                    "docker", "run", "--rm", "--network", f"{project}_default",
+                    "--label", "dev.pangolin.owner=pangolin-framework",
+                    "--label", "dev.pangolin.purpose=local-ci-targeted",
+                    "-v", f"{ROOT}:/source:ro",
+                    "-v", f"{LINUX_GOMOD_VOLUME}:/work/.cache/go-mod",
+                    "-v", f"{LINUX_GOCACHE_VOLUME}:/cache/go-build",
+                ]
+                for key, value in container_env.items():
+                    docker_argv.extend(["-e", f"{key}={value}"])
+                docker_argv.extend([LINUX_IMAGE, "sh", "-c", script])
+                _run_step(f"targeted Linux integration go test ({', '.join(pkgs)})", docker_argv)
+            else:
+                go_argv = ["go", "test", "-v", "-count=1", "-tags=integration"]
+                if race:
+                    go_argv.append("-race")
+                go_argv.extend(pkgs)
+                _run_step(f"targeted host integration go test ({', '.join(pkgs)})", go_argv, env=fixture_env)
+        elif linux_container:
             drills_dir = ROOT / "artifacts" / f"local-ci-drills-{project}"
             if drills_dir.exists():
                 shutil.rmtree(drills_dir)
@@ -707,7 +767,7 @@ def check_stamp(
     return False, last_reason
 
 
-def _verify_prepush_stdin(root: Path = ROOT) -> int:
+def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
     if os.getenv("PANGOLIN_SKIP_PREPUSH") == "1":
         print("[WARN] PANGOLIN_SKIP_PREPUSH=1 set; skipping local CI pre-push guard.", file=sys.stderr)
         return 0
@@ -717,6 +777,9 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
         return 0
     changed = _changed_files_since_upstream(root)
     needs_docs = docs_changed(changed)
+
+    parsed_pushes: list[tuple[str, str, str]] = []
+    staged_tag_commits: dict[str, str] = {}
     for line in lines:
         parts = line.split()
         if len(parts) < 4:
@@ -724,13 +787,22 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
         local_ref, local_sha, remote_ref, _ = parts[:4]
         if local_sha == zero_sha:
             continue  # deleting remote branch/tag
-        is_release_tag = remote_ref.startswith("refs/tags/v")
+        parsed_pushes.append((local_ref, local_sha, remote_ref))
+        if remote_ref.startswith("refs/tags/"):
+            tag_name = remote_ref[len("refs/tags/"):]
+            staged_tag_commits[tag_name] = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
+
+    for local_ref, local_sha, remote_ref in parsed_pushes:
         is_main_branch = remote_ref == "refs/heads/main"
-        if not is_main_branch and not is_release_tag:
-            print(f"[SKIP] Pre-push guard only enforces main branch and v* tags (allowing {remote_ref}).", file=sys.stderr)
+        tag_name = remote_ref[len("refs/tags/"):] if remote_ref.startswith("refs/tags/") else ""
+        is_root_release_tag = bool(tag_name and check_release_versions.SEMVER_TAG_RE.fullmatch(tag_name))
+        is_submod_release_tag = bool(tag_name and check_release_versions.SUBMODULE_TAG_RE.fullmatch(tag_name))
+        if not is_main_branch and not is_root_release_tag and not is_submod_release_tag:
+            print(f"[SKIP] Pre-push guard only enforces main branch and release tags (allowing {remote_ref}).", file=sys.stderr)
             continue
-        target_commit = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
+        target_commit = staged_tag_commits[tag_name] if tag_name in staged_tag_commits else _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
         target_tree = _git_tree_sha(target_commit, root)
+        is_release_tag = is_root_release_tag or is_submod_release_tag
         ok, reason = check_stamp(
             target_commit,
             require_release=is_release_tag,
@@ -748,6 +820,38 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
                 print("          python scripts/local_ci.py --mode fast", file=sys.stderr)
             print("[POLICY ] Never use GitHub Actions as a trial-and-error debugger.", file=sys.stderr)
             return 1
+        if is_root_release_tag:
+            tag_errors, discovered = check_release_versions.check_release_tags(
+                tag_name,
+                root=root,
+                commit=target_commit,
+                staged_refs=staged_tag_commits,
+                check_remote=remote,
+            )
+            if tag_errors:
+                print(f"[BLOCKED] Pre-push guard rejected {remote_ref}: incomplete Go multi-module release tags:", file=sys.stderr)
+                for err in tag_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                return 1
+            if discovered:
+                print(
+                    f"[OK] Verified {len(discovered)} dynamically discovered Go sub-module tag(s) for {tag_name}: "
+                    f"{[s.expected_tag(tag_name) for s in discovered]}",
+                    file=sys.stderr,
+                )
+        elif is_submod_release_tag:
+            sub_errors = check_release_versions.check_submodule_tag_push(
+                tag_name,
+                target_commit,
+                root=root,
+                staged_refs=staged_tag_commits,
+                check_remote=remote,
+            )
+            if sub_errors:
+                print(f"[BLOCKED] Pre-push guard rejected {remote_ref}:", file=sys.stderr)
+                for err in sub_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                return 1
         print(f"[OK] Pre-push local CI stamp valid for {target_commit[:7]} ({reason})", file=sys.stderr)
     return 0
 
@@ -819,10 +923,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gates", default="", help=argparse.SUPPRESS)
     parser.add_argument("--check-prepush", action="store_true", help="internal entrypoint invoked by .githooks/pre-push")
+    parser.add_argument("--remote", default="origin", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args.check_prepush:
-        return _verify_prepush_stdin(ROOT)
+        return _verify_prepush_stdin(ROOT, remote=args.remote)
     if args.down_compose:
         down_docker_ci(args.project)
         return 0
@@ -839,6 +944,13 @@ def main(argv: list[str] | None = None) -> int:
                     parser.error(f"unknown gate '{part}'; choose from {', '.join(ATOMIC_GATES)}")
                 selected_only.append(part)
     targeted_pkgs = list(args.pkg or [])
+    if targeted_pkgs and not selected_only and not args.in_container:
+        if args.mode == "ci":
+            selected_only = ["go-linux-ci"]
+        elif args.no_docker:
+            selected_only = ["go-host"]
+        else:
+            selected_only = ["go-linux-fast"]
     try:
         if args.in_container:
             hashes = _container_hashes()
@@ -867,9 +979,16 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
             if ci_gates:
-                if args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
-                    run_docker_ci(args.project, args.scope, args.race, linux_container=not args.host_only_ci, keep_compose=args.keep_compose)
-                    if not args.host_only_ci:
+                if targeted_pkgs or args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
+                    run_docker_ci(
+                        args.project,
+                        args.scope,
+                        args.race,
+                        linux_container=not args.host_only_ci,
+                        keep_compose=args.keep_compose,
+                        pkgs=targeted_pkgs or None,
+                    )
+                    if not args.host_only_ci and not targeted_pkgs:
                         record_gate_pass("go-linux-ci", hashes["go_hash"], linux_docker=True, root=ROOT)
                         record_gate_pass("go-linux-fast", hashes["go_hash"], linux_docker=True, root=ROOT)
                         record_gate_pass("contracts", hashes["tree_sha"], linux_docker=True, root=ROOT)

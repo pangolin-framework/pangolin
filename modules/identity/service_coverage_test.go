@@ -573,8 +573,16 @@ func TestServiceAllEdgeCasesAndWorkflows(t *testing.T) {
 		t.Fatalf("DisableTOTP valid = %v", err)
 	}
 
-	// ChangePassword error paths + revision invalidation check on kept session's old JWT
+	// ChangePassword error paths + kept session JWT stays valid while other session & sessionless JWT fail
 	tokBeforePW, err := svc.Login(ctx, modid.LoginRequest{TenantID: "t1", Identifier: "alice", Password: "Password123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokOtherBeforePW, err := svc.Login(ctx, modid.LoginRequest{TenantID: "t1", Identifier: "alice", Password: "Password123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impBeforePW, err := svc.Impersonate(adminCtx, allowAll{}, acc.ID, "pre-pw-change")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,9 +598,16 @@ func TestServiceAllEdgeCasesAndWorkflows(t *testing.T) {
 	if _, err := svc.ChangePassword(ctx, "t1", acc.ID, "Password123!", "NewPass#1234", tokBeforePW.SessionID, "1.1.1.1"); err != nil {
 		t.Fatalf("ChangePassword valid = %v", err)
 	}
-	// Access JWT minted before password change has old revision -> rejected even though session was kept!
-	if _, err := svc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: tokBeforePW.AccessToken}); !errors.Is(err, secid.ErrUnauthenticated) {
-		t.Fatalf("old revision JWT must fail, got %v", err)
+	// Kept session's Access JWT remains valid because its session row's AccountRevision was advanced.
+	if _, err := svc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: tokBeforePW.AccessToken}); err != nil {
+		t.Fatalf("kept session JWT must remain valid, got %v", err)
+	}
+	// Other session's Access JWT and sessionless Impersonation JWT must fail immediately.
+	if _, err := svc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: tokOtherBeforePW.AccessToken}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("other session JWT must fail, got %v", err)
+	}
+	if _, err := svc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: impBeforePW}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("sessionless old revision JWT must fail, got %v", err)
 	}
 
 	// Suspend -> Refresh returns ErrAccountSuspended -> Activate -> works again

@@ -6,6 +6,6 @@
 - **[開發與驗證指南 (`guides/development.md`)](guides/development.md)**：固定工具鏈、本地 CI、真實服務整合與雙平台發布 Gate。
 - **[倉庫目錄指南 (`guides/repository-layout.md`)](guides/repository-layout.md)**：程式歸屬、範例與測試／工具入口。
 - **[架構決策 (`adr/`)](adr/README.md)**：長期工具選型與系統設計決策紀錄（ADR）。
-- **[發布說明 (`release-notes/`)](release-notes/0.6.0.md)**：各正式版本的交付範圍、相容性與升級說明（前版：[0.5.1](release-notes/0.5.1.md)、[0.5.0](release-notes/0.5.0.md)、[0.4.0](release-notes/0.4.0.md)、[0.3.0](release-notes/0.3.0.md)、[0.2.0](release-notes/0.2.0.md)、[0.1.0](release-notes/0.1.0.md)）。
-- **[版本驗收證據 (`evidence/`)](evidence/v0.6.0.md)**：各正式版本對應的同版雙平台 Gate 驗收摘要（前版：[v0.5.1](evidence/v0.5.1.md)、[v0.5.0](evidence/v0.5.0.md)、[v0.4.0](evidence/v0.4.0.md)、[v0.3.0](evidence/v0.3.0.md)、[v0.2.0](evidence/v0.2.0.md)、[v0.1.0](evidence/v0.1.0.md)）。
+- **[發布說明 (`release-notes/`)](release-notes/0.7.0.md)**：各正式版本的交付範圍、相容性與升級說明（前版：[0.6.0](release-notes/0.6.0.md)、[0.5.1](release-notes/0.5.1.md)、[0.5.0](release-notes/0.5.0.md)、[0.4.0](release-notes/0.4.0.md)、[0.3.0](release-notes/0.3.0.md)、[0.2.0](release-notes/0.2.0.md)、[0.1.0](release-notes/0.1.0.md)）。
+- **[版本驗收證據 (`evidence/`)](evidence/v0.7.0.md)**：各正式版本對應的同版雙平台 Gate 驗收摘要（前版：[v0.6.0](evidence/v0.6.0.md)、[v0.5.1](evidence/v0.5.1.md)、[v0.5.0](evidence/v0.5.0.md)、[v0.4.0](evidence/v0.4.0.md)、[v0.3.0](evidence/v0.3.0.md)、[v0.2.0](evidence/v0.2.0.md)、[v0.1.0](evidence/v0.1.0.md)）。
 - **[運維與發布手冊 (`runbooks/`)](runbooks/operations.md)**：日常運維、容量／停機與發布演練程序（含 [release.md](runbooks/release.md) 與 [安全審查](security/release-review.md)）。

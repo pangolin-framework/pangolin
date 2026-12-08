@@ -49,7 +49,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
 ```
 
-1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.6.0` パッケージを導入します。
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.7.0` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
 3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
@@ -64,9 +64,9 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## 本バージョン（v0.6.0）のサポート状況
+## 本バージョン（v0.7.0）のサポート状況
 
-このドキュメントは **panGOlin Framework v0.6.0** 正式版に対応しています（リリース済みの `v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています）。
+このドキュメントは **panGOlin Framework v0.7.0** 正式リリースに対応しています（リリース済みの `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています）。
 
 - **v0.1.0 基盤機能**：Root モジュール組み立てとコンストラクタ DI、階層化設定とグレースフルシャットダウン、UOW（`Required` / `RequiresNew`）および高レベル `CommandResult` / `QueryResult`、PostgreSQL / MySQL / SQLite 中立データアクセス、拡張可能な認証とマルチテナント / オプションの組織ガバナンス、Local Event と Outbox / Inbox 信頼配信、永続バックグラウンドジョブ（Jobs）とキャパシティバックプレッシャー、OpenTelemetry 可観測性とヘルスチェック、階層化 Settings / Features / Scoped Cache、オプションの SignalR リアルタイム通信、および `pangolin` CLI。
 - **v0.2.0 の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
@@ -74,6 +74,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 - **v0.4.0 の新機能（分散インフラと SaaS 運用）**：[Typed / Batch / Ephemeral キャッシュと独立 `platform/cache/redis` サブモジュール](platform/cache.md)、[分散ロック（Memory / PG Advisory Lock / Redis Lua + Fencing Token）](platform/distributed-locks-and-redis.md)、[多次元レート制限とログイン総当たり防御](platform/rate-limiting.md)、[実行時 i18n（VFS + DB 上書き + `archguard` 静的キー検査）とテナントタイムゾーン](platform/i18n-and-timezones.md)、[エディション／プラン管理（`platform/features`）](platform/features.md)、[Blob コンテナストレージ（Local + 独立 `platform/blob/s3` + クォータと孤立ファイル GC）](platform/blob-storage.md)、[監査 SHA-256 ハッシュチェーン／検証後アーカイブ／クエリエクスポートと標準ライブラリ 5 フィールド Cron](platform/jobs.md)、および [Outgoing Webhooks（SSRF 防御／署名鍵ローテーション）と Share Links](platform/webhooks-and-sharelinks.md)。
 - **v0.5.0 の新機能（業務ドキュメント・ワークフロー・マルチサービス展開）**：[宣言的ステートマシンと 3 DB 遷移履歴（`platform/statemachine`）](platform/state-machine.md)、[3 DB アトミック採番とオドメーター発番（`platform/sequence` + `modules/serialnumber`、`OverflowTiers` 対応）](platform/serial-numbers.md)、[オブジェクトタグと独立 ShareLink ブリッジ（`modules/objecttags`）](modules/object-tags.md)、[オブジェクトバージョン管理・正規化重複排除・Blob 上書き保持ブリッジ（`modules/objectversioning`）](modules/object-versioning.md)、[DB 駆動ワークフローエンジンとイベント駆動 Saga（`modules/workflow` + `modules/processmanager`）](modules/workflow-and-saga.md)、および [署名付き Context 伝播・動的定義ストア・Per-Tenant DB ルーティング・エンティティ拡張（`ExtraProperties`）](platform/multi-service-and-tenant-db.md)。
 - **v0.6.0 の新機能（公開鍵アウトオブバンド認証の標準化と監査 4 層拡張）**：[公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証（`modules/pubkeyauth`、RFC 10027 Section 6.1.16 準拠・非推奨化された `modules/deviceauth` の後継）](security/auth-modules/pubkey-auth.md)、および [`platform/audit`・`platform/audit/http` の 4 層直交拡張（`domain.ExtraProperties`・機密キー防御・3DB 共通 B-Tree `record_attributes`・複数アクション／Keyset カーソル・プラガブルハッシュチェーン）](security/http-and-audit.md)。
+- **v0.7.0 の新機能と修正（全ストア UOW 統一、エンタープライズ認証・認可・API Key とオフライン監査検証）**：OIDC `RequireApproval` 時の `ExternalLink` 未保存修正、パスワード変更時の保持セッション版数同期修正、6 つの DB ストア（`identity`／`oidc`／`pubkeyauth`／`apikey`／`keyring`／`settings`）の `persistence/uow` 統一を実施。さらに [任意 Email・アカウントライフサイクル・動的 TTL／アイドルタイムアウト](security/auth-modules/accounts.md)、[社内閉域網／自己署名 CA OIDC・差し替え可能 `StateStore`](security/auth-modules/oidc.md)、[ロール名逆引き・一括集計・カスケード削除](security/authorization.mdx)、[公開鍵失効メタデータ・Base64 互換](security/auth-modules/pubkey-auth.md)、[標準 Base62 API Key プレフィックス設定連動・失効理由](security/auth-modules/api-keys.md)、および [監査アーカイブドライランとオフラインハッシュチェーン端対端検証](security/http-and-audit.md) を追加。
 - **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 
 ---

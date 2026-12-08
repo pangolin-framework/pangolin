@@ -138,12 +138,17 @@ type GrantStore interface {
 	CreateRole(ctx context.Context, role Role) (Role, error)
 	UpdateRole(ctx context.Context, role Role, expectedVersion int64) (Role, error)
 	DeleteRole(ctx context.Context, target scope.ScopeRef, roleID string) error
+	DeleteRoleCascade(ctx context.Context, target scope.ScopeRef, roleID string) error
 	GetRole(ctx context.Context, target scope.ScopeRef, roleID string) (Role, error)
+	GetRoleByName(ctx context.Context, target scope.ScopeRef, name string) (Role, error)
 	ListRoles(ctx context.Context, target scope.ScopeRef) ([]Role, error)
 
 	AssignRole(ctx context.Context, assignment RoleAssignment) error
 	UnassignRole(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID string) error
 	PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) ([]string, error)
+	RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error)
+	RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error)
+	ListRoleAssignments(ctx context.Context, target scope.ScopeRef) ([]RoleAssignment, error)
 }
 
 type grantKey struct {
@@ -395,6 +400,37 @@ func (m *MemoryGrantStore) DeleteRole(ctx context.Context, target scope.ScopeRef
 	return nil
 }
 
+func (m *MemoryGrantStore) DeleteRoleCascade(ctx context.Context, target scope.ScopeRef, roleID string) error {
+	if ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rk := roleKey{scope: target, roleID: roleID}
+	existing, ok := m.roles[rk]
+	if !ok {
+		return ErrNotFound
+	}
+	if existing.IsStatic {
+		return ErrStaticRole
+	}
+	for ak := range m.assignments {
+		if ak.scope == target && ak.roleID == roleID {
+			delete(m.assignments, ak)
+		}
+	}
+	for gk := range m.grants {
+		if gk.scope == target && gk.provider == ProviderRole && gk.providerKey == roleID {
+			delete(m.grants, gk)
+		}
+	}
+	delete(m.roles, rk)
+	return nil
+}
+
 func (m *MemoryGrantStore) GetRole(ctx context.Context, target scope.ScopeRef, roleID string) (Role, error) {
 	if ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return Role{}, ErrInvalid
@@ -409,6 +445,24 @@ func (m *MemoryGrantStore) GetRole(ctx context.Context, target scope.ScopeRef, r
 		return Role{}, ErrNotFound
 	}
 	return r, nil
+}
+
+func (m *MemoryGrantStore) GetRoleByName(ctx context.Context, target scope.ScopeRef, name string) (Role, error) {
+	if ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(name) == "" {
+		return Role{}, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return Role{}, err
+	}
+	want := strings.ToLower(strings.TrimSpace(name))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, r := range m.roles {
+		if r.Scope == target && strings.ToLower(strings.TrimSpace(r.Name)) == want {
+			return r, nil
+		}
+	}
+	return Role{}, ErrNotFound
 }
 
 func (m *MemoryGrantStore) ListRoles(ctx context.Context, target scope.ScopeRef) ([]Role, error) {
@@ -485,6 +539,75 @@ func (m *MemoryGrantStore) PrincipalRoleIDs(ctx context.Context, target scope.Sc
 		}
 	}
 	slices.Sort(out)
+	return out, nil
+}
+
+func (m *MemoryGrantStore) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error) {
+	if ctx == nil || scope.Validate(target) != nil {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	counts := map[string]int{}
+	for ak := range m.assignments {
+		if ak.scope == target {
+			counts[ak.roleID]++
+		}
+	}
+	return counts, nil
+}
+
+func (m *MemoryGrantStore) RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error) {
+	if ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []scope.PrincipalRef
+	for ak := range m.assignments {
+		if ak.scope == target && ak.roleID == roleID {
+			out = append(out, ak.principal)
+		}
+	}
+	slices.SortFunc(out, func(a, b scope.PrincipalRef) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+func (m *MemoryGrantStore) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) ([]RoleAssignment, error) {
+	if ctx == nil || scope.Validate(target) != nil {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []RoleAssignment
+	for _, a := range m.assignments {
+		if a.Scope == target {
+			out = append(out, a)
+		}
+	}
+	slices.SortFunc(out, func(a, b RoleAssignment) int {
+		if c := strings.Compare(a.RoleID, b.RoleID); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Principal.Kind, b.Principal.Kind); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Principal.ID, b.Principal.ID)
+	})
 	return out, nil
 }
 
@@ -592,28 +715,55 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 
 var _ Authorizer = (*GrantAuthorizer)(nil)
 
+// ManagerOption configures optional behavior on Manager.
+type ManagerOption func(*Manager)
+
+// WithPermissionCodes overrides the default read and manage permission codes
+// checked by Manager methods (defaults: permissions.read and permissions.manage).
+// Empty strings leave the corresponding default unchanged.
+func WithPermissionCodes(readCode, manageCode string) ManagerOption {
+	return func(m *Manager) {
+		if strings.TrimSpace(readCode) != "" {
+			m.readPerm = strings.TrimSpace(readCode)
+		}
+		if strings.TrimSpace(manageCode) != "" {
+			m.managePerm = strings.TrimSpace(manageCode)
+		}
+	}
+}
+
 // Manager is the authorized application port for managing custom roles,
 // role assignments, and permission grants within the active scope.
 type Manager struct {
 	store      GrantStore
 	registry   *Registry
 	authorizer Authorizer
+	readPerm   string
+	managePerm string
 }
 
 // NewManager constructs a permission management service. When authorizer is nil,
 // a GrantAuthorizer backed by store and registry is used.
-func NewManager(store GrantStore, registry *Registry, authorizer Authorizer) (*Manager, error) {
+func NewManager(store GrantStore, registry *Registry, authorizer Authorizer, opts ...ManagerOption) (*Manager, error) {
 	if store == nil || registry == nil {
 		return nil, ErrInvalid
 	}
 	if authorizer == nil {
 		authorizer = &GrantAuthorizer{Store: store, Registry: registry}
 	}
-	return &Manager{
+	m := &Manager{
 		store:      store,
 		registry:   registry,
 		authorizer: authorizer,
-	}, nil
+		readPerm:   PermissionPermissionsRead,
+		managePerm: PermissionPermissionsManage,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m, nil
 }
 
 // Registry returns the immutable permission definition registry.
@@ -622,9 +772,9 @@ func (m *Manager) Registry() *Registry { return m.registry }
 // Authorizer returns the configured Authorizer.
 func (m *Manager) Authorizer() Authorizer { return m.authorizer }
 
-// ListDefinitions returns all groups and definitions visible to callers holding permissions.read.
+// ListDefinitions returns all groups and definitions visible to callers holding read permission.
 func (m *Manager) ListDefinitions(ctx context.Context) ([]PermissionGroup, []PermissionDefinition, error) {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsRead, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
 		return nil, nil, err
 	}
 	return m.registry.Groups(), m.registry.All(), nil
@@ -639,7 +789,7 @@ func (m *Manager) EffectivePermissions(ctx context.Context) ([]string, error) {
 // SetGrant validates the permission code against the Registry and persists the grant
 // in the caller's active scope (or empty scope only if ProviderSystem is explicitly allowed).
 func (m *Manager) SetGrant(ctx context.Context, provider ProviderKind, providerKey, permission string, decision Decision) error {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsManage, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
 		return err
 	}
 	b, _ := scope.Current(ctx)
@@ -668,7 +818,7 @@ func (m *Manager) SetGrant(ctx context.Context, provider ProviderKind, providerK
 
 // ListGrants lists grants inside the caller's active scope.
 func (m *Manager) ListGrants(ctx context.Context, provider ProviderKind, providerKey string) ([]Grant, error) {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsRead, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
 		return nil, err
 	}
 	b, _ := scope.Current(ctx)
@@ -677,7 +827,7 @@ func (m *Manager) ListGrants(ctx context.Context, provider ProviderKind, provide
 
 // CreateRole creates a custom role inside the caller's active scope.
 func (m *Manager) CreateRole(ctx context.Context, id, name, description string) (Role, error) {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsManage, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
 		return Role{}, err
 	}
 	b, _ := scope.Current(ctx)
@@ -692,7 +842,7 @@ func (m *Manager) CreateRole(ctx context.Context, id, name, description string) 
 
 // UpdateRole updates a custom role's name/description using optimistic locking.
 func (m *Manager) UpdateRole(ctx context.Context, id, name, description string, expectedVersion int64) (Role, error) {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsManage, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
 		return Role{}, err
 	}
 	b, _ := scope.Current(ctx)
@@ -706,25 +856,71 @@ func (m *Manager) UpdateRole(ctx context.Context, id, name, description string, 
 
 // DeleteRole deletes an unassigned, non-static role inside the caller's active scope.
 func (m *Manager) DeleteRole(ctx context.Context, roleID string) error {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsManage, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
 		return err
 	}
 	b, _ := scope.Current(ctx)
 	return m.store.DeleteRole(ctx, b.Ref, roleID)
 }
 
+// DeleteRoleCascade removes all role assignments and role grants for a non-static
+// role and deletes the role atomically inside the caller's active scope.
+func (m *Manager) DeleteRoleCascade(ctx context.Context, roleID string) error {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
+		return err
+	}
+	b, _ := scope.Current(ctx)
+	return m.store.DeleteRoleCascade(ctx, b.Ref, roleID)
+}
+
+// GetRoleByName looks up a role by case-insensitive name inside the caller's active scope.
+func (m *Manager) GetRoleByName(ctx context.Context, name string) (Role, error) {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
+		return Role{}, err
+	}
+	b, _ := scope.Current(ctx)
+	return m.store.GetRoleByName(ctx, b.Ref, name)
+}
+
 // ListRoles lists all roles inside the caller's active scope.
 func (m *Manager) ListRoles(ctx context.Context) ([]Role, error) {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsRead, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
 		return nil, err
 	}
 	b, _ := scope.Current(ctx)
 	return m.store.ListRoles(ctx, b.Ref)
 }
 
+// RoleHolderCounts returns the number of assigned principals per role ID in the active scope.
+func (m *Manager) RoleHolderCounts(ctx context.Context) (map[string]int, error) {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
+		return nil, err
+	}
+	b, _ := scope.Current(ctx)
+	return m.store.RoleHolderCounts(ctx, b.Ref)
+}
+
+// RoleHolders lists all principals assigned to roleID inside the caller's active scope.
+func (m *Manager) RoleHolders(ctx context.Context, roleID string) ([]scope.PrincipalRef, error) {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
+		return nil, err
+	}
+	b, _ := scope.Current(ctx)
+	return m.store.RoleHolders(ctx, b.Ref, roleID)
+}
+
+// ListRoleAssignments returns all role assignments inside the caller's active scope.
+func (m *Manager) ListRoleAssignments(ctx context.Context) ([]RoleAssignment, error) {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
+		return nil, err
+	}
+	b, _ := scope.Current(ctx)
+	return m.store.ListRoleAssignments(ctx, b.Ref)
+}
+
 // AssignRole assigns an existing scope role to a principal.
 func (m *Manager) AssignRole(ctx context.Context, principal scope.PrincipalRef, roleID string) error {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsManage, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
 		return err
 	}
 	b, _ := scope.Current(ctx)
@@ -737,7 +933,7 @@ func (m *Manager) AssignRole(ctx context.Context, principal scope.PrincipalRef, 
 
 // UnassignRole removes a role assignment from a principal inside the active scope.
 func (m *Manager) UnassignRole(ctx context.Context, principal scope.PrincipalRef, roleID string) error {
-	if err := Require(ctx, m.authorizer, PermissionPermissionsManage, nil); err != nil {
+	if err := Require(ctx, m.authorizer, m.managePerm, nil); err != nil {
 		return err
 	}
 	b, _ := scope.Current(ctx)

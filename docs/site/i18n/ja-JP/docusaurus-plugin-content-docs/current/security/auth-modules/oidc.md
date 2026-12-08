@@ -235,6 +235,19 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 
 ---
 
+## v0.7.0 強化：社内閉域網／自己署名 CA TLS、グループ許可リスト、差し替え可能 `StateStore` と連携 UX
+
+:::tip[New in v0.7.0]
+`v0.7.0` では 3DB 追加マイグレーション **`4910002_oidc_enterprise.sql`** と `DBStore` の `persistence/uow` 対応を追加し、`RequireApproval` 環境の `CompleteUnboundCreate` で `ErrAccountPending` を返す前に `ExternalLink` を永続化する不具合を修正しました（承認後の再ログインで即座にリンク一致＋グループロール同期が機能します）：
+:::
+
+- **社内閉域網 IdP と自己署名 CA TLS**：`Config.AllowPrivateNetworks`（RFC1918／ULA／CGNAT の HTTPS を許可しつつ loopback と `169.254.169.254`／`fe80::/10` メタデータ SSRF を遮断）、`Config.AllowLoopback`（テスト用 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify`、`Config.HTTPClientForProvider`。
+- **エンタープライズ認可ゲートと登録ポリシー**：`ProviderConfig.AllowedGroups`（不一致時は `ErrGroupNotAllowed`）および `ProviderConfig.RegistrationMode`（`""` 既定／`"auto"`／`"approval"`／`"disabled"` で `ErrRegistrationDisabled`）。
+- **差し替え可能 `Config.StateStore`**：短命な `AuthState` と `LinkTicket` を `StateStore` インターフェースへ抽象化（既定は上限付きメモリ実装）し、マルチレプリカ環境での Redis／DB 共有に対応。
+- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。
+
+---
+
 ## よくある落とし穴
 
 - **❌ 落とし穴：`POST /auth/oidc/complete-bind` でリクエストボディから `account_id` を受け取る**

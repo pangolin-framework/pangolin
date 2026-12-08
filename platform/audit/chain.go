@@ -193,14 +193,33 @@ type QueryPage struct {
 
 // ChainReport summarizes SHA-256 hash-chain integrity verification for a tenant.
 type ChainReport struct {
-	TenantID      string `json:"tenant_id"`
-	Valid         bool   `json:"valid"`
-	VerifiedCount int64  `json:"verified_count"`
-	FirstSeq      int64  `json:"first_seq,omitempty"`
-	LastSeq       int64  `json:"last_seq,omitempty"`
-	LastHash      string `json:"last_hash,omitempty"`
-	BrokenAtSeq   int64  `json:"broken_at_seq,omitempty"`
-	Reason        string `json:"reason,omitempty"`
+	TenantID           string `json:"tenant_id"`
+	Valid              bool   `json:"valid"`
+	VerifiedCount      int64  `json:"verified_count"`
+	FirstSeq           int64  `json:"first_seq,omitempty"`
+	LastSeq            int64  `json:"last_seq,omitempty"`
+	LastHash           string `json:"last_hash,omitempty"`
+	ArchivedThroughSeq int64  `json:"archived_through_seq,omitempty"`
+	ArchivedArchiveID  string `json:"archived_archive_id,omitempty"`
+	BrokenAtSeq        int64  `json:"broken_at_seq,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+}
+
+// ArchiveChainReport summarizes end-to-end verification across archived JSONL
+// bundles and their hash-chain continuity into live audit chain links.
+type ArchiveChainReport struct {
+	TenantID        string `json:"tenant_id"`
+	Valid           bool   `json:"valid"`
+	ArchiveCount    int    `json:"archive_count"`
+	VerifiedCount   int64  `json:"verified_count"`
+	FirstSeq        int64  `json:"first_seq,omitempty"`
+	LastSeq         int64  `json:"last_seq,omitempty"`
+	LastHash        string `json:"last_hash,omitempty"`
+	LiveFirstSeq    int64  `json:"live_first_seq,omitempty"`
+	LinkedToLive    bool   `json:"linked_to_live"`
+	BrokenArchiveID string `json:"broken_archive_id,omitempty"`
+	BrokenAtSeq     int64  `json:"broken_at_seq,omitempty"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // ArchiveSink writes and reads back exported JSONL audit archive bundles so
@@ -1179,13 +1198,14 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 	}
 
 	var hasArchive bool
+	var archivedID string
 	var archivedLastSeq int64
 	var archivedLastHash string
 	qArch := fmt.Sprintf(
-		"SELECT last_seq, last_hash FROM %s WHERE tenant_id = %s ORDER BY last_seq DESC LIMIT 1",
+		"SELECT id, last_seq, last_hash FROM %s WHERE tenant_id = %s ORDER BY last_seq DESC LIMIT 1",
 		m.archivesTable(), d.Placeholder(1),
 	)
-	if err := tx.QueryRowContext(ctx, qArch, tenantID).Scan(&archivedLastSeq, &archivedLastHash); err != nil {
+	if err := tx.QueryRowContext(ctx, qArch, tenantID).Scan(&archivedID, &archivedLastSeq, &archivedLastHash); err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return ChainReport{}, err
 		}
@@ -1205,6 +1225,10 @@ func (m *Manager) VerifyChain(ctx context.Context, tenantID string) (ChainReport
 	}
 
 	rep := ChainReport{TenantID: tenantID, Valid: true}
+	if hasArchive {
+		rep.ArchivedThroughSeq = archivedLastSeq
+		rep.ArchivedArchiveID = archivedID
+	}
 	var expectedSeq int64
 	var expectedPrev string
 	var firstAt time.Time
@@ -1572,6 +1596,304 @@ func (m *Manager) ArchiveBefore(ctx context.Context, tenantID string, cutoff tim
 		BoundaryRecord: boundaryRec.ID,
 		Cutoff:         cutoffUTC,
 	}, nil
+}
+
+// PreviewArchiveBefore performs a read-only dry-run returning the exact number
+// of audit records for tenantID that ArchiveBefore would export and delete for
+// cutoff (strict contiguous prefix when HashChainEnabled is true).
+func (m *Manager) PreviewArchiveBefore(ctx context.Context, tenantID string, cutoff time.Time) (int64, error) {
+	if m == nil || m.DB == nil || ctx == nil || strings.TrimSpace(tenantID) == "" {
+		return 0, ErrInvalid
+	}
+	d := m.Dialect.Effective()
+	cutoffUTC := cutoff.UTC()
+	tsCut := dbport.TimestampParam(d, cutoffUTC)
+
+	//archguard:allow-raw-sql reason=infrastructure-audit-archive-preview-tx
+	tx, err := m.DB.BeginTx(ctx, readOnlyTxOpts(d))
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	scopeKind, scopeID := "tenant", tenantID
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == tenantID {
+		scopeKind, scopeID = b.Ref.Kind, b.Ref.ID
+	}
+	if err := m.setPGRLS(ctx, tx, tenantID, scopeKind, scopeID); err != nil {
+		return 0, err
+	}
+
+	if !m.HashChainEnabled {
+		var count int64
+		q := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE tenant_id = %s AND at < %s", m.recordsTable(), d.Placeholder(1), d.Placeholder(2))
+		if err := tx.QueryRowContext(ctx, q, tenantID, tsCut).Scan(&count); err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+
+	q := fmt.Sprintf(
+		"SELECT r.at FROM %s l INNER JOIN %s r ON r.id = l.record_id WHERE l.tenant_id = %s ORDER BY l.seq ASC",
+		m.linksTable(), m.recordsTable(), d.Placeholder(1),
+	)
+	rows, err := tx.QueryContext(ctx, q, tenantID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	var count int64
+	for rows.Next() {
+		var rawAt any
+		if err := rows.Scan(&rawAt); err != nil {
+			return 0, err
+		}
+		at, err := dbport.ParseTimestamp(rawAt)
+		if err != nil {
+			return 0, fmt.Errorf("audit: parse timestamp: %w", err)
+		}
+		if !at.UTC().Before(cutoffUTC) {
+			break
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+type archiveReceiptRow struct {
+	ID            string
+	FirstSeq      int64
+	LastSeq       int64
+	LastHash      string
+	RecordCount   int64
+	ArchiveSHA256 string
+}
+
+// VerifyArchiveChain verifies one or more archived JSONL audit bundles from
+// sink end-to-end from seq=1 / genesis across archive boundaries.
+//
+// When m.DB is non-nil:
+//   - If archiveIDs is empty, the ordered archive IDs recorded in the archives
+//     table for tenantID are loaded automatically.
+//   - Each archive's SHA-256 digest, sequence range, row count, and last_hash
+//     are checked against its DB receipt when present.
+//   - Continuity into the earliest remaining live chain link (if any) is
+//     verified (live.seq == lastArchivedSeq+1 && live.prev_hash == lastHash).
+//
+// When m.DB is nil, archiveIDs must be provided explicitly and verification
+// runs purely offline against sink using m's configured entry hashers and
+// genesis hash.
+func (m *Manager) VerifyArchiveChain(ctx context.Context, tenantID string, sink ArchiveSink, archiveIDs []string) (ArchiveChainReport, error) {
+	if m == nil || ctx == nil || strings.TrimSpace(tenantID) == "" || sink == nil {
+		return ArchiveChainReport{}, ErrInvalid
+	}
+	if m.DB == nil && len(archiveIDs) == 0 {
+		return ArchiveChainReport{}, ErrInvalid
+	}
+
+	receipts := map[string]archiveReceiptRow{}
+	var hasLive bool
+	var liveFirstSeq int64
+	var liveFirstPrev string
+
+	if m.DB != nil {
+		d := m.Dialect.Effective()
+		//archguard:allow-raw-sql reason=infrastructure-audit-archive-verify-tx
+		tx, err := m.DB.BeginTx(ctx, readOnlyTxOpts(d))
+		if err != nil {
+			return ArchiveChainReport{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		scopeKind, scopeID := "tenant", tenantID
+		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == tenantID {
+			scopeKind, scopeID = b.Ref.Kind, b.Ref.ID
+		}
+		if err := m.setPGRLS(ctx, tx, tenantID, scopeKind, scopeID); err != nil {
+			return ArchiveChainReport{}, err
+		}
+
+		qArch := fmt.Sprintf(
+			"SELECT id, first_seq, last_seq, last_hash, record_count, archive_sha256 FROM %s WHERE tenant_id = %s ORDER BY first_seq ASC, last_seq ASC",
+			m.archivesTable(), d.Placeholder(1),
+		)
+		rows, err := tx.QueryContext(ctx, qArch, tenantID)
+		if err != nil {
+			return ArchiveChainReport{}, err
+		}
+		var dbOrder []string
+		for rows.Next() {
+			var r archiveReceiptRow
+			if err := rows.Scan(&r.ID, &r.FirstSeq, &r.LastSeq, &r.LastHash, &r.RecordCount, &r.ArchiveSHA256); err != nil {
+				_ = rows.Close()
+				return ArchiveChainReport{}, err
+			}
+			receipts[r.ID] = r
+			dbOrder = append(dbOrder, r.ID)
+		}
+		if err := rows.Close(); err != nil {
+			return ArchiveChainReport{}, err
+		}
+		if err := rows.Err(); err != nil {
+			return ArchiveChainReport{}, err
+		}
+		if len(archiveIDs) == 0 {
+			archiveIDs = dbOrder
+		}
+
+		qLive := fmt.Sprintf(
+			"SELECT seq, prev_hash FROM %s WHERE tenant_id = %s ORDER BY seq ASC LIMIT 1",
+			m.linksTable(), d.Placeholder(1),
+		)
+		if err := tx.QueryRowContext(ctx, qLive, tenantID).Scan(&liveFirstSeq, &liveFirstPrev); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return ArchiveChainReport{}, err
+			}
+		} else {
+			hasLive = true
+		}
+	}
+
+	rep := ArchiveChainReport{TenantID: tenantID, Valid: true}
+	if len(archiveIDs) == 0 {
+		if hasLive {
+			rep.LiveFirstSeq = liveFirstSeq
+			if liveFirstSeq != 1 || liveFirstPrev != m.effectiveGenesisHash() {
+				rep.Valid = false
+				rep.BrokenAtSeq = liveFirstSeq
+				rep.Reason = fmt.Sprintf("live chain starts at seq %d without preceding archive", liveFirstSeq)
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+			rep.LinkedToLive = true
+		}
+		return rep, nil
+	}
+
+	expectedSeq := int64(1)
+	expectedPrev := m.effectiveGenesisHash()
+
+	for _, rawID := range archiveIDs {
+		archiveID := strings.TrimSpace(rawID)
+		if archiveID == "" {
+			return ArchiveChainReport{}, ErrInvalid
+		}
+		raw, err := sink.Read(ctx, archiveID)
+		if err != nil {
+			rep.Valid = false
+			rep.BrokenArchiveID = archiveID
+			rep.Reason = "failed to read archive from sink"
+			return rep, errors.Join(ErrArchiveVerifyFailed, err)
+		}
+		receipt, hasReceipt := receipts[archiveID]
+		if hasReceipt && receipt.ArchiveSHA256 != "" {
+			sum := sha256.Sum256(raw)
+			if hex.EncodeToString(sum[:]) != receipt.ArchiveSHA256 {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = expectedSeq
+				rep.Reason = "archive sha256 mismatch against receipt"
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+		}
+
+		scanner := bufio.NewScanner(bytes.NewReader(raw))
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		var fileCount int64
+		var fileFirstSeq, fileLastSeq int64
+		var fileLastHash string
+		for scanner.Scan() {
+			var rec StoredRecord
+			if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = expectedSeq
+				rep.Reason = "malformed archive JSONL row"
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+			if rec.TenantID != tenantID {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = rec.Seq
+				rep.Reason = "archive record tenant_id mismatch"
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+			if rec.Seq != expectedSeq {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = rec.Seq
+				rep.Reason = fmt.Sprintf("sequence gap in archive %s: expected %d, got %d", archiveID, expectedSeq, rec.Seq)
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+			if rec.PrevHash != expectedPrev {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = rec.Seq
+				rep.Reason = "prev_hash mismatch in archive"
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+			if !m.matchesEntryHash(rec.Seq, rec.PrevHash, rec) {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = rec.Seq
+				rep.Reason = "entry_hash tamper detected in archive"
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+			if fileCount == 0 {
+				fileFirstSeq = rec.Seq
+			}
+			if rep.VerifiedCount == 0 {
+				rep.FirstSeq = rec.Seq
+			}
+			fileCount++
+			fileLastSeq = rec.Seq
+			fileLastHash = rec.EntryHash
+			rep.VerifiedCount++
+			rep.LastSeq = rec.Seq
+			rep.LastHash = rec.EntryHash
+			expectedSeq = rec.Seq + 1
+			expectedPrev = rec.EntryHash
+		}
+		if err := scanner.Err(); err != nil {
+			rep.Valid = false
+			rep.BrokenArchiveID = archiveID
+			rep.Reason = "failed to scan archive JSONL"
+			return rep, errors.Join(ErrArchiveVerifyFailed, err)
+		}
+		if fileCount == 0 {
+			rep.Valid = false
+			rep.BrokenArchiveID = archiveID
+			rep.BrokenAtSeq = expectedSeq
+			rep.Reason = "empty archive bundle"
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+		}
+		if hasReceipt {
+			if fileFirstSeq != receipt.FirstSeq || fileLastSeq != receipt.LastSeq || fileCount != receipt.RecordCount || (receipt.LastHash != "" && fileLastHash != receipt.LastHash) {
+				rep.Valid = false
+				rep.BrokenArchiveID = archiveID
+				rep.BrokenAtSeq = fileLastSeq
+				rep.Reason = "archive bounds mismatch against receipt"
+				return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+			}
+		}
+		rep.ArchiveCount++
+	}
+
+	if hasLive {
+		rep.LiveFirstSeq = liveFirstSeq
+		if liveFirstSeq != expectedSeq || liveFirstPrev != expectedPrev {
+			rep.Valid = false
+			rep.BrokenAtSeq = liveFirstSeq
+			rep.Reason = fmt.Sprintf("live chain seam mismatch: expected seq %d, got %d", expectedSeq, liveFirstSeq)
+			return rep, fmt.Errorf("%w: %s", ErrTampered, rep.Reason)
+		}
+		rep.LinkedToLive = true
+	}
+
+	return rep, nil
 }
 
 func boolFalseLiteral(d dbport.Dialect) string {

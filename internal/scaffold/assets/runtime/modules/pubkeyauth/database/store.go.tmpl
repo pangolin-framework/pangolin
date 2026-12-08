@@ -14,6 +14,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -42,7 +43,9 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 }
 
 // Store persists out-of-band enrollments, enrolled Ed25519 public keys, and
-// single-use challenges across PostgreSQL, MySQL 8.4, and SQLite.
+// single-use challenges across PostgreSQL, MySQL 8.4, and SQLite. When called
+// inside an active persistence/uow scope, operations participate in the UOW
+// transaction via database.Current(ctx); outside a UOW they use DB directly.
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
@@ -54,6 +57,86 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 		return nil, fmt.Errorf("%w: nil *sql.DB", pubkeyauth.ErrInvalid)
 	}
 	return &Store{DB: db, Dialect: dialect.Effective()}, nil
+}
+
+type sqlRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdRows struct{ *sql.Rows }
+
+func (r stdRows) Close() { _ = r.Rows.Close() }
+
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryExec interface {
+	exec(ctx context.Context, query string, args ...any) (int64, error)
+	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryRow(ctx context.Context, query string, args ...any) dbport.Row
+}
+
+type uowExec struct{ ex dbport.Executor }
+
+func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.ex.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
+
+func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.ex.QueryRow(ctx, query, args...)
+}
+
+type stdExec struct{ db sqlDBLike }
+
+func (e stdExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	rows, err := e.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.db.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
+	ex, err := dbport.Current(ctx)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		return uowExec{ex: ex}, true, nil
+	}
+	if !errors.Is(err, uow.ErrRequired) {
+		return nil, false, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, false, cerr
+	}
+	return stdExec{db: s.DB}, false, nil
 }
 
 func (s *Store) enrollTable() string {
@@ -80,13 +163,16 @@ func boolParam(d dbport.Dialect, b bool) any {
 
 func insertKeySQL(d dbport.Dialect, table string) string {
 	return fmt.Sprintf(
-		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, owner_kind, owner_id, hostname, label, public_key_b64, fingerprint, registered_from, registered_from_trusted, revoked, last_used_at, created_at, updated_at) VALUES(%s)",
-		table, d.Placeholders(1, 16),
+		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, owner_kind, owner_id, hostname, label, public_key_b64, fingerprint, registered_from, registered_from_trusted, revoked, revoked_at, revoke_reason, last_used_at, created_at, updated_at) VALUES(%s)",
+		table, d.Placeholders(1, 18),
 	)
 }
 
 func insertKeyArgs(d dbport.Dialect, k pubkeyauth.Key) []any {
-	var lastUsed any
+	var revokedAt, lastUsed any
+	if k.RevokedAt != nil {
+		revokedAt = dbport.TimestampParam(d, k.RevokedAt.UTC())
+	}
 	if k.LastUsedAt != nil {
 		lastUsed = dbport.TimestampParam(d, k.LastUsedAt.UTC())
 	}
@@ -95,12 +181,16 @@ func insertKeyArgs(d dbport.Dialect, k pubkeyauth.Key) []any {
 		k.Owner.Kind, k.Owner.ID, k.Hostname, k.Label,
 		base64.RawStdEncoding.EncodeToString(k.PublicKey),
 		k.Fingerprint, k.RegisteredFrom, boolParam(d, k.RegisteredFromTrusted),
-		boolParam(d, k.Revoked), lastUsed,
+		boolParam(d, k.Revoked), revokedAt, k.RevokeReason, lastUsed,
 		dbport.TimestampParam(d, k.CreatedAt), dbport.TimestampParam(d, k.UpdatedAt),
 	}
 }
 
 func (s *Store) CreateEnrollment(ctx context.Context, e pubkeyauth.Enrollment) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"INSERT INTO %s(handle, tenant_id, public_key_b64, fingerprint, hostname, label, registered_from, registered_from_trusted, login_url, status, confirm_code_hash, failed_attempts, approved_scope_kind, approved_scope_id, approved_owner_kind, approved_owner_id, approved_label, key_id, expires_at, created_at) VALUES(%s)",
@@ -113,7 +203,7 @@ func (s *Store) CreateEnrollment(ctx context.Context, e pubkeyauth.Enrollment) e
 	if e.ApprovedOwner != nil {
 		ok, oid = e.ApprovedOwner.Kind, e.ApprovedOwner.ID
 	}
-	_, err := s.DB.ExecContext(ctx, q,
+	_, err = exec.exec(ctx, q,
 		e.Handle, e.TenantID,
 		base64.RawStdEncoding.EncodeToString(e.PublicKey),
 		e.Fingerprint, e.Hostname, e.Label, e.RegisteredFrom, boolParam(d, e.RegisteredFromTrusted),
@@ -125,6 +215,10 @@ func (s *Store) CreateEnrollment(ctx context.Context, e pubkeyauth.Enrollment) e
 }
 
 func (s *Store) GetEnrollment(ctx context.Context, handle string) (pubkeyauth.Enrollment, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return pubkeyauth.Enrollment{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT handle, tenant_id, public_key_b64, fingerprint, hostname, label, registered_from, registered_from_trusted, login_url, status, confirm_code_hash, failed_attempts, approved_scope_kind, approved_scope_id, approved_owner_kind, approved_owner_id, approved_label, key_id, expires_at, created_at FROM %s WHERE handle = %s",
@@ -137,11 +231,10 @@ func (s *Store) GetEnrollment(ctx context.Context, handle string) (pubkeyauth.En
 		sk, sid, ok, oid   string
 		expRaw, createdRaw any
 	)
-	if err := s.DB.QueryRowContext(ctx, q, handle).Scan(
+	if err := exec.queryRow(ctx, q, handle).Scan(
 		&e.Handle, &e.TenantID, &pubB64, &e.Fingerprint, &e.Hostname, &e.Label,
-		&e.RegisteredFrom, &trustedRaw, &e.LoginURL, &e.Status,
-		&e.ConfirmCodeHash, &e.FailedAttempts,
-		&sk, &sid, &ok, &oid, &e.ApprovedLabel, &e.KeyID, &expRaw, &createdRaw,
+		&e.RegisteredFrom, &trustedRaw, &e.LoginURL, &e.Status, &e.ConfirmCodeHash,
+		&e.FailedAttempts, &sk, &sid, &ok, &oid, &e.ApprovedLabel, &e.KeyID, &expRaw, &createdRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return pubkeyauth.Enrollment{}, pubkeyauth.ErrNotFound
@@ -178,31 +271,45 @@ func (s *Store) GetEnrollment(ctx context.Context, handle string) (pubkeyauth.En
 }
 
 func (s *Store) ApproveEnrollmentImmediate(ctx context.Context, handle string, key pubkeyauth.Key) error {
-	d := s.Dialect.Effective()
-	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic immediate enrollment approval and key creation
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.approveEnrollmentImmediateWith(ctx, exec, handle, key)
+	}
+	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic immediate enrollment approval and key creation outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.approveEnrollmentImmediateWith(ctx, stdExec{db: tx}, handle, key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) approveEnrollmentImmediateWith(ctx context.Context, exec queryExec, handle string, key pubkeyauth.Key) error {
+	d := s.Dialect.Effective()
 	upd := fmt.Sprintf(
 		"UPDATE %s SET status = 'approved', key_id = %s, approved_scope_kind = %s, approved_scope_id = %s, approved_owner_kind = %s, approved_owner_id = %s, approved_label = %s WHERE handle = %s AND status = 'pending'",
 		s.enrollTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 		d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
-	res, err := tx.ExecContext(ctx, upd, key.ID, key.Scope.Kind, key.Scope.ID, key.Owner.Kind, key.Owner.ID, key.Label, handle)
+	n, err := exec.exec(ctx, upd, key.ID, key.Scope.Kind, key.Scope.ID, key.Owner.Kind, key.Owner.ID, key.Label, handle)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return pubkeyauth.ErrInvalid
 	}
-	if _, err := tx.ExecContext(ctx, insertKeySQL(d, s.keysTable()), insertKeyArgs(d, key)...); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = exec.exec(ctx, insertKeySQL(d, s.keysTable()), insertKeyArgs(d, key)...)
+	return err
 }
 
 func (s *Store) MarkEnrollmentAwaitingConfirmation(
@@ -213,6 +320,10 @@ func (s *Store) MarkEnrollmentAwaitingConfirmation(
 	approvedLabel, confirmCodeHash string,
 	expiresAt time.Time,
 ) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET status = 'awaiting_confirmation', confirm_code_hash = %s, approved_scope_kind = %s, approved_scope_id = %s, approved_owner_kind = %s, approved_owner_id = %s, approved_label = %s, expires_at = %s WHERE handle = %s AND status = 'pending'",
@@ -220,7 +331,7 @@ func (s *Store) MarkEnrollmentAwaitingConfirmation(
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 		d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
 	)
-	res, err := s.DB.ExecContext(ctx, q,
+	n, err := exec.exec(ctx, q,
 		confirmCodeHash, approvedScope.Kind, approvedScope.ID,
 		approvedOwner.Kind, approvedOwner.ID, approvedLabel,
 		dbport.TimestampParam(d, expiresAt), handle,
@@ -228,36 +339,50 @@ func (s *Store) MarkEnrollmentAwaitingConfirmation(
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return pubkeyauth.ErrInvalid
 	}
 	return nil
 }
 
 func (s *Store) CompleteEnrollmentConfirmation(ctx context.Context, handle string, key pubkeyauth.Key) error {
-	d := s.Dialect.Effective()
-	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic confirmation completion and key creation
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.completeEnrollmentConfirmationWith(ctx, exec, handle, key)
+	}
+	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic confirmation completion and key creation outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.completeEnrollmentConfirmationWith(ctx, stdExec{db: tx}, handle, key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) completeEnrollmentConfirmationWith(ctx context.Context, exec queryExec, handle string, key pubkeyauth.Key) error {
+	d := s.Dialect.Effective()
 	upd := fmt.Sprintf(
 		"UPDATE %s SET status = 'approved', key_id = %s WHERE handle = %s AND status = 'awaiting_confirmation'",
 		s.enrollTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	res, err := tx.ExecContext(ctx, upd, key.ID, handle)
+	n, err := exec.exec(ctx, upd, key.ID, handle)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return pubkeyauth.ErrInvalid
 	}
-	if _, err := tx.ExecContext(ctx, insertKeySQL(d, s.keysTable()), insertKeyArgs(d, key)...); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = exec.exec(ctx, insertKeySQL(d, s.keysTable()), insertKeyArgs(d, key)...)
+	return err
 }
 
 // RecordFailedConfirmAttempt atomically increments failed_attempts, transitions
@@ -265,34 +390,51 @@ func (s *Store) CompleteEnrollmentConfirmation(ctx context.Context, handle strin
 // NOTE: status is assigned BEFORE failed_attempts so MySQL's left-to-right SET
 // evaluation matches PostgreSQL and SQLite semantics identically.
 func (s *Store) RecordFailedConfirmAttempt(ctx context.Context, handle string, maxAttempts int) (int, error) {
-	d := s.Dialect.Effective()
 	if maxAttempts <= 0 {
 		maxAttempts = 5
 	}
-	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic failed confirmation attempt accounting
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return 0, err
+		}
+		return s.recordFailedConfirmAttemptWith(ctx, exec, handle, maxAttempts)
+	}
+	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic failed confirmation attempt accounting outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	left, err := s.recordFailedConfirmAttemptWith(ctx, stdExec{db: tx}, handle, maxAttempts)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return left, nil
+}
 
+func (s *Store) recordFailedConfirmAttemptWith(ctx context.Context, exec queryExec, handle string, maxAttempts int) (int, error) {
+	d := s.Dialect.Effective()
 	upd := fmt.Sprintf(
 		"UPDATE %s SET status = CASE WHEN failed_attempts + 1 >= %s THEN 'rejected' ELSE status END, failed_attempts = failed_attempts + 1 WHERE handle = %s AND status = 'awaiting_confirmation'",
 		s.enrollTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	res, err := tx.ExecContext(ctx, upd, maxAttempts, handle)
+	n, err := exec.exec(ctx, upd, maxAttempts, handle)
 	if err != nil {
 		return 0, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return 0, pubkeyauth.ErrInvalid
 	}
 	sel := fmt.Sprintf("SELECT failed_attempts FROM %s WHERE handle = %s", s.enrollTable(), d.Placeholder(1))
 	var failed int
-	if err := tx.QueryRowContext(ctx, sel, handle).Scan(&failed); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := exec.queryRow(ctx, sel, handle).Scan(&failed); err != nil {
 		return 0, err
 	}
 	left := maxAttempts - failed
@@ -303,22 +445,26 @@ func (s *Store) RecordFailedConfirmAttempt(ctx context.Context, handle string, m
 }
 
 func (s *Store) RejectEnrollment(ctx context.Context, handle string) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET status = 'rejected' WHERE handle = %s AND status IN ('pending', 'awaiting_confirmation')",
 		s.enrollTable(), d.Placeholder(1),
 	)
-	res, err := s.DB.ExecContext(ctx, q, handle)
+	n, err := exec.exec(ctx, q, handle)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return pubkeyauth.ErrInvalid
 	}
 	return nil
 }
 
-const keyCols = "id, tenant_id, scope_kind, scope_id, owner_kind, owner_id, hostname, label, public_key_b64, fingerprint, registered_from, registered_from_trusted, revoked, last_used_at, created_at, updated_at"
+const keyCols = "id, tenant_id, scope_kind, scope_id, owner_kind, owner_id, hostname, label, public_key_b64, fingerprint, registered_from, registered_from_trusted, revoked, revoked_at, revoke_reason, last_used_at, created_at, updated_at"
 
 func scanKey(scanner interface{ Scan(...any) error }) (pubkeyauth.Key, error) {
 	var (
@@ -326,13 +472,14 @@ func scanKey(scanner interface{ Scan(...any) error }) (pubkeyauth.Key, error) {
 		tid, sk, sid, ok, oid  string
 		pubB64                 string
 		trustedRaw, revRaw     any
+		revokedAtRaw           any
 		lastUsedRaw            any
 		createdRaw, updatedRaw any
 	)
 	if err := scanner.Scan(
 		&k.ID, &tid, &sk, &sid, &ok, &oid, &k.Hostname, &k.Label,
 		&pubB64, &k.Fingerprint, &k.RegisteredFrom, &trustedRaw,
-		&revRaw, &lastUsedRaw, &createdRaw, &updatedRaw,
+		&revRaw, &revokedAtRaw, &k.RevokeReason, &lastUsedRaw, &createdRaw, &updatedRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return pubkeyauth.Key{}, pubkeyauth.ErrNotFound
@@ -350,6 +497,15 @@ func scanKey(scanner interface{ Scan(...any) error }) (pubkeyauth.Key, error) {
 	rev, err := dbport.ParseBool(revRaw)
 	if err != nil {
 		return pubkeyauth.Key{}, err
+	}
+	if revokedAtRaw != nil {
+		if s, isStr := revokedAtRaw.(string); !isStr || s != "" {
+			rt, err := dbport.ParseTimestamp(revokedAtRaw)
+			if err != nil {
+				return pubkeyauth.Key{}, err
+			}
+			k.RevokedAt = &rt
+		}
 	}
 	if lastUsedRaw != nil {
 		if s, isStr := lastUsedRaw.(string); !isStr || s != "" {
@@ -379,24 +535,36 @@ func scanKey(scanner interface{ Scan(...any) error }) (pubkeyauth.Key, error) {
 }
 
 func (s *Store) CreateKey(ctx context.Context, key pubkeyauth.Key) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
-	_, err := s.DB.ExecContext(ctx, insertKeySQL(d, s.keysTable()), insertKeyArgs(d, key)...)
+	_, err = exec.exec(ctx, insertKeySQL(d, s.keysTable()), insertKeyArgs(d, key)...)
 	return err
 }
 
 func (s *Store) GetKey(ctx context.Context, keyID string) (pubkeyauth.Key, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return pubkeyauth.Key{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf("SELECT %s FROM %s WHERE id = %s", keyCols, s.keysTable(), d.Placeholder(1))
-	return scanKey(s.DB.QueryRowContext(ctx, q, keyID))
+	return scanKey(exec.queryRow(ctx, q, keyID))
 }
 
 func (s *Store) ListKeys(ctx context.Context, target scope.ScopeRef, owner scope.PrincipalRef) ([]pubkeyauth.Key, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND owner_kind = %s AND owner_id = %s ORDER BY created_at DESC",
 		keyCols, s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	rows, err := s.DB.QueryContext(ctx, q, target.TenantID, target.Kind, target.ID, owner.Kind, owner.ID)
+	rows, err := exec.query(ctx, q, target.TenantID, target.Kind, target.ID, owner.Kind, owner.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -413,19 +581,23 @@ func (s *Store) ListKeys(ctx context.Context, target scope.ScopeRef, owner scope
 }
 
 func (s *Store) RotateKey(ctx context.Context, keyID, expectedFingerprint string, newPub []byte, newFingerprint string, now time.Time) (pubkeyauth.Key, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return pubkeyauth.Key{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET public_key_b64 = %s, fingerprint = %s, updated_at = %s WHERE id = %s AND fingerprint = %s AND revoked = %s",
 		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	res, err := s.DB.ExecContext(ctx, q,
+	n, err := exec.exec(ctx, q,
 		base64.RawStdEncoding.EncodeToString(newPub), newFingerprint,
 		dbport.TimestampParam(d, now), keyID, expectedFingerprint, boolParam(d, false),
 	)
 	if err != nil {
 		return pubkeyauth.Key{}, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		cur, err := s.GetKey(ctx, keyID)
 		if err != nil {
 			return pubkeyauth.Key{}, err
@@ -439,16 +611,27 @@ func (s *Store) RotateKey(ctx context.Context, keyID, expectedFingerprint string
 }
 
 func (s *Store) RevokeKey(ctx context.Context, target scope.ScopeRef, keyID string, now time.Time) error {
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET revoked = %s, updated_at = %s WHERE id = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
-		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-	)
-	res, err := s.DB.ExecContext(ctx, q, boolParam(d, true), dbport.TimestampParam(d, now), keyID, target.TenantID, target.Kind, target.ID)
+	return s.RevokeKeyWithReason(ctx, target, keyID, "", now)
+}
+
+func (s *Store) RevokeKeyWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, now time.Time) error {
+	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, now)
+	// Place revoke_reason before revoked so MySQL's left-to-right SET evaluation
+	// reads the pre-update revoked flag identically to PostgreSQL and SQLite.
+	q := fmt.Sprintf(
+		"UPDATE %s SET revoke_reason = CASE WHEN revoked = %s THEN %s ELSE revoke_reason END, revoked_at = COALESCE(revoked_at, %s), revoked = %s, updated_at = %s WHERE id = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+	)
+	n, err := exec.exec(ctx, q, boolParam(d, false), reason, ts, boolParam(d, true), ts, keyID, target.TenantID, target.Kind, target.ID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		k, err := s.GetKey(ctx, keyID)
 		if err != nil {
 			return err
@@ -461,24 +644,48 @@ func (s *Store) RevokeKey(ctx context.Context, target scope.ScopeRef, keyID stri
 }
 
 func (s *Store) CreateChallenge(ctx context.Context, ch pubkeyauth.Challenge) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"INSERT INTO %s(key_id, nonce, expires_at, used) VALUES(%s)",
 		s.challengesTable(), d.Placeholders(1, 4),
 	)
-	_, err := s.DB.ExecContext(ctx, q, ch.KeyID, ch.Challenge, dbport.TimestampParam(d, ch.ExpiresAt), boolParam(d, false))
+	_, err = exec.exec(ctx, q, ch.KeyID, ch.Challenge, dbport.TimestampParam(d, ch.ExpiresAt), boolParam(d, false))
 	return err
 }
 
 func (s *Store) ConsumeChallenge(ctx context.Context, keyID, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
-	d := s.Dialect.Effective()
-	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic single-use challenge consumption
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return pubkeyauth.Challenge{}, err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return pubkeyauth.Challenge{}, err
+		}
+		return s.consumeChallengeWith(ctx, exec, keyID, challenge, now)
+	}
+	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic single-use challenge consumption outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return pubkeyauth.Challenge{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	ch, err := s.consumeChallengeWith(ctx, stdExec{db: tx}, keyID, challenge, now)
+	if err != nil {
+		return pubkeyauth.Challenge{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return pubkeyauth.Challenge{}, err
+	}
+	return ch, nil
+}
 
+func (s *Store) consumeChallengeWith(ctx context.Context, exec queryExec, keyID, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+	d := s.Dialect.Effective()
 	selSQL := fmt.Sprintf(
 		"SELECT expires_at, used FROM %s WHERE key_id = %s AND nonce = %s",
 		s.challengesTable(), d.Placeholder(1), d.Placeholder(2),
@@ -487,7 +694,7 @@ func (s *Store) ConsumeChallenge(ctx context.Context, keyID, challenge string, n
 		expRaw  any
 		usedRaw any
 	)
-	if err := tx.QueryRowContext(ctx, selSQL, keyID, challenge).Scan(&expRaw, &usedRaw); err != nil {
+	if err := exec.queryRow(ctx, selSQL, keyID, challenge).Scan(&expRaw, &usedRaw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return pubkeyauth.Challenge{}, pubkeyauth.ErrNotFound
 		}
@@ -511,21 +718,18 @@ func (s *Store) ConsumeChallenge(ctx context.Context, keyID, challenge string, n
 		"UPDATE %s SET used = %s WHERE key_id = %s AND nonce = %s AND used = %s",
 		s.challengesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	res, err := tx.ExecContext(ctx, updSQL, boolParam(d, true), keyID, challenge, boolParam(d, false))
+	n, err := exec.exec(ctx, updSQL, boolParam(d, true), keyID, challenge, boolParam(d, false))
 	if err != nil {
 		return pubkeyauth.Challenge{}, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return pubkeyauth.Challenge{}, pubkeyauth.ErrReplayDetected
 	}
 	updKey := fmt.Sprintf(
 		"UPDATE %s SET last_used_at = %s WHERE id = %s",
 		s.keysTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	if _, err := tx.ExecContext(ctx, updKey, dbport.TimestampParam(d, now), keyID); err != nil {
-		return pubkeyauth.Challenge{}, err
-	}
-	if err := tx.Commit(); err != nil {
+	if _, err := exec.exec(ctx, updKey, dbport.TimestampParam(d, now), keyID); err != nil {
 		return pubkeyauth.Challenge{}, err
 	}
 	return pubkeyauth.Challenge{
@@ -537,31 +741,31 @@ func (s *Store) ConsumeChallenge(ctx context.Context, keyID, challenge string, n
 }
 
 func (s *Store) RecordRotationProof(ctx context.Context, keyID, proofID string, expiresAt time.Time) (bool, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return false, err
+	}
 	d := s.Dialect.Effective()
 	cols := []string{"key_id", "nonce", "expires_at", "used"}
 	q := d.InsertIgnoreSQL(s.challengesTable(), cols)
-	res, err := s.DB.ExecContext(ctx, q, keyID, proofID, dbport.TimestampParam(d, expiresAt), boolParam(d, true))
+	n, err := exec.exec(ctx, q, keyID, proofID, dbport.TimestampParam(d, expiresAt), boolParam(d, true))
 	if err != nil {
 		if dbport.IsUniqueViolation(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
 	return n == 1, nil
 }
 
 func (s *Store) PruneExpiredChallenges(ctx context.Context, now time.Time) (int64, error) {
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf("DELETE FROM %s WHERE expires_at <= %s", s.challengesTable(), d.Placeholder(1))
-	res, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, now))
+	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("DELETE FROM %s WHERE expires_at <= %s", s.challengesTable(), d.Placeholder(1))
+	return exec.exec(ctx, q, dbport.TimestampParam(d, now))
 }
 
 var _ pubkeyauth.Store = (*Store)(nil)

@@ -217,6 +217,9 @@ func (s *stubStore) FindBySecretHash(ctx context.Context, secretHash string) (ap
 func (s *stubStore) List(ctx context.Context, target scope.ScopeRef) ([]apikey.APIKey, error) {
 	return s.base.List(ctx, target)
 }
+func (s *stubStore) ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]apikey.APIKey, error) {
+	return s.base.ListByCreator(ctx, target, creator)
+}
 func (s *stubStore) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
 	if s.rotateErr != nil {
 		return apikey.APIKey{}, s.rotateErr
@@ -225,6 +228,9 @@ func (s *stubStore) Rotate(ctx context.Context, target scope.ScopeRef, keyID, ex
 }
 func (s *stubStore) Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
 	return s.base.Revoke(ctx, target, keyID, at)
+}
+func (s *stubStore) RevokeWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, at time.Time) error {
+	return s.base.RevokeWithReason(ctx, target, keyID, reason, at)
 }
 func (s *stubStore) TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
 	return s.base.TouchLastUsed(ctx, target, keyID, at)

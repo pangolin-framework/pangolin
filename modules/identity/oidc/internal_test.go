@@ -2,13 +2,23 @@ package oidc
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 )
@@ -103,5 +113,98 @@ func TestInternalSSRFClientDialectSQLAndHelpers(t *testing.T) {
 	}
 	if err := validateProviderURL("https://:443/path", false); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("empty host = %v", err)
+	}
+
+	// Real TLS handshake over net.Pipe() verifying per-provider CAPEM & InsecureSkipVerify without opening OS sockets.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "idp.internal"},
+		DNSNames:              []string{"idp.internal"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	srvCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+
+	runHandshake := func(tlsCfg *tls.Config) error {
+		cConn, sConn := net.Pipe()
+		defer cConn.Close()
+		_ = cConn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = sConn.SetDeadline(time.Now().Add(2 * time.Second))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer sConn.Close()
+			s := tls.Server(sConn, &tls.Config{Certificates: []tls.Certificate{srvCert}, MaxVersion: tls.VersionTLS12})
+			_ = s.Handshake()
+		}()
+		cfg := tlsCfg.Clone()
+		cfg.ServerName = "idp.internal"
+		cfg.MaxVersion = tls.VersionTLS12
+		c := tls.Client(cConn, cfg)
+		err := c.Handshake()
+		_ = cConn.Close()
+		<-done
+		return err
+	}
+
+	// 1. Default TLS (no CAPEM, no skip) rejects self-signed cert.
+	if err := runHandshake(&tls.Config{MinVersion: tls.VersionTLS12}); err == nil {
+		t.Fatal("expected self-signed TLS handshake to fail without CAPEM")
+	}
+	// 2. safeHTTPClientWithOptions with CAPEM trusts the self-signed CA!
+	cliCA, cleanupCA, err := safeHTTPClientWithOptions(networkPolicy{allowPrivateNetworks: true}, caPEM, false)
+	if err != nil {
+		t.Fatalf("safeHTTPClientWithOptions(caPEM): %v", err)
+	}
+	defer cleanupCA()
+	if err := runHandshake(cliCA.Transport.(*http.Transport).TLSClientConfig); err != nil {
+		t.Fatalf("TLS handshake with per-provider CAPEM failed: %v", err)
+	}
+	// 3. safeHTTPClientWithOptions with InsecureSkipVerify trusts the cert.
+	cliSkip, cleanupSkip, err := safeHTTPClientWithOptions(networkPolicy{allowPrivateNetworks: true}, "", true)
+	if err != nil {
+		t.Fatalf("safeHTTPClientWithOptions(skip): %v", err)
+	}
+	defer cleanupSkip()
+	if err := runHandshake(cliSkip.Transport.(*http.Transport).TLSClientConfig); err != nil {
+		t.Fatalf("TLS handshake with InsecureSkipVerify failed: %v", err)
+	}
+	// 4. Invalid CAPEM returns ErrInvalid.
+	if _, _, err := safeHTTPClientWithOptions(networkPolicy{}, "not-a-cert", false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid CAPEM = %v, want ErrInvalid", err)
+	}
+	// 5. Network policy matrix for AllowPrivateNetworks + AllowLoopback.
+	privPol := networkPolicy{allowPrivateNetworks: true}
+	if !isAllowedRemoteIPWithPolicy(netip.MustParseAddr("10.0.0.1"), privPol) {
+		t.Fatal("10.0.0.1 must be allowed under allowPrivateNetworks")
+	}
+	if isAllowedRemoteIPWithPolicy(netip.MustParseAddr("169.254.169.254"), privPol) {
+		t.Fatal("169.254.169.254 must stay blocked under allowPrivateNetworks")
+	}
+	if isAllowedRemoteIPWithPolicy(netip.MustParseAddr("fe80::1"), privPol) {
+		t.Fatal("fe80::1 must stay blocked under allowPrivateNetworks")
+	}
+	if isAllowedRemoteIPWithPolicy(netip.MustParseAddr("127.0.0.1"), privPol) {
+		t.Fatal("127.0.0.1 must stay blocked unless allowLoopbackHTTPS is set")
+	}
+	loopHTTPS := networkPolicy{allowLoopbackHTTPS: true}
+	if err := validateProviderURLWithPolicy("https://127.0.0.1:8443/oidc", loopHTTPS); err != nil {
+		t.Fatalf("https loopback under AllowLoopback: %v", err)
+	}
+	if err := validateProviderURLWithPolicy("http://127.0.0.1:8080/oidc", loopHTTPS); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("http loopback under AllowLoopback MUST fail: %v", err)
 	}
 }

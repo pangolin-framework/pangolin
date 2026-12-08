@@ -664,3 +664,97 @@ func TestManagementOptionsAndEdgeCases(t *testing.T) {
 		t.Fatalf("mp.Delete publish fail = (%d, %v)", v, err)
 	}
 }
+
+func TestDisallowUserLayerAndIsLocked(t *testing.T) {
+	c, _ := cache.NewMemory("app", "v", 64)
+	mem := NewMemoryProvider(nil)
+	cfgReader, err := config.ParseJSON([]byte(`{"Settings":{"policy.locked":"cfg-val"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, err := WithLockedConfiguration(mem, cfgReader, nil, "policy.locked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enterprise := scope.ScopeRef{TenantID: "tenant", Kind: "org.enterprise", ID: "enterprise"}
+	svc, err := NewWithOptions(prov, c, parent{ref: enterprise}, time.Minute,
+		WithLockedKeys("policy.opt_locked"),
+		WithDefinitions(
+			Definition{Key: "policy.key", Default: json.RawMessage(`"default"`), Inherit: true, DisallowUserLayer: true},
+			Definition{Key: "policy.flat", Default: json.RawMessage(`"flat-def"`), Inherit: false, DisallowUserLayer: true},
+			Definition{Key: "policy.locked", Default: json.RawMessage(`"def"`), Inherit: true, DisallowUserLayer: true},
+			Definition{Key: "policy.opt_locked", Default: json.RawMessage(`"def"`), Inherit: true, DisallowUserLayer: true},
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// IsLocked checks across nil receiver, empty key, unlocked, WithLockedKeys, and WithLockedConfiguration.
+	var nilSvc *Service
+	if nilSvc.IsLocked("policy.locked") || svc.IsLocked("") || svc.IsLocked("policy.key") {
+		t.Fatal("expected unlocked/nil/empty IsLocked to be false")
+	}
+	if !svc.IsLocked("policy.locked") || !svc.IsLocked("policy.opt_locked") {
+		t.Fatal("expected locked keys to report IsLocked == true")
+	}
+
+	tenantCtx := contextFor(t, "tenant", "tenant")
+	entCtx := contextFor(t, "org.enterprise", "enterprise")
+	orgCtx := contextFor(t, "org.organization", "org")
+	tb, _ := scope.Current(tenantCtx)
+
+	// Layers omits LayerUser across all scope kinds and Inherit modes.
+	if got, err := svc.Layers(tenantCtx, "policy.key"); err != nil || !slices.Equal(got, []LayerName{LayerTenant, LayerGlobal, LayerConfig, LayerDefault}) {
+		t.Fatalf("tenant Layers = (%v, %v)", got, err)
+	}
+	if got, err := svc.Layers(entCtx, "policy.key"); err != nil || !slices.Equal(got, []LayerName{LayerEnterprise, LayerTenant, LayerGlobal, LayerConfig, LayerDefault}) {
+		t.Fatalf("enterprise Layers = (%v, %v)", got, err)
+	}
+	if got, err := svc.Layers(orgCtx, "policy.key"); err != nil || !slices.Equal(got, []LayerName{LayerOrganization, LayerEnterprise, LayerTenant, LayerGlobal, LayerConfig, LayerDefault}) {
+		t.Fatalf("org Layers = (%v, %v)", got, err)
+	}
+	if got, err := svc.Layers(tenantCtx, "policy.flat"); err != nil || !slices.Equal(got, []LayerName{LayerTenant, LayerDefault}) {
+		t.Fatalf("flat Layers = (%v, %v)", got, err)
+	}
+
+	// UpdateLayer & DeleteLayer targeting LayerUser MUST fail closed even with full permission.
+	if _, err := svc.UpdateLayer(tenantCtx, allow(true), LayerUser, "policy.key", json.RawMessage(`"user-bypass"`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateLayer(LayerUser) = %v, want ErrInvalid", err)
+	}
+	if _, err := svc.DeleteLayer(tenantCtx, allow(true), LayerUser, "policy.key"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("DeleteLayer(LayerUser) = %v, want ErrInvalid", err)
+	}
+
+	// Even if a rogue user-layer entry exists directly in storage, Resolve and Inspect ignore it!
+	if _, err := mem.Put(tenantCtx, Layer{Ref: tb.Ref, User: tb.Principal}, "policy.key", json.RawMessage(`"rogue-user"`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateLayer(tenantCtx, allow(true), LayerGlobal, "policy.key", json.RawMessage(`"global-val"`)); err != nil {
+		t.Fatalf("UpdateLayer(LayerGlobal): %v", err)
+	}
+	if _, err := svc.UpdateLayer(tenantCtx, allow(true), LayerTenant, "policy.key", json.RawMessage(`"tenant-val"`)); err != nil {
+		t.Fatalf("UpdateLayer(LayerTenant): %v", err)
+	}
+	res, err := svc.Resolve(tenantCtx, "policy.key")
+	if err != nil || string(res.Value) != `"tenant-val"` {
+		t.Fatalf("Resolve ignored rogue user layer = (%+v, %v), want tenant-val", res, err)
+	}
+	ins, err := svc.Inspect(tenantCtx, "policy.key")
+	if err != nil || !ins.DisallowUserLayer || ins.EffectiveLayer != LayerTenant || string(ins.Effective) != `"tenant-val"` {
+		t.Fatalf("Inspect = (%+v, %v)", ins, err)
+	}
+	for _, entry := range ins.Chain {
+		if entry.Layer == LayerUser {
+			t.Fatalf("Inspect chain unexpectedly included LayerUser: %+v", ins.Chain)
+		}
+	}
+	// Resetting LayerTenant falls back cleanly to LayerGlobal (still ignoring rogue user row).
+	if _, err := svc.DeleteLayer(tenantCtx, allow(true), LayerTenant, "policy.key"); err != nil {
+		t.Fatalf("DeleteLayer(LayerTenant): %v", err)
+	}
+	res, err = svc.Resolve(tenantCtx, "policy.key")
+	if err != nil || string(res.Value) != `"global-val"` {
+		t.Fatalf("Resolve after tenant delete = (%+v, %v), want global-val", res, err)
+	}
+}

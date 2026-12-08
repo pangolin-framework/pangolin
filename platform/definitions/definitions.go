@@ -53,25 +53,27 @@ type Entry struct {
 
 // SettingMetadata is the JSON-serializable projection of settings.Definition.
 type SettingMetadata struct {
-	Key         string          `json:"key"`
-	Default     json.RawMessage `json:"default,omitempty"`
-	Inherit     bool            `json:"inherit"`
-	Group       string          `json:"group,omitempty"`
-	DisplayName string          `json:"display_name,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Encrypted   bool            `json:"encrypted,omitempty"`
+	Key               string          `json:"key"`
+	Default           json.RawMessage `json:"default,omitempty"`
+	Inherit           bool            `json:"inherit"`
+	DisallowUserLayer bool            `json:"disallow_user_layer,omitempty"`
+	Group             string          `json:"group,omitempty"`
+	DisplayName       string          `json:"display_name,omitempty"`
+	Description       string          `json:"description,omitempty"`
+	Encrypted         bool            `json:"encrypted,omitempty"`
 }
 
 // ProjectSetting converts a runtime settings.Definition to serializable metadata.
 func ProjectSetting(d settings.Definition) SettingMetadata {
 	return SettingMetadata{
-		Key:         d.Key,
-		Default:     append(json.RawMessage(nil), d.Default...),
-		Inherit:     d.Inherit,
-		Group:       d.Group,
-		DisplayName: d.DisplayName,
-		Description: d.Description,
-		Encrypted:   d.Encrypted,
+		Key:               d.Key,
+		Default:           append(json.RawMessage(nil), d.Default...),
+		Inherit:           d.Inherit,
+		DisallowUserLayer: d.DisallowUserLayer,
+		Group:             d.Group,
+		DisplayName:       d.DisplayName,
+		Description:       d.Description,
+		Encrypted:         d.Encrypted,
 	}
 }
 

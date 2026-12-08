@@ -474,6 +474,7 @@
 - UC-AK-03 [P0][H] 透過 pipeline 驗證後，principal kind 為 apikey，權限受 key 的範圍限制。
 - UC-AK-04 [P0][I:S] 輪替時舊 key 在寬限期內有效、之後失效；撤銷立即生效；過期 key 被拒。
 - UC-AK-05 [P1][I:S] tenant 隔離；即將到期 key 的提醒清單。
+- UC-AK-06 [P1][I:S P M] 各租戶透過 `platform/settings`（`apikeys.prefix`、`apikeys.secret_length`）獨立決定 API Key 前綴與長度、零停機輪換切換新規則，並阻擋 `LayerUser` 覆寫及越界值。
 
 #### modules/deviceauth（DVA）
 - UC-DVA-01 [P0][I:S P M] 裝置開始註冊 → 使用者在瀏覽器輸入確認碼核准 → 裝置啟用。

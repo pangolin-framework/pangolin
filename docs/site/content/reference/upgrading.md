@@ -8,7 +8,23 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.6.0** 正式版（前版 `v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.7.0** 正式版本（已發布之 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.6.0` 升級至 `v0.7.0`：UOW 全模組對齊、企業身份／OIDC／權限／公鑰／API Key 與離線稽核強化
+
+:::tip[New in v0.7.0]
+`v0.7.0` 修復 OIDC `RequireApproval` 漏寫 `ExternalLink` 與多模組 DB Store 繞過 `persistence/uow`（造成 SQLite `MaxOpen(1)` 死鎖或無法同交易回滾）的核心問題，並直接演進 `identity.Store`、`policy.GrantStore`、`pubkeyauth.Store` 與 `apikey.Store` 介面。所有既有的 `3000001`–`4900002` 遷移維持不可變，新 Schema 以附加跨三庫遷移 **`4910001`–`4910004`** 交付（應用層遷移基準維持 `5000000+` 不變）。
+:::
+
+| 領域 | `v0.7.0` 變更重點 | 升級注意 |
+|---|---|---|
+| **UOW 交易感知對齊**（`identity/database`、`identity/oidc`、`pubkeyauth/database`、`apikey/database`、`keyring/database`、`settings/database`） | 六組 DB Store 全面自動感知 `persistence/database.Current(ctx)`，單一 UOW 內跨模組讀寫於 SQLite `MaxOpen(1)` 不死鎖且可原子回滾；`settings/database` 變更通知延遲至 `uow.Committed` 後派送 | 若自訂實作 `identity.Store`、`policy.GrantStore`、`pubkeyauth.Store` 或 `apikey.Store`，須補齊新增介面方法 |
+| **帳號生命週期與選填 Email**（`modules/identity`、`modules/identity/database`） | 修復 `ChangePassword`／`RevokeAllOtherSessions` 保留當前 Session（`KeepSessionID`）後既有 Access Token 被誤判撤銷的問題；支援 `AllowOptionalEmail`（多筆空 Email 共存）、`UpdateProfile`／`AdminUpdateAccount`（保留 `Revision`）、`DeleteAccount` + `OnAccountDeleted`、`ResetPassword`／`ResetPasswordSystem`、`RegisterRequest.InitialState`、`CreateExternalAccountWithOptions`、動態 `TTLResolver`、`IdleTimeout`、`SessionTouchInterval` 與自訂 `Permissions` | 啟用者套用 **`4910001_identity_optional_email.sql`**（SQLite 採安全 12-step 重建保留所有外鍵子表） |
+| **企業 OIDC 與綁定流程**（`modules/identity/oidc`） | 修復 `CompleteUnboundCreate` 在 `RequireApproval` 下先落地 `ExternalLink`；新增 `AllowPrivateNetworks`／`AllowLoopback`、每 Provider `CAPEM`／`InsecureSkipVerify`／`HTTPClientForProvider`、`AllowedGroups`、`RegistrationMode`、可替換 `StateStore`、`PeekLinkTicket`、`CompleteUnboundBindForAccount`、`ListAccountLinks` 與 `UnbindAccountLink` | 啟用者套用 **`4910002_oidc_enterprise.sql`** |
+| **權限反查與級聯刪除**（`security/policy`、`security/policy/database`） | 新增 `GetRoleByName`、`RoleHolderCounts`、`RoleHolders`、`ListRoleAssignments`、`DeleteRoleCascade` 與 `WithPermissionCodes` | 零資料庫遷移 |
+| **公鑰認證、API Key 與離線稽核**（`modules/pubkeyauth`、`modules/apikey`、`platform/audit`） | `pubkeyauth` 新增 `RevokeKeyWithReason`、`ListKeysForOwner`、`GetEnrollmentForViewer`、`AllowPaddedBase64`、`AllowEmptyDeviceLabel`、`PermissionManage`；`apikey` 新增標準 Base62 前綴／長度設定連動、`RevokeWithReason`、`ListByCreator`、`AllowEmptyName`、`Permissions`；`audit` 新增 `PreviewArchiveBefore`、`ChainReport.ArchivedThroughSeq`/`ArchivedArchiveID` 與 `VerifyArchiveChain` | 啟用者分別套用 **`4910003_pubkeyauth_revoke_meta.sql`** 與 **`4910004_apikey_revoke_reason.sql`**；`audit` 零新遷移 |
 
 ---
 
@@ -76,8 +92,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.6.0` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.7.0` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 

@@ -161,8 +161,95 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 		Permissions: []string{"books.read"},
 		ExpiresAt:   &exp,
 	})
-	// 注意：issued.Secret（格式 pgak_<8hex>_<random>）只在此刻回傳一次，資料庫只存 SHA-256 雜湊！
+	// 注意：issued.Secret（標準格式 <prefix><random>，預設 pgak_<32 Base62>）只在此刻回傳一次，資料庫只存 SHA-256 雜湊！
 	return issued, err
+}
+```
+
+---
+
+## 步驟 3.5：自訂前綴、可調長度與 `platform/settings` 多租戶連動
+
+:::tip[New in v0.7.0]
+自 **v0.7.0** 起，`modules/apikey` 採用業界標準 **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）格式，資料庫 `APIKey.Prefix` 改存 `<prefix><random[:8]>` 作為非機密展示前綴（既有舊格式金鑰仍可正常驗證並透過 `Rotate` 零停機升級）。同時透過附加跨三庫遷移 **`4910004_apikey_revoke_reason.sql`** 與 `apikey/database` UOW 交易感知，新增 `RevokeWithReason`（保存 `APIKey.RevokeReason`）、`ListByCreator`（自助查本人或管理員按建立者查詢）、`Config.AllowEmptyName` 與 `Config.Permissions`（自訂讀寫權限碼）。
+:::
+
+- **前綴規則（`ValidatePrefix`）**：預設 `"pgak_"`，可自訂 1–32 ASCII 字元（首字為英數、其餘允許 `[A-Za-z0-9_-]`，例如 `"acme_live_"`、`"sk-acme-"`）。
+- **長度規則（`ValidateSecretLength`）**：設定隨機 Base62 本體字元數，預設 `32`、上限 `128`，下限固定為 **`30`**（扣除 8 碼展示前綴後仍保有 ≥ 128-bit 未暴露熵值）。
+- **多租戶 `platform/settings` 連動**：透過 `apikey.SettingDefinitions()` 註冊 `apikeys.prefix` 與 `apikeys.secret_length`，並將 `*settings.Service` 注入 `apikey.Config.Settings`：
+  - 優先序：`Locked Config > Organization > Enterprise > Tenant > Global > Config > Default`（兩項設定皆啟用 `DisallowUserLayer: true`，防止一般使用者藉 `settings.write.user` 覆寫或降級租戶政策）。
+  - 設定來源故障或鍵未註冊時一律 **fail-closed**，絕不靜默回退預設值。
+  - 租戶變更前綴或長度後，呼叫 `Rotate` 即會以最新政策核發新密鑰，舊密鑰在 `gracePeriod` 內依然有效。
+
+```go title="透過 platform/settings 讓各租戶自訂 API Key 前綴與長度 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func wireTenantConfigurableAPIKeys(
+	ctx context.Context,
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfgReader config.Reader,
+	tenantAdminAuthz policy.Authorizer,
+) (*apikey.Service, *settings.Service, error) {
+	// 1. 註冊 apikeys.prefix 與 apikeys.secret_length 設定定義，並掛上 Config 轉換器
+	defs, err := apikey.SettingDefinitions()
+	if err != nil {
+		return nil, nil, err
+	}
+	setStore, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	prov, err := settings.WithConfiguration(setStore, cfgReader, apikey.SettingConverters())
+	if err != nil {
+		return nil, nil, err
+	}
+	memCache, err := cache.NewMemory("app", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+	setSvc, err := settings.NewWithOptions(prov, memCache, nil, time.Minute, settings.WithDefinitions(defs...))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 2. 將 setSvc 注入 apikey.Service（若無須多租戶，也可改填 Config.DefaultPrefix / DefaultSecretLength）
+	akStore, err := apikeydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, err
+	}
+	akSvc, err := apikey.NewService(apikey.Config{
+		Store:    akStore,
+		Settings: setSvc,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 3. 租戶管理員於執行期調整該租戶的前綴與長度（不影響其他租戶，且舊金鑰仍有效）
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeyPrefix, json.RawMessage(`"acme_live_"`)); err != nil {
+		return nil, nil, err
+	}
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeySecretLength, json.RawMessage(`48`)); err != nil {
+		return nil, nil, err
+	}
+	return akSvc, setSvc, nil
 }
 ```
 
@@ -208,7 +295,7 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 - **❌ 誤區：在同一個 HTTP 請求同時送 `Authorization: Bearer ...` 又送 `X-API-Key: ...`**
   `transport.OneCredential` 遵循 fail-closed 原則：同時帶兩組憑證會直接回 `ErrAmbiguousCredential`（401），絕不猜測呼叫端想用哪一組。
 - **❌ 誤區：試圖把明文 Secret 存進日誌或後續列表 API**
-  `APIKey.SecretHash` 與 `PrevSecretHash` 皆標記 `json:"-"`，列表介面只顯示前綴（如 `pgak_a1b2c3d4`）供維運辨識。
+  `APIKey.SecretHash` 與 `PrevSecretHash` 皆標記 `json:"-"`，列表介面只顯示前綴提示（如 `pgak_7xK9mPqR` 或 `acme_live_7xK9mPqR`）供維運辨識。
 
 ## 下一步
 

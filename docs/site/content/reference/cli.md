@@ -6,20 +6,20 @@ description: pangolin CLI 建置方式、工作目錄規則、子命令導航、
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.2.0`。
+> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.7.0`。
 
 ---
 
 ## 1. 安裝並驗證 `pangolin` CLI
 
-透過標準 `go install` 安裝 `v0.2.0` 版本的 `pangolin` CLI，並確認版本輸出為 `0.2.0`：
+透過標準 `go install` 安裝 `v0.7.0` 版本的 `pangolin` CLI，並確認版本輸出為 `0.7.0`：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 安裝 v0.2.0 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
+# 安裝 v0.7.0 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
 
 # 驗證版本與說明
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 安裝 v0.2.0 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
+# 安裝 v0.7.0 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
 
 # 驗證版本與說明
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.6.0) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
+也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.7.0) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
 
 ---
 

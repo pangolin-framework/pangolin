@@ -1,6 +1,7 @@
 package identity_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ func FuzzVerifyPasswordAndTOTP(f *testing.F) {
 	f.Add("wrong", "$argon2id$v=19$m=1024,t=1,p=257$c2FsdA$a2V5", enr.Secret, validCode, validStep)
 	f.Add("", "", "", "", int64(0))
 	f.Add("pass", "$argon2id$v=19$m=99999999,t=1,p=1$c2FsdA$a2V5", "INVALID!!!", "000000", int64(-1))
+	f.Add(strings.Repeat("a", 1025), "", "", "", int64(0))
 
 	f.Fuzz(func(t *testing.T, password, encoded, secret, code string, lastUsedStep int64) {
 		// Cap memory/iterations in fuzzed PHC strings naturally via VerifyPassword;

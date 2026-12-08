@@ -8,12 +8,14 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
 	"time"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -45,7 +47,9 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 
 // Store persists scoped and global setting values in PostgreSQL, MySQL, or
 // SQLite with an atomic monotonic global version for cross-node cache validity.
-// Composition owns closing DB.
+// Composition owns closing DB. When called inside an active persistence/uow
+// scope, operations participate in the active UOW transaction via
+// database.Current(ctx) and defer change-notification publishing until commit.
 type Store struct {
 	DB        *sql.DB
 	Dialect   dbport.Dialect
@@ -63,6 +67,86 @@ func NewStore(db *sql.DB, dialect dbport.Dialect, publisher settings.Publisher) 
 		Dialect:   dialect.Effective(),
 		Publisher: publisher,
 	}, nil
+}
+
+type sqlRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdRows struct{ *sql.Rows }
+
+func (r stdRows) Close() { _ = r.Rows.Close() }
+
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryExec interface {
+	exec(ctx context.Context, query string, args ...any) (int64, error)
+	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryRow(ctx context.Context, query string, args ...any) dbport.Row
+}
+
+type uowExec struct{ ex dbport.Executor }
+
+func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.ex.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
+
+func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.ex.QueryRow(ctx, query, args...)
+}
+
+type stdExec struct{ db sqlDBLike }
+
+func (e stdExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	rows, err := e.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.db.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
+	ex, err := dbport.Current(ctx)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		return uowExec{ex: ex}, true, nil
+	}
+	if !errors.Is(err, uow.ErrRequired) {
+		return nil, false, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, false, cerr
+	}
+	return stdExec{db: s.DB}, false, nil
 }
 
 func (s *Store) now() time.Time {
@@ -110,13 +194,14 @@ func (s *Store) ReadDetailed(ctx context.Context, layers []settings.Layer, key s
 	if s == nil || s.DB == nil || ctx == nil || key == "" {
 		return settings.DetailedSnapshot{}, settings.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return settings.DetailedSnapshot{}, err
 	}
 	d := s.Dialect.Effective()
 
 	var version uint64
-	if err := s.DB.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+	if err := exec.queryRow(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
 		return settings.DetailedSnapshot{}, err
 	}
 	ds := settings.DetailedSnapshot{
@@ -158,7 +243,7 @@ func (s *Store) ReadDetailed(ctx context.Context, layers []settings.Layer, key s
 		"SELECT tenant_id, scope_kind, scope_id, user_kind, user_id, value_json FROM %s WHERE %s",
 		s.entriesTable(), where.String(),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, args...)
+	rows, err := exec.query(ctx, query, args...)
 	if err != nil {
 		return settings.DetailedSnapshot{}, err
 	}
@@ -189,22 +274,49 @@ func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value jso
 	if s == nil || s.DB == nil || ctx == nil || key == "" || !json.Valid(value) || validateLayer(l) != nil {
 		return 0, settings.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
 		return 0, err
 	}
-	d := s.Dialect.Effective()
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return 0, err
+		}
+		version, err := s.putWith(ctx, exec, l, key, value)
+		if err != nil {
+			return 0, err
+		}
+		s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version})
+		return version, nil
+	}
 	//archguard:allow-raw-sql reason=infrastructure settings store atomic write and version bump outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	version, err := s.putWith(ctx, stdExec{db: tx}, l, key, value)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if s.Publisher != nil {
+		if err := s.Publisher.Publish(ctx, settings.Change{Layer: l, Key: key, Version: version}); err != nil {
+			return version, fmt.Errorf("setting stored at version %d; invalidation failed: %w", version, err)
+		}
+	}
+	return version, nil
+}
 
-	if _, err := tx.ExecContext(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+func (s *Store) putWith(ctx context.Context, exec queryExec, l settings.Layer, key string, value json.RawMessage) (uint64, error) {
+	d := s.Dialect.Effective()
+	if _, err := exec.exec(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
 		return 0, err
 	}
 	var version uint64
-	if err := tx.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+	if err := exec.queryRow(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
 		return 0, err
 	}
 
@@ -224,19 +336,11 @@ func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value jso
 			s.entriesTable(), d.Placeholders(1, 9),
 		)
 	}
-	if _, err := tx.ExecContext(ctx, upsertSQL,
+	if _, err := exec.exec(ctx, upsertSQL,
 		l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key,
 		string(value), version, ts,
 	); err != nil {
 		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	if s.Publisher != nil {
-		if err := s.Publisher.Publish(ctx, settings.Change{Layer: l, Key: key, Version: version}); err != nil {
-			return version, fmt.Errorf("setting stored at version %d; invalidation failed: %w", version, err)
-		}
 	}
 	return version, nil
 }
@@ -247,32 +351,29 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 	if s == nil || s.DB == nil || ctx == nil || key == "" || validateLayer(l) != nil {
 		return 0, settings.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
 		return 0, err
 	}
-	d := s.Dialect.Effective()
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return 0, err
+		}
+		version, err := s.deleteWith(ctx, exec, l, key)
+		if err != nil {
+			return 0, err
+		}
+		s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version})
+		return version, nil
+	}
 	//archguard:allow-raw-sql reason=infrastructure settings store atomic delete and version bump outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	// Acquire meta(id=1) row lock FIRST, matching Put lock order to eliminate AB-BA deadlocks.
-	if _, err := tx.ExecContext(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
-		return 0, err
-	}
-	var version uint64
-	if err := tx.QueryRowContext(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
-		return 0, err
-	}
-	delSQL := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s AND setting_key = %s",
-		s.entriesTable(),
-		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
-		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-	)
-	if _, err := tx.ExecContext(ctx, delSQL, l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key); err != nil {
+	version, err := s.deleteWith(ctx, stdExec{db: tx}, l, key)
+	if err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -284,6 +385,42 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 		}
 	}
 	return version, nil
+}
+
+func (s *Store) deleteWith(ctx context.Context, exec queryExec, l settings.Layer, key string) (uint64, error) {
+	d := s.Dialect.Effective()
+	// Acquire meta(id=1) row lock FIRST, matching Put lock order to eliminate AB-BA deadlocks.
+	if _, err := exec.exec(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+		return 0, err
+	}
+	var version uint64
+	if err := exec.queryRow(ctx, "SELECT version FROM "+s.metaTable()+" WHERE id = 1").Scan(&version); err != nil {
+		return 0, err
+	}
+	delSQL := fmt.Sprintf(
+		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND user_kind = %s AND user_id = %s AND setting_key = %s",
+		s.entriesTable(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	if _, err := exec.exec(ctx, delSQL, l.Ref.TenantID, l.Ref.Kind, l.Ref.ID, l.User.Kind, l.User.ID, key); err != nil {
+		return 0, err
+	}
+	return version, nil
+}
+
+func (s *Store) deferPublishInUOW(ctx context.Context, ch settings.Change) {
+	if s.Publisher == nil {
+		return
+	}
+	if sc, ok := uow.Current(ctx); ok {
+		_ = sc.OnCompleted(func(hctx context.Context, c uow.Completion) error {
+			if c.Outcome == uow.Committed {
+				return s.Publisher.Publish(hctx, ch)
+			}
+			return nil
+		})
+	}
 }
 
 var (

@@ -186,6 +186,16 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 
 One of the easiest bugs to ship is typing `"book.write"` instead of `"books.write"` in a handler—only to discover in production that a button always returns 403. Pass `reg.Codes()` to `archguard.Config.DefinedPermissions` in your project's `archguard_test.go`, and `go test` will statically scan every `policy.Require` and `.Authorize` call and flag typos with `PERMISSION_UNDEFINED`!
 
+### Step 3: v0.7.0 Role Lookups, Batch Holder Counts, Cascade Delete & Custom Admin Permissions
+
+:::tip[New in v0.7.0]
+`v0.7.0` evolves `policy.GrantStore` and `policy.Manager` with zero database migrations (implemented identically in `MemoryGrantStore` and UOW-aware `security/policy/database`):
+:::
+
+- **Name lookup & holder auditing**: `GetRoleByName`, `RoleHolderCounts` (single aggregated query eliminating role-list N+1 queries), `RoleHolders`, and `ListRoleAssignments`.
+- **Atomic cascade delete**: `DeleteRoleCascade` removes all role assignments, role grants, and the role row in one transaction (while still protecting static system roles).
+- **Custom management permission codes**: `policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` lets applications map admin endpoints to their own permission namespace.
+
 ## Next Steps
 
 - If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.

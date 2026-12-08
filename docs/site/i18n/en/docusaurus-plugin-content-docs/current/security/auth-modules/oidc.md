@@ -235,6 +235,19 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 
 ---
 
+## v0.7.0 Additions: Enterprise Private-Network / Self-Signed CA TLS, Group Allowlist, Pluggable `StateStore` & Linking UX
+
+:::tip[New in v0.7.0]
+`v0.7.0` adds tri-dialect migration **`4910002_oidc_enterprise.sql`**, aligns `DBStore` with `persistence/uow`, and fixes `CompleteUnboundCreate` under `RequireApproval` to persist `ExternalLink` before returning `ErrAccountPending` (so subsequent post-approval logins match the link and sync group roles immediately):
+:::
+
+- **Private-network IdPs & self-signed CAs**: `Config.AllowPrivateNetworks` (allows RFC1918 / ULA / CGNAT HTTPS while keeping loopback and `169.254.169.254` / `fe80::/10` metadata endpoints blocked), `Config.AllowLoopback` (HTTPS loopback for tests), `ProviderConfig.CAPEM`, `ProviderConfig.InsecureSkipVerify`, and `Config.HTTPClientForProvider`.
+- **Enterprise gates & registration modes**: `ProviderConfig.AllowedGroups` (`ErrGroupNotAllowed` when disjoint) and `ProviderConfig.RegistrationMode` (`""` default / `"auto"` / `"approval"` / `"disabled"` returning `ErrRegistrationDisabled`).
+- **Pluggable `Config.StateStore`**: Abstracts ephemeral `AuthState` and `LinkTicket` storage (defaulting to the bounded in-memory store) for Redis/DB multi-replica deployments.
+- **Link preview & management**: `PeekLinkTicket` (read-only non-secret preview), `CompleteUnboundBindForAccount(ctx, BindRequest)` (rejects impersonation; enforces email match by default), `ListAccountLinks`, and `UnbindAccountLink` (enforces ownership).
+
+---
+
 ## Common Pitfalls
 
 - **❌ Pitfall: Reading `account_id` from the request body in `POST /auth/oidc/complete-bind`**

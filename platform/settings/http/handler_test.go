@@ -397,4 +397,45 @@ func TestSettingsManagementHTTPComprehensive(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("GET /settings provider err = %d, want 500", rec.Code)
 	}
+
+	// DisallowUserLayer setting rejects PUT/DELETE at layer=user with 400 and exposes disallow_user_layer on GET.
+	noUserSvc, err := settings.NewWithOptions(settings.NewMemoryProvider(nil), c, nil, time.Minute,
+		settings.WithDefinitions(settings.Definition{
+			Key:               "policy.prefix",
+			Default:           json.RawMessage(`"pgak_"`),
+			Inherit:           true,
+			DisallowUserLayer: true,
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noUserH, err := settingshttp.NewHandler(settingshttp.Options{Service: noUserSvc, Authorizer: allowAll{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	noUserH.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings/policy.prefix?layer=user", bytes.NewBufferString(`{"value":"evil_"}`)).WithContext(boundCtx))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT DisallowUserLayer layer=user = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	noUserH.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/settings/policy.prefix?layer=user", nil).WithContext(boundCtx))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE DisallowUserLayer layer=user = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	noUserH.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings/policy.prefix", nil).WithContext(boundCtx))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET DisallowUserLayer = %d, want 200", rec.Code)
+	}
+	var ins settings.Inspection
+	if err := json.Unmarshal(rec.Body.Bytes(), &ins); err != nil || !ins.DisallowUserLayer {
+		t.Fatalf("GET DisallowUserLayer body = (%+v, %v)", ins, err)
+	}
+	for _, entry := range ins.Chain {
+		if entry.Layer == settings.LayerUser {
+			t.Fatalf("HTTP Inspect chain included LayerUser: %+v", ins.Chain)
+		}
+	}
 }

@@ -15,4 +15,4 @@ if [ -z "$PY" ]; then
   exit 1
 fi
 
-exec "$PY" scripts/local_ci.py --check-prepush
+exec "$PY" scripts/local_ci.py --check-prepush --remote "${1:-origin}"

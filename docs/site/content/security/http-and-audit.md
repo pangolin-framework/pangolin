@@ -196,3 +196,15 @@ func setupExtendedAudit(db *sql.DB, dialect dbport.Dialect, authz policy.Authori
 	return mgr, handler, nil
 }
 ```
+
+---
+
+## v0.7.0 強化：歸檔乾跑預覽與離線歸檔雜湊鏈端對端驗證
+
+:::tip[New in v0.7.0]
+`v0.7.0` 零資料庫遷移擴充 `platform/audit.Manager` 的歸檔治理與離線稽核能力：
+:::
+
+- **歸檔乾跑預覽（`PreviewArchiveBefore`）**：於唯讀交易（含 PG RLS）精確回傳 `ArchiveBefore` 對指定 `cutoff` 將歸檔刪除的連續前綴筆數，不寫入、不刪列、不觸發 `ArchiveSink`。
+- **`ChainReport` 歸檔錨點欄位**：`VerifyChain` 直接由 `pangolin_audit_archives` 填入 `ArchivedThroughSeq` 與 `ArchivedArchiveID`，讓管理端明確區分「目前線上鏈起點」與「已完成歸檔之最新序號／ID」。
+- **跨歸檔＋線上鏈端對端驗證（`VerifyArchiveChain`）**：逐檔核對 `ArchiveSink` JSONL 內容、DB 收據 SHA-256 與區間邊界、跨租戶防掉包、`seq` 與 `prev_hash` 連續性、每筆 `entry_hash`（含自訂與歷史雜湊器）及最後一份歸檔接軌線上 `chain_links` 的無縫銜接；亦支援傳入 `DB == nil` 與顯式 `archiveIDs` 進行完全離線驗證。

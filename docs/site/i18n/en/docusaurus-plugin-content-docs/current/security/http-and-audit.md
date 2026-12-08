@@ -196,3 +196,15 @@ func setupExtendedAudit(db *sql.DB, dialect dbport.Dialect, authz policy.Authori
 	return mgr, handler, nil
 }
 ```
+
+---
+
+## v0.7.0 Additions: Archival Dry-Run Preview & End-to-End Offline Archive Chain Verification
+
+:::tip[New in v0.7.0]
+`v0.7.0` extends `platform/audit.Manager` with zero database migrations for archival governance and offline compliance verification:
+:::
+
+- **Archival dry-run preview (`PreviewArchiveBefore`)**: Runs inside a read-only transaction (with PG RLS) and returns the exact contiguous prefix count that `ArchiveBefore` would export and delete for `cutoff` without mutating rows or touching `ArchiveSink`.
+- **`ChainReport` archive anchor fields**: `VerifyChain` populates `ArchivedThroughSeq` and `ArchivedArchiveID` directly from `pangolin_audit_archives` so operators can inspect the archive anchor alongside the live chain range.
+- **End-to-end archive + live chain verification (`VerifyArchiveChain`)**: Verifies JSONL bundles from `ArchiveSink`, DB receipt SHA-256 and sequence bounds, tenant isolation, continuous `seq` / `prev_hash` linkage from genesis across files, every `entry_hash` (including custom and legacy hashers), and seamless continuity into live `chain_links`; also works purely offline with `DB == nil` and explicit `archiveIDs`.

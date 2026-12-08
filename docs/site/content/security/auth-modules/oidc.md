@@ -241,6 +241,19 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 
 ---
 
+## v0.7.0 強化：企業私網／自簽 CA、群組白名單、外接 `StateStore` 與帳號綁定體驗
+
+:::tip[New in v0.7.0]
+`v0.7.0` 透過附加跨三庫遷移 **`4910002_oidc_enterprise.sql`** 強化企業內網 IdP 與多節點部署，並修復 `RequireApproval` 情境下 `CompleteUnboundCreate` 必須先落地 `ExternalLink`（核准後重登直接命中並同步群組角色）以及 `DBStore` 全方法 UOW 交易整合：
+:::
+
+- **內網 IdP 與自簽 CA TLS**：`Config.AllowPrivateNetworks`（允許 RFC1918／ULA／CGNAT HTTPS，持續封鎖 loopback 與 `169.254.169.254`／`fe80::/10` 雲端 Metadata SSRF）、`Config.AllowLoopback`（僅限測試 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify` 與 `Config.HTTPClientForProvider`。
+- **企業授權閘門與註冊政策**：`ProviderConfig.AllowedGroups`（未命中即回 `ErrGroupNotAllowed`）與 `ProviderConfig.RegistrationMode`（`""` 預設／`"auto"`／`"approval"`／`"disabled"` 回 `ErrRegistrationDisabled`）。
+- **可替換 `Config.StateStore`**：將短效 `AuthState` 與 `LinkTicket` 抽象為 `StateStore` 介面（預設維持有界記憶體實作），方便多副本部署改掛 Redis／DB 共享狀態。
+- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。
+
+---
+
 ## 常見誤區
 
 - **❌ 誤區：在 `POST /auth/oidc/complete-bind` 直接從 Request Body 讀取 `account_id`**

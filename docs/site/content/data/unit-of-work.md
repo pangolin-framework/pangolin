@@ -334,7 +334,7 @@ if err != nil {
 
 - **Manager 絕不自動重跑回呼**：只有上層明確判定「已確認回滾（非 `Unknown`）」、「Use Case 可重試」且具備有界退避時，才由外層開啟新的根 UOW 重試整個 Use Case。
 - **HTTP 與串流**：HTTP 寫入端點可搭配共用 `transport/http.Command` 確保「Commit 成功後才回傳 2xx」（它會拒絕加入外層既有 UOW）；SSE／WebSocket 等長連線應針對每次互動呼叫 `StreamOperation` 開啟短 UOW，**切勿用一筆長交易包住整條串流連線**。
-- **0.2.0 明確不提供的功能**：非交易業務寫入、Savepoint、Suppress（暫停交易改用無交易）、跨資料庫分散式原子提交、隱式自動重試。完整邊界見[功能相容性](../reference/compatibility.md)。
+- **目前明確不提供的功能**：非交易業務寫入、Savepoint、Suppress（暫停交易改用無交易）、跨資料庫分散式原子提交、隱式自動重試。完整邊界見[功能相容性](../reference/compatibility.md)。
 
 ---
 

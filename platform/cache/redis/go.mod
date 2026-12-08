@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/pangolin-framework/pangolin v0.6.0
+	github.com/pangolin-framework/pangolin v0.7.0
 	github.com/redis/go-redis/v9 v9.11.0
 )
 
