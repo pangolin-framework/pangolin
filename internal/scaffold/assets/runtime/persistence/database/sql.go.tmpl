@@ -107,23 +107,39 @@ func (r *SQLResource) beginTransaction(ctx context.Context, o uow.EffectiveOptio
 		return nil, nil, err
 	}
 	opts := &sql.TxOptions{Isolation: level, ReadOnly: r.readOnly(o.Mode)}
-	// The session owns a cancellable child context for the SQL
-	// transaction: finish ends it deterministically, and the operation
-	// context's cancellation still rolls the transaction back through
-	// database/sql's own watcher.
-	txCtx, cancelTx := context.WithCancel(ctx)
-	conn, err := r.pool.Conn(txCtx)
+	// Acquire the dedicated connection under caller ctx so pool waits honor
+	// caller cancellation. Bind the SQL transaction itself to a private
+	// background-derived context whose rawCancelTx is invoked only after
+	// txMu has synchronously ended the transaction, preventing database/sql's
+	// tx.awaitDone watcher from racing s.conn.Raw / s.conn.Close.
+	conn, err := r.pool.Conn(ctx)
 	if err != nil {
-		cancelTx()
 		return nil, nil, err
 	}
+	txCtx, rawCancelTx := context.WithCancel(context.Background())
+	stopBegin := context.AfterFunc(ctx, rawCancelTx)
 	tx, err := conn.BeginTx(txCtx, opts)
+	beginCanceled := !stopBegin()
 	if err != nil {
-		cancelTx()
+		rawCancelTx()
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	s := &session{resource: r, tx: tx, conn: conn, cancelTx: cancelTx}
+	if beginCanceled {
+		_ = tx.Rollback()
+		rawCancelTx()
+		_ = conn.Close()
+		return nil, nil, context.Cause(ctx)
+	}
+	s := &session{
+		resource:    r,
+		tx:          tx,
+		conn:        conn,
+		beginCtx:    ctx,
+		rawCancelTx: rawCancelTx,
+	}
+	s.cancelTx = func() { s.finish(false) }
+	s.stopCtxWatch = context.AfterFunc(ctx, s.cancelTx)
 	return WithExecutor(ctx, s), s, nil
 }
 
@@ -156,11 +172,18 @@ type session struct {
 	mu       sync.Mutex
 	pooled   bool
 	tx       *sql.Tx
-	// conn is immutable after beginTransaction; close/discard of the
-	// acquired connection happens exactly once under finishOnce.
-	conn       *sql.Conn
-	cancelTx   context.CancelFunc
-	finishOnce sync.Once
+	// conn is immutable after beginTransaction; txMu serializes every
+	// transaction end (Commit/Rollback/finish) and conn close/discard so
+	// database/sql's Conn.Raw (whose grabConn is not safe with concurrent
+	// Conn.close) is strictly single-owner.
+	conn         *sql.Conn
+	beginCtx     context.Context
+	rawCancelTx  context.CancelFunc
+	stopCtxWatch func() bool
+	cancelTx     context.CancelFunc
+	txMu         sync.Mutex
+	txEnded      bool
+	connClosed   bool
 
 	// busyMu guards the busy-owner bookkeeping and the closing flag. The
 	// owner's close is invoked without busyMu held, so an arbitrary
@@ -192,38 +215,51 @@ func (s *session) Bind(ctx context.Context) (Executor, error) {
 	return &view{session: s, work: ctx}, nil
 }
 
-// finish ends the dedicated connection exactly once: the transaction is
-// ended synchronously FIRST so database/sql's context watcher can no longer
-// roll it back and close/discard the *sql.Conn wrapper behind our back, then
-// the transaction context is canceled, and only after that the connection is
-// discarded (never returned for reuse) or released. An already-ended
-// transaction reports ErrTxDone and leaves the connection untouched, which
-// also makes this path cheap after a normal Commit or Rollback. The
-// watcher-driven close races the wrapper's own closemu handshake (Raw can
-// otherwise observe done=false and dc=nil between the load and the read
-// lock), so ending the transaction inside this Once is what makes the
-// teardown single-owner. finish is idempotent and safe to call from any
-// goroutine.
+// closeConnLocked closes or discards s.conn at most once. Callers MUST hold
+// s.txMu and have already ended s.tx synchronously so database/sql's
+// tx.awaitDone observes tx.done=true and never touches s.conn concurrently.
+func (s *session) closeConnLocked(discard bool) {
+	if s.connClosed {
+		return
+	}
+	s.connClosed = true
+	if s.stopCtxWatch != nil {
+		s.stopCtxWatch()
+	}
+	if s.rawCancelTx != nil {
+		s.rawCancelTx()
+	} else if s.cancelTx != nil {
+		s.cancelTx()
+	}
+	if s.conn == nil {
+		return
+	}
+	if discard {
+		// database/sql returns pooled connections without clearing a
+		// failed transaction, so reuse would corrupt the next
+		// operation. Raw with ErrBadConn makes the pool drop it.
+		_ = s.conn.Raw(func(any) error { return driver.ErrBadConn })
+	} else {
+		_ = s.conn.Close()
+	}
+}
+
+// finish ends the dedicated connection exactly once under txMu: any active
+// transaction is rolled back synchronously FIRST, then the private transaction
+// context is canceled (leaving database/sql's watcher with an already-ended
+// transaction), and only after that the connection is discarded or released.
+// finish is idempotent and safe to call from any goroutine.
 func (s *session) finish(discard bool) {
-	s.finishOnce.Do(func() {
-		if s.tx != nil {
-			_ = s.tx.Rollback()
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	if !s.txEnded && s.tx != nil {
+		err := s.tx.Rollback()
+		s.txEnded = true
+		if err != nil && !errors.Is(err, sql.ErrTxDone) {
+			discard = true
 		}
-		if s.cancelTx != nil {
-			s.cancelTx()
-		}
-		if s.conn == nil {
-			return
-		}
-		if discard {
-			// database/sql returns pooled connections without clearing a
-			// failed transaction, so reuse would corrupt the next
-			// operation. Raw with ErrBadConn makes the pool drop it.
-			_ = s.conn.Raw(func(any) error { return driver.ErrBadConn })
-		} else {
-			_ = s.conn.Close()
-		}
-	})
+	}
+	s.closeConnLocked(discard)
 }
 
 // busyOwner is the cleanup token of one statement for its whole lifecycle.
@@ -382,13 +418,22 @@ func (s *session) Commit(ctx context.Context) error {
 		return uow.ErrBusy
 	}
 	defer s.mu.Unlock()
-	err := s.tx.Commit()
-	if err != nil {
-		s.finish(true)
-		return err
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	if s.txEnded {
+		s.closeConnLocked(true)
+		return sql.ErrTxDone
 	}
-	s.finish(false)
-	return nil
+	if s.beginCtx != nil && s.beginCtx.Err() != nil {
+		err := s.tx.Rollback()
+		s.txEnded = true
+		s.closeConnLocked(err != nil && !errors.Is(err, sql.ErrTxDone))
+		return sql.ErrTxDone
+	}
+	err := s.tx.Commit()
+	s.txEnded = true
+	s.closeConnLocked(err != nil)
+	return err
 }
 
 // CommitFailureOutcome classifies COMMIT failures conservatively. Only
@@ -425,16 +470,19 @@ func (s *session) Rollback(ctx context.Context) error {
 		}
 	}
 	defer s.mu.Unlock()
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	if s.txEnded {
+		s.closeConnLocked(false)
+		return nil
+	}
 	err := s.tx.Rollback()
+	s.txEnded = true
 	if errors.Is(err, sql.ErrTxDone) {
 		err = nil
 	}
-	if err != nil {
-		s.finish(true)
-		return err
-	}
-	s.finish(false)
-	return nil
+	s.closeConnLocked(err != nil)
+	return err
 }
 
 // Release is a no-op: transactional connections are finished by Commit and

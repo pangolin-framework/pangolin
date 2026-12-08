@@ -13,7 +13,7 @@
   <a href="https://pkg.go.dev/github.com/pangolin-framework/pangolin"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/pangolin-framework/pangolin.svg" /></a>
   <a href="https://goreportcard.com/report/github.com/pangolin-framework/pangolin"><img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/pangolin-framework/pangolin" /></a>
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
-  <a href="docs/release-notes/0.6.0.md"><img alt="Version v0.6.0" src="https://img.shields.io/badge/version-v0.6.0-355f7f" /></a>
+  <a href="docs/release-notes/0.7.0.md"><img alt="Version v0.7.0" src="https://img.shields.io/badge/version-v0.7.0-355f7f" /></a>
   <img alt="Coverage 93%+" src="https://img.shields.io/badge/coverage-93%25%2B-2e7d32" />
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
 </p>
@@ -31,7 +31,7 @@
 
 **panGOlin** 是一個為中大型 Go 應用程式設計的模組化應用框架：先以**模組化單體（Modular Monolith）**高速交付，並透過公開 Application Port、受控 DI 可見性與版本化事件保留日後按領域拆分為獨立服務的能力。
 
-> **目前版本**：`v0.6.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.6.0 發布說明](docs/release-notes/0.6.0.md) 與 [v0.6.0 驗收紀錄](docs/evidence/v0.6.0.md)。
+> **目前版本**：`v0.7.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.7.0 發布說明](docs/release-notes/0.7.0.md) 與 [v0.7.0 驗收紀錄](docs/evidence/v0.7.0.md)。
 
 ## 核心設計特色
 
@@ -65,11 +65,11 @@ MODULEAPP_DEADLINE=2s go run .
 
 ### 2. 用 `pangolin` CLI 建立獨立應用專案
 
-安裝 `v0.6.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
+安裝 `v0.7.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
 
 ```bash
 # 安裝 pangolin CLI（請確認 $(go env GOPATH)/bin 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
 
 # 建立新專案
 pangolin new my-bookstore --template modular-monolith
@@ -124,6 +124,14 @@ go test ./kernel/... ./application/... ./transport/... ./persistence/... ./secur
 - **目錄與程式歸屬**：[docs/guides/repository-layout.md](docs/guides/repository-layout.md)
 - **架構總覽與正式規範**：[完整架構與實作規劃書](design/panGOlin-framework_完整架構與實作規劃書.md) · [實作規範書](design/panGOlin-framework_實作規範書.md) · [里程碑規劃書](design/panGOlin-framework_里程碑規劃書.md)
 - **測試、工具與架構決策**：[測試索引](tests/README.md) · [工具索引](tools/README.md) · [ADR 紀錄](docs/adr/README.md) · [歷史里程碑驗收紀錄](docs/evidence/)
+
+---
+
+## 實戰案例（Built with panGOlin）
+
+- **[qalum](https://github.com/developers-homelab/qalum)** — 自架開源 Go 反向通道平台（ngrok / frp 替代方案），內含嵌入式 Web Console、原生桌面端、Compose 編排、OIDC SSO 與防篡改稽核軌跡。
+
+> 你也用 panGOlin 打造了公開專案或產品嗎？歡迎到 [GitHub Discussions](https://github.com/pangolin-framework/pangolin/discussions) 分享，或直接發 PR 列入此清單。
 
 ---
 

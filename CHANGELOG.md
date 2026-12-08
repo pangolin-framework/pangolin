@@ -5,6 +5,46 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-08
+
+Aligns six active database stores with `persistence/uow` transactions, resolves real-world OIDC and identity session bugs, introduces standardized Base62 API keys integrated with `platform/settings`, and delivers enterprise upgrades across `modules/identity`, `modules/identity/oidc`, `security/policy`, `modules/pubkeyauth`, `modules/apikey`, and `platform/audit` with zero new third-party dependencies in root `go.mod` and additive tri-dialect migrations `4910001`–`4910004` (keeping all `3000001`–`4900002` migrations immutable and reserving `5000000+` for user applications).
+See [docs/release-notes/0.7.0.md](docs/release-notes/0.7.0.md) for the full release notes and [docs/evidence/v0.7.0.md](docs/evidence/v0.7.0.md) for verification evidence.
+
+### Fixed
+
+- **UOW Transaction Alignment Across 6 DB Stores (`modules/identity/database`, `modules/identity/oidc`, `modules/pubkeyauth/database`, `modules/apikey/database`, `security/keyring/database`, `platform/settings/database`)**:
+  - Wired all six DB stores to participate automatically in active `persistence/database.Current(ctx)` UOW transactions, eliminating SQLite `MaxOpenConns(1)` deadlocks inside UOW callbacks and ensuring atomic cross-module rollback; `platform/settings/database` defers invalidation publish until `uow.Committed`.
+- **OIDC `RequireApproval` Missing `ExternalLink` (`modules/identity/oidc`)**:
+  - Fixed `CompleteUnboundCreate` to persist `ExternalLink` before returning `ErrAccountPending`, so post-approval logins match the existing link and sync group roles immediately.
+- **Kept-Session Access Token Continuity & Password Verification Cap (`modules/identity`)**:
+  - Fixed `checkTokenAccountStatus` so an existing access token belonging to a kept session (`KeepSessionID` in `ChangePassword` / `RevokeAllOtherSessions`) remains valid while `sess.AccountRevision == acc.Revision` and `claims.AccountRevision <= acc.Revision`, while sessionless JWTs (impersonation) and non-kept/revoked sessions stay strictly invalidated.
+  - Enforced the 1024-byte `VerifyPassword` input cap ahead of the empty-hash fast path so oversized passwords are rejected uniformly even for passwordless/OIDC-only accounts.
+- **MySQL 8.4 `UPDATE ... SET` Evaluation Order (`modules/pubkeyauth/database`)**:
+  - Ordered `revoke_reason` and `revoked_at` assignments ahead of `revoked` in `RevokeKeyWithReason` so MySQL's left-to-right `SET` evaluation preserves first-revocation metadata accurately.
+- **Database Session Teardown Concurrency Race (`persistence/database`)**:
+  - Serialized `(*session).Commit`, `Rollback`, and `finish` under `txMu` with a private background-derived transaction context (canceling `rawCancelTx` only after `s.tx` has ended synchronously), eliminating a Go stdlib `database/sql.(*Conn).grabConn` nil-pointer panic when `Conn.Raw(ErrBadConn)` raced `tx.awaitDone()` under concurrent context cancellation.
+- **Local CI Tooling Memory & Targeted Package Execution (`scripts/local_ci.py`, `scripts/contracts.py`, `scripts/test_runner.py`, `.github/workflows/ci.yml`)**:
+  - Converted coverage profile digesting and merging to streaming I/O to prevent OOM on large profiles, wired `--pkg` directly into `go-linux-ci` for fast targeted 3-DB debugging, and surfaced failing Windows test output directly in `ci.yml` logs.
+
+### Added
+
+- **Account Lifecycle, Optional Email & Dynamic Session Policies (`modules/identity`, `modules/identity/database`, migration `4910001_identity_optional_email.sql`)**:
+  - Added `AllowOptionalEmail` (multi empty-email coexistence with safe FK-preserving SQLite 12-step table rebuild), `UpdateProfile` / `AdminUpdateAccount` (preserving `Revision`), `DeleteAccount` + `OnAccountDeleted`, `ResetPassword` / `ResetPasswordSystem`, `RegisterRequest.InitialState`, `CreateExternalAccountWithOptions`, dynamic `TTLResolver`, `IdleTimeout`, `SessionTouchInterval` (`TouchSession`), and custom `Config.Permissions`.
+- **Enterprise OIDC & Account Link Management (`modules/identity/oidc`, migration `4910002_oidc_enterprise.sql`)**:
+  - Added `AllowPrivateNetworks` / `AllowLoopback`, per-provider TLS (`CAPEM`, `InsecureSkipVerify`, `HTTPClientForProvider`), `AllowedGroups`, `RegistrationMode`, pluggable `StateStore`, `PeekLinkTicket`, `CompleteUnboundBindForAccount`, `ListAccountLinks`, and `UnbindAccountLink`.
+- **Policy Role Queries & Cascade Delete (`security/policy`, `security/policy/database`)**:
+  - Added zero-migration `GetRoleByName`, `RoleHolderCounts`, `RoleHolders`, `ListRoleAssignments`, atomic `DeleteRoleCascade`, and `WithPermissionCodes` across both `MemoryGrantStore` and `policydb`.
+- **PubKeyAuth Operational Metadata & Compatibility (`modules/pubkeyauth`, `modules/pubkeyauth/database`, migration `4910003_pubkeyauth_revoke_meta.sql`)**:
+  - Added `RevokeKeyWithReason` (`RevokeReason` / `RevokedAt`), `ListKeysForOwner`, `GetEnrollmentForViewer`, `AllowPaddedBase64`, `AllowEmptyDeviceLabel`, and `PermissionManage`.
+- **Standardized Base62 API Keys, Settings Integration & Revocation Metadata (`modules/apikey`, `modules/apikey/database`, `platform/settings`, `platform/definitions`, migration `4910004_apikey_revoke_reason.sql`)**:
+  - Adopted industry-standard `<prefix><random>` unbiased Base62 (`[0-9A-Za-z]`) format with `<prefix><random[:8]>` display hints (preserving backward verification and zero-downtime `Rotate` for existing keys), hierarchical prefix/length configuration via `platform/settings` + `platform/definitions` (with `DisallowUserLayer` / lock enforcement), `RevokeWithReason`, `ListByCreator`, `Config.AllowEmptyName`, `Config.Permissions`, and `FuzzValidatePrefixAndSettingsParsing`.
+- **Audit Archival Dry-Run & Offline Chain Verification (`platform/audit`)**:
+  - Added zero-migration `PreviewArchiveBefore`, `ChainReport.ArchivedThroughSeq` / `ArchivedArchiveID`, and `VerifyArchiveChain` for end-to-end verification across sequential archives and live records.
+
+### Changed
+
+- **Pre-`v1.0.0` Store Interface Evolutions**: Extended `modules/identity.Store`, `security/policy.GrantStore`, `modules/pubkeyauth.Store`, and `modules/apikey.Store` with the new query and lifecycle methods above (all built-in framework DB and Memory stores updated in lockstep).
+
 ## [0.6.0] - 2026-12-07
 
 Introduces **`modules/pubkeyauth`** (implementing **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment** following **RFC 10027 Section 6.1.16 Request Initiation Verification**), formally deprecates legacy **`modules/deviceauth`**, and delivers four orthogonal extension layers for **`platform/audit`** and **`platform/audit/http`** via additive migrations `4900001_pubkeyauth.sql` and `4900002_audit_v060.sql` without modifying any previously released migrations (`3000001`–`4800035`).

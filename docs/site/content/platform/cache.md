@@ -44,8 +44,8 @@ Private=true（權限相關結果）：再加上 principal_kind / principal_id /
 
 1. **防止舊載入回填**：呼叫 `Delete` 移除本機快取時，會同時攔截「在 `Delete` 之前就已經開始跑的 `loader`」，防止慢一步回來的舊資料把剛清掉的快取又覆寫回去。
 2. **跨節點失效通知**：`NewMemory` 可選注入 `Publisher` 發布含 `application`／`version`／完整 `Scope` 的失效事件。接收端須先依當前服務資格重新授權該 Scope，再呼叫 `Apply`（不同應用／版本／Scope 的事件直接拒絕；`Apply` 會一併清除該資源底下的所有 `principal`/`revision` 變體且不再重複發布）。
-3. **跨程序可靠通知與 0.2.0 邊界**：
-   - `platform/cache` 的 Memory Adapter 本身**沒有跨程序共用或可靠配送保證**（如需跨程序可靠失效，請搭配 [Outbox](../events/reliable-delivery.md)）；**Redis Adapter 目前（0.2.0）尚未提供**。
+3. **跨程序可靠通知與多節點邊界**：
+   - `platform/cache` 的 Memory Adapter 本身**沒有跨程序共用或可靠配送保證**（如需跨程序可靠失效，請搭配 [Outbox](../events/reliable-delivery.md)；多實例共享快取請改用獨立子模組 `platform/cache/redis`，見 [分散式鎖與 Redis 快取](distributed-locks-and-redis.md)）。
    - 資料庫 Commit 後的 `cache.Delete` 失敗**不代表業務交易回滾**；對一致性高度敏感的讀取請加入來源版本核對（如 [Settings](settings.mdx) 的做法）或直接查來源資料庫。
 
 ---

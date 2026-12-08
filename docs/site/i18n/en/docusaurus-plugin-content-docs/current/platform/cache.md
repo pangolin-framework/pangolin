@@ -44,8 +44,8 @@ Private=true (permission-sensitive result): also appends principal_kind / princi
 
 1. **Prevent stale loads from backfilling**: Calling `Delete` to remove a local cache entry also blocks any in-flight `loader` that started *before* `Delete`, preventing slow stale results from overwriting the freshly cleared entry.
 2. **Cross-node invalidation notifications**: `NewMemory` can optionally inject a `Publisher` to emit invalidation events carrying `application`/`version`/full `Scope`. Receivers must first re-authorize that Scope using current service credentials before calling `Apply` (events for a different application, version, or Scope are rejected immediately; `Apply` clears all `principal`/`revision` variants under that resource without re-publishing).
-3. **Cross-process reliability and 0.2.0 boundaries**:
-   - The Memory Adapter of `platform/cache` itself provides **no cross-process sharing or reliable delivery guarantees** (for reliable cross-process invalidation, pair it with [Outbox](../events/reliable-delivery.md)); **no Redis Adapter is provided in 0.2.0**.
+3. **Cross-process reliability and multi-node boundaries**:
+   - The Memory Adapter of `platform/cache` itself provides **no cross-process sharing or reliable delivery guarantees** (for reliable cross-process invalidation, pair it with [Outbox](../events/reliable-delivery.md); for shared multi-instance caching, use the isolated `platform/cache/redis` sub-module covered in [Distributed Locks and Redis Cache](distributed-locks-and-redis.md)).
    - A `cache.Delete` failure after database commit **does not roll back the business transaction**. For consistency-critical reads, add source version verification (as in [Settings](settings.mdx)) or query the source database directly.
 
 ---

@@ -87,11 +87,17 @@ jobs:
           $liveSkip = '^(TestDurableDeliveryAcknowledge|TestLiveFanOutAckRejectAndClose|TestLiveAckWaitRedeliverySameConsumer|TestReceiverFanOutLifecycle|TestReceiverDrainDeadline|TestReceiverNoClientAckAndRedelivery|TestRealtimePublish|TestRealPostgresAdvisoryLock|TestCleanupStreamLive)'
           $unitPkgs = go list ./... | Where-Object { $_ -notmatch '/tests/usecases($|/)' }
           go test -json -skip $liveSkip $unitPkgs | Set-Content -Encoding utf8 windows-tests.json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE) {
+            Get-Content windows-tests.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
+            exit $LASTEXITCODE
+          }
           python -c "import sys; sys.path.insert(0,'scripts'); import test_runner; test_runner.validate_tests(open('windows-tests.json',encoding='utf-8-sig').read())"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -count=1 -json ./tests/usecases/... | Set-Content -Encoding utf8 windows-usecases.json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE) {
+            Get-Content windows-usecases.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
+            exit $LASTEXITCODE
+          }
           python -c "import sys; sys.path.insert(0,'scripts'); import test_runner; test_runner.validate_usecase_tests(open('windows-usecases.json',encoding='utf-8-sig').read())"
       # Full Windows integration/E2E/coverage is collected on a Windows + Docker
       # runner with scripts/verify.py verify and is mandatory for the cross-platform gate.

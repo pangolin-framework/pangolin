@@ -572,9 +572,12 @@ func TestVerifyPasswordCapsAndPasswordlessLoginTimingGuard(t *testing.T) {
 	krMgr, _ := newKeyRing(t)
 	mem := modid.NewMemoryStore()
 
-	// Oversized password in VerifyPassword -> ErrInvalid.
+	// Oversized password in VerifyPassword -> ErrInvalid (even when encoded hash is empty).
 	if ok, err := modid.VerifyPassword(strings.Repeat("a", 1025), "$argon2id$v=19$m=8192,t=1,p=1$c2FsdA$a2V5"); ok || !errors.Is(err, modid.ErrInvalid) {
 		t.Fatalf("VerifyPassword oversized password = (%v, %v), want (false, ErrInvalid)", ok, err)
+	}
+	if ok, err := modid.VerifyPassword(strings.Repeat("a", 1025), ""); ok || !errors.Is(err, modid.ErrInvalid) {
+		t.Fatalf("VerifyPassword oversized password with empty hash = (%v, %v), want (false, ErrInvalid)", ok, err)
 	}
 	// Parallelism > 255 (previously truncated uint8(257)==1!) -> ErrInvalid.
 	badPHCs := []string{

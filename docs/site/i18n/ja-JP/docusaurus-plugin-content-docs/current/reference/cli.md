@@ -6,20 +6,20 @@ description: pangolin CLI のインストール方法、作業ディレクトリ
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.2.0` です。
+> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.7.0` です。
 
 ---
 
 ## 1. `pangolin` CLI のインストールと確認
 
-標準の `go install` を使用して `v0.2.0` の `pangolin` CLI をインストールし、出力バージョンが `0.2.0` であることを確認します。
+標準の `go install` を使用して `v0.7.0` の `pangolin` CLI をインストールし、出力バージョンが `0.7.0` であることを確認します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# v0.2.0 CLI をインストール（"$(go env GOPATH)\bin" が PATH に含まれていることを確認してください）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
+# v0.7.0 CLI をインストール（"$(go env GOPATH)\bin" が PATH に含まれていることを確認してください）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
 
 # バージョンとヘルプを確認
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# v0.2.0 CLI をインストール（"$(go env GOPATH)/bin" が PATH に含まれていることを確認してください）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0
+# v0.7.0 CLI をインストール（"$(go env GOPATH)/bin" が PATH に含まれていることを確認してください）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
 
 # バージョンとヘルプを確認
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-また、[GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.6.0) からお使いの OS 向けビルド済みバイナリをダウンロードして `PATH` に配置することもできます。ソースからビルドする場合は、`pangolin` リポジトリのルートディレクトリで `go install ./cmd/pangolin` を実行してください。以降の各サブページでは `pangolin` コマンドを直接使用する前提で説明します。
+また、[GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.7.0) からお使いの OS 向けビルド済みバイナリをダウンロードして `PATH` に配置することもできます。ソースからビルドする場合は、`pangolin` リポジトリのルートディレクトリで `go install ./cmd/pangolin` を実行してください。以降の各サブページでは `pangolin` コマンドを直接使用する前提で説明します。
 
 ---
 

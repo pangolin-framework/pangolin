@@ -77,3 +77,7 @@ v0.3.0 新增身分認證、金鑰管理、權限／設定管理與 HTTP 治理�
 v0.6.0 新增公鑰帶外認證模組與稽核四層正交擴充：
 - `modules/pubkeyauth` 與 `modules/pubkeyauth/database`（`4900001_pubkeyauth.sql`）：實作 **Public-Key Challenge-Response Authentication with Out-of-Band Enrollment**（遵循 RFC 10027 Section 6.1.16 反向確認碼、手動公鑰匯入、可設定 3 標頭 NUL 分隔 Audience 綁定單次 Challenge 驗證與雙重證明輪換），搭配 `security/identity.PublicKeyKind`，取代已作廢的 `modules/deviceauth`。
 - `platform/audit`（附加遷移 `4900002_audit_v060.sql` 於 `ChainMigrationsFor`）與 `platform/audit/http`：新增 `domain.ExtraProperties` 整合、敏感鍵防護與 Redactor、`WithEnricher`、`WithWriteHook`、跨三庫 B-Tree 索引表 `record_attributes`、多動作與 Keyset 遊標查詢／匯出、`WithCSVExtraColumns`、可插拔雜湊鏈（`WithEntryHasher` / `WithGenesisHash` / `WithLegacyVerifyHashers`）與 HTTP 端點客製化選項。
+
+v0.7.0 補齊全模組 UOW 交易對齊、認證／權限／API Key 企業能力與離線稽核驗證：
+- 六組 DB Store（`modules/identity/database`、`modules/identity/oidc`、`modules/pubkeyauth/database`、`modules/apikey/database`、`security/keyring/database`、`platform/settings/database`）全面自動感知 `persistence/database.Current(ctx)`，支援單一 UOW 跨模組原子提交／回滾與 SQLite `MaxOpen(1)` 安全共存。
+- 新增 4 支跨三資料庫附加遷移（嚴格維持 `< 5000000` 框架遷移區間）：`4910001_identity_optional_email.sql`、`4910002_oidc_enterprise.sql`、`4910003_pubkeyauth_revoke_meta.sql` 與 `4910004_apikey_revoke_reason.sql`；`security/policy`（角色反查／批次計數／級聯刪除）與 `platform/audit`（`PreviewArchiveBefore`／`VerifyArchiveChain`）零新遷移。

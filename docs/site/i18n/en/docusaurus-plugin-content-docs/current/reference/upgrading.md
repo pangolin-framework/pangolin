@@ -8,7 +8,7 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.7.0 (development)** (released `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.7.0** (released `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
 
 ---
 
@@ -21,7 +21,7 @@ This guide corresponds to **panGOlin v0.7.0 (development)** (released `v0.6.0`, 
 | Area | `v0.7.0` Highlights | Upgrade Notes |
 |---|---|---|
 | **UOW-Aware DB Stores** (`identity/database`, `identity/oidc`, `pubkeyauth/database`, `apikey/database`, `keyring/database`, `settings/database`) | All six DB stores participate automatically in active `persistence/database.Current(ctx)` transactions without deadlocking SQLite `MaxOpen(1)`; `settings/database` defers cache invalidation publish until `uow.Committed` | Custom implementations of `identity.Store`, `policy.GrantStore`, `pubkeyauth.Store`, or `apikey.Store` must implement the newly added methods |
-| **Account Lifecycle & Optional Email** (`modules/identity`, `modules/identity/database`) | Adds `AllowOptionalEmail` (multi empty-email coexistence), `UpdateProfile` / `AdminUpdateAccount` (preserving `Revision`), `DeleteAccount` + `OnAccountDeleted`, `ResetPassword` / `ResetPasswordSystem`, `RegisterRequest.InitialState`, `CreateExternalAccountWithOptions`, dynamic `TTLResolver`, `IdleTimeout`, `SessionTouchInterval`, and custom `Permissions` | Apply **`4910001_identity_optional_email.sql`** (SQLite performs a safe FK-preserving 12-step rebuild) |
+| **Account Lifecycle & Optional Email** (`modules/identity`, `modules/identity/database`) | Fixes kept-session (`KeepSessionID`) access token rejection after `ChangePassword` / `RevokeAllOtherSessions`; adds `AllowOptionalEmail` (multi empty-email coexistence), `UpdateProfile` / `AdminUpdateAccount` (preserving `Revision`), `DeleteAccount` + `OnAccountDeleted`, `ResetPassword` / `ResetPasswordSystem`, `RegisterRequest.InitialState`, `CreateExternalAccountWithOptions`, dynamic `TTLResolver`, `IdleTimeout`, `SessionTouchInterval`, and custom `Permissions` | Apply **`4910001_identity_optional_email.sql`** (SQLite performs a safe FK-preserving 12-step rebuild) |
 | **Enterprise OIDC & Linking** (`modules/identity/oidc`) | Persists `ExternalLink` before returning `ErrAccountPending` in `CompleteUnboundCreate`; adds `AllowPrivateNetworks` / `AllowLoopback`, per-provider `CAPEM` / `InsecureSkipVerify` / `HTTPClientForProvider`, `AllowedGroups`, `RegistrationMode`, pluggable `StateStore`, `PeekLinkTicket`, `CompleteUnboundBindForAccount`, `ListAccountLinks`, and `UnbindAccountLink` | Apply **`4910002_oidc_enterprise.sql`** |
 | **Policy Role Lookups & Cascade Delete** (`security/policy`, `security/policy/database`) | Adds `GetRoleByName`, `RoleHolderCounts`, `RoleHolders`, `ListRoleAssignments`, `DeleteRoleCascade`, and `WithPermissionCodes` | Zero database migrations |
 | **PubKeyAuth, API Keys & Offline Audit** (`modules/pubkeyauth`, `modules/apikey`, `platform/audit`) | `pubkeyauth`: `RevokeKeyWithReason`, `ListKeysForOwner`, `GetEnrollmentForViewer`, `AllowPaddedBase64`, `AllowEmptyDeviceLabel`, `PermissionManage`; `apikey`: Base62 prefix/length settings integration, `RevokeWithReason`, `ListByCreator`, `AllowEmptyName`, `Permissions`; `audit`: `PreviewArchiveBefore`, `ChainReport.ArchivedThroughSeq`/`ArchivedArchiveID`, and `VerifyArchiveChain` | Apply **`4910003_pubkeyauth_revoke_meta.sql`** and **`4910004_apikey_revoke_reason.sql`** when adopting those modules; `audit` requires no migration |
@@ -92,8 +92,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.6.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.6.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.7.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

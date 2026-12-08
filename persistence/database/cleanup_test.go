@@ -687,3 +687,27 @@ func TestSessionTeardownSingleOwnerUnderWatcher(t *testing.T) {
 		requireIdlePoolSoon(t, r)
 	}
 }
+
+// TestSessionCommitAfterParentContextCanceledRollsBackCleanly verifies that
+// when the parent context passed to Begin is canceled before Commit, Commit
+// rolls back synchronously under txMu and returns sql.ErrTxDone (which
+// CommitFailureOutcome classifies as RolledBack) without leaking the pooled
+// connection or racing database/sql's watcher.
+func TestSessionCommitAfterParentContextCanceledRollsBackCleanly(t *testing.T) {
+	r := barrierResource(t, "parent-cancel-commit")
+	parent, cancel := context.WithCancel(trustedContext(t, "tenant-a"))
+	work, txObj, err := r.Begin(parent, uow.EffectiveOptions{DatabaseKey: r.DatabaseKey(), Transactional: true, Mode: uow.ReadWrite})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	s := txObj.(*session)
+	cancel()
+	if err := s.Commit(work); !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("Commit after parent cancel = %v, want sql.ErrTxDone", err)
+	}
+	if err := s.Rollback(work); err != nil {
+		t.Fatalf("Rollback after already-ended tx = %v, want nil", err)
+	}
+	requireIdlePoolSoon(t, r)
+}
