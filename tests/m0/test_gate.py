@@ -193,7 +193,8 @@ class BaselineChecks(unittest.TestCase):
             with mock.patch("sys.stdin", io.StringIO(f"refs/tags/v0.5.1 {merge_commit} refs/tags/v0.5.1 {'0'*40}\n")), \
                  mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]), \
                  mock.patch.object(local_ci, "_git", return_value=merge_commit), \
-                 mock.patch.object(local_ci, "_git_tree_sha", return_value=shared_tree):
+                 mock.patch.object(local_ci, "_git_tree_sha", return_value=shared_tree), \
+                 mock.patch.object(local_ci.check_release_versions, "check_release_tags", return_value=([], [])):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=root), 0)
         # Single-pass -race + atomic coverage: integration_tagged_packages returns only extra tagged dirs.
         extra = test_runner.integration_tagged_packages(ROOT, exclude={"./tests/m1", "./tests/m2", "./tests/m3", "./tests/m4", "./tests/m5", "./tests/m6", "./tests/m7", "./tests/database", "./tests/portability"})
@@ -260,6 +261,127 @@ class BaselineChecks(unittest.TestCase):
                     change(edited)
                     with self.assertRaises(ValueError):
                         test_runner.validate_report(edited, "a" * 40, path)
+
+    def test_dynamic_submodule_discovery_and_release_tag_gate(self):
+        import io
+        import subprocess
+        from unittest import mock
+        import check_release_versions
+        import local_ci
+
+        # 1. Real repo dynamic discovery finds every publishable nested Go sub-module and excludes example.com demos.
+        real_submods = [s.rel_dir for s in check_release_versions.discover_publishable_submodules(ROOT)]
+        self.assertEqual(
+            real_submods,
+            ["modules/identity/oidc", "persistence/bob", "platform/blob/s3", "platform/cache/redis"],
+        )
+
+        # 2. Isolated real git repo + bare remote proves ZERO hardcoding: brand-new sub-modules are auto-enforced.
+        (ROOT / ".cache").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:
+            base = Path(tmp)
+            remote_dir = base / "remote.git"
+            repo = base / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=repo, check=True, capture_output=True)
+
+            (repo / "go.mod").write_text("module example.org/fw\n\ngo 1.27.0\n", encoding="utf-8")
+            (repo / "modules" / "brandnew").mkdir(parents=True)
+            (repo / "modules" / "brandnew" / "go.mod").write_text(
+                "module example.org/fw/modules/brandnew\n\ngo 1.27.0\n\nrequire example.org/fw v0.6.0\n",
+                encoding="utf-8",
+            )
+            (repo / "examples" / "demo").mkdir(parents=True)
+            (repo / "examples" / "demo" / "go.mod").write_text(
+                "module example.com/demo\n\ngo 1.27.0\n\nrequire example.org/fw v0.6.0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "v0.6.0 base"], cwd=repo, check=True, capture_output=True)
+            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            # Stale sub-module require on stable 0.7.0 MUST fail closed.
+            errs = check_release_versions.check_submodule_go_mod_versions("0.7.0", root=repo)
+            self.assertTrue(any("modules/brandnew/go.mod" in e and "v0.6.0" in e for e in errs), errs)
+
+            # Fix require to v0.7.0 and commit c2.
+            (repo / "modules" / "brandnew" / "go.mod").write_text(
+                "module example.org/fw/modules/brandnew\n\ngo 1.27.0\n\nrequire example.org/fw v0.7.0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "release v0.7.0"], cwd=repo, check=True, capture_output=True)
+            c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            t2 = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True).strip()
+            self.assertEqual(check_release_versions.check_submodule_go_mod_versions("0.7.0", root=repo), [])
+
+            # Record valid release stamp on c2.
+            local_ci.record_stamp(c2, "release", docs_verified=True, linux_docker=True, root=repo, tree_sha=t2)
+            subprocess.run(["git", "tag", "-a", "v0.7.0", c2, "-m", "v0.7.0"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0", c2, "-m", "sub"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0-wrong", c1, "-m", "wrong"], cwd=repo, check=True, capture_output=True)
+            tag_root = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.7.0"], cwd=repo, text=True).strip()
+            tag_sub = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0"], cwd=repo, text=True).strip()
+            tag_wrong = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0-wrong"], cwd=repo, text=True).strip()
+
+            # Pre-push root v0.7.0 ALONE without dynamically discovered modules/brandnew/v0.7.0 MUST be blocked!
+            with mock.patch("sys.stdin", io.StringIO(f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n")), \
+                 mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Pre-push root v0.7.0 with sub-module tag pointing to DIFFERENT commit c1 MUST be blocked!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(
+                    f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/modules/brandnew/v0.7.0 {tag_wrong} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"
+                ),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Pre-push typo sub-module tag MUST be blocked!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(
+                    f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/modules/typo/v0.7.0 {tag_sub} refs/tags/modules/typo/v0.7.0 {'0'*40}\n"
+                ),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Atomic push with root v0.7.0 + all dynamically discovered sub-module tags MUST PASS!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(
+                    f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"
+                ),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
+
+            # Remote verification against bare origin: fails before sub-module tag pushed, passes once both pushed.
+            subprocess.run(["git", "push", "origin", "main", "v0.7.0"], cwd=repo, check=True, capture_output=True)
+            r_errs, _ = check_release_versions.check_release_tags("v0.7.0", root=repo, check_remote="origin")
+            self.assertTrue(any("modules/brandnew/v0.7.0" in e for e in r_errs), r_errs)
+            subprocess.run(["git", "push", "origin", "modules/brandnew/v0.7.0"], cwd=repo, check=True, capture_output=True)
+            r_errs2, discovered = check_release_versions.check_release_tags("v0.7.0", root=repo, check_remote="origin")
+            self.assertEqual(r_errs2, [])
+            self.assertEqual([s.rel_dir for s in discovered], ["modules/brandnew"])
+
+            # Mismatched directory/module declaration under root module path MUST fail closed!
+            (repo / "modules" / "wrongdir").mkdir(parents=True)
+            (repo / "modules" / "wrongdir" / "go.mod").write_text(
+                "module example.org/fw/modules/otherdir\n\ngo 1.27.0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "modules/wrongdir/go.mod"], cwd=repo, check=True, capture_output=True)
+            with self.assertRaises(ValueError):
+                check_release_versions.discover_publishable_submodules(root=repo)
 
 
 if __name__ == "__main__":

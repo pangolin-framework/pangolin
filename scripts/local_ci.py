@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 
+import check_release_versions
 import contracts
 import test_runner
 
@@ -401,10 +402,9 @@ def run_go_portability_checks(pkgs: list[str] | None = None) -> None:
         )
         uc_passed = test_runner.validate_usecase_tests(uc_out)
         print(f"[PASS] validate_usecase_tests: {len(uc_passed)} passed, 0 failed, 0 unmarked skips", flush=True)
-    for rel_submod in ("persistence/bob", "modules/identity/oidc", "platform/blob/s3", "platform/cache/redis"):
-        sub_dir = ROOT / rel_submod
-        if (sub_dir / "go.mod").is_file():
-            _run_step(f"go test {rel_submod} (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=sub_dir)
+    for sub in check_release_versions.discover_publishable_submodules(ROOT):
+        sub_dir = ROOT / sub.rel_dir
+        _run_step(f"go test {sub.rel_dir} (optional sub-module)", ["go", "test", "-count=1", "./..."], cwd=sub_dir)
     _run_step("test_quality_gate.py --run-bench", [sys.executable, "scripts/test_quality_gate.py", "--run-bench"])
 
 
@@ -767,7 +767,7 @@ def check_stamp(
     return False, last_reason
 
 
-def _verify_prepush_stdin(root: Path = ROOT) -> int:
+def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
     if os.getenv("PANGOLIN_SKIP_PREPUSH") == "1":
         print("[WARN] PANGOLIN_SKIP_PREPUSH=1 set; skipping local CI pre-push guard.", file=sys.stderr)
         return 0
@@ -777,6 +777,9 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
         return 0
     changed = _changed_files_since_upstream(root)
     needs_docs = docs_changed(changed)
+
+    parsed_pushes: list[tuple[str, str, str]] = []
+    staged_tag_commits: dict[str, str] = {}
     for line in lines:
         parts = line.split()
         if len(parts) < 4:
@@ -784,13 +787,22 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
         local_ref, local_sha, remote_ref, _ = parts[:4]
         if local_sha == zero_sha:
             continue  # deleting remote branch/tag
-        is_release_tag = remote_ref.startswith("refs/tags/v")
+        parsed_pushes.append((local_ref, local_sha, remote_ref))
+        if remote_ref.startswith("refs/tags/"):
+            tag_name = remote_ref[len("refs/tags/"):]
+            staged_tag_commits[tag_name] = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
+
+    for local_ref, local_sha, remote_ref in parsed_pushes:
         is_main_branch = remote_ref == "refs/heads/main"
-        if not is_main_branch and not is_release_tag:
-            print(f"[SKIP] Pre-push guard only enforces main branch and v* tags (allowing {remote_ref}).", file=sys.stderr)
+        tag_name = remote_ref[len("refs/tags/"):] if remote_ref.startswith("refs/tags/") else ""
+        is_root_release_tag = bool(tag_name and check_release_versions.SEMVER_TAG_RE.fullmatch(tag_name))
+        is_submod_release_tag = bool(tag_name and check_release_versions.SUBMODULE_TAG_RE.fullmatch(tag_name))
+        if not is_main_branch and not is_root_release_tag and not is_submod_release_tag:
+            print(f"[SKIP] Pre-push guard only enforces main branch and release tags (allowing {remote_ref}).", file=sys.stderr)
             continue
-        target_commit = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
+        target_commit = staged_tag_commits[tag_name] if tag_name in staged_tag_commits else _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
         target_tree = _git_tree_sha(target_commit, root)
+        is_release_tag = is_root_release_tag or is_submod_release_tag
         ok, reason = check_stamp(
             target_commit,
             require_release=is_release_tag,
@@ -808,6 +820,38 @@ def _verify_prepush_stdin(root: Path = ROOT) -> int:
                 print("          python scripts/local_ci.py --mode fast", file=sys.stderr)
             print("[POLICY ] Never use GitHub Actions as a trial-and-error debugger.", file=sys.stderr)
             return 1
+        if is_root_release_tag:
+            tag_errors, discovered = check_release_versions.check_release_tags(
+                tag_name,
+                root=root,
+                commit=target_commit,
+                staged_refs=staged_tag_commits,
+                check_remote=remote,
+            )
+            if tag_errors:
+                print(f"[BLOCKED] Pre-push guard rejected {remote_ref}: incomplete Go multi-module release tags:", file=sys.stderr)
+                for err in tag_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                return 1
+            if discovered:
+                print(
+                    f"[OK] Verified {len(discovered)} dynamically discovered Go sub-module tag(s) for {tag_name}: "
+                    f"{[s.expected_tag(tag_name) for s in discovered]}",
+                    file=sys.stderr,
+                )
+        elif is_submod_release_tag:
+            sub_errors = check_release_versions.check_submodule_tag_push(
+                tag_name,
+                target_commit,
+                root=root,
+                staged_refs=staged_tag_commits,
+                check_remote=remote,
+            )
+            if sub_errors:
+                print(f"[BLOCKED] Pre-push guard rejected {remote_ref}:", file=sys.stderr)
+                for err in sub_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                return 1
         print(f"[OK] Pre-push local CI stamp valid for {target_commit[:7]} ({reason})", file=sys.stderr)
     return 0
 
@@ -879,10 +923,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gates", default="", help=argparse.SUPPRESS)
     parser.add_argument("--check-prepush", action="store_true", help="internal entrypoint invoked by .githooks/pre-push")
+    parser.add_argument("--remote", default="origin", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args.check_prepush:
-        return _verify_prepush_stdin(ROOT)
+        return _verify_prepush_stdin(ROOT, remote=args.remote)
     if args.down_compose:
         down_docker_ci(args.project)
         return 0

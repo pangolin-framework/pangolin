@@ -101,8 +101,9 @@ description: >-
    - 局部除錯一律用 `python scripts/local_ci.py --only <gate> --pkg <pkg>` 或 `--keep-compose`，**嚴禁每修一個局部問題就重跑整套 `--mode ci`／`--mode release`**。
    - 先在準備分支或 `main` 合併節點跑完 `--mode ci`（單趟 `-race -covermode=atomic`），回填實測數據進 `docs/evidence/vX.Y.Z.md` 不會使 `go_hash` 失效；接著跑一次 `--mode release` 只會補跑尚未快取的 `fuzz`、`cli-release`、`docs` 與 `contracts`/`python`。
    - 合併至 `main`（`--no-ff -m "release vX.Y.Z"`）若檔案樹與已驗分支完全一致（相同 `tree_sha`），`.githooks/pre-push` 會直接沿用 `.cache/local-ci/trees/<tree-sha>.json` 驗證章，無須對相同檔案樹重跑第二次 `--mode release`。
-4. **Annotated Tag**：
-   - 建於 `main` 的 `release vX.Y.0` 合併節點上：`git tag -a vX.Y.0 -m "panGOlin Framework vX.Y.0"`
+4. **Annotated Tag（含全倉動態發現的獨立 Go 子模組 Tag，嚴禁窮舉）**：
+   - 根模組 Tag 建於 `main` 的 `release vX.Y.0` 合併節點上：`git tag -a vX.Y.0 -m "panGOlin Framework vX.Y.0"`
+   - **硬規則（由 `.githooks/pre-push` 與 `.github/workflows/release.yml` 強制 fail-closed 阻擋）**：必須針對 `python scripts/check_release_versions.py --list-submodules --plain` 動態掃描出的**每一個**可發布 Go 子模組，在**同一個 `release vX.Y.0` 節點**建立對應路徑前綴 annotated tag `<submod>/vX.Y.0`，並於發版前以 `python scripts/check_release_versions.py --verify-tags vX.Y.0 --local` 驗證完整後，與 `main`、`develop`、`vX.Y.0` 一併原子推送。
 5. **同步 `develop` 與遠端操作保護**：
    - 合併完成後將 `develop` fast-forward 至 `main`（`git checkout develop && git merge --ff-only main`），確保下一版快照與 `-dev` 推進從 `release vX.Y.0` 節點接續。
    - 未經維護者明確指示，**禁止執行 `git push`、`git push --force`、刪除或移動遠端 tag**。

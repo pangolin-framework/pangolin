@@ -53,6 +53,8 @@ jobs:
           python3 scripts/contracts.py check
           python3 scripts/release_manifest.py --check
           python3 scripts/template_bundle.py --check
+          python3 scripts/check_release_versions.py
+          python3 scripts/check_release_versions.py --verify-tags "${TAG_NAME}" --remote origin
 
       - name: Run unit tests
         env:
@@ -61,6 +63,10 @@ jobs:
         run: |
           go vet ./...
           go test ./kernel/... ./application/... ./transport/... ./persistence/... ./security/... ./tenancy/... ./events/... ./platform/... ./observability/... ./modules/... ./cmd/... ./internal/scaffold/... ./tests/rootmodules/...
+          for submod in $(python3 scripts/check_release_versions.py --list-submodules --plain); do
+            echo "=== go test ${submod} ==="
+            (cd "${submod}" && go test -count=1 ./...)
+          done
 
       - name: Build pangolin CLI release archives
         env:
