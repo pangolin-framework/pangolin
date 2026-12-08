@@ -107,6 +107,13 @@ func RegisterPermissions(b *policy.DefinitionBuilder) error {
 	return nil
 }
 
+// PermissionCodes optionally overrides the default modules/apikey permission
+// codes checked by Service methods. Zero-value fields fall back to package defaults.
+type PermissionCodes struct {
+	Read   string
+	Manage string
+}
+
 // APIKey stores non-secret API Key metadata and secret hashes. Plaintext key
 // material is returned ONCE on Create or Rotate and is never stored.
 type APIKey struct {
@@ -122,6 +129,7 @@ type APIKey struct {
 	ExpiresAt        *time.Time         `json:"expires_at,omitempty"`
 	ExpiryNotifiedAt *time.Time         `json:"expiry_notified_at,omitempty"`
 	RevokedAt        *time.Time         `json:"revoked_at,omitempty"`
+	RevokeReason     string             `json:"revoke_reason,omitempty"`
 	LastUsedAt       *time.Time         `json:"last_used_at,omitempty"`
 	CreatedAt        time.Time          `json:"created_at"`
 	UpdatedAt        time.Time          `json:"updated_at"`
@@ -138,8 +146,10 @@ type Store interface {
 	Get(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error)
 	FindBySecretHash(ctx context.Context, secretHash string) (APIKey, error)
 	List(ctx context.Context, target scope.ScopeRef) ([]APIKey, error)
+	ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]APIKey, error)
 	Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (APIKey, error)
 	Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
+	RevokeWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, at time.Time) error
 	TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
 	ListExpiringUnnotified(ctx context.Context, target scope.ScopeRef, now, cutoff time.Time) ([]APIKey, error)
 	MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
@@ -163,6 +173,10 @@ type Config struct {
 	// length through platform/settings (register apikey.SettingDefinitions in
 	// settings.Service). When set, resolution failures fail closed.
 	Settings SettingsResolver
+	// AllowEmptyName permits creating API keys with an empty Name/label (defaults to false).
+	AllowEmptyName bool
+	// Permissions optionally overrides PermissionRead and PermissionManage.
+	Permissions *PermissionCodes
 	// OnRevoked is called immediately upon Revoke (e.g. to disconnect active realtime sessions).
 	OnRevoked func(ctx context.Context, target scope.ScopeRef, keyID string)
 	// OnExpiring is called by NotifyExpiring for each key nearing expiration.
@@ -198,6 +212,20 @@ func NewService(cfg Config) (*Service, error) {
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
 
+func (s *Service) permRead() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.Read) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.Read)
+	}
+	return PermissionRead
+}
+
+func (s *Service) permManage() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.Manage) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.Manage)
+	}
+	return PermissionManage
+}
+
 // CreateRequest requests a new API Key scoped to the caller's active ScopeBinding.
 type CreateRequest struct {
 	Name        string     `json:"name"`
@@ -214,12 +242,12 @@ type IssuedKey struct {
 // Create verifies the caller holds apikeys.manage AND every single requested
 // permission (enforcing creator permission ceiling), then persists a new key.
 func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req CreateRequest) (IssuedKey, error) {
-	if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
 	b, _ := scope.Current(ctx)
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || len(req.Permissions) == 0 {
+	if (!s.cfg.AllowEmptyName && req.Name == "") || len(req.Permissions) == 0 {
 		return IssuedKey{}, ErrInvalid
 	}
 	now := s.now()
@@ -272,7 +300,7 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 // Rotate generates a fresh secret for keyID while keeping the previous secret
 // valid for gracePeriod so clients can switch with zero downtime.
 func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID string, gracePeriod time.Duration) (IssuedKey, error) {
-	if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
 	if gracePeriod < 0 {
@@ -318,11 +346,17 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 // Revoke immediately revokes keyID and triggers OnRevoked (e.g. to disconnect
 // live realtime sessions).
 func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, keyID string) error {
-	if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+	return s.RevokeWithReason(ctx, authz, keyID, "")
+}
+
+// RevokeWithReason immediately revokes keyID, records a non-secret revocation
+// reason, and triggers OnRevoked.
+func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer, keyID, reason string) error {
+	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return err
 	}
 	b, _ := scope.Current(ctx)
-	if err := s.cfg.Store.Revoke(ctx, b.Ref, keyID, s.now()); err != nil {
+	if err := s.cfg.Store.RevokeWithReason(ctx, b.Ref, keyID, strings.TrimSpace(reason), s.now()); err != nil {
 		return err
 	}
 	if s.cfg.OnRevoked != nil {
@@ -333,11 +367,34 @@ func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, keyID str
 
 // List lists all API Keys inside the active scope.
 func (s *Service) List(ctx context.Context, authz policy.Authorizer) ([]APIKey, error) {
-	if err := policy.Require(ctx, authz, PermissionRead, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permRead(), nil); err != nil {
 		return nil, err
 	}
 	b, _ := scope.Current(ctx)
 	return s.cfg.Store.List(ctx, b.Ref)
+}
+
+// ListByCreator lists all API Keys created by creator inside the active scope.
+// Self-lookup (creator == current principal) is permitted without the admin read
+// permission; viewing another creator's keys requires authz holding the read
+// permission.
+func (s *Service) ListByCreator(ctx context.Context, authz policy.Authorizer, creator scope.PrincipalRef) ([]APIKey, error) {
+	if ctx == nil || strings.TrimSpace(creator.Kind) == "" || strings.TrimSpace(creator.ID) == "" {
+		return nil, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, scope.ErrDenied
+	}
+	if creator != b.Principal {
+		if authz == nil {
+			return nil, scope.ErrDenied
+		}
+		if err := policy.Require(ctx, authz, s.permRead(), nil); err != nil {
+			return nil, err
+		}
+	}
+	return s.cfg.Store.ListByCreator(ctx, b.Ref, creator)
 }
 
 // NotifyExpiring finds active keys in target expiring within window that have

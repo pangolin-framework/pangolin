@@ -15,6 +15,7 @@ import (
 	"time"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
 
@@ -46,6 +47,8 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 // Store persists versioned keyring entries in PostgreSQL, MySQL, or SQLite.
 // Composition owns closing the injected *sql.DB. When Wrapper is configured,
 // raw key material is envelope-encrypted before writing and decrypted on read.
+// When called inside an active persistence/uow scope, operations participate in
+// the active UOW transaction via database.Current(ctx).
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
@@ -65,6 +68,86 @@ func NewStore(db *sql.DB, dialect dbport.Dialect, wrapper keyring.EnvelopeEncryp
 		Dialect: dialect.Effective(),
 		Wrapper: wrapper,
 	}, nil
+}
+
+type sqlRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdRows struct{ *sql.Rows }
+
+func (r stdRows) Close() { _ = r.Rows.Close() }
+
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryExec interface {
+	exec(ctx context.Context, query string, args ...any) (int64, error)
+	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryRow(ctx context.Context, query string, args ...any) dbport.Row
+}
+
+type uowExec struct{ ex dbport.Executor }
+
+func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.ex.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
+
+func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.ex.QueryRow(ctx, query, args...)
+}
+
+type stdExec struct{ db sqlDBLike }
+
+func (e stdExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	rows, err := e.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.db.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
+	ex, err := dbport.Current(ctx)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		return uowExec{ex: ex}, true, nil
+	}
+	if !errors.Is(err, uow.ErrRequired) {
+		return nil, false, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, false, cerr
+	}
+	return stdExec{db: s.DB}, false, nil
 }
 
 func (s *Store) table() string {
@@ -178,7 +261,8 @@ func (s *Store) Active(ctx context.Context, purpose string) (keyring.Key, error)
 	if s == nil || s.DB == nil || ctx == nil {
 		return keyring.Key{}, keyring.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return keyring.Key{}, err
 	}
 	d := s.Dialect.Effective()
@@ -186,7 +270,7 @@ func (s *Store) Active(ctx context.Context, purpose string) (keyring.Key, error)
 		"SELECT purpose, key_id, algorithm, state, wrapped, material_data, created_at, expires_at FROM %s WHERE active_purpose = %s",
 		s.table(), d.Placeholder(1),
 	)
-	return s.scanKey(ctx, s.DB.QueryRowContext(ctx, query, purpose))
+	return s.scanKey(ctx, exec.queryRow(ctx, query, purpose))
 }
 
 // Get retrieves one key by (purpose, keyID).
@@ -194,7 +278,8 @@ func (s *Store) Get(ctx context.Context, purpose, keyID string) (keyring.Key, er
 	if s == nil || s.DB == nil || ctx == nil {
 		return keyring.Key{}, keyring.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return keyring.Key{}, err
 	}
 	d := s.Dialect.Effective()
@@ -202,7 +287,7 @@ func (s *Store) Get(ctx context.Context, purpose, keyID string) (keyring.Key, er
 		"SELECT purpose, key_id, algorithm, state, wrapped, material_data, created_at, expires_at FROM %s WHERE purpose = %s AND key_id = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2),
 	)
-	return s.scanKey(ctx, s.DB.QueryRowContext(ctx, query, purpose, keyID))
+	return s.scanKey(ctx, exec.queryRow(ctx, query, purpose, keyID))
 }
 
 // List returns safe metadata for all keys under purpose ordered newest first.
@@ -210,7 +295,8 @@ func (s *Store) List(ctx context.Context, purpose string) ([]keyring.KeyMetadata
 	if s == nil || s.DB == nil || ctx == nil {
 		return nil, keyring.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return nil, err
 	}
 	d := s.Dialect.Effective()
@@ -218,7 +304,7 @@ func (s *Store) List(ctx context.Context, purpose string) ([]keyring.KeyMetadata
 		"SELECT purpose, key_id, algorithm, state, created_at, expires_at FROM %s WHERE purpose = %s ORDER BY created_at DESC, key_id ASC",
 		s.table(), d.Placeholder(1),
 	)
-	rows, err := s.DB.QueryContext(ctx, query, purpose)
+	rows, err := exec.query(ctx, query, purpose)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +353,8 @@ func (s *Store) PutIfNoActive(ctx context.Context, key keyring.Key) (keyring.Key
 	if s == nil || s.DB == nil || ctx == nil {
 		return keyring.Key{}, false, keyring.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return keyring.Key{}, false, err
 	}
 	if err := keyring.ValidateKey(key); err != nil {
@@ -287,7 +374,7 @@ func (s *Store) PutIfNoActive(ctx context.Context, key keyring.Key) (keyring.Key
 	if key.ExpiresAt != nil {
 		expParam = dbport.TimestampParam(d, *key.ExpiresAt)
 	}
-	res, err := s.DB.ExecContext(ctx, query,
+	affected, err := exec.exec(ctx, query,
 		key.Purpose,
 		key.ID,
 		string(key.Algorithm),
@@ -308,10 +395,6 @@ func (s *Store) PutIfNoActive(ctx context.Context, key keyring.Key) (keyring.Key
 		}
 		return keyring.Key{}, false, err
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return keyring.Key{}, false, err
-	}
 	if affected == 1 {
 		return key.Clone(), true, nil
 	}
@@ -328,7 +411,8 @@ func (s *Store) Rotate(ctx context.Context, next keyring.Key) error {
 	if s == nil || s.DB == nil || ctx == nil {
 		return keyring.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
 		return err
 	}
 	if err := keyring.ValidateKey(next); err != nil {
@@ -341,19 +425,31 @@ func (s *Store) Rotate(ctx context.Context, next keyring.Key) error {
 	if err != nil {
 		return err
 	}
-	d := s.Dialect.Effective()
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.rotateWith(ctx, exec, next, wrapped, materialData)
+	}
 	//archguard:allow-raw-sql reason=infrastructure keyring rotation transaction outside any business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.rotateWith(ctx, stdExec{db: tx}, next, wrapped, materialData); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) rotateWith(ctx context.Context, exec queryExec, next keyring.Key, wrapped bool, materialData string) error {
+	d := s.Dialect.Effective()
 	demoteSQL := fmt.Sprintf(
 		"UPDATE %s SET state = %s, active_purpose = NULL WHERE active_purpose = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2),
 	)
-	if _, err := tx.ExecContext(ctx, demoteSQL, string(keyring.StateRetiring), next.Purpose); err != nil {
+	if _, err := exec.exec(ctx, demoteSQL, string(keyring.StateRetiring), next.Purpose); err != nil {
 		return err
 	}
 	insertSQL := fmt.Sprintf(
@@ -364,7 +460,7 @@ func (s *Store) Rotate(ctx context.Context, next keyring.Key) error {
 	if next.ExpiresAt != nil {
 		expParam = dbport.TimestampParam(d, *next.ExpiresAt)
 	}
-	if _, err := tx.ExecContext(ctx, insertSQL,
+	_, err := exec.exec(ctx, insertSQL,
 		next.Purpose,
 		next.ID,
 		string(next.Algorithm),
@@ -374,10 +470,8 @@ func (s *Store) Rotate(ctx context.Context, next keyring.Key) error {
 		materialData,
 		dbport.TimestampParam(d, next.CreatedAt),
 		expParam,
-	); err != nil {
-		return err
-	}
-	return tx.Commit()
+	)
+	return err
 }
 
 // Revoke transitions (purpose, keyID) to StateRevoked and clears active_purpose.
@@ -385,7 +479,8 @@ func (s *Store) Revoke(ctx context.Context, purpose, keyID string) error {
 	if s == nil || s.DB == nil || ctx == nil {
 		return keyring.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
@@ -393,11 +488,7 @@ func (s *Store) Revoke(ctx context.Context, purpose, keyID string) error {
 		"UPDATE %s SET state = %s, active_purpose = NULL WHERE purpose = %s AND key_id = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	res, err := s.DB.ExecContext(ctx, query, string(keyring.StateRevoked), purpose, keyID)
-	if err != nil {
-		return err
-	}
-	affected, err := res.RowsAffected()
+	affected, err := exec.exec(ctx, query, string(keyring.StateRevoked), purpose, keyID)
 	if err != nil {
 		return err
 	}
@@ -409,7 +500,7 @@ func (s *Store) Revoke(ctx context.Context, purpose, keyID string) error {
 			s.table(), d.Placeholder(1), d.Placeholder(2),
 		)
 		var one int
-		if err := s.DB.QueryRowContext(ctx, existsSQL, purpose, keyID).Scan(&one); err != nil {
+		if err := exec.queryRow(ctx, existsSQL, purpose, keyID).Scan(&one); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return keyring.ErrKeyNotFound
 			}

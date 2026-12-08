@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -135,6 +136,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"permissions":      policydb.MigrationsFor(dialect.Engine),
 		"settings":         settingsdb.MigrationsFor(dialect.Engine),
 		"identity":         iddb.MigrationsFor(dialect.Engine),
+		"oidc":             os.DirFS(filepath.Join("..", "..", "modules", "identity", "oidc", "migrations_"+string(dialect.Engine))),
 		"apikey":           apikeydb.MigrationsFor(dialect.Engine),
 		"deviceauth":       devdb.MigrationsFor(dialect.Engine),
 		"i18n":             i18ndb.MigrationsFor(dialect.Engine),
@@ -166,7 +168,8 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "permissions", DependsOn: []string{"keyring"}, Directory: "permissions"},
 		{Module: "settings", DependsOn: []string{"permissions"}, Directory: "settings"},
 		{Module: "identity", DependsOn: []string{"settings"}, Directory: "identity"},
-		{Module: "apikey", DependsOn: []string{"identity"}, Directory: "apikey"},
+		{Module: "oidc", DependsOn: []string{"identity"}, Directory: "oidc"},
+		{Module: "apikey", DependsOn: []string{"oidc"}, Directory: "apikey"},
 		{Module: "deviceauth", DependsOn: []string{"apikey"}, Directory: "deviceauth"},
 		{Module: "i18n", DependsOn: []string{"deviceauth"}, Directory: "i18n"},
 		{Module: "features", DependsOn: []string{"i18n"}, Directory: "features"},
@@ -185,7 +188,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "tenantdb", DependsOn: []string{"sharelink"}, Directory: "tenantdb"},
 		{Module: "pubkeyauth", DependsOn: []string{"sharelink"}, Directory: "pubkeyauth"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4900002, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4910004, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -800,6 +803,19 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err := polMgr.AssignRole(aliceCtx, bob, "r-port-editor"); err != nil {
 		t.Fatalf("[%s] AssignRole bob: %v", h.Name, err)
 	}
+	// v0.7.0 policy queries: GetRoleByName, RoleHolderCounts, RoleHolders, ListRoleAssignments
+	if byName, err := polMgr.GetRoleByName(aliceCtx, "Port Lead Editor"); err != nil || byName.ID != "r-port-editor" {
+		t.Fatalf("[%s] GetRoleByName = (%+v, %v)", h.Name, byName, err)
+	}
+	if counts, err := polMgr.RoleHolderCounts(aliceCtx); err != nil || counts["r-port-editor"] != 1 {
+		t.Fatalf("[%s] RoleHolderCounts = (%+v, %v)", h.Name, counts, err)
+	}
+	if holders, err := polMgr.RoleHolders(aliceCtx, "r-port-editor"); err != nil || len(holders) != 1 || holders[0] != bob {
+		t.Fatalf("[%s] RoleHolders = (%+v, %v)", h.Name, holders, err)
+	}
+	if assigns, err := polMgr.ListRoleAssignments(aliceCtx); err != nil || len(assigns) != 1 {
+		t.Fatalf("[%s] ListRoleAssignments = (%+v, %v)", h.Name, assigns, err)
+	}
 	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); err != nil {
 		t.Fatalf("[%s] Authorize(bob, books.write): %v", h.Name, err)
 	}
@@ -809,11 +825,12 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("[%s] Authorize(bob, books.write) after ancestor deny = %v, want ErrDenied", h.Name, err)
 	}
-	if err := polMgr.UnassignRole(aliceCtx, bob, "r-port-editor"); err != nil {
-		t.Fatalf("[%s] UnassignRole bob: %v", h.Name, err)
+	// v0.7.0 DeleteRoleCascade atomically clears assignments + role grants + role row.
+	if err := polMgr.DeleteRoleCascade(aliceCtx, "r-port-editor"); err != nil {
+		t.Fatalf("[%s] DeleteRoleCascade: %v", h.Name, err)
 	}
-	if err := polMgr.DeleteRole(aliceCtx, "r-port-editor"); err != nil {
-		t.Fatalf("[%s] DeleteRole: %v", h.Name, err)
+	if assignsAfter, err := polMgr.ListRoleAssignments(aliceCtx); err != nil || len(assignsAfter) != 0 {
+		t.Fatalf("[%s] ListRoleAssignments after cascade = (%+v, %v)", h.Name, assignsAfter, err)
 	}
 
 	// 10. Neutral platform/settings/database (DB Store, AES-256-GCM Encrypted Settings, Chain, Delete)
@@ -917,6 +934,66 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, err := idSvc.GetAccount(ctx, tenantID, idAcc.ID); err != nil {
 		t.Fatalf("[%s] identity GetAccount: %v", h.Name, err)
 	}
+	// 11b. v0.7.0 identity optional email (4910001) + UpdateAccountProfile + TouchSession + DeleteAccount + OIDC enterprise schema (4910002)
+	idOptSvc, err := modid.NewService(modid.Config{
+		Store:              idStore,
+		KeyRing:            krMgr,
+		Encryptor:          enc,
+		Issuer:             "https://port.pangolin.local",
+		Audience:           "pangolin-api",
+		AllowOptionalEmail: true,
+		PasswordParams:     modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+	})
+	if err != nil {
+		t.Fatalf("[%s] modid.NewService(optional email): %v", h.Name, err)
+	}
+	noMail1, err := idOptSvc.Register(ctx, modid.RegisterRequest{TenantID: tenantID, Username: "noemail1", Password: "Password123!"})
+	if err != nil {
+		t.Fatalf("[%s] identity Register empty email 1: %v", h.Name, err)
+	}
+	noMail2, err := idOptSvc.Register(ctx, modid.RegisterRequest{TenantID: tenantID, Username: "noemail2", Password: "Password123!"})
+	if err != nil {
+		t.Fatalf("[%s] identity Register empty email 2 (must coexist): %v", h.Name, err)
+	}
+	if upd, err := idStore.UpdateAccountProfile(ctx, tenantID, noMail1.ID, "No Mail One", nil, tenantID, noMail1.Revision, time.Now().UTC()); err != nil || upd.DisplayName != "No Mail One" || upd.Revision != noMail1.Revision {
+		t.Fatalf("[%s] UpdateAccountProfile = (%+v, %v)", h.Name, upd, err)
+	}
+	if err := idStore.TouchSession(ctx, tenantID, idTok1.SessionID, time.Now().UTC()); err != nil {
+		t.Fatalf("[%s] TouchSession: %v", h.Name, err)
+	}
+	if err := idStore.DeleteAccount(ctx, tenantID, noMail2.ID); err != nil {
+		t.Fatalf("[%s] DeleteAccount: %v", h.Name, err)
+	}
+	if _, err := idStore.GetAccount(ctx, tenantID, noMail2.ID); !errors.Is(err, modid.ErrNotFound) {
+		t.Fatalf("[%s] GetAccount after DeleteAccount = %v, want ErrNotFound", h.Name, err)
+	}
+	// Verify OIDC enterprise migration (4910002) columns across PostgreSQL, MySQL 8.4, and SQLite.
+	oidcProvTbl := dialect.Table("pangolin_identity", "oidc_providers")
+	var skipParam any = false
+	if dialect.Engine != dbport.EnginePostgres {
+		skipParam = 0
+	}
+	var enabledParam any = true
+	if dialect.Engine != dbport.EnginePostgres {
+		enabledParam = 1
+	}
+	tsOIDC := dbport.TimestampParam(dialect, time.Now().UTC())
+	insOIDC := fmt.Sprintf(
+		"INSERT INTO %s (tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, enabled, created_at, updated_at) VALUES (%s)",
+		oidcProvTbl, dialect.Placeholders(1, 17),
+	)
+	if _, err := h.AuthorityDB.ExecContext(ctx, insOIDC,
+		tenantID, "port-idp", "Port IDP", "https://idp.port.local", "cid", "enc", "https://app.port.local/cb",
+		`["openid"]`, "groups", `{}`, "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----",
+		skipParam, `["eng"]`, "approval", enabledParam, tsOIDC, tsOIDC,
+	); err != nil {
+		t.Fatalf("[%s] insert oidc_providers v0.7.0 columns: %v", h.Name, err)
+	}
+	var gotCAPEM, gotAllowed, gotRegMode string
+	selOIDC := fmt.Sprintf("SELECT ca_pem, allowed_groups_json, registration_mode FROM %s WHERE tenant_id = %s AND provider_id = %s", oidcProvTbl, dialect.Placeholder(1), dialect.Placeholder(2))
+	if err := h.AuthorityDB.QueryRowContext(ctx, selOIDC, tenantID, "port-idp").Scan(&gotCAPEM, &gotAllowed, &gotRegMode); err != nil || gotAllowed != `["eng"]` || gotRegMode != "approval" || !strings.Contains(gotCAPEM, "BEGIN CERTIFICATE") {
+		t.Fatalf("[%s] select oidc_providers v0.7.0 columns = (%q, %q, %q, %v)", h.Name, gotCAPEM, gotAllowed, gotRegMode, err)
+	}
 
 	// 12. Neutral modules/apikey/database (Settings-driven Prefix/Length, Ceiling enforcement, Zero-Downtime Rotation, Revocation)
 	akStore, err := apikeydb.NewStore(h.AuthorityDB, dialect)
@@ -984,8 +1061,11 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); err != nil {
 		t.Fatalf("[%s] apikey Verify rotated: %v", h.Name, err)
 	}
-	if err := akSvc.Revoke(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID); err != nil {
-		t.Fatalf("[%s] apikey Revoke: %v", h.Name, err)
+	if err := akSvc.RevokeWithReason(aliceCtx, polMgr.Authorizer(), issuedKey.Key.ID, "portability revoke"); err != nil {
+		t.Fatalf("[%s] apikey RevokeWithReason: %v", h.Name, err)
+	}
+	if byCreator, err := akSvc.ListByCreator(aliceCtx, polMgr.Authorizer(), alice); err != nil || len(byCreator) != 1 || byCreator[0].RevokeReason != "portability revoke" {
+		t.Fatalf("[%s] apikey ListByCreator = (%+v, %v)", h.Name, byCreator, err)
 	}
 	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); !errors.Is(err, secid.ErrUnauthenticated) {
 		t.Fatalf("[%s] apikey Verify after revoke = %v, want ErrUnauthenticated", h.Name, err)
@@ -1248,8 +1328,24 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}); err != nil {
 		t.Fatalf("[%s] pubkeyauth ImportKey: %v", h.Name, err)
 	}
-	if err := pkSvc.RevokeKey(aliceCtx, nil, pkConf.KeyID); err != nil {
-		t.Fatalf("[%s] pubkeyauth RevokeKey: %v", h.Name, err)
+	if viewEnr, err := pkSvc.GetEnrollmentForViewer(aliceCtx, pkEnr.Handle); err != nil || viewEnr.ConfirmCodeHash != "" || viewEnr.ApprovedOwner == nil {
+		t.Fatalf("[%s] pubkeyauth GetEnrollmentForViewer: %+v err=%v", h.Name, viewEnr, err)
+	}
+	if err := pkSvc.RevokeKeyWithReason(aliceCtx, nil, pkConf.KeyID, "portability revoke"); err != nil {
+		t.Fatalf("[%s] pubkeyauth RevokeKeyWithReason: %v", h.Name, err)
+	}
+	if ownedKeys, err := pkSvc.ListKeysForOwner(aliceCtx, nil, alice); err != nil || len(ownedKeys) != 2 {
+		t.Fatalf("[%s] pubkeyauth ListKeysForOwner: %+v err=%v", h.Name, ownedKeys, err)
+	} else {
+		var sawReason bool
+		for _, okKey := range ownedKeys {
+			if okKey.ID == pkConf.KeyID && okKey.Revoked && okKey.RevokedAt != nil && okKey.RevokeReason == "portability revoke" {
+				sawReason = true
+			}
+		}
+		if !sawReason {
+			t.Fatalf("[%s] pubkeyauth RevokeKeyWithReason did not persist metadata: %+v", h.Name, ownedKeys)
+		}
 	}
 
 	// 18. Neutral platform/jobs/database CronStore (4700005: idempotent dispatch & watermark)
@@ -1734,6 +1830,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 			t.Fatalf("[%s] auditMgr.Record post-cutoff: %v", h.Name, err)
 		}
 		sink := &portArchiveSink{blobs: map[string][]byte{}}
+		if prevCnt, err := auditMgr.PreviewArchiveBefore(ctx, tenantID, archiveCutoff); err != nil || prevCnt != 18 {
+			t.Fatalf("[%s] auditMgr.PreviewArchiveBefore = (%d, %v), want 18", h.Name, prevCnt, err)
+		}
 		archRes, err := auditMgr.ArchiveBefore(ctx, tenantID, archiveCutoff, sink)
 		if err != nil || archRes.ArchivedCount != 18 {
 			t.Fatalf("[%s] auditMgr.ArchiveBefore: %+v err=%v", h.Name, archRes, err)
@@ -1746,8 +1845,11 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		)).Scan(&orphanAttrs); err != nil || orphanAttrs != 0 {
 			t.Fatalf("[%s] orphan audit record_attributes after archive = %d err=%v", h.Name, orphanAttrs, err)
 		}
-		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid {
+		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid || rep.ArchivedThroughSeq != archRes.LastSeq || rep.ArchivedArchiveID != archRes.ArchiveID {
 			t.Fatalf("[%s] VerifyChain after ArchiveBefore: %+v err=%v", h.Name, rep, err)
+		}
+		if offRep, err := auditMgr.VerifyArchiveChain(ctx, tenantID, sink, nil); err != nil || !offRep.Valid || offRep.ArchiveCount != 1 || offRep.VerifiedCount != 18 || !offRep.LinkedToLive {
+			t.Fatalf("[%s] VerifyArchiveChain after ArchiveBefore: %+v err=%v", h.Name, offRep, err)
 		}
 	}
 

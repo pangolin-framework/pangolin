@@ -114,6 +114,7 @@ DROP SCHEMA IF EXISTS pangolin_webhook CASCADE;
 DROP SCHEMA IF EXISTS pangolin_blob CASCADE;
 DROP SCHEMA IF EXISTS pangolin_features CASCADE;
 DROP SCHEMA IF EXISTS pangolin_i18n CASCADE;
+DROP SCHEMA IF EXISTS pangolin_pubkeyauth CASCADE;
 DROP SCHEMA IF EXISTS pangolin_deviceauth CASCADE;
 DROP SCHEMA IF EXISTS pangolin_apikey CASCADE;
 DROP SCHEMA IF EXISTS pangolin_identity CASCADE;
@@ -175,6 +176,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_webhook_subscriptions",
 			"pangolin_jobs_cron_dispatches",
 			"pangolin_jobs_cron_states",
+			"pangolin_audit_record_attributes",
 			"pangolin_audit_archives",
 			"pangolin_audit_chain_links",
 			"pangolin_audit_chain_heads",
@@ -186,11 +188,17 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_i18n_tenant_timezones",
 			"pangolin_i18n_overrides",
 			"pangolin_i18n_meta",
+			"pangolin_pubkeyauth_rotation_proofs",
+			"pangolin_pubkeyauth_challenges",
+			"pangolin_pubkeyauth_keys",
+			"pangolin_pubkeyauth_enrollments",
 			"pangolin_deviceauth_request_nonces",
 			"pangolin_deviceauth_challenges",
 			"pangolin_deviceauth_devices",
 			"pangolin_deviceauth_registrations",
 			"pangolin_security_api_keys",
+			"pangolin_identity_oidc_links",
+			"pangolin_identity_oidc_providers",
 			"pangolin_identity_security_events",
 			"pangolin_identity_refresh_tokens",
 			"pangolin_identity_sessions",

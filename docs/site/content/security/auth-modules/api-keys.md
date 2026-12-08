@@ -171,7 +171,7 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 ## 步驟 3.5：自訂前綴、可調長度與 `platform/settings` 多租戶連動
 
 :::tip[New in v0.7.0]
-自 **v0.7.0** 起，`modules/apikey` 採用業界標準 **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）格式，資料庫 `APIKey.Prefix` 改存 `<prefix><random[:8]>` 作為非機密展示前綴（零資料庫遷移，且既有舊格式金鑰仍可正常驗證並透過 `Rotate` 零停機升級）。
+自 **v0.7.0** 起，`modules/apikey` 採用業界標準 **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）格式，資料庫 `APIKey.Prefix` 改存 `<prefix><random[:8]>` 作為非機密展示前綴（既有舊格式金鑰仍可正常驗證並透過 `Rotate` 零停機升級）。同時透過附加跨三庫遷移 **`4910004_apikey_revoke_reason.sql`** 與 `apikey/database` UOW 交易感知，新增 `RevokeWithReason`（保存 `APIKey.RevokeReason`）、`ListByCreator`（自助查本人或管理員按建立者查詢）、`Config.AllowEmptyName` 與 `Config.Permissions`（自訂讀寫權限碼）。
 :::
 
 - **前綴規則（`ValidatePrefix`）**：預設 `"pgak_"`，可自訂 1–32 ASCII 字元（首字為英數、其餘允許 `[A-Za-z0-9_-]`，例如 `"acme_live_"`、`"sk-acme-"`）。

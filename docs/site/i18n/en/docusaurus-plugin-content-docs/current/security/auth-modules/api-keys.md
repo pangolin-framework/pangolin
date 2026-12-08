@@ -169,7 +169,7 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 ## Step 3.5: Custom Prefix, Configurable Length, and `platform/settings` Integration
 
 :::tip[New in v0.7.0]
-Starting in **v0.7.0**, `modules/apikey` uses the industry-standard **`<prefix><random>`** unbiased Base62 (`[0-9A-Za-z]`) format, storing `<prefix><random[:8]>` as the non-secret `APIKey.Prefix` display hint (zero database migrations, and previously issued keys continue verifying cleanly and upgrade smoothly via `Rotate`).
+Starting in **v0.7.0**, `modules/apikey` uses the industry-standard **`<prefix><random>`** unbiased Base62 (`[0-9A-Za-z]`) format, storing `<prefix><random[:8]>` as the non-secret `APIKey.Prefix` display hint (previously issued keys continue verifying cleanly and upgrade smoothly via `Rotate`). Additive tri-dialect migration **`4910004_apikey_revoke_reason.sql`** and UOW-aware `apikey/database` also add `RevokeWithReason` (`APIKey.RevokeReason`), `ListByCreator` (self-lookup or admin query), `Config.AllowEmptyName`, and `Config.Permissions`.
 :::
 
 - **Prefix rules (`ValidatePrefix`)**: Defaults to `"pgak_"`. Accepts 1–32 ASCII characters starting with `[A-Za-z0-9]` followed by `[A-Za-z0-9_-]` (for example `"acme_live_"` or `"sk-acme-"`).

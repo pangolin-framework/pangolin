@@ -28,6 +28,7 @@ type recoveryRecord struct {
 type MemoryStore struct {
 	mu            sync.RWMutex
 	accounts      map[accountKey]Account
+	uniqueScopes  map[accountKey]string
 	emailIndex    map[uniqueKey]accountKey
 	usernameIndex map[uniqueKey]accountKey
 	recovery      map[accountKey][]recoveryRecord
@@ -42,6 +43,7 @@ type MemoryStore struct {
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		accounts:      map[accountKey]Account{},
+		uniqueScopes:  map[accountKey]string{},
 		emailIndex:    map[uniqueKey]accountKey{},
 		usernameIndex: map[uniqueKey]accountKey{},
 		recovery:      map[accountKey][]recoveryRecord{},
@@ -56,19 +58,25 @@ func (m *MemoryStore) CreateAccount(_ context.Context, acc Account, uniqueScope 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ak := accountKey{tenantID: acc.TenantID, accountID: acc.ID}
-	ek := uniqueKey{scope: uniqueScope, value: strings.ToLower(acc.Email)}
+	emailNorm := strings.ToLower(strings.TrimSpace(acc.Email))
 	uk := uniqueKey{scope: uniqueScope, value: strings.ToLower(acc.Username)}
 	if _, exists := m.accounts[ak]; exists {
 		return ErrConflict
 	}
-	if _, exists := m.emailIndex[ek]; exists {
-		return ErrConflict
+	if emailNorm != "" {
+		ek := uniqueKey{scope: uniqueScope, value: emailNorm}
+		if _, exists := m.emailIndex[ek]; exists {
+			return ErrConflict
+		}
 	}
 	if _, exists := m.usernameIndex[uk]; exists {
 		return ErrConflict
 	}
 	m.accounts[ak] = acc
-	m.emailIndex[ek] = ak
+	m.uniqueScopes[ak] = uniqueScope
+	if emailNorm != "" {
+		m.emailIndex[uniqueKey{scope: uniqueScope, value: emailNorm}] = ak
+	}
 	m.usernameIndex[uk] = ak
 	return nil
 }
@@ -162,6 +170,77 @@ func (m *MemoryStore) UpdateAccountPassword(_ context.Context, tenantID, account
 	acc.UpdatedAt = now
 	m.accounts[ak] = acc
 	return acc, nil
+}
+
+func (m *MemoryStore) UpdateAccountProfile(_ context.Context, tenantID, accountID, displayName string, email *string, uniqueScope string, expectedRev int64, now time.Time) (Account, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return Account{}, ErrNotFound
+	}
+	if expectedRev > 0 && acc.Revision != expectedRev {
+		return Account{}, ErrConflict
+	}
+	scopeKey := uniqueScope
+	if scopeKey == "" {
+		scopeKey = m.uniqueScopes[ak]
+	}
+	if email != nil {
+		oldNorm := strings.ToLower(strings.TrimSpace(acc.Email))
+		newEmail := strings.ToLower(strings.TrimSpace(*email))
+		if newEmail != oldNorm {
+			if newEmail != "" {
+				newKey := uniqueKey{scope: scopeKey, value: newEmail}
+				if existingAK, exists := m.emailIndex[newKey]; exists && existingAK != ak {
+					return Account{}, ErrConflict
+				}
+			}
+			if oldNorm != "" {
+				delete(m.emailIndex, uniqueKey{scope: scopeKey, value: oldNorm})
+			}
+			if newEmail != "" {
+				m.emailIndex[uniqueKey{scope: scopeKey, value: newEmail}] = ak
+			}
+			acc.Email = newEmail
+		}
+	}
+	acc.DisplayName = displayName
+	acc.UpdatedAt = now
+	m.accounts[ak] = acc
+	return acc, nil
+}
+
+func (m *MemoryStore) DeleteAccount(_ context.Context, tenantID, accountID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ak := accountKey{tenantID: tenantID, accountID: accountID}
+	acc, ok := m.accounts[ak]
+	if !ok {
+		return ErrNotFound
+	}
+	scopeKey := m.uniqueScopes[ak]
+	if oldEmail := strings.ToLower(strings.TrimSpace(acc.Email)); oldEmail != "" {
+		delete(m.emailIndex, uniqueKey{scope: scopeKey, value: oldEmail})
+	}
+	delete(m.usernameIndex, uniqueKey{scope: scopeKey, value: strings.ToLower(acc.Username)})
+	delete(m.accounts, ak)
+	delete(m.uniqueScopes, ak)
+	delete(m.recovery, ak)
+	for id, s := range m.sessions {
+		if s.TenantID == tenantID && s.AccountID == accountID {
+			delete(m.sessionByHash, s.TokenHash)
+			delete(m.sessions, id)
+		}
+	}
+	for id, rt := range m.refresh {
+		if rt.TenantID == tenantID && rt.AccountID == accountID {
+			delete(m.refreshByHash, rt.TokenHash)
+			delete(m.refresh, id)
+		}
+	}
+	return nil
 }
 
 func (m *MemoryStore) SetPendingTOTPSecret(_ context.Context, tenantID, accountID, secretEnc string, now time.Time) error {
@@ -300,6 +379,18 @@ func (m *MemoryStore) ListSessions(_ context.Context, tenantID, accountID string
 	}
 	slices.SortFunc(out, func(a, b Session) int { return b.CreatedAt.Compare(a.CreatedAt) })
 	return out, nil
+}
+
+func (m *MemoryStore) TouchSession(_ context.Context, tenantID, sessionID string, lastSeenAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.TenantID != tenantID || s.Revoked {
+		return nil
+	}
+	s.LastSeenAt = lastSeenAt
+	m.sessions[sessionID] = s
+	return nil
 }
 
 func (m *MemoryStore) RevokeSession(_ context.Context, tenantID, sessionID string) error {

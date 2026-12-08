@@ -16,34 +16,48 @@ import (
 
 // Config configures the identity Service.
 type Config struct {
-	Store           Store
-	KeyRing         keyring.KeyRing
-	Encryptor       keyring.EnvelopeEncryptor
-	Issuer          string
-	Audience        string
-	Uniqueness      UniquenessMode
-	RequireApproval bool
+	Store              Store
+	KeyRing            keyring.KeyRing
+	Encryptor          keyring.EnvelopeEncryptor
+	Issuer             string
+	Audience           string
+	Uniqueness         UniquenessMode
+	AllowOptionalEmail bool
+	RequireApproval    bool
 	// RequireTOTP optionally enforces TOTP for a tenant (returns true when MFA is mandatory).
-	RequireTOTP        func(ctx context.Context, tenantID string) bool
-	AccessTTL          time.Duration
-	RefreshTTL         time.Duration
-	SessionTTL         time.Duration
-	ImpersonationTTL   time.Duration
+	RequireTOTP          func(ctx context.Context, tenantID string) bool
+	AccessTTL            time.Duration
+	RefreshTTL           time.Duration
+	SessionTTL           time.Duration
+	IdleTimeout          time.Duration
+	SessionTouchInterval time.Duration
+	ImpersonationTTL     time.Duration
+	// TTLResolver optionally resolves dynamic token/session TTLs per tenant at
+	// issuance and verification time. Zero-value fields fall back to Config TTLs.
+	TTLResolver func(ctx context.Context, tenantID string) TTLPolicy
+	// Permissions optionally overrides the default permission codes checked by
+	// admin methods. Zero-value fields fall back to package defaults.
+	Permissions        *PermissionCodes
 	PasswordParams     PasswordParams
 	Clock              func() time.Time
 	ImpersonationAudit func(ctx context.Context, actor, target scope.PrincipalRef, tenantID, reason string) error
 	// OnSessionRevoked is an optional hook (for example to disconnect live realtime sessions).
 	OnSessionRevoked func(ctx context.Context, tenantID, accountID, sessionID string)
+	// OnAccountDeleted is an optional hook invoked before deleting an account so
+	// callers can clean up cross-module references (e.g. OIDC links, role
+	// assignments, or device keys) inside the same UOW transaction.
+	OnAccountDeleted func(ctx context.Context, tenantID, accountID string) error
 }
 
 // RegisterRequest creates a new account.
 type RegisterRequest struct {
-	TenantID    string `json:"tenant_id"`
-	Email       string `json:"email"`
-	Username    string `json:"username,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
-	Password    string `json:"password"`
-	ClientIP    string `json:"-"`
+	TenantID     string       `json:"tenant_id"`
+	Email        string       `json:"email,omitempty"`
+	Username     string       `json:"username,omitempty"`
+	DisplayName  string       `json:"display_name,omitempty"`
+	Password     string       `json:"password"`
+	InitialState AccountState `json:"initial_state,omitempty"`
+	ClientIP     string       `json:"-"`
 }
 
 // LoginRequest authenticates a user by email or username + password (+ optional TOTP/recovery code).
@@ -107,6 +121,9 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.ImpersonationTTL <= 0 {
 		cfg.ImpersonationTTL = 15 * time.Minute
 	}
+	if cfg.SessionTouchInterval <= 0 {
+		cfg.SessionTouchInterval = 30 * time.Second
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -142,6 +159,76 @@ func NewService(cfg Config) (*Service, error) {
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
 
+func (s *Service) permAccountsRead() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.AccountsRead) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.AccountsRead)
+	}
+	return PermissionAccountsRead
+}
+
+func (s *Service) permAccountsManage() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.AccountsManage) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.AccountsManage)
+	}
+	return PermissionAccountsManage
+}
+
+func (s *Service) permImpersonate() string {
+	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.Impersonate) != "" {
+		return strings.TrimSpace(s.cfg.Permissions.Impersonate)
+	}
+	return PermissionImpersonate
+}
+
+func (s *Service) effectiveTTL(ctx context.Context, tenantID string) TTLPolicy {
+	p := TTLPolicy{
+		AccessTTL:   s.cfg.AccessTTL,
+		RefreshTTL:  s.cfg.RefreshTTL,
+		SessionTTL:  s.cfg.SessionTTL,
+		IdleTimeout: s.cfg.IdleTimeout,
+	}
+	if s.cfg.TTLResolver != nil {
+		dyn := s.cfg.TTLResolver(ctx, tenantID)
+		if dyn.AccessTTL > 0 {
+			p.AccessTTL = dyn.AccessTTL
+		}
+		if dyn.RefreshTTL > 0 {
+			p.RefreshTTL = dyn.RefreshTTL
+		}
+		if dyn.SessionTTL > 0 {
+			p.SessionTTL = dyn.SessionTTL
+		}
+		if dyn.IdleTimeout > 0 {
+			p.IdleTimeout = dyn.IdleTimeout
+		}
+	}
+	return p
+}
+
+func (s *Service) isSessionIdleExpired(sess Session, now time.Time, idleTimeout time.Duration) bool {
+	return idleTimeout > 0 && now.Sub(sess.LastSeenAt) > idleTimeout
+}
+
+func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.Time) {
+	if now.Sub(sess.LastSeenAt) >= s.cfg.SessionTouchInterval {
+		_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
+	}
+}
+
+func (s *Service) resolveInitialState(override AccountState) (AccountState, error) {
+	switch override {
+	case "":
+		if s.cfg.RequireApproval {
+			return StatePending, nil
+		}
+		return StateActive, nil
+	case StateActive, StatePending:
+		return override, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported initial account state %q", ErrInvalid, override)
+	}
+}
+
 func (s *Service) uniquenessScope(tenantID string) string {
 	if s.cfg.Uniqueness == UniquenessGlobal {
 		return "__global__"
@@ -156,24 +243,38 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	if err != nil || acc.State != StateActive {
 		return ErrAccountSuspended
 	}
-	if claims.AccountRevision > 0 && acc.Revision != claims.AccountRevision {
-		return ErrSessionRevoked
-	}
 	if claims.Actor != nil && claims.Actor.Kind == secid.PrincipalUser {
 		actorAcc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Actor.ID)
 		if err != nil || actorAcc.State != StateActive {
 			return ErrAccountSuspended
 		}
 	}
-	if claims.SessionID != "" {
-		sess, err := s.cfg.Store.GetSession(ctx, claims.TenantID, claims.SessionID)
-		if err != nil || sess.Revoked || !sess.ExpiresAt.After(s.now()) {
+	if claims.SessionID == "" {
+		if claims.AccountRevision > 0 && acc.Revision != claims.AccountRevision {
 			return ErrSessionRevoked
 		}
-		if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
-			return ErrSessionRevoked
-		}
+		return nil
 	}
+	if claims.AccountRevision > acc.Revision {
+		return ErrSessionRevoked
+	}
+	now := s.now()
+	sess, err := s.cfg.Store.GetSession(ctx, claims.TenantID, claims.SessionID)
+	if err != nil || sess.AccountID != claims.Subject || sess.Revoked || !sess.ExpiresAt.After(now) {
+		return ErrSessionRevoked
+	}
+	if sess.AccountRevision > 0 {
+		if sess.AccountRevision != acc.Revision {
+			return ErrSessionRevoked
+		}
+	} else if claims.AccountRevision > 0 && acc.Revision != claims.AccountRevision {
+		return ErrSessionRevoked
+	}
+	ttl := s.effectiveTTL(ctx, claims.TenantID)
+	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
+		return ErrSessionRevoked
+	}
+	s.maybeTouchSession(ctx, sess, now)
 	return nil
 }
 
@@ -217,8 +318,13 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if ctx == nil || strings.TrimSpace(sessionToken) == "" {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
+	now := s.now()
 	sess, err := s.cfg.Store.GetSessionByTokenHash(ctx, hashOpaqueToken(sessionToken))
-	if err != nil || sess.Revoked || !sess.ExpiresAt.After(s.now()) {
+	if err != nil || sess.Revoked || !sess.ExpiresAt.After(now) {
+		return Session{}, Account{}, ErrSessionRevoked
+	}
+	ttl := s.effectiveTTL(ctx, sess.TenantID)
+	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
 	acc, err := s.cfg.Store.GetAccount(ctx, sess.TenantID, sess.AccountID)
@@ -228,14 +334,34 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
+	s.maybeTouchSession(ctx, sess, now)
 	return sess, acc, nil
 }
 
-func validateEmailAndUsername(rawEmail, rawUsername string) (string, string, error) {
+func validateEmailFormat(rawEmail string) (string, error) {
 	email := strings.ToLower(strings.TrimSpace(rawEmail))
 	at := strings.IndexByte(email, '@')
 	if email == "" || len(email) > 254 || strings.ContainsAny(email, " \t\r\n") || at <= 0 || at >= len(email)-1 || strings.LastIndexByte(email, '@') != at {
-		return "", "", fmt.Errorf("%w: invalid email", ErrInvalid)
+		return "", fmt.Errorf("%w: invalid email", ErrInvalid)
+	}
+	return email, nil
+}
+
+func validateEmailAndUsername(rawEmail, rawUsername string, allowOptionalEmail bool) (string, string, error) {
+	trimmedEmail := strings.TrimSpace(rawEmail)
+	if trimmedEmail == "" {
+		if !allowOptionalEmail {
+			return "", "", fmt.Errorf("%w: invalid email", ErrInvalid)
+		}
+		username := strings.TrimSpace(rawUsername)
+		if username == "" || len(username) > 255 || strings.ContainsAny(username, "\r\n") || strings.Contains(username, "@") {
+			return "", "", fmt.Errorf("%w: invalid username", ErrInvalid)
+		}
+		return "", username, nil
+	}
+	email, err := validateEmailFormat(trimmedEmail)
+	if err != nil {
+		return "", "", err
 	}
 	username := strings.TrimSpace(rawUsername)
 	if username == "" {
@@ -250,12 +376,17 @@ func validateEmailAndUsername(rawEmail, rawUsername string) (string, string, err
 	return email, username, nil
 }
 
-// Register creates a new user account in StateActive (or StatePending when RequireApproval is true).
+// Register creates a new user account in StateActive (or StatePending when RequireApproval is true,
+// unless req.InitialState overrides it).
 func (s *Service) Register(ctx context.Context, req RegisterRequest) (Account, error) {
-	if ctx == nil || strings.TrimSpace(req.TenantID) == "" || strings.TrimSpace(req.Email) == "" {
+	if ctx == nil || strings.TrimSpace(req.TenantID) == "" {
 		return Account{}, ErrInvalid
 	}
-	email, username, err := validateEmailAndUsername(req.Email, req.Username)
+	email, username, err := validateEmailAndUsername(req.Email, req.Username, s.cfg.AllowOptionalEmail)
+	if err != nil {
+		return Account{}, err
+	}
+	state, err := s.resolveInitialState(req.InitialState)
 	if err != nil {
 		return Account{}, err
 	}
@@ -268,10 +399,6 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (Account, e
 		return Account{}, err
 	}
 	now := s.now()
-	state := StateActive
-	if s.cfg.RequireApproval {
-		state = StatePending
-	}
 	acc := Account{
 		ID:           id,
 		TenantID:     strings.TrimSpace(req.TenantID),
@@ -385,6 +512,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 
 func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []string, mfaVerified bool, clientIP, userAgent string) (AuthTokens, error) {
 	now := s.now()
+	ttl := s.effectiveTTL(ctx, acc.TenantID)
 	sessID, err := generateID("ses")
 	if err != nil {
 		return AuthTokens{}, err
@@ -402,7 +530,7 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		ClientIP:        clientIP,
 		UserAgent:       userAgent,
 		MFAVerified:     mfaVerified,
-		ExpiresAt:       now.Add(s.cfg.SessionTTL),
+		ExpiresAt:       now.Add(ttl.SessionTTL),
 		CreatedAt:       now,
 		LastSeenAt:      now,
 	}
@@ -430,14 +558,14 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		SessionID:       sess.ID,
 		AccountRevision: acc.Revision,
 		TokenHash:       hashOpaqueToken(rtPlain),
-		ExpiresAt:       now.Add(s.cfg.RefreshTTL),
+		ExpiresAt:       now.Add(ttl.RefreshTTL),
 		CreatedAt:       now,
 	}
 	if err := s.cfg.Store.CreateRefreshToken(ctx, rt); err != nil {
 		return AuthTokens{}, err
 	}
 
-	accessExp := now.Add(s.cfg.AccessTTL)
+	accessExp := now.Add(ttl.AccessTTL)
 	accessJWT, err := s.jwt.Sign(ctx, authn.TokenClaims{
 		Subject:         acc.ID,
 		TenantID:        acc.TenantID,
@@ -503,6 +631,10 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
 		return AuthTokens{}, ErrSessionRevoked
 	}
+	ttl := s.effectiveTTL(ctx, acc.TenantID)
+	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
+		return AuthTokens{}, ErrSessionRevoked
+	}
 
 	nextID, err := generateID("rt")
 	if err != nil {
@@ -520,7 +652,7 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		SessionID:       rt.SessionID,
 		AccountRevision: acc.Revision,
 		TokenHash:       hashOpaqueToken(nextPlain),
-		ExpiresAt:       now.Add(s.cfg.RefreshTTL),
+		ExpiresAt:       now.Add(ttl.RefreshTTL),
 		CreatedAt:       now,
 	}
 	rotated, err := s.cfg.Store.MarkRefreshTokenUsedAndInsert(ctx, rt.ID, now, nextRT)
@@ -540,8 +672,9 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		}
 		return AuthTokens{}, ErrRefreshReplay
 	}
+	_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
 
-	accessExp := now.Add(s.cfg.AccessTTL)
+	accessExp := now.Add(ttl.AccessTTL)
 	amr := []string{"refresh"}
 	if sess.MFAVerified {
 		amr = append(amr, "mfa")
@@ -607,9 +740,138 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 	return updated, nil
 }
 
+// UpdateProfile updates an account's display name and optionally its email
+// (when email != nil) without bumping Account.Revision so active sessions are
+// not unexpectedly terminated.
+func (s *Service) UpdateProfile(ctx context.Context, tenantID, accountID, displayName string, email *string) (Account, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return Account{}, ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	if err != nil {
+		return Account{}, err
+	}
+	var normEmailPtr *string
+	if email != nil {
+		trimmed := strings.TrimSpace(*email)
+		if trimmed == "" {
+			if !s.cfg.AllowOptionalEmail || strings.Contains(acc.Username, "@") {
+				return Account{}, fmt.Errorf("%w: invalid email", ErrInvalid)
+			}
+			empty := ""
+			normEmailPtr = &empty
+		} else {
+			validEmail, err := validateEmailFormat(trimmed)
+			if err != nil {
+				return Account{}, err
+			}
+			normEmailPtr = &validEmail
+		}
+	}
+	updated, err := s.cfg.Store.UpdateAccountProfile(ctx, tenantID, accountID, strings.TrimSpace(displayName), normEmailPtr, s.uniquenessScope(tenantID), acc.Revision, s.now())
+	if err != nil {
+		return Account{}, err
+	}
+	s.recordEvent(ctx, tenantID, accountID, "account.updated", "", "")
+	return updated, nil
+}
+
+// AdminUpdateAccount authorizes the caller to manage accounts and updates the
+// target account's profile inside the caller's tenant.
+func (s *Service) AdminUpdateAccount(ctx context.Context, authz policy.Authorizer, accountID, displayName string, email *string) (Account, error) {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
+		return Account{}, err
+	}
+	b, _ := scope.Current(ctx)
+	return s.UpdateProfile(ctx, b.Ref.TenantID, accountID, displayName, email)
+}
+
+// DeleteAccount authorizes the caller (rejecting impersonation), runs
+// OnAccountDeleted if configured, hard-deletes the account, and triggers
+// OnSessionRevoked.
+func (s *Service) DeleteAccount(ctx context.Context, authz policy.Authorizer, accountID string) error {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
+		return err
+	}
+	if secid.IsImpersonating(ctx) {
+		return secid.ErrImpersonationDenied
+	}
+	if strings.TrimSpace(accountID) == "" {
+		return ErrInvalid
+	}
+	b, _ := scope.Current(ctx)
+	if _, err := s.cfg.Store.GetAccount(ctx, b.Ref.TenantID, accountID); err != nil {
+		return err
+	}
+	if s.cfg.OnAccountDeleted != nil {
+		if err := s.cfg.OnAccountDeleted(ctx, b.Ref.TenantID, accountID); err != nil {
+			return err
+		}
+	}
+	if err := s.cfg.Store.DeleteAccount(ctx, b.Ref.TenantID, accountID); err != nil {
+		return err
+	}
+	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.deleted", "", b.Principal.ID)
+	if s.cfg.OnSessionRevoked != nil {
+		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
+	}
+	return nil
+}
+
+// ResetPassword allows an authorized administrator (non-impersonating) to reset
+// an account's password without knowing the old password, bumping Revision and
+// revoking all active sessions and refresh tokens.
+func (s *Service) ResetPassword(ctx context.Context, authz policy.Authorizer, accountID, newPassword string) (Account, error) {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
+		return Account{}, err
+	}
+	if secid.IsImpersonating(ctx) {
+		return Account{}, secid.ErrImpersonationDenied
+	}
+	b, _ := scope.Current(ctx)
+	return s.ResetPasswordSystem(ctx, b.Ref.TenantID, accountID, newPassword)
+}
+
+// ResetPasswordSystem is the privileged maintenance entry point (for offline
+// CLIs such as admin password seeding without an HTTP session) that replaces an
+// account's password, bumps Revision, revokes all sessions and refresh tokens,
+// and triggers OnSessionRevoked. Never expose directly to unauthenticated callers.
+func (s *Service) ResetPasswordSystem(ctx context.Context, tenantID, accountID, newPassword string) (Account, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return Account{}, ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	if err != nil {
+		return Account{}, err
+	}
+	newHash, err := HashPassword(newPassword, s.cfg.PasswordParams)
+	if err != nil {
+		return Account{}, err
+	}
+	updated, err := s.cfg.Store.UpdateAccountPassword(ctx, tenantID, accountID, newHash, acc.Revision, s.now())
+	if err != nil {
+		return Account{}, err
+	}
+	if err := s.cfg.Store.RevokeAllAccountSessions(ctx, tenantID, accountID); err != nil {
+		return Account{}, err
+	}
+	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, ""); err != nil {
+		return Account{}, err
+	}
+	s.recordEvent(ctx, tenantID, accountID, "password.reset", "", "")
+	if s.cfg.OnSessionRevoked != nil {
+		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
+	}
+	return updated, nil
+}
+
 // ApproveAccount moves a pending signup account to StateActive.
 func (s *Service) ApproveAccount(ctx context.Context, authz policy.Authorizer, accountID string) (Account, error) {
-	if err := policy.Require(ctx, authz, PermissionAccountsManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return Account{}, err
 	}
 	b, _ := scope.Current(ctx)
@@ -630,7 +892,7 @@ func (s *Service) ApproveAccount(ctx context.Context, authz policy.Authorizer, a
 
 // RejectAccount rejects a pending signup account.
 func (s *Service) RejectAccount(ctx context.Context, authz policy.Authorizer, accountID, reason string) (Account, error) {
-	if err := policy.Require(ctx, authz, PermissionAccountsManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return Account{}, err
 	}
 	b, _ := scope.Current(ctx)
@@ -652,7 +914,7 @@ func (s *Service) RejectAccount(ctx context.Context, authz policy.Authorizer, ac
 // SuspendAccount immediately suspends an account, bumps its revision, and
 // revokes all active sessions and refresh tokens so suspension takes effect instantly.
 func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, accountID, reason string) (Account, error) {
-	if err := policy.Require(ctx, authz, PermissionAccountsManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return Account{}, err
 	}
 	b, _ := scope.Current(ctx)
@@ -682,7 +944,7 @@ func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, a
 
 // ActivateAccount reactivates a suspended account.
 func (s *Service) ActivateAccount(ctx context.Context, authz policy.Authorizer, accountID string) (Account, error) {
-	if err := policy.Require(ctx, authz, PermissionAccountsManage, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return Account{}, err
 	}
 	b, _ := scope.Current(ctx)
@@ -703,7 +965,7 @@ func (s *Service) ActivateAccount(ctx context.Context, authz policy.Authorizer, 
 
 // ListAccounts returns accounts in the current tenant (optionally filtered by state).
 func (s *Service) ListAccounts(ctx context.Context, authz policy.Authorizer, state AccountState) ([]Account, error) {
-	if err := policy.Require(ctx, authz, PermissionAccountsRead, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permAccountsRead(), nil); err != nil {
 		return nil, err
 	}
 	b, _ := scope.Current(ctx)
@@ -749,7 +1011,11 @@ func (s *Service) EnrollTOTP(ctx context.Context, tenantID, accountID, issuer st
 	if acc.TOTPEnabled {
 		return TOTPEnrollment{}, ErrConflict
 	}
-	enr, err := GenerateTOTPSecret(issuer, acc.Email)
+	accountLabel := acc.Email
+	if accountLabel == "" {
+		accountLabel = acc.Username
+	}
+	enr, err := GenerateTOTPSecret(issuer, accountLabel)
 	if err != nil {
 		return TOTPEnrollment{}, err
 	}
@@ -813,7 +1079,7 @@ func (s *Service) DisableTOTP(ctx context.Context, tenantID, accountID, password
 // Subject (target) and Actor (current administrator) after verifying
 // identity.impersonate permission and recording a mandatory audit entry.
 func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targetAccountID, reason string) (string, error) {
-	if err := policy.Require(ctx, authz, PermissionImpersonate, nil); err != nil {
+	if err := policy.Require(ctx, authz, s.permImpersonate(), nil); err != nil {
 		return "", err
 	}
 	if secid.IsImpersonating(ctx) {
@@ -861,13 +1127,28 @@ func (s *Service) ListSecurityEvents(ctx context.Context, tenantID, accountID st
 	return s.cfg.Store.ListSecurityEvents(ctx, tenantID, accountID, limit)
 }
 
-// CreateExternalAccount creates or binds an account authenticated via an
-// external provider (such as modules/identity/oidc) without a local password.
+// CreateExternalAccount creates an account authenticated via an external
+// provider (such as modules/identity/oidc) without a local password.
 func (s *Service) CreateExternalAccount(ctx context.Context, tenantID, email, username, displayName string) (Account, error) {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(email) == "" {
+	return s.CreateExternalAccountWithOptions(ctx, ExternalAccountRequest{
+		TenantID:    tenantID,
+		Email:       email,
+		Username:    username,
+		DisplayName: displayName,
+	})
+}
+
+// CreateExternalAccountWithOptions creates a passwordless external account with
+// optional per-request InitialState and AllowOptionalEmail support.
+func (s *Service) CreateExternalAccountWithOptions(ctx context.Context, req ExternalAccountRequest) (Account, error) {
+	if ctx == nil || strings.TrimSpace(req.TenantID) == "" {
 		return Account{}, ErrInvalid
 	}
-	normEmail, normUsername, err := validateEmailAndUsername(email, username)
+	normEmail, normUsername, err := validateEmailAndUsername(req.Email, req.Username, s.cfg.AllowOptionalEmail)
+	if err != nil {
+		return Account{}, err
+	}
+	state, err := s.resolveInitialState(req.InitialState)
 	if err != nil {
 		return Account{}, err
 	}
@@ -876,16 +1157,12 @@ func (s *Service) CreateExternalAccount(ctx context.Context, tenantID, email, us
 		return Account{}, err
 	}
 	now := s.now()
-	state := StateActive
-	if s.cfg.RequireApproval {
-		state = StatePending
-	}
 	acc := Account{
 		ID:          id,
-		TenantID:    strings.TrimSpace(tenantID),
+		TenantID:    strings.TrimSpace(req.TenantID),
 		Email:       normEmail,
 		Username:    normUsername,
-		DisplayName: strings.TrimSpace(displayName),
+		DisplayName: strings.TrimSpace(req.DisplayName),
 		State:       state,
 		Revision:    1,
 		CreatedAt:   now,

@@ -129,6 +129,10 @@ type Protocol struct {
 	Headers           HeaderNames
 	ChallengeEncoding *base64.Encoding
 	SignatureEncoding *base64.Encoding
+	// AllowPaddedBase64 permits standard '='-padded base64 inputs alongside the
+	// configured unpadded ChallengeEncoding / SignatureEncoding (URLEncoding for
+	// RawURLEncoding; StdEncoding for RawStdEncoding). Defaults to false.
+	AllowPaddedBase64 bool
 }
 
 // Effective returns a copy of p with safe framework defaults applied to empty fields.
@@ -233,10 +237,25 @@ func (p Protocol) EncodeChallenge(rawNonce []byte) string {
 	return p.Effective().ChallengeEncoding.EncodeToString(rawNonce)
 }
 
+func decodeBase64Strict(enc *base64.Encoding, allowPadded bool, raw string) ([]byte, error) {
+	b, err := enc.DecodeString(raw)
+	if err == nil || !allowPadded {
+		return b, err
+	}
+	switch enc {
+	case base64.RawURLEncoding:
+		return base64.URLEncoding.DecodeString(raw)
+	case base64.RawStdEncoding:
+		return base64.StdEncoding.DecodeString(raw)
+	default:
+		return nil, err
+	}
+}
+
 // DecodeChallenge decodes challenge and strictly requires a 32-byte nonce.
 func (p Protocol) DecodeChallenge(challenge string) ([]byte, error) {
 	ep := p.Effective()
-	raw, err := ep.ChallengeEncoding.DecodeString(strings.TrimSpace(challenge))
+	raw, err := decodeBase64Strict(ep.ChallengeEncoding, ep.AllowPaddedBase64, strings.TrimSpace(challenge))
 	if err != nil || len(raw) != challengeNonceSize {
 		return nil, ErrInvalidSig
 	}
@@ -251,7 +270,7 @@ func (p Protocol) EncodeSignature(sig []byte) string {
 // DecodeSignature decodes sigB64 and strictly requires a 64-byte Ed25519 signature.
 func (p Protocol) DecodeSignature(sigB64 string) ([]byte, error) {
 	ep := p.Effective()
-	sig, err := ep.SignatureEncoding.DecodeString(strings.TrimSpace(sigB64))
+	sig, err := decodeBase64Strict(ep.SignatureEncoding, ep.AllowPaddedBase64, strings.TrimSpace(sigB64))
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return nil, ErrInvalidSig
 	}
@@ -393,6 +412,8 @@ type Key struct {
 	RegisteredFrom        string             `json:"registered_from,omitempty"`
 	RegisteredFromTrusted bool               `json:"registered_from_trusted,omitempty"`
 	Revoked               bool               `json:"revoked"`
+	RevokedAt             *time.Time         `json:"revoked_at,omitempty"`
+	RevokeReason          string             `json:"revoke_reason,omitempty"`
 	LastUsedAt            *time.Time         `json:"last_used_at,omitempty"`
 	CreatedAt             time.Time          `json:"created_at"`
 	UpdatedAt             time.Time          `json:"updated_at"`
@@ -467,6 +488,7 @@ type Store interface {
 	ListKeys(ctx context.Context, target scope.ScopeRef, owner scope.PrincipalRef) ([]Key, error)
 	RotateKey(ctx context.Context, keyID, expectedFingerprint string, newPub []byte, newFingerprint string, now time.Time) (Key, error)
 	RevokeKey(ctx context.Context, target scope.ScopeRef, keyID string, now time.Time) error
+	RevokeKeyWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, now time.Time) error
 
 	CreateChallenge(ctx context.Context, ch Challenge) error
 	ConsumeChallenge(ctx context.Context, keyID, challenge string, now time.Time) (Challenge, error)
@@ -476,19 +498,22 @@ type Store interface {
 
 // Config configures the Public-Key Authentication Service.
 type Config struct {
-	Store                Store
-	Protocol             Protocol
-	ApprovalBaseURL      string
-	ApprovalURLBuilder   func(handle, fingerprint string) (string, error)
-	EnrollmentTTL        time.Duration
-	ConfirmTTL           time.Duration
-	PollInterval         time.Duration
-	ChallengeTTL         time.Duration
-	MaxBodyBytes         int64
-	MaxConfirmAttempts   int
-	ConfirmCodeGenerator func() (string, error)
-	Clock                func() time.Time
-	OnRevoked            func(ctx context.Context, tenantID, keyID string)
+	Store                 Store
+	Protocol              Protocol
+	ApprovalBaseURL       string
+	ApprovalURLBuilder    func(handle, fingerprint string) (string, error)
+	EnrollmentTTL         time.Duration
+	ConfirmTTL            time.Duration
+	PollInterval          time.Duration
+	ChallengeTTL          time.Duration
+	MaxBodyBytes          int64
+	MaxConfirmAttempts    int
+	ConfirmCodeGenerator  func() (string, error)
+	AllowEmptyDeviceLabel bool
+	// PermissionManage optionally overrides PermissionManage ("pubkeyauth.keys.manage").
+	PermissionManage string
+	Clock            func() time.Time
+	OnRevoked        func(ctx context.Context, tenantID, keyID string)
 }
 
 // Service implements Public-Key Challenge-Response Authentication with
@@ -547,6 +572,13 @@ func (s *Service) Protocol() Protocol {
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
 
+func (s *Service) permManage() string {
+	if p := strings.TrimSpace(s.cfg.PermissionManage); p != "" {
+		return p
+	}
+	return PermissionManage
+}
+
 func (s *Service) buildLoginURL(handle, fingerprint string) (string, error) {
 	if s.cfg.ApprovalURLBuilder != nil {
 		u, err := s.cfg.ApprovalURLBuilder(handle, fingerprint)
@@ -575,7 +607,7 @@ func (s *Service) StartEnrollment(ctx context.Context, req StartEnrollmentReques
 	req.Hostname = strings.TrimSpace(req.Hostname)
 	req.Label = strings.TrimSpace(req.Label)
 	req.RegisteredFrom = strings.TrimSpace(req.RegisteredFrom)
-	if req.TenantID == "" || len(req.PublicKey) != ed25519.PublicKeySize || (req.Hostname == "" && req.Label == "") {
+	if req.TenantID == "" || len(req.PublicKey) != ed25519.PublicKeySize || (!s.cfg.AllowEmptyDeviceLabel && req.Hostname == "" && req.Label == "") {
 		return Enrollment{}, ErrInvalid
 	}
 	handle, err := randomHex("pke", 16)
@@ -623,7 +655,7 @@ func (s *Service) authorizeUserScope(ctx context.Context, authz policy.Authorize
 		return scope.ScopeBinding{}, scope.ErrDenied
 	}
 	if authz != nil {
-		if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 			return scope.ScopeBinding{}, err
 		}
 	} else if b.Principal.Kind != secid.PrincipalUser || strings.TrimSpace(b.Principal.ID) == "" {
@@ -752,6 +784,39 @@ func (s *Service) PollEnrollment(ctx context.Context, handle string) (Enrollment
 	return e, nil
 }
 
+// GetEnrollmentForViewer returns an enrollment for an authenticated browser
+// viewer inside the same tenant. Unlike anonymous PollEnrollment, it preserves
+// ApprovedOwner and ApprovedScope so the browser UI can check whether the
+// viewer is the approver while continuing to scrub ConfirmCodeHash.
+func (s *Service) GetEnrollmentForViewer(ctx context.Context, handle string) (Enrollment, error) {
+	if s == nil || ctx == nil || strings.TrimSpace(handle) == "" {
+		return Enrollment{}, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return Enrollment{}, scope.ErrDenied
+	}
+	e, err := s.cfg.Store.GetEnrollment(ctx, strings.TrimSpace(handle))
+	if err != nil {
+		return Enrollment{}, err
+	}
+	if e.TenantID != b.Ref.TenantID {
+		return Enrollment{}, ErrNotFound
+	}
+	e.ConfirmCodeHash = ""
+	now := s.now()
+	if (e.Status == StatusPending || e.Status == StatusAwaitingConfirmation) && !e.ExpiresAt.After(now) {
+		e.Status = StatusExpired
+		e.ExpiresInSeconds = 0
+	} else if e.ExpiresAt.After(now) {
+		e.ExpiresInSeconds = max(1, int(e.ExpiresAt.Sub(now).Seconds()))
+	} else {
+		e.ExpiresInSeconds = 0
+	}
+	e.PollIntervalSeconds = max(1, int(s.cfg.PollInterval.Seconds()))
+	return e, nil
+}
+
 // ConfirmEnrollment completes RFC 10027 Request Initiation Verification when the
 // client submits the browser-displayed confirmation code.
 // On wrong code, returns *InvalidCodeError{AttemptsLeft} (wrapping ErrInvalidCode).
@@ -850,7 +915,7 @@ func (s *Service) ImportKey(ctx context.Context, authz policy.Authorizer, req Im
 	req.Hostname = strings.TrimSpace(req.Hostname)
 	req.Label = strings.TrimSpace(req.Label)
 	req.RegisteredFrom = strings.TrimSpace(req.RegisteredFrom)
-	if len(req.PublicKey) != ed25519.PublicKeySize || (req.Hostname == "" && req.Label == "") {
+	if len(req.PublicKey) != ed25519.PublicKeySize || (!s.cfg.AllowEmptyDeviceLabel && req.Hostname == "" && req.Label == "") {
 		return Key{}, ErrInvalid
 	}
 	keyID, err := randomHex("pk", 12)
@@ -941,7 +1006,7 @@ func (s *Service) VerifyChallenge(ctx context.Context, keyID, challenge, sigB64 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
-	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, challenge, s.now()); err != nil {
+	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, s.proto.EncodeChallenge(rawNonce), s.now()); err != nil {
 		return Key{}, secid.Result{}, err
 	}
 	return key, secid.Result{
@@ -1021,7 +1086,7 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Key, 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
-	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, challenge, s.now()); err != nil {
+	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, s.proto.EncodeChallenge(rawNonce), s.now()); err != nil {
 		return Key{}, secid.Result{}, err
 	}
 	return key, secid.Result{
@@ -1108,6 +1173,12 @@ func (s *Service) RotateKey(ctx context.Context, keyID string, newPub ed25519.Pu
 // challenges and signed requests fail closed. When authz is nil, only the
 // non-impersonated owner in the matching scope may self-revoke.
 func (s *Service) RevokeKey(ctx context.Context, authz policy.Authorizer, keyID string) error {
+	return s.RevokeKeyWithReason(ctx, authz, keyID, "")
+}
+
+// RevokeKeyWithReason immediately revokes keyID within the active scope,
+// recording RevokedAt and an optional non-secret revocation reason.
+func (s *Service) RevokeKeyWithReason(ctx context.Context, authz policy.Authorizer, keyID, reason string) error {
 	if s == nil || ctx == nil || strings.TrimSpace(keyID) == "" {
 		return ErrInvalid
 	}
@@ -1116,7 +1187,7 @@ func (s *Service) RevokeKey(ctx context.Context, authz policy.Authorizer, keyID 
 		return scope.ErrDenied
 	}
 	if authz != nil {
-		if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 			return err
 		}
 	} else if secid.IsImpersonating(ctx) {
@@ -1132,7 +1203,7 @@ func (s *Service) RevokeKey(ctx context.Context, authz policy.Authorizer, keyID 
 	if authz == nil && key.Owner != b.Principal {
 		return scope.ErrDenied
 	}
-	if err := s.cfg.Store.RevokeKey(ctx, b.Ref, key.ID, s.now()); err != nil {
+	if err := s.cfg.Store.RevokeKeyWithReason(ctx, b.Ref, key.ID, strings.TrimSpace(reason), s.now()); err != nil {
 		return err
 	}
 	if s.cfg.OnRevoked != nil {
@@ -1152,7 +1223,7 @@ func (s *Service) GetKey(ctx context.Context, authz policy.Authorizer, keyID str
 		return Key{}, scope.ErrDenied
 	}
 	if authz != nil {
-		if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
+		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 			return Key{}, err
 		}
 	}
@@ -1179,6 +1250,29 @@ func (s *Service) ListKeys(ctx context.Context) ([]Key, error) {
 		return nil, scope.ErrDenied
 	}
 	return s.cfg.Store.ListKeys(ctx, b.Ref, b.Principal)
+}
+
+// ListKeysForOwner lists all public keys owned by owner in the active scope.
+// Self-lookup (owner == current principal) is permitted without PermissionManage;
+// viewing another owner's keys requires authz holding PermissionManage (or the
+// overridden Config.PermissionManage).
+func (s *Service) ListKeysForOwner(ctx context.Context, authz policy.Authorizer, owner scope.PrincipalRef) ([]Key, error) {
+	if s == nil || ctx == nil || strings.TrimSpace(owner.Kind) == "" || strings.TrimSpace(owner.ID) == "" {
+		return nil, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, scope.ErrDenied
+	}
+	if owner != b.Principal {
+		if authz == nil {
+			return nil, scope.ErrDenied
+		}
+		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
+			return nil, err
+		}
+	}
+	return s.cfg.Store.ListKeys(ctx, b.Ref, owner)
 }
 
 // PruneExpiredChallenges removes expired challenge entries up to the current clock time.

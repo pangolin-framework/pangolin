@@ -376,6 +376,18 @@ func clientRotateKey(
 
 ---
 
+## v0.7.0 Additions: Revocation Metadata, Owner Queries, Approval Viewer & Base64 Compatibility
+
+:::tip[New in v0.7.0]
+`v0.7.0` adds tri-dialect migration **`4910003_pubkeyauth_revoke_meta.sql`** and full `persistence/uow` awareness in `pubkeyauth/database`:
+:::
+
+- **Revocation metadata**: `Key.RevokedAt`, `Key.RevokeReason`, and `Service.RevokeKeyWithReason(ctx, authz, keyID, reason)` (`RevokeKey` stays call-compatible).
+- **Management queries & approval viewer**: `ListKeysForOwner(ctx, authz, owner)` (self-lookup permitted without admin permission; viewing another owner requires manage permission) and `GetEnrollmentForViewer(ctx, handle)` (authenticated same-tenant viewer that scrubs `ConfirmCodeHash` while preserving `ApprovedOwner` and `ApprovedScope`).
+- **Protocol & config flexibility**: `Protocol.AllowPaddedBase64` (strictly accepts `=`-padded challenges and signatures while normalizing before single-use consumption to preserve replay protection), `Config.AllowEmptyDeviceLabel`, and `Config.PermissionManage`.
+
+---
+
 ## Common Pitfalls & Security Guardrails
 
 - **❌ Pitfall: Generating a confirmation code during `StartEnrollment` and asking the user to type it into the browser**

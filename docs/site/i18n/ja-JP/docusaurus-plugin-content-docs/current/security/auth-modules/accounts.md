@@ -220,6 +220,22 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 
 ---
 
+## v0.7.0 強化：アカウントライフサイクル、任意 Email、動的 TTL／アイドルタイムアウトと UOW 統合
+
+:::tip[New in v0.7.0]
+`v0.7.0` では 3DB 追加マイグレーション **`4910001_identity_optional_email.sql`** と `modules/identity/database` の `persistence/uow` 完全対応を追加しました（SQLite `MaxOpen(1)` でも他モジュールと同一 UOW で原子的コミット／ロールバック可能）：
+:::
+
+- **任意 Email（`Config.AllowOptionalEmail`）**：`username` のみのローカルアカウントを許可します。空 Email 時は `email_norm = NULL` として同一テナント内で複数共存でき、`EnrollTOTP` のラベルも自動で `Username` にフォールバックします。
+- **アカウントライフサイクル管理**：
+  - `UpdateProfile`／`AdminUpdateAccount`：楽観ロックで `DisplayName` と `Email` を更新しつつ **`Revision` を加算しない**ため、既存セッションを強制切断しません。
+  - `DeleteAccount`（`Config.OnAccountDeleted` コールバック付き）：代理操作を拒否し、セッション・Refresh Token・リカバリコードを連鎖削除します。
+  - `ResetPassword`（管理者向け・代理拒否）、`ResetPasswordSystem`（CLI／ブートストラップ向け）、`RegisterRequest.InitialState` および `CreateExternalAccountWithOptions`。
+- **動的 TTL・スライディングアイドルタイムアウト・スロットル更新**：`Config.TTLResolver`、`Config.IdleTimeout`、`Config.SessionTouchInterval`（既定 `30s`、読み取り専用 UOW では安全にスキップ）。
+- **カスタム権限コード（`Config.Permissions`）**：既定の `identity.accounts.*`／`identity.impersonate` を製品独自の権限コードへ上書きできます。
+
+---
+
 ## よくある落とし穴
 
 - **❌ 落とし穴：`Config.Encryptor` を設定せずに TOTP を有効化しようとする**

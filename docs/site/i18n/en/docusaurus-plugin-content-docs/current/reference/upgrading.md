@@ -8,7 +8,23 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.6.0** (earlier `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.7.0 (development)** (released `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.6.0` to `v0.7.0`: UOW Alignment, Enterprise Identity/OIDC/Policy/PubKey/API-Key & Offline Audit Verification
+
+:::tip[New in v0.7.0]
+`v0.7.0` fixes the OIDC `RequireApproval` missing `ExternalLink` bug, aligns six active DB stores with `persistence/uow` (eliminating SQLite `MaxOpen(1)` deadlocks and enabling atomic multi-store rollback), and evolves `identity.Store`, `policy.GrantStore`, `pubkeyauth.Store`, and `apikey.Store` cleanly before `v1.0.0`. All existing `3000001`–`4900002` migrations remain immutable; schema additions ship as additive tri-dialect migrations **`4910001`–`4910004`** (keeping application migrations at `5000000+`).
+:::
+
+| Area | `v0.7.0` Highlights | Upgrade Notes |
+|---|---|---|
+| **UOW-Aware DB Stores** (`identity/database`, `identity/oidc`, `pubkeyauth/database`, `apikey/database`, `keyring/database`, `settings/database`) | All six DB stores participate automatically in active `persistence/database.Current(ctx)` transactions without deadlocking SQLite `MaxOpen(1)`; `settings/database` defers cache invalidation publish until `uow.Committed` | Custom implementations of `identity.Store`, `policy.GrantStore`, `pubkeyauth.Store`, or `apikey.Store` must implement the newly added methods |
+| **Account Lifecycle & Optional Email** (`modules/identity`, `modules/identity/database`) | Adds `AllowOptionalEmail` (multi empty-email coexistence), `UpdateProfile` / `AdminUpdateAccount` (preserving `Revision`), `DeleteAccount` + `OnAccountDeleted`, `ResetPassword` / `ResetPasswordSystem`, `RegisterRequest.InitialState`, `CreateExternalAccountWithOptions`, dynamic `TTLResolver`, `IdleTimeout`, `SessionTouchInterval`, and custom `Permissions` | Apply **`4910001_identity_optional_email.sql`** (SQLite performs a safe FK-preserving 12-step rebuild) |
+| **Enterprise OIDC & Linking** (`modules/identity/oidc`) | Persists `ExternalLink` before returning `ErrAccountPending` in `CompleteUnboundCreate`; adds `AllowPrivateNetworks` / `AllowLoopback`, per-provider `CAPEM` / `InsecureSkipVerify` / `HTTPClientForProvider`, `AllowedGroups`, `RegistrationMode`, pluggable `StateStore`, `PeekLinkTicket`, `CompleteUnboundBindForAccount`, `ListAccountLinks`, and `UnbindAccountLink` | Apply **`4910002_oidc_enterprise.sql`** |
+| **Policy Role Lookups & Cascade Delete** (`security/policy`, `security/policy/database`) | Adds `GetRoleByName`, `RoleHolderCounts`, `RoleHolders`, `ListRoleAssignments`, `DeleteRoleCascade`, and `WithPermissionCodes` | Zero database migrations |
+| **PubKeyAuth, API Keys & Offline Audit** (`modules/pubkeyauth`, `modules/apikey`, `platform/audit`) | `pubkeyauth`: `RevokeKeyWithReason`, `ListKeysForOwner`, `GetEnrollmentForViewer`, `AllowPaddedBase64`, `AllowEmptyDeviceLabel`, `PermissionManage`; `apikey`: Base62 prefix/length settings integration, `RevokeWithReason`, `ListByCreator`, `AllowEmptyName`, `Permissions`; `audit`: `PreviewArchiveBefore`, `ChainReport.ArchivedThroughSeq`/`ArchivedArchiveID`, and `VerifyArchiveChain` | Apply **`4910003_pubkeyauth_revoke_meta.sql`** and **`4910004_apikey_revoke_reason.sql`** when adopting those modules; `audit` requires no migration |
 
 ---
 

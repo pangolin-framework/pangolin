@@ -167,7 +167,7 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 ## ステップ 3.5：カスタムプレフィックス・鍵長調整と `platform/settings` 連動
 
 :::tip[New in v0.7.0]
-**v0.7.0** より `modules/apikey` は業界標準の **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）形式を採用し、DB の `APIKey.Prefix` には非機密の表示ヒントとして `<prefix><random[:8]>` を保存します（DB マイグレーション不要、既発行の旧形式キーもそのまま検証可能で `Rotate` によりゼロダウンタイム移行できます）。
+**v0.7.0** より `modules/apikey` は業界標準の **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）形式を採用し、DB の `APIKey.Prefix` には非機密の表示ヒントとして `<prefix><random[:8]>` を保存します（既発行の旧形式キーもそのまま検証可能で `Rotate` によりゼロダウンタイム移行できます）。また 3DB 追加マイグレーション **`4910004_apikey_revoke_reason.sql`** と UOW 対応 `apikey/database` により、`RevokeWithReason`（`APIKey.RevokeReason` 記録）、`ListByCreator`（本人または管理者向け照会）、`Config.AllowEmptyName`、`Config.Permissions` を追加しました。
 :::
 
 - **プレフィックス規約（`ValidatePrefix`）**：既定は `"pgak_"`。1〜32 文字の ASCII で先頭は `[A-Za-z0-9]`、以降は `[A-Za-z0-9_-]` を許可します（例：`"acme_live_"`、`"sk-acme-"`）。

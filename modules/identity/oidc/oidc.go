@@ -2,13 +2,16 @@
 // independent Go sub-module isolated from the root panGOlin go.mod.
 //
 // It supports Auth-Code + PKCE (S256), dynamic provider management with
-// KeyRing envelope-encrypted client secrets, unbound-account create/bind
-// completion flows, and IdP group-to-role synchronization.
+// KeyRing envelope-encrypted client secrets, enterprise private-network &
+// per-provider CA TLS configuration, pluggable multi-replica StateStore,
+// unbound-account create/bind completion flows, and IdP group-to-role sync.
 package oidc
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -32,13 +35,22 @@ import (
 )
 
 var (
-	ErrInvalid          = errors.New("OIDC_INVALID")
-	ErrProviderNotFound = errors.New("OIDC_PROVIDER_NOT_FOUND")
-	ErrProviderDisabled = errors.New("OIDC_PROVIDER_DISABLED")
-	ErrLinkNotFound     = errors.New("OIDC_LINK_NOT_FOUND")
-	ErrStateInvalid     = errors.New("OIDC_STATE_INVALID")
-	ErrTicketInvalid    = errors.New("OIDC_LINK_TICKET_INVALID")
-	ErrConflict         = errors.New("OIDC_CONFLICT")
+	ErrInvalid              = errors.New("OIDC_INVALID")
+	ErrProviderNotFound     = errors.New("OIDC_PROVIDER_NOT_FOUND")
+	ErrProviderDisabled     = errors.New("OIDC_PROVIDER_DISABLED")
+	ErrLinkNotFound         = errors.New("OIDC_LINK_NOT_FOUND")
+	ErrStateInvalid         = errors.New("OIDC_STATE_INVALID")
+	ErrTicketInvalid        = errors.New("OIDC_LINK_TICKET_INVALID")
+	ErrConflict             = errors.New("OIDC_CONFLICT")
+	ErrGroupNotAllowed      = errors.New("OIDC_GROUP_NOT_ALLOWED")
+	ErrRegistrationDisabled = errors.New("OIDC_REGISTRATION_DISABLED")
+)
+
+const (
+	RegistrationDefault  = ""
+	RegistrationAuto     = "auto"
+	RegistrationApproval = "approval"
+	RegistrationDisabled = "disabled"
 )
 
 const (
@@ -52,20 +64,24 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 // ClientSecret is accepted on writes, encrypted at rest via EnvelopeEncryptor
 // (keyring.PurposeOIDCSecret), and omitted from JSON serialization.
 type ProviderConfig struct {
-	TenantID        string            `json:"tenant_id"`
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	IssuerURL       string            `json:"issuer_url"`
-	ClientID        string            `json:"client_id"`
-	ClientSecret    string            `json:"-"`
-	ClientSecretEnc string            `json:"-"`
-	RedirectURL     string            `json:"redirect_url"`
-	Scopes          []string          `json:"scopes"`
-	GroupClaim      string            `json:"group_claim,omitempty"`
-	GroupRoleMap    map[string]string `json:"group_role_map,omitempty"`
-	Enabled         bool              `json:"enabled"`
-	CreatedAt       time.Time         `json:"created_at"`
-	UpdatedAt       time.Time         `json:"updated_at"`
+	TenantID           string            `json:"tenant_id"`
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	IssuerURL          string            `json:"issuer_url"`
+	ClientID           string            `json:"client_id"`
+	ClientSecret       string            `json:"-"`
+	ClientSecretEnc    string            `json:"-"`
+	RedirectURL        string            `json:"redirect_url"`
+	Scopes             []string          `json:"scopes"`
+	GroupClaim         string            `json:"group_claim,omitempty"`
+	GroupRoleMap       map[string]string `json:"group_role_map,omitempty"`
+	CAPEM              string            `json:"ca_pem,omitempty"`
+	InsecureSkipVerify bool              `json:"insecure_skip_verify,omitempty"`
+	AllowedGroups      []string          `json:"allowed_groups,omitempty"`
+	RegistrationMode   string            `json:"registration_mode,omitempty"`
+	Enabled            bool              `json:"enabled"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
 }
 
 // ExternalLink maps one external IdP subject to a panGOlin account.
@@ -120,36 +136,171 @@ type CallbackResult struct {
 	Groups        []string          `json:"groups,omitempty"`
 }
 
-type authPendingState struct {
-	TenantID     string
-	ProviderID   string
-	Nonce        string
-	CodeVerifier string
-	ExpiresAt    time.Time
+// AuthState stores ephemeral CSRF state, nonce, and PKCE verifier between
+// BeginAuth and HandleCallback.
+type AuthState struct {
+	TenantID     string    `json:"tenant_id"`
+	ProviderID   string    `json:"provider_id"`
+	Nonce        string    `json:"nonce"`
+	CodeVerifier string    `json:"code_verifier"`
+	ExpiresAt    time.Time `json:"expires_at"`
 }
 
-type pendingLinkTicket struct {
-	TenantID      string
-	ProviderID    string
-	Subject       string
-	Email         string
-	EmailVerified bool
-	DisplayName   string
-	Groups        []string
-	ExpiresAt     time.Time
+// LinkTicket stores ephemeral external identity claims between HandleCallback
+// (CallbackUnbound) and CompleteUnboundCreate / CompleteUnboundBind.
+type LinkTicket struct {
+	TenantID      string    `json:"tenant_id"`
+	ProviderID    string    `json:"provider_id"`
+	Subject       string    `json:"subject"`
+	Email         string    `json:"email,omitempty"`
+	EmailVerified bool      `json:"email_verified"`
+	DisplayName   string    `json:"display_name,omitempty"`
+	Groups        []string  `json:"groups,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
+// LinkTicketInfo is the non-secret read-only preview returned by PeekLinkTicket
+// for account-linking confirmation UIs. It omits the raw external subject.
+type LinkTicketInfo struct {
+	TenantID      string    `json:"tenant_id"`
+	ProviderID    string    `json:"provider_id"`
+	Email         string    `json:"email,omitempty"`
+	EmailVerified bool      `json:"email_verified"`
+	DisplayName   string    `json:"display_name,omitempty"`
+	Groups        []string  `json:"groups,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
+// BindRequest binds a pending LinkTicket to an existing account after the caller
+// has independently authenticated account ownership (for example via password + MFA).
+type BindRequest struct {
+	TenantID       string
+	LinkTicket     string
+	AccountID      string
+	ClientIP       string
+	UserAgent      string
+	SkipEmailMatch bool
+}
+
+// StateStore persists short-lived OIDC AuthStates and LinkTickets.
+// Implementations backing multi-replica deployments (e.g. Redis) MUST ensure
+// TakeState and TakeTicket are atomic get-and-delete operations to prevent
+// concurrent replay.
+type StateStore interface {
+	PutState(ctx context.Context, state string, val AuthState) error
+	TakeState(ctx context.Context, state string) (AuthState, bool, error)
+	PutTicket(ctx context.Context, ticket string, val LinkTicket) error
+	PeekTicket(ctx context.Context, ticket string) (LinkTicket, bool, error)
+	TakeTicket(ctx context.Context, ticket string) (LinkTicket, bool, error)
+}
+
+type memoryStateStore struct {
+	mu                sync.Mutex
+	states            map[string]AuthState
+	tickets           map[string]LinkTicket
+	maxPendingStates  int
+	maxPendingTickets int
+	clock             func() time.Time
+}
+
+func newMemoryStateStore(maxStates, maxTickets int, clock func() time.Time) *memoryStateStore {
+	return &memoryStateStore{
+		states:            map[string]AuthState{},
+		tickets:           map[string]LinkTicket{},
+		maxPendingStates:  maxStates,
+		maxPendingTickets: maxTickets,
+		clock:             clock,
+	}
+}
+
+func (m *memoryStateStore) pruneLocked(now time.Time) {
+	for k, v := range m.states {
+		if !v.ExpiresAt.After(now) {
+			delete(m.states, k)
+		}
+	}
+	for k, v := range m.tickets {
+		if !v.ExpiresAt.After(now) {
+			delete(m.tickets, k)
+		}
+	}
+}
+
+func (m *memoryStateStore) PutState(_ context.Context, state string, val AuthState) error {
+	now := m.clock().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(now)
+	if len(m.states) >= m.maxPendingStates {
+		return fmt.Errorf("%w: pending auth state capacity exceeded", ErrConflict)
+	}
+	m.states[state] = val
+	return nil
+}
+
+func (m *memoryStateStore) TakeState(_ context.Context, state string) (AuthState, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	val, ok := m.states[state]
+	delete(m.states, state)
+	return val, ok, nil
+}
+
+func (m *memoryStateStore) PutTicket(_ context.Context, ticket string, val LinkTicket) error {
+	now := m.clock().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(now)
+	if len(m.tickets) >= m.maxPendingTickets {
+		return fmt.Errorf("%w: pending link ticket capacity exceeded", ErrConflict)
+	}
+	m.tickets[ticket] = val
+	return nil
+}
+
+func (m *memoryStateStore) PeekTicket(_ context.Context, ticket string) (LinkTicket, bool, error) {
+	now := m.clock().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(now)
+	val, ok := m.tickets[ticket]
+	return val, ok, nil
+}
+
+func (m *memoryStateStore) TakeTicket(_ context.Context, ticket string) (LinkTicket, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	val, ok := m.tickets[ticket]
+	delete(m.tickets, ticket)
+	return val, ok, nil
 }
 
 // Config configures the OIDC Service.
 type Config struct {
-	Store                           Store
-	Identity                        *modid.Service
-	Encryptor                       keyring.EnvelopeEncryptor
-	RoleStore                       policy.GrantStore
-	HTTPClient                      *http.Client
-	StateTTL                        time.Duration
-	TicketTTL                       time.Duration
-	MaxPendingStates                int
-	MaxPendingTickets               int
+	Store     Store
+	Identity  *modid.Service
+	Encryptor keyring.EnvelopeEncryptor
+	RoleStore policy.GrantStore
+	// StateStore optionally replaces the default in-memory state/ticket store
+	// for multi-replica deployments (e.g. Redis).
+	StateStore StateStore
+	HTTPClient *http.Client
+	// HTTPClientForProvider optionally supplies a per-provider *http.Client
+	// (taking precedence over HTTPClient and per-provider CAPEM/InsecureSkipVerify).
+	HTTPClientForProvider func(ctx context.Context, p ProviderConfig) (*http.Client, error)
+	StateTTL              time.Duration
+	TicketTTL             time.Duration
+	MaxPendingStates      int
+	MaxPendingTickets     int
+	// AllowPrivateNetworks permits HTTPS OIDC providers hosted on RFC1918,
+	// IPv6 ULA (fc00::/7), and CGNAT (100.64.0.0/10) private addresses while
+	// continuing to block link-local (including cloud metadata 169.254.169.254
+	// and fe80::/10), loopback, multicast, and unspecified addresses.
+	AllowPrivateNetworks bool
+	// AllowLoopback permits HTTPS OIDC providers on loopback addresses
+	// (127.0.0.0/8, ::1, localhost) without permitting plaintext HTTP.
+	AllowLoopback bool
+	// AllowInsecureLoopbackForTesting permits HTTP and HTTPS loopback URLs in tests.
 	AllowInsecureLoopbackForTesting bool
 	Clock                           func() time.Time
 }
@@ -157,19 +308,14 @@ type Config struct {
 // Service orchestrates OIDC Auth-Code + PKCE login, dynamic provider
 // management, unbound create/bind flows, and group-to-role sync.
 type Service struct {
-	cfg     Config
-	mu      sync.Mutex
-	states  map[string]authPendingState
-	tickets map[string]pendingLinkTicket
+	cfg        Config
+	stateStore StateStore
 }
 
 // NewService constructs an OIDC Service.
 func NewService(cfg Config) (*Service, error) {
 	if cfg.Store == nil || cfg.Identity == nil || cfg.Encryptor == nil {
 		return nil, ErrInvalid
-	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = safeHTTPClient(cfg.AllowInsecureLoopbackForTesting)
 	}
 	if cfg.StateTTL <= 0 {
 		cfg.StateTTL = 10 * time.Minute
@@ -186,31 +332,70 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = func() time.Time { return time.Now().UTC() }
 	}
+	pol := networkPolicy{
+		allowPrivateNetworks:  cfg.AllowPrivateNetworks,
+		allowLoopbackHTTPS:    cfg.AllowLoopback,
+		allowInsecureLoopback: cfg.AllowInsecureLoopbackForTesting,
+	}
+	if cfg.HTTPClient == nil {
+		cli, _, err := safeHTTPClientWithOptions(pol, "", false)
+		if err != nil {
+			return nil, err
+		}
+		cfg.HTTPClient = cli
+	}
+	st := cfg.StateStore
+	if st == nil {
+		st = newMemoryStateStore(cfg.MaxPendingStates, cfg.MaxPendingTickets, cfg.Clock)
+	}
 	return &Service{
-		cfg:     cfg,
-		states:  map[string]authPendingState{},
-		tickets: map[string]pendingLinkTicket{},
+		cfg:        cfg,
+		stateStore: st,
 	}, nil
 }
 
+type networkPolicy struct {
+	allowPrivateNetworks  bool
+	allowLoopbackHTTPS    bool
+	allowInsecureLoopback bool
+}
+
+func (s *Service) netPolicy() networkPolicy {
+	return networkPolicy{
+		allowPrivateNetworks:  s.cfg.AllowPrivateNetworks,
+		allowLoopbackHTTPS:    s.cfg.AllowLoopback,
+		allowInsecureLoopback: s.cfg.AllowInsecureLoopbackForTesting,
+	}
+}
+
 func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
+	return isAllowedRemoteIPWithPolicy(ip, networkPolicy{allowInsecureLoopback: allowLoopback})
+}
+
+func isAllowedRemoteIPWithPolicy(ip netip.Addr, pol networkPolicy) bool {
 	if !ip.IsValid() {
 		return false
 	}
 	ip = ip.Unmap()
+	// Always block link-local (including cloud metadata 169.254.169.254 and fe80::/10),
+	// multicast, and unspecified addresses regardless of network policy.
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
 	if ip.IsLoopback() {
-		return allowLoopback
+		return pol.allowLoopbackHTTPS || pol.allowInsecureLoopback
 	}
-	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
-		return false
-	}
-	if cgnatPrefix.Contains(ip) {
-		return false
+	if ip.IsPrivate() || cgnatPrefix.Contains(ip) {
+		return pol.allowPrivateNetworks
 	}
 	return true
 }
 
 func validateProviderURL(raw string, allowLoopback bool) error {
+	return validateProviderURLWithPolicy(raw, networkPolicy{allowInsecureLoopback: allowLoopback})
+}
+
+func validateProviderURLWithPolicy(raw string, pol networkPolicy) error {
 	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
 		return fmt.Errorf("%w: invalid provider url", ErrInvalid)
 	}
@@ -230,25 +415,49 @@ func validateProviderURL(raw string, allowLoopback bool) error {
 	switch scheme {
 	case "https":
 	case "http":
-		if !allowLoopback || !isLoopbackHost {
+		if !pol.allowInsecureLoopback || !isLoopbackHost {
 			return fmt.Errorf("%w: provider url must use https", ErrInvalid)
 		}
 	default:
 		return fmt.Errorf("%w: unsupported url scheme %q", ErrInvalid, u.Scheme)
 	}
-	if isLocalHost && !allowLoopback {
+	if isLocalHost && !(pol.allowLoopbackHTTPS || pol.allowInsecureLoopback) {
 		return fmt.Errorf("%w: loopback host not allowed", ErrInvalid)
 	}
-	if ipErr == nil && !isAllowedRemoteIP(ip, allowLoopback) {
+	if ipErr == nil && !isAllowedRemoteIPWithPolicy(ip, pol) {
 		return fmt.Errorf("%w: non-public ip host not allowed", ErrInvalid)
 	}
 	return nil
 }
 
 func safeHTTPClient(allowLoopback bool) *http.Client {
+	cli, _, _ := safeHTTPClientWithOptions(networkPolicy{allowInsecureLoopback: allowLoopback}, "", false)
+	return cli
+}
+
+func safeHTTPClientWithOptions(pol networkPolicy, caPEM string, insecureSkipVerify bool) (*http.Client, func(), error) {
+	var tlsCfg *tls.Config
+	trimmedCA := strings.TrimSpace(caPEM)
+	if trimmedCA != "" || insecureSkipVerify {
+		tlsCfg = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // explicitly configured per provider
+		}
+		if trimmedCA != "" {
+			pool, err := x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if !pool.AppendCertsFromPEM([]byte(trimmedCA)) {
+				return nil, nil, fmt.Errorf("%w: invalid ca_pem", ErrInvalid)
+			}
+			tlsCfg.RootCAs = pool
+		}
+	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
-		Proxy: nil,
+		Proxy:           nil,
+		TLSClientConfig: tlsCfg,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -262,7 +471,7 @@ func safeHTTPClient(allowLoopback bool) *http.Client {
 				return nil, fmt.Errorf("%w: no ips resolved for %q", ErrInvalid, host)
 			}
 			for _, ip := range ips {
-				if !isAllowedRemoteIP(ip, allowLoopback) {
+				if !isAllowedRemoteIPWithPolicy(ip, pol) {
 					return nil, fmt.Errorf("%w: blocked remote ip %s", ErrInvalid, ip)
 				}
 			}
@@ -276,15 +485,65 @@ func safeHTTPClient(allowLoopback bool) *http.Client {
 			if len(via) >= 5 {
 				return fmt.Errorf("%w: too many redirects", ErrInvalid)
 			}
-			return validateProviderURL(req.URL.String(), allowLoopback)
+			return validateProviderURLWithPolicy(req.URL.String(), pol)
 		},
+	}, tr.CloseIdleConnections, nil
+}
+
+func (s *Service) httpClientFor(ctx context.Context, p ProviderConfig) (*http.Client, func(), error) {
+	if s.cfg.HTTPClientForProvider != nil {
+		cli, err := s.cfg.HTTPClientForProvider(ctx, p)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cli == nil {
+			return nil, nil, fmt.Errorf("%w: nil http client from provider factory", ErrInvalid)
+		}
+		return cli, func() {}, nil
 	}
+	if strings.TrimSpace(p.CAPEM) != "" || p.InsecureSkipVerify {
+		return safeHTTPClientWithOptions(s.netPolicy(), p.CAPEM, p.InsecureSkipVerify)
+	}
+	return s.cfg.HTTPClient, func() {}, nil
 }
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
 
 func providerSecretAAD(tenantID, providerID string) []byte {
 	return []byte("oidc:client_secret:" + tenantID + ":" + providerID)
+}
+
+func validateRegistrationMode(mode string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case RegistrationDefault, RegistrationAuto, RegistrationApproval, RegistrationDisabled:
+		return norm, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported registration_mode %q", ErrInvalid, mode)
+	}
+}
+
+func normalizeAllowedGroups(groups []string) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(groups))
+	for _, g := range groups {
+		g = strings.TrimSpace(g)
+		if g != "" && !slices.Contains(out, g) {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func hasAllowedGroup(userGroups, allowed []string) bool {
+	for _, g := range userGroups {
+		if slices.Contains(allowed, g) {
+			return true
+		}
+	}
+	return false
 }
 
 // UpsertProvider creates or updates a dynamic OIDC provider for tenant,
@@ -296,15 +555,29 @@ func (s *Service) UpsertProvider(ctx context.Context, p ProviderConfig) (Provide
 	p.IssuerURL = strings.TrimRight(strings.TrimSpace(p.IssuerURL), "/")
 	p.ClientID = strings.TrimSpace(p.ClientID)
 	p.RedirectURL = strings.TrimSpace(p.RedirectURL)
+	p.CAPEM = strings.TrimSpace(p.CAPEM)
 	if p.TenantID == "" || p.ID == "" || p.Name == "" || p.IssuerURL == "" || p.ClientID == "" || p.RedirectURL == "" {
 		return ProviderConfig{}, ErrInvalid
 	}
-	if err := validateProviderURL(p.IssuerURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+	pol := s.netPolicy()
+	if err := validateProviderURLWithPolicy(p.IssuerURL, pol); err != nil {
 		return ProviderConfig{}, err
 	}
-	if err := validateProviderURL(p.RedirectURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+	if err := validateProviderURLWithPolicy(p.RedirectURL, pol); err != nil {
 		return ProviderConfig{}, err
 	}
+	if p.CAPEM != "" {
+		if !x509.NewCertPool().AppendCertsFromPEM([]byte(p.CAPEM)) {
+			return ProviderConfig{}, fmt.Errorf("%w: invalid ca_pem", ErrInvalid)
+		}
+	}
+	regMode, err := validateRegistrationMode(p.RegistrationMode)
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	p.RegistrationMode = regMode
+	p.AllowedGroups = normalizeAllowedGroups(p.AllowedGroups)
+
 	if len(p.Scopes) == 0 {
 		p.Scopes = []string{gooidc.ScopeOpenID, "email", "profile"}
 	} else if !slices.Contains(p.Scopes, gooidc.ScopeOpenID) {
@@ -352,6 +625,35 @@ func (s *Service) DeleteProvider(ctx context.Context, tenantID, providerID strin
 	return s.cfg.Store.DeleteProvider(ctx, tenantID, providerID)
 }
 
+// ListAccountLinks returns all external OIDC links bound to accountID in tenantID.
+func (s *Service) ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return nil, ErrInvalid
+	}
+	return s.cfg.Store.ListAccountLinks(ctx, strings.TrimSpace(tenantID), strings.TrimSpace(accountID))
+}
+
+// UnbindAccountLink verifies that (providerID, subject) belongs to accountID
+// within tenantID and deletes the external link.
+func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, providerID, subject string) error {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || strings.TrimSpace(subject) == "" {
+		return ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	providerID = strings.TrimSpace(providerID)
+	subject = strings.TrimSpace(subject)
+
+	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, subject)
+	if err != nil {
+		return err
+	}
+	if link.AccountID != accountID {
+		return scope.ErrDenied
+	}
+	return s.cfg.Store.DeleteLink(ctx, tenantID, providerID, subject)
+}
+
 // BeginAuth initiates Auth-Code + PKCE (S256) login against providerID.
 func (s *Service) BeginAuth(ctx context.Context, tenantID, providerID string) (AuthStartResult, error) {
 	p, err := s.cfg.Store.GetProvider(ctx, tenantID, providerID)
@@ -361,12 +663,18 @@ func (s *Service) BeginAuth(ctx context.Context, tenantID, providerID string) (A
 	if !p.Enabled {
 		return AuthStartResult{}, ErrProviderDisabled
 	}
-	oidcCtx := gooidc.ClientContext(ctx, s.cfg.HTTPClient)
+	cli, cleanup, err := s.httpClientFor(ctx, p)
+	if err != nil {
+		return AuthStartResult{}, err
+	}
+	defer cleanup()
+
+	oidcCtx := gooidc.ClientContext(ctx, cli)
 	provider, err := gooidc.NewProvider(oidcCtx, p.IssuerURL)
 	if err != nil {
 		return AuthStartResult{}, err
 	}
-	if err := validateProviderURL(provider.Endpoint().AuthURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+	if err := validateProviderURLWithPolicy(provider.Endpoint().AuthURL, s.netPolicy()); err != nil {
 		return AuthStartResult{}, err
 	}
 	state, err := randomToken(24)
@@ -380,20 +688,15 @@ func (s *Service) BeginAuth(ctx context.Context, tenantID, providerID string) (A
 	verifier := oauth2.GenerateVerifier()
 
 	now := s.now()
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	if len(s.states) >= s.cfg.MaxPendingStates {
-		s.mu.Unlock()
-		return AuthStartResult{}, fmt.Errorf("%w: pending auth state capacity exceeded", ErrConflict)
-	}
-	s.states[state] = authPendingState{
+	if err := s.stateStore.PutState(ctx, state, AuthState{
 		TenantID:     tenantID,
 		ProviderID:   providerID,
 		Nonce:        nonce,
 		CodeVerifier: verifier,
 		ExpiresAt:    now.Add(s.cfg.StateTTL),
+	}); err != nil {
+		return AuthStartResult{}, err
 	}
-	s.mu.Unlock()
 
 	oauthCfg := &oauth2.Config{
 		ClientID:    p.ClientID,
@@ -410,18 +713,18 @@ func (s *Service) BeginAuth(ctx context.Context, tenantID, providerID string) (A
 }
 
 // HandleCallback validates state, exchanges the authorization code with PKCE,
-// verifies the OIDC ID Token and nonce, syncs mapped group roles, and either
-// issues panGOlin tokens (if linked) or returns an unbound LinkTicket for
-// create/bind completion.
+// verifies the OIDC ID Token and nonce, enforces AllowedGroups, syncs mapped
+// group roles, and either issues panGOlin tokens (if linked) or returns an
+// unbound LinkTicket for create/bind completion.
 func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, state, code, clientIP, userAgent string) (CallbackResult, error) {
 	if strings.TrimSpace(state) == "" || strings.TrimSpace(code) == "" {
 		return CallbackResult{}, ErrStateInvalid
 	}
 	now := s.now()
-	s.mu.Lock()
-	pending, ok := s.states[state]
-	delete(s.states, state)
-	s.mu.Unlock()
+	pending, ok, err := s.stateStore.TakeState(ctx, state)
+	if err != nil {
+		return CallbackResult{}, err
+	}
 	if !ok || pending.TenantID != tenantID || pending.ProviderID != providerID || !pending.ExpiresAt.After(now) {
 		return CallbackResult{}, ErrStateInvalid
 	}
@@ -438,12 +741,18 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 		return CallbackResult{}, err
 	}
 
-	oidcCtx := gooidc.ClientContext(ctx, s.cfg.HTTPClient)
+	cli, cleanup, err := s.httpClientFor(ctx, p)
+	if err != nil {
+		return CallbackResult{}, err
+	}
+	defer cleanup()
+
+	oidcCtx := gooidc.ClientContext(ctx, cli)
 	provider, err := gooidc.NewProvider(oidcCtx, p.IssuerURL)
 	if err != nil {
 		return CallbackResult{}, err
 	}
-	if err := validateProviderURL(provider.Endpoint().TokenURL, s.cfg.AllowInsecureLoopbackForTesting); err != nil {
+	if err := validateProviderURLWithPolicy(provider.Endpoint().TokenURL, s.netPolicy()); err != nil {
 		return CallbackResult{}, err
 	}
 	oauthCfg := &oauth2.Config{
@@ -478,6 +787,10 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 	emailVerified := extractBoolClaim(rawClaims, "email_verified")
 	displayName := extractStringClaim(rawClaims, "name")
 	groups := extractStringSliceClaim(rawClaims, p.GroupClaim)
+
+	if len(p.AllowedGroups) > 0 && !hasAllowedGroup(groups, p.AllowedGroups) {
+		return CallbackResult{}, ErrGroupNotAllowed
+	}
 
 	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, idToken.Subject)
 	if err == nil {
@@ -518,13 +831,7 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 		return CallbackResult{}, err
 	}
 	ticket := "olt_" + rawTicket
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	if len(s.tickets) >= s.cfg.MaxPendingTickets {
-		s.mu.Unlock()
-		return CallbackResult{}, fmt.Errorf("%w: pending link ticket capacity exceeded", ErrConflict)
-	}
-	s.tickets[ticket] = pendingLinkTicket{
+	if err := s.stateStore.PutTicket(ctx, ticket, LinkTicket{
 		TenantID:      tenantID,
 		ProviderID:    providerID,
 		Subject:       idToken.Subject,
@@ -533,8 +840,9 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 		DisplayName:   displayName,
 		Groups:        groups,
 		ExpiresAt:     now.Add(s.cfg.TicketTTL),
+	}); err != nil {
+		return CallbackResult{}, err
 	}
-	s.mu.Unlock()
 
 	return CallbackResult{
 		Status:        CallbackUnbound,
@@ -547,10 +855,36 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 	}, nil
 }
 
-// CompleteUnboundCreate consumes linkTicket, creates a new external account,
-// persists the OIDC link, syncs group roles, and issues panGOlin tokens.
+// PeekLinkTicket returns a read-only preview of an unconsumed LinkTicket for
+// tenantID without consuming it.
+func (s *Service) PeekLinkTicket(ctx context.Context, tenantID, linkTicket string) (LinkTicketInfo, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(linkTicket) == "" {
+		return LinkTicketInfo{}, ErrTicketInvalid
+	}
+	t, ok, err := s.stateStore.PeekTicket(ctx, linkTicket)
+	if err != nil {
+		return LinkTicketInfo{}, err
+	}
+	if !ok || t.TenantID != tenantID || !t.ExpiresAt.After(s.now()) {
+		return LinkTicketInfo{}, ErrTicketInvalid
+	}
+	return LinkTicketInfo{
+		TenantID:      t.TenantID,
+		ProviderID:    t.ProviderID,
+		Email:         t.Email,
+		EmailVerified: t.EmailVerified,
+		DisplayName:   t.DisplayName,
+		Groups:        slices.Clone(t.Groups),
+		ExpiresAt:     t.ExpiresAt,
+	}, nil
+}
+
+// CompleteUnboundCreate consumes linkTicket, enforces ProviderConfig.RegistrationMode,
+// creates a new external account, persists the ExternalLink (even when the new
+// account enters StatePending), and for active accounts syncs group roles and
+// issues panGOlin tokens. Wrap in a ReadWrite UOW for cross-store atomicity.
 func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicket, username, clientIP, userAgent string) (modid.AuthTokens, modid.Account, error) {
-	t, err := s.consumeTicket(tenantID, linkTicket)
+	t, err := s.consumeTicket(ctx, tenantID, linkTicket)
 	if err != nil {
 		return modid.AuthTokens{}, modid.Account{}, err
 	}
@@ -561,12 +895,24 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 	if !p.Enabled {
 		return modid.AuthTokens{}, modid.Account{}, ErrProviderDisabled
 	}
-	acc, err := s.cfg.Identity.CreateExternalAccount(ctx, t.TenantID, t.Email, username, t.DisplayName)
+	var initialState modid.AccountState
+	switch p.RegistrationMode {
+	case RegistrationDisabled:
+		return modid.AuthTokens{}, modid.Account{}, ErrRegistrationDisabled
+	case RegistrationAuto:
+		initialState = modid.StateActive
+	case RegistrationApproval:
+		initialState = modid.StatePending
+	}
+	acc, err := s.cfg.Identity.CreateExternalAccountWithOptions(ctx, modid.ExternalAccountRequest{
+		TenantID:     t.TenantID,
+		Email:        t.Email,
+		Username:     username,
+		DisplayName:  t.DisplayName,
+		InitialState: initialState,
+	})
 	if err != nil {
 		return modid.AuthTokens{}, modid.Account{}, err
-	}
-	if acc.State != modid.StateActive {
-		return modid.AuthTokens{}, acc, modid.ErrAccountPending
 	}
 	link := ExternalLink{
 		TenantID:        t.TenantID,
@@ -578,6 +924,12 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 	}
 	if err := s.cfg.Store.CreateLink(ctx, link); err != nil {
 		return modid.AuthTokens{}, modid.Account{}, err
+	}
+	switch acc.State {
+	case modid.StatePending:
+		return modid.AuthTokens{}, acc, modid.ErrAccountPending
+	case modid.StateSuspended, modid.StateRejected:
+		return modid.AuthTokens{}, acc, modid.ErrAccountSuspended
 	}
 	if err := s.syncGroupRoles(ctx, p, link, t.Groups); err != nil {
 		return modid.AuthTokens{}, acc, err
@@ -600,11 +952,38 @@ func (s *Service) CompleteUnboundBind(ctx context.Context, tenantID, linkTicket,
 	if !ok || b.Ref.TenantID != tenantID || b.Principal.Kind != secid.PrincipalUser || b.Principal.ID != accountID {
 		return modid.AuthTokens{}, scope.ErrDenied
 	}
-	t, err := s.consumeTicket(tenantID, linkTicket)
+	return s.CompleteUnboundBindForAccount(ctx, BindRequest{
+		TenantID:       tenantID,
+		LinkTicket:     linkTicket,
+		AccountID:      accountID,
+		ClientIP:       clientIP,
+		UserAgent:      userAgent,
+		SkipEmailMatch: false,
+	})
+}
+
+// CompleteUnboundBindForAccount consumes req.LinkTicket and binds the external
+// identity to req.AccountID after the caller has independently proven ownership
+// of req.AccountID (for example via local password + MFA verification on an
+// unauthenticated account-linking page).
+//
+// Security requirement: callers MUST strongly authenticate req.AccountID before
+// calling this method, especially when SkipEmailMatch is true.
+func (s *Service) CompleteUnboundBindForAccount(ctx context.Context, req BindRequest) (modid.AuthTokens, error) {
+	if ctx == nil || strings.TrimSpace(req.TenantID) == "" || strings.TrimSpace(req.AccountID) == "" {
+		return modid.AuthTokens{}, ErrInvalid
+	}
+	if secid.IsImpersonating(ctx) {
+		return modid.AuthTokens{}, secid.ErrImpersonationDenied
+	}
+	tenantID := strings.TrimSpace(req.TenantID)
+	accountID := strings.TrimSpace(req.AccountID)
+
+	t, err := s.consumeTicket(ctx, tenantID, req.LinkTicket)
 	if err != nil {
 		return modid.AuthTokens{}, err
 	}
-	if !t.EmailVerified || strings.TrimSpace(t.Email) == "" {
+	if !req.SkipEmailMatch && (!t.EmailVerified || strings.TrimSpace(t.Email) == "") {
 		return modid.AuthTokens{}, fmt.Errorf("%w: verified external email is required to bind account", ErrInvalid)
 	}
 	p, err := s.cfg.Store.GetProvider(ctx, t.TenantID, t.ProviderID)
@@ -624,7 +1003,7 @@ func (s *Service) CompleteUnboundBind(ctx context.Context, tenantID, linkTicket,
 	case modid.StateSuspended, modid.StateRejected:
 		return modid.AuthTokens{}, modid.ErrAccountSuspended
 	}
-	if !strings.EqualFold(strings.TrimSpace(acc.Email), strings.TrimSpace(t.Email)) {
+	if !req.SkipEmailMatch && !strings.EqualFold(strings.TrimSpace(acc.Email), strings.TrimSpace(t.Email)) {
 		return modid.AuthTokens{}, scope.ErrDenied
 	}
 	link := ExternalLink{
@@ -641,17 +1020,20 @@ func (s *Service) CompleteUnboundBind(ctx context.Context, tenantID, linkTicket,
 	if err := s.syncGroupRoles(ctx, p, link, t.Groups); err != nil {
 		return modid.AuthTokens{}, err
 	}
-	return s.cfg.Identity.IssueTokensForExternalLogin(ctx, t.TenantID, accountID, t.ProviderID, clientIP, userAgent)
+	return s.cfg.Identity.IssueTokensForExternalLogin(ctx, t.TenantID, accountID, t.ProviderID, req.ClientIP, req.UserAgent)
 }
 
-func (s *Service) consumeTicket(tenantID, ticket string) (pendingLinkTicket, error) {
+func (s *Service) consumeTicket(ctx context.Context, tenantID, ticket string) (LinkTicket, error) {
+	if strings.TrimSpace(ticket) == "" {
+		return LinkTicket{}, ErrTicketInvalid
+	}
 	now := s.now()
-	s.mu.Lock()
-	t, ok := s.tickets[ticket]
-	delete(s.tickets, ticket)
-	s.mu.Unlock()
+	t, ok, err := s.stateStore.TakeTicket(ctx, ticket)
+	if err != nil {
+		return LinkTicket{}, err
+	}
 	if !ok || t.TenantID != tenantID || !t.ExpiresAt.After(now) {
-		return pendingLinkTicket{}, ErrTicketInvalid
+		return LinkTicket{}, ErrTicketInvalid
 	}
 	return t, nil
 }
@@ -712,19 +1094,6 @@ func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link Ext
 		}
 	}
 	return s.cfg.Store.UpdateLinkSyncedRoles(ctx, link.TenantID, link.ProviderID, link.ExternalSubject, desiredList)
-}
-
-func (s *Service) pruneExpiredLocked(now time.Time) {
-	for k, v := range s.states {
-		if !v.ExpiresAt.After(now) {
-			delete(s.states, k)
-		}
-	}
-	for k, v := range s.tickets {
-		if !v.ExpiresAt.After(now) {
-			delete(s.tickets, k)
-		}
-	}
 }
 
 func extractBoolClaim(claims map[string]json.RawMessage, key string) bool {

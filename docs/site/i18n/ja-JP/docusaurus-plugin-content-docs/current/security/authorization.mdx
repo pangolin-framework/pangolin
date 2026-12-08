@@ -186,6 +186,16 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 
 開発者がよくやってしまう失敗が、あるハンドラーで `"books.write"` を `"book.write"` と打ち間違え、本番公開後にボタンがずっと 403 を返して初めて気づくケースです。プロジェクトの `archguard_test.go` で `reg.Codes()` を `archguard.Config.DefinedPermissions` に渡しておけば、`go test` がすべての `policy.Require` と `.Authorize` 呼び出しを静的スキャンし、`PERMISSION_UNDEFINED` として即座に警告してくれます！
 
+### ステップ 3：v0.7.0 ロール名逆引き、一括集計、カスケード削除と管理権限コードの上書き
+
+:::tip[New in v0.7.0]
+`v0.7.0` では DB マイグレーション不要で `policy.GrantStore` と `policy.Manager` を拡張しました（`MemoryGrantStore` と UOW 対応 `security/policy/database` の双方に実装）：
+:::
+
+- **名前検索と保有者監査**：`GetRoleByName`、`RoleHolderCounts`（1 クエリでロール一覧の N+1 を解消）、`RoleHolders`、`ListRoleAssignments`。
+- **原子的カスケード削除**：`DeleteRoleCascade` は同一トランザクションでロール割当・ロール権限付与・ロール本体を一括削除します（静的システムロール保護は維持）。
+- **管理権限コードのカスタマイズ**：`policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` で既定の `permissions.read`／`permissions.manage` を上書き可能です。
+
 ## 次のステップ
 
 - プロジェクトがシンプルなマルチテナント（1 顧客 1 データ境界）の場合は、そのまま **[HTTP エントリーと監査](http-and-audit.md)** へ進み、認証・認可・トランザクション・セキュリティログを接続しましょう。

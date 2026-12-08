@@ -376,6 +376,18 @@ func clientRotateKey(
 
 ---
 
+## v0.7.0 強化：失効メタデータ、所有者別一覧、承認ビューと Base64 互換性
+
+:::tip[New in v0.7.0]
+`v0.7.0` では 3DB 追加マイグレーション **`4910003_pubkeyauth_revoke_meta.sql`** と `pubkeyauth/database` の `persistence/uow` 対応を追加しました：
+:::
+
+- **失効メタデータ**：`Key.RevokedAt`、`Key.RevokeReason`、`Service.RevokeKeyWithReason(ctx, authz, keyID, reason)`（既存の `RevokeKey` も互換維持）。
+- **管理照会と承認ビュー**：`ListKeysForOwner(ctx, authz, owner)`（本人の照会は管理権限不要、他者の照会は管理権限必須）および `GetEnrollmentForViewer(ctx, handle)`（認証済み同一テナント限定、`ConfirmCodeHash` をマスクしつつ `ApprovedOwner`／`ApprovedScope` を保持）。
+- **プロトコル・設定の柔軟性**：`Protocol.AllowPaddedBase64`（`=` パディング付きチャレンジ／署名を厳格に受け入れ、使い捨て消費前に正規化してリプレイ防御を維持）、`Config.AllowEmptyDeviceLabel`、`Config.PermissionManage`。
+
+---
+
 ## よくある落とし穴とセキュリティ指針
 
 - **❌ 落とし穴：`StartEnrollment` の時点で確認コードを発行して CLI に返し、ブラウザで入力させる**

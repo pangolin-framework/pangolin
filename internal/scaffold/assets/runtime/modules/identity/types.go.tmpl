@@ -31,6 +31,34 @@ const (
 	PermissionImpersonate    = "identity.impersonate"
 )
 
+// PermissionCodes allows overriding the default permission codes checked by
+// modules/identity Service methods. Zero-value fields fall back to the default
+// package constants.
+type PermissionCodes struct {
+	AccountsRead   string
+	AccountsManage string
+	Impersonate    string
+}
+
+// TTLPolicy configures dynamic token and session lifetimes returned by
+// Config.TTLResolver. Zero-value fields fall back to the static Config TTLs.
+type TTLPolicy struct {
+	AccessTTL   time.Duration
+	RefreshTTL  time.Duration
+	SessionTTL  time.Duration
+	IdleTimeout time.Duration
+}
+
+// ExternalAccountRequest creates a passwordless account authenticated via an
+// external identity provider (such as modules/identity/oidc).
+type ExternalAccountRequest struct {
+	TenantID     string       `json:"tenant_id"`
+	Email        string       `json:"email,omitempty"`
+	Username     string       `json:"username,omitempty"`
+	DisplayName  string       `json:"display_name,omitempty"`
+	InitialState AccountState `json:"initial_state,omitempty"`
+}
+
 // RegisterPermissions declares all modules/identity permissions in a policy.DefinitionBuilder.
 func RegisterPermissions(b *policy.DefinitionBuilder) error {
 	if b == nil {
@@ -135,6 +163,8 @@ type Store interface {
 	ListAccounts(ctx context.Context, tenantID string, state AccountState) ([]Account, error)
 	UpdateAccountState(ctx context.Context, tenantID, accountID string, state AccountState, expectedRev int64, now time.Time) (Account, error)
 	UpdateAccountPassword(ctx context.Context, tenantID, accountID, passwordHash string, expectedRev int64, now time.Time) (Account, error)
+	UpdateAccountProfile(ctx context.Context, tenantID, accountID, displayName string, email *string, uniqueScope string, expectedRev int64, now time.Time) (Account, error)
+	DeleteAccount(ctx context.Context, tenantID, accountID string) error
 
 	SetPendingTOTPSecret(ctx context.Context, tenantID, accountID, secretEnc string, now time.Time) error
 	EnableTOTP(ctx context.Context, tenantID, accountID string, step int64, recoveryHashes []string, now time.Time) error
@@ -146,6 +176,7 @@ type Store interface {
 	GetSession(ctx context.Context, tenantID, sessionID string) (Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)
 	ListSessions(ctx context.Context, tenantID, accountID string) ([]Session, error)
+	TouchSession(ctx context.Context, tenantID, sessionID string, lastSeenAt time.Time) error
 	RevokeSession(ctx context.Context, tenantID, sessionID string) error
 	RevokeOtherSessions(ctx context.Context, tenantID, accountID, keepSessionID string) error
 	RevokeAllAccountSessions(ctx context.Context, tenantID, accountID string) error

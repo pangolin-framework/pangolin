@@ -489,6 +489,16 @@ func (s *Store) UpdateRole(ctx context.Context, r policy.Role, expectedVersion i
 // DeleteRole atomically verifies the role is non-static and unassigned, removes
 // its role grants, and deletes the role.
 func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID string) error {
+	return s.deleteRoleOp(ctx, target, roleID, false)
+}
+
+// DeleteRoleCascade atomically verifies the role is non-static, deletes all
+// role assignments and role grants for roleID, and deletes the role.
+func (s *Store) DeleteRoleCascade(ctx context.Context, target scope.ScopeRef, roleID string) error {
+	return s.deleteRoleOp(ctx, target, roleID, true)
+}
+
+func (s *Store) deleteRoleOp(ctx context.Context, target scope.ScopeRef, roleID string, cascade bool) error {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return policy.ErrInvalid
 	}
@@ -500,7 +510,7 @@ func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID st
 		if err := uow.Check(ctx, true); err != nil {
 			return err
 		}
-		return s.deleteRoleWith(ctx, exec, target, roleID)
+		return s.deleteRoleWith(ctx, exec, target, roleID, cascade)
 	}
 	//archguard:allow-raw-sql reason=infrastructure permission store atomic role deletion outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -508,13 +518,13 @@ func (s *Store) DeleteRole(ctx context.Context, target scope.ScopeRef, roleID st
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.deleteRoleWith(ctx, stdExec{db: tx}, target, roleID); err != nil {
+	if err := s.deleteRoleWith(ctx, stdExec{db: tx}, target, roleID, cascade); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) deleteRoleWith(ctx context.Context, exec queryExec, target scope.ScopeRef, roleID string) error {
+func (s *Store) deleteRoleWith(ctx context.Context, exec queryExec, target scope.ScopeRef, roleID string, cascade bool) error {
 	d := s.Dialect.Effective()
 	var staticRaw any
 	selSQL := fmt.Sprintf(
@@ -538,16 +548,26 @@ func (s *Store) deleteRoleWith(ctx context.Context, exec queryExec, target scope
 		return policy.ErrStaticRole
 	}
 
-	var assignedCount int
-	cntSQL := fmt.Sprintf(
-		"SELECT COUNT(*) FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
-		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
-	)
-	if err := exec.queryRow(ctx, cntSQL, target.TenantID, target.Kind, target.ID, roleID).Scan(&assignedCount); err != nil {
-		return err
-	}
-	if assignedCount > 0 {
-		return policy.ErrRoleInUse
+	if cascade {
+		delAssignSQL := fmt.Sprintf(
+			"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
+			s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		if _, err := exec.exec(ctx, delAssignSQL, target.TenantID, target.Kind, target.ID, roleID); err != nil {
+			return err
+		}
+	} else {
+		var assignedCount int
+		cntSQL := fmt.Sprintf(
+			"SELECT COUNT(*) FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
+			s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		if err := exec.queryRow(ctx, cntSQL, target.TenantID, target.Kind, target.ID, roleID).Scan(&assignedCount); err != nil {
+			return err
+		}
+		if assignedCount > 0 {
+			return policy.ErrRoleInUse
+		}
 	}
 
 	delGrantsSQL := fmt.Sprintf(
@@ -627,6 +647,31 @@ func (s *Store) GetRole(ctx context.Context, target scope.ScopeRef, roleID strin
 		return policy.Role{}, err
 	}
 	if role.Scope != target || role.ID != roleID {
+		return policy.Role{}, policy.ErrNotFound
+	}
+	return role, nil
+}
+
+// GetRoleByName loads a single role by case-insensitive name inside target.
+func (s *Store) GetRoleByName(ctx context.Context, target scope.ScopeRef, name string) (policy.Role, error) {
+	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(name) == "" {
+		return policy.Role{}, policy.ErrInvalid
+	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return policy.Role{}, err
+	}
+	d := s.Dialect.Effective()
+	norm := strings.ToLower(strings.TrimSpace(name))
+	query := fmt.Sprintf(
+		"SELECT tenant_id, scope_kind, scope_id, role_id, name, description, is_static, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND name_norm = %s",
+		s.rolesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	role, err := scanRole(exec.queryRow(ctx, query, target.TenantID, target.Kind, target.ID, norm))
+	if err != nil {
+		return policy.Role{}, err
+	}
+	if role.Scope != target || strings.ToLower(strings.TrimSpace(role.Name)) != norm {
 		return policy.Role{}, policy.ErrNotFound
 	}
 	return role, nil
@@ -763,6 +808,124 @@ func (s *Store) PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, pri
 			continue
 		}
 		out = append(out, rid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RoleHolderCounts returns the number of assigned principals per role ID inside
+// target in a single GROUP BY query.
+func (s *Store) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error) {
+	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
+		return nil, policy.ErrInvalid
+	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"SELECT role_id, COUNT(*) FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s GROUP BY role_id",
+		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
+	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var rid string
+		var cnt int
+		if err := rows.Scan(&rid, &cnt); err != nil {
+			return nil, err
+		}
+		counts[rid] = cnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
+// RoleHolders returns all principals assigned to roleID inside target, ordered
+// by principal_kind, principal_id.
+func (s *Store) RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error) {
+	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
+		return nil, policy.ErrInvalid
+	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"SELECT principal_kind, principal_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s ORDER BY principal_kind ASC, principal_id ASC",
+		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID, roleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []scope.PrincipalRef
+	for rows.Next() {
+		var p scope.PrincipalRef
+		if err := rows.Scan(&p.Kind, &p.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListRoleAssignments returns all role assignments inside target ordered by
+// role_id, principal_kind, principal_id.
+func (s *Store) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) ([]policy.RoleAssignment, error) {
+	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
+		return nil, policy.ErrInvalid
+	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d := s.Dialect.Effective()
+	query := fmt.Sprintf(
+		"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, assigned_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY role_id ASC, principal_kind ASC, principal_id ASC",
+		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
+	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []policy.RoleAssignment
+	for rows.Next() {
+		var (
+			tid, sk, sid, pk, pid, rid string
+			assignedRaw                any
+		)
+		if err := rows.Scan(&tid, &sk, &sid, &pk, &pid, &rid, &assignedRaw); err != nil {
+			return nil, err
+		}
+		at, err := dbport.ParseTimestamp(assignedRaw)
+		if err != nil {
+			return nil, err
+		}
+		if tid != target.TenantID || sk != target.Kind || sid != target.ID {
+			continue
+		}
+		out = append(out, policy.RoleAssignment{
+			Scope:      scope.ScopeRef{TenantID: tid, Kind: sk, ID: sid},
+			Principal:  scope.PrincipalRef{Kind: pk, ID: pid},
+			RoleID:     rid,
+			AssignedAt: at,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

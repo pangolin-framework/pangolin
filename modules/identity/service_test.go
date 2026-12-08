@@ -179,15 +179,21 @@ func TestIdentityFullLifecycle(t *testing.T) {
 		t.Fatalf("reused recovery code = %v, want ErrInvalidTOTP", err)
 	}
 
-	// 6. Password change revokes other sessions (sB) while keeping sA!
+	// 6. Password change revokes other sessions (sB) while keeping sA (both SessionToken and Access JWT)!
 	if _, err := svc.ChangePassword(ctx, "t1", acc.ID, "S3cur3P@ssword!", "N3wS3cur3P@ss!", sA.SessionID, "198.51.100.1"); err != nil {
 		t.Fatalf("ChangePassword: %v", err)
 	}
 	if _, _, err := svc.VerifySession(ctx, sA.SessionToken); err != nil {
 		t.Fatalf("kept session sA revoked unexpectedly: %v", err)
 	}
+	if _, err := pipe.Authenticate(ctx, sA.AccessToken); err != nil {
+		t.Fatalf("kept session sA access JWT revoked unexpectedly: %v", err)
+	}
 	if _, _, err := svc.VerifySession(ctx, sB.SessionToken); !errors.Is(err, modid.ErrSessionRevoked) {
 		t.Fatalf("other session sB still valid after password change: %v", err)
+	}
+	if _, err := pipe.Authenticate(ctx, sB.AccessToken); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("other session sB access JWT still valid after password change: %v", err)
 	}
 
 	// 7. Impersonation mints Actor+Subject JWT and audits.

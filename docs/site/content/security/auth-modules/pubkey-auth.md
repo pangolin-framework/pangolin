@@ -376,6 +376,18 @@ func clientRotateKey(
 
 ---
 
+## v0.7.0 強化：撤銷原因與時間、管理查詢、核准視圖與 Base64 相容
+
+:::tip[New in v0.7.0]
+`v0.7.0` 透過附加跨三庫遷移 **`4910003_pubkeyauth_revoke_meta.sql`** 與 `pubkeyauth/database` UOW 交易感知，補齊企業營運與跨客戶端相容需求：
+:::
+
+- **撤銷中繼資料**：`Key.RevokedAt`、`Key.RevokeReason` 與 `Service.RevokeKeyWithReason(ctx, authz, keyID, reason)`（`RevokeKey` 維持呼叫相容）。
+- **管理查詢與瀏覽器核准視圖**：`ListKeysForOwner(ctx, authz, owner)`（自助查本人免管理權限，查他人需管理權限）與 `GetEnrollmentForViewer(ctx, handle)`（強制已認證且同租戶，自動遮罩 `ConfirmCodeHash` 同時保留 `ApprovedOwner`／`ApprovedScope`）。
+- **協定相容與設定彈性**：`Protocol.AllowPaddedBase64`（嚴格接受含 `=` 填充的 Challenge／Signature 並正規化消耗防止重放）、`Config.AllowEmptyDeviceLabel` 與 `Config.PermissionManage`（覆寫預設 `pubkeyauth.keys.manage`）。
+
+---
+
 ## 常見誤區與安全紀律
 
 - **❌ 誤區：把 `ConfirmCode` 在 `StartEnrollment` 就產生並交給 CLI，再叫使用者輸入到瀏覽器**

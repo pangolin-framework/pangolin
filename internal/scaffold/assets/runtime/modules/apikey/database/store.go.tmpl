@@ -14,6 +14,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -26,7 +27,7 @@ var migrationsMySQL embed.FS
 //go:embed migrations_sqlite/*.sql
 var migrationsSQLite embed.FS
 
-// MigrationsFor returns the API Key SQL migrations (`4500001_apikey.sql`) for engine.
+// MigrationsFor returns the API Key SQL migrations for engine.
 func MigrationsFor(engine dbport.Engine) fs.FS {
 	switch engine {
 	case dbport.EngineMySQL:
@@ -41,7 +42,9 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 	}
 }
 
-// Store persists API keys in PostgreSQL, MySQL, or SQLite.
+// Store persists API keys in PostgreSQL, MySQL, or SQLite. When called inside
+// an active persistence/uow scope, operations participate in the UOW
+// transaction via database.Current(ctx); outside a UOW they use DB directly.
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
@@ -53,6 +56,86 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 		return nil, apikey.ErrInvalid
 	}
 	return &Store{DB: db, Dialect: dialect.Effective()}, nil
+}
+
+type sqlRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdRows struct{ *sql.Rows }
+
+func (r stdRows) Close() { _ = r.Rows.Close() }
+
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryExec interface {
+	exec(ctx context.Context, query string, args ...any) (int64, error)
+	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryRow(ctx context.Context, query string, args ...any) dbport.Row
+}
+
+type uowExec struct{ ex dbport.Executor }
+
+func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.ex.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
+
+func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.ex.QueryRow(ctx, query, args...)
+}
+
+type stdExec struct{ db sqlDBLike }
+
+func (e stdExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	rows, err := e.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.db.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
+	ex, err := dbport.Current(ctx)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		return uowExec{ex: ex}, true, nil
+	}
+	if !errors.Is(err, uow.ErrRequired) {
+		return nil, false, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, false, cerr
+	}
+	return stdExec{db: s.DB}, false, nil
 }
 
 func (s *Store) table() string {
@@ -73,7 +156,7 @@ func optStr(v string) any {
 	return v
 }
 
-const apiKeyCols = "id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, last_used_at, created_at, updated_at"
+const apiKeyCols = "id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at"
 
 func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) {
 	var (
@@ -86,7 +169,7 @@ func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) 
 		&k.ID, &k.Scope.TenantID, &k.Scope.Kind, &k.Scope.ID,
 		&k.Name, &k.Prefix, &k.SecretHash, &prevHash, &prevExpRaw,
 		&k.Creator.Kind, &k.Creator.ID, &permsJSON,
-		&expRaw, &notifiedRaw, &revRaw, &lastRaw, &crtRaw, &updRaw,
+		&expRaw, &notifiedRaw, &revRaw, &k.RevokeReason, &lastRaw, &crtRaw, &updRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return apikey.APIKey{}, apikey.ErrNotFound
@@ -133,47 +216,89 @@ func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) 
 }
 
 func (s *Store) Create(ctx context.Context, k apikey.APIKey) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	permsJSON, _ := json.Marshal(k.Permissions)
 	q := fmt.Sprintf(
-		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, last_used_at, created_at, updated_at) VALUES(%s)",
-		s.table(), d.Placeholders(1, 18),
+		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at) VALUES(%s)",
+		s.table(), d.Placeholders(1, 19),
 	)
-	_, err := s.DB.ExecContext(ctx, q,
+	_, err = exec.exec(ctx, q,
 		k.ID, k.Scope.TenantID, k.Scope.Kind, k.Scope.ID,
 		k.Name, k.Prefix, k.SecretHash, optStr(k.PrevSecretHash), optTS(d, k.PrevExpiresAt),
 		k.Creator.Kind, k.Creator.ID, string(permsJSON),
-		optTS(d, k.ExpiresAt), optTS(d, k.ExpiryNotifiedAt), optTS(d, k.RevokedAt), optTS(d, k.LastUsedAt),
+		optTS(d, k.ExpiresAt), optTS(d, k.ExpiryNotifiedAt), optTS(d, k.RevokedAt), k.RevokeReason, optTS(d, k.LastUsedAt),
 		dbport.TimestampParam(d, k.CreatedAt), dbport.TimestampParam(d, k.UpdatedAt),
 	)
 	return err
 }
 
 func (s *Store) Get(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return apikey.APIKey{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	return scanAPIKey(s.DB.QueryRowContext(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
+	return scanAPIKey(exec.queryRow(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
 }
 
 func (s *Store) FindBySecretHash(ctx context.Context, secretHash string) (apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return apikey.APIKey{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE secret_hash = %s OR prev_secret_hash = %s",
 		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2),
 	)
-	return scanAPIKey(s.DB.QueryRowContext(ctx, q, secretHash, secretHash))
+	return scanAPIKey(exec.queryRow(ctx, q, secretHash, secretHash))
 }
 
 func (s *Store) List(ctx context.Context, target scope.ScopeRef) ([]apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY created_at DESC, id ASC",
 		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	rows, err := s.DB.QueryContext(ctx, q, target.TenantID, target.Kind, target.ID)
+	rows, err := exec.query(ctx, q, target.TenantID, target.Kind, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []apikey.APIKey
+	for rows.Next() {
+		k, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND creator_kind = %s AND creator_id = %s ORDER BY created_at DESC, id ASC",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	rows, err := exec.query(ctx, q, target.TenantID, target.Kind, target.ID, creator.Kind, creator.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +315,10 @@ func (s *Store) List(ctx context.Context, target scope.ScopeRef) ([]apikey.APIKe
 }
 
 func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return apikey.APIKey{}, err
+	}
 	d := s.Dialect.Effective()
 	tsNow := dbport.TimestampParam(d, now)
 	q := fmt.Sprintf(
@@ -198,14 +327,14 @@ func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expect
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9), d.Placeholder(10), d.Placeholder(11),
 	)
-	res, err := s.DB.ExecContext(ctx, q,
+	n, err := exec.exec(ctx, q,
 		newPrefix, newSecretHash, optStr(prevSecretHash), optTS(d, prevExpiresAt), tsNow,
 		target.TenantID, target.Kind, target.ID, keyID, expectedSecretHash, tsNow,
 	)
 	if err != nil {
 		return apikey.APIKey{}, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		cur, err := s.Get(ctx, target, keyID)
 		if err != nil {
 			return apikey.APIKey{}, err
@@ -222,19 +351,27 @@ func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expect
 }
 
 func (s *Store) Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET revoked_at = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND revoked_at IS NULL",
-		s.table(),
-		d.Placeholder(1), d.Placeholder(2),
-		d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-	)
-	ts := dbport.TimestampParam(d, at)
-	res, err := s.DB.ExecContext(ctx, q, ts, ts, target.TenantID, target.Kind, target.ID, keyID)
+	return s.RevokeWithReason(ctx, target, keyID, "", at)
+}
+
+func (s *Store) RevokeWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, at time.Time) error {
+	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET revoked_at = %s, revoke_reason = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND revoked_at IS NULL",
+		s.table(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+	)
+	ts := dbport.TimestampParam(d, at)
+	n, err := exec.exec(ctx, q, ts, reason, ts, target.TenantID, target.Kind, target.ID, keyID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		if _, err := s.Get(ctx, target, keyID); err != nil {
 			return err
 		}
@@ -243,23 +380,37 @@ func (s *Store) Revoke(ctx context.Context, target scope.ScopeRef, keyID string,
 }
 
 func (s *Store) TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	// Best-effort touch must not fail or poison a read-only UOW.
+	if inUOW {
+		if sc, ok := uow.Current(ctx); ok && sc.Options().Mode != uow.ReadWrite {
+			return nil
+		}
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET last_used_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	_, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
+	_, err = exec.exec(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
 	return err
 }
 
 func (s *Store) ListExpiringUnnotified(ctx context.Context, target scope.ScopeRef, now, cutoff time.Time) ([]apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND revoked_at IS NULL AND expiry_notified_at IS NULL AND expires_at IS NOT NULL AND expires_at > %s AND expires_at <= %s ORDER BY expires_at ASC",
 		apiKeyCols, s.table(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	rows, err := s.DB.QueryContext(ctx, q, target.TenantID, target.Kind, target.ID, dbport.TimestampParam(d, now), dbport.TimestampParam(d, cutoff))
+	rows, err := exec.query(ctx, q, target.TenantID, target.Kind, target.ID, dbport.TimestampParam(d, now), dbport.TimestampParam(d, cutoff))
 	if err != nil {
 		return nil, err
 	}
@@ -276,16 +427,20 @@ func (s *Store) ListExpiringUnnotified(ctx context.Context, target scope.ScopeRe
 }
 
 func (s *Store) MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET expiry_notified_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND expiry_notified_at IS NULL AND revoked_at IS NULL",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	res, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
+	n, err := exec.exec(ctx, q, dbport.TimestampParam(d, at), target.TenantID, target.Kind, target.ID, keyID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		if _, err := s.Get(ctx, target, keyID); err != nil {
 			return err
 		}
@@ -297,12 +452,16 @@ func (s *Store) MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, k
 // ReleaseExpiryNotificationClaim clears expiry_notified_at when the caller's
 // OnExpiring hook fails, matching claimedAt so another worker's claim is untouched.
 func (s *Store) ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET expiry_notified_at = NULL WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND expiry_notified_at = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	_, err := s.DB.ExecContext(ctx, q, target.TenantID, target.Kind, target.ID, keyID, dbport.TimestampParam(d, claimedAt))
+	_, err = exec.exec(ctx, q, target.TenantID, target.Kind, target.ID, keyID, dbport.TimestampParam(d, claimedAt))
 	return err
 }
 

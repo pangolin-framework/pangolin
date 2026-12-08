@@ -587,17 +587,27 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 		t.Fatalf("3rd pending ticket = %v, want ErrConflict", err)
 	}
 
-	// Critical #1: Pending account in CompleteUnboundCreate (RequireApproval=true) MUST NOT create link or sync roles!
+	// Pending account in CompleteUnboundCreate (RequireApproval=true) MUST persist the
+	// ExternalLink so admin review can inspect it and subsequent login after approval succeeds,
+	// while NOT issuing tokens or syncing roles prematurely.
 	_, pendingAcc, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "penduser", "", "")
 	if !errors.Is(err, modid.ErrAccountPending) || pendingAcc.State != modid.StatePending {
 		t.Fatalf("CompleteUnboundCreate pending = (%+v, %v), want ErrAccountPending", pendingAcc, err)
 	}
-	if _, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-t1"); !errors.Is(err, oidc.ErrLinkNotFound) {
-		t.Fatalf("pending account must NOT get link, got %v", err)
+	link, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-t1")
+	if err != nil || link.AccountID != pendingAcc.ID {
+		t.Fatalf("pending account MUST persist link, got (%+v, %v)", link, err)
 	}
 	t1Ref := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
 	if roles, _ := roleStore.PrincipalRoleIDs(ctx, t1Ref, scope.PrincipalRef{Kind: "user", ID: pendingAcc.ID}); len(roles) != 0 {
 		t.Fatalf("pending account must NOT get synced roles, got %v", roles)
+	}
+	// Re-login while still pending MUST return ErrAccountPending rather than re-entering unbound flow.
+	stPendRetry := env.beginAndCapture(t, oidcSvc, "t1", "idp1")
+	env.sub = "sub-t1"
+	env.email = "t1@example.com"
+	if _, err := oidcSvc.HandleCallback(ctx, "t1", "idp1", stPendRetry.State, "c-retry", "", ""); !errors.Is(err, modid.ErrAccountPending) {
+		t.Fatalf("pending re-login = %v, want ErrAccountPending", err)
 	}
 
 	// Nonce mismatch, missing id_token, empty state/code, invalid ticket error paths.

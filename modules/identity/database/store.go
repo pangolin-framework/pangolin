@@ -15,6 +15,7 @@ import (
 
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
 
 //go:embed migrations_postgres/*.sql
@@ -43,7 +44,9 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 }
 
 // Store persists accounts, sessions, refresh token families, TOTP recovery
-// codes, and security events in PostgreSQL, MySQL, or SQLite.
+// codes, and security events in PostgreSQL, MySQL, or SQLite. When called
+// inside an active persistence/uow scope, operations participate in the UOW
+// transaction via database.Current(ctx); outside a UOW they use DB directly.
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
@@ -64,6 +67,86 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 		return nil, fmt.Errorf("%w: nil *sql.DB", modid.ErrInvalid)
 	}
 	return &Store{DB: db, Dialect: dialect.Effective()}, nil
+}
+
+type sqlRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdRows struct{ *sql.Rows }
+
+func (r stdRows) Close() { _ = r.Rows.Close() }
+
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryExec interface {
+	exec(ctx context.Context, query string, args ...any) (int64, error)
+	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryRow(ctx context.Context, query string, args ...any) dbport.Row
+}
+
+type uowExec struct{ ex dbport.Executor }
+
+func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.ex.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
+
+func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.ex.QueryRow(ctx, query, args...)
+}
+
+type stdExec struct{ db sqlDBLike }
+
+func (e stdExec) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	res, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	rows, err := e.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
+	return e.db.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
+	ex, err := dbport.Current(ctx)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		return uowExec{ex: ex}, true, nil
+	}
+	if !errors.Is(err, uow.ErrRequired) {
+		return nil, false, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, false, cerr
+	}
+	return stdExec{db: s.DB}, false, nil
 }
 
 func (s *Store) accountsTable() string {
@@ -137,16 +220,28 @@ func scanAccount(scanner interface{ Scan(...any) error }) (modid.Account, error)
 	return acc, nil
 }
 
+func nullableEmailNorm(email string) any {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return nil
+	}
+	return norm
+}
+
 func (s *Store) CreateAccount(ctx context.Context, acc modid.Account, uniqueScope string) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	insSQL := fmt.Sprintf(
 		"INSERT INTO %s(id, tenant_id, unique_scope, username, username_norm, email, email_norm, display_name, state, password_hash, revision, totp_enabled, totp_secret_enc, pending_totp_secret_enc, last_totp_step, created_at, updated_at) VALUES(%s)",
 		s.accountsTable(), d.Placeholders(1, 17),
 	)
-	_, err := s.DB.ExecContext(ctx, insSQL,
+	_, err = exec.exec(ctx, insSQL,
 		acc.ID, acc.TenantID, uniqueScope,
 		acc.Username, strings.ToLower(acc.Username),
-		acc.Email, strings.ToLower(acc.Email),
+		acc.Email, nullableEmailNorm(acc.Email),
 		acc.DisplayName, string(acc.State), acc.PasswordHash,
 		acc.Revision, boolParam(d, acc.TOTPEnabled), acc.TOTPSecretEnc, acc.PendingTOTPSecretEnc, acc.LastTOTPStep,
 		dbport.TimestampParam(d, acc.CreatedAt), dbport.TimestampParam(d, acc.UpdatedAt),
@@ -161,15 +256,23 @@ func (s *Store) CreateAccount(ctx context.Context, acc modid.Account, uniqueScop
 }
 
 func (s *Store) GetAccount(ctx context.Context, tenantID, accountID string) (modid.Account, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Account{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND id = %s",
 		accountCols, s.accountsTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	return scanAccount(s.DB.QueryRowContext(ctx, q, tenantID, accountID))
+	return scanAccount(exec.queryRow(ctx, q, tenantID, accountID))
 }
 
 func (s *Store) FindAccountByIdentifier(ctx context.Context, tenantID, identifier string) (modid.Account, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Account{}, err
+	}
 	d := s.Dialect.Effective()
 	norm := strings.ToLower(strings.TrimSpace(identifier))
 	if norm == "" {
@@ -184,16 +287,20 @@ func (s *Store) FindAccountByIdentifier(ctx context.Context, tenantID, identifie
 			"SELECT %s FROM %s WHERE %s = %s",
 			accountCols, s.accountsTable(), col, d.Placeholder(1),
 		)
-		return scanAccount(s.DB.QueryRowContext(ctx, q, norm))
+		return scanAccount(exec.queryRow(ctx, q, norm))
 	}
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND %s = %s",
 		accountCols, s.accountsTable(), d.Placeholder(1), col, d.Placeholder(2),
 	)
-	return scanAccount(s.DB.QueryRowContext(ctx, q, tenantID, norm))
+	return scanAccount(exec.queryRow(ctx, q, tenantID, norm))
 }
 
 func (s *Store) ListAccounts(ctx context.Context, tenantID string, state modid.AccountState) ([]modid.Account, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	var (
 		q    string
@@ -212,7 +319,7 @@ func (s *Store) ListAccounts(ctx context.Context, tenantID string, state modid.A
 		)
 		args = []any{tenantID}
 	}
-	rows, err := s.DB.QueryContext(ctx, q, args...)
+	rows, err := exec.query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -229,16 +336,20 @@ func (s *Store) ListAccounts(ctx context.Context, tenantID string, state modid.A
 }
 
 func (s *Store) UpdateAccountState(ctx context.Context, tenantID, accountID string, state modid.AccountState, expectedRev int64, now time.Time) (modid.Account, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Account{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET state = %s, revision = revision + 1, updated_at = %s WHERE tenant_id = %s AND id = %s AND revision = %s",
 		s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	res, err := s.DB.ExecContext(ctx, q, string(state), dbport.TimestampParam(d, now), tenantID, accountID, expectedRev)
+	n, err := exec.exec(ctx, q, string(state), dbport.TimestampParam(d, now), tenantID, accountID, expectedRev)
 	if err != nil {
 		return modid.Account{}, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		if _, err := s.GetAccount(ctx, tenantID, accountID); err != nil {
 			return modid.Account{}, err
 		}
@@ -248,16 +359,20 @@ func (s *Store) UpdateAccountState(ctx context.Context, tenantID, accountID stri
 }
 
 func (s *Store) UpdateAccountPassword(ctx context.Context, tenantID, accountID, passwordHash string, expectedRev int64, now time.Time) (modid.Account, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Account{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET password_hash = %s, revision = revision + 1, updated_at = %s WHERE tenant_id = %s AND id = %s AND revision = %s",
 		s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	res, err := s.DB.ExecContext(ctx, q, passwordHash, dbport.TimestampParam(d, now), tenantID, accountID, expectedRev)
+	n, err := exec.exec(ctx, q, passwordHash, dbport.TimestampParam(d, now), tenantID, accountID, expectedRev)
 	if err != nil {
 		return modid.Account{}, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		if _, err := s.GetAccount(ctx, tenantID, accountID); err != nil {
 			return modid.Account{}, err
 		}
@@ -266,17 +381,100 @@ func (s *Store) UpdateAccountPassword(ctx context.Context, tenantID, accountID, 
 	return s.GetAccount(ctx, tenantID, accountID)
 }
 
+func (s *Store) UpdateAccountProfile(ctx context.Context, tenantID, accountID, displayName string, email *string, _ string, expectedRev int64, now time.Time) (modid.Account, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Account{}, err
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, now)
+	var (
+		q    string
+		args []any
+	)
+	if email != nil {
+		norm := strings.ToLower(strings.TrimSpace(*email))
+		if expectedRev > 0 {
+			q = fmt.Sprintf(
+				"UPDATE %s SET display_name = %s, email = %s, email_norm = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND revision = %s",
+				s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+			)
+			args = []any{displayName, norm, nullableEmailNorm(norm), ts, tenantID, accountID, expectedRev}
+		} else {
+			q = fmt.Sprintf(
+				"UPDATE %s SET display_name = %s, email = %s, email_norm = %s, updated_at = %s WHERE tenant_id = %s AND id = %s",
+				s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+			)
+			args = []any{displayName, norm, nullableEmailNorm(norm), ts, tenantID, accountID}
+		}
+	} else {
+		if expectedRev > 0 {
+			q = fmt.Sprintf(
+				"UPDATE %s SET display_name = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND revision = %s",
+				s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			)
+			args = []any{displayName, ts, tenantID, accountID, expectedRev}
+		} else {
+			q = fmt.Sprintf(
+				"UPDATE %s SET display_name = %s, updated_at = %s WHERE tenant_id = %s AND id = %s",
+				s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+			)
+			args = []any{displayName, ts, tenantID, accountID}
+		}
+	}
+	n, err := exec.exec(ctx, q, args...)
+	if err != nil {
+		if dbport.IsUniqueViolation(err) {
+			return modid.Account{}, fmt.Errorf("%w: %w", modid.ErrConflict, err)
+		}
+		return modid.Account{}, err
+	}
+	if n != 1 {
+		if _, err := s.GetAccount(ctx, tenantID, accountID); err != nil {
+			return modid.Account{}, err
+		}
+		if expectedRev > 0 {
+			return modid.Account{}, modid.ErrConflict
+		}
+	}
+	return s.GetAccount(ctx, tenantID, accountID)
+}
+
+func (s *Store) DeleteAccount(ctx context.Context, tenantID, accountID string) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"DELETE FROM %s WHERE tenant_id = %s AND id = %s",
+		s.accountsTable(), d.Placeholder(1), d.Placeholder(2),
+	)
+	n, err := exec.exec(ctx, q, tenantID, accountID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return modid.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) SetPendingTOTPSecret(ctx context.Context, tenantID, accountID, secretEnc string, now time.Time) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET pending_totp_secret_enc = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND totp_enabled = %s",
 		s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	res, err := s.DB.ExecContext(ctx, q, secretEnc, dbport.TimestampParam(d, now), tenantID, accountID, boolParam(d, false))
+	n, err := exec.exec(ctx, q, secretEnc, dbport.TimestampParam(d, now), tenantID, accountID, boolParam(d, false))
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		acc, err := s.GetAccount(ctx, tenantID, accountID)
 		if err != nil {
 			return err
@@ -289,29 +487,44 @@ func (s *Store) SetPendingTOTPSecret(ctx context.Context, tenantID, accountID, s
 }
 
 func (s *Store) EnableTOTP(ctx context.Context, tenantID, accountID string, step int64, recoveryHashes []string, now time.Time) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.enableTOTPWith(ctx, exec, tenantID, accountID, step, recoveryHashes, now)
+	}
 	d := s.Dialect.Effective()
 	defer s.lockSQLiteWrite(d)()
-	//archguard:allow-raw-sql reason=infrastructure identity store atomic TOTP activation and recovery code insertion
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic TOTP activation and recovery code insertion outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.enableTOTPWith(ctx, stdExec{db: tx}, tenantID, accountID, step, recoveryHashes, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) enableTOTPWith(ctx context.Context, exec queryExec, tenantID, accountID string, step int64, recoveryHashes []string, now time.Time) error {
+	d := s.Dialect.Effective()
 	updSQL := fmt.Sprintf(
 		"UPDATE %s SET totp_secret_enc = pending_totp_secret_enc, pending_totp_secret_enc = '', totp_enabled = %s, last_totp_step = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND totp_enabled = %s AND pending_totp_secret_enc <> ''",
 		s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	res, err := tx.ExecContext(ctx, updSQL, boolParam(d, true), step, dbport.TimestampParam(d, now), tenantID, accountID, boolParam(d, false))
+	n, err := exec.exec(ctx, updSQL, boolParam(d, true), step, dbport.TimestampParam(d, now), tenantID, accountID, boolParam(d, false))
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n != 1 {
+	if n != 1 {
 		chkSQL := fmt.Sprintf("SELECT totp_enabled FROM %s WHERE tenant_id = %s AND id = %s", s.accountsTable(), d.Placeholder(1), d.Placeholder(2))
 		var totpRaw any
-		if err := tx.QueryRowContext(ctx, chkSQL, tenantID, accountID).Scan(&totpRaw); err != nil {
+		if err := exec.queryRow(ctx, chkSQL, tenantID, accountID).Scan(&totpRaw); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return modid.ErrNotFound
 			}
@@ -323,40 +536,57 @@ func (s *Store) EnableTOTP(ctx context.Context, tenantID, accountID string, step
 		return modid.ErrInvalidTOTP
 	}
 	delSQL := fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND account_id = %s", s.recoveryTable(), d.Placeholder(1), d.Placeholder(2))
-	if _, err := tx.ExecContext(ctx, delSQL, tenantID, accountID); err != nil {
+	if _, err := exec.exec(ctx, delSQL, tenantID, accountID); err != nil {
 		return err
 	}
 	insSQL := fmt.Sprintf("INSERT INTO %s(tenant_id, account_id, code_hash, used_at) VALUES(%s)", s.recoveryTable(), d.Placeholders(1, 4))
 	for _, h := range recoveryHashes {
-		if _, err := tx.ExecContext(ctx, insSQL, tenantID, accountID, h, nil); err != nil {
+		if _, err := exec.exec(ctx, insSQL, tenantID, accountID, h, nil); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) DisableTOTP(ctx context.Context, tenantID, accountID string, now time.Time) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.disableTOTPWith(ctx, exec, tenantID, accountID, now)
+	}
 	d := s.Dialect.Effective()
 	defer s.lockSQLiteWrite(d)()
-	//archguard:allow-raw-sql reason=infrastructure identity store atomic TOTP disable and recovery code cleanup
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic TOTP disable and recovery code cleanup outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.disableTOTPWith(ctx, stdExec{db: tx}, tenantID, accountID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) disableTOTPWith(ctx context.Context, exec queryExec, tenantID, accountID string, now time.Time) error {
+	d := s.Dialect.Effective()
 	updSQL := fmt.Sprintf(
 		"UPDATE %s SET totp_enabled = %s, totp_secret_enc = '', pending_totp_secret_enc = '', last_totp_step = 0, updated_at = %s WHERE tenant_id = %s AND id = %s",
 		s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	res, err := tx.ExecContext(ctx, updSQL, boolParam(d, false), dbport.TimestampParam(d, now), tenantID, accountID)
+	n, err := exec.exec(ctx, updSQL, boolParam(d, false), dbport.TimestampParam(d, now), tenantID, accountID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		chkSQL := fmt.Sprintf("SELECT id FROM %s WHERE tenant_id = %s AND id = %s", s.accountsTable(), d.Placeholder(1), d.Placeholder(2))
 		var id string
-		if err := tx.QueryRowContext(ctx, chkSQL, tenantID, accountID).Scan(&id); err != nil {
+		if err := exec.queryRow(ctx, chkSQL, tenantID, accountID).Scan(&id); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return modid.ErrNotFound
 			}
@@ -364,23 +594,21 @@ func (s *Store) DisableTOTP(ctx context.Context, tenantID, accountID string, now
 		}
 	}
 	delSQL := fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND account_id = %s", s.recoveryTable(), d.Placeholder(1), d.Placeholder(2))
-	if _, err := tx.ExecContext(ctx, delSQL, tenantID, accountID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = exec.exec(ctx, delSQL, tenantID, accountID)
+	return err
 }
 
 func (s *Store) UpdateLastTOTPStep(ctx context.Context, tenantID, accountID string, step int64) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET last_totp_step = %s WHERE tenant_id = %s AND id = %s AND totp_enabled = %s AND last_totp_step < %s",
 		s.accountsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	res, err := s.DB.ExecContext(ctx, q, step, tenantID, accountID, boolParam(d, true), step)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
+	n, err := exec.exec(ctx, q, step, tenantID, accountID, boolParam(d, true), step)
 	if err != nil {
 		return err
 	}
@@ -394,16 +622,16 @@ func (s *Store) UpdateLastTOTPStep(ctx context.Context, tenantID, accountID stri
 }
 
 func (s *Store) ConsumeRecoveryCode(ctx context.Context, tenantID, accountID, codeHash string, now time.Time) (bool, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return false, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET used_at = %s WHERE tenant_id = %s AND account_id = %s AND code_hash = %s AND used_at IS NULL",
 		s.recoveryTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	res, err := s.DB.ExecContext(ctx, q, dbport.TimestampParam(d, now), tenantID, accountID, codeHash)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
+	n, err := exec.exec(ctx, q, dbport.TimestampParam(d, now), tenantID, accountID, codeHash)
 	return n == 1, err
 }
 
@@ -453,6 +681,10 @@ func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error)
 }
 
 func (s *Store) CreateSession(ctx context.Context, sess modid.Session) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	accRev := sess.AccountRevision
 	if accRev <= 0 {
@@ -462,7 +694,7 @@ func (s *Store) CreateSession(ctx context.Context, sess modid.Session) error {
 		"INSERT INTO %s(id, tenant_id, account_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, expires_at, created_at, last_seen_at) VALUES(%s)",
 		s.sessionsTable(), d.Placeholders(1, 12),
 	)
-	_, err := s.DB.ExecContext(ctx, q,
+	_, err = exec.exec(ctx, q,
 		sess.ID, sess.TenantID, sess.AccountID, accRev, sess.TokenHash,
 		sess.ClientIP, sess.UserAgent, boolParam(d, sess.Revoked), boolParam(d, sess.MFAVerified),
 		dbport.TimestampParam(d, sess.ExpiresAt),
@@ -473,30 +705,42 @@ func (s *Store) CreateSession(ctx context.Context, sess modid.Session) error {
 }
 
 func (s *Store) GetSession(ctx context.Context, tenantID, sessionID string) (modid.Session, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Session{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND id = %s",
 		sessionCols, s.sessionsTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	return scanSession(s.DB.QueryRowContext(ctx, q, tenantID, sessionID))
+	return scanSession(exec.queryRow(ctx, q, tenantID, sessionID))
 }
 
 func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenHash string) (modid.Session, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.Session{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE token_hash = %s",
 		sessionCols, s.sessionsTable(), d.Placeholder(1),
 	)
-	return scanSession(s.DB.QueryRowContext(ctx, q, tokenHash))
+	return scanSession(exec.queryRow(ctx, q, tokenHash))
 }
 
 func (s *Store) ListSessions(ctx context.Context, tenantID, accountID string) ([]modid.Session, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY created_at DESC, id ASC",
 		sessionCols, s.sessionsTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	rows, err := s.DB.QueryContext(ctx, q, tenantID, accountID)
+	rows, err := exec.query(ctx, q, tenantID, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -512,28 +756,65 @@ func (s *Store) ListSessions(ctx context.Context, tenantID, accountID string) ([
 	return out, rows.Err()
 }
 
+func (s *Store) TouchSession(ctx context.Context, tenantID, sessionID string, lastSeenAt time.Time) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	// Best-effort touch must not fail or poison a read-only UOW.
+	if inUOW {
+		if sc, ok := uow.Current(ctx); ok && sc.Options().Mode != uow.ReadWrite {
+			return nil
+		}
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET last_seen_at = %s WHERE tenant_id = %s AND id = %s AND revoked = %s",
+		s.sessionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	_, err = exec.exec(ctx, q, dbport.TimestampParam(d, lastSeenAt), tenantID, sessionID, boolParam(d, false))
+	return err
+}
+
 func (s *Store) RevokeSession(ctx context.Context, tenantID, sessionID string) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.revokeSessionWith(ctx, exec, tenantID, sessionID)
+	}
 	d := s.Dialect.Effective()
 	defer s.lockSQLiteWrite(d)()
-	//archguard:allow-raw-sql reason=infrastructure identity store atomic session and refresh token revocation
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic session and refresh token revocation outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.revokeSessionWith(ctx, stdExec{db: tx}, tenantID, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) revokeSessionWith(ctx context.Context, exec queryExec, tenantID, sessionID string) error {
+	d := s.Dialect.Effective()
 	updSess := fmt.Sprintf(
 		"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND id = %s",
 		s.sessionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	res, err := tx.ExecContext(ctx, updSess, boolParam(d, true), tenantID, sessionID)
+	n, err := exec.exec(ctx, updSess, boolParam(d, true), tenantID, sessionID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		chkSQL := fmt.Sprintf("SELECT id FROM %s WHERE tenant_id = %s AND id = %s", s.sessionsTable(), d.Placeholder(1), d.Placeholder(2))
 		var id string
-		if err := tx.QueryRowContext(ctx, chkSQL, tenantID, sessionID).Scan(&id); err != nil {
+		if err := exec.queryRow(ctx, chkSQL, tenantID, sessionID).Scan(&id); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return modid.ErrNotFound
 			}
@@ -544,36 +825,46 @@ func (s *Store) RevokeSession(ctx context.Context, tenantID, sessionID string) e
 		"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND session_id = %s",
 		s.refreshTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	if _, err := tx.ExecContext(ctx, updRT, boolParam(d, true), tenantID, sessionID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = exec.exec(ctx, updRT, boolParam(d, true), tenantID, sessionID)
+	return err
 }
 
 func (s *Store) RevokeOtherSessions(ctx context.Context, tenantID, accountID, keepSessionID string) error {
-	d := s.Dialect.Effective()
 	if keepSessionID == "" {
 		return s.RevokeAllAccountSessions(ctx, tenantID, accountID)
 	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND account_id = %s AND id <> %s",
 		s.sessionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	_, err := s.DB.ExecContext(ctx, q, boolParam(d, true), tenantID, accountID, keepSessionID)
+	_, err = exec.exec(ctx, q, boolParam(d, true), tenantID, accountID, keepSessionID)
 	return err
 }
 
 func (s *Store) RevokeAllAccountSessions(ctx context.Context, tenantID, accountID string) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND account_id = %s",
 		s.sessionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	_, err := s.DB.ExecContext(ctx, q, boolParam(d, true), tenantID, accountID)
+	_, err = exec.exec(ctx, q, boolParam(d, true), tenantID, accountID)
 	return err
 }
 
 func (s *Store) CreateRefreshToken(ctx context.Context, rt modid.RefreshToken) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	accRev := rt.AccountRevision
 	if accRev <= 0 {
@@ -583,7 +874,7 @@ func (s *Store) CreateRefreshToken(ctx context.Context, rt modid.RefreshToken) e
 		"INSERT INTO %s(id, family_id, tenant_id, account_id, session_id, account_revision, token_hash, used_at, revoked, expires_at, created_at) VALUES(%s)",
 		s.refreshTable(), d.Placeholders(1, 11),
 	)
-	_, err := s.DB.ExecContext(ctx, q,
+	_, err = exec.exec(ctx, q,
 		rt.ID, rt.FamilyID, rt.TenantID, rt.AccountID, rt.SessionID, accRev, rt.TokenHash,
 		nil, boolParam(d, rt.Revoked),
 		dbport.TimestampParam(d, rt.ExpiresAt),
@@ -593,6 +884,10 @@ func (s *Store) CreateRefreshToken(ctx context.Context, rt modid.RefreshToken) e
 }
 
 func (s *Store) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (modid.RefreshToken, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return modid.RefreshToken{}, err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT id, family_id, account_id, tenant_id, session_id, account_revision, token_hash, used_at, revoked, expires_at, created_at FROM %s WHERE token_hash = %s",
@@ -603,7 +898,7 @@ func (s *Store) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (mo
 		usedRaw, revRaw    any
 		expRaw, createdRaw any
 	)
-	if err := s.DB.QueryRowContext(ctx, q, tokenHash).Scan(
+	if err := exec.queryRow(ctx, q, tokenHash).Scan(
 		&rt.ID, &rt.FamilyID, &rt.AccountID, &rt.TenantID, &rt.SessionID, &rt.AccountRevision,
 		&rt.TokenHash, &usedRaw, &revRaw, &expRaw, &createdRaw,
 	); err != nil {
@@ -638,15 +933,36 @@ func (s *Store) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (mo
 }
 
 func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string, usedAt time.Time, next modid.RefreshToken) (bool, error) {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return false, err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return false, err
+		}
+		return s.markRefreshTokenUsedAndInsertWith(ctx, exec, oldID, usedAt, next)
+	}
 	d := s.Dialect.Effective()
 	defer s.lockSQLiteWrite(d)()
-	//archguard:allow-raw-sql reason=infrastructure identity store atomic refresh token rotation with session lock
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic refresh token rotation with session lock outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	rotated, err := s.markRefreshTokenUsedAndInsertWith(ctx, stdExec{db: tx}, oldID, usedAt, next)
+	if err != nil || !rotated {
+		return rotated, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
+func (s *Store) markRefreshTokenUsedAndInsertWith(ctx context.Context, exec queryExec, oldID string, usedAt time.Time, next modid.RefreshToken) (bool, error) {
+	d := s.Dialect.Effective()
 	selOld := fmt.Sprintf(
 		"SELECT tenant_id, account_id, session_id, account_revision, used_at, revoked, expires_at FROM %s WHERE id = %s%s",
 		s.refreshTable(), d.Placeholder(1), forUpdateSuffix(d),
@@ -657,7 +973,7 @@ func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string,
 		oldUsedRaw, oldRevRaw          any
 		oldExpRaw                      any
 	)
-	if err := tx.QueryRowContext(ctx, selOld, oldID).Scan(
+	if err := exec.queryRow(ctx, selOld, oldID).Scan(
 		&tenantID, &accountID, &sessionID, &oldAccRev, &oldUsedRaw, &oldRevRaw, &oldExpRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -686,7 +1002,7 @@ func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string,
 		sessExpRaw any
 		sessAccRev int64
 	)
-	if err := tx.QueryRowContext(ctx, selSess, tenantID, sessionID).Scan(&sessRevRaw, &sessExpRaw, &sessAccRev); err != nil {
+	if err := exec.queryRow(ctx, selSess, tenantID, sessionID).Scan(&sessRevRaw, &sessExpRaw, &sessAccRev); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, modid.ErrSessionRevoked
 		}
@@ -712,7 +1028,7 @@ func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string,
 		accState string
 		accRev   int64
 	)
-	if err := tx.QueryRowContext(ctx, selAcc, tenantID, accountID).Scan(&accState, &accRev); err != nil {
+	if err := exec.queryRow(ctx, selAcc, tenantID, accountID).Scan(&accState, &accRev); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, modid.ErrAccountSuspended
 		}
@@ -729,11 +1045,7 @@ func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string,
 		"UPDATE %s SET used_at = %s WHERE id = %s AND used_at IS NULL AND revoked = %s",
 		s.refreshTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
-	res, err := tx.ExecContext(ctx, updSQL, dbport.TimestampParam(d, usedAt), oldID, boolParam(d, false))
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
+	n, err := exec.exec(ctx, updSQL, dbport.TimestampParam(d, usedAt), oldID, boolParam(d, false))
 	if err != nil {
 		return false, err
 	}
@@ -748,7 +1060,7 @@ func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string,
 		"INSERT INTO %s(id, family_id, tenant_id, account_id, session_id, account_revision, token_hash, used_at, revoked, expires_at, created_at) VALUES(%s)",
 		s.refreshTable(), d.Placeholders(1, 11),
 	)
-	if _, err := tx.ExecContext(ctx, insSQL,
+	if _, err := exec.exec(ctx, insSQL,
 		next.ID, next.FamilyID, next.TenantID, next.AccountID, next.SessionID, nextAccRev, next.TokenHash,
 		nil, boolParam(d, next.Revoked),
 		dbport.TimestampParam(d, next.ExpiresAt),
@@ -756,27 +1068,41 @@ func (s *Store) MarkRefreshTokenUsedAndInsert(ctx context.Context, oldID string,
 	); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 
 func (s *Store) RevokeRefreshFamily(ctx context.Context, familyID string) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.revokeRefreshFamilyWith(ctx, exec, familyID)
+	}
 	d := s.Dialect.Effective()
 	defer s.lockSQLiteWrite(d)()
-	//archguard:allow-raw-sql reason=infrastructure identity store atomic refresh family and session revocation
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic refresh family and session revocation outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.revokeRefreshFamilyWith(ctx, stdExec{db: tx}, familyID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) revokeRefreshFamilyWith(ctx context.Context, exec queryExec, familyID string) error {
+	d := s.Dialect.Effective()
 	selSess := fmt.Sprintf(
 		"SELECT DISTINCT tenant_id, session_id FROM %s WHERE family_id = %s",
 		s.refreshTable(), d.Placeholder(1),
 	)
-	rows, err := tx.QueryContext(ctx, selSess, familyID)
+	rows, err := exec.query(ctx, selSess, familyID)
 	if err != nil {
 		return err
 	}
@@ -785,16 +1111,16 @@ func (s *Store) RevokeRefreshFamily(ctx context.Context, familyID string) error 
 	for rows.Next() {
 		var r sessRef
 		if err := rows.Scan(&r.tenantID, &r.sessionID); err != nil {
-			_ = rows.Close()
+			rows.Close()
 			return err
 		}
 		refs = append(refs, r)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+		rows.Close()
 		return err
 	}
-	_ = rows.Close()
+	rows.Close()
 
 	for _, r := range refs {
 		if d.Engine != dbport.EngineSQLite {
@@ -803,7 +1129,7 @@ func (s *Store) RevokeRefreshFamily(ctx context.Context, familyID string) error 
 				s.sessionsTable(), d.Placeholder(1), d.Placeholder(2),
 			)
 			var lockedID string
-			if err := tx.QueryRowContext(ctx, lockSQL, r.tenantID, r.sessionID).Scan(&lockedID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if err := exec.queryRow(ctx, lockSQL, r.tenantID, r.sessionID).Scan(&lockedID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 		}
@@ -811,7 +1137,7 @@ func (s *Store) RevokeRefreshFamily(ctx context.Context, familyID string) error 
 			"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND id = %s",
 			s.sessionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		)
-		if _, err := tx.ExecContext(ctx, updSess, boolParam(d, true), r.tenantID, r.sessionID); err != nil {
+		if _, err := exec.exec(ctx, updSess, boolParam(d, true), r.tenantID, r.sessionID); err != nil {
 			return err
 		}
 	}
@@ -819,66 +1145,87 @@ func (s *Store) RevokeRefreshFamily(ctx context.Context, familyID string) error 
 		"UPDATE %s SET revoked = %s WHERE family_id = %s",
 		s.refreshTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	if _, err := tx.ExecContext(ctx, updFam, boolParam(d, true), familyID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = exec.exec(ctx, updFam, boolParam(d, true), familyID)
+	return err
 }
 
 // AdvanceSessionRevision updates an active kept session (and its unrevoked refresh
 // tokens) from expectedRev to newRev after an authenticated password change.
 func (s *Store) AdvanceSessionRevision(ctx context.Context, tenantID, accountID, sessionID string, expectedRev, newRev int64) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.advanceSessionRevisionWith(ctx, exec, tenantID, accountID, sessionID, expectedRev, newRev)
+	}
 	d := s.Dialect.Effective()
 	defer s.lockSQLiteWrite(d)()
-	//archguard:allow-raw-sql reason=infrastructure identity store atomic kept session revision advance
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic kept session revision advance outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.advanceSessionRevisionWith(ctx, stdExec{db: tx}, tenantID, accountID, sessionID, expectedRev, newRev); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) advanceSessionRevisionWith(ctx context.Context, exec queryExec, tenantID, accountID, sessionID string, expectedRev, newRev int64) error {
+	d := s.Dialect.Effective()
 	updSess := fmt.Sprintf(
 		"UPDATE %s SET account_revision = %s WHERE tenant_id = %s AND account_id = %s AND id = %s AND revoked = %s AND account_revision = %s",
 		s.sessionsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	if _, err := tx.ExecContext(ctx, updSess, newRev, tenantID, accountID, sessionID, boolParam(d, false), expectedRev); err != nil {
+	if _, err := exec.exec(ctx, updSess, newRev, tenantID, accountID, sessionID, boolParam(d, false), expectedRev); err != nil {
 		return err
 	}
 	updRT := fmt.Sprintf(
 		"UPDATE %s SET account_revision = %s WHERE tenant_id = %s AND account_id = %s AND session_id = %s AND revoked = %s AND account_revision = %s",
 		s.refreshTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	if _, err := tx.ExecContext(ctx, updRT, newRev, tenantID, accountID, sessionID, boolParam(d, false), expectedRev); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := exec.exec(ctx, updRT, newRev, tenantID, accountID, sessionID, boolParam(d, false), expectedRev)
+	return err
 }
 
 func (s *Store) RevokeAccountRefreshTokens(ctx context.Context, tenantID, accountID, keepSessionID string) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	if keepSessionID == "" {
 		q := fmt.Sprintf(
 			"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND account_id = %s",
 			s.refreshTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		)
-		_, err := s.DB.ExecContext(ctx, q, boolParam(d, true), tenantID, accountID)
+		_, err = exec.exec(ctx, q, boolParam(d, true), tenantID, accountID)
 		return err
 	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET revoked = %s WHERE tenant_id = %s AND account_id = %s AND session_id <> %s",
 		s.refreshTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	_, err := s.DB.ExecContext(ctx, q, boolParam(d, true), tenantID, accountID, keepSessionID)
+	_, err = exec.exec(ctx, q, boolParam(d, true), tenantID, accountID, keepSessionID)
 	return err
 }
 
 func (s *Store) RecordSecurityEvent(ctx context.Context, evt modid.SecurityEvent) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"INSERT INTO %s(id, tenant_id, account_id, kind, client_ip, details, created_at) VALUES(%s)",
 		s.eventsTable(), d.Placeholders(1, 7),
 	)
-	_, err := s.DB.ExecContext(ctx, q,
+	_, err = exec.exec(ctx, q,
 		evt.ID, evt.TenantID, evt.AccountID, evt.Kind, evt.ClientIP, evt.Details,
 		dbport.TimestampParam(d, evt.CreatedAt),
 	)
@@ -886,6 +1233,10 @@ func (s *Store) RecordSecurityEvent(ctx context.Context, evt modid.SecurityEvent
 }
 
 func (s *Store) ListSecurityEvents(ctx context.Context, tenantID, accountID string, limit int) ([]modid.SecurityEvent, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := s.Dialect.Effective()
 	if limit <= 0 {
 		limit = 50
@@ -907,7 +1258,7 @@ func (s *Store) ListSecurityEvents(ctx context.Context, tenantID, accountID stri
 		)
 		args = []any{tenantID, limit}
 	}
-	rows, err := s.DB.QueryContext(ctx, q, args...)
+	rows, err := exec.query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -224,6 +224,22 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 
 ---
 
+## v0.7.0 Additions: Account Lifecycle, Optional Email, Dynamic TTL / Idle Timeout & UOW Alignment
+
+:::tip[New in v0.7.0]
+`v0.7.0` adds tri-dialect migration **`4910001_identity_optional_email.sql`** and full `persistence/uow` awareness in `modules/identity/database` (enabling atomic multi-store UOW commits and rollbacks even under SQLite `MaxOpen(1)`):
+:::
+
+- **Optional email (`Config.AllowOptionalEmail`)**: Allows username-only local accounts; empty emails store `email_norm = NULL` so multiple email-less accounts coexist in the same tenant, and `EnrollTOTP` falls back to `Username` as the OTP account label.
+- **Full account lifecycle**:
+  - `UpdateProfile` / `AdminUpdateAccount`: optimistic-locked updates of `DisplayName` and `Email` **without incrementing `Revision`** so active sessions are not kicked.
+  - `DeleteAccount` (with `Config.OnAccountDeleted`): rejects impersonated callers and cascades session, refresh-token, and recovery-code cleanup.
+  - `ResetPassword` (admin, rejects impersonation), `ResetPasswordSystem` (CLI/bootstrap reset), `RegisterRequest.InitialState`, and `CreateExternalAccountWithOptions`.
+- **Dynamic TTL, sliding idle timeout & throttled touch**: `Config.TTLResolver`, `Config.IdleTimeout`, and `Config.SessionTouchInterval` (default `30s`; safely skipped inside read-only UOWs).
+- **Custom permission codes (`Config.Permissions`)**: Override default `identity.accounts.*` / `identity.impersonate` codes to fit product namespaces.
+
+---
+
 ## Common Pitfalls
 
 - **❌ Pitfall: Trying to enable TOTP without injecting `Config.Encryptor`**

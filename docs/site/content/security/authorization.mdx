@@ -186,6 +186,16 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 
 開發者最容易犯的錯，是在某支 Handler 裡把 `"books.write"` 拼成 `"book.write"`——直到上線後才發現按鈕永遠 403。只要在專案的 `archguard_test.go` 把 `reg.Codes()` 傳給 `archguard.Config.DefinedPermissions`，`go test` 就會在靜態階段掃描所有 `policy.Require` 與 `.Authorize` 呼叫並報出 `PERMISSION_UNDEFINED`！
 
+### 步驟 3：v0.7.0 角色反查、批次計數、級聯刪除與自訂管理權限碼
+
+:::tip[New in v0.7.0]
+`v0.7.0` 零遷移演進 `policy.GrantStore` 與 `policy.Manager`（`MemoryGrantStore` 與 `security/policy/database` 同步實作並完全相容 UOW）：
+:::
+
+- **名稱反查與成員稽核**：`GetRoleByName`（精確大小寫查詢）、`RoleHolderCounts`（單次聚合消除角色列表 N+1 查詢）、`RoleHolders` 與 `ListRoleAssignments`。
+- **原子級聯刪除**：`DeleteRoleCascade` 於同一交易清除該角色全部指派、角色授權與角色本體（仍保留系統靜態角色不可刪除保護）。
+- **自訂管理權限碼**：`policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` 可依應用命名空間覆寫內建 `permissions.read`／`permissions.manage`。
+
 ## 下一步
 
 - 如果你的專案是單純多租戶（一客戶一資料邊界），直接前往 **[HTTP 入口與稽核](http-and-audit.md)** 把認證、授權、交易與安全日誌串起來。
