@@ -194,6 +194,9 @@ class BaselineChecks(unittest.TestCase):
                  mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]), \
                  mock.patch.object(local_ci, "_git", return_value=merge_commit), \
                  mock.patch.object(local_ci, "_git_tree_sha", return_value=shared_tree), \
+                 mock.patch.object(local_ci.check_release_versions, "get_remote_branch_commit", return_value=merge_commit), \
+                 mock.patch.object(local_ci.check_release_versions, "list_remote_tag_commits", return_value={}), \
+                 mock.patch.object(local_ci.check_release_versions, "is_ancestor", return_value=True), \
                  mock.patch.object(local_ci.check_release_versions, "check_release_tags", return_value=([], [])):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=root), 0)
         # Single-pass -race + atomic coverage: integration_tagged_packages returns only extra tagged dirs.
@@ -328,7 +331,36 @@ class BaselineChecks(unittest.TestCase):
             tag_sub = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0"], cwd=repo, text=True).strip()
             tag_wrong = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0-wrong"], cwd=repo, text=True).strip()
 
-            # Pre-push root v0.7.0 ALONE without dynamically discovered modules/brandnew/v0.7.0 MUST be blocked!
+            # Hard Lock 2: Pushing `main` AND any release tag in the SAME push MUST be blocked!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(
+                    f"refs/heads/main {c2} refs/heads/main {'0'*40}\n"
+                    f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"
+                ),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Hard Lock 3: Pushing release tags BEFORE `main` is on remote origin MUST be blocked!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(
+                    f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"
+                ),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Stage 1: Push `main` alone first (passes pre-push, lands c2 on origin/main).
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(f"refs/heads/main {c2} refs/heads/main {'0'*40}\n"),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
+            subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True, capture_output=True)
+
+            # Pre-push root v0.7.0 ALONE before sub-module tag exists on remote MUST be blocked!
             with mock.patch("sys.stdin", io.StringIO(f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n")), \
                  mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
@@ -354,24 +386,62 @@ class BaselineChecks(unittest.TestCase):
             ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
 
-            # Atomic push with root v0.7.0 + all dynamically discovered sub-module tags MUST PASS!
+            # Hard Lock 4: Pushing >3 tags together with a root release tag MUST be blocked (GitHub 3-tag trigger limit)!
             with mock.patch(
                 "sys.stdin",
                 io.StringIO(
                     f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"
                     f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"
+                    f"refs/tags/extra1 {tag_sub} refs/tags/extra1 {'0'*40}\n"
+                    f"refs/tags/extra2 {tag_sub} refs/tags/extra2 {'0'*40}\n"
                 ),
             ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
-                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
 
-            # Remote verification against bare origin: fails before sub-module tag pushed, passes once both pushed.
-            subprocess.run(["git", "push", "origin", "main", "v0.7.0"], cwd=repo, check=True, capture_output=True)
-            r_errs, _ = check_release_versions.check_release_tags("v0.7.0", root=repo, check_remote="origin")
-            self.assertTrue(any("modules/brandnew/v0.7.0" in e for e in r_errs), r_errs)
+            # Stage 2a: Push sub-module tag(s) first (local v0.7.0 matches c2, c2 is on origin/main) -> PASSES!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0'*40}\n"),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
             subprocess.run(["git", "push", "origin", "modules/brandnew/v0.7.0"], cwd=repo, check=True, capture_output=True)
+
+            # Stage 2b: Push root v0.7.0 alone after all sub-module tags are already on remote -> PASSES!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0'*40}\n"),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
+            subprocess.run(["git", "push", "origin", "v0.7.0"], cwd=repo, check=True, capture_output=True)
+
+            # Hard Lock 1a: Deleting an existing release tag (root or sub-module) MUST be blocked!
+            for del_ref in ("refs/tags/v0.7.0", "refs/tags/modules/brandnew/v0.7.0"):
+                with mock.patch(
+                    "sys.stdin",
+                    io.StringIO(f"(delete) {'0'*40} {del_ref} {tag_root}\n"),
+                ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                    self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Hard Lock 1b/1c: Moving/overwriting an existing remote release tag MUST be blocked!
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(f"refs/tags/v0.7.0 {c1} refs/tags/v0.7.0 {tag_root}\n"),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+            with mock.patch(
+                "sys.stdin",
+                io.StringIO(f"refs/tags/v0.7.0 {c1} refs/tags/v0.7.0 {'0'*40}\n"),
+            ), mock.patch.object(local_ci, "_changed_files_since_upstream", return_value=[]):
+                self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+
+            # Remote verification against bare origin confirms root + all discovered sub-modules match c2.
             r_errs2, discovered = check_release_versions.check_release_tags("v0.7.0", root=repo, check_remote="origin")
             self.assertEqual(r_errs2, [])
             self.assertEqual([s.rel_dir for s in discovered], ["modules/brandnew"])
+
+            # Verify retract directive in go.mod is handled cleanly without tripping version checks.
+            (repo / "go.mod").write_text("module example.org/fw\n\ngo 1.27.0\n\nretract v0.7.0\n", encoding="utf-8")
+            self.assertEqual(check_release_versions.check_submodule_go_mod_versions("0.7.0", root=repo), [])
 
             # Mismatched directory/module declaration under root module path MUST fail closed!
             (repo / "modules" / "wrongdir").mkdir(parents=True)

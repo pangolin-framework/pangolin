@@ -54,6 +54,30 @@ host-run 步驟（僅在 runner 無工具且無 Docker 時）：
 - 演練只建立自己的資源：唯一資料庫（測試 cleanup 刪除，含失敗路徑）、一個 JetStream stream（測試刪除）、clean-source 匯出與建置快取（演練刪除）。不操作其他 project、不碰既有資料、不做全域 prune。
 - dirty 工作樹可跑除錯，但報告標記 `development-only`；只有乾淨 commit 的演練證據可進入 release gate 的 Verified 判定。
 
+## 嚴格兩段式遠端發布流程（Pre-Push 硬鎖）
+
+為防止遠端 CI 未過前誤推 tag、防止 GitHub Actions 單次推送超過 3 個 tag 靜默略過 `release.yml`，以及保護 Go Module Checksum Database（`sum.golang.org`）不可變性，`.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）強制執行四條硬鎖：
+
+1. **禁止刪除或移動任何已發布的 `v*` / `<submod>/v*` 遠端 tag**（修正已發布版本一律改發下一個 patch 版並在根模組與全部子模組 `go.mod` 宣告 `retract`）。
+2. **禁止同一次 `git push` 同時推送 `main` 與任何 release tag**。
+3. **推送任何 release tag 前，其指向的 commit 必須已存在於遠端 `origin/main`**。
+4. **禁止將根 tag `vX.Y.Z` 與超過 3 個 tag 合併於同一次 push**。
+
+標準發布順序：
+
+```powershell
+# Stage 1：僅推送 main（確認遠端 ci.yml 與 docs.yml 全綠）
+git push origin main
+
+# Stage 2a：先推送全部動態掃描的可發布 Go 子模組 tag（不觸發 release.yml）
+$submods = python scripts/check_release_versions.py --list-submodules --plain
+$subtags = $submods | ForEach-Object { "$_/vX.Y.Z" }
+git push origin $subtags
+
+# Stage 2b：最後單獨推送根模組 tag（單一 tag 穩定觸發 release.yml 並通過 --verify-tags --remote origin）
+git push origin vX.Y.Z
+```
+
 ## 正式發版後版本推進（Post-Release）
 
 - 每次正式版（`vX.Y.0`）發布完成並進入下一版開發週期時，須先確認下一個預計版號，透過 Docusaurus 原生 `npm run docusaurus -- docs:version X.Y.0` 凍結該正式版的文件快照（絕不覆蓋已發布版本），再將根目錄 `VERSION`（連同 CLI、template bundle、`docs/site` 與 release manifest）更新為 `<next>-dev`（例如 `0.2.0-dev`、`0.3.0-dev`）。

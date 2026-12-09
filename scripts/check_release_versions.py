@@ -77,6 +77,7 @@ HISTORICAL_CONTEXT_HINTS = (
     "凍結保存",
     "基盤機能",
     "current version:",
+    "retract ",
 )
 
 
@@ -273,6 +274,31 @@ def list_remote_tag_commits(remote: str = "origin", root: Path = ROOT) -> dict[s
     return parse_remote_tag_commits(out)
 
 
+def get_remote_branch_commit(remote: str = "origin", branch: str = "main", root: Path = ROOT) -> str | None:
+    """Return the commit SHA of refs/heads/<branch> on <remote>, or None if absent."""
+    out = _run_git(["ls-remote", "--heads", remote, f"refs/heads/{branch}"], root=root)
+    for line in out.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == f"refs/heads/{branch}":
+            return parts[0]
+    return None
+
+
+def is_ancestor(ancestor: str, descendant: str, root: Path = ROOT) -> bool:
+    """Return True iff `ancestor` is an ancestor of (or equal to) `descendant`."""
+    if ancestor == descendant:
+        return True
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.returncode == 0
+
+
 def list_local_tag_commits(root: Path = ROOT) -> dict[str, str]:
     out = _run_git(
         ["for-each-ref", "--format=%(refname:short) %(*objectname) %(objectname)", "refs/tags"],
@@ -424,12 +450,17 @@ def check_release_tags(
             )
 
     if missing_tags:
-        tag_cmds = " && ".join(
+        tag_cmds = " ; ".join(
             f'git tag -a {t} {target_commit[:7]} -m "panGOlin Framework {t.rsplit("/", 1)[0]} {tag_name}"'
             for t in missing_tags
         )
-        push_cmd = f"git push {check_remote or 'origin'} {tag_name} " + " ".join(missing_tags)
-        errors.append(f"remediation: create missing tags ({tag_cmds}) and push together ({push_cmd})")
+        remote_name = check_remote or "origin"
+        errors.append(
+            f"remediation: create missing sub-module tags ({tag_cmds}), then push in two steps to stay under "
+            f"GitHub Actions' 3-tag trigger limit: "
+            f"(1) git push {remote_name} {' '.join(missing_tags)} "
+            f"(2) git push {remote_name} {tag_name}"
+        )
 
     return errors, submodules
 
@@ -462,25 +493,43 @@ def check_submodule_tag_push(
 
     errors: list[str] = []
     root_commit: str | None = None
+    root_source = ""
     if staged_refs and root_tag in staged_refs:
         root_commit = staged_refs[root_tag]
-    elif remote_tags is not None:
-        root_commit = remote_tags.get(root_tag)
-    elif check_remote:
+        root_source = "current push"
+    elif remote_tags is not None and root_tag in remote_tags:
+        root_commit = remote_tags[root_tag]
+        root_source = f"remote {check_remote or 'origin'}"
+    elif check_remote and remote_tags is None:
         try:
-            root_commit = list_remote_tag_commits(check_remote, root=root).get(root_tag)
+            fetched = list_remote_tag_commits(check_remote, root=root)
         except RuntimeError as exc:
             return [f"cannot verify root tag {root_tag!r} on {check_remote!r}: {exc}"]
+        if root_tag in fetched:
+            root_commit = fetched[root_tag]
+            root_source = f"remote {check_remote}"
+
+    if root_commit is None:
+        # Support Stage 2a of the two-step tag push (push all sub-module tags first,
+        # then push root vX.Y.Z alone so GitHub Actions' 3-tag trigger limit is never
+        # exceeded): allow when the local root release tag already exists on commit_sha.
+        try:
+            local_tags = list_local_tag_commits(root=root)
+        except RuntimeError as exc:
+            return [f"cannot verify local root tag {root_tag!r}: {exc}"]
+        if root_tag in local_tags:
+            root_commit = local_tags[root_tag]
+            root_source = "local tags"
 
     if root_commit is None:
         errors.append(
             f"sub-module tag {full_tag!r} requires matching root release tag {root_tag!r} "
-            f"at commit {commit_sha[:7]} (neither in current push nor on {check_remote or 'origin'})"
+            f"at commit {commit_sha[:7]} (neither in current push, on {check_remote or 'origin'}, nor in local tags)"
         )
     elif root_commit != commit_sha:
         errors.append(
             f"sub-module tag {full_tag!r} points to {commit_sha[:7]}, "
-            f"but root release tag {root_tag!r} points to {root_commit[:7]}"
+            f"but root release tag {root_tag!r} ({root_source}) points to {root_commit[:7]}"
         )
     return errors
 

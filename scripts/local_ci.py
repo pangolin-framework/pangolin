@@ -767,6 +767,19 @@ def check_stamp(
     return False, last_reason
 
 
+GITHUB_MAX_TAGS_PER_PUSH = 3
+
+
+def _classify_release_tag(remote_ref: str) -> tuple[str, bool, bool]:
+    """Return `(tag_name, is_root_release_tag, is_submod_release_tag)`."""
+    if not remote_ref.startswith("refs/tags/"):
+        return "", False, False
+    tag_name = remote_ref[len("refs/tags/"):]
+    is_root = bool(check_release_versions.SEMVER_TAG_RE.fullmatch(tag_name))
+    is_sub = bool(check_release_versions.SUBMODULE_TAG_RE.fullmatch(tag_name))
+    return tag_name, is_root, is_sub
+
+
 def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
     if os.getenv("PANGOLIN_SKIP_PREPUSH") == "1":
         print("[WARN] PANGOLIN_SKIP_PREPUSH=1 set; skipping local CI pre-push guard.", file=sys.stderr)
@@ -778,31 +791,143 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
     changed = _changed_files_since_upstream(root)
     needs_docs = docs_changed(changed)
 
-    parsed_pushes: list[tuple[str, str, str]] = []
+    parsed_pushes: list[tuple[str, str, str, str]] = []
     staged_tag_commits: dict[str, str] = {}
+    has_main_push = False
+    has_release_tag_push = False
+    has_root_release_tag_push = False
+
     for line in lines:
         parts = line.split()
         if len(parts) < 4:
             continue
-        local_ref, local_sha, remote_ref, _ = parts[:4]
+        local_ref, local_sha, remote_ref, remote_sha = parts[:4]
+        tag_name, is_root_tag, is_submod_tag = _classify_release_tag(remote_ref)
+        is_release_tag = is_root_tag or is_submod_tag
+
+        # Hard Lock 1a: NEVER allow deleting any published release tag (sum.golang.org is immutable).
         if local_sha == zero_sha:
-            continue  # deleting remote branch/tag
-        parsed_pushes.append((local_ref, local_sha, remote_ref))
+            if is_release_tag:
+                print(
+                    f"[BLOCKED] Pre-push guard rejected deletion of release tag {tag_name!r}: "
+                    "published Go module tags are immutable on proxy.golang.org / sum.golang.org.",
+                    file=sys.stderr,
+                )
+                print(
+                    "[POLICY ] Never delete or re-tag a published release. Cut the next patch version "
+                    "(e.g. vX.Y.Z+1) with `retract` in go.mod instead.",
+                    file=sys.stderr,
+                )
+                return 1
+            continue  # deleting non-release branch/tag
+
+        # Hard Lock 1b: NEVER allow force-moving/overwriting an existing remote release tag.
+        if is_release_tag and remote_sha != zero_sha and remote_sha != local_sha:
+            print(
+                f"[BLOCKED] Pre-push guard rejected moving/overwriting existing remote release tag {tag_name!r} "
+                f"({remote_sha[:7]} -> {local_sha[:7]}): Go module checksums on sum.golang.org are immutable.",
+                file=sys.stderr,
+            )
+            print(
+                "[POLICY ] Cut the next patch release with `retract` in go.mod instead of moving an existing tag.",
+                file=sys.stderr,
+            )
+            return 1
+
+        parsed_pushes.append((local_ref, local_sha, remote_ref, remote_sha))
+        if remote_ref == "refs/heads/main":
+            has_main_push = True
+        if is_release_tag:
+            has_release_tag_push = True
+            if is_root_tag:
+                has_root_release_tag_push = True
         if remote_ref.startswith("refs/tags/"):
-            tag_name = remote_ref[len("refs/tags/"):]
             staged_tag_commits[tag_name] = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
 
-    for local_ref, local_sha, remote_ref in parsed_pushes:
+    # Hard Lock 2: Strict Two-Stage Release — NEVER push `main` and release tags in the same push.
+    if has_main_push and has_release_tag_push:
+        print(
+            "[BLOCKED] Pre-push guard rejected pushing `main` together with release tags in a single push.",
+            file=sys.stderr,
+        )
+        print(
+            "[POLICY ] Enforce strict two-stage release so remote CI passes before any immutable tag is published:\n"
+            f"          Stage 1 : git push {remote} main   (wait for GitHub Actions ci.yml + docs.yml to pass green)\n"
+            f"          Stage 2a: git push {remote} <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...\n"
+            f"          Stage 2b: git push {remote} vX.Y.Z",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Hard Lock 4: GitHub Actions silently skips `on: push: tags:` workflows when >3 tags are pushed together.
+    if has_root_release_tag_push and len(staged_tag_commits) > GITHUB_MAX_TAGS_PER_PUSH:
+        sub_tags = sorted(t for t in staged_tag_commits if check_release_versions.SUBMODULE_TAG_RE.fullmatch(t))
+        root_tags = sorted(t for t in staged_tag_commits if check_release_versions.SEMVER_TAG_RE.fullmatch(t))
+        print(
+            f"[BLOCKED] Pre-push guard rejected pushing {len(staged_tag_commits)} tags together with root release tag "
+            f"{root_tags}: GitHub Actions silently skips tag-triggered workflows when more than "
+            f"{GITHUB_MAX_TAGS_PER_PUSH} tags are pushed at once.",
+            file=sys.stderr,
+        )
+        print(
+            "[HINT   ] Split Stage 2 into two commands:\n"
+            f"          Stage 2a: git push {remote} {' '.join(sub_tags)}\n"
+            f"          Stage 2b: git push {remote} {' '.join(root_tags)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    remote_main_commit: str | None = None
+    remote_tags: dict[str, str] | None = None
+    if has_release_tag_push:
+        try:
+            remote_main_commit = check_release_versions.get_remote_branch_commit(remote, "main", root=root)
+            remote_tags = check_release_versions.list_remote_tag_commits(remote, root=root)
+        except RuntimeError as exc:
+            print(f"[BLOCKED] Pre-push guard could not verify remote {remote!r} state before pushing release tags: {exc}", file=sys.stderr)
+            return 1
+        if not remote_main_commit:
+            print(
+                f"[BLOCKED] Pre-push guard rejected release tag push: remote `{remote}/main` does not exist yet.\n"
+                f"[POLICY ] Complete Stage 1 (`git push {remote} main`) and confirm GitHub Actions CI passes first.",
+                file=sys.stderr,
+            )
+            return 1
+
+    for local_ref, local_sha, remote_ref, _remote_sha in parsed_pushes:
         is_main_branch = remote_ref == "refs/heads/main"
-        tag_name = remote_ref[len("refs/tags/"):] if remote_ref.startswith("refs/tags/") else ""
-        is_root_release_tag = bool(tag_name and check_release_versions.SEMVER_TAG_RE.fullmatch(tag_name))
-        is_submod_release_tag = bool(tag_name and check_release_versions.SUBMODULE_TAG_RE.fullmatch(tag_name))
+        tag_name, is_root_release_tag, is_submod_release_tag = _classify_release_tag(remote_ref)
         if not is_main_branch and not is_root_release_tag and not is_submod_release_tag:
             print(f"[SKIP] Pre-push guard only enforces main branch and release tags (allowing {remote_ref}).", file=sys.stderr)
             continue
         target_commit = staged_tag_commits[tag_name] if tag_name in staged_tag_commits else _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
         target_tree = _git_tree_sha(target_commit, root)
         is_release_tag = is_root_release_tag or is_submod_release_tag
+
+        # Hard Lock 1c: Double-check remote tag table so an existing remote release tag can never be moved.
+        if is_release_tag and remote_tags is not None and tag_name in remote_tags and remote_tags[tag_name] != target_commit:
+            print(
+                f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: remote `{remote}` already has "
+                f"{tag_name!r} at {remote_tags[tag_name][:7]}, refusing to move to {target_commit[:7]}.",
+                file=sys.stderr,
+            )
+            return 1
+
+        # Hard Lock 3: Release tag commit MUST ALREADY exist on remote `origin/main`.
+        if is_release_tag and remote_main_commit is not None:
+            if not check_release_versions.is_ancestor(target_commit, remote_main_commit, root=root):
+                print(
+                    f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: commit {target_commit[:7]} is NOT "
+                    f"on remote `{remote}/main` (currently at {remote_main_commit[:7]}).",
+                    file=sys.stderr,
+                )
+                print(
+                    f"[POLICY ] Complete Stage 1 (`git push {remote} main`) and verify GitHub Actions CI is green "
+                    "before pushing any release tag.",
+                    file=sys.stderr,
+                )
+                return 1
+
         ok, reason = check_stamp(
             target_commit,
             require_release=is_release_tag,
@@ -827,6 +952,7 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                 commit=target_commit,
                 staged_refs=staged_tag_commits,
                 check_remote=remote,
+                remote_tags=remote_tags,
             )
             if tag_errors:
                 print(f"[BLOCKED] Pre-push guard rejected {remote_ref}: incomplete Go multi-module release tags:", file=sys.stderr)
@@ -846,6 +972,7 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                 root=root,
                 staged_refs=staged_tag_commits,
                 check_remote=remote,
+                remote_tags=remote_tags,
             )
             if sub_errors:
                 print(f"[BLOCKED] Pre-push guard rejected {remote_ref}:", file=sys.stderr)
