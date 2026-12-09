@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -105,7 +106,7 @@ func TestPolicyStoreGuardsClockAndHelpers(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	fixed := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
-	store.Clock = func() time.Time { return fixed }
+	store.Clock = clock.NewFake(fixed)
 	if !store.now().Equal(fixed) {
 		t.Fatalf("custom clock mismatch")
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -387,7 +388,7 @@ func TestServiceAllEdgeCasesAndWorkflows(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 		RequireTOTP:    func(_ context.Context, _ string) bool { return requireTOTP },
 		ImpersonationAudit: func(_ context.Context, _, _ scope.PrincipalRef, _, _ string) error {
 			return auditErr
@@ -742,7 +743,7 @@ func TestPendingRejectExternalAndPlainTOTP(t *testing.T) {
 		Audience:        "api",
 		RequireApproval: true,
 		PasswordParams:  modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:           func() time.Time { return now },
+		Clock:           clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -819,7 +820,7 @@ func TestPendingRejectExternalAndPlainTOTP(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

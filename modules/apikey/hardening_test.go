@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -23,7 +24,7 @@ func TestAPIKeyRotatePrivilegeEscalationBlocked(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	svc, err := apikey.NewService(apikey.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +59,7 @@ func TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies(t *testing.T) {
 	now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
 	svc, err := apikey.NewService(apikey.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +169,7 @@ func TestAPIKeyConcurrentRotateCASAndNotifyExpiringRace(t *testing.T) {
 	var notifyHits atomic.Int32
 	svc, err := apikey.NewService(apikey.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		OnExpiring: func(_ context.Context, _ apikey.APIKey) error {
 			notifyHits.Add(1)
 			return nil

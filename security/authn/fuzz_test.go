@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
 
@@ -17,7 +18,7 @@ func FuzzKeyRingJWTParseAndVerify(f *testing.F) {
 		f.Fatal(err)
 	}
 	mgr, err := keyring.NewManager(store,
-		keyring.WithClock(func() time.Time { return now }),
+		keyring.WithClock(clock.NewFake(now)),
 		keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}),
 	)
 	if err != nil {
@@ -26,7 +27,7 @@ func FuzzKeyRingJWTParseAndVerify(f *testing.F) {
 	svc, err := NewKeyRingJWT(mgr, KeyRingJWTConfig{
 		Issuer:   "https://auth.pangolin.local",
 		Audience: "pangolin-api",
-		Clock:    func() time.Time { return now },
+		Clock:    clock.NewFake(now),
 	})
 	if err != nil {
 		f.Fatal(err)

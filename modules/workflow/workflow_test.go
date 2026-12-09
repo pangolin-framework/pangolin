@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/workflow"
 	wfdb "github.com/pangolin-framework/pangolin/modules/workflow/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -99,7 +100,7 @@ func TestWorkflowFullLifecycleWaitEventTimerBranchStepBackAndCompensation(t *tes
 		workflow.WithUOWManager(mgr),
 		workflow.WithLocker(lock.NewMemory()),
 		workflow.WithOutbox(ob),
-		workflow.WithClock(func() time.Time { return curNow }),
+		workflow.WithClock(clock.Func(func() time.Time { return curNow })),
 		workflow.WithRetryPolicy(1, 2*time.Second),
 		workflow.WithTenantActiveChecker(func(_ context.Context, _ string) (bool, error) { return tenantActive, nil }),
 		workflow.WithScopeBinder(func(ctx context.Context, ref scope.ScopeRef) (context.Context, error) {

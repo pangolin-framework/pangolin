@@ -9,6 +9,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	"github.com/pangolin-framework/pangolin/platform/lock"
@@ -76,7 +77,7 @@ func TestCronParserOverflowSevenRangesAndLongDispatchKey(t *testing.T) {
 		}
 		gotJobs = append(gotJobs, j)
 		return nil
-	}, jobs.WithCronClock(func() time.Time { return now }))
+	}, jobs.WithCronClock(clock.NewFake(now)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +151,7 @@ func TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors(t *testing.T) {
 		}
 		enqueued = append(enqueued, j)
 		return nil
-	}, jobs.WithCronClock(func() time.Time { return now }))
+	}, jobs.WithCronClock(clock.Func(func() time.Time { return now })))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +183,7 @@ func TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors(t *testing.T) {
 	_, _ = stateDup.MarkDispatched(ctx, "dup-recover", "t1", t0, "seed:dup")
 	schedDup, _ := jobs.NewCronScheduler(lock.NewMemory(), stateDup, func(_ context.Context, _ jobs.Job) error {
 		return dbport.ErrUniqueViolation
-	}, jobs.WithCronClock(func() time.Time { return t0.Add(time.Minute) }))
+	}, jobs.WithCronClock(clock.NewFake(t0.Add(time.Minute))))
 	_ = schedDup.Register(jobs.ScheduledJob{
 		Name: "dup-recover", CronExpr: "* * * * *", JobType: "work", SchemaVersion: 1,
 		FixedOwner: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},
@@ -204,7 +205,7 @@ func TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors(t *testing.T) {
 	schedLong, _ := jobs.NewCronScheduler(lock.NewMemory(), stateLong, func(_ context.Context, j jobs.Job) error {
 		outageJobs = append(outageJobs, j)
 		return nil
-	}, jobs.WithCronClock(func() time.Time { return outageEnd }))
+	}, jobs.WithCronClock(clock.NewFake(outageEnd)))
 	_ = schedLong.Register(jobs.ScheduledJob{
 		Name: "long-outage", CronExpr: "* * * * *", JobType: "work", SchemaVersion: 1,
 		FixedOwner:      scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},
@@ -233,7 +234,7 @@ func TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors(t *testing.T) {
 	markBoom := errors.New("state store down")
 	skipState := failingMarkWithLast{last: t0, markErr: markBoom}
 	schedSkipErr, _ := jobs.NewCronScheduler(lock.NewMemory(), skipState, func(context.Context, jobs.Job) error { return nil },
-		jobs.WithCronClock(func() time.Time { return t0.Add(2 * time.Hour) }))
+		jobs.WithCronClock(clock.NewFake(t0.Add(2*time.Hour))))
 	_ = schedSkipErr.Register(jobs.ScheduledJob{
 		Name: "skip-err", CronExpr: "0 * * * *", JobType: "work", SchemaVersion: 1,
 		FixedOwner: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},
@@ -241,7 +242,7 @@ func TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors(t *testing.T) {
 	})
 	// Pick now = t0 + 2h + 5m so latest due (t0 + 2h) is > 1m old -> MisfireSkip calls MarkDispatched!
 	schedSkipErr2, _ := jobs.NewCronScheduler(lock.NewMemory(), skipState, func(context.Context, jobs.Job) error { return nil },
-		jobs.WithCronClock(func() time.Time { return t0.Add(2*time.Hour + 5*time.Minute) }))
+		jobs.WithCronClock(clock.NewFake(t0.Add(2*time.Hour+5*time.Minute))))
 	_ = schedSkipErr2.Register(jobs.ScheduledJob{
 		Name: "skip-err", CronExpr: "0 * * * *", JobType: "work", SchemaVersion: 1,
 		FixedOwner: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -434,8 +435,10 @@ type Service struct {
 	policy    DeliveryPolicy
 	encryptor keyring.EnvelopeEncryptor
 	client    *http.Client
-	now       func() time.Time
+	clock     clock.Clock
 }
+
+func (s *Service) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 type ServiceOption func(*Service)
 
@@ -451,10 +454,10 @@ func WithHTTPClient(c *http.Client) ServiceOption {
 	}
 }
 
-func WithClock(now func() time.Time) ServiceOption {
+func WithClock(c clock.Clock) ServiceOption {
 	return func(s *Service) {
-		if now != nil {
-			s.now = now
+		if c != nil {
+			s.clock = c
 		}
 	}
 }
@@ -483,13 +486,13 @@ func NewService(reg *EventRegistry, store Store, pol DeliveryPolicy, opts ...Ser
 		store:    store,
 		policy:   pol,
 		client:   NewSSRFProtectedClient(10*time.Second, pol.AllowPrivateTargets),
-		now:      time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	s.clock = clock.Effective(s.clock)
 	return s, nil
 }
 

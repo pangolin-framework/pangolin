@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -392,7 +393,7 @@ func TestServiceEndToEndSettingsLayersLiveExpansionAndWarnings(t *testing.T) {
 	fixedNow := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	svc, err := serialnumber.NewService(setStore, seqStore, sources,
 		serialnumber.WithLocalBus(bus),
-		serialnumber.WithClock(func() time.Time { return fixedNow }),
+		serialnumber.WithClock(clock.Func(func() time.Time { return fixedNow })),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1557,7 +1558,7 @@ func TestV051SecurityAndCorrectnessFixes(t *testing.T) {
 	}
 	tzSvc, err := serialnumber.NewService(setStore, seqStore, sources,
 		serialnumber.WithI18nManager(i18nMgr),
-		serialnumber.WithClock(func() time.Time { return time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC) }),
+		serialnumber.WithClock(clock.Func(func() time.Time { return time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC) })),
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/events/outbox"
@@ -20,7 +21,6 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/nats-io/nats.go"
 )
 
 func barrier(t *testing.T, action string) {
@@ -40,6 +40,7 @@ func barrier(t *testing.T, action string) {
 			}
 			return
 		}
+		//archguard:allow-test-wait reason=polling external host broker restart barrier file
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("broker fixture timeout")

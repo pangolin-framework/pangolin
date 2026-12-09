@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 )
 
@@ -23,7 +24,7 @@ func FuzzVerifyChallengeAndHTTPRequest(f *testing.F) {
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:        store,
 		MaxBodyBytes: 1024,
-		Clock:        func() time.Time { return now },
+		Clock:        clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		f.Fatal(err)

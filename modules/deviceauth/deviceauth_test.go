@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -62,7 +63,7 @@ func TestDeviceAuthFullFlowHTTPRequestSigningRotationAndRevocation(t *testing.T)
 	svc, err := deviceauth.NewService(deviceauth.Config{
 		Store:           store,
 		ApprovalBaseURL: "https://console.pangolin.local/device/approve",
-		Clock:           func() time.Time { return now },
+		Clock:           clock.Func(func() time.Time { return now }),
 		OnRevoked: func(_ context.Context, _, id string) {
 			revokedID = id
 		},
@@ -372,7 +373,7 @@ func TestRegistrationPollingChallengeAndListDevicesEdgeCases(t *testing.T) {
 		ChallengeTTL:    time.Minute,
 		ReplayWindow:    2 * time.Minute,
 		MaxBodyBytes:    32,
-		Clock:           func() time.Time { return now },
+		Clock:           clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -580,7 +581,7 @@ func TestSignAndVerifyHTTPRequestEdgeCases(t *testing.T) {
 		Store:        stub,
 		ReplayWindow: 2 * time.Minute,
 		MaxBodyBytes: 16,
-		Clock:        func() time.Time { return now },
+		Clock:        clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	shdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
 	shhttp "github.com/pangolin-framework/pangolin/modules/sharelink/http"
@@ -81,7 +82,7 @@ func TestShareLinkLifecycleHashOnlyAuthQuotaExpiryRevokeAndHTTP(t *testing.T) {
 	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
 	svc, err := sharelink.NewService(store,
 		sharelink.WithAudit(sharelink.SecurityLogAudit{Log: secLog}),
-		sharelink.WithClock(func() time.Time { return now }),
+		sharelink.WithClock(clock.Func(func() time.Time { return now })),
 	)
 	if err != nil {
 		t.Fatal(err)

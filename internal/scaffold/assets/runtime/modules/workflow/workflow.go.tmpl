@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -426,7 +427,7 @@ type Engine struct {
 	outbox       OutboxPublisher
 	tenantActive TenantActiveChecker
 	scopeBinder  ScopeBinder
-	now          func() time.Time
+	clock        clock.Clock
 	lockTTL      time.Duration
 	maxRetries   int
 	retryBackoff time.Duration
@@ -435,6 +436,8 @@ type Engine struct {
 	mu   sync.RWMutex
 	defs map[string]*Definition
 }
+
+func (e *Engine) now() time.Time { return clock.Effective(e.clock).Now().UTC() }
 
 // EngineOption customizes Engine.
 type EngineOption func(*Engine)
@@ -458,10 +461,10 @@ func WithTenantActiveChecker(fn TenantActiveChecker) EngineOption {
 func WithScopeBinder(fn ScopeBinder) EngineOption {
 	return func(e *Engine) { e.scopeBinder = fn }
 }
-func WithClock(now func() time.Time) EngineOption {
+func WithClock(c clock.Clock) EngineOption {
 	return func(e *Engine) {
-		if now != nil {
-			e.now = now
+		if c != nil {
+			e.clock = c
 		}
 	}
 }
@@ -484,7 +487,6 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 	e := &Engine{
 		store:        store,
 		locker:       lock.NewMemory(),
-		now:          time.Now,
 		lockTTL:      30 * time.Second,
 		maxRetries:   3,
 		retryBackoff: 5 * time.Second,
@@ -496,6 +498,7 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 			opt(e)
 		}
 	}
+	e.clock = clock.Effective(e.clock)
 	return e, nil
 }
 

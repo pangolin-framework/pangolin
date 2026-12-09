@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -156,7 +157,7 @@ type Config struct {
 	ReplayWindow       time.Duration
 	MaxBodyBytes       int64
 	MaxConfirmAttempts int
-	Clock              func() time.Time
+	Clock              clock.Clock
 	OnRevoked          func(ctx context.Context, tenantID, deviceID string)
 }
 
@@ -194,15 +195,13 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.MaxConfirmAttempts <= 0 {
 		cfg.MaxConfirmAttempts = defaultMaxConfirmAttempts
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	cfg.Clock = clock.Effective(cfg.Clock)
 	s := &Service{cfg: cfg}
 	s.pipeline, _ = secid.NewPipeline(s)
 	return s, nil
 }
 
-func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
+func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
 
 // StartRegistrationRequest initiates a browser-approved device enrollment.
 type StartRegistrationRequest struct {
@@ -463,6 +462,7 @@ func SignHTTPRequest(req *http.Request, deviceID string, priv ed25519.PrivateKey
 		req.Body = io.NopCloser(bytes.NewReader(body))
 	}
 	if now.IsZero() {
+		//archguard:allow-wall-clock reason=optional zero-time fallback for standalone deprecated SignHTTPRequest helper
 		now = time.Now().UTC()
 	}
 	ts := now.UTC().Unix()

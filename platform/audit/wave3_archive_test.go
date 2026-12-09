@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/audit"
@@ -48,7 +49,7 @@ func openWave3AuditManager(t *testing.T, hashChain bool, opts ...audit.ManagerOp
 	}
 	mgr.HashChainEnabled = hashChain
 	mgr.SelfAuditDedup = time.Minute
-	mgr.Clock = func() time.Time { return now }
+	mgr.Clock = clock.Func(func() time.Time { return now })
 	return mgr, res.Pool(), &now
 }
 

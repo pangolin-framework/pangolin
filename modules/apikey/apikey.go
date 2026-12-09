@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -162,7 +163,7 @@ type expiryNotificationReleaser interface {
 // Config configures the API Key Service.
 type Config struct {
 	Store Store
-	Clock func() time.Time
+	Clock clock.Clock
 	// DefaultPrefix sets the API Key literal prefix used when Settings is nil
 	// (defaults to DefaultPrefix = "pgak_").
 	DefaultPrefix string
@@ -204,13 +205,11 @@ func NewService(cfg Config) (*Service, error) {
 	} else if err := ValidateSecretLength(cfg.DefaultSecretLength); err != nil {
 		return nil, err
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	cfg.Clock = clock.Effective(cfg.Clock)
 	return &Service{cfg: cfg}, nil
 }
 
-func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
+func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
 
 func (s *Service) permRead() string {
 	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.Read) != "" {

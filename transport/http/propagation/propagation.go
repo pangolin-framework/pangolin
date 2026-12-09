@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	"github.com/pangolin-framework/pangolin/security/identity"
@@ -78,8 +79,10 @@ type Signer struct {
 	allowlistConfigured bool
 	ttl                 time.Duration
 	clockSkew           time.Duration
-	now                 func() time.Time
+	clock               clock.Clock
 }
+
+func (s *Signer) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 // Option customizes Signer.
 type Option func(*Signer)
@@ -115,10 +118,10 @@ func WithClockSkew(skew time.Duration) Option {
 		}
 	}
 }
-func WithClock(now func() time.Time) Option {
+func WithClock(c clock.Clock) Option {
 	return func(s *Signer) {
-		if now != nil {
-			s.now = now
+		if c != nil {
+			s.clock = c
 		}
 	}
 }
@@ -134,13 +137,13 @@ func NewSigner(ring keyring.KeyRing, serviceName string, opts ...Option) (*Signe
 		serviceName: strings.TrimSpace(serviceName),
 		ttl:         DefaultTTL,
 		clockSkew:   DefaultClockSkew,
-		now:         time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	s.clock = clock.Effective(s.clock)
 	if s.allowlistConfigured && len(s.allowedCallers) == 0 {
 		return nil, ErrInvalidConfig
 	}

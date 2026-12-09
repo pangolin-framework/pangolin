@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/objecttags"
 	otdb "github.com/pangolin-framework/pangolin/modules/objecttags/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -110,7 +111,7 @@ func TestObjectTagsEndToEndAndSQLiteStore(t *testing.T) {
 	defer cleanup()
 
 	fixedNow := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-	svc, err := objecttags.NewService(st, objecttags.WithClock(func() time.Time { return fixedNow }))
+	svc, err := objecttags.NewService(st, objecttags.WithClock(clock.Func(func() time.Time { return fixedNow })))
 	if err != nil {
 		t.Fatal(err)
 	}

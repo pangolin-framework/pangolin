@@ -13,6 +13,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 )
 
@@ -145,7 +146,7 @@ func TestPostgresLockerLifecycle(t *testing.T) {
 	now := time.Now()
 	l, err := New(db,
 		WithKeyPrefix("pangolin"),
-		WithClock(func() time.Time { return now }),
+		WithClock(clock.Func(func() time.Time { return now })),
 		WithFencingSource(TableFencing("pangolin.lock_fences")),
 	)
 	if err != nil {
@@ -319,7 +320,8 @@ func TestPostgresLockerErrorsAndDefaultFencing(t *testing.T) {
 func TestPostgresLockerTTLExpiryTimerAndValidation(t *testing.T) {
 	db, _ := openFakePG(t)
 	db.SetMaxOpenConns(1) // Pool of 1 proves dropped lease doesn't exhaust pool!
-	l, err := New(db, WithKeyPrefix("ttl-test"))
+	fake := clock.NewSentinelFake()
+	l, err := New(db, WithKeyPrefix("ttl-test"), WithClock(fake))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,8 +332,8 @@ func TestPostgresLockerTTLExpiryTimerAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Wait for expiration timer to fire and return connection to pool.
-	time.Sleep(90 * time.Millisecond)
+	// Advance virtual clock past TTL so AfterFunc fires synchronously and returns connection to pool.
+	fake.Advance(30 * time.Millisecond)
 	l2, err := l.Acquire(ctx, "dropped", 200*time.Millisecond)
 	if err != nil {
 		t.Fatalf("expected re-acquire after timer expiry, got %v", err)
@@ -378,6 +380,30 @@ func TestPostgresLockerTTLExpiryTimerAndValidation(t *testing.T) {
 			t.Fatalf("expected ErrInvalid for TableFencing(%q), got %v", bad, err)
 		}
 	}
+
+	// 5. Virtual TimerClock drives AfterFunc TTL expiry without wall-clock sleeps.
+	t.Run("virtual-clock-ttl", func(t *testing.T) {
+		fake := clock.NewSentinelFake()
+		dbVirt, _ := openFakePG(t)
+		dbVirt.SetMaxOpenConns(1)
+		lVirt, err := New(dbVirt, WithKeyPrefix("virt-ttl"), WithClock(fake))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lv1, err := lVirt.Acquire(ctx, "virt-dropped", 10*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !lv1.ExpiresAt().Equal(clock.SentinelTime.Add(10 * time.Minute)) {
+			t.Fatalf("lv1 ExpiresAt = %v", lv1.ExpiresAt())
+		}
+		fake.Advance(10 * time.Minute)
+		lv2, err := lVirt.Acquire(ctx, "virt-dropped", 5*time.Minute)
+		if err != nil {
+			t.Fatalf("re-acquire after virtual TTL expiry failed: %v", err)
+		}
+		_ = lv2.Release(ctx)
+	})
 }
 
 // TestRealPostgresAdvisoryLock exercises real PostgreSQL when a Postgres DSN

@@ -59,7 +59,7 @@ func TestUC_SM_01_ValidTransitionWritesHistoryInSameTransaction(t *testing.T) {
 			buildOrderDef(),
 			statemachine.WithOnTransition(rec.OnTransition),
 			statemachine.WithEntityType[*orderEntity, string, string]("order"),
-			statemachine.WithClock[*orderEntity, string, string](ucharness.NewDefaultClock().Now),
+			statemachine.WithClock[*orderEntity, string, string](ucharness.NewDefaultClock()),
 		)
 		if err != nil {
 			t.Fatalf("NewRunner: %v", err)

@@ -67,7 +67,7 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 			Protect: func(b []byte) ([]byte, error) { return b, nil }, Unprotect: func(b []byte) ([]byte, error) { return b, nil },
 		}, func(context.Context, string) error { return nil })
 
-		audMgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk.Now))
+		audMgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
 		if err != nil {
 			t.Fatalf("audit.NewManager: %v", err)
 		}
@@ -114,7 +114,7 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 		idSvc, _ := modid.NewService(modid.Config{
 			Store: idStore, KeyRing: kr, Encryptor: enc, Issuer: "https://saas.example.com", Audience: "api",
 			Uniqueness: modid.UniquenessPerTenant, AccessTTL: 5 * time.Minute, RefreshTTL: time.Hour, SessionTTL: time.Hour,
-			PasswordParams: modid.PasswordParams{MemoryKiB: 1024, Iterations: 1, Parallelism: 1}, Clock: clk.Now,
+			PasswordParams: modid.PasswordParams{MemoryKiB: 1024, Iterations: 1, Parallelism: 1}, Clock: clk,
 		})
 
 		actors := ucharness.NewActors(t, env, ucharness.WithScopeProviders(orgProv))

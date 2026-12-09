@@ -139,13 +139,15 @@
         "scripts/check_release_versions.py",
         "tools/archguard:TestFrameworkRepositorySelfCheck",
         "tools/archguard:TestArchguardDetectsViolationsAndHonorsEscapeHatches",
-        "tools/archguard:TestArchguardV051AuditRegressions"
+        "tools/archguard:TestArchguardV051AuditRegressions",
+        "tools/archguard:TestArchguardClockDisciplineAdversarialBypasses"
       ]
     },
     "T7_benchmark_and_resource_leak": {
       "description": "Compiled and smoke-executed Go Benchmark* suites (-benchtime=1x) preventing performance regression bit-rot across critical hot paths.",
       "benchmark_packages": [
         "kernel/ambient",
+        "kernel/clock",
         "kernel/di",
         "kernel/module",
         "kernel/vfs",

@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/nats-io/nats.go"
 )
 
 func brokerFixture(t *testing.T, storage nats.StorageType, maxMessages int64) (*broker.Broker, nats.JetStreamContext, string, string) {
@@ -140,6 +140,7 @@ func TestA52Broker(t *testing.T) {
 			if err == nil {
 				break
 			}
+			//archguard:allow-test-wait reason=polling live NATS broker reconnection after restart
 			time.Sleep(100 * time.Millisecond)
 		}
 		if err != nil {

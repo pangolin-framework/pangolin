@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -176,24 +177,39 @@ type MemoryGrantStore struct {
 	grants      map[grantKey]Grant
 	roles       map[roleKey]Role
 	assignments map[assignKey]RoleAssignment
-	clock       func() time.Time
+	clock       clock.Clock
+}
+
+// MemoryGrantStoreOption customizes MemoryGrantStore.
+type MemoryGrantStoreOption func(*MemoryGrantStore)
+
+// WithGrantStoreClock injects a deterministic Clock into MemoryGrantStore.
+func WithGrantStoreClock(c clock.Clock) MemoryGrantStoreOption {
+	return func(m *MemoryGrantStore) {
+		if c != nil {
+			m.clock = c
+		}
+	}
 }
 
 // NewMemoryGrantStore creates an empty in-memory GrantStore.
-func NewMemoryGrantStore() *MemoryGrantStore {
-	return &MemoryGrantStore{
+func NewMemoryGrantStore(opts ...MemoryGrantStoreOption) *MemoryGrantStore {
+	m := &MemoryGrantStore{
 		grants:      map[grantKey]Grant{},
 		roles:       map[roleKey]Role{},
 		assignments: map[assignKey]RoleAssignment{},
-		clock:       func() time.Time { return time.Now().UTC() },
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	m.clock = clock.Effective(m.clock)
+	return m
 }
 
 func (m *MemoryGrantStore) now() time.Time {
-	if m.clock != nil {
-		return m.clock().UTC()
-	}
-	return time.Now().UTC()
+	return clock.Effective(m.clock).Now().UTC()
 }
 
 func (m *MemoryGrantStore) SetGrant(ctx context.Context, g Grant) error {

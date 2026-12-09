@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/webhook"
 	whdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -291,7 +292,7 @@ func TestWebhookHardeningSSRFScopesLeaseAndConcurrency(t *testing.T) {
 		BaseBackoff:             time.Second,
 		MaxBackoff:              time.Minute,
 		CircuitBreakerThreshold: 100,
-	}, webhook.WithClock(getClock), webhook.WithHTTPClient(&http.Client{
+	}, webhook.WithClock(clock.Func(getClock)), webhook.WithHTTPClient(&http.Client{
 		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			deliverCount.Add(1)
 			if onAttempt != nil {

@@ -52,6 +52,7 @@ func TestA102NoClientAck(t *testing.T) {
 
 	// The subscriber socket fails before the next event.
 	live.abort()
+	//archguard:allow-test-wait reason=wait for live external demo server to process abrupt socket disconnect
 	time.Sleep(300 * time.Millisecond)
 
 	streamBefore := streamMessageCount(t, js, stream)
@@ -83,6 +84,7 @@ func TestA102NoClientAck(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("broker still has pending acknowledgements after the socket failure")
 		}
+		//archguard:allow-test-wait reason=polling live NATS JetStream broker consumer ack settlement
 		time.Sleep(500 * time.Millisecond)
 	}
 	// The observer's own targeted event is the barrier for the exclusion
@@ -150,6 +152,7 @@ func TestA102NodeRestart(t *testing.T) {
 	// Crash one node while the survivor keeps its socket and subscription.
 	nodeA.kill(t)
 	first.abort()
+	//archguard:allow-test-wait reason=wait for live external demo server to process abrupt socket disconnect
 	time.Sleep(300 * time.Millisecond)
 	duringKill := invokeNotify(t, second, "n2", "tenant", "", `{"value":"survivor"}`)
 	second.awaitNotification(t, duringKill, 30*time.Second)

@@ -9,6 +9,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
@@ -117,7 +118,7 @@ func TestCronSchedulerMisfireLeaderAndPerTenantIsolation(t *testing.T) {
 	}
 
 	sched, err := jobs.NewCronScheduler(locker, cronStore, enqueue,
-		jobs.WithCronClock(func() time.Time { return now }),
+		jobs.WithCronClock(clock.NewFake(now)),
 		jobs.WithCronTenants(
 			func(context.Context) ([]string, error) { return []string{"t-taipei", "t-utc", "t-broken"}, nil },
 			func(_ context.Context, tid string) (*time.Location, error) {
@@ -181,7 +182,7 @@ func TestCronSchedulerMisfireLeaderAndPerTenantIsolation(t *testing.T) {
 	s2, _ := jobs.NewCronScheduler(lock.NewMemory(), memState, func(_ context.Context, j jobs.Job) error {
 		burstJobs = append(burstJobs, j)
 		return nil
-	}, jobs.WithCronClock(func() time.Time { return t0.Add(5 * time.Minute) }))
+	}, jobs.WithCronClock(clock.NewFake(t0.Add(5*time.Minute))))
 	_ = s2.Register(jobs.ScheduledJob{
 		Name: "burst-job", CronExpr: "* * * * *", JobType: "t", SchemaVersion: 1,
 		FixedOwner: scope.ScopeRef{TenantID: "host", Kind: "tenant", ID: "host"},

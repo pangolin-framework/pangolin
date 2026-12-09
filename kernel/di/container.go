@@ -517,6 +517,7 @@ func (c *container) Close(ctx context.Context) error {
 func waitClose(ctx context.Context, done <-chan struct{}, timeout time.Duration, result func() error) error {
 	base := context.Background()
 	if ctx != nil && ctx.Err() == nil {
+		//archguard:allow-wall-clock reason=OS context.Context deadline check
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 0 {
 			var cancel context.CancelFunc
 			base, cancel = context.WithDeadline(base, deadline)

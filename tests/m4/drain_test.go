@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	goruntime "runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,7 +99,7 @@ func TestActiveHTTPWorkerDrain(t *testing.T) {
 				case <-deadline:
 					t.Fatal("readiness not withdrawn")
 				default:
-					time.Sleep(time.Millisecond)
+					goruntime.Gosched()
 				}
 			}
 			state, _ := f.state(t, j.ID)

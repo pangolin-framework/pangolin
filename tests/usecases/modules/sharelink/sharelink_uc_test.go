@@ -30,7 +30,7 @@ func setupSharelink(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, opts
 	if err != nil {
 		t.Fatalf("sharelinkdb.NewStore: %v", err)
 	}
-	allOpts := append([]sharelink.Option{sharelink.WithClock(clk.Now)}, opts...)
+	allOpts := append([]sharelink.Option{sharelink.WithClock(clk)}, opts...)
 	svc, err := sharelink.NewService(st, allOpts...)
 	if err != nil {
 		t.Fatalf("sharelink.NewService: %v", err)

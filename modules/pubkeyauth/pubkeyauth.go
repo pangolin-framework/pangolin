@@ -38,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -512,7 +513,7 @@ type Config struct {
 	AllowEmptyDeviceLabel bool
 	// PermissionManage optionally overrides PermissionManage ("pubkeyauth.keys.manage").
 	PermissionManage string
-	Clock            func() time.Time
+	Clock            clock.Clock
 	OnRevoked        func(ctx context.Context, tenantID, keyID string)
 }
 
@@ -551,9 +552,7 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.ConfirmCodeGenerator == nil {
 		cfg.ConfirmCodeGenerator = randomConfirmCode
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	cfg.Clock = clock.Effective(cfg.Clock)
 	s := &Service{
 		cfg:   cfg,
 		proto: cfg.Protocol.Effective(),
@@ -570,7 +569,7 @@ func (s *Service) Protocol() Protocol {
 	return s.proto
 }
 
-func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
+func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
 
 func (s *Service) permManage() string {
 	if p := strings.TrimSpace(s.cfg.PermissionManage); p != "" {

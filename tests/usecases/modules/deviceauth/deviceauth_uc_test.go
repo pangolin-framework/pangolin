@@ -38,7 +38,7 @@ func setupDeviceAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*d
 		ReplayWindow:       30 * time.Second,
 		MaxBodyBytes:       64 * 1024,
 		MaxConfirmAttempts: 3,
-		Clock:              clk.Now,
+		Clock:              clk,
 		OnRevoked:          func(context.Context, string, string) { revoked.Add(1) },
 	})
 	if err != nil {

@@ -45,11 +45,11 @@ func TestUC_PROP_01_ServiceASignsServiceBVerifiesAndRestoresContext(t *testing.T
 	actors := ucharness.NewActors(t, nil)
 	actors.GrantTenant(t, "t-alpha", scope.PrincipalRef{ID: "alice", Kind: "user"}, 1)
 
-	signerA, err := propagation.NewSigner(ring, "service-a", propagation.WithClock(clk.Now), propagation.WithTTL(time.Minute))
+	signerA, err := propagation.NewSigner(ring, "service-a", propagation.WithClock(clk), propagation.WithTTL(time.Minute))
 	if err != nil {
 		t.Fatalf("NewSigner A: %v", err)
 	}
-	verifierB, err := propagation.NewSigner(ring, "service-b", propagation.WithClock(clk.Now), propagation.WithAllowedCallers("service-a"))
+	verifierB, err := propagation.NewSigner(ring, "service-b", propagation.WithClock(clk), propagation.WithAllowedCallers("service-a"))
 	if err != nil {
 		t.Fatalf("NewSigner B: %v", err)
 	}
@@ -160,9 +160,9 @@ func TestUC_PROP_02_ExpiredSkewTamperedCallerAndPurposeRejected(t *testing.T) {
 	actors := ucharness.NewActors(t, nil)
 	ctx := actors.AsUser(t, "t-alpha", "alice")
 
-	signerA, _ := propagation.NewSigner(ring, "service-a", propagation.WithClock(clk.Now), propagation.WithTTL(30*time.Second))
+	signerA, _ := propagation.NewSigner(ring, "service-a", propagation.WithClock(clk), propagation.WithTTL(30*time.Second))
 	verifierB, _ := propagation.NewSigner(ring, "service-b",
-		propagation.WithClock(clk.Now),
+		propagation.WithClock(clk),
 		propagation.WithClockSkew(5*time.Second),
 		propagation.WithAllowedCallers("service-a"),
 	)
@@ -220,7 +220,7 @@ func TestUC_PROP_02_ExpiredSkewTamperedCallerAndPurposeRejected(t *testing.T) {
 
 	t.Run("boundary-untrusted-caller-and-different-purpose-rejected", func(t *testing.T) {
 		// Untrusted caller "service-evil" -> 403 ErrUntrustedCaller.
-		evilSigner, _ := propagation.NewSigner(ring, "service-evil", propagation.WithClock(clk.Now))
+		evilSigner, _ := propagation.NewSigner(ring, "service-evil", propagation.WithClock(clk))
 		evilTok, _ := evilSigner.SignFromContext(ctx)
 		if code := sendTok(evilTok); code != http.StatusForbidden {
 			t.Fatalf("untrusted caller code=%d, want 403", code)
@@ -230,7 +230,7 @@ func TestUC_PROP_02_ExpiredSkewTamperedCallerAndPurposeRejected(t *testing.T) {
 		otherKey, _ := keyring.GenerateKey("other.purpose", keyring.AlgHS256, clk.Now())
 		otherSt, _ := keyring.NewMemoryStore(otherKey)
 		otherRing, _ := keyring.NewManager(otherSt)
-		otherPurposeSigner, _ := propagation.NewSigner(otherRing, "service-a", propagation.WithPurpose("other.purpose"), propagation.WithClock(clk.Now))
+		otherPurposeSigner, _ := propagation.NewSigner(otherRing, "service-a", propagation.WithPurpose("other.purpose"), propagation.WithClock(clk))
 		otherTok, _ := otherPurposeSigner.SignFromContext(ctx)
 		if code := sendTok(otherTok); code != http.StatusUnauthorized {
 			t.Fatalf("wrong purpose code=%d, want 401", code)

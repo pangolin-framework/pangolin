@@ -81,3 +81,8 @@ v0.6.0 新增公鑰帶外認證模組與稽核四層正交擴充：
 v0.7.0 補齊全模組 UOW 交易對齊、認證／權限／API Key 企業能力與離線稽核驗證：
 - 六組 DB Store（`modules/identity/database`、`modules/identity/oidc`、`modules/pubkeyauth/database`、`modules/apikey/database`、`security/keyring/database`、`platform/settings/database`）全面自動感知 `persistence/database.Current(ctx)`，支援單一 UOW 跨模組原子提交／回滾與 SQLite `MaxOpen(1)` 安全共存。
 - 新增 4 支跨三資料庫附加遷移（嚴格維持 `< 5000000` 框架遷移區間）：`4910001_identity_optional_email.sql`、`4910002_oidc_enterprise.sql`、`4910003_pubkeyauth_revoke_meta.sql` 與 `4910004_apikey_revoke_reason.sql`；`security/policy`（角色反查／批次計數／級聯刪除）與 `platform/audit`（`PreviewArchiveBefore`／`VerifyArchiveChain`）零新遷移。
+
+v0.7.1（取代並 `retract v0.7.0`）新增全倉可 DI 注入統一時鐘、反繞過靜態護欄與兩段式發版硬鎖（零新增遷移，詳見 [ADR15](../adr/ADR15-injectable-clock-and-enforcement.md)）：
+- `kernel/clock`（零內部依賴）：雙層 `Clock`／`TimerClock` 介面、`System()`、`*Fake`（含 2099 哨兵年 `NewSentinelFake()`）與 `clock.Func`，搭配 `kernel/di`、`kernel/module.Composition.ProvideBuiltIn`、`kernel/runtime`（`Options.Clock`）與 `kernel/app`（`WithClock`、`OnReady`）自動以 Host 內建 Singleton 注入所有模組。
+- 全框架所有既有與新增時鐘注入點統一採用 `clock.Clock`／`clock.TimerClock`，且 `events/postgres`（14 處）與 `platform/jobs/postgres`（9 處）DML `now()` 全面改由注入時鐘參數化。
+- `tools/archguard` 新增 5 條反繞過規則（`EnforceClockDiscipline`／`EnforceTestClockDiscipline`）與嵌套 Go 子模組動態掃描，並由 `pangolin new` 預設啟用。

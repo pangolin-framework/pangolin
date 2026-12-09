@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -42,11 +43,24 @@ type Telemetry struct {
 	queueAge metric.Float64Gauge
 	logger   *slog.Logger
 	module   string
+	clock    clock.Clock
+}
+
+// Option customizes Telemetry construction.
+type Option func(*Telemetry)
+
+// WithClock injects a Clock for operation latency recording.
+func WithClock(c clock.Clock) Option {
+	return func(t *Telemetry) {
+		if c != nil {
+			t.clock = c
+		}
+	}
 }
 
 // The application owns SDK providers, exporters, sampling, retention and shutdown.
 // Only fixed operation/result names are metric labels; owner IDs are never labels.
-func New(tp trace.TracerProvider, mp metric.MeterProvider, writer io.Writer, module string) (*Telemetry, error) {
+func New(tp trace.TracerProvider, mp metric.MeterProvider, writer io.Writer, module string, opts ...Option) (*Telemetry, error) {
 	if tp == nil || mp == nil || writer == nil || !safeID.MatchString(module) {
 		return nil, ErrConfig
 	}
@@ -58,7 +72,22 @@ func New(tp trace.TracerProvider, mp metric.MeterProvider, writer io.Writer, mod
 	if err := errors.Join(e1, e2, e3, e4); err != nil {
 		return nil, err
 	}
-	return &Telemetry{tp.Tracer("pangolin-framework"), count, latency, gauge, queueAge, slog.New(slog.NewJSONHandler(writer, nil)), module}, nil
+	t := &Telemetry{
+		tracer:   tp.Tracer("pangolin-framework"),
+		count:    count,
+		latency:  latency,
+		gauge:    gauge,
+		queueAge: queueAge,
+		logger:   slog.New(slog.NewJSONHandler(writer, nil)),
+		module:   module,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
+		}
+	}
+	t.clock = clock.Effective(t.clock)
+	return t, nil
 }
 func WithMessage(ctx context.Context, kind, id string) context.Context {
 	if (kind == "event" || kind == "job") && safeID.MatchString(id) {
@@ -113,7 +142,8 @@ func Start(ctx context.Context, operation string) (context.Context, func(error))
 	default:
 		operation = "use_case"
 	}
-	started := time.Now()
+	clk := clock.Effective(t.clock)
+	started := clk.Now()
 	ctx, span := t.tracer.Start(ctx, operation)
 	return ctx, func(err error) {
 		defer func() { _ = recover() }() // Telemetry cannot rewrite a confirmed business outcome.
@@ -125,7 +155,7 @@ func Start(ctx context.Context, operation string) (context.Context, func(error))
 		}
 		attrs := []attribute.KeyValue{attribute.String("module", t.module), attribute.String("operation", operation), attribute.String("result", result)}
 		t.count.Add(ctx, 1, metric.WithAttributes(attrs...))
-		t.latency.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(attrs...))
+		t.latency.Record(ctx, clock.Since(clk, started).Seconds(), metric.WithAttributes(attrs...))
 		opID := OperationID(ctx)
 		if opID != "" {
 			span.SetAttributes(attribute.String("operation_id", opID))

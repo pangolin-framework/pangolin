@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 func TestRealSignatureRotationAndFixtureValidation(t *testing.T) {
@@ -94,5 +96,29 @@ func TestRealSignatureRotationAndFixtureValidation(t *testing.T) {
 	}
 	if len(keys.Keys) != 2 || keys.Keys[0]["kid"] != "2" || keys.Keys[1]["kid"] != "1" {
 		t.Fatalf("wrong JWKS: %v", keys)
+	}
+
+	// Deterministic sentinel clock injection stamps iat/exp in year 2099.
+	s.Clock = clock.NewSentinelFake()
+	sentinelResp := request(http.MethodPost, "/token", `{"subject":"bob","tenant_id":"tenant-b"}`)
+	if sentinelResp.Code != 200 {
+		t.Fatalf("sentinel token status = %d", sentinelResp.Code)
+	}
+	var sentinelResult struct {
+		Token string `json:"access_token"`
+	}
+	if err := json.Unmarshal(sentinelResp.Body.Bytes(), &sentinelResult); err != nil {
+		t.Fatal(err)
+	}
+	sentinelClaims, err := base64.RawURLEncoding.DecodeString(strings.Split(sentinelResult.Token, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sentinelPayload map[string]any
+	if err := json.Unmarshal(sentinelClaims, &sentinelPayload); err != nil {
+		t.Fatal(err)
+	}
+	if int64(sentinelPayload["iat"].(float64)) != clock.SentinelTime.Unix() {
+		t.Fatalf("expected sentinel iat %d, got %v", clock.SentinelTime.Unix(), sentinelPayload["iat"])
 	}
 }

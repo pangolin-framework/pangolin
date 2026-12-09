@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	idhttp "github.com/pangolin-framework/pangolin/modules/identity/http"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
@@ -110,7 +111,7 @@ func TestHTTPImpersonationBlockedAndErrorCodeSanitization(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return *now },
+		Clock:          clock.Func(func() time.Time { return *now }),
 		ImpersonationAudit: func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string, string) error {
 			return errors.New("secret-sql-error-details")
 		},

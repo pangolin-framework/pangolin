@@ -5,6 +5,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 )
 
@@ -14,6 +15,9 @@ type Options struct {
 	// StartupChecks run after providers are sealed and before any Start. Persistence
 	// assemblies register schema compatibility and complete Scope inventory here.
 	StartupChecks []func(context.Context, module.Runtime) error
+	// Clock injects the framework's shared Singleton clock.Clock and
+	// clock.TimerClock into the DI container (defaults to clock.System()).
+	Clock clock.Clock
 }
 
 type Host interface {

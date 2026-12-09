@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -199,7 +200,7 @@ func TestStoreCRUDAndErrorPaths(t *testing.T) {
 	defer cleanup()
 
 	fixedNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	store.Clock = func() time.Time { return fixedNow }
+	store.Clock = clock.NewFake(fixedNow)
 
 	ctx := context.Background()
 	globalLayer := settings.Layer{}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
@@ -70,12 +71,14 @@ type Service struct {
 	sources  *ValueSourceRegistry
 	localBus local.LocalEventBus
 	i18nMgr  *i18n.Manager
-	now      func() time.Time
+	clock    clock.Clock
 
 	writeMu sync.Mutex
 	cacheMu sync.RWMutex
 	cache   map[settings.Layer]*cachedLayer
 }
+
+func (s *Service) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 // Option customizes Service.
 type Option func(*Service)
@@ -91,10 +94,10 @@ func WithI18nManager(mgr *i18n.Manager) Option {
 }
 
 // WithClock overrides the UTC clock used for date segments and period keys.
-func WithClock(now func() time.Time) Option {
+func WithClock(c clock.Clock) Option {
 	return func(s *Service) {
-		if now != nil {
-			s.now = now
+		if c != nil {
+			s.clock = c
 		}
 	}
 }
@@ -112,7 +115,6 @@ func NewService(settingsStore SettingsStore, counter sequence.Counter, sources *
 		settings: settingsStore,
 		counter:  counter,
 		sources:  sources,
-		now:      time.Now,
 		cache:    make(map[settings.Layer]*cachedLayer),
 	}
 	for _, opt := range opts {
@@ -120,6 +122,7 @@ func NewService(settingsStore SettingsStore, counter sequence.Counter, sources *
 			opt(s)
 		}
 	}
+	s.clock = clock.Effective(s.clock)
 	return s, nil
 }
 

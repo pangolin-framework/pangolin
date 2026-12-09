@@ -3,15 +3,18 @@ package lock
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 func TestMemoryLockerLifecycleAndFencing(t *testing.T) {
 	now := time.Now()
-	locker := NewMemory(WithClock(func() time.Time { return now }))
+	locker := NewMemory(WithClock(clock.Func(func() time.Time { return now })))
 	ctx := context.Background()
 
 	l1, err := locker.Acquire(ctx, "cron:leader", 5*time.Second)
@@ -74,41 +77,71 @@ func TestMemoryLockerLifecycleAndFencing(t *testing.T) {
 }
 
 func TestAcquireWaitAndAutoRenew(t *testing.T) {
-	locker := NewMemory()
-	ctx := context.Background()
+	fake := clock.NewSentinelFake()
+	locker := NewMemory(WithClock(fake))
+	ctx := t.Context()
 
 	l1, err := locker.Acquire(ctx, "job:1", 200*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitDone := make(chan struct{})
+	var (
+		l2   Lease
+		wErr error
+	)
 	go func() {
-		time.Sleep(35 * time.Millisecond)
-		_ = l1.Release(context.Background())
+		defer close(waitDone)
+		l2, wErr = AcquireWait(ctx, locker, "job:1", 200*time.Millisecond,
+			WithRetryInterval(5*time.Millisecond),
+			WithMaxRetryInterval(20*time.Millisecond),
+			WithWaitClock(fake),
+		)
 	}()
-
-	l2, err := AcquireWait(ctx, locker, "job:1", 200*time.Millisecond, WithRetryInterval(5*time.Millisecond), WithMaxRetryInterval(20*time.Millisecond))
-	if err != nil {
-		t.Fatalf("AcquireWait failed: %v", err)
+	if err := fake.WaitForWaiters(ctx, 1); err != nil {
+		t.Fatalf("WaitForWaiters AcquireWait: %v", err)
+	}
+	if err := l1.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fake.Advance(20 * time.Millisecond)
+	<-waitDone
+	if wErr != nil {
+		t.Fatalf("AcquireWait failed: %v", wErr)
 	}
 	if l2.FencingToken() != 2 {
 		t.Fatalf("expected fence 2, got %d", l2.FencingToken())
 	}
 
-	stop, lost := StartAutoRenew(ctx, l2, 80*time.Millisecond, 20*time.Millisecond)
-	time.Sleep(65 * time.Millisecond)
+	expBefore := l2.ExpiresAt()
+	stop, lost := StartAutoRenew(ctx, l2, 200*time.Millisecond, 20*time.Millisecond, WithRenewClock(fake))
+	if err := fake.WaitForWaiters(ctx, 1); err != nil {
+		t.Fatalf("WaitForWaiters auto-renew: %v", err)
+	}
+	fake.Advance(20 * time.Millisecond)
+	for !l2.ExpiresAt().After(expBefore) {
+		runtime.Gosched()
+	}
 	select {
 	case err := <-lost:
 		t.Fatalf("unexpected auto-renew failure: %v", err)
 	default:
 	}
 	stop()
+	if err := <-lost; err != nil {
+		t.Fatalf("unexpected auto-renew error on stop: %v", err)
+	}
 	_ = l2.Release(ctx)
 
 	// AutoRenew reports ErrLeaseLost when lease is released externally.
 	l3, _ := locker.Acquire(ctx, "job:2", 80*time.Millisecond)
-	stop3, lost3 := StartAutoRenew(ctx, l3, 80*time.Millisecond, 15*time.Millisecond)
+	stop3, lost3 := StartAutoRenew(ctx, l3, 80*time.Millisecond, 15*time.Millisecond, WithRenewClock(fake))
 	defer stop3()
+	if err := fake.WaitForWaiters(ctx, 1); err != nil {
+		t.Fatalf("WaitForWaiters auto-renew 3: %v", err)
+	}
 	_ = l3.Release(ctx)
+	fake.Advance(15 * time.Millisecond)
 	select {
 	case err := <-lost3:
 		if !errors.Is(err, ErrLeaseLost) {
@@ -200,4 +233,88 @@ func TestLockValidationAndConcurrency(t *testing.T) {
 	if winners.Load() != 1 {
 		t.Fatalf("expected exactly 1 concurrent winner, got %d", winners.Load())
 	}
+}
+
+func TestAcquireWaitAndAutoRenewWithFakeClock(t *testing.T) {
+	fake := clock.NewSentinelFake()
+	locker := NewMemory(WithClock(fake))
+	ctx := context.Background()
+
+	l1, err := locker.Acquire(ctx, "virt:1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acquired := make(chan Lease, 1)
+	acqErr := make(chan error, 1)
+	go func() {
+		l, err := AcquireWait(ctx, locker, "virt:1", time.Minute,
+			WithRetryInterval(10*time.Second),
+			WithMaxRetryInterval(30*time.Second),
+			WithWaitClock(fake),
+			WithWaitClock(nil),
+			nil,
+		)
+		if err != nil {
+			acqErr <- err
+			return
+		}
+		acquired <- l
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer waitCancel()
+	if err := fake.WaitForWaiters(waitCtx, 1); err != nil {
+		t.Fatalf("WaitForWaiters 1: %v", err)
+	}
+	// First retry wakes up while l1 still holds lock -> backoff doubles to 20s.
+	fake.Advance(10 * time.Second)
+	if err := fake.WaitForWaiters(waitCtx, 1); err != nil {
+		t.Fatalf("WaitForWaiters 2: %v", err)
+	}
+	if err := l1.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fake.Advance(20 * time.Second)
+
+	var l2 Lease
+	select {
+	case err := <-acqErr:
+		t.Fatalf("AcquireWait with fake clock failed: %v", err)
+	case l2 = <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AcquireWait")
+	}
+	if l2.FencingToken() != 2 {
+		t.Fatalf("expected fence 2, got %d", l2.FencingToken())
+	}
+
+	// StartAutoRenew with WithRenewClock extends virtual lease deterministically without sleeping.
+	expBefore := l2.ExpiresAt()
+	stop, lost := StartAutoRenew(ctx, l2, time.Minute, 20*time.Second, WithRenewClock(fake), WithRenewClock(nil), nil)
+	if err := fake.WaitForWaiters(waitCtx, 1); err != nil {
+		t.Fatalf("WaitForWaiters renew: %v", err)
+	}
+	fake.Advance(20 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for !l2.ExpiresAt().After(expBefore) {
+		if time.Now().After(deadline) {
+			t.Fatalf("auto-renew did not extend virtual lease: before=%v after=%v", expBefore, l2.ExpiresAt())
+		}
+		runtime.Gosched()
+	}
+	// Release externally -> next virtual tick reports ErrLeaseLost.
+	if err := l2.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fake.Advance(20 * time.Second)
+	select {
+	case err := <-lost:
+		if !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("expected ErrLeaseLost on virtual auto-renew, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for virtual auto-renew loss")
+	}
+	stop()
 }

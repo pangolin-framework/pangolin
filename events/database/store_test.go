@@ -15,6 +15,7 @@ import (
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -819,5 +820,61 @@ func TestStorePurgeAndErrorEdges(t *testing.T) {
 	_ = dbDrop.Close()
 	if _, err := sDrop.Purge(authDrop, future, future); err == nil {
 		t.Fatal("expected Purge BeginTx error on closed DB")
+	}
+}
+
+func TestStoreSentinelClockDeterministicLease(t *testing.T) {
+	fake := clock.NewSentinelFake()
+	db, mgr, authCtx := setupSQLiteEvents(t, "ev_sentinel_clock")
+	policy := outbox.Policy{
+		Lease:          5 * time.Minute,
+		SendTimeout:    time.Second,
+		RetryInitial:   time.Minute,
+		RetryMax:       10 * time.Minute,
+		MaxAttempts:    3,
+		JitterFraction: 0,
+	}
+	store, err := database.NewStore(db, dbport.SQLiteDialect, policy, database.WithClock(fake), database.WithClock(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := distributed.NewEnvelope(authCtx, "bookstore", "book.created", 1, json.RawMessage(`{"id":"sc1"}`),
+		distributed.WithEventID("evt-sentinel-1"),
+		distributed.WithCorrelationID("corr-sc1"),
+		distributed.WithClock(fake),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := distributed.Encode(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return store.Append(txCtx, env, raw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Claim at T=2099-01-01T00:00:00Z succeeds; immediate second claim returns nil because lease lasts 5m.
+	claim1, err := store.Claim(authCtx, "worker-1", policy)
+	if err != nil || claim1 == nil {
+		t.Fatalf("first claim = (%v, %v)", claim1, err)
+	}
+	if claim2, err := store.Claim(authCtx, "worker-2", policy); err != nil || claim2 != nil {
+		t.Fatalf("expected nil claim while leased, got (%v, %v)", claim2, err)
+	}
+	// Advance 4m59s: still leased!
+	fake.Advance(4*time.Minute + 59*time.Second)
+	if claim3, err := store.Claim(authCtx, "worker-2", policy); err != nil || claim3 != nil {
+		t.Fatalf("expected nil claim before lease expiry, got (%v, %v)", claim3, err)
+	}
+	// Advance 2s past 5m lease: deterministic reclaim with ZERO wall-clock sleep!
+	fake.Advance(2 * time.Second)
+	claim4, err := store.Claim(authCtx, "worker-2", policy)
+	if err != nil || claim4 == nil || claim4.Token == claim1.Token {
+		t.Fatalf("expected reclaimed job with new token after Advance, got (%v, %v)", claim4, err)
+	}
+	if err := store.Complete(authCtx, *claim4, true, 0, ""); err != nil {
+		t.Fatal(err)
 	}
 }

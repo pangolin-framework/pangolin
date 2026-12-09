@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	pghttp "github.com/pangolin-framework/pangolin/transport/http"
 )
 
@@ -121,17 +122,19 @@ func HashLoginAccount(account string) string {
 type LoginThrottler struct {
 	store  LoginThrottleStore
 	policy LoginThrottlePolicy
-	now    func() time.Time
+	clock  clock.Clock
 }
+
+func (t *LoginThrottler) now() time.Time { return clock.Effective(t.clock).Now().UTC() }
 
 // LoginThrottlerOption customizes LoginThrottler.
 type LoginThrottlerOption func(*LoginThrottler)
 
 // WithLoginClock overrides the clock used by LoginThrottler.
-func WithLoginClock(now func() time.Time) LoginThrottlerOption {
+func WithLoginClock(c clock.Clock) LoginThrottlerOption {
 	return func(t *LoginThrottler) {
-		if now != nil {
-			t.now = now
+		if c != nil {
+			t.clock = c
 		}
 	}
 }
@@ -147,13 +150,13 @@ func NewLoginThrottler(store LoginThrottleStore, policy LoginThrottlePolicy, opt
 	t := &LoginThrottler{
 		store:  store,
 		policy: policy,
-		now:    time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(t)
 		}
 	}
+	t.clock = clock.Effective(t.clock)
 	return t, nil
 }
 

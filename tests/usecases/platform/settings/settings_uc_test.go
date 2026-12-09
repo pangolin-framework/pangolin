@@ -438,14 +438,13 @@ func (c *failingDeleteCache) Delete(ctx context.Context, r cache.Resource) error
 
 func TestUC_SET_04_CacheNotificationFailureReportedAndConvergesAfterTTL(t *testing.T) {
 	errPub := errors.New("cache-invalidation-bus-down")
-	clk := ucharness.NewDefaultClock()
-	_ = clk
-	memCache, _ := cache.NewMemory("app", "v1", 64)
+	clk := ucharness.NewSentinelClock()
+	memCache, _ := cache.NewMemoryWithClock("app", "v1", 64, clk)
 	fc := &failingDeleteCache{inner: memCache, err: errPub}
 	prov := settings.NewMemoryProvider(settings.PublisherFunc(func(context.Context, settings.Change) error {
 		return errPub
 	}))
-	svc, err := settings.NewWithOptions(prov, fc, nil, 40*time.Millisecond, settings.WithDefinitions(
+	svc, err := settings.NewWithOptions(prov, fc, nil, time.Minute, settings.WithDefinitions(
 		settings.Definition{Key: "ui.theme", Default: json.RawMessage(`"light"`), Inherit: true},
 	))
 	if err != nil {
@@ -467,8 +466,8 @@ func TestUC_SET_04_CacheNotificationFailureReportedAndConvergesAfterTTL(t *testi
 		if ver == 0 || !errors.Is(err, errPub) {
 			t.Fatalf("Update = (ver=%d, err=%v), want version>0 and wrapped errPub", ver, err)
 		}
-		// Before TTL expires, cached stale value may still be returned; wait past TTL (40ms) -> converges to "dark"!
-		time.Sleep(60 * time.Millisecond)
+		// Before TTL expires, cached stale value may still be returned; advance past TTL -> converges to "dark"!
+		clk.Advance(time.Minute + time.Second)
 		rAfter, err := svc.Resolve(ctx, "ui.theme")
 		if err != nil || string(rAfter.Value) != `"dark"` {
 			t.Fatalf("Resolve after TTL = (%s, %v), want \"dark\"", string(rAfter.Value), err)

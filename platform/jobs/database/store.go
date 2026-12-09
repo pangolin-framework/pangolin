@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
@@ -55,19 +56,42 @@ type Store struct {
 	registry  *jobs.Registry
 	policy    jobs.Policy
 	authorize func(context.Context, string) error
+	clock     clock.Clock
 }
 
 var _ jobs.Store = (*Store)(nil)
 
-func NewStore(db *sql.DB, dialect dbport.Dialect, registry *jobs.Registry, policy jobs.Policy, authorize func(context.Context, string) error) (*Store, error) {
+// StoreOption customizes Store construction.
+type StoreOption func(*Store)
+
+// WithClock injects a deterministic Clock for job enqueue, lease, deadline,
+// retention purge, and queue age calculations.
+func WithClock(c clock.Clock) StoreOption {
+	return func(s *Store) {
+		if c != nil {
+			s.clock = c
+		}
+	}
+}
+
+func NewStore(db *sql.DB, dialect dbport.Dialect, registry *jobs.Registry, policy jobs.Policy, authorize func(context.Context, string) error, opts ...StoreOption) (*Store, error) {
 	if db == nil || registry == nil || authorize == nil {
 		return nil, jobs.ErrInvalid
 	}
 	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
-	return &Store{db: db, dialect: dialect.Effective(), registry: registry, policy: policy, authorize: authorize}, nil
+	s := &Store{db: db, dialect: dialect.Effective(), registry: registry, policy: policy, authorize: authorize}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	s.clock = clock.Effective(s.clock)
+	return s, nil
 }
+
+func (s *Store) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 func (s *Store) table() string         { return s.dialect.Table("pangolin_jobs", "jobs") }
 func (s *Store) countersTable() string { return s.dialect.Table("pangolin_jobs", "queue_counters") }
@@ -218,7 +242,7 @@ func (s *Store) Enqueue(ctx context.Context, j jobs.Job) (returned error) {
 		return err
 	}
 	hash := sha256.Sum256(raw)
-	now := dbport.TimestampParam(d, time.Now().UTC())
+	now := dbport.TimestampParam(d, s.now())
 	query := fmt.Sprintf(
 		"INSERT INTO %s(id,tenant_id,scope_kind,scope_id,document,fingerprint,due_at,deadline,created_at) VALUES(%s)",
 		tbl, d.Placeholders(1, 9),
@@ -233,7 +257,7 @@ func (s *Store) Claim(ctx context.Context, name string) (*jobs.Claim, error) {
 	}
 	d := s.dialect
 	tbl := s.table()
-	now := time.Now().UTC()
+	now := s.now()
 	nowParam := dbport.TimestampParam(d, now)
 
 	if d.Engine == dbport.EngineSQLite {
@@ -338,7 +362,7 @@ func (s *Store) Claim(ctx context.Context, name string) (*jobs.Claim, error) {
 func (s *Store) Finish(ctx context.Context, c jobs.Claim, success bool, delay time.Duration, code string) error {
 	d := s.dialect
 	tbl := s.table()
-	now := time.Now().UTC()
+	now := s.now()
 	nowParam := dbport.TimestampParam(d, now)
 	state := "pending"
 	if success {
@@ -418,7 +442,7 @@ func (s *Store) Finish(ctx context.Context, c jobs.Claim, success bool, delay ti
 func (s *Store) Cancelled(ctx context.Context, c jobs.Claim) (bool, error) {
 	d := s.dialect
 	tbl := s.table()
-	nowParam := dbport.TimestampParam(d, time.Now().UTC())
+	nowParam := dbport.TimestampParam(d, s.now())
 	query := fmt.Sprintf(
 		"SELECT cancel_requested FROM %s WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s",
 		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
@@ -437,7 +461,7 @@ func (s *Store) Cancelled(ctx context.Context, c jobs.Claim) (bool, error) {
 func (s *Store) Release(ctx context.Context, c jobs.Claim) error {
 	d := s.dialect
 	tbl := s.table()
-	now := time.Now().UTC()
+	now := s.now()
 	nowParam := dbport.TimestampParam(d, now)
 	updateSQL := fmt.Sprintf(
 		"UPDATE %s SET state=CASE WHEN cancel_requested=%s THEN 'cancelled' WHEN attempts >= %s OR deadline <= %s THEN 'dead' ELSE 'pending' END,due_at=%s,lease_token=NULL,locked_until=NULL,finished_at=CASE WHEN cancel_requested=%s OR attempts >= %s OR deadline <= %s THEN %s ELSE NULL END WHERE id=%s AND lease_token=%s AND state='processing' AND locked_until > %s",
@@ -488,7 +512,7 @@ func (s *Store) manage(ctx context.Context, id, trace string, replay bool) (retu
 	}
 	d := s.dialect
 	tbl := s.table()
-	nowParam := dbport.TimestampParam(d, time.Now().UTC())
+	nowParam := dbport.TimestampParam(d, s.now())
 	var res dbport.ExecResult
 	if replay {
 		query := fmt.Sprintf(
@@ -526,7 +550,9 @@ func (s *Store) manage(ctx context.Context, id, trace string, replay bool) (retu
 	if res.RowsAffected != 1 {
 		return jobs.ErrInvalid
 	}
-	return audit.NewRecorder(d).Record(ctx, audit.Record{Action: action, Resource: id, Result: "accepted", Trace: trace})
+	rec := audit.NewRecorder(d)
+	rec.Clock = s.clock
+	return rec.Record(ctx, audit.Record{Action: action, Resource: id, Result: "accepted", Trace: trace})
 }
 
 // Purge removes terminal records only after the configured safe replay window
@@ -557,7 +583,7 @@ func (s *Store) Purge(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 
-	cutoff := dbport.TimestampParam(d, time.Now().UTC().Add(-s.policy.Retention))
+	cutoff := dbport.TimestampParam(d, s.now().Add(-s.policy.Retention))
 	query := fmt.Sprintf("DELETE FROM %s WHERE state IN('succeeded','cancelled') AND finished_at < %s", tbl, d.Placeholder(1))
 	res, err := tx.ExecContext(ctx, query, cutoff)
 	if err != nil {
@@ -600,7 +626,7 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	}
 	if oldest != nil {
 		if ts, err := dbport.ParseTimestamp(oldest); err == nil {
-			if age := time.Since(ts); age > 0 {
+			if age := s.now().Sub(ts); age > 0 {
 				st.Oldest = age
 			}
 		}

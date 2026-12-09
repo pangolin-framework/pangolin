@@ -23,7 +23,7 @@ func TestUC_DEF_01_CompositeReaderMergesServicesAndRejectsKeyConflict(t *testing
 			t.Fatalf("defdb.NewStore: %v", err)
 		}
 		clk := ucharness.NewDefaultClock()
-		pub, err := definitions.NewPublisher(store, clk.Now)
+		pub, err := definitions.NewPublisher(store, clk)
 		if err != nil {
 			t.Fatalf("NewPublisher: %v", err)
 		}
@@ -105,7 +105,7 @@ func TestUC_DEF_02_IdempotentSameVersionPublishAndNewVersionReplacesOld(t *testi
 		t.Fatalf("defdb.NewStore: %v", err)
 	}
 	clk := ucharness.NewDefaultClock()
-	pub, _ := definitions.NewPublisher(store, clk.Now)
+	pub, _ := definitions.NewPublisher(store, clk)
 	reader, _ := definitions.NewCompositeReader(store)
 	ctx := context.Background()
 
@@ -157,7 +157,7 @@ func TestUC_DEF_02_IdempotentSameVersionPublishAndNewVersionReplacesOld(t *testi
 	})
 
 	t.Run("negative-empty-bundle-with-missing-store-construction-rejected", func(t *testing.T) {
-		if _, err := definitions.NewPublisher(nil, clk.Now); !errors.Is(err, definitions.ErrInvalid) {
+		if _, err := definitions.NewPublisher(nil, clk); !errors.Is(err, definitions.ErrInvalid) {
 			t.Fatalf("NewPublisher(nil) err = %v, want ErrInvalid", err)
 		}
 		if _, err := definitions.NewCompositeReader(nil); !errors.Is(err, definitions.ErrInvalid) {

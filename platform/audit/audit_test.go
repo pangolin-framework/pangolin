@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -53,6 +55,32 @@ func TestSecurityLogSurvivesCanceledOperation(t *testing.T) {
 	if err := (Recorder{}).Record(context.Background(), Record{}); err == nil {
 		t.Fatal("invalid record")
 	}
+
+	// SetClock on nil receiver is a safe no-op; on non-nil SecurityLog stamps deterministic Entry.At.
+	var nilLog *SecurityLog
+	nilLog.SetClock(clock.NewSentinelFake())
+	fake := clock.NewSentinelFake()
+	var clkBuf bytes.Buffer
+	clkLog, err := NewSecurityLog(&clkBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clkLog.SetClock(fake)
+	if err := clkLog.Write(context.Background(), Record{Action: "books.read", Resource: "book:1", Result: "allowed", Trace: "op-clk"}); err != nil {
+		t.Fatal(err)
+	}
+	var entry Entry
+	if err := json.Unmarshal(clkBuf.Bytes(), &entry); err != nil {
+		t.Fatal(err)
+	}
+	if !entry.At.Equal(clock.SentinelTime) {
+		t.Fatalf("SecurityLog.SetClock Entry.At = %v, want %v", entry.At, clock.SentinelTime)
+	}
+	rec := NewRecorder(database.SQLiteDialect)
+	rec.Clock = fake
+	if !rec.now().Equal(clock.SentinelTime) {
+		t.Fatalf("Recorder.Clock now = %v, want %v", rec.now(), clock.SentinelTime)
+	}
 }
 
 func TestSanitizeCSVCellBoolLiteralAndDedupEviction(t *testing.T) {
@@ -86,7 +114,7 @@ func TestSanitizeCSVCellBoolLiteralAndDedupEviction(t *testing.T) {
 		DB:             fakeDB,
 		Dialect:        database.SQLiteDialect,
 		SelfAuditDedup: time.Minute,
-		Clock:          func() time.Time { return now },
+		Clock:          clock.NewFake(now),
 	}
 	b := scope.ScopeBinding{
 		Ref:       scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},
@@ -178,7 +206,7 @@ func TestInsertRecordDialectsViaRunner(t *testing.T) {
 			{vals: []any{int64(0), GenesisHash, now}},
 		},
 	}
-	pgMgr := &Manager{Dialect: database.PostgresDialect, HashChainEnabled: true, Clock: func() time.Time { return now }}
+	pgMgr := &Manager{Dialect: database.PostgresDialect, HashChainEnabled: true, Clock: clock.NewFake(now)}
 	rec := StoredRecord{ID: "r1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1", PrincipalKind: "user", PrincipalID: "u1", Action: "a", Resource: "r", Result: "ok", Trace: "t"}
 	if err := pgMgr.insertRecord(context.Background(), pgRunner, &rec, false, ""); err != nil {
 		t.Fatalf("pg genesis insertRecord: %v", err)
@@ -196,7 +224,7 @@ func TestInsertRecordDialectsViaRunner(t *testing.T) {
 			{vals: []any{int64(3), "prev-hash", now.Add(time.Minute)}},
 		},
 	}
-	myMgr := &Manager{Dialect: database.MySQLDialect, HashChainEnabled: true, Clock: func() time.Time { return now }}
+	myMgr := &Manager{Dialect: database.MySQLDialect, HashChainEnabled: true, Clock: clock.NewFake(now)}
 	recMy := rec
 	if err := myMgr.insertRecord(context.Background(), myRunner, &recMy, true, `{"k":"v"}`); err != nil {
 		t.Fatalf("mysql insertRecord: %v", err)
@@ -231,7 +259,7 @@ func TestInsertRecordDialectsViaRunner(t *testing.T) {
 	if err := myMgr.insertRecord(context.Background(), mySelFail, &recMy, false, ""); err == nil {
 		t.Fatal("expected mysql select error")
 	}
-	sqMgr := &Manager{Dialect: database.SQLiteDialect, HashChainEnabled: true, Clock: func() time.Time { return now }}
+	sqMgr := &Manager{Dialect: database.SQLiteDialect, HashChainEnabled: true, Clock: clock.NewFake(now)}
 	sqSelFail := &stubChainRunner{rowResults: []stubRow{{err: errors.New("sqlite select fail")}}}
 	if err := sqMgr.insertRecord(context.Background(), sqSelFail, &rec, false, ""); err == nil {
 		t.Fatal("expected sqlite select error")

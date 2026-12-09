@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -77,7 +78,7 @@ func TestAPIKeyCeilingRotationRevocationAndExpiryNotifications(t *testing.T) {
 	store, _ := apikeydb.NewStore(res.Pool(), dialect)
 	svc, err := apikey.NewService(apikey.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		OnRevoked: func(_ context.Context, _ scope.ScopeRef, keyID string) {
 			disconnectedKey = keyID
 		},
@@ -327,7 +328,7 @@ func TestServiceValidationErrorsListRotateRevokeNotifyAndAuthorizer(t *testing.T
 	var onExpiringErr error
 	svc, err := apikey.NewService(apikey.Config{
 		Store: stub,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		OnExpiring: func(_ context.Context, _ apikey.APIKey) error {
 			return onExpiringErr
 		},

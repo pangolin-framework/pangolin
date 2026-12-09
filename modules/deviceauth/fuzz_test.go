@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -45,7 +46,7 @@ func FuzzVerifyHTTPRequestSignature(f *testing.F) {
 		Store:        store,
 		ReplayWindow: 5 * time.Minute,
 		MaxBodyBytes: 4096,
-		Clock:        func() time.Time { return now },
+		Clock:        clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		f.Fatal(err)

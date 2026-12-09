@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -28,6 +29,8 @@ type Config struct {
 	// Dialect selects SQL generation for PostgreSQL, MySQL, or SQLite.
 	// A zero value defaults to database.PostgresDialect for backward compatibility.
 	Dialect database.Dialect
+	// Clock optionally supplies a deterministic UTC clock for retention expiry.
+	Clock clock.Clock
 }
 type Store struct {
 	config    Config
@@ -49,8 +52,11 @@ func New(c Config, authorize func(context.Context, string) error) (*Store, error
 		return nil, uow.ErrOptionsInvalid
 	}
 	c.Dialect = c.Dialect.Effective()
+	c.Clock = clock.Effective(c.Clock)
 	return &Store{c, authorize}, nil
 }
+
+func (s *Store) now() time.Time { return clock.Effective(s.config.Clock).Now().UTC() }
 
 // CanonicalFingerprint hashes canonical JSON, including the caller's operation
 // and current full owner in the DB unique key. Invalid JSON is rejected.
@@ -135,7 +141,7 @@ func (s *Store) Execute(ctx context.Context, operation, key string, body []byte,
 	d := s.config.Dialect.Effective()
 	tbl := d.Table("pangolin_idempotency", "results")
 	keyCol := d.Identifier("key")
-	now := time.Now().UTC()
+	now := s.now()
 	expiresAt := now.Add(s.config.Retention)
 
 	keyArgs := []any{b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, b.Principal.Kind, b.Principal.ID, operation, key}
@@ -267,7 +273,7 @@ func (s *Store) Query(ctx context.Context, operation, key string) (Result, error
 	if err != nil {
 		return Result{}, err
 	}
-	if !expTime.After(time.Now().UTC()) {
+	if !expTime.After(s.now()) {
 		return Result{State: "expired"}, nil
 	}
 	if !done {

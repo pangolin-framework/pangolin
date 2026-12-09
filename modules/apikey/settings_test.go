@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	"github.com/pangolin-framework/pangolin/platform/cache"
@@ -214,7 +215,7 @@ func TestLegacyFormatBackwardCompatibilityAndRotationUpgrade(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	svc, err := apikey.NewService(apikey.Config{
 		Store:               store,
-		Clock:               func() time.Time { return now },
+		Clock:               clock.Func(func() time.Time { return now }),
 		DefaultPrefix:       "sk_live_",
 		DefaultSecretLength: 40,
 	})
@@ -381,7 +382,7 @@ func TestAPIKeySettingsMultiTenantOrgAncestryAndAdversarialFailClosed(t *testing
 	store := newTestSQLiteStore(t)
 	svc, err := apikey.NewService(apikey.Config{
 		Store:    store,
-		Clock:    func() time.Time { return now },
+		Clock:    clock.Func(func() time.Time { return now }),
 		Settings: setSvc,
 	})
 	if err != nil {
@@ -533,7 +534,7 @@ func TestAPIKeySettingsMultiTenantOrgAncestryAndAdversarialFailClosed(t *testing
 	}
 	for _, tc := range failCases {
 		t.Run(tc.name, func(t *testing.T) {
-			fSvc, err := apikey.NewService(apikey.Config{Store: store, Clock: func() time.Time { return now }, Settings: tc.resolver})
+			fSvc, err := apikey.NewService(apikey.Config{Store: store, Clock: clock.Func(func() time.Time { return now }), Settings: tc.resolver})
 			if err != nil {
 				t.Fatal(err)
 			}

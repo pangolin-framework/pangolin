@@ -26,7 +26,8 @@ def bundle():
     result['common/internal/devidp/idp.go.tmpl']=(ROOT/'internal/testkit/idp/idp.go').read_bytes()
     result['common/deploy/init/001-roles.sql.tmpl']=(ROOT/'deploy/compose/postgres-init/001-roles.sql').read_bytes()
     version=(ROOT/'VERSION').read_text(encoding='utf-8-sig').strip()
-    gomod=(ROOT/'go.mod').read_text().replace('module github.com/pangolin-framework/pangolin','module {{MODULE}}',1)
+    gomod_lines=[line for line in (ROOT/'go.mod').read_text().splitlines() if not line.lstrip().startswith('retract ')]
+    gomod=('\n'.join(gomod_lines)+'\n').replace('module github.com/pangolin-framework/pangolin','module {{MODULE}}',1)
     gomod+=f'\nrequire github.com/pangolin-framework/pangolin v{version}\n\nreplace github.com/pangolin-framework/pangolin => ./framework\n'
     result['common/go.mod.tmpl']=gomod.encode()
     result['common/go.sum.tmpl']=(ROOT/'go.sum').read_bytes()

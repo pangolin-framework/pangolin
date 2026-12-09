@@ -19,6 +19,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/nats"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/realtime"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -126,6 +127,13 @@ func TestReceiverLifecycleWithoutBroker(t *testing.T) {
 	if err := recNil.Close(nil); err != nil || !subCloseNil.closed {
 		t.Fatalf("Close(nil): err=%v closed=%v", err, subCloseNil.closed)
 	}
+	// Close with nil sub runs cleanup.Do cleanly without panic.
+	done4 := make(chan struct{})
+	close(done4)
+	recNoSub := &Receiver{cancel: func() {}, done: done4}
+	if err := recNoSub.Close(context.Background()); err != nil {
+		t.Fatalf("Close(nil sub): %v", err)
+	}
 }
 
 type stubLiveSub struct {
@@ -184,7 +192,7 @@ func TestReceiverRunLoopUnitWithoutBroker(t *testing.T) {
 	invalidProducer := realtimeEnvelope("bad-prod")
 	invalidProducer.Producer = "other"
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	fake := clock.NewSentinelFake()
 	sub := &stubLiveSub{
 		items: []nats.LiveDelivery{
 			{},                          // 0: Next returns transient error
@@ -204,10 +212,20 @@ func TestReceiverRunLoopUnitWithoutBroker(t *testing.T) {
 			nil,
 			nil,
 		},
-		onDone: cancel,
 	}
-	r := &Receiver{sub: sub, hub: hub, cancel: cancel, done: make(chan struct{})}
-	go r.run(runCtx, 2)
+	r := startSubscription(context.Background(), sub, hub, 2, nil, WithClock(nil), WithClock(fake))
+
+	// Transient Next error sleeps 250ms on the injected TimerClock rather than wall-clock time.
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	if err := fake.WaitForWaiters(waitCtx, 1); err != nil {
+		t.Fatalf("receiver did not enter injected clock retry sleep: %v", err)
+	}
+	fake.Advance(249 * time.Millisecond)
+	if got := fake.PendingWaiters(); got != 1 {
+		t.Fatalf("retry backoff fired early after 249ms: pending=%d", got)
+	}
+	fake.Advance(time.Millisecond)
 
 	// Drain the 3 distinct valid deliveries pushed to session (unit-1, unit-2, unit-3).
 	// Notice QueueSize on testHub is 1, so we consume asynchronously as they arrive!
@@ -577,6 +595,7 @@ func TestReceiverNoClientAckAndRedelivery(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("broker never redelivered the unacked message: %+v", info)
 		}
+		//archguard:allow-test-wait reason=polling live NATS JetStream broker consumer redelivery state
 		time.Sleep(250 * time.Millisecond)
 	}
 	// The consumer is owned by this receiver: closing removes it, leaving the
@@ -603,6 +622,7 @@ func onlyRealtimeConsumer(t *testing.T, fixture receiverFixture) string {
 		if len(consumers) == 1 && strings.HasPrefix(consumers[0].Name, "realtime-") {
 			return consumers[0].Name
 		}
+		//archguard:allow-test-wait reason=polling live NATS JetStream broker consumer creation/ack state
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatal("the node consumer was not identifiable")
@@ -619,6 +639,7 @@ func waitConsumerAckPending(t *testing.T, fixture receiverFixture, name string, 
 		if info.NumAckPending == want && info.NumRedelivered == 0 {
 			return
 		}
+		//archguard:allow-test-wait reason=polling live NATS JetStream broker consumer creation/ack state
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("%s: broker acknowledgement did not settle at %d", note, want)

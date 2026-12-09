@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -108,7 +109,7 @@ func TestA15(t *testing.T) {
 				if closed {
 					break
 				}
-				time.Sleep(time.Millisecond)
+				runtime.Gosched()
 			}
 			if h.Ready() {
 				t.Fatal("ready during drain")
@@ -266,7 +267,7 @@ func TestStartFailureDrainsPreviouslyStartedWorker(t *testing.T) {
 		if closed {
 			break
 		}
-		time.Sleep(time.Millisecond)
+		runtime.Gosched()
 	}
 	select {
 	case <-result:

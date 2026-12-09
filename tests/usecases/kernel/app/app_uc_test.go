@@ -91,6 +91,7 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
+		readyCh := make(chan struct{})
 		runDone := make(chan error, 1)
 		go func() {
 			runDone <- app.Run(
@@ -102,6 +103,7 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 				}),
 				app.Roots(dep),
 				app.Participants(phttp.NewServerParticipant(wg)),
+				app.OnReady(func() { close(readyCh) }),
 			)
 		}()
 
@@ -113,6 +115,13 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for HTTP server start")
 		}
+		select {
+		case <-readyCh:
+		case err := <-runDone:
+			t.Fatalf("app.Run exited before ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for app.OnReady")
+		}
 
 		resp, err := http.Get("http://" + addr + "/ping")
 		if err != nil {
@@ -123,11 +132,6 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(body) != "pong" {
 			t.Fatalf("GET /ping = (%d, %q), want (200, pong)", resp.StatusCode, string(body))
 		}
-
-		// addrCh is signaled inside miniHTTPApp.Start before host.Start
-		// finishes its trailing ctx.Err() check and ready.Store(true); allow
-		// app.Run to transition past StartRoot into <-ctx.Done() before cancel.
-		time.Sleep(150 * time.Millisecond)
 
 		cancel()
 		select {
@@ -166,15 +170,11 @@ func TestUC_APP_01_RunServesHTTPAndStopsCleanly(t *testing.T) {
 
 type failingConfigApp struct {
 	module.Base
-	started   *atomic.Bool
-	startedCh chan struct{}
+	started *atomic.Bool
 }
 
 func (m *failingConfigApp) Start(context.Context, module.Runtime) error {
 	m.started.Store(true)
-	if m.startedCh != nil {
-		close(m.startedCh)
-	}
 	return nil
 }
 
@@ -221,24 +221,24 @@ func TestUC_APP_02_InvalidConfigFailsBeforeModuleStart(t *testing.T) {
 
 	t.Run("happy-valid-config-starts-and-stops-cleanly", func(t *testing.T) {
 		var started atomic.Bool
-		startedCh := make(chan struct{})
+		readyCh := make(chan struct{})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		go func() {
 			select {
-			case <-startedCh:
-				time.Sleep(100 * time.Millisecond)
+			case <-readyCh:
 				cancel()
 			case <-ctx.Done():
 			}
 		}()
 		err := app.Run(
 			ctx,
-			&failingConfigApp{started: &started, startedCh: startedCh},
+			&failingConfigApp{started: &started},
 			app.Sources(config.Source{
 				Name:   "environment",
 				Values: map[string]string{"uow.default_timeout": "3s"},
 			}),
+			app.OnReady(func() { close(readyCh) }),
 		)
 		if err != nil || !started.Load() {
 			t.Fatalf("valid config Run = (err=%v, started=%v)", err, started.Load())
@@ -265,24 +265,24 @@ func TestUC_APP_03_StartupChecksErrorWrappedWithCause(t *testing.T) {
 
 	t.Run("happy-passing-startup-check-starts-and-stops-on-cancel", func(t *testing.T) {
 		var started, checked atomic.Bool
-		startedCh := make(chan struct{})
+		readyCh := make(chan struct{})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		go func() {
 			select {
-			case <-startedCh:
-				time.Sleep(100 * time.Millisecond)
+			case <-readyCh:
 				cancel()
 			case <-ctx.Done():
 			}
 		}()
 		err := app.Run(
 			ctx,
-			&failingConfigApp{started: &started, startedCh: startedCh},
+			&failingConfigApp{started: &started},
 			app.StartupChecks(func(context.Context, module.Runtime) error {
 				checked.Store(true)
 				return nil
 			}),
+			app.OnReady(func() { close(readyCh) }),
 		)
 		if err != nil || !checked.Load() || !started.Load() {
 			t.Fatalf("Run = (err=%v, checked=%v, started=%v)", err, checked.Load(), started.Load())

@@ -65,7 +65,7 @@ func setupPM(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*processma
 	sched := &memTimeoutScheduler{}
 
 	runner, err := processmanager.NewRunner(pmStore,
-		processmanager.WithClock(clk.Now),
+		processmanager.WithClock(clk),
 		processmanager.WithOutbox(outboxAdapter{pub: pub}),
 		processmanager.WithTimeoutScheduler(sched),
 	)

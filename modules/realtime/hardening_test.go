@@ -11,6 +11,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -223,5 +224,65 @@ func TestRealtimePublishUnitCoverageWithoutPostgres(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected outbox append error to fail UOW")
+	}
+}
+
+func TestRealtimePublishClockInjection(t *testing.T) {
+	reg, err := distributed.NewRegistry(Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memOutboxStore{}
+	pub, err := outbox.NewPublisher(reg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := clock.NewSentinelFake()
+	hub, err := newModuleHub("unit-clock", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.options.Clock = fake
+	defer hub.Cancel()
+
+	mgr, err := uow.NewManager(memOutboxResource{publisher: pub}, uow.DefaultOptions{
+		DefaultTimeout: 2 * time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := identity.Credential{Kind: identity.BearerKind, Value: "alpha"}
+	verified, _, err := hub.authenticate(context.Background(), cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := hub.bind(verified, tenantScope("alpha"), hub.options.Connect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := Destination{Scope: tenantScope("alpha"), Channel: "updates"}
+
+	if err := mgr.Within(admitted, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(ctx context.Context) error {
+		_, perr := hub.Publish(ctx, dest, json.RawMessage(`{"step":1}`))
+		return perr
+	}); err != nil {
+		t.Fatalf("first Publish failed: %v", err)
+	}
+	fake.Advance(5 * time.Minute)
+	if err := mgr.Within(admitted, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(ctx context.Context) error {
+		_, perr := hub.Publish(ctx, dest, json.RawMessage(`{"step":2}`))
+		return perr
+	}); err != nil {
+		t.Fatalf("second Publish failed: %v", err)
+	}
+	if len(store.appended) != 2 {
+		t.Fatalf("appended = %d, want 2", len(store.appended))
+	}
+	if !store.appended[0].OccurredAt.Equal(clock.SentinelTime) {
+		t.Fatalf("first OccurredAt = %v, want %v", store.appended[0].OccurredAt, clock.SentinelTime)
+	}
+	wantSecond := clock.SentinelTime.Add(5 * time.Minute)
+	if !store.appended[1].OccurredAt.Equal(wantSecond) {
+		t.Fatalf("second OccurredAt = %v, want %v", store.appended[1].OccurredAt, wantSecond)
 	}
 }

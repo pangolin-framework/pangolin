@@ -12,6 +12,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/platform/ratelimit"
@@ -137,6 +138,7 @@ func TestLiveRedisCacheEphemeralLockAndRateLimit(t *testing.T) {
 				}
 			}()
 		}
+		//archguard:allow-test-wait reason=live Redis stampede coalescing concurrency window
 		time.Sleep(25 * time.Millisecond)
 		close(gate)
 		wg.Wait()
@@ -202,6 +204,7 @@ func TestLiveRedisCacheEphemeralLockAndRateLimit(t *testing.T) {
 			t.Fatalf("acquire 2 expected fence 2: %v %v", l2, err)
 		}
 		// Let l2 expire naturally -> l3 acquires with fence 3, l2 renew/release report ErrLeaseLost.
+		//archguard:allow-test-wait reason=wait for live Redis server PEXPIRE TTL expiration
 		time.Sleep(130 * time.Millisecond)
 		l3, err := locker.Acquire(ctx, "leader", time.Second)
 		if err != nil || l3.FencingToken() != 3 {
@@ -284,7 +287,7 @@ func TestLiveRedisCacheEphemeralLockAndRateLimit(t *testing.T) {
 			AccountMaxDelay:        60 * time.Second,
 			FamiliarTTL:            time.Hour,
 		}
-		lt, _ := ratelimit.NewLoginThrottler(ltStore, pol, ratelimit.WithLoginClock(func() time.Time { return now }))
+		lt, _ := ratelimit.NewLoginThrottler(ltStore, pol, ratelimit.WithLoginClock(clock.Func(func() time.Time { return now })))
 
 		// Establish familiar source.
 		if d, err := lt.Reserve(ctx, "t1", "alice", "10.1.1.1"); err != nil || !d.Allowed {

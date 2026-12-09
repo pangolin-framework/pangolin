@@ -121,6 +121,7 @@ func outboxEventID(t *testing.T, adminDSN, marker string) string {
 		if time.Now().After(deadline) {
 			return ""
 		}
+		//archguard:allow-test-wait reason=polling live PostgreSQL outbox row commit from external child process
 		time.Sleep(200 * time.Millisecond)
 	}
 }
@@ -165,6 +166,7 @@ func TestA101UnknownReconcile(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("outbox never reconciled to sent: state=%s", state)
 		}
+		//archguard:allow-test-wait reason=polling live Outbox worker reconciliation in external child process
 		time.Sleep(300 * time.Millisecond)
 	}
 	// Reconciliation evidence: the committed business and outbox rows exist

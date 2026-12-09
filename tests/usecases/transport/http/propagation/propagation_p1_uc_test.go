@@ -41,11 +41,11 @@ func TestUC_PROP_03_AuthorityValidatorRejectsRevokedIdentity(t *testing.T) {
 	aliceRef := scope.PrincipalRef{ID: "alice", Kind: "user"}
 	memAuth.Grant("t-alpha", aliceRef, "1")
 
-	signerA, err := propagation.NewSigner(ring, "service-a", propagation.WithClock(clk.Now), propagation.WithTTL(time.Minute))
+	signerA, err := propagation.NewSigner(ring, "service-a", propagation.WithClock(clk), propagation.WithTTL(time.Minute))
 	if err != nil {
 		t.Fatalf("NewSigner A: %v", err)
 	}
-	verifierB, err := propagation.NewSigner(ring, "service-b", propagation.WithClock(clk.Now), propagation.WithAllowedCallers("service-a"))
+	verifierB, err := propagation.NewSigner(ring, "service-b", propagation.WithClock(clk), propagation.WithAllowedCallers("service-a"))
 	if err != nil {
 		t.Fatalf("NewSigner B: %v", err)
 	}

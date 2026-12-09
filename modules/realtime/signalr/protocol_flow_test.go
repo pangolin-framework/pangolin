@@ -253,8 +253,26 @@ func TestProtocolViolationCompletesWithError(t *testing.T) {
 // explicit capacity completion, and a client repeating the active id closes
 // the connection as a protocol error.
 func TestConcurrentInvocationGuards(t *testing.T) {
+	syncWait := func() (chan struct{}, []realtime.Method) {
+		entered := make(chan struct{}, 1)
+		return entered, []realtime.Method{{
+			Name: "WaitSync", Access: realtime.Access{Permission: "wait"},
+			Invoke: func(ctx context.Context, _ []json.RawMessage) (any, error) {
+				if _, ok := scope.Current(ctx); !ok {
+					return nil, scope.ErrDenied
+				}
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}}
+	}
 	t.Run("capacity-completion", func(t *testing.T) {
-		_, base := flowListener(t, nil)
+		entered, extra := syncWait()
+		_, base := flowListener(t, extra)
 		_, parsed := negotiateRequest(t, base, "alpha", "", "1")
 		conn, _ := dialUpgrade(t, base, "alpha", parsed.ConnectionToken)
 		if conn == nil {
@@ -262,15 +280,20 @@ func TestConcurrentInvocationGuards(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		handshake(t, conn)
-		writeMessage(t, conn, `{"type":1,"invocationId":"w","target":"Wait","arguments":[]}`)
-		time.Sleep(200 * time.Millisecond)
+		writeMessage(t, conn, `{"type":1,"invocationId":"w","target":"WaitSync","arguments":[]}`)
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("WaitSync invocation did not enter")
+		}
 		writeMessage(t, conn, `{"type":1,"invocationId":"second","target":"Echo","arguments":["x"]}`)
 		if frame := readCompletion(t, conn, "second"); frame.Error != realtime_capacity_message {
 			t.Fatalf("concurrent invocation admitted silently: %+v", frame)
 		}
 	})
 	t.Run("duplicate-invocation-id", func(t *testing.T) {
-		_, base := flowListener(t, nil)
+		entered, extra := syncWait()
+		_, base := flowListener(t, extra)
 		_, parsed := negotiateRequest(t, base, "alpha", "", "1")
 		conn, _ := dialUpgrade(t, base, "alpha", parsed.ConnectionToken)
 		if conn == nil {
@@ -278,9 +301,13 @@ func TestConcurrentInvocationGuards(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		handshake(t, conn)
-		writeMessage(t, conn, `{"type":1,"invocationId":"d","target":"Wait","arguments":[]}`)
-		time.Sleep(200 * time.Millisecond)
-		writeMessage(t, conn, `{"type":1,"invocationId":"d","target":"Wait","arguments":[]}`)
+		writeMessage(t, conn, `{"type":1,"invocationId":"d","target":"WaitSync","arguments":[]}`)
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("WaitSync invocation did not enter")
+		}
+		writeMessage(t, conn, `{"type":1,"invocationId":"d","target":"WaitSync","arguments":[]}`)
 		readCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		for {

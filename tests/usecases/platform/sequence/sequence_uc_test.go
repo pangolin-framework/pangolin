@@ -274,7 +274,7 @@ func TestUC_SEQ_05_CodeGeneratorYearResetAndOverflowPolicies(t *testing.T) {
 
 	gen, err := sequence.NewCodeGenerator(
 		sequence.NewStore(env.Dialect),
-		sequence.WithClock(clk.Now),
+		sequence.WithClock(clk),
 		sequence.WithTimezoneResolver(func(context.Context) *time.Location { return tpe }),
 	)
 	if err != nil {

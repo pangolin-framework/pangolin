@@ -32,7 +32,7 @@ func p1SetupOV(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*objectv
 	if err != nil {
 		t.Fatalf("ovdb.NewStore: %v", err)
 	}
-	svc, err := objectversioning.NewService(st, objectversioning.WithClock(clk.Now))
+	svc, err := objectversioning.NewService(st, objectversioning.WithClock(clk))
 	if err != nil {
 		t.Fatalf("objectversioning.NewService: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 		reg, err := pblob.NewRegistry(
 			memProv,
 			memMeta,
-			pblob.WithClock(clk.Now),
+			pblob.WithClock(clk),
 			pblob.WithOverwritePolicy(hook),
 			pblob.WithQuotaChecker(func(_ context.Context, _ string, _ string) (int64, error) {
 				return quotaLimit, nil

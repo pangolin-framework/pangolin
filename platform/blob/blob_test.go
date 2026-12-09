@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/blob"
@@ -79,7 +80,7 @@ func TestBlobContainersTwoPhaseQuotaAndOrphanGC(t *testing.T) {
 	}
 	reg, err := blob.NewRegistry(defaultProv, metaStore,
 		blob.WithQuotaChecker(quotaFn),
-		blob.WithClock(func() time.Time { return now }),
+		blob.WithClock(clock.Func(func() time.Time { return now })),
 	)
 	if err != nil {
 		t.Fatal(err)

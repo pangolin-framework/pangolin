@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/webhook"
 	whdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	whhttp "github.com/pangolin-framework/pangolin/modules/webhook/http"
@@ -152,7 +153,7 @@ func TestWebhookSSRFDualSecretRotationBackoffCircuitBreakerAndHTTP(t *testing.T)
 	svc, err := webhook.NewService(reg, store, pol,
 		webhook.WithEncryptor(enc),
 		webhook.WithHTTPClient(fakeClient),
-		webhook.WithClock(func() time.Time { return now }),
+		webhook.WithClock(clock.Func(func() time.Time { return now })),
 	)
 	if err != nil {
 		t.Fatal(err)

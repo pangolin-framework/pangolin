@@ -32,7 +32,7 @@ func p1SetupAPIKey(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, onExp
 	}
 	svc, err := apikey.NewService(apikey.Config{
 		Store:      store,
-		Clock:      clk.Now,
+		Clock:      clk,
 		OnExpiring: onExpiring,
 	})
 	if err != nil {
@@ -245,7 +245,7 @@ func TestUC_AK_06_TenantSettingsDrivenPrefixAndLength(t *testing.T) {
 		}
 		svc, err := apikey.NewService(apikey.Config{
 			Store:    akStore,
-			Clock:    clk.Now,
+			Clock:    clk,
 			Settings: setSvc,
 		})
 		if err != nil {

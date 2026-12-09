@@ -182,6 +182,10 @@ stop store
 3. **Explicit Contribution Only**: If another module wants to provide an alternative implementation for a contract, it must directly depend on the contract owner and declare `module.As(module.Contract[MyContract]())` at registration—**merely implementing the same Go methods never automatically makes a type a cross-module implementation**.
 4. **Replacements Must Record a Reason**: Using `Replace` / `ReplaceBinding` / `ReplaceContract` requires a non-empty `reason` string. The framework keeps a full replacement provenance trail so implementations are never silently overwritten without trace.
 
+:::tip[Host Built-in Singletons: `clock.Clock` & `clock.TimerClock` (v0.7.1)]
+`kernel/runtime` automatically registers `clock.Clock` and `clock.TimerClock` as host built-in Singletons via `ProvideBuiltIn` (defaulting to `clock.System()`, overridable via `app.WithClock`). Any module constructor can inject them directly with zero `DependsOn()` boilerplate. See [Clock & Deterministic Time (Clock DI)](clock.md).
+:::
+
 ---
 
 ## Common Anti-Patterns

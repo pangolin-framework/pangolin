@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/processmanager"
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -178,7 +179,7 @@ func TestPM1_RealJobsStoreActorOwnerAndNonPoisoningCancel(t *testing.T) {
 	// Wire runner first so its TimeoutJobDefinition can register in jobs.Registry!
 	baseNow := time.Now().UTC().Add(-time.Minute)
 	var runner *processmanager.Runner
-	runner, err = processmanager.NewRunner(pmStore, processmanager.WithClock(func() time.Time { return baseNow }))
+	runner, err = processmanager.NewRunner(pmStore, processmanager.WithClock(clock.Func(func() time.Time { return baseNow })))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +200,7 @@ func TestPM1_RealJobsStoreActorOwnerAndNonPoisoningCancel(t *testing.T) {
 	adapter := &realJobsTimeoutAdapter{store: jobStore, mgr: mgr}
 	runner, err = processmanager.NewRunner(pmStore,
 		processmanager.WithTimeoutScheduler(adapter),
-		processmanager.WithClock(func() time.Time { return baseNow }),
+		processmanager.WithClock(clock.Func(func() time.Time { return baseNow })),
 	)
 	if err != nil {
 		t.Fatal(err)

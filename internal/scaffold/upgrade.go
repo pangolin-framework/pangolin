@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 type UpgradeChange struct {
@@ -601,7 +603,7 @@ func (c CLI) timestampBackupName() (string, string, error) {
 	if err := c.safeDirectory(".pangolin-backup"); err != nil {
 		return "", "", fmt.Errorf("create upgrade backup: %w", err)
 	}
-	base := time.Now().UTC().Format("20060102T150405Z")
+	base := clock.Effective(c.Clock).Now().UTC().Format("20060102T150405Z")
 	for suffix := 0; suffix < 1000; suffix++ {
 		name := base
 		if suffix > 0 {

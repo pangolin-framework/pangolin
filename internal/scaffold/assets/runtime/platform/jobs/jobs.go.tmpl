@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -147,16 +148,37 @@ type Worker struct {
 	once     sync.Once
 	start    sync.Once
 	slots    chan struct{}
+	clock    clock.TimerClock
 }
 
-func NewWorker(store Store, registry *Registry, policy Policy, name string, bind Bind, actor CheckActor, observer Observer) (*Worker, error) {
+// WorkerOption customizes Worker construction.
+type WorkerOption func(*Worker)
+
+// WithWorkerClock injects a deterministic Clock or TimerClock for execution
+// latency measurement, deadline checks, and poll/cancel timers.
+func WithWorkerClock(c clock.Clock) WorkerOption {
+	return func(w *Worker) {
+		if c != nil {
+			w.clock = clock.EffectiveTimer(c)
+		}
+	}
+}
+
+func NewWorker(store Store, registry *Registry, policy Policy, name string, bind Bind, actor CheckActor, observer Observer, opts ...WorkerOption) (*Worker, error) {
 	if store == nil || registry == nil || name == "" || bind == nil || actor == nil {
 		return nil, ErrInvalid
 	}
 	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
-	return &Worker{store: store, registry: registry, policy: policy, name: name, bind: bind, actor: actor, observer: observer, group: runtime.NewWorkGroup(), stop: make(chan struct{}), slots: make(chan struct{}, policy.Concurrency)}, nil
+	w := &Worker{store: store, registry: registry, policy: policy, name: name, bind: bind, actor: actor, observer: observer, group: runtime.NewWorkGroup(), stop: make(chan struct{}), slots: make(chan struct{}, policy.Concurrency)}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(w)
+		}
+	}
+	w.clock = clock.EffectiveTimer(w.clock)
+	return w, nil
 }
 
 // Process owns a single claim until handler termination and token-fenced cleanup.
@@ -177,7 +199,7 @@ func (w *Worker) Process(ctx context.Context) (processed bool, err error) {
 	if err != nil || claim == nil {
 		return false, err
 	}
-	started := time.Now()
+	started := w.clock.Now()
 	defer func() {
 		defer func() { _ = recover() }()
 		if w.observer != nil {
@@ -185,14 +207,18 @@ func (w *Worker) Process(ctx context.Context) (processed bool, err error) {
 			if processed {
 				result = "succeeded"
 			}
-			w.observer.Job(work, result, time.Since(started))
+			w.observer.Job(work, result, clock.Since(w.clock, started))
 		}
 	}()
 	execute, cancel := context.WithTimeout(work, w.policy.ExecutionTimeout)
 	defer cancel()
-	if until := time.Until(claim.Job.Deadline); until < w.policy.ExecutionTimeout {
+	if until := clock.Until(w.clock, claim.Job.Deadline); until < w.policy.ExecutionTimeout {
 		var stop context.CancelFunc
-		execute, stop = context.WithDeadline(execute, claim.Job.Deadline)
+		if until <= 0 {
+			execute, stop = context.WithTimeout(execute, 0)
+		} else {
+			execute, stop = context.WithTimeout(execute, until)
+		}
 		defer stop()
 	}
 	err = w.registry.Validate(claim.Job)
@@ -238,7 +264,7 @@ func (w *Worker) execute(ctx context.Context, c Claim) (err error) {
 	monitorExited := make(chan struct{})
 	go func() {
 		defer close(monitorExited)
-		ticker := time.NewTicker(w.policy.PollInterval)
+		ticker := w.clock.NewTicker(w.policy.PollInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -246,7 +272,7 @@ func (w *Worker) execute(ctx context.Context, c Claim) (err error) {
 				return
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-ticker.C():
 				stopped, e := w.store.Cancelled(ctx, c)
 				if e != nil || stopped {
 					cancel()
@@ -285,12 +311,12 @@ func (w *Worker) Start() {
 					default:
 					}
 					_, _ = w.Process(context.Background())
-					timer := time.NewTimer(w.policy.PollInterval)
+					timer := w.clock.NewTimer(w.policy.PollInterval)
 					select {
 					case <-w.stop:
 						timer.Stop()
 						return
-					case <-timer.C:
+					case <-timer.C():
 					}
 				}
 			}()

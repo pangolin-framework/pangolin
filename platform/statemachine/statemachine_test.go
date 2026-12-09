@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/statemachine"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -284,7 +285,7 @@ func TestRunnerFireGuardsEventsPermissionsAndRollback(t *testing.T) {
 		statemachine.WithEntityType[*orderDoc, docState, docTrigger]("order_doc"),
 		statemachine.WithAuthorizer[*orderDoc, docState, docTrigger](auth),
 		statemachine.WithLocalBus[*orderDoc, docState, docTrigger](bus),
-		statemachine.WithClock[*orderDoc, docState, docTrigger](func() time.Time { return fixedNow }),
+		statemachine.WithClock[*orderDoc, docState, docTrigger](clock.NewFake(fixedNow)),
 		statemachine.WithOnTransition[*orderDoc, docState, docTrigger](func(_ context.Context, tr statemachine.Transition[*orderDoc, docState, docTrigger]) error {
 			onTransCalled++
 			trace = append(trace, "hook:"+string(tr.To))

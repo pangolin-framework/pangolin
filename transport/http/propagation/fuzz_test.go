@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -29,7 +30,7 @@ func FuzzVerifyContextToken(f *testing.F) {
 	}
 	hsSigner, err := NewSigner(ringHS, "orders-api",
 		WithAllowedCallers("orders-api"),
-		WithClock(func() time.Time { return now }),
+		WithClock(clock.NewFake(now)),
 	)
 	if err != nil {
 		f.Fatal(err)
@@ -56,7 +57,7 @@ func FuzzVerifyContextToken(f *testing.F) {
 	}
 	edSigner, err := NewSigner(ringEd, "orders-api",
 		WithAllowedCallers("orders-api"),
-		WithClock(func() time.Time { return now }),
+		WithClock(clock.NewFake(now)),
 	)
 	if err != nil {
 		f.Fatal(err)

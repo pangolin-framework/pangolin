@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/features"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	"github.com/pangolin-framework/pangolin/platform/settings"
@@ -120,18 +121,17 @@ type EntryKey struct {
 // Publisher synchronizes one service's Bundle into its own service_namespace.
 type Publisher struct {
 	store Store
-	now   func() time.Time
+	clock clock.Clock
 }
 
-// NewPublisher creates a Publisher backed by store.
-func NewPublisher(store Store, now func() time.Time) (*Publisher, error) {
+func (p *Publisher) now() time.Time { return clock.Effective(p.clock).Now().UTC() }
+
+// NewPublisher creates a Publisher backed by store using clk (nil defaults to clock.System()).
+func NewPublisher(store Store, clk clock.Clock) (*Publisher, error) {
 	if store == nil {
 		return nil, ErrInvalid
 	}
-	if now == nil {
-		now = time.Now
-	}
-	return &Publisher{store: store, now: now}, nil
+	return &Publisher{store: store, clock: clock.Effective(clk)}, nil
 }
 
 func entryHash(payload string) string {

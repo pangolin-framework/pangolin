@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/platform/ratelimit"
@@ -285,15 +287,18 @@ func TestHermeticCacheUnitCoverage(t *testing.T) {
 	}()
 	<-started
 	// Follower 1 waits & receives shared value.
+	followerEntered := make(chan struct{})
 	go func() {
 		defer wg.Done()
+		close(followerEntered)
 		v, err := c.Load(ctx, r1, time.Minute, func(context.Context) ([]byte, error) { return nil, nil })
 		if err != nil || string(v) != "loaded" {
 			t.Errorf("follower got %q %v", v, err)
 		}
 	}()
-	// Follower 2 cancels while waiting (also gives Follower 1 time to join the flight).
-	time.Sleep(15 * time.Millisecond)
+	<-followerEntered
+	runtime.Gosched()
+	// Follower 2 cancels while waiting.
 	cCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := c.Load(cCtx, r1, time.Minute, func(context.Context) ([]byte, error) { return nil, nil }); !errors.Is(err, context.Canceled) {
@@ -675,5 +680,33 @@ func TestRedisFixesSubMsHashTagReleaseRetryAndPipelineGetMany(t *testing.T) {
 	got, err := c.GetMany(ctx, []cache.Resource{rMiss, rHit})
 	if err != nil || len(got) != 1 || string(got[rHit]) != "ok" {
 		t.Fatalf("pipeline GetMany mix failed: %+v err=%v", got, err)
+	}
+}
+
+func TestRedisLockerWithDeterministicClock(t *testing.T) {
+	f := newFakeRedis()
+	ctx := context.Background()
+	fake := clock.NewSentinelFake()
+
+	lkr, err := NewLocker(f, WithPrefix("clk:"), WithClock(fake), WithClock(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.scriptFn = func(_ string, _ []string, _ []any) (any, error) { return int64(7), nil }
+	lease, err := lkr.Acquire(ctx, "job:clk", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := clock.SentinelTime.Add(30 * time.Second); !lease.ExpiresAt().Equal(want) {
+		t.Fatalf("Acquire ExpiresAt = %v, want %v", lease.ExpiresAt(), want)
+	}
+
+	fake.Advance(10 * time.Second)
+	f.scriptFn = func(_ string, _ []string, _ []any) (any, error) { return int64(1), nil }
+	if err := lease.Renew(ctx, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if want := clock.SentinelTime.Add(10*time.Second + time.Minute); !lease.ExpiresAt().Equal(want) {
+		t.Fatalf("Renew ExpiresAt = %v, want %v", lease.ExpiresAt(), want)
 	}
 }

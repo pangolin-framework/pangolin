@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -48,7 +49,7 @@ type KeyRingJWTConfig struct {
 	Audience  string
 	AccessTTL time.Duration
 	ClockSkew time.Duration
-	Clock     func() time.Time
+	Clock     clock.Clock
 	// AccountChecker, when set, runs on every verified token so instant account
 	// suspension, password change, or session revocation takes effect immediately
 	// without waiting for short-lived access JWT expiry.
@@ -77,9 +78,7 @@ func NewKeyRingJWT(kr keyring.KeyRing, cfg KeyRingJWTConfig) (*KeyRingJWT, error
 	if cfg.ClockSkew < 0 {
 		return nil, fmt.Errorf("%w: negative clock skew", keyring.ErrInvalid)
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	cfg.Clock = clock.Effective(cfg.Clock)
 	cfg.Issuer = strings.TrimRight(strings.TrimSpace(cfg.Issuer), "/")
 	cfg.Audience = strings.TrimSpace(cfg.Audience)
 	j := &KeyRingJWT{kr: kr, cfg: cfg}
@@ -102,7 +101,7 @@ func (j *KeyRingJWT) Sign(ctx context.Context, claims TokenClaims) (string, erro
 	if strings.TrimSpace(claims.Subject) == "" || strings.TrimSpace(claims.TenantID) == "" {
 		return "", fmt.Errorf("%w: subject and tenant_id are required", keyring.ErrInvalid)
 	}
-	now := j.cfg.Clock().UTC()
+	now := clock.Effective(j.cfg.Clock).Now().UTC()
 	if claims.Issuer == "" {
 		claims.Issuer = j.cfg.Issuer
 	}
@@ -229,7 +228,7 @@ func (j *KeyRingJWT) ParseAndVerify(ctx context.Context, token string) (TokenCla
 	} else if json.Unmarshal(raw.Audience, &auds) != nil {
 		return TokenClaims{}, identity.ErrUnauthenticated
 	}
-	now := j.cfg.Clock().UTC().Unix()
+	now := clock.Effective(j.cfg.Clock).Now().UTC().Unix()
 	skew := int64(j.cfg.ClockSkew.Seconds())
 	if raw.Issuer != j.cfg.Issuer ||
 		!slices.Contains(auds, j.cfg.Audience) ||

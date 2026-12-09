@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -220,7 +221,7 @@ func TestCodeGeneratorValidationTimezoneAndOverflow(t *testing.T) {
 	taipei, _ := i18n.ParseLocation("Asia/Taipei")
 
 	gen, err := sequence.NewCodeGenerator(store,
-		sequence.WithClock(func() time.Time { return utcTime }),
+		sequence.WithClock(clock.NewFake(utcTime)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +316,7 @@ func TestCodeGeneratorValidationTimezoneAndOverflow(t *testing.T) {
 
 	// Custom TimezoneResolver option.
 	genUTC, _ := sequence.NewCodeGenerator(store,
-		sequence.WithClock(func() time.Time { return utcTime }),
+		sequence.WithClock(clock.NewFake(utcTime)),
 		sequence.WithTimezoneResolver(func(context.Context) *time.Location { return time.UTC }),
 	)
 	_ = genUTC.Define("utc_rule", "U-{yyyy}-{seq:2}")
@@ -461,7 +462,7 @@ func TestStorePostgresAndMySQLDialectSQLAndI18nTimezone(t *testing.T) {
 	})
 	st := sequence.NewStore(dbport.PostgresDialect)
 	gen, err := sequence.NewCodeGenerator(st,
-		sequence.WithClock(func() time.Time { return time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC) }),
+		sequence.WithClock(clock.NewFake(time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC))),
 		sequence.WithI18nManager(i18nMgr),
 	)
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pkdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -166,7 +167,7 @@ func TestPortholeQalumExactWireVectorsAndFullFlow(t *testing.T) {
 		PollInterval:       3 * time.Second,
 		ChallengeTTL:       2 * time.Minute,
 		MaxConfirmAttempts: 3,
-		Clock:              func() time.Time { return now },
+		Clock:              clock.Func(func() time.Time { return now }),
 		OnRevoked: func(_ context.Context, _, id string) {
 			revokedKey = id
 		},
@@ -390,7 +391,7 @@ func TestConfirmCodeRedactionBruteForceLockoutAndAttemptsLeft(t *testing.T) {
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:              store,
 		MaxConfirmAttempts: 3,
-		Clock:              func() time.Time { return now },
+		Clock:              clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +518,7 @@ func TestConcurrentEnrollmentConfirmationChallengeAndRotateKeyCAS(t *testing.T) 
 	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -722,7 +723,7 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:        store,
 		MaxBodyBytes: 16,
-		Clock:        func() time.Time { return now },
+		Clock:        clock.Func(func() time.Time { return now }),
 		ApprovalURLBuilder: func(handle, fp string) (string, error) {
 			return "https://custom.local/approve?h=" + handle + "&fp=" + fp, nil
 		},
@@ -986,7 +987,7 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 	// ConfirmCodeGenerator error & empty code branches.
 	badGenSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		ConfirmCodeGenerator: func() (string, error) {
 			return "", errors.New("gen fail")
 		},
@@ -997,7 +998,7 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 	}
 	emptyGenSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		ConfirmCodeGenerator: func() (string, error) {
 			return "---", nil
 		},

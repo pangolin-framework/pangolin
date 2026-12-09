@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -242,7 +243,7 @@ func requireIdlePoolSoon(t *testing.T, r *SQLResource) {
 		if r.Pool().Stats().InUse == 0 {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		runtime.Gosched()
 	}
 	requireIdlePool(t, r)
 }

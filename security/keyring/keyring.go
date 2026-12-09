@@ -24,6 +24,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 var (
@@ -370,6 +372,7 @@ func GenerateKey(purpose string, alg Algorithm, now time.Time) (Key, error) {
 		return Key{}, fmt.Errorf("%w: unsupported algorithm %q", ErrInvalid, alg)
 	}
 	if now.IsZero() {
+		//archguard:allow-wall-clock reason=optional zero-time fallback for standalone GenerateKey helper
 		now = time.Now().UTC()
 	} else {
 		now = now.UTC()
@@ -465,8 +468,10 @@ type KeyRing interface {
 type Manager struct {
 	store    Store
 	autoInit map[string]Algorithm
-	now      func() time.Time
+	clock    clock.Clock
 }
+
+func (m *Manager) now() time.Time { return clock.Effective(m.clock).Now().UTC() }
 
 // ManagerOption customizes Manager construction.
 type ManagerOption func(*Manager) error
@@ -489,12 +494,12 @@ func WithAutoInit(defaults map[string]Algorithm) ManagerOption {
 }
 
 // WithClock injects a deterministic clock for key timestamps.
-func WithClock(now func() time.Time) ManagerOption {
+func WithClock(c clock.Clock) ManagerOption {
 	return func(m *Manager) error {
-		if now == nil {
+		if c == nil {
 			return fmt.Errorf("%w: nil clock", ErrInvalid)
 		}
-		m.now = now
+		m.clock = c
 		return nil
 	}
 }
@@ -507,7 +512,6 @@ func NewManager(store Store, opts ...ManagerOption) (*Manager, error) {
 	m := &Manager{
 		store:    store,
 		autoInit: map[string]Algorithm{},
-		now:      func() time.Time { return time.Now().UTC() },
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -517,6 +521,7 @@ func NewManager(store Store, opts ...ManagerOption) (*Manager, error) {
 			return nil, err
 		}
 	}
+	m.clock = clock.Effective(m.clock)
 	return m, nil
 }
 

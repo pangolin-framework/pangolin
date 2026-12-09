@@ -50,7 +50,7 @@ func setupWebhook(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, pol we
 	if err != nil {
 		t.Fatalf("webhookdb.NewStore: %v", err)
 	}
-	allOpts := append([]webhook.ServiceOption{webhook.WithClock(clk.Now)}, opts...)
+	allOpts := append([]webhook.ServiceOption{webhook.WithClock(clk)}, opts...)
 	svc, err := webhook.NewService(newEventReg(t), st, pol, allOpts...)
 	if err != nil {
 		t.Fatalf("webhook.NewService: %v", err)
@@ -397,7 +397,7 @@ func TestUC_WH_07_TwoConcurrentDispatchersDoNotDoubleDeliver(t *testing.T) {
 		}
 		svc1, actors := setupWebhook(t, env, clk, pol, webhook.WithHTTPClient(hc))
 		st2, _ := webhookdb.NewStore(env.DB, env.Dialect)
-		svc2, _ := webhook.NewService(newEventReg(t), st2, pol, webhook.WithClock(clk.Now), webhook.WithHTTPClient(hc))
+		svc2, _ := webhook.NewService(newEventReg(t), st2, pol, webhook.WithClock(clk), webhook.WithHTTPClient(hc))
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 		_, _, _ = svc1.CreateSubscription(alphaCtx, "https://conc.example.com/wh", []string{"order.paid"})

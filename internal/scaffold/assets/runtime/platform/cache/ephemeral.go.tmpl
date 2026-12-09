@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 // WindowCounter reports the post-increment count and remaining TTL of an atomic
@@ -48,18 +50,20 @@ type ephemeralEntry struct {
 type MemoryEphemeral struct {
 	mu       sync.Mutex
 	capacity int
-	now      func() time.Time
+	clock    clock.Clock
 	entries  map[string]ephemeralEntry
 }
+
+func (m *MemoryEphemeral) now() time.Time { return clock.Effective(m.clock).Now().UTC() }
 
 // MemoryEphemeralOption configures MemoryEphemeral.
 type MemoryEphemeralOption func(*MemoryEphemeral)
 
 // WithEphemeralClock overrides the clock for deterministic testing.
-func WithEphemeralClock(now func() time.Time) MemoryEphemeralOption {
+func WithEphemeralClock(c clock.Clock) MemoryEphemeralOption {
 	return func(m *MemoryEphemeral) {
-		if now != nil {
-			m.now = now
+		if c != nil {
+			m.clock = c
 		}
 	}
 }
@@ -71,7 +75,6 @@ func NewMemoryEphemeral(capacity int, opts ...MemoryEphemeralOption) (*MemoryEph
 	}
 	m := &MemoryEphemeral{
 		capacity: capacity,
-		now:      time.Now,
 		entries:  make(map[string]ephemeralEntry),
 	}
 	for _, opt := range opts {
@@ -79,6 +82,7 @@ func NewMemoryEphemeral(capacity int, opts ...MemoryEphemeralOption) (*MemoryEph
 			opt(m)
 		}
 	}
+	m.clock = clock.Effective(m.clock)
 	return m, nil
 }
 

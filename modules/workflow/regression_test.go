@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/workflow"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/lock"
@@ -144,7 +145,7 @@ func TestW1_SuspendResumeDoesNotBypassWaitForEventOrWaitUntil(t *testing.T) {
 	curNow := base
 	eng, err := workflow.NewEngine(st,
 		workflow.WithUOWManager(mgr),
-		workflow.WithClock(func() time.Time { return curNow }),
+		workflow.WithClock(clock.Func(func() time.Time { return curNow })),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -466,7 +467,7 @@ func TestW4_SuspendedTenantDeferralPreservesWaitUntilAndWaitForEvent(t *testing.
 	var tenantCheckErr error
 	eng, err := workflow.NewEngine(st,
 		workflow.WithUOWManager(mgr),
-		workflow.WithClock(func() time.Time { return curNow }),
+		workflow.WithClock(clock.Func(func() time.Time { return curNow })),
 		workflow.WithTenantActiveChecker(func(context.Context, string) (bool, error) {
 			if tenantCheckErr != nil {
 				return false, tenantCheckErr
@@ -824,7 +825,7 @@ func TestW8W9W10_StepBackResetBackoffOverflowValidationTerminateAndTrim(t *testi
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	eng, err := workflow.NewEngine(st,
 		workflow.WithUOWManager(mgr),
-		workflow.WithClock(func() time.Time { return base }),
+		workflow.WithClock(clock.Func(func() time.Time { return base })),
 		workflow.WithRetryPolicy(100, 10*time.Second),
 	)
 	if err != nil {

@@ -124,6 +124,7 @@ func startDemoServer(t *testing.T, binary, stream string, overrides map[string]s
 			_ = cmd.Process.Kill()
 			t.Fatalf("demo server did not become ready\n%s", logs.String())
 		}
+		//archguard:allow-test-wait reason=polling external demo server subprocess readiness log
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Cleanup(func() { _ = server.stop(20 * time.Second) })
@@ -469,6 +470,7 @@ func waitForStreamGrowth(t *testing.T, js natsgo.JetStreamContext, stream string
 		if current := streamMessageCount(t, js, stream); current >= before+delta {
 			return
 		}
+		//archguard:allow-test-wait reason=polling live NATS JetStream stream growth
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatalf("stream %s never grew from %d by %d", stream, before, delta)

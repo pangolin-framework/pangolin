@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -569,4 +570,70 @@ func TestIdempotencyCompletionRowsAffectedZeroAndCaseMismatchFailClosed(t *testi
 		}
 		return nil
 	})
+}
+
+func TestIdempotencyDeterministicClockExpiry(t *testing.T) {
+	_, mgr, _ := setupSQLiteIdempotency(t)
+	fake := clock.NewSentinelFake()
+	plain := func(b []byte) ([]byte, error) { return append([]byte(nil), b...), nil }
+	store, err := idempotency.New(idempotency.Config{
+		MaxKeyBytes:  128,
+		MaxBodyBytes: 1024,
+		RetryWindow:  time.Hour,
+		Retention:    2 * time.Hour,
+		Protect:      plain,
+		Unprotect:    plain,
+		Dialect:      database.SQLiteDialect,
+		Clock:        fake,
+	}, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatalf("idempotency.New: %v", err)
+	}
+	ctx := bindTestScope(t, "tenant-clk", "alice")
+
+	// Execute at SentinelTime (2099-01-01T00:00:00Z).
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		out, replayed, err := store.Execute(txCtx, "orders.create", "clk-1", []byte(`{"x":1}`), func(context.Context) ([]byte, error) {
+			return []byte(`{"ok":true}`), nil
+		})
+		if err != nil || replayed || string(out) != `{"ok":true}` {
+			t.Fatalf("Execute: out=%q replayed=%v err=%v", out, replayed, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Execute UOW: %v", err)
+	}
+
+	// Still valid before Retention elapses.
+	fake.Advance(time.Hour)
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(txCtx context.Context) error {
+		q, err := store.Query(txCtx, "orders.create", "clk-1")
+		if err != nil || q.State != "succeeded" || string(q.Payload) != `{"ok":true}` {
+			t.Fatalf("Query before expiry: %+v err=%v", q, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Query UOW: %v", err)
+	}
+
+	// Advancing past Retention expires the entry deterministically.
+	fake.Advance(time.Hour)
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(txCtx context.Context) error {
+		q, err := store.Query(txCtx, "orders.create", "clk-1")
+		if err != nil || q.State != "expired" {
+			t.Fatalf("Query after expiry: %+v err=%v", q, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Query expired UOW: %v", err)
+	}
+	err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		_, _, err := store.Execute(txCtx, "orders.create", "clk-1", []byte(`{"x":1}`), func(context.Context) ([]byte, error) {
+			return nil, nil
+		})
+		return err
+	})
+	if !errors.Is(err, idempotency.ErrExpired) {
+		t.Fatalf("expected ErrExpired after virtual Retention elapsed, got %v", err)
+	}
 }

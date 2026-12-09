@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	"github.com/pangolin-framework/pangolin/security/identity"
@@ -104,7 +105,7 @@ func TestPropagationHS256AndEdDSARoundTripAndSecurity(t *testing.T) {
 				propagation.WithPurpose(propagation.PurposePropagation),
 				propagation.WithTTL(60*time.Second),
 				propagation.WithClockSkew(5*time.Second),
-				propagation.WithClock(func() time.Time { return curNow }),
+				propagation.WithClock(clock.Func(func() time.Time { return curNow })),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -112,7 +113,7 @@ func TestPropagationHS256AndEdDSARoundTripAndSecurity(t *testing.T) {
 			downstreamSigner, err := propagation.NewSigner(ring, "billing-api",
 				propagation.WithAllowedCallers("orders-api"),
 				propagation.WithClockSkew(5*time.Second),
-				propagation.WithClock(func() time.Time { return curNow }),
+				propagation.WithClock(clock.Func(func() time.Time { return curNow })),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -193,7 +194,7 @@ func TestPropagationHS256AndEdDSARoundTripAndSecurity(t *testing.T) {
 			curNow = now
 
 			// 5. Untrusted caller service rejected with 403!
-			rogueSigner, _ := propagation.NewSigner(ring, "rogue-svc", propagation.WithClock(func() time.Time { return curNow }))
+			rogueSigner, _ := propagation.NewSigner(ring, "rogue-svc", propagation.WithClock(clock.Func(func() time.Time { return curNow })))
 			rogueTok, _ := rogueSigner.SignFromContext(makeImpersonatedCtx(t))
 			reqRogue, _ := http.NewRequest(http.MethodGet, "http://billing.internal/charge", nil)
 			reqRogue.Header.Set(propagation.HeaderContext, rogueTok)
@@ -386,7 +387,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 	s, err := propagation.NewSigner(ring, "orders-api",
 		propagation.WithTTL(60*time.Second),
 		propagation.WithClockSkew(5*time.Second),
-		propagation.WithClock(func() time.Time { return now }),
+		propagation.WithClock(clock.NewFake(now)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -599,7 +600,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 		revKey := kHS.Clone()
 		revKey.State = keyring.StateRevoked
 		revRing := &staticKeyRing{active: revKey, byID: map[string]keyring.Key{revKey.ID: revKey}}
-		revSigner, _ := propagation.NewSigner(revRing, "orders-api", propagation.WithClock(func() time.Time { return now }))
+		revSigner, _ := propagation.NewSigner(revRing, "orders-api", propagation.WithClock(clock.NewFake(now)))
 		if _, err := revSigner.Sign(ctx, validClaims); !errors.Is(err, propagation.ErrInvalidConfig) {
 			t.Fatalf("revoked key Sign expected ErrInvalidConfig, got %v", err)
 		}
@@ -613,7 +614,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 		expKey := kHS.Clone()
 		expKey.ExpiresAt = &expAt
 		expRing := &staticKeyRing{active: expKey, byID: map[string]keyring.Key{expKey.ID: expKey}}
-		expSigner, _ := propagation.NewSigner(expRing, "orders-api", propagation.WithClock(func() time.Time { return now }))
+		expSigner, _ := propagation.NewSigner(expRing, "orders-api", propagation.WithClock(clock.NewFake(now)))
 		if _, err := expSigner.Sign(ctx, validClaims); !errors.Is(err, propagation.ErrInvalidConfig) {
 			t.Fatalf("expired key Sign expected ErrInvalidConfig, got %v", err)
 		}
@@ -630,7 +631,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 			Material:  keyring.NewSecretBytes([]byte("too-short")),
 		}
 		shortRing := &staticKeyRing{active: shortKey, byID: map[string]keyring.Key{"k_short": shortKey}}
-		shortSigner, _ := propagation.NewSigner(shortRing, "orders-api", propagation.WithClock(func() time.Time { return now }))
+		shortSigner, _ := propagation.NewSigner(shortRing, "orders-api", propagation.WithClock(clock.NewFake(now)))
 		if _, err := shortSigner.Sign(ctx, validClaims); !errors.Is(err, propagation.ErrInvalidConfig) {
 			t.Fatalf("short HS256 Sign expected ErrInvalidConfig, got %v", err)
 		}
@@ -654,8 +655,8 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 		}
 		edSignRing := &staticKeyRing{active: edPrivKey, byID: map[string]keyring.Key{"k_ed1": edPrivKey}}
 		edPubRing := &staticKeyRing{active: edPubKey, byID: map[string]keyring.Key{"k_ed1": edPubKey}}
-		edSigner, _ := propagation.NewSigner(edSignRing, "orders-api", propagation.WithClock(func() time.Time { return now }))
-		edVerifier, _ := propagation.NewSigner(edPubRing, "billing-api", propagation.WithClock(func() time.Time { return now }))
+		edSigner, _ := propagation.NewSigner(edSignRing, "orders-api", propagation.WithClock(clock.NewFake(now)))
+		edVerifier, _ := propagation.NewSigner(edPubRing, "billing-api", propagation.WithClock(clock.NewFake(now)))
 		edTok, err := edSigner.Sign(ctx, validClaims)
 		if err != nil {
 			t.Fatal(err)
@@ -668,7 +669,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 			ID: "k_ed1", Purpose: propagation.PurposePropagation, Algorithm: keyring.AlgEd25519,
 			State: keyring.StateActive, Material: keyring.NewSecretBytes([]byte("bad-len")),
 		}
-		edBadSigner, _ := propagation.NewSigner(&staticKeyRing{active: edBadKey, byID: map[string]keyring.Key{"k_ed1": edBadKey}}, "svc", propagation.WithClock(func() time.Time { return now }))
+		edBadSigner, _ := propagation.NewSigner(&staticKeyRing{active: edBadKey, byID: map[string]keyring.Key{"k_ed1": edBadKey}}, "svc", propagation.WithClock(clock.NewFake(now)))
 		if _, err := edBadSigner.Sign(ctx, validClaims); !errors.Is(err, propagation.ErrInvalidConfig) {
 			t.Fatalf("bad len Ed25519 Sign expected ErrInvalidConfig, got %v", err)
 		}
@@ -706,7 +707,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 		countRing := &staticKeyRing{active: kHS, byID: map[string]keyring.Key{kHS.ID: kHS}}
 		singleSigner, _ := propagation.NewSigner(countRing, "billing-api",
 			propagation.WithAllowedCallers("orders-api"),
-			propagation.WithClock(func() time.Time { return now }),
+			propagation.WithClock(clock.NewFake(now)),
 		)
 		mw, _ := propagation.Middleware(propagation.MiddlewareConfig{
 			Signer:        singleSigner,
@@ -725,7 +726,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 		}
 
 		// Safe constant error text (no secret/caller name leakage in 403/401 body).
-		rogueSigner, _ := propagation.NewSigner(countRing, "secret-internal-caller-xyz", propagation.WithClock(func() time.Time { return now }))
+		rogueSigner, _ := propagation.NewSigner(countRing, "secret-internal-caller-xyz", propagation.WithClock(clock.NewFake(now)))
 		rogueTok, _ := rogueSigner.SignFromContext(makeImpersonatedCtx(t))
 		reqRogue := httptest.NewRequest(http.MethodGet, "/x", nil)
 		reqRogue.Header.Set(propagation.HeaderContext, rogueTok)
@@ -735,7 +736,7 @@ func TestPropagationV051AuditRegressions(t *testing.T) {
 			t.Fatalf("unexpected 403 response or leaked caller name: code=%d body=%q", rrRogue.Code, rrRogue.Body.String())
 		}
 		// Expired token returns 401 with ErrExpiredToken constant body.
-		pastSigner, _ := propagation.NewSigner(countRing, "orders-api", propagation.WithClock(func() time.Time { return now.Add(-5 * time.Minute) }))
+		pastSigner, _ := propagation.NewSigner(countRing, "orders-api", propagation.WithClock(clock.NewFake(now.Add(-5*time.Minute))))
 		expTok, _ := pastSigner.SignFromContext(makeImpersonatedCtx(t))
 		reqExp := httptest.NewRequest(http.MethodGet, "/x", nil)
 		reqExp.Header.Set(propagation.HeaderContext, expTok)

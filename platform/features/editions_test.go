@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -66,6 +67,7 @@ func TestEditionsLayeredResolutionAndGuards(t *testing.T) {
 	}
 
 	store := NewMemoryEditionStore()
+	store.Clock = clock.NewSentinelFake()
 	if err := store.UpsertEdition(context.Background(), Edition{
 		ID: "pro", Code: "pro", DisplayName: "Pro Plan",
 		Features: map[string]string{
@@ -75,6 +77,9 @@ func TestEditionsLayeredResolutionAndGuards(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if ed, ok, err := store.GetEdition(context.Background(), "pro"); err != nil || !ok || !ed.UpdatedAt.Equal(clock.SentinelTime) {
+		t.Fatalf("UpsertEdition with sentinel clock: ed=%+v ok=%v err=%v", ed, ok, err)
 	}
 
 	eval, err := NewPlanEvaluator(reg, store, stubAuthz{})

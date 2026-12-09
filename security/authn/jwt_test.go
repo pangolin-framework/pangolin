@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 )
 
@@ -140,7 +141,7 @@ func clockedValidator(t *testing.T, f *jwksFixture, policy KeyPolicy) (*Validato
 	t.Helper()
 	current := time.Unix(1000000000, 0)
 	v := NewValidatorWithPolicy("https://idp.example", "bookstore", "https://idp.example/jwks", &http.Client{Transport: f}, policy)
-	v.now = func() time.Time { return current }
+	v.SetClock(clock.Func(func() time.Time { return current }))
 	return v, &current
 }
 

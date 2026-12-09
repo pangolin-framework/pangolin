@@ -13,6 +13,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	pghttp "github.com/pangolin-framework/pangolin/transport/http"
 )
@@ -133,7 +134,7 @@ func TestEngineLayeredPoliciesAndFailureModes(t *testing.T) {
 		{Name: "tenant-sliding", Dimension: DimensionTenant, Algorithm: SlidingWindow, Limit: 10, Window: time.Minute},
 		{Name: "org-tb", Dimension: DimensionOrganization, Algorithm: TokenBucket, Limit: 5, Burst: 5, Window: time.Minute},
 		{Name: "user-fw", Dimension: DimensionUser, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
-	}, WithClock(func() time.Time { return now }))
+	}, WithClock(clock.Func(func() time.Time { return now })))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,6 +265,22 @@ func TestHTTPMiddlewareHeadersAndProblemDetails(t *testing.T) {
 	if rec503.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503, got %d", rec503.Code)
 	}
+
+	// Sentinel clock (year 2099): RateLimit-Reset must be computed from engine.now(), not wall clock!
+	sentinelFake := clock.NewSentinelFake()
+	sentEng, err := NewEngine(NewMemoryStore(), []Rule{
+		{Name: "g-sent", Dimension: DimensionGlobal, Algorithm: FixedWindow, Limit: 5, Window: time.Minute},
+	}, WithClock(sentinelFake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recSent := httptest.NewRecorder()
+	Middleware(sentEng)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(recSent, httptest.NewRequest(http.MethodGet, "/sentinel", nil))
+	if recSent.Code != http.StatusOK || recSent.Header().Get("RateLimit-Reset") != "60" {
+		t.Fatalf("sentinel RateLimit-Reset = %q (code=%d), want 60", recSent.Header().Get("RateLimit-Reset"), recSent.Code)
+	}
 }
 
 func TestLoginThrottlerThreeDimensionsAndFamiliarExemption(t *testing.T) {
@@ -287,7 +304,7 @@ func TestLoginThrottlerThreeDimensionsAndFamiliarExemption(t *testing.T) {
 		FamiliarTTL: 24 * time.Hour,
 	}
 	store := NewMemoryLoginThrottleStore()
-	lt, err := NewLoginThrottler(store, policy, WithLoginClock(func() time.Time { return now }))
+	lt, err := NewLoginThrottler(store, policy, WithLoginClock(clock.Func(func() time.Time { return now })))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +569,7 @@ func TestDefaultRulePartitionedWithWildcardAcrossEndpoints(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	eng, err := NewEngine(NewMemoryStore(), []Rule{
 		{Name: "ip-default", Dimension: DimensionIP, Algorithm: FixedWindow, Limit: 2, Window: time.Minute},
-	}, WithClock(func() time.Time { return now }))
+	}, WithClock(clock.Func(func() time.Time { return now })))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -720,7 +737,7 @@ func TestLoginThrottleRecordSuccessRefundAndKeyDisjointness(t *testing.T) {
 
 	// 2. Familiar RecordSuccess MUST NOT refund accKey (preventing familiar logins from draining botnet account lockouts).
 	store := NewMemoryLoginThrottleStore()
-	lt, _ := NewLoginThrottler(store, pol, WithLoginClock(func() time.Time { return now }))
+	lt, _ := NewLoginThrottler(store, pol, WithLoginClock(clock.Func(func() time.Time { return now })))
 
 	// Establish familiar source.
 	if _, err := lt.Reserve(ctx, "t1", "alice", "10.0.0.1"); err != nil {
@@ -833,7 +850,7 @@ func FuzzRateLimitAllowAndLoginThrottle(f *testing.F) {
 		if err := r.Validate(); err != nil {
 			t.Fatalf("unexpected rule validate err: %v", err)
 		}
-		eng, err := NewEngine(ms, []Rule{r}, WithClock(func() time.Time { return now }))
+		eng, err := NewEngine(ms, []Rule{r}, WithClock(clock.NewFake(now)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -852,7 +869,7 @@ func FuzzRateLimitAllowAndLoginThrottle(f *testing.F) {
 			t.Fatalf("token bucket error: %v", err)
 		}
 		// Exercise login throttler reserve + record success cleanly.
-		lt, err := NewLoginThrottler(NewMemoryLoginThrottleStore(), DefaultLoginThrottlePolicy(), WithLoginClock(func() time.Time { return now }))
+		lt, err := NewLoginThrottler(NewMemoryLoginThrottleStore(), DefaultLoginThrottlePolicy(), WithLoginClock(clock.NewFake(now)))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -6,11 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"time"
 
 	frameworkapplication "github.com/pangolin-framework/pangolin/application"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/examples/bookstore/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -21,6 +21,7 @@ type Books struct {
 	manager    uow.UnitOfWorkManager
 	repository domain.Repository
 	publisher  distributed.IntegrationEventPublisher
+	clock      clock.Clock
 	scopeAware bool
 }
 
@@ -52,7 +53,7 @@ func (s *Books) Create(ctx context.Context, id, title string) (domain.Book, erro
 		if e != nil {
 			return domain.Book{}, e
 		}
-		if e := s.publisher.Publish(work, distributed.Envelope{ID: rand.Text(), Type: "bookstore.book_created", SchemaVersion: 1, OccurredAt: time.Now().UTC(), TenantID: binding.Ref.TenantID, ScopeKind: binding.Ref.Kind, ScopeID: binding.Ref.ID, CorrelationID: id, CausationID: id, Producer: "bookstore", Payload: payload}); e != nil {
+		if e := s.publisher.Publish(work, distributed.Envelope{ID: rand.Text(), Type: "bookstore.book_created", SchemaVersion: 1, OccurredAt: clock.Effective(s.clock).Now().UTC(), TenantID: binding.Ref.TenantID, ScopeKind: binding.Ref.Kind, ScopeID: binding.Ref.ID, CorrelationID: id, CausationID: id, Producer: "bookstore", Payload: payload}); e != nil {
 			return domain.Book{}, e
 		}
 		return book, nil

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/settings"
@@ -54,7 +55,7 @@ type Store struct {
 	DB        *sql.DB
 	Dialect   dbport.Dialect
 	Publisher settings.Publisher
-	Clock     func() time.Time
+	Clock     clock.Clock
 }
 
 // NewStore validates db and constructs a persistent settings Store.
@@ -150,10 +151,7 @@ func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
 }
 
 func (s *Store) now() time.Time {
-	if s.Clock != nil {
-		return s.Clock().UTC()
-	}
-	return time.Now().UTC()
+	return clock.Effective(s.Clock).Now().UTC()
 }
 
 func (s *Store) metaTable() string {

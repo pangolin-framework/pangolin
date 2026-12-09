@@ -58,10 +58,11 @@ func (m *Maintenance) ReplayDead(ctx context.Context, queue, group, id string) e
 	if err = m.audit(ctx, change); err != nil {
 		return err
 	}
+	now := m.store.now()
 	if queue == "outbox" {
-		_, err = ex.Exec(ctx, `UPDATE pangolin_events.outbox SET state='pending',attempts=0,next_attempt_at=now(),lease_token=NULL,locked_until=NULL,last_error=NULL WHERE event_id=$1 AND state='dead'`, id)
+		_, err = ex.Exec(ctx, `UPDATE pangolin_events.outbox SET state='pending',attempts=0,next_attempt_at=$2,lease_token=NULL,locked_until=NULL,last_error=NULL WHERE event_id=$1 AND state='dead'`, id, now)
 	} else {
-		_, err = ex.Exec(ctx, `UPDATE pangolin_events.inbox SET state='pending',attempts=0,next_attempt_at=now(),version=version+1 WHERE consumer_group=$1 AND event_id=$2 AND state='dead'`, group, id)
+		_, err = ex.Exec(ctx, `UPDATE pangolin_events.inbox SET state='pending',attempts=0,next_attempt_at=$3,version=version+1 WHERE consumer_group=$1 AND event_id=$2 AND state='dead'`, group, id, now)
 	}
 	return err
 }
@@ -86,11 +87,12 @@ func (s *Store) Purge(ctx context.Context, retention Retention) (int64, error) {
 		return 0, err
 	}
 	defer rollback(tx)
-	out, err := tx.Exec(ctx, `DELETE FROM pangolin_events.outbox WHERE state='sent' AND sent_at<now()-$1*interval '1 microsecond'`, retention.OutboxSent.Microseconds())
+	now := s.now()
+	out, err := tx.Exec(ctx, `DELETE FROM pangolin_events.outbox WHERE state='sent' AND sent_at<$1`, now.Add(-retention.OutboxSent))
 	if err != nil {
 		return 0, err
 	}
-	in, err := tx.Exec(ctx, `DELETE FROM pangolin_events.inbox WHERE state='processed' AND processed_at<now()-$1*interval '1 microsecond'`, retention.Inbox.Microseconds())
+	in, err := tx.Exec(ctx, `DELETE FROM pangolin_events.inbox WHERE state='processed' AND processed_at<$1`, now.Add(-retention.Inbox))
 	if err != nil {
 		return 0, err
 	}

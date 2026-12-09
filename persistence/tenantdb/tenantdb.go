@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -93,7 +94,7 @@ type PoolCache struct {
 	maxPools int
 	idleTTL  time.Duration
 	opener   Opener
-	now      func() time.Time
+	clock    clock.Clock
 
 	mu       sync.Mutex
 	closed   bool
@@ -103,12 +104,14 @@ type PoolCache struct {
 	lru      *list.List
 }
 
+func (c *PoolCache) now() time.Time { return clock.Effective(c.clock).Now().UTC() }
+
 // CacheConfig configures PoolCache bounds.
 type CacheConfig struct {
 	MaxPools int
 	IdleTTL  time.Duration
 	Opener   Opener
-	Clock    func() time.Time
+	Clock    clock.Clock
 }
 
 // NewPoolCache creates a bounded PoolCache.
@@ -122,15 +125,11 @@ func NewPoolCache(cfg CacheConfig) (*PoolCache, error) {
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = 15 * time.Minute
 	}
-	nowFn := cfg.Clock
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	return &PoolCache{
 		maxPools: cfg.MaxPools,
 		idleTTL:  cfg.IdleTTL,
 		opener:   cfg.Opener,
-		now:      nowFn,
+		clock:    clock.Effective(cfg.Clock),
 		epoch:    make(map[string]uint64),
 		entries:  make(map[string]*poolEntry),
 		inflight: make(map[string]*inflightOpen),
@@ -533,7 +532,7 @@ type RouterConfig struct {
 	Store           Store
 	Encryptor       keyring.EnvelopeEncryptor
 	Cache           *PoolCache
-	Clock           func() time.Time
+	Clock           clock.Clock
 }
 
 // TenantResourceRouter routes each root UOW to either the shared default
@@ -546,17 +545,15 @@ type TenantResourceRouter struct {
 	store         Store
 	encryptor     keyring.EnvelopeEncryptor
 	cache         *PoolCache
-	now           func() time.Time
+	clock         clock.Clock
 }
+
+func (r *TenantResourceRouter) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
 
 // NewTenantResourceRouter constructs a hybrid multi-tenant DB router.
 func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 	if cfg.DefaultResource == nil || cfg.Store == nil || cfg.Encryptor == nil || cfg.Cache == nil {
 		return nil, ErrInvalid
-	}
-	nowFn := cfg.Clock
-	if nowFn == nil {
-		nowFn = time.Now
 	}
 	driver := cfg.DefaultDriver
 	if driver == "" {
@@ -569,7 +566,7 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 		store:         cfg.Store,
 		encryptor:     cfg.Encryptor,
 		cache:         cfg.Cache,
-		now:           nowFn,
+		clock:         clock.Effective(cfg.Clock),
 	}, nil
 }
 

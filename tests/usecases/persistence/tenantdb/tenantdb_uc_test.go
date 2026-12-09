@@ -64,7 +64,7 @@ func setupTenantDBRouter(t *testing.T, env *ucharness.Env) (*tenantdb.TenantReso
 		Store:           store,
 		Encryptor:       enc,
 		Cache:           cache,
-		Clock:           ucharness.NewDefaultClock().Now,
+		Clock:           ucharness.NewDefaultClock(),
 	})
 	if err != nil {
 		t.Fatalf("NewTenantResourceRouter: %v", err)

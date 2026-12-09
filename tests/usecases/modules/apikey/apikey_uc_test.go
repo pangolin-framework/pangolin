@@ -32,7 +32,7 @@ func setupAPIKey(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*apike
 	var revokedCount atomic.Int64
 	svc, err := apikey.NewService(apikey.Config{
 		Store: store,
-		Clock: clk.Now,
+		Clock: clk,
 		OnRevoked: func(context.Context, scope.ScopeRef, string) {
 			revokedCount.Add(1)
 		},

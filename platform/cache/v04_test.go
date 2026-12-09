@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -64,9 +66,8 @@ func TestHostKeysAndDisjointness(t *testing.T) {
 }
 
 func TestBatchGetManySetMany(t *testing.T) {
-	m, _ := NewMemory("app", "0.4.0", 16)
 	now := time.Now()
-	m.now = func() time.Time { return now }
+	m, _ := NewMemoryWithClock("app", "0.4.0", 16, clock.Func(func() time.Time { return now }))
 	ctx := bound(t, "t1", "tenant", "t1", "u1", "1")
 
 	r1 := Resource{Module: "m", Kind: "k", ID: "1"}
@@ -166,7 +167,9 @@ func TestTypedCache(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(15 * time.Millisecond)
+	for mem.Stats().Coalesced < 5 {
+		runtime.Gosched()
+	}
 	close(gate)
 	wg.Wait()
 	if calls.Load() != 1 {
@@ -176,7 +179,7 @@ func TestTypedCache(t *testing.T) {
 
 func TestMemoryEphemeralContract(t *testing.T) {
 	now := time.Now()
-	store, err := NewMemoryEphemeral(4, WithEphemeralClock(func() time.Time { return now }))
+	store, err := NewMemoryEphemeral(4, WithEphemeralClock(clock.Func(func() time.Time { return now })))
 	if err != nil {
 		t.Fatal(err)
 	}

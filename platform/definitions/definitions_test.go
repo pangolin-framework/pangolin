@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/definitions"
@@ -52,7 +53,7 @@ func TestDynamicDefinitionsMultiServicePublishPruneAndCompositeReader(t *testing
 	defer cleanup()
 
 	fixedNow := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-	pub, err := definitions.NewPublisher(st, func() time.Time { return fixedNow })
+	pub, err := definitions.NewPublisher(st, clock.NewFake(fixedNow))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +200,7 @@ func TestDefinitionsV051AuditRegressions(t *testing.T) {
 	st, cleanup := openStore(t)
 	defer cleanup()
 	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
-	pub, _ := definitions.NewPublisher(st, func() time.Time { return now })
+	pub, _ := definitions.NewPublisher(st, clock.NewFake(now))
 	reader, _ := definitions.NewCompositeReader(st)
 
 	t.Run("DEF-2_EntryNameValidation", func(t *testing.T) {

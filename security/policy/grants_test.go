@@ -5,7 +5,9 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -229,5 +231,35 @@ func TestGrantAuthorizerAndManager(t *testing.T) {
 	}
 	if _, err := mgr.UpdateRole(adminCtx, "owner", "Renamed", "desc", 1); !errors.Is(err, ErrStaticRole) {
 		t.Fatalf("Rename static role = %v, want ErrStaticRole", err)
+	}
+}
+
+func TestMemoryGrantStoreWithDeterministicClock(t *testing.T) {
+	fake := clock.NewSentinelFake()
+	store := NewMemoryGrantStore(WithGrantStoreClock(fake), WithGrantStoreClock(nil), nil)
+	ctx := context.Background()
+	ref := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+
+	role, err := store.CreateRole(ctx, Role{Scope: ref, ID: "r1", Name: "Reviewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !role.CreatedAt.Equal(clock.SentinelTime) || !role.UpdatedAt.Equal(clock.SentinelTime) {
+		t.Fatalf("role timestamps = (%v, %v), want %v", role.CreatedAt, role.UpdatedAt, clock.SentinelTime)
+	}
+
+	fake.Advance(5 * time.Minute)
+	if err := store.SetGrant(ctx, Grant{
+		Scope:       ref,
+		Provider:    ProviderRole,
+		ProviderKey: "r1",
+		Permission:  "books.read",
+		Decision:    Allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := store.ListGrants(ctx, ref, ProviderRole, "r1")
+	if err != nil || len(grants) != 1 || !grants[0].UpdatedAt.Equal(clock.SentinelTime.Add(5*time.Minute)) {
+		t.Fatalf("grant timestamps = %+v err=%v", grants, err)
 	}
 }

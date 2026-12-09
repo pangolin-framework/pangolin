@@ -88,7 +88,7 @@ func TestUC_KR_02_RotateAndRevokeLifecycle(t *testing.T) {
 			t.Fatalf("keyringdb.NewStore: %v", err)
 		}
 		clk := ucharness.NewDefaultClock()
-		kr, err := keyring.NewManager(store, keyring.WithClock(clk.Now))
+		kr, err := keyring.NewManager(store, keyring.WithClock(clk))
 		if err != nil {
 			t.Fatalf("keyring.NewManager: %v", err)
 		}

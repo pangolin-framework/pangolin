@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -91,7 +92,7 @@ func TestConfirmCodeRedactionAndBruteForceLockout(t *testing.T) {
 	svc, err := deviceauth.NewService(deviceauth.Config{
 		Store:              store,
 		MaxConfirmAttempts: 5,
-		Clock:              func() time.Time { return now },
+		Clock:              clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +142,7 @@ func TestHigh11AuthzNilSelfServiceImpersonationCrossUserAndCrossTenantRevoke(t *
 	var revokedHookCalls int
 	svc, err := deviceauth.NewService(deviceauth.Config{
 		Store: store,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		OnRevoked: func(context.Context, string, string) {
 			revokedHookCalls++
 		},
@@ -229,7 +230,7 @@ func TestHigh12RotateKeyProofSwapReplayAndConcurrentCAS(t *testing.T) {
 	svc, err := deviceauth.NewService(deviceauth.Config{
 		Store:        store,
 		ReplayWindow: 2 * time.Minute,
-		Clock:        func() time.Time { return now },
+		Clock:        clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -354,7 +355,7 @@ func TestMedium23NonceTTLPruningAndLow28DuplicateHeadersAndNilURL(t *testing.T) 
 	svc, err := deviceauth.NewService(deviceauth.Config{
 		Store:        store,
 		ReplayWindow: 2 * time.Minute,
-		Clock:        func() time.Time { return now },
+		Clock:        clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

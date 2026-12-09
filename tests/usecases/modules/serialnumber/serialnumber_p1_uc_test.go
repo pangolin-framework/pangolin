@@ -53,7 +53,7 @@ func p1SetupSNWithBus(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, ha
 		t.Fatalf("uow.NewManager: %v", err)
 	}
 	svc, err := serialnumber.NewService(setStore, counter, sources,
-		serialnumber.WithClock(clk.Now),
+		serialnumber.WithClock(clk),
 		serialnumber.WithLocalBus(bus),
 	)
 	if err != nil {

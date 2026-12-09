@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	akdb "github.com/pangolin-framework/pangolin/modules/apikey/database"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
@@ -196,7 +197,7 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 		Issuer:         "https://pangolin.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +207,7 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 		Identity:  idSvc,
 		Encryptor: enc,
 		RoleStore: polStore,
-		Clock:     func() time.Time { return now },
+		Clock:     clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -214,14 +215,14 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 	akSvc, err := apikey.NewService(apikey.Config{
 		Store:    akStore,
 		Settings: setSvc,
-		Clock:    func() time.Time { return now },
+		Clock:    clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pkSvc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store: pkStore,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

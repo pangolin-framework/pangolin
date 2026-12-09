@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -18,7 +18,7 @@ import (
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
-func setupInbox(t *testing.T, env *ucharness.Env) (uow.UnitOfWorkManager, *eventsdb.Store, *distributed.Registry, *ucharness.Actors) {
+func setupInbox(t *testing.T, env *ucharness.Env, storeOpts ...eventsdb.StoreOption) (uow.UnitOfWorkManager, *eventsdb.Store, *distributed.Registry, *ucharness.Actors) {
 	t.Helper()
 	ucharness.Migrate(t, env,
 		ucharness.TenancyMigration(env.Engine),
@@ -32,7 +32,7 @@ func setupInbox(t *testing.T, env *ucharness.Env) (uow.UnitOfWorkManager, *event
 	}
 	store, err := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 20 * time.Millisecond, RetryMax: 200 * time.Millisecond, MaxAttempts: 3,
-	})
+	}, storeOpts...)
 	if err != nil {
 		t.Fatalf("eventsdb.NewStore: %v", err)
 	}
@@ -203,7 +203,8 @@ func TestUC_IBX_02_DeduplicationAndContentConflictQuarantine(t *testing.T) {
 
 func TestUC_IBX_03_RowLockSameTxAndCrashBeforeCommitRunsOnce(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		mgr, store, reg, actors := setupInbox(t, env)
+		clk := ucharness.NewSentinelClock()
+		mgr, store, reg, actors := setupInbox(t, env, eventsdb.WithClock(clk))
 		ctx := actors.AsUser(t, "t-alpha", "alice")
 		seqStore := sequence.NewStore(env.Dialect)
 		seqTbl := env.Observer.Table("pangolin_sequence", "sequences")
@@ -251,7 +252,7 @@ func TestUC_IBX_03_RowLockSameTxAndCrashBeforeCommitRunsOnce(t *testing.T) {
 		})
 
 		t.Run("happy-reprocess-commits-business-and-processed-atomically-once", func(t *testing.T) {
-			time.Sleep(20 * time.Millisecond)
+			clk.Advance(time.Second)
 			processed, err := w.Process(context.Background())
 			if err != nil || !processed {
 				t.Fatalf("second Process = (%v, %v), want (true, nil)", processed, err)

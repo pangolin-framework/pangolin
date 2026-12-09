@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -39,7 +40,7 @@ type Config struct {
 	// admin methods. Zero-value fields fall back to package defaults.
 	Permissions        *PermissionCodes
 	PasswordParams     PasswordParams
-	Clock              func() time.Time
+	Clock              clock.Clock
 	ImpersonationAudit func(ctx context.Context, actor, target scope.PrincipalRef, tenantID, reason string) error
 	// OnSessionRevoked is an optional hook (for example to disconnect live realtime sessions).
 	OnSessionRevoked func(ctx context.Context, tenantID, accountID, sessionID string)
@@ -124,9 +125,7 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.SessionTouchInterval <= 0 {
 		cfg.SessionTouchInterval = 30 * time.Second
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	cfg.Clock = clock.Effective(cfg.Clock)
 	cfg.PasswordParams = cfg.PasswordParams.normalized()
 	dummyPW := "pangolin-dummy-timing-guard"
 	if cfg.PasswordParams.MinLength > len(dummyPW) {
@@ -157,7 +156,7 @@ func NewService(cfg Config) (*Service, error) {
 	return s, nil
 }
 
-func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
+func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
 
 func (s *Service) permAccountsRead() string {
 	if s.cfg.Permissions != nil && strings.TrimSpace(s.cfg.Permissions.AccountsRead) != "" {

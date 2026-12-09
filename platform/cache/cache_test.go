@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -56,7 +57,7 @@ func TestA65Cache(t *testing.T) {
 	t.Run("ttl-version-convergence", func(t *testing.T) {
 		m, _ := NewMemory("app", "v", 2)
 		now := time.Now()
-		m.now = func() time.Time { return now }
+		m.SetClock(clock.Func(func() time.Time { return now }))
 		ctx := bound(t, "a", "tenant", "a", "u", "1")
 		r := Resource{Module: "m", Kind: "r", ID: "id"}
 		_ = m.Set(ctx, r, []byte("old"), time.Second)
@@ -292,5 +293,24 @@ func TestCacheErrors(t *testing.T) {
 	cancel()
 	if m.Delete(c, r) == nil || m.Set(c, r, nil, time.Second) == nil {
 		t.Fatal("cancel")
+	}
+	// Nil-receiver SetClock is a safe no-op, and NewMemoryWithClock uses the injected sentinel clock.
+	var nilMem *Memory
+	nilMem.SetClock(clock.NewSentinelFake())
+	fake := clock.NewSentinelFake()
+	cm, err := NewMemoryWithClock("app", "v", 2, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.Set(ctx, r, []byte("sent"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	fake.Advance(4 * time.Second)
+	if v, hit, err := cm.Get(ctx, r); err != nil || !hit || string(v) != "sent" {
+		t.Fatalf("expected hit before expiry: %q hit=%v err=%v", v, hit, err)
+	}
+	fake.Advance(time.Second)
+	if _, hit, err := cm.Get(ctx, r); err != nil || hit {
+		t.Fatalf("expected miss at sentinel expiry: hit=%v err=%v", hit, err)
 	}
 }

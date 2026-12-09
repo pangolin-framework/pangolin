@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -155,7 +156,7 @@ func TestEntityFirstSeedDAGOrderSoftDeleteAndIdempotency(t *testing.T) {
 		Binder:  multiTenantBinder,
 		UOW:     mgr,
 		Dialect: res.Dialect(),
-		Clock:   func() time.Time { return fixedNow },
+		Clock:   clock.NewFake(fixedNow),
 	})
 
 	// Register bookstore BEFORE core to verify DAG order wins.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,9 +68,10 @@ func TestUC_CCH_01_KeyIncludesAppVersionTenantFullScope(t *testing.T) {
 }
 
 func TestUC_CCH_02_Concurrent16LoadsCoalescedToSingleLoader(t *testing.T) {
-	mem, err := cache.NewMemory("app", "v1", 64)
+	clk := ucharness.NewSentinelClock()
+	mem, err := cache.NewMemoryWithClock("app", "v1", 64, clk)
 	if err != nil {
-		t.Fatalf("NewMemory: %v", err)
+		t.Fatalf("NewMemoryWithClock: %v", err)
 	}
 	actors := ucharness.NewActors(t, nil)
 	ctx := actors.AsUser(t, "t-alpha", "alice")
@@ -80,7 +82,12 @@ func TestUC_CCH_02_Concurrent16LoadsCoalescedToSingleLoader(t *testing.T) {
 		errs := ucharness.RunBarrier(16, func(int) error {
 			val, err := mem.Load(ctx, res, time.Minute, func(context.Context) ([]byte, error) {
 				loaderCalls.Add(1)
-				time.Sleep(25 * time.Millisecond)
+				for mem.Stats().Coalesced < 15 {
+					if err := t.Context().Err(); err != nil {
+						return nil, err
+					}
+					runtime.Gosched()
+				}
 				return []byte("loaded-once"), nil
 			})
 			if err != nil {
@@ -243,7 +250,7 @@ func TestUC_CCH_03_CapacityLimitEnforcesBoundedEviction(t *testing.T) {
 
 func TestUC_CCH_05_EphemeralStoreAtomicGetAndDeleteAndTTLExpiry(t *testing.T) {
 	clk := ucharness.NewClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
-	eph, err := cache.NewMemoryEphemeral(16, cache.WithEphemeralClock(clk.Now))
+	eph, err := cache.NewMemoryEphemeral(16, cache.WithEphemeralClock(clk))
 	if err != nil {
 		t.Fatalf("NewMemoryEphemeral: %v", err)
 	}

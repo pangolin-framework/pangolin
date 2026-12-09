@@ -5,6 +5,32 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] (0.7.1-dev)
+
+Supersedes `v0.7.0` (`retract v0.7.0` in root `go.mod` and all 4 publishable Go sub-modules), introduces a unified DI-injectable clock (`kernel/clock`) with host built-in Singleton injection, eliminates all wall-clock and SQL `now()` bypasses across production code and tests, adds 5 static anti-bypass clock rules in `tools/archguard`, and hard-locks strict two-stage release publishing in `.githooks/pre-push`. Zero new database migrations.
+
+### Added
+
+- **Unified DI-Injectable Clock (`kernel/clock`, `kernel/di`, `kernel/module`, `kernel/runtime`, `kernel/app`, [ADR15](docs/adr/ADR15-injectable-clock-and-enforcement.md))**:
+  - Added zero-internal-dependency `kernel/clock` with dual-layer interfaces (`Clock` and `TimerClock`), production singleton `clock.System()`, deterministic thread-safe `*clock.Fake` (O(1) fast-forward tickers, chronological `Advance`/`Set`, `WaitForWaiters`, DST helpers, and `clock.NewSentinelFake()` at `2099-01-01T00:00:00Z`), `clock.Func`, `clock.Effective`/`EffectiveTimer`, and `clock.Since`/`Until`.
+  - Added `module.Composition.ProvideBuiltIn` and `kernel/di` clock helpers (`ClockKey`, `TimerClockKey`, `ProvideClock`, `ReplaceClock`, `ResolveClock`, `ResolveTimerClock`); `kernel/runtime` (`Options.Clock`) and `kernel/app` (`app.WithClock`, `app.OnReady`) automatically provide `clock.Clock` and `clock.TimerClock` to all modules without boilerplate `DependsOn`, with audited `Replace`/`ReplaceContract` tracking.
+- **Static Clock Anti-Bypass Guardrails (`tools/archguard`, `internal/scaffold`)**:
+  - Added 5 zero-dependency AST/SQL rules (`CLOCK_NO_DIRECT_WALL_CLOCK`, `CLOCK_NO_DIRECT_SLEEP_OR_TIMER`, `CLOCK_NO_INLINE_SYSTEM_CLOCK`, `CLOCK_NO_SQL_WALL_CLOCK`, `TEST_NO_WALL_CLOCK_WAIT`) plus dynamic nested Go sub-module discovery (`DiscoverNestedGoModules`), enabled across the entire framework self-check and by default in `pangolin new` generated projects.
+- **Two-Stage Release Pre-Push Hard Locks (`scripts/local_ci.py`, `scripts/check_release_versions.py`)**:
+  - Enforced fail-closed pre-push locks blocking deletion/movement of published `v*` / `<submod>/v*` tags, forbidding pushing `main` together with release tags, requiring release tag commits to exist on remote `origin/main` first, and preventing >3-tag pushes alongside a root release tag (avoiding GitHub Actions' 3-tag workflow skip limit).
+
+### Changed
+
+- **Full-Repository Clock Unification & SQL `now()` Parameterization**:
+  - Unified all 30 existing `func() time.Time` clock options/fields onto `clock.Clock` and wired all 17 previously hardcoded/partial components (`events/*`, `platform/*`, `persistence/*`, `security/*`, `modules/*`, `observability`, `internal/testkit/idp`, `internal/scaffold`).
+  - Parameterized all 23 DML SQL `now()` calls in `events/postgres` (14) and `platform/jobs/postgres` (9) with `s.clock.Now().UTC()`.
+  - Retracted `v0.7.0` (`retract v0.7.0`) in root `go.mod` and all 4 publishable sub-module `go.mod` files.
+
+### Fixed
+
+- **Eliminated Wall-Clock Timing Flakiness in Test Suites**:
+  - Replaced hardcoded wall-clock `time.Sleep` and arbitrary command deadlines in `tests/usecases/` (`cli`, `platform/jobs`, `kernel/app`, `platform/cache`, `security/authn`, `platform/lock`, `platform/settings`) with `*clock.Fake` (`clock.NewSentinelFake()`), `app.OnReady`, and channel synchronization.
+
 ## [0.7.0] - 2026-12-08
 
 Aligns six active database stores with `persistence/uow` transactions, resolves real-world OIDC and identity session bugs, introduces standardized Base62 API keys integrated with `platform/settings`, and delivers enterprise upgrades across `modules/identity`, `modules/identity/oidc`, `security/policy`, `modules/pubkeyauth`, `modules/apikey`, and `platform/audit` with zero new third-party dependencies in root `go.mod` and additive tri-dialect migrations `4910001`–`4910004` (keeping all `3000001`–`4900002` migrations immutable and reserving `5000000+` for user applications).

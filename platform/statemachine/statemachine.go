@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -569,8 +570,10 @@ type Runner[E any, S comparable, T comparable] struct {
 	authorizer   policy.Authorizer
 	localBus     local.LocalEventBus
 	onTransition []func(context.Context, Transition[E, S, T]) error
-	now          func() time.Time
+	clock        clock.Clock
 }
+
+func (r *Runner[E, S, T]) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
 
 // RunnerOption configures Runner.
 type RunnerOption[E any, S comparable, T comparable] func(*Runner[E, S, T])
@@ -601,10 +604,10 @@ func WithOnTransition[E any, S comparable, T comparable](fn func(context.Context
 }
 
 // WithClock overrides the UTC clock used to stamp transitions.
-func WithClock[E any, S comparable, T comparable](now func() time.Time) RunnerOption[E, S, T] {
+func WithClock[E any, S comparable, T comparable](c clock.Clock) RunnerOption[E, S, T] {
 	return func(r *Runner[E, S, T]) {
-		if now != nil {
-			r.now = now
+		if c != nil {
+			r.clock = c
 		}
 	}
 }
@@ -617,13 +620,13 @@ func NewRunner[E any, S comparable, T comparable](def *Definition[E, S, T], opts
 	r := &Runner[E, S, T]{
 		def:        def,
 		entityType: def.name,
-		now:        time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(r)
 		}
 	}
+	r.clock = clock.Effective(r.clock)
 	return r, nil
 }
 

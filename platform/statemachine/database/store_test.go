@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -225,7 +226,8 @@ func TestHistoryStoreAndRecorderSQLite(t *testing.T) {
 		if _, err := store.Record(uctx, smdb.HistoryEntry{}); !errors.Is(err, smdb.ErrInvalid) {
 			t.Fatalf("expected ErrInvalid for missing fields, got %v", err)
 		}
-		// Explicit Record with defaults for ActorKind/ActorID/At.
+		// Explicit Record with defaults for ActorKind/ActorID/At using deterministic HistoryStore.Clock.
+		store.Clock = clock.NewSentinelFake()
 		saved, err := store.Record(uctx, smdb.HistoryEntry{
 			MachineName: "ticket",
 			EntityType:  "ticket",
@@ -234,8 +236,8 @@ func TestHistoryStoreAndRecorderSQLite(t *testing.T) {
 			ToState:     "closed",
 			Trigger:     "close",
 		})
-		if err != nil || saved.ActorID != "u1" || saved.At.IsZero() {
-			t.Fatalf("default record: %+v %v", saved, err)
+		if err != nil || saved.ActorID != "u1" || !saved.At.Equal(clock.SentinelTime) {
+			t.Fatalf("default record with sentinel clock: %+v %v", saved, err)
 		}
 		return nil
 	}); err != nil {

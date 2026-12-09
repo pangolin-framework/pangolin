@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -45,6 +46,9 @@ type KeyPolicy struct {
 	MaxKeys int
 	// MaxResponseBytes caps the accepted JWKS document size.
 	MaxResponseBytes int
+	// Clock optionally supplies a deterministic Clock for JWT claims, JWKS cache
+	// TTL, and refresh cooldown decisions (defaults to clock.System()).
+	Clock clock.Clock
 }
 
 // DefaultKeyPolicy returns the published bounded caching policy.
@@ -100,9 +104,21 @@ type Validator struct {
 	keysNextFetch time.Time
 	fetching      chan struct{}
 
-	// now is the clock used for claims, TTL and cooldown decisions; it is
-	// injectable for deterministic tests and shared by every path.
-	now func() time.Time
+	// clock is used for claims, TTL and cooldown decisions; injectable via
+	// KeyPolicy.Clock or SetClock for deterministic tests and DI.
+	clock clock.Clock
+}
+
+func (v *Validator) now() time.Time { return clock.Effective(v.clock).Now().UTC() }
+
+// SetClock overrides the clock used for JWT claims, cache TTL, and cooldowns.
+func (v *Validator) SetClock(c clock.Clock) {
+	if v == nil {
+		return
+	}
+	v.keysMu.Lock()
+	v.clock = clock.Effective(c)
+	v.keysMu.Unlock()
 }
 
 // NewValidator keeps the published constructor with DefaultKeyPolicy.
@@ -119,7 +135,7 @@ func NewValidatorWithPolicy(issuer, audience, jwks string, client *http.Client, 
 		jwks:     jwks,
 		client:   client,
 		policy:   policy.normalized(),
-		now:      func() time.Time { return time.Now() },
+		clock:    clock.Effective(policy.Clock),
 	}
 	v.pipeline, _ = identity.NewPipeline(v)
 	return v

@@ -182,6 +182,10 @@ stop store
 3. **明示的な提供のみが候補になる**：別モジュールがあるコントラクトの代替実装を提供したい場合は、そのコントラクト所有者に直接依存したうえで、登録時に `module.As(module.Contract[MyContract]())` を明示する必要があります。**Go の文脈上たまたま同じメソッドを実装しているだけでは、モジュール間の公開実装にはなりません**。
 4. **置き換えには理由の記録が必須**：`Replace`／`ReplaceBinding`／`ReplaceContract` で実装を差し替える際は空でない `reason` 文字列の指定が必須です。フレームワークが完全な置換履歴を保持するため、「どこでひっそり実装が上書きされたかわからない」というデバッグの悪夢を根絶できます。
 
+:::tip[ホスト組み込み Singleton：`clock.Clock` と `clock.TimerClock`（v0.7.1）]
+`kernel/runtime` は起動時に `ProvideBuiltIn` を通じて `clock.Clock` と `clock.TimerClock` を全モジュールへ自動提供します（既定値 `clock.System()`、`app.WithClock` で差し替え可能）。任意のモジュールコンストラクタが `DependsOn()` の記述なしで直接注入できます。詳細は [クロックと決定論的時間制御（Clock DI）](clock.md) を参照してください。
+:::
+
 ---
 
 ## よくあるアンチパターン対照

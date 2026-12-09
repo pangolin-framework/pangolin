@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/processmanager"
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -106,7 +107,7 @@ func TestSagaLifecycleOutboxTimeoutTokensAndCompensation(t *testing.T) {
 	runner, err := processmanager.NewRunner(st,
 		processmanager.WithOutbox(ob),
 		processmanager.WithTimeoutScheduler(to),
-		processmanager.WithClock(func() time.Time { return now }),
+		processmanager.WithClock(clock.Func(func() time.Time { return now })),
 	)
 	if err != nil {
 		t.Fatal(err)

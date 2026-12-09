@@ -4,6 +4,8 @@ go 1.27.0
 
 toolchain go1.27.4
 
+retract v0.7.0 // Retracted due to tag republish checksum mismatch; superseded by v0.7.1.
+
 require (
 	github.com/aws/aws-sdk-go-v2 v1.36.3
 	github.com/aws/aws-sdk-go-v2/credentials v1.17.67

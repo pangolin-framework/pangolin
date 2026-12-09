@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -361,7 +362,7 @@ func TestRealThreeDatabasesConfigDrivenPortability(t *testing.T) {
 				Binder:  binder,
 				UOW:     mgr,
 				Dialect: dialect,
-				Clock:   func() time.Time { return fixedNow },
+				Clock:   clock.NewFake(fixedNow),
 			})
 			if err := runner.Register(seed.Contributor{
 				Name:   "core.default-category",

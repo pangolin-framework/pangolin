@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -893,22 +893,26 @@ func TestUC_UOW_09_ExecutorBusyUnclosedRowsAndRowsErr(t *testing.T) {
 			var busyCount atomic.Int64
 			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
 				exec, _ := database.Current(work)
+				rows, qErr := exec.Query(work, fmt.Sprintf("SELECT name FROM %s", seqTbl))
+				if qErr != nil {
+					return qErr
+				}
+				defer rows.Close()
 				var wg sync.WaitGroup
 				start := make(chan struct{})
-				for i := 0; i < 4; i++ {
+				for i := 0; i < 3; i++ {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 						<-start
-						rows, qErr := exec.Query(work, fmt.Sprintf("SELECT name FROM %s", seqTbl))
-						if qErr != nil {
-							if errors.Is(qErr, uow.ErrBusy) {
+						r2, err2 := exec.Query(work, fmt.Sprintf("SELECT name FROM %s", seqTbl))
+						if err2 != nil {
+							if errors.Is(err2, uow.ErrBusy) {
 								busyCount.Add(1)
 							}
 							return
 						}
-						time.Sleep(15 * time.Millisecond)
-						rows.Close()
+						r2.Close()
 					}()
 				}
 				close(start)
@@ -918,8 +922,8 @@ func TestUC_UOW_09_ExecutorBusyUnclosedRowsAndRowsErr(t *testing.T) {
 			if err != nil && !errors.Is(err, uow.ErrBusy) {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if busyCount.Load() == 0 {
-				t.Fatalf("expected at least one ErrBusy from overlapping queries on single executor")
+			if busyCount.Load() != 3 {
+				t.Fatalf("expected 3 ErrBusy from overlapping queries on single executor, got %d", busyCount.Load())
 			}
 		})
 	})

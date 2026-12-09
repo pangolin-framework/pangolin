@@ -156,14 +156,18 @@ func TestUC_AUTHN_02_JWKSRotationAndUnknownKidRateLimit(t *testing.T) {
 	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
 	mgr := env.NewUOW()
 
+	clk := ucharness.NewSentinelClock()
 	policy := authn.KeyPolicy{
 		CacheTTL:         time.Minute,
-		FetchCooldown:    200 * time.Millisecond,
+		FetchCooldown:    5 * time.Second,
 		FetchTimeout:     time.Second,
 		MaxKeys:          4,
 		MaxResponseBytes: 64 * 1024,
+		Clock:            clk,
 	}
 	app := ucharness.NewHTTPApp(t, env, mgr, ucharness.HTTPAppOptions{KeyPolicy: &policy})
+	app.IdP.Clock = clk
+	app.Validator.SetClock(clk)
 	handler, err := phttp.QueryEndpoint[map[string]string](
 		app.Endpoints,
 		func(context.Context, phttp.QueryInput) (map[string]string, error) {
@@ -185,8 +189,8 @@ func TestUC_AUTHN_02_JWKSRotationAndUnknownKidRateLimit(t *testing.T) {
 		if rec1.Code != http.StatusOK {
 			t.Fatalf("tok1 status=%d", rec1.Code)
 		}
-		// Wait past FetchCooldown so rotation fetch is allowed.
-		time.Sleep(220 * time.Millisecond)
+		// Advance past FetchCooldown so rotation fetch is allowed.
+		clk.Advance(policy.FetchCooldown + time.Second)
 		app.RotateKey(t)
 		tok2 := app.IssueToken(t, "alice", "t-alpha")
 
@@ -201,13 +205,13 @@ func TestUC_AUTHN_02_JWKSRotationAndUnknownKidRateLimit(t *testing.T) {
 	})
 
 	t.Run("negative-unknown-kid-storm-respects-fetch-cooldown", func(t *testing.T) {
-		// Prime cooldown via an unknown kid.
-		time.Sleep(220 * time.Millisecond)
+		// Advance past FetchCooldown so the first unknown kid triggers a single fetch.
+		clk.Advance(policy.FetchCooldown + time.Second)
 		beforeFetches := app.JWKSFetches.Load()
 		for i := 0; i < 20; i++ {
 			unknownKidTok := forgeUnsignedOrHS256JWT(
 				map[string]any{"alg": "RS256", "typ": "JWT", "kid": fmt.Sprintf("unknown-%d", i)},
-				map[string]any{"iss": app.IdPURL, "aud": app.Audience, "sub": "alice", "tenant_id": "t-alpha", "iat": time.Now().Unix(), "exp": time.Now().Unix() + 300},
+				map[string]any{"iss": app.IdPURL, "aud": app.Audience, "sub": "alice", "tenant_id": "t-alpha", "iat": clk.Now().Unix(), "exp": clk.Now().Unix() + 300},
 				[]byte("x"),
 			)
 			req := httptest.NewRequest(http.MethodGet, "/items", nil)
@@ -256,7 +260,7 @@ func TestUC_AUTHN_03_KeyRingJWTSignVerifyRotateRevoke(t *testing.T) {
 	}
 	clk := ucharness.NewDefaultClock()
 	kr, err := keyring.NewManager(store,
-		keyring.WithClock(clk.Now),
+		keyring.WithClock(clk),
 		keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgEd25519}),
 	)
 	if err != nil {
@@ -268,7 +272,7 @@ func TestUC_AUTHN_03_KeyRingJWTSignVerifyRotateRevoke(t *testing.T) {
 		Issuer:    "https://auth.example",
 		Audience:  "api",
 		AccessTTL: 5 * time.Minute,
-		Clock:     clk.Now,
+		Clock:     clk,
 	})
 	if err != nil {
 		t.Fatalf("NewKeyRingJWT: %v", err)

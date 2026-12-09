@@ -46,7 +46,7 @@ func setupPubKeyAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*p
 		ConfirmTTL:         2 * time.Minute,
 		ChallengeTTL:       time.Minute,
 		MaxConfirmAttempts: 3,
-		Clock:              clk.Now,
+		Clock:              clk,
 		OnRevoked:          func(context.Context, string, string) { revoked.Add(1) },
 	})
 	if err != nil {

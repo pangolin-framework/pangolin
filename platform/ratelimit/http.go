@@ -85,7 +85,7 @@ func Middleware(engine *Engine, opts ...MiddlewareOption) func(http.Handler) htt
 			if dec.Limit > 0 {
 				w.Header().Set("RateLimit-Limit", strconv.FormatInt(dec.Limit, 10))
 				w.Header().Set("RateLimit-Remaining", strconv.FormatInt(max(0, dec.Remaining), 10))
-				resetSec := int64(math.Ceil(time.Until(dec.ResetAt).Seconds()))
+				resetSec := int64(math.Ceil(dec.ResetAt.Sub(engine.now()).Seconds()))
 				if resetSec < 0 {
 					resetSec = 0
 				}

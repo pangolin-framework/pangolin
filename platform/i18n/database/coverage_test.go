@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
@@ -15,7 +16,7 @@ import (
 
 func TestSQLiteI18nStoreCoverageEdges(t *testing.T) {
 	store := openSQLiteI18n(t)
-	store.Clock = func() time.Time { return time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC) }
+	store.Clock = clock.NewFake(time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC))
 	ctx := context.Background()
 
 	// Validation errors.
