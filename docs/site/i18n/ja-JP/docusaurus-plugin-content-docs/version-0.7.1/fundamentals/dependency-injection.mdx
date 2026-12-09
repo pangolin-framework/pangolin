@@ -1,0 +1,215 @@
+---
+title: 依存性注入（Dependency Injection）
+description: コンストラクタでサービスを登録し、Singleton / Transient / Operation のライフタイムを適切に選択し、独立した contracts パッケージと Export によってモジュール間境界を確立します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/root-greeting.go';
+import containerSource from '../_snippets/dependency-injection.go';
+import contracts from '../_snippets/moduleapp-contracts.go';
+import catalog from '../_snippets/moduleapp-catalog.go';
+import appRoot from '../_snippets/moduleapp-app.go';
+
+> **アーキテクチャ上の位置づけ**：`Module.Configure` **`[ コンストラクタ登録と Export コントラクト ]`** `→ Seal（依存グラフとライフタイムの静的検査）→ Module.Start / 操作期間` **`[ module.Resolve[T] によるサービス解決 ]`**
+>
+> **前提知識**：先に[機能モジュール](modules.md)を読み、モジュール依存グラフ（`DependsOn`）を理解しておくことを推奨します。
+
+## なぜ制御された依存性注入（DI）が必要なのか？
+
+一般的な Go プロジェクトでは、`main.go` 内で `NewA(NewB(NewC(db)))` のように手動で配線するのは最初は直感的ですが、モジュールが 5 つを超えると 3 つの問題が顕在化します：
+
+1. **配線の爆発とリソースリーク**：誰がコネクションプールを生成し、誰が `Close()` を呼び、生成と逆順でクローズされているかをすべて人手で記憶しなければなりません。
+2. **ライフタイムの誤用（Captive Dependency）**：「単一リクエスト専用（リクエスト状態を保持する）」のオブジェクトを誤って「アプリ全体で共有（Singleton）」のサービスのフィールドに保持してしまい、並行競合やリクエスト間のデータ汚染を引き起こします。
+3. **モジュール境界の崩壊**：モジュール A がモジュール B の内部実装 struct を直接参照してしまい、B の内部リファクタリングでプロジェクト全体が壊れてしまいます。
+
+panGOlin の DI 設計は Go のシンプルさと厳格な境界を両立しています：
+- **通常の Go コンストラクタをそのまま登録**：`NewService(s *store.Store) *Service` のように書くだけでフレームワーク固有の struct tag は不要です。エンジンが引数の型から自動的に解決・注入します。
+- **起動前の一括シール（Seal）**：重複登録、依存先の欠落、循環依存、および「Singleton による Operation サービスの捕捉」は、コンストラクタが 1 つも実行される前に静的検査で遮断されます。
+- **デフォルト非公開、明示的公開（Export）**：`Export` を呼ばない限りサービスは自モジュール内からしか見えず、モジュールのカプセル化を徹底的に守ります。
+
+---
+
+## 1. 単一モジュールの基本：登録と解決
+
+フレームワークソースの `examples/basics` から最小の DI サンプルを実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./root-greeting
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./root-greeting
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力は `Hello, World!`（`APP_NAME=Reader` を設定した場合は `Hello, Reader!`）です。コード全体は以下のとおりです：
+
+<CodeBlock language="go" title="examples/basics/root-greeting/main.go">{source}</CodeBlock>
+
+### 登録と解決の 4 つの基本ルール
+
+1. **コンストラクタは通常の関数**：`func(...) T`、`func(...) (T, error)`、`func(...) (T, func(context.Context) error, error)`（第 2 戻り値は `Cleanup` 関数）の 3 種類のシグネチャに対応しています。引数には任意で最大 1 つの `context.Context` を受け取ることができ、残りの引数はすべて DI から自動解決されます。
+2. **高レベルヘルパーと流暢な登録ビルダーでライフタイムを指定**：
+   - `module.AddSingleton(b.Services(), NewSvc)`：アプリ全体で単一インスタンスを共有。
+   - `module.AddTransient(b.Services(), NewSvc)`：解決のたびに新しいインスタンスを生成（オプション省略時のデフォルト）。
+   - `module.AddOperation(b.Services(), NewSvc)`：単一の操作 Scope に紐づき、Scope 終了時にクリーンアップ。
+   - インターフェースコントラクトへの実装登録と `Export` を 1 度に行う場合は `module.AddAndExportSingleton[MyContract](b.Services(), NewSvc)` を使用できます（`AddAndExportTransient`／`AddAndExportOperation` もあります）。
+   - モジュールに複数の登録がある場合は、エラー集約型の流暢な登録 API `module.Register(b.Services()).Singleton(NewA).Singleton(NewB, module.As(Contract)).Export(Contract).Err()` を使うと、最初のエラーで短絡して `.Err()` から返せます。
+3. **解決キー = コンストラクタの厳密な具象戻り値型**：コンストラクタは必ず具象型（例：`*GreetingService`）を返す必要があり、インターフェースを直接返してはなりません。これにより「実装の所有権」と「コントラクトの公開権」を明確に分離できます。
+4. **ジェネリクスによる型安全な解決（`any` キャスト不要）**：
+   - モジュールコントラクト／サービスの解決には `module.Resolve[*GreetingService](ctx, rt.Services())`（または `module.Resolve[contracts.Catalog](ctx, scope)`）を使用します。
+   - 名前付き低レベルキー `di.Key[T]` の解決には `di.ResolveKey(ctx, rt.Services(), myKey)` を使用すると、`ctx`、`resolver`、実行時型が自動検証されます。
+
+> **Cleanup の自動化**：コンストラクタが `Cleanup` 関数（コネクションプールやファイルのクローズなど）を返した場合、コンテナがアプリ停止時（または Operation Scope の `Close` 時）に逆順で自動呼び出しするため、`Module.Stop` で二重にクローズする必要はありません。
+
+---
+
+## 2. ライフタイムの正しい選び方
+
+ライフタイムの選択ミスは、DI 初心者が並行バグを仕込む最もよくある原因です。以下の表に従って判断してください：
+
+| ライフタイム | 生成タイミングと共有範囲 | 適用例 | 厳格な制約と安全装置 |
+|---|---|---|---|
+| **Singleton** (`AddSingleton`) | シール後にアプリ全体で単一インスタンスを共有し、停止時に解放 | ステートレスな Application Service、スレッドセーフな DB プール、設定リーダー | **Operation サービスへの依存禁止**（Transient を経由した間接依存も含む）。Seal フェーズで即座に拒否され、Captive Dependency を防止します。 |
+| **Transient** (`AddTransient` / デフォルト) | 解決のたびに毎回新しいオブジェクトを生成 | 軽量でステートレスな計算処理、使い捨ての組み立てヘルパー | 複数回の解決で同じポインタが返る前提で書かないこと。 |
+| **Operation** (`AddOperation`) | `rt.OpenScope(ctx)` を呼ぶたびに 1 つ生成し、その Scope 内で共有、`scope.Close(ctx)` で解放 | リクエスト／タスク単位の作業バッファ、短命なリソース | **ルート Resolver からの直接解決は禁止**。明示的に開いた `scope` から取得し、呼び出し元が `defer scope.Close(ctx)` すること（重複 `Close` は安全で無害です）。 |
+
+```go title="Operation Scope の正しい使用例 ✅"
+func (m *Module) Start(ctx context.Context, rt module.Runtime) error {
+	// 1. rt.OpenScope により本モジュールのアイデンティティに紐づいた Operation Scope を開く
+	scope, err := rt.OpenScope(ctx)
+	if err != nil {
+		return err
+	}
+	// 2. 操作終了時にすべての Operation サービスを確実に解放する（有界かつ冪等な Cleanup）
+	defer scope.Close(ctx)
+
+	// 3. scope から Operation サービスまたは公開コントラクトを解決する
+	svc, err := module.Resolve[contracts.Catalog](ctx, scope)
+	if err != nil {
+		return err
+	}
+	_ = svc
+	return nil
+}
+```
+
+> **安全性保証**：`rt.OpenScope(ctx)` が生成する Scope は作成時点のモジュール所有者アイデンティティを固定するため、下位のシール済みコンテナ（Sealed Container）を漏洩させたり、モジュール可視性チェックをバイパスしたりすることは決してありません。
+
+---
+
+## 3. モジュール間インターフェースコントラクト：安全に機能を公開するには
+
+同一モジュール内であれば `*MyService` のような具象型をそのまま登録するだけで十分です。**モジュール A（`app`）** が **モジュール B（`catalog`）** の機能を呼び出す必要がある場合、panGOlin には非常に明確な可視性ルールがあります：
+
+```text
+[ module: catalog ]                                  [ module: app ]
+  ├─ 内部実装 *catalog.Service（デフォルト非公開）        ├─ DependsOn: [catalog, pricing]
+  ├─ Export(contracts.Catalog)  ────────────────────▶ ├─ ✅ contracts.Catalog を解決可能
+  └─ store.Module に依存                              └─ ❌ *pricing.Prices は解決不可（未 Export）
+```
+
+以下の 3 つのファイルは、フレームワークに同梱されている実行可能な公式デモ `examples/moduleapp` から直接引用しています：
+
+### ステップ A：公開インターフェースと純粋な値 DTO を独立した `contracts` パッケージに配置する
+
+<CodeBlock language="go" title="examples/moduleapp/catalog/contracts/contracts.go">{contracts}</CodeBlock>
+
+### ステップ B：「コントラクト所有者モジュール」が実装を登録し `Export` を呼ぶ
+
+<CodeBlock language="go" title="examples/moduleapp/catalog/module.go（コントラクト所有者）">{catalog}</CodeBlock>
+
+### ステップ C：利用側モジュールが直接依存を宣言し、ジェネリック `Resolve` でコントラクトを取得する
+
+<CodeBlock language="go" title="examples/moduleapp/app/module.go（利用側モジュールとアプリルート）">{appRoot}</CodeBlock>
+
+### `examples/moduleapp` を実際に実行する
+
+サンプルリポジトリの **`pangolin/examples/moduleapp`** に移動して実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+# 非対話環境では自動停止のため 2 秒の期限を設定することを推奨します
+$env:MODULEAPP_DEADLINE = '2s'
+go run .
+Remove-Item Env:MODULEAPP_DEADLINE
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+# 非対話環境では自動停止のため 2 秒の期限を設定することを推奨します
+MODULEAPP_DEADLINE=2s go run .
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力（依存レイヤー計画、各モジュールが解決した具象型、および逆順停止が確認できます）：
+
+```text
+planned layers:
+  0: [store]
+  1: [catalog pricing]
+  2: [app]
+start store (shared instance 0)
+start catalog via *catalog.Service: demo/true="root-composed"
+start pricing via *pricing.Prices: 12.00 EUR
+start app: catalog ready with 1 entry via *catalog.Service
+stop app
+stop pricing
+stop catalog
+stop store
+```
+
+### モジュール間コントラクトの 4 つの鉄則
+
+1. **単一所有者の原則**：1 つのインターフェースコントラクトに対して、アプリ全体で **`Export` を呼べるのは 1 つのモジュールだけ**です。複数モジュールによるコントラクト定義権の奪い合いを防ぎます。
+2. **直接依存が必須**：利用側モジュールは `DependsOn()` でコントラクト所有者への直接依存を明示しなければそのコントラクトを参照できません。間接（推移的）依存によって可視性が自動的に伝播することはありません。
+3. **明示的な提供のみが候補になる**：別モジュールがあるコントラクトの代替実装を提供したい場合は、そのコントラクト所有者に直接依存したうえで、登録時に `module.As(module.Contract[MyContract]())` を明示する必要があります。**Go の文脈上たまたま同じメソッドを実装しているだけでは、モジュール間の公開実装にはなりません**。
+4. **置き換えには理由の記録が必須**：`Replace`／`ReplaceBinding`／`ReplaceContract` で実装を差し替える際は空でない `reason` 文字列の指定が必須です。フレームワークが完全な置換履歴を保持するため、「どこでひっそり実装が上書きされたかわからない」というデバッグの悪夢を根絶できます。
+
+:::tip[ホスト組み込み Singleton：`clock.Clock` と `clock.TimerClock`（v0.7.1）]
+`kernel/runtime` は起動時に `ProvideBuiltIn` を通じて `clock.Clock` と `clock.TimerClock` を全モジュールへ自動提供します（既定値 `clock.System()`、`app.WithClock` で差し替え可能）。任意のモジュールコンストラクタが `DependsOn()` の記述なしで直接注入できます。詳細は [クロックと決定論的時間制御（Clock DI）](clock.md) を参照してください。
+:::
+
+---
+
+## よくあるアンチパターン対照
+
+- **❌ アンチパターン：コンストラクタが直接インターフェース `func NewService() contracts.Catalog` を返す**
+  Seal フェーズで即座に拒否されます。**✅ 正しい方法**：コンストラクタは具象型 `*Service` を返し、コントラクト所有者が `b.Services().Export(module.Contract[contracts.Catalog]())` を呼び出します。
+- **❌ アンチパターン：Singleton サービス内に Operation サービスを保持する、または本番の `Start` で `MustResolve` を使う**
+  Singleton による Operation の捕捉は Seal で拒否されます。本番コードでは `error` を返す `module.Resolve[T]` を使用してください（`module.MustResolve[T]` はテストフィクスチャ専用です）。
+
+---
+
+<details>
+<summary>高度なリファレンス：スタンドアロンツールやテストで低レベル DI コンテナ（<code>kernel/di</code>）を直接使う</summary>
+
+Root モジュール構成を経由しないスタンドアロンの CLI ツールやテストヘルパーを書く場合は、下位の `kernel/di` の `Registry`／`Container` を直接使用できます：
+
+<CodeBlock language="go" title="examples/basics/dependency-injection/main.go（スタンドアロン低レベルコンテナ）">{containerSource}</CodeBlock>
+
+`examples/basics` から `go run ./dependency-injection` を実行すると `Hello, Alice!` が出力されます。低レベルコンテナを直接使用する場合は、`Provider.DependsOn` ですべての依存キーを手動宣言し、手動で `Seal` を呼び、終了前に有界コンテキストで `container.Close` を呼ぶ必要があります。
+
+</details>
+
+---
+
+## 次のステップ
+
+サービス同士をクリーンに注入できるようになったら、次は **[アプリケーション設定（Configuration）](configuration.mdx)** を読み、必須チェックと形式検証によってすべての起動パラメータを厳格に管理する方法を学びましょう。
