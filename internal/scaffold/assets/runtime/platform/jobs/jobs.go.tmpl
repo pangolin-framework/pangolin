@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,17 +33,18 @@ func (capacityError) HTTPStatus() int { return 429 }
 
 // Job has immutable identity/owner/attribution. Payload never supplies authority.
 type Job struct {
-	ID          string             `json:"id"`
-	Type        string             `json:"type"`
-	Version     int                `json:"schema_version"`
-	Owner       scope.ScopeRef     `json:"owner"`
-	Actor       scope.PrincipalRef `json:"actor"`
-	Delegated   bool               `json:"delegated"`
-	Payload     json.RawMessage    `json:"payload"`
-	DueAt       time.Time          `json:"due_at"`
-	Deadline    time.Time          `json:"deadline"`
-	OperationID string             `json:"operation_id,omitempty"`
-	TraceParent string             `json:"traceparent,omitempty"`
+	ID           string             `json:"id"`
+	Type         string             `json:"type"`
+	Version      int                `json:"schema_version"`
+	Owner        scope.ScopeRef     `json:"owner"`
+	Actor        scope.PrincipalRef `json:"actor"`
+	Delegated    bool               `json:"delegated"`
+	CredentialID string             `json:"credential_id,omitempty"`
+	Payload      json.RawMessage    `json:"payload"`
+	DueAt        time.Time          `json:"due_at"`
+	Deadline     time.Time          `json:"deadline"`
+	OperationID  string             `json:"operation_id,omitempty"`
+	TraceParent  string             `json:"traceparent,omitempty"`
 }
 type Definition struct {
 	Type     string
@@ -76,8 +78,25 @@ func NewRegistry(maxBytes int, definitions ...Definition) (*Registry, error) {
 	}
 	return r, nil
 }
+func validCredentialID(id string) bool {
+	if id == "" {
+		return true
+	}
+	if len(id) > 160 || strings.TrimSpace(id) != id || strings.ContainsAny(id, " \t\r\n") {
+		return false
+	}
+	// Never permit storing obvious raw secret material in CredentialID.
+	if strings.HasPrefix(id, "pgak_") || strings.HasPrefix(strings.ToLower(id), "bearer ") {
+		return false
+	}
+	return true
+}
+
 func (r *Registry) Validate(j Job) error {
-	if r == nil || j.ID == "" || len(j.ID) > 160 || scope.Validate(j.Owner) != nil || j.Actor.ID == "" || (j.Actor.Kind != "user" && j.Actor.Kind != "service") || j.Delegated && j.Actor.Kind != "user" || j.DueAt.IsZero() || !j.Deadline.After(j.DueAt) || len(j.Payload) > r.maxBytes || !json.Valid(j.Payload) {
+	if r == nil || j.ID == "" || len(j.ID) > 160 || scope.Validate(j.Owner) != nil || j.Actor.ID == "" || (j.Actor.Kind != "user" && j.Actor.Kind != "service") || !validCredentialID(j.CredentialID) || j.DueAt.IsZero() || !j.Deadline.After(j.DueAt) || len(j.Payload) > r.maxBytes || !json.Valid(j.Payload) {
+		return ErrInvalid
+	}
+	if j.Delegated && j.Actor.Kind != "user" && !(j.Actor.Kind == "service" && j.CredentialID != "") {
 		return ErrInvalid
 	}
 	d, ok := r.definitions[key{j.Type, j.Version}]

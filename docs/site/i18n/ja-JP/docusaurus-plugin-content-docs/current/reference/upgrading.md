@@ -12,6 +12,21 @@ import TabItem from '@theme/TabItem';
 
 ---
 
+## `v0.8.0` へのアップグレード（開発中）：Creator-bound API Key・安定した Policy 合成・非同期資格情報再検証
+
+:::tip[New in v0.8.0]
+`v0.8.0` では `modules/apikey`・`security/policy`・`security/scope`・`tenancy`・`modules/organization`・`modules/identity`・`platform/jobs` に対し計画的な破壊的セキュリティ強化を実施しました（ADR16 参照）：永続化モード `AuthorityModeIndependentService`／`AuthorityModeCreatorBound` の明確な分離、具体型アサーションに依存していた旧 `svc.Authorizer(base)` の廃止と `svc.NewAuthorizer(apikey.AuthorizerConfig) (policy.Authorizer, error)` への置換、公開契約 `policy.PrincipalAuthorizer`／`policy.RestrictionChecker`・`scope.MembershipChecker` の導入、および信頼済みワーカー向け `Revalidate` + `Store.GetForShare` 行ロックガードを提供します。スキーマは 3DB 追加マイグレーション **`4920001_apikey_authority_mode.sql`** で提供され、既存鍵は明示的に `'independent_service'` へバックフィルされます。
+:::
+
+| 領域 | `v0.8.0` の主な変更点 | アップグレード時の注意（破壊的変更を含む） |
+|---|---|---|
+| **2 モード API Key と明示的 Authorizer 合成**（`modules/apikey`、`modules/apikey/database`） | `AuthorityModeIndependentService`／`AuthorityModeCreatorBound`、`NewCreatorAuthority`、`CurrentKey`、`KeyPrincipalID`、`Revalidate`、`Store.GetForShare` を追加；旧 `svc.Authorizer(base)` を廃止し `svc.NewAuthorizer(apikey.AuthorizerConfig{...}) (policy.Authorizer, error)` へ置換 | **`4920001_apikey_authority_mode.sql`** を適用；`apikey.Config.DefaultMode` を明示設定（`CreatorBound` 有効時は `CreatorAuthority` 必須）；`svc.Authorizer(base)` を `svc.NewAuthorizer(...)` へ移行し `error` を処理；独自 `apikey.Store` 実装は `AuthorityMode` と `GetForShare` を追加 |
+| **安定した Policy 合成と親権限 Deny 統一**（`security/policy`） | `PrincipalAuthorizer`、`RestrictionChecker`、`RulesExplicitlyDenied` を追加；`*policy.GrantAuthorizer` の親権限明示 Deny 伝播を User／Role／Tenant／System 全層で統一 | 透過 `Authorizer` デコレーターで判定が変わらなくなります；Role／Tenant 層の親 Deny が子権限を遮断しない前提の旧設定がある場合は見直してください |
+| **中立メンバーシップ・活性照会ポート**（`security/scope`、`tenancy`、`modules/organization`、`modules/identity`） | `scope.MembershipChecker`（`scope.Registry`・`tenancy.Provider`・`organization.Provider`/`Store` が実装）と `identity.Service.CheckAccountActive` を追加 | 追加のみの互換変更 |
+| **API Key 委任バックグラウンドジョブ**（`platform/jobs`、`platform/jobs/database`） | 非機密 `jobs.Job.CredentialID` を追加し、`Actor.Kind == "service" && CredentialID != ""` での `Delegated: true` と `Enqueue` 時の紐付け検証に対応 | DB マイグレーション不要；ワーカーは `CheckActor` と最終 `uow.ReadWrite` 内で `apikey.Service.Revalidate(..., LockRow: true)` を呼び出してください |
+
+---
+
 ## `v0.7.1` へのアップグレード：統一 DI クロック（`kernel/clock`）・迂回防止ガードレール・`retract v0.7.0`
 
 :::tip[New in v0.7.1]

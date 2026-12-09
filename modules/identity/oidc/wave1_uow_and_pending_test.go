@@ -213,9 +213,10 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	akSvc, err := apikey.NewService(apikey.Config{
-		Store:    akStore,
-		Settings: setSvc,
-		Clock:    clock.Func(func() time.Time { return now }),
+		Store:       akStore,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Settings:    setSvc,
+		Clock:       clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

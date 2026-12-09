@@ -1,9 +1,20 @@
-// Package apikey implements panGOlin's optional system-to-system API Key
-// authentication and lifecycle module using only the Go standard library.
+// Package apikey implements panGOlin's optional API Key authentication,
+// lifecycle, and authorization module using only the Go standard library.
 //
-// Keys are strictly bounded by their creator's permissions at issuance, support
-// zero-downtime secret rotation with grace periods, instant revocation (with a
-// disconnect hook for active realtime sessions), and expiration notifications.
+// Keys declare an explicit persisted AuthorityMode:
+//   - AuthorityModeIndependentService: independent system-to-system service
+//     credentials bounded by their issued permission ceiling, optional
+//     explicit restrictions, and optional positive service policy.
+//   - AuthorityModeCreatorBound: user- or principal-delegated keys whose every
+//     verification, authorization, rotation, and worker revalidation is bounded
+//     by the intersection of key validity, key ceiling, optional restrictions,
+//     and the persisted creator's live liveness, scope admission, and current
+//     effective permissions.
+//
+// Both modes support zero-downtime secret rotation with grace periods, instant
+// revocation (with a disconnect hook for active realtime sessions), expiration
+// notifications, and trusted internal worker revalidation with transactional
+// row-lock serialization.
 package apikey
 
 import (
@@ -19,19 +30,44 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 var (
-	ErrInvalid              = errors.New("APIKEY_INVALID")
-	ErrNotFound             = errors.New("APIKEY_NOT_FOUND")
-	ErrConflict             = errors.New("APIKEY_CONFLICT")
-	ErrRevoked              = errors.New("APIKEY_REVOKED")
-	ErrExpired              = errors.New("APIKEY_EXPIRED")
-	ErrPermissionEscalation = errors.New("APIKEY_PERMISSION_ESCALATION")
+	ErrInvalid                  = errors.New("APIKEY_INVALID")
+	ErrNotFound                 = errors.New("APIKEY_NOT_FOUND")
+	ErrConflict                 = errors.New("APIKEY_CONFLICT")
+	ErrRevoked                  = errors.New("APIKEY_REVOKED")
+	ErrExpired                  = errors.New("APIKEY_EXPIRED")
+	ErrPermissionEscalation     = errors.New("APIKEY_PERMISSION_ESCALATION")
+	ErrCreatorAuthorityRequired = errors.New("APIKEY_CREATOR_AUTHORITY_REQUIRED")
+	ErrAuthorityUnavailable     = errors.New("APIKEY_AUTHORITY_UNAVAILABLE")
+	ErrCreatorInactive          = errors.New("APIKEY_CREATOR_INACTIVE")
+	ErrModeUnsupported          = errors.New("APIKEY_MODE_UNSUPPORTED")
 )
+
+// AuthorityMode declares how an API Key derives its runtime authorization.
+type AuthorityMode string
+
+const (
+	// AuthorityModeIndependentService marks a standalone service-to-service
+	// credential bounded by key validity, key permission ceiling, optional
+	// explicit restrictions, and optional positive ServicePolicy.
+	AuthorityModeIndependentService AuthorityMode = "independent_service"
+	// AuthorityModeCreatorBound marks a key whose every use requires the
+	// persisted creator to remain active, admitted to the key's scope, and
+	// currently authorized for the requested permission, intersected with the
+	// key's ceiling and optional restrictions.
+	AuthorityModeCreatorBound AuthorityMode = "creator_bound"
+)
+
+// Valid reports whether m is a supported API Key authority mode.
+func (m AuthorityMode) Valid() bool {
+	return m == AuthorityModeIndependentService || m == AuthorityModeCreatorBound
+}
 
 const (
 	PermissionRead   = "apikeys.read"
@@ -126,6 +162,7 @@ type APIKey struct {
 	PrevSecretHash   string             `json:"-"`
 	PrevExpiresAt    *time.Time         `json:"prev_expires_at,omitempty"`
 	Creator          scope.PrincipalRef `json:"creator"`
+	AuthorityMode    AuthorityMode      `json:"authority_mode"`
 	Permissions      []string           `json:"permissions"`
 	ExpiresAt        *time.Time         `json:"expires_at,omitempty"`
 	ExpiryNotifiedAt *time.Time         `json:"expiry_notified_at,omitempty"`
@@ -141,10 +178,133 @@ func (k APIKey) PrincipalRef() scope.PrincipalRef {
 	return scope.PrincipalRef{Kind: secid.PrincipalService, ID: "apikey:" + k.ID}
 }
 
+// KeyPrincipalID extracts the API key ID from a canonical API key service
+// PrincipalRef ("service", "apikey:<id>").
+func KeyPrincipalID(p scope.PrincipalRef) (string, bool) {
+	if p.Kind != secid.PrincipalService || !strings.HasPrefix(p.ID, "apikey:") {
+		return "", false
+	}
+	id := strings.TrimPrefix(p.ID, "apikey:")
+	if id == "" || strings.TrimSpace(id) != id {
+		return "", false
+	}
+	return id, true
+}
+
+// PrincipalLivenessChecker verifies whether a creator principal (user or
+// service) is currently active (not suspended, pending, rejected, or deleted).
+// Unsupported principal kinds MUST fail closed.
+type PrincipalLivenessChecker interface {
+	CheckActive(ctx context.Context, tenantID string, principal scope.PrincipalRef) error
+}
+
+// PrincipalLivenessFunc adapts a function to PrincipalLivenessChecker.
+type PrincipalLivenessFunc func(ctx context.Context, tenantID string, principal scope.PrincipalRef) error
+
+func (f PrincipalLivenessFunc) CheckActive(ctx context.Context, tenantID string, principal scope.PrincipalRef) error {
+	if f == nil {
+		return ErrCreatorAuthorityRequired
+	}
+	return f(ctx, tenantID, principal)
+}
+
+// CreatorAuthority evaluates a persisted key creator's live liveness, current
+// scope admission, and current effective permissions without mutating context
+// identity or forging user login/impersonation.
+type CreatorAuthority interface {
+	CheckCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) (revision string, err error)
+	AuthorizeCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef, permission string) error
+}
+
+// CreatorAuthorityConfig wires the mandatory live authority providers for
+// AuthorityModeCreatorBound. All three providers are required; missing any
+// provider fails closed at construction.
+type CreatorAuthorityConfig struct {
+	Liveness    PrincipalLivenessChecker
+	Membership  scope.MembershipChecker
+	Permissions policy.PrincipalAuthorizer
+}
+
+type standardCreatorAuthority struct {
+	liveness    PrincipalLivenessChecker
+	membership  scope.MembershipChecker
+	permissions policy.PrincipalAuthorizer
+}
+
+// NewCreatorAuthority constructs a fail-closed CreatorAuthority backed by live
+// principal liveness, scope membership, and principal permission providers.
+func NewCreatorAuthority(cfg CreatorAuthorityConfig) (CreatorAuthority, error) {
+	if cfg.Liveness == nil || cfg.Membership == nil || cfg.Permissions == nil {
+		return nil, ErrCreatorAuthorityRequired
+	}
+	return &standardCreatorAuthority{
+		liveness:    cfg.Liveness,
+		membership:  cfg.Membership,
+		permissions: cfg.Permissions,
+	}, nil
+}
+
+func (c *standardCreatorAuthority) CheckCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) (string, error) {
+	if c == nil || ctx == nil || scope.Validate(target) != nil {
+		return "", scope.ErrDenied
+	}
+	if creator.ID == "" || strings.TrimSpace(creator.ID) != creator.ID || (creator.Kind != secid.PrincipalUser && creator.Kind != secid.PrincipalService) {
+		return "", scope.ErrDenied
+	}
+	// Prevent recursive creator chains through API key principals.
+	if _, isKey := KeyPrincipalID(creator); isKey {
+		return "", scope.ErrDenied
+	}
+	if err := c.liveness.CheckActive(ctx, target.TenantID, creator); err != nil {
+		if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+			return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		}
+		if errors.Is(err, ErrCreatorInactive) || errors.Is(err, scope.ErrDenied) {
+			return "", errors.Join(scope.ErrDenied, ErrCreatorInactive, err)
+		}
+		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	}
+	rev, err := c.membership.CheckMembership(ctx, creator, target)
+	if err != nil {
+		if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+			return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		}
+		if errors.Is(err, scope.ErrDenied) || errors.Is(err, scope.ErrKindUnsupported) {
+			return "", errors.Join(scope.ErrDenied, err)
+		}
+		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	}
+	if strings.TrimSpace(rev) == "" {
+		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+	}
+	return rev, nil
+}
+
+func (c *standardCreatorAuthority) AuthorizeCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef, permission string) error {
+	if permission == "" {
+		return scope.ErrDenied
+	}
+	if _, err := c.CheckCreator(ctx, target, creator); err != nil {
+		return err
+	}
+	if err := c.permissions.AuthorizePrincipal(ctx, target, creator, permission); err != nil {
+		if errors.Is(err, scope.ErrDenied) {
+			return err
+		}
+		return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	}
+	return nil
+}
+
 // Store is the driver-neutral persistence Port for modules/apikey.
 type Store interface {
 	Create(ctx context.Context, key APIKey) error
 	Get(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error)
+	// GetForShare loads keyID inside an active ReadWrite UOW transaction while
+	// acquiring a shared row lock (FOR SHARE on PostgreSQL/MySQL; writer
+	// serialization on SQLite) so concurrent revocations serialize strictly
+	// with sensitive final writes.
+	GetForShare(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error)
 	FindBySecretHash(ctx context.Context, secretHash string) (APIKey, error)
 	List(ctx context.Context, target scope.ScopeRef) ([]APIKey, error)
 	ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]APIKey, error)
@@ -164,6 +324,17 @@ type expiryNotificationReleaser interface {
 type Config struct {
 	Store Store
 	Clock clock.Clock
+	// DefaultMode is REQUIRED and selects the default AuthorityMode applied
+	// when CreateRequest.Mode is empty.
+	DefaultMode AuthorityMode
+	// AllowedModes optionally permits multiple authority modes on the same
+	// Service (for example both independent_service and creator_bound). When
+	// empty, it defaults to [DefaultMode]. DefaultMode must be included.
+	AllowedModes []AuthorityMode
+	// CreatorAuthority is REQUIRED whenever AuthorityModeCreatorBound is
+	// enabled in AllowedModes (or DefaultMode). Missing it fails closed at
+	// NewService construction.
+	CreatorAuthority CreatorAuthority
 	// DefaultPrefix sets the API Key literal prefix used when Settings is nil
 	// (defaults to DefaultPrefix = "pgak_").
 	DefaultPrefix string
@@ -185,15 +356,36 @@ type Config struct {
 }
 
 // Service manages API Key issuance, bounded permissions, zero-downtime
-// rotation, instant revocation, expiration notifications, and verification.
+// rotation, instant revocation, expiration notifications, verification,
+// authorization, and trusted worker revalidation.
 type Service struct {
 	cfg Config
 }
 
 // NewService constructs an API Key Service.
 func NewService(cfg Config) (*Service, error) {
-	if cfg.Store == nil {
+	if cfg.Store == nil || !cfg.DefaultMode.Valid() {
 		return nil, ErrInvalid
+	}
+	if len(cfg.AllowedModes) == 0 {
+		cfg.AllowedModes = []AuthorityMode{cfg.DefaultMode}
+	} else {
+		dedup := make([]AuthorityMode, 0, len(cfg.AllowedModes))
+		for _, m := range cfg.AllowedModes {
+			if !m.Valid() {
+				return nil, fmt.Errorf("%w: unsupported authority mode %q", ErrInvalid, m)
+			}
+			if !slices.Contains(dedup, m) {
+				dedup = append(dedup, m)
+			}
+		}
+		if !slices.Contains(dedup, cfg.DefaultMode) {
+			return nil, fmt.Errorf("%w: default mode %q must be in allowed modes", ErrInvalid, cfg.DefaultMode)
+		}
+		cfg.AllowedModes = dedup
+	}
+	if slices.Contains(cfg.AllowedModes, AuthorityModeCreatorBound) && cfg.CreatorAuthority == nil {
+		return nil, ErrCreatorAuthorityRequired
 	}
 	if cfg.DefaultPrefix == "" {
 		cfg.DefaultPrefix = DefaultPrefix
@@ -207,6 +399,10 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	cfg.Clock = clock.Effective(cfg.Clock)
 	return &Service{cfg: cfg}, nil
+}
+
+func (s *Service) allowsMode(m AuthorityMode) bool {
+	return m.Valid() && slices.Contains(s.cfg.AllowedModes, m)
 }
 
 func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
@@ -227,9 +423,10 @@ func (s *Service) permManage() string {
 
 // CreateRequest requests a new API Key scoped to the caller's active ScopeBinding.
 type CreateRequest struct {
-	Name        string     `json:"name"`
-	Permissions []string   `json:"permissions"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	Name        string        `json:"name"`
+	Mode        AuthorityMode `json:"mode,omitempty"`
+	Permissions []string      `json:"permissions"`
+	ExpiresAt   *time.Time    `json:"expires_at,omitempty"`
 }
 
 // IssuedKey bundles the stored metadata and the one-time plaintext secret.
@@ -245,6 +442,24 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 		return IssuedKey{}, err
 	}
 	b, _ := scope.Current(ctx)
+	mode := req.Mode
+	if mode == "" {
+		mode = s.cfg.DefaultMode
+	}
+	if !s.allowsMode(mode) {
+		return IssuedKey{}, ErrModeUnsupported
+	}
+	if mode == AuthorityModeCreatorBound {
+		if _, isKey := KeyPrincipalID(b.Principal); isKey {
+			return IssuedKey{}, fmt.Errorf("%w: API keys cannot create creator-bound keys", scope.ErrDenied)
+		}
+		if s.cfg.CreatorAuthority == nil {
+			return IssuedKey{}, ErrCreatorAuthorityRequired
+		}
+		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, b.Ref, b.Principal); err != nil {
+			return IssuedKey{}, err
+		}
+	}
 	req.Name = strings.TrimSpace(req.Name)
 	if (!s.cfg.AllowEmptyName && req.Name == "") || len(req.Permissions) == 0 {
 		return IssuedKey{}, ErrInvalid
@@ -279,16 +494,17 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	id := newID("ak")
 	prefix, rawSecret := generateAPIKeySecret(keyPrefix, secretLength)
 	key := APIKey{
-		ID:          id,
-		Scope:       b.Ref,
-		Name:        req.Name,
-		Prefix:      prefix,
-		SecretHash:  HashSecret(rawSecret),
-		Creator:     b.Principal,
-		Permissions: dedup,
-		ExpiresAt:   req.ExpiresAt,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:            id,
+		Scope:         b.Ref,
+		Name:          req.Name,
+		Prefix:        prefix,
+		SecretHash:    HashSecret(rawSecret),
+		Creator:       b.Principal,
+		AuthorityMode: mode,
+		Permissions:   dedup,
+		ExpiresAt:     req.ExpiresAt,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	if err := s.cfg.Store.Create(ctx, key); err != nil {
 		return IssuedKey{}, err
@@ -317,10 +533,31 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 	if existing.ExpiresAt != nil && !existing.ExpiresAt.After(now) {
 		return IssuedKey{}, ErrExpired
 	}
+	if !s.allowsMode(existing.AuthorityMode) {
+		return IssuedKey{}, ErrModeUnsupported
+	}
 	// Prevent privilege escalation via rotation: caller must hold every permission granted to the key.
 	for _, p := range existing.Permissions {
 		if err := authz.Authorize(ctx, p); err != nil {
 			return IssuedKey{}, fmt.Errorf("%w: caller lacks permission %q", ErrPermissionEscalation, p)
+		}
+	}
+	// For creator-bound keys, the persisted creator must also remain active,
+	// admitted to the scope, and authorized for every permission on the key.
+	if existing.AuthorityMode == AuthorityModeCreatorBound {
+		if s.cfg.CreatorAuthority == nil {
+			return IssuedKey{}, ErrCreatorAuthorityRequired
+		}
+		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, existing.Scope, existing.Creator); err != nil {
+			return IssuedKey{}, err
+		}
+		for _, p := range existing.Permissions {
+			if err := s.cfg.CreatorAuthority.AuthorizeCreator(ctx, existing.Scope, existing.Creator, p); err != nil {
+				if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+					return IssuedKey{}, err
+				}
+				return IssuedKey{}, fmt.Errorf("%w: creator no longer holds permission %q", ErrPermissionEscalation, p)
+			}
 		}
 	}
 	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
@@ -432,9 +669,10 @@ func (s *Service) NotifyExpiring(ctx context.Context, target scope.ScopeRef, win
 // Kind implements security/identity.Verifier.
 func (s *Service) Kind() string { return secid.APIKeyKind }
 
-// Verify implements security/identity.Verifier for system-to-system API keys.
+// Verify implements security/identity.Verifier for API keys.
 // Supports active and in-grace-window rotated secrets, rejects revoked/expired
-// keys immediately, and always mints PrincipalService (never PrincipalUser).
+// keys immediately, enforces live creator checks for AuthorityModeCreatorBound
+// keys, and always mints PrincipalService (never PrincipalUser or impersonation).
 func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Result, error) {
 	if s == nil || s.cfg.Store == nil || ctx == nil || cred.Kind != secid.APIKeyKind || strings.TrimSpace(cred.Value) == "" {
 		return secid.Result{}, secid.ErrUnauthenticated
@@ -451,9 +689,20 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 	if k.ExpiresAt != nil && !k.ExpiresAt.After(now) {
 		return secid.Result{}, secid.ErrUnauthenticated
 	}
+	if !s.allowsMode(k.AuthorityMode) {
+		return secid.Result{}, secid.ErrUnauthenticated
+	}
 	// If matched via previous rotated secret, enforce grace period strictly in constant time.
 	if subtle.ConstantTimeCompare([]byte(k.SecretHash), []byte(hash)) != 1 {
 		if subtle.ConstantTimeCompare([]byte(k.PrevSecretHash), []byte(hash)) != 1 || k.PrevExpiresAt == nil || !k.PrevExpiresAt.After(now) {
+			return secid.Result{}, secid.ErrUnauthenticated
+		}
+	}
+	if k.AuthorityMode == AuthorityModeCreatorBound {
+		if s.cfg.CreatorAuthority == nil {
+			return secid.Result{}, secid.ErrUnauthenticated
+		}
+		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, k.Scope, k.Creator); err != nil {
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 	}
@@ -467,78 +716,232 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 	}, nil
 }
 
-// Authorizer returns a policy.Authorizer that enforces the API Key's exact
-// granted permission ceiling (and optionally delegates to a base authorizer
-// for non-API-key principals).
-func (s *Service) Authorizer(base policy.Authorizer) policy.Authorizer {
-	return &keyAuthorizer{svc: s, base: base}
+// AuthorizerConfig configures the explicit, stable policy composition for API
+// keys without concrete type assertions.
+type AuthorizerConfig struct {
+	// Base authorizes non-API-key principals (such as interactive users and
+	// non-apikey service principals).
+	Base policy.Authorizer
+	// ServicePolicy optionally requires AuthorityModeIndependentService keys to
+	// ALSO pass positive authorization for their service:apikey:<id> principal
+	// in addition to their issued permission ceiling.
+	ServicePolicy policy.PrincipalAuthorizer
+	// Restrictions optionally enforces strictly narrowing restrictions
+	// (scope-kind validity, explicit denies across all layers, and ancestor
+	// explicit denies) on the API key principal. It never grants positive access.
+	Restrictions policy.RestrictionChecker
+	// CreatorAuthority optionally overrides Service.Config.CreatorAuthority.
+	// When Service allows AuthorityModeCreatorBound, an effective non-nil
+	// CreatorAuthority is mandatory or NewAuthorizer fails closed.
+	CreatorAuthority CreatorAuthority
+}
+
+// NewAuthorizer builds a policy.Authorizer with explicit, decorator-invariant
+// policy composition for API keys and non-API-key principals.
+func (s *Service) NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error) {
+	if s == nil || s.cfg.Store == nil {
+		return nil, ErrInvalid
+	}
+	creatorAuth := cfg.CreatorAuthority
+	if creatorAuth == nil {
+		creatorAuth = s.cfg.CreatorAuthority
+	}
+	if s.allowsMode(AuthorityModeCreatorBound) && creatorAuth == nil {
+		return nil, ErrCreatorAuthorityRequired
+	}
+	return &keyAuthorizer{
+		svc:           s,
+		base:          cfg.Base,
+		servicePolicy: cfg.ServicePolicy,
+		restrictions:  cfg.Restrictions,
+		creatorAuth:   creatorAuth,
+	}, nil
 }
 
 type keyAuthorizer struct {
-	svc  *Service
-	base policy.Authorizer
-}
-
-func rulesExplicitlyDenied(r policy.Rules) bool {
-	return r.User == policy.Deny || slices.Contains(r.Roles, policy.Deny) || r.Tenant == policy.Deny || r.System == policy.Deny
+	svc           *Service
+	base          policy.Authorizer
+	servicePolicy policy.PrincipalAuthorizer
+	restrictions  policy.RestrictionChecker
+	creatorAuth   CreatorAuthority
 }
 
 func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error {
+	if a == nil || a.svc == nil || ctx == nil || permission == "" {
+		return scope.ErrDenied
+	}
 	b, ok := scope.Current(ctx)
 	if !ok {
 		return scope.ErrDenied
 	}
-	if b.Principal.Kind == secid.PrincipalService && strings.HasPrefix(b.Principal.ID, "apikey:") {
-		keyID := strings.TrimPrefix(b.Principal.ID, "apikey:")
+	if keyID, isKey := KeyPrincipalID(b.Principal); isKey {
 		k, err := a.svc.cfg.Store.Get(ctx, b.Ref, keyID)
-		if err != nil || k.RevokedAt != nil || (k.ExpiresAt != nil && !k.ExpiresAt.After(a.svc.now())) {
-			return scope.ErrDenied
-		}
-		if !slices.Contains(k.Permissions, permission) {
-			return scope.ErrDenied
-		}
-		if a.base != nil {
-			if ga, ok := a.base.(*policy.GrantAuthorizer); ok {
-				if ga == nil || ga.Store == nil {
-					return scope.ErrDenied
-				}
-				if ga.Registry != nil {
-					if err := ga.Registry.ValidateForScope(permission, b.Ref.Kind); err != nil {
-						return scope.ErrDenied
-					}
-				}
-				roleIDs, err := ga.Store.PrincipalRoleIDs(ctx, b.Ref, b.Principal)
-				if err != nil {
-					return err
-				}
-				if ga.Registry != nil {
-					for _, anc := range ga.Registry.Ancestors(permission) {
-						ancRules, err := ga.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, anc)
-						if err != nil {
-							return err
-						}
-						if rulesExplicitlyDenied(ancRules) {
-							return scope.ErrDenied
-						}
-					}
-				}
-				rules, err := ga.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, permission)
-				if err != nil {
-					return err
-				}
-				if rulesExplicitlyDenied(rules) {
-					return scope.ErrDenied
-				}
-			} else if err := a.base.Authorize(ctx, permission); err != nil {
-				return err
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return scope.ErrDenied
 			}
+			return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
 		}
-		return nil
+		_, err = a.svc.authorizeLoadedKey(ctx, k, permission, a.servicePolicy, a.restrictions, a.creatorAuth)
+		return err
 	}
 	if a.base != nil {
 		return a.base.Authorize(ctx, permission)
 	}
 	return scope.ErrDenied
+}
+
+func (s *Service) authorizeLoadedKey(
+	ctx context.Context,
+	k APIKey,
+	permission string,
+	servicePolicy policy.PrincipalAuthorizer,
+	restrictions policy.RestrictionChecker,
+	creatorAuth CreatorAuthority,
+) (string, error) {
+	if k.RevokedAt != nil || (k.ExpiresAt != nil && !k.ExpiresAt.After(s.now())) {
+		return "", scope.ErrDenied
+	}
+	if !s.allowsMode(k.AuthorityMode) {
+		return "", scope.ErrDenied
+	}
+	if permission != "" {
+		if !slices.Contains(k.Permissions, permission) {
+			return "", scope.ErrDenied
+		}
+		if restrictions != nil {
+			if err := restrictions.CheckRestrictions(ctx, k.Scope, k.PrincipalRef(), permission); err != nil {
+				if errors.Is(err, scope.ErrDenied) {
+					return "", err
+				}
+				return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+			}
+		}
+	}
+	switch k.AuthorityMode {
+	case AuthorityModeCreatorBound:
+		if creatorAuth == nil {
+			return "", ErrCreatorAuthorityRequired
+		}
+		rev, err := creatorAuth.CheckCreator(ctx, k.Scope, k.Creator)
+		if err != nil {
+			return "", err
+		}
+		if permission != "" {
+			if err := creatorAuth.AuthorizeCreator(ctx, k.Scope, k.Creator, permission); err != nil {
+				return "", err
+			}
+		}
+		return rev, nil
+	case AuthorityModeIndependentService:
+		if permission != "" && servicePolicy != nil {
+			if err := servicePolicy.AuthorizePrincipal(ctx, k.Scope, k.PrincipalRef(), permission); err != nil {
+				if errors.Is(err, scope.ErrDenied) {
+					return "", err
+				}
+				return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+			}
+		}
+		return "", nil
+	default:
+		return "", scope.ErrDenied
+	}
+}
+
+func sanitizeKey(k APIKey) APIKey {
+	k.SecretHash = ""
+	k.PrevSecretHash = ""
+	return k
+}
+
+// CurrentKey loads and validates the active API Key associated with the
+// trusted ScopeBinding in ctx, returning non-secret metadata (ID, Creator,
+// AuthorityMode, Scope, Permissions) for domain ResourcePolicy checks.
+func (s *Service) CurrentKey(ctx context.Context) (APIKey, error) {
+	if s == nil || s.cfg.Store == nil || ctx == nil {
+		return APIKey{}, scope.ErrDenied
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return APIKey{}, scope.ErrDenied
+	}
+	keyID, isKey := KeyPrincipalID(b.Principal)
+	if !isKey {
+		return APIKey{}, scope.ErrDenied
+	}
+	k, err := s.cfg.Store.Get(ctx, b.Ref, keyID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return APIKey{}, scope.ErrDenied
+		}
+		return APIKey{}, errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	}
+	if _, err := s.authorizeLoadedKey(ctx, k, "", nil, nil, s.cfg.CreatorAuthority); err != nil {
+		return APIKey{}, err
+	}
+	return sanitizeKey(k), nil
+}
+
+// RevalidateRequest specifies a trusted internal worker credential revalidation
+// or final transactional guard check by non-secret KeyID.
+type RevalidateRequest struct {
+	Target     scope.ScopeRef
+	KeyID      string
+	Permission string
+	// LockRow, when true, requires an active ReadWrite UOW transaction and
+	// loads the key via Store.GetForShare so concurrent Revoke updates
+	// serialize strictly with the final write transaction.
+	LockRow bool
+}
+
+// RevalidatedKey holds non-secret metadata and authority revision confirmed by
+// Revalidate.
+type RevalidatedKey struct {
+	Key               APIKey
+	AuthorityRevision string
+}
+
+// Revalidate verifies an API Key by non-secret KeyID on a trusted internal
+// worker path (caller ctx MUST carry a trusted ScopeBinding to req.Target with
+// PrincipalService; never accept unauthenticated or external user requests).
+func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest, cfg AuthorizerConfig) (RevalidatedKey, error) {
+	if s == nil || s.cfg.Store == nil || ctx == nil || scope.Validate(req.Target) != nil || strings.TrimSpace(req.KeyID) == "" {
+		return RevalidatedKey{}, scope.ErrDenied
+	}
+	b, ok := scope.Current(ctx)
+	if !ok || b.Ref != req.Target || b.Principal.Kind != secid.PrincipalService {
+		return RevalidatedKey{}, scope.ErrDenied
+	}
+	creatorAuth := cfg.CreatorAuthority
+	if creatorAuth == nil {
+		creatorAuth = s.cfg.CreatorAuthority
+	}
+	var (
+		k   APIKey
+		err error
+	)
+	if req.LockRow {
+		if err := uow.Check(ctx, true); err != nil {
+			return RevalidatedKey{}, err
+		}
+		k, err = s.cfg.Store.GetForShare(ctx, req.Target, req.KeyID)
+	} else {
+		k, err = s.cfg.Store.Get(ctx, req.Target, req.KeyID)
+	}
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return RevalidatedKey{}, scope.ErrDenied
+		}
+		return RevalidatedKey{}, errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	}
+	rev, err := s.authorizeLoadedKey(ctx, k, req.Permission, cfg.ServicePolicy, cfg.Restrictions, creatorAuth)
+	if err != nil {
+		return RevalidatedKey{}, err
+	}
+	return RevalidatedKey{
+		Key:               sanitizeKey(k),
+		AuthorityRevision: rev,
+	}, nil
 }
 
 // HashSecret computes the SHA-256 hex digest of an API Key secret.

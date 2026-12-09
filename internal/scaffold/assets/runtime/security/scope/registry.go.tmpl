@@ -122,6 +122,40 @@ func (r *Registry) Admit(ctx context.Context, b ScopeBinding) (ScopeBinding, err
 	return current, nil
 }
 
+// CheckMembership verifies whether principal is currently admitted to ref via
+// the single registered authority for ref.Kind without requiring ctx to carry
+// principal's ambient identity (allowing verification-time, creator-bound
+// authorization, and worker revalidation checks).
+func (r *Registry) CheckMembership(ctx context.Context, principal PrincipalRef, ref ScopeRef) (string, error) {
+	if r == nil || ctx == nil {
+		return "", ErrDenied
+	}
+	if err := Validate(ref); err != nil {
+		return "", err
+	}
+	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
+		return "", ErrDenied
+	}
+	p := r.providers[ref.Kind]
+	if p == nil {
+		return "", ErrKindUnsupported
+	}
+	mc, ok := p.(MembershipChecker)
+	if !ok {
+		return "", ErrAuthorityUnavailable
+	}
+	rev, err := mc.CheckMembership(ctx, principal, ref)
+	if err != nil {
+		return "", err
+	}
+	if rev == "" {
+		return "", ErrAuthorityUnavailable
+	}
+	return rev, nil
+}
+
+var _ MembershipChecker = (*Registry)(nil)
+
 // TenantScopeProvider depends only on trusted identity; it creates no fake Org.
 type TenantScopeProvider struct {
 	Identity   IdentityReader
@@ -139,6 +173,18 @@ func (p TenantScopeProvider) Resolve(ctx context.Context, principal PrincipalRef
 	}
 	return ScopeBinding{Ref: ref, Principal: principal, AuthorityRevision: "tenant-v1"}, nil
 }
+func (p TenantScopeProvider) CheckMembership(ctx context.Context, principal PrincipalRef, ref ScopeRef) (string, error) {
+	if ctx == nil || p.Identity == nil || Validate(ref) != nil || ref.Kind != "tenant" {
+		return "", ErrDenied
+	}
+	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
+		return "", ErrDenied
+	}
+	return "tenant-v1", nil
+}
+
+var _ MembershipChecker = TenantScopeProvider{}
+
 func (p TenantScopeProvider) Authorize(ctx context.Context, b ScopeBinding, permission string) error {
 	if permission == "" || p.Permission == nil {
 		return ErrDenied

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -195,6 +196,14 @@ func (s *Store) Enqueue(ctx context.Context, j jobs.Job) (returned error) {
 	b, ok := scope.Current(ctx)
 	if !ok || b.Ref != j.Owner || b.Principal != j.Actor {
 		return scope.ErrDenied
+	}
+	if j.CredentialID != "" {
+		if b.Principal.Kind != "service" {
+			return scope.ErrDenied
+		}
+		if strings.HasPrefix(b.Principal.ID, "apikey:") && j.CredentialID != strings.TrimPrefix(b.Principal.ID, "apikey:") {
+			return scope.ErrDenied
+		}
 	}
 	if err := s.authorize(ctx, "jobs.enqueue"); err != nil {
 		return err

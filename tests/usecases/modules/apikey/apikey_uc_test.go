@@ -31,8 +31,9 @@ func setupAPIKey(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*apike
 	}
 	var revokedCount atomic.Int64
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
-		Clock: clk,
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clk,
 		OnRevoked: func(context.Context, scope.ScopeRef, string) {
 			revokedCount.Add(1)
 		},
@@ -182,7 +183,11 @@ func TestUC_AK_03_PipelineHTTPAuthSetsAPIKeyPrincipalAndBoundsPermissions(t *tes
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
-	scopedAuthz := svc.Authorizer(authz)
+	ga := authz.(*policy.GrantAuthorizer)
+	scopedAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: authz, Restrictions: ga})
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
 	uowMgr := env.NewUOW()
 
 	tenantScopeResolver := scope.NewTenantResolver(secid.Identity)

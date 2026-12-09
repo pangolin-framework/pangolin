@@ -80,10 +80,13 @@ func buildUnifiedAuthPipeline(
 		return nil, nil, nil, err
 	}
 
-	// 2. apiKeySvc.Authorizer で基本認可器をラップ：
-	//    - API Key（PrincipalService）は発行時に許可された権限リスト内のみ許可；
+	// 2. apiKeySvc.NewAuthorizer で基本認可器を明示的に合成：
+	//    - API Key（PrincipalService）は永続化された AuthorityMode と権限上限に従って評価；
 	//    - 一般ユーザー（PrincipalUser）は通常どおり baseAuthz へ委譲。
-	unifiedAuthz := apiKeySvc.Authorizer(baseAuthz)
+	unifiedAuthz, err := apiKeySvc.NewAuthorizer(apikey.AuthorizerConfig{Base: baseAuthz})
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	// 3. 資格情報抽出器を合成：OneCredential により複数資格情報の混在は即座に拒否（fail-closed）
 	extractAPIKey := func(r *http.Request) (secid.Credential, bool, error) {

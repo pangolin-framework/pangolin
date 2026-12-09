@@ -19,6 +19,7 @@
 | [ADR13](ADR13-m3-security-and-delivery.md) | M3 當前權威、治理、可靠配送與 Goose 完整操作鎖 | 技術負責人／Go A |
 | [ADR14](ADR14-settings-and-database-ports.md) | Settings 五至七層、Feature 授權方向與中立資料存取 | 技術負責人／Go A |
 | [ADR15](ADR15-injectable-clock-and-enforcement.md) | 可 DI 注入統一時鐘（`kernel/clock`）、反繞過靜態檢查與兩段式發版硬鎖 | 技術負責人／Go A |
+| [ADR16](ADR16-apikey-creator-bound-and-policy-composition.md) | Creator-bound API Key 授權、穩定 Policy 組合與非同步憑證重驗 | 技術負責人／Go A |
 
 責任角色尚未指派實際人員。核心公開 Port 已凍結為可編譯宣告並以 API surface gate 保護；95 組案例已拆成 421 個具名子情境，fixture、Profile 適用性、排程假設及驗證入口已固定。同 commit 的 M0 gate 證據由 `scripts/m0.py` 收集。Runtime 功能依原正式交付節點實作，不以 M0 通過取代。
 

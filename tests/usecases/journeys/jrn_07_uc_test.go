@@ -40,7 +40,7 @@ func TestUC_JRN_07_CLIDeviceClientAuthAPIKeyRateLimitAndRevocation(t *testing.T)
 		t.Fatalf("deviceauth.NewService: %v", err)
 	}
 	akStore, _ := apikeydb.NewStore(env.DB, env.Dialect)
-	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, Clock: clk})
+	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, DefaultMode: apikey.AuthorityModeIndependentService, Clock: clk})
 	if err != nil {
 		t.Fatalf("apikey.NewService: %v", err)
 	}

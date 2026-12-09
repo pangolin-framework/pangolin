@@ -106,6 +106,10 @@ func TestStoreRotateCASRevokeGuardNotifyClaimAndV050Upgrade(t *testing.T) {
 	if err != nil || got.RevokedAt == nil || !got.RevokedAt.Equal(firstRev) {
 		t.Fatalf("second Revoke overwrote revoked_at: got=%v want=%v err=%v", got.RevokedAt, firstRev, err)
 	}
+	// AK-014: Upgraded pre-v0.8.0 row is explicitly backfilled to AuthorityModeIndependentService (never silently reinterpreted).
+	if got.AuthorityMode != apikey.AuthorityModeIndependentService {
+		t.Fatalf("upgraded legacy key AuthorityMode = %q, want %q", got.AuthorityMode, apikey.AuthorityModeIndependentService)
+	}
 
 	// Verify MySQL 4800029 converts table to utf8mb4_bin.
 	mysqlSQL, err := fs.ReadFile(MigrationsFor(dbport.EngineMySQL), "4800029_apikey_v051.sql")

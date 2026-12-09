@@ -31,9 +31,10 @@ func p1SetupAPIKey(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, onExp
 		t.Fatalf("apikeydb.NewStore: %v", err)
 	}
 	svc, err := apikey.NewService(apikey.Config{
-		Store:      store,
-		Clock:      clk,
-		OnExpiring: onExpiring,
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clk,
+		OnExpiring:  onExpiring,
 	})
 	if err != nil {
 		t.Fatalf("apikey.NewService: %v", err)
@@ -244,9 +245,10 @@ func TestUC_AK_06_TenantSettingsDrivenPrefixAndLength(t *testing.T) {
 			t.Fatalf("apikeydb.NewStore: %v", err)
 		}
 		svc, err := apikey.NewService(apikey.Config{
-			Store:    akStore,
-			Clock:    clk,
-			Settings: setSvc,
+			Store:       akStore,
+			DefaultMode: apikey.AuthorityModeIndependentService,
+			Clock:       clk,
+			Settings:    setSvc,
 		})
 		if err != nil {
 			t.Fatalf("apikey.NewService: %v", err)

@@ -1,0 +1,694 @@
+package apikey_test
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
+)
+
+type dynamicTenantAuth struct {
+	active map[string]bool
+	err    error
+	rev    string
+}
+
+func (a *dynamicTenantAuth) Check(_ context.Context, p scope.PrincipalRef, tenantID string) (string, error) {
+	if a.err != nil {
+		return "", a.err
+	}
+	if !a.active[tenantID+":"+p.Kind+":"+p.ID] {
+		return "", scope.ErrDenied
+	}
+	if a.rev == "" {
+		return "rev-1", nil
+	}
+	return a.rev, nil
+}
+
+type transparentAuthzDecorator struct {
+	inner policy.Authorizer
+	calls int
+}
+
+func (d *transparentAuthzDecorator) Authorize(ctx context.Context, permission string) error {
+	d.calls++
+	return d.inner.Authorize(ctx, permission)
+}
+
+type faultPolicyAuthorizer struct {
+	err error
+}
+
+func (f faultPolicyAuthorizer) AuthorizePrincipal(context.Context, scope.ScopeRef, scope.PrincipalRef, string) error {
+	return f.err
+}
+
+type faultRestrictionChecker struct {
+	err error
+}
+
+func (f faultRestrictionChecker) CheckRestrictions(context.Context, scope.ScopeRef, scope.PrincipalRef, string) error {
+	return f.err
+}
+
+type failingGetStore struct {
+	apikey.Store
+	getErr error
+}
+
+func (f failingGetStore) Get(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	if f.getErr != nil {
+		return apikey.APIKey{}, f.getErr
+	}
+	return f.Store.Get(ctx, target, keyID)
+}
+
+type creatorBoundFixture struct {
+	db         *sqlite.Resource
+	clk        *clock.Fake
+	akStore    *apikeydb.Store
+	idSvc      *modid.Service
+	polStore   *policydb.Store
+	polReg     *policy.Registry
+	ga         *policy.GrantAuthorizer
+	tenantAuth *dynamicTenantAuth
+	scopeReg   *scope.Registry
+	creatorCA  apikey.CreatorAuthority
+}
+
+func newCreatorBoundFixture(t *testing.T) *creatorBoundFixture {
+	t.Helper()
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC))
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "cb_apikey.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)",
+		MaxOpen: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Pool().Close() })
+
+	d := res.Dialect()
+	runner, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"policy":   policydb.MigrationsFor(d.Engine),
+		"identity": identitydb.MigrationsFor(d.Engine),
+		"apikey":   apikeydb.MigrationsFor(d.Engine),
+	}), 4300001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "policy", Directory: "policy"},
+		{Module: "identity", Directory: "identity"},
+		{Module: "apikey", Directory: "apikey"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	akStore, err := apikeydb.NewStore(res.Pool(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polStore, err := policydb.NewStore(res.Pool(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polStore.Clock = clk
+
+	idStore, err := identitydb.NewStore(res.Pool(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	krStore, _ := keyring.NewMemoryStore()
+	krMgr, err := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning: keyring.AlgEd25519,
+	}), keyring.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idSvc, err := modid.NewService(modid.Config{
+		Store:          idStore,
+		KeyRing:        krMgr,
+		Issuer:         "https://id.pangolin.local",
+		Audience:       "pangolin-api",
+		Clock:          clk,
+		PasswordParams: modid.PasswordParams{MemoryKiB: 16 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pb := policy.NewDefinitionBuilder()
+	_ = apikey.RegisterPermissions(pb)
+	_ = modid.RegisterPermissions(pb)
+	pb.AddGroup(policy.PermissionGroup{Name: "deployments", DisplayName: "Deployments"})
+	pb.Add(policy.PermissionDefinition{Code: "deployments.read", Group: "deployments"})
+	pb.Add(policy.PermissionDefinition{Code: "deployments.write", Group: "deployments", Parent: "deployments.read"})
+	pb.Add(policy.PermissionDefinition{Code: "billing.admin", Group: "deployments"})
+	polReg, err := pb.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ga := &policy.GrantAuthorizer{Store: polStore, Registry: polReg}
+
+	tenantAuth := &dynamicTenantAuth{active: map[string]bool{}}
+	scopeReg, err := scope.NewRegistry(secid.Identity, tenancy.Provider{Authority: tenantAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	liveness := apikey.PrincipalLivenessFunc(func(ctx context.Context, tenantID string, p scope.PrincipalRef) error {
+		if p.Kind != secid.PrincipalUser {
+			return errors.Join(scope.ErrDenied, apikey.ErrCreatorInactive)
+		}
+		return idSvc.CheckAccountActive(ctx, tenantID, p.ID)
+	})
+	creatorCA, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness:    liveness,
+		Membership:  scopeReg,
+		Permissions: ga,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return &creatorBoundFixture{
+		db:         res,
+		clk:        clk,
+		akStore:    akStore,
+		idSvc:      idSvc,
+		polStore:   polStore,
+		polReg:     polReg,
+		ga:         ga,
+		tenantAuth: tenantAuth,
+		scopeReg:   scopeReg,
+		creatorCA:  creatorCA,
+	}
+}
+
+func TestAPIKeyCreatorBoundStartupAndModeValidation(t *testing.T) {
+	fx := newCreatorBoundFixture(t)
+
+	// AK-001: Missing DefaultMode fails closed.
+	if _, err := apikey.NewService(apikey.Config{Store: fx.akStore}); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("missing DefaultMode = %v, want ErrInvalid", err)
+	}
+	// Invalid AllowedModes or DefaultMode not in AllowedModes fails closed.
+	if _, err := apikey.NewService(apikey.Config{
+		Store:        fx.akStore,
+		DefaultMode:  apikey.AuthorityModeIndependentService,
+		AllowedModes: []apikey.AuthorityMode{"bogus"},
+	}); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("invalid AllowedModes = %v, want ErrInvalid", err)
+	}
+	if _, err := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeIndependentService,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound},
+		CreatorAuthority: fx.creatorCA,
+	}); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("DefaultMode missing from AllowedModes = %v, want ErrInvalid", err)
+	}
+	// AK-001: CreatorBound without CreatorAuthority fails closed at NewService.
+	if _, err := apikey.NewService(apikey.Config{
+		Store:       fx.akStore,
+		DefaultMode: apikey.AuthorityModeCreatorBound,
+	}); !errors.Is(err, apikey.ErrCreatorAuthorityRequired) {
+		t.Fatalf("CreatorBound without CreatorAuthority = %v, want ErrCreatorAuthorityRequired", err)
+	}
+	// AK-001: NewCreatorAuthority missing any of Liveness/Membership/Permissions fails closed.
+	if _, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{Membership: fx.scopeReg, Permissions: fx.ga}); !errors.Is(err, apikey.ErrCreatorAuthorityRequired) {
+		t.Fatalf("missing Liveness = %v, want ErrCreatorAuthorityRequired", err)
+	}
+	if _, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{Liveness: apikey.PrincipalLivenessFunc(func(context.Context, string, scope.PrincipalRef) error { return nil }), Permissions: fx.ga}); !errors.Is(err, apikey.ErrCreatorAuthorityRequired) {
+		t.Fatalf("missing Membership = %v, want ErrCreatorAuthorityRequired", err)
+	}
+	if _, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{Liveness: apikey.PrincipalLivenessFunc(func(context.Context, string, scope.PrincipalRef) error { return nil }), Membership: fx.scopeReg}); !errors.Is(err, apikey.ErrCreatorAuthorityRequired) {
+		t.Fatalf("missing Permissions = %v, want ErrCreatorAuthorityRequired", err)
+	}
+	// Nil PrincipalLivenessFunc fails closed.
+	var nilFn apikey.PrincipalLivenessFunc
+	if err := nilFn.CheckActive(context.Background(), "t1", scope.PrincipalRef{Kind: "user", ID: "u1"}); !errors.Is(err, apikey.ErrCreatorAuthorityRequired) {
+		t.Fatalf("nil PrincipalLivenessFunc = %v", err)
+	}
+	// Nil Service.NewAuthorizer fails closed.
+	var nilSvc *apikey.Service
+	if _, err := nilSvc.NewAuthorizer(apikey.AuthorizerConfig{}); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nil Service.NewAuthorizer = %v, want ErrInvalid", err)
+	}
+
+	// AK-014: Coexistence of both modes + rejection of unsupported mode.
+	svcOnlyInd, err := apikey.NewService(apikey.Config{
+		Store:       fx.akStore,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCtx := bindPrincipal(t, scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1")
+	authz := fixedAuthz{allowed: []string{apikey.PermissionManage, "deployments.write"}}
+	if _, err := svcOnlyInd.Create(aliceCtx, authz, apikey.CreateRequest{
+		Name:        "disallowed-cb",
+		Mode:        apikey.AuthorityModeCreatorBound,
+		Permissions: []string{"deployments.write"},
+	}); !errors.Is(err, apikey.ErrModeUnsupported) {
+		t.Fatalf("Create disallowed mode = %v, want ErrModeUnsupported", err)
+	}
+}
+
+func TestAPIKeyCreatorBoundLiveGrantRevocationSuspensionAndDualInstance(t *testing.T) {
+	ctx := context.Background()
+	fx := newCreatorBoundFixture(t)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+
+	// Create real active user account in modules/identity + admin account.
+	aliceAcc, err := fx.idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Email: "alice@example.com", Username: "alice", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: aliceAcc.ID}
+	adminP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin"}
+	fx.tenantAuth.active["t1:user:"+aliceAcc.ID] = true
+	fx.tenantAuth.active["t1:user:admin"] = true
+
+	// Grant alice apikeys.manage + deployments.write; grant admin identity.accounts.manage.
+	for _, perm := range []string{apikey.PermissionManage, "deployments.write"} {
+		if err := fx.polStore.SetGrant(ctx, policy.Grant{
+			Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+			Permission: perm, Decision: policy.Allow,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fx.polStore.SetGrant(ctx, policy.Grant{
+		Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(adminP),
+		Permission: modid.PermissionAccountsManage, Decision: policy.Allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build TWO independent Service instances sharing the same persistent DB (AK-002).
+	svc1, err := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound, apikey.AuthorityModeIndependentService},
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc2, err := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound, apikey.AuthorityModeIndependentService},
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authz1, err := svc1.NewAuthorizer(apikey.AuthorizerConfig{Base: fx.ga, Restrictions: fx.ga})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authz2, err := svc2.NewAuthorizer(apikey.AuthorizerConfig{Base: fx.ga, Restrictions: fx.ga})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceCtx := bindPrincipal(t, aliceP, "t1")
+	adminCtx := bindPrincipal(t, adminP, "t1")
+
+	issued, err := svc1.Create(aliceCtx, fx.ga, apikey.CreateRequest{
+		Name:        "deploy-cli",
+		Permissions: []string{"deployments.write"},
+	})
+	if err != nil {
+		t.Fatalf("Create creator-bound key: %v", err)
+	}
+	if issued.Key.AuthorityMode != apikey.AuthorityModeCreatorBound {
+		t.Fatalf("AuthorityMode = %q, want creator_bound", issued.Key.AuthorityMode)
+	}
+	keyP := issued.Key.PrincipalRef()
+	fx.tenantAuth.active["t1:service:"+keyP.ID] = true
+	keyCtx := bindPrincipal(t, keyP, "t1")
+
+	// Baseline: Verify & Authorize succeed on BOTH independent Service instances.
+	if res, err := svc2.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}); err != nil || res.Principal != keyP {
+		t.Fatalf("svc2.Verify baseline = (%+v, %v)", res, err)
+	}
+	if err := authz1.Authorize(keyCtx, "deployments.write"); err != nil {
+		t.Fatalf("authz1 baseline = %v", err)
+	}
+	if err := authz2.Authorize(keyCtx, "deployments.write"); err != nil {
+		t.Fatalf("authz2 baseline = %v", err)
+	}
+	// CurrentKey returns sanitized non-secret metadata.
+	curKey, err := svc2.CurrentKey(keyCtx)
+	if err != nil || curKey.ID != issued.Key.ID || curKey.Creator != aliceP || curKey.SecretHash != "" || curKey.PrevSecretHash != "" {
+		t.Fatalf("CurrentKey = (%+v, %v)", curKey, err)
+	}
+
+	// AK-004: Granting creator a NEW permission does NOT widen old key beyond its ceiling!
+	if err := fx.polStore.SetGrant(ctx, policy.Grant{
+		Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+		Permission: "billing.admin", Decision: policy.Allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := authz2.Authorize(keyCtx, "billing.admin"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("AK-004 ceiling bypass: got %v, want ErrDenied", err)
+	}
+
+	// AK-002: Simply REMOVING creator's Allow grant (set to Abstain; NO Deny written!) immediately denies existing key on svc2!
+	if err := fx.polStore.SetGrant(ctx, policy.Grant{
+		Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+		Permission: "deployments.write", Decision: policy.Abstain,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := authz2.Authorize(keyCtx, "deployments.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("AK-002 after Allow removal = %v, want ErrDenied", err)
+	}
+	// AK-005: Rotate also fails closed when creator lost key permission (even if another admin holds all permissions).
+	for _, perm := range []string{apikey.PermissionManage, "deployments.write"} {
+		_ = fx.polStore.SetGrant(ctx, policy.Grant{
+			Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(adminP),
+			Permission: perm, Decision: policy.Allow,
+		})
+	}
+	if _, err := svc2.Rotate(adminCtx, fx.ga, issued.Key.ID, time.Hour); !errors.Is(err, apikey.ErrPermissionEscalation) {
+		t.Fatalf("Rotate after creator lost perm = %v, want ErrPermissionEscalation", err)
+	}
+
+	// Restore alice's Allow grant and confirm recovery.
+	_ = fx.polStore.SetGrant(ctx, policy.Grant{
+		Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+		Permission: "deployments.write", Decision: policy.Allow,
+	})
+	if err := authz2.Authorize(keyCtx, "deployments.write"); err != nil {
+		t.Fatalf("recovery Authorize = %v", err)
+	}
+
+	// AK-003a: Creator suspension immediately blocks Verify, Authorize, CurrentKey, and Rotate!
+	if _, err := fx.idSvc.SuspendAccount(adminCtx, fx.ga, aliceAcc.ID, "offboarded"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc2.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("AK-003 Verify after suspend = %v, want ErrUnauthenticated", err)
+	}
+	if err := authz2.Authorize(keyCtx, "deployments.write"); !errors.Is(err, scope.ErrDenied) || !errors.Is(err, apikey.ErrCreatorInactive) {
+		t.Fatalf("AK-003 Authorize after suspend = %v, want ErrDenied+ErrCreatorInactive", err)
+	}
+	if _, err := svc2.CurrentKey(keyCtx); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("AK-003 CurrentKey after suspend = %v, want ErrDenied", err)
+	}
+	if _, err := svc2.Rotate(adminCtx, fx.ga, issued.Key.ID, time.Hour); !errors.Is(err, apikey.ErrCreatorInactive) {
+		t.Fatalf("AK-003 Rotate after suspend = %v, want ErrCreatorInactive", err)
+	}
+
+	// Reactivate alice, then test scope exit (AK-003b).
+	if _, err := fx.idSvc.ActivateAccount(adminCtx, fx.ga, aliceAcc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := authz2.Authorize(keyCtx, "deployments.write"); err != nil {
+		t.Fatalf("post-reactivate Authorize = %v", err)
+	}
+	delete(fx.tenantAuth.active, "t1:user:"+aliceAcc.ID)
+	if _, err := svc2.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("AK-003 Verify after scope exit = %v, want ErrUnauthenticated", err)
+	}
+	if err := authz2.Authorize(keyCtx, "deployments.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("AK-003 Authorize after scope exit = %v, want ErrDenied", err)
+	}
+
+	// Restore membership, then delete account (AK-003c).
+	fx.tenantAuth.active["t1:user:"+aliceAcc.ID] = true
+	if err := fx.idSvc.DeleteAccount(adminCtx, fx.ga, aliceAcc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := authz2.Authorize(keyCtx, "deployments.write"); !errors.Is(err, scope.ErrDenied) || !errors.Is(err, apikey.ErrCreatorInactive) {
+		t.Fatalf("AK-003 Authorize after delete = %v, want ErrDenied+ErrCreatorInactive", err)
+	}
+}
+
+func TestAPIKeyCreatorBoundAuthorityFaultInjectionFailClosed(t *testing.T) {
+	ctx := context.Background()
+	fx := newCreatorBoundFixture(t)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	aliceAcc, err := fx.idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Email: "alice@example.com", Username: "alice", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: aliceAcc.ID}
+	fx.tenantAuth.active["t1:user:"+aliceAcc.ID] = true
+	for _, perm := range []string{apikey.PermissionManage, "deployments.write"} {
+		_ = fx.polStore.SetGrant(ctx, policy.Grant{
+			Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+			Permission: perm, Decision: policy.Allow,
+		})
+	}
+
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := svc.Create(bindPrincipal(t, aliceP, "t1"), fx.ga, apikey.CreateRequest{
+		Name:        "fault-key",
+		Permissions: []string{"deployments.write"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyCtx := bindPrincipal(t, issued.Key.PrincipalRef(), "t1")
+	outage := errors.New("backend db unreachable")
+
+	// 1. Liveness outage -> fail closed with ErrAuthorityUnavailable (never falls back to key.Permissions).
+	caLiveFail, _ := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness:    apikey.PrincipalLivenessFunc(func(context.Context, string, scope.PrincipalRef) error { return outage }),
+		Membership:  fx.scopeReg,
+		Permissions: fx.ga,
+	})
+	authzLiveFail, _ := svc.NewAuthorizer(apikey.AuthorizerConfig{CreatorAuthority: caLiveFail})
+	if err := authzLiveFail.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) || !errors.Is(err, scope.ErrAuthorityUnavailable) {
+		t.Fatalf("liveness outage = %v, want ErrAuthorityUnavailable", err)
+	}
+
+	// 2. Membership outage -> fail closed with ErrAuthorityUnavailable.
+	fx.tenantAuth.err = outage
+	authzNormal, _ := svc.NewAuthorizer(apikey.AuthorizerConfig{})
+	if err := authzNormal.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) {
+		t.Fatalf("membership outage = %v, want ErrAuthorityUnavailable", err)
+	}
+	fx.tenantAuth.err = nil
+
+	// 3. Permissions outage -> fail closed with ErrAuthorityUnavailable.
+	caPermFail, _ := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness:    apikey.PrincipalLivenessFunc(func(context.Context, string, scope.PrincipalRef) error { return nil }),
+		Membership:  fx.scopeReg,
+		Permissions: faultPolicyAuthorizer{err: outage},
+	})
+	authzPermFail, _ := svc.NewAuthorizer(apikey.AuthorizerConfig{CreatorAuthority: caPermFail})
+	if err := authzPermFail.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) {
+		t.Fatalf("permissions outage = %v, want ErrAuthorityUnavailable", err)
+	}
+
+	// 4. Restrictions outage -> fail closed with ErrAuthorityUnavailable.
+	authzRestFail, _ := svc.NewAuthorizer(apikey.AuthorizerConfig{Restrictions: faultRestrictionChecker{err: outage}})
+	if err := authzRestFail.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) {
+		t.Fatalf("restrictions outage = %v, want ErrAuthorityUnavailable", err)
+	}
+
+	// 5. Store.Get outage -> fail closed with ErrAuthorityUnavailable.
+	svcStoreFail, _ := apikey.NewService(apikey.Config{
+		Store:            failingGetStore{Store: fx.akStore, getErr: outage},
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	authzStoreFail, _ := svcStoreFail.NewAuthorizer(apikey.AuthorizerConfig{})
+	if err := authzStoreFail.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) {
+		t.Fatalf("store.Get outage = %v, want ErrAuthorityUnavailable", err)
+	}
+}
+
+func TestAPIKeyTransparentDecoratorInvarianceAndIdentityBoundaries(t *testing.T) {
+	ctx := context.Background()
+	fx := newCreatorBoundFixture(t)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	aliceAcc, err := fx.idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Email: "alice@example.com", Username: "alice", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: aliceAcc.ID}
+	fx.tenantAuth.active["t1:user:"+aliceAcc.ID] = true
+	for _, perm := range []string{apikey.PermissionManage, "deployments.write"} {
+		_ = fx.polStore.SetGrant(ctx, policy.Grant{
+			Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+			Permission: perm, Decision: policy.Allow,
+		})
+	}
+
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeIndependentService,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeIndependentService, apikey.AuthorityModeCreatorBound},
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCtx := bindPrincipal(t, aliceP, "t1")
+	indKey, err := svc.Create(aliceCtx, fx.ga, apikey.CreateRequest{
+		Name:        "ind-key",
+		Mode:        apikey.AuthorityModeIndependentService,
+		Permissions: []string{"deployments.write"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbKey, err := svc.Create(aliceCtx, fx.ga, apikey.CreateRequest{
+		Name:        "cb-key",
+		Mode:        apikey.AuthorityModeCreatorBound,
+		Permissions: []string{"deployments.write"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	indCtx := bindPrincipal(t, indKey.Key.PrincipalRef(), "t1")
+	cbCtx := bindPrincipal(t, cbKey.Key.PrincipalRef(), "t1")
+
+	// AK-007 (R-02): Transparent decorator wrapping Base OR wrapping the composed Authorizer MUST NOT alter decisions!
+	directAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: fx.ga, Restrictions: fx.ga})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedBase := &transparentAuthzDecorator{inner: fx.ga}
+	decoratedBaseAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: wrappedBase, Restrictions: fx.ga})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerDecorated := &transparentAuthzDecorator{inner: directAuthz}
+
+	for _, tc := range []struct {
+		name      string
+		callCtx   context.Context
+		perm      string
+		wantAllow bool
+	}{
+		{"ind-allowed", indCtx, "deployments.write", true},
+		{"ind-out-of-ceiling", indCtx, "billing.admin", false},
+		{"cb-allowed", cbCtx, "deployments.write", true},
+		{"cb-out-of-ceiling", cbCtx, "billing.admin", false},
+		{"user-allowed", aliceCtx, "deployments.write", true},
+		{"user-denied", aliceCtx, "billing.admin", false},
+	} {
+		for _, impl := range []struct {
+			label string
+			a     policy.Authorizer
+		}{
+			{"direct", directAuthz},
+			{"decoratedBase", decoratedBaseAuthz},
+			{"outerDecorated", outerDecorated},
+		} {
+			err := impl.a.Authorize(tc.callCtx, tc.perm)
+			if tc.wantAllow && err != nil {
+				t.Fatalf("%s/%s: got err %v, want allow", tc.name, impl.label, err)
+			}
+			if !tc.wantAllow && !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("%s/%s: got %v, want ErrDenied", tc.name, impl.label, err)
+			}
+		}
+	}
+	if wrappedBase.calls == 0 || outerDecorated.calls == 0 {
+		t.Fatalf("expected transparent decorators to be invoked (base=%d outer=%d)", wrappedBase.calls, outerDecorated.calls)
+	}
+
+	// AK-009: Identity boundaries — Verify NEVER mints PrincipalUser or impersonation Actor.
+	pipe, err := secid.NewPipeline(svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authedCtx, err := pipe.AuthenticateCredential(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: cbKey.Secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, tenant, ok := secid.Identity(authedCtx)
+	if !ok || p != cbKey.Key.PrincipalRef() || p.Kind != secid.PrincipalService || tenant != "t1" {
+		t.Fatalf("Verify identity = (%+v, %q, %v)", p, tenant, ok)
+	}
+	if secid.IsImpersonating(authedCtx) {
+		t.Fatal("API key authentication must NEVER set impersonation Actor")
+	}
+
+	// AK-009: API key CANNOT recursively create a creator-bound key even if it somehow held apikeys.manage.
+	keyWithManage, err := svc.Create(aliceCtx, fx.ga, apikey.CreateRequest{
+		Name:        "key-mgr",
+		Mode:        apikey.AuthorityModeIndependentService,
+		Permissions: []string{apikey.PermissionManage, "deployments.write"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyMgrCtx := bindPrincipal(t, keyWithManage.Key.PrincipalRef(), "t1")
+	if _, err := svc.Create(keyMgrCtx, directAuthz, apikey.CreateRequest{
+		Name:        "recursive-cb",
+		Mode:        apikey.AuthorityModeCreatorBound,
+		Permissions: []string{"deployments.write"},
+	}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("recursive creator-bound key Create = %v, want ErrDenied", err)
+	}
+
+	// AK-009: External / unauthenticated / user principal CANNOT call Revalidate with a KeyID!
+	req := apikey.RevalidateRequest{Target: t1, KeyID: cbKey.Key.ID, Permission: "deployments.write"}
+	if _, err := svc.Revalidate(ctx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unauthenticated Revalidate = %v, want ErrDenied", err)
+	}
+	if _, err := svc.Revalidate(aliceCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("end-user Revalidate = %v, want ErrDenied", err)
+	}
+	// Wrong target scope also rejected.
+	workerWrongScope := bindPrincipal(t, scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}, "t2")
+	if _, err := svc.Revalidate(workerWrongScope, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant worker Revalidate = %v, want ErrDenied", err)
+	}
+	// Trusted internal worker bound to t1 succeeds!
+	workerCtx := bindPrincipal(t, scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}, "t1")
+	reval, err := svc.Revalidate(workerCtx, req, apikey.AuthorizerConfig{Restrictions: fx.ga})
+	if err != nil || reval.Key.ID != cbKey.Key.ID || reval.Key.SecretHash != "" || reval.AuthorityRevision == "" {
+		t.Fatalf("trusted worker Revalidate = (%+v, %v)", reval, err)
+	}
+}
