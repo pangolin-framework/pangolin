@@ -8,7 +8,7 @@ retract v0.7.0 // Retracted due to tag republish checksum mismatch; superseded b
 
 require (
 	github.com/coreos/go-oidc/v3 v3.17.0
-	github.com/pangolin-framework/pangolin v0.7.0
+	github.com/pangolin-framework/pangolin v0.7.1
 	golang.org/x/oauth2 v0.35.0
 )
 

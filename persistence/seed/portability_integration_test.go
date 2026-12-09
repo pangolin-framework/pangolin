@@ -305,10 +305,10 @@ func TestRealThreeDatabasesConfigDrivenPortability(t *testing.T) {
 	}
 
 	reg := module.NewRegistry()
-	if err := reg.Register(module.Module{Name: "core", Version: "0.7.1-dev"}); err != nil {
+	if err := reg.Register(module.Module{Name: "core", Version: "0.7.1"}); err != nil {
 		t.Fatalf("register core: %v", err)
 	}
-	if err := reg.Register(module.Module{Name: "catalog", Version: "0.7.1-dev", DependsOn: []module.Dependency{{Name: "core", VersionConstraint: "=0.7.1-dev"}}}); err != nil {
+	if err := reg.Register(module.Module{Name: "catalog", Version: "0.7.1", DependsOn: []module.Dependency{{Name: "core", VersionConstraint: "=0.7.1"}}}); err != nil {
 		t.Fatalf("register catalog: %v", err)
 	}
 	plan, err := reg.Plan()

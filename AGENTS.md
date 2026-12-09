@@ -6,7 +6,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 文件權威與原則
 
-產品版本以根目錄 [VERSION](VERSION) 為準（`v0.7.0`，前版 `v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
+產品版本以根目錄 [VERSION](VERSION) 為準（`v0.7.1`，前版 `v0.7.0`（retracted）、`v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.7.1 驗收證據](docs/evidence/v0.7.1.md)、[v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
 
 | 文件 | 唯一責任 | 何時閱讀 |
 |---|---|---|

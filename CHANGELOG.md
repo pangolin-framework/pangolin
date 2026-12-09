@@ -5,9 +5,10 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (0.7.1-dev)
+## [0.7.1] - 2026-12-09
 
 Supersedes `v0.7.0` (`retract v0.7.0` in root `go.mod` and all 4 publishable Go sub-modules), introduces a unified DI-injectable clock (`kernel/clock`) with host built-in Singleton injection, eliminates all wall-clock and SQL `now()` bypasses across production code and tests, adds 5 static anti-bypass clock rules in `tools/archguard`, and hard-locks strict two-stage release publishing in `.githooks/pre-push`. Zero new database migrations.
+See [docs/release-notes/0.7.1.md](docs/release-notes/0.7.1.md) for the full release notes and [docs/evidence/v0.7.1.md](docs/evidence/v0.7.1.md) for verification evidence.
 
 ### Added
 

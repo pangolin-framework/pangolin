@@ -6,7 +6,7 @@ description: 使用 pangolin new 建立 tenant-only、organization-enabled 或�
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-`pangolin new` 會在**目前工作目錄下**建立一個全新、可獨立編譯與測試的 Go 模組化單體專案，並內附與 CLI 同源版本（`0.7.0`）的 `framework/` Runtime 與 `runtime-manifest.json` 雜湊清單。
+`pangolin new` 會在**目前工作目錄下**建立一個全新、可獨立編譯與測試的 Go 模組化單體專案，並內附與 CLI 同源版本（`0.7.1`）的 `framework/` Runtime 與 `runtime-manifest.json` 雜湊清單。
 
 > **工作目錄提醒**：請先切換到目標專案的**上層資料夾**再執行 `pangolin new`。
 
@@ -79,7 +79,7 @@ bookstore/
 
 ```powershell
 # 1. 安裝 pangolin CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # 2. 在目標上層目錄建立專案（可依需求加上 --with organization 或 --realtime）
 pangolin new bookstore --template modular-monolith
@@ -98,7 +98,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. 安裝 pangolin CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # 2. 在目標上層目錄建立專案（可依需求加上 --with organization 或 --realtime）
 pangolin new bookstore --template modular-monolith
@@ -119,9 +119,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - `pangolin new` 成功時印出：
   ```text
-  Created bookstore profile tenant-only runtime 0.7.0
+  Created bookstore profile tenant-only runtime 0.7.1
   ```
-  （加上 `--with organization` 則為 `Created bookstore-org profile organization-enabled runtime 0.7.0`）
+  （加上 `--with organization` 則為 `Created bookstore-org profile organization-enabled runtime 0.7.1`）
 - `/readyz` 健康檢查回傳 HTTP **`204`**。
 
 ### 同時啟動多個生成專案（自訂 Port）
