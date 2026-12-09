@@ -20,6 +20,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -69,7 +70,7 @@ func TenantTarget(tenantID string) Target {
 type Context struct {
 	ctx      context.Context
 	target   Target
-	now      func() time.Time
+	clock    clock.Clock
 	dialect  database.Dialect
 	services di.Resolver
 }
@@ -79,10 +80,7 @@ func (c Context) Target() Target            { return c.target }
 func (c Context) Dialect() database.Dialect { return c.dialect }
 func (c Context) Services() di.Resolver     { return c.services }
 func (c Context) Now() time.Time {
-	if c.now != nil {
-		return c.now().UTC()
-	}
-	return time.Now().UTC()
+	return clock.Effective(c.clock).Now().UTC()
 }
 
 // Contributor registers one idempotent seed unit owned by Module.
@@ -123,7 +121,7 @@ type Options struct {
 	// Dialect carries the configured SQL dialect (resolved from config/resource).
 	Dialect database.Dialect
 	// Clock optionally supplies a deterministic UTC time source for seeding.
-	Clock func() time.Time
+	Clock clock.Clock
 	// Services optionally exposes the sealed DI resolver to seed contributors.
 	Services di.Resolver
 	// DryRun plans all steps without executing Contributor.Seed functions.
@@ -262,7 +260,7 @@ func (r *Runner) Run(ctx context.Context, targets ...Target) (Report, error) {
 					return c.Seed(Context{
 						ctx:      runCtx,
 						target:   target,
-						now:      r.opts.Clock,
+						clock:    r.opts.Clock,
 						dialect:  r.opts.Dialect,
 						services: r.opts.Services,
 					})

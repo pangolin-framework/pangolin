@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -81,7 +82,7 @@ func TestAuditExtraPropertiesSensitiveKeyGuardAndTamper(t *testing.T) {
 	var sidecarCount int
 	res, mgr := openV060AuditSQLite(t, "ext_guard",
 		audit.WithHashChain(true),
-		audit.WithManagerClock(func() time.Time { return now }),
+		audit.WithManagerClock(clock.Func(func() time.Time { return now })),
 		audit.WithExtensionManager(extMgr),
 		audit.WithIndexedProperties("credential_id", "source", "role"),
 		audit.WithSensitiveKeys("tax_id"),
@@ -312,7 +313,7 @@ func TestAuditPluggableHasherLegacyChainCursorAndArchiveOrphans(t *testing.T) {
 
 	res, mgr := openV060AuditSQLite(t, "legacy_hasher",
 		audit.WithHashChain(true),
-		audit.WithManagerClock(func() time.Time { return now }),
+		audit.WithManagerClock(clock.Func(func() time.Time { return now })),
 		audit.WithIndexedProperties("credential_id", "source"),
 		audit.WithGenesisHash(""),
 		audit.WithEntryHasher(legacy7FieldHasher),
@@ -482,7 +483,7 @@ func TestAuditV060CoverageEdges(t *testing.T) {
 	var enrichErr error
 	res, mgr := openV060AuditSQLite(t, "cov_plain",
 		audit.WithHashChain(false),
-		audit.WithManagerClock(func() time.Time { return now }),
+		audit.WithManagerClock(clock.Func(func() time.Time { return now })),
 		audit.WithIndexedProperties("flag", "num_i", "num_i64", "num_u64", "num_f", "obj_skip"),
 		audit.WithCSVExtraColumns("flag", "num_i", "missing_col", "obj_skip"),
 		audit.WithEnricher(func(ctx context.Context, r *audit.Record) error {

@@ -47,6 +47,11 @@ const demoKeepAlive = 150 * time.Millisecond
 
 func testListener(t *testing.T) *realtime.Hub {
 	t.Helper()
+	return testListenerWithWaitHook(t, nil)
+}
+
+func testListenerWithWaitHook(t *testing.T, onWait func()) *realtime.Hub {
+	t.Helper()
 	a := &demoAuthority{}
 	auth, err := identity.NewPipeline(a)
 	if err != nil {
@@ -77,6 +82,9 @@ func testListener(t *testing.T) *realtime.Hub {
 					if _, ok := scope.Current(ctx); !ok {
 						return nil, scope.ErrDenied
 					}
+					if onWait != nil {
+						onWait()
+					}
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}},
@@ -96,7 +104,12 @@ func testListener(t *testing.T) *realtime.Hub {
 
 func testEndpoint(t *testing.T) (base string, hub *realtime.Hub) {
 	t.Helper()
-	hub = testListener(t)
+	return testEndpointWithWaitHook(t, nil)
+}
+
+func testEndpointWithWaitHook(t *testing.T, onWait func()) (base string, hub *realtime.Hub) {
+	t.Helper()
+	hub = testListenerWithWaitHook(t, onWait)
 	endpoint, err := New(hub, Options{
 		Path: "/rt", Origins: []string{"https://portal.example"}, AllowLoopbackCredentials: true,
 		NegotiationLimit: 8, HandshakeConcurrency: 4, NegotiationTTL: 30 * time.Second,
@@ -399,7 +412,13 @@ func TestA96RT001(t *testing.T) {
 }
 
 func TestA97RT002(t *testing.T) {
-	base, _ := testEndpoint(t)
+	waitEntered := make(chan struct{}, 4)
+	base, _ := testEndpointWithWaitHook(t, func() {
+		select {
+		case waitEntered <- struct{}{}:
+		default:
+		}
+	})
 	open := func(t *testing.T) *websocket.Conn {
 		t.Helper()
 		_, parsed := negotiateRequest(t, base, "alpha", "", "1")
@@ -473,7 +492,11 @@ func TestA97RT002(t *testing.T) {
 		conn := open(t)
 		defer conn.CloseNow()
 		writeMessage(t, conn, `{"type":1,"invocationId":"c1","target":"Wait","arguments":[]}`)
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-waitEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Wait invocation did not enter")
+		}
 		writeMessage(t, conn, `{"type":5,"invocationId":"c1"}`)
 		if frame := readCompletion(t, conn, "c1"); frame.Error == "" {
 			t.Fatalf("canceled invocation completed without error: %+v", frame)

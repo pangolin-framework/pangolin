@@ -4,6 +4,8 @@ go 1.27.0
 
 toolchain go1.27.4
 
+retract v0.7.0 // Retracted due to tag republish checksum mismatch; superseded by v0.7.1.
+
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/go-sql-driver/mysql v1.10.1

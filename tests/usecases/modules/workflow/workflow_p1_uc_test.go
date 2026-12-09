@@ -168,8 +168,8 @@ func TestUC_WF_10_StepOutboxPublishAtomicWithStep(t *testing.T) {
 				t.Fatalf("NewStore: %v", err)
 			}
 			engNoObx, err := workflow.NewEngine(stNoObx,
-				workflow.WithClock(clk.Now),
-				workflow.WithLocker(lock.NewMemory(lock.WithClock(clk.Now))),
+				workflow.WithClock(clk),
+				workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))),
 				workflow.WithUOWManager(mgr),
 			)
 			if err != nil {
@@ -236,8 +236,8 @@ func TestUC_WF_11_NewEngineResumesPersistedV1State(t *testing.T) {
 				t.Fatalf("wfdb.NewStore: %v", err)
 			}
 			eng2, err := workflow.NewEngine(st2,
-				workflow.WithClock(clk.Now),
-				workflow.WithLocker(lock.NewMemory(lock.WithClock(clk.Now))),
+				workflow.WithClock(clk),
+				workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))),
 				workflow.WithUOWManager(mgr),
 			)
 			if err != nil {
@@ -259,7 +259,7 @@ func TestUC_WF_11_NewEngineResumesPersistedV1State(t *testing.T) {
 				t.Fatalf("Start 2: %v", err)
 			}
 			st3, _ := wfdb.NewStore(env.DB, env.Dialect)
-			eng3, err := workflow.NewEngine(st3, workflow.WithClock(clk.Now), workflow.WithUOWManager(mgr))
+			eng3, err := workflow.NewEngine(st3, workflow.WithClock(clk), workflow.WithUOWManager(mgr))
 			if err != nil {
 				t.Fatalf("NewEngine eng3: %v", err)
 			}

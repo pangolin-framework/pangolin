@@ -35,7 +35,7 @@ func p1SetupDeviceAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (
 		ReplayWindow:       30 * time.Second,
 		MaxBodyBytes:       64 * 1024,
 		MaxConfirmAttempts: 3,
-		Clock:              clk.Now,
+		Clock:              clk,
 	})
 	if err != nil {
 		t.Fatalf("deviceauth.NewService: %v", err)

@@ -6,10 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -78,7 +78,7 @@ func (h *Hub) Publish(ctx context.Context, destination Destination, data json.Ra
 		correlation = id
 	}
 	ref := destination.Scope
-	event := distributed.Envelope{ID: id, Type: EventType, SchemaVersion: 1, OccurredAt: time.Now().UTC(),
+	event := distributed.Envelope{ID: id, Type: EventType, SchemaVersion: 1, OccurredAt: clock.Effective(h.options.Clock).Now().UTC(),
 		TenantID: ref.TenantID, ScopeKind: ref.Kind, ScopeID: ref.ID,
 		CorrelationID: correlation, Producer: h.options.Producer, Payload: payload}
 	if err := h.outbox.Publish(ctx, event); err != nil {

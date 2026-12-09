@@ -261,7 +261,7 @@ func TestUC_SEED_03_TenantTargetAndHostTargetIsolation(t *testing.T) {
 			Binder:      actorScopeBinder{actors: actors, userID: "seeder"},
 			UOW:         mgr,
 			Dialect:     env.Dialect,
-			Clock:       ucharness.NewDefaultClock().Now,
+			Clock:       ucharness.NewDefaultClock(),
 		})
 
 		if err := runner.Register(seed.Contributor{
@@ -414,7 +414,7 @@ func TestUC_SEED_04_ContributorsOrderedStepFailureRollsBackOnlyThatStepAndInvali
 			Binder:      actorScopeBinder{actors: actors, userID: "alice"},
 			UOW:         mgr,
 			Dialect:     env.Dialect,
-			Clock:       func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) },
+			Clock:       ucharness.NewClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
 		})
 
 		t.Run("negative-invalid-contributor-rejected", func(t *testing.T) {

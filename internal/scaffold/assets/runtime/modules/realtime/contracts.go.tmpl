@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -68,6 +69,7 @@ type Options struct {
 	Methods                                                                []Method
 	MaxConnections, MaxSubscriptions, QueueSize, MaxPayload, MaxOperations int
 	OperationTimeout                                                       time.Duration
+	Clock                                                                  clock.Clock
 }
 
 type Subject struct {

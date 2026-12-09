@@ -27,7 +27,7 @@ func setupOV(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*objectver
 	if err != nil {
 		t.Fatalf("ovdb.NewStore: %v", err)
 	}
-	svc, err := objectversioning.NewService(st, objectversioning.WithClock(clk.Now))
+	svc, err := objectversioning.NewService(st, objectversioning.WithClock(clk))
 	if err != nil {
 		t.Fatalf("objectversioning.NewService: %v", err)
 	}

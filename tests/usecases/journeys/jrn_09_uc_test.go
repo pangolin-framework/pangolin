@@ -72,7 +72,7 @@ func TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings(t *testing.T) {
 
 	// 2. Workflow waiting for approval.decision.
 	wfStore, _ := wfdb.NewStore(env.DB, env.Dialect)
-	wfEng, _ := workflow.NewEngine(wfStore, workflow.WithClock(clk.Now), workflow.WithUOWManager(mgr), workflow.WithLocker(lock.NewMemory(lock.WithClock(clk.Now))))
+	wfEng, _ := workflow.NewEngine(wfStore, workflow.WithClock(clk), workflow.WithUOWManager(mgr), workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))))
 	_ = wfEng.Register(workflow.NewDefinition("approval").
 		WaitForEvent("wait_mgr", "approval.decision", func(sc *workflow.StepContext) string {
 			var d struct{ DocID string }
@@ -100,16 +100,15 @@ func TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings(t *testing.T) {
 			return nil
 		},
 	})
-	jobStore, _ := jobsdb.NewStore(env.DB, env.Dialect, jobReg, jobPol, func(context.Context, string) error { return nil })
+	jobStore, _ := jobsdb.NewStore(env.DB, env.Dialect, jobReg, jobPol, func(context.Context, string) error { return nil }, jobsdb.WithClock(clk))
 	cronStore, _ := jobsdb.NewCronStore(env.DB, env.Dialect)
-	sched, _ := jobs.NewCronScheduler(lock.NewMemory(lock.WithClock(clk.Now)), cronStore, func(_ context.Context, j jobs.Job) error {
-		// Schedule with wall-clock DueAt/Deadline so jobsdb.Store.Claim picks it up immediately.
-		j.DueAt = time.Now().UTC()
-		j.Deadline = time.Now().UTC().Add(time.Minute)
+	sched, _ := jobs.NewCronScheduler(lock.NewMemory(lock.WithClock(clk)), cronStore, func(_ context.Context, j jobs.Job) error {
+		j.DueAt = clk.Now()
+		j.Deadline = clk.Now().Add(time.Minute)
 		return mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 			return jobStore.Enqueue(work, j)
 		})
-	}, jobs.WithCronClock(clk.Now))
+	}, jobs.WithCronClock(clk))
 	_ = sched.Register(jobs.ScheduledJob{
 		Name: "hourly-reminder", CronExpr: "0 * * * *", JobType: "approval.remind", SchemaVersion: 1,
 		FixedOwner: scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"},
@@ -131,7 +130,7 @@ func TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings(t *testing.T) {
 		}
 		jw, _ := jobs.NewWorker(jobStore, jobReg, jobPol, "jrn9-w", func(_ context.Context, j jobs.Job) (context.Context, error) {
 			return actors.TryAsPrincipal(context.Background(), j.Owner.TenantID, svcRef, j.Owner)
-		}, func(context.Context, jobs.Job) error { return nil }, nil)
+		}, func(context.Context, jobs.Job) error { return nil }, nil, jobs.WithWorkerClock(clk))
 		if ok, err := jw.Process(context.Background()); err != nil || !ok || jobsProcessed.Load() != 1 {
 			t.Fatalf("jobWorker = (%v, %v) processed=%d", ok, err, jobsProcessed.Load())
 		}

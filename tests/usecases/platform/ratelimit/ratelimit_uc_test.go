@@ -22,7 +22,7 @@ func TestUC_RL_01_MultiDimensionalFixedWindowAndHTTP429RetryAfter(t *testing.T) 
 		{Name: "tenant", Dimension: ratelimit.DimensionTenant, Algorithm: ratelimit.FixedWindow, Limit: 4, Window: time.Minute},
 		{Name: "user", Dimension: ratelimit.DimensionUser, Algorithm: ratelimit.FixedWindow, Limit: 2, Window: time.Minute},
 		{Name: "ip", Dimension: ratelimit.DimensionIP, Algorithm: ratelimit.FixedWindow, Limit: 5, Window: time.Minute},
-	}, ratelimit.WithClock(clk.Now))
+	}, ratelimit.WithClock(clk))
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestUC_RL_02_Concurrent50RequestsLimit10(t *testing.T) {
 	clk := ucharness.NewDefaultClock()
 	eng, err := ratelimit.NewEngine(ratelimit.NewMemoryStore(), []ratelimit.Rule{
 		{Name: "cap10", Dimension: ratelimit.DimensionTenant, Algorithm: ratelimit.FixedWindow, Limit: 10, Window: time.Minute},
-	}, ratelimit.WithClock(clk.Now))
+	}, ratelimit.WithClock(clk))
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestUC_RL_04_FailureModesFailClosedVsFailOpenAndErrorHook(t *testing.T) {
 }
 
 type spyLoginThrottleStore struct {
-	inner        *ratelimit.MemoryLoginThrottleStore
+	inner         *ratelimit.MemoryLoginThrottleStore
 	accountHashes []string
 }
 
@@ -220,7 +220,7 @@ func TestUC_RL_05_LoginThrottlerThreeDimensionsBackoffResetAndHashedAccount(t *t
 		FamiliarTTL: time.Hour,
 	}
 	spy := &spyLoginThrottleStore{inner: ratelimit.NewMemoryLoginThrottleStore()}
-	th, err := ratelimit.NewLoginThrottler(spy, pol, ratelimit.WithLoginClock(clk.Now))
+	th, err := ratelimit.NewLoginThrottler(spy, pol, ratelimit.WithLoginClock(clk))
 	if err != nil {
 		t.Fatalf("NewLoginThrottler: %v", err)
 	}
@@ -300,7 +300,7 @@ func TestUC_RL_03_CalendarWindowSwitchesAtTenantTimezoneMidnight(t *testing.T) {
 	store := ratelimit.NewMemoryStore()
 	eng, err := ratelimit.NewEngine(store, []ratelimit.Rule{
 		{Name: "daily-quota", Dimension: ratelimit.DimensionTenant, Algorithm: ratelimit.CalendarDay, Limit: 1},
-	}, ratelimit.WithClock(clk.Now))
+	}, ratelimit.WithClock(clk))
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}

@@ -6,20 +6,20 @@ description: How to install the pangolin CLI, working directory rules, subcomman
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.7.0`.
+> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.7.1`.
 
 ---
 
 ## 1. Install and Verify the `pangolin` CLI
 
-Install version `v0.7.0` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.7.0`:
+Install version `v0.7.1` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.7.1`:
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# Install the v0.7.0 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+# Install the v0.7.1 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # Verify version and help output
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# Install the v0.7.0 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+# Install the v0.7.1 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # Verify version and help output
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.7.0) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
+You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.7.1) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
 
 ---
 

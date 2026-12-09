@@ -13,7 +13,7 @@
   <a href="https://pkg.go.dev/github.com/pangolin-framework/pangolin"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/pangolin-framework/pangolin.svg" /></a>
   <a href="https://goreportcard.com/report/github.com/pangolin-framework/pangolin"><img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/pangolin-framework/pangolin" /></a>
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
-  <a href="docs/release-notes/0.7.0.md"><img alt="Version v0.7.0" src="https://img.shields.io/badge/version-v0.7.0-355f7f" /></a>
+  <a href="docs/release-notes/0.7.1.md"><img alt="Version v0.7.1" src="https://img.shields.io/badge/version-v0.7.1-355f7f" /></a>
   <img alt="Coverage 93%+" src="https://img.shields.io/badge/coverage-93%25%2B-2e7d32" />
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
 </p>
@@ -31,7 +31,7 @@
 
 **panGOlin** 是一個為中大型 Go 應用程式設計的模組化應用框架：先以**模組化單體（Modular Monolith）**高速交付，並透過公開 Application Port、受控 DI 可見性與版本化事件保留日後按領域拆分為獨立服務的能力。
 
-> **目前版本**：`v0.7.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.7.0 發布說明](docs/release-notes/0.7.0.md) 與 [v0.7.0 驗收紀錄](docs/evidence/v0.7.0.md)。
+> **目前版本**：`v0.7.1`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.7.1 發布說明](docs/release-notes/0.7.1.md) 與 [v0.7.1 驗收紀錄](docs/evidence/v0.7.1.md)。
 
 ## 核心設計特色
 
@@ -41,7 +41,7 @@
 - **開箱即用的「人、裝置、系統」認證、金鑰庫與 API 治理**：內建可選 `modules/identity`（Argon2id、短效 JWT + 有狀態 Session、Refresh 防重放、TOTP 2FA、受稽核代入）、獨立子模組 `modules/identity/oidc`、`modules/apikey`（建立者權限天花板）、**`modules/pubkeyauth`**（純標準庫 Ed25519 公鑰帶外註冊與挑戰—回應認證，遵循 RFC 10027 Section 6.1.16，取代已作廢之 `modules/deviceauth`）、跨三庫持久化 `security/keyring`、ABP 式權限註冊表與自訂角色、加密與組態鎖定 Settings，以及 `transport/http` 反向代理信任、安全標頭、嵌入式 SPA、單租戶預設與 `VersionedRouter`。
 - **分散式平台服務與企業 SaaS 能力**：`platform/cache`（`Typed[T]`、Batch `GetMany`/`SetMany`、`EphemeralStore` 與 `HostResource`）搭配獨立子模組 `platform/cache/redis`（Lua 原子腳本 + Cluster Hash-Tag）、`platform/lock`（Memory／PG Advisory Lock／Redis Lua + Fencing Token）、`platform/ratelimit`（4 種限流演算法 + 租戶時區日曆窗 + 三維度登入防爆破預扣）、`platform/i18n`（VFS JSON 合併 + DB 動態覆寫 + 租戶時區）、`platform/features` Editions／Plans、`platform/blob`（Local + 獨立子模組 `platform/blob/s3` + 配額與孤兒 GC）、`platform/audit`（SHA-256 Hash-Chain `v2`/`v3`、可插拔雜湊器、`domain.ExtraProperties`、跨三庫索引屬性、Keyset 遊標與歸檔前校驗）、`platform/jobs` 純標準庫 5 欄位 Cron（DST／Misfire／Per-Tenant）、`modules/webhook`（SSRF 防護 + 雙密鑰輪替）與 `modules/sharelink`。
 - **交易一致的可靠事件與即時通訊**：Local Event、有界 Outbox／Inbox（$O(1)$ `queue_counters` 併發容量背壓）、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`）、可選 SignalR 即時通訊模組（`modules/realtime`）與模組化資料種子（`persistence/seed`）。
-- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW、軟刪除逃逸、未定義權限碼（`PERMISSION_UNDEFINED`）與缺失翻譯鍵（`I18N_KEY_MISSING`），搭配[反模式防禦指南](docs/guides/anti-patterns.md)與 CLI 專案預設 `AGENTS.md`。
+- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW、軟刪除逃逸、未定義權限碼（`PERMISSION_UNDEFINED`）、缺失翻譯鍵（`I18N_KEY_MISSING`）與私下繞過 `kernel/clock` 牆鐘／SQL `now()`（5 條時鐘規則），搭配[反模式防禦指南](docs/guides/anti-patterns.md)與 CLI 專案預設 `AGENTS.md`。
 - **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`）、`module add --preset service`、`migrate`、`seed`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
 
 ---
@@ -65,11 +65,11 @@ MODULEAPP_DEADLINE=2s go run .
 
 ### 2. 用 `pangolin` CLI 建立獨立應用專案
 
-安裝 `v0.7.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
+安裝 `v0.7.1` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
 
 ```bash
 # 安裝 pangolin CLI（請確認 $(go env GOPATH)/bin 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # 建立新專案
 pangolin new my-bookstore --template modular-monolith
@@ -97,7 +97,7 @@ node docs/site/scripts/docker.mjs up -d --build
 
 | 領域 | 核心套件 | 職責摘要 |
 |---|---|---|
-| **Kernel** | [ambient](kernel/ambient/README.md)、[module](kernel/module/README.md)、[di](kernel/di/README.md)、[config](kernel/config/README.md)、[vfs](kernel/vfs/README.md)、[runtime](kernel/runtime/README.md)、[app](kernel/app/README.md) | 顯式 Ambient Scope、模組 DAG、建構子 DI、分層組態／`EnvSource`、資源疊層與優雅停機 |
+| **Kernel** | [ambient](kernel/ambient/README.md)、[clock](kernel/clock/README.md)、[module](kernel/module/README.md)、[di](kernel/di/README.md)、[config](kernel/config/README.md)、[vfs](kernel/vfs/README.md)、[runtime](kernel/runtime/README.md)、[app](kernel/app/README.md) | 顯式 Ambient Scope、可 DI 統一時鐘、模組 DAG、建構子 DI、分層組態／`EnvSource`、資源疊層與優雅停機 |
 | **Domain, App & Transport** | [domain](domain/README.md)、[application](application/README.md)、[transport/http](transport/http/README.md) | 零依賴 Entity Mixins、宣告式 `Runner`、Command／Query 交易政策、泛型 HTTP 端點與 RFC 9457 錯誤映射 |
 | **Persistence** | [uow](persistence/uow/README.md)、[database](persistence/database/README.md)、[datafilter](persistence/datafilter/README.md)、[seed](persistence/seed/README.md)、[bob](persistence/bob/README.md)、[postgres](persistence/postgres/README.md)、[mysql](persistence/mysql/README.md)、[sqlite](persistence/sqlite/README.md)、[migration](persistence/migration/README.md)、[idempotency](persistence/idempotency/README.md) | 工作單元、Entity-First 三庫查詢與資料濾鏡、模組化資料種子、可選 `bob` 子模組、多引擎遷移與命令冪等 |
 | **Security & Tenancy** | [identity](security/identity/README.md)、[authn](security/authn/README.md)、[scope](security/scope/README.md)、[policy](security/policy/README.md)、[tenancy](tenancy/README.md)、[tenancy/database](tenancy/database/README.md)、[pubkeyauth](modules/pubkeyauth/README.md)、[organization](modules/organization/README.md) | 可擴充認證管線、公鑰帶外認證、Tenant／資源 Scope 隔離、預設拒絕權限與可選三庫組織治理 |

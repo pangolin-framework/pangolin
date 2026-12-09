@@ -28,10 +28,13 @@ import (
 
 func TestArchitectureGuardrails(t *testing.T) {
 	violations, err := archguard.Check(archguard.Config{
-		RootDir:            ".",
-		ModulePath:         "example.com/myshop",
-		SoftDeleteTables:   []string{"books", "orders"},
-		DefinedPermissions: []string{"books.read", "books.write"}, // v0.3.0：可改傳 policyRegistry.Codes()
+		RootDir:                    ".",
+		ModulePath:                 "example.com/myshop",
+		SoftDeleteTables:           []string{"books", "orders"},
+		DefinedPermissions:         []string{"books.read", "books.write"}, // v0.3.0：可改傳 policyRegistry.Codes()
+		EnforceModuleContracts:     true,                                   // v0.5.0
+		EnforceClockDiscipline:     true,                                   // v0.7.1：封堵生產碼繞過 kernel/clock
+		EnforceTestClockDiscipline: true,                                   // v0.7.1：封堵測試碼牆鐘 time.Sleep
 	})
 	if err != nil {
 		t.Fatalf("archguard failed: %v", err)
@@ -59,9 +62,14 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `MODULE_UNREGISTERED` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）定義了 `ModuleMetadata()` 卻從未透過 `module.Of[...]` 註冊，也未在模組套件外以 `&m.Module{}` 作為根模組組裝（如 `StartRoot`、`ForRoot` 的 `[]any`） | `//archguard:allow-unregistered-module reason=...`（僅限刻意的選用／條件啟用模組） |
 | `MODULE_PRIVATE_IMPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止跨模組直接 import 他模組私有子套件（僅允許 `contracts` 或公開契約），並禁止外部直接 import 模組的 `infrastructure/` 或 `database/` | 無 |
 | `MODULE_PRIVATE_PORT_EXPORT` | （`v0.5.0` 新增，`EnforceModuleContracts: true`）禁止 `Export(...)` 匯出來自 `infrastructure/`、`database/`、`internal/` 的轉接器型別，或名稱為 `*Repository`／`*DAO` 的持久化 Port；`contracts/` 內的公開介面（如 `contracts.ObjectStore`）不受限制 | 無 |
+| `CLOCK_NO_DIRECT_WALL_CLOCK` | （`v0.7.1` 新增，`EnforceClockDiscipline: true`）禁止生產碼直接呼叫 `time.Now`、`time.Since`、`time.Until`（含 import 別名與函式值別名） | `//archguard:allow-wall-clock reason=...` |
+| `CLOCK_NO_DIRECT_SLEEP_OR_TIMER` | （`v0.7.1` 新增，`EnforceClockDiscipline: true`）禁止生產碼直接呼叫 `time.Sleep`、`time.After`、`time.AfterFunc`、`time.NewTimer`、`time.NewTicker`、`time.Tick` | `//archguard:allow-wall-clock reason=...` |
+| `CLOCK_NO_INLINE_SYSTEM_CLOCK` | （`v0.7.1` 新增，`EnforceClockDiscipline: true`）禁止在業務邏輯內私建 `clock.System()` 或傳字面 `nil` 給 `clock.Effective(nil)`／`clock.EffectiveTimer(nil)`／`clock.Func(nil)`（組裝層 `cmd/`、`bootstrap/` 與 `kernel/clock` 自身除外） | `//archguard:allow-wall-clock reason=...` |
+| `CLOCK_NO_SQL_WALL_CLOCK` | （`v0.7.1` 新增，`EnforceClockDiscipline: true`）掃描 Go 內嵌 SQL DML 字串中的 `NOW()`、`CURRENT_TIMESTAMP`、`DATETIME('now')`、`UNIXEPOCH()` 等資料庫牆鐘函式（自動排除 DDL `DEFAULT` 定義） | `//archguard:allow-sql-wall-clock reason=...` |
+| `TEST_NO_WALL_CLOCK_WAIT` | （`v0.7.1` 新增，`EnforceTestClockDiscipline: true`）禁止測試檔案（`*_test.go`）使用未標註的 `time.Sleep`／`time.After` 牆鐘等待，強制改用 `*clock.Fake` 或通道同步 | `//archguard:allow-test-wait reason=...`（僅限真實 OS 逾時或外部 Broker I/O 等待） |
 
-:::tip[New in v0.5.0]
-`pangolin new` 生成專案預設即內建 `archguard_test.go`（開啟 `EnforceModuleContracts: true`）、強化版 `AGENTS.md`（含第 0 條模組契約對照）與 `.github/copilot-instructions.md`，在 `go test ./...` 階段機械式攔截傳統 Go 切資料夾與越界匯出行為。
+:::tip[New in v0.7.1]
+`pangolin new` 生成專案自 `v0.7.1` 起預設於 `archguard_test.go` 同時開啟 `EnforceModuleContracts: true`、`EnforceClockDiscipline: true` 與 `EnforceTestClockDiscipline: true`，並在 `AGENTS.md` 與 `.github/copilot-instructions.md` 納入強制使用 `kernel/clock` 注入的規則。詳見[時鐘與時間控制（Clock DI）](../fundamentals/clock.md)。
 :::
 
 ## 2. 常見反模式速查
@@ -72,3 +80,4 @@ func TestArchitectureGuardrails(t *testing.T) {
 - **試圖用 `datafilter.Disable` 關閉 Tenant/Scope 隔離**：Tenant/Scope 屬安全邊界不可關閉；跨租戶工作須走獨立受控授權與 `ScopeBinder`。
 - **樂觀鎖傳入 `expectedVersion == 0`**：改用 `domain.Versioned`（從 `1` 起算）與 `EntityMeta[T].BuildOptimisticUpdate`。
 - **Raw SQL 漏加軟刪除條件**：優先使用 `database.EntityMeta[T]` 或 `persistence/bob.ContextualSoftDeleteMod`。
+- **在業務程式或 SQL 中硬寫 `time.Now()`、`time.Sleep()`、`NOW()`**：一律改由建構子注入 `clock.Clock`／`clock.TimerClock`（見[時鐘與時間控制](../fundamentals/clock.md)），測試使用 `*clock.Fake`（推薦 `clock.NewSentinelFake()`）與 `Advance(...)`。

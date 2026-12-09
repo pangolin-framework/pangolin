@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -78,7 +79,7 @@ func TestSQLiteIdentityStoreEndToEnd(t *testing.T) {
 		Audience:        "api",
 		RequireApproval: true,
 		PasswordParams:  modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:           func() time.Time { return now },
+		Clock:           clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

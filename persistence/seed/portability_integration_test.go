@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -304,10 +305,10 @@ func TestRealThreeDatabasesConfigDrivenPortability(t *testing.T) {
 	}
 
 	reg := module.NewRegistry()
-	if err := reg.Register(module.Module{Name: "core", Version: "0.7.0"}); err != nil {
+	if err := reg.Register(module.Module{Name: "core", Version: "0.7.1"}); err != nil {
 		t.Fatalf("register core: %v", err)
 	}
-	if err := reg.Register(module.Module{Name: "catalog", Version: "0.7.0", DependsOn: []module.Dependency{{Name: "core", VersionConstraint: "=0.7.0"}}}); err != nil {
+	if err := reg.Register(module.Module{Name: "catalog", Version: "0.7.1", DependsOn: []module.Dependency{{Name: "core", VersionConstraint: "=0.7.1"}}}); err != nil {
 		t.Fatalf("register catalog: %v", err)
 	}
 	plan, err := reg.Plan()
@@ -361,7 +362,7 @@ func TestRealThreeDatabasesConfigDrivenPortability(t *testing.T) {
 				Binder:  binder,
 				UOW:     mgr,
 				Dialect: dialect,
-				Clock:   func() time.Time { return fixedNow },
+				Clock:   clock.NewFake(fixedNow),
 			})
 			if err := runner.Register(seed.Contributor{
 				Name:   "core.default-category",

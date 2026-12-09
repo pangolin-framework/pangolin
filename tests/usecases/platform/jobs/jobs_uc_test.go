@@ -39,6 +39,11 @@ func defaultJobPolicy() jobs.Policy {
 
 func setupJobs(t *testing.T, env *ucharness.Env, pol jobs.Policy, defs ...jobs.Definition) (*jobsdb.Store, *jobs.Registry, uow.UnitOfWorkManager, *ucharness.Actors) {
 	t.Helper()
+	return setupJobsWithClock(t, env, pol, nil, defs...)
+}
+
+func setupJobsWithClock(t *testing.T, env *ucharness.Env, pol jobs.Policy, clk *ucharness.Clock, defs ...jobs.Definition) (*jobsdb.Store, *jobs.Registry, uow.UnitOfWorkManager, *ucharness.Actors) {
+	t.Helper()
 	ucharness.Migrate(t, env,
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.AuditMigration(env.Engine),
@@ -56,7 +61,11 @@ func setupJobs(t *testing.T, env *ucharness.Env, pol jobs.Policy, defs ...jobs.D
 	if err != nil {
 		t.Fatalf("jobs.NewRegistry: %v", err)
 	}
-	store, err := jobsdb.NewStore(env.DB, env.Dialect, reg, pol, func(context.Context, string) error { return nil })
+	var storeOpts []jobsdb.StoreOption
+	if clk != nil {
+		storeOpts = append(storeOpts, jobsdb.WithClock(clk))
+	}
+	store, err := jobsdb.NewStore(env.DB, env.Dialect, reg, pol, func(context.Context, string) error { return nil }, storeOpts...)
 	if err != nil {
 		t.Fatalf("jobsdb.NewStore: %v", err)
 	}
@@ -66,7 +75,7 @@ func setupJobs(t *testing.T, env *ucharness.Env, pol jobs.Policy, defs ...jobs.D
 	return store, reg, env.NewUOW(), actors
 }
 
-func makeJob(ctx context.Context, id, jobType string, payload string, delegated bool) jobs.Job {
+func makeJobAt(ctx context.Context, now time.Time, id, jobType string, payload string, delegated bool) jobs.Job {
 	b, _ := scope.Current(ctx)
 	return jobs.Job{
 		ID:        id,
@@ -76,9 +85,13 @@ func makeJob(ctx context.Context, id, jobType string, payload string, delegated 
 		Actor:     b.Principal,
 		Delegated: delegated,
 		Payload:   json.RawMessage(payload),
-		DueAt:     time.Now().UTC(),
-		Deadline:  time.Now().UTC().Add(time.Minute),
+		DueAt:     now.UTC(),
+		Deadline:  now.UTC().Add(time.Minute),
 	}
+}
+
+func makeJob(ctx context.Context, id, jobType string, payload string, delegated bool) jobs.Job {
+	return makeJobAt(ctx, time.Now().UTC(), id, jobType, payload, delegated)
 }
 
 func TestUC_JOB_01_TransactionalEnqueueAndRollback(t *testing.T) {
@@ -220,12 +233,13 @@ func TestUC_JOB_02_WorkerReauthorizesViaBindAndIgnoresTamperedPayloadTenant(t *t
 
 func TestUC_JOB_03_BoundedRetryToDeadAndReplayWithAudit(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		clk := ucharness.NewSentinelClock()
 		pol := defaultJobPolicy()
 		pol.MaxAttempts = 2
 		var failMode atomic.Bool
 		failMode.Store(true)
 
-		store, reg, mgr, actors := setupJobs(t, env, pol, jobs.Definition{
+		store, reg, mgr, actors := setupJobsWithClock(t, env, pol, clk, jobs.Definition{
 			Type: "flaky.job", Version: 1,
 			Handle: func(context.Context, jobs.Job) error {
 				if failMode.Load() {
@@ -241,21 +255,21 @@ func TestUC_JOB_03_BoundedRetryToDeadAndReplayWithAudit(t *testing.T) {
 		audTbl := env.Observer.Table("pangolin_audit", "records")
 
 		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-			return store.Enqueue(work, makeJob(work, "job-dead-1", "flaky.job", `{}`, false))
+			return store.Enqueue(work, makeJobAt(work, clk.Now(), "job-dead-1", "flaky.job", `{}`, false))
 		}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}
 
 		w, err := jobs.NewWorker(store, reg, pol, "w-retry", func(_ context.Context, j jobs.Job) (context.Context, error) {
 			return actors.TryAsPrincipal(context.Background(), j.Owner.TenantID, svcRef, j.Owner)
-		}, func(context.Context, jobs.Job) error { return nil }, nil)
+		}, func(context.Context, jobs.Job) error { return nil }, nil, jobs.WithWorkerClock(clk))
 		if err != nil {
 			t.Fatalf("jobs.NewWorker: %v", err)
 		}
 
 		t.Run("happy-retry-to-dead-then-manual-replay-audits-and-succeeds", func(t *testing.T) {
 			_, _ = w.Process(context.Background())
-			time.Sleep(60 * time.Millisecond)
+			clk.Advance(pol.RetryMax + time.Second)
 			_, _ = w.Process(context.Background())
 
 			if cnt := env.Observer.Count(t, jobsTbl, "id='job-dead-1' AND state='dead'"); cnt != 1 {
@@ -304,17 +318,15 @@ func TestUC_JOB_03_BoundedRetryToDeadAndReplayWithAudit(t *testing.T) {
 
 func TestUC_JOB_04_ExpiredLeaseTakeoverAndOldTokenZeroRows(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		clk := ucharness.NewSentinelClock()
 		pol := defaultJobPolicy()
-		pol.Lease = 40 * time.Millisecond
-		pol.ExecutionTimeout = 20 * time.Millisecond
-		pol.CleanupTimeout = 10 * time.Millisecond
-		store, _, mgr, actors := setupJobs(t, env, pol, jobs.Definition{
+		store, _, mgr, actors := setupJobsWithClock(t, env, pol, clk, jobs.Definition{
 			Type: "slow.job", Version: 1, Handle: func(context.Context, jobs.Job) error { return nil },
 		})
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-			return store.Enqueue(work, makeJob(work, "job-lease-1", "slow.job", `{}`, false))
+			return store.Enqueue(work, makeJobAt(work, clk.Now(), "job-lease-1", "slow.job", `{}`, false))
 		}); err != nil {
 			t.Fatalf("Enqueue 1: %v", err)
 		}
@@ -324,7 +336,7 @@ func TestUC_JOB_04_ExpiredLeaseTakeoverAndOldTokenZeroRows(t *testing.T) {
 			if err != nil || c1 == nil {
 				t.Fatalf("Claim 1 = (%+v, %v)", c1, err)
 			}
-			time.Sleep(50 * time.Millisecond)
+			clk.Advance(pol.Lease + time.Second)
 
 			// Worker-2 claims after lease expiration.
 			c2, err := store.Claim(context.Background(), "worker-2")
@@ -345,7 +357,7 @@ func TestUC_JOB_04_ExpiredLeaseTakeoverAndOldTokenZeroRows(t *testing.T) {
 
 		t.Run("negative-release-with-stale-token-returns-ErrLeaseLost", func(t *testing.T) {
 			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-				return store.Enqueue(work, makeJob(work, "job-lease-2", "slow.job", `{}`, false))
+				return store.Enqueue(work, makeJobAt(work, clk.Now(), "job-lease-2", "slow.job", `{}`, false))
 			}); err != nil {
 				t.Fatalf("Enqueue 2: %v", err)
 			}
@@ -495,7 +507,7 @@ func TestUC_JOB_07_Cron5FieldDSTTransitionsAndMisfirePolicies(t *testing.T) {
 				firedOnce = append(firedOnce, j.DueAt)
 			}
 			return nil
-		}, jobs.WithCronClock(clk.Now))
+		}, jobs.WithCronClock(clk))
 
 		_ = schedSkip.Register(jobs.ScheduledJob{
 			Name: "s-skip", CronExpr: "* * * * *", JobType: "job.skip", SchemaVersion: 1,
@@ -542,7 +554,7 @@ func TestUC_JOB_08_TwoCronSchedulersLeaderLockEnqueuesOncePerTick(t *testing.T) 
 		t.Fatalf("NewCronStore: %v", err)
 	}
 	clk := ucharness.NewClock(time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC))
-	locker := lock.NewMemory(lock.WithClock(clk.Now))
+	locker := lock.NewMemory(lock.WithClock(clk))
 
 	var enqueued atomic.Int64
 	var holdLeader atomic.Bool
@@ -557,8 +569,8 @@ func TestUC_JOB_08_TwoCronSchedulersLeaderLockEnqueuesOncePerTick(t *testing.T) 
 		return nil
 	}
 
-	s1, _ := jobs.NewCronScheduler(locker, cronStore, enqueueFn, jobs.WithCronClock(clk.Now), jobs.WithCronLeaderKey("cron-leader", time.Minute))
-	s2, _ := jobs.NewCronScheduler(locker, cronStore, enqueueFn, jobs.WithCronClock(clk.Now), jobs.WithCronLeaderKey("cron-leader", time.Minute))
+	s1, _ := jobs.NewCronScheduler(locker, cronStore, enqueueFn, jobs.WithCronClock(clk), jobs.WithCronLeaderKey("cron-leader", time.Minute))
+	s2, _ := jobs.NewCronScheduler(locker, cronStore, enqueueFn, jobs.WithCronClock(clk), jobs.WithCronLeaderKey("cron-leader", time.Minute))
 
 	def := jobs.ScheduledJob{
 		Name: "hourly-report", CronExpr: "0 * * * *", JobType: "report.run", SchemaVersion: 1,

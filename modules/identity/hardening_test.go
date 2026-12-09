@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -94,7 +95,7 @@ func TestConcurrentTOTPReplayRace(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +172,7 @@ func TestTOTPLiveOverwriteBlockedAndPendingPromotion(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +313,7 @@ func TestSessionRefreshRevisionRevocationErrorsAndMFAAssurance(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 		OnSessionRevoked: func(_ context.Context, _, _, sid string) {
 			hookedSessions = append(hookedSessions, sid)
 		},
@@ -482,7 +483,7 @@ func TestSessionRefreshRevisionRevocationErrorsAndMFAAssurance(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 		OnSessionRevoked: func(_ context.Context, _, _, sid string) {
 			raceHooked = append(raceHooked, sid)
 		},
@@ -520,7 +521,7 @@ func TestImpersonationMandatoryAuditAndActorSuspension(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -543,7 +544,7 @@ func TestImpersonationMandatoryAuditAndActorSuspension(t *testing.T) {
 		Issuer:         "https://id.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 		ImpersonationAudit: func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string, string) error {
 			return nil
 		},

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/identity/oidc"
@@ -230,7 +231,7 @@ func TestUC_OIDC_03_UnboundExternalIdentityNeverAutoMergesByEmail(t *testing.T) 
 		RefreshTTL:     time.Hour,
 		SessionTTL:     time.Hour,
 		PasswordParams: modid.PasswordParams{MemoryKiB: 1024, Iterations: 1, Parallelism: 1},
-		Clock:          clk,
+		Clock:          clock.Func(clk),
 	})
 	if err != nil {
 		t.Fatalf("modid.NewService: %v", err)
@@ -247,7 +248,7 @@ func TestUC_OIDC_03_UnboundExternalIdentityNeverAutoMergesByEmail(t *testing.T) 
 		MaxPendingStates:                64,
 		MaxPendingTickets:               64,
 		AllowInsecureLoopbackForTesting: true,
-		Clock:                           clk,
+		Clock:                           clock.Func(clk),
 	})
 	if err != nil {
 		t.Fatalf("oidc.NewService: %v", err)

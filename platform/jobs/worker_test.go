@@ -3,9 +3,13 @@ package jobs
 import (
 	"context"
 	"encoding/json"
-	"github.com/pangolin-framework/pangolin/security/scope"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 type fakeStore struct {
@@ -103,5 +107,154 @@ func TestWorkerFailures(t *testing.T) {
 		if _, e := build(); e == nil {
 			t.Fatal("invalid worker")
 		}
+	}
+}
+
+type observerFunc func(context.Context, string, time.Duration)
+
+func (f observerFunc) Job(ctx context.Context, result string, d time.Duration) { f(ctx, result, d) }
+
+type dynamicCancelStore struct {
+	fakeStore
+	isCancelled atomic.Bool
+}
+
+func (s *dynamicCancelStore) Cancelled(context.Context, Claim) (bool, error) {
+	return s.isCancelled.Load(), s.cancelErr
+}
+
+func TestWorkerWithDeterministicClock(t *testing.T) {
+	fake := clock.NewSentinelFake()
+	bind := func(ctx context.Context, j Job) (context.Context, error) {
+		r := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{ID: "worker", Kind: "service"}, j.Owner.TenantID, true
+		})
+		return r.Bind(ctx, j.Owner)
+	}
+	actor := func(context.Context, Job) error { return nil }
+	pol := workerPolicy()
+	pol.PollInterval = 5 * time.Second
+	pol.ExecutionTimeout = 30 * time.Second
+	pol.Lease = 60 * time.Second
+
+	// 1. Observer duration reflects virtual clock advance and short deadline branch.
+	var mu sync.Mutex
+	var gotResult string
+	var gotDuration time.Duration
+	obs := observerFunc(func(_ context.Context, res string, d time.Duration) {
+		mu.Lock()
+		gotResult = res
+		gotDuration = d
+		mu.Unlock()
+	})
+	store := &fakeStore{
+		claim: &Claim{
+			Job: Job{
+				ID: "j-clk", Type: "test", Version: 1,
+				Owner:    scope.ScopeRef{TenantID: "t", Kind: "tenant", ID: "t"},
+				Actor:    scope.PrincipalRef{ID: "user", Kind: "user"},
+				Payload:  json.RawMessage(`{}`),
+				DueAt:    clock.SentinelTime,
+				Deadline: clock.SentinelTime.Add(10 * time.Second), // < ExecutionTimeout
+			},
+			Token: "tok", Attempts: 1,
+		},
+	}
+	reg, err := NewRegistry(64, Definition{
+		Type: "test", Version: 1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle: func(ctx context.Context, _ Job) error {
+			fake.Advance(250 * time.Millisecond)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewWorker(store, reg, pol, "w-clk", bind, actor, obs, WithWorkerClock(fake), WithWorkerClock(nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := w.Process(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("Process with fake clock: ok=%v err=%v", ok, err)
+	}
+	mu.Lock()
+	if gotResult != "succeeded" || gotDuration != 250*time.Millisecond {
+		t.Fatalf("observer got result=%q dur=%v, want succeeded 250ms", gotResult, gotDuration)
+	}
+	mu.Unlock()
+
+	// 2. Deadline already passed relative to virtual clock triggers until <= 0 immediate timeout.
+	pastJob := store.claim.Job
+	pastJob.DueAt = clock.SentinelTime.Add(-2 * time.Minute)
+	pastJob.Deadline = clock.SentinelTime.Add(-time.Minute)
+	pastStore := &fakeStore{claim: &Claim{Job: pastJob, Token: "tok-past", Attempts: 1}}
+	pastReg, _ := NewRegistry(64, Definition{
+		Type: "test", Version: 1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle: func(ctx context.Context, _ Job) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	wPast, err := NewWorker(pastStore, pastReg, pol, "w-past", bind, actor, nil, WithWorkerClock(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := wPast.Process(context.Background()); err == nil || ok {
+		t.Fatalf("expected deadline exceeded on expired virtual deadline, got ok=%v err=%v", ok, err)
+	}
+
+	// 3. Cancel monitor ticker driven deterministically by fake.Advance(pol.PollInterval).
+	cancelStore := &dynamicCancelStore{
+		fakeStore: fakeStore{
+			claim: &Claim{
+				Job: Job{
+					ID: "j-cancel", Type: "test", Version: 1,
+					Owner:    scope.ScopeRef{TenantID: "t", Kind: "tenant", ID: "t"},
+					Actor:    scope.PrincipalRef{ID: "user", Kind: "user"},
+					Payload:  json.RawMessage(`{}`),
+					DueAt:    fake.Now(),
+					Deadline: fake.Now().Add(time.Minute),
+				},
+				Token: "tok-c", Attempts: 1,
+			},
+		},
+	}
+	entered := make(chan struct{})
+	cancelReg, _ := NewRegistry(64, Definition{
+		Type: "test", Version: 1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle: func(ctx context.Context, _ Job) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	wCancel, err := NewWorker(cancelStore, cancelReg, pol, "w-cancel", bind, actor, nil, WithWorkerClock(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, e := wCancel.Process(context.Background())
+		done <- e
+	}()
+	<-entered
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	if err := fake.WaitForWaiters(waitCtx, 1); err != nil {
+		t.Fatalf("WaitForWaiters cancel ticker: %v", err)
+	}
+	cancelStore.isCancelled.Store(true)
+	fake.Advance(pol.PollInterval)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancel error from virtual ticker")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for virtual cancel monitor")
 	}
 }

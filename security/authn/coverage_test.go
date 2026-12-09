@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
@@ -44,7 +45,7 @@ func TestKeyRingJWTConfigSignVerifyAndErrorPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := keyring.NewManager(store, keyring.WithClock(func() time.Time { return now }))
+	mgr, err := keyring.NewManager(store, keyring.WithClock(clock.NewFake(now)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +68,7 @@ func TestKeyRingJWTConfigSignVerifyAndErrorPaths(t *testing.T) {
 	if defaultSvc.cfg.Purpose != keyring.PurposeJWTSigning || defaultSvc.cfg.AccessTTL != 15*time.Minute || defaultSvc.cfg.Clock == nil {
 		t.Fatalf("unexpected defaults: %+v", defaultSvc.cfg)
 	}
-	if defaultSvc.cfg.Clock().IsZero() {
+	if defaultSvc.cfg.Clock.Now().IsZero() {
 		t.Fatalf("default clock returned zero time")
 	}
 
@@ -113,7 +114,7 @@ func TestKeyRingJWTConfigSignVerifyAndErrorPaths(t *testing.T) {
 		Issuer:    "https://iss.local",
 		Audience:  "api",
 		ClockSkew: 5 * time.Second,
-		Clock:     func() time.Time { return now },
+		Clock:     clock.NewFake(now),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +171,7 @@ func TestKeyRingJWTConfigSignVerifyAndErrorPaths(t *testing.T) {
 	cancelSvc, _ := NewKeyRingJWT(mgr, KeyRingJWTConfig{
 		Issuer:   "https://iss.local",
 		Audience: "api",
-		Clock:    func() time.Time { return now },
+		Clock:    clock.NewFake(now),
 		AccountChecker: func(context.Context, TokenClaims) error {
 			cancelFn()
 			return nil
@@ -253,5 +254,14 @@ func TestValidatorExtraBranches(t *testing.T) {
 	}
 	if _, err := vErrBody.Verify(canceled, identity.Credential{Kind: identity.BearerKind, Value: hdr + "." + goodClaims + ".AAAA"}); !errors.Is(err, identity.ErrUnauthenticated) {
 		t.Fatalf("Verify canceled expected ErrUnauthenticated")
+	}
+
+	// Nil-receiver SetClock is a safe no-op, and KeyPolicy.Clock wires deterministic clock directly.
+	var nilValidator *Validator
+	nilValidator.SetClock(clock.NewSentinelFake())
+	fake := clock.NewSentinelFake()
+	vClk := NewValidatorWithPolicy("https://iss.local", "api", "https://jwks.local/keys", errBodyClient, KeyPolicy{Clock: fake})
+	if !vClk.now().Equal(clock.SentinelTime) {
+		t.Fatalf("KeyPolicy.Clock now = %v, want %v", vClk.now(), clock.SentinelTime)
 	}
 }

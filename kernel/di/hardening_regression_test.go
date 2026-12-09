@@ -21,9 +21,11 @@ func TestSealCleanupSucceedsWhenCallerContextExpired(t *testing.T) {
 		if err := r.Provide(Provider{kA, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
 			v := 1
 			return &v, func(cctx context.Context) error {
-				time.Sleep(20 * time.Millisecond)
 				if cctx.Err() != nil {
 					return cctx.Err()
+				}
+				if dl, ok := cctx.Deadline(); !ok || time.Until(dl) <= 0 {
+					return errors.New("expected fresh positive cleanup deadline")
 				}
 				cleaned.Store(true)
 				return nil
@@ -59,7 +61,9 @@ func TestSealCleanupSucceedsWhenCallerContextExpired(t *testing.T) {
 		if err := r.Provide(Provider{kA, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
 			v := 1
 			return &v, func(cctx context.Context) error {
-				time.Sleep(20 * time.Millisecond)
+				if cctx.Err() != nil {
+					return cctx.Err()
+				}
 				cleaned.Store(true)
 				return nil
 			}, nil
@@ -89,7 +93,7 @@ func TestSealCleanupSucceedsWhenCallerContextExpired(t *testing.T) {
 }
 
 func TestWaitCloseIgnoresExpiredOrCanceledDeadlineAndHonorsLiveDeadline(t *testing.T) {
-	makeContainer := func(cleanupDelay time.Duration) (Container, *atomic.Bool) {
+	makeContainer := func(release <-chan struct{}) (Container, *atomic.Bool) {
 		r, err := NewRegistry(500 * time.Millisecond)
 		if err != nil {
 			t.Fatal(err)
@@ -98,8 +102,13 @@ func TestWaitCloseIgnoresExpiredOrCanceledDeadlineAndHonorsLiveDeadline(t *testi
 		k := NewKey[*int]("svc")
 		if err := r.Provide(Provider{k, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
 			v := 1
-			return &v, func(context.Context) error {
-				time.Sleep(cleanupDelay)
+			return &v, func(cctx context.Context) error {
+				if cctx.Err() != nil {
+					return cctx.Err()
+				}
+				if release != nil {
+					<-release
+				}
 				cleaned.Store(true)
 				return nil
 			}, nil
@@ -114,7 +123,7 @@ func TestWaitCloseIgnoresExpiredOrCanceledDeadlineAndHonorsLiveDeadline(t *testi
 	}
 
 	// 1. Already-expired deadline context must NOT abort waitClose prematurely.
-	c1, cleaned1 := makeContainer(20 * time.Millisecond)
+	c1, cleaned1 := makeContainer(nil)
 	expiredCtx, cancel1 := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel1()
 	if err := c1.Close(expiredCtx); err != nil {
@@ -125,7 +134,7 @@ func TestWaitCloseIgnoresExpiredOrCanceledDeadlineAndHonorsLiveDeadline(t *testi
 	}
 
 	// 2. Canceled context with a future deadline must NOT copy deadline and must complete cleanly.
-	c2, cleaned2 := makeContainer(20 * time.Millisecond)
+	c2, cleaned2 := makeContainer(nil)
 	canceledCtx, cancel2 := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	cancel2()
 	if err := c2.Close(canceledCtx); err != nil {
@@ -136,12 +145,15 @@ func TestWaitCloseIgnoresExpiredOrCanceledDeadlineAndHonorsLiveDeadline(t *testi
 	}
 
 	// 3. Live context with shorter remaining deadline MUST bound waitClose.
-	c3, _ := makeContainer(150 * time.Millisecond)
+	blockCleanup := make(chan struct{})
+	c3, _ := makeContainer(blockCleanup)
 	liveShort, cancel3 := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel3()
 	if err := c3.Close(liveShort); !errors.Is(err, context.DeadlineExceeded) {
+		close(blockCleanup)
 		t.Fatalf("Close(liveShort) = %v, want DeadlineExceeded", err)
 	}
+	close(blockCleanup)
 	// Subsequent Close with background context waits for completion cleanly.
 	if err := c3.Close(context.Background()); err != nil {
 		t.Fatalf("follow-up Close = %v", err)
@@ -157,8 +169,10 @@ func TestDICloseConcurrencyWithExpiredContexts(t *testing.T) {
 	k := NewKey[*int]("conc")
 	if err := r.Provide(Provider{k, Singleton, nil, func(context.Context, Resolver) (any, Cleanup, error) {
 		v := 1
-		return &v, func(context.Context) error {
-			time.Sleep(15 * time.Millisecond)
+		return &v, func(cctx context.Context) error {
+			if cctx.Err() != nil {
+				return cctx.Err()
+			}
 			calls.Add(1)
 			return nil
 		}, nil

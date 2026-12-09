@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/local"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/statemachine"
@@ -85,6 +86,7 @@ type HistoryPage struct {
 // with business state mutations.
 type HistoryStore struct {
 	Dialect dbport.Dialect
+	Clock   clock.Clock
 }
 
 // NewHistoryStore creates a dialect-neutral HistoryStore.
@@ -127,7 +129,7 @@ func (s *HistoryStore) Record(ctx context.Context, entry HistoryEntry) (HistoryE
 		entry.ActorID = binding.Principal.ID
 	}
 	if entry.At.IsZero() {
-		entry.At = time.Now().UTC()
+		entry.At = clock.Effective(s.Clock).Now().UTC()
 	} else {
 		entry.At = entry.At.UTC()
 	}

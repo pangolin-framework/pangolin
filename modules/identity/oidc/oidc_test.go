@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/identity/oidc"
@@ -184,7 +185,7 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 		Issuer:         "https://pangolin.test",
 		Audience:       "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -202,7 +203,7 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 		Encryptor:  enc,
 		RoleStore:  roleStore,
 		HTTPClient: httpClient,
-		Clock:      func() time.Time { return now },
+		Clock:      clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

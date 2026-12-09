@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pkdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -58,7 +59,7 @@ func openWave3PubKeyService(t *testing.T, cfgMod func(*pubkeyauth.Config)) (*pub
 	now := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
 	cfg := pubkeyauth.Config{
 		Store: st,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	}
 	if cfgMod != nil {
 		cfgMod(&cfg)

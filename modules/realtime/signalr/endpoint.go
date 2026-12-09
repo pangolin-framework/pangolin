@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/realtime"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -32,6 +33,7 @@ type Options struct {
 	WriteTimeout             time.Duration
 	KeepAlive                time.Duration
 	MaxMessage               int
+	Clock                    clock.Clock
 }
 
 type ticket struct {
@@ -42,6 +44,7 @@ type ticket struct {
 type Endpoint struct {
 	hub     realtime.Gateway
 	options Options
+	clock   clock.TimerClock
 	admit   chan struct{}
 	wires   chan struct{}
 	mu      sync.Mutex
@@ -62,7 +65,7 @@ func New(hub realtime.Gateway, options Options) (*Endpoint, error) {
 		}
 	}
 	options.Origins = slices.Clone(options.Origins)
-	return &Endpoint{hub: hub, options: options, admit: make(chan struct{}, options.HandshakeConcurrency),
+	return &Endpoint{hub: hub, options: options, clock: clock.EffectiveTimer(options.Clock), admit: make(chan struct{}, options.HandshakeConcurrency),
 		wires: make(chan struct{}, hub.ConnectionLimit()), tickets: make(map[string]ticket)}, nil
 }
 
@@ -244,7 +247,7 @@ func (e *Endpoint) negotiate(w http.ResponseWriter, r *http.Request, credential 
 func (e *Endpoint) newTicket(subject realtime.Subject) (string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now := time.Now()
+	now := e.clock.Now()
 	for token, t := range e.tickets {
 		if !now.Before(t.expires) {
 			delete(e.tickets, token)
@@ -262,7 +265,7 @@ func (e *Endpoint) upgrade(w http.ResponseWriter, r *http.Request, credential id
 	e.mu.Lock()
 	t, ok := e.tickets[token]
 	e.mu.Unlock()
-	if !ok || !time.Now().Before(t.expires) {
+	if !ok || !e.clock.Now().Before(t.expires) {
 		w.WriteHeader(http.StatusNotFound)
 		return nil, nil
 	}
@@ -277,7 +280,7 @@ func (e *Endpoint) upgrade(w http.ResponseWriter, r *http.Request, credential id
 	}
 	e.mu.Lock()
 	current, ok := e.tickets[token]
-	admitted := !e.stopped && ok && current == t && time.Now().Before(t.expires)
+	admitted := !e.stopped && ok && current == t && e.clock.Now().Before(t.expires)
 	if admitted {
 		delete(e.tickets, token)
 	}

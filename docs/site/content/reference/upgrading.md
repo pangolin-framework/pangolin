@@ -8,7 +8,22 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.7.0** 正式版本（已發布之 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.7.1** 正式版本（已發布之 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 升級至 `v0.7.1`：統一可 DI 注入時鐘（`kernel/clock`）、反繞過靜態檢查與 `retract v0.7.0`
+
+:::tip[New in v0.7.1]
+`v0.7.1` 正式取代 `v0.7.0`（根模組與 4 個可發布子模組 `go.mod` 均已宣告 `retract v0.7.0`，解決早期重打 tag 導致的 `sum.golang.org` 校驗不一致），導入全框架統一可 DI 注入的 **`kernel/clock`**（`Clock`／`TimerClock`／`System()`／`*Fake`）與 Host 內建 Singleton 自動注入、`events/postgres` 與 `platform/jobs/postgres` 全部 23 處 SQL `now()` 參數化、**`tools/archguard`** 五條時鐘反繞過規則，以及嚴格兩段式發版 pre-push 硬鎖。零新增資料庫遷移。
+:::
+
+| 領域 | `v0.7.1` 變更重點 | 升級注意 |
+|---|---|---|
+| **統一可 DI 時鐘介面**（`kernel/clock`、`kernel/di`、`kernel/module`、`kernel/runtime`、`kernel/app`） | 新增零依賴 `kernel/clock`（`Clock`／`TimerClock`／`System()`／`*Fake`／`NewSentinelFake()`／`clock.Func`）；`kernel/runtime` 透過 `ProvideBuiltIn` 自動將 `clock.Clock` 與 `clock.TimerClock` 註冊為 Host 內建 Singleton（支援 `app.WithClock`／`runtime.Options.Clock`），所有模組建構子免寫 `DependsOn` 即可直接注入 | 既有呼叫 `WithClock(fn)` 或設定 `Clock: fn`（原為 `func() time.Time`）的程式，請改傳入 `clock.Clock` 或以 `clock.Func(fn)` 轉接 |
+| **全倉硬寫牆鐘與 SQL `now()` 清零**（`events/*`、`platform/*`、`persistence/*`、`security/*`、`modules/*`、`observability`） | 全框架 30 組既有時鐘選項統一升級為 `clock.Clock`，並為先前硬寫或半套的 17 個組件補齊可注入時鐘；`events/postgres`（14 處）與 `platform/jobs/postgres`（9 處）DML `now()` 全面改由 `s.clock.Now().UTC()` 參數化 | 零資料庫遷移；測試改用 `*clock.Fake`／`clock.NewSentinelFake()` 即可零 `time.Sleep` 驗證過期與租約 |
+| **時鐘反繞過靜態護欄**（`tools/archguard`、`internal/scaffold`） | 新增 5 條靜態規則（`CLOCK_NO_DIRECT_WALL_CLOCK`、`CLOCK_NO_DIRECT_SLEEP_OR_TIMER`、`CLOCK_NO_INLINE_SYSTEM_CLOCK`、`CLOCK_NO_SQL_WALL_CLOCK`、`TEST_NO_WALL_CLOCK_WAIT`）與嵌套 Go 子模組動態掃描；`pangolin new` 預設開啟 `EnforceClockDiscipline` 與 `EnforceTestClockDiscipline` | 合法使用 OS 逾時或外部 Broker 等待時，明確加上 `//archguard:allow-wall-clock reason=...` 或 `//archguard:allow-test-wait reason=...` |
+| **Go Module Retract 與兩段式發版硬鎖** | 根 `go.mod` 與全部 4 個可發布子模組加入 `retract v0.7.0`；`.githooks/pre-push` 禁止刪改已發布 tag、禁止同次推送 `main` 與 tag、禁止根 tag 一次推超過 3 個 tag | 直接固定至 `@v0.7.1` 即可，勿使用已撤回的 `v0.7.0` |
 
 ---
 
@@ -92,8 +107,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.7.0` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.7.1` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 

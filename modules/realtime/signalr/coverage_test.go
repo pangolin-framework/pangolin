@@ -4,7 +4,9 @@ package signalr
 // RT-002 mapping in tests/contract/m7.json.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/realtime"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -170,5 +173,70 @@ func TestHandshakeOverCapacityDropsConnection(t *testing.T) {
 	defer cancel()
 	if _, _, err := conn.Read(readCtx); err == nil {
 		t.Fatal("oversize handshake reply was accepted by the client")
+	}
+}
+
+func TestEndpointClockInjectionTicketExpiryAndKeepAlive(t *testing.T) {
+	fake := clock.NewSentinelFake()
+	endpoint, err := New(testListener(t), Options{
+		Path: "/rt", AllowLoopbackCredentials: true,
+		NegotiationLimit: 1, HandshakeConcurrency: 4,
+		NegotiationTTL: 30 * time.Second, HandshakeTimeout: 2 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 2 * time.Second,
+		KeepAlive: 15 * time.Second, MaxMessage: 1 << 10,
+		Clock: fake,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. NegotiationLimit=1 blocks a second negotiate until virtual clock passes NegotiationTTL.
+	rec1 := serveProbe(endpoint, "/rt/negotiate?negotiateVersion=1", "alpha")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first negotiate status = %d, want 200", rec1.Code)
+	}
+	var firstNeg negotiation
+	if err := json.Unmarshal(rec1.Body.Bytes(), &firstNeg); err != nil {
+		t.Fatal(err)
+	}
+	if rec := serveProbe(endpoint, "/rt/negotiate?negotiateVersion=1", "alpha"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second negotiate at t=0 status = %d, want 429", rec.Code)
+	}
+	fake.Advance(29 * time.Second)
+	if rec := serveProbe(endpoint, "/rt/negotiate?negotiateVersion=1", "alpha"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("negotiate at t=29s status = %d, want 429", rec.Code)
+	}
+
+	// 2. Advancing to t=30s expires the ticket: upgrade rejects it with 404 and a fresh negotiate evicts it.
+	fake.Advance(time.Second)
+	server := httptest.NewServer(endpoint)
+	defer server.Close()
+	expectDialStatus(t, server.URL, "alpha", firstNeg.ConnectionToken, http.StatusNotFound)
+
+	_, secondNeg := negotiateRequest(t, server.URL, "alpha", "", "1")
+	conn, _ := dialUpgrade(t, server.URL, "alpha", secondNeg.ConnectionToken)
+	if conn == nil {
+		t.Fatal("upgrade after expired ticket eviction rejected")
+	}
+	defer conn.CloseNow()
+	handshake(t, conn)
+
+	// 3. KeepAlive ticker uses the injected TimerClock: advancing 15s emits {"type":6} immediately.
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer waitCancel()
+	if err := fake.WaitForWaiters(waitCtx, 1); err != nil {
+		t.Fatalf("serve loop did not register keepalive ticker on fake clock: %v", err)
+	}
+	fake.Advance(15 * time.Second)
+
+	readCtx, readCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer readCancel()
+	_, data, err := conn.Read(readCtx)
+	if err != nil {
+		t.Fatalf("expected keepalive frame after fake clock advance: %v", err)
+	}
+	raw := bytes.TrimSuffix(data, []byte{recordSeparator})
+	if !skipKeepAlive(raw) {
+		t.Fatalf("expected SignalR keepalive frame, got %q", string(raw))
 	}
 }

@@ -124,13 +124,14 @@ func TestUC_RUN_01_PartialStartFailureCleanupAndReverseStop(t *testing.T) {
 }
 
 type spyParticipant struct {
-	mu          sync.Mutex
-	trace       []string
-	wg          *runtime.WorkGroup
-	quiesceOnce atomic.Int64
-	drainOnce   atomic.Int64
-	cancelOnce  atomic.Int64
-	hostReadyFn func() bool
+	mu           sync.Mutex
+	trace        []string
+	wg           *runtime.WorkGroup
+	quiesceOnce  atomic.Int64
+	drainOnce    atomic.Int64
+	cancelOnce   atomic.Int64
+	hostReadyFn  func() bool
+	onDrainStart func()
 }
 
 func (p *spyParticipant) record(ev string) {
@@ -164,6 +165,9 @@ func (p *spyParticipant) Quiesce(ctx context.Context) error {
 func (p *spyParticipant) Drain(ctx context.Context) error {
 	p.drainOnce.Add(1)
 	p.record("drain-start")
+	if p.onDrainStart != nil {
+		p.onDrainStart()
+	}
 	err := p.wg.Drain(ctx)
 	p.record("drain-end")
 	return err
@@ -179,9 +183,12 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 	t.Run("happy-ready-false-quiesce-drain-cancel-reverse-stop", func(t *testing.T) {
 		wg := runtime.NewWorkGroup()
 		var host runtime.Host
+		drainEntered := make(chan struct{})
+		var drainSignal sync.Once
 		part := &spyParticipant{
-			wg:          wg,
-			hostReadyFn: func() bool { return host.Ready() },
+			wg:           wg,
+			hostReadyFn:  func() bool { return host.Ready() },
+			onDrainStart: func() { drainSignal.Do(func() { close(drainEntered) }) },
 		}
 
 		var stopCountA, stopCountB atomic.Int64
@@ -229,7 +236,7 @@ func TestUC_RUN_02_GracefulShutdownOrder(t *testing.T) {
 			t.Fatalf("wg.Enter: %v", err)
 		}
 		go func() {
-			time.Sleep(20 * time.Millisecond)
+			<-drainEntered
 			part.record("work-done")
 			done()
 		}()
@@ -330,15 +337,20 @@ func TestUC_RUN_03_DrainTimeoutCancelsWorkAndReturnsBounded(t *testing.T) {
 
 	t.Run("happy-work-completing-within-drain-not-canceled", func(t *testing.T) {
 		wg := runtime.NewWorkGroup()
+		drainEntered := make(chan struct{})
+		var drainSignal sync.Once
 		host, _ := runtime.New(runtime.Options{
 			DrainTimeout:   500 * time.Millisecond,
 			CleanupTimeout: 200 * time.Millisecond,
-		}, defaultRuntimeSources(), &spyParticipant{wg: wg})
+		}, defaultRuntimeSources(), &spyParticipant{
+			wg:           wg,
+			onDrainStart: func() { drainSignal.Do(func() { close(drainEntered) }) },
+		})
 		_ = host.Start(context.Background(), []module.Module{{Name: "svc", Version: "0.1.0"}})
 
 		workCtx, done, _ := wg.Enter(context.Background())
 		go func() {
-			time.Sleep(15 * time.Millisecond)
+			<-drainEntered
 			if workCtx.Err() == nil {
 				done()
 			}

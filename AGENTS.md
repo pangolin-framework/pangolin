@@ -6,7 +6,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 文件權威與原則
 
-產品版本以根目錄 [VERSION](VERSION) 為準（`v0.7.0`，前版 `v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
+產品版本以根目錄 [VERSION](VERSION) 為準（`v0.7.1`，前版 `v0.7.0`（retracted）、`v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.7.1 驗收證據](docs/evidence/v0.7.1.md)、[v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
 
 | 文件 | 唯一責任 | 何時閱讀 |
 |---|---|---|
@@ -46,8 +46,9 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 2. **本機 Hook 強制把關（支援等價 `tree_sha` 沿用）**：
    - 啟用一次：`git config core.hooksPath .githooks`。
    - `scripts/local_ci.py` 在乾淨工作樹通過後會於 `.cache/local-ci/<HEAD-sha>.json` 與 `.cache/local-ci/trees/<tree-sha>.json` 留下驗證章（必須含 `linux_docker: true`，不可用 `--no-docker` 繞過 Linux ext4 驗證）；`.githooks/pre-push` 在推送 `main` 分支或 `v*` tag 前會核對 commit 或等價 `tree_sha` 的驗證章（因此 `--no-ff` 合併進 `main` 時若檔案樹與已驗通過的分支完全一致，可直接沿用驗證章免重跑；其他開發分支不擋），未通過直接拒絕推送。**AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
-3. **禁止盲推試錯與擅自改寫遠端歷史**：
+3. **禁止盲推試錯、禁止刪改已發布 Tag 與嚴格兩段式發版**：
    - 未經使用者明確指示，不得自行執行 `git push`、`git push --force`、刪除或移動遠端 tag。
+   - `.githooks/pre-push` 強制四條發版硬鎖：禁止刪除或搬動遠端 `v*` / `<submod>/v*` tag（保護 `sum.golang.org` 不可變性）、禁止同次推送 `main` 與 release tag、要求 tag 目標 commit 已存在於遠端 `origin/main`、禁止將根 tag 與超過 3 個 tag 同次推送（避開 GitHub Actions 3-tag 觸發上限）。標準順序為 Stage 1 推 `main` 等遠端 CI 全綠 → Stage 2a 推全部子模組 tag → Stage 2b 單獨推根模組 `vX.Y.Z`。
    - 若 GitHub Actions 出現失敗：先完整閱讀錯誤 log → **先在本機重現並驗證修復通過** → 整理成乾淨的單一提交後再請使用者確認推送；若本機環境受限無法重現，必須停止並清楚回報原因，**絕不靠連推測試**。
 
 ## 讀與改 Go 程式碼
@@ -155,6 +156,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | 工作／需求 | 設計位置 | 細則入口 |
 |---|---|---|
 | 顯式不可變 Ambient Scope 原語 | `kernel/ambient` | 實作規範 §3.4；零內部依賴，不可變 Copy-on-Write 巢狀鏈與 package-private `ambient.Var[T]` |
+| 可 DI 注入統一時鐘與反繞過護欄 | `kernel/clock`、`tools/archguard` | 實作規範 §3.5、ADR15；零內部依賴雙層介面（`Clock`／`TimerClock`）、Host 內建 Singleton 自動注入與 5 條靜態防繞過規則 |
 | 模組 DAG、DI、組態、啟停 | `kernel/module`、`kernel/di`、`kernel/config`、`kernel/runtime` | 實作規範 §2、§14.3 |
 | Use Case、Domain、HTTP 與錯誤 | `application`、`domain`、`transport/http`、`kernel/errors` | §1、§3、§4、§5.6 |
 | 工作單元、Repository、SQL、遷移 | `persistence/uow`、中立 `persistence/database`、各引擎 Adapter `persistence/{postgres,mysql,sqlite}`、`persistence/migration` | §5、§8；跨引擎補正見 ADR14 |

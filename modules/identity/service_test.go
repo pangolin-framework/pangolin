@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -62,7 +63,7 @@ func TestIdentityFullLifecycle(t *testing.T) {
 		Audience:        "pangolin-api",
 		RequireApproval: true,
 		PasswordParams:  modid.PasswordParams{MemoryKiB: 16 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:           func() time.Time { return now },
+		Clock:           clock.Func(func() time.Time { return now }),
 		ImpersonationAudit: func(_ context.Context, actor, target scope.PrincipalRef, tenant, reason string) error {
 			impersonationAudited = true
 			return nil

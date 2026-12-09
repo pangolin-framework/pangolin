@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
@@ -22,7 +23,6 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobpg "github.com/pangolin-framework/pangolin/platform/jobs/postgres"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // cause renders the full unwrapped chain so SQL details survive t.Fatalf.
@@ -225,6 +225,7 @@ func TestPermitJobsNoCrossTenantSerialization(t *testing.T) {
 	if assigned := jobsAssigned(t, f); assigned != 5 {
 		t.Fatalf("terminal row lost its permit: %d", assigned)
 	}
+	//archguard:allow-test-wait reason=wait for live PostgreSQL 1ms retention window before Purge
 	time.Sleep(5 * time.Millisecond)
 	removed, err := f.store.Purge(context.Background())
 	must(t, err)

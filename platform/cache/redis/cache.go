@@ -12,6 +12,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 )
 
@@ -40,11 +41,22 @@ type Option func(*config)
 
 type config struct {
 	prefix string
+	clock  clock.Clock
 }
 
 // WithPrefix sets a global Redis key prefix (default "pg:").
 func WithPrefix(prefix string) Option {
 	return func(c *config) { c.prefix = prefix }
+}
+
+// WithClock overrides the clock used by Redis adapters that compute local
+// lease expiry timestamps (such as Locker).
+func WithClock(clk clock.Clock) Option {
+	return func(c *config) {
+		if clk != nil {
+			c.clock = clk
+		}
+	}
 }
 
 var hashTagReplacer = strings.NewReplacer("%", "%25", "{", "%7B", "}", "%7D", ":", "%3A")
@@ -53,14 +65,19 @@ func escapeHashTag(s string) string {
 	return hashTagReplacer.Replace(s)
 }
 
-func resolvePrefix(opts []Option) string {
+func resolveConfig(opts []Option) config {
 	cfg := config{prefix: "pg:"}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return cfg.prefix
+	cfg.clock = clock.Effective(cfg.clock)
+	return cfg
+}
+
+func resolvePrefix(opts []Option) string {
+	return resolveConfig(opts).prefix
 }
 
 // NewCache creates a Redis-backed cache.Store.

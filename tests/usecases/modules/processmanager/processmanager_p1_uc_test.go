@@ -10,6 +10,7 @@ import (
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/processmanager"
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -154,7 +155,7 @@ func TestUC_PM_07_TimeoutWithRealJobsDatabaseStore(t *testing.T) {
 		pastNow := time.Now().UTC().Add(-time.Minute)
 		schedAdapter := &p1JobsTimeoutAdapter{mgr: mgr}
 		runner, err := processmanager.NewRunner(pmStore,
-			processmanager.WithClock(func() time.Time { return pastNow }),
+			processmanager.WithClock(clock.Func(func() time.Time { return pastNow })),
 			processmanager.WithOutbox(p1OutboxAdapter{pub: pub}),
 			processmanager.WithTimeoutScheduler(schedAdapter),
 		)

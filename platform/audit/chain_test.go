@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/audit"
@@ -101,7 +102,7 @@ func TestAuditHashChainTamperArchivalSelfAuditAndHTTP(t *testing.T) {
 	mgr, err := audit.NewManager(res.Pool(), dialect,
 		audit.WithHashChain(true),
 		audit.WithSelfAuditDedupWindow(30*time.Second),
-		audit.WithManagerClock(func() time.Time { return now }),
+		audit.WithManagerClock(clock.Func(func() time.Time { return now })),
 	)
 	if err != nil {
 		t.Fatal(err)

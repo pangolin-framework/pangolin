@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -49,7 +50,7 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
-	Clock   func() time.Time
+	Clock   clock.Clock
 }
 
 // NewStore constructs a driver-neutral persistent GrantStore.
@@ -144,10 +145,7 @@ func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
 }
 
 func (s *Store) now() time.Time {
-	if s.Clock != nil {
-		return s.Clock().UTC()
-	}
-	return time.Now().UTC()
+	return clock.Effective(s.Clock).Now().UTC()
 }
 
 func (s *Store) rolesTable() string {

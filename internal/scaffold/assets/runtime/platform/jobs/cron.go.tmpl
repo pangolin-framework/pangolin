@@ -12,6 +12,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -392,7 +393,7 @@ type CronScheduler struct {
 	enqueue   EnqueueFunc
 	tenants   TenantEnumerator
 	timezones TimezoneResolver
-	now       func() time.Time
+	clock     clock.Clock
 
 	mu        sync.RWMutex
 	schedules []compiledSchedule
@@ -424,10 +425,10 @@ func WithCronTenants(enum TenantEnumerator, tz TimezoneResolver) CronSchedulerOp
 	}
 }
 
-func WithCronClock(now func() time.Time) CronSchedulerOption {
+func WithCronClock(c clock.Clock) CronSchedulerOption {
 	return func(s *CronScheduler) {
-		if now != nil {
-			s.now = now
+		if c != nil {
+			s.clock = c
 		}
 	}
 }
@@ -443,13 +444,13 @@ func NewCronScheduler(locker lock.Locker, state CronStateStore, enqueue EnqueueF
 		leaderTTL: 30 * time.Second,
 		state:     state,
 		enqueue:   enqueue,
-		now:       time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	s.clock = clock.Effective(s.clock)
 	return s, nil
 }
 
@@ -515,7 +516,7 @@ func (s *CronScheduler) Tick(ctx context.Context) (TickReport, error) {
 		_ = lease.Release(context.WithoutCancel(ctx))
 	}()
 
-	now := s.now().UTC()
+	now := s.clock.Now().UTC()
 	rep := TickReport{Leader: true}
 
 	s.mu.RLock()

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 )
 
@@ -31,10 +32,12 @@ type FencingSource func(ctx context.Context, conn *sql.Conn, key string) (uint64
 type Locker struct {
 	db      *sql.DB
 	prefix  string
-	now     func() time.Time
+	clock   clock.TimerClock
 	fencing FencingSource
 	seq     atomic.Uint64
 }
+
+func (l *Locker) now() time.Time { return clock.EffectiveTimer(l.clock).Now().UTC() }
 
 // Option customizes a PostgreSQL Locker.
 type Option func(*Locker)
@@ -45,11 +48,11 @@ func WithKeyPrefix(prefix string) Option {
 	return func(l *Locker) { l.prefix = prefix }
 }
 
-// WithClock overrides the clock used for TTL enforcement.
-func WithClock(now func() time.Time) Option {
+// WithClock overrides the clock/timer used for TTL enforcement.
+func WithClock(c clock.Clock) Option {
 	return func(l *Locker) {
-		if now != nil {
-			l.now = now
+		if c != nil {
+			l.clock = clock.EffectiveTimer(c)
 		}
 	}
 }
@@ -65,14 +68,14 @@ func New(db *sql.DB, opts ...Option) (*Locker, error) {
 		return nil, lock.ErrInvalid
 	}
 	l := &Locker{
-		db:  db,
-		now: time.Now,
+		db: db,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(l)
 		}
 	}
+	l.clock = clock.EffectiveTimer(l.clock)
 	return l, nil
 }
 
@@ -209,7 +212,7 @@ type pgLease struct {
 	fence          uint64
 	mu             sync.Mutex
 	expires        time.Time
-	timer          *time.Timer
+	timer          clock.Timer
 	timerGen       uint64
 	closed         bool
 	expiredByTimer bool
@@ -221,7 +224,7 @@ func (l *pgLease) armTimerLocked(ttl time.Duration) {
 	}
 	l.timerGen++
 	gen := l.timerGen
-	l.timer = time.AfterFunc(ttl, func() {
+	l.timer = l.locker.clock.AfterFunc(ttl, func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.closed || l.timerGen != gen {

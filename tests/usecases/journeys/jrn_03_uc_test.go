@@ -42,15 +42,15 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 
 		blobStore, _ := blobdb.NewStore(env.DB, env.Dialect)
 		blobProv, _ := bloblocal.New(t.TempDir())
-		blobReg, _ := blob.NewRegistry(blobProv, blobStore, blob.WithClock(clk.Now))
+		blobReg, _ := blob.NewRegistry(blobProv, blobStore, blob.WithClock(clk))
 		_ = blobReg.Register(blob.ContainerConfig{Name: "docs", StagingTTL: 5 * time.Minute})
 		cont, _ := blobReg.Container("docs")
 
 		ovStore, _ := ovdb.NewStore(env.DB, env.Dialect)
-		ovSvc, _ := objectversioning.NewService(ovStore, objectversioning.WithClock(clk.Now))
+		ovSvc, _ := objectversioning.NewService(ovStore, objectversioning.WithClock(clk))
 
 		slStore, _ := sharelinkdb.NewStore(env.DB, env.Dialect)
-		slSvc, _ := sharelink.NewService(slStore, sharelink.WithClock(clk.Now))
+		slSvc, _ := sharelink.NewService(slStore, sharelink.WithClock(clk))
 		bridge, _ := tagsl.NewBridge(slSvc, "doc")
 
 		tagStore, _ := objecttagsdb.NewStore(env.DB, env.Dialect)

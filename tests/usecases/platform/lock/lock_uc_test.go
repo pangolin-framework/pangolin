@@ -3,6 +3,7 @@ package lock_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +16,7 @@ import (
 
 func TestUC_LCK_01_MutualExclusionAndRelease(t *testing.T) {
 	clk := ucharness.NewDefaultClock()
-	locker := lock.NewMemory(lock.WithClock(clk.Now))
+	locker := lock.NewMemory(lock.WithClock(clk))
 	ctx := context.Background()
 
 	t.Run("happy-acquire-excludes-second-then-release-allows", func(t *testing.T) {
@@ -64,7 +65,7 @@ func TestUC_LCK_01_MutualExclusionAndRelease(t *testing.T) {
 
 func TestUC_LCK_02_TTLExpirationAndMonotonicFencingToken(t *testing.T) {
 	clk := ucharness.NewDefaultClock()
-	locker := lock.NewMemory(lock.WithClock(clk.Now))
+	locker := lock.NewMemory(lock.WithClock(clk))
 	ctx := context.Background()
 
 	// Downstream resource enforcing monotonic fencing tokens.
@@ -139,11 +140,11 @@ func TestUC_LCK_02_TTLExpirationAndMonotonicFencingToken(t *testing.T) {
 func TestUC_LCK_05_PostgresAdvisoryLockMutualExclusionAndPrefixIsolation(t *testing.T) {
 	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
 		clk := ucharness.NewDefaultClock()
-		l1, err := pglock.New(env.DB, pglock.WithKeyPrefix("appA"), pglock.WithClock(clk.Now))
+		l1, err := pglock.New(env.DB, pglock.WithKeyPrefix("appA"), pglock.WithClock(clk))
 		if err != nil {
 			t.Fatalf("pglock.New(appA): %v", err)
 		}
-		l2, err := pglock.New(env.DB, pglock.WithKeyPrefix("appB"), pglock.WithClock(clk.Now))
+		l2, err := pglock.New(env.DB, pglock.WithKeyPrefix("appB"), pglock.WithClock(clk))
 		if err != nil {
 			t.Fatalf("pglock.New(appB): %v", err)
 		}
@@ -182,20 +183,28 @@ func TestUC_LCK_05_PostgresAdvisoryLockMutualExclusionAndPrefixIsolation(t *test
 }
 
 type failRenewLease struct {
-	token  string
-	fence  uint64
-	calls  atomic.Int64
-	failAt int64
-	err    error
+	token   string
+	fence   uint64
+	calls   atomic.Int64
+	failAt  int64
+	err     error
+	renewed chan int64
 }
 
 func (l *failRenewLease) Key() string                   { return "auto-key" }
 func (l *failRenewLease) Token() string                 { return l.token }
 func (l *failRenewLease) FencingToken() uint64          { return l.fence }
-func (l *failRenewLease) ExpiresAt() time.Time          { return time.Now().Add(time.Minute) }
+func (l *failRenewLease) ExpiresAt() time.Time          { return time.Time{} }
 func (l *failRenewLease) Release(context.Context) error { return nil }
 func (l *failRenewLease) Renew(context.Context, time.Duration) error {
-	if l.calls.Add(1) >= l.failAt {
+	n := l.calls.Add(1)
+	if l.renewed != nil {
+		select {
+		case l.renewed <- n:
+		default:
+		}
+	}
+	if n >= l.failAt {
 		return l.err
 	}
 	return nil
@@ -203,31 +212,60 @@ func (l *failRenewLease) Renew(context.Context, time.Duration) error {
 
 func TestUC_LCK_03_AutoRenewExtendsLeaseAndNotifiesLostChannelOnError(t *testing.T) {
 	t.Run("happy-auto-renew-keeps-memory-lease-alive-past-initial-ttl", func(t *testing.T) {
-		locker := lock.NewMemory()
-		lease, err := locker.Acquire(context.Background(), "renew:job", 60*time.Millisecond)
+		clk := ucharness.NewSentinelClock()
+		locker := lock.NewMemory(lock.WithClock(clk))
+		lease, err := locker.Acquire(context.Background(), "renew:job", 60*time.Second)
 		if err != nil {
 			t.Fatalf("Acquire: %v", err)
 		}
-		stop, lost := lock.StartAutoRenew(context.Background(), lease, 60*time.Millisecond, 15*time.Millisecond)
-		time.Sleep(100 * time.Millisecond)
-		select {
-		case err := <-lost:
-			t.Fatalf("unexpected lost error while renewing: %v", err)
-		default:
+		stop, lost := lock.StartAutoRenew(context.Background(), lease, 60*time.Second, 15*time.Second, lock.WithRenewClock(clk))
+		if err := clk.WaitForWaiters(t.Context(), 1); err != nil {
+			t.Fatalf("WaitForWaiters: %v", err)
 		}
-		// Another caller still cannot acquire while AutoRenew holds it.
-		if _, err := locker.Acquire(context.Background(), "renew:job", 60*time.Millisecond); !errors.Is(err, lock.ErrNotAcquired) {
+		prevExp := lease.ExpiresAt()
+		for i := 0; i < 5; i++ {
+			clk.Advance(15 * time.Second)
+			for !lease.ExpiresAt().After(prevExp) {
+				select {
+				case err := <-lost:
+					t.Fatalf("unexpected lost error while renewing: %v", err)
+				case <-t.Context().Done():
+					t.Fatalf("timed out waiting for auto-renew #%d", i+1)
+				default:
+					runtime.Gosched()
+				}
+			}
+			prevExp = lease.ExpiresAt()
+		}
+		// Another caller still cannot acquire while AutoRenew holds it (now past initial 60s TTL).
+		if _, err := locker.Acquire(context.Background(), "renew:job", 60*time.Second); !errors.Is(err, lock.ErrNotAcquired) {
 			t.Fatalf("competing Acquire err = %v, want ErrNotAcquired", err)
 		}
 		stop()
+		for err := range lost {
+			if err != nil {
+				t.Fatalf("unexpected lost error on stop: %v", err)
+			}
+		}
 		_ = lease.Release(context.Background())
 	})
 
 	t.Run("negative-renew-failure-delivers-error-on-lost-channel", func(t *testing.T) {
+		clk := ucharness.NewSentinelClock()
 		errLost := errors.New("lease-expired")
-		fl := &failRenewLease{token: "t1", fence: 1, failAt: 2, err: errLost}
-		stop, lost := lock.StartAutoRenew(context.Background(), fl, 50*time.Millisecond, 10*time.Millisecond)
+		fl := &failRenewLease{token: "t1", fence: 1, failAt: 2, err: errLost, renewed: make(chan int64, 4)}
+		stop, lost := lock.StartAutoRenew(context.Background(), fl, 50*time.Second, 10*time.Second, lock.WithRenewClock(clk))
 		defer stop()
+		if err := clk.WaitForWaiters(t.Context(), 1); err != nil {
+			t.Fatalf("WaitForWaiters: %v", err)
+		}
+		clk.Advance(10 * time.Second)
+		select {
+		case <-fl.renewed:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first renewal")
+		}
+		clk.Advance(10 * time.Second)
 		select {
 		case got := <-lost:
 			if !errors.Is(got, errLost) {
@@ -239,54 +277,78 @@ func TestUC_LCK_03_AutoRenewExtendsLeaseAndNotifiesLostChannelOnError(t *testing
 	})
 
 	t.Run("boundary-stop-cancels-renew-loop-cleanly", func(t *testing.T) {
+		clk := ucharness.NewSentinelClock()
 		fl := &failRenewLease{token: "t2", fence: 2, failAt: 1000, err: errors.New("unused")}
-		stop, lost := lock.StartAutoRenew(context.Background(), fl, 50*time.Millisecond, 10*time.Millisecond)
+		stop, lost := lock.StartAutoRenew(context.Background(), fl, 50*time.Second, 10*time.Second, lock.WithRenewClock(clk))
+		if err := clk.WaitForWaiters(t.Context(), 1); err != nil {
+			t.Fatalf("WaitForWaiters: %v", err)
+		}
 		stop()
+		for range lost {
+		}
 		before := fl.calls.Load()
-		time.Sleep(30 * time.Millisecond)
-		if fl.calls.Load() > before+1 {
+		clk.Advance(100 * time.Second)
+		if fl.calls.Load() != before {
 			t.Fatalf("renew continued after stop: %d -> %d", before, fl.calls.Load())
 		}
-		_ = lost
 	})
 }
 
 func TestUC_LCK_04_AcquireWaitBoundedByContextDeadline(t *testing.T) {
-	locker := lock.NewMemory()
+	clk := ucharness.NewSentinelClock()
+	locker := lock.NewMemory(lock.WithClock(clk))
 
 	t.Run("negative-held-lock-times-out-at-ctx-deadline", func(t *testing.T) {
-		held, err := locker.Acquire(context.Background(), "wait:key", 5*time.Second)
+		held, err := locker.Acquire(context.Background(), "wait:key", 5*time.Minute)
 		if err != nil {
 			t.Fatalf("Acquire: %v", err)
 		}
 		defer func() { _ = held.Release(context.Background()) }()
 
-		wctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		wctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
-		if _, err := lock.AcquireWait(wctx, locker, "wait:key", time.Second, lock.WithRetryInterval(10*time.Millisecond), lock.WithMaxRetryInterval(20*time.Millisecond)); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := lock.AcquireWait(wctx, locker, "wait:key", time.Minute,
+			lock.WithRetryInterval(5*time.Second),
+			lock.WithMaxRetryInterval(10*time.Second),
+			lock.WithWaitClock(clk),
+		); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("AcquireWait timeout err = %v, want DeadlineExceeded", err)
 		}
 	})
 
 	t.Run("happy-acquires-once-holder-releases-before-deadline", func(t *testing.T) {
-		held, _ := locker.Acquire(context.Background(), "wait:rel", 5*time.Second)
-		go func() {
-			time.Sleep(25 * time.Millisecond)
-			_ = held.Release(context.Background())
-		}()
-		wctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		got, err := lock.AcquireWait(wctx, locker, "wait:rel", time.Second, lock.WithRetryInterval(5*time.Millisecond))
+		held, err := locker.Acquire(context.Background(), "wait:rel", 5*time.Minute)
 		if err != nil {
-			t.Fatalf("AcquireWait after release: %v", err)
+			t.Fatalf("Acquire held: %v", err)
 		}
-		_ = got.Release(context.Background())
+		type waitRes struct {
+			lease lock.Lease
+			err   error
+		}
+		resCh := make(chan waitRes, 1)
+		go func() {
+			got, err := lock.AcquireWait(t.Context(), locker, "wait:rel", time.Minute,
+				lock.WithRetryInterval(5*time.Second),
+				lock.WithWaitClock(clk),
+			)
+			resCh <- waitRes{lease: got, err: err}
+		}()
+		if err := clk.WaitForWaiters(t.Context(), 1); err != nil {
+			t.Fatalf("WaitForWaiters: %v", err)
+		}
+		if err := held.Release(context.Background()); err != nil {
+			t.Fatalf("Release held: %v", err)
+		}
+		clk.Advance(5 * time.Second)
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("AcquireWait after release: %v", res.err)
+		}
+		_ = res.lease.Release(context.Background())
 	})
 
 	t.Run("boundary-invalid-key-fails-immediately-without-waiting", func(t *testing.T) {
-		wctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if _, err := lock.AcquireWait(wctx, locker, "", time.Second); !errors.Is(err, lock.ErrInvalid) {
+		if _, err := lock.AcquireWait(t.Context(), locker, "", time.Minute, lock.WithWaitClock(clk)); !errors.Is(err, lock.ErrInvalid) {
 			t.Fatalf("AcquireWait(empty key) err = %v, want ErrInvalid", err)
 		}
 	})

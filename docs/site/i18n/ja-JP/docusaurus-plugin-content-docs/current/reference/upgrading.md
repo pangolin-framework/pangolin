@@ -8,7 +8,22 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.7.0** 正式リリースに対応しています（公開済みの `v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.7.1** 正式リリースに対応しています（公開済みの `v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.7.1` へのアップグレード：統一 DI クロック（`kernel/clock`）・迂回防止ガードレール・`retract v0.7.0`
+
+:::tip[New in v0.7.1]
+`v0.7.1` は `v0.7.0` を正式に置き換えます（初期タグ移動による `sum.golang.org` 不整合解消のため、ルートおよび全 4 公開サブモジュールの `go.mod` に `retract v0.7.0` を記載）。統一 DI 注入クロック **`kernel/clock`**（`Clock`／`TimerClock`／`System()`／`*Fake`）とホスト組み込み Singleton 自動注入、`events/postgres`・`platform/jobs/postgres` の全 23 箇所の SQL `now()` パラメータ化、**`tools/archguard`** の 5 つのクロック迂回防止ルール、および厳格な 2 段階リリース pre-push ハードロックを追加しました。新規 DB マイグレーションはありません。
+:::
+
+| 領域 | `v0.7.1` の主な変更点 | アップグレード時の注意 |
+|---|---|---|
+| **統一 DI クロック**（`kernel/clock`、`kernel/di`、`kernel/module`、`kernel/runtime`、`kernel/app`） | 依存ゼロの `kernel/clock`（`Clock`／`TimerClock`／`System()`／`*Fake`／`NewSentinelFake()`／`clock.Func`）を新設。`kernel/runtime` が `ProvideBuiltIn` により `clock.Clock` と `clock.TimerClock` をホスト組み込み Singleton として自動登録（`app.WithClock`／`runtime.Options.Clock`）し、`DependsOn` 不要で全モジュールコンストラクタへ注入可能 | 従来 `WithClock(fn)` や `Config.Clock` に `func() time.Time` を渡していた箇所は、`clock.Clock` または `clock.Func(fn)` へ変更してください |
+| **実時間直書き・SQL `now()` の全面撤廃**（`events/*`、`platform/*`、`persistence/*`、`security/*`、`modules/*`、`observability`） | 既存 30 箇所のクロックオプションを `clock.Clock` へ統一し、未対応だった 17 コンポーネントにもクロック注入を追加。`events/postgres`（14 箇所）・`platform/jobs/postgres`（9 箇所）の DML `now()` をすべて `s.clock.Now().UTC()` 引数化 | DB マイグレーション不要。`*clock.Fake`／`clock.NewSentinelFake()` により `time.Sleep` ゼロで期限・リースを検証可能 |
+| **静的クロック迂回防止ルール**（`tools/archguard`、`internal/scaffold`） | 5 ルール（`CLOCK_NO_DIRECT_WALL_CLOCK`、`CLOCK_NO_DIRECT_SLEEP_OR_TIMER`、`CLOCK_NO_INLINE_SYSTEM_CLOCK`、`CLOCK_NO_SQL_WALL_CLOCK`、`TEST_NO_WALL_CLOCK_WAIT`）およびネストされた Go サブモジュールの動的検出を追加。`pangolin new` で既定有効 | 実 OS タイムアウトや実ブローカー I/O 待機には `//archguard:allow-wall-clock reason=...` または `//archguard:allow-test-wait reason=...` を明記 |
+| **Go Module Retract と 2 段階リリースロック** | ルートおよび全 4 公開サブモジュールで `retract v0.7.0` を宣言。`.githooks/pre-push` でリリースタグの削除・移動、`main` とタグの同時 push、3 タグ超の同時 push を機械的に禁止 | 取り下げ済みの `v0.7.0` ではなく `@v0.7.1` を指定してください |
 
 ---
 
@@ -92,8 +107,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.7.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.7.1` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

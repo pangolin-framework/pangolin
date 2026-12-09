@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 )
 
@@ -227,10 +227,16 @@ type ConfigKeySpec struct {
 // "base64:", "hex:", or raw base64url/std base64) from r and returns a read-only
 // StaticStore. Missing required keys fail closed with ErrKeyNotFound.
 func LoadStaticStoreFromConfig(r config.Reader, specs ...ConfigKeySpec) (*StaticStore, error) {
+	return LoadStaticStoreFromConfigWithClock(r, nil, specs...)
+}
+
+// LoadStaticStoreFromConfigWithClock behaves like LoadStaticStoreFromConfig
+// using clk for key CreatedAt timestamps (nil defaults to clock.System()).
+func LoadStaticStoreFromConfigWithClock(r config.Reader, clk clock.Clock, specs ...ConfigKeySpec) (*StaticStore, error) {
 	if r == nil {
 		return nil, fmt.Errorf("%w: nil config.Reader", ErrInvalid)
 	}
-	now := time.Now().UTC()
+	now := clock.Effective(clk).Now().UTC()
 	keys := make([]Key, 0, len(specs))
 	for _, spec := range specs {
 		rawStr, ok := r.Lookup(spec.ConfigKey)

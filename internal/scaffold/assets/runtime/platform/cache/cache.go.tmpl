@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -77,18 +78,35 @@ type Memory struct {
 	mu                   sync.Mutex
 	application, version string
 	capacity             int
-	now                  func() time.Time
+	clock                clock.Clock
 	entries              map[string]entry
 	flights              map[string]*flight
 	stats                Stats
 	publisher            Publisher
 }
 
+func (m *Memory) now() time.Time { return clock.Effective(m.clock).Now().UTC() }
+
+// SetClock overrides the clock used for TTL checks on Memory.
+func (m *Memory) SetClock(c clock.Clock) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.clock = clock.Effective(c)
+	m.mu.Unlock()
+}
+
 func NewMemory(application, version string, capacity int, publishers ...Publisher) (*Memory, error) {
+	return NewMemoryWithClock(application, version, capacity, nil, publishers...)
+}
+
+// NewMemoryWithClock constructs an in-memory Store using clk for TTL checks.
+func NewMemoryWithClock(application, version string, capacity int, clk clock.Clock, publishers ...Publisher) (*Memory, error) {
 	if strings.TrimSpace(application) != application || application == "" || strings.TrimSpace(version) != version || version == "" || capacity < 1 || len(publishers) > 1 || len(publishers) == 1 && publishers[0] == nil {
 		return nil, ErrInvalid
 	}
-	m := &Memory{application: application, version: version, capacity: capacity, now: time.Now, entries: map[string]entry{}, flights: map[string]*flight{}}
+	m := &Memory{application: application, version: version, capacity: capacity, clock: clock.Effective(clk), entries: map[string]entry{}, flights: map[string]*flight{}}
 	if len(publishers) == 1 {
 		m.publisher = publishers[0]
 	}

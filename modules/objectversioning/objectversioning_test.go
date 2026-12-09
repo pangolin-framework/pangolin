@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
 	ovdb "github.com/pangolin-framework/pangolin/modules/objectversioning/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -162,7 +163,7 @@ func TestServiceCommitPublishRestoreAsOfAndProtectedPrune(t *testing.T) {
 
 	baseTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	curTime := baseTime
-	svc, err := objectversioning.NewService(st, objectversioning.WithClock(func() time.Time { return curTime }))
+	svc, err := objectversioning.NewService(st, objectversioning.WithClock(clock.Func(func() time.Time { return curTime })))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +482,7 @@ func TestV051AuditRegressionsObjectVersioning(t *testing.T) {
 	st, cleanup := openStore(t)
 	defer cleanup()
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	svc, _ := objectversioning.NewService(st, objectversioning.WithClock(func() time.Time { return now }))
+	svc, _ := objectversioning.NewService(st, objectversioning.WithClock(clock.Func(func() time.Time { return now })))
 
 	// OV-1: Two scopes in the same tenant with identical (object_type, object_id) are strictly isolated!
 	org1Ctx := orgScopedCtx(t, "t1", "org-1")
@@ -528,7 +529,7 @@ func TestV051AuditRegressionsObjectVersioning(t *testing.T) {
 
 	// Tiered duration overflow: KeepAllFor + KeepDailyFor would overflow int64 if added directly!
 	curTime := now.Add(-48 * time.Hour)
-	svcTime, _ := objectversioning.NewService(st, objectversioning.WithClock(func() time.Time { return curTime }))
+	svcTime, _ := objectversioning.NewService(st, objectversioning.WithClock(clock.Func(func() time.Time { return curTime })))
 	_, _, _ = svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "ovf", State: map[string]any{"v": 1}})
 	curTime = now
 	_, _, _ = svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "ovf", State: map[string]any{"v": 2}})
@@ -542,7 +543,7 @@ func TestV051AuditRegressionsObjectVersioning(t *testing.T) {
 	r1, _, _ := svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "race", State: map[string]any{"v": 1}})
 	_, _, _ = svcTime.Commit(org1Ctx, objectversioning.CommitRequest{ObjectType: "doc", ObjectID: "race", State: map[string]any{"v": 2}})
 	racerStore := &pinBeforeDeleteStore{Store: st, targetID: r1.ID}
-	racerSvc, _ := objectversioning.NewService(racerStore, objectversioning.WithClock(func() time.Time { return now }))
+	racerSvc, _ := objectversioning.NewService(racerStore, objectversioning.WithClock(clock.Func(func() time.Time { return now })))
 	hookCalled := false
 	repRace, err := racerSvc.Prune(org1Ctx, "doc", "race", objectversioning.KeepLast(1), func(context.Context, objectversioning.Version) error {
 		hookCalled = true

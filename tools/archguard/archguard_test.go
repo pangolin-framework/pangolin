@@ -116,9 +116,15 @@ func TestFrameworkRepositorySelfCheck(t *testing.T) {
 		t.Fatalf("abs: %v", err)
 	}
 	violations, err := archguard.Check(archguard.Config{
-		RootDir:    repoRoot,
-		ModulePath: "github.com/pangolin-framework/pangolin",
-		SkipDirs:   []string{"docs"},
+		RootDir:                    repoRoot,
+		ModulePath:                 "github.com/pangolin-framework/pangolin",
+		SkipDirs:                   []string{"docs"},
+		EnforceClockDiscipline:     true,
+		EnforceTestClockDiscipline: true,
+		AllowWallClockDirs: []string{
+			"examples/bookstore/infrastructure",
+			"tests/usecases/internal/ucharness",
+		},
 		AllowRawSQLDirs: append(archguard.DefaultAllowRawSQLDirs(),
 			"examples",
 			"events/postgres",
@@ -139,6 +145,34 @@ func TestFrameworkRepositorySelfCheck(t *testing.T) {
 			lines = append(lines, v.String())
 		}
 		t.Fatalf("framework archguard self-check found violations:\n%s", strings.Join(lines, "\n"))
+	}
+
+	// Dynamically discover and self-check EVERY nested Go sub-module (no hardcoded list).
+	submods, err := archguard.DiscoverNestedGoModules(repoRoot, "examples")
+	if err != nil {
+		t.Fatalf("DiscoverNestedGoModules: %v", err)
+	}
+	if len(submods) == 0 {
+		t.Fatal("expected at least one nested framework Go sub-module")
+	}
+	for _, rel := range submods {
+		subRoot := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		subViolations, err := archguard.Check(archguard.Config{
+			RootDir:                    subRoot,
+			EnforceClockDiscipline:     true,
+			EnforceTestClockDiscipline: true,
+			AllowRawSQLDirs:            []string{"."},
+		})
+		if err != nil {
+			t.Fatalf("sub-module archguard %s failed: %v", rel, err)
+		}
+		if len(subViolations) > 0 {
+			var lines []string
+			for _, v := range subViolations {
+				lines = append(lines, v.String())
+			}
+			t.Fatalf("sub-module %s archguard self-check found violations:\n%s", rel, strings.Join(lines, "\n"))
+		}
 	}
 }
 

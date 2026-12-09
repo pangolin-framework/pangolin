@@ -14,11 +14,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 type Server struct {
 	issuer string
+	Clock  clock.Clock
 	mu     sync.RWMutex
 	key    *rsa.PrivateKey
 	old    *rsa.PublicKey
@@ -81,7 +83,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	header, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": fmt.Sprint(s.kid)})
-	now := time.Now().Unix()
+	now := clock.Effective(s.Clock).Now().Unix()
 	claims, _ := json.Marshal(map[string]any{"iss": s.issuer, "aud": "pangolin-bookstore", "sub": request.Subject, "tenant_id": request.TenantID, "iat": now, "exp": now + 300})
 	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	digest := sha256.Sum256([]byte(unsigned))

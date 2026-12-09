@@ -355,6 +355,16 @@ panGOlin-framework 跨層傳遞請求／操作情境狀態（Identity、Tenant�
 - **不可變 Copy-on-Write 巢狀鏈模型**：`ambient.Var[T]` 底層維護不可變單向鏈結（`frame[T]{value, present, outer, depth}`），**零共享可變狀態、零計數器**。呼叫 `With`／`Clear`／`Scope`／`ScopeResult` 只會衍生新的 `context.Context`，絕不回寫父節點，使多個 goroutine 可同時從同一個父 context 安全衍生各自獨立的子範圍（例如平行 `uow.RequiresNew`）。
 - **套件私有防偽造與封閉清除契約**：每次 `ambient.New[T]()` 配置獨立且非零大小的未匯出指標鍵，消除字串鍵碰撞；各擁有者套件將 `Var[T]` 宣告為 package-private，只透過受控公開 API 讀寫，確保外部程式碼與 DTO 無法偽造安全或生命週期狀態。封閉介面 `ambient.Slot`（僅由 `*Var[T]` 實作）供 `uow.Detach` 與 `RequiresNew` 清除交易綁定的資源槽位，而不接受任意 context 改寫回呼。
 
+<a id="s-3.5"></a>
+
+### 3.5 可 DI 注入統一時鐘（`kernel/clock`）與反繞過契約
+
+panGOlin-framework 全倉生產程式碼與生成專案對時間來源、計時器與可取消等待的使用統一收斂至零框架內部依賴的 `kernel/clock`（詳見 [ADR15](../docs/adr/ADR15-injectable-clock-and-enforcement.md)）：
+
+- **雙層介面**：`clock.Clock`（單方法 `Now() time.Time`）供一般時間戳元件注入；`clock.TimerClock`（內嵌 `Clock`，提供 `NewTimer`、`NewTicker`、`AfterFunc`、`Sleep(ctx, d)`）供排程、鎖續約、退避重試與工作協調使用。`clock.System()` 為生產單例，`*clock.Fake`（含 `clock.NewSentinelFake()` 2099 哨兵年）提供執行緒安全確定性模擬。
+- **Host 內建 Singleton DI 自動注入**：`kernel/runtime` 透過 `module.Composition.ProvideBuiltIn` 於 `Start`／`StartRoot` 自動註冊 `clock.Clock` 與 `clock.TimerClock`（可由 `runtime.Options.Clock`／`app.WithClock` 或具審計理由的 `Replace`/`ReplaceContract` 覆寫），所有模組建構子無需宣告 `DependsOn` 即可直接注入。
+- **反繞過靜態與執行期強制**：業務與框架生產程式碼禁止直接呼叫 `time.Now`/`time.Since`/`time.Until`/`time.Sleep`/`time.After`/`time.NewTimer`/`time.NewTicker`、禁止在業務函式內私建 `clock.System()`、禁止於 DML SQL 硬寫 `NOW()`／`CURRENT_TIMESTAMP`；測試套件禁止以未標註牆鐘 `time.Sleep` 等待非逾時業務行為。上述不變條件由 `tools/archguard`（`EnforceClockDiscipline`／`EnforceTestClockDiscipline`）跨根模組與動態發現的嵌套 Go 子模組機械式把關。
+
 <a id="s-4"></a>
 
 ## 4. DDD 業務模型與模組邊界

@@ -34,13 +34,13 @@ func TestUC_JRN_07_CLIDeviceClientAuthAPIKeyRateLimitAndRevocation(t *testing.T)
 	devSvc, err := deviceauth.NewService(deviceauth.Config{
 		Store: devStore, ApprovalBaseURL: "https://app.example.com/device",
 		RegistrationTTL: 5 * time.Minute, ChallengeTTL: time.Minute, ReplayWindow: 30 * time.Second,
-		MaxBodyBytes: 64 * 1024, MaxConfirmAttempts: 3, Clock: clk.Now,
+		MaxBodyBytes: 64 * 1024, MaxConfirmAttempts: 3, Clock: clk,
 	})
 	if err != nil {
 		t.Fatalf("deviceauth.NewService: %v", err)
 	}
 	akStore, _ := apikeydb.NewStore(env.DB, env.Dialect)
-	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, Clock: clk.Now})
+	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, Clock: clk})
 	if err != nil {
 		t.Fatalf("apikey.NewService: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestUC_JRN_07_CLIDeviceClientAuthAPIKeyRateLimitAndRevocation(t *testing.T)
 	rlStore := ratelimit.NewMemoryStore()
 	limiter, err := ratelimit.NewEngine(rlStore, []ratelimit.Rule{
 		{Name: "per-tenant", Dimension: ratelimit.DimensionTenant, Algorithm: ratelimit.FixedWindow, Limit: 2, Window: time.Minute},
-	}, ratelimit.WithClock(clk.Now))
+	}, ratelimit.WithClock(clk))
 	if err != nil {
 		t.Fatalf("ratelimit.NewEngine: %v", err)
 	}

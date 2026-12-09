@@ -26,6 +26,7 @@ import (
 	"time"
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -200,16 +201,16 @@ type memoryStateStore struct {
 	tickets           map[string]LinkTicket
 	maxPendingStates  int
 	maxPendingTickets int
-	clock             func() time.Time
+	clock             clock.Clock
 }
 
-func newMemoryStateStore(maxStates, maxTickets int, clock func() time.Time) *memoryStateStore {
+func newMemoryStateStore(maxStates, maxTickets int, c clock.Clock) *memoryStateStore {
 	return &memoryStateStore{
 		states:            map[string]AuthState{},
 		tickets:           map[string]LinkTicket{},
 		maxPendingStates:  maxStates,
 		maxPendingTickets: maxTickets,
-		clock:             clock,
+		clock:             clock.Effective(c),
 	}
 }
 
@@ -227,7 +228,7 @@ func (m *memoryStateStore) pruneLocked(now time.Time) {
 }
 
 func (m *memoryStateStore) PutState(_ context.Context, state string, val AuthState) error {
-	now := m.clock().UTC()
+	now := clock.Effective(m.clock).Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
@@ -247,7 +248,7 @@ func (m *memoryStateStore) TakeState(_ context.Context, state string) (AuthState
 }
 
 func (m *memoryStateStore) PutTicket(_ context.Context, ticket string, val LinkTicket) error {
-	now := m.clock().UTC()
+	now := clock.Effective(m.clock).Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
@@ -259,7 +260,7 @@ func (m *memoryStateStore) PutTicket(_ context.Context, ticket string, val LinkT
 }
 
 func (m *memoryStateStore) PeekTicket(_ context.Context, ticket string) (LinkTicket, bool, error) {
-	now := m.clock().UTC()
+	now := clock.Effective(m.clock).Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
@@ -302,7 +303,7 @@ type Config struct {
 	AllowLoopback bool
 	// AllowInsecureLoopbackForTesting permits HTTP and HTTPS loopback URLs in tests.
 	AllowInsecureLoopbackForTesting bool
-	Clock                           func() time.Time
+	Clock                           clock.Clock
 }
 
 // Service orchestrates OIDC Auth-Code + PKCE login, dynamic provider
@@ -329,9 +330,7 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.MaxPendingTickets <= 0 {
 		cfg.MaxPendingTickets = defaultMaxPendingTickets
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	cfg.Clock = clock.Effective(cfg.Clock)
 	pol := networkPolicy{
 		allowPrivateNetworks:  cfg.AllowPrivateNetworks,
 		allowLoopbackHTTPS:    cfg.AllowLoopback,
@@ -507,7 +506,7 @@ func (s *Service) httpClientFor(ctx context.Context, p ProviderConfig) (*http.Cl
 	return s.cfg.HTTPClient, func() {}, nil
 }
 
-func (s *Service) now() time.Time { return s.cfg.Clock().UTC() }
+func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
 
 func providerSecretAAD(tenantID, providerID string) []byte {
 	return []byte("oidc:client_secret:" + tenantID + ":" + providerID)

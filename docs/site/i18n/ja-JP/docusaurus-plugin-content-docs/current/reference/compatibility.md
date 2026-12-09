@@ -1,18 +1,18 @@
 ---
 title: 機能互換性とサポート境界
-description: panGOlin v0.7.0 で検証済み・提供済みの全機能、3 DB プラットフォーム中立化範囲、ツールチェーンバージョン、および未対応の明確な境界を一覧化します。
+description: panGOlin v0.7.1 で検証済み・提供済みの全機能、3 DB プラットフォーム中立化範囲、ツールチェーンバージョン、および未対応の明確な境界を一覧化します。
 ---
 
-本ページは **panGOlin Framework v0.7.0** 正式リリースに対応しています（リリース済みの `v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` 互換性マトリクスは上部バージョンメニューの **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています）。本番プロジェクトへ各機能を導入する前に、下表で実際のサポート境界をご確認ください。
+本ページは **panGOlin Framework v0.7.1** 正式リリースに対応しています（リリース済みの `v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` 互換性マトリクスは上部バージョンメニューの **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています。`v0.7.0` は `retract` され `v0.7.1` に置き換えられました）。本番プロジェクトへ各機能を導入する前に、下表で実際のサポート境界をご確認ください。
 
 ---
 
 ## 1. コアおよびプラットフォーム機能マトリクス
 
-| 機能モジュール | v0.7.0 提供・検証済み ✅ | 導入前に必ず確認すべき明確な境界 ⚠️ |
+| 機能モジュール | v0.7.1 提供・検証済み ✅ | 導入前に必ず確認すべき明確な境界 ⚠️ |
 |---|---|---|
 | **モジュールとライフサイクル** | ルート型依存 DAG、安定トポロジカルソート、3 段階 Configure、グレースフルシャットダウン Drain、`kernel/vfs` リソースオーバーレイ | 実行時の動的モジュールホットスワップは意図的に非対応 |
-| **依存性注入（DI）** | コンストラクタ自動解決、`AddSingleton`／`AddTransient`／`AddOperation`、ジェネリック `Resolve[T]`、`rt.OpenScope`、モジュール間 `Export` と明示的 `Replace` 記録 | Singleton は Operation スコープのサービスを保持不可。コンストラクタは具象型を返す必要あり |
+| **依存性注入（DI）とクロック（Clock DI）** | コンストラクタ自動解決、`AddSingleton`／`AddTransient`／`AddOperation`、ジェネリック `Resolve[T]`、`rt.OpenScope`、モジュール間 `Export` と明示的 `Replace` 記録；`kernel/clock` 2 層インターフェース（`Clock`／`TimerClock`／`System()`／`*Fake`／`NewSentinelFake()`）を Runtime 組み込み Singleton として自動注入 | Singleton は Operation スコープのサービスを保持不可。コンストラクタは具象型を返す必要あり。業務コードおよび SQL DML での直接 `time.Now()`／`time.Sleep()`／`NOW()` は禁止 |
 | **起動設定（Config）** | `defaults < file < environment < cli` マージ、`EnvSource` 命名スタイル、必須／URL バリデーション | ファイルと環境変数の読み込みはアプリのエントリポイントで明示的にマッピング |
 | **ユニットオブワーク（UOW）** | `application.CommandResult`／`QueryResult`、`Required`／`RequiresNew`、3 種類の分離レベル、Deadline、`UOW_COMMIT_UNKNOWN`、完了コールバック | 非トランザクション書き込み、Savepoint、Suppress、クロス DB アトミックコミット、暗黙リトライは非対応 |
 | **Entity-First と中立データアクセス** | `domain` 能力インターフェース、ジェネリック `persistence/datafilter`、`EntityMeta[T]`、`DialectFromConfig`、`persistence/seed`、`persistence/database` が **PostgreSQL・MySQL・SQLite** を完全サポート | エンジン差は組み立て時に `database.Admit` で誠実に検査（MySQL / SQLite にネイティブ `FORCE RLS` は無く、SQLite はトランザクション単位 ReadOnly 非対応）。`pangolin new` 雛形は既定で PostgreSQL 構成 |
@@ -24,7 +24,7 @@ description: panGOlin v0.7.0 で検証済み・提供済みの全機能、3 DB �
 | **DB マイグレーション** | `migration.New(db, dialect, ...)` + Goose で **PostgreSQL（Advisory Lock）・MySQL（`GET_LOCK`）・SQLite** を完全サポート。全 29 永続プラットフォームモジュールの `MigrationsFor(engine)`（`v0.7.0` 追加マイグレーション `4910001`–`4910004` 含む）と API 起動時読み取り専用互換性チェックを提供 | デプロイ用ロールと API ロールは最小権限で分離必須。API 起動時に DDL を自動実行することは厳禁 |
 | **イベントとリアルタイム通信** | バージョン管理 Registry、Local FIFO Bus、中立 `events/database`（**PostgreSQL / MySQL / SQLite** Outbox / Inbox）と `events/postgres`（PG GUC 許可スロット付）、リース fencing、NATS JetStream、オプション SignalR リアルタイム通信 | At-least-once 配信のため外部副作用には安定した冪等キーが必要。`--realtime` プロジェクトは別途 Outbox Worker が必須。DB Trigger 許可スロットは `events/postgres` 専用。他ブローカーアダプタは未提供 |
 | **永続的バックグラウンドジョブと Cron** | 中立 `platform/jobs/database`（**PostgreSQL / MySQL / SQLite**）と `platform/jobs/postgres`。単発／遅延 Job、純粋 stdlib 5 フィールド Cron（タイムゾーン／DST／Misfire／Per-Tenant 分離／リーダー選出重複防止）、バージョン Registry、リース、キャンセル、有界リトライ、同一トランザクション Audit リプレイ | At-least-once 実行（Handler の冪等化が必須）。秒単位 6 フィールドや非標準方言は意図的に非対応 |
-| **可観測性と運用** | OpenTelemetry 明示注入、マスク済み JSON Logs、`/livez`／`/readyz`、DB レベル有界バックプレッシャーと `QUEUE_PRESSURE` アラート、`tools/archguard` 静的ガードレール（`PERMISSION_UNDEFINED`・`I18N_KEY_MISSING` 含む） | Exporter／Sampling／Retention はアプリ側で設定。Metrics に無界の Tenant／Org Labels を付与することは禁止 |
+| **可観測性と運用** | OpenTelemetry 明示注入、マスク済み JSON Logs、`/livez`／`/readyz`、DB レベル有界バックプレッシャーと `QUEUE_PRESSURE` アラート、`tools/archguard` 静的ガードレール（`PERMISSION_UNDEFINED`・`I18N_KEY_MISSING` および 5 つのクロック迂回防止ルールを含む） | Exporter／Sampling／Retention はアプリ側で設定。Metrics に無界の Tenant／Org Labels を付与することは禁止 |
 | **設定・Editions・キャッシュ・分散ロック** | 5〜7 層 Settings（3DB 暗号化／ロック／解決チェーン／クロスノード再読込）、`platform/features` Editions／Plans + HTTP API、`platform/cache`（`Typed[T]`・`HostResource`・`GetMany`/`SetMany`・`EphemeralStore`）、独立 `platform/cache/redis`（Lua 原子スクリプト + Cluster ハッシュタグ）、`platform/lock`（Memory／PostgreSQL Advisory Lock／Redis Lua + Fencing Token） | `Memory` バックエンドは単一プロセス専用。複数インスタンス構成では `platform/cache/redis` または `platform/lock/postgres` を注入 |
 | **レート制限・i18n・Blob・Webhooks・共有リンク** | `platform/ratelimit`（4 アルゴリズム + テナント TZ カレンダー窓 + 3 次元ログイン総当たり防御、Memory／Redis Lua 両対応）、`platform/i18n`（VFS JSON マージ + 3DB 上書き + テナントタイムゾーン）、`platform/blob`（Local + 独立 `platform/blob/s3` + 3DB クォータ＆孤立 GC）、`modules/webhook`（3DB + SSRF 防御 + 二重鍵ローテーション）、`modules/sharelink`（3DB ハッシュ共有リンク） | マルチノードのレート制限では NTP 時刻同期を推奨。`platform/blob/s3` と `platform/cache/redis` は独立 Go サブモジュール |
 | **ステートマシン・発番・タグ・バージョン管理** | `platform/statemachine`（+ 3DB 履歴 `4800001`）、`platform/sequence`（3DB アトミック採番 `4800002`／`4800009` + `CodeGenerator`）、`modules/serialnumber`（混合基数オドメーター + `OverflowTiers` + HTTP）、`modules/objecttags`（3DB `4800003` + HTTP + 独立 `modules/objecttags/sharelink` ブリッジ）、`modules/objectversioning`（3DB `4800004`／`4800010` + 正規化重複排除 + Diff/Reconcile + 独立 `modules/objectversioning/blob` ブリッジ） | オプションモジュール間連携は独立ブリッジパッケージに限定（`archguard` の `MODULE_BRIDGE_ISOLATION` で強制）。`ObjectVersioning` は明示的な `Commit`/`Publish`/`Restore` 時のみスナップショットを作成 |

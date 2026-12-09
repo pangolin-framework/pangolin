@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -62,6 +63,26 @@ func TestNewEnvelope(t *testing.T) {
 		env.CorrelationID != "corr-1" || env.CausationID != "cause-1" || env.Producer != "bookstore" || string(env.Payload) != `{"id":"b1"}` ||
 		env.TraceParent != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {
 		t.Fatalf("unexpected envelope: %+v", env)
+	}
+
+	// WithClock injects a deterministic clock (verified with sentinel 2099 time); nil clock falls back safely.
+	sentinel := clock.NewSentinelFake()
+	clockEnv, err := NewEnvelope(ctx, "bookstore", "book.created", 1, json.RawMessage(`{"id":"b-clk"}`),
+		WithCorrelationID("corr-clk"),
+		WithClock(sentinel),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clockEnv.OccurredAt.Equal(clock.SentinelTime) {
+		t.Fatalf("expected sentinel OccurredAt %v, got %v", clock.SentinelTime, clockEnv.OccurredAt)
+	}
+	nilClockEnv, err := NewEnvelope(ctx, "bookstore", "book.created", 1, json.RawMessage(`{"id":"b-nil"}`),
+		WithCorrelationID("corr-nil"),
+		WithClock(nil),
+	)
+	if err != nil || nilClockEnv.OccurredAt.IsZero() {
+		t.Fatalf("nil clock fallback failed: env=%+v err=%v", nilClockEnv, err)
 	}
 
 	// Inside active UOW: CorrelationID and CausationID auto-populate from uow.Current(ctx).ID().

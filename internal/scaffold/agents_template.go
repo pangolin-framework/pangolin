@@ -73,7 +73,11 @@ This project was scaffolded with **panGOlin Framework** (profile: «%s»).
    - «domain/» depends only on stdlib and pure domain primitives.
    - «application/» depends on domain/ports and «persistence/uow», never concrete DB drivers or HTTP adapters.
    - «archguard_test.go» runs automatically on «go test ./...» to enforce layer boundaries, UOW safety, and module contracts.
-5. **Idempotent seeding & verification**:
+5. **Always inject «kernel/clock.Clock» / «TimerClock» (NEVER call «time.Now» / «time.Sleep» / SQL «now()» directly)**:
+   - «kernel/runtime» provides «clock.Clock» and «clock.TimerClock» as built-in DI Singletons; accept «clk clock.Clock» in module constructors.
+   - Never call «time.Now», «time.Since», «time.Until», «time.Sleep», «time.NewTimer», «time.NewTicker», inline «clock.System()», or SQL «NOW()» / «CURRENT_TIMESTAMP» / «datetime('now')» in DML queries («archguard_test.go» fails CI immediately).
+   - In tests, inject «clock.NewFake(...)» / «clock.NewSentinelFake()» and advance virtual time instead of «time.Sleep».
+6. **Idempotent seeding & verification**:
    - Register module seeders with «persistence/seed.Runner» and run «pangolin seed --dry-run» before applying.
    - Run «go test ./...» and «pangolin doctor» before committing.
 `
@@ -96,7 +100,8 @@ Always read and follow `+"`AGENTS.md`"+` at the repository root before creating 
 2. **Never copy `+"`internal/`"+` for new domains**: `+"`internal/`"+` holds only the root starter demo (`+"`books`"+`). Prefer `+"`pangolin module add <name> --preset service`"+`.
 3. **Never export persistence adapters** (types from `+"`infrastructure/`"+` or `+"`database/`"+`, or any `+"`*Repository`"+` / `+"`*DAO`"+`) from `+"`Export(...)`"+`, and **never import another module's private subpackages** (`+"`infrastructure/`"+`, `+"`database/`"+`, `+"`internal/`"+`). Optional modules that are intentionally not registered must carry `+"`//archguard:allow-unregistered-module reason=...`"+`.
 4. **Always use `+"`persistence/uow`"+` + `+"`database.Current(ctx)`"+`** — never call `+"`sql.Open`"+`, `+"`pgxpool.New`"+`, or `+"`BeginTx`"+` in business modules.
-5. **Never delete, skip, or weaken `+"`archguard_test.go`"+`**. Run `+"`go test ./...`"+` and fix every reported `+"`archguard`"+` violation.
+5. **Always inject `+"`kernel/clock.Clock`"+` / `+"`TimerClock`"+`** — never call `+"`time.Now`"+`, `+"`time.Since`"+`, `+"`time.Until`"+`, `+"`time.Sleep`"+`, inline `+"`clock.System()`"+`, or SQL `+"`NOW()`"+`/`+"`CURRENT_TIMESTAMP`"+` directly; use `+"`clock.NewFake`"+` in tests.
+6. **Never delete, skip, or weaken `+"`archguard_test.go`"+`**. Run `+"`go test ./...`"+` and fix every reported `+"`archguard`"+` violation.
 `, projectName)
 }
 
@@ -110,15 +115,19 @@ import (
 )
 
 // TestArchitectureGuardrails enforces panGOlin layer purity, UOW boundaries,
+// injectable clock discipline (CLOCK_NO_DIRECT_WALL_CLOCK, CLOCK_NO_DIRECT_SLEEP_OR_TIMER,
+// CLOCK_NO_INLINE_SYSTEM_CLOCK, CLOCK_NO_SQL_WALL_CLOCK, TEST_NO_WALL_CLOCK_WAIT),
 // and module-contract compliance (MODULE_CONTRACT_MISSING, MODULE_UNREGISTERED,
 // MODULE_PRIVATE_IMPORT, MODULE_PRIVATE_PORT_EXPORT). Do not remove or skip.
 func TestArchitectureGuardrails(t *testing.T) {
 	violations, err := archguard.Check(archguard.Config{
-		RootDir:                ".",
-		ModulePath:             "example.com/%s",
-		SkipDirs:               []string{"framework"},
-		AllowRawSQLDirs:        []string{"cmd", "foundation", "internal/app", "internal/devidp"},
-		EnforceModuleContracts: true,
+		RootDir:                    ".",
+		ModulePath:                 "example.com/%s",
+		SkipDirs:                   []string{"framework"},
+		AllowRawSQLDirs:            []string{"cmd", "foundation", "internal/app", "internal/devidp"},
+		EnforceModuleContracts:     true,
+		EnforceClockDiscipline:     true,
+		EnforceTestClockDiscipline: true,
 	})
 	if err != nil {
 		t.Fatalf("archguard check failed: %%v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -571,7 +572,7 @@ func waitForDI(t *testing.T, ready func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for DI state transition")
 		}
-		time.Sleep(time.Millisecond)
+		runtime.Gosched()
 	}
 }
 

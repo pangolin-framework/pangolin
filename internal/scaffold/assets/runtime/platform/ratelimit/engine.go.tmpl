@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 // Engine evaluates multi-dimensional layered rate limit policies across global
@@ -16,13 +18,15 @@ import (
 type Engine struct {
 	store       Store
 	failureMode FailureMode
-	now         func() time.Time
+	clock       clock.Clock
 	onError     func(context.Context, error)
 
 	mu        sync.RWMutex
 	defaults  []Rule
 	endpoints map[string][]Rule
 }
+
+func (e *Engine) now() time.Time { return clock.Effective(e.clock).Now().UTC() }
 
 // EngineOption customizes Engine behavior.
 type EngineOption func(*Engine)
@@ -37,10 +41,10 @@ func WithFailureMode(mode FailureMode) EngineOption {
 }
 
 // WithClock overrides the clock for deterministic testing.
-func WithClock(now func() time.Time) EngineOption {
+func WithClock(c clock.Clock) EngineOption {
 	return func(e *Engine) {
-		if now != nil {
-			e.now = now
+		if c != nil {
+			e.clock = c
 		}
 	}
 }
@@ -63,7 +67,6 @@ func NewEngine(store Store, defaultRules []Rule, opts ...EngineOption) (*Engine,
 	e := &Engine{
 		store:       store,
 		failureMode: FailClosed,
-		now:         time.Now,
 		defaults:    slices.Clone(defaultRules),
 		endpoints:   make(map[string][]Rule),
 	}
@@ -72,6 +75,7 @@ func NewEngine(store Store, defaultRules []Rule, opts ...EngineOption) (*Engine,
 			opt(e)
 		}
 	}
+	e.clock = clock.Effective(e.clock)
 	return e, nil
 }
 

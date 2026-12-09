@@ -321,8 +321,10 @@ func TestAcceptEventGuards(t *testing.T) {
 func TestOperationSlotsDenyOverLimit(t *testing.T) {
 	hub, _ := newModuleHub("test-realtime", nil)
 	t.Cleanup(hub.Cancel)
+	entered := make(chan struct{}, hub.options.MaxOperations)
 	waiter := Method{Name: "Wait", Access: Access{Permission: "wait"},
 		Invoke: func(ctx context.Context, _ []json.RawMessage) (any, error) {
+			entered <- struct{}{}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}}
@@ -332,34 +334,36 @@ func TestOperationSlotsDenyOverLimit(t *testing.T) {
 	for i := 0; i < hub.options.MaxOperations; i++ {
 		go func() { _, err := session.Invoke(session.Context(), "Wait", nil); done <- err }()
 	}
+	for i := 0; i < hub.options.MaxOperations; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter operation did not acquire slot")
+		}
+	}
 	// A third admission must report the operation-slot capacity once the
 	// waiters hold every slot.
-	time.Sleep(100 * time.Millisecond)
-	for attempts := 0; attempts < 25; attempts++ {
-		if errors.Is(capacityProbe(session), ErrCapacity) {
-			if err := hub.Quiesce(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			if err := hub.Drain(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			for i := 0; i < hub.options.MaxOperations; i++ {
-				select {
-				case err := <-done:
-					// The waiters either see their own operation deadline or
-					// the drain cancellation; both close the operations.
-					if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-						t.Fatalf("unexpected operation error %v", err)
-					}
-				case <-time.After(2 * time.Second):
-					t.Fatal("operation did not drain")
-				}
-			}
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	if _, err := session.Invoke(session.Context(), "Wait", nil); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("over-limit operation was admitted: %v", err)
 	}
-	t.Fatal("over-limit operation was admitted")
+	if err := hub.Quiesce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < hub.options.MaxOperations; i++ {
+		select {
+		case err := <-done:
+			// The waiters either see their own operation deadline or
+			// the drain cancellation; both close the operations.
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unexpected operation error %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("operation did not drain")
+		}
+	}
 }
 
 func newAuthorityOptionsHub(authority *currentAuthority, options Options) (*Hub, error) {
@@ -376,15 +380,4 @@ func newAuthorityOptionsHub(authority *currentAuthority, options Options) (*Hub,
 		return nil, err
 	}
 	return New(options, pipeline, resolver, registry, nil)
-}
-
-func capacityProbe(session *Session) error {
-	done := make(chan error, 1)
-	go func() { _, err := session.Invoke(session.Context(), "Wait", nil); done <- err }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(50 * time.Millisecond):
-		return nil
-	}
 }

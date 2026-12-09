@@ -63,7 +63,7 @@ func TestUC_JRN_08_PerTenantDedicatedDBWithJobsAndWorkflow(t *testing.T) {
 			Store:           tdbStore,
 			Encryptor:       enc,
 			Cache:           poolCache,
-			Clock:           ucharness.NewDefaultClock().Now,
+			Clock:           ucharness.NewDefaultClock(),
 		})
 		if err != nil {
 			t.Fatalf("NewTenantResourceRouter: %v", err)

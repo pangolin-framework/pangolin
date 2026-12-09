@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -83,10 +84,10 @@ type TimezoneResolver func(ctx context.Context) *time.Location
 type CodeOption func(*CodeGenerator)
 
 // WithClock overrides the clock used by CodeGenerator.
-func WithClock(now func() time.Time) CodeOption {
+func WithClock(c clock.Clock) CodeOption {
 	return func(g *CodeGenerator) {
-		if now != nil {
-			g.now = now
+		if c != nil {
+			g.clock = c
 		}
 	}
 }
@@ -108,13 +109,15 @@ func WithI18nManager(mgr *i18n.Manager) CodeOption {
 // finest date token using the tenant's timezone.
 type CodeGenerator struct {
 	counter    Counter
-	now        func() time.Time
+	clock      clock.Clock
 	tzResolver TimezoneResolver
 	i18nMgr    *i18n.Manager
 
 	mu    sync.RWMutex
 	rules map[string]*codeRule
 }
+
+func (g *CodeGenerator) now() time.Time { return clock.Effective(g.clock).Now().UTC() }
 
 // NewCodeGenerator constructs a CodeGenerator backed by counter.
 func NewCodeGenerator(counter Counter, opts ...CodeOption) (*CodeGenerator, error) {
@@ -123,7 +126,6 @@ func NewCodeGenerator(counter Counter, opts ...CodeOption) (*CodeGenerator, erro
 	}
 	g := &CodeGenerator{
 		counter: counter,
-		now:     time.Now,
 		rules:   make(map[string]*codeRule),
 	}
 	for _, opt := range opts {
@@ -131,6 +133,7 @@ func NewCodeGenerator(counter Counter, opts ...CodeOption) (*CodeGenerator, erro
 			opt(g)
 		}
 	}
+	g.clock = clock.Effective(g.clock)
 	return g, nil
 }
 

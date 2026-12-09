@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -68,7 +69,7 @@ func openAuditSQLite(t *testing.T, name string, maxOpen int) (*sqlite.Resource, 
 	}
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	var clockMu sync.Mutex
-	clock := func() time.Time {
+	nowFn := func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -76,12 +77,12 @@ func openAuditSQLite(t *testing.T, name string, maxOpen int) (*sqlite.Resource, 
 	mgr, err := audit.NewManager(res.Pool(), d,
 		audit.WithHashChain(true),
 		audit.WithSelfAuditDedupWindow(30*time.Second),
-		audit.WithManagerClock(clock),
+		audit.WithManagerClock(clock.Func(nowFn)),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return res, mgr, clock, &now
+	return res, mgr, nowFn, &now
 }
 
 func TestComputeEntryHashCanonicalCollisionAndBoundaryTamper(t *testing.T) {

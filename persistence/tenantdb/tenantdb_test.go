@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -86,7 +88,7 @@ func TestHybridRoutingUOWPoolCacheAndMigrateSeedAll(t *testing.T) {
 	cache, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{
 		MaxPools: 1, // forces LRU eviction when second tenant opens!
 		IdleTTL:  5 * time.Minute,
-		Clock:    func() time.Time { return curNow },
+		Clock:    clock.Func(func() time.Time { return curNow }),
 		Opener: func(_ context.Context, driver dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
 			if driver != dbport.EngineSQLite {
 				return nil, nil, tenantdb.ErrInvalid
@@ -113,7 +115,7 @@ func TestHybridRoutingUOWPoolCacheAndMigrateSeedAll(t *testing.T) {
 		Store:           st,
 		Encryptor:       enc,
 		Cache:           cache,
-		Clock:           func() time.Time { return curNow },
+		Clock:           clock.Func(func() time.Time { return curNow }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -987,17 +989,20 @@ func TestV051AuditRegressions(t *testing.T) {
 			_, _ = pcRetry.Acquire(lCtx, "t-retry", dbport.EngineSQLite, "r.db")
 		}()
 		<-leaderEntered
+		waiterStarted := make(chan struct{})
 		waiterErr := make(chan error, 1)
 		retryWG.Add(1)
 		go func() {
 			defer retryWG.Done()
+			close(waiterStarted)
 			h, err := pcRetry.Acquire(ctx, "t-retry", dbport.EngineSQLite, "r.db")
 			if err == nil {
 				h.Release()
 			}
 			waiterErr <- err
 		}()
-		time.Sleep(15 * time.Millisecond)
+		<-waiterStarted
+		runtime.Gosched()
 		lCancel()
 		retryWG.Wait()
 		if err := <-waiterErr; err != nil {

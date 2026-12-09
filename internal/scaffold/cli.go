@@ -25,12 +25,13 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	_ "modernc.org/sqlite"
 )
 
-const Version = "0.7.0"
+const Version = "0.7.1"
 
 type commandError struct {
 	message string
@@ -57,6 +58,7 @@ type CLI struct {
 	HTTPClient          HTTPDoer
 	PingDatabase        func(context.Context, string) error
 	ReadMigrationLedger func(context.Context, string) ([]MigrationLedgerEntry, error)
+	Clock               clock.Clock
 }
 
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
@@ -103,7 +105,7 @@ func (c CLI) run(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "new":
-		return c.newProject(args[1:])
+		return c.newProject(ctx, args[1:])
 	case "module":
 		if len(args) > 1 && args[1] == "add" {
 			return c.addModule(args[2:])
@@ -237,7 +239,7 @@ func (c CLI) safeDirectory(relative string) error {
 	}
 	return nil
 }
-func (c CLI) newProject(args []string) error {
+func (c CLI) newProject(ctx context.Context, args []string) error {
 	name, rest, err := splitProjectName(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -334,7 +336,7 @@ func (c CLI) newProject(args []string) error {
 	if err = writeRegistry(stage, p); err != nil {
 		return err
 	}
-	if err = renameProjectStage(stage, target); err != nil {
+	if err = renameProjectStage(ctx, c.Clock, stage, target); err != nil {
 		return err
 	}
 	fmt.Fprintln(c.Out, "Created", name, "profile", profile, "runtime", Version)
@@ -343,13 +345,16 @@ func (c CLI) newProject(args []string) error {
 
 // renameProjectStage retries transient Windows antivirus/indexer directory locks
 // on freshly staged project trees without masking real filesystem errors.
-func renameProjectStage(stage, target string) error {
+func renameProjectStage(ctx context.Context, clk clock.Clock, stage, target string) error {
 	err := os.Rename(stage, target)
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
+	tc := clock.EffectiveTimer(clk)
 	for i := 0; i < 6 && errors.Is(err, os.ErrPermission); i++ {
-		time.Sleep(25 * time.Millisecond)
+		if sleepErr := tc.Sleep(ctx, 25*time.Millisecond); sleepErr != nil {
+			return err
+		}
 		err = os.Rename(stage, target)
 	}
 	return err

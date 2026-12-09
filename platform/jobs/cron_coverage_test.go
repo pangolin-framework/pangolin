@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -85,7 +86,7 @@ func TestCronAndJobsCoverageEdges(t *testing.T) {
 	now := time.Date(2026, 12, 4, 10, 5, 0, 0, time.UTC)
 	sched, err := jobs.NewCronScheduler(lock.NewMemory(), jobs.NewMemoryCronStateStore(), func(context.Context, jobs.Job) error {
 		return nil
-	}, jobs.WithCronLeaderKey("custom:leader", time.Minute), jobs.WithCronClock(func() time.Time { return now }))
+	}, jobs.WithCronLeaderKey("custom:leader", time.Minute), jobs.WithCronClock(clock.NewFake(now)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,14 +187,16 @@ func TestCronAndJobsCoverageEdges(t *testing.T) {
 		PollInterval: 5 * time.Millisecond, RetryInitial: time.Second, RetryMax: 5 * time.Second,
 		Retention: time.Hour, MaxAttempts: 2, Concurrency: 1, BatchSize: 1, MaxPending: 10,
 	}
-	w, err := jobs.NewWorker(emptyJobStore{}, regW, polW, "w1",
+	fakeW := clock.NewSentinelFake()
+	claimedCh := make(chan struct{}, 1)
+	w, err := jobs.NewWorker(emptyJobStore{claimed: claimedCh}, regW, polW, "w1",
 		func(ctx context.Context, _ jobs.Job) (context.Context, error) { return ctx, nil },
-		func(context.Context, jobs.Job) error { return nil }, nil)
+		func(context.Context, jobs.Job) error { return nil }, nil, jobs.WithWorkerClock(fakeW))
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Start()
-	time.Sleep(15 * time.Millisecond)
+	<-claimedCh
 	qCtx, qCancel := context.WithTimeout(context.Background(), time.Second)
 	defer qCancel()
 	_ = w.Quiesce(qCtx)
@@ -201,9 +204,19 @@ func TestCronAndJobsCoverageEdges(t *testing.T) {
 	w.Cancel()
 }
 
-type emptyJobStore struct{}
+type emptyJobStore struct {
+	claimed chan struct{}
+}
 
-func (emptyJobStore) Claim(context.Context, string) (*jobs.Claim, error) { return nil, nil }
+func (s emptyJobStore) Claim(context.Context, string) (*jobs.Claim, error) {
+	if s.claimed != nil {
+		select {
+		case s.claimed <- struct{}{}:
+		default:
+		}
+	}
+	return nil, nil
+}
 func (emptyJobStore) Finish(context.Context, jobs.Claim, bool, time.Duration, string) error {
 	return nil
 }

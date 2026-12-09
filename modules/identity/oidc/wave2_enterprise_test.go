@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/identity/oidc"
@@ -122,7 +123,7 @@ func TestOIDCAllowPrivateNetworksBlocksMetadataAndLoopback(t *testing.T) {
 	idSvc, _ := modid.NewService(modid.Config{
 		Store: idStore, KeyRing: krMgr, Issuer: "https://id.test", Audience: "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 
 	svc, err := oidc.NewService(oidc.Config{
@@ -130,7 +131,7 @@ func TestOIDCAllowPrivateNetworksBlocksMetadataAndLoopback(t *testing.T) {
 		Identity:             idSvc,
 		Encryptor:            enc,
 		AllowPrivateNetworks: true, // RFC1918 + ULA + CGNAT HTTPS allowed; metadata & loopback still blocked!
-		Clock:                func() time.Time { return now },
+		Clock:                clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +248,7 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 	idSvc, _ := modid.NewService(modid.Config{
 		Store: idStore, KeyRing: krMgr, Issuer: "https://id.test", Audience: "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 
 	env := newMockOIDCEnv(t, "https://10.20.30.40", &now)
@@ -270,7 +271,7 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 				return nil, factoryErr
 			}
 		},
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -325,7 +326,7 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 	// 4. Without HTTPClientForProvider, corrupt CAPEM stored directly in DB fails closed in BeginAuth.
 	directSvc, err := oidc.NewService(oidc.Config{
 		Store: oidcStore, Identity: idSvc, Encryptor: enc, AllowPrivateNetworks: true,
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -373,7 +374,7 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 		AllowOptionalEmail: true,
 		RequireApproval:    true,
 		PasswordParams:     modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:              func() time.Time { return now },
+		Clock:              clock.Func(func() time.Time { return now }),
 		ImpersonationAudit: func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string, string) error { return nil },
 	})
 
@@ -385,7 +386,7 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 		Encryptor:  enc,
 		StateStore: customSt,
 		HTTPClient: env.client,
-		Clock:      func() time.Time { return now },
+		Clock:      clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -594,7 +595,7 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 	idSvc, _ := modid.NewService(modid.Config{
 		Store: idStore, KeyRing: krMgr, Issuer: "https://id.test", Audience: "api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-		Clock:          func() time.Time { return now },
+		Clock:          clock.Func(func() time.Time { return now }),
 	})
 	env := newMockOIDCEnv(t, "https://idp.peek.test", &now)
 	svc, err := oidc.NewService(oidc.Config{
@@ -602,7 +603,7 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 		Identity:   idSvc,
 		Encryptor:  enc,
 		HTTPClient: env.client,
-		Clock:      func() time.Time { return now },
+		Clock:      clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)

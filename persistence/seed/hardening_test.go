@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/datafilter"
 	"github.com/pangolin-framework/pangolin/persistence/seed"
@@ -153,7 +154,7 @@ func TestEnsureEntitiesConcurrentUniqueViolationDoesNotPoisonUOW(t *testing.T) {
 		Binder:  binder,
 		UOW:     mgr,
 		Dialect: res.Dialect(),
-		Clock:   func() time.Time { return now },
+		Clock:   clock.NewFake(now),
 	})
 	var runnerRes seed.EnsureResult
 	if err := runner.Register(seed.Contributor{
@@ -203,7 +204,7 @@ func TestEnsureEntitiesConcurrentUniqueViolationDoesNotPoisonUOW(t *testing.T) {
 				Binder:  binder,
 				UOW:     mgr,
 				Dialect: res.Dialect(),
-				Clock:   func() time.Time { return now },
+				Clock:   clock.NewFake(now),
 			})
 			_ = r.Register(seed.Contributor{
 				Name:   "concurrent.cats",

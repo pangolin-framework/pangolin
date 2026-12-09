@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -248,7 +249,7 @@ type Manager struct {
 	Dialect          dbport.Dialect
 	HashChainEnabled bool
 	SelfAuditDedup   time.Duration
-	Clock            func() time.Time
+	Clock            clock.Clock
 
 	indexedProperties   []string
 	enrichers           []Enricher
@@ -282,10 +283,10 @@ func WithSelfAuditDedupWindow(d time.Duration) ManagerOption {
 }
 
 // WithManagerClock overrides the clock for deterministic testing.
-func WithManagerClock(now func() time.Time) ManagerOption {
+func WithManagerClock(c clock.Clock) ManagerOption {
 	return func(m *Manager) {
-		if now != nil {
-			m.Clock = now
+		if c != nil {
+			m.Clock = c
 		}
 	}
 }
@@ -419,10 +420,7 @@ func NewManager(db *sql.DB, dialect dbport.Dialect, opts ...ManagerOption) (*Man
 }
 
 func (m *Manager) now() time.Time {
-	if m.Clock != nil {
-		return m.Clock().UTC().Truncate(time.Microsecond)
-	}
-	return time.Now().UTC().Truncate(time.Microsecond)
+	return clock.Effective(m.Clock).Now().UTC().Truncate(time.Microsecond)
 }
 
 func (m *Manager) recordsTable() string {

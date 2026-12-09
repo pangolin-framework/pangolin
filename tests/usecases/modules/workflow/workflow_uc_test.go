@@ -67,8 +67,8 @@ func setupWF(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, extra ...wo
 	actors.GrantTenant(t, "t-beta", svcPrincipal, 1)
 
 	opts := []workflow.EngineOption{
-		workflow.WithClock(clk.Now),
-		workflow.WithLocker(lock.NewMemory(lock.WithClock(clk.Now))),
+		workflow.WithClock(clk),
+		workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))),
 		workflow.WithOutbox(wfOutboxAdapter{pub: pub}),
 		workflow.WithUOWManager(mgr),
 		workflow.WithScopeBinder(func(_ context.Context, ref scope.ScopeRef) (context.Context, error) {
@@ -429,7 +429,7 @@ func TestUC_WF_08_ConcurrentTwoEnginesStepOnceOnlyOneAdvances(t *testing.T) {
 		clk := ucharness.NewDefaultClock()
 		eng1, _, actors := setupWF(t, env, clk)
 		wfStore2, _ := wfdb.NewStore(env.DB, env.Dialect)
-		eng2, _ := workflow.NewEngine(wfStore2, workflow.WithClock(clk.Now), workflow.WithLocker(lock.NewMemory(lock.WithClock(clk.Now))))
+		eng2, _ := workflow.NewEngine(wfStore2, workflow.WithClock(clk), workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))))
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 		var runs atomic.Int64

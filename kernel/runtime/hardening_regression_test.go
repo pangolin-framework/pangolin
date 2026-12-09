@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -106,10 +107,14 @@ func TestCleanupFreshTimeoutForContainerClose(t *testing.T) {
 				Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
 					v := 1
 					return &v, func(cctx context.Context) error {
-						time.Sleep(20 * time.Millisecond)
 						if cctx.Err() != nil {
 							closeCtxErr.Store(cctx.Err())
 							return cctx.Err()
+						}
+						if dl, ok := cctx.Deadline(); !ok || time.Until(dl) <= 0 {
+							err := errors.New("expected fresh positive cleanup deadline")
+							closeCtxErr.Store(err)
+							return err
 						}
 						containerClosed.Store(true)
 						return nil

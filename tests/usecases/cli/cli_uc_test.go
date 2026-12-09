@@ -2,7 +2,6 @@ package cli_test
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 var (
@@ -54,9 +52,7 @@ func pangolinCLI(t *testing.T) (string, string) {
 			binName += ".exe"
 		}
 		cliBin = filepath.Join(tmpDir, binName)
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "go", "build", "-o", cliBin, "./cmd/pangolin")
+		cmd := exec.CommandContext(t.Context(), "go", "build", "-o", cliBin, "./cmd/pangolin")
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			buildErr = &exec.ExitError{Stderr: out}
@@ -75,9 +71,7 @@ func pangolinCLI(t *testing.T) (string, string) {
 
 func runCLI(t *testing.T, bin, dir string, args ...string) (int, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(t.Context(), bin, args...)
 	cmd.Dir = dir
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
@@ -100,9 +94,7 @@ func runGoInScaffold(t *testing.T, root, appDir string, args ...string) (int, st
 	if b, err := os.ReadFile(goModPath); err == nil && !strings.Contains(string(b), "replace github.com/pangolin-framework/pangolin") {
 		_ = os.WriteFile(goModPath, append(b, []byte("\nreplace github.com/pangolin-framework/pangolin => "+filepath.ToSlash(root)+"\n")...), 0o644)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := exec.CommandContext(t.Context(), "go", args...)
 	cmd.Dir = appDir
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

@@ -222,7 +222,9 @@ func TestUC_TAG_03_BatchTagsForObjectsPageLoad(t *testing.T) {
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 		_ = svc.RegisterTaggable(objecttags.TaggableSpec{
 			Type: "item", DisplayName: "Item",
-			VisibleFilter: func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) { return req.CandidateIDs, nil },
+			VisibleFilter: func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) {
+				return req.CandidateIDs, nil
+			},
 		})
 
 		var t1, t2 objecttags.Tag
@@ -266,7 +268,9 @@ func TestUC_TAG_04_SearchMatchAnyAllPredicateSQLAndWildcardEscape(t *testing.T) 
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 		_ = svc.RegisterTaggable(objecttags.TaggableSpec{
 			Type: "book", DisplayName: "Book",
-			VisibleFilter: func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) { return req.CandidateIDs, nil },
+			VisibleFilter: func(_ context.Context, req objecttags.VisibilityRequest) ([]string, error) {
+				return req.CandidateIDs, nil
+			},
 		})
 
 		var tPct, tUnd, tLit objecttags.Tag
@@ -418,7 +422,7 @@ func TestUC_TAG_08_SharelinkBridgeGuestSeesOnlySharedResourceTags(t *testing.T) 
 	if err != nil {
 		t.Fatalf("sharelinkdb.NewStore: %v", err)
 	}
-	slSvc, err := sharelink.NewService(slStore, sharelink.WithClock(ucharness.NewDefaultClock().Now))
+	slSvc, err := sharelink.NewService(slStore, sharelink.WithClock(ucharness.NewDefaultClock()))
 	if err != nil {
 		t.Fatalf("sharelink.NewService: %v", err)
 	}

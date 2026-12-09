@@ -61,7 +61,7 @@ func (s jrn2JobScheduler) CancelTimeout(ctx context.Context, jobID string) error
 
 func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		clk := ucharness.NewClock(time.Now().UTC())
+		clk := ucharness.NewDefaultClock()
 		ucharness.Migrate(t, env,
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.AuditMigration(env.Engine),
@@ -88,7 +88,7 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		)
 		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
 			Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 10 * time.Millisecond, RetryMax: 50 * time.Millisecond, MaxAttempts: 3,
-		})
+		}, eventsdb.WithClock(clk))
 		pub, _ := outbox.NewPublisher(dReg, evStore)
 		res := &eventsdb.Resource{Base: env.Resource, Local: bus, Publisher: pub}
 		iso := uow.ReadCommitted
@@ -106,7 +106,7 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 
 		setStore, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
 		seqStore := sequence.NewStore(env.Dialect)
-		snSvc, _ := serialnumber.NewService(setStore, seqStore, serialnumber.NewValueSourceRegistry(), serialnumber.WithClock(clk.Now))
+		snSvc, _ := serialnumber.NewService(setStore, seqStore, serialnumber.NewValueSourceRegistry(), serialnumber.WithClock(clk))
 
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 		_ = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
@@ -167,7 +167,7 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		whPol.AllowPrivateTargets = true
 		whReg, _ := webhook.NewEventRegistry(webhook.EventDefinition{Name: "order.compensated", Version: "1"})
 		whStore, _ := webhookdb.NewStore(env.DB, env.Dialect)
-		whSvc, _ := webhook.NewService(whReg, whStore, whPol, webhook.WithClock(clk.Now), webhook.WithHTTPClient(&http.Client{
+		whSvc, _ := webhook.NewService(whReg, whStore, whPol, webhook.WithClock(clk), webhook.WithHTTPClient(&http.Client{
 			Transport: jrn2RTFunc(func(req *http.Request) (*http.Response, error) {
 				whHdr = req.Header.Clone()
 				whBody, _ = io.ReadAll(req.Body)
@@ -190,9 +190,9 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 			Lease: 5 * time.Second, ExecutionTimeout: 2 * time.Second, CleanupTimeout: time.Second,
 			PollInterval: 10 * time.Millisecond, RetryInitial: 10 * time.Millisecond, RetryMax: 50 * time.Millisecond,
 			Retention: time.Hour, MaxAttempts: 2, Concurrency: 1, BatchSize: 8, MaxPending: 100,
-		}, func(context.Context, string) error { return nil })
+		}, func(context.Context, string) error { return nil }, jobsdb.WithClock(clk))
 		pmRunner, _ := processmanager.NewRunner(pmStore,
-			processmanager.WithClock(clk.Now),
+			processmanager.WithClock(clk),
 			processmanager.WithOutbox(jrn2OutboxAdapter{pub: pub}),
 			processmanager.WithTimeoutScheduler(jrn2JobScheduler{store: jobStore}),
 		)
@@ -332,14 +332,14 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 			}
 
 			// 3. Fire job timeout -> Saga reverse compensation -> webhook delivery & signature verification!
-			time.Sleep(20 * time.Millisecond)
+			clk.Advance(time.Second)
 			jobWorker, _ := jobs.NewWorker(jobStore, workerReg, jobs.Policy{
 				Lease: 5 * time.Second, ExecutionTimeout: 2 * time.Second, CleanupTimeout: time.Second,
 				PollInterval: 10 * time.Millisecond, RetryInitial: 10 * time.Millisecond, RetryMax: 50 * time.Millisecond,
 				Retention: time.Hour, MaxAttempts: 2, Concurrency: 1, BatchSize: 8, MaxPending: 100,
 			}, "jw-1", func(_ context.Context, j jobs.Job) (context.Context, error) {
 				return actors.TryAsPrincipal(context.Background(), j.Owner.TenantID, svcRef, j.Owner)
-			}, func(context.Context, jobs.Job) error { return nil }, nil)
+			}, func(context.Context, jobs.Job) error { return nil }, nil, jobs.WithWorkerClock(clk))
 			if ok, err := jobWorker.Process(context.Background()); err != nil || !ok || !compensated.Load() {
 				t.Fatalf("jobWorker.Process = (%v, %v) compensated=%v", ok, err, compensated.Load())
 			}

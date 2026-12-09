@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -462,6 +463,7 @@ func writeFeatureProblem(w http.ResponseWriter, status int, code, detail string)
 // MemoryEditionStore is an in-memory EditionStore for tests and single-node prototypes.
 type MemoryEditionStore struct {
 	mu              sync.RWMutex
+	Clock           clock.Clock
 	editions        map[string]Edition
 	tenantEditions  map[string]string
 	tenantOverrides map[string]map[string]string
@@ -494,7 +496,7 @@ func (m *MemoryEditionStore) UpsertEdition(_ context.Context, ed Edition) error 
 		copied.Features[k] = v
 	}
 	if copied.UpdatedAt.IsZero() {
-		copied.UpdatedAt = time.Now().UTC()
+		copied.UpdatedAt = clock.Effective(m.Clock).Now().UTC()
 	}
 	m.editions[ed.ID] = copied
 	return nil

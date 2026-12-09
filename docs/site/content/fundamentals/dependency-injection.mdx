@@ -182,6 +182,10 @@ stop store
 3. **顯式貢獻才算候選**：如果另一個模組想為某契約提供替代實作，必須直接相依該契約擁有者，並在註冊時明示 `module.As(module.Contract[MyContract]())`；**單純在 Go 語法上實作了相同方法，不會自動變成跨模組公開實作**。
 4. **替換必須留紀錄**：使用 `Replace`／`ReplaceBinding`／`ReplaceContract` 抽換實作時必須提供非空 `reason` 字串，框架會保留完整替換來源紀錄，杜絕「不知哪裡默默把實作覆蓋掉」的除錯惡夢。
 
+:::tip[Host 內建 Singleton：`clock.Clock` 與 `clock.TimerClock`（v0.7.1）]
+`kernel/runtime` 會在啟動時透過 `ProvideBuiltIn` 自動向所有模組提供 `clock.Clock` 與 `clock.TimerClock`（預設 `clock.System()`，可由 `app.WithClock` 覆寫），任何模組建構子無需額外宣告 `DependsOn()` 即可直接注入。詳見[時鐘與時間控制（Clock DI）](clock.md)。
+:::
+
 ---
 
 ## 常見反例對照

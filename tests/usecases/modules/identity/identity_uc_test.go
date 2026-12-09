@@ -63,7 +63,7 @@ func newIdentityStack(t *testing.T, env *ucharness.Env, mode modid.UniquenessMod
 		RefreshTTL:     time.Hour,
 		SessionTTL:     time.Hour,
 		PasswordParams: pp,
-		Clock:          clk.Now,
+		Clock:          clk,
 	})
 	if err != nil {
 		t.Fatalf("modid.NewService: %v", err)

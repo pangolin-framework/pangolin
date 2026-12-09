@@ -8,7 +8,22 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.7.0** (released `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.7.1** (released `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading to `v0.7.1`: Unified DI Clock (`kernel/clock`), Anti-Bypass Guardrails & `retract v0.7.0`
+
+:::tip[New in v0.7.1]
+`v0.7.1` supersedes `v0.7.0` (adding `retract v0.7.0` to the root `go.mod` and all four publishable sub-module `go.mod` files to resolve the earlier `sum.golang.org` tag mismatch), introduces the unified DI-injectable **`kernel/clock`** package (`Clock` / `TimerClock` / `System()` / `*Fake`) with automatic host built-in Singleton injection, parameterizes all 23 SQL `now()` DML queries in `events/postgres` and `platform/jobs/postgres`, adds 5 anti-bypass clock rules in **`tools/archguard`**, and hard-locks two-stage release publishing. Zero new database migrations.
+:::
+
+| Area | `v0.7.1` Highlights | Upgrade Notes |
+|---|---|---|
+| **Unified DI Clock** (`kernel/clock`, `kernel/di`, `kernel/module`, `kernel/runtime`, `kernel/app`) | Zero-dependency `kernel/clock` (`Clock` / `TimerClock` / `System()` / `*Fake` / `NewSentinelFake()` / `clock.Func`); `kernel/runtime` automatically registers `clock.Clock` and `clock.TimerClock` as host built-in Singletons via `ProvideBuiltIn` (`app.WithClock` / `runtime.Options.Clock`), injectable into any module constructor without boilerplate `DependsOn` | Callers previously passing `func() time.Time` to `WithClock(...)` or `Config.Clock` should pass a `clock.Clock` directly or wrap with `clock.Func(fn)` |
+| **Eliminated Wall-Clock & SQL `now()` Hardcoding** (`events/*`, `platform/*`, `persistence/*`, `security/*`, `modules/*`, `observability`) | All 30 existing clock options unified onto `clock.Clock` and all 17 previously hardcoded/partial components wired for clock injection; all 23 DML `now()` calls in `events/postgres` (14) and `platform/jobs/postgres` (9) parameterized via `s.clock.Now().UTC()` | Zero database migrations; tests can now verify expiry and leases deterministically with `*clock.Fake` / `clock.NewSentinelFake()` and zero `time.Sleep` |
+| **Static Clock Anti-Bypass Guardrails** (`tools/archguard`, `internal/scaffold`) | Adds 5 static rules (`CLOCK_NO_DIRECT_WALL_CLOCK`, `CLOCK_NO_DIRECT_SLEEP_OR_TIMER`, `CLOCK_NO_INLINE_SYSTEM_CLOCK`, `CLOCK_NO_SQL_WALL_CLOCK`, `TEST_NO_WALL_CLOCK_WAIT`) plus dynamic nested Go sub-module discovery; `pangolin new` enables `EnforceClockDiscipline` and `EnforceTestClockDiscipline` by default | Annotate genuine OS deadline or live-broker waits with `//archguard:allow-wall-clock reason=...` or `//archguard:allow-test-wait reason=...` |
+| **Go Module Retract & Two-Stage Release Pre-Push Locks** | Root and all 4 publishable sub-modules declare `retract v0.7.0`; `.githooks/pre-push` blocks deleting/moving release tags, mixing `main` with tag pushes, and pushing >3 tags alongside a root release tag | Pin directly to `@v0.7.1` instead of retracted `v0.7.0` |
 
 ---
 
@@ -92,8 +107,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.7.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.7.1`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

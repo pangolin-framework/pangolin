@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/blob"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -388,7 +389,7 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	gcExpProv := blob.NewMemoryProvider()
 	gcExpMeta := blob.NewMemoryMetadataStore()
-	gcExpReg, _ := blob.NewRegistry(gcExpProv, gcExpMeta, blob.WithClock(func() time.Time { return now }))
+	gcExpReg, _ := blob.NewRegistry(gcExpProv, gcExpMeta, blob.WithClock(clock.Func(func() time.Time { return now })))
 	_ = gcExpReg.Register(blob.ContainerConfig{Name: "gc", StagingTTL: 5 * time.Minute})
 	cGC, _ := gcExpReg.Container("gc")
 	expStaged, err := cGC.Stage(ctx, "exp.txt", "text/plain", bytes.NewBufferString("data"))
@@ -428,7 +429,7 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 		}
 		p := blob.NewMemoryProvider()
 		m := blob.NewMemoryMetadataStore()
-		rr, _ := blob.NewRegistry(p, m, blob.WithClock(getNow))
+		rr, _ := blob.NewRegistry(p, m, blob.WithClock(clock.Func(getNow)))
 		_ = rr.Register(blob.ContainerConfig{Name: "race", StagingTTL: time.Second})
 		cr, _ := rr.Container("race")
 		st, err := cr.Stage(ctx, "r.txt", "text/plain", bytes.NewBufferString("payload"))
@@ -483,7 +484,7 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 			StorageKey: "k-won", State: blob.StateStaged,
 		}},
 	}
-	staleReg, _ := blob.NewRegistry(commitWonProv, staleStore, blob.WithClock(func() time.Time { return now }))
+	staleReg, _ := blob.NewRegistry(commitWonProv, staleStore, blob.WithClock(clock.Func(func() time.Time { return now })))
 	if rep, err := staleReg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 0 {
 		t.Fatalf("stale orphan must NOT be deleted when ClaimExpiredStaged returns false: %+v %v", rep, err)
 	}

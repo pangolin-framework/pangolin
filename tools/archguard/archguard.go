@@ -85,6 +85,21 @@ type Config struct {
 	// ModuleRootDirs lists top-level directories containing user business
 	// modules when EnforceModuleContracts is enabled. Defaults to ["modules"].
 	ModuleRootDirs []string
+	// EnforceClockDiscipline statically blocks direct wall-clock and timer
+	// bypasses (time.Now/Since/Until/Sleep/NewTimer/NewTicker/After/AfterFunc,
+	// inline clock.System() outside composition roots, clock.Effective(nil),
+	// and SQL DML wall-clock expressions like NOW()/CURRENT_TIMESTAMP/datetime('now')).
+	EnforceClockDiscipline bool
+	// AllowWallClockDirs lists relative path prefixes exempt from direct time.*
+	// and SQL wall-clock checks when EnforceClockDiscipline is true.
+	// "kernel/clock" is always exempt.
+	AllowWallClockDirs []string
+	// AllowSystemClockDirs lists composition-root path prefixes permitted to
+	// wire clock.System() directly. Defaults to DefaultAllowSystemClockDirs().
+	AllowSystemClockDirs []string
+	// EnforceTestClockDiscipline scans *_test.go files for raw wall-clock waits
+	// (time.Sleep) unless annotated with //archguard:allow-test-wait reason=...
+	EnforceTestClockDiscipline bool
 }
 
 // DefaultAllowRawSQLDirs returns standard infrastructure paths allowed to
@@ -132,6 +147,7 @@ func Check(cfg Config) ([]Violation, error) {
 		"vendor":       {},
 		"node_modules": {},
 		".cache":       {},
+		"artifacts":    {},
 		"testdata":     {},
 	}
 	for _, d := range cfg.SkipDirs {
@@ -153,6 +169,7 @@ func Check(cfg Config) ([]Violation, error) {
 	var violations []Violation
 	byDir := map[string][]parsedFile{}
 	var dirOrder []string
+	var testFiles []parsedFile
 
 	err := filepath.WalkDir(cfg.RootDir, func(filePath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -170,7 +187,11 @@ func Check(cfg Config) ([]Violation, error) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		isTestFile := strings.HasSuffix(d.Name(), "_test.go")
+		if isTestFile && !cfg.EnforceTestClockDiscipline {
 			return nil
 		}
 
@@ -184,6 +205,14 @@ func Check(cfg Config) ([]Violation, error) {
 		file, err := parser.ParseFile(fset, filePath, nil, parser.ParseComments)
 		if err != nil {
 			return fmt.Errorf("archguard parse %s: %w", relSlash, err)
+		}
+		if isTestFile {
+			testFiles = append(testFiles, parsedFile{
+				relSlash: relSlash,
+				dir:      dirKey,
+				file:     file,
+			})
+			return nil
 		}
 		if _, exists := byDir[dirKey]; !exists {
 			dirOrder = append(dirOrder, dirKey)
@@ -229,6 +258,11 @@ func Check(cfg Config) ([]Violation, error) {
 		}
 	}
 
+	allowSysClock := cfg.AllowSystemClockDirs
+	if len(allowSysClock) == 0 {
+		allowSysClock = DefaultAllowSystemClockDirs()
+	}
+
 	for _, dirKey := range dirOrder {
 		files := byDir[dirKey]
 		pkgTypes := collectPackageTypeEnv(files, modulePath)
@@ -244,6 +278,15 @@ func Check(cfg Config) ([]Violation, error) {
 			if len(definedI18n) > 0 {
 				checkMissingI18nKeys(fset, pf, pkgConsts, definedI18n, &violations)
 			}
+			if cfg.EnforceClockDiscipline {
+				checkClockDiscipline(fset, pf, modulePath, cfg.AllowWallClockDirs, allowSysClock, &violations)
+			}
+		}
+	}
+	if cfg.EnforceTestClockDiscipline {
+		for i := range testFiles {
+			testFiles[i].imports = buildImportMap(testFiles[i].file, modulePath, localPkgNames)
+			checkTestClockDiscipline(fset, testFiles[i], modulePath, &violations)
 		}
 	}
 	if cfg.EnforceModuleContracts {

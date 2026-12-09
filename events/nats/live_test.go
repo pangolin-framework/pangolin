@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/nats-io/nats.go"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 )
 
 func testBrokerURL(t *testing.T) string {
@@ -119,6 +119,7 @@ func TestDurableDeliveryAcknowledge(t *testing.T) {
 	if err := f.leanConn.Publish(f.subject, []byte("not-an-envelope")); err != nil {
 		t.Fatal(err)
 	}
+	//archguard:allow-test-wait reason=wait for live NATS broker to deliver corrupt frame to JetStream stream
 	time.Sleep(300 * time.Millisecond)
 	fetch, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
@@ -155,6 +156,7 @@ func TestLiveFanOutAckRejectAndClose(t *testing.T) {
 	if err := f.leanConn.Publish(f.subject, []byte("garbage")); err != nil {
 		t.Fatal(err)
 	}
+	//archguard:allow-test-wait reason=wait for live NATS broker to deliver corrupt frame to JetStream stream
 	time.Sleep(300 * time.Millisecond)
 	fetch, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()

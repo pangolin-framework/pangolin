@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -54,7 +53,7 @@ func (e *Endpoint) serve(conn *websocket.Conn, session *realtime.Session) {
 		_ = conn.CloseNow()
 		<-readerDone
 	}()
-	ticker := time.NewTicker(e.options.KeepAlive)
+	ticker := e.clock.NewTicker(e.options.KeepAlive)
 	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {
@@ -63,7 +62,7 @@ func (e *Endpoint) serve(conn *websocket.Conn, session *realtime.Session) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.C():
 			if err := e.write(conn, ctx, []byte("{\"type\":6}")); err != nil {
 				return
 			}

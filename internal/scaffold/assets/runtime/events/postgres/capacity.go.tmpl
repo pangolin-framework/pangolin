@@ -7,9 +7,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pangolin-framework/pangolin/events/outbox"
 )
 
 var (
@@ -56,11 +56,11 @@ var CapacityMigrations embed.FS
 
 type Capacity struct{ Outbox, Inbox int }
 
-func NewBoundedStore(pool *pgxpool.Pool, policy outbox.Policy, capacity Capacity) (*Store, error) {
+func NewBoundedStore(pool *pgxpool.Pool, policy outbox.Policy, capacity Capacity, opts ...StoreOption) (*Store, error) {
 	if capacity.Outbox <= 0 || capacity.Inbox <= 0 {
 		return nil, ErrCapacity
 	}
-	s, err := NewStore(pool, policy)
+	s, err := NewStore(pool, policy, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -76,13 +76,13 @@ type QueueStats struct {
 func (s *Store) Stats(ctx context.Context, queue string) (QueueStats, error) {
 	var st QueueStats
 	var age float64
-	query := `SELECT count(*) FILTER(WHERE state='pending'),count(*) FILTER(WHERE state='processing'),count(*) FILTER(WHERE state='dead'),COALESCE(EXTRACT(EPOCH FROM now()-min(created_at) FILTER(WHERE state IN('pending','processing'))),0) FROM pangolin_events.outbox`
+	query := `SELECT count(*) FILTER(WHERE state='pending'),count(*) FILTER(WHERE state='processing'),count(*) FILTER(WHERE state='dead'),COALESCE(EXTRACT(EPOCH FROM $1::timestamptz-min(created_at) FILTER(WHERE state IN('pending','processing'))),0) FROM pangolin_events.outbox`
 	if queue == "inbox" {
-		query = `SELECT count(*) FILTER(WHERE state='pending'),0,count(*) FILTER(WHERE state='dead'),COALESCE(EXTRACT(EPOCH FROM now()-min(created_at) FILTER(WHERE state='pending')),0) FROM pangolin_events.inbox`
+		query = `SELECT count(*) FILTER(WHERE state='pending'),0,count(*) FILTER(WHERE state='dead'),COALESCE(EXTRACT(EPOCH FROM $1::timestamptz-min(created_at) FILTER(WHERE state='pending')),0) FROM pangolin_events.inbox`
 	} else if queue != "outbox" {
 		return st, ErrCapacity
 	}
-	err := s.pool.QueryRow(ctx, query).Scan(&st.Pending, &st.Processing, &st.Dead, &age)
+	err := s.pool.QueryRow(ctx, query, s.now()).Scan(&st.Pending, &st.Processing, &st.Dead, &age)
 	st.Oldest = time.Duration(age * float64(time.Second))
 	return st, err
 }

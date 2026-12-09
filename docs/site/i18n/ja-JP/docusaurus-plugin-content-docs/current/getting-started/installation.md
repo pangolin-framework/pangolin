@@ -1,12 +1,12 @@
 ---
 title: インストールとプロジェクト作成
-description: Go 環境を準備し、独立したアプリケーションプロジェクトを作成して標準 Go module から panGOlin v0.7.0 パッケージと CLI をインストールします。
+description: Go 環境を準備し、独立したアプリケーションプロジェクトを作成して標準 Go module から panGOlin v0.7.1 パッケージと CLI をインストールします。
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-このページを完了すると、作業ディレクトリ配下に新しい Go プロジェクト **`hello-pangolin`** が作成され、`panGOlin v0.7.0` の公開パッケージ（および必要に応じてプロジェクト雛形生成用の `pangolin` CLI）がインストールされた状態になります。
+このページを完了すると、作業ディレクトリ配下に新しい Go プロジェクト **`hello-pangolin`** が作成され、`panGOlin v0.7.1` の公開パッケージ（および必要に応じてプロジェクト雛形生成用の `pangolin` CLI）がインストールされた状態になります。
 
 ---
 
@@ -24,7 +24,7 @@ import TabItem from '@theme/TabItem';
 
 ## 2. プロジェクトの作成と panGOlin のインストール
 
-任意の作業ディレクトリに自分のプロジェクト **`hello-pangolin`** を作成し、標準の `go get` で `v0.7.0` を導入します：
+任意の作業ディレクトリに自分のプロジェクト **`hello-pangolin`** を作成し、標準の `go get` で `v0.7.1` を導入します：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -33,7 +33,7 @@ import TabItem from '@theme/TabItem';
 mkdir hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.7.0
+go get github.com/pangolin-framework/pangolin@v0.7.1
 ```
 
 </TabItem>
@@ -43,13 +43,13 @@ go get github.com/pangolin-framework/pangolin@v0.7.0
 mkdir -p hello-pangolin
 cd hello-pangolin
 go mod init example.com/hello-pangolin
-go get github.com/pangolin-framework/pangolin@v0.7.0
+go get github.com/pangolin-framework/pangolin@v0.7.1
 ```
 
 </TabItem>
 </Tabs>
 
-完了すると、`go.mod` に `github.com/pangolin-framework/pangolin v0.7.0` が固定されます。
+完了すると、`go.mod` に `github.com/pangolin-framework/pangolin v0.7.1` が固定されます。
 
 > **この時点ではまだ `go mod tidy` を実行しないでください**：`hello-pangolin` 内にはまだ `.go` ファイルが存在しないため、今 `go mod tidy` を実行すると未 import の `require` 行が自動的に削除されてしまいます。次のページで `main.go` を作成してから `go mod tidy` を実行します。
 
@@ -63,7 +63,7 @@ go get github.com/pangolin-framework/pangolin@v0.7.0
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 pangolin --version
 ```
 
@@ -71,14 +71,14 @@ pangolin --version
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 pangolin --version
 ```
 
 </TabItem>
 </Tabs>
 
-期待される出力は `0.7.0` です（`go env GOPATH` 配下の `bin` ディレクトリがシステムの `PATH` に含まれていることを確認してください）。コマンドとオプションの詳細は [pangolin CLI リファレンス](../reference/cli.md) を参照してください。
+期待される出力は `0.7.1` です（`go env GOPATH` 配下の `bin` ディレクトリがシステムの `PATH` に含まれていることを確認してください）。コマンドとオプションの詳細は [pangolin CLI リファレンス](../reference/cli.md) を参照してください。
 
 ---
 
@@ -88,4 +88,4 @@ pangolin --version
 
 - **ゼロから最初のアプリを手書きする（初心者に最もおすすめ）**：ターミナルを `hello-pangolin` に置いたまま **[最初のアプリケーション](quickstart.mdx)** に進み、3 分で `Hello, panGOlin!` を動かしましょう。
 - **完全なプロジェクト雛形をすぐ生成したい**：手動組み立てをスキップし、CLI で認証・PostgreSQL・マルチテナント分離を備えた独立プロジェクトを生成したい場合は **[CLI で自分の Bookstore を作る](../tutorials/generated-bookstore.md)** へ進んでください（コマンド詳細は [pangolin CLI リファレンス](../reference/cli.md)）。
-- **リポジトリの既存サンプルを直接動かしたい**：`v0.7.0` リポジトリを clone して `pangolin/examples/basics` に移動し、`go run ./hello` を実行します。DB 不要の全サンプルは **[パッケージサンプル一覧](../samples/index.md)** にまとまっています。
+- **リポジトリの既存サンプルを直接動かしたい**：`v0.7.1` リポジトリを clone して `pangolin/examples/basics` に移動し、`go run ./hello` を実行します。DB 不要の全サンプルは **[パッケージサンプル一覧](../samples/index.md)** にまとまっています。

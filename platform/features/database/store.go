@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/platform/features"
 )
@@ -45,7 +46,7 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
-	Clock   func() time.Time
+	Clock   clock.Clock
 }
 
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
@@ -56,10 +57,7 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 }
 
 func (s *Store) now() time.Time {
-	if s.Clock != nil {
-		return s.Clock().UTC()
-	}
-	return time.Now().UTC()
+	return clock.Effective(s.Clock).Now().UTC()
 }
 
 func (s *Store) editionsTable() string {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -348,11 +349,13 @@ type Runner struct {
 	store    Store
 	outbox   OutboxPublisher
 	timeouts TimeoutScheduler
-	now      func() time.Time
+	clock    clock.Clock
 
 	mu   sync.RWMutex
 	defs map[string]*Definition
 }
+
+func (r *Runner) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
 
 // RunnerOption customizes Runner.
 type RunnerOption func(*Runner)
@@ -363,10 +366,10 @@ func WithOutbox(pub OutboxPublisher) RunnerOption {
 func WithTimeoutScheduler(s TimeoutScheduler) RunnerOption {
 	return func(r *Runner) { r.timeouts = s }
 }
-func WithClock(now func() time.Time) RunnerOption {
+func WithClock(c clock.Clock) RunnerOption {
 	return func(r *Runner) {
-		if now != nil {
-			r.now = now
+		if c != nil {
+			r.clock = c
 		}
 	}
 }
@@ -378,7 +381,6 @@ func NewRunner(store Store, opts ...RunnerOption) (*Runner, error) {
 	}
 	r := &Runner{
 		store: store,
-		now:   time.Now,
 		defs:  make(map[string]*Definition),
 	}
 	for _, opt := range opts {
@@ -386,6 +388,7 @@ func NewRunner(store Store, opts ...RunnerOption) (*Runner, error) {
 			opt(r)
 		}
 	}
+	r.clock = clock.Effective(r.clock)
 	return r, nil
 }
 

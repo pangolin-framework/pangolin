@@ -108,6 +108,7 @@ func TestConcurrentOwnerQualificationRevocations(t *testing.T) {
 		if locked {
 			break
 		}
+		//archguard:allow-test-wait reason=polling live PostgreSQL pg_stat_activity lock contention state
 		time.Sleep(5 * time.Millisecond)
 	}
 	if !locked {

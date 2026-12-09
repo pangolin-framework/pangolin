@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 )
 
 var (
@@ -41,10 +43,20 @@ type Locker interface {
 type WaitConfig struct {
 	InitialInterval time.Duration
 	MaxInterval     time.Duration
+	Clock           clock.Clock
 }
 
 // WaitOption customizes AcquireWait.
 type WaitOption func(*WaitConfig)
+
+// WithWaitClock injects a Clock/TimerClock for AcquireWait retry backoff timers.
+func WithWaitClock(clk clock.Clock) WaitOption {
+	return func(c *WaitConfig) {
+		if clk != nil {
+			c.Clock = clk
+		}
+	}
+}
 
 // WithRetryInterval sets the initial polling interval for AcquireWait.
 func WithRetryInterval(d time.Duration) WaitOption {
@@ -82,6 +94,7 @@ func AcquireWait(ctx context.Context, locker Locker, key string, ttl time.Durati
 	if cfg.MaxInterval < cfg.InitialInterval {
 		cfg.MaxInterval = cfg.InitialInterval
 	}
+	tc := clock.EffectiveTimer(cfg.Clock)
 	wait := cfg.InitialInterval
 	for {
 		lease, err := locker.Acquire(ctx, key, ttl)
@@ -91,12 +104,12 @@ func AcquireWait(ctx context.Context, locker Locker, key string, ttl time.Durati
 		if !errors.Is(err, ErrNotAcquired) {
 			return nil, err
 		}
-		timer := time.NewTimer(wait)
+		timer := tc.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, ctx.Err()
-		case <-timer.C:
+		case <-timer.C():
 		}
 		wait *= 2
 		if wait > cfg.MaxInterval {
@@ -105,16 +118,39 @@ func AcquireWait(ctx context.Context, locker Locker, key string, ttl time.Durati
 	}
 }
 
+// RenewOption customizes StartAutoRenew.
+type RenewOption func(*renewConfig)
+
+type renewConfig struct {
+	clock clock.Clock
+}
+
+// WithRenewClock injects a Clock/TimerClock for StartAutoRenew tickers.
+func WithRenewClock(clk clock.Clock) RenewOption {
+	return func(c *renewConfig) {
+		if clk != nil {
+			c.clock = clk
+		}
+	}
+}
+
 // StartAutoRenew spawns a background goroutine that renews lease every
 // interval until stop is called, ctx is canceled, or Renew returns an error.
 // Any renewal error is delivered on the buffered lost channel and stops renewal.
-func StartAutoRenew(ctx context.Context, lease Lease, ttl, interval time.Duration) (stop func(), lost <-chan error) {
+func StartAutoRenew(ctx context.Context, lease Lease, ttl, interval time.Duration, opts ...RenewOption) (stop func(), lost <-chan error) {
 	errCh := make(chan error, 1)
 	if ctx == nil || lease == nil || ttl <= 0 || interval <= 0 || interval >= ttl {
 		errCh <- ErrInvalid
 		close(errCh)
 		return func() {}, errCh
 	}
+	rcfg := renewConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&rcfg)
+		}
+	}
+	tc := clock.EffectiveTimer(rcfg.clock)
 	done := make(chan struct{})
 	var once sync.Once
 	stop = func() {
@@ -122,7 +158,7 @@ func StartAutoRenew(ctx context.Context, lease Lease, ttl, interval time.Duratio
 	}
 	go func() {
 		defer close(errCh)
-		ticker := time.NewTicker(interval)
+		ticker := tc.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -130,7 +166,7 @@ func StartAutoRenew(ctx context.Context, lease Lease, ttl, interval time.Duratio
 				return
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-ticker.C():
 				renewCtx, cancel := context.WithTimeout(ctx, ttl/2)
 				err := lease.Renew(renewCtx, ttl)
 				cancel()
@@ -158,19 +194,21 @@ type memEntry struct {
 // Memory is an in-process Locker with monotonic per-key fencing tokens.
 type Memory struct {
 	mu      sync.Mutex
-	now     func() time.Time
+	clock   clock.Clock
 	entries map[string]memEntry
 	fences  map[string]uint64
 }
+
+func (m *Memory) now() time.Time { return clock.Effective(m.clock).Now().UTC() }
 
 // MemoryOption configures Memory.
 type MemoryOption func(*Memory)
 
 // WithClock overrides the clock used for TTL checks.
-func WithClock(now func() time.Time) MemoryOption {
+func WithClock(c clock.Clock) MemoryOption {
 	return func(m *Memory) {
-		if now != nil {
-			m.now = now
+		if c != nil {
+			m.clock = c
 		}
 	}
 }
@@ -178,7 +216,6 @@ func WithClock(now func() time.Time) MemoryOption {
 // NewMemory creates an in-process Locker.
 func NewMemory(opts ...MemoryOption) *Memory {
 	m := &Memory{
-		now:     time.Now,
 		entries: make(map[string]memEntry),
 		fences:  make(map[string]uint64),
 	}
@@ -187,6 +224,7 @@ func NewMemory(opts ...MemoryOption) *Memory {
 			opt(m)
 		}
 	}
+	m.clock = clock.Effective(m.clock)
 	return m
 }
 

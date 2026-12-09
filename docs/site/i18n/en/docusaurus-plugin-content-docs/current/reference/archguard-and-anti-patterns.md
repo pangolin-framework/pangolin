@@ -28,10 +28,13 @@ import (
 
 func TestArchitectureGuardrails(t *testing.T) {
 	violations, err := archguard.Check(archguard.Config{
-		RootDir:            ".",
-		ModulePath:         "example.com/myshop",
-		SoftDeleteTables:   []string{"books", "orders"},
-		DefinedPermissions: []string{"books.read", "books.write"}, // v0.3.0: pass policyRegistry.Codes()
+		RootDir:                    ".",
+		ModulePath:                 "example.com/myshop",
+		SoftDeleteTables:           []string{"books", "orders"},
+		DefinedPermissions:         []string{"books.read", "books.write"}, // v0.3.0: pass policyRegistry.Codes()
+		EnforceModuleContracts:     true,                                   // v0.5.0
+		EnforceClockDiscipline:     true,                                   // v0.7.1: block production clock bypasses
+		EnforceTestClockDiscipline: true,                                   // v0.7.1: block wall-clock time.Sleep in tests
 	})
 	if err != nil {
 		t.Fatalf("archguard failed: %v", err)
@@ -59,9 +62,14 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `MODULE_UNREGISTERED` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Flags modules defining `ModuleMetadata()` that are never wired via `module.Of[...]` nor instantiated as a root module (`&m.Module{}` in `StartRoot` or a `ForRoot` `[]any`) outside their own package | `//archguard:allow-unregistered-module reason=...` (intentionally optional/conditional modules only) |
 | `MODULE_PRIVATE_IMPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids sibling modules from importing private subpackages (only `contracts` allowed) and forbids external packages from importing a module's `infrastructure/` or `database/` directly | None |
 | `MODULE_PRIVATE_PORT_EXPORT` | (New in `v0.5.0`, `EnforceModuleContracts: true`) Forbids `Export(...)` of adapter types from `infrastructure/`, `database/`, or `internal/`, and of `*Repository` / `*DAO` persistence ports; public interfaces in `contracts/` (e.g. `contracts.ObjectStore`) stay exportable | None |
+| `CLOCK_NO_DIRECT_WALL_CLOCK` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Forbids direct `time.Now`, `time.Since`, and `time.Until` in production code (including aliased imports and function-value indirection) | `//archguard:allow-wall-clock reason=...` |
+| `CLOCK_NO_DIRECT_SLEEP_OR_TIMER` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Forbids direct `time.Sleep`, `time.After`, `time.AfterFunc`, `time.NewTimer`, `time.NewTicker`, and `time.Tick` in production code | `//archguard:allow-wall-clock reason=...` |
+| `CLOCK_NO_INLINE_SYSTEM_CLOCK` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Forbids inline `clock.System()` or literal `nil` passed to `clock.Effective(nil)` / `clock.EffectiveTimer(nil)` / `clock.Func(nil)` inside business code (composition roots `cmd/` / `bootstrap/` and `kernel/clock` exempt) | `//archguard:allow-wall-clock reason=...` |
+| `CLOCK_NO_SQL_WALL_CLOCK` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Scans Go SQL DML strings for database wall-clock calls (`NOW()`, `CURRENT_TIMESTAMP`, `DATETIME('now')`, `UNIXEPOCH()`), excluding DDL `DEFAULT` clauses | `//archguard:allow-sql-wall-clock reason=...` |
+| `TEST_NO_WALL_CLOCK_WAIT` | (New in `v0.7.1`, `EnforceTestClockDiscipline: true`) Forbids unannotated `time.Sleep` / `time.After` in `*_test.go`, requiring `*clock.Fake` or channel synchronization | `//archguard:allow-test-wait reason=...` (genuine OS timeouts or live external broker waits only) |
 
-:::tip[New in v0.5.0]
-Projects scaffolded with `pangolin new` now ship a pre-wired `archguard_test.go` (`EnforceModuleContracts: true`), an upgraded `AGENTS.md` (with Rule 0 module-contract examples), and `.github/copilot-instructions.md` so `go test ./...` mechanically blocks plain-Go folder splitting and over-exporting.
+:::tip[New in v0.7.1]
+Projects scaffolded with `pangolin new` now ship `archguard_test.go` with `EnforceModuleContracts: true`, `EnforceClockDiscipline: true`, and `EnforceTestClockDiscipline: true` enabled by default, plus clock-injection rules in `AGENTS.md` and `.github/copilot-instructions.md`. See [Clock & Deterministic Time](../fundamentals/clock.md).
 :::
 
 ## 2. Common Anti-Patterns Quick Reference
@@ -72,3 +80,4 @@ Projects scaffolded with `pangolin new` now ship a pre-wired `archguard_test.go`
 - **Trying to disable Tenant/Scope isolation with `datafilter.Disable`**: Tenant/Scope is a security boundary and cannot be disabled; cross-tenant work must use an independently authorized top-level operation and `ScopeBinder`.
 - **Passing `expectedVersion == 0` to optimistic locks**: Use `domain.Versioned` (1-based) and `EntityMeta[T].BuildOptimisticUpdate`.
 - **Forgetting soft-delete filters in raw SQL**: Prefer `database.EntityMeta[T]` or `persistence/bob.ContextualSoftDeleteMod`.
+- **Hardcoding `time.Now()`, `time.Sleep()`, or SQL `NOW()`**: Always inject `clock.Clock` / `clock.TimerClock` via constructors (see [Clock & Deterministic Time](../fundamentals/clock.md)), and test with `*clock.Fake` (prefer `clock.NewSentinelFake()`) plus `Advance(...)`.

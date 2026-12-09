@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/features"
@@ -23,7 +24,7 @@ func TestSQLiteEditionsStoreCoverageEdges(t *testing.T) {
 
 	res, _ := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "closed.db"), MaxOpen: 1})
 	st, _ := featdb.NewStore(res.Pool(), res.Dialect())
-	st.Clock = func() time.Time { return time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC) }
+	st.Clock = clock.NewFake(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC))
 	ctx := context.Background()
 
 	// Validation errors.

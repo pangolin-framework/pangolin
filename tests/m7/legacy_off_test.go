@@ -160,6 +160,7 @@ func TestA104LegacyOff(t *testing.T) {
 			base := "http://127.0.0.1:" + port
 			client := &http.Client{Timeout: 2 * time.Second}
 			started := false
+			//archguard:allow-test-wait reason=polling external generated API subprocess /livez readiness
 			for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(250 * time.Millisecond) {
 				response, err := client.Get(base + "/livez")
 				if err == nil {

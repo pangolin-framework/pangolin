@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -46,7 +47,7 @@ func TestAPIKeyWave3RevokeReasonListByCreatorAllowEmptyNameAndCustomPerms(t *tes
 			Read:   "custom.ak.read",
 			Manage: "custom.ak.manage",
 		},
-		Clock: func() time.Time { return now },
+		Clock: clock.Func(func() time.Time { return now }),
 		OnRevoked: func(_ context.Context, _ scope.ScopeRef, keyID string) {
 			revokedIDs = append(revokedIDs, keyID)
 		},

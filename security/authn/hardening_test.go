@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
@@ -112,7 +113,7 @@ func TestKeyRingJWTWhitelistsActiveAndRetiringStatesOnly(t *testing.T) {
 	validSvc, err := NewKeyRingJWT(stubKeyRing{activeKey: k, getKey: k}, KeyRingJWTConfig{
 		Issuer:   "https://iss.local",
 		Audience: "api",
-		Clock:    func() time.Time { return now },
+		Clock:    clock.NewFake(now),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +130,7 @@ func TestKeyRingJWTWhitelistsActiveAndRetiringStatesOnly(t *testing.T) {
 		svc, _ := NewKeyRingJWT(stubKeyRing{activeKey: probe, getKey: probe}, KeyRingJWTConfig{
 			Issuer:   "https://iss.local",
 			Audience: "api",
-			Clock:    func() time.Time { return now },
+			Clock:    clock.NewFake(now),
 		})
 		if _, err := svc.ParseAndVerify(ctx, tok); err != nil {
 			t.Fatalf("expected state %q accepted for verify, got %v", allowedState, err)
@@ -143,7 +144,7 @@ func TestKeyRingJWTWhitelistsActiveAndRetiringStatesOnly(t *testing.T) {
 		svc, _ := NewKeyRingJWT(stubKeyRing{activeKey: probe, getKey: probe}, KeyRingJWTConfig{
 			Issuer:   "https://iss.local",
 			Audience: "api",
-			Clock:    func() time.Time { return now },
+			Clock:    clock.NewFake(now),
 		})
 		if _, err := svc.ParseAndVerify(ctx, tok); !errors.Is(err, identity.ErrUnauthenticated) {
 			t.Fatalf("state %q must be rejected on verify, got %v", rejectedState, err)
@@ -159,13 +160,13 @@ func TestKeyRingJWTConcurrentSignVerifyAndRotate(t *testing.T) {
 	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
 	store, _ := keyring.NewMemoryStore()
 	mgr, _ := keyring.NewManager(store,
-		keyring.WithClock(func() time.Time { return now }),
+		keyring.WithClock(clock.NewFake(now)),
 		keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}),
 	)
 	svc, _ := NewKeyRingJWT(mgr, KeyRingJWTConfig{
 		Issuer:   "https://iss.local",
 		Audience: "api",
-		Clock:    func() time.Time { return now },
+		Clock:    clock.NewFake(now),
 	})
 
 	const workers = 12

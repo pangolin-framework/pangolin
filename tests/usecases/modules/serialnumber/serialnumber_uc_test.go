@@ -59,7 +59,7 @@ func setupSN(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*serialnum
 	})
 
 	svc, err := serialnumber.NewService(setStore, counter, sources,
-		serialnumber.WithClock(clk.Now),
+		serialnumber.WithClock(clk),
 		serialnumber.WithLocalBus(bus),
 	)
 	if err != nil {
@@ -361,7 +361,7 @@ func TestUC_SN_05_DateSegmentResetsAtTenantTimezoneBoundary(t *testing.T) {
 	}
 	counter := sequence.NewStore(env.Dialect)
 	sources := serialnumber.NewValueSourceRegistry()
-	svc, _ := serialnumber.NewService(setStore, counter, sources, serialnumber.WithClock(clk.Now), serialnumber.WithI18nManager(i18nMgr))
+	svc, _ := serialnumber.NewService(setStore, counter, sources, serialnumber.WithClock(clk), serialnumber.WithI18nManager(i18nMgr))
 	mgr := env.NewUOW()
 	actors := ucharness.NewActors(t, env)
 	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})

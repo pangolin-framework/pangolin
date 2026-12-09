@@ -210,6 +210,7 @@ func TestUC_RTM_06_TwoNodesJetStreamRoutesToOwnClientsControlExcluded(t *testing
 		select {
 		case d := <-sControl.Pending():
 			t.Fatalf("control group unexpectedly received t-alpha delivery: %+v", d)
+		//archguard:allow-test-wait reason=live NATS JetStream negative-delivery window confirming cross-tenant isolation
 		case <-time.After(250 * time.Millisecond):
 		}
 	})

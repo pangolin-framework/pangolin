@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -252,11 +253,13 @@ func PredicateSQL(dialect dbport.Dialect, mode MatchMode, objectType, objectIDEx
 type Service struct {
 	store      Store
 	readSource ReadSourceResolver
-	now        func() time.Time
+	clock      clock.Clock
 
 	mu        sync.RWMutex
 	taggables map[string]TaggableSpec
 }
+
+func (s *Service) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 // Option customizes Service.
 type Option func(*Service)
@@ -272,10 +275,10 @@ func WithReadSourceResolver(r ReadSourceResolver) Option {
 }
 
 // WithClock overrides the UTC clock.
-func WithClock(now func() time.Time) Option {
+func WithClock(c clock.Clock) Option {
 	return func(s *Service) {
-		if now != nil {
-			s.now = now
+		if c != nil {
+			s.clock = c
 		}
 	}
 }
@@ -288,7 +291,6 @@ func NewService(store Store, opts ...Option) (*Service, error) {
 	s := &Service{
 		store:      store,
 		readSource: defaultReadSourceResolver{},
-		now:        time.Now,
 		taggables:  make(map[string]TaggableSpec),
 	}
 	for _, opt := range opts {
@@ -296,6 +298,7 @@ func NewService(store Store, opts ...Option) (*Service, error) {
 			opt(s)
 		}
 	}
+	s.clock = clock.Effective(s.clock)
 	return s, nil
 }
 

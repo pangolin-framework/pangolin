@@ -33,11 +33,12 @@ func TestUC_JRN_06_OperationsBrokerOutageDrainAndGracefulShutdown(t *testing.T) 
 			ucharness.EventsMigration(env.Engine),
 		)
 
+		clk := ucharness.NewSentinelClock()
 		dReg, _ := distributed.NewRegistry(distributed.Schema{Type: "ops.ping", Version: 1})
 		pol := outbox.Policy{
 			Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: time.Millisecond, RetryMax: 5 * time.Millisecond, MaxAttempts: 5,
 		}
-		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, pol)
+		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, pol, eventsdb.WithClock(clk))
 		pub, _ := outbox.NewPublisher(dReg, evStore)
 		res := &eventsdb.Resource{Base: env.Resource, Publisher: pub}
 		iso := uow.ReadCommitted
@@ -84,7 +85,7 @@ func TestUC_JRN_06_OperationsBrokerOutageDrainAndGracefulShutdown(t *testing.T) 
 
 			// 2. Broker recovers -> drain all 3 pending events to sent!
 			broker.SetMode(ucharness.BrokerAck)
-			time.Sleep(15 * time.Millisecond)
+			clk.Advance(time.Second)
 			for i := 0; i < 10; i++ {
 				sent, err := worker.Dispatch(context.Background())
 				if err != nil {

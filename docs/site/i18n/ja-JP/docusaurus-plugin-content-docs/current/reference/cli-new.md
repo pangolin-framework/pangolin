@@ -6,7 +6,7 @@ description: pangolin new を用いて tenant-only、organization-enabled、ま�
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-`pangolin new` は**現在の作業ディレクトリ配下**に、単独でビルド・テスト可能な Go モジュラーモノリスプロジェクトを新規作成し、CLI と同一バージョン（`0.7.0`）の `framework/` ランタイムと `runtime-manifest.json` ハッシュマニフェストを同梱します。
+`pangolin new` は**現在の作業ディレクトリ配下**に、単独でビルド・テスト可能な Go モジュラーモノリスプロジェクトを新規作成し、CLI と同一バージョン（`0.7.1`）の `framework/` ランタイムと `runtime-manifest.json` ハッシュマニフェストを同梱します。
 
 > **作業ディレクトリの注意**: `pangolin new` を実行する前に、作成先プロジェクトの**親ディレクトリ**へ移動してください。
 
@@ -79,7 +79,7 @@ CLI のインストール、プロジェクト作成、単体テスト実行、D
 
 ```powershell
 # 1. pangolin CLI をインストール（既にインストール済みの場合はスキップ）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # 2. 作成先の親ディレクトリでプロジェクトを作成（必要に応じて --with organization や --realtime を追加）
 pangolin new bookstore --template modular-monolith
@@ -98,7 +98,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. pangolin CLI をインストール（既にインストール済みの場合はスキップ）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.7.1
 
 # 2. 作成先の親ディレクトリでプロジェクトを作成（必要に応じて --with organization や --realtime を追加）
 pangolin new bookstore --template modular-monolith
@@ -119,9 +119,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - `pangolin new` が成功すると次のように出力されます。
   ```text
-  Created bookstore profile tenant-only runtime 0.7.0
+  Created bookstore profile tenant-only runtime 0.7.1
   ```
-  （`--with organization` を付けた場合は `Created bookstore-org profile organization-enabled runtime 0.7.0`）
+  （`--with organization` を付けた場合は `Created bookstore-org profile organization-enabled runtime 0.7.1`）
 - `/readyz` ヘルスチェックは HTTP **`204`** を返します。
 
 ### 複数の生成プロジェクトを同時に起動する（カスタムポート）

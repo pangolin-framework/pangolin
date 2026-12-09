@@ -8,6 +8,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 )
 
@@ -41,6 +42,7 @@ return 0
 type Locker struct {
 	client goredis.UniversalClient
 	prefix string
+	clock  clock.Clock
 }
 
 // NewLocker creates a Redis Lua distributed Locker.
@@ -48,9 +50,11 @@ func NewLocker(client goredis.UniversalClient, opts ...Option) (*Locker, error) 
 	if client == nil {
 		return nil, lock.ErrInvalid
 	}
+	cfg := resolveConfig(opts)
 	return &Locker{
 		client: client,
-		prefix: resolvePrefix(opts),
+		prefix: cfg.prefix,
+		clock:  cfg.clock,
 	}, nil
 }
 
@@ -78,7 +82,8 @@ func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lo
 		lockKey: lockKey,
 		token:   tok,
 		fence:   uint64(fence),
-		expires: time.Now().Add(ttl),
+		clock:   clock.Effective(l.clock),
+		expires: clock.Effective(l.clock).Now().Add(ttl),
 	}, nil
 }
 
@@ -88,6 +93,7 @@ type redisLease struct {
 	lockKey  string
 	token    string
 	fence    uint64
+	clock    clock.Clock
 	opMu     sync.Mutex
 	mu       sync.Mutex
 	expires  time.Time
@@ -123,7 +129,7 @@ func (l *redisLease) Renew(ctx context.Context, ttl time.Duration) error {
 		return lock.ErrLeaseLost
 	}
 	l.mu.Lock()
-	l.expires = time.Now().Add(ttl)
+	l.expires = clock.Effective(l.clock).Now().Add(ttl)
 	l.mu.Unlock()
 	return nil
 }

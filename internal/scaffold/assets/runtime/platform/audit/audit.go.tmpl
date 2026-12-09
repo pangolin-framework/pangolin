@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -47,12 +48,15 @@ func valid(r Record) bool {
 // use NewRecorder(dialect) for configuration-driven multi-database deployments.
 type Recorder struct {
 	Dialect database.Dialect
+	Clock   clock.Clock
 }
 
 // NewRecorder returns a transactional audit Recorder configured for dialect.
 func NewRecorder(dialect database.Dialect) Recorder {
 	return Recorder{Dialect: dialect.Effective()}
 }
+
+func (rec Recorder) now() time.Time { return clock.Effective(rec.Clock).Now().UTC() }
 
 func (rec Recorder) Record(ctx context.Context, r Record) error {
 	if !valid(r) {
@@ -87,7 +91,7 @@ func (rec Recorder) Record(ctx context.Context, r Record) error {
 			r.Result,
 			r.Trace,
 			int64(r.Duration),
-			database.TimestampParam(d, time.Now().UTC()),
+			database.TimestampParam(d, rec.now()),
 		)
 		return err
 	}
@@ -114,7 +118,7 @@ func (rec Recorder) Record(ctx context.Context, r Record) error {
 		r.Result,
 		r.Trace,
 		int64(r.Duration),
-		database.TimestampParam(d, time.Now().UTC()),
+		database.TimestampParam(d, rec.now()),
 		extraJSON,
 	)
 	return err
@@ -132,6 +136,17 @@ type SecurityLog struct {
 	writer   io.Writer
 	mu       sync.Mutex
 	identity scope.IdentityReader
+	clock    clock.Clock
+}
+
+// SetClock overrides the clock used for SecurityLog entry timestamps.
+func (l *SecurityLog) SetClock(c clock.Clock) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.clock = clock.Effective(c)
+	l.mu.Unlock()
 }
 
 func NewSecurityLog(writer io.Writer, identity ...scope.IdentityReader) (*SecurityLog, error) {
@@ -164,9 +179,9 @@ func (l *SecurityLog) Write(ctx context.Context, r Record) error {
 			b.Principal = p
 		}
 	}
-	entry := Entry{At: time.Now().UTC(), Principal: b.Principal, Scope: b.Ref, Record: r}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	entry := Entry{At: clock.Effective(l.clock).Now().UTC(), Principal: b.Principal, Scope: b.Ref, Record: r}
 	return json.NewEncoder(l.writer).Encode(entry)
 }
 

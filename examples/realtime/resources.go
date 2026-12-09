@@ -9,10 +9,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	eventpg "github.com/pangolin-framework/pangolin/events/postgres"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/modules/realtime"
@@ -20,8 +23,6 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
-	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type demoSettings struct {
@@ -131,7 +132,7 @@ func (f *demoFoundation) startIngress(ctx context.Context, hub *realtime.Hub) (f
 	f.receiver, f.stopWorker, f.cancelWorker, f.workerDone = receiver, stop, abort, done
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := clock.System().NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for run.Err() == nil {
 			work, cancel := context.WithTimeout(workParent, 3*time.Second)
@@ -142,7 +143,7 @@ func (f *demoFoundation) startIngress(ctx context.Context, hub *realtime.Hub) (f
 			}
 			select {
 			case <-run.Done():
-			case <-ticker.C:
+			case <-ticker.C():
 			}
 		}
 	}()

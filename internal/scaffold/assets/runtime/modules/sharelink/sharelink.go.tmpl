@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -167,8 +168,10 @@ type Service struct {
 	store    Store
 	audit    AuditSink
 	identity scope.IdentityReader
-	now      func() time.Time
+	clock    clock.Clock
 }
+
+func (s *Service) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 type Option func(*Service)
 
@@ -180,10 +183,10 @@ func WithIdentityReader(reader scope.IdentityReader) Option {
 	return func(s *Service) { s.identity = reader }
 }
 
-func WithClock(now func() time.Time) Option {
+func WithClock(c clock.Clock) Option {
 	return func(s *Service) {
-		if now != nil {
-			s.now = now
+		if c != nil {
+			s.clock = c
 		}
 	}
 }
@@ -192,12 +195,13 @@ func NewService(store Store, opts ...Option) (*Service, error) {
 	if store == nil {
 		return nil, ErrInvalid
 	}
-	s := &Service{store: store, now: time.Now}
+	s := &Service{store: store}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	s.clock = clock.Effective(s.clock)
 	return s, nil
 }
 

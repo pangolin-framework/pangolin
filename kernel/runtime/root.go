@@ -52,6 +52,10 @@ func (e engineComposition) services(owner string) module.Services {
 	return erroringServices{owner: owner}
 }
 
+func (e engineComposition) provideBuiltIn(p di.Provider) error {
+	return e.engine.ProvideBuiltIn(p)
+}
+
 func (e engineComposition) provide(owner string, p di.Provider) error {
 	return e.engine.Provide(owner, p)
 }
@@ -121,6 +125,12 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 	}
 	comp, err := newRootComposition(plan, h.options.CleanupTimeout)
 	if err != nil {
+		return err
+	}
+	if err = comp.provideBuiltIn(di.ClockProvider(h.options.Clock)); err != nil {
+		return err
+	}
+	if err = comp.provideBuiltIn(di.TimerClockProvider(h.options.Clock)); err != nil {
 		return err
 	}
 	defaults := map[string]string{}

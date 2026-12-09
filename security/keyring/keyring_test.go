@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
 
@@ -140,10 +141,10 @@ func TestManagerLifecycleAndConcurrency(t *testing.T) {
 			keyring.PurposeJWTSigning:         keyring.AlgEd25519,
 			keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
 		}),
-		keyring.WithClock(func() time.Time {
+		keyring.WithClock(clock.Func(func() time.Time {
 			n := tickStep.Add(1)
 			return baseTick.Add(time.Duration(n) * time.Second)
-		}),
+		})),
 	)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -335,5 +336,23 @@ func TestLoadStaticStoreFromConfigAndReadOnly(t *testing.T) {
 	// EnsureActive on missing purpose fails closed with ErrReadOnly.
 	if _, err := mgr.EnsureActive(ctx, keyring.PurposeOIDCSecret, keyring.AlgAES256GCM); !errors.Is(err, keyring.ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly for missing static purpose, got %v", err)
+	}
+
+	// LoadStaticStoreFromConfigWithClock stamps deterministic CreatedAt timestamps.
+	fake := clock.NewSentinelFake()
+	clkStore, err := keyring.LoadStaticStoreFromConfigWithClock(cfg, fake,
+		keyring.ConfigKeySpec{
+			ConfigKey: "security.keys.settings",
+			KeyID:     "env-settings-clk",
+			Purpose:   keyring.PurposeSettingsEncryption,
+			Algorithm: keyring.AlgAES256GCM,
+		},
+	)
+	if err != nil {
+		t.Fatalf("LoadStaticStoreFromConfigWithClock: %v", err)
+	}
+	clkKey, err := clkStore.Get(ctx, keyring.PurposeSettingsEncryption, "env-settings-clk")
+	if err != nil || !clkKey.CreatedAt.Equal(clock.SentinelTime) {
+		t.Fatalf("static key CreatedAt = %v (err=%v), want %v", clkKey.CreatedAt, err, clock.SentinelTime)
 	}
 }

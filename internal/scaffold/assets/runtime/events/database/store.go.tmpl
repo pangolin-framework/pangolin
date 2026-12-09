@@ -17,6 +17,7 @@ import (
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/observability"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -68,32 +69,55 @@ type Store struct {
 	dialect  dbport.Dialect
 	policy   outbox.Policy
 	capacity Capacity
+	clock    clock.Clock
 }
 
 var _ outbox.Store = (*Store)(nil)
 var _ inbox.Store = (*Store)(nil)
 
-func NewStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy) (*Store, error) {
+// StoreOption customizes events database Store construction.
+type StoreOption func(*Store)
+
+// WithClock injects a deterministic Clock for outbox/inbox timestamps, leases,
+// and retry schedules.
+func WithClock(c clock.Clock) StoreOption {
+	return func(s *Store) {
+		if c != nil {
+			s.clock = c
+		}
+	}
+}
+
+func NewStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy, opts ...StoreOption) (*Store, error) {
 	if db == nil {
 		return nil, outbox.ErrUnavailable
 	}
 	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
-	return &Store{db: db, dialect: dialect.Effective(), policy: policy}, nil
+	s := &Store{db: db, dialect: dialect.Effective(), policy: policy}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	s.clock = clock.Effective(s.clock)
+	return s, nil
 }
 
-func NewBoundedStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy, capacity Capacity) (*Store, error) {
+func NewBoundedStore(db *sql.DB, dialect dbport.Dialect, policy outbox.Policy, capacity Capacity, opts ...StoreOption) (*Store, error) {
 	if capacity.Outbox <= 0 || capacity.Inbox <= 0 {
 		return nil, ErrCapacity
 	}
-	s, err := NewStore(db, dialect, policy)
+	s, err := NewStore(db, dialect, policy, opts...)
 	if err != nil {
 		return nil, err
 	}
 	s.capacity = capacity
 	return s, nil
 }
+
+func (s *Store) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
 
 func (s *Store) outboxTable() string   { return s.dialect.Table("pangolin_events", "outbox") }
 func (s *Store) inboxTable() string    { return s.dialect.Table("pangolin_events", "inbox") }
@@ -150,7 +174,7 @@ func (s *Store) Append(ctx context.Context, e distributed.Envelope, raw []byte) 
 			return err
 		}
 	}
-	now := dbport.TimestampParam(d, time.Now().UTC())
+	now := dbport.TimestampParam(d, s.now())
 	query := fmt.Sprintf(
 		"INSERT INTO %s(event_id,tenant_id,scope_kind,scope_id,envelope,next_attempt_at,created_at) VALUES(%s)",
 		tbl, d.Placeholders(1, 7),
@@ -245,7 +269,7 @@ func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*out
 	defer rollbackSQL(tx)
 	d := s.dialect
 	tbl := s.outboxTable()
-	now := time.Now().UTC()
+	now := s.now()
 	nowParam := dbport.TimestampParam(d, now)
 
 	deadSQL := fmt.Sprintf(
@@ -301,7 +325,7 @@ func (s *Store) Claim(ctx context.Context, worker string, p outbox.Policy) (*out
 func (s *Store) Complete(ctx context.Context, c outbox.Claim, success bool, delay time.Duration, code string) error {
 	d := s.dialect
 	tbl := s.outboxTable()
-	now := time.Now().UTC()
+	now := s.now()
 	state := "pending"
 	var sentAt any
 	if success {
@@ -342,7 +366,7 @@ func (s *Store) Persist(ctx context.Context, group string, e distributed.Envelop
 	tbl := s.inboxTable()
 	counterTbl := s.countersTable()
 	hash := sha256.Sum256(raw)
-	now := dbport.TimestampParam(d, time.Now().UTC())
+	now := dbport.TimestampParam(d, s.now())
 	// Insert first inside tx so idempotent duplicates (RowsAffected == 0) never
 	// touch capacity counters and succeed even when the queue is saturated.
 	// For newly inserted rows (RowsAffected == 1), atomically reserve one slot in
@@ -417,7 +441,7 @@ func (s *Store) Candidates(ctx context.Context, group string, limit int) ([]inbo
 	}
 	d := s.dialect
 	tbl := s.inboxTable()
-	now := dbport.TimestampParam(d, time.Now().UTC())
+	now := dbport.TimestampParam(d, s.now())
 	selectSQL := fmt.Sprintf(
 		"SELECT event_id,envelope,verified_producer,version,fingerprint FROM %s WHERE consumer_group=%s AND state='pending' AND next_attempt_at <= %s ORDER BY created_at,event_id LIMIT %s",
 		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
@@ -462,7 +486,7 @@ func (s *Store) Lock(ctx context.Context, c inbox.Candidate) (bool, error) {
 	d := s.dialect
 	tbl := s.inboxTable()
 	e := c.Envelope
-	now := dbport.TimestampParam(d, time.Now().UTC())
+	now := dbport.TimestampParam(d, s.now())
 	selectSQL := fmt.Sprintf(
 		"SELECT envelope,fingerprint,verified_producer FROM %s WHERE consumer_group=%s AND event_id=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state='pending' AND version=%s AND next_attempt_at <= %s%s",
 		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), s.lockClause(),
@@ -501,7 +525,7 @@ func (s *Store) Processed(ctx context.Context, c inbox.Candidate) error {
 	}
 	d := s.dialect
 	tbl := s.inboxTable()
-	now := dbport.TimestampParam(d, time.Now().UTC())
+	now := dbport.TimestampParam(d, s.now())
 	updateSQL := fmt.Sprintf(
 		"UPDATE %s SET state='processed',processed_at=%s,version=version+1 WHERE consumer_group=%s AND event_id=%s AND version=%s AND state='pending' AND fingerprint=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s",
 		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
@@ -530,7 +554,7 @@ func (s *Store) Retry(ctx context.Context, c inbox.Candidate, maxAttempts int, d
 		}
 	}
 	tbl := s.inboxTable()
-	nextAttempt := dbport.TimestampParam(d, time.Now().UTC().Add(delay))
+	nextAttempt := dbport.TimestampParam(d, s.now().Add(delay))
 	updateSQL := fmt.Sprintf(
 		// state must be assigned before attempts: MySQL evaluates SET assignments
 		// left to right and later ones see already-updated columns.

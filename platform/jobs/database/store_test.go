@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -379,5 +380,82 @@ func TestJobsStoreFullLifecycle(t *testing.T) {
 	}
 	if _, err := store.Stats(authCtx); err == nil {
 		t.Fatalf("Stats on closed DB should fail")
+	}
+}
+
+func TestJobsStoreWithDeterministicClock(t *testing.T) {
+	db, mgr, _, authCtx := setupSQLiteJobs(t, "jobs_store_clock", 4)
+	reg, err := jobs.NewRegistry(64<<10, jobs.Definition{
+		Type:     "emails.send",
+		Version:  1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle:   func(context.Context, jobs.Job) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("jobs.NewRegistry: %v", err)
+	}
+	pol := jobs.Policy{
+		Lease:            5 * time.Second,
+		ExecutionTimeout: 3 * time.Second,
+		CleanupTimeout:   time.Second,
+		PollInterval:     50 * time.Millisecond,
+		RetryInitial:     50 * time.Millisecond,
+		RetryMax:         500 * time.Millisecond,
+		Retention:        2 * time.Minute,
+		MaxAttempts:      3,
+		Concurrency:      1,
+		BatchSize:        1,
+		MaxPending:       4,
+	}
+	fake := clock.NewSentinelFake()
+	store, err := jobsdb.NewStore(db, dbport.SQLiteDialect, reg, pol, func(context.Context, string) error { return nil }, jobsdb.WithClock(fake), jobsdb.WithClock(nil), nil)
+	if err != nil {
+		t.Fatalf("NewStore with clock: %v", err)
+	}
+
+	j := jobs.Job{
+		ID:       "clk-job-1",
+		Type:     "emails.send",
+		Version:  1,
+		Owner:    scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"},
+		Actor:    scope.PrincipalRef{Kind: "user", ID: "u1"},
+		DueAt:    clock.SentinelTime,
+		Deadline: clock.SentinelTime.Add(time.Hour),
+		Payload:  json.RawMessage(`{"to":"clock@test"}`),
+	}
+	if err := mgr.Within(authCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return store.Enqueue(txCtx, j)
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// Advance virtual clock 10s -> Stats().Oldest must reflect virtual age cleanly.
+	fake.Advance(10 * time.Second)
+	st, err := store.Stats(authCtx)
+	if err != nil || st.Pending != 1 || st.Oldest != 10*time.Second {
+		t.Fatalf("Stats with sentinel clock = (%+v, %v), want Pending=1 Oldest=10s", st, err)
+	}
+
+	// Claim and let virtual lease expire so a second worker takes over without sleeping.
+	c1, err := store.Claim(authCtx, "w-clock-1")
+	if err != nil || c1 == nil || c1.Job.ID != "clk-job-1" {
+		t.Fatalf("Claim 1: %+v err=%v", c1, err)
+	}
+	fake.Advance(pol.Lease + time.Second)
+	c2, err := store.Claim(authCtx, "w-clock-2")
+	if err != nil || c2 == nil || c2.Job.ID != "clk-job-1" || c2.Attempts != 2 {
+		t.Fatalf("Claim 2 after virtual lease expiry: %+v err=%v", c2, err)
+	}
+	if err := store.Finish(authCtx, *c2, true, 0, ""); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	// Purge before Retention removes 0; advancing past Retention purges the succeeded job.
+	if purged, err := store.Purge(authCtx); err != nil || purged != 0 {
+		t.Fatalf("Purge before retention: purged=%d err=%v", purged, err)
+	}
+	fake.Advance(pol.Retention + time.Second)
+	if purged, err := store.Purge(authCtx); err != nil || purged != 1 {
+		t.Fatalf("Purge after virtual retention: purged=%d err=%v", purged, err)
 	}
 }

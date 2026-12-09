@@ -130,6 +130,18 @@
 
 ---
 
+## `v0.7.1` — 統一可 DI 時鐘（`kernel/clock`）、反繞過靜態檢查與兩段式發版硬鎖
+
+**主題**：正式取代並撤回 `v0.7.0`（於根模組與 4 個可發布子模組 `go.mod` 宣告 `retract v0.7.0` 解決 `sum.golang.org` 雜湊漂移），統一全框架可 DI 注入時鐘與測試確定性，並將反繞過檢查與不可變兩段式發版紀律下沉至靜態護欄與 pre-push 硬鎖。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **統一可 DI 時鐘介面與全倉遷移（`kernel/clock`）** | 零內部依賴 `kernel/clock`（`Clock`／`TimerClock`／`System()`／`*Fake`／`NewSentinelFake()`／`clock.Func`）、`module.Composition.ProvideBuiltIn` 與 `kernel/runtime`／`kernel/app` 內建自動注入；全框架 30 組既有時鐘與 17 個硬寫組件全面遷移；`events/postgres`（14 處）與 `platform/jobs/postgres`（9 處）DML `now()` 全數參數化；消除單元與使用案例測試對牆鐘 `time.Sleep` 的依賴 | **100% 自建（純標準庫）**，零新增第三方依賴、零新增資料庫遷移 | 已交付（`v0.7.1`） |
+| **時鐘反繞過靜態護欄（`tools/archguard`）** | 新增 5 條零依賴 AST/SQL 規則（`CLOCK_NO_DIRECT_WALL_CLOCK`、`CLOCK_NO_DIRECT_SLEEP_OR_TIMER`、`CLOCK_NO_INLINE_SYSTEM_CLOCK`、`CLOCK_NO_SQL_WALL_CLOCK`、`TEST_NO_WALL_CLOCK_WAIT`）與嵌套 Go 子模組動態掃描；框架自檢與 `pangolin new` 範本預設全開 | **100% 自建（`go/ast` + `go/parser`）** | 已交付（`v0.7.1`） |
+| **不可變 Tag 與嚴格兩段式發版硬鎖（`.githooks/pre-push`）** | 根模組與 4 個子模組宣告 `retract v0.7.0`；`scripts/local_ci.py` pre-push 強制阻擋刪改已發布 tag、同次推送 `main` 與 tag、tag 指向未上 `origin/main` 的 commit，以及根 tag 合併超過 3 個 tag 推送 | **100% 自建**，附完整真實 Git + bare remote 回歸測試 | 已交付（`v0.7.1`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。

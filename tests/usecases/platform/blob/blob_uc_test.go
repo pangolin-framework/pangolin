@@ -53,7 +53,7 @@ func TestUC_BLB_01_StageCommitAndRollbackGC(t *testing.T) {
 		reg, c, mgr, actors := setupBlob(t, env, blob.ContainerConfig{
 			Name:       "docs",
 			StagingTTL: 5 * time.Minute,
-		}, blob.WithClock(clk.Now))
+		}, blob.WithClock(clk))
 		ctx := actors.AsUser(t, "t-alpha", "alice")
 		tbl := env.Observer.Table("pangolin_blob", "objects")
 
@@ -332,7 +332,7 @@ func TestUC_BLB_05_CollectOrphansCleansExpiredStagedAndDeletingAndUpdatesUsage(t
 	reg, c, mgr, actors := setupBlob(t, env, blob.ContainerConfig{
 		Name:       "orphan-docs",
 		StagingTTL: 5 * time.Minute,
-	}, blob.WithClock(clk.Now))
+	}, blob.WithClock(clk))
 	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 	blobTbl := env.Observer.Table("pangolin_blob", "objects")
 

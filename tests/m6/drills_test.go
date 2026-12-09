@@ -371,6 +371,7 @@ func until(t *testing.T, timeout time.Duration, probe func() bool) {
 		if probe() {
 			return
 		}
+		//archguard:allow-test-wait reason=polling live child process/HTTP/DB drill condition
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("drill condition not reached within %s", timeout)

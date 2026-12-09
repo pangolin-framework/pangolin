@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -148,11 +149,13 @@ type Registry struct {
 	store           MetadataStore
 	quota           QuotaChecker
 	overwritePolicy OverwritePolicy
-	now             func() time.Time
+	clock           clock.Clock
 
 	mu         sync.RWMutex
 	containers map[string]ContainerConfig
 }
+
+func (r *Registry) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
 
 // RegistryOption customizes Registry.
 type RegistryOption func(*Registry)
@@ -168,10 +171,10 @@ func WithOverwritePolicy(p OverwritePolicy) RegistryOption {
 }
 
 // WithClock overrides the clock used for staging TTL and GC timestamps.
-func WithClock(now func() time.Time) RegistryOption {
+func WithClock(c clock.Clock) RegistryOption {
 	return func(r *Registry) {
-		if now != nil {
-			r.now = now
+		if c != nil {
+			r.clock = c
 		}
 	}
 }
@@ -184,7 +187,6 @@ func NewRegistry(defaultProvider Provider, store MetadataStore, opts ...Registry
 	r := &Registry{
 		defaultProvider: defaultProvider,
 		store:           store,
-		now:             time.Now,
 		containers:      make(map[string]ContainerConfig),
 	}
 	for _, opt := range opts {
@@ -192,6 +194,7 @@ func NewRegistry(defaultProvider Provider, store MetadataStore, opts ...Registry
 			opt(r)
 		}
 	}
+	r.clock = clock.Effective(r.clock)
 	return r, nil
 }
 

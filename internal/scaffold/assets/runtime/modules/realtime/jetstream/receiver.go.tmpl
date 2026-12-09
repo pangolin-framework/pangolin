@@ -10,6 +10,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/nats"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/realtime"
 	"github.com/pangolin-framework/pangolin/observability"
 )
@@ -46,15 +47,28 @@ type liveSubscription interface {
 type Receiver struct {
 	sub      liveSubscription
 	hub      *realtime.Hub
+	clock    clock.TimerClock
 	cancel   context.CancelFunc
 	done     chan struct{}
 	cleanup  sync.Once
 	closeErr error
 }
 
+// StartOption customizes Receiver startup.
+type StartOption func(*Receiver)
+
+// WithClock injects a Clock/TimerClock for receiver retry backoff sleeps.
+func WithClock(c clock.Clock) StartOption {
+	return func(r *Receiver) {
+		if c != nil {
+			r.clock = clock.EffectiveTimer(c)
+		}
+	}
+}
+
 // Start creates the consumer before returning readiness. Only this receiver
 // consumes its consumer identity. Broker connections are owned by composition.
-func Start(ctx context.Context, broker *nats.Broker, hub *realtime.Hub, dedupCapacity int) (*Receiver, error) {
+func Start(ctx context.Context, broker *nats.Broker, hub *realtime.Hub, dedupCapacity int, opts ...StartOption) (*Receiver, error) {
 	if hub == nil || dedupCapacity <= 0 {
 		return nil, realtime.ErrInvalid
 	}
@@ -62,10 +76,20 @@ func Start(ctx context.Context, broker *nats.Broker, hub *realtime.Hub, dedupCap
 	if err != nil {
 		return nil, err
 	}
+	return startSubscription(ctx, sub, hub, dedupCapacity, opts...), nil
+}
+
+func startSubscription(ctx context.Context, sub liveSubscription, hub *realtime.Hub, dedupCapacity int, opts ...StartOption) *Receiver {
 	run, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	r := &Receiver{sub: sub, hub: hub, cancel: cancel, done: make(chan struct{})}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	r.clock = clock.EffectiveTimer(r.clock)
 	go r.run(run, dedupCapacity)
-	return r, nil
+	return r
 }
 
 func (r *Receiver) run(ctx context.Context, capacity int) {
@@ -78,10 +102,7 @@ func (r *Receiver) run(ctx context.Context, capacity int) {
 		item, err := r.sub.Next(fetch)
 		finish()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-			case <-time.After(250 * time.Millisecond):
-			}
+			_ = clock.EffectiveTimer(r.clock).Sleep(ctx, 250*time.Millisecond)
 			continue
 		}
 		if item.Invalid {

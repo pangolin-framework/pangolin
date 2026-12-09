@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -107,9 +108,21 @@ func TestJobsPostgresStoreGuardsAndClosedPool(t *testing.T) {
 	if _, err := NewStore(pool, reg, jobs.Policy{}, allow); err == nil {
 		t.Fatal("invalid policy accepted")
 	}
-	st, err := NewStore(pool, reg, pol, allow)
+	st, err := NewStore(pool, reg, pol, allow, WithClock(nil), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	fake := clock.NewSentinelFake()
+	clkSt, err := NewStore(pool, reg, pol, allow, WithClock(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clkSt.now().Equal(clock.SentinelTime) {
+		t.Fatalf("WithClock now = %v, want %v", clkSt.now(), clock.SentinelTime)
+	}
+	fake.Advance(time.Minute)
+	if !clkSt.now().Equal(clock.SentinelTime.Add(time.Minute)) {
+		t.Fatalf("WithClock advanced now = %v", clkSt.now())
 	}
 	denySt, _ := NewStore(pool, reg, pol, deny)
 

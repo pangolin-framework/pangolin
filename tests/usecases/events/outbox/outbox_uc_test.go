@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -19,7 +19,7 @@ import (
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
-func setupOutbox(t *testing.T, env *ucharness.Env, pol outbox.Policy) (uow.UnitOfWorkManager, *outbox.Publisher, *eventsdb.Store, *ucharness.Actors) {
+func setupOutbox(t *testing.T, env *ucharness.Env, pol outbox.Policy, storeOpts ...eventsdb.StoreOption) (uow.UnitOfWorkManager, *outbox.Publisher, *eventsdb.Store, *ucharness.Actors) {
 	t.Helper()
 	ucharness.Migrate(t, env,
 		ucharness.TenancyMigration(env.Engine),
@@ -31,7 +31,7 @@ func setupOutbox(t *testing.T, env *ucharness.Env, pol outbox.Policy) (uow.UnitO
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	store, err := eventsdb.NewStore(env.DB, env.Dialect, pol)
+	store, err := eventsdb.NewStore(env.DB, env.Dialect, pol, storeOpts...)
 	if err != nil {
 		t.Fatalf("eventsdb.NewStore: %v", err)
 	}
@@ -255,6 +255,7 @@ func TestUC_OBX_03_ConcurrentClaimNoOverlapAndStaleLeaseRejected(t *testing.T) {
 
 func TestUC_OBX_04_BoundedRetryBackoffToDeadAndReplay(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		clk := ucharness.NewSentinelClock()
 		pol := outbox.Policy{
 			Lease:        5 * time.Second,
 			SendTimeout:  2 * time.Second,
@@ -262,7 +263,7 @@ func TestUC_OBX_04_BoundedRetryBackoffToDeadAndReplay(t *testing.T) {
 			RetryMax:     50 * time.Millisecond,
 			MaxAttempts:  2,
 		}
-		mgr, pub, store, actors := setupOutbox(t, env, pol)
+		mgr, pub, store, actors := setupOutbox(t, env, pol, eventsdb.WithClock(clk))
 		ctx := actors.AsUser(t, "t-alpha", "alice")
 		outTbl := env.Observer.Table("pangolin_events", "outbox")
 
@@ -288,8 +289,8 @@ func TestUC_OBX_04_BoundedRetryBackoffToDeadAndReplay(t *testing.T) {
 			if sent1 || err1 == nil {
 				t.Fatalf("attempt 1 = (%v, %v), want (false, err)", sent1, err1)
 			}
-			// Wait past RetryMax (50ms) -> Attempt 2 -> fails and hits MaxAttempts=2 -> dead!
-			time.Sleep(60 * time.Millisecond)
+			// Advance past RetryMax -> Attempt 2 -> fails and hits MaxAttempts=2 -> dead!
+			clk.Advance(pol.RetryMax + time.Second)
 			sent2, err2 := w.Dispatch(context.Background())
 			if sent2 || err2 == nil {
 				t.Fatalf("attempt 2 = (%v, %v), want (false, err)", sent2, err2)

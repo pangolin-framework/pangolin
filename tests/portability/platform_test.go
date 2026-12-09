@@ -28,6 +28,7 @@ import (
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
@@ -321,7 +322,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 
 	// 3. Neutral platform/audit Recorder (commit + rollback)
+	auditClk := clock.NewSentinelFake()
 	auditRec := audit.NewRecorder(dialect)
+	auditRec.Clock = auditClk
 	aliceCtx := bindTenant(alice)
 	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(work context.Context) error {
 		return auditRec.Record(work, audit.Record{
@@ -562,12 +565,13 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		MaxPending:       10,
 		JitterFraction:   0,
 	}
-	jobStore, err := jobsdb.NewStore(h.AuthorityDB, dialect, jobReg, jobPolicy, func(context.Context, string) error { return nil })
+	jobClk := clock.NewSentinelFake()
+	jobStore, err := jobsdb.NewStore(h.AuthorityDB, dialect, jobReg, jobPolicy, func(context.Context, string) error { return nil }, jobsdb.WithClock(jobClk))
 	if err != nil {
 		t.Fatalf("[%s] jobsdb.NewStore: %v", h.Name, err)
 	}
 	aliceCtx = bindTenant(alice)
-	now := time.Now().UTC()
+	now := jobClk.Now()
 	j1 := jobs.Job{
 		ID:       "job-1",
 		Type:     "email.send",
@@ -609,7 +613,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err != nil || st.Pending != 0 || st.Processing != 0 || st.Dead != 0 {
 		t.Fatalf("[%s] jobStore.Stats = (%+v, %v)", h.Name, st, err)
 	}
-	time.Sleep(5 * time.Millisecond)
+	jobClk.Advance(jobPolicy.Retention + time.Second)
 	purged, err := jobStore.Purge(ctx)
 	if err != nil || purged != 2 {
 		t.Fatalf("[%s] jobStore.Purge = (%d, %v), want (2, nil)", h.Name, purged, err)
@@ -1201,7 +1205,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 
 	// 17. Neutral platform/audit Hash-Chain (4700004: Record + VerifyChain)
-	auditMgr, err := audit.NewManager(h.AuthorityDB, dialect, audit.WithHashChain(true))
+	// Advance past legacy unlinked auditRec timestamps before starting the hash chain.
+	auditClk.Advance(time.Second)
+	auditMgr, err := audit.NewManager(h.AuthorityDB, dialect, audit.WithHashChain(true), audit.WithManagerClock(auditClk))
 	if err != nil {
 		t.Fatalf("[%s] audit.NewManager: %v", h.Name, err)
 	}
@@ -1220,6 +1226,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	auditExtMgr, err := audit.NewManager(h.AuthorityDB, dialect,
 		audit.WithHashChain(true),
 		audit.WithIndexedProperties("credential_id", "source"),
+		audit.WithManagerClock(auditClk),
 	)
 	if err != nil {
 		t.Fatalf("[%s] auditExtMgr: %v", h.Name, err)
@@ -1458,7 +1465,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 
 	// 22. Neutral platform/sequence (4800002) + CodeGenerator + modules/serialnumber (OverflowTiers over settings/database)
 	seqStore := sequence.NewStore(dialect)
-	codeGen, _ := sequence.NewCodeGenerator(seqStore, sequence.WithClock(func() time.Time { return fireAt }))
+	codeGen, _ := sequence.NewCodeGenerator(seqStore, sequence.WithClock(clock.Func(func() time.Time { return fireAt })))
 	_ = codeGen.Define("port_mem", "M-{yyyy}-{seq:4}")
 	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
 		code, err := codeGen.Next(uctx, "port_mem")
@@ -1821,9 +1828,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		if rep, err := auditMgr.VerifyChain(ctx, tenantID); err != nil || !rep.Valid || rep.VerifiedCount != 18 {
 			t.Fatalf("[%s] VerifyChain after concurrent writes: %+v err=%v", h.Name, rep, err)
 		}
-		time.Sleep(5 * time.Millisecond)
-		archiveCutoff := time.Now().UTC()
-		time.Sleep(5 * time.Millisecond)
+		auditClk.Advance(time.Second)
+		archiveCutoff := auditClk.Now()
+		auditClk.Advance(time.Second)
 		if _, err := auditMgr.Record(aliceCtx, audit.Record{
 			Action: "port.post_archive", Resource: "res:post", Result: "ok", Trace: "tr-post",
 		}); err != nil {

@@ -152,7 +152,7 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			ucharness.AuditChainMigration(env.Engine),
 		)
 		clk := ucharness.NewDefaultClock()
-		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk.Now))
+		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
 		if err != nil {
 			t.Fatalf("audit.NewManager: %v", err)
 		}
@@ -227,7 +227,7 @@ func TestUC_AUD_05_HTTPQueryExportPermissionsAndTenantIsolation(t *testing.T) {
 		ucharness.AuditChainMigration(env.Engine),
 	)
 	clk := ucharness.NewDefaultClock()
-	mgr, _ := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk.Now))
+	mgr, _ := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
 	actors := ucharness.NewActors(t, env)
 	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 	betaCtx := actors.AsUser(t, "t-beta", "bob")
@@ -332,7 +332,7 @@ func TestUC_AUD_04_ArchiveBeforePreservesContinuousChainVerification(t *testing.
 			ucharness.AuditChainMigration(env.Engine),
 		)
 		clk := ucharness.NewClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
-		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk.Now))
+		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
 		if err != nil {
 			t.Fatalf("audit.NewManager: %v", err)
 		}

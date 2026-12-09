@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -23,7 +24,7 @@ func TestKeyRingJWTAllAlgorithmsRotationRevocationAndImpersonation(t *testing.T)
 				t.Fatal(err)
 			}
 			mgr, err := keyring.NewManager(store,
-				keyring.WithClock(func() time.Time { return now }),
+				keyring.WithClock(clock.NewFake(now)),
 				keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: alg}),
 			)
 			if err != nil {
@@ -34,7 +35,7 @@ func TestKeyRingJWTAllAlgorithmsRotationRevocationAndImpersonation(t *testing.T)
 				Issuer:    "https://auth.pangolin.local",
 				Audience:  "pangolin-api",
 				AccessTTL: 10 * time.Minute,
-				Clock:     func() time.Time { return now },
+				Clock:     clock.NewFake(now),
 				AccountChecker: func(_ context.Context, c TokenClaims) error {
 					if blocked {
 						return errors.New("account suspended")

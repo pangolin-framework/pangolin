@@ -9,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
@@ -38,6 +39,8 @@ type runOptions struct {
 	sources       []config.Source
 	startupChecks []func(context.Context, module.Runtime) error
 	participants  []runtime.Participant
+	clock         clock.Clock
+	onReady       []func()
 }
 
 type RunOption func(*runOptions)
@@ -65,6 +68,26 @@ func StartupChecks(checks ...func(context.Context, module.Runtime) error) RunOpt
 // Participants registers optional drain participants for transports and workers.
 func Participants(participants ...runtime.Participant) RunOption {
 	return func(o *runOptions) { o.participants = append(o.participants, participants...) }
+}
+
+// WithClock overrides the shared Singleton clock.Clock / clock.TimerClock
+// registered by kernel/runtime for the application composition.
+func WithClock(clk clock.Clock) RunOption {
+	return func(o *runOptions) { o.clock = clk }
+}
+
+// OnReady registers callbacks invoked synchronously right after the runtime
+// finishes starting all modules and transitions to Ready, before waiting on
+// context cancellation. Use this instead of wall-clock sleeps to synchronize
+// callers and tests with application startup.
+func OnReady(callbacks ...func()) RunOption {
+	return func(o *runOptions) {
+		for _, fn := range callbacks {
+			if fn != nil {
+				o.onReady = append(o.onReady, fn)
+			}
+		}
+	}
 }
 
 // mergedDefaults copies the built-in defaults and overlays every caller
@@ -108,12 +131,16 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 		DrainTimeout:   defaultDrainTimeout,
 		CleanupTimeout: defaultCleanupTimeout,
 		StartupChecks:  o.startupChecks,
+		Clock:          o.clock,
 	}, sources, o.participants...)
 	if err != nil {
 		return err
 	}
 	if err = runtime.StartRoot(ctx, host, append([]any{root}, o.roots...)...); err != nil {
 		return err
+	}
+	for _, fn := range o.onReady {
+		fn()
 	}
 	<-ctx.Done()
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultStopBudget)

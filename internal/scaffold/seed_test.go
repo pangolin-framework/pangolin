@@ -83,7 +83,10 @@ func TestCLINewGeneratesAgentsMD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected generated archguard_test.go: %v", err)
 	}
-	if !strings.Contains(string(guardRaw), "EnforceModuleContracts: true") {
-		t.Fatalf("generated archguard_test.go missing EnforceModuleContracts: true")
+	guardText := string(guardRaw)
+	for _, want := range []string{"EnforceModuleContracts:", "EnforceClockDiscipline:", "EnforceTestClockDiscipline:"} {
+		if !strings.Contains(guardText, want) {
+			t.Fatalf("generated archguard_test.go missing %s", want)
+		}
 	}
 }

@@ -49,7 +49,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   8. 用 CLI 生成獨立專案 ──▶ 9. 依需求深入資料存取、多租戶、可靠事件與背景工作
 ```
 
-1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.7.0` 套件。
+1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.7.1` 套件。
 2. **[第一個應用](getting-started/quickstart.mdx)**：寫出第一個模組並透過 `app.Run` 啟動與優雅停機。
 3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
@@ -64,9 +64,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 本版本（v0.7.0）支援現況
+## 本版本（v0.7.1）支援現況
 
-本文件對應 **panGOlin Framework v0.7.0** 正式版本（已發布版本 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中）。
+本文件對應 **panGOlin Framework v0.7.1** 正式版本（已發布版本 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中；`v0.7.0` 已宣告 `retract` 並由 `v0.7.1` 完整取代）。
 
 - **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
 - **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。
@@ -75,6 +75,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 - **v0.5.0 新增能力（業務文件模組、工作流與多服務演進）**：[宣告式狀態機與三庫遷移歷史（`platform/statemachine`）](platform/state-machine.md)、[三庫原子序列與租戶自組里程表發號機（`platform/sequence` + `modules/serialnumber` 含 `OverflowTiers`）](platform/serial-numbers.md)、[物件標籤與獨立 ShareLink 橋接（`modules/objecttags`）](modules/object-tags.md)、[物件版本、正規化去重與 Blob 覆寫留版橋接（`modules/objectversioning`）](modules/object-versioning.md)、[DB-Backed 長流程引擎與事件驅動 Saga（`modules/workflow` + `modules/processmanager`）](modules/workflow-and-saga.md)，以及[簽章跨服務 Context 傳遞、動態定義儲存、Per-Tenant 獨立資料庫路由與實體擴充欄位（`ExtraProperties`）](platform/multi-service-and-tenant-db.md)。
 - **v0.6.0 新增能力（公鑰帶外認證標準化與稽核四層擴充）**：[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`，遵循 RFC 10027 Section 6.1.16 並正式取代作廢之 `modules/deviceauth`）](security/auth-modules/pubkey-auth.md)，以及 [`platform/audit` 與 `platform/audit/http` 四層正交擴充（`domain.ExtraProperties`、敏感鍵防護、跨三庫 B-Tree `record_attributes`、多動作／Keyset 遊標與可插拔雜湊鏈）](security/http-and-audit.md)。
 - **v0.7.0 新增能力與修復（全模組 UOW 對齊、企業認證／權限／API Key 與離線稽核驗證）**：修復 OIDC `RequireApproval` 漏存 `ExternalLink`、保留當前 Session 改密後修訂號同步與六組 DB Store（`identity`/`oidc`/`pubkeyauth`/`apikey`/`keyring`/`settings`）納入 `persistence/uow` 交易邊界；擴充[選填 Email 與帳號生命週期／動態 TTL／閒置逾時](security/auth-modules/accounts.md)、[企業私網／自簽 CA OIDC 與外接 `StateStore`](security/auth-modules/oidc.md)、[角色名反查／批次計數／原子級聯刪除](security/authorization.mdx)、[公鑰撤銷元資料與 Base64 相容](security/auth-modules/pubkey-auth.md)、[標準 Base62 API Key 前綴設定連動與撤銷原因](security/auth-modules/api-keys.md)，以及[稽核歸檔乾跑預覽與離線雜湊鏈端對端驗證](security/http-and-audit.md)。
+- **v0.7.1 統一可 DI 時鐘與靜態反繞過護欄（取代並 `retract v0.7.0`）**：新增零依賴 [`kernel/clock` 統一可注入時鐘與 Host 內建自動注入](fundamentals/clock.md)（全倉 47 組件遷移＋23 處 SQL `now()` 參數化）、[`tools/archguard` 五條時鐘反繞過靜態規則與嵌套子模組動態掃描](reference/archguard-and-anti-patterns.md)，以及[根與子模組 `retract v0.7.0` 與嚴格兩段式發版硬鎖](reference/upgrading.md)（零新增資料庫遷移）。
 - **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 
 ---

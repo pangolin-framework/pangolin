@@ -70,6 +70,12 @@ type Composition interface {
 	// Services returns a registrar stamped with the owner. Revoke makes
 	// previously handed handles unusable; a later call hands a fresh one.
 	Services(owner string) (Services, error)
+	// ProvideBuiltIn registers a host-provided built-in Singleton contract
+	// (such as kernel/clock.Clock) visible to every module in the composition
+	// without requiring explicit DependsOn edges. Modules cannot duplicate it
+	// via Provide/Export, and may only override it via explicit Replace or
+	// ReplaceContract with a non-empty audited reason.
+	ProvideBuiltIn(p di.Provider) error
 	// Provide registers a low-level provider with its exact token identity.
 	Provide(owner string, p di.Provider) error
 	// Replace swaps an existing low-level provider owned by this module,
@@ -135,6 +141,7 @@ func NewComposition(plan RootPlan, cleanupTimeout time.Duration) (Composition, e
 		bindings:        map[tokenKey]*binding{},
 		privateBindings: map[privateAliasKey]*binding{},
 		exported:        map[tokenKey]string{},
+		builtIn:         map[tokenKey]bool{},
 		cleanupTimeout:  cleanupTimeout,
 	}, nil
 }
@@ -313,6 +320,7 @@ type composition struct {
 	// provisionLocked at Seal; afterwards it is read-only under the lock.
 	privateAliases map[privateAliasKey]*privateAlias
 	exported       map[tokenKey]string
+	builtIn        map[tokenKey]bool
 	replacementLog []string
 	sealed         bool
 	container      di.Container
@@ -448,6 +456,49 @@ func (c *composition) Revoke(owner string) {
 	}
 }
 
+const builtInOwner = "<runtime>"
+
+func (c *composition) ProvideBuiltIn(p di.Provider) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sealed {
+		return fmt.Errorf("composition is sealed")
+	}
+	key, err := keyOf(p.Key)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(key.name, privateAliasMarker) {
+		return fmt.Errorf("built-in provider %s uses private alias namespace", key.name)
+	}
+	if p.Factory == nil || p.Lifetime > di.Operation {
+		return fmt.Errorf("invalid built-in provider %s", key.name)
+	}
+	deps, err := keyList(p.DependsOn)
+	if err != nil {
+		return fmt.Errorf("built-in provider %s: %w", key.name, err)
+	}
+	if existing, ok := c.entries[key]; ok {
+		return fmt.Errorf("service %s is registered by module %s and %s", key.name, existing.owner, builtInOwner)
+	}
+	if prev, dup := c.exported[key]; dup {
+		return fmt.Errorf("contract %s is already exported by module %s", key.name, prev)
+	}
+	c.entries[key] = &entry{
+		key: key, token: p.Key, typ: p.Key.Type(), owner: builtInOwner,
+		lifetime: p.Lifetime, declaredKeys: deps.keys, tokenDeps: deps.tokens,
+		factory: p.Factory, isCtor: false,
+	}
+	c.exported[key] = builtInOwner
+	c.builtIn[key] = true
+	if key.typ.Kind() == reflect.Interface && key.name == canonicalTokenName(key.typ) {
+		def := &contractDef{token: p.Key, typ: key.typ, owner: builtInOwner}
+		c.contracts[key] = def
+		c.contractOrder = append(c.contractOrder, def)
+	}
+	return nil
+}
+
 func (c *composition) Provide(owner string, p di.Provider) error {
 	return c.put(owner, p, "", false)
 }
@@ -496,7 +547,7 @@ func (c *composition) put(owner string, p di.Provider, reason string, replace bo
 			// the export/contract owner are retained; only the implementation
 			// source moves.
 			export, exported := c.exported[key]
-			if !exported || (owner != export && !c.modules[owner].direct[export]) {
+			if !exported || (!c.builtIn[key] && owner != export && !c.modules[owner].direct[export]) {
 				return fmt.Errorf("module %s cannot replace %s owned by module %s: cross-module replacement requires an exported provider and a direct dependency on its export owner module %s", owner, key.name, existing.owner, export)
 			}
 		}
@@ -836,7 +887,7 @@ func (c *composition) replaceContractLocked(owner string, contract di.Token, con
 	if strings.TrimSpace(reason) == "" {
 		return fmt.Errorf("module %s: ReplaceContract of %s requires a reason", owner, key.name)
 	}
-	if owner != def.owner && !c.modules[owner].direct[def.owner] {
+	if !c.builtIn[key] && owner != def.owner && !c.modules[owner].direct[def.owner] {
 		return fmt.Errorf("module %s: ReplaceContract for contract %s requires a direct dependency on the contract owner module %s", owner, key.name, def.owner)
 	}
 	for _, o := range opts {
@@ -1187,7 +1238,7 @@ func (c *composition) resolveContractsLocked() (map[tokenKey]*resolvedContract, 
 		key := defKey(def)
 		r := resolved[key]
 		if e, ok := c.entries[key]; ok {
-			if e.owner != def.owner {
+			if e.owner != def.owner && !c.builtIn[key] {
 				return nil, fmt.Errorf("module %s registers a low-level provider for contract %s owned by module %s", e.owner, key.name, def.owner)
 			}
 			r.direct = e
@@ -1220,7 +1271,7 @@ func (c *composition) resolveContractsLocked() (map[tokenKey]*resolvedContract, 
 			}
 		}
 		for _, cand := range r.candidates {
-			if cand.owner == def.owner {
+			if cand.owner == def.owner || c.builtIn[key] {
 				continue
 			}
 			if !c.modules[cand.owner].direct[def.owner] {
@@ -1414,6 +1465,9 @@ func (c *composition) visibilityLocked(consumer string, dep tokenKey) error {
 	owner, ok := c.ownerOfTokenLocked(dep)
 	if !ok {
 		return fmt.Errorf("module %s: missing provider %s (no module registers it; interface contracts additionally require an Export by their owner)", consumer, dep.name)
+	}
+	if c.builtIn[dep] {
+		return nil
 	}
 	if owner == consumer {
 		return nil

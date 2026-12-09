@@ -1,18 +1,18 @@
 ---
 title: 功能相容性與支援邊界
-description: 一覽 panGOlin v0.7.0 所有已驗證交付的能力、三資料庫中立化範圍、工具鏈版本與尚未涵蓋的明確邊界，協助團隊評估導入範圍。
+description: 一覽 panGOlin v0.7.1 所有已驗證交付的能力、三資料庫中立化範圍、工具鏈版本與尚未涵蓋的明確邊界，協助團隊評估導入範圍。
 ---
 
-本頁對應 **panGOlin Framework v0.7.0** 正式版本（已發布版本 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整相容矩陣保留於版本選單的 **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 快照中）。在將某項能力導入正式專案前，請先透過下表核對實際支援邊界。
+本頁對應 **panGOlin Framework v0.7.1** 正式版本（已發布版本 `v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整相容矩陣保留於版本選單的 **`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 快照中；`v0.7.0` 已宣告 `retract` 並由 `v0.7.1` 完整取代）。在將某項能力導入正式專案前，請先透過下表核對實際支援邊界。
 
 ---
 
 ## 1. 核心與平台能力矩陣
 
-| 能力模組 | v0.7.0 已交付並經驗證 ✅ | 導入前務必注意的明確邊界 ⚠️ |
+| 能力模組 | v0.7.1 已交付並經驗證 ✅ | 導入前務必注意的明確邊界 ⚠️ |
 |---|---|---|
 | **模組與生命週期** | Root Type 相依 DAG、穩定拓撲排序、三段 Configure、優雅停機 Drain、`kernel/vfs` 模組資源疊層 | 刻意不提供執行期動態熱插拔模組 |
-| **依賴注入（DI）** | 建構子自動解析、`AddSingleton`／`AddTransient`／`AddOperation`、泛型 `Resolve[T]`、`rt.OpenScope`、跨模組 `Export` 與顯式 `Replace` 紀錄 | Singleton 不可捕獲 Operation 服務；建構子必須回傳具象型別 |
+| **依賴注入（DI）與時鐘（Clock DI）** | 建構子自動解析、`AddSingleton`／`AddTransient`／`AddOperation`、泛型 `Resolve[T]`、`rt.OpenScope`、跨模組 `Export` 與顯式 `Replace` 紀錄；`kernel/clock` 雙層介面（`Clock`／`TimerClock`／`System()`／`*Fake`／`NewSentinelFake()`）由 Runtime 內建 Singleton 自動注入 | Singleton 不可捕獲 Operation 服務；建構子必須回傳具象型別；業務程式碼與 SQL DML 禁止私自呼叫 `time.Now()`／`time.Sleep()`／`NOW()` |
 | **啟動設定（Config）** | `defaults < file < environment < cli` 合併、`EnvSource` 命名風格與必填／URL 驗證 | 檔案與環境變數讀取由應用入口明確映射 |
 | **工作單元（UOW）** | `application.CommandResult`／`QueryResult`、`Required`／`RequiresNew`、三種隔離級別、Deadline、`UOW_COMMIT_UNKNOWN` 與完成回呼 | 不提供非交易寫入、Savepoint、Suppress、跨資料庫原子提交或隱式重試 |
 | **Entity-First 與中立資料存取** | `domain` 能力介面、泛型 `persistence/datafilter`、`EntityMeta[T]`、`DialectFromConfig`、`persistence/seed` 與 `persistence/database` 全面支援 **PostgreSQL、MySQL、SQLite** | 能力差異於組裝期由 `database.Admit` 誠實檢核（MySQL／SQLite 無原生 `FORCE RLS`，SQLite 無交易級 ReadOnly）；CLI 範例專案 `pangolin new` 預設仍以 PostgreSQL 組裝 |
@@ -24,7 +24,7 @@ description: 一覽 panGOlin v0.7.0 所有已驗證交付的能力、三資料�
 | **資料庫遷移** | `migration.New(db, dialect, ...)` 搭配 Goose 全面支援 **PostgreSQL（Advisory Lock）、MySQL（`GET_LOCK`）與 SQLite**，含 29 項全平台持久化模組 `MigrationsFor(engine)`（含 `v0.7.0` 附加遷移 `4910001`–`4910004`）與 API 啟動唯讀相容性檢查 | 部署與 API 必須分開最小權限角色；API 啟動絕不自動執行 DDL |
 | **事件與即時通訊** | 版本化 Registry、Local FIFO Bus、中立 `events/database`（**PostgreSQL／MySQL／SQLite** Outbox／Inbox）與 `events/postgres`（含 PG GUC 許可槽背壓）、租約 fencing、NATS JetStream、可選 SignalR 即時通訊 | At-least-once 配送，外部副作用需穩定冪等鍵；`--realtime` 專案須另跑 Outbox Worker；PG 級 Trigger 容量許可槽僅限 `events/postgres`；其他 Broker Adapter 尚未提供 |
 | **持久化背景工作與排程** | 中立 `platform/jobs/database`（**PostgreSQL／MySQL／SQLite**）與 `platform/jobs/postgres`；單次／延後 Job、純標準庫 5 欄位 Cron 排程（時區／DST／Misfire／Per-Tenant 隔離／選主防重）、版本 Registry、租約、取消、有界重試、同交易 Audit 重送 | At-least-once 執行（Handler 需冪等）；Cron 刻意不支援秒級 6 欄位與非標準方言 |
-| **觀測與維運** | 明確注入 OpenTelemetry、遮罩 JSON Logs、`/livez`／`/readyz`、資料庫級有界背壓與 `QUEUE_PRESSURE` 告警、`tools/archguard` 靜態架構護欄（含 `PERMISSION_UNDEFINED` 與 `I18N_KEY_MISSING`） | Exporter／Sampling／Retention 由應用設定；Metrics 禁止放無界 Tenant／Org Labels |
+| **觀測與維運** | 明確注入 OpenTelemetry、遮罩 JSON Logs、`/livez`／`/readyz`、資料庫級有界背壓與 `QUEUE_PRESSURE` 告警、`tools/archguard` 靜態架構護欄（含 `PERMISSION_UNDEFINED`、`I18N_KEY_MISSING` 與 5 條時鐘反繞過規則） | Exporter／Sampling／Retention 由應用設定；Metrics 禁止放無界 Tenant／Org Labels |
 | **設定、Editions、快取與分散式鎖** | 5–7 層 Settings（三庫加密／鎖定／鏈解析／跨節點重載）、`platform/features` Editions／Plans 與管理端 HTTP API、`platform/cache`（`Typed[T]`、`HostResource`、`GetMany`/`SetMany`、`EphemeralStore`）、獨立子模組 `platform/cache/redis`（Lua 原子腳本 + Cluster Hash-Tag）、`platform/lock`（Memory／PostgreSQL Advisory Lock／Redis Lua + Fencing Token） | `Memory` 僅限單程序；跨實例請注入 `platform/cache/redis` 或 `platform/lock/postgres` |
 | **限流、i18n、Blob、Webhooks 與分享碼** | `platform/ratelimit`（4 種演算法 + 租戶時區日曆窗 + 三維度登入防爆破預扣，Memory 與 Redis Lua 雙後端）、`platform/i18n`（VFS JSON 合併 + 三庫 DB 覆寫 + 租戶時區）、`platform/blob`（Local + 獨立子模組 `platform/blob/s3` + 三庫配額與孤兒 GC）、`modules/webhook`（三庫 + SSRF 防護 + 雙密鑰輪替）與 `modules/sharelink`（三庫雜湊分享碼） | 多節點限流建議啟用 NTP 時鐘同步；`platform/blob/s3` 與 `platform/cache/redis` 為獨立 Go sub-module |
 | **狀態機、發號機、標籤與物件版本** | `platform/statemachine`（+ 三庫歷史 `4800001`）、`platform/sequence`（三庫原子計數 `4800002`／`4800009` + `CodeGenerator`）、`modules/serialnumber`（混合進位里程表 + 多層 `OverflowTiers` + HTTP）、`modules/objecttags`（三庫 `4800003` + HTTP + 獨立 `modules/objecttags/sharelink` 橋接）、`modules/objectversioning`（三庫 `4800004`／`4800010` + 正規化去重 + Diff/Reconcile + 獨立 `modules/objectversioning/blob` 橋接） | 跨選用模組整合一律透過獨立橋接包完成（由 `archguard` `MODULE_BRIDGE_ISOLATION` 把關）；`ObjectVersioning` 僅於明確 `Commit`/`Publish`/`Restore` 產版 |

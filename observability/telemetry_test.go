@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -159,5 +160,41 @@ func TestInstrumentationEdges(t *testing.T) {
 	}()
 	if _, err := New(nil, nil, nil, ""); err == nil {
 		t.Fatal("invalid dependencies")
+	}
+}
+
+func TestWithClockDeterministicDuration(t *testing.T) {
+	fake := clock.NewSentinelFake()
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	reader := metric.NewManualReader()
+	mp := metric.NewMeterProvider(metric.WithReader(reader))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()); _ = mp.Shutdown(context.Background()) })
+	out := &bytes.Buffer{}
+	tm, err := New(tp, mp, out, "clocktest", WithClock(fake), WithClock(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := tm.Context(context.Background())
+	ctx, finish := Start(ctx, "command")
+	fake.Advance(250 * time.Millisecond)
+	finish(nil)
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "pangolin.duration" {
+				hist, ok := m.Data.(metricdata.Histogram[float64])
+				if ok && len(hist.DataPoints) > 0 && hist.DataPoints[0].Sum == 0.25 {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected deterministic 0.25s duration metric from sentinel fake clock, got %+v", rm)
 	}
 }
