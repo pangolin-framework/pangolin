@@ -2,8 +2,8 @@
   "baseline": "v1.3",
   "product_version": "0.8.0-dev",
   "version_scope": "v0.8.0-dev",
-  "requirements": 95,
-  "subtests": 532,
+  "requirements": 104,
+  "subtests": 593,
   "profiles": [
     {
       "profile": "tenant-only",
@@ -210,6 +210,42 @@
     "REL-005": {
       "milestone": "M6",
       "case": "A72"
+    },
+    "RT-001": {
+      "milestone": "M7",
+      "case": "A96"
+    },
+    "RT-002": {
+      "milestone": "M7",
+      "case": "A97"
+    },
+    "RT-003": {
+      "milestone": "M7",
+      "case": "A98"
+    },
+    "RT-004": {
+      "milestone": "M7",
+      "case": "A99"
+    },
+    "RT-005": {
+      "milestone": "M7",
+      "case": "A100"
+    },
+    "RT-006": {
+      "milestone": "M7",
+      "case": "A101"
+    },
+    "RT-007": {
+      "milestone": "M7",
+      "case": "A102"
+    },
+    "RT-008": {
+      "milestone": "M7",
+      "case": "A103"
+    },
+    "RT-009": {
+      "milestone": "M7",
+      "case": "A104"
     },
     "SCP-001": {
       "milestone": "M2",
@@ -496,6 +532,7 @@
     "security",
     "tenancy",
     "events",
+    "events/nats",
     "platform/audit",
     "modules/organization",
     "modules/realtime"
@@ -505,16 +542,18 @@
     "deploy/toolchain.json",
     "deploy/profiles/local.json",
     "deploy/compose/compose.yaml",
-    "deploy/compose/m1.yaml",
-    "deploy/compose/m5-databases.yaml",
+    "deploy/compose/ci.yaml",
+    "deploy/release/client-dependencies.json",
+    "deploy/docker/Dockerfile.ci-runner",
+    "deploy/docker/README.md",
     "tests/coverage/exclusions.json",
     "docs/runbooks/operations.md",
     "docs/runbooks/release.md",
     "docs/security/release-review.md",
     "docs/release-notes/0.1.0.md",
-    "deploy/docker/Dockerfile.m6-runner",
-    "deploy/docker/README.md",
-    "docs/guides/development.md"
+    "docs/guides/development.md",
+    "modules/realtime/README.md",
+    "events/nats/README.md"
   ],
   "drills": [
     "clean-rebuild",

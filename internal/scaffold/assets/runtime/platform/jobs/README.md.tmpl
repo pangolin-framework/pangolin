@@ -10,4 +10,4 @@ Policy 所有容量、timeout、退避、retention 都必填；Lease 必須長�
 
 Worker 實作 Runtime Participant：Quiesce 停止新認領，Drain 等待執行與清理，Cancel 傳遞取消。Handler 必須遵守 context deadline；尚未退出的 Handler 不提前交還 lease。退出後才以獨立 CleanupTimeout 做 token-fenced Finish／Release。Panic 轉成安全失敗，依有界政策重試；不保存 panic 或錯誤原文。超期／取消／失敗／租約遺失分別保留可辨識狀態或錯誤，DB／Broker 仍由組裝擁有者最後關閉。
 
-執行 `go test ./platform/jobs/...`；真實 PostgreSQL、兩 Worker、取消、撤權、dead replay、負載與停機驗收見 [M4 測試](../../tests/m4/README.md)。
+執行 `go test ./platform/jobs/...`；真實 PostgreSQL、兩 Worker、取消、撤權、dead replay、負載與停機驗收見 [統一整合測試套件](../../tests/integration/README.md)。

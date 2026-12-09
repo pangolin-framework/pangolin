@@ -21,4 +21,4 @@ Connect 不自動重連；故障交由連線擁有者重建連線與持久化佇
 
 Outbox 的租約、退避及 dead-letter 由 [Outbox](../outbox/README.md) 與 [PostgreSQL Store](../postgres/README.md) 管理；同資料庫副作用由 [Inbox](../inbox/README.md) 保護。此路徑提供至少一次配送，外部副作用仍需接收端冪等鍵。長期容量與運維告警策略依使用應用的組裝設定。
 
-驗證：`go test ./events/nats` 檢查無效設定與 ACK guards；`go test -tags=integration ./tests/m3 -run TestA52Broker` 使用固定版本的真實 NATS，驗證 durable ACK、routing 拒絕、DiscardNew 拒絕、timeout、MemoryStorage 拒絕與 Broker 重啟後還原消息／durable consumer。重啟子情境必須透過開發指南的專用 fixture controller 提供 `PANGOLIN_M3_BROKER_RESTART_DIR`；缺少時驗收失敗，不跳過。測試為每次執行建立唯一 stream 並精確清除。
+驗證：`go test ./events/nats` 檢查無效設定與 ACK guards；`go test -tags=integration ./tests/integration/isolation -run TestA52Broker` 使用固定版本的真實 NATS，驗證 durable ACK、routing 拒絕、DiscardNew 拒絕、timeout、MemoryStorage 拒絕與 Broker 重啟後還原消息／durable consumer。重啟子情境必須透過開發指南的專用 fixture controller 提供 `PANGOLIN_M3_BROKER_RESTART_DIR`；缺少時驗收失敗，不跳過。測試為每次執行建立唯一 stream 並精確清除。

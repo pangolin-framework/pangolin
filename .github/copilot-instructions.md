@@ -2,41 +2,47 @@
 
 Read [AGENTS.md](../AGENTS.md) before making changes. The rules below are **mandatory and non-negotiable**.
 
-## Hard Rule: Verify CI Locally Before Any Push (Never Use GitHub Actions as a Trial-and-Error Loop)
+## Hard Rules: Fast Local Sanity Checks, Remote CI Verification, Immutable Releases
 
-- **NEVER** use GitHub Actions as a debugging or trial-and-error loop.
-- **NEVER** push speculative commits, repeated fixup commits, force-pushes, or delete/re-push tags to "see if CI passes". Excessive pushes and CI runs risk GitHub account rate-limiting or suspension.
-- **NEVER** run `git push`, `git push --force`, or push/delete tags unless the user explicitly instructs you to push **and** local CI has already passed on the exact clean `HEAD` commit.
+- **NEVER** use GitHub Actions as a blind trial-and-error loop, and **NEVER** run `git push`, `git push --force`, or push/delete tags unless the user explicitly instructs you to push.
 - **NEVER** bypass `.githooks/pre-push` with `--no-verify` or `PANGOLIN_SKIP_PREPUSH=1`.
+- **Full heavy CI** (Linux `-race`, real PostgreSQL/MySQL/SQLite, Bookstore E2E, official SignalR client, 5 release drills, coverage ≥ 92% overall / ≥ 90% per framework package, and tri-locale Docusaurus) runs in **GitHub Actions Stage 1** (`.github/workflows/ci.yml` + `.github/workflows/docs.yml`). Local Docker CI is **optional / on-demand** for targeted debugging, NOT mandatory before pushing.
 
-## Required Local CI Commands (Docker Linux ext4 By Default — Run Before Pushing)
+## Fast Local Checks Before Committing
 
-Run from the repository root (`python` on Windows, `python3` on Linux/macOS). All modes run inside a real case-sensitive Linux ext4 Docker container (copied into `/work` with Linux named volumes) so Windows NTFS case-insensitivity cannot mask Linux failures:
+Run from the repository root (`python` on Windows, `python3` on Linux/macOS):
 
-1. **Default / code / test changes** (host portability + Linux ext4 Docker):
-   ```bash
-   python scripts/local_ci.py --mode fast
-   ```
-2. **Documentation (`docs/site/`, `examples/basics/`, `examples/moduleapp/`) changes** (Linux ext4 Docker):
-   ```bash
-   python scripts/local_ci.py --mode docs
-   ```
-3. **Workflow / release changes or before tagging `v*.*.*`** (host + Linux ext4 Docker):
-   ```bash
-   python scripts/local_ci.py --mode release
-   ```
-4. **Changes touching DB/Broker/coverage/race or `.github/workflows/ci.yml`** (full Docker Compose + pinned Linux/amd64 `-race` + coverage ≥ 90% + drills + SignalR):
-   ```bash
-   python scripts/local_ci.py --mode ci
-   ```
+```bash
+python scripts/contracts.py check
+python scripts/release_manifest.py --check
+python -m unittest discover -v -s tests/verification -p test_*.py
+go test -count=1 <affected-packages>
+```
 
-Do **not** pass `--no-docker` to satisfy pre-push verification; `.githooks/pre-push` requires `linux_docker: true` in `.cache/local-ci/<HEAD-sha>.json`.
+For targeted local debugging against real services or Linux ext4 Docker when needed:
+
+```bash
+python scripts/local_ci.py --only <gate> --pkg <pkg>   # contracts,python,go-host,go-linux-fast,go-linux-ci,fuzz,cli-fast,cli-release,docs
+```
+
+## Two-Stage Release & Pre-Push Safety Locks
+
+`.githooks/pre-push` (`scripts/local_ci.py --check-prepush`) runs in under 2 seconds and enforces:
+1. Never delete or move any existing remote `v*` or `<submod>/v*` release tag (`sum.golang.org` immutability).
+2. Never push `main` and release tags in the same push.
+3. Require release tag commits to already exist on remote `origin/main` (Stage 1 CI green first).
+4. Never push >3 tags together with a root release tag (GitHub Actions 3-tag trigger limit), and verify dynamic Go multi-module tag completeness plus static `VERSION`/`go.mod` alignment.
+
+Standard release sequence:
+1. **Stage 1**: `git push origin main` → wait for GitHub Actions `ci.yml` + `docs.yml` green.
+2. **Stage 2a**: `git push origin <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...`
+3. **Stage 2b**: `git push origin vX.Y.Z` (triggers `release.yml`).
 
 ## Handling CI Failures
 
 1. Read the full failure log first.
-2. Reproduce and verify the fix **locally** using the matching `scripts/local_ci.py` mode above.
-3. If local reproduction is blocked by missing tools/services (e.g., Docker unavailable), **stop and report the blocker to the user** instead of pushing unverified fixes.
+2. Fix the root cause and verify with the relevant unit/verification test (or targeted `--only` / `--pkg` check).
+3. Commit cleanly and confirm with the user before pushing.
 
 ## Key Repository Conventions
 

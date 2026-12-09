@@ -17,7 +17,7 @@ return postgres.MapError(err) // pgx.ErrNoRows -> database.ErrNoRows；23505 -> 
 
 RLS 與 schema 權限由部署／fixture 建立；此 Resource 不執行 DDL、不提升 DB role，也不以 Pool 自動提交補救 Scope 缺漏。應用 role 不得是 owner、superuser 或 BYPASSRLS。Bookstore schema 與 sqlc 用法見 [Infrastructure](../../examples/bookstore/infrastructure/README.md)。
 
-驗證：依 [M1 指南](../../docs/guides/development.md) 設定服務後執行 `go test -tags=integration ./tests/m1`，涵蓋真實提交、取消 Begin、第二次 SQL 失敗、RLS、過期 context 與併發拒絕。
+驗證：依 [開發與驗證指南](../../docs/guides/development.md) 設定服務後執行 `go test -tags=integration ./tests/integration/flow`，涵蓋真實提交、取消 Begin、第二次 SQL 失敗、RLS、過期 context 與併發拒絕。
 
 已消耗的資料庫錯誤、busy 與資源不相容即使被呼叫端捕捉仍使根回滾。清理不安全的連線以 Hijack／關閉移出 Pool；只有收到 PostgreSQL 明確回滾證據才分類 RolledBack，無法確認的 Commit 保留 Unknown。Resource 不支持非交易 RLS 操作。驗收見 [M2 指南](../../docs/guides/development.md)。
 

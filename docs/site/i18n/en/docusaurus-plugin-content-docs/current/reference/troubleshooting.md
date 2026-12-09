@@ -97,7 +97,7 @@ pwsh ./examples/bookstore/scripts/demo.ps1 status
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml ps
+docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml ps
 ```
 
 </TabItem>

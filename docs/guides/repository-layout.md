@@ -52,13 +52,11 @@ Bookstore 專用 main 及 Handler 已集中於範例。根目錄 cmd 將保留�
 
 每個模組 README 隨程式一起維護。歷史 evidence 保留當時的來源 commit／路徑；不能因本次搬移重寫舊 report、原始 profile 或 hash。
 
-M2 共用呼叫政策位於 application，共用 HTTP／串流邊界位於 transport/http；organization 模組根目錄現在提供可選 Provider 組裝薄片。跨套件驗收新增 tests/m2，完整操作入口見 [M2 開發指南](m2-development.md)。
+各核心能力的跨套件真實服務整合測試依能力統一歸屬在 `tests/integration/`（`flow`、`uow`、`isolation`、`resilience`、`cli`、`drills`、`realtime`），所有 Python 閘門回歸集中於 `tests/verification/`，單一統一驗收映射為 `tests/contract/verification.json`，完整操作入口見 [開發與驗證指南](development.md) 與 [測試索引](../../tests/README.md)：
 
-M3 新增 tenancy 與 PostgreSQL 資格投影、security/policy、platform/audit、完整 events/{local,outbox,inbox,postgres}、persistence/{migration,idempotency}，組織治理與 HTTP 保持單一 modules/organization 擁有者。各 package README 與 [M3 指南](m3-development.md) 說明組裝及驗收；Docusaurus 使用導覽於 Runtime Gate 通過後更新。
-
-M4 的背景工作契約與 Worker 在 platform/jobs，PostgreSQL queue Adapter／migration 在 platform/jobs/postgres；observability 提供明確注入的 OpenTelemetry／JSON logs／Health。跨套件驗收在 tests/m4，重用組織治理 fixture 的持久化 Job 替換回歸保留於 tests/m3/persistent_jobs_test.go。完整入口見 [M4 指南](m4-development.md)。
-
-M5 的 Cache／Settings／Features 在 platform 下；CLI main 在 cmd/pangolin、非公開命令與 embed 模板在 internal/scaffold。純文字 assets 由 scripts/template_bundle.py 固定同版 Runtime，禁止 framework import examples。跨套件 CLI 驗收在 tests/m5；完整組織 Authority／平台回歸重用 tests/m3/platform_test.go。tests/contract/m5.json 索引正式情境與模組 README。
+- 共用呼叫政策位於 `application`，共用 HTTP／串流邊界位於 `transport/http`；`modules/organization` 提供可選 Provider 組裝薄片與治理 API。
+- 多租戶與資格投影位於 `tenancy`（含 `tenancy/postgres`、`tenancy/database`），權限與稽核位於 `security/policy` 與 `platform/audit`，可靠事件位於 `events/{local,outbox,inbox,postgres,nats}`，遷移與冪等位於 `persistence/{migration,idempotency}`。
+- 背景工作契約與 Worker 在 `platform/jobs`（`platform/jobs/postgres`），可觀測性在 `observability`；快取／設定／功能開關在 `platform/{cache,settings,features}`；CLI main 在 `cmd/pangolin`、非公開命令與 embed 模板在 `internal/scaffold`（純文字 assets 由 `scripts/template_bundle.py` 固定同版 Runtime，禁止 framework import examples）。
 
 後續資料存取修正以 persistence/database 定義中立 Resource／Executor／Dialect；各引擎 Adapter 在 persistence/{postgres,mysql,sqlite}，跨引擎契約在 tests/database。業務 Application 使用自己的 Repository Port，Repository 使用中立 Executor；連線池與 Driver 型別只在組裝／Adapter。引擎專用 schema／migration 仍由實際擁有者維護，不因新增中立 Port 就宣稱全數跨引擎可用。
 

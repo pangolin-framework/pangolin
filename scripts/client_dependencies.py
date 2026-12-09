@@ -5,7 +5,7 @@ and `npm ci --ignore-scripts` resolves a fixed transitive tree. This validator
 derives the exact installed package names, versions, resolved URLs, integrity
 hashes and license-file digests from package-lock.json plus the installed
 node_modules, then fails closed against the reviewed immutable manifest
-deploy/release/m7-client-dependencies.json: a missing or extra dependency,
+deploy/release/client-dependencies.json: a missing or extra dependency,
 missing integrity, installed version mismatch, license-file content drift,
 lock drift or an unreviewed SPDX license identifier all raise. License fields
 are published registry metadata only; no legal claims are made by this check.
@@ -19,7 +19,7 @@ import contracts
 
 ROOT = contracts.ROOT
 CLIENT_REL = "examples/realtime/client"
-MANIFEST_REL = "deploy/release/m7-client-dependencies.json"
+MANIFEST_REL = "deploy/release/client-dependencies.json"
 LICENSE_FILES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "LICENCE", "LICENCE.txt", "LICENCE.md", "COPYING", "UNLICENSE", "LICENSE-MIT.txt")
 ENTRY_FIELDS = ("version", "resolved", "integrity", "license", "license_file", "license_sha256")
 DRIFT = {

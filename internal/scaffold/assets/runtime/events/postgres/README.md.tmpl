@@ -4,7 +4,7 @@
 
 `NewStore(queuePool, outbox.Policy)` 實作 Outbox／Inbox Port。業務 Append／Inbox Handler 只用 `persistence/postgres.Current`；專用 queuePool 用於短認領、持久化接收、候選枚舉與失敗後重試。最小 Worker role 僅對佇列表有系統權限，業務表仍受完整 owner RLS。
 
-部署以 `Migrations` 的 `migrations` 子目錄註冊 Goose。schema 為 `pangolin_events`，與舊 Bookstore 薄片分開；啟動 API 不執行 DDL。Policy 所需值全部明示；Store 不擁有 Pool，不自行 Close。`go test ./events/...` 與真實 PostgreSQL／NATS 的 `go test -tags=integration ./tests/m3` 驗證持久化、token、行鎖與對帳。
+部署以 `Migrations` 的 `migrations` 子目錄註冊 Goose。schema 為 `pangolin_events`，與舊 Bookstore 薄片分開；啟動 API 不執行 DDL。Policy 所需值全部明示；Store 不擁有 Pool，不自行 Close。`go test ./events/...` 與真實 PostgreSQL／NATS 的 `go test -tags=integration ./tests/integration/isolation` 驗證持久化、token、行鎖與對帳。
 
 `NewMaintenance(store, authorize, audit).ReplayDead` 要求已有可信 owner 的可寫 UOW、獨立重送 Permission 與必要 Audit callback；同交易鎖定 dead 項目、寫稽核後重設 pending。它保留 Event ID、完整 Envelope 與 owner，拒絕將 processed 重設為 pending。Audit 失敗使整個重送回滾。
 

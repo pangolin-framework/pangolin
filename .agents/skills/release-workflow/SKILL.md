@@ -67,51 +67,51 @@ description: >-
 
 ---
 
-## 三、正式發版前驗證 Gate（僅於發版／合併 `main` 前執行）
+## 三、發版前快速檢查與遠端 CI 驗證（免跑慢速本機 Docker CI）
 
-**嚴禁把 GitHub Actions 當作除錯環境，也禁止在平時改文件時反覆跑 CI。** 只有在完成上方「實質成品審閱」並準備合併 `main` 或打 `vX.Y.0` tag 前，於乾淨工作樹執行：
+**完整重型 CI（Linux `-race` + 真三庫 + 覆蓋率 + E2E + SignalR 官方 client + 5 項演練 + 三語系 Docusaurus）由 GitHub Actions Stage 1（`ci.yml` + `docs.yml`）統一執行，不再要求本機重跑慢速全套 Docker CI！**
 
-1. 確認發版資產與文件建置（五平台 CLI + 三語系 GitHub Pages + 版本快照 + 版本一致性檢查）：
+1. **本機秒級靜態與契約檢核（切版 commit 前必跑）**：
    ```powershell
-   python scripts/local_ci.py --mode release
+   python scripts/template_bundle.py --check
+   python scripts/contracts.py check
+   python scripts/release_manifest.py --check
+   python scripts/check_release_versions.py
+   python scripts/test_quality_gate.py --check-static
+   python -m unittest discover -v -s tests/verification -p test_*.py
    ```
-   *(其中 `docs/site/scripts/check-build.mjs` 作為基本回歸底線，檢核建置後 `/versions`、三語系版本選單、基本語系洩漏與 `llms.txt` 連結。)*
-2. 若涉及真實資料庫／Broker／Coverage ≥ 90%／`-race`／5 項演練：
-   ```powershell
-   python scripts/local_ci.py --mode ci
-   ```
-3. 一般開發／合併前快篩：
-   ```powershell
-   python scripts/local_ci.py --mode fast
-   ```
-4. 本機 Hook（`.githooks/pre-push`）在推送 `main` 或 `v*` tag 前會核對 `.cache/local-ci/<HEAD-sha>.json` 或等價樹雜湊 `.cache/local-ci/trees/<tree-sha>.json`（必須含 `linux_docker: true`）。`local_ci.py` 同時依 `go_hash`／`docs_hash`／`tree_sha` 快取各原子關卡（`--only`／`--pkg`／`--keep-compose` 供局部驗證，已過關不重複重跑，除非 `--force`）。**禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
+   若改動到 `docs/site/`，可視需要以 `npm --prefix docs/site run build` + `npm --prefix docs/site test` 本機秒檢三語系建置成品。
+2. **快速 Pre-Push 發布安全鎖（`.githooks/pre-push`，< 2 秒）**：
+   - 推送 `develop` 或 Stage 1 `main` **不再要求本機 Docker 驗證章**，直接交由 GitHub Actions Stage 1 驗證。
+   - 推送任何 release tag 時，`.githooks/pre-push` 自動強制檢查四條不可變硬鎖 + 動態 Go 子模組 tag 齊全度 + 靜態 `VERSION`／子模組 `go.mod` 一致性。**禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
+3. **按需局部除錯（僅於遠端 CI 報錯或深度除錯時使用）**：
+   - `python scripts/local_ci.py --only <gate> --pkg <pkg>`（支援 `--keep-compose` / `--down-compose` 與原子雜湊快取）。
 
 ---
 
 ## 四、Git 提交、合併與 Tag 格式硬規範（嚴禁自創格式）
 
-每次正式版發布一律嚴格比照歷版（`v0.1.0`、`v0.2.0`、`v0.3.0`、`v0.4.0`）的固定格式，**禁止代理自行發明 commit 標題或改用 `--ff-only`**：
+每次正式版發布一律嚴格比照歷版（`v0.1.0`～`v0.7.1`）的固定格式，**禁止代理自行發明 commit 標題或改用 `--ff-only`**：
 
 1. **`develop` 切版準備 commit**（切換 `VERSION`、manifests、runtime bundle、release notes、evidence、docs）：
-   - 固定格式：`release(vX.Y.0): cut vX.Y.0 manifests, runtime bundle, release notes, evidence, and docs`
+   - 固定格式：`release(vX.Y.Z): cut vX.Y.Z manifests, runtime bundle, release notes, evidence, and docs`
 2. **合併 `develop` 至 `main`（一律使用 `--no-ff`）**：
-   - 必須執行 `git checkout main && git merge --no-ff develop -m "release vX.Y.0"`
-   - `main` 的 first-parent 歷史必須保持單純整齊的 `release vX.Y.0` 節點，**嚴禁使用 `--ff-only`**，也**嚴禁在 `main` 上直接追加零碎修復 commit**。
-3. **執行正式發版 Gate 的正確順序（零重複浪費 CI 時間）**：
-   - 局部除錯一律用 `python scripts/local_ci.py --only <gate> --pkg <pkg>` 或 `--keep-compose`，**嚴禁每修一個局部問題就重跑整套 `--mode ci`／`--mode release`**。
-   - 先在準備分支或 `main` 合併節點跑完 `--mode ci`（單趟 `-race -covermode=atomic`），回填實測數據進 `docs/evidence/vX.Y.Z.md` 不會使 `go_hash` 失效；接著跑一次 `--mode release` 只會補跑尚未快取的 `fuzz`、`cli-release`、`docs` 與 `contracts`/`python`。
-   - 合併至 `main`（`--no-ff -m "release vX.Y.Z"`）若檔案樹與已驗分支完全一致（相同 `tree_sha`），`.githooks/pre-push` 會直接沿用 `.cache/local-ci/trees/<tree-sha>.json` 驗證章，無須對相同檔案樹重跑第二次 `--mode release`。
-4. **Annotated Tag（含全倉動態發現的獨立 Go 子模組 Tag，嚴禁窮舉）與嚴格兩段式推送（`.githooks/pre-push` 硬鎖）**：
+   - 必須執行 `git checkout main && git merge --no-ff develop -m "release vX.Y.Z"`
+   - `main` 的 first-parent 歷史必須保持單純整齊的 `release vX.Y.Z` 節點，**嚴禁使用 `--ff-only`**，也**嚴禁在 `main` 上直接追加零碎修復 commit**。
+3. **Stage 1 遠端 CI 驗證（不推任何 tag）**：
+   - 經維護者確認後執行 `git push origin main`（及 `develop`）。
+   - 等待遠端 GitHub Actions `.github/workflows/ci.yml`（Linux `-race` 統一累積驗證 + Windows）與 `.github/workflows/docs.yml`（三語系 Docusaurus + Pages）**全部綠燈**。
+   - 若遠端 CI 出現失敗，先完整閱讀失敗 log 並於 `develop` 修正，絕不提前打 tag。
+4. **Stage 2 不可變 Annotated Tag（含全倉動態發現的獨立 Go 子模組 Tag，嚴禁窮舉）**：
    - 根模組 Tag 建於 `main` 的 `release vX.Y.Z` 合併節點上：`git tag -a vX.Y.Z -m "panGOlin Framework vX.Y.Z"`
    - 針對 `python scripts/check_release_versions.py --list-submodules --plain` 動態掃描出的**每一個**可發布 Go 子模組，在**同一個 `release vX.Y.Z` 節點**建立對應路徑前綴 annotated tag `<submod>/vX.Y.Z`，並以 `python scripts/check_release_versions.py --verify-tags vX.Y.Z --local` 驗證完整。
    - **不可變 Tag 硬鎖（`scripts/local_ci.py` pre-push 強制 fail-closed）**：
      - **禁止刪除或移動任何已存在的遠端 `v*` / `<submod>/v*` release tag**（Go Module Checksum Database `sum.golang.org` 不可變；若需修正已發布版本，一律改發下一個 patch 版並在根模組與所有子模組 `go.mod` 加上 `retract vX.Y.Z`）。
      - **禁止同一次 `git push` 同時推送 `main` 與任何 release tag**，且推送 tag 前目標 commit 必須**已存在於遠端 `origin/main`**。
      - **禁止將根 tag `vX.Y.Z` 與超過 3 個 tag 合併於同一次 push**（GitHub Actions 單次推送超過 3 個 tag 會靜默跳過 `on: push: tags:` workflow）。
-   - **標準兩段式發版推送順序（每段須經維護者確認）**：
-     1. **Stage 1（只推分支，不推任何 tag）**：`git push origin main`（及 `develop`）→ 等待遠端 GitHub Actions `ci.yml`（Linux + Windows）與 `docs.yml` 確定全綠。
-     2. **Stage 2a（先推全部動態掃描的子模組 tag）**：`git push origin <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...`（不觸發 `release.yml`，先把子模組 tag 就位）。
-     3. **Stage 2b（最後單獨推根模組 tag）**：`git push origin vX.Y.Z`（單一 tag 觸發 `release.yml`，此時遠端已具備全部子模組 tag，`--verify-tags --remote origin` 一次過關，絕不重推）。
+   - **Stage 2 推送順序（經維護者確認）**：
+     1. **Stage 2a（先推全部動態掃描的子模組 tag）**：`git push origin <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...`（不觸發 `release.yml`，先把子模組 tag 就位）。
+     2. **Stage 2b（最後單獨推根模組 tag）**：`git push origin vX.Y.Z`（單一 tag 觸發 `release.yml`，此時遠端已具備全部子模組 tag，`--verify-tags --remote origin` 一次過關，絕不重推）。
 5. **同步 `develop` 與遠端操作保護**：
    - 合併完成後將 `develop` fast-forward 至 `main`（`git checkout develop && git merge --ff-only main`），確保下一版快照與 `-dev` 推進從 `release vX.Y.Z` 節點接續。
    - 未經維護者明確指示，**禁止執行 `git push`、`git push --force`、刪除或移動遠端 tag**。

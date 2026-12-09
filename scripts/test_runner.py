@@ -1,4 +1,4 @@
-"""Core Go/Python test validation, atomic coverage merging, and cumulative runner."""
+"""Core Go/Python test validation, atomic coverage merging, and unified verification runner."""
 import hashlib
 import json
 import os
@@ -11,8 +11,20 @@ import traceback
 
 import contracts
 import e2e
+import release_manifest
 
 ROOT = contracts.ROOT
+INTEGRATION_PACKAGES = (
+    "./tests/integration/flow",
+    "./tests/integration/uow",
+    "./tests/integration/isolation",
+    "./tests/integration/resilience",
+    "./tests/integration/cli",
+    "./tests/integration/drills",
+    "./tests/integration/realtime",
+    "./tests/database",
+    "./tests/portability",
+)
 
 
 def source_hash():
@@ -103,47 +115,22 @@ def validate_tests(text, required=()):
 def validate_python_output(text, required=()):
     count = re.search(r"Ran ([0-9]+) tests?", text)
     if not count or int(count[1]) == 0 or "skipped=" in text or not re.search(r"\nOK\s*$", text):
-        raise ValueError("Python regression failed, skipped or did not run")
-    if any(name not in text for name in required):
-        raise ValueError("required Python acceptance case missing")
-
-
-def database_packages(milestone, path):
-    """Older milestone runners never require the backend suite; M5+ acceptance fails closed without it."""
-    if int(milestone[1:]) < 5:
-        return []
-    if not path.is_dir():
-        raise ValueError("database acceptance requires the tests/database backend suite")
-    return ["./tests/database"]
-
-
-def portability_packages(milestone, path):
-    """M5+ acceptance also runs the real 3-DB full platform portability suite."""
-    if int(milestone[1:]) < 5:
-        return []
-    if not path.is_dir():
-        raise ValueError("3-database portability acceptance requires the tests/portability suite")
-    return ["./tests/portability"]
+        raise ValueError("Python verification suite failed, skipped or did not run")
+    missing = [name for name in required if name not in text]
+    if missing:
+        raise ValueError("required Python acceptance case missing: " + ", ".join(sorted(missing)))
 
 
 def regression_names(field):
-    return list(field.values()) if isinstance(field, dict) else list(field)
+    return list(field.values()) if isinstance(field, dict) else list(field or [])
 
 
-def required_integration_tests(increments):
-    """Baseline flow plus every incremental integration and corrective database case."""
-    required = [contracts.MODULE + "/tests/m1:TestM1Flow"]
-    for extra in increments:
-        required.extend(extra["integration_tests"].values())
-        required.extend(regression_names(extra.get("regression_integration_tests", {})))
+def required_integration_tests(mapping):
+    """Baseline flow plus every mapped and regression integration case."""
+    required = [contracts.MODULE + "/tests/integration/flow:TestM1Flow"]
+    required.extend((mapping.get("integration_tests") or {}).values())
+    required.extend(regression_names(mapping.get("regression_integration_tests", [])))
     return required
-
-
-def validate_mapping(mapping):
-    expected = {s["id"] for g in contracts.load(ROOT / "tests/contract/subtests.json")["groups"] if g["milestone"] == "M1" for s in g["subtests"]}
-    go_tests, python_tests = mapping["go_tests"], mapping["python_tests"]
-    if set(go_tests) | set(python_tests) != expected or set(go_tests) & set(python_tests) or not all(go_tests.values()) or not all(python_tests.values()):
-        raise ValueError("M1 acceptance mapping is incomplete or duplicated")
 
 
 def check_module_docs(mapping):
@@ -183,7 +170,13 @@ def merge_profiles(paths, output):
 
 
 def validate_commands(commands, race):
-    required = {"inventory", "build", "vet", "go-module-verify", "unit", "m0-regression", "m1-regression", "integration", "e2e", "coverage", "generation"}
+    required = {
+        "inventory", "build", "vet", "go-module-verify",
+        "python-gates", "unit", "integration", "e2e",
+        "template-source", "cli-build", "templates", "cli-coverage",
+        "generation-version", "generation",
+        "coverage", "quality-gate", "coverage-html",
+    }
     if race:
         required.add("race")
     found = {c["name"] for c in commands if c["exit_code"] == 0}
@@ -203,7 +196,7 @@ def validate_report(report, commit, directory):
         report["e2e"].get(k) for k in ("producer_consumer_processes", "signed_jwt", "commit_before_2xx", "cross_tenant_rejected", "crash_after_broker_ack")
     ):
         raise ValueError("missing multi-process E2E evidence")
-    if not {"unit.out", "integration.out", "e2e.out", "merged.out", "coverage.json", "coverage.html", "go-list.json", "exclusions.json", "dependencies.json"} <= report["artifacts"].keys():
+    if not {"unit.out", "integration.out", "e2e.out", "cli.out", "merged.out", "coverage.json", "coverage.html", "go-list.json", "exclusions.json", "dependencies.json", "templates.json"} <= report["artifacts"].keys():
         raise ValueError("required raw evidence missing")
     for name, digest in report["artifacts"].items():
         path = (directory / name).resolve()
@@ -213,15 +206,14 @@ def validate_report(report, commit, directory):
         if command["name"] == "e2e":
             continue
         if command.get("log") not in report["artifacts"] or command.get("sha256") != report["artifacts"][command["log"]]:
-            raise ValueError("command evidence missing")
-    required = contracts.load(ROOT / "tests/contract/m1.json")["go_tests"].values()
-    if not set(required) <= set(report["tests"]):
-        raise ValueError("required core case evidence missing")
+            raise ValueError("command evidence missing: " + str(command.get("name")))
+    mapping = release_manifest.load_mapping(ROOT)
+    required = set((mapping.get("unit_tests") or {}).values())
+    if not required <= set(report["tests"]):
+        raise ValueError("required unit case evidence missing")
 
 
-def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=None):
-    milestone = increment["milestone"] if increment else "M1"
-    increments = ([contracts.load(ROOT / ("tests/contract/m" + str(n) + ".json")) for n in range(2, int(milestone[1:]))] + [increment]) if increment else []
+def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
     commit = contracts.revision()
     source = source_hash()
     dirty = not contracts.clean()
@@ -230,12 +222,10 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         raise ValueError("unexpected toolchain")
     label = platform["GOOS"] + "-" + platform["GOARCH"]
     # Dirty development runs are inspectable but cannot become Verified evidence.
-    output = ROOT / "artifacts" / (milestone.lower() + "-development-" + source[:12] + "/" + label if dirty else commit + "/" + milestone.lower() + "/" + label)
+    output = ROOT / "artifacts" / ("verify-development-" + source[:12] + "/" + label if dirty else commit + "/verify/" + label)
     output.mkdir(parents=True, exist_ok=True)
-    if int(milestone[1:]) >= 4:
-        os.environ["PANGOLIN_M4_METRICS_DIR"] = str(output)
+    os.environ["PANGOLIN_M4_METRICS_DIR"] = str(output)
     report = {
-        "milestone": milestone,
         "commit": commit,
         "source_sha256": source,
         "working_tree_dirty": dirty,
@@ -247,18 +237,16 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         "status": "failed",
         "commands": [],
     }
-    mapping = contracts.load(ROOT / "tests/contract/m1.json")
-    validate_mapping(mapping)
     check_module_docs(mapping)
-    for extra in increments:
-        check_module_docs(extra)
     report["inputs"] = {
         name: contracts.digest(ROOT / name)
-        for name in ("VERSION", "go.mod", "go.sum", "deploy/toolchain.json", "deploy/profiles/local.json", "deploy/dependencies.json", "tests/fixtures/manifest.json", "tests/contract/api.json", "tests/contract/m1.json")
+        for name in (
+            "VERSION", "go.mod", "go.sum",
+            "deploy/toolchain.json", "deploy/profiles/local.json", "deploy/dependencies.json",
+            "tests/fixtures/manifest.json", "tests/contract/api.json",
+            release_manifest.MAPPING_REL, release_manifest.MANIFEST_REL, release_manifest.CLIENT_DEPS_REL,
+        )
     }
-    for extra in increments:
-        name = "tests/contract/" + extra["milestone"].lower() + ".json"
-        report["inputs"][name] = contracts.digest(ROOT / name)
 
     def execute(argv, name=None, env=None):
         index = len(report["commands"])
@@ -270,11 +258,18 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         report["commands"].append({"name": name, "argv": argv, "exit_code": result.returncode, "log": log.name, "sha256": contracts.digest(log), "seconds": round(time.monotonic() - started, 3)})
         if result.returncode:
             raise ValueError("gate failed: " + name + "; see " + str(log))
-        if name in {"m0-regression", "m1-regression", "m2-regression", "m3-regression", "m4-regression", "m5-regression", "m6-regression", "m7-regression"}:
-            required = mapping["python_tests"].values() if name == "m1-regression" else next((x["python_tests"].values() for x in increments if name == x["milestone"].lower() + "-regression"), ())
-            validate_python_output(result.stdout + result.stderr, required)
+        if name == "python-gates":
+            validate_python_output(result.stdout + result.stderr, (mapping.get("python_tests") or {}).values())
         print("PASS", name, flush=True)
         return result.stdout
+
+    def record_composite(name, argv, log_text, seconds):
+        index = len(report["commands"])
+        log = output / f"{index:02d}-{name}.log"
+        log.write_text(log_text, encoding="utf-8")
+        report["commands"].append({"name": name, "argv": argv, "exit_code": 0, "log": log.name, "sha256": contracts.digest(log), "seconds": round(seconds, 3)})
+        print("PASS", name, flush=True)
+        return log
 
     try:
         execute([sys.executable, "scripts/contracts.py", "check"], "inventory")
@@ -285,21 +280,20 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         (output / "dependencies.json").write_bytes((ROOT / "deploy/dependencies.json").read_bytes())
         execute(["go", "build", *build_dirs], "build")
         execute(["go", "vet", *go_dirs], "vet")
-        execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/m0", "-p", "test_*.py"], "m0-regression")
-        execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/m1", "-p", "test_*.py"], "m1-regression")
-        packages = ",".join(p for p in contracts.command(["go", "list", *go_dirs]).splitlines() if "/internal/testkit/" not in p and "/infrastructure/internal/" not in p and "/tests/usecases/" not in p and not p.endswith("/tests/usecases"))
+        packages = ",".join(
+            p for p in contracts.command(["go", "list", *go_dirs]).splitlines()
+            if "/internal/testkit/" not in p and "/infrastructure/internal/" not in p and "/tests/usecases/" not in p and not p.endswith("/tests/usecases")
+        )
         if prepare:
-            report["prepare"] = prepare(report, output, execute, packages) or report.get("prepare")
-        for extra in increments:
-            name = extra["milestone"].lower()
-            execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/" + name, "-p", "test_*.py"], name + "-regression")
+            report["prepare"] = prepare(report, output, record_composite, packages) or report.get("prepare")
+        execute([sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests/verification", "-p", "test_*.py"], "python-gates")
         unit_dirs = [p for p in go_dirs if not is_usecase_package(p)]
         unit_cmd = ["go", "test", "-count=1", "-json"]
         if args.race:
             unit_cmd.append("-race")
         unit_cmd.extend(["-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *unit_dirs])
         unit = execute(unit_cmd, "unit")
-        report["tests"] = validate_tests(unit, [*mapping["go_tests"].values(), *(test for extra in increments for test in [*extra["unit_tests"].values(), *extra.get("regression_tests", [])])])
+        report["tests"] = validate_tests(unit, [*(mapping.get("unit_tests") or {}).values(), *(mapping.get("regression_tests") or [])])
         if (ROOT / "tests/usecases").is_dir():
             uc_env = contracts.go_environment(ROOT)
             for key in ("PANGOLIN_TEST_POSTGRES_DSN", "PANGOLIN_TEST_PG_DSN", "PANGOLIN_M1_ADMIN_DSN", "PANGOLIN_TEST_MYSQL_DSN", "PANGOLIN_DATABASE_MYSQL_DSN", "PANGOLIN_UC_REQUIRE_ALL_ENGINES"):
@@ -310,13 +304,16 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
             uc_cmd.append("./tests/usecases/...")
             uc_out = execute(uc_cmd, "usecases", env=uc_env)
             report["usecase_tests"] = validate_usecase_tests(uc_out)
-        integration_dirs = ["./tests/m1", *("./tests/" + extra["milestone"].lower() for extra in increments), *database_packages(milestone, ROOT / "tests/database"), *portability_packages(milestone, ROOT / "tests/portability")]
+        for pkg_dir in INTEGRATION_PACKAGES:
+            if not (ROOT / pkg_dir.removeprefix("./")).is_dir():
+                raise ValueError("required integration suite directory missing: " + pkg_dir)
+        integration_dirs = list(INTEGRATION_PACKAGES)
         integration_cmd = ["go", "test", "-p=1", "-count=1", "-json"]
         if args.race:
             integration_cmd.append("-race")
         integration_cmd.extend(["-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), *integration_dirs])
         integration = execute(integration_cmd, "integration")
-        report["integration_tests"] = validate_tests(integration, required_integration_tests(increments))
+        report["integration_tests"] = validate_tests(integration, required_integration_tests(mapping))
         if (ROOT / "tests/usecases").is_dir() and os.getenv("PANGOLIN_M1_ADMIN_DSN") and os.getenv("PANGOLIN_DATABASE_MYSQL_DSN"):
             uc3_env = contracts.go_environment(ROOT)
             uc3_env["PANGOLIN_UC_REQUIRE_ALL_ENGINES"] = "1"
@@ -332,23 +329,22 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         report["e2e"] = e2e.run(output, args.project, packages, execute)
         report["commands"].append({"name": "e2e", "exit_code": 0})
         profiles = [output / "unit.out", output / "integration.out", output / "e2e.out"]
-        if milestone in ("M5", "M6", "M7"):
-            execute([sys.executable, "scripts/template_bundle.py", "--check"], "template-source")
-            cli = output / ("pangolin.exe" if os.name == "nt" else "pangolin")
-            execute(["go", "build", "-cover", "-covermode=atomic", "-coverpkg=" + packages, "-o", str(cli), "./cmd/pangolin"], "cli-build")
-            covered = output / "cli-cov"
-            covered.mkdir(exist_ok=True)
-            previous = os.environ.get("GOCOVERDIR")
-            os.environ["GOCOVERDIR"] = str(covered)
-            try:
-                execute([sys.executable, "scripts/templates_verify.py", "templates", "--output", str(output), "--cli", str(cli)], "templates")
-            finally:
-                if previous is None:
-                    os.environ.pop("GOCOVERDIR", None)
-                else:
-                    os.environ["GOCOVERDIR"] = previous
-            execute(["go", "tool", "covdata", "textfmt", "-i=" + str(covered), "-o=" + str(output / "cli.out")], "cli-coverage")
-            profiles.append(output / "cli.out")
+        execute([sys.executable, "scripts/template_bundle.py", "--check"], "template-source")
+        cli = output / ("pangolin.exe" if os.name == "nt" else "pangolin")
+        execute(["go", "build", "-cover", "-covermode=atomic", "-coverpkg=" + packages, "-o", str(cli), "./cmd/pangolin"], "cli-build")
+        covered = output / "cli-cov"
+        covered.mkdir(exist_ok=True)
+        previous = os.environ.get("GOCOVERDIR")
+        os.environ["GOCOVERDIR"] = str(covered)
+        try:
+            execute([sys.executable, "scripts/templates_verify.py", "templates", "--output", str(output), "--cli", str(cli)], "templates")
+        finally:
+            if previous is None:
+                os.environ.pop("GOCOVERDIR", None)
+            else:
+                os.environ["GOCOVERDIR"] = previous
+        execute(["go", "tool", "covdata", "textfmt", "-i=" + str(covered), "-o=" + str(output / "cli.out")], "cli-coverage")
+        profiles.append(output / "cli.out")
         sqlc = os.getenv("PANGOLIN_SQLC", str(ROOT / ".cache/bin" / ("sqlc.exe" if os.name == "nt" else "sqlc")))
         if execute([sqlc, "version"], "generation-version").strip() != "v1.31.1":
             raise ValueError("wrong sqlc version")
@@ -358,14 +354,14 @@ def verify(args, increment=None, extra_steps=None, coverage_steps=None, prepare=
         if before != {str(p.relative_to(ROOT)): contracts.digest(p) for p in generated}:
             raise ValueError("sqlc generated source drift")
         if coverage_steps:
-            profiles.extend(coverage_steps(report, output, execute, packages))
+            profiles.extend(coverage_steps(report, output, record_composite, packages))
         merge_profiles(profiles, output / "merged.out")
         counts = execute(["go", "run", "./tools/check", "-coverage", str(output / "merged.out")], "coverage")
         (output / "coverage.json").write_text(json.dumps(json.loads(counts.splitlines()[0]), indent=2) + "\n", encoding="utf-8")
         execute([sys.executable, "scripts/test_quality_gate.py", "--check-static", "--check-coverage", str(output / "coverage.json")], "quality-gate")
         execute(["go", "tool", "cover", "-html=" + str(output / "merged.out"), "-o=" + str(output / "coverage.html")], "coverage-html")
         execute(["go", "mod", "verify"], "go-module-verify")
-        if milestone in ("M5", "M6", "M7") and (os.name == "nt" or os.getenv("PANGOLIN_M5_COMPOSE") == "1"):
+        if os.name == "nt" or os.getenv("PANGOLIN_TEMPLATES_COMPOSE") == "1" or os.getenv("PANGOLIN_M5_COMPOSE") == "1":
             execute([sys.executable, "scripts/templates_verify.py", "compose", "--output", str(output), "--project", args.project], "templates-compose")
         if args.race:
             # unit, usecases, and integration already ran with -race -covermode=atomic;

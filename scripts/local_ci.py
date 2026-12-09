@@ -1,19 +1,17 @@
-"""Unified local CI verifier mirroring GitHub Actions workflows before pushing.
+"""Optional on-demand local CI verifier + fast pre-push release-safety guard.
 
-Runs checks on BOTH the host (Windows/Linux) AND a real case-sensitive Linux
-ext4 Docker container (built from deploy/docker/Dockerfile.m7-runner, copying
-source into container-local /work with Linux ext4 named volumes for GOMODCACHE
-and GOCACHE so Windows NTFS bind-mount case-insensitivity cannot mask Linux bugs).
+Pre-push hook (.githooks/pre-push -> --check-prepush) runs in < 2 seconds and
+enforces release safety WITHOUT requiring slow local Docker/CI runs:
+  1. Never delete or move/overwrite any existing remote release tag (sum.golang.org immutability).
+  2. Never push `main` and release tags in the same push (strict two-stage release).
+  3. Require release tag commits to already exist on remote `origin/main` (Stage 1 CI green first).
+  4. Never push >3 tags together with a root release tag (GitHub Actions 3-tag trigger limit).
+  5. Verify dynamic Go multi-module tag completeness and static version/go.mod consistency.
 
-Usage:
-  python scripts/local_ci.py                 # fast mode: host + Linux ext4 Docker (contracts, tests, CLI builds, docs if changed)
-  python scripts/local_ci.py --mode docs     # mirror .github/workflows/docs.yml inside Linux ext4 Docker
-  python scripts/local_ci.py --mode release  # mirror .github/workflows/release.yml inside Linux ext4 Docker (5 CLI targets + Pages)
-  python scripts/local_ci.py --mode ci       # full mirror of ci.yml: Docker Compose + pinned Linux -race + coverage + drills + SignalR
-
-On a clean git working tree, a passing run records a commit-bound stamp under
-.cache/local-ci/<commit>.json so .githooks/pre-push allows pushing that commit.
-Never use GitHub Actions as a trial-and-error debugger.
+Heavy Linux -race / 3-DB / E2E / SignalR / Drills / Docs verification runs in
+GitHub Actions Stage 1 (`ci.yml` + `docs.yml`). Developers may still invoke this
+script on demand when debugging locally (`--mode fast|docs|release|ci`, `--only`,
+`--pkg`, `--keep-compose`, `--down-compose`).
 """
 from __future__ import annotations
 
@@ -40,7 +38,7 @@ STAMP_DIR = ROOT / ".cache" / "local-ci"
 TREE_STAMP_DIR = STAMP_DIR / "trees"
 GATE_CACHE_DIR = STAMP_DIR / "gates"
 LINUX_IMAGE = "pangolin-local-ci-runner:0.1.0"
-LINUX_DOCKERFILE = "deploy/docker/Dockerfile.m7-runner"
+LINUX_DOCKERFILE = "deploy/docker/Dockerfile.ci-runner"
 LINUX_GOMOD_VOLUME = "pangolin-local-ci-gomod"
 LINUX_GOCACHE_VOLUME = "pangolin-local-ci-gocache"
 LINUX_NPM_VOLUME = "pangolin-local-ci-npm"
@@ -56,7 +54,7 @@ LIVE_SKIP_PATTERN = (
     "TestCleanupStreamLive)"
 )
 DOCS_WATCH_PREFIXES = (
-    "docs/",
+    "docs/site/",
     "examples/basics/",
     "examples/moduleapp/",
     "scripts/docs_examples.py",
@@ -363,19 +361,17 @@ def run_static_contracts() -> None:
 
 
 def run_python_gate_tests() -> None:
-    for milestone in ("m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"):
-        if milestone == "m7":
-            client_dir = ROOT / "examples" / "realtime" / "client"
-            if not (client_dir / "node_modules").is_dir():
-                _run_step(
-                    "examples/realtime/client npm ci --ignore-scripts",
-                    [_npm_executable(), "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-                    cwd=client_dir,
-                )
+    client_dir = ROOT / "examples" / "realtime" / "client"
+    if not (client_dir / "node_modules").is_dir():
         _run_step(
-            f"python tests/{milestone}",
-            [sys.executable, "-m", "unittest", "discover", "-s", f"tests/{milestone}", "-p", "test_*.py"],
+            "examples/realtime/client npm ci --ignore-scripts",
+            [_npm_executable(), "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=client_dir,
         )
+    _run_step(
+        "python tests/verification",
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests/verification", "-p", "test_*.py"],
+    )
 
 
 def run_go_portability_checks(pkgs: list[str] | None = None) -> None:
@@ -533,27 +529,25 @@ def run_in_linux_docker(
 def _compose_cmd(project: str) -> list[str]:
     return [
         "docker", "compose", "-p", project,
-        "-f", "deploy/compose/m1.yaml",
-        "-f", "deploy/compose/m5-databases.yaml",
+        "-f", "deploy/compose/ci.yaml",
     ]
 
 
 def down_docker_ci(project: str) -> None:
-    if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
-        raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
+    if not re.fullmatch(r"pangolin-(?:verify|ci|release|realtime|dev|m[67])-[a-z0-9-]+", project):
+        raise ValueError("Docker CI project must match pangolin-(verify|ci|release|dev)-*")
     _run_step(f"docker compose down ({project})", [*_compose_cmd(project), "down", "--volumes", "--rmi", "local"])
 
 
 def run_docker_ci(
     project: str,
-    scope: str,
     race: bool,
     linux_container: bool = True,
     keep_compose: bool = False,
     pkgs: list[str] | None = None,
 ) -> None:
-    if not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", project):
-        raise ValueError("Docker CI project must match pangolin-(m6|m7|release|realtime)-*")
+    if not re.fullmatch(r"pangolin-(?:verify|ci|release|realtime|dev|m[67])-[a-z0-9-]+", project):
+        raise ValueError("Docker CI project must match pangolin-(verify|ci|release|dev)-*")
     compose = _compose_cmd(project)
     linux_sqlc = ROOT / ".cache" / "linux-bin" / "sqlc"
     if linux_container and not pkgs and not linux_sqlc.is_file():
@@ -581,9 +575,8 @@ def run_docker_ci(
     _run_step("docker compose up (isolated fixture)", [*compose, "up", "-d", "--build", "--wait", "--wait-timeout", "120"])
     fixture_env = {
         "PANGOLIN_PROJECT": project,
-        "PANGOLIN_SCOPE": scope,
-        "PANGOLIN_M5_COMPOSE": "1",
-        "PANGOLIN_M7_DEMO_KEY": "local-ci-realtime-demo-key",
+        "PANGOLIN_TEMPLATES_COMPOSE": "1",
+        "PANGOLIN_REALTIME_DEMO_KEY": "local-ci-realtime-demo-key",
         "PANGOLIN_M1_ADMIN_DSN": "postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
         "PANGOLIN_M1_APP_DSN": "postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
         "PANGOLIN_M1_WORKER_DSN": "postgres://pangolin_worker:local-worker-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
@@ -653,15 +646,15 @@ def run_docker_ci(
                 env=fixture_env,
             )
             _run_step(
-                f"pinned Linux/amd64 OCI -race gate ({scope})",
-                [sys.executable, "scripts/linux_runner.py", "--project", project, "--target", scope],
-                env={**fixture_env, "PANGOLIN_M6_DRILLS_DIR": str(drills_dir)},
+                "pinned Linux/amd64 OCI -race gate",
+                [sys.executable, "scripts/linux_runner.py", "--project", project],
+                env={**fixture_env, "PANGOLIN_DRILLS_DIR": str(drills_dir)},
             )
         else:
-            verify_argv = [sys.executable, "scripts/verify.py", "verify", "--project", project, "--scope", scope]
+            verify_argv = [sys.executable, "scripts/verify.py", "verify", "--project", project]
             if race:
                 verify_argv.append("--race")
-            _run_step(f"verify.py ({scope})", verify_argv, env=fixture_env)
+            _run_step("verify.py", verify_argv, env=fixture_env)
     finally:
         if not keep_compose:
             subprocess.run([*compose, "down", "--volumes", "--rmi", "local"], cwd=ROOT, check=False)
@@ -780,16 +773,31 @@ def _classify_release_tag(remote_ref: str) -> tuple[str, bool, bool]:
     return tag_name, is_root, is_sub
 
 
+def _check_tag_static_version(tag_name: str, target_commit: str, root: Path) -> list[str]:
+    """Fast (< 1s) static version check at target_commit before publishing a release tag."""
+    base_tag = tag_name.rsplit("/", 1)[-1].split("-", 1)[0]
+    tracked = set(check_release_versions.tracked_files(root=root, rev=target_commit))
+    errors: list[str] = []
+    if "VERSION" in tracked:
+        version_text = check_release_versions._read_repo_file("VERSION", root=root, rev=target_commit).strip()
+        if f"v{version_text.split('-', 1)[0]}" != base_tag:
+            errors.append(
+                f"release tag {tag_name!r} (base {base_tag}) does not match VERSION ({version_text!r}) at {target_commit[:7]}"
+            )
+        errors.extend(check_release_versions.check_submodule_go_mod_versions(version_text, root=root, rev=target_commit))
+    elif "go.mod" in tracked:
+        errors.extend(check_release_versions.check_submodule_go_mod_versions(base_tag.lstrip("v"), root=root, rev=target_commit))
+    return errors
+
+
 def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
     if os.getenv("PANGOLIN_SKIP_PREPUSH") == "1":
-        print("[WARN] PANGOLIN_SKIP_PREPUSH=1 set; skipping local CI pre-push guard.", file=sys.stderr)
+        print("[WARN] PANGOLIN_SKIP_PREPUSH=1 set; skipping pre-push release-safety guard.", file=sys.stderr)
         return 0
     zero_sha = "0" * 40
     lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
     if not lines:
         return 0
-    changed = _changed_files_since_upstream(root)
-    needs_docs = docs_changed(changed)
 
     parsed_pushes: list[tuple[str, str, str, str]] = []
     staged_tag_commits: dict[str, str] = {}
@@ -895,17 +903,15 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
             return 1
 
     for local_ref, local_sha, remote_ref, _remote_sha in parsed_pushes:
-        is_main_branch = remote_ref == "refs/heads/main"
         tag_name, is_root_release_tag, is_submod_release_tag = _classify_release_tag(remote_ref)
-        if not is_main_branch and not is_root_release_tag and not is_submod_release_tag:
-            print(f"[SKIP] Pre-push guard only enforces main branch and release tags (allowing {remote_ref}).", file=sys.stderr)
-            continue
-        target_commit = staged_tag_commits[tag_name] if tag_name in staged_tag_commits else _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
-        target_tree = _git_tree_sha(target_commit, root)
         is_release_tag = is_root_release_tag or is_submod_release_tag
+        if not is_release_tag:
+            print(f"[OK] Pre-push release-safety guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
+            continue
+        target_commit = staged_tag_commits[tag_name]
 
         # Hard Lock 1c: Double-check remote tag table so an existing remote release tag can never be moved.
-        if is_release_tag and remote_tags is not None and tag_name in remote_tags and remote_tags[tag_name] != target_commit:
+        if remote_tags is not None and tag_name in remote_tags and remote_tags[tag_name] != target_commit:
             print(
                 f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: remote `{remote}` already has "
                 f"{tag_name!r} at {remote_tags[tag_name][:7]}, refusing to move to {target_commit[:7]}.",
@@ -914,7 +920,7 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
             return 1
 
         # Hard Lock 3: Release tag commit MUST ALREADY exist on remote `origin/main`.
-        if is_release_tag and remote_main_commit is not None:
+        if remote_main_commit is not None:
             if not check_release_versions.is_ancestor(target_commit, remote_main_commit, root=root):
                 print(
                     f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: commit {target_commit[:7]} is NOT "
@@ -928,23 +934,14 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                 )
                 return 1
 
-        ok, reason = check_stamp(
-            target_commit,
-            require_release=is_release_tag,
-            require_docs=needs_docs or is_release_tag,
-            require_linux_docker=True,
-            root=root,
-            tree_sha=target_tree,
-        )
-        if not ok:
-            print(f"[BLOCKED] Pre-push guard rejected {local_ref} -> {remote_ref}: {reason}", file=sys.stderr)
-            print("[HINT   ] Run local CI (with Linux ext4 Docker) on the clean commit BEFORE pushing:", file=sys.stderr)
-            if is_release_tag:
-                print("          python scripts/local_ci.py --mode release", file=sys.stderr)
-            else:
-                print("          python scripts/local_ci.py --mode fast", file=sys.stderr)
-            print("[POLICY ] Never use GitHub Actions as a trial-and-error debugger.", file=sys.stderr)
+        # Fast static version & go.mod consistency check at target_commit (no Docker / no slow test run).
+        version_errors = _check_tag_static_version(tag_name, target_commit, root=root)
+        if version_errors:
+            print(f"[BLOCKED] Pre-push guard rejected {remote_ref}: static version consistency check failed:", file=sys.stderr)
+            for err in version_errors:
+                print(f"          - {err}", file=sys.stderr)
             return 1
+
         if is_root_release_tag:
             tag_errors, discovered = check_release_versions.check_release_tags(
                 tag_name,
@@ -979,7 +976,7 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                 for err in sub_errors:
                     print(f"          - {err}", file=sys.stderr)
                 return 1
-        print(f"[OK] Pre-push local CI stamp valid for {target_commit[:7]} ({reason})", file=sys.stderr)
+        print(f"[OK] Pre-push release-safety guard passed for {remote_ref} -> {target_commit[:7]}.", file=sys.stderr)
     return 0
 
 
@@ -1038,8 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-docs", action="store_true", help="skip docs checks even if docs files changed (not allowed in docs/release mode)")
     parser.add_argument("--no-docker", action="store_true", help="host-only quick check (cannot satisfy Linux ext4 pre-push stamp)")
     parser.add_argument("--host-only-ci", action="store_true", help="with --mode ci, run verify.py on host instead of inside Linux OCI container")
-    parser.add_argument("--project", default="pangolin-release-local", help="isolated Compose project name for --mode ci")
-    parser.add_argument("--scope", choices=("release", "realtime"), default="realtime", help="verification scope for --mode ci")
+    parser.add_argument("--project", default="pangolin-verify-local", help="isolated Compose project name for --mode ci")
     parser.add_argument("--race", action="store_true", help="enable -race during --mode ci --host-only-ci")
     parser.add_argument("--only", action="append", default=[], help="run only specific atomic gate(s): " + ",".join(ATOMIC_GATES))
     parser.add_argument("--pkg", action="append", default=[], help="target specific Go package(s) for fast local debugging (implies --no-stamp)")
@@ -1109,7 +1105,6 @@ def main(argv: list[str] | None = None) -> int:
                 if targeted_pkgs or args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
                     run_docker_ci(
                         args.project,
-                        args.scope,
                         args.race,
                         linux_container=not args.host_only_ci,
                         keep_compose=args.keep_compose,
@@ -1179,7 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"[CACHED PASS] go-host (go_hash={hashes['go_hash'][:12]})", flush=True)
                 if args.force or not is_gate_cached("go-linux-ci", hashes["go_hash"], require_linux_docker=not args.host_only_ci, root=ROOT):
-                    run_docker_ci(args.project, args.scope, args.race, linux_container=not args.host_only_ci, keep_compose=args.keep_compose)
+                    run_docker_ci(args.project, args.race, linux_container=not args.host_only_ci, keep_compose=args.keep_compose)
                     if not args.host_only_ci:
                         record_gate_pass("go-linux-ci", hashes["go_hash"], linux_docker=True, root=ROOT)
                         record_gate_pass("go-linux-fast", hashes["go_hash"], linux_docker=True, root=ROOT)

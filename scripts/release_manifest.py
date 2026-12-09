@@ -1,15 +1,14 @@
-"""Release manifest validation and same-commit release evidence collection.
+"""Unified release manifest validation and same-commit release evidence collection.
 
-The committed manifest (deploy/release/manifest.json) declares the v0.1.0
-release: baseline, product version, 95 unique requirement deliveries, 532
-named subtests (431 legacy plus 10 A63/permit-* and 101 A01/A02/A46/A74 root-*
-supplemental), three profile applicability rows, runtime/CLI/template version
-bindings, published event schemas, critical coverage packages, required
-release assets and release drills. Every declaration is re-validated against
-authoritative sources (specification, milestone plan, contract files, Go
-sources); nothing passes because it was merely written down. Run-time release
-evidence is machine-collected with hashes only and fails closed on missing,
-skipped or sub-threshold inputs.
+The committed manifest (deploy/release/manifest.json) declares the complete
+framework release contract: baseline, product version, all 104 unique
+requirement deliveries (95 core + 9 realtime RT-001..RT-009), 593 named
+subtests, three profile applicability rows, runtime/CLI/template version
+bindings, published event schemas, critical coverage packages (including
+modules/realtime and events/nats), official client dependency lock, required
+release assets, and five executable release drills. Every declaration is
+re-validated against authoritative sources; nothing passes merely because it
+was written down.
 """
 import argparse
 import json
@@ -18,21 +17,25 @@ from pathlib import Path
 import re
 import sys
 
+import client_dependencies
 import contracts
+import product_version as product_version_mod
 
 ROOT = contracts.ROOT
 BASELINE = "v1.3"
-PRODUCT_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8-sig").strip()
+PRODUCT_VERSION = product_version_mod.read(ROOT)
 VERSION_SCOPE = "v" + PRODUCT_VERSION
-# 431 legacy named subtests plus the 2026-11-25 supplemental root-DI families
-# (A63/permit-*, A01/A02/A46 root-* incl. Stop-resolver visibility, explicit
-# module.OpenScope suites, non-owner binding and foundation typed injection);
-# the total is derived in contract_matrix.
-NAMED_SUBTESTS = 532
+REQUIREMENTS = 104
+NAMED_SUBTESTS = 593
 MANIFEST_REL = "deploy/release/manifest.json"
+MAPPING_REL = "tests/contract/verification.json"
+CLIENT_DEPS_REL = "deploy/release/client-dependencies.json"
+RUNNER_DOCKERFILE_REL = "deploy/docker/Dockerfile.ci-runner"
 GATES = ("windows-amd64", "linux-amd64")
 PROFILES = ("tenant-only", "organization-enabled", "replacement-contract")
 DRILLS = ("clean-rebuild", "forward-upgrade", "backup-restore", "load-baseline", "security-review")
+MAPPING_FIELDS = ("unit_tests", "integration_tests", "python_tests", "template_tests", "drills", "gate_checks")
+PROJECT_RE = r"pangolin-(?:verify|ci|release|realtime|dev|m[67])-[a-z0-9-]+"
 # Spec 14.1 threat model categories; each needs attack surface, abuse path,
 # controls, executable tests and residual risk in the security review drill.
 THREAT_CATEGORIES = (
@@ -41,22 +44,24 @@ THREAT_CATEGORIES = (
     "duplicate-event-double-charge", "worker-retry-storm", "unauthorized-host-exception",
     "secret-leak", "cache-poisoning", "excessive-database-privilege",
 )
-# Release deliverables that must be listed and present (M6 WP18, spec section 8).
+# Release deliverables that must be listed and present.
 REQUIRED_ASSETS = (
     "deploy/dependencies.json",
     "deploy/toolchain.json",
     "deploy/profiles/local.json",
     "deploy/compose/compose.yaml",
-    "deploy/compose/m1.yaml",
-    "deploy/compose/m5-databases.yaml",
+    "deploy/compose/ci.yaml",
+    "deploy/release/client-dependencies.json",
+    "deploy/docker/Dockerfile.ci-runner",
+    "deploy/docker/README.md",
     "tests/coverage/exclusions.json",
     "docs/runbooks/operations.md",
     "docs/runbooks/release.md",
     "docs/security/release-review.md",
     "docs/release-notes/0.1.0.md",
-    "deploy/docker/Dockerfile.m6-runner",
-    "deploy/docker/README.md",
     "docs/guides/development.md",
+    "modules/realtime/README.md",
+    "events/nats/README.md",
 )
 EVENT_TYPE_PATTERN = r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*"
 
@@ -71,16 +76,18 @@ def _production_sources(root, directories):
 
 
 def check_structure(manifest):
-    keys = ("baseline", "product_version", "version_scope", "requirements", "subtests",
-            "profiles", "deliveries", "version_bindings", "event_schemas",
-            "critical_packages", "assets", "drills", "gates")
+    keys = (
+        "baseline", "product_version", "version_scope", "requirements", "subtests",
+        "profiles", "deliveries", "version_bindings", "event_schemas",
+        "critical_packages", "assets", "drills", "gates",
+    )
     missing = [key for key in keys if key not in manifest]
     if missing or set(manifest) - set(keys):
         raise ValueError("release manifest keys missing or unknown: " + ", ".join(missing or sorted(set(manifest) - set(keys))))
     if manifest["baseline"] != BASELINE or manifest["product_version"] != PRODUCT_VERSION or manifest["version_scope"] != VERSION_SCOPE:
         raise ValueError("release baseline/version scope drift")
-    if manifest["requirements"] != 95 or manifest["subtests"] != NAMED_SUBTESTS:
-        raise ValueError("release must bind 95 requirements and " + str(NAMED_SUBTESTS) + " named subtests")
+    if manifest["requirements"] != REQUIREMENTS or manifest["subtests"] != NAMED_SUBTESTS:
+        raise ValueError(f"release must bind {REQUIREMENTS} requirements and {NAMED_SUBTESTS} named subtests")
     if [p["profile"] for p in manifest["profiles"]] != list(PROFILES):
         raise ValueError("release profiles must list all three applicability rows")
     for profile in manifest["profiles"]:
@@ -88,10 +95,10 @@ def check_structure(manifest):
             raise ValueError("invalid profile row: " + profile.get("profile", "?"))
         if profile["applicability_source"] != f"tests/contract/profiles/{profile['profile']}.json":
             raise ValueError("profile applicability source drift: " + profile["profile"])
-    if len(manifest["deliveries"]) != 95:
-        raise ValueError("release deliveries must cover 95 requirements")
+    if len(manifest["deliveries"]) != REQUIREMENTS:
+        raise ValueError(f"release deliveries must cover {REQUIREMENTS} requirements")
     for requirement, delivery in manifest["deliveries"].items():
-        if set(delivery) != {"milestone", "case"} or not re.fullmatch(r"M[0-6]", delivery["milestone"]) or not re.fullmatch(r"A[0-9]{2}", delivery["case"]):
+        if set(delivery) != {"milestone", "case"} or not re.fullmatch(r"M[0-7]", delivery["milestone"]) or not re.fullmatch(r"A[0-9]{2,3}", delivery["case"]):
             raise ValueError("invalid delivery entry: " + requirement)
     bindings = manifest["version_bindings"]
     if set(bindings) != {"runtime", "cli", "template"}:
@@ -133,11 +140,15 @@ def check_deliveries(manifest, root=ROOT):
     cases = contracts.load(root / "tests/contract/cases.json")["cases"]
     groups = contracts.load(root / "tests/contract/subtests.json")["groups"]
     plan = (root / "design/panGOlin-framework_里程碑規劃書.md").read_text(encoding="utf-8-sig")
-    rows = re.findall(r"^\| (M[0-6]) \| ([A-Z]+-[0-9]{3}) \| (A[0-9]{2})；", plan, re.M)
-    if len(rows) != 95:
-        raise ValueError("milestone delivery table does not bind 95 requirements")
+    core_rows = re.findall(r"^\| (M[0-6]) \| ([A-Z]+-[0-9]{3}) \| (A[0-9]{2})；", plan, re.M)
+    rt_rows = re.findall(r"^\| (M7) \| (RT-[0-9]{3}) \| (A[0-9]{2,3}) \|", plan, re.M)
+    rows = core_rows + rt_rows
+    if len(rows) != REQUIREMENTS:
+        raise ValueError(f"milestone delivery table does not bind {REQUIREMENTS} requirements (found {len(rows)})")
     plan_delivery = {requirement: (milestone, case) for milestone, requirement, case in rows}
     case_owner = {case["id"]: case["requirement"] for case in cases}
+    for group in groups:
+        case_owner.setdefault(group["id"], group["requirement"])
     deliveries = manifest["deliveries"]
     unknown = sorted(set(deliveries) - set(plan_delivery))
     if unknown:
@@ -166,9 +177,14 @@ def profile_rows(root=ROOT):
     groups = contracts.load(root / "tests/contract/subtests.json")["groups"]
     profiles = [contracts.load(root / f"tests/contract/profiles/{name}.json") for name in PROFILES]
     contracts.check_profiles(groups, profiles)
-    return [{"profile": name, "required": sum(1 for entry in profile["subtests"] if entry["applicability"] == "required"),
-             "not_applicable": sum(1 for entry in profile["subtests"] if entry["applicability"] != "required")}
-            for name, profile in zip(PROFILES, profiles)]
+    return [
+        {
+            "profile": name,
+            "required": sum(1 for entry in profile["subtests"] if entry["applicability"] == "required"),
+            "not_applicable": sum(1 for entry in profile["subtests"] if entry["applicability"] != "required"),
+        }
+        for name, profile in zip(PROFILES, profiles)
+    ]
 
 
 def check_profiles(manifest, root=ROOT):
@@ -179,9 +195,8 @@ def check_profiles(manifest, root=ROOT):
 
 
 def check_versions(manifest, root=ROOT):
-    import product_version
     root = Path(root)
-    version = product_version.check(root)
+    version = product_version_mod.check(root)
     if version != manifest["product_version"]:
         raise ValueError("declared product version drift: " + version)
     cli_match = re.search(r'const Version\s*=\s*"([^"]+)"', (root / "internal/scaffold/cli.go").read_text(encoding="utf-8-sig"))
@@ -204,8 +219,6 @@ def check_event_schemas(manifest, root=ROOT):
         source = root / entry["source"]
         if not source.is_file() or ('"' + entry["type"] + '"') not in source.read_text(encoding="utf-8-sig"):
             raise ValueError("published event schema not found in its source: " + entry["type"])
-    # The generated organization-enabled profile is the publishing deployment
-    # unit for organization events; the Bookstore example publishes its own.
     template = root / "internal/scaffold/assets/organization-enabled/foundation/profile.go.tmpl"
     organization = re.search(r"for _, name := range \[\]string\{([^}]*)\}", template.read_text(encoding="utf-8-sig"))
     organization_version = re.search(r"Version:\s*([0-9]+)", template.read_text(encoding="utf-8-sig"))
@@ -225,7 +238,6 @@ def check_event_schemas(manifest, root=ROOT):
         wire = int(organization_version[1]) if entry["producer"] == "organization" else int(bookstore[2])
         if entry["schema_version"] != wire:
             raise ValueError("event schema wire version drift: " + entry["type"])
-    # Reverse scan: every published type literal must be declared.
     for path in _production_sources(root, ("modules/organization", "examples/bookstore")):
         for line in path.read_text(encoding="utf-8-sig").splitlines():
             for literal in re.findall(r'"(' + EVENT_TYPE_PATTERN + r')"', line):
@@ -248,6 +260,8 @@ def check_critical(manifest, root=ROOT):
     prefixes = {match for match in re.findall(r"`([a-z/]+?)/\.\.\.`", section)}
     if not prefixes or not prefixes <= set(manifest["critical_packages"]):
         raise ValueError("critical package list omits specification 13.3 prefixes")
+    if not {"modules/realtime", "events/nats"} <= set(manifest["critical_packages"]):
+        raise ValueError("critical package list must include modules/realtime and events/nats")
     return list(expected)
 
 
@@ -266,112 +280,103 @@ def check_assets(manifest, root=ROOT):
     return {name: contracts.digest(root / name) for name in listed}
 
 
-def load_mappings(root=ROOT):
-    root = Path(root)
-    return {number: contracts.load(root / f"tests/contract/m{number}.json") for number in range(1, 7)}
+def load_mapping(root=ROOT):
+    return contracts.load(Path(root) / MAPPING_REL)
 
 
-def _milestone_fields(mapping):
-    fields = ["unit_tests", "integration_tests", "python_tests"]
-    if mapping.get("milestone") == "M1":
-        fields = ["go_tests", "python_tests"]
-    else:
-        fields.append("template_tests")
-    if mapping.get("milestone") == "M6":
-        fields.append("drills")
-    if mapping.get("milestone") == "M7":
-        fields.append("gate_checks")
-    return fields
-
-
-def check_closure(mappings, groups):
-    """Acceptance closure scoped by the newest milestone of the supplied mappings.
-
-    Historical callers keep their original semantics: passing the M1-M6
-    mappings still expects exactly the M1-M6 named subtests even on a tree
-    whose subtests.json also carries a later appendix.
-    """
-    numbers = sorted(number for number in mappings if isinstance(number, int))
-    scope = max((int(mappings[number]["milestone"][1:]) for number in numbers
-                 if isinstance(mappings[number].get("milestone"), str) and mappings[number]["milestone"][1:].isdigit()), default=0)
-    scoped = [group for group in groups
-              if isinstance(group.get("milestone"), str) and group["milestone"][1:].isdigit() and int(group["milestone"][1:]) <= scope]
-    expected = {subtest["id"] for group in scoped for subtest in group["subtests"]}
-    milestone_of = {group["id"]: group["milestone"] for group in scoped}
+def check_closure(mapping, groups):
+    """Fail closed unless the single unified verification mapping covers every named subtest."""
+    if not isinstance(mapping, dict) or mapping.get("baseline") != BASELINE:
+        raise ValueError("verification mapping baseline drift")
+    if mapping.get("pending"):
+        details = ", ".join(entry.get("id", "?") if isinstance(entry, dict) else str(entry) for entry in mapping["pending"])
+        raise ValueError("verification mapping has unimplemented acceptance: " + details)
+    expected = {subtest["id"] for group in groups for subtest in group["subtests"]}
     collected = {}
-    result = {}
-    for number in numbers:
-        mapping = mappings[number]
-        if mapping.get("milestone") != f"M{number}" or mapping.get("baseline") != BASELINE:
-            raise ValueError(f"M{number} acceptance mapping is mislabeled")
-        ids = set()
-        for field in _milestone_fields(mapping):
-            for subtest, name in mapping.get(field, {}).items():
-                if not isinstance(name, str) or not name:
-                    raise ValueError("empty case mapping: " + subtest)
-                if subtest not in expected:
-                    raise ValueError("unknown subtest in M" + str(number) + " mapping: " + subtest)
-                owners = collected.setdefault(subtest, [])
-                if number not in owners:
-                    owners.append(number)
-                ids.add(subtest)
-        result[f"M{number}"] = len(ids)
-    duplicates = sorted(subtest for subtest, owners in collected.items() if len(owners) > 1)
-    if duplicates:
-        raise ValueError("duplicate subtest across milestones: " + ", ".join(f"{subtest} (M{','.join(str(owner) for owner in collected[subtest])})" for subtest in duplicates))
-    for subtest, owners in collected.items():
-        if milestone_of[subtest.split("/")[0]] != f"M{owners[0]}":
-            raise ValueError("subtest mapped to the wrong milestone: " + subtest)
+    by_field = {}
+    for field in MAPPING_FIELDS:
+        entries = mapping.get(field) or {}
+        if not isinstance(entries, dict):
+            raise ValueError("verification mapping field must be an object: " + field)
+        by_field[field] = len(entries)
+        for subtest, identity in entries.items():
+            if not isinstance(identity, str) or not identity.strip():
+                raise ValueError("empty case mapping: " + subtest)
+            if subtest not in expected:
+                raise ValueError("unknown subtest in verification mapping: " + subtest)
+            if subtest in collected:
+                raise ValueError(f"duplicate subtest across mapping fields: {subtest} ({collected[subtest]} and {field})")
+            if field in ("unit_tests", "integration_tests"):
+                if not re.fullmatch(contracts.MODULE.replace(".", r"\.") + r"/[A-Za-z0-9_./-]+:Test[A-Za-z0-9_/.-]+", identity):
+                    raise ValueError(f"{field} identity is not a bound Go test: {subtest} -> {identity}")
+            elif field == "python_tests":
+                if not re.fullmatch(r"[A-Za-z0-9_.]+", identity):
+                    raise ValueError(f"python_tests identity is not a unittest name: {subtest} -> {identity}")
+            elif field == "template_tests":
+                if identity not in ("both-profiles-build-test-start", "examples-realtime-official-client"):
+                    raise ValueError(f"unsupported template contract: {subtest} -> {identity}")
+            elif field == "drills":
+                if identity not in DRILLS:
+                    raise ValueError(f"unknown release drill: {subtest} -> {identity}")
+            elif field == "gate_checks":
+                if identity != "cumulative-verification-gates":
+                    raise ValueError(f"unsupported gate_checks contract: {subtest} -> {identity}")
+            collected[subtest] = field
     missing = sorted(expected - set(collected))
     if missing:
-        raise ValueError("missing subtest in acceptance mappings: " + ", ".join(missing))
-    return {"mapped": len(collected), "milestones": result}
+        raise ValueError("missing subtest in verification mapping: " + ", ".join(missing))
+    drill_ids = {subtest["id"] for group in groups if group["id"] == "A72" for subtest in group["subtests"]}
+    if drill_ids and (set(mapping.get("drills") or {}) != drill_ids or sorted((mapping.get("drills") or {}).values()) != sorted(DRILLS)):
+        raise ValueError("drills mapping must bind every A72 subtest to the five executable drills")
+    for reg_field in ("regression_tests", "regression_integration_tests"):
+        items = mapping.get(reg_field, [])
+        names = items.values() if isinstance(items, dict) else (items or [])
+        if any(not isinstance(name, str) or not name.strip() for name in names):
+            raise ValueError("verification regression mapping incomplete: " + reg_field)
+    return {"mapped": len(collected), "fields": by_field}
 
 
-def check_report_closure(report, mappings, groups):
-    closure = check_closure(mappings, groups)
+def check_report_closure(report, mapping, groups):
+    closure = check_closure(mapping, groups)
     unit = set(report["tests"])
     integration = set(report["integration_tests"])
-    for number in range(1, 7):
-        mapping = mappings[number]
-        for field, executed in (("unit_tests", unit), ("integration_tests", integration)):
-            for subtest, name in mapping.get(field, {}).items():
-                if name not in executed:
-                    raise ValueError(f"missing required case for {subtest}: {name}")
-        for subtest, name in mapping.get("go_tests", {}).items():
-            if name not in unit:
+    for field, executed in (("unit_tests", unit), ("integration_tests", integration)):
+        for subtest, name in (mapping.get(field) or {}).items():
+            if name not in executed:
                 raise ValueError(f"missing required case for {subtest}: {name}")
+    for name in mapping.get("regression_tests") or []:
+        if name not in unit:
+            raise ValueError("missing required regression unit test: " + name)
+    reg_int = mapping.get("regression_integration_tests") or []
+    for name in (reg_int.values() if isinstance(reg_int, dict) else reg_int):
+        if name not in integration:
+            raise ValueError("missing required regression integration test: " + name)
     return closure
 
 
-def validate_regression_logs(report, directory, extra=None):
-    """Re-validate every milestone regression log from its command evidence.
-
-    Called inside the test_runner hook before the final artifact map exists, so log
-    hashes are recomputed directly and bound by the finalized report later.
-    `extra` names additional acceptance regressions (e.g. {"m7-regression": set()})
-    owned by later additive milestones; historical callers are unchanged.
-    """
+def validate_python_gate_log(report, directory, mapping):
+    """Re-validate the single unified python-gates log against every required Python case."""
     directory = Path(directory)
-    required = {}
-    for number in range(1, 7):
-        mapping = contracts.load(ROOT / f"tests/contract/m{number}.json")
-        required[f"m{number}-regression"] = set(mapping.get("python_tests", {}).values())
-    required["m0-regression"] = set()
-    required.update({name: set(tests) for name, tests in (extra or {}).items()})
-    result = {}
+    expected_tests = set((mapping.get("python_tests") or {}).values())
+    commands = [command for command in report["commands"] if command["name"] == "python-gates"]
+    if len(commands) != 1 or commands[0]["exit_code"] != 0:
+        raise ValueError("missing or failed python-gates evidence")
+    command = commands[0]
+    log = directory / command["log"]
+    if not log.is_file() or contracts.digest(log) != command["sha256"]:
+        raise ValueError("python-gates log hash mismatch")
     import test_runner
-    for name, expected_tests in required.items():
-        commands = [command for command in report["commands"] if command["name"] == name]
-        if len(commands) != 1 or commands[0]["exit_code"] != 0:
-            raise ValueError("missing or failed regression evidence: " + name)
-        command = commands[0]
-        log = directory / command["log"]
-        if not log.is_file() or contracts.digest(log) != command["sha256"]:
-            raise ValueError("regression log hash mismatch: " + name)
-        test_runner.validate_python_output(log.read_text(encoding="utf-8-sig"), expected_tests)
-        result[name] = len(expected_tests)
-    return result
+    test_runner.validate_python_output(log.read_text(encoding="utf-8-sig"), expected_tests)
+    return {"python-gates": len(expected_tests)}
+
+
+def validate_client_dependencies(output, root=ROOT):
+    """Re-derive the raw client-dependencies artifact against the reviewed manifest."""
+    root, output = Path(root), Path(output)
+    manifest = contracts.load(root / CLIENT_DEPS_REL)
+    artifact = contracts.load(output / "client-dependencies.json")
+    client_dependencies.validate(manifest, artifact)
+    return artifact
 
 
 def _statement_counts(value, label):
@@ -408,8 +413,10 @@ def release_coverage(coverage, critical_packages, module=contracts.MODULE):
             if package_total <= 0 or package_covered * 100 < package_total * 90:
                 raise ValueError("critical package " + name + " is below 90% on raw counts")
             critical.append({"package": module + "/" + name, "covered_statements": package_covered, "total_statements": package_total})
-    return {"overall": {"covered_statements": covered, "total_statements": total},
-            "critical": sorted(critical, key=lambda entry: entry["package"])}
+    return {
+        "overall": {"covered_statements": covered, "total_statements": total},
+        "critical": sorted(critical, key=lambda entry: entry["package"]),
+    }
 
 
 def _drill_checks(name, checks):
@@ -448,8 +455,10 @@ def _drill_checks(name, checks):
             if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError("load-baseline is missing measured " + key)
         samples = checks.get("samples")
-        if (not isinstance(samples, list) or len(samples) < 10
-                or any(not isinstance(sample, (int, float)) or isinstance(sample, bool) or not math.isfinite(sample) or sample <= 0 for sample in samples)):
+        if (
+            not isinstance(samples, list) or len(samples) < 10
+            or any(not isinstance(sample, (int, float)) or isinstance(sample, bool) or not math.isfinite(sample) or sample <= 0 for sample in samples)
+        ):
             raise ValueError("load-baseline must include raw latency samples")
         if len(samples) != checks["load_count"]:
             raise ValueError("load-baseline sample count contradicts its measured operation count")
@@ -481,13 +490,7 @@ def _drill_checks(name, checks):
 
 
 def validate_drills(data, directory, commit, source_sha256, platform, project=None, host_run=False, dirty=False):
-    """Validate a release-drills.json against the documented drill interface.
-
-    The drills worker owns the report's rich `evidence` content and re-validates
-    it in scripts/release_drills.py; this gate independently re-checks provenance
-    (commit/source bytes/dirty class), the recorded platform, every command
-    log hash, every artifact hash and the release-blocking `checks` per drill.
-    """
+    """Validate release-drills.json provenance, logs, artifacts, and blocking checks."""
     directory = Path(directory)
     if not isinstance(data, dict) or data.get("status") != "passed":
         raise ValueError("drill report must record a passed status")
@@ -510,8 +513,8 @@ def validate_drills(data, directory, commit, source_sha256, platform, project=No
         raise ValueError("inline drills must run on the verifying platform")
     if project is not None and data.get("project") != project:
         raise ValueError("drill project mismatch: " + str(data.get("project")))
-    if not isinstance(data.get("project"), str) or not re.fullmatch(r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+", data["project"]):
-        raise ValueError("drills must use a dedicated release/realtime verification project")
+    if not isinstance(data.get("project"), str) or not re.fullmatch(PROJECT_RE, data["project"]):
+        raise ValueError("drills must use a dedicated verification project")
 
     def command_log(command, scope):
         if not isinstance(command, dict) or not {"argv", "exit_code", "log", "sha256"} <= set(command):
@@ -548,15 +551,26 @@ def validate_drills(data, directory, commit, source_sha256, platform, project=No
             raise ValueError("release drill has no command evidence: " + name)
         for command in commands:
             command_log(command, name)
-        # The drill worker's script re-validates each entry's own evidence
-        # content; this gate independently enforces the release-blocking
-        # `checks` and the hashes of every command log and artifact.
         _drill_checks(name, entry.get("checks"))
         result.append({"name": name, "status": "passed", "commands": len(commands), "checks": entry["checks"]})
-    return {"status": "passed", "provenance": {"commit": commit, "source_sha256": source_sha256, "run_platform": run_platform, "host_run": bool(host_run), "project": data["project"], "working_tree_dirty": bool(dirty), "evidence_class": data["evidence_class"]}, "entries": result}
+    return {
+        "status": "passed",
+        "provenance": {
+            "commit": commit,
+            "source_sha256": source_sha256,
+            "run_platform": run_platform,
+            "host_run": bool(host_run),
+            "project": data["project"],
+            "working_tree_dirty": bool(dirty),
+            "evidence_class": data["evidence_class"],
+        },
+        "entries": result,
+    }
 
 
 def collect_evidence(report, output, root=ROOT):
+    """Derive unified 104-requirement release evidence purely from raw artifacts (read-only)."""
+    import evidence_index
     root = Path(root)
     output = Path(output)
     manifest = load_manifest(root)
@@ -564,50 +578,112 @@ def collect_evidence(report, output, root=ROOT):
     check_deliveries(manifest, root)
     rows = check_profiles(manifest, root)
     versions = check_versions(manifest, root)
-    schemas = check_event_schemas(manifest, root)
+    check_event_schemas(manifest, root)
     check_critical(manifest, root)
     assets = check_assets(manifest, root)
-    mappings = load_mappings(root)
+    mapping = load_mapping(root)
     groups = contracts.load(root / "tests/contract/subtests.json")["groups"]
-    closure = check_report_closure(report, mappings, groups)
-    regressions = validate_regression_logs(report, output)
+    closure = check_report_closure(report, mapping, groups)
+    regressions = validate_python_gate_log(report, output, mapping)
     commands = {command["name"]: command for command in report["commands"]}
     if commands.get("template-source", {}).get("exit_code") != 0:
         raise ValueError("same-version template bundle gate is missing or failed")
     templates = contracts.load(output / "templates.json")
     if templates.get("status") != "passed" or {profile["profile"] for profile in templates.get("profiles", [])} != {"tenant-only", "organization-enabled"}:
         raise ValueError("generated profile evidence is incomplete")
+    official = evidence_index.read_release_e2e(output, root)
+    client_deps = validate_client_dependencies(output, root)
+    prepared = (report.get("prepare") or {}).get("realtime") or {}
+    if not isinstance(prepared, dict) or not prepared.get("provisioned") or not isinstance(prepared.get("database"), str):
+        raise ValueError("release evidence requires recorded realtime fixture preparation")
     coverage = release_coverage(contracts.load(output / "coverage.json"), manifest["critical_packages"])
     drills = contracts.load(output / "release-drills" / "release-drills.json")
     release_drills = report.get("release_drills", {})
-    drills_summary = validate_drills(drills, output / "release-drills", report["commit"], report["source_sha256"],
-                                     report["platform"]["GOOS"] + "-" + report["platform"]["GOARCH"],
-                                     project=release_drills.get("project"), host_run=release_drills.get("host_run", False),
-                                     dirty=report.get("working_tree_dirty", False))
-    return {
-        "status": "passed", "baseline": BASELINE, "commit": report["commit"], "source_sha256": report["source_sha256"],
+    drills_summary = validate_drills(
+        drills,
+        output / "release-drills",
+        report["commit"],
+        report["source_sha256"],
+        report["platform"]["GOOS"] + "-" + report["platform"]["GOARCH"],
+        project=release_drills.get("project"),
+        host_run=release_drills.get("host_run", False),
+        dirty=report.get("working_tree_dirty", False),
+    )
+    evidence = {
+        "status": "passed",
+        "baseline": BASELINE,
+        "commit": report["commit"],
+        "source_sha256": report["source_sha256"],
         "platform": report["platform"]["GOOS"] + "-" + report["platform"]["GOARCH"],
-        "product_version": manifest["product_version"], "version_scope": manifest["version_scope"],
-        "versions": versions, "event_schemas": manifest["event_schemas"]["entries"],
-        "requirements": structure["requirements"], "subtests": structure["subtests"],
-        "deliveries": manifest["deliveries"], "profiles": rows, "closure": closure,
-        "regressions": regressions, "template_bundle": "verified",
+        "product_version": manifest["product_version"],
+        "version_scope": manifest["version_scope"],
+        "versions": versions,
+        "event_schemas": manifest["event_schemas"]["entries"],
+        "requirements": structure["requirements"],
+        "subtests": structure["subtests"],
+        "deliveries": manifest["deliveries"],
+        "profiles": rows,
+        "closure": closure,
+        "regressions": regressions,
+        "template_bundle": "verified",
         "template_profiles": sorted({profile["profile"] for profile in templates["profiles"]}),
-        "coverage": coverage, "drills": drills_summary, "assets": assets,
-        "manifest_sha256": contracts.digest(root / MANIFEST_REL), "gates": list(GATES),
+        "realtime_official_client": {
+            "status": official["status"],
+            "profiles": official["profiles"],
+            "tests": official["tests"],
+            "command": "e2e-realtime",
+        },
+        "realtime_prepared": {
+            "database": prepared.get("database"),
+            "provisioned": True,
+            "covered_child_binary": prepared.get("covered_child_binary") is True,
+            "child_race": prepared.get("race") is True,
+        },
+        "client_dependencies": {
+            "status": "locked",
+            "locked_packages": len(client_deps["packages"]),
+            "manifest": CLIENT_DEPS_REL,
+            "manifest_sha256": contracts.digest(root / CLIENT_DEPS_REL),
+            "artifact": "client-dependencies.json",
+            "lockfile_sha256": client_deps["lockfile_sha256"],
+        },
+        "coverage": coverage,
+        "drills": drills_summary,
+        "assets": assets,
+        "manifest_sha256": contracts.digest(root / MANIFEST_REL),
+        "gates": list(GATES),
     }
+    runner = report.get("runner_image")
+    if isinstance(runner, dict):
+        evidence["runner_image"] = dict(runner)
+    return evidence
+
+
+def write_evidence(evidence, output):
+    """Emit release-manifest.json with canonical LF JSON bytes exactly once."""
+    path = Path(output) / "release-manifest.json"
+    payload = (json.dumps(evidence, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if path.is_file() and path.read_bytes() != payload:
+        raise ValueError("release evidence already exists with different content: release-manifest.json")
+    path.write_bytes(payload)
+    return path
 
 
 def build_evidence(report, output, root=ROOT):
     output = Path(output)
     evidence = collect_evidence(report, output, root)
-    (output / "release-manifest.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    write_evidence(evidence, output)
     return evidence
 
 
 def validate_evidence(evidence, report, commit, directory, root=ROOT):
-    if evidence != collect_evidence(report, Path(directory), root):
+    """Strictly read-only check reproducing release-manifest.json from raw artifacts."""
+    directory = Path(directory)
+    if evidence != collect_evidence(report, directory, root):
         raise ValueError("recorded release evidence cannot be reproduced from the artifacts")
+    path = directory / "release-manifest.json"
+    if report.get("artifacts") and report["artifacts"].get("release-manifest.json") != contracts.digest(path):
+        raise ValueError("release evidence bytes no longer match the recorded artifact hash")
     if evidence["commit"] != commit or report["commit"] != commit or evidence["source_sha256"] != report["source_sha256"]:
         raise ValueError("release evidence is not bound to the verified source commit")
     if evidence["status"] != "passed":
@@ -635,7 +711,7 @@ def check(root=ROOT):
     root = Path(root)
     manifest = load_manifest(root)
     summary = check_manifest(manifest, root)
-    summary["closure"] = check_closure(load_mappings(root), contracts.load(root / "tests/contract/subtests.json")["groups"])
+    summary["closure"] = check_closure(load_mapping(root), contracts.load(root / "tests/contract/subtests.json")["groups"])
     return summary
 
 

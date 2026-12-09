@@ -1,4 +1,4 @@
-"""Copy exact source bytes into a Linux checkout before the cumulative gate."""
+"""Copy exact source bytes into a Linux checkout before the unified verification gate."""
 import os
 from pathlib import Path
 import shutil
@@ -22,13 +22,8 @@ for name in filter(None, paths):
         destination.unlink()
 (target / ".cache").symlink_to("/cache", target_is_directory=True)
 (target / "artifacts").symlink_to(original / "artifacts", target_is_directory=True)
-# Directory-only ignore patterns do not match these Linux symlinks. Ignore
-# only the runner's two links in this disposable checkout, never source files.
 with (target / ".git/info/exclude").open("a") as excludes:
     excludes.write("\n/.cache\n/artifacts\n")
-# Exact CRLF bytes can leave Git's stat cache dirty although the normalized
-# blobs equal HEAD. Recompute tracked blobs; real source changes stay visible
-# as staged differences, so dirty development runs cannot become evidence.
 subprocess.run(["git", "-C", str(target), "add", "--renormalize", "--", "."], check=True)
 if not Path("/cache/go-mod").exists():
     Path("/cache/go-mod").symlink_to("/gomod", target_is_directory=True)
@@ -44,6 +39,5 @@ if test_runner.source_hash() != expected:
     raise RuntimeError("Linux exact source copy mismatch")
 os.chdir(target)
 os.environ.update(GOCACHE="/cache/go-build", PANGOLIN_SQLC="/cache/bin/sqlc")
-scope = os.environ.get("PANGOLIN_VERIFY_SCOPE", "release")
 project = os.environ["PANGOLIN_VERIFY_PROJECT"]
-os.execvp("python3", ["python3", "scripts/verify.py", "verify", "--project", project, "--scope", scope, "--race", "--external-broker-fixture"])
+os.execvp("python3", ["python3", "scripts/verify.py", "verify", "--project", project, "--race", "--external-broker-fixture"])

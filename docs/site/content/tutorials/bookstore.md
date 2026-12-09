@@ -58,16 +58,16 @@ GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 \
 
 # 2. 啟動隔離的 PostgreSQL、NATS 與示範 IdP，等待健康檢查通過
 PANGOLIN_M1_PG_PORT=15542 PANGOLIN_M1_NATS_PORT=14322 PANGOLIN_M1_IDP_PORT=18180 \
-  docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+  docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
   up -d --build --wait --wait-timeout 60
 
 # 3. 若 pangolin.books 尚未建立，以 pangolin_owner 角色初始化資料表
-EXISTS=$(docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+EXISTS=$(docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
   exec -T postgres psql -v ON_ERROR_STOP=1 -U pangolin_bootstrap -d pangolin_m0 \
   -tAc "SELECT to_regclass('pangolin.books') IS NOT NULL")
 if [ "$EXISTS" != "t" ]; then
   { printf 'BEGIN; SET LOCAL ROLE pangolin_owner;\n'; cat examples/bookstore/infrastructure/sql/schema.sql; printf '\nCOMMIT;\n'; } | \
-    docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+    docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
     exec -T postgres psql -v ON_ERROR_STOP=1 -U pangolin_bootstrap -d pangolin_m0
 fi
 
@@ -282,7 +282,7 @@ pwsh ./examples/bookstore/scripts/demo.ps1 down
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml down
+docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml down
 ```
 
 </TabItem>

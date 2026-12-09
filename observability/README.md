@@ -10,4 +10,4 @@
 
 `Health{Ready, Required, Timeout}` 提供 `/livez`、`/readyz`。存活不查外部服務；Ready 必須同時滿足 Host Ready 與必要 DB／模組檢查。Broker 僅在該程序確實需要它才能接單時列入 Required；純 API 的可選 Broker 故障透過 lag 告警處理。依賴檢查必須遵守 context。
 
-錯誤設定拒絕組裝；SDK／writer 不由此 package 關閉。`go test ./observability` 驗證 health、redaction、metrics 與 propagation；`go test -tags=integration ./tests/m4` 驗證真實 API→SQL→Outbox→NATS→Consumer 關聯。
+錯誤設定拒絕組裝；SDK／writer 不由此 package 關閉。`go test ./observability` 驗證 health、redaction、metrics 與 propagation；`go test -tags=integration ./tests/integration/resilience` 驗證真實 API→SQL→Outbox→NATS→Consumer 關聯。

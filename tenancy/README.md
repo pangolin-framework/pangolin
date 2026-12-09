@@ -4,7 +4,7 @@
 
 組裝：Authentication → Resolver.Resolve → `scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: authority, Permission: check})` → Registry.Bind。`Authority.Check` 必須回傳目前有效資格的不透明 revision；無法確認時回 `scope.ErrAuthorityUnavailable`，撤權時回 `scope.ErrDenied`。Provider 在每次新根 admission 重新檢查，RequiresNew 延用父操作快照。Permission callback 預設缺少即拒絕；服務帳號亦需獨立有效 grant。
 
-套件不持有外部資源。PostgreSQL projection Adapter 見 [postgres](postgres/README.md)，跨三資料庫 Adapter 見 [database](database/README.md)。`go test ./tenancy/...` 驗證 selector／資格邊界，真實資料庫案例在 `tests/m3` 與 `tests/portability`。外部投影的上游新鮮度由組裝者保證，未確認不得回傳過期 allow。
+套件不持有外部資源。PostgreSQL projection Adapter 見 [postgres](postgres/README.md)，跨三資料庫 Adapter 見 [database](database/README.md)。`go test ./tenancy/...` 驗證 selector／資格邊界，真實資料庫案例在 `tests/integration/isolation` 與 `tests/portability`。外部投影的上游新鮮度由組裝者保證，未確認不得回傳過期 allow。
 
 ## 單租戶模式 Preset（Single-Tenant / Host-Only）
 

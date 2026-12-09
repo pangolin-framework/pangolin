@@ -22,7 +22,7 @@ func run(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("check", flag.ContinueOnError)
 	flags.SetOutput(out)
 	root := flags.String("root", ".", "repository root")
-	release := flags.Bool("release", false, "reject static-only release certification; use the same-commit M6 evidence gate")
+	release := flags.Bool("release", false, "reject static-only release certification; use the same-commit verification gate")
 	profile := flags.String("coverage", "", "single atomic profile from this source/platform/build")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -38,7 +38,7 @@ func run(args []string, out io.Writer) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintln(out, "M0 inventory valid: 95 requirements, 95 planned case groups, 95 unique deliveries; runtime evidence is checked by the M6 gate")
+	_, err := fmt.Fprintln(out, "Contract inventory valid: 104 requirements, 104 planned case groups, 104 unique deliveries; runtime evidence is checked by the verification gate")
 	return err
 }
 
@@ -77,7 +77,7 @@ func checkCoverage(root, profile string, out io.Writer) error {
 	const module = "github.com/pangolin-framework/pangolin/"
 	for pkg, counts := range coverage.Packages {
 		path := strings.TrimPrefix(pkg, module)
-		for _, key := range []string{"kernel", "persistence/uow", "persistence/postgres", "persistence/database", "persistence/mysql", "persistence/sqlite", "security", "tenancy", "events", "platform/audit", "modules/organization", "modules/realtime"} {
+		for _, key := range []string{"kernel", "persistence/uow", "persistence/postgres", "persistence/database", "persistence/mysql", "persistence/sqlite", "security", "tenancy", "events", "events/nats", "platform/audit", "modules/organization", "modules/realtime"} {
 			if (path == key || strings.HasPrefix(path, key+"/")) && !counts.Pass() {
 				return fmt.Errorf("critical package %s is below 90%%", pkg)
 			}

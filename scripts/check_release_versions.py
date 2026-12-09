@@ -55,7 +55,7 @@ EXCLUDED_PREFIXES = (
 EXCLUDED_EXACT = {
     "CHANGELOG.md",
     "deploy/dependencies.json",
-    "deploy/release/m7-client-dependencies.json",
+    "deploy/release/client-dependencies.json",
     "docs/site/package-lock.json",
     ".agents/skills/release-workflow/SKILL.md",
     ".agents/skills/docs-versioning-and-i18n/SKILL.md",

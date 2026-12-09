@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 
 import contracts
+import product_version
 import template_openapi
 
 ROOT = contracts.ROOT
@@ -124,7 +125,7 @@ def run_templates(output, cli):
         execute(["go", "test", "-count=1", "./..."], cwd=directory)
         executable = directory / ("api.exe" if os.name == "nt" else "api")
         execute(["go", "build", "-o", executable, "./cmd/api"], cwd=directory)
-        db = "m5_template_" + name + "_" + uuid.uuid4().hex[:12]
+        db = "pangolin_template_" + name + "_" + uuid.uuid4().hex[:12]
         execute([fixture, "create", db])
         environment = contracts.go_environment(ROOT)
         for source, target in [("PANGOLIN_M1_ADMIN_DSN", "PANGOLIN_MIGRATION_DSN"), ("PANGOLIN_M1_APP_DSN", "PANGOLIN_DSN"), ("PANGOLIN_M1_WORKER_DSN", "PANGOLIN_AUTHORITY_DSN")]:
@@ -213,14 +214,14 @@ def run_templates(output, cli):
             if log:
                 log.close()
             execute([fixture, "drop", db])
-    result = {"status": "passed", "version": "0.1.0", "profiles": reports, "commands": commands}
+    result = {"status": "passed", "version": product_version.read(), "profiles": reports, "commands": commands}
     (output / "templates.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("Both generated Bookstore profiles passed build/test/start and real SQL/HTTP contracts", flush=True)
     return result
 
 
 def run_compose(output, project):
-    if not re.fullmatch(r"pangolin-(?:m[567]|release|realtime)-[a-z0-9-]+", project):
+    if not re.fullmatch(r"pangolin-(?:verify|ci|release|realtime|dev|m[567])-[a-z0-9-]+", project):
         raise ValueError("dedicated verification project required")
     output = Path(output).resolve()
     reports = []
