@@ -31,7 +31,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const Version = "0.7.1"
+const Version = "0.8.0-dev"
 
 type commandError struct {
 	message string

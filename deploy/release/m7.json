@@ -1,8 +1,8 @@
 {
   "milestone": "M7",
   "baseline": "v1.3",
-  "product_version": "0.7.1",
-  "version_scope": "v0.7.1",
+  "product_version": "0.8.0-dev",
+  "version_scope": "v0.8.0-dev",
   "requirements": 104,
   "subtests": 593,
   "profiles": [
@@ -47,17 +47,17 @@
   ],
   "version_bindings": {
     "runtime": {
-      "version": "0.7.1",
+      "version": "0.8.0-dev",
       "file": "VERSION"
     },
     "cli": {
-      "version": "0.7.1",
+      "version": "0.8.0-dev",
       "file": "internal/scaffold/cli.go"
     },
     "template": {
-      "version": "0.7.1",
+      "version": "0.8.0-dev",
       "source": "internal/scaffold/assets",
-      "runtime_require": "v0.7.1"
+      "runtime_require": "v0.8.0-dev"
     }
   },
   "assets": [
