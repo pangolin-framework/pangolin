@@ -1007,3 +1007,126 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 		t.Fatalf("empty confirm code = %v, want ErrInvalid", err)
 	}
 }
+
+type barrierCheckedStore struct {
+	*pkdb.Store
+	beforeConsume func()
+}
+
+func (b *barrierCheckedStore) ConsumeChallengeForFingerprint(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+	if b.beforeConsume != nil {
+		b.beforeConsume()
+	}
+	return b.Store.ConsumeChallengeForFingerprint(ctx, keyID, expectedFingerprint, challenge, now)
+}
+
+type plainUncheckedStore struct {
+	pubkeyauth.Store
+}
+
+func TestVerifyChallengeAndHTTPRejectConcurrentRevokeAndRotate(t *testing.T) {
+	store, cleanup := newSQLiteStore(t, 4)
+	defer cleanup()
+	fk := clock.NewFake(clock.SentinelTime)
+	ctx := bindUser(t, "alice", "t1")
+
+	svcAdmin, err := pubkeyauth.NewService(pubkeyauth.Config{Store: store, Clock: fk})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. VerifyChallenge vs concurrent RevokeKey (R-14).
+	pub1, priv1, _ := ed25519.GenerateKey(rand.Reader)
+	key1, err := svcAdmin.ImportKey(ctx, nil, pubkeyauth.ImportKeyRequest{Label: "rev-ch", PublicKey: pub1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch1, err := svcAdmin.IssueChallenge(ctx, key1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig1, err := svcAdmin.Protocol().SignChallenge(key1.ID, ch1.Challenge, priv1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	atConsume1 := make(chan struct{})
+	release1 := make(chan struct{})
+	svcVerify1, _ := pubkeyauth.NewService(pubkeyauth.Config{
+		Store: &barrierCheckedStore{Store: store, beforeConsume: func() { close(atConsume1); <-release1 }},
+		Clock: fk,
+	})
+	var wg sync.WaitGroup
+	var err1 error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _, err1 = svcVerify1.VerifyChallenge(ctx, key1.ID, ch1.Challenge, sig1)
+	}()
+	<-atConsume1
+	if err := svcAdmin.RevokeKey(ctx, nil, key1.ID); err != nil {
+		t.Fatalf("RevokeKey: %v", err)
+	}
+	close(release1)
+	wg.Wait()
+	if !errors.Is(err1, pubkeyauth.ErrRevoked) {
+		t.Fatalf("VerifyChallenge after concurrent RevokeKey = %v, want ErrRevoked", err1)
+	}
+
+	// 2. VerifyHTTPRequest vs concurrent RotateKey (R-14).
+	pubOld, privOld, _ := ed25519.GenerateKey(rand.Reader)
+	pubNew, privNew, _ := ed25519.GenerateKey(rand.Reader)
+	key2, err := svcAdmin.ImportKey(ctx, nil, pubkeyauth.ImportKeyRequest{Label: "rot-http", PublicKey: pubOld})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch2, err := svcAdmin.IssueChallenge(ctx, key2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes", strings.NewReader(`{"ok":true}`))
+	if err := svcAdmin.Protocol().SignHTTPRequest(req, key2.ID, ch2.Challenge, privOld); err != nil {
+		t.Fatal(err)
+	}
+
+	atConsume2 := make(chan struct{})
+	release2 := make(chan struct{})
+	svcVerify2, _ := pubkeyauth.NewService(pubkeyauth.Config{
+		Store: &barrierCheckedStore{Store: store, beforeConsume: func() { close(atConsume2); <-release2 }},
+		Clock: fk,
+	})
+	var err2 error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _, err2 = svcVerify2.VerifyHTTPRequest(ctx, req)
+	}()
+	<-atConsume2
+	newFP := pubkeyauth.PublicKeyFingerprint(pubNew)
+	oldProof := ed25519.Sign(privOld, svcAdmin.Protocol().RotationPayload(key2.ID, newFP))
+	newProof := ed25519.Sign(privNew, svcAdmin.Protocol().RotationPayload(key2.ID, key2.Fingerprint))
+	if _, err := svcAdmin.RotateKey(ctx, key2.ID, pubNew, oldProof, newProof); err != nil {
+		t.Fatalf("RotateKey: %v", err)
+	}
+	close(release2)
+	wg.Wait()
+	if !errors.Is(err2, pubkeyauth.ErrInvalidSig) {
+		t.Fatalf("VerifyHTTPRequest after concurrent RotateKey = %v, want ErrInvalidSig", err2)
+	}
+
+	// 3. Fallback Store (not implementing CheckedChallengeStore) still works and blocks revoked key via ConsumeChallenge.
+	pub3, priv3, _ := ed25519.GenerateKey(rand.Reader)
+	key3, err := svcAdmin.ImportKey(ctx, nil, pubkeyauth.ImportKeyRequest{Label: "plain-store", PublicKey: pub3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch3, _ := svcAdmin.IssueChallenge(ctx, key3.ID)
+	sig3, _ := svcAdmin.Protocol().SignChallenge(key3.ID, ch3.Challenge, priv3)
+	svcPlain, _ := pubkeyauth.NewService(pubkeyauth.Config{
+		Store: plainUncheckedStore{Store: store},
+		Clock: fk,
+	})
+	if _, res, err := svcPlain.VerifyChallenge(ctx, key3.ID, ch3.Challenge, sig3); err != nil || res.Status != secid.StatusAuthenticated {
+		t.Fatalf("plain store VerifyChallenge = (%+v, %v)", res, err)
+	}
+}

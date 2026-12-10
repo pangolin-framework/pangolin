@@ -349,6 +349,139 @@ func TestFakeTickerPanicsOnNonPositiveInterval(t *testing.T) {
 	assertPanics("Ticker.Reset(0)", func() { tk.Reset(0) })
 }
 
+func TestFakeAdvanceReentrantConcurrentSetAndPanic(t *testing.T) {
+	// 1. Re-entrant Advance inside AfterFunc must never regress virtual time (R-10).
+	f := clock.NewFake(clock.SentinelTime)
+	var innerNow time.Time
+	f.AfterFunc(time.Second, func() {
+		innerNow = f.Advance(10 * time.Second)
+	})
+	outerNow := f.Advance(2 * time.Second)
+	want := clock.SentinelTime.Add(11 * time.Second)
+	if !innerNow.Equal(want) || !outerNow.Equal(want) || !f.Now().Equal(want) {
+		t.Fatalf("re-entrant Advance regressed: inner=%v outer=%v now=%v want=%v", innerNow, outerNow, f.Now(), want)
+	}
+
+	// 2. Concurrent Advance from another goroutine while callback runs must not regress.
+	f2 := clock.NewFake(clock.SentinelTime)
+	inCB := make(chan struct{})
+	releaseCB := make(chan struct{})
+	f2.AfterFunc(time.Second, func() {
+		close(inCB)
+		<-releaseCB
+	})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var outer2 time.Time
+	go func() {
+		defer wg.Done()
+		outer2 = f2.Advance(2 * time.Second)
+	}()
+	<-inCB
+	concurrentNow := f2.Advance(20 * time.Second)
+	close(releaseCB)
+	wg.Wait()
+	want2 := clock.SentinelTime.Add(21 * time.Second)
+	if !concurrentNow.Equal(want2) || !outer2.Equal(want2) || !f2.Now().Equal(want2) {
+		t.Fatalf("concurrent Advance regressed: conc=%v outer=%v now=%v want=%v", concurrentNow, outer2, f2.Now(), want2)
+	}
+
+	// 3. Explicit backward Set inside AfterFunc is preserved instead of clobbered by outer Advance.
+	f3 := clock.NewFake(clock.SentinelTime)
+	backTarget := clock.SentinelTime.Add(-time.Hour)
+	f3.AfterFunc(time.Second, func() {
+		f3.Set(backTarget)
+	})
+	got3 := f3.Advance(5 * time.Second)
+	if !got3.Equal(backTarget) || !f3.Now().Equal(backTarget) {
+		t.Fatalf("backward Set inside callback clobbered: got=%v now=%v want=%v", got3, f3.Now(), backTarget)
+	}
+
+	// 4. Panic inside AfterFunc leaves Fake unlocked and usable after recover.
+	f4 := clock.NewFake(clock.SentinelTime)
+	f4.AfterFunc(time.Second, func() {
+		panic("boom")
+	})
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from AfterFunc")
+			}
+		}()
+		f4.Advance(2 * time.Second)
+	}()
+	afterPanic := f4.Advance(5 * time.Second)
+	if !afterPanic.Equal(clock.SentinelTime.Add(6 * time.Second)) {
+		t.Fatalf("Fake clock unusable after callback panic: now=%v", afterPanic)
+	}
+}
+
+func TestFakeTimerAndTickerDiscardStaleTickOnStopAndReset(t *testing.T) {
+	// Timer Reset discards unread stale tick (R-11, Go 1.23+ semantics).
+	f := clock.NewFake(clock.SentinelTime)
+	tm := f.NewTimer(time.Second)
+	f.Advance(time.Second) // fires unread
+	if tm.Reset(10 * time.Second) {
+		t.Fatal("expected Reset on already-fired timer to return false")
+	}
+	select {
+	case stale := <-tm.C():
+		t.Fatalf("received stale tick %v after Reset(10s)", stale)
+	default:
+	}
+	f.Advance(9 * time.Second)
+	select {
+	case early := <-tm.C():
+		t.Fatalf("timer fired early at %v", early)
+	default:
+	}
+	f.Advance(time.Second)
+	select {
+	case got := <-tm.C():
+		want := clock.SentinelTime.Add(11 * time.Second)
+		if !got.Equal(want) {
+			t.Fatalf("timer fired at %v, want %v", got, want)
+		}
+	default:
+		t.Fatal("expected reset timer to fire at 11s")
+	}
+
+	// Timer Stop discards unread stale tick.
+	tm2 := f.NewTimer(time.Second)
+	f.Advance(time.Second) // fires unread
+	if tm2.Stop() {
+		t.Fatal("expected Stop on already-fired timer to return false")
+	}
+	select {
+	case stale := <-tm2.C():
+		t.Fatalf("received stale tick %v after Stop()", stale)
+	default:
+	}
+
+	// Ticker Stop & Reset discard unread stale tick.
+	tk := f.NewTicker(time.Second)
+	f.Advance(time.Second) // fires unread
+	tk.Reset(5 * time.Second)
+	select {
+	case stale := <-tk.C():
+		t.Fatalf("received stale ticker tick %v after Reset(5s)", stale)
+	default:
+	}
+	f.Advance(5 * time.Second)
+	select {
+	case <-tk.C():
+	default:
+		t.Fatal("expected reset ticker to fire")
+	}
+	f.Advance(5 * time.Second) // fires unread
+	tk.Stop()
+	select {
+	case stale := <-tk.C():
+		t.Fatalf("received stale ticker tick %v after Stop()", stale)
+	default:
+	}
+}
+
 func BenchmarkSystemNow(b *testing.B) {
 	clk := clock.System()
 	for b.Loop() {

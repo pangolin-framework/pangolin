@@ -322,3 +322,67 @@ func (f failingSettings) Put(context.Context, settings.Layer, string, json.RawMe
 func (f failingSettings) Delete(context.Context, settings.Layer, string) (uint64, error) {
 	return 0, f.err
 }
+
+func TestSerialNumberHTTPStrictJSONAndErrorMapping(t *testing.T) {
+	sources := serialnumber.NewValueSourceRegistry()
+	mem := settings.NewMemoryProvider(nil)
+	svc, err := serialnumber.NewService(mem, fakeCounter{}, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := fakeAuth{allow: map[string]bool{
+		serialnumber.PermissionRead:         true,
+		serialnumber.PermissionManage:       true,
+		serialnumber.PermissionManageGlobal: true,
+	}}
+	h, err := snhttp.NewHandler(svc, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// R-17: trailing JSON, unknown top-level/segment fields, null/empty, and >64KB oversized trailing body.
+	oversizedTrailing := append([]byte(`{"name":"ord","segments":[{"type":"disk","kind":"digit"}]}`), bytes.Repeat([]byte(" "), 70<<10)...)
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want int
+	}{
+		{"trailing_json", []byte(`{"name":"ord","segments":[{"type":"disk","kind":"digit"}]}{"extra":true}`), http.StatusBadRequest},
+		{"unknown_top_field", []byte(`{"name":"ord","bogus":1,"segments":[{"type":"disk","kind":"digit"}]}`), http.StatusBadRequest},
+		{"unknown_segment_field", []byte(`{"name":"ord","segments":[{"type":"disk","kind":"digit","bogus":1}]}`), http.StatusBadRequest},
+		{"null_body", []byte(`null`), http.StatusBadRequest},
+		{"empty_body", []byte(`   `), http.StatusBadRequest},
+		{"oversized_trailing_body", oversizedTrailing, http.StatusRequestEntityTooLarge},
+	} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, scopedReq(t, http.MethodPost, "/serial-numbers/validate", tc.body))
+		if rr.Code != tc.want {
+			t.Fatalf("%s: got HTTP %d (%s), want %d", tc.name, rr.Code, rr.Body.String(), tc.want)
+		}
+	}
+
+	// P3: nil r.Body returns 400 cleanly without panic.
+	nilBodyReq := scopedReq(t, http.MethodPost, "/serial-numbers/validate", nil)
+	nilBodyReq.Body = nil
+	rrNil := httptest.NewRecorder()
+	h.ServeHTTP(rrNil, nilBodyReq)
+	if rrNil.Code != http.StatusBadRequest {
+		t.Fatalf("nil r.Body expected 400, got %d %s", rrNil.Code, rrNil.Body.String())
+	}
+
+	// Error mapping for ErrConcurrentModification (409) and ErrCorruptDefinition (500).
+	_, _ = mem.Put(t.Context(), settings.Layer{}, "SerialNumber:Revision", json.RawMessage(`"writing:inflight"`))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, http.MethodGet, "/serial-numbers/dispensers/ord", nil))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("ErrConcurrentModification expected 409, got %d %s", rr.Code, rr.Body.String())
+	}
+	_, _ = mem.Put(t.Context(), settings.Layer{}, "SerialNumber:Revision", json.RawMessage(`"rev-ok"`))
+	_, _ = mem.Put(t.Context(), settings.Layer{}, "SerialNumber:Index", json.RawMessage(`["bad"]`))
+	_, _ = mem.Put(t.Context(), settings.Layer{}, "SerialNumber:Dispensers:bad:Segments", json.RawMessage(`[]`))
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, scopedReq(t, http.MethodGet, "/serial-numbers/dispensers/bad", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("ErrCorruptDefinition expected 500, got %d %s", rr.Code, rr.Body.String())
+	}
+}

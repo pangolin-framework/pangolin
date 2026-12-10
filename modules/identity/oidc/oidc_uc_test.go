@@ -370,12 +370,12 @@ func TestUC_OIDC_03_UnboundExternalIdentityNeverAutoMergesByEmail(t *testing.T) 
 		if err != nil || cb.Status != oidc.CallbackUnbound {
 			t.Fatalf("expected CallbackUnbound for new external user, got (%+v, %v)", cb, err)
 		}
-		toks, acc, err := oidcSvc.CompleteUnboundCreate(context.Background(), "t-alpha", cb.LinkTicket, "newbie", "127.0.0.1", "ua")
-		if err != nil || toks.AccessToken == "" || acc.Email != "newbie@example.com" {
-			t.Fatalf("CompleteUnboundCreate = (%+v, %+v, %v)", toks, acc, err)
+		created, err := oidcSvc.CompleteUnboundCreate(context.Background(), "t-alpha", cb.LinkTicket, "newbie", "127.0.0.1", "ua")
+		if err != nil || created.Status != oidc.CreateAuthenticated || created.Tokens == nil || created.Tokens.AccessToken == "" || created.Account.Email != "newbie@example.com" {
+			t.Fatalf("CompleteUnboundCreate = (%+v, %v)", created, err)
 		}
 		// Reusing consumed LinkTicket fails!
-		if _, _, err := oidcSvc.CompleteUnboundCreate(context.Background(), "t-alpha", cb.LinkTicket, "newbie2", "127.0.0.1", "ua"); !errors.Is(err, oidc.ErrTicketInvalid) {
+		if _, err := oidcSvc.CompleteUnboundCreate(context.Background(), "t-alpha", cb.LinkTicket, "newbie2", "127.0.0.1", "ua"); !errors.Is(err, oidc.ErrTicketInvalid) {
 			t.Fatalf("reused LinkTicket err = %v, want ErrTicketInvalid", err)
 		}
 	})

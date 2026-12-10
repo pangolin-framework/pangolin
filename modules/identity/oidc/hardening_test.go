@@ -411,7 +411,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	if _, err := oidcSvc.CompleteUnboundBind(bobCtx, "t1", cbDisBind.LinkTicket, bob.ID, "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
 		t.Fatalf("disabled CompleteUnboundBind = %v, want ErrProviderDisabled", err)
 	}
-	if _, _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cbDisCreate.LinkTicket, "newu", "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
+	if _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cbDisCreate.LinkTicket, "newu", "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
 		t.Fatalf("disabled CompleteUnboundCreate = %v, want ErrProviderDisabled", err)
 	}
 	if _, err := oidcSvc.BeginAuth(ctx, "t1", "idp1"); !errors.Is(err, oidc.ErrProviderDisabled) {
@@ -591,10 +591,11 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	// Pending account in CompleteUnboundCreate (RequireApproval=true) MUST persist the
 	// ExternalLink so admin review can inspect it and subsequent login after approval succeeds,
 	// while NOT issuing tokens or syncing roles prematurely.
-	_, pendingAcc, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "penduser", "", "")
-	if !errors.Is(err, modid.ErrAccountPending) || pendingAcc.State != modid.StatePending {
-		t.Fatalf("CompleteUnboundCreate pending = (%+v, %v), want ErrAccountPending", pendingAcc, err)
+	pendingRes, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "penduser", "", "")
+	if err != nil || pendingRes.Status != oidc.CreatePendingApproval || pendingRes.Tokens != nil || pendingRes.Account.State != modid.StatePending {
+		t.Fatalf("CompleteUnboundCreate pending = (%+v, %v), want CreatePendingApproval nil err", pendingRes, err)
 	}
+	pendingAcc := pendingRes.Account
 	link, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-t1")
 	if err != nil || link.AccountID != pendingAcc.ID {
 		t.Fatalf("pending account MUST persist link, got (%+v, %v)", link, err)
@@ -629,7 +630,7 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	}
 	env.omitIDToken = false
 
-	if _, _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", "bad-ticket", "u", "", ""); !errors.Is(err, oidc.ErrTicketInvalid) {
+	if _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", "bad-ticket", "u", "", ""); !errors.Is(err, oidc.ErrTicketInvalid) {
 		t.Fatalf("bad ticket create = %v, want ErrTicketInvalid", err)
 	}
 
