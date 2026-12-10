@@ -704,4 +704,80 @@ func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
 	if roles, err := roleStore.PrincipalRoleIDs(ctx, t1, principal); err != nil || len(roles) != 1 || roles[0] != "role-g1" {
 		t.Fatalf("after unbinding gen2, expected [role-g1], got %v (err=%v)", roles, err)
 	}
+
+	// R2-3: After RotateProviderTrust, when the new IdP binds the SAME external
+	// subject ("shared-1001") to Bob (gen 5) while Alice still holds gen 4,
+	// Alice's UnbindAccountLink MUST unbind Alice's historical gen 4 link & roles
+	// without touching Bob's gen 5 link, while unrelated Charlie MUST still get scope.ErrDenied.
+	aliceAcc := acc
+	bobAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Username: "bob_r2", Email: "bob_r2@example.com", Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	charlieAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Username: "charlie_r2", Email: "charlie_r2@example.com", Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		TenantID: "t1", ID: "corp", Name: "Corp v4 roles", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
+		ClientSecret: "s4", RedirectURL: "http://127.0.0.1:8080/cb",
+		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
+		GroupRoleMap: map[string]string{"g1": "role-g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loginBindFor := func(idp *localTestIdP, sub, email string, groups []string, targetAccID string) {
+		start, err := svc.BeginAuth(ctx, "t1", "corp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, _ := url.Parse(start.AuthURL)
+		idp.nextNonce = u.Query().Get("nonce")
+		idp.nextSub = sub
+		idp.nextEmail = email
+		idp.nextGroups = groups
+		cb, err := svc.HandleCallback(ctx, "t1", "corp", start.State, "code", "1.1.1.1", "ua")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.CompleteUnboundBindForAccount(ctx, oidc.BindRequest{
+			TenantID: "t1", LinkTicket: cb.LinkTicket, AccountID: targetAccID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Alice binds "shared-1001" on gen 4.
+	loginBindFor(idpA, "shared-1001", "u1@example.com", []string{"g1"}, aliceAcc.ID)
+	// Rotate provider to gen 5 (idpB) and bind "shared-1001" to Bob!
+	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+		TenantID: "t1", ID: "corp", Name: "Corp v5", IssuerURL: idpB.issuer, ClientID: idpB.clientID,
+		ClientSecret: "s5", RedirectURL: "http://127.0.0.1:8080/cb",
+		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
+		GroupRoleMap: map[string]string{"g2": "role-g2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loginBindFor(idpB, "shared-1001", "bob_r2@example.com", []string{"g2"}, bobAcc.ID)
+
+	// Unrelated Charlie MUST still receive scope.ErrDenied!
+	if err := svc.UnbindAccountLink(ctx, "t1", charlieAcc.ID, "corp", "shared-1001"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unrelated Charlie UnbindAccountLink = %v, want scope.ErrDenied", err)
+	}
+	// Alice MUST succeed in unbinding her own sole gen 4 historical link!
+	if err := svc.UnbindAccountLink(ctx, "t1", aliceAcc.ID, "corp", "shared-1001"); err != nil {
+		t.Fatalf("Alice historical UnbindAccountLink with same sub owned by Bob in current gen = %v", err)
+	}
+	// Bob's gen 5 link and role-g2 MUST remain intact!
+	bobLinks, err := svc.ListAccountLinks(ctx, "t1", bobAcc.ID)
+	if err != nil || len(bobLinks) != 1 || bobLinks[0].ExternalSubject != "shared-1001" || bobLinks[0].ProviderGeneration != 5 {
+		t.Fatalf("Bob gen5 link affected: (%+v, %v)", bobLinks, err)
+	}
+	bobRoles, err := roleStore.PrincipalRoleIDs(ctx, t1, scope.PrincipalRef{Kind: "user", ID: bobAcc.ID})
+	if err != nil || len(bobRoles) != 1 || bobRoles[0] != "role-g2" {
+		t.Fatalf("Bob role-g2 affected: (%v, %v)", bobRoles, err)
+	}
 }

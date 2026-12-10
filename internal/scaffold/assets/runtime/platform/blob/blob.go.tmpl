@@ -517,7 +517,7 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	const stageCleanupTimeout = 10 * time.Second
 	uploadLease := c.cfg.effectiveUploadLease()
 	putErr := func() error {
-		stopRenew := make(chan struct{})
+		renewCtx, cancelRenew := context.WithCancel(ctx)
 		var renewWG sync.WaitGroup
 		if interval := uploadLease / 2; interval > 0 {
 			tc := clock.EffectiveTimer(c.registry.clock)
@@ -528,19 +528,19 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 				defer ticker.Stop()
 				for {
 					select {
-					case <-stopRenew:
-						return
-					case <-ctx.Done():
+					case <-renewCtx.Done():
 						return
 					case <-ticker.C():
 						renewNow := c.registry.now().UTC()
-						_ = c.registry.store.RenewUploadLease(ctx, obj.ID, uploadToken, renewNow, renewNow.Add(uploadLease))
+						if rerr := c.registry.store.RenewUploadLease(renewCtx, obj.ID, uploadToken, renewNow, renewNow.Add(uploadLease)); errors.Is(rerr, ErrStateConflict) {
+							return
+						}
 					}
 				}
 			}()
 		}
 		defer func() {
-			close(stopRenew)
+			cancelRenew()
 			renewWG.Wait()
 		}()
 		return c.provider.Put(ctx, storageKey, bytes.NewReader(buf.Bytes()), n, contentType)

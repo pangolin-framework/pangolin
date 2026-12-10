@@ -62,7 +62,7 @@ func checkPostgresMigrationRole(ctx context.Context, db *sql.DB, d dbport.Dialec
 	}
 	var isSuper, bypassRLS, isWorker bool
 	//archguard:allow-raw-sql reason=explicit administrative v0.5.0 migration PostgreSQL BYPASSRLS/worker role preflight check outside business UOW
-	const q = "SELECT rolsuper, rolbypassrls, (EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pangolin_worker') AND pg_has_role(current_user, 'pangolin_worker', 'USAGE')) FROM pg_roles WHERE rolname = current_user"
+	const q = "SELECT rolsuper, rolbypassrls, EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = 'pangolin_worker' AND pg_has_role(current_user, r.oid, 'USAGE')) FROM pg_roles WHERE rolname = current_user"
 	if err := db.QueryRowContext(ctx, q).Scan(&isSuper, &bypassRLS, &isWorker); err != nil {
 		return fmt.Errorf("%w: failed to verify PostgreSQL migration role privileges: %v", ErrInsufficientMigrationPrivilege, err)
 	}

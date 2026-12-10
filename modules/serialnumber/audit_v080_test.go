@@ -107,6 +107,7 @@ type pgRoleMockConnector struct {
 	isSuper   bool
 	bypassRLS bool
 	isWorker  bool
+	roleQuery string
 }
 
 func (c *pgRoleMockConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
@@ -116,6 +117,7 @@ func (c *pgRoleMockConnector) Close() error                                 { re
 func (c *pgRoleMockConnector) Begin() (driver.Tx, error)                    { return pgRoleMockTx{}, nil }
 func (c *pgRoleMockConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(query, "pg_roles") {
+		c.roleQuery = query
 		return &pgRoleMockRows{vals: []driver.Value{c.isSuper, c.bypassRLS, c.isWorker}}, nil
 	}
 	return &pgRoleMockRows{done: true}, nil
@@ -151,16 +153,19 @@ func TestAuditRound1PostgresMigrationRoleAllowsWorker(t *testing.T) {
 		conn      *pgRoleMockConnector
 		wantAllow bool
 	}{
-		{"pangolin_app_denied", &pgRoleMockConnector{false, false, false}, false},
-		{"pangolin_worker_allowed", &pgRoleMockConnector{false, false, true}, true},
-		{"bypassrls_allowed", &pgRoleMockConnector{false, true, false}, true},
-		{"superuser_allowed", &pgRoleMockConnector{true, false, false}, true},
+		{"pangolin_app_denied", &pgRoleMockConnector{isSuper: false, bypassRLS: false, isWorker: false}, false},
+		{"pangolin_worker_allowed", &pgRoleMockConnector{isSuper: false, bypassRLS: false, isWorker: true}, true},
+		{"bypassrls_allowed", &pgRoleMockConnector{isSuper: false, bypassRLS: true, isWorker: false}, true},
+		{"superuser_allowed", &pgRoleMockConnector{isSuper: true, bypassRLS: false, isWorker: false}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := sql.OpenDB(tc.conn)
 			defer db.Close()
 			_, err := serialnumber.DetectLegacyV050Counters(ctx, db, dbport.PostgresDialect)
+			if !strings.Contains(tc.conn.roleQuery, "pg_has_role(current_user, r.oid, 'USAGE')") || strings.Contains(tc.conn.roleQuery, "'pangolin_worker', 'USAGE'") {
+				t.Fatalf("preflight SQL must bind r.oid inside EXISTS to avoid 42704 on DBs without pangolin_worker, got %q", tc.conn.roleQuery)
+			}
 			if tc.wantAllow && err != nil {
 				t.Fatalf("%s: expected allow, got %v", tc.name, err)
 			}

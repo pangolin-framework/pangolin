@@ -759,7 +759,8 @@ func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, pr
 		gen = p.Generation
 	}
 	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, gen, subject)
-	if errors.Is(err, ErrLinkNotFound) {
+	currentOwnedByOther := err == nil && link.AccountID != accountID
+	if errors.Is(err, ErrLinkNotFound) || currentOwnedByOther {
 		links, listErr := s.cfg.Store.ListAccountLinks(ctx, tenantID, accountID)
 		if listErr != nil {
 			return listErr
@@ -772,6 +773,9 @@ func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, pr
 		}
 		switch len(matches) {
 		case 0:
+			if currentOwnedByOther {
+				return scope.ErrDenied
+			}
 			return ErrLinkNotFound
 		case 1:
 			link = matches[0]

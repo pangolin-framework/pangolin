@@ -418,3 +418,118 @@ func TestAuditRound1BlobStageRenewalAndCleanupTimeout(t *testing.T) {
 		t.Fatalf("MemoryMetadataStore.MarkDeleting did not clear upload lease fields: %+v", marked)
 	}
 }
+
+type blockingRenewStore struct {
+	blob.MetadataStore
+	entered  chan struct{}
+	canceled chan struct{}
+	conflict bool
+	mu       sync.Mutex
+	calls    int
+}
+
+func (s *blockingRenewStore) RenewUploadLease(ctx context.Context, id, uploadToken string, now, leaseUntil time.Time) error {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	if s.conflict {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		return blob.ErrStateConflict
+	}
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case s.canceled <- struct{}{}:
+	default:
+	}
+	return ctx.Err()
+}
+
+// R2-2: Verify Put completion immediately cancels an in-flight slow
+// RenewUploadLease via renewCtx, and ErrStateConflict terminates the renewal
+// loop without further retries.
+func TestAuditRound2StageRenewCancelAndConflictExit(t *testing.T) {
+	fk := clock.NewFake(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prov := newBarrierPutProvider()
+	blk := &blockingRenewStore{
+		MetadataStore: blob.NewMemoryMetadataStore(),
+		entered:       make(chan struct{}, 2),
+		canceled:      make(chan struct{}, 2),
+	}
+	reg, err := blob.NewRegistry(prov, blk, blob.WithClock(fk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(blob.ContainerConfig{Name: "slow-cancel", UploadLease: 2 * time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := reg.Container("slow-cancel")
+	ctx := tenantScope(t, "t1")
+
+	done := make(chan error, 1)
+	go func() {
+		_, serr := c.Stage(ctx, "a.bin", "application/octet-stream", bytes.NewReader([]byte("data")))
+		done <- serr
+	}()
+	<-prov.putEntered
+	fk.Advance(65 * time.Second)
+	select {
+	case <-blk.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected blocking RenewUploadLease to enter")
+	}
+	// Release Put while RenewUploadLease is blocked; cancelRenew MUST unblock it immediately!
+	close(prov.putRelease)
+	select {
+	case <-blk.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RenewUploadLease ctx was not canceled when Put returned")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Stage failed after renewCtx cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stage deadlocked waiting on slow RenewUploadLease")
+	}
+
+	// Second case: ErrStateConflict exits renewal goroutine immediately (no retry on next tick).
+	prov2 := newBarrierPutProvider()
+	conf := &blockingRenewStore{
+		MetadataStore: blob.NewMemoryMetadataStore(),
+		entered:       make(chan struct{}, 4),
+		conflict:      true,
+	}
+	reg2, _ := blob.NewRegistry(prov2, conf, blob.WithClock(fk))
+	_ = reg2.Register(blob.ContainerConfig{Name: "slow-conf", UploadLease: 2 * time.Minute})
+	c2, _ := reg2.Container("slow-conf")
+	done2 := make(chan error, 1)
+	go func() {
+		_, serr := c2.Stage(ctx, "b.bin", "application/octet-stream", bytes.NewReader([]byte("data")))
+		done2 <- serr
+	}()
+	<-prov2.putEntered
+	fk.Advance(65 * time.Second)
+	select {
+	case <-conf.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first RenewUploadLease conflict")
+	}
+	// Advance several more intervals; goroutine must have exited so calls stays 1.
+	fk.Advance(5 * time.Minute)
+	close(prov2.putRelease)
+	<-done2
+	conf.mu.Lock()
+	gotCalls := conf.calls
+	conf.mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected renewal loop to stop after ErrStateConflict (1 call), got %d", gotCalls)
+	}
+}
