@@ -1060,6 +1060,17 @@ func TestRouterRequireDedicatedFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrInvalid without DefaultResource in hybrid mode, got %v", err)
 	}
 
+	// Setting DefaultDSN without DefaultResource and without DefaultDriver is rejected.
+	if _, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		Store:            memStore,
+		Encryptor:        enc,
+		Cache:            pc,
+		RequireDedicated: true,
+		DefaultDSN:       "postgres://shared/db",
+	}); !errors.Is(err, tenantdb.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when DefaultDSN set without DefaultDriver, got %v", err)
+	}
+
 	// With RequireDedicated=true, DefaultResource may be nil and unknown tenants fail closed.
 	router, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
 		Store:            memStore,

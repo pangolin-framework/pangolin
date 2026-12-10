@@ -22,12 +22,26 @@ func TestValidateAppRoleGuards(t *testing.T) {
 
 	safeHandler := func(sqlStr string) fakePGResult {
 		switch {
+		case strings.Contains(sqlStr, "pg_has_role(current_user, oid, 'MEMBER')"):
+			return fakePGResult{
+				cols:    []string{"rolname", "rolsuper", "rolbypassrls"},
+				colOIDs: []uint32{25, 16, 16},
+				rows:    nil,
+				tag:     "SELECT 0",
+			}
 		case strings.Contains(sqlStr, "FROM pg_roles"):
 			return fakePGResult{
 				cols:    []string{"rolname", "rolsuper", "rolbypassrls"},
 				colOIDs: []uint32{25, 16, 16},
 				rows:    [][]string{{"pangolin_app", "f", "f"}},
 				tag:     "SELECT 1",
+			}
+		case strings.Contains(sqlStr, "FROM unnest("):
+			return fakePGResult{
+				cols:    []string{"s"},
+				colOIDs: []uint32{25},
+				rows:    nil,
+				tag:     "SELECT 0",
 			}
 		case strings.Contains(sqlStr, "relforcerowsecurity"):
 			return fakePGResult{
@@ -101,22 +115,67 @@ func TestValidateAppRoleGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects table owner role", func(t *testing.T) {
+	t.Run("rejects MEMBER of privileged SUPERUSER or BYPASSRLS role (NOINHERIT/SET ROLE)", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			row     []string
+			wantSub string
+		}{
+			{name: "member of superuser", row: []string{"pg_super_grp", "t", "f"}, wantSub: "member of SUPERUSER role"},
+			{name: "member of bypassrls", row: []string{"pg_bypass_grp", "f", "t"}, wantSub: "member of BYPASSRLS role"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pool, _ := newFakePGPool(t, func(sqlStr string) fakePGResult {
+					if strings.Contains(sqlStr, "pg_has_role(current_user, oid, 'MEMBER')") {
+						return fakePGResult{
+							cols:    []string{"rolname", "rolsuper", "rolbypassrls"},
+							colOIDs: []uint32{25, 16, 16},
+							rows:    [][]string{tc.row},
+							tag:     "SELECT 1",
+						}
+					}
+					return safeHandler(sqlStr)
+				})
+				err := ValidateAppRole(ctx, pool)
+				if !errors.Is(err, ErrUnsafeRole) || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("got %v, want ErrUnsafeRole containing %q", err, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects nonexistent or misspelled schema in WithOwnedSchemas", func(t *testing.T) {
 		pool, _ := newFakePGPool(t, func(sqlStr string) fakePGResult {
-			if strings.Contains(sqlStr, "FROM pg_roles") {
+			if strings.Contains(sqlStr, "FROM unnest(") {
 				return fakePGResult{
-					cols:    []string{"rolname", "rolsuper", "rolbypassrls"},
-					colOIDs: []uint32{25, 16, 16},
-					rows:    [][]string{{"pangolin_owner", "f", "f"}},
+					cols:    []string{"s"},
+					colOIDs: []uint32{25},
+					rows:    [][]string{{"pangolin_typoo"}},
 					tag:     "SELECT 1",
 				}
 			}
-			return fakePGResult{
-				cols:    []string{"nspname", "relname"},
-				colOIDs: []uint32{25, 25},
-				rows:    [][]string{{"pangolin_books", "books"}},
-				tag:     "SELECT 1",
+			return safeHandler(sqlStr)
+		})
+		err := ValidateAppRole(ctx, pool, WithOwnedSchemas("pangolin_typoo"))
+		if !errors.Is(err, ErrUnsafeRole) || !strings.Contains(err.Error(), "not found in pg_namespace") {
+			t.Fatalf("expected missing schema ErrUnsafeRole, got %v", err)
+		}
+	})
+
+	t.Run("rejects table owner role", func(t *testing.T) {
+		pool, _ := newFakePGPool(t, func(sqlStr string) fakePGResult {
+			if strings.Contains(sqlStr, "FROM pg_class") && !strings.Contains(sqlStr, "relforcerowsecurity") {
+				if !strings.Contains(sqlStr, "pg_has_role(current_user, c.relowner, 'MEMBER')") {
+					t.Errorf("ownership query must use MEMBER check, got: %s", sqlStr)
+				}
+				return fakePGResult{
+					cols:    []string{"nspname", "relname"},
+					colOIDs: []uint32{25, 25},
+					rows:    [][]string{{"pangolin_books", "books"}},
+					tag:     "SELECT 1",
+				}
 			}
+			return safeHandler(sqlStr)
 		})
 		err := ValidateAppRole(ctx, pool)
 		if !errors.Is(err, ErrUnsafeRole) || !strings.Contains(err.Error(), "pangolin_books.books") {
@@ -169,12 +228,20 @@ func TestValidateAppRoleGuards(t *testing.T) {
 
 	t.Run("propagates database errors fail-closed", func(t *testing.T) {
 		pgErr := &pgconn.PgError{Code: "42501", Message: "permission denied"}
-		for _, stage := range []string{"pg_roles", "ownership", "rls"} {
+		for _, stage := range []string{"pg_roles", "priv_member", "schemas", "ownership", "rls"} {
 			t.Run(stage, func(t *testing.T) {
 				pool, _ := newFakePGPool(t, func(sqlStr string) fakePGResult {
 					switch stage {
 					case "pg_roles":
-						if strings.Contains(sqlStr, "FROM pg_roles") {
+						if strings.Contains(sqlStr, "FROM pg_roles") && !strings.Contains(sqlStr, "pg_has_role") {
+							return fakePGResult{pgErr: pgErr}
+						}
+					case "priv_member":
+						if strings.Contains(sqlStr, "pg_has_role(current_user, oid, 'MEMBER')") {
+							return fakePGResult{pgErr: pgErr}
+						}
+					case "schemas":
+						if strings.Contains(sqlStr, "FROM unnest(") {
 							return fakePGResult{pgErr: pgErr}
 						}
 					case "ownership":
@@ -188,7 +255,7 @@ func TestValidateAppRoleGuards(t *testing.T) {
 					}
 					return safeHandler(sqlStr)
 				})
-				err := ValidateAppRole(ctx, pool, WithForceRLSTables(TableRef{Schema: "app", Table: "orders"}))
+				err := ValidateAppRole(ctx, pool, WithOwnedSchemas("app"), WithForceRLSTables(TableRef{Schema: "app", Table: "orders"}))
 				if err == nil || errors.Is(err, ErrUnsafeRole) {
 					t.Fatalf("stage %s expected driver error, got %v", stage, err)
 				}

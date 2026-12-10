@@ -3,6 +3,7 @@ package di
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -208,9 +209,11 @@ func TestDICloseConcurrencyWithExpiredContexts(t *testing.T) {
 }
 
 func TestSingletonConstructionDecoupledFromRequestScope(t *testing.T) {
+	type reqCtxKey struct{}
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var cleaned atomic.Int32
+	var leakedReqVal atomic.Value
 	k := NewKey[*int]("lazy-singleton")
 	id, err := identity(k)
 	if err != nil {
@@ -224,6 +227,9 @@ func TestSingletonConstructionDecoupledFromRequestScope(t *testing.T) {
 				Key:      k,
 				Lifetime: Singleton,
 				Factory: func(fctx context.Context, _ Resolver) (any, Cleanup, error) {
+					if v := fctx.Value(reqCtxKey{}); v != nil {
+						leakedReqVal.Store(v)
+					}
 					close(started)
 					<-release
 					if fctx.Err() != nil {
@@ -247,7 +253,7 @@ func TestSingletonConstructionDecoupledFromRequestScope(t *testing.T) {
 		timeout:          500 * time.Millisecond,
 	}
 
-	reqCtx, reqCancel := context.WithCancel(context.Background())
+	reqCtx, reqCancel := context.WithCancel(context.WithValue(context.Background(), reqCtxKey{}, "request-secret"))
 	sc, err := c.OpenScope(reqCtx)
 	if err != nil {
 		t.Fatal(err)
@@ -273,11 +279,15 @@ func TestSingletonConstructionDecoupledFromRequestScope(t *testing.T) {
 		if isClosed {
 			break
 		}
+		runtime.Gosched()
 	}
 	close(release)
 	<-done
 	if resolveErr != nil {
 		t.Fatalf("singleton construction should survive request scope cancellation/close, got %v", resolveErr)
+	}
+	if leaked := leakedReqVal.Load(); leaked != nil {
+		t.Fatalf("singleton factory must not observe request context values, got %v", leaked)
 	}
 	if ptr, ok := got.(*int); !ok || *ptr != 42 {
 		t.Fatalf("unexpected singleton value: %#v", got)

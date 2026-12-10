@@ -567,6 +567,9 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 	if driver == "" && cfg.DefaultResource != nil {
 		driver = cfg.DefaultResource.Dialect().Effective().Engine
 	}
+	if strings.TrimSpace(cfg.DefaultDSN) != "" && driver == "" {
+		return nil, fmt.Errorf("%w: DefaultDriver required when DefaultDSN is set without DefaultResource", ErrInvalid)
+	}
 	return &TenantResourceRouter{
 		defaultRes:       cfg.DefaultResource,
 		defaultDriver:    driver,

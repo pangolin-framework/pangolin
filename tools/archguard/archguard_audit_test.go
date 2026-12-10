@@ -497,6 +497,7 @@ func safeQueryRowContext(ctx context.Context, db *sql.DB, id string) {
 import (
 	"context"
 	"database/sql"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 type svc struct {
@@ -506,11 +507,17 @@ type svc struct {
 type workflow struct{}
 func (workflow) Begin() {}
 
-func badCalls(ctx context.Context, s *svc, raw *sql.DB) {
+func badCalls(ctx context.Context, s *svc, raw *sql.DB, cfg *pgx.ConnConfig) {
 	_, _ = raw.Begin()
 	_, _ = s.db.Begin()
 	_, _ = s.pool.Begin(ctx)
 	_ = raw.Begin
+	c1, _ := raw.Conn(ctx)
+	_, _ = c1.BeginTx(ctx, nil)
+	c2, _ := s.pool.Acquire(ctx)
+	_, _ = c2.Begin(ctx)
+	_, _ = pgx.Connect(ctx, "postgres://localhost/db")
+	_, _ = pgx.ConnectConfig(ctx, cfg)
 }
 
 func allowedAndUnrelated(ctx context.Context, raw *sql.DB, wf workflow) {
@@ -524,13 +531,20 @@ func allowedAndUnrelated(ctx context.Context, raw *sql.DB, wf workflow) {
 			t.Fatalf("Check: %v", err)
 		}
 		bypassCount := 0
+		openCount := 0
 		for _, v := range violations {
-			if v.Rule == "UOW_NO_BYPASS" {
+			switch v.Rule {
+			case "UOW_NO_BYPASS":
 				bypassCount++
+			case "UOW_NO_RAW_DB_OPEN":
+				openCount++
 			}
 		}
-		if bypassCount != 4 {
-			t.Fatalf("R-20 expected 4 UOW_NO_BYPASS violations for direct .Begin calls/values, got %d (%v)", bypassCount, violations)
+		if bypassCount != 6 {
+			t.Fatalf("R-20 expected 6 UOW_NO_BYPASS violations (Begin/BeginTx incl. Conn/Acquire), got %d (%v)", bypassCount, violations)
+		}
+		if openCount != 2 {
+			t.Fatalf("R-20 expected 2 UOW_NO_RAW_DB_OPEN violations (pgx.Connect/ConnectConfig), got %d (%v)", openCount, violations)
 		}
 	})
 }

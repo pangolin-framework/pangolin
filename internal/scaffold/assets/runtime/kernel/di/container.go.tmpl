@@ -297,8 +297,9 @@ func (c *container) resolve(ctx context.Context, id tokenID, s *operation) (valu
 	baseCtx := ctx
 	if p.Lifetime == Singleton && s != nil {
 		// Decouple shared singleton construction from any initiating request scope
-		// cancellation so one caller timing out cannot abort or poison a singleton.
-		baseCtx = context.WithoutCancel(ctx)
+		// cancellation AND request-scoped context values (Principal, Tenant,
+		// ScopeBinding, Trace, UOW). Container shutdown cancels via c.lifeCtx.
+		baseCtx = context.Background()
 	}
 	factoryCtx, cancel := context.WithCancel(baseCtx)
 	stopContainer := context.AfterFunc(c.lifeCtx, cancel)

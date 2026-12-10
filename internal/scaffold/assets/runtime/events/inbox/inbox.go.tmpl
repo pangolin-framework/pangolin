@@ -57,7 +57,7 @@ func (r *Receiver) Receive(ctx context.Context, event distributed.Envelope, ack 
 // non-nil) on ErrContentConflict so the broker can terminate redelivery without
 // acknowledging or overwriting the original persisted event.
 func (r *Receiver) ReceiveWithReject(ctx context.Context, event distributed.Envelope, ack, reject func(context.Context) error) error {
-	if ack == nil {
+	if r == nil || ctx == nil || ack == nil {
 		return ErrUnavailable
 	}
 	raw, err := r.registry.Encode(event)

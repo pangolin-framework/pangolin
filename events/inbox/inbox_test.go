@@ -76,6 +76,13 @@ func TestReceiverGuards(t *testing.T) {
 		}
 	}
 	r, _ := NewReceiver(s, registry, "g", verify, alert)
+	var nilReceiver *Receiver
+	if e := nilReceiver.Receive(context.Background(), fact(), func(context.Context) error { return nil }); !errors.Is(e, ErrUnavailable) {
+		t.Fatal(e)
+	}
+	if e := r.Receive(nil, fact(), func(context.Context) error { return nil }); !errors.Is(e, ErrUnavailable) {
+		t.Fatal(e)
+	}
 	if e := r.Receive(context.Background(), fact(), nil); !errors.Is(e, ErrUnavailable) {
 		t.Fatal(e)
 	}

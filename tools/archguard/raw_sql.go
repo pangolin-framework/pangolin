@@ -46,8 +46,13 @@ func isRawDBOpenTarget(impPath, selName string) bool {
 	if impPath == "database/sql" && (selName == "Open" || selName == "OpenDB") {
 		return true
 	}
-	if strings.HasPrefix(impPath, "github.com/jackc/pgx") && strings.HasSuffix(impPath, "/pgxpool") && (selName == "New" || selName == "NewWithConfig") {
-		return true
+	if strings.HasPrefix(impPath, "github.com/jackc/pgx") {
+		if strings.HasSuffix(impPath, "/pgxpool") && (selName == "New" || selName == "NewWithConfig") {
+			return true
+		}
+		if !strings.HasSuffix(impPath, "/pgxpool") && (selName == "Connect" || selName == "ConnectConfig") {
+			return true
+		}
 	}
 	return false
 }
@@ -289,7 +294,7 @@ func resolveExprKind(
 					return typeDBHandle
 				}
 			}
-			if sel.Sel.Name == "Pool" {
+			if sel.Sel.Name == "Pool" || sel.Sel.Name == "Conn" || sel.Sel.Name == "Acquire" {
 				if resolveExprKind(sel.X, imports, pkgEnv, localTypes, localStructType, modulePath) == typeDBHandle {
 					return typeDBHandle
 				}
