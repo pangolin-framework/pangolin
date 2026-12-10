@@ -25,7 +25,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 開工前檢查
 
-1. 確認工作目錄、checkout／worktree 與分支，先讀 `git status --short`；保留既有未提交修改，不覆寫不屬於本次任務的內容。
+1. **強制分支隔離（修改任何檔案前必做）**：確認工作目錄、checkout／worktree 與目前分支，先讀 `git status --short`；保留既有未提交修改，不覆寫不屬於本次任務的內容。**禁止直接在 `main` 或 `develop` 上修改程式碼或文件**——凡準備動手實作／修錯前，必須先自對應基底分支（一般開發自 `develop`、線上 hotfix 自 `main`）建立並切換至獨立任務分支（如 `feat/*`、`fix/*`、`chore/*`、`hotfix/*`）再改檔；發現仍在基底分支就直接切分支隔離。
 2. 先讀實作規範 §1–§3，再依任務找到需求 ID、相關細則、§13 案例及里程碑規劃的工作包。不要只憑本檔摘要實作複雜機制。
 3. 檢查實際檔案與工具配置。規範 §10 是目標目錄，§12 是待交付 CLI，不是現有檔案清單或已可執行的命令。
 4. 確認工作前置條件。M0 已將 Go／PostgreSQL、module path、單一 Broker／Migration Tool 及本機配置選擇記錄於 `docs/adr/`、`deploy/toolchain.json` 與 `deploy/profiles/local.json`；公開 Port、fixture、估算及同版證據已通過 M0 Gate；Runtime 實作依 M1–M6 推進。不要將選型或示例當作 Runtime 已驗證。
