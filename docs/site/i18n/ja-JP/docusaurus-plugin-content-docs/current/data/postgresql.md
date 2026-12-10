@@ -61,7 +61,7 @@ UOW がトランザクションを開始時 ──▶ transaction-local な SET 
 
 ### 本番デプロイで必ず守るべき 3 つの DB 権限鉄則
 
-1. **アプリケーション接続アカウント（`app_role`）は絶対に `SUPERUSER`、テーブル所有者（table owner）、または `BYPASSRLS` を持ってはならない**：さもなければ PostgreSQL が RLS Policy をそのままスキップし、第 2 の防御線が無意味になります！
+1. **アプリケーション接続アカウント（`app_role`）は絶対に `SUPERUSER`、テーブル所有者（table owner）、`BYPASSRLS` 権限保有者、またはそれらの権限を持つロールのメンバー（`NOINHERIT` / `SET ROLE` を含む）であってはならない**：さもなければ PostgreSQL が RLS Policy をそのままスキップし、第 2 の防御線が無意味になります！起動時に `res.ValidateAppRole(ctx)`（または `postgres.ValidateAppRole(ctx, pool)`、必要に応じて `postgres.WithOwnedSchemas(...)`・`postgres.WithForceRLSTables(...)` を併用）を呼び出し、fail-closed 検証で違反時に `postgres.ErrUnsafeRole` を返して起動を遮断してください。
 2. **すべてのテナント業務テーブルで `ENABLE ROW LEVEL SECURITY` と `FORCE ROW LEVEL SECURITY` を有効化する**。
 3. **実環境テストで分離を検証する**：`resource.Capabilities()` は「PostgreSQL が RLS 機構をサポートしている」ことを表すだけで、テーブルに適切な Policy が設定済みであることまでは保証しません。[マイグレーション](migrations.md)のデプロイ後、必ず実際の `app_role` でテナント越境の読み書きが遮断されることを検証してください。
 

@@ -107,7 +107,7 @@ GRANT SELECT,INSERT ON pangolin_design_d1.records TO pangolin_app;`); err != nil
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 3}
+	policy := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 3}
 	store, err := eventpg.NewStore(worker, policy)
 	if err != nil {
 		t.Fatal(err)

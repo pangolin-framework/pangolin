@@ -110,6 +110,20 @@ func TestA56TenantRLS(t *testing.T) {
 		if e != nil || unsafe {
 			t.Fatal(e, unsafe)
 		}
+		res := &postgres.Resource{Pool: app}
+		if err := res.ValidateAppRole(
+			context.Background(),
+			postgres.WithOwnedSchemas("pangolin_security_qa"),
+			postgres.WithForceRLSTables(postgres.TableRef{Schema: "pangolin_security_qa", Table: "parents"}),
+		); err != nil {
+			t.Fatalf("expected least-privilege app role to pass ValidateAppRole: %v", err)
+		}
+		if err := postgres.ValidateAppRole(context.Background(), admin); !errors.Is(err, postgres.ErrUnsafeRole) {
+			t.Fatalf("expected privileged admin role to fail ValidateAppRole with ErrUnsafeRole, got %v", err)
+		}
+		if err := res.ValidateAppRole(context.Background(), postgres.WithOwnedSchemas("pangolin_nonexistent_schema_qa")); !errors.Is(err, postgres.ErrUnsafeRole) {
+			t.Fatalf("expected nonexistent schema to fail ValidateAppRole with ErrUnsafeRole, got %v", err)
+		}
 	})
 }
 func TestA57TenantForeignKey(t *testing.T) {

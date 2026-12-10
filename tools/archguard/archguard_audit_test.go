@@ -489,4 +489,62 @@ func safeQueryRowContext(ctx context.Context, db *sql.DB, id string) {
 			t.Fatalf("R-19 expected 2 DATAFILTER_SOFT_DELETE_ESCAPE (QueryRowContext + IS NOT NULL), got %d (%v)", sdCount, violations)
 		}
 	})
+
+	t.Run("R20_DirectBeginBypassOnSQLAndPgxHandles", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "go.mod", "module example.com/begin\n\ngo 1.27\n")
+		write(t, root, "repo/bypass.go", `package repo
+import (
+	"context"
+	"database/sql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+type svc struct {
+	db   *sql.DB
+	pool *pgxpool.Pool
+}
+type workflow struct{}
+func (workflow) Begin() {}
+
+func badCalls(ctx context.Context, s *svc, raw *sql.DB, cfg *pgx.ConnConfig) {
+	_, _ = raw.Begin()
+	_, _ = s.db.Begin()
+	_, _ = s.pool.Begin(ctx)
+	_ = raw.Begin
+	c1, _ := raw.Conn(ctx)
+	_, _ = c1.BeginTx(ctx, nil)
+	c2, _ := s.pool.Acquire(ctx)
+	_, _ = c2.Begin(ctx)
+	_, _ = pgx.Connect(ctx, "postgres://localhost/db")
+	_, _ = pgx.ConnectConfig(ctx, cfg)
+}
+
+func allowedAndUnrelated(ctx context.Context, raw *sql.DB, wf workflow) {
+	wf.Begin()
+	//archguard:allow-raw-sql reason=explicit bootstrap smoke
+	_, _ = raw.Begin()
+}
+`)
+		violations, err := archguard.Check(archguard.Config{RootDir: root})
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		bypassCount := 0
+		openCount := 0
+		for _, v := range violations {
+			switch v.Rule {
+			case "UOW_NO_BYPASS":
+				bypassCount++
+			case "UOW_NO_RAW_DB_OPEN":
+				openCount++
+			}
+		}
+		if bypassCount != 6 {
+			t.Fatalf("R-20 expected 6 UOW_NO_BYPASS violations (Begin/BeginTx incl. Conn/Acquire), got %d (%v)", bypassCount, violations)
+		}
+		if openCount != 2 {
+			t.Fatalf("R-20 expected 2 UOW_NO_RAW_DB_OPEN violations (pgx.Connect/ConnectConfig), got %d (%v)", openCount, violations)
+		}
+	})
 }

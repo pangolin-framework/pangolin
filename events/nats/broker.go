@@ -77,7 +77,34 @@ type Delivery struct {
 	message  *nats.Msg
 }
 
-func (d *Delivery) Ack(ctx context.Context) error { return d.message.AckSync(nats.Context(ctx)) }
+func (d *Delivery) Ack(ctx context.Context) error {
+	if d == nil || d.message == nil {
+		return errors.New("delivery unavailable")
+	}
+	if ctx == nil {
+		return errors.New("context required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return d.message.AckSync(nats.Context(ctx))
+}
+
+// Reject permanently terminates broker redelivery for an unrecoverable
+// delivery (such as an authenticated inbox content conflict). Its signature
+// matches Ack so callers can pass del.Reject directly to inbox.ReceiveWithReject.
+func (d *Delivery) Reject(ctx context.Context) error {
+	if d == nil || d.message == nil {
+		return errors.New("delivery unavailable")
+	}
+	if ctx == nil {
+		return errors.New("context required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return d.message.Term()
+}
 func (b *Broker) Subscribe(durable string) (*Subscription, error) {
 	if durable == "" {
 		return nil, fmt.Errorf("durable consumer required")

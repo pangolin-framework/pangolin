@@ -533,40 +533,52 @@ type RouterConfig struct {
 	Encryptor       keyring.EnvelopeEncryptor
 	Cache           *PoolCache
 	Clock           clock.Clock
+	// RequireDedicated disables silent fallback to DefaultResource when a
+	// non-host tenant has no dedicated routing record, failing closed with
+	// ErrNotFound instead.
+	RequireDedicated bool
 }
 
 // TenantResourceRouter routes each root UOW to either the shared default
 // database.Resource or the active tenant's dedicated database.Resource.
 // Implements both uow.ResourceResolver and uow.Resource.
 type TenantResourceRouter struct {
-	defaultRes    dbport.Resource
-	defaultDriver dbport.Engine
-	defaultDSN    string
-	store         Store
-	encryptor     keyring.EnvelopeEncryptor
-	cache         *PoolCache
-	clock         clock.Clock
+	defaultRes       dbport.Resource
+	defaultDriver    dbport.Engine
+	defaultDSN       string
+	store            Store
+	encryptor        keyring.EnvelopeEncryptor
+	cache            *PoolCache
+	clock            clock.Clock
+	requireDedicated bool
 }
 
 func (r *TenantResourceRouter) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
 
 // NewTenantResourceRouter constructs a hybrid multi-tenant DB router.
 func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
-	if cfg.DefaultResource == nil || cfg.Store == nil || cfg.Encryptor == nil || cfg.Cache == nil {
+	if cfg.Store == nil || cfg.Encryptor == nil || cfg.Cache == nil {
+		return nil, ErrInvalid
+	}
+	if !cfg.RequireDedicated && cfg.DefaultResource == nil {
 		return nil, ErrInvalid
 	}
 	driver := cfg.DefaultDriver
-	if driver == "" {
+	if driver == "" && cfg.DefaultResource != nil {
 		driver = cfg.DefaultResource.Dialect().Effective().Engine
 	}
+	if strings.TrimSpace(cfg.DefaultDSN) != "" && driver == "" {
+		return nil, fmt.Errorf("%w: DefaultDriver required when DefaultDSN is set without DefaultResource", ErrInvalid)
+	}
 	return &TenantResourceRouter{
-		defaultRes:    cfg.DefaultResource,
-		defaultDriver: driver,
-		defaultDSN:    cfg.DefaultDSN,
-		store:         cfg.Store,
-		encryptor:     cfg.Encryptor,
-		cache:         cfg.Cache,
-		clock:         clock.Effective(cfg.Clock),
+		defaultRes:       cfg.DefaultResource,
+		defaultDriver:    driver,
+		defaultDSN:       cfg.DefaultDSN,
+		store:            cfg.Store,
+		encryptor:        cfg.Encryptor,
+		cache:            cfg.Cache,
+		clock:            clock.Effective(cfg.Clock),
+		requireDedicated: cfg.RequireDedicated,
 	}, nil
 }
 
@@ -643,6 +655,9 @@ func (r *TenantResourceRouter) Resolve(ctx context.Context) (uow.Resource, error
 	}
 	tid := b.Ref.TenantID
 	if tid == "" || b.Ref.Kind == "host" {
+		if r.defaultRes == nil {
+			return nil, fmt.Errorf("%w: default database not configured for host scope", ErrNotFound)
+		}
 		return r.defaultRes, nil
 	}
 	rec, found, err := r.store.Get(ctx, tid)
@@ -650,6 +665,9 @@ func (r *TenantResourceRouter) Resolve(ctx context.Context) (uow.Resource, error
 		return nil, err
 	}
 	if !found {
+		if r.requireDedicated {
+			return nil, fmt.Errorf("%w: no dedicated database configured for tenant %q", ErrNotFound, tid)
+		}
 		return r.defaultRes, nil
 	}
 	if rec.TenantID != tid {
@@ -767,6 +785,8 @@ func (r *TenantResourceRouter) SeedAll(ctx context.Context, tenantIDs []string, 
 				return rep, err
 			}
 			target = TargetDB{Driver: rec.Driver, DSN: string(plain)}
+		} else if r.requireDedicated {
+			return rep, fmt.Errorf("%w: no dedicated database configured for tenant %q", ErrNotFound, tid)
 		} else if strings.TrimSpace(r.defaultDSN) == "" {
 			return rep, fmt.Errorf("%w: default DSN not configured for tenant %q", ErrInvalid, tid)
 		}

@@ -15,7 +15,7 @@ return postgres.MapError(err) // pgx.ErrNoRows -> database.ErrNoRows；23505 -> 
 
 `Current(work, false)`／`CurrentWithScope(work, false)` 用於讀取；`IsUniqueViolation(err)` 檢查 SQLSTATE `23505`，`MapError(err)` 將 `pgx.ErrNoRows` 與 `23505` 包裝為中立 `database.ErrNoRows`／`database.ErrConflict` 並保留原 driver cause。GetBook 等 sqlc QueryRow 呼叫也必須傳同一個 work。Exec 一律要求可寫 Scope；沒有 Scope、已結束 context、不同 context 或平行 SQL 都拒絕。QueryRow 直到 Scan 完成才釋放占用，包含延遲錯誤；Repository 必須呼叫 Scan。寫入 RETURNING 的 QueryRow／Query 需以 Current(work,true) 取得 Executor。Commit 前檢查未消耗的 row。Query 支援多列 Rows，直到 Close／讀盡才釋放占用，Scan／Err 的延遲錯誤會使根 rollback-only。Rows.Conn 回傳 nil；沒有公開 Batch／交易控制入口。
 
-RLS 與 schema 權限由部署／fixture 建立；此 Resource 不執行 DDL、不提升 DB role，也不以 Pool 自動提交補救 Scope 缺漏。應用 role 不得是 owner、superuser 或 BYPASSRLS。Bookstore schema 與 sqlc 用法見 [Infrastructure](../../examples/bookstore/infrastructure/README.md)。
+RLS 與 schema 權限由部署／fixture 建立；此 Resource 不執行 DDL、不提升 DB role，也不以 Pool 自動提交補救 Scope 缺漏。應用 role 不得是 owner、superuser、BYPASSRLS 或任何具特權／擁有表角色的成員（涵蓋 `NOINHERIT` / `SET ROLE`）；組裝端應於啟動階段呼叫 `res.ValidateAppRole(ctx)`（或搭配 `WithOwnedSchemas` 並驗證 schema 存在、`WithForceRLSTables`）即時驗證，違規即回傳 `ErrUnsafeRole` 阻擋啟動。Bookstore schema 與 sqlc 用法見 [Infrastructure](../../examples/bookstore/infrastructure/README.md)。
 
 驗證：依 [開發與驗證指南](../../docs/guides/development.md) 設定服務後執行 `go test -tags=integration ./tests/integration/flow`，涵蓋真實提交、取消 Begin、第二次 SQL 失敗、RLS、過期 context 與併發拒絕。
 

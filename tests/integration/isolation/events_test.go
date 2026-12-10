@@ -82,7 +82,7 @@ func eventContext(t *testing.T, tenant string, p scope.PrincipalRef) context.Con
 }
 
 func eventPolicy() outbox.Policy {
-	return outbox.Policy{Lease: 100 * time.Millisecond, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 8}
+	return outbox.Policy{Lease: 2 * time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 8}
 }
 func envelope(ctx context.Context, id string) distributed.Envelope {
 	b, _ := scope.Current(ctx)

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/examples/bookstore/application"
@@ -28,8 +30,6 @@ import (
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	frameworkhttp "github.com/pangolin-framework/pangolin/transport/http"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
 )
 
 type httpParticipant struct {
@@ -132,6 +132,9 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 				return e
 			}
 			pool := value.(*pgxpool.Pool)
+			if e = postgres.ValidateAppRole(start, pool); e != nil {
+				return fmt.Errorf("app database role check failed: %w", e)
+			}
 			if _, e = pool.Exec(start, "SELECT id FROM pangolin.books LIMIT 0"); e != nil {
 				return fmt.Errorf("schema compatibility check failed: %w", e)
 			}

@@ -378,7 +378,7 @@ func TestStoreOutboxAndInboxFullLifecycle(t *testing.T) {
 	db, mgr, authCtx := setupSQLiteEvents(t, "ev_store_lifecycle")
 	policy := outbox.Policy{
 		Lease:          2 * time.Second,
-		SendTimeout:    2 * time.Second,
+		SendTimeout:    time.Second,
 		RetryInitial:   50 * time.Millisecond,
 		RetryMax:       500 * time.Millisecond,
 		MaxAttempts:    2,
@@ -606,7 +606,7 @@ func TestStoreOutboxAndInboxFullLifecycle(t *testing.T) {
 func TestStorePurgeAndErrorEdges(t *testing.T) {
 	policy := outbox.Policy{
 		Lease:          2 * time.Second,
-		SendTimeout:    2 * time.Second,
+		SendTimeout:    time.Second,
 		RetryInitial:   50 * time.Millisecond,
 		RetryMax:       500 * time.Millisecond,
 		MaxAttempts:    2,

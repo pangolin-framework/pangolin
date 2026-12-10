@@ -111,7 +111,7 @@ func TestJobStoreBoundaries(t *testing.T) {
 }
 func TestEventCapacity(t *testing.T) {
 	f := newFixture(t, nil)
-	p := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	p := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 	if _, e := eventpg.NewBoundedStore(f.queue, p, eventpg.Capacity{}); e == nil {
 		t.Fatal("unbounded capacity")
 	}

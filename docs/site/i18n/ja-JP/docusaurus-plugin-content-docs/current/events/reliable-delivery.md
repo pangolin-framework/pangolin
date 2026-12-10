@@ -81,7 +81,7 @@ func EventServices(
 ### パラメータ設定のチェックポイント
 - **`capacity`（有界バックプレッシャー）**：Outbox と Inbox の上限はいずれも正の整数である必要があり、デプロイ時に `eventpg.CapacityMigrations`（サブディレクトリ `capacity_migrations`）を併せて適用する必要があります。キューが満杯になると `429` を返し、該当の業務トランザクションをロールバックします。
 - **`registry`（イベント契約登録）**：すべての `distributed.Schema{Type, Version, Required, Validate}` を明示的に登録してください。公開済みの `(Type, Version)` を後から書き換えてはなりません。
-- **`retry`（リトライポリシー）**：`Lease`、`SendTimeout`、`RetryInitial`、`RetryMax`、`MaxAttempts` はすべて正の値、`JitterFraction` は `0–1` の範囲である必要があります。
+- **`retry`（リトライポリシー）**：`Lease`、`SendTimeout`、`RetryInitial`、`RetryMax`、`MaxAttempts` はすべて正の値であり、かつ **`SendTimeout < Lease` を厳密に満たす必要**があります（送信タイムアウト前にリース期限が切れて二重取得されるのを防ぐため）。`JitterFraction` は `0–1` の範囲である必要があります。
 - **業務ロジック内での呼び出し方法（1 行での簡潔な発行）**：書き込み可能な UOW コールバック内で業務データを書き込んだ後、デフォルト Producer をバインドした context 対応ヘルパーから JSON イベントを直接発行します：
 
 ```go
