@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -47,6 +48,17 @@ type Authority struct {
 	Dialect dbport.Dialect
 }
 
+type membershipRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Close()
+	Err() error
+}
+
+type stdMembershipRows struct{ *sql.Rows }
+
+func (r stdMembershipRows) Close() { _ = r.Rows.Close() }
+
 func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant string) (string, error) {
 	if ctx == nil || a.DB == nil || tenant == "" || p.ID == "" || (p.Kind != "user" && p.Kind != "service") {
 		return "", scope.ErrDenied
@@ -59,7 +71,24 @@ func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant strin
 		d.Placeholder(2),
 		d.Placeholder(3),
 	)
-	rows, err := a.DB.QueryContext(ctx, query, tenant, p.Kind, p.ID)
+	var (
+		rows membershipRows
+		err  error
+	)
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == tenant {
+		if ex, uowErr := dbport.Current(ctx); uowErr == nil {
+			rows, err = ex.Query(ctx, query, tenant, p.Kind, p.ID)
+		} else if !errors.Is(uowErr, uow.ErrRequired) {
+			return "", errors.Join(scope.ErrAuthorityUnavailable, uowErr)
+		}
+	}
+	if rows == nil && err == nil {
+		var stdRows *sql.Rows
+		stdRows, err = a.DB.QueryContext(ctx, query, tenant, p.Kind, p.ID)
+		if err == nil {
+			rows = stdMembershipRows{Rows: stdRows}
+		}
+	}
 	if err != nil {
 		return "", errors.Join(scope.ErrAuthorityUnavailable, err)
 	}

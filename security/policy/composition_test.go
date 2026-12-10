@@ -36,6 +36,7 @@ func TestGrantAuthorizerPrincipalAndRestrictionContracts(t *testing.T) {
 	b.Add(PermissionDefinition{Code: "deploy.read", Group: "deploy"})
 	b.Add(PermissionDefinition{Code: "deploy.write", Group: "deploy", Parent: "deploy.read"})
 	b.Add(PermissionDefinition{Code: "org.only", Group: "deploy", AllowedScopeKinds: []string{"org.organization"}})
+	b.Add(PermissionDefinition{Code: "org.child", Group: "deploy", Parent: "deploy.read", AllowedScopeKinds: []string{"org.organization"}})
 	reg, err := b.Build()
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +101,86 @@ func TestGrantAuthorizerPrincipalAndRestrictionContracts(t *testing.T) {
 	}
 	if err := ga.CheckRestrictions(ctx, t1, keyP, "deploy.write"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("CheckRestrictions with tenant ancestor deny = %v, want ErrDenied", err)
+	}
+
+	// P0 #3: Higher-priority User Allow on ancestor overrides Tenant Deny (matching Allowed(Rules) precedence)
+	// in both AuthorizePrincipal and EffectivePermissions, while pure CheckRestrictions still flags the explicit deny!
+	if err := store.SetGrant(ctx, Grant{
+		Scope: t1, Provider: ProviderUser, ProviderKey: PrincipalKey(alice),
+		Permission: "deploy.read", Decision: Allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ga.AuthorizePrincipal(ctx, t1, alice, "deploy.write"); err != nil {
+		t.Fatalf("AuthorizePrincipal with ancestor User Allow overriding Tenant Deny = %v, want nil", err)
+	}
+	sReg, err := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return alice, "t1", true
+	}, scope.TenantScopeProvider{Identity: func(context.Context) (scope.PrincipalRef, string, bool) {
+		return alice, "t1", true
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCtx, err := sReg.Bind(ctx, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := ga.EffectivePermissions(aliceCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundWrite := false
+	for _, code := range eff {
+		if code == "deploy.write" {
+			foundWrite = true
+		}
+	}
+	if !foundWrite {
+		t.Fatalf("EffectivePermissions omitted deploy.write despite User Allow overriding Tenant Deny on ancestor: %v", eff)
+	}
+	if err := ga.CheckRestrictions(ctx, t1, alice, "deploy.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("CheckRestrictions must still deny when explicit Tenant Deny exists on ancestor: %v", err)
+	}
+	_ = store.SetGrant(ctx, Grant{
+		Scope: t1, Provider: ProviderUser, ProviderKey: PrincipalKey(alice),
+		Permission: "deploy.read", Decision: Abstain,
+	})
+
+	// Cross-scope-kind child permission org.child (parent deploy.read, allowed only in org.organization)
+	// is rejected in tenant scope by AuthorizePrincipal, CheckRestrictions, and EffectivePermissions,
+	// and inherits ancestor deny/override semantics consistently in org.organization scope.
+	orgScope := scope.ScopeRef{TenantID: "t1", Kind: "org.organization", ID: "org-1"}
+	_ = store.SetGrant(ctx, Grant{
+		Scope: t1, Provider: ProviderUser, ProviderKey: PrincipalKey(alice),
+		Permission: "org.child", Decision: Allow,
+	})
+	if err := ga.AuthorizePrincipal(ctx, t1, alice, "org.child"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("AuthorizePrincipal(org.child in tenant) = %v, want ErrDenied", err)
+	}
+	if err := ga.CheckRestrictions(ctx, t1, alice, "org.child"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("CheckRestrictions(org.child in tenant) = %v, want ErrDenied", err)
+	}
+	_ = store.SetGrant(ctx, Grant{
+		Scope: orgScope, Provider: ProviderUser, ProviderKey: PrincipalKey(alice),
+		Permission: "org.child", Decision: Allow,
+	})
+	_ = store.SetGrant(ctx, Grant{
+		Scope: orgScope, Provider: ProviderTenant, ProviderKey: "t1",
+		Permission: "deploy.read", Decision: Deny,
+	})
+	if err := ga.AuthorizePrincipal(ctx, orgScope, alice, "org.child"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("AuthorizePrincipal(org.child with ancestor tenant deny) = %v, want ErrDenied", err)
+	}
+	_ = store.SetGrant(ctx, Grant{
+		Scope: orgScope, Provider: ProviderUser, ProviderKey: PrincipalKey(alice),
+		Permission: "deploy.read", Decision: Allow,
+	})
+	if err := ga.AuthorizePrincipal(ctx, orgScope, alice, "org.child"); err != nil {
+		t.Fatalf("AuthorizePrincipal(org.child with ancestor User Allow overriding Tenant Deny) = %v, want nil", err)
+	}
+	if err := ga.CheckRestrictions(ctx, orgScope, alice, "org.child"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("CheckRestrictions(org.child with explicit ancestor Tenant Deny) = %v, want ErrDenied", err)
 	}
 
 	// Direct explicit deny on target permission blocks CheckRestrictions.

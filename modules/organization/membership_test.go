@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -25,10 +26,26 @@ func TestProviderCheckMembershipBoundaries(t *testing.T) {
 	orgRef := scope.ScopeRef{TenantID: "t1", Kind: contracts.OrganizationKind, ID: orgID}
 	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
 
+	// Nil receiver / nil authority / nil ctx fail closed.
+	var nilProv *Provider
+	if _, err := nilProv.CheckMembership(ctx, alice, orgRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("nil Provider CheckMembership = %v, want ErrDenied", err)
+	}
+	if _, err := (&Provider{}).CheckMembership(ctx, alice, orgRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("nil authority Provider CheckMembership = %v, want ErrDenied", err)
+	}
+	var nilStore *Store
+	if _, err := nilStore.CheckMembership(ctx, alice, orgRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("nil Store CheckMembership = %v, want ErrDenied", err)
+	}
+
 	// Authority without scope.MembershipChecker fails closed with ErrAuthorityUnavailable.
 	pPlain, err := NewProvider(authority{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := pPlain.CheckMembership(nil, alice, orgRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("nil ctx CheckMembership = %v, want ErrDenied", err)
 	}
 	if _, err := pPlain.CheckMembership(ctx, alice, orgRef); !errors.Is(err, scope.ErrAuthorityUnavailable) {
 		t.Fatalf("plain authority CheckMembership = %v, want ErrAuthorityUnavailable", err)
@@ -48,5 +65,52 @@ func TestProviderCheckMembershipBoundaries(t *testing.T) {
 	}
 	if rev, err := pCap.CheckMembership(ctx, alice, orgRef); err != nil || rev != "org-rev-42" {
 		t.Fatalf("capable CheckMembership = (%q, %v)", rev, err)
+	}
+}
+
+func TestStoreCheckMembershipInActiveUOWAndNonMemberDenied(t *testing.T) {
+	ctx := context.Background()
+	f := newSQLiteOrgFixture(t, "t1")
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	bob := scope.PrincipalRef{Kind: "user", ID: "bob"}
+	worker := scope.PrincipalRef{Kind: "service", ID: "worker-1"}
+	f.seedTenantMember(alice)
+	f.seedTenantMember(bob)
+	f.seedTenantMember(worker)
+
+	aliceCtx := f.tenantCtx(alice)
+	org, err := f.store.CreateOrganization(aliceCtx, contracts.CreateOrganization{
+		TenantID:       "t1",
+		Slug:           "acme-uow",
+		IdempotencyKey: "org-uow-check-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+
+	// Active ReadWrite UOW bound as worker checks alice's org membership via uowAuthTx (same transaction).
+	workerCtx := f.tenantCtx(worker)
+	var staleTxCtx context.Context
+	if err := f.mgr.Within(workerCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		staleTxCtx = txCtx
+		rev, err := f.store.CheckMembership(txCtx, alice, org.Ref)
+		if err != nil || rev == "" {
+			t.Fatalf("CheckMembership(alice) in UOW = (%q, %v)", rev, err)
+		}
+		if _, err := f.store.CheckMembership(txCtx, bob, org.Ref); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("CheckMembership(non-member bob) in UOW = %v, want ErrDenied", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Within ReadWrite: %v", err)
+	}
+
+	// Closed UOW context fails closed with ErrAuthorityUnavailable.
+	if _, err := f.store.CheckMembership(staleTxCtx, alice, org.Ref); !errors.Is(err, scope.ErrAuthorityUnavailable) {
+		t.Fatalf("CheckMembership with closed UOW ctx = %v, want ErrAuthorityUnavailable", err)
+	}
+	// Standalone outside UOW still succeeds via BeginReadTx.
+	if rev, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil || rev == "" {
+		t.Fatalf("CheckMembership outside UOW = (%q, %v)", rev, err)
 	}
 }

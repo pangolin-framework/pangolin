@@ -213,7 +213,10 @@ func (f PrincipalLivenessFunc) CheckActive(ctx context.Context, tenantID string,
 // identity or forging user login/impersonation.
 type CreatorAuthority interface {
 	CheckCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) (revision string, err error)
-	AuthorizeCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef, permission string) error
+	// AuthorizeCreator performs a single liveness + membership check and verifies
+	// that creator currently holds every permission in permissions, returning the
+	// confirmed authority revision on success.
+	AuthorizeCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef, permissions ...string) (revision string, err error)
 }
 
 // CreatorAuthorityConfig wires the mandatory live authority providers for
@@ -244,6 +247,19 @@ func NewCreatorAuthority(cfg CreatorAuthorityConfig) (CreatorAuthority, error) {
 	}, nil
 }
 
+func classifyAuthorityError(err error, deniedExtra error) error {
+	if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+		return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	}
+	if errors.Is(err, ErrCreatorInactive) || errors.Is(err, scope.ErrDenied) || errors.Is(err, scope.ErrKindUnsupported) {
+		if deniedExtra != nil {
+			return errors.Join(scope.ErrDenied, deniedExtra, err)
+		}
+		return errors.Join(scope.ErrDenied, err)
+	}
+	return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+}
+
 func (c *standardCreatorAuthority) CheckCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) (string, error) {
 	if c == nil || ctx == nil || scope.Validate(target) != nil {
 		return "", scope.ErrDenied
@@ -256,23 +272,11 @@ func (c *standardCreatorAuthority) CheckCreator(ctx context.Context, target scop
 		return "", scope.ErrDenied
 	}
 	if err := c.liveness.CheckActive(ctx, target.TenantID, creator); err != nil {
-		if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
-			return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
-		}
-		if errors.Is(err, ErrCreatorInactive) || errors.Is(err, scope.ErrDenied) {
-			return "", errors.Join(scope.ErrDenied, ErrCreatorInactive, err)
-		}
-		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		return "", classifyAuthorityError(err, ErrCreatorInactive)
 	}
 	rev, err := c.membership.CheckMembership(ctx, creator, target)
 	if err != nil {
-		if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
-			return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
-		}
-		if errors.Is(err, scope.ErrDenied) || errors.Is(err, scope.ErrKindUnsupported) {
-			return "", errors.Join(scope.ErrDenied, err)
-		}
-		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		return "", classifyAuthorityError(err, nil)
 	}
 	if strings.TrimSpace(rev) == "" {
 		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
@@ -280,20 +284,28 @@ func (c *standardCreatorAuthority) CheckCreator(ctx context.Context, target scop
 	return rev, nil
 }
 
-func (c *standardCreatorAuthority) AuthorizeCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef, permission string) error {
-	if permission == "" {
-		return scope.ErrDenied
+func (c *standardCreatorAuthority) AuthorizeCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef, permissions ...string) (string, error) {
+	if len(permissions) == 0 {
+		return "", scope.ErrDenied
 	}
-	if _, err := c.CheckCreator(ctx, target, creator); err != nil {
-		return err
-	}
-	if err := c.permissions.AuthorizePrincipal(ctx, target, creator, permission); err != nil {
-		if errors.Is(err, scope.ErrDenied) {
-			return err
+	for _, perm := range permissions {
+		if perm == "" || strings.TrimSpace(perm) != perm {
+			return "", scope.ErrDenied
 		}
-		return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
 	}
-	return nil
+	rev, err := c.CheckCreator(ctx, target, creator)
+	if err != nil {
+		return "", err
+	}
+	for _, perm := range permissions {
+		if err := c.permissions.AuthorizePrincipal(ctx, target, creator, perm); err != nil {
+			if errors.Is(err, scope.ErrDenied) {
+				return "", err
+			}
+			return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		}
+	}
+	return rev, nil
 }
 
 // Store is the driver-neutral persistence Port for modules/apikey.
@@ -449,6 +461,14 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	if !s.allowsMode(mode) {
 		return IssuedKey{}, ErrModeUnsupported
 	}
+	req.Name = strings.TrimSpace(req.Name)
+	if (!s.cfg.AllowEmptyName && req.Name == "") || len(req.Permissions) == 0 {
+		return IssuedKey{}, ErrInvalid
+	}
+	now := s.now()
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
+		return IssuedKey{}, fmt.Errorf("%w: expires_at must be in the future", ErrInvalid)
+	}
 	if mode == AuthorityModeCreatorBound {
 		if _, isKey := KeyPrincipalID(b.Principal); isKey {
 			return IssuedKey{}, fmt.Errorf("%w: API keys cannot create creator-bound keys", scope.ErrDenied)
@@ -459,14 +479,6 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, b.Ref, b.Principal); err != nil {
 			return IssuedKey{}, err
 		}
-	}
-	req.Name = strings.TrimSpace(req.Name)
-	if (!s.cfg.AllowEmptyName && req.Name == "") || len(req.Permissions) == 0 {
-		return IssuedKey{}, ErrInvalid
-	}
-	now := s.now()
-	if req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
-		return IssuedKey{}, fmt.Errorf("%w: expires_at must be in the future", ErrInvalid)
 	}
 
 	// Enforce creator permission ceiling: API key can NEVER exceed creator's own permissions.
@@ -480,7 +492,10 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 			continue
 		}
 		if err := authz.Authorize(ctx, p); err != nil {
-			return IssuedKey{}, fmt.Errorf("%w: creator lacks permission %q", ErrPermissionEscalation, p)
+			if errors.Is(err, scope.ErrDenied) {
+				return IssuedKey{}, fmt.Errorf("%w: creator lacks permission %q: %w", ErrPermissionEscalation, p, err)
+			}
+			return IssuedKey{}, err
 		}
 		dedup = append(dedup, p)
 	}
@@ -539,25 +554,26 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 	// Prevent privilege escalation via rotation: caller must hold every permission granted to the key.
 	for _, p := range existing.Permissions {
 		if err := authz.Authorize(ctx, p); err != nil {
-			return IssuedKey{}, fmt.Errorf("%w: caller lacks permission %q", ErrPermissionEscalation, p)
+			if errors.Is(err, scope.ErrDenied) {
+				return IssuedKey{}, fmt.Errorf("%w: caller lacks permission %q: %w", ErrPermissionEscalation, p, err)
+			}
+			return IssuedKey{}, err
 		}
 	}
-	// For creator-bound keys, the persisted creator must also remain active,
-	// admitted to the scope, and authorized for every permission on the key.
+	// For creator-bound keys, perform a single liveness + membership check and
+	// verify the persisted creator still holds every permission on the key.
 	if existing.AuthorityMode == AuthorityModeCreatorBound {
 		if s.cfg.CreatorAuthority == nil {
 			return IssuedKey{}, ErrCreatorAuthorityRequired
 		}
-		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, existing.Scope, existing.Creator); err != nil {
-			return IssuedKey{}, err
-		}
-		for _, p := range existing.Permissions {
-			if err := s.cfg.CreatorAuthority.AuthorizeCreator(ctx, existing.Scope, existing.Creator, p); err != nil {
-				if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
-					return IssuedKey{}, err
-				}
-				return IssuedKey{}, fmt.Errorf("%w: creator no longer holds permission %q", ErrPermissionEscalation, p)
+		if _, err := s.cfg.CreatorAuthority.AuthorizeCreator(ctx, existing.Scope, existing.Creator, existing.Permissions...); err != nil {
+			if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) || errors.Is(err, ErrCreatorInactive) {
+				return IssuedKey{}, err
 			}
+			if errors.Is(err, scope.ErrDenied) {
+				return IssuedKey{}, fmt.Errorf("%w: creator no longer holds key permissions: %w", ErrPermissionEscalation, err)
+			}
+			return IssuedKey{}, err
 		}
 	}
 	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
@@ -703,6 +719,9 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, k.Scope, k.Creator); err != nil {
+			if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+				return secid.Result{}, errors.Join(secid.ErrUnauthenticated, err)
+			}
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 	}
@@ -717,7 +736,9 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 }
 
 // AuthorizerConfig configures the explicit, stable policy composition for API
-// keys without concrete type assertions.
+// keys without concrete type assertions. Creator-bound authority is sourced
+// exclusively from Service.Config.CreatorAuthority so Verify, Rotate,
+// CurrentKey, Authorize, and Revalidate never diverge.
 type AuthorizerConfig struct {
 	// Base authorizes non-API-key principals (such as interactive users and
 	// non-apikey service principals).
@@ -730,10 +751,6 @@ type AuthorizerConfig struct {
 	// (scope-kind validity, explicit denies across all layers, and ancestor
 	// explicit denies) on the API key principal. It never grants positive access.
 	Restrictions policy.RestrictionChecker
-	// CreatorAuthority optionally overrides Service.Config.CreatorAuthority.
-	// When Service allows AuthorityModeCreatorBound, an effective non-nil
-	// CreatorAuthority is mandatory or NewAuthorizer fails closed.
-	CreatorAuthority CreatorAuthority
 }
 
 // NewAuthorizer builds a policy.Authorizer with explicit, decorator-invariant
@@ -742,11 +759,7 @@ func (s *Service) NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error)
 	if s == nil || s.cfg.Store == nil {
 		return nil, ErrInvalid
 	}
-	creatorAuth := cfg.CreatorAuthority
-	if creatorAuth == nil {
-		creatorAuth = s.cfg.CreatorAuthority
-	}
-	if s.allowsMode(AuthorityModeCreatorBound) && creatorAuth == nil {
+	if s.allowsMode(AuthorityModeCreatorBound) && s.cfg.CreatorAuthority == nil {
 		return nil, ErrCreatorAuthorityRequired
 	}
 	return &keyAuthorizer{
@@ -754,7 +767,6 @@ func (s *Service) NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error)
 		base:          cfg.Base,
 		servicePolicy: cfg.ServicePolicy,
 		restrictions:  cfg.Restrictions,
-		creatorAuth:   creatorAuth,
 	}, nil
 }
 
@@ -763,7 +775,6 @@ type keyAuthorizer struct {
 	base          policy.Authorizer
 	servicePolicy policy.PrincipalAuthorizer
 	restrictions  policy.RestrictionChecker
-	creatorAuth   CreatorAuthority
 }
 
 func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error {
@@ -782,7 +793,7 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 			}
 			return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
 		}
-		_, err = a.svc.authorizeLoadedKey(ctx, k, permission, a.servicePolicy, a.restrictions, a.creatorAuth)
+		_, err = a.svc.authorizeLoadedKey(ctx, k, permission, a.servicePolicy, a.restrictions)
 		return err
 	}
 	if a.base != nil {
@@ -797,7 +808,6 @@ func (s *Service) authorizeLoadedKey(
 	permission string,
 	servicePolicy policy.PrincipalAuthorizer,
 	restrictions policy.RestrictionChecker,
-	creatorAuth CreatorAuthority,
 ) (string, error) {
 	if k.RevokedAt != nil || (k.ExpiresAt != nil && !k.ExpiresAt.After(s.now())) {
 		return "", scope.ErrDenied
@@ -820,19 +830,13 @@ func (s *Service) authorizeLoadedKey(
 	}
 	switch k.AuthorityMode {
 	case AuthorityModeCreatorBound:
-		if creatorAuth == nil {
+		if s.cfg.CreatorAuthority == nil {
 			return "", ErrCreatorAuthorityRequired
 		}
-		rev, err := creatorAuth.CheckCreator(ctx, k.Scope, k.Creator)
-		if err != nil {
-			return "", err
+		if permission == "" {
+			return s.cfg.CreatorAuthority.CheckCreator(ctx, k.Scope, k.Creator)
 		}
-		if permission != "" {
-			if err := creatorAuth.AuthorizeCreator(ctx, k.Scope, k.Creator, permission); err != nil {
-				return "", err
-			}
-		}
-		return rev, nil
+		return s.cfg.CreatorAuthority.AuthorizeCreator(ctx, k.Scope, k.Creator, permission)
 	case AuthorityModeIndependentService:
 		if permission != "" && servicePolicy != nil {
 			if err := servicePolicy.AuthorizePrincipal(ctx, k.Scope, k.PrincipalRef(), permission); err != nil {
@@ -851,6 +855,7 @@ func (s *Service) authorizeLoadedKey(
 func sanitizeKey(k APIKey) APIKey {
 	k.SecretHash = ""
 	k.PrevSecretHash = ""
+	k.Permissions = slices.Clone(k.Permissions)
 	return k
 }
 
@@ -876,7 +881,7 @@ func (s *Service) CurrentKey(ctx context.Context) (APIKey, error) {
 		}
 		return APIKey{}, errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
 	}
-	if _, err := s.authorizeLoadedKey(ctx, k, "", nil, nil, s.cfg.CreatorAuthority); err != nil {
+	if _, err := s.authorizeLoadedKey(ctx, k, "", nil, nil); err != nil {
 		return APIKey{}, err
 	}
 	return sanitizeKey(k), nil
@@ -903,18 +908,21 @@ type RevalidatedKey struct {
 
 // Revalidate verifies an API Key by non-secret KeyID on a trusted internal
 // worker path (caller ctx MUST carry a trusted ScopeBinding to req.Target with
-// PrincipalService; never accept unauthenticated or external user requests).
+// a non-API-key PrincipalService; never accept unauthenticated, end-user, or
+// another API key principal).
 func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest, cfg AuthorizerConfig) (RevalidatedKey, error) {
-	if s == nil || s.cfg.Store == nil || ctx == nil || scope.Validate(req.Target) != nil || strings.TrimSpace(req.KeyID) == "" {
+	if s == nil || s.cfg.Store == nil || ctx == nil || scope.Validate(req.Target) != nil || req.KeyID == "" || strings.TrimSpace(req.KeyID) != req.KeyID {
+		return RevalidatedKey{}, scope.ErrDenied
+	}
+	if req.Permission != "" && strings.TrimSpace(req.Permission) != req.Permission {
 		return RevalidatedKey{}, scope.ErrDenied
 	}
 	b, ok := scope.Current(ctx)
 	if !ok || b.Ref != req.Target || b.Principal.Kind != secid.PrincipalService {
 		return RevalidatedKey{}, scope.ErrDenied
 	}
-	creatorAuth := cfg.CreatorAuthority
-	if creatorAuth == nil {
-		creatorAuth = s.cfg.CreatorAuthority
+	if _, isKey := KeyPrincipalID(b.Principal); isKey {
+		return RevalidatedKey{}, scope.ErrDenied
 	}
 	var (
 		k   APIKey
@@ -934,7 +942,7 @@ func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest, cfg Aut
 		}
 		return RevalidatedKey{}, errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
 	}
-	rev, err := s.authorizeLoadedKey(ctx, k, req.Permission, cfg.ServicePolicy, cfg.Restrictions, creatorAuth)
+	rev, err := s.authorizeLoadedKey(ctx, k, req.Permission, cfg.ServicePolicy, cfg.Restrictions)
 	if err != nil {
 		return RevalidatedKey{}, err
 	}

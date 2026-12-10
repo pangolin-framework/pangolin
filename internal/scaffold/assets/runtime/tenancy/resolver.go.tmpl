@@ -4,6 +4,7 @@ package tenancy
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -104,14 +105,14 @@ func (p Provider) CheckMembership(ctx context.Context, principal scope.Principal
 	if ctx == nil || scope.Validate(ref) != nil || ref.Kind != "tenant" || p.Authority == nil {
 		return "", scope.ErrDenied
 	}
-	if principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
+	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
 		return "", scope.ErrDenied
 	}
 	rev, err := p.Authority.Check(ctx, principal, ref.TenantID)
 	if err != nil {
 		return "", err
 	}
-	if rev == "" {
+	if strings.TrimSpace(rev) == "" {
 		return "", scope.ErrAuthorityUnavailable
 	}
 	return rev, nil

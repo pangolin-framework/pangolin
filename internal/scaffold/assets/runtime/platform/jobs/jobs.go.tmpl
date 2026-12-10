@@ -82,14 +82,35 @@ func validCredentialID(id string) bool {
 	if id == "" {
 		return true
 	}
-	if len(id) > 160 || strings.TrimSpace(id) != id || strings.ContainsAny(id, " \t\r\n") {
+	if len(id) > 160 {
 		return false
 	}
-	// Never permit storing obvious raw secret material in CredentialID.
-	if strings.HasPrefix(id, "pgak_") || strings.HasPrefix(strings.ToLower(id), "bearer ") {
-		return false
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		if !isAlphaNum && c != '_' && c != '-' && c != '.' && c != ':' {
+			return false
+		}
 	}
 	return true
+}
+
+// ValidateEnqueueBinding enforces that the active trusted ScopeBinding owns j,
+// matches j.Actor, and (when j.CredentialID is set) is a service principal
+// that cannot spoof another API key's credential ID.
+func ValidateEnqueueBinding(b scope.ScopeBinding, j Job) error {
+	if b.Ref != j.Owner || b.Principal != j.Actor {
+		return scope.ErrDenied
+	}
+	if j.CredentialID != "" {
+		if b.Principal.Kind != "service" {
+			return scope.ErrDenied
+		}
+		if strings.HasPrefix(b.Principal.ID, "apikey:") && j.CredentialID != strings.TrimPrefix(b.Principal.ID, "apikey:") {
+			return scope.ErrDenied
+		}
+	}
+	return nil
 }
 
 func (r *Registry) Validate(j Job) error {

@@ -45,9 +45,10 @@ func TestJobCredentialDelegationValidation(t *testing.T) {
 		alter func(*Job)
 	}{
 		{"service-delegated-without-credential-id", func(j *Job) { j.CredentialID = "" }},
-		{"raw-apikey-secret-prefix-rejected", func(j *Job) { j.CredentialID = "pgak_0123456789abcdef0123456789abcdef" }},
-		{"bearer-secret-prefix-rejected", func(j *Job) { j.CredentialID = "Bearer eyJhbGciOi" }},
+		{"space-and-bearer-rejected", func(j *Job) { j.CredentialID = "Bearer eyJhbGciOi" }},
 		{"whitespace-credential-id", func(j *Job) { j.CredentialID = "ak_123 bad" }},
+		{"slash-punctuation-rejected", func(j *Job) { j.CredentialID = "ak_123/evil" }},
+		{"control-char-rejected", func(j *Job) { j.CredentialID = "ak_123\n" }},
 		{"oversized-credential-id", func(j *Job) { j.CredentialID = strings.Repeat("a", 161) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

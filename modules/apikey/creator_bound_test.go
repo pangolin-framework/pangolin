@@ -15,12 +15,14 @@ import (
 	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
+	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
 )
 
 type dynamicTenantAuth struct {
@@ -492,13 +494,22 @@ func TestAPIKeyCreatorBoundAuthorityFaultInjectionFailClosed(t *testing.T) {
 	keyCtx := bindPrincipal(t, issued.Key.PrincipalRef(), "t1")
 	outage := errors.New("backend db unreachable")
 
-	// 1. Liveness outage -> fail closed with ErrAuthorityUnavailable (never falls back to key.Permissions).
+	// 1. Liveness outage -> fail closed with ErrAuthorityUnavailable on BOTH Verify and Authorize (never falls back to key.Permissions).
 	caLiveFail, _ := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
 		Liveness:    apikey.PrincipalLivenessFunc(func(context.Context, string, scope.PrincipalRef) error { return outage }),
 		Membership:  fx.scopeReg,
 		Permissions: fx.ga,
 	})
-	authzLiveFail, _ := svc.NewAuthorizer(apikey.AuthorizerConfig{CreatorAuthority: caLiveFail})
+	svcLiveFail, _ := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: caLiveFail,
+		Clock:            fx.clk,
+	})
+	if _, err := svcLiveFail.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}); !errors.Is(err, secid.ErrUnauthenticated) || !errors.Is(err, apikey.ErrAuthorityUnavailable) {
+		t.Fatalf("P1 #7 Verify liveness outage = %v, want ErrUnauthenticated+ErrAuthorityUnavailable", err)
+	}
+	authzLiveFail, _ := svcLiveFail.NewAuthorizer(apikey.AuthorizerConfig{})
 	if err := authzLiveFail.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) || !errors.Is(err, scope.ErrAuthorityUnavailable) {
 		t.Fatalf("liveness outage = %v, want ErrAuthorityUnavailable", err)
 	}
@@ -511,15 +522,39 @@ func TestAPIKeyCreatorBoundAuthorityFaultInjectionFailClosed(t *testing.T) {
 	}
 	fx.tenantAuth.err = nil
 
-	// 3. Permissions outage -> fail closed with ErrAuthorityUnavailable.
+	// 3. Permissions outage -> fail closed with ErrAuthorityUnavailable (and Rotate does NOT misclassify outage as ErrPermissionEscalation).
 	caPermFail, _ := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
 		Liveness:    apikey.PrincipalLivenessFunc(func(context.Context, string, scope.PrincipalRef) error { return nil }),
 		Membership:  fx.scopeReg,
 		Permissions: faultPolicyAuthorizer{err: outage},
 	})
-	authzPermFail, _ := svc.NewAuthorizer(apikey.AuthorizerConfig{CreatorAuthority: caPermFail})
+	svcPermFail, _ := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: caPermFail,
+		Clock:            fx.clk,
+	})
+	authzPermFail, _ := svcPermFail.NewAuthorizer(apikey.AuthorizerConfig{})
 	if err := authzPermFail.Authorize(keyCtx, "deployments.write"); !errors.Is(err, apikey.ErrAuthorityUnavailable) {
 		t.Fatalf("permissions outage = %v, want ErrAuthorityUnavailable", err)
+	}
+	if _, err := svcPermFail.Rotate(bindPrincipal(t, aliceP, "t1"), fx.ga, issued.Key.ID, time.Hour); !errors.Is(err, apikey.ErrAuthorityUnavailable) || errors.Is(err, apikey.ErrPermissionEscalation) {
+		t.Fatalf("P1 #8 Rotate permissions outage = %v, want ErrAuthorityUnavailable (NOT ErrPermissionEscalation)", err)
+	}
+
+	// P1 #8: Backend error from Create/Rotate caller authz propagates directly (NOT misclassified as ErrPermissionEscalation).
+	errAuthz := fixedErrAuthz{
+		allowPerm: apikey.PermissionManage,
+		otherErr:  outage,
+	}
+	if _, err := svc.Create(bindPrincipal(t, aliceP, "t1"), errAuthz, apikey.CreateRequest{
+		Name:        "outage-create",
+		Permissions: []string{"deployments.write"},
+	}); !errors.Is(err, outage) || errors.Is(err, apikey.ErrPermissionEscalation) {
+		t.Fatalf("P1 #8 Create backend error = %v, want raw outage (NOT ErrPermissionEscalation)", err)
+	}
+	if _, err := svc.Rotate(bindPrincipal(t, aliceP, "t1"), errAuthz, issued.Key.ID, time.Hour); !errors.Is(err, outage) || errors.Is(err, apikey.ErrPermissionEscalation) {
+		t.Fatalf("P1 #8 Rotate caller backend error = %v, want raw outage (NOT ErrPermissionEscalation)", err)
 	}
 
 	// 4. Restrictions outage -> fail closed with ErrAuthorityUnavailable.
@@ -672,13 +707,19 @@ func TestAPIKeyTransparentDecoratorInvarianceAndIdentityBoundaries(t *testing.T)
 		t.Fatalf("recursive creator-bound key Create = %v, want ErrDenied", err)
 	}
 
-	// AK-009: External / unauthenticated / user principal CANNOT call Revalidate with a KeyID!
+	// AK-009 & P0 #4: External / unauthenticated / user / ANOTHER API key principal CANNOT call Revalidate!
 	req := apikey.RevalidateRequest{Target: t1, KeyID: cbKey.Key.ID, Permission: "deployments.write"}
 	if _, err := svc.Revalidate(ctx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("unauthenticated Revalidate = %v, want ErrDenied", err)
 	}
 	if _, err := svc.Revalidate(aliceCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("end-user Revalidate = %v, want ErrDenied", err)
+	}
+	if _, err := svc.Revalidate(indCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("P0 #4 cross-apikey Revalidate = %v, want ErrDenied", err)
+	}
+	if _, err := svc.Revalidate(cbCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("P0 #4 self-apikey Revalidate = %v, want ErrDenied", err)
 	}
 	// Wrong target scope also rejected.
 	workerWrongScope := bindPrincipal(t, scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}, "t2")
@@ -691,4 +732,196 @@ func TestAPIKeyTransparentDecoratorInvarianceAndIdentityBoundaries(t *testing.T)
 	if err != nil || reval.Key.ID != cbKey.Key.ID || reval.Key.SecretHash != "" || reval.AuthorityRevision == "" {
 		t.Fatalf("trusted worker Revalidate = (%+v, %v)", reval, err)
 	}
+}
+
+type fixedErrAuthz struct {
+	allowPerm string
+	otherErr  error
+}
+
+func (f fixedErrAuthz) Authorize(_ context.Context, perm string) error {
+	if perm == f.allowPerm {
+		return nil
+	}
+	return f.otherErr
+}
+
+// TestAPIKeyCreatorAuthoritySingleEvaluationAndSQLiteMaxOpenOneUOW verifies P1 #5
+// (single CheckCreator per Authorize/Revalidate/Rotate with multiple permissions)
+// and P1 #6 (tenancy/database.Authority participates in active UOW on SQLite MaxOpen(1) without deadlock).
+func TestAPIKeyCreatorAuthoritySingleEvaluationAndSQLiteMaxOpenOneUOW(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 9, 16, 30, 0, 0, time.UTC))
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "maxopen1_uow.db"),
+		MaxOpen: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+
+	d := res.Dialect()
+	runner, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"tenancy":  tenancydb.MigrationsFor(d.Engine),
+		"policy":   policydb.MigrationsFor(d.Engine),
+		"identity": identitydb.MigrationsFor(d.Engine),
+		"apikey":   apikeydb.MigrationsFor(d.Engine),
+	}), 3000001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "tenancy", Directory: "tenancy"},
+		{Module: "policy", Directory: "policy"},
+		{Module: "identity", Directory: "identity"},
+		{Module: "apikey", Directory: "apikey"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	akStore, _ := apikeydb.NewStore(res.Pool(), d)
+	polStore, _ := policydb.NewStore(res.Pool(), d)
+	polStore.Clock = clk
+	idStore, _ := identitydb.NewStore(res.Pool(), d)
+	krStore, _ := keyring.NewMemoryStore()
+	krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning: keyring.AlgEd25519,
+	}), keyring.WithClock(clk))
+	idSvc, _ := modid.NewService(modid.Config{
+		Store: idStore, KeyRing: krMgr, Issuer: "https://id.local", Audience: "api", Clock: clk,
+		PasswordParams: modid.PasswordParams{MemoryKiB: 16 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+	})
+	aliceAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Email: "alice@example.com", Username: "alice", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: aliceAcc.ID}
+	workerP := scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}
+	tmTbl := d.Table("pangolin_security", "tenant_memberships")
+	for _, p := range []scope.PrincipalRef{aliceP, workerP} {
+		if _, err := res.Pool().ExecContext(ctx,
+			"INSERT INTO "+tmTbl+"(tenant_id,principal_kind,principal_id,state,revision) VALUES(?,?,?,?,?)",
+			"t1", p.Kind, p.ID, "active", 1,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	pb := policy.NewDefinitionBuilder()
+	_ = apikey.RegisterPermissions(pb)
+	pb.AddGroup(policy.PermissionGroup{Name: "ops", DisplayName: "Ops"})
+	pb.Add(policy.PermissionDefinition{Code: "ops.a", Group: "ops"})
+	pb.Add(policy.PermissionDefinition{Code: "ops.b", Group: "ops"})
+	pb.Add(policy.PermissionDefinition{Code: "ops.c", Group: "ops"})
+	polReg, _ := pb.Build()
+	ga := &policy.GrantAuthorizer{Store: polStore, Registry: polReg}
+	for _, perm := range []string{apikey.PermissionManage, "ops.a", "ops.b", "ops.c"} {
+		_ = polStore.SetGrant(ctx, policy.Grant{
+			Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+			Permission: perm, Decision: policy.Allow,
+		})
+	}
+
+	tenantAuth := tenancydb.Authority{DB: res.Pool(), Dialect: d}
+	tProv := tenancy.Provider{Authority: tenantAuth}
+	scopeReg, _ := scope.NewRegistry(secid.Identity, tProv)
+
+	var livenessCalls, membershipCalls int
+	countingCA, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness: apikey.PrincipalLivenessFunc(func(c context.Context, tid string, p scope.PrincipalRef) error {
+			livenessCalls++
+			return idSvc.CheckAccountActive(c, tid, p.ID)
+		}),
+		Membership:  countingMembership{inner: scopeReg, count: &membershipCalls},
+		Permissions: ga,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: countingCA,
+		Clock:            clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ga, Restrictions: ga})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceCtx := bindPrincipal(t, aliceP, "t1")
+	issued, err := svc.Create(aliceCtx, ga, apikey.CreateRequest{
+		Name:        "multi-perm-key",
+		Permissions: []string{"ops.a", "ops.b", "ops.c"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyCtx := bindPrincipal(t, issued.Key.PrincipalRef(), "t1")
+
+	// P1 #5a: Authorize calls Liveness & Membership EXACTLY ONCE.
+	livenessCalls, membershipCalls = 0, 0
+	if err := authz.Authorize(keyCtx, "ops.a"); err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if livenessCalls != 1 || membershipCalls != 1 {
+		t.Fatalf("Authorize calls = (liveness=%d, membership=%d), want (1, 1)", livenessCalls, membershipCalls)
+	}
+
+	// P1 #5b: Rotate with 3 permissions calls Liveness & Membership EXACTLY ONCE (no N+1).
+	livenessCalls, membershipCalls = 0, 0
+	if _, err := svc.Rotate(aliceCtx, ga, issued.Key.ID, time.Hour); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if livenessCalls != 1 || membershipCalls != 1 {
+		t.Fatalf("Rotate(3 perms) calls = (liveness=%d, membership=%d), want (1, 1)", livenessCalls, membershipCalls)
+	}
+
+	// P1 #6: Revalidate(LockRow:true) inside ReadWrite UOW on SQLite MaxOpen(1) with real tenancy/database.Authority MUST NOT deadlock!
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerCtx := bindPrincipal(t, workerP, "t1")
+	livenessCalls, membershipCalls = 0, 0
+	if err := mgr.Within(workerCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		reval, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
+			Target:     t1,
+			KeyID:      issued.Key.ID,
+			Permission: "ops.b",
+			LockRow:    true,
+		}, apikey.AuthorizerConfig{Restrictions: ga})
+		if err != nil {
+			return err
+		}
+		if reval.AuthorityRevision == "" {
+			t.Fatal("expected non-empty AuthorityRevision")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("P1 #6 SQLite MaxOpen(1) Revalidate inside ReadWrite UOW failed: %v", err)
+	}
+	if livenessCalls != 1 || membershipCalls != 1 {
+		t.Fatalf("Revalidate calls = (liveness=%d, membership=%d), want (1, 1)", livenessCalls, membershipCalls)
+	}
+}
+
+type countingMembership struct {
+	inner scope.MembershipChecker
+	count *int
+}
+
+func (c countingMembership) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
+	*c.count++
+	return c.inner.CheckMembership(ctx, p, ref)
 }

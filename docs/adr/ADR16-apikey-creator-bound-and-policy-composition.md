@@ -18,29 +18,29 @@
 - 新增公開介面：
   - `policy.PrincipalAuthorizer`：`AuthorizePrincipal(ctx, target, principal, permission) error`，不需修改 `context.Context` 身分即可評估任意 `(target, principal)` 的正向權限。
   - `policy.RestrictionChecker`：`CheckRestrictions(ctx, target, principal, permission) error`，僅執行縮限檢查（scope kind 合法性、User／Role／Tenant／System 顯式拒絕與父權限顯式拒絕），絕不單獨授予正向權限。
-- 匯出 `policy.RulesExplicitlyDenied(r Rules) bool`，並統一 `(*policy.GrantAuthorizer).Authorize`、`AuthorizePrincipal`、`EffectivePermissions` 與 `CheckRestrictions` 的父權限顯式拒絕語意（跨四層皆阻擋子權限）。
+- 匯出 `policy.RulesExplicitlyDenied(r Rules) bool`，並統一 `(*policy.GrantAuthorizer).Authorize`、`AuthorizePrincipal`、`EffectivePermissions` 與 `CheckRestrictions` 的父權限顯式拒絕語意：正向評估（`Authorize`／`AuthorizePrincipal`／`EffectivePermissions`）於父層符合 `RulesExplicitlyDenied(ancRules) && !Allowed(ancRules)` 時阻擋子權限（保留 `Allowed(Rules)` 的高優先層 Allow 覆寫語意），而 `CheckRestrictions` 則對任何顯式拒絕（目標或父層）一律嚴格阻擋。
 
 ### 2. 中立主體 Membership 與活性查詢 Port（零跨模組耦合）
 
-- `security/scope` 新增 `MembershipChecker` 介面（`CheckMembership(ctx, principal, ref) (string, error)`），並於 `(*scope.Registry).CheckMembership` 提供單一權威路由（仍強制呼叫端 `ctx` 持有同 `ref.TenantID` 的可信身分，防止跨租戶探測）。
-- `tenancy.Provider`（`"tenant"`）與 `modules/organization.Store`／`Provider`（`"org.enterprise"`、`"org.organization"`）各自實作 `scope.MembershipChecker`，不要求 `Identity(ctx) == principal`，也不公開偽造 `Identity(ctx)` 的 setter 或濫用 `Impersonator`。
+- `security/scope` 新增 `MembershipChecker` 介面（`CheckMembership(ctx, principal, ref) (string, error)`），並於 `(*scope.Registry).CheckMembership` 提供單一權威路由（仍強制呼叫端 `ctx` 持有同 `ref.TenantID` 的可信身分，防止跨租戶探測）。靜態的 `scope.TenantScopeProvider` **刻意不實作** `scope.MembershipChecker`，缺少即時 `tenancy.Provider` 時 fail-closed 回傳 `ErrAuthorityUnavailable`，絕不以靜態 revision 充當可變 membership 權威。
+- `tenancy.Provider`（`"tenant"`）與 `modules/organization.Store`／`Provider`（`"org.enterprise"`、`"org.organization"`）各自實作 `scope.MembershipChecker`，不要求 `Identity(ctx) == principal`，也不公開偽造 `Identity(ctx)` 的 setter 或濫用 `Impersonator`；於同租戶 active UOW 交易內查詢時自動參與現行 `database.Current(ctx)` 交易，避免 SQLite 單連線死鎖並確保 PostgreSQL `uow.Serializable` 一致快照。
 - `modules/identity.Service` 新增 `CheckAccountActive(ctx, tenantID, accountID) error`，依即時儲存狀態驗證帳號為 `StateActive`。
 
 ### 3. 顯式雙模式 API Key 與有控制破壞性 API 升級（`modules/apikey`）
 
 - 定義兩種明確持久化模式（`authority_mode` 透過三庫 migration `4920001_apikey_authority_mode.sql` 寫入 `pangolin_security.api_keys`，既有資料明確回填為 `'independent_service'`，絕不靜默重解）：
   - `AuthorityModeIndependentService`（`"independent_service"`）：獨立服務憑證；受 key 活性、ceiling、可選 `Restrictions` 與可選 `ServicePolicy` 約束。
-  - `AuthorityModeCreatorBound`（`"creator_bound"`）：每次 `Verify`、`Authorize`、`Rotate`、`CurrentKey` 與 `Revalidate` 皆受 key 活性、creator 活性、creator 目前 scope admission、creator 目前有效權限、key ceiling 與額外縮限的邏輯 `AND` 交集約束；移除 creator 原 Allow grant 即刻拒絕，不需逐筆寫入 Deny。
+  - `AuthorityModeCreatorBound`（`"creator_bound"`）：每次 `Verify`、`Authorize`、`Rotate`、`CurrentKey` 與 `Revalidate` 皆受 key 活性、creator 活性、creator 目前 scope admission、creator 目前有效權限、key ceiling 與額外縮限的邏輯 `AND` 交集約束；移除 creator 原 Allow grant 即刻拒絕，不需逐筆寫入 Deny。`CreatorAuthority.AuthorizeCreator(ctx, target, creator, permissions...) (string, error)` 單次檢查建立者活性與 membership 後評估多項權限，消除重複與 N+1 查詢；`Verify` 於權威故障時保留 `ErrAuthorityUnavailable` cause（與 `secid.ErrUnauthenticated` 透過 `errors.Join` 組合）。
 - **破壞性變更**：
-  1. `apikey.Config` 必填 `DefaultMode`（可搭配 `AllowedModes`）；只要允許 `AuthorityModeCreatorBound` 就強制要求非 nil `CreatorAuthority`，缺漏於 `NewService`／`NewCreatorAuthority`／`NewAuthorizer` 啟動拒絕（`ErrCreatorAuthorityRequired`）。
-  2. 移除舊版 `(*Service).Authorizer(base policy.Authorizer) policy.Authorizer`，全面改為 `(*Service).NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error)`，明確分離 `Base`、`ServicePolicy`、`Restrictions` 與 `CreatorAuthority`，徹底根除具體型別斷言與透明 decorator 行為翻轉。
+  1. `apikey.Config` 必填 `DefaultMode`（可搭配 `AllowedModes`）；只要允許 `AuthorityModeCreatorBound` 就強制要求非 nil `CreatorAuthority`，缺漏於 `NewService`／`NewCreatorAuthority` 啟動拒絕（`ErrCreatorAuthorityRequired`），並以 `Service.Config.CreatorAuthority` 為全生命週期單一事實來源。
+  2. 移除舊版 `(*Service).Authorizer(base policy.Authorizer) policy.Authorizer`，全面改為 `(*Service).NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error)`，明確分離 `Base`、`ServicePolicy` 與 `Restrictions`（建立者權威統一由 `Service.Config.CreatorAuthority` 注入），徹底根除具體型別斷言與透明 decorator 行為翻轉。
   3. 禁止 API Key 主體（`service:apikey:*`）遞迴建立 `creator_bound` 金鑰；提供 `KeyPrincipalID` 與 `(*Service).CurrentKey(ctx)` 供應用領域 `ResourcePolicy` 安全讀取可信金鑰中繼資料（不將業務資源模型硬編碼進框架）。
   4. `apikey.Store` 正式新增 `GetForShare(ctx, target, keyID)`（PG／MySQL 採 `SELECT ... FOR SHARE`，SQLite 採 `sqlite.Resource` ReadWrite `writeSem` 與 WAL 單寫序列化，且強制位於 active `uow.ReadWrite` 交易內）。
 
 ### 4. 可信 Worker 憑證重驗與交易線性化 Guard（`modules/apikey` + `platform/jobs`）
 
-- `modules/apikey` 提供 `(*Service).Revalidate(ctx, RevalidateRequest, AuthorizerConfig) (RevalidatedKey, error)`，僅接受綁定至 `Target` 且為 `PrincipalService` 的可信內部 worker 呼叫（拒絕未驗證或外部使用者輸入）；搭配 `LockRow: true` 於最終敏感寫入的 `uow.ReadWrite` 交易內取得金鑰共享列鎖，與併發 `RevokeWithReason`／`Rotate` 嚴格線性化，且不須保存明文 secret，也不另建跨表全域單調 revision 熱點表。
-- `platform/jobs.Job` 新增非機密欄位 `CredentialID`（存放於 JSON `document`，無需 jobs DB migration）；`Registry.Validate` 允許 `Delegated == true` 用於 `Actor.Kind == "user"` 或 `Actor.Kind == "service" && CredentialID != ""`；`jobs/database.Store.Enqueue` 強制核對 API Key 呼叫端不得偽造他人 `CredentialID`。
+- `modules/apikey` 提供 `(*Service).Revalidate(ctx, RevalidateRequest, AuthorizerConfig) (RevalidatedKey, error)`，僅接受綁定至 `Target` 且為非 API Key 的可信內部 `PrincipalService` worker 呼叫（明示拒絕未驗證、外部使用者與 `service:apikey:*` 主體）；搭配 `LockRow: true` 於最終敏感寫入的 `uow.ReadWrite` 交易內取得金鑰共享列鎖，與併發 `RevokeWithReason`／`Rotate` 嚴格線性化，且不須保存明文 secret，也不另建跨表全域單調 revision 熱點表。
+- `platform/jobs.Job` 新增非機密欄位 `CredentialID`（存放於 JSON `document`，無需 jobs DB migration，並採嚴格識別字字元集白名單驗證）；`Registry.Validate` 允許 `Delegated == true` 用於 `Actor.Kind == "user"` 或 `Actor.Kind == "service" && CredentialID != ""`；`jobs.ValidateEnqueueBinding` 共用於 `jobs/database.Store.Enqueue` 與 `jobs/postgres.Store.Enqueue`，強制核對 API Key 呼叫端不得偽造他人 `CredentialID`。
 
 ## 三庫交易線性化邊界
 
@@ -56,5 +56,5 @@
 
 1. 執行三庫新增式 migration `4920001_apikey_authority_mode.sql`（既有金鑰自動標為 `'independent_service'`）。
 2. 在 `apikey.Config` 明示 `DefaultMode`（既有獨立服務部署填 `apikey.AuthorityModeIndependentService`；若啟用 `apikey.AuthorityModeCreatorBound` 須同時透過 `apikey.NewCreatorAuthority(...)` 注入 `Liveness`、`Membership` 與 `Permissions`）。
-3. 將所有 `svc.Authorizer(base)` 改為 `authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ..., Restrictions: ..., ServicePolicy: ..., CreatorAuthority: ...})` 並處理啟動錯誤。
+3. 將所有 `svc.Authorizer(base)` 改為 `authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ..., Restrictions: ..., ServicePolicy: ...})` 並處理啟動錯誤（`CreatorAuthority` 統一設定於 `apikey.Config`）。
 4. 自訂 `apikey.Store` 實作補上 `authority_mode` 欄位讀寫與 `GetForShare(ctx, target, keyID)`。

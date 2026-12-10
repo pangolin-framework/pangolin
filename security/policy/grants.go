@@ -654,30 +654,35 @@ func (a *GrantAuthorizer) Authorize(ctx context.Context, permission string) erro
 	return a.AuthorizePrincipal(ctx, b.Ref, b.Principal, permission)
 }
 
-// AuthorizePrincipal implements PrincipalAuthorizer by evaluating positive
-// permission grants and explicit/ancestor denies for an explicit (target,
-// principal) pair without modifying context identity.
-func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
+func (a *GrantAuthorizer) prepareEvaluation(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) ([]string, error) {
 	if a == nil || a.Store == nil || ctx == nil || permission == "" || scope.Validate(target) != nil || !validPolicyPrincipal(principal) {
-		return scope.ErrDenied
+		return nil, scope.ErrDenied
 	}
 	if a.Registry != nil {
 		if err := a.Registry.ValidateForScope(permission, target.Kind); err != nil {
-			return fmt.Errorf("%w: %w", scope.ErrDenied, err)
+			return nil, fmt.Errorf("%w: %w", scope.ErrDenied, err)
 		}
 	}
-	roleIDs, err := a.Store.PrincipalRoleIDs(ctx, target, principal)
+	return a.Store.PrincipalRoleIDs(ctx, target, principal)
+}
+
+// AuthorizePrincipal implements PrincipalAuthorizer by evaluating positive
+// permission grants and explicit/ancestor denies for an explicit (target,
+// principal) pair without modifying context identity. An ancestor explicit deny
+// blocks child permissions unless overridden by a higher-priority Allow on that
+// ancestor (consistent with Allowed(Rules) precedence).
+func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
+	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
 	if err != nil {
 		return err
 	}
-	// If any ancestor permission is explicitly denied at any layer, deny the child too.
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
 			ancRules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
 			if err != nil {
 				return err
 			}
-			if RulesExplicitlyDenied(ancRules) {
+			if RulesExplicitlyDenied(ancRules) && !Allowed(ancRules) {
 				return scope.ErrDenied
 			}
 		}
@@ -693,18 +698,11 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 }
 
 // CheckRestrictions implements RestrictionChecker by verifying scope-kind
-// validity and ensuring no explicit deny exists on the permission or any of its
-// ancestors across user, role, tenant, or system layers. It never grants access.
+// validity and ensuring no explicit deny exists on the permission or any
+// ancestor across user, role, tenant, or system layers.
+// It never grants positive access.
 func (a *GrantAuthorizer) CheckRestrictions(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
-	if a == nil || a.Store == nil || ctx == nil || permission == "" || scope.Validate(target) != nil || !validPolicyPrincipal(principal) {
-		return scope.ErrDenied
-	}
-	if a.Registry != nil {
-		if err := a.Registry.ValidateForScope(permission, target.Kind); err != nil {
-			return fmt.Errorf("%w: %w", scope.ErrDenied, err)
-		}
-	}
-	roleIDs, err := a.Store.PrincipalRoleIDs(ctx, target, principal)
+	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
 	if err != nil {
 		return err
 	}
@@ -744,7 +742,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		return nil, err
 	}
 	defs := a.Registry.All()
-	explicitlyDenied := make(map[string]bool, len(defs))
+	deniedAncestors := make(map[string]bool, len(defs))
 	allowedSet := make(map[string]bool, len(defs))
 	for _, d := range defs {
 		if !d.AllowsScopeKind(b.Ref.Kind) {
@@ -754,10 +752,11 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		if err != nil {
 			return nil, err
 		}
-		if RulesExplicitlyDenied(rules) {
-			explicitlyDenied[d.Code] = true
+		isAllowed := Allowed(rules)
+		if RulesExplicitlyDenied(rules) && !isAllowed {
+			deniedAncestors[d.Code] = true
 		}
-		if Allowed(rules) {
+		if isAllowed {
 			allowedSet[d.Code] = true
 		}
 	}
@@ -768,7 +767,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		}
 		blocked := false
 		for _, anc := range a.Registry.Ancestors(d.Code) {
-			if explicitlyDenied[anc] {
+			if deniedAncestors[anc] {
 				blocked = true
 				break
 			}

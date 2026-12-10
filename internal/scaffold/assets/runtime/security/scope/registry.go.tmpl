@@ -148,7 +148,7 @@ func (r *Registry) CheckMembership(ctx context.Context, principal PrincipalRef, 
 	if err != nil {
 		return "", err
 	}
-	if rev == "" {
+	if strings.TrimSpace(rev) == "" {
 		return "", ErrAuthorityUnavailable
 	}
 	return rev, nil
@@ -173,17 +173,6 @@ func (p TenantScopeProvider) Resolve(ctx context.Context, principal PrincipalRef
 	}
 	return ScopeBinding{Ref: ref, Principal: principal, AuthorityRevision: "tenant-v1"}, nil
 }
-func (p TenantScopeProvider) CheckMembership(ctx context.Context, principal PrincipalRef, ref ScopeRef) (string, error) {
-	if ctx == nil || p.Identity == nil || Validate(ref) != nil || ref.Kind != "tenant" {
-		return "", ErrDenied
-	}
-	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
-		return "", ErrDenied
-	}
-	return "tenant-v1", nil
-}
-
-var _ MembershipChecker = TenantScopeProvider{}
 
 func (p TenantScopeProvider) Authorize(ctx context.Context, b ScopeBinding, permission string) error {
 	if permission == "" || p.Permission == nil {

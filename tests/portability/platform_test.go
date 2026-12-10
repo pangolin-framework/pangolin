@@ -1165,6 +1165,119 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}); err != nil {
 		t.Fatalf("[%s] Revalidate(LockRow:true) in ReadWrite UOW: %v", h.Name, err)
 	}
+	// P2 #13 (AK-011): Real two-transaction FOR SHARE TOCTOU lock-blocking barrier tests on PostgreSQL and MySQL 8.4.
+	if dialect.Engine == dbport.EnginePostgres || dialect.Engine == dbport.EngineMySQL {
+		// Direction A: Tx1 holds FOR SHARE via Revalidate(LockRow:true) -> Tx2 RevokeWithReason blocks until Tx1 commits -> Tx3 sees ErrDenied.
+		lockKeyA, err := cbSvc.Create(noMail1Ctx, polMgr.Authorizer(), apikey.CreateRequest{
+			Name:        "port-lock-fwd",
+			Permissions: []string{"books.read"},
+		})
+		if err != nil {
+			t.Fatalf("[%s] cbSvc.Create(lockKeyA): %v", h.Name, err)
+		}
+		tx1Locked := make(chan struct{})
+		releaseTx1 := make(chan struct{})
+		tx1Done := make(chan error, 1)
+		go func() {
+			tx1Done <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				if _, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+					Target:     tenantRef,
+					KeyID:      lockKeyA.Key.ID,
+					Permission: "books.read",
+					LockRow:    true,
+				}, apikey.AuthorizerConfig{Restrictions: cbRestrictions}); err != nil {
+					close(tx1Locked)
+					return err
+				}
+				close(tx1Locked)
+				<-releaseTx1
+				return nil
+			})
+		}()
+		<-tx1Locked
+		tx2Done := make(chan error, 1)
+		go func() {
+			tx2Done <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				return akStore.RevokeWithReason(txCtx, tenantRef, lockKeyA.Key.ID, "barrier-fwd", time.Now().UTC())
+			})
+		}()
+		//archguard:allow-test-wait reason=verify concurrent SQL FOR SHARE row lock blocks second transaction before releasing first transaction
+		select {
+		case err := <-tx2Done:
+			close(releaseTx1)
+			t.Fatalf("[%s] AK-011 forward violation: RevokeWithReason did not block while Tx1 held FOR SHARE (err=%v)", h.Name, err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		close(releaseTx1)
+		if err := <-tx1Done; err != nil {
+			t.Fatalf("[%s] AK-011 forward Tx1 failed: %v", h.Name, err)
+		}
+		if err := <-tx2Done; err != nil {
+			t.Fatalf("[%s] AK-011 forward Tx2 failed: %v", h.Name, err)
+		}
+		if err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+			_, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+				Target:     tenantRef,
+				KeyID:      lockKeyA.Key.ID,
+				Permission: "books.read",
+				LockRow:    true,
+			}, apikey.AuthorizerConfig{Restrictions: cbRestrictions})
+			return err
+		}); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("[%s] AK-011 forward Tx3 post-revoke Revalidate = %v, want ErrDenied", h.Name, err)
+		}
+
+		// Direction B (reverse): Tx1 holds uncommitted RevokeWithReason (X-lock) -> Tx2 Revalidate(LockRow:true) blocks until Tx1 commits -> immediately gets ErrDenied.
+		lockKeyB, err := cbSvc.Create(noMail1Ctx, polMgr.Authorizer(), apikey.CreateRequest{
+			Name:        "port-lock-rev",
+			Permissions: []string{"books.read"},
+		})
+		if err != nil {
+			t.Fatalf("[%s] cbSvc.Create(lockKeyB): %v", h.Name, err)
+		}
+		revLocked := make(chan struct{})
+		releaseRev := make(chan struct{})
+		revTxDone := make(chan error, 1)
+		go func() {
+			revTxDone <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				if err := akStore.RevokeWithReason(txCtx, tenantRef, lockKeyB.Key.ID, "barrier-rev", time.Now().UTC()); err != nil {
+					close(revLocked)
+					return err
+				}
+				close(revLocked)
+				<-releaseRev
+				return nil
+			})
+		}()
+		<-revLocked
+		revalTxDone := make(chan error, 1)
+		go func() {
+			revalTxDone <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				_, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+					Target:     tenantRef,
+					KeyID:      lockKeyB.Key.ID,
+					Permission: "books.read",
+					LockRow:    true,
+				}, apikey.AuthorizerConfig{Restrictions: cbRestrictions})
+				return err
+			})
+		}()
+		//archguard:allow-test-wait reason=verify concurrent SQL FOR SHARE Revalidate blocks while RevokeWithReason holds uncommitted row X-lock
+		select {
+		case err := <-revalTxDone:
+			close(releaseRev)
+			t.Fatalf("[%s] AK-011 reverse violation: Revalidate(LockRow:true) did not block on uncommitted Revoke (err=%v)", h.Name, err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		close(releaseRev)
+		if err := <-revTxDone; err != nil {
+			t.Fatalf("[%s] AK-011 reverse Revoke Tx1 failed: %v", h.Name, err)
+		}
+		if err := <-revalTxDone; !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("[%s] AK-011 reverse Revalidate Tx2 after commit = %v, want ErrDenied", h.Name, err)
+		}
+	}
+
 	// Remove creator's Allow grant (set to Abstain) -> immediately denied without writing any Deny!
 	_ = polStore.SetGrant(ctx, policy.Grant{
 		Scope: tenantRef, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(noMail1P),

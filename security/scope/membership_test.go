@@ -44,18 +44,18 @@ func TestRegistryAndTenantProviderCheckMembership(t *testing.T) {
 	t1 := ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
 	org1 := ScopeRef{TenantID: "t1", Kind: "org.organization", ID: "org-1"}
 
-	// TenantScopeProvider.CheckMembership succeeds for valid tenant & principal.
-	if rev, err := reg.CheckMembership(ctx, alice, t1); err != nil || rev != "tenant-v1" {
-		t.Fatalf("CheckMembership(tenant) = (%q, %v)", rev, err)
+	// TenantScopeProvider carries no tenancy.Authority projection, so Registry.CheckMembership MUST fail closed.
+	if _, err := reg.CheckMembership(ctx, alice, t1); !errors.Is(err, ErrAuthorityUnavailable) {
+		t.Fatalf("CheckMembership(TenantScopeProvider) = %v, want ErrAuthorityUnavailable", err)
 	}
 	// Org provider implementing MembershipChecker succeeds.
 	if rev, err := reg.CheckMembership(ctx, alice, org1); err != nil || rev != "org-rev-1" {
 		t.Fatalf("CheckMembership(org) = (%q, %v)", rev, err)
 	}
-	// Empty revision fails closed with ErrAuthorityUnavailable.
-	orgProv.rev = ""
+	// Empty or whitespace-only revision fails closed with ErrAuthorityUnavailable.
+	orgProv.rev = "   "
 	if _, err := reg.CheckMembership(ctx, alice, org1); !errors.Is(err, ErrAuthorityUnavailable) {
-		t.Fatalf("empty rev err = %v, want ErrAuthorityUnavailable", err)
+		t.Fatalf("blank rev err = %v, want ErrAuthorityUnavailable", err)
 	}
 	// Propagated error from provider.
 	orgProv.err = ErrDenied
@@ -83,12 +83,5 @@ func TestRegistryAndTenantProviderCheckMembership(t *testing.T) {
 	}
 	if _, err := reg.CheckMembership(ctx, PrincipalRef{Kind: "bad", ID: "x"}, t1); !errors.Is(err, ErrDenied) {
 		t.Fatalf("bad principal kind err = %v, want ErrDenied", err)
-	}
-	// TenantScopeProvider direct edge cases.
-	if _, err := (TenantScopeProvider{}).CheckMembership(ctx, alice, t1); !errors.Is(err, ErrDenied) {
-		t.Fatalf("nil Identity err = %v, want ErrDenied", err)
-	}
-	if _, err := tenantProv.CheckMembership(ctx, PrincipalRef{Kind: "user", ID: " "}, t1); !errors.Is(err, ErrDenied) {
-		t.Fatalf("blank principal err = %v, want ErrDenied", err)
 	}
 }

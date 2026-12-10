@@ -259,6 +259,9 @@ func (s *Store) Get(ctx context.Context, target scope.ScopeRef, keyID string) (a
 // lock serialization on SQLite) so concurrent Revoke updates cannot race past
 // a final sensitive write.
 func (s *Store) GetForShare(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	if s == nil {
+		return apikey.APIKey{}, apikey.ErrInvalid
+	}
 	if err := uow.Check(ctx, true); err != nil {
 		return apikey.APIKey{}, err
 	}
