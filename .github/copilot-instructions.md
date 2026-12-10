@@ -1,6 +1,6 @@
 # Repository Instructions for GitHub Copilot
 
-Read [AGENTS.md](../AGENTS.md) before making changes. The rules below are **mandatory and non-negotiable**.
+Read [AGENTS.md](../AGENTS.md) and [panGOlin 工程品質與防回歸驗證規範](../design/panGOlin-framework_工程品質與防回歸驗證規範.md) before making changes. The rules below are **mandatory and non-negotiable**.
 
 ## Hard Rules: Fast Local Sanity Checks, Remote CI Verification, Immutable Releases
 

@@ -1,10 +1,25 @@
-## 變更摘要 / Summary
+## Contract impact
+- Affected invariant IDs:
+- Existing defect IDs / fixed baseline commit:
+- Operation / state transition / linearization point:
+- UOW resource / rollback-only / commit unknown:
+- External side effects / idempotency / recovery:
+- Tenant/scope/authority impact:
+- Migration / historical data / API compatibility:
 
-<!-- 簡述本次 PR 解決的問題與主要變更 -->
+## Verification
+- [ ] Reproduced in upstream test or explicitly classified as unconfirmed
+- [ ] Original regression test fails before fix (or documented equivalent)
+- [ ] Regression passes after fix
+- [ ] Neighboring invariants checked
+- [ ] Applicable store contract tests and real-service tests passed
+- [ ] Relevant deterministic concurrency/fault cases passed
+- [ ] Historical upgrade validated if applicable
+- [ ] API/docs/scaffold/runtime bundle synchronized if applicable
+- [ ] No weakened assertions, skipped required tests, or hidden failures
+- [ ] Independent review completed
 
-## 驗證項目 / Verification
-
-- [ ] 已執行 `python scripts/local_ci.py --mode fast`（含 Linux ext4 Docker）並通過
-- [ ] 若修改文件站或範例：已通過 `python scripts/local_ci.py --mode docs`
-- [ ] 若修改資料庫相關模組：已通過真實 PostgreSQL / MySQL / SQLite 整合測試（`--mode ci`）
-- [ ] 若新增或修改公開套件：未破壞 `tools/archguard` 與契約檢查
+## Evidence
+- Commit / environment / test commands / artifacts:
+- PASS / FAIL / NOT_RUN / BLOCKED / NOT_APPLICABLE / FLAKY:
+- Remaining risks and explicit limitations:
