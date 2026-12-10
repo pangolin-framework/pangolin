@@ -17,8 +17,10 @@ SET
 WHERE l.`issuer_url` = '';
 
 ALTER TABLE `pangolin_identity_oidc_links`
-  DROP PRIMARY KEY,
-  ADD PRIMARY KEY (`tenant_id`, `provider_id`, `provider_generation`, `external_subject`),
   ADD KEY `idx_identity_oidc_links_provider_gen` (`tenant_id`, `provider_id`, `provider_generation`);
+
+ALTER TABLE `pangolin_identity_oidc_links`
+  DROP PRIMARY KEY,
+  ADD PRIMARY KEY (`tenant_id`, `provider_id`, `provider_generation`, `external_subject`);
 -- +goose Down
 SELECT 1;

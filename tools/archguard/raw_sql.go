@@ -579,10 +579,11 @@ func sqlHasSoftDeletePredicateForTable(cleanedLowerSQL, table, softCol string) b
 	return matchedAny
 }
 
-// sqlHasSoftDeletePredicate verifies that softCol appears inside a WHERE or
-// JOIN ON predicate clause paired with a comparison / NULL check operator,
-// rather than merely in a SELECT column projection list, and that every
-// top-level OR disjunct of the WHERE clause retains a soft-delete filter.
+// sqlHasSoftDeletePredicate verifies that softCol appears inside a top-level
+// WHERE or JOIN ON predicate clause (after the outer FROM/UPDATE) paired with
+// an active-row comparison / NULL check operator, rather than in a SELECT
+// projection, string literal, or subquery, and that no top-level or parenthesized
+// OR tautology (such as `WHERE (deleted_at IS NULL OR 1=1)`) can bypass it.
 func sqlHasSoftDeletePredicate(cleanedLowerSQL, softCol string) bool {
 	colQ := regexp.QuoteMeta(softCol)
 	// Match optional alias/table prefix + optional quotes around softCol + active-row predicate.
@@ -591,55 +592,210 @@ func sqlHasSoftDeletePredicate(cleanedLowerSQL, softCol string) bool {
 	predPattern := `(?:(?:["` + "`" + `]?[a-z0-9_]+["` + "`" + `]?)\s*\.\s*)?["` + "`" + `]?` + colQ + `["` + "`" + `]?\s+(?:is\s+null|=|!=|<>|<|>|<=|>=|\bin\b)`
 	predRE := regexp.MustCompile(predPattern)
 
-	// Extract everything from the first WHERE (or JOIN ... ON) onward so SELECT
-	// projection columns before FROM/WHERE never satisfy the check.
-	whereIdx := findKeywordIndex(cleanedLowerSQL, "where")
-	onIdx := findKeywordIndex(cleanedLowerSQL, "on")
-	start := -1
-	if whereIdx >= 0 {
-		start = whereIdx
+	masked := maskSingleQuotedLiterals(cleanedLowerSQL)
+
+	// Locate the outer FROM or UPDATE clause at depth == 0 so SELECT-list
+	// subqueries (e.g. `SELECT (SELECT id FROM other WHERE deleted_at IS NULL) FROM orders`)
+	// cannot satisfy the outer table's soft-delete requirement.
+	fromIdx := findTopLevelKeywordFrom(masked, "from", 0)
+	updIdx := findTopLevelKeywordFrom(masked, "update", 0)
+	bodyStart := -1
+	if fromIdx >= 0 {
+		bodyStart = fromIdx + len("from")
 	}
-	if onIdx >= 0 && (start < 0 || onIdx < start) {
-		start = onIdx
+	if updIdx >= 0 && (bodyStart < 0 || updIdx < fromIdx) {
+		bodyStart = updIdx + len("update")
 	}
-	if start < 0 {
+	if bodyStart < 0 {
+		bodyStart = 0
+	}
+
+	whereIdx := findTopLevelKeywordFrom(masked, "where", bodyStart)
+	onIdx := findTopLevelKeywordFrom(masked, "on", bodyStart)
+	if whereIdx < 0 && onIdx < 0 {
 		return false
 	}
-	predicateRegion := cleanedLowerSQL[start:]
-	// If WHERE exists, verify every top-level OR branch of the WHERE predicate
-	// contains the soft-delete predicate so `WHERE deleted_at IS NULL OR 1=1` fails.
+
 	if whereIdx >= 0 {
-		whereClause := trimAfterWhereClause(cleanedLowerSQL[whereIdx+len("where"):])
-		orBranches := splitTopLevelKeyword(whereClause, "or")
-		if len(orBranches) > 1 {
-			allFiltered := true
-			for _, ob := range orBranches {
-				if predRE.FindStringIndex(ob) == nil {
-					allFiltered = false
-					break
-				}
-			}
-			if allFiltered {
-				return true
-			}
-			// Fall back to checking if an ON clause before WHERE already filtered it
-			// without a top-level OR bypass.
-			if onIdx >= 0 && onIdx < whereIdx {
-				onClause := cleanedLowerSQL[onIdx:whereIdx]
-				onOr := splitTopLevelKeyword(onClause, "or")
-				onOK := true
-				for _, ob := range onOr {
-					if predRE.FindStringIndex(ob) == nil {
-						onOK = false
-						break
-					}
-				}
-				return onOK
-			}
-			return false
+		whereClause := trimAfterWhereClause(masked[whereIdx+len("where"):])
+		if exprEnforcesSoftDelete(whereClause, predRE) {
+			return true
 		}
 	}
-	return predRE.FindStringIndex(predicateRegion) != nil
+	// Check top-level JOIN ... ON predicates (before WHERE, if present).
+	if onIdx >= 0 && (whereIdx < 0 || onIdx < whereIdx) {
+		end := len(masked)
+		if whereIdx >= 0 {
+			end = whereIdx
+		}
+		onRegion := masked[onIdx:end]
+		if onClausesEnforceSoftDelete(onRegion, predRE) {
+			return true
+		}
+	}
+	return false
+}
+
+// onClausesEnforceSoftDelete inspects each top-level JOIN ON clause in onRegion
+// and returns true if any ON predicate enforces soft-delete without an OR bypass.
+func onClausesEnforceSoftDelete(onRegion string, predRE *regexp.Regexp) bool {
+	pos := 0
+	for {
+		idx := findTopLevelKeywordFrom(onRegion, "on", pos)
+		if idx < 0 {
+			return false
+		}
+		clauseStart := idx + len("on")
+		clauseEnd := len(onRegion)
+		for _, kw := range []string{"join", "left", "right", "inner", "outer", "full", "cross", "group by", "order by", "limit", "having", "returning"} {
+			if k := findTopLevelKeywordFrom(onRegion, kw, clauseStart); k >= 0 && k < clauseEnd {
+				clauseEnd = k
+			}
+		}
+		if exprEnforcesSoftDelete(onRegion[clauseStart:clauseEnd], predRE) {
+			return true
+		}
+		pos = clauseEnd
+	}
+}
+
+// exprEnforcesSoftDelete recursively validates a masked SQL boolean expression:
+//   - Top-level OR requires EVERY disjunct to enforce soft-delete.
+//   - Top-level AND requires AT LEAST ONE conjunct to enforce soft-delete.
+//   - Wrapping parentheses are stripped iteratively before splitting.
+//   - Atomic terms only inspect top-level tokens outside nested parenthesized
+//     subqueries so `EXISTS (SELECT ... WHERE deleted_at IS NULL)` cannot pass.
+func exprEnforcesSoftDelete(expr string, predRE *regexp.Regexp) bool {
+	expr = stripOuterParens(expr)
+	if expr == "" {
+		return false
+	}
+	if orParts := splitTopLevelKeyword(expr, "or"); len(orParts) > 1 {
+		for _, p := range orParts {
+			if !exprEnforcesSoftDelete(p, predRE) {
+				return false
+			}
+		}
+		return true
+	}
+	if andParts := splitTopLevelKeyword(expr, "and"); len(andParts) > 1 {
+		for _, p := range andParts {
+			if exprEnforcesSoftDelete(p, predRE) {
+				return true
+			}
+		}
+		return false
+	}
+	return predRE.FindStringIndex(maskParenthesizedContent(expr)) != nil
+}
+
+// maskSingleQuotedLiterals replaces the contents of single-quoted SQL string
+// literals (handling SQL `”` escapes) with spaces while keeping string lengths
+// identical.
+func maskSingleQuotedLiterals(s string) string {
+	b := []byte(s)
+	inSingle := false
+	for i := 0; i < len(b); i++ {
+		if inSingle {
+			if b[i] == '\'' {
+				if i+1 < len(b) && b[i+1] == '\'' {
+					b[i] = ' '
+					b[i+1] = ' '
+					i++
+					continue
+				}
+				inSingle = false
+				continue
+			}
+			b[i] = ' '
+			continue
+		}
+		if b[i] == '\'' {
+			inSingle = true
+		}
+	}
+	return string(b)
+}
+
+// stripOuterParens removes matching outermost parentheses iteratively.
+func stripOuterParens(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+			return s
+		}
+		depth := 0
+		wrapsAll := true
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(s)-1 {
+					wrapsAll = false
+				}
+			}
+			if !wrapsAll {
+				break
+			}
+		}
+		if !wrapsAll || depth != 0 {
+			return s
+		}
+		s = s[1 : len(s)-1]
+	}
+}
+
+// maskParenthesizedContent blanks out characters inside nested `(...)` groups
+// so predicates inside subqueries (e.g., `EXISTS (SELECT ... WHERE deleted_at IS NULL)`)
+// do not match an outer table's atomic predicate, while `deleted_at IN (...)`
+// still retains its top-level `deleted_at in ()` prefix.
+func maskParenthesizedContent(s string) string {
+	b := []byte(s)
+	depth := 0
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth > 0 {
+				b[i] = ' '
+			}
+		}
+	}
+	return string(b)
+}
+
+func findTopLevelKeywordFrom(s, kw string, from int) int {
+	if from < 0 {
+		from = 0
+	}
+	depth := 0
+	kwLen := len(kw)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if i >= from && depth == 0 && i+kwLen <= len(s) && s[i:i+kwLen] == kw {
+				prevOK := i == 0 || !isIdentByte(s[i-1])
+				nextOK := i+kwLen == len(s) || !isIdentByte(s[i+kwLen])
+				if prevOK && nextOK {
+					return i
+				}
+			}
+		}
+	}
+	return -1
 }
 
 func trimAfterWhereClause(s string) string {
@@ -648,6 +804,10 @@ func trimAfterWhereClause(s string) string {
 	for i := 0; i < len(s); i++ {
 		if inSingle {
 			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
@@ -686,6 +846,10 @@ func splitTopLevelKeyword(s, kw string) []string {
 	for i := 0; i < len(s); i++ {
 		if inSingle {
 			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
@@ -717,13 +881,4 @@ func splitTopLevelKeyword(s, kw string) []string {
 
 func isIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-func findKeywordIndex(s, kw string) int {
-	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(kw) + `\b`)
-	loc := re.FindStringIndex(s)
-	if loc == nil {
-		return -1
-	}
-	return loc[0]
 }

@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,7 +103,7 @@ func newLocalTestIdP(t *testing.T, issuer, clientID, kid string, now func() time
 	return idp
 }
 
-func setupAuditOIDCEnv(t *testing.T, fk *clock.Fake, idpByIssuer map[string]*localTestIdP) (*oidc.Service, *oidc.DBStore, *modid.Service, *policy.MemoryGrantStore) {
+func setupAuditOIDCEnvWithState(t *testing.T, fk *clock.Fake, idpByIssuer map[string]*localTestIdP, stateStore oidc.StateStore) (*oidc.Service, *oidc.DBStore, *modid.Service, *policy.MemoryGrantStore) {
 	t.Helper()
 	ctx := context.Background()
 	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "oidc_audit.db"), MaxOpen: 2})
@@ -159,10 +161,11 @@ func setupAuditOIDCEnv(t *testing.T, fk *clock.Fake, idpByIssuer map[string]*loc
 	}
 	roleStore := policy.NewMemoryGrantStore()
 	svc, err := oidc.NewService(oidc.Config{
-		Store:     oidcStore,
-		Identity:  idSvc,
-		Encryptor: enc,
-		RoleStore: roleStore,
+		Store:      oidcStore,
+		StateStore: stateStore,
+		Identity:   idSvc,
+		Encryptor:  enc,
+		RoleStore:  roleStore,
 		HTTPClientForProvider: func(_ context.Context, p oidc.ProviderConfig) (*http.Client, error) {
 			idp, ok := idpByIssuer[p.IssuerURL]
 			if !ok {
@@ -177,6 +180,11 @@ func setupAuditOIDCEnv(t *testing.T, fk *clock.Fake, idpByIssuer map[string]*loc
 		t.Fatal(err)
 	}
 	return svc, oidcStore, idSvc, roleStore
+}
+
+func setupAuditOIDCEnv(t *testing.T, fk *clock.Fake, idpByIssuer map[string]*localTestIdP) (*oidc.Service, *oidc.DBStore, *modid.Service, *policy.MemoryGrantStore) {
+	t.Helper()
+	return setupAuditOIDCEnvWithState(t, fk, idpByIssuer, nil)
 }
 
 // D-08: Replacing IssuerURL on a provider with existing links MUST fail closed
@@ -506,5 +514,194 @@ func TestAuditD14OIDCMultiOriginRoleOwnership(t *testing.T) {
 		TenantID: "t1", LinkTicket: cbLong.LinkTicket, AccountID: acc.ID,
 	}); err != nil {
 		t.Fatalf("bind long provider ID = %v", err)
+	}
+
+	// P1-2: Two long provider IDs with identical 130-char prefix AND multi-byte
+	// UTF-8 suffix MUST hash to distinct, valid pure-ASCII origins <= MaxOriginLength
+	// so unbinding one never clears the other's roles.
+	sharedPrefix := "prov-" + strings.Repeat("a", 125)
+	longIDA := sharedPrefix + "-alpha-中文"
+	longIDB := sharedPrefix + "-beta-日本語"
+	for _, tc := range []struct {
+		id  string
+		idp *localTestIdP
+		sub string
+	}{
+		{longIDA, idpA, "sub-la"},
+		{longIDB, idpB, "sub-lb"},
+	} {
+		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+			TenantID: "t1", ID: tc.id, Name: tc.id, IssuerURL: tc.idp.issuer, ClientID: tc.idp.clientID,
+			ClientSecret: "s", RedirectURL: "http://127.0.0.1:8080/cb", Enabled: true,
+			GroupRoleMap: map[string]string{"g-view": "role-viewer"},
+		}); err != nil {
+			t.Fatalf("UpsertProvider %s: %v", tc.id, err)
+		}
+		cbL := login(tc.id, tc.idp, tc.sub, []string{"g-view"})
+		if _, err := svc.CompleteUnboundBindForAccount(ctx, oidc.BindRequest{
+			TenantID: "t1", LinkTicket: cbL.LinkTicket, AccountID: acc.ID,
+		}); err != nil {
+			t.Fatalf("bind %s: %v", tc.id, err)
+		}
+	}
+	assigns, err := roleStore.ListRoleAssignments(ctx, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenHashed := map[string]bool{}
+	for _, a := range assigns {
+		if len(a.Origin) > policy.MaxOriginLength {
+			t.Fatalf("origin %q exceeds MaxOriginLength", a.Origin)
+		}
+		if strings.Contains(a.Origin, ":sha256:") {
+			seenHashed[a.Origin] = true
+		}
+	}
+	if len(seenHashed) < 2 {
+		t.Fatalf("expected 2 distinct sha256-hashed origins for long provider IDs, got %v", seenHashed)
+	}
+	// Unbinding longIDA MUST leave longIDB's role-viewer intact!
+	if err := svc.UnbindAccountLink(ctx, "t1", acc.ID, longIDA, "sub-la"); err != nil {
+		t.Fatalf("UnbindAccountLink longIDA: %v", err)
+	}
+	rolesAfterUnbindA, err := roleStore.PrincipalRoleIDs(ctx, t1, principal)
+	if err != nil || !slices.Contains(rolesAfterUnbindA, "role-viewer") {
+		t.Fatalf("unbinding longIDA stripped longIDB role-viewer: %v (err=%v)", rolesAfterUnbindA, err)
+	}
+}
+
+// P1-1 & P1-3: Strict fail-closed ticket validation (missing generation/issuer/clientID
+// MUST be rejected) and historical-generation unbinding after RotateProviderTrust.
+func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
+	ctx := context.Background()
+	fk := clock.NewFake(clock.SentinelTime)
+	idpA := newLocalTestIdP(t, "http://127.0.0.1:9011", "client-a", "kid-a", fk.Now)
+	idpB := newLocalTestIdP(t, "http://127.0.0.1:9012", "client-b", "kid-b", fk.Now)
+	idpC := newLocalTestIdP(t, "http://127.0.0.1:9013", "client-c", "kid-c", fk.Now)
+
+	stateSt := newCustomStateStore()
+	svc, _, idSvc, roleStore := setupAuditOIDCEnvWithState(t, fk, map[string]*localTestIdP{
+		idpA.issuer: idpA,
+		idpB.issuer: idpB,
+		idpC.issuer: idpC,
+	}, stateSt)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	_, _ = roleStore.CreateRole(ctx, policy.Role{Scope: t1, ID: "role-g1", Name: "G1"})
+	_, _ = roleStore.CreateRole(ctx, policy.Role{Scope: t1, ID: "role-g2", Name: "G2"})
+
+	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		TenantID: "t1", ID: "corp", Name: "Corp", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
+		ClientSecret: "s1", RedirectURL: "http://127.0.0.1:8080/cb",
+		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
+		GroupRoleMap: map[string]string{"g1": "role-g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Username: "u1", Email: "u1@example.com", Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-1: Tickets missing ProviderGeneration, IssuerURL, or ClientID MUST be rejected!
+	incompleteTickets := []struct {
+		name string
+		t    oidc.LinkTicket
+	}{
+		{"zero-gen", oidc.LinkTicket{TenantID: "t1", ProviderID: "corp", ProviderGeneration: 0, IssuerURL: idpA.issuer, ClientID: idpA.clientID, Subject: "s", Email: "u1@example.com", EmailVerified: true, ExpiresAt: fk.Now().Add(time.Hour)}},
+		{"empty-issuer", oidc.LinkTicket{TenantID: "t1", ProviderID: "corp", ProviderGeneration: 1, IssuerURL: "", ClientID: idpA.clientID, Subject: "s", Email: "u1@example.com", EmailVerified: true, ExpiresAt: fk.Now().Add(time.Hour)}},
+		{"empty-client", oidc.LinkTicket{TenantID: "t1", ProviderID: "corp", ProviderGeneration: 1, IssuerURL: idpA.issuer, ClientID: "", Subject: "s", Email: "u1@example.com", EmailVerified: true, ExpiresAt: fk.Now().Add(time.Hour)}},
+	}
+	for _, tc := range incompleteTickets {
+		tok := "bad_" + tc.name
+		_ = stateSt.PutTicket(ctx, tok, tc.t)
+		if _, err := svc.CompleteUnboundCreate(ctx, "t1", tok, "new_"+tc.name, "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrTicketInvalid) {
+			t.Fatalf("Create with %s ticket = %v, want ErrTicketInvalid", tc.name, err)
+		}
+		if _, err := svc.CompleteUnboundBindForAccount(ctx, oidc.BindRequest{
+			TenantID: "t1", LinkTicket: tok, AccountID: acc.ID,
+		}); !errors.Is(err, oidc.ErrTicketInvalid) {
+			t.Fatalf("Bind with %s ticket = %v, want ErrTicketInvalid", tc.name, err)
+		}
+	}
+
+	// P1-3: Bind gen 1 link -> rotate to gen 2 -> UnbindAccountLink unbinds sole historical gen 1 link & revokes role-g1!
+	loginBind := func(idp *localTestIdP, sub string, groups []string) {
+		start, err := svc.BeginAuth(ctx, "t1", "corp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, _ := url.Parse(start.AuthURL)
+		idp.nextNonce = u.Query().Get("nonce")
+		idp.nextSub = sub
+		idp.nextEmail = "u1@example.com"
+		idp.nextGroups = groups
+		cb, err := svc.HandleCallback(ctx, "t1", "corp", start.State, "code", "1.1.1.1", "ua")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.CompleteUnboundBindForAccount(ctx, oidc.BindRequest{
+			TenantID: "t1", LinkTicket: cb.LinkTicket, AccountID: acc.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loginBind(idpA, "sub-rot", []string{"g1"})
+	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+		TenantID: "t1", ID: "corp", Name: "Corp v2", IssuerURL: idpB.issuer, ClientID: idpB.clientID,
+		ClientSecret: "s2", RedirectURL: "http://127.0.0.1:8080/cb",
+		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
+		GroupRoleMap: map[string]string{"g2": "role-g2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Sole historical gen 1 link MUST be unbindable via UnbindAccountLink!
+	if err := svc.UnbindAccountLink(ctx, "t1", acc.ID, "corp", "sub-rot"); err != nil {
+		t.Fatalf("UnbindAccountLink historical gen1 = %v", err)
+	}
+	principal := scope.PrincipalRef{Kind: "user", ID: acc.ID}
+	if roles, err := roleStore.PrincipalRoleIDs(ctx, t1, principal); err != nil || len(roles) != 0 {
+		t.Fatalf("expected gen1 roles revoked after historical unbind, got %v (err=%v)", roles, err)
+	}
+	// Non-existent link still returns ErrLinkNotFound.
+	if err := svc.UnbindAccountLink(ctx, "t1", acc.ID, "corp", "sub-rot"); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("UnbindAccountLink missing = %v, want ErrLinkNotFound", err)
+	}
+
+	// Ambiguous multiple historical generations (gen 2 and gen 3, after rotating to gen 4):
+	loginBind(idpB, "sub-multi", []string{"g2"})
+	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+		TenantID: "t1", ID: "corp", Name: "Corp v3", IssuerURL: idpC.issuer, ClientID: idpC.clientID,
+		ClientSecret: "s3", RedirectURL: "http://127.0.0.1:8080/cb",
+		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
+		GroupRoleMap: map[string]string{"g1": "role-g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loginBind(idpC, "sub-multi", []string{"g1"})
+	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+		TenantID: "t1", ID: "corp", Name: "Corp v4", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
+		ClientSecret: "s4", RedirectURL: "http://127.0.0.1:8080/cb",
+		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.UnbindAccountLink(ctx, "t1", acc.ID, "corp", "sub-multi"); !errors.Is(err, oidc.ErrConflict) {
+		t.Fatalf("ambiguous historical UnbindAccountLink = %v, want ErrConflict", err)
+	}
+	// Validation errors on UnbindAccountLinkForGeneration.
+	if err := svc.UnbindAccountLinkForGeneration(ctx, "t1", acc.ID, "corp", 0, "sub-multi"); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("UnbindAccountLinkForGeneration gen=0 = %v, want ErrInvalid", err)
+	}
+	if err := svc.UnbindAccountLinkForGeneration(ctx, "t1", "other-acc", "corp", 2, "sub-multi"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("UnbindAccountLinkForGeneration wrong account = %v, want ErrDenied", err)
+	}
+	// Explicit generation unbind removes only gen 2 and its role-g2 while keeping gen 3's role-g1!
+	if err := svc.UnbindAccountLinkForGeneration(ctx, "t1", acc.ID, "corp", 2, "sub-multi"); err != nil {
+		t.Fatalf("UnbindAccountLinkForGeneration gen2 = %v", err)
+	}
+	if roles, err := roleStore.PrincipalRoleIDs(ctx, t1, principal); err != nil || len(roles) != 1 || roles[0] != "role-g1" {
+		t.Fatalf("after unbinding gen2, expected [role-g1], got %v (err=%v)", roles, err)
 	}
 }

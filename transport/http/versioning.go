@@ -94,21 +94,23 @@ type OpenAPIDocInfo struct {
 // Built-in endpoints registered via HandleUnversioned are never prefixed or
 // stamped with version/deprecation headers.
 type VersionedRouter struct {
-	mux         *http.ServeMux
-	groups      map[string]*VersionGroup
-	prefixes    map[string]string // normalized prefix -> version name
-	seenRoutes  map[string]bool   // "METHOD fullPath"
-	seenOpenAPI map[string]string // "version\x00METHOD\x00canonicalOpenAPIPath" -> "METHOD fullPath"
+	mux                 *http.ServeMux
+	groups              map[string]*VersionGroup
+	prefixes            map[string]string // normalized prefix -> version name
+	seenRoutes          map[string]bool   // "METHOD fullPath"
+	seenOpenAPI         map[string]string // "version\x00METHOD\x00canonicalOpenAPIPath" -> "METHOD fullPath"
+	seenOpenAPITemplate map[string]string // "version\x00canonicalOpenAPIPath" -> literal oaPath (OpenAPI 3.1.0 §4.7.9)
 }
 
 // NewVersionedRouter creates an empty VersionedRouter.
 func NewVersionedRouter() *VersionedRouter {
 	return &VersionedRouter{
-		mux:         http.NewServeMux(),
-		groups:      map[string]*VersionGroup{},
-		prefixes:    map[string]string{},
-		seenRoutes:  map[string]bool{},
-		seenOpenAPI: map[string]string{},
+		mux:                 http.NewServeMux(),
+		groups:              map[string]*VersionGroup{},
+		prefixes:            map[string]string{},
+		seenRoutes:          map[string]bool{},
+		seenOpenAPI:         map[string]string{},
+		seenOpenAPITemplate: map[string]string{},
 	}
 }
 
@@ -195,15 +197,50 @@ func openAPIPath(fullPath string) string {
 	return normalized
 }
 
+func validateOpenAPIPathTemplate(p string) error {
+	inBrace := false
+	start := 0
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '{':
+			if inBrace {
+				return fmt.Errorf("%w: nested brace in OpenAPI path %q", ErrInvalidVersion, p)
+			}
+			inBrace = true
+			start = i + 1
+		case '}':
+			if !inBrace {
+				return fmt.Errorf("%w: unmatched closing brace in OpenAPI path %q", ErrInvalidVersion, p)
+			}
+			name := p[start:i]
+			if name == "" || name == "$" || strings.HasSuffix(name, "...") || strings.ContainsAny(name, " \t/") {
+				return fmt.Errorf("%w: invalid OpenAPI path parameter %q in %q", ErrInvalidVersion, name, p)
+			}
+			inBrace = false
+		}
+	}
+	if inBrace {
+		return fmt.Errorf("%w: unclosed brace in OpenAPI path %q", ErrInvalidVersion, p)
+	}
+	return nil
+}
+
 func effectiveOpenAPIPath(fullPath, override string) (string, error) {
 	if strings.TrimSpace(override) != "" {
 		p := strings.TrimSpace(override)
 		if !strings.HasPrefix(p, "/") || hasInvalidPatternChars(p) {
 			return "", fmt.Errorf("%w: invalid OpenAPI path override %q", ErrInvalidVersion, override)
 		}
+		if err := validateOpenAPIPathTemplate(p); err != nil {
+			return "", err
+		}
 		return p, nil
 	}
-	return openAPIPath(fullPath), nil
+	oa := openAPIPath(fullPath)
+	if err := validateOpenAPIPathTemplate(oa); err != nil {
+		return "", err
+	}
+	return oa, nil
 }
 
 // openAPICanonicalKey replaces parameter names with "{}" so OpenAPI 3.1
@@ -563,15 +600,21 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 			rm.Deprecated = true
 		}
 	}
-	var oaKey string
+	var oaKey, tplKey, oaPath string
 	if !rm.ExcludeFromOpenAPI {
-		oaPath, err := effectiveOpenAPIPath(fullPath, rm.OpenAPIPath)
+		var err error
+		oaPath, err = effectiveOpenAPIPath(fullPath, rm.OpenAPIPath)
 		if err != nil {
 			return err
 		}
-		oaKey = g.version.Name + "\x00" + m + "\x00" + openAPICanonicalKey(oaPath)
+		canonical := openAPICanonicalKey(oaPath)
+		oaKey = g.version.Name + "\x00" + m + "\x00" + canonical
 		if prev, exists := g.router.seenOpenAPI[oaKey]; exists {
 			return fmt.Errorf("%w: OpenAPI path collision for %s %q (normalizes to %q, conflicts with %q); set RouteMeta.ExcludeFromOpenAPI or RouteMeta.OpenAPIPath", ErrInvalidVersion, m, fullPath, oaPath, prev)
+		}
+		tplKey = g.version.Name + "\x00" + canonical
+		if prevPath, exists := g.router.seenOpenAPITemplate[tplKey]; exists && prevPath != oaPath {
+			return fmt.Errorf("%w: OpenAPI path template collision for %s %q (normalizes to %q, conflicts with %q per OpenAPI 3.1.0 §4.7.9)", ErrInvalidVersion, m, fullPath, oaPath, prevPath)
 		}
 	}
 
@@ -587,6 +630,7 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 	g.router.seenRoutes[key] = true
 	if oaKey != "" {
 		g.router.seenOpenAPI[oaKey] = key
+		g.router.seenOpenAPITemplate[tplKey] = oaPath
 	}
 	g.routes = append(g.routes, VersionedRoute{
 		Version:  ver.Name,

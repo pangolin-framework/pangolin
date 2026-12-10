@@ -470,7 +470,11 @@ func (s *Store) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDel
 		return webhook.FinalizeDeliveryResult{}, webhook.ErrInvalid
 	}
 	switch params.Outcome {
-	case webhook.FinalizeSuccess, webhook.FinalizeFailure, webhook.FinalizeRetryOnly, webhook.FinalizeDeadNoBreak:
+	case webhook.FinalizeSuccess, webhook.FinalizeRetryOnly, webhook.FinalizeDeadNoBreak:
+	case webhook.FinalizeFailure:
+		if params.CircuitBreakerThreshold <= 0 {
+			return webhook.FinalizeDeliveryResult{}, webhook.ErrInvalid
+		}
 	default:
 		return webhook.FinalizeDeliveryResult{}, webhook.ErrInvalid
 	}
@@ -533,7 +537,10 @@ func (s *Store) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDel
 					return webhook.FinalizeDeliveryResult{}, err
 				}
 			} else {
-				wasActive, _ := dbport.ParseBool(rawActive)
+				wasActive, err := dbport.ParseBool(rawActive)
+				if err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
 				// Order SET clauses (disabled_reason -> active -> consecutive_failures) so
 				// MySQL left-to-right SET evaluation matches PostgreSQL and SQLite identically.
 				qUpd := fmt.Sprintf(
@@ -557,7 +564,10 @@ func (s *Store) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDel
 				if err := r.queryRow(ctx, qSel, del.TenantID, del.ScopeKind, del.ScopeID, del.SubscriptionID).Scan(&rawAfter, &afterFailures); err != nil {
 					return webhook.FinalizeDeliveryResult{}, err
 				}
-				nowActive, _ := dbport.ParseBool(rawAfter)
+				nowActive, err := dbport.ParseBool(rawAfter)
+				if err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
 				res.SubActive = nowActive
 				res.CircuitOpened = wasActive && !nowActive
 			}
@@ -636,11 +646,19 @@ func (s *Store) RenewDeliveryLease(ctx context.Context, id, leaseToken string, n
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(leaseToken) == "" || !leaseUntil.After(now) {
 		return webhook.ErrInvalid
 	}
-	r, _, err := s.runner(ctx)
+	r, inUOW, err := s.runner(ctx)
 	if err != nil {
 		return err
 	}
-	return s.renewDeliveryLeaseWith(ctx, r, id, leaseToken, now, leaseUntil)
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.renewDeliveryLeaseWith(ctx, r, id, leaseToken, now, leaseUntil)
+	}
+	return s.withWriteTx(ctx, func(txRunner sqlRunner) error {
+		return s.renewDeliveryLeaseWith(ctx, txRunner, id, leaseToken, now, leaseUntil)
+	})
 }
 
 func (s *Store) renewDeliveryLeaseWith(ctx context.Context, r sqlRunner, id, leaseToken string, now, leaseUntil time.Time) error {
@@ -658,11 +676,15 @@ func (s *Store) renewDeliveryLeaseWith(ctx context.Context, r sqlRunner, id, lea
 	if aff == 0 {
 		// Under MySQL clientFoundRows=false, renewing with an identical lease_until
 		// reports 0 affected rows even when the lease is actively held. Verify the
-		// live row state and expiry before declaring ErrLeaseLost.
+		// live row state and expiry with a locking current read (FOR UPDATE) before
+		// declaring ErrLeaseLost.
 		sel := fmt.Sprintf(
 			"SELECT status, lease_token, lease_until FROM %s WHERE id = %s",
 			s.delTable(), d.Placeholder(1),
 		)
+		if d.Engine != dbport.EngineSQLite {
+			sel += " FOR UPDATE"
+		}
 		var (
 			status      string
 			curToken    string

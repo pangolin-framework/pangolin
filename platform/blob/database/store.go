@@ -17,6 +17,7 @@ import (
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/blob"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 //go:embed migrations_postgres/*.sql
@@ -122,6 +123,47 @@ func (s *Store) runner(ctx context.Context) (sqlRunner, error) {
 	return dbRunner{db: s.DB}, nil
 }
 
+func applyPostgresRLSScope(ctx context.Context, tx *sql.Tx) error {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil
+	}
+	_, err := tx.ExecContext(
+		ctx,
+		`SELECT set_config('pangolin.tenant_id',$1,true),set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`,
+		b.Ref.TenantID, b.Ref.Kind, b.Ref.ID,
+	)
+	return err
+}
+
+func (s *Store) withReadTx(ctx context.Context, fn func(r sqlRunner) error) error {
+	ex, err := dbport.Current(ctx)
+	if err == nil && ex != nil {
+		return fn(uowRunner{e: ex})
+	}
+	if err != nil && !errors.Is(err, uow.ErrRequired) {
+		return err
+	}
+	if s.Dialect.Effective().Engine == dbport.EnginePostgres {
+		if _, ok := scope.Current(ctx); ok {
+			//archguard:allow-raw-sql reason=infrastructure blob store standalone read transaction setting PostgreSQL FORCE RLS scope outside business UOW
+			tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if err := applyPostgresRLSScope(ctx, tx); err != nil {
+				return err
+			}
+			if err := fn(dbRunner{db: tx}); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+	}
+	return fn(dbRunner{db: s.DB})
+}
+
 func (s *Store) withWriteTx(ctx context.Context, fn func(r sqlRunner) error) error {
 	ex, err := dbport.Current(ctx)
 	if err == nil && ex != nil {
@@ -168,6 +210,11 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(r sqlRunner) error) err
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if s.Dialect.Effective().Engine == dbport.EnginePostgres {
+		if err := applyPostgresRLSScope(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if err := fn(dbRunner{db: tx}); err != nil {
 		return err
 	}
@@ -313,7 +360,12 @@ func (s *Store) RenewUploadLease(ctx context.Context, id, uploadToken string, no
 		}
 		if aff == 0 {
 			// Under MySQL clientFoundRows=false, renewing to the same timestamp reports 0 affected rows.
+			// Use a locking current read (FOR UPDATE) on PostgreSQL/MySQL so REPEATABLE READ
+			// never inspects a stale MVCC snapshot after concurrent expiry/takeover.
 			qSel := fmt.Sprintf("SELECT state, upload_token, upload_lease_until FROM %s WHERE id = %s", s.table(), d.Placeholder(1))
+			if d.Engine != dbport.EngineSQLite {
+				qSel += " FOR UPDATE"
+			}
 			var state, curTok string
 			var curLeaseRaw any
 			if err := r.queryRow(ctx, qSel, id).Scan(&state, &curTok, &curLeaseRaw); err != nil {
@@ -361,34 +413,35 @@ func (s *Store) CompleteUpload(ctx context.Context, id, uploadToken string, stag
 }
 
 func (s *Store) Commit(ctx context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (blob.Object, error) {
-	r, err := s.runner(ctx)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	d := s.Dialect.Effective()
-	ts := dbport.TimestampParam(d, committedAt.UTC())
-	q := fmt.Sprintf(
-		"UPDATE %s SET state = %s, expires_at = NULL, committed_at = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = %s AND (expires_at IS NULL OR expires_at > %s)",
-		s.table(),
-		d.Placeholder(1), d.Placeholder(2),
-		d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
-		d.Placeholder(8), d.Placeholder(9),
-	)
-	aff, err := r.exec(ctx, q, string(blob.StateCommitted), ts, id, container, tenantID, scopeKind, scopeID, string(blob.StateStaged), ts)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	obj, found, err := s.Get(ctx, id, container, tenantID, scopeKind, scopeID)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	if !found {
-		return blob.Object{}, blob.ErrNotFound
-	}
-	if aff == 0 {
-		return blob.Object{}, blob.ErrStateConflict
-	}
-	return obj, nil
+	var out blob.Object
+	err := s.withWriteTx(ctx, func(r sqlRunner) error {
+		d := s.Dialect.Effective()
+		ts := dbport.TimestampParam(d, committedAt.UTC())
+		q := fmt.Sprintf(
+			"UPDATE %s SET state = %s, expires_at = NULL, committed_at = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = %s AND (expires_at IS NULL OR expires_at > %s)",
+			s.table(),
+			d.Placeholder(1), d.Placeholder(2),
+			d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+			d.Placeholder(8), d.Placeholder(9),
+		)
+		aff, err := r.exec(ctx, q, string(blob.StateCommitted), ts, id, container, tenantID, scopeKind, scopeID, string(blob.StateStaged), ts)
+		if err != nil {
+			return err
+		}
+		obj, found, err := s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return blob.ErrNotFound
+		}
+		if aff == 0 {
+			return blob.ErrStateConflict
+		}
+		out = obj
+		return nil
+	})
+	return out, err
 }
 
 func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
@@ -410,11 +463,16 @@ func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantI
 }
 
 func (s *Store) Get(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
-	r, err := s.runner(ctx)
-	if err != nil {
-		return blob.Object{}, false, err
-	}
-	return s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+	var (
+		out   blob.Object
+		found bool
+	)
+	err := s.withReadTx(ctx, func(r sqlRunner) error {
+		var err error
+		out, found, err = s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+		return err
+	})
+	return out, found, err
 }
 
 func (s *Store) MarkDeleting(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, error) {
@@ -532,14 +590,12 @@ func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now time.Time
 }
 
 func (s *Store) DeleteRecord(ctx context.Context, id string) error {
-	r, err := s.runner(ctx)
-	if err != nil {
+	return s.withWriteTx(ctx, func(r sqlRunner) error {
+		d := s.Dialect.Effective()
+		q := fmt.Sprintf("DELETE FROM %s WHERE id = %s AND state = %s", s.table(), d.Placeholder(1), d.Placeholder(2))
+		_, err := r.exec(ctx, q, id, string(blob.StateDeleting))
 		return err
-	}
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf("DELETE FROM %s WHERE id = %s AND state = %s", s.table(), d.Placeholder(1), d.Placeholder(2))
-	_, err = r.exec(ctx, q, id, string(blob.StateDeleting))
-	return err
+	})
 }
 
 func (s *Store) ListOrphans(ctx context.Context, now time.Time, limit int) ([]blob.Object, error) {
@@ -571,45 +627,47 @@ func (s *Store) ListOrphans(ctx context.Context, now time.Time, limit int) ([]bl
 }
 
 func (s *Store) Usage(ctx context.Context, container, tenantID string) (blob.UsageSummary, error) {
-	r, err := s.runner(ctx)
-	if err != nil {
-		return blob.UsageSummary{}, err
-	}
-	d := s.Dialect.Effective()
-	var rows dbport.Rows
-	if d.Engine == dbport.EnginePostgres {
-		q := fmt.Sprintf(
-			"SELECT state, total_bytes, object_count FROM pangolin_blob.tenant_usage(%s, %s)",
-			d.Placeholder(1), d.Placeholder(2),
-		)
-		rows, err = r.query(ctx, q, container, tenantID)
-	} else {
-		q := fmt.Sprintf(
-			"SELECT state, COALESCE(SUM(size_bytes), 0), COUNT(*) FROM %s WHERE container = %s AND tenant_id = %s AND state IN (%s, %s, %s) GROUP BY state",
-			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
-		)
-		rows, err = r.query(ctx, q, container, tenantID, string(blob.StateCommitted), string(blob.StateStaged), string(blob.StateUploading))
-	}
-	if err != nil {
-		return blob.UsageSummary{}, err
-	}
-	defer rows.Close()
 	var u blob.UsageSummary
-	for rows.Next() {
-		var state string
-		var totalBytes, cnt int64
-		if err := rows.Scan(&state, &totalBytes, &cnt); err != nil {
-			return blob.UsageSummary{}, err
+	err := s.withReadTx(ctx, func(r sqlRunner) error {
+		d := s.Dialect.Effective()
+		var (
+			rows dbport.Rows
+			err  error
+		)
+		if d.Engine == dbport.EnginePostgres {
+			q := fmt.Sprintf(
+				"SELECT state, total_bytes, object_count FROM pangolin_blob.tenant_usage(%s, %s)",
+				d.Placeholder(1), d.Placeholder(2),
+			)
+			rows, err = r.query(ctx, q, container, tenantID)
+		} else {
+			q := fmt.Sprintf(
+				"SELECT state, COALESCE(SUM(size_bytes), 0), COUNT(*) FROM %s WHERE container = %s AND tenant_id = %s AND state IN (%s, %s, %s) GROUP BY state",
+				s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			)
+			rows, err = r.query(ctx, q, container, tenantID, string(blob.StateCommitted), string(blob.StateStaged), string(blob.StateUploading))
 		}
-		switch blob.State(state) {
-		case blob.StateCommitted:
-			u.CommittedBytes = totalBytes
-			u.ObjectCount = cnt
-		case blob.StateStaged, blob.StateUploading:
-			u.StagedBytes += totalBytes
+		if err != nil {
+			return err
 		}
-	}
-	return u, rows.Err()
+		defer rows.Close()
+		for rows.Next() {
+			var state string
+			var totalBytes, cnt int64
+			if err := rows.Scan(&state, &totalBytes, &cnt); err != nil {
+				return err
+			}
+			switch blob.State(state) {
+			case blob.StateCommitted:
+				u.CommittedBytes = totalBytes
+				u.ObjectCount = cnt
+			case blob.StateStaged, blob.StateUploading:
+				u.StagedBytes += totalBytes
+			}
+		}
+		return rows.Err()
+	})
+	return u, err
 }
 
 func scanObject(r dbport.Row) (blob.Object, error) {

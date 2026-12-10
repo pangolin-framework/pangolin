@@ -2,9 +2,14 @@ package database_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +18,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/blob"
 	blobdb "github.com/pangolin-framework/pangolin/platform/blob/database"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 func TestSQLiteBlobStore(t *testing.T) {
@@ -269,5 +275,188 @@ func TestSQLiteBlobStore(t *testing.T) {
 	}
 	if err := pgSt.ReserveAndInsertUploading(ctx, qObj1, 100); err == nil {
 		t.Fatal("expected error on closed non-SQLite DB")
+	}
+}
+
+type blobCaptureRec struct {
+	mu      sync.Mutex
+	queries []string
+	args    [][]driver.NamedValue
+	txOpts  []driver.TxOptions
+}
+
+func (r *blobCaptureRec) record(q string, args []driver.NamedValue) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.queries = append(r.queries, q)
+	cp := make([]driver.NamedValue, len(args))
+	copy(cp, args)
+	r.args = append(r.args, cp)
+}
+
+func (r *blobCaptureRec) snapshot() ([]string, [][]driver.NamedValue, []driver.TxOptions) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	q := append([]string(nil), r.queries...)
+	a := append([][]driver.NamedValue(nil), r.args...)
+	o := append([]driver.TxOptions(nil), r.txOpts...)
+	return q, a, o
+}
+
+func (r *blobCaptureRec) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.queries = nil
+	r.args = nil
+	r.txOpts = nil
+}
+
+type blobCaptureConnector struct {
+	rec     *blobCaptureRec
+	execAff int64
+	execErr error
+}
+
+func (c *blobCaptureConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blobCaptureConn{rec: c.rec, execAff: c.execAff, execErr: c.execErr}, nil
+}
+func (c *blobCaptureConnector) Driver() driver.Driver { return nil }
+
+type blobCaptureConn struct {
+	rec     *blobCaptureRec
+	execAff int64
+	execErr error
+}
+
+func (c *blobCaptureConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not used") }
+func (c *blobCaptureConn) Close() error                        { return nil }
+func (c *blobCaptureConn) Begin() (driver.Tx, error)           { return blobCaptureTx{}, nil }
+func (c *blobCaptureConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.rec.mu.Lock()
+	c.rec.txOpts = append(c.rec.txOpts, opts)
+	c.rec.mu.Unlock()
+	return blobCaptureTx{}, nil
+}
+func (c *blobCaptureConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.rec.record(query, args)
+	if c.execErr != nil && strings.Contains(query, "set_config") {
+		return nil, c.execErr
+	}
+	return driver.RowsAffected(c.execAff), nil
+}
+func (c *blobCaptureConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.rec.record(query, args)
+	return &blobEmptyRows{}, nil
+}
+
+type blobCaptureTx struct{}
+
+func (blobCaptureTx) Commit() error   { return nil }
+func (blobCaptureTx) Rollback() error { return nil }
+
+type blobEmptyRows struct{}
+
+func (r *blobEmptyRows) Columns() []string         { return []string{"c1", "c2", "c3"} }
+func (r *blobEmptyRows) Close() error              { return nil }
+func (r *blobEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+type blobScopeProv struct{}
+
+func (blobScopeProv) Kinds() []string { return []string{"tenant", "org.organization"} }
+func (blobScopeProv) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "1"}, nil
+}
+func (blobScopeProv) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+// P0-1 & P0-2: Verify PostgreSQL standalone withWriteTx/withReadTx issue
+// transaction-local set_config when scope.Current(ctx) is present (and skip
+// set_config for background worker calls without scope), and verify PG/MySQL
+// RenewUploadLease fallback SELECT uses FOR UPDATE.
+func TestAuditRound1PostgresRLSSetConfigAndLockingReads(t *testing.T) {
+	rec := &blobCaptureRec{}
+	db := sql.OpenDB(&blobCaptureConnector{rec: rec, execAff: 0})
+	defer db.Close()
+
+	pgSt, err := blobdb.NewStore(db, dbport.PostgresDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, "t-rls", true
+	}, blobScopeProv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedCtx, err := sr.Bind(context.Background(), scope.ScopeRef{TenantID: "t-rls", Kind: "org.organization", ID: "org-9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1. Standalone write (RenewUploadLease with aff=0) on PG sets transaction-local RLS scope AND runs SELECT ... FOR UPDATE!
+	_ = pgSt.RenewUploadLease(scopedCtx, "up-rls", "tok-1", now, now.Add(time.Minute))
+	qs, args, opts := rec.snapshot()
+	if len(opts) != 1 || opts[0].ReadOnly {
+		t.Fatalf("expected 1 read-write tx, got %+v", opts)
+	}
+	if len(qs) < 3 || !strings.Contains(qs[0], "set_config('pangolin.tenant_id'") || !strings.Contains(qs[0], "app.scope_id") {
+		t.Fatalf("first query in PG withWriteTx MUST set RLS config, got %q", qs)
+	}
+	if len(args[0]) != 3 || args[0][0].Value != "t-rls" || args[0][1].Value != "org.organization" || args[0][2].Value != "org-9" {
+		t.Fatalf("unexpected set_config args: %+v", args[0])
+	}
+	if !strings.Contains(qs[2], "FOR UPDATE") {
+		t.Fatalf("PG RenewUploadLease fallback SELECT MUST include FOR UPDATE, got %q", qs[2])
+	}
+
+	// 2. Standalone reads (Get & Usage) on PG WITH scope open ReadOnly tx and set RLS config!
+	rec.reset()
+	_, _, _ = pgSt.Get(scopedCtx, "id1", "docs", "t-rls", "org.organization", "org-9")
+	qs, _, opts = rec.snapshot()
+	if len(opts) != 1 || !opts[0].ReadOnly {
+		t.Fatalf("PG Get with scope expected 1 ReadOnly tx, got %+v", opts)
+	}
+	if len(qs) < 2 || !strings.Contains(qs[0], "set_config('app.tenant_id'") {
+		t.Fatalf("PG Get missing set_config: %q", qs)
+	}
+
+	rec.reset()
+	_, _ = pgSt.Usage(scopedCtx, "docs", "t-rls")
+	qs, _, opts = rec.snapshot()
+	if len(opts) != 1 || !opts[0].ReadOnly {
+		t.Fatalf("PG Usage with scope expected 1 ReadOnly tx, got %+v", opts)
+	}
+	if len(qs) < 2 || !strings.Contains(qs[0], "set_config('app.tenant_id'") || !strings.Contains(qs[1], "pangolin_blob.tenant_usage") {
+		t.Fatalf("PG Usage queries = %q", qs)
+	}
+
+	// 3. Worker call WITHOUT scope skips set_config cleanly!
+	rec.reset()
+	_ = pgSt.DeleteRecord(context.Background(), "id-worker")
+	qs, _, _ = rec.snapshot()
+	for _, q := range qs {
+		if strings.Contains(q, "set_config") {
+			t.Fatalf("unscoped worker call must NOT issue set_config, got %q", qs)
+		}
+	}
+
+	// 4. Error from set_config aborts transaction cleanly in both withReadTx and withWriteTx.
+	errDB := sql.OpenDB(&blobCaptureConnector{rec: &blobCaptureRec{}, execErr: errors.New("rls set_config failed")})
+	defer errDB.Close()
+	errPG, _ := blobdb.NewStore(errDB, dbport.PostgresDialect)
+	if _, _, err := errPG.Get(scopedCtx, "id1", "docs", "t-rls", "org.organization", "org-9"); err == nil {
+		t.Fatal("expected error when set_config fails in withReadTx")
+	}
+	if err := errPG.DeleteRecord(scopedCtx, "id1"); err == nil {
+		t.Fatal("expected error when set_config fails in withWriteTx")
+	}
+
+	// 5. MySQL RenewUploadLease fallback SELECT also includes FOR UPDATE!
+	rec.reset()
+	mySt, _ := blobdb.NewStore(db, dbport.MySQLDialect)
+	_ = mySt.RenewUploadLease(context.Background(), "up-my", "tok-1", now, now.Add(time.Minute))
+	qs, _, _ = rec.snapshot()
+	if len(qs) < 2 || !strings.Contains(qs[1], "FOR UPDATE") {
+		t.Fatalf("MySQL RenewUploadLease fallback SELECT MUST include FOR UPDATE, got %q", qs)
 	}
 }

@@ -297,3 +297,124 @@ func TestAuditD03QuotaFeatureRequiresChecker(t *testing.T) {
 		t.Fatalf("Register with QuotaFeature and nil QuotaChecker = %v, want ErrInvalid", err)
 	}
 }
+
+type renewCountingStore struct {
+	blob.MetadataStore
+	mu         sync.Mutex
+	renewCalls int
+	renewCh    chan struct{}
+}
+
+func (s *renewCountingStore) RenewUploadLease(ctx context.Context, id, uploadToken string, now, leaseUntil time.Time) error {
+	err := s.MetadataStore.RenewUploadLease(ctx, id, uploadToken, now, leaseUntil)
+	s.mu.Lock()
+	s.renewCalls++
+	s.mu.Unlock()
+	select {
+	case s.renewCh <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+type deadlineInspectProvider struct {
+	*blob.MemoryProvider
+	putErr       error
+	mu           sync.Mutex
+	hasDeadline  bool
+	deleteCalled bool
+}
+
+func (p *deadlineInspectProvider) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error {
+	if p.putErr != nil {
+		return p.putErr
+	}
+	return p.MemoryProvider.Put(ctx, key, r, size, contentType)
+}
+
+func (p *deadlineInspectProvider) Delete(ctx context.Context, key string) error {
+	p.mu.Lock()
+	p.deleteCalled = true
+	_, p.hasDeadline = ctx.Deadline()
+	p.mu.Unlock()
+	return p.MemoryProvider.Delete(ctx, key)
+}
+
+// P1-5: Verify Stage renews upload leases during slow Put using injectable
+// TimerClock, cleanup contexts carry bounded deadlines, and MemoryMetadataStore
+// clears UploadToken/UploadLeaseUntil on MarkDeleting.
+func TestAuditRound1BlobStageRenewalAndCleanupTimeout(t *testing.T) {
+	fk := clock.NewFake(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prov := newBarrierPutProvider()
+	mem := blob.NewMemoryMetadataStore()
+	counting := &renewCountingStore{MetadataStore: mem, renewCh: make(chan struct{}, 8)}
+	reg, err := blob.NewRegistry(prov, counting, blob.WithClock(fk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(blob.ContainerConfig{
+		Name:        "slow",
+		UploadLease: 2 * time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := reg.Container("slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := tenantScope(t, "t1")
+
+	done := make(chan error, 1)
+	go func() {
+		_, serr := c.Stage(ctx, "big.bin", "application/octet-stream", bytes.NewReader([]byte("payload")))
+		done <- serr
+	}()
+	<-prov.putEntered
+	// Advance fake clock past uploadLease/2 (1m) and verify lease renewal triggers!
+	fk.Advance(65 * time.Second)
+	select {
+	case <-counting.renewCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected RenewUploadLease to fire during slow Put")
+	}
+	close(prov.putRelease)
+	if err := <-done; err != nil {
+		t.Fatalf("Stage after lease renewal failed: %v", err)
+	}
+	counting.mu.Lock()
+	calls := counting.renewCalls
+	counting.mu.Unlock()
+	if calls < 1 {
+		t.Fatalf("expected >= 1 RenewUploadLease call, got %d", calls)
+	}
+
+	// Verify cleanup context on Put error has a bounded deadline.
+	failProv := &deadlineInspectProvider{MemoryProvider: blob.NewMemoryProvider(), putErr: errors.New("s3 timeout")}
+	regFail, _ := blob.NewRegistry(failProv, blob.NewMemoryMetadataStore(), blob.WithClock(fk))
+	cFail, _ := regFail.Container("failc")
+	if _, err := cFail.Stage(ctx, "x.bin", "application/octet-stream", bytes.NewReader([]byte("x"))); err == nil {
+		t.Fatal("expected Put error")
+	}
+	failProv.mu.Lock()
+	if !failProv.deleteCalled || !failProv.hasDeadline {
+		t.Fatalf("cleanup Delete must use bounded deadline context: called=%v hasDeadline=%v", failProv.deleteCalled, failProv.hasDeadline)
+	}
+	failProv.mu.Unlock()
+
+	// Verify MemoryMetadataStore.MarkDeleting clears UploadToken and UploadLeaseUntil.
+	now := fk.Now()
+	lu := now.Add(time.Minute)
+	if err := mem.ReserveAndInsertUploading(ctx, blob.Object{
+		ID: "clear-tok", Container: "slow", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		State: blob.StateUploading, UploadToken: "tok-clear", UploadLeaseUntil: &lu, SizeBytes: 4,
+	}, -1); err != nil {
+		t.Fatal(err)
+	}
+	marked, err := mem.MarkDeleting(ctx, "clear-tok", "slow", "t1", "tenant", "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if marked.UploadToken != "" || marked.UploadLeaseUntil != nil {
+		t.Fatalf("MemoryMetadataStore.MarkDeleting did not clear upload lease fields: %+v", marked)
+	}
+}

@@ -511,13 +511,16 @@ func TestOIDCUnboundCreatePendingCommitsInsideOuterUOW(t *testing.T) {
 
 	ticket := "olt_uow_pending_r15"
 	if err := stateStore.PutTicket(ctx, ticket, oidc.LinkTicket{
-		TenantID:      "t1",
-		ProviderID:    "idp-appr",
-		Subject:       "sub-uow-r15",
-		Email:         "uow-r15@example.com",
-		EmailVerified: true,
-		DisplayName:   "UOW Pending User",
-		ExpiresAt:     now.Add(10 * time.Minute),
+		TenantID:           "t1",
+		ProviderID:         "idp-appr",
+		ProviderGeneration: 1,
+		IssuerURL:          "https://idp.test",
+		ClientID:           "c1",
+		Subject:            "sub-uow-r15",
+		Email:              "uow-r15@example.com",
+		EmailVerified:      true,
+		DisplayName:        "UOW Pending User",
+		ExpiresAt:          now.Add(10 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -514,15 +514,47 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 		return Object{}, err
 	}
 
-	if err := c.provider.Put(ctx, storageKey, bytes.NewReader(buf.Bytes()), n, contentType); err != nil {
-		cleanCtx := context.WithoutCancel(ctx)
+	const stageCleanupTimeout = 10 * time.Second
+	uploadLease := c.cfg.effectiveUploadLease()
+	putErr := func() error {
+		stopRenew := make(chan struct{})
+		var renewWG sync.WaitGroup
+		if interval := uploadLease / 2; interval > 0 {
+			tc := clock.EffectiveTimer(c.registry.clock)
+			ticker := tc.NewTicker(interval)
+			renewWG.Add(1)
+			go func() {
+				defer renewWG.Done()
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopRenew:
+						return
+					case <-ctx.Done():
+						return
+					case <-ticker.C():
+						renewNow := c.registry.now().UTC()
+						_ = c.registry.store.RenewUploadLease(ctx, obj.ID, uploadToken, renewNow, renewNow.Add(uploadLease))
+					}
+				}
+			}()
+		}
+		defer func() {
+			close(stopRenew)
+			renewWG.Wait()
+		}()
+		return c.provider.Put(ctx, storageKey, bytes.NewReader(buf.Bytes()), n, contentType)
+	}()
+	if putErr != nil {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stageCleanupTimeout)
 		delErr := c.provider.Delete(cleanCtx, storageKey)
 		if _, merr := c.registry.store.MarkDeleting(cleanCtx, obj.ID, c.cfg.Name, tenantID, scopeKind, scopeID); merr == nil {
 			if delErr == nil || errors.Is(delErr, ErrNotFound) {
 				_ = c.registry.store.DeleteRecord(cleanCtx, obj.ID)
 			}
 		}
-		return Object{}, err
+		cancel()
+		return Object{}, putErr
 	}
 
 	// Atomically promote StateUploading -> StateStaged under uploadToken fencing.
@@ -530,8 +562,9 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	// late-arriving physical bytes immediately and fail closed.
 	stagedExp := c.registry.now().UTC().Add(c.cfg.effectiveStagingTTL())
 	if err := c.registry.store.CompleteUpload(ctx, obj.ID, uploadToken, stagedExp); err != nil {
-		cleanCtx := context.WithoutCancel(ctx)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stageCleanupTimeout)
 		_ = c.provider.Delete(cleanCtx, storageKey)
+		cancel()
 		return Object{}, err
 	}
 	obj.State = StateStaged
@@ -867,6 +900,8 @@ func (m *MemoryMetadataStore) MarkDeleting(_ context.Context, id, container, ten
 		return Object{}, ErrNotFound
 	}
 	obj.State = StateDeleting
+	obj.UploadToken = ""
+	obj.UploadLeaseUntil = nil
 	m.objects[id] = obj
 	return obj, nil
 }
@@ -882,6 +917,8 @@ func (m *MemoryMetadataStore) MarkDeletingIfCommitted(_ context.Context, id, con
 		return Object{}, ErrStateConflict
 	}
 	obj.State = StateDeleting
+	obj.UploadToken = ""
+	obj.UploadLeaseUntil = nil
 	m.objects[id] = obj
 	return obj, nil
 }

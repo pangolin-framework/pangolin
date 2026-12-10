@@ -559,8 +559,9 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	}
 	customSt.peekErr = nil
 	_ = customSt.PutTicket(ctx, "t", oidc.LinkTicket{
-		TenantID: "t1", ProviderID: "p-auto", ProviderGeneration: 1, Subject: "s-err",
-		Groups: []string{"eng"}, ExpiresAt: now.Add(time.Hour),
+		TenantID: "t1", ProviderID: "p-auto", ProviderGeneration: 1,
+		IssuerURL: "https://idp.test", ClientID: "client-1",
+		Subject: "s-err", Groups: []string{"eng"}, ExpiresAt: now.Add(time.Hour),
 	})
 	customSt.takeErr = boom
 	if _, err := svc.HandleCallback(ctx, "t1", "p-auto", "s", "c", "", ""); !errors.Is(err, boom) {

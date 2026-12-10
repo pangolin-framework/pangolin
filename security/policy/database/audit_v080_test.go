@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -159,6 +160,59 @@ func TestAuditD14RoleAssignmentMultiOriginOwnership(t *testing.T) {
 		return nil
 	}); !errors.Is(uerr, uow.ErrRollbackOnly) {
 		t.Fatalf("SyncOriginRoles missing role in UOW = %v, want ErrRollbackOnly", uerr)
+	}
+
+	// P2-1: Diff-based SyncOriginRoles preserves original AssignedAt for unchanged roles!
+	fk := clock.NewFake(time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	st.Clock = fk
+	if err := st.SyncOriginRoles(ctx, t1, alice, "oidc:diff", []string{"r-admin", "r-editor"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.ListRoleAssignments(ctx, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adminBefore time.Time
+	for _, a := range before {
+		if a.Origin == "oidc:diff" && a.RoleID == "r-admin" {
+			adminBefore = a.AssignedAt
+		}
+	}
+	if adminBefore.IsZero() {
+		t.Fatal("missing initial AssignedAt for oidc:diff r-admin")
+	}
+	// Advance clock by 2 hours, keep r-admin, drop r-editor, add r-viewer.
+	fk.Advance(2 * time.Hour)
+	if err := st.SyncOriginRoles(ctx, t1, alice, "oidc:diff", []string{"r-admin", "r-viewer"}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := st.ListRoleAssignments(ctx, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adminAfter, viewerAfter time.Time
+	var editorStillPresent bool
+	for _, a := range after {
+		if a.Origin != "oidc:diff" {
+			continue
+		}
+		switch a.RoleID {
+		case "r-admin":
+			adminAfter = a.AssignedAt
+		case "r-viewer":
+			viewerAfter = a.AssignedAt
+		case "r-editor":
+			editorStillPresent = true
+		}
+	}
+	if editorStillPresent {
+		t.Fatal("removed role r-editor still present under oidc:diff")
+	}
+	if !adminAfter.Equal(adminBefore) {
+		t.Fatalf("unchanged role r-admin AssignedAt mutated: before=%v after=%v", adminBefore, adminAfter)
+	}
+	if !viewerAfter.Equal(fk.Now()) {
+		t.Fatalf("newly added role r-viewer AssignedAt = %v, want %v", viewerAfter, fk.Now())
 	}
 }
 

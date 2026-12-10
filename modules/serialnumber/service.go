@@ -391,9 +391,9 @@ func (s *Service) runSettingsWrite(ctx context.Context, fn func(st settings.Writ
 // Host (Global) layer or the active Tenant layer. Pure tail-appends of disjoint
 // OverflowTiers preserve TierEpoch & StructureHash for zero-downtime expansion;
 // modifying existing OverflowTiers bumps TierEpoch to isolate the new sequence.
-// When the backing SettingsStore implements settings.AtomicProvider (such as
-// settings/database.Store or settings.MemoryProvider), all reads and writes
-// execute in one cross-node serialized transaction with full rollback on error.
+// SettingsStore embeds settings.AtomicProvider (such as settings/database.Store
+// or settings.MemoryProvider), so all reads and writes execute in one cross-node
+// serialized transaction with full rollback on error.
 func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer bool) (DispenserView, error) {
 	if s == nil || ctx == nil {
 		return DispenserView{}, ErrInvalid

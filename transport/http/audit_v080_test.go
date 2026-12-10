@@ -77,4 +77,32 @@ func TestAuditD13VersionedRouterOpenAPINormalizedPathCollision(t *testing.T) {
 	if opExact["x-serve-mux-pattern"] != "/v1/items/{$}" {
 		t.Fatalf("x-serve-mux-pattern = %v, want /v1/items/{$}", opExact["x-serve-mux-pattern"])
 	}
+
+	// P2-2: Cross-method equivalent templates with differing parameter names MUST
+	// be rejected per OpenAPI 3.1.0 §4.7.9, while matching parameter names succeed.
+	if err := v1.Handle(http.MethodGet, "/orders/{id}", singleH, RouteMeta{OperationID: "getOrder"}); err != nil {
+		t.Fatalf("register GET /orders/{id}: %v", err)
+	}
+	if err := v1.Handle(http.MethodPost, "/orders/{orderId}", singleH, RouteMeta{OperationID: "updateOrderMismatch"}); !errors.Is(err, ErrInvalidVersion) {
+		t.Fatalf("cross-method mismatched param template = %v, want ErrInvalidVersion", err)
+	}
+	if err := v1.Handle(http.MethodPost, "/orders/{id}", singleH, RouteMeta{OperationID: "updateOrder"}); err != nil {
+		t.Fatalf("register POST /orders/{id} with matching param name: %v", err)
+	}
+
+	// P2-2: Invalid OpenAPIPath overrides MUST fail closed.
+	for _, badOverride := range []string{
+		"/v1/bad/{path...}",
+		"/v1/bad/{$}",
+		"/v1/bad/{}",
+		"/v1/bad/{unclosed",
+		"/v1/bad/unopened}",
+		"/v1/bad/{{nested}}",
+		"/v1/bad/{with space}",
+		"relative/path",
+	} {
+		if err := v1.Handle(http.MethodGet, "/bad-override-check", singleH, RouteMeta{OpenAPIPath: badOverride}); !errors.Is(err, ErrInvalidVersion) {
+			t.Fatalf("OpenAPIPath override %q = %v, want ErrInvalidVersion", badOverride, err)
+		}
+	}
 }

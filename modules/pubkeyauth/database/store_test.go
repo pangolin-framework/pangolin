@@ -4,9 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -309,5 +314,65 @@ func TestStoreDirectPathsAndErrors(t *testing.T) {
 	}
 	if _, err := st.RecordRotationProof(ctx, key.ID, "rot_sig:closed", now); err == nil {
 		t.Fatal("expected error on closed DB")
+	}
+}
+
+type pkCaptureConnector struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (c *pkCaptureConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *pkCaptureConnector) Driver() driver.Driver                        { return nil }
+func (c *pkCaptureConnector) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *pkCaptureConnector) Close() error                                 { return nil }
+func (c *pkCaptureConnector) Begin() (driver.Tx, error)                    { return pkCaptureTx{}, nil }
+func (c *pkCaptureConnector) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return pkCaptureTx{}, nil
+}
+func (c *pkCaptureConnector) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.mu.Lock()
+	c.queries = append(c.queries, query)
+	c.mu.Unlock()
+	return driver.RowsAffected(0), nil
+}
+func (c *pkCaptureConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.mu.Lock()
+	c.queries = append(c.queries, query)
+	c.mu.Unlock()
+	return pkEmptyRows{}, nil
+}
+
+type pkCaptureTx struct{}
+
+func (pkCaptureTx) Commit() error   { return nil }
+func (pkCaptureTx) Rollback() error { return nil }
+
+type pkEmptyRows struct{}
+
+func (pkEmptyRows) Columns() []string         { return []string{"id"} }
+func (pkEmptyRows) Close() error              { return nil }
+func (pkEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+// P0-2: Verify PostgreSQL and MySQL fallback SELECT in ConsumeChallenge uses
+// FOR UPDATE locking current read when UPDATE affects 0 rows.
+func TestAuditRound1ConsumeChallengeFallbackUsesForUpdate(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for _, d := range []dbport.Dialect{dbport.PostgresDialect, dbport.MySQLDialect} {
+		capConn := &pkCaptureConnector{}
+		db := sql.OpenDB(capConn)
+		st, err := pkdb.NewStore(db, d)
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		_, err = st.ConsumeChallenge(context.Background(), "k1", "fp1", "nonce1", now)
+		db.Close()
+		if !errors.Is(err, pubkeyauth.ErrNotFound) {
+			t.Fatalf("[%s] ConsumeChallenge = %v, want ErrNotFound", d.Engine, err)
+		}
+		if len(capConn.queries) < 2 || !strings.Contains(capConn.queries[1], "FOR UPDATE") {
+			t.Fatalf("[%s] fallback SELECT MUST use FOR UPDATE, got queries=%q", d.Engine, capConn.queries)
+		}
 	}
 }

@@ -60,13 +60,14 @@ func checkPostgresMigrationRole(ctx context.Context, db *sql.DB, d dbport.Dialec
 	if d.Engine != dbport.EnginePostgres {
 		return nil
 	}
-	var isSuper, bypassRLS bool
-	//archguard:allow-raw-sql reason=explicit administrative v0.5.0 migration PostgreSQL BYPASSRLS preflight check outside business UOW
-	if err := db.QueryRowContext(ctx, "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user").Scan(&isSuper, &bypassRLS); err != nil {
+	var isSuper, bypassRLS, isWorker bool
+	//archguard:allow-raw-sql reason=explicit administrative v0.5.0 migration PostgreSQL BYPASSRLS/worker role preflight check outside business UOW
+	const q = "SELECT rolsuper, rolbypassrls, (EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pangolin_worker') AND pg_has_role(current_user, 'pangolin_worker', 'USAGE')) FROM pg_roles WHERE rolname = current_user"
+	if err := db.QueryRowContext(ctx, q).Scan(&isSuper, &bypassRLS, &isWorker); err != nil {
 		return fmt.Errorf("%w: failed to verify PostgreSQL migration role privileges: %v", ErrInsufficientMigrationPrivilege, err)
 	}
-	if !isSuper && !bypassRLS {
-		return fmt.Errorf("%w: PostgreSQL role lacks SUPERUSER/BYPASSRLS and cannot inspect FORCE RLS table pangolin_sequence.sequences", ErrInsufficientMigrationPrivilege)
+	if !isSuper && !bypassRLS && !isWorker {
+		return fmt.Errorf("%w: PostgreSQL role lacks SUPERUSER, BYPASSRLS, and pangolin_worker privileges and cannot inspect FORCE RLS table pangolin_sequence.sequences", ErrInsufficientMigrationPrivilege)
 	}
 	return nil
 }

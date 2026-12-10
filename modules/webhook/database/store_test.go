@@ -2,11 +2,15 @@ package database_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -476,5 +480,142 @@ func TestSQLiteConcurrentClaimDueDeliveries(t *testing.T) {
 	}
 	if err := st.RenewDeliveryLease(ctx, "d-cond", "tok", now, now.Add(time.Minute)); err == nil {
 		t.Fatal("expected RenewDeliveryLease error after table drop")
+	}
+}
+
+type whCaptureConnector struct {
+	mu      sync.Mutex
+	txCount int
+	queries []string
+}
+
+func (c *whCaptureConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *whCaptureConnector) Driver() driver.Driver                        { return nil }
+func (c *whCaptureConnector) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *whCaptureConnector) Close() error                                 { return nil }
+func (c *whCaptureConnector) Begin() (driver.Tx, error)                    { return whCaptureTx{}, nil }
+func (c *whCaptureConnector) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	c.mu.Lock()
+	c.txCount++
+	c.mu.Unlock()
+	return whCaptureTx{}, nil
+}
+func (c *whCaptureConnector) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.mu.Lock()
+	c.queries = append(c.queries, query)
+	c.mu.Unlock()
+	return driver.RowsAffected(0), nil
+}
+func (c *whCaptureConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.mu.Lock()
+	c.queries = append(c.queries, query)
+	c.mu.Unlock()
+	return whEmptyRows{}, nil
+}
+
+type whCaptureTx struct{}
+
+func (whCaptureTx) Commit() error   { return nil }
+func (whCaptureTx) Rollback() error { return nil }
+
+type whEmptyRows struct{}
+
+func (whEmptyRows) Columns() []string         { return []string{"status", "lease_token", "lease_until"} }
+func (whEmptyRows) Close() error              { return nil }
+func (whEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+// P0-2 & P2-4: Verify RenewDeliveryLease wraps standalone MySQL/PG calls in a
+// write transaction with FOR UPDATE fallback, enforces UOW write mode, and
+// FinalizeDelivery rejects CircuitBreakerThreshold <= 0 and corrupt active bools.
+func TestAuditRound1WebhookRenewLockingAndFinalizeValidation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1. P0-2: Standalone PG/MySQL RenewDeliveryLease opens tx AND runs SELECT ... FOR UPDATE on aff==0.
+	for _, d := range []dbport.Dialect{dbport.PostgresDialect, dbport.MySQLDialect} {
+		capConn := &whCaptureConnector{}
+		db := sql.OpenDB(capConn)
+		st, _ := whdb.NewStore(db, d)
+		err := st.RenewDeliveryLease(ctx, "d1", "tok1", now, now.Add(time.Minute))
+		db.Close()
+		if !errors.Is(err, webhook.ErrLeaseLost) {
+			t.Fatalf("[%s] RenewDeliveryLease = %v, want ErrLeaseLost", d.Engine, err)
+		}
+		if capConn.txCount != 1 {
+			t.Fatalf("[%s] RenewDeliveryLease expected 1 write tx, got %d", d.Engine, capConn.txCount)
+		}
+		if len(capConn.queries) < 2 || !strings.Contains(capConn.queries[1], "FOR UPDATE") {
+			t.Fatalf("[%s] fallback SELECT MUST include FOR UPDATE, got %q", d.Engine, capConn.queries)
+		}
+	}
+
+	// 2. UOW integration for RenewDeliveryLease + P2-4 validation on FinalizeDelivery.
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "wh_r1.db"), MaxOpen: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	d := res.Dialect()
+	r, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wh": whdb.MigrationsFor(d.Engine)}), 4700001, 5000000)
+	if err := r.Apply(ctx, []migration.ModuleMigrations{{Module: "wh", Directory: "wh"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := whdb.NewStore(res.Pool(), d)
+	sub := webhook.Subscription{
+		ID: "s1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		TargetURL: "https://example.test/hook", Events: []string{"a.b"}, PrimarySecret: "whsec_1", Active: true, CreatedAt: now, UpdatedAt: now,
+	}
+	_ = st.CreateSubscription(ctx, sub)
+	_ = st.EnqueueDelivery(ctx, webhook.Delivery{
+		ID: "d1", SubscriptionID: "s1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		EventName: "a.b", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+		NextAttemptAt: now, CreatedAt: now,
+	})
+	claimed, err := st.ClaimDueDeliveries(ctx, now.Add(time.Second), now.Add(time.Minute), 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim = (%+v, %v)", claimed, err)
+	}
+
+	// P2-4: CircuitBreakerThreshold <= 0 on FinalizeFailure MUST return ErrInvalid!
+	if _, err := st.FinalizeDelivery(ctx, webhook.FinalizeDeliveryParams{
+		Delivery: claimed[0], Now: now.Add(2 * time.Second), Outcome: webhook.FinalizeFailure, CircuitBreakerThreshold: 0,
+	}); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("FinalizeFailure threshold=0 = %v, want ErrInvalid", err)
+	}
+	if _, err := st.FinalizeDelivery(ctx, webhook.FinalizeDeliveryParams{
+		Delivery: claimed[0], Now: now.Add(2 * time.Second), Outcome: webhook.FinalizeFailure, CircuitBreakerThreshold: -2,
+	}); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("FinalizeFailure threshold=-2 = %v, want ErrInvalid", err)
+	}
+
+	// RenewDeliveryLease inside ReadOnly UOW fails with uow.ErrReadOnly; inside ReadWrite UOW succeeds!
+	mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second,
+		MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	sr, _ := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, "t1", true
+	}, uowScopeProv{})
+	scopedCtx, _ := sr.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	_ = mgr.Within(scopedCtx, uow.Options{Mode: uow.ReadOnly}, func(txCtx context.Context) error {
+		if err := st.RenewDeliveryLease(txCtx, "d1", claimed[0].LeaseToken, now.Add(2*time.Second), now.Add(2*time.Minute)); !errors.Is(err, uow.ErrReadOnly) {
+			t.Fatalf("ReadOnly UOW RenewDeliveryLease = %v, want ErrReadOnly", err)
+		}
+		return nil
+	})
+	if err := mgr.Within(scopedCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		return st.RenewDeliveryLease(txCtx, "d1", claimed[0].LeaseToken, now.Add(2*time.Second), now.Add(2*time.Minute))
+	}); err != nil {
+		t.Fatalf("ReadWrite UOW RenewDeliveryLease = %v", err)
+	}
+
+	// P2-4: Corrupt active column type (float64) propagates ParseBool error instead of silently swallowing it!
+	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_webhook_subscriptions SET active = 3.14 WHERE id = 's1'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinalizeDelivery(ctx, webhook.FinalizeDeliveryParams{
+		Delivery: claimed[0], Now: now.Add(3 * time.Second), Outcome: webhook.FinalizeFailure, CircuitBreakerThreshold: 3,
+	}); err == nil {
+		t.Fatal("expected ParseBool error on corrupt active value")
 	}
 }

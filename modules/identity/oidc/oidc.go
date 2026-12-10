@@ -10,6 +10,7 @@ package oidc
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -740,7 +741,10 @@ func (s *Service) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 
 // UnbindAccountLink verifies that (providerID, subject) belongs to accountID
 // within tenantID and deletes the external link for the provider's current
-// generation (or matching account link).
+// generation (or the sole matching historical generation if rotated). When
+// multiple historical generations hold the same (providerID, subject) for
+// accountID, ErrConflict is returned; use UnbindAccountLinkForGeneration to
+// target a specific generation explicitly.
 func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, providerID, subject string) error {
 	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || strings.TrimSpace(subject) == "" {
 		return ErrInvalid
@@ -755,13 +759,57 @@ func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, pr
 		gen = p.Generation
 	}
 	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, gen, subject)
+	if errors.Is(err, ErrLinkNotFound) {
+		links, listErr := s.cfg.Store.ListAccountLinks(ctx, tenantID, accountID)
+		if listErr != nil {
+			return listErr
+		}
+		var matches []ExternalLink
+		for _, l := range links {
+			if l.ProviderID == providerID && l.ExternalSubject == subject {
+				matches = append(matches, l)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			return ErrLinkNotFound
+		case 1:
+			link = matches[0]
+			err = nil
+		default:
+			return fmt.Errorf("%w: multiple generations bound for provider %q subject %q; use UnbindAccountLinkForGeneration", ErrConflict, providerID, subject)
+		}
+	}
 	if err != nil {
 		return err
 	}
+	return s.deleteAccountLinkAndRevokeRoles(ctx, tenantID, accountID, link)
+}
+
+// UnbindAccountLinkForGeneration verifies that (providerID, generation, subject)
+// belongs to accountID within tenantID, deletes that exact link, and revokes any
+// roles sourced exclusively from that provider generation.
+func (s *Service) UnbindAccountLinkForGeneration(ctx context.Context, tenantID, accountID, providerID string, generation int64, subject string) error {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || strings.TrimSpace(subject) == "" || generation <= 0 {
+		return ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	providerID = strings.TrimSpace(providerID)
+	subject = strings.TrimSpace(subject)
+
+	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, generation, subject)
+	if err != nil {
+		return err
+	}
+	return s.deleteAccountLinkAndRevokeRoles(ctx, tenantID, accountID, link)
+}
+
+func (s *Service) deleteAccountLinkAndRevokeRoles(ctx context.Context, tenantID, accountID string, link ExternalLink) error {
 	if link.AccountID != accountID {
 		return scope.ErrDenied
 	}
-	if err := s.cfg.Store.DeleteLink(ctx, tenantID, providerID, link.ProviderGeneration, subject); err != nil {
+	if err := s.cfg.Store.DeleteLink(ctx, tenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject); err != nil {
 		return err
 	}
 	if s.cfg.RoleStore != nil {
@@ -1027,13 +1075,13 @@ func validateTicketAgainstProvider(t LinkTicket, p ProviderConfig) error {
 	if gen <= 0 {
 		gen = 1
 	}
-	if t.ProviderGeneration != 0 && t.ProviderGeneration != gen {
+	if t.ProviderGeneration != gen {
 		return ErrTicketInvalid
 	}
-	if t.IssuerURL != "" && strings.TrimRight(t.IssuerURL, "/") != p.IssuerURL {
+	if strings.TrimRight(t.IssuerURL, "/") != p.IssuerURL {
 		return ErrTicketInvalid
 	}
-	if t.ClientID != "" && t.ClientID != p.ClientID {
+	if t.ClientID != p.ClientID {
 		return ErrTicketInvalid
 	}
 	if len(p.AllowedGroups) > 0 && !hasAllowedGroup(t.Groups, p.AllowedGroups) {
@@ -1280,9 +1328,10 @@ func linkRoleOrigin(providerID string, generation int64) string {
 	if len(orig) <= policy.MaxOriginLength {
 		return orig
 	}
-	// Deterministic bounded fallback for unusually long provider IDs.
-	prefix := fmt.Sprintf("oidc:g%d:", generation)
-	return prefix + providerID[:policy.MaxOriginLength-len(prefix)]
+	// Deterministic, collision-resistant ASCII fallback for long provider IDs
+	// (avoids prefix collisions and mid-rune UTF-8 byte truncation).
+	sum := sha256.Sum256([]byte(providerID))
+	return fmt.Sprintf("oidc:g%d:sha256:%x", generation, sum[:16])
 }
 
 func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link ExternalLink, groups []string) error {

@@ -2,9 +2,13 @@ package serialnumber_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
@@ -96,5 +100,73 @@ func TestAuditD05MigrateV050CountersStrictAndPreflight(t *testing.T) {
 	}
 	if _, err := serialnumber.MigrateV050CountersStrict(ctx, res.Pool(), dbport.PostgresDialect, []serialnumber.Definition{def}, nil, nil, serialnumber.V050MigrationOptions{}); !errors.Is(err, serialnumber.ErrInsufficientMigrationPrivilege) {
 		t.Fatalf("PG preflight MigrateV050CountersStrict = %v, want ErrInsufficientMigrationPrivilege", err)
+	}
+}
+
+type pgRoleMockConnector struct {
+	isSuper   bool
+	bypassRLS bool
+	isWorker  bool
+}
+
+func (c *pgRoleMockConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *pgRoleMockConnector) Driver() driver.Driver                        { return nil }
+func (c *pgRoleMockConnector) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *pgRoleMockConnector) Close() error                                 { return nil }
+func (c *pgRoleMockConnector) Begin() (driver.Tx, error)                    { return pgRoleMockTx{}, nil }
+func (c *pgRoleMockConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "pg_roles") {
+		return &pgRoleMockRows{vals: []driver.Value{c.isSuper, c.bypassRLS, c.isWorker}}, nil
+	}
+	return &pgRoleMockRows{done: true}, nil
+}
+
+type pgRoleMockTx struct{}
+
+func (pgRoleMockTx) Commit() error   { return nil }
+func (pgRoleMockTx) Rollback() error { return nil }
+
+type pgRoleMockRows struct {
+	vals []driver.Value
+	done bool
+}
+
+func (r *pgRoleMockRows) Columns() []string { return []string{"rolsuper", "rolbypassrls", "is_worker"} }
+func (r *pgRoleMockRows) Close() error      { return nil }
+func (r *pgRoleMockRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.vals)
+	return nil
+}
+
+// P0-3: checkPostgresMigrationRole MUST accept pangolin_worker (via pg_has_role)
+// as well as SUPERUSER / BYPASSRLS, while rejecting unprivileged pangolin_app.
+func TestAuditRound1PostgresMigrationRoleAllowsWorker(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		conn      *pgRoleMockConnector
+		wantAllow bool
+	}{
+		{"pangolin_app_denied", &pgRoleMockConnector{false, false, false}, false},
+		{"pangolin_worker_allowed", &pgRoleMockConnector{false, false, true}, true},
+		{"bypassrls_allowed", &pgRoleMockConnector{false, true, false}, true},
+		{"superuser_allowed", &pgRoleMockConnector{true, false, false}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := sql.OpenDB(tc.conn)
+			defer db.Close()
+			_, err := serialnumber.DetectLegacyV050Counters(ctx, db, dbport.PostgresDialect)
+			if tc.wantAllow && err != nil {
+				t.Fatalf("%s: expected allow, got %v", tc.name, err)
+			}
+			if !tc.wantAllow && !errors.Is(err, serialnumber.ErrInsufficientMigrationPrivilege) {
+				t.Fatalf("%s: expected ErrInsufficientMigrationPrivilege, got %v", tc.name, err)
+			}
+		})
 	}
 }

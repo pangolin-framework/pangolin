@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 	"time"
 
@@ -856,21 +857,70 @@ func (s *Store) syncOriginRolesWith(ctx context.Context, exec queryExec, target 
 			return err
 		}
 	}
-	delSQL := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND origin = %s",
+
+	// Lock existing rows for this origin and apply a minimal diff so unchanged
+	// assignments preserve their original assigned_at timestamp and concurrent
+	// logins avoid MySQL InnoDB gap-lock deadlocks from DELETE-all + INSERT-all.
+	selSQL := fmt.Sprintf(
+		"SELECT role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND origin = %s",
 		s.assignmentsTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	if _, err := exec.exec(ctx, delSQL, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, origin); err != nil {
+	if d.Engine != dbport.EngineSQLite {
+		selSQL += " FOR UPDATE"
+	}
+	rows, err := exec.query(ctx, selSQL, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, origin)
+	if err != nil {
 		return err
 	}
-	if len(desired) == 0 {
-		return nil
+	current := make(map[string]bool)
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			rows.Close()
+			return err
+		}
+		current[rid] = true
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	desiredSet := make(map[string]bool, len(desired))
+	for _, rid := range desired {
+		desiredSet[rid] = true
+	}
+
+	var toRemove []string
+	for rid := range current {
+		if !desiredSet[rid] {
+			toRemove = append(toRemove, rid)
+		}
+	}
+	slices.Sort(toRemove)
+	if len(toRemove) > 0 {
+		delSQL := fmt.Sprintf(
+			"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND role_id = %s AND origin = %s",
+			s.assignmentsTable(),
+			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+			d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+		)
+		for _, rid := range toRemove {
+			if _, err := exec.exec(ctx, delSQL, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, rid, origin); err != nil {
+				return err
+			}
+		}
+	}
+
 	insSQL := s.assignRoleSQL(d)
 	ts := dbport.TimestampParam(d, s.now())
 	for _, rid := range desired {
+		if current[rid] {
+			continue
+		}
 		if _, err := exec.exec(ctx, insSQL,
 			target.TenantID, target.Kind, target.ID,
 			principal.Kind, principal.ID, rid, origin, ts,

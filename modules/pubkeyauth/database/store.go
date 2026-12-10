@@ -551,6 +551,15 @@ func (s *Store) getKeyWith(ctx context.Context, exec queryExec, keyID string) (p
 	return scanKey(exec.queryRow(ctx, q, keyID))
 }
 
+func (s *Store) getKeyForUpdateWith(ctx context.Context, exec queryExec, keyID string) (pubkeyauth.Key, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("SELECT %s FROM %s WHERE id = %s", keyCols, s.keysTable(), d.Placeholder(1))
+	if d.Engine != dbport.EngineSQLite {
+		q += " FOR UPDATE"
+	}
+	return scanKey(exec.queryRow(ctx, q, keyID))
+}
+
 func (s *Store) GetKey(ctx context.Context, keyID string) (pubkeyauth.Key, error) {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
@@ -733,7 +742,9 @@ func (s *Store) consumeChallengeWith(ctx context.Context, exec queryExec, keyID,
 		return pubkeyauth.Challenge{}, err
 	}
 	if keyUpdated != 1 {
-		cur, err := s.getKeyWith(ctx, exec, keyID)
+		// Use a locking current read (FOR UPDATE) on PostgreSQL/MySQL so REPEATABLE READ
+		// never sees a stale MVCC snapshot after concurrent revocation or key rotation.
+		cur, err := s.getKeyForUpdateWith(ctx, exec, keyID)
 		if err != nil {
 			return pubkeyauth.Challenge{}, err
 		}
