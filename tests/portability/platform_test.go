@@ -189,7 +189,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "tenantdb", DependsOn: []string{"sharelink"}, Directory: "tenantdb"},
 		{Module: "pubkeyauth", DependsOn: []string{"sharelink"}, Directory: "pubkeyauth"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4910004, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4920001, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -1004,7 +1004,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err != nil {
 		t.Fatalf("[%s] apikeydb.NewStore: %v", h.Name, err)
 	}
-	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, Settings: setSvc})
+	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, DefaultMode: apikey.AuthorityModeIndependentService, Settings: setSvc})
 	if err != nil {
 		t.Fatalf("[%s] apikey.NewService: %v", h.Name, err)
 	}
@@ -1074,6 +1074,248 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, err := akSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotKey.Secret}); !errors.Is(err, secid.ErrUnauthenticated) {
 		t.Fatalf("[%s] apikey Verify after revoke = %v, want ErrUnauthenticated", h.Name, err)
 	}
+
+	// 12b. v0.8.0 Creator-bound API Key, org/tenant CheckMembership, live Allow removal, and FOR SHARE Revalidate across PG/MySQL/SQLite.
+	if orgRev, err := orgScopeReg.CheckMembership(ctx, bob, org.Ref); err != nil || orgRev == "" {
+		t.Fatalf("[%s] orgScopeReg.CheckMembership(bob, org) = (%q, %v)", h.Name, orgRev, err)
+	}
+	cbLiveness := apikey.PrincipalLivenessFunc(func(lCtx context.Context, tid string, p scope.PrincipalRef) error {
+		if p.Kind != secid.PrincipalUser {
+			return errors.Join(scope.ErrDenied, apikey.ErrCreatorInactive)
+		}
+		return idOptSvc.CheckAccountActive(lCtx, tid, p.ID)
+	})
+	cbPolAuthz, ok := polMgr.Authorizer().(policy.PrincipalAuthorizer)
+	if !ok {
+		t.Fatalf("[%s] polMgr.Authorizer() does not implement policy.PrincipalAuthorizer", h.Name)
+	}
+	cbRestrictions, ok := polMgr.Authorizer().(policy.RestrictionChecker)
+	if !ok {
+		t.Fatalf("[%s] polMgr.Authorizer() does not implement policy.RestrictionChecker", h.Name)
+	}
+	cbAuthority, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness:    cbLiveness,
+		Membership:  orgScopeReg,
+		Permissions: cbPolAuthz,
+	})
+	if err != nil {
+		t.Fatalf("[%s] NewCreatorAuthority: %v", h.Name, err)
+	}
+	cbSvc, err := apikey.NewService(apikey.Config{
+		Store:            akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound, apikey.AuthorityModeIndependentService},
+		CreatorAuthority: cbAuthority,
+	})
+	if err != nil {
+		t.Fatalf("[%s] apikey.NewService(creator_bound): %v", h.Name, err)
+	}
+	cbAuthz, err := cbSvc.NewAuthorizer(apikey.AuthorizerConfig{Base: polMgr.Authorizer(), Restrictions: cbRestrictions})
+	if err != nil {
+		t.Fatalf("[%s] cbSvc.NewAuthorizer: %v", h.Name, err)
+	}
+	noMail1P := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: noMail1.ID}
+	if _, err := h.AdminDB.ExecContext(ctx, insTM, tenantID, noMail1P.Kind, noMail1P.ID, "active", 1); err != nil {
+		t.Fatalf("[%s] seed tenant_membership noMail1: %v", h.Name, err)
+	}
+	for _, perm := range []string{apikey.PermissionManage, "books.read"} {
+		_ = polStore.SetGrant(ctx, policy.Grant{
+			Scope: tenantRef, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(noMail1P),
+			Permission: perm, Decision: policy.Allow,
+		})
+	}
+	noMail1Ctx := bindTenant(noMail1P)
+	cbIssued, err := cbSvc.Create(noMail1Ctx, polMgr.Authorizer(), apikey.CreateRequest{
+		Name:        "port-cb-key",
+		Permissions: []string{"books.read"},
+	})
+	if err != nil {
+		t.Fatalf("[%s] cbSvc.Create: %v", h.Name, err)
+	}
+	if cbIssued.Key.AuthorityMode != apikey.AuthorityModeCreatorBound {
+		t.Fatalf("[%s] cbIssued mode = %q, want creator_bound", h.Name, cbIssued.Key.AuthorityMode)
+	}
+	if _, err := cbSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: cbIssued.Secret}); err != nil {
+		t.Fatalf("[%s] cbSvc.Verify active creator: %v", h.Name, err)
+	}
+	cbKeyP := cbIssued.Key.PrincipalRef()
+	if _, err := h.AdminDB.ExecContext(ctx, insTM, tenantID, cbKeyP.Kind, cbKeyP.ID, "active", 1); err != nil {
+		t.Fatalf("[%s] seed tenant_membership cbKeyP: %v", h.Name, err)
+	}
+	cbKeyCtx := bindTenant(cbKeyP)
+	if err := cbAuthz.Authorize(cbKeyCtx, "books.read"); err != nil {
+		t.Fatalf("[%s] cbAuthz baseline: %v", h.Name, err)
+	}
+	// Revalidate with LockRow: true inside ReadWrite UOW exercises SELECT ... FOR SHARE on PG/MySQL and writer lock on SQLite.
+	workerServiceCtx := bindTenant(svc)
+	if err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		reval, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+			Target:       tenantRef,
+			KeyID:        cbIssued.Key.ID,
+			Permission:   "books.read",
+			LockRow:      true,
+			Restrictions: cbRestrictions,
+		})
+		if err != nil {
+			return err
+		}
+		if reval.Key.ID != cbIssued.Key.ID || reval.Key.SecretHash != "" || reval.AuthorityRevision == "" {
+			t.Fatalf("[%s] Revalidate unexpected result: %+v", h.Name, reval)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] Revalidate(LockRow:true) in ReadWrite UOW: %v", h.Name, err)
+	}
+	// P2 #13 (AK-011): Real two-transaction FOR SHARE TOCTOU lock-blocking barrier tests on PostgreSQL and MySQL 8.4.
+	if dialect.Engine == dbport.EnginePostgres || dialect.Engine == dbport.EngineMySQL {
+		// Direction A: Tx1 holds FOR SHARE via Revalidate(LockRow:true) -> Tx2 RevokeWithReason blocks until Tx1 commits -> Tx3 sees ErrDenied.
+		lockKeyA, err := cbSvc.Create(noMail1Ctx, polMgr.Authorizer(), apikey.CreateRequest{
+			Name:        "port-lock-fwd",
+			Permissions: []string{"books.read"},
+		})
+		if err != nil {
+			t.Fatalf("[%s] cbSvc.Create(lockKeyA): %v", h.Name, err)
+		}
+		tx1Locked := make(chan error, 1)
+		releaseTx1 := make(chan struct{})
+		tx1Done := make(chan error, 1)
+		go func() {
+			err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				if _, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+					Target:       tenantRef,
+					KeyID:        lockKeyA.Key.ID,
+					Permission:   "books.read",
+					LockRow:      true,
+					Restrictions: cbRestrictions,
+				}); err != nil {
+					tx1Locked <- err
+					return err
+				}
+				tx1Locked <- nil
+				<-releaseTx1
+				return nil
+			})
+			select {
+			case tx1Locked <- err:
+			default:
+			}
+			tx1Done <- err
+		}()
+		if err := <-tx1Locked; err != nil {
+			close(releaseTx1)
+			<-tx1Done
+			t.Fatalf("[%s] AK-011 forward Tx1 Revalidate(LockRow:true) failed: %v", h.Name, err)
+		}
+		tx2Done := make(chan error, 1)
+		go func() {
+			tx2Done <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				return akStore.RevokeWithReason(txCtx, tenantRef, lockKeyA.Key.ID, "barrier-fwd", time.Now().UTC())
+			})
+		}()
+		//archguard:allow-test-wait reason=verify concurrent SQL FOR SHARE row lock blocks second transaction before releasing first transaction
+		select {
+		case err := <-tx2Done:
+			close(releaseTx1)
+			<-tx1Done
+			t.Fatalf("[%s] AK-011 forward violation: RevokeWithReason did not block while Tx1 held FOR SHARE (err=%v)", h.Name, err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		close(releaseTx1)
+		tx1Err := <-tx1Done
+		tx2Err := <-tx2Done
+		if tx1Err != nil {
+			t.Fatalf("[%s] AK-011 forward Tx1 failed: %v", h.Name, tx1Err)
+		}
+		if tx2Err != nil {
+			t.Fatalf("[%s] AK-011 forward Tx2 failed: %v", h.Name, tx2Err)
+		}
+		if err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+			_, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+				Target:       tenantRef,
+				KeyID:        lockKeyA.Key.ID,
+				Permission:   "books.read",
+				LockRow:      true,
+				Restrictions: cbRestrictions,
+			})
+			return err
+		}); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("[%s] AK-011 forward Tx3 post-revoke Revalidate = %v, want ErrDenied", h.Name, err)
+		}
+
+		// Direction B (reverse): Tx1 holds uncommitted RevokeWithReason (X-lock) -> Tx2 Revalidate(LockRow:true) blocks until Tx1 commits -> immediately gets ErrDenied.
+		lockKeyB, err := cbSvc.Create(noMail1Ctx, polMgr.Authorizer(), apikey.CreateRequest{
+			Name:        "port-lock-rev",
+			Permissions: []string{"books.read"},
+		})
+		if err != nil {
+			t.Fatalf("[%s] cbSvc.Create(lockKeyB): %v", h.Name, err)
+		}
+		revLocked := make(chan error, 1)
+		releaseRev := make(chan struct{})
+		revTxDone := make(chan error, 1)
+		go func() {
+			err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				if err := akStore.RevokeWithReason(txCtx, tenantRef, lockKeyB.Key.ID, "barrier-rev", time.Now().UTC()); err != nil {
+					revLocked <- err
+					return err
+				}
+				revLocked <- nil
+				<-releaseRev
+				return nil
+			})
+			select {
+			case revLocked <- err:
+			default:
+			}
+			revTxDone <- err
+		}()
+		if err := <-revLocked; err != nil {
+			close(releaseRev)
+			<-revTxDone
+			t.Fatalf("[%s] AK-011 reverse Tx1 RevokeWithReason failed: %v", h.Name, err)
+		}
+		revalTxDone := make(chan error, 1)
+		go func() {
+			revalTxDone <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+				_, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
+					Target:       tenantRef,
+					KeyID:        lockKeyB.Key.ID,
+					Permission:   "books.read",
+					LockRow:      true,
+					Restrictions: cbRestrictions,
+				})
+				return err
+			})
+		}()
+		//archguard:allow-test-wait reason=verify concurrent SQL FOR SHARE Revalidate blocks while RevokeWithReason holds uncommitted row X-lock
+		select {
+		case err := <-revalTxDone:
+			close(releaseRev)
+			<-revTxDone
+			t.Fatalf("[%s] AK-011 reverse violation: Revalidate(LockRow:true) did not block on uncommitted Revoke (err=%v)", h.Name, err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		close(releaseRev)
+		revErr := <-revTxDone
+		revalErr := <-revalTxDone
+		if revErr != nil {
+			t.Fatalf("[%s] AK-011 reverse Revoke Tx1 failed: %v", h.Name, revErr)
+		}
+		if !errors.Is(revalErr, scope.ErrDenied) {
+			t.Fatalf("[%s] AK-011 reverse Revalidate Tx2 after commit = %v, want ErrDenied", h.Name, revalErr)
+		}
+	}
+
+	// Remove creator's Allow grant (set to Abstain) -> immediately denied without writing any Deny!
+	_ = polStore.SetGrant(ctx, policy.Grant{
+		Scope: tenantRef, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(noMail1P),
+		Permission: "books.read", Decision: policy.Abstain,
+	})
+	if err := cbAuthz.Authorize(cbKeyCtx, "books.read"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] cbAuthz after Allow removal = %v, want ErrDenied", h.Name, err)
+	}
+	// Restore aliceCtx for downstream sections.
+	aliceCtx = bindTenant(alice)
 
 	// 13. Neutral modules/deviceauth/database (Registration, Challenge-Response, Signed HTTP Request, Rotation, Revocation)
 	devStore, err := devdb.NewStore(h.AuthorityDB, dialect)

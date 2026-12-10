@@ -193,8 +193,11 @@ func (s *Store) Enqueue(ctx context.Context, j jobs.Job) (returned error) {
 		}
 	}()
 	b, ok := scope.Current(ctx)
-	if !ok || b.Ref != j.Owner || b.Principal != j.Actor {
+	if !ok {
 		return scope.ErrDenied
+	}
+	if err := jobs.ValidateEnqueueBinding(b, j); err != nil {
+		return err
 	}
 	if err := s.authorize(ctx, "jobs.enqueue"); err != nil {
 		return err

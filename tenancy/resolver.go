@@ -4,6 +4,7 @@ package tenancy
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -96,6 +97,38 @@ func (p Provider) Resolve(ctx context.Context, principal scope.PrincipalRef, ref
 	}
 	return scope.ScopeBinding{Ref: ref, Principal: principal, AuthorityRevision: rev}, nil
 }
+
+// CheckMembership implements scope.MembershipChecker by verifying principal's
+// live tenant membership against Authority without requiring ctx's ambient
+// identity to equal principal.
+func (p Provider) CheckMembership(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
+	if ctx == nil || scope.Validate(ref) != nil || ref.Kind != "tenant" || p.Authority == nil {
+		return "", scope.ErrDenied
+	}
+	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
+		return "", scope.ErrDenied
+	}
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
+		return "", scope.ErrDenied
+	}
+	if _, tenant, ok := Identity(ctx); ok && tenant != ref.TenantID {
+		return "", scope.ErrDenied
+	}
+	if _, tenant, ok := secidentity.Identity(ctx); ok && tenant != ref.TenantID {
+		return "", scope.ErrDenied
+	}
+	rev, err := p.Authority.Check(ctx, principal, ref.TenantID)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(rev) == "" {
+		return "", scope.ErrAuthorityUnavailable
+	}
+	return rev, nil
+}
+
+var _ scope.MembershipChecker = Provider{}
+
 func (p Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permission string) error {
 	if permission == "" || p.Permission == nil {
 		return scope.ErrDenied

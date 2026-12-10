@@ -12,6 +12,21 @@ This guide corresponds to **panGOlin v0.7.1** (released `v0.6.0`, `v0.5.1`, `v0.
 
 ---
 
+## Upgrading to `v0.8.0` (In Development): Creator-Bound API Keys, Stable Policy Composition & Worker Credential Revalidation
+
+:::tip[New in v0.8.0]
+`v0.8.0` delivers a controlled breaking security upgrade across `modules/apikey`, `security/policy`, `security/scope`, `tenancy`, `modules/organization`, `modules/identity`, and `platform/jobs` (see ADR16): persisted `AuthorityModeIndependentService` vs. `AuthorityModeCreatorBound` modes, removal of the concrete-type-asserting `svc.Authorizer(base)` in favor of `svc.NewAuthorizer(apikey.AuthorizerConfig) (policy.Authorizer, error)`, public `policy.PrincipalAuthorizer` / `policy.RestrictionChecker` and `scope.MembershipChecker` contracts, and trusted worker `Revalidate` + `Store.GetForShare` transactional row locking. Schema ships via additive tri-engine migration **`4920001_apikey_authority_mode.sql`** (existing rows explicitly backfill to `'independent_service'`).
+:::
+
+| Area | `v0.8.0` Highlights | Upgrade Notes (Including Breaking Changes) |
+|---|---|---|
+| **Dual-Mode API Keys & Explicit Authorizer Composition** (`modules/apikey`, `modules/apikey/database`) | Adds `AuthorityModeIndependentService` / `AuthorityModeCreatorBound`, `NewCreatorAuthority`, `CurrentKey`, `KeyPrincipalID`, `Revalidate`, and `Store.GetForShare`; replaces `svc.Authorizer(base)` with `svc.NewAuthorizer(apikey.AuthorizerConfig{...}) (policy.Authorizer, error)` | Apply **`4920001_apikey_authority_mode.sql`**; explicitly set `apikey.Config.DefaultMode` (and `CreatorAuthority` when allowing `CreatorBound`); migrate `svc.Authorizer(base)` to `svc.NewAuthorizer(...)` and handle `error`; custom `apikey.Store` implementations must persist `AuthorityMode` and implement `GetForShare` |
+| **Stable Policy Composition & Unified Ancestor Deny** (`security/policy`) | Adds `PrincipalAuthorizer`, `RestrictionChecker`, and `RulesExplicitlyDenied`; unifies `*policy.GrantAuthorizer` ancestor explicit-deny propagation across User/Role/Tenant/System layers | Transparent `Authorizer` decorators never alter allow/deny outcomes; review any legacy policies that relied on Role/Tenant ancestor denies not blocking child permissions |
+| **Neutral Membership & Liveness Ports** (`security/scope`, `tenancy`, `modules/organization`, `modules/identity`) | Adds `scope.MembershipChecker` (implemented by `scope.Registry`, `tenancy.Provider`, `organization.Provider`/`Store`) and `identity.Service.CheckAccountActive` | Purely additive; no breaking changes |
+| **API-Key Delegated Background Jobs** (`platform/jobs`, `platform/jobs/database`, `platform/jobs/postgres`) | Adds non-secret `jobs.Job.CredentialID`, enables `Delegated: true` for `Actor.Kind == "service" && CredentialID != ""`, and verifies `CredentialID` binding on `Enqueue` | Zero database migrations; workers call `apikey.Service.Revalidate(..., LockRow: true)` in `CheckActor` and final `uow.ReadWrite` commit transactions |
+
+---
+
 ## Upgrading to `v0.7.1`: Unified DI Clock (`kernel/clock`), Anti-Bypass Guardrails & `retract v0.7.0`
 
 :::tip[New in v0.7.1]

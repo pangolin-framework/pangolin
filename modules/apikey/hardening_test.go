@@ -23,8 +23,9 @@ func TestAPIKeyRotatePrivilegeEscalationBlocked(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,8 +59,9 @@ func TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +92,10 @@ func TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies(t *testing.T) {
 	}
 	keyPrincipal := created.Key.PrincipalRef()
 	keyCtx := bindPrincipal(t, keyPrincipal, "t1")
-	authz := svc.Authorizer(ga)
+	authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ga, Restrictions: ga})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Baseline: API key with no explicit deny in GrantAuthorizer is allowed its granted permissions!
 	if err := authz.Authorize(keyCtx, "books.write"); err != nil {
@@ -125,17 +130,24 @@ func TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies(t *testing.T) {
 	if err := authz.Authorize(keyCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("tenant deny bypassed: %v, want ErrDenied", err)
 	}
-	// Clear tenant deny; test custom base authorizer deny!
+	// Clear tenant deny; test positive ServicePolicy restriction!
 	_ = grantStore.SetGrant(ctx, policy.Grant{
 		Scope: t1, Provider: policy.ProviderTenant, ProviderKey: "t1",
 		Permission: "books.write", Decision: policy.Abstain,
 	})
-	customDenyAuthz := svc.Authorizer(fixedAuthz{allowed: []string{"books.read"}}) // denies books.write
-	if err := customDenyAuthz.Authorize(keyCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
-		t.Fatalf("custom base deny bypassed: %v, want ErrDenied", err)
+	svcPolicyAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ga, ServicePolicy: ga})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Nil GrantAuthorizer Store fails closed!
-	nilGA := svc.Authorizer(&policy.GrantAuthorizer{})
+	// Key principal has no positive grant in GrantStore, so ServicePolicy denies books.write!
+	if err := svcPolicyAuthz.Authorize(keyCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("ServicePolicy missing allow bypassed: %v, want ErrDenied", err)
+	}
+	// Nil GrantAuthorizer Store passed as Restrictions fails closed!
+	nilGA, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Restrictions: &policy.GrantAuthorizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := nilGA.Authorize(keyCtx, "books.write"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("nil GrantAuthorizer.Store allowed: %v", err)
 	}
@@ -168,8 +180,9 @@ func TestAPIKeyConcurrentRotateCASAndNotifyExpiringRace(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	var notifyHits atomic.Int32
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clock.Func(func() time.Time { return now }),
 		OnExpiring: func(_ context.Context, _ apikey.APIKey) error {
 			notifyHits.Add(1)
 			return nil

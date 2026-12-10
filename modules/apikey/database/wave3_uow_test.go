@@ -74,13 +74,15 @@ func TestAPIKeyStoreUOWCommitRollbackListByCreatorAndReadOnlyTouch(t *testing.T)
 		k1 := apikey.APIKey{
 			ID: "ak-uow-1", Scope: sc, Name: "a1", Prefix: "pgak_a1",
 			SecretHash: apikey.HashSecret("s1"), Creator: alice,
-			Permissions: []string{"books.read"}, ExpiresAt: &exp,
+			AuthorityMode: apikey.AuthorityModeIndependentService,
+			Permissions:   []string{"books.read"}, ExpiresAt: &exp,
 			CreatedAt: now, UpdatedAt: now,
 		}
 		k2 := apikey.APIKey{
 			ID: "ak-uow-2", Scope: sc, Name: "b1", Prefix: "pgak_b1",
 			SecretHash: apikey.HashSecret("s2"), Creator: bob,
-			Permissions: []string{"books.read"}, ExpiresAt: &exp,
+			AuthorityMode: apikey.AuthorityModeIndependentService,
+			Permissions:   []string{"books.read"}, ExpiresAt: &exp,
 			CreatedAt: now, UpdatedAt: now,
 		}
 		if err := store.Create(txCtx, k1); err != nil {
@@ -155,7 +157,8 @@ func TestAPIKeyStoreUOWCommitRollbackListByCreatorAndReadOnlyTouch(t *testing.T)
 		if err := store.Create(txCtx, apikey.APIKey{
 			ID: "ak-rb", Scope: sc, Name: "rb", Prefix: "pgak_rb",
 			SecretHash: apikey.HashSecret("srb"), Creator: alice,
-			Permissions: []string{"books.read"}, CreatedAt: now, UpdatedAt: now,
+			AuthorityMode: apikey.AuthorityModeIndependentService,
+			Permissions:   []string{"books.read"}, CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			return err
 		}

@@ -156,19 +156,20 @@ func optStr(v string) any {
 	return v
 }
 
-const apiKeyCols = "id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at"
+const apiKeyCols = "id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, authority_mode, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at"
 
 func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) {
 	var (
 		k                                                                apikey.APIKey
 		prevHash                                                         sql.NullString
+		modeRaw                                                          string
 		permsJSON                                                        string
 		prevExpRaw, expRaw, notifiedRaw, revRaw, lastRaw, crtRaw, updRaw any
 	)
 	if err := scanner.Scan(
 		&k.ID, &k.Scope.TenantID, &k.Scope.Kind, &k.Scope.ID,
 		&k.Name, &k.Prefix, &k.SecretHash, &prevHash, &prevExpRaw,
-		&k.Creator.Kind, &k.Creator.ID, &permsJSON,
+		&k.Creator.Kind, &k.Creator.ID, &modeRaw, &permsJSON,
 		&expRaw, &notifiedRaw, &revRaw, &k.RevokeReason, &lastRaw, &crtRaw, &updRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -176,10 +177,13 @@ func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) 
 		}
 		return apikey.APIKey{}, err
 	}
+	k.AuthorityMode = apikey.AuthorityMode(modeRaw)
 	if prevHash.Valid {
 		k.PrevSecretHash = prevHash.String
 	}
-	_ = json.Unmarshal([]byte(permsJSON), &k.Permissions)
+	if err := json.Unmarshal([]byte(permsJSON), &k.Permissions); err != nil {
+		return apikey.APIKey{}, fmt.Errorf("apikey: corrupt permissions JSON for %q: %w", k.ID, err)
+	}
 	parseOpt := func(raw any) (*time.Time, error) {
 		if raw == nil {
 			return nil, nil
@@ -216,20 +220,27 @@ func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) 
 }
 
 func (s *Store) Create(ctx context.Context, k apikey.APIKey) error {
+	if !k.AuthorityMode.Valid() {
+		return apikey.ErrInvalid
+	}
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
-	permsJSON, _ := json.Marshal(k.Permissions)
+	perms := k.Permissions
+	if perms == nil {
+		perms = []string{}
+	}
+	permsJSON, _ := json.Marshal(perms)
 	q := fmt.Sprintf(
-		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at) VALUES(%s)",
-		s.table(), d.Placeholders(1, 19),
+		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, authority_mode, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at) VALUES(%s)",
+		s.table(), d.Placeholders(1, 20),
 	)
 	_, err = exec.exec(ctx, q,
 		k.ID, k.Scope.TenantID, k.Scope.Kind, k.Scope.ID,
 		k.Name, k.Prefix, k.SecretHash, optStr(k.PrevSecretHash), optTS(d, k.PrevExpiresAt),
-		k.Creator.Kind, k.Creator.ID, string(permsJSON),
+		k.Creator.Kind, k.Creator.ID, string(k.AuthorityMode), string(permsJSON),
 		optTS(d, k.ExpiresAt), optTS(d, k.ExpiryNotifiedAt), optTS(d, k.RevokedAt), k.RevokeReason, optTS(d, k.LastUsedAt),
 		dbport.TimestampParam(d, k.CreatedAt), dbport.TimestampParam(d, k.UpdatedAt),
 	)
@@ -247,6 +258,33 @@ func (s *Store) Get(ctx context.Context, target scope.ScopeRef, keyID string) (a
 		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	return scanAPIKey(exec.queryRow(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
+}
+
+// GetForShare loads keyID inside an active ReadWrite UOW transaction while
+// acquiring a shared row lock (FOR SHARE on PostgreSQL and MySQL 8.4; writer
+// lock serialization on SQLite) so concurrent Revoke updates cannot race past
+// a final sensitive write.
+func (s *Store) GetForShare(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	if s == nil {
+		return apikey.APIKey{}, apikey.ErrInvalid
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return apikey.APIKey{}, err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return apikey.APIKey{}, err
+	}
+	d := s.Dialect.Effective()
+	suffix := ""
+	if d.Engine == dbport.EnginePostgres || d.Engine == dbport.EngineMySQL {
+		suffix = " FOR SHARE"
+	}
+	q := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s%s",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), suffix,
+	)
+	return scanAPIKey(ex.QueryRowWrite(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
 }
 
 func (s *Store) FindBySecretHash(ctx context.Context, secretHash string) (apikey.APIKey, error) {

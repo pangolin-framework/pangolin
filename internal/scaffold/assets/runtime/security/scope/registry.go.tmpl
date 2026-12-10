@@ -122,6 +122,50 @@ func (r *Registry) Admit(ctx context.Context, b ScopeBinding) (ScopeBinding, err
 	return current, nil
 }
 
+// CheckMembership verifies whether principal is currently admitted to ref via
+// the single registered authority for ref.Kind without requiring ctx to carry
+// principal's ambient identity (allowing verification-time, creator-bound
+// authorization, and worker revalidation checks). When ctx already carries a
+// bound scope or authenticated identity for a different tenant, CheckMembership
+// fails closed with ErrDenied to prevent cross-tenant probing.
+func (r *Registry) CheckMembership(ctx context.Context, principal PrincipalRef, ref ScopeRef) (string, error) {
+	if r == nil || ctx == nil {
+		return "", ErrDenied
+	}
+	if err := Validate(ref); err != nil {
+		return "", err
+	}
+	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
+		return "", ErrDenied
+	}
+	if b, ok := Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
+		return "", ErrDenied
+	}
+	if r.identity != nil {
+		if _, tenant, ok := r.identity(ctx); ok && tenant != ref.TenantID {
+			return "", ErrDenied
+		}
+	}
+	p := r.providers[ref.Kind]
+	if p == nil {
+		return "", ErrKindUnsupported
+	}
+	mc, ok := p.(MembershipChecker)
+	if !ok {
+		return "", ErrAuthorityUnavailable
+	}
+	rev, err := mc.CheckMembership(ctx, principal, ref)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(rev) == "" {
+		return "", ErrAuthorityUnavailable
+	}
+	return rev, nil
+}
+
+var _ MembershipChecker = (*Registry)(nil)
+
 // TenantScopeProvider depends only on trusted identity; it creates no fake Org.
 type TenantScopeProvider struct {
 	Identity   IdentityReader
@@ -139,6 +183,7 @@ func (p TenantScopeProvider) Resolve(ctx context.Context, principal PrincipalRef
 	}
 	return ScopeBinding{Ref: ref, Principal: principal, AuthorityRevision: "tenant-v1"}, nil
 }
+
 func (p TenantScopeProvider) Authorize(ctx context.Context, b ScopeBinding, permission string) error {
 	if permission == "" || p.Permission == nil {
 		return ErrDenied

@@ -976,6 +976,38 @@ func (s *Service) GetAccount(ctx context.Context, tenantID, accountID string) (A
 	return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 }
 
+// CheckAccountActive verifies that accountID in tenantID currently exists and
+// is in StateActive. Suspended, pending, rejected, deleted, or unreadable
+// accounts fail closed. Denied account states wrap scope.ErrDenied alongside
+// the domain sentinel so callers can distinguish policy denial from backend
+// authority outages.
+func (s *Service) CheckAccountActive(ctx context.Context, tenantID, accountID string) error {
+	if s == nil || s.cfg.Store == nil || ctx == nil {
+		return errors.Join(scope.ErrDenied, ErrInvalid)
+	}
+	if tenantID == "" || strings.TrimSpace(tenantID) != tenantID || accountID == "" || strings.TrimSpace(accountID) != accountID {
+		return errors.Join(scope.ErrDenied, ErrInvalid)
+	}
+	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return errors.Join(scope.ErrDenied, err)
+		}
+		return err
+	}
+	if acc.TenantID != tenantID || acc.ID != accountID {
+		return scope.ErrDenied
+	}
+	switch acc.State {
+	case StateActive:
+		return nil
+	case StatePending:
+		return errors.Join(scope.ErrDenied, ErrAccountPending)
+	default:
+		return errors.Join(scope.ErrDenied, ErrAccountSuspended)
+	}
+}
+
 // ListSessions lists sessions owned by accountID in tenantID.
 func (s *Service) ListSessions(ctx context.Context, tenantID, accountID string) ([]Session, error) {
 	return s.cfg.Store.ListSessions(ctx, tenantID, accountID)

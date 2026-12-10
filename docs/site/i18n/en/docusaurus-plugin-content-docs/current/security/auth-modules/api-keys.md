@@ -58,11 +58,11 @@ func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.
 
 ---
 
-## Step 2: Wire `apikey.Service` into `identity.Pipeline` and `Authorizer`
+## Step 2: Wire `apikey.Service` into `identity.Pipeline` and `NewAuthorizer`
 
-`*apikey.Service` implements **`security/identity.Verifier`** directly and provides **`Authorizer(base)`** to enforce the granted permission ceiling:
+`*apikey.Service` implements **`security/identity.Verifier`** directly and provides **`NewAuthorizer(apikey.AuthorizerConfig{...})`** with explicit, decorator-invariant separation of base authorization (`Base`), optional service policy (`ServicePolicy`), and narrowing restrictions (`Restrictions`), while `CreatorAuthority` is configured once on `apikey.Config`:
 
-```go title="Full wiring: Store → Service → Pipeline → X-API-Key Extractor → Ceiling Authorizer ✅"
+```go title="Full wiring: Store → Service → Pipeline → X-API-Key Extractor → NewAuthorizer ✅"
 package main
 
 import (
@@ -86,6 +86,7 @@ func wireAPIKeyModule(
 	dialect dbport.Dialect,
 	jwtVerifier secid.Verifier,
 	baseAuthz policy.Authorizer,
+	restrictions policy.RestrictionChecker,
 ) (*apikey.Service, *secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
 	// 1. Create the cross-3-DB Store
 	store, err := apikeydb.NewStore(db, dialect)
@@ -93,9 +94,10 @@ func wireAPIKeyModule(
 		return nil, nil, nil, nil, err
 	}
 
-	// 2. Create API Key Service with revocation and expiry hooks
+	// 2. Create API Key Service with an explicit DefaultMode and lifecycle hooks
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
 		OnRevoked: func(ctx context.Context, target scope.ScopeRef, keyID string) {
 			// e.g. disconnect active realtime connections in modules/realtime
 			slog.Info("api key revoked", "tenant", target.TenantID, "key_id", keyID)
@@ -126,12 +128,113 @@ func wireAPIKeyModule(
 	}
 	creds := transport.OneCredential(transport.BearerCredentials(), apiKeyExtractor)
 
-	// 5. Critical step: wrap your base authorizer with svc.Authorizer!
-	//    - API key callers (PrincipalService, "apikey:<id>") are strictly restricted to their key's Permissions;
-	//    - Human callers delegate to baseAuthz normally.
-	wrappedAuthz := svc.Authorizer(baseAuthz)
+	// 5. Compose Base and Restrictions explicitly (*policy.GrantAuthorizer implements both).
+	wrappedAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{
+		Base:         baseAuthz,
+		Restrictions: restrictions,
+	})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	return svc, pipe, wrappedAuthz, creds, nil
+}
+```
+
+---
+
+## Step 2.5: Creator-Bound Live Authorization, Domain ResourcePolicy & Worker Revalidation
+
+:::tip[New in v0.8.0]
+Starting in **v0.8.0**, `modules/apikey` ships additive tri-engine migration **`4920001_apikey_authority_mode.sql`** distinguishing **`AuthorityModeIndependentService`** (standalone service credentials; existing rows explicitly backfill to this mode) from **`AuthorityModeCreatorBound`** (live creator-bound authorization). In `AuthorityModeCreatorBound`, every `Verify`, `Authorize`, `Rotate`, `CurrentKey`, and `Revalidate` enforces `KeyValid AND CreatorActiveAndAdmitted AND CreatorCurrentlyAuthorized(permission) AND KeyCeilingContains(permission) AND RestrictionsPermit`; removing the creator's Allow grant or suspending the account denies immediately, and missing providers fail closed at startup.
+:::
+
+```go title="Wire Creator-bound API Keys, ResourcePolicy, and transactional Worker Revalidation ✅"
+package main
+
+import (
+	"context"
+	"errors"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func wireCreatorBoundAPIKey(
+	store apikey.Store,
+	idSvc *modid.Service,
+	scopeReg *scope.Registry,
+	ga *policy.GrantAuthorizer,
+) (*apikey.Service, policy.Authorizer, error) {
+	creatorAuth, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness: apikey.PrincipalLivenessFunc(func(ctx context.Context, tenantID string, p scope.PrincipalRef) error {
+			if p.Kind != secid.PrincipalUser {
+				return errors.Join(scope.ErrDenied, apikey.ErrCreatorInactive)
+			}
+			return idSvc.CheckAccountActive(ctx, tenantID, p.ID)
+		}),
+		Membership:  scopeReg,
+		Permissions: ga,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            store,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound, apikey.AuthorityModeIndependentService},
+		CreatorAuthority: creatorAuth,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{
+		Base:         ga,
+		Restrictions: ga,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return svc, authz, nil
+}
+
+// Combine policy.Require + svc.CurrentKey(ctx) inside domain use cases (permissions do not imply resource authorization).
+func checkDomainResource(ctx context.Context, svc *apikey.Service, authz policy.Authorizer, ownsResource func(userID string) bool) error {
+	return policy.Require(ctx, authz, "deployments.write", func(rCtx context.Context) error {
+		k, err := svc.CurrentKey(rCtx)
+		if err != nil {
+			return err
+		}
+		if !ownsResource(k.Creator.ID) {
+			return scope.ErrDenied
+		}
+		return nil
+	})
+}
+
+// Revalidate by non-secret KeyID with row-locking (LockRow: true) inside a trusted worker's final ReadWrite UOW.
+func revalidateBeforeActivate(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	svc *apikey.Service,
+	restrictions policy.RestrictionChecker,
+	target scope.ScopeRef,
+	keyID string,
+) error {
+	return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		_, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
+			Target:       target,
+			KeyID:        keyID,
+			Permission:   "deployments.write",
+			LockRow:      true,
+			Restrictions: restrictions,
+		})
+		return err
+	})
 }
 ```
 
@@ -233,8 +336,9 @@ func wireTenantConfigurableAPIKeys(
 		return nil, nil, err
 	}
 	akSvc, err := apikey.NewService(apikey.Config{
-		Store:    akStore,
-		Settings: setSvc,
+		Store:       akStore,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Settings:    setSvc,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -288,8 +392,10 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 
 ## Common Pitfalls
 
-- **❌ Pitfall: Plugging `apiKeySvc` into `identity.Pipeline` without wrapping `apiKeySvc.Authorizer(baseAuthz)`**
-  Without wrapping the authorizer, API key requests authenticate as `PrincipalService`, but `baseAuthz` will not check the key's `Permissions` list. Always wire `svc.Authorizer(baseAuthz)`.
+- **❌ Pitfall: Plugging `apiKeySvc` into `identity.Pipeline` without wiring `apiKeySvc.NewAuthorizer(...)`**
+  Without composing `svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ..., Restrictions: ...})`, API key requests authenticate as `PrincipalService`, but `baseAuthz` will not check the key's `Permissions` ceiling or authority mode.
+- **❌ Pitfall: Expecting issuance-time ceiling alone to revoke `independent_service` keys when the creator loses permissions**
+  `AuthorityModeIndependentService` enforces the ceiling at creation/rotation only (intended for standalone service credentials). When keys must immediately lose access upon creator suspension, scope exit, or Allow grant removal, explicitly choose **`AuthorityModeCreatorBound`** with `CreatorAuthority`.
 - **❌ Pitfall: Sending both `Authorization: Bearer ...` and `X-API-Key: ...` in the same request**
   `transport.OneCredential` fails closed with `ErrAmbiguousCredential` (401) rather than guessing which credential was intended.
 - **❌ Pitfall: Logging plaintext secrets or trying to display them again later**
