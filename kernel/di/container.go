@@ -282,7 +282,11 @@ func (c *container) resolve(ctx context.Context, id tokenID, s *operation) (valu
 		flights[id] = f
 	}
 	c.mu.Unlock()
-	r := &factoryResolver{container: c, scope: s, allowed: map[tokenID]bool{}}
+	factoryScope := s
+	if p.Lifetime == Singleton {
+		factoryScope = nil
+	}
+	r := &factoryResolver{container: c, scope: factoryScope, allowed: map[tokenID]bool{}}
 	r.active.Store(true)
 	for _, d := range p.DependsOn {
 		key, _ := identity(d)
@@ -290,10 +294,16 @@ func (c *container) resolve(ctx context.Context, id tokenID, s *operation) (valu
 	}
 	var cleanup Cleanup
 	defer r.active.Store(false)
-	factoryCtx, cancel := context.WithCancel(ctx)
+	baseCtx := ctx
+	if p.Lifetime == Singleton && s != nil {
+		// Decouple shared singleton construction from any initiating request scope
+		// cancellation so one caller timing out cannot abort or poison a singleton.
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	factoryCtx, cancel := context.WithCancel(baseCtx)
 	stopContainer := context.AfterFunc(c.lifeCtx, cancel)
 	stopScope := func() bool { return true }
-	if s != nil {
+	if s != nil && p.Lifetime != Singleton {
 		stopScope = context.AfterFunc(s.lifeCtx, cancel)
 	}
 	defer func() { stopContainer(); stopScope(); cancel() }()
@@ -325,7 +335,7 @@ func (c *container) resolve(ctx context.Context, id tokenID, s *operation) (valu
 	}
 	var closeErr error
 	c.mu.Lock()
-	if c.closed || s != nil && s.closed {
+	if c.closed || (s != nil && p.Lifetime != Singleton && s.closed) {
 		closeErr = fmt.Errorf("DI container or scope closed during factory %s", id.name)
 	} else {
 		if cleanup != nil {

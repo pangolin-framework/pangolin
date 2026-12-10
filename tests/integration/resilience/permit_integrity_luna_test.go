@@ -101,7 +101,7 @@ func lunaAssertEventBindings(t *testing.T, f *fixture, queue string) {
 
 func TestPermitIntegrityLunaEventSpoofAndRelease(t *testing.T) {
 	f := newFixture(t, nil)
-	p := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	p := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 	store, err := eventpg.NewBoundedStore(f.queue, p, eventpg.Capacity{Outbox: 3, Inbox: 3})
 	must(t, err)
 	provisionQueue(t, f, "outbox", 3, "resize")
@@ -370,7 +370,7 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8)`
 
 func TestPermitIntegrityLunaProvisionQueuesAtomicity(t *testing.T) {
 	f := newFixture(t, nil)
-	p := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	p := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 	store, err := eventpg.NewBoundedStore(f.queue, p, eventpg.Capacity{Outbox: 2, Inbox: 2})
 	must(t, err)
 	provisionQueue(t, f, "outbox", 2, "resize")

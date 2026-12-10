@@ -1,0 +1,139 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ErrUnsafeRole indicates that the PostgreSQL connection role or target table
+// RLS posture violates panGOlin's fail-closed isolation invariants (SUPERUSER,
+// BYPASSRLS, table ownership, or missing FORCE ROW LEVEL SECURITY).
+var ErrUnsafeRole = errors.New("POSTGRES_UNSAFE_APP_ROLE")
+
+// TableRef identifies a PostgreSQL table by schema and relation name.
+type TableRef struct {
+	Schema string
+	Table  string
+}
+
+type roleCheckConfig struct {
+	schemas        []string
+	forceRLSTables []TableRef
+}
+
+// RoleCheckOption customizes ValidateAppRole startup checks.
+type RoleCheckOption func(*roleCheckConfig)
+
+// WithOwnedSchemas restricts the table-ownership check to the specified
+// schemas instead of scanning all non-system schemas.
+func WithOwnedSchemas(schemas ...string) RoleCheckOption {
+	return func(c *roleCheckConfig) {
+		c.schemas = append(c.schemas, schemas...)
+	}
+}
+
+// WithForceRLSTables additionally verifies that every listed table exists, is
+// not owned by the active application role (directly or via role inheritance),
+// and has both ROW LEVEL SECURITY and FORCE ROW LEVEL SECURITY enabled.
+func WithForceRLSTables(tables ...TableRef) RoleCheckOption {
+	return func(c *roleCheckConfig) {
+		c.forceRLSTables = append(c.forceRLSTables, tables...)
+	}
+}
+
+// ValidateAppRole verifies at startup that the Resource's PostgreSQL pool uses
+// a least-privilege application role (not SUPERUSER, not BYPASSRLS, and not a
+// table owner). See ValidateAppRole for option details.
+func (r *Resource) ValidateAppRole(ctx context.Context, opts ...RoleCheckOption) error {
+	if r == nil {
+		return fmt.Errorf("%w: postgres resource is nil", ErrUnsafeRole)
+	}
+	return ValidateAppRole(ctx, r.Pool, opts...)
+}
+
+// ValidateAppRole fails closed unless the pool's active PostgreSQL role has
+// NOSUPERUSER, NOBYPASSRLS, and owns no business tables (directly or via role
+// membership inheritance). Optional checks can scope the ownership scan or
+// require FORCE ROW LEVEL SECURITY on explicit tables.
+func ValidateAppRole(ctx context.Context, pool *pgxpool.Pool, opts ...RoleCheckOption) error {
+	if ctx == nil || pool == nil {
+		return fmt.Errorf("%w: context and pool are required", ErrUnsafeRole)
+	}
+	var cfg roleCheckConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	schemas := make([]string, 0, len(cfg.schemas))
+	for _, s := range cfg.schemas {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return fmt.Errorf("%w: empty schema name in role check", ErrUnsafeRole)
+		}
+		schemas = append(schemas, trimmed)
+	}
+	tables := make([]TableRef, 0, len(cfg.forceRLSTables))
+	for _, tbl := range cfg.forceRLSTables {
+		s := strings.TrimSpace(tbl.Schema)
+		t := strings.TrimSpace(tbl.Table)
+		if s == "" || t == "" {
+			return fmt.Errorf("%w: invalid table reference %q.%q", ErrUnsafeRole, tbl.Schema, tbl.Table)
+		}
+		tables = append(tables, TableRef{Schema: s, Table: t})
+	}
+
+	var (
+		roleName  string
+		isSuper   bool
+		bypassRLS bool
+	)
+	if err := pool.QueryRow(ctx, `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&roleName, &isSuper, &bypassRLS); err != nil {
+		return fmt.Errorf("validate postgres app role: %w", err)
+	}
+	if isSuper {
+		return fmt.Errorf("%w: role %q has SUPERUSER privilege", ErrUnsafeRole, roleName)
+	}
+	if bypassRLS {
+		return fmt.Errorf("%w: role %q has BYPASSRLS privilege", ErrUnsafeRole, roleName)
+	}
+
+	var ownedSchema, ownedTable string
+	var ownErr error
+	if len(schemas) > 0 {
+		ownErr = pool.QueryRow(ctx, `SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname = ANY($1) AND pg_has_role(current_user, c.relowner, 'USAGE') ORDER BY 1, 2 LIMIT 1`, schemas).Scan(&ownedSchema, &ownedTable)
+	} else {
+		ownErr = pool.QueryRow(ctx, `SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND pg_has_role(current_user, c.relowner, 'USAGE') ORDER BY 1, 2 LIMIT 1`).Scan(&ownedSchema, &ownedTable)
+	}
+	if ownErr == nil {
+		return fmt.Errorf("%w: role %q owns table %s.%s", ErrUnsafeRole, roleName, ownedSchema, ownedTable)
+	}
+	if !errors.Is(ownErr, pgx.ErrNoRows) {
+		return fmt.Errorf("validate postgres table ownership: %w", ownErr)
+	}
+
+	for _, tbl := range tables {
+		var owns, rlsEnabled, forceRLS bool
+		err := pool.QueryRow(ctx, `SELECT pg_has_role(current_user, c.relowner, 'USAGE'), c.relrowsecurity, c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')`, tbl.Schema, tbl.Table).Scan(&owns, &rlsEnabled, &forceRLS)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: required RLS table %s.%s not found", ErrUnsafeRole, tbl.Schema, tbl.Table)
+		}
+		if err != nil {
+			return fmt.Errorf("validate postgres table RLS for %s.%s: %w", tbl.Schema, tbl.Table, err)
+		}
+		if owns {
+			return fmt.Errorf("%w: role %q owns table %s.%s", ErrUnsafeRole, roleName, tbl.Schema, tbl.Table)
+		}
+		if !rlsEnabled || !forceRLS {
+			return fmt.Errorf("%w: table %s.%s must enable FORCE ROW LEVEL SECURITY (rls=%v force=%v)", ErrUnsafeRole, tbl.Schema, tbl.Table, rlsEnabled, forceRLS)
+		}
+	}
+
+	return nil
+}

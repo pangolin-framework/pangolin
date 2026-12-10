@@ -50,6 +50,13 @@ func NewReceiver(store Store, registry *distributed.Registry, group string, veri
 	return &Receiver{store, registry, group, verify, alert}, nil
 }
 func (r *Receiver) Receive(ctx context.Context, event distributed.Envelope, ack func(context.Context) error) error {
+	return r.ReceiveWithReject(ctx, event, ack, nil)
+}
+
+// ReceiveWithReject behaves like Receive, and additionally invokes reject (when
+// non-nil) on ErrContentConflict so the broker can terminate redelivery without
+// acknowledging or overwriting the original persisted event.
+func (r *Receiver) ReceiveWithReject(ctx context.Context, event distributed.Envelope, ack, reject func(context.Context) error) error {
 	if ack == nil {
 		return ErrUnavailable
 	}
@@ -67,6 +74,9 @@ func (r *Receiver) Receive(ctx context.Context, event distributed.Envelope, ack 
 	if err = r.store.Persist(ctx, r.group, event, raw, producer); err != nil {
 		if errors.Is(err, ErrContentConflict) {
 			r.alert(ctx, ErrContentConflict)
+			if reject != nil {
+				return errors.Join(err, reject(ctx))
+			}
 		}
 		return err
 	}

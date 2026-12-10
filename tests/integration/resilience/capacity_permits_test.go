@@ -245,7 +245,7 @@ func TestPermitJobsNoCrossTenantSerialization(t *testing.T) {
 // their permits until purge, and duplicate keys need no free capacity.
 func TestPermitEventUpgradeAdoption(t *testing.T) {
 	f := newFixture(t, nil)
-	p := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	p := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 	ref := scope.ScopeRef{TenantID: "tenant-a", Kind: "tenant", ID: "tenant-a"}
 	seed := envelope(ref)
 	unbounded, err := eventpg.NewStore(f.queue, p)
@@ -342,7 +342,7 @@ func TestPermitEventUpgradeAdoption(t *testing.T) {
 // A terminated backend releases its claim exactly like an explicit rollback.
 func TestPermitDuplicateRacesAndCrashRecovery(t *testing.T) {
 	f := newFixture(t, nil)
-	p := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	p := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 	store, err := eventpg.NewBoundedStore(f.queue, p, eventpg.Capacity{Outbox: 4, Inbox: 3})
 	must(t, err)
 	provisionQueue(t, f, "outbox", 4, "resize")
@@ -479,7 +479,7 @@ func TestPermitDuplicateRacesAndCrashRecovery(t *testing.T) {
 // the app role never gains access to other owners' rows or permit tables.
 func TestPermitTypedFailuresAndRLS(t *testing.T) {
 	f := newFixture(t, nil)
-	p := outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	p := outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 	store, err := eventpg.NewBoundedStore(f.queue, p, eventpg.Capacity{Outbox: 2, Inbox: 2})
 	must(t, err)
 	provisionQueue(t, f, "outbox", 2, "resize")

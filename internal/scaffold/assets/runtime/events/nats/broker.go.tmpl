@@ -78,6 +78,10 @@ type Delivery struct {
 }
 
 func (d *Delivery) Ack(ctx context.Context) error { return d.message.AckSync(nats.Context(ctx)) }
+
+// Reject permanently terminates broker redelivery for an unrecoverable
+// delivery (such as an authenticated inbox content conflict).
+func (d *Delivery) Reject() error { return d.message.Term() }
 func (b *Broker) Subscribe(durable string) (*Subscription, error) {
 	if durable == "" {
 		return nil, fmt.Errorf("durable consumer required")

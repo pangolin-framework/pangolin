@@ -141,8 +141,9 @@ func TestSubscriptionNextPoisonPillEmptyAndClose(t *testing.T) {
 	if err != nil || del == nil || del.Envelope.ID != "ev-1" {
 		t.Fatalf("valid Next failed: %+v err=%v", del, err)
 	}
-	// Ack on unbound msg returns error cleanly (covers Delivery.Ack).
+	// Ack/Reject on unbound msg returns error cleanly (covers Delivery.Ack and Delivery.Reject).
 	_ = del.Ack(ctx)
+	_ = del.Reject()
 	if err := subOK.Close(); err != nil || !ps.unsubbed {
 		t.Fatalf("Close failed: err=%v unsubbed=%v", err, ps.unsubbed)
 	}

@@ -206,3 +206,97 @@ func TestDICloseConcurrencyWithExpiredContexts(t *testing.T) {
 		t.Fatalf("cleanup calls = %d, want 1", got)
 	}
 }
+
+func TestSingletonConstructionDecoupledFromRequestScope(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var cleaned atomic.Int32
+	k := NewKey[*int]("lazy-singleton")
+	id, err := identity(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	c := &container{
+		providers: map[tokenID]Provider{
+			id: {
+				Key:      k,
+				Lifetime: Singleton,
+				Factory: func(fctx context.Context, _ Resolver) (any, Cleanup, error) {
+					close(started)
+					<-release
+					if fctx.Err() != nil {
+						return nil, nil, fctx.Err()
+					}
+					v := 42
+					return &v, func(context.Context) error {
+						cleaned.Add(1)
+						return nil
+					}, nil
+				},
+			},
+		},
+		singletons:       map[tokenID]any{},
+		singletonFlights: map[tokenID]*flight{},
+		scopes:           map[*operation]bool{},
+		lifeCtx:          lifeCtx,
+		lifeCancel:       lifeCancel,
+		activeZero:       closedSignal(),
+		closeDone:        make(chan struct{}),
+		timeout:          500 * time.Millisecond,
+	}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	sc, err := c.OpenScope(reqCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	var got any
+	var resolveErr error
+	go func() {
+		defer close(done)
+		got, resolveErr = sc.Resolve(reqCtx, k)
+	}()
+
+	<-started
+	reqCancel()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- sc.Close(context.Background()) }()
+	op := sc.(*operation)
+	for {
+		c.mu.Lock()
+		isClosed := op.closed
+		c.mu.Unlock()
+		if isClosed {
+			break
+		}
+	}
+	close(release)
+	<-done
+	if resolveErr != nil {
+		t.Fatalf("singleton construction should survive request scope cancellation/close, got %v", resolveErr)
+	}
+	if ptr, ok := got.(*int); !ok || *ptr != 42 {
+		t.Fatalf("unexpected singleton value: %#v", got)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("scope Close failed: %v", err)
+	}
+	if cleaned.Load() != 0 {
+		t.Fatalf("singleton cleanup must not run on request scope close, got %d", cleaned.Load())
+	}
+	// Subsequent caller obtains the cached singleton.
+	got2, err := c.Resolve(context.Background(), k)
+	if err != nil || got2 != got {
+		t.Fatalf("expected cached singleton, got (%#v, %v)", got2, err)
+	}
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("container Close failed: %v", err)
+	}
+	if cleaned.Load() != 1 {
+		t.Fatalf("singleton cleanup must run once on container close, got %d", cleaned.Load())
+	}
+}

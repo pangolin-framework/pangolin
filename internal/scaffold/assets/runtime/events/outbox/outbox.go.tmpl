@@ -27,7 +27,7 @@ type Policy struct {
 }
 
 func (p Policy) Validate() error {
-	if p.Lease <= 0 || p.SendTimeout <= 0 || p.RetryInitial <= 0 || p.RetryMax < p.RetryInitial || p.MaxAttempts <= 0 || !(p.JitterFraction >= 0 && p.JitterFraction <= 1) {
+	if p.Lease <= 0 || p.SendTimeout <= 0 || p.SendTimeout >= p.Lease || p.RetryInitial <= 0 || p.RetryMax < p.RetryInitial || p.MaxAttempts <= 0 || !(p.JitterFraction >= 0 && p.JitterFraction <= 1) {
 		return fmt.Errorf("invalid outbox retry policy")
 	}
 	return nil

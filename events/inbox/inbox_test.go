@@ -103,6 +103,12 @@ func TestReceiverGuards(t *testing.T) {
 	if e := r.Receive(context.Background(), fact(), ack); !errors.Is(e, ErrContentConflict) || alerts != 1 {
 		t.Fatal(e, alerts)
 	}
+	rejected := 0
+	acked := 0
+	rejectErr := errors.New("term failed")
+	if e := r.ReceiveWithReject(context.Background(), fact(), func(context.Context) error { acked++; return nil }, func(context.Context) error { rejected++; return rejectErr }); !errors.Is(e, ErrContentConflict) || !errors.Is(e, rejectErr) || alerts != 2 || rejected != 1 || acked != 0 {
+		t.Fatalf("ReceiveWithReject conflict: err=%v alerts=%d rejected=%d acked=%d", e, alerts, rejected, acked)
+	}
 	s.persistErr = nil
 	if e := r.Receive(context.Background(), fact(), func(context.Context) error { return cause }); !errors.Is(e, cause) {
 		t.Fatal(e)

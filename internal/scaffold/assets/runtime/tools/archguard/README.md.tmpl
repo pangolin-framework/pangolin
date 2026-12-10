@@ -8,7 +8,7 @@ Zero-dependency Go stdlib static architectural and SQL-safety guardrail for panG
 - `LAYER_DOMAIN_PURITY`: forbids `domain` packages from importing runtime, HTTP, or database/driver packages.
 - `LAYER_APPLICATION_BOUNDARY`: forbids `application` packages from importing concrete DB drivers or transport adapters.
 - `UOW_NO_RAW_DB_OPEN`: flags direct calls and function-value references to `database/sql.Open` / `OpenDB` and `pgxpool.New` / `NewWithConfig` across aliased imports unless annotated with `//archguard:allow-raw-sql reason=<justification>`.
-- `UOW_NO_BYPASS`: flags `.BeginTx()` / `.Pool()` calls on resolved database handle types (`*sql.DB`, `*sql.Conn`, `*pgxpool.Pool`, `persistence/database.SQLResource`, etc.) while avoiding false positives on unrelated domain types.
+- `UOW_NO_BYPASS`: flags `.Begin()` / `.BeginTx()` / `.Pool()` calls on resolved database handle types (`*sql.DB`, `*sql.Conn`, `*pgxpool.Pool`, `persistence/database.SQLResource`, etc.) while avoiding false positives on unrelated domain types.
 - `DATAFILTER_SOFT_DELETE_ESCAPE`: strips SQL comments and flags raw SQL `SELECT`/`UPDATE` literals targeting declared `SoftDeleteTables` (including schema-qualified tables) when no `WHERE`/`ON` predicate references `SoftDeleteColumn` (e.g. `deleted_at IS NULL`), unless annotated with `//archguard:allow-soft-delete-escape reason=<justification>`.
 - `SEED_NO_DIALECT_SQL`: flags dialect-specific SQL literals (`ON CONFLICT`, `INSERT IGNORE`, `INSERT OR IGNORE`, `$1`) in seed files unless annotated with `//archguard:allow-dialect-sql reason=<justification>`.
 
