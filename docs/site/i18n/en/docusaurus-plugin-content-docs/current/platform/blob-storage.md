@@ -4,16 +4,16 @@ description: Typed Blob Containers, default fallback providers, two-phase Stage/
 ---
 
 :::tip[New in v0.4.0 · Hardened in v0.8.0]
-`v0.4.0` introduces `platform/blob`, `platform/blob/local`, cross-3-DB `platform/blob/database` (migration `4700003_blob.sql`), and the independent Go sub-module `platform/blob/s3`. `v0.8.0` adds hard-quota ledger migration `4920002_blob_quota.sql`, `DefaultMaxObjectBytes` (64 MiB default per-object cap), and metadata-first staging to eliminate concurrent quota TOCTOU overruns and untracked orphan writes.
+`v0.4.0` introduces `platform/blob`, `platform/blob/local`, cross-3-DB `platform/blob/database` (migration `4700003_blob.sql`), and the independent Go sub-module `platform/blob/s3`. `v0.8.0` adds hard-quota ledger migration `4920002_blob_quota.sql`, upload-lease migration `4920003_blob_upload_lease.sql`, `DefaultMaxObjectBytes` (64 MiB default per-object cap), `StateUploading` lease fencing, active-UOW fail-closed guards on `Stage`/`Overwrite`, and transactional `OverwriteFromStaged`.
 :::
 
 ## Typed Blob Containers & Two-Phase Uploads
 
-Each Blob Container binds its own storage Provider (Local, S3, or fallback default), multi-tenant isolation mode, per-object size limit (defaulting to `blob.DefaultMaxObjectBytes = 64 MiB`), and optional Edition quota feature:
+Each Blob Container binds its own storage Provider (Local, S3, or fallback default), multi-tenant isolation mode, per-object size limit (defaulting to `blob.DefaultMaxObjectBytes = 64 MiB`), and optional Edition quota feature (declaring `QuotaFeature` requires `WithQuotaChecker` on `NewRegistry`):
 
-1. **`Stage` (Phase 1)**: validates scope and per-object size limit while computing SHA-256, atomically reserves tenant quota (`committed + staged + size <= limit`) in `pangolin_blob.quotas` / `pangolin_blob_quotas` and writes the `staged` metadata record with `StagingTTL` first, then writes bytes to physical storage. On physical write failure, best-effort cleanup deletes the staged record and releases the reservation so crashes never leave untracked orphans.
+1. **`Stage` (Phase 1 — MUST run outside `uow.Within`)**: validates scope and per-object size limit while computing SHA-256, atomically reserves tenant quota (`committed + staged + uploading + size <= limit`) in `pangolin_blob.quotas` / `pangolin_blob_quotas` and writes a leased `uploading` row first, uploads bytes to physical storage, and atomically CAS-promotes `uploading → staged` under `UploadToken` fencing (immediately deleting late bytes and returning `ErrStateConflict` if GC already reclaimed an expired upload). Calling `Stage` or `Overwrite` inside an active UOW fails closed; use `Stage` outside the UOW followed by `OverwriteFromStaged` inside the UOW.
 2. **`Commit` (Phase 2)**: runs inside `uow.Within`, joining the active DB transaction to transition `staged → committed`; rolled-back transactions never expose staged files.
-3. **`CollectOrphans` (Background GC)**: removes expired staged uploads and `MarkDeleting` blobs from physical storage and metadata, reclaiming quota cleanly.
+3. **`CollectOrphans` (Background GC)**: removes expired `uploading` (past `UploadLease`), expired `staged` (past `StagingTTL`), and `MarkDeleting` blobs from physical storage and metadata, reclaiming quota cleanly.
 
 ```go
 package example

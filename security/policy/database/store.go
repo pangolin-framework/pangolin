@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 	"time"
 
@@ -714,20 +715,25 @@ func (s *Store) ListRoles(ctx context.Context, target scope.ScopeRef) ([]policy.
 func (s *Store) assignRoleSQL(d dbport.Dialect) string {
 	if d.Engine == dbport.EngineMySQL {
 		return fmt.Sprintf(
-			"INSERT INTO %s(tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, assigned_at) VALUES(%s)",
-			s.assignmentsTable(), d.Placeholders(1, 7),
+			"INSERT INTO %s(tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin, assigned_at) VALUES(%s)",
+			s.assignmentsTable(), d.Placeholders(1, 8),
 		)
 	}
 	return fmt.Sprintf(
-		"INSERT INTO %s(tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, assigned_at) VALUES(%s) ON CONFLICT (tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id) DO NOTHING",
-		s.assignmentsTable(), d.Placeholders(1, 7),
+		"INSERT INTO %s(tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin, assigned_at) VALUES(%s) ON CONFLICT (tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin) DO NOTHING",
+		s.assignmentsTable(), d.Placeholders(1, 8),
 	)
 }
 
-// AssignRole idempotently assigns a role to a principal in the same exact scope.
+// AssignRole idempotently assigns a role to a principal in the same exact scope
+// under a.Origin (defaulting to policy.OriginManual when empty).
 func (s *Store) AssignRole(ctx context.Context, a policy.RoleAssignment) error {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(a.Scope) != nil || strings.TrimSpace(a.RoleID) == "" || a.Principal.ID == "" || (a.Principal.Kind != "user" && a.Principal.Kind != "service") {
 		return policy.ErrInvalid
+	}
+	origin, err := policy.NormalizeOrigin(a.Origin)
+	if err != nil {
+		return err
 	}
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
@@ -740,7 +746,7 @@ func (s *Store) AssignRole(ctx context.Context, a policy.RoleAssignment) error {
 	query := s.assignRoleSQL(d)
 	_, err = exec.exec(ctx, query,
 		a.Scope.TenantID, a.Scope.Kind, a.Scope.ID,
-		a.Principal.Kind, a.Principal.ID, a.RoleID,
+		a.Principal.Kind, a.Principal.ID, a.RoleID, origin,
 		dbport.TimestampParam(d, s.now()),
 	)
 	if err != nil {
@@ -755,10 +761,20 @@ func (s *Store) AssignRole(ctx context.Context, a policy.RoleAssignment) error {
 	return nil
 }
 
-// UnassignRole removes a role assignment from a principal.
+// UnassignRole removes a manual role assignment from a principal.
 func (s *Store) UnassignRole(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID string) error {
+	return s.UnassignRoleByOrigin(ctx, target, principal, roleID, policy.OriginManual)
+}
+
+// UnassignRoleByOrigin removes a role assignment belonging exclusively to origin
+// without disturbing assignments owned by other origins.
+func (s *Store) UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID, origin string) error {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" || principal.ID == "" {
 		return policy.ErrInvalid
+	}
+	normOrigin, err := policy.NormalizeOrigin(origin)
+	if err != nil {
+		return err
 	}
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
@@ -766,16 +782,163 @@ func (s *Store) UnassignRole(ctx context.Context, target scope.ScopeRef, princip
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND role_id = %s",
+		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND role_id = %s AND origin = %s",
+		s.assignmentsTable(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+	)
+	_, err = exec.exec(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, roleID, normOrigin)
+	return err
+}
+
+// SyncOriginRoles atomically replaces all role assignments owned by origin for
+// (target, principal) with desiredRoleIDs while leaving all other origins untouched.
+func (s *Store) SyncOriginRoles(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desiredRoleIDs []string) error {
+	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
+		return policy.ErrInvalid
+	}
+	normOrigin := strings.TrimSpace(origin)
+	if normOrigin == "" || len(normOrigin) > policy.MaxOriginLength {
+		return policy.ErrInvalid
+	}
+	seen := make(map[string]struct{}, len(desiredRoleIDs))
+	desired := make([]string, 0, len(desiredRoleIDs))
+	for _, rid := range desiredRoleIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			return policy.ErrInvalid
+		}
+		if _, dup := seen[rid]; !dup {
+			seen[rid] = struct{}{}
+			desired = append(desired, rid)
+		}
+	}
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		if err := s.syncOriginRolesWith(ctx, exec, target, principal, normOrigin, desired); err != nil {
+			if sc, ok := uow.Current(ctx); ok {
+				_ = sc.SetRollbackOnly(err)
+			}
+			return err
+		}
+		return nil
+	}
+	//archguard:allow-raw-sql reason=infrastructure permission store atomic origin role sync outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.syncOriginRolesWith(ctx, stdExec{db: tx}, target, principal, normOrigin, desired); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) syncOriginRolesWith(ctx context.Context, exec queryExec, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desired []string) error {
+	d := s.Dialect.Effective()
+	// Verify all desired roles exist first so failure never leaves partial mutations.
+	for _, rid := range desired {
+		qRole := fmt.Sprintf(
+			"SELECT role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
+			s.rolesTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		var foundID string
+		if err := exec.queryRow(ctx, qRole, target.TenantID, target.Kind, target.ID, rid).Scan(&foundID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return policy.ErrNotFound
+			}
+			return err
+		}
+	}
+
+	// Lock existing rows for this origin and apply a minimal diff so unchanged
+	// assignments preserve their original assigned_at timestamp and concurrent
+	// logins avoid MySQL InnoDB gap-lock deadlocks from DELETE-all + INSERT-all.
+	selSQL := fmt.Sprintf(
+		"SELECT role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND origin = %s",
 		s.assignmentsTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	_, err = exec.exec(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, roleID)
-	return err
+	if d.Engine != dbport.EngineSQLite {
+		selSQL += " FOR UPDATE"
+	}
+	rows, err := exec.query(ctx, selSQL, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, origin)
+	if err != nil {
+		return err
+	}
+	current := make(map[string]bool)
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			rows.Close()
+			return err
+		}
+		current[rid] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	desiredSet := make(map[string]bool, len(desired))
+	for _, rid := range desired {
+		desiredSet[rid] = true
+	}
+
+	var toRemove []string
+	for rid := range current {
+		if !desiredSet[rid] {
+			toRemove = append(toRemove, rid)
+		}
+	}
+	slices.Sort(toRemove)
+	if len(toRemove) > 0 {
+		delSQL := fmt.Sprintf(
+			"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND role_id = %s AND origin = %s",
+			s.assignmentsTable(),
+			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+			d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+		)
+		for _, rid := range toRemove {
+			if _, err := exec.exec(ctx, delSQL, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, rid, origin); err != nil {
+				return err
+			}
+		}
+	}
+
+	insSQL := s.assignRoleSQL(d)
+	ts := dbport.TimestampParam(d, s.now())
+	for _, rid := range desired {
+		if current[rid] {
+			continue
+		}
+		if _, err := exec.exec(ctx, insSQL,
+			target.TenantID, target.Kind, target.ID,
+			principal.Kind, principal.ID, rid, origin, ts,
+		); err != nil {
+			if d.Engine == dbport.EngineMySQL && dbport.IsUniqueViolation(err) {
+				continue
+			}
+			if isForeignKeyViolation(err) {
+				return fmt.Errorf("%w: %w", policy.ErrNotFound, err)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
-// PrincipalRoleIDs returns all role IDs assigned to principal inside target.
+// PrincipalRoleIDs returns all distinct role IDs assigned to principal inside
+// target across all active assignment origins.
 func (s *Store) PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) ([]string, error) {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return nil, policy.ErrInvalid
@@ -786,7 +949,7 @@ func (s *Store) PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, pri
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s ORDER BY role_id ASC",
+		"SELECT DISTINCT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s ORDER BY role_id ASC",
 		s.assignmentsTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5),
@@ -813,8 +976,8 @@ func (s *Store) PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, pri
 	return out, nil
 }
 
-// RoleHolderCounts returns the number of assigned principals per role ID inside
-// target in a single GROUP BY query.
+// RoleHolderCounts returns the number of distinct assigned principals per role
+// ID inside target in a single GROUP BY query across all origins.
 func (s *Store) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error) {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
 		return nil, policy.ErrInvalid
@@ -825,7 +988,7 @@ func (s *Store) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (ma
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT role_id, COUNT(*) FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s GROUP BY role_id",
+		"SELECT role_id, COUNT(*) FROM (SELECT DISTINCT role_id, principal_kind, principal_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s) AS distinct_holders GROUP BY role_id",
 		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
 	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID)
@@ -848,8 +1011,8 @@ func (s *Store) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (ma
 	return counts, nil
 }
 
-// RoleHolders returns all principals assigned to roleID inside target, ordered
-// by principal_kind, principal_id.
+// RoleHolders returns all distinct principals assigned to roleID inside target,
+// ordered by principal_kind, principal_id.
 func (s *Store) RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error) {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return nil, policy.ErrInvalid
@@ -860,7 +1023,7 @@ func (s *Store) RoleHolders(ctx context.Context, target scope.ScopeRef, roleID s
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT principal_kind, principal_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s ORDER BY principal_kind ASC, principal_id ASC",
+		"SELECT DISTINCT principal_kind, principal_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s ORDER BY principal_kind ASC, principal_id ASC",
 		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID, roleID)
@@ -882,8 +1045,8 @@ func (s *Store) RoleHolders(ctx context.Context, target scope.ScopeRef, roleID s
 	return out, nil
 }
 
-// ListRoleAssignments returns all role assignments inside target ordered by
-// role_id, principal_kind, principal_id.
+// ListRoleAssignments returns all role assignments (including Origin) inside
+// target ordered by role_id, principal_kind, principal_id, origin.
 func (s *Store) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) ([]policy.RoleAssignment, error) {
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
 		return nil, policy.ErrInvalid
@@ -894,7 +1057,7 @@ func (s *Store) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) 
 	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
-		"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, assigned_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY role_id ASC, principal_kind ASC, principal_id ASC",
+		"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin, assigned_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY role_id ASC, principal_kind ASC, principal_id ASC, origin ASC",
 		s.assignmentsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
 	rows, err := exec.query(ctx, query, target.TenantID, target.Kind, target.ID)
@@ -905,10 +1068,10 @@ func (s *Store) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) 
 	var out []policy.RoleAssignment
 	for rows.Next() {
 		var (
-			tid, sk, sid, pk, pid, rid string
-			assignedRaw                any
+			tid, sk, sid, pk, pid, rid, orig string
+			assignedRaw                      any
 		)
-		if err := rows.Scan(&tid, &sk, &sid, &pk, &pid, &rid, &assignedRaw); err != nil {
+		if err := rows.Scan(&tid, &sk, &sid, &pk, &pid, &rid, &orig, &assignedRaw); err != nil {
 			return nil, err
 		}
 		at, err := dbport.ParseTimestamp(assignedRaw)
@@ -922,6 +1085,7 @@ func (s *Store) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) 
 			Scope:      scope.ScopeRef{TenantID: tid, Kind: sk, ID: sid},
 			Principal:  scope.PrincipalRef{Kind: pk, ID: pid},
 			RoleID:     rid,
+			Origin:     orig,
 			AssignedAt: at,
 		})
 	}

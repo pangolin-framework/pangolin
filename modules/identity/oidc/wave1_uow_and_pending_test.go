@@ -332,7 +332,7 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 	if roles, err := polStore.PrincipalRoleIDs(ctx, t1, scope.PrincipalRef{Kind: "user", ID: committedAccID}); err != nil || !slices.Equal(roles, []string{"role-member"}) {
 		t.Fatalf("committed roles = (%v, %v)", roles, err)
 	}
-	if _, err := oidcStore.GetLink(ctx, "t1", "idp1", "sub-commit"); err != nil {
+	if _, err := oidcStore.GetLink(ctx, "t1", "idp1", 1, "sub-commit"); err != nil {
 		t.Fatalf("committed oidc link missing: %v", err)
 	}
 	if _, err := akStore.Get(ctx, t1, committedKeyID); err != nil {
@@ -407,7 +407,7 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 	if roles, err := polStore.PrincipalRoleIDs(ctx, t1, scope.PrincipalRef{Kind: "user", ID: rolledAccID}); err != nil || len(roles) != 0 {
 		t.Fatalf("rolled-back roles persisted: (%v, %v)", roles, err)
 	}
-	if _, err := oidcStore.GetLink(ctx, "t1", "idp1", "sub-rollback"); !errors.Is(err, oidc.ErrLinkNotFound) {
+	if _, err := oidcStore.GetLink(ctx, "t1", "idp1", 1, "sub-rollback"); !errors.Is(err, oidc.ErrLinkNotFound) {
 		t.Fatalf("rolled-back oidc link persisted: %v", err)
 	}
 	if _, err := akStore.Get(ctx, t1, rolledKeyID); !errors.Is(err, apikey.ErrNotFound) {
@@ -511,13 +511,16 @@ func TestOIDCUnboundCreatePendingCommitsInsideOuterUOW(t *testing.T) {
 
 	ticket := "olt_uow_pending_r15"
 	if err := stateStore.PutTicket(ctx, ticket, oidc.LinkTicket{
-		TenantID:      "t1",
-		ProviderID:    "idp-appr",
-		Subject:       "sub-uow-r15",
-		Email:         "uow-r15@example.com",
-		EmailVerified: true,
-		DisplayName:   "UOW Pending User",
-		ExpiresAt:     now.Add(10 * time.Minute),
+		TenantID:           "t1",
+		ProviderID:         "idp-appr",
+		ProviderGeneration: 1,
+		IssuerURL:          "https://idp.test",
+		ClientID:           "c1",
+		Subject:            "sub-uow-r15",
+		Email:              "uow-r15@example.com",
+		EmailVerified:      true,
+		DisplayName:        "UOW Pending User",
+		ExpiresAt:          now.Add(10 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
 	}

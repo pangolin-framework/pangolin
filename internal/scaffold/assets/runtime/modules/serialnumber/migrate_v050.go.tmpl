@@ -5,12 +5,37 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 )
+
+var (
+	// ErrUnmigratedLegacyCounters is returned by MigrateV050CountersStrict when
+	// one or more unrecognized v0.5.0 counter keys remain unmigrated.
+	ErrUnmigratedLegacyCounters = errors.New("SERIALNUMBER_UNMIGRATED_LEGACY_COUNTERS")
+	// ErrInsufficientMigrationPrivilege is returned on PostgreSQL when the
+	// migration connection lacks SUPERUSER or BYPASSRLS and would silently see
+	// zero rows under FORCE ROW LEVEL SECURITY.
+	ErrInsufficientMigrationPrivilege = errors.New("SERIALNUMBER_MIGRATION_ROLE_REQUIRES_BYPASSRLS")
+)
+
+// V050MigrationOptions configures strict preflight and dry-run behavior for
+// MigrateV050CountersStrict.
+type V050MigrationOptions struct {
+	// DryRun inspects legacy counters and computes the migration plan without
+	// modifying database rows (rolls back before returning).
+	DryRun bool
+	// Strict fails closed with ErrUnmigratedLegacyCounters (rolling back) when
+	// any unallowed legacy counter row cannot be mapped to a target v0.5.1+ key.
+	Strict bool
+	// AllowSkippedNames lists exact legacy counter names explicitly acknowledged
+	// by the operator as retired/unused so Strict mode does not block on them.
+	AllowSkippedNames []string
+}
 
 // LegacyV050Counter describes one unmigrated v0.5.0 sequence counter row in
 // pangolin_sequence.sequences using the pre-v0.5.1 8-hex-character structure
@@ -27,6 +52,24 @@ type V050MigrationReport struct {
 	Migrated        int
 	Skipped         int
 	RemainingLegacy int
+	DryRun          bool
+	Unmigrated      []LegacyV050Counter
+}
+
+func checkPostgresMigrationRole(ctx context.Context, db *sql.DB, d dbport.Dialect) error {
+	if d.Engine != dbport.EnginePostgres {
+		return nil
+	}
+	var isSuper, bypassRLS, isWorker bool
+	//archguard:allow-raw-sql reason=explicit administrative v0.5.0 migration PostgreSQL BYPASSRLS/worker role preflight check outside business UOW
+	const q = "SELECT rolsuper, rolbypassrls, EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = 'pangolin_worker' AND pg_has_role(current_user, r.oid, 'USAGE')) FROM pg_roles WHERE rolname = current_user"
+	if err := db.QueryRowContext(ctx, q).Scan(&isSuper, &bypassRLS, &isWorker); err != nil {
+		return fmt.Errorf("%w: failed to verify PostgreSQL migration role privileges: %v", ErrInsufficientMigrationPrivilege, err)
+	}
+	if !isSuper && !bypassRLS && !isWorker {
+		return fmt.Errorf("%w: PostgreSQL role lacks SUPERUSER, BYPASSRLS, and pangolin_worker privileges and cannot inspect FORCE RLS table pangolin_sequence.sequences", ErrInsufficientMigrationPrivilege)
+	}
+	return nil
 }
 
 var legacyV050CounterKeyRE = regexp.MustCompile(`^sn:[A-Za-z0-9_-]{1,64}:[0-9a-f]{8}(?::[0-9a-f]{32})?$`)
@@ -67,6 +110,9 @@ func DetectLegacyV050Counters(ctx context.Context, db *sql.DB, dialect dbport.Di
 		return nil, ErrInvalid
 	}
 	d := dialect.Effective()
+	if err := checkPostgresMigrationRole(ctx, db, d); err != nil {
+		return nil, err
+	}
 	tbl := d.Table("pangolin_sequence", "sequences")
 	q := fmt.Sprintf("SELECT tenant_id, name, period, value FROM %s WHERE name LIKE %s ORDER BY tenant_id, name, period", tbl, d.Placeholder(1))
 	//archguard:allow-raw-sql reason=explicit administrative v0.5.0 sequence counter detection helper outside business UOW
@@ -111,6 +157,21 @@ func MigrateV050Counters(
 	sources *ValueSourceRegistry,
 	knownKeyValues map[string][]map[string]string,
 ) (V050MigrationReport, error) {
+	return MigrateV050CountersStrict(ctx, db, dialect, defs, sources, knownKeyValues, V050MigrationOptions{})
+}
+
+// MigrateV050CountersStrict runs v0.5.0 -> v0.5.1+ counter key migration with
+// PostgreSQL BYPASSRLS privilege verification, optional DryRun preview, and
+// Strict fail-closed enforcement when unrecognized legacy counters remain.
+func MigrateV050CountersStrict(
+	ctx context.Context,
+	db *sql.DB,
+	dialect dbport.Dialect,
+	defs []Definition,
+	sources *ValueSourceRegistry,
+	knownKeyValues map[string][]map[string]string,
+	opts V050MigrationOptions,
+) (V050MigrationReport, error) {
 	if ctx == nil || db == nil {
 		return V050MigrationReport{}, ErrInvalid
 	}
@@ -141,7 +202,17 @@ func MigrateV050Counters(
 		}
 	}
 
+	allowSkipped := make(map[string]struct{}, len(opts.AllowSkippedNames))
+	for _, n := range opts.AllowSkippedNames {
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			allowSkipped[trimmed] = struct{}{}
+		}
+	}
+
 	d := dialect.Effective()
+	if err := checkPostgresMigrationRole(ctx, db, d); err != nil {
+		return V050MigrationReport{}, err
+	}
 	tbl := d.Table("pangolin_sequence", "sequences")
 
 	//archguard:allow-raw-sql reason=explicit administrative v0.5.0 sequence counter migration transaction outside business UOW
@@ -200,21 +271,34 @@ func MigrateV050Counters(
 		tbl, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 	)
 
-	var rep V050MigrationReport
+	rep := V050MigrationReport{DryRun: opts.DryRun}
+	var unallowed int
 	for _, row := range legacyRows {
 		newKey, ok := keyMap[row.Name]
 		if !ok {
 			rep.Skipped++
 			rep.RemainingLegacy++
+			rep.Unmigrated = append(rep.Unmigrated, row)
+			if _, allowed := allowSkipped[row.Name]; !allowed {
+				unallowed++
+			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, upsertSQL, row.TenantID, newKey, row.Period, row.Value); err != nil {
-			return V050MigrationReport{}, err
-		}
-		if _, err := tx.ExecContext(ctx, delSQL, row.TenantID, row.Name, row.Period); err != nil {
-			return V050MigrationReport{}, err
+		if !opts.DryRun {
+			if _, err := tx.ExecContext(ctx, upsertSQL, row.TenantID, newKey, row.Period, row.Value); err != nil {
+				return V050MigrationReport{}, err
+			}
+			if _, err := tx.ExecContext(ctx, delSQL, row.TenantID, row.Name, row.Period); err != nil {
+				return V050MigrationReport{}, err
+			}
 		}
 		rep.Migrated++
+	}
+	if opts.Strict && unallowed > 0 {
+		return rep, fmt.Errorf("%w: %d unrecognized v0.5.0 counter row(s) remaining", ErrUnmigratedLegacyCounters, unallowed)
+	}
+	if opts.DryRun {
+		return rep, nil
 	}
 	if err := tx.Commit(); err != nil {
 		return V050MigrationReport{}, err

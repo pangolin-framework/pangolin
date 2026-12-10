@@ -37,20 +37,14 @@ type failingMetaStore struct {
 	usageErr  error
 }
 
-func (f failingMetaStore) InsertStaged(ctx context.Context, o blob.Object) error {
-	if f.insertErr != nil {
-		return f.insertErr
-	}
-	return f.MemoryMetadataStore.InsertStaged(ctx, o)
-}
-func (f failingMetaStore) ReserveAndInsertStaged(ctx context.Context, o blob.Object, limitBytes int64) error {
+func (f failingMetaStore) ReserveAndInsertUploading(ctx context.Context, o blob.Object, limitBytes int64) error {
 	if f.usageErr != nil {
 		return f.usageErr
 	}
 	if f.insertErr != nil {
 		return f.insertErr
 	}
-	return f.MemoryMetadataStore.ReserveAndInsertStaged(ctx, o, limitBytes)
+	return f.MemoryMetadataStore.ReserveAndInsertUploading(ctx, o, limitBytes)
 }
 func (f failingMetaStore) ListOrphans(ctx context.Context, now time.Time, limit int) ([]blob.Object, error) {
 	if f.listErr != nil {
@@ -189,8 +183,7 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	if _, err := cpf.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
-	// Quota error propagation (both QuotaReserveStore and legacy MetadataStore fallback).
-	type plainMetaOnly struct{ blob.MetadataStore }
+	// Quota error propagation and fail-closed registration without QuotaChecker.
 	regQFail, _ := blob.NewRegistry(memProv, blob.NewMemoryMetadataStore(), blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
 		return 0, boom
 	}))
@@ -199,30 +192,9 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	if _, err := cq.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
-	regLegacyUsageErr, _ := blob.NewRegistry(memProv, plainMetaOnly{MetadataStore: failingMetaStore{MemoryMetadataStore: blob.NewMemoryMetadataStore(), usageErr: boom}}, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
-		return 100, nil
-	}))
-	_ = regLegacyUsageErr.Register(blob.ContainerConfig{Name: "ql", QuotaFeature: "f"})
-	cql, _ := regLegacyUsageErr.Container("ql")
-	if _, err := cql.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
-		t.Fatalf("legacy usageErr = %v, want boom", err)
-	}
-	regLegacyQuota, _ := blob.NewRegistry(memProv, plainMetaOnly{MetadataStore: blob.NewMemoryMetadataStore()}, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
-		return 2, nil
-	}))
-	_ = regLegacyQuota.Register(blob.ContainerConfig{Name: "ql2", QuotaFeature: "f"})
-	cql2, _ := regLegacyQuota.Container("ql2")
-	if _, err := cql2.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, blob.ErrQuotaExceeded) {
-		t.Fatalf("legacy quota = %v, want ErrQuotaExceeded", err)
-	}
-	regLegacyInsErr, _ := blob.NewRegistry(memProv, plainMetaOnly{MetadataStore: failingMetaStore{MemoryMetadataStore: blob.NewMemoryMetadataStore(), insertErr: boom}})
-	cqli, _ := regLegacyInsErr.Container("ql3")
-	if _, err := cqli.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
-		t.Fatalf("legacy insertErr = %v, want boom", err)
-	}
 	// GC error counting when provider.Delete or store.DeleteRecord fails.
 	gcMeta := blob.NewMemoryMetadataStore()
-	_ = gcMeta.InsertStaged(ctx, blob.Object{ID: "o1", Container: "files", StorageKey: "k1", State: blob.StateDeleting})
+	_ = gcMeta.ReserveAndInsertUploading(ctx, blob.Object{ID: "o1", Container: "files", StorageKey: "k1", State: blob.StateDeleting}, -1)
 	regGCFail, _ := blob.NewRegistry(failingProvider{delErr: boom}, gcMeta)
 	if rep, err := regGCFail.CollectOrphans(ctx, 10); err != nil || rep.Failed != 1 {
 		t.Fatalf("expected Failed=1 on provider delete err, got %+v %v", rep, err)
@@ -324,10 +296,10 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 
 	// BLOB-2b: Quota overflow check (usage + n would overflow int64 if added directly).
 	ovfMeta := blob.NewMemoryMetadataStore()
-	_ = ovfMeta.InsertStaged(ctx, blob.Object{
+	_ = ovfMeta.ReserveAndInsertUploading(ctx, blob.Object{
 		ID: "huge-1", Container: "qovf", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
 		SizeBytes: math.MaxInt64 - 2, State: blob.StateCommitted,
-	})
+	}, -1)
 	regOvf, _ := blob.NewRegistry(blob.NewMemoryProvider(), ovfMeta, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
 		return math.MaxInt64, nil
 	}))
@@ -499,15 +471,15 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 		}
 	}
 
-	// BLOB-3e: ClaimExpiredStaged returning false (committed concurrently) skips physical delete!
+	// BLOB-3e: ClaimExpiredOrphan returning false (committed concurrently) skips physical delete!
 	commitWonProv := blob.NewMemoryProvider()
 	commitWonMeta := blob.NewMemoryMetadataStore()
 	_ = commitWonProv.Put(ctx, "k-won", bytes.NewBufferString("keep"), 4, "text/plain")
 	// Store object as committed, but fake ListOrphans returning stale snapshot with StateStaged.
-	_ = commitWonMeta.InsertStaged(ctx, blob.Object{
+	_ = commitWonMeta.ReserveAndInsertUploading(ctx, blob.Object{
 		ID: "won1", Container: "files", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
 		StorageKey: "k-won", State: blob.StateCommitted,
-	})
+	}, -1)
 	staleStore := staleOrphanStore{
 		MemoryMetadataStore: commitWonMeta,
 		orphans: []blob.Object{{

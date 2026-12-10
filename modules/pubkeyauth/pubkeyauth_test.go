@@ -1013,14 +1013,14 @@ type barrierCheckedStore struct {
 	beforeConsume func()
 }
 
-func (b *barrierCheckedStore) ConsumeChallengeForFingerprint(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+func (b *barrierCheckedStore) ConsumeChallenge(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
 	if b.beforeConsume != nil {
 		b.beforeConsume()
 	}
-	return b.Store.ConsumeChallengeForFingerprint(ctx, keyID, expectedFingerprint, challenge, now)
+	return b.Store.ConsumeChallenge(ctx, keyID, expectedFingerprint, challenge, now)
 }
 
-type plainUncheckedStore struct {
+type plainDecoratorStore struct {
 	pubkeyauth.Store
 }
 
@@ -1114,19 +1114,23 @@ func TestVerifyChallengeAndHTTPRejectConcurrentRevokeAndRotate(t *testing.T) {
 		t.Fatalf("VerifyHTTPRequest after concurrent RotateKey = %v, want ErrInvalidSig", err2)
 	}
 
-	// 3. Fallback Store (not implementing CheckedChallengeStore) still works and blocks revoked key via ConsumeChallenge.
+	// 3. D-10: Any decorator wrapping pubkeyauth.Store automatically enforces
+	// fingerprint-checked ConsumeChallenge at compile time (zero unchecked fallback).
 	pub3, priv3, _ := ed25519.GenerateKey(rand.Reader)
-	key3, err := svcAdmin.ImportKey(ctx, nil, pubkeyauth.ImportKeyRequest{Label: "plain-store", PublicKey: pub3})
+	key3, err := svcAdmin.ImportKey(ctx, nil, pubkeyauth.ImportKeyRequest{Label: "decorator-store", PublicKey: pub3})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ch3, _ := svcAdmin.IssueChallenge(ctx, key3.ID)
 	sig3, _ := svcAdmin.Protocol().SignChallenge(key3.ID, ch3.Challenge, priv3)
 	svcPlain, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: plainUncheckedStore{Store: store},
+		Store: plainDecoratorStore{Store: store},
 		Clock: fk,
 	})
 	if _, res, err := svcPlain.VerifyChallenge(ctx, key3.ID, ch3.Challenge, sig3); err != nil || res.Status != secid.StatusAuthenticated {
-		t.Fatalf("plain store VerifyChallenge = (%+v, %v)", res, err)
+		t.Fatalf("decorator store VerifyChallenge = (%+v, %v)", res, err)
+	}
+	if _, err := store.ConsumeChallenge(ctx, key3.ID, "", ch3.Challenge, fk.Now()); !errors.Is(err, pubkeyauth.ErrInvalid) {
+		t.Fatalf("empty expectedFingerprint ConsumeChallenge = %v, want ErrInvalid", err)
 	}
 }

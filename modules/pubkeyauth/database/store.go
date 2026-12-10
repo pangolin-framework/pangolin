@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
@@ -550,6 +551,15 @@ func (s *Store) getKeyWith(ctx context.Context, exec queryExec, keyID string) (p
 	return scanKey(exec.queryRow(ctx, q, keyID))
 }
 
+func (s *Store) getKeyForUpdateWith(ctx context.Context, exec queryExec, keyID string) (pubkeyauth.Key, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("SELECT %s FROM %s WHERE id = %s", keyCols, s.keysTable(), d.Placeholder(1))
+	if d.Engine != dbport.EngineSQLite {
+		q += " FOR UPDATE"
+	}
+	return scanKey(exec.queryRow(ctx, q, keyID))
+}
+
 func (s *Store) GetKey(ctx context.Context, keyID string) (pubkeyauth.Key, error) {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
@@ -699,18 +709,13 @@ func (s *Store) CreateChallenge(ctx context.Context, ch pubkeyauth.Challenge) er
 	return err
 }
 
-func (s *Store) ConsumeChallenge(ctx context.Context, keyID, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
-	return s.consumeChallengeChecked(ctx, keyID, "", challenge, now)
-}
-
-// ConsumeChallengeForFingerprint atomically verifies that keyID is still
-// unrevoked and matches expectedFingerprint in the same transaction that
-// consumes the single-use challenge, preventing revoke/rotate TOCTOU races.
-func (s *Store) ConsumeChallengeForFingerprint(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
-	return s.consumeChallengeChecked(ctx, keyID, expectedFingerprint, challenge, now)
-}
-
-func (s *Store) consumeChallengeChecked(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+// ConsumeChallenge atomically verifies that keyID is still unrevoked and
+// matches expectedFingerprint in the same transaction that consumes the
+// single-use challenge, preventing revoke/rotate TOCTOU races.
+func (s *Store) ConsumeChallenge(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+	if strings.TrimSpace(keyID) == "" || strings.TrimSpace(expectedFingerprint) == "" || strings.TrimSpace(challenge) == "" {
+		return pubkeyauth.Challenge{}, pubkeyauth.ErrInvalid
+	}
 	var ch pubkeyauth.Challenge
 	err := s.withWriteTx(ctx, func(exec queryExec) error {
 		var runErr error
@@ -728,36 +733,25 @@ func (s *Store) consumeChallengeWith(ctx context.Context, exec queryExec, keyID,
 	// Lock and validate key state FIRST (strict keys -> challenges lock order
 	// matching RotateKey/RevokeKeyWithReason) so concurrent revoke or rotation
 	// linearizes cleanly before challenge consumption.
-	var (
-		updKey string
-		args   []any
+	updKey := fmt.Sprintf(
+		"UPDATE %s SET last_used_at = %s WHERE id = %s AND revoked = %s AND fingerprint = %s",
+		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	if expectedFingerprint != "" {
-		updKey = fmt.Sprintf(
-			"UPDATE %s SET last_used_at = %s WHERE id = %s AND revoked = %s AND fingerprint = %s",
-			s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
-		)
-		args = []any{dbport.TimestampParam(d, now), keyID, boolParam(d, false), expectedFingerprint}
-	} else {
-		updKey = fmt.Sprintf(
-			"UPDATE %s SET last_used_at = %s WHERE id = %s AND revoked = %s",
-			s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
-		)
-		args = []any{dbport.TimestampParam(d, now), keyID, boolParam(d, false)}
-	}
-	keyUpdated, err := exec.exec(ctx, updKey, args...)
+	keyUpdated, err := exec.exec(ctx, updKey, dbport.TimestampParam(d, now), keyID, boolParam(d, false), expectedFingerprint)
 	if err != nil {
 		return pubkeyauth.Challenge{}, err
 	}
 	if keyUpdated != 1 {
-		cur, err := s.getKeyWith(ctx, exec, keyID)
+		// Use a locking current read (FOR UPDATE) on PostgreSQL/MySQL so REPEATABLE READ
+		// never sees a stale MVCC snapshot after concurrent revocation or key rotation.
+		cur, err := s.getKeyForUpdateWith(ctx, exec, keyID)
 		if err != nil {
 			return pubkeyauth.Challenge{}, err
 		}
 		if cur.Revoked {
 			return pubkeyauth.Challenge{}, pubkeyauth.ErrRevoked
 		}
-		if expectedFingerprint != "" && cur.Fingerprint != expectedFingerprint {
+		if cur.Fingerprint != expectedFingerprint {
 			return pubkeyauth.Challenge{}, pubkeyauth.ErrInvalidSig
 		}
 		// Under MySQL clientFoundRows=false, an UPDATE whose last_used_at matches
@@ -840,7 +834,4 @@ func (s *Store) PruneExpiredChallenges(ctx context.Context, now time.Time) (int6
 	return exec.exec(ctx, q, dbport.TimestampParam(d, now))
 }
 
-var (
-	_ pubkeyauth.Store                 = (*Store)(nil)
-	_ pubkeyauth.CheckedChallengeStore = (*Store)(nil)
-)
+var _ pubkeyauth.Store = (*Store)(nil)

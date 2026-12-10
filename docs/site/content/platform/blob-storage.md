@@ -4,16 +4,16 @@ description: Typed Blob Container、預設 Fallback、兩階段 Stage/Commit、�
 ---
 
 :::tip[New in v0.4.0 · Hardened in v0.8.0]
-`v0.4.0` 新增 `platform/blob`、`platform/blob/local`、跨三資料庫 `platform/blob/database`（遷移 `4700003_blob.sql`）與獨立 Go sub-module `platform/blob/s3`。`v0.8.0` 新增強制配額帳本遷移 `4920002_blob_quota.sql`、`DefaultMaxObjectBytes`（64 MiB 預設單檔上限）與 Metadata-First 暫存順序，消除並發上傳 TOCTOU 超額與孤兒檔漏追風險。
+`v0.4.0` 新增 `platform/blob`、`platform/blob/local`、跨三資料庫 `platform/blob/database`（遷移 `4700003_blob.sql`）與獨立 Go sub-module `platform/blob/s3`。`v0.8.0` 新增強制配額帳本遷移 `4920002_blob_quota.sql` 與上傳租約遷移 `4920003_blob_upload_lease.sql`、`DefaultMaxObjectBytes`（64 MiB 預設單檔上限）、`StateUploading` 租約 fencing、`Stage`/`Overwrite` 活躍 UOW fail-closed 防呆與 `OverwriteFromStaged`，全面消除併發配額超發、慢上傳與 GC 競爭、以及 UOW 回滾脫離追蹤風險。
 :::
 
 ## Typed Blob Container 與兩階段寫入
 
-每個 Blob Container 可獨立綁定儲存後端（Local、S3 或 Fallback 預設 Provider）、是否啟用多租戶隔離、單檔上限（未設定時套用 `blob.DefaultMaxObjectBytes = 64 MiB`）與對應的方案配額 Feature：
+每個 Blob Container 可獨立綁定儲存後端（Local、S3 或 Fallback 預設 Provider）、是否啟用多租戶隔離、單檔上限（未設定時套用 `blob.DefaultMaxObjectBytes = 64 MiB`）與對應的方案配額 Feature（宣告 `QuotaFeature` 時必須於 `NewRegistry` 傳入 `WithQuotaChecker`）：
 
-1. **`Stage`（階段一）**：驗證租戶 Scope 與單檔大小上限，並計算 SHA-256；先於單一資料庫交易內透過 `pangolin_blob.quotas`／`pangolin_blob_quotas` 原子預扣配額（`committed + staged + newSize <= limit`）並寫入具 `StagingTTL` 的 `staged` 紀錄，再寫入實體儲存。若實體寫入失敗，立即執行最佳努力清理並釋放配額，失敗或崩潰也不會遺留未追蹤的孤兒檔。
+1. **`Stage`（階段一，必須在 `uow.Within` 之外執行）**：驗證租戶 Scope 與單檔大小上限，並計算 SHA-256；先於單一資料庫交易內透過 `pangolin_blob.quotas`／`pangolin_blob_quotas` 原子預扣配額（`committed + staged + uploading + newSize <= limit`）並寫入具 `UploadLease` 與唯一 `UploadToken` 的 `uploading` 紀錄，再寫入實體儲存，完成後以 `CompleteUpload` 原子 CAS 轉為 `staged`（若上傳期間租約逾時已被 GC 回收，立即刪除晚到實體bytes並回傳 `ErrStateConflict`）。在活躍 UOW 內呼叫 `Stage` 或 `Overwrite` 將直接 fail-closed，需要交易內替換請先於 UOW 外 `Stage` 再於 UOW 內呼叫 `OverwriteFromStaged`。
 2. **`Commit`（階段二）**：於業務 `uow.Within` 交易內呼叫 `Commit`，自動加入同一資料庫交易將狀態轉為 `committed`；若業務交易回滾，物件絕不會曝光。
-3. **`CollectOrphans`（背景 GC）**：定期清除超過 `StagingTTL` 的未提交暫存檔與 `MarkDeleting` 標記檔，釋放實體空間與用量配額。
+3. **`CollectOrphans`（背景 GC）**：定期清除逾時 `uploading`（超過 `UploadLease`）、逾時 `staged`（超過 `StagingTTL`）與 `MarkDeleting` 標記檔，釋放實體空間與用量配額。
 
 ```go
 package example

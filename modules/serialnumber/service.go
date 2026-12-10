@@ -49,10 +49,12 @@ var dispenserLeafFields = []string{
 	"TierEpoch",
 }
 
-// SettingsStore is the subset of platform/settings storage required by
-// SerialNumber. Both settings.MemoryProvider and settings/database.Store
-// satisfy this interface directly with zero additional database tables.
+// SettingsStore is the transactional subset of platform/settings storage
+// required by SerialNumber. Embedding settings.AtomicProvider guarantees
+// cross-node serialized multi-key writes with full rollback semantics at compile
+// time (satisfied directly by settings/database.Store and settings.MemoryProvider).
 type SettingsStore interface {
+	settings.AtomicProvider
 	ReadDetailed(ctx context.Context, layers []settings.Layer, key string) (settings.DetailedSnapshot, error)
 	Put(ctx context.Context, layer settings.Layer, key string, value json.RawMessage) (uint64, error)
 	Delete(ctx context.Context, layer settings.Layer, key string) (uint64, error)
@@ -75,7 +77,6 @@ type Service struct {
 	i18nMgr  *i18n.Manager
 	clock    clock.Clock
 
-	writeMu sync.Mutex
 	cacheMu sync.RWMutex
 	cache   map[settings.Layer]*cachedLayer
 }
@@ -177,7 +178,11 @@ func (s *Service) readLayerRevision(ctx context.Context, layer settings.Layer) (
 	return rev, nil
 }
 
-func readLayerIndexWith(ctx context.Context, st SettingsStore, layer settings.Layer) ([]string, error) {
+type settingsReader interface {
+	ReadDetailed(ctx context.Context, layers []settings.Layer, key string) (settings.DetailedSnapshot, error)
+}
+
+func readLayerIndexWith(ctx context.Context, st settingsReader, layer settings.Layer) ([]string, error) {
 	snap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, keyIndex)
 	if err != nil {
 		return nil, err
@@ -193,7 +198,7 @@ func readLayerIndexWith(ctx context.Context, st SettingsStore, layer settings.La
 	return names, nil
 }
 
-func readLayerDispenserWith(ctx context.Context, st SettingsStore, layer settings.Layer, name string) (Definition, bool, error) {
+func readLayerDispenserWith(ctx context.Context, st settingsReader, layer settings.Layer, name string) (Definition, bool, error) {
 	segSnap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, "Segments"))
 	if err != nil {
 		return Definition{}, false, err
@@ -233,7 +238,7 @@ func readLayerDispenserWith(ctx context.Context, st SettingsStore, layer setting
 	return def, true, nil
 }
 
-func readLayerMaxEpochWith(ctx context.Context, st SettingsStore, layer settings.Layer, name string) (int, bool, error) {
+func readLayerMaxEpochWith(ctx context.Context, st settingsReader, layer settings.Layer, name string) (int, bool, error) {
 	snap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, dispenserMaxEpochKey(name))
 	if err != nil {
 		return 0, false, err
@@ -317,7 +322,7 @@ func (s *Service) loadLayer(ctx context.Context, layer settings.Layer) (map[stri
 	return nil, nil, fmt.Errorf("%w: unstable settings revision for layer", ErrConcurrentModification)
 }
 
-func (s *Service) computeNextTierEpochWith(ctx context.Context, st SettingsStore, layer settings.Layer, def Definition) (tierEpoch, prevMax int, hasMax bool, err error) {
+func (s *Service) computeNextTierEpochWith(ctx context.Context, st settingsReader, layer settings.Layer, def Definition) (tierEpoch, prevMax int, hasMax bool, err error) {
 	prev, found, err := readLayerDispenserWith(ctx, st, layer, def.Name)
 	if err != nil {
 		return 0, 0, false, err
@@ -378,24 +383,17 @@ func (s *Service) computeNextTierEpochWith(ctx context.Context, st SettingsStore
 	}
 }
 
-func (s *Service) runSettingsWrite(ctx context.Context, fn func(st SettingsStore, transactional bool) error) error {
-	if ap, ok := s.settings.(settings.AtomicProvider); ok {
-		return ap.RunAtomic(ctx, func(tx settings.WritableProvider) error {
-			return fn(tx, true)
-		})
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return fn(s.settings, false)
+func (s *Service) runSettingsWrite(ctx context.Context, fn func(st settings.WritableProvider) error) error {
+	return s.settings.RunAtomic(ctx, fn)
 }
 
 // SaveDispenser validates and persists def as flattened keys in either the
 // Host (Global) layer or the active Tenant layer. Pure tail-appends of disjoint
 // OverflowTiers preserve TierEpoch & StructureHash for zero-downtime expansion;
 // modifying existing OverflowTiers bumps TierEpoch to isolate the new sequence.
-// When the backing SettingsStore implements settings.AtomicProvider (such as
-// settings/database.Store or settings.MemoryProvider), all reads and writes
-// execute in one cross-node serialized transaction with full rollback on error.
+// SettingsStore embeds settings.AtomicProvider (such as settings/database.Store
+// or settings.MemoryProvider), so all reads and writes execute in one cross-node
+// serialized transaction with full rollback on error.
 func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer bool) (DispenserView, error) {
 	if s == nil || ctx == nil {
 		return DispenserView{}, ErrInvalid
@@ -416,7 +414,7 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 	}
 
 	var ct *CompiledTemplate
-	if err := s.runSettingsWrite(ctx, func(st SettingsStore, transactional bool) error {
+	if err := s.runSettingsWrite(ctx, func(st settings.WritableProvider) error {
 		tierEpoch, prevMax, hasMax, err := s.computeNextTierEpochWith(ctx, st, layer, def)
 		if err != nil {
 			return err
@@ -429,15 +427,6 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 		}
 		ct = compiled
 		def = ct.Def
-
-		if !transactional {
-			// Mark layer revision as in-flight for non-transactional stores so
-			// concurrent readers detect mutation and fail closed.
-			writingRevJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
-			if _, err := st.Put(ctx, layer, keyRevision, writingRevJSON); err != nil {
-				return err
-			}
-		}
 
 		leafWrites := []struct {
 			field string
@@ -530,7 +519,7 @@ func (s *Service) DeleteDispenser(ctx context.Context, name string, hostLayer bo
 		layer = globalLayer()
 	}
 
-	if err := s.runSettingsWrite(ctx, func(st SettingsStore, transactional bool) error {
+	if err := s.runSettingsWrite(ctx, func(st settings.WritableProvider) error {
 		names, err := readLayerIndexWith(ctx, st, layer)
 		if err != nil {
 			return err
@@ -560,12 +549,6 @@ func (s *Service) DeleteDispenser(ctx context.Context, name string, hostLayer bo
 			}
 		}
 
-		if !transactional {
-			revJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
-			if _, err := st.Put(ctx, layer, keyRevision, revJSON); err != nil {
-				return err
-			}
-		}
 		nextNames := make([]string, 0, len(names)-1)
 		for _, n := range names {
 			if n != name {

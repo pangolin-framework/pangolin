@@ -459,84 +459,155 @@ func (s *Store) ClaimDueDeliveries(ctx context.Context, now, leaseUntil time.Tim
 	return out, err
 }
 
-// RecordDeliverySuccess resets consecutive_failures without touching signing secrets.
-func (s *Store) RecordDeliverySuccess(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, updatedAt time.Time) error {
-	r, _, err := s.runner(ctx)
-	if err != nil {
-		return err
+// FinalizeDelivery atomically verifies the active unexpired lease on a pending
+// delivery, updates delivery state (clearing lease_token/lease_until), and
+// applies subscription circuit-breaker updates (including promoting the
+// delivery to DeliveryDead when the circuit breaker opens) within a single
+// database transaction.
+func (s *Store) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDeliveryParams) (webhook.FinalizeDeliveryResult, error) {
+	del := params.Delivery
+	if ctx == nil || strings.TrimSpace(del.ID) == "" || strings.TrimSpace(del.LeaseToken) == "" || params.Now.IsZero() {
+		return webhook.FinalizeDeliveryResult{}, webhook.ErrInvalid
+	}
+	switch params.Outcome {
+	case webhook.FinalizeSuccess, webhook.FinalizeRetryOnly, webhook.FinalizeDeadNoBreak:
+	case webhook.FinalizeFailure:
+		if params.CircuitBreakerThreshold <= 0 {
+			return webhook.FinalizeDeliveryResult{}, webhook.ErrInvalid
+		}
+	default:
+		return webhook.FinalizeDeliveryResult{}, webhook.ErrInvalid
 	}
 	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET consecutive_failures = 0, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND consecutive_failures > 0",
-		s.subsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
-	)
-	_, err = r.exec(ctx, q, dbport.TimestampParam(d, updatedAt.UTC()), tenantID, scopeKind, scopeID, subscriptionID)
-	return err
-}
+	nowTS := dbport.TimestampParam(d, params.Now.UTC())
 
-// RecordDeliveryFailure atomically increments consecutive_failures and trips the
-// circuit breaker when threshold is reached, without overwriting secret columns.
-func (s *Store) RecordDeliveryFailure(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, threshold int, updatedAt time.Time) (bool, bool, error) {
-	d := s.Dialect.Effective()
-	ts := dbport.TimestampParam(d, updatedAt.UTC())
-
-	run := func(r sqlRunner) (bool, bool, error) {
-		var rawActive any
-		var prevFailures int
-		qSel := fmt.Sprintf(
-			"SELECT active, consecutive_failures FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
-			s.subsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	run := func(r sqlRunner) (webhook.FinalizeDeliveryResult, error) {
+		var comp any
+		if del.CompletedAt != nil {
+			comp = dbport.TimestampParam(d, del.CompletedAt.UTC())
+		}
+		// Step 1: Strictly fence by pending status, lease_token, AND unexpired lease_until.
+		qDel := fmt.Sprintf(
+			"UPDATE %s SET status = %s, attempts = %s, next_attempt_at = %s, lease_token = '', lease_until = NULL, last_http_status = %s, last_error = %s, completed_at = %s "+
+				"WHERE id = %s AND status = %s AND lease_token = %s AND lease_until IS NOT NULL AND lease_until > %s",
+			s.delTable(),
+			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+			d.Placeholder(7), d.Placeholder(8), d.Placeholder(9), d.Placeholder(10),
 		)
-		if err := r.queryRow(ctx, qSel, tenantID, scopeKind, scopeID, subscriptionID).Scan(&rawActive, &prevFailures); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return false, false, nil
+		aff, err := r.exec(ctx, qDel,
+			string(del.Status), del.Attempts, dbport.TimestampParam(d, del.NextAttemptAt.UTC()),
+			del.LastHTTPStatus, del.LastError, comp,
+			del.ID, string(webhook.DeliveryPending), del.LeaseToken, nowTS,
+		)
+		if err != nil {
+			return webhook.FinalizeDeliveryResult{}, err
+		}
+		if aff == 0 {
+			return webhook.FinalizeDeliveryResult{}, webhook.ErrLeaseLost
+		}
+		res := webhook.FinalizeDeliveryResult{
+			FinalStatus: del.Status,
+			SubActive:   true,
+		}
+
+		// Step 2: Apply circuit breaker transition inside the SAME transaction.
+		switch params.Outcome {
+		case webhook.FinalizeSuccess:
+			qSub := fmt.Sprintf(
+				"UPDATE %s SET consecutive_failures = 0, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND consecutive_failures > 0",
+				s.subsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			)
+			if _, err := r.exec(ctx, qSub, nowTS, del.TenantID, del.ScopeKind, del.ScopeID, del.SubscriptionID); err != nil {
+				return webhook.FinalizeDeliveryResult{}, err
 			}
-			return false, false, err
+		case webhook.FinalizeFailure:
+			qSel := fmt.Sprintf(
+				"SELECT active, consecutive_failures FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+				s.subsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+			)
+			if d.Engine == dbport.EnginePostgres || d.Engine == dbport.EngineMySQL {
+				qSel += " FOR UPDATE"
+			}
+			var rawActive any
+			var prevFailures int
+			if err := r.queryRow(ctx, qSel, del.TenantID, del.ScopeKind, del.ScopeID, del.SubscriptionID).Scan(&rawActive, &prevFailures); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					res.SubActive = false
+				} else {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
+			} else {
+				wasActive, err := dbport.ParseBool(rawActive)
+				if err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
+				// Order SET clauses (disabled_reason -> active -> consecutive_failures) so
+				// MySQL left-to-right SET evaluation matches PostgreSQL and SQLite identically.
+				qUpd := fmt.Sprintf(
+					"UPDATE %s SET "+
+						"disabled_reason = CASE WHEN active = %s AND consecutive_failures + 1 >= %s THEN 'circuit_breaker' ELSE disabled_reason END, "+
+						"active = CASE WHEN consecutive_failures + 1 >= %s THEN %s ELSE active END, "+
+						"consecutive_failures = consecutive_failures + 1, "+
+						"updated_at = %s "+
+						"WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+					s.subsTable(),
+					d.Placeholder(1), d.Placeholder(2),
+					d.Placeholder(3), d.Placeholder(4),
+					d.Placeholder(5),
+					d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+				)
+				if _, err := r.exec(ctx, qUpd, true, params.CircuitBreakerThreshold, params.CircuitBreakerThreshold, false, nowTS, del.TenantID, del.ScopeKind, del.ScopeID, del.SubscriptionID); err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
+				var rawAfter any
+				var afterFailures int
+				if err := r.queryRow(ctx, qSel, del.TenantID, del.ScopeKind, del.ScopeID, del.SubscriptionID).Scan(&rawAfter, &afterFailures); err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
+				nowActive, err := dbport.ParseBool(rawAfter)
+				if err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
+				res.SubActive = nowActive
+				res.CircuitOpened = wasActive && !nowActive
+			}
+			if !res.SubActive && res.FinalStatus != webhook.DeliveryDead {
+				qDead := fmt.Sprintf(
+					"UPDATE %s SET status = %s, completed_at = %s WHERE id = %s",
+					s.delTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+				)
+				if _, err := r.exec(ctx, qDead, string(webhook.DeliveryDead), nowTS, del.ID); err != nil {
+					return webhook.FinalizeDeliveryResult{}, err
+				}
+				res.FinalStatus = webhook.DeliveryDead
+			}
 		}
-		wasActive, _ := dbport.ParseBool(rawActive)
-		// Order SET clauses (disabled_reason -> active -> consecutive_failures) so
-		// MySQL left-to-right SET evaluation reads the pre-increment value identically
-		// to PostgreSQL and SQLite!
-		qUpd := fmt.Sprintf(
-			"UPDATE %s SET "+
-				"disabled_reason = CASE WHEN active = %s AND consecutive_failures + 1 >= %s THEN 'circuit_breaker' ELSE disabled_reason END, "+
-				"active = CASE WHEN consecutive_failures + 1 >= %s THEN %s ELSE active END, "+
-				"consecutive_failures = consecutive_failures + 1, "+
-				"updated_at = %s "+
-				"WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
-			s.subsTable(),
-			d.Placeholder(1), d.Placeholder(2),
-			d.Placeholder(3), d.Placeholder(4),
-			d.Placeholder(5),
-			d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
-		)
-		if _, err := r.exec(ctx, qUpd, true, threshold, threshold, false, ts, tenantID, scopeKind, scopeID, subscriptionID); err != nil {
-			return false, wasActive, err
-		}
-		var rawAfter any
-		var afterFailures int
-		if err := r.queryRow(ctx, qSel, tenantID, scopeKind, scopeID, subscriptionID).Scan(&rawAfter, &afterFailures); err != nil {
-			return false, false, err
-		}
-		nowActive, _ := dbport.ParseBool(rawAfter)
-		opened := wasActive && !nowActive
-		return opened, nowActive, nil
+		return res, nil
 	}
 
 	r, inUOW, err := s.runner(ctx)
 	if err != nil {
-		return false, false, err
+		return webhook.FinalizeDeliveryResult{}, err
 	}
 	if inUOW {
-		return run(r)
+		if err := uow.Check(ctx, true); err != nil {
+			return webhook.FinalizeDeliveryResult{}, err
+		}
+		res, runErr := run(r)
+		if runErr != nil {
+			if sc, ok := uow.Current(ctx); ok {
+				_ = sc.SetRollbackOnly(runErr)
+			}
+		}
+		return res, runErr
 	}
-	var opened, active bool
+	var out webhook.FinalizeDeliveryResult
 	err = s.withWriteTx(ctx, func(txr sqlRunner) error {
 		var runErr error
-		opened, active, runErr = run(txr)
+		out, runErr = run(txr)
 		return runErr
 	})
-	return opened, active, err
+	return out, err
 }
 
 func (s *Store) ListSubscriptionDeliveries(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, limit int) ([]webhook.Delivery, error) {
@@ -575,11 +646,19 @@ func (s *Store) RenewDeliveryLease(ctx context.Context, id, leaseToken string, n
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(leaseToken) == "" || !leaseUntil.After(now) {
 		return webhook.ErrInvalid
 	}
-	r, _, err := s.runner(ctx)
+	r, inUOW, err := s.runner(ctx)
 	if err != nil {
 		return err
 	}
-	return s.renewDeliveryLeaseWith(ctx, r, id, leaseToken, now, leaseUntil)
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return s.renewDeliveryLeaseWith(ctx, r, id, leaseToken, now, leaseUntil)
+	}
+	return s.withWriteTx(ctx, func(txRunner sqlRunner) error {
+		return s.renewDeliveryLeaseWith(ctx, txRunner, id, leaseToken, now, leaseUntil)
+	})
 }
 
 func (s *Store) renewDeliveryLeaseWith(ctx context.Context, r sqlRunner, id, leaseToken string, now, leaseUntil time.Time) error {
@@ -597,11 +676,15 @@ func (s *Store) renewDeliveryLeaseWith(ctx context.Context, r sqlRunner, id, lea
 	if aff == 0 {
 		// Under MySQL clientFoundRows=false, renewing with an identical lease_until
 		// reports 0 affected rows even when the lease is actively held. Verify the
-		// live row state and expiry before declaring ErrLeaseLost.
+		// live row state and expiry with a locking current read (FOR UPDATE) before
+		// declaring ErrLeaseLost.
 		sel := fmt.Sprintf(
 			"SELECT status, lease_token, lease_until FROM %s WHERE id = %s",
 			s.delTable(), d.Placeholder(1),
 		)
+		if d.Engine != dbport.EngineSQLite {
+			sel += " FOR UPDATE"
+		}
 		var (
 			status      string
 			curToken    string
@@ -623,82 +706,6 @@ func (s *Store) renewDeliveryLeaseWith(ctx context.Context, r sqlRunner, id, lea
 		if !curUntil.After(now.UTC()) {
 			return webhook.ErrLeaseLost
 		}
-	}
-	return nil
-}
-
-// MarkDeliveryDeadIfPending implements webhook.ConditionalDeadStore. It
-// transitions a freshly released pending delivery to DeliveryDead only if no
-// other worker has claimed, completed, or retried it since the caller released
-// its lease.
-func (s *Store) MarkDeliveryDeadIfPending(ctx context.Context, id string, expectedAttempts int, completedAt time.Time) error {
-	if strings.TrimSpace(id) == "" {
-		return webhook.ErrInvalid
-	}
-	r, _, err := s.runner(ctx)
-	if err != nil {
-		return err
-	}
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET status = %s, completed_at = %s WHERE id = %s AND status = %s AND lease_token = '' AND attempts = %s",
-		s.delTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
-	)
-	aff, err := r.exec(ctx, q,
-		string(webhook.DeliveryDead), dbport.TimestampParam(d, completedAt.UTC()),
-		id, string(webhook.DeliveryPending), expectedAttempts,
-	)
-	if err != nil {
-		return err
-	}
-	if aff == 0 {
-		return webhook.ErrLeaseLost
-	}
-	return nil
-}
-
-func (s *Store) UpdateDelivery(ctx context.Context, del webhook.Delivery) error {
-	r, _, err := s.runner(ctx)
-	if err != nil {
-		return err
-	}
-	d := s.Dialect.Effective()
-	var comp any
-	if del.CompletedAt != nil {
-		comp = dbport.TimestampParam(d, del.CompletedAt.UTC())
-	}
-	if del.LeaseToken != "" {
-		q := fmt.Sprintf(
-			"UPDATE %s SET status = %s, attempts = %s, next_attempt_at = %s, lease_token = '', lease_until = NULL, last_http_status = %s, last_error = %s, completed_at = %s WHERE id = %s AND lease_token = %s",
-			s.delTable(),
-			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
-		)
-		aff, err := r.exec(ctx, q,
-			string(del.Status), del.Attempts, dbport.TimestampParam(d, del.NextAttemptAt.UTC()),
-			del.LastHTTPStatus, del.LastError, comp, del.ID, del.LeaseToken,
-		)
-		if err != nil {
-			return err
-		}
-		if aff == 0 {
-			return webhook.ErrLeaseLost
-		}
-		return nil
-	}
-	q := fmt.Sprintf(
-		"UPDATE %s SET status = %s, attempts = %s, next_attempt_at = %s, lease_token = '', lease_until = NULL, last_http_status = %s, last_error = %s, completed_at = %s WHERE id = %s",
-		s.delTable(),
-		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
-	)
-	aff, err := r.exec(ctx, q,
-		string(del.Status), del.Attempts, dbport.TimestampParam(d, del.NextAttemptAt.UTC()),
-		del.LastHTTPStatus, del.LastError, comp, del.ID,
-	)
-	if err != nil {
-		return err
-	}
-	if aff == 0 {
-		return webhook.ErrNotFound
 	}
 	return nil
 }
@@ -777,9 +784,4 @@ func scanDel(r dbport.Row) (webhook.Delivery, error) {
 	return del, nil
 }
 
-var (
-	_ webhook.Store                = (*Store)(nil)
-	_ webhook.LeaseStore           = (*Store)(nil)
-	_ webhook.LeaseRenewStore      = (*Store)(nil)
-	_ webhook.ConditionalDeadStore = (*Store)(nil)
-)
+var _ webhook.Store = (*Store)(nil)

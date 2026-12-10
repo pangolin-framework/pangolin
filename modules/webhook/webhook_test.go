@@ -258,28 +258,14 @@ func (f *faultWebhookStore) GetSubscription(ctx context.Context, tenantID, scope
 	return f.Store.GetSubscription(ctx, tenantID, scopeKind, scopeID, id)
 }
 
-func (f *faultWebhookStore) UpdateDelivery(ctx context.Context, del webhook.Delivery) error {
+func (f *faultWebhookStore) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDeliveryParams) (webhook.FinalizeDeliveryResult, error) {
 	c := int(f.updateCalls.Add(1))
 	if f.updateDelErr != nil {
-		if err := f.updateDelErr(del, c); err != nil {
-			return err
+		if err := f.updateDelErr(params.Delivery, c); err != nil {
+			return webhook.FinalizeDeliveryResult{}, err
 		}
 	}
-	return f.Store.UpdateDelivery(ctx, del)
-}
-
-func (f *faultWebhookStore) RecordDeliverySuccess(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, updatedAt time.Time) error {
-	if f.recordSuccErr != nil {
-		return f.recordSuccErr
-	}
-	return f.Store.RecordDeliverySuccess(ctx, tenantID, scopeKind, scopeID, subscriptionID, updatedAt)
-}
-
-func (f *faultWebhookStore) RecordDeliveryFailure(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, threshold int, updatedAt time.Time) (bool, bool, error) {
-	if f.recordFailErr != nil {
-		return false, true, f.recordFailErr
-	}
-	return f.Store.RecordDeliveryFailure(ctx, tenantID, scopeKind, scopeID, subscriptionID, threshold, updatedAt)
+	return f.Store.FinalizeDelivery(ctx, params)
 }
 
 func (f *faultWebhookStore) RenewDeliveryLease(ctx context.Context, id, leaseToken string, now, leaseUntil time.Time) error {
@@ -288,25 +274,6 @@ func (f *faultWebhookStore) RenewDeliveryLease(ctx context.Context, id, leaseTok
 		return f.renewErr
 	}
 	return f.Store.RenewDeliveryLease(ctx, id, leaseToken, now, leaseUntil)
-}
-
-func (f *faultWebhookStore) MarkDeliveryDeadIfPending(ctx context.Context, id string, expectedAttempts int, completedAt time.Time) error {
-	if f.markDeadErr != nil {
-		return f.markDeadErr
-	}
-	return f.Store.MarkDeliveryDeadIfPending(ctx, id, expectedAttempts, completedAt)
-}
-
-type plainNonLeaseFaultStore struct {
-	webhook.Store
-	updateSubErr error
-}
-
-func (p *plainNonLeaseFaultStore) UpdateSubscription(ctx context.Context, sub webhook.Subscription) error {
-	if p.updateSubErr != nil {
-		return p.updateSubErr
-	}
-	return p.Store.UpdateSubscription(ctx, sub)
 }
 
 func setupWebhookTestDB(t *testing.T) (*whdb.Store, func()) {
@@ -360,8 +327,8 @@ func TestWebhookLeaseFencingPersistenceErrorsAndBatchRenewal(t *testing.T) {
 		}
 	}
 
-	// 1. R-06: HTTP 200 + UpdateDelivery DB error -> MUST NOT count Succeeded, MUST return err!
-	t.Run("R06_UpdateDeliveryErrorSurfaced", func(t *testing.T) {
+	// 1. R-06 & D-07: HTTP 200 + FinalizeDelivery DB error -> MUST NOT count Succeeded, MUST return err!
+	t.Run("R06_D07_FinalizeDeliveryErrorSurfacedAndAtomic", func(t *testing.T) {
 		st, cleanup := setupWebhookTestDB(t)
 		defer cleanup()
 		fk := clock.NewFake(clock.SentinelTime)
@@ -372,13 +339,12 @@ func TestWebhookLeaseFencingPersistenceErrorsAndBatchRenewal(t *testing.T) {
 		if err == nil || rep.Succeeded != 0 || rep.PersistErrors != 1 {
 			t.Fatalf("got rep=%+v err=%v, want PersistErrors=1 Succeeded=0 err!=nil", rep, err)
 		}
-		// RecordDeliverySuccess error also surfaced after durable UpdateDelivery.
+		// After lease expires and DB recovers, retry succeeds atomically!
 		fs.updateDelErr = nil
-		fs.recordSuccErr = errors.New("sub update fail")
 		fk.Advance(time.Minute)
 		rep2, err2 := svc.DeliverDue(ctx, 10)
-		if err2 == nil || rep2.Succeeded != 1 || rep2.PersistErrors != 1 {
-			t.Fatalf("RecordDeliverySuccess fail: rep=%+v err=%v", rep2, err2)
+		if err2 != nil || rep2.Succeeded != 1 || rep2.PersistErrors != 0 {
+			t.Fatalf("FinalizeDelivery recovery: rep=%+v err=%v", rep2, err2)
 		}
 	})
 
@@ -447,87 +413,50 @@ func TestWebhookLeaseFencingPersistenceErrorsAndBatchRenewal(t *testing.T) {
 			t.Fatalf("inactive+leaseLost: rep=%+v err=%v", rep, err)
 		}
 
-		// HTTP 500 + UpdateDelivery DB error, then RecordDeliveryFailure DB error, then breaker-dead follow-up UpdateDelivery error.
+		// HTTP 500 + FinalizeDelivery DB error, then atomic circuit breaker open + dead transition in ONE tx!
 		fk.Advance(time.Minute)
 		sub.Active = true
 		sub.ConsecutiveFailures = 1 // threshold is 2 -> next failure trips breaker
 		_ = st.UpdateSubscription(ctx, sub)
-		fs.updateDelErr = func(webhook.Delivery, int) error { return errors.New("fail upd err") }
+		fs.updateDelErr = func(webhook.Delivery, int) error { return errors.New("fail finalize err") }
 		if rep, err := svc.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 {
-			t.Fatalf("500+upd fail: rep=%+v err=%v", rep, err)
+			t.Fatalf("500+finalize fail: rep=%+v err=%v", rep, err)
+		}
+		// Verify subscription consecutive_failures did NOT advance on failed FinalizeDelivery!
+		subCheck, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s1")
+		if subCheck.ConsecutiveFailures != 1 || !subCheck.Active {
+			t.Fatalf("failed FinalizeDelivery mutated subscription: %+v", subCheck)
 		}
 		fk.Advance(time.Minute)
 		fs.updateDelErr = nil
-		fs.recordFailErr = errors.New("rec fail err")
-		if rep, err := svc.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 {
-			t.Fatalf("500+recordFail err: rep=%+v err=%v", rep, err)
+		if rep, err := svc.DeliverDue(ctx, 10); err != nil || rep.CircuitOpened != 1 || rep.Dead != 1 || rep.PersistErrors != 0 {
+			t.Fatalf("atomic breaker open + dead: rep=%+v err=%v", rep, err)
 		}
-		// Breaker-opened conditional dead mark DB error vs ErrLeaseLost (taken over by racing worker).
-		fk.Advance(time.Minute)
-		fs.recordFailErr = nil
-		fs.markDeadErr = errors.New("breaker dead mark fail")
-		if rep, err := svc.DeliverDue(ctx, 10); err == nil || rep.CircuitOpened != 1 || rep.PersistErrors != 1 || rep.Retried != 1 {
-			t.Fatalf("breaker MarkDeliveryDeadIfPending fail: rep=%+v err=%v", rep, err)
+		subAfter, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s1")
+		if subAfter.Active || subAfter.ConsecutiveFailures != 2 || subAfter.DisabledReason != "circuit_breaker" {
+			t.Fatalf("subscription state after atomic breaker open = %+v", subAfter)
 		}
-		// If another worker already claimed/completed delivery (ErrLeaseLost), do NOT report persist error or clobber it!
-		stRace, cleanupRace := setupWebhookTestDB(t)
-		defer cleanupRace()
-		seedSubAndDel(t, stRace, fk.Now(), "s-race", "d-race", true)
-		subRace, _, _ := stRace.GetSubscription(ctx, "t1", "tenant", "t1", "s-race")
-		subRace.ConsecutiveFailures = 1 // threshold is 2 -> 1st attempt trips breaker while Attempts(1) < MaxAttempts(3)
-		_ = stRace.UpdateSubscription(ctx, subRace)
-		fsRace := &faultWebhookStore{Store: stRace, markDeadErr: webhook.ErrLeaseLost}
-		svcRace, _ := webhook.NewService(evReg, fsRace, pol, webhook.WithClock(fk), webhook.WithHTTPClient(failClient))
-		if rep, err := svcRace.DeliverDue(ctx, 10); err != nil || rep.CircuitOpened != 1 || rep.PersistErrors != 0 || rep.Retried != 1 || rep.Dead != 0 {
-			t.Fatalf("breaker MarkDeliveryDeadIfPending leaseLost: rep=%+v err=%v", rep, err)
-		}
-		// Successful MarkDeliveryDeadIfPending transitions delivery cleanly to DeliveryDead!
-		fk.Advance(time.Minute)
-		subRace.Active = true
-		subRace.ConsecutiveFailures = 1
-		_ = stRace.UpdateSubscription(ctx, subRace)
-		fsRace.markDeadErr = nil
-		if rep, err := svcRace.DeliverDue(ctx, 10); err != nil || rep.CircuitOpened != 1 || rep.PersistErrors != 0 || rep.Dead != 1 {
-			t.Fatalf("breaker MarkDeliveryDeadIfPending ok: rep=%+v err=%v", rep, err)
-		}
+	})
 
-		// Non-LeaseStore UpdateSubscription errors on success & failure.
-		st2, cleanup2 := setupWebhookTestDB(t)
-		defer cleanup2()
-		seedSubAndDel(t, st2, fk.Now(), "s2", "d2", true)
-		sub2, _, _ := st2.GetSubscription(ctx, "t1", "tenant", "t1", "s2")
-		sub2.ConsecutiveFailures = 1
-		_ = st2.UpdateSubscription(ctx, sub2)
-		plain := &plainNonLeaseFaultStore{Store: st2, updateSubErr: errors.New("plain sub err")}
-		svcPlainOK, _ := webhook.NewService(evReg, plain, pol, webhook.WithClock(fk), webhook.WithHTTPClient(okClient))
-		if rep, err := svcPlainOK.DeliverDue(ctx, 10); err == nil || rep.Succeeded != 1 || rep.PersistErrors != 1 {
-			t.Fatalf("plain 200 UpdateSubscription err: rep=%+v err=%v", rep, err)
+	// D-06: Slow HTTP exceeding lease TTL -> FinalizeDelivery MUST reject with ErrLeaseLost even if no other worker took over!
+	t.Run("D06_ExpiredLeaseWithoutTakeoverRejectedOnFinalize", func(t *testing.T) {
+		st, cleanup := setupWebhookTestDB(t)
+		defer cleanup()
+		fk := clock.NewFake(clock.SentinelTime)
+		seedSubAndDel(t, st, fk.Now(), "s-exp", "d-exp", true)
+		slowClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			// Simulate HTTP taking longer than the 30s lease without any other worker stealing the token.
+			fk.Advance(45 * time.Second)
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: http.NoBody}, nil
+		})}
+		svc, _ := webhook.NewService(evReg, st, pol, webhook.WithClock(fk), webhook.WithHTTPClient(slowClient))
+		rep, err := svc.DeliverDue(ctx, 10)
+		if err != nil || rep.LeaseLost != 1 || rep.Retried != 0 || rep.Dead != 0 || rep.CircuitOpened != 0 {
+			t.Fatalf("expired lease finalize: rep=%+v err=%v, want LeaseLost=1", rep, err)
 		}
-		seedSubAndDel(t, st2, fk.Now(), "s2", "d3", true)
-		sub2.Active = true
-		sub2.ConsecutiveFailures = 1
-		_ = st2.UpdateSubscription(ctx, sub2)
-		svcPlainFail, _ := webhook.NewService(evReg, plain, pol, webhook.WithClock(fk), webhook.WithHTTPClient(failClient))
-		if rep, err := svcPlainFail.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 || rep.CircuitOpened != 1 || rep.Dead != 1 {
-			t.Fatalf("plain 500 UpdateSubscription err + breaker dead: rep=%+v err=%v", rep, err)
-		}
-		// Non-lease plain store when second UpdateDelivery to DeliveryDead also fails.
-		seedSubAndDel(t, st2, fk.Now(), "s2", "d4", true)
-		sub2.Active = true
-		sub2.ConsecutiveFailures = 1
-		_ = st2.UpdateSubscription(ctx, sub2)
-		plainDeadFail := &plainNonLeaseFaultStore{Store: &faultWebhookStore{
-			Store: st2,
-			updateDelErr: func(_ webhook.Delivery, call int) error {
-				if call == 2 {
-					return errors.New("plain dead upd err")
-				}
-				return nil
-			},
-		}}
-		svcPlainDeadFail, _ := webhook.NewService(evReg, plainDeadFail, pol, webhook.WithClock(fk), webhook.WithHTTPClient(failClient))
-		if rep, err := svcPlainDeadFail.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 || rep.Retried != 1 {
-			t.Fatalf("plain breaker second UpdateDelivery fail: rep=%+v err=%v", rep, err)
+		sub, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s-exp")
+		if sub.ConsecutiveFailures != 0 || !sub.Active {
+			t.Fatalf("expired lease mutated circuit breaker: %+v", sub)
 		}
 	})
 
