@@ -197,14 +197,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 			http.Error(w, "invalid body", http.StatusBadRequest)
 			return
 		}
-		tokens, acc, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
+		created, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"account": acc, "tokens": tokens})
+		_ = json.NewEncoder(w).Encode(created)
 	})
 
 	// 4. Unbound option B: bind to the CURRENT authenticated account (NEVER trust an account_id from the request body!)

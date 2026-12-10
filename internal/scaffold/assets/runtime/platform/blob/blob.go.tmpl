@@ -115,14 +115,26 @@ type OverwritePolicy interface {
 	BeforeOverwrite(ctx context.Context, existing, replacement Object) (preserveOld bool, err error)
 }
 
+// DefaultMaxObjectBytes is the safety cap applied by Container.Stage when
+// ContainerConfig.MaxObjectBytes is unset (0), preventing unbounded memory
+// buffering on misconfigured upload containers.
+const DefaultMaxObjectBytes int64 = 64 << 20
+
 // ContainerConfig declares one named Blob Container.
 type ContainerConfig struct {
 	Name           string
 	Provider       Provider      // Optional; falls back to Registry default provider when nil.
 	MultiTenant    *bool         // Defaults to true when nil.
 	QuotaFeature   string        // Optional numeric feature name checked via QuotaChecker.
-	MaxObjectBytes int64         // Optional per-object size limit (0 = unlimited).
+	MaxObjectBytes int64         // Optional per-object size limit (0 = DefaultMaxObjectBytes, 64 MiB).
 	StagingTTL     time.Duration // Defaults to 1 hour when <= 0.
+}
+
+func (c ContainerConfig) effectiveMaxObjectBytes() int64 {
+	if c.MaxObjectBytes > 0 {
+		return c.MaxObjectBytes
+	}
+	return DefaultMaxObjectBytes
 }
 
 func (c ContainerConfig) isMultiTenant() bool {
@@ -210,6 +222,14 @@ type CommittedTransitionStore interface {
 // CollectOrphans deletes physical bytes, preventing Commit vs GC races.
 type ExpiredStagedClaimStore interface {
 	ClaimExpiredStaged(ctx context.Context, id string, now time.Time) (bool, error)
+}
+
+// QuotaReserveStore is optionally implemented by MetadataStore backends to
+// atomically reserve tenant quota bytes (when limitBytes >= 0) and persist a
+// StateStaged metadata row in a single serialized transaction, preventing both
+// concurrent quota oversubscription and unregistered physical orphan objects.
+type QuotaReserveStore interface {
+	ReserveAndInsertStaged(ctx context.Context, obj Object, limitBytes int64) error
 }
 
 func validContainerName(name string) bool {
@@ -397,9 +417,11 @@ func (c *Container) owner(ctx context.Context) (tenantID, scopeKind, scopeID str
 	return b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, nil
 }
 
-// Stage executes Phase 1 of two-phase upload: validates quota & size limit,
-// streams bytes to Provider while hashing SHA-256, and writes a StateStaged
-// metadata row with StagingTTL. Call Commit inside the business UOW to finalize.
+// Stage executes Phase 1 of two-phase upload: validates size limit, hashes
+// SHA-256, atomically reserves quota and persists a StateStaged metadata row
+// with StagingTTL FIRST (so crashes during upload remain discoverable by
+// CollectOrphans), and then uploads bytes to Provider. Call Commit inside the
+// business UOW to finalize.
 func (c *Container) Stage(ctx context.Context, logicalName, contentType string, r io.Reader) (Object, error) {
 	if ctx == nil || strings.TrimSpace(logicalName) == "" || r == nil {
 		return Object{}, ErrInvalid
@@ -411,17 +433,16 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 
 	// Enforce max size before buffering when the reader exposes its length,
 	// and bound memory strictly via boundedBuffer while streaming.
-	if c.cfg.MaxObjectBytes > 0 {
-		if sized, ok := r.(interface{ Len() int }); ok && int64(sized.Len()) > c.cfg.MaxObjectBytes {
-			return Object{}, ErrObjectTooLarge
-		}
+	maxBytes := c.cfg.effectiveMaxObjectBytes()
+	if sized, ok := r.(interface{ Len() int }); ok && int64(sized.Len()) > maxBytes {
+		return Object{}, ErrObjectTooLarge
 	}
 	var buf bytes.Buffer
-	bw := &boundedBuffer{buf: &buf, max: c.cfg.MaxObjectBytes}
+	bw := &boundedBuffer{buf: &buf, max: maxBytes}
 	hasher := sha256.New()
 	reader := r
-	if c.cfg.MaxObjectBytes > 0 && c.cfg.MaxObjectBytes < math.MaxInt64 {
-		reader = io.LimitReader(r, c.cfg.MaxObjectBytes+1)
+	if maxBytes < math.MaxInt64 {
+		reader = io.LimitReader(r, maxBytes+1)
 	}
 	n, err := io.Copy(io.MultiWriter(bw, hasher), reader)
 	if err != nil {
@@ -430,26 +451,15 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 		}
 		return Object{}, err
 	}
-	if c.cfg.MaxObjectBytes > 0 && n > c.cfg.MaxObjectBytes {
+	if n > maxBytes {
 		return Object{}, ErrObjectTooLarge
 	}
 
-	// Quota gate against committed + staged bytes before writing to storage (overflow-safe).
+	limitBytes := int64(-1)
 	if c.cfg.QuotaFeature != "" && c.registry.quota != nil && c.cfg.isMultiTenant() {
-		limitBytes, err := c.registry.quota(ctx, tenantID, c.cfg.QuotaFeature)
+		limitBytes, err = c.registry.quota(ctx, tenantID, c.cfg.QuotaFeature)
 		if err != nil {
 			return Object{}, err
-		}
-		if limitBytes >= 0 {
-			usage, err := c.registry.store.Usage(ctx, c.cfg.Name, tenantID)
-			if err != nil {
-				return Object{}, err
-			}
-			if usage.CommittedBytes > limitBytes ||
-				usage.StagedBytes > limitBytes-usage.CommittedBytes ||
-				n > limitBytes-usage.CommittedBytes-usage.StagedBytes {
-				return Object{}, fmt.Errorf("%w: quota limit %d exceeded", ErrQuotaExceeded, limitBytes)
-			}
 		}
 	}
 
@@ -458,10 +468,6 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	if strings.TrimSpace(contentType) == "" {
 		contentType = "application/octet-stream"
 	}
-	if err := c.provider.Put(ctx, storageKey, bytes.NewReader(buf.Bytes()), n, contentType); err != nil {
-		return Object{}, err
-	}
-
 	now := c.registry.now().UTC()
 	exp := now.Add(c.cfg.effectiveStagingTTL())
 	obj := Object{
@@ -479,8 +485,39 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 		ExpiresAt:   &exp,
 		CreatedAt:   now,
 	}
-	if err := c.registry.store.InsertStaged(ctx, obj); err != nil {
-		_ = c.provider.Delete(context.WithoutCancel(ctx), storageKey)
+
+	// Register StateStaged metadata (with atomic hard-quota reservation when
+	// supported) BEFORE writing physical bytes so any mid-upload crash remains
+	// tracked and reclaimable by CollectOrphans.
+	if qStore, ok := c.registry.store.(QuotaReserveStore); ok {
+		if err := qStore.ReserveAndInsertStaged(ctx, obj, limitBytes); err != nil {
+			return Object{}, err
+		}
+	} else {
+		if limitBytes >= 0 {
+			usage, err := c.registry.store.Usage(ctx, c.cfg.Name, tenantID)
+			if err != nil {
+				return Object{}, err
+			}
+			if usage.CommittedBytes > limitBytes ||
+				usage.StagedBytes > limitBytes-usage.CommittedBytes ||
+				n > limitBytes-usage.CommittedBytes-usage.StagedBytes {
+				return Object{}, fmt.Errorf("%w: quota limit %d exceeded", ErrQuotaExceeded, limitBytes)
+			}
+		}
+		if err := c.registry.store.InsertStaged(ctx, obj); err != nil {
+			return Object{}, err
+		}
+	}
+
+	if err := c.provider.Put(ctx, storageKey, bytes.NewReader(buf.Bytes()), n, contentType); err != nil {
+		cleanCtx := context.WithoutCancel(ctx)
+		delErr := c.provider.Delete(cleanCtx, storageKey)
+		if _, merr := c.registry.store.MarkDeleting(cleanCtx, obj.ID, c.cfg.Name, tenantID, scopeKind, scopeID); merr == nil {
+			if delErr == nil || errors.Is(delErr, ErrNotFound) {
+				_ = c.registry.store.DeleteRecord(cleanCtx, obj.ID)
+			}
+		}
 		return Object{}, err
 	}
 	return obj, nil
@@ -689,6 +726,30 @@ func (m *MemoryMetadataStore) InsertStaged(_ context.Context, obj Object) error 
 	return nil
 }
 
+func (m *MemoryMetadataStore) ReserveAndInsertStaged(_ context.Context, obj Object, limitBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limitBytes >= 0 {
+		var committed, staged int64
+		for _, cur := range m.objects {
+			if cur.Container != obj.Container || cur.TenantID != obj.TenantID {
+				continue
+			}
+			switch cur.State {
+			case StateCommitted:
+				committed += cur.SizeBytes
+			case StateStaged:
+				staged += cur.SizeBytes
+			}
+		}
+		if committed > limitBytes || staged > limitBytes-committed || obj.SizeBytes > limitBytes-committed-staged {
+			return fmt.Errorf("%w: quota limit %d exceeded", ErrQuotaExceeded, limitBytes)
+		}
+	}
+	m.objects[obj.ID] = obj
+	return nil
+}
+
 func (m *MemoryMetadataStore) Commit(_ context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (Object, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -804,4 +865,5 @@ var (
 	_ MetadataStore            = (*MemoryMetadataStore)(nil)
 	_ CommittedTransitionStore = (*MemoryMetadataStore)(nil)
 	_ ExpiredStagedClaimStore  = (*MemoryMetadataStore)(nil)
+	_ QuotaReserveStore        = (*MemoryMetadataStore)(nil)
 )

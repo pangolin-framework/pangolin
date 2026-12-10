@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/webhook"
@@ -568,6 +569,94 @@ func (s *Store) ListSubscriptionDeliveries(ctx context.Context, tenantID, scopeK
 	return out, rows.Err()
 }
 
+// RenewDeliveryLease extends lease_until for an actively leased pending delivery,
+// returning webhook.ErrLeaseLost if the lease already expired or was taken over.
+func (s *Store) RenewDeliveryLease(ctx context.Context, id, leaseToken string, now, leaseUntil time.Time) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(leaseToken) == "" || !leaseUntil.After(now) {
+		return webhook.ErrInvalid
+	}
+	r, _, err := s.runner(ctx)
+	if err != nil {
+		return err
+	}
+	return s.renewDeliveryLeaseWith(ctx, r, id, leaseToken, now, leaseUntil)
+}
+
+func (s *Store) renewDeliveryLeaseWith(ctx context.Context, r sqlRunner, id, leaseToken string, now, leaseUntil time.Time) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET lease_until = %s WHERE id = %s AND status = %s AND lease_token = %s AND lease_until > %s",
+		s.delTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	aff, err := r.exec(ctx, q,
+		dbport.TimestampParam(d, leaseUntil.UTC()), id, string(webhook.DeliveryPending), leaseToken, dbport.TimestampParam(d, now.UTC()),
+	)
+	if err != nil {
+		return err
+	}
+	if aff == 0 {
+		// Under MySQL clientFoundRows=false, renewing with an identical lease_until
+		// reports 0 affected rows even when the lease is actively held. Verify the
+		// live row state and expiry before declaring ErrLeaseLost.
+		sel := fmt.Sprintf(
+			"SELECT status, lease_token, lease_until FROM %s WHERE id = %s",
+			s.delTable(), d.Placeholder(1),
+		)
+		var (
+			status      string
+			curToken    string
+			curUntilRaw any
+		)
+		if err := r.queryRow(ctx, sel, id).Scan(&status, &curToken, &curUntilRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return webhook.ErrLeaseLost
+			}
+			return err
+		}
+		if webhook.DeliveryStatus(status) != webhook.DeliveryPending || curToken != leaseToken || curUntilRaw == nil {
+			return webhook.ErrLeaseLost
+		}
+		curUntil, err := dbport.ParseTimestamp(curUntilRaw)
+		if err != nil {
+			return err
+		}
+		if !curUntil.After(now.UTC()) {
+			return webhook.ErrLeaseLost
+		}
+	}
+	return nil
+}
+
+// MarkDeliveryDeadIfPending implements webhook.ConditionalDeadStore. It
+// transitions a freshly released pending delivery to DeliveryDead only if no
+// other worker has claimed, completed, or retried it since the caller released
+// its lease.
+func (s *Store) MarkDeliveryDeadIfPending(ctx context.Context, id string, expectedAttempts int, completedAt time.Time) error {
+	if strings.TrimSpace(id) == "" {
+		return webhook.ErrInvalid
+	}
+	r, _, err := s.runner(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET status = %s, completed_at = %s WHERE id = %s AND status = %s AND lease_token = '' AND attempts = %s",
+		s.delTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	aff, err := r.exec(ctx, q,
+		string(webhook.DeliveryDead), dbport.TimestampParam(d, completedAt.UTC()),
+		id, string(webhook.DeliveryPending), expectedAttempts,
+	)
+	if err != nil {
+		return err
+	}
+	if aff == 0 {
+		return webhook.ErrLeaseLost
+	}
+	return nil
+}
+
 func (s *Store) UpdateDelivery(ctx context.Context, del webhook.Delivery) error {
 	r, _, err := s.runner(ctx)
 	if err != nil {
@@ -584,22 +673,34 @@ func (s *Store) UpdateDelivery(ctx context.Context, del webhook.Delivery) error 
 			s.delTable(),
 			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
 		)
-		_, err = r.exec(ctx, q,
+		aff, err := r.exec(ctx, q,
 			string(del.Status), del.Attempts, dbport.TimestampParam(d, del.NextAttemptAt.UTC()),
 			del.LastHTTPStatus, del.LastError, comp, del.ID, del.LeaseToken,
 		)
-		return err
+		if err != nil {
+			return err
+		}
+		if aff == 0 {
+			return webhook.ErrLeaseLost
+		}
+		return nil
 	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET status = %s, attempts = %s, next_attempt_at = %s, lease_token = '', lease_until = NULL, last_http_status = %s, last_error = %s, completed_at = %s WHERE id = %s",
 		s.delTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
-	_, err = r.exec(ctx, q,
+	aff, err := r.exec(ctx, q,
 		string(del.Status), del.Attempts, dbport.TimestampParam(d, del.NextAttemptAt.UTC()),
 		del.LastHTTPStatus, del.LastError, comp, del.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if aff == 0 {
+		return webhook.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) PruneDeliveries(ctx context.Context, completedBefore time.Time) (int64, error) {
@@ -677,6 +778,8 @@ func scanDel(r dbport.Row) (webhook.Delivery, error) {
 }
 
 var (
-	_ webhook.Store      = (*Store)(nil)
-	_ webhook.LeaseStore = (*Store)(nil)
+	_ webhook.Store                = (*Store)(nil)
+	_ webhook.LeaseStore           = (*Store)(nil)
+	_ webhook.LeaseRenewStore      = (*Store)(nil)
+	_ webhook.ConditionalDeadStore = (*Store)(nil)
 )
