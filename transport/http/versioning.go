@@ -44,17 +44,19 @@ type APIVersion struct {
 // RouteMeta provides optional per-route OpenAPI documentation and deprecation
 // overrides for an endpoint inside a VersionGroup.
 type RouteMeta struct {
-	Summary         string
-	Description     string
-	OperationID     string
-	Tags            []string
-	SuccessStatus   int               // Optional HTTP success status code (defaults to 200 when <= 0).
-	Responses       map[string]string // Optional status code -> description overrides merged into OpenAPI responses.
-	Deprecated      bool
-	DeprecatedAt    *time.Time
-	SunsetAt        *time.Time
-	DeprecationLink string
-	SunsetLink      string
+	Summary            string
+	Description        string
+	OperationID        string
+	Tags               []string
+	SuccessStatus      int               // Optional HTTP success status code (defaults to 200 when <= 0).
+	Responses          map[string]string // Optional status code -> description overrides merged into OpenAPI responses.
+	ExcludeFromOpenAPI bool              // When true, omits this route from OpenAPIDocuments.
+	OpenAPIPath        string            // Optional explicit OpenAPI path override to disambiguate colliding ServeMux patterns.
+	Deprecated         bool
+	DeprecatedAt       *time.Time
+	SunsetAt           *time.Time
+	DeprecationLink    string
+	SunsetLink         string
 }
 
 // VersionedRoute is the immutable metadata record of one registered versioned route.
@@ -92,19 +94,21 @@ type OpenAPIDocInfo struct {
 // Built-in endpoints registered via HandleUnversioned are never prefixed or
 // stamped with version/deprecation headers.
 type VersionedRouter struct {
-	mux        *http.ServeMux
-	groups     map[string]*VersionGroup
-	prefixes   map[string]string // normalized prefix -> version name
-	seenRoutes map[string]bool   // "METHOD fullPath"
+	mux         *http.ServeMux
+	groups      map[string]*VersionGroup
+	prefixes    map[string]string // normalized prefix -> version name
+	seenRoutes  map[string]bool   // "METHOD fullPath"
+	seenOpenAPI map[string]string // "version\x00METHOD\x00canonicalOpenAPIPath" -> "METHOD fullPath"
 }
 
 // NewVersionedRouter creates an empty VersionedRouter.
 func NewVersionedRouter() *VersionedRouter {
 	return &VersionedRouter{
-		mux:        http.NewServeMux(),
-		groups:     map[string]*VersionGroup{},
-		prefixes:   map[string]string{},
-		seenRoutes: map[string]bool{},
+		mux:         http.NewServeMux(),
+		groups:      map[string]*VersionGroup{},
+		prefixes:    map[string]string{},
+		seenRoutes:  map[string]bool{},
+		seenOpenAPI: map[string]string{},
 	}
 }
 
@@ -189,6 +193,24 @@ func openAPIPath(fullPath string) string {
 		normalized = "/" + normalized
 	}
 	return normalized
+}
+
+func effectiveOpenAPIPath(fullPath, override string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		p := strings.TrimSpace(override)
+		if !strings.HasPrefix(p, "/") || hasInvalidPatternChars(p) {
+			return "", fmt.Errorf("%w: invalid OpenAPI path override %q", ErrInvalidVersion, override)
+		}
+		return p, nil
+	}
+	return openAPIPath(fullPath), nil
+}
+
+// openAPICanonicalKey replaces parameter names with "{}" so OpenAPI 3.1
+// template-equivalent paths (such as /files/{path} vs /files/{path...} or
+// /users/{id} vs /users/{userId}) deterministically collide at registration.
+func openAPICanonicalKey(oaPath string) string {
+	return pathTemplateParamRE.ReplaceAllString(oaPath, "{}")
 }
 
 func extractPathParameters(fullPath string) []map[string]any {
@@ -345,7 +367,13 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			doc.XSunset = ver.SunsetAt.UTC().Format(http.TimeFormat)
 		}
 		for _, rt := range r.Routes(ver.Name) {
-			oaPath := openAPIPath(rt.FullPath)
+			if rt.Meta.ExcludeFromOpenAPI {
+				continue
+			}
+			oaPath, err := effectiveOpenAPIPath(rt.FullPath, rt.Meta.OpenAPIPath)
+			if err != nil {
+				oaPath = openAPIPath(rt.FullPath)
+			}
 			if doc.Paths[oaPath] == nil {
 				doc.Paths[oaPath] = map[string]any{}
 			}
@@ -376,8 +404,15 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			op := map[string]any{
 				"responses": responses,
 			}
-			if params := extractPathParameters(rt.FullPath); len(params) > 0 {
+			paramSource := rt.FullPath
+			if strings.TrimSpace(rt.Meta.OpenAPIPath) != "" {
+				paramSource = oaPath
+			}
+			if params := extractPathParameters(paramSource); len(params) > 0 {
 				op["parameters"] = params
+			}
+			if oaPath != rt.FullPath {
+				op["x-serve-mux-pattern"] = rt.FullPath
 			}
 			if rt.Meta.Summary != "" {
 				op["summary"] = rt.Meta.Summary
@@ -528,6 +563,17 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 			rm.Deprecated = true
 		}
 	}
+	var oaKey string
+	if !rm.ExcludeFromOpenAPI {
+		oaPath, err := effectiveOpenAPIPath(fullPath, rm.OpenAPIPath)
+		if err != nil {
+			return err
+		}
+		oaKey = g.version.Name + "\x00" + m + "\x00" + openAPICanonicalKey(oaPath)
+		if prev, exists := g.router.seenOpenAPI[oaKey]; exists {
+			return fmt.Errorf("%w: OpenAPI path collision for %s %q (normalizes to %q, conflicts with %q); set RouteMeta.ExcludeFromOpenAPI or RouteMeta.OpenAPIPath", ErrInvalidVersion, m, fullPath, oaPath, prev)
+		}
+	}
 
 	ver := cloneAPIVersion(g.version)
 	rmForHandler := cloneRouteMeta(rm)
@@ -539,6 +585,9 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 		return err
 	}
 	g.router.seenRoutes[key] = true
+	if oaKey != "" {
+		g.router.seenOpenAPI[oaKey] = key
+	}
 	g.routes = append(g.routes, VersionedRoute{
 		Version:  ver.Name,
 		Method:   m,

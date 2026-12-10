@@ -463,7 +463,7 @@ func inspectStmtBlock(
 						continue
 					}
 					for _, tbl := range softTables {
-						if sqlReferencesTable(cleaned, tbl) && !sqlHasSoftDeletePredicate(cleaned, softCol) {
+						if sqlReferencesTable(cleaned, tbl) && !sqlHasSoftDeletePredicateForTable(cleaned, tbl, softCol) {
 							if !hasDirectiveNearLine(fset, file.Comments, line, "archguard:allow-soft-delete-escape") {
 								*out = append(*out, Violation{
 									Rule:        "DATAFILTER_SOFT_DELETE_ESCAPE",
@@ -558,9 +558,31 @@ func sqlReferencesTable(cleanedLowerSQL, table string) bool {
 	return re.FindStringIndex(cleanedLowerSQL) != nil
 }
 
+// sqlHasSoftDeletePredicateForTable verifies that every top-level UNION branch
+// referencing table applies a conjunctive WHERE or JOIN ON predicate on softCol
+// (rejecting top-level OR tautologies such as `WHERE deleted_at IS NULL OR 1=1`
+// and unfiltered UNION branches). ArchGuard is defense-in-depth static analysis,
+// not a runtime security boundary.
+func sqlHasSoftDeletePredicateForTable(cleanedLowerSQL, table, softCol string) bool {
+	branches := splitTopLevelKeyword(cleanedLowerSQL, "union")
+	matchedAny := false
+	for _, br := range branches {
+		br = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(br), "all"))
+		if !sqlReferencesTable(br, table) {
+			continue
+		}
+		matchedAny = true
+		if !sqlHasSoftDeletePredicate(br, softCol) {
+			return false
+		}
+	}
+	return matchedAny
+}
+
 // sqlHasSoftDeletePredicate verifies that softCol appears inside a WHERE or
 // JOIN ON predicate clause paired with a comparison / NULL check operator,
-// rather than merely in a SELECT column projection list.
+// rather than merely in a SELECT column projection list, and that every
+// top-level OR disjunct of the WHERE clause retains a soft-delete filter.
 func sqlHasSoftDeletePredicate(cleanedLowerSQL, softCol string) bool {
 	colQ := regexp.QuoteMeta(softCol)
 	// Match optional alias/table prefix + optional quotes around softCol + active-row predicate.
@@ -584,7 +606,117 @@ func sqlHasSoftDeletePredicate(cleanedLowerSQL, softCol string) bool {
 		return false
 	}
 	predicateRegion := cleanedLowerSQL[start:]
+	// If WHERE exists, verify every top-level OR branch of the WHERE predicate
+	// contains the soft-delete predicate so `WHERE deleted_at IS NULL OR 1=1` fails.
+	if whereIdx >= 0 {
+		whereClause := trimAfterWhereClause(cleanedLowerSQL[whereIdx+len("where"):])
+		orBranches := splitTopLevelKeyword(whereClause, "or")
+		if len(orBranches) > 1 {
+			allFiltered := true
+			for _, ob := range orBranches {
+				if predRE.FindStringIndex(ob) == nil {
+					allFiltered = false
+					break
+				}
+			}
+			if allFiltered {
+				return true
+			}
+			// Fall back to checking if an ON clause before WHERE already filtered it
+			// without a top-level OR bypass.
+			if onIdx >= 0 && onIdx < whereIdx {
+				onClause := cleanedLowerSQL[onIdx:whereIdx]
+				onOr := splitTopLevelKeyword(onClause, "or")
+				onOK := true
+				for _, ob := range onOr {
+					if predRE.FindStringIndex(ob) == nil {
+						onOK = false
+						break
+					}
+				}
+				return onOK
+			}
+			return false
+		}
+	}
 	return predRE.FindStringIndex(predicateRegion) != nil
+}
+
+func trimAfterWhereClause(s string) string {
+	depth := 0
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		if inSingle {
+			if s[i] == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch s[i] {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && (i == 0 || !isIdentByte(s[i-1])) {
+				for _, stop := range []string{"group by", "order by", "limit", "having", "returning", "for update", "for share"} {
+					if strings.HasPrefix(s[i:], stop) {
+						end := i + len(stop)
+						if end == len(s) || !isIdentByte(s[end]) {
+							return s[:i]
+						}
+					}
+				}
+			}
+		}
+	}
+	return s
+}
+
+func splitTopLevelKeyword(s, kw string) []string {
+	var parts []string
+	depth := 0
+	inSingle := false
+	start := 0
+	kwLen := len(kw)
+	for i := 0; i < len(s); i++ {
+		if inSingle {
+			if s[i] == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch s[i] {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && i+kwLen <= len(s) && s[i:i+kwLen] == kw {
+				prevOK := i == 0 || !isIdentByte(s[i-1])
+				nextOK := i+kwLen == len(s) || !isIdentByte(s[i+kwLen])
+				if prevOK && nextOK {
+					parts = append(parts, s[start:i])
+					start = i + kwLen
+					i += kwLen - 1
+				}
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func findKeywordIndex(s, kw string) int {

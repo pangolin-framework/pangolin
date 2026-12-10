@@ -968,6 +968,35 @@ type RevalidateRequest struct {
 	Restrictions policy.RestrictionChecker
 }
 
+// NewWorkerRevalidateRequest builds a hardened, auditable RevalidateRequest for
+// trusted background workers (such as platform/jobs consumers) with
+// LockRow: true enforced by default so callers cannot inadvertently omit
+// Permission or transactional key-row locking.
+//
+// Security boundary (ADR16): LockRow: true linearizes API key revocation
+// (FOR SHARE on PostgreSQL/MySQL, writer serialization on SQLite) with the
+// worker's final ReadWrite transaction. Creator liveness, membership, and role
+// grants are evaluated as an in-operation authorization snapshot (eventual
+// consistency across external authority services).
+func NewWorkerRevalidateRequest(
+	target scope.ScopeRef,
+	keyID, permission string,
+	servicePolicy policy.PrincipalAuthorizer,
+	restrictions policy.RestrictionChecker,
+) (RevalidateRequest, error) {
+	if scope.Validate(target) != nil || keyID == "" || strings.TrimSpace(keyID) != keyID || permission == "" || strings.TrimSpace(permission) != permission {
+		return RevalidateRequest{}, ErrInvalid
+	}
+	return RevalidateRequest{
+		Target:        target,
+		KeyID:         keyID,
+		Permission:    permission,
+		LockRow:       true,
+		ServicePolicy: servicePolicy,
+		Restrictions:  restrictions,
+	}, nil
+}
+
 // RevalidatedKey holds non-secret metadata and authority revision confirmed by
 // Revalidate.
 type RevalidatedKey struct {

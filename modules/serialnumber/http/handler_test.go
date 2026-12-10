@@ -322,6 +322,9 @@ func (f failingSettings) Put(context.Context, settings.Layer, string, json.RawMe
 func (f failingSettings) Delete(context.Context, settings.Layer, string) (uint64, error) {
 	return 0, f.err
 }
+func (f failingSettings) RunAtomic(context.Context, func(settings.WritableProvider) error) error {
+	return f.err
+}
 
 func TestSerialNumberHTTPStrictJSONAndErrorMapping(t *testing.T) {
 	sources := serialnumber.NewValueSourceRegistry()

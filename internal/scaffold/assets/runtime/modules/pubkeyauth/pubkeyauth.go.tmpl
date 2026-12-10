@@ -492,16 +492,12 @@ type Store interface {
 	RevokeKeyWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, now time.Time) error
 
 	CreateChallenge(ctx context.Context, ch Challenge) error
-	ConsumeChallenge(ctx context.Context, keyID, challenge string, now time.Time) (Challenge, error)
+	// ConsumeChallenge atomically verifies that keyID is still unrevoked and
+	// matches expectedFingerprint in the same transaction that consumes the
+	// single-use challenge, preventing revoke/rotate TOCTOU races.
+	ConsumeChallenge(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (Challenge, error)
 	RecordRotationProof(ctx context.Context, keyID, proofID string, expiresAt time.Time) (bool, error)
 	PruneExpiredChallenges(ctx context.Context, now time.Time) (int64, error)
-}
-
-// CheckedChallengeStore is an optional Store extension that atomically verifies
-// the key is still unrevoked and matches expectedFingerprint inside the same
-// transaction that consumes a single-use challenge.
-type CheckedChallengeStore interface {
-	ConsumeChallengeForFingerprint(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (Challenge, error)
 }
 
 // Config configures the Public-Key Authentication Service.
@@ -981,10 +977,7 @@ func (s *Service) IssueChallenge(ctx context.Context, keyID string) (Challenge, 
 }
 
 func (s *Service) consumeChallenge(ctx context.Context, key Key, encodedChallenge string) (Challenge, error) {
-	if cs, ok := s.cfg.Store.(CheckedChallengeStore); ok {
-		return cs.ConsumeChallengeForFingerprint(ctx, key.ID, key.Fingerprint, encodedChallenge, s.now())
-	}
-	return s.cfg.Store.ConsumeChallenge(ctx, key.ID, encodedChallenge, s.now())
+	return s.cfg.Store.ConsumeChallenge(ctx, key.ID, key.Fingerprint, encodedChallenge, s.now())
 }
 
 // VerifyChallenge verifies an Ed25519 challenge-response signature BEFORE

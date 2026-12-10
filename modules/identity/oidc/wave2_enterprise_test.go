@@ -554,7 +554,14 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if _, err := svc.PeekLinkTicket(ctx, "t1", "any"); !errors.Is(err, boom) {
 		t.Fatalf("PeekLinkTicket err = %v", err)
 	}
+	if _, err := svc.CompleteUnboundBindForAccount(ctx, oidc.BindRequest{TenantID: "t1", LinkTicket: "t", AccountID: localNoEmail.ID}); !errors.Is(err, boom) {
+		t.Fatalf("BindForAccount PeekTicket err = %v", err)
+	}
 	customSt.peekErr = nil
+	_ = customSt.PutTicket(ctx, "t", oidc.LinkTicket{
+		TenantID: "t1", ProviderID: "p-auto", ProviderGeneration: 1, Subject: "s-err",
+		Groups: []string{"eng"}, ExpiresAt: now.Add(time.Hour),
+	})
 	customSt.takeErr = boom
 	if _, err := svc.HandleCallback(ctx, "t1", "p-auto", "s", "c", "", ""); !errors.Is(err, boom) {
 		t.Fatalf("HandleCallback TakeState err = %v", err)
@@ -674,16 +681,16 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := oidcStore.GetLink(txCtx, "t1", "idp-mem", "s-uow"); err != nil {
+		if _, err := oidcStore.GetLink(txCtx, "t1", "idp-mem", 1, "s-uow"); err != nil {
 			return err
 		}
-		if err := oidcStore.UpdateLinkSyncedRoles(txCtx, "t1", "idp-mem", "s-uow", []string{"r1"}); err != nil {
+		if err := oidcStore.UpdateLinkSyncedRoles(txCtx, "t1", "idp-mem", 1, "s-uow", []string{"r1"}); err != nil {
 			return err
 		}
 		if links, err := oidcStore.ListAccountLinks(txCtx, "t1", acc.ID); err != nil || len(links) != 1 {
 			t.Fatalf("ListAccountLinks in UOW = (%d, %v)", len(links), err)
 		}
-		if err := oidcStore.DeleteLink(txCtx, "t1", "idp-mem", "s-uow"); err != nil {
+		if err := oidcStore.DeleteLink(txCtx, "t1", "idp-mem", 1, "s-uow"); err != nil {
 			return err
 		}
 		if err := oidcStore.DeleteProvider(txCtx, "t1", "idp-mem"); err != nil {
@@ -716,19 +723,19 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 	if err := oidcStore.DeleteProvider(cCtx, "t1", "c"); err == nil {
 		t.Fatal("DeleteProvider canceled must fail")
 	}
-	if _, err := oidcStore.GetLink(cCtx, "t1", "c", "s"); err == nil {
+	if _, err := oidcStore.GetLink(cCtx, "t1", "c", 1, "s"); err == nil {
 		t.Fatal("GetLink canceled must fail")
 	}
 	if err := oidcStore.CreateLink(cCtx, oidc.ExternalLink{TenantID: "t1", ProviderID: "c", ExternalSubject: "s", AccountID: acc.ID}); err == nil {
 		t.Fatal("CreateLink canceled must fail")
 	}
-	if err := oidcStore.UpdateLinkSyncedRoles(cCtx, "t1", "c", "s", nil); err == nil {
+	if err := oidcStore.UpdateLinkSyncedRoles(cCtx, "t1", "c", 1, "s", nil); err == nil {
 		t.Fatal("UpdateLinkSyncedRoles canceled must fail")
 	}
 	if _, err := oidcStore.ListAccountLinks(cCtx, "t1", acc.ID); err == nil {
 		t.Fatal("ListAccountLinks canceled must fail")
 	}
-	if err := oidcStore.DeleteLink(cCtx, "t1", "c", "s"); err == nil {
+	if err := oidcStore.DeleteLink(cCtx, "t1", "c", 1, "s"); err == nil {
 		t.Fatal("DeleteLink canceled must fail")
 	}
 }

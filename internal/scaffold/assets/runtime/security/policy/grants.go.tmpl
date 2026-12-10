@@ -121,11 +121,36 @@ type Role struct {
 	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
-// RoleAssignment links one principal to a role inside the same exact ScopeRef.
+// OriginManual identifies a role assignment created manually by an administrator
+// (the default when RoleAssignment.Origin is left empty). External identity
+// synchronizers (such as OIDC, SAML, or SCIM) supply distinct non-empty origins
+// so effective roles are the union of active origins and one source can never
+// revoke assignments owned by another source.
+const (
+	OriginManual    = "manual"
+	MaxOriginLength = 128
+)
+
+// NormalizeOrigin trims origin, defaults empty strings to OriginManual, and
+// validates that its length does not exceed MaxOriginLength.
+func NormalizeOrigin(origin string) (string, error) {
+	o := strings.TrimSpace(origin)
+	if o == "" {
+		return OriginManual, nil
+	}
+	if len(o) > MaxOriginLength {
+		return "", fmt.Errorf("%w: origin exceeds %d bytes", ErrInvalid, MaxOriginLength)
+	}
+	return o, nil
+}
+
+// RoleAssignment links one principal to a role inside the same exact ScopeRef
+// under an explicit ownership Origin (defaults to OriginManual).
 type RoleAssignment struct {
 	Scope      scope.ScopeRef     `json:"scope"`
 	Principal  scope.PrincipalRef `json:"principal"`
 	RoleID     string             `json:"role_id"`
+	Origin     string             `json:"origin,omitempty"`
 	AssignedAt time.Time          `json:"assigned_at"`
 }
 
@@ -146,6 +171,8 @@ type GrantStore interface {
 
 	AssignRole(ctx context.Context, assignment RoleAssignment) error
 	UnassignRole(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID string) error
+	UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID, origin string) error
+	SyncOriginRoles(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desiredRoleIDs []string) error
 	PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) ([]string, error)
 	RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error)
 	RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error)
@@ -168,6 +195,7 @@ type assignKey struct {
 	scope     scope.ScopeRef
 	principal scope.PrincipalRef
 	roleID    string
+	origin    string
 }
 
 // MemoryGrantStore is an in-memory, concurrency-safe GrantStore suitable for
@@ -509,6 +537,10 @@ func (m *MemoryGrantStore) AssignRole(ctx context.Context, a RoleAssignment) err
 	if ctx == nil || scope.Validate(a.Scope) != nil || strings.TrimSpace(a.RoleID) == "" || a.Principal.ID == "" || (a.Principal.Kind != "user" && a.Principal.Kind != "service") {
 		return ErrInvalid
 	}
+	origin, err := NormalizeOrigin(a.Origin)
+	if err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -517,25 +549,83 @@ func (m *MemoryGrantStore) AssignRole(ctx context.Context, a RoleAssignment) err
 	if _, ok := m.roles[roleKey{scope: a.Scope, roleID: a.RoleID}]; !ok {
 		return ErrNotFound
 	}
-	ak := assignKey{scope: a.Scope, principal: a.Principal, roleID: a.RoleID}
+	ak := assignKey{scope: a.Scope, principal: a.Principal, roleID: a.RoleID, origin: origin}
 	if _, exists := m.assignments[ak]; exists {
 		return nil
 	}
+	a.Origin = origin
 	a.AssignedAt = m.now()
 	m.assignments[ak] = a
 	return nil
 }
 
 func (m *MemoryGrantStore) UnassignRole(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID string) error {
+	return m.UnassignRoleByOrigin(ctx, target, principal, roleID, OriginManual)
+}
+
+func (m *MemoryGrantStore) UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID, origin string) error {
 	if ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" || principal.ID == "" {
 		return ErrInvalid
+	}
+	normOrigin, err := NormalizeOrigin(origin)
+	if err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.assignments, assignKey{scope: target, principal: principal, roleID: roleID})
+	delete(m.assignments, assignKey{scope: target, principal: principal, roleID: roleID, origin: normOrigin})
+	return nil
+}
+
+func (m *MemoryGrantStore) SyncOriginRoles(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desiredRoleIDs []string) error {
+	if ctx == nil || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
+		return ErrInvalid
+	}
+	normOrigin := strings.TrimSpace(origin)
+	if normOrigin == "" || len(normOrigin) > MaxOriginLength {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	desired := make(map[string]struct{}, len(desiredRoleIDs))
+	for _, rid := range desiredRoleIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			return ErrInvalid
+		}
+		desired[rid] = struct{}{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for rid := range desired {
+		if _, ok := m.roles[roleKey{scope: target, roleID: rid}]; !ok {
+			return ErrNotFound
+		}
+	}
+	for ak := range m.assignments {
+		if ak.scope == target && ak.principal == principal && ak.origin == normOrigin {
+			if _, keep := desired[ak.roleID]; !keep {
+				delete(m.assignments, ak)
+			}
+		}
+	}
+	now := m.now()
+	for rid := range desired {
+		ak := assignKey{scope: target, principal: principal, roleID: rid, origin: normOrigin}
+		if _, exists := m.assignments[ak]; !exists {
+			m.assignments[ak] = RoleAssignment{
+				Scope:      target,
+				Principal:  principal,
+				RoleID:     rid,
+				Origin:     normOrigin,
+				AssignedAt: now,
+			}
+		}
+	}
 	return nil
 }
 
@@ -548,10 +638,14 @@ func (m *MemoryGrantStore) PrincipalRoleIDs(ctx context.Context, target scope.Sc
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	seen := map[string]struct{}{}
 	var out []string
 	for ak := range m.assignments {
 		if ak.scope == target && ak.principal == principal {
-			out = append(out, ak.roleID)
+			if _, dup := seen[ak.roleID]; !dup {
+				seen[ak.roleID] = struct{}{}
+				out = append(out, ak.roleID)
+			}
 		}
 	}
 	slices.Sort(out)
@@ -567,10 +661,19 @@ func (m *MemoryGrantStore) RoleHolderCounts(ctx context.Context, target scope.Sc
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	type holderKey struct {
+		roleID    string
+		principal scope.PrincipalRef
+	}
+	seen := map[holderKey]struct{}{}
 	counts := map[string]int{}
 	for ak := range m.assignments {
 		if ak.scope == target {
-			counts[ak.roleID]++
+			hk := holderKey{roleID: ak.roleID, principal: ak.principal}
+			if _, dup := seen[hk]; !dup {
+				seen[hk] = struct{}{}
+				counts[ak.roleID]++
+			}
 		}
 	}
 	return counts, nil
@@ -585,10 +688,14 @@ func (m *MemoryGrantStore) RoleHolders(ctx context.Context, target scope.ScopeRe
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	seen := map[scope.PrincipalRef]struct{}{}
 	var out []scope.PrincipalRef
 	for ak := range m.assignments {
 		if ak.scope == target && ak.roleID == roleID {
-			out = append(out, ak.principal)
+			if _, dup := seen[ak.principal]; !dup {
+				seen[ak.principal] = struct{}{}
+				out = append(out, ak.principal)
+			}
 		}
 	}
 	slices.SortFunc(out, func(a, b scope.PrincipalRef) int {
@@ -622,7 +729,10 @@ func (m *MemoryGrantStore) ListRoleAssignments(ctx context.Context, target scope
 		if c := strings.Compare(a.Principal.Kind, b.Principal.Kind); c != 0 {
 			return c
 		}
-		return strings.Compare(a.Principal.ID, b.Principal.ID)
+		if c := strings.Compare(a.Principal.ID, b.Principal.ID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Origin, b.Origin)
 	})
 	return out, nil
 }

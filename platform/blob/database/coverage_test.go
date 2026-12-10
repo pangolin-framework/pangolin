@@ -36,7 +36,7 @@ func TestSQLiteBlobStoreUOWAndErrorBranches(t *testing.T) {
 	_ = r.Apply(ctx, []migration.ModuleMigrations{{Module: "blob", Directory: "blob"}})
 
 	st, _ := blobdb.NewStore(res.Pool(), d)
-	if err := st.InsertStaged(ctx, blob.Object{}); !errors.Is(err, blob.ErrInvalid) {
+	if err := st.ReserveAndInsertUploading(ctx, blob.Object{}, -1); !errors.Is(err, blob.ErrInvalid) {
 		t.Fatal(err)
 	}
 
@@ -60,7 +60,7 @@ func TestSQLiteBlobStoreUOWAndErrorBranches(t *testing.T) {
 		LogicalName: "f.txt", StorageKey: "t1/tenant/t1/docs/u1", ContentType: "text/plain",
 		SizeBytes: 10, SHA256: "h", State: blob.StateStaged, ExpiresAt: &exp, CreatedAt: now,
 	}
-	if err := st.InsertStaged(ctx, obj); err != nil {
+	if err := st.ReserveAndInsertUploading(ctx, obj, -1); err != nil {
 		t.Fatal(err)
 	}
 	var closedCtx context.Context
@@ -93,8 +93,8 @@ func TestSQLiteBlobStoreUOWAndErrorBranches(t *testing.T) {
 	}
 
 	// DB-UOW: closed UOW context MUST fail closed with uow.ErrClosed on EVERY method!
-	if err := st.InsertStaged(closedCtx, obj); !errors.Is(err, uow.ErrClosed) {
-		t.Fatalf("InsertStaged closed UOW: %v", err)
+	if err := st.ReserveAndInsertUploading(closedCtx, obj, -1); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("ReserveAndInsertUploading closed UOW: %v", err)
 	}
 	if _, err := st.Commit(closedCtx, "u1", "docs", "t1", "tenant", "t1", now); !errors.Is(err, uow.ErrClosed) {
 		t.Fatalf("Commit closed UOW: %v", err)
@@ -143,7 +143,7 @@ func TestSQLiteBlobStoreUOWAndErrorBranches(t *testing.T) {
 
 	// Closed DB errors.
 	_ = res.Pool().Close()
-	if err := st.InsertStaged(ctx, obj); err == nil {
+	if err := st.ReserveAndInsertUploading(ctx, obj, -1); err == nil {
 		t.Fatal("expected error")
 	}
 	if _, err := st.Commit(ctx, "u1", "docs", "t1", "tenant", "t1", now); err == nil {

@@ -381,8 +381,37 @@ type Delivery struct {
 	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
 }
 
+// FinalizeOutcome classifies how FinalizeDelivery updates the subscription
+// circuit breaker inside the same transaction as delivery completion.
+type FinalizeOutcome string
+
+const (
+	FinalizeSuccess     FinalizeOutcome = "success"
+	FinalizeFailure     FinalizeOutcome = "failure"
+	FinalizeRetryOnly   FinalizeOutcome = "retry_only"
+	FinalizeDeadNoBreak FinalizeOutcome = "dead_only"
+)
+
+// FinalizeDeliveryParams bundles the delivery state update, current clock time,
+// and circuit-breaker transition executed atomically in a single transaction.
+type FinalizeDeliveryParams struct {
+	Delivery                Delivery
+	Now                     time.Time
+	Outcome                 FinalizeOutcome
+	CircuitBreakerThreshold int
+}
+
+// FinalizeDeliveryResult reports the committed delivery status and circuit
+// breaker outcome from FinalizeDelivery.
+type FinalizeDeliveryResult struct {
+	FinalStatus   DeliveryStatus
+	CircuitOpened bool
+	SubActive     bool
+}
+
 // Store persists webhook subscriptions and delivery logs scoped strictly by
-// (tenant_id, scope_kind, scope_id).
+// (tenant_id, scope_kind, scope_id) with leased claiming, renewal, and
+// single-transaction delivery/circuit-breaker finalization.
 type Store interface {
 	CreateSubscription(ctx context.Context, sub Subscription) error
 	GetSubscription(ctx context.Context, tenantID, scopeKind, scopeID, id string) (Subscription, bool, error)
@@ -392,32 +421,11 @@ type Store interface {
 	FindActiveSubscriptions(ctx context.Context, tenantID, scopeKind, scopeID, eventName string) ([]Subscription, error)
 
 	EnqueueDelivery(ctx context.Context, d Delivery) error
-	ListDueDeliveries(ctx context.Context, now time.Time, limit int) ([]Delivery, error)
-	ListSubscriptionDeliveries(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, limit int) ([]Delivery, error)
-	UpdateDelivery(ctx context.Context, d Delivery) error
-	PruneDeliveries(ctx context.Context, completedBefore time.Time) (int64, error)
-}
-
-// LeaseStore is optionally implemented by Store backends to atomically claim
-// due deliveries with a lease token/expiry and apply targeted failure/success
-// updates without overwriting secret columns.
-type LeaseStore interface {
 	ClaimDueDeliveries(ctx context.Context, now, leaseUntil time.Time, limit int) ([]Delivery, error)
-	RecordDeliverySuccess(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, updatedAt time.Time) error
-	RecordDeliveryFailure(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, threshold int, updatedAt time.Time) (opened bool, active bool, err error)
-}
-
-// LeaseRenewStore is optionally implemented by Store backends to renew an active
-// delivery lease before dispatching subsequent items in a claimed batch.
-type LeaseRenewStore interface {
 	RenewDeliveryLease(ctx context.Context, id, leaseToken string, now, leaseUntil time.Time) error
-}
-
-// ConditionalDeadStore is optionally implemented by Store backends to
-// transition a freshly released pending delivery to DeliveryDead after the
-// circuit breaker opens only if no other worker has claimed or completed it.
-type ConditionalDeadStore interface {
-	MarkDeliveryDeadIfPending(ctx context.Context, id string, expectedAttempts int, completedAt time.Time) error
+	FinalizeDelivery(ctx context.Context, params FinalizeDeliveryParams) (FinalizeDeliveryResult, error)
+	ListSubscriptionDeliveries(ctx context.Context, tenantID, scopeKind, scopeID, subscriptionID string, limit int) ([]Delivery, error)
+	PruneDeliveries(ctx context.Context, completedBefore time.Time) (int64, error)
 }
 
 // DeliveryPolicy controls retries, circuit breaking, and delivery retention.
@@ -686,16 +694,7 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 	if s.client != nil && s.client.Timeout > 0 && s.client.Timeout*2 > leaseDur {
 		leaseDur = s.client.Timeout * 2
 	}
-	leaseStore, hasLease := s.store.(LeaseStore)
-	renewStore, hasRenew := s.store.(LeaseRenewStore)
-	condDeadStore, hasCondDead := s.store.(ConditionalDeadStore)
-	var due []Delivery
-	var err error
-	if hasLease {
-		due, err = leaseStore.ClaimDueDeliveries(ctx, claimNow, claimNow.Add(leaseDur), limit)
-	} else {
-		due, err = s.store.ListDueDeliveries(ctx, claimNow, limit)
-	}
+	due, err := s.store.ClaimDueDeliveries(ctx, claimNow, claimNow.Add(leaseDur), limit)
 	if err != nil {
 		return DispatchReport{}, err
 	}
@@ -716,9 +715,9 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 				rep.LeaseLost++
 				continue
 			}
-			if hasRenew && del.LeaseUntil.Sub(now) < leaseDur/2 {
+			if del.LeaseUntil.Sub(now) < leaseDur/2 {
 				nextUntil := now.Add(leaseDur)
-				if rerr := renewStore.RenewDeliveryLease(ctx, del.ID, del.LeaseToken, now, nextUntil); rerr != nil {
+				if rerr := s.store.RenewDeliveryLease(ctx, del.ID, del.LeaseToken, now, nextUntil); rerr != nil {
 					if errors.Is(rerr, ErrLeaseLost) {
 						rep.LeaseLost++
 					} else {
@@ -736,11 +735,15 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 			// Transient lookup failure: retry with backoff instead of marking permanently dead.
 			del.LastError = "transient subscription lookup error"
 			del.NextAttemptAt = now.Add(s.policy.BaseBackoff)
-			if uerr := s.store.UpdateDelivery(ctx, del); uerr != nil {
-				if errors.Is(uerr, ErrLeaseLost) {
+			if _, ferr := s.store.FinalizeDelivery(ctx, FinalizeDeliveryParams{
+				Delivery: del,
+				Now:      now,
+				Outcome:  FinalizeRetryOnly,
+			}); ferr != nil {
+				if errors.Is(ferr, ErrLeaseLost) {
 					rep.LeaseLost++
 				} else {
-					recordPersistErr(uerr)
+					recordPersistErr(ferr)
 				}
 				continue
 			}
@@ -752,11 +755,15 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 			del.LastError = "subscription inactive or removed"
 			t := now
 			del.CompletedAt = &t
-			if uerr := s.store.UpdateDelivery(ctx, del); uerr != nil {
-				if errors.Is(uerr, ErrLeaseLost) {
+			if _, ferr := s.store.FinalizeDelivery(ctx, FinalizeDeliveryParams{
+				Delivery: del,
+				Now:      now,
+				Outcome:  FinalizeDeadNoBreak,
+			}); ferr != nil {
+				if errors.Is(ferr, ErrLeaseLost) {
 					rep.LeaseLost++
 				} else {
-					recordPersistErr(uerr)
+					recordPersistErr(ferr)
 				}
 				continue
 			}
@@ -774,26 +781,19 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 			del.LastError = ""
 			t := doneAt
 			del.CompletedAt = &t
-			if uerr := s.store.UpdateDelivery(ctx, del); uerr != nil {
-				if errors.Is(uerr, ErrLeaseLost) {
+			if _, ferr := s.store.FinalizeDelivery(ctx, FinalizeDeliveryParams{
+				Delivery: del,
+				Now:      doneAt,
+				Outcome:  FinalizeSuccess,
+			}); ferr != nil {
+				if errors.Is(ferr, ErrLeaseLost) {
 					rep.LeaseLost++
 				} else {
-					recordPersistErr(uerr)
+					recordPersistErr(ferr)
 				}
 				continue
 			}
 			rep.Succeeded++
-			if hasLease {
-				if serr := leaseStore.RecordDeliverySuccess(ctx, sub.TenantID, sub.ScopeKind, sub.ScopeID, sub.ID, doneAt); serr != nil {
-					recordPersistErr(serr)
-				}
-			} else if sub.ConsecutiveFailures > 0 {
-				sub.ConsecutiveFailures = 0
-				sub.UpdatedAt = doneAt
-				if serr := s.store.UpdateSubscription(ctx, sub); serr != nil {
-					recordPersistErr(serr)
-				}
-			}
 			continue
 		}
 
@@ -803,8 +803,6 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 			del.LastError = fmt.Sprintf("http status %d", statusCode)
 		}
 
-		// Persist delivery failure under lease fencing FIRST so a stale worker
-		// whose lease was stolen never mutates subscription circuit-breaker state.
 		markedDead := del.Attempts >= s.policy.MaxAttempts
 		if markedDead {
 			del.Status = DeliveryDead
@@ -824,65 +822,24 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (DispatchReport, er
 			}
 			del.NextAttemptAt = doneAt.Add(backoff)
 		}
-		if uerr := s.store.UpdateDelivery(ctx, del); uerr != nil {
-			if errors.Is(uerr, ErrLeaseLost) {
+		fres, ferr := s.store.FinalizeDelivery(ctx, FinalizeDeliveryParams{
+			Delivery:                del,
+			Now:                     doneAt,
+			Outcome:                 FinalizeFailure,
+			CircuitBreakerThreshold: s.policy.CircuitBreakerThreshold,
+		})
+		if ferr != nil {
+			if errors.Is(ferr, ErrLeaseLost) {
 				rep.LeaseLost++
 			} else {
-				recordPersistErr(uerr)
+				recordPersistErr(ferr)
 			}
 			continue
 		}
-
-		// Update subscription circuit breaker atomically without clobbering secrets.
-		subActive := sub.Active
-		if hasLease {
-			opened, stillActive, recErr := leaseStore.RecordDeliveryFailure(ctx, sub.TenantID, sub.ScopeKind, sub.ScopeID, sub.ID, s.policy.CircuitBreakerThreshold, doneAt)
-			if recErr != nil {
-				recordPersistErr(recErr)
-			} else {
-				subActive = stillActive
-				if opened {
-					rep.CircuitOpened++
-				}
-			}
-		} else {
-			sub.ConsecutiveFailures++
-			sub.UpdatedAt = doneAt
-			if sub.ConsecutiveFailures >= s.policy.CircuitBreakerThreshold {
-				sub.Active = false
-				sub.DisabledReason = "circuit_breaker"
-				rep.CircuitOpened++
-			}
-			subActive = sub.Active
-			if serr := s.store.UpdateSubscription(ctx, sub); serr != nil {
-				recordPersistErr(serr)
-			}
+		if fres.CircuitOpened {
+			rep.CircuitOpened++
 		}
-
-		if !markedDead && !subActive {
-			if hasCondDead {
-				if derr := condDeadStore.MarkDeliveryDeadIfPending(ctx, del.ID, del.Attempts, doneAt); derr != nil {
-					if !errors.Is(derr, ErrLeaseLost) {
-						recordPersistErr(derr)
-					}
-					rep.Retried++
-					continue
-				}
-				markedDead = true
-			} else if !hasLease {
-				del.Status = DeliveryDead
-				t := doneAt
-				del.CompletedAt = &t
-				del.LeaseToken = ""
-				if uerr := s.store.UpdateDelivery(ctx, del); uerr != nil {
-					recordPersistErr(uerr)
-					rep.Retried++
-					continue
-				}
-				markedDead = true
-			}
-		}
-		if markedDead {
+		if fres.FinalStatus == DeliveryDead {
 			rep.Dead++
 		} else {
 			rep.Retried++

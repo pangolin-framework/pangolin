@@ -24,6 +24,7 @@ var (
 	ErrLocked            = errors.New("SETTING_LOCKED")
 	ErrDeleteProtected   = errors.New("SETTING_DELETE_PROTECTED")
 	ErrEncryptorRequired = errors.New("SETTING_ENCRYPTOR_REQUIRED")
+	ErrTxClosed          = errors.New("SETTING_TX_CLOSED")
 )
 
 // LayerName explicitly distinguishes the standard settings layers. The

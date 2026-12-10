@@ -45,6 +45,7 @@ var (
 	ErrConflict             = errors.New("OIDC_CONFLICT")
 	ErrGroupNotAllowed      = errors.New("OIDC_GROUP_NOT_ALLOWED")
 	ErrRegistrationDisabled = errors.New("OIDC_REGISTRATION_DISABLED")
+	ErrIssuerChangeDenied   = errors.New("OIDC_ISSUER_CHANGE_DENIED")
 )
 
 const (
@@ -80,20 +81,24 @@ type ProviderConfig struct {
 	InsecureSkipVerify bool              `json:"insecure_skip_verify,omitempty"`
 	AllowedGroups      []string          `json:"allowed_groups,omitempty"`
 	RegistrationMode   string            `json:"registration_mode,omitempty"`
+	Generation         int64             `json:"generation,omitempty"`
 	Enabled            bool              `json:"enabled"`
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`
 }
 
-// ExternalLink maps one external IdP subject to a panGOlin account.
+// ExternalLink maps one external IdP subject within an immutable
+// (provider_id, provider_generation, issuer_url) namespace to a panGOlin account.
 type ExternalLink struct {
-	TenantID        string    `json:"tenant_id"`
-	ProviderID      string    `json:"provider_id"`
-	ExternalSubject string    `json:"external_subject"`
-	AccountID       string    `json:"account_id"`
-	Email           string    `json:"email,omitempty"`
-	SyncedRoles     []string  `json:"synced_roles,omitempty"`
-	LinkedAt        time.Time `json:"linked_at"`
+	TenantID           string    `json:"tenant_id"`
+	ProviderID         string    `json:"provider_id"`
+	ProviderGeneration int64     `json:"provider_generation,omitempty"`
+	IssuerURL          string    `json:"issuer_url,omitempty"`
+	ExternalSubject    string    `json:"external_subject"`
+	AccountID          string    `json:"account_id"`
+	Email              string    `json:"email,omitempty"`
+	SyncedRoles        []string  `json:"synced_roles,omitempty"`
+	LinkedAt           time.Time `json:"linked_at"`
 }
 
 // Store persists dynamic OIDC providers and account external links.
@@ -102,12 +107,13 @@ type Store interface {
 	GetProvider(ctx context.Context, tenantID, providerID string) (ProviderConfig, error)
 	ListProviders(ctx context.Context, tenantID string) ([]ProviderConfig, error)
 	DeleteProvider(ctx context.Context, tenantID, providerID string) error
+	CountProviderLinks(ctx context.Context, tenantID, providerID string) (int64, error)
 
-	GetLink(ctx context.Context, tenantID, providerID, subject string) (ExternalLink, error)
+	GetLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) (ExternalLink, error)
 	CreateLink(ctx context.Context, link ExternalLink) error
-	UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID, subject string, roles []string) error
+	UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID string, generation int64, subject string, roles []string) error
 	ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error)
-	DeleteLink(ctx context.Context, tenantID, providerID, subject string) error
+	DeleteLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) error
 }
 
 // AuthStartResult carries the authorization redirect URL and CSRF state token.
@@ -156,27 +162,34 @@ type CreateResult struct {
 	Tokens  *modid.AuthTokens `json:"tokens,omitempty"`
 }
 
-// AuthState stores ephemeral CSRF state, nonce, and PKCE verifier between
-// BeginAuth and HandleCallback.
+// AuthState stores ephemeral CSRF state, nonce, PKCE verifier, and bound
+// provider trust generation between BeginAuth and HandleCallback.
 type AuthState struct {
-	TenantID     string    `json:"tenant_id"`
-	ProviderID   string    `json:"provider_id"`
-	Nonce        string    `json:"nonce"`
-	CodeVerifier string    `json:"code_verifier"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	TenantID           string    `json:"tenant_id"`
+	ProviderID         string    `json:"provider_id"`
+	ProviderGeneration int64     `json:"provider_generation"`
+	IssuerURL          string    `json:"issuer_url"`
+	ClientID           string    `json:"client_id"`
+	Nonce              string    `json:"nonce"`
+	CodeVerifier       string    `json:"code_verifier"`
+	ExpiresAt          time.Time `json:"expires_at"`
 }
 
-// LinkTicket stores ephemeral external identity claims between HandleCallback
-// (CallbackUnbound) and CompleteUnboundCreate / CompleteUnboundBind.
+// LinkTicket stores ephemeral external identity claims and bound provider trust
+// generation between HandleCallback (CallbackUnbound) and
+// CompleteUnboundCreate / CompleteUnboundBind.
 type LinkTicket struct {
-	TenantID      string    `json:"tenant_id"`
-	ProviderID    string    `json:"provider_id"`
-	Subject       string    `json:"subject"`
-	Email         string    `json:"email,omitempty"`
-	EmailVerified bool      `json:"email_verified"`
-	DisplayName   string    `json:"display_name,omitempty"`
-	Groups        []string  `json:"groups,omitempty"`
-	ExpiresAt     time.Time `json:"expires_at"`
+	TenantID           string    `json:"tenant_id"`
+	ProviderID         string    `json:"provider_id"`
+	ProviderGeneration int64     `json:"provider_generation"`
+	IssuerURL          string    `json:"issuer_url"`
+	ClientID           string    `json:"client_id"`
+	Subject            string    `json:"subject"`
+	Email              string    `json:"email,omitempty"`
+	EmailVerified      bool      `json:"email_verified"`
+	DisplayName        string    `json:"display_name,omitempty"`
+	Groups             []string  `json:"groups,omitempty"`
+	ExpiresAt          time.Time `json:"expires_at"`
 }
 
 // LinkTicketInfo is the non-secret read-only preview returned by PeekLinkTicket
@@ -564,9 +577,7 @@ func hasAllowedGroup(userGroups, allowed []string) bool {
 	return false
 }
 
-// UpsertProvider creates or updates a dynamic OIDC provider for tenant,
-// encrypting ClientSecret with KeyRing EnvelopeEncryptor (PurposeOIDCSecret).
-func (s *Service) UpsertProvider(ctx context.Context, p ProviderConfig) (ProviderConfig, error) {
+func (s *Service) normalizeAndSealProvider(ctx context.Context, p ProviderConfig, existing *ProviderConfig) (ProviderConfig, error) {
 	p.TenantID = strings.TrimSpace(p.TenantID)
 	p.ID = strings.TrimSpace(p.ID)
 	p.Name = strings.TrimSpace(p.Name)
@@ -615,17 +626,93 @@ func (s *Service) UpsertProvider(ctx context.Context, p ProviderConfig) (Provide
 		}
 		p.ClientSecretEnc = string(sealed)
 	} else if p.ClientSecretEnc == "" {
-		existing, err := s.cfg.Store.GetProvider(ctx, p.TenantID, p.ID)
-		if err != nil || existing.ClientSecretEnc == "" {
+		if existing == nil || existing.ClientSecretEnc == "" {
 			return ProviderConfig{}, fmt.Errorf("%w: client_secret is required", ErrInvalid)
 		}
 		p.ClientSecretEnc = existing.ClientSecretEnc
 	}
 	now := s.now()
-	if p.CreatedAt.IsZero() {
+	if existing != nil && !existing.CreatedAt.IsZero() {
+		p.CreatedAt = existing.CreatedAt
+	} else if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now
+	return p, nil
+}
+
+// UpsertProvider creates or updates a dynamic OIDC provider for tenant,
+// encrypting ClientSecret with KeyRing EnvelopeEncryptor (PurposeOIDCSecret).
+// Changing IssuerURL or ClientID on a provider that already has bound
+// ExternalLinks is rejected with ErrIssuerChangeDenied so subjects from a new
+// IdP can never inherit old links; use RotateProviderTrust to intentionally
+// start a new isolated trust generation while preserving historical links.
+func (s *Service) UpsertProvider(ctx context.Context, p ProviderConfig) (ProviderConfig, error) {
+	tid := strings.TrimSpace(p.TenantID)
+	pid := strings.TrimSpace(p.ID)
+	var existing *ProviderConfig
+	if tid != "" && pid != "" {
+		cur, err := s.cfg.Store.GetProvider(ctx, tid, pid)
+		if err == nil {
+			existing = &cur
+		} else if !errors.Is(err, ErrProviderNotFound) {
+			return ProviderConfig{}, err
+		}
+	}
+	p, err := s.normalizeAndSealProvider(ctx, p, existing)
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	if existing == nil {
+		p.Generation = 1
+	} else {
+		gen := existing.Generation
+		if gen <= 0 {
+			gen = 1
+		}
+		if existing.IssuerURL != p.IssuerURL || existing.ClientID != p.ClientID {
+			linkCount, err := s.cfg.Store.CountProviderLinks(ctx, p.TenantID, p.ID)
+			if err != nil {
+				return ProviderConfig{}, err
+			}
+			if linkCount > 0 {
+				return ProviderConfig{}, fmt.Errorf("%w: provider %q has %d existing external link(s); use RotateProviderTrust to start a new isolated generation", ErrIssuerChangeDenied, p.ID, linkCount)
+			}
+			gen++
+		}
+		p.Generation = gen
+	}
+	if err := s.cfg.Store.UpsertProvider(ctx, p); err != nil {
+		return ProviderConfig{}, err
+	}
+	p.ClientSecret = ""
+	return p, nil
+}
+
+// RotateProviderTrust explicitly advances an existing provider to a new
+// immutable trust generation (incrementing Generation by 1), isolating all
+// future logins from historical ExternalLinks and invalidating any pending
+// AuthStates or LinkTickets issued under previous generations. Historical links
+// remain preserved for audit and are never silently transferred.
+func (s *Service) RotateProviderTrust(ctx context.Context, p ProviderConfig) (ProviderConfig, error) {
+	tid := strings.TrimSpace(p.TenantID)
+	pid := strings.TrimSpace(p.ID)
+	if tid == "" || pid == "" {
+		return ProviderConfig{}, ErrInvalid
+	}
+	cur, err := s.cfg.Store.GetProvider(ctx, tid, pid)
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	p, err = s.normalizeAndSealProvider(ctx, p, &cur)
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	gen := cur.Generation
+	if gen <= 0 {
+		gen = 1
+	}
+	p.Generation = gen + 1
 	if err := s.cfg.Store.UpsertProvider(ctx, p); err != nil {
 		return ProviderConfig{}, err
 	}
@@ -652,7 +739,8 @@ func (s *Service) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 }
 
 // UnbindAccountLink verifies that (providerID, subject) belongs to accountID
-// within tenantID and deletes the external link.
+// within tenantID and deletes the external link for the provider's current
+// generation (or matching account link).
 func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, providerID, subject string) error {
 	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || strings.TrimSpace(subject) == "" {
 		return ErrInvalid
@@ -662,14 +750,28 @@ func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, pr
 	providerID = strings.TrimSpace(providerID)
 	subject = strings.TrimSpace(subject)
 
-	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, subject)
+	gen := int64(1)
+	if p, err := s.cfg.Store.GetProvider(ctx, tenantID, providerID); err == nil && p.Generation > 0 {
+		gen = p.Generation
+	}
+	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, gen, subject)
 	if err != nil {
 		return err
 	}
 	if link.AccountID != accountID {
 		return scope.ErrDenied
 	}
-	return s.cfg.Store.DeleteLink(ctx, tenantID, providerID, subject)
+	if err := s.cfg.Store.DeleteLink(ctx, tenantID, providerID, link.ProviderGeneration, subject); err != nil {
+		return err
+	}
+	if s.cfg.RoleStore != nil {
+		tenantScope := scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID}
+		principal := scope.PrincipalRef{Kind: "user", ID: accountID}
+		if err := s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, linkRoleOrigin(link.ProviderID, link.ProviderGeneration), nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // BeginAuth initiates Auth-Code + PKCE (S256) login against providerID.
@@ -706,12 +808,19 @@ func (s *Service) BeginAuth(ctx context.Context, tenantID, providerID string) (A
 	verifier := oauth2.GenerateVerifier()
 
 	now := s.now()
+	gen := p.Generation
+	if gen <= 0 {
+		gen = 1
+	}
 	if err := s.stateStore.PutState(ctx, state, AuthState{
-		TenantID:     tenantID,
-		ProviderID:   providerID,
-		Nonce:        nonce,
-		CodeVerifier: verifier,
-		ExpiresAt:    now.Add(s.cfg.StateTTL),
+		TenantID:           tenantID,
+		ProviderID:         providerID,
+		ProviderGeneration: gen,
+		IssuerURL:          p.IssuerURL,
+		ClientID:           p.ClientID,
+		Nonce:              nonce,
+		CodeVerifier:       verifier,
+		ExpiresAt:          now.Add(s.cfg.StateTTL),
 	}); err != nil {
 		return AuthStartResult{}, err
 	}
@@ -753,6 +862,13 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 	}
 	if !p.Enabled {
 		return CallbackResult{}, ErrProviderDisabled
+	}
+	gen := p.Generation
+	if gen <= 0 {
+		gen = 1
+	}
+	if pending.ProviderGeneration != gen || pending.IssuerURL != p.IssuerURL || pending.ClientID != p.ClientID {
+		return CallbackResult{}, ErrStateInvalid
 	}
 	secretPlain, err := s.cfg.Encryptor.Decrypt(ctx, keyring.PurposeOIDCSecret, []byte(p.ClientSecretEnc), providerSecretAAD(p.TenantID, p.ID))
 	if err != nil {
@@ -810,8 +926,11 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 		return CallbackResult{}, ErrGroupNotAllowed
 	}
 
-	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, idToken.Subject)
+	link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, gen, idToken.Subject)
 	if err == nil {
+		if link.IssuerURL != "" && strings.TrimRight(link.IssuerURL, "/") != p.IssuerURL {
+			return CallbackResult{}, ErrIssuerChangeDenied
+		}
 		acc, err := s.cfg.Identity.GetAccount(ctx, tenantID, link.AccountID)
 		if err != nil {
 			return CallbackResult{}, err
@@ -850,14 +969,17 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 	}
 	ticket := "olt_" + rawTicket
 	if err := s.stateStore.PutTicket(ctx, ticket, LinkTicket{
-		TenantID:      tenantID,
-		ProviderID:    providerID,
-		Subject:       idToken.Subject,
-		Email:         email,
-		EmailVerified: emailVerified,
-		DisplayName:   displayName,
-		Groups:        groups,
-		ExpiresAt:     now.Add(s.cfg.TicketTTL),
+		TenantID:           tenantID,
+		ProviderID:         providerID,
+		ProviderGeneration: gen,
+		IssuerURL:          p.IssuerURL,
+		ClientID:           p.ClientID,
+		Subject:            idToken.Subject,
+		Email:              email,
+		EmailVerified:      emailVerified,
+		DisplayName:        displayName,
+		Groups:             groups,
+		ExpiresAt:          now.Add(s.cfg.TicketTTL),
 	}); err != nil {
 		return CallbackResult{}, err
 	}
@@ -897,10 +1019,34 @@ func (s *Service) PeekLinkTicket(ctx context.Context, tenantID, linkTicket strin
 	}, nil
 }
 
-// CompleteUnboundCreate validates ProviderConfig.RegistrationMode before
-// atomically consuming linkTicket, creates a new external account, persists
-// the ExternalLink (even when the new account enters StatePending), and for
-// active accounts syncs group roles and issues panGOlin tokens.
+func validateTicketAgainstProvider(t LinkTicket, p ProviderConfig) error {
+	if !p.Enabled {
+		return ErrProviderDisabled
+	}
+	gen := p.Generation
+	if gen <= 0 {
+		gen = 1
+	}
+	if t.ProviderGeneration != 0 && t.ProviderGeneration != gen {
+		return ErrTicketInvalid
+	}
+	if t.IssuerURL != "" && strings.TrimRight(t.IssuerURL, "/") != p.IssuerURL {
+		return ErrTicketInvalid
+	}
+	if t.ClientID != "" && t.ClientID != p.ClientID {
+		return ErrTicketInvalid
+	}
+	if len(p.AllowedGroups) > 0 && !hasAllowedGroup(t.Groups, p.AllowedGroups) {
+		return ErrGroupNotAllowed
+	}
+	return nil
+}
+
+// CompleteUnboundCreate validates ProviderConfig.RegistrationMode, trust
+// generation, and current AllowedGroups before atomically consuming linkTicket,
+// creates a new external account, persists the ExternalLink (even when the new
+// account enters StatePending), and for active accounts syncs group roles and
+// issues panGOlin tokens.
 //
 // When approval is required, CompleteUnboundCreate returns
 // CreateResult{Status: CreatePendingApproval, Account: acc}, nil so wrapping
@@ -911,8 +1057,8 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 		return CreateResult{}, ErrTicketInvalid
 	}
 	// Pre-validate ticket and provider policy before burning the LinkTicket so
-	// disabled-provider or registration-disabled rejections do not destroy a
-	// ticket that the caller may still use for CompleteUnboundBind.
+	// disabled-provider, group-policy, or registration-disabled rejections do not
+	// destroy a ticket that the caller may still use for CompleteUnboundBind.
 	peeked, ok, err := s.stateStore.PeekTicket(ctx, linkTicket)
 	if err != nil {
 		return CreateResult{}, err
@@ -924,8 +1070,8 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 	if err != nil {
 		return CreateResult{}, err
 	}
-	if !pPre.Enabled {
-		return CreateResult{}, ErrProviderDisabled
+	if err := validateTicketAgainstProvider(peeked, pPre); err != nil {
+		return CreateResult{}, err
 	}
 	if pPre.RegistrationMode == RegistrationDisabled {
 		return CreateResult{}, ErrRegistrationDisabled
@@ -939,8 +1085,8 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 	if err != nil {
 		return CreateResult{}, err
 	}
-	if !p.Enabled {
-		return CreateResult{}, ErrProviderDisabled
+	if err := validateTicketAgainstProvider(t, p); err != nil {
+		return CreateResult{}, err
 	}
 	var initialState modid.AccountState
 	switch p.RegistrationMode {
@@ -961,13 +1107,19 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 	if err != nil {
 		return CreateResult{}, err
 	}
+	gen := p.Generation
+	if gen <= 0 {
+		gen = 1
+	}
 	link := ExternalLink{
-		TenantID:        t.TenantID,
-		ProviderID:      t.ProviderID,
-		ExternalSubject: t.Subject,
-		AccountID:       acc.ID,
-		Email:           t.Email,
-		LinkedAt:        s.now(),
+		TenantID:           t.TenantID,
+		ProviderID:         t.ProviderID,
+		ProviderGeneration: gen,
+		IssuerURL:          p.IssuerURL,
+		ExternalSubject:    t.Subject,
+		AccountID:          acc.ID,
+		Email:              t.Email,
+		LinkedAt:           s.now(),
 	}
 	if err := s.cfg.Store.CreateLink(ctx, link); err != nil {
 		return CreateResult{}, err
@@ -1035,6 +1187,25 @@ func (s *Service) CompleteUnboundBindForAccount(ctx context.Context, req BindReq
 	}
 	tenantID := strings.TrimSpace(req.TenantID)
 	accountID := strings.TrimSpace(req.AccountID)
+	if strings.TrimSpace(req.LinkTicket) == "" {
+		return modid.AuthTokens{}, ErrTicketInvalid
+	}
+	// Pre-validate ticket and current provider trust/group policy before burning
+	// the LinkTicket.
+	peeked, ok, err := s.stateStore.PeekTicket(ctx, req.LinkTicket)
+	if err != nil {
+		return modid.AuthTokens{}, err
+	}
+	if !ok || peeked.TenantID != tenantID || !peeked.ExpiresAt.After(s.now()) {
+		return modid.AuthTokens{}, ErrTicketInvalid
+	}
+	pPre, err := s.cfg.Store.GetProvider(ctx, peeked.TenantID, peeked.ProviderID)
+	if err != nil {
+		return modid.AuthTokens{}, err
+	}
+	if err := validateTicketAgainstProvider(peeked, pPre); err != nil {
+		return modid.AuthTokens{}, err
+	}
 
 	t, err := s.consumeTicket(ctx, tenantID, req.LinkTicket)
 	if err != nil {
@@ -1047,8 +1218,8 @@ func (s *Service) CompleteUnboundBindForAccount(ctx context.Context, req BindReq
 	if err != nil {
 		return modid.AuthTokens{}, err
 	}
-	if !p.Enabled {
-		return modid.AuthTokens{}, ErrProviderDisabled
+	if err := validateTicketAgainstProvider(t, p); err != nil {
+		return modid.AuthTokens{}, err
 	}
 	acc, err := s.cfg.Identity.GetAccount(ctx, t.TenantID, accountID)
 	if err != nil {
@@ -1063,13 +1234,19 @@ func (s *Service) CompleteUnboundBindForAccount(ctx context.Context, req BindReq
 	if !req.SkipEmailMatch && !strings.EqualFold(strings.TrimSpace(acc.Email), strings.TrimSpace(t.Email)) {
 		return modid.AuthTokens{}, scope.ErrDenied
 	}
+	gen := p.Generation
+	if gen <= 0 {
+		gen = 1
+	}
 	link := ExternalLink{
-		TenantID:        t.TenantID,
-		ProviderID:      t.ProviderID,
-		ExternalSubject: t.Subject,
-		AccountID:       accountID,
-		Email:           t.Email,
-		LinkedAt:        s.now(),
+		TenantID:           t.TenantID,
+		ProviderID:         t.ProviderID,
+		ProviderGeneration: gen,
+		IssuerURL:          p.IssuerURL,
+		ExternalSubject:    t.Subject,
+		AccountID:          accountID,
+		Email:              t.Email,
+		LinkedAt:           s.now(),
 	}
 	if err := s.cfg.Store.CreateLink(ctx, link); err != nil {
 		return modid.AuthTokens{}, err
@@ -1095,6 +1272,19 @@ func (s *Service) consumeTicket(ctx context.Context, tenantID, ticket string) (L
 	return t, nil
 }
 
+func linkRoleOrigin(providerID string, generation int64) string {
+	if generation <= 0 {
+		generation = 1
+	}
+	orig := fmt.Sprintf("oidc:%s:g%d", providerID, generation)
+	if len(orig) <= policy.MaxOriginLength {
+		return orig
+	}
+	// Deterministic bounded fallback for unusually long provider IDs.
+	prefix := fmt.Sprintf("oidc:g%d:", generation)
+	return prefix + providerID[:policy.MaxOriginLength-len(prefix)]
+}
+
 func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link ExternalLink, groups []string) error {
 	if s.cfg.RoleStore == nil {
 		return nil
@@ -1111,46 +1301,16 @@ func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link Ext
 			desired[roleID] = true
 		}
 	}
-	managedRoles := map[string]bool{}
-	for _, roleID := range p.GroupRoleMap {
-		if roleID != "" {
-			managedRoles[roleID] = true
-		}
-	}
-	for _, roleID := range link.SyncedRoles {
-		if roleID != "" {
-			managedRoles[roleID] = true
-		}
-	}
-	current, err := s.cfg.RoleStore.PrincipalRoleIDs(ctx, tenantScope, principal)
-	if err != nil {
-		return err
-	}
-	// Unassign removed or unmapped OIDC roles BEFORE assigning newly granted ones.
-	for _, roleID := range current {
-		if managedRoles[roleID] && !desired[roleID] {
-			if err := s.cfg.RoleStore.UnassignRole(ctx, tenantScope, principal, roleID); err != nil {
-				return err
-			}
-		}
-	}
 	desiredList := make([]string, 0, len(desired))
 	for roleID := range desired {
 		desiredList = append(desiredList, roleID)
 	}
 	slices.Sort(desiredList)
-	for _, roleID := range desiredList {
-		if !slices.Contains(current, roleID) {
-			if err := s.cfg.RoleStore.AssignRole(ctx, policy.RoleAssignment{
-				Scope:     tenantScope,
-				Principal: principal,
-				RoleID:    roleID,
-			}); err != nil {
-				return err
-			}
-		}
+	origin := linkRoleOrigin(link.ProviderID, link.ProviderGeneration)
+	if err := s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, origin, desiredList); err != nil {
+		return err
 	}
-	return s.cfg.Store.UpdateLinkSyncedRoles(ctx, link.TenantID, link.ProviderID, link.ExternalSubject, desiredList)
+	return s.cfg.Store.UpdateLinkSyncedRoles(ctx, link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, desiredList)
 }
 
 func extractBoolClaim(claims map[string]json.RawMessage, key string) bool {

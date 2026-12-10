@@ -41,7 +41,7 @@ func TestSQLiteBlobStore(t *testing.T) {
 		LogicalName: "a.txt", StorageKey: "t1/tenant/t1/docs/b1", ContentType: "text/plain",
 		SizeBytes: 42, SHA256: "abc", State: blob.StateStaged, ExpiresAt: &exp, CreatedAt: now,
 	}
-	if err := st.InsertStaged(ctx, obj); err != nil {
+	if err := st.ReserveAndInsertUploading(ctx, obj, -1); err != nil {
 		t.Fatal(err)
 	}
 	got, ok, err := st.Get(ctx, "b1", "docs", "t1", "tenant", "t1")
@@ -76,7 +76,7 @@ func TestSQLiteBlobStore(t *testing.T) {
 		LogicalName: "exp.txt", StorageKey: "t1/tenant/t1/docs/b-exp", ContentType: "text/plain",
 		SizeBytes: 5, SHA256: "h2", State: blob.StateStaged, ExpiresAt: &pastExp, CreatedAt: now.Add(-2 * time.Minute),
 	}
-	if err := st.InsertStaged(ctx, expObj); err != nil {
+	if err := st.ReserveAndInsertUploading(ctx, expObj, -1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Commit(ctx, "b-exp", "docs", "t1", "tenant", "t1", now); !errors.Is(err, blob.ErrStateConflict) {
@@ -89,13 +89,13 @@ func TestSQLiteBlobStore(t *testing.T) {
 	if _, ok, err := st.Get(ctx, "b-exp", "docs", "t1", "tenant", "t1"); err != nil || !ok {
 		t.Fatalf("DeleteRecord must not delete non-deleting row: ok=%v err=%v", ok, err)
 	}
-	claimed, err := st.ClaimExpiredStaged(ctx, "b-exp", now)
+	claimed, err := st.ClaimExpiredOrphan(ctx, "b-exp", now)
 	if err != nil || !claimed {
-		t.Fatalf("ClaimExpiredStaged first expected true: %v %v", claimed, err)
+		t.Fatalf("ClaimExpiredOrphan first expected true: %v %v", claimed, err)
 	}
-	claimed2, err := st.ClaimExpiredStaged(ctx, "b-exp", now)
+	claimed2, err := st.ClaimExpiredOrphan(ctx, "b-exp", now)
 	if err != nil || claimed2 {
-		t.Fatalf("ClaimExpiredStaged second expected false: %v %v", claimed2, err)
+		t.Fatalf("ClaimExpiredOrphan second expected false: %v %v", claimed2, err)
 	}
 	if err := st.DeleteRecord(ctx, "b-exp"); err != nil {
 		t.Fatal(err)
@@ -108,31 +108,31 @@ func TestSQLiteBlobStore(t *testing.T) {
 	_, _ = pgSt.Usage(ctx, "docs", "t1")
 
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(blobdb.MigrationsFor(eng), "."); err != nil || len(entries) != 3 {
+		if entries, err := fs.ReadDir(blobdb.MigrationsFor(eng), "."); err != nil || len(entries) != 4 {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
 		}
 	}
 
-	// Hard Quota atomic reservation, limit enforcement, and idempotent release on MarkDeleting / MarkDeletingIfCommitted / ClaimExpiredStaged.
+	// Hard Quota atomic reservation, limit enforcement, and idempotent release on MarkDeleting / MarkDeletingIfCommitted / ClaimExpiredOrphan.
 	qObj1 := blob.Object{
 		ID: "q1", Container: "qdocs", TenantID: "tq", ScopeKind: "tenant", ScopeID: "tq",
 		LogicalName: "a.bin", StorageKey: "tq/tenant/tq/qdocs/q1", ContentType: "application/octet-stream",
 		SizeBytes: 60, SHA256: "h1", State: blob.StateStaged, ExpiresAt: &exp, CreatedAt: now,
 	}
-	if err := st.ReserveAndInsertStaged(ctx, qObj1, 100); err != nil {
-		t.Fatalf("ReserveAndInsertStaged q1: %v", err)
+	if err := st.ReserveAndInsertUploading(ctx, qObj1, 100); err != nil {
+		t.Fatalf("ReserveAndInsertUploading q1: %v", err)
 	}
 	qObj2 := qObj1
 	qObj2.ID = "q2"
 	qObj2.StorageKey = "tq/tenant/tq/qdocs/q2"
-	if err := st.ReserveAndInsertStaged(ctx, qObj2, 100); !errors.Is(err, blob.ErrQuotaExceeded) {
-		t.Fatalf("ReserveAndInsertStaged q2 over limit = %v, want ErrQuotaExceeded", err)
+	if err := st.ReserveAndInsertUploading(ctx, qObj2, 100); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("ReserveAndInsertUploading q2 over limit = %v, want ErrQuotaExceeded", err)
 	}
 	// Single object exceeding limit rejected before touching DB.
 	qBig := qObj2
 	qBig.SizeBytes = 150
-	if err := st.ReserveAndInsertStaged(ctx, qBig, 100); !errors.Is(err, blob.ErrQuotaExceeded) {
-		t.Fatalf("ReserveAndInsertStaged qBig = %v, want ErrQuotaExceeded", err)
+	if err := st.ReserveAndInsertUploading(ctx, qBig, 100); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("ReserveAndInsertUploading qBig = %v, want ErrQuotaExceeded", err)
 	}
 	// MarkDeleting twice is idempotent and releases quota only once.
 	if _, err := st.MarkDeleting(ctx, "q1", "qdocs", "tq", "tenant", "tq"); err != nil {
@@ -142,8 +142,8 @@ func TestSQLiteBlobStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Now 60 bytes fit again!
-	if err := st.ReserveAndInsertStaged(ctx, qObj2, 100); err != nil {
-		t.Fatalf("ReserveAndInsertStaged q2 after release = %v", err)
+	if err := st.ReserveAndInsertUploading(ctx, qObj2, 100); err != nil {
+		t.Fatalf("ReserveAndInsertUploading q2 after release = %v", err)
 	}
 	if _, err := st.Commit(ctx, "q2", "qdocs", "tq", "tenant", "tq", now); err != nil {
 		t.Fatal(err)
@@ -156,14 +156,14 @@ func TestSQLiteBlobStore(t *testing.T) {
 	qObj3.ID = "q3"
 	qObj3.StorageKey = "tq/tenant/tq/qdocs/q3"
 	qObj3.SizeBytes = 100
-	if err := st.ReserveAndInsertStaged(ctx, qObj3, 100); err != nil {
-		t.Fatalf("ReserveAndInsertStaged q3 after MarkDeletingIfCommitted = %v", err)
+	if err := st.ReserveAndInsertUploading(ctx, qObj3, 100); err != nil {
+		t.Fatalf("ReserveAndInsertUploading q3 after MarkDeletingIfCommitted = %v", err)
 	}
 	// Negative SizeBytes rejected.
 	qNeg := qObj3
 	qNeg.ID = "qneg"
 	qNeg.SizeBytes = -1
-	if err := st.ReserveAndInsertStaged(ctx, qNeg, 100); !errors.Is(err, blob.ErrInvalid) {
+	if err := st.ReserveAndInsertUploading(ctx, qNeg, 100); !errors.Is(err, blob.ErrInvalid) {
 		t.Fatalf("negative size = %v, want ErrInvalid", err)
 	}
 
@@ -174,13 +174,13 @@ func TestSQLiteBlobStore(t *testing.T) {
 		LogicalName: "empty.txt", StorageKey: "tz/tenant/tz/qzero/qz-unlim", ContentType: "text/plain",
 		SizeBytes: 0, SHA256: "e3b0", State: blob.StateStaged, ExpiresAt: &exp, CreatedAt: now,
 	}
-	if err := st.ReserveAndInsertStaged(ctx, qZeroUnlim, -1); err != nil {
+	if err := st.ReserveAndInsertUploading(ctx, qZeroUnlim, -1); err != nil {
 		t.Fatalf("zero-byte unlimited = %v", err)
 	}
 	qZeroLim := qZeroUnlim
 	qZeroLim.ID = "qz-lim"
 	qZeroLim.StorageKey = "tz/tenant/tz/qzero/qz-lim"
-	if err := st.ReserveAndInsertStaged(ctx, qZeroLim, 0); err != nil {
+	if err := st.ReserveAndInsertUploading(ctx, qZeroLim, 0); err != nil {
 		t.Fatalf("zero-byte with 0 limit on empty quota row = %v", err)
 	}
 	// Already have 100 bytes reserved in qdocs/tq (q3); zero-byte upload with limit 100 succeeds, with limit 50 fails!
@@ -188,41 +188,86 @@ func TestSQLiteBlobStore(t *testing.T) {
 	qZeroExact.ID = "qz-exact"
 	qZeroExact.StorageKey = "tq/tenant/tq/qdocs/qz-exact"
 	qZeroExact.SizeBytes = 0
-	if err := st.ReserveAndInsertStaged(ctx, qZeroExact, 100); err != nil {
+	if err := st.ReserveAndInsertUploading(ctx, qZeroExact, 100); err != nil {
 		t.Fatalf("zero-byte at exact limit = %v", err)
 	}
 	qZeroOver := qZeroExact
 	qZeroOver.ID = "qz-over"
 	qZeroOver.StorageKey = "tq/tenant/tq/qdocs/qz-over"
-	if err := st.ReserveAndInsertStaged(ctx, qZeroOver, 50); !errors.Is(err, blob.ErrQuotaExceeded) {
+	if err := st.ReserveAndInsertUploading(ctx, qZeroOver, 50); !errors.Is(err, blob.ErrQuotaExceeded) {
 		t.Fatalf("zero-byte over lowered limit = %v, want ErrQuotaExceeded", err)
 	}
 
-	// ClaimExpiredStaged edge cases: missing ID, already-committed, not-yet-expired.
-	if ok, err := st.ClaimExpiredStaged(ctx, "no-such-id", now); err != nil || ok {
-		t.Fatalf("ClaimExpiredStaged missing = (%v, %v)", ok, err)
+	// Upload lease lifecycle: ReserveAndInsertUploading -> RenewUploadLease -> CompleteUpload -> Commit.
+	leaseUntil := now.Add(2 * time.Minute)
+	upObj := blob.Object{
+		ID: "up1", Container: "uploads", TenantID: "tu", ScopeKind: "tenant", ScopeID: "tu",
+		LogicalName: "big.bin", StorageKey: "tu/tenant/tu/uploads/up1", ContentType: "application/octet-stream",
+		SizeBytes: 30, SHA256: "hup", State: blob.StateUploading, UploadToken: "tok1", UploadLeaseUntil: &leaseUntil,
+		ExpiresAt: &exp, CreatedAt: now,
 	}
-	if ok, err := st.ClaimExpiredStaged(ctx, "b1", now); err != nil || ok {
-		t.Fatalf("ClaimExpiredStaged non-staged = (%v, %v)", ok, err)
+	if err := st.ReserveAndInsertUploading(ctx, upObj, 100); err != nil {
+		t.Fatalf("ReserveAndInsertUploading up1 = %v", err)
 	}
-	if ok, err := st.ClaimExpiredStaged(ctx, "q3", now.Add(-time.Minute)); err != nil || ok {
-		t.Fatalf("ClaimExpiredStaged unexpired = (%v, %v)", ok, err)
+	if err := st.RenewUploadLease(ctx, "up1", "tok1", now.Add(time.Minute), now.Add(5*time.Minute)); err != nil {
+		t.Fatalf("RenewUploadLease = %v", err)
+	}
+	if err := st.RenewUploadLease(ctx, "", "tok1", now, now.Add(time.Minute)); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("RenewUploadLease empty = %v", err)
+	}
+	if err := st.RenewUploadLease(ctx, "missing", "tok1", now, now.Add(time.Minute)); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("RenewUploadLease missing = %v", err)
+	}
+	if err := st.RenewUploadLease(ctx, "up1", "tok1", now.Add(10*time.Minute), now.Add(20*time.Minute)); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("RenewUploadLease expired = %v", err)
+	}
+	if err := st.RenewUploadLease(ctx, "up1", "wrong-tok", now.Add(time.Minute), now.Add(6*time.Minute)); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("RenewUploadLease wrong token = %v, want ErrStateConflict", err)
+	}
+	if err := st.CompleteUpload(ctx, "", "tok1", now.Add(time.Hour)); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("CompleteUpload empty = %v", err)
+	}
+	if err := st.CompleteUpload(ctx, "up1", "wrong-tok", now.Add(time.Hour)); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("CompleteUpload wrong token = %v, want ErrStateConflict", err)
+	}
+	if err := st.CompleteUpload(ctx, "up1", "tok1", now.Add(time.Hour)); err != nil {
+		t.Fatalf("CompleteUpload = %v", err)
+	}
+	// Corrupt upload_lease_until parse error branch in scanObject.
+	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_blob_objects SET upload_lease_until = 'bad-lease' WHERE id = 'up1'")
+	if _, _, err := st.Get(ctx, "up1", "uploads", "tu", "tenant", "tu"); err == nil {
+		t.Fatal("expected parse error for bad upload_lease_until")
+	}
+	_, _ = res.Pool().ExecContext(ctx, "UPDATE pangolin_blob_objects SET upload_lease_until = NULL WHERE id = 'up1'")
+	if _, err := st.Commit(ctx, "up1", "uploads", "tu", "tenant", "tu", now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("Commit up1 = %v", err)
+	}
+
+	// ClaimExpiredOrphan edge cases: missing ID, already-committed, not-yet-expired.
+	if ok, err := st.ClaimExpiredOrphan(ctx, "no-such-id", now); err != nil || ok {
+		t.Fatalf("ClaimExpiredOrphan missing = (%v, %v)", ok, err)
+	}
+	if ok, err := st.ClaimExpiredOrphan(ctx, "b1", now); err != nil || ok {
+		t.Fatalf("ClaimExpiredOrphan non-staged = (%v, %v)", ok, err)
+	}
+	if ok, err := st.ClaimExpiredOrphan(ctx, "q3", now.Add(-time.Minute)); err != nil || ok {
+		t.Fatalf("ClaimExpiredOrphan unexpired = (%v, %v)", ok, err)
 	}
 
 	// Exercise non-SQLite dialect SQL branches (SELECT ... FOR UPDATE in lockQuotaRowWith & zero-byte check).
 	_, _ = pgSt.MarkDeleting(ctx, "q3", "qdocs", "tq", "tenant", "tq")
 	_, _ = pgSt.MarkDeletingIfCommitted(ctx, "q3", "qdocs", "tq", "tenant", "tq")
-	_, _ = pgSt.ClaimExpiredStaged(ctx, "q3", now)
+	_, _ = pgSt.ClaimExpiredOrphan(ctx, "q3", now)
 	qZeroPG := qZeroExact
 	qZeroPG.ID = "qz-pg"
-	_ = pgSt.ReserveAndInsertStaged(ctx, qZeroPG, 100)
+	_ = pgSt.ReserveAndInsertUploading(ctx, qZeroPG, 100)
 
 	// Closed DB exercises withWriteTx Conn/BeginTx error paths cleanly.
 	_ = res.Pool().Close()
-	if err := st.ReserveAndInsertStaged(ctx, qObj1, 100); err == nil {
+	if err := st.ReserveAndInsertUploading(ctx, qObj1, 100); err == nil {
 		t.Fatal("expected error on closed SQLite DB")
 	}
-	if err := pgSt.ReserveAndInsertStaged(ctx, qObj1, 100); err == nil {
+	if err := pgSt.ReserveAndInsertUploading(ctx, qObj1, 100); err == nil {
 		t.Fatal("expected error on closed non-SQLite DB")
 	}
 }

@@ -189,7 +189,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "tenantdb", DependsOn: []string{"sharelink"}, Directory: "tenantdb"},
 		{Module: "pubkeyauth", DependsOn: []string{"sharelink"}, Directory: "pubkeyauth"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4920002, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4920005, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}

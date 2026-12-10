@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -443,16 +444,34 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 		if err := uow.Check(ctx, true); err != nil {
 			return err
 		}
-		if _, err := exec.exec(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
-			return err
-		}
 		txp := &txProvider{store: s, exec: exec}
-		if err := fn(txp); err != nil {
+		completed := false
+		var runErr error
+		defer func() {
+			txp.close()
+			if !completed {
+				if sc, ok := uow.Current(ctx); ok {
+					cause := runErr
+					if cause == nil {
+						cause = errors.New("settings RunAtomic aborted")
+					}
+					_ = sc.SetRollbackOnly(cause)
+				}
+			}
+		}()
+		if _, err := exec.exec(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+			runErr = err
 			return err
 		}
-		for _, ch := range txp.changes {
+		if err := fn(txp); err != nil {
+			runErr = err
+			return err
+		}
+		changes := txp.takeChangesAndClose()
+		for _, ch := range changes {
 			s.deferPublishInUOW(ctx, ch)
 		}
+		completed = true
 		return nil
 	}
 	//archguard:allow-raw-sql reason=infrastructure settings store cross-node atomic multi-key transaction outside business UOW
@@ -468,15 +487,17 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 		return err
 	}
 	txp := &txProvider{store: s, exec: txExec}
+	defer txp.close()
 	if err := fn(txp); err != nil {
 		return err
 	}
+	changes := txp.takeChangesAndClose()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	if s.Publisher != nil {
 		var pubErrs []error
-		for _, ch := range txp.changes {
+		for _, ch := range changes {
 			if err := s.Publisher.Publish(ctx, ch); err != nil {
 				pubErrs = append(pubErrs, fmt.Errorf("setting stored at version %d; invalidation failed: %w", ch.Version, err))
 			}
@@ -489,9 +510,29 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 }
 
 type txProvider struct {
+	mu      sync.Mutex
+	closed  bool
 	store   *Store
 	exec    queryExec
 	changes []settings.Change
+}
+
+func (p *txProvider) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.exec = nil
+	p.changes = nil
+	p.mu.Unlock()
+}
+
+func (p *txProvider) takeChangesAndClose() []settings.Change {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ch := p.changes
+	p.closed = true
+	p.exec = nil
+	p.changes = nil
+	return ch
 }
 
 func (p *txProvider) Read(ctx context.Context, layers []settings.Layer, key string) (settings.Snapshot, error) {
@@ -512,12 +553,22 @@ func (p *txProvider) ReadDetailed(ctx context.Context, layers []settings.Layer, 
 	if ctx == nil || key == "" {
 		return settings.DetailedSnapshot{}, settings.ErrInvalid
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return settings.DetailedSnapshot{}, settings.ErrTxClosed
+	}
 	return p.store.readDetailedWith(ctx, p.exec, layers, key)
 }
 
 func (p *txProvider) Put(ctx context.Context, l settings.Layer, key string, value json.RawMessage) (uint64, error) {
 	if ctx == nil || key == "" || !json.Valid(value) || validateLayer(l) != nil {
 		return 0, settings.ErrInvalid
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, settings.ErrTxClosed
 	}
 	version, err := p.store.putWith(ctx, p.exec, l, key, value)
 	if err != nil {
@@ -530,6 +581,11 @@ func (p *txProvider) Put(ctx context.Context, l settings.Layer, key string, valu
 func (p *txProvider) Delete(ctx context.Context, l settings.Layer, key string) (uint64, error) {
 	if ctx == nil || key == "" || validateLayer(l) != nil {
 		return 0, settings.ErrInvalid
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, settings.ErrTxClosed
 	}
 	version, err := p.store.deleteWith(ctx, p.exec, l, key)
 	if err != nil {

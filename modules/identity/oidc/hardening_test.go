@@ -41,11 +41,11 @@ type failingOIDCStore struct {
 	getLinkErr error
 }
 
-func (f *failingOIDCStore) GetLink(ctx context.Context, tenantID, providerID, subject string) (oidc.ExternalLink, error) {
+func (f *failingOIDCStore) GetLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) (oidc.ExternalLink, error) {
 	if f.getLinkErr != nil {
 		return oidc.ExternalLink{}, f.getLinkErr
 	}
-	return f.Store.GetLink(ctx, tenantID, providerID, subject)
+	return f.Store.GetLink(ctx, tenantID, providerID, generation, subject)
 }
 
 type mockOIDCEnv struct {
@@ -387,7 +387,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	if _, err := oidcSvc.CompleteUnboundBind(bobCtx, "t1", cbSusp.LinkTicket, bob.ID, "1.1.1.1", "ua"); !errors.Is(err, modid.ErrAccountSuspended) {
 		t.Fatalf("suspended CompleteUnboundBind = %v, want ErrAccountSuspended", err)
 	}
-	if _, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-susp-bind"); !errors.Is(err, oidc.ErrLinkNotFound) {
+	if _, err := dbStore.GetLink(ctx, "t1", "idp1", 1, "sub-susp-bind"); !errors.Is(err, oidc.ErrLinkNotFound) {
 		t.Fatalf("link must NOT be created for suspended account, got %v", err)
 	}
 	t1Ref := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
@@ -480,7 +480,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	if err != nil || len(links) != 1 || !slices.Equal(links[0].SyncedRoles, []string{"role-eng"}) {
 		t.Fatalf("ListAccountLinks = (%+v, %v)", links, err)
 	}
-	if err := dbStore.DeleteLink(ctx, "t1", "idp1", "sub-bob-sync"); err != nil {
+	if err := dbStore.DeleteLink(ctx, "t1", "idp1", 1, "sub-bob-sync"); err != nil {
 		t.Fatal(err)
 	}
 	if err := oidcSvc.DeleteProvider(ctx, "t1", "idp1"); err != nil {
@@ -596,7 +596,7 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 		t.Fatalf("CompleteUnboundCreate pending = (%+v, %v), want CreatePendingApproval nil err", pendingRes, err)
 	}
 	pendingAcc := pendingRes.Account
-	link, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-t1")
+	link, err := dbStore.GetLink(ctx, "t1", "idp1", 1, "sub-t1")
 	if err != nil || link.AccountID != pendingAcc.ID {
 		t.Fatalf("pending account MUST persist link, got (%+v, %v)", link, err)
 	}
@@ -717,7 +717,7 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 		t.Fatal("GetProvider corrupt updated_at succeeded, want error")
 	}
 	_, _ = dbStore.DB.ExecContext(ctx, "INSERT INTO pangolin_identity_oidc_links(tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at) VALUES('t1','idp1','sub-bad','u1','e@x.com','[]','bad-ts')")
-	if _, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-bad"); err == nil {
+	if _, err := dbStore.GetLink(ctx, "t1", "idp1", 1, "sub-bad"); err == nil {
 		t.Fatal("GetLink corrupt linked_at succeeded, want error")
 	}
 	if _, err := dbStore.ListAccountLinks(ctx, "t1", "u1"); err == nil {
@@ -734,7 +734,7 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	if err := dbStore.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "idp1", ExternalSubject: "s", AccountID: "u", LinkedAt: *now}); err == nil {
 		t.Fatal("CreateLink closed DB succeeded")
 	}
-	if err := dbStore.UpdateLinkSyncedRoles(ctx, "t1", "idp1", "s", nil); err == nil {
+	if err := dbStore.UpdateLinkSyncedRoles(ctx, "t1", "idp1", 1, "s", nil); err == nil {
 		t.Fatal("UpdateLinkSyncedRoles closed DB succeeded")
 	}
 }
@@ -805,18 +805,18 @@ func TestOIDCSQLiteUpgradeV050ToV051(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := st.GetLink(ctx, "t1", "g", "sub1")
+	link, err := st.GetLink(ctx, "t1", "g", 1, "sub1")
 	if err != nil || link.AccountID != "u1" || len(link.SyncedRoles) != 0 {
 		t.Fatalf("upgraded link = (%+v, %v)", link, err)
 	}
-	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", "sub1", []string{"role-a"}); err != nil {
+	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", 1, "sub1", []string{"role-a"}); err != nil {
 		t.Fatalf("UpdateLinkSyncedRoles: %v", err)
 	}
-	link, err = st.GetLink(ctx, "t1", "g", "sub1")
+	link, err = st.GetLink(ctx, "t1", "g", 1, "sub1")
 	if err != nil || !slices.Equal(link.SyncedRoles, []string{"role-a"}) {
 		t.Fatalf("updated link = (%+v, %v)", link, err)
 	}
-	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", "missing", []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
+	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", 1, "missing", []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
 		t.Fatalf("UpdateLinkSyncedRoles missing = %v, want ErrLinkNotFound", err)
 	}
 	// Duplicate CreateLink -> ErrConflict.

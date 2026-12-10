@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/platform/cache"
@@ -868,12 +869,13 @@ func (p *MemoryProvider) RunAtomic(ctx context.Context, fn func(tx WritableProvi
 		staged[l] = cp
 	}
 	tx := &memTx{values: staged, version: p.version}
+	defer tx.close()
 	if err := fn(tx); err != nil {
 		return err
 	}
-	p.values = tx.values
-	p.version = tx.version
-	changes := tx.changes
+	committedValues, committedVersion, changes := tx.commitAndClose()
+	p.values = committedValues
+	p.version = committedVersion
 	pub := p.publisher
 	unlocked = true
 	p.mu.Unlock()
@@ -892,9 +894,31 @@ func (p *MemoryProvider) RunAtomic(ctx context.Context, fn func(tx WritableProvi
 }
 
 type memTx struct {
+	mu      sync.Mutex
+	closed  bool
 	values  map[Layer]map[string]json.RawMessage
 	version uint64
 	changes []Change
+}
+
+func (t *memTx) close() {
+	t.mu.Lock()
+	t.closed = true
+	t.values = nil
+	t.changes = nil
+	t.mu.Unlock()
+}
+
+func (t *memTx) commitAndClose() (map[Layer]map[string]json.RawMessage, uint64, []Change) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	vals := t.values
+	ver := t.version
+	ch := t.changes
+	t.closed = true
+	t.values = nil
+	t.changes = nil
+	return vals, ver, ch
 }
 
 func (t *memTx) Read(ctx context.Context, layers []Layer, key string) (Snapshot, error) {
@@ -903,6 +927,11 @@ func (t *memTx) Read(ctx context.Context, layers []Layer, key string) (Snapshot,
 	}
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return Snapshot{}, ErrTxClosed
 	}
 	snap := Snapshot{Version: t.version}
 	for _, l := range layers {
@@ -920,6 +949,11 @@ func (t *memTx) ReadDetailed(ctx context.Context, layers []Layer, key string) (D
 	if err := ctx.Err(); err != nil {
 		return DetailedSnapshot{}, err
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return DetailedSnapshot{}, ErrTxClosed
+	}
 	ds := DetailedSnapshot{Version: t.version, ByLayer: make(map[Layer]json.RawMessage, len(layers))}
 	for _, l := range layers {
 		if v, ok := t.values[l][key]; ok {
@@ -936,6 +970,11 @@ func (t *memTx) Put(ctx context.Context, l Layer, key string, value json.RawMess
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return 0, ErrTxClosed
+	}
 	if t.values[l] == nil {
 		t.values[l] = map[string]json.RawMessage{}
 	}
@@ -951,6 +990,11 @@ func (t *memTx) Delete(ctx context.Context, l Layer, key string) (uint64, error)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return 0, ErrTxClosed
 	}
 	if bucket := t.values[l]; bucket != nil {
 		delete(bucket, key)

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -44,6 +45,7 @@ func (e blobError) HTTPStatus() int { return e.status }
 type State string
 
 const (
+	StateUploading State = "uploading"
 	StateStaged    State = "staged"
 	StateCommitted State = "committed"
 	StateDeleting  State = "deleting"
@@ -58,22 +60,24 @@ type Provider interface {
 	Exists(ctx context.Context, storageKey string) (bool, error)
 }
 
-// Object records metadata for one staged, committed, or deleting blob.
+// Object records metadata for one uploading, staged, committed, or deleting blob.
 type Object struct {
-	ID          string
-	Container   string
-	TenantID    string
-	ScopeKind   string
-	ScopeID     string
-	LogicalName string
-	StorageKey  string
-	ContentType string
-	SizeBytes   int64
-	SHA256      string
-	State       State
-	ExpiresAt   *time.Time
-	CreatedAt   time.Time
-	CommittedAt *time.Time
+	ID               string
+	Container        string
+	TenantID         string
+	ScopeKind        string
+	ScopeID          string
+	LogicalName      string
+	StorageKey       string
+	ContentType      string
+	SizeBytes        int64
+	SHA256           string
+	State            State
+	UploadToken      string
+	UploadLeaseUntil *time.Time
+	ExpiresAt        *time.Time
+	CreatedAt        time.Time
+	CommittedAt      *time.Time
 }
 
 // UsageSummary reports byte and object totals for a tenant/container.
@@ -90,12 +94,31 @@ type GCReport struct {
 	Failed  int
 }
 
-// MetadataStore persists blob lifecycle state and usage statistics.
+// MetadataStore persists blob lifecycle state, atomic hard-quota reservations,
+// upload lease fencing, and usage statistics.
 type MetadataStore interface {
-	InsertStaged(ctx context.Context, obj Object) error
+	// ReserveAndInsertUploading atomically reserves tenant quota bytes (when
+	// limitBytes >= 0) and persists a StateUploading metadata row with its
+	// upload lease in a single serialized transaction.
+	ReserveAndInsertUploading(ctx context.Context, obj Object, limitBytes int64) error
+	// RenewUploadLease extends UploadLeaseUntil for an actively uploading row
+	// holding uploadToken, returning ErrStateConflict if the lease expired or
+	// the row left StateUploading.
+	RenewUploadLease(ctx context.Context, id, uploadToken string, now, leaseUntil time.Time) error
+	// CompleteUpload atomically transitions a StateUploading row holding
+	// uploadToken into StateStaged with stagedExpiresAt, returning
+	// ErrStateConflict if GC already reclaimed or removed the row.
+	CompleteUpload(ctx context.Context, id, uploadToken string, stagedExpiresAt time.Time) error
 	Commit(ctx context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (Object, error)
 	Get(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, bool, error)
 	MarkDeleting(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, error)
+	// MarkDeletingIfCommitted atomically transitions a StateCommitted row to
+	// StateDeleting, returning ErrStateConflict if the row is no longer committed.
+	MarkDeletingIfCommitted(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, error)
+	// ClaimExpiredOrphan atomically transitions an expired StateStaged or
+	// StateUploading row to StateDeleting and releases its reserved quota before
+	// CollectOrphans deletes physical bytes.
+	ClaimExpiredOrphan(ctx context.Context, id string, now time.Time) (bool, error)
 	DeleteRecord(ctx context.Context, id string) error
 	ListOrphans(ctx context.Context, now time.Time, limit int) ([]Object, error)
 	Usage(ctx context.Context, container, tenantID string) (UsageSummary, error)
@@ -125,9 +148,10 @@ type ContainerConfig struct {
 	Name           string
 	Provider       Provider      // Optional; falls back to Registry default provider when nil.
 	MultiTenant    *bool         // Defaults to true when nil.
-	QuotaFeature   string        // Optional numeric feature name checked via QuotaChecker.
+	QuotaFeature   string        // Optional numeric feature name checked via QuotaChecker (requires WithQuotaChecker).
 	MaxObjectBytes int64         // Optional per-object size limit (0 = DefaultMaxObjectBytes, 64 MiB).
 	StagingTTL     time.Duration // Defaults to 1 hour when <= 0.
+	UploadLease    time.Duration // Optional upload-in-flight lease duration (defaults to min(StagingTTL, 5m)).
 }
 
 func (c ContainerConfig) effectiveMaxObjectBytes() int64 {
@@ -149,6 +173,17 @@ func (c ContainerConfig) effectiveStagingTTL() time.Duration {
 		return time.Hour
 	}
 	return c.StagingTTL
+}
+
+func (c ContainerConfig) effectiveUploadLease() time.Duration {
+	if c.UploadLease > 0 {
+		return c.UploadLease
+	}
+	ttl := c.effectiveStagingTTL()
+	if ttl < 5*time.Minute {
+		return ttl
+	}
+	return 5 * time.Minute
 }
 
 // BoolPtr returns a pointer to b (convenience helper for ContainerConfig.MultiTenant).
@@ -210,28 +245,6 @@ func NewRegistry(defaultProvider Provider, store MetadataStore, opts ...Registry
 	return r, nil
 }
 
-// CommittedTransitionStore is optionally implemented by MetadataStore backends
-// to atomically transition a blob from StateCommitted to StateDeleting,
-// returning ErrStateConflict if the blob is no longer committed.
-type CommittedTransitionStore interface {
-	MarkDeletingIfCommitted(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, error)
-}
-
-// ExpiredStagedClaimStore is optionally implemented by MetadataStore backends
-// to atomically transition an expired StateStaged row to StateDeleting before
-// CollectOrphans deletes physical bytes, preventing Commit vs GC races.
-type ExpiredStagedClaimStore interface {
-	ClaimExpiredStaged(ctx context.Context, id string, now time.Time) (bool, error)
-}
-
-// QuotaReserveStore is optionally implemented by MetadataStore backends to
-// atomically reserve tenant quota bytes (when limitBytes >= 0) and persist a
-// StateStaged metadata row in a single serialized transaction, preventing both
-// concurrent quota oversubscription and unregistered physical orphan objects.
-type QuotaReserveStore interface {
-	ReserveAndInsertStaged(ctx context.Context, obj Object, limitBytes int64) error
-}
-
 func validContainerName(name string) bool {
 	if len(name) == 0 || len(name) > 128 || strings.Contains(name, "..") {
 		return false
@@ -270,6 +283,9 @@ func (r *Registry) Register(cfg ContainerConfig) error {
 	}
 	if cfg.MaxObjectBytes < 0 {
 		return ErrInvalid
+	}
+	if strings.TrimSpace(cfg.QuotaFeature) != "" && cfg.isMultiTenant() && r.quota == nil {
+		return fmt.Errorf("%w: container %q declares QuotaFeature %q without Registry QuotaChecker", ErrInvalid, cfg.Name, cfg.QuotaFeature)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -324,8 +340,8 @@ func ContainerFor[Tag any](r *Registry, containerName string) (*TypedContainer[T
 	return &TypedContainer[Tag]{Container: c}, nil
 }
 
-// CollectOrphans physically deletes expired staged blobs and deleting blobs
-// from their respective providers and removes their metadata records.
+// CollectOrphans physically deletes expired uploading/staged blobs and deleting
+// blobs from their respective providers and removes their metadata records.
 func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, error) {
 	if ctx == nil {
 		return GCReport{}, ErrInvalid
@@ -339,30 +355,22 @@ func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, err
 		return GCReport{}, err
 	}
 	rep := GCReport{Scanned: len(orphans)}
-	claimer, hasClaimer := r.store.(ExpiredStagedClaimStore)
 	for _, obj := range orphans {
 		c, err := r.Container(obj.Container)
 		if err != nil {
 			rep.Failed++
 			continue
 		}
-		if obj.State == StateStaged {
-			if hasClaimer {
-				claimed, err := claimer.ClaimExpiredStaged(ctx, obj.ID, now)
-				if err != nil {
-					rep.Failed++
-					continue
-				}
-				if !claimed {
-					// Concurrent Commit won or another GC worker already claimed it;
-					// never delete physical bytes.
-					continue
-				}
-			} else {
-				if _, err := r.store.MarkDeleting(ctx, obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID); err != nil {
-					rep.Failed++
-					continue
-				}
+		if obj.State == StateStaged || obj.State == StateUploading {
+			claimed, err := r.store.ClaimExpiredOrphan(ctx, obj.ID, now)
+			if err != nil {
+				rep.Failed++
+				continue
+			}
+			if !claimed {
+				// Concurrent CompleteUpload/Commit won or another GC worker already
+				// claimed it; never delete physical bytes.
+				continue
 			}
 		}
 		if err := c.provider.Delete(ctx, obj.StorageKey); err != nil && !errors.Is(err, ErrNotFound) {
@@ -417,18 +425,27 @@ func (c *Container) owner(ctx context.Context) (tenantID, scopeKind, scopeID str
 	return b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, nil
 }
 
-// Stage executes Phase 1 of two-phase upload: validates size limit, hashes
-// SHA-256, atomically reserves quota and persists a StateStaged metadata row
-// with StagingTTL FIRST (so crashes during upload remain discoverable by
-// CollectOrphans), and then uploads bytes to Provider. Call Commit inside the
-// business UOW to finalize.
+// Stage executes Phase 1 of two-phase upload OUTSIDE any active UOW:
+// validates size limit, hashes SHA-256, atomically reserves hard quota and
+// inserts a leased StateUploading metadata row FIRST, uploads bytes to
+// Provider, and atomically CAS-transitions StateUploading -> StateStaged via
+// uploadToken fencing. If GC reclaimed an expired upload before Provider.Put
+// completed, CompleteUpload fails with ErrStateConflict and Stage immediately
+// deletes the late physical bytes. Call Commit inside the business UOW to
+// finalize.
 func (c *Container) Stage(ctx context.Context, logicalName, contentType string, r io.Reader) (Object, error) {
 	if ctx == nil || strings.TrimSpace(logicalName) == "" || r == nil {
 		return Object{}, ErrInvalid
 	}
+	if _, inUOW := uow.Current(ctx); inUOW {
+		return Object{}, fmt.Errorf("%w: Stage must execute outside an active UOW", ErrStateConflict)
+	}
 	tenantID, scopeKind, scopeID, err := c.owner(ctx)
 	if err != nil {
 		return Object{}, err
+	}
+	if strings.TrimSpace(c.cfg.QuotaFeature) != "" && c.cfg.isMultiTenant() && c.registry.quota == nil {
+		return Object{}, fmt.Errorf("%w: container %q declares QuotaFeature %q without Registry QuotaChecker", ErrInvalid, c.cfg.Name, c.cfg.QuotaFeature)
 	}
 
 	// Enforce max size before buffering when the reader exposes its length,
@@ -456,7 +473,7 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	}
 
 	limitBytes := int64(-1)
-	if c.cfg.QuotaFeature != "" && c.registry.quota != nil && c.cfg.isMultiTenant() {
+	if strings.TrimSpace(c.cfg.QuotaFeature) != "" && c.cfg.isMultiTenant() {
 		limitBytes, err = c.registry.quota(ctx, tenantID, c.cfg.QuotaFeature)
 		if err != nil {
 			return Object{}, err
@@ -464,50 +481,37 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	}
 
 	id := rand.Text()
+	uploadToken := rand.Text()
 	storageKey := path.Join(tenantID, scopeKind, scopeID, c.cfg.Name, id)
 	if strings.TrimSpace(contentType) == "" {
 		contentType = "application/octet-stream"
 	}
 	now := c.registry.now().UTC()
+	leaseUntil := now.Add(c.cfg.effectiveUploadLease())
 	exp := now.Add(c.cfg.effectiveStagingTTL())
 	obj := Object{
-		ID:          id,
-		Container:   c.cfg.Name,
-		TenantID:    tenantID,
-		ScopeKind:   scopeKind,
-		ScopeID:     scopeID,
-		LogicalName: strings.TrimSpace(logicalName),
-		StorageKey:  storageKey,
-		ContentType: contentType,
-		SizeBytes:   n,
-		SHA256:      hex.EncodeToString(hasher.Sum(nil)),
-		State:       StateStaged,
-		ExpiresAt:   &exp,
-		CreatedAt:   now,
+		ID:               id,
+		Container:        c.cfg.Name,
+		TenantID:         tenantID,
+		ScopeKind:        scopeKind,
+		ScopeID:          scopeID,
+		LogicalName:      strings.TrimSpace(logicalName),
+		StorageKey:       storageKey,
+		ContentType:      contentType,
+		SizeBytes:        n,
+		SHA256:           hex.EncodeToString(hasher.Sum(nil)),
+		State:            StateUploading,
+		UploadToken:      uploadToken,
+		UploadLeaseUntil: &leaseUntil,
+		ExpiresAt:        &exp,
+		CreatedAt:        now,
 	}
 
-	// Register StateStaged metadata (with atomic hard-quota reservation when
-	// supported) BEFORE writing physical bytes so any mid-upload crash remains
-	// tracked and reclaimable by CollectOrphans.
-	if qStore, ok := c.registry.store.(QuotaReserveStore); ok {
-		if err := qStore.ReserveAndInsertStaged(ctx, obj, limitBytes); err != nil {
-			return Object{}, err
-		}
-	} else {
-		if limitBytes >= 0 {
-			usage, err := c.registry.store.Usage(ctx, c.cfg.Name, tenantID)
-			if err != nil {
-				return Object{}, err
-			}
-			if usage.CommittedBytes > limitBytes ||
-				usage.StagedBytes > limitBytes-usage.CommittedBytes ||
-				n > limitBytes-usage.CommittedBytes-usage.StagedBytes {
-				return Object{}, fmt.Errorf("%w: quota limit %d exceeded", ErrQuotaExceeded, limitBytes)
-			}
-		}
-		if err := c.registry.store.InsertStaged(ctx, obj); err != nil {
-			return Object{}, err
-		}
+	// Register StateUploading metadata with atomic hard-quota reservation
+	// BEFORE writing physical bytes so any mid-upload crash remains tracked and
+	// reclaimable by CollectOrphans, while active uploads are fenced from GC.
+	if err := c.registry.store.ReserveAndInsertUploading(ctx, obj, limitBytes); err != nil {
+		return Object{}, err
 	}
 
 	if err := c.provider.Put(ctx, storageKey, bytes.NewReader(buf.Bytes()), n, contentType); err != nil {
@@ -520,6 +524,20 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 		}
 		return Object{}, err
 	}
+
+	// Atomically promote StateUploading -> StateStaged under uploadToken fencing.
+	// If upload lease expired and GC already claimed/deleted the row, remove the
+	// late-arriving physical bytes immediately and fail closed.
+	stagedExp := c.registry.now().UTC().Add(c.cfg.effectiveStagingTTL())
+	if err := c.registry.store.CompleteUpload(ctx, obj.ID, uploadToken, stagedExp); err != nil {
+		cleanCtx := context.WithoutCancel(ctx)
+		_ = c.provider.Delete(cleanCtx, storageKey)
+		return Object{}, err
+	}
+	obj.State = StateStaged
+	obj.UploadToken = ""
+	obj.UploadLeaseUntil = nil
+	obj.ExpiresAt = &stagedExp
 	return obj, nil
 }
 
@@ -562,14 +580,15 @@ func (c *Container) Open(ctx context.Context, id string) (Object, io.ReadCloser,
 // Provider returns the physical storage Provider bound to this container.
 func (c *Container) Provider() Provider { return c.provider }
 
-// Overwrite replaces an existing committed blob with new content. If an
-// OverwritePolicy is attached to the Registry and returns preserveOld=true,
-// the previous physical object is kept intact until reclaimed (for example via
-// DeleteRecord after physical deletion). BeforeOverwrite executes before Commit
-// so failures clean up the staged replacement without leaking a committed blob.
+// Overwrite replaces an existing committed blob with new content outside any
+// active UOW (for transactional replacement inside a business UOW, call Stage
+// outside the UOW and then OverwriteFromStaged inside the UOW).
 func (c *Container) Overwrite(ctx context.Context, existingID, logicalName, contentType string, r io.Reader) (Object, error) {
 	if ctx == nil || strings.TrimSpace(existingID) == "" || strings.TrimSpace(logicalName) == "" || r == nil {
 		return Object{}, ErrInvalid
+	}
+	if _, inUOW := uow.Current(ctx); inUOW {
+		return Object{}, fmt.Errorf("%w: Overwrite must execute outside an active UOW; use Stage + OverwriteFromStaged", ErrStateConflict)
 	}
 	tenantID, scopeKind, scopeID, err := c.owner(ctx)
 	if err != nil {
@@ -586,11 +605,47 @@ func (c *Container) Overwrite(ctx context.Context, existingID, logicalName, cont
 	if err != nil {
 		return Object{}, err
 	}
+	return c.overwriteStaged(ctx, tenantID, scopeKind, scopeID, existing, staged)
+}
+
+// OverwriteFromStaged atomically replaces existingID with a previously staged
+// object (safe to execute inside an active ReadWrite UOW after Stage completed
+// outside the UOW).
+func (c *Container) OverwriteFromStaged(ctx context.Context, existingID, stagedID string) (Object, error) {
+	if ctx == nil || strings.TrimSpace(existingID) == "" || strings.TrimSpace(stagedID) == "" {
+		return Object{}, ErrInvalid
+	}
+	tenantID, scopeKind, scopeID, err := c.owner(ctx)
+	if err != nil {
+		return Object{}, err
+	}
+	existing, found, err := c.registry.store.Get(ctx, existingID, c.cfg.Name, tenantID, scopeKind, scopeID)
+	if err != nil {
+		return Object{}, err
+	}
+	if !found || existing.State != StateCommitted {
+		return Object{}, ErrNotFound
+	}
+	staged, found, err := c.registry.store.Get(ctx, stagedID, c.cfg.Name, tenantID, scopeKind, scopeID)
+	if err != nil {
+		return Object{}, err
+	}
+	if !found {
+		return Object{}, ErrNotFound
+	}
+	if staged.State != StateStaged {
+		return Object{}, ErrStateConflict
+	}
+	return c.overwriteStaged(ctx, tenantID, scopeKind, scopeID, existing, staged)
+}
+
+func (c *Container) overwriteStaged(ctx context.Context, tenantID, scopeKind, scopeID string, existing, staged Object) (Object, error) {
 	cleanupStaged := func() {
 		_, _ = c.registry.store.MarkDeleting(ctx, staged.ID, c.cfg.Name, tenantID, scopeKind, scopeID)
 	}
 	preserveOld := false
 	if c.registry.overwritePolicy != nil {
+		var err error
 		preserveOld, err = c.registry.overwritePolicy.BeforeOverwrite(ctx, existing, staged)
 		if err != nil {
 			cleanupStaged()
@@ -598,12 +653,7 @@ func (c *Container) Overwrite(ctx context.Context, existingID, logicalName, cont
 		}
 	}
 	if !preserveOld {
-		if tr, ok := c.registry.store.(CommittedTransitionStore); ok {
-			_, err = tr.MarkDeletingIfCommitted(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID)
-		} else {
-			_, err = c.registry.store.MarkDeleting(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID)
-		}
-		if err != nil {
+		if _, err := c.registry.store.MarkDeletingIfCommitted(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID); err != nil {
 			cleanupStaged()
 			return Object{}, err
 		}
@@ -719,17 +769,13 @@ func NewMemoryMetadataStore() *MemoryMetadataStore {
 	return &MemoryMetadataStore{objects: make(map[string]Object)}
 }
 
-func (m *MemoryMetadataStore) InsertStaged(_ context.Context, obj Object) error {
+func (m *MemoryMetadataStore) ReserveAndInsertUploading(_ context.Context, obj Object, limitBytes int64) error {
+	if obj.ID == "" || obj.Container == "" || obj.SizeBytes < 0 {
+		return ErrInvalid
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.objects[obj.ID] = obj
-	return nil
-}
-
-func (m *MemoryMetadataStore) ReserveAndInsertStaged(_ context.Context, obj Object, limitBytes int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if limitBytes >= 0 {
+	if limitBytes >= 0 && (obj.State == StateUploading || obj.State == StateStaged || obj.State == StateCommitted) {
 		var committed, staged int64
 		for _, cur := range m.objects {
 			if cur.Container != obj.Container || cur.TenantID != obj.TenantID {
@@ -738,7 +784,7 @@ func (m *MemoryMetadataStore) ReserveAndInsertStaged(_ context.Context, obj Obje
 			switch cur.State {
 			case StateCommitted:
 				committed += cur.SizeBytes
-			case StateStaged:
+			case StateStaged, StateUploading:
 				staged += cur.SizeBytes
 			}
 		}
@@ -747,6 +793,41 @@ func (m *MemoryMetadataStore) ReserveAndInsertStaged(_ context.Context, obj Obje
 		}
 	}
 	m.objects[obj.ID] = obj
+	return nil
+}
+
+func (m *MemoryMetadataStore) RenewUploadLease(_ context.Context, id, uploadToken string, now, leaseUntil time.Time) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" || !leaseUntil.After(now) {
+		return ErrInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[id]
+	if !ok || obj.State != StateUploading || obj.UploadToken != uploadToken || obj.UploadLeaseUntil == nil || !obj.UploadLeaseUntil.UTC().After(now.UTC()) {
+		return ErrStateConflict
+	}
+	lu := leaseUntil.UTC()
+	obj.UploadLeaseUntil = &lu
+	m.objects[id] = obj
+	return nil
+}
+
+func (m *MemoryMetadataStore) CompleteUpload(_ context.Context, id, uploadToken string, stagedExpiresAt time.Time) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" {
+		return ErrInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[id]
+	if !ok || obj.State != StateUploading || obj.UploadToken != uploadToken {
+		return ErrStateConflict
+	}
+	exp := stagedExpiresAt.UTC()
+	obj.State = StateStaged
+	obj.UploadToken = ""
+	obj.UploadLeaseUntil = nil
+	obj.ExpiresAt = &exp
+	m.objects[id] = obj
 	return nil
 }
 
@@ -805,14 +886,29 @@ func (m *MemoryMetadataStore) MarkDeletingIfCommitted(_ context.Context, id, con
 	return obj, nil
 }
 
-func (m *MemoryMetadataStore) ClaimExpiredStaged(_ context.Context, id string, now time.Time) (bool, error) {
+func (m *MemoryMetadataStore) ClaimExpiredOrphan(_ context.Context, id string, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	obj, ok := m.objects[id]
-	if !ok || obj.State != StateStaged || obj.ExpiresAt == nil || now.UTC().Before(obj.ExpiresAt.UTC()) {
+	if !ok {
+		return false, nil
+	}
+	nowUTC := now.UTC()
+	switch obj.State {
+	case StateStaged:
+		if obj.ExpiresAt == nil || nowUTC.Before(obj.ExpiresAt.UTC()) {
+			return false, nil
+		}
+	case StateUploading:
+		if obj.UploadLeaseUntil == nil || nowUTC.Before(obj.UploadLeaseUntil.UTC()) {
+			return false, nil
+		}
+	default:
 		return false, nil
 	}
 	obj.State = StateDeleting
+	obj.UploadToken = ""
+	obj.UploadLeaseUntil = nil
 	m.objects[id] = obj
 	return true, nil
 }
@@ -829,12 +925,15 @@ func (m *MemoryMetadataStore) DeleteRecord(_ context.Context, id string) error {
 func (m *MemoryMetadataStore) ListOrphans(_ context.Context, now time.Time, limit int) ([]Object, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	nowUTC := now.UTC()
 	var out []Object
 	for _, obj := range m.objects {
 		if len(out) >= limit {
 			break
 		}
-		if obj.State == StateDeleting || (obj.State == StateStaged && obj.ExpiresAt != nil && !now.Before(*obj.ExpiresAt)) {
+		if obj.State == StateDeleting ||
+			(obj.State == StateStaged && obj.ExpiresAt != nil && !nowUTC.Before(obj.ExpiresAt.UTC())) ||
+			(obj.State == StateUploading && obj.UploadLeaseUntil != nil && !nowUTC.Before(obj.UploadLeaseUntil.UTC())) {
 			out = append(out, obj)
 		}
 	}
@@ -853,7 +952,7 @@ func (m *MemoryMetadataStore) Usage(_ context.Context, container, tenantID strin
 		case StateCommitted:
 			u.CommittedBytes += obj.SizeBytes
 			u.ObjectCount++
-		case StateStaged:
+		case StateStaged, StateUploading:
 			u.StagedBytes += obj.SizeBytes
 		}
 	}
@@ -861,9 +960,6 @@ func (m *MemoryMetadataStore) Usage(_ context.Context, container, tenantID strin
 }
 
 var (
-	_ Provider                 = (*MemoryProvider)(nil)
-	_ MetadataStore            = (*MemoryMetadataStore)(nil)
-	_ CommittedTransitionStore = (*MemoryMetadataStore)(nil)
-	_ ExpiredStagedClaimStore  = (*MemoryMetadataStore)(nil)
-	_ QuotaReserveStore        = (*MemoryMetadataStore)(nil)
+	_ Provider      = (*MemoryProvider)(nil)
+	_ MetadataStore = (*MemoryMetadataStore)(nil)
 )

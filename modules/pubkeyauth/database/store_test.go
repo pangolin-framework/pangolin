@@ -138,15 +138,15 @@ func TestStoreDirectPathsAndErrors(t *testing.T) {
 	if err := st.CreateChallenge(ctx, chOK); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ConsumeChallenge(ctx, immKey.ID, "nonce-ok", now); err != nil {
+	if _, err := st.ConsumeChallenge(ctx, immKey.ID, immKey.Fingerprint, "nonce-ok", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ConsumeChallenge(ctx, immKey.ID, "nonce-ok", now); !errors.Is(err, pubkeyauth.ErrReplayDetected) {
+	if _, err := st.ConsumeChallenge(ctx, immKey.ID, immKey.Fingerprint, "nonce-ok", now); !errors.Is(err, pubkeyauth.ErrReplayDetected) {
 		t.Fatalf("replay ConsumeChallenge = %v", err)
 	}
 	chExp := pubkeyauth.Challenge{KeyID: immKey.ID, Challenge: "nonce-exp", ExpiresAt: now.Add(-time.Second)}
 	_ = st.CreateChallenge(ctx, chExp)
-	if _, err := st.ConsumeChallenge(ctx, immKey.ID, "nonce-exp", now); !errors.Is(err, pubkeyauth.ErrExpired) {
+	if _, err := st.ConsumeChallenge(ctx, immKey.ID, immKey.Fingerprint, "nonce-exp", now); !errors.Is(err, pubkeyauth.ErrExpired) {
 		t.Fatalf("expired ConsumeChallenge = %v", err)
 	}
 	pruned, err := st.PruneExpiredChallenges(ctx, now)
@@ -165,8 +165,11 @@ func TestStoreDirectPathsAndErrors(t *testing.T) {
 	if _, err := st.GetKey(ctx, "missing"); !errors.Is(err, pubkeyauth.ErrNotFound) {
 		t.Fatalf("GetKey missing = %v", err)
 	}
-	if _, err := st.ConsumeChallenge(ctx, "missing", "nonce", now); !errors.Is(err, pubkeyauth.ErrNotFound) {
+	if _, err := st.ConsumeChallenge(ctx, "missing", "fp", "nonce", now); !errors.Is(err, pubkeyauth.ErrNotFound) {
 		t.Fatalf("ConsumeChallenge missing = %v", err)
+	}
+	if _, err := st.ConsumeChallenge(ctx, immKey.ID, "", "nonce", now); !errors.Is(err, pubkeyauth.ErrInvalid) {
+		t.Fatalf("ConsumeChallenge empty fp = %v, want ErrInvalid", err)
 	}
 	if _, err := st.RecordFailedConfirmAttempt(ctx, "missing", 0); !errors.Is(err, pubkeyauth.ErrInvalid) {
 		t.Fatalf("RecordFailedConfirmAttempt missing = %v", err)
@@ -262,7 +265,7 @@ func TestStoreDirectPathsAndErrors(t *testing.T) {
 		t.Fatal("expected ListKeys scan error on corrupted key")
 	}
 	_, _ = res.Pool().ExecContext(ctx, "INSERT INTO pangolin_pubkeyauth_challenges(key_id, nonce, expires_at, used) VALUES (?, 'bad-ts-ch', 'not-a-ts', 0)", immKey.ID)
-	if _, err := st.ConsumeChallenge(ctx, immKey.ID, "bad-ts-ch", now); err == nil {
+	if _, err := st.ConsumeChallenge(ctx, immKey.ID, immKey.Fingerprint, "bad-ts-ch", now); err == nil {
 		t.Fatal("expected challenge expires_at parse error")
 	}
 
@@ -301,7 +304,7 @@ func TestStoreDirectPathsAndErrors(t *testing.T) {
 	if _, err := st.RecordFailedConfirmAttempt(ctx, enr2.Handle, 3); err == nil {
 		t.Fatal("expected error on closed DB")
 	}
-	if _, err := st.ConsumeChallenge(ctx, immKey.ID, "nonce-ok", now); err == nil {
+	if _, err := st.ConsumeChallenge(ctx, immKey.ID, immKey.Fingerprint, "nonce-ok", now); err == nil {
 		t.Fatal("expected error on closed DB")
 	}
 	if _, err := st.RecordRotationProof(ctx, key.ID, "rot_sig:closed", now); err == nil {

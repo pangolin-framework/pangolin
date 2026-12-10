@@ -1616,6 +1616,9 @@ func (t *tornReadSettings) Put(ctx context.Context, l settings.Layer, key string
 func (t *tornReadSettings) Delete(ctx context.Context, l settings.Layer, key string) (uint64, error) {
 	return t.inner.Delete(ctx, l, key)
 }
+func (t *tornReadSettings) RunAtomic(ctx context.Context, fn func(settings.WritableProvider) error) error {
+	return t.inner.RunAtomic(ctx, fn)
+}
 
 type hostScopeProvider struct{}
 
@@ -1636,6 +1639,9 @@ func (f failingSettings) Put(context.Context, settings.Layer, string, json.RawMe
 func (f failingSettings) Delete(context.Context, settings.Layer, string) (uint64, error) {
 	return 0, f.err
 }
+func (f failingSettings) RunAtomic(context.Context, func(settings.WritableProvider) error) error {
+	return f.err
+}
 
 type partialFailSettings struct {
 	inner     *settings.MemoryProvider
@@ -1654,6 +1660,9 @@ func (p *partialFailSettings) Put(ctx context.Context, l settings.Layer, key str
 }
 func (p *partialFailSettings) Delete(ctx context.Context, l settings.Layer, key string) (uint64, error) {
 	return p.inner.Delete(ctx, l, key)
+}
+func (p *partialFailSettings) RunAtomic(ctx context.Context, fn func(settings.WritableProvider) error) error {
+	return p.inner.RunAtomic(ctx, fn)
 }
 
 func TestSerialNumberSeqlockFailClosedCorruptTenantCrossInstanceAndStrictSegment(t *testing.T) {
