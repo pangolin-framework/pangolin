@@ -86,4 +86,11 @@ func TestAuthorityParticipatesInActiveUOWOnSQLiteMaxOpenOne(t *testing.T) {
 	if _, err := auth.Check(staleTxCtx, aliceP, "t1"); !errors.Is(err, scope.ErrAuthorityUnavailable) {
 		t.Fatalf("Check with closed UOW ctx = %v, want ErrAuthorityUnavailable", err)
 	}
+	// Nit #10: Untrimmed tenant or principal ID fails closed with scope.ErrDenied.
+	if _, err := auth.Check(ctx, aliceP, " t1 "); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("Check untrimmed tenant = %v, want ErrDenied", err)
+	}
+	if _, err := auth.Check(ctx, scope.PrincipalRef{Kind: "user", ID: " alice"}, "t1"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("Check untrimmed principal ID = %v, want ErrDenied", err)
+	}
 }

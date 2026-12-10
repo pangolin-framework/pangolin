@@ -62,7 +62,7 @@ func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.
 
 ## 步驟 2：組裝 `apikey.Service` 並接上 `identity.Pipeline` 與 `NewAuthorizer`
 
-`*apikey.Service` **直接實作了 `security/identity.Verifier`**，並以 **`NewAuthorizer(apikey.AuthorizerConfig{...})`** 明確分離正向授權、縮限檢查與建立者權威，避免任何具體型別斷言或透明 decorator 造成決策漂移：
+`*apikey.Service` **直接實作了 `security/identity.Verifier`**，並以 **`NewAuthorizer(apikey.AuthorizerConfig{...})`** 明確分離基礎授權（`Base`）、可選服務政策（`ServicePolicy`）與縮限檢查（`Restrictions`），而建立者權威（`CreatorAuthority`）統一配置於 `apikey.Config`，避免任何具體型別斷言或透明 decorator 造成決策漂移：
 
 ```go title="完整接入 API Key：Store → Service → Pipeline → CredentialExtractor → NewAuthorizer ✅"
 package main

@@ -60,7 +60,7 @@ func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.
 
 ## ステップ 2：`apikey.Service` を `identity.Pipeline` と `NewAuthorizer` へ接続する
 
-`*apikey.Service` は **`security/identity.Verifier`** を直接実装しており、ベース認可・絞り込み制約・作成者権限を明示的に分離する **`NewAuthorizer(apikey.AuthorizerConfig{...})`** を提供します（具体型アサーションや透過デコレーターによる判定変化を完全に排除）：
+`*apikey.Service` は **`security/identity.Verifier`** を直接実装しており、ベース認可（`Base`）・任意のサービスポリシー（`ServicePolicy`）・絞り込み制約（`Restrictions`）を明示的に分離する **`NewAuthorizer(apikey.AuthorizerConfig{...})`** を提供します（`CreatorAuthority` は `apikey.Config` に一元設定し、具体型アサーションや透過デコレーターによる判定変化を完全に排除）：
 
 ```go title="完全接続：Store → Service → Pipeline → X-API-Key 抽出器 → NewAuthorizer ✅"
 package main

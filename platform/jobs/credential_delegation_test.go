@@ -51,6 +51,8 @@ func TestJobCredentialDelegationValidation(t *testing.T) {
 		{"slash-punctuation-rejected", func(j *Job) { j.CredentialID = "ak_123/evil" }},
 		{"control-char-rejected", func(j *Job) { j.CredentialID = "ak_123\n" }},
 		{"oversized-credential-id", func(j *Job) { j.CredentialID = strings.Repeat("a", 161) }},
+		{"untrimmed-actor-id", func(j *Job) { j.Actor.ID = " apikey:ak_123" }},
+		{"user-actor-with-credential-id", func(j *Job) { j.Actor = scope.PrincipalRef{Kind: "user", ID: "alice"}; j.Delegated = false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j := base
@@ -104,6 +106,14 @@ func TestJobCredentialDelegationValidation(t *testing.T) {
 			Owner:        base.Owner,
 			Actor:        scope.PrincipalRef{Kind: "service", ID: "apikey:ak_123"},
 			CredentialID: "ak_other",
+		}},
+		{"invalid-credential-id-chars", scope.ScopeBinding{
+			Ref:       base.Owner,
+			Principal: scope.PrincipalRef{Kind: "service", ID: "worker-1"},
+		}, Job{
+			Owner:        base.Owner,
+			Actor:        scope.PrincipalRef{Kind: "service", ID: "worker-1"},
+			CredentialID: "bad cred/id",
 		}},
 	} {
 		t.Run("ValidateEnqueueBinding/"+tc.name, func(t *testing.T) {

@@ -60,7 +60,7 @@ func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.
 
 ## Step 2: Wire `apikey.Service` into `identity.Pipeline` and `NewAuthorizer`
 
-`*apikey.Service` implements **`security/identity.Verifier`** directly and provides **`NewAuthorizer(apikey.AuthorizerConfig{...})`** with explicit, decorator-invariant separation of base authorization, narrowing restrictions, and creator authority:
+`*apikey.Service` implements **`security/identity.Verifier`** directly and provides **`NewAuthorizer(apikey.AuthorizerConfig{...})`** with explicit, decorator-invariant separation of base authorization (`Base`), optional service policy (`ServicePolicy`), and narrowing restrictions (`Restrictions`), while `CreatorAuthority` is configured once on `apikey.Config`:
 
 ```go title="Full wiring: Store → Service → Pipeline → X-API-Key Extractor → NewAuthorizer ✅"
 package main

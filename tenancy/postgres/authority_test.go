@@ -59,6 +59,12 @@ func TestAuthorityCheckGuardsAndCheckRow(t *testing.T) {
 	if _, err := (Authority{}).Check(ctx, scope.PrincipalRef{Kind: "bot", ID: "alice"}, "t1"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("invalid principal kind: %v", err)
 	}
+	if _, err := (Authority{}).Check(ctx, alice, " t1"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("untrimmed tenant: %v", err)
+	}
+	if _, err := (Authority{}).Check(ctx, scope.PrincipalRef{Kind: "user", ID: "alice "}, "t1"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("untrimmed principal ID: %v", err)
+	}
 
 	// checkRow paths: no rows -> ErrDenied, query error -> ErrAuthorityUnavailable, rev<=0 -> ErrAuthorityUnavailable, rev>0 -> string.
 	if _, err := checkRow(stubPgxRow{err: pgx.ErrNoRows}); !errors.Is(err, scope.ErrDenied) {

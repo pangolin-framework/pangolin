@@ -108,6 +108,15 @@ func (p Provider) CheckMembership(ctx context.Context, principal scope.Principal
 	if principal.ID == "" || strings.TrimSpace(principal.ID) != principal.ID || (principal.Kind != "user" && principal.Kind != "service") {
 		return "", scope.ErrDenied
 	}
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
+		return "", scope.ErrDenied
+	}
+	if _, tenant, ok := Identity(ctx); ok && tenant != ref.TenantID {
+		return "", scope.ErrDenied
+	}
+	if _, tenant, ok := secidentity.Identity(ctx); ok && tenant != ref.TenantID {
+		return "", scope.ErrDenied
+	}
 	rev, err := p.Authority.Check(ctx, principal, ref.TenantID)
 	if err != nil {
 		return "", err

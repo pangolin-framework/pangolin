@@ -105,6 +105,9 @@ func ValidateEnqueueBinding(b scope.ScopeBinding, j Job) error {
 	if b.Ref != j.Owner || b.Principal != j.Actor {
 		return scope.ErrDenied
 	}
+	if !validCredentialID(j.CredentialID) {
+		return scope.ErrDenied
+	}
 	if j.CredentialID != "" {
 		if b.Principal.Kind != "service" {
 			return scope.ErrDenied
@@ -117,7 +120,7 @@ func ValidateEnqueueBinding(b scope.ScopeBinding, j Job) error {
 }
 
 func (r *Registry) Validate(j Job) error {
-	if r == nil || j.ID == "" || len(j.ID) > 160 || scope.Validate(j.Owner) != nil || j.Actor.ID == "" || (j.Actor.Kind != "user" && j.Actor.Kind != "service") || !validCredentialID(j.CredentialID) || j.DueAt.IsZero() || !j.Deadline.After(j.DueAt) || len(j.Payload) > r.maxBytes || !json.Valid(j.Payload) {
+	if r == nil || j.ID == "" || len(j.ID) > 160 || scope.Validate(j.Owner) != nil || j.Actor.ID == "" || strings.TrimSpace(j.Actor.ID) != j.Actor.ID || (j.Actor.Kind != "user" && j.Actor.Kind != "service") || !validCredentialID(j.CredentialID) || (j.CredentialID != "" && j.Actor.Kind != "service") || j.DueAt.IsZero() || !j.Deadline.After(j.DueAt) || len(j.Payload) > r.maxBytes || !json.Valid(j.Payload) {
 		return ErrInvalid
 	}
 	if j.Delegated && j.Actor.Kind != "user" && !(j.Actor.Kind == "service" && j.CredentialID != "") {

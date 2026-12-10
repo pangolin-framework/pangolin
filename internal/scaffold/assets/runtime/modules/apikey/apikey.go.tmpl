@@ -264,6 +264,9 @@ func joinUnique(err error, sentinels ...error) error {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	if len(errs) == 1 {
+		return errs[0]
+	}
 	return errors.Join(errs...)
 }
 
@@ -471,6 +474,9 @@ type IssuedKey struct {
 // Create verifies the caller holds apikeys.manage AND every single requested
 // permission (enforcing creator permission ceiling), then persists a new key.
 func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req CreateRequest) (IssuedKey, error) {
+	if s == nil || s.cfg.Store == nil {
+		return IssuedKey{}, ErrInvalid
+	}
 	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
@@ -558,6 +564,9 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 // Rotate generates a fresh secret for keyID while keeping the previous secret
 // valid for gracePeriod so clients can switch with zero downtime.
 func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID string, gracePeriod time.Duration) (IssuedKey, error) {
+	if s == nil || s.cfg.Store == nil {
+		return IssuedKey{}, ErrInvalid
+	}
 	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
@@ -636,8 +645,14 @@ func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, keyID str
 // RevokeWithReason immediately revokes keyID, records a non-secret revocation
 // reason, and triggers OnRevoked.
 func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer, keyID, reason string) error {
+	if s == nil || s.cfg.Store == nil {
+		return ErrInvalid
+	}
 	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return err
+	}
+	if keyID == "" || strings.TrimSpace(keyID) != keyID {
+		return ErrInvalid
 	}
 	b, _ := scope.Current(ctx)
 	if err := s.cfg.Store.RevokeWithReason(ctx, b.Ref, keyID, strings.TrimSpace(reason), s.now()); err != nil {
@@ -651,6 +666,9 @@ func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer,
 
 // List lists all API Keys inside the active scope.
 func (s *Service) List(ctx context.Context, authz policy.Authorizer) ([]APIKey, error) {
+	if s == nil || s.cfg.Store == nil {
+		return nil, ErrInvalid
+	}
 	if err := policy.Require(ctx, authz, s.permRead(), nil); err != nil {
 		return nil, err
 	}
@@ -663,7 +681,7 @@ func (s *Service) List(ctx context.Context, authz policy.Authorizer) ([]APIKey, 
 // permission; viewing another creator's keys requires authz holding the read
 // permission.
 func (s *Service) ListByCreator(ctx context.Context, authz policy.Authorizer, creator scope.PrincipalRef) ([]APIKey, error) {
-	if ctx == nil || strings.TrimSpace(creator.Kind) == "" || strings.TrimSpace(creator.ID) == "" {
+	if s == nil || s.cfg.Store == nil || ctx == nil || strings.TrimSpace(creator.Kind) == "" || strings.TrimSpace(creator.ID) == "" {
 		return nil, ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
@@ -684,7 +702,7 @@ func (s *Service) ListByCreator(ctx context.Context, authz policy.Authorizer, cr
 // NotifyExpiring finds active keys in target expiring within window that have
 // not yet been notified, invokes OnExpiring, and marks them notified.
 func (s *Service) NotifyExpiring(ctx context.Context, target scope.ScopeRef, window time.Duration) ([]APIKey, error) {
-	if window <= 0 || scope.Validate(target) != nil {
+	if s == nil || s.cfg.Store == nil || window <= 0 || scope.Validate(target) != nil {
 		return nil, ErrInvalid
 	}
 	now := s.now()
@@ -732,6 +750,9 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 		return secid.Result{}, joinUnique(err, secid.ErrUnauthenticated, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+	}
+	if k.ID == "" || strings.TrimSpace(k.ID) != k.ID || scope.Validate(k.Scope) != nil {
+		return secid.Result{}, secid.ErrUnauthenticated
 	}
 	now := s.now()
 	if k.RevokedAt != nil {

@@ -985,9 +985,7 @@ func (s *Service) CheckAccountActive(ctx context.Context, tenantID, accountID st
 	if s == nil || s.cfg.Store == nil || ctx == nil {
 		return errors.Join(scope.ErrDenied, ErrInvalid)
 	}
-	tenantID = strings.TrimSpace(tenantID)
-	accountID = strings.TrimSpace(accountID)
-	if tenantID == "" || accountID == "" {
+	if tenantID == "" || strings.TrimSpace(tenantID) != tenantID || accountID == "" || strings.TrimSpace(accountID) != accountID {
 		return errors.Join(scope.ErrDenied, ErrInvalid)
 	}
 	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
@@ -996,6 +994,9 @@ func (s *Service) CheckAccountActive(ctx context.Context, tenantID, accountID st
 			return errors.Join(scope.ErrDenied, err)
 		}
 		return err
+	}
+	if acc.TenantID != tenantID || acc.ID != accountID {
+		return scope.ErrDenied
 	}
 	switch acc.State {
 	case StateActive:

@@ -201,8 +201,32 @@ func TestAPIKeyGetForShareGuardsAndConcurrentRevokeSerialization(t *testing.T) {
 		t.Fatalf("post-revoke Revalidate(LockRow:true) = %v, want ErrDenied", err)
 	}
 
-	// Nit #14: Corrupt permissions JSON in DB MUST fail closed instead of silently returning empty permissions.
+	// P2 #6: Create normalizes nil Permissions slice to JSON "[]" (not "null").
+	nilPermKey := apikey.APIKey{
+		ID:            "ak_nil_perms",
+		Scope:         sc,
+		Name:          "nil-perms",
+		Prefix:        "pgak_nilperm0",
+		SecretHash:    apikey.HashSecret("nil-perm-secret"),
+		Creator:       scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "alice"},
+		AuthorityMode: apikey.AuthorityModeIndependentService,
+		Permissions:   nil,
+		CreatedAt:     clk.Now(),
+		UpdatedAt:     clk.Now(),
+	}
+	if err := store.Create(ctx, nilPermKey); err != nil {
+		t.Fatalf("store.Create(nil perms): %v", err)
+	}
+	var rawPerms string
 	tbl := d.Table("pangolin_security", "api_keys")
+	if err := res.Pool().QueryRowContext(ctx, "SELECT permissions_json FROM "+tbl+" WHERE id = ?", "ak_nil_perms").Scan(&rawPerms); err != nil {
+		t.Fatal(err)
+	}
+	if rawPerms != "[]" {
+		t.Fatalf("permissions_json for nil slice = %q, want \"[]\"", rawPerms)
+	}
+
+	// Nit #14: Corrupt permissions JSON in DB MUST fail closed instead of silently returning empty permissions.
 	if _, err := res.Pool().ExecContext(ctx, "UPDATE "+tbl+" SET permissions_json = 'not-json' WHERE id = ?", "ak_lock_1"); err != nil {
 		t.Fatal(err)
 	}

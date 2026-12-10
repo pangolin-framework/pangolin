@@ -23,7 +23,7 @@ import TabItem from '@theme/TabItem';
 | **雙模式 API Key 與顯式組合**（`modules/apikey`、`modules/apikey/database`） | 新增 `AuthorityModeIndependentService`／`AuthorityModeCreatorBound`、`NewCreatorAuthority`、`CurrentKey`、`KeyPrincipalID`、`Revalidate` 與 `Store.GetForShare`；移除舊版 `svc.Authorizer(base)`，全面改為 `svc.NewAuthorizer(apikey.AuthorizerConfig{...}) (policy.Authorizer, error)` | 套用 **`4920001_apikey_authority_mode.sql`**；`apikey.Config` 必須明示 `DefaultMode`（啟用 `CreatorBound` 須注入 `CreatorAuthority`）；將 `svc.Authorizer(base)` 改為 `svc.NewAuthorizer(...)` 並處理 `error`；自訂 `apikey.Store` 須補齊 `AuthorityMode` 與 `GetForShare` |
 | **穩定 Policy 組合與統一父層拒絕**（`security/policy`） | 新增 `PrincipalAuthorizer`、`RestrictionChecker` 與 `RulesExplicitlyDenied`；`*policy.GrantAuthorizer` 統一跨 User／Role／Tenant／System 四層父權限顯式拒絕阻擋語意 | 透明 decorator 包裝 `Authorizer` 不再改變授權結果；若原系統依賴 Role／Tenant 層父權限 Deny 不阻擋子權限，請檢視權限設定 |
 | **中立主體資格與活性查詢**（`security/scope`、`tenancy`、`modules/organization`、`modules/identity`） | 新增 `scope.MembershipChecker`（由 `scope.Registry`、`tenancy.Provider`、`organization.Provider`/`Store` 實作）與 `identity.Service.CheckAccountActive` | 純新增 API，零破壞性變更 |
-| **API Key 背景工作委派重驗**（`platform/jobs`、`platform/jobs/database`） | `jobs.Job` 新增非機密 `CredentialID`，`Delegated: true` 原生支援 `Actor.Kind == "service" && CredentialID != ""` 並於 `Enqueue` 核對綁定關係 | 零資料庫遷移；Worker 於 `CheckActor` 與最終 `uow.ReadWrite` 交易內呼叫 `apikey.Service.Revalidate(..., LockRow: true)` |
+| **API Key 背景工作委派重驗**（`platform/jobs`、`platform/jobs/database`、`platform/jobs/postgres`） | `jobs.Job` 新增非機密 `CredentialID`，`Delegated: true` 原生支援 `Actor.Kind == "service" && CredentialID != ""` 並於 `Enqueue` 核對綁定關係 | 零資料庫遷移；Worker 於 `CheckActor` 與最終 `uow.ReadWrite` 交易內呼叫 `apikey.Service.Revalidate(..., LockRow: true)` |
 
 ---
 

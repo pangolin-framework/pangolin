@@ -116,8 +116,29 @@ func TestStoreCheckMembershipInActiveUOWAndNonMemberDenied(t *testing.T) {
 	if _, err := f.store.CheckMembership(staleTxCtx, alice, org.Ref); !errors.Is(err, scope.ErrAuthorityUnavailable) {
 		t.Fatalf("CheckMembership with closed UOW ctx = %v, want ErrAuthorityUnavailable", err)
 	}
-	// Standalone outside UOW still succeeds via BeginReadTx.
+	// Standalone outside UOW still succeeds via BeginReadTx (unauthenticated Verify path).
 	if rev, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil || rev == "" {
 		t.Fatalf("CheckMembership outside UOW = (%q, %v)", rev, err)
+	}
+
+	// P1 #1: Cross-tenant bound scope or cross-tenant ambient identity MUST fail closed with ErrDenied
+	// even when calling Store.CheckMembership directly (bypassing scope.Registry).
+	t2Res := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return worker, "t2", true
+	})
+	t2BoundCtx, err := t2Res.Bind(ctx, scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CheckMembership(t2BoundCtx, alice, org.Ref); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant bound CheckMembership = %v, want ErrDenied", err)
+	}
+	// Cross-tenant ambient identity (even without scope.Current) also fails closed with ErrDenied.
+	fCross := *f.store
+	fCross.options.Identity = func(context.Context) (scope.PrincipalRef, string, bool) {
+		return worker, "t2", true
+	}
+	if _, err := fCross.CheckMembership(ctx, alice, org.Ref); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant identity CheckMembership = %v, want ErrDenied", err)
 	}
 }

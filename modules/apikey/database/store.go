@@ -228,7 +228,11 @@ func (s *Store) Create(ctx context.Context, k apikey.APIKey) error {
 		return err
 	}
 	d := s.Dialect.Effective()
-	permsJSON, _ := json.Marshal(k.Permissions)
+	perms := k.Permissions
+	if perms == nil {
+		perms = []string{}
+	}
+	permsJSON, _ := json.Marshal(perms)
 	q := fmt.Sprintf(
 		"INSERT INTO %s(id, tenant_id, scope_kind, scope_id, name, prefix, secret_hash, prev_secret_hash, prev_expires_at, creator_kind, creator_id, authority_mode, permissions_json, expires_at, expiry_notified_at, revoked_at, revoke_reason, last_used_at, created_at, updated_at) VALUES(%s)",
 		s.table(), d.Placeholders(1, 20),
@@ -280,7 +284,7 @@ func (s *Store) GetForShare(ctx context.Context, target scope.ScopeRef, keyID st
 		"SELECT %s FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s%s",
 		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), suffix,
 	)
-	return scanAPIKey(ex.QueryRow(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
+	return scanAPIKey(ex.QueryRowWrite(ctx, q, target.TenantID, target.Kind, target.ID, keyID))
 }
 
 func (s *Store) FindBySecretHash(ctx context.Context, secretHash string) (apikey.APIKey, error) {

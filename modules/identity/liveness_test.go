@@ -14,10 +14,14 @@ import (
 
 type failingGetAccountStore struct {
 	modid.Store
-	err error
+	err      error
+	tampered *modid.Account
 }
 
 func (f failingGetAccountStore) GetAccount(context.Context, string, string) (modid.Account, error) {
+	if f.tampered != nil {
+		return *f.tampered, nil
+	}
 	return modid.Account{}, f.err
 }
 
@@ -83,6 +87,31 @@ func TestCheckAccountActiveStatesAndFaultIsolation(t *testing.T) {
 	}
 	if err := svc.CheckAccountActive(ctx, "", acc.ID); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("empty tenant CheckAccountActive = %v", err)
+	}
+	// P2 #5: Untrimmed tenantID or accountID fail closed with ErrDenied+ErrInvalid.
+	if err := svc.CheckAccountActive(ctx, " t1 ", acc.ID); !errors.Is(err, scope.ErrDenied) || !errors.Is(err, modid.ErrInvalid) {
+		t.Fatalf("untrimmed tenant CheckAccountActive = %v, want ErrDenied+ErrInvalid", err)
+	}
+	if err := svc.CheckAccountActive(ctx, "t1", " "+acc.ID); !errors.Is(err, scope.ErrDenied) || !errors.Is(err, modid.ErrInvalid) {
+		t.Fatalf("untrimmed account CheckAccountActive = %v, want ErrDenied+ErrInvalid", err)
+	}
+
+	// P2 #5: Store returning an Account with mismatched TenantID or ID fails closed with ErrDenied.
+	wrongTenantAcc := acc
+	wrongTenantAcc.TenantID = "t2"
+	wrongTenantAcc.State = modid.StateActive
+	tamperedSvc, err := modid.NewService(modid.Config{
+		Store:          failingGetAccountStore{Store: memStore, tampered: &wrongTenantAcc},
+		KeyRing:        krMgr,
+		Issuer:         "https://id.pangolin.local",
+		Audience:       "pangolin-api",
+		PasswordParams: modid.PasswordParams{MemoryKiB: 16 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tamperedSvc.CheckAccountActive(ctx, "t1", acc.ID); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("mismatched tenant CheckAccountActive = %v, want ErrDenied", err)
 	}
 
 	// Backend outage propagates raw error WITHOUT scope.ErrDenied so callers distinguish unavailable vs denied.

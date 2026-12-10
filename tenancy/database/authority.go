@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strconv"
+	"strings"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -60,7 +61,7 @@ type stdMembershipRows struct{ *sql.Rows }
 func (r stdMembershipRows) Close() { _ = r.Rows.Close() }
 
 func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant string) (string, error) {
-	if ctx == nil || a.DB == nil || tenant == "" || p.ID == "" || (p.Kind != "user" && p.Kind != "service") {
+	if ctx == nil || a.DB == nil || tenant == "" || strings.TrimSpace(tenant) != tenant || p.ID == "" || strings.TrimSpace(p.ID) != p.ID || (p.Kind != "user" && p.Kind != "service") {
 		return "", scope.ErrDenied
 	}
 	d := a.Dialect.Effective()

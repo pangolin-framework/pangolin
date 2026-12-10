@@ -322,6 +322,14 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 		err    error
 	)
 	if !requireCallerIdentity {
+		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
+			return Snapshot{}, scope.ErrDenied
+		}
+		if s.options.Identity != nil {
+			if _, tenant, ok := s.options.Identity(ctx); ok && tenant != ref.TenantID {
+				return Snapshot{}, scope.ErrDenied
+			}
+		}
 		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == ref.TenantID {
 			if ex, uowErr := dbport.Current(ctx); uowErr == nil {
 				tx = uowAuthTx{ex: ex}

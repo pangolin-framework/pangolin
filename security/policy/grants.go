@@ -655,7 +655,7 @@ func (a *GrantAuthorizer) Authorize(ctx context.Context, permission string) erro
 }
 
 func (a *GrantAuthorizer) prepareEvaluation(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) ([]string, error) {
-	if a == nil || a.Store == nil || ctx == nil || permission == "" || scope.Validate(target) != nil || !validPolicyPrincipal(principal) {
+	if a == nil || a.Store == nil || ctx == nil || permission == "" || strings.TrimSpace(permission) != permission || scope.Validate(target) != nil || !validPolicyPrincipal(principal) {
 		return nil, scope.ErrDenied
 	}
 	if a.Registry != nil {

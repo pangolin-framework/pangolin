@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,7 +23,7 @@ var Migrations embed.FS
 type Authority struct{ Pool *pgxpool.Pool }
 
 func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant string) (string, error) {
-	if ctx == nil || a.Pool == nil || tenant == "" || p.ID == "" || (p.Kind != "user" && p.Kind != "service") {
+	if ctx == nil || a.Pool == nil || tenant == "" || strings.TrimSpace(tenant) != tenant || p.ID == "" || strings.TrimSpace(p.ID) != p.ID || (p.Kind != "user" && p.Kind != "service") {
 		return "", scope.ErrDenied
 	}
 	const query = `SELECT revision FROM pangolin_security.tenant_memberships WHERE tenant_id=$1 AND principal_kind=$2 AND principal_id=$3 AND state='active'`

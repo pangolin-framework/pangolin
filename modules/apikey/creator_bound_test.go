@@ -932,12 +932,16 @@ func (c countingMembership) CheckMembership(ctx context.Context, p scope.Princip
 type faultyLookupStore struct {
 	apikey.Store
 	findErr     error
+	findKey     *apikey.APIKey
 	tamperedKey *apikey.APIKey
 }
 
 func (f faultyLookupStore) FindBySecretHash(ctx context.Context, hash string) (apikey.APIKey, error) {
 	if f.findErr != nil {
 		return apikey.APIKey{}, f.findErr
+	}
+	if f.findKey != nil {
+		return *f.findKey, nil
 	}
 	return f.Store.FindBySecretHash(ctx, hash)
 }
@@ -1102,5 +1106,58 @@ func TestAPIKeyReviewHardeningVerifyCreateRotateAndStoreIntegrity(t *testing.T) 
 	}
 	if _, err := svcTampered.Rotate(adminCtx, fx.ga, issued.Key.ID, time.Hour); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("tampered Store Rotate = %v, want ErrDenied", err)
+	}
+
+	// P1 #2: Verify rejects keys returned with empty ID, untrimmed ID, or invalid Scope
+	// so it can NEVER mint a malformed "apikey:" principal that bypasses KeyPrincipalID.
+	indSecret := "pgak_verify_integrity_secret_12345678901234567890"
+	indHash := apikey.HashSecret(indSecret)
+	for _, tc := range []struct {
+		name string
+		key  apikey.APIKey
+	}{
+		{"empty-id", apikey.APIKey{ID: "", Scope: t1, SecretHash: indHash, AuthorityMode: apikey.AuthorityModeIndependentService}},
+		{"whitespace-id", apikey.APIKey{ID: " ak_1", Scope: t1, SecretHash: indHash, AuthorityMode: apikey.AuthorityModeIndependentService}},
+		{"invalid-scope", apikey.APIKey{ID: "ak_1", Scope: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "mismatch"}, SecretHash: indHash, AuthorityMode: apikey.AuthorityModeIndependentService}},
+	} {
+		kCopy := tc.key
+		badVerifySvc, err := apikey.NewService(apikey.Config{
+			Store:       faultyLookupStore{Store: fx.akStore, findKey: &kCopy},
+			DefaultMode: apikey.AuthorityModeIndependentService,
+			Clock:       fx.clk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := badVerifySvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: indSecret}); !errors.Is(err, secid.ErrUnauthenticated) {
+			t.Fatalf("Verify(%s) = %v, want ErrUnauthenticated", tc.name, err)
+		}
+	}
+
+	// Nit #9: Nil *Service fails closed with ErrInvalid on legacy methods, and RevokeWithReason rejects empty/untrimmed keyID.
+	var nilSvc *apikey.Service
+	if _, err := nilSvc.Create(aliceCtx, fx.ga, apikey.CreateRequest{Name: "x", Permissions: []string{"deployments.read"}}); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nilSvc.Create = %v, want ErrInvalid", err)
+	}
+	if _, err := nilSvc.Rotate(adminCtx, fx.ga, issued.Key.ID, time.Hour); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nilSvc.Rotate = %v, want ErrInvalid", err)
+	}
+	if err := nilSvc.RevokeWithReason(adminCtx, fx.ga, issued.Key.ID, "r"); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nilSvc.RevokeWithReason = %v, want ErrInvalid", err)
+	}
+	if _, err := nilSvc.List(adminCtx, fx.ga); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nilSvc.List = %v, want ErrInvalid", err)
+	}
+	if _, err := nilSvc.ListByCreator(aliceCtx, fx.ga, aliceP); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nilSvc.ListByCreator = %v, want ErrInvalid", err)
+	}
+	if _, err := nilSvc.NotifyExpiring(ctx, t1, time.Hour); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("nilSvc.NotifyExpiring = %v, want ErrInvalid", err)
+	}
+	if err := svc.RevokeWithReason(adminCtx, fx.ga, "", "r"); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("RevokeWithReason empty keyID = %v, want ErrInvalid", err)
+	}
+	if err := svc.RevokeWithReason(adminCtx, fx.ga, " "+issued.Key.ID, "r"); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("RevokeWithReason untrimmed keyID = %v, want ErrInvalid", err)
 	}
 }

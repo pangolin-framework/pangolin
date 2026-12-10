@@ -207,6 +207,14 @@ func TestGrantAuthorizerPrincipalAndRestrictionContracts(t *testing.T) {
 	if err := ga.CheckRestrictions(ctx, t1, scope.PrincipalRef{Kind: "bad", ID: "x"}, "deploy.write"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("bad principal CheckRestrictions = %v", err)
 	}
+	// P2 #7: Untrimmed permission strings fail closed even when Registry is nil.
+	gaNoReg := &GrantAuthorizer{Store: store}
+	if err := gaNoReg.AuthorizePrincipal(ctx, t1, alice, " deploy.write"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("untrimmed perm AuthorizePrincipal (nil Registry) = %v, want ErrDenied", err)
+	}
+	if err := gaNoReg.CheckRestrictions(ctx, t1, keyP, "deploy.write "); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("untrimmed perm CheckRestrictions (nil Registry) = %v, want ErrDenied", err)
+	}
 
 	// Store error propagation in CheckRestrictions (PrincipalRoleIDs, ancestor snapshot, target snapshot).
 	boom := errors.New("store down")

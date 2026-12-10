@@ -1180,7 +1180,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		releaseTx1 := make(chan struct{})
 		tx1Done := make(chan error, 1)
 		go func() {
-			tx1Done <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+			err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				if _, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
 					Target:       tenantRef,
 					KeyID:        lockKeyA.Key.ID,
@@ -1195,6 +1195,11 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 				<-releaseTx1
 				return nil
 			})
+			select {
+			case tx1Locked <- err:
+			default:
+			}
+			tx1Done <- err
 		}()
 		if err := <-tx1Locked; err != nil {
 			close(releaseTx1)
@@ -1249,7 +1254,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		releaseRev := make(chan struct{})
 		revTxDone := make(chan error, 1)
 		go func() {
-			revTxDone <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+			err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				if err := akStore.RevokeWithReason(txCtx, tenantRef, lockKeyB.Key.ID, "barrier-rev", time.Now().UTC()); err != nil {
 					revLocked <- err
 					return err
@@ -1258,6 +1263,11 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 				<-releaseRev
 				return nil
 			})
+			select {
+			case revLocked <- err:
+			default:
+			}
+			revTxDone <- err
 		}()
 		if err := <-revLocked; err != nil {
 			close(releaseRev)
