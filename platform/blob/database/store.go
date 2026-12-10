@@ -5,10 +5,12 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"time"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -56,7 +58,8 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	return &Store{DB: db, Dialect: dialect.Effective()}, nil
 }
 
-func (s *Store) table() string { return s.Dialect.Effective().Table("pangolin_blob", "objects") }
+func (s *Store) table() string       { return s.Dialect.Effective().Table("pangolin_blob", "objects") }
+func (s *Store) quotasTable() string { return s.Dialect.Effective().Table("pangolin_blob", "quotas") }
 
 type sqlRunner interface {
 	exec(ctx context.Context, query string, args ...any) (int64, error)
@@ -81,7 +84,13 @@ type stdRows struct{ *sql.Rows }
 
 func (r stdRows) Close() { _ = r.Rows.Close() }
 
-type dbRunner struct{ db *sql.DB }
+type sqlDBLike interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type dbRunner struct{ db sqlDBLike }
 
 func (r dbRunner) exec(ctx context.Context, q string, args ...any) (int64, error) {
 	res, err := r.db.ExecContext(ctx, q, args...)
@@ -112,29 +121,178 @@ func (s *Store) runner(ctx context.Context) (sqlRunner, error) {
 	return dbRunner{db: s.DB}, nil
 }
 
-func (s *Store) InsertStaged(ctx context.Context, obj blob.Object) error {
-	if ctx == nil || obj.ID == "" || obj.Container == "" {
-		return blob.ErrInvalid
+func (s *Store) withWriteTx(ctx context.Context, fn func(r sqlRunner) error) error {
+	ex, err := dbport.Current(ctx)
+	if err == nil && ex != nil {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return fn(uowRunner{e: ex})
 	}
-	r, err := s.runner(ctx)
+	if err != nil && !errors.Is(err, uow.ErrRequired) {
+		return err
+	}
+	if s.Dialect.Effective().Engine == dbport.EngineSQLite {
+		conn, err := s.DB.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			_ = conn.Close()
+			return err
+		}
+		committed := false
+		defer func() {
+			if committed {
+				return
+			}
+			if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				return
+			}
+			_ = conn.Close()
+		}()
+		if err := fn(dbRunner{db: conn}); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return conn.Close()
+	}
+	//archguard:allow-raw-sql reason=infrastructure blob store atomic quota reservation and state transition outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(dbRunner{db: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) lockQuotaRowWith(ctx context.Context, r sqlRunner, container, tenantID string) error {
 	d := s.Dialect.Effective()
-	var expParam any
-	if obj.ExpiresAt != nil {
-		expParam = dbport.TimestampParam(d, obj.ExpiresAt.UTC())
+	// SQLite serializes write transactions at the database level and does not
+	// support SELECT ... FOR UPDATE syntax. On PostgreSQL and MySQL, acquire the
+	// quotas row lock BEFORE touching objects so every mutation follows a strict
+	// quotas -> objects lock order without AB-BA deadlocks.
+	if d.Engine == dbport.EngineSQLite {
+		return nil
 	}
 	q := fmt.Sprintf(
-		"INSERT INTO %s (id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, expires_at, created_at) VALUES (%s)",
-		s.table(), d.Placeholders(1, 13),
+		"SELECT reserved_bytes FROM %s WHERE container = %s AND tenant_id = %s FOR UPDATE",
+		s.quotasTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	_, err = r.exec(ctx, q,
-		obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID,
-		obj.LogicalName, obj.StorageKey, obj.ContentType, obj.SizeBytes, obj.SHA256,
-		string(obj.State), expParam, dbport.TimestampParam(d, obj.CreatedAt.UTC()),
+	var reserved int64
+	if err := r.queryRow(ctx, q, container, tenantID).Scan(&reserved); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) reserveQuotaWith(ctx context.Context, r sqlRunner, container, tenantID string, sizeBytes, limitBytes int64) error {
+	if sizeBytes < 0 {
+		return blob.ErrInvalid
+	}
+	if limitBytes >= 0 && sizeBytes > limitBytes {
+		return fmt.Errorf("%w: quota limit %d exceeded", blob.ErrQuotaExceeded, limitBytes)
+	}
+	d := s.Dialect.Effective()
+	if sizeBytes == 0 {
+		if limitBytes < 0 {
+			return nil
+		}
+		q := fmt.Sprintf(
+			"SELECT reserved_bytes FROM %s WHERE container = %s AND tenant_id = %s",
+			s.quotasTable(), d.Placeholder(1), d.Placeholder(2),
+		)
+		if d.Engine != dbport.EngineSQLite {
+			q += " FOR UPDATE"
+		}
+		var reserved int64
+		if err := r.queryRow(ctx, q, container, tenantID).Scan(&reserved); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				reserved = 0
+			} else {
+				return err
+			}
+		}
+		if reserved > limitBytes {
+			return fmt.Errorf("%w: quota limit %d exceeded", blob.ErrQuotaExceeded, limitBytes)
+		}
+		return nil
+	}
+	initSQL := d.InsertIgnoreSQL(s.quotasTable(), []string{"container", "tenant_id", "reserved_bytes"})
+	if _, err := r.exec(ctx, initSQL, container, tenantID, int64(0)); err != nil {
+		return err
+	}
+	maxBefore := math.MaxInt64 - sizeBytes
+	if limitBytes >= 0 {
+		maxBefore = limitBytes - sizeBytes
+	}
+	updSQL := fmt.Sprintf(
+		"UPDATE %s SET reserved_bytes = reserved_bytes + %s WHERE container = %s AND tenant_id = %s AND reserved_bytes <= %s",
+		s.quotasTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
+	aff, err := r.exec(ctx, updSQL, sizeBytes, container, tenantID, maxBefore)
+	if err != nil {
+		return err
+	}
+	if aff == 0 {
+		if limitBytes >= 0 {
+			return fmt.Errorf("%w: quota limit %d exceeded", blob.ErrQuotaExceeded, limitBytes)
+		}
+		return blob.ErrQuotaExceeded
+	}
+	return nil
+}
+
+func (s *Store) releaseQuotaWith(ctx context.Context, r sqlRunner, container, tenantID string, sizeBytes int64) error {
+	if sizeBytes <= 0 {
+		return nil
+	}
+	d := s.Dialect.Effective()
+	updSQL := fmt.Sprintf(
+		"UPDATE %s SET reserved_bytes = CASE WHEN reserved_bytes >= %s THEN reserved_bytes - %s ELSE 0 END WHERE container = %s AND tenant_id = %s",
+		s.quotasTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	_, err := r.exec(ctx, updSQL, sizeBytes, sizeBytes, container, tenantID)
 	return err
+}
+
+func (s *Store) ReserveAndInsertStaged(ctx context.Context, obj blob.Object, limitBytes int64) error {
+	if ctx == nil || obj.ID == "" || obj.Container == "" || obj.SizeBytes < 0 {
+		return blob.ErrInvalid
+	}
+	return s.withWriteTx(ctx, func(r sqlRunner) error {
+		if obj.State == blob.StateStaged || obj.State == blob.StateCommitted {
+			if err := s.reserveQuotaWith(ctx, r, obj.Container, obj.TenantID, obj.SizeBytes, limitBytes); err != nil {
+				return err
+			}
+		}
+		d := s.Dialect.Effective()
+		var expParam any
+		if obj.ExpiresAt != nil {
+			expParam = dbport.TimestampParam(d, obj.ExpiresAt.UTC())
+		}
+		q := fmt.Sprintf(
+			"INSERT INTO %s (id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, expires_at, created_at) VALUES (%s)",
+			s.table(), d.Placeholders(1, 13),
+		)
+		_, err := r.exec(ctx, q,
+			obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID,
+			obj.LogicalName, obj.StorageKey, obj.ContentType, obj.SizeBytes, obj.SHA256,
+			string(obj.State), expParam, dbport.TimestampParam(d, obj.CreatedAt.UTC()),
+		)
+		return err
+	})
+}
+
+func (s *Store) InsertStaged(ctx context.Context, obj blob.Object) error {
+	return s.ReserveAndInsertStaged(ctx, obj, -1)
 }
 
 func (s *Store) Commit(ctx context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (blob.Object, error) {
@@ -168,11 +326,7 @@ func (s *Store) Commit(ctx context.Context, id, container, tenantID, scopeKind, 
 	return obj, nil
 }
 
-func (s *Store) Get(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
-	r, err := s.runner(ctx)
-	if err != nil {
-		return blob.Object{}, false, err
-	}
+func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, expires_at, created_at, committed_at FROM %s "+
@@ -190,76 +344,124 @@ func (s *Store) Get(ctx context.Context, id, container, tenantID, scopeKind, sco
 	return obj, true, nil
 }
 
-func (s *Store) MarkDeleting(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, error) {
+func (s *Store) Get(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
 	r, err := s.runner(ctx)
 	if err != nil {
-		return blob.Object{}, err
+		return blob.Object{}, false, err
 	}
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET state = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
-		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-	)
-	_, err = r.exec(ctx, q, string(blob.StateDeleting), id, container, tenantID, scopeKind, scopeID)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	obj, found, err := s.Get(ctx, id, container, tenantID, scopeKind, scopeID)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	if !found {
-		return blob.Object{}, blob.ErrNotFound
-	}
-	return obj, nil
+	return s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+}
+
+func (s *Store) MarkDeleting(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, error) {
+	var out blob.Object
+	err := s.withWriteTx(ctx, func(r sqlRunner) error {
+		if err := s.lockQuotaRowWith(ctx, r, container, tenantID); err != nil {
+			return err
+		}
+		d := s.Dialect.Effective()
+		q := fmt.Sprintf(
+			"UPDATE %s SET state = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state IN (%s, %s)",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
+		)
+		aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, container, tenantID, scopeKind, scopeID, string(blob.StateStaged), string(blob.StateCommitted))
+		if err != nil {
+			return err
+		}
+		obj, found, err := s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return blob.ErrNotFound
+		}
+		if aff > 0 {
+			if err := s.releaseQuotaWith(ctx, r, obj.Container, obj.TenantID, obj.SizeBytes); err != nil {
+				return err
+			}
+		}
+		out = obj
+		return nil
+	})
+	return out, err
 }
 
 // MarkDeletingIfCommitted atomically transitions a blob from StateCommitted to
 // StateDeleting, returning ErrStateConflict if the row is no longer committed.
 func (s *Store) MarkDeletingIfCommitted(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, error) {
-	r, err := s.runner(ctx)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET state = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = %s",
-		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
-	)
-	aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, container, tenantID, scopeKind, scopeID, string(blob.StateCommitted))
-	if err != nil {
-		return blob.Object{}, err
-	}
-	obj, found, err := s.Get(ctx, id, container, tenantID, scopeKind, scopeID)
-	if err != nil {
-		return blob.Object{}, err
-	}
-	if !found {
-		return blob.Object{}, blob.ErrNotFound
-	}
-	if aff == 0 {
-		return blob.Object{}, blob.ErrStateConflict
-	}
-	return obj, nil
+	var out blob.Object
+	err := s.withWriteTx(ctx, func(r sqlRunner) error {
+		if err := s.lockQuotaRowWith(ctx, r, container, tenantID); err != nil {
+			return err
+		}
+		d := s.Dialect.Effective()
+		q := fmt.Sprintf(
+			"UPDATE %s SET state = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = %s",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+		)
+		aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, container, tenantID, scopeKind, scopeID, string(blob.StateCommitted))
+		if err != nil {
+			return err
+		}
+		obj, found, err := s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return blob.ErrNotFound
+		}
+		if aff == 0 {
+			return blob.ErrStateConflict
+		}
+		if err := s.releaseQuotaWith(ctx, r, obj.Container, obj.TenantID, obj.SizeBytes); err != nil {
+			return err
+		}
+		out = obj
+		return nil
+	})
+	return out, err
 }
 
 // ClaimExpiredStaged atomically transitions an expired staged row to
-// StateDeleting before orphan GC deletes physical bytes.
+// StateDeleting and releases its reserved quota before orphan GC deletes physical bytes.
 func (s *Store) ClaimExpiredStaged(ctx context.Context, id string, now time.Time) (bool, error) {
-	r, err := s.runner(ctx)
-	if err != nil {
-		return false, err
-	}
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET state = %s WHERE id = %s AND state = %s AND expires_at IS NOT NULL AND expires_at <= %s",
-		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
-	)
-	aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, string(blob.StateStaged), dbport.TimestampParam(d, now.UTC()))
-	if err != nil {
-		return false, err
-	}
-	return aff > 0, nil
+	var claimed bool
+	err := s.withWriteTx(ctx, func(r sqlRunner) error {
+		d := s.Dialect.Effective()
+		// Non-locking read of immutable owner/size fields first so we can lock
+		// quotas BEFORE locking the objects row (strict quotas -> objects order).
+		var container, tenantID, state string
+		var sizeBytes int64
+		qInfo := fmt.Sprintf("SELECT container, tenant_id, size_bytes, state FROM %s WHERE id = %s", s.table(), d.Placeholder(1))
+		if err := r.queryRow(ctx, qInfo, id).Scan(&container, &tenantID, &sizeBytes, &state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if blob.State(state) != blob.StateStaged {
+			return nil
+		}
+		if err := s.lockQuotaRowWith(ctx, r, container, tenantID); err != nil {
+			return err
+		}
+		q := fmt.Sprintf(
+			"UPDATE %s SET state = %s WHERE id = %s AND state = %s AND expires_at IS NOT NULL AND expires_at <= %s",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, string(blob.StateStaged), dbport.TimestampParam(d, now.UTC()))
+		if err != nil {
+			return err
+		}
+		if aff == 0 {
+			return nil
+		}
+		if err := s.releaseQuotaWith(ctx, r, container, tenantID, sizeBytes); err != nil {
+			return err
+		}
+		claimed = true
+		return nil
+	})
+	return claimed, err
 }
 
 func (s *Store) DeleteRecord(ctx context.Context, id string) error {
@@ -380,4 +582,5 @@ var (
 	_ blob.MetadataStore            = (*Store)(nil)
 	_ blob.CommittedTransitionStore = (*Store)(nil)
 	_ blob.ExpiredStagedClaimStore  = (*Store)(nil)
+	_ blob.QuotaReserveStore        = (*Store)(nil)
 )

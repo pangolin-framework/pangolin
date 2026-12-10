@@ -108,8 +108,121 @@ func TestSQLiteBlobStore(t *testing.T) {
 	_, _ = pgSt.Usage(ctx, "docs", "t1")
 
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(blobdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
+		if entries, err := fs.ReadDir(blobdb.MigrationsFor(eng), "."); err != nil || len(entries) != 3 {
 			t.Fatalf("migrations for %s: %v %v", eng, entries, err)
 		}
+	}
+
+	// Hard Quota atomic reservation, limit enforcement, and idempotent release on MarkDeleting / MarkDeletingIfCommitted / ClaimExpiredStaged.
+	qObj1 := blob.Object{
+		ID: "q1", Container: "qdocs", TenantID: "tq", ScopeKind: "tenant", ScopeID: "tq",
+		LogicalName: "a.bin", StorageKey: "tq/tenant/tq/qdocs/q1", ContentType: "application/octet-stream",
+		SizeBytes: 60, SHA256: "h1", State: blob.StateStaged, ExpiresAt: &exp, CreatedAt: now,
+	}
+	if err := st.ReserveAndInsertStaged(ctx, qObj1, 100); err != nil {
+		t.Fatalf("ReserveAndInsertStaged q1: %v", err)
+	}
+	qObj2 := qObj1
+	qObj2.ID = "q2"
+	qObj2.StorageKey = "tq/tenant/tq/qdocs/q2"
+	if err := st.ReserveAndInsertStaged(ctx, qObj2, 100); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("ReserveAndInsertStaged q2 over limit = %v, want ErrQuotaExceeded", err)
+	}
+	// Single object exceeding limit rejected before touching DB.
+	qBig := qObj2
+	qBig.SizeBytes = 150
+	if err := st.ReserveAndInsertStaged(ctx, qBig, 100); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("ReserveAndInsertStaged qBig = %v, want ErrQuotaExceeded", err)
+	}
+	// MarkDeleting twice is idempotent and releases quota only once.
+	if _, err := st.MarkDeleting(ctx, "q1", "qdocs", "tq", "tenant", "tq"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkDeleting(ctx, "q1", "qdocs", "tq", "tenant", "tq"); err != nil {
+		t.Fatal(err)
+	}
+	// Now 60 bytes fit again!
+	if err := st.ReserveAndInsertStaged(ctx, qObj2, 100); err != nil {
+		t.Fatalf("ReserveAndInsertStaged q2 after release = %v", err)
+	}
+	if _, err := st.Commit(ctx, "q2", "qdocs", "tq", "tenant", "tq", now); err != nil {
+		t.Fatal(err)
+	}
+	// MarkDeletingIfCommitted releases quota cleanly.
+	if _, err := st.MarkDeletingIfCommitted(ctx, "q2", "qdocs", "tq", "tenant", "tq"); err != nil {
+		t.Fatal(err)
+	}
+	qObj3 := qObj1
+	qObj3.ID = "q3"
+	qObj3.StorageKey = "tq/tenant/tq/qdocs/q3"
+	qObj3.SizeBytes = 100
+	if err := st.ReserveAndInsertStaged(ctx, qObj3, 100); err != nil {
+		t.Fatalf("ReserveAndInsertStaged q3 after MarkDeletingIfCommitted = %v", err)
+	}
+	// Negative SizeBytes rejected.
+	qNeg := qObj3
+	qNeg.ID = "qneg"
+	qNeg.SizeBytes = -1
+	if err := st.ReserveAndInsertStaged(ctx, qNeg, 100); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("negative size = %v, want ErrInvalid", err)
+	}
+
+	// Zero-byte staging: safe under MySQL clientFoundRows=false (no no-op UPDATE),
+	// handles unlimited, no-row-yet, within-limit, and already-over-limit quotas.
+	qZeroUnlim := blob.Object{
+		ID: "qz-unlim", Container: "qzero", TenantID: "tz", ScopeKind: "tenant", ScopeID: "tz",
+		LogicalName: "empty.txt", StorageKey: "tz/tenant/tz/qzero/qz-unlim", ContentType: "text/plain",
+		SizeBytes: 0, SHA256: "e3b0", State: blob.StateStaged, ExpiresAt: &exp, CreatedAt: now,
+	}
+	if err := st.ReserveAndInsertStaged(ctx, qZeroUnlim, -1); err != nil {
+		t.Fatalf("zero-byte unlimited = %v", err)
+	}
+	qZeroLim := qZeroUnlim
+	qZeroLim.ID = "qz-lim"
+	qZeroLim.StorageKey = "tz/tenant/tz/qzero/qz-lim"
+	if err := st.ReserveAndInsertStaged(ctx, qZeroLim, 0); err != nil {
+		t.Fatalf("zero-byte with 0 limit on empty quota row = %v", err)
+	}
+	// Already have 100 bytes reserved in qdocs/tq (q3); zero-byte upload with limit 100 succeeds, with limit 50 fails!
+	qZeroExact := qObj3
+	qZeroExact.ID = "qz-exact"
+	qZeroExact.StorageKey = "tq/tenant/tq/qdocs/qz-exact"
+	qZeroExact.SizeBytes = 0
+	if err := st.ReserveAndInsertStaged(ctx, qZeroExact, 100); err != nil {
+		t.Fatalf("zero-byte at exact limit = %v", err)
+	}
+	qZeroOver := qZeroExact
+	qZeroOver.ID = "qz-over"
+	qZeroOver.StorageKey = "tq/tenant/tq/qdocs/qz-over"
+	if err := st.ReserveAndInsertStaged(ctx, qZeroOver, 50); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("zero-byte over lowered limit = %v, want ErrQuotaExceeded", err)
+	}
+
+	// ClaimExpiredStaged edge cases: missing ID, already-committed, not-yet-expired.
+	if ok, err := st.ClaimExpiredStaged(ctx, "no-such-id", now); err != nil || ok {
+		t.Fatalf("ClaimExpiredStaged missing = (%v, %v)", ok, err)
+	}
+	if ok, err := st.ClaimExpiredStaged(ctx, "b1", now); err != nil || ok {
+		t.Fatalf("ClaimExpiredStaged non-staged = (%v, %v)", ok, err)
+	}
+	if ok, err := st.ClaimExpiredStaged(ctx, "q3", now.Add(-time.Minute)); err != nil || ok {
+		t.Fatalf("ClaimExpiredStaged unexpired = (%v, %v)", ok, err)
+	}
+
+	// Exercise non-SQLite dialect SQL branches (SELECT ... FOR UPDATE in lockQuotaRowWith & zero-byte check).
+	_, _ = pgSt.MarkDeleting(ctx, "q3", "qdocs", "tq", "tenant", "tq")
+	_, _ = pgSt.MarkDeletingIfCommitted(ctx, "q3", "qdocs", "tq", "tenant", "tq")
+	_, _ = pgSt.ClaimExpiredStaged(ctx, "q3", now)
+	qZeroPG := qZeroExact
+	qZeroPG.ID = "qz-pg"
+	_ = pgSt.ReserveAndInsertStaged(ctx, qZeroPG, 100)
+
+	// Closed DB exercises withWriteTx Conn/BeginTx error paths cleanly.
+	_ = res.Pool().Close()
+	if err := st.ReserveAndInsertStaged(ctx, qObj1, 100); err == nil {
+		t.Fatal("expected error on closed SQLite DB")
+	}
+	if err := pgSt.ReserveAndInsertStaged(ctx, qObj1, 100); err == nil {
+		t.Fatal("expected error on closed non-SQLite DB")
 	}
 }
