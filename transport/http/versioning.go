@@ -48,6 +48,8 @@ type RouteMeta struct {
 	Description     string
 	OperationID     string
 	Tags            []string
+	SuccessStatus   int               // Optional HTTP success status code (defaults to 200 when <= 0).
+	Responses       map[string]string // Optional status code -> description overrides merged into OpenAPI responses.
 	Deprecated      bool
 	DeprecatedAt    *time.Time
 	SunsetAt        *time.Time
@@ -153,9 +155,74 @@ func cloneRouteMeta(rm RouteMeta) RouteMeta {
 	if rm.Tags != nil {
 		rm.Tags = append([]string(nil), rm.Tags...)
 	}
+	if rm.Responses != nil {
+		cp := make(map[string]string, len(rm.Responses))
+		for k, v := range rm.Responses {
+			cp[k] = v
+		}
+		rm.Responses = cp
+	}
 	rm.DeprecatedAt = cloneTimePtr(rm.DeprecatedAt)
 	rm.SunsetAt = cloneTimePtr(rm.SunsetAt)
 	return rm
+}
+
+var pathTemplateParamRE = regexp.MustCompile(`\{([^{}]+)\}`)
+
+func openAPIPath(fullPath string) string {
+	normalized := pathTemplateParamRE.ReplaceAllStringFunc(fullPath, func(tok string) string {
+		inner := strings.TrimSpace(tok[1 : len(tok)-1])
+		if inner == "$" {
+			return ""
+		}
+		if strings.HasSuffix(inner, "...") {
+			if name := strings.TrimSuffix(inner, "..."); name != "" {
+				return "{" + name + "}"
+			}
+		}
+		return tok
+	})
+	if normalized == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(normalized, "/") {
+		normalized = "/" + normalized
+	}
+	return normalized
+}
+
+func extractPathParameters(fullPath string) []map[string]any {
+	matches := pathTemplateParamRE.FindAllStringSubmatch(fullPath, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	params := make([]map[string]any, 0, len(matches))
+	for _, m := range matches {
+		name := strings.TrimSpace(m[1])
+		// Go 1.22 ServeMux exact-match anchor "{$}" is not a path parameter.
+		if name == "" || name == "$" {
+			continue
+		}
+		name = strings.TrimSuffix(name, "...")
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		params = append(params, map[string]any{
+			"name":     name,
+			"in":       "path",
+			"required": true,
+			"schema":   map[string]any{"type": "string"},
+		})
+	}
+	if len(params) == 0 {
+		return nil
+	}
+	return params
 }
 
 func hasInvalidPatternChars(s string) bool {
@@ -278,16 +345,39 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			doc.XSunset = ver.SunsetAt.UTC().Format(http.TimeFormat)
 		}
 		for _, rt := range r.Routes(ver.Name) {
-			if doc.Paths[rt.FullPath] == nil {
-				doc.Paths[rt.FullPath] = map[string]any{}
+			oaPath := openAPIPath(rt.FullPath)
+			if doc.Paths[oaPath] == nil {
+				doc.Paths[oaPath] = map[string]any{}
+			}
+			successCode := rt.Meta.SuccessStatus
+			if successCode <= 0 {
+				successCode = http.StatusOK
+			}
+			successDesc := http.StatusText(successCode)
+			if successDesc == "" {
+				successDesc = "Success"
+			}
+			responses := map[string]any{
+				strconv.Itoa(successCode): map[string]any{"description": successDesc},
+				"400":                     map[string]any{"description": "Bad Request"},
+				"401":                     map[string]any{"description": "Unauthorized"},
+				"403":                     map[string]any{"description": "Forbidden"},
+			}
+			for code, desc := range rt.Meta.Responses {
+				code = strings.TrimSpace(code)
+				if code == "" {
+					continue
+				}
+				if strings.TrimSpace(desc) == "" {
+					desc = "Response"
+				}
+				responses[code] = map[string]any{"description": desc}
 			}
 			op := map[string]any{
-				"responses": map[string]any{
-					"200": map[string]any{"description": "OK"},
-					"400": map[string]any{"description": "Bad Request"},
-					"401": map[string]any{"description": "Unauthorized"},
-					"403": map[string]any{"description": "Forbidden"},
-				},
+				"responses": responses,
+			}
+			if params := extractPathParameters(rt.FullPath); len(params) > 0 {
+				op["parameters"] = params
 			}
 			if rt.Meta.Summary != "" {
 				op["summary"] = rt.Meta.Summary
@@ -308,7 +398,7 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			if sunset != nil {
 				op["x-sunset"] = sunset.UTC().Format(http.TimeFormat)
 			}
-			doc.Paths[rt.FullPath][strings.ToLower(rt.Method)] = op
+			doc.Paths[oaPath][strings.ToLower(rt.Method)] = op
 		}
 		docs[ver.Name] = doc
 	}

@@ -448,4 +448,45 @@ func usePool() { _, _ = openPool(nil, "") }
 			t.Fatalf("unexpected layer/db counts: %+v (%v)", counts, violations)
 		}
 	})
+
+	t.Run("R19_QueryRowContextAndIsNotNullSoftDeleteEscape", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "go.mod", "module example.com/sd\n\ngo 1.27\n")
+		write(t, root, "repo/orders.go", `package repo
+import (
+	"context"
+	"database/sql"
+)
+func missingOnQueryRowContext(ctx context.Context, db *sql.DB, id string) {
+	_ = db.QueryRowContext(ctx, "SELECT id FROM orders WHERE id = $1", id)
+}
+func deletedOnlyWithoutEscape(ctx context.Context, db *sql.DB) {
+	_, _ = db.QueryContext(ctx, "SELECT id FROM orders WHERE deleted_at IS NOT NULL")
+}
+func deletedOnlyWithEscape(ctx context.Context, db *sql.DB) {
+	//archguard:allow-soft-delete-escape reason=admin recycle bin inspection
+	_, _ = db.QueryContext(ctx, "SELECT id FROM orders WHERE deleted_at IS NOT NULL")
+}
+func safeQueryRowContext(ctx context.Context, db *sql.DB, id string) {
+	_ = db.QueryRowContext(ctx, "SELECT id FROM orders WHERE id = $1 AND deleted_at IS NULL", id)
+}
+`)
+		violations, err := archguard.Check(archguard.Config{
+			RootDir:          root,
+			SoftDeleteTables: []string{"orders"},
+			SoftDeleteColumn: "deleted_at",
+		})
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		sdCount := 0
+		for _, v := range violations {
+			if v.Rule == "DATAFILTER_SOFT_DELETE_ESCAPE" {
+				sdCount++
+			}
+		}
+		if sdCount != 2 {
+			t.Fatalf("R-19 expected 2 DATAFILTER_SOFT_DELETE_ESCAPE (QueryRowContext + IS NOT NULL), got %d (%v)", sdCount, violations)
+		}
+	})
 }
