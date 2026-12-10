@@ -28,6 +28,7 @@ type fakeEvent struct {
 type Fake struct {
 	mu       sync.Mutex
 	now      time.Time
+	setGen   uint64
 	nextID   uint64
 	events   []*fakeEvent
 	waiterCh chan struct{}
@@ -65,37 +66,48 @@ func (f *Fake) Now() time.Time {
 func (f *Fake) Set(t time.Time) {
 	target := t.UTC()
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	if !target.After(f.now) {
 		f.now = target
-		f.mu.Unlock()
+		f.setGen++
 		return
 	}
 	f.advanceLocked(target)
-	f.mu.Unlock()
 }
 
 // Advance moves the virtual clock forward by d (ignoring non-positive d),
 // firing due timers, tickers, and AfterFunc callbacks in chronological order,
-// and returns the new virtual UTC time.
+// and returns the new virtual UTC time. Forward Advance calls never regress
+// virtual time even if an AfterFunc callback or concurrent goroutine advances
+// the clock further.
 func (f *Fake) Advance(d time.Duration) time.Time {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	if d <= 0 {
-		cur := f.now
-		f.mu.Unlock()
-		return cur
+		return f.now
 	}
 	target := f.now.Add(d)
 	f.advanceLocked(target)
-	cur := f.now
+	return f.now
+}
+
+func (f *Fake) invokeCallbackLocked(cb func()) {
 	f.mu.Unlock()
-	return cur
+	defer f.mu.Lock()
+	cb()
 }
 
 func (f *Fake) advanceLocked(target time.Time) {
+	startGen := f.setGen
 	for {
+		if f.setGen != startGen || f.now.After(target) {
+			return
+		}
 		ev := f.earliestDueLocked(target)
 		if ev == nil {
-			f.now = target
+			if target.After(f.now) {
+				f.now = target
+			}
 			return
 		}
 		fireAt := ev.deadline
@@ -126,10 +138,7 @@ func (f *Fake) advanceLocked(target time.Time) {
 		ev.active = false
 		f.removeEventLocked(ev)
 		if ev.fn != nil {
-			cb := ev.fn
-			f.mu.Unlock()
-			cb()
-			f.mu.Lock()
+			f.invokeCallbackLocked(ev.fn)
 			continue
 		}
 		select {
@@ -345,12 +354,23 @@ func (t *fakeTimer) C() <-chan time.Time {
 	return t.ev.ch
 }
 
+func drainChannel(ch chan time.Time) {
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	default:
+	}
+}
+
 func (t *fakeTimer) Stop() bool {
 	t.fake.mu.Lock()
 	defer t.fake.mu.Unlock()
 	wasActive := t.ev.active
 	t.ev.active = false
 	t.fake.removeEventLocked(t.ev)
+	drainChannel(t.ev.ch)
 	return wasActive
 }
 
@@ -362,6 +382,7 @@ func (t *fakeTimer) Reset(d time.Duration) bool {
 		t.ev.active = false
 		t.fake.removeEventLocked(t.ev)
 	}
+	drainChannel(t.ev.ch)
 	if d <= 0 {
 		if t.ev.fn != nil {
 			go t.ev.fn()
@@ -392,6 +413,7 @@ func (t *fakeTicker) Stop() {
 	defer t.fake.mu.Unlock()
 	t.ev.active = false
 	t.fake.removeEventLocked(t.ev)
+	drainChannel(t.ev.ch)
 }
 
 func (t *fakeTicker) Reset(d time.Duration) {
@@ -404,6 +426,7 @@ func (t *fakeTicker) Reset(d time.Duration) {
 		t.ev.active = false
 		t.fake.removeEventLocked(t.ev)
 	}
+	drainChannel(t.ev.ch)
 	t.ev.period = d
 	t.ev.deadline = t.fake.now.Add(d)
 	t.fake.addEventLocked(t.ev)

@@ -180,6 +180,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_audit_archives",
 			"pangolin_audit_chain_links",
 			"pangolin_audit_chain_heads",
+			"pangolin_blob_quotas",
 			"pangolin_blob_objects",
 			"pangolin_features_tenant_overrides",
 			"pangolin_features_tenant_editions",

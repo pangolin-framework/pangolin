@@ -109,11 +109,26 @@ func TestSQLiteWebhookStore(t *testing.T) {
 	if err != nil || len(claimed2) != 0 {
 		t.Fatalf("second claim during lease expected empty: %+v %v", claimed2, err)
 	}
-	// Stale lease token update does NOT overwrite claimed delivery.
+	// Stale lease token update MUST return ErrLeaseLost and NOT overwrite claimed delivery (R-05).
 	stale := claimed[0]
 	stale.LeaseToken = "wrong-token"
 	stale.Status = webhook.DeliveryDead
-	_ = st.UpdateDelivery(ctx, stale)
+	if err := st.UpdateDelivery(ctx, stale); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("stale UpdateDelivery = %v, want ErrLeaseLost", err)
+	}
+	// RenewDeliveryLease validation, success, and stale/expired failure (R-07).
+	if err := st.RenewDeliveryLease(ctx, "", "tok", now, now.Add(time.Minute)); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("empty RenewDeliveryLease = %v, want ErrInvalid", err)
+	}
+	if err := st.RenewDeliveryLease(ctx, claimed[0].ID, "wrong-token", now.Add(2*time.Second), now.Add(2*time.Minute)); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("stale RenewDeliveryLease = %v, want ErrLeaseLost", err)
+	}
+	if err := st.RenewDeliveryLease(ctx, claimed[0].ID, claimed[0].LeaseToken, now.Add(2*time.Minute), now.Add(3*time.Minute)); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("expired RenewDeliveryLease = %v, want ErrLeaseLost", err)
+	}
+	if err := st.RenewDeliveryLease(ctx, claimed[0].ID, claimed[0].LeaseToken, now.Add(2*time.Second), now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("valid RenewDeliveryLease = %v", err)
+	}
 	// Matching lease token updates cleanly and clears lease.
 	del = claimed[0]
 	del.Status = webhook.DeliverySucceeded
@@ -121,11 +136,16 @@ func TestSQLiteWebhookStore(t *testing.T) {
 	if err := st.UpdateDelivery(ctx, del); err != nil {
 		t.Fatal(err)
 	}
-	// UpdateDelivery without LeaseToken also works cleanly.
+	// UpdateDelivery without LeaseToken also works cleanly, and missing ID returns ErrNotFound.
 	delNoLease := del
 	delNoLease.LeaseToken = ""
 	if err := st.UpdateDelivery(ctx, delNoLease); err != nil {
 		t.Fatal(err)
+	}
+	missingDel := delNoLease
+	missingDel.ID = "does-not-exist"
+	if err := st.UpdateDelivery(ctx, missingDel); !errors.Is(err, webhook.ErrNotFound) {
+		t.Fatalf("missing UpdateDelivery = %v, want ErrNotFound", err)
 	}
 	// ClaimDueDeliveries with limit <= 0 defaults cleanly.
 	if _, err := st.ClaimDueDeliveries(ctx, now, now.Add(time.Minute), 0); err != nil {
@@ -343,11 +363,86 @@ func TestSQLiteConcurrentClaimDueDeliveries(t *testing.T) {
 			t.Fatalf("delivery %s claimed %d times", id, n)
 		}
 	}
+	// Exercise MarkDeliveryDeadIfPending & RenewDeliveryLease edge cases.
+	res2, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "wh-cond.db"), MaxOpen: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Pool().Close()
+	d2 := res2.Dialect()
+	r2, _ := migration.New(res2.Pool(), d2, migration.JoinFS(map[string]fs.FS{"wh": whdb.MigrationsFor(d2.Engine)}), 4700001, 5000000)
+	if err := r2.Apply(ctx, []migration.ModuleMigrations{{Module: "wh", Directory: "wh"}}); err != nil {
+		t.Fatal(err)
+	}
+	st2, _ := whdb.NewStore(res2.Pool(), d2)
+	_ = st2.CreateSubscription(ctx, sub)
+	dCond := webhook.Delivery{
+		ID: "d-cond", SubscriptionID: "s-conc", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		EventName: "a.b", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+		Attempts: 1, NextAttemptAt: now, CreatedAt: now,
+	}
+	if err := st2.EnqueueDelivery(ctx, dCond); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.MarkDeliveryDeadIfPending(ctx, "", 1, now); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("MarkDeliveryDeadIfPending empty id = %v", err)
+	}
+	// Claimed delivery MUST NOT be overwritten by MarkDeliveryDeadIfPending!
+	claimedCond, err := st2.ClaimDueDeliveries(ctx, now.Add(time.Second), now.Add(time.Minute), 1)
+	if err != nil || len(claimedCond) != 1 {
+		t.Fatalf("claim d-cond: %v %v", claimedCond, err)
+	}
+	if err := st2.MarkDeliveryDeadIfPending(ctx, "d-cond", 1, now); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("MarkDeliveryDeadIfPending while leased = %v, want ErrLeaseLost", err)
+	}
+	// RenewDeliveryLease validation & error cases.
+	if err := st2.RenewDeliveryLease(ctx, "", "tok", now, now.Add(time.Minute)); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("RenewDeliveryLease empty id = %v", err)
+	}
+	if err := st2.RenewDeliveryLease(ctx, "d-cond", claimedCond[0].LeaseToken, now.Add(time.Minute), now); !errors.Is(err, webhook.ErrInvalid) {
+		t.Fatalf("RenewDeliveryLease leaseUntil<=now = %v, want ErrInvalid", err)
+	}
+	if err := st2.RenewDeliveryLease(ctx, "missing", "tok", now, now.Add(time.Minute)); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("RenewDeliveryLease missing = %v, want ErrLeaseLost", err)
+	}
+	if err := st2.RenewDeliveryLease(ctx, "d-cond", "wrong-tok", now, now.Add(time.Minute)); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("RenewDeliveryLease wrong token = %v, want ErrLeaseLost", err)
+	}
+	if err := st2.RenewDeliveryLease(ctx, "d-cond", claimedCond[0].LeaseToken, now.Add(2*time.Minute), now.Add(3*time.Minute)); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("RenewDeliveryLease expired = %v, want ErrLeaseLost", err)
+	}
+	if err := st2.RenewDeliveryLease(ctx, "d-cond", claimedCond[0].LeaseToken, now.Add(10*time.Second), now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RenewDeliveryLease valid = %v", err)
+	}
+	// Release lease (status pending, attempts=1), wrong attempts -> ErrLeaseLost, matching attempts -> DeliveryDead!
+	rel := claimedCond[0]
+	rel.Attempts = 1
+	rel.Status = webhook.DeliveryPending
+	if err := st2.UpdateDelivery(ctx, rel); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.MarkDeliveryDeadIfPending(ctx, "d-cond", 2, now); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("MarkDeliveryDeadIfPending wrong attempts = %v, want ErrLeaseLost", err)
+	}
+	if err := st2.MarkDeliveryDeadIfPending(ctx, "d-cond", 1, now); err != nil {
+		t.Fatalf("MarkDeliveryDeadIfPending matching = %v", err)
+	}
+	// Already dead -> ErrLeaseLost.
+	if err := st2.MarkDeliveryDeadIfPending(ctx, "d-cond", 1, now); !errors.Is(err, webhook.ErrLeaseLost) {
+		t.Fatalf("MarkDeliveryDeadIfPending already dead = %v, want ErrLeaseLost", err)
+	}
+
 	// Exercise SQLite withWriteTx rollback path when inner query fails on dropped table.
 	if _, err := res.Pool().ExecContext(ctx, "DROP TABLE pangolin_webhook_deliveries"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimDueDeliveries(ctx, now, now.Add(time.Minute), 5); err == nil {
 		t.Fatal("expected error after table drop")
+	}
+	if err := st.MarkDeliveryDeadIfPending(ctx, "d-cond", 1, now); err == nil {
+		t.Fatal("expected MarkDeliveryDeadIfPending error after table drop")
+	}
+	if err := st.RenewDeliveryLease(ctx, "d-cond", "tok", now, now.Add(time.Minute)); err == nil {
+		t.Fatal("expected RenewDeliveryLease error after table drop")
 	}
 }

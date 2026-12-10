@@ -710,3 +710,129 @@ func TestRedisLockerWithDeterministicClock(t *testing.T) {
 		t.Fatalf("Renew ExpiresAt = %v, want %v", lease.ExpiresAt(), want)
 	}
 }
+
+func TestRedisLeaseRenewReleaseSerializedAndConservativeExpiry(t *testing.T) {
+	fk := clock.NewFake(clock.SentinelTime)
+	fc := newFakeRedis()
+
+	renewStarted := make(chan struct{})
+	releaseRenew := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+	lockVal := ""
+	var fence int64
+
+	fc.scriptFn = func(sha string, _ []string, args []any) (any, error) {
+		switch sha {
+		case scriptLockAcquire.Hash():
+			mu.Lock()
+			lockVal = args[0].(string)
+			fence++
+			f := fence
+			mu.Unlock()
+			// Simulate 2s network delay during Acquire: ExpiresAt must use pre-RPC start!
+			fk.Advance(2 * time.Second)
+			return f, nil
+		case scriptLockRenew.Hash():
+			mu.Lock()
+			order = append(order, "renew-start")
+			ok := lockVal == args[0].(string)
+			mu.Unlock()
+			close(renewStarted)
+			<-releaseRenew
+			// Simulate 5s network delay during Renew: ExpiresAt must use pre-RPC start!
+			fk.Advance(5 * time.Second)
+			mu.Lock()
+			order = append(order, "renew-end")
+			mu.Unlock()
+			if ok {
+				return int64(1), nil
+			}
+			return int64(0), nil
+		case scriptLockRelease.Hash():
+			mu.Lock()
+			defer mu.Unlock()
+			order = append(order, "release")
+			if lockVal == args[0].(string) {
+				lockVal = ""
+				return int64(1), nil
+			}
+			return int64(0), nil
+		default:
+			return int64(0), nil
+		}
+	}
+
+	lkr, err := NewLocker(fc, WithClock(fk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	lease, err := lkr.Acquire(ctx, "job:r12", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-RPC start was T+0, so ExpiresAt MUST be T+10s (NOT T+12s!).
+	if want := clock.SentinelTime.Add(10 * time.Second); !lease.ExpiresAt().Equal(want) {
+		t.Fatalf("Acquire ExpiresAt = %v, want conservative %v", lease.ExpiresAt(), want)
+	}
+
+	// Now clock is T+2s. Start Renew(30s) and concurrently call Release:
+	// opMu MUST serialize Release strictly AFTER Renew finishes (so no stale post-release overwrite).
+	var wg sync.WaitGroup
+	var renewErr, releaseErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		renewErr = lease.Renew(ctx, 30*time.Second)
+	}()
+	<-renewStarted
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		releaseErr = lease.Release(ctx)
+	}()
+	// Yield briefly so Release attempts opMu.Lock while Renew holds it.
+	runtime.Gosched()
+	close(releaseRenew)
+	wg.Wait()
+	<-releaseDone
+
+	if renewErr != nil || releaseErr != nil {
+		t.Fatalf("renewErr=%v releaseErr=%v", renewErr, releaseErr)
+	}
+	// Renew started at T+2s -> conservative ExpiresAt MUST be T+32s (NOT T+37s!).
+	if want := clock.SentinelTime.Add(32 * time.Second); !lease.ExpiresAt().Equal(want) {
+		t.Fatalf("Renew ExpiresAt = %v, want conservative %v", lease.ExpiresAt(), want)
+	}
+	// Script execution order MUST be renew-start -> renew-end -> release (serialized!).
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	if len(gotOrder) != 3 || gotOrder[0] != "renew-start" || gotOrder[1] != "renew-end" || gotOrder[2] != "release" {
+		t.Fatalf("Renew/Release were not serialized: order=%v", gotOrder)
+	}
+	// Any subsequent Renew after Release returns ErrLeaseLost.
+	if err := lease.Renew(ctx, 10*time.Second); !errors.Is(err, lock.ErrLeaseLost) {
+		t.Fatalf("Renew after Release = %v, want ErrLeaseLost", err)
+	}
+
+	// Round 1 P3: Fractional ms TTL aligns ExpiresAt conservatively to Redis ms precision.
+	fk2 := clock.NewFake(clock.SentinelTime)
+	fc2 := newFakeRedis()
+	fc2.scriptFn = func(_ string, _ []string, _ []any) (any, error) { return int64(1), nil }
+	lkr2, _ := NewLocker(fc2, WithClock(fk2))
+	lFrac, err := lkr2.Acquire(ctx, "job:frac", 1500*time.Microsecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := clock.SentinelTime.Add(time.Millisecond); !lFrac.ExpiresAt().Equal(want) {
+		t.Fatalf("1500us TTL ExpiresAt = %v, want conservative ms %v", lFrac.ExpiresAt(), want)
+	}
+	if err := lFrac.Renew(ctx, 500*time.Microsecond); err != nil {
+		t.Fatal(err)
+	}
+	if want := clock.SentinelTime.Add(500 * time.Microsecond); !lFrac.ExpiresAt().Equal(want) {
+		t.Fatalf("500us sub-ms Renew ExpiresAt = %v, want %v", lFrac.ExpiresAt(), want)
+	}
+}

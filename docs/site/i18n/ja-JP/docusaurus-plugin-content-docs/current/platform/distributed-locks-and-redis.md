@@ -48,7 +48,7 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 `platform/lock` は中立 `Locker`／`Lease` ポートを定義し、取得ごとに単調増加する `FencingToken()`、`AcquireWait`、`StartAutoRenew` を提供します：
 
 - 単一ノード／テスト：`lock.NewMemory()`
-- PostgreSQL：`platform/lock/postgres`（リースごとに専用 `*sql.Conn` で `pg_try_advisory_lock` を保持し、オプションの `TableFencing` に対応）
+- PostgreSQL：`platform/lock/postgres`（リースごとに専用 `*sql.Conn` で `pg_try_advisory_lock` を保持；既定の `FencingToken()` カウンタは単一インスタンス限定のため、**複数ノード／再起動を跨ぐ古い書き込み防止には `postgres.WithFencingSource(postgres.TableFencing(...))` の注入が必須**）
 - Redis 複数ノード：`platform/cache/redis`（Cluster Hash Tag 付き Lua スクリプトで原子取得・延長・解放と単調増加 Fencing Token を実現）
 
 ```go

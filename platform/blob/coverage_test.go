@@ -43,6 +43,15 @@ func (f failingMetaStore) InsertStaged(ctx context.Context, o blob.Object) error
 	}
 	return f.MemoryMetadataStore.InsertStaged(ctx, o)
 }
+func (f failingMetaStore) ReserveAndInsertStaged(ctx context.Context, o blob.Object, limitBytes int64) error {
+	if f.usageErr != nil {
+		return f.usageErr
+	}
+	if f.insertErr != nil {
+		return f.insertErr
+	}
+	return f.MemoryMetadataStore.ReserveAndInsertStaged(ctx, o, limitBytes)
+}
 func (f failingMetaStore) ListOrphans(ctx context.Context, now time.Time, limit int) ([]blob.Object, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -180,7 +189,8 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	if _, err := cpf.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
-	// Quota error propagation.
+	// Quota error propagation (both QuotaReserveStore and legacy MetadataStore fallback).
+	type plainMetaOnly struct{ blob.MetadataStore }
 	regQFail, _ := blob.NewRegistry(memProv, blob.NewMemoryMetadataStore(), blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
 		return 0, boom
 	}))
@@ -188,6 +198,27 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	cq, _ := regQFail.Container("q")
 	if _, err := cq.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
 		t.Fatal(err)
+	}
+	regLegacyUsageErr, _ := blob.NewRegistry(memProv, plainMetaOnly{MetadataStore: failingMetaStore{MemoryMetadataStore: blob.NewMemoryMetadataStore(), usageErr: boom}}, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
+		return 100, nil
+	}))
+	_ = regLegacyUsageErr.Register(blob.ContainerConfig{Name: "ql", QuotaFeature: "f"})
+	cql, _ := regLegacyUsageErr.Container("ql")
+	if _, err := cql.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
+		t.Fatalf("legacy usageErr = %v, want boom", err)
+	}
+	regLegacyQuota, _ := blob.NewRegistry(memProv, plainMetaOnly{MetadataStore: blob.NewMemoryMetadataStore()}, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
+		return 2, nil
+	}))
+	_ = regLegacyQuota.Register(blob.ContainerConfig{Name: "ql2", QuotaFeature: "f"})
+	cql2, _ := regLegacyQuota.Container("ql2")
+	if _, err := cql2.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, blob.ErrQuotaExceeded) {
+		t.Fatalf("legacy quota = %v, want ErrQuotaExceeded", err)
+	}
+	regLegacyInsErr, _ := blob.NewRegistry(memProv, plainMetaOnly{MetadataStore: failingMetaStore{MemoryMetadataStore: blob.NewMemoryMetadataStore(), insertErr: boom}})
+	cqli, _ := regLegacyInsErr.Container("ql3")
+	if _, err := cqli.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
+		t.Fatalf("legacy insertErr = %v, want boom", err)
 	}
 	// GC error counting when provider.Delete or store.DeleteRecord fails.
 	gcMeta := blob.NewMemoryMetadataStore()

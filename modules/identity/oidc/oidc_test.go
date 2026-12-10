@@ -242,10 +242,11 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 	if err != nil || cb.Status != oidc.CallbackUnbound || cb.LinkTicket == "" {
 		t.Fatalf("HandleCallback(unbound) = (%+v, %v)", cb, err)
 	}
-	tokens, acc, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb.LinkTicket, "alice_oidc", "127.0.0.1", "test")
-	if err != nil || tokens.AccessToken == "" {
-		t.Fatalf("CompleteUnboundCreate = (%+v, %v)", tokens, err)
+	created, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb.LinkTicket, "alice_oidc", "127.0.0.1", "test")
+	if err != nil || created.Status != oidc.CreateAuthenticated || created.Tokens == nil || created.Tokens.AccessToken == "" {
+		t.Fatalf("CompleteUnboundCreate = (%+v, %v)", created, err)
 	}
+	acc := created.Account
 	roles, _ := roleStore.PrincipalRoleIDs(ctx, t1Ref, scope.PrincipalRef{Kind: "user", ID: acc.ID})
 	if !slices.Equal(roles, []string{"role-lead", "role-reader"}) {
 		t.Fatalf("synced roles = %v, want [role-lead role-reader]", roles)

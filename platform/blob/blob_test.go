@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,5 +206,149 @@ func TestBlobContainersTwoPhaseQuotaAndOrphanGC(t *testing.T) {
 	// Path traversal rejected by local provider.
 	if err := localProv.Put(context.Background(), "../escape.txt", bytes.NewBufferString("x"), 1, "text/plain"); !errors.Is(err, blob.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid on path traversal, got %v", err)
+	}
+}
+
+type failingPutProvider struct {
+	*blob.MemoryProvider
+	failPut atomic.Bool
+	delErr  error
+}
+
+func (p *failingPutProvider) Put(ctx context.Context, key string, r io.Reader, n int64, ct string) error {
+	if p.failPut.Load() {
+		// Simulate partial write + crash/network failure.
+		_ = p.MemoryProvider.Put(ctx, key, bytes.NewReader([]byte("partial")), 7, ct)
+		return errors.New("provider put interrupted")
+	}
+	return p.MemoryProvider.Put(ctx, key, r, n, ct)
+}
+
+func (p *failingPutProvider) Delete(ctx context.Context, key string) error {
+	if p.delErr != nil {
+		return p.delErr
+	}
+	return p.MemoryProvider.Delete(ctx, key)
+}
+
+func TestBlobHardQuotaConcurrencyAndStageFailureCleanup(t *testing.T) {
+	ctx := context.Background()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "blob_hard_quota.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	d := res.Dialect()
+	r, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"blob": blobdb.MigrationsFor(d.Engine),
+	}), 4700003, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Apply(ctx, []migration.ModuleMigrations{{Module: "blob", Directory: "blob"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := blobdb.NewStore(res.Pool(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fk := clock.NewFake(clock.SentinelTime)
+	prov := &failingPutProvider{MemoryProvider: blob.NewMemoryProvider()}
+	reg, err := blob.NewRegistry(prov, st,
+		blob.WithClock(fk),
+		blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) { return 100, nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(blob.ContainerConfig{
+		Name:         "docs",
+		QuotaFeature: "storage.bytes",
+		StagingTTL:   time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := reg.Container("docs")
+	ctxT1 := tenantScope(t, "t1")
+
+	// 1. R-08: 8 concurrent 60-byte uploads against 100-byte hard quota -> STRICTLY 1 succeeds, 7 fail with ErrQuotaExceeded!
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var okCount, quotaCount atomic.Int32
+	payload := bytes.Repeat([]byte("a"), 60)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, err := c.Stage(ctxT1, "f.bin", "application/octet-stream", bytes.NewReader(payload))
+			if err == nil {
+				okCount.Add(1)
+			} else if errors.Is(err, blob.ErrQuotaExceeded) {
+				quotaCount.Add(1)
+			} else {
+				t.Errorf("worker %d unexpected err: %v", idx, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() != 1 || quotaCount.Load() != 7 {
+		t.Fatalf("R-08 hard quota violated: ok=%d quotaErr=%d", okCount.Load(), quotaCount.Load())
+	}
+	u, _ := c.Usage(ctxT1)
+	if u.StagedBytes != 60 {
+		t.Fatalf("expected StagedBytes=60, got %+v", u)
+	}
+
+	// 2. R-09: Provider.Put failure immediately cleans up metadata, releases quota, and deletes partial physical object!
+	fk.Advance(2 * time.Minute)
+	if rep, err := reg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 1 {
+		t.Fatalf("GC before R-09 failed: %+v %v", rep, err)
+	}
+	prov.failPut.Store(true)
+	if _, err := c.Stage(ctxT1, "crash.bin", "application/octet-stream", bytes.NewReader(payload)); err == nil {
+		t.Fatal("expected Stage error on Put failure")
+	}
+	prov.failPut.Store(false)
+	// Quota was released cleanly, so a full 100-byte upload succeeds immediately!
+	if _, err := c.Stage(ctxT1, "full.bin", "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("b"), 100))); err != nil {
+		t.Fatalf("quota was not released after Put failure: %v", err)
+	}
+
+	// 3. Round 1 P1 #1: When Provider.Put AND Provider.Delete both fail transiently,
+	// Stage MUST release quota (MarkDeleting) while RETAINING the StateDeleting DB
+	// record so CollectOrphans can later retry physical deletion.
+	fk.Advance(2 * time.Minute)
+	if rep, err := reg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 1 {
+		t.Fatalf("GC before P1#1 failed: %+v %v", rep, err)
+	}
+	prov.failPut.Store(true)
+	prov.delErr = errors.New("storage delete transient failure")
+	if _, err := c.Stage(ctxT1, "orphan.bin", "application/octet-stream", bytes.NewReader(payload)); err == nil {
+		t.Fatal("expected Stage error on Put failure")
+	}
+	// Quota was released, AND the StateDeleting row remains tracked for GC!
+	orphans, err := st.ListOrphans(ctx, fk.Now(), 10)
+	if err != nil || len(orphans) != 1 || orphans[0].State != blob.StateDeleting {
+		t.Fatalf("expected 1 retained StateDeleting record for GC retry, got orphans=%+v err=%v", orphans, err)
+	}
+	// Once storage recovers, CollectOrphans deletes the physical object and DB record!
+	prov.failPut.Store(false)
+	prov.delErr = nil
+	if rep, err := reg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 1 {
+		t.Fatalf("CollectOrphans retry after transient Delete error failed: %+v %v", rep, err)
+	}
+	if left, _ := st.ListOrphans(ctx, fk.Now(), 10); len(left) != 0 {
+		t.Fatalf("expected 0 orphans after GC retry, got %+v", left)
+	}
+	// When Provider.Delete returns ErrNotFound, Stage removes the DB record immediately.
+	prov.failPut.Store(true)
+	prov.delErr = blob.ErrNotFound
+	if _, err := c.Stage(ctxT1, "notfound.bin", "application/octet-stream", bytes.NewReader(payload)); err == nil {
+		t.Fatal("expected Stage error on Put failure")
+	}
+	if left, _ := st.ListOrphans(ctx, fk.Now(), 10); len(left) != 0 {
+		t.Fatalf("ErrNotFound on Delete should remove DB record immediately, got %+v", left)
 	}
 }

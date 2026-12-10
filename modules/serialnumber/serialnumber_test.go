@@ -1392,9 +1392,9 @@ func TestV051SecurityAndCorrectnessFixes(t *testing.T) {
 	_, _ = tornStore.inner.Put(ctxT1, settings.Layer{}, "SerialNumber:Dispensers:t1:Segments", json.RawMessage(`[{"type":"disk","kind":"digit"}]`))
 	_, _ = tornStore.inner.Put(ctxT1, settings.Layer{}, "SerialNumber:Revision", json.RawMessage(`"writing:inflight"`))
 	tornSvc, _ := serialnumber.NewService(tornStore, seqStore, sources)
-	// Reads while revision has "writing:" prefix MUST NOT cache the torn state.
-	if _, err := tornSvc.GetDispenser(ctxT1, "t1"); err != nil {
-		t.Fatalf("torn read should still return snapshot without error: %v", err)
+	// Reads while revision has "writing:" prefix MUST fail closed with ErrConcurrentModification (R-02).
+	if _, err := tornSvc.GetDispenser(ctxT1, "t1"); !errors.Is(err, serialnumber.ErrConcurrentModification) {
+		t.Fatalf("torn read must fail closed with ErrConcurrentModification, got: %v", err)
 	}
 	// Now commit a new dispenser and revision; because the torn read was NOT cached, the next read observes it immediately.
 	_, _ = tornStore.inner.Put(ctxT1, settings.Layer{}, "SerialNumber:Index", json.RawMessage(`["t1","t2"]`))
@@ -1654,4 +1654,188 @@ func (p *partialFailSettings) Put(ctx context.Context, l settings.Layer, key str
 }
 func (p *partialFailSettings) Delete(ctx context.Context, l settings.Layer, key string) (uint64, error) {
 	return p.inner.Delete(ctx, l, key)
+}
+
+func TestSerialNumberSeqlockFailClosedCorruptTenantCrossInstanceAndStrictSegment(t *testing.T) {
+	ctx := scopedCtx(t, "t1")
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "sn_r23.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	d := res.Dialect()
+	r, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"settings": settingsdb.MigrationsFor(d.Engine),
+		"sequence": sequence.MigrationsFor(d.Engine),
+	}), 4300001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Apply(context.Background(), []migration.ModuleMigrations{
+		{Module: "settings", Directory: "settings"},
+		{Module: "sequence", Directory: "sequence"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setStore, _ := settingsdb.NewStore(res.Pool(), d, nil)
+	seqStore := sequence.NewStore(d)
+	sources := serialnumber.NewValueSourceRegistry()
+
+	// 1. R-03: Two separate Service instances sharing the same SQLite DB concurrently saving dispA & dispB MUST preserve BOTH!
+	svcA, _ := serialnumber.NewService(setStore, seqStore, sources)
+	svcB, _ := serialnumber.NewService(setStore, seqStore, sources)
+	var wg sync.WaitGroup
+	var errA, errB error
+	start := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errA = svcA.SaveDispenser(ctx, serialnumber.Definition{
+			Name:     "dispA",
+			Segments: []serialnumber.Segment{serialnumber.DiskSegment(serialnumber.DiskDigit)},
+		}, false)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errB = svcB.SaveDispenser(ctx, serialnumber.Definition{
+			Name:     "dispB",
+			Segments: []serialnumber.Segment{serialnumber.DiskSegment(serialnumber.DiskDigit)},
+		}, false)
+	}()
+	close(start)
+	wg.Wait()
+	if errA != nil || errB != nil {
+		t.Fatalf("concurrent cross-instance SaveDispenser failed: errA=%v errB=%v", errA, errB)
+	}
+	listed, err := svcA.ListDispensers(ctx)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("expected both dispA and dispB preserved across instances, got %d (%+v, err=%v)", len(listed), listed, err)
+	}
+
+	// 2. R-02B: Corrupted Tenant override MUST fail closed with ErrCorruptDefinition instead of silently falling back to Host Global!
+	if _, err := svcA.SaveDispenser(ctx, serialnumber.Definition{
+		Name:     "inv",
+		Segments: []serialnumber.Segment{serialnumber.LiteralSegment("GLOBAL-"), serialnumber.DiskSegment(serialnumber.DiskDigit)},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcA.SaveDispenser(ctx, serialnumber.Definition{
+		Name:     "inv",
+		Segments: []serialnumber.Segment{serialnumber.LiteralSegment("TENANT-"), serialnumber.DiskSegment(serialnumber.DiskDigit)},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := scope.Current(ctx)
+	tLayer := settings.Layer{Ref: b.Ref}
+	if _, err := setStore.Put(ctx, tLayer, "SerialNumber:Dispensers:inv:Segments", json.RawMessage(`[]`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setStore.Put(ctx, tLayer, "SerialNumber:Revision", json.RawMessage(`"rev-corrupt-tenant"`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(uctx context.Context) error {
+		_, err := svcA.Next(uctx, "inv", nil)
+		return err
+	}); !errors.Is(err, serialnumber.ErrCorruptDefinition) {
+		t.Fatalf("corrupted tenant override Next = %v, want ErrCorruptDefinition", err)
+	}
+	// ListDispensers also must not expose Global fallback for the corrupted tenant override!
+	listAfterCorrupt, err := svcA.ListDispensers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range listAfterCorrupt {
+		if v.Definition.Name == "inv" {
+			t.Fatalf("ListDispensers silently fell back to Global for corrupted tenant override: %+v", v)
+		}
+	}
+	// Corrupted Global definition also fails closed on tenant inheritance and host lookup.
+	if _, err := setStore.Put(ctx, settings.Layer{}, "SerialNumber:Dispensers:inv:Segments", json.RawMessage(`[]`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setStore.Put(ctx, settings.Layer{}, "SerialNumber:Revision", json.RawMessage(`"rev-corrupt-global"`)); err != nil {
+		t.Fatal(err)
+	}
+	_ = svcA.DeleteDispenser(ctx, "inv", false)
+	if _, err := svcA.GetDispenser(ctx, "inv"); !errors.Is(err, serialnumber.ErrCorruptDefinition) {
+		t.Fatalf("corrupted global inherited GetDispenser = %v, want ErrCorruptDefinition", err)
+	}
+	regHost, _ := scope.NewRegistry(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "host", true
+	}, hostScopeProvider{})
+	hostCtx, _ := regHost.Bind(context.Background(), scope.ScopeRef{TenantID: "host", Kind: "host", ID: "host"})
+	if _, err := svcA.GetDispenser(hostCtx, "inv"); !errors.Is(err, serialnumber.ErrCorruptDefinition) {
+		t.Fatalf("corrupted global host GetDispenser = %v, want ErrCorruptDefinition", err)
+	}
+
+	// 3. R-17: Unknown key inside Segment JSON is rejected.
+	var seg serialnumber.Segment
+	if err := json.Unmarshal([]byte(`{"type":"disk","kind":"digit","unknownKey":true}`), &seg); !errors.Is(err, serialnumber.ErrInvalid) {
+		t.Fatalf("unknown segment key UnmarshalJSON = %v, want ErrInvalid", err)
+	}
+
+	// 4. Round 1 P1 #5: Missing Segments key fails closed (no silent Global fallback),
+	// and a single corrupt JSON dispenser does NOT break healthy siblings in the same layer,
+	// while still allowing DeleteDispenser to remove the corrupt entry.
+	if _, err := svcA.SaveDispenser(ctx, serialnumber.Definition{
+		Name:     "missing_seg",
+		Segments: []serialnumber.Segment{serialnumber.LiteralSegment("G-"), serialnumber.DiskSegment(serialnumber.DiskDigit)},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcA.SaveDispenser(ctx, serialnumber.Definition{
+		Name:     "bad_json",
+		Segments: []serialnumber.Segment{serialnumber.LiteralSegment("G2-"), serialnumber.DiskSegment(serialnumber.DiskDigit)},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcA.SaveDispenser(ctx, serialnumber.Definition{
+		Name:     "healthy_sibling",
+		Segments: []serialnumber.Segment{serialnumber.LiteralSegment("OK-"), serialnumber.DiskSegment(serialnumber.DiskDigit)},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Inject tenant Index listing healthy_sibling + missing_seg (no Segments key) + bad_json (wrong JSON type for Segments).
+	_, _ = setStore.Put(ctx, tLayer, "SerialNumber:Index", json.RawMessage(`["healthy_sibling","missing_seg","bad_json"]`))
+	_, _ = setStore.Delete(ctx, tLayer, "SerialNumber:Dispensers:missing_seg:Segments")
+	_, _ = setStore.Put(ctx, tLayer, "SerialNumber:Dispensers:bad_json:Segments", json.RawMessage(`"not-an-array"`))
+	_, _ = setStore.Put(ctx, tLayer, "SerialNumber:Revision", json.RawMessage(`"rev-p1-5"`))
+
+	// Healthy sibling in the same layer MUST still work!
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(uctx context.Context) error {
+		code, err := svcA.Next(uctx, "healthy_sibling", nil)
+		if err != nil || !strings.HasPrefix(code, "OK-") {
+			t.Fatalf("healthy sibling broken by corrupt peer: code=%q err=%v", code, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// missing_seg and bad_json MUST fail closed with ErrCorruptDefinition (never fall back to Global).
+	if _, err := svcA.GetDispenser(ctx, "missing_seg"); !errors.Is(err, serialnumber.ErrCorruptDefinition) {
+		t.Fatalf("missing Segments GetDispenser = %v, want ErrCorruptDefinition", err)
+	}
+	if _, err := svcA.GetDispenser(ctx, "bad_json"); !errors.Is(err, serialnumber.ErrCorruptDefinition) {
+		t.Fatalf("corrupt JSON GetDispenser = %v, want ErrCorruptDefinition", err)
+	}
+	// Corrupt leaf field (DisplayName wrong type) also isolates to ErrCorruptDefinition.
+	_, _ = setStore.Put(ctx, tLayer, "SerialNumber:Dispensers:bad_json:Segments", json.RawMessage(`[{"type":"disk","kind":"digit"}]`))
+	_, _ = setStore.Put(ctx, tLayer, "SerialNumber:Dispensers:bad_json:DisplayName", json.RawMessage(`12345`))
+	_, _ = setStore.Put(ctx, tLayer, "SerialNumber:Revision", json.RawMessage(`"rev-p1-5-leaf"`))
+	if _, err := svcA.GetDispenser(ctx, "bad_json"); !errors.Is(err, serialnumber.ErrCorruptDefinition) {
+		t.Fatalf("corrupt leaf field GetDispenser = %v, want ErrCorruptDefinition", err)
+	}
+	// Admin can still DeleteDispenser on a corrupt entry to recover!
+	if err := svcA.DeleteDispenser(ctx, "bad_json", false); err != nil {
+		t.Fatalf("DeleteDispenser on corrupt entry failed: %v", err)
+	}
 }

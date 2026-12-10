@@ -444,8 +444,12 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if _, err := svc.PeekLinkTicket(nil, "t1", cb2.LinkTicket); !errors.Is(err, oidc.ErrTicketInvalid) {
 		t.Fatalf("PeekLinkTicket nil ctx = %v", err)
 	}
-	if _, _, err := svc.CompleteUnboundCreate(ctx, "t1", cb2.LinkTicket, "u1", "", ""); !errors.Is(err, oidc.ErrRegistrationDisabled) {
+	if _, err := svc.CompleteUnboundCreate(ctx, "t1", cb2.LinkTicket, "u1", "", ""); !errors.Is(err, oidc.ErrRegistrationDisabled) {
 		t.Fatalf("CompleteUnboundCreate disabled = %v, want ErrRegistrationDisabled", err)
+	}
+	// Pre-validation must NOT burn LinkTicket when registration is disabled, so caller can still bind!
+	if _, err := svc.PeekLinkTicket(ctx, "t1", cb2.LinkTicket); err != nil {
+		t.Fatalf("LinkTicket should remain unconsumed after ErrRegistrationDisabled: %v", err)
 	}
 
 	// 3. CompleteUnboundBindForAccount with SkipEmailMatch=true binds an email-less local account without prior HTTP session.
@@ -507,12 +511,13 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	autoTok, autoAcc, err := svc.CompleteUnboundCreate(ctx, "t1", cbAuto.LinkTicket, "auto_user", "", "")
-	if err != nil || autoAcc.State != modid.StateActive || autoTok.AccessToken == "" {
-		t.Fatalf("CompleteUnboundCreate(auto) = (%+v, %+v, %v)", autoTok, autoAcc, err)
+	autoRes, err := svc.CompleteUnboundCreate(ctx, "t1", cbAuto.LinkTicket, "auto_user", "", "")
+	if err != nil || autoRes.Status != oidc.CreateAuthenticated || autoRes.Account.State != modid.StateActive || autoRes.Tokens == nil || autoRes.Tokens.AccessToken == "" {
+		t.Fatalf("CompleteUnboundCreate(auto) = (%+v, %v)", autoRes, err)
 	}
+	autoAcc := autoRes.Account
 
-	// 5. RegistrationMode = "approval" creates StatePending and persists link.
+	// 5. RegistrationMode = "approval" creates StatePending and persists link with nil error (UOW-safe).
 	env.sub = "sub-appr"
 	env.email = "appr@example.com"
 	stAppr := env.beginAndCapture(t, svc, "t1", "p-approval")
@@ -520,9 +525,9 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, apprAcc, err := svc.CompleteUnboundCreate(ctx, "t1", cbAppr.LinkTicket, "appr_user", "", "")
-	if !errors.Is(err, modid.ErrAccountPending) || apprAcc.State != modid.StatePending {
-		t.Fatalf("CompleteUnboundCreate(approval) = (%+v, %v)", apprAcc, err)
+	apprRes, err := svc.CompleteUnboundCreate(ctx, "t1", cbAppr.LinkTicket, "appr_user", "", "")
+	if err != nil || apprRes.Status != oidc.CreatePendingApproval || apprRes.Tokens != nil || apprRes.Account.State != modid.StatePending {
+		t.Fatalf("CompleteUnboundCreate(approval) = (%+v, %v)", apprRes, err)
 	}
 
 	// 6. StateStore error propagation (Put/Take/Peek errors) + BindForAccount validation/impersonation errors.

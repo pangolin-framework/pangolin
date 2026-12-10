@@ -137,6 +137,25 @@ type CallbackResult struct {
 	Groups        []string          `json:"groups,omitempty"`
 }
 
+// CreateStatus identifies whether CompleteUnboundCreate finished login or
+// persisted a pending-approval account and ExternalLink awaiting admin review.
+type CreateStatus string
+
+const (
+	CreateAuthenticated   CreateStatus = "authenticated"
+	CreatePendingApproval CreateStatus = "pending_approval"
+)
+
+// CreateResult is returned by CompleteUnboundCreate. When Status is
+// CreatePendingApproval, Account (in StatePending) and ExternalLink have both
+// been persisted and err is nil so callers wrapping CompleteUnboundCreate in
+// persistence/uow commit cleanly instead of rolling back.
+type CreateResult struct {
+	Status  CreateStatus      `json:"status"`
+	Account modid.Account     `json:"account"`
+	Tokens  *modid.AuthTokens `json:"tokens,omitempty"`
+}
+
 // AuthState stores ephemeral CSRF state, nonce, and PKCE verifier between
 // BeginAuth and HandleCallback.
 type AuthState struct {
@@ -878,26 +897,55 @@ func (s *Service) PeekLinkTicket(ctx context.Context, tenantID, linkTicket strin
 	}, nil
 }
 
-// CompleteUnboundCreate consumes linkTicket, enforces ProviderConfig.RegistrationMode,
-// creates a new external account, persists the ExternalLink (even when the new
-// account enters StatePending), and for active accounts syncs group roles and
-// issues panGOlin tokens. Wrap in a ReadWrite UOW for cross-store atomicity.
-func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicket, username, clientIP, userAgent string) (modid.AuthTokens, modid.Account, error) {
+// CompleteUnboundCreate validates ProviderConfig.RegistrationMode before
+// atomically consuming linkTicket, creates a new external account, persists
+// the ExternalLink (even when the new account enters StatePending), and for
+// active accounts syncs group roles and issues panGOlin tokens.
+//
+// When approval is required, CompleteUnboundCreate returns
+// CreateResult{Status: CreatePendingApproval, Account: acc}, nil so wrapping
+// callers using a ReadWrite persistence/uow commit Account and ExternalLink
+// atomically rather than rolling back on an error return.
+func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicket, username, clientIP, userAgent string) (CreateResult, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(linkTicket) == "" {
+		return CreateResult{}, ErrTicketInvalid
+	}
+	// Pre-validate ticket and provider policy before burning the LinkTicket so
+	// disabled-provider or registration-disabled rejections do not destroy a
+	// ticket that the caller may still use for CompleteUnboundBind.
+	peeked, ok, err := s.stateStore.PeekTicket(ctx, linkTicket)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	if !ok || peeked.TenantID != tenantID || !peeked.ExpiresAt.After(s.now()) {
+		return CreateResult{}, ErrTicketInvalid
+	}
+	pPre, err := s.cfg.Store.GetProvider(ctx, peeked.TenantID, peeked.ProviderID)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	if !pPre.Enabled {
+		return CreateResult{}, ErrProviderDisabled
+	}
+	if pPre.RegistrationMode == RegistrationDisabled {
+		return CreateResult{}, ErrRegistrationDisabled
+	}
+
 	t, err := s.consumeTicket(ctx, tenantID, linkTicket)
 	if err != nil {
-		return modid.AuthTokens{}, modid.Account{}, err
+		return CreateResult{}, err
 	}
 	p, err := s.cfg.Store.GetProvider(ctx, t.TenantID, t.ProviderID)
 	if err != nil {
-		return modid.AuthTokens{}, modid.Account{}, err
+		return CreateResult{}, err
 	}
 	if !p.Enabled {
-		return modid.AuthTokens{}, modid.Account{}, ErrProviderDisabled
+		return CreateResult{}, ErrProviderDisabled
 	}
 	var initialState modid.AccountState
 	switch p.RegistrationMode {
 	case RegistrationDisabled:
-		return modid.AuthTokens{}, modid.Account{}, ErrRegistrationDisabled
+		return CreateResult{}, ErrRegistrationDisabled
 	case RegistrationAuto:
 		initialState = modid.StateActive
 	case RegistrationApproval:
@@ -911,7 +959,7 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 		InitialState: initialState,
 	})
 	if err != nil {
-		return modid.AuthTokens{}, modid.Account{}, err
+		return CreateResult{}, err
 	}
 	link := ExternalLink{
 		TenantID:        t.TenantID,
@@ -922,19 +970,29 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 		LinkedAt:        s.now(),
 	}
 	if err := s.cfg.Store.CreateLink(ctx, link); err != nil {
-		return modid.AuthTokens{}, modid.Account{}, err
+		return CreateResult{}, err
 	}
 	switch acc.State {
 	case modid.StatePending:
-		return modid.AuthTokens{}, acc, modid.ErrAccountPending
+		return CreateResult{
+			Status:  CreatePendingApproval,
+			Account: acc,
+		}, nil
 	case modid.StateSuspended, modid.StateRejected:
-		return modid.AuthTokens{}, acc, modid.ErrAccountSuspended
+		return CreateResult{}, modid.ErrAccountSuspended
 	}
 	if err := s.syncGroupRoles(ctx, p, link, t.Groups); err != nil {
-		return modid.AuthTokens{}, acc, err
+		return CreateResult{}, err
 	}
 	tokens, err := s.cfg.Identity.IssueTokensForExternalLogin(ctx, t.TenantID, acc.ID, t.ProviderID, clientIP, userAgent)
-	return tokens, acc, err
+	if err != nil {
+		return CreateResult{}, err
+	}
+	return CreateResult{
+		Status:  CreateAuthenticated,
+		Account: acc,
+		Tokens:  &tokens,
+	}, nil
 }
 
 // CompleteUnboundBind consumes linkTicket, binds the external identity to an

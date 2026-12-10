@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -60,6 +61,7 @@ type SettingsStore interface {
 type cachedLayer struct {
 	revision   string
 	dispensers map[string]*CompiledTemplate
+	corrupt    map[string]string
 }
 
 // Service manages tenant/host serial number definitions (persisted as flattened
@@ -175,8 +177,8 @@ func (s *Service) readLayerRevision(ctx context.Context, layer settings.Layer) (
 	return rev, nil
 }
 
-func (s *Service) readLayerIndex(ctx context.Context, layer settings.Layer) ([]string, error) {
-	snap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, keyIndex)
+func readLayerIndexWith(ctx context.Context, st SettingsStore, layer settings.Layer) ([]string, error) {
+	snap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, keyIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -191,8 +193,8 @@ func (s *Service) readLayerIndex(ctx context.Context, layer settings.Layer) ([]s
 	return names, nil
 }
 
-func (s *Service) readLayerDispenser(ctx context.Context, layer settings.Layer, name string) (Definition, bool, error) {
-	segSnap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, "Segments"))
+func readLayerDispenserWith(ctx context.Context, st SettingsStore, layer settings.Layer, name string) (Definition, bool, error) {
+	segSnap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, "Segments"))
 	if err != nil {
 		return Definition{}, false, err
 	}
@@ -202,7 +204,7 @@ func (s *Service) readLayerDispenser(ctx context.Context, layer settings.Layer, 
 	}
 	def := Definition{Name: name}
 	if err := json.Unmarshal(segRaw, &def.Segments); err != nil {
-		return Definition{}, false, err
+		return Definition{}, true, fmt.Errorf("%w: %s.Segments: %v", ErrCorruptDefinition, name, err)
 	}
 
 	leafReads := []struct {
@@ -218,21 +220,21 @@ func (s *Service) readLayerDispenser(ctx context.Context, layer settings.Layer, 
 		{"TierEpoch", &def.TierEpoch},
 	}
 	for _, lr := range leafReads {
-		snap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, lr.field))
+		snap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, dispenserLeafKey(name, lr.field))
 		if err != nil {
 			return Definition{}, false, err
 		}
 		if raw, exists := snap.ByLayer[layer]; exists && len(raw) > 0 && string(raw) != "null" {
 			if err := json.Unmarshal(raw, lr.dest); err != nil {
-				return Definition{}, false, err
+				return Definition{}, true, fmt.Errorf("%w: %s.%s: %v", ErrCorruptDefinition, name, lr.field, err)
 			}
 		}
 	}
 	return def, true, nil
 }
 
-func (s *Service) readLayerMaxEpoch(ctx context.Context, layer settings.Layer, name string) (int, bool, error) {
-	snap, err := s.settings.ReadDetailed(ctx, []settings.Layer{layer}, dispenserMaxEpochKey(name))
+func readLayerMaxEpochWith(ctx context.Context, st SettingsStore, layer settings.Layer, name string) (int, bool, error) {
+	snap, err := st.ReadDetailed(ctx, []settings.Layer{layer}, dispenserMaxEpochKey(name))
 	if err != nil {
 		return 0, false, err
 	}
@@ -247,39 +249,55 @@ func (s *Service) readLayerMaxEpoch(ctx context.Context, layer settings.Layer, n
 	return epoch, true, nil
 }
 
-func (s *Service) loadLayer(ctx context.Context, layer settings.Layer) (map[string]*CompiledTemplate, error) {
+func (s *Service) loadLayer(ctx context.Context, layer settings.Layer) (map[string]*CompiledTemplate, map[string]string, error) {
 	const maxSeqlockAttempts = 3
-	var lastLoaded map[string]*CompiledTemplate
 	for attempt := 0; attempt < maxSeqlockAttempts; attempt++ {
 		rev1, err := s.readLayerRevision(ctx, layer)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !strings.HasPrefix(rev1, writingRevPrefix) {
 			s.cacheMu.RLock()
 			if cl, ok := s.cache[layer]; ok && cl.revision == rev1 {
-				res := cl.dispensers
+				res, corrupt := cl.dispensers, cl.corrupt
 				s.cacheMu.RUnlock()
-				return res, nil
+				return res, corrupt, nil
 			}
 			s.cacheMu.RUnlock()
 		}
 
-		names, err := s.readLayerIndex(ctx, layer)
+		names, err := readLayerIndexWith(ctx, s.settings, layer)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		loaded := make(map[string]*CompiledTemplate, len(names))
+		var corrupt map[string]string
+		recordCorrupt := func(name, msg string) {
+			if corrupt == nil {
+				corrupt = map[string]string{}
+			}
+			corrupt[name] = msg
+		}
 		for _, name := range names {
-			def, found, err := s.readLayerDispenser(ctx, layer, name)
+			def, found, err := readLayerDispenserWith(ctx, s.settings, layer, name)
 			if err != nil {
-				return nil, err
+				if errors.Is(err, ErrCorruptDefinition) {
+					recordCorrupt(name, err.Error())
+					continue
+				}
+				return nil, nil, err
 			}
 			if !found {
+				recordCorrupt(name, "missing segments definition")
 				continue
 			}
 			ct, rep := Compile(def, s.sources)
 			if !rep.Valid {
+				msg := "invalid dispenser definition"
+				if len(rep.Errors) > 0 && rep.Errors[0].Message != "" {
+					msg = rep.Errors[0].Message
+				}
+				recordCorrupt(name, msg)
 				continue
 			}
 			loaded[name] = ct
@@ -287,25 +305,24 @@ func (s *Service) loadLayer(ctx context.Context, layer settings.Layer) (map[stri
 
 		rev2, err := s.readLayerRevision(ctx, layer)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if rev1 == rev2 && !strings.HasPrefix(rev1, writingRevPrefix) {
 			s.cacheMu.Lock()
-			s.cache[layer] = &cachedLayer{revision: rev1, dispensers: loaded}
+			s.cache[layer] = &cachedLayer{revision: rev1, dispensers: loaded, corrupt: corrupt}
 			s.cacheMu.Unlock()
-			return loaded, nil
+			return loaded, corrupt, nil
 		}
-		lastLoaded = loaded
 	}
-	return lastLoaded, nil
+	return nil, nil, fmt.Errorf("%w: unstable settings revision for layer", ErrConcurrentModification)
 }
 
-func (s *Service) computeNextTierEpoch(ctx context.Context, layer settings.Layer, def Definition) (tierEpoch, prevMax int, hasMax bool, err error) {
-	prev, found, err := s.readLayerDispenser(ctx, layer, def.Name)
+func (s *Service) computeNextTierEpochWith(ctx context.Context, st SettingsStore, layer settings.Layer, def Definition) (tierEpoch, prevMax int, hasMax bool, err error) {
+	prev, found, err := readLayerDispenserWith(ctx, st, layer, def.Name)
 	if err != nil {
 		return 0, 0, false, err
 	}
-	prevMax, hasMax, err = s.readLayerMaxEpoch(ctx, layer, def.Name)
+	prevMax, hasMax, err = readLayerMaxEpochWith(ctx, st, layer, def.Name)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -325,11 +342,11 @@ func (s *Service) computeNextTierEpoch(ctx context.Context, layer settings.Layer
 	var globalMax int
 	var hasGlobalMax bool
 	if layer != globalLayer() {
-		prevGlobal, foundGlobal, err = s.readLayerDispenser(ctx, globalLayer(), def.Name)
+		prevGlobal, foundGlobal, err = readLayerDispenserWith(ctx, st, globalLayer(), def.Name)
 		if err != nil {
 			return 0, 0, false, err
 		}
-		globalMax, hasGlobalMax, err = s.readLayerMaxEpoch(ctx, globalLayer(), def.Name)
+		globalMax, hasGlobalMax, err = readLayerMaxEpochWith(ctx, st, globalLayer(), def.Name)
 		if err != nil {
 			return 0, 0, false, err
 		}
@@ -361,10 +378,24 @@ func (s *Service) computeNextTierEpoch(ctx context.Context, layer settings.Layer
 	}
 }
 
+func (s *Service) runSettingsWrite(ctx context.Context, fn func(st SettingsStore, transactional bool) error) error {
+	if ap, ok := s.settings.(settings.AtomicProvider); ok {
+		return ap.RunAtomic(ctx, func(tx settings.WritableProvider) error {
+			return fn(tx, true)
+		})
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return fn(s.settings, false)
+}
+
 // SaveDispenser validates and persists def as flattened keys in either the
 // Host (Global) layer or the active Tenant layer. Pure tail-appends of disjoint
 // OverflowTiers preserve TierEpoch & StructureHash for zero-downtime expansion;
 // modifying existing OverflowTiers bumps TierEpoch to isolate the new sequence.
+// When the backing SettingsStore implements settings.AtomicProvider (such as
+// settings/database.Store or settings.MemoryProvider), all reads and writes
+// execute in one cross-node serialized transaction with full rollback on error.
 func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer bool) (DispenserView, error) {
 	if s == nil || ctx == nil {
 		return DispenserView{}, ErrInvalid
@@ -384,72 +415,78 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 		return DispenserView{}, fmt.Errorf("%w: dispenser name must match ^[A-Za-z0-9_-]{1,64}$", ErrInvalid)
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	tierEpoch, prevMax, hasMax, err := s.computeNextTierEpoch(ctx, layer, def)
-	if err != nil {
-		return DispenserView{}, err
-	}
-	def.TierEpoch = tierEpoch
-
-	ct, rep := Compile(def, s.sources)
-	if !rep.Valid {
-		return DispenserView{}, fmt.Errorf("%w: %s", ErrInvalid, rep.Errors[0].Message)
-	}
-	def = ct.Def
-
-	// Mark layer revision as in-flight so concurrent readers detect mutation and
-	// avoid caching torn multi-key snapshots.
-	writingRevJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
-	if _, err := s.settings.Put(ctx, layer, keyRevision, writingRevJSON); err != nil {
-		return DispenserView{}, err
-	}
-
-	leafWrites := []struct {
-		field string
-		val   any
-	}{
-		{"DisplayName", def.DisplayName},
-		{"Segments", def.Segments},
-		{"Period", def.Period},
-		{"Start", def.Start},
-		{"OverflowPolicy", def.OverflowPolicy},
-		{"OverflowTiers", def.OverflowTiers},
-		{"WarningThresholds", def.WarningThresholds},
-		{"TierEpoch", def.TierEpoch},
-	}
-	for _, lw := range leafWrites {
-		raw, err := json.Marshal(lw.val)
+	var ct *CompiledTemplate
+	if err := s.runSettingsWrite(ctx, func(st SettingsStore, transactional bool) error {
+		tierEpoch, prevMax, hasMax, err := s.computeNextTierEpochWith(ctx, st, layer, def)
 		if err != nil {
-			return DispenserView{}, err
+			return err
 		}
-		if _, err := s.settings.Put(ctx, layer, dispenserLeafKey(def.Name, lw.field), raw); err != nil {
-			return DispenserView{}, err
-		}
-	}
-	if !hasMax || def.TierEpoch > prevMax {
-		rawMax, _ := json.Marshal(def.TierEpoch)
-		if _, err := s.settings.Put(ctx, layer, dispenserMaxEpochKey(def.Name), rawMax); err != nil {
-			return DispenserView{}, err
-		}
-	}
+		def.TierEpoch = tierEpoch
 
-	names, err := s.readLayerIndex(ctx, layer)
-	if err != nil {
-		return DispenserView{}, err
-	}
-	if !slices.Contains(names, def.Name) {
-		names = append(names, def.Name)
-		sort.Strings(names)
-		idxJSON, _ := json.Marshal(names)
-		if _, err := s.settings.Put(ctx, layer, keyIndex, idxJSON); err != nil {
-			return DispenserView{}, err
+		compiled, rep := Compile(def, s.sources)
+		if !rep.Valid {
+			return fmt.Errorf("%w: %s", ErrInvalid, rep.Errors[0].Message)
 		}
-	}
-	// Final committed revision bump ensures readers observe the complete flattened tree.
-	finalRevJSON, _ := json.Marshal(rand.Text())
-	if _, err := s.settings.Put(ctx, layer, keyRevision, finalRevJSON); err != nil {
+		ct = compiled
+		def = ct.Def
+
+		if !transactional {
+			// Mark layer revision as in-flight for non-transactional stores so
+			// concurrent readers detect mutation and fail closed.
+			writingRevJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
+			if _, err := st.Put(ctx, layer, keyRevision, writingRevJSON); err != nil {
+				return err
+			}
+		}
+
+		leafWrites := []struct {
+			field string
+			val   any
+		}{
+			{"DisplayName", def.DisplayName},
+			{"Segments", def.Segments},
+			{"Period", def.Period},
+			{"Start", def.Start},
+			{"OverflowPolicy", def.OverflowPolicy},
+			{"OverflowTiers", def.OverflowTiers},
+			{"WarningThresholds", def.WarningThresholds},
+			{"TierEpoch", def.TierEpoch},
+		}
+		for _, lw := range leafWrites {
+			raw, err := json.Marshal(lw.val)
+			if err != nil {
+				return err
+			}
+			if _, err := st.Put(ctx, layer, dispenserLeafKey(def.Name, lw.field), raw); err != nil {
+				return err
+			}
+		}
+		if !hasMax || def.TierEpoch > prevMax {
+			rawMax, _ := json.Marshal(def.TierEpoch)
+			if _, err := st.Put(ctx, layer, dispenserMaxEpochKey(def.Name), rawMax); err != nil {
+				return err
+			}
+		}
+
+		names, err := readLayerIndexWith(ctx, st, layer)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(names, def.Name) {
+			names = append(names, def.Name)
+			sort.Strings(names)
+			idxJSON, _ := json.Marshal(names)
+			if _, err := st.Put(ctx, layer, keyIndex, idxJSON); err != nil {
+				return err
+			}
+		}
+		// Final committed revision bump ensures readers observe the complete flattened tree.
+		finalRevJSON, _ := json.Marshal(rand.Text())
+		if _, err := st.Put(ctx, layer, keyRevision, finalRevJSON); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return DispenserView{}, err
 	}
 
@@ -459,7 +496,7 @@ func (s *Service) SaveDispenser(ctx context.Context, def Definition, hostLayer b
 
 	origin := OriginOwn
 	if !hostLayer && layer != globalLayer() {
-		if globalMap, err := s.loadLayer(ctx, globalLayer()); err == nil {
+		if globalMap, _, err := s.loadLayer(ctx, globalLayer()); err == nil {
 			if _, inherited := globalMap[def.Name]; inherited {
 				origin = OriginOverridden
 			}
@@ -493,55 +530,63 @@ func (s *Service) DeleteDispenser(ctx context.Context, name string, hostLayer bo
 		layer = globalLayer()
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	names, err := s.readLayerIndex(ctx, layer)
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(names, name) {
-		return ErrNotFound
-	}
-
-	// Preserve monotonic high-water TierEpoch across delete so recreating the
-	// same dispenser name never collides with a previously consumed sequence counter.
-	prev, foundPrev, err := s.readLayerDispenser(ctx, layer, name)
-	if err != nil {
-		return err
-	}
-	curMax, hasMax, err := s.readLayerMaxEpoch(ctx, layer, name)
-	if err != nil {
-		return err
-	}
-	if foundPrev && (!hasMax || prev.TierEpoch > curMax) {
-		rawMax, _ := json.Marshal(prev.TierEpoch)
-		if _, err := s.settings.Put(ctx, layer, dispenserMaxEpochKey(name), rawMax); err != nil {
+	if err := s.runSettingsWrite(ctx, func(st SettingsStore, transactional bool) error {
+		names, err := readLayerIndexWith(ctx, st, layer)
+		if err != nil {
 			return err
 		}
-	}
-
-	revJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
-	if _, err := s.settings.Put(ctx, layer, keyRevision, revJSON); err != nil {
-		return err
-	}
-	nextNames := make([]string, 0, len(names)-1)
-	for _, n := range names {
-		if n != name {
-			nextNames = append(nextNames, n)
+		if !slices.Contains(names, name) {
+			return ErrNotFound
 		}
-	}
-	idxJSON, _ := json.Marshal(nextNames)
-	if _, err := s.settings.Put(ctx, layer, keyIndex, idxJSON); err != nil {
-		return err
-	}
-	for _, field := range dispenserLeafFields {
-		if _, err := s.settings.Delete(ctx, layer, dispenserLeafKey(name, field)); err != nil {
+
+		// Preserve monotonic high-water TierEpoch across delete so recreating the
+		// same dispenser name never collides with a previously consumed sequence counter.
+		// If the existing definition is corrupt, still allow deleting it while preserving curMax.
+		prev, foundPrev, err := readLayerDispenserWith(ctx, st, layer, name)
+		if err != nil {
+			if !errors.Is(err, ErrCorruptDefinition) {
+				return err
+			}
+			foundPrev = false
+		}
+		curMax, hasMax, err := readLayerMaxEpochWith(ctx, st, layer, name)
+		if err != nil {
 			return err
 		}
-	}
-	revJSON2, _ := json.Marshal(rand.Text())
-	if _, err := s.settings.Put(ctx, layer, keyRevision, revJSON2); err != nil {
+		if foundPrev && (!hasMax || prev.TierEpoch > curMax) {
+			rawMax, _ := json.Marshal(prev.TierEpoch)
+			if _, err := st.Put(ctx, layer, dispenserMaxEpochKey(name), rawMax); err != nil {
+				return err
+			}
+		}
+
+		if !transactional {
+			revJSON, _ := json.Marshal(writingRevPrefix + rand.Text())
+			if _, err := st.Put(ctx, layer, keyRevision, revJSON); err != nil {
+				return err
+			}
+		}
+		nextNames := make([]string, 0, len(names)-1)
+		for _, n := range names {
+			if n != name {
+				nextNames = append(nextNames, n)
+			}
+		}
+		idxJSON, _ := json.Marshal(nextNames)
+		if _, err := st.Put(ctx, layer, keyIndex, idxJSON); err != nil {
+			return err
+		}
+		for _, field := range dispenserLeafFields {
+			if _, err := st.Delete(ctx, layer, dispenserLeafKey(name, field)); err != nil {
+				return err
+			}
+		}
+		revJSON2, _ := json.Marshal(rand.Text())
+		if _, err := st.Put(ctx, layer, keyRevision, revJSON2); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 
@@ -556,20 +601,27 @@ func (s *Service) resolveEffective(ctx context.Context, name string) (*CompiledT
 	if err != nil {
 		return nil, "", "", err
 	}
-	globalMap, err := s.loadLayer(ctx, globalLayer())
+	globalMap, globalCorrupt, err := s.loadLayer(ctx, globalLayer())
 	if err != nil {
 		return nil, "", "", err
 	}
 	if tLayer == globalLayer() {
+		if msg, bad := globalCorrupt[name]; bad {
+			return nil, "", "", fmt.Errorf("%w: %s: %s", ErrCorruptDefinition, name, msg)
+		}
 		ct, ok := globalMap[name]
 		if !ok {
 			return nil, "", "", ErrNotFound
 		}
 		return ct, OriginOwn, "", nil
 	}
-	tenantMap, err := s.loadLayer(ctx, tLayer)
+	tenantMap, tenantCorrupt, err := s.loadLayer(ctx, tLayer)
 	if err != nil {
 		return nil, "", "", err
+	}
+	// Fail closed: an invalid/corrupted tenant override MUST NOT silently fall back to Host Global.
+	if msg, bad := tenantCorrupt[name]; bad {
+		return nil, "", "", fmt.Errorf("%w: %s: %s", ErrCorruptDefinition, name, msg)
 	}
 	// Whole-tree replacement: tenant definition completely supersedes host definition.
 	if ct, ok := tenantMap[name]; ok {
@@ -578,6 +630,9 @@ func (s *Service) resolveEffective(ctx context.Context, name string) (*CompiledT
 			origin = OriginOverridden
 		}
 		return ct, origin, tenantID, nil
+	}
+	if msg, bad := globalCorrupt[name]; bad {
+		return nil, "", "", fmt.Errorf("%w: %s: %s", ErrCorruptDefinition, name, msg)
 	}
 	if ct, ok := globalMap[name]; ok {
 		return ct, OriginInherited, tenantID, nil
@@ -613,13 +668,14 @@ func (s *Service) ListDispensers(ctx context.Context) ([]DispenserView, error) {
 	if err != nil {
 		return nil, err
 	}
-	globalMap, err := s.loadLayer(ctx, globalLayer())
+	globalMap, _, err := s.loadLayer(ctx, globalLayer())
 	if err != nil {
 		return nil, err
 	}
 	var tenantMap map[string]*CompiledTemplate
+	var tenantCorrupt map[string]string
 	if tLayer != globalLayer() {
-		tenantMap, err = s.loadLayer(ctx, tLayer)
+		tenantMap, tenantCorrupt, err = s.loadLayer(ctx, tLayer)
 		if err != nil {
 			return nil, err
 		}
@@ -627,6 +683,9 @@ func (s *Service) ListDispensers(ctx context.Context) ([]DispenserView, error) {
 
 	nameSet := map[string]struct{}{}
 	for n := range globalMap {
+		if _, badTenant := tenantCorrupt[n]; badTenant {
+			continue
+		}
 		nameSet[n] = struct{}{}
 	}
 	for n := range tenantMap {

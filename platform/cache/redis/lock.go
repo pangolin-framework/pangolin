@@ -58,17 +58,27 @@ func NewLocker(client goredis.UniversalClient, opts ...Option) (*Locker, error) 
 	}, nil
 }
 
+func effectiveRedisTTL(ttl time.Duration) (int64, time.Duration) {
+	ms := max(int64(1), ttl.Milliseconds())
+	if ttl >= time.Millisecond {
+		return ms, time.Duration(ms) * time.Millisecond
+	}
+	return ms, ttl
+}
+
 func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lock.Lease, error) {
 	if ctx == nil || !lock.ValidKey(key) || ttl <= 0 {
 		return nil, lock.ErrInvalid
 	}
 	tok := rand.Text()
-	ms := max(int64(1), ttl.Milliseconds())
+	ms, effTTL := effectiveRedisTTL(ttl)
 	// Use Redis hash tags {key} (with {/} escaped) so lock and fence keys always map to the same Redis Cluster slot.
 	tag := escapeHashTag(key)
 	lockKey := l.prefix + "lk:{" + tag + "}"
 	fenceKey := l.prefix + "lkf:{" + tag + "}"
 
+	clk := clock.Effective(l.clock)
+	start := clk.Now()
 	fence, err := scriptLockAcquire.Run(ctx, l.client, []string{lockKey, fenceKey}, tok, ms).Int64()
 	if err != nil {
 		return nil, err
@@ -82,8 +92,8 @@ func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (lo
 		lockKey: lockKey,
 		token:   tok,
 		fence:   uint64(fence),
-		clock:   clock.Effective(l.clock),
-		expires: clock.Effective(l.clock).Now().Add(ttl),
+		clock:   clk,
+		expires: start.Add(effTTL),
 	}, nil
 }
 
@@ -113,6 +123,8 @@ func (l *redisLease) Renew(ctx context.Context, ttl time.Duration) error {
 	if ctx == nil || ttl <= 0 {
 		return lock.ErrInvalid
 	}
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
 	l.mu.Lock()
 	if l.released {
 		l.mu.Unlock()
@@ -120,7 +132,8 @@ func (l *redisLease) Renew(ctx context.Context, ttl time.Duration) error {
 	}
 	l.mu.Unlock()
 
-	ms := max(int64(1), ttl.Milliseconds())
+	ms, effTTL := effectiveRedisTTL(ttl)
+	start := clock.Effective(l.clock).Now()
 	n, err := scriptLockRenew.Run(ctx, l.client, []string{l.lockKey}, l.token, ms).Int64()
 	if err != nil {
 		return err
@@ -129,7 +142,7 @@ func (l *redisLease) Renew(ctx context.Context, ttl time.Duration) error {
 		return lock.ErrLeaseLost
 	}
 	l.mu.Lock()
-	l.expires = clock.Effective(l.clock).Now().Add(ttl)
+	l.expires = start.Add(effTTL)
 	l.mu.Unlock()
 	return nil
 }

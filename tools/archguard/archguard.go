@@ -1064,7 +1064,7 @@ func inspectStmtBlock(
 
 func isQueryMethod(name string) bool {
 	switch name {
-	case "Query", "QueryRow", "QueryWrite", "QueryRowWrite", "Exec", "QueryContext", "ExecContext":
+	case "Query", "QueryRow", "QueryWrite", "QueryRowWrite", "Exec", "QueryContext", "QueryRowContext", "ExecContext":
 		return true
 	default:
 		return false
@@ -1143,8 +1143,10 @@ func sqlReferencesTable(cleanedLowerSQL, table string) bool {
 // rather than merely in a SELECT column projection list.
 func sqlHasSoftDeletePredicate(cleanedLowerSQL, softCol string) bool {
 	colQ := regexp.QuoteMeta(softCol)
-	// Match optional alias/table prefix + optional quotes around softCol + predicate operator.
-	predPattern := `(?:(?:["` + "`" + `]?[a-z0-9_]+["` + "`" + `]?)\s*\.\s*)?["` + "`" + `]?` + colQ + `["` + "`" + `]?\s+(?:is\s+null|is\s+not\s+null|=|!=|<>|<|>|<=|>=|\bin\b)`
+	// Match optional alias/table prefix + optional quotes around softCol + active-row predicate.
+	// Deliberately excludes `IS NOT NULL` (queries targeting deleted rows MUST use
+	// an explicit //archguard:allow-soft-delete-escape reason=... annotation).
+	predPattern := `(?:(?:["` + "`" + `]?[a-z0-9_]+["` + "`" + `]?)\s*\.\s*)?["` + "`" + `]?` + colQ + `["` + "`" + `]?\s+(?:is\s+null|=|!=|<>|<|>|<=|>=|\bin\b)`
 	predRE := regexp.MustCompile(predPattern)
 
 	// Extract everything from the first WHERE (or JOIN ... ON) onward so SELECT

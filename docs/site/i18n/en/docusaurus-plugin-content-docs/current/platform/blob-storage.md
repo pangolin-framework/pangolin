@@ -3,15 +3,15 @@ title: Blob Containers, Usage & Quotas
 description: Typed Blob Containers, default fallback providers, two-phase Stage/Commit uploads, orphan GC, usage tracking, edition quotas, and the isolated S3 sub-module.
 ---
 
-:::tip[New in v0.4.0]
-`v0.4.0` introduces `platform/blob`, `platform/blob/local`, cross-3-DB `platform/blob/database` (migration `4700003_blob.sql`), and the independent Go sub-module `platform/blob/s3`.
+:::tip[New in v0.4.0 · Hardened in v0.8.0]
+`v0.4.0` introduces `platform/blob`, `platform/blob/local`, cross-3-DB `platform/blob/database` (migration `4700003_blob.sql`), and the independent Go sub-module `platform/blob/s3`. `v0.8.0` adds hard-quota ledger migration `4920002_blob_quota.sql`, `DefaultMaxObjectBytes` (64 MiB default per-object cap), and metadata-first staging to eliminate concurrent quota TOCTOU overruns and untracked orphan writes.
 :::
 
 ## Typed Blob Containers & Two-Phase Uploads
 
-Each Blob Container binds its own storage Provider (Local, S3, or fallback default), multi-tenant isolation mode, per-object size limit, and optional Edition quota feature:
+Each Blob Container binds its own storage Provider (Local, S3, or fallback default), multi-tenant isolation mode, per-object size limit (defaulting to `blob.DefaultMaxObjectBytes = 64 MiB`), and optional Edition quota feature:
 
-1. **`Stage` (Phase 1)**: validates scope, object size, and tenant quota (`committed + staged + size <= limit`), streams bytes to physical storage while computing SHA-256, and writes a `staged` metadata record with `StagingTTL`.
+1. **`Stage` (Phase 1)**: validates scope and per-object size limit while computing SHA-256, atomically reserves tenant quota (`committed + staged + size <= limit`) in `pangolin_blob.quotas` / `pangolin_blob_quotas` and writes the `staged` metadata record with `StagingTTL` first, then writes bytes to physical storage. On physical write failure, best-effort cleanup deletes the staged record and releases the reservation so crashes never leave untracked orphans.
 2. **`Commit` (Phase 2)**: runs inside `uow.Within`, joining the active DB transaction to transition `staged → committed`; rolled-back transactions never expose staged files.
 3. **`CollectOrphans` (Background GC)**: removes expired staged uploads and `MarkDeleting` blobs from physical storage and metadata, reclaiming quota cleanly.
 

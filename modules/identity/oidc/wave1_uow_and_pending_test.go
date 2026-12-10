@@ -75,12 +75,13 @@ func TestOIDCUnboundCreateRequireApprovalPersistsLinkAndAllowsLoginAfterApprove(
 		t.Fatalf("HandleCallback(unbound) = (%+v, %v)", cb1, err)
 	}
 
-	tokens, pendingAcc, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "pending_oidc", "127.0.0.1", "ua")
-	if !errors.Is(err, modid.ErrAccountPending) {
-		t.Fatalf("CompleteUnboundCreate err = %v, want ErrAccountPending", err)
+	created, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "pending_oidc", "127.0.0.1", "ua")
+	if err != nil {
+		t.Fatalf("CompleteUnboundCreate err = %v, want nil (CreatePendingApproval)", err)
 	}
-	if tokens.AccessToken != "" || pendingAcc.State != modid.StatePending {
-		t.Fatalf("expected empty tokens and StatePending, got tokens=%+v acc=%+v", tokens, pendingAcc)
+	pendingAcc := created.Account
+	if created.Status != oidc.CreatePendingApproval || created.Tokens != nil || pendingAcc.State != modid.StatePending {
+		t.Fatalf("expected CreatePendingApproval, nil tokens, StatePending; got %+v", created)
 	}
 
 	// ExternalLink MUST be persisted so admins can inspect pending OIDC links.
@@ -418,5 +419,132 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 	snap, err := setStore.Read(ctx, []settings.Layer{{Ref: t1}}, apikey.SettingKeyPrefix)
 	if err != nil || len(snap.Values) != 1 || string(snap.Values[0]) != `"uow1_"` {
 		t.Fatalf("rolled-back setting leaked: (%+v, %v)", snap, err)
+	}
+}
+
+func TestOIDCUnboundCreatePendingCommitsInsideOuterUOW(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "oidc_pending_uow.db"),
+		MaxOpen: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+
+	d := res.Dialect()
+	runner, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"keyring":  krdb.MigrationsFor(d.Engine),
+		"policy":   poldb.MigrationsFor(d.Engine),
+		"identity": iddb.MigrationsFor(d.Engine),
+		"oidc":     oidc.MigrationsFor(d.Engine),
+	}), 4200001, 6000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "keyring", Directory: "keyring"},
+		{Module: "policy", Directory: "policy"},
+		{Module: "identity", Directory: "identity"},
+		{Module: "oidc", DependsOn: []string{"identity"}, Directory: "oidc"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	krStore, _ := krdb.NewStore(res.Pool(), d, nil)
+	krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning: keyring.AlgEd25519,
+		keyring.PurposeOIDCSecret: keyring.AlgAES256GCM,
+	}))
+	enc, _ := keyring.NewAESGCMEncryptor(krMgr, true)
+	polStore, _ := poldb.NewStore(res.Pool(), d)
+	idStore, _ := iddb.NewStore(res.Pool(), d)
+	oidcStore, _ := oidc.NewDBStore(res.Pool(), d)
+	clk := clock.Func(func() time.Time { return now })
+
+	idSvc, _ := modid.NewService(modid.Config{
+		Store:           idStore,
+		KeyRing:         krMgr,
+		Encryptor:       enc,
+		Issuer:          "https://pangolin.test",
+		Audience:        "api",
+		RequireApproval: true,
+		PasswordParams:  modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+		Clock:           clk,
+	})
+	stateStore := newCustomStateStore()
+	oidcSvc, _ := oidc.NewService(oidc.Config{
+		Store:      oidcStore,
+		StateStore: stateStore,
+		Identity:   idSvc,
+		Encryptor:  enc,
+		RoleStore:  polStore,
+		Clock:      clk,
+	})
+	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+		TenantID:         "t1",
+		ID:               "idp-appr",
+		Name:             "Approval IdP",
+		IssuerURL:        "https://idp.test",
+		ClientID:         "c1",
+		ClientSecret:     "sec",
+		RedirectURL:      "https://app.test/cb",
+		RegistrationMode: oidc.RegistrationApproval,
+		Enabled:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 4,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ticket := "olt_uow_pending_r15"
+	if err := stateStore.PutTicket(ctx, ticket, oidc.LinkTicket{
+		TenantID:      "t1",
+		ProviderID:    "idp-appr",
+		Subject:       "sub-uow-r15",
+		Email:         "uow-r15@example.com",
+		EmailVerified: true,
+		DisplayName:   "UOW Pending User",
+		ExpiresAt:     now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	uCtx := bindUserScope(t, "t1", "anon")
+	var resCreate oidc.CreateResult
+	if err := mgr.Within(uCtx, uow.Options{Mode: uow.ReadWrite}, func(uctx context.Context) error {
+		var cerr error
+		resCreate, cerr = oidcSvc.CompleteUnboundCreate(uctx, "t1", ticket, "uow_pending", "127.0.0.1", "ua")
+		return cerr
+	}); err != nil {
+		t.Fatalf("outer ReadWrite UOW returned error on pending create: %v", err)
+	}
+	if resCreate.Status != oidc.CreatePendingApproval || resCreate.Tokens != nil || resCreate.Account.State != modid.StatePending {
+		t.Fatalf("unexpected CreateResult: %+v", resCreate)
+	}
+	// Both Account and ExternalLink MUST be committed atomically!
+	persistedAcc, err := idStore.GetAccount(ctx, "t1", resCreate.Account.ID)
+	if err != nil || persistedAcc.State != modid.StatePending {
+		t.Fatalf("pending account not committed: (%+v, %v)", persistedAcc, err)
+	}
+	links, err := oidcStore.ListAccountLinks(ctx, "t1", resCreate.Account.ID)
+	if err != nil || len(links) != 1 || links[0].ExternalSubject != "sub-uow-r15" {
+		t.Fatalf("external link not committed: (%+v, %v)", links, err)
+	}
+	// Ticket was consumed cleanly.
+	if _, err := oidcSvc.PeekLinkTicket(ctx, "t1", ticket); !errors.Is(err, oidc.ErrTicketInvalid) {
+		t.Fatalf("consumed ticket should be invalid, got %v", err)
 	}
 }

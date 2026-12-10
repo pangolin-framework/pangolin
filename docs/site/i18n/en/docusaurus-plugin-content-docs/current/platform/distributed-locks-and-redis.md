@@ -48,7 +48,7 @@ Login challenges, device registrations, replay nonces, and window counters share
 `platform/lock` defines neutral `Locker` and `Lease` ports returning strictly monotonic `FencingToken()` values, plus `AcquireWait` and `StartAutoRenew`:
 
 - Single-node / tests: `lock.NewMemory()`
-- PostgreSQL: `platform/lock/postgres` (dedicated `*sql.Conn` per lease with `pg_try_advisory_lock` and optional DB-backed `TableFencing`)
+- PostgreSQL: `platform/lock/postgres` (dedicated `*sql.Conn` per lease with `pg_try_advisory_lock`; the default `FencingToken()` counter is per-instance only — **multi-node/restart stale-write protection MUST inject `postgres.WithFencingSource(postgres.TableFencing(...))`**)
 - Redis cluster/multi-instance: `platform/cache/redis` (atomic Lua acquire + monotonic fencing counter with Cluster hash tags)
 
 ```go

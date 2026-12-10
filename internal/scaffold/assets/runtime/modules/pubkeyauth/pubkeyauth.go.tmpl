@@ -497,6 +497,13 @@ type Store interface {
 	PruneExpiredChallenges(ctx context.Context, now time.Time) (int64, error)
 }
 
+// CheckedChallengeStore is an optional Store extension that atomically verifies
+// the key is still unrevoked and matches expectedFingerprint inside the same
+// transaction that consumes a single-use challenge.
+type CheckedChallengeStore interface {
+	ConsumeChallengeForFingerprint(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (Challenge, error)
+}
+
 // Config configures the Public-Key Authentication Service.
 type Config struct {
 	Store                 Store
@@ -973,6 +980,13 @@ func (s *Service) IssueChallenge(ctx context.Context, keyID string) (Challenge, 
 	return ch, nil
 }
 
+func (s *Service) consumeChallenge(ctx context.Context, key Key, encodedChallenge string) (Challenge, error) {
+	if cs, ok := s.cfg.Store.(CheckedChallengeStore); ok {
+		return cs.ConsumeChallengeForFingerprint(ctx, key.ID, key.Fingerprint, encodedChallenge, s.now())
+	}
+	return s.cfg.Store.ConsumeChallenge(ctx, key.ID, encodedChallenge, s.now())
+}
+
 // VerifyChallenge verifies an Ed25519 challenge-response signature BEFORE
 // atomically consuming the single-use challenge so unauthenticated callers
 // cannot burn valid challenges.
@@ -1005,7 +1019,7 @@ func (s *Service) VerifyChallenge(ctx context.Context, keyID, challenge, sigB64 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
-	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, s.proto.EncodeChallenge(rawNonce), s.now()); err != nil {
+	if _, err := s.consumeChallenge(ctx, key, s.proto.EncodeChallenge(rawNonce)); err != nil {
 		return Key{}, secid.Result{}, err
 	}
 	return key, secid.Result{
@@ -1085,7 +1099,7 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Key, 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
-	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, s.proto.EncodeChallenge(rawNonce), s.now()); err != nil {
+	if _, err := s.consumeChallenge(ctx, key, s.proto.EncodeChallenge(rawNonce)); err != nil {
 		return Key{}, secid.Result{}, err
 	}
 	return key, secid.Result{
