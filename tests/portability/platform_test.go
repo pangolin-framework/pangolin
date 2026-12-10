@@ -1150,11 +1150,12 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	workerServiceCtx := bindTenant(svc)
 	if err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 		reval, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
-			Target:     tenantRef,
-			KeyID:      cbIssued.Key.ID,
-			Permission: "books.read",
-			LockRow:    true,
-		}, apikey.AuthorizerConfig{Restrictions: cbRestrictions})
+			Target:       tenantRef,
+			KeyID:        cbIssued.Key.ID,
+			Permission:   "books.read",
+			LockRow:      true,
+			Restrictions: cbRestrictions,
+		})
 		if err != nil {
 			return err
 		}
@@ -1175,26 +1176,31 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		if err != nil {
 			t.Fatalf("[%s] cbSvc.Create(lockKeyA): %v", h.Name, err)
 		}
-		tx1Locked := make(chan struct{})
+		tx1Locked := make(chan error, 1)
 		releaseTx1 := make(chan struct{})
 		tx1Done := make(chan error, 1)
 		go func() {
 			tx1Done <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				if _, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
-					Target:     tenantRef,
-					KeyID:      lockKeyA.Key.ID,
-					Permission: "books.read",
-					LockRow:    true,
-				}, apikey.AuthorizerConfig{Restrictions: cbRestrictions}); err != nil {
-					close(tx1Locked)
+					Target:       tenantRef,
+					KeyID:        lockKeyA.Key.ID,
+					Permission:   "books.read",
+					LockRow:      true,
+					Restrictions: cbRestrictions,
+				}); err != nil {
+					tx1Locked <- err
 					return err
 				}
-				close(tx1Locked)
+				tx1Locked <- nil
 				<-releaseTx1
 				return nil
 			})
 		}()
-		<-tx1Locked
+		if err := <-tx1Locked; err != nil {
+			close(releaseTx1)
+			<-tx1Done
+			t.Fatalf("[%s] AK-011 forward Tx1 Revalidate(LockRow:true) failed: %v", h.Name, err)
+		}
 		tx2Done := make(chan error, 1)
 		go func() {
 			tx2Done <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
@@ -1205,23 +1211,27 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		select {
 		case err := <-tx2Done:
 			close(releaseTx1)
+			<-tx1Done
 			t.Fatalf("[%s] AK-011 forward violation: RevokeWithReason did not block while Tx1 held FOR SHARE (err=%v)", h.Name, err)
 		case <-time.After(60 * time.Millisecond):
 		}
 		close(releaseTx1)
-		if err := <-tx1Done; err != nil {
-			t.Fatalf("[%s] AK-011 forward Tx1 failed: %v", h.Name, err)
+		tx1Err := <-tx1Done
+		tx2Err := <-tx2Done
+		if tx1Err != nil {
+			t.Fatalf("[%s] AK-011 forward Tx1 failed: %v", h.Name, tx1Err)
 		}
-		if err := <-tx2Done; err != nil {
-			t.Fatalf("[%s] AK-011 forward Tx2 failed: %v", h.Name, err)
+		if tx2Err != nil {
+			t.Fatalf("[%s] AK-011 forward Tx2 failed: %v", h.Name, tx2Err)
 		}
 		if err := mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 			_, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
-				Target:     tenantRef,
-				KeyID:      lockKeyA.Key.ID,
-				Permission: "books.read",
-				LockRow:    true,
-			}, apikey.AuthorizerConfig{Restrictions: cbRestrictions})
+				Target:       tenantRef,
+				KeyID:        lockKeyA.Key.ID,
+				Permission:   "books.read",
+				LockRow:      true,
+				Restrictions: cbRestrictions,
+			})
 			return err
 		}); !errors.Is(err, scope.ErrDenied) {
 			t.Fatalf("[%s] AK-011 forward Tx3 post-revoke Revalidate = %v, want ErrDenied", h.Name, err)
@@ -1235,30 +1245,35 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		if err != nil {
 			t.Fatalf("[%s] cbSvc.Create(lockKeyB): %v", h.Name, err)
 		}
-		revLocked := make(chan struct{})
+		revLocked := make(chan error, 1)
 		releaseRev := make(chan struct{})
 		revTxDone := make(chan error, 1)
 		go func() {
 			revTxDone <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				if err := akStore.RevokeWithReason(txCtx, tenantRef, lockKeyB.Key.ID, "barrier-rev", time.Now().UTC()); err != nil {
-					close(revLocked)
+					revLocked <- err
 					return err
 				}
-				close(revLocked)
+				revLocked <- nil
 				<-releaseRev
 				return nil
 			})
 		}()
-		<-revLocked
+		if err := <-revLocked; err != nil {
+			close(releaseRev)
+			<-revTxDone
+			t.Fatalf("[%s] AK-011 reverse Tx1 RevokeWithReason failed: %v", h.Name, err)
+		}
 		revalTxDone := make(chan error, 1)
 		go func() {
 			revalTxDone <- mgr.Within(workerServiceCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				_, err := cbSvc.Revalidate(txCtx, apikey.RevalidateRequest{
-					Target:     tenantRef,
-					KeyID:      lockKeyB.Key.ID,
-					Permission: "books.read",
-					LockRow:    true,
-				}, apikey.AuthorizerConfig{Restrictions: cbRestrictions})
+					Target:       tenantRef,
+					KeyID:        lockKeyB.Key.ID,
+					Permission:   "books.read",
+					LockRow:      true,
+					Restrictions: cbRestrictions,
+				})
 				return err
 			})
 		}()
@@ -1266,15 +1281,18 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		select {
 		case err := <-revalTxDone:
 			close(releaseRev)
+			<-revTxDone
 			t.Fatalf("[%s] AK-011 reverse violation: Revalidate(LockRow:true) did not block on uncommitted Revoke (err=%v)", h.Name, err)
 		case <-time.After(60 * time.Millisecond):
 		}
 		close(releaseRev)
-		if err := <-revTxDone; err != nil {
-			t.Fatalf("[%s] AK-011 reverse Revoke Tx1 failed: %v", h.Name, err)
+		revErr := <-revTxDone
+		revalErr := <-revalTxDone
+		if revErr != nil {
+			t.Fatalf("[%s] AK-011 reverse Revoke Tx1 failed: %v", h.Name, revErr)
 		}
-		if err := <-revalTxDone; !errors.Is(err, scope.ErrDenied) {
-			t.Fatalf("[%s] AK-011 reverse Revalidate Tx2 after commit = %v, want ErrDenied", h.Name, err)
+		if !errors.Is(revalErr, scope.ErrDenied) {
+			t.Fatalf("[%s] AK-011 reverse Revalidate Tx2 after commit = %v, want ErrDenied", h.Name, revalErr)
 		}
 	}
 

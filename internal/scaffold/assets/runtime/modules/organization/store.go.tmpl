@@ -440,6 +440,7 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 	if err = rows.Err(); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
+	rows.Close()
 	if err = tx.Commit(ctx); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}

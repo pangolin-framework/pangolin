@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -58,5 +59,63 @@ func TestJobCredentialDelegationValidation(t *testing.T) {
 				t.Fatalf("%s: expected ErrInvalid, got nil", tc.name)
 			}
 		})
+	}
+
+	// P1 #2: ValidateEnqueueBinding must fail closed on zero or invalid bindings/principals.
+	for _, tc := range []struct {
+		name string
+		b    scope.ScopeBinding
+		j    Job
+	}{
+		{"zero-binding-and-job", scope.ScopeBinding{}, Job{}},
+		{"invalid-owner-ref", scope.ScopeBinding{
+			Ref:       scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "wrong"},
+			Principal: scope.PrincipalRef{Kind: "user", ID: "alice"},
+		}, Job{
+			Owner: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "wrong"},
+			Actor: scope.PrincipalRef{Kind: "user", ID: "alice"},
+		}},
+		{"invalid-principal-kind", scope.ScopeBinding{
+			Ref:       base.Owner,
+			Principal: scope.PrincipalRef{Kind: "bot", ID: "b1"},
+		}, Job{
+			Owner: base.Owner,
+			Actor: scope.PrincipalRef{Kind: "bot", ID: "b1"},
+		}},
+		{"whitespace-principal-id", scope.ScopeBinding{
+			Ref:       base.Owner,
+			Principal: scope.PrincipalRef{Kind: "user", ID: " alice "},
+		}, Job{
+			Owner: base.Owner,
+			Actor: scope.PrincipalRef{Kind: "user", ID: " alice "},
+		}},
+		{"user-with-credential-id", scope.ScopeBinding{
+			Ref:       base.Owner,
+			Principal: scope.PrincipalRef{Kind: "user", ID: "alice"},
+		}, Job{
+			Owner:        base.Owner,
+			Actor:        scope.PrincipalRef{Kind: "user", ID: "alice"},
+			CredentialID: "ak_123",
+		}},
+		{"spoofed-apikey-credential-id", scope.ScopeBinding{
+			Ref:       base.Owner,
+			Principal: scope.PrincipalRef{Kind: "service", ID: "apikey:ak_123"},
+		}, Job{
+			Owner:        base.Owner,
+			Actor:        scope.PrincipalRef{Kind: "service", ID: "apikey:ak_123"},
+			CredentialID: "ak_other",
+		}},
+	} {
+		t.Run("ValidateEnqueueBinding/"+tc.name, func(t *testing.T) {
+			if err := ValidateEnqueueBinding(tc.b, tc.j); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("%s: got %v, want scope.ErrDenied", tc.name, err)
+			}
+		})
+	}
+	if err := ValidateEnqueueBinding(scope.ScopeBinding{
+		Ref:       base.Owner,
+		Principal: base.Actor,
+	}, base); err != nil {
+		t.Fatalf("valid ValidateEnqueueBinding failed: %v", err)
 	}
 }

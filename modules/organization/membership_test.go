@@ -63,6 +63,13 @@ func TestProviderCheckMembershipBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Invalid principal kind or blank ID fails closed with ErrDenied.
+	if _, err := pCap.CheckMembership(ctx, scope.PrincipalRef{Kind: "bad", ID: "alice"}, orgRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("bad principal kind CheckMembership = %v, want ErrDenied", err)
+	}
+	if _, err := pCap.CheckMembership(ctx, scope.PrincipalRef{Kind: "user", ID: ""}, orgRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("empty principal ID CheckMembership = %v, want ErrDenied", err)
+	}
 	if rev, err := pCap.CheckMembership(ctx, alice, orgRef); err != nil || rev != "org-rev-42" {
 		t.Fatalf("capable CheckMembership = (%q, %v)", rev, err)
 	}

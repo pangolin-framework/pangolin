@@ -227,11 +227,12 @@ func revalidateBeforeActivate(
 ) error {
 	return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 		_, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
-			Target:     target,
-			KeyID:      keyID,
-			Permission: "deployments.write",
-			LockRow:    true,
-		}, apikey.AuthorizerConfig{Restrictions: restrictions})
+			Target:       target,
+			KeyID:        keyID,
+			Permission:   "deployments.write",
+			LockRow:      true,
+			Restrictions: restrictions,
+		})
 		return err
 	})
 }

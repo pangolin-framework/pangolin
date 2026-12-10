@@ -95,10 +95,13 @@ func validCredentialID(id string) bool {
 	return true
 }
 
-// ValidateEnqueueBinding enforces that the active trusted ScopeBinding owns j,
-// matches j.Actor, and (when j.CredentialID is set) is a service principal
-// that cannot spoof another API key's credential ID.
+// ValidateEnqueueBinding enforces that the active trusted ScopeBinding is
+// valid, owns j, matches j.Actor, and (when j.CredentialID is set) is a
+// service principal that cannot spoof another API key's credential ID.
 func ValidateEnqueueBinding(b scope.ScopeBinding, j Job) error {
+	if scope.Validate(b.Ref) != nil || b.Principal.ID == "" || strings.TrimSpace(b.Principal.ID) != b.Principal.ID || (b.Principal.Kind != "user" && b.Principal.Kind != "service") {
+		return scope.ErrDenied
+	}
 	if b.Ref != j.Owner || b.Principal != j.Actor {
 		return scope.ErrDenied
 	}

@@ -59,7 +59,7 @@ func (p *Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permissi
 // Authority that supports evaluating an arbitrary principal's active
 // enterprise/organization membership without mutating context identity.
 func (p *Provider) CheckMembership(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
-	if p == nil || p.authority == nil || ctx == nil {
+	if p == nil || p.authority == nil || ctx == nil || !validPrincipal(principal) {
 		return "", scope.ErrDenied
 	}
 	if scope.Validate(ref) != nil || (ref.Kind != contracts.EnterpriseKind && ref.Kind != contracts.OrganizationKind) {

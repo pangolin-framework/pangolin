@@ -709,26 +709,28 @@ func TestAPIKeyTransparentDecoratorInvarianceAndIdentityBoundaries(t *testing.T)
 
 	// AK-009 & P0 #4: External / unauthenticated / user / ANOTHER API key principal CANNOT call Revalidate!
 	req := apikey.RevalidateRequest{Target: t1, KeyID: cbKey.Key.ID, Permission: "deployments.write"}
-	if _, err := svc.Revalidate(ctx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+	if _, err := svc.Revalidate(ctx, req); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("unauthenticated Revalidate = %v, want ErrDenied", err)
 	}
-	if _, err := svc.Revalidate(aliceCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+	if _, err := svc.Revalidate(aliceCtx, req); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("end-user Revalidate = %v, want ErrDenied", err)
 	}
-	if _, err := svc.Revalidate(indCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+	if _, err := svc.Revalidate(indCtx, req); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("P0 #4 cross-apikey Revalidate = %v, want ErrDenied", err)
 	}
-	if _, err := svc.Revalidate(cbCtx, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+	if _, err := svc.Revalidate(cbCtx, req); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("P0 #4 self-apikey Revalidate = %v, want ErrDenied", err)
 	}
 	// Wrong target scope also rejected.
 	workerWrongScope := bindPrincipal(t, scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}, "t2")
-	if _, err := svc.Revalidate(workerWrongScope, req, apikey.AuthorizerConfig{}); !errors.Is(err, scope.ErrDenied) {
+	if _, err := svc.Revalidate(workerWrongScope, req); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("cross-tenant worker Revalidate = %v, want ErrDenied", err)
 	}
 	// Trusted internal worker bound to t1 succeeds!
 	workerCtx := bindPrincipal(t, scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}, "t1")
-	reval, err := svc.Revalidate(workerCtx, req, apikey.AuthorizerConfig{Restrictions: fx.ga})
+	reqWithRestrictions := req
+	reqWithRestrictions.Restrictions = fx.ga
+	reval, err := svc.Revalidate(workerCtx, reqWithRestrictions)
 	if err != nil || reval.Key.ID != cbKey.Key.ID || reval.Key.SecretHash != "" || reval.AuthorityRevision == "" {
 		t.Fatalf("trusted worker Revalidate = (%+v, %v)", reval, err)
 	}
@@ -896,11 +898,12 @@ func TestAPIKeyCreatorAuthoritySingleEvaluationAndSQLiteMaxOpenOneUOW(t *testing
 	livenessCalls, membershipCalls = 0, 0
 	if err := mgr.Within(workerCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 		reval, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
-			Target:     t1,
-			KeyID:      issued.Key.ID,
-			Permission: "ops.b",
-			LockRow:    true,
-		}, apikey.AuthorizerConfig{Restrictions: ga})
+			Target:       t1,
+			KeyID:        issued.Key.ID,
+			Permission:   "ops.b",
+			LockRow:      true,
+			Restrictions: ga,
+		})
 		if err != nil {
 			return err
 		}
@@ -924,4 +927,180 @@ type countingMembership struct {
 func (c countingMembership) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
 	*c.count++
 	return c.inner.CheckMembership(ctx, p, ref)
+}
+
+type faultyLookupStore struct {
+	apikey.Store
+	findErr     error
+	tamperedKey *apikey.APIKey
+}
+
+func (f faultyLookupStore) FindBySecretHash(ctx context.Context, hash string) (apikey.APIKey, error) {
+	if f.findErr != nil {
+		return apikey.APIKey{}, f.findErr
+	}
+	return f.Store.FindBySecretHash(ctx, hash)
+}
+
+func (f faultyLookupStore) Get(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	if f.tamperedKey != nil {
+		return *f.tamperedKey, nil
+	}
+	return f.Store.Get(ctx, target, keyID)
+}
+
+func (f faultyLookupStore) GetForShare(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	if f.tamperedKey != nil {
+		return *f.tamperedKey, nil
+	}
+	return f.Store.GetForShare(ctx, target, keyID)
+}
+
+// TestAPIKeyReviewHardeningVerifyCreateRotateAndStoreIntegrity covers P1 #3,
+// P2 #5, P2 #6, P2 #7, Nit #10, and Nit #14.
+func TestAPIKeyReviewHardeningVerifyCreateRotateAndStoreIntegrity(t *testing.T) {
+	ctx := context.Background()
+	fx := newCreatorBoundFixture(t)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+
+	aliceAcc, err := fx.idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1", Email: "alice-rev@example.com", Username: "alice-rev", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: aliceAcc.ID}
+	adminP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin-rev"}
+	workerP := scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}
+	fx.tenantAuth.active["t1:user:"+aliceAcc.ID] = true
+	fx.tenantAuth.active["t1:user:admin-rev"] = true
+	fx.tenantAuth.active["t1:service:worker-1"] = true
+	for _, p := range []scope.PrincipalRef{aliceP, adminP} {
+		for _, perm := range []string{apikey.PermissionManage, "deployments.read"} {
+			if err := fx.polStore.SetGrant(ctx, policy.Grant{
+				Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(p),
+				Permission: perm, Decision: policy.Allow,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// P1 #3 & Nit #10: Verify preserves ErrAuthorityUnavailable + cause on non-ErrNotFound store outage
+	// without duplicating sentinel text.
+	dbDown := errors.New("postgres pool closed")
+	svcOutage, err := apikey.NewService(apikey.Config{
+		Store:            faultyLookupStore{Store: fx.akStore, findErr: dbDown},
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, verifyErr := svcOutage.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: "pgak_some_secret_value_12345678901234567890"})
+	if !errors.Is(verifyErr, secid.ErrUnauthenticated) || !errors.Is(verifyErr, apikey.ErrAuthorityUnavailable) || !errors.Is(verifyErr, scope.ErrAuthorityUnavailable) || !errors.Is(verifyErr, dbDown) {
+		t.Fatalf("Verify store outage = %v, want Unauthenticated+AuthorityUnavailable+cause", verifyErr)
+	}
+
+	// P2 #5 & Nit #14: Create rejects blank permissions in memory BEFORE calling CheckCreator,
+	// and defensively copies + normalizes ExpiresAt to UTC.
+	var livenessCalls, membershipCalls int
+	countingCA, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness: apikey.PrincipalLivenessFunc(func(c context.Context, tid string, p scope.PrincipalRef) error {
+			livenessCalls++
+			return fx.idSvc.CheckAccountActive(c, tid, p.ID)
+		}),
+		Membership:  countingMembership{inner: fx.scopeReg, count: &membershipCalls},
+		Permissions: fx.ga,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            fx.akStore,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: countingCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCtx := bindPrincipal(t, aliceP, "t1")
+	if _, err := svc.Create(aliceCtx, fx.ga, apikey.CreateRequest{
+		Name:        "bad-perms",
+		Permissions: []string{"deployments.read", "   "},
+	}); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("Create blank perm = %v, want ErrInvalid", err)
+	}
+	if livenessCalls != 0 || membershipCalls != 0 {
+		t.Fatalf("Create blank perm hit CheckCreator (liveness=%d, membership=%d), want (0, 0)", livenessCalls, membershipCalls)
+	}
+
+	// Nit #14: ExpiresAt pointer is copied and normalized to UTC so caller mutation cannot affect stored key.
+	locPlus8 := time.FixedZone("UTC+8", 8*3600)
+	expLocal := fx.clk.Now().Add(2 * time.Hour).In(locPlus8)
+	origUTC := expLocal.UTC()
+	issued, err := svc.Create(aliceCtx, fx.ga, apikey.CreateRequest{
+		Name:        "utc-exp",
+		Permissions: []string{"deployments.read"},
+		ExpiresAt:   &expLocal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expLocal = fx.clk.Now().Add(-time.Hour) // mutate caller's variable after Create
+	if issued.Key.ExpiresAt == nil || issued.Key.ExpiresAt.Location() != time.UTC || !issued.Key.ExpiresAt.Equal(origUTC) {
+		t.Fatalf("ExpiresAt not copied/UTC-normalized: got %v, want %v UTC", issued.Key.ExpiresAt, origUTC)
+	}
+
+	// P2 #7: Rotate rejects empty/whitespace keyID with ErrInvalid, and distinguishes creator
+	// membership revocation (scope.ErrDenied, NOT ErrPermissionEscalation) from permission loss.
+	adminCtx := bindPrincipal(t, adminP, "t1")
+	if _, err := svc.Rotate(adminCtx, fx.ga, "", time.Hour); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("Rotate empty keyID = %v, want ErrInvalid", err)
+	}
+	if _, err := svc.Rotate(adminCtx, fx.ga, " "+issued.Key.ID, time.Hour); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("Rotate whitespace keyID = %v, want ErrInvalid", err)
+	}
+	// Revoke alice's tenant membership (while alice still has the deployments.read grant!).
+	delete(fx.tenantAuth.active, "t1:user:"+aliceAcc.ID)
+	_, rotErr := svc.Rotate(adminCtx, fx.ga, issued.Key.ID, time.Hour)
+	if !errors.Is(rotErr, scope.ErrDenied) || errors.Is(rotErr, apikey.ErrPermissionEscalation) {
+		t.Fatalf("Rotate after membership revocation = %v, want scope.ErrDenied (NOT ErrPermissionEscalation)", rotErr)
+	}
+	fx.tenantAuth.active["t1:user:"+aliceAcc.ID] = true
+
+	// P2 #6: Store returning a key with mismatched Scope or ID fails closed in Authorize, CurrentKey, Revalidate, and Rotate.
+	wrongScopeKey := issued.Key
+	wrongScopeKey.Scope = scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}
+	svcTampered, err := apikey.NewService(apikey.Config{
+		Store:            faultyLookupStore{Store: fx.akStore, tamperedKey: &wrongScopeKey},
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		CreatorAuthority: fx.creatorCA,
+		Clock:            fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authzTampered, err := svcTampered.NewAuthorizer(apikey.AuthorizerConfig{Base: fx.ga, Restrictions: fx.ga})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyCtx := bindPrincipal(t, issued.Key.PrincipalRef(), "t1")
+	workerCtx := bindPrincipal(t, workerP, "t1")
+	if err := authzTampered.Authorize(keyCtx, "deployments.read"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("tampered Store Authorize = %v, want ErrDenied", err)
+	}
+	if _, err := svcTampered.CurrentKey(keyCtx); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("tampered Store CurrentKey = %v, want ErrDenied", err)
+	}
+	if _, err := svcTampered.Revalidate(workerCtx, apikey.RevalidateRequest{
+		Target: t1, KeyID: issued.Key.ID, Permission: "deployments.read",
+	}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("tampered Store Revalidate = %v, want ErrDenied", err)
+	}
+	if _, err := svcTampered.Rotate(adminCtx, fx.ga, issued.Key.ID, time.Hour); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("tampered Store Rotate = %v, want ErrDenied", err)
+	}
 }

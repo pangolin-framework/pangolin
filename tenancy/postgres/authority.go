@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	pgexec "github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -23,7 +25,15 @@ func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant strin
 	if ctx == nil || a.Pool == nil || tenant == "" || p.ID == "" || (p.Kind != "user" && p.Kind != "service") {
 		return "", scope.ErrDenied
 	}
-	return checkRow(a.Pool.QueryRow(ctx, `SELECT revision FROM pangolin_security.tenant_memberships WHERE tenant_id=$1 AND principal_kind=$2 AND principal_id=$3 AND state='active'`, tenant, p.Kind, p.ID))
+	const query = `SELECT revision FROM pangolin_security.tenant_memberships WHERE tenant_id=$1 AND principal_kind=$2 AND principal_id=$3 AND state='active'`
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == tenant {
+		if ex, uowErr := pgexec.Current(ctx, false); uowErr == nil {
+			return checkRow(ex.QueryRow(ctx, query, tenant, p.Kind, p.ID))
+		} else if !errors.Is(uowErr, uow.ErrRequired) {
+			return "", errors.Join(scope.ErrAuthorityUnavailable, uowErr)
+		}
+	}
+	return checkRow(a.Pool.QueryRow(ctx, query, tenant, p.Kind, p.ID))
 }
 
 func checkRow(row pgx.Row) (string, error) {

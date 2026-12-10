@@ -293,11 +293,12 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 		Handle: func(hCtx context.Context, j jobs.Job) error {
 			return uowMgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				reval, err := akSvc.Revalidate(txCtx, apikey.RevalidateRequest{
-					Target:     j.Owner,
-					KeyID:      j.CredentialID,
-					Permission: "deployments.write",
-					LockRow:    true,
-				}, apikey.AuthorizerConfig{Restrictions: ga})
+					Target:       j.Owner,
+					KeyID:        j.CredentialID,
+					Permission:   "deployments.write",
+					LockRow:      true,
+					Restrictions: ga,
+				})
 				if err != nil {
 					return err
 				}
@@ -345,10 +346,11 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 			},
 			func(aCtx context.Context, j jobs.Job) error {
 				_, err := akSvc.Revalidate(aCtx, apikey.RevalidateRequest{
-					Target:     j.Owner,
-					KeyID:      j.CredentialID,
-					Permission: "deployments.write",
-				}, apikey.AuthorizerConfig{Restrictions: ga})
+					Target:       j.Owner,
+					KeyID:        j.CredentialID,
+					Permission:   "deployments.write",
+					Restrictions: ga,
+				})
 				return err
 			},
 			nil,

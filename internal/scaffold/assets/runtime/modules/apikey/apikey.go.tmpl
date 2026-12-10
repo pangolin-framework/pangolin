@@ -247,17 +247,34 @@ func NewCreatorAuthority(cfg CreatorAuthorityConfig) (CreatorAuthority, error) {
 	}, nil
 }
 
+type membershipDeniedError struct {
+	err error
+}
+
+func (e membershipDeniedError) Error() string { return e.err.Error() }
+func (e membershipDeniedError) Unwrap() error { return e.err }
+
+func joinUnique(err error, sentinels ...error) error {
+	errs := make([]error, 0, len(sentinels)+1)
+	for _, s := range sentinels {
+		if s != nil && !errors.Is(err, s) {
+			errs = append(errs, s)
+		}
+	}
+	if err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
 func classifyAuthorityError(err error, deniedExtra error) error {
 	if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
-		return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		return joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 	}
 	if errors.Is(err, ErrCreatorInactive) || errors.Is(err, scope.ErrDenied) || errors.Is(err, scope.ErrKindUnsupported) {
-		if deniedExtra != nil {
-			return errors.Join(scope.ErrDenied, deniedExtra, err)
-		}
-		return errors.Join(scope.ErrDenied, err)
+		return joinUnique(err, scope.ErrDenied, deniedExtra)
 	}
-	return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+	return joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 }
 
 func (c *standardCreatorAuthority) CheckCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) (string, error) {
@@ -276,7 +293,11 @@ func (c *standardCreatorAuthority) CheckCreator(ctx context.Context, target scop
 	}
 	rev, err := c.membership.CheckMembership(ctx, creator, target)
 	if err != nil {
-		return "", classifyAuthorityError(err, nil)
+		classified := classifyAuthorityError(err, nil)
+		if errors.Is(classified, scope.ErrDenied) {
+			return "", membershipDeniedError{err: classified}
+		}
+		return "", classified
 	}
 	if strings.TrimSpace(rev) == "" {
 		return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
@@ -302,7 +323,7 @@ func (c *standardCreatorAuthority) AuthorizeCreator(ctx context.Context, target 
 			if errors.Is(err, scope.ErrDenied) {
 				return "", err
 			}
-			return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+			return "", joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 		}
 	}
 	return rev, nil
@@ -466,9 +487,26 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 		return IssuedKey{}, ErrInvalid
 	}
 	now := s.now()
-	if req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
-		return IssuedKey{}, fmt.Errorf("%w: expires_at must be in the future", ErrInvalid)
+	var expiresAt *time.Time
+	if req.ExpiresAt != nil {
+		exp := req.ExpiresAt.UTC()
+		if !exp.After(now) {
+			return IssuedKey{}, fmt.Errorf("%w: expires_at must be in the future", ErrInvalid)
+		}
+		expiresAt = &exp
 	}
+	// Validate, deduplicate, and sort permissions purely in memory before any DB-backed checks.
+	dedup := make([]string, 0, len(req.Permissions))
+	for _, p := range req.Permissions {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return IssuedKey{}, ErrInvalid
+		}
+		if !slices.Contains(dedup, p) {
+			dedup = append(dedup, p)
+		}
+	}
+	slices.Sort(dedup)
 	if mode == AuthorityModeCreatorBound {
 		if _, isKey := KeyPrincipalID(b.Principal); isKey {
 			return IssuedKey{}, fmt.Errorf("%w: API keys cannot create creator-bound keys", scope.ErrDenied)
@@ -482,24 +520,14 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	}
 
 	// Enforce creator permission ceiling: API key can NEVER exceed creator's own permissions.
-	dedup := make([]string, 0, len(req.Permissions))
-	for _, p := range req.Permissions {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return IssuedKey{}, ErrInvalid
-		}
-		if slices.Contains(dedup, p) {
-			continue
-		}
+	for _, p := range dedup {
 		if err := authz.Authorize(ctx, p); err != nil {
 			if errors.Is(err, scope.ErrDenied) {
 				return IssuedKey{}, fmt.Errorf("%w: creator lacks permission %q: %w", ErrPermissionEscalation, p, err)
 			}
 			return IssuedKey{}, err
 		}
-		dedup = append(dedup, p)
 	}
-	slices.Sort(dedup)
 
 	keyPrefix, secretLength, err := s.resolveKeyFormat(ctx)
 	if err != nil {
@@ -517,7 +545,7 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 		Creator:       b.Principal,
 		AuthorityMode: mode,
 		Permissions:   dedup,
-		ExpiresAt:     req.ExpiresAt,
+		ExpiresAt:     expiresAt,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
@@ -533,13 +561,16 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
-	if gracePeriod < 0 {
+	if keyID == "" || strings.TrimSpace(keyID) != keyID || gracePeriod < 0 {
 		return IssuedKey{}, ErrInvalid
 	}
 	b, _ := scope.Current(ctx)
 	existing, err := s.cfg.Store.Get(ctx, b.Ref, keyID)
 	if err != nil {
 		return IssuedKey{}, err
+	}
+	if existing.ID != keyID || existing.Scope != b.Ref {
+		return IssuedKey{}, scope.ErrDenied
 	}
 	if existing.RevokedAt != nil {
 		return IssuedKey{}, ErrRevoked
@@ -567,7 +598,8 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 			return IssuedKey{}, ErrCreatorAuthorityRequired
 		}
 		if _, err := s.cfg.CreatorAuthority.AuthorizeCreator(ctx, existing.Scope, existing.Creator, existing.Permissions...); err != nil {
-			if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) || errors.Is(err, ErrCreatorInactive) {
+			var memberDenied membershipDeniedError
+			if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) || errors.Is(err, ErrCreatorInactive) || errors.As(err, &memberDenied) {
 				return IssuedKey{}, err
 			}
 			if errors.Is(err, scope.ErrDenied) {
@@ -696,7 +728,10 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 	hash := HashSecret(cred.Value)
 	k, err := s.cfg.Store.FindBySecretHash(ctx, hash)
 	if err != nil {
-		return secid.Result{}, secid.ErrUnauthenticated
+		if errors.Is(err, ErrNotFound) {
+			return secid.Result{}, secid.ErrUnauthenticated
+		}
+		return secid.Result{}, joinUnique(err, secid.ErrUnauthenticated, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 	}
 	now := s.now()
 	if k.RevokedAt != nil {
@@ -720,7 +755,7 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 		}
 		if _, err := s.cfg.CreatorAuthority.CheckCreator(ctx, k.Scope, k.Creator); err != nil {
 			if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
-				return secid.Result{}, errors.Join(secid.ErrUnauthenticated, err)
+				return secid.Result{}, joinUnique(err, secid.ErrUnauthenticated)
 			}
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
@@ -791,9 +826,9 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 			if errors.Is(err, ErrNotFound) {
 				return scope.ErrDenied
 			}
-			return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+			return joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 		}
-		_, err = a.svc.authorizeLoadedKey(ctx, k, permission, a.servicePolicy, a.restrictions)
+		_, err = a.svc.authorizeLoadedKey(ctx, b.Ref, keyID, k, permission, a.servicePolicy, a.restrictions)
 		return err
 	}
 	if a.base != nil {
@@ -804,11 +839,16 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 
 func (s *Service) authorizeLoadedKey(
 	ctx context.Context,
+	expectedTarget scope.ScopeRef,
+	expectedKeyID string,
 	k APIKey,
 	permission string,
 	servicePolicy policy.PrincipalAuthorizer,
 	restrictions policy.RestrictionChecker,
 ) (string, error) {
+	if k.ID != expectedKeyID || k.Scope != expectedTarget {
+		return "", scope.ErrDenied
+	}
 	if k.RevokedAt != nil || (k.ExpiresAt != nil && !k.ExpiresAt.After(s.now())) {
 		return "", scope.ErrDenied
 	}
@@ -824,7 +864,7 @@ func (s *Service) authorizeLoadedKey(
 				if errors.Is(err, scope.ErrDenied) {
 					return "", err
 				}
-				return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+				return "", joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 			}
 		}
 	}
@@ -843,7 +883,7 @@ func (s *Service) authorizeLoadedKey(
 				if errors.Is(err, scope.ErrDenied) {
 					return "", err
 				}
-				return "", errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+				return "", joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 			}
 		}
 		return "", nil
@@ -879,9 +919,9 @@ func (s *Service) CurrentKey(ctx context.Context) (APIKey, error) {
 		if errors.Is(err, ErrNotFound) {
 			return APIKey{}, scope.ErrDenied
 		}
-		return APIKey{}, errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		return APIKey{}, joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 	}
-	if _, err := s.authorizeLoadedKey(ctx, k, "", nil, nil); err != nil {
+	if _, err := s.authorizeLoadedKey(ctx, b.Ref, keyID, k, "", nil, nil); err != nil {
 		return APIKey{}, err
 	}
 	return sanitizeKey(k), nil
@@ -897,6 +937,14 @@ type RevalidateRequest struct {
 	// loads the key via Store.GetForShare so concurrent Revoke updates
 	// serialize strictly with the final write transaction.
 	LockRow bool
+	// ServicePolicy optionally requires AuthorityModeIndependentService keys
+	// to also pass positive authorization for their service:apikey:<id>
+	// principal in addition to their issued permission ceiling.
+	ServicePolicy policy.PrincipalAuthorizer
+	// Restrictions optionally enforces strictly narrowing restrictions
+	// (scope-kind validity, explicit denies across all layers, and ancestor
+	// explicit denies) on the API key principal. It never grants positive access.
+	Restrictions policy.RestrictionChecker
 }
 
 // RevalidatedKey holds non-secret metadata and authority revision confirmed by
@@ -910,7 +958,7 @@ type RevalidatedKey struct {
 // worker path (caller ctx MUST carry a trusted ScopeBinding to req.Target with
 // a non-API-key PrincipalService; never accept unauthenticated, end-user, or
 // another API key principal).
-func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest, cfg AuthorizerConfig) (RevalidatedKey, error) {
+func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest) (RevalidatedKey, error) {
 	if s == nil || s.cfg.Store == nil || ctx == nil || scope.Validate(req.Target) != nil || req.KeyID == "" || strings.TrimSpace(req.KeyID) != req.KeyID {
 		return RevalidatedKey{}, scope.ErrDenied
 	}
@@ -940,9 +988,9 @@ func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest, cfg Aut
 		if errors.Is(err, ErrNotFound) {
 			return RevalidatedKey{}, scope.ErrDenied
 		}
-		return RevalidatedKey{}, errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable, err)
+		return RevalidatedKey{}, joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
 	}
-	rev, err := s.authorizeLoadedKey(ctx, k, req.Permission, cfg.ServicePolicy, cfg.Restrictions)
+	rev, err := s.authorizeLoadedKey(ctx, req.Target, req.KeyID, k, req.Permission, req.ServicePolicy, req.Restrictions)
 	if err != nil {
 		return RevalidatedKey{}, err
 	}

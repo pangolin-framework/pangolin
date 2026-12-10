@@ -181,7 +181,9 @@ func scanAPIKey(scanner interface{ Scan(...any) error }) (apikey.APIKey, error) 
 	if prevHash.Valid {
 		k.PrevSecretHash = prevHash.String
 	}
-	_ = json.Unmarshal([]byte(permsJSON), &k.Permissions)
+	if err := json.Unmarshal([]byte(permsJSON), &k.Permissions); err != nil {
+		return apikey.APIKey{}, fmt.Errorf("apikey: corrupt permissions JSON for %q: %w", k.ID, err)
+	}
 	parseOpt := func(raw any) (*time.Time, error) {
 		if raw == nil {
 			return nil, nil

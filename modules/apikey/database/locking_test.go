@@ -120,7 +120,7 @@ func TestAPIKeyGetForShareGuardsAndConcurrentRevokeSerialization(t *testing.T) {
 	}
 	if _, err := svc.Revalidate(workerCtx, apikey.RevalidateRequest{
 		Target: sc, KeyID: "ak_lock_1", Permission: "deployments.write", LockRow: true,
-	}, apikey.AuthorizerConfig{}); !errors.Is(err, uow.ErrRequired) {
+	}); !errors.Is(err, uow.ErrRequired) {
 		t.Fatalf("Revalidate(LockRow:true) outside UOW = %v, want ErrRequired", err)
 	}
 
@@ -158,7 +158,7 @@ func TestAPIKeyGetForShareGuardsAndConcurrentRevokeSerialization(t *testing.T) {
 			err := mgr.Within(workerCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				if _, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
 					Target: sc, KeyID: "ak_lock_1", Permission: "deployments.write", LockRow: true,
-				}, apikey.AuthorizerConfig{}); err != nil {
+				}); err != nil {
 					return err
 				}
 				ex, err := dbport.Current(txCtx)
@@ -194,10 +194,19 @@ func TestAPIKeyGetForShareGuardsAndConcurrentRevokeSerialization(t *testing.T) {
 	err = mgr.Within(workerCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 		_, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
 			Target: sc, KeyID: "ak_lock_1", Permission: "deployments.write", LockRow: true,
-		}, apikey.AuthorizerConfig{})
+		})
 		return err
 	})
 	if !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("post-revoke Revalidate(LockRow:true) = %v, want ErrDenied", err)
+	}
+
+	// Nit #14: Corrupt permissions JSON in DB MUST fail closed instead of silently returning empty permissions.
+	tbl := d.Table("pangolin_security", "api_keys")
+	if _, err := res.Pool().ExecContext(ctx, "UPDATE "+tbl+" SET permissions_json = 'not-json' WHERE id = ?", "ak_lock_1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, sc, "ak_lock_1"); err == nil {
+		t.Fatal("expected error when permissions JSON is corrupt, got nil")
 	}
 }
