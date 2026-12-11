@@ -158,7 +158,9 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(sqlRunner) error) error
 		return conn.Close()
 	}
 	//archguard:allow-raw-sql reason=infrastructure-webhook-atomic-write-tx
-	tx, err := s.DB.BeginTx(ctx, nil)
+	// Read committed avoids MySQL next-key locks on the due queue scan. Row
+	// locks plus the conditional lease update still serialize each delivery.
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}

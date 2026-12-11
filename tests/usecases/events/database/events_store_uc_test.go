@@ -3,12 +3,13 @@ package database_test
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/inbox"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	eventspg "github.com/pangolin-framework/pangolin/events/postgres"
@@ -19,7 +20,7 @@ import (
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
-func runOutboxInboxContract(t *testing.T, mgr uow.UnitOfWorkManager, pub *outbox.Publisher, obxStore outbox.Store, ibxStore inbox.Store, actors *ucharness.Actors) {
+func runOutboxInboxContract(t *testing.T, mgr, workerMgr uow.UnitOfWorkManager, pub *outbox.Publisher, obxStore outbox.Store, ibxStore inbox.Store, actors *ucharness.Actors) {
 	t.Helper()
 	ctx := actors.AsUser(t, "t-alpha", "alice")
 	svcRef := scope.PrincipalRef{ID: "worker", Kind: "service"}
@@ -54,7 +55,7 @@ func runOutboxInboxContract(t *testing.T, mgr uow.UnitOfWorkManager, pub *outbox
 	}
 
 	var handled int
-	wIn, _ := inbox.NewWorker(ibxStore, mgr, "grp-contract", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
+	wIn, _ := inbox.NewWorker(ibxStore, workerMgr, "grp-contract", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
 		return actors.TryAsPrincipal(context.Background(), c.Envelope.TenantID, svcRef, scope.ScopeRef{
 			TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID,
 		})
@@ -94,7 +95,7 @@ func TestUC_EVS_01_OutboxInboxContractParityAcrossDatabaseAndPostgres(t *testing
 		actors := ucharness.NewActors(t, env)
 
 		t.Run("happy-events-database-contract-passes", func(t *testing.T) {
-			runOutboxInboxContract(t, mgr, pub, store, store, actors)
+			runOutboxInboxContract(t, mgr, env.NewWorkerUOW(), pub, store, store, actors)
 		})
 
 		t.Run("negative-duplicate-inbox-delivery-does-not-reprocess", func(t *testing.T) {
@@ -135,7 +136,7 @@ func TestUC_EVS_01_OutboxInboxContractParityAcrossDatabaseAndPostgres(t *testing
 			pgMgr, _ := uow.NewManager(pgRes, uow.DefaultOptions{
 				DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.ReadCommitted,
 			})
-			runOutboxInboxContract(t, pgMgr, pgPub, pgStore, pgStore, actors)
+			runOutboxInboxContract(t, pgMgr, env.NewWorkerUOW(), pgPub, pgStore, pgStore, actors)
 			_ = migration.LockKey
 			_ = database.EnginePostgres
 		})
@@ -190,12 +191,17 @@ func TestUC_EVS_02_MaintenanceReplayRequiresDeadAuthAndAudit(t *testing.T) {
 		broker := ucharness.NewRecordingBroker()
 		broker.SetMode(ucharness.BrokerNack)
 		w, _ := outbox.NewWorker(pgStore, broker, pol, "w-dead", func(context.Context, distributed.Envelope) error { return nil })
-		_, _ = w.Dispatch(context.Background())
+		for i := 0; i < 2; i++ {
+			if _, err := w.Dispatch(t.Context()); err != nil && !errors.Is(err, ucharness.ErrBrokerNack) {
+				t.Fatal(err)
+			}
+		}
+		env.Observer.Exec(t, "UPDATE pangolin_events.outbox SET state='pending' WHERE event_id='evs-live'")
 
 		owner := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
 
 		t.Run("negative-replay-non-dead-returns-ErrReplayNotDead", func(t *testing.T) {
-			err := maint.ReplayDead(ctx, "outbox", "", "evs-live")
+			err := env.NewWorkerUOW().Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error { return maint.ReplayDead(work, "outbox", "", "evs-live") })
 			if !errors.Is(err, eventspg.ErrReplayNotDead) {
 				t.Fatalf("ReplayDead(pending) err = %v, want ErrReplayNotDead", err)
 			}
@@ -212,7 +218,7 @@ func TestUC_EVS_02_MaintenanceReplayRequiresDeadAuthAndAudit(t *testing.T) {
 
 		t.Run("happy-authorized-replay-dead-audits-and-requeues", func(t *testing.T) {
 			audited.Store(0)
-			if err := maint.ReplayDead(ctx, "outbox", "", "evs-dead"); err != nil {
+			if err := env.NewWorkerUOW().Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error { return maint.ReplayDead(work, "outbox", "", "evs-dead") }); err != nil {
 				t.Fatalf("ReplayDead(dead): %v", err)
 			}
 			if audited.Load() != 1 {
@@ -232,10 +238,14 @@ func TestUC_EVS_03_ProvisionQueuesPermitSlotsCapacityAndStats(t *testing.T) {
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.ScopeMigration(env.Engine),
 			ucharness.EventsMigration(env.Engine),
+			capacitySource(t),
 		)
-		migRunner, err := migration.New(env.DB, env.Dialect, eventspg.CapacityMigrations, ucharness.MinMigrationVersion, 4900099)
-		if err == nil {
-			_ = migRunner.Apply(context.Background(), []migration.ModuleMigrations{{Module: "events-cap", Directory: "."}})
+		migRunner, err := migration.New(env.MigrationDB(), env.Dialect, eventspg.CapacityMigrations, ucharness.MinMigrationVersion, 4920007)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := migRunner.Apply(t.Context(), []migration.ModuleMigrations{{Module: "events-cap", Directory: "capacity_migrations"}}); err != nil {
+			t.Fatal(err)
 		}
 
 		t.Run("happy-provision-install-and-bounded-publish-updates-QueueStats", func(t *testing.T) {
@@ -289,4 +299,13 @@ func TestUC_EVS_03_ProvisionQueuesPermitSlotsCapacityAndStats(t *testing.T) {
 			}
 		})
 	})
+}
+
+func capacitySource(t *testing.T) ucharness.MigrationSource {
+	t.Helper()
+	source, err := fs.Sub(eventspg.CapacityMigrations, "capacity_migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ucharness.MigrationSource{Module: "events-cap", FS: source}
 }

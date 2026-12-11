@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -18,22 +19,14 @@ func TestUC_MIG_01_EmptyDBAppliesAllInDependencyOrder(t *testing.T) {
 		t.Run("happy-all-framework-migrations-applied-ledger-complete", func(t *testing.T) {
 			ucharness.MigrateAll(t, env)
 
-			ledgerTbl := env.Observer.Table("pangolin", "goose_db_version")
-			cnt := env.Observer.Count(t, ledgerTbl, "is_applied=1")
-			if env.Engine == ucharness.Postgres {
-				// PostgreSQL uses boolean true for is_applied.
-				cnt = env.Observer.Count(t, ledgerTbl, "is_applied=true")
-			}
-			if cnt < 20 {
-				t.Fatalf("expected >= 20 applied migration rows in ledger, got %d", cnt)
-			}
+			ucharness.AssertMigrationLedger(t, env, ucharness.AllFrameworkMigrations(env.Engine)...)
 
 			// CheckCompatibility succeeds on freshly migrated DB.
 			sources := map[string]fs.FS{}
 			for _, m := range ucharness.AllFrameworkMigrations(env.Engine) {
 				sources[m.Module] = m.FS
 			}
-			runner, err := migration.New(env.DB, env.Dialect, migration.JoinFS(sources), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+			runner, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(sources), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 			if err != nil {
 				t.Fatalf("migration.New: %v", err)
 			}
@@ -46,7 +39,7 @@ func TestUC_MIG_01_EmptyDBAppliesAllInDependencyOrder(t *testing.T) {
 			sources := map[string]fs.FS{
 				"audit": ucharness.AuditMigration(env.Engine).FS,
 			}
-			runner, err := migration.New(env.DB, env.Dialect, migration.JoinFS(sources), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+			runner, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(sources), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 			if err != nil {
 				t.Fatalf("migration.New: %v", err)
 			}
@@ -60,7 +53,7 @@ func TestUC_MIG_01_EmptyDBAppliesAllInDependencyOrder(t *testing.T) {
 
 		t.Run("boundary-invalid-version-bounds-rejected", func(t *testing.T) {
 			sources := map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}
-			if _, err := migration.New(env.DB, env.Dialect, migration.JoinFS(sources), 4800035, 3000001); err == nil {
+			if _, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(sources), 4800035, 3000001); err == nil {
 				t.Fatal("expected migration.New with min > max to fail")
 			}
 		})
@@ -94,7 +87,7 @@ func TestUC_MIG_02_IdempotentRepeatApply(t *testing.T) {
 
 		t.Run("negative-check-compatibility-fails-outside-version-window", func(t *testing.T) {
 			fsMap := map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}
-			r, err := migration.New(env.DB, env.Dialect, migration.JoinFS(fsMap), 4800035, 4800035)
+			r, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(fsMap), 4800035, 4800035)
 			if err != nil {
 				t.Fatalf("migration.New: %v", err)
 			}
@@ -105,7 +98,7 @@ func TestUC_MIG_02_IdempotentRepeatApply(t *testing.T) {
 
 		t.Run("boundary-repeat-check-compatibility-is-idempotent", func(t *testing.T) {
 			fsMap := map[string]fs.FS{"tenancy": ucharness.TenancyMigration(env.Engine).FS}
-			r, err := migration.New(env.DB, env.Dialect, migration.JoinFS(fsMap), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+			r, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(fsMap), ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 			if err != nil {
 				t.Fatalf("migration.New: %v", err)
 			}
@@ -131,7 +124,7 @@ func TestUC_MIG_03_ConcurrentRunnersSerialized(t *testing.T) {
 
 		t.Run("happy-two-concurrent-runners-apply-each-version-once", func(t *testing.T) {
 			errs := ucharness.RunBarrier(2, func(int) error {
-				r, err := migration.New(env.DB, env.Dialect, joined, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+				r, err := migration.New(env.MigrationDB(), env.Dialect, joined, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 				if err != nil {
 					return err
 				}
@@ -143,14 +136,16 @@ func TestUC_MIG_03_ConcurrentRunnersSerialized(t *testing.T) {
 			ledgerTbl := env.Observer.Table("pangolin", "goose_db_version")
 			var maxVer int64
 			_ = env.Observer.Row(fmt.Sprintf("SELECT MAX(version_id) FROM %s", ledgerTbl)).Scan(&maxVer)
-			if maxVer != 4800035 {
-				t.Fatalf("max applied version = %d, want 4800035", maxVer)
+			expectedMax := latestSourceVersion(t, mods)
+			if maxVer != expectedMax {
+				t.Fatalf("max applied version = %d, want %d", maxVer, expectedMax)
 			}
+			ucharness.AssertMigrationLedger(t, env, mods...)
 		})
 
 		t.Run("negative-concurrent-incompatible-bounds-rejected", func(t *testing.T) {
 			errs := ucharness.RunBarrier(2, func(int) error {
-				r, err := migration.New(env.DB, env.Dialect, joined, 4800099, 4800099)
+				r, err := migration.New(env.MigrationDB(), env.Dialect, joined, 4800099, 4800099)
 				if err != nil {
 					return err
 				}
@@ -163,7 +158,7 @@ func TestUC_MIG_03_ConcurrentRunnersSerialized(t *testing.T) {
 
 		t.Run("boundary-repeat-concurrent-apply-remains-idempotent", func(t *testing.T) {
 			errs := ucharness.RunBarrier(2, func(int) error {
-				r, err := migration.New(env.DB, env.Dialect, joined, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
+				r, err := migration.New(env.MigrationDB(), env.Dialect, joined, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 				if err != nil {
 					return err
 				}
@@ -186,7 +181,7 @@ func TestUC_MIG_04_UpgradeFrom4800008To4800035PreservesData(t *testing.T) {
 			v1Map[m.Module] = filterMaxVersionFS{inner: m.FS, maxVer: 4800008}
 			v1List = append(v1List, migration.ModuleMigrations{Module: m.Module, DependsOn: m.DependsOn, Directory: m.Module})
 		}
-		r1, err := migration.New(env.DB, env.Dialect, migration.JoinFS(v1Map), 3000001, 4800008)
+		r1, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(v1Map), 3000001, 4800008)
 		if err != nil {
 			t.Fatalf("migration.New(4800008): %v", err)
 		}
@@ -212,7 +207,7 @@ func TestUC_MIG_04_UpgradeFrom4800008To4800035PreservesData(t *testing.T) {
 		})
 
 		t.Run("negative-old-binary-max-4800008-rejected-after-upgrade", func(t *testing.T) {
-			rOld, err := migration.New(env.DB, env.Dialect, migration.JoinFS(v1Map), 3000001, 4800008)
+			rOld, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(v1Map), 3000001, 4800008)
 			if err != nil {
 				t.Fatalf("migration.New(4800008): %v", err)
 			}
@@ -226,7 +221,8 @@ func TestUC_MIG_04_UpgradeFrom4800008To4800035PreservesData(t *testing.T) {
 			for _, m := range baseMods {
 				allMap[m.Module] = m.FS
 			}
-			rNew, err := migration.New(env.DB, env.Dialect, migration.JoinFS(allMap), ucharness.MaxMigrationVersion, ucharness.MaxMigrationVersion)
+			latest := latestSourceVersion(t, baseMods)
+			rNew, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(allMap), latest, latest)
 			if err != nil {
 				t.Fatalf("migration.New(%d): %v", ucharness.MaxMigrationVersion, err)
 			}
@@ -327,7 +323,7 @@ func TestUC_MIG_06_TamperedAppliedMigrationChecksumRejected(t *testing.T) {
 		fs1 := fstest.MapFS{
 			"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_t (id VARCHAR(64) PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
 		}
-		r1, err := migration.New(env.DB, env.Dialect, fs1, 3000001, 3000001)
+		r1, err := migration.New(env.MigrationDB(), env.Dialect, fs1, 3000001, 3000001)
 		if err != nil {
 			t.Fatalf("migration.New 1: %v", err)
 		}
@@ -347,7 +343,7 @@ func TestUC_MIG_06_TamperedAppliedMigrationChecksumRejected(t *testing.T) {
 			fsTampered := fstest.MapFS{
 				"tenancy/3000001_init.sql": {Data: []byte("-- +goose Up\nCREATE TABLE uc_mig06_tampered (id VARCHAR(64) PRIMARY KEY);\n-- +goose Down\nSELECT 1;\n")},
 			}
-			r2, err := migration.New(env.DB, env.Dialect, fsTampered, 3000001, 3000001)
+			r2, err := migration.New(env.MigrationDB(), env.Dialect, fsTampered, 3000001, 3000001)
 			if err != nil {
 				t.Fatalf("migration.New 2: %v", err)
 			}
@@ -357,7 +353,7 @@ func TestUC_MIG_06_TamperedAppliedMigrationChecksumRejected(t *testing.T) {
 		})
 
 		t.Run("boundary-version-outside-runner-range-fails-compatibility", func(t *testing.T) {
-			rOut, _ := migration.New(env.DB, env.Dialect, fs1, 3000002, 3000005)
+			rOut, _ := migration.New(env.MigrationDB(), env.Dialect, fs1, 3000002, 3000005)
 			if err := rOut.CheckCompatibility(context.Background()); !errors.Is(err, migration.ErrIncompatible) {
 				t.Fatalf("out-of-range CheckCompatibility err = %v, want ErrIncompatible", err)
 			}
@@ -372,17 +368,46 @@ func TestUC_MIG_07_MySQLNonRootTriggerCreationWithLogBinOn(t *testing.T) {
 		})
 
 		t.Run("negative-invalid-scope-dependency-rejected", func(t *testing.T) {
-			r, _ := migration.New(env.DB, env.Dialect, ucharness.TenancyMigration(env.Engine).FS, 3000001, 4800035)
+			r, _ := migration.New(env.MigrationDB(), env.Dialect, ucharness.TenancyMigration(env.Engine).FS, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 			if err := r.Apply(context.Background(), []migration.ModuleMigrations{{Module: "bad", DependsOn: []string{"missing"}, Directory: "tenancy"}}); err == nil {
 				t.Fatal("expected missing dependency to fail")
 			}
 		})
 
 		t.Run("boundary-check-compatibility-passes-after-migrate", func(t *testing.T) {
-			r, _ := migration.New(env.DB, env.Dialect, ucharness.TenancyMigration(env.Engine).FS, 3000001, 4800035)
+			r, _ := migration.New(env.MigrationDB(), env.Dialect, ucharness.TenancyMigration(env.Engine).FS, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion)
 			if err := r.CheckCompatibility(context.Background()); err != nil {
 				t.Fatalf("CheckCompatibility: %v", err)
 			}
 		})
 	})
+}
+
+// The binary supports a maximum window, but engine-specific migrations may
+// have different latest versions. The oracle comes from the reviewed sources.
+func latestSourceVersion(t *testing.T, sources []ucharness.MigrationSource) int64 {
+	t.Helper()
+	var latest int64
+	for _, source := range sources {
+		files, err := fs.ReadDir(source.FS, ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if file.IsDir() || !strings.HasSuffix(file.Name(), ".sql") {
+				continue
+			}
+			var version int64
+			if _, err := fmt.Sscanf(file.Name(), "%d_", &version); err != nil {
+				t.Fatal(err)
+			}
+			if version > latest {
+				latest = version
+			}
+		}
+	}
+	if latest == 0 {
+		t.Fatal("empty migration source inventory")
+	}
+	return latest
 }

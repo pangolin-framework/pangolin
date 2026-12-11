@@ -12,6 +12,10 @@ import traceback
 import contracts
 import e2e
 import release_manifest
+import usecase_evidence
+import regression_mutations
+import history_regressions
+import regression_governance
 
 ROOT = contracts.ROOT
 INTEGRATION_PACKAGES = (
@@ -77,28 +81,27 @@ def integration_tagged_packages(root=ROOT, exclude=()):
     return sorted(dirs)
 
 
-def validate_usecase_tests(text):
-    """Validate black-box use-case suite JSON events: zero failures, non-empty passes,
-    and every skipped test must carry an explicit UC-ENV: environment marker."""
-    events = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
-    if not events or any(e.get("Action") == "fail" for e in events):
-        raise ValueError("use-case test failure or missing JSON events")
-    env_marked = set()
-    for e in events:
-        if e.get("Action") == "output" and e.get("Test") and "UC-ENV:" in (e.get("Output") or ""):
-            env_marked.add((e.get("Package", ""), e.get("Test", "")))
-    for e in events:
-        if e.get("Action") == "skip" and e.get("Test"):
-            pkg, test = e.get("Package", ""), e.get("Test", "")
-            if (pkg, test) not in env_marked and not any(
-                mp == pkg and (mt == test or mt.startswith(test + "/"))
-                for mp, mt in env_marked
-            ):
-                raise ValueError(f"unmarked use-case skip: {pkg}:{test}")
-    passed = sorted({e.get("Package", "") + ":" + e.get("Test", "") for e in events if e.get("Action") == "pass" and e.get("Test")})
-    if not passed:
-        raise ValueError("no passing use-case tests recorded")
-    return passed
+def validate_usecase_tests(text, *, profile="fast", module="root", commit=None):
+    candidate = commit or contracts.revision()
+    return usecase_evidence.validate(text, usecase_evidence.catalog(ROOT, module),
+        profile=profile, commit=candidate, expected_commit=contracts.revision())["tests"]
+
+
+def required_usecase_environment(env):
+    values = dict(env)
+    postgres = values.get("PANGOLIN_TEST_POSTGRES_DSN") or values.get("PANGOLIN_M1_ADMIN_DSN")
+    mysql = values.get("PANGOLIN_TEST_MYSQL_DSN")
+    required = ("PANGOLIN_REDIS_ADDR", "PANGOLIN_S3_ENDPOINT", "PANGOLIN_S3_BUCKET",
+                "PANGOLIN_S3_ACCESS_KEY", "PANGOLIN_S3_SECRET_KEY")
+    missing = [key for key in required if not values.get(key)]
+    if not postgres: missing.append("PANGOLIN_TEST_POSTGRES_DSN (admin)")
+    if not mysql: missing.append("PANGOLIN_TEST_MYSQL_DSN (CREATE DATABASE)")
+    if not (values.get("PANGOLIN_NATS_URL") or values.get("PANGOLIN_M1_NATS_URL")): missing.append("PANGOLIN_NATS_URL")
+    if missing: raise ValueError("UC-BLOCKED: required release services missing: " + ", ".join(missing))
+    values.update(PANGOLIN_UC_REQUIRE_ALL_ENGINES="1", PANGOLIN_TEST_POSTGRES_DSN=postgres,
+                  PANGOLIN_TEST_MYSQL_DSN=mysql, PANGOLIN_NATS_URL=values.get("PANGOLIN_NATS_URL") or values["PANGOLIN_M1_NATS_URL"])
+    values.setdefault("PANGOLIN_REALTIME_NATS_URL", values["PANGOLIN_NATS_URL"])
+    return values
 
 
 def validate_tests(text, required=()):
@@ -196,7 +199,7 @@ def validate_report(report, commit, directory):
         report["e2e"].get(k) for k in ("producer_consumer_processes", "signed_jwt", "commit_before_2xx", "cross_tenant_rejected", "crash_after_broker_ack")
     ):
         raise ValueError("missing multi-process E2E evidence")
-    if not {"unit.out", "integration.out", "e2e.out", "cli.out", "merged.out", "coverage.json", "coverage.html", "go-list.json", "exclusions.json", "dependencies.json", "templates.json"} <= report["artifacts"].keys():
+    if not {"unit.out", "integration.out", "usecases-root.out", "e2e.out", "cli.out", "merged.out", "coverage.json", "coverage.html", "go-list.json", "exclusions.json", "dependencies.json", "templates.json"} <= report["artifacts"].keys():
         raise ValueError("required raw evidence missing")
     for name, digest in report["artifacts"].items():
         path = (directory / name).resolve()
@@ -207,6 +210,20 @@ def validate_report(report, commit, directory):
             continue
         if command.get("log") not in report["artifacts"] or command.get("sha256") != report["artifacts"][command["log"]]:
             raise ValueError("command evidence missing: " + str(command.get("name")))
+    uc_records = report.get("usecase_evidence", {})
+    for filename, validator in (("history-regressions.json", history_regressions.validate), ("regression-mutations.json", regression_mutations.validate)):
+        if filename not in report["artifacts"]:
+            raise ValueError("required regression proof missing: " + filename)
+        validator(json.loads((directory / filename).read_text(encoding="utf-8")), commit, directory)
+    for module in ("root", *usecase_evidence.OPTIONAL):
+        name = "usecases-" + module.replace("/", "-")
+        commands = [c for c in report["commands"] if c["name"] == name]
+        if len(commands) != 1 or module not in uc_records:
+            raise ValueError("required UC evidence missing: " + module)
+        raw = (directory / commands[0]["log"]).read_text(encoding="utf-8")
+        expected = usecase_evidence.validate(raw, usecase_evidence.catalog(ROOT, module),
+            profile="release", commit=commit, expected_commit=commit)
+        if expected != uc_records[module]: raise ValueError("UC evidence differs from raw log: " + module)
     mapping = release_manifest.load_mapping(ROOT)
     required = set((mapping.get("unit_tests") or {}).values())
     if not required <= set(report["tests"]):
@@ -238,6 +255,7 @@ def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
         "commands": [],
     }
     check_module_docs(mapping)
+    regression_governance.check()
     report["inputs"] = {
         name: contracts.digest(ROOT / name)
         for name in (
@@ -294,16 +312,6 @@ def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
         unit_cmd.extend(["-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *unit_dirs])
         unit = execute(unit_cmd, "unit")
         report["tests"] = validate_tests(unit, [*(mapping.get("unit_tests") or {}).values(), *(mapping.get("regression_tests") or [])])
-        if (ROOT / "tests/usecases").is_dir():
-            uc_env = contracts.go_environment(ROOT)
-            for key in ("PANGOLIN_TEST_POSTGRES_DSN", "PANGOLIN_TEST_PG_DSN", "PANGOLIN_M1_ADMIN_DSN", "PANGOLIN_TEST_MYSQL_DSN", "PANGOLIN_DATABASE_MYSQL_DSN", "PANGOLIN_UC_REQUIRE_ALL_ENGINES"):
-                uc_env.pop(key, None)
-            uc_cmd = ["go", "test", "-count=1", "-json"]
-            if args.race:
-                uc_cmd.append("-race")
-            uc_cmd.append("./tests/usecases/...")
-            uc_out = execute(uc_cmd, "usecases", env=uc_env)
-            report["usecase_tests"] = validate_usecase_tests(uc_out)
         for pkg_dir in INTEGRATION_PACKAGES:
             if not (ROOT / pkg_dir.removeprefix("./")).is_dir():
                 raise ValueError("required integration suite directory missing: " + pkg_dir)
@@ -314,21 +322,28 @@ def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
         integration_cmd.extend(["-tags=integration", "-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "integration.out"), *integration_dirs])
         integration = execute(integration_cmd, "integration")
         report["integration_tests"] = validate_tests(integration, required_integration_tests(mapping))
-        if (ROOT / "tests/usecases").is_dir() and os.getenv("PANGOLIN_M1_ADMIN_DSN") and os.getenv("PANGOLIN_DATABASE_MYSQL_DSN"):
-            uc3_env = contracts.go_environment(ROOT)
-            uc3_env["PANGOLIN_UC_REQUIRE_ALL_ENGINES"] = "1"
-            uc3_out = execute([
-                "go", "test", "-p=1", "-count=1", "-json",
-                "-run", "^(TestUC_TAG_02|TestUC_AUD_03|TestUC_MIG_06|TestUC_DEF_01)",
-                "./tests/usecases/modules/objecttags",
-                "./tests/usecases/platform/audit",
-                "./tests/usecases/persistence/migration",
-                "./tests/usecases/platform/definitions",
-            ], "usecases-3db", env=uc3_env)
-            validate_tests(uc3_out)
+        uc_env = required_usecase_environment(contracts.go_environment(ROOT))
+        # Provision only this disposable loopback bucket; real endpoints must be pre-provisioned.
+        execute(["go", "-C", "platform/blob/s3", "run", "./internal/testkit/fixture"], "usecases-s3-fixture", env=uc_env)
+        report["usecase_evidence"] = {}
+        for module in ("root", *usecase_evidence.OPTIONAL):
+            command = ["go"] + (["-C", module] if module != "root" else [])
+            command += ["test", "-p=1", "-count=1", "-json"]
+            if args.race: command.append("-race")
+            if module == "root":
+                command += ["-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "usecases-root.out")]
+            command += (["./tests/usecases/..."] if module == "root" else ["-run", "^TestUC_", "."])
+            name = "usecases-" + module.replace("/", "-")
+            log = execute(command, name, env=uc_env)
+            evidence = usecase_evidence.validate(log, usecase_evidence.catalog(ROOT, module),
+                profile="release", commit=commit, expected_commit=contracts.revision())
+            report["usecase_evidence"][module] = evidence
+            (output / (name + ".json")).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+        execute([sys.executable, "scripts/history_regressions.py", "--output", str(output)], "history-regressions", env=uc_env)
+        execute([sys.executable, "scripts/regression_mutations.py", "--output", str(output)], "regression-mutations", env=uc_env)
         report["e2e"] = e2e.run(output, args.project, packages, execute)
         report["commands"].append({"name": "e2e", "exit_code": 0})
-        profiles = [output / "unit.out", output / "integration.out", output / "e2e.out"]
+        profiles = [output / "unit.out", output / "integration.out", output / "usecases-root.out", output / "e2e.out"]
         execute([sys.executable, "scripts/template_bundle.py", "--check"], "template-source")
         cli = output / ("pangolin.exe" if os.name == "nt" else "pangolin")
         execute(["go", "build", "-cover", "-covermode=atomic", "-coverpkg=" + packages, "-o", str(cli), "./cmd/pangolin"], "cli-build")

@@ -522,7 +522,7 @@ func TestUC_ORG_11_EnableOrgProfileBackfillsTenantOwnerAndReplacesPermissiveRLS(
 		actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
 
 		// Enable organization migrations on top of existing tenant-only schema.
-		ucharness.Migrate(t, env, ucharness.OrganizationMigration(env.Engine))
+		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine), ucharness.OrganizationMigration(env.Engine))
 
 		t.Run("happy-existing-tenant-rows-preserved-with-tenant-owner", func(t *testing.T) {
 			tbl := env.Observer.Table("pangolin", "resource_scopes")

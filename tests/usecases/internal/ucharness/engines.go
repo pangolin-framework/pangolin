@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -38,7 +37,10 @@ var AllEngines = []database.Engine{SQLite, Postgres, MySQL}
 type Env struct {
 	Name       string
 	Engine     database.Engine
-	DB         *sql.DB
+	DB         *sql.DB // privileged infrastructure fixture handle; business UOW uses AppPool
+	WorkerDB   *sql.DB
+	AdminDB    *sql.DB
+	AppPool    *pgxpool.Pool
 	Pool       *pgxpool.Pool
 	Dialect    database.Dialect
 	Resource   database.Resource
@@ -85,6 +87,21 @@ func (e *Env) NewUOW(defaults ...uow.DefaultOptions) uow.UnitOfWorkManager {
 	return mgr
 }
 
+// WorkerResource keeps queue processing on its dedicated PostgreSQL role.
+// It must never be substituted for the application resource in API/RLS tests.
+func (e *Env) WorkerResource() database.Resource {
+	if e.Engine == Postgres {
+		return &postgres.Resource{Pool: e.Pool, Key: "uc-worker-" + e.Resource.DatabaseKey()}
+	}
+	return e.Resource
+}
+
+func (e *Env) NewWorkerUOW() uow.UnitOfWorkManager {
+	copy := *e
+	copy.Resource = e.WorkerResource()
+	return copy.NewUOW()
+}
+
 // ForEachEngine runs fn on SQLite, PostgreSQL, and MySQL subtests.
 func ForEachEngine(t *testing.T, fn func(t *testing.T, env *Env)) {
 	t.Helper()
@@ -128,6 +145,9 @@ func openEngine(t *testing.T, eng database.Engine) *Env {
 	}
 }
 
+// OpenEngine allocates another owned disposable database (for dedicated routing).
+func OpenEngine(t *testing.T, engine database.Engine) *Env { t.Helper(); return openEngine(t, engine) }
+
 func openSQLite(t *testing.T) *Env {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "uc.db")
@@ -150,7 +170,7 @@ func openSQLite(t *testing.T) *Env {
 		Resource:  res,
 		TargetDSN: dbPath,
 	}
-	env.Observer = NewObserver(env.DB, env.Dialect)
+	env.Observer = independentObserver(t, env)
 	return env
 }
 
@@ -186,20 +206,6 @@ func openPostgres(t *testing.T) *Env {
 		t.Skipf("UC-ENV: postgres unreachable: %v", err)
 	}
 
-	// Ensure standard panGOlin roles exist once.
-	_, _ = bootstrapPool.Exec(ctx, `
-DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='pangolin_owner') THEN
-    CREATE ROLE pangolin_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='pangolin_app') THEN
-    CREATE ROLE pangolin_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='pangolin_worker') THEN
-    CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
-  END IF;
-END $$;`)
-
 	dbName := "uc_" + randomHex(8)
 	if _, err := bootstrapPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %q`, dbName)); err != nil {
 		bootstrapPool.Close()
@@ -220,38 +226,74 @@ END $$;`)
 		t.Fatalf("pgxpool.New(%s): %v", dbName, err)
 	}
 	adminDB := stdlib.OpenDBFromPool(pool)
-
-	// Bootstrap pangolin schema owned by pangolin_owner.
-	_, _ = adminDB.ExecContext(ctx, `
-CREATE SCHEMA IF NOT EXISTS pangolin AUTHORIZATION pangolin_owner;
-GRANT USAGE ON SCHEMA pangolin TO pangolin_app, pangolin_worker;
-`)
-
 	t.Cleanup(func() {
 		_ = adminDB.Close()
 		pool.Close()
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer dropCancel()
-		_, _ = bootstrapPool.Exec(dropCtx, fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, dbName))
+		if _, err := bootstrapPool.Exec(dropCtx, fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, dbName)); err != nil {
+			t.Errorf("drop disposable DB: %v", err)
+		}
 		bootstrapPool.Close()
 	})
 
-	res := &postgres.Resource{Pool: pool, Key: "uc-postgres-" + dbName}
-	env := &Env{
-		Name:      "postgres",
-		Engine:    Postgres,
-		DB:        adminDB,
-		Pool:      pool,
-		Dialect:   res.Dialect(),
-		Resource:  res,
-		AdminDSN:  adminDSN,
-		TargetDSN: targetDSN,
+	if _, err := adminDB.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS pangolin AUTHORIZATION pangolin_owner; GRANT USAGE ON SCHEMA pangolin TO pangolin_app, pangolin_worker`); err != nil {
+		t.Fatalf("bootstrap schema: %v", err)
 	}
-	env.Observer = NewObserver(env.DB, env.Dialect)
+	rolePool := func(role, password, envKey string) *pgxpool.Pool {
+		cfg, err := pgxpool.ParseConfig(targetDSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raw := os.Getenv(envKey); raw != "" {
+			credentials, err := pgxpool.ParseConfig(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ConnConfig.User, cfg.ConnConfig.Password = credentials.ConnConfig.User, credentials.ConnConfig.Password
+		} else {
+			cfg.ConnConfig.User, cfg.ConnConfig.Password = role, password
+		}
+		result, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(result.Close)
+		if err := result.Ping(ctx); err != nil {
+			t.Fatalf("%s connection: %v", role, err)
+		}
+		return result
+	}
+	appPool := rolePool("pangolin_app", "local-app-only", "PANGOLIN_M1_APP_DSN")
+	workerPool := rolePool("pangolin_worker", "local-worker-only", "PANGOLIN_M1_WORKER_DSN")
+	workerDB := stdlib.OpenDBFromPool(workerPool)
+	t.Cleanup(func() { _ = workerDB.Close() })
+	res := &postgres.Resource{Pool: appPool, Key: "uc-postgres-" + dbName}
+	if err := res.ValidateAppRole(ctx); err != nil {
+		t.Fatalf("unsafe business role: %v", err)
+	}
+	// Observer owns a fourth pool: no transaction/session state is shared.
+	observerPool, err := pgxpool.New(ctx, targetDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observerDB := stdlib.OpenDBFromPool(observerPool)
+	t.Cleanup(func() { _ = observerDB.Close(); observerPool.Close() })
+	env := &Env{Name: "postgres", Engine: Postgres, DB: adminDB, AdminDB: adminDB, WorkerDB: workerDB,
+		Pool: workerPool, AppPool: appPool, Dialect: res.Dialect(), Resource: res,
+		AdminDSN: adminDSN}
+	// pgx Config.ConnString retains the original parsed credentials after field
+	// mutation. Serialize the actual app credentials for dedicated pool routing.
+	appURL, err := url.Parse(targetDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appConfig := appPool.Config().ConnConfig
+	appURL.User = url.UserPassword(appConfig.User, appConfig.Password)
+	env.TargetDSN = appURL.String()
+	env.Observer = NewObserver(observerDB, env.Dialect)
 	return env
 }
-
-var mysqlSharedMu sync.Mutex
 
 func openMySQL(t *testing.T) *Env {
 	t.Helper()
@@ -309,54 +351,13 @@ func openMySQL(t *testing.T) *Env {
 			AdminDSN:  baseDSN,
 			TargetDSN: targetDSN,
 		}
-		env.Observer = NewObserver(env.DB, env.Dialect)
+		env.Observer = independentObserver(t, env)
 		return env
 	}
 
-	// Fallback: user has privileges only on the configured single database.
-	// Serialize access and drop all tables before and after.
-	mysqlSharedMu.Lock()
-	cleanMySQLDatabase(ctx, adminRes.Pool())
-	t.Cleanup(func() {
-		cleanMySQLDatabase(context.Background(), adminRes.Pool())
-		_ = adminRes.Pool().Close()
-		mysqlSharedMu.Unlock()
-	})
-
-	env := &Env{
-		Name:      "mysql",
-		Engine:    MySQL,
-		DB:        adminRes.Pool(),
-		Dialect:   adminRes.Dialect(),
-		Resource:  adminRes,
-		AdminDSN:  baseDSN,
-		TargetDSN: baseDSN,
-	}
-	env.Observer = NewObserver(env.DB, env.Dialect)
-	return env
-}
-
-func cleanMySQLDatabase(ctx context.Context, db *sql.DB) {
-	rows, err := db.QueryContext(ctx, "SHOW TABLES")
-	if err != nil {
-		return
-	}
-	var tables []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err == nil {
-			tables = append(tables, name)
-		}
-	}
-	_ = rows.Close()
-	if len(tables) == 0 {
-		return
-	}
-	_, _ = db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0")
-	for _, tbl := range tables {
-		_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+strings.ReplaceAll(tbl, "`", "``")+"`")
-	}
-	_, _ = db.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1")
+	_ = adminRes.Pool().Close()
+	t.Fatal("UC-BLOCKED: cannot create disposable MySQL database; configured database is never cleared")
+	return nil
 }
 
 func replacePGDatabase(rawDSN, dbName string) (string, error) {
@@ -400,31 +401,65 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// OpenSQLiteMemory opens an isolated in-memory SQLite resource for quick tests.
+// OpenSQLiteMemory retains the legacy helper name, but uses an isolated WAL
+// file so the independent observer can read a committed snapshot during writes.
 func OpenSQLiteMemory(t *testing.T, name string) *Env {
 	t.Helper()
+	memoryName := filepath.Join(t.TempDir(), name+"_"+randomHex(4)+".db")
 	res, err := sqlite.Open(sqlite.Config{
-		Path:    name + "_" + randomHex(4),
-		Memory:  true,
+		Path:    memoryName,
+		Memory:  false,
 		MaxOpen: 8,
 		Key:     "uc-sqlite-mem-" + randomHex(4),
 	})
 	if err != nil {
-		t.Fatalf("sqlite.Open(memory): %v", err)
+		t.Fatalf("sqlite.Open(test WAL database): %v", err)
 	}
 	t.Cleanup(func() {
 		_ = res.Pool().Close()
 	})
 	env := &Env{
-		Name:     "sqlite",
-		Engine:   SQLite,
-		DB:       res.Pool(),
-		Dialect:  res.Dialect(),
-		Resource: res,
+		Name:      "sqlite",
+		TargetDSN: "",
+		Engine:    SQLite,
+		DB:        res.Pool(),
+		Dialect:   res.Dialect(),
+		Resource:  res,
 	}
-	env.Observer = NewObserver(env.DB, env.Dialect)
+	observerEnv := *env
+	observerEnv.TargetDSN = memoryName
+	env.Observer = independentObserver(t, &observerEnv)
 	return env
 }
 
 // WrapErr checks errors.Is cleanly.
 var _ = errors.Is
+
+// MigrationDB is exclusively for DDL and privileged test fixture setup.
+func (e *Env) MigrationDB() *sql.DB {
+	if e.AdminDB != nil {
+		return e.AdminDB
+	}
+	return e.DB
+}
+
+func independentObserver(t *testing.T, env *Env) *Observer {
+	t.Helper()
+	var db *sql.DB
+	if env.Engine == SQLite {
+		memory := !strings.Contains(env.TargetDSN, string(os.PathSeparator))
+		res, err := sqlite.Open(sqlite.Config{Path: env.TargetDSN, Memory: memory, MaxOpen: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		db = res.Pool()
+	} else {
+		res, err := mysql.Open(mysql.Config{DSN: env.TargetDSN, MaxOpen: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		db = res.Pool()
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return NewObserver(db, env.Dialect)
+}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -169,28 +170,75 @@ func (s *DBStore) upsertProviderSQL(d dbport.Dialect) string {
 }
 
 func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
+	current, err := s.GetProvider(ctx, p.TenantID, p.ID)
+	if errors.Is(err, ErrProviderNotFound) {
+		if p.Generation <= 0 {
+			p.Generation = 1
+		}
+		return s.CompareAndSwapProvider(ctx, p, 0)
+	}
+	if err != nil {
+		return err
+	}
+	if p.Generation <= 0 {
+		p.Generation = current.Generation
+	}
+	if p.Generation < current.Generation {
+		return ErrConflict
+	}
+	if (p.IssuerURL != current.IssuerURL || p.ClientID != current.ClientID) && p.Generation-current.Generation != 1 {
+		return ErrConflict
+	}
+	return s.CompareAndSwapProvider(ctx, p, current.Generation)
+}
+
+// CompareAndSwapProvider prevents stale writers from reusing or decreasing a
+// trust generation. A concurrent change is reported, never silently overwritten.
+func (s *DBStore) CompareAndSwapProvider(ctx context.Context, p ProviderConfig, expectedGeneration int64) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
-	scopesJSON, _ := json.Marshal(p.Scopes)
-	mapJSON, _ := json.Marshal(p.GroupRoleMap)
-	allowedGroupsJSON := marshalSyncedRoles(p.AllowedGroups)
-	updTS := dbport.TimestampParam(d, p.UpdatedAt)
-	crtTS := dbport.TimestampParam(d, p.CreatedAt)
-	gen := p.Generation
-	if gen <= 0 {
-		gen = 1
+	scopesJSON, err := json.Marshal(p.Scopes)
+	if err != nil {
+		return err
 	}
-
-	_, err = exec.exec(ctx, s.upsertProviderSQL(d),
-		p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL,
-		string(scopesJSON), p.GroupClaim, string(mapJSON),
-		p.CAPEM, boolParam(d, p.InsecureSkipVerify), allowedGroupsJSON, p.RegistrationMode, gen,
-		boolParam(d, p.Enabled), crtTS, updTS,
-	)
-	return err
+	mapJSON, err := json.Marshal(p.GroupRoleMap)
+	if err != nil {
+		return err
+	}
+	args := []any{p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL, string(scopesJSON), p.GroupClaim, string(mapJSON), p.CAPEM, boolParam(d, p.InsecureSkipVerify), marshalSyncedRoles(p.AllowedGroups), p.RegistrationMode, p.Generation, boolParam(d, p.Enabled), dbport.TimestampParam(d, p.CreatedAt), dbport.TimestampParam(d, p.UpdatedAt)}
+	if expectedGeneration == 0 {
+		q := s.upsertProviderSQL(d)
+		if i := strings.Index(q, " ON "); i >= 0 {
+			q = q[:i]
+		}
+		_, err = exec.exec(ctx, q, args...)
+		if dbport.IsUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	if p.Generation < expectedGeneration || p.Generation-expectedGeneration > 1 {
+		return ErrConflict
+	}
+	columns := strings.Split(providerCols, ", ")
+	sets := make([]string, 0, len(columns)-2)
+	values := append([]any(nil), args[2:]...)
+	for i, column := range columns[2:] {
+		sets = append(sets, column+"="+d.Placeholder(i+1))
+	}
+	values = append(values, p.TenantID, p.ID, expectedGeneration)
+	q := fmt.Sprintf("UPDATE %s SET %s WHERE tenant_id=%s AND provider_id=%s AND generation=%s", s.providersTable(), strings.Join(sets, ","), d.Placeholder(17), d.Placeholder(18), d.Placeholder(19))
+	n, err := exec.exec(ctx, q, values...)
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, error) {
@@ -290,11 +338,21 @@ func (s *DBStore) DeleteProvider(ctx context.Context, tenantID, providerID strin
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s",
-		s.providersTable(), d.Placeholder(1), d.Placeholder(2),
+		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s AND NOT EXISTS (SELECT 1 FROM %s WHERE tenant_id = %s AND provider_id = %s)",
+		s.providersTable(), d.Placeholder(1), d.Placeholder(2), s.linksTable(), d.Placeholder(3), d.Placeholder(4),
 	)
-	_, err = exec.exec(ctx, q, tenantID, providerID)
-	return err
+	n, err := exec.exec(ctx, q, tenantID, providerID, tenantID, providerID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if count, err := s.CountProviderLinks(ctx, tenantID, providerID); err != nil {
+			return err
+		} else if count > 0 {
+			return ErrConflict
+		}
+	}
+	return nil
 }
 
 func marshalSyncedRoles(roles []string) string {

@@ -196,7 +196,7 @@ func TestUC_OIDC_03_UnboundExternalIdentityNeverAutoMergesByEmail(t *testing.T) 
 		"tenancy":  tenancydb.MigrationsFor(database.EngineSQLite),
 		"identity": identitydb.MigrationsFor(database.EngineSQLite),
 		"oidc":     oidc.MigrationsFor(database.EngineSQLite),
-	}), 3000001, 4800035)
+	}), 3000001, 5000000)
 	if err != nil {
 		t.Fatalf("migration.New: %v", err)
 	}

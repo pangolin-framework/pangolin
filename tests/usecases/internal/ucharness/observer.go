@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
 )
@@ -28,26 +29,41 @@ func (o *Observer) Table(schema, table string) string {
 // Count returns the number of rows matching where (empty where counts all rows).
 func (o *Observer) Count(t *testing.T, tableExpr string, where string, args ...any) int64 {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	q := "SELECT COUNT(*) FROM " + tableExpr
 	if where != "" {
 		q += " WHERE " + where
 	}
 	var count int64
-	if err := o.db.QueryRowContext(context.Background(), q, args...).Scan(&count); err != nil {
+	if err := o.db.QueryRowContext(ctx, q, args...).Scan(&count); err != nil {
 		t.Fatalf("Observer.Count(%s): %v", q, err)
 	}
 	return count
 }
 
 // Row executes a single-row read query outside any tested UOW.
-func (o *Observer) Row(query string, args ...any) *sql.Row {
-	return o.db.QueryRowContext(context.Background(), query, args...)
+func (o *Observer) Row(query string, args ...any) database.Row {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return observedRow{row: o.db.QueryRowContext(ctx, query, args...), cancel: cancel}
+}
+
+type observedRow struct {
+	row    *sql.Row
+	cancel context.CancelFunc
+}
+
+func (r observedRow) Scan(dest ...any) error {
+	defer r.cancel()
+	return r.row.Scan(dest...)
 }
 
 // Rows executes a multi-row read query outside any tested UOW.
 func (o *Observer) Rows(t *testing.T, query string, args ...any) *sql.Rows {
 	t.Helper()
-	rows, err := o.db.QueryContext(context.Background(), query, args...)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+	rows, err := o.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		t.Fatalf("Observer.Rows(%s): %v", query, err)
 	}
@@ -63,7 +79,9 @@ func (o *Observer) Exists(t *testing.T, tableExpr string, where string, args ...
 // Exec executes an arbitrary setup or tamper SQL statement on the independent DB connection.
 func (o *Observer) Exec(t *testing.T, query string, args ...any) sql.Result {
 	t.Helper()
-	res, err := o.db.ExecContext(context.Background(), query, args...)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := o.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		t.Fatalf("Observer.Exec(%s): %v", query, err)
 	}
@@ -79,7 +97,9 @@ func (o *Observer) Placeholder(n int) string {
 func (o *Observer) StringVal(t *testing.T, query string, args ...any) (string, bool) {
 	t.Helper()
 	var v string
-	err := o.db.QueryRowContext(context.Background(), query, args...).Scan(&v)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := o.db.QueryRowContext(ctx, query, args...).Scan(&v)
 	if err == sql.ErrNoRows {
 		return "", false
 	}
@@ -91,12 +111,17 @@ func (o *Observer) StringVal(t *testing.T, query string, args ...any) (string, b
 
 // DebugRows returns a formatted dump of rows for diagnostic failure messages.
 func (o *Observer) DebugRows(query string, args ...any) string {
-	rows, err := o.db.QueryContext(context.Background(), query, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := o.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Sprintf("query error: %v", err)
 	}
 	defer func() { _ = rows.Close() }()
-	cols, _ := rows.Columns()
+	cols, err := rows.Columns()
+	if err != nil {
+		return fmt.Sprintf("columns error: %v", err)
+	}
 	out := fmt.Sprintf("cols=%v\n", cols)
 	for rows.Next() {
 		vals := make([]any, len(cols))
@@ -106,7 +131,12 @@ func (o *Observer) DebugRows(query string, args ...any) string {
 		}
 		if err := rows.Scan(ptrs...); err == nil {
 			out += fmt.Sprintf("  %v\n", vals)
+		} else {
+			return out + fmt.Sprintf("scan error: %v", err)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return out + fmt.Sprintf("rows error: %v", err)
 	}
 	return out
 }

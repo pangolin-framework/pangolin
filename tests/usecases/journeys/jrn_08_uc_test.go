@@ -25,10 +25,7 @@ import (
 )
 
 func TestUC_JRN_08_PerTenantDedicatedDBWithJobsAndWorkflow(t *testing.T) {
-	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		if env.Engine != ucharness.SQLite {
-			t.Skip("UC-ENV: JRN-08 dedicated SQLite pool routing uses SQLite opener in local harness")
-		}
+	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite}, func(t *testing.T, env *ucharness.Env) {
 		ucharness.Migrate(t, env,
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.ScopeMigration(env.Engine),

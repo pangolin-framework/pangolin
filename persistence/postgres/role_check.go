@@ -152,6 +152,28 @@ func ValidateAppRole(ctx context.Context, pool *pgxpool.Pool, opts ...RoleCheckO
 		return fmt.Errorf("validate postgres table ownership: %w", ownErr)
 	}
 
+	// Queue worker roles may bypass tenant isolation through permissive RLS
+	// policies without possessing the BYPASSRLS attribute. Membership (even via
+	// NOINHERIT/SET ROLE) in those roles is unsafe for an application principal.
+	var policySchema, policyTable string
+	policyErr := pool.QueryRow(ctx, `SELECT n.nspname, c.relname
+FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid
+JOIN pg_namespace n ON n.oid=c.relnamespace
+WHERE p.polpermissive AND p.polcmd IN ('*','r')
+AND (p.polqual IS NULL OR pg_get_expr(p.polqual,p.polrelid) = 'true')
+AND EXISTS (SELECT 1 FROM unnest(p.polroles) AS role_id
+            WHERE role_id=0 OR pg_has_role(current_user,role_id,'MEMBER'))
+AND n.nspname NOT IN ('pg_catalog','information_schema')
+AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid
+            AND a.attname='tenant_id' AND a.attnum>0 AND NOT a.attisdropped)
+ORDER BY 1,2 LIMIT 1`).Scan(&policySchema, &policyTable)
+	if policyErr == nil {
+		return fmt.Errorf("%w: role %q can use a global RLS policy on %s.%s", ErrUnsafeRole, roleName, policySchema, policyTable)
+	}
+	if !errors.Is(policyErr, pgx.ErrNoRows) {
+		return fmt.Errorf("validate postgres global RLS policies: %w", policyErr)
+	}
+
 	for _, tbl := range tables {
 		var owns, rlsEnabled, forceRLS bool
 		err := pool.QueryRow(ctx, `SELECT pg_has_role(current_user, c.relowner, 'MEMBER'), c.relrowsecurity, c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')`, tbl.Schema, tbl.Table).Scan(&owns, &rlsEnabled, &forceRLS)

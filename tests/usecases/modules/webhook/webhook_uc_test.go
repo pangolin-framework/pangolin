@@ -387,24 +387,57 @@ func TestUC_WH_07_TwoConcurrentDispatchersDoNotDoubleDeliver(t *testing.T) {
 		pol.AllowPrivateTargets = true
 
 		var deliveries atomic.Int64
+		var deliveryMu sync.Mutex
+		seenIDs := map[string]int{}
+		expectedIDs := map[string]bool{}
 		hc := &http.Client{
-			Transport: rtFunc(func(_ *http.Request) (*http.Response, error) {
+			Transport: rtFunc(func(request *http.Request) (*http.Response, error) {
 				deliveries.Add(1)
+				deliveryMu.Lock()
+				seenIDs[request.Header.Get(webhook.HeaderWebhookID)]++
+				deliveryMu.Unlock()
 				rec := httptest.NewRecorder()
 				rec.WriteHeader(http.StatusOK)
 				return rec.Result(), nil
 			}),
 		}
 		svc1, actors := setupWebhook(t, env, clk, pol, webhook.WithHTTPClient(hc))
-		st2, _ := webhookdb.NewStore(env.DB, env.Dialect)
-		svc2, _ := webhook.NewService(newEventReg(t), st2, pol, webhook.WithClock(clk), webhook.WithHTTPClient(hc))
+		st2, err := webhookdb.NewStore(env.DB, env.Dialect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc2, err := webhook.NewService(newEventReg(t), st2, pol, webhook.WithClock(clk), webhook.WithHTTPClient(hc))
+		if err != nil {
+			t.Fatal(err)
+		}
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
-		_, _, _ = svc1.CreateSubscription(alphaCtx, "https://conc.example.com/wh", []string{"order.paid"})
+		if _, _, err := svc1.CreateSubscription(alphaCtx, "https://conc.example.com/wh", []string{"order.paid"}); err != nil {
+			t.Fatal(err)
+		}
 		for i := 0; i < 6; i++ {
-			_, _ = svc1.Publish(alphaCtx, "order.paid", json.RawMessage(`{"i":1}`))
+			if n, err := svc1.Publish(alphaCtx, "order.paid", json.RawMessage(`{"i":1}`)); err != nil || n != 1 {
+				t.Fatalf("publish count=%d err=%v", n, err)
+			}
 		}
 
+		rows := env.Observer.Rows(t, "SELECT id FROM "+env.Observer.Table("pangolin_webhook", "deliveries"))
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			expectedIDs[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(expectedIDs) != 6 {
+			t.Fatal("expected six distinct persisted deliveries")
+		}
 		t.Run("happy-two-dispatchers-via-barrier-deliver-each-exactly-once", func(t *testing.T) {
 			var totalSucc atomic.Int64
 			errs := ucharness.RunBarrier(2, func(idx int) error {
@@ -421,6 +454,16 @@ func TestUC_WH_07_TwoConcurrentDispatchersDoNotDoubleDeliver(t *testing.T) {
 			})
 			if len(errs) > 0 || totalSucc.Load() != 6 || deliveries.Load() != 6 {
 				t.Fatalf("errs=%v succ=%d httpCalls=%d, want 6/6", errs, totalSucc.Load(), deliveries.Load())
+			}
+			deliveryMu.Lock()
+			defer deliveryMu.Unlock()
+			if len(seenIDs) != len(expectedIDs) {
+				t.Fatalf("unexpected delivery identities: %v", seenIDs)
+			}
+			for id := range expectedIDs {
+				if seenIDs[id] != 1 {
+					t.Fatalf("delivery %s sent %d times", id, seenIDs[id])
+				}
 			}
 		})
 

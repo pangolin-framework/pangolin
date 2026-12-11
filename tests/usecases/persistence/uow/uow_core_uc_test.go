@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
@@ -1180,10 +1182,7 @@ type routingResolverFunc func(context.Context) (uow.Resource, error)
 func (f routingResolverFunc) Resolve(ctx context.Context) (uow.Resource, error) { return f(ctx) }
 
 func TestUC_UOW_20_SingleConnPoolRequiresNewTimeoutAndDepthLimit(t *testing.T) {
-	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		if env.Engine != ucharness.Postgres {
-			t.Skip("UC-ENV: UC-UOW-20 requires PostgreSQL single-connection pool")
-		}
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
 		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
 		actors := ucharness.NewActors(t, env)
 		ctx := actors.AsUser(t, "t-alpha", "alice")
@@ -1206,9 +1205,22 @@ func TestUC_UOW_20_SingleConnPoolRequiresNewTimeoutAndDepthLimit(t *testing.T) {
 		})
 
 		t.Run("negative-single-conn-pool-requires-new-fails-within-deadline", func(t *testing.T) {
-			env.DB.SetMaxOpenConns(1)
-			defer env.DB.SetMaxOpenConns(8)
-			mgr := env.NewUOW()
+			copyEnv := *env
+			if env.Engine == ucharness.Postgres {
+				cfg := env.AppPool.Config()
+				cfg.MaxConns = 1
+				cfg.MinConns = 0
+				pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+				copyEnv.Resource = &postgres.Resource{Pool: pool, Key: "single-connection"}
+			} else {
+				env.DB.SetMaxOpenConns(1)
+				defer env.DB.SetMaxOpenConns(8)
+			}
+			mgr := copyEnv.NewUOW()
 			start := time.Now()
 			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Timeout: 150 * time.Millisecond}, func(work context.Context) error {
 				return mgr.Within(work, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew, Timeout: 100 * time.Millisecond}, func(context.Context) error {

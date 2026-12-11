@@ -293,8 +293,8 @@ func TestUC_TAG_04_SearchMatchAnyAllPredicateSQLAndWildcardEscape(t *testing.T) 
 			}
 
 			// PredicateSQL embedded inside real SQL query on env.DB!
-			_, _ = env.DB.Exec(`CREATE TABLE IF NOT EXISTS uc_books_04 (id TEXT PRIMARY KEY)`)
-			_, _ = env.DB.Exec(`INSERT INTO uc_books_04(id) VALUES ('b-both'),('b-one'),('b-none')`)
+			env.Observer.Exec(t, `CREATE TABLE IF NOT EXISTS uc_books_04 (id VARCHAR(128) PRIMARY KEY)`)
+			env.Observer.Exec(t, `INSERT INTO uc_books_04(id) VALUES ('b-both'),('b-one'),('b-none')`)
 			owner := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
 			pred, args, err := objecttags.PredicateSQL(env.Dialect, objecttags.MatchAllOf, "book", "uc_books_04.id", owner, []string{tPct.ID, tUnd.ID}, 1)
 			if err != nil {

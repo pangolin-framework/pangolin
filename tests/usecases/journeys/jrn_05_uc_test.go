@@ -71,6 +71,9 @@ func (s portableBookStore) createSchema(t *testing.T, env *ucharness.Env) {
 		)`
 	}
 	env.Observer.Exec(t, sqlStmt)
+	if env.Engine == ucharness.Postgres {
+		env.Observer.Exec(t, "GRANT SELECT,INSERT,UPDATE,DELETE ON uc_jrn05_books TO pangolin_app")
+	}
 }
 
 func (s portableBookStore) ExistsByKey(ctx context.Context, key string) (bool, error) {

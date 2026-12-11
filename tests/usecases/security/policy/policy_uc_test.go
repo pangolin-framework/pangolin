@@ -66,7 +66,7 @@ func TestUC_POL_02_CrossTenantGrantIsolation(t *testing.T) {
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.PolicyMigration(env.Engine),
 		)
-		store, err := policydb.NewStore(env.DB, env.Dialect)
+		store, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
 		if err != nil {
 			t.Fatalf("policydb.NewStore: %v", err)
 		}
@@ -189,7 +189,7 @@ func TestUC_POL_05_ManagerGrantRevokePersistenceAndImmediateEffect(t *testing.T)
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.PolicyMigration(env.Engine),
 		)
-		store, err := policydb.NewStore(env.DB, env.Dialect)
+		store, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
 		if err != nil {
 			t.Fatalf("policydb.NewStore: %v", err)
 		}
@@ -255,7 +255,7 @@ func TestUC_POL_06_HTTPPermissionsAndNoSelfEscalation(t *testing.T) {
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.PolicyMigration(env.Engine),
 	)
-	store, _ := policydb.NewStore(env.DB, env.Dialect)
+	store, _ := policydb.NewStore(env.MigrationDB(), env.Dialect)
 	b := policy.NewDefinitionBuilder()
 	_ = policy.RegisterManagementPermissions(b)
 	b.Add(policy.PermissionDefinition{Code: "orders.read", Group: "orders"})

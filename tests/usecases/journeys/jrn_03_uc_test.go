@@ -70,7 +70,10 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 
 		t.Run("happy-stage-commit-overwrite-version-tag-share-redeem-and-revoke", func(t *testing.T) {
 			// 1. Stage & Commit blob v1 + ObjectVersioning v1.
-			s1, _ := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v1-content"))
+			s1, stageErr := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v1-content"))
+			if stageErr != nil {
+				t.Fatal(stageErr)
+			}
 			var v1, v2 objectversioning.Version
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				if _, err := cont.Commit(work, s1.ID); err != nil {
@@ -86,7 +89,10 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 			}
 
 			// 2. Overwrite with blob v2 + ObjectVersioning v2 (v1 preserved!).
-			s2, _ := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v2-content"))
+			s2, stageErr2 := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v2-content"))
+			if stageErr2 != nil {
+				t.Fatal(stageErr2)
+			}
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				if _, err := cont.Commit(work, s2.ID); err != nil {
 					return err
@@ -174,7 +180,10 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 		})
 
 		t.Run("boundary-rolled-back-blob-commit-leaves-invisible", func(t *testing.T) {
-			sRb, _ := cont.Stage(aliceCtx, "rb.txt", "text/plain", strings.NewReader("rb"))
+			sRb, stageErr := cont.Stage(aliceCtx, "rb.txt", "text/plain", strings.NewReader("rb"))
+			if stageErr != nil {
+				t.Fatal(stageErr)
+			}
 			_ = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				_, _ = cont.Commit(work, sRb.ID)
 				return errors.New("abort")

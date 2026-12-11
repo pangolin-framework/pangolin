@@ -170,23 +170,29 @@ func TestUC_AK_07_CreatorBoundResourcePolicyOwnershipAndAllowlist(t *testing.T) 
 
 		keyCtx := actors.AsService(t, "t-alpha", issued.Key.PrincipalRef().ID)
 
-		// Owned + in allowlist -> ALLOWED.
-		if err := deploySite(keyCtx, "site-alice-1"); err != nil {
-			t.Fatalf("owned + allowlisted site denied: %v", err)
-		}
-		// Owned + NOT in allowlist -> DENIED (narrowed by key restriction).
-		if err := deploySite(keyCtx, "site-alice-2"); !errors.Is(err, scope.ErrDenied) {
-			t.Fatalf("non-allowlisted site = %v, want ErrDenied", err)
-		}
-		// In allowlist + NOT owned by creator -> DENIED (allowlist cannot create resource permission!).
-		if err := deploySite(keyCtx, "site-bob-1"); !errors.Is(err, scope.ErrDenied) {
-			t.Fatalf("allowlist escalation onto bob's site = %v, want ErrDenied", err)
-		}
-		// Live ownership transfer away from creator -> immediately DENIED on next request!
-		siteOwners["site-alice-1"] = bobAcc.ID
-		if err := deploySite(keyCtx, "site-alice-1"); !errors.Is(err, scope.ErrDenied) {
-			t.Fatalf("post-transfer site access = %v, want ErrDenied", err)
-		}
+		t.Run("happy-owned-and-allowlisted", func(t *testing.T) {
+			// Owned + in allowlist -> ALLOWED.
+			if err := deploySite(keyCtx, "site-alice-1"); err != nil {
+				t.Fatalf("owned + allowlisted site denied: %v", err)
+			}
+		})
+		t.Run("negative-allowlist-never-grants-ownership", func(t *testing.T) {
+			// Owned + NOT in allowlist -> DENIED (narrowed by key restriction).
+			if err := deploySite(keyCtx, "site-alice-2"); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("non-allowlisted site = %v, want ErrDenied", err)
+			}
+			// In allowlist + NOT owned by creator -> DENIED (allowlist cannot create resource permission!).
+			if err := deploySite(keyCtx, "site-bob-1"); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("allowlist escalation onto bob's site = %v, want ErrDenied", err)
+			}
+		})
+		t.Run("boundary-ownership-transfer-revokes", func(t *testing.T) {
+			// Live ownership transfer away from creator -> immediately DENIED on next request!
+			siteOwners["site-alice-1"] = bobAcc.ID
+			if err := deploySite(keyCtx, "site-alice-1"); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("post-transfer site access = %v, want ErrDenied", err)
+			}
+		})
 	})
 }
 
@@ -285,12 +291,16 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 	aliceCtx := actors.AsUser(t, "t-alpha", aliceAcc.ID)
 	adminCtx := actors.AsUser(t, "t-alpha", "admin")
 
+	var beforeFinal func()
 	// Job handler revalidates credential inside final ReadWrite UOW with LockRow: true AND records non-secret audit!
 	jobReg, err := jobs.NewRegistry(1024, jobs.Definition{
 		Type:     "deploy.activate",
 		Version:  1,
 		Validate: func(json.RawMessage) error { return nil },
 		Handle: func(hCtx context.Context, j jobs.Job) error {
+			if beforeFinal != nil {
+				beforeFinal()
+			}
 			return uowMgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
 				reval, err := akSvc.Revalidate(txCtx, apikey.RevalidateRequest{
 					Target:       j.Owner,
@@ -384,93 +394,137 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 		}
 	}
 
-	// Subcase A: Key revoked after enqueue -> worker 1 AND restarted worker 2 reject activation!
-	kA, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-a", Permissions: []string{"deployments.write", "jobs.enqueue"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	enqueueWithKey("dep-revoke", kA)
-	if err := akSvc.Revoke(aliceCtx, ga, kA.Key.ID); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := newWorker("worker-1").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
-		t.Fatalf("AK-010 revoke worker-1 = (%v, %v), want (false, ErrDenied)", ok, err)
-	}
-	clk.Advance(2 * time.Second) // Advance past retry backoff; second worker retries -> MUST still reject!
-	if ok, err := newWorker("worker-2").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
-		t.Fatalf("AK-010 revoke worker-2 = (%v, %v), want (false, ErrDenied)", ok, err)
-	}
+	t.Run("negative-key-revoked-after-enqueue", func(t *testing.T) {
+		// Subcase A: Key revoked after enqueue -> worker 1 AND restarted worker 2 reject activation!
+		kA, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-a", Permissions: []string{"deployments.write", "jobs.enqueue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueueWithKey("dep-revoke", kA)
+		if err := akSvc.Revoke(aliceCtx, ga, kA.Key.ID); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := newWorker("worker-1").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("AK-010 revoke worker-1 = (%v, %v), want (false, ErrDenied)", ok, err)
+		}
+		clk.Advance(2 * time.Second) // Advance past retry backoff; second worker retries -> MUST still reject!
+		if ok, err := newWorker("worker-2").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("AK-010 revoke worker-2 = (%v, %v), want (false, ErrDenied)", ok, err)
+		}
 
-	// Subcase B: Creator's Allow grant removed after enqueue -> worker rejects activation!
-	kB, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-b", Permissions: []string{"deployments.write", "jobs.enqueue"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	enqueueWithKey("dep-grant-removed", kB)
-	_ = polStore.SetGrant(ctx, policy.Grant{
-		Scope: alphaScope, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
-		Permission: "deployments.write", Decision: policy.Abstain,
 	})
-	if ok, err := newWorker("worker-3").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
-		t.Fatalf("AK-010 grant-removed worker-3 = (%v, %v), want (false, ErrDenied)", ok, err)
-	}
+	t.Run("negative-grant-removed-after-enqueue", func(t *testing.T) {
+		// Subcase B: Creator's Allow grant removed after enqueue -> worker rejects activation!
+		kB, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-b", Permissions: []string{"deployments.write", "jobs.enqueue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueueWithKey("dep-grant-removed", kB)
+		_ = polStore.SetGrant(ctx, policy.Grant{
+			Scope: alphaScope, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+			Permission: "deployments.write", Decision: policy.Abstain,
+		})
+		if ok, err := newWorker("worker-3").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("AK-010 grant-removed worker-3 = (%v, %v), want (false, ErrDenied)", ok, err)
+		}
 
-	// Subcase C: Creator suspended after enqueue -> worker rejects activation!
-	_ = polStore.SetGrant(ctx, policy.Grant{
-		Scope: alphaScope, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
-		Permission: "deployments.write", Decision: policy.Allow,
 	})
-	kC, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-c", Permissions: []string{"deployments.write", "jobs.enqueue"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	enqueueWithKey("dep-suspended", kC)
-	if _, err := idSvc.SuspendAccount(adminCtx, ga, aliceAcc.ID, "suspended before activate"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := newWorker("worker-4").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
-		t.Fatalf("AK-010 suspended worker-4 = (%v, %v), want (false, ErrDenied)", ok, err)
-	}
-	// Exhaust retries for earlier blocked jobs while still denied so they move to dead state.
-	for i := 0; i < 4; i++ {
-		clk.Advance(2 * time.Second)
-		_, _ = newWorker("worker-drain").Process(ctx)
-	}
+	t.Run("boundary-creator-suspended-and-restarted-workers", func(t *testing.T) {
+		// Subcase C: Creator suspended after enqueue -> worker rejects activation!
+		_ = polStore.SetGrant(ctx, policy.Grant{
+			Scope: alphaScope, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
+			Permission: "deployments.write", Decision: policy.Allow,
+		})
+		kC, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-c", Permissions: []string{"deployments.write", "jobs.enqueue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueueWithKey("dep-suspended", kC)
+		if _, err := idSvc.SuspendAccount(adminCtx, ga, aliceAcc.ID, "suspended before activate"); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := newWorker("worker-4").Process(ctx); ok || !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("AK-010 suspended worker-4 = (%v, %v), want (false, ErrDenied)", ok, err)
+		}
+		// Exhaust retries for earlier blocked jobs while still denied so they move to dead state.
+		for i := 0; i < 4; i++ {
+			clk.Advance(2 * time.Second)
+			_, _ = newWorker("worker-drain").Process(ctx)
+		}
 
-	// None of the blocked deployments may be marked active!
-	var activeCount int
-	if err := env.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM uc_deployments`).Scan(&activeCount); err != nil || activeCount != 0 {
-		t.Fatalf("blocked deployments activated = %d (err=%v), want 0", activeCount, err)
-	}
+		// None of the blocked deployments may be marked active!
+		var activeCount int
+		if err := env.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM uc_deployments`).Scan(&activeCount); err != nil || activeCount != 0 {
+			t.Fatalf("blocked deployments activated = %d (err=%v), want 0", activeCount, err)
+		}
 
-	// Subcase D: Valid key activates cleanly AND audit/job records preserve key.ID + creator with ZERO raw secret (AK-013)!
-	_, _ = idSvc.ActivateAccount(adminCtx, ga, aliceAcc.ID)
-	kOK, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-ok", Permissions: []string{"deployments.write", "jobs.enqueue"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	enqueueWithKey("dep-ok", kOK)
-	if ok, err := newWorker("worker-ok").Process(ctx); !ok || err != nil {
-		t.Fatalf("dep-ok worker-ok = (%v, %v), want (true, nil)", ok, err)
-	}
-	if err := env.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM uc_deployments WHERE id = 'dep-ok' AND status = 'active'`).Scan(&activeCount); err != nil || activeCount != 1 {
-		t.Fatalf("dep-ok active count = %d (err=%v), want 1", activeCount, err)
-	}
+	})
+	t.Run("happy-valid-key-activates-with-redacted-audit", func(t *testing.T) {
+		var activeCount int
+		// Subcase D: Valid key activates cleanly AND audit/job records preserve key.ID + creator with ZERO raw secret (AK-013)!
+		_, _ = idSvc.ActivateAccount(adminCtx, ga, aliceAcc.ID)
+		kOK, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "job-key-ok", Permissions: []string{"deployments.write", "jobs.enqueue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueueWithKey("dep-ok", kOK)
+		if ok, err := newWorker("worker-ok").Process(ctx); !ok || err != nil {
+			t.Fatalf("dep-ok worker-ok = (%v, %v), want (true, nil)", ok, err)
+		}
+		if err := env.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM uc_deployments WHERE id = 'dep-ok' AND status = 'active'`).Scan(&activeCount); err != nil || activeCount != 1 {
+			t.Fatalf("dep-ok active count = %d (err=%v), want 1", activeCount, err)
+		}
 
-	// AK-013: Assert ZERO raw secrets appear in pangolin_jobs_jobs.document or pangolin_audit_entries.
-	var docBytes []byte
-	if err := env.DB.QueryRowContext(ctx, `SELECT document FROM pangolin_jobs_jobs WHERE id = 'dep-ok'`).Scan(&docBytes); err != nil {
-		t.Fatal(err)
-	}
-	docStr := string(docBytes)
-	if strings.Contains(docStr, kOK.Secret) || !strings.Contains(docStr, kOK.Key.ID) {
-		t.Fatalf("AK-013 job document violated redaction/attribution: containsSecret=%v containsKeyID=%v", strings.Contains(docStr, kOK.Secret), strings.Contains(docStr, kOK.Key.ID))
-	}
-	var auditExtra string
-	if err := env.DB.QueryRowContext(ctx, `SELECT extra_properties FROM pangolin_audit_records WHERE resource = 'deployment:dep-ok'`).Scan(&auditExtra); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(auditExtra, kOK.Secret) || !strings.Contains(auditExtra, kOK.Key.ID) || !strings.Contains(auditExtra, aliceAcc.ID) {
-		t.Fatalf("AK-013 audit entry violated redaction/attribution: %s", auditExtra)
-	}
+		// AK-013: Assert ZERO raw secrets appear in pangolin_jobs_jobs.document or pangolin_audit_entries.
+		var docBytes []byte
+		if err := env.DB.QueryRowContext(ctx, `SELECT document FROM pangolin_jobs_jobs WHERE id = 'dep-ok'`).Scan(&docBytes); err != nil {
+			t.Fatal(err)
+		}
+		docStr := string(docBytes)
+		if strings.Contains(docStr, kOK.Secret) || !strings.Contains(docStr, kOK.Key.ID) {
+			t.Fatalf("AK-013 job document violated redaction/attribution: containsSecret=%v containsKeyID=%v", strings.Contains(docStr, kOK.Secret), strings.Contains(docStr, kOK.Key.ID))
+		}
+		var auditExtra string
+		if err := env.DB.QueryRowContext(ctx, `SELECT extra_properties FROM pangolin_audit_records WHERE resource = 'deployment:dep-ok'`).Scan(&auditExtra); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(auditExtra, kOK.Secret) || !strings.Contains(auditExtra, kOK.Key.ID) || !strings.Contains(auditExtra, aliceAcc.ID) {
+			t.Fatalf("AK-013 audit entry violated redaction/attribution: %s", auditExtra)
+		}
+	})
+	t.Run("boundary-grant-removal-between-admission-and-final-guard", func(t *testing.T) {
+		issued, err := akSvc.Create(aliceCtx, ga, apikey.CreateRequest{Name: "race-key", Permissions: []string{"deployments.write", "jobs.enqueue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueueWithKey("dep-grant-race", issued)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		beforeFinal = func() { close(entered); <-release }
+		go func() { _, err := newWorker("worker-grant-race").Process(ctx); done <- err }()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker never reached final guard")
+		}
+		grantErr := polStore.SetGrant(ctx, policy.Grant{Scope: alphaScope, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP), Permission: "deployments.write", Decision: policy.Abstain})
+		close(release)
+		select {
+		case err := <-done:
+			if !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("stale creator admission authorized final activation: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker final guard stuck")
+		}
+		beforeFinal = nil
+		if grantErr != nil {
+			t.Fatal(grantErr)
+		}
+		if count := env.Observer.Count(t, "uc_deployments", "id='dep-grant-race'"); count != 0 {
+			t.Fatalf("revoked grant activated deployment: %d", count)
+		}
+	})
+
 }

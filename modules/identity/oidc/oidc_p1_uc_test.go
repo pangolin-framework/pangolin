@@ -210,7 +210,7 @@ func p1SetupOIDC(t *testing.T, clk func() time.Time) (*sql.DB, *modid.Service, *
 		"tenancy":  tenancydb.MigrationsFor(database.EngineSQLite),
 		"identity": identitydb.MigrationsFor(database.EngineSQLite),
 		"oidc":     oidc.MigrationsFor(database.EngineSQLite),
-	}), 3000001, 4800035)
+	}), 3000001, 5000000)
 	if err != nil {
 		t.Fatalf("migration.New: %v", err)
 	}

@@ -92,12 +92,16 @@ func TestUC_BLB_01_StageCommitAndRollbackGC(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stage: %v", err)
 			}
-			_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			rollbackErr := errors.New("business-rollback")
+			err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				if _, err := c.Commit(work, staged.ID); err != nil {
 					return err
 				}
-				return errors.New("business-rollback")
+				return rollbackErr
 			})
+			if !errors.Is(err, rollbackErr) {
+				t.Fatalf("rollback err=%v", err)
+			}
 			// Rolled-back Commit remains staged/invisible.
 			if _, _, err := c.Open(ctx, staged.ID); !errors.Is(err, blob.ErrNotFound) {
 				t.Fatalf("Open after rollback err = %v, want ErrNotFound", err)
@@ -139,55 +143,68 @@ func TestUC_BLB_01_StageCommitAndRollbackGC(t *testing.T) {
 }
 
 func TestUC_BLB_02_QuotaCommittedPlusStagedPlusNew(t *testing.T) {
-	env := ucharness.OpenSQLiteMemory(t, "blb_02")
-	_, c, mgr, actors := setupBlob(t, env, blob.ContainerConfig{
-		Name:         "avatars",
-		QuotaFeature: "storage.max_bytes",
-	}, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
-		return 100, nil
-	}))
-	ctx := actors.AsUser(t, "t-alpha", "alice")
-
-	// Commit 40 bytes, stage 40 bytes -> used = 80 bytes (remaining = 20).
-	s1, err := c.Stage(ctx, "a.bin", "application/octet-stream", bytes.NewReader(make([]byte, 40)))
-	if err != nil {
-		t.Fatalf("Stage 40: %v", err)
+	for _, scenario := range []string{"negative-over-quota-rejected-no-file-left", "happy-exact-remaining-quota-allowed", "boundary-quota-isolated-per-tenant", "concurrent-reservations-never-exceed-hard-limit"} {
+		t.Run(scenario, func(t *testing.T) {
+			ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+				_, c, mgr, actors := setupBlob(t, env, blob.ContainerConfig{Name: "avatars", QuotaFeature: "storage.max_bytes"}, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) { return 100, nil }))
+				ctx := actors.AsUser(t, "t-alpha", "alice")
+				if scenario == "concurrent-reservations-never-exceed-hard-limit" {
+					errs := ucharness.RunBarrier(2, func(int) error {
+						_, err := c.Stage(ctx, "race.bin", "application/octet-stream", bytes.NewReader(make([]byte, 60)))
+						return err
+					})
+					if len(errs) != 1 || !errors.Is(errs[0], blob.ErrQuotaExceeded) {
+						t.Fatalf("reservation race errors=%v", errs)
+					}
+					usage, err := c.Usage(ctx)
+					if err != nil || usage.StagedBytes != 60 {
+						t.Fatalf("usage=%+v err=%v", usage, err)
+					}
+					if n := env.Observer.Count(t, env.Observer.Table("pangolin_blob", "objects"), "state='staged'"); n != 1 {
+						t.Fatalf("persisted reservations=%d", n)
+					}
+					return
+				}
+				first, err := c.Stage(ctx, "committed.bin", "application/octet-stream", bytes.NewReader(make([]byte, 40)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error { _, err := c.Commit(work, first.ID); return err }); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.Stage(ctx, "staged.bin", "application/octet-stream", bytes.NewReader(make([]byte, 40))); err != nil {
+					t.Fatal(err)
+				}
+				switch scenario {
+				case "negative-over-quota-rejected-no-file-left":
+					if _, err := c.Stage(ctx, "over.bin", "application/octet-stream", bytes.NewReader(make([]byte, 21))); !errors.Is(err, blob.ErrQuotaExceeded) {
+						t.Fatalf("quota error=%v", err)
+					}
+					usage, err := c.Usage(ctx)
+					if err != nil || usage.CommittedBytes != 40 || usage.StagedBytes != 40 {
+						t.Fatalf("usage=%+v err=%v", usage, err)
+					}
+				case "happy-exact-remaining-quota-allowed":
+					if _, err := c.Stage(ctx, "exact.bin", "application/octet-stream", bytes.NewReader(make([]byte, 20))); err != nil {
+						t.Fatal(err)
+					}
+					usage, err := c.Usage(ctx)
+					if err != nil || usage.CommittedBytes+usage.StagedBytes != 100 {
+						t.Fatalf("usage=%+v err=%v", usage, err)
+					}
+				case "boundary-quota-isolated-per-tenant":
+					beta := actors.AsUser(t, "t-beta", "bob")
+					if _, err := c.Stage(beta, "isolated.bin", "application/octet-stream", bytes.NewReader(make([]byte, 100))); err != nil {
+						t.Fatal(err)
+					}
+					usage, err := c.Usage(beta)
+					if err != nil || usage.StagedBytes != 100 {
+						t.Fatalf("usage=%+v err=%v", usage, err)
+					}
+				}
+			})
+		})
 	}
-	_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-		_, err := c.Commit(work, s1.ID)
-		return err
-	})
-	if _, err := c.Stage(ctx, "b.bin", "application/octet-stream", bytes.NewReader(make([]byte, 40))); err != nil {
-		t.Fatalf("Stage second 40: %v", err)
-	}
-
-	t.Run("negative-over-quota-rejected-no-file-left", func(t *testing.T) {
-		_, err := c.Stage(ctx, "over.bin", "application/octet-stream", bytes.NewReader(make([]byte, 21)))
-		if !errors.Is(err, blob.ErrQuotaExceeded) {
-			t.Fatalf("over quota err = %v, want ErrQuotaExceeded", err)
-		}
-		u, _ := c.Usage(ctx)
-		if u.CommittedBytes != 40 || u.StagedBytes != 40 {
-			t.Fatalf("usage after rejected Stage = %+v", u)
-		}
-	})
-
-	t.Run("happy-exact-remaining-quota-allowed", func(t *testing.T) {
-		if _, err := c.Stage(ctx, "exact.bin", "application/octet-stream", bytes.NewReader(make([]byte, 20))); err != nil {
-			t.Fatalf("exact quota Stage err = %v", err)
-		}
-		u, _ := c.Usage(ctx)
-		if u.CommittedBytes+u.StagedBytes != 100 {
-			t.Fatalf("total usage = %d, want 100", u.CommittedBytes+u.StagedBytes)
-		}
-	})
-
-	t.Run("boundary-quota-isolated-per-tenant", func(t *testing.T) {
-		betaCtx := actors.AsUser(t, "t-beta", "bob")
-		if _, err := c.Stage(betaCtx, "beta.bin", "application/octet-stream", bytes.NewReader(make([]byte, 100))); err != nil {
-			t.Fatalf("t-beta independent quota Stage err = %v", err)
-		}
-	})
 }
 
 func TestUC_BLB_03_StreamExceedingMaxObjectBytesLeavesNoFile(t *testing.T) {

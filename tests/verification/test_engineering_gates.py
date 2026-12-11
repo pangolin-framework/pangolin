@@ -13,6 +13,8 @@ import dependencies
 import nats_fixture
 import release_manifest
 import test_runner
+import usecase_evidence
+from _regression_proofs import fixture as regression_fixture
 
 
 class EngineeringGates(unittest.TestCase):
@@ -143,7 +145,7 @@ class EngineeringGates(unittest.TestCase):
             root = Path(directory)
             self.assertTrue(root.resolve().is_relative_to((ROOT / ".cache").resolve()))
             names = [
-                "unit.out", "integration.out", "e2e.out", "cli.out", "merged.out",
+                "unit.out", "integration.out", "usecases-root.out", "e2e.out", "cli.out", "merged.out",
                 "coverage.json", "coverage.html", "go-list.json", "exclusions.json",
                 "dependencies.json", "templates.json", "command.log",
             ]
@@ -171,9 +173,29 @@ class EngineeringGates(unittest.TestCase):
                 "artifacts": artifacts,
                 "tests": list(release_manifest.load_mapping(ROOT)["unit_tests"].values()),
             }
+            report["usecase_evidence"] = {}
+            for module in ("root", *usecase_evidence.OPTIONAL):
+                expected = usecase_evidence.catalog(ROOT, module)
+                paths = {(key.split(":",1)[0], path) for key, contract in expected.items() for path in contract["paths"]}
+                tests = set()
+                for pkg, path in paths:
+                    parts = path.split("/")
+                    tests.update((pkg,"/".join(parts[:i])) for i in range(1,len(parts)+1))
+                events = [{"Action":"run","Package":pkg,"Test":path} for pkg,path in sorted(tests)]
+                events += [{"Action":"pass","Package":pkg,"Test":path} for pkg,path in sorted(tests,reverse=True)]
+                events += [{"Action":"pass","Package":pkg} for pkg in sorted({p for p,_ in tests})]
+                log = "\n".join(json.dumps(event) for event in events)
+                filename = "usecases-" + module.replace("/","-") + ".log"
+                (root/filename).write_text(log,encoding="utf-8")
+                artifacts[filename] = contracts.digest(root/filename)
+                commands.append({"name":"usecases-"+module.replace("/","-"),"exit_code":0,"log":filename,"sha256":artifacts[filename]})
+                report["usecase_evidence"][module] = usecase_evidence.validate(log,expected,profile="release",commit="a"*40,expected_commit="a"*40)
+            artifacts.update(regression_fixture(root)[0])
             test_runner.validate_report(report, "a" * 40, root)
             changes = {
                 "wrong-commit": lambda r: r.update(commit="b" * 40),
+                "missing-uc-records": lambda r: r.update(usecase_evidence={}),
+                "missing-regression-proof": lambda r: r["artifacts"].pop("regression-mutations.json"),
                 "dirty": lambda r: r.update(working_tree_dirty=True),
                 "status-failed": lambda r: r.update(status="failed"),
                 "wrong-baseline": lambda r: r.update(baseline="wrong"),

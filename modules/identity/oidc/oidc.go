@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -105,6 +106,7 @@ type ExternalLink struct {
 // Store persists dynamic OIDC providers and account external links.
 type Store interface {
 	UpsertProvider(ctx context.Context, p ProviderConfig) error
+	CompareAndSwapProvider(ctx context.Context, p ProviderConfig, expectedGeneration int64) error
 	GetProvider(ctx context.Context, tenantID, providerID string) (ProviderConfig, error)
 	ListProviders(ctx context.Context, tenantID string) ([]ProviderConfig, error)
 	DeleteProvider(ctx context.Context, tenantID, providerID string) error
@@ -679,11 +681,18 @@ func (s *Service) UpsertProvider(ctx context.Context, p ProviderConfig) (Provide
 			if linkCount > 0 {
 				return ProviderConfig{}, fmt.Errorf("%w: provider %q has %d existing external link(s); use RotateProviderTrust to start a new isolated generation", ErrIssuerChangeDenied, p.ID, linkCount)
 			}
+			if gen == math.MaxInt64 {
+				return ProviderConfig{}, ErrConflict
+			}
 			gen++
 		}
 		p.Generation = gen
 	}
-	if err := s.cfg.Store.UpsertProvider(ctx, p); err != nil {
+	expected := int64(0)
+	if existing != nil {
+		expected = existing.Generation
+	}
+	if err := s.cfg.Store.CompareAndSwapProvider(ctx, p, expected); err != nil {
 		return ProviderConfig{}, err
 	}
 	p.ClientSecret = ""
@@ -713,8 +722,11 @@ func (s *Service) RotateProviderTrust(ctx context.Context, p ProviderConfig) (Pr
 	if gen <= 0 {
 		gen = 1
 	}
+	if gen == math.MaxInt64 {
+		return ProviderConfig{}, ErrConflict
+	}
 	p.Generation = gen + 1
-	if err := s.cfg.Store.UpsertProvider(ctx, p); err != nil {
+	if err := s.cfg.Store.CompareAndSwapProvider(ctx, p, cur.Generation); err != nil {
 		return ProviderConfig{}, err
 	}
 	p.ClientSecret = ""
@@ -728,6 +740,15 @@ func (s *Service) ListProviders(ctx context.Context, tenantID string) ([]Provide
 
 // DeleteProvider removes a dynamic OIDC provider.
 func (s *Service) DeleteProvider(ctx context.Context, tenantID, providerID string) error {
+	// Bound links carry independently revocable grants. Require explicit unbind
+	// first so a cascade can never discard their sole revocation evidence.
+	count, err := s.cfg.Store.CountProviderLinks(ctx, tenantID, providerID)
+	if err != nil {
+		return err
+	}
+	if count != 0 {
+		return fmt.Errorf("%w: unbind provider links before deleting trust", ErrConflict)
+	}
 	return s.cfg.Store.DeleteProvider(ctx, tenantID, providerID)
 }
 
@@ -813,16 +834,19 @@ func (s *Service) deleteAccountLinkAndRevokeRoles(ctx context.Context, tenantID,
 	if link.AccountID != accountID {
 		return scope.ErrDenied
 	}
-	if err := s.cfg.Store.DeleteLink(ctx, tenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject); err != nil {
-		return err
-	}
 	if s.cfg.RoleStore != nil {
 		tenantScope := scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID}
 		principal := scope.PrincipalRef{Kind: "user", ID: accountID}
-		if err := s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, linkRoleOrigin(link.ProviderID, link.ProviderGeneration), nil); err != nil {
+		if err := s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, LinkRoleOrigin(link.ProviderID, link.ProviderGeneration, link.ExternalSubject), nil); err != nil {
 			return err
 		}
 	}
+
+	// Keep the link as retry/reconciliation evidence until role revocation succeeds.
+	if err := s.cfg.Store.DeleteLink(ctx, tenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -1324,25 +1348,20 @@ func (s *Service) consumeTicket(ctx context.Context, tenantID, ticket string) (L
 	return t, nil
 }
 
-func linkRoleOrigin(providerID string, generation int64) string {
+// LinkRoleOrigin identifies exactly one external identity contribution. Hashes
+// keep the origin bounded, ASCII and distinct even under SQL text collations.
+// Upgrade reconciliation must use this same public function for historical links.
+func LinkRoleOrigin(providerID string, generation int64, subject string) string {
 	if generation <= 0 {
 		generation = 1
 	}
-	orig := fmt.Sprintf("oidc:%s:g%d", providerID, generation)
-	if len(orig) <= policy.MaxOriginLength {
-		return orig
-	}
-	// Deterministic, collision-resistant ASCII fallback for long provider IDs
-	// (avoids prefix collisions and mid-rune UTF-8 byte truncation).
-	sum := sha256.Sum256([]byte(providerID))
-	return fmt.Sprintf("oidc:g%d:sha256:%x", generation, sum[:16])
+	providerHash := sha256.Sum256([]byte(providerID))
+	subjectHash := sha256.Sum256([]byte(subject))
+	return fmt.Sprintf("oidc:g%d:sha256:%x:s:%x", generation, providerHash[:16], subjectHash[:16])
 }
 
 func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link ExternalLink, groups []string) error {
 	if s.cfg.RoleStore == nil {
-		return nil
-	}
-	if len(p.GroupRoleMap) == 0 && len(link.SyncedRoles) == 0 {
 		return nil
 	}
 	tenantScope := scope.ScopeRef{TenantID: p.TenantID, Kind: "tenant", ID: p.TenantID}
@@ -1359,7 +1378,7 @@ func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link Ext
 		desiredList = append(desiredList, roleID)
 	}
 	slices.Sort(desiredList)
-	origin := linkRoleOrigin(link.ProviderID, link.ProviderGeneration)
+	origin := LinkRoleOrigin(link.ProviderID, link.ProviderGeneration, link.ExternalSubject)
 	if err := s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, origin, desiredList); err != nil {
 		return err
 	}

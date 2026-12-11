@@ -36,7 +36,7 @@ func setupInbox(t *testing.T, env *ucharness.Env, storeOpts ...eventsdb.StoreOpt
 	if err != nil {
 		t.Fatalf("eventsdb.NewStore: %v", err)
 	}
-	return env.NewUOW(), store, reg, ucharness.NewActors(t, env)
+	return env.NewWorkerUOW(), store, reg, ucharness.NewActors(t, env)
 }
 
 func makeEnvelope(ctx context.Context, id, producer string, payload map[string]any) distributed.Envelope {

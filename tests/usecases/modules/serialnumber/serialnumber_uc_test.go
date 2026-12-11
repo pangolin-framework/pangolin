@@ -3,6 +3,7 @@ package serialnumber_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -513,16 +514,22 @@ func TestUC_SN_08_Concurrent16NextAllUnique(t *testing.T) {
 			var mu sync.Mutex
 			seen := map[string]bool{}
 			errs := ucharness.RunBarrier(16, func(int) error {
-				return mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-					s, err := svc.Next(work, "conc", nil)
-					if err != nil {
-						return err
-					}
-					mu.Lock()
-					seen[s] = true
-					mu.Unlock()
-					return nil
+				var serial string
+				err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+					var err error
+					serial, err = svc.Next(work, "conc", nil)
+					return err
 				})
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if seen[serial] {
+					return fmt.Errorf("duplicate committed serial %s", serial)
+				}
+				seen[serial] = true
+				return nil
 			})
 			if len(errs) > 0 || len(seen) != 16 {
 				t.Fatalf("errs=%v unique=%d, want 16", errs, len(seen))
@@ -542,14 +549,17 @@ func TestUC_SN_08_Concurrent16NextAllUnique(t *testing.T) {
 		t.Run("boundary-nextbatch-returns-contiguous-unique-block", func(t *testing.T) {
 			var batch []string
 			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				if _, err := svc.SaveDispenser(work, serialnumber.Definition{Name: "boundary", Segments: []serialnumber.Segment{serialnumber.LiteralSegment("B-"), serialnumber.DiskSegment(serialnumber.DiskDigit)}}, false); err != nil {
+					return err
+				}
 				var err error
-				batch, err = svc.NextBatch(work, "conc", nil, 3)
+				batch, err = svc.NextBatch(work, "boundary", nil, 3)
 				return err
 			}); err != nil || len(batch) != 3 {
 				t.Fatalf("NextBatch(3) = (%v, %v)", batch, err)
 			}
-			if batch[0] != "C-016" || batch[1] != "C-017" || batch[2] != "C-018" {
-				t.Fatalf("batch = %v, want [C-016 C-017 C-018]", batch)
+			if batch[0] != "B-0" || batch[1] != "B-1" || batch[2] != "B-2" {
+				t.Fatalf("batch = %v, want [B-0 B-1 B-2]", batch)
 			}
 		})
 	})

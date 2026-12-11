@@ -16,21 +16,26 @@ def _in_submodule(p: Path, owner_root: Path) -> bool:
         cur = cur.parent
     return False
 
+def source_bytes(path):
+    # Git commits and generated .tmpl files use LF. Windows checkouts may
+    # still expose CRLF for text=auto inputs such as LICENSE and NOTICE.
+    return path.read_bytes().replace(b'\r\n', b'\n')
+
 def bundle():
     result={}
     paths=[ROOT/'go.mod',ROOT/'go.sum',ROOT/'VERSION',ROOT/'LICENSE',ROOT/'NOTICE']
     for owner in OWNERS:
         owner_root = ROOT/owner
         paths.extend(p for p in owner_root.rglob('*') if p.is_file() and not _in_submodule(p, owner_root) and (p.suffix in ('.go','.sql') or p.name=='README.md') and not p.name.endswith('_test.go'))
-    for p in paths:result['runtime/'+p.relative_to(ROOT).as_posix()+'.tmpl']=p.read_bytes()
-    result['common/internal/devidp/idp.go.tmpl']=(ROOT/'internal/testkit/idp/idp.go').read_bytes()
-    result['common/deploy/init/001-roles.sql.tmpl']=(ROOT/'deploy/compose/postgres-init/001-roles.sql').read_bytes()
+    for p in paths:result['runtime/'+p.relative_to(ROOT).as_posix()+'.tmpl']=source_bytes(p)
+    result['common/internal/devidp/idp.go.tmpl']=source_bytes(ROOT/'internal/testkit/idp/idp.go')
+    result['common/deploy/init/001-roles.sql.tmpl']=source_bytes(ROOT/'deploy/compose/postgres-init/001-roles.sql')
     version=(ROOT/'VERSION').read_text(encoding='utf-8-sig').strip()
     gomod_lines=[line for line in (ROOT/'go.mod').read_text().splitlines() if not line.lstrip().startswith('retract ')]
     gomod=('\n'.join(gomod_lines)+'\n').replace('module github.com/pangolin-framework/pangolin','module {{MODULE}}',1)
     gomod+=f'\nrequire github.com/pangolin-framework/pangolin v{version}\n\nreplace github.com/pangolin-framework/pangolin => ./framework\n'
     result['common/go.mod.tmpl']=gomod.encode()
-    result['common/go.sum.tmpl']=(ROOT/'go.sum').read_bytes()
+    result['common/go.sum.tmpl']=source_bytes(ROOT/'go.sum')
     manifest={k:hashlib.sha256(v).hexdigest() for k,v in sorted(result.items())}
     result['common/runtime-manifest.json.tmpl']=(json.dumps(manifest,indent=2)+'\n').encode()
     return result

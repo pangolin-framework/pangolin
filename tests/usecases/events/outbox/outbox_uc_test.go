@@ -473,7 +473,7 @@ func TestUC_OBX_07_PurgeRetentionDeletesOnlyTerminalRecords(t *testing.T) {
 		_ = rcv.Receive(context.Background(), evDone, func(context.Context) error { return nil })
 		svcRef := scope.PrincipalRef{ID: "worker", Kind: "service"}
 		actors.GrantTenant(t, "t-alpha", svcRef, 1)
-		wIn, _ := inbox.NewWorker(store, mgr, "purge-grp", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
+		wIn, _ := inbox.NewWorker(store, env.NewWorkerUOW(), "purge-grp", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
 			return actors.TryAsPrincipal(context.Background(), c.Envelope.TenantID, svcRef, scope.ScopeRef{
 				TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID,
 			})

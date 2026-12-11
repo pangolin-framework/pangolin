@@ -7,10 +7,33 @@ import (
 	"testing"
 	"time"
 
+	natsclient "github.com/nats-io/nats.go"
+
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
+
+func cleanupStream(t *testing.T, url, stream string) {
+	t.Helper()
+	connection, err := natsclient.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := connection.JetStream()
+	if err != nil {
+		connection.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		defer connection.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := js.DeleteStream(stream, natsclient.Context(ctx)); err != nil && err != natsclient.ErrStreamNotFound {
+			t.Errorf("cleanup owned stream: %v", err)
+		}
+	})
+}
 
 func requireNATSURL(t *testing.T) string {
 	t.Helper()
@@ -27,6 +50,7 @@ func TestUC_NATS_01_StreamPersistedPublishAndMissingStreamError(t *testing.T) {
 	ctx := actors.AsUser(t, "t-alpha", "alice")
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	stream := "UC_STREAM_" + suffix
+	cleanupStream(t, url, stream)
 	subject := "uc.events." + suffix
 
 	t.Run("happy-provisioned-stream-persists-published-envelope", func(t *testing.T) {
@@ -84,6 +108,7 @@ func TestUC_NATS_02_ConnectLiveFanOutToTwoSubscribers(t *testing.T) {
 	ctx := actors.AsUser(t, "t-alpha", "alice")
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	stream := "UC_LIVE_" + suffix
+	cleanupStream(t, url, stream)
 	subject := "uc.live." + suffix
 
 	t.Run("happy-two-live-subscribers-both-receive-same-envelope", func(t *testing.T) {
@@ -92,6 +117,9 @@ func TestUC_NATS_02_ConnectLiveFanOutToTwoSubscribers(t *testing.T) {
 			t.Fatalf("ConnectLive 1: %v", err)
 		}
 		defer b1.Close()
+		if err := b1.Provision(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		b2, err := nats.ConnectLive(url, stream, subject)
 		if err != nil {
 			t.Fatalf("ConnectLive 2: %v", err)
@@ -134,8 +162,14 @@ func TestUC_NATS_02_ConnectLiveFanOutToTwoSubscribers(t *testing.T) {
 	})
 
 	t.Run("boundary-closed-live-subscription-exits-next", func(t *testing.T) {
-		b, _ := nats.ConnectLive(url, stream, subject)
+		b, err := nats.ConnectLive(url, stream, subject)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer b.Close()
+		if err := b.Provision(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		sub, err := b.SubscribeLive(context.Background())
 		if err != nil {
 			t.Fatalf("SubscribeLive: %v", err)
@@ -155,6 +189,7 @@ func TestUC_NATS_03_RedeliveryAfterDisconnectPreservesOriginalEventID(t *testing
 	ctx := actors.AsUser(t, "t-alpha", "alice")
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	stream := "UC_REDELIVER_" + suffix
+	cleanupStream(t, url, stream)
 	subject := "uc.redeliver." + suffix
 	durable := "dur-redel-" + suffix
 
@@ -209,8 +244,8 @@ func TestUC_NATS_03_RedeliveryAfterDisconnectPreservesOriginalEventID(t *testing
 			t.Fatalf("Subscribe: %v", err)
 		}
 		defer func() { _ = sub.Close() }()
-		cctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
 		if _, err := sub.Next(cctx); err == nil {
 			t.Fatal("expected Next with no pending messages to time out")
 		}

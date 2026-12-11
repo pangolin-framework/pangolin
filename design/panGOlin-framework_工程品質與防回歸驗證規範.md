@@ -6,6 +6,8 @@
 > **參考基準：** 第三輪外部稽核，`develop` v0.8.0-dev，Commit [`98488a4b0bebdbdc05acfb44554940c2025e67d6`](https://github.com/pangolin-framework/pangolin/commit/98488a4b0bebdbdc05acfb44554940c2025e67d6)，2026-12-11（Asia/Taipei）  
 > **狀態：** Proposed；所有新增閘門、目錄與門檻均為建議，須由維護者依實際 CI 與資源調整。
 
+本文保留原始 RFC 狀態與歷史。逐條採納與執行狀態以 [治理狀態登錄](../tests/quality/governance.json) 為準；ACCEPTED 不代表已實作或已通過驗證，只有列明有效 commit、gate 與同候選證據才可標示 ENFORCED。遠端 branch rules 的落地另須實際設定與拒絕合併的證據。
+
 ## 1. Executive Summary
 
 panGOlin 已建立模組化 Runtime、UOW、三資料庫持久化、租戶隔離、身分與授權、事件、背景工作及企業業務引擎。現有單元測試、Race Detector、Fuzz、對抗式安全測試、真實服務整合、黑箱使用案例、契約檢查與 Benchmark 等品質措施應保留。

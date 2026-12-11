@@ -213,7 +213,7 @@ func (a *Actors) GrantTenant(t *testing.T, tenant string, p scope.PrincipalRef, 
 			tbl,
 		)
 	}
-	if _, err := a.env.DB.ExecContext(context.Background(), query, tenant, p.Kind, p.ID, revision); err != nil {
+	if _, err := a.env.MigrationDB().ExecContext(context.Background(), query, tenant, p.Kind, p.ID, revision); err != nil {
 		t.Fatalf("GrantTenant(%s, %s/%s): %v", tenant, p.Kind, p.ID, err)
 	}
 }
@@ -245,7 +245,7 @@ func (a *Actors) EnsureScope(t *testing.T, ref scope.ScopeRef) {
 			tbl,
 		)
 	}
-	if _, err := a.env.DB.ExecContext(context.Background(), query, ref.TenantID, ref.Kind, ref.ID); err != nil {
+	if _, err := a.env.MigrationDB().ExecContext(context.Background(), query, ref.TenantID, ref.Kind, ref.ID); err != nil {
 		t.Fatalf("EnsureScope(%+v): %v", ref, err)
 	}
 }
@@ -260,7 +260,7 @@ func (a *Actors) RevokeTenant(t *testing.T, tenant string, p scope.PrincipalRef)
 	tbl := a.env.Dialect.Table("pangolin_security", "tenant_memberships")
 	p1, p2, p3 := a.env.Dialect.Placeholder(1), a.env.Dialect.Placeholder(2), a.env.Dialect.Placeholder(3)
 	query := fmt.Sprintf("UPDATE %s SET state='revoked', revision=revision+1 WHERE tenant_id=%s AND principal_kind=%s AND principal_id=%s", tbl, p1, p2, p3)
-	if _, err := a.env.DB.ExecContext(context.Background(), query, tenant, p.Kind, p.ID); err != nil {
+	if _, err := a.env.MigrationDB().ExecContext(context.Background(), query, tenant, p.Kind, p.ID); err != nil {
 		t.Fatalf("RevokeTenant(%s, %s/%s): %v", tenant, p.Kind, p.ID, err)
 	}
 }

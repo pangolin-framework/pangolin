@@ -13,6 +13,7 @@ import (
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/modules/workflow"
 	wfdb "github.com/pangolin-framework/pangolin/modules/workflow/database"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -422,14 +423,12 @@ func TestUC_WF_07_SuspendResumeGateAndConflictOnInvalidState(t *testing.T) {
 }
 
 func TestUC_WF_08_ConcurrentTwoEnginesStepOnceOnlyOneAdvances(t *testing.T) {
-	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		if env.Engine == ucharness.SQLite {
-			t.Skip("UC-ENV: UC-WF-08 targets PostgreSQL/MySQL concurrent engines")
-		}
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres, ucharness.MySQL}, func(t *testing.T, env *ucharness.Env) {
 		clk := ucharness.NewDefaultClock()
-		eng1, _, actors := setupWF(t, env, clk)
+		sharedLocker := lock.NewMemory(lock.WithClock(clk))
+		eng1, mgr, actors := setupWF(t, env, clk, workflow.WithLocker(sharedLocker))
 		wfStore2, _ := wfdb.NewStore(env.DB, env.Dialect)
-		eng2, _ := workflow.NewEngine(wfStore2, workflow.WithClock(clk), workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))))
+		eng2, _ := workflow.NewEngine(wfStore2, workflow.WithClock(clk), workflow.WithLocker(sharedLocker), workflow.WithUOWManager(mgr))
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 		var runs atomic.Int64
@@ -441,7 +440,7 @@ func TestUC_WF_08_ConcurrentTwoEnginesStepOnceOnlyOneAdvances(t *testing.T) {
 		inst, _ := eng1.Start(alphaCtx, "race-wf", nil)
 
 		t.Run("happy-two-engines-concurrent-StepOnce-advance-exactly-once", func(t *testing.T) {
-			_ = ucharness.RunBarrier(2, func(idx int) error {
+			errs := ucharness.RunBarrier(2, func(idx int) error {
 				e := eng1
 				if idx == 1 {
 					e = eng2
@@ -449,6 +448,11 @@ func TestUC_WF_08_ConcurrentTwoEnginesStepOnceOnlyOneAdvances(t *testing.T) {
 				_, err := e.StepOnce(alphaCtx, "t-alpha", inst.ID)
 				return err
 			})
+			for _, err := range errs {
+				if !errors.Is(err, lock.ErrNotAcquired) {
+					t.Fatalf("unexpected concurrent step error: %v", err)
+				}
+			}
 			if runs.Load() != 1 {
 				t.Fatalf("expected step executed once across concurrent engines, got %d", runs.Load())
 			}
@@ -462,8 +466,8 @@ func TestUC_WF_08_ConcurrentTwoEnginesStepOnceOnlyOneAdvances(t *testing.T) {
 
 		t.Run("boundary-version-incremented-exactly-once", func(t *testing.T) {
 			got, _ := eng1.Get(alphaCtx, inst.ID)
-			if got.Version < 2 {
-				t.Fatalf("expected bumped version >= 2, got %d", got.Version)
+			if got.Version != 2 {
+				t.Fatalf("expected version exactly 2, got %d", got.Version)
 			}
 		})
 	})

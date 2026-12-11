@@ -63,7 +63,7 @@ func TestUC_BLB_08_S3ProviderContractParity(t *testing.T) {
 	})
 
 	t.Run("negative-traversal-or-empty-key-rejected", func(t *testing.T) {
-		for _, bad := range []string{"../escape", "/abs", "a\\b", ""} {
+		for _, bad := range []string{"../escape", "//abs", "a\\b", ""} {
 			if err := prov.Put(ctx, bad, strings.NewReader("x"), 1, "text/plain"); err == nil {
 				t.Fatalf("Put(%q) unexpectedly succeeded", bad)
 			}

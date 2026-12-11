@@ -31,8 +31,7 @@ func TestUC_PG_01_RLSEnforcedWithoutTenantWhereClause(t *testing.T) {
 			t.Fatalf("pangolin_app must not have BYPASSRLS (%v) or SUPERUSER (%v)", bypass, super)
 		}
 
-		// Grant pangolin_app to the connected user or SET LOCAL ROLE inside UOW?
-		// Note: superuser can SET LOCAL ROLE pangolin_app inside tx; use a dedicated app role pool if configured or SET LOCAL ROLE.
+		// The harness authenticates the UOW pool directly as the application login.
 		mgr := env.NewUOW()
 		actors := ucharness.NewActors(t, env)
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
@@ -53,13 +52,13 @@ func TestUC_PG_01_RLSEnforcedWithoutTenantWhereClause(t *testing.T) {
 		}
 
 		t.Run("happy-select-without-tenant-where-returns-only-current-tenant-under-app-role", func(t *testing.T) {
+			if env.Observer.Count(t, "pangolin_sequence.sequences", "tenant_id='t-beta' AND name='rls-seq'") != 1 {
+				t.Fatal("independent observer must confirm the hidden tenant row")
+			}
 			var got []string
 			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
 				ex, err := postgres.Current(work, false)
 				if err != nil {
-					return err
-				}
-				if _, err := ex.Exec(work, "SET LOCAL ROLE pangolin_app"); err != nil {
 					return err
 				}
 				// Deliberately omit WHERE tenant_id=... to prove PostgreSQL FORCE RLS filters rows!
@@ -88,9 +87,6 @@ func TestUC_PG_01_RLSEnforcedWithoutTenantWhereClause(t *testing.T) {
 		t.Run("negative-app-role-cannot-insert-foreign-tenant-row", func(t *testing.T) {
 			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				ex, _ := postgres.Current(work, true)
-				if _, err := ex.Exec(work, "SET LOCAL ROLE pangolin_app"); err != nil {
-					return err
-				}
 				_, err := ex.Exec(work, "INSERT INTO pangolin_sequence.sequences (tenant_id, name, period, value) VALUES ('t-beta', 'forged', '2026', 1)")
 				return err
 			})
@@ -106,10 +102,8 @@ func TestUC_PG_01_RLSEnforcedWithoutTenantWhereClause(t *testing.T) {
 			var cnt int64
 			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
 				ex, _ := postgres.Current(work, false)
-				if _, err := ex.Exec(work, "SET LOCAL ROLE pangolin_app"); err != nil {
-					return err
-				}
-				if _, err := ex.Exec(work, "SELECT set_config('app.tenant_id', '', true)"); err != nil {
+				var empty string
+				if err := ex.QueryRow(work, "SELECT set_config('app.tenant_id', '', true)").Scan(&empty); err != nil {
 					return err
 				}
 				return ex.QueryRow(work, "SELECT COUNT(*) FROM pangolin_sequence.sequences").Scan(&cnt)

@@ -24,9 +24,6 @@ import (
 
 func TestUC_JRN_06_OperationsBrokerOutageDrainAndGracefulShutdown(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		if env.Engine == ucharness.MySQL {
-			t.Skip("UC-ENV: JRN-06 targets SQLite and PostgreSQL")
-		}
 		ucharness.Migrate(t, env,
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.ScopeMigration(env.Engine),

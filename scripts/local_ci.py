@@ -122,6 +122,7 @@ FAST_TARGETS = (
 def _git(*args: str, root: Path = ROOT) -> str:
     result = subprocess.run(
         ["git", "-c", "core.quotepath=false", *args],
+        env=os.environ.copy(),
         cwd=root,
         capture_output=True,
         text=True,
@@ -144,6 +145,7 @@ def _git_tree_sha(rev: str = "HEAD", root: Path = ROOT) -> str | None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=os.environ.copy(),
     )
     if probe.returncode == 0:
         out = probe.stdout.strip()
@@ -177,6 +179,7 @@ def compute_scope_hashes(root: Path = ROOT) -> dict[str, str]:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=os.environ.copy(),
     )
     in_own_repo = top.returncode == 0 and Path(top.stdout.strip()).resolve() == root.resolve()
     files: list[str] = []
@@ -188,6 +191,7 @@ def compute_scope_hashes(root: Path = ROOT) -> dict[str, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=os.environ.copy(),
         )
         if listed.returncode == 0:
             files = sorted({line.strip().replace("\\", "/") for line in listed.stdout.splitlines() if line.strip()})
@@ -272,8 +276,7 @@ def _changed_files_since_upstream(root: Path = ROOT) -> list[str]:
             ["git", "rev-parse", "--verify", "--quiet", base],
             cwd=root,
             capture_output=True,
-            text=True,
-        )
+            text=True, env=os.environ.copy())
         if probe.returncode == 0:
             diff = subprocess.run(
                 ["git", "-c", "core.quotepath=false", "diff", "--name-only", f"{base}...HEAD"],
@@ -282,6 +285,7 @@ def _changed_files_since_upstream(root: Path = ROOT) -> list[str]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=os.environ.copy(),
             )
             status = subprocess.run(
                 ["git", "-c", "core.quotepath=false", "status", "--porcelain"],
@@ -290,6 +294,7 @@ def _changed_files_since_upstream(root: Path = ROOT) -> list[str]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=os.environ.copy(),
             )
             files = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
             for line in status.stdout.splitlines():
@@ -584,6 +589,12 @@ def run_docker_ci(
         "PANGOLIN_M1_ISSUER": "http://127.0.0.1:18180",
         "PANGOLIN_DATABASE_POSTGRES_DSN": "postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable",
         "PANGOLIN_DATABASE_MYSQL_DSN": "pangolin_database:local-database-only@tcp(127.0.0.1:15543)/pangolin_db_contracts",
+        "PANGOLIN_TEST_MYSQL_DSN": "root:local-root-only@tcp(127.0.0.1:15543)/pangolin_db_contracts?parseTime=true&multiStatements=true",
+        "PANGOLIN_REDIS_ADDR": "127.0.0.1:26379",
+        "PANGOLIN_S3_ENDPOINT": "http://127.0.0.1:29000",
+        "PANGOLIN_S3_BUCKET": "pangolin-uc-ci",
+        "PANGOLIN_S3_ACCESS_KEY": "pangolin",
+        "PANGOLIN_S3_SECRET_KEY": "pangolin-local-secret",
     }
     try:
         if pkgs:
@@ -615,6 +626,13 @@ def run_docker_ci(
                     "PANGOLIN_JWKS_URL": "http://test-idp:8080/jwks.json",
                     "PANGOLIN_DATABASE_POSTGRES_DSN": "postgres://pangolin_app:local-app-only@postgres:5432/pangolin_m0?sslmode=disable",
                     "PANGOLIN_DATABASE_MYSQL_DSN": "pangolin_database:local-database-only@tcp(mysql:3306)/pangolin_db_contracts",
+                    "PANGOLIN_TEST_MYSQL_DSN": "root:local-root-only@tcp(mysql:3306)/pangolin_db_contracts?parseTime=true&multiStatements=true",
+                    "PANGOLIN_REDIS_ADDR": "redis:6379",
+                    "PANGOLIN_S3_ENDPOINT": "http://s3:9000",
+                    "PANGOLIN_S3_BUCKET": "pangolin-uc-ci",
+                    "PANGOLIN_S3_ACCESS_KEY": "pangolin",
+                    "PANGOLIN_S3_SECRET_KEY": "pangolin-local-secret",
+                    "PANGOLIN_UC_DISPOSABLE_SERVICES": "1",
                     "CGO_ENABLED": "1",
                     "GOTOOLCHAIN": "local",
                 }

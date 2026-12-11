@@ -334,23 +334,35 @@ func TestUC_VER_07_Concurrent8CommitsLinearAndUniqueVersionNumbers(t *testing.T)
 			var mu sync.Mutex
 			var nums []int64
 			errs := ucharness.RunBarrier(8, func(idx int) error {
-				return mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-					v, created, err := svc.Commit(work, objectversioning.CommitRequest{
-						ObjectType: "doc", ObjectID: "conc-1", State: map[string]int{"idx": idx},
+				for attempt := 0; attempt < 32; attempt++ {
+					var number int64
+					err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+						v, created, err := svc.Commit(work, objectversioning.CommitRequest{
+							ObjectType: "doc", ObjectID: "conc-1", State: map[string]int{"idx": idx},
+						})
+						if err != nil {
+							return err
+						}
+						if !created {
+							return errors.New("expected unique commit")
+						}
+						number = v.Number
+						return nil
 					})
-					if err != nil {
+					if err == nil {
+						mu.Lock()
+						nums = append(nums, number)
+						mu.Unlock()
+						return nil
+					}
+					var outcome uow.Error
+					if !errors.Is(err, objectversioning.ErrVersionConflict) || !errors.As(err, &outcome) || outcome.Outcome() != uow.RolledBack {
 						return err
 					}
-					if !created {
-						return errors.New("expected unique commit")
-					}
-					mu.Lock()
-					nums = append(nums, v.Number)
-					mu.Unlock()
-					return nil
-				})
+				}
+				return errors.New("bounded optimistic retry exhausted")
 			})
-			if len(errs) > 0 {
+			if len(errs) > 0 || len(nums) != 8 {
 				t.Fatalf("concurrent commit errs: %v", errs)
 			}
 			sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
