@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/mysql"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/tenantdb"
 	tenantdbdb "github.com/pangolin-framework/pangolin/persistence/tenantdb/database"
@@ -42,8 +45,27 @@ func setupTenantDBRouter(t *testing.T, env *ucharness.Env) (*tenantdb.TenantReso
 		MaxPools: 8,
 		IdleTTL:  time.Minute,
 		Opener: func(ctx context.Context, driver database.Engine, dsn string) (database.Resource, func() error, error) {
+			if driver == database.EnginePostgres {
+				pool, err := pgxpool.New(ctx, dsn)
+				if err != nil {
+					return nil, nil, err
+				}
+				resource := &postgres.Resource{Pool: pool, Key: "dedicated-" + dsn}
+				if err := resource.ValidateAppRole(ctx); err != nil {
+					pool.Close()
+					return nil, nil, err
+				}
+				return resource, func() error { pool.Close(); return nil }, nil
+			}
+			if driver == database.EngineMySQL {
+				resource, err := mysql.Open(mysql.Config{DSN: dsn, MaxOpen: 4, Key: "dedicated-mysql"})
+				if err != nil {
+					return nil, nil, err
+				}
+				return resource, resource.Pool().Close, nil
+			}
 			if driver != database.EngineSQLite {
-				return nil, nil, fmt.Errorf("unsupported test driver %s", driver)
+				return nil, nil, fmt.Errorf("unsupported driver %s", driver)
 			}
 			res, err := sqlite.Open(sqlite.Config{Path: dsn, MaxOpen: 4, Key: "dedicated-" + dsn})
 			if err != nil {
@@ -88,32 +110,12 @@ func setupTenantDBRouter(t *testing.T, env *ucharness.Env) (*tenantdb.TenantReso
 }
 
 func TestUC_TDB_01_DedicatedVsSharedPoolRouting(t *testing.T) {
-	ucharness.ForEngines(t, []database.Engine{ucharness.SQLite, ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
-		if env.Engine == ucharness.Postgres {
-			// Dedicated SQLite vs shared Postgres would require separate PG DB; use dedicated SQLite target if PG, or skip dedicated setup if not needed.
-			t.Skip("UC-ENV: dedicated PG DSN requires second PG DB; verified via SQLite isolated files")
-		}
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		dedicated := ucharness.OpenEngine(t, env.Engine)
+		ucharness.Migrate(t, dedicated, ucharness.TenancyMigration(env.Engine), ucharness.SequenceMigration(env.Engine))
 		router, _, mgr, actors := setupTenantDBRouter(t, env)
-
-		// Prepare a dedicated SQLite DB for t-alpha and migrate sequence table on it.
-		dedPath := filepath.Join(t.TempDir(), "t-alpha-dedicated.db")
-		dedRes, err := sqlite.Open(sqlite.Config{Path: dedPath, MaxOpen: 4, Key: "ded-setup"})
-		if err != nil {
-			t.Fatalf("open dedicated sqlite: %v", err)
-		}
-		dedEnv := &ucharness.Env{
-			Name:     "sqlite",
-			Engine:   ucharness.SQLite,
-			DB:       dedRes.Pool(),
-			Dialect:  dedRes.Dialect(),
-			Resource: dedRes,
-		}
-		dedEnv.Observer = ucharness.NewObserver(dedEnv.DB, dedEnv.Dialect)
-		ucharness.Migrate(t, dedEnv, ucharness.TenancyMigration(ucharness.SQLite), ucharness.SequenceMigration(ucharness.SQLite))
-		_ = dedRes.Pool().Close()
-
-		if _, err := router.SetTenantDatabase(context.Background(), "t-alpha", database.EngineSQLite, dedPath, tenantdb.StateActive); err != nil {
-			t.Fatalf("SetTenantDatabase: %v", err)
+		if _, err := router.SetTenantDatabase(t.Context(), "t-alpha", env.Engine, dedicated.TargetDSN, tenantdb.StateActive); err != nil {
+			t.Fatal(err)
 		}
 
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
@@ -135,21 +137,19 @@ func TestUC_TDB_01_DedicatedVsSharedPoolRouting(t *testing.T) {
 			}
 
 			// Shared DB must ONLY have t-beta's row, NOT t-alpha's!
-			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='t-alpha'"); cnt != 0 {
+			if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_sequence", "sequences"), "tenant_id='t-alpha'"); cnt != 0 {
 				t.Fatalf("shared DB unexpectedly received t-alpha row (%d)", cnt)
 			}
-			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='t-beta'"); cnt != 1 {
+			if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_sequence", "sequences"), "tenant_id='t-beta'"); cnt != 1 {
 				t.Fatalf("shared DB expected 1 row for t-beta, got %d", cnt)
 			}
 
 			// Dedicated DB must ONLY have t-alpha's row!
-			verifyRes, _ := sqlite.Open(sqlite.Config{Path: dedPath, MaxOpen: 2, Key: "ded-verify"})
-			defer func() { _ = verifyRes.Pool().Close() }()
-			dedObs := ucharness.NewObserver(verifyRes.Pool(), verifyRes.Dialect())
-			if cnt := dedObs.Count(t, "pangolin_sequence_sequences", "tenant_id='t-alpha'"); cnt != 1 {
+			dedObs := dedicated.Observer
+			if cnt := dedObs.Count(t, env.Observer.Table("pangolin_sequence", "sequences"), "tenant_id='t-alpha'"); cnt != 1 {
 				t.Fatalf("dedicated DB expected 1 row for t-alpha, got %d", cnt)
 			}
-			if cnt := dedObs.Count(t, "pangolin_sequence_sequences", "tenant_id='t-beta'"); cnt != 0 {
+			if cnt := dedObs.Count(t, env.Observer.Table("pangolin_sequence", "sequences"), "tenant_id='t-beta'"); cnt != 0 {
 				t.Fatalf("dedicated DB leaked t-beta row (%d)", cnt)
 			}
 		})
@@ -163,7 +163,7 @@ func TestUC_TDB_01_DedicatedVsSharedPoolRouting(t *testing.T) {
 				t.Fatalf("T-ALPHA Within: %v", err)
 			}
 			// T-ALPHA routes to shared DB, not t-alpha's dedicated DB.
-			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='T-ALPHA'"); cnt != 1 {
+			if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_sequence", "sequences"), "tenant_id='T-ALPHA'"); cnt != 1 {
 				t.Fatalf("expected T-ALPHA on shared DB, got %d", cnt)
 			}
 		})
@@ -178,7 +178,7 @@ func TestUC_TDB_01_DedicatedVsSharedPoolRouting(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("fallback Within: %v", err)
 			}
-			if cnt := env.Observer.Count(t, "pangolin_sequence_sequences", "tenant_id='t-alpha' AND name='back-to-shared'"); cnt != 1 {
+			if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_sequence", "sequences"), "tenant_id='t-alpha' AND name='back-to-shared'"); cnt != 1 {
 				t.Fatalf("expected t-alpha back on shared DB, got %d", cnt)
 			}
 		})

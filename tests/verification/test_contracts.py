@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -172,6 +173,27 @@ class ContractChecks(unittest.TestCase):
     def test_runtime_bundle_same_source(self):
         for path, expected in template_bundle.bundle().items():
             self.assertEqual((template_bundle.DEST / path).read_bytes(), expected, path)
+
+    def test_runtime_bundle_is_identical_for_lf_and_crlf_checkouts(self):
+        fixtures = {
+            "go.mod": "module github.com/pangolin-framework/pangolin\n\ngo 1.27.4\n",
+            "go.sum": "fixture checksum\n", "VERSION": "0.8.0-dev\n",
+            "LICENSE": "license line one\nlicense line two\n", "NOTICE": "notice\n",
+            "internal/testkit/idp/idp.go": "package devidp\n",
+            "deploy/compose/postgres-init/001-roles.sql": "SELECT 1;\n",
+        }
+        with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as temporary:
+            directory = Path(temporary)
+            bundles = []
+            for ending in (b"\n", b"\r\n"):
+                for name, text in fixtures.items():
+                    path = directory / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(text.encode().replace(b"\n", ending))
+                with mock.patch.object(template_bundle, "ROOT", directory):
+                    bundles.append(template_bundle.bundle())
+            self.assertEqual(bundles[0], bundles[1])
+            self.assertTrue(all(b"\r\n" not in raw for raw in bundles[1].values()))
 
     def test_e2e_and_compose_namespace_guards(self):
         class Accepted(Exception):

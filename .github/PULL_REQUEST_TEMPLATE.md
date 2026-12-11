@@ -20,6 +20,7 @@
 - [ ] Independent review completed
 
 ## Evidence
-- Commit / environment / test commands / artifacts:
+- Candidate SHA / source SHA256 / profile / environment:
+- Required test IDs / command / artifact URL / artifact SHA256:
 - PASS / FAIL / NOT_RUN / BLOCKED / NOT_APPLICABLE / FLAKY:
 - Remaining risks and explicit limitations:

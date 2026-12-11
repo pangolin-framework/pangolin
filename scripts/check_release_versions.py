@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -95,6 +96,7 @@ def _run_git(args: list[str], root: Path = ROOT) -> str:
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", *args],
         cwd=root,
+        env=os.environ.copy(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -290,6 +292,7 @@ def is_ancestor(ancestor: str, descendant: str, root: Path = ROOT) -> bool:
         return True
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", "merge-base", "--is-ancestor", ancestor, descendant],
+        env=os.environ.copy(),
         cwd=root,
         capture_output=True,
         text=True,

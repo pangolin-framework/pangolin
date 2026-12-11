@@ -444,6 +444,61 @@ func (s *Store) Commit(ctx context.Context, id, container, tenantID, scopeKind, 
 	return out, err
 }
 
+// Replace changes both records and quota in one transaction, including when
+// called outside a business UOW. No failed replacement can hide the original.
+func (s *Store) Replace(ctx context.Context, old, staged blob.Object, preserve bool, now time.Time) (blob.Object, error) {
+	var out blob.Object
+	err := s.withWriteTx(ctx, func(r sqlRunner) error {
+		if old.ID == staged.ID || old.Container != staged.Container || old.TenantID != staged.TenantID || old.ScopeKind != staged.ScopeKind || old.ScopeID != staged.ScopeID {
+			return blob.ErrStateConflict
+		}
+		if err := s.lockQuotaRowWith(ctx, r, old.Container, old.TenantID); err != nil {
+			return err
+		}
+		d := s.Dialect.Effective()
+		q := fmt.Sprintf("UPDATE %s SET state=%s, expires_at=NULL, committed_at=%s WHERE id=%s AND container=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state=%s AND (expires_at IS NULL OR expires_at>%s)", s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9))
+		ts := dbport.TimestampParam(d, now.UTC())
+		n, err := r.exec(ctx, q, string(blob.StateCommitted), ts, staged.ID, old.Container, old.TenantID, old.ScopeKind, old.ScopeID, string(blob.StateStaged), ts)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return blob.ErrStateConflict
+		}
+		q = fmt.Sprintf("SELECT state, size_bytes FROM %s WHERE id=%s AND container=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s", s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5))
+		if d.Engine != dbport.EngineSQLite {
+			q += " FOR UPDATE"
+		}
+		var state string
+		var oldSize int64
+		if err := r.queryRow(ctx, q, old.ID, old.Container, old.TenantID, old.ScopeKind, old.ScopeID).Scan(&state, &oldSize); err != nil {
+			return err
+		}
+		if state != string(blob.StateCommitted) {
+			return blob.ErrStateConflict
+		}
+		if !preserve {
+			q = fmt.Sprintf("UPDATE %s SET state=%s WHERE id=%s", s.table(), d.Placeholder(1), d.Placeholder(2))
+			if _, err := r.exec(ctx, q, string(blob.StateDeleting), old.ID); err != nil {
+				return err
+			}
+			if err := s.releaseQuotaWith(ctx, r, old.Container, old.TenantID, oldSize); err != nil {
+				return err
+			}
+		}
+		var found bool
+		out, found, err = s.getWith(ctx, r, staged.ID, old.Container, old.TenantID, old.ScopeKind, old.ScopeID)
+		if err == nil && !found {
+			return blob.ErrNotFound
+		}
+		return err
+	})
+	if err != nil {
+		uow.Fail(ctx, err)
+	}
+	return out, err
+}
+
 func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(

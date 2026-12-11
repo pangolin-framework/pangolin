@@ -1,9 +1,15 @@
 package ucharness
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io/fs"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
@@ -44,14 +50,89 @@ type MigrationSource struct {
 
 const (
 	MinMigrationVersion int64 = 3000001
-	MaxMigrationVersion int64 = 4920005
+	MaxMigrationVersion int64 = 4920007
 )
 
 // Migrate applies real framework migrations via migration.New(..., JoinFS(...)).
 func Migrate(t *testing.T, env *Env, sources ...MigrationSource) {
 	t.Helper()
-	if err := ApplyMigrations(context.Background(), env, sources...); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	if err := ApplyMigrations(ctx, env, sources...); err != nil {
 		t.Fatalf("Migrate(%s): %v", env.Name, err)
+	}
+}
+
+// AssertMigrationLedger compares exact versions and normalized source checksums,
+// independently of the migration runner's compatibility/window checks.
+func AssertMigrationLedger(t *testing.T, env *Env, sources ...MigrationSource) {
+	t.Helper()
+	expected := map[int64]string{}
+	for _, source := range sources {
+		files, err := fs.ReadDir(source.FS, ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if file.IsDir() || !strings.HasSuffix(file.Name(), ".sql") {
+				continue
+			}
+			prefix, _, _ := strings.Cut(file.Name(), "_")
+			version, err := strconv.ParseInt(prefix, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := fs.ReadFile(source.FS, file.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, exists := expected[version]; exists {
+				t.Fatalf("duplicate expected migration %d", version)
+			}
+			expected[version] = fmt.Sprintf("%x", sha256.Sum256(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))))
+		}
+	}
+	condition := "is_applied=1"
+	if env.Engine == Postgres {
+		condition = "is_applied=true"
+	}
+	ledger := env.Observer.Table("pangolin", "goose_db_version")
+	rows := env.Observer.Rows(t, "SELECT version_id FROM "+ledger+" WHERE "+condition+" AND version_id>0")
+	actual := map[int64]bool{}
+	for rows.Next() {
+		var version int64
+		if err := rows.Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if actual[version] {
+			t.Fatalf("duplicate applied migration %d", version)
+		}
+		actual[version] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(expected) != len(actual) {
+		t.Fatalf("migration ledger size: actual=%d expected=%d", len(actual), len(expected))
+	}
+	checksums := env.Observer.Table("pangolin", "migration_checksums")
+	if env.Observer.Count(t, checksums, "") != int64(len(expected)) {
+		t.Fatal("unexpected checksum ledger entries")
+	}
+	for version, digest := range expected {
+		if !actual[version] {
+			t.Fatalf("missing migration %d", version)
+		}
+		var actualDigest string
+		if err := env.Observer.Row("SELECT sha256 FROM "+checksums+" WHERE version_id="+env.Dialect.Placeholder(1), version).Scan(&actualDigest); err != nil {
+			t.Fatal(err)
+		}
+		if actualDigest != digest {
+			t.Fatalf("migration %d checksum mismatch", version)
+		}
 	}
 }
 
@@ -68,7 +149,7 @@ func ApplyMigrations(ctx context.Context, env *Env, sources ...MigrationSource) 
 		})
 	}
 	joined := migration.JoinFS(fsMap)
-	runner, err := migration.New(env.DB, env.Dialect, joined, MinMigrationVersion, MaxMigrationVersion)
+	runner, err := migration.New(env.MigrationDB(), env.Dialect, joined, MinMigrationVersion, MaxMigrationVersion)
 	if err != nil {
 		return err
 	}

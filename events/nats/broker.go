@@ -124,6 +124,12 @@ type pullSub interface {
 type Subscription struct{ subscription pullSub }
 
 func (s *Subscription) Next(ctx context.Context) (*Delivery, error) {
+	if ctx == nil {
+		return nil, errors.New("context required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s == nil || s.subscription == nil {
 		return nil, errors.New("subscription closed")
 	}

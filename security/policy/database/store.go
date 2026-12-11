@@ -843,6 +843,26 @@ func (s *Store) SyncOriginRoles(ctx context.Context, target scope.ScopeRef, prin
 
 func (s *Store) syncOriginRolesWith(ctx context.Context, exec queryExec, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desired []string) error {
 	d := s.Dialect.Effective()
+	// Serialize the set even before its first assignment exists. Locking only
+	// assignment rows provides no stable lock for an empty origin on PostgreSQL.
+	lockTable := d.Table("pangolin_security", "role_origin_locks")
+	lockArgs := []any{target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, origin}
+	qLock := fmt.Sprintf("INSERT INTO %s(tenant_id,scope_kind,scope_id,principal_kind,principal_id,origin) VALUES(%s)", lockTable, d.Placeholders(1, 6))
+	if d.Engine == dbport.EngineMySQL {
+		qLock += " ON DUPLICATE KEY UPDATE origin=VALUES(origin)"
+	} else {
+		qLock += " ON CONFLICT DO NOTHING"
+	}
+	if _, err := exec.exec(ctx, qLock, lockArgs...); err != nil {
+		return err
+	}
+	if d.Engine != dbport.EngineSQLite {
+		qLock = fmt.Sprintf("SELECT origin FROM %s WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND principal_kind=%s AND principal_id=%s AND origin=%s FOR UPDATE", lockTable, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6))
+		var locked string
+		if err := exec.queryRow(ctx, qLock, lockArgs...).Scan(&locked); err != nil {
+			return err
+		}
+	}
 	// Verify all desired roles exist first so failure never leaves partial mutations.
 	for _, rid := range desired {
 		qRole := fmt.Sprintf(

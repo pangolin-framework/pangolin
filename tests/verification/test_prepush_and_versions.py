@@ -1,5 +1,6 @@
 """Fast pre-push release-safety guard, dynamic Go multi-module tag checks, and optional local_ci cache tests."""
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -107,11 +108,11 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             remote_dir = base / "remote.git"
             repo = base / "repo"
             repo.mkdir()
-            subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True)
-            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
 
             (repo / "VERSION").write_text("0.6.0\n", encoding="utf-8")
             (repo / "go.mod").write_text("module example.org/fw\n\ngo 1.27.0\n", encoding="utf-8")
@@ -125,9 +126,9 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
                 "module example.com/demo\n\ngo 1.27.0\n\nrequire example.org/fw v0.6.0\n",
                 encoding="utf-8",
             )
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "v0.6.0 base"], cwd=repo, check=True, capture_output=True)
-            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "commit", "-m", "v0.6.0 base"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, env=os.environ.copy()).strip()
 
             errs = check_release_versions.check_submodule_go_mod_versions("0.7.0", root=repo)
             self.assertTrue(any("modules/brandnew/go.mod" in e and "v0.6.0" in e for e in errs), errs)
@@ -137,19 +138,19 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
                 "module example.org/fw/modules/brandnew\n\ngo 1.27.0\n\nrequire example.org/fw v0.7.0\n",
                 encoding="utf-8",
             )
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "release v0.7.0"], cwd=repo, check=True, capture_output=True)
-            c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "commit", "-m", "release v0.7.0"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, env=os.environ.copy()).strip()
             self.assertEqual(check_release_versions.check_submodule_go_mod_versions("0.7.0", root=repo), [])
 
-            subprocess.run(["git", "tag", "-a", "v0.7.0", c2, "-m", "v0.7.0"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0", c2, "-m", "sub"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0-wrong", c1, "-m", "wrong"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "tag", "-a", "v0.9.9", c2, "-m", "version mismatch"], cwd=repo, check=True, capture_output=True)
-            tag_root = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.7.0"], cwd=repo, text=True).strip()
-            tag_sub = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0"], cwd=repo, text=True).strip()
-            tag_wrong = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0-wrong"], cwd=repo, text=True).strip()
-            tag_mismatch = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.9.9"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "tag", "-a", "v0.7.0", c2, "-m", "v0.7.0"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0", c2, "-m", "sub"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0-wrong", c1, "-m", "wrong"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            subprocess.run(["git", "tag", "-a", "v0.9.9", c2, "-m", "version mismatch"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
+            tag_root = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.7.0"], cwd=repo, text=True, env=os.environ.copy()).strip()
+            tag_sub = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0"], cwd=repo, text=True, env=os.environ.copy()).strip()
+            tag_wrong = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0-wrong"], cwd=repo, text=True, env=os.environ.copy()).strip()
+            tag_mismatch = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.9.9"], cwd=repo, text=True, env=os.environ.copy()).strip()
 
             # Hard Lock 2: Mixing `main` and release tags in the same push MUST be blocked!
             with mock.patch(
@@ -175,7 +176,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             # Stage 1: Push `main` alone passes WITHOUT any local Docker stamp!
             with mock.patch("sys.stdin", io.StringIO(f"refs/heads/main {c2} refs/heads/main {'0' * 40}\n")):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
-            subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
 
             # Static VERSION check rejects a tag that contradicts VERSION at target_commit!
             with mock.patch("sys.stdin", io.StringIO(f"refs/tags/v0.9.9 {tag_mismatch} refs/tags/v0.9.9 {'0' * 40}\n")):
@@ -221,12 +222,12 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             # Stage 2a: Push sub-module tag(s) first (no local Docker stamp needed!) -> PASSES!
             with mock.patch("sys.stdin", io.StringIO(f"refs/tags/modules/brandnew/v0.7.0 {tag_sub} refs/tags/modules/brandnew/v0.7.0 {'0' * 40}\n")):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
-            subprocess.run(["git", "push", "origin", "modules/brandnew/v0.7.0"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "modules/brandnew/v0.7.0"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
 
             # Stage 2b: Push root v0.7.0 alone after all sub-module tags are on remote -> PASSES!
             with mock.patch("sys.stdin", io.StringIO(f"refs/tags/v0.7.0 {tag_root} refs/tags/v0.7.0 {'0' * 40}\n")):
                 self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 0)
-            subprocess.run(["git", "push", "origin", "v0.7.0"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "v0.7.0"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
 
             # Hard Lock 1a: Deleting an existing release tag MUST be blocked!
             for del_ref in ("refs/tags/v0.7.0", "refs/tags/modules/brandnew/v0.7.0"):
@@ -251,7 +252,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             # Mismatched directory/module declaration under root module path MUST fail closed!
             (repo / "modules" / "wrongdir").mkdir(parents=True)
             (repo / "modules" / "wrongdir" / "go.mod").write_text("module example.org/fw/modules/otherdir\n\ngo 1.27.0\n", encoding="utf-8")
-            subprocess.run(["git", "add", "modules/wrongdir/go.mod"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "modules/wrongdir/go.mod"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
             with self.assertRaises(ValueError):
                 check_release_versions.discover_publishable_submodules(root=repo)
 

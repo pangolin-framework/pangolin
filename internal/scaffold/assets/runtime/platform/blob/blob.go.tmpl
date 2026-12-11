@@ -346,6 +346,9 @@ func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, err
 	if ctx == nil {
 		return GCReport{}, ErrInvalid
 	}
+	if _, active := uow.Current(ctx); active {
+		return GCReport{}, fmt.Errorf("%w: CollectOrphans must execute outside an active UOW", ErrStateConflict)
+	}
 	if limit <= 0 {
 		limit = 100
 	}
@@ -547,14 +550,9 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	}()
 	if putErr != nil {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stageCleanupTimeout)
-		delErr := c.provider.Delete(cleanCtx, storageKey)
-		if _, merr := c.registry.store.MarkDeleting(cleanCtx, obj.ID, c.cfg.Name, tenantID, scopeKind, scopeID); merr == nil {
-			if delErr == nil || errors.Is(delErr, ErrNotFound) {
-				_ = c.registry.store.DeleteRecord(cleanCtx, obj.ID)
-			}
-		}
+		cleanupErr := c.cleanupUpload(cleanCtx, obj)
 		cancel()
-		return Object{}, putErr
+		return Object{}, errors.Join(putErr, cleanupErr)
 	}
 
 	// Atomically promote StateUploading -> StateStaged under uploadToken fencing.
@@ -563,15 +561,43 @@ func (c *Container) Stage(ctx context.Context, logicalName, contentType string, 
 	stagedExp := c.registry.now().UTC().Add(c.cfg.effectiveStagingTTL())
 	if err := c.registry.store.CompleteUpload(ctx, obj.ID, uploadToken, stagedExp); err != nil {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stageCleanupTimeout)
-		_ = c.provider.Delete(cleanCtx, storageKey)
+		cleanupErr := c.cleanupUpload(cleanCtx, obj)
 		cancel()
-		return Object{}, err
+		return Object{}, errors.Join(err, cleanupErr)
 	}
 	obj.State = StateStaged
 	obj.UploadToken = ""
 	obj.UploadLeaseUntil = nil
 	obj.ExpiresAt = &stagedExp
 	return obj, nil
+}
+
+// cleanupUpload runs after Put has stopped. If GC already removed the upload
+// row and physical deletion fails, restore a durable tombstone for the next GC.
+func (c *Container) cleanupUpload(ctx context.Context, obj Object) error {
+	_, markErr := c.registry.store.MarkDeleting(ctx, obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID)
+	delErr := c.provider.Delete(ctx, obj.StorageKey)
+	if delErr == nil || errors.Is(delErr, ErrNotFound) {
+		if errors.Is(markErr, ErrNotFound) {
+			return nil
+		}
+		if markErr != nil {
+			return markErr
+		}
+		return c.registry.store.DeleteRecord(ctx, obj.ID)
+	}
+	if errors.Is(markErr, ErrNotFound) {
+		obj.State, obj.UploadToken, obj.UploadLeaseUntil = StateDeleting, "", nil
+		markErr = c.registry.store.ReserveAndInsertUploading(ctx, obj, -1)
+		// A concurrent collector may already have restored/retained the row.
+		if markErr != nil {
+			_, retryErr := c.registry.store.MarkDeleting(ctx, obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID)
+			if retryErr == nil {
+				markErr = nil
+			}
+		}
+	}
+	return errors.Join(delErr, markErr)
 }
 
 // Commit executes Phase 2 of two-phase upload (typically inside a business UOW):
@@ -685,6 +711,21 @@ func (c *Container) overwriteStaged(ctx context.Context, tenantID, scopeKind, sc
 			return Object{}, err
 		}
 	}
+	if atomicStore, ok := c.registry.store.(interface {
+		Replace(context.Context, Object, Object, bool, time.Time) (Object, error)
+	}); ok {
+		replacement, err := atomicStore.Replace(ctx, existing, staged, preserveOld, c.registry.now())
+		if err != nil {
+			if sc, active := uow.Current(ctx); active {
+				_ = sc.SetRollbackOnly(err)
+			}
+			return Object{}, err
+		}
+		return replacement, nil
+	}
+	if _, active := uow.Current(ctx); !active {
+		return Object{}, fmt.Errorf("%w: metadata store requires a business UOW for atomic replacement", ErrStateConflict)
+	}
 	if !preserveOld {
 		if _, err := c.registry.store.MarkDeletingIfCommitted(ctx, existing.ID, c.cfg.Name, tenantID, scopeKind, scopeID); err != nil {
 			cleanupStaged()
@@ -693,6 +734,9 @@ func (c *Container) overwriteStaged(ctx context.Context, tenantID, scopeKind, sc
 	}
 	replacement, err := c.Commit(ctx, staged.ID)
 	if err != nil {
+		if sc, active := uow.Current(ctx); active {
+			_ = sc.SetRollbackOnly(err)
+		}
 		cleanupStaged()
 		return Object{}, err
 	}
@@ -862,6 +906,26 @@ func (m *MemoryMetadataStore) CompleteUpload(_ context.Context, id, uploadToken 
 	obj.ExpiresAt = &exp
 	m.objects[id] = obj
 	return nil
+}
+
+func (m *MemoryMetadataStore) Replace(_ context.Context, old, staged Object, preserve bool, now time.Time) (Object, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.objects[old.ID]
+	b, found := m.objects[staged.ID]
+	if !ok || !found {
+		return Object{}, ErrNotFound
+	}
+	if a.ID == b.ID || a.State != StateCommitted || b.State != StateStaged || a.Container != b.Container || a.TenantID != b.TenantID || a.ScopeKind != b.ScopeKind || a.ScopeID != b.ScopeID || (b.ExpiresAt != nil && !b.ExpiresAt.After(now)) {
+		return Object{}, ErrStateConflict
+	}
+	if !preserve {
+		a.State = StateDeleting
+		m.objects[a.ID] = a
+	}
+	b.State, b.ExpiresAt, b.CommittedAt = StateCommitted, nil, &now
+	m.objects[b.ID] = b
+	return b, nil
 }
 
 func (m *MemoryMetadataStore) Commit(_ context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (Object, error) {

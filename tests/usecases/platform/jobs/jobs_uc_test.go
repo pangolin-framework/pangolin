@@ -769,15 +769,20 @@ func TestUC_JOB_10_PGUnprovisionedBoundedQueueReturnsErrCapacityUnprovisioned(t 
 		ucharness.Migrate(t, env,
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.ScopeMigration(env.Engine),
-			ucharness.JobsMigration(env.Engine),
 		)
-		migRunner, err := migration.New(env.DB, env.Dialect, jobspg.Migrations, ucharness.MinMigrationVersion, 4900099)
-		if err == nil {
-			_ = migRunner.Apply(context.Background(), []migration.ModuleMigrations{{Module: "jobs-pg", Directory: "."}})
+		migRunner, err := migration.New(env.MigrationDB(), env.Dialect, jobspg.Migrations, ucharness.MinMigrationVersion, 4900099)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := migRunner.Apply(t.Context(), []migration.ModuleMigrations{{Module: "jobs-pg", Directory: "migrations"}}); err != nil {
+			t.Fatal(err)
 		}
 		pol := defaultJobPolicy()
 		pol.MaxPending = 5
-		reg, _ := jobs.NewRegistry(4096, jobs.Definition{Type: "pg.job", Version: 1, Handle: func(context.Context, jobs.Job) error { return nil }})
+		reg, err := jobs.NewRegistry(4096, jobs.Definition{Type: "pg.job", Version: 1, Validate: func(json.RawMessage) error { return nil }, Handle: func(context.Context, jobs.Job) error { return nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
 		pgStore, err := jobspg.NewStore(env.Pool, reg, pol, func(context.Context, string) error { return nil })
 		if err != nil {
 			t.Fatalf("jobspg.NewStore: %v", err)
@@ -785,6 +790,7 @@ func TestUC_JOB_10_PGUnprovisionedBoundedQueueReturnsErrCapacityUnprovisioned(t 
 		mgr := env.NewUOW()
 		actors := ucharness.NewActors(t, env)
 		ctx := actors.AsUser(t, "t-alpha", "alice")
+		actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
 
 		t.Run("negative-unprovisioned-queue-returns-ErrCapacityUnprovisioned", func(t *testing.T) {
 			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
@@ -802,7 +808,7 @@ func TestUC_JOB_10_PGUnprovisionedBoundedQueueReturnsErrCapacityUnprovisioned(t 
 			if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				return pgStore.Enqueue(work, makeJob(work, "pg-j2", "pg.job", `{}`, false))
 			}); err != nil {
-				t.Fatalf("post-provision Enqueue err = %v", err)
+				t.Fatalf("post-provision Enqueue err = %v, cause=%v", err, errors.Unwrap(err))
 			}
 		})
 

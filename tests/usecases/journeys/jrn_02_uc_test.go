@@ -3,6 +3,7 @@ package journeys_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -198,6 +199,9 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		)
 
 		var compensated atomic.Bool
+		var failFirstSchedule atomic.Bool
+		failFirstSchedule.Store(true)
+		scheduleFault := errors.New("injected failure after durable timeout scheduling")
 		pmDef := processmanager.NewDefinition("order.fulfill", "init").
 			CorrelateBy("order.paid", func(ev distributed.Envelope) (string, error) {
 				var p struct{ OrderNo string }
@@ -207,8 +211,13 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 			OnStartEvent("order.paid", func(_ context.Context, sc *processmanager.SagaContext, _ distributed.Envelope) error {
 				sc.RecordStep("reserve_inventory")
 				sc.SetState("reserved")
-				_, err := sc.ScheduleTimeout(10 * time.Millisecond)
-				return err
+				if _, err := sc.ScheduleTimeout(10 * time.Millisecond); err != nil {
+					return err
+				}
+				if failFirstSchedule.Swap(false) {
+					return scheduleFault
+				}
+				return nil
 			}).
 			Compensate("reserve_inventory", func(_ context.Context, sc *processmanager.SagaContext) error {
 				compensated.Store(true)
@@ -291,12 +300,21 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("inbox.NewReceiver: %v", err)
 		}
-		cons, err := inbox.NewWorker(evStore, mgr, "svc-b", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
+		workerResource := &eventsdb.Resource{Base: env.WorkerResource(), Local: bus, Publisher: pub}
+		workerMgr, err := uow.NewManager(workerResource, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: iso})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cons, err := inbox.NewWorker(evStore, workerMgr, "svc-b", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
 			return actors.TryAsPrincipal(context.Background(), c.Envelope.TenantID, svcRef, scope.ScopeRef{
 				TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID,
 			})
 		}, func(ctx context.Context, ev distributed.Envelope) error {
-			return pmRunner.HandleInboxEvent(ctx, ev)
+			err := pmRunner.HandleInboxEvent(ctx, ev)
+			if err != nil {
+				t.Logf("saga handler cause: %v", err)
+			}
+			return err
 		}, 3, 10*time.Millisecond)
 		if err != nil {
 			t.Fatalf("inbox.NewWorker: %v", err)
@@ -327,8 +345,29 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 					t.Fatalf("Receive: %v", err)
 				}
 			}
-			if ok, err := cons.Process(context.Background()); err != nil || !ok {
+			if ok, err := cons.Process(t.Context()); ok || !errors.Is(err, scheduleFault) {
+				t.Fatalf("faulted saga = (%v, %v)", ok, err)
+			}
+			if env.Observer.Count(t, env.Observer.Table("pangolin_processmanager", "instances"), "") != 0 ||
+				env.Observer.Count(t, env.Observer.Table("pangolin_jobs", "jobs"), "") != 0 ||
+				env.Observer.Count(t, env.Observer.Table("pangolin_events", "inbox"), "state='processed'") != 0 {
+				t.Fatal("saga, timeout job, or inbox completion escaped failed transaction")
+			}
+			// Reconstruct the application runner from durable stores before retry;
+			// no in-memory SagaContext is reused after the failed operation.
+			pmRunner, err = processmanager.NewRunner(pmStore, processmanager.WithClock(clk), processmanager.WithOutbox(jrn2OutboxAdapter{pub: pub}), processmanager.WithTimeoutScheduler(jrn2JobScheduler{store: jobStore}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pmRunner.Register(pmDef); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(time.Second)
+			if ok, err := cons.Process(t.Context()); err != nil || !ok {
 				t.Fatalf("Consumer Process = (%v, %v)", ok, err)
+			}
+			if env.Observer.Count(t, env.Observer.Table("pangolin_processmanager", "instances"), "") != 1 || env.Observer.Count(t, env.Observer.Table("pangolin_jobs", "jobs"), "") != 1 || env.Observer.Count(t, env.Observer.Table("pangolin_events", "inbox"), "state='processed'") != 1 {
+				t.Fatal("recovered saga/job/inbox not committed exactly once")
 			}
 
 			// 3. Fire job timeout -> Saga reverse compensation -> webhook delivery & signature verification!

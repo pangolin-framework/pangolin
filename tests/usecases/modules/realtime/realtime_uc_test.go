@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -162,9 +161,23 @@ func TestUC_RTM_01_SignalRNegotiateOneTimeTokenAndOriginAllowlist(t *testing.T) 
 		}
 	})
 
-	t.Run("boundary-external-microsoft-signalr-client-check-or-env-skip", func(t *testing.T) {
-		if os.Getenv("PANGOLIN_UC_SIGNALR_DIR") == "" {
-			t.Skip("UC-ENV: @microsoft/signalr Node E2E client not configured (server negotiate/origin/token verified in Go)")
+	t.Run("boundary-negotiate-rejects-get-and-malformed-version", func(t *testing.T) {
+		for _, tc := range []struct {
+			method, path string
+			status       int
+		}{
+			{http.MethodGet, "/hubs/orders/negotiate?negotiateVersion=1", http.StatusMethodNotAllowed},
+			{http.MethodPost, "/hubs/orders/negotiate?negotiateVersion=%zz", http.StatusBadRequest},
+		} {
+			request := httptest.NewRequest(tc.method, tc.path, nil)
+			request.Host = "api.example.com"
+			request.Header.Set("Origin", "https://app.example.com")
+			request.Header.Set("Authorization", "Bearer alice-t-alpha")
+			recorder := httptest.NewRecorder()
+			ep.ServeHTTP(recorder, request)
+			if recorder.Code != tc.status {
+				t.Fatalf("%s %s status=%d want=%d", tc.method, tc.path, recorder.Code, tc.status)
+			}
 		}
 	})
 }
