@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,11 +22,23 @@ import (
 func TestJobsMigrationsV051PresentAcrossEngines(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
 		entries, err := fs.ReadDir(jobsdb.MigrationsFor(eng), ".")
-		if err != nil || len(entries) != 3 {
+		expected := []string{"4000001_jobs.sql", "4000002_jobs_capacity.sql", "4800020_jobs_v051.sql"}
+		if eng == dbport.EnginePostgres {
+			expected = append(expected, "4920007_jobs_worker_enqueue.sql")
+		}
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		if err != nil || !slices.Equal(names, expected) {
 			t.Fatalf("MigrationsFor(%s): entries=%v err=%v", eng, entries, err)
 		}
 		cronEntries, err := fs.ReadDir(jobsdb.CronMigrationsFor(eng), ".")
-		if err != nil || len(cronEntries) != 2 {
+		names = nil
+		for _, entry := range cronEntries {
+			names = append(names, entry.Name())
+		}
+		if err != nil || !slices.Equal(names, []string{"4700005_jobs_cron.sql", "4800021_jobs_cron_v051.sql"}) {
 			t.Fatalf("CronMigrationsFor(%s): entries=%v err=%v", eng, cronEntries, err)
 		}
 	}

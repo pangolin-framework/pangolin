@@ -50,9 +50,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	//archguard:allow-raw-sql reason=historical fixture owns this disposable database connection lifetime
 	defer resource.Pool().Close()
 	d := resource.Dialect()
 	if *phase == "seed" || *phase == "upgrade" {
+		//archguard:allow-raw-sql reason=historical fixture applies schema migrations before business operations
 		runner, err := migration.New(resource.Pool(), d, migration.JoinFS(map[string]fs.FS{"tenancy": tenancydb.MigrationsFor(d.Engine), "scope": migration.ScopeMigrationsFor(d.Engine), "sequence": sequence.MigrationsFor(d.Engine), "settings": settingsdb.MigrationsFor(d.Engine)}), 3000001, 5000000)
 		if err != nil {
 			return err
@@ -68,6 +70,7 @@ func run() error {
 	if *phase == "upgrade" {
 		return upgradeCounters(ctx, resource, sources)
 	}
+	//archguard:allow-raw-sql reason=fixture composition passes its owned database to the infrastructure settings store
 	store, err := settingsdb.NewStore(resource.Pool(), d, nil)
 	if err != nil {
 		return err
@@ -141,6 +144,7 @@ func run() error {
 		if *phase != "next" || !errors.As(err, &failure) || failure.Outcome() != uow.RolledBack || !errors.As(err, &sqliteCode) || sqliteCode.Code()&0xff != 5 {
 			break
 		}
+		//archguard:allow-wall-clock reason=host process SQLite retry backoff shared with immutable v0.5.0 which has no kernel/clock package
 		timer := time.NewTimer(time.Duration(attempt+1) * 10 * time.Millisecond)
 		select {
 		case <-timer.C:

@@ -98,14 +98,22 @@ jobs:
           $unitPkgs = go list ./... | Where-Object { $_ -notmatch '/tests/usecases($|/)' }
           go test -json -skip $liveSkip $unitPkgs | Set-Content -Encoding utf8 windows-tests.json
           if ($LASTEXITCODE) {
-            Get-Content windows-tests.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
+            Get-Content windows-tests.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:|^\s*\[') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
             exit $LASTEXITCODE
           }
           python -c "import sys; sys.path.insert(0,'scripts'); import test_runner; test_runner.validate_tests(open('windows-tests.json',encoding='utf-8-sig').read())"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -count=1 -json ./tests/usecases/... | Set-Content -Encoding utf8 windows-usecases.json
           if ($LASTEXITCODE) {
-            Get-Content windows-usecases.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
+            Get-Content windows-usecases.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:|^\s*\[') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
             exit $LASTEXITCODE
           }
           python -c "import sys; sys.path.insert(0,'scripts'); import test_runner; test_runner.validate_usecase_tests(open('windows-usecases.json',encoding='utf-8-sig').read())"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-portability-raw-tests
+          path: |
+            windows-tests.json
+            windows-usecases.json
+          if-no-files-found: error
