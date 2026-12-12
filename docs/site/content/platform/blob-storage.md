@@ -11,7 +11,7 @@ description: Typed Blob Container、預設 Fallback、兩階段 Stage/Commit、�
 
 每個 Blob Container 可獨立綁定儲存後端（Local、S3 或 Fallback 預設 Provider）、是否啟用多租戶隔離、單檔上限（未設定時套用 `blob.DefaultMaxObjectBytes = 64 MiB`）與對應的方案配額 Feature（宣告 `QuotaFeature` 時必須於 `NewRegistry` 傳入 `WithQuotaChecker`）：
 
-1. **`Stage`（階段一，必須在 `uow.Within` 之外執行）**：驗證租戶 Scope 與單檔大小上限，並計算 SHA-256；先於單一資料庫交易內透過 `pangolin_blob.quotas`／`pangolin_blob_quotas` 原子預扣配額（`committed + staged + uploading + newSize <= limit`）並寫入具 `UploadLease` 與唯一 `UploadToken` 的 `uploading` 紀錄，再寫入實體儲存，完成後以 `CompleteUpload` 原子 CAS 轉為 `staged`（若上傳期間租約逾時已被 GC 回收，立即刪除晚到實體bytes並回傳 `ErrStateConflict`）。在活躍 UOW 內呼叫 `Stage` 或 `Overwrite` 將直接 fail-closed，需要交易內替換請先於 UOW 外 `Stage` 再於 UOW 內呼叫 `OverwriteFromStaged`。
+1. **`Stage`（階段一，必須在 `uow.Within` 之外執行）**：驗證租戶 Scope 與單檔大小上限，並計算 SHA-256；先於單一資料庫交易內透過 `pangolin_blob.quotas`／`pangolin_blob_quotas` 原子預扣配額（`committed + staged + uploading + newSize <= limit`）並寫入具 `UploadLease` 與唯一 `UploadToken` 的 `uploading` 紀錄，再寫入實體儲存，完成後以 `CompleteUpload` 原子 CAS 轉為 `staged`（租約是硬租約：逾時後一律不能再轉為 `staged`；若上傳期間租約逾時或已被 GC 回收，立即刪除晚到實體 bytes 並回傳 `ErrStateConflict`）。`Stage` 無法確認租約時會取消 `Provider.Put`；失敗或取消的上傳，以及被 GC 回收的上傳，會保留一個 `UploadLease` 長的晚到寫入 fence tombstone，GC 於 fence 過後再刪一次實體 key 才移除紀錄。在活躍 UOW 內呼叫 `Stage` 或 `Overwrite` 將直接 fail-closed，需要交易內替換請先於 UOW 外 `Stage` 再於 UOW 內呼叫 `OverwriteFromStaged`。
 2. **`Commit`（階段二）**：於業務 `uow.Within` 交易內呼叫 `Commit`，自動加入同一資料庫交易將狀態轉為 `committed`；若業務交易回滾，物件絕不會曝光。
 3. **`CollectOrphans`（背景 GC）**：定期清除逾時 `uploading`（超過 `UploadLease`）、逾時 `staged`（超過 `StagingTTL`）與 `MarkDeleting` 標記檔，釋放實體空間與用量配額。
 

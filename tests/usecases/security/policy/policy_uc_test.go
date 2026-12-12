@@ -66,7 +66,14 @@ func TestUC_POL_02_CrossTenantGrantIsolation(t *testing.T) {
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.PolicyMigration(env.Engine),
 		)
-		store, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
+		// Grants are seeded through the privileged fixture handle; the store under
+		// test runs as the application role, the way a transport entry policy
+		// authorizes before Within.
+		seed, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
+		if err != nil {
+			t.Fatalf("policydb.NewStore(seed): %v", err)
+		}
+		store, err := policydb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("policydb.NewStore: %v", err)
 		}
@@ -84,7 +91,7 @@ func TestUC_POL_02_CrossTenantGrantIsolation(t *testing.T) {
 		betaCtx := actors.AsUser(t, "t-beta", "alice")
 		upperCtx := actors.AsUser(t, "T-ALPHA", "alice")
 
-		if err := store.SetGrant(alphaCtx, policy.Grant{
+		if err := seed.SetGrant(alphaCtx, policy.Grant{
 			Scope:       scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"},
 			Provider:    policy.ProviderUser,
 			ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}),
@@ -106,6 +113,20 @@ func TestUC_POL_02_CrossTenantGrantIsolation(t *testing.T) {
 			}
 			if err := authz.Authorize(upperCtx, "orders.write"); !errors.Is(err, scope.ErrDenied) {
 				t.Fatalf("T-ALPHA Authorize = %v, want ErrDenied", err)
+			}
+			if env.Engine == ucharness.Postgres {
+				// FORCE RLS follows the trusted binding, not the target argument:
+				// a t-beta caller naming t-alpha still reads none of its grants.
+				alice := scope.PrincipalRef{ID: "alice", Kind: "user"}
+				rules, err := store.SnapshotRules(betaCtx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}, alice, nil, "orders.write")
+				if err != nil || rules.User != policy.Abstain {
+					t.Fatalf("t-beta binding read t-alpha grant: %+v %v", rules, err)
+				}
+				// Without any binding no RLS scope is applied: fail closed.
+				rules, err = store.SnapshotRules(context.Background(), scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}, alice, nil, "orders.write")
+				if err != nil || rules.User != policy.Abstain {
+					t.Fatalf("unbound read saw tenant grant: %+v %v", rules, err)
+				}
 			}
 		})
 
@@ -189,10 +210,15 @@ func TestUC_POL_05_ManagerGrantRevokePersistenceAndImmediateEffect(t *testing.T)
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.PolicyMigration(env.Engine),
 		)
-		store, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
+		seed, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
+		if err != nil {
+			t.Fatalf("policydb.NewStore(seed): %v", err)
+		}
+		store, err := policydb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("policydb.NewStore: %v", err)
 		}
+		work := env.NewUOW()
 		b := policy.NewDefinitionBuilder()
 		_ = policy.RegisterManagementPermissions(b)
 		b.Add(policy.PermissionDefinition{Code: "reports.view", Group: "reports"})
@@ -207,17 +233,23 @@ func TestUC_POL_05_ManagerGrantRevokePersistenceAndImmediateEffect(t *testing.T)
 
 		// Give admin permissions.manage & permissions.read.
 		for _, perm := range []string{policy.PermissionPermissionsManage, policy.PermissionPermissionsRead} {
-			_ = store.SetGrant(adminCtx, policy.Grant{
+			if err := seed.SetGrant(adminCtx, policy.Grant{
 				Scope:       scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"},
 				Provider:    policy.ProviderUser,
 				ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "admin", Kind: "user"}),
 				Permission:  perm,
 				Decision:    policy.Allow,
-			})
+			}); err != nil {
+				t.Fatalf("seed grant %s: %v", perm, err)
+			}
+		}
+		// Management writes run in the Command UOW; Authorize runs at entry.
+		setGrant := func(ctx context.Context, key, perm string, d policy.Decision) error {
+			return ucharness.Exec(work, ctx, func(c context.Context) error { return mgr.SetGrant(c, policy.ProviderUser, key, perm, d) })
 		}
 
 		t.Run("happy-grant-persists-and-revoke-takes-effect-immediately", func(t *testing.T) {
-			if err := mgr.SetGrant(adminCtx, policy.ProviderUser, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "reports.view", policy.Allow); err != nil {
+			if err := setGrant(adminCtx, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "reports.view", policy.Allow); err != nil {
 				t.Fatalf("SetGrant(Allow): %v", err)
 			}
 			if err := mgr.Authorizer().Authorize(aliceCtx, "reports.view"); err != nil {
@@ -225,7 +257,7 @@ func TestUC_POL_05_ManagerGrantRevokePersistenceAndImmediateEffect(t *testing.T)
 			}
 
 			// Revoke via Abstain -> immediate denial on next check!
-			if err := mgr.SetGrant(adminCtx, policy.ProviderUser, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "reports.view", policy.Abstain); err != nil {
+			if err := setGrant(adminCtx, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "reports.view", policy.Abstain); err != nil {
 				t.Fatalf("SetGrant(Abstain): %v", err)
 			}
 			if err := mgr.Authorizer().Authorize(aliceCtx, "reports.view"); !errors.Is(err, scope.ErrDenied) {
@@ -234,14 +266,14 @@ func TestUC_POL_05_ManagerGrantRevokePersistenceAndImmediateEffect(t *testing.T)
 		})
 
 		t.Run("negative-unprivileged-caller-cannot-set-grant", func(t *testing.T) {
-			err := mgr.SetGrant(aliceCtx, policy.ProviderUser, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "reports.view", policy.Allow)
+			err := setGrant(aliceCtx, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "reports.view", policy.Allow)
 			if !errors.Is(err, scope.ErrDenied) {
 				t.Fatalf("self-grant err = %v, want ErrDenied", err)
 			}
 		})
 
 		t.Run("boundary-undefined-permission-grant-rejected", func(t *testing.T) {
-			err := mgr.SetGrant(adminCtx, policy.ProviderUser, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "not.registered", policy.Allow)
+			err := setGrant(adminCtx, policy.PrincipalKey(scope.PrincipalRef{ID: "alice", Kind: "user"}), "not.registered", policy.Allow)
 			if !errors.Is(err, policy.ErrUndefinedPermission) {
 				t.Fatalf("undefined permission err = %v, want ErrUndefinedPermission", err)
 			}

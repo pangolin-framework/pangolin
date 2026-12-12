@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/modules/organization"
@@ -53,7 +53,7 @@ func newOrgStack(t *testing.T, env *ucharness.Env) *orgStack {
 
 	bus, _ := local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4})
 	dReg, _ := distributed.NewRegistry(distributed.Schema{Type: "org.changed", Version: 1})
-	evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second, MaxAttempts: 3,
 	})
 	pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -96,11 +96,11 @@ func newOrgStack(t *testing.T, env *ucharness.Env) *orgStack {
 	}
 
 	orgStore, err := organization.NewStore(organization.StoreOptions{
-		AuthorityDB: env.DB,
+		AuthorityDB: env.WorkerDB,
 		Dialect:     env.Dialect,
 		Manager:     mgr,
 		Identity:    tenancy.Identity,
-		Tenants:     tenancydb.Authority{DB: env.DB, Dialect: env.Dialect},
+		Tenants:     tenancydb.Authority{DB: env.WorkerDB, Dialect: env.Dialect},
 		Idempotency: idem,
 		Permissions: organization.PermissionFunc(func(_ context.Context, snap organization.Snapshot, action string) error {
 			if st.denied[snap.Principal.ID+"|"+action] {

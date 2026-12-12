@@ -18,7 +18,7 @@ import (
 func TestUC_DEF_01_CompositeReaderMergesServicesAndRejectsKeyConflict(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.DefinitionsMigration(env.Engine))
-		store, err := defdb.NewStore(env.DB, env.Dialect)
+		store, err := defdb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("defdb.NewStore: %v", err)
 		}
@@ -100,7 +100,7 @@ func TestUC_DEF_01_CompositeReaderMergesServicesAndRejectsKeyConflict(t *testing
 func TestUC_DEF_02_IdempotentSameVersionPublishAndNewVersionReplacesOld(t *testing.T) {
 	env := ucharness.OpenSQLiteMemory(t, "def_02")
 	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.DefinitionsMigration(env.Engine))
-	store, err := defdb.NewStore(env.DB, env.Dialect)
+	store, err := defdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("defdb.NewStore: %v", err)
 	}

@@ -53,12 +53,12 @@ func setupPM(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*processma
 		ucharness.EventsMigration(env.Engine),
 		ucharness.ProcessManagerMigration(env.Engine),
 	)
-	pmStore, err := pmdb.NewStore(env.DB, env.Dialect)
+	pmStore, err := pmdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("pmdb.NewStore: %v", err)
 	}
 	dReg, _ := distributed.NewRegistry(distributed.Schema{Type: "pm.cmd", Version: 1})
-	evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second, MaxAttempts: 3,
 	})
 	pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -143,7 +143,9 @@ func TestUC_PM_01_HandleInboxEventCreatesInstanceAndWritesOutboxAtomically(t *te
 			}); err != nil {
 				t.Fatalf("HandleInboxEvent: %v", err)
 			}
-			inst, err := runner.Get(alphaCtx, "order.saga", "ord-100")
+			inst, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "order.saga", "ord-100")
+			})
 			if err != nil || inst.State != "reserved" {
 				t.Fatalf("Get = (%+v, %v)", inst, err)
 			}
@@ -218,13 +220,13 @@ func TestUC_PM_02_DuplicateEventIsIdempotent(t *testing.T) {
 			// Either ignored cleanly or error without creating instance; ensure zero instance!
 			t.Logf("unknown event returned err=%v", err)
 		}
-		if _, gerr := runner.Get(alphaCtx, "dup.saga", "c-unk"); !errors.Is(gerr, processmanager.ErrNotFound) {
+		if _, gerr := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) { return runner.Get(c, "dup.saga", "c-unk") }); !errors.Is(gerr, processmanager.ErrNotFound) {
 			t.Fatalf("expected no instance created for unknown event, got %v", gerr)
 		}
 	})
 
 	t.Run("boundary-get-nonexistent-correlation-returns-ErrNotFound", func(t *testing.T) {
-		if _, err := runner.Get(alphaCtx, "dup.saga", "missing"); !errors.Is(err, processmanager.ErrNotFound) {
+		if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) { return runner.Get(c, "dup.saga", "missing") }); !errors.Is(err, processmanager.ErrNotFound) {
 			t.Fatalf("Get missing err = %v, want ErrNotFound", err)
 		}
 	})
@@ -395,8 +397,12 @@ func TestUC_PM_06_SameCorrelationIDAcrossTenantsIsolated(t *testing.T) {
 			_ = mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				return runner.HandleInboxEvent(work, makePMInboxEnv(betaCtx, "ev-iso-b", "iso.ev", "shared-corr"))
 			})
-			ia, _ := runner.Get(alphaCtx, "iso.saga", "shared-corr")
-			ib, _ := runner.Get(betaCtx, "iso.saga", "shared-corr")
+			ia, _ := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "iso.saga", "shared-corr")
+			})
+			ib, _ := ucharness.InQuery(mgr, betaCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "iso.saga", "shared-corr")
+			})
 			if ia.State != "state-t-alpha" || ib.State != "state-t-beta" {
 				t.Fatalf("tenant cross-talk: ia=%+v ib=%+v", ia, ib)
 			}
@@ -416,7 +422,9 @@ func TestUC_PM_06_SameCorrelationIDAcrossTenantsIsolated(t *testing.T) {
 		t.Run("boundary-case-variant-tenant-T-ALPHA-isolated", func(t *testing.T) {
 			actors.EnsureScope(t, scope.ScopeRef{TenantID: "T-ALPHA", Kind: "tenant", ID: "T-ALPHA"})
 			upperCtx := actors.AsUser(t, "T-ALPHA", "carol")
-			if _, err := runner.Get(upperCtx, "iso.saga", "shared-corr"); !errors.Is(err, processmanager.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, upperCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "iso.saga", "shared-corr")
+			}); !errors.Is(err, processmanager.ErrNotFound) {
 				t.Fatalf("T-ALPHA saw t-alpha saga: %v", err)
 			}
 		})

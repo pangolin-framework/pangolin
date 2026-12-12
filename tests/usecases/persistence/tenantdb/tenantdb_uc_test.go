@@ -31,7 +31,7 @@ func setupTenantDBRouter(t *testing.T, env *ucharness.Env) (*tenantdb.TenantReso
 		ucharness.TenantDBMigration(env.Engine),
 		ucharness.SequenceMigration(env.Engine),
 	)
-	store, err := tenantdbdb.NewStore(env.DB, env.Dialect)
+	store, err := tenantdbdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("tenantdbdb.NewStore: %v", err)
 	}

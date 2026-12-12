@@ -38,7 +38,7 @@ func TestUC_SET_08_AtomicViewRollbackAndCommitNotifications(t *testing.T) {
 					}
 					return nil
 				})
-				store, err := settingsdb.NewStore(env.DB, env.Dialect, publisher)
+				store, err := settingsdb.NewStore(env.AppDB, env.Dialect, publisher)
 				if err != nil {
 					t.Fatal(err)
 				}

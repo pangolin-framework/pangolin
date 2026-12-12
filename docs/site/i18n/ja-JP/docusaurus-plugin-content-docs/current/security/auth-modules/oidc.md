@@ -255,7 +255,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **❌ 落とし穴：複数レプリカ構成で `/auth/oidc/` のスティッキーセッションを忘れる**
   `BeginAuth` の短命 `state` と `LinkTicket` はメモリ上に保持されます。複数インスタンス構成ではリバースプロキシで `/auth/oidc/` に短時間の session affinity を設定してください。
 - **❌ 落とし穴：Provider の他項目を更新する際に `ClientSecret` を空にして秘密が消えるのではと心配する**
-  既存 Provider に対して `ClientSecret == ""` で `UpsertProvider` を呼んだ場合、DB 内の既存 `ClientSecretEnc` が自動で保持されます。
+  既存 Provider に対して `ClientSecret == ""` で `UpsertProvider` を呼んだ場合、DB 内の既存 `ClientSecretEnc` が自動で保持されます。既存 Provider を更新するときは、読み取った `Revision` と `Incarnation` をそのまま返送してください。その間に他の管理者が変更した場合（または削除・再作成された場合）は `ErrConflict` が返るため、再読み込みしてから判断します。
 
 ## 次のステップ
 

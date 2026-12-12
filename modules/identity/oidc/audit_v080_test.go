@@ -201,7 +201,7 @@ func TestAuditD08OIDCIssuerAndGenerationIsolation(t *testing.T) {
 		idpB.issuer: idpB,
 	})
 
-	p1, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	p1, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "corp",
 		Name:         "Corp SSO",
@@ -210,7 +210,7 @@ func TestAuditD08OIDCIssuerAndGenerationIsolation(t *testing.T) {
 		ClientSecret: "sec-a",
 		RedirectURL:  "http://127.0.0.1:8080/cb",
 		Enabled:      true,
-	})
+	}))
 	if err != nil || p1.Generation != 1 {
 		t.Fatalf("UpsertProvider gen1 = (%+v, %v)", p1, err)
 	}
@@ -240,7 +240,7 @@ func TestAuditD08OIDCIssuerAndGenerationIsolation(t *testing.T) {
 	}
 
 	// Attempting to mutate IssuerURL in-place via UpsertProvider MUST fail closed!
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "corp",
 		Name:         "Corp SSO",
@@ -249,12 +249,12 @@ func TestAuditD08OIDCIssuerAndGenerationIsolation(t *testing.T) {
 		ClientSecret: "sec-b",
 		RedirectURL:  "http://127.0.0.1:8080/cb",
 		Enabled:      true,
-	}); !errors.Is(err, oidc.ErrIssuerChangeDenied) {
+	})); !errors.Is(err, oidc.ErrIssuerChangeDenied) {
 		t.Fatalf("in-place IssuerURL change with links = %v, want ErrIssuerChangeDenied", err)
 	}
 
 	// Explicit RotateProviderTrust bumps Generation -> 2.
-	p2, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+	p2, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "corp",
 		Name:         "Corp SSO v2",
@@ -263,7 +263,7 @@ func TestAuditD08OIDCIssuerAndGenerationIsolation(t *testing.T) {
 		ClientSecret: "sec-b",
 		RedirectURL:  "http://127.0.0.1:8080/cb",
 		Enabled:      true,
-	})
+	}))
 	if err != nil || p2.Generation != 2 {
 		t.Fatalf("RotateProviderTrust = (%+v, %v)", p2, err)
 	}
@@ -318,7 +318,7 @@ func TestAuditD09LinkTicketRechecksAllowedGroupsAndTrustGeneration(t *testing.T)
 		AllowedGroups: []string{"old-group", "new-group"},
 		Enabled:       true,
 	}
-	if _, err := svc.UpsertProvider(ctx, provCfg); err != nil {
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, provCfg)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -352,7 +352,7 @@ func TestAuditD09LinkTicketRechecksAllowedGroupsAndTrustGeneration(t *testing.T)
 
 	// Admin tightens AllowedGroups -> removes "old-group".
 	provCfg.AllowedGroups = []string{"new-group"}
-	if _, err := svc.UpsertProvider(ctx, provCfg); err != nil {
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, provCfg)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -367,7 +367,7 @@ func TestAuditD09LinkTicketRechecksAllowedGroupsAndTrustGeneration(t *testing.T)
 
 	// Re-allow "old-group", then rotate trust generation -> tickets from gen 1 MUST still fail with ErrTicketInvalid!
 	provCfg.AllowedGroups = []string{"old-group", "new-group"}
-	if _, err := svc.RotateProviderTrust(ctx, provCfg); err != nil {
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, provCfg)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.CompleteUnboundCreate(ctx, "t1", ticketForCreate, "charlie", "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrTicketInvalid) {
@@ -412,20 +412,20 @@ func TestAuditD14OIDCMultiOriginRoleOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "idp-a", Name: "IdP A", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
 		ClientSecret: "sa", RedirectURL: "http://127.0.0.1:8080/cb",
 		GroupRoleMap: map[string]string{"g-edit": "role-editor", "g-view": "role-viewer"},
 		Enabled:      true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "idp-b", Name: "IdP B", IssuerURL: idpB.issuer, ClientID: idpB.clientID,
 		ClientSecret: "sb", RedirectURL: "http://127.0.0.1:8080/cb",
 		GroupRoleMap: map[string]string{"g-view": "role-viewer"},
 		Enabled:      true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -481,30 +481,30 @@ func TestAuditD14OIDCMultiOriginRoleOwnership(t *testing.T) {
 	}
 
 	// Cover RotateProviderTrust error paths & zero-link IssuerURL change bumping Generation + long providerID origin bounding.
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{TenantID: "", ID: ""}); !errors.Is(err, oidc.ErrInvalid) {
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{TenantID: "", ID: ""})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("RotateProviderTrust empty = %v", err)
 	}
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{TenantID: "t1", ID: "missing", Name: "x", IssuerURL: idpA.issuer, ClientID: "c", ClientSecret: "s", RedirectURL: "http://127.0.0.1:8080/cb"}); !errors.Is(err, oidc.ErrProviderNotFound) {
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{TenantID: "t1", ID: "missing", Name: "x", IssuerURL: idpA.issuer, ClientID: "c", ClientSecret: "s", RedirectURL: "http://127.0.0.1:8080/cb"})); !errors.Is(err, oidc.ErrProviderNotFound) {
 		t.Fatalf("RotateProviderTrust missing = %v", err)
 	}
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{TenantID: "t1", ID: "idp-a", Name: "x", IssuerURL: "http://169.254.169.254", ClientID: "c", ClientSecret: "s", RedirectURL: "http://127.0.0.1:8080/cb"}); err == nil {
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{TenantID: "t1", ID: "idp-a", Name: "x", IssuerURL: "http://169.254.169.254", ClientID: "c", ClientSecret: "s", RedirectURL: "http://127.0.0.1:8080/cb"})); err == nil {
 		t.Fatal("RotateProviderTrust invalid URL succeeded")
 	}
 	// Provider with 0 links changing IssuerURL bumps generation cleanly without ErrIssuerChangeDenied.
 	longID := "long-provider-" + string(make([]byte, 0)) + "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
-	pZero, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	pZero, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: longID, Name: "Long", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
 		ClientSecret: "sa", RedirectURL: "http://127.0.0.1:8080/cb", Enabled: true,
 		GroupRoleMap: map[string]string{"g-view": "role-viewer"},
-	})
+	}))
 	if err != nil || pZero.Generation != 1 {
 		t.Fatalf("UpsertProvider longID gen1 = (%+v, %v)", pZero, err)
 	}
-	pZero2, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	pZero2, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: longID, Name: "Long", IssuerURL: idpB.issuer, ClientID: idpB.clientID,
 		ClientSecret: "sb", RedirectURL: "http://127.0.0.1:8080/cb", Enabled: true,
 		GroupRoleMap: map[string]string{"g-view": "role-viewer"},
-	})
+	}))
 	if err != nil || pZero2.Generation != 2 {
 		t.Fatalf("UpsertProvider zero-link issuer change expected gen=2, got (%+v, %v)", pZero2, err)
 	}
@@ -530,11 +530,11 @@ func TestAuditD14OIDCMultiOriginRoleOwnership(t *testing.T) {
 		{longIDA, idpA, "sub-la"},
 		{longIDB, idpB, "sub-lb"},
 	} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: tc.id, Name: tc.id, IssuerURL: tc.idp.issuer, ClientID: tc.idp.clientID,
 			ClientSecret: "s", RedirectURL: "http://127.0.0.1:8080/cb", Enabled: true,
 			GroupRoleMap: map[string]string{"g-view": "role-viewer"},
-		}); err != nil {
+		})); err != nil {
 			t.Fatalf("UpsertProvider %s: %v", tc.id, err)
 		}
 		cbL := login(tc.id, tc.idp, tc.sub, []string{"g-view"})
@@ -589,12 +589,12 @@ func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
 	_, _ = roleStore.CreateRole(ctx, policy.Role{Scope: t1, ID: "role-g1", Name: "G1"})
 	_, _ = roleStore.CreateRole(ctx, policy.Role{Scope: t1, ID: "role-g2", Name: "G2"})
 
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "corp", Name: "Corp", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
 		ClientSecret: "s1", RedirectURL: "http://127.0.0.1:8080/cb",
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
 		GroupRoleMap: map[string]string{"g1": "role-g1"},
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	acc, err := idSvc.Register(ctx, modid.RegisterRequest{
@@ -648,12 +648,12 @@ func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
 		}
 	}
 	loginBind(idpA, "sub-rot", []string{"g1"})
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "corp", Name: "Corp v2", IssuerURL: idpB.issuer, ClientID: idpB.clientID,
 		ClientSecret: "s2", RedirectURL: "http://127.0.0.1:8080/cb",
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
 		GroupRoleMap: map[string]string{"g2": "role-g2"},
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Sole historical gen 1 link MUST be unbindable via UnbindAccountLink!
@@ -671,20 +671,20 @@ func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
 
 	// Ambiguous multiple historical generations (gen 2 and gen 3, after rotating to gen 4):
 	loginBind(idpB, "sub-multi", []string{"g2"})
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "corp", Name: "Corp v3", IssuerURL: idpC.issuer, ClientID: idpC.clientID,
 		ClientSecret: "s3", RedirectURL: "http://127.0.0.1:8080/cb",
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
 		GroupRoleMap: map[string]string{"g1": "role-g1"},
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	loginBind(idpC, "sub-multi", []string{"g1"})
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "corp", Name: "Corp v4", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
 		ClientSecret: "s4", RedirectURL: "http://127.0.0.1:8080/cb",
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.UnbindAccountLink(ctx, "t1", acc.ID, "corp", "sub-multi"); !errors.Is(err, oidc.ErrConflict) {
@@ -722,12 +722,12 @@ func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "corp", Name: "Corp v4 roles", IssuerURL: idpA.issuer, ClientID: idpA.clientID,
 		ClientSecret: "s4", RedirectURL: "http://127.0.0.1:8080/cb",
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
 		GroupRoleMap: map[string]string{"g1": "role-g1"},
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	loginBindFor := func(idp *localTestIdP, sub, email string, groups []string, targetAccID string) {
@@ -753,12 +753,12 @@ func TestAuditRound1OIDCTicketStrictAndHistoricalUnbind(t *testing.T) {
 	// Alice binds "shared-1001" on gen 4.
 	loginBindFor(idpA, "shared-1001", "u1@example.com", []string{"g1"}, aliceAcc.ID)
 	// Rotate provider to gen 5 (idpB) and bind "shared-1001" to Bob!
-	if _, err := svc.RotateProviderTrust(ctx, oidc.ProviderConfig{
+	if _, err := svc.RotateProviderTrust(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "corp", Name: "Corp v5", IssuerURL: idpB.issuer, ClientID: idpB.clientID,
 		ClientSecret: "s5", RedirectURL: "http://127.0.0.1:8080/cb",
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
 		GroupRoleMap: map[string]string{"g2": "role-g2"},
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	loginBindFor(idpB, "shared-1001", "bob_r2@example.com", []string{"g2"}, bobAcc.ID)

@@ -25,7 +25,7 @@ func setupAPIKey(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*apike
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.APIKeyMigration(env.Engine),
 	)
-	store, err := apikeydb.NewStore(env.DB, env.Dialect)
+	store, err := apikeydb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("apikeydb.NewStore: %v", err)
 	}

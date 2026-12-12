@@ -19,7 +19,7 @@ func p1SetupObjectTags(t *testing.T, env *ucharness.Env, opts ...objecttags.Opti
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.ObjectTagsMigration(env.Engine),
 	)
-	st, err := objecttagsdb.NewStore(env.DB, env.Dialect)
+	st, err := objecttagsdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("objecttagsdb.NewStore: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestUC_TAG_05_ImpactReportAndDeleteTagCascade(t *testing.T) {
 		}
 
 		t.Run("happy-impact-reports-per-type-counts-and-delete-cascades-assignments", func(t *testing.T) {
-			rep, err := svc.Impact(alphaCtx, tagFeatured.ID)
+			rep, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.ImpactReport, error) { return svc.Impact(c, tagFeatured.ID) })
 			if err != nil {
 				t.Fatalf("Impact: %v", err)
 			}
@@ -102,20 +102,22 @@ func TestUC_TAG_05_ImpactReportAndDeleteTagCascade(t *testing.T) {
 			if cnt := env.Observer.Count(t, linksTbl, "tag_id="+p1, tagFeatured.ID); cnt != 0 {
 				t.Fatalf("expected 0 remaining links for deleted tag, got %d", cnt)
 			}
-			booksMap, err := svc.BatchTagsForObjects(alphaCtx, "book", []string{"b-1", "b-2"})
+			booksMap, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "book", []string{"b-1", "b-2"})
+			})
 			if err != nil || len(booksMap["b-1"]) != 0 || len(booksMap["b-2"]) != 0 {
 				t.Fatalf("BatchTagsForObjects after delete = (%+v, %v), want empty", booksMap, err)
 			}
-			if _, err := svc.Impact(alphaCtx, tagFeatured.ID); !errors.Is(err, objecttags.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.ImpactReport, error) { return svc.Impact(c, tagFeatured.ID) }); !errors.Is(err, objecttags.ErrNotFound) {
 				t.Fatalf("Impact on deleted tag err = %v, want ErrNotFound", err)
 			}
 		})
 
 		t.Run("negative-cross-tenant-or-missing-tag-impact-and-delete-rejected", func(t *testing.T) {
-			if _, err := svc.Impact(betaCtx, tagUnused.ID); !errors.Is(err, objecttags.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, betaCtx, func(c context.Context) (objecttags.ImpactReport, error) { return svc.Impact(c, tagUnused.ID) }); !errors.Is(err, objecttags.ErrNotFound) {
 				t.Fatalf("cross-tenant Impact err = %v, want ErrNotFound", err)
 			}
-			if _, err := svc.Impact(alphaCtx, "tag_nonexistent"); !errors.Is(err, objecttags.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.ImpactReport, error) { return svc.Impact(c, "tag_nonexistent") }); !errors.Is(err, objecttags.ErrNotFound) {
 				t.Fatalf("missing tag Impact err = %v, want ErrNotFound", err)
 			}
 			// Beta deleting alpha's tag must fail with ErrNotFound and leave alpha's tag intact.
@@ -125,18 +127,18 @@ func TestUC_TAG_05_ImpactReportAndDeleteTagCascade(t *testing.T) {
 			if !errors.Is(err, objecttags.ErrNotFound) {
 				t.Fatalf("cross-tenant DeleteTag err = %v, want ErrNotFound", err)
 			}
-			tags, listErr := svc.ListTags(alphaCtx, "unused")
+			tags, listErr := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) ([]objecttags.Tag, error) { return svc.ListTags(c, "unused") })
 			if listErr != nil || len(tags) != 1 || tags[0].ID != tagUnused.ID {
 				t.Fatalf("alpha unused tag affected by cross-tenant delete: (%+v, %v)", tags, listErr)
 			}
 		})
 
 		t.Run("boundary-unused-tag-has-zero-impact-and-empty-id-invalid", func(t *testing.T) {
-			rep, err := svc.Impact(alphaCtx, tagUnused.ID)
+			rep, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.ImpactReport, error) { return svc.Impact(c, tagUnused.ID) })
 			if err != nil || rep.Total != 0 || len(rep.ByType) != 0 {
 				t.Fatalf("unused tag Impact = (%+v, %v), want Total=0 ByType=[]", rep, err)
 			}
-			if _, err := svc.Impact(alphaCtx, "   "); !errors.Is(err, objecttags.ErrInvalid) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.ImpactReport, error) { return svc.Impact(c, "   ") }); !errors.Is(err, objecttags.ErrInvalid) {
 				t.Fatalf("empty Impact err = %v, want ErrInvalid", err)
 			}
 			err = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
@@ -250,7 +252,9 @@ func TestUC_TAG_06_PurgeOrphansRemovesDeletedObjectAssignments(t *testing.T) {
 			if rep.Scanned != 3 || rep.Purged != 3 {
 				t.Fatalf("PurgeReport = %+v, want Scanned=3 Purged=3", rep)
 			}
-			tagsMap, err := svc.BatchTagsForObjects(alphaCtx, "note", []string{"n-keep", "n-gone1", "n-gone2"})
+			tagsMap, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "note", []string{"n-keep", "n-gone1", "n-gone2"})
+			})
 			if err != nil {
 				t.Fatalf("BatchTagsForObjects: %v", err)
 			}
@@ -271,7 +275,9 @@ func TestUC_TAG_06_PurgeOrphansRemovesDeletedObjectAssignments(t *testing.T) {
 			if rep.Purged != 0 {
 				t.Fatalf("repeat PurgeOrphans Purged = %d, want 0", rep.Purged)
 			}
-			neMap, err := svc.BatchTagsForObjects(alphaCtx, "noexists", []string{"ne-1"})
+			neMap, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "noexists", []string{"ne-1"})
+			})
 			if err != nil || len(neMap["ne-1"]) != 1 {
 				t.Fatalf("type without ExistsFilter altered: (%+v, %v)", neMap, err)
 			}

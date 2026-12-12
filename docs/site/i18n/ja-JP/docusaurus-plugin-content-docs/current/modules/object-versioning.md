@@ -20,6 +20,8 @@ description: 明示操作による線形スナップショット、CollectionKey
 
 `platform/blob` にオプションの `OverwritePolicy` を追加しました（未設定時は後方互換のインプレース上書きを維持）。両モジュールを併用する場合は `modules/objectversioning/blob` の `NewOverwriteHook` と `PruneCleanup` を接続することで、ファイル上書き時の履歴保持とプルーニング後の未使用 Blob およびクォータメタデータ回収を安全に実現します。
 
+履歴を残して上書きする場合、バージョンスナップショットと Blob の置き換えは同じトランザクションでコミットする必要があります。UOW の外で `Stage` により新しい内容をアップロードし、書き込み可能な UOW の中で `OverwriteFromStaged` を呼び出してください。UOW の外で `Overwrite` を直接呼ぶと、何も書き込む前に `UOW_REQUIRED` が返ります。
+
 ```go
 package example
 

@@ -30,7 +30,7 @@ func TestUC_JRN_07_CLIDeviceClientAuthAPIKeyRateLimitAndRevocation(t *testing.T)
 		ucharness.APIKeyMigration(env.Engine),
 	)
 
-	devStore, _ := deviceauthdb.NewStore(env.DB, env.Dialect)
+	devStore, _ := deviceauthdb.NewStore(env.AppDB, env.Dialect)
 	devSvc, err := deviceauth.NewService(deviceauth.Config{
 		Store: devStore, ApprovalBaseURL: "https://app.example.com/device",
 		RegistrationTTL: 5 * time.Minute, ChallengeTTL: time.Minute, ReplayWindow: 30 * time.Second,
@@ -39,7 +39,7 @@ func TestUC_JRN_07_CLIDeviceClientAuthAPIKeyRateLimitAndRevocation(t *testing.T)
 	if err != nil {
 		t.Fatalf("deviceauth.NewService: %v", err)
 	}
-	akStore, _ := apikeydb.NewStore(env.DB, env.Dialect)
+	akStore, _ := apikeydb.NewStore(env.AppDB, env.Dialect)
 	akSvc, err := apikey.NewService(apikey.Config{Store: akStore, DefaultMode: apikey.AuthorityModeIndependentService, Clock: clk})
 	if err != nil {
 		t.Fatalf("apikey.NewService: %v", err)

@@ -65,7 +65,7 @@ func setupJobsWithClock(t *testing.T, env *ucharness.Env, pol jobs.Policy, clk *
 	if clk != nil {
 		storeOpts = append(storeOpts, jobsdb.WithClock(clk))
 	}
-	store, err := jobsdb.NewStore(env.DB, env.Dialect, reg, pol, func(context.Context, string) error { return nil }, storeOpts...)
+	store, err := jobsdb.NewStore(env.WorkerDB, env.Dialect, reg, pol, func(context.Context, string) error { return nil }, storeOpts...)
 	if err != nil {
 		t.Fatalf("jobsdb.NewStore: %v", err)
 	}
@@ -549,7 +549,7 @@ func TestUC_JOB_08_TwoCronSchedulersLeaderLockEnqueuesOncePerTick(t *testing.T) 
 		ucharness.JobsMigration(env.Engine),
 		ucharness.JobsCronMigration(env.Engine),
 	)
-	cronStore, err := jobsdb.NewCronStore(env.DB, env.Dialect)
+	cronStore, err := jobsdb.NewCronStore(env.WorkerDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("NewCronStore: %v", err)
 	}

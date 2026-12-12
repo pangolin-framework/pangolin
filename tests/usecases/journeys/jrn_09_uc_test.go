@@ -49,7 +49,7 @@ func TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings(t *testing.T) {
 	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 	// 1. Settings + i18n with tenant locale zh-Hant & timezone Asia/Taipei (+8).
-	setStore, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	setStore, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	memCache, _ := cache.NewMemory("jrn09", "1.0.0", 64)
 	setSvc, _ := settings.NewWithOptions(setStore, memCache, nil, time.Minute, settings.WithDefinitions(
 		settings.Definition{Key: "approval.reminder_text", Default: json.RawMessage(`"Pending approval"`)},
@@ -71,7 +71,7 @@ func TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings(t *testing.T) {
 	localizedAlphaCtx := i18n.WithLocale(i18n.WithTimezone(alphaCtx, tzTaipei), "zh-Hant")
 
 	// 2. Workflow waiting for approval.decision.
-	wfStore, _ := wfdb.NewStore(env.DB, env.Dialect)
+	wfStore, _ := wfdb.NewStore(env.AppDB, env.Dialect)
 	wfEng, _ := workflow.NewEngine(wfStore, workflow.WithClock(clk), workflow.WithUOWManager(mgr), workflow.WithLocker(lock.NewMemory(lock.WithClock(clk))))
 	_ = wfEng.Register(workflow.NewDefinition("approval").
 		WaitForEvent("wait_mgr", "approval.decision", func(sc *workflow.StepContext) string {
@@ -100,8 +100,8 @@ func TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings(t *testing.T) {
 			return nil
 		},
 	})
-	jobStore, _ := jobsdb.NewStore(env.DB, env.Dialect, jobReg, jobPol, func(context.Context, string) error { return nil }, jobsdb.WithClock(clk))
-	cronStore, _ := jobsdb.NewCronStore(env.DB, env.Dialect)
+	jobStore, _ := jobsdb.NewStore(env.WorkerDB, env.Dialect, jobReg, jobPol, func(context.Context, string) error { return nil }, jobsdb.WithClock(clk))
+	cronStore, _ := jobsdb.NewCronStore(env.WorkerDB, env.Dialect)
 	sched, _ := jobs.NewCronScheduler(lock.NewMemory(lock.WithClock(clk)), cronStore, func(_ context.Context, j jobs.Job) error {
 		j.DueAt = clk.Now()
 		j.Deadline = clk.Now().Add(time.Minute)

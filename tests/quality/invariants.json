@@ -299,7 +299,9 @@
       "UC-AK-08",
       "UC-POL-09",
       "UC-POL-10",
-      "UC-OIDC-04"
+      "UC-OIDC-04",
+      "UC-OIDC-05",
+      "UC-OIDC-06"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -365,7 +367,9 @@
         "tests/usecases/modules/apikey.TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction",
         "tests/usecases/security/policy.TestUC_POL_09_OriginSetHasStableLockEvenWhenEmpty",
         "tests/usecases/security/policy.TestUC_POL_10_LegacyOriginsRequireExplicitReconciliation",
-        "modules/identity/oidc.TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage"
+        "modules/identity/oidc.TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage",
+        "modules/identity/oidc.TestUC_OIDC_05_ProviderRevisionAndIncarnationFence",
+        "modules/identity/oidc.TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence"
       ]
     }
   },
@@ -469,7 +473,9 @@
       "UC-BLB-05",
       "UC-BLB-07",
       "UC-BLB-09",
-      "UC-BLB-10"
+      "UC-BLB-10",
+      "UC-BLB-11",
+      "UC-BLB-12"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -483,7 +489,9 @@
         "tests/usecases/platform/blob.TestUC_BLB_05_CollectOrphansCleansExpiredStagedAndDeletingAndUpdatesUsage",
         "tests/usecases/platform/blob.TestUC_BLB_07_RecordedSHA256MatchesContent",
         "tests/usecases/platform/blob.TestUC_BLB_09_GCOverwriteAndLateUploadFailureHistories",
-        "tests/usecases/platform/blob.TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota"
+        "tests/usecases/platform/blob.TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota",
+        "tests/usecases/platform/blob.TestUC_BLB_11_HardLeaseAndLateWriteFence",
+        "tests/usecases/platform/blob.TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole"
       ]
     }
   },

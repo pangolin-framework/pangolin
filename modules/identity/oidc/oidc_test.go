@@ -210,7 +210,7 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 	}
 
 	// Dynamic provider creation encrypts client secret.
-	prov, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	prov, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "google",
 		Name:         "Google Workspace",
@@ -224,7 +224,7 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 			"readers":   "role-reader",
 		},
 		Enabled: true,
-	})
+	}))
 	if err != nil || prov.ClientSecret != "" {
 		t.Fatalf("UpsertProvider = (%+v, %v)", prov, err)
 	}

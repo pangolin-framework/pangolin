@@ -261,7 +261,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **❌ 誤區：多節點部署卻沒注意 `BeginAuth` 的 `state` 與 `LinkTicket` 預設存於單機記憶體**
   單機或 sticky-session 環境可直接使用內建記憶體表；若為無 sticky-session 的多副本部署，請設定反向代理對 `/auth/oidc/` 啟用短暫 session affinity（或使用共用共享狀態層）。
 - **❌ 誤區：更新 Provider 的其他欄位時把 `ClientSecret` 傳空字串擔心被清掉**
-  不用擔心：`UpsertProvider` 在 `ClientSecret == ""` 且該 Provider 已存在時，會自動沿用資料庫裡原本加密好的 `ClientSecretEnc`，不會清空既有密鑰。
+  不用擔心：`UpsertProvider` 在 `ClientSecret == ""` 且該 Provider 已存在時，會自動沿用資料庫裡原本加密好的 `ClientSecretEnc`，不會清空既有密鑰。更新既有 Provider 時，請把讀到的 `Revision` 與 `Incarnation` 原樣帶回；期間有其他管理者修改過（或 Provider 已刪除重建）會回傳 `ErrConflict`，請重新讀取後再決定是否套用。
 
 ## 下一步
 

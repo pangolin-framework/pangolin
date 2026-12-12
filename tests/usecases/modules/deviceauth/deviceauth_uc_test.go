@@ -25,7 +25,7 @@ func setupDeviceAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*d
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.DeviceAuthMigration(env.Engine),
 	)
-	store, err := deviceauthdb.NewStore(env.DB, env.Dialect)
+	store, err := deviceauthdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("deviceauthdb.NewStore: %v", err)
 	}

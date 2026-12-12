@@ -42,9 +42,9 @@
 ## 治理與遠端剩餘步驟
 
 - G-01：保留原 RFC 為 PROPOSED，採納範圍與六條規則記錄於 `tests/quality/governance.json`。目前 ACCEPTED，沒有把尚未取得 clean commit／遠端 gate 證據的條款標成 ENFORCED。
-- G-02：`ci.yml`／`docs.yml` 已對 main、develop 的 PR 與 push 觸發；docs 必要 job 不受 paths filter 略過。`deploy/develop-ruleset.json` 是待套用的具體 develop 規則：禁止刪除／force push、經 PR 合併、要求 `cumulative-gates`、`windows-portability`、`static-docs`、`consumer-examples` 且分支為最新。
+- G-02：`ci.yml`／`docs.yml` 已對 main、develop 的 PR 與 push 觸發；docs 必要 job 不受 paths filter 略過。`deploy/develop-ruleset.json` 是待套用的具體 develop 規則：禁止刪除／force push、要求 `cumulative-gates`、`windows-portability`、`static-docs`、`consumer-examples` 且分支為最新。
 - G-03：runner 重新驗證 raw logs、預期 UC paths、歷史及 mutation 證據、同候選 SHA 與 SHA256；不解析 checkbox 推導成功。證據 verifier 自身包含缺失、錯 SHA、hash tamper、compile-only mutant、skip 與錯誤高水位反例。
 
-G-02 的實際遠端 ruleset 套用、推送候選 branch、建立 develop 測試 PR、刻意讓必要 check FAIL／NOT_RUN／缺失並驗證 merge 被阻擋，仍需明確推送／遠端修改授權。先前 read-only 查詢沒有找到 develop protection 或 repository ruleset；這不能用本機 JSON 代替。完成後保存 API 狀態、checks、mergeability 與 artifact URL，才可將該項升級為 ENFORCED。不得執行真的 merge 來測試拒絕。
+G-02 的實際遠端 ruleset 套用、推送候選 branch、刻意讓必要 check FAIL／NOT_RUN／缺失並驗證對 develop 的 push 被阻擋，仍需明確推送／遠端修改授權。先前 read-only 查詢沒有找到 develop protection 或 repository ruleset；這不能用本機 JSON 代替。完成後保存 API 狀態、checks、mergeability 與 artifact URL，才可將該項升級為 ENFORCED。不得執行真的 merge 來測試拒絕。
 
 完整 Linux race、覆蓋率、官方 SignalR client、演練與三語 Docusaurus 發布驗證，依倉庫政策由遠端 GitHub Actions 執行；本機單元／UC 通過不能替代該證據。

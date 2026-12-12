@@ -44,7 +44,7 @@ func setupRealtime(t *testing.T, env *ucharness.Env, permFn func(context.Context
 		ucharness.EventsMigration(env.Engine),
 	)
 	dReg, _ := distributed.NewRegistry(realtime.Schema())
-	evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second, MaxAttempts: 3,
 	})
 	pub, _ := outbox.NewPublisher(dReg, evStore)

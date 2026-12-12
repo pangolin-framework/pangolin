@@ -124,8 +124,8 @@ func TestAuditD01SlowPutLeaseExpiryGCFencing(t *testing.T) {
 		// Advance past upload lease (t + 40s), GC reclaims expired uploading row.
 		fk.Advance(30 * time.Second)
 		repAfter, err := reg.CollectOrphans(context.Background(), 50)
-		if err != nil || repAfter.Deleted != 1 {
-			t.Fatalf("GC should reclaim expired uploading row: %+v err=%v", repAfter, err)
+		if err != nil || repAfter.Fenced != 1 || repAfter.Deleted != 0 {
+			t.Fatalf("GC should reclaim expired uploading row behind a late-write fence: %+v err=%v", repAfter, err)
 		}
 
 		// Now unblock late Put -> CompleteUpload MUST fail with ErrStateConflict
@@ -276,10 +276,10 @@ func TestAuditD02StageAndOverwriteRejectActiveUOW(t *testing.T) {
 	if err := mem.RenewUploadLease(ctx, "m1", "tok", now.Add(10*time.Second), now.Add(5*time.Minute)); err != nil {
 		t.Fatalf("valid RenewUploadLease = %v", err)
 	}
-	if err := mem.CompleteUpload(ctx, "", "tok", now.Add(time.Hour)); !errors.Is(err, blob.ErrInvalid) {
+	if err := mem.CompleteUpload(ctx, "", "tok", now, now.Add(time.Hour)); !errors.Is(err, blob.ErrInvalid) {
 		t.Fatalf("empty CompleteUpload = %v", err)
 	}
-	if err := mem.CompleteUpload(ctx, "m1", "tok", now.Add(time.Hour)); err != nil {
+	if err := mem.CompleteUpload(ctx, "m1", "tok", now, now.Add(time.Hour)); err != nil {
 		t.Fatalf("valid CompleteUpload = %v", err)
 	}
 }

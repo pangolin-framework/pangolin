@@ -389,23 +389,83 @@ func (s *Store) RenewUploadLease(ctx context.Context, id, uploadToken string, no
 	})
 }
 
-func (s *Store) CompleteUpload(ctx context.Context, id, uploadToken string, stagedExpiresAt time.Time) error {
-	if ctx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" {
+// CompleteUpload enforces the hard upload lease: the row is promoted only while
+// upload_lease_until > now, the exact complement of ClaimExpiredOrphan.
+func (s *Store) CompleteUpload(ctx context.Context, id, uploadToken string, now, stagedExpiresAt time.Time) error {
+	if ctx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" || !stagedExpiresAt.After(now) {
 		return blob.ErrInvalid
 	}
 	return s.withWriteTx(ctx, func(r sqlRunner) error {
 		d := s.Dialect.Effective()
 		q := fmt.Sprintf(
-			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL, expires_at = %s WHERE id = %s AND state = %s AND upload_token = %s",
-			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL, expires_at = %s WHERE id = %s AND state = %s AND upload_token = %s AND upload_lease_until IS NOT NULL AND upload_lease_until > %s",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 		)
 		aff, err := r.exec(ctx, q,
-			string(blob.StateStaged), dbport.TimestampParam(d, stagedExpiresAt.UTC()), id, string(blob.StateUploading), uploadToken,
+			string(blob.StateStaged), dbport.TimestampParam(d, stagedExpiresAt.UTC()), id, string(blob.StateUploading), uploadToken, dbport.TimestampParam(d, now.UTC()),
 		)
 		if err != nil {
 			return err
 		}
 		if aff == 0 {
+			return blob.ErrStateConflict
+		}
+		return nil
+	})
+}
+
+// AbandonUpload turns the caller's upload row into a StateDeleting tombstone
+// with a late-write fence, or extends the fence of an existing tombstone.
+func (s *Store) AbandonUpload(ctx context.Context, id, uploadToken string, now, lateWriteFenceUntil time.Time) error {
+	if ctx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" || lateWriteFenceUntil.Before(now) {
+		return blob.ErrInvalid
+	}
+	return s.withWriteTx(ctx, func(r sqlRunner) error {
+		d := s.Dialect.Effective()
+		// Immutable owner fields first, so quotas are locked before objects.
+		var container, tenantID, state string
+		var sizeBytes int64
+		qInfo := fmt.Sprintf("SELECT container, tenant_id, size_bytes, state FROM %s WHERE id = %s", s.table(), d.Placeholder(1))
+		if err := r.queryRow(ctx, qInfo, id).Scan(&container, &tenantID, &sizeBytes, &state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return blob.ErrNotFound
+			}
+			return err
+		}
+		if err := s.lockQuotaRowWith(ctx, r, container, tenantID); err != nil {
+			return err
+		}
+		fence := dbport.TimestampParam(d, lateWriteFenceUntil.UTC())
+		q := fmt.Sprintf(
+			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = %s WHERE id = %s AND state = %s AND upload_token = %s",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+		)
+		aff, err := r.exec(ctx, q, string(blob.StateDeleting), fence, id, string(blob.StateUploading), uploadToken)
+		if err != nil {
+			return err
+		}
+		if aff == 1 {
+			return s.releaseQuotaWith(ctx, r, container, tenantID, sizeBytes)
+		}
+		q = fmt.Sprintf(
+			"UPDATE %s SET upload_lease_until = %s WHERE id = %s AND state = %s AND (upload_lease_until IS NULL OR upload_lease_until < %s)",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		if _, err := r.exec(ctx, q, fence, id, string(blob.StateDeleting), fence); err != nil {
+			return err
+		}
+		// Locking current read: REPEATABLE READ must not judge a stale snapshot.
+		qState := fmt.Sprintf("SELECT state FROM %s WHERE id = %s", s.table(), d.Placeholder(1))
+		if d.Engine != dbport.EngineSQLite {
+			qState += " FOR UPDATE"
+		}
+		if err := r.queryRow(ctx, qState, id).Scan(&state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return blob.ErrNotFound
+			}
+			return err
+		}
+		if blob.State(state) != blob.StateDeleting {
 			return blob.ErrStateConflict
 		}
 		return nil
@@ -601,8 +661,11 @@ func (s *Store) MarkDeletingIfCommitted(ctx context.Context, id, container, tena
 
 // ClaimExpiredOrphan atomically transitions an expired staged or uploading row
 // to StateDeleting and releases its reserved quota before orphan GC deletes
-// physical bytes.
-func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now time.Time) (bool, error) {
+// physical bytes. A reclaimed upload keeps lateWriteFenceUntil as its fence.
+func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now, lateWriteFenceUntil time.Time) (bool, error) {
+	if lateWriteFenceUntil.Before(now) {
+		return false, blob.ErrInvalid
+	}
 	var claimed bool
 	err := s.withWriteTx(ctx, func(r sqlRunner) error {
 		d := s.Dialect.Effective()
@@ -624,11 +687,26 @@ func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now time.Time
 			return err
 		}
 		ts := dbport.TimestampParam(d, now.UTC())
-		q := fmt.Sprintf(
-			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL WHERE id = %s AND ((state = %s AND expires_at IS NOT NULL AND expires_at <= %s) OR (state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s))",
-			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		// Staged rows were fully written; only a reclaimed upload keeps a fence.
+		// The state predicate re-checks the unlocked read above.
+		var (
+			q    string
+			args []any
 		)
-		aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, string(blob.StateStaged), ts, string(blob.StateUploading), ts)
+		if blob.State(state) == blob.StateUploading {
+			q = fmt.Sprintf(
+				"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = %s WHERE id = %s AND state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s",
+				s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			)
+			args = []any{string(blob.StateDeleting), dbport.TimestampParam(d, lateWriteFenceUntil.UTC()), id, string(blob.StateUploading), ts}
+		} else {
+			q = fmt.Sprintf(
+				"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL WHERE id = %s AND state = %s AND expires_at IS NOT NULL AND expires_at <= %s",
+				s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+			)
+			args = []any{string(blob.StateDeleting), id, string(blob.StateStaged), ts}
+		}
+		aff, err := r.exec(ctx, q, args...)
 		if err != nil {
 			return err
 		}
@@ -662,10 +740,10 @@ func (s *Store) ListOrphans(ctx context.Context, now time.Time, limit int) ([]bl
 	ts := dbport.TimestampParam(d, now.UTC())
 	q := fmt.Sprintf(
 		"SELECT id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, upload_token, upload_lease_until, expires_at, created_at, committed_at FROM %s "+
-			"WHERE state = %s OR (state = %s AND expires_at IS NOT NULL AND expires_at <= %s) OR (state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s) ORDER BY created_at ASC LIMIT %s",
-		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+			"WHERE (state = %s AND (upload_lease_until IS NULL OR upload_lease_until <= %s)) OR (state = %s AND expires_at IS NOT NULL AND expires_at <= %s) OR (state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s) ORDER BY created_at ASC LIMIT %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
-	rows, err := r.query(ctx, q, string(blob.StateDeleting), string(blob.StateStaged), ts, string(blob.StateUploading), ts, limit)
+	rows, err := r.query(ctx, q, string(blob.StateDeleting), ts, string(blob.StateStaged), ts, string(blob.StateUploading), ts, limit)
 	if err != nil {
 		return nil, err
 	}

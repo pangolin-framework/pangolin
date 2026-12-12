@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -18,6 +19,10 @@ import (
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
+// setupBlob wires the caller-facing registry to the application role (AppDB)
+// and returns a separate GC registry on the worker role (WorkerDB) sharing the
+// same provider: standalone Stage/Commit/Usage never borrow fixture privileges,
+// and only the worker sweeps across tenants.
 func setupBlob(t *testing.T, env *ucharness.Env, cfg blob.ContainerConfig, opts ...blob.RegistryOption) (*blob.Registry, *blob.Container, uow.UnitOfWorkManager, *ucharness.Actors) {
 	t.Helper()
 	ucharness.Migrate(t, env,
@@ -25,13 +30,24 @@ func setupBlob(t *testing.T, env *ucharness.Env, cfg blob.ContainerConfig, opts 
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.BlobMigration(env.Engine),
 	)
-	store, err := blobdb.NewStore(env.DB, env.Dialect)
-	if err != nil {
-		t.Fatalf("blobdb.NewStore: %v", err)
-	}
 	prov, err := bloblocal.New(t.TempDir())
 	if err != nil {
 		t.Fatalf("bloblocal.New: %v", err)
+	}
+	user := newBlobRegistry(t, env.AppDB, env, prov, cfg, opts...)
+	gc := newBlobRegistry(t, env.WorkerDB, env, prov, cfg, opts...)
+	c, err := user.Container(cfg.Name)
+	if err != nil {
+		t.Fatalf("Container: %v", err)
+	}
+	return gc, c, env.NewUOW(), ucharness.NewActors(t, env)
+}
+
+func newBlobRegistry(t *testing.T, db *sql.DB, env *ucharness.Env, prov blob.Provider, cfg blob.ContainerConfig, opts ...blob.RegistryOption) *blob.Registry {
+	t.Helper()
+	store, err := blobdb.NewStore(db, env.Dialect)
+	if err != nil {
+		t.Fatalf("blobdb.NewStore: %v", err)
 	}
 	reg, err := blob.NewRegistry(prov, store, opts...)
 	if err != nil {
@@ -40,11 +56,7 @@ func setupBlob(t *testing.T, env *ucharness.Env, cfg blob.ContainerConfig, opts 
 	if err := reg.Register(cfg); err != nil {
 		t.Fatalf("Register(%s): %v", cfg.Name, err)
 	}
-	c, err := reg.Container(cfg.Name)
-	if err != nil {
-		t.Fatalf("Container: %v", err)
-	}
-	return reg, c, env.NewUOW(), ucharness.NewActors(t, env)
+	return reg
 }
 
 func TestUC_BLB_01_StageCommitAndRollbackGC(t *testing.T) {

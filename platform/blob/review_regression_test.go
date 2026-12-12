@@ -51,8 +51,14 @@ func TestReviewLateUploadCleanupFailureRetainsDurableTombstone(t *testing.T) {
 		t.Fatal("Put did not enter")
 	}
 	clk.Advance(2 * time.Second)
-	if report, err := reg.CollectOrphans(ctx, 10); err != nil || report.Deleted != 1 {
+	if report, err := reg.CollectOrphans(ctx, 10); err != nil || report.Fenced != 1 {
 		t.Fatalf("GC=%+v err=%v", report, err)
+	}
+	// The uploader stalls beyond the late-write fence, so GC removes the last
+	// record before the Put lands: cleanup alone must restore a tombstone.
+	clk.Advance(time.Second)
+	if report, err := reg.CollectOrphans(ctx, 10); err != nil || report.Deleted != 1 {
+		t.Fatalf("post-fence GC=%+v err=%v", report, err)
 	}
 	provider.fail.Store(true)
 	close(provider.putRelease)

@@ -34,7 +34,7 @@ func setupSN(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*serialnum
 		ucharness.SequenceMigration(env.Engine),
 		ucharness.SettingsMigration(env.Engine),
 	)
-	setStore, err := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	setStore, err := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	if err != nil {
 		t.Fatalf("settingsdb.NewStore: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestUC_SN_05_DateSegmentResetsAtTenantTimezoneBoundary(t *testing.T) {
 		ucharness.SettingsMigration(env.Engine),
 		ucharness.I18nMigration(env.Engine),
 	)
-	setStore, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	setStore, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	memCache, _ := cache.NewMemory("uc", "1.0.0", 256)
 	setSvc, _ := settings.NewWithOptions(setStore, memCache, nil, time.Minute)
 	_ = setSvc

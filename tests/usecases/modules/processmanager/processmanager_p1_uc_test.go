@@ -100,7 +100,9 @@ func TestUC_PM_05_CorrelatorErrorRejected(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("HandleInboxEvent: %v", err)
 		}
-		inst, err := runner.Get(alphaCtx, "corr.saga", "corr-101")
+		inst, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) {
+			return runner.Get(c, "corr.saga", "corr-101")
+		})
 		if err != nil || inst.State != "started" {
 			t.Fatalf("Get = (%+v, %v)", inst, err)
 		}
@@ -129,12 +131,12 @@ func TestUC_PM_07_TimeoutWithRealJobsDatabaseStore(t *testing.T) {
 			ucharness.ProcessManagerMigration(env.Engine),
 		)
 
-		pmStore, err := pmdb.NewStore(env.DB, env.Dialect)
+		pmStore, err := pmdb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("pmdb.NewStore: %v", err)
 		}
 		dReg, _ := distributed.NewRegistry(distributed.Schema{Type: "pm.cmd", Version: 1})
-		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+		evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 			Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second, MaxAttempts: 3,
 		})
 		pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -181,7 +183,7 @@ func TestUC_PM_07_TimeoutWithRealJobsDatabaseStore(t *testing.T) {
 			BatchSize:        1,
 			MaxPending:       100,
 		}
-		jobsStore, err := jobsdb.NewStore(env.DB, env.Dialect, jobsReg, jobPolicy, func(context.Context, string) error { return nil })
+		jobsStore, err := jobsdb.NewStore(env.WorkerDB, env.Dialect, jobsReg, jobPolicy, func(context.Context, string) error { return nil })
 		if err != nil {
 			t.Fatalf("jobsdb.NewStore: %v", err)
 		}
@@ -237,7 +239,9 @@ func TestUC_PM_07_TimeoutWithRealJobsDatabaseStore(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("HandleInboxEvent start: %v", err)
 			}
-			instBefore, err := runner.Get(alphaCtx, "realjob.saga", "ord-real-1")
+			instBefore, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "realjob.saga", "ord-real-1")
+			})
 			if err != nil || instBefore.TimeoutToken == "" {
 				t.Fatalf("Get before timeout = (%+v, %v)", instBefore, err)
 			}
@@ -255,7 +259,9 @@ func TestUC_PM_07_TimeoutWithRealJobsDatabaseStore(t *testing.T) {
 			if cnt := env.Observer.Count(t, jobsTbl, "id="+p1+" AND state='succeeded'", instBefore.TimeoutToken); cnt != 1 {
 				t.Fatalf("expected job %s state='succeeded', got count=%d", instBefore.TimeoutToken, cnt)
 			}
-			instAfter, err := runner.Get(alphaCtx, "realjob.saga", "ord-real-1")
+			instAfter, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "realjob.saga", "ord-real-1")
+			})
 			if err != nil || instAfter.State != "timed_out" || !instAfter.Failed || !instAfter.Completed || instAfter.TimeoutToken != "" {
 				t.Fatalf("saga after timeout = (%+v, %v)", instAfter, err)
 			}
@@ -271,7 +277,9 @@ func TestUC_PM_07_TimeoutWithRealJobsDatabaseStore(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("start ord-real-2: %v", err)
 			}
-			instStarted, _ := runner.Get(alphaCtx, "realjob.saga", "ord-real-2")
+			instStarted, _ := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (processmanager.Instance, error) {
+				return runner.Get(c, "realjob.saga", "ord-real-2")
+			})
 			tok := instStarted.TimeoutToken
 
 			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {

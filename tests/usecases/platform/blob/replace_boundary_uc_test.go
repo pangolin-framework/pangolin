@@ -28,7 +28,7 @@ func TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota(t *testing.
 				if err != nil {
 					t.Fatal(err)
 				}
-				store, err := blobdb.NewStore(env.DB, env.Dialect)
+				store, err := blobdb.NewStore(env.AppDB, env.Dialect)
 				if err != nil {
 					t.Fatal(err)
 				}
