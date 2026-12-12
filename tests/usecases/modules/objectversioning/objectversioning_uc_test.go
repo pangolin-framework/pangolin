@@ -23,7 +23,7 @@ func setupOV(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*objectver
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.ObjectVersioningMigration(env.Engine),
 	)
-	st, err := ovdb.NewStore(env.DB, env.Dialect)
+	st, err := ovdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("ovdb.NewStore: %v", err)
 	}
@@ -132,28 +132,38 @@ func TestUC_VER_02_PublishLabelAndGetAsOf(t *testing.T) {
 				return err
 			})
 
-			lbl, err := svc.GetByLabel(alphaCtx, "plan", "p1", "published")
+			lbl, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) {
+				return svc.GetByLabel(c, "plan", "p1", "published")
+			})
 			if err != nil || lbl.ID != v2.ID {
 				t.Fatalf("GetByLabel = (%+v, %v), want v2=%s", lbl, err, v2.ID)
 			}
-			asOf1, err := svc.GetAsOf(alphaCtx, "plan", "p1", t1.Add(30*time.Minute))
+			asOf1, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) {
+				return svc.GetAsOf(c, "plan", "p1", t1.Add(30*time.Minute))
+			})
 			if err != nil || asOf1.ID != v1.ID {
 				t.Fatalf("GetAsOf(t1+30m) = (%+v, %v), want v1=%s", asOf1, err, v1.ID)
 			}
-			asOf2, err := svc.GetAsOf(alphaCtx, "plan", "p1", t2.Add(time.Minute))
+			asOf2, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) {
+				return svc.GetAsOf(c, "plan", "p1", t2.Add(time.Minute))
+			})
 			if err != nil || asOf2.ID != v2.ID {
 				t.Fatalf("GetAsOf(t2+1m) = (%+v, %v), want v2=%s", asOf2, err, v2.ID)
 			}
 		})
 
 		t.Run("negative-getasof-before-any-effective-time-returns-not-found", func(t *testing.T) {
-			if _, err := svc.GetAsOf(alphaCtx, "plan", "p1", t1.Add(-time.Minute)); !errors.Is(err, objectversioning.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) {
+				return svc.GetAsOf(c, "plan", "p1", t1.Add(-time.Minute))
+			}); !errors.Is(err, objectversioning.ErrNotFound) {
 				t.Fatalf("GetAsOf(before t1) err = %v, want ErrNotFound", err)
 			}
 		})
 
 		t.Run("boundary-unknown-label-returns-not-found", func(t *testing.T) {
-			if _, err := svc.GetByLabel(alphaCtx, "plan", "p1", "nonexistent"); !errors.Is(err, objectversioning.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) {
+				return svc.GetByLabel(c, "plan", "p1", "nonexistent")
+			}); !errors.Is(err, objectversioning.ErrNotFound) {
 				t.Fatalf("unknown label err = %v, want ErrNotFound", err)
 			}
 		})
@@ -292,7 +302,7 @@ func TestUC_VER_05_PruneProtectsLatestLabeledPinnedAndFutureEffective(t *testing
 				t.Fatalf("Prune = (%+v, pruned=%v), want only vPrune=%s pruned", rep, prunedIDs, vPrune.ID)
 			}
 			for _, keep := range []objectversioning.Version{vPinned, vLabeled, vFuture, vLatest} {
-				if _, err := svc.GetByID(alphaCtx, keep.ID); err != nil {
+				if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) { return svc.GetByID(c, keep.ID) }); err != nil {
 					t.Fatalf("protected version %s was deleted: %v", keep.ID, err)
 				}
 			}
@@ -374,14 +384,14 @@ func TestUC_VER_07_Concurrent8CommitsLinearAndUniqueVersionNumbers(t *testing.T)
 		})
 
 		t.Run("negative-list-unknown-object-returns-empty", func(t *testing.T) {
-			list, err := svc.List(alphaCtx, "doc", "no-such")
+			list, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) ([]objectversioning.Version, error) { return svc.List(c, "doc", "no-such") })
 			if err != nil || len(list) != 0 {
 				t.Fatalf("unknown List = (%+v, %v)", list, err)
 			}
 		})
 
 		t.Run("boundary-getbyid-unknown-returns-not-found", func(t *testing.T) {
-			if _, err := svc.GetByID(alphaCtx, "missing-ver-id"); !errors.Is(err, objectversioning.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objectversioning.Version, error) { return svc.GetByID(c, "missing-ver-id") }); !errors.Is(err, objectversioning.ErrNotFound) {
 				t.Fatalf("GetByID missing err = %v, want ErrNotFound", err)
 			}
 		})
@@ -405,10 +415,10 @@ func TestUC_VER_08_OwnerTenantScopeIsolation(t *testing.T) {
 		})
 
 		t.Run("negative-tenant-beta-and-T-ALPHA-cannot-read-or-pin-alpha-version", func(t *testing.T) {
-			if _, err := svc.GetByID(betaCtx, vAlpha.ID); !errors.Is(err, objectversioning.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, betaCtx, func(c context.Context) (objectversioning.Version, error) { return svc.GetByID(c, vAlpha.ID) }); !errors.Is(err, objectversioning.ErrNotFound) {
 				t.Fatalf("beta GetByID err = %v, want ErrNotFound", err)
 			}
-			if _, err := svc.GetByID(alphaUpperCtx, vAlpha.ID); !errors.Is(err, objectversioning.ErrNotFound) {
+			if _, err := ucharness.InQuery(mgr, alphaUpperCtx, func(c context.Context) (objectversioning.Version, error) { return svc.GetByID(c, vAlpha.ID) }); !errors.Is(err, objectversioning.ErrNotFound) {
 				t.Fatalf("T-ALPHA GetByID err = %v, want ErrNotFound", err)
 			}
 			err := mgr.Within(betaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {

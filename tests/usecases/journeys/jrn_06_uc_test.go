@@ -35,7 +35,7 @@ func TestUC_JRN_06_OperationsBrokerOutageDrainAndGracefulShutdown(t *testing.T) 
 		pol := outbox.Policy{
 			Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: time.Millisecond, RetryMax: 5 * time.Millisecond, MaxAttempts: 5,
 		}
-		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, pol, eventsdb.WithClock(clk))
+		evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, pol, eventsdb.WithClock(clk))
 		pub, _ := outbox.NewPublisher(dReg, evStore)
 		res := &eventsdb.Resource{Base: env.Resource, Publisher: pub}
 		iso := uow.ReadCommitted

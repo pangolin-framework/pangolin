@@ -26,7 +26,7 @@ func p1SetupAPIKey(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, onExp
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.APIKeyMigration(env.Engine),
 	)
-	store, err := apikeydb.NewStore(env.DB, env.Dialect)
+	store, err := apikeydb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("apikeydb.NewStore: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestUC_AK_06_TenantSettingsDrivenPrefixAndLength(t *testing.T) {
 			ucharness.APIKeyMigration(env.Engine),
 		)
 
-		setStore, err := settingsdb.NewStore(env.DB, env.Dialect, nil)
+		setStore, err := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 		if err != nil {
 			t.Fatalf("settingsdb.NewStore: %v", err)
 		}
@@ -240,7 +240,7 @@ func TestUC_AK_06_TenantSettingsDrivenPrefixAndLength(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settings.NewWithOptions: %v", err)
 		}
-		akStore, err := apikeydb.NewStore(env.DB, env.Dialect)
+		akStore, err := apikeydb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("apikeydb.NewStore: %v", err)
 		}

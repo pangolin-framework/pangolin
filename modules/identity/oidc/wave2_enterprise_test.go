@@ -145,11 +145,11 @@ func TestOIDCAllowPrivateNetworksBlocksMetadataAndLoopback(t *testing.T) {
 		"https://100.64.1.5/oidc",
 		"https://[fc00::1]/oidc",
 	} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "priv-" + string(rune('a'+i)), Name: "Priv",
 			IssuerURL: iss, ClientID: "c", ClientSecret: "s",
 			RedirectURL: "https://10.20.30.41/cb", Enabled: true,
-		}); err != nil {
+		})); err != nil {
 			t.Fatalf("expected private HTTPS %s allowed, got %v", iss, err)
 		}
 	}
@@ -165,28 +165,28 @@ func TestOIDCAllowPrivateNetworksBlocksMetadataAndLoopback(t *testing.T) {
 		"https://0.0.0.0/oidc",
 		"http://10.20.30.40/oidc",
 	} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "bad", Name: "Bad",
 			IssuerURL: blocked, ClientID: "c", ClientSecret: "s",
 			RedirectURL: "https://10.20.30.41/cb", Enabled: true,
-		}); !errors.Is(err, oidc.ErrInvalid) {
+		})); !errors.Is(err, oidc.ErrInvalid) {
 			t.Fatalf("URL %s MUST be blocked under AllowPrivateNetworks, got %v", blocked, err)
 		}
 	}
 
 	// Invalid CAPEM and invalid RegistrationMode rejected on UpsertProvider.
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "badca", Name: "BadCA",
 		IssuerURL: "https://10.20.30.40/oidc", ClientID: "c", ClientSecret: "s",
 		RedirectURL: "https://10.20.30.41/cb", CAPEM: "not-a-pem", Enabled: true,
-	}); !errors.Is(err, oidc.ErrInvalid) {
+	})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("invalid ca_pem = %v, want ErrInvalid", err)
 	}
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "badreg", Name: "BadReg",
 		IssuerURL: "https://10.20.30.40/oidc", ClientID: "c", ClientSecret: "s",
 		RedirectURL: "https://10.20.30.41/cb", RegistrationMode: "open", Enabled: true,
-	}); !errors.Is(err, oidc.ErrInvalid) {
+	})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("invalid registration_mode = %v, want ErrInvalid", err)
 	}
 }
@@ -278,13 +278,13 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 	}
 
 	// 1. UpsertProvider persists CAPEM, InsecureSkipVerify, AllowedGroups, RegistrationMode across DB round-trip.
-	saved, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	saved, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "with-ca", Name: "WithCA",
 		IssuerURL: "https://10.20.30.40", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://10.20.30.41/cb", CAPEM: caPEM,
 		InsecureSkipVerify: true, AllowedGroups: []string{"eng", " eng ", ""},
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
-	})
+	}))
 	if err != nil || saved.CAPEM != strings.TrimSpace(caPEM) || !saved.InsecureSkipVerify || !slices.Equal(saved.AllowedGroups, []string{"eng"}) {
 		t.Fatalf("UpsertProvider(with-ca) = (%+v, %v)", saved, err)
 	}
@@ -308,11 +308,11 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 
 	// 3. HTTPClientForProvider nil client & error guards on BeginAuth and HandleCallback.
 	for _, id := range []string{"nil-client", "err-client"} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: id, Name: id,
 			IssuerURL: "https://10.20.30.40", ClientID: "client-1", ClientSecret: "sec",
 			RedirectURL: "https://10.20.30.41/cb", Enabled: true,
-		}); err != nil {
+		})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -393,28 +393,28 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	}
 
 	// Provider with AllowedGroups + RegistrationMode = "disabled".
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "p-disabled", Name: "DisabledReg",
 		IssuerURL: "https://idp.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", AllowedGroups: []string{"eng", "ops"},
 		RegistrationMode: oidc.RegistrationDisabled, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Provider with RegistrationMode = "auto" (overrides RequireApproval=true).
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "p-auto", Name: "AutoReg",
 		IssuerURL: "https://idp.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", RegistrationMode: oidc.RegistrationAuto, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Provider with RegistrationMode = "approval".
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "p-approval", Name: "ApprovalReg",
 		IssuerURL: "https://idp.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", RegistrationMode: oidc.RegistrationApproval, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -560,7 +560,8 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	customSt.peekErr = nil
 	_ = customSt.PutTicket(ctx, "t", oidc.LinkTicket{
 		TenantID: "t1", ProviderID: "p-auto", ProviderGeneration: 1,
-		IssuerURL: "https://idp.test", ClientID: "client-1",
+		ProviderIncarnation: incarnationOf(t, svc, "t1", "p-auto"),
+		IssuerURL:           "https://idp.test", ClientID: "client-1",
 		Subject: "s-err", Groups: []string{"eng"}, ExpiresAt: now.Add(time.Hour),
 	})
 	customSt.takeErr = boom
@@ -621,11 +622,11 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "idp-mem", Name: "Mem",
 		IssuerURL: "https://idp.peek.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 

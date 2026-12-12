@@ -3,6 +3,7 @@ package webhook_test
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/webhook"
 	webhookdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	whhttp "github.com/pangolin-framework/pangolin/modules/webhook/http"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -39,26 +41,75 @@ func newEventReg(t *testing.T) *webhook.EventRegistry {
 	return reg
 }
 
-func setupWebhook(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, pol webhook.DeliveryPolicy, opts ...webhook.ServiceOption) (*webhook.Service, *ucharness.Actors) {
+// webhookUC mirrors a deployment: the API service runs on the application role
+// inside the transport Command path, and the dispatcher service runs on the
+// worker role, which alone may claim and finalize deliveries of every tenant.
+type webhookUC struct {
+	app, worker *webhook.Service
+	mgr         uow.UnitOfWorkManager
+}
+
+func (w webhookUC) CreateSubscription(ctx context.Context, targetURL string, events []string) (webhook.Subscription, string, error) {
+	var (
+		sub    webhook.Subscription
+		secret string
+	)
+	err := ucharness.Exec(w.mgr, ctx, func(work context.Context) error {
+		var err error
+		sub, secret, err = w.app.CreateSubscription(work, targetURL, events)
+		return err
+	})
+	return sub, secret, err
+}
+
+func (w webhookUC) RotateSecret(ctx context.Context, id string, grace time.Duration) (webhook.Subscription, string, error) {
+	var (
+		sub    webhook.Subscription
+		secret string
+	)
+	err := ucharness.Exec(w.mgr, ctx, func(work context.Context) error {
+		var err error
+		sub, secret, err = w.app.RotateSecret(work, id, grace)
+		return err
+	})
+	return sub, secret, err
+}
+
+func (w webhookUC) Publish(ctx context.Context, event string, payload json.RawMessage) (int, error) {
+	return ucharness.InCommand(w.mgr, ctx, func(work context.Context) (int, error) { return w.app.Publish(work, event, payload) })
+}
+
+func (w webhookUC) DeliverDue(ctx context.Context, limit int) (webhook.DispatchReport, error) {
+	return w.worker.DeliverDue(ctx, limit)
+}
+
+func (w webhookUC) PruneExpiredDeliveries(ctx context.Context) (int64, error) {
+	return w.worker.PruneExpiredDeliveries(ctx)
+}
+
+func setupWebhook(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, pol webhook.DeliveryPolicy, opts ...webhook.ServiceOption) (webhookUC, *ucharness.Actors) {
 	t.Helper()
 	ucharness.Migrate(t, env,
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.WebhookMigration(env.Engine),
 	)
-	st, err := webhookdb.NewStore(env.DB, env.Dialect)
-	if err != nil {
-		t.Fatalf("webhookdb.NewStore: %v", err)
-	}
 	allOpts := append([]webhook.ServiceOption{webhook.WithClock(clk)}, opts...)
-	svc, err := webhook.NewService(newEventReg(t), st, pol, allOpts...)
-	if err != nil {
-		t.Fatalf("webhook.NewService: %v", err)
+	newService := func(db *sql.DB) *webhook.Service {
+		st, err := webhookdb.NewStore(db, env.Dialect)
+		if err != nil {
+			t.Fatalf("webhookdb.NewStore: %v", err)
+		}
+		svc, err := webhook.NewService(newEventReg(t), st, pol, allOpts...)
+		if err != nil {
+			t.Fatalf("webhook.NewService: %v", err)
+		}
+		return svc
 	}
 	actors := ucharness.NewActors(t, env)
 	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
 	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"})
-	return svc, actors
+	return webhookUC{app: newService(env.AppDB), worker: newService(env.WorkerDB), mgr: env.NewUOW()}, actors
 }
 
 func TestUC_WH_01_SubscribeRegisteredEventAndURLValidation(t *testing.T) {
@@ -280,7 +331,7 @@ func TestUC_WH_04_ExponentialBackoffAndCircuitBreakerDisablesSubscription(t *tes
 	})
 
 	t.Run("boundary-nil-registry-rejected-at-construction", func(t *testing.T) {
-		st, _ := webhookdb.NewStore(env.DB, env.Dialect)
+		st, _ := webhookdb.NewStore(env.AppDB, env.Dialect)
 		if _, err := webhook.NewService(nil, st, pol); !errors.Is(err, webhook.ErrInvalid) {
 			t.Fatalf("nil registry err = %v, want ErrInvalid", err)
 		}
@@ -402,7 +453,7 @@ func TestUC_WH_07_TwoConcurrentDispatchersDoNotDoubleDeliver(t *testing.T) {
 			}),
 		}
 		svc1, actors := setupWebhook(t, env, clk, pol, webhook.WithHTTPClient(hc))
-		st2, err := webhookdb.NewStore(env.DB, env.Dialect)
+		st2, err := webhookdb.NewStore(env.WorkerDB, env.Dialect)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -441,7 +492,7 @@ func TestUC_WH_07_TwoConcurrentDispatchersDoNotDoubleDeliver(t *testing.T) {
 		t.Run("happy-two-dispatchers-via-barrier-deliver-each-exactly-once", func(t *testing.T) {
 			var totalSucc atomic.Int64
 			errs := ucharness.RunBarrier(2, func(idx int) error {
-				s := svc1
+				s := svc1.worker
 				if idx == 1 {
 					s = svc2
 				}
@@ -500,7 +551,7 @@ func TestUC_WH_10_HTTPManagementPermissionsAndScopeIsolation(t *testing.T) {
 	_ = gStore.SetGrant(context.Background(), policy.Grant{Scope: scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"}, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "bob", Kind: "user"}), Permission: webhook.PermissionManage, Decision: policy.Allow})
 	_ = gStore.SetGrant(context.Background(), policy.Grant{Scope: scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"}, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "bob", Kind: "user"}), Permission: webhook.PermissionRead, Decision: policy.Allow})
 
-	h, err := whhttp.NewHandler(svc, authz)
+	h, err := whhttp.NewHandler(svc.app, authz)
 	if err != nil {
 		t.Fatalf("whhttp.NewHandler: %v", err)
 	}

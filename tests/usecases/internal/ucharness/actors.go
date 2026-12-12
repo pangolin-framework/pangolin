@@ -142,8 +142,9 @@ func NewActors(t *testing.T, env *Env, opts ...ActorsOption) *Actors {
 	var mem *MemoryAuthority
 	if cfg.authority != nil {
 		auth = cfg.authority
-	} else if env != nil && env.DB != nil {
-		auth = tenancydb.Authority{DB: env.DB, Dialect: env.Dialect}
+	} else if env != nil && env.WorkerDB != nil {
+		// Production scope/tenant authority runs as pangolin_worker (PANGOLIN_AUTHORITY_DSN).
+		auth = tenancydb.Authority{DB: env.WorkerDB, Dialect: env.Dialect}
 	} else {
 		mem = NewMemoryAuthority()
 		auth = mem

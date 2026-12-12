@@ -79,7 +79,7 @@ func TestUC_EVS_01_OutboxInboxContractParityAcrossDatabaseAndPostgres(t *testing
 			ucharness.ScopeMigration(env.Engine),
 			ucharness.EventsMigration(env.Engine),
 		)
-		store, err := eventsdb.NewStore(env.DB, env.Dialect, pol)
+		store, err := eventsdb.NewStore(env.WorkerDB, env.Dialect, pol)
 		if err != nil {
 			t.Fatalf("eventsdb.NewStore: %v", err)
 		}

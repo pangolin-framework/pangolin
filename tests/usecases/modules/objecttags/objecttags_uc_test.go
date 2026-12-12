@@ -29,7 +29,7 @@ func setupObjectTags(t *testing.T, env *ucharness.Env, opts ...objecttags.Option
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.ObjectTagsMigration(env.Engine),
 	)
-	st, err := objecttagsdb.NewStore(env.DB, env.Dialect)
+	st, err := objecttagsdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("objecttagsdb.NewStore: %v", err)
 	}
@@ -132,7 +132,9 @@ func TestUC_TAG_02_AssignTagsRespectsVisibleFilter(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("AssignTags visible: %v", err)
 			}
-			m, err := svc.BatchTagsForObjects(alphaCtx, "doc", []string{"vis-1"})
+			m, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "doc", []string{"vis-1"})
+			})
 			if err != nil || len(m["vis-1"]) != 1 {
 				t.Fatalf("BatchTagsForObjects: (%+v, %v)", m, err)
 			}
@@ -160,14 +162,16 @@ func TestUC_TAG_02_AssignTagsRespectsVisibleFilter(t *testing.T) {
 			if env.Observer.Count(t, linksTbl, "object_id='secret-1'") != 0 {
 				t.Fatal("HTTP PUT on hidden object left link row")
 			}
-			page, err := svc.Search(alphaCtx, objecttags.SearchRequest{TagIDs: []string{tag.ID}})
+			page, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.SearchPage, error) {
+				return svc.Search(c, objecttags.SearchRequest{TagIDs: []string{tag.ID}})
+			})
 			if err != nil || len(page.Items) != 1 || page.Items[0].ObjectID != "vis-1" {
 				t.Fatalf("Search = (%+v, %v), want vis-1 only", page, err)
 			}
 		})
 
 		t.Run("negative-checkvisible-write-rejects-hidden-object-manual-guard", func(t *testing.T) {
-			if err := svc.CheckVisible(alphaCtx, "doc", "secret-1", false); !errors.Is(err, objecttags.ErrNotFound) {
+			if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { return svc.CheckVisible(c, "doc", "secret-1", false) }); !errors.Is(err, objecttags.ErrNotFound) {
 				t.Fatalf("CheckVisible hidden err = %v, want ErrNotFound", err)
 			}
 		})
@@ -236,7 +240,9 @@ func TestUC_TAG_03_BatchTagsForObjectsPageLoad(t *testing.T) {
 		})
 
 		t.Run("happy-batch-loads-page-objects-accurately", func(t *testing.T) {
-			got, err := svc.BatchTagsForObjects(alphaCtx, "item", []string{"i1", "i2", "i3"})
+			got, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "item", []string{"i1", "i2", "i3"})
+			})
 			if err != nil {
 				t.Fatalf("BatchTagsForObjects: %v", err)
 			}
@@ -247,14 +253,18 @@ func TestUC_TAG_03_BatchTagsForObjectsPageLoad(t *testing.T) {
 
 		t.Run("negative-other-tenant-cannot-see-alpha-object-tags", func(t *testing.T) {
 			betaCtx := actors.AsUser(t, "t-beta", "bob")
-			got, err := svc.BatchTagsForObjects(betaCtx, "item", []string{"i1", "i2"})
+			got, err := ucharness.InQuery(mgr, betaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "item", []string{"i1", "i2"})
+			})
 			if err != nil || len(got["i1"]) != 0 || len(got["i2"]) != 0 {
 				t.Fatalf("cross-tenant batch leaked tags: %+v (%v)", got, err)
 			}
 		})
 
 		t.Run("boundary-empty-object-ids-returns-empty-map", func(t *testing.T) {
-			got, err := svc.BatchTagsForObjects(alphaCtx, "item", nil)
+			got, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (map[string][]objecttags.Tag, error) {
+				return svc.BatchTagsForObjects(c, "item", nil)
+			})
 			if err != nil || len(got) != 0 {
 				t.Fatalf("empty ids batch = (%+v, %v)", got, err)
 			}
@@ -283,11 +293,15 @@ func TestUC_TAG_04_SearchMatchAnyAllPredicateSQLAndWildcardEscape(t *testing.T) 
 		})
 
 		t.Run("happy-search-any-vs-all-and-predicate-sql-works-on-engine", func(t *testing.T) {
-			anyRes, err := svc.Search(alphaCtx, objecttags.SearchRequest{TagIDs: []string{tPct.ID, tUnd.ID}, Mode: objecttags.MatchAnyOf})
+			anyRes, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.SearchPage, error) {
+				return svc.Search(c, objecttags.SearchRequest{TagIDs: []string{tPct.ID, tUnd.ID}, Mode: objecttags.MatchAnyOf})
+			})
 			if err != nil || len(anyRes.Items) != 2 {
 				t.Fatalf("MatchAnyOf: (%+v, %v)", anyRes, err)
 			}
-			allRes, err := svc.Search(alphaCtx, objecttags.SearchRequest{TagIDs: []string{tPct.ID, tUnd.ID}, Mode: objecttags.MatchAllOf})
+			allRes, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.SearchPage, error) {
+				return svc.Search(c, objecttags.SearchRequest{TagIDs: []string{tPct.ID, tUnd.ID}, Mode: objecttags.MatchAllOf})
+			})
 			if err != nil || len(allRes.Items) != 1 || allRes.Items[0].ObjectID != "b-both" {
 				t.Fatalf("MatchAllOf: (%+v, %v)", allRes, err)
 			}
@@ -316,19 +330,21 @@ func TestUC_TAG_04_SearchMatchAnyAllPredicateSQLAndWildcardEscape(t *testing.T) 
 		t.Run("negative-like-wildcards-percent-and-underscore-are-escaped-in-list", func(t *testing.T) {
 			_ = tLit
 			// Query "100%off" must NOT match "1000off" (i.e. % is literal, not wildcard)!
-			tagsPct, err := svc.ListTags(alphaCtx, "100%off")
+			tagsPct, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) ([]objecttags.Tag, error) { return svc.ListTags(c, "100%off") })
 			if err != nil || len(tagsPct) != 1 || tagsPct[0].NormalizedName != "100%off" {
 				t.Fatalf("ListTags('100%%off') = (%+v, %v)", tagsPct, err)
 			}
 			// Query "a_b" must match "a_b" literally, not arbitrary 3-char tags!
-			tagsUnd, err := svc.ListTags(alphaCtx, "a_b")
+			tagsUnd, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) ([]objecttags.Tag, error) { return svc.ListTags(c, "a_b") })
 			if err != nil || len(tagsUnd) != 1 || tagsUnd[0].NormalizedName != "a_b" {
 				t.Fatalf("ListTags('a_b') = (%+v, %v)", tagsUnd, err)
 			}
 		})
 
 		t.Run("boundary-empty-tag-ids-in-search-rejected", func(t *testing.T) {
-			if _, err := svc.Search(alphaCtx, objecttags.SearchRequest{TagIDs: nil}); !errors.Is(err, objecttags.ErrInvalid) {
+			if _, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) (objecttags.SearchPage, error) {
+				return svc.Search(c, objecttags.SearchRequest{TagIDs: nil})
+			}); !errors.Is(err, objecttags.ErrInvalid) {
 				t.Fatalf("empty search err = %v, want ErrInvalid", err)
 			}
 		})
@@ -418,7 +434,7 @@ func TestUC_TAG_08_SharelinkBridgeGuestSeesOnlySharedResourceTags(t *testing.T) 
 		ucharness.SharelinkMigration(env.Engine),
 		ucharness.ObjectTagsMigration(env.Engine),
 	)
-	slStore, err := sharelinkdb.NewStore(env.DB, env.Dialect)
+	slStore, err := sharelinkdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("sharelinkdb.NewStore: %v", err)
 	}
@@ -431,7 +447,7 @@ func TestUC_TAG_08_SharelinkBridgeGuestSeesOnlySharedResourceTags(t *testing.T) 
 		t.Fatalf("tagsl.NewBridge: %v", err)
 	}
 
-	tagStore, _ := objecttagsdb.NewStore(env.DB, env.Dialect)
+	tagStore, _ := objecttagsdb.NewStore(env.AppDB, env.Dialect)
 	svc, _ := objecttags.NewService(tagStore, objecttags.WithReadSourceResolver(bridge))
 	mgr := env.NewUOW()
 	actors := ucharness.NewActors(t, env)
@@ -470,10 +486,12 @@ func TestUC_TAG_08_SharelinkBridgeGuestSeesOnlySharedResourceTags(t *testing.T) 
 		if err != nil {
 			t.Fatalf("RedeemAndAttach: %v", err)
 		}
-		if err := svc.CheckVisible(guestCtx, "doc", "doc-1", true); err != nil {
+		if err := mgr.Within(guestCtx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { return svc.CheckVisible(c, "doc", "doc-1", true) }); err != nil {
 			t.Fatalf("CheckVisible shared doc-1: %v", err)
 		}
-		searchRes, err := svc.Search(guestCtx, objecttags.SearchRequest{TagIDs: []string{sharedTagID}})
+		searchRes, err := ucharness.InQuery(mgr, guestCtx, func(c context.Context) (objecttags.SearchPage, error) {
+			return svc.Search(c, objecttags.SearchRequest{TagIDs: []string{sharedTagID}})
+		})
 		if err != nil || len(searchRes.Items) != 1 || searchRes.Items[0].ObjectID != "doc-1" {
 			t.Fatalf("guest Search = (%+v, %v), want doc-1 only", searchRes, err)
 		}
@@ -481,7 +499,7 @@ func TestUC_TAG_08_SharelinkBridgeGuestSeesOnlySharedResourceTags(t *testing.T) 
 
 	t.Run("negative-guest-denied-for-unshared-resource-and-disallowed-action", func(t *testing.T) {
 		guestCtx, _, _ := bridge.RedeemAndAttach(guestBaseCtx, rawTok, "read")
-		if err := svc.CheckVisible(guestCtx, "doc", "doc-private", true); err == nil {
+		if err := mgr.Within(guestCtx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { return svc.CheckVisible(c, "doc", "doc-private", true) }); err == nil {
 			t.Fatal("expected unshared doc-private CheckVisible to fail")
 		}
 		if _, _, err := bridge.RedeemAndAttach(guestBaseCtx, rawTok, "write"); err == nil {

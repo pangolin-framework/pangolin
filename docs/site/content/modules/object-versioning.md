@@ -20,6 +20,8 @@ description: 明確操作驅動的線性版本快照、CollectionKey 正規化 S
 
 `platform/blob` 新增可選 `OverwritePolicy`（未設定時維持既有原地覆寫行為）。當應用同時啟用 `platform/blob` 與 `modules/objectversioning` 時，可注入 `modules/objectversioning/blob` 提供的 `NewOverwriteHook` 與 `PruneCleanup`：檔案覆寫時自動保留歷史物件版本，並在版本修剪完成後安全回收不再被引用的實體 Blob 與中繼資料配額。
 
+覆寫並保留版本時，版本快照與 Blob 替換必須在同一個交易提交：先在 UOW 外呼叫 `Stage` 上傳新內容，再於可寫 UOW 內呼叫 `OverwriteFromStaged`。在 UOW 外直接呼叫 `Overwrite` 會在寫入任何資料前回傳 `UOW_REQUIRED`。
+
 ```go
 package example
 

@@ -145,6 +145,36 @@ func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
 	return stdExec{db: s.DB}, false, nil
 }
 
+// readScoped runs fn on the active UOW executor. Outside a UOW on PostgreSQL it
+// opens a short read-only transaction carrying the bound (already admitted)
+// scope as the transaction-local RLS settings, so authorization reads made by
+// a transport entry policy before Within see exactly the caller's tenant under
+// FORCE RLS. Without a binding no setting is applied and tenant rows stay
+// invisible: the check fails closed.
+func (s *Store) readScoped(ctx context.Context, fn func(queryExec) error) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	b, bound := scope.Current(ctx)
+	if inUOW || !bound || s.Dialect.Effective().Engine != dbport.EnginePostgres {
+		return fn(exec)
+	}
+	//archguard:allow-raw-sql reason=infrastructure permission store standalone authorization read setting PostgreSQL FORCE RLS scope outside business UOW
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.tenant_id',$1,true), set_config('app.scope_kind',$2,true), set_config('app.scope_id',$3,true)`, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
+		return err
+	}
+	if err := fn(stdExec{db: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) now() time.Time {
 	return clock.Effective(s.Clock).Now().UTC()
 }
@@ -331,10 +361,19 @@ func (s *Store) SnapshotRules(ctx context.Context, target scope.ScopeRef, princi
 	if s == nil || s.DB == nil || ctx == nil || permission == "" || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return policy.Rules{}, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
+	var rules policy.Rules
+	err := s.readScoped(ctx, func(exec queryExec) error {
+		var err error
+		rules, err = s.snapshotRulesWith(ctx, exec, target, principal, roleIDs, permission)
+		return err
+	})
 	if err != nil {
 		return policy.Rules{}, err
 	}
+	return rules, nil
+}
+
+func (s *Store) snapshotRulesWith(ctx context.Context, exec queryExec, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (policy.Rules, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision FROM %s WHERE permission = %s AND ((tenant_id = %s AND scope_kind = %s AND scope_id = %s) OR (tenant_id = '' AND scope_kind = '' AND scope_id = '' AND provider = 'system' AND provider_key = 'system'))",
@@ -963,10 +1002,16 @@ func (s *Store) PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, pri
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return nil, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return nil, err
-	}
+	var out []string
+	err := s.readScoped(ctx, func(exec queryExec) error {
+		var err error
+		out, err = s.principalRoleIDsWith(ctx, exec, target, principal)
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) principalRoleIDsWith(ctx context.Context, exec queryExec, target scope.ScopeRef, principal scope.PrincipalRef) ([]string, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT DISTINCT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s ORDER BY role_id ASC",

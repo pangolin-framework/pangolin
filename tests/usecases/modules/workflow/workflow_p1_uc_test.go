@@ -163,7 +163,7 @@ func TestUC_WF_10_StepOutboxPublishAtomicWithStep(t *testing.T) {
 		})
 
 		t.Run("boundary-step-publish-without-outbox-configured-fails-with-ErrInvalid", func(t *testing.T) {
-			stNoObx, err := wfdb.NewStore(env.DB, env.Dialect)
+			stNoObx, err := wfdb.NewStore(env.AppDB, env.Dialect)
 			if err != nil {
 				t.Fatalf("NewStore: %v", err)
 			}
@@ -231,7 +231,7 @@ func TestUC_WF_11_NewEngineResumesPersistedV1State(t *testing.T) {
 			}
 
 			// Construct a brand-new Engine backed by the same persistent DB.
-			st2, err := wfdb.NewStore(env.DB, env.Dialect)
+			st2, err := wfdb.NewStore(env.AppDB, env.Dialect)
 			if err != nil {
 				t.Fatalf("wfdb.NewStore: %v", err)
 			}
@@ -258,7 +258,7 @@ func TestUC_WF_11_NewEngineResumesPersistedV1State(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Start 2: %v", err)
 			}
-			st3, _ := wfdb.NewStore(env.DB, env.Dialect)
+			st3, _ := wfdb.NewStore(env.AppDB, env.Dialect)
 			eng3, err := workflow.NewEngine(st3, workflow.WithClock(clk), workflow.WithUOWManager(mgr))
 			if err != nil {
 				t.Fatalf("NewEngine eng3: %v", err)

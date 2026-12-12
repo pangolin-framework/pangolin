@@ -95,11 +95,11 @@ func TestSQLiteBlobStore(t *testing.T) {
 	if _, ok, err := st.Get(ctx, "b-exp", "docs", "t1", "tenant", "t1"); err != nil || !ok {
 		t.Fatalf("DeleteRecord must not delete non-deleting row: ok=%v err=%v", ok, err)
 	}
-	claimed, err := st.ClaimExpiredOrphan(ctx, "b-exp", now)
+	claimed, err := st.ClaimExpiredOrphan(ctx, "b-exp", now, now)
 	if err != nil || !claimed {
 		t.Fatalf("ClaimExpiredOrphan first expected true: %v %v", claimed, err)
 	}
-	claimed2, err := st.ClaimExpiredOrphan(ctx, "b-exp", now)
+	claimed2, err := st.ClaimExpiredOrphan(ctx, "b-exp", now, now)
 	if err != nil || claimed2 {
 		t.Fatalf("ClaimExpiredOrphan second expected false: %v %v", claimed2, err)
 	}
@@ -230,13 +230,13 @@ func TestSQLiteBlobStore(t *testing.T) {
 	if err := st.RenewUploadLease(ctx, "up1", "wrong-tok", now.Add(time.Minute), now.Add(6*time.Minute)); !errors.Is(err, blob.ErrStateConflict) {
 		t.Fatalf("RenewUploadLease wrong token = %v, want ErrStateConflict", err)
 	}
-	if err := st.CompleteUpload(ctx, "", "tok1", now.Add(time.Hour)); !errors.Is(err, blob.ErrInvalid) {
+	if err := st.CompleteUpload(ctx, "", "tok1", now, now.Add(time.Hour)); !errors.Is(err, blob.ErrInvalid) {
 		t.Fatalf("CompleteUpload empty = %v", err)
 	}
-	if err := st.CompleteUpload(ctx, "up1", "wrong-tok", now.Add(time.Hour)); !errors.Is(err, blob.ErrStateConflict) {
+	if err := st.CompleteUpload(ctx, "up1", "wrong-tok", now, now.Add(time.Hour)); !errors.Is(err, blob.ErrStateConflict) {
 		t.Fatalf("CompleteUpload wrong token = %v, want ErrStateConflict", err)
 	}
-	if err := st.CompleteUpload(ctx, "up1", "tok1", now.Add(time.Hour)); err != nil {
+	if err := st.CompleteUpload(ctx, "up1", "tok1", now, now.Add(time.Hour)); err != nil {
 		t.Fatalf("CompleteUpload = %v", err)
 	}
 	// Corrupt upload_lease_until parse error branch in scanObject.
@@ -250,20 +250,20 @@ func TestSQLiteBlobStore(t *testing.T) {
 	}
 
 	// ClaimExpiredOrphan edge cases: missing ID, already-committed, not-yet-expired.
-	if ok, err := st.ClaimExpiredOrphan(ctx, "no-such-id", now); err != nil || ok {
+	if ok, err := st.ClaimExpiredOrphan(ctx, "no-such-id", now, now); err != nil || ok {
 		t.Fatalf("ClaimExpiredOrphan missing = (%v, %v)", ok, err)
 	}
-	if ok, err := st.ClaimExpiredOrphan(ctx, "b1", now); err != nil || ok {
+	if ok, err := st.ClaimExpiredOrphan(ctx, "b1", now, now); err != nil || ok {
 		t.Fatalf("ClaimExpiredOrphan non-staged = (%v, %v)", ok, err)
 	}
-	if ok, err := st.ClaimExpiredOrphan(ctx, "q3", now.Add(-time.Minute)); err != nil || ok {
+	if ok, err := st.ClaimExpiredOrphan(ctx, "q3", now.Add(-time.Minute), now.Add(-time.Minute)); err != nil || ok {
 		t.Fatalf("ClaimExpiredOrphan unexpired = (%v, %v)", ok, err)
 	}
 
 	// Exercise non-SQLite dialect SQL branches (SELECT ... FOR UPDATE in lockQuotaRowWith & zero-byte check).
 	_, _ = pgSt.MarkDeleting(ctx, "q3", "qdocs", "tq", "tenant", "tq")
 	_, _ = pgSt.MarkDeletingIfCommitted(ctx, "q3", "qdocs", "tq", "tenant", "tq")
-	_, _ = pgSt.ClaimExpiredOrphan(ctx, "q3", now)
+	_, _ = pgSt.ClaimExpiredOrphan(ctx, "q3", now, now)
 	qZeroPG := qZeroExact
 	qZeroPG.ID = "qz-pg"
 	_ = pgSt.ReserveAndInsertUploading(ctx, qZeroPG, 100)

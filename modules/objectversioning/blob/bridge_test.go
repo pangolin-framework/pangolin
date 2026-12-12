@@ -7,12 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
 	ovblob "github.com/pangolin-framework/pangolin/modules/objectversioning/blob"
 	ovdb "github.com/pangolin-framework/pangolin/modules/objectversioning/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	pblob "github.com/pangolin-framework/pangolin/platform/blob"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -70,6 +72,10 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 	}
 
 	ctx := scopedCtx(t, "t1")
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable})
+	if err != nil {
+		t.Fatal(err)
+	}
 	s1, err := c.Stage(ctx, "report.pdf", "application/pdf", strings.NewReader("v1-bytes"))
 	if err != nil {
 		t.Fatal(err)
@@ -78,8 +84,32 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The snapshot must commit with the replacement: a standalone Overwrite is
+	// refused before any version, replacement or quota change is written.
+	if _, err := c.Overwrite(ctx, o1.ID, "report.pdf", "application/pdf", strings.NewReader("v2-bytes")); !errors.Is(err, uow.ErrRequired) {
+		t.Fatalf("standalone Overwrite with archiving hook = %v, want UOW_REQUIRED", err)
+	}
+	if versions, err := ovSvc.List(ctx, ovblob.ObjectTypeBlob, "docs:report.pdf"); err != nil || len(versions) != 0 {
+		t.Fatalf("refused overwrite left versions: %d %v", len(versions), err)
+	}
+	if _, _, err := c.Open(ctx, o1.ID); err != nil {
+		t.Fatalf("refused overwrite replaced the original: %v", err)
+	}
+	overwrite := func(existingID, content string) (pblob.Object, error) {
+		staged, err := c.Stage(ctx, "report.pdf", "application/pdf", strings.NewReader(content))
+		if err != nil {
+			return pblob.Object{}, err
+		}
+		var out pblob.Object
+		err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var err error
+			out, err = c.OverwriteFromStaged(work, existingID, staged.ID)
+			return err
+		})
+		return out, err
+	}
 	// Overwrite o1 with v2 -> archives o1 as version 1 and preserves physical file!
-	o2, err := c.Overwrite(ctx, o1.ID, "report.pdf", "application/pdf", strings.NewReader("v2-bytes"))
+	o2, err := overwrite(o1.ID, "v2-bytes")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +117,7 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 		t.Fatal("expected archived v1 storage key to be preserved")
 	}
 	// Overwrite o2 with v3 -> archives o2 as version 2!
-	_, err = c.Overwrite(ctx, o2.ID, "report.pdf", "application/pdf", strings.NewReader("v3-bytes"))
-	if err != nil {
+	if _, err = overwrite(o2.ID, "v3-bytes"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -121,7 +150,10 @@ func TestBlobVersioningBridgeOverwriteAndPruneCleanup(t *testing.T) {
 	if _, err := ovblob.ObjectID("a:b", "f.pdf"); !errors.Is(err, objectversioning.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid on ':' in container name, got %v", err)
 	}
-	if _, err := hook.BeforeOverwrite(ctx, pblob.Object{ID: "x", Container: "a:b", LogicalName: "f.pdf"}, o2); !errors.Is(err, objectversioning.ErrInvalid) {
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+		_, err := hook.BeforeOverwrite(work, pblob.Object{ID: "x", Container: "a:b", LogicalName: "f.pdf"}, o2)
+		return err
+	}); !errors.Is(err, objectversioning.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid on ':' container in BeforeOverwrite, got %v", err)
 	}
 	// PruneCleanup tolerates already-deleted metadata record cleanly.

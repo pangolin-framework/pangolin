@@ -11,7 +11,7 @@ description: Typed Blob Container、デフォルトフォールバック、2 段
 
 各 Blob Container は個別のストレージ Provider（Local、S3、またはフォールバック既定 Provider）、マルチテナント分離設定、オブジェクトサイズ上限（未指定時は `blob.DefaultMaxObjectBytes = 64 MiB`）、Edition クォータ Feature（`QuotaFeature` 宣言時は `NewRegistry` への `WithQuotaChecker` が必須）を束縛できます：
 
-1. **`Stage`（フェーズ 1・必ず `uow.Within` の外で実行）**：スコープとサイズ上限を検証しつつ SHA-256 を算出し、単一 DB トランザクション内でクォータを原子的に確保（`committed + staged + uploading + size <= limit`）して `UploadLease`＋`UploadToken` 付きの `uploading` レコードを先に記録し、物理書き込み完了後に `CompleteUpload` で原子的に `staged` へ遷移します（遅延書き込みが期限切れ GC 後に完了した場合は物理ファイルを即削除し `ErrStateConflict` を返却）。アクティブ UOW 内での `Stage`/`Overwrite` は fail-closed で拒否されます（UOW 内置換は UOW 外の `Stage`＋UOW 内の `OverwriteFromStaged` を使用）。
+1. **`Stage`（フェーズ 1・必ず `uow.Within` の外で実行）**：スコープとサイズ上限を検証しつつ SHA-256 を算出し、単一 DB トランザクション内でクォータを原子的に確保（`committed + staged + uploading + size <= limit`）して `UploadLease`＋`UploadToken` 付きの `uploading` レコードを先に記録し、物理書き込み完了後に `CompleteUpload` で原子的に `staged` へ遷移します（リースはハードリースで、期限切れのアップロードは `staged` に遷移できず、遅延書き込みの物理ファイルは即削除して `ErrStateConflict` を返却）。`Stage` はリースを確認できなくなると `Provider.Put` を取り消します。失敗・取消・GC 回収されたアップロードは `UploadLease` 1 回分の遅延書き込み fence 付き tombstone を保持し、GC は fence 経過後に物理キーを再削除してからレコードを削除します。アクティブ UOW 内での `Stage`/`Overwrite` は fail-closed で拒否されます（UOW 内置換は UOW 外の `Stage`＋UOW 内の `OverwriteFromStaged` を使用）。
 2. **`Commit`（フェーズ 2）**：業務 `uow.Within` トランザクション内で実行すると同一 DB トランザクションに参加して `committed` へ遷移します。ロールバック時は未コミットファイルが公開されません。
 3. **`CollectOrphans`（バックグラウンド GC）**：期限切れの `uploading`（`UploadLease` 超過）、期限切れの `staged`（`StagingTTL` 超過）、および `MarkDeleting` オブジェクトを物理ストレージと DB から削除し、クォータを回収します。
 

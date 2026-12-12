@@ -4049,5 +4049,51 @@
     "spec": [],
     "invariants": ["INV-BLOB"],
     "paths": ["TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/happy-atomic-replacement-commits-both-records/sqlite", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/happy-atomic-replacement-commits-both-records/postgres", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/happy-atomic-replacement-commits-both-records/mysql", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/negative-caught-conflict-still-rolls-back-root/sqlite", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/negative-caught-conflict-still-rolls-back-root/postgres", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/negative-caught-conflict-still-rolls-back-root/mysql", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/boundary-quota-release-uses-persisted-size/sqlite", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/boundary-quota-release-uses-persisted-size/postgres", "TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota/boundary-quota-release-uses-persisted-size/mysql"]
+  },
+  {
+    "id": "UC-BLB-11",
+    "priority": "P0",
+    "test": "tests/usecases/platform/blob.TestUC_BLB_11_HardLeaseAndLateWriteFence",
+    "subtests": ["boundary-hard-lease-tick-exact-expired-and-claimed", "negative-crashed-uploader-late-write-collected-after-fence", "happy-lease-loss-cancels-put-and-keeps-fenced-tombstone"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "paths": ["TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-BLOB"]
+  },
+  {
+    "id": "UC-BLB-12",
+    "priority": "P0",
+    "test": "tests/usecases/platform/blob.TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole",
+    "subtests": ["happy-own-tenant-stage-commit-usage", "negative-cross-tenant-standalone-access-has-no-effect", "boundary-only-worker-role-sweeps-across-tenants"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "paths": ["TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/happy-own-tenant-stage-commit-usage/sqlite", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/happy-own-tenant-stage-commit-usage/postgres", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/happy-own-tenant-stage-commit-usage/mysql", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/negative-cross-tenant-standalone-access-has-no-effect/sqlite", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/negative-cross-tenant-standalone-access-has-no-effect/postgres", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/negative-cross-tenant-standalone-access-has-no-effect/mysql", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/boundary-only-worker-role-sweeps-across-tenants/sqlite", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/boundary-only-worker-role-sweeps-across-tenants/postgres", "TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole/boundary-only-worker-role-sweeps-across-tenants/mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-BLOB"]
+  },
+  {
+    "id": "UC-OIDC-05",
+    "priority": "P0",
+    "test": "modules/identity/oidc.TestUC_OIDC_05_ProviderRevisionAndIncarnationFence",
+    "subtests": ["negative-same-generation-stale-snapshot-conflicts", "happy-identical-save-advances-revision", "boundary-delete-recreate-rejects-old-state-ticket-and-admin"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "engine_layout": "outer",
+    "paths": ["TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/sqlite/negative-same-generation-stale-snapshot-conflicts", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/sqlite/happy-identical-save-advances-revision", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/sqlite/boundary-delete-recreate-rejects-old-state-ticket-and-admin", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/postgres/negative-same-generation-stale-snapshot-conflicts", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/postgres/happy-identical-save-advances-revision", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/postgres/boundary-delete-recreate-rejects-old-state-ticket-and-admin", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/mysql/negative-same-generation-stale-snapshot-conflicts", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/mysql/happy-identical-save-advances-revision", "TestUC_OIDC_05_ProviderRevisionAndIncarnationFence/mysql/boundary-delete-recreate-rejects-old-state-ticket-and-admin"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-SECURITY"]
+  },
+  {
+    "id": "UC-OIDC-06",
+    "priority": "P0",
+    "test": "modules/identity/oidc.TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence",
+    "subtests": ["negative-unbind-before-callback-grant-compensating", "negative-unbind-before-callback-grant-transactional", "boundary-unbind-during-callback-grant-compensating", "boundary-unbind-during-callback-grant-transactional", "boundary-callback-between-unbind-revoke-and-delete-compensating", "boundary-callback-between-unbind-revoke-and-delete-transactional"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "engine_layout": "outer",
+    "paths": ["TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/sqlite/negative-unbind-before-callback-grant-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/sqlite/negative-unbind-before-callback-grant-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/sqlite/boundary-unbind-during-callback-grant-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/sqlite/boundary-unbind-during-callback-grant-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/sqlite/boundary-callback-between-unbind-revoke-and-delete-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/sqlite/boundary-callback-between-unbind-revoke-and-delete-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/postgres/negative-unbind-before-callback-grant-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/postgres/negative-unbind-before-callback-grant-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/postgres/boundary-unbind-during-callback-grant-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/postgres/boundary-unbind-during-callback-grant-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/postgres/boundary-callback-between-unbind-revoke-and-delete-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/postgres/boundary-callback-between-unbind-revoke-and-delete-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/mysql/negative-unbind-before-callback-grant-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/mysql/negative-unbind-before-callback-grant-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/mysql/boundary-unbind-during-callback-grant-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/mysql/boundary-unbind-during-callback-grant-transactional", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/mysql/boundary-callback-between-unbind-revoke-and-delete-compensating", "TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence/mysql/boundary-callback-between-unbind-revoke-and-delete-transactional"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-SECURITY"]
   }
 ]

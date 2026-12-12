@@ -29,7 +29,7 @@ func newIdentityStack(t *testing.T, env *ucharness.Env, mode modid.UniquenessMod
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.IdentityMigration(env.Engine),
 	)
-	store, err := identitydb.NewStore(env.DB, env.Dialect)
+	store, err := identitydb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("identitydb.NewStore: %v", err)
 	}

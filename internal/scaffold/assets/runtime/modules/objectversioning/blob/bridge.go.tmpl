@@ -2,15 +2,22 @@
 // modules/objectversioning. When wired via blob.WithOverwritePolicy, overwriting
 // a committed blob records its previous storage_key as a version snapshot and
 // keeps the physical file intact until pruned via PruneCleanup.
+//
+// The snapshot and the blob replacement must commit together, so archiving
+// requires an active ReadWrite UOW: Stage the new content outside the UOW and
+// call Container.OverwriteFromStaged inside it. A standalone Container.Overwrite
+// is refused before anything is written.
 package blob
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	pblob "github.com/pangolin-framework/pangolin/platform/blob"
 )
 
@@ -61,6 +68,9 @@ func NewOverwriteHook(versions *objectversioning.Service) (*OverwriteHook, error
 func (h *OverwriteHook) BeforeOverwrite(ctx context.Context, existing, _ pblob.Object) (bool, error) {
 	if h == nil || h.versions == nil {
 		return false, objectversioning.ErrInvalid
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return false, fmt.Errorf("%w: archiving an overwrite requires Stage + OverwriteFromStaged inside a ReadWrite UOW", err)
 	}
 	objectID, err := ObjectID(existing.Container, existing.LogicalName)
 	if err != nil {

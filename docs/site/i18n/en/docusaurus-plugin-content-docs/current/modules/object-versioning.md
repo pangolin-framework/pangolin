@@ -20,6 +20,8 @@ description: Explicit-action linear snapshots, CollectionKey canonical SHA-256 d
 
 `platform/blob` adds an optional `OverwritePolicy` (defaulting to backward-compatible in-place overwrite when nil). Applications combining Blob storage with versioning attach `modules/objectversioning/blob`'s `NewOverwriteHook` and `PruneCleanup` so file overwrites retain historical versions and pruned versions safely reclaim unreferenced blobs and quota metadata.
 
+When an overwrite keeps history, the version snapshot and the blob replacement must commit in one transaction: call `Stage` outside the UOW to upload the new content, then call `OverwriteFromStaged` inside a writable UOW. Calling `Overwrite` outside a UOW returns `UOW_REQUIRED` before anything is written.
+
 ```go
 package example
 

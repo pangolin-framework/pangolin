@@ -37,7 +37,13 @@ func TestUC_WH_11_FinalizeAtomicityLeaseFenceAndExternalRetry(t *testing.T) {
 				defer cancel()
 				actors := ucharness.NewActors(t, env)
 				owner := actors.AsUser(t, "t-alpha", "alice")
-				store, err := webhookdb.NewStore(env.DB, env.Dialect)
+				// Claim/finalize run as the dispatcher (worker role); the owner
+				// subscribes and publishes through the application role UOW.
+				store, err := webhookdb.NewStore(env.WorkerDB, env.Dialect)
+				if err != nil {
+					t.Fatal(err)
+				}
+				appStore, err := webhookdb.NewStore(env.AppDB, env.Dialect)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -52,11 +58,16 @@ func TestUC_WH_11_FinalizeAtomicityLeaseFenceAndExternalRetry(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				sub, _, err := svc.CreateSubscription(owner, "https://partner.example.com/hook", []string{"order.paid"})
+				appSvc, err := webhook.NewService(newEventReg(t), appStore, pol, webhook.WithClock(clk))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if n, err := svc.Publish(owner, "order.paid", json.RawMessage(`{"order":1}`)); err != nil || n != 1 {
+				owners := webhookUC{app: appSvc, worker: svc, mgr: env.NewUOW()}
+				sub, _, err := owners.CreateSubscription(owner, "https://partner.example.com/hook", []string{"order.paid"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := owners.Publish(owner, "order.paid", json.RawMessage(`{"order":1}`)); err != nil || n != 1 {
 					t.Fatalf("publish=%d %v", n, err)
 				}
 				deliveries := env.Observer.Table("pangolin_webhook", "deliveries")

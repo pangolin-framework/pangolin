@@ -31,7 +31,7 @@ func setupOutbox(t *testing.T, env *ucharness.Env, pol outbox.Policy, storeOpts 
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	store, err := eventsdb.NewStore(env.DB, env.Dialect, pol, storeOpts...)
+	store, err := eventsdb.NewStore(env.WorkerDB, env.Dialect, pol, storeOpts...)
 	if err != nil {
 		t.Fatalf("eventsdb.NewStore: %v", err)
 	}
@@ -369,7 +369,7 @@ func TestUC_OBX_06_BoundedCapacityFullReturnsErrCapacityAndFailsBusinessTx(t *te
 			ucharness.SequenceMigration(env.Engine),
 		)
 		reg, _ := distributed.NewRegistry(distributed.Schema{Type: "order.placed", Version: 1})
-		bStore, err := eventsdb.NewBoundedStore(env.DB, env.Dialect, pol, eventsdb.Capacity{Outbox: 2, Inbox: 2})
+		bStore, err := eventsdb.NewBoundedStore(env.WorkerDB, env.Dialect, pol, eventsdb.Capacity{Outbox: 2, Inbox: 2})
 		if err != nil {
 			t.Fatalf("NewBoundedStore: %v", err)
 		}

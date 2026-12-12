@@ -317,10 +317,11 @@ func TestBlobHardQuotaConcurrencyAndStageFailureCleanup(t *testing.T) {
 	}
 
 	// 3. Round 1 P1 #1: When Provider.Put AND Provider.Delete both fail transiently,
-	// Stage MUST release quota (MarkDeleting) while RETAINING the StateDeleting DB
-	// record so CollectOrphans can later retry physical deletion.
+	// Stage MUST release quota while RETAINING the StateDeleting DB record so
+	// CollectOrphans can later retry physical deletion. The failed Put of R-09
+	// left a fenced tombstone; after its fence this sweep removes it as well.
 	fk.Advance(2 * time.Minute)
-	if rep, err := reg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 1 {
+	if rep, err := reg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 2 {
 		t.Fatalf("GC before P1#1 failed: %+v %v", rep, err)
 	}
 	prov.failPut.Store(true)
@@ -328,7 +329,12 @@ func TestBlobHardQuotaConcurrencyAndStageFailureCleanup(t *testing.T) {
 	if _, err := c.Stage(ctxT1, "orphan.bin", "application/octet-stream", bytes.NewReader(payload)); err == nil {
 		t.Fatal("expected Stage error on Put failure")
 	}
-	// Quota was released, AND the StateDeleting row remains tracked for GC!
+	// A failed Put has an unknown remote outcome: the tombstone is hidden from
+	// GC until its late-write fence (UploadLease) passes, then tracked for retry.
+	if early, err := st.ListOrphans(ctx, fk.Now(), 10); err != nil || len(early) != 0 {
+		t.Fatalf("fenced tombstone listed before its fence: %+v err=%v", early, err)
+	}
+	fk.Advance(time.Minute)
 	orphans, err := st.ListOrphans(ctx, fk.Now(), 10)
 	if err != nil || len(orphans) != 1 || orphans[0].State != blob.StateDeleting {
 		t.Fatalf("expected 1 retained StateDeleting record for GC retry, got orphans=%+v err=%v", orphans, err)
@@ -342,13 +348,20 @@ func TestBlobHardQuotaConcurrencyAndStageFailureCleanup(t *testing.T) {
 	if left, _ := st.ListOrphans(ctx, fk.Now(), 10); len(left) != 0 {
 		t.Fatalf("expected 0 orphans after GC retry, got %+v", left)
 	}
-	// When Provider.Delete returns ErrNotFound, Stage removes the DB record immediately.
+	// Even when Provider.Delete reports ErrNotFound, a failed Put may still be
+	// applied later: the fenced tombstone survives until GC re-deletes the key.
 	prov.failPut.Store(true)
 	prov.delErr = blob.ErrNotFound
 	if _, err := c.Stage(ctxT1, "notfound.bin", "application/octet-stream", bytes.NewReader(payload)); err == nil {
 		t.Fatal("expected Stage error on Put failure")
 	}
-	if left, _ := st.ListOrphans(ctx, fk.Now(), 10); len(left) != 0 {
-		t.Fatalf("ErrNotFound on Delete should remove DB record immediately, got %+v", left)
+	prov.failPut.Store(false)
+	prov.delErr = nil
+	fk.Advance(time.Minute)
+	if left, _ := st.ListOrphans(ctx, fk.Now(), 10); len(left) != 1 || left[0].State != blob.StateDeleting {
+		t.Fatalf("failed Put lost its fenced tombstone: %+v", left)
+	}
+	if rep, err := reg.CollectOrphans(ctx, 10); err != nil || rep.Deleted != 1 {
+		t.Fatalf("CollectOrphans after fence failed: %+v %v", rep, err)
 	}
 }

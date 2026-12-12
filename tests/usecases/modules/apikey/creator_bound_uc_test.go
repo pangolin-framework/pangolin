@@ -58,10 +58,10 @@ func TestUC_AK_07_CreatorBoundResourcePolicyOwnershipAndAllowlist(t *testing.T) 
 			ucharness.APIKeyMigration(env.Engine),
 		)
 
-		akStore, _ := apikeydb.NewStore(env.DB, env.Dialect)
-		polStore, _ := policydb.NewStore(env.DB, env.Dialect)
+		akStore, _ := apikeydb.NewStore(env.AppDB, env.Dialect)
+		polStore, _ := policydb.NewStore(env.AppDB, env.Dialect)
 		polStore.Clock = clk
-		idStore, _ := identitydb.NewStore(env.DB, env.Dialect)
+		idStore, _ := identitydb.NewStore(env.AppDB, env.Dialect)
 		krStore, _ := keyring.NewMemoryStore()
 		krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
 			keyring.PurposeJWTSigning: keyring.AlgEd25519,
@@ -123,18 +123,28 @@ func TestUC_AK_07_CreatorBoundResourcePolicyOwnershipAndAllowlist(t *testing.T) 
 		aliceP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: aliceAcc.ID}
 		tAuth.active["t-alpha:user:"+aliceAcc.ID] = true
 		alphaScope := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
+		// Grants are seeded through the fixture's privileged handle (bootstrap/seed
+		// duty); every runtime read below runs as the application role.
+		seedPol, err := policydb.NewStore(env.MigrationDB(), env.Dialect)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, perm := range []string{apikey.PermissionManage, "deployments.write"} {
-			_ = polStore.SetGrant(ctx, policy.Grant{
+			if err := seedPol.SetGrant(ctx, policy.Grant{
 				Scope: alphaScope, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(aliceP),
 				Permission: perm, Decision: policy.Allow,
-			})
+			}); err != nil {
+				t.Fatalf("seed grant %s: %v", perm, err)
+			}
 		}
 
 		actors := ucharness.NewActors(t, env)
 		aliceCtx := actors.AsUser(t, "t-alpha", aliceAcc.ID)
-		issued, err := svc.Create(aliceCtx, ga, apikey.CreateRequest{
-			Name:        "site-deployer",
-			Permissions: []string{"deployments.write"},
+		issued, err := ucharness.InCommand(env.NewUOW(), aliceCtx, func(work context.Context) (apikey.IssuedKey, error) {
+			return svc.Create(work, ga, apikey.CreateRequest{
+				Name:        "site-deployer",
+				Permissions: []string{"deployments.write"},
+			})
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -150,6 +160,8 @@ func TestUC_AK_07_CreatorBoundResourcePolicyOwnershipAndAllowlist(t *testing.T) 
 		keyAllowlist := map[string][]string{
 			issued.Key.ID: {"site-alice-1", "site-bob-1"},
 		}
+		// Runs where a transport entry policy authorizes: before Within, so the
+		// permission store must read the caller's tenant under FORCE RLS itself.
 		deploySite := func(callCtx context.Context, siteID string) error {
 			return policy.Require(callCtx, authz, "deployments.write", func(rCtx context.Context) error {
 				k, err := svc.CurrentKey(rCtx)
@@ -223,10 +235,10 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 		t.Fatal(err)
 	}
 
-	akStore, _ := apikeydb.NewStore(env.DB, env.Dialect)
-	polStore, _ := policydb.NewStore(env.DB, env.Dialect)
+	akStore, _ := apikeydb.NewStore(env.AppDB, env.Dialect)
+	polStore, _ := policydb.NewStore(env.AppDB, env.Dialect)
 	polStore.Clock = clk
-	idStore, _ := identitydb.NewStore(env.DB, env.Dialect)
+	idStore, _ := identitydb.NewStore(env.AppDB, env.Dialect)
 	krStore, _ := keyring.NewMemoryStore()
 	krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
 		keyring.PurposeJWTSigning: keyring.AlgEd25519,
@@ -341,7 +353,7 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 		PollInterval: 50 * time.Millisecond, RetryInitial: 100 * time.Millisecond, RetryMax: time.Second,
 		MaxAttempts: 2, Concurrency: 1, BatchSize: 1, MaxPending: 20, Retention: time.Hour,
 	}
-	jobStore, err := jobsdb.NewStore(env.DB, env.Dialect, jobReg, jPol, func(c context.Context, p string) error {
+	jobStore, err := jobsdb.NewStore(env.WorkerDB, env.Dialect, jobReg, jPol, func(c context.Context, p string) error {
 		return authz.Authorize(c, p)
 	}, jobsdb.WithClock(clk))
 	if err != nil {

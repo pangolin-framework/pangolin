@@ -83,7 +83,7 @@ func TestUC_KR_02_RotateAndRevokeLifecycle(t *testing.T) {
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.KeyringMigration(env.Engine),
 		)
-		store, err := keyringdb.NewStore(env.DB, env.Dialect, nil)
+		store, err := keyringdb.NewStore(env.AppDB, env.Dialect, nil)
 		if err != nil {
 			t.Fatalf("keyringdb.NewStore: %v", err)
 		}
@@ -165,7 +165,7 @@ func TestUC_KR_03_DBStoreKeyMaterialEncryptedWithWrapper(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StaticEncryptor: %v", err)
 		}
-		store, err := keyringdb.NewStore(env.DB, env.Dialect, wrapper)
+		store, err := keyringdb.NewStore(env.AppDB, env.Dialect, wrapper)
 		if err != nil {
 			t.Fatalf("keyringdb.NewStore: %v", err)
 		}
@@ -205,7 +205,7 @@ func TestUC_KR_03_DBStoreKeyMaterialEncryptedWithWrapper(t *testing.T) {
 		})
 
 		t.Run("negative-reading-wrapped-row-without-wrapper-fails", func(t *testing.T) {
-			noWrapStore, _ := keyringdb.NewStore(env.DB, env.Dialect, nil)
+			noWrapStore, _ := keyringdb.NewStore(env.AppDB, env.Dialect, nil)
 			if _, err := noWrapStore.Active(context.Background(), keyring.PurposeRequestSigning); err == nil {
 				t.Fatal("expected reading wrapped key without wrapper to fail")
 			}
@@ -214,7 +214,7 @@ func TestUC_KR_03_DBStoreKeyMaterialEncryptedWithWrapper(t *testing.T) {
 		t.Run("boundary-wrong-wrapper-kek-fails-decrypt", func(t *testing.T) {
 			wrongKEK := make([]byte, 32)
 			wrongWrap, _ := keyring.StaticEncryptor("master-kek-1", wrongKEK)
-			wrongStore, _ := keyringdb.NewStore(env.DB, env.Dialect, wrongWrap)
+			wrongStore, _ := keyringdb.NewStore(env.AppDB, env.Dialect, wrongWrap)
 			if _, err := wrongStore.Active(context.Background(), keyring.PurposeRequestSigning); err == nil {
 				t.Fatal("expected wrong KEK wrapper to fail decryption")
 			}
@@ -347,7 +347,7 @@ func TestUC_KR_06_AutoInitConcurrentCreatesExactlyOneKey(t *testing.T) {
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.KeyringMigration(env.Engine),
 		)
-		store, err := keyringdb.NewStore(env.DB, env.Dialect, nil)
+		store, err := keyringdb.NewStore(env.AppDB, env.Dialect, nil)
 		if err != nil {
 			t.Fatalf("keyringdb.NewStore: %v", err)
 		}

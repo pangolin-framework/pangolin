@@ -30,14 +30,27 @@ const (
 	MySQL    = database.EngineMySQL
 )
 
+// PostgresRolePoolMaxConns is the deterministic test-only capacity of each
+// PostgreSQL role pool. It covers one root UOW plus eight parallel RequiresNew
+// children, and one root plus the default MaxRequiresNewDepth (4) nested
+// children. Product pool defaults are never changed to satisfy tests.
+const PostgresRolePoolMaxConns int32 = 12
+
 // AllEngines lists all three supported SQL engines in deterministic order.
 var AllEngines = []database.Engine{SQLite, Postgres, MySQL}
 
 // Env encapsulates an isolated per-subtest database environment.
+//
+// Handle roles on PostgreSQL: AdminDB (== DB) only bootstraps, migrates and
+// seeds; AppDB runs standalone application stores as the non-privileged app
+// role (the same pool as the business UOW Resource); WorkerDB runs the
+// dedicated worker role; Observer reads independently. SQLite and the MySQL
+// fixture have no role separation, so AppDB and WorkerDB alias DB there.
 type Env struct {
 	Name       string
 	Engine     database.Engine
-	DB         *sql.DB // privileged infrastructure fixture handle; business UOW uses AppPool
+	DB         *sql.DB // privileged infrastructure fixture handle; never a stand-in for the app role
+	AppDB      *sql.DB // application role handle for standalone (outside-UOW) stores
 	WorkerDB   *sql.DB
 	AdminDB    *sql.DB
 	AppPool    *pgxpool.Pool
@@ -166,6 +179,8 @@ func openSQLite(t *testing.T) *Env {
 		Name:      "sqlite",
 		Engine:    SQLite,
 		DB:        res.Pool(),
+		AppDB:     res.Pool(),
+		WorkerDB:  res.Pool(),
 		Dialect:   res.Dialect(),
 		Resource:  res,
 		TargetDSN: dbPath,
@@ -245,6 +260,10 @@ func openPostgres(t *testing.T) *Env {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// pgxpool defaults MaxConns to max(4, runtime.NumCPU()); a 4-vCPU CI
+		// runner then exhausts the pool before UOW limits are reached. Fix the
+		// test-only capacity so results never depend on the runner CPU count.
+		cfg.MaxConns = PostgresRolePoolMaxConns
 		if raw := os.Getenv(envKey); raw != "" {
 			credentials, err := pgxpool.ParseConfig(raw)
 			if err != nil {
@@ -268,6 +287,8 @@ func openPostgres(t *testing.T) *Env {
 	workerPool := rolePool("pangolin_worker", "local-worker-only", "PANGOLIN_M1_WORKER_DSN")
 	workerDB := stdlib.OpenDBFromPool(workerPool)
 	t.Cleanup(func() { _ = workerDB.Close() })
+	appDB := stdlib.OpenDBFromPool(appPool)
+	t.Cleanup(func() { _ = appDB.Close() })
 	res := &postgres.Resource{Pool: appPool, Key: "uc-postgres-" + dbName}
 	if err := res.ValidateAppRole(ctx); err != nil {
 		t.Fatalf("unsafe business role: %v", err)
@@ -279,7 +300,7 @@ func openPostgres(t *testing.T) *Env {
 	}
 	observerDB := stdlib.OpenDBFromPool(observerPool)
 	t.Cleanup(func() { _ = observerDB.Close(); observerPool.Close() })
-	env := &Env{Name: "postgres", Engine: Postgres, DB: adminDB, AdminDB: adminDB, WorkerDB: workerDB,
+	env := &Env{Name: "postgres", Engine: Postgres, DB: adminDB, AdminDB: adminDB, AppDB: appDB, WorkerDB: workerDB,
 		Pool: workerPool, AppPool: appPool, Dialect: res.Dialect(), Resource: res,
 		AdminDSN: adminDSN}
 	// pgx Config.ConnString retains the original parsed credentials after field
@@ -346,6 +367,8 @@ func openMySQL(t *testing.T) *Env {
 			Name:      "mysql",
 			Engine:    MySQL,
 			DB:        res.Pool(),
+			AppDB:     res.Pool(),
+			WorkerDB:  res.Pool(),
 			Dialect:   res.Dialect(),
 			Resource:  res,
 			AdminDSN:  baseDSN,
@@ -423,6 +446,8 @@ func OpenSQLiteMemory(t *testing.T, name string) *Env {
 		TargetDSN: "",
 		Engine:    SQLite,
 		DB:        res.Pool(),
+		AppDB:     res.Pool(),
+		WorkerDB:  res.Pool(),
 		Dialect:   res.Dialect(),
 		Resource:  res,
 	}

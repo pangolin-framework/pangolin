@@ -277,7 +277,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		t.Fatal(err)
 	}
 
-	prov, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	prov, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "idp1",
 		Name:         "IdP One",
@@ -288,12 +288,12 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		Scopes:       []string{"email"}, // missing openid -> auto-prepended!
 		GroupRoleMap: map[string]string{"eng": "role-eng", "admins": "role-admin"},
 		Enabled:      true,
-	})
+	}))
 	if err != nil || !slices.Contains(prov.Scopes, "openid") {
 		t.Fatalf("UpsertProvider = (%+v, %v)", prov, err)
 	}
 	// Updating provider without ClientSecret preserves existing ClientSecretEnc (Medium #21 atomic upsert).
-	prov2, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	prov2, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "idp1",
 		Name:         "IdP One Updated",
@@ -302,7 +302,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		RedirectURL:  "https://app.test/callback",
 		GroupRoleMap: map[string]string{"eng": "role-eng", "admins": "role-admin"},
 		Enabled:      true,
-	})
+	}))
 	if err != nil || prov2.Name != "IdP One Updated" {
 		t.Fatalf("UpsertProvider update = (%+v, %v)", prov2, err)
 	}
@@ -405,7 +405,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	cbDisCreate, _ := oidcSvc.HandleCallback(ctx, "t1", "idp1", st2.State, "code", "1.1.1.1", "ua")
 
 	prov2.Enabled = false
-	if _, err := oidcSvc.UpsertProvider(ctx, prov2); err != nil {
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := oidcSvc.CompleteUnboundBind(bobCtx, "t1", cbDisBind.LinkTicket, bob.ID, "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
@@ -418,7 +418,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		t.Fatalf("disabled BeginAuth = %v, want ErrProviderDisabled", err)
 	}
 	prov2.Enabled = true
-	_, _ = oidcSvc.UpsertProvider(ctx, prov2)
+	_, _ = oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2))
 
 	// High #8: GetLink DB error (not ErrLinkNotFound) MUST propagate, NOT fall through to unbound!
 	st = env.beginAndCapture(t, oidcSvc, "t1", "idp1")
@@ -447,7 +447,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	}
 	// Admin removes "admins": "role-admin" mapping from provider config completely!
 	prov2.GroupRoleMap = map[string]string{"eng": "role-eng"}
-	if _, err := oidcSvc.UpsertProvider(ctx, prov2); err != nil {
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2)); err != nil {
 		t.Fatal(err)
 	}
 	st = env.beginAndCapture(t, oidcSvc, "t1", "idp1")
@@ -464,7 +464,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		t.Fatal(err)
 	}
 	prov2.GroupRoleMap = map[string]string{"eng": "role-eng", "admins": "role-admin"}
-	_, _ = oidcSvc.UpsertProvider(ctx, prov2)
+	_, _ = oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2))
 	env.groups = []string{"admins"}
 	st = env.beginAndCapture(t, oidcSvc, "t1", "idp1")
 	if _, err := oidcSvc.HandleCallback(ctx, "t1", "idp1", st.State, "code", "1.1.1.1", "ua"); !errors.Is(err, modid.ErrAccountSuspended) {
@@ -511,37 +511,37 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 		"https://idp.example.com/bad space",
 	}
 	for _, bad := range badURLs {
-		if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "bad", Name: "Bad", IssuerURL: bad,
 			ClientID: "c", ClientSecret: "s", RedirectURL: "https://app.test/cb", Enabled: true,
-		}); !errors.Is(err, oidc.ErrInvalid) {
+		})); !errors.Is(err, oidc.ErrInvalid) {
 			t.Fatalf("UpsertProvider IssuerURL=%q = %v, want ErrInvalid", bad, err)
 		}
-		if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "bad", Name: "Bad", IssuerURL: "https://idp.test",
 			ClientID: "c", ClientSecret: "s", RedirectURL: bad, Enabled: true,
-		}); !errors.Is(err, oidc.ErrInvalid) {
+		})); !errors.Is(err, oidc.ErrInvalid) {
 			t.Fatalf("UpsertProvider RedirectURL=%q = %v, want ErrInvalid", bad, err)
 		}
 	}
 
 	// Missing required fields or secret on initial create -> ErrInvalid.
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{TenantID: "t1", ID: "p1"}); !errors.Is(err, oidc.ErrInvalid) {
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{TenantID: "t1", ID: "p1"})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("empty UpsertProvider = %v, want ErrInvalid", err)
 	}
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "nosec", Name: "NoSec", IssuerURL: "https://idp.test",
 		ClientID: "c", RedirectURL: "https://app.test/cb", Enabled: true,
-	}); !errors.Is(err, oidc.ErrInvalid) {
+	})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("missing secret UpsertProvider = %v, want ErrInvalid", err)
 	}
 
 	// Valid provider.
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "idp1", Name: "IdP", IssuerURL: env.issuer,
 		ClientID: "client-1", ClientSecret: "secret-1", RedirectURL: "https://app.test/cb",
 		GroupRoleMap: map[string]string{"eng": "role-eng"}, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 

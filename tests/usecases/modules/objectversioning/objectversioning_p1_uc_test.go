@@ -28,7 +28,7 @@ func p1SetupOV(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*objectv
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.ObjectVersioningMigration(env.Engine),
 	)
-	st, err := ovdb.NewStore(env.DB, env.Dialect)
+	st, err := ovdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("ovdb.NewStore: %v", err)
 	}
@@ -121,10 +121,14 @@ func TestUC_VER_06_PruneCallsOnPrunedHookAndHandlesHookError(t *testing.T) {
 		})
 
 		t.Run("boundary-invalid-retention-policy-rejected-and-nil-hook-safe", func(t *testing.T) {
-			if _, err := svc.Prune(alphaCtx, "doc", "hook-ok", objectversioning.KeepLast(-1), nil); !errors.Is(err, objectversioning.ErrInvalid) {
+			if _, err := ucharness.InCommand(mgr, alphaCtx, func(c context.Context) (objectversioning.PruneReport, error) {
+				return svc.Prune(c, "doc", "hook-ok", objectversioning.KeepLast(-1), nil)
+			}); !errors.Is(err, objectversioning.ErrInvalid) {
 				t.Fatalf("KeepLast(-1) err = %v, want ErrInvalid", err)
 			}
-			rep, err := svc.Prune(alphaCtx, "doc", "hook-ok", objectversioning.KeepLast(1), nil)
+			rep, err := ucharness.InCommand(mgr, alphaCtx, func(c context.Context) (objectversioning.PruneReport, error) {
+				return svc.Prune(c, "doc", "hook-ok", objectversioning.KeepLast(1), nil)
+			})
 			if err != nil || rep.Evaluated != 1 || rep.Protected != 1 || rep.Pruned != 0 {
 				t.Fatalf("Prune with single latest version and nil hook = (%+v, %v)", rep, err)
 			}
@@ -135,7 +139,7 @@ func TestUC_VER_06_PruneCallsOnPrunedHookAndHandlesHookError(t *testing.T) {
 func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		clk := ucharness.NewDefaultClock()
-		ovSvc, _, actors := p1SetupOV(t, env, clk)
+		ovSvc, mgr, actors := p1SetupOV(t, env, clk)
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 		hook, err := ovblob.NewOverwriteHook(ovSvc)
@@ -178,17 +182,28 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 		if err != nil {
 			t.Fatalf("Commit v1: %v", err)
 		}
-		o2, err := c.Overwrite(alphaCtx, o1.ID, "manual.pdf", "application/pdf", strings.NewReader("v2-bytes!")) // 9 bytes
+		// Archiving commits with the replacement: Stage outside, replace inside the UOW.
+		overwrite := func(existingID, content string) (pblob.Object, error) {
+			staged, err := c.Stage(alphaCtx, "manual.pdf", "application/pdf", strings.NewReader(content))
+			if err != nil {
+				return pblob.Object{}, err
+			}
+			return ucharness.InCommand(mgr, alphaCtx, func(work context.Context) (pblob.Object, error) {
+				return c.OverwriteFromStaged(work, existingID, staged.ID)
+			})
+		}
+		o2, err := overwrite(o1.ID, "v2-bytes!") // 9 bytes
 		if err != nil {
 			t.Fatalf("Overwrite v2: %v", err)
 		}
-		_, err = c.Overwrite(alphaCtx, o2.ID, "manual.pdf", "application/pdf", strings.NewReader("v3-bytes!")) // 9 bytes
-		if err != nil {
+		if _, err = overwrite(o2.ID, "v3-bytes!"); err != nil { // 9 bytes
 			t.Fatalf("Overwrite v3: %v", err)
 		}
 
 		t.Run("happy-overwrite-archives-blobs-and-prune-reclaims-file-and-quota", func(t *testing.T) {
-			versions, err := ovSvc.List(alphaCtx, ovblob.ObjectTypeBlob, objID)
+			versions, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) ([]objectversioning.Version, error) {
+				return ovSvc.List(c, ovblob.ObjectTypeBlob, objID)
+			})
 			if err != nil || len(versions) != 2 {
 				t.Fatalf("List archived blob versions = (%d, %v), want 2", len(versions), err)
 			}
@@ -205,7 +220,9 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 				t.Fatal("expected Stage to fail while quota 27/27 is full")
 			}
 
-			rep, err := ovSvc.Prune(alphaCtx, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(reg))
+			rep, err := ucharness.InCommand(mgr, alphaCtx, func(c context.Context) (objectversioning.PruneReport, error) {
+				return ovSvc.Prune(c, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(reg))
+			})
 			if err != nil || rep.Pruned != 1 || rep.Failed != 0 {
 				t.Fatalf("Prune = (%+v, %v), want Pruned=1 Failed=0", rep, err)
 			}
@@ -227,14 +244,18 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 		})
 
 		t.Run("negative-pinned-archived-blob-cannot-be-pruned-or-deleted", func(t *testing.T) {
-			versions, err := ovSvc.List(alphaCtx, ovblob.ObjectTypeBlob, objID)
+			versions, err := ucharness.InQuery(mgr, alphaCtx, func(c context.Context) ([]objectversioning.Version, error) {
+				return ovSvc.List(c, ovblob.ObjectTypeBlob, objID)
+			})
 			if err != nil || len(versions) != 1 {
 				t.Fatalf("List remaining archived version = (%d, %v)", len(versions), err)
 			}
-			if err := ovSvc.Pin(alphaCtx, versions[0].ID, "legal-hold"); err != nil {
+			if err := ucharness.Exec(mgr, alphaCtx, func(c context.Context) error { return ovSvc.Pin(c, versions[0].ID, "legal-hold") }); err != nil {
 				t.Fatalf("Pin: %v", err)
 			}
-			rep, err := ovSvc.Prune(alphaCtx, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(0), ovblob.PruneCleanup(reg))
+			rep, err := ucharness.InCommand(mgr, alphaCtx, func(c context.Context) (objectversioning.PruneReport, error) {
+				return ovSvc.Prune(c, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(0), ovblob.PruneCleanup(reg))
+			})
 			if err != nil || rep.Pruned != 0 {
 				t.Fatalf("Prune pinned blob = (%+v, %v), want Pruned=0", rep, err)
 			}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"strings"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
@@ -154,27 +155,16 @@ func boolParam(d dbport.Dialect, b bool) any {
 	return 0
 }
 
-func (s *DBStore) upsertProviderSQL(d dbport.Dialect) string {
-	if d.Engine == dbport.EngineMySQL {
-		return fmt.Sprintf(
-			"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, generation, enabled, created_at, updated_at) VALUES(%s) "+
-				"ON DUPLICATE KEY UPDATE name = VALUES(name), issuer_url = VALUES(issuer_url), client_id = VALUES(client_id), client_secret_enc = VALUES(client_secret_enc), redirect_url = VALUES(redirect_url), scopes_json = VALUES(scopes_json), group_claim = VALUES(group_claim), group_role_map_json = VALUES(group_role_map_json), ca_pem = VALUES(ca_pem), insecure_skip_verify = VALUES(insecure_skip_verify), allowed_groups_json = VALUES(allowed_groups_json), registration_mode = VALUES(registration_mode), generation = VALUES(generation), enabled = VALUES(enabled), updated_at = VALUES(updated_at)",
-			s.providersTable(), d.Placeholders(1, 18),
-		)
-	}
-	return fmt.Sprintf(
-		"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, generation, enabled, created_at, updated_at) VALUES(%s) "+
-			"ON CONFLICT (tenant_id, provider_id) DO UPDATE SET name = EXCLUDED.name, issuer_url = EXCLUDED.issuer_url, client_id = EXCLUDED.client_id, client_secret_enc = EXCLUDED.client_secret_enc, redirect_url = EXCLUDED.redirect_url, scopes_json = EXCLUDED.scopes_json, group_claim = EXCLUDED.group_claim, group_role_map_json = EXCLUDED.group_role_map_json, ca_pem = EXCLUDED.ca_pem, insecure_skip_verify = EXCLUDED.insecure_skip_verify, allowed_groups_json = EXCLUDED.allowed_groups_json, registration_mode = EXCLUDED.registration_mode, generation = EXCLUDED.generation, enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at",
-		s.providersTable(), d.Placeholders(1, 18),
-	)
-}
-
+// UpsertProvider is an administrative write without a caller snapshot. It
+// still goes through CompareAndSwapProvider: Revision always advances, an
+// existing Incarnation is kept and Generation may only stay or grow by one.
 func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
 	current, err := s.GetProvider(ctx, p.TenantID, p.ID)
 	if errors.Is(err, ErrProviderNotFound) {
 		if p.Generation <= 0 {
 			p.Generation = 1
 		}
+		p.Revision = 1
 		return s.CompareAndSwapProvider(ctx, p, 0)
 	}
 	if err != nil {
@@ -183,21 +173,36 @@ func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
 	if p.Generation <= 0 {
 		p.Generation = current.Generation
 	}
-	if p.Generation < current.Generation {
-		return ErrConflict
-	}
 	if (p.IssuerURL != current.IssuerURL || p.ClientID != current.ClientID) && p.Generation-current.Generation != 1 {
 		return ErrConflict
 	}
-	return s.CompareAndSwapProvider(ctx, p, current.Generation)
+	if current.Revision == math.MaxInt64 {
+		return ErrConflict
+	}
+	p.Revision, p.Incarnation = current.Revision+1, current.Incarnation
+	return s.CompareAndSwapProvider(ctx, p, current.Revision)
 }
 
-// CompareAndSwapProvider prevents stale writers from reusing or decreasing a
-// trust generation. A concurrent change is reported, never silently overwritten.
-func (s *DBStore) CompareAndSwapProvider(ctx context.Context, p ProviderConfig, expectedGeneration int64) error {
+// CompareAndSwapProvider is the linearization point of every provider write.
+// The conditional UPDATE matches the expected revision and incarnation, so a
+// stale writer (or one holding a deleted incarnation) gets zero rows and
+// ErrConflict. Revision always changes, so MySQL's changed-rows count is 1 for
+// a matched row even when every other value is identical.
+func (s *DBStore) CompareAndSwapProvider(ctx context.Context, p ProviderConfig, expectedRevision int64) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
+	}
+	if expectedRevision < 0 || expectedRevision == math.MaxInt64 || p.Revision != expectedRevision+1 || p.Generation <= 0 {
+		return ErrConflict
+	}
+	if expectedRevision == 0 && p.Incarnation == "" {
+		if p.Incarnation, err = newIncarnation(); err != nil {
+			return err
+		}
+	}
+	if p.Incarnation == "" {
+		return ErrConflict
 	}
 	d := s.Dialect.Effective()
 	scopesJSON, err := json.Marshal(p.Scopes)
@@ -208,34 +213,35 @@ func (s *DBStore) CompareAndSwapProvider(ctx context.Context, p ProviderConfig, 
 	if err != nil {
 		return err
 	}
-	args := []any{p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL, string(scopesJSON), p.GroupClaim, string(mapJSON), p.CAPEM, boolParam(d, p.InsecureSkipVerify), marshalSyncedRoles(p.AllowedGroups), p.RegistrationMode, p.Generation, boolParam(d, p.Enabled), dbport.TimestampParam(d, p.CreatedAt), dbport.TimestampParam(d, p.UpdatedAt)}
-	if expectedGeneration == 0 {
-		q := s.upsertProviderSQL(d)
-		if i := strings.Index(q, " ON "); i >= 0 {
-			q = q[:i]
-		}
+	columns := strings.Split(providerCols, ", ")
+	args := []any{p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL, string(scopesJSON), p.GroupClaim, string(mapJSON), p.CAPEM, boolParam(d, p.InsecureSkipVerify), marshalSyncedRoles(p.AllowedGroups), p.RegistrationMode, p.Generation, p.Revision, p.Incarnation, boolParam(d, p.Enabled), dbport.TimestampParam(d, p.CreatedAt), dbport.TimestampParam(d, p.UpdatedAt)}
+	if expectedRevision == 0 {
+		q := fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)", s.providersTable(), providerCols, d.Placeholders(1, len(columns)))
 		_, err = exec.exec(ctx, q, args...)
 		if dbport.IsUniqueViolation(err) {
 			return ErrConflict
 		}
 		return err
 	}
-	if p.Generation < expectedGeneration || p.Generation-expectedGeneration > 1 {
-		return ErrConflict
+	// The key, the incarnation and created_at never change on update.
+	var sets []string
+	var values []any
+	for i, column := range columns {
+		if column == "tenant_id" || column == "provider_id" || column == "incarnation" || column == "created_at" {
+			continue
+		}
+		values = append(values, args[i])
+		sets = append(sets, column+"="+d.Placeholder(len(values)))
 	}
-	columns := strings.Split(providerCols, ", ")
-	sets := make([]string, 0, len(columns)-2)
-	values := append([]any(nil), args[2:]...)
-	for i, column := range columns[2:] {
-		sets = append(sets, column+"="+d.Placeholder(i+1))
-	}
-	values = append(values, p.TenantID, p.ID, expectedGeneration)
-	q := fmt.Sprintf("UPDATE %s SET %s WHERE tenant_id=%s AND provider_id=%s AND generation=%s", s.providersTable(), strings.Join(sets, ","), d.Placeholder(17), d.Placeholder(18), d.Placeholder(19))
-	n, err := exec.exec(ctx, q, values...)
+	n := len(values)
+	values = append(values, p.TenantID, p.ID, expectedRevision, p.Incarnation, p.Generation-1, p.Generation)
+	q := fmt.Sprintf("UPDATE %s SET %s WHERE tenant_id=%s AND provider_id=%s AND revision=%s AND incarnation=%s AND generation IN (%s, %s)",
+		s.providersTable(), strings.Join(sets, ","), d.Placeholder(n+1), d.Placeholder(n+2), d.Placeholder(n+3), d.Placeholder(n+4), d.Placeholder(n+5), d.Placeholder(n+6))
+	affected, err := exec.exec(ctx, q, values...)
 	if err != nil {
 		return err
 	}
-	if n != 1 {
+	if affected != 1 {
 		return ErrConflict
 	}
 	return nil
@@ -252,7 +258,7 @@ func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, erro
 		&p.TenantID, &p.ID, &p.Name, &p.IssuerURL, &p.ClientID, &p.ClientSecretEnc,
 		&p.RedirectURL, &scopesJSON, &p.GroupClaim, &mapJSON,
 		&p.CAPEM, &insecureRaw, &allowJSON, &p.RegistrationMode, &p.Generation,
-		&enabledRaw, &createdRaw, &updatedRaw,
+		&p.Revision, &p.Incarnation, &enabledRaw, &createdRaw, &updatedRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ProviderConfig{}, ErrProviderNotFound
@@ -290,7 +296,7 @@ func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, erro
 	return p, nil
 }
 
-const providerCols = "tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, generation, enabled, created_at, updated_at"
+const providerCols = "tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, generation, revision, incarnation, enabled, created_at, updated_at"
 
 func (s *DBStore) GetProvider(ctx context.Context, tenantID, providerID string) (ProviderConfig, error) {
 	exec, _, err := s.resolveExec(ctx)
@@ -446,7 +452,7 @@ func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 }
 
 func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID string, generation int64, subject string, roles []string) error {
-	exec, _, err := s.resolveExec(ctx)
+	exec, inTx, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
@@ -462,10 +468,23 @@ func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerI
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		if _, err := s.GetLink(ctx, tenantID, providerID, generation, subject); err != nil {
-			return err
+	if n != 0 {
+		return nil
+	}
+	// MySQL reports zero changed rows for identical values. Decide existence by
+	// a current read: under REPEATABLE READ a plain SELECT would still see a
+	// link deleted (and committed) after this transaction's snapshot.
+	q = fmt.Sprintf("SELECT 1 FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4))
+	if inTx && d.Engine != dbport.EngineSQLite {
+		q += " FOR UPDATE"
+	}
+	var one int
+	if err := exec.queryRow(ctx, q, tenantID, providerID, generation, subject).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLinkNotFound
 		}
+		return err
 	}
 	return nil
 }

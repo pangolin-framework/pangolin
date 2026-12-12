@@ -8,3 +8,5 @@
 - **通用四層擴充**：`Extra`（`domain.ExtraProperties`）、`WithExtensionManager`（宣告式預設值與 Schema 驗證）、`WithEnricher`、`WithIndexedProperties`（三庫 B-Tree 索引附表 `record_attributes`）、`WithWriteHook`（同交易 Sidecar 寫入）、`WithSensitiveKeys` / `WithExtraRedactor`。
 - **多事件與游標分頁**：`QueryFilter.Actions`（多選）、`QueryFilter.Attributes`（索引屬性過濾）、`QueryFilter.Cursor` + `Order`（`seq` keyset cursor）與 `ExportWithCursor` / `WithCSVExtraColumns`。
 - **可插拔雜湊鏈與歸檔**：預設與 `v0.5.1` `pangolin-audit-v2` 完全相容（含 `Extra` 時自動升級 `pangolin-audit-v3`），另提供 `WithEntryHasher`、`WithGenesisHash`、`WithLegacyVerifyHashers` 對接既有歷史雜湊鏈，以及先校驗再刪除的 `ArchiveBefore`（同交易清理 `record_attributes`）。
+
+**資料庫角色**：`Record` 以應用角色（`pangolin_app`）寫入，PostgreSQL `exact_owner` policy 只讓它看見同一 owner scope 的紀錄。雜湊鏈是每個 tenant 一條、橫跨多個 scope，因此 `VerifyChain`、`ArchiveBefore` 與 `PreviewArchiveBefore` 必須以 worker 角色（`pangolin_worker`，`audit_records_worker_tenant_select`／`audit_records_worker_tenant_delete`）的 `Manager` 執行；應用角色另被 `REVOKE UPDATE, DELETE` 於 `chain_links`／`archives`。以應用角色驗鏈會因看不到其他 scope 的紀錄而誤報 `AUDIT_CHAIN_TAMPERED`。見 [ADR18](../../docs/adr/ADR18-review-5a4ca2e-fences.md)。

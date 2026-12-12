@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
@@ -21,6 +22,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/mysql"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -28,9 +30,17 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-// Every non-SQLite database is created by this test, has a random name, and is
-// dropped only after its owned connections close. There is no shared-DB fallback.
 func oidcDatabase(t *testing.T, engine database.Engine) (*sql.DB, database.Dialect) {
+	t.Helper()
+	_, db, dialect := oidcResource(t, engine)
+	return db, dialect
+}
+
+// oidcResource creates a disposable database and returns it both as a UOW
+// Resource and as the *sql.DB handle used by standalone stores. Every
+// non-SQLite database is created by this test, has a random name, and is
+// dropped only after its owned connections close. There is no shared-DB fallback.
+func oidcResource(t *testing.T, engine database.Engine) (database.Resource, *sql.DB, database.Dialect) {
 	t.Helper()
 	if engine == database.EngineSQLite {
 		resource, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "oidc.db"), MaxOpen: 4})
@@ -38,7 +48,7 @@ func oidcDatabase(t *testing.T, engine database.Engine) (*sql.DB, database.Diale
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = resource.Pool().Close() })
-		return resource.Pool(), resource.Dialect()
+		return resource, resource.Pool(), resource.Dialect()
 	}
 	dsn := os.Getenv("PANGOLIN_TEST_POSTGRES_DSN")
 	driver := "pgx"
@@ -81,17 +91,23 @@ func oidcDatabase(t *testing.T, engine database.Engine) (*sql.DB, database.Diale
 		}
 		_ = admin.Close()
 	})
-	var db *sql.DB
+	var (
+		db       *sql.DB
+		resource database.Resource
+	)
 	if engine == database.EnginePostgres {
 		parsed, err := url.Parse(dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
 		parsed.Path = "/" + name
-		db, err = sql.Open(driver, parsed.String())
+		pool, err := pgxpool.New(context.Background(), parsed.String())
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(pool.Close)
+		db = stdlib.OpenDBFromPool(pool)
+		resource = &postgres.Resource{Pool: pool, Key: "uc-oidc-" + name}
 	} else {
 		slash := strings.LastIndex(dsn, "/")
 		if slash < 0 {
@@ -101,14 +117,14 @@ func oidcDatabase(t *testing.T, engine database.Engine) (*sql.DB, database.Diale
 		if i := strings.Index(dsn[slash:], "?"); i >= 0 {
 			query = dsn[slash+i:]
 		}
-		resource, err := mysql.Open(mysql.Config{DSN: dsn[:slash+1] + name + query, MaxOpen: 4})
+		mysqlResource, err := mysql.Open(mysql.Config{DSN: dsn[:slash+1] + name + query, MaxOpen: 8, Key: "uc-oidc-" + name})
 		if err != nil {
 			t.Fatal(err)
 		}
-		db = resource.Pool()
+		db, resource = mysqlResource.Pool(), mysqlResource
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return db, dialect
+	return resource, db, dialect
 }
 
 func TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage(t *testing.T) {
@@ -156,12 +172,12 @@ func TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			provider := oidc.ProviderConfig{TenantID: "t1", ID: "p", Name: "Provider", IssuerURL: "https://issuer.example", ClientID: "client", Generation: 1, CreatedAt: clock.SentinelTime, UpdatedAt: clock.SentinelTime, Enabled: true}
+			provider := oidc.ProviderConfig{TenantID: "t1", ID: "p", Name: "Provider", IssuerURL: "https://issuer.example", ClientID: "client", Generation: 1, Revision: 1, Incarnation: "incarnation-1", CreatedAt: clock.SentinelTime, UpdatedAt: clock.SentinelTime, Enabled: true}
 			if err := store.CompareAndSwapProvider(ctx, provider, 0); err != nil {
 				t.Fatal(err)
 			}
 			t.Run("negative-concurrent-stale-generation-never-overwrites", func(t *testing.T) {
-				provider.Generation = 2
+				provider.Generation, provider.Revision = 2, 2
 				provider.IssuerURL = "https://new.example"
 				if err := store.CompareAndSwapProvider(ctx, provider, 1); err != nil {
 					t.Fatal(err)

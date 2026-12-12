@@ -11,7 +11,6 @@ import (
 
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/blob"
-	blobdb "github.com/pangolin-framework/pangolin/platform/blob/database"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
@@ -29,14 +28,12 @@ type delayedUpload struct {
 	failDelete atomic.Bool
 }
 
+// Put models a remote store that already accepted the request: the write lands
+// on release even though Stage cancels the Put once its lease is lost.
 func (p *delayedUpload) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error {
 	p.entered <- key
-	select {
-	case <-p.release:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	return p.MemoryProvider.Put(ctx, key, r, size, contentType)
+	<-p.release
+	return p.MemoryProvider.Put(context.WithoutCancel(ctx), key, r, size, contentType)
 }
 func (p *delayedUpload) Delete(ctx context.Context, key string) error {
 	if p.failDelete.Load() {
@@ -52,19 +49,11 @@ func TestUC_BLB_09_GCOverwriteAndLateUploadFailureHistories(t *testing.T) {
 				clk := ucharness.NewDefaultClock()
 				if scenario == "happy-late-upload-delete-outage-recovers-from-tombstone" {
 					ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine), ucharness.BlobMigration(env.Engine))
-					store, err := blobdb.NewStore(env.DB, env.Dialect)
-					if err != nil {
-						t.Fatal(err)
-					}
 					provider := &delayedUpload{MemoryProvider: blob.NewMemoryProvider(), entered: make(chan string, 1), release: make(chan struct{})}
-					reg, err := blob.NewRegistry(provider, store, blob.WithClock(clk))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := reg.Register(blob.ContainerConfig{Name: "docs", UploadLease: time.Second}); err != nil {
-						t.Fatal(err)
-					}
-					c, err := reg.Container("docs")
+					cfg := blob.ContainerConfig{Name: "docs", UploadLease: time.Second}
+					user := newBlobRegistry(t, env.AppDB, env, provider, cfg, blob.WithClock(clk))
+					reg := newBlobRegistry(t, env.WorkerDB, env, provider, cfg, blob.WithClock(clk))
+					c, err := user.Container("docs")
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -79,7 +68,7 @@ func TestUC_BLB_09_GCOverwriteAndLateUploadFailureHistories(t *testing.T) {
 						t.Fatal("Put stuck")
 					}
 					clk.Advance(2 * time.Second)
-					if report, err := reg.CollectOrphans(context.Background(), 10); err != nil || report.Deleted != 1 {
+					if report, err := reg.CollectOrphans(context.Background(), 10); err != nil || report.Fenced != 1 {
 						t.Fatalf("GC=%+v err=%v", report, err)
 					}
 					provider.failDelete.Store(true)
@@ -96,6 +85,7 @@ func TestUC_BLB_09_GCOverwriteAndLateUploadFailureHistories(t *testing.T) {
 						t.Fatal("cleanup failure lost durable metadata")
 					}
 					provider.failDelete.Store(false)
+					clk.Advance(time.Second) // pass the late-write fence kept by the GC claim
 					if report, err := reg.CollectOrphans(context.Background(), 10); err != nil || report.Deleted != 1 {
 						t.Fatalf("GC recovery=%+v err=%v", report, err)
 					}

@@ -255,7 +255,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **❌ Pitfall: Forgetting sticky sessions for `/auth/oidc/` in multi-replica deployments**
   `BeginAuth` stores short-lived `state` and `LinkTicket` entries in memory; enable brief reverse-proxy session affinity on `/auth/oidc/` across replicas.
 - **❌ Pitfall: Passing an empty `ClientSecret` when updating non-secret provider fields**
-  `UpsertProvider` automatically preserves the existing encrypted `ClientSecretEnc` when updating an existing provider with an empty `ClientSecret`.
+  `UpsertProvider` automatically preserves the existing encrypted `ClientSecretEnc` when updating an existing provider with an empty `ClientSecret`. When updating an existing provider, send back the `Revision` and `Incarnation` you read; if another administrator changed it meanwhile (or it was deleted and re-created) the call returns `ErrConflict`, so reload and decide again.
 
 ## Next Steps
 

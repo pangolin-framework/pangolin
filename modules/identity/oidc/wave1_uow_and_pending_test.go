@@ -46,7 +46,7 @@ func TestOIDCUnboundCreateRequireApprovalPersistsLinkAndAllowsLoginAfterApprove(
 	ctx := context.Background()
 	oidcSvc, idSvc, dbStore, _, roleStore, env, _ := setupOIDCStack(t, true, 0, 0, false)
 
-	_, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	_, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "idp-approve",
 		Name:         "Approval IdP",
@@ -59,7 +59,7 @@ func TestOIDCUnboundCreateRequireApprovalPersistsLinkAndAllowsLoginAfterApprove(
 			"eng": "role-eng",
 		},
 		Enabled: true,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("UpsertProvider: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 	if _, err := polStore.CreateRole(ctx, policy.Role{Scope: t1, ID: "role-member", Name: "Member"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "idp1",
 		Name:         "Corp IdP",
@@ -244,7 +244,7 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 		ClientSecret: "sec",
 		RedirectURL:  "https://app.example.com/cb",
 		Enabled:      true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -484,7 +484,7 @@ func TestOIDCUnboundCreatePendingCommitsInsideOuterUOW(t *testing.T) {
 		RoleStore:  polStore,
 		Clock:      clk,
 	})
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	appr, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:         "t1",
 		ID:               "idp-appr",
 		Name:             "Approval IdP",
@@ -494,7 +494,8 @@ func TestOIDCUnboundCreatePendingCommitsInsideOuterUOW(t *testing.T) {
 		RedirectURL:      "https://app.test/cb",
 		RegistrationMode: oidc.RegistrationApproval,
 		Enabled:          true,
-	}); err != nil {
+	}))
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -511,16 +512,17 @@ func TestOIDCUnboundCreatePendingCommitsInsideOuterUOW(t *testing.T) {
 
 	ticket := "olt_uow_pending_r15"
 	if err := stateStore.PutTicket(ctx, ticket, oidc.LinkTicket{
-		TenantID:           "t1",
-		ProviderID:         "idp-appr",
-		ProviderGeneration: 1,
-		IssuerURL:          "https://idp.test",
-		ClientID:           "c1",
-		Subject:            "sub-uow-r15",
-		Email:              "uow-r15@example.com",
-		EmailVerified:      true,
-		DisplayName:        "UOW Pending User",
-		ExpiresAt:          now.Add(10 * time.Minute),
+		TenantID:            "t1",
+		ProviderID:          "idp-appr",
+		ProviderGeneration:  1,
+		ProviderIncarnation: appr.Incarnation,
+		IssuerURL:           "https://idp.test",
+		ClientID:            "c1",
+		Subject:             "sub-uow-r15",
+		Email:               "uow-r15@example.com",
+		EmailVerified:       true,
+		DisplayName:         "UOW Pending User",
+		ExpiresAt:           now.Add(10 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
 	}

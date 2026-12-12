@@ -34,7 +34,7 @@ func TestUC_JRN_08_PerTenantDedicatedDBWithJobsAndWorkflow(t *testing.T) {
 			ucharness.WorkflowMigration(env.Engine),
 		)
 
-		tdbStore, _ := tenantdbdb.NewStore(env.DB, env.Dialect)
+		tdbStore, _ := tenantdbdb.NewStore(env.AppDB, env.Dialect)
 		kek := make([]byte, 32)
 		_, _ = rand.Read(kek)
 		enc, _ := keyring.StaticEncryptor("jrn08-kek", kek)
@@ -118,11 +118,11 @@ func TestUC_JRN_08_PerTenantDedicatedDBWithJobsAndWorkflow(t *testing.T) {
 			Handle: func(context.Context, jobs.Job) error { dedJobsRan++; return nil },
 		})
 		dedJobStore, _ := jobsdb.NewStore(dedRes.Pool(), database.SQLiteDialect, dedJobReg, jobPol, func(context.Context, string) error { return nil })
-		sharedJobStore, _ := jobsdb.NewStore(env.DB, env.Dialect, dedJobReg, jobPol, func(context.Context, string) error { return nil })
+		sharedJobStore, _ := jobsdb.NewStore(env.WorkerDB, env.Dialect, dedJobReg, jobPol, func(context.Context, string) error { return nil })
 
 		dedWFStore, _ := wfdb.NewStore(dedRes.Pool(), database.SQLiteDialect)
 		dedWFEng, _ := workflow.NewEngine(dedWFStore, workflow.WithUOWManager(mgr), workflow.WithLocker(lock.NewMemory()))
-		sharedWFStore, _ := wfdb.NewStore(env.DB, env.Dialect)
+		sharedWFStore, _ := wfdb.NewStore(env.AppDB, env.Dialect)
 		sharedWFEng, _ := workflow.NewEngine(sharedWFStore, workflow.WithUOWManager(mgr), workflow.WithLocker(lock.NewMemory()))
 
 		wfDef := workflow.NewDefinition("sync").Step("run", func(context.Context, *workflow.StepContext) error { return nil })

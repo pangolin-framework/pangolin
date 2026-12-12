@@ -16,18 +16,18 @@ func TestReviewProviderCASRejectsStaleWritersAndDeleteRetainsRevocationEvidence(
 	ctx := context.Background()
 	clk := clock.NewFake(clock.SentinelTime)
 	svc, store, _, roles := setupAuditOIDCEnv(t, clk, map[string]*localTestIdP{})
-	p := oidc.ProviderConfig{TenantID: "t1", ID: "p", Name: "Provider", IssuerURL: "https://issuer.example", ClientID: "client", Generation: 1, CreatedAt: clk.Now(), UpdatedAt: clk.Now(), Enabled: true}
+	p := oidc.ProviderConfig{TenantID: "t1", ID: "p", Name: "Provider", IssuerURL: "https://issuer.example", ClientID: "client", Generation: 1, Revision: 1, Incarnation: "incarnation-1", CreatedAt: clk.Now(), UpdatedAt: clk.Now(), Enabled: true}
 	if err := store.CompareAndSwapProvider(ctx, p, 0); err != nil {
 		t.Fatal(err)
 	}
 	stale := p
-	p.Generation = 2
+	p.Generation, p.Revision = 2, 2
 	p.IssuerURL = "https://rotated.example"
 	p.UpdatedAt = clk.Now().Add(time.Second)
 	if err := store.CompareAndSwapProvider(ctx, p, 1); err != nil {
 		t.Fatal(err)
 	}
-	stale.Generation = 2
+	stale.Generation, stale.Revision = 2, 2
 	stale.IssuerURL = "https://stale.example"
 	if err := store.CompareAndSwapProvider(ctx, stale, 1); !errors.Is(err, oidc.ErrConflict) {
 		t.Fatalf("stale rotation=%v", err)

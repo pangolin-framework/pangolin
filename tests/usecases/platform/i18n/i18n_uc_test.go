@@ -73,8 +73,8 @@ func TestUC_I18N_03_MiddlewareAcceptLanguageQValueNegotiation(t *testing.T) {
 func TestUC_I18N_01_FallbackChainLocaleScriptDefault(t *testing.T) {
 	b := vfs.NewBuilder()
 	_ = b.Mount("locales/ui", fstest.MapFS{
-		"en.json":      {Data: []byte(`{"only_en":"EnglishOnly","greeting":"Hi"}`)},
-		"zh-Hant.json": {Data: []byte(`{"greeting":"你好","region":"傳統"}`)},
+		"en.json":         {Data: []byte(`{"only_en":"EnglishOnly","greeting":"Hi"}`)},
+		"zh-Hant.json":    {Data: []byte(`{"greeting":"你好","region":"傳統"}`)},
 		"zh-Hant-TW.json": {Data: []byte(`{"region":"臺灣"}`)},
 	})
 	mgr, err := i18n.NewManager(
@@ -159,7 +159,7 @@ func TestUC_I18N_02_VFSModuleLayerOverridesTranslations(t *testing.T) {
 func TestUC_I18N_04_TenantDBOverrideWinsOverFileAndIsolatesTenants(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.I18nMigration(env.Engine))
-		store, err := i18ndb.NewStore(env.DB, env.Dialect)
+		store, err := i18ndb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("i18ndb.NewStore: %v", err)
 		}
@@ -221,7 +221,7 @@ func TestUC_I18N_04_TenantDBOverrideWinsOverFileAndIsolatesTenants(t *testing.T)
 func TestUC_I18N_05_TenantTimezoneAndInvalidIANARejected(t *testing.T) {
 	env := ucharness.OpenSQLiteMemory(t, "i18n_05")
 	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.I18nMigration(env.Engine))
-	store, _ := i18ndb.NewStore(env.DB, env.Dialect)
+	store, _ := i18ndb.NewStore(env.AppDB, env.Dialect)
 	b := vfs.NewBuilder()
 	_ = b.Mount("locales/app", fstest.MapFS{"en.json": {Data: []byte(`{"ok":"OK"}`)}})
 	mgr, _ := i18n.NewManager(b.Build(), "en", []string{"en"}, []i18n.Resource{{Name: "app", VirtualPath: "locales/app", DefaultLocale: "en"}}, i18n.WithOverrideStore(store))

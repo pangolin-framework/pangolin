@@ -38,12 +38,12 @@ func setupWF(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, extra ...wo
 		ucharness.EventsMigration(env.Engine),
 		ucharness.WorkflowMigration(env.Engine),
 	)
-	wfStore, err := wfdb.NewStore(env.DB, env.Dialect)
+	wfStore, err := wfdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("wfdb.NewStore: %v", err)
 	}
 	dReg, _ := distributed.NewRegistry(distributed.Schema{Type: "wf.ev", Version: 1})
-	evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second, MaxAttempts: 3,
 	})
 	pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -427,7 +427,7 @@ func TestUC_WF_08_ConcurrentTwoEnginesStepOnceOnlyOneAdvances(t *testing.T) {
 		clk := ucharness.NewDefaultClock()
 		sharedLocker := lock.NewMemory(lock.WithClock(clk))
 		eng1, mgr, actors := setupWF(t, env, clk, workflow.WithLocker(sharedLocker))
-		wfStore2, _ := wfdb.NewStore(env.DB, env.Dialect)
+		wfStore2, _ := wfdb.NewStore(env.AppDB, env.Dialect)
 		eng2, _ := workflow.NewEngine(wfStore2, workflow.WithClock(clk), workflow.WithLocker(sharedLocker), workflow.WithUOWManager(mgr))
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 

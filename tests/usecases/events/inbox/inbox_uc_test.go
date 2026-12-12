@@ -30,7 +30,7 @@ func setupInbox(t *testing.T, env *ucharness.Env, storeOpts ...eventsdb.StoreOpt
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	store, err := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	store, err := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 20 * time.Millisecond, RetryMax: 200 * time.Millisecond, MaxAttempts: 3,
 	}, storeOpts...)
 	if err != nil {
