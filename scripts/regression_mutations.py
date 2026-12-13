@@ -68,8 +68,13 @@ MUTANTS = [
      "expires_at = %s WHERE id = %s AND state = %s AND upload_token = %s AND upload_lease_until IS NOT NULL AND (upload_lease_until > %s OR 1=1)",
      ".", "./tests/usecases/platform/blob", "TestUC_BLB_11_HardLeaseAndLateWriteFence"),
     ("M07-unscoped-entry-authorization-read", "security/policy/database/store.go",
-     "\tif inUOW || !bound || s.Dialect.Effective().Engine != dbport.EnginePostgres {", "\tif true || inUOW || !bound || s.Dialect.Effective().Engine != dbport.EnginePostgres {",
+     "\tscoped := bound && s.Dialect.Effective().Engine == dbport.EnginePostgres", "\tscoped := false && bound && s.Dialect.Effective().Engine == dbport.EnginePostgres",
      ".", "./tests/usecases/security/policy", "TestUC_POL_02_CrossTenantGrantIsolation"),
+    # Standalone policy management (UC-POL-11): the store-owned transaction must
+    # carry the bound scope for every read and write outside a business UOW.
+    ("S01-unscoped-standalone-policy-management", "security/policy/database/store.go",
+     "\tif scoped {\n", "\tif false && scoped {\n",
+     ".", "./tests/usecases/security/policy", "TestUC_POL_11_StandaloneManagementFollowsBoundScope"),
     ("M07-standalone-version-archive", "modules/objectversioning/blob/bridge.go",
      "if err := uow.Check(ctx, true); err != nil {", "if err := uow.Check(ctx, true); false && err != nil {",
      ".", "./modules/objectversioning/blob", "TestBlobVersioningBridgeOverwriteAndPruneCleanup"),

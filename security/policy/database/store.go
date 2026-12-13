@@ -145,34 +145,76 @@ func (s *Store) resolveExec(ctx context.Context) (queryExec, bool, error) {
 	return stdExec{db: s.DB}, false, nil
 }
 
-// readScoped runs fn on the active UOW executor. Outside a UOW on PostgreSQL it
-// opens a short read-only transaction carrying the bound (already admitted)
-// scope as the transaction-local RLS settings, so authorization reads made by
-// a transport entry policy before Within see exactly the caller's tenant under
-// FORCE RLS. Without a binding no setting is applied and tenant rows stay
-// invisible: the check fails closed.
+// readScoped runs a read on the active UOW executor, or standalone (outside a
+// UOW) as described by withExec. Authorization reads made by a transport entry
+// policy before Within, and the management reads of policy.Manager mounted
+// without a UOW, therefore see exactly the caller's tenant under FORCE RLS.
 func (s *Store) readScoped(ctx context.Context, fn func(queryExec) error) error {
+	return s.withExec(ctx, false, fn)
+}
+
+// writeScoped runs a write on the active UOW executor, or standalone in one
+// store-owned transaction (never pool autocommit) as described by withExec.
+func (s *Store) writeScoped(ctx context.Context, fn func(queryExec) error) error {
+	return s.withExec(ctx, true, fn)
+}
+
+// withExec runs fn on the active UOW executor; the UOW owns transaction, RLS
+// settings and completion. Outside a UOW on PostgreSQL with a trusted binding
+// (scope.Current, already admitted) it opens a short transaction, read-only
+// for reads, carrying the bound scope as the transaction-local RLS settings,
+// so FORCE RLS follows the binding and never the target argument. Without a
+// binding no setting is applied: the application role sees no tenant rows and
+// cannot write them (fail closed), while privileged deployment roles keep
+// their explicit policies. Standalone writes on every engine run in one
+// transaction so multi-statement operations commit atomically.
+func (s *Store) withExec(ctx context.Context, write bool, fn func(queryExec) error) error {
 	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
-	b, bound := scope.Current(ctx)
-	if inUOW || !bound || s.Dialect.Effective().Engine != dbport.EnginePostgres {
+	if inUOW {
 		return fn(exec)
 	}
-	//archguard:allow-raw-sql reason=infrastructure permission store standalone authorization read setting PostgreSQL FORCE RLS scope outside business UOW
-	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	b, bound := scope.Current(ctx)
+	scoped := bound && s.Dialect.Effective().Engine == dbport.EnginePostgres
+	if !write && !scoped {
+		return fn(exec)
+	}
+	var opts *sql.TxOptions
+	if !write {
+		opts = &sql.TxOptions{ReadOnly: true}
+	}
+	//archguard:allow-raw-sql reason=infrastructure permission store standalone operation setting PostgreSQL FORCE RLS scope outside business UOW
+	tx, err := s.DB.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.tenant_id',$1,true), set_config('app.scope_kind',$2,true), set_config('app.scope_id',$3,true)`, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
-		return err
+	if scoped {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('app.tenant_id',$1,true), set_config('app.scope_kind',$2,true), set_config('app.scope_id',$3,true)`, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
+			return err
+		}
 	}
 	if err := fn(stdExec{db: tx}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// scopedRead is readScoped for reads that return a value.
+func scopedRead[T any](ctx context.Context, s *Store, fn func(queryExec) (T, error)) (T, error) {
+	var out T
+	err := s.readScoped(ctx, func(exec queryExec) error {
+		var err error
+		out, err = fn(exec)
+		return err
+	})
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return out, nil
 }
 
 func (s *Store) now() time.Time {
@@ -250,10 +292,6 @@ func (s *Store) SetGrant(ctx context.Context, g policy.Grant) error {
 	if err := policy.ValidateGrant(g); err != nil {
 		return err
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return err
-	}
 	d := s.Dialect.Effective()
 	if g.Decision == policy.Abstain {
 		delSQL := fmt.Sprintf(
@@ -262,17 +300,21 @@ func (s *Store) SetGrant(ctx context.Context, g policy.Grant) error {
 			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 			d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 		)
-		_, err := exec.exec(ctx, delSQL, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission)
-		return err
+		return s.writeScoped(ctx, func(exec queryExec) error {
+			_, err := exec.exec(ctx, delSQL, g.Scope.TenantID, g.Scope.Kind, g.Scope.ID, string(g.Provider), g.ProviderKey, g.Permission)
+			return err
+		})
 	}
 
 	ts := dbport.TimestampParam(d, s.now())
 	upsertSQL := s.upsertGrantSQL(d)
-	_, err = exec.exec(ctx, upsertSQL,
-		g.Scope.TenantID, g.Scope.Kind, g.Scope.ID,
-		string(g.Provider), g.ProviderKey, g.Permission, g.Decision.String(), ts,
-	)
-	return err
+	return s.writeScoped(ctx, func(exec queryExec) error {
+		_, err := exec.exec(ctx, upsertSQL,
+			g.Scope.TenantID, g.Scope.Kind, g.Scope.ID,
+			string(g.Provider), g.ProviderKey, g.Permission, g.Decision.String(), ts,
+		)
+		return err
+	})
 }
 
 // ListGrants lists grants matching target scope and optional provider/key filters.
@@ -283,10 +325,19 @@ func (s *Store) ListGrants(ctx context.Context, target scope.ScopeRef, provider 
 	if provider != "" && !provider.Valid() {
 		return nil, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
+	var out []policy.Grant
+	err := s.readScoped(ctx, func(exec queryExec) error {
+		var err error
+		out, err = s.listGrantsWith(ctx, exec, target, provider, providerKey)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+func (s *Store) listGrantsWith(ctx context.Context, exec queryExec, target scope.ScopeRef, provider policy.ProviderKind, providerKey string) ([]policy.Grant, error) {
 	d := s.Dialect.Effective()
 	var conds []string
 	args := []any{target.TenantID, target.Kind, target.ID}
@@ -445,10 +496,6 @@ func (s *Store) CreateRole(ctx context.Context, r policy.Role) (policy.Role, err
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(r.Scope) != nil || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Name) == "" {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return policy.Role{}, err
-	}
 	r.ID = strings.TrimSpace(r.ID)
 	r.Name = strings.TrimSpace(r.Name)
 	now := s.now()
@@ -461,11 +508,14 @@ func (s *Store) CreateRole(ctx context.Context, r policy.Role) (policy.Role, err
 		s.rolesTable(), d.Placeholders(1, 11),
 	)
 	ts := dbport.TimestampParam(d, now)
-	if _, err := exec.exec(ctx, insSQL,
-		r.Scope.TenantID, r.Scope.Kind, r.Scope.ID,
-		r.ID, r.Name, strings.ToLower(r.Name), r.Description,
-		boolParam(d, r.IsStatic), r.Version, ts, ts,
-	); err != nil {
+	if err := s.writeScoped(ctx, func(exec queryExec) error {
+		_, err := exec.exec(ctx, insSQL,
+			r.Scope.TenantID, r.Scope.Kind, r.Scope.ID,
+			r.ID, r.Name, strings.ToLower(r.Name), r.Description,
+			boolParam(d, r.IsStatic), r.Version, ts, ts,
+		)
+		return err
+	}); err != nil {
 		if dbport.IsUniqueViolation(err) {
 			return policy.Role{}, fmt.Errorf("%w: %w", policy.ErrConflict, err)
 		}
@@ -479,13 +529,22 @@ func (s *Store) UpdateRole(ctx context.Context, r policy.Role, expectedVersion i
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(r.Scope) != nil || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Name) == "" || expectedVersion <= 0 {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
+	r.ID = strings.TrimSpace(r.ID)
+	r.Name = strings.TrimSpace(r.Name)
+	var updated policy.Role
+	err := s.writeScoped(ctx, func(exec queryExec) error {
+		var err error
+		updated, err = s.updateRoleWith(ctx, exec, r, expectedVersion)
+		return err
+	})
 	if err != nil {
 		return policy.Role{}, err
 	}
-	r.ID = strings.TrimSpace(r.ID)
-	r.Name = strings.TrimSpace(r.Name)
-	existing, err := s.GetRole(ctx, r.Scope, r.ID)
+	return updated, nil
+}
+
+func (s *Store) updateRoleWith(ctx context.Context, exec queryExec, r policy.Role, expectedVersion int64) (policy.Role, error) {
+	existing, err := s.getRoleWith(ctx, exec, r.Scope, r.ID)
 	if err != nil {
 		return policy.Role{}, err
 	}
@@ -550,16 +609,9 @@ func (s *Store) deleteRoleOp(ctx context.Context, target scope.ScopeRef, roleID 
 		}
 		return s.deleteRoleWith(ctx, exec, target, roleID, cascade)
 	}
-	//archguard:allow-raw-sql reason=infrastructure permission store atomic role deletion outside business UOW
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := s.deleteRoleWith(ctx, stdExec{db: tx}, target, roleID, cascade); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.writeScoped(ctx, func(exec queryExec) error {
+		return s.deleteRoleWith(ctx, exec, target, roleID, cascade)
+	})
 }
 
 func (s *Store) deleteRoleWith(ctx context.Context, exec queryExec, target scope.ScopeRef, roleID string, cascade bool) error {
@@ -671,10 +723,12 @@ func (s *Store) GetRole(ctx context.Context, target scope.ScopeRef, roleID strin
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return policy.Role{}, err
-	}
+	return scopedRead(ctx, s, func(exec queryExec) (policy.Role, error) {
+		return s.getRoleWith(ctx, exec, target, roleID)
+	})
+}
+
+func (s *Store) getRoleWith(ctx context.Context, exec queryExec, target scope.ScopeRef, roleID string) (policy.Role, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT tenant_id, scope_kind, scope_id, role_id, name, description, is_static, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s",
@@ -695,10 +749,12 @@ func (s *Store) GetRoleByName(ctx context.Context, target scope.ScopeRef, name s
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(name) == "" {
 		return policy.Role{}, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return policy.Role{}, err
-	}
+	return scopedRead(ctx, s, func(exec queryExec) (policy.Role, error) {
+		return s.getRoleByNameWith(ctx, exec, target, name)
+	})
+}
+
+func (s *Store) getRoleByNameWith(ctx context.Context, exec queryExec, target scope.ScopeRef, name string) (policy.Role, error) {
 	d := s.Dialect.Effective()
 	norm := strings.ToLower(strings.TrimSpace(name))
 	query := fmt.Sprintf(
@@ -720,10 +776,12 @@ func (s *Store) ListRoles(ctx context.Context, target scope.ScopeRef) ([]policy.
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
 		return nil, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return nil, err
-	}
+	return scopedRead(ctx, s, func(exec queryExec) ([]policy.Role, error) {
+		return s.listRolesWith(ctx, exec, target)
+	})
+}
+
+func (s *Store) listRolesWith(ctx context.Context, exec queryExec, target scope.ScopeRef) ([]policy.Role, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT tenant_id, scope_kind, scope_id, role_id, name, description, is_static, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY name ASC, role_id ASC",
@@ -774,24 +832,23 @@ func (s *Store) AssignRole(ctx context.Context, a policy.RoleAssignment) error {
 	if err != nil {
 		return err
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return err
-	}
-	if _, err := s.GetRole(ctx, a.Scope, a.RoleID); err != nil {
-		return err
-	}
 	d := s.Dialect.Effective()
 	query := s.assignRoleSQL(d)
-	_, err = exec.exec(ctx, query,
-		a.Scope.TenantID, a.Scope.Kind, a.Scope.ID,
-		a.Principal.Kind, a.Principal.ID, a.RoleID, origin,
-		dbport.TimestampParam(d, s.now()),
-	)
-	if err != nil {
-		if d.Engine == dbport.EngineMySQL && dbport.IsUniqueViolation(err) {
+	err = s.writeScoped(ctx, func(exec queryExec) error {
+		if _, err := s.getRoleWith(ctx, exec, a.Scope, a.RoleID); err != nil {
+			return err
+		}
+		_, err := exec.exec(ctx, query,
+			a.Scope.TenantID, a.Scope.Kind, a.Scope.ID,
+			a.Principal.Kind, a.Principal.ID, a.RoleID, origin,
+			dbport.TimestampParam(d, s.now()),
+		)
+		if err != nil && d.Engine == dbport.EngineMySQL && dbport.IsUniqueViolation(err) {
 			return nil
 		}
+		return err
+	})
+	if err != nil {
 		if isForeignKeyViolation(err) {
 			return fmt.Errorf("%w: %w", policy.ErrNotFound, err)
 		}
@@ -815,10 +872,6 @@ func (s *Store) UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef,
 	if err != nil {
 		return err
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return err
-	}
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND principal_kind = %s AND principal_id = %s AND role_id = %s AND origin = %s",
@@ -826,8 +879,10 @@ func (s *Store) UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef,
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
-	_, err = exec.exec(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, roleID, normOrigin)
-	return err
+	return s.writeScoped(ctx, func(exec queryExec) error {
+		_, err := exec.exec(ctx, query, target.TenantID, target.Kind, target.ID, principal.Kind, principal.ID, roleID, normOrigin)
+		return err
+	})
 }
 
 // SyncOriginRoles atomically replaces all role assignments owned by origin for
@@ -868,16 +923,9 @@ func (s *Store) SyncOriginRoles(ctx context.Context, target scope.ScopeRef, prin
 		}
 		return nil
 	}
-	//archguard:allow-raw-sql reason=infrastructure permission store atomic origin role sync outside business UOW
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := s.syncOriginRolesWith(ctx, stdExec{db: tx}, target, principal, normOrigin, desired); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.writeScoped(ctx, func(exec queryExec) error {
+		return s.syncOriginRolesWith(ctx, exec, target, principal, normOrigin, desired)
+	})
 }
 
 func (s *Store) syncOriginRolesWith(ctx context.Context, exec queryExec, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desired []string) error {
@@ -1047,10 +1095,12 @@ func (s *Store) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (ma
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
 		return nil, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return nil, err
-	}
+	return scopedRead(ctx, s, func(exec queryExec) (map[string]int, error) {
+		return s.roleHolderCountsWith(ctx, exec, target)
+	})
+}
+
+func (s *Store) roleHolderCountsWith(ctx context.Context, exec queryExec, target scope.ScopeRef) (map[string]int, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT role_id, COUNT(*) FROM (SELECT DISTINCT role_id, principal_kind, principal_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s) AS distinct_holders GROUP BY role_id",
@@ -1082,10 +1132,12 @@ func (s *Store) RoleHolders(ctx context.Context, target scope.ScopeRef, roleID s
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" {
 		return nil, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return nil, err
-	}
+	return scopedRead(ctx, s, func(exec queryExec) ([]scope.PrincipalRef, error) {
+		return s.roleHoldersWith(ctx, exec, target, roleID)
+	})
+}
+
+func (s *Store) roleHoldersWith(ctx context.Context, exec queryExec, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT DISTINCT principal_kind, principal_id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND role_id = %s ORDER BY principal_kind ASC, principal_id ASC",
@@ -1116,10 +1168,12 @@ func (s *Store) ListRoleAssignments(ctx context.Context, target scope.ScopeRef) 
 	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil {
 		return nil, policy.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return nil, err
-	}
+	return scopedRead(ctx, s, func(exec queryExec) ([]policy.RoleAssignment, error) {
+		return s.listRoleAssignmentsWith(ctx, exec, target)
+	})
+}
+
+func (s *Store) listRoleAssignmentsWith(ctx context.Context, exec queryExec, target scope.ScopeRef) ([]policy.RoleAssignment, error) {
 	d := s.Dialect.Effective()
 	query := fmt.Sprintf(
 		"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin, assigned_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY role_id ASC, principal_kind ASC, principal_id ASC, origin ASC",

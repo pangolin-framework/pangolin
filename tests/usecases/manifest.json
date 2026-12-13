@@ -3985,6 +3985,16 @@
     "invariants": ["INV-SECURITY"]
   },
   {
+    "id": "UC-POL-11",
+    "priority": "P0",
+    "test": "tests/usecases/security/policy.TestUC_POL_11_StandaloneManagementFollowsBoundScope",
+    "subtests": ["happy-standalone-http-management-reads-and-writes-bound-tenant", "negative-other-tenant-and-unbound-callers-see-and-write-nothing", "boundary-uow-participation-and-failed-standalone-write-leaves-no-change"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": ["A13", "A58", "SEC-002", "SEC-003"],
+    "invariants": ["INV-SECURITY"]
+  },
+  {
     "id": "UC-BLB-09",
     "priority": "P0",
     "test": "tests/usecases/platform/blob.TestUC_BLB_09_GCOverwriteAndLateUploadFailureHistories",
