@@ -99,12 +99,12 @@ python scripts/verify.py gate --commit <完整來源 SHA>
 - **測試與演練**：Unit（含 4 個可選子模組）、`-tags=integration`（`./tests/integration/{flow,uow,isolation,resilience,cli,drills,realtime}` + `./tests/database` + 真三庫 `./tests/portability`）、分程序 API／Worker E2E、CLI 兩種 Profile 生成與 Compose 啟動、官方 `@microsoft/signalr` 三 Profile 雙節點 E2E（單一 `prepare-realtime` + `e2e-realtime` 步驟），以及五項發布演練（`clean-rebuild`、`forward-upgrade`、`backup-restore`、`load-baseline`、`security-review`，詳見 [發布演練手冊](../runbooks/release.md)），最終產生單份 `release-manifest.json` 與 `profile-evidence.json`。
 - **七維度測試與覆蓋率標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：
   - **T1 單元與原始 Statement Coverage**：合併同源 Unit／Integration／插樁 E2E／CLI／Realtime E2E 的 atomic statement block 聯集，整體原始計數須達 **≥ 92.00%**，且全部手寫框架 production package 逐一須達 **≥ 90.00%**（不平均百分比、不允許必跑案例 skip）。
-  - **T2 原生模糊與不變量測試**：`release.yml` 必跑 `scripts/test_quality_gate.py --run-fuzz --fuzztime 1s`，驗證全倉 22 支 Go 原生 `Fuzz*` 目標無 panic／不變量破壞。
+  - **T2 原生模糊與不變量測試**：`release.yml` 必跑 `scripts/test_quality_gate.py --run-fuzz --fuzztime 1s`，驗證全倉 24 支 Go 原生 `Fuzz*` 目標無 panic／不變量破壞。
   - **T3 對抗式安全負向測試**：涵蓋跨租戶／跨 Scope 隔離、SQL `OR` 優先級注入、Impersonation 殘留清理、Deny 優先級、TOTP／Refresh／API Key／PubKeyAuth 濫用、Audit 竄改／CSV 注入與 Webhook SSRF。
   - **T4 屏障併發、`-race` 與故障注入**：驗證單飛取消防毒化、CAS 競態、MySQL 無死鎖併發序列／稽核雜湊鏈與 UOW 故障復原。
   - **T5 真實三資料庫跨引擎測試**：透過 `./tests/database` 與 `./tests/portability` 在真實 PostgreSQL 18.7、MySQL 8.4 與 SQLite 驗證跨引擎與對抗邊界案例。
   - **T6 契約、架構護欄、獨立文件編譯與 E2E**：整合 `contracts.py`、`tools/archguard`、`check_docs_imports.py`、三語 Docusaurus 建置／版本驗證、分程序 E2E 與 5 項發布演練。
-  - **T7 效能基準防退化**：透過 `scripts/test_quality_gate.py --run-bench` 編譯並冒煙執行全部 11 個 `Benchmark*` 套件（`-benchtime=1x`）。
+  - **T7 效能基準防退化**：透過 `scripts/test_quality_gate.py --run-bench` 編譯並冒煙執行全部 12 個 `Benchmark*` 套件（`-benchtime=1x`）。
 
 ## 4. 清理隔離環境
 
@@ -118,6 +118,6 @@ docker compose -p pangolin-verify-dev -f deploy/compose/ci.yaml down --volumes -
 ## 延伸閱讀
 
 - [倉庫目錄指南](repository-layout.md)
-- [v0.7.1 驗收證據總覽](../evidence/v0.7.1.md)
+- [v0.8.0 驗收證據總覽](../evidence/v0.8.0.md)
 - [發布演練手冊](../runbooks/release.md)與[運維手冊](../runbooks/operations.md)
 - [Root DI 開發指南](root-module-di.md)

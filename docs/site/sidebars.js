@@ -30,8 +30,8 @@ module.exports = {manual: [
     'security/authentication',
     {type: 'category', label: '內建認證模組', link: {type: 'doc', id: 'security/auth-modules/overview'}, items: [
       'security/auth-modules/accounts',
-      'security/auth-modules/oidc',
-      'security/auth-modules/api-keys',
+      {type: 'doc', id: 'security/auth-modules/oidc', className: 'pg-sidebar-updated'},
+      {type: 'doc', id: 'security/auth-modules/api-keys', className: 'pg-sidebar-updated'},
       'security/auth-modules/pubkey-auth',
       'security/auth-modules/device-login',
     ]},
@@ -58,13 +58,13 @@ module.exports = {manual: [
     'platform/distributed-locks-and-redis',
     'platform/rate-limiting',
     'platform/i18n-and-timezones',
-    'platform/blob-storage',
+    {type: 'doc', id: 'platform/blob-storage', className: 'pg-sidebar-updated'},
   ]},
   {type: 'category', label: '業務文件與工作流', items: [
     'platform/state-machine',
     'platform/serial-numbers',
     'modules/object-tags',
-    'modules/object-versioning',
+    {type: 'doc', id: 'modules/object-versioning', className: 'pg-sidebar-updated'},
     'modules/workflow-and-saga',
   ]},
   {type: 'category', label: '背景工作與維運', items: [
@@ -85,7 +85,7 @@ module.exports = {manual: [
     'reference/archguard-and-anti-patterns',
     'reference/bookstore-api',
     'reference/compatibility',
-    'reference/upgrading',
+    {type: 'doc', id: 'reference/upgrading', className: 'pg-sidebar-updated'},
     'reference/troubleshooting',
   ]},
 ]};

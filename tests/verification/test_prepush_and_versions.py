@@ -23,6 +23,8 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
         self.assertFalse(local_ci.docs_changed(["docs/evidence/v0.7.1.md", "docs/release-notes/0.7.1.md", "docs/guides/development.md"]))
         self.assertTrue(local_ci.docs_changed(["docs/site/docs/intro.md"]))
         self.assertTrue(local_ci.docs_changed(["examples/basics/main.go"]))
+        self.assertTrue(check_release_versions.is_excluded("docs/evidence/review-8aa3c5b.md", ["0.7.1"]))
+        self.assertFalse(check_release_versions.is_excluded("docs/evidence/v0.8.0.md", ["0.7.1"]))
 
     def test_prepush_allows_branch_and_main_without_local_docker_stamp(self):
         """Branch and Stage 1 `main` pushes pass immediately; heavy CI runs in GitHub Actions."""

@@ -84,3 +84,9 @@ v0.7.1（取代並 `retract v0.7.0`）新增全倉可 DI 注入統一時鐘、�
 - `kernel/clock`（零內部依賴）：雙層 `Clock`／`TimerClock` 介面、`System()`、`*Fake`（含 2099 哨兵年 `NewSentinelFake()`）與 `clock.Func`，搭配 `kernel/di`、`kernel/module.Composition.ProvideBuiltIn`、`kernel/runtime`（`Options.Clock`）與 `kernel/app`（`WithClock`、`OnReady`）自動以 Host 內建 Singleton 注入所有模組。
 - 全框架所有既有與新增時鐘注入點統一採用 `clock.Clock`／`clock.TimerClock`，且 `events/postgres`（14 處）與 `platform/jobs/postgres`（9 處）DML `now()` 全面改由注入時鐘參數化。
 - `tools/archguard` 新增 5 條反繞過規則（`EnforceClockDiscipline`／`EnforceTestClockDiscipline`）與嵌套 Go 子模組動態掃描，並由 `pangolin new` 預設啟用。
+
+v0.8.0 完成跨模組安全、交易原子性、併發圍欄與防回歸治理全面加固（詳見 [ADR16](../adr/ADR16-apikey-creator-bound-and-policy-composition.md)–[ADR20](../adr/ADR20-review-8aa3c5b-fences.md)，附加遷移 `4920001`–`4920009`）：
+- Creator-bound API Key 與穩定 Policy 組合（`4920001_apikey_authority_mode.sql`）：`modules/apikey` 雙授權模式、`NewAuthorizer`、`Store.GetForShare`、`security/scope.MembershipChecker`、`security/policy` 統一四層父權限拒絕與 `platform/jobs.Job.CredentialID`。
+- OIDC 世代／Revision／Incarnation／LinkID 實例圍欄與多來源角色所有權（`4920004`、`4920005`、`4920006`、`4920008`、`4920009`）：`CompareAndSwapProvider`、`Config.LinkTx`、`VerifyLink`、`policy.RoleAssignment.Origin` 與歷史對帳指南（[oidc-origin-reconciliation.md](oidc-origin-reconciliation.md)）。
+- Blob 硬配額帳本／硬上傳租約／晚到寫入圍欄墓碑與 ObjectVersioning 交易墓碑修剪（`4920002`、`4920003`）：`AbandonUpload`、`FinalizeOrphan`、`Replace`、`OverwriteFromStaged` 與 `objectversioning/blob.PruneCleanup` 共享引用保護。
+- PostgreSQL `FORCE RLS` 完整覆蓋與啟動檢查（`4920007_jobs_worker_enqueue.sql`）：`security/policy/database.Store` 全方法經 `withExec` 帶入可信 binding RLS、`postgres.ValidateAppRole`，以及統一驗證管線與不變量／歷史升級／定向變異防回歸治理體系（`tests/quality/invariants.json`、`scripts/regression_governance.py`、`scripts/usecase_evidence.py`、`scripts/history_regressions.py`、`scripts/regression_mutations.py`）。

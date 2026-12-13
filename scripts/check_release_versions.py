@@ -542,6 +542,8 @@ def is_excluded(rel: str, older_versions: list[str]) -> bool:
         return True
     if rel in EXCLUDED_EXACT or rel.startswith(EXCLUDED_PREFIXES):
         return True
+    if rel.startswith("docs/evidence/review-") and rel.endswith(".md"):
+        return True
     for old in older_versions:
         if rel in (f"docs/release-notes/{old}.md", f"docs/evidence/v{old}.md"):
             return True

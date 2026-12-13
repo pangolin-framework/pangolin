@@ -19,4 +19,4 @@
 
 共用 IdP／Profile fixture 位於 [internal/testkit](../internal/testkit/README.md)。Bookstore 專用 crash-worker／m1-query 在 [範例 testkit](../examples/bookstore/internal/testkit/README.md)，不散放在產品 cmd，也不供 production 使用。
 
-執行結果只寫入 `artifacts/<commit>/verify/<platform>/`，不放回 `tests/`。歷史版本驗收紀錄與 hash 保留於 [docs/evidence](../docs/evidence/v0.7.1.md)。完整操作入口見 [工具索引](../tools/README.md)。
+執行結果只寫入 `artifacts/<commit>/verify/<platform>/`，不放回 `tests/`。歷史版本驗收紀錄與 hash 保留於 [docs/evidence](../docs/evidence/v0.8.0.md)。完整操作入口見 [工具索引](../tools/README.md)。
