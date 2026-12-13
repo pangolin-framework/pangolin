@@ -115,13 +115,19 @@ type MetadataStore interface {
 	// and ClaimExpiredOrphan (UploadLeaseUntil <= now) are mutually exclusive.
 	CompleteUpload(ctx context.Context, id, uploadToken string, now, stagedExpiresAt time.Time) error
 	// AbandonUpload is called by the uploader after its Put returned. It moves
-	// the StateUploading row holding uploadToken to StateDeleting, releases its
-	// quota and records lateWriteFenceUntil in UploadLeaseUntil. An existing
-	// StateDeleting row keeps the later of its fence and lateWriteFenceUntil. A
-	// missing row returns ErrNotFound; any other state returns ErrStateConflict.
+	// the StateUploading (or unreturned StateStaged after an ambiguous
+	// CompleteUpload outcome) row holding uploadToken to StateDeleting, releases
+	// its quota once and records lateWriteFenceUntil in UploadLeaseUntil. An
+	// existing StateDeleting row keeps the later of its fence and
+	// lateWriteFenceUntil. A missing row returns ErrNotFound; any other state
+	// (such as StateCommitted or a mismatched token) returns ErrStateConflict.
 	AbandonUpload(ctx context.Context, id, uploadToken string, now, lateWriteFenceUntil time.Time) error
 	Commit(ctx context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (Object, error)
 	Get(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, bool, error)
+	// MarkDeleting transitions an owned StateStaged or StateCommitted row into
+	// StateDeleting (or returns an already-deleting row idempotently without
+	// clearing its late-write fence). In-flight StateUploading rows are rejected
+	// with ErrStateConflict so active upload leases cannot be stripped early.
 	MarkDeleting(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (Object, error)
 	// MarkDeletingIfCommitted atomically transitions a StateCommitted row to
 	// StateDeleting, returning ErrStateConflict if the row is no longer committed.
@@ -132,6 +138,13 @@ type MetadataStore interface {
 	// lateWriteFenceUntil in UploadLeaseUntil: its uploader may still land bytes,
 	// so the tombstone must outlive that window. Staged rows get no fence.
 	ClaimExpiredOrphan(ctx context.Context, id string, now, lateWriteFenceUntil time.Time) (bool, error)
+	// FinalizeOrphan atomically removes a StateDeleting tombstone only when its
+	// current late-write fence still equals observedFence and is absent or <= now.
+	// If a concurrent AbandonUpload extended the fence, FinalizeOrphan leaves the
+	// tombstone intact and returns (false, nil) for the next sweep.
+	FinalizeOrphan(ctx context.Context, id string, observedFence *time.Time, now time.Time) (bool, error)
+	// DeleteRecord removes an unfenced StateDeleting record (UploadLeaseUntil == nil).
+	// Fenced tombstones must be removed through FinalizeOrphan after fence expiry.
 	DeleteRecord(ctx context.Context, id string) error
 	// ListOrphans returns expired staged/uploading rows and StateDeleting rows
 	// whose late-write fence (UploadLeaseUntil) is absent or <= now.
@@ -315,6 +328,9 @@ func (r *Registry) Register(cfg ContainerConfig) error {
 	return nil
 }
 
+// OverwritePolicy returns the optional OverwritePolicy configured on r.
+func (r *Registry) OverwritePolicy() OverwritePolicy { return r.overwritePolicy }
+
 // Container returns a handle for containerName. If containerName was not
 // explicitly registered, it resolves through the default fallback container
 // using defaultProvider and MultiTenant=true.
@@ -386,6 +402,7 @@ func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, err
 			continue
 		}
 		fenced := false
+		observedFence := obj.UploadLeaseUntil
 		if obj.State == StateStaged || obj.State == StateUploading {
 			// An expired upload may belong to a crashed or partitioned uploader
 			// whose Put can still land. Keep its tombstone until that window ends.
@@ -400,6 +417,7 @@ func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, err
 				// claimed it; never delete physical bytes.
 				continue
 			}
+			observedFence = nil
 		}
 		if err := c.provider.Delete(ctx, obj.StorageKey); err != nil && !errors.Is(err, ErrNotFound) {
 			rep.Failed++
@@ -411,11 +429,14 @@ func (r *Registry) CollectOrphans(ctx context.Context, limit int) (GCReport, err
 			rep.Fenced++
 			continue
 		}
-		if err := r.store.DeleteRecord(ctx, obj.ID); err != nil {
+		deleted, err := r.store.FinalizeOrphan(ctx, obj.ID, observedFence, now)
+		if err != nil {
 			rep.Failed++
 			continue
 		}
-		rep.Deleted++
+		if deleted {
+			rep.Deleted++
+		}
 	}
 	return rep, nil
 }
@@ -628,6 +649,12 @@ func (c *Container) cleanupUpload(ctx context.Context, obj Object, putUnknown bo
 		fence = now.Add(c.cfg.effectiveUploadLease())
 	}
 	abandonErr := c.registry.store.AbandonUpload(ctx, obj.ID, obj.UploadToken, now, fence)
+	if abandonErr != nil && !errors.Is(abandonErr, ErrNotFound) {
+		// Ownership of destructive cleanup could not be confirmed (for example,
+		// CompleteUpload committed and another writer already promoted the row,
+		// or the metadata store is unreachable). Leave bytes for reconciliation.
+		return abandonErr
+	}
 	delErr := c.provider.Delete(ctx, obj.StorageKey)
 	if errors.Is(delErr, ErrNotFound) {
 		delErr = nil
@@ -644,14 +671,12 @@ func (c *Container) cleanupUpload(ctx context.Context, obj Object, putUnknown bo
 		}
 		return errors.Join(delErr, c.registry.store.ReserveAndInsertUploading(ctx, obj, -1))
 	}
-	if abandonErr != nil {
-		return errors.Join(abandonErr, delErr)
-	}
 	if delErr != nil || putUnknown {
 		// The durable StateDeleting tombstone stays for the next GC sweep.
 		return delErr
 	}
-	return c.registry.store.DeleteRecord(ctx, obj.ID)
+	_, finErr := c.registry.store.FinalizeOrphan(ctx, obj.ID, &fence, fence)
+	return finErr
 }
 
 // Commit executes Phase 2 of two-phase upload (typically inside a business UOW):
@@ -798,8 +823,9 @@ func (c *Container) overwriteStaged(ctx context.Context, tenantID, scopeKind, sc
 }
 
 // DeleteRecord removes the metadata record for id owned by the active scope
-// (used after external physical cleanup such as modules/objectversioning/blob
-// PruneCleanup so tenant quota is properly reclaimed). Returns nil if absent.
+// once physical bytes have been removed and no active upload lease or
+// late-write fence remains. Returns nil if absent, or ErrStateConflict if id
+// is still uploading or protected by an unexpired late-write fence.
 func (c *Container) DeleteRecord(ctx context.Context, id string) error {
 	if ctx == nil || strings.TrimSpace(id) == "" {
 		return ErrInvalid
@@ -808,11 +834,26 @@ func (c *Container) DeleteRecord(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := c.registry.store.MarkDeleting(ctx, id, c.cfg.Name, tenantID, scopeKind, scopeID); err != nil {
+	marked, err := c.registry.store.MarkDeleting(ctx, id, c.cfg.Name, tenantID, scopeKind, scopeID)
+	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil
 		}
 		return err
+	}
+	if marked.UploadLeaseUntil != nil {
+		now := c.registry.now().UTC()
+		if marked.UploadLeaseUntil.UTC().After(now) {
+			return ErrStateConflict
+		}
+		deleted, err := c.registry.store.FinalizeOrphan(ctx, id, marked.UploadLeaseUntil, now)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return ErrStateConflict
+		}
+		return nil
 	}
 	return c.registry.store.DeleteRecord(ctx, id)
 }
@@ -955,7 +996,6 @@ func (m *MemoryMetadataStore) CompleteUpload(_ context.Context, id, uploadToken 
 	}
 	exp := stagedExpiresAt.UTC()
 	obj.State = StateStaged
-	obj.UploadToken = ""
 	obj.UploadLeaseUntil = nil
 	obj.ExpiresAt = &exp
 	m.objects[id] = obj
@@ -974,7 +1014,7 @@ func (m *MemoryMetadataStore) AbandonUpload(_ context.Context, id, uploadToken s
 	}
 	fence := lateWriteFenceUntil.UTC()
 	switch {
-	case obj.State == StateUploading && obj.UploadToken == uploadToken:
+	case (obj.State == StateUploading || obj.State == StateStaged) && obj.UploadToken == uploadToken:
 		obj.State, obj.UploadToken, obj.UploadLeaseUntil = StateDeleting, "", &fence
 	case obj.State == StateDeleting:
 		if obj.UploadLeaseUntil == nil || obj.UploadLeaseUntil.Before(fence) {
@@ -1000,9 +1040,10 @@ func (m *MemoryMetadataStore) Replace(_ context.Context, old, staged Object, pre
 	}
 	if !preserve {
 		a.State = StateDeleting
+		a.UploadToken = ""
 		m.objects[a.ID] = a
 	}
-	b.State, b.ExpiresAt, b.CommittedAt = StateCommitted, nil, &now
+	b.State, b.UploadToken, b.ExpiresAt, b.CommittedAt = StateCommitted, "", nil, &now
 	m.objects[b.ID] = b
 	return b, nil
 }
@@ -1019,6 +1060,7 @@ func (m *MemoryMetadataStore) Commit(_ context.Context, id, container, tenantID,
 		return Object{}, ErrStateConflict
 	}
 	obj.State = StateCommitted
+	obj.UploadToken = ""
 	obj.ExpiresAt = nil
 	obj.CommittedAt = &nowUTC
 	m.objects[id] = obj
@@ -1045,6 +1087,9 @@ func (m *MemoryMetadataStore) MarkDeleting(_ context.Context, id, container, ten
 	if obj.State == StateDeleting {
 		// Same as the SQL stores: never clear an existing late-write fence.
 		return obj, nil
+	}
+	if obj.State != StateStaged && obj.State != StateCommitted {
+		return Object{}, ErrStateConflict
 	}
 	obj.State = StateDeleting
 	obj.UploadToken = ""
@@ -1103,10 +1148,35 @@ func (m *MemoryMetadataStore) ClaimExpiredOrphan(_ context.Context, id string, n
 	return true, nil
 }
 
+func (m *MemoryMetadataStore) FinalizeOrphan(_ context.Context, id string, observedFence *time.Time, now time.Time) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, ErrInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[id]
+	if !ok || obj.State != StateDeleting {
+		return false, nil
+	}
+	nowUTC := now.UTC()
+	if observedFence == nil {
+		if obj.UploadLeaseUntil != nil {
+			return false, nil
+		}
+	} else {
+		obsUTC := observedFence.UTC()
+		if obj.UploadLeaseUntil == nil || !obj.UploadLeaseUntil.UTC().Equal(obsUTC) || obj.UploadLeaseUntil.UTC().After(nowUTC) {
+			return false, nil
+		}
+	}
+	delete(m.objects, id)
+	return true, nil
+}
+
 func (m *MemoryMetadataStore) DeleteRecord(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if obj, ok := m.objects[id]; ok && obj.State == StateDeleting {
+	if obj, ok := m.objects[id]; ok && obj.State == StateDeleting && obj.UploadLeaseUntil == nil {
 		delete(m.objects, id)
 	}
 	return nil

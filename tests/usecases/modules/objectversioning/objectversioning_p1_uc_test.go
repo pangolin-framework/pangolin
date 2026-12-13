@@ -16,18 +16,21 @@ import (
 	ovhttp "github.com/pangolin-framework/pangolin/modules/objectversioning/http"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	pblob "github.com/pangolin-framework/pangolin/platform/blob"
+	blobdb "github.com/pangolin-framework/pangolin/platform/blob/database"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
-func p1SetupOV(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*objectversioning.Service, uow.UnitOfWorkManager, *ucharness.Actors) {
+func p1SetupOV(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, extra ...ucharness.MigrationSource) (*objectversioning.Service, uow.UnitOfWorkManager, *ucharness.Actors) {
 	t.Helper()
-	ucharness.Migrate(t, env,
+	sources := []ucharness.MigrationSource{
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.ObjectVersioningMigration(env.Engine),
-	)
+	}
+	sources = append(sources, extra...)
+	ucharness.Migrate(t, env, sources...)
 	st, err := ovdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("ovdb.NewStore: %v", err)
@@ -139,7 +142,7 @@ func TestUC_VER_06_PruneCallsOnPrunedHookAndHandlesHookError(t *testing.T) {
 func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		clk := ucharness.NewDefaultClock()
-		ovSvc, mgr, actors := p1SetupOV(t, env, clk)
+		ovSvc, mgr, actors := p1SetupOV(t, env, clk, ucharness.BlobMigration(env.Engine))
 		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 
 		hook, err := ovblob.NewOverwriteHook(ovSvc)
@@ -147,11 +150,18 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 			t.Fatalf("ovblob.NewOverwriteHook: %v", err)
 		}
 		memProv := pblob.NewMemoryProvider()
-		memMeta := pblob.NewMemoryMetadataStore()
+		appBlobStore, err := blobdb.NewStore(env.AppDB, env.Dialect)
+		if err != nil {
+			t.Fatalf("blobdb.NewStore(AppDB): %v", err)
+		}
+		workerBlobStore, err := blobdb.NewStore(env.WorkerDB, env.Dialect)
+		if err != nil {
+			t.Fatalf("blobdb.NewStore(WorkerDB): %v", err)
+		}
 		quotaLimit := int64(27)
 		reg, err := pblob.NewRegistry(
 			memProv,
-			memMeta,
+			appBlobStore,
 			pblob.WithClock(clk),
 			pblob.WithOverwritePolicy(hook),
 			pblob.WithQuotaChecker(func(_ context.Context, _ string, _ string) (int64, error) {
@@ -163,6 +173,13 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 		}
 		if err := reg.Register(pblob.ContainerConfig{Name: "docs", QuotaFeature: "storage_bytes"}); err != nil {
 			t.Fatalf("reg.Register: %v", err)
+		}
+		gcReg, err := pblob.NewRegistry(memProv, workerBlobStore, pblob.WithClock(clk))
+		if err != nil {
+			t.Fatalf("pblob.NewRegistry(worker): %v", err)
+		}
+		if err := gcReg.Register(pblob.ContainerConfig{Name: "docs"}); err != nil {
+			t.Fatalf("gcReg.Register: %v", err)
 		}
 		c, err := reg.Container("docs")
 		if err != nil {
@@ -178,7 +195,9 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 		if err != nil {
 			t.Fatalf("Stage v1: %v", err)
 		}
-		o1, err := c.Commit(alphaCtx, s1.ID)
+		o1, err := ucharness.InCommand(mgr, alphaCtx, func(work context.Context) (pblob.Object, error) {
+			return c.Commit(work, s1.ID)
+		})
 		if err != nil {
 			t.Fatalf("Commit v1: %v", err)
 		}
@@ -226,20 +245,23 @@ func TestUC_VER_09_BlobBridgePreservesHistoryOnOverwriteAndReclaimsOnPrune(t *te
 			if err != nil || rep.Pruned != 1 || rep.Failed != 0 {
 				t.Fatalf("Prune = (%+v, %v), want Pruned=1 Failed=0", rep, err)
 			}
-			if exists, _ := memProv.Exists(alphaCtx, o1.StorageKey); exists {
-				t.Fatal("expected pruned v1 physical blob to be deleted")
-			}
-			if exists, _ := memProv.Exists(alphaCtx, o2.StorageKey); !exists {
-				t.Fatal("expected retained v2 physical blob to remain")
-			}
 			after, err := c.Usage(alphaCtx)
 			if err != nil || after.ObjectCount != 2 || after.CommittedBytes != 18 {
 				t.Fatalf("Usage after prune = (%+v, %v), want 2 objs / 18 bytes", after, err)
 			}
-
-			// Reclaimed quota now permits staging a new 9-byte file.
+			// Reclaimed quota immediately permits staging a new 9-byte file, and
+			// post-commit worker CollectOrphans removes the physical bytes.
 			if _, err := c.Stage(alphaCtx, "extra.pdf", "application/pdf", strings.NewReader("new-bytes")); err != nil {
 				t.Fatalf("expected Stage to succeed after quota reclaim: %v", err)
+			}
+			if gcRep, err := gcReg.CollectOrphans(context.Background(), 10); err != nil || gcRep.Deleted != 1 {
+				t.Fatalf("worker CollectOrphans = (%+v, %v), want Deleted=1", gcRep, err)
+			}
+			if exists, _ := memProv.Exists(alphaCtx, o1.StorageKey); exists {
+				t.Fatal("expected pruned v1 physical blob to be deleted by worker GC")
+			}
+			if exists, _ := memProv.Exists(alphaCtx, o2.StorageKey); !exists {
+				t.Fatal("expected retained v2 physical blob to remain")
 			}
 		})
 
@@ -414,5 +436,292 @@ func TestUC_VER_10_HTTPEndpointsAndPinRoutes(t *testing.T) {
 		if rec := call(alphaCtx, http.MethodPost, "/object-versions/doc/d1/commit", `{bad`); rec.Code != http.StatusBadRequest {
 			t.Fatalf("bad json status=%d, want 400", rec.Code)
 		}
+	})
+}
+
+type flakyDeleteProvider struct {
+	*pblob.MemoryProvider
+	failDelete bool
+}
+
+func (p *flakyDeleteProvider) Delete(ctx context.Context, key string) error {
+	if p.failDelete {
+		return errors.New("storage provider transient outage")
+	}
+	return p.MemoryProvider.Delete(ctx, key)
+}
+
+type flakyFinalizeStore struct {
+	pblob.MetadataStore
+	failFinalize bool
+}
+
+func (s *flakyFinalizeStore) FinalizeOrphan(ctx context.Context, id string, observedFence *time.Time, now time.Time) (bool, error) {
+	if s.failFinalize {
+		return false, errors.New("metadata finalize transient outage")
+	}
+	return s.MetadataStore.FinalizeOrphan(ctx, id, observedFence, now)
+}
+
+func TestUC_VER_11_BlobBridgePruneRollbackRetryAndSharedReferenceSafety(t *testing.T) {
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		clk := ucharness.NewDefaultClock()
+		ovSvc, _, actors := p1SetupOV(t, env, clk, ucharness.BlobMigration(env.Engine))
+		faultRes := ucharness.NewFaultResource(env.Resource)
+		faultEnv := *env
+		faultEnv.Resource = faultRes
+		mgr := faultEnv.NewUOW()
+		alphaCtx := actors.AsUser(t, "t-alpha", "alice")
+
+		hook, err := ovblob.NewOverwriteHook(ovSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prov := &flakyDeleteProvider{MemoryProvider: pblob.NewMemoryProvider()}
+		appBlobStore, err := blobdb.NewStore(env.AppDB, env.Dialect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		workerBlobStore, err := blobdb.NewStore(env.WorkerDB, env.Dialect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg, err := pblob.NewRegistry(
+			prov,
+			appBlobStore,
+			pblob.WithClock(clk),
+			pblob.WithOverwritePolicy(hook),
+			pblob.WithQuotaChecker(func(_ context.Context, _ string, _ string) (int64, error) { return 100, nil }),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Register(pblob.ContainerConfig{Name: "docs", QuotaFeature: "storage_bytes"}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := reg.Container("docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		objectsTbl := env.Observer.Table("pangolin_blob", "objects")
+		quotasTbl := env.Observer.Table("pangolin_blob", "quotas")
+		versionsTbl := env.Observer.Table("pangolin_objectversioning", "versions")
+		p1 := env.Observer.Placeholder(1)
+		reservedQuota := func() int64 {
+			var q int64
+			if err := env.Observer.Row("SELECT COALESCE(SUM(reserved_bytes), 0) FROM " + quotasTbl).Scan(&q); err != nil {
+				t.Fatalf("observer quota: %v", err)
+			}
+			return q
+		}
+		stageAndCommit := func(logical, body string) pblob.Object {
+			st, err := c.Stage(alphaCtx, logical, "application/pdf", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("Stage(%s): %v", logical, err)
+			}
+			out, err := ucharness.InCommand(mgr, alphaCtx, func(work context.Context) (pblob.Object, error) {
+				return c.Commit(work, st.ID)
+			})
+			if err != nil {
+				t.Fatalf("Commit(%s): %v", logical, err)
+			}
+			return out
+		}
+		overwriteWith := func(logical, existingID, body string) pblob.Object {
+			st, err := c.Stage(alphaCtx, logical, "application/pdf", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("Stage overwrite(%s): %v", logical, err)
+			}
+			out, err := ucharness.InCommand(mgr, alphaCtx, func(work context.Context) (pblob.Object, error) {
+				return c.OverwriteFromStaged(work, existingID, st.ID)
+			})
+			if err != nil {
+				t.Fatalf("OverwriteFromStaged(%s): %v", logical, err)
+			}
+			return out
+		}
+
+		t.Run("negative-outer-rollback-and-hook-error-preserve-version-metadata-quota-and-bytes", func(t *testing.T) {
+			o1 := stageAndCommit("rb.pdf", "rb-v1-data") // 10 bytes
+			o2 := overwriteWith("rb.pdf", o1.ID, "rb-v2-data")
+			_ = overwriteWith("rb.pdf", o2.ID, "rb-v3-data")
+			objID, _ := ovblob.ObjectID("docs", "rb.pdf")
+			beforeQuota := reservedQuota()
+
+			// 1. Explicit outer business rollback after PruneCleanup.
+			abortErr := errors.New("outer-abort")
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				if _, perr := ovSvc.Prune(work, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(reg)); perr != nil {
+					return perr
+				}
+				return abortErr
+			})
+			if !errors.Is(err, abortErr) {
+				t.Fatalf("outer rollback err = %v, want abortErr", err)
+			}
+
+			// 2. CommitUnknown where underlying DB transaction rolled back.
+			faultRes.InjectCommitUnknownOutcome(false)
+			err = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, perr := ovSvc.Prune(work, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(reg))
+				return perr
+			})
+			faultRes.InjectCommitUnknown(false)
+			if !errors.Is(err, uow.ErrCommitUnknown) {
+				t.Fatalf("commit unknown err = %v, want ErrCommitUnknown", err)
+			}
+
+			// 3. Hook failure inside UOW marks UOW rollback-only even though Service.Prune catches hook errors.
+			regMissingSvc, _ := pblob.NewRegistry(prov, appBlobStore, pblob.WithClock(clk))
+			err = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, perr := ovSvc.Prune(work, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(regMissingSvc))
+				return perr
+			})
+			if !errors.Is(err, uow.ErrRollbackOnly) {
+				t.Fatalf("hook failure inside UOW = %v, want ErrRollbackOnly", err)
+			}
+
+			if env.Observer.Count(t, versionsTbl, "object_id="+p1, objID) != 2 {
+				t.Fatal("rolled-back prune deleted version rows")
+			}
+			if env.Observer.Count(t, objectsTbl, "id="+p1+" AND state='committed'", o1.ID) != 1 {
+				t.Fatal("rolled-back prune mutated o1 state")
+			}
+			if exists, _ := prov.Exists(alphaCtx, o1.StorageKey); !exists {
+				t.Fatal("rolled-back prune deleted o1 physical bytes before commit")
+			}
+			if got := reservedQuota(); got != beforeQuota {
+				t.Fatalf("quota changed across rollbacks: got %d want %d", got, beforeQuota)
+			}
+		})
+
+		t.Run("happy-commit-and-unknown-commit-reclaim-via-worker-retry-and-restart", func(t *testing.T) {
+			o1 := stageAndCommit("retry.pdf", "rt-v1-data") // 10 bytes
+			o2 := overwriteWith("retry.pdf", o1.ID, "rt-v2-data")
+			_ = overwriteWith("retry.pdf", o2.ID, "rt-v3-data")
+			objID, _ := ovblob.ObjectID("docs", "retry.pdf")
+			beforeQuota := reservedQuota()
+
+			// CommitUnknown where underlying transaction ACTUALLY COMMITTED:
+			// version deletion and durable StateDeleting tombstone commit together!
+			faultRes.InjectCommitUnknownOutcome(true)
+			err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				_, perr := ovSvc.Prune(work, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(reg))
+				return perr
+			})
+			faultRes.InjectCommitUnknown(false)
+			if !errors.Is(err, uow.ErrCommitUnknown) {
+				t.Fatalf("committed unknown err = %v, want ErrCommitUnknown", err)
+			}
+			if env.Observer.Count(t, versionsTbl, "object_id="+p1, objID) != 1 {
+				t.Fatal("committed prune did not delete old version")
+			}
+			if env.Observer.Count(t, objectsTbl, "id="+p1+" AND state='deleting'", o1.ID) != 1 {
+				t.Fatal("committed prune did not persist StateDeleting tombstone")
+			}
+			if got := reservedQuota(); got != beforeQuota-10 {
+				t.Fatalf("quota after prune commit = %d, want %d", got, beforeQuota-10)
+			}
+			if exists, _ := prov.Exists(alphaCtx, o1.StorageKey); !exists {
+				t.Fatal("physical bytes removed before worker sweep")
+			}
+
+			// Worker #1 experiences Provider.Delete failure, then DB FinalizeOrphan failure.
+			flakyMeta := &flakyFinalizeStore{MetadataStore: workerBlobStore}
+			worker1, err := pblob.NewRegistry(prov, flakyMeta, pblob.WithClock(clk))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = worker1.Register(pblob.ContainerConfig{Name: "docs"})
+
+			prov.failDelete = true
+			if rep, err := worker1.CollectOrphans(context.Background(), 10); err != nil || rep.Failed != 1 || rep.Deleted != 0 {
+				t.Fatalf("worker1 provider failure = %+v %v", rep, err)
+			}
+			prov.failDelete = false
+			flakyMeta.failFinalize = true
+			if rep, err := worker1.CollectOrphans(context.Background(), 10); err != nil || rep.Failed != 1 || rep.Deleted != 0 {
+				t.Fatalf("worker1 finalize failure = %+v %v", rep, err)
+			}
+			if env.Observer.Count(t, objectsTbl, "id="+p1+" AND state='deleting'", o1.ID) != 1 {
+				t.Fatal("tombstone lost after finalize failure")
+			}
+
+			// Simulate worker crash/restart: brand-new worker Registry finishes reconciliation cleanly.
+			worker2, err := pblob.NewRegistry(prov, workerBlobStore, pblob.WithClock(clk))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = worker2.Register(pblob.ContainerConfig{Name: "docs"})
+			if rep, err := worker2.CollectOrphans(context.Background(), 10); err != nil || rep.Deleted != 1 || rep.Failed != 0 {
+				t.Fatalf("restarted worker2 sweep = %+v %v", rep, err)
+			}
+			if exists, _ := prov.Exists(alphaCtx, o1.StorageKey); exists {
+				t.Fatal("o1 physical bytes survived restarted worker sweep")
+			}
+			if env.Observer.Count(t, objectsTbl, "id="+p1, o1.ID) != 0 {
+				t.Fatal("o1 tombstone survived restarted worker sweep")
+			}
+			// Quota released exactly once across commit + 3 worker sweeps!
+			if got := reservedQuota(); got != beforeQuota-10 {
+				t.Fatalf("quota double-released across worker retries: got %d want %d", got, beforeQuota-10)
+			}
+		})
+
+		t.Run("boundary-restored-version-sharing-blob-reference-protected-across-prune-and-gc", func(t *testing.T) {
+			o1 := stageAndCommit("shared.pdf", "sh-v1-data") // 10 bytes
+			o2 := overwriteWith("shared.pdf", o1.ID, "sh-v2-data")
+			_ = overwriteWith("shared.pdf", o2.ID, "sh-v3-data")
+			objID, _ := ovblob.ObjectID("docs", "shared.pdf")
+			beforeQuota := reservedQuota()
+
+			list, err := ucharness.InQuery(mgr, alphaCtx, func(q context.Context) ([]objectversioning.Version, error) {
+				return ovSvc.List(q, ovblob.ObjectTypeBlob, objID)
+			})
+			if err != nil || len(list) != 2 {
+				t.Fatalf("List = %d %v", len(list), err)
+			}
+			oldestV1 := list[len(list)-1] // archives o1
+
+			// Restore oldestV1 (creating latest v3 pointing to o1), then Prune KeepLast(1):
+			// both old v1 (o1) and v2 (o2) are pruned, but o1 is still referenced by v3!
+			err = mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				if _, err := ovSvc.Restore(work, objectversioning.RestoreRequest{
+					ObjectType:      ovblob.ObjectTypeBlob,
+					ObjectID:        objID,
+					TargetVersionID: oldestV1.ID,
+					Note:            "restore v1",
+				}); err != nil {
+					return err
+				}
+				rep, err := ovSvc.Prune(work, ovblob.ObjectTypeBlob, objID, objectversioning.KeepLast(1), ovblob.PruneCleanup(reg))
+				if err != nil || rep.Pruned != 2 || rep.Failed != 0 {
+					t.Fatalf("Prune after Restore = %+v %v, want Pruned=2 Failed=0", rep, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("Restore+Prune: %v", err)
+			}
+
+			worker, _ := pblob.NewRegistry(prov, workerBlobStore, pblob.WithClock(clk))
+			_ = worker.Register(pblob.ContainerConfig{Name: "docs"})
+			if rep, err := worker.CollectOrphans(context.Background(), 10); err != nil || rep.Deleted != 1 {
+				t.Fatalf("worker GC after shared-ref prune = %+v %v, want Deleted=1 (only o2)", rep, err)
+			}
+			if exists, _ := prov.Exists(alphaCtx, o2.StorageKey); exists {
+				t.Fatal("unreferenced o2 bytes survived GC")
+			}
+			if exists, _ := prov.Exists(alphaCtx, o1.StorageKey); !exists {
+				t.Fatal("shared o1 physical bytes deleted while still referenced by restored latest version")
+			}
+			if env.Observer.Count(t, objectsTbl, "id="+p1+" AND state='committed'", o1.ID) != 1 {
+				t.Fatal("shared o1 metadata no longer committed")
+			}
+			if got := reservedQuota(); got != beforeQuota-10 {
+				t.Fatalf("quota after shared-ref prune = %d, want %d", got, beforeQuota-10)
+			}
+		})
 	})
 }

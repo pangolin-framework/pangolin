@@ -683,16 +683,20 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := oidcStore.GetLink(txCtx, "t1", "idp-mem", 1, "s-uow"); err != nil {
+		gotLink, err := oidcStore.GetLink(txCtx, "t1", "idp-mem", 1, "s-uow")
+		if err != nil {
 			return err
 		}
-		if err := oidcStore.UpdateLinkSyncedRoles(txCtx, "t1", "idp-mem", 1, "s-uow", []string{"r1"}); err != nil {
+		if err := oidcStore.UpdateLinkSyncedRoles(txCtx, gotLink, []string{"r1"}); err != nil {
+			return err
+		}
+		if err := oidcStore.VerifyLink(txCtx, gotLink); err != nil {
 			return err
 		}
 		if links, err := oidcStore.ListAccountLinks(txCtx, "t1", acc.ID); err != nil || len(links) != 1 {
 			t.Fatalf("ListAccountLinks in UOW = (%d, %v)", len(links), err)
 		}
-		if err := oidcStore.DeleteLink(txCtx, "t1", "idp-mem", 1, "s-uow"); err != nil {
+		if err := oidcStore.DeleteLink(txCtx, gotLink); err != nil {
 			return err
 		}
 		if err := oidcStore.DeleteProvider(txCtx, "t1", "idp-mem"); err != nil {
@@ -731,13 +735,16 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 	if err := oidcStore.CreateLink(cCtx, oidc.ExternalLink{TenantID: "t1", ProviderID: "c", ExternalSubject: "s", AccountID: acc.ID}); err == nil {
 		t.Fatal("CreateLink canceled must fail")
 	}
-	if err := oidcStore.UpdateLinkSyncedRoles(cCtx, "t1", "c", 1, "s", nil); err == nil {
+	if err := oidcStore.UpdateLinkSyncedRoles(cCtx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "c", ProviderGeneration: 1, ExternalSubject: "s", AccountID: acc.ID}, nil); err == nil {
 		t.Fatal("UpdateLinkSyncedRoles canceled must fail")
+	}
+	if err := oidcStore.VerifyLink(cCtx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "c", ProviderGeneration: 1, ExternalSubject: "s", AccountID: acc.ID}); err == nil {
+		t.Fatal("VerifyLink canceled must fail")
 	}
 	if _, err := oidcStore.ListAccountLinks(cCtx, "t1", acc.ID); err == nil {
 		t.Fatal("ListAccountLinks canceled must fail")
 	}
-	if err := oidcStore.DeleteLink(cCtx, "t1", "c", 1, "s"); err == nil {
+	if err := oidcStore.DeleteLink(cCtx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "c", ProviderGeneration: 1, ExternalSubject: "s", AccountID: acc.ID}); err == nil {
 		t.Fatal("DeleteLink canceled must fail")
 	}
 }

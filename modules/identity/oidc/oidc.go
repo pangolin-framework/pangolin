@@ -100,7 +100,10 @@ type ProviderConfig struct {
 
 // ExternalLink maps one external IdP subject within an immutable
 // (provider_id, provider_generation, issuer_url) namespace to a panGOlin account.
+// LinkID is an immutable random identity generated when the link row is created
+// and never reused if the natural key is unbound and re-bound.
 type ExternalLink struct {
+	LinkID             string    `json:"link_id"`
 	TenantID           string    `json:"tenant_id"`
 	ProviderID         string    `json:"provider_id"`
 	ProviderGeneration int64     `json:"provider_generation,omitempty"`
@@ -110,6 +113,23 @@ type ExternalLink struct {
 	Email              string    `json:"email,omitempty"`
 	SyncedRoles        []string  `json:"synced_roles,omitempty"`
 	LinkedAt           time.Time `json:"linked_at"`
+}
+
+// RoleOrigin returns the policy role origin owned exclusively by this link
+// instance. Historical rows upgraded from pre-4920009 schemas carry a
+// "legacy_" LinkID prefix and retain LinkRoleOrigin(ProviderID,
+// ProviderGeneration, ExternalSubject) so reconciled grants continue to sync
+// and revoke cleanly; all newly created links bind their origin to LinkID so
+// stale callbacks or compensations from an unbound link can never touch a
+// re-linked account's grants.
+func (l ExternalLink) RoleOrigin() string {
+	base := LinkRoleOrigin(l.ProviderID, l.ProviderGeneration, l.ExternalSubject)
+	id := strings.TrimSpace(l.LinkID)
+	if id == "" || strings.HasPrefix(id, "legacy_") {
+		return base
+	}
+	linkHash := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("%s:l:%x", base, linkHash[:12])
 }
 
 // Store persists dynamic OIDC providers and account external links.
@@ -130,12 +150,22 @@ type Store interface {
 
 	GetLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) (ExternalLink, error)
 	CreateLink(ctx context.Context, link ExternalLink) error
-	// UpdateLinkSyncedRoles records roles on an existing link and is the link
-	// fence of role sync: it returns ErrLinkNotFound when the link is gone,
-	// judged by a current (locking) read inside a transaction.
-	UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID string, generation int64, subject string, roles []string) error
+	// VerifyLink locks (inside a transaction) and verifies that the exact link
+	// instance (TenantID, ProviderID, ProviderGeneration, ExternalSubject,
+	// LinkID, AccountID) still exists, returning ErrLinkNotFound when unbound or
+	// replaced by a newer link instance.
+	VerifyLink(ctx context.Context, link ExternalLink) error
+	// UpdateLinkSyncedRoles records roles on the exact link instance (matching
+	// TenantID, ProviderID, ProviderGeneration, ExternalSubject, LinkID, and
+	// AccountID) and is the link fence of role sync: it returns ErrLinkNotFound
+	// when that exact link instance is gone, judged by a current (locking) read
+	// inside a transaction.
+	UpdateLinkSyncedRoles(ctx context.Context, link ExternalLink, roles []string) error
 	ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error)
-	DeleteLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) error
+	// DeleteLink deletes the exact link instance (matching TenantID, ProviderID,
+	// ProviderGeneration, ExternalSubject, LinkID, and AccountID), returning
+	// ErrLinkNotFound if that exact link instance no longer exists.
+	DeleteLink(ctx context.Context, link ExternalLink) error
 }
 
 // AuthStartResult carries the authorization redirect URL and CSRF state token.
@@ -918,21 +948,25 @@ func (s *Service) deleteAccountLinkAndRevokeRoles(ctx context.Context, tenantID,
 	if link.AccountID != accountID {
 		return scope.ErrDenied
 	}
+	origin := link.RoleOrigin()
 	revoke := func() error {
 		if s.cfg.RoleStore == nil {
 			return nil
 		}
 		tenantScope := scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID}
 		principal := scope.PrincipalRef{Kind: "user", ID: accountID}
-		return s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, LinkRoleOrigin(link.ProviderID, link.ProviderGeneration, link.ExternalSubject), nil)
+		return s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, origin, nil)
 	}
 	if err := revoke(); err != nil {
-		return err
+		return uow.Fail(ctx, err)
 	}
-	if err := s.cfg.Store.DeleteLink(ctx, tenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject); err != nil {
-		return err
+	if err := s.cfg.Store.DeleteLink(ctx, link); err != nil {
+		return uow.Fail(ctx, err)
 	}
-	return revoke()
+	if err := revoke(); err != nil {
+		return uow.Fail(ctx, err)
+	}
+	return nil
 }
 
 // linkSection runs fn as one link/role critical section: inside the caller's
@@ -1317,7 +1351,12 @@ func (s *Service) CompleteUnboundCreate(ctx context.Context, tenantID, linkTicke
 		if gen <= 0 {
 			gen = 1
 		}
+		linkID, err := newIncarnation()
+		if err != nil {
+			return err
+		}
 		link := ExternalLink{
+			LinkID:             linkID,
 			TenantID:           t.TenantID,
 			ProviderID:         t.ProviderID,
 			ProviderGeneration: gen,
@@ -1446,7 +1485,12 @@ func (s *Service) CompleteUnboundBindForAccount(ctx context.Context, req BindReq
 		if gen <= 0 {
 			gen = 1
 		}
+		linkID, err := newIncarnation()
+		if err != nil {
+			return err
+		}
 		link := ExternalLink{
+			LinkID:             linkID,
 			TenantID:           t.TenantID,
 			ProviderID:         t.ProviderID,
 			ProviderGeneration: gen,
@@ -1498,12 +1542,16 @@ func LinkRoleOrigin(providerID string, generation int64, subject string) string 
 	return fmt.Sprintf("oidc:g%d:sha256:%x:s:%x", generation, providerHash[:16], subjectHash[:16])
 }
 
-// syncGroupRoles replaces the link's origin roles and then passes the link
-// fence (UpdateLinkSyncedRoles). If the link was unbound concurrently, the
-// roles just granted are withdrawn again, the active UOW (if any) is marked
-// rollback-only and ErrLinkNotFound is returned, so no token is issued.
+// syncGroupRoles replaces the link's origin roles (when RoleStore is wired) and
+// always passes the exact-identity link fence before tokens are issued. If the
+// link was unbound or replaced concurrently, any roles just granted are
+// withdrawn again, the active UOW (if any) is marked rollback-only and
+// ErrLinkNotFound is returned, so no token is issued.
 func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link ExternalLink, groups []string) error {
 	if s.cfg.RoleStore == nil {
+		if verifyErr := s.cfg.Store.VerifyLink(ctx, link); verifyErr != nil {
+			return uow.Fail(ctx, verifyErr)
+		}
 		return nil
 	}
 	tenantScope := scope.ScopeRef{TenantID: p.TenantID, Kind: "tenant", ID: p.TenantID}
@@ -1520,11 +1568,11 @@ func (s *Service) syncGroupRoles(ctx context.Context, p ProviderConfig, link Ext
 		desiredList = append(desiredList, roleID)
 	}
 	slices.Sort(desiredList)
-	origin := LinkRoleOrigin(link.ProviderID, link.ProviderGeneration, link.ExternalSubject)
+	origin := link.RoleOrigin()
 	if err := s.cfg.RoleStore.SyncOriginRoles(ctx, tenantScope, principal, origin, desiredList); err != nil {
 		return err
 	}
-	err := s.cfg.Store.UpdateLinkSyncedRoles(ctx, link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, desiredList)
+	err := s.cfg.Store.UpdateLinkSyncedRoles(ctx, link, desiredList)
 	if err == nil {
 		return nil
 	}

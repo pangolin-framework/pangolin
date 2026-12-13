@@ -4064,9 +4064,9 @@
     "id": "UC-BLB-11",
     "priority": "P0",
     "test": "tests/usecases/platform/blob.TestUC_BLB_11_HardLeaseAndLateWriteFence",
-    "subtests": ["boundary-hard-lease-tick-exact-expired-and-claimed", "negative-crashed-uploader-late-write-collected-after-fence", "happy-lease-loss-cancels-put-and-keeps-fenced-tombstone"],
+    "subtests": ["boundary-hard-lease-tick-exact-expired-and-claimed", "negative-crashed-uploader-late-write-collected-after-fence", "happy-lease-loss-cancels-put-and-keeps-fenced-tombstone", "negative-finalize-orphan-preserves-extended-fence", "negative-mark-deleting-rejects-active-upload-lease", "boundary-complete-upload-unknown-outcome-verifies-ownership"],
     "engines": ["sqlite", "postgres", "mysql"],
-    "paths": ["TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/mysql"],
+    "paths": ["TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-hard-lease-tick-exact-expired-and-claimed/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-crashed-uploader-late-write-collected-after-fence/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/happy-lease-loss-cancels-put-and-keeps-fenced-tombstone/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-finalize-orphan-preserves-extended-fence/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-finalize-orphan-preserves-extended-fence/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-finalize-orphan-preserves-extended-fence/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-mark-deleting-rejects-active-upload-lease/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-mark-deleting-rejects-active-upload-lease/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/negative-mark-deleting-rejects-active-upload-lease/mysql", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-complete-upload-unknown-outcome-verifies-ownership/sqlite", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-complete-upload-unknown-outcome-verifies-ownership/postgres", "TestUC_BLB_11_HardLeaseAndLateWriteFence/boundary-complete-upload-unknown-outcome-verifies-ownership/mysql"],
     "status": "catalogued",
     "spec": [],
     "invariants": ["INV-BLOB"]
@@ -4105,5 +4105,27 @@
     "status": "catalogued",
     "spec": [],
     "invariants": ["INV-SECURITY"]
+  },
+  {
+    "id": "UC-OIDC-07",
+    "priority": "P0",
+    "test": "modules/identity/oidc.TestUC_OIDC_07_LinkIdentityABAAndRolelessFence",
+    "subtests": ["happy-unchanged-link-and-roleless-login-succeed", "negative-cross-account-aba-rejects-stale-callback-compensating", "negative-same-account-aba-rejects-stale-callback-and-unbind-compensating", "boundary-roleless-login-fenced-against-unbind-compensating", "negative-cross-account-aba-rejects-stale-callback-transactional", "negative-same-account-aba-rejects-stale-callback-and-unbind-transactional", "boundary-roleless-login-fenced-against-unbind-transactional"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "engine_layout": "outer",
+    "paths": ["TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/happy-unchanged-link-and-roleless-login-succeed", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/negative-cross-account-aba-rejects-stale-callback-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/negative-same-account-aba-rejects-stale-callback-and-unbind-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/boundary-roleless-login-fenced-against-unbind-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/negative-cross-account-aba-rejects-stale-callback-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/negative-same-account-aba-rejects-stale-callback-and-unbind-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/sqlite/boundary-roleless-login-fenced-against-unbind-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/happy-unchanged-link-and-roleless-login-succeed", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/negative-cross-account-aba-rejects-stale-callback-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/negative-same-account-aba-rejects-stale-callback-and-unbind-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/boundary-roleless-login-fenced-against-unbind-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/negative-cross-account-aba-rejects-stale-callback-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/negative-same-account-aba-rejects-stale-callback-and-unbind-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/postgres/boundary-roleless-login-fenced-against-unbind-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/happy-unchanged-link-and-roleless-login-succeed", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/negative-cross-account-aba-rejects-stale-callback-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/negative-same-account-aba-rejects-stale-callback-and-unbind-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/boundary-roleless-login-fenced-against-unbind-compensating", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/negative-cross-account-aba-rejects-stale-callback-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/negative-same-account-aba-rejects-stale-callback-and-unbind-transactional", "TestUC_OIDC_07_LinkIdentityABAAndRolelessFence/mysql/boundary-roleless-login-fenced-against-unbind-transactional"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-SECURITY"]
+  },
+  {
+    "id": "UC-VER-11",
+    "priority": "P1",
+    "test": "tests/usecases/modules/objectversioning.TestUC_VER_11_BlobBridgePruneRollbackRetryAndSharedReferenceSafety",
+    "subtests": ["negative-outer-rollback-and-hook-error-preserve-version-metadata-quota-and-bytes", "happy-commit-and-unknown-commit-reclaim-via-worker-retry-and-restart", "boundary-restored-version-sharing-blob-reference-protected-across-prune-and-gc"],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-WORKFLOW", "INV-BLOB"]
   }
 ]

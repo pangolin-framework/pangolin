@@ -399,14 +399,14 @@ func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID string, gene
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
+		"SELECT link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
 		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	var l ExternalLink
 	var syncedJSON string
 	var tsRaw any
 	if err := exec.queryRow(ctx, q, tenantID, providerID, generation, subject).Scan(
-		&l.TenantID, &l.ProviderID, &l.ProviderGeneration, &l.IssuerURL, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw,
+		&l.LinkID, &l.TenantID, &l.ProviderID, &l.ProviderGeneration, &l.IssuerURL, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ExternalLink{}, ErrLinkNotFound
@@ -424,22 +424,43 @@ func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID string, gene
 	return l, nil
 }
 
+func normalizeLinkIdentity(link ExternalLink) (ExternalLink, error) {
+	link.LinkID = strings.TrimSpace(link.LinkID)
+	link.TenantID = strings.TrimSpace(link.TenantID)
+	link.ProviderID = strings.TrimSpace(link.ProviderID)
+	link.ExternalSubject = strings.TrimSpace(link.ExternalSubject)
+	link.AccountID = strings.TrimSpace(link.AccountID)
+	if link.ProviderGeneration <= 0 {
+		link.ProviderGeneration = 1
+	}
+	if link.LinkID == "" || link.TenantID == "" || link.ProviderID == "" || link.ExternalSubject == "" || link.AccountID == "" {
+		return ExternalLink{}, ErrInvalid
+	}
+	return link, nil
+}
+
 func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
-	gen := link.ProviderGeneration
-	if gen <= 0 {
-		gen = 1
+	if strings.TrimSpace(link.LinkID) == "" {
+		link.LinkID, err = newIncarnation()
+		if err != nil {
+			return err
+		}
+	}
+	link, err = normalizeLinkIdentity(link)
+	if err != nil {
+		return err
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"INSERT INTO %s(tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at) VALUES(%s)",
-		s.linksTable(), d.Placeholders(1, 9),
+		"INSERT INTO %s(link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at) VALUES(%s)",
+		s.linksTable(), d.Placeholders(1, 10),
 	)
 	if _, err := exec.exec(ctx, q,
-		link.TenantID, link.ProviderID, gen, link.IssuerURL, link.ExternalSubject, link.AccountID, link.Email,
+		link.LinkID, link.TenantID, link.ProviderID, link.ProviderGeneration, link.IssuerURL, link.ExternalSubject, link.AccountID, link.Email,
 		marshalSyncedRoles(link.SyncedRoles),
 		dbport.TimestampParam(d, link.LinkedAt),
 	); err != nil {
@@ -451,42 +472,62 @@ func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 	return nil
 }
 
-func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID string, generation int64, subject string, roles []string) error {
-	exec, inTx, err := s.resolveExec(ctx)
-	if err != nil {
-		return err
-	}
-	if generation <= 0 {
-		generation = 1
-	}
+func (s *DBStore) verifyLinkWith(ctx context.Context, exec queryExec, inTx bool, link ExternalLink) error {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET synced_roles_json = %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
-		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+		"SELECT 1 FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s AND link_id = %s AND account_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	n, err := exec.exec(ctx, q, marshalSyncedRoles(roles), tenantID, providerID, generation, subject)
-	if err != nil {
-		return err
-	}
-	if n != 0 {
-		return nil
-	}
-	// MySQL reports zero changed rows for identical values. Decide existence by
-	// a current read: under REPEATABLE READ a plain SELECT would still see a
-	// link deleted (and committed) after this transaction's snapshot.
-	q = fmt.Sprintf("SELECT 1 FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
-		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4))
 	if inTx && d.Engine != dbport.EngineSQLite {
 		q += " FOR UPDATE"
 	}
 	var one int
-	if err := exec.queryRow(ctx, q, tenantID, providerID, generation, subject).Scan(&one); err != nil {
+	if err := exec.queryRow(ctx, q, link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, link.LinkID, link.AccountID).Scan(&one); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrLinkNotFound
 		}
 		return err
 	}
 	return nil
+}
+
+func (s *DBStore) VerifyLink(ctx context.Context, link ExternalLink) error {
+	exec, inTx, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	link, err = normalizeLinkIdentity(link)
+	if err != nil {
+		return err
+	}
+	return s.verifyLinkWith(ctx, exec, inTx, link)
+}
+
+func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, link ExternalLink, roles []string) error {
+	exec, inTx, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	link, err = normalizeLinkIdentity(link)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET synced_roles_json = %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s AND link_id = %s AND account_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+	)
+	n, err := exec.exec(ctx, q, marshalSyncedRoles(roles), link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, link.LinkID, link.AccountID)
+	if err != nil {
+		return err
+	}
+	if n != 0 {
+		return nil
+	}
+	// MySQL reports zero changed rows for identical values. Decide existence of
+	// the exact link instance by a current read: under REPEATABLE READ a plain
+	// SELECT would still see a link deleted after this transaction's snapshot.
+	return s.verifyLinkWith(ctx, exec, inTx, link)
 }
 
 func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error) {
@@ -496,7 +537,7 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY linked_at ASC",
+		"SELECT link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY linked_at ASC",
 		s.linksTable(), d.Placeholder(1), d.Placeholder(2),
 	)
 	rows, err := exec.query(ctx, q, tenantID, accountID)
@@ -509,7 +550,7 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 		var l ExternalLink
 		var syncedJSON string
 		var tsRaw any
-		if err := rows.Scan(&l.TenantID, &l.ProviderID, &l.ProviderGeneration, &l.IssuerURL, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw); err != nil {
+		if err := rows.Scan(&l.LinkID, &l.TenantID, &l.ProviderID, &l.ProviderGeneration, &l.IssuerURL, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw); err != nil {
 			return nil, err
 		}
 		ts, err := dbport.ParseTimestamp(tsRaw)
@@ -525,21 +566,28 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 	return out, rows.Err()
 }
 
-func (s *DBStore) DeleteLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) error {
+func (s *DBStore) DeleteLink(ctx context.Context, link ExternalLink) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
-	if generation <= 0 {
-		generation = 1
+	link, err = normalizeLinkIdentity(link)
+	if err != nil {
+		return err
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
-		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s AND link_id = %s AND account_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	_, err = exec.exec(ctx, q, tenantID, providerID, generation, subject)
-	return err
+	n, err := exec.exec(ctx, q, link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, link.LinkID, link.AccountID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLinkNotFound
+	}
+	return nil
 }
 
 var _ Store = (*DBStore)(nil)

@@ -401,7 +401,8 @@ func TestAuditRound1BlobStageRenewalAndCleanupTimeout(t *testing.T) {
 	}
 	failProv.mu.Unlock()
 
-	// Verify MemoryMetadataStore.MarkDeleting clears UploadToken and UploadLeaseUntil.
+	// A-03: MarkDeleting rejects in-flight StateUploading rows with ErrStateConflict
+	// and never strips their active UploadToken or UploadLeaseUntil.
 	now := fk.Now()
 	lu := now.Add(time.Minute)
 	if err := mem.ReserveAndInsertUploading(ctx, blob.Object{
@@ -410,12 +411,12 @@ func TestAuditRound1BlobStageRenewalAndCleanupTimeout(t *testing.T) {
 	}, -1); err != nil {
 		t.Fatal(err)
 	}
-	marked, err := mem.MarkDeleting(ctx, "clear-tok", "slow", "t1", "tenant", "t1")
-	if err != nil {
-		t.Fatal(err)
+	if _, err := mem.MarkDeleting(ctx, "clear-tok", "slow", "t1", "tenant", "t1"); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("MemoryMetadataStore.MarkDeleting on StateUploading = %v, want ErrStateConflict", err)
 	}
-	if marked.UploadToken != "" || marked.UploadLeaseUntil != nil {
-		t.Fatalf("MemoryMetadataStore.MarkDeleting did not clear upload lease fields: %+v", marked)
+	kept, found, err := mem.Get(ctx, "clear-tok", "slow", "t1", "tenant", "t1")
+	if err != nil || !found || kept.State != blob.StateUploading || kept.UploadToken != "tok-clear" || kept.UploadLeaseUntil == nil {
+		t.Fatalf("MemoryMetadataStore.MarkDeleting stripped active upload lease: %+v %v %v", kept, found, err)
 	}
 }
 

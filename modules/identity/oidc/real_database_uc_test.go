@@ -201,7 +201,11 @@ func TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage(t *testing.T) {
 				if err := store.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "p", ProviderGeneration: 2, IssuerURL: provider.IssuerURL, ExternalSubject: subject, AccountID: "account", SyncedRoles: []string{"editor"}, LinkedAt: clock.SentinelTime}); err != nil {
 					t.Fatal(err)
 				}
-				if err := roles.SyncOriginRoles(ctx, owner, principal, oidc.LinkRoleOrigin("p", 2, subject), []string{"editor"}); err != nil {
+				persisted, err := store.GetLink(ctx, "t1", "p", 2, subject)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := roles.SyncOriginRoles(ctx, owner, principal, persisted.RoleOrigin(), []string{"editor"}); err != nil {
 					t.Fatal(err)
 				}
 			}

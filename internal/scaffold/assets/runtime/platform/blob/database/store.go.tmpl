@@ -63,6 +63,17 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 func (s *Store) table() string       { return s.Dialect.Effective().Table("pangolin_blob", "objects") }
 func (s *Store) quotasTable() string { return s.Dialect.Effective().Table("pangolin_blob", "quotas") }
 
+// tsParam normalizes timestamps to the target SQL column precision so equality
+// guards (such as FinalizeOrphan's observedFence check) always match persisted
+// values on PostgreSQL timestamptz and MySQL DATETIME(6).
+func tsParam(d dbport.Dialect, t time.Time) any {
+	eff := d.Effective()
+	if eff.Engine == dbport.EnginePostgres || eff.Engine == dbport.EngineMySQL {
+		return dbport.TimestampParam(eff, t.UTC().Truncate(time.Microsecond))
+	}
+	return dbport.TimestampParam(eff, t.UTC())
+}
+
 type sqlRunner interface {
 	exec(ctx context.Context, query string, args ...any) (int64, error)
 	query(ctx context.Context, query string, args ...any) (dbport.Rows, error)
@@ -324,10 +335,10 @@ func (s *Store) ReserveAndInsertUploading(ctx context.Context, obj blob.Object, 
 		d := s.Dialect.Effective()
 		var expParam, leaseParam any
 		if obj.ExpiresAt != nil {
-			expParam = dbport.TimestampParam(d, obj.ExpiresAt.UTC())
+			expParam = tsParam(d, obj.ExpiresAt.UTC())
 		}
 		if obj.UploadLeaseUntil != nil {
-			leaseParam = dbport.TimestampParam(d, obj.UploadLeaseUntil.UTC())
+			leaseParam = tsParam(d, obj.UploadLeaseUntil.UTC())
 		}
 		q := fmt.Sprintf(
 			"INSERT INTO %s (id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, upload_token, upload_lease_until, expires_at, created_at) VALUES (%s)",
@@ -336,7 +347,7 @@ func (s *Store) ReserveAndInsertUploading(ctx context.Context, obj blob.Object, 
 		_, err := r.exec(ctx, q,
 			obj.ID, obj.Container, obj.TenantID, obj.ScopeKind, obj.ScopeID,
 			obj.LogicalName, obj.StorageKey, obj.ContentType, obj.SizeBytes, obj.SHA256,
-			string(obj.State), obj.UploadToken, leaseParam, expParam, dbport.TimestampParam(d, obj.CreatedAt.UTC()),
+			string(obj.State), obj.UploadToken, leaseParam, expParam, tsParam(d, obj.CreatedAt.UTC()),
 		)
 		return err
 	})
@@ -353,7 +364,7 @@ func (s *Store) RenewUploadLease(ctx context.Context, id, uploadToken string, no
 			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 		)
 		aff, err := r.exec(ctx, q,
-			dbport.TimestampParam(d, leaseUntil.UTC()), id, string(blob.StateUploading), uploadToken, dbport.TimestampParam(d, now.UTC()),
+			tsParam(d, leaseUntil.UTC()), id, string(blob.StateUploading), uploadToken, tsParam(d, now.UTC()),
 		)
 		if err != nil {
 			return err
@@ -391,6 +402,9 @@ func (s *Store) RenewUploadLease(ctx context.Context, id, uploadToken string, no
 
 // CompleteUpload enforces the hard upload lease: the row is promoted only while
 // upload_lease_until > now, the exact complement of ClaimExpiredOrphan.
+// upload_token is retained while StateStaged (cleared on Commit/Replace) so an
+// uploader recovering from an ambiguous CompleteUpload outcome can still verify
+// ownership via AbandonUpload without touching rows already promoted to committed.
 func (s *Store) CompleteUpload(ctx context.Context, id, uploadToken string, now, stagedExpiresAt time.Time) error {
 	if ctx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" || !stagedExpiresAt.After(now) {
 		return blob.ErrInvalid
@@ -398,11 +412,11 @@ func (s *Store) CompleteUpload(ctx context.Context, id, uploadToken string, now,
 	return s.withWriteTx(ctx, func(r sqlRunner) error {
 		d := s.Dialect.Effective()
 		q := fmt.Sprintf(
-			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL, expires_at = %s WHERE id = %s AND state = %s AND upload_token = %s AND upload_lease_until IS NOT NULL AND upload_lease_until > %s",
+			"UPDATE %s SET state = %s, upload_lease_until = NULL, expires_at = %s WHERE id = %s AND state = %s AND upload_token = %s AND upload_lease_until IS NOT NULL AND upload_lease_until > %s",
 			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 		)
 		aff, err := r.exec(ctx, q,
-			string(blob.StateStaged), dbport.TimestampParam(d, stagedExpiresAt.UTC()), id, string(blob.StateUploading), uploadToken, dbport.TimestampParam(d, now.UTC()),
+			string(blob.StateStaged), tsParam(d, stagedExpiresAt.UTC()), id, string(blob.StateUploading), uploadToken, tsParam(d, now.UTC()),
 		)
 		if err != nil {
 			return err
@@ -414,8 +428,9 @@ func (s *Store) CompleteUpload(ctx context.Context, id, uploadToken string, now,
 	})
 }
 
-// AbandonUpload turns the caller's upload row into a StateDeleting tombstone
-// with a late-write fence, or extends the fence of an existing tombstone.
+// AbandonUpload turns the caller's upload (or unreturned staged upload after an
+// ambiguous CompleteUpload outcome) row into a StateDeleting tombstone with a
+// late-write fence, or extends the fence of an existing tombstone.
 func (s *Store) AbandonUpload(ctx context.Context, id, uploadToken string, now, lateWriteFenceUntil time.Time) error {
 	if ctx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(uploadToken) == "" || lateWriteFenceUntil.Before(now) {
 		return blob.ErrInvalid
@@ -435,12 +450,12 @@ func (s *Store) AbandonUpload(ctx context.Context, id, uploadToken string, now, 
 		if err := s.lockQuotaRowWith(ctx, r, container, tenantID); err != nil {
 			return err
 		}
-		fence := dbport.TimestampParam(d, lateWriteFenceUntil.UTC())
+		fence := tsParam(d, lateWriteFenceUntil.UTC())
 		q := fmt.Sprintf(
-			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = %s WHERE id = %s AND state = %s AND upload_token = %s",
-			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = %s WHERE id = %s AND state IN (%s, %s) AND upload_token = %s",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 		)
-		aff, err := r.exec(ctx, q, string(blob.StateDeleting), fence, id, string(blob.StateUploading), uploadToken)
+		aff, err := r.exec(ctx, q, string(blob.StateDeleting), fence, id, string(blob.StateUploading), string(blob.StateStaged), uploadToken)
 		if err != nil {
 			return err
 		}
@@ -476,9 +491,9 @@ func (s *Store) Commit(ctx context.Context, id, container, tenantID, scopeKind, 
 	var out blob.Object
 	err := s.withWriteTx(ctx, func(r sqlRunner) error {
 		d := s.Dialect.Effective()
-		ts := dbport.TimestampParam(d, committedAt.UTC())
+		ts := tsParam(d, committedAt.UTC())
 		q := fmt.Sprintf(
-			"UPDATE %s SET state = %s, expires_at = NULL, committed_at = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = %s AND (expires_at IS NULL OR expires_at > %s)",
+			"UPDATE %s SET state = %s, upload_token = '', expires_at = NULL, committed_at = %s WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = %s AND (expires_at IS NULL OR expires_at > %s)",
 			s.table(),
 			d.Placeholder(1), d.Placeholder(2),
 			d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
@@ -516,8 +531,8 @@ func (s *Store) Replace(ctx context.Context, old, staged blob.Object, preserve b
 			return err
 		}
 		d := s.Dialect.Effective()
-		q := fmt.Sprintf("UPDATE %s SET state=%s, expires_at=NULL, committed_at=%s WHERE id=%s AND container=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state=%s AND (expires_at IS NULL OR expires_at>%s)", s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9))
-		ts := dbport.TimestampParam(d, now.UTC())
+		q := fmt.Sprintf("UPDATE %s SET state=%s, upload_token='', expires_at=NULL, committed_at=%s WHERE id=%s AND container=%s AND tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state=%s AND (expires_at IS NULL OR expires_at>%s)", s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9))
+		ts := tsParam(d, now.UTC())
 		n, err := r.exec(ctx, q, string(blob.StateCommitted), ts, staged.ID, old.Container, old.TenantID, old.ScopeKind, old.ScopeID, string(blob.StateStaged), ts)
 		if err != nil {
 			return err
@@ -559,13 +574,16 @@ func (s *Store) Replace(ctx context.Context, old, staged blob.Object, preserve b
 	return out, err
 }
 
-func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
+func (s *Store) getWithLock(ctx context.Context, r sqlRunner, id, container, tenantID, scopeKind, scopeID string, forUpdate bool) (blob.Object, bool, error) {
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
 		"SELECT id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, upload_token, upload_lease_until, expires_at, created_at, committed_at FROM %s "+
 			"WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
+	if forUpdate && d.Engine != dbport.EngineSQLite {
+		q += " FOR UPDATE"
+	}
 	row := r.queryRow(ctx, q, id, container, tenantID, scopeKind, scopeID)
 	obj, err := scanObject(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -575,6 +593,10 @@ func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantI
 		return blob.Object{}, false, err
 	}
 	return obj, true, nil
+}
+
+func (s *Store) getWith(ctx context.Context, r sqlRunner, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
+	return s.getWithLock(ctx, r, id, container, tenantID, scopeKind, scopeID, false)
 }
 
 func (s *Store) Get(ctx context.Context, id, container, tenantID, scopeKind, scopeID string) (blob.Object, bool, error) {
@@ -598,19 +620,22 @@ func (s *Store) MarkDeleting(ctx context.Context, id, container, tenantID, scope
 		}
 		d := s.Dialect.Effective()
 		q := fmt.Sprintf(
-			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state IN (%s, %s, %s)",
-			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+			"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL WHERE id = %s AND container = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state IN (%s, %s)",
+			s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
 		)
-		aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, container, tenantID, scopeKind, scopeID, string(blob.StateUploading), string(blob.StateStaged), string(blob.StateCommitted))
+		aff, err := r.exec(ctx, q, string(blob.StateDeleting), id, container, tenantID, scopeKind, scopeID, string(blob.StateStaged), string(blob.StateCommitted))
 		if err != nil {
 			return err
 		}
-		obj, found, err := s.getWith(ctx, r, id, container, tenantID, scopeKind, scopeID)
+		obj, found, err := s.getWithLock(ctx, r, id, container, tenantID, scopeKind, scopeID, aff == 0)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return blob.ErrNotFound
+		}
+		if aff == 0 && obj.State != blob.StateDeleting {
+			return blob.ErrStateConflict
 		}
 		if aff > 0 {
 			if err := s.releaseQuotaWith(ctx, r, obj.Container, obj.TenantID, obj.SizeBytes); err != nil {
@@ -686,7 +711,7 @@ func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now, lateWrit
 		if err := s.lockQuotaRowWith(ctx, r, container, tenantID); err != nil {
 			return err
 		}
-		ts := dbport.TimestampParam(d, now.UTC())
+		ts := tsParam(d, now.UTC())
 		// Staged rows were fully written; only a reclaimed upload keeps a fence.
 		// The state predicate re-checks the unlocked read above.
 		var (
@@ -698,7 +723,7 @@ func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now, lateWrit
 				"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = %s WHERE id = %s AND state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s",
 				s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 			)
-			args = []any{string(blob.StateDeleting), dbport.TimestampParam(d, lateWriteFenceUntil.UTC()), id, string(blob.StateUploading), ts}
+			args = []any{string(blob.StateDeleting), tsParam(d, lateWriteFenceUntil.UTC()), id, string(blob.StateUploading), ts}
 		} else {
 			q = fmt.Sprintf(
 				"UPDATE %s SET state = %s, upload_token = '', upload_lease_until = NULL WHERE id = %s AND state = %s AND expires_at IS NOT NULL AND expires_at <= %s",
@@ -722,10 +747,44 @@ func (s *Store) ClaimExpiredOrphan(ctx context.Context, id string, now, lateWrit
 	return claimed, err
 }
 
+func (s *Store) FinalizeOrphan(ctx context.Context, id string, observedFence *time.Time, now time.Time) (bool, error) {
+	if ctx == nil || strings.TrimSpace(id) == "" {
+		return false, blob.ErrInvalid
+	}
+	var deleted bool
+	err := s.withWriteTx(ctx, func(r sqlRunner) error {
+		d := s.Dialect.Effective()
+		var (
+			q    string
+			args []any
+		)
+		if observedFence == nil {
+			q = fmt.Sprintf(
+				"DELETE FROM %s WHERE id = %s AND state = %s AND upload_lease_until IS NULL",
+				s.table(), d.Placeholder(1), d.Placeholder(2),
+			)
+			args = []any{id, string(blob.StateDeleting)}
+		} else {
+			q = fmt.Sprintf(
+				"DELETE FROM %s WHERE id = %s AND state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s AND upload_lease_until = %s",
+				s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+			)
+			args = []any{id, string(blob.StateDeleting), tsParam(d, now.UTC()), tsParam(d, observedFence.UTC())}
+		}
+		aff, err := r.exec(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		deleted = aff > 0
+		return nil
+	})
+	return deleted, err
+}
+
 func (s *Store) DeleteRecord(ctx context.Context, id string) error {
 	return s.withWriteTx(ctx, func(r sqlRunner) error {
 		d := s.Dialect.Effective()
-		q := fmt.Sprintf("DELETE FROM %s WHERE id = %s AND state = %s", s.table(), d.Placeholder(1), d.Placeholder(2))
+		q := fmt.Sprintf("DELETE FROM %s WHERE id = %s AND state = %s AND upload_lease_until IS NULL", s.table(), d.Placeholder(1), d.Placeholder(2))
 		_, err := r.exec(ctx, q, id, string(blob.StateDeleting))
 		return err
 	})
@@ -737,7 +796,7 @@ func (s *Store) ListOrphans(ctx context.Context, now time.Time, limit int) ([]bl
 		return nil, err
 	}
 	d := s.Dialect.Effective()
-	ts := dbport.TimestampParam(d, now.UTC())
+	ts := tsParam(d, now.UTC())
 	q := fmt.Sprintf(
 		"SELECT id, container, tenant_id, scope_kind, scope_id, logical_name, storage_key, content_type, size_bytes, sha256, state, upload_token, upload_lease_until, expires_at, created_at, committed_at FROM %s "+
 			"WHERE (state = %s AND (upload_lease_until IS NULL OR upload_lease_until <= %s)) OR (state = %s AND expires_at IS NOT NULL AND expires_at <= %s) OR (state = %s AND upload_lease_until IS NOT NULL AND upload_lease_until <= %s) ORDER BY created_at ASC LIMIT %s",
