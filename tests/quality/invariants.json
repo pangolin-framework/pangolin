@@ -299,6 +299,7 @@
       "UC-AK-08",
       "UC-POL-09",
       "UC-POL-10",
+      "UC-POL-11",
       "UC-OIDC-04",
       "UC-OIDC-05",
       "UC-OIDC-06"
@@ -367,6 +368,7 @@
         "tests/usecases/modules/apikey.TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction",
         "tests/usecases/security/policy.TestUC_POL_09_OriginSetHasStableLockEvenWhenEmpty",
         "tests/usecases/security/policy.TestUC_POL_10_LegacyOriginsRequireExplicitReconciliation",
+        "tests/usecases/security/policy.TestUC_POL_11_StandaloneManagementFollowsBoundScope",
         "modules/identity/oidc.TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage",
         "modules/identity/oidc.TestUC_OIDC_05_ProviderRevisionAndIncarnationFence",
         "modules/identity/oidc.TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence"
