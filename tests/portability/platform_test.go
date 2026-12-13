@@ -971,8 +971,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, err := idStore.GetAccount(ctx, tenantID, noMail2.ID); !errors.Is(err, modid.ErrNotFound) {
 		t.Fatalf("[%s] GetAccount after DeleteAccount = %v, want ErrNotFound", h.Name, err)
 	}
-	// Verify OIDC enterprise migration (4910002) columns across PostgreSQL, MySQL 8.4, and SQLite.
+	// Verify OIDC enterprise & fence migrations (4910002 / 4920004 / 4920008 / 4920009) across PostgreSQL, MySQL 8.4, and SQLite.
 	oidcProvTbl := dialect.Table("pangolin_identity", "oidc_providers")
+	oidcLinksTbl := dialect.Table("pangolin_identity", "oidc_links")
 	var skipParam any = false
 	if dialect.Engine != dbport.EnginePostgres {
 		skipParam = 0
@@ -983,20 +984,50 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	tsOIDC := dbport.TimestampParam(dialect, time.Now().UTC())
 	insOIDC := fmt.Sprintf(
-		"INSERT INTO %s (tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, enabled, created_at, updated_at) VALUES (%s)",
-		oidcProvTbl, dialect.Placeholders(1, 17),
+		"INSERT INTO %s (tenant_id, provider_id, generation, revision, incarnation, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, enabled, created_at, updated_at) VALUES (%s)",
+		oidcProvTbl, dialect.Placeholders(1, 20),
 	)
+	if dialect.Engine != dbport.EngineSQLite {
+		if _, err := h.AuthorityDB.ExecContext(ctx, insOIDC,
+			tenantID, "port-idp-bad", int64(1), int64(1), "", "Bad IDP", "https://idp.port.local", "cid", "enc", "https://app.port.local/cb",
+			`["openid"]`, "groups", `{}`, "", skipParam, `[]`, "", enabledParam, tsOIDC, tsOIDC,
+		); err == nil {
+			t.Fatalf("[%s] expected chk_oidc_provider_incarnation to reject empty incarnation", h.Name)
+		}
+	}
 	if _, err := h.AuthorityDB.ExecContext(ctx, insOIDC,
-		tenantID, "port-idp", "Port IDP", "https://idp.port.local", "cid", "enc", "https://app.port.local/cb",
+		tenantID, "port-idp", int64(1), int64(1), "inc-port-idp-01", "Port IDP", "https://idp.port.local", "cid", "enc", "https://app.port.local/cb",
 		`["openid"]`, "groups", `{}`, "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----",
 		skipParam, `["eng"]`, "approval", enabledParam, tsOIDC, tsOIDC,
 	); err != nil {
-		t.Fatalf("[%s] insert oidc_providers v0.7.0 columns: %v", h.Name, err)
+		t.Fatalf("[%s] insert oidc_providers columns: %v", h.Name, err)
 	}
-	var gotCAPEM, gotAllowed, gotRegMode string
-	selOIDC := fmt.Sprintf("SELECT ca_pem, allowed_groups_json, registration_mode FROM %s WHERE tenant_id = %s AND provider_id = %s", oidcProvTbl, dialect.Placeholder(1), dialect.Placeholder(2))
-	if err := h.AuthorityDB.QueryRowContext(ctx, selOIDC, tenantID, "port-idp").Scan(&gotCAPEM, &gotAllowed, &gotRegMode); err != nil || gotAllowed != `["eng"]` || gotRegMode != "approval" || !strings.Contains(gotCAPEM, "BEGIN CERTIFICATE") {
-		t.Fatalf("[%s] select oidc_providers v0.7.0 columns = (%q, %q, %q, %v)", h.Name, gotCAPEM, gotAllowed, gotRegMode, err)
+	var gotCAPEM, gotAllowed, gotRegMode, gotIncarnation string
+	var gotGen, gotRev int64
+	selOIDC := fmt.Sprintf("SELECT generation, revision, incarnation, ca_pem, allowed_groups_json, registration_mode FROM %s WHERE tenant_id = %s AND provider_id = %s", oidcProvTbl, dialect.Placeholder(1), dialect.Placeholder(2))
+	if err := h.AuthorityDB.QueryRowContext(ctx, selOIDC, tenantID, "port-idp").Scan(&gotGen, &gotRev, &gotIncarnation, &gotCAPEM, &gotAllowed, &gotRegMode); err != nil || gotGen != 1 || gotRev != 1 || gotIncarnation != "inc-port-idp-01" || gotAllowed != `["eng"]` || gotRegMode != "approval" || !strings.Contains(gotCAPEM, "BEGIN CERTIFICATE") {
+		t.Fatalf("[%s] select oidc_providers columns = (gen=%d, rev=%d, inc=%q, ca=%q, allowed=%q, reg=%q, err=%v)", h.Name, gotGen, gotRev, gotIncarnation, gotCAPEM, gotAllowed, gotRegMode, err)
+	}
+	insOIDCLink := fmt.Sprintf(
+		"INSERT INTO %s (link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at) VALUES (%s)",
+		oidcLinksTbl, dialect.Placeholders(1, 10),
+	)
+	if dialect.Engine != dbport.EngineSQLite {
+		if _, err := h.AuthorityDB.ExecContext(ctx, insOIDCLink,
+			"", tenantID, "port-idp", int64(1), "https://idp.port.local", "sub-bad", noMail1.ID, "", `[]`, tsOIDC,
+		); err == nil {
+			t.Fatalf("[%s] expected chk_oidc_link_id to reject empty link_id", h.Name)
+		}
+	}
+	if _, err := h.AuthorityDB.ExecContext(ctx, insOIDCLink,
+		"lnk-port-01", tenantID, "port-idp", int64(1), "https://idp.port.local", "sub-port-1", noMail1.ID, "", `["editor"]`, tsOIDC,
+	); err != nil {
+		t.Fatalf("[%s] insert oidc_links columns: %v", h.Name, err)
+	}
+	var gotLinkID string
+	selOIDCLink := fmt.Sprintf("SELECT link_id FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s", oidcLinksTbl, dialect.Placeholder(1), dialect.Placeholder(2), dialect.Placeholder(3), dialect.Placeholder(4))
+	if err := h.AuthorityDB.QueryRowContext(ctx, selOIDCLink, tenantID, "port-idp", int64(1), "sub-port-1").Scan(&gotLinkID); err != nil || gotLinkID != "lnk-port-01" {
+		t.Fatalf("[%s] select oidc_links link_id = (%q, %v)", h.Name, gotLinkID, err)
 	}
 
 	// 12. Neutral modules/apikey/database (Settings-driven Prefix/Length, Ceiling enforcement, Zero-Downtime Rotation, Revocation)
