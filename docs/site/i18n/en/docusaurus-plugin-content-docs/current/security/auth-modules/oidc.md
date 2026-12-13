@@ -40,7 +40,7 @@ Many tutorials automatically link an OIDC callback to an existing local account 
 ## Step 1: Install the Isolated Sub-Module & Apply Migration (`4400002_identity_oidc.sql`)
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.0
 ```
 
 Add `oidc.MigrationsFor(dialect.Engine)` right after `4400001_identity.sql`:
@@ -244,7 +244,17 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **Private-network IdPs & self-signed CAs**: `Config.AllowPrivateNetworks` (allows RFC1918 / ULA / CGNAT HTTPS while keeping loopback and `169.254.169.254` / `fe80::/10` metadata endpoints blocked), `Config.AllowLoopback` (HTTPS loopback for tests), `ProviderConfig.CAPEM`, `ProviderConfig.InsecureSkipVerify`, and `Config.HTTPClientForProvider`.
 - **Enterprise gates & registration modes**: `ProviderConfig.AllowedGroups` (`ErrGroupNotAllowed` when disjoint) and `ProviderConfig.RegistrationMode` (`""` default / `"auto"` / `"approval"` / `"disabled"` returning `ErrRegistrationDisabled`).
 - **Pluggable `Config.StateStore`**: Abstracts ephemeral `AuthState` and `LinkTicket` storage (defaulting to the bounded in-memory store) for Redis/DB multi-replica deployments.
-- **Link preview & management**: `PeekLinkTicket` (read-only non-secret preview), `CompleteUnboundBindForAccount(ctx, BindRequest)` (rejects impersonation; enforces email match by default), `ListAccountLinks`, and `UnbindAccountLink` (enforces ownership). Every `ExternalLink` also carries an immutable `LinkID` (migration `4920009_oidc_link_id.sql`) and instance-scoped `ExternalLink.RoleOrigin()`, and both callback logins (even when `RoleStore == nil`) and unbinds fence on the exact `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` tuple to prevent cross-account and same-account unbind/rebind ABA races.
+- **Link preview & management**: `PeekLinkTicket` (read-only non-secret preview), `CompleteUnboundBindForAccount(ctx, BindRequest)` (rejects impersonation; enforces email match by default), `ListAccountLinks`, and `UnbindAccountLink` (enforces ownership).
+
+## v0.8.0 Hardening: Trust Generations, Config Revision / Incarnation, Instance-Level `LinkID` Fences & Atomic UOW Commits
+
+:::tip[New in v0.8.0]
+`v0.8.0` adds tri-dialect migrations **`4920004_oidc_issuer_generation.sql`**, **`4920008_oidc_provider_revision.sql`**, and **`4920009_oidc_link_id.sql`** (paired with `security/policy` migrations `4920005`–`4920006` for origin-scoped role ownership) to close provider-mutation, pending-approval commit, and unbind/rebind ABA races (see ADR17, ADR18, ADR20):
+:::
+
+- **Atomic pending-approval creation**: `CompleteUnboundCreate` returns `(CreateResult, error)` (`CreateAuthenticated` / `CreatePendingApproval`), returning `err == nil` for pending accounts so outer `uow.Within` commits `Account` + `ExternalLink` atomically without pre-burning `LinkTicket` before policy checks.
+- **Trust generation, config revision & non-reused incarnation**: `ProviderConfig` adds `Generation`, `Revision` (whole-config optimistic concurrency token), and a 128-bit `Incarnation` bound into `AuthState` and `LinkTicket`; live links block provider deletion and in-place `IssuerURL`/`ClientID` edits (use `RotateProviderTrust`), with `Store.CompareAndSwapProvider(ctx, p, expectedRevision)` as the write linearization point.
+- **Instance-level `LinkID` fence & shared-transaction `Config.LinkTx`**: Every `ExternalLink` carries an immutable `LinkID` and instance-scoped `RoleOrigin()`. Configure `Config.LinkTx` so callbacks, create/bind, and unbind share one DB transaction across `Store` and `RoleStore`. Whether `RoleStore` is wired (`UpdateLinkSyncedRoles`) or `nil` (`VerifyLink`), login callbacks and unbinds (`DeleteLink`) fence on the exact `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` tuple to block cross-account and same-account ABA races.
 
 ---
 

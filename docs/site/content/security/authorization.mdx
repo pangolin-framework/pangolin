@@ -196,6 +196,16 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 - **原子級聯刪除**：`DeleteRoleCascade` 於同一交易清除該角色全部指派、角色授權與角色本體（仍保留系統靜態角色不可刪除保護）。
 - **自訂管理權限碼**：`policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` 可依應用命名空間覆寫內建 `permissions.read`／`permissions.manage`。
 
+### 步驟 4：v0.8.0 穩定組合介面、多來源角色所有權與 Standalone PostgreSQL RLS
+
+:::tip[New in v0.8.0]
+`v0.8.0` 針對權限評估與三庫儲存進行系統性安全加固（遷移 `4920005_policy_role_assignment_origin.sql`、`4920006_policy_origin_lock.sql`；詳見 ADR16、ADR17、ADR19）：
+:::
+
+- **穩定組合與統一父層拒絕**：新增 `policy.PrincipalAuthorizer`、`policy.RestrictionChecker` 與 `policy.RulesExplicitlyDenied`；`*policy.GrantAuthorizer` 統一跨 User／Role／Tenant／System 四層父權限顯式拒絕阻擋語意，確保透明 decorator 包裝不改變授權結果。
+- **多來源角色所有權（`Origin`）**：`policy.RoleAssignment` 新增一級公民 `Origin`，搭配 `SyncOriginRoles`、`UnassignRoleByOrigin` 與穩定鎖列防止空集合併發競態，讓手動角色指派與多個 OIDC IdP 角色同步互不覆寫。
+- **UOW 外獨立讀寫 PostgreSQL `FORCE RLS`**：`security/policy/database.Store` 全方法統一經 `withExec`，於 UOW 外進行入口授權讀取或管理寫入時，在 PostgreSQL 自動以短交易帶入可信 `scope.Current` 的 transaction-local RLS 設定並於三庫單一交易提交。
+
 ## 下一步
 
 - 如果你的專案是單純多租戶（一客戶一資料邊界），直接前往 **[HTTP 入口與稽核](http-and-audit.md)** 把認證、授權、交易與安全日誌串起來。

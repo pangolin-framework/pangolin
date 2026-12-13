@@ -3,8 +3,8 @@ title: Object Versioning & Blob Overwrite Retention
 description: Explicit-action linear snapshots, CollectionKey canonical SHA-256 deduplication, RFC 6902 key-aligned diffs, generic Reconcile restores, labels, pins, As-Of queries, protected pruning, and Blob bridge.
 ---
 
-:::tip[New in v0.5.0 · Updated in v0.5.1]
-`v0.5.0` adds `modules/objectversioning`, `modules/objectversioning/database` (migration `4800004_objectversioning.sql`), `modules/objectversioning/http`, the bridge package `modules/objectversioning/blob`, and optional `OverwritePolicy` support in `platform/blob`. `v0.5.1` adds patch migration `4800010_objectversioning_v051.sql` for full `(tenant_id, scope_kind, scope_id)` owner isolation and native atomic upserts, and hardens `Canonicalize`/`Diff`/`Reconcile`/`Prune` and Blob overwrite/cleanup lifecycle semantics.
+:::tip[New in v0.5.0 · Updated in v0.8.0]
+`v0.5.0` adds `modules/objectversioning`, `modules/objectversioning/database` (migration `4800004_objectversioning.sql`), `modules/objectversioning/http`, the bridge package `modules/objectversioning/blob`, and optional `OverwritePolicy` support in `platform/blob`. `v0.5.1` adds patch migration `4800010_objectversioning_v051.sql` for full `(tenant_id, scope_kind, scope_id)` owner isolation and native atomic upserts. `v0.8.0` hardens `modules/objectversioning/blob` so both `BeforeOverwrite` and `PruneCleanup` require an active writable UOW and use shared-reference checks plus transactional `StateDeleting` tombstones instead of pre-commit physical deletes (see below and ADR20).
 :::
 
 ## Explicit Versioning & Canonical Deduplication

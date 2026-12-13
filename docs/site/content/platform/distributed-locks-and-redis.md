@@ -76,4 +76,8 @@ func runExclusive(ctx context.Context, locker lock.Locker) error {
 
 ## 獨立 `platform/cache/redis` Sub-Module
 
-為保持核心 `go.mod` 極簡，`github.com/redis/go-redis/v9` 完全隔離在 `platform/cache/redis` 獨立 Go sub-module 中，一次提供四種 Redis Lua 實作：`NewCache`、`NewEphemeralStore`、`NewLocker`、`NewRateLimitStore` 與 `NewLoginThrottleStore`。
+為保持核心 `go.mod` 極簡，`github.com/redis/go-redis/v9` 完全隔離在 `platform/cache/redis` 獨立 Go sub-module 中，一次提供四種 Redis Lua 實作：`NewCache`、`NewEphemeralStore`、`NewLocker`、`NewRateLimitStore` 與 `NewLoginThrottleStore`：
+
+```bash
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.0
+```

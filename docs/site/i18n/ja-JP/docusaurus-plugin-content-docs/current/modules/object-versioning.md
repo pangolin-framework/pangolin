@@ -3,8 +3,8 @@ title: オブジェクトバージョン管理と Blob 上書き保持（ObjectV
 description: 明示操作による線形スナップショット、CollectionKey 正規化 SHA-256 重複排除、RFC 6902 Diff、ジェネリック Reconcile 復元、Label・Pin 保護、As-Of 検索、安全プルーニング、および Blob ブリッジ。
 ---
 
-:::tip[New in v0.5.0 · Updated in v0.5.1]
-`v0.5.0` では `modules/objectversioning`、`modules/objectversioning/database`（マイグレーション `4800004_objectversioning.sql`）、`modules/objectversioning/http`、独立ブリッジ `modules/objectversioning/blob`、および `platform/blob` のオプション `OverwritePolicy` を追加しました。`v0.5.1` ではパッチマイグレーション `4800010_objectversioning_v051.sql` で完全な `(tenant_id, scope_kind, scope_id)` 所有者分離とネイティブ原子的 UPSERT を導入し、`Canonicalize`/`Diff`/`Reconcile`/`Prune` および Blob 上書き・回収ライフサイクルを強化しました。
+:::tip[New in v0.5.0 · Updated in v0.8.0]
+`v0.5.0` では `modules/objectversioning`、`modules/objectversioning/database`（マイグレーション `4800004_objectversioning.sql`）、`modules/objectversioning/http`、独立ブリッジ `modules/objectversioning/blob`、および `platform/blob` のオプション `OverwritePolicy` を追加しました。`v0.5.1` ではパッチマイグレーション `4800010_objectversioning_v051.sql` で完全な `(tenant_id, scope_kind, scope_id)` 所有者分離とネイティブ原子的 UPSERT を導入し、`v0.8.0` では `modules/objectversioning/blob` の `BeforeOverwrite` と `PruneCleanup` をアクティブな書き込み可能 UOW 必須とし、共有参照チェックとトランザクション内 `StateDeleting` tombstone 方式へ強化しました（下記および ADR20 を参照）。
 :::
 
 ## 明示的バージョニングと正規化重複排除

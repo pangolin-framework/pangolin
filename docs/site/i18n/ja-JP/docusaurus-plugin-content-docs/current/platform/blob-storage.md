@@ -60,4 +60,8 @@ func uploadInvoice(ctx context.Context, meta blob.MetadataStore, quota blob.Quot
 
 ## 独立した `platform/blob/s3` サブモジュール
 
-`platform/blob/s3` は `aws-sdk-go-v2/service/s3` を独立 `go.mod` に隔離し、AWS S3 および S3 互換ストア（RustFS・MinIO・Cloudflare R2・Garage など、`Endpoint` と `UsePathStyle: true` を指定）に対応します。
+`platform/blob/s3` は `aws-sdk-go-v2/service/s3` を独立 `go.mod` に隔離し、AWS S3 および S3 互換ストア（RustFS・MinIO・Cloudflare R2・Garage など、`Endpoint` と `UsePathStyle: true` を指定）に対応します：
+
+```bash
+go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.8.0
+```

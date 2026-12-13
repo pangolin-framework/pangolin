@@ -47,7 +47,7 @@ func nextMemberCode(ctx context.Context, store *sequence.Store) (string, error) 
 - **結構化片段（`Segment`）**：支援 `literal`（固定常值）、`date`（日期格式）、`field`（`CodeSet` 枚舉與 `ContextValue` 上下文欄位）以及 `disk`（`digit` 數字／`alpha` 英文字母／`custom` 自訂符號盤），JSON 反序列化支援鍵序無關與大小寫不敏感 camelCase。
 - **混合進位里程表引擎**：多個符號盤（含中間分隔字元）等價於單一 `int64` 計數器，自動進位並保留格式可讀性；編譯期靜態驗證層內符號盤單射唯一性（杜絕變長自訂符號串接撞號）、採動態規劃回溯解析 `Start` 起始值，並內建 D7 日期階層檢核避免非法重置週期組合。
 - **多層 `OverflowTiers` 與不交集證明**：主進位空間用盡時無縫切換至下一個溢位層（支援同寬異符號或不同寬度），建構期靜態證明各層字元輸出集合兩兩互斥，杜絕跨層撞號；以 24 字元（96-bit）`StructureHash` + `TierEpoch` 搭配定長前綴 `CounterKey` 雜湊區分結構變更與尾端追加新溢位層，線上尾端追加溢位層**免切期、免重設計數器**（修改或縮減既有 `OverflowTiers` 會遞增 `TierEpoch` 開啟新計數空間，建議於切期點操作並為業務表加上 `UNIQUE` 約束）。
-- **唯一性範圍與 `v0.5.0` 升級**：發號機於單一 `(tenant, dispenser, period, counter-key)` 空間內保證單射唯一；若要求人類可讀字串跨不同 `ContextValue.Key` 全域唯一，呼叫端須確保 `Key ↔ Text` 一對一對應並於業務表設置 `UNIQUE` 約束。自 `v0.5.0` 跨版升級之既有資料庫可於停寫視窗呼叫 `serialnumber.DetectLegacyV050Counters` 與 `serialnumber.MigrateV050Counters` 延續舊 8-hex 計數高水位。
+- **唯一性範圍與 `v0.5.0` 升級**：發號機於單一 `(tenant, dispenser, period, counter-key)` 空間內保證單射唯一；若要求人類可讀字串跨不同 `ContextValue.Key` 全域唯一，呼叫端須確保 `Key ↔ Text` 一對一對應並於業務表設置 `UNIQUE` 約束。自 `v0.5.0` 跨版升級之既有資料庫可於停寫視窗呼叫 `serialnumber.DetectLegacyV050Counters` 與 `serialnumber.MigrateV050CountersStrict`（`v0.8.0` 新增，支援 `V050MigrationOptions{DryRun: true, Strict: true}` 預檢與 PostgreSQL `BYPASSRLS` 角色檢查；另保留 `MigrateV050Counters`）延續舊 8-hex 計數高水位。
 - **容量預警事件**：當空間使用率跨越設定門檻時，於同交易發出 `CapacityWarningEvent` Local Event。
 - **管理端 HTTP API（`modules/serialnumber/http`）**：提供 `/serial-numbers/catalog`、`/serial-numbers/sources/{source}/values`、`/serial-numbers/validate` 與 `/serial-numbers/dispensers[/{name}]`。
 

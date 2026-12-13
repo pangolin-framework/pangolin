@@ -52,8 +52,8 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `LAYER_DOMAIN_PURITY` | Forbids `domain/` from importing `database/sql`, `net/http`, DB drivers, `persistence/`, or `transport/` | None (strictly pure) |
 | `LAYER_APPLICATION_BOUNDARY` | Forbids `application/` from importing concrete DB drivers or `transport/http` | None |
 | `LAYER_NO_EXAMPLES_IMPORT` | Forbids production packages from importing `examples/` | None |
-| `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | Forbids business packages from calling `sql.Open`, `pgxpool.New`, `.BeginTx()`, or `.Pool()` directly | `//archguard:allow-raw-sql reason=...` |
-| `DATAFILTER_SOFT_DELETE_ESCAPE` | Scans raw SQL `SELECT`/`UPDATE` against `SoftDeleteTables` for missing `deleted_at` conditions in `WHERE`/`ON` (strips SQL comments and blocks `SELECT deleted_at` spoofing) | `//archguard:allow-soft-delete-escape reason=...` |
+| `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | Forbids business packages from calling `sql.Open`, `pgxpool.New`, `pgx.Connect*`, `.Begin()`, `.BeginTx()`, `.Conn()`, `.Acquire()`, `.Pool()`, or raw `QueryRowContext` bypasses directly (expanded in `v0.8.0`) | `//archguard:allow-raw-sql reason=...` |
+| `DATAFILTER_SOFT_DELETE_ESCAPE` | Scans raw SQL `SELECT`/`UPDATE` against `SoftDeleteTables` for missing `deleted_at` conditions in `WHERE`/`ON` (strips SQL comments, blocks `SELECT deleted_at` spoofing, and since `v0.8.0` flags `WHERE ... OR` tautologies and unfiltered `UNION` branches) | `//archguard:allow-soft-delete-escape reason=...` |
 | `SEED_NO_DIALECT_SQL` | Forbids hardcoding dialect-specific SQL (`$1` + `ON CONFLICT`, `INSERT IGNORE`, `INSERT OR IGNORE`) inside seed files | `//archguard:allow-dialect-sql reason=...` |
 | `PERMISSION_UNDEFINED` | (New in `v0.3.0`) When `Config.DefinedPermissions` is set (e.g., `policyRegistry.Codes()`), flags undeclared permission strings in `policy.Require` and `.Authorize` calls | `//archguard:allow-dynamic-permission reason=...` |
 | `I18N_KEY_MISSING` | (New in `v0.4.0`) When `Config.DefinedI18nKeys` is set, statically flags missing localization keys | `//archguard:allow-dynamic-i18n reason=...` |
