@@ -33,6 +33,9 @@ func run(args []string, out io.Writer) error {
 	if err := quality.CheckRepository(*root, *release); err != nil {
 		return err
 	}
+	if err := checkCoverPkgExclusions(*root); err != nil {
+		return err
+	}
 	if *profile != "" {
 		if err := checkCoverage(*root, *profile, out); err != nil {
 			return err
@@ -42,20 +45,51 @@ func run(args []string, out io.Writer) error {
 	return err
 }
 
-func checkCoverage(root, profile string, out io.Writer) error {
+func excludedFromCoverPkg(file string) bool {
+	index := strings.LastIndex(file, "/")
+	if index < 0 {
+		return false
+	}
+	pkg := file[:index]
+	return strings.Contains(pkg, "/internal/testkit/") ||
+		strings.HasSuffix(pkg, "/internal/testkit") ||
+		strings.Contains(pkg, "/infrastructure/internal/") ||
+		strings.HasSuffix(pkg, "/infrastructure/internal") ||
+		strings.Contains(pkg, "/tests/usecases/") ||
+		strings.HasSuffix(pkg, "/tests/usecases")
+}
+
+func loadSourceInventory(root string) ([]string, error) {
 	data, err := trackedPackageInventory(root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exclusionData, err := os.ReadFile(filepath.Join(root, "tests", "coverage", "exclusions.json"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var exclusions map[string]string
 	if err := json.Unmarshal(exclusionData, &exclusions); err != nil {
+		return nil, err
+	}
+	return quality.SourceInventory(bytes.NewReader(data), exclusions)
+}
+
+func checkCoverPkgExclusions(root string) error {
+	files, err := loadSourceInventory(root)
+	if err != nil {
 		return err
 	}
-	files, err := quality.SourceInventory(bytes.NewReader(data), exclusions)
+	for _, file := range files {
+		if excludedFromCoverPkg(file) {
+			return fmt.Errorf("executable file %s is excluded from -coverpkg and must be listed in tests/coverage/exclusions.json", file)
+		}
+	}
+	return nil
+}
+
+func checkCoverage(root, profile string, out io.Writer) error {
+	files, err := loadSourceInventory(root)
 	if err != nil {
 		return err
 	}
