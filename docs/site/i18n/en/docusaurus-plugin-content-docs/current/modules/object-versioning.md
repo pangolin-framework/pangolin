@@ -20,7 +20,7 @@ description: Explicit-action linear snapshots, CollectionKey canonical SHA-256 d
 
 `platform/blob` adds an optional `OverwritePolicy` (defaulting to backward-compatible in-place overwrite when nil). Applications combining Blob storage with versioning attach `modules/objectversioning/blob`'s `NewOverwriteHook` and `PruneCleanup` so file overwrites retain historical versions and pruned versions safely reclaim unreferenced blobs and quota metadata.
 
-When an overwrite keeps history, the version snapshot and the blob replacement must commit in one transaction: call `Stage` outside the UOW to upload the new content, then call `OverwriteFromStaged` inside a writable UOW. Calling `Overwrite` outside a UOW returns `UOW_REQUIRED` before anything is written.
+When an overwrite keeps history, the version snapshot and the blob replacement must commit in one transaction: call `Stage` outside the UOW to upload the new content, then call `OverwriteFromStaged` inside a writable UOW. Calling `Overwrite` outside a UOW returns `UOW_REQUIRED` before anything is written. Likewise, `PruneCleanup` must run alongside `Service.Prune` inside an active writable UOW: it checks remaining/restored versions of the same object in that transaction to protect shared blob references, marks unreferenced archived blobs `StateDeleting` atomically (releasing quota on commit without performing irreversible physical deletes before commit, and calling `uow.Fail` on any error), and relies on post-commit `Registry.CollectOrphans` on the worker role to remove physical bytes and finalize tombstones. If `reg` does not carry an `*OverwriteHook`, pass `ovblob.PruneCleanup(reg, svc)` explicitly.
 
 ```go
 package example

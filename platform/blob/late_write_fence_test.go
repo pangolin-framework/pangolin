@@ -215,3 +215,270 @@ func TestReviewStageCancelsPutWhenLeaseCannotBeConfirmed(t *testing.T) {
 		})
 	}
 }
+
+type hookDeleteProvider struct {
+	*blob.MemoryProvider
+	onDelete func(key string)
+}
+
+func (p *hookDeleteProvider) Delete(ctx context.Context, key string) error {
+	if p.onDelete != nil {
+		p.onDelete(key)
+	}
+	return p.MemoryProvider.Delete(ctx, key)
+}
+
+// A-02 + A-03: FinalizeOrphan refuses to remove a tombstone whose late-write
+// fence was extended after ListOrphans; DeleteRecord and MarkDeleting never
+// bypass an active upload lease or late-write fence.
+func TestReviewFinalizeOrphanAndMarkDeletingPreserveActiveFences(t *testing.T) {
+	for name, open := range blobStores(t) {
+		t.Run(name, func(t *testing.T) {
+			st := open(t)
+			clk := clock.NewFake(clock.SentinelTime)
+			ctx := tenantScope(t, "t1")
+			gcCtx := context.Background()
+			now := clk.Now().UTC()
+
+			// A-03: MarkDeleting and Container.DeleteRecord reject StateUploading
+			// without clearing UploadToken, UploadLeaseUntil or releasing quota.
+			up := uploadingRow("active-up", now, now.Add(30*time.Second))
+			if err := st.ReserveAndInsertUploading(gcCtx, up, 10); err != nil {
+				t.Fatal(err)
+			}
+			var extProv *hookDeleteProvider
+			extProv = &hookDeleteProvider{MemoryProvider: blob.NewMemoryProvider()}
+			reg, err := blob.NewRegistry(extProv, st, blob.WithClock(clk))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.Register(blob.ContainerConfig{Name: "docs", UploadLease: 30 * time.Second}); err != nil {
+				t.Fatal(err)
+			}
+			c, _ := reg.Container("docs")
+			if _, err := c.MarkDeleting(ctx, up.ID); !errors.Is(err, blob.ErrStateConflict) {
+				t.Fatalf("MarkDeleting on StateUploading = %v, want ErrStateConflict", err)
+			}
+			if err := c.DeleteRecord(ctx, up.ID); !errors.Is(err, blob.ErrStateConflict) {
+				t.Fatalf("Container.DeleteRecord on StateUploading = %v, want ErrStateConflict", err)
+			}
+			// Quota is still reserved (limit 10 full), and GC does not enumerate active-up.
+			if err := st.ReserveAndInsertUploading(gcCtx, uploadingRow("over-quota", now, now.Add(30*time.Second)), 10); !errors.Is(err, blob.ErrQuotaExceeded) {
+				t.Fatalf("quota prematurely released on rejected MarkDeleting: %v", err)
+			}
+			if orphans, err := st.ListOrphans(gcCtx, now, 10); err != nil || len(orphans) != 0 {
+				t.Fatalf("active upload listed as orphan: %+v %v", orphans, err)
+			}
+
+			// Reclaim active-up after its lease expires -> fenced tombstone at +61s.
+			clk.Advance(31 * time.Second)
+			if rep, err := reg.CollectOrphans(gcCtx, 10); err != nil || rep.Fenced != 1 || rep.Deleted != 0 {
+				t.Fatalf("first GC = %+v %v", rep, err)
+			}
+			// Direct store.DeleteRecord and Container.DeleteRecord must NOT delete a fenced tombstone!
+			if err := st.DeleteRecord(gcCtx, up.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.DeleteRecord(ctx, up.ID); !errors.Is(err, blob.ErrStateConflict) {
+				t.Fatalf("Container.DeleteRecord on active fence = %v, want ErrStateConflict", err)
+			}
+			if got, ok, err := st.Get(gcCtx, up.ID, "docs", "t1", "tenant", "t1"); err != nil || !ok || got.UploadLeaseUntil == nil {
+				t.Fatalf("fenced tombstone bypassed: %+v %v %v", got, ok, err)
+			}
+
+			// A-02: Advance to fence expiry (+61s). During GC's physical Delete,
+			// late uploader cleanup calls AbandonUpload and extends the fence to +91s!
+			clk.Advance(30 * time.Second)
+			extendedFence := clk.Now().UTC().Add(30 * time.Second)
+			extProv.onDelete = func(key string) {
+				if key == up.StorageKey {
+					extProv.onDelete = nil
+					if err := st.AbandonUpload(gcCtx, up.ID, up.UploadToken, clk.Now().UTC(), extendedFence); err != nil {
+						t.Errorf("concurrent AbandonUpload fence extension: %v", err)
+					}
+				}
+			}
+			rep, err := reg.CollectOrphans(gcCtx, 10)
+			if err != nil || rep.Scanned != 1 || rep.Deleted != 0 || rep.Failed != 0 {
+				t.Fatalf("GC during fence extension = %+v %v, want Scanned=1 Deleted=0 Failed=0", rep, err)
+			}
+			got, ok, err := st.Get(gcCtx, up.ID, "docs", "t1", "tenant", "t1")
+			if err != nil || !ok || got.State != blob.StateDeleting || got.UploadLeaseUntil == nil || !got.UploadLeaseUntil.UTC().Equal(extendedFence) {
+				t.Fatalf("extended fence tombstone lost: %+v %v %v", got, ok, err)
+			}
+			// Late write lands before extendedFence (+91s); next sweep after +91s reclaims both bytes and record!
+			if err := extProv.Put(gcCtx, up.StorageKey, bytes.NewBufferString("late-after-extend"), 17, "text/plain"); err != nil {
+				t.Fatal(err)
+			}
+			if rep, err := reg.CollectOrphans(gcCtx, 10); err != nil || rep.Scanned != 0 {
+				t.Fatalf("GC before extended fence = %+v %v", rep, err)
+			}
+			clk.Advance(30 * time.Second)
+			if rep, err := reg.CollectOrphans(gcCtx, 10); err != nil || rep.Deleted != 1 {
+				t.Fatalf("GC after extended fence = %+v %v", rep, err)
+			}
+			if exists, _ := extProv.Exists(gcCtx, up.StorageKey); exists {
+				t.Fatal("late bytes survived post-extension sweep")
+			}
+			if _, ok, _ := st.Get(gcCtx, up.ID, "docs", "t1", "tenant", "t1"); ok {
+				t.Fatal("tombstone survived post-extension sweep")
+			}
+			if _, err := st.FinalizeOrphan(gcCtx, "", nil, clk.Now()); !errors.Is(err, blob.ErrInvalid) {
+				t.Fatalf("FinalizeOrphan empty id = %v, want ErrInvalid", err)
+			}
+			if reg.OverwritePolicy() != nil {
+				t.Fatalf("expected nil OverwritePolicy, got %v", reg.OverwritePolicy())
+			}
+			// Container.DeleteRecord succeeds on a fenced tombstone once its fence has expired.
+			expUp := uploadingRow("expired-fence-del", clk.Now().UTC(), clk.Now().UTC().Add(30*time.Second))
+			if err := st.ReserveAndInsertUploading(gcCtx, expUp, -1); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.AbandonUpload(gcCtx, expUp.ID, expUp.UploadToken, clk.Now().UTC(), clk.Now().UTC().Add(10*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(11 * time.Second)
+			if err := c.DeleteRecord(ctx, expUp.ID); err != nil {
+				t.Fatalf("Container.DeleteRecord after fence expiry = %v", err)
+			}
+		})
+	}
+}
+
+type ambiguousCompleteStore struct {
+	blob.MetadataStore
+	mode       string // "rollback-unknown", "commit-staged-unknown", "commit-promoted-unknown", "outage"
+	abandonErr error
+	lastID     string
+}
+
+func (s *ambiguousCompleteStore) ReserveAndInsertUploading(ctx context.Context, obj blob.Object, limitBytes int64) error {
+	s.lastID = obj.ID
+	return s.MetadataStore.ReserveAndInsertUploading(ctx, obj, limitBytes)
+}
+
+func (s *ambiguousCompleteStore) CompleteUpload(ctx context.Context, id, uploadToken string, now, stagedExpiresAt time.Time) error {
+	switch s.mode {
+	case "rollback-unknown":
+		return errors.New("network drop before commit")
+	case "commit-staged-unknown":
+		if err := s.MetadataStore.CompleteUpload(ctx, id, uploadToken, now, stagedExpiresAt); err != nil {
+			return err
+		}
+		return errors.New("network drop after commit")
+	case "commit-promoted-unknown":
+		if err := s.MetadataStore.CompleteUpload(ctx, id, uploadToken, now, stagedExpiresAt); err != nil {
+			return err
+		}
+		if _, err := s.MetadataStore.Commit(ctx, id, "docs", "t1", "tenant", "t1", now); err != nil {
+			return err
+		}
+		return errors.New("network drop after downstream commit")
+	default:
+		return s.MetadataStore.CompleteUpload(ctx, id, uploadToken, now, stagedExpiresAt)
+	}
+}
+
+func (s *ambiguousCompleteStore) AbandonUpload(ctx context.Context, id, uploadToken string, now, lateWriteFenceUntil time.Time) error {
+	if s.abandonErr != nil {
+		return s.abandonErr
+	}
+	return s.MetadataStore.AbandonUpload(ctx, id, uploadToken, now, lateWriteFenceUntil)
+}
+
+// A-06: CompleteUpload unknown outcomes verify cleanup ownership before
+// deleting physical bytes, protecting committed rows and DB-outage states while
+// releasing quota cleanly on unreturned uploads.
+func TestReviewCompleteUploadUnknownOutcomeCleanupOwnership(t *testing.T) {
+	for name, open := range blobStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := tenantScope(t, "t1")
+			gcCtx := context.Background()
+
+			// 1. Underlying CompleteUpload rolled back -> cleanup confirms ownership and removes bytes + quota.
+			st1 := open(t)
+			prov1 := blob.NewMemoryProvider()
+			wrap1 := &ambiguousCompleteStore{MetadataStore: st1, mode: "rollback-unknown"}
+			reg1, _ := blob.NewRegistry(prov1, wrap1, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) { return 10, nil }))
+			_ = reg1.Register(blob.ContainerConfig{Name: "docs", QuotaFeature: "q"})
+			c1, _ := reg1.Container("docs")
+			if _, err := c1.Stage(ctx, "rb.txt", "text/plain", bytes.NewBufferString("0123456789")); err == nil {
+				t.Fatal("expected rollback-unknown error")
+			}
+			if _, ok, _ := st1.Get(gcCtx, wrap1.lastID, "docs", "t1", "tenant", "t1"); ok {
+				t.Fatal("rolled-back unknown upload left record")
+			}
+			if exists, _ := prov1.Exists(gcCtx, "t1/tenant/t1/docs/"+wrap1.lastID); exists {
+				t.Fatal("rolled-back unknown upload left physical bytes")
+			}
+			// Full 10-byte quota is immediately reusable!
+			wrap1.mode = ""
+			if _, err := c1.Stage(ctx, "ok.txt", "text/plain", bytes.NewBufferString("0123456789")); err != nil {
+				t.Fatalf("quota leaked after rollback-unknown: %v", err)
+			}
+
+			// 2. Underlying CompleteUpload committed StateStaged, Stage returns error -> AbandonUpload reclaims staged row + bytes + quota!
+			st2 := open(t)
+			prov2 := blob.NewMemoryProvider()
+			wrap2 := &ambiguousCompleteStore{MetadataStore: st2, mode: "commit-staged-unknown"}
+			reg2, _ := blob.NewRegistry(prov2, wrap2, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) { return 10, nil }))
+			_ = reg2.Register(blob.ContainerConfig{Name: "docs", QuotaFeature: "q"})
+			c2, _ := reg2.Container("docs")
+			if _, err := c2.Stage(ctx, "st.txt", "text/plain", bytes.NewBufferString("0123456789")); err == nil {
+				t.Fatal("expected commit-staged-unknown error")
+			}
+			if _, ok, _ := st2.Get(gcCtx, wrap2.lastID, "docs", "t1", "tenant", "t1"); ok {
+				t.Fatal("unreturned staged upload left dangling metadata")
+			}
+			if exists, _ := prov2.Exists(gcCtx, "t1/tenant/t1/docs/"+wrap2.lastID); exists {
+				t.Fatal("unreturned staged upload left physical bytes")
+			}
+			wrap2.mode = ""
+			if _, err := c2.Stage(ctx, "ok2.txt", "text/plain", bytes.NewBufferString("0123456789")); err != nil {
+				t.Fatalf("quota leaked after commit-staged-unknown: %v", err)
+			}
+
+			// 3. Underlying CompleteUpload committed AND row was promoted to StateCommitted -> bytes MUST NOT be deleted!
+			st3 := open(t)
+			prov3 := blob.NewMemoryProvider()
+			wrap3 := &ambiguousCompleteStore{MetadataStore: st3, mode: "commit-promoted-unknown"}
+			reg3, _ := blob.NewRegistry(prov3, wrap3)
+			_ = reg3.Register(blob.ContainerConfig{Name: "docs"})
+			c3, _ := reg3.Container("docs")
+			if _, err := c3.Stage(ctx, "cm.txt", "text/plain", bytes.NewBufferString("committed!")); err == nil {
+				t.Fatal("expected commit-promoted-unknown error")
+			}
+			if exists, _ := prov3.Exists(gcCtx, "t1/tenant/t1/docs/"+wrap3.lastID); !exists {
+				t.Fatal("DATA LOSS: cleanupUpload deleted physical bytes of StateCommitted row!")
+			}
+			if _, rc, err := c3.Open(ctx, wrap3.lastID); err != nil {
+				t.Fatalf("Open committed object failed: %v", err)
+			} else {
+				_ = rc.Close()
+			}
+
+			// 4. Cleanup DB outage -> bytes MUST NOT be deleted while DB state is unconfirmed; GC reconciles after recovery.
+			st4 := open(t)
+			clk4 := clock.NewFake(clock.SentinelTime)
+			prov4 := blob.NewMemoryProvider()
+			wrap4 := &ambiguousCompleteStore{MetadataStore: st4, mode: "commit-staged-unknown", abandonErr: errors.New("db outage")}
+			reg4, _ := blob.NewRegistry(prov4, wrap4, blob.WithClock(clk4))
+			_ = reg4.Register(blob.ContainerConfig{Name: "docs", StagingTTL: time.Minute})
+			c4, _ := reg4.Container("docs")
+			if _, err := c4.Stage(ctx, "outage.txt", "text/plain", bytes.NewBufferString("staged-bytes")); err == nil {
+				t.Fatal("expected outage error")
+			}
+			if exists, _ := prov4.Exists(gcCtx, "t1/tenant/t1/docs/"+wrap4.lastID); !exists {
+				t.Fatal("cleanupUpload deleted bytes during DB outage without confirming ownership")
+			}
+			wrap4.abandonErr = nil
+			clk4.Advance(2 * time.Minute)
+			if rep, err := reg4.CollectOrphans(gcCtx, 10); err != nil || rep.Deleted != 1 {
+				t.Fatalf("GC reconciliation after DB outage = %+v %v", rep, err)
+			}
+			if exists, _ := prov4.Exists(gcCtx, "t1/tenant/t1/docs/"+wrap4.lastID); exists {
+				t.Fatal("GC did not reconcile bytes after DB recovery")
+			}
+		})
+	}
+}

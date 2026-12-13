@@ -250,7 +250,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **內網 IdP 與自簽 CA TLS**：`Config.AllowPrivateNetworks`（允許 RFC1918／ULA／CGNAT HTTPS，持續封鎖 loopback 與 `169.254.169.254`／`fe80::/10` 雲端 Metadata SSRF）、`Config.AllowLoopback`（僅限測試 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify` 與 `Config.HTTPClientForProvider`。
 - **企業授權閘門與註冊政策**：`ProviderConfig.AllowedGroups`（未命中即回 `ErrGroupNotAllowed`）與 `ProviderConfig.RegistrationMode`（`""` 預設／`"auto"`／`"approval"`／`"disabled"` 回 `ErrRegistrationDisabled`）。
 - **可替換 `Config.StateStore`**：將短效 `AuthState` 與 `LinkTicket` 抽象為 `StateStore` 介面（預設維持有界記憶體實作），方便多副本部署改掛 Redis／DB 共享狀態。
-- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。
+- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。每筆 `ExternalLink` 亦攜帶不可變 `LinkID`（遷移 `4920009_oidc_link_id.sql`）與實例專屬角色來源 `ExternalLink.RoleOrigin()`，不論是否配置 `RoleStore`，回呼與解綁皆以完整 `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` 通過精確實例圍欄，阻擋解綁再綁定（跨帳號或同帳號 ABA）造成的過期回呼發證或誤刪。
 
 ---
 

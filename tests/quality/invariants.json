@@ -302,7 +302,8 @@
       "UC-POL-11",
       "UC-OIDC-04",
       "UC-OIDC-05",
-      "UC-OIDC-06"
+      "UC-OIDC-06",
+      "UC-OIDC-07"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -371,7 +372,8 @@
         "tests/usecases/security/policy.TestUC_POL_11_StandaloneManagementFollowsBoundScope",
         "modules/identity/oidc.TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage",
         "modules/identity/oidc.TestUC_OIDC_05_ProviderRevisionAndIncarnationFence",
-        "modules/identity/oidc.TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence"
+        "modules/identity/oidc.TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence",
+        "modules/identity/oidc.TestUC_OIDC_07_LinkIdentityABAAndRolelessFence"
       ]
     }
   },
@@ -477,7 +479,8 @@
       "UC-BLB-09",
       "UC-BLB-10",
       "UC-BLB-11",
-      "UC-BLB-12"
+      "UC-BLB-12",
+      "UC-VER-11"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -493,7 +496,8 @@
         "tests/usecases/platform/blob.TestUC_BLB_09_GCOverwriteAndLateUploadFailureHistories",
         "tests/usecases/platform/blob.TestUC_BLB_10_AtomicStoreReplaceCannotEscapeFailureOrForgeQuota",
         "tests/usecases/platform/blob.TestUC_BLB_11_HardLeaseAndLateWriteFence",
-        "tests/usecases/platform/blob.TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole"
+        "tests/usecases/platform/blob.TestUC_BLB_12_StandaloneStoreRunsAsApplicationRole",
+        "tests/usecases/modules/objectversioning.TestUC_VER_11_BlobBridgePruneRollbackRetryAndSharedReferenceSafety"
       ]
     }
   },
@@ -643,7 +647,8 @@
       "UC-WF-11",
       "UC-RTM-06",
       "UC-RTM-07",
-      "UC-PKA-01"
+      "UC-PKA-01",
+      "UC-VER-11"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -711,7 +716,8 @@
         "tests/usecases/modules/workflow.TestUC_WF_11_NewEngineResumesPersistedV1State",
         "tests/usecases/modules/realtime.TestUC_RTM_06_TwoNodesJetStreamRoutesToOwnClientsControlExcluded",
         "tests/usecases/modules/realtime.TestUC_RTM_07_SlowClientEvictedAndBoundedDrain",
-        "tests/usecases/modules/pubkeyauth.TestUC_PKA_01_OutOfBandEnrollmentRFC10027ConfirmationAndSignedRequests"
+        "tests/usecases/modules/pubkeyauth.TestUC_PKA_01_OutOfBandEnrollmentRFC10027ConfirmationAndSignedRequests",
+        "tests/usecases/modules/objectversioning.TestUC_VER_11_BlobBridgePruneRollbackRetryAndSharedReferenceSafety"
       ]
     }
   },

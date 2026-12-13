@@ -46,7 +46,7 @@ func TestReviewProviderCASRejectsStaleWritersAndDeleteRetainsRevocationEvidence(
 		t.Fatal(err)
 	}
 	for _, subject := range []string{"subject-a", "subject-b"} {
-		if err := store.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "p", ProviderGeneration: 2, IssuerURL: p.IssuerURL, ExternalSubject: subject, AccountID: "account", SyncedRoles: []string{"editor"}, LinkedAt: clk.Now()}); err != nil {
+		if err := store.CreateLink(ctx, oidc.ExternalLink{LinkID: "legacy_" + subject, TenantID: "t1", ProviderID: "p", ProviderGeneration: 2, IssuerURL: p.IssuerURL, ExternalSubject: subject, AccountID: "account", SyncedRoles: []string{"editor"}, LinkedAt: clk.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}

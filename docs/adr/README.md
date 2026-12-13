@@ -23,6 +23,7 @@
 | [ADR17](ADR17-review-regression-boundaries.md) | Blob 原子替換、OIDC 來源／CAS、明確歷史對帳與最小 worker 排程權限 | panGOlin maintainers |
 | [ADR18](ADR18-review-5a4ca2e-fences.md) | OIDC 設定 revision／provider incarnation／link fence、Blob 硬租約與晚到寫入 tombstone、UC fixture 容量與角色 | panGOlin maintainers |
 | [ADR19](ADR19-policy-store-standalone-rls.md) | Permission store 的 UOW 外讀寫依可信 binding 設定 RLS 並以單一交易提交 | panGOlin maintainers |
+| [ADR20](ADR20-review-8aa3c5b-fences.md) | OIDC LinkID 實例圍欄與無角色登入圍欄、Blob 墓碑圍欄重驗／上傳租約保護／清理所有權確認、版本修剪交易墓碑與候選分支 CI 觸發 | panGOlin maintainers |
 
 責任角色尚未指派實際人員。核心公開 Port 已凍結為可編譯宣告並以 API surface gate 保護；95 組案例已拆成 421 個具名子情境，fixture、Profile 適用性、排程假設及驗證入口已固定。同 commit 的 M0 gate 證據由 `scripts/m0.py` 收集。Runtime 功能依原正式交付節點實作，不以 M0 通過取代。
 

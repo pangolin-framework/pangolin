@@ -111,6 +111,63 @@ func TestSQLiteBlobStoreUOWAndErrorBranches(t *testing.T) {
 	if err := st.DeleteRecord(closedCtx, "u1"); !errors.Is(err, uow.ErrClosed) {
 		t.Fatalf("DeleteRecord closed UOW: %v", err)
 	}
+	if _, err := st.FinalizeOrphan(closedCtx, "u1", nil, now); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("FinalizeOrphan closed UOW: %v", err)
+	}
+	if _, err := st.FinalizeOrphan(ctx, "", nil, now); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("FinalizeOrphan empty id: %v", err)
+	}
+	if err := st.AbandonUpload(ctx, "", "tok", now, now); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("AbandonUpload empty id: %v", err)
+	}
+	if err := st.AbandonUpload(ctx, "missing", "tok", now, now); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("AbandonUpload missing: %v", err)
+	}
+	if err := st.AbandonUpload(closedCtx, "u1", "tok", now, now); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("AbandonUpload closed UOW: %v", err)
+	}
+	if _, err := st.Replace(closedCtx, obj, obj, false, now); !errors.Is(err, uow.ErrClosed) {
+		t.Fatalf("Replace closed UOW: %v", err)
+	}
+	if _, err := st.Replace(ctx, obj, obj, false, now); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("Replace identical id: %v", err)
+	}
+
+	// Cover AbandonUpload on committed row (ErrStateConflict) and Replace preserve=true / missing staged conflict.
+	lease := now.Add(time.Minute)
+	upA := blob.Object{
+		ID: "ra", Container: "docs", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		LogicalName: "ra.txt", StorageKey: "t1/tenant/t1/docs/ra", ContentType: "text/plain",
+		SizeBytes: 4, SHA256: "h", State: blob.StateUploading, UploadToken: "tok-ra",
+		UploadLeaseUntil: &lease, CreatedAt: now,
+	}
+	if err := st.ReserveAndInsertUploading(ctx, upA, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteUpload(ctx, "ra", "tok-ra", now, exp); err != nil {
+		t.Fatal(err)
+	}
+	cmA, err := st.Commit(ctx, "ra", "docs", "t1", "tenant", "t1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AbandonUpload(ctx, "ra", "tok-ra", now, lease); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("AbandonUpload on committed row = %v, want ErrStateConflict", err)
+	}
+	if _, err := st.Replace(ctx, cmA, blob.Object{ID: "missing-staged", Container: "docs", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1"}, true, now); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("Replace missing staged = %v, want ErrStateConflict", err)
+	}
+	upB := upA
+	upB.ID, upB.StorageKey, upB.UploadToken = "rb", "t1/tenant/t1/docs/rb", "tok-rb"
+	if err := st.ReserveAndInsertUploading(ctx, upB, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteUpload(ctx, "rb", "tok-rb", now, exp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Replace(ctx, cmA, upB, true, now); err != nil {
+		t.Fatalf("Replace preserve=true = %v", err)
+	}
 	if _, err := st.ListOrphans(closedCtx, now, 10); !errors.Is(err, uow.ErrClosed) {
 		t.Fatalf("ListOrphans closed UOW: %v", err)
 	}

@@ -244,7 +244,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **社内閉域網 IdP と自己署名 CA TLS**：`Config.AllowPrivateNetworks`（RFC1918／ULA／CGNAT の HTTPS を許可しつつ loopback と `169.254.169.254`／`fe80::/10` メタデータ SSRF を遮断）、`Config.AllowLoopback`（テスト用 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify`、`Config.HTTPClientForProvider`。
 - **エンタープライズ認可ゲートと登録ポリシー**：`ProviderConfig.AllowedGroups`（不一致時は `ErrGroupNotAllowed`）および `ProviderConfig.RegistrationMode`（`""` 既定／`"auto"`／`"approval"`／`"disabled"` で `ErrRegistrationDisabled`）。
 - **差し替え可能 `Config.StateStore`**：短命な `AuthState` と `LinkTicket` を `StateStore` インターフェースへ抽象化（既定は上限付きメモリ実装）し、マルチレプリカ環境での Redis／DB 共有に対応。
-- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。
+- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。さらに各 `ExternalLink` は不変の `LinkID`（マイグレーション `4920009_oidc_link_id.sql`）とインスタンス単位の `ExternalLink.RoleOrigin()` を持ち、`RoleStore` の有無にかかわらずコールバックと連携解除の双方が完全な `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` でフェンシングされ、解除後の再連携（別アカウント／同一アカウント ABA）による古いコールバックのトークン発行や誤削除を防止します。
 
 ---
 

@@ -477,11 +477,20 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 
 	// ListAccountLinks, DeleteLink, DeleteProvider coverage.
 	links, err := dbStore.ListAccountLinks(ctx, "t1", bob.ID)
-	if err != nil || len(links) != 1 || !slices.Equal(links[0].SyncedRoles, []string{"role-eng"}) {
+	if err != nil || len(links) != 1 || !slices.Equal(links[0].SyncedRoles, []string{"role-eng"}) || links[0].LinkID == "" {
 		t.Fatalf("ListAccountLinks = (%+v, %v)", links, err)
 	}
-	if err := dbStore.DeleteLink(ctx, "t1", "idp1", 1, "sub-bob-sync"); err != nil {
+	if err := dbStore.VerifyLink(ctx, links[0]); err != nil {
+		t.Fatalf("VerifyLink: %v", err)
+	}
+	if err := dbStore.DeleteLink(ctx, links[0]); err != nil {
 		t.Fatal(err)
+	}
+	if err := dbStore.VerifyLink(ctx, links[0]); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("VerifyLink after delete = %v, want ErrLinkNotFound", err)
+	}
+	if err := dbStore.DeleteLink(ctx, links[0]); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("DeleteLink missing = %v, want ErrLinkNotFound", err)
 	}
 	if err := oidcSvc.DeleteProvider(ctx, "t1", "idp1"); err != nil {
 		t.Fatal(err)
@@ -734,8 +743,17 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	if err := dbStore.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "idp1", ExternalSubject: "s", AccountID: "u", LinkedAt: *now}); err == nil {
 		t.Fatal("CreateLink closed DB succeeded")
 	}
-	if err := dbStore.UpdateLinkSyncedRoles(ctx, "t1", "idp1", 1, "s", nil); err == nil {
+	if err := dbStore.UpdateLinkSyncedRoles(ctx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "idp1", ProviderGeneration: 1, ExternalSubject: "s", AccountID: "u"}, nil); err == nil {
 		t.Fatal("UpdateLinkSyncedRoles closed DB succeeded")
+	}
+	if err := dbStore.VerifyLink(ctx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "idp1", ProviderGeneration: 1, ExternalSubject: "s", AccountID: "u"}); err == nil {
+		t.Fatal("VerifyLink closed DB succeeded")
+	}
+	if err := dbStore.DeleteLink(ctx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "idp1", ProviderGeneration: 1, ExternalSubject: "s", AccountID: "u"}); err == nil {
+		t.Fatal("DeleteLink closed DB succeeded")
+	}
+	if got := oidc.LinkRoleOrigin("idp1", 0, "s"); got != oidc.LinkRoleOrigin("idp1", 1, "s") {
+		t.Fatalf("LinkRoleOrigin generation<=0 = %q", got)
 	}
 }
 
@@ -806,18 +824,50 @@ func TestOIDCSQLiteUpgradeV050ToV051(t *testing.T) {
 		t.Fatal(err)
 	}
 	link, err := st.GetLink(ctx, "t1", "g", 1, "sub1")
-	if err != nil || link.AccountID != "u1" || len(link.SyncedRoles) != 0 {
+	if err != nil || link.AccountID != "u1" || len(link.SyncedRoles) != 0 || !strings.HasPrefix(link.LinkID, "legacy_") {
 		t.Fatalf("upgraded link = (%+v, %v)", link, err)
 	}
-	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", 1, "sub1", []string{"role-a"}); err != nil {
+	if err := st.UpdateLinkSyncedRoles(ctx, link, []string{"role-a"}); err != nil {
 		t.Fatalf("UpdateLinkSyncedRoles: %v", err)
 	}
 	link, err = st.GetLink(ctx, "t1", "g", 1, "sub1")
 	if err != nil || !slices.Equal(link.SyncedRoles, []string{"role-a"}) {
 		t.Fatalf("updated link = (%+v, %v)", link, err)
 	}
-	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", 1, "missing", []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
+	missing := link
+	missing.ExternalSubject = "missing"
+	if err := st.UpdateLinkSyncedRoles(ctx, missing, []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
 		t.Fatalf("UpdateLinkSyncedRoles missing = %v, want ErrLinkNotFound", err)
+	}
+	wrongLinkID := link
+	wrongLinkID.LinkID = "forged-link-id"
+	if err := st.UpdateLinkSyncedRoles(ctx, wrongLinkID, []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("UpdateLinkSyncedRoles wrong link_id = %v, want ErrLinkNotFound", err)
+	}
+	if err := st.UpdateLinkSyncedRoles(ctx, oidc.ExternalLink{}, nil); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("UpdateLinkSyncedRoles empty identity = %v, want ErrInvalid", err)
+	}
+	if err := st.VerifyLink(ctx, oidc.ExternalLink{}); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("VerifyLink empty identity = %v, want ErrInvalid", err)
+	}
+	if err := st.DeleteLink(ctx, oidc.ExternalLink{}); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("DeleteLink empty identity = %v, want ErrInvalid", err)
+	}
+	if err := st.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "g", ExternalSubject: "sub-empty-acc"}); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("CreateLink empty account = %v, want ErrInvalid", err)
+	}
+	// DBStore.UpsertProvider administrative create + update + trust conflict branches.
+	adminProv := oidc.ProviderConfig{TenantID: "t1", ID: "adm", Name: "Admin", IssuerURL: "https://adm.example.com", ClientID: "c1", ClientSecretEnc: "enc", RedirectURL: "https://app.test/cb", Enabled: true}
+	if err := st.UpsertProvider(ctx, adminProv); err != nil {
+		t.Fatalf("DBStore.UpsertProvider create: %v", err)
+	}
+	adminProv.Name = "Admin v2"
+	if err := st.UpsertProvider(ctx, adminProv); err != nil {
+		t.Fatalf("DBStore.UpsertProvider update: %v", err)
+	}
+	adminProv.IssuerURL = "https://other.example.com"
+	if err := st.UpsertProvider(ctx, adminProv); !errors.Is(err, oidc.ErrConflict) {
+		t.Fatalf("DBStore.UpsertProvider unrotated issuer = %v, want ErrConflict", err)
 	}
 	// Duplicate CreateLink -> ErrConflict.
 	if err := st.CreateLink(ctx, link); !errors.Is(err, oidc.ErrConflict) {
