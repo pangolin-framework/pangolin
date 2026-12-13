@@ -33,6 +33,10 @@ class ContractChecks(unittest.TestCase):
             {"groups": 104, "named_subtests": 593, "profiles": 3, "fixture_files": 4},
         )
 
+    def test_tools_check_verifies_coverpkg_exclusions(self):
+        output = contracts.command(["go", "run", "./tools/check"], ROOT)
+        self.assertIn("Contract inventory valid", output)
+
     def test_product_version_rejects_version_drift(self):
         expected = product_version.read(ROOT)
         self.assertEqual(product_version.check(ROOT), expected)

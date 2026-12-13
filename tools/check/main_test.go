@@ -110,6 +110,30 @@ func TestCoverageCLIRejectsIncompleteEvidence(t *testing.T) {
 	}
 }
 
+func TestCheckCoverPkgExclusionsRejectsUnlistedFixture(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module github.com/pangolin-framework/pangolin\n\ngo 1.27.0\n")
+	write("tests/usecases/internal/ucharness/entry.go", "package ucharness\nfunc Helper() int { return 1 }\n")
+	write("tests/coverage/exclusions.json", "{}")
+	if err := checkCoverPkgExclusions(root); err == nil || !strings.Contains(err.Error(), "entry.go") {
+		t.Fatalf("expected unlisted -coverpkg-excluded file error, got %v", err)
+	}
+	write("tests/coverage/exclusions.json", `{"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/entry.go":"test fixture"}`)
+	if err := checkCoverPkgExclusions(root); err != nil {
+		t.Fatalf("listed fixture rejected: %v", err)
+	}
+}
+
 // A module fixture outside any git scope keeps the earlier `go list ./...`
 // inventory semantics; no other git failure may fall back silently. Under a
 // GOTMPDIR inside the repository go test redirects t.TempDir into the
