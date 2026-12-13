@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -196,6 +197,10 @@ func (s *Store) ReadDetailed(ctx context.Context, layers []settings.Layer, key s
 	if err != nil {
 		return settings.DetailedSnapshot{}, err
 	}
+	return s.readDetailedWith(ctx, exec, layers, key)
+}
+
+func (s *Store) readDetailedWith(ctx context.Context, exec queryExec, layers []settings.Layer, key string) (settings.DetailedSnapshot, error) {
 	d := s.Dialect.Effective()
 
 	var version uint64
@@ -421,7 +426,177 @@ func (s *Store) deferPublishInUOW(ctx context.Context, ch settings.Change) {
 	}
 }
 
+// RunAtomic implements settings.AtomicProvider. It opens a single database
+// transaction (or participates in the active writable UOW), acquires the
+// cross-process serialization lock on pangolin_settings_meta(id=1) BEFORE any
+// reads (ensuring cross-node serialized visibility on PostgreSQL, MySQL 8.4,
+// and SQLite), executes fn with a transactional WritableProvider, and defers
+// Change notifications until after commit.
+func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvider) error) error {
+	if s == nil || s.DB == nil || ctx == nil || fn == nil {
+		return settings.ErrInvalid
+	}
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		txp := &txProvider{store: s, exec: exec}
+		completed := false
+		var runErr error
+		defer func() {
+			txp.close()
+			if !completed {
+				if sc, ok := uow.Current(ctx); ok {
+					cause := runErr
+					if cause == nil {
+						cause = errors.New("settings RunAtomic aborted")
+					}
+					_ = sc.SetRollbackOnly(cause)
+				}
+			}
+		}()
+		if _, err := exec.exec(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+			runErr = err
+			return err
+		}
+		if err := fn(txp); err != nil {
+			runErr = err
+			return err
+		}
+		changes := txp.takeChangesAndClose()
+		for _, ch := range changes {
+			s.deferPublishInUOW(ctx, ch)
+		}
+		completed = true
+		return nil
+	}
+	//archguard:allow-raw-sql reason=infrastructure settings store cross-node atomic multi-key transaction outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	txExec := stdExec{db: tx}
+	// Lock meta(id=1) FIRST before any SELECT so concurrent processes serialize
+	// cleanly across PostgreSQL, MySQL 8.4 Repeatable Read, and SQLite.
+	if _, err := txExec.exec(ctx, "UPDATE "+s.metaTable()+" SET version = version + 1 WHERE id = 1"); err != nil {
+		return err
+	}
+	txp := &txProvider{store: s, exec: txExec}
+	defer txp.close()
+	if err := fn(txp); err != nil {
+		return err
+	}
+	changes := txp.takeChangesAndClose()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if s.Publisher != nil {
+		var pubErrs []error
+		for _, ch := range changes {
+			if err := s.Publisher.Publish(ctx, ch); err != nil {
+				pubErrs = append(pubErrs, fmt.Errorf("setting stored at version %d; invalidation failed: %w", ch.Version, err))
+			}
+		}
+		if len(pubErrs) > 0 {
+			return errors.Join(pubErrs...)
+		}
+	}
+	return nil
+}
+
+type txProvider struct {
+	mu      sync.Mutex
+	closed  bool
+	store   *Store
+	exec    queryExec
+	changes []settings.Change
+}
+
+func (p *txProvider) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.exec = nil
+	p.changes = nil
+	p.mu.Unlock()
+}
+
+func (p *txProvider) takeChangesAndClose() []settings.Change {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ch := p.changes
+	p.closed = true
+	p.exec = nil
+	p.changes = nil
+	return ch
+}
+
+func (p *txProvider) Read(ctx context.Context, layers []settings.Layer, key string) (settings.Snapshot, error) {
+	ds, err := p.ReadDetailed(ctx, layers, key)
+	if err != nil {
+		return settings.Snapshot{}, err
+	}
+	snap := settings.Snapshot{Version: ds.Version, Revision: ds.Revision}
+	for _, l := range layers {
+		if v, ok := ds.ByLayer[l]; ok {
+			snap.Values = append(snap.Values, append(json.RawMessage(nil), v...))
+		}
+	}
+	return snap, nil
+}
+
+func (p *txProvider) ReadDetailed(ctx context.Context, layers []settings.Layer, key string) (settings.DetailedSnapshot, error) {
+	if ctx == nil || key == "" {
+		return settings.DetailedSnapshot{}, settings.ErrInvalid
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return settings.DetailedSnapshot{}, settings.ErrTxClosed
+	}
+	return p.store.readDetailedWith(ctx, p.exec, layers, key)
+}
+
+func (p *txProvider) Put(ctx context.Context, l settings.Layer, key string, value json.RawMessage) (uint64, error) {
+	if ctx == nil || key == "" || !json.Valid(value) || validateLayer(l) != nil {
+		return 0, settings.ErrInvalid
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, settings.ErrTxClosed
+	}
+	version, err := p.store.putWith(ctx, p.exec, l, key, value)
+	if err != nil {
+		return 0, err
+	}
+	p.changes = append(p.changes, settings.Change{Layer: l, Key: key, Version: version})
+	return version, nil
+}
+
+func (p *txProvider) Delete(ctx context.Context, l settings.Layer, key string) (uint64, error) {
+	if ctx == nil || key == "" || validateLayer(l) != nil {
+		return 0, settings.ErrInvalid
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, settings.ErrTxClosed
+	}
+	version, err := p.store.deleteWith(ctx, p.exec, l, key)
+	if err != nil {
+		return 0, err
+	}
+	p.changes = append(p.changes, settings.Change{Layer: l, Key: key, Version: version})
+	return version, nil
+}
+
 var (
 	_ settings.DetailedProvider = (*Store)(nil)
 	_ settings.DeleteProvider   = (*Store)(nil)
+	_ settings.AtomicProvider   = (*Store)(nil)
 )

@@ -232,6 +232,26 @@ func (s *Store) Resolve(ctx context.Context, p scope.PrincipalRef, ref scope.Sco
 	}
 	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: s.sign(snapshot)}, nil
 }
+
+// CheckMembership implements scope.MembershipChecker by verifying principal's
+// live active enterprise/organization membership and tenant qualification inside
+// one consistent read snapshot without requiring ctx's identity to equal p.
+func (s *Store) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
+	if s == nil {
+		return "", scope.ErrDenied
+	}
+	snapshot, err := s.snapshotForPrincipal(ctx, p, ref, false, "active")
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", scope.ErrDenied
+		}
+		return "", err
+	}
+	return s.sign(snapshot), nil
+}
+
+var _ scope.MembershipChecker = (*Store)(nil)
+
 func (s *Store) Authorize(ctx context.Context, b scope.ScopeBinding, action string) error {
 	if ctx == nil || action == "" || scope.Validate(b.Ref) != nil || !validPrincipal(b.Principal) || s.options.Permissions == nil {
 		return scope.ErrDenied
@@ -283,22 +303,55 @@ func (s *Store) snapshot(ctx context.Context, p scope.PrincipalRef, ref scope.Sc
 }
 
 func (s *Store) snapshotWithStates(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef, allowedStates ...string) (Snapshot, error) {
+	return s.snapshotForPrincipal(ctx, p, ref, true, allowedStates...)
+}
+
+func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef, requireCallerIdentity bool, allowedStates ...string) (Snapshot, error) {
 	if ctx == nil || scope.Validate(ref) != nil || !validPrincipal(p) || (ref.Kind != contracts.OrganizationKind && ref.Kind != contracts.EnterpriseKind) || s.authority == nil || len(allowedStates) == 0 {
 		return Snapshot{}, scope.ErrDenied
 	}
-	principal, tenant, ok := s.options.Identity(ctx)
-	if !ok || principal != p || tenant != ref.TenantID {
-		return Snapshot{}, scope.ErrDenied
+	if requireCallerIdentity {
+		principal, tenant, ok := s.options.Identity(ctx)
+		if !ok || principal != p || tenant != ref.TenantID {
+			return Snapshot{}, scope.ErrDenied
+		}
 	}
-	tx, err := s.authority.BeginReadTx(ctx)
-	if err != nil {
-		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+	var (
+		tx     authTx
+		ownsTx bool
+		err    error
+	)
+	if !requireCallerIdentity {
+		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
+			return Snapshot{}, scope.ErrDenied
+		}
+		if s.options.Identity != nil {
+			if _, tenant, ok := s.options.Identity(ctx); ok && tenant != ref.TenantID {
+				return Snapshot{}, scope.ErrDenied
+			}
+		}
+		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == ref.TenantID {
+			if ex, uowErr := dbport.Current(ctx); uowErr == nil {
+				tx = uowAuthTx{ex: ex}
+			} else if !errors.Is(uowErr, uow.ErrRequired) {
+				return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, uowErr)
+			}
+		}
 	}
-	defer func() {
-		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		_ = tx.Rollback(clean)
-	}()
+	if tx == nil {
+		tx, err = s.authority.BeginReadTx(ctx)
+		if err != nil {
+			return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+		ownsTx = true
+	}
+	if ownsTx {
+		defer func() {
+			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_ = tx.Rollback(clean)
+		}()
+	}
 
 	d := s.dialect
 	scopesTbl := s.tbl("pangolin", "resource_scopes")
@@ -395,6 +448,7 @@ func (s *Store) snapshotWithStates(ctx context.Context, p scope.PrincipalRef, re
 	if err = rows.Err(); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
+	rows.Close()
 	if err = tx.Commit(ctx); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
@@ -518,6 +572,17 @@ type authTx interface {
 	Commit(context.Context) error
 	Rollback(context.Context) error
 }
+
+type uowAuthTx struct{ ex dbport.Executor }
+
+func (t uowAuthTx) QueryRow(ctx context.Context, q string, args ...any) dbport.Row {
+	return t.ex.QueryRow(ctx, q, args...)
+}
+func (t uowAuthTx) Query(ctx context.Context, q string, args ...any) (authRows, error) {
+	return t.ex.Query(ctx, q, args...)
+}
+func (uowAuthTx) Commit(context.Context) error   { return nil }
+func (uowAuthTx) Rollback(context.Context) error { return nil }
 
 type pgxAuthority struct{ pool *pgxpool.Pool }
 

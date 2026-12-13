@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"strings"
 
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -153,40 +155,96 @@ func boolParam(d dbport.Dialect, b bool) any {
 	return 0
 }
 
-func (s *DBStore) upsertProviderSQL(d dbport.Dialect) string {
-	if d.Engine == dbport.EngineMySQL {
-		return fmt.Sprintf(
-			"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, enabled, created_at, updated_at) VALUES(%s) "+
-				"ON DUPLICATE KEY UPDATE name = VALUES(name), issuer_url = VALUES(issuer_url), client_id = VALUES(client_id), client_secret_enc = VALUES(client_secret_enc), redirect_url = VALUES(redirect_url), scopes_json = VALUES(scopes_json), group_claim = VALUES(group_claim), group_role_map_json = VALUES(group_role_map_json), ca_pem = VALUES(ca_pem), insecure_skip_verify = VALUES(insecure_skip_verify), allowed_groups_json = VALUES(allowed_groups_json), registration_mode = VALUES(registration_mode), enabled = VALUES(enabled), updated_at = VALUES(updated_at)",
-			s.providersTable(), d.Placeholders(1, 17),
-		)
+// UpsertProvider is an administrative write without a caller snapshot. It
+// still goes through CompareAndSwapProvider: Revision always advances, an
+// existing Incarnation is kept and Generation may only stay or grow by one.
+func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
+	current, err := s.GetProvider(ctx, p.TenantID, p.ID)
+	if errors.Is(err, ErrProviderNotFound) {
+		if p.Generation <= 0 {
+			p.Generation = 1
+		}
+		p.Revision = 1
+		return s.CompareAndSwapProvider(ctx, p, 0)
 	}
-	return fmt.Sprintf(
-		"INSERT INTO %s(tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, enabled, created_at, updated_at) VALUES(%s) "+
-			"ON CONFLICT (tenant_id, provider_id) DO UPDATE SET name = EXCLUDED.name, issuer_url = EXCLUDED.issuer_url, client_id = EXCLUDED.client_id, client_secret_enc = EXCLUDED.client_secret_enc, redirect_url = EXCLUDED.redirect_url, scopes_json = EXCLUDED.scopes_json, group_claim = EXCLUDED.group_claim, group_role_map_json = EXCLUDED.group_role_map_json, ca_pem = EXCLUDED.ca_pem, insecure_skip_verify = EXCLUDED.insecure_skip_verify, allowed_groups_json = EXCLUDED.allowed_groups_json, registration_mode = EXCLUDED.registration_mode, enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at",
-		s.providersTable(), d.Placeholders(1, 17),
-	)
+	if err != nil {
+		return err
+	}
+	if p.Generation <= 0 {
+		p.Generation = current.Generation
+	}
+	if (p.IssuerURL != current.IssuerURL || p.ClientID != current.ClientID) && p.Generation-current.Generation != 1 {
+		return ErrConflict
+	}
+	if current.Revision == math.MaxInt64 {
+		return ErrConflict
+	}
+	p.Revision, p.Incarnation = current.Revision+1, current.Incarnation
+	return s.CompareAndSwapProvider(ctx, p, current.Revision)
 }
 
-func (s *DBStore) UpsertProvider(ctx context.Context, p ProviderConfig) error {
+// CompareAndSwapProvider is the linearization point of every provider write.
+// The conditional UPDATE matches the expected revision and incarnation, so a
+// stale writer (or one holding a deleted incarnation) gets zero rows and
+// ErrConflict. Revision always changes, so MySQL's changed-rows count is 1 for
+// a matched row even when every other value is identical.
+func (s *DBStore) CompareAndSwapProvider(ctx context.Context, p ProviderConfig, expectedRevision int64) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
+	if expectedRevision < 0 || expectedRevision == math.MaxInt64 || p.Revision != expectedRevision+1 || p.Generation <= 0 {
+		return ErrConflict
+	}
+	if expectedRevision == 0 && p.Incarnation == "" {
+		if p.Incarnation, err = newIncarnation(); err != nil {
+			return err
+		}
+	}
+	if p.Incarnation == "" {
+		return ErrConflict
+	}
 	d := s.Dialect.Effective()
-	scopesJSON, _ := json.Marshal(p.Scopes)
-	mapJSON, _ := json.Marshal(p.GroupRoleMap)
-	allowedGroupsJSON := marshalSyncedRoles(p.AllowedGroups)
-	updTS := dbport.TimestampParam(d, p.UpdatedAt)
-	crtTS := dbport.TimestampParam(d, p.CreatedAt)
-
-	_, err = exec.exec(ctx, s.upsertProviderSQL(d),
-		p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL,
-		string(scopesJSON), p.GroupClaim, string(mapJSON),
-		p.CAPEM, boolParam(d, p.InsecureSkipVerify), allowedGroupsJSON, p.RegistrationMode,
-		boolParam(d, p.Enabled), crtTS, updTS,
-	)
-	return err
+	scopesJSON, err := json.Marshal(p.Scopes)
+	if err != nil {
+		return err
+	}
+	mapJSON, err := json.Marshal(p.GroupRoleMap)
+	if err != nil {
+		return err
+	}
+	columns := strings.Split(providerCols, ", ")
+	args := []any{p.TenantID, p.ID, p.Name, p.IssuerURL, p.ClientID, p.ClientSecretEnc, p.RedirectURL, string(scopesJSON), p.GroupClaim, string(mapJSON), p.CAPEM, boolParam(d, p.InsecureSkipVerify), marshalSyncedRoles(p.AllowedGroups), p.RegistrationMode, p.Generation, p.Revision, p.Incarnation, boolParam(d, p.Enabled), dbport.TimestampParam(d, p.CreatedAt), dbport.TimestampParam(d, p.UpdatedAt)}
+	if expectedRevision == 0 {
+		q := fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)", s.providersTable(), providerCols, d.Placeholders(1, len(columns)))
+		_, err = exec.exec(ctx, q, args...)
+		if dbport.IsUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	// The key, the incarnation and created_at never change on update.
+	var sets []string
+	var values []any
+	for i, column := range columns {
+		if column == "tenant_id" || column == "provider_id" || column == "incarnation" || column == "created_at" {
+			continue
+		}
+		values = append(values, args[i])
+		sets = append(sets, column+"="+d.Placeholder(len(values)))
+	}
+	n := len(values)
+	values = append(values, p.TenantID, p.ID, expectedRevision, p.Incarnation, p.Generation-1, p.Generation)
+	q := fmt.Sprintf("UPDATE %s SET %s WHERE tenant_id=%s AND provider_id=%s AND revision=%s AND incarnation=%s AND generation IN (%s, %s)",
+		s.providersTable(), strings.Join(sets, ","), d.Placeholder(n+1), d.Placeholder(n+2), d.Placeholder(n+3), d.Placeholder(n+4), d.Placeholder(n+5), d.Placeholder(n+6))
+	affected, err := exec.exec(ctx, q, values...)
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, error) {
@@ -199,8 +257,8 @@ func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, erro
 	if err := scanner.Scan(
 		&p.TenantID, &p.ID, &p.Name, &p.IssuerURL, &p.ClientID, &p.ClientSecretEnc,
 		&p.RedirectURL, &scopesJSON, &p.GroupClaim, &mapJSON,
-		&p.CAPEM, &insecureRaw, &allowJSON, &p.RegistrationMode,
-		&enabledRaw, &createdRaw, &updatedRaw,
+		&p.CAPEM, &insecureRaw, &allowJSON, &p.RegistrationMode, &p.Generation,
+		&p.Revision, &p.Incarnation, &enabledRaw, &createdRaw, &updatedRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ProviderConfig{}, ErrProviderNotFound
@@ -228,6 +286,9 @@ func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, erro
 	if allowJSON != "" {
 		_ = json.Unmarshal([]byte(allowJSON), &p.AllowedGroups)
 	}
+	if p.Generation <= 0 {
+		p.Generation = 1
+	}
 	p.InsecureSkipVerify = insecureSkip
 	p.Enabled = enabled
 	p.CreatedAt = created
@@ -235,7 +296,7 @@ func scanProvider(scanner interface{ Scan(...any) error }) (ProviderConfig, erro
 	return p, nil
 }
 
-const providerCols = "tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, enabled, created_at, updated_at"
+const providerCols = "tenant_id, provider_id, name, issuer_url, client_id, client_secret_enc, redirect_url, scopes_json, group_claim, group_role_map_json, ca_pem, insecure_skip_verify, allowed_groups_json, registration_mode, generation, revision, incarnation, enabled, created_at, updated_at"
 
 func (s *DBStore) GetProvider(ctx context.Context, tenantID, providerID string) (ProviderConfig, error) {
 	exec, _, err := s.resolveExec(ctx)
@@ -283,11 +344,21 @@ func (s *DBStore) DeleteProvider(ctx context.Context, tenantID, providerID strin
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s",
-		s.providersTable(), d.Placeholder(1), d.Placeholder(2),
+		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s AND NOT EXISTS (SELECT 1 FROM %s WHERE tenant_id = %s AND provider_id = %s)",
+		s.providersTable(), d.Placeholder(1), d.Placeholder(2), s.linksTable(), d.Placeholder(3), d.Placeholder(4),
 	)
-	_, err = exec.exec(ctx, q, tenantID, providerID)
-	return err
+	n, err := exec.exec(ctx, q, tenantID, providerID, tenantID, providerID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if count, err := s.CountProviderLinks(ctx, tenantID, providerID); err != nil {
+			return err
+		} else if count > 0 {
+			return ErrConflict
+		}
+	}
+	return nil
 }
 
 func marshalSyncedRoles(roles []string) string {
@@ -301,21 +372,41 @@ func marshalSyncedRoles(roles []string) string {
 	return string(raw)
 }
 
-func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID, subject string) (ExternalLink, error) {
+func (s *DBStore) CountProviderLinks(ctx context.Context, tenantID, providerID string) (int64, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT COUNT(*) FROM %s WHERE tenant_id = %s AND provider_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2),
+	)
+	var cnt int64
+	if err := exec.queryRow(ctx, q, tenantID, providerID).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
+}
+
+func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) (ExternalLink, error) {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return ExternalLink{}, err
 	}
+	if generation <= 0 {
+		generation = 1
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND provider_id = %s AND external_subject = %s",
-		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		"SELECT link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	var l ExternalLink
 	var syncedJSON string
 	var tsRaw any
-	if err := exec.queryRow(ctx, q, tenantID, providerID, subject).Scan(
-		&l.TenantID, &l.ProviderID, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw,
+	if err := exec.queryRow(ctx, q, tenantID, providerID, generation, subject).Scan(
+		&l.LinkID, &l.TenantID, &l.ProviderID, &l.ProviderGeneration, &l.IssuerURL, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ExternalLink{}, ErrLinkNotFound
@@ -333,18 +424,43 @@ func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID, subject str
 	return l, nil
 }
 
+func normalizeLinkIdentity(link ExternalLink) (ExternalLink, error) {
+	link.LinkID = strings.TrimSpace(link.LinkID)
+	link.TenantID = strings.TrimSpace(link.TenantID)
+	link.ProviderID = strings.TrimSpace(link.ProviderID)
+	link.ExternalSubject = strings.TrimSpace(link.ExternalSubject)
+	link.AccountID = strings.TrimSpace(link.AccountID)
+	if link.ProviderGeneration <= 0 {
+		link.ProviderGeneration = 1
+	}
+	if link.LinkID == "" || link.TenantID == "" || link.ProviderID == "" || link.ExternalSubject == "" || link.AccountID == "" {
+		return ExternalLink{}, ErrInvalid
+	}
+	return link, nil
+}
+
 func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(link.LinkID) == "" {
+		link.LinkID, err = newIncarnation()
+		if err != nil {
+			return err
+		}
+	}
+	link, err = normalizeLinkIdentity(link)
+	if err != nil {
+		return err
+	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"INSERT INTO %s(tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at) VALUES(%s)",
-		s.linksTable(), d.Placeholders(1, 7),
+		"INSERT INTO %s(link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at) VALUES(%s)",
+		s.linksTable(), d.Placeholders(1, 10),
 	)
 	if _, err := exec.exec(ctx, q,
-		link.TenantID, link.ProviderID, link.ExternalSubject, link.AccountID, link.Email,
+		link.LinkID, link.TenantID, link.ProviderID, link.ProviderGeneration, link.IssuerURL, link.ExternalSubject, link.AccountID, link.Email,
 		marshalSyncedRoles(link.SyncedRoles),
 		dbport.TimestampParam(d, link.LinkedAt),
 	); err != nil {
@@ -356,26 +472,62 @@ func (s *DBStore) CreateLink(ctx context.Context, link ExternalLink) error {
 	return nil
 }
 
-func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, tenantID, providerID, subject string, roles []string) error {
-	exec, _, err := s.resolveExec(ctx)
+func (s *DBStore) verifyLinkWith(ctx context.Context, exec queryExec, inTx bool, link ExternalLink) error {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT 1 FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s AND link_id = %s AND account_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	if inTx && d.Engine != dbport.EngineSQLite {
+		q += " FOR UPDATE"
+	}
+	var one int
+	if err := exec.queryRow(ctx, q, link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, link.LinkID, link.AccountID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLinkNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *DBStore) VerifyLink(ctx context.Context, link ExternalLink) error {
+	exec, inTx, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	link, err = normalizeLinkIdentity(link)
+	if err != nil {
+		return err
+	}
+	return s.verifyLinkWith(ctx, exec, inTx, link)
+}
+
+func (s *DBStore) UpdateLinkSyncedRoles(ctx context.Context, link ExternalLink, roles []string) error {
+	exec, inTx, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	link, err = normalizeLinkIdentity(link)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET synced_roles_json = %s WHERE tenant_id = %s AND provider_id = %s AND external_subject = %s",
-		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		"UPDATE %s SET synced_roles_json = %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s AND link_id = %s AND account_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
-	n, err := exec.exec(ctx, q, marshalSyncedRoles(roles), tenantID, providerID, subject)
+	n, err := exec.exec(ctx, q, marshalSyncedRoles(roles), link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, link.LinkID, link.AccountID)
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		if _, err := s.GetLink(ctx, tenantID, providerID, subject); err != nil {
-			return err
-		}
+	if n != 0 {
+		return nil
 	}
-	return nil
+	// MySQL reports zero changed rows for identical values. Decide existence of
+	// the exact link instance by a current read: under REPEATABLE READ a plain
+	// SELECT would still see a link deleted after this transaction's snapshot.
+	return s.verifyLinkWith(ctx, exec, inTx, link)
 }
 
 func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID string) ([]ExternalLink, error) {
@@ -385,7 +537,7 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY linked_at ASC",
+		"SELECT link_id, tenant_id, provider_id, provider_generation, issuer_url, external_subject, account_id, email, synced_roles_json, linked_at FROM %s WHERE tenant_id = %s AND account_id = %s ORDER BY linked_at ASC",
 		s.linksTable(), d.Placeholder(1), d.Placeholder(2),
 	)
 	rows, err := exec.query(ctx, q, tenantID, accountID)
@@ -398,7 +550,7 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 		var l ExternalLink
 		var syncedJSON string
 		var tsRaw any
-		if err := rows.Scan(&l.TenantID, &l.ProviderID, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw); err != nil {
+		if err := rows.Scan(&l.LinkID, &l.TenantID, &l.ProviderID, &l.ProviderGeneration, &l.IssuerURL, &l.ExternalSubject, &l.AccountID, &l.Email, &syncedJSON, &tsRaw); err != nil {
 			return nil, err
 		}
 		ts, err := dbport.ParseTimestamp(tsRaw)
@@ -414,18 +566,28 @@ func (s *DBStore) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 	return out, rows.Err()
 }
 
-func (s *DBStore) DeleteLink(ctx context.Context, tenantID, providerID, subject string) error {
+func (s *DBStore) DeleteLink(ctx context.Context, link ExternalLink) error {
 	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	link, err = normalizeLinkIdentity(link)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s AND external_subject = %s",
-		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		"DELETE FROM %s WHERE tenant_id = %s AND provider_id = %s AND provider_generation = %s AND external_subject = %s AND link_id = %s AND account_id = %s",
+		s.linksTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
-	_, err = exec.exec(ctx, q, tenantID, providerID, subject)
-	return err
+	n, err := exec.exec(ctx, q, link.TenantID, link.ProviderID, link.ProviderGeneration, link.ExternalSubject, link.LinkID, link.AccountID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLinkNotFound
+	}
+	return nil
 }
 
 var _ Store = (*DBStore)(nil)

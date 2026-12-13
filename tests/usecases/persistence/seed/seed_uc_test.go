@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS uc_seed_items (
   deleted_by TEXT NULL,
   PRIMARY KEY (tenant_id, scope_kind, scope_id, id)
 );
+GRANT SELECT,INSERT,UPDATE,DELETE ON uc_seed_items TO pangolin_app,pangolin_worker;
 -- +goose Down
 DROP TABLE IF EXISTS uc_seed_items;`
 	case ucharness.MySQL:
@@ -101,7 +102,7 @@ CREATE TABLE IF NOT EXISTS uc_seed_items (
   deleted_at DATETIME(6) NULL,
   deleted_by VARCHAR(128) NULL,
   PRIMARY KEY (tenant_id, scope_kind, scope_id, id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 -- +goose Down
 DROP TABLE IF EXISTS uc_seed_items;`
 	default:
@@ -130,7 +131,7 @@ DROP TABLE IF EXISTS uc_seed_items;`
 		{Module: "scope", DependsOn: []string{"tenancy"}, Directory: "scope"},
 		{Module: "uc_seed_items", DependsOn: []string{"scope"}, Directory: "uc_seed_items"},
 	}
-	runner, err := migration.New(env.DB, env.Dialect, migration.JoinFS(sources), 3000001, 4800099)
+	runner, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(sources), 3000001, 4800099)
 	if err != nil {
 		t.Fatalf("migration.New: %v", err)
 	}

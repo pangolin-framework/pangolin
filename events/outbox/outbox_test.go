@@ -37,7 +37,7 @@ type broker struct {
 
 func (b *broker) Send(context.Context, distributed.Envelope) error { b.calls++; return b.err }
 func validPolicy() Policy {
-	return Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: 5 * time.Millisecond, MaxAttempts: 2}
+	return Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: 5 * time.Millisecond, MaxAttempts: 2}
 }
 
 type resource struct {
@@ -127,6 +127,15 @@ func TestDeliveryPolicyAndWorker(t *testing.T) {
 		t.Fatal("limits required")
 	}
 	p := validPolicy()
+	p.SendTimeout = p.Lease
+	if p.Validate() == nil {
+		t.Fatal("SendTimeout equal to Lease must fail")
+	}
+	p.SendTimeout = p.Lease + time.Millisecond
+	if p.Validate() == nil {
+		t.Fatal("SendTimeout greater than Lease must fail")
+	}
+	p = validPolicy()
 	p.JitterFraction = 2
 	if p.Validate() == nil {
 		t.Fatal("invalid jitter")

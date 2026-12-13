@@ -1,14 +1,7 @@
-"""Specification 13.6 per-profile evidence index for release and realtime scopes.
+"""Specification 13.6 unified per-profile evidence index (104 requirements / 593 subtests).
 
-build_index(report, directory, scope="release"|"realtime") turns one same-commit
-verification report into the per-profile evidence index demanded by specification
-13.6:
-- scope="release": 95 requirements / 532 named subtests (M1-M6), written to
-  profile-evidence.json.
-- scope="realtime": 104 requirements / 593 named subtests (M1-M7, adding
-  RT-001..RT-009 and the official @microsoft/signalr 10.0.0 client harness),
-  written to profile-evidence-m7.json.
-
+build_index(report, directory) turns one same-commit verification report into
+the complete per-profile evidence index written to profile-evidence.json.
 Every required row is bound to the exact raw artifact (path, sha256, test
 identity), and not-applicable rows preserve their applicability reason without
 any pass claim. The planned profile manifests are read-only inputs.
@@ -23,75 +16,49 @@ import test_runner
 
 ROOT = contracts.ROOT
 BASELINE = "v1.3"
-BASELINE_REQUIREMENTS = 95
-REALTIME_REQUIREMENTS = 9
-BASELINE_SUBTESTS = release_manifest.NAMED_SUBTESTS
-REALTIME_SUBTESTS = 593
-REALTIME_NAMED = 61
+TOTAL_REQUIREMENTS = release_manifest.REQUIREMENTS
+TOTAL_SUBTESTS = release_manifest.NAMED_SUBTESTS
 TEMPLATE_PROFILES = ("tenant-only", "organization-enabled")
 OFFICIAL_PROFILES = ("tenant-only", "organization-enabled", "replacement-contract")
 TEMPLATE_CONTRACT = "both-profiles-build-test-start"
 REALTIME_CONTRACT = "examples-realtime-official-client"
-GATE_CONTRACT = "m7-cumulative-gates"
+GATE_CONTRACT = "cumulative-verification-gates"
 EVIDENCE_FILE = "profile-evidence.json"
-REALTIME_EVIDENCE_FILE = "profile-evidence-m7.json"
-RELEASE_EVIDENCE_FILE = "release-m7.json"
 RELEASE_E2E_FILE = "realtime-e2e.json"
-FIELDS = ("unit_tests", "integration_tests", "python_tests", "template_tests")
 
 
-def _scope_config(scope):
-    if scope == "release":
-        return {"max_milestone": 6, "subtests": BASELINE_SUBTESTS, "evidence_file": EVIDENCE_FILE, "milestone_scope": None}
-    if scope == "realtime":
-        return {"max_milestone": 7, "subtests": REALTIME_SUBTESTS, "evidence_file": REALTIME_EVIDENCE_FILE, "milestone_scope": "M7"}
-    raise ValueError("unknown evidence index scope: " + str(scope))
+def _mapping(root):
+    return release_manifest.load_mapping(root)
 
 
-def _mappings(root, max_milestone=6):
-    root = Path(root)
-    return {number: contracts.load(root / f"tests/contract/m{number}.json") for number in range(1, max_milestone + 1)}
+def _subtest_groups(root):
+    return contracts.load(Path(root) / "tests/contract/subtests.json")["groups"]
 
 
-def _subtest_groups(root, max_milestone=6):
-    """Groups within the requested milestone scope."""
-    groups = contracts.load(Path(root) / "tests/contract/subtests.json")["groups"]
-    return [
-        group for group in groups
-        if isinstance(group.get("milestone"), str) and group["milestone"][1:].isdigit()
-        and int(group["milestone"][1:]) <= max_milestone
-    ]
-
-
-def _profiles(root, groups, max_milestone=6):
+def _profiles(root, groups):
     root = Path(root)
     names = list(release_manifest.PROFILES)
     manifests = [contracts.load(root / f"tests/contract/profiles/{name}.json") for name in names]
-    contracts.check_profiles(groups, manifests, max_milestone=max_milestone)
+    contracts.check_profiles(groups, manifests)
     return list(zip(names, manifests))
 
 
-def _classify(milestone, field, identity, scope="release"):
+def _classify(field, identity):
     """Classify an acceptance row into its proof kind and bound command."""
-    if field in ("go_tests", "unit_tests"):
+    if field == "unit_tests":
         return "go-test", "unit"
     if field == "integration_tests":
         return "integration-test", "integration"
     if field == "python_tests":
-        suffix = str(milestone)[1:]
-        if not suffix.isdigit():
-            raise ValueError("mapping milestone is not a named case set: " + str(milestone))
-        return "python-regression", "m" + suffix.lower() + "-regression"
+        return "python-gates", "python-gates"
     if field == "template_tests":
-        if scope == "realtime" and identity == REALTIME_CONTRACT:
-            return "realtime", "realtime-e2e"
+        if identity == REALTIME_CONTRACT:
+            return "realtime", "e2e-realtime"
         if identity == TEMPLATE_CONTRACT:
             return "template", "templates"
-        if scope == "realtime":
-            raise ValueError("unknown realtime template contract: " + str(identity))
-        raise ValueError("the only accepted template contract is " + TEMPLATE_CONTRACT + ", got: " + str(identity))
+        raise ValueError("unsupported template contract: " + str(identity))
     if field == "gate_checks":
-        if scope != "realtime" or identity != GATE_CONTRACT:
+        if identity != GATE_CONTRACT:
             raise ValueError("the only accepted cumulative-gate contract is " + GATE_CONTRACT + ", got: " + str(identity))
         return "cumulative-gates", GATE_CONTRACT
     if field == "drills":
@@ -150,7 +117,7 @@ def _log_proof(report, directory, artifacts, kind, command_name, identity):
 def _python_proof(report, directory, artifacts, command_name, identity):
     path, key, digest = _bound_log(report, directory, artifacts, command_name, identity)
     test_runner.validate_python_output(path.read_text(encoding="utf-8-sig"), (identity,))
-    return {"kind": "python-regression", "command": command_name, "exit_code": 0, "log": key, "sha256": digest, "identity": identity}
+    return {"kind": "python-gates", "command": command_name, "exit_code": 0, "log": key, "sha256": digest, "identity": identity}
 
 
 def _template_proof(report, directory, artifacts, command_name, contract):
@@ -209,7 +176,7 @@ def _drill_proof(report, directory, artifacts, drill_name):
 
 
 def parse_official_log(text):
-    """Top-level TAP results of the official-client integration harness."""
+    """Top-level TAP results of the official SignalR client integration harness."""
     lines = text.splitlines()
     if any(line.startswith("not ok") for line in lines):
         raise ValueError("official-client harness recorded a failed test")
@@ -250,7 +217,7 @@ def parse_official_log(text):
 
 
 def read_release_e2e(directory, root=ROOT):
-    """Read and re-validate the machine-written harness evidence artifact."""
+    """Read and re-validate the machine-written official-client E2E evidence artifact."""
     data = contracts.load(Path(directory) / RELEASE_E2E_FILE)
     if not isinstance(data, dict) or data.get("status") != "passed":
         raise ValueError("official-client harness evidence does not record a passed status")
@@ -279,15 +246,13 @@ def _gates_proof(report, directory, artifacts):
     if any(command.get("exit_code") != 0 for command in commands):
         raise ValueError("the cumulative-gate proof found a failed command")
     required = {
-        "inventory", "build", "vet", "go-module-verify", "unit", "integration", "e2e", "coverage",
-        "coverage-html", "generation", "generation-version",
-        "m0-regression", "m1-regression", "m2-regression", "m3-regression", "m4-regression",
-        "m5-regression", "m6-regression", "m7-regression",
-        "templates", "template-source", "cli-build", "cli-coverage", "release-manifest",
-        "node-version", "npm-version", "realtime-dbtool", "realtime-db-create", "realtime-demo",
-        "realtime-provision", "realtime-broker-cleanup", "realtime-client-deps",
-        "realtime-client-licenses", "realtime-e2e", "realtime-coverage",
-        "realtime-db-drop",
+        "inventory", "build", "vet", "go-module-verify",
+        "python-gates", "prepare-realtime",
+        "unit", "integration", "e2e", "e2e-realtime",
+        "templates", "template-source", "cli-build", "cli-coverage",
+        "generation", "generation-version",
+        "coverage", "quality-gate", "coverage-html",
+        "release-manifest",
     }
     if (report.get("release_drills") or {}).get("host_run") is not True:
         required.add("release-drills")
@@ -337,7 +302,7 @@ def _gates_proof(report, directory, artifacts):
 
 
 def _realtime_proof(report, directory, artifacts):
-    path, key, digest = _bound_log(report, directory, artifacts, "realtime-e2e", REALTIME_CONTRACT)
+    path, key, digest = _bound_log(report, directory, artifacts, "e2e-realtime", REALTIME_CONTRACT)
     parsed = parse_official_log(path.read_text(encoding="utf-8-sig"))
     data = read_release_e2e(directory)
     artifact, artifact_key = _artifact_path(directory, RELEASE_E2E_FILE)
@@ -350,7 +315,7 @@ def _realtime_proof(report, directory, artifacts):
         raise ValueError("official-client harness log and artifact disagree about the profiles")
     return {
         "kind": "realtime-e2e",
-        "command": "realtime-e2e",
+        "command": "e2e-realtime",
         "exit_code": 0,
         "log": key,
         "sha256": digest,
@@ -374,9 +339,7 @@ def _evidence_class(report):
     return "evidence-ready"
 
 
-def build_index(report, directory, root=ROOT, scope="release"):
-    cfg = _scope_config(scope)
-    max_milestone = cfg["max_milestone"]
+def build_index(report, directory, root=ROOT):
     root, directory = Path(root), Path(directory)
     if not isinstance(report, dict):
         raise ValueError("the evidence index requires a verification report dictionary")
@@ -394,35 +357,35 @@ def build_index(report, directory, root=ROOT, scope="release"):
     platform = report.get("platform")
     label = platform["GOOS"] + "-" + platform["GOARCH"] if isinstance(platform, dict) and isinstance(platform.get("GOOS"), str) and isinstance(platform.get("GOARCH"), str) else None
     artifacts = {_norm(name): digest for name, digest in (report.get("artifacts") or {}).items()}
-    groups = _subtest_groups(root, max_milestone=max_milestone)
-    mappings = _mappings(root, max_milestone=max_milestone)
-    closure = release_manifest.check_closure(mappings, groups)
-    if scope == "release":
-        if closure["mapped"] != cfg["subtests"]:
-            raise ValueError("specification 13.6 requires exactly " + str(cfg["subtests"]) + " unique named subtests, found " + str(closure["mapped"]))
-    else:
-        if closure["mapped"] != cfg["subtests"] or closure["milestones"].get("M7") != REALTIME_NAMED:
-            raise ValueError("specification 13.6 requires exactly " + str(cfg["subtests"]) + " unique named subtests mapped across M1..M7, found " + str(closure["mapped"]))
+    groups = _subtest_groups(root)
+    mapping = _mapping(root)
+    closure = release_manifest.check_closure(mapping, groups)
+    if closure["mapped"] != TOTAL_SUBTESTS:
+        raise ValueError(f"specification 13.6 requires exactly {TOTAL_SUBTESTS} unique named subtests, found {closure['mapped']}")
     cases = {}
-    for number in sorted(mappings):
-        mapping = mappings[number]
-        for field in release_manifest._milestone_fields(mapping):
-            for subtest, identity in (mapping.get(field) or {}).items():
-                if not isinstance(subtest, str) or not subtest or not isinstance(identity, str) or not identity:
-                    raise ValueError("empty acceptance mapping entry: " + str(subtest))
-                kind, command = _classify(mapping.get("milestone"), field, identity, scope=scope)
-                if subtest in cases:
-                    raise ValueError("duplicate mapped subtest: " + subtest)
-                cases[subtest] = (field, identity, kind, command)
+    for field in release_manifest.MAPPING_FIELDS:
+        for subtest, identity in (mapping.get(field) or {}).items():
+            if not isinstance(subtest, str) or not subtest or not isinstance(identity, str) or not identity:
+                raise ValueError("empty acceptance mapping entry: " + str(subtest))
+            kind, command = _classify(field, identity)
+            if subtest in cases:
+                raise ValueError("duplicate mapped subtest: " + subtest)
+            cases[subtest] = (field, identity, kind, command)
     proofs = {}
+    cached_realtime = None
+    cached_gates = None
     for subtest, (_, identity, kind, command) in cases.items():
         if kind == "realtime":
-            proofs[subtest] = _realtime_proof(report, directory, artifacts)
+            if cached_realtime is None:
+                cached_realtime = _realtime_proof(report, directory, artifacts)
+            proofs[subtest] = cached_realtime
         elif kind == "cumulative-gates":
-            proofs[subtest] = _gates_proof(report, directory, artifacts)
+            if cached_gates is None:
+                cached_gates = _gates_proof(report, directory, artifacts)
+            proofs[subtest] = cached_gates
         elif kind == "drill":
             proofs[subtest] = _drill_proof(report, directory, artifacts, identity)
-        elif kind == "python-regression":
+        elif kind == "python-gates":
             proofs[subtest] = _python_proof(report, directory, artifacts, command, identity)
         elif kind == "template":
             proofs[subtest] = _template_proof(report, directory, artifacts, command, identity)
@@ -434,15 +397,11 @@ def build_index(report, directory, root=ROOT, scope="release"):
             requirement_of[subtest["id"]] = group.get("requirement", "")
             milestone_of[subtest["id"]] = group["milestone"]
     applicable, profile_digests = {}, {}
-    for name, manifest in _profiles(root, groups, max_milestone=max_milestone):
+    for name, manifest in _profiles(root, groups):
         profile_digests[name] = contracts.digest(root / "tests/contract/profiles" / (name + ".json"))
         rows_by_id = {}
         for entry in manifest.get("subtests") or []:
             ident = entry.get("id")
-            if scope == "release" and ident not in requirement_of:
-                # Later additive milestones may extend the profile manifests;
-                # the release index covers exactly the release scope.
-                continue
             if ident in rows_by_id:
                 raise ValueError("duplicate profile row: " + ident)
             applicability = entry.get("applicability")
@@ -478,11 +437,19 @@ def build_index(report, directory, root=ROOT, scope="release"):
                 profile_rows[name] = {"applicability": "required", "reason": entry["reason"], "evidence": {**proofs[subtest], **mark}}
             else:
                 profile_rows[name] = {"applicability": "not-applicable", "reason": entry["reason"], "evidence": None}
-        rows.append({"subtest": subtest, "requirement": requirement_of[subtest], "milestone": milestone_of[subtest], "mapping": {"field": field, "identity": identity}, "profiles": profile_rows})
+        rows.append({
+            "subtest": subtest,
+            "requirement": requirement_of[subtest],
+            "milestone": milestone_of[subtest],
+            "mapping": {"field": field, "identity": identity},
+            "profiles": profile_rows,
+        })
     row_total = len(rows) * len(profile_order)
-    contract_inputs = {"tests/contract/" + f"m{number}.json": contracts.digest(root / f"tests/contract/m{number}.json") for number in sorted(mappings)}
-    contract_inputs["tests/contract/subtests.json"] = contracts.digest(root / "tests/contract/subtests.json")
-    result = {
+    contract_inputs = {
+        release_manifest.MAPPING_REL: contracts.digest(root / release_manifest.MAPPING_REL),
+        "tests/contract/subtests.json": contracts.digest(root / "tests/contract/subtests.json"),
+    }
+    return {
         "spec": "13.6",
         "kind": "release-evidence-index",
         "baseline": BASELINE,
@@ -492,24 +459,25 @@ def build_index(report, directory, root=ROOT, scope="release"):
         "report_status": status,
         "platform": label,
         "closure": closure,
-        "totals": {"subtests": len(rows), "rows": row_total, "required_rows": required_rows, "not_applicable_rows": row_total - required_rows},
+        "totals": {
+            "subtests": len(rows),
+            "rows": row_total,
+            "required_rows": required_rows,
+            "not_applicable_rows": row_total - required_rows,
+        },
         "profiles": profile_summary,
         "contract_inputs": contract_inputs,
         "rows": rows,
     }
-    if cfg["milestone_scope"] is not None:
-        result["milestone_scope"] = cfg["milestone_scope"]
-    return result
 
 
-def write_index(report, directory, root=ROOT, scope="release"):
-    """Emit the per-profile evidence index with canonical LF bytes."""
-    cfg = _scope_config(scope)
-    index = build_index(report, directory, root=root, scope=scope)
-    path = Path(directory) / cfg["evidence_file"]
+def write_index(report, directory, root=ROOT):
+    """Emit profile-evidence.json with canonical LF bytes once."""
+    index = build_index(report, directory, root=root)
+    path = Path(directory) / EVIDENCE_FILE
     payload = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    if scope == "realtime" and path.is_file() and path.read_bytes() != payload:
-        raise ValueError("per-profile evidence index already exists with different content: " + cfg["evidence_file"])
+    if path.is_file() and path.read_bytes() != payload:
+        raise ValueError("per-profile evidence index already exists with different content: " + EVIDENCE_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     return index

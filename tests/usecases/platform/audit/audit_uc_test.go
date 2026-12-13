@@ -152,7 +152,13 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			ucharness.AuditChainMigration(env.Engine),
 		)
 		clk := ucharness.NewDefaultClock()
-		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		mgr, err := audit.NewManager(env.AppDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		// Tenant-wide chain verification and archival run as the worker role: the
+		// app role sees only its exact scope, and UPDATE/DELETE on the chain is revoked.
+		chain, chainErr := audit.NewManager(env.WorkerDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		if chainErr != nil {
+			t.Fatalf("audit.NewManager(worker): %v", chainErr)
+		}
 		if err != nil {
 			t.Fatalf("audit.NewManager: %v", err)
 		}
@@ -172,7 +178,7 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			if len(errs) > 0 {
 				t.Fatalf("concurrent Record errors: %v", errs)
 			}
-			rep, err := mgr.VerifyChain(ctx, "t-alpha")
+			rep, err := chain.VerifyChain(ctx, "t-alpha")
 			if err != nil || !rep.Valid || rep.VerifiedCount != 8 {
 				t.Fatalf("VerifyChain = (%+v, %v), want Valid=true VerifiedCount=8", rep, err)
 			}
@@ -191,7 +197,7 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			p1 := env.Observer.Placeholder(1)
 			env.Observer.Exec(t, fmt.Sprintf("UPDATE %s SET action='TAMPERED' WHERE id=%s", audTbl, p1), recID)
 
-			tamperedRep, tamperedErr = mgr.VerifyChain(ctx, "t-alpha")
+			tamperedRep, tamperedErr = chain.VerifyChain(ctx, "t-alpha")
 			if tamperedRep.Valid || tamperedRep.BrokenAtSeq != 3 || tamperedRep.Reason == "" {
 				t.Fatalf("VerifyChain report = %+v, want Valid=false BrokenAtSeq=3 and non-empty Reason", tamperedRep)
 			}
@@ -211,7 +217,7 @@ func TestUC_AUD_03_ConcurrentHashChainAndTamperDetection(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("beta Record: %v", err)
 			}
-			rep, err := mgr.VerifyChain(betaCtx, "t-beta")
+			rep, err := chain.VerifyChain(betaCtx, "t-beta")
 			if err != nil || !rep.Valid || rep.VerifiedCount != 1 {
 				t.Fatalf("beta VerifyChain = (%+v, %v)", rep, err)
 			}
@@ -227,7 +233,7 @@ func TestUC_AUD_05_HTTPQueryExportPermissionsAndTenantIsolation(t *testing.T) {
 		ucharness.AuditChainMigration(env.Engine),
 	)
 	clk := ucharness.NewDefaultClock()
-	mgr, _ := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+	mgr, _ := audit.NewManager(env.AppDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
 	actors := ucharness.NewActors(t, env)
 	alphaCtx := actors.AsUser(t, "t-alpha", "alice")
 	betaCtx := actors.AsUser(t, "t-beta", "bob")
@@ -332,7 +338,13 @@ func TestUC_AUD_04_ArchiveBeforePreservesContinuousChainVerification(t *testing.
 			ucharness.AuditChainMigration(env.Engine),
 		)
 		clk := ucharness.NewClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
-		mgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		mgr, err := audit.NewManager(env.AppDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		// Tenant-wide chain verification and archival run as the worker role: the
+		// app role sees only its exact scope, and UPDATE/DELETE on the chain is revoked.
+		chain, chainErr := audit.NewManager(env.WorkerDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		if chainErr != nil {
+			t.Fatalf("audit.NewManager(worker): %v", chainErr)
+		}
 		if err != nil {
 			t.Fatalf("audit.NewManager: %v", err)
 		}
@@ -362,14 +374,14 @@ func TestUC_AUD_04_ArchiveBeforePreservesContinuousChainVerification(t *testing.
 
 		t.Run("happy-archive-before-deletes-prefix-writes-boundary-and-chain-stays-valid", func(t *testing.T) {
 			sink := &memArchiveSink{}
-			res, err := mgr.ArchiveBefore(context.Background(), "t-alpha", cutoff, sink)
+			res, err := chain.ArchiveBefore(context.Background(), "t-alpha", cutoff, sink)
 			if err != nil {
 				t.Fatalf("ArchiveBefore: %v", err)
 			}
 			if res.ArchivedCount != 3 || res.FirstSeq != 1 || res.LastSeq != 3 || len(sink.blobs[res.ArchiveID]) == 0 {
 				t.Fatalf("ArchiveResult = %+v", res)
 			}
-			rep, err := mgr.VerifyChain(context.Background(), "t-alpha")
+			rep, err := chain.VerifyChain(context.Background(), "t-alpha")
 			if err != nil || !rep.Valid {
 				t.Fatalf("VerifyChain after ArchiveBefore = (%+v, %v), want Valid=true", rep, err)
 			}
@@ -381,17 +393,17 @@ func TestUC_AUD_04_ArchiveBeforePreservesContinuousChainVerification(t *testing.
 		})
 
 		t.Run("negative-nil-sink-or-future-zero-match-rejected-or-noop", func(t *testing.T) {
-			if _, err := mgr.ArchiveBefore(context.Background(), "t-alpha", cutoff, nil); !errors.Is(err, audit.ErrInvalid) {
+			if _, err := chain.ArchiveBefore(context.Background(), "t-alpha", cutoff, nil); !errors.Is(err, audit.ErrInvalid) {
 				t.Fatalf("nil sink err = %v, want ErrInvalid", err)
 			}
-			noopRes, err := mgr.ArchiveBefore(context.Background(), "t-alpha", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), &memArchiveSink{})
+			noopRes, err := chain.ArchiveBefore(context.Background(), "t-alpha", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), &memArchiveSink{})
 			if err != nil || noopRes.ArchivedCount != 0 {
 				t.Fatalf("ancient cutoff = (%+v, %v), want count=0", noopRes, err)
 			}
 		})
 
 		t.Run("boundary-invalid-empty-tenant-rejected", func(t *testing.T) {
-			if _, err := mgr.ArchiveBefore(context.Background(), "", cutoff, &memArchiveSink{}); !errors.Is(err, audit.ErrInvalid) {
+			if _, err := chain.ArchiveBefore(context.Background(), "", cutoff, &memArchiveSink{}); !errors.Is(err, audit.ErrInvalid) {
 				t.Fatalf("empty tenant err = %v, want ErrInvalid", err)
 			}
 			_ = database.EngineSQLite

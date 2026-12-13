@@ -30,13 +30,13 @@ func setupInbox(t *testing.T, env *ucharness.Env, storeOpts ...eventsdb.StoreOpt
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	store, err := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	store, err := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 20 * time.Millisecond, RetryMax: 200 * time.Millisecond, MaxAttempts: 3,
 	}, storeOpts...)
 	if err != nil {
 		t.Fatalf("eventsdb.NewStore: %v", err)
 	}
-	return env.NewUOW(), store, reg, ucharness.NewActors(t, env)
+	return env.NewWorkerUOW(), store, reg, ucharness.NewActors(t, env)
 }
 
 func makeEnvelope(ctx context.Context, id, producer string, payload map[string]any) distributed.Envelope {

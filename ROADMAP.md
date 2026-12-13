@@ -142,6 +142,20 @@
 
 ---
 
+## `v0.8.0` — Creator-bound API Key、多模組交易圍欄／RLS 全面加固與防回歸治理體系
+
+**主題**：於 `v1.0.0` 凍結前針對認證授權、跨模組交易原子性、併發圍欄、PostgreSQL `FORCE RLS` 與工程防回歸治理進行系統性深度加固（ADR16–ADR20），維持根 `go.mod` 零新增第三方依賴並透過附加遷移 `4920001`–`4920009` 保持歷史遷移不可變。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **Creator-bound API Key 與穩定 Policy 組合（ADR16）** | 持久化 `AuthorityModeIndependentService`/`AuthorityModeCreatorBound`、fail-closed `NewAuthorizer(AuthorizerConfig)`、統一四層父權限拒絕、`scope.MembershipChecker`、`identity.CheckAccountActive`、`jobs.Job.CredentialID` 與 `Store.GetForShare` 線性化重驗 | **100% 自建**，三庫附加遷移 `4920001_apikey_authority_mode.sql` | 已交付（`v0.8.0`） |
+| **OIDC 世代／Revision／Incarnation／LinkID 圍欄與多來源角色（ADR17、ADR18、ADR20）** | `CompleteUnboundCreate` 原子 UOW 回傳 `CreateResult`、`ProviderConfig` `Generation`/`Revision`/`Incarnation` 樂觀 CAS、不可變 `ExternalLink.LinkID`＋`RoleOrigin()`＋`Config.LinkTx`＋`VerifyLink` 無角色登入圍欄，以及 `policy.RoleAssignment.Origin`＋`SyncOriginRoles`＋歷史角色明確對帳 | **100% 自建**，三庫附加遷移 `4920004`、`4920005`、`4920006`、`4920008`、`4920009` | 已交付（`v0.8.0`） |
+| **Blob 硬配額／硬租約／晚到寫入圍欄與版本交易墓碑修剪（ADR17、ADR18、ADR20）** | 強制配額帳本與 `quotas -> objects` 鎖序、`StateUploading` 硬上傳租約、`AbandonUpload` 所有權確認、`FinalizeOrphan` 圍欄重驗、`Stage`/`Overwrite`/`CollectOrphans` UOW 內 fail-closed、原子 `Replace`/`OverwriteFromStaged`，以及 `objectversioning/blob.PruneCleanup` 共享引用保護＋交易墓碑 | **100% 自建**，三庫附加遷移 `4920002`、`4920003` | 已交付（`v0.8.0`） |
+| **PostgreSQL `FORCE RLS` 全覆蓋與全倉安全加固（ADR19）** | `security/policy/database.Store` 全方法經 `withExec` 帶入可信 binding RLS 並單交易提交；`postgres.ValidateAppRole` 啟動角色／表擁有權／RLS 檢查；收斂 `pubkeyauth`/`webhook`/`settings`/`serialnumber` 原子契約；`outbox.Policy` `SendTimeout < Lease`、`inbox.ReceiveWithReject`、`tenantdb.RequireDedicated`、`kernel/di` Singleton 隔離、OpenAPI 3.1.0 路徑防撞與 `archguard` SQL 規則補強 | **100% 自建**，PG 附加遷移 `4920007_jobs_worker_enqueue.sql` | 已交付（`v0.8.0`） |
+| **統一累積驗證管線與工程防回歸治理體系** | 單一 `scripts/verify.py` + `deploy/release/manifest.json`；11 項不變量／401 高風險 UC 追溯登錄（`tests/quality/invariants.json`）、`usecase_evidence.py`、`history_regressions.py`（`v0.5.0` 跨程序歷史升級）、`regression_mutations.py`（27 個定向實碼 mutant）、`ucharness` 真實角色分離與 `candidate/**` CI 觸發 | **100% 自建** | 已交付（`v0.8.0`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。

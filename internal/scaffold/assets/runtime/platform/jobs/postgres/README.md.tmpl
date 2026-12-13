@@ -12,4 +12,4 @@ Claim 使用短交易、`FOR UPDATE SKIP LOCKED`、唯一 lease_token 與 attemp
 
 `Stats` 提供全域聚合，不提供其他 owner payload。`Purge` 只清除超過 Retention 的 succeeded／cancelled，不靜默刪除 dead。操作人員對帳及封存 dead 後才能調整容量；保留窗口內不得為了騰出空間提早刪除冪等證據。
 
-錯誤保留 DB cause；持久化 last_error 只有固定安全碼。Pool 的清理由組裝負責。驗證：`go test -tags=integration ./tests/m4`，連線與完整 Gate 見 [開發指南](../../../docs/guides/development.md)。
+錯誤保留 DB cause；持久化 last_error 只有固定安全碼。Pool 的清理由組裝負責。驗證：`go test -tags=integration ./tests/integration/resilience`，連線與完整 Gate 見 [開發指南](../../../docs/guides/development.md)。

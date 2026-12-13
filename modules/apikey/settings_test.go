@@ -148,18 +148,18 @@ func TestValidatePrefixAndSecretLengthAndStaticConfig(t *testing.T) {
 
 	store := newTestSQLiteStore(t)
 	// Invalid static Config fails closed at NewService.
-	if _, err := apikey.NewService(apikey.Config{Store: store, DefaultPrefix: "_bad"}); !errors.Is(err, apikey.ErrInvalid) {
+	if _, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService, DefaultPrefix: "_bad"}); !errors.Is(err, apikey.ErrInvalid) {
 		t.Fatalf("NewService invalid DefaultPrefix = %v, want ErrInvalid", err)
 	}
-	if _, err := apikey.NewService(apikey.Config{Store: store, DefaultSecretLength: apikey.MinSecretLength - 1}); !errors.Is(err, apikey.ErrInvalid) {
+	if _, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService, DefaultSecretLength: apikey.MinSecretLength - 1}); !errors.Is(err, apikey.ErrInvalid) {
 		t.Fatalf("NewService short DefaultSecretLength = %v, want ErrInvalid", err)
 	}
-	if _, err := apikey.NewService(apikey.Config{Store: store, DefaultSecretLength: apikey.MaxSecretLength + 1}); !errors.Is(err, apikey.ErrInvalid) {
+	if _, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService, DefaultSecretLength: apikey.MaxSecretLength + 1}); !errors.Is(err, apikey.ErrInvalid) {
 		t.Fatalf("NewService long DefaultSecretLength = %v, want ErrInvalid", err)
 	}
 
 	// Default static Config produces standard pgak_<32 Base62> format.
-	defaultSvc, err := apikey.NewService(apikey.Config{Store: store})
+	defaultSvc, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +175,7 @@ func TestValidatePrefixAndSecretLengthAndStaticConfig(t *testing.T) {
 	maxPrefix := "acme_" + strings.Repeat("x", apikey.MaxPrefixLength-6) + "_"
 	customSvc, err := apikey.NewService(apikey.Config{
 		Store:               store,
+		DefaultMode:         apikey.AuthorityModeIndependentService,
 		DefaultPrefix:       maxPrefix,
 		DefaultSecretLength: apikey.MaxSecretLength,
 	})
@@ -215,6 +216,7 @@ func TestLegacyFormatBackwardCompatibilityAndRotationUpgrade(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	svc, err := apikey.NewService(apikey.Config{
 		Store:               store,
+		DefaultMode:         apikey.AuthorityModeIndependentService,
 		Clock:               clock.Func(func() time.Time { return now }),
 		DefaultPrefix:       "sk_live_",
 		DefaultSecretLength: 40,
@@ -226,15 +228,16 @@ func TestLegacyFormatBackwardCompatibilityAndRotationUpgrade(t *testing.T) {
 	legacySecret := "pgak_a1b2c3d4_AbCdEfGhIjKlMnOpQrStUvWxYz0123-_"
 	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
 	if err := store.Create(context.Background(), apikey.APIKey{
-		ID:          "ak_legacy_1",
-		Scope:       t1,
-		Name:        "legacy-erp",
-		Prefix:      "pgak_a1b2c3d4",
-		SecretHash:  apikey.HashSecret(legacySecret),
-		Creator:     scope.PrincipalRef{Kind: "user", ID: "alice"},
-		Permissions: []string{"books.read"},
-		CreatedAt:   now.Add(-24 * time.Hour),
-		UpdatedAt:   now.Add(-24 * time.Hour),
+		ID:            "ak_legacy_1",
+		Scope:         t1,
+		Name:          "legacy-erp",
+		Prefix:        "pgak_a1b2c3d4",
+		SecretHash:    apikey.HashSecret(legacySecret),
+		Creator:       scope.PrincipalRef{Kind: "user", ID: "alice"},
+		AuthorityMode: apikey.AuthorityModeIndependentService,
+		Permissions:   []string{"books.read"},
+		CreatedAt:     now.Add(-24 * time.Hour),
+		UpdatedAt:     now.Add(-24 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +344,7 @@ func TestSettingDefinitionsConvertersAndLockedConfiguration(t *testing.T) {
 	}
 
 	store := newTestSQLiteStore(t)
-	akSvc, err := apikey.NewService(apikey.Config{Store: store, Settings: setSvc})
+	akSvc, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService, Settings: setSvc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,9 +384,10 @@ func TestAPIKeySettingsMultiTenantOrgAncestryAndAdversarialFailClosed(t *testing
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	store := newTestSQLiteStore(t)
 	svc, err := apikey.NewService(apikey.Config{
-		Store:    store,
-		Clock:    clock.Func(func() time.Time { return now }),
-		Settings: setSvc,
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clock.Func(func() time.Time { return now }),
+		Settings:    setSvc,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -534,7 +538,7 @@ func TestAPIKeySettingsMultiTenantOrgAncestryAndAdversarialFailClosed(t *testing
 	}
 	for _, tc := range failCases {
 		t.Run(tc.name, func(t *testing.T) {
-			fSvc, err := apikey.NewService(apikey.Config{Store: store, Clock: clock.Func(func() time.Time { return now }), Settings: tc.resolver})
+			fSvc, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService, Clock: clock.Func(func() time.Time { return now }), Settings: tc.resolver})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -560,7 +564,7 @@ func TestAPIKeyConcurrentMultiTenantSettingsCreateAndRotateRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := newTestSQLiteStore(t)
-	svc, err := apikey.NewService(apikey.Config{Store: store, Settings: setSvc})
+	svc, err := apikey.NewService(apikey.Config{Store: store, DefaultMode: apikey.AuthorityModeIndependentService, Settings: setSvc})
 	if err != nil {
 		t.Fatal(err)
 	}

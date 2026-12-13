@@ -6,4 +6,4 @@
 
 `Query` 在新的已授權 read UOW 查詢；查無結果回 `unknown`，不宣告失敗，過期明示 `expired`。每次 Execute／Query 都檢查目前 action 權限，RLS 及完整 key 限制 owner／principal。撤權不刪除已提交效果與防重紀錄。過期資料由受控維護流程清理，過期後不承諾同 key 防重。
 
-套件不保存 context 或 Pool，沒有獨立關閉責任。`go test ./persistence/idempotency`、`go test -tags=integration ./tests/m3` 驗證真實唯一約束競爭與獨立連線對帳。
+套件不保存 context 或 Pool，沒有獨立關閉責任。`go test ./persistence/idempotency`、`go test -tags=integration ./tests/integration/isolation` 驗證真實唯一約束競爭與獨立連線對帳。

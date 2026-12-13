@@ -2,8 +2,10 @@
 package http
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -105,14 +107,35 @@ func (h *Handler) sourceValues(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeDefinitionBody(w http.ResponseWriter, r *http.Request) (serialnumber.Definition, bool) {
+	if r.Body == nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return serialnumber.Definition{}, false
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	var def serialnumber.Definition
-	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "Request body too large.")
 			return serialnumber.Definition{}, false
 		}
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return serialnumber.Definition{}, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return serialnumber.Definition{}, false
+	}
+	var def serialnumber.Definition
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&def); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
+		return serialnumber.Definition{}, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON.")
 		return serialnumber.Definition{}, false
 	}
@@ -211,6 +234,10 @@ func writeServiceErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusNotFound, "SERIALNUMBER_NOT_FOUND", "Dispenser not found.")
 	case errors.Is(err, serialnumber.ErrOverflow):
 		writeErr(w, http.StatusConflict, "SERIALNUMBER_OVERFLOW", "Serial number capacity exhausted.")
+	case errors.Is(err, serialnumber.ErrConcurrentModification):
+		writeErr(w, http.StatusConflict, "SERIALNUMBER_CONCURRENT_MODIFICATION", "Concurrent dispenser update detected; please retry.")
+	case errors.Is(err, serialnumber.ErrCorruptDefinition):
+		writeErr(w, http.StatusInternalServerError, "SERIALNUMBER_CORRUPT_DEFINITION", "Stored dispenser definition is invalid.")
 	case errors.Is(err, serialnumber.ErrUnknownSource):
 		writeErr(w, http.StatusBadRequest, "SERIALNUMBER_UNKNOWN_SOURCE", "Unknown value source.")
 	case errors.Is(err, serialnumber.ErrInvalidValue):

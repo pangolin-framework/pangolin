@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 
@@ -80,15 +79,7 @@ func TestInternalSSRFClientDialectSQLAndHelpers(t *testing.T) {
 		t.Fatalf("DialContext metadata = %v, want ErrInvalid", err)
 	}
 
-	// Dialect SQL builders & boolParam across PG, MySQL, SQLite.
-	stMySQL := &DBStore{Dialect: dbport.Dialect{Engine: dbport.EngineMySQL}}
-	if q := stMySQL.upsertProviderSQL(stMySQL.Dialect.Effective()); !strings.Contains(q, "ON DUPLICATE KEY UPDATE") {
-		t.Fatalf("mysql upsert SQL = %s", q)
-	}
-	stPG := &DBStore{Dialect: dbport.Dialect{Engine: dbport.EnginePostgres}}
-	if q := stPG.upsertProviderSQL(stPG.Dialect.Effective()); !strings.Contains(q, "ON CONFLICT (tenant_id, provider_id) DO UPDATE") {
-		t.Fatalf("pg upsert SQL = %s", q)
-	}
+	// boolParam across PG, MySQL, SQLite.
 	if boolParam(dbport.Dialect{Engine: dbport.EnginePostgres}, true) != true || boolParam(dbport.Dialect{Engine: dbport.EngineMySQL}, false) != 0 {
 		t.Fatal("boolParam mismatch")
 	}

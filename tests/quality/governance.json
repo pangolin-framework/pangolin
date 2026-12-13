@@ -1,0 +1,66 @@
+{
+  "rfc_status": "PROPOSED",
+  "adoption_scope": "本次 e265749 審查清單要求之條款；其餘 RFC 維持 PROPOSED。",
+  "rules": [
+    {
+      "rule_id": "GOV-01",
+      "rule": "缺陷與鄰接不變量可雙向追溯",
+      "status": "ACCEPTED",
+      "effective_commit": null,
+      "owner": "panGOlin maintainers",
+      "gate": "scripts/regression_governance.py",
+      "evidence": [],
+      "reason": "已納入本次修補；乾淨候選 commit 與遠端 gate 驗證後才可升為 ENFORCED。"
+    },
+    {
+      "rule_id": "GOV-02",
+      "rule": "完整 expected UC leaf 與同候選原始證據",
+      "status": "ACCEPTED",
+      "effective_commit": null,
+      "owner": "panGOlin maintainers",
+      "gate": "scripts/usecase_evidence.py",
+      "evidence": [],
+      "reason": "已納入本次修補；乾淨候選 commit 與遠端 gate 驗證後才可升為 ENFORCED。"
+    },
+    {
+      "rule_id": "GOV-03",
+      "rule": "最小權限及不可破壞共用 fixture",
+      "status": "ACCEPTED",
+      "effective_commit": null,
+      "owner": "panGOlin maintainers",
+      "gate": "tests/usecases/internal/ucharness/engines.go",
+      "evidence": [],
+      "reason": "已納入本次修補；乾淨候選 commit 與遠端 gate 驗證後才可升為 ENFORCED。"
+    },
+    {
+      "rule_id": "GOV-04",
+      "rule": "舊版執行檔與跨程序歷史",
+      "status": "ACCEPTED",
+      "effective_commit": null,
+      "owner": "panGOlin maintainers",
+      "gate": "scripts/history_regressions.py",
+      "evidence": [],
+      "reason": "已納入本次修補；乾淨候選 commit 與遠端 gate 驗證後才可升為 ENFORCED。"
+    },
+    {
+      "rule_id": "GOV-05",
+      "rule": "註冊負向 mutation 必須被實際測試攔截",
+      "status": "ACCEPTED",
+      "effective_commit": null,
+      "owner": "panGOlin maintainers",
+      "gate": "scripts/regression_mutations.py",
+      "evidence": [],
+      "reason": "已納入本次修補；乾淨候選 commit 與遠端 gate 驗證後才可升為 ENFORCED。"
+    },
+    {
+      "rule_id": "GOV-06",
+      "rule": "develop 必要遠端 check 不可略過",
+      "status": "ACCEPTED",
+      "effective_commit": null,
+      "owner": "panGOlin maintainers",
+      "gate": ".github/workflows/ci.yml",
+      "evidence": [],
+      "reason": "已納入本次修補；乾淨候選 commit 與遠端 gate 驗證後才可升為 ENFORCED。"
+    }
+  ]
+}

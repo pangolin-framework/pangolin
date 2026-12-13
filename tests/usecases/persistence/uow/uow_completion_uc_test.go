@@ -9,10 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/events/distributed"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
@@ -129,7 +130,7 @@ func TestUC_UOW_11_CompletionOrderAndStageFailures(t *testing.T) {
 		t.Run("negative-failure-at-local-handler-rolls-back-all", func(t *testing.T) {
 			errHandler := errors.New("local-handler-boom")
 			mgr, bus, pub, _ := setupEventsResource(t, env, env.Resource, local.Handler{
-				Event: orderEvt{},
+				Event:  orderEvt{},
 				Handle: func(context.Context, any) error { return errHandler },
 			})
 			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
@@ -167,109 +168,105 @@ func TestUC_UOW_11_CompletionOrderAndStageFailures(t *testing.T) {
 }
 
 func TestUC_UOW_12_CommitUnknownSemantics(t *testing.T) {
-	env := ucharness.OpenSQLiteMemory(t, "uow_12")
-	ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
-	fault := ucharness.NewFaultResource(env.Resource)
-	fault.InjectCommitUnknown(true)
-
-	mgr, err := uow.NewManager(fault, uow.DefaultOptions{
-		DefaultTimeout:      5 * time.Second,
-		CleanupTimeout:      2 * time.Second,
-		HookTimeout:         time.Second,
-		MaxRequiresNewDepth: 4,
-		DefaultIsolation:    uow.Serializable,
-	})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	actors := ucharness.NewActors(t, env)
-	ctx := actors.AsUser(t, "t-alpha", "alice")
-
-	t.Run("negative-commit-unknown-outcome-no-oncompleted-no-rerun", func(t *testing.T) {
-		var callbackCount, completedCount, failedCount, disposedCount atomic.Int64
-		var disposedOutcome uow.Outcome
-
-		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-			callbackCount.Add(1)
-			sc, _ := uow.Current(work)
-			_ = sc.OnCompleted(func(context.Context, uow.Completion) error {
-				completedCount.Add(1)
-				return nil
-			})
-			_ = sc.OnFailed(func(context.Context, uow.Completion) error {
-				failedCount.Add(1)
-				return nil
-			})
-			_ = sc.OnDisposed(func(_ context.Context, c uow.Completion) error {
-				disposedCount.Add(1)
-				disposedOutcome = c.Outcome
-				return nil
-			})
-			return nil
-		})
-		if !errors.Is(err, uow.ErrCommitUnknown) {
-			t.Fatalf("err = %v, want ErrCommitUnknown", err)
-		}
-		var uowErr uow.Error
-		if !errors.As(err, &uowErr) {
-			t.Fatalf("expected uow.Error, got %T", err)
-		}
-		if uowErr.Outcome() != uow.Unknown {
-			t.Fatalf("uowErr.Outcome() = %v, want uow.Unknown", uowErr.Outcome())
-		}
-		if disposedOutcome != uow.Unknown || disposedOutcome == uow.RolledBack {
-			t.Fatalf("disposedOutcome = %v, want uow.Unknown (never RolledBack)", disposedOutcome)
-		}
-		if callbackCount.Load() != 1 {
-			t.Fatalf("callback ran %d times, want 1 (never auto-retried)", callbackCount.Load())
-		}
-		if completedCount.Load() != 0 {
-			t.Fatalf("OnCompleted ran %d times on CommitUnknown, want 0", completedCount.Load())
-		}
-		if disposedCount.Load() != 1 {
-			t.Fatalf("OnDisposed ran %d times, want 1", disposedCount.Load())
-		}
-	})
-
-	t.Run("boundary-unknown-never-reported-as-rolledback-and-disconnect-maps-unknown", func(t *testing.T) {
-		fault.InjectCommitUnknown(false)
-		fault.SetDisconnected(false)
-		var cbCount atomic.Int64
-		var disposedOutcome uow.Outcome
-		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-			cbCount.Add(1)
-			sc, _ := uow.Current(work)
-			_ = sc.OnDisposed(func(_ context.Context, c uow.Completion) error {
-				disposedOutcome = c.Outcome
-				return nil
-			})
-			fault.SetDisconnected(true)
-			return nil
-		})
-		if !errors.Is(err, uow.ErrCommitUnknown) || cbCount.Load() != 1 {
-			t.Fatalf("disconnected err=%v cbCount=%d, want ErrCommitUnknown and cbCount=1", err, cbCount.Load())
-		}
-		if disposedOutcome != uow.Unknown {
-			t.Fatalf("disposedOutcome = %v, want uow.Unknown", disposedOutcome)
-		}
-	})
-
-	t.Run("happy-confirmed-commit-runs-oncompleted-when-fault-cleared", func(t *testing.T) {
-		fault.SetDisconnected(false)
-		fault.InjectCommitUnknown(false)
-		var completed atomic.Int64
-		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
-			sc, _ := uow.Current(work)
-			_ = sc.OnCompleted(func(_ context.Context, c uow.Completion) error {
-				if c.Outcome == uow.Committed {
-					completed.Add(1)
+	ucharness.ForEachEngine(t, func(t *testing.T, engineEnv *ucharness.Env) {
+		for _, tc := range []struct {
+			name               string
+			unknown, committed bool
+		}{
+			{"negative-ack-lost-after-real-commit", true, true},
+			{"boundary-ack-lost-after-real-abort", true, false},
+			{"happy-confirmed-commit", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Every history owns its fault, transaction, records and callback counts.
+				env := engineEnv
+				ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine), ucharness.ScopeMigration(env.Engine), ucharness.SequenceMigration(env.Engine), ucharness.EventsMigration(env.Engine), ucharness.AuditMigration(env.Engine), ucharness.IdempotencyMigration(env.Engine))
+				actors := ucharness.NewActors(t, env)
+				ctx := actors.AsUser(t, "t-alpha", "alice")
+				actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+				fault := ucharness.NewFaultResource(env.Resource)
+				if tc.unknown {
+					fault.InjectCommitUnknownOutcome(tc.committed)
 				}
-				return nil
+				mgr, _, pub, _ := setupEventsResource(t, env, fault)
+				idem, err := idempotency.New(idempotency.Config{MaxKeyBytes: 128, MaxBodyBytes: 4096, RetryWindow: time.Minute, Retention: time.Hour, Dialect: env.Dialect, Protect: func(b []byte) ([]byte, error) { return b, nil }, Unprotect: func(b []byte) ([]byte, error) { return b, nil }}, func(context.Context, string) error { return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				seq := sequence.NewStore(env.Dialect)
+				recorder := audit.NewRecorder(env.Dialect)
+				var callbacks, business, completed int
+				var outcome uow.Outcome
+				execute := func(work context.Context) error {
+					callbacks++
+					sc, _ := uow.Current(work)
+					if err := sc.OnCompleted(func(context.Context, uow.Completion) error { completed++; return nil }); err != nil {
+						return err
+					}
+					if err := sc.OnDisposed(func(_ context.Context, c uow.Completion) error { outcome = c.Outcome; return nil }); err != nil {
+						return err
+					}
+					_, _, err := idem.Execute(work, "unknown.create", tc.name, []byte(`{"value":1}`), func(w context.Context) ([]byte, error) {
+						business++
+						if _, err := seq.Next(w, tc.name, "2026"); err != nil {
+							return nil, err
+						}
+						envelope, err := distributed.NewEnvelope(w, "uc-uow", "uc.event", 1, map[string]any{"history": tc.name})
+						if err != nil {
+							return nil, err
+						}
+						if err := pub.Publish(w, envelope); err != nil {
+							return nil, err
+						}
+						if err := recorder.Record(w, audit.Record{Action: "unknown.create", Resource: tc.name, Result: "ok", Trace: "trace-unknown"}); err != nil {
+							return nil, err
+						}
+						return []byte(`{"saved":true}`), nil
+					})
+					return err
+				}
+				err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, execute)
+				if tc.unknown {
+					if !errors.Is(err, uow.ErrCommitUnknown) || outcome != uow.Unknown || callbacks != 1 || completed != 0 {
+						t.Fatalf("unknown history cause=%+v err=%v outcome=%v callbacks=%d completed=%d", errors.Unwrap(err), err, outcome, callbacks, completed)
+					}
+				} else if err != nil || outcome != uow.Committed || completed != 1 {
+					t.Fatalf("confirmed history err=%v outcome=%v completed=%d", err, outcome, completed)
+				}
+				want := int64(0)
+				if tc.committed {
+					want = 1
+				}
+				for _, check := range []struct{ schema, table, where string }{
+					{"pangolin_sequence", "sequences", "name='" + tc.name + "'"},
+					{"pangolin_audit", "records", "resource='" + tc.name + "'"},
+					{"pangolin_idempotency", "results", env.Dialect.Identifier("key") + "='" + tc.name + "'"},
+				} {
+					if got := env.Observer.Count(t, env.Observer.Table(check.schema, check.table), check.where); got != want {
+						t.Fatalf("%s ground truth=%d want=%d", check.table, got, want)
+					}
+				}
+				// One envelope per successful history; abort leaves none for this key.
+				outboxBefore := env.Observer.Count(t, env.Observer.Table("pangolin_events", "outbox"), "")
+				fault.InjectCommitUnknown(false)
+				if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, execute); err != nil {
+					t.Fatal(err)
+				}
+				expectedBusiness := 1
+				if !tc.committed {
+					expectedBusiness = 2
+				}
+				if business != expectedBusiness {
+					t.Fatalf("same-key replay repeated side effects: %d", business)
+				}
+				wantOutbox := outboxBefore
+				if !tc.committed {
+					wantOutbox++
+				}
+				if got := env.Observer.Count(t, env.Observer.Table("pangolin_events", "outbox"), ""); got != wantOutbox {
+					t.Fatalf("outbox retry count=%d want=%d", got, wantOutbox)
+				}
 			})
-			return nil
-		})
-		if err != nil || completed.Load() != 1 {
-			t.Fatalf("happy commit err=%v completed=%d", err, completed.Load())
 		}
 	})
 }
@@ -382,7 +379,7 @@ type rollbackInspectResource struct {
 	onRollbackCtx func(context.Context)
 }
 
-func (r *rollbackInspectResource) DatabaseKey() string     { return r.inner.DatabaseKey() }
+func (r *rollbackInspectResource) DatabaseKey() string       { return r.inner.DatabaseKey() }
 func (r *rollbackInspectResource) RequiresTransaction() bool { return r.inner.RequiresTransaction() }
 func (r *rollbackInspectResource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
 	c, tx, err := r.inner.Begin(ctx, o)
@@ -760,7 +757,7 @@ type postCommitCancelResource struct {
 	cancel context.CancelFunc
 }
 
-func (r *postCommitCancelResource) DatabaseKey() string     { return r.inner.DatabaseKey() }
+func (r *postCommitCancelResource) DatabaseKey() string       { return r.inner.DatabaseKey() }
 func (r *postCommitCancelResource) RequiresTransaction() bool { return r.inner.RequiresTransaction() }
 func (r *postCommitCancelResource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
 	c, tx, err := r.inner.Begin(ctx, o)

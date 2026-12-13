@@ -1023,3 +1023,135 @@ func TestV051AuditRegressions(t *testing.T) {
 		}()
 	})
 }
+
+func TestRouterRequireDedicatedFailClosed(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dedPath := filepath.Join(tmp, "ded.db")
+	if r, err := sqlite.Open(sqlite.Config{Path: dedPath, MaxOpen: 1}); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Pool().Close()
+	}
+
+	ms, _ := keyring.NewMemoryStore()
+	ring, _ := keyring.NewManager(ms)
+	enc, _ := keyring.NewAESGCMEncryptor(ring, true)
+	memStore := &dedMemStore{recs: map[string]tenantdb.Record{}}
+	pc, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+		MaxPools: 4,
+		Opener: func(_ context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+			r, err := sqlite.Open(sqlite.Config{Path: dsn, MaxOpen: 1, Key: "ded:" + filepath.Base(dsn)})
+			if err != nil {
+				return nil, nil, err
+			}
+			return r, func() error { return r.Pool().Close() }, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	// Without RequireDedicated, missing DefaultResource is rejected.
+	if _, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		Store: memStore, Encryptor: enc, Cache: pc,
+	}); !errors.Is(err, tenantdb.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid without DefaultResource in hybrid mode, got %v", err)
+	}
+
+	// Setting DefaultDSN without DefaultResource and without DefaultDriver is rejected.
+	if _, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		Store:            memStore,
+		Encryptor:        enc,
+		Cache:            pc,
+		RequireDedicated: true,
+		DefaultDSN:       "postgres://shared/db",
+	}); !errors.Is(err, tenantdb.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when DefaultDSN set without DefaultDriver, got %v", err)
+	}
+
+	// With RequireDedicated=true, DefaultResource may be nil and unknown tenants fail closed.
+	router, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		Store:            memStore,
+		Encryptor:        enc,
+		Cache:            pc,
+		RequireDedicated: true,
+	})
+	if err != nil {
+		t.Fatalf("NewTenantResourceRouter(RequireDedicated): %v", err)
+	}
+
+	if _, err := router.Resolve(scopedCtx(t, "t-missing")); !errors.Is(err, tenantdb.ErrNotFound) {
+		t.Fatalf("Resolve unknown tenant in dedicated mode expected ErrNotFound, got %v", err)
+	}
+	if _, err := router.SeedAll(ctx, []string{"t-missing"}, func(context.Context, string, tenantdb.TargetDB) error {
+		t.Fatal("seedFn must not run for missing dedicated tenant")
+		return nil
+	}); !errors.Is(err, tenantdb.ErrNotFound) {
+		t.Fatalf("SeedAll unknown tenant in dedicated mode expected ErrNotFound, got %v", err)
+	}
+
+	// Host scope without DefaultResource also fails closed with ErrNotFound.
+	hostReg, err := scope.NewRegistry(
+		func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "service", ID: "ops"}, "host", true
+		},
+		hostProvider{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostCtx, err := hostReg.Bind(ctx, scope.ScopeRef{TenantID: "host", Kind: "host", ID: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.Resolve(hostCtx); !errors.Is(err, tenantdb.ErrNotFound) {
+		t.Fatalf("Resolve host without DefaultResource expected ErrNotFound, got %v", err)
+	}
+
+	// Provisioned tenant succeeds cleanly.
+	if _, err := router.SetTenantDatabase(ctx, "t-ded", dbport.EngineSQLite, dedPath, tenantdb.StateActive); err != nil {
+		t.Fatal(err)
+	}
+	res, err := router.Resolve(scopedCtx(t, "t-ded"))
+	if err != nil {
+		t.Fatalf("Resolve configured dedicated tenant failed: %v", err)
+	}
+	if rel, ok := res.(interface{ Release() }); ok {
+		rel.Release()
+	}
+}
+
+type dedMemStore struct {
+	mu   sync.Mutex
+	recs map[string]tenantdb.Record
+}
+
+func (s *dedMemStore) Upsert(_ context.Context, rec tenantdb.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recs[rec.TenantID] = rec
+	return nil
+}
+func (s *dedMemStore) Get(_ context.Context, tenantID string) (tenantdb.Record, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.recs[tenantID]
+	return r, ok, nil
+}
+func (s *dedMemStore) Delete(_ context.Context, tenantID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.recs, tenantID)
+	return nil
+}
+func (s *dedMemStore) List(_ context.Context) ([]tenantdb.Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]tenantdb.Record, 0, len(s.recs))
+	for _, r := range s.recs {
+		out = append(out, r)
+	}
+	return out, nil
+}

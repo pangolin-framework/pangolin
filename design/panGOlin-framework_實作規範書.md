@@ -1138,6 +1138,22 @@ v0.1.0 的授權與治理變更以本地一致的權威投影及同 DB UOW 為�
 
 未使用組織概念的新專案直接選 tenant-only。已有非 Tenant Scope Catalog、業務 owner、待處理事件／Job 或依賴 scope 能力的模組時，刪除組織 Provider 或改組態不能當作卸載；啟動檢查拒絕，需明示的資料／工作遷移及證據。即使資料已 archive，也不能無聲將 owner 改成 Tenant 公開。完成移轉前保留必要讀取／稽核相容介面。
 
+<a id="s-7.13"></a>
+
+### 7.13 API Key 授權模式、Policy 組合與非同步憑證重驗
+
+API Key 模組必須明確區分兩種持久化授權模式（`authority_mode`），並禁止以「provider 非 nil 才檢查」的可選安全接線或依賴具體型別斷言決定授權語意（決策詳見 `docs/adr/ADR16-apikey-creator-bound-and-policy-composition.md`）：
+
+| 模式 | 授權來源 | 使用時必要條件（邏輯 AND） |
+|---|---|---|
+| `independent_service` | 金鑰 ceiling、可選顯式縮限與可選獨立服務正向政策 | `KeyValid` AND `KeyCeilingContains(permission)` AND `RestrictionsPermit` AND（如配置）`ServicePolicyPermits` |
+| `creator_bound` | 持久化建立者目前有效權限與金鑰 ceiling 交集 | `KeyValid` AND `CreatorActiveAndAdmitted` AND `CreatorCurrentlyAuthorized(permission)` AND `KeyCeilingContains(permission)` AND `RestrictionsPermit` |
+
+1. **啟動 Fail-Closed 與既有資料語意**：`apikey.Service` 啟動時必須顯式宣告 `DefaultMode`（及可選 `AllowedModes`）；只要允許 `creator_bound`，缺少 `CreatorAuthority`（活性、Scope membership 與主體正向權限評估）必須於建構期拒絕啟動。舊版資料庫記錄於 migration 明確回填為 `independent_service`，不得在缺乏遷移決策下靜默重解為 `creator_bound`。
+2. **受控主體評估邊界**：評估持久化建立者時保留 API Key 自身的獨立服務主體（`service:apikey:<id>`），透過中立 `scope.MembershipChecker`、`policy.PrincipalAuthorizer` 與帳號活性 Port 評估建立者，絕不公開任意修改已驗證 `Identity(ctx)` 的 setter、不濫用 impersonation `Actor`、也不允許 API Key 遞迴建立 `creator_bound` 金鑰。依賴故障時可區分「拒絕」與「權威不可用（`ErrAuthorityUnavailable`）」，但兩者皆不可授予存取，絕不回退至持久化權限快照。
+3. **穩定 Policy 組合契約**：`security/policy` 以獨立公開介面區分正向授權（`PrincipalAuthorizer`）與僅能縮限的顯式拒絕（`RestrictionChecker`），統一父權限顯式拒絕跨 User／Role／Tenant／System 層級的阻擋語意（正向評估遵循 `Allowed(Rules)` 優先序，高優先層 Allow 可覆寫低優先層父權限 Deny；`RestrictionChecker` 對任何顯式拒絕一律阻擋）；對任何 `policy.Authorizer` 套用透明記錄／追蹤 decorator 不得改變允許或拒絕結果。領域資源授權（如站台／專案 allowlist 與即時 ownership）仍由領域模組透過既有 `policy.Require` 與 `ResourcePolicy` 搭配可信金鑰中繼資料接線，不把業務資源模型寫進通用框架。
+4. **背景工作與交易線性化**：由 API Key 觸發的委派背景工作在 `jobs.Job` 僅保存非機密 `CredentialID`（絕不保存明文 secret，且 `jobs/database` 與 `jobs/postgres` 入列時皆核對與呼叫端主體一致）。可信內部 Worker（非 API Key 之 `PrincipalService` 綁定目標 Scope）在執行前與最終 `uow.ReadWrite` 寫入交易內呼叫 `apikey.Service.Revalidate`（搭配 `LockRow: true` 透過 `Store.GetForShare` 鎖定金鑰列），與併發撤銷操作嚴格線性化。
+
 <a id="s-8"></a>
 
 ## 8. Repository、Schema 與資料遷移

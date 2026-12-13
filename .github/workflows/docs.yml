@@ -1,11 +1,9 @@
 name: Documentation website
 on:
   push:
-    branches: [main]
-    paths: ['docs/**', 'examples/basics/**', 'examples/moduleapp/**', 'scripts/docs_examples.py', 'VERSION', '.github/workflows/docs.yml']
+    branches: [main, develop, 'candidate/**']
   pull_request:
-    branches: [main]
-    paths: ['docs/**', 'examples/basics/**', 'examples/moduleapp/**', 'scripts/docs_examples.py', 'VERSION', '.github/workflows/docs.yml']
+    branches: [main, develop]
   release:
     types: [published]
   workflow_dispatch:

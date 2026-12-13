@@ -61,7 +61,7 @@ UOW 開啟交易時 ──▶ 自動執行 transaction-local SET LOCAL（寫入�
 
 ### 正式部署必須守住的 3 個 DB 權限鐵律
 
-1. **應用連線帳號（`app_role`）絕不可是 `SUPERUSER`、資料表擁有者（table owner）或具備 `BYPASSRLS`**：否則 PostgreSQL 會直接跳過 RLS Policy，讓第二道防線形同虛設！
+1. **應用連線帳號（`app_role`）絕不可是 `SUPERUSER`、資料表擁有者（table owner）、具備 `BYPASSRLS`，或是任何具前述權限角色的成員（含 `NOINHERIT` / `SET ROLE`）**：否則 PostgreSQL 會直接跳過 RLS Policy，讓第二道防線形同虛設！請於啟動階段呼叫 `res.ValidateAppRole(ctx)`（或 `postgres.ValidateAppRole(ctx, pool)`，並可搭配 `postgres.WithOwnedSchemas(...)` 與 `postgres.WithForceRLSTables(...)`）執行 fail-closed 驗證，違規即回傳 `postgres.ErrUnsafeRole` 阻擋服務啟動。
 2. **所有租戶業務資料表一律啟用 `ENABLE ROW LEVEL SECURITY` 與 `FORCE ROW LEVEL SECURITY`**。
 3. **實測驗證隔離**：`resource.Capabilities()` 只代表「PostgreSQL 支援 RLS 機制」，不代表你的資料表已經正確安裝 Policy。部署完 [Migration](migrations.md) 後，務必用實際的 `app_role` 驗證跨租戶讀寫確實被擋下。
 

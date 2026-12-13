@@ -55,6 +55,28 @@ func (p *Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permissi
 	return p.authority.Authorize(ctx, b, permission)
 }
 
+// CheckMembership implements scope.MembershipChecker by delegating to an
+// Authority that supports evaluating an arbitrary principal's active
+// enterprise/organization membership without mutating context identity.
+func (p *Provider) CheckMembership(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
+	if p == nil || p.authority == nil || ctx == nil || !validPrincipal(principal) {
+		return "", scope.ErrDenied
+	}
+	if scope.Validate(ref) != nil || (ref.Kind != contracts.EnterpriseKind && ref.Kind != contracts.OrganizationKind) {
+		return "", scope.ErrDenied
+	}
+	if !validOrganizationID(ref.ID) {
+		return "", scope.ErrDenied
+	}
+	mc, ok := p.authority.(scope.MembershipChecker)
+	if !ok {
+		return "", scope.ErrAuthorityUnavailable
+	}
+	return mc.CheckMembership(ctx, principal, ref)
+}
+
+var _ scope.MembershipChecker = (*Provider)(nil)
+
 // NewModule registers both kinds together; no standalone Enterprise module exists.
 // A deployment chooses this module or its replacement, never two authorities.
 func NewModule(identity scope.IdentityReader, authority Authority) (module.Module, error) {
@@ -76,7 +98,7 @@ func NewModuleWithTenantProvider(identity scope.IdentityReader, tenantProvider s
 	if err != nil {
 		return module.Module{}, err
 	}
-	return module.Module{Name: "organization", Version: "0.7.1", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
+	return module.Module{Name: "organization", Version: "0.8.0", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
 		return b.Provide(di.Provider{Key: scope.RegistryKey, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return registry, nil, nil }})
 	}}, nil
 }

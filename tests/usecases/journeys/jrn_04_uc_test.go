@@ -64,7 +64,7 @@ func TestUC_JRN_04_RevocationConsistencyAcrossOrgRealtimeCacheSettingsIdempotenc
 	)
 
 	dReg, _ := distributed.NewRegistry(realtime.Schema(), distributed.Schema{Type: "org.changed", Version: 1})
-	evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+	evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 		Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 10 * time.Millisecond, RetryMax: 50 * time.Millisecond, MaxAttempts: 3,
 	})
 	pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -85,15 +85,15 @@ func TestUC_JRN_04_RevocationConsistencyAcrossOrgRealtimeCacheSettingsIdempotenc
 	})
 
 	orgStore, _ := organization.NewStore(organization.StoreOptions{
-		AuthorityDB: env.DB, Dialect: env.Dialect, Manager: mgr, Identity: tenancy.Identity,
-		Tenants: tenancydb.Authority{DB: env.DB, Dialect: env.Dialect}, Idempotency: idem,
+		AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Manager: mgr, Identity: tenancy.Identity,
+		Tenants: tenancydb.Authority{DB: env.WorkerDB, Dialect: env.Dialect}, Idempotency: idem,
 		Permissions: organization.PermissionFunc(func(_ context.Context, snap organization.Snapshot, action string) error {
 			if snap.Ref.Kind == "tenant" || snap.Role == "owner" || (snap.Role == "member" && strings.HasPrefix(action, "rt.") || action == "orders.write" || action == "settings.read") {
 				return nil
 			}
 			return scope.ErrDenied
 		}),
-		Effects: organization.EffectsFunc(func(context.Context, organization.Change) error { return nil }),
+		Effects:    organization.EffectsFunc(func(context.Context, organization.Change) error { return nil }),
 		UseChecker: organization.UseCheckerFunc(func(context.Context, scope.ScopeRef) (bool, error) { return false, nil }),
 	})
 	orgProv, _ := organization.NewProvider(orgStore)
@@ -118,7 +118,7 @@ func TestUC_JRN_04_RevocationConsistencyAcrossOrgRealtimeCacheSettingsIdempotenc
 
 	// Cache + Settings
 	memCache, _ := cache.NewMemory("jrn04", "1.0.0", 128)
-	setStore, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	setStore, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	setSvc, _ := settings.NewWithOptions(setStore, memCache, nil, time.Minute, settings.WithDefinitions(
 		settings.Definition{Key: "org.quota", Default: json.RawMessage(`50`)},
 	))

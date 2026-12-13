@@ -80,7 +80,7 @@ func New(db *sql.DB, opts ...Option) (*Locker, error) {
 }
 
 // AdvisoryKey maps a prefix and lock key deterministically into a signed 64-bit
-// PostgreSQL advisory lock identifier using FNV-1a.
+// PostgreSQL advisory lock identifier using length-prefixed SHA-256.
 func AdvisoryKey(prefix, key string) int64 {
 	h := sha256.New()
 	var lenBuf [8]byte

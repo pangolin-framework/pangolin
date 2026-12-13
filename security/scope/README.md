@@ -14,7 +14,7 @@ bound, err := resolver.Bind(authenticated, scope.ScopeRef{
 
 Binding 透過 private key 安裝；`Current(ctx)`／Resolver.Current 只讀取已安裝的 binding。應用自行建立 ScopeBinding 值或在 DTO 填 owner 不會取得 Scope。UOW 保持同一 binding，拒絕巢狀更換。
 
-NewTenantResolver／TenantScopeProvider 保留簡單可信 IdentityReader 的靜態組裝，不能把固定 revision 當可變 membership 權威。需要目前 Tenant 資格與撤權時，使用 tenancy.Resolver 與 tenancy.Provider／PostgreSQL projection；每次新根 UOW 在 Begin 前呼叫保存於 private context 的 ScopeAdmitter。
+NewTenantResolver／TenantScopeProvider 保留簡單可信 IdentityReader 的靜態組裝，不能把固定 revision 當可變 membership 權威（`TenantScopeProvider` 刻意不實作 `MembershipChecker`，查詢時 fail-closed 回傳 `ErrAuthorityUnavailable`）。需要目前 Tenant 資格與撤權時，使用 tenancy.Resolver 與 tenancy.Provider／PostgreSQL projection；每次新根 UOW 在 Begin 前呼叫保存於 private context 的 ScopeAdmitter。
 
 驗證：`go test ./security/scope ./security/authn ./persistence/uow`；跨租戶與 RLS 用 [真實 M1 測試](../../docs/guides/development.md)。
 

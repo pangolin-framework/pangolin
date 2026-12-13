@@ -86,7 +86,7 @@ func TestPubKeyAuthStoreUOWCommitRollbackAndRevokeMeta(t *testing.T) {
 		if _, err := st.RecordFailedConfirmAttempt(txCtx, "missing", 3); !errors.Is(err, uow.ErrReadOnly) {
 			t.Fatalf("RecordFailedConfirmAttempt in ReadOnly UOW = %v, want ErrReadOnly", err)
 		}
-		if _, err := st.ConsumeChallenge(txCtx, "k", "n", now); !errors.Is(err, uow.ErrReadOnly) {
+		if _, err := st.ConsumeChallenge(txCtx, "k", "fp", "n", now); !errors.Is(err, uow.ErrReadOnly) {
 			t.Fatalf("ConsumeChallenge in ReadOnly UOW = %v, want ErrReadOnly", err)
 		}
 		return nil
@@ -194,7 +194,7 @@ func TestPubKeyAuthStoreUOWCommitRollbackAndRevokeMeta(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := st.ConsumeChallenge(txCtx, k1.ID, "nonce-uow", now); err != nil {
+		if _, err := st.ConsumeChallenge(txCtx, k1.ID, k1.Fingerprint, "nonce-uow", now); err != nil {
 			return err
 		}
 		if _, err := st.RecordRotationProof(txCtx, k1.ID, "proof-uow", now); err != nil {
@@ -294,7 +294,7 @@ func TestPubKeyAuthStoreUOWCommitRollbackAndRevokeMeta(t *testing.T) {
 	if err := st.CreateChallenge(cCtx, pubkeyauth.Challenge{KeyID: "c", Challenge: "n", ExpiresAt: now}); err == nil {
 		t.Fatal("CreateChallenge canceled must fail")
 	}
-	if _, err := st.ConsumeChallenge(cCtx, "c", "n", now); err == nil {
+	if _, err := st.ConsumeChallenge(cCtx, "c", "fp", "n", now); err == nil {
 		t.Fatal("ConsumeChallenge canceled must fail")
 	}
 	if _, err := st.RecordRotationProof(cCtx, "c", "p", now); err == nil {

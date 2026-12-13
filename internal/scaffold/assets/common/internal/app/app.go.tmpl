@@ -22,6 +22,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/authn"
@@ -230,6 +231,17 @@ func (ra *rootApplication) checkAndResolve(ctx context.Context, rt module.Runtim
 		if _, err := rt.Services().Resolve(ctx, token); err != nil {
 			return err
 		}
+	}
+	appDBVal, err := rt.Services().Resolve(ctx, foundation.ApplicationDatabase)
+	if err != nil {
+		return err
+	}
+	appDB, ok := appDBVal.(foundation.DB)
+	if !ok || appDB.Pool == nil {
+		return errors.New("application database pool missing")
+	}
+	if err := postgres.ValidateAppRole(ctx, appDB.Pool); err != nil {
+		return err
 	}
 	check, err := openMigrationSQL(os.Getenv("PANGOLIN_DSN"))
 	if err != nil {

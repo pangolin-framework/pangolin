@@ -46,7 +46,7 @@ Provider 切換先停止認領並 Drain，再以 `Export` 取得同一 repeatabl
 
 ```powershell
 go test ./modules/organization/...
-go test -tags=integration ./tests/m3 -run 'TestA8[3-9]|TestA90|TestA91|TestA81Governance|TestGovernance|TestProvider'
+go test -tags=integration ./tests/integration/isolation -run 'TestA8[3-9]|TestA90|TestA91|TestA81Governance|TestGovernance|TestProvider'
 ```
 
 真實 PostgreSQL 驗收涵蓋角色矩陣、雙 Org、撤權 admission／已 admission 快照、轉移、ownerless／復原、SQL／Audit／Outbox 故障原子性、獨立 replacement schema 匯入及既有 Envelope 對帳。模組已有實作與測試，M3 是否正式 Verified 仍由同 commit、兩平台累積 Gate／證據決定；完整背景 Job Worker 由 [platform/jobs](../../platform/jobs/README.md) 提供；本模組仍只提供中立 inventory 與 grant 契約，M4 已用真實持久化 Job 驗證替代 Provider 與當前 grant 撤銷。

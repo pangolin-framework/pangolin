@@ -142,8 +142,9 @@ func NewActors(t *testing.T, env *Env, opts ...ActorsOption) *Actors {
 	var mem *MemoryAuthority
 	if cfg.authority != nil {
 		auth = cfg.authority
-	} else if env != nil && env.DB != nil {
-		auth = tenancydb.Authority{DB: env.DB, Dialect: env.Dialect}
+	} else if env != nil && env.WorkerDB != nil {
+		// Production scope/tenant authority runs as pangolin_worker (PANGOLIN_AUTHORITY_DSN).
+		auth = tenancydb.Authority{DB: env.WorkerDB, Dialect: env.Dialect}
 	} else {
 		mem = NewMemoryAuthority()
 		auth = mem
@@ -213,7 +214,7 @@ func (a *Actors) GrantTenant(t *testing.T, tenant string, p scope.PrincipalRef, 
 			tbl,
 		)
 	}
-	if _, err := a.env.DB.ExecContext(context.Background(), query, tenant, p.Kind, p.ID, revision); err != nil {
+	if _, err := a.env.MigrationDB().ExecContext(context.Background(), query, tenant, p.Kind, p.ID, revision); err != nil {
 		t.Fatalf("GrantTenant(%s, %s/%s): %v", tenant, p.Kind, p.ID, err)
 	}
 }
@@ -245,7 +246,7 @@ func (a *Actors) EnsureScope(t *testing.T, ref scope.ScopeRef) {
 			tbl,
 		)
 	}
-	if _, err := a.env.DB.ExecContext(context.Background(), query, ref.TenantID, ref.Kind, ref.ID); err != nil {
+	if _, err := a.env.MigrationDB().ExecContext(context.Background(), query, ref.TenantID, ref.Kind, ref.ID); err != nil {
 		t.Fatalf("EnsureScope(%+v): %v", ref, err)
 	}
 }
@@ -260,7 +261,7 @@ func (a *Actors) RevokeTenant(t *testing.T, tenant string, p scope.PrincipalRef)
 	tbl := a.env.Dialect.Table("pangolin_security", "tenant_memberships")
 	p1, p2, p3 := a.env.Dialect.Placeholder(1), a.env.Dialect.Placeholder(2), a.env.Dialect.Placeholder(3)
 	query := fmt.Sprintf("UPDATE %s SET state='revoked', revision=revision+1 WHERE tenant_id=%s AND principal_kind=%s AND principal_id=%s", tbl, p1, p2, p3)
-	if _, err := a.env.DB.ExecContext(context.Background(), query, tenant, p.Kind, p.ID); err != nil {
+	if _, err := a.env.MigrationDB().ExecContext(context.Background(), query, tenant, p.Kind, p.ID); err != nil {
 		t.Fatalf("RevokeTenant(%s, %s/%s): %v", tenant, p.Kind, p.ID, err)
 	}
 }

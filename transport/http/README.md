@@ -10,7 +10,7 @@
 
 提交後自訂 MarshalJSON 返回錯誤或 panic 都保留 committed／operationId，Outcome Unknown 優先於任何一般錯誤分類。可識別安全錯誤與支援 `HTTPStatus()/Code()` 的已分類錯誤映射為安全 Problem Details，不直接輸出 cause。
 
-資源與 CleanupTimeout／HookTimeout 由 UOW Manager 管理，本 package 不關閉 DB。驗證：`go test ./transport/http`、`go test -tags=integration ./tests/m2 ./tests/m3`。
+資源與 CleanupTimeout／HookTimeout 由 UOW Manager 管理，本 package 不關閉 DB。驗證：`go test ./transport/http`、`go test -tags=integration ./tests/integration/uow ./tests/integration/isolation`。
 
 ## 可擴充身分驗證
 

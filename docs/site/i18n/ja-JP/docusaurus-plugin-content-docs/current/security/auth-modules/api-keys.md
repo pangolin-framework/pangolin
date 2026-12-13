@@ -58,11 +58,11 @@ func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.
 
 ---
 
-## ステップ 2：`apikey.Service` を `identity.Pipeline` と `Authorizer` へ接続する
+## ステップ 2：`apikey.Service` を `identity.Pipeline` と `NewAuthorizer` へ接続する
 
-`*apikey.Service` は **`security/identity.Verifier`** を直接実装しており、権限上限を強制する **`Authorizer(base)`** ラッパーも提供します：
+`*apikey.Service` は **`security/identity.Verifier`** を直接実装しており、ベース認可（`Base`）・任意のサービスポリシー（`ServicePolicy`）・絞り込み制約（`Restrictions`）を明示的に分離する **`NewAuthorizer(apikey.AuthorizerConfig{...})`** を提供します（`CreatorAuthority` は `apikey.Config` に一元設定し、具体型アサーションや透過デコレーターによる判定変化を完全に排除）：
 
-```go title="完全接続：Store → Service → Pipeline → X-API-Key 抽出器 → 権限シーリング Authorizer ✅"
+```go title="完全接続：Store → Service → Pipeline → X-API-Key 抽出器 → NewAuthorizer ✅"
 package main
 
 import (
@@ -86,6 +86,7 @@ func wireAPIKeyModule(
 	dialect dbport.Dialect,
 	jwtVerifier secid.Verifier,
 	baseAuthz policy.Authorizer,
+	restrictions policy.RestrictionChecker,
 ) (*apikey.Service, *secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
 	// 1. 3DB 対応 Store を作成
 	store, err := apikeydb.NewStore(db, dialect)
@@ -93,9 +94,10 @@ func wireAPIKeyModule(
 		return nil, nil, nil, nil, err
 	}
 
-	// 2. 失効・期限通知フック付きで API Key Service を作成
+	// 2. DefaultMode を明示し、失効・期限通知フック付きで API Key Service を作成
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
 		OnRevoked: func(ctx context.Context, target scope.ScopeRef, keyID string) {
 			// 例：modules/realtime のアクティブ接続を即座に切断
 			slog.Info("api key revoked", "tenant", target.TenantID, "key_id", keyID)
@@ -126,12 +128,113 @@ func wireAPIKeyModule(
 	}
 	creds := transport.OneCredential(transport.BearerCredentials(), apiKeyExtractor)
 
-	// 5. 最重要：既存の Authorizer を svc.Authorizer でラップ！
-	//    - API Key（PrincipalService, "apikey:<id>"）はその鍵に付与された権限内のみ許可；
-	//    - 人間ユーザーはそのまま baseAuthz へ委譲。
-	wrappedAuthz := svc.Authorizer(baseAuthz)
+	// 5. Base と Restrictions を明示的に組み合わせて Authorizer を構築（*policy.GrantAuthorizer は両方を実装）。
+	wrappedAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{
+		Base:         baseAuthz,
+		Restrictions: restrictions,
+	})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	return svc, pipe, wrappedAuthz, creds, nil
+}
+```
+
+---
+
+## ステップ 2.5：Creator-bound リアルタイム作成者認可・ドメイン ResourcePolicy・ワーカー再検証
+
+:::tip[New in v0.8.0]
+**v0.8.0** より、3DB 追加マイグレーション **`4920001_apikey_authority_mode.sql`** により **`AuthorityModeIndependentService`**（独立サービス資格情報；既存データは明示的にこのモードへバックフィル）と **`AuthorityModeCreatorBound`**（作成者の現在権限連動モード）を明確に分離しました。`AuthorityModeCreatorBound` では `Verify`・`Authorize`・`Rotate`・`CurrentKey`・`Revalidate` のすべてで `KeyValid AND CreatorActiveAndAdmitted AND CreatorCurrentlyAuthorized(permission) AND KeyCeilingContains(permission) AND RestrictionsPermit` を評価し、作成者の Allow 付与削除やアカウント停止が即座に反映されます。必要プロバイダ欠落時は起動時に fail-closed で拒否されます。
+:::
+
+```go title="Creator-bound API Key・ResourcePolicy・トランザクション内ワーカー再検証 ✅"
+package main
+
+import (
+	"context"
+	"errors"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func wireCreatorBoundAPIKey(
+	store apikey.Store,
+	idSvc *modid.Service,
+	scopeReg *scope.Registry,
+	ga *policy.GrantAuthorizer,
+) (*apikey.Service, policy.Authorizer, error) {
+	creatorAuth, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness: apikey.PrincipalLivenessFunc(func(ctx context.Context, tenantID string, p scope.PrincipalRef) error {
+			if p.Kind != secid.PrincipalUser {
+				return errors.Join(scope.ErrDenied, apikey.ErrCreatorInactive)
+			}
+			return idSvc.CheckAccountActive(ctx, tenantID, p.ID)
+		}),
+		Membership:  scopeReg,
+		Permissions: ga,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            store,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound, apikey.AuthorityModeIndependentService},
+		CreatorAuthority: creatorAuth,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{
+		Base:         ga,
+		Restrictions: ga,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return svc, authz, nil
+}
+
+// ドメインユースケースでは policy.Require + svc.CurrentKey(ctx) でリソース所有権を検証します。
+func checkDomainResource(ctx context.Context, svc *apikey.Service, authz policy.Authorizer, ownsResource func(userID string) bool) error {
+	return policy.Require(ctx, authz, "deployments.write", func(rCtx context.Context) error {
+		k, err := svc.CurrentKey(rCtx)
+		if err != nil {
+			return err
+		}
+		if !ownsResource(k.Creator.ID) {
+			return scope.ErrDenied
+		}
+		return nil
+	})
+}
+
+// 信頼済みバックグラウンドワーカーの最終 ReadWrite UOW 内で非機密 KeyID により行ロック付き再検証（LockRow: true）。
+func revalidateBeforeActivate(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	svc *apikey.Service,
+	restrictions policy.RestrictionChecker,
+	target scope.ScopeRef,
+	keyID string,
+) error {
+	return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		_, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
+			Target:       target,
+			KeyID:        keyID,
+			Permission:   "deployments.write",
+			LockRow:      true,
+			Restrictions: restrictions,
+		})
+		return err
+	})
 }
 ```
 
@@ -231,8 +334,9 @@ func wireTenantConfigurableAPIKeys(
 		return nil, nil, err
 	}
 	akSvc, err := apikey.NewService(apikey.Config{
-		Store:    akStore,
-		Settings: setSvc,
+		Store:       akStore,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Settings:    setSvc,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -286,8 +390,10 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 
 ## よくある落とし穴
 
-- **❌ 落とし穴：`apiKeySvc` を `identity.Pipeline` に入れたのに `apiKeySvc.Authorizer(baseAuthz)` でラップし忘れる**
-  ラップし忘れると、API Key は認証を通過しても `baseAuthz` が鍵固有の `Permissions` を参照できず正しく認可されません。必ず `svc.Authorizer(baseAuthz)` を通してください。
+- **❌ 落とし穴：`apiKeySvc` を `identity.Pipeline` に入れたのに `apiKeySvc.NewAuthorizer(...)` でラップし忘れる**
+  `svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ..., Restrictions: ...})` を通さないと、API Key は認証を通過しても鍵固有の `Permissions` 上限や認可モードが適用されません。
+- **❌ 落とし穴：発行時の権限上限だけで `independent_service` 鍵が作成者の権限剥奪に追従すると思い込む**
+  `AuthorityModeIndependentService` は発行・輪換時のみ上限検査する独立サービス向けモードです。作成者の停止・スコープ離脱・Allow 付与削除に即時連動させる場合は、必ず **`AuthorityModeCreatorBound`** と `CreatorAuthority` を明示選択してください。
 - **❌ 落とし穴：同一リクエストに `Authorization: Bearer ...` と `X-API-Key: ...` を両方送る**
   `transport.OneCredential` は fail-closed 設計のため `ErrAmbiguousCredential`（401）で即拒否します。
 - **❌ 落とし穴：平文シークレットをログに出したり、一覧 API で再表示しようとする**

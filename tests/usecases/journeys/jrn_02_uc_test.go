@@ -3,6 +3,7 @@ package journeys_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -86,7 +87,7 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 			distributed.Schema{Type: "order.paid", Version: 1},
 			distributed.Schema{Type: "saga.cmd", Version: 1},
 		)
-		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+		evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 			Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 10 * time.Millisecond, RetryMax: 50 * time.Millisecond, MaxAttempts: 3,
 		}, eventsdb.WithClock(clk))
 		pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -104,7 +105,7 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 			Protect: func(b []byte) ([]byte, error) { return b, nil }, Unprotect: func(b []byte) ([]byte, error) { return b, nil },
 		}, func(context.Context, string) error { return nil })
 
-		setStore, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+		setStore, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 		seqStore := sequence.NewStore(env.Dialect)
 		snSvc, _ := serialnumber.NewService(setStore, seqStore, serialnumber.NewValueSourceRegistry(), serialnumber.WithClock(clk))
 
@@ -166,8 +167,7 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		whPol.AllowHTTP = true
 		whPol.AllowPrivateTargets = true
 		whReg, _ := webhook.NewEventRegistry(webhook.EventDefinition{Name: "order.compensated", Version: "1"})
-		whStore, _ := webhookdb.NewStore(env.DB, env.Dialect)
-		whSvc, _ := webhook.NewService(whReg, whStore, whPol, webhook.WithClock(clk), webhook.WithHTTPClient(&http.Client{
+		whClient := webhook.WithHTTPClient(&http.Client{
 			Transport: jrn2RTFunc(func(req *http.Request) (*http.Response, error) {
 				whHdr = req.Header.Clone()
 				whBody, _ = io.ReadAll(req.Body)
@@ -175,18 +175,31 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 				rec.WriteHeader(http.StatusOK)
 				return rec.Result(), nil
 			}),
-		}))
-		_, whSecret, _ := whSvc.CreateSubscription(alphaCtx, "https://partner.example.com/wh", []string{"order.compensated"})
+		})
+		// The partner API subscribes/publishes as the application role inside a
+		// Command UOW; the dispatcher delivers as the worker role.
+		whStore, _ := webhookdb.NewStore(env.AppDB, env.Dialect)
+		whSvc, _ := webhook.NewService(whReg, whStore, whPol, webhook.WithClock(clk), whClient)
+		whDispatchStore, _ := webhookdb.NewStore(env.WorkerDB, env.Dialect)
+		whDispatch, _ := webhook.NewService(whReg, whDispatchStore, whPol, webhook.WithClock(clk), whClient)
+		var whSecret string
+		if err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+			var err error
+			_, whSecret, err = whSvc.CreateSubscription(work, "https://partner.example.com/wh", []string{"order.compensated"})
+			return err
+		}); err != nil {
+			t.Fatalf("webhook CreateSubscription: %v", err)
+		}
 
 		// ProcessManager + Jobs
-		pmStore, _ := pmdb.NewStore(env.DB, env.Dialect)
+		pmStore, _ := pmdb.NewStore(env.AppDB, env.Dialect)
 		jobReg, _ := jobs.NewRegistry(4096, jobs.Definition{
 			Type:     processmanager.TimeoutJobType,
 			Version:  1,
 			Validate: func(json.RawMessage) error { return nil },
 			Handle:   func(context.Context, jobs.Job) error { return nil },
 		})
-		jobStore, _ := jobsdb.NewStore(env.DB, env.Dialect, jobReg, jobs.Policy{
+		jobStore, _ := jobsdb.NewStore(env.WorkerDB, env.Dialect, jobReg, jobs.Policy{
 			Lease: 5 * time.Second, ExecutionTimeout: 2 * time.Second, CleanupTimeout: time.Second,
 			PollInterval: 10 * time.Millisecond, RetryInitial: 10 * time.Millisecond, RetryMax: 50 * time.Millisecond,
 			Retention: time.Hour, MaxAttempts: 2, Concurrency: 1, BatchSize: 8, MaxPending: 100,
@@ -198,6 +211,9 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		)
 
 		var compensated atomic.Bool
+		var failFirstSchedule atomic.Bool
+		failFirstSchedule.Store(true)
+		scheduleFault := errors.New("injected failure after durable timeout scheduling")
 		pmDef := processmanager.NewDefinition("order.fulfill", "init").
 			CorrelateBy("order.paid", func(ev distributed.Envelope) (string, error) {
 				var p struct{ OrderNo string }
@@ -207,8 +223,13 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 			OnStartEvent("order.paid", func(_ context.Context, sc *processmanager.SagaContext, _ distributed.Envelope) error {
 				sc.RecordStep("reserve_inventory")
 				sc.SetState("reserved")
-				_, err := sc.ScheduleTimeout(10 * time.Millisecond)
-				return err
+				if _, err := sc.ScheduleTimeout(10 * time.Millisecond); err != nil {
+					return err
+				}
+				if failFirstSchedule.Swap(false) {
+					return scheduleFault
+				}
+				return nil
 			}).
 			Compensate("reserve_inventory", func(_ context.Context, sc *processmanager.SagaContext) error {
 				compensated.Store(true)
@@ -291,12 +312,21 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("inbox.NewReceiver: %v", err)
 		}
-		cons, err := inbox.NewWorker(evStore, mgr, "svc-b", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
+		workerResource := &eventsdb.Resource{Base: env.WorkerResource(), Local: bus, Publisher: pub}
+		workerMgr, err := uow.NewManager(workerResource, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: iso})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cons, err := inbox.NewWorker(evStore, workerMgr, "svc-b", func(_ context.Context, c inbox.Candidate) (context.Context, error) {
 			return actors.TryAsPrincipal(context.Background(), c.Envelope.TenantID, svcRef, scope.ScopeRef{
 				TenantID: c.Envelope.TenantID, Kind: c.Envelope.ScopeKind, ID: c.Envelope.ScopeID,
 			})
 		}, func(ctx context.Context, ev distributed.Envelope) error {
-			return pmRunner.HandleInboxEvent(ctx, ev)
+			err := pmRunner.HandleInboxEvent(ctx, ev)
+			if err != nil {
+				t.Logf("saga handler cause: %v", err)
+			}
+			return err
 		}, 3, 10*time.Millisecond)
 		if err != nil {
 			t.Fatalf("inbox.NewWorker: %v", err)
@@ -327,8 +357,29 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 					t.Fatalf("Receive: %v", err)
 				}
 			}
-			if ok, err := cons.Process(context.Background()); err != nil || !ok {
+			if ok, err := cons.Process(t.Context()); ok || !errors.Is(err, scheduleFault) {
+				t.Fatalf("faulted saga = (%v, %v)", ok, err)
+			}
+			if env.Observer.Count(t, env.Observer.Table("pangolin_processmanager", "instances"), "") != 0 ||
+				env.Observer.Count(t, env.Observer.Table("pangolin_jobs", "jobs"), "") != 0 ||
+				env.Observer.Count(t, env.Observer.Table("pangolin_events", "inbox"), "state='processed'") != 0 {
+				t.Fatal("saga, timeout job, or inbox completion escaped failed transaction")
+			}
+			// Reconstruct the application runner from durable stores before retry;
+			// no in-memory SagaContext is reused after the failed operation.
+			pmRunner, err = processmanager.NewRunner(pmStore, processmanager.WithClock(clk), processmanager.WithOutbox(jrn2OutboxAdapter{pub: pub}), processmanager.WithTimeoutScheduler(jrn2JobScheduler{store: jobStore}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pmRunner.Register(pmDef); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(time.Second)
+			if ok, err := cons.Process(t.Context()); err != nil || !ok {
 				t.Fatalf("Consumer Process = (%v, %v)", ok, err)
+			}
+			if env.Observer.Count(t, env.Observer.Table("pangolin_processmanager", "instances"), "") != 1 || env.Observer.Count(t, env.Observer.Table("pangolin_jobs", "jobs"), "") != 1 || env.Observer.Count(t, env.Observer.Table("pangolin_events", "inbox"), "state='processed'") != 1 {
+				t.Fatal("recovered saga/job/inbox not committed exactly once")
 			}
 
 			// 3. Fire job timeout -> Saga reverse compensation -> webhook delivery & signature verification!
@@ -344,10 +395,12 @@ func TestUC_JRN_02_OrderLifecycleEndToEnd(t *testing.T) {
 				t.Fatalf("jobWorker.Process = (%v, %v) compensated=%v", ok, err, compensated.Load())
 			}
 
-			if _, err := whSvc.Publish(alphaCtx, "order.compensated", json.RawMessage(`{"order":"SO-2026-0001"}`)); err != nil {
+			if _, err := ucharness.InCommand(mgr, alphaCtx, func(work context.Context) (int, error) {
+				return whSvc.Publish(work, "order.compensated", json.RawMessage(`{"order":"SO-2026-0001"}`))
+			}); err != nil {
 				t.Fatalf("webhook Publish: %v", err)
 			}
-			if rep, err := whSvc.DeliverDue(context.Background(), 10); err != nil || rep.Succeeded != 1 {
+			if rep, err := whDispatch.DeliverDue(context.Background(), 10); err != nil || rep.Succeeded != 1 {
 				t.Fatalf("webhook DeliverDue = (%+v, %v)", rep, err)
 			}
 			if err := webhook.VerifySignature(whSecret, whHdr, whBody, time.Minute, clk.Now()); err != nil {

@@ -5,11 +5,28 @@ import (
 	"errors"
 	"io/fs"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+type stubUOWTx struct{}
+
+func (stubUOWTx) Prepare(context.Context) error  { return nil }
+func (stubUOWTx) Commit(context.Context) error   { return nil }
+func (stubUOWTx) Rollback(context.Context) error { return nil }
+func (stubUOWTx) Release(context.Context) error  { return nil }
+
+type stubNonPgResource struct{}
+
+func (stubNonPgResource) DatabaseKey() string       { return "stub-non-pg" }
+func (stubNonPgResource) RequiresTransaction() bool { return true }
+func (stubNonPgResource) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	return ctx, stubUOWTx{}, nil
+}
 
 type stubPgxRow struct {
 	rev int64
@@ -41,6 +58,12 @@ func TestAuthorityCheckGuardsAndCheckRow(t *testing.T) {
 	}
 	if _, err := (Authority{}).Check(ctx, scope.PrincipalRef{Kind: "bot", ID: "alice"}, "t1"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("invalid principal kind: %v", err)
+	}
+	if _, err := (Authority{}).Check(ctx, alice, " t1"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("untrimmed tenant: %v", err)
+	}
+	if _, err := (Authority{}).Check(ctx, scope.PrincipalRef{Kind: "user", ID: "alice "}, "t1"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("untrimmed principal ID: %v", err)
 	}
 
 	// checkRow paths: no rows -> ErrDenied, query error -> ErrAuthorityUnavailable, rev<=0 -> ErrAuthorityUnavailable, rev>0 -> string.
@@ -76,6 +99,38 @@ func TestAuthorityCheckGuardsAndCheckRow(t *testing.T) {
 	cancel()
 	if _, err := (Authority{Pool: pool}).Check(canceled, alice, "t1"); !errors.Is(err, scope.ErrAuthorityUnavailable) {
 		t.Fatalf("pool canceled QueryRow: expected ErrAuthorityUnavailable, got %v", err)
+	}
+
+	// P2 #8: Active same-tenant UOW checks pgexec.Current(ctx, false):
+	// - When bound to t1 outside a UOW (uow.ErrRequired), falls back cleanly to pool.QueryRow.
+	// - When inside a UOW whose resource is not postgres (uow.ErrResourceMismatch), fails closed with ErrAuthorityUnavailable.
+	res := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return alice, "t1", true
+	})
+	boundCanceled, err := res.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc, bcCancel := context.WithCancel(boundCanceled)
+	bcCancel()
+	if _, err := (Authority{Pool: pool}).Check(bc, alice, "t1"); !errors.Is(err, scope.ErrAuthorityUnavailable) {
+		t.Fatalf("bound non-UOW fallback: expected ErrAuthorityUnavailable, got %v", err)
+	}
+	mgr, err := uow.NewManager(stubNonPgResource{}, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 1, DefaultIsolation: uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(boundCanceled, uow.Options{Mode: uow.ReadOnly}, func(txCtx context.Context) error {
+		_, checkErr := (Authority{Pool: pool}).Check(txCtx, alice, "t1")
+		if !errors.Is(checkErr, scope.ErrAuthorityUnavailable) || !errors.Is(checkErr, uow.ErrResourceMismatch) {
+			t.Fatalf("non-pg UOW Check = %v, want ErrAuthorityUnavailable+ErrResourceMismatch", checkErr)
+		}
+		return nil
+	}); err != nil && !errors.Is(err, uow.ErrResourceMismatch) {
+		t.Fatalf("Within unexpected err: %v", err)
 	}
 
 	// Verify embedded migration file exists.

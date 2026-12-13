@@ -49,7 +49,7 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 
 		bus, _ := local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4})
 		dReg, _ := distributed.NewRegistry(distributed.Schema{Type: "org.changed", Version: 1})
-		evStore, _ := eventsdb.NewStore(env.DB, env.Dialect, outbox.Policy{
+		evStore, _ := eventsdb.NewStore(env.WorkerDB, env.Dialect, outbox.Policy{
 			Lease: 5 * time.Second, SendTimeout: 2 * time.Second, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second, MaxAttempts: 3,
 		})
 		pub, _ := outbox.NewPublisher(dReg, evStore)
@@ -67,17 +67,23 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 			Protect: func(b []byte) ([]byte, error) { return b, nil }, Unprotect: func(b []byte) ([]byte, error) { return b, nil },
 		}, func(context.Context, string) error { return nil })
 
-		audMgr, err := audit.NewManager(env.DB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		audMgr, err := audit.NewManager(env.AppDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		// The tenant-wide chain spans tenant and organization scopes; only the
+		// worker role may read all of them (audit_records_worker_tenant_select).
+		audChain, chainErr := audit.NewManager(env.WorkerDB, env.Dialect, audit.WithHashChain(true), audit.WithManagerClock(clk))
+		if chainErr != nil {
+			t.Fatalf("audit.NewManager(worker): %v", chainErr)
+		}
 		if err != nil {
 			t.Fatalf("audit.NewManager: %v", err)
 		}
 
 		orgStore, err := organization.NewStore(organization.StoreOptions{
-			AuthorityDB: env.DB,
+			AuthorityDB: env.WorkerDB,
 			Dialect:     env.Dialect,
 			Manager:     mgr,
 			Identity:    tenancy.Identity,
-			Tenants:     tenancydb.Authority{DB: env.DB, Dialect: env.Dialect},
+			Tenants:     tenancydb.Authority{DB: env.WorkerDB, Dialect: env.Dialect},
 			Idempotency: idem,
 			Permissions: organization.PermissionFunc(func(_ context.Context, snap organization.Snapshot, action string) error {
 				if snap.Ref.Kind == "tenant" || snap.Role == "owner" {
@@ -104,7 +110,7 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 		}
 		orgProv, _ := organization.NewProvider(orgStore)
 
-		idStore, _ := identitydb.NewStore(env.DB, env.Dialect)
+		idStore, _ := identitydb.NewStore(env.AppDB, env.Dialect)
 		jwtKey, _ := keyring.GenerateKey(keyring.PurposeJWTSigning, keyring.AlgEd25519, clk.Now())
 		krSt, _ := keyring.NewMemoryStore(jwtKey)
 		kr, _ := keyring.NewManager(krSt)
@@ -238,7 +244,7 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 			}
 
 			// 6. Verify audit hash chain + Observer DB inventory!
-			rep, err := audMgr.VerifyChain(adminCtx, "t-alpha")
+			rep, err := audChain.VerifyChain(adminCtx, "t-alpha")
 			if err != nil || !rep.Valid || rep.VerifiedCount < 1 {
 				t.Fatalf("VerifyChain = (%+v, %v)", rep, err)
 			}
@@ -263,7 +269,7 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 
 		t.Run("boundary-beta-tenant-isolated-from-alpha-audit-chain", func(t *testing.T) {
 			betaCtx := actors.AsUser(t, "t-beta", "bob")
-			rep, err := audMgr.VerifyChain(betaCtx, "t-beta")
+			rep, err := audChain.VerifyChain(betaCtx, "t-beta")
 			if err != nil || !rep.Valid || rep.VerifiedCount != 0 {
 				t.Fatalf("beta VerifyChain = (%+v, %v), want empty valid", rep, err)
 			}

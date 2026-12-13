@@ -3,6 +3,7 @@ package policy
 
 import (
 	"context"
+	"slices"
 
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -49,9 +50,30 @@ func Allowed(r Rules) bool {
 	return r.System == Allow
 }
 
+// RulesExplicitlyDenied reports whether any authority layer (user, role,
+// tenant, or system) explicitly denies the permission.
+func RulesExplicitlyDenied(r Rules) bool {
+	return r.User == Deny || slices.Contains(r.Roles, Deny) || r.Tenant == Deny || r.System == Deny
+}
+
 type Authorizer interface {
 	Authorize(context.Context, string) error
 }
+
+// PrincipalAuthorizer evaluates positive permission authorization for an
+// explicit (target, principal) pair without mutating context identity.
+type PrincipalAuthorizer interface {
+	AuthorizePrincipal(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error
+}
+
+// RestrictionChecker enforces strictly narrowing restrictions (scope-kind
+// validity, explicit denies across all authority layers, and ancestor explicit
+// denies) for an explicit (target, principal) pair. It never grants positive
+// access on its own.
+type RestrictionChecker interface {
+	CheckRestrictions(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error
+}
+
 type ResourcePolicy func(context.Context) error
 
 // Require is also called inside sensitive application use cases. Membership,

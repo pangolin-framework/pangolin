@@ -203,14 +203,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 			http.Error(w, "invalid body", http.StatusBadRequest)
 			return
 		}
-		tokens, acc, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
+		created, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"account": acc, "tokens": tokens})
+		_ = json.NewEncoder(w).Encode(created)
 	})
 
 	// 4. 未綁定選項 B：綁定到「已通過認證的目前登入帳號」（絕不信任 body 隨便填的 account_id！）
@@ -250,7 +250,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **內網 IdP 與自簽 CA TLS**：`Config.AllowPrivateNetworks`（允許 RFC1918／ULA／CGNAT HTTPS，持續封鎖 loopback 與 `169.254.169.254`／`fe80::/10` 雲端 Metadata SSRF）、`Config.AllowLoopback`（僅限測試 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify` 與 `Config.HTTPClientForProvider`。
 - **企業授權閘門與註冊政策**：`ProviderConfig.AllowedGroups`（未命中即回 `ErrGroupNotAllowed`）與 `ProviderConfig.RegistrationMode`（`""` 預設／`"auto"`／`"approval"`／`"disabled"` 回 `ErrRegistrationDisabled`）。
 - **可替換 `Config.StateStore`**：將短效 `AuthState` 與 `LinkTicket` 抽象為 `StateStore` 介面（預設維持有界記憶體實作），方便多副本部署改掛 Redis／DB 共享狀態。
-- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。
+- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。每筆 `ExternalLink` 亦攜帶不可變 `LinkID`（遷移 `4920009_oidc_link_id.sql`）與實例專屬角色來源 `ExternalLink.RoleOrigin()`，不論是否配置 `RoleStore`，回呼與解綁皆以完整 `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` 通過精確實例圍欄，阻擋解綁再綁定（跨帳號或同帳號 ABA）造成的過期回呼發證或誤刪。
 
 ---
 
@@ -261,7 +261,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **❌ 誤區：多節點部署卻沒注意 `BeginAuth` 的 `state` 與 `LinkTicket` 預設存於單機記憶體**
   單機或 sticky-session 環境可直接使用內建記憶體表；若為無 sticky-session 的多副本部署，請設定反向代理對 `/auth/oidc/` 啟用短暫 session affinity（或使用共用共享狀態層）。
 - **❌ 誤區：更新 Provider 的其他欄位時把 `ClientSecret` 傳空字串擔心被清掉**
-  不用擔心：`UpsertProvider` 在 `ClientSecret == ""` 且該 Provider 已存在時，會自動沿用資料庫裡原本加密好的 `ClientSecretEnc`，不會清空既有密鑰。
+  不用擔心：`UpsertProvider` 在 `ClientSecret == ""` 且該 Provider 已存在時，會自動沿用資料庫裡原本加密好的 `ClientSecretEnc`，不會清空既有密鑰。更新既有 Provider 時，請把讀到的 `Revision` 與 `Incarnation` 原樣帶回；期間有其他管理者修改過（或 Provider 已刪除重建）會回傳 `ErrConflict`，請重新讀取後再決定是否套用。
 
 ## 下一步
 

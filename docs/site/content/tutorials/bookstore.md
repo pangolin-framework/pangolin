@@ -27,7 +27,7 @@ import TabItem from '@theme/TabItem';
 
 ## 需要準備什麼？
 
-- 已完成[第一個應用](../getting-started/quickstart.mdx)，並下載 `v0.7.1` 範例倉庫（`git clone --branch v0.7.1 https://github.com/pangolin-framework/pangolin.git`）。
+- 已完成[第一個應用](../getting-started/quickstart.mdx)，並下載 `v0.8.0` 範例倉庫（`git clone --branch v0.8.0 https://github.com/pangolin-framework/pangolin.git`）。
 - **Docker Desktop**（或可用的 Docker Linux Engine）與 Docker Compose。
 - **終端機環境**：Windows 使用 **PowerShell**（建議 PowerShell 7 `pwsh`）；Linux／macOS 直接使用 **Bash** 與 `curl`（下方分頁點選一次即可全站同步）。
 - 確認本機以下 4 個 loopback port 沒有被其他服務占用：`15542`（PostgreSQL）、`14322`（NATS）、`18180`（示範 IdP）、`18181`（Bookstore API）。
@@ -58,16 +58,16 @@ GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 \
 
 # 2. 啟動隔離的 PostgreSQL、NATS 與示範 IdP，等待健康檢查通過
 PANGOLIN_M1_PG_PORT=15542 PANGOLIN_M1_NATS_PORT=14322 PANGOLIN_M1_IDP_PORT=18180 \
-  docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+  docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
   up -d --build --wait --wait-timeout 60
 
 # 3. 若 pangolin.books 尚未建立，以 pangolin_owner 角色初始化資料表
-EXISTS=$(docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+EXISTS=$(docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
   exec -T postgres psql -v ON_ERROR_STOP=1 -U pangolin_bootstrap -d pangolin_m0 \
   -tAc "SELECT to_regclass('pangolin.books') IS NOT NULL")
 if [ "$EXISTS" != "t" ]; then
   { printf 'BEGIN; SET LOCAL ROLE pangolin_owner;\n'; cat examples/bookstore/infrastructure/sql/schema.sql; printf '\nCOMMIT;\n'; } | \
-    docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+    docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
     exec -T postgres psql -v ON_ERROR_STOP=1 -U pangolin_bootstrap -d pangolin_m0
 fi
 
@@ -282,7 +282,7 @@ pwsh ./examples/bookstore/scripts/demo.ps1 down
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml down
+docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml down
 ```
 
 </TabItem>

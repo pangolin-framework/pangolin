@@ -42,6 +42,7 @@ func TestAPIKeyWave3RevokeReasonListByCreatorAllowEmptyNameAndCustomPerms(t *tes
 	var revokedIDs []string
 	svc, err := apikey.NewService(apikey.Config{
 		Store:          store,
+		DefaultMode:    apikey.AuthorityModeIndependentService,
 		AllowEmptyName: true,
 		Permissions: &apikey.PermissionCodes{
 			Read:   "custom.ak.read",

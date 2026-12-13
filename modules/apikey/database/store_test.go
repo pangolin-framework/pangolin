@@ -92,6 +92,7 @@ func TestStoreCRUDRotateRevokeTouchAndExpiryNotifications(t *testing.T) {
 		PrevSecretHash:   apikey.HashSecret("secret-0"),
 		PrevExpiresAt:    &prevExp,
 		Creator:          scope.PrincipalRef{Kind: "user", ID: "alice"},
+		AuthorityMode:    apikey.AuthorityModeIndependentService,
 		Permissions:      []string{"books.read", "books.write"},
 		ExpiresAt:        &exp1,
 		ExpiryNotifiedAt: &notifiedAt,
@@ -138,16 +139,17 @@ func TestStoreCRUDRotateRevokeTouchAndExpiryNotifications(t *testing.T) {
 	createMinimal := func(id, name, secret string, target scope.ScopeRef, exp *time.Time, created time.Time) {
 		t.Helper()
 		k := apikey.APIKey{
-			ID:          id,
-			Scope:       target,
-			Name:        name,
-			Prefix:      "pgak_" + id,
-			SecretHash:  apikey.HashSecret(secret),
-			Creator:     scope.PrincipalRef{Kind: "user", ID: "alice"},
-			Permissions: []string{"books.read"},
-			ExpiresAt:   exp,
-			CreatedAt:   created,
-			UpdatedAt:   created,
+			ID:            id,
+			Scope:         target,
+			Name:          name,
+			Prefix:        "pgak_" + id,
+			SecretHash:    apikey.HashSecret(secret),
+			Creator:       scope.PrincipalRef{Kind: "user", ID: "alice"},
+			AuthorityMode: apikey.AuthorityModeIndependentService,
+			Permissions:   []string{"books.read"},
+			ExpiresAt:     exp,
+			CreatedAt:     created,
+			UpdatedAt:     created,
 		}
 		if err := store.Create(ctx, k); err != nil {
 			t.Fatalf("Create %s: %v", id, err)
@@ -255,15 +257,16 @@ func TestStoreScanAndClosedDBErrorBranches(t *testing.T) {
 	for i, col := range badCols {
 		id := "ak_bad_" + col
 		k := apikey.APIKey{
-			ID:          id,
-			Scope:       t1,
-			Name:        id,
-			Prefix:      "pgak_bad",
-			SecretHash:  apikey.HashSecret(id),
-			Creator:     scope.PrincipalRef{Kind: "user", ID: "alice"},
-			Permissions: []string{"books.read"},
-			CreatedAt:   now.Add(time.Duration(i) * time.Second),
-			UpdatedAt:   now.Add(time.Duration(i) * time.Second),
+			ID:            id,
+			Scope:         t1,
+			Name:          id,
+			Prefix:        "pgak_bad",
+			SecretHash:    apikey.HashSecret(id),
+			Creator:       scope.PrincipalRef{Kind: "user", ID: "alice"},
+			AuthorityMode: apikey.AuthorityModeIndependentService,
+			Permissions:   []string{"books.read"},
+			CreatedAt:     now.Add(time.Duration(i) * time.Second),
+			UpdatedAt:     now.Add(time.Duration(i) * time.Second),
 		}
 		if err := store.Create(ctx, k); err != nil {
 			t.Fatalf("Create %s: %v", id, err)
@@ -288,16 +291,17 @@ func TestStoreScanAndClosedDBErrorBranches(t *testing.T) {
 	// Corrupt row returned by ListExpiringUnnotified hits rows.Next() scan error branch.
 	exp := now.Add(time.Hour)
 	kBadExp := apikey.APIKey{
-		ID:          "ak_bad_exp_list",
-		Scope:       t1,
-		Name:        "bad-exp",
-		Prefix:      "pgak_b",
-		SecretHash:  apikey.HashSecret("bad-exp"),
-		Creator:     scope.PrincipalRef{Kind: "user", ID: "alice"},
-		Permissions: []string{"books.read"},
-		ExpiresAt:   &exp,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:            "ak_bad_exp_list",
+		Scope:         t1,
+		Name:          "bad-exp",
+		Prefix:        "pgak_b",
+		SecretHash:    apikey.HashSecret("bad-exp"),
+		Creator:       scope.PrincipalRef{Kind: "user", ID: "alice"},
+		AuthorityMode: apikey.AuthorityModeIndependentService,
+		Permissions:   []string{"books.read"},
+		ExpiresAt:     &exp,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	if err := store.Create(ctx, kBadExp); err != nil {
 		t.Fatal(err)

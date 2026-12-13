@@ -1,5 +1,10 @@
 #!/bin/sh
-# Enforce local CI verification before pushing commits or release tags.
+# Fast pre-push release-safety guard:
+#   - Protects immutable Go release tags (never delete/overwrite remote v* or <submod>/v*).
+#   - Enforces strict two-stage release (never mix main + tags; tags must point to origin/main; <=3 tags with root tag).
+#   - Verifies dynamic Go multi-module tag completeness and static version consistency.
+# Heavy Linux -race / 3-DB / E2E / Docs verification runs in GitHub Actions CI (Stage 1)
+# instead of blocking local pushes.
 # Enable once per clone with: git config core.hooksPath .githooks
 set -eu
 
@@ -11,7 +16,7 @@ for candidate in python3 python py; do
   fi
 done
 if [ -z "$PY" ]; then
-  echo "[BLOCKED] Neither python3, python, nor py is available to verify the local CI pre-push stamp." >&2
+  echo "[BLOCKED] Neither python3, python, nor py is available to run the pre-push release-safety guard." >&2
   exit 1
 fi
 

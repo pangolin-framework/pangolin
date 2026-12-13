@@ -20,6 +20,8 @@ description: 明示操作による線形スナップショット、CollectionKey
 
 `platform/blob` にオプションの `OverwritePolicy` を追加しました（未設定時は後方互換のインプレース上書きを維持）。両モジュールを併用する場合は `modules/objectversioning/blob` の `NewOverwriteHook` と `PruneCleanup` を接続することで、ファイル上書き時の履歴保持とプルーニング後の未使用 Blob およびクォータメタデータ回収を安全に実現します。
 
+履歴を残して上書きする場合、バージョンスナップショットと Blob の置き換えは同じトランザクションでコミットする必要があります。UOW の外で `Stage` により新しい内容をアップロードし、書き込み可能な UOW の中で `OverwriteFromStaged` を呼び出してください。UOW の外で `Overwrite` を直接呼ぶと、何も書き込む前に `UOW_REQUIRED` が返ります。同様に、`PruneCleanup` もアクティブな書き込み可能 UOW 内で `Service.Prune` とともに実行する必要があります。プルーニング時は同一トランザクション内で他の保持版／`Restore` 版が同じ Blob を共有参照していないか確認し、未参照となった履歴 Blob のみを原子的に `StateDeleting` tombstone へ遷移してコミット時にクォータを解放します（コミット前に不可逆な物理削除は行わず、失敗時は `uow.Fail` で UOW 全体をロールバックします）。物理ファイルと tombstone はコミット後にバックグラウンドワーカーの `Registry.CollectOrphans` で回収されます。`reg` に `*OverwriteHook` を設定していない場合は `ovblob.PruneCleanup(reg, svc)` を明示的に渡してください。
+
 ```go
 package example
 

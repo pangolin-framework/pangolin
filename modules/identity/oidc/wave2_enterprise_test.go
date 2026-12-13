@@ -145,11 +145,11 @@ func TestOIDCAllowPrivateNetworksBlocksMetadataAndLoopback(t *testing.T) {
 		"https://100.64.1.5/oidc",
 		"https://[fc00::1]/oidc",
 	} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "priv-" + string(rune('a'+i)), Name: "Priv",
 			IssuerURL: iss, ClientID: "c", ClientSecret: "s",
 			RedirectURL: "https://10.20.30.41/cb", Enabled: true,
-		}); err != nil {
+		})); err != nil {
 			t.Fatalf("expected private HTTPS %s allowed, got %v", iss, err)
 		}
 	}
@@ -165,28 +165,28 @@ func TestOIDCAllowPrivateNetworksBlocksMetadataAndLoopback(t *testing.T) {
 		"https://0.0.0.0/oidc",
 		"http://10.20.30.40/oidc",
 	} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "bad", Name: "Bad",
 			IssuerURL: blocked, ClientID: "c", ClientSecret: "s",
 			RedirectURL: "https://10.20.30.41/cb", Enabled: true,
-		}); !errors.Is(err, oidc.ErrInvalid) {
+		})); !errors.Is(err, oidc.ErrInvalid) {
 			t.Fatalf("URL %s MUST be blocked under AllowPrivateNetworks, got %v", blocked, err)
 		}
 	}
 
 	// Invalid CAPEM and invalid RegistrationMode rejected on UpsertProvider.
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "badca", Name: "BadCA",
 		IssuerURL: "https://10.20.30.40/oidc", ClientID: "c", ClientSecret: "s",
 		RedirectURL: "https://10.20.30.41/cb", CAPEM: "not-a-pem", Enabled: true,
-	}); !errors.Is(err, oidc.ErrInvalid) {
+	})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("invalid ca_pem = %v, want ErrInvalid", err)
 	}
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "badreg", Name: "BadReg",
 		IssuerURL: "https://10.20.30.40/oidc", ClientID: "c", ClientSecret: "s",
 		RedirectURL: "https://10.20.30.41/cb", RegistrationMode: "open", Enabled: true,
-	}); !errors.Is(err, oidc.ErrInvalid) {
+	})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("invalid registration_mode = %v, want ErrInvalid", err)
 	}
 }
@@ -278,13 +278,13 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 	}
 
 	// 1. UpsertProvider persists CAPEM, InsecureSkipVerify, AllowedGroups, RegistrationMode across DB round-trip.
-	saved, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	saved, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "with-ca", Name: "WithCA",
 		IssuerURL: "https://10.20.30.40", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://10.20.30.41/cb", CAPEM: caPEM,
 		InsecureSkipVerify: true, AllowedGroups: []string{"eng", " eng ", ""},
 		RegistrationMode: oidc.RegistrationAuto, Enabled: true,
-	})
+	}))
 	if err != nil || saved.CAPEM != strings.TrimSpace(caPEM) || !saved.InsecureSkipVerify || !slices.Equal(saved.AllowedGroups, []string{"eng"}) {
 		t.Fatalf("UpsertProvider(with-ca) = (%+v, %v)", saved, err)
 	}
@@ -308,11 +308,11 @@ func TestOIDCSelfSignedCAPEMAndPerProviderClientFactory(t *testing.T) {
 
 	// 3. HTTPClientForProvider nil client & error guards on BeginAuth and HandleCallback.
 	for _, id := range []string{"nil-client", "err-client"} {
-		if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 			TenantID: "t1", ID: id, Name: id,
 			IssuerURL: "https://10.20.30.40", ClientID: "client-1", ClientSecret: "sec",
 			RedirectURL: "https://10.20.30.41/cb", Enabled: true,
-		}); err != nil {
+		})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -393,28 +393,28 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	}
 
 	// Provider with AllowedGroups + RegistrationMode = "disabled".
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "p-disabled", Name: "DisabledReg",
 		IssuerURL: "https://idp.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", AllowedGroups: []string{"eng", "ops"},
 		RegistrationMode: oidc.RegistrationDisabled, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Provider with RegistrationMode = "auto" (overrides RequireApproval=true).
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "p-auto", Name: "AutoReg",
 		IssuerURL: "https://idp.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", RegistrationMode: oidc.RegistrationAuto, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Provider with RegistrationMode = "approval".
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "p-approval", Name: "ApprovalReg",
 		IssuerURL: "https://idp.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", RegistrationMode: oidc.RegistrationApproval, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -444,8 +444,12 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if _, err := svc.PeekLinkTicket(nil, "t1", cb2.LinkTicket); !errors.Is(err, oidc.ErrTicketInvalid) {
 		t.Fatalf("PeekLinkTicket nil ctx = %v", err)
 	}
-	if _, _, err := svc.CompleteUnboundCreate(ctx, "t1", cb2.LinkTicket, "u1", "", ""); !errors.Is(err, oidc.ErrRegistrationDisabled) {
+	if _, err := svc.CompleteUnboundCreate(ctx, "t1", cb2.LinkTicket, "u1", "", ""); !errors.Is(err, oidc.ErrRegistrationDisabled) {
 		t.Fatalf("CompleteUnboundCreate disabled = %v, want ErrRegistrationDisabled", err)
+	}
+	// Pre-validation must NOT burn LinkTicket when registration is disabled, so caller can still bind!
+	if _, err := svc.PeekLinkTicket(ctx, "t1", cb2.LinkTicket); err != nil {
+		t.Fatalf("LinkTicket should remain unconsumed after ErrRegistrationDisabled: %v", err)
 	}
 
 	// 3. CompleteUnboundBindForAccount with SkipEmailMatch=true binds an email-less local account without prior HTTP session.
@@ -507,12 +511,13 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	autoTok, autoAcc, err := svc.CompleteUnboundCreate(ctx, "t1", cbAuto.LinkTicket, "auto_user", "", "")
-	if err != nil || autoAcc.State != modid.StateActive || autoTok.AccessToken == "" {
-		t.Fatalf("CompleteUnboundCreate(auto) = (%+v, %+v, %v)", autoTok, autoAcc, err)
+	autoRes, err := svc.CompleteUnboundCreate(ctx, "t1", cbAuto.LinkTicket, "auto_user", "", "")
+	if err != nil || autoRes.Status != oidc.CreateAuthenticated || autoRes.Account.State != modid.StateActive || autoRes.Tokens == nil || autoRes.Tokens.AccessToken == "" {
+		t.Fatalf("CompleteUnboundCreate(auto) = (%+v, %v)", autoRes, err)
 	}
+	autoAcc := autoRes.Account
 
-	// 5. RegistrationMode = "approval" creates StatePending and persists link.
+	// 5. RegistrationMode = "approval" creates StatePending and persists link with nil error (UOW-safe).
 	env.sub = "sub-appr"
 	env.email = "appr@example.com"
 	stAppr := env.beginAndCapture(t, svc, "t1", "p-approval")
@@ -520,9 +525,9 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, apprAcc, err := svc.CompleteUnboundCreate(ctx, "t1", cbAppr.LinkTicket, "appr_user", "", "")
-	if !errors.Is(err, modid.ErrAccountPending) || apprAcc.State != modid.StatePending {
-		t.Fatalf("CompleteUnboundCreate(approval) = (%+v, %v)", apprAcc, err)
+	apprRes, err := svc.CompleteUnboundCreate(ctx, "t1", cbAppr.LinkTicket, "appr_user", "", "")
+	if err != nil || apprRes.Status != oidc.CreatePendingApproval || apprRes.Tokens != nil || apprRes.Account.State != modid.StatePending {
+		t.Fatalf("CompleteUnboundCreate(approval) = (%+v, %v)", apprRes, err)
 	}
 
 	// 6. StateStore error propagation (Put/Take/Peek errors) + BindForAccount validation/impersonation errors.
@@ -549,7 +554,16 @@ func TestOIDCGroupsRegistrationModesBindForAccountPeekLinksAndStateStore(t *test
 	if _, err := svc.PeekLinkTicket(ctx, "t1", "any"); !errors.Is(err, boom) {
 		t.Fatalf("PeekLinkTicket err = %v", err)
 	}
+	if _, err := svc.CompleteUnboundBindForAccount(ctx, oidc.BindRequest{TenantID: "t1", LinkTicket: "t", AccountID: localNoEmail.ID}); !errors.Is(err, boom) {
+		t.Fatalf("BindForAccount PeekTicket err = %v", err)
+	}
 	customSt.peekErr = nil
+	_ = customSt.PutTicket(ctx, "t", oidc.LinkTicket{
+		TenantID: "t1", ProviderID: "p-auto", ProviderGeneration: 1,
+		ProviderIncarnation: incarnationOf(t, svc, "t1", "p-auto"),
+		IssuerURL:           "https://idp.test", ClientID: "client-1",
+		Subject: "s-err", Groups: []string{"eng"}, ExpiresAt: now.Add(time.Hour),
+	})
 	customSt.takeErr = boom
 	if _, err := svc.HandleCallback(ctx, "t1", "p-auto", "s", "c", "", ""); !errors.Is(err, boom) {
 		t.Fatalf("HandleCallback TakeState err = %v", err)
@@ -608,11 +622,11 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := svc.UpsertProvider(ctx, echoSnapshot(t, svc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "idp-mem", Name: "Mem",
 		IssuerURL: "https://idp.peek.test", ClientID: "client-1", ClientSecret: "sec",
 		RedirectURL: "https://app.test/cb", Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -669,16 +683,20 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := oidcStore.GetLink(txCtx, "t1", "idp-mem", "s-uow"); err != nil {
+		gotLink, err := oidcStore.GetLink(txCtx, "t1", "idp-mem", 1, "s-uow")
+		if err != nil {
 			return err
 		}
-		if err := oidcStore.UpdateLinkSyncedRoles(txCtx, "t1", "idp-mem", "s-uow", []string{"r1"}); err != nil {
+		if err := oidcStore.UpdateLinkSyncedRoles(txCtx, gotLink, []string{"r1"}); err != nil {
+			return err
+		}
+		if err := oidcStore.VerifyLink(txCtx, gotLink); err != nil {
 			return err
 		}
 		if links, err := oidcStore.ListAccountLinks(txCtx, "t1", acc.ID); err != nil || len(links) != 1 {
 			t.Fatalf("ListAccountLinks in UOW = (%d, %v)", len(links), err)
 		}
-		if err := oidcStore.DeleteLink(txCtx, "t1", "idp-mem", "s-uow"); err != nil {
+		if err := oidcStore.DeleteLink(txCtx, gotLink); err != nil {
 			return err
 		}
 		if err := oidcStore.DeleteProvider(txCtx, "t1", "idp-mem"); err != nil {
@@ -711,19 +729,22 @@ func TestOIDCDefaultStateStorePeekAndDBStoreUOWReads(t *testing.T) {
 	if err := oidcStore.DeleteProvider(cCtx, "t1", "c"); err == nil {
 		t.Fatal("DeleteProvider canceled must fail")
 	}
-	if _, err := oidcStore.GetLink(cCtx, "t1", "c", "s"); err == nil {
+	if _, err := oidcStore.GetLink(cCtx, "t1", "c", 1, "s"); err == nil {
 		t.Fatal("GetLink canceled must fail")
 	}
 	if err := oidcStore.CreateLink(cCtx, oidc.ExternalLink{TenantID: "t1", ProviderID: "c", ExternalSubject: "s", AccountID: acc.ID}); err == nil {
 		t.Fatal("CreateLink canceled must fail")
 	}
-	if err := oidcStore.UpdateLinkSyncedRoles(cCtx, "t1", "c", "s", nil); err == nil {
+	if err := oidcStore.UpdateLinkSyncedRoles(cCtx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "c", ProviderGeneration: 1, ExternalSubject: "s", AccountID: acc.ID}, nil); err == nil {
 		t.Fatal("UpdateLinkSyncedRoles canceled must fail")
+	}
+	if err := oidcStore.VerifyLink(cCtx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "c", ProviderGeneration: 1, ExternalSubject: "s", AccountID: acc.ID}); err == nil {
+		t.Fatal("VerifyLink canceled must fail")
 	}
 	if _, err := oidcStore.ListAccountLinks(cCtx, "t1", acc.ID); err == nil {
 		t.Fatal("ListAccountLinks canceled must fail")
 	}
-	if err := oidcStore.DeleteLink(cCtx, "t1", "c", "s"); err == nil {
+	if err := oidcStore.DeleteLink(cCtx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "c", ProviderGeneration: 1, ExternalSubject: "s", AccountID: acc.ID}); err == nil {
 		t.Fatal("DeleteLink canceled must fail")
 	}
 }

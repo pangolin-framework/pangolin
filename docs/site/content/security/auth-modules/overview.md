@@ -82,10 +82,13 @@ func buildUnifiedAuthPipeline(
 		return nil, nil, nil, err
 	}
 
-	// 2. 用 apiKeySvc.Authorizer 包住基礎授權器：
-	//    - 若請求來自 API Key（PrincipalService），嚴格限制在該 Key 核發的權限清單內；
+	// 2. 用 apiKeySvc.NewAuthorizer 顯式組合基礎授權器與可選縮限檢查器：
+	//    - 若請求來自 API Key（PrincipalService），依其 AuthorityMode 與權限上限評估；
 	//    - 其餘人類使用者（PrincipalUser）照常交給 baseAuthz 評估。
-	unifiedAuthz := apiKeySvc.Authorizer(baseAuthz)
+	unifiedAuthz, err := apiKeySvc.NewAuthorizer(apikey.AuthorizerConfig{Base: baseAuthz})
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	// 3. 組合憑證擷取器：OneCredential 確保單一請求「最多只帶一種憑證」，混帶會直接拒絕（fail-closed）。
 	extractAPIKey := func(r *http.Request) (secid.Credential, bool, error) {

@@ -492,7 +492,10 @@ type Store interface {
 	RevokeKeyWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, now time.Time) error
 
 	CreateChallenge(ctx context.Context, ch Challenge) error
-	ConsumeChallenge(ctx context.Context, keyID, challenge string, now time.Time) (Challenge, error)
+	// ConsumeChallenge atomically verifies that keyID is still unrevoked and
+	// matches expectedFingerprint in the same transaction that consumes the
+	// single-use challenge, preventing revoke/rotate TOCTOU races.
+	ConsumeChallenge(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (Challenge, error)
 	RecordRotationProof(ctx context.Context, keyID, proofID string, expiresAt time.Time) (bool, error)
 	PruneExpiredChallenges(ctx context.Context, now time.Time) (int64, error)
 }
@@ -973,6 +976,10 @@ func (s *Service) IssueChallenge(ctx context.Context, keyID string) (Challenge, 
 	return ch, nil
 }
 
+func (s *Service) consumeChallenge(ctx context.Context, key Key, encodedChallenge string) (Challenge, error) {
+	return s.cfg.Store.ConsumeChallenge(ctx, key.ID, key.Fingerprint, encodedChallenge, s.now())
+}
+
 // VerifyChallenge verifies an Ed25519 challenge-response signature BEFORE
 // atomically consuming the single-use challenge so unauthenticated callers
 // cannot burn valid challenges.
@@ -1005,7 +1012,7 @@ func (s *Service) VerifyChallenge(ctx context.Context, keyID, challenge, sigB64 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
-	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, s.proto.EncodeChallenge(rawNonce), s.now()); err != nil {
+	if _, err := s.consumeChallenge(ctx, key, s.proto.EncodeChallenge(rawNonce)); err != nil {
 		return Key{}, secid.Result{}, err
 	}
 	return key, secid.Result{
@@ -1085,7 +1092,7 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Key, 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
-	if _, err := s.cfg.Store.ConsumeChallenge(ctx, key.ID, s.proto.EncodeChallenge(rawNonce), s.now()); err != nil {
+	if _, err := s.consumeChallenge(ctx, key, s.proto.EncodeChallenge(rawNonce)); err != nil {
 		return Key{}, secid.Result{}, err
 	}
 	return key, secid.Result{

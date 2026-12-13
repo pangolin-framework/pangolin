@@ -29,7 +29,7 @@ ROOT = contracts.ROOT
 REQUIRED_ENV = ("PANGOLIN_M1_ADMIN_DSN", "PANGOLIN_M1_APP_DSN", "PANGOLIN_M1_WORKER_DSN", "PANGOLIN_M1_NATS_URL", "PANGOLIN_M1_ISSUER")
 EVIDENCE_ENV = "PANGOLIN_M6_EVIDENCE_DIR"
 EXPECTED_UPGRADE_VERSIONS = [3000001, 3000002, 3100001, 3100002, 3100003, 3100004, 3200001, 3200002, 3300001, 4000001, 4000002, 4100002, 4100003]
-PROJECT_RE = r"pangolin-(?:m[67]|release|realtime)-[a-z0-9-]+"
+PROJECT_RE = r"pangolin-(?:verify|ci|release|realtime|dev|m[67])-[a-z0-9-]+"
 
 
 def source_hash():
@@ -75,7 +75,7 @@ class Drills:
         self.compose_project = args.compose_project or os.getenv("PANGOLIN_M6_COMPOSE_PROJECT") or args.project.removesuffix("-drills")
         if not re.fullmatch(PROJECT_RE, self.compose_project):
             raise ValueError("compose project must be a dedicated release/realtime verification project: " + self.compose_project)
-        self.compose_files = args.compose_file or [os.getenv("PANGOLIN_M6_COMPOSE_FILE") or "deploy/compose/m1.yaml"]
+        self.compose_files = args.compose_file or [os.getenv("PANGOLIN_M6_COMPOSE_FILE") or "deploy/compose/ci.yaml"]
         for name in self.compose_files:
             if not (ROOT / name).is_file():
                 raise ValueError("compose file missing: " + name)
@@ -128,8 +128,8 @@ class Drills:
 
     def load(self, drill, test, evidence_file):
         """Run one drill Go test and require its exact pass set + evidence."""
-        result = self.execute(["go", "test", "-count=1", "-json", "-tags=integration", "-run", "^" + test + "$", "./tests/m6"], "drill-" + drill, drill, env=drill_env(self.output))
-        validate_go_tests(result.stdout, {contracts.MODULE + "/tests/m6:" + test})
+        result = self.execute(["go", "test", "-count=1", "-json", "-tags=integration", "-run", "^" + test + "$", "./tests/integration/drills"], "drill-" + drill, drill, env=drill_env(self.output))
+        validate_go_tests(result.stdout, {contracts.MODULE + "/tests/integration/drills:" + test})
         evidence = self.evidence(evidence_file)
         if not isinstance(evidence, dict) or not evidence:
             raise ValueError("drill evidence missing: " + evidence_file)
@@ -168,8 +168,8 @@ def clean_rebuild(drills):
         (cache / name).mkdir(parents=True, exist_ok=True)
     env = drill_env(drills.output, {"GOCACHE": str(cache / "go-cache"), "GOTMPDIR": str(cache / "go-tmp")})
     drills.execute(["go", "build", "./..."], "clean-source-build", "clean-rebuild", cwd=clean, env=env)
-    result = drills.execute(["go", "test", "-count=1", "-json", "-tags=integration", "-run", "^TestM6CleanRebuild$", "./tests/m6"], "clean-rebuild-test", "clean-rebuild", cwd=clean, env=env)
-    validate_go_tests(result.stdout, {contracts.MODULE + "/tests/m6:TestM6CleanRebuild"})
+    result = drills.execute(["go", "test", "-count=1", "-json", "-tags=integration", "-run", "^TestM6CleanRebuild$", "./tests/integration/drills"], "clean-rebuild-test", "clean-rebuild", cwd=clean, env=env)
+    validate_go_tests(result.stdout, {contracts.MODULE + "/tests/integration/drills:TestM6CleanRebuild"})
     evidence = drills.evidence("clean-rebuild.json")
     post, reconciled, denials, http = evidence["post_commit"], evidence["worker_reconciled"], evidence["denials"], evidence["http"]
     if post["books_rows"] != 1 or post["outbox_rows"] != 1 or post["outbox_state"] != "pending":
@@ -255,8 +255,8 @@ def resolve_pg(drills):
 def backup_restore(drills):
     hints = resolve_pg(drills)
     env = drill_env(drills.output, hints)
-    result = drills.execute(["go", "test", "-count=1", "-json", "-tags=integration", "-run", "^TestM6BackupRestore$", "./tests/m6"], "drill-backup-restore", "backup-restore", env=env)
-    validate_go_tests(result.stdout, {contracts.MODULE + "/tests/m6:TestM6BackupRestore"})
+    result = drills.execute(["go", "test", "-count=1", "-json", "-tags=integration", "-run", "^TestM6BackupRestore$", "./tests/integration/drills"], "drill-backup-restore", "backup-restore", env=env)
+    validate_go_tests(result.stdout, {contracts.MODULE + "/tests/integration/drills:TestM6BackupRestore"})
     evidence = drills.evidence("backup-restore.json")
     pg, restore, rpo, rto = evidence["pg"], evidence["restore"], evidence["rpo"], evidence["rto"]
     if pg["mode"] not in ("host", "container") or pg["dump_exit"] != 0 or pg["restore_exit"] != 0:

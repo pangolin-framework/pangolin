@@ -13,7 +13,7 @@ import (
 )
 
 func testPolicy() outbox.Policy {
-	return outbox.Policy{Lease: time.Second, SendTimeout: time.Second, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
+	return outbox.Policy{Lease: time.Second, SendTimeout: 500 * time.Millisecond, RetryInitial: time.Millisecond, RetryMax: time.Second, MaxAttempts: 2}
 }
 func TestStoreGuardsAndUnavailableDatabase(t *testing.T) {
 	ctx := context.Background()

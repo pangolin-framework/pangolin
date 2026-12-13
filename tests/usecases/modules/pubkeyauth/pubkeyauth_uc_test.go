@@ -25,7 +25,7 @@ func setupPubKeyAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*p
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.PubKeyAuthMigration(env.Engine),
 	)
-	store, err := pubkeyauthdb.NewStore(env.DB, env.Dialect)
+	store, err := pubkeyauthdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("pubkeyauthdb.NewStore: %v", err)
 	}

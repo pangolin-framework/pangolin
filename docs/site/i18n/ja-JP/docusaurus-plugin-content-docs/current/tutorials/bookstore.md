@@ -27,7 +27,7 @@ import TabItem from '@theme/TabItem';
 
 ## 事前準備
 
-- [最初のアプリケーション](../getting-started/quickstart.mdx) を完了し、`v0.7.1` リポジトリを取得済みであること（`git clone --branch v0.7.1 https://github.com/pangolin-framework/pangolin.git`）。
+- [最初のアプリケーション](../getting-started/quickstart.mdx) を完了し、`v0.8.0` リポジトリを取得済みであること（`git clone --branch v0.8.0 https://github.com/pangolin-framework/pangolin.git`）。
 - **Docker Desktop**（または利用可能な Docker Linux Engine）と Docker Compose。
 - **ターミナル環境**：Windows では **PowerShell**（PowerShell 7 `pwsh` 推奨）、Linux / macOS では **Bash** と `curl`（下のタブは 1 度選択するとサイト全体で同期されます）。
 - ローカルの以下 4 つの loopback ポートが他プロセスに使用されていないこと：`15542`（PostgreSQL）、`14322`（NATS）、`18180`（デモ IdP）、`18181`（Bookstore API）。
@@ -58,16 +58,16 @@ GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 \
 
 # 2. 隔離された PostgreSQL、NATS、デモ IdP を起動し、ヘルスチェック通過まで待機
 PANGOLIN_M1_PG_PORT=15542 PANGOLIN_M1_NATS_PORT=14322 PANGOLIN_M1_IDP_PORT=18180 \
-  docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+  docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
   up -d --build --wait --wait-timeout 60
 
 # 3. pangolin.books が未作成の場合、pangolin_owner ロールでテーブルを初期化
-EXISTS=$(docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+EXISTS=$(docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
   exec -T postgres psql -v ON_ERROR_STOP=1 -U pangolin_bootstrap -d pangolin_m0 \
   -tAc "SELECT to_regclass('pangolin.books') IS NOT NULL")
 if [ "$EXISTS" != "t" ]; then
   { printf 'BEGIN; SET LOCAL ROLE pangolin_owner;\n'; cat examples/bookstore/infrastructure/sql/schema.sql; printf '\nCOMMIT;\n'; } | \
-    docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml \
+    docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml \
     exec -T postgres psql -v ON_ERROR_STOP=1 -U pangolin_bootstrap -d pangolin_m0
 fi
 
@@ -282,7 +282,7 @@ pwsh ./examples/bookstore/scripts/demo.ps1 down
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-docker compose -p pangolin-bookstore-demo -f deploy/compose/m1.yaml down
+docker compose -p pangolin-bookstore-demo -f deploy/compose/ci.yaml down
 ```
 
 </TabItem>

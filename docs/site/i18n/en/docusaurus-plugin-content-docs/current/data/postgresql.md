@@ -61,7 +61,7 @@ When UOW opens a transaction ──▶ Automatically executes transaction-local 
 
 ### 3 Non-Negotiable DB Privilege Rules for Production
 
-1. **The application connection role (`app_role`) must NEVER be `SUPERUSER`, the table owner, or have `BYPASSRLS`**: Otherwise PostgreSQL skips RLS policies altogether, rendering the second layer useless!
+1. **The application connection role (`app_role`) must NEVER be `SUPERUSER`, a table owner, hold `BYPASSRLS`, or be a member of any role with those privileges (including `NOINHERIT` / `SET ROLE`)**: Otherwise PostgreSQL skips RLS policies altogether, rendering the second layer useless! Call `res.ValidateAppRole(ctx)` (or `postgres.ValidateAppRole(ctx, pool)`, optionally with `postgres.WithOwnedSchemas(...)` and `postgres.WithForceRLSTables(...)`) during startup to enforce fail-closed verification—misconfigured roles abort startup with `postgres.ErrUnsafeRole`.
 2. **Enable `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` on all tenant business tables**.
 3. **Verify isolation in practice**: `resource.Capabilities()` only indicates that "PostgreSQL supports the RLS mechanism"—not that your tables have policies installed correctly. After deploying [Migrations](migrations.md), always test with the actual `app_role` that cross-tenant reads and writes are blocked.
 

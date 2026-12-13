@@ -1,4 +1,4 @@
-// Command template-db owns only named disposable M5 template databases.
+// Command template-db owns only named disposable verification template and realtime databases.
 package main
 
 import (
@@ -13,8 +13,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 3 || !regexp.MustCompile(`^m5_template_[a-z0-9_]{1,48}$`).MatchString(os.Args[2]) || (len(os.Args) != 3 || os.Args[1] != "create" && os.Args[1] != "drop") && (len(os.Args) != 4 || os.Args[1] != "reconcile" || os.Args[3] != "tenant" && os.Args[3] != "organization") {
-		fmt.Fprintln(os.Stderr, "create|drop m5_template_NAME required")
+	if len(os.Args) < 3 || !regexp.MustCompile(`^(?:pangolin_template_|pangolin_rt_|m5_template_)[a-z0-9_]{1,48}$`).MatchString(os.Args[2]) || (len(os.Args) != 3 || os.Args[1] != "create" && os.Args[1] != "drop") && (len(os.Args) != 4 || os.Args[1] != "reconcile" || os.Args[3] != "tenant" && os.Args[3] != "organization") {
+		fmt.Fprintln(os.Stderr, "create|drop (pangolin_template_|pangolin_rt_|m5_template_)NAME required")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

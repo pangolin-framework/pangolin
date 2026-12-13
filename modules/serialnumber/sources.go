@@ -11,6 +11,12 @@ import (
 
 // Value represents one resolved field value: Key enters the counter key hash
 // (when InKey=true), Text is rendered into the serial number.
+//
+// Uniqueness contract: the dispenser guarantees injectivity strictly within
+// each (tenant, dispenser, period, counter-key) space. When business rules
+// require globally unique human-readable serial numbers across distinct Key
+// values, ContextValueSource implementations MUST maintain a 1-to-1 Key<->Text
+// mapping and the owning business table SHOULD enforce a UNIQUE constraint.
 type Value struct {
 	Key  string `json:"key"`
 	Text string `json:"text"`

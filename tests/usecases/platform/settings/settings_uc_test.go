@@ -42,7 +42,7 @@ func TestUC_SET_01_LayeredPrecedenceResolveAndInspect(t *testing.T) {
 			ucharness.ScopeMigration(env.Engine),
 			ucharness.SettingsMigration(env.Engine),
 		)
-		store, err := settingsdb.NewStore(env.DB, env.Dialect, nil)
+		store, err := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 		if err != nil {
 			t.Fatalf("settingsdb.NewStore: %v", err)
 		}
@@ -171,7 +171,7 @@ func TestUC_SET_03_EncryptedSettingCiphertextInDBAndRedactedInInspect(t *testing
 		kek := make([]byte, 32)
 		_, _ = rand.Read(kek)
 		enc, _ := keyring.StaticEncryptor("set-kek-1", kek)
-		store, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+		store, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 		memCache, _ := cache.NewMemory("app", "v1", 64)
 		svc, err := settings.NewWithOptions(
 			store, memCache, nil, time.Minute,
@@ -253,8 +253,8 @@ func TestUC_SET_05_TenantEnterpriseOrganizationIsolationAndInheritance(t *testin
 	}, func(context.Context, string) error { return nil })
 	mgr := env.NewUOW()
 	orgStore, err := organization.NewStore(organization.StoreOptions{
-		AuthorityDB: env.DB, Dialect: env.Dialect, Manager: mgr, Identity: tenancy.Identity,
-		Tenants: tenancydb.Authority{DB: env.DB, Dialect: env.Dialect}, Idempotency: idem,
+		AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Manager: mgr, Identity: tenancy.Identity,
+		Tenants: tenancydb.Authority{DB: env.WorkerDB, Dialect: env.Dialect}, Idempotency: idem,
 		Permissions: organization.PermissionFunc(func(context.Context, organization.Snapshot, string) error { return nil }),
 		Effects:     organization.EffectsFunc(func(context.Context, organization.Change) error { return nil }),
 		UseChecker:  organization.UseCheckerFunc(func(context.Context, scope.ScopeRef) (bool, error) { return false, nil }),
@@ -270,7 +270,7 @@ func TestUC_SET_05_TenantEnterpriseOrganizationIsolationAndInheritance(t *testin
 	org1, _ := orgStore.CreateOrganization(aliceTenant, contracts.CreateOrganization{TenantID: "t-alpha", EnterpriseID: &ent.Ref.ID, Slug: "o1", IdempotencyKey: "o1"})
 	org2, _ := orgStore.CreateOrganization(aliceTenant, contracts.CreateOrganization{TenantID: "t-alpha", EnterpriseID: &ent.Ref.ID, Slug: "o2", IdempotencyKey: "o2"})
 
-	store, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	store, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	memCache, _ := cache.NewMemory("app", "v1", 64)
 	svc, err := settings.NewWithOptions(store, memCache, orgStore, time.Minute, settings.WithDefinitions(
 		settings.Definition{Key: "locale", Default: json.RawMessage(`"en"`), Inherit: true},
@@ -330,7 +330,7 @@ func TestUC_SET_06_HTTPPermissionsAndSecretRedaction(t *testing.T) {
 	kek := make([]byte, 32)
 	_, _ = rand.Read(kek)
 	enc, _ := keyring.StaticEncryptor("http-set-kek", kek)
-	store, _ := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	store, _ := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	memCache, _ := cache.NewMemory("app", "v1", 64)
 	svc, err := settings.NewWithOptions(
 		store, memCache, nil, time.Minute,

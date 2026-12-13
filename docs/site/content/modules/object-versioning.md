@@ -20,6 +20,8 @@ description: 明確操作驅動的線性版本快照、CollectionKey 正規化 S
 
 `platform/blob` 新增可選 `OverwritePolicy`（未設定時維持既有原地覆寫行為）。當應用同時啟用 `platform/blob` 與 `modules/objectversioning` 時，可注入 `modules/objectversioning/blob` 提供的 `NewOverwriteHook` 與 `PruneCleanup`：檔案覆寫時自動保留歷史物件版本，並在版本修剪完成後安全回收不再被引用的實體 Blob 與中繼資料配額。
 
+覆寫並保留版本時，版本快照與 Blob 替換必須在同一個交易提交：先在 UOW 外呼叫 `Stage` 上傳新內容，再於可寫 UOW 內呼叫 `OverwriteFromStaged`。在 UOW 外直接呼叫 `Overwrite` 會在寫入任何資料前回傳 `UOW_REQUIRED`。同樣地，`PruneCleanup` 也必須在活躍的可寫 UOW 內搭配 `Service.Prune` 執行：修剪時會於同一交易內檢查該物件是否仍有其他保留／`Restore` 版本共用同一 Blob，僅將不再被引用的歷史 Blob 原子標記為 `StateDeleting` 墓碑並於提交時釋放配額（不在提交前執行不可逆的實體檔案刪除，且任一步驟失敗會呼叫 `uow.Fail` 回滾整筆修剪）；實體檔案與墓碑列於交易提交後由背景 Worker 執行 `Registry.CollectOrphans` 回收。若傳入的 `Registry` 未掛載 `*OverwriteHook`，請顯式傳入 `ovblob.PruneCleanup(reg, svc)`。
+
 ```go
 package example
 

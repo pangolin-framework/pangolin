@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/examples/bookstore/application"
@@ -28,8 +30,6 @@ import (
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	frameworkhttp "github.com/pangolin-framework/pangolin/transport/http"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
 )
 
 type httpParticipant struct {
@@ -110,7 +110,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 	}
 	poolKey := di.NewKey[*pgxpool.Pool]("postgres")
 	brokerKey := di.NewKey[*broker.Broker]("broker")
-	modules := []module.Module{{Name: "database", Version: "0.7.1", Configure: func(b module.Builder) error {
+	modules := []module.Module{{Name: "database", Version: "0.8.0", Configure: func(b module.Builder) error {
 		return b.Provide(di.Provider{Key: poolKey, Lifetime: di.Singleton, Factory: func(ctx context.Context, _ di.Resolver) (any, di.Cleanup, error) {
 			c, e := pgxpool.ParseConfig(values["database.dsn"])
 			if e != nil {
@@ -126,12 +126,15 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 	}}}
 	errorsChannel := make(chan error, 1)
 	if mode == "api" {
-		modules = append(modules, module.Module{Name: "api", Version: "0.7.1", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.7.1"}}, Start: func(start context.Context, r module.Runtime) error {
+		modules = append(modules, module.Module{Name: "api", Version: "0.8.0", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.8.0"}}, Start: func(start context.Context, r module.Runtime) error {
 			value, e := r.Services().Resolve(start, poolKey)
 			if e != nil {
 				return e
 			}
 			pool := value.(*pgxpool.Pool)
+			if e = postgres.ValidateAppRole(start, pool); e != nil {
+				return fmt.Errorf("app database role check failed: %w", e)
+			}
 			if _, e = pool.Exec(start, "SELECT id FROM pangolin.books LIMIT 0"); e != nil {
 				return fmt.Errorf("schema compatibility check failed: %w", e)
 			}
@@ -168,7 +171,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 		if subject == "" {
 			subject = "pangolin.m1.book_created"
 		}
-		modules = append(modules, module.Module{Name: "broker", Version: "0.7.1", Configure: func(b module.Builder) error {
+		modules = append(modules, module.Module{Name: "broker", Version: "0.8.0", Configure: func(b module.Builder) error {
 			return b.Provide(di.Provider{Key: brokerKey, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
 				client, e := broker.Connect(values["broker.url"], stream, subject)
 				if e != nil {
@@ -177,7 +180,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 				return client, func(context.Context) error { client.Close(); return nil }, nil
 			}})
 		}})
-		modules = append(modules, module.Module{Name: "worker", Version: "0.7.1", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.7.1"}, {Name: "broker", VersionConstraint: "=0.7.1"}}, Start: func(start context.Context, r module.Runtime) error {
+		modules = append(modules, module.Module{Name: "worker", Version: "0.8.0", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.8.0"}, {Name: "broker", VersionConstraint: "=0.8.0"}}, Start: func(start context.Context, r module.Runtime) error {
 			db, e := r.Services().Resolve(start, poolKey)
 			if e != nil {
 				return e

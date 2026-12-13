@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -237,3 +238,331 @@ func TestWebhookSSRFDualSecretRotationBackoffCircuitBreakerAndHTTP(t *testing.T)
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type faultWebhookStore struct {
+	*whdb.Store
+	getSubErr     error
+	updateDelErr  func(del webhook.Delivery, call int) error
+	recordSuccErr error
+	recordFailErr error
+	renewErr      error
+	markDeadErr   error
+	updateCalls   atomic.Int32
+	renewCalls    atomic.Int32
+}
+
+func (f *faultWebhookStore) GetSubscription(ctx context.Context, tenantID, scopeKind, scopeID, id string) (webhook.Subscription, bool, error) {
+	if f.getSubErr != nil {
+		return webhook.Subscription{}, false, f.getSubErr
+	}
+	return f.Store.GetSubscription(ctx, tenantID, scopeKind, scopeID, id)
+}
+
+func (f *faultWebhookStore) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDeliveryParams) (webhook.FinalizeDeliveryResult, error) {
+	c := int(f.updateCalls.Add(1))
+	if f.updateDelErr != nil {
+		if err := f.updateDelErr(params.Delivery, c); err != nil {
+			return webhook.FinalizeDeliveryResult{}, err
+		}
+	}
+	return f.Store.FinalizeDelivery(ctx, params)
+}
+
+func (f *faultWebhookStore) RenewDeliveryLease(ctx context.Context, id, leaseToken string, now, leaseUntil time.Time) error {
+	f.renewCalls.Add(1)
+	if f.renewErr != nil {
+		return f.renewErr
+	}
+	return f.Store.RenewDeliveryLease(ctx, id, leaseToken, now, leaseUntil)
+}
+
+func setupWebhookTestDB(t *testing.T) (*whdb.Store, func()) {
+	t.Helper()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "wh_r567.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := res.Dialect()
+	r, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
+		"wh": whdb.MigrationsFor(d.Engine),
+	}), 4700006, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Apply(context.Background(), []migration.ModuleMigrations{{Module: "wh", Directory: "wh"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := whdb.NewStore(res.Pool(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st, func() { _ = res.Pool().Close() }
+}
+
+func TestWebhookLeaseFencingPersistenceErrorsAndBatchRenewal(t *testing.T) {
+	ctx := context.Background()
+	sec := "whsec_MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+	okClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+	})}
+	failClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: http.NoBody}, nil
+	})}
+	pol := webhook.DeliveryPolicy{AllowHTTP: true, AllowPrivateTargets: true, MaxAttempts: 3, CircuitBreakerThreshold: 2}
+	evReg, _ := webhook.NewEventRegistry()
+
+	seedSubAndDel := func(t *testing.T, st *whdb.Store, t0 time.Time, subID, delID string, active bool) {
+		t.Helper()
+		_ = st.CreateSubscription(ctx, webhook.Subscription{
+			ID: subID, TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			TargetURL: "http://127.0.0.1:8080/hook", Events: []string{"ev"},
+			PrimarySecret: sec, Active: active, CreatedAt: t0, UpdatedAt: t0,
+		})
+		if err := st.EnqueueDelivery(ctx, webhook.Delivery{
+			ID: delID, SubscriptionID: subID, TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			EventName: "ev", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+			NextAttemptAt: t0, CreatedAt: t0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. R-06 & D-07: HTTP 200 + FinalizeDelivery DB error -> MUST NOT count Succeeded, MUST return err!
+	t.Run("R06_D07_FinalizeDeliveryErrorSurfacedAndAtomic", func(t *testing.T) {
+		st, cleanup := setupWebhookTestDB(t)
+		defer cleanup()
+		fk := clock.NewFake(clock.SentinelTime)
+		seedSubAndDel(t, st, fk.Now(), "s1", "d1", true)
+		fs := &faultWebhookStore{Store: st, updateDelErr: func(webhook.Delivery, int) error { return errors.New("db write fail") }}
+		svc, _ := webhook.NewService(evReg, fs, pol, webhook.WithClock(fk), webhook.WithHTTPClient(okClient))
+		rep, err := svc.DeliverDue(ctx, 10)
+		if err == nil || rep.Succeeded != 0 || rep.PersistErrors != 1 {
+			t.Fatalf("got rep=%+v err=%v, want PersistErrors=1 Succeeded=0 err!=nil", rep, err)
+		}
+		// After lease expires and DB recovers, retry succeeds atomically!
+		fs.updateDelErr = nil
+		fk.Advance(time.Minute)
+		rep2, err2 := svc.DeliverDue(ctx, 10)
+		if err2 != nil || rep2.Succeeded != 1 || rep2.PersistErrors != 0 {
+			t.Fatalf("FinalizeDelivery recovery: rep=%+v err=%v", rep2, err2)
+		}
+	})
+
+	// 2. R-05 & R-06: Stale lease on HTTP 200 and HTTP 500 -> LeaseLost=1, err=nil, circuit breaker untouched!
+	t.Run("R05_LeaseLostOnSuccessAndFailureDoesNotMutateBreaker", func(t *testing.T) {
+		st, cleanup := setupWebhookTestDB(t)
+		defer cleanup()
+		fk := clock.NewFake(clock.SentinelTime)
+		seedSubAndDel(t, st, fk.Now(), "s1", "d1", true)
+		fs := &faultWebhookStore{Store: st, updateDelErr: func(webhook.Delivery, int) error { return webhook.ErrLeaseLost }}
+
+		svcOK, _ := webhook.NewService(evReg, fs, pol, webhook.WithClock(fk), webhook.WithHTTPClient(okClient))
+		rep, err := svcOK.DeliverDue(ctx, 10)
+		if err != nil || rep.LeaseLost != 1 || rep.Succeeded != 0 {
+			t.Fatalf("lease lost on 200: rep=%+v err=%v", rep, err)
+		}
+
+		fk.Advance(time.Minute)
+		svcFail, _ := webhook.NewService(evReg, fs, pol, webhook.WithClock(fk), webhook.WithHTTPClient(failClient))
+		rep2, err2 := svcFail.DeliverDue(ctx, 10)
+		if err2 != nil || rep2.LeaseLost != 1 || rep2.Retried != 0 || rep2.CircuitOpened != 0 {
+			t.Fatalf("lease lost on 500: rep=%+v err=%v", rep2, err2)
+		}
+		sub, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s1")
+		if sub.ConsecutiveFailures != 0 || !sub.Active {
+			t.Fatalf("stale worker mutated circuit breaker: %+v", sub)
+		}
+	})
+
+	// 3. R-06: Failure branches (GetSubscription err, inactive sub, RecordDeliveryFailure err, second UpdateDelivery err, non-lease UpdateSubscription err).
+	t.Run("R06_AllFailurePersistenceBranches", func(t *testing.T) {
+		st, cleanup := setupWebhookTestDB(t)
+		defer cleanup()
+		fk := clock.NewFake(clock.SentinelTime)
+		seedSubAndDel(t, st, fk.Now(), "s1", "d1", true)
+
+		// GetSubscription error + UpdateDelivery error & ErrLeaseLost.
+		fs := &faultWebhookStore{
+			Store:        st,
+			getSubErr:    errors.New("sub lookup fail"),
+			updateDelErr: func(webhook.Delivery, int) error { return errors.New("upd fail") },
+		}
+		svc, _ := webhook.NewService(evReg, fs, pol, webhook.WithClock(fk), webhook.WithHTTPClient(failClient))
+		if rep, err := svc.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 {
+			t.Fatalf("getSub+upd fail: rep=%+v err=%v", rep, err)
+		}
+		fk.Advance(time.Minute)
+		fs.updateDelErr = func(webhook.Delivery, int) error { return webhook.ErrLeaseLost }
+		if rep, err := svc.DeliverDue(ctx, 10); err != nil || rep.LeaseLost != 1 {
+			t.Fatalf("getSub+leaseLost: rep=%+v err=%v", rep, err)
+		}
+
+		// Inactive sub + UpdateDelivery error & ErrLeaseLost.
+		fk.Advance(time.Minute)
+		fs.getSubErr = nil
+		sub, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s1")
+		sub.Active = false
+		_ = st.UpdateSubscription(ctx, sub)
+		fs.updateDelErr = func(webhook.Delivery, int) error { return errors.New("dead upd fail") }
+		if rep, err := svc.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 || rep.Dead != 0 {
+			t.Fatalf("inactive+upd fail: rep=%+v err=%v", rep, err)
+		}
+		fk.Advance(time.Minute)
+		fs.updateDelErr = func(webhook.Delivery, int) error { return webhook.ErrLeaseLost }
+		if rep, err := svc.DeliverDue(ctx, 10); err != nil || rep.LeaseLost != 1 || rep.Dead != 0 {
+			t.Fatalf("inactive+leaseLost: rep=%+v err=%v", rep, err)
+		}
+
+		// HTTP 500 + FinalizeDelivery DB error, then atomic circuit breaker open + dead transition in ONE tx!
+		fk.Advance(time.Minute)
+		sub.Active = true
+		sub.ConsecutiveFailures = 1 // threshold is 2 -> next failure trips breaker
+		_ = st.UpdateSubscription(ctx, sub)
+		fs.updateDelErr = func(webhook.Delivery, int) error { return errors.New("fail finalize err") }
+		if rep, err := svc.DeliverDue(ctx, 10); err == nil || rep.PersistErrors != 1 {
+			t.Fatalf("500+finalize fail: rep=%+v err=%v", rep, err)
+		}
+		// Verify subscription consecutive_failures did NOT advance on failed FinalizeDelivery!
+		subCheck, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s1")
+		if subCheck.ConsecutiveFailures != 1 || !subCheck.Active {
+			t.Fatalf("failed FinalizeDelivery mutated subscription: %+v", subCheck)
+		}
+		fk.Advance(time.Minute)
+		fs.updateDelErr = nil
+		if rep, err := svc.DeliverDue(ctx, 10); err != nil || rep.CircuitOpened != 1 || rep.Dead != 1 || rep.PersistErrors != 0 {
+			t.Fatalf("atomic breaker open + dead: rep=%+v err=%v", rep, err)
+		}
+		subAfter, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s1")
+		if subAfter.Active || subAfter.ConsecutiveFailures != 2 || subAfter.DisabledReason != "circuit_breaker" {
+			t.Fatalf("subscription state after atomic breaker open = %+v", subAfter)
+		}
+	})
+
+	// D-06: Slow HTTP exceeding lease TTL -> FinalizeDelivery MUST reject with ErrLeaseLost even if no other worker took over!
+	t.Run("D06_ExpiredLeaseWithoutTakeoverRejectedOnFinalize", func(t *testing.T) {
+		st, cleanup := setupWebhookTestDB(t)
+		defer cleanup()
+		fk := clock.NewFake(clock.SentinelTime)
+		seedSubAndDel(t, st, fk.Now(), "s-exp", "d-exp", true)
+		slowClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			// Simulate HTTP taking longer than the 30s lease without any other worker stealing the token.
+			fk.Advance(45 * time.Second)
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: http.NoBody}, nil
+		})}
+		svc, _ := webhook.NewService(evReg, st, pol, webhook.WithClock(fk), webhook.WithHTTPClient(slowClient))
+		rep, err := svc.DeliverDue(ctx, 10)
+		if err != nil || rep.LeaseLost != 1 || rep.Retried != 0 || rep.Dead != 0 || rep.CircuitOpened != 0 {
+			t.Fatalf("expired lease finalize: rep=%+v err=%v, want LeaseLost=1", rep, err)
+		}
+		sub, _, _ := st.GetSubscription(ctx, "t1", "tenant", "t1", "s-exp")
+		if sub.ConsecutiveFailures != 0 || !sub.Active {
+			t.Fatalf("expired lease mutated circuit breaker: %+v", sub)
+		}
+	})
+
+	// 4. R-07: Batch lease expiration prevents duplicate send of d2; mid-batch lease renewal extends d2 before sending!
+	t.Run("R07_BatchLeaseExpirySkipAndMidBatchRenewal", func(t *testing.T) {
+		st, cleanup := setupWebhookTestDB(t)
+		defer cleanup()
+		fk := clock.NewFake(clock.SentinelTime)
+		t0 := fk.Now()
+		seedSubAndDel(t, st, t0.Add(-2*time.Second), "s1", "d1", true)
+		_ = st.EnqueueDelivery(ctx, webhook.Delivery{
+			ID: "d2", SubscriptionID: "s1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			EventName: "ev", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+			NextAttemptAt: t0.Add(-1 * time.Second), CreatedAt: t0,
+		})
+
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var blockedOnce atomic.Bool
+		var d2Hits atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			id := r.Header.Get(webhook.HeaderWebhookID)
+			if id == "d1" && blockedOnce.CompareAndSwap(false, true) {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			if id == "d2" {
+				d2Hits.Add(1)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		})
+		svc, _ := webhook.NewService(evReg, st, pol, webhook.WithClock(fk), webhook.WithHTTPClient(&http.Client{Transport: rt}))
+
+		var wg sync.WaitGroup
+		var rep1 webhook.DispatchReport
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rep1, _ = svc.DeliverDue(ctx, 50)
+		}()
+		<-firstEntered
+		fk.Advance(35 * time.Second) // exceed 30s batch lease!
+		rep2, err2 := svc.DeliverDue(ctx, 50)
+		if err2 != nil || rep2.Succeeded != 2 {
+			t.Fatalf("worker 2 takeover: rep=%+v err=%v", rep2, err2)
+		}
+		close(releaseFirst)
+		wg.Wait()
+		if d2Hits.Load() != 1 || rep1.LeaseLost != 2 || rep1.Succeeded != 0 {
+			t.Fatalf("R-07 failed: d2Hits=%d rep1=%+v", d2Hits.Load(), rep1)
+		}
+
+		// Mid-batch renewal: delivery 1 takes 20s (<30s lease, <15s remaining) -> RenewDeliveryLease called for d2!
+		t1 := fk.Now()
+		_ = st.EnqueueDelivery(ctx, webhook.Delivery{
+			ID: "d3", SubscriptionID: "s1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			EventName: "ev", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+			NextAttemptAt: t1.Add(-2 * time.Second), CreatedAt: t1,
+		})
+		_ = st.EnqueueDelivery(ctx, webhook.Delivery{
+			ID: "d4", SubscriptionID: "s1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+			EventName: "ev", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+			NextAttemptAt: t1.Add(-1 * time.Second), CreatedAt: t1,
+		})
+		fs := &faultWebhookStore{Store: st}
+		slowRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get(webhook.HeaderWebhookID) == "d3" {
+				fk.Advance(20 * time.Second)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		})
+		svcRenew, _ := webhook.NewService(evReg, fs, pol, webhook.WithClock(fk), webhook.WithHTTPClient(&http.Client{Transport: slowRT}))
+		repR, errR := svcRenew.DeliverDue(ctx, 50)
+		if errR != nil || repR.Succeeded != 2 || fs.renewCalls.Load() != 1 {
+			t.Fatalf("mid-batch renewal: rep=%+v err=%v renewCalls=%d", repR, errR, fs.renewCalls.Load())
+		}
+
+		// Renewal returning ErrLeaseLost or DB error skips sending d6!
+		for _, rerr := range []error{webhook.ErrLeaseLost, errors.New("renew db err")} {
+			stR, cleanupR := setupWebhookTestDB(t)
+			t2 := fk.Now()
+			seedSubAndDel(t, stR, t2.Add(-2*time.Second), "s1", "d5", true)
+			_ = stR.EnqueueDelivery(ctx, webhook.Delivery{
+				ID: "d6", SubscriptionID: "s1", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+				EventName: "ev", Payload: json.RawMessage(`{}`), Status: webhook.DeliveryPending,
+				NextAttemptAt: t2.Add(-1 * time.Second), CreatedAt: t2,
+			})
+			fsR := &faultWebhookStore{Store: stR, renewErr: rerr}
+			slow2 := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get(webhook.HeaderWebhookID) == "d5" {
+					fk.Advance(20 * time.Second)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			})
+			svcR2, _ := webhook.NewService(evReg, fsR, pol, webhook.WithClock(fk), webhook.WithHTTPClient(&http.Client{Transport: slow2}))
+			repR2, errR2 := svcR2.DeliverDue(ctx, 50)
+			cleanupR()
+			if errors.Is(rerr, webhook.ErrLeaseLost) {
+				if errR2 != nil || repR2.LeaseLost != 1 || repR2.Succeeded != 1 {
+					t.Fatalf("renew leaseLost: rep=%+v err=%v", repR2, errR2)
+				}
+			} else {
+				if errR2 == nil || repR2.PersistErrors != 1 || repR2.Succeeded != 1 {
+					t.Fatalf("renew db err: rep=%+v err=%v", repR2, errR2)
+				}
+			}
+		}
+	})
+}

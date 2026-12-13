@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
@@ -38,7 +40,7 @@ func setupEventsResource(t *testing.T, env *ucharness.Env, base uow.Resource, ha
 		RetryMax:     time.Second,
 		MaxAttempts:  3,
 	}
-	evStore, err := eventsdb.NewStore(env.DB, env.Dialect, pol)
+	evStore, err := eventsdb.NewStore(env.WorkerDB, env.Dialect, pol)
 	if err != nil {
 		t.Fatalf("eventsdb.NewStore: %v", err)
 	}
@@ -415,12 +417,24 @@ func TestUC_UOW_04_ParallelRequiresNewUnderSharedParent(t *testing.T) {
 		})
 
 		t.Run("boundary-requiresnew-depth-limit-enforced", func(t *testing.T) {
+			const depthLimit = 4 // ucharness.Env.NewUOW default MaxRequiresNewDepth
+			// Root plus every admitted nested child holds its own connection.
+			// With less capacity the pool times out first and masks the limit.
+			if env.AppPool != nil && env.AppPool.Config().MaxConns < depthLimit+1 {
+				t.Fatalf("fixture capacity too small for depth oracle: %s", poolDiagnostics(env))
+			}
+			admitted := 0
+			acquiredAtRejection := int32(-1)
 			var recurse func(context.Context, int) error
 			recurse = func(c context.Context, depth int) error {
-				if depth > 6 {
+				if depth > depthLimit+2 {
 					return nil
 				}
+				if depth == depthLimit+1 && env.AppPool != nil {
+					acquiredAtRejection = env.AppPool.Stat().AcquiredConns()
+				}
 				return mgr.Within(c, uow.Options{Mode: uow.ReadOnly, Propagation: uow.RequiresNew}, func(next context.Context) error {
+					admitted++
 					return recurse(next, depth+1)
 				})
 			}
@@ -428,7 +442,20 @@ func TestUC_UOW_04_ParallelRequiresNewUnderSharedParent(t *testing.T) {
 				return recurse(work, 1)
 			})
 			if !errors.Is(err, uow.ErrDepthExceeded) {
-				t.Fatalf("deep RequiresNew err = %v, want ErrDepthExceeded", err)
+				t.Fatalf("deep RequiresNew err = %v, want ErrDepthExceeded; %s", err, poolDiagnostics(env))
+			}
+			if admitted != depthLimit {
+				t.Fatalf("admitted nested RequiresNew callbacks = %d, want %d", admitted, depthLimit)
+			}
+			if env.AppPool != nil {
+				// Admission rejects the extra level before Begin: only the root and
+				// the admitted children hold connections at that point.
+				if acquiredAtRejection != depthLimit+1 {
+					t.Fatalf("connections held at depth rejection = %d, want %d; %s", acquiredAtRejection, depthLimit+1, poolDiagnostics(env))
+				}
+				if held := env.AppPool.Stat().AcquiredConns(); held != 0 {
+					t.Fatalf("connections still held after rejected depth = %d; %s", held, poolDiagnostics(env))
+				}
 			}
 		})
 	})
@@ -1180,10 +1207,7 @@ type routingResolverFunc func(context.Context) (uow.Resource, error)
 func (f routingResolverFunc) Resolve(ctx context.Context) (uow.Resource, error) { return f(ctx) }
 
 func TestUC_UOW_20_SingleConnPoolRequiresNewTimeoutAndDepthLimit(t *testing.T) {
-	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
-		if env.Engine != ucharness.Postgres {
-			t.Skip("UC-ENV: UC-UOW-20 requires PostgreSQL single-connection pool")
-		}
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
 		ucharness.Migrate(t, env, ucharness.TenancyMigration(env.Engine))
 		actors := ucharness.NewActors(t, env)
 		ctx := actors.AsUser(t, "t-alpha", "alice")
@@ -1206,17 +1230,43 @@ func TestUC_UOW_20_SingleConnPoolRequiresNewTimeoutAndDepthLimit(t *testing.T) {
 		})
 
 		t.Run("negative-single-conn-pool-requires-new-fails-within-deadline", func(t *testing.T) {
-			env.DB.SetMaxOpenConns(1)
-			defer env.DB.SetMaxOpenConns(8)
-			mgr := env.NewUOW()
+			copyEnv := *env
+			if env.Engine == ucharness.Postgres {
+				cfg := env.AppPool.Config()
+				cfg.MaxConns = 1
+				cfg.MinConns = 0
+				pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+				copyEnv.Resource = &postgres.Resource{Pool: pool, Key: "single-connection"}
+			} else {
+				env.DB.SetMaxOpenConns(1)
+				defer env.DB.SetMaxOpenConns(8)
+			}
+			mgr := copyEnv.NewUOW()
 			start := time.Now()
+			childRan := false
 			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Timeout: 150 * time.Millisecond}, func(work context.Context) error {
 				return mgr.Within(work, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew, Timeout: 100 * time.Millisecond}, func(context.Context) error {
+					childRan = true
 					return nil
 				})
 			})
 			if err == nil || time.Since(start) > 2*time.Second {
 				t.Fatalf("expected bounded timeout error, got err=%v elapsed=%v", err, time.Since(start))
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pool wait failure lost its deadline cause: %v", err)
+			}
+			if childRan {
+				t.Fatal("RequiresNew callback ran without its own connection")
+			}
+			if pg, ok := copyEnv.Resource.(*postgres.Resource); ok {
+				if held := pg.Pool.Stat().AcquiredConns(); held != 0 {
+					t.Fatalf("single-connection pool still holds %d connection(s)", held)
+				}
 			}
 		})
 
@@ -1341,4 +1391,17 @@ func TestUC_UOW_23_NewRoutingManagerRoutesByTenant(t *testing.T) {
 			}
 		})
 	})
+}
+
+// poolDiagnostics reports connection capacity and usage without credentials.
+func poolDiagnostics(env *ucharness.Env) string {
+	if env.AppPool != nil {
+		s := env.AppPool.Stat()
+		return fmt.Sprintf("postgres app pool max=%d acquired=%d total=%d emptyAcquire=%d", env.AppPool.Config().MaxConns, s.AcquiredConns(), s.TotalConns(), s.EmptyAcquireCount())
+	}
+	if env.DB != nil {
+		s := env.DB.Stats()
+		return fmt.Sprintf("%s pool maxOpen=%d inUse=%d open=%d waitCount=%d", env.Engine, s.MaxOpenConnections, s.InUse, s.OpenConnections, s.WaitCount)
+	}
+	return string(env.Engine) + " pool diagnostics unavailable"
 }

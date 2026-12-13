@@ -28,7 +28,7 @@ func TestEventsV051MigrationsCandidatesMaxAttemptsLockScopeAndPurgeRace(t *testi
 	db, mgr, authCtx := setupSQLiteEvents(t, "ev_hardening")
 	policy := outbox.Policy{
 		Lease:          2 * time.Second,
-		SendTimeout:    2 * time.Second,
+		SendTimeout:    time.Second,
 		RetryInitial:   50 * time.Millisecond,
 		RetryMax:       500 * time.Millisecond,
 		MaxAttempts:    2,

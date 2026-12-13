@@ -77,8 +77,9 @@ func TestAPIKeyCeilingRotationRevocationAndExpiryNotifications(t *testing.T) {
 	var notifiedKeys []string
 	store, _ := apikeydb.NewStore(res.Pool(), dialect)
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clock.Func(func() time.Time { return now }),
 		OnRevoked: func(_ context.Context, _ scope.ScopeRef, keyID string) {
 			disconnectedKey = keyID
 		},
@@ -127,7 +128,10 @@ func TestAPIKeyCeilingRotationRevocationAndExpiryNotifications(t *testing.T) {
 		t.Fatalf("Identity = (%+v, %q, %v)", p, tenant, ok)
 	}
 	keyScopeCtx := bindPrincipal(t, p, "t1")
-	ceiling := svc.Authorizer(creatorAuthz)
+	ceiling, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: creatorAuthz})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := ceiling.Authorize(keyScopeCtx, "books.read"); err != nil {
 		t.Fatalf("allowed perm failed: %v", err)
 	}
@@ -208,6 +212,9 @@ func (s *stubStore) Create(ctx context.Context, key apikey.APIKey) error {
 }
 func (s *stubStore) Get(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
 	return s.base.Get(ctx, target, keyID)
+}
+func (s *stubStore) GetForShare(ctx context.Context, target scope.ScopeRef, keyID string) (apikey.APIKey, error) {
+	return s.base.GetForShare(ctx, target, keyID)
 }
 func (s *stubStore) FindBySecretHash(ctx context.Context, secretHash string) (apikey.APIKey, error) {
 	if s.findOverride != nil {
@@ -305,7 +312,7 @@ func TestRegisterPermissionsAndNewServiceDefaults(t *testing.T) {
 		t.Fatalf("NewService(nil store) = %v, want ErrInvalid", err)
 	}
 	// Default Clock path works cleanly.
-	svc, err := apikey.NewService(apikey.Config{Store: newTestSQLiteStore(t)})
+	svc, err := apikey.NewService(apikey.Config{Store: newTestSQLiteStore(t), DefaultMode: apikey.AuthorityModeIndependentService})
 	if err != nil {
 		t.Fatalf("NewService default clock: %v", err)
 	}
@@ -327,8 +334,9 @@ func TestServiceValidationErrorsListRotateRevokeNotifyAndAuthorizer(t *testing.T
 
 	var onExpiringErr error
 	svc, err := apikey.NewService(apikey.Config{
-		Store: stub,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:       stub,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Clock:       clock.Func(func() time.Time { return now }),
 		OnExpiring: func(_ context.Context, _ apikey.APIKey) error {
 			return onExpiringErr
 		},
@@ -459,8 +467,14 @@ func TestServiceValidationErrorsListRotateRevokeNotifyAndAuthorizer(t *testing.T
 	}
 
 	// Authorizer edge cases: unbound ctx, delegation to base, nil base, unknown key, expired key.
-	authzWithBase := svc.Authorizer(manageAuthz)
-	authzNoBase := svc.Authorizer(nil)
+	authzWithBase, err := svc.NewAuthorizer(apikey.AuthorizerConfig{Base: manageAuthz})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authzNoBase, err := svc.NewAuthorizer(apikey.AuthorizerConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := authzWithBase.Authorize(ctx, "books.read"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("Authorizer unbound ctx = %v, want ErrDenied", err)
 	}

@@ -197,14 +197,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 			http.Error(w, "invalid body", http.StatusBadRequest)
 			return
 		}
-		tokens, acc, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
+		created, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"account": acc, "tokens": tokens})
+		_ = json.NewEncoder(w).Encode(created)
 	})
 
 	// 4. Unbound option B: bind to the CURRENT authenticated account (NEVER trust an account_id from the request body!)
@@ -244,7 +244,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **Private-network IdPs & self-signed CAs**: `Config.AllowPrivateNetworks` (allows RFC1918 / ULA / CGNAT HTTPS while keeping loopback and `169.254.169.254` / `fe80::/10` metadata endpoints blocked), `Config.AllowLoopback` (HTTPS loopback for tests), `ProviderConfig.CAPEM`, `ProviderConfig.InsecureSkipVerify`, and `Config.HTTPClientForProvider`.
 - **Enterprise gates & registration modes**: `ProviderConfig.AllowedGroups` (`ErrGroupNotAllowed` when disjoint) and `ProviderConfig.RegistrationMode` (`""` default / `"auto"` / `"approval"` / `"disabled"` returning `ErrRegistrationDisabled`).
 - **Pluggable `Config.StateStore`**: Abstracts ephemeral `AuthState` and `LinkTicket` storage (defaulting to the bounded in-memory store) for Redis/DB multi-replica deployments.
-- **Link preview & management**: `PeekLinkTicket` (read-only non-secret preview), `CompleteUnboundBindForAccount(ctx, BindRequest)` (rejects impersonation; enforces email match by default), `ListAccountLinks`, and `UnbindAccountLink` (enforces ownership).
+- **Link preview & management**: `PeekLinkTicket` (read-only non-secret preview), `CompleteUnboundBindForAccount(ctx, BindRequest)` (rejects impersonation; enforces email match by default), `ListAccountLinks`, and `UnbindAccountLink` (enforces ownership). Every `ExternalLink` also carries an immutable `LinkID` (migration `4920009_oidc_link_id.sql`) and instance-scoped `ExternalLink.RoleOrigin()`, and both callback logins (even when `RoleStore == nil`) and unbinds fence on the exact `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` tuple to prevent cross-account and same-account unbind/rebind ABA races.
 
 ---
 
@@ -255,7 +255,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **❌ Pitfall: Forgetting sticky sessions for `/auth/oidc/` in multi-replica deployments**
   `BeginAuth` stores short-lived `state` and `LinkTicket` entries in memory; enable brief reverse-proxy session affinity on `/auth/oidc/` across replicas.
 - **❌ Pitfall: Passing an empty `ClientSecret` when updating non-secret provider fields**
-  `UpsertProvider` automatically preserves the existing encrypted `ClientSecretEnc` when updating an existing provider with an empty `ClientSecret`.
+  `UpsertProvider` automatically preserves the existing encrypted `ClientSecretEnc` when updating an existing provider with an empty `ClientSecret`. When updating an existing provider, send back the `Revision` and `Incarnation` you read; if another administrator changed it meanwhile (or it was deleted and re-created) the call returns `ErrConflict`, so reload and decide again.
 
 ## Next Steps
 

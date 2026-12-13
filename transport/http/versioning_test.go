@@ -307,3 +307,76 @@ func TestVersionedRouterEdgesAndErrors(t *testing.T) {
 		t.Fatal("expected WriteFile error when target v1.json is a directory")
 	}
 }
+
+func TestVersionedRouterOpenAPIPathParametersAndCustomStatuses(t *testing.T) {
+	vr := transporthttp.NewVersionedRouter()
+	v1, err := vr.Group(transporthttp.APIVersion{Name: "v1", Prefix: "/api/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	if err := v1.Handle(http.MethodPost, "/orders", noop, transporthttp.RouteMeta{
+		Summary:       "Create order",
+		SuccessStatus: http.StatusCreated,
+		Responses:     map[string]string{"409": "Conflict", "422": "", "": "ignored"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.Handle(http.MethodDelete, "/orders/{order_id}/items/{item_id}", noop, transporthttp.RouteMeta{
+		Summary:       "Delete item",
+		SuccessStatus: http.StatusNoContent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.Handle(http.MethodGet, "/files/{path...}", noop, transporthttp.RouteMeta{
+		SuccessStatus: 299, // unknown status text fallback
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.Handle(http.MethodGet, "/{$}", noop); err != nil {
+		t.Fatal(err)
+	}
+
+	doc := vr.OpenAPIDocuments(transporthttp.OpenAPIInfo{Title: "Orders"})["v1"]
+	postOp := doc.Paths["/api/v1/orders"]["post"].(map[string]any)
+	postRes := postOp["responses"].(map[string]any)
+	if _, ok := postRes["201"]; !ok {
+		t.Fatalf("expected 201 response, got %+v", postRes)
+	}
+	if _, ok := postRes["200"]; ok {
+		t.Fatalf("unexpected hardcoded 200 when SuccessStatus=201: %+v", postRes)
+	}
+	if _, ok := postRes["409"]; !ok {
+		t.Fatalf("expected custom 409 response: %+v", postRes)
+	}
+	if _, hasParams := postOp["parameters"]; hasParams {
+		t.Fatalf("static route should not emit parameters: %+v", postOp)
+	}
+
+	delOp := doc.Paths["/api/v1/orders/{order_id}/items/{item_id}"]["delete"].(map[string]any)
+	delRes := delOp["responses"].(map[string]any)
+	if _, ok := delRes["204"]; !ok {
+		t.Fatalf("expected 204 response, got %+v", delRes)
+	}
+	delParams := delOp["parameters"].([]map[string]any)
+	if len(delParams) != 2 || delParams[0]["name"] != "order_id" || delParams[1]["name"] != "item_id" || delParams[0]["in"] != "path" || delParams[0]["required"] != true {
+		t.Fatalf("unexpected delete path parameters: %+v", delParams)
+	}
+
+	if _, legacy := doc.Paths["/api/v1/files/{path...}"]; legacy {
+		t.Fatalf("wildcard Go ServeMux syntax {path...} must be normalized in OpenAPI Paths key")
+	}
+	fileOp := doc.Paths["/api/v1/files/{path}"]["get"].(map[string]any)
+	fileParams := fileOp["parameters"].([]map[string]any)
+	if len(fileParams) != 1 || fileParams[0]["name"] != "path" {
+		t.Fatalf("wildcard path parameter not stripped: %+v", fileParams)
+	}
+
+	if _, legacy := doc.Paths["/api/v1/{$}"]; legacy {
+		t.Fatalf("exact-match anchor {$} must be stripped from OpenAPI Paths key")
+	}
+	exactOp := doc.Paths["/api/v1/"]["get"].(map[string]any)
+	if _, hasParams := exactOp["parameters"]; hasParams {
+		t.Fatalf("exact-match anchor {$} must not emit path parameter: %+v", exactOp)
+	}
+}

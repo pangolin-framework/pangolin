@@ -81,7 +81,7 @@ func EventServices(
 ### 參數設定檢查重點
 - **`capacity`（有界背壓）**：Outbox 與 Inbox 上限皆須為正整數，部署時須一併套用 `eventpg.CapacityMigrations`（子目錄 `capacity_migrations`）。佇列滿額時回 429 並回滾該筆業務交易。
 - **`registry`（事件契約註冊）**：須明示註冊所有 `distributed.Schema{Type, Version, Required, Validate}`；已發布的 `(Type, Version)` 絕不事後改寫。
-- **`retry`（重試政策）**：`Lease`、`SendTimeout`、`RetryInitial`、`RetryMax`、`MaxAttempts` 皆須為正值，`JitterFraction` 介於 `0–1`。
+- **`retry`（重試政策）**：`Lease`、`SendTimeout`、`RetryInitial`、`RetryMax`、`MaxAttempts` 皆須為正值，且 **`SendTimeout` 必須嚴格小於 `Lease`**（避免送出尚未逾時租約就先到期造成重領），`JitterFraction` 介於 `0–1`。
 - **業務內呼叫方式（一行精簡發布）**：在可寫 UOW 回呼中先寫業務資料，再直接透過綁定預設 Producer 的 context 感知輔助發布 JSON 事件：
 
 ```go

@@ -140,11 +140,11 @@ func TestUC_LCK_02_TTLExpirationAndMonotonicFencingToken(t *testing.T) {
 func TestUC_LCK_05_PostgresAdvisoryLockMutualExclusionAndPrefixIsolation(t *testing.T) {
 	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
 		clk := ucharness.NewDefaultClock()
-		l1, err := pglock.New(env.DB, pglock.WithKeyPrefix("appA"), pglock.WithClock(clk))
+		l1, err := pglock.New(env.AppDB, pglock.WithKeyPrefix("appA"), pglock.WithClock(clk))
 		if err != nil {
 			t.Fatalf("pglock.New(appA): %v", err)
 		}
-		l2, err := pglock.New(env.DB, pglock.WithKeyPrefix("appB"), pglock.WithClock(clk))
+		l2, err := pglock.New(env.AppDB, pglock.WithKeyPrefix("appB"), pglock.WithClock(clk))
 		if err != nil {
 			t.Fatalf("pglock.New(appB): %v", err)
 		}

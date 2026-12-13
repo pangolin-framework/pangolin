@@ -1,9 +1,9 @@
 name: Cumulative verification gates
 on:
   push:
-    branches: [main]
+    branches: [main, develop, 'candidate/**']
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
@@ -43,36 +45,44 @@ jobs:
         env:
           PANGOLIN_SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          docker compose -p pangolin-m6-ci -f deploy/compose/m1.yaml -f deploy/compose/m5-databases.yaml config --quiet
-          docker compose -p pangolin-m6-ci -f deploy/compose/m1.yaml -f deploy/compose/m5-databases.yaml up -d --build --wait --wait-timeout 120
-      - name: Cumulative cases, real integration/E2E, coverage, race, drills and release manifest
+          docker compose -p pangolin-ci-linux -f deploy/compose/ci.yaml config --quiet
+          docker compose -p pangolin-ci-linux -f deploy/compose/ci.yaml up -d --build --wait --wait-timeout 120
+      - name: Unified verification gate (contracts, tests, 3-DB integration, E2E, SignalR, coverage, race, drills)
         env:
-          PANGOLIN_PROJECT: pangolin-m6-ci
-          PANGOLIN_SCOPE: realtime
-          PANGOLIN_M5_COMPOSE: 1
-          PANGOLIN_M7_DEMO_KEY: local-ci-realtime-demo-key
+          PANGOLIN_PROJECT: pangolin-ci-linux
+          PANGOLIN_TEMPLATES_COMPOSE: 1
+          PANGOLIN_REALTIME_DEMO_KEY: local-ci-realtime-demo-key
           PANGOLIN_M1_ADMIN_DSN: postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15542/pangolin_m0?sslmode=disable
           PANGOLIN_M1_APP_DSN: postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable
           PANGOLIN_M1_WORKER_DSN: postgres://pangolin_worker:local-worker-only@127.0.0.1:15542/pangolin_m0?sslmode=disable
           PANGOLIN_M1_NATS_URL: nats://127.0.0.1:14322
           PANGOLIN_M1_ISSUER: http://127.0.0.1:18180
+          PANGOLIN_TEST_MYSQL_DSN: root:local-root-only@tcp(127.0.0.1:15543)/pangolin_db_contracts?parseTime=true&multiStatements=true
+          PANGOLIN_REDIS_ADDR: 127.0.0.1:26379
+          PANGOLIN_S3_ENDPOINT: http://127.0.0.1:29000
+          PANGOLIN_S3_BUCKET: pangolin-uc-ci
+          PANGOLIN_S3_REGION: us-east-1
+          PANGOLIN_S3_ACCESS_KEY: pangolin
+          PANGOLIN_S3_SECRET_KEY: pangolin-local-secret
         run: sh scripts/check.sh
       - name: Capture this project's logs
         if: always()
-        run: docker compose -p pangolin-m6-ci -f deploy/compose/m1.yaml -f deploy/compose/m5-databases.yaml logs --no-color > artifacts/compose.log
+        run: docker compose -p pangolin-ci-linux -f deploy/compose/ci.yaml logs --no-color > artifacts/compose.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: release-linux-amd64
+          name: verify-linux-amd64
           path: artifacts/
           if-no-files-found: error
       - name: Stop only this job's disposable environment
         if: always()
-        run: docker compose -p pangolin-m6-ci -f deploy/compose/m1.yaml -f deploy/compose/m5-databases.yaml down --volumes --rmi local
+        run: docker compose -p pangolin-ci-linux -f deploy/compose/ci.yaml down --volumes --rmi local
   windows-portability:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
@@ -88,16 +98,22 @@ jobs:
           $unitPkgs = go list ./... | Where-Object { $_ -notmatch '/tests/usecases($|/)' }
           go test -json -skip $liveSkip $unitPkgs | Set-Content -Encoding utf8 windows-tests.json
           if ($LASTEXITCODE) {
-            Get-Content windows-tests.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
+            Get-Content windows-tests.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:|^\s*\[') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
             exit $LASTEXITCODE
           }
           python -c "import sys; sys.path.insert(0,'scripts'); import test_runner; test_runner.validate_tests(open('windows-tests.json',encoding='utf-8-sig').read())"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -count=1 -json ./tests/usecases/... | Set-Content -Encoding utf8 windows-usecases.json
           if ($LASTEXITCODE) {
-            Get-Content windows-usecases.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
+            Get-Content windows-usecases.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.Action -eq 'fail' -or ($_.Output -match 'panic:|FAIL|^\s+[\w./-]+:\d+:|^\s*\[') } | ForEach-Object { if ($_.Output) { Write-Host -NoNewline $_.Output } else { Write-Host "FAIL $($_.Package) $($_.Test)" } }
             exit $LASTEXITCODE
           }
           python -c "import sys; sys.path.insert(0,'scripts'); import test_runner; test_runner.validate_usecase_tests(open('windows-usecases.json',encoding='utf-8-sig').read())"
-      # Full Windows integration/E2E/coverage is collected on a Windows + Docker
-      # runner with scripts/verify.py verify and is mandatory for the cross-platform gate.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-portability-raw-tests
+          path: |
+            windows-tests.json
+            windows-usecases.json
+          if-no-files-found: error

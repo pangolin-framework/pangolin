@@ -9,21 +9,16 @@ import contracts
 
 
 @contextlib.contextmanager
-def broker_restart(project, directory, milestone=None):
-    if milestone is not None:
-        if milestone not in (3, 4, 5, 6, 7) or not re.fullmatch(r"pangolin-m" + str(milestone) + r"-[a-z0-9-]+", project or ""):
-            raise ValueError("broker restart requires a dedicated pangolin-m3..m7 milestone project")
-        allow_stop_start = milestone >= 4
-    else:
-        if not re.fullmatch(r"pangolin-(?:m[3-7]|release|realtime)-[a-z0-9-]+", project or ""):
-            raise ValueError("broker restart requires a dedicated verification project")
-        allow_stop_start = True
+def broker_restart(project, directory):
+    if not re.fullmatch(r"pangolin-(?:verify|ci|release|realtime|dev|m[67])-[a-z0-9-]+", project or ""):
+        raise ValueError("broker restart requires a dedicated verification project")
+    allow_stop_start = True
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     if not directory.is_relative_to((contracts.ROOT / "artifacts").resolve()):
         raise ValueError("restart barrier must stay inside workspace artifacts")
     # Verify ownership before accepting a mutation request.
-    result = subprocess.run(["docker", "compose", "-p", project, "-f", str(contracts.ROOT / "deploy/compose/m1.yaml"), "ps", "-q", "nats"], capture_output=True, text=True, check=True)
+    result = subprocess.run(["docker", "compose", "-p", project, "-f", str(contracts.ROOT / "deploy/compose/ci.yaml"), "ps", "-q", "nats"], capture_output=True, text=True, check=True)
     identifier = result.stdout.strip()
     if not identifier:
         raise ValueError("isolated NATS fixture not running")

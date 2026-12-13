@@ -13,6 +13,7 @@ import (
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
@@ -427,4 +428,203 @@ func TestSettingsStoreConcurrencyAndMySQLDialect(t *testing.T) {
 	// Exercise MySQL dialect branch on Put.
 	mysqlSt, _ := settingsdb.NewStore(res.Pool(), dbport.Dialect{Engine: dbport.EngineMySQL}, nil)
 	_, _ = mysqlSt.Put(ctx, settings.Layer{}, "mysql.key", json.RawMessage(`1`))
+}
+
+func TestSettingsStoreRunAtomicStandaloneUOWAndErrors(t *testing.T) {
+	ctx := context.Background()
+	var published []settings.Change
+	var pubErr error
+	pub := settings.PublisherFunc(func(_ context.Context, ch settings.Change) error {
+		published = append(published, ch)
+		return pubErr
+	})
+	store, cleanup := openMigratedSQLiteStore(t, pub)
+	defer cleanup()
+
+	// Validation & canceled context.
+	var nilStore *settingsdb.Store
+	if err := nilStore.RunAtomic(ctx, func(settings.WritableProvider) error { return nil }); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("nilStore.RunAtomic = %v", err)
+	}
+	if err := store.RunAtomic(nil, func(settings.WritableProvider) error { return nil }); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("RunAtomic(nil ctx) = %v", err)
+	}
+	if err := store.RunAtomic(ctx, nil); !errors.Is(err, settings.ErrInvalid) {
+		t.Fatalf("RunAtomic(nil fn) = %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := store.RunAtomic(cctx, func(settings.WritableProvider) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunAtomic(canceled) = %v", err)
+	}
+
+	// Standalone atomic commit with Read/ReadDetailed/Put/Delete and invalid tx arg guards.
+	l := settings.Layer{}
+	if err := store.RunAtomic(ctx, func(tx settings.WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "a", json.RawMessage(`"1"`)); err != nil {
+			return err
+		}
+		if _, err := tx.Put(ctx, l, "b", json.RawMessage(`"2"`)); err != nil {
+			return err
+		}
+		snap, err := tx.Read(ctx, []settings.Layer{l}, "a")
+		if err != nil || string(snap.Values[0]) != `"1"` {
+			t.Fatalf("tx.Read = (%+v, %v)", snap, err)
+		}
+		if _, err := tx.Delete(ctx, l, "b"); err != nil {
+			return err
+		}
+		if _, err := tx.Read(nil, []settings.Layer{l}, "a"); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("tx.Read(nil) = %v", err)
+		}
+		if _, err := tx.ReadDetailed(ctx, []settings.Layer{l}, ""); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("tx.ReadDetailed(empty) = %v", err)
+		}
+		if _, err := tx.Put(ctx, l, "", json.RawMessage(`1`)); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("tx.Put(empty) = %v", err)
+		}
+		if _, err := tx.Delete(ctx, l, ""); !errors.Is(err, settings.ErrInvalid) {
+			t.Fatalf("tx.Delete(empty) = %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("standalone RunAtomic commit: %v", err)
+	}
+	if len(published) != 3 {
+		t.Fatalf("expected 3 published changes, got %d", len(published))
+	}
+
+	// Standalone rollback on error.
+	published = nil
+	boom := errors.New("abort")
+	if err := store.RunAtomic(ctx, func(tx settings.WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "a", json.RawMessage(`"mutated"`)); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("standalone RunAtomic rollback = %v", err)
+	}
+	if len(published) != 0 {
+		t.Fatalf("rolled back tx published %d", len(published))
+	}
+	ds, _ := store.ReadDetailed(ctx, []settings.Layer{l}, "a")
+	if string(ds.ByLayer[l]) != `"1"` {
+		t.Fatalf("rollback did not preserve a: %s", string(ds.ByLayer[l]))
+	}
+
+	// Round 1 P1 #2: txProvider.Read must return dense slice (no nil holes), deep-copied bytes, and Revision.
+	missingLayer := settings.Layer{Ref: scope.ScopeRef{TenantID: "t-missing", Kind: "tenant", ID: "t-missing"}}
+	if err := store.RunAtomic(ctx, func(tx settings.WritableProvider) error {
+		snap, err := tx.Read(ctx, []settings.Layer{missingLayer, l}, "a")
+		if err != nil {
+			return err
+		}
+		if len(snap.Values) != 1 || string(snap.Values[0]) != `"1"` {
+			t.Fatalf("txProvider.Read expected dense slice [`\"1\"`], got %+v", snap.Values)
+		}
+		snap.Values[0][0] = 'X'
+		dsCheck, err := tx.ReadDetailed(ctx, []settings.Layer{l}, "a")
+		if err != nil || string(dsCheck.ByLayer[l]) != `"1"` {
+			t.Fatalf("txProvider.Read leaked buffer: %+v %v", dsCheck, err)
+		}
+		if snap.Revision != dsCheck.Revision {
+			t.Fatalf("txProvider.Read missed Revision: snap=%q ds=%q", snap.Revision, dsCheck.Revision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("txProvider.Read dense/copy/revision check failed: %v", err)
+	}
+
+	// Round 1 P3: Publish failure on standalone commit still publishes remaining changes and joins errors.
+	published = nil
+	pubErr = errors.New("pub down")
+	if err := store.RunAtomic(ctx, func(tx settings.WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "c", json.RawMessage(`"3"`)); err != nil {
+			return err
+		}
+		_, err := tx.Put(ctx, l, "d", json.RawMessage(`"4"`))
+		return err
+	}); !errors.Is(err, pubErr) {
+		t.Fatalf("expected pubErr, got %v", err)
+	}
+	if len(published) != 2 {
+		t.Fatalf("expected Publish called for both changes despite 1st error, got %d", len(published))
+	}
+	pubErr = nil
+
+	// UOW integration: ReadOnly rejected, ReadWrite commits & defers publish, ReadWrite rollback reverts.
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "uow_atomic.db"), MaxOpen: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	d := res.Dialect()
+	r, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"settings": settingsdb.MigrationsFor(d.Engine)}), 4300001, 5000000)
+	if err := r.Apply(ctx, []migration.ModuleMigrations{{Module: "settings", Directory: "settings"}}); err != nil {
+		t.Fatal(err)
+	}
+	published = nil
+	uowStore, _ := settingsdb.NewStore(res.Pool(), d, pub)
+	mgr, _ := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable,
+	})
+	resolver := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, "t1", true
+	})
+	uCtx, _ := resolver.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+
+	if err := mgr.Within(uCtx, uow.Options{Mode: uow.ReadOnly}, func(txCtx context.Context) error {
+		return uowStore.RunAtomic(txCtx, func(tx settings.WritableProvider) error { return nil })
+	}); !errors.Is(err, uow.ErrReadOnly) {
+		t.Fatalf("ReadOnly UOW RunAtomic = %v, want ErrReadOnly", err)
+	}
+	if err := mgr.Within(uCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		return uowStore.RunAtomic(txCtx, func(tx settings.WritableProvider) error {
+			_, err := tx.Put(txCtx, l, "uow.k", json.RawMessage(`"ok"`))
+			return err
+		})
+	}); err != nil {
+		t.Fatalf("ReadWrite UOW RunAtomic: %v", err)
+	}
+	if len(published) != 1 {
+		t.Fatalf("expected 1 deferred publish after UOW commit, got %d", len(published))
+	}
+	published = nil
+	if err := mgr.Within(uCtx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		return uowStore.RunAtomic(txCtx, func(tx settings.WritableProvider) error {
+			_, _ = tx.Put(txCtx, l, "uow.k", json.RawMessage(`"rolled"`))
+			return boom
+		})
+	}); !errors.Is(err, boom) {
+		t.Fatalf("ReadWrite UOW rollback = %v", err)
+	}
+	if len(published) != 0 {
+		t.Fatalf("expected 0 publishes on UOW rollback, got %d", len(published))
+	}
+
+	// DB error branches (dropped entries / closed DB).
+	sBad, cleanupBad := openMigratedSQLiteStore(t, nil)
+	defer cleanupBad()
+	_, _ = sBad.DB.ExecContext(ctx, "DROP TABLE pangolin_settings_entries")
+	if err := sBad.RunAtomic(ctx, func(tx settings.WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "x", json.RawMessage(`1`)); err == nil {
+			t.Fatal("expected tx.Put error")
+		}
+		if _, err := tx.Delete(ctx, l, "x"); err == nil {
+			t.Fatal("expected tx.Delete error")
+		}
+		return errors.New("fail")
+	}); err == nil {
+		t.Fatal("expected RunAtomic error")
+	}
+	_, _ = sBad.DB.ExecContext(ctx, "DROP TABLE pangolin_settings_meta")
+	if err := sBad.RunAtomic(ctx, func(settings.WritableProvider) error { return nil }); err == nil {
+		t.Fatal("expected RunAtomic meta error")
+	}
+	_ = sBad.DB.Close()
+	if err := sBad.RunAtomic(ctx, func(settings.WritableProvider) error { return nil }); err == nil {
+		t.Fatal("expected RunAtomic closed DB error")
+	}
 }

@@ -254,7 +254,7 @@ func TestUC_AUTHN_03_KeyRingJWTSignVerifyRotateRevoke(t *testing.T) {
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.KeyringMigration(env.Engine),
 	)
-	store, err := keyringdb.NewStore(env.DB, env.Dialect, nil)
+	store, err := keyringdb.NewStore(env.AppDB, env.Dialect, nil)
 	if err != nil {
 		t.Fatalf("keyringdb.NewStore: %v", err)
 	}

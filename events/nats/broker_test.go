@@ -141,8 +141,30 @@ func TestSubscriptionNextPoisonPillEmptyAndClose(t *testing.T) {
 	if err != nil || del == nil || del.Envelope.ID != "ev-1" {
 		t.Fatalf("valid Next failed: %+v err=%v", del, err)
 	}
-	// Ack on unbound msg returns error cleanly (covers Delivery.Ack).
+	// Ack/Reject guards and unbound msg handling (covers Delivery.Ack and Delivery.Reject).
+	var nilDel *Delivery
+	if err := nilDel.Ack(ctx); err == nil {
+		t.Fatal("expected error for nil Delivery.Ack")
+	}
+	if err := nilDel.Reject(ctx); err == nil {
+		t.Fatal("expected error for nil Delivery.Reject")
+	}
+	if err := del.Ack(nil); err == nil {
+		t.Fatal("expected error for nil ctx on Delivery.Ack")
+	}
+	if err := del.Reject(nil); err == nil {
+		t.Fatal("expected error for nil ctx on Delivery.Reject")
+	}
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if err := del.Ack(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on Delivery.Ack, got %v", err)
+	}
+	if err := del.Reject(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on Delivery.Reject, got %v", err)
+	}
 	_ = del.Ack(ctx)
+	_ = del.Reject(ctx)
 	if err := subOK.Close(); err != nil || !ps.unsubbed {
 		t.Fatalf("Close failed: err=%v unsubbed=%v", err, ps.unsubbed)
 	}

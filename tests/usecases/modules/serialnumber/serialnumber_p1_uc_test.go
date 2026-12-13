@@ -31,7 +31,7 @@ func p1SetupSNWithBus(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, ha
 		ucharness.SequenceMigration(env.Engine),
 		ucharness.SettingsMigration(env.Engine),
 	)
-	setStore, err := settingsdb.NewStore(env.DB, env.Dialect, nil)
+	setStore, err := settingsdb.NewStore(env.AppDB, env.Dialect, nil)
 	if err != nil {
 		t.Fatalf("settingsdb.NewStore: %v", err)
 	}

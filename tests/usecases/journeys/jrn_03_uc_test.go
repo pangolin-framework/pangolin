@@ -40,20 +40,20 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 		aliceCtx := actors.AsUser(t, "t-alpha", "alice")
 		guestBaseCtx := actors.AsUser(t, "t-alpha", "guest")
 
-		blobStore, _ := blobdb.NewStore(env.DB, env.Dialect)
+		blobStore, _ := blobdb.NewStore(env.AppDB, env.Dialect)
 		blobProv, _ := bloblocal.New(t.TempDir())
 		blobReg, _ := blob.NewRegistry(blobProv, blobStore, blob.WithClock(clk))
 		_ = blobReg.Register(blob.ContainerConfig{Name: "docs", StagingTTL: 5 * time.Minute})
 		cont, _ := blobReg.Container("docs")
 
-		ovStore, _ := ovdb.NewStore(env.DB, env.Dialect)
+		ovStore, _ := ovdb.NewStore(env.AppDB, env.Dialect)
 		ovSvc, _ := objectversioning.NewService(ovStore, objectversioning.WithClock(clk))
 
-		slStore, _ := sharelinkdb.NewStore(env.DB, env.Dialect)
+		slStore, _ := sharelinkdb.NewStore(env.AppDB, env.Dialect)
 		slSvc, _ := sharelink.NewService(slStore, sharelink.WithClock(clk))
 		bridge, _ := tagsl.NewBridge(slSvc, "doc")
 
-		tagStore, _ := objecttagsdb.NewStore(env.DB, env.Dialect)
+		tagStore, _ := objecttagsdb.NewStore(env.AppDB, env.Dialect)
 		tagSvc, _ := objecttags.NewService(tagStore, objecttags.WithReadSourceResolver(bridge))
 		_ = tagSvc.RegisterTaggable(objecttags.TaggableSpec{
 			Type:        "doc",
@@ -70,7 +70,10 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 
 		t.Run("happy-stage-commit-overwrite-version-tag-share-redeem-and-revoke", func(t *testing.T) {
 			// 1. Stage & Commit blob v1 + ObjectVersioning v1.
-			s1, _ := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v1-content"))
+			s1, stageErr := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v1-content"))
+			if stageErr != nil {
+				t.Fatal(stageErr)
+			}
 			var v1, v2 objectversioning.Version
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				if _, err := cont.Commit(work, s1.ID); err != nil {
@@ -86,7 +89,10 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 			}
 
 			// 2. Overwrite with blob v2 + ObjectVersioning v2 (v1 preserved!).
-			s2, _ := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v2-content"))
+			s2, stageErr2 := cont.Stage(aliceCtx, "spec.txt", "text/plain", strings.NewReader("v2-content"))
+			if stageErr2 != nil {
+				t.Fatal(stageErr2)
+			}
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				if _, err := cont.Commit(work, s2.ID); err != nil {
 					return err
@@ -139,13 +145,15 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 			if err != nil {
 				t.Fatalf("RedeemAndAttach: %v", err)
 			}
-			sr, err := tagSvc.Search(guestCtx, objecttags.SearchRequest{TagIDs: []string{tagID}})
+			sr, err := ucharness.InQuery(mgr, guestCtx, func(c context.Context) (objecttags.SearchPage, error) {
+				return tagSvc.Search(c, objecttags.SearchRequest{TagIDs: []string{tagID}})
+			})
 			if err != nil || len(sr.Items) != 1 || sr.Items[0].ObjectID != "doc-1" {
 				t.Fatalf("guest search = (%+v, %v), want doc-1 only", sr, err)
 			}
 
 			// 5. Revoke sharelink -> subsequent redeem rejected with ErrRevoked!
-			if err := slSvc.Revoke(aliceCtx, linkID); err != nil {
+			if err := ucharness.Exec(mgr, aliceCtx, func(work context.Context) error { return slSvc.Revoke(work, linkID) }); err != nil {
 				t.Fatalf("Revoke: %v", err)
 			}
 			if _, _, err := bridge.RedeemAndAttach(guestBaseCtx, rawTok, "read"); !errors.Is(err, sharelink.ErrRevoked) {
@@ -168,13 +176,16 @@ func TestUC_JRN_03_DocumentCollaborationBlobVersionTagSharelinkBridge(t *testing
 		})
 
 		t.Run("negative-guest-cannot-see-unshared-doc-or-use-revoked-link", func(t *testing.T) {
-			if err := tagSvc.CheckVisible(guestBaseCtx, "doc", "doc-secret", true); err == nil {
+			if err := mgr.Within(guestBaseCtx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { return tagSvc.CheckVisible(c, "doc", "doc-secret", true) }); err == nil {
 				t.Fatal("guest without sharelink saw doc-secret")
 			}
 		})
 
 		t.Run("boundary-rolled-back-blob-commit-leaves-invisible", func(t *testing.T) {
-			sRb, _ := cont.Stage(aliceCtx, "rb.txt", "text/plain", strings.NewReader("rb"))
+			sRb, stageErr := cont.Stage(aliceCtx, "rb.txt", "text/plain", strings.NewReader("rb"))
+			if stageErr != nil {
+				t.Fatal(stageErr)
+			}
 			_ = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
 				_, _ = cont.Commit(work, sRb.ID)
 				return errors.New("abort")

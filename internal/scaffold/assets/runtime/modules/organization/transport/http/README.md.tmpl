@@ -8,4 +8,4 @@ Options.AuthenticateCredential 接共同 identity.Pipeline，Credentials 接 tra
 
 路由包括 `POST /enterprises`、`POST /organizations`、`GET /organizations?limit=20`、`GET /enterprises/{id}/organizations?limit=20`、`PUT|DELETE /organizations/{id}/memberships`、`PUT /enterprises/{id}/roles`、`PUT /organizations/{id}/enterprise`、`POST /organizations/{id}/join-as-owner`，以及 `/scopes/{kind}/{id}/{suspend,resume,archive,recover}`。Role／Principal 放於 membership／recovery DTO。入口 action 只是第一層檢查，不能替代 Management 的逐 target 權限。
 
-Adapter 不擁有 pool／server 或其他可關閉資源。以 `go test ./modules/organization/transport/http` 驗證順序、DTO 負例與所有路由；真實治理交易由 `go test -tags=integration ./tests/m3 -run 'TestA8|TestA9'` 驗證。
+Adapter 不擁有 pool／server 或其他可關閉資源。以 `go test ./modules/organization/transport/http` 驗證順序、DTO 負例與所有路由；真實治理交易由 `go test -tags=integration ./tests/integration/isolation -run 'TestA8|TestA9'` 驗證。

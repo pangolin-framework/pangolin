@@ -6,11 +6,12 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 文件權威與原則
 
-產品版本以根目錄 [VERSION](VERSION) 為準（`v0.7.1`，前版 `v0.7.0`（retracted）、`v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.7.1 驗收證據](docs/evidence/v0.7.1.md)、[v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
+產品版本以根目錄 [VERSION](VERSION) 為準（`v0.8.0`，前版 `v0.7.1`、`v0.7.0`（retracted）、`v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.8.0 驗收證據](docs/evidence/v0.8.0.md)、[v0.7.1 驗收證據](docs/evidence/v0.7.1.md)、[v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
 
 | 文件 | 唯一責任 | 何時閱讀 |
 |---|---|---|
 | [實作規範書](design/panGOlin-framework_實作規範書.md) | §5.7、§16、§17 定義正式需求；相關章節定義介面、失敗與資料契約；§13 定義驗收案例與品質門檻；§15 定義版本範圍 | 實作、修改 API／schema、補測試、判斷產品行為前 |
+| [工程品質與防回歸驗證規範](design/panGOlin-framework_工程品質與防回歸驗證規範.md) | 不變量驅動驗證、狀態模型、交易邊界與故障矩陣、併發與歷史升級驗收、CI 閘門、缺陷修補流程與 DoD | 缺陷修補、契約變更、遷移、審查與發布驗收前 |
 | [里程碑規劃書](design/panGOlin-framework_里程碑規劃書.md) | 里程碑、工作包、前置 Gate、唯一需求交付映射及證據 | 拆工作、確認依賴、更新進度與驗收前 |
 | [架構總覽](design/panGOlin-framework_完整架構與實作規劃書.md) | 系統定位、設計理由、關係圖與閱讀入口 | 首次理解專案或討論跨模組設計時 |
 | [倉庫目錄指南](docs/guides/repository-layout.md) | 現行程式歸屬、範例與測試／工具入口 | 新增檔案、移動 package、尋找使用入口時 |
@@ -25,31 +26,33 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 開工前檢查
 
-1. 確認工作目錄、checkout／worktree 與分支，先讀 `git status --short`；保留既有未提交修改，不覆寫不屬於本次任務的內容。
+1. **強制分支隔離（修改任何檔案前必做）**：確認工作目錄、checkout／worktree 與目前分支，先讀 `git status --short`；保留既有未提交修改，不覆寫不屬於本次任務的內容。**禁止直接在 `main` 或 `develop` 上修改程式碼或文件**——凡準備動手實作／修錯前，必須先自對應基底分支（一般開發自 `develop`、線上 hotfix 自 `main`）建立並切換至獨立任務分支（如 `feat/*`、`fix/*`、`chore/*`、`hotfix/*`）再改檔；發現仍在基底分支就直接切分支隔離。
 2. 先讀實作規範 §1–§3，再依任務找到需求 ID、相關細則、§13 案例及里程碑規劃的工作包。不要只憑本檔摘要實作複雜機制。
 3. 檢查實際檔案與工具配置。規範 §10 是目標目錄，§12 是待交付 CLI，不是現有檔案清單或已可執行的命令。
 4. 確認工作前置條件。M0 已將 Go／PostgreSQL、module path、單一 Broker／Migration Tool 及本機配置選擇記錄於 `docs/adr/`、`deploy/toolchain.json` 與 `deploy/profiles/local.json`；公開 Port、fixture、估算及同版證據已通過 M0 Gate；Runtime 實作依 M1–M6 推進。不要將選型或示例當作 Runtime 已驗證。
 5. 實作任務先建立對應驗收案例，再完成程式與回歸。尚未實作的案例保持明確待辦，不用空測試或假成功代替。
 
-## 本地 CI 驗證與禁止試錯推送紀律（所有 AI 代理強制遵守）
+## 驗證、發布安全鎖與遠端 CI 紀律（所有 AI 代理強制遵守）
 
-**嚴禁把 GitHub Actions 當作除錯／試錯環境！** 頻繁無驗證推送、連續小幅試錯 commit、反覆 force-push 或刪除重推 tag 會浪費 CI 資源並可能觸發 GitHub 帳號風控。所有開發代理（Copilot、Codex、Claude Code、Antigravity 等）與維護者一律遵守：
+**完整重型 CI（Linux `-race`、真三庫 PostgreSQL/MySQL/SQLite、Bookstore E2E、SignalR 官方 client、5 項演練、覆蓋率 ≥ 92%／全框架套件 ≥ 90% 與三語系 Docusaurus）由 GitHub Actions（`.github/workflows/ci.yml` + `.github/workflows/docs.yml`）統一執行；不再強制推前於本機重跑慢速全套 Docker CI！** 所有開發代理與維護者一律遵守：
 
-1. **先本地驗證（預設含原生 Linux ext4 Docker 容器），通過後才允許 push；單點失敗嚴禁盲目重跑全套**：
-   - **原子關卡內容雜湊快取（避免重複跑已通過項目）**：`scripts/local_ci.py` 依 `tree_sha`（全樹）、`go_hash`（Go 程式碼／測試／遷移／依賴，排除 `docs/evidence/`、`docs/release-notes/`、`docs/site/`、`CHANGELOG.md` 等純文件）與 `docs_hash`（文件網站與範例）分別記帳於 `.cache/local-ci/gates/`；`--mode ci` 後續跑 `--mode release` 或補寫驗收證據時，已過關的原子關卡自動 `[CACHED PASS]` 跳過（強制重跑才加 `--force`）。
-   - **局部失敗只跑局部**：除錯單一套件或單一關卡時，一律使用 `--only <gate>`（`contracts,python,go-host,go-linux-fast,go-linux-ci,fuzz,cli-fast,cli-release,docs`）、`--pkg <pkg>` 與 `--keep-compose`（留活 Compose 容器，收尾再 `--down-compose`）於數秒內驗證修復；確認所有單點與未驗關卡皆通過後，才跑一次完整模式蓋章。
-   - 一般程式／測試改動：`python scripts/local_ci.py --mode fast`（先跑本機 Windows `windows-portability`，再將原始碼複製進固定 Linux 容器的原生 ext4 `/work` 搭配 Linux named volume `GOMODCACHE` 跑契約、授權大小寫檢查、全部 M0–M7 Python 測試、Go build/vet/unit 與 CLI 交叉編譯；有改文件時自動跑 Docusaurus 與範例）。
-   - 文件網站或範例改動：`python scripts/local_ci.py --mode docs`（於 Linux Docker 容器內完整重現 `.github/workflows/docs.yml`，含 `/pangolin/` 子路徑建置、`check-versioning.mjs` 與 `docs_examples.py`）。
-   - 修改 `.github/workflows/`、發版設定或準備打 `v*.*.*` tag：`python scripts/local_ci.py --mode release`（於 Linux Docker 容器內完整重現 `.github/workflows/release.yml` 的五平台 CLI 建置、22 支 Fuzz 與 Pages 建置）。
-   - 涉及真實資料庫／Broker／Coverage／Linux `-race` 或 `ci.yml` 改動：`python scripts/local_ci.py --mode ci`（在本機啟動隔離 Compose 並於固定 Linux/amd64 OCI 容器單趟 `-race -covermode=atomic` 同步完成競態偵測與原始 Coverage 全倉 ≥ 92%／全框架套件逐一 ≥ 90% + `./tests/portability` 真三庫測試 + 5 項演練 + 官方 SignalR client，結束自動清理容器；除錯時可加 `--keep-compose`）。
-   - **七維度測試驗收標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：自 `v0.5.1` 起，品質閘門強制查核 T1 覆蓋率（全倉原始 statement ≥ 92.00%、全框架 production package 逐一 ≥ 90.00%，含 4 個可選子模組）、T2 原生 `Fuzz*`（22 支）、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入測試、T5 真實三資料庫跨引擎測試（PostgreSQL 18.7 / MySQL 8.4 / SQLite）、T6 契約／ArchGuard／獨立文件範例編譯／E2E／演練，以及 T7 `Benchmark*` 冒煙（11 套件）。
-2. **本機 Hook 強制把關（支援等價 `tree_sha` 沿用）**：
+1. **本機快速靜態與單元驗證（秒級完成，禁止把 GitHub Actions 當除錯試錯迴圈）**：
+   - 一般程式／測試改動：跑快篩（`python scripts/contracts.py check`、`python scripts/release_manifest.py --check`、`python -m unittest discover -v -s tests/verification -p test_*.py`、`go test -count=1 <受影響套件>`），確認無基本錯誤再交由遠端 CI 做完整驗證。
+   - 若本機需要局部除錯真實服務、覆蓋率或文件網站，可**按需**使用 `python scripts/local_ci.py --only <gate> --pkg <pkg>`（可選關卡：`contracts,python,go-host,go-linux-fast,go-linux-ci,fuzz,cli-fast,cli-release,docs`；支援 `--keep-compose` / `--down-compose` 與原子雜湊快取）。
+   - 完整統一累積驗證入口為 `python scripts/verify.py verify --project <name> [--race]`（單一流程涵蓋 104 需求／593 子測、`tests/verification` 單步 `python-gates`、`tests/integration/*` + `tests/database` + `tests/portability`、`e2e`、`templates`、`e2e-realtime`、5 項演練與單份 `release-manifest.json` + `profile-evidence.json`；不再拆分 `m0`–`m7` 或 `--scope release|realtime`）。
+   - **七維度測試驗收標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：強制查核 T1 覆蓋率（全倉原始 statement ≥ 92.00%、全框架 production package 逐一 ≥ 90.00%，含 4 個可選子模組）、T2 原生 `Fuzz*`（22 支）、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入測試、T5 真實三資料庫跨引擎測試（PostgreSQL 18.7 / MySQL 8.4 / SQLite）、T6 契約／ArchGuard／獨立文件範例編譯／E2E／演練，以及 T7 `Benchmark*` 冒煙（11 套件）。
+2. **快速本機 Pre-Push 發布安全鎖（< 2 秒，免跑本機 Docker CI）**：
    - 啟用一次：`git config core.hooksPath .githooks`。
-   - `scripts/local_ci.py` 在乾淨工作樹通過後會於 `.cache/local-ci/<HEAD-sha>.json` 與 `.cache/local-ci/trees/<tree-sha>.json` 留下驗證章（必須含 `linux_docker: true`，不可用 `--no-docker` 繞過 Linux ext4 驗證）；`.githooks/pre-push` 在推送 `main` 分支或 `v*` tag 前會核對 commit 或等價 `tree_sha` 的驗證章（因此 `--no-ff` 合併進 `main` 時若檔案樹與已驗通過的分支完全一致，可直接沿用驗證章免重跑；其他開發分支不擋），未通過直接拒絕推送。**AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
-3. **禁止盲推試錯、禁止刪改已發布 Tag 與嚴格兩段式發版**：
+   - `.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）在**不強制本機 Docker 驗證章**的前提下，於 2 秒內強制把關四條不可變發版硬鎖 + 動態多模組與靜態版本一致檢查：
+     1. 禁止刪除或搬動遠端任何已存在的 `v*` / `<submod>/v*` release tag（保護 `sum.golang.org` 不可變性）。
+     2. 禁止同次推送 `main` 與 release tag（強制兩段式發版）。
+     3. 要求所有 release tag 的目標 commit 已存在於遠端 `origin/main`（確保 Stage 1 遠端 CI 先跑完）。
+     4. 禁止將根 tag `vX.Y.Z` 與超過 3 個 tag 同次推送（避開 GitHub Actions 3-tag 觸發上限），並動態查核所有可發布 Go 子模組 tag 齊全與 `VERSION`／子模組 `go.mod` 一致。
+   - **AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
+3. **禁止未授權推送與嚴格兩段式遠端發版**：
    - 未經使用者明確指示，不得自行執行 `git push`、`git push --force`、刪除或移動遠端 tag。
-   - `.githooks/pre-push` 強制四條發版硬鎖：禁止刪除或搬動遠端 `v*` / `<submod>/v*` tag（保護 `sum.golang.org` 不可變性）、禁止同次推送 `main` 與 release tag、要求 tag 目標 commit 已存在於遠端 `origin/main`、禁止將根 tag 與超過 3 個 tag 同次推送（避開 GitHub Actions 3-tag 觸發上限）。標準順序為 Stage 1 推 `main` 等遠端 CI 全綠 → Stage 2a 推全部子模組 tag → Stage 2b 單獨推根模組 `vX.Y.Z`。
-   - 若 GitHub Actions 出現失敗：先完整閱讀錯誤 log → **先在本機重現並驗證修復通過** → 整理成乾淨的單一提交後再請使用者確認推送；若本機環境受限無法重現，必須停止並清楚回報原因，**絕不靠連推測試**。
+   - 標準兩段式發版順序：**Stage 1** 推 `main`（及 `develop`）→ 等待 GitHub Actions `ci.yml` + `docs.yml` 確認全綠 → **Stage 2a** 推全部動態掃描的子模組 tag → **Stage 2b** 單獨推根模組 `vX.Y.Z` 觸發 `release.yml`。
+   - 若 GitHub Actions 出現失敗：先完整閱讀錯誤 log → 修正並以對應局部測試驗證 → 整理成乾淨提交後再請使用者確認推送，**絕不靠連推試錯**。
 
 ## 讀與改 Go 程式碼
 

@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -55,7 +56,7 @@ EXCLUDED_PREFIXES = (
 EXCLUDED_EXACT = {
     "CHANGELOG.md",
     "deploy/dependencies.json",
-    "deploy/release/m7-client-dependencies.json",
+    "deploy/release/client-dependencies.json",
     "docs/site/package-lock.json",
     ".agents/skills/release-workflow/SKILL.md",
     ".agents/skills/docs-versioning-and-i18n/SKILL.md",
@@ -95,6 +96,7 @@ def _run_git(args: list[str], root: Path = ROOT) -> str:
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", *args],
         cwd=root,
+        env=os.environ.copy(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -290,6 +292,7 @@ def is_ancestor(ancestor: str, descendant: str, root: Path = ROOT) -> bool:
         return True
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", "merge-base", "--is-ancestor", ancestor, descendant],
+        env=os.environ.copy(),
         cwd=root,
         capture_output=True,
         text=True,
@@ -538,6 +541,8 @@ def is_excluded(rel: str, older_versions: list[str]) -> bool:
     if rel == "go.sum" or rel.endswith("/go.sum"):
         return True
     if rel in EXCLUDED_EXACT or rel.startswith(EXCLUDED_PREFIXES):
+        return True
+    if rel.startswith("docs/evidence/review-") and rel.endswith(".md"):
         return True
     for old in older_versions:
         if rel in (f"docs/release-notes/{old}.md", f"docs/evidence/v{old}.md"):

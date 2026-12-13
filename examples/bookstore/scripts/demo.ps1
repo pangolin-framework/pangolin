@@ -1,7 +1,7 @@
 param([ValidateSet('up','down','status')][string]$Action = 'up')
 $ErrorActionPreference = 'Stop'
 $demoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$composeFile = Join-Path $demoRoot 'deploy/compose/m1.yaml'
+$composeFile = Join-Path $demoRoot 'deploy/compose/ci.yaml'
 $project = 'pangolin-bookstore-demo'
 $composeArgs = @('compose','-p',$project,'-f',$composeFile)
 function Invoke-DockerChecked([string[]]$DockerArguments) {

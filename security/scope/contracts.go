@@ -32,3 +32,10 @@ type ScopeResolver interface {
 type ScopeAdmitter interface {
 	Admit(context.Context, ScopeBinding) (ScopeBinding, error)
 }
+
+// MembershipChecker verifies whether an arbitrary principal is currently
+// admitted to ref without requiring ctx's authenticated identity to equal
+// principal. Returns a non-empty authoritative revision token on success.
+type MembershipChecker interface {
+	CheckMembership(ctx context.Context, principal PrincipalRef, ref ScopeRef) (string, error)
+}

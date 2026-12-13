@@ -81,7 +81,7 @@ func EventServices(
 ### Parameter Checklist
 - **`capacity` (Bounded Backpressure)**: Both Outbox and Inbox limits must be positive integers, and `eventpg.CapacityMigrations` (subdirectory `capacity_migrations`) must be applied during deployment. When full, writes return `429` and roll back the business transaction.
 - **`registry` (Event Contract Registration)**: Explicitly register every `distributed.Schema{Type, Version, Required, Validate}`; never alter a published `(Type, Version)` retroactively.
-- **`retry` (Retry Policy)**: `Lease`, `SendTimeout`, `RetryInitial`, `RetryMax`, and `MaxAttempts` must all be positive; `JitterFraction` must be between `0–1`.
+- **`retry` (Retry Policy)**: `Lease`, `SendTimeout`, `RetryInitial`, `RetryMax`, and `MaxAttempts` must all be positive, **`SendTimeout` must be strictly less than `Lease`** (preventing lease expiration and duplicate claiming before a slow send times out), and `JitterFraction` must be between `0–1`.
 - **Publishing from Business Logic (One-Line Helper)**: After writing business data inside a writable UOW callback, publish a JSON event using the context-aware helper bound to a default Producer:
 
 ```go

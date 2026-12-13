@@ -35,7 +35,7 @@ def http(url, token=None, body=None, headers=None):
 
 
 def run(output, project, packages, execute):
-    if not re.fullmatch(r"pangolin-(?:m[1-7]|release|realtime|verify)[-a-z0-9]*", project):
+    if not re.fullmatch(r"pangolin-(?:verify|ci|release|realtime|dev|m[1-7])[-a-z0-9]*", project):
         raise ValueError("E2E requires an explicit isolated pangolin-* verification namespace")
     suffix = ".exe" if os.name == "nt" else ""
     query = output / ("m1-query" + suffix)

@@ -1,0 +1,302 @@
+---
+title: API Key 認證（modules/apikey）
+sidebar_label: API Key 認證
+description: 完整教學如何組裝 panGOlin 的 modules/apikey 模組：跨三庫遷移、接進 identity.Pipeline 與 X-API-Key 憑證擷取器、用 Authorizer 套用建立者權限天花板、零停機輪換、即時撤銷鉤子與到期提醒排程。
+---
+
+> **你在架構中的位置**：`外部系統 / CI / Webhook（X-API-Key: pgak_...）→` **`[ modules/apikey（Verifier + 權限天花板 Authorizer）]`** `→ PrincipalService 進入業務 Endpoints`
+>
+> **前置建議**：先閱讀[內建認證模組總覽](overview.md)與[權限與資源政策](../authorization.mdx)。
+
+:::tip[New in v0.3.0]
+`modules/apikey` 與 `modules/apikey/database` 是 **v0.3.0** 新增的系統對系統（S2S）認證模組，100% 純 Go 標準庫實作，支援 **PostgreSQL、MySQL 8.4 與 SQLite**。
+:::
+
+## 為什麼不能讓外部系統拿人類帳號密碼或長效 JWT？
+
+1. **人類帳號通常權限過大**：一旦排程腳本或第三方合作夥伴洩漏憑證，攻擊者就能用那位工程師的全部權限操作系統。
+2. **審計與即時撤銷困難**：外部系統應該有獨立識別（`PrincipalService`，ID 為 `apikey:<id>`），隨時可單獨輪換或撤銷，不影響任何人類員工。
+3. **防止權限偷渡（Privilege Escalation）**：如果只能看書的員工去建立一把 API Key，絕不應該讓他偷塞入 `books.delete` 權限！`modules/apikey` 會在建立當下逐一核對建立者權限，超權立刻回傳 `ErrPermissionEscalation`。
+
+---
+
+## 步驟 1：套用遷移（`4500001_apikey.sql`）並註冊權限定義
+
+先在資料庫遷移加入 `apikeydb.MigrationsFor(dialect.Engine)`，並在 `policy.NewRegistry` 加入 `apikey.RegisterPermissions`（宣告 `apikeys.read` 與 `apikeys.manage`）：
+
+```go title="安裝 API Key 遷移與權限定義 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
+	sources := migration.JoinFS(map[string]fs.FS{
+		"apikey": apikeydb.MigrationsFor(dialect.Engine),
+	})
+	runner, err := migration.New(adminDB, dialect, sources, 4500001, 5000000)
+	if err != nil {
+		return nil, err
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "apikey", Directory: "apikey"},
+	}); err != nil {
+		return nil, err
+	}
+	return policy.NewRegistry(
+		policy.DefinitionProviderFunc(apikey.RegisterPermissions),
+	)
+}
+```
+
+---
+
+## 步驟 2：組裝 `apikey.Service` 並接上 `identity.Pipeline` 與 `Authorizer`
+
+`*apikey.Service` **直接實作了 `security/identity.Verifier`**，而且提供 **`Authorizer(base)`** 包裝器。只需要四個步驟就能完整接入你的 HTTP 服務：
+
+```go title="完整接入 API Key：Store → Service → Pipeline → CredentialExtractor → 權限天花板 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+func wireAPIKeyModule(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	jwtVerifier secid.Verifier,
+	baseAuthz policy.Authorizer,
+) (*apikey.Service, *secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
+	// 1. 建立跨三資料庫 Store
+	store, err := apikeydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	// 2. 建立 API Key Service，並掛上撤銷與到期通知鉤子
+	svc, err := apikey.NewService(apikey.Config{
+		Store: store,
+		OnRevoked: func(ctx context.Context, target scope.ScopeRef, keyID string) {
+			// 例如：通知 modules/realtime 立刻斷開使用該 API Key 的長連線
+			slog.Info("api key revoked", "tenant", target.TenantID, "key_id", keyID)
+		},
+		OnExpiring: func(ctx context.Context, k apikey.APIKey) error {
+			// 例如：發送 Email / Webhook 提醒建立者輪換金鑰
+			slog.Info("api key expiring soon", "key_id", k.ID, "name", k.Name, "expires_at", k.ExpiresAt)
+			return nil
+		},
+	})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	// 3. 把 svc 直接註冊進 identity.Pipeline（可與 JWT Verifier 並存）
+	pipe, err := secid.NewPipeline(jwtVerifier, svc)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	// 4. 定義 X-API-Key 擷取器，與 BearerCredentials 組成嚴格「最多一組憑證」的 OneCredential
+	apiKeyExtractor := func(r *http.Request) (secid.Credential, bool, error) {
+		raw := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if raw == "" {
+			return secid.Credential{}, false, nil
+		}
+		return secid.Credential{Kind: secid.APIKeyKind, Value: raw}, true, nil
+	}
+	creds := transport.OneCredential(transport.BearerCredentials(), apiKeyExtractor)
+
+	// 5. 最關鍵的一行：用 svc.Authorizer 包住原本的 Authorizer！
+	//    - 若當前主體是 API Key（PrincipalService, "apikey:<id>"），只允許呼叫建立時核發的權限；
+	//    - 若當前主體是一般使用者，直接交給 baseAuthz 處理。
+	wrappedAuthz := svc.Authorizer(baseAuthz)
+
+	return svc, pipe, wrappedAuthz, creds, nil
+}
+```
+
+---
+
+## 步驟 3：建立 API Key（建立者權限天花板）
+
+呼叫 `svc.Create` 時，傳入的 `ctx` 必須已綁定可信 Scope，且建立者必須同時持有 `apikeys.manage` 與每一項請求核發的權限。若建立者自己沒有 `books.delete` 卻想開給 Key，框架會立即拒絕並回傳 `ErrPermissionEscalation`：
+
+```go title="建立受限於建立者權限天花板的 API Key ✅"
+package main
+
+import (
+	"context"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.Authorizer) (apikey.IssuedKey, error) {
+	exp := time.Now().UTC().Add(30 * 24 * time.Hour)
+	issued, err := svc.Create(ctx, creatorAuthz, apikey.CreateRequest{
+		Name:        "nightly-erp-sync",
+		Permissions: []string{"books.read"},
+		ExpiresAt:   &exp,
+	})
+	// 注意：issued.Secret（標準格式 <prefix><random>，預設 pgak_<32 Base62>）只在此刻回傳一次，資料庫只存 SHA-256 雜湊！
+	return issued, err
+}
+```
+
+---
+
+## 步驟 3.5：自訂前綴、可調長度與 `platform/settings` 多租戶連動
+
+:::tip[New in v0.7.0]
+自 **v0.7.0** 起，`modules/apikey` 採用業界標準 **`<prefix><random>`** 純 Base62（`[0-9A-Za-z]`）格式，資料庫 `APIKey.Prefix` 改存 `<prefix><random[:8]>` 作為非機密展示前綴（既有舊格式金鑰仍可正常驗證並透過 `Rotate` 零停機升級）。同時透過附加跨三庫遷移 **`4910004_apikey_revoke_reason.sql`** 與 `apikey/database` UOW 交易感知，新增 `RevokeWithReason`（保存 `APIKey.RevokeReason`）、`ListByCreator`（自助查本人或管理員按建立者查詢）、`Config.AllowEmptyName` 與 `Config.Permissions`（自訂讀寫權限碼）。
+:::
+
+- **前綴規則（`ValidatePrefix`）**：預設 `"pgak_"`，可自訂 1–32 ASCII 字元（首字為英數、其餘允許 `[A-Za-z0-9_-]`，例如 `"acme_live_"`、`"sk-acme-"`）。
+- **長度規則（`ValidateSecretLength`）**：設定隨機 Base62 本體字元數，預設 `32`、上限 `128`，下限固定為 **`30`**（扣除 8 碼展示前綴後仍保有 ≥ 128-bit 未暴露熵值）。
+- **多租戶 `platform/settings` 連動**：透過 `apikey.SettingDefinitions()` 註冊 `apikeys.prefix` 與 `apikeys.secret_length`，並將 `*settings.Service` 注入 `apikey.Config.Settings`：
+  - 優先序：`Locked Config > Organization > Enterprise > Tenant > Global > Config > Default`（兩項設定皆啟用 `DisallowUserLayer: true`，防止一般使用者藉 `settings.write.user` 覆寫或降級租戶政策）。
+  - 設定來源故障或鍵未註冊時一律 **fail-closed**，絕不靜默回退預設值。
+  - 租戶變更前綴或長度後，呼叫 `Rotate` 即會以最新政策核發新密鑰，舊密鑰在 `gracePeriod` 內依然有效。
+
+```go title="透過 platform/settings 讓各租戶自訂 API Key 前綴與長度 ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func wireTenantConfigurableAPIKeys(
+	ctx context.Context,
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfgReader config.Reader,
+	tenantAdminAuthz policy.Authorizer,
+) (*apikey.Service, *settings.Service, error) {
+	// 1. 註冊 apikeys.prefix 與 apikeys.secret_length 設定定義，並掛上 Config 轉換器
+	defs, err := apikey.SettingDefinitions()
+	if err != nil {
+		return nil, nil, err
+	}
+	setStore, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	prov, err := settings.WithConfiguration(setStore, cfgReader, apikey.SettingConverters())
+	if err != nil {
+		return nil, nil, err
+	}
+	memCache, err := cache.NewMemory("app", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+	setSvc, err := settings.NewWithOptions(prov, memCache, nil, time.Minute, settings.WithDefinitions(defs...))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 2. 將 setSvc 注入 apikey.Service（若無須多租戶，也可改填 Config.DefaultPrefix / DefaultSecretLength）
+	akStore, err := apikeydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, err
+	}
+	akSvc, err := apikey.NewService(apikey.Config{
+		Store:    akStore,
+		Settings: setSvc,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 3. 租戶管理員於執行期調整該租戶的前綴與長度（不影響其他租戶，且舊金鑰仍有效）
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeyPrefix, json.RawMessage(`"acme_live_"`)); err != nil {
+		return nil, nil, err
+	}
+	if _, err := setSvc.Update(ctx, tenantAdminAuthz, apikey.SettingKeySecretLength, json.RawMessage(`48`)); err != nil {
+		return nil, nil, err
+	}
+	return akSvc, setSvc, nil
+}
+```
+
+---
+
+## 步驟 4：輪換、撤銷與到期提醒排程
+
+```go title="零停機輪換、即時撤銷與到期提醒排程 ✅"
+package main
+
+import (
+	"context"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+// 1. 零停機輪換：立即產生新密鑰，同時保留舊密鑰 2 小時寬限期讓外部系統平滑切換。
+func rotateAPIKey(ctx context.Context, svc *apikey.Service, authz policy.Authorizer, keyID string) (apikey.IssuedKey, error) {
+	return svc.Rotate(ctx, authz, keyID, 2*time.Hour)
+}
+
+// 2. 疑似外洩或不再使用時立即撤銷（同步觸發 OnRevoked 鉤子）。
+func revokeAPIKey(ctx context.Context, svc *apikey.Service, authz policy.Authorizer, keyID string) error {
+	return svc.Revoke(ctx, authz, keyID)
+}
+
+// 3. 背景排程定期掃描 7 天內即將到期的金鑰（每把金鑰透過 expiry_notified_at 防重複通知）。
+func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scope.ScopeRef) error {
+	_, err := svc.NotifyExpiring(ctx, target, 7*24*time.Hour)
+	return err
+}
+```
+
+---
+
+## 常見誤區
+
+- **❌ 誤區：只把 `apiKeySvc` 接進 `identity.Pipeline`，卻忘了用 `apiKeySvc.Authorizer(baseAuthz)` 包住授權器**
+  如果你沒有包裝 `Authorizer`，API Key 雖然能通過認證取得 `PrincipalService`，但底層 `baseAuthz` 不會認識這把 Key 的 `Permissions` 清單而一律拒絕（或若你的授權器未區分主體則會出錯）。請務必同步接上 `svc.Authorizer(baseAuthz)`！
+- **❌ 誤區：在同一個 HTTP 請求同時送 `Authorization: Bearer ...` 又送 `X-API-Key: ...`**
+  `transport.OneCredential` 遵循 fail-closed 原則：同時帶兩組憑證會直接回 `ErrAmbiguousCredential`（401），絕不猜測呼叫端想用哪一組。
+- **❌ 誤區：試圖把明文 Secret 存進日誌或後續列表 API**
+  `APIKey.SecretHash` 與 `PrevSecretHash` 皆標記 `json:"-"`，列表介面只顯示前綴提示（如 `pgak_7xK9mPqR` 或 `acme_live_7xK9mPqR`）供維運辨識。
+
+## 下一步
+
+- 想為 CLI 工具或本機桌面端打造免密碼的 Ed25519 公鑰帶外註冊與挑戰—回應認證？接著閱讀 **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`）](pubkey-auth.md)**。

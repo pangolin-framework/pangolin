@@ -60,11 +60,11 @@ func bootstrapAPIKeySchema(ctx context.Context, adminDB *sql.DB, dialect dbport.
 
 ---
 
-## 步驟 2：組裝 `apikey.Service` 並接上 `identity.Pipeline` 與 `Authorizer`
+## 步驟 2：組裝 `apikey.Service` 並接上 `identity.Pipeline` 與 `NewAuthorizer`
 
-`*apikey.Service` **直接實作了 `security/identity.Verifier`**，而且提供 **`Authorizer(base)`** 包裝器。只需要四個步驟就能完整接入你的 HTTP 服務：
+`*apikey.Service` **直接實作了 `security/identity.Verifier`**，並以 **`NewAuthorizer(apikey.AuthorizerConfig{...})`** 明確分離基礎授權（`Base`）、可選服務政策（`ServicePolicy`）與縮限檢查（`Restrictions`），而建立者權威（`CreatorAuthority`）統一配置於 `apikey.Config`，避免任何具體型別斷言或透明 decorator 造成決策漂移：
 
-```go title="完整接入 API Key：Store → Service → Pipeline → CredentialExtractor → 權限天花板 ✅"
+```go title="完整接入 API Key：Store → Service → Pipeline → CredentialExtractor → NewAuthorizer ✅"
 package main
 
 import (
@@ -88,6 +88,7 @@ func wireAPIKeyModule(
 	dialect dbport.Dialect,
 	jwtVerifier secid.Verifier,
 	baseAuthz policy.Authorizer,
+	restrictions policy.RestrictionChecker,
 ) (*apikey.Service, *secid.Pipeline, policy.Authorizer, transport.CredentialExtractor, error) {
 	// 1. 建立跨三資料庫 Store
 	store, err := apikeydb.NewStore(db, dialect)
@@ -95,9 +96,10 @@ func wireAPIKeyModule(
 		return nil, nil, nil, nil, err
 	}
 
-	// 2. 建立 API Key Service，並掛上撤銷與到期通知鉤子
+	// 2. 建立 API Key Service，顯式宣告 DefaultMode 並掛上撤銷與到期通知鉤子
 	svc, err := apikey.NewService(apikey.Config{
-		Store: store,
+		Store:       store,
+		DefaultMode: apikey.AuthorityModeIndependentService,
 		OnRevoked: func(ctx context.Context, target scope.ScopeRef, keyID string) {
 			// 例如：通知 modules/realtime 立刻斷開使用該 API Key 的長連線
 			slog.Info("api key revoked", "tenant", target.TenantID, "key_id", keyID)
@@ -128,12 +130,113 @@ func wireAPIKeyModule(
 	}
 	creds := transport.OneCredential(transport.BearerCredentials(), apiKeyExtractor)
 
-	// 5. 最關鍵的一行：用 svc.Authorizer 包住原本的 Authorizer！
-	//    - 若當前主體是 API Key（PrincipalService, "apikey:<id>"），只允許呼叫建立時核發的權限；
-	//    - 若當前主體是一般使用者，直接交給 baseAuthz 處理。
-	wrappedAuthz := svc.Authorizer(baseAuthz)
+	// 5. 最關鍵的一步：以 svc.NewAuthorizer 明確組合 Base 與 Restrictions（*policy.GrantAuthorizer 直接實作兩者）！
+	wrappedAuthz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{
+		Base:         baseAuthz,
+		Restrictions: restrictions,
+	})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	return svc, pipe, wrappedAuthz, creds, nil
+}
+```
+
+---
+
+## 步驟 2.5：Creator-bound 即時建立者授權、領域資源政策與背景工作重驗
+
+:::tip[New in v0.8.0]
+自 **v0.8.0** 起，`modules/apikey` 透過跨三庫遷移 **`4920001_apikey_authority_mode.sql`** 明確區分 **`AuthorityModeIndependentService`**（獨立服務憑證；既有舊資料顯式回填至此模式）與 **`AuthorityModeCreatorBound`**（即時建立者授權模式）。啟用 `AuthorityModeCreatorBound` 時，每次 `Verify`、`Authorize`、`Rotate`、`CurrentKey` 與 `Revalidate` 皆強制執行 `KeyValid AND CreatorActiveAndAdmitted AND CreatorCurrentlyAuthorized(permission) AND KeyCeilingContains(permission) AND RestrictionsPermit`；移除建立者原 Allow grant 或停權帳號立刻生效，且缺少必要 provider 時啟動即 fail-closed 拒絕。
+:::
+
+```go title="組裝 Creator-bound API Key、ResourcePolicy 與 Worker 交易內重驗 ✅"
+package main
+
+import (
+	"context"
+	"errors"
+
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func wireCreatorBoundAPIKey(
+	store apikey.Store,
+	idSvc *modid.Service,
+	scopeReg *scope.Registry,
+	ga *policy.GrantAuthorizer,
+) (*apikey.Service, policy.Authorizer, error) {
+	creatorAuth, err := apikey.NewCreatorAuthority(apikey.CreatorAuthorityConfig{
+		Liveness: apikey.PrincipalLivenessFunc(func(ctx context.Context, tenantID string, p scope.PrincipalRef) error {
+			if p.Kind != secid.PrincipalUser {
+				return errors.Join(scope.ErrDenied, apikey.ErrCreatorInactive)
+			}
+			return idSvc.CheckAccountActive(ctx, tenantID, p.ID)
+		}),
+		Membership:  scopeReg,
+		Permissions: ga,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:            store,
+		DefaultMode:      apikey.AuthorityModeCreatorBound,
+		AllowedModes:     []apikey.AuthorityMode{apikey.AuthorityModeCreatorBound, apikey.AuthorityModeIndependentService},
+		CreatorAuthority: creatorAuth,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{
+		Base:         ga,
+		Restrictions: ga,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return svc, authz, nil
+}
+
+// 在領域 Use Case 使用 policy.Require + svc.CurrentKey(ctx) 強制資源所有權（permission 不等同資源授權）。
+func checkDomainResource(ctx context.Context, svc *apikey.Service, authz policy.Authorizer, ownsResource func(userID string) bool) error {
+	return policy.Require(ctx, authz, "deployments.write", func(rCtx context.Context) error {
+		k, err := svc.CurrentKey(rCtx)
+		if err != nil {
+			return err
+		}
+		if !ownsResource(k.Creator.ID) {
+			return scope.ErrDenied
+		}
+		return nil
+	})
+}
+
+// 在可信背景 Worker 的最終 ReadWrite 交易內以非機密 KeyID 重驗並鎖定金鑰列（LockRow: true）。
+func revalidateBeforeActivate(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	svc *apikey.Service,
+	restrictions policy.RestrictionChecker,
+	target scope.ScopeRef,
+	keyID string,
+) error {
+	return mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		_, err := svc.Revalidate(txCtx, apikey.RevalidateRequest{
+			Target:       target,
+			KeyID:        keyID,
+			Permission:   "deployments.write",
+			LockRow:      true,
+			Restrictions: restrictions,
+		})
+		return err
+	})
 }
 ```
 
@@ -235,8 +338,9 @@ func wireTenantConfigurableAPIKeys(
 		return nil, nil, err
 	}
 	akSvc, err := apikey.NewService(apikey.Config{
-		Store:    akStore,
-		Settings: setSvc,
+		Store:       akStore,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Settings:    setSvc,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -290,8 +394,10 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 
 ## 常見誤區
 
-- **❌ 誤區：只把 `apiKeySvc` 接進 `identity.Pipeline`，卻忘了用 `apiKeySvc.Authorizer(baseAuthz)` 包住授權器**
-  如果你沒有包裝 `Authorizer`，API Key 雖然能通過認證取得 `PrincipalService`，但底層 `baseAuthz` 不會認識這把 Key 的 `Permissions` 清單而一律拒絕（或若你的授權器未區分主體則會出錯）。請務必同步接上 `svc.Authorizer(baseAuthz)`！
+- **❌ 誤區：只把 `apiKeySvc` 接進 `identity.Pipeline`，卻忘了用 `apiKeySvc.NewAuthorizer(...)` 包住授權器**
+  如果你沒有透過 `svc.NewAuthorizer(apikey.AuthorizerConfig{Base: ..., Restrictions: ...})` 組合授權器，API Key 雖然能通過認證取得 `PrincipalService`，但底層 `baseAuthz` 不會檢查金鑰的 `Permissions` 上限與模式規則。請務必同步接上 `svc.NewAuthorizer(...)`！
+- **❌ 誤區：以為建立時的 permission ceiling 會自動在建立者被拔權後讓 `independent_service` 金鑰失效**
+  `AuthorityModeIndependentService` 只在建立／輪替當下檢查上限，適合不依附特定人員的系統間憑證；若需要金鑰隨建立者停權、退出 Scope 或拔除 Allow grant 立即失效，請顯式選用 **`AuthorityModeCreatorBound`** 並注入 `CreatorAuthority`。
 - **❌ 誤區：在同一個 HTTP 請求同時送 `Authorization: Bearer ...` 又送 `X-API-Key: ...`**
   `transport.OneCredential` 遵循 fail-closed 原則：同時帶兩組憑證會直接回 `ErrAmbiguousCredential`（401），絕不猜測呼叫端想用哪一組。
 - **❌ 誤區：試圖把明文 Secret 存進日誌或後續列表 API**

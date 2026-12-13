@@ -18,7 +18,7 @@ func TestCheckCLI(t *testing.T) {
 	if err := run([]string{"-root", root}, &output); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(output.String(), "runtime evidence is checked by the M6 gate") {
+	if !strings.Contains(output.String(), "runtime evidence is checked by the verification gate") {
 		t.Fatal(output.String())
 	}
 	for _, args := range [][]string{{"-root", root, "-release"}, {"-bad-flag"}, {"unexpected"}, {"-root", t.TempDir()}, {"-root", root, "-coverage", "missing.out"}} {
@@ -107,6 +107,30 @@ func TestCoverageCLIRejectsIncompleteEvidence(t *testing.T) {
 	write("profile.out", "mode: atomic\n"+strings.Join(rows, "\n")+"\n")
 	if err := checkCoverage(root, profile, io.Discard); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckCoverPkgExclusionsRejectsUnlistedFixture(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module github.com/pangolin-framework/pangolin\n\ngo 1.27.0\n")
+	write("tests/usecases/internal/ucharness/entry.go", "package ucharness\nfunc Helper() int { return 1 }\n")
+	write("tests/coverage/exclusions.json", "{}")
+	if err := checkCoverPkgExclusions(root); err == nil || !strings.Contains(err.Error(), "entry.go") {
+		t.Fatalf("expected unlisted -coverpkg-excluded file error, got %v", err)
+	}
+	write("tests/coverage/exclusions.json", `{"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness/entry.go":"test fixture"}`)
+	if err := checkCoverPkgExclusions(root); err != nil {
+		t.Fatalf("listed fixture rejected: %v", err)
 	}
 }
 

@@ -7,11 +7,14 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/blob"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -37,17 +40,26 @@ type failingMetaStore struct {
 	usageErr  error
 }
 
-func (f failingMetaStore) InsertStaged(ctx context.Context, o blob.Object) error {
+func (f failingMetaStore) ReserveAndInsertUploading(ctx context.Context, o blob.Object, limitBytes int64) error {
+	if f.usageErr != nil {
+		return f.usageErr
+	}
 	if f.insertErr != nil {
 		return f.insertErr
 	}
-	return f.MemoryMetadataStore.InsertStaged(ctx, o)
+	return f.MemoryMetadataStore.ReserveAndInsertUploading(ctx, o, limitBytes)
 }
 func (f failingMetaStore) ListOrphans(ctx context.Context, now time.Time, limit int) ([]blob.Object, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
 	return f.MemoryMetadataStore.ListOrphans(ctx, now, limit)
+}
+func (f failingMetaStore) FinalizeOrphan(ctx context.Context, id string, observedFence *time.Time, now time.Time) (bool, error) {
+	if f.delErr != nil {
+		return false, f.delErr
+	}
+	return f.MemoryMetadataStore.FinalizeOrphan(ctx, id, observedFence, now)
 }
 func (f failingMetaStore) DeleteRecord(ctx context.Context, id string) error {
 	if f.delErr != nil {
@@ -180,7 +192,7 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	if _, err := cpf.Stage(ctx, "x", "text/plain", bytes.NewBufferString("123")); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
-	// Quota error propagation.
+	// Quota error propagation and fail-closed registration without QuotaChecker.
 	regQFail, _ := blob.NewRegistry(memProv, blob.NewMemoryMetadataStore(), blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
 		return 0, boom
 	}))
@@ -191,7 +203,7 @@ func TestBlobMemoryStoreAndErrorBranches(t *testing.T) {
 	}
 	// GC error counting when provider.Delete or store.DeleteRecord fails.
 	gcMeta := blob.NewMemoryMetadataStore()
-	_ = gcMeta.InsertStaged(ctx, blob.Object{ID: "o1", Container: "files", StorageKey: "k1", State: blob.StateDeleting})
+	_ = gcMeta.ReserveAndInsertUploading(ctx, blob.Object{ID: "o1", Container: "files", StorageKey: "k1", State: blob.StateDeleting}, -1)
 	regGCFail, _ := blob.NewRegistry(failingProvider{delErr: boom}, gcMeta)
 	if rep, err := regGCFail.CollectOrphans(ctx, 10); err != nil || rep.Failed != 1 {
 		t.Fatalf("expected Failed=1 on provider delete err, got %+v %v", rep, err)
@@ -293,10 +305,10 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 
 	// BLOB-2b: Quota overflow check (usage + n would overflow int64 if added directly).
 	ovfMeta := blob.NewMemoryMetadataStore()
-	_ = ovfMeta.InsertStaged(ctx, blob.Object{
+	_ = ovfMeta.ReserveAndInsertUploading(ctx, blob.Object{
 		ID: "huge-1", Container: "qovf", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
 		SizeBytes: math.MaxInt64 - 2, State: blob.StateCommitted,
-	})
+	}, -1)
 	regOvf, _ := blob.NewRegistry(blob.NewMemoryProvider(), ovfMeta, blob.WithQuotaChecker(func(context.Context, string, string) (int64, error) {
 		return math.MaxInt64, nil
 	}))
@@ -468,15 +480,15 @@ func TestV051AuditRegressionsBlob(t *testing.T) {
 		}
 	}
 
-	// BLOB-3e: ClaimExpiredStaged returning false (committed concurrently) skips physical delete!
+	// BLOB-3e: ClaimExpiredOrphan returning false (committed concurrently) skips physical delete!
 	commitWonProv := blob.NewMemoryProvider()
 	commitWonMeta := blob.NewMemoryMetadataStore()
 	_ = commitWonProv.Put(ctx, "k-won", bytes.NewBufferString("keep"), 4, "text/plain")
 	// Store object as committed, but fake ListOrphans returning stale snapshot with StateStaged.
-	_ = commitWonMeta.InsertStaged(ctx, blob.Object{
+	_ = commitWonMeta.ReserveAndInsertUploading(ctx, blob.Object{
 		ID: "won1", Container: "files", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
 		StorageKey: "k-won", State: blob.StateCommitted,
-	})
+	}, -1)
 	staleStore := staleOrphanStore{
 		MemoryMetadataStore: commitWonMeta,
 		orphans: []blob.Object{{
@@ -500,6 +512,139 @@ type staleOrphanStore struct {
 
 func (s staleOrphanStore) ListOrphans(context.Context, time.Time, int) ([]blob.Object, error) {
 	return s.orphans, nil
+}
+
+// nonReplaceStore wraps *MemoryMetadataStore without exposing Replace, covering
+// the non-atomic MetadataStore fallback in overwriteStaged and MarkDeletingIfCommitted.
+type nonReplaceStore struct {
+	blob.MetadataStore
+	failCommit bool
+}
+
+func (s nonReplaceStore) Commit(ctx context.Context, id, container, tenantID, scopeKind, scopeID string, committedAt time.Time) (blob.Object, error) {
+	if s.failCommit {
+		return blob.Object{}, blob.ErrStateConflict
+	}
+	return s.MetadataStore.Commit(ctx, id, container, tenantID, scopeKind, scopeID, committedAt)
+}
+
+func TestMemoryStoreFenceAndNonAtomicOverwriteBranches(t *testing.T) {
+	ctx := tenantScope(t, "t1")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	m := blob.NewMemoryMetadataStore()
+
+	// MemoryMetadataStore.MarkDeletingIfCommitted & FinalizeOrphan edge branches.
+	if _, err := m.MarkDeletingIfCommitted(ctx, "missing", "docs", "t1", "tenant", "t1"); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("MarkDeletingIfCommitted missing = %v", err)
+	}
+	if _, err := m.FinalizeOrphan(ctx, " ", nil, now); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("FinalizeOrphan empty = %v", err)
+	}
+	if ok, err := m.FinalizeOrphan(ctx, "missing", nil, now); err != nil || ok {
+		t.Fatalf("FinalizeOrphan missing = %v %v", ok, err)
+	}
+	if err := m.AbandonUpload(ctx, "", "tok", now, now); !errors.Is(err, blob.ErrInvalid) {
+		t.Fatalf("AbandonUpload empty = %v", err)
+	}
+	if err := m.AbandonUpload(ctx, "missing", "tok", now, now); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("AbandonUpload missing = %v", err)
+	}
+
+	lease := now.Add(time.Minute)
+	exp := now.Add(time.Hour)
+	_ = m.ReserveAndInsertUploading(ctx, blob.Object{
+		ID: "s1", Container: "docs", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		LogicalName: "a.txt", StorageKey: "k1", SizeBytes: 2, State: blob.StateUploading,
+		UploadToken: "tok1", UploadLeaseUntil: &lease, CreatedAt: now,
+	}, -1)
+	if _, err := m.MarkDeletingIfCommitted(ctx, "s1", "docs", "t1", "tenant", "t1"); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("MarkDeletingIfCommitted uploading = %v", err)
+	}
+	_ = m.CompleteUpload(ctx, "s1", "tok1", now, exp)
+	_, _ = m.Commit(ctx, "s1", "docs", "t1", "tenant", "t1", now)
+	if err := m.AbandonUpload(ctx, "s1", "tok1", now, lease); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("AbandonUpload committed = %v", err)
+	}
+	if _, err := m.MarkDeletingIfCommitted(ctx, "s1", "docs", "t1", "tenant", "t1"); err != nil {
+		t.Fatalf("MarkDeletingIfCommitted committed = %v", err)
+	}
+	// Extend fence on deleting row, verify nil/mismatched/unexpired FinalizeOrphan returns false, then exact expired succeeds.
+	if err := m.AbandonUpload(ctx, "s1", "tok1", now, lease); err != nil {
+		t.Fatalf("AbandonUpload deleting = %v", err)
+	}
+	if ok, err := m.FinalizeOrphan(ctx, "s1", nil, lease); err != nil || ok {
+		t.Fatalf("FinalizeOrphan nil fence on fenced row = %v %v", ok, err)
+	}
+	wrongFence := lease.Add(-time.Second)
+	if ok, err := m.FinalizeOrphan(ctx, "s1", &wrongFence, lease); err != nil || ok {
+		t.Fatalf("FinalizeOrphan wrong fence = %v %v", ok, err)
+	}
+	if ok, err := m.FinalizeOrphan(ctx, "s1", &lease, now); err != nil || ok {
+		t.Fatalf("FinalizeOrphan unexpired = %v %v", ok, err)
+	}
+	if ok, err := m.FinalizeOrphan(ctx, "s1", &lease, lease); err != nil || !ok {
+		t.Fatalf("FinalizeOrphan exact expired = %v %v", ok, err)
+	}
+
+	// Container.DeleteRecord on fenced deleting tombstone (unexpired -> ErrStateConflict; expired -> deleted).
+	cur := now
+	prov := blob.NewMemoryProvider()
+	regFenced, _ := blob.NewRegistry(prov, m, blob.WithClock(clock.Func(func() time.Time { return cur })))
+	cf, _ := regFenced.Container("docs")
+	_ = m.ReserveAndInsertUploading(ctx, blob.Object{
+		ID: "f1", Container: "docs", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
+		LogicalName: "f.txt", StorageKey: "kf1", SizeBytes: 2, State: blob.StateDeleting,
+		UploadLeaseUntil: &lease, CreatedAt: now,
+	}, -1)
+	if err := cf.DeleteRecord(ctx, "f1"); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("DeleteRecord before fence = %v, want ErrStateConflict", err)
+	}
+	cur = lease
+	if err := cf.DeleteRecord(ctx, "f1"); err != nil {
+		t.Fatalf("DeleteRecord after fence = %v", err)
+	}
+
+	// Non-Replace MetadataStore fallback in overwriteStaged (outside UOW rejected; inside UOW succeeds & handles Commit failure).
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "uow.db"), MaxOpen: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second,
+		MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseMeta := blob.NewMemoryMetadataStore()
+	nrStore := &nonReplaceStore{MetadataStore: baseMeta}
+	regNR, _ := blob.NewRegistry(prov, nrStore, blob.WithClock(clock.Func(func() time.Time { return now })))
+	cnr, _ := regNR.Container("docs")
+	stA, _ := cnr.Stage(ctx, "n.txt", "text/plain", bytes.NewBufferString("v1"))
+	cmA, _ := cnr.Commit(ctx, stA.ID)
+	if _, err := cnr.Overwrite(ctx, cmA.ID, "n.txt", "text/plain", bytes.NewBufferString("v2")); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("non-Replace standalone Overwrite = %v, want ErrStateConflict", err)
+	}
+	stB, _ := cnr.Stage(ctx, "n.txt", "text/plain", bytes.NewBufferString("v2"))
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		rep, err := cnr.OverwriteFromStaged(txCtx, cmA.ID, stB.ID)
+		if err != nil {
+			return err
+		}
+		cmA = rep
+		return nil
+	}); err != nil {
+		t.Fatalf("non-Replace OverwriteFromStaged in UOW = %v", err)
+	}
+	stC, _ := cnr.Stage(ctx, "n.txt", "text/plain", bytes.NewBufferString("v3"))
+	nrStore.failCommit = true
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		_, err := cnr.OverwriteFromStaged(txCtx, cmA.ID, stC.ID)
+		return err
+	}); !errors.Is(err, blob.ErrStateConflict) {
+		t.Fatalf("non-Replace failing Commit in UOW = %v, want ErrStateConflict", err)
+	}
 }
 
 type anyScopeProv struct{ kind string }

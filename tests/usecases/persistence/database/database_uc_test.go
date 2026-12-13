@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS uc_items (
   PRIMARY KEY (tenant_id, scope_kind, scope_id, id),
   UNIQUE (tenant_id, scope_kind, scope_id, code)
 );
+GRANT SELECT,INSERT,UPDATE,DELETE ON uc_items TO pangolin_app,pangolin_worker;
 -- +goose Down
 DROP TABLE IF EXISTS uc_items;`
 	case ucharness.MySQL:
@@ -71,7 +72,7 @@ CREATE TABLE IF NOT EXISTS uc_items (
   deleted_by VARCHAR(128) NULL,
   PRIMARY KEY (tenant_id, scope_kind, scope_id, id),
   UNIQUE KEY uq_uc_items_code (tenant_id, scope_kind, scope_id, code)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 -- +goose Down
 DROP TABLE IF EXISTS uc_items;`
 	default:
@@ -106,7 +107,7 @@ DROP TABLE IF EXISTS uc_items;`
 		{Module: "scope", DependsOn: []string{"tenancy"}, Directory: "scope"},
 		{Module: "uc_items", DependsOn: []string{"scope"}, Directory: "uc_items"},
 	}
-	runner, err := migration.New(env.DB, env.Dialect, migration.JoinFS(sources), 3000001, 4800099)
+	runner, err := migration.New(env.MigrationDB(), env.Dialect, migration.JoinFS(sources), 3000001, 4800099)
 	if err != nil {
 		t.Fatalf("migration.New: %v", err)
 	}
@@ -694,10 +695,13 @@ func TestUC_DB_08_UTCTimestampMicrosecondAndBoolParsing(t *testing.T) {
 		actors := ucharness.NewActors(t, env)
 		ctx := actors.AsUser(t, "t-alpha", "alice")
 
-		env.Observer.Exec(t, `CREATE TABLE IF NOT EXISTS uc_db08_types (id TEXT PRIMARY KEY, ts TEXT NOT NULL, flag INTEGER NOT NULL)`)
+		if env.Engine == ucharness.SQLite {
+			env.Observer.Exec(t, `CREATE TABLE IF NOT EXISTS uc_db08_types (id TEXT PRIMARY KEY, ts TEXT NOT NULL, flag INTEGER NOT NULL)`)
+		}
 		if env.Engine == ucharness.Postgres {
 			env.Observer.Exec(t, `DROP TABLE IF EXISTS uc_db08_types`)
 			env.Observer.Exec(t, `CREATE TABLE uc_db08_types (id TEXT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL, flag BOOLEAN NOT NULL)`)
+			env.Observer.Exec(t, `GRANT SELECT,INSERT,UPDATE,DELETE ON uc_db08_types TO pangolin_app,pangolin_worker`)
 		} else if env.Engine == ucharness.MySQL {
 			env.Observer.Exec(t, `DROP TABLE IF EXISTS uc_db08_types`)
 			env.Observer.Exec(t, "CREATE TABLE uc_db08_types (id VARCHAR(64) PRIMARY KEY, ts DATETIME(6) NOT NULL, flag TINYINT(1) NOT NULL) ENGINE=InnoDB")

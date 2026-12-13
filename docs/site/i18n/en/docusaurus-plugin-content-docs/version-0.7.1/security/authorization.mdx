@@ -1,0 +1,202 @@
+---
+title: Authorization and Resource Policies
+description: Run the full authorization example and master panGOlin's three hard security rules—deny by default, explicit user deny wins, and features never grant permissions—plus two-layer checks for sensitive use cases.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/authorization.go';
+
+> **Where You Are in the Architecture**: `Bound Tenant / Scope →` **`[ Entry Policy (Action Permission Check) → UOW → Resource Policy (Record-Specific Rules) ]`**
+>
+> **Recommended Prerequisite**: Read [Extensible Login](authentication.md) and [Multi-Tenancy & Data Isolation](multi-tenancy.md) first.
+
+**Authentication answers "who are you?", multi-tenancy answers "which boundary do you belong to?", and authorization answers "can you perform this action on this scope or record right now?"**
+
+---
+
+## 1. Run the Complete Authorization Example (No Database Required)
+
+Change into **`pangolin/examples/basics`** in the example repository and run:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./authorization
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./authorization
+```
+
+</TabItem>
+</Tabs>
+
+Expected output (three lines that directly verify panGOlin's three authorization rules):
+
+```text
+read allowed
+write denied
+feature enabled: write denied
+```
+
+Full source code (with step-by-step comments):
+
+<CodeBlock language="go" title="examples/basics/authorization/main.go">{source}</CodeBlock>
+
+> **Tutorial Fixture Note**: `demoIdentity` and `demoAuthority` at the top of the example exist solely so you can practice Permission logic without a database or IdP. In production applications, replace them with verified JWT/Session identities and `tenancy/postgres.Authority`.
+
+---
+
+## 2. Authorization Evaluation Rules: Three Non-Negotiable Security Rules
+
+### Rule 1: Deny by Default — Explicit User Deny Always Wins
+
+The evaluation logic of `policy.Allowed(rules)` is simple and irreversible:
+
+```text
+1. Check if the User layer has policy.Deny ──▶ If yes, immediately return false (even if Role / Tenant / System all Allow!)
+2. Otherwise check User, Roles, Tenant, and System in order for any policy.Allow ──▶ Return true if found
+3. Otherwise ──▶ Return false by default (deny)
+```
+
+All `policy.Rules` must come from a **trusted current authoritative source**—never trust role lists passed in request headers or DTOs.
+
+### Rule 2: Feature Flags and Settings **Never** Grant Permissions
+
+Many systems accidentally introduce the fatal bug `if featureEnabled || hasPermission { allow }`. In panGOlin:
+- **Permission** decides "are you allowed to do this?" (a security question).
+- **Features / Settings** decide "is this feature enabled on the customer's plan / is there enough quota?" (a product and commercial rule).
+- The relationship is **AND**: even if a customer has paid to enable a feature, a user without the `books.write` permission is still denied (as verified by the third output line `feature enabled: write denied`).
+
+### Rule 3: Upper-Level Governance Does Not Automatically Grant Lower-Level Content Access
+
+When the organization module is enabled, an Enterprise governance admin role does **not** automatically gain access to business content inside child Organizations. See [Resource Scopes & Organization Extension](resource-scopes.md) for full owner boundary rules.
+
+---
+
+## 3. How to Check Permissions in Your Own Use Cases
+
+### Approach A: Standard & Resource-Level Checks (`policy.Require`)
+
+```go title="Checking Action Permissions and Resource-Specific Rules in a Use Case ✅"
+// 1. Check action permission only (pass nil as the fourth argument when not depending on a specific record)
+if err := policy.Require(ctx, registry, "books.write", nil); err != nil {
+	return err
+}
+
+// 2. When a decision depends on a specific record (e.g., "only the draft's author may edit"):
+// Load the record inside the UOW, then pass a ResourcePolicy function to evaluate together
+if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Context, b scope.ScopeBinding) error {
+	if draft.AuthorID != b.Principal.ID {
+		return scope.ErrDenied
+	}
+	return nil
+}); err != nil {
+	return err
+}
+```
+
+### Approach B: `application.AuthorizedCommand` for Sensitive Writes (Entrypoint Bypass Protection)
+
+For high-sensitivity writes such as deletions, transfers, or permission changes, checking only in the HTTP handler is not enough—a background job or internal service calling the Application Service directly later might skip the check.
+
+Use **`application.AuthorizedCommand`** to lock "entry check + re-check after opening a new root UOW + Resource Policy + business execution" into one standard flow:
+- Checks permission before entering;
+- Opens a new root UOW, re-verifies the authoritative revision, and **checks permission again**;
+- Returns `nil` only after everything completes and the database transaction commits successfully.
+
+> **Short-UOW Snapshot Semantics**: Every new top-level UOW re-verifies the current qualification revision before acquiring DB resources, closing the window where access is revoked right after `Bind`. Once admitted, a short UOW completes under that snapshot; both `Required` and `RequiresNew` preserve the parent binding and deadline and cannot be used to extend authorization.
+
+---
+
+## 4. Production Deep Dive: Permission Registry, Custom Roles, DB Persistence & Static Checks
+
+:::tip[New in v0.3.0]
+In the earlier example we wrote permission rules by hand. In a real project, you want each module to declare its own permissions, let tenant admins create custom roles from a UI, and catch typoed permission strings in CI. **v0.3.0** ships this entire stack out of the box.
+:::
+
+### Step 1: Declare Permission Hierarchies & Allowed Scopes via `policy.DefinitionProvider`
+
+Declare permission groups and parent-child hierarchies inside each business module. When `Build()` runs at startup, the framework automatically catches duplicate codes, dependency cycles, and child permissions that illegally widen their parent's `AllowedScopeKinds`:
+
+```go title="Declare permission definitions, wire cross-3-DB GrantStore & management HTTP API ✅"
+package main
+
+import (
+	"database/sql"
+	"net/http"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+)
+
+func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
+	// 1. Build an immutable permission registry (also registers built-in permissions.read / permissions.manage)
+	reg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
+		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "Book Management"}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.read",
+					Group:             "books",
+					DisplayName:       "View Books",
+					AllowedScopeKinds: []string{"tenant", "org.organization"},
+				}).
+				Add(policy.PermissionDefinition{
+					Code:              "books.write",
+					Group:             "books",
+					Parent:            "books.read", // Explicit Deny on books.read automatically blocks child books.write too!
+					DisplayName:       "Edit Books",
+					AllowedScopeKinds: []string{"org.organization"},
+				})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 2. Create the cross-3-DB GrantStore for PostgreSQL / MySQL / SQLite (migration 4300001_permissions.sql)
+	store, err := policydb.NewStore(db, dialect)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 3. Create the Manager (optimistic-locked custom role CRUD, static & in-use delete guards, EffectivePermissions)
+	mgr, err := policy.NewManager(store, reg, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// 4. Mount the management HTTP API (auto-wrapped with AdminSecurityHeadersConfig: Cache-Control: no-store)
+	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
+	return reg, mgr, handler, err
+}
+```
+
+### Step 2: Feed `reg.Codes()` to `tools/archguard` to Catch Typoed Permission Strings
+
+One of the easiest bugs to ship is typing `"book.write"` instead of `"books.write"` in a handler—only to discover in production that a button always returns 403. Pass `reg.Codes()` to `archguard.Config.DefinedPermissions` in your project's `archguard_test.go`, and `go test` will statically scan every `policy.Require` and `.Authorize` call and flag typos with `PERMISSION_UNDEFINED`!
+
+### Step 3: v0.7.0 Role Lookups, Batch Holder Counts, Cascade Delete & Custom Admin Permissions
+
+:::tip[New in v0.7.0]
+`v0.7.0` evolves `policy.GrantStore` and `policy.Manager` with zero database migrations (implemented identically in `MemoryGrantStore` and UOW-aware `security/policy/database`):
+:::
+
+- **Name lookup & holder auditing**: `GetRoleByName`, `RoleHolderCounts` (single aggregated query eliminating role-list N+1 queries), `RoleHolders`, and `ListRoleAssignments`.
+- **Atomic cascade delete**: `DeleteRoleCascade` removes all role assignments, role grants, and the role row in one transaction (while still protecting static system roles).
+- **Custom management permission codes**: `policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` lets applications map admin endpoints to their own permission namespace.
+
+## Next Steps
+
+- If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.
+- If you need to partition a single Tenant into separate departments or subsidiaries (Enterprise / Organization) with isolated data, read **[Resource Scopes & Organization Extension](resource-scopes.md)** first.

@@ -52,12 +52,14 @@ func RegisterPermissions(b *policy.DefinitionBuilder) error {
 }
 
 var (
-	ErrInvalid       = snErr{code: "SERIALNUMBER_INVALID", status: http.StatusBadRequest}
-	ErrNotFound      = snErr{code: "SERIALNUMBER_NOT_FOUND", status: http.StatusNotFound}
-	ErrOverflow      = snErr{code: "SERIALNUMBER_OVERFLOW", status: http.StatusConflict}
-	ErrBoundary      = snErr{code: "SERIALNUMBER_UOW_REQUIRED", status: http.StatusInternalServerError}
-	ErrUnknownSource = snErr{code: "SERIALNUMBER_UNKNOWN_SOURCE", status: http.StatusBadRequest}
-	ErrInvalidValue  = snErr{code: "SERIALNUMBER_INVALID_VALUE", status: http.StatusBadRequest}
+	ErrInvalid                = snErr{code: "SERIALNUMBER_INVALID", status: http.StatusBadRequest}
+	ErrNotFound               = snErr{code: "SERIALNUMBER_NOT_FOUND", status: http.StatusNotFound}
+	ErrOverflow               = snErr{code: "SERIALNUMBER_OVERFLOW", status: http.StatusConflict}
+	ErrBoundary               = snErr{code: "SERIALNUMBER_UOW_REQUIRED", status: http.StatusInternalServerError}
+	ErrUnknownSource          = snErr{code: "SERIALNUMBER_UNKNOWN_SOURCE", status: http.StatusBadRequest}
+	ErrInvalidValue           = snErr{code: "SERIALNUMBER_INVALID_VALUE", status: http.StatusBadRequest}
+	ErrConcurrentModification = snErr{code: "SERIALNUMBER_CONCURRENT_MODIFICATION", status: http.StatusConflict}
+	ErrCorruptDefinition      = snErr{code: "SERIALNUMBER_CORRUPT_DEFINITION", status: http.StatusInternalServerError}
 )
 
 type snErr struct {
@@ -212,6 +214,11 @@ func (s *Segment) UnmarshalJSON(data []byte) error {
 		}
 		k := keyTok.(string)
 		canon := canonicalSegmentKey(k)
+		switch canon {
+		case "type", "value", "format", "source", "inkey", "kind", "symbols":
+		default:
+			return fmt.Errorf("%w: unknown segment key %q", ErrInvalid, k)
+		}
 		if _, dup := fields[canon]; dup {
 			return fmt.Errorf("%w: duplicate segment key %q", ErrInvalid, k)
 		}

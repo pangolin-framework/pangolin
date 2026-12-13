@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
@@ -544,14 +545,60 @@ func (s *Store) CreateKey(ctx context.Context, key pubkeyauth.Key) error {
 	return err
 }
 
+func (s *Store) getKeyWith(ctx context.Context, exec queryExec, keyID string) (pubkeyauth.Key, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("SELECT %s FROM %s WHERE id = %s", keyCols, s.keysTable(), d.Placeholder(1))
+	return scanKey(exec.queryRow(ctx, q, keyID))
+}
+
+func (s *Store) getKeyForUpdateWith(ctx context.Context, exec queryExec, keyID string) (pubkeyauth.Key, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("SELECT %s FROM %s WHERE id = %s", keyCols, s.keysTable(), d.Placeholder(1))
+	if d.Engine != dbport.EngineSQLite {
+		q += " FOR UPDATE"
+	}
+	return scanKey(exec.queryRow(ctx, q, keyID))
+}
+
 func (s *Store) GetKey(ctx context.Context, keyID string) (pubkeyauth.Key, error) {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return pubkeyauth.Key{}, err
 	}
+	return s.getKeyWith(ctx, exec, keyID)
+}
+
+func (s *Store) withWriteTx(ctx context.Context, fn func(exec queryExec) error) error {
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	if inUOW {
+		if err := uow.Check(ctx, true); err != nil {
+			return err
+		}
+		return fn(exec)
+	}
+	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic key/challenge state transition outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(stdExec{db: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) deleteUnusedChallengesWith(ctx context.Context, exec queryExec, keyID string) error {
 	d := s.Dialect.Effective()
-	q := fmt.Sprintf("SELECT %s FROM %s WHERE id = %s", keyCols, s.keysTable(), d.Placeholder(1))
-	return scanKey(exec.queryRow(ctx, q, keyID))
+	q := fmt.Sprintf(
+		"DELETE FROM %s WHERE key_id = %s AND used = %s",
+		s.challengesTable(), d.Placeholder(1), d.Placeholder(2),
+	)
+	_, err := exec.exec(ctx, q, keyID, boolParam(d, false))
+	return err
 }
 
 func (s *Store) ListKeys(ctx context.Context, target scope.ScopeRef, owner scope.PrincipalRef) ([]pubkeyauth.Key, error) {
@@ -581,33 +628,40 @@ func (s *Store) ListKeys(ctx context.Context, target scope.ScopeRef, owner scope
 }
 
 func (s *Store) RotateKey(ctx context.Context, keyID, expectedFingerprint string, newPub []byte, newFingerprint string, now time.Time) (pubkeyauth.Key, error) {
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return pubkeyauth.Key{}, err
-	}
-	d := s.Dialect.Effective()
-	q := fmt.Sprintf(
-		"UPDATE %s SET public_key_b64 = %s, fingerprint = %s, updated_at = %s WHERE id = %s AND fingerprint = %s AND revoked = %s",
-		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
-	)
-	n, err := exec.exec(ctx, q,
-		base64.RawStdEncoding.EncodeToString(newPub), newFingerprint,
-		dbport.TimestampParam(d, now), keyID, expectedFingerprint, boolParam(d, false),
-	)
-	if err != nil {
-		return pubkeyauth.Key{}, err
-	}
-	if n != 1 {
-		cur, err := s.GetKey(ctx, keyID)
+	var rotated pubkeyauth.Key
+	err := s.withWriteTx(ctx, func(exec queryExec) error {
+		d := s.Dialect.Effective()
+		q := fmt.Sprintf(
+			"UPDATE %s SET public_key_b64 = %s, fingerprint = %s, updated_at = %s WHERE id = %s AND fingerprint = %s AND revoked = %s",
+			s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		)
+		n, err := exec.exec(ctx, q,
+			base64.RawStdEncoding.EncodeToString(newPub), newFingerprint,
+			dbport.TimestampParam(d, now), keyID, expectedFingerprint, boolParam(d, false),
+		)
 		if err != nil {
-			return pubkeyauth.Key{}, err
+			return err
 		}
-		if cur.Revoked {
-			return pubkeyauth.Key{}, pubkeyauth.ErrRevoked
+		if n != 1 {
+			cur, err := s.getKeyWith(ctx, exec, keyID)
+			if err != nil {
+				return err
+			}
+			if cur.Revoked {
+				return pubkeyauth.ErrRevoked
+			}
+			return pubkeyauth.ErrConflict
 		}
-		return pubkeyauth.Key{}, pubkeyauth.ErrConflict
+		if err := s.deleteUnusedChallengesWith(ctx, exec, keyID); err != nil {
+			return err
+		}
+		rotated, err = s.getKeyWith(ctx, exec, keyID)
+		return err
+	})
+	if err != nil {
+		return pubkeyauth.Key{}, err
 	}
-	return s.GetKey(ctx, keyID)
+	return rotated, nil
 }
 
 func (s *Store) RevokeKey(ctx context.Context, target scope.ScopeRef, keyID string, now time.Time) error {
@@ -615,32 +669,30 @@ func (s *Store) RevokeKey(ctx context.Context, target scope.ScopeRef, keyID stri
 }
 
 func (s *Store) RevokeKeyWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, now time.Time) error {
-	exec, _, err := s.resolveExec(ctx)
-	if err != nil {
-		return err
-	}
-	d := s.Dialect.Effective()
-	ts := dbport.TimestampParam(d, now)
-	// Place revoke_reason before revoked so MySQL's left-to-right SET evaluation
-	// reads the pre-update revoked flag identically to PostgreSQL and SQLite.
-	q := fmt.Sprintf(
-		"UPDATE %s SET revoke_reason = CASE WHEN revoked = %s THEN %s ELSE revoke_reason END, revoked_at = COALESCE(revoked_at, %s), revoked = %s, updated_at = %s WHERE id = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
-		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
-	)
-	n, err := exec.exec(ctx, q, boolParam(d, false), reason, ts, boolParam(d, true), ts, keyID, target.TenantID, target.Kind, target.ID)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		k, err := s.GetKey(ctx, keyID)
+	return s.withWriteTx(ctx, func(exec queryExec) error {
+		d := s.Dialect.Effective()
+		ts := dbport.TimestampParam(d, now)
+		// Place revoke_reason before revoked so MySQL's left-to-right SET evaluation
+		// reads the pre-update revoked flag identically to PostgreSQL and SQLite.
+		q := fmt.Sprintf(
+			"UPDATE %s SET revoke_reason = CASE WHEN revoked = %s THEN %s ELSE revoke_reason END, revoked_at = COALESCE(revoked_at, %s), revoked = %s, updated_at = %s WHERE id = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+			s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+		)
+		n, err := exec.exec(ctx, q, boolParam(d, false), reason, ts, boolParam(d, true), ts, keyID, target.TenantID, target.Kind, target.ID)
 		if err != nil {
 			return err
 		}
-		if k.Scope != target {
-			return pubkeyauth.ErrNotFound
+		if n == 0 {
+			k, err := s.getKeyWith(ctx, exec, keyID)
+			if err != nil {
+				return err
+			}
+			if k.Scope != target {
+				return pubkeyauth.ErrNotFound
+			}
 		}
-	}
-	return nil
+		return s.deleteUnusedChallengesWith(ctx, exec, keyID)
+	})
 }
 
 func (s *Store) CreateChallenge(ctx context.Context, ch pubkeyauth.Challenge) error {
@@ -657,35 +709,56 @@ func (s *Store) CreateChallenge(ctx context.Context, ch pubkeyauth.Challenge) er
 	return err
 }
 
-func (s *Store) ConsumeChallenge(ctx context.Context, keyID, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
-	exec, inUOW, err := s.resolveExec(ctx)
+// ConsumeChallenge atomically verifies that keyID is still unrevoked and
+// matches expectedFingerprint in the same transaction that consumes the
+// single-use challenge, preventing revoke/rotate TOCTOU races.
+func (s *Store) ConsumeChallenge(ctx context.Context, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+	if strings.TrimSpace(keyID) == "" || strings.TrimSpace(expectedFingerprint) == "" || strings.TrimSpace(challenge) == "" {
+		return pubkeyauth.Challenge{}, pubkeyauth.ErrInvalid
+	}
+	var ch pubkeyauth.Challenge
+	err := s.withWriteTx(ctx, func(exec queryExec) error {
+		var runErr error
+		ch, runErr = s.consumeChallengeWith(ctx, exec, keyID, expectedFingerprint, challenge, now)
+		return runErr
+	})
 	if err != nil {
-		return pubkeyauth.Challenge{}, err
-	}
-	if inUOW {
-		if err := uow.Check(ctx, true); err != nil {
-			return pubkeyauth.Challenge{}, err
-		}
-		return s.consumeChallengeWith(ctx, exec, keyID, challenge, now)
-	}
-	//archguard:allow-raw-sql reason=infrastructure pubkeyauth atomic single-use challenge consumption outside business UOW
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return pubkeyauth.Challenge{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	ch, err := s.consumeChallengeWith(ctx, stdExec{db: tx}, keyID, challenge, now)
-	if err != nil {
-		return pubkeyauth.Challenge{}, err
-	}
-	if err := tx.Commit(); err != nil {
 		return pubkeyauth.Challenge{}, err
 	}
 	return ch, nil
 }
 
-func (s *Store) consumeChallengeWith(ctx context.Context, exec queryExec, keyID, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
+func (s *Store) consumeChallengeWith(ctx context.Context, exec queryExec, keyID, expectedFingerprint, challenge string, now time.Time) (pubkeyauth.Challenge, error) {
 	d := s.Dialect.Effective()
+	// Lock and validate key state FIRST (strict keys -> challenges lock order
+	// matching RotateKey/RevokeKeyWithReason) so concurrent revoke or rotation
+	// linearizes cleanly before challenge consumption.
+	updKey := fmt.Sprintf(
+		"UPDATE %s SET last_used_at = %s WHERE id = %s AND revoked = %s AND fingerprint = %s",
+		s.keysTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	keyUpdated, err := exec.exec(ctx, updKey, dbport.TimestampParam(d, now), keyID, boolParam(d, false), expectedFingerprint)
+	if err != nil {
+		return pubkeyauth.Challenge{}, err
+	}
+	if keyUpdated != 1 {
+		// Use a locking current read (FOR UPDATE) on PostgreSQL/MySQL so REPEATABLE READ
+		// never sees a stale MVCC snapshot after concurrent revocation or key rotation.
+		cur, err := s.getKeyForUpdateWith(ctx, exec, keyID)
+		if err != nil {
+			return pubkeyauth.Challenge{}, err
+		}
+		if cur.Revoked {
+			return pubkeyauth.Challenge{}, pubkeyauth.ErrRevoked
+		}
+		if cur.Fingerprint != expectedFingerprint {
+			return pubkeyauth.Challenge{}, pubkeyauth.ErrInvalidSig
+		}
+		// Under MySQL clientFoundRows=false, an UPDATE whose last_used_at matches
+		// the stored value reports 0 affected rows while still holding the InnoDB
+		// row lock; cur was verified active and fingerprint-matched above.
+	}
+
 	selSQL := fmt.Sprintf(
 		"SELECT expires_at, used FROM %s WHERE key_id = %s AND nonce = %s",
 		s.challengesTable(), d.Placeholder(1), d.Placeholder(2),
@@ -724,13 +797,6 @@ func (s *Store) consumeChallengeWith(ctx context.Context, exec queryExec, keyID,
 	}
 	if n != 1 {
 		return pubkeyauth.Challenge{}, pubkeyauth.ErrReplayDetected
-	}
-	updKey := fmt.Sprintf(
-		"UPDATE %s SET last_used_at = %s WHERE id = %s",
-		s.keysTable(), d.Placeholder(1), d.Placeholder(2),
-	)
-	if _, err := exec.exec(ctx, updKey, dbport.TimestampParam(d, now), keyID); err != nil {
-		return pubkeyauth.Challenge{}, err
 	}
 	return pubkeyauth.Challenge{
 		KeyID:     keyID,

@@ -22,7 +22,7 @@ func run(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("check", flag.ContinueOnError)
 	flags.SetOutput(out)
 	root := flags.String("root", ".", "repository root")
-	release := flags.Bool("release", false, "reject static-only release certification; use the same-commit M6 evidence gate")
+	release := flags.Bool("release", false, "reject static-only release certification; use the same-commit verification gate")
 	profile := flags.String("coverage", "", "single atomic profile from this source/platform/build")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -33,29 +33,63 @@ func run(args []string, out io.Writer) error {
 	if err := quality.CheckRepository(*root, *release); err != nil {
 		return err
 	}
+	if err := checkCoverPkgExclusions(*root); err != nil {
+		return err
+	}
 	if *profile != "" {
 		if err := checkCoverage(*root, *profile, out); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintln(out, "M0 inventory valid: 95 requirements, 95 planned case groups, 95 unique deliveries; runtime evidence is checked by the M6 gate")
+	_, err := fmt.Fprintln(out, "Contract inventory valid: 104 requirements, 104 planned case groups, 104 unique deliveries; runtime evidence is checked by the verification gate")
 	return err
 }
 
-func checkCoverage(root, profile string, out io.Writer) error {
+func excludedFromCoverPkg(file string) bool {
+	index := strings.LastIndex(file, "/")
+	if index < 0 {
+		return false
+	}
+	pkg := file[:index]
+	return strings.Contains(pkg, "/internal/testkit/") ||
+		strings.HasSuffix(pkg, "/internal/testkit") ||
+		strings.Contains(pkg, "/infrastructure/internal/") ||
+		strings.HasSuffix(pkg, "/infrastructure/internal") ||
+		strings.Contains(pkg, "/tests/usecases/") ||
+		strings.HasSuffix(pkg, "/tests/usecases")
+}
+
+func loadSourceInventory(root string) ([]string, error) {
 	data, err := trackedPackageInventory(root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exclusionData, err := os.ReadFile(filepath.Join(root, "tests", "coverage", "exclusions.json"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var exclusions map[string]string
 	if err := json.Unmarshal(exclusionData, &exclusions); err != nil {
+		return nil, err
+	}
+	return quality.SourceInventory(bytes.NewReader(data), exclusions)
+}
+
+func checkCoverPkgExclusions(root string) error {
+	files, err := loadSourceInventory(root)
+	if err != nil {
 		return err
 	}
-	files, err := quality.SourceInventory(bytes.NewReader(data), exclusions)
+	for _, file := range files {
+		if excludedFromCoverPkg(file) {
+			return fmt.Errorf("executable file %s is excluded from -coverpkg and must be listed in tests/coverage/exclusions.json", file)
+		}
+	}
+	return nil
+}
+
+func checkCoverage(root, profile string, out io.Writer) error {
+	files, err := loadSourceInventory(root)
 	if err != nil {
 		return err
 	}
@@ -77,7 +111,7 @@ func checkCoverage(root, profile string, out io.Writer) error {
 	const module = "github.com/pangolin-framework/pangolin/"
 	for pkg, counts := range coverage.Packages {
 		path := strings.TrimPrefix(pkg, module)
-		for _, key := range []string{"kernel", "persistence/uow", "persistence/postgres", "persistence/database", "persistence/mysql", "persistence/sqlite", "security", "tenancy", "events", "platform/audit", "modules/organization", "modules/realtime"} {
+		for _, key := range []string{"kernel", "persistence/uow", "persistence/postgres", "persistence/database", "persistence/mysql", "persistence/sqlite", "security", "tenancy", "events", "events/nats", "platform/audit", "modules/organization", "modules/realtime"} {
 			if (path == key || strings.HasPrefix(path, key+"/")) && !counts.Pass() {
 				return fmt.Errorf("critical package %s is below 90%%", pkg)
 			}

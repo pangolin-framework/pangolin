@@ -5305,7 +5305,7 @@
           "assertion_ref": "A100.expected",
           "status": "pending",
           "evidence": "artifacts/{commit}/{profile}/A100/commit-unknown/",
-          "test": "github.com/pangolin-framework/pangolin/tests/m7:TestA100CommitUnknown"
+          "test": "github.com/pangolin-framework/pangolin/tests/integration/realtime:TestA100CommitUnknown"
         }
       ]
     },
@@ -5365,7 +5365,7 @@
           "assertion_ref": "A101.expected",
           "status": "pending",
           "evidence": "artifacts/{commit}/{profile}/A101/unknown-reconcile/",
-          "test": "github.com/pangolin-framework/pangolin/tests/m7:TestA101UnknownReconcile"
+          "test": "github.com/pangolin-framework/pangolin/tests/integration/realtime:TestA101UnknownReconcile"
         }
       ]
     },
@@ -5409,7 +5409,7 @@
           "assertion_ref": "A102.expected",
           "status": "pending",
           "evidence": "artifacts/{commit}/{profile}/A102/node-restart/",
-          "test": "github.com/pangolin-framework/pangolin/tests/m7:TestA102NodeRestart"
+          "test": "github.com/pangolin-framework/pangolin/tests/integration/realtime:TestA102NodeRestart"
         },
         {
           "id": "A102/no-client-ack",
@@ -5417,7 +5417,7 @@
           "assertion_ref": "A102.expected",
           "status": "pending",
           "evidence": "artifacts/{commit}/{profile}/A102/no-client-ack/",
-          "test": "github.com/pangolin-framework/pangolin/tests/m7:TestA102NoClientAck"
+          "test": "github.com/pangolin-framework/pangolin/tests/integration/realtime:TestA102NoClientAck"
         }
       ]
     },
@@ -5546,7 +5546,7 @@
           "assertion_ref": "A104.expected",
           "status": "pending",
           "evidence": "artifacts/{commit}/{profile}/A104/legacy-off/",
-          "test": "github.com/pangolin-framework/pangolin/tests/m7:TestA104LegacyOff"
+          "test": "github.com/pangolin-framework/pangolin/tests/integration/realtime:TestA104LegacyOff"
         },
         {
           "id": "A104/cumulative-gates",

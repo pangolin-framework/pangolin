@@ -8,4 +8,4 @@
 
 `CheckCompatibility` 只讀版本範圍，不執行遷移，供 API Ready 前使用。遷移預設向前修復，不能以啟動 API 自動升級。`ScopeMigrations` 提供中立 `pangolin.resource_scopes` catalog，tenant-only 應用不載入組織 schema。
 
-驗證：`go test ./persistence/migration` 及 `go test -tags=integration ./tests/m3`；雙部署與中斷復原必須使用真實 PostgreSQL，單純 SQL 字串測試不代表資料庫驗收完成。
+驗證：`go test ./persistence/migration` 及 `go test -tags=integration ./tests/integration/isolation`；雙部署與中斷復原必須使用真實 PostgreSQL，單純 SQL 字串測試不代表資料庫驗收完成。

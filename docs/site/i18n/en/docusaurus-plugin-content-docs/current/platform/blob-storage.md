@@ -3,17 +3,17 @@ title: Blob Containers, Usage & Quotas
 description: Typed Blob Containers, default fallback providers, two-phase Stage/Commit uploads, orphan GC, usage tracking, edition quotas, and the isolated S3 sub-module.
 ---
 
-:::tip[New in v0.4.0]
-`v0.4.0` introduces `platform/blob`, `platform/blob/local`, cross-3-DB `platform/blob/database` (migration `4700003_blob.sql`), and the independent Go sub-module `platform/blob/s3`.
+:::tip[New in v0.4.0 · Hardened in v0.8.0]
+`v0.4.0` introduces `platform/blob`, `platform/blob/local`, cross-3-DB `platform/blob/database` (migration `4700003_blob.sql`), and the independent Go sub-module `platform/blob/s3`. `v0.8.0` adds hard-quota ledger migration `4920002_blob_quota.sql`, upload-lease migration `4920003_blob_upload_lease.sql`, `DefaultMaxObjectBytes` (64 MiB default per-object cap), `StateUploading` lease fencing, active-UOW fail-closed guards on `Stage`/`Overwrite`, and transactional `OverwriteFromStaged`.
 :::
 
 ## Typed Blob Containers & Two-Phase Uploads
 
-Each Blob Container binds its own storage Provider (Local, S3, or fallback default), multi-tenant isolation mode, per-object size limit, and optional Edition quota feature:
+Each Blob Container binds its own storage Provider (Local, S3, or fallback default), multi-tenant isolation mode, per-object size limit (defaulting to `blob.DefaultMaxObjectBytes = 64 MiB`), and optional Edition quota feature (declaring `QuotaFeature` requires `WithQuotaChecker` on `NewRegistry`):
 
-1. **`Stage` (Phase 1)**: validates scope, object size, and tenant quota (`committed + staged + size <= limit`), streams bytes to physical storage while computing SHA-256, and writes a `staged` metadata record with `StagingTTL`.
+1. **`Stage` (Phase 1 — MUST run outside `uow.Within`)**: validates scope and per-object size limit while computing SHA-256, atomically reserves tenant quota (`committed + staged + uploading + size <= limit`) in `pangolin_blob.quotas` / `pangolin_blob_quotas` and writes a leased `uploading` row first, uploads bytes to physical storage, and atomically CAS-promotes `uploading → staged` under `UploadToken` fencing (the lease is a hard lease: an expired upload can never be promoted, and cleanup always verifies `UploadToken` ownership through `AbandonUpload` before calling `Provider.Delete` so already-committed bytes are never removed on ambiguous outcomes). `Stage` cancels `Provider.Put` once it can no longer confirm its lease; failed, cancelled and GC-reclaimed uploads keep a late-write fence tombstone one `UploadLease` long, and GC deletes the key again after the fence and finalizes the tombstone via `FinalizeOrphan` only if the fence was not concurrently extended (`MarkDeleting` also rejects active `uploading` leases). Calling `Stage` or `Overwrite` inside an active UOW fails closed; use `Stage` outside the UOW followed by `OverwriteFromStaged` inside the UOW.
 2. **`Commit` (Phase 2)**: runs inside `uow.Within`, joining the active DB transaction to transition `staged → committed`; rolled-back transactions never expose staged files.
-3. **`CollectOrphans` (Background GC)**: removes expired staged uploads and `MarkDeleting` blobs from physical storage and metadata, reclaiming quota cleanly.
+3. **`CollectOrphans` (Background GC)**: removes expired `uploading` (past `UploadLease`), expired `staged` (past `StagingTTL`), and `MarkDeleting` blobs from physical storage and metadata, reclaiming quota cleanly.
 
 ```go
 package example

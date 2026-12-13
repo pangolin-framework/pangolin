@@ -197,14 +197,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 			http.Error(w, "invalid body", http.StatusBadRequest)
 			return
 		}
-		tokens, acc, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
+		created, err := oidcSvc.CompleteUnboundCreate(r.Context(), req.TenantID, req.LinkTicket, req.Username, r.RemoteAddr, r.UserAgent())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"account": acc, "tokens": tokens})
+		_ = json.NewEncoder(w).Encode(created)
 	})
 
 	// 4. 未紐付け選択肢 B：「認証済みの現在アカウント」へ紐付け（ボディの account_id を決して信頼しない！）
@@ -244,7 +244,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **社内閉域網 IdP と自己署名 CA TLS**：`Config.AllowPrivateNetworks`（RFC1918／ULA／CGNAT の HTTPS を許可しつつ loopback と `169.254.169.254`／`fe80::/10` メタデータ SSRF を遮断）、`Config.AllowLoopback`（テスト用 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify`、`Config.HTTPClientForProvider`。
 - **エンタープライズ認可ゲートと登録ポリシー**：`ProviderConfig.AllowedGroups`（不一致時は `ErrGroupNotAllowed`）および `ProviderConfig.RegistrationMode`（`""` 既定／`"auto"`／`"approval"`／`"disabled"` で `ErrRegistrationDisabled`）。
 - **差し替え可能 `Config.StateStore`**：短命な `AuthState` と `LinkTicket` を `StateStore` インターフェースへ抽象化（既定は上限付きメモリ実装）し、マルチレプリカ環境での Redis／DB 共有に対応。
-- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。
+- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。さらに各 `ExternalLink` は不変の `LinkID`（マイグレーション `4920009_oidc_link_id.sql`）とインスタンス単位の `ExternalLink.RoleOrigin()` を持ち、`RoleStore` の有無にかかわらずコールバックと連携解除の双方が完全な `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` でフェンシングされ、解除後の再連携（別アカウント／同一アカウント ABA）による古いコールバックのトークン発行や誤削除を防止します。
 
 ---
 
@@ -255,7 +255,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **❌ 落とし穴：複数レプリカ構成で `/auth/oidc/` のスティッキーセッションを忘れる**
   `BeginAuth` の短命 `state` と `LinkTicket` はメモリ上に保持されます。複数インスタンス構成ではリバースプロキシで `/auth/oidc/` に短時間の session affinity を設定してください。
 - **❌ 落とし穴：Provider の他項目を更新する際に `ClientSecret` を空にして秘密が消えるのではと心配する**
-  既存 Provider に対して `ClientSecret == ""` で `UpsertProvider` を呼んだ場合、DB 内の既存 `ClientSecretEnc` が自動で保持されます。
+  既存 Provider に対して `ClientSecret == ""` で `UpsertProvider` を呼んだ場合、DB 内の既存 `ClientSecretEnc` が自動で保持されます。既存 Provider を更新するときは、読み取った `Revision` と `Incarnation` をそのまま返送してください。その間に他の管理者が変更した場合（または削除・再作成された場合）は `ErrConflict` が返るため、再読み込みしてから判断します。
 
 ## 次のステップ
 

@@ -48,7 +48,7 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 `platform/lock` 定義中立 `Locker` 與 `Lease` 介面，每次搶鎖回傳嚴格遞增的 `FencingToken()` 供下游儲存拒絕過期持有者，並提供 `AcquireWait` 與 `StartAutoRenew`：
 
 - 單機開發與測試：`lock.NewMemory()`
-- PostgreSQL 環境：`platform/lock/postgres`（每條 Lease 獨占一條 `*sql.Conn` 執行 `pg_try_advisory_lock`，支援選用 `TableFencing` 跨實例單調遞增序號）
+- PostgreSQL 環境：`platform/lock/postgres`（每條 Lease 獨占一條 `*sql.Conn` 執行 `pg_try_advisory_lock`；預設 `FencingToken()` 僅為單實例原子遞增，**跨實例／重啟防過期寫入必須注入 `postgres.WithFencingSource(postgres.TableFencing(...))`**）
 - Redis 多實例：`platform/cache/redis`（單一 Lua 腳本原子搶鎖＋遞增 Fencing Token，搭配 Cluster Hash Tag）
 
 ```go

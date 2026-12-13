@@ -295,7 +295,7 @@ func TestStoreSQLHelpersFKMappingAndMigrations4800025(t *testing.T) {
 	if strings.Contains(mysqlStore.assignRoleSQL(dbport.MySQLDialect), "IGNORE") {
 		t.Fatalf("MySQL assignRoleSQL must not use INSERT IGNORE")
 	}
-	if !strings.Contains(pgStore.assignRoleSQL(dbport.PostgresDialect), "ON CONFLICT (tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id) DO NOTHING") {
+	if !strings.Contains(pgStore.assignRoleSQL(dbport.PostgresDialect), "ON CONFLICT (tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin) DO NOTHING") {
 		t.Fatalf("expected targeted ON CONFLICT DO NOTHING on PG/SQLite")
 	}
 

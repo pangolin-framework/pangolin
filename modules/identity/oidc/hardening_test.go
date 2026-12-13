@@ -41,11 +41,11 @@ type failingOIDCStore struct {
 	getLinkErr error
 }
 
-func (f *failingOIDCStore) GetLink(ctx context.Context, tenantID, providerID, subject string) (oidc.ExternalLink, error) {
+func (f *failingOIDCStore) GetLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) (oidc.ExternalLink, error) {
 	if f.getLinkErr != nil {
 		return oidc.ExternalLink{}, f.getLinkErr
 	}
-	return f.Store.GetLink(ctx, tenantID, providerID, subject)
+	return f.Store.GetLink(ctx, tenantID, providerID, generation, subject)
 }
 
 type mockOIDCEnv struct {
@@ -277,7 +277,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		t.Fatal(err)
 	}
 
-	prov, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	prov, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "idp1",
 		Name:         "IdP One",
@@ -288,12 +288,12 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		Scopes:       []string{"email"}, // missing openid -> auto-prepended!
 		GroupRoleMap: map[string]string{"eng": "role-eng", "admins": "role-admin"},
 		Enabled:      true,
-	})
+	}))
 	if err != nil || !slices.Contains(prov.Scopes, "openid") {
 		t.Fatalf("UpsertProvider = (%+v, %v)", prov, err)
 	}
 	// Updating provider without ClientSecret preserves existing ClientSecretEnc (Medium #21 atomic upsert).
-	prov2, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	prov2, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID:     "t1",
 		ID:           "idp1",
 		Name:         "IdP One Updated",
@@ -302,7 +302,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		RedirectURL:  "https://app.test/callback",
 		GroupRoleMap: map[string]string{"eng": "role-eng", "admins": "role-admin"},
 		Enabled:      true,
-	})
+	}))
 	if err != nil || prov2.Name != "IdP One Updated" {
 		t.Fatalf("UpsertProvider update = (%+v, %v)", prov2, err)
 	}
@@ -387,7 +387,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	if _, err := oidcSvc.CompleteUnboundBind(bobCtx, "t1", cbSusp.LinkTicket, bob.ID, "1.1.1.1", "ua"); !errors.Is(err, modid.ErrAccountSuspended) {
 		t.Fatalf("suspended CompleteUnboundBind = %v, want ErrAccountSuspended", err)
 	}
-	if _, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-susp-bind"); !errors.Is(err, oidc.ErrLinkNotFound) {
+	if _, err := dbStore.GetLink(ctx, "t1", "idp1", 1, "sub-susp-bind"); !errors.Is(err, oidc.ErrLinkNotFound) {
 		t.Fatalf("link must NOT be created for suspended account, got %v", err)
 	}
 	t1Ref := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
@@ -405,20 +405,20 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	cbDisCreate, _ := oidcSvc.HandleCallback(ctx, "t1", "idp1", st2.State, "code", "1.1.1.1", "ua")
 
 	prov2.Enabled = false
-	if _, err := oidcSvc.UpsertProvider(ctx, prov2); err != nil {
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := oidcSvc.CompleteUnboundBind(bobCtx, "t1", cbDisBind.LinkTicket, bob.ID, "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
 		t.Fatalf("disabled CompleteUnboundBind = %v, want ErrProviderDisabled", err)
 	}
-	if _, _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cbDisCreate.LinkTicket, "newu", "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
+	if _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cbDisCreate.LinkTicket, "newu", "1.1.1.1", "ua"); !errors.Is(err, oidc.ErrProviderDisabled) {
 		t.Fatalf("disabled CompleteUnboundCreate = %v, want ErrProviderDisabled", err)
 	}
 	if _, err := oidcSvc.BeginAuth(ctx, "t1", "idp1"); !errors.Is(err, oidc.ErrProviderDisabled) {
 		t.Fatalf("disabled BeginAuth = %v, want ErrProviderDisabled", err)
 	}
 	prov2.Enabled = true
-	_, _ = oidcSvc.UpsertProvider(ctx, prov2)
+	_, _ = oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2))
 
 	// High #8: GetLink DB error (not ErrLinkNotFound) MUST propagate, NOT fall through to unbound!
 	st = env.beginAndCapture(t, oidcSvc, "t1", "idp1")
@@ -447,7 +447,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 	}
 	// Admin removes "admins": "role-admin" mapping from provider config completely!
 	prov2.GroupRoleMap = map[string]string{"eng": "role-eng"}
-	if _, err := oidcSvc.UpsertProvider(ctx, prov2); err != nil {
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2)); err != nil {
 		t.Fatal(err)
 	}
 	st = env.beginAndCapture(t, oidcSvc, "t1", "idp1")
@@ -464,7 +464,7 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 		t.Fatal(err)
 	}
 	prov2.GroupRoleMap = map[string]string{"eng": "role-eng", "admins": "role-admin"}
-	_, _ = oidcSvc.UpsertProvider(ctx, prov2)
+	_, _ = oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, prov2))
 	env.groups = []string{"admins"}
 	st = env.beginAndCapture(t, oidcSvc, "t1", "idp1")
 	if _, err := oidcSvc.HandleCallback(ctx, "t1", "idp1", st.State, "code", "1.1.1.1", "ua"); !errors.Is(err, modid.ErrAccountSuspended) {
@@ -477,11 +477,20 @@ func TestOIDCCriticalUnboundBindOwnershipEmailVerifiedAndStateChecks(t *testing.
 
 	// ListAccountLinks, DeleteLink, DeleteProvider coverage.
 	links, err := dbStore.ListAccountLinks(ctx, "t1", bob.ID)
-	if err != nil || len(links) != 1 || !slices.Equal(links[0].SyncedRoles, []string{"role-eng"}) {
+	if err != nil || len(links) != 1 || !slices.Equal(links[0].SyncedRoles, []string{"role-eng"}) || links[0].LinkID == "" {
 		t.Fatalf("ListAccountLinks = (%+v, %v)", links, err)
 	}
-	if err := dbStore.DeleteLink(ctx, "t1", "idp1", "sub-bob-sync"); err != nil {
+	if err := dbStore.VerifyLink(ctx, links[0]); err != nil {
+		t.Fatalf("VerifyLink: %v", err)
+	}
+	if err := dbStore.DeleteLink(ctx, links[0]); err != nil {
 		t.Fatal(err)
+	}
+	if err := dbStore.VerifyLink(ctx, links[0]); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("VerifyLink after delete = %v, want ErrLinkNotFound", err)
+	}
+	if err := dbStore.DeleteLink(ctx, links[0]); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("DeleteLink missing = %v, want ErrLinkNotFound", err)
 	}
 	if err := oidcSvc.DeleteProvider(ctx, "t1", "idp1"); err != nil {
 		t.Fatal(err)
@@ -511,37 +520,37 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 		"https://idp.example.com/bad space",
 	}
 	for _, bad := range badURLs {
-		if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "bad", Name: "Bad", IssuerURL: bad,
 			ClientID: "c", ClientSecret: "s", RedirectURL: "https://app.test/cb", Enabled: true,
-		}); !errors.Is(err, oidc.ErrInvalid) {
+		})); !errors.Is(err, oidc.ErrInvalid) {
 			t.Fatalf("UpsertProvider IssuerURL=%q = %v, want ErrInvalid", bad, err)
 		}
-		if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+		if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 			TenantID: "t1", ID: "bad", Name: "Bad", IssuerURL: "https://idp.test",
 			ClientID: "c", ClientSecret: "s", RedirectURL: bad, Enabled: true,
-		}); !errors.Is(err, oidc.ErrInvalid) {
+		})); !errors.Is(err, oidc.ErrInvalid) {
 			t.Fatalf("UpsertProvider RedirectURL=%q = %v, want ErrInvalid", bad, err)
 		}
 	}
 
 	// Missing required fields or secret on initial create -> ErrInvalid.
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{TenantID: "t1", ID: "p1"}); !errors.Is(err, oidc.ErrInvalid) {
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{TenantID: "t1", ID: "p1"})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("empty UpsertProvider = %v, want ErrInvalid", err)
 	}
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "nosec", Name: "NoSec", IssuerURL: "https://idp.test",
 		ClientID: "c", RedirectURL: "https://app.test/cb", Enabled: true,
-	}); !errors.Is(err, oidc.ErrInvalid) {
+	})); !errors.Is(err, oidc.ErrInvalid) {
 		t.Fatalf("missing secret UpsertProvider = %v, want ErrInvalid", err)
 	}
 
 	// Valid provider.
-	if _, err := oidcSvc.UpsertProvider(ctx, oidc.ProviderConfig{
+	if _, err := oidcSvc.UpsertProvider(ctx, echoSnapshot(t, oidcSvc, oidc.ProviderConfig{
 		TenantID: "t1", ID: "idp1", Name: "IdP", IssuerURL: env.issuer,
 		ClientID: "client-1", ClientSecret: "secret-1", RedirectURL: "https://app.test/cb",
 		GroupRoleMap: map[string]string{"eng": "role-eng"}, Enabled: true,
-	}); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -591,11 +600,12 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	// Pending account in CompleteUnboundCreate (RequireApproval=true) MUST persist the
 	// ExternalLink so admin review can inspect it and subsequent login after approval succeeds,
 	// while NOT issuing tokens or syncing roles prematurely.
-	_, pendingAcc, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "penduser", "", "")
-	if !errors.Is(err, modid.ErrAccountPending) || pendingAcc.State != modid.StatePending {
-		t.Fatalf("CompleteUnboundCreate pending = (%+v, %v), want ErrAccountPending", pendingAcc, err)
+	pendingRes, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", cb1.LinkTicket, "penduser", "", "")
+	if err != nil || pendingRes.Status != oidc.CreatePendingApproval || pendingRes.Tokens != nil || pendingRes.Account.State != modid.StatePending {
+		t.Fatalf("CompleteUnboundCreate pending = (%+v, %v), want CreatePendingApproval nil err", pendingRes, err)
 	}
-	link, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-t1")
+	pendingAcc := pendingRes.Account
+	link, err := dbStore.GetLink(ctx, "t1", "idp1", 1, "sub-t1")
 	if err != nil || link.AccountID != pendingAcc.ID {
 		t.Fatalf("pending account MUST persist link, got (%+v, %v)", link, err)
 	}
@@ -629,7 +639,7 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	}
 	env.omitIDToken = false
 
-	if _, _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", "bad-ticket", "u", "", ""); !errors.Is(err, oidc.ErrTicketInvalid) {
+	if _, err := oidcSvc.CompleteUnboundCreate(ctx, "t1", "bad-ticket", "u", "", ""); !errors.Is(err, oidc.ErrTicketInvalid) {
 		t.Fatalf("bad ticket create = %v, want ErrTicketInvalid", err)
 	}
 
@@ -716,7 +726,7 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 		t.Fatal("GetProvider corrupt updated_at succeeded, want error")
 	}
 	_, _ = dbStore.DB.ExecContext(ctx, "INSERT INTO pangolin_identity_oidc_links(tenant_id, provider_id, external_subject, account_id, email, synced_roles_json, linked_at) VALUES('t1','idp1','sub-bad','u1','e@x.com','[]','bad-ts')")
-	if _, err := dbStore.GetLink(ctx, "t1", "idp1", "sub-bad"); err == nil {
+	if _, err := dbStore.GetLink(ctx, "t1", "idp1", 1, "sub-bad"); err == nil {
 		t.Fatal("GetLink corrupt linked_at succeeded, want error")
 	}
 	if _, err := dbStore.ListAccountLinks(ctx, "t1", "u1"); err == nil {
@@ -733,8 +743,17 @@ func TestOIDCSSRFValidationBoundedMapsAndPendingCreate(t *testing.T) {
 	if err := dbStore.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "idp1", ExternalSubject: "s", AccountID: "u", LinkedAt: *now}); err == nil {
 		t.Fatal("CreateLink closed DB succeeded")
 	}
-	if err := dbStore.UpdateLinkSyncedRoles(ctx, "t1", "idp1", "s", nil); err == nil {
+	if err := dbStore.UpdateLinkSyncedRoles(ctx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "idp1", ProviderGeneration: 1, ExternalSubject: "s", AccountID: "u"}, nil); err == nil {
 		t.Fatal("UpdateLinkSyncedRoles closed DB succeeded")
+	}
+	if err := dbStore.VerifyLink(ctx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "idp1", ProviderGeneration: 1, ExternalSubject: "s", AccountID: "u"}); err == nil {
+		t.Fatal("VerifyLink closed DB succeeded")
+	}
+	if err := dbStore.DeleteLink(ctx, oidc.ExternalLink{LinkID: "l1", TenantID: "t1", ProviderID: "idp1", ProviderGeneration: 1, ExternalSubject: "s", AccountID: "u"}); err == nil {
+		t.Fatal("DeleteLink closed DB succeeded")
+	}
+	if got := oidc.LinkRoleOrigin("idp1", 0, "s"); got != oidc.LinkRoleOrigin("idp1", 1, "s") {
+		t.Fatalf("LinkRoleOrigin generation<=0 = %q", got)
 	}
 }
 
@@ -804,19 +823,51 @@ func TestOIDCSQLiteUpgradeV050ToV051(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := st.GetLink(ctx, "t1", "g", "sub1")
-	if err != nil || link.AccountID != "u1" || len(link.SyncedRoles) != 0 {
+	link, err := st.GetLink(ctx, "t1", "g", 1, "sub1")
+	if err != nil || link.AccountID != "u1" || len(link.SyncedRoles) != 0 || !strings.HasPrefix(link.LinkID, "legacy_") {
 		t.Fatalf("upgraded link = (%+v, %v)", link, err)
 	}
-	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", "sub1", []string{"role-a"}); err != nil {
+	if err := st.UpdateLinkSyncedRoles(ctx, link, []string{"role-a"}); err != nil {
 		t.Fatalf("UpdateLinkSyncedRoles: %v", err)
 	}
-	link, err = st.GetLink(ctx, "t1", "g", "sub1")
+	link, err = st.GetLink(ctx, "t1", "g", 1, "sub1")
 	if err != nil || !slices.Equal(link.SyncedRoles, []string{"role-a"}) {
 		t.Fatalf("updated link = (%+v, %v)", link, err)
 	}
-	if err := st.UpdateLinkSyncedRoles(ctx, "t1", "g", "missing", []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
+	missing := link
+	missing.ExternalSubject = "missing"
+	if err := st.UpdateLinkSyncedRoles(ctx, missing, []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
 		t.Fatalf("UpdateLinkSyncedRoles missing = %v, want ErrLinkNotFound", err)
+	}
+	wrongLinkID := link
+	wrongLinkID.LinkID = "forged-link-id"
+	if err := st.UpdateLinkSyncedRoles(ctx, wrongLinkID, []string{"role-a"}); !errors.Is(err, oidc.ErrLinkNotFound) {
+		t.Fatalf("UpdateLinkSyncedRoles wrong link_id = %v, want ErrLinkNotFound", err)
+	}
+	if err := st.UpdateLinkSyncedRoles(ctx, oidc.ExternalLink{}, nil); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("UpdateLinkSyncedRoles empty identity = %v, want ErrInvalid", err)
+	}
+	if err := st.VerifyLink(ctx, oidc.ExternalLink{}); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("VerifyLink empty identity = %v, want ErrInvalid", err)
+	}
+	if err := st.DeleteLink(ctx, oidc.ExternalLink{}); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("DeleteLink empty identity = %v, want ErrInvalid", err)
+	}
+	if err := st.CreateLink(ctx, oidc.ExternalLink{TenantID: "t1", ProviderID: "g", ExternalSubject: "sub-empty-acc"}); !errors.Is(err, oidc.ErrInvalid) {
+		t.Fatalf("CreateLink empty account = %v, want ErrInvalid", err)
+	}
+	// DBStore.UpsertProvider administrative create + update + trust conflict branches.
+	adminProv := oidc.ProviderConfig{TenantID: "t1", ID: "adm", Name: "Admin", IssuerURL: "https://adm.example.com", ClientID: "c1", ClientSecretEnc: "enc", RedirectURL: "https://app.test/cb", Enabled: true}
+	if err := st.UpsertProvider(ctx, adminProv); err != nil {
+		t.Fatalf("DBStore.UpsertProvider create: %v", err)
+	}
+	adminProv.Name = "Admin v2"
+	if err := st.UpsertProvider(ctx, adminProv); err != nil {
+		t.Fatalf("DBStore.UpsertProvider update: %v", err)
+	}
+	adminProv.IssuerURL = "https://other.example.com"
+	if err := st.UpsertProvider(ctx, adminProv); !errors.Is(err, oidc.ErrConflict) {
+		t.Fatalf("DBStore.UpsertProvider unrotated issuer = %v, want ErrConflict", err)
 	}
 	// Duplicate CreateLink -> ErrConflict.
 	if err := st.CreateLink(ctx, link); !errors.Is(err, oidc.ErrConflict) {

@@ -80,10 +80,13 @@ func buildUnifiedAuthPipeline(
 		return nil, nil, nil, err
 	}
 
-	// 2. Wrap your base authorizer with apiKeySvc.Authorizer:
-	//    - API key callers (PrincipalService) are strictly bounded to their granted permissions;
+	// 2. Compose your base authorizer explicitly via apiKeySvc.NewAuthorizer:
+	//    - API key callers (PrincipalService) follow their persisted AuthorityMode and ceiling;
 	//    - Human callers (PrincipalUser) delegate to baseAuthz as usual.
-	unifiedAuthz := apiKeySvc.Authorizer(baseAuthz)
+	unifiedAuthz, err := apiKeySvc.NewAuthorizer(apikey.AuthorizerConfig{Base: baseAuthz})
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	// 3. Combine credential extractors: OneCredential fails closed if a request carries >1 credential.
 	extractAPIKey := func(r *http.Request) (secid.Credential, bool, error) {

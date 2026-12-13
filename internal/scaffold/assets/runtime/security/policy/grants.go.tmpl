@@ -121,11 +121,36 @@ type Role struct {
 	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
-// RoleAssignment links one principal to a role inside the same exact ScopeRef.
+// OriginManual identifies a role assignment created manually by an administrator
+// (the default when RoleAssignment.Origin is left empty). External identity
+// synchronizers (such as OIDC, SAML, or SCIM) supply distinct non-empty origins
+// so effective roles are the union of active origins and one source can never
+// revoke assignments owned by another source.
+const (
+	OriginManual    = "manual"
+	MaxOriginLength = 128
+)
+
+// NormalizeOrigin trims origin, defaults empty strings to OriginManual, and
+// validates that its length does not exceed MaxOriginLength.
+func NormalizeOrigin(origin string) (string, error) {
+	o := strings.TrimSpace(origin)
+	if o == "" {
+		return OriginManual, nil
+	}
+	if len(o) > MaxOriginLength {
+		return "", fmt.Errorf("%w: origin exceeds %d bytes", ErrInvalid, MaxOriginLength)
+	}
+	return o, nil
+}
+
+// RoleAssignment links one principal to a role inside the same exact ScopeRef
+// under an explicit ownership Origin (defaults to OriginManual).
 type RoleAssignment struct {
 	Scope      scope.ScopeRef     `json:"scope"`
 	Principal  scope.PrincipalRef `json:"principal"`
 	RoleID     string             `json:"role_id"`
+	Origin     string             `json:"origin,omitempty"`
 	AssignedAt time.Time          `json:"assigned_at"`
 }
 
@@ -146,6 +171,8 @@ type GrantStore interface {
 
 	AssignRole(ctx context.Context, assignment RoleAssignment) error
 	UnassignRole(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID string) error
+	UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID, origin string) error
+	SyncOriginRoles(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desiredRoleIDs []string) error
 	PrincipalRoleIDs(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) ([]string, error)
 	RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error)
 	RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error)
@@ -168,6 +195,7 @@ type assignKey struct {
 	scope     scope.ScopeRef
 	principal scope.PrincipalRef
 	roleID    string
+	origin    string
 }
 
 // MemoryGrantStore is an in-memory, concurrency-safe GrantStore suitable for
@@ -509,6 +537,10 @@ func (m *MemoryGrantStore) AssignRole(ctx context.Context, a RoleAssignment) err
 	if ctx == nil || scope.Validate(a.Scope) != nil || strings.TrimSpace(a.RoleID) == "" || a.Principal.ID == "" || (a.Principal.Kind != "user" && a.Principal.Kind != "service") {
 		return ErrInvalid
 	}
+	origin, err := NormalizeOrigin(a.Origin)
+	if err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -517,25 +549,83 @@ func (m *MemoryGrantStore) AssignRole(ctx context.Context, a RoleAssignment) err
 	if _, ok := m.roles[roleKey{scope: a.Scope, roleID: a.RoleID}]; !ok {
 		return ErrNotFound
 	}
-	ak := assignKey{scope: a.Scope, principal: a.Principal, roleID: a.RoleID}
+	ak := assignKey{scope: a.Scope, principal: a.Principal, roleID: a.RoleID, origin: origin}
 	if _, exists := m.assignments[ak]; exists {
 		return nil
 	}
+	a.Origin = origin
 	a.AssignedAt = m.now()
 	m.assignments[ak] = a
 	return nil
 }
 
 func (m *MemoryGrantStore) UnassignRole(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID string) error {
+	return m.UnassignRoleByOrigin(ctx, target, principal, roleID, OriginManual)
+}
+
+func (m *MemoryGrantStore) UnassignRoleByOrigin(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleID, origin string) error {
 	if ctx == nil || scope.Validate(target) != nil || strings.TrimSpace(roleID) == "" || principal.ID == "" {
 		return ErrInvalid
+	}
+	normOrigin, err := NormalizeOrigin(origin)
+	if err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.assignments, assignKey{scope: target, principal: principal, roleID: roleID})
+	delete(m.assignments, assignKey{scope: target, principal: principal, roleID: roleID, origin: normOrigin})
+	return nil
+}
+
+func (m *MemoryGrantStore) SyncOriginRoles(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, origin string, desiredRoleIDs []string) error {
+	if ctx == nil || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
+		return ErrInvalid
+	}
+	normOrigin := strings.TrimSpace(origin)
+	if normOrigin == "" || len(normOrigin) > MaxOriginLength {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	desired := make(map[string]struct{}, len(desiredRoleIDs))
+	for _, rid := range desiredRoleIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			return ErrInvalid
+		}
+		desired[rid] = struct{}{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for rid := range desired {
+		if _, ok := m.roles[roleKey{scope: target, roleID: rid}]; !ok {
+			return ErrNotFound
+		}
+	}
+	for ak := range m.assignments {
+		if ak.scope == target && ak.principal == principal && ak.origin == normOrigin {
+			if _, keep := desired[ak.roleID]; !keep {
+				delete(m.assignments, ak)
+			}
+		}
+	}
+	now := m.now()
+	for rid := range desired {
+		ak := assignKey{scope: target, principal: principal, roleID: rid, origin: normOrigin}
+		if _, exists := m.assignments[ak]; !exists {
+			m.assignments[ak] = RoleAssignment{
+				Scope:      target,
+				Principal:  principal,
+				RoleID:     rid,
+				Origin:     normOrigin,
+				AssignedAt: now,
+			}
+		}
+	}
 	return nil
 }
 
@@ -548,10 +638,14 @@ func (m *MemoryGrantStore) PrincipalRoleIDs(ctx context.Context, target scope.Sc
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	seen := map[string]struct{}{}
 	var out []string
 	for ak := range m.assignments {
 		if ak.scope == target && ak.principal == principal {
-			out = append(out, ak.roleID)
+			if _, dup := seen[ak.roleID]; !dup {
+				seen[ak.roleID] = struct{}{}
+				out = append(out, ak.roleID)
+			}
 		}
 	}
 	slices.Sort(out)
@@ -567,10 +661,19 @@ func (m *MemoryGrantStore) RoleHolderCounts(ctx context.Context, target scope.Sc
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	type holderKey struct {
+		roleID    string
+		principal scope.PrincipalRef
+	}
+	seen := map[holderKey]struct{}{}
 	counts := map[string]int{}
 	for ak := range m.assignments {
 		if ak.scope == target {
-			counts[ak.roleID]++
+			hk := holderKey{roleID: ak.roleID, principal: ak.principal}
+			if _, dup := seen[hk]; !dup {
+				seen[hk] = struct{}{}
+				counts[ak.roleID]++
+			}
 		}
 	}
 	return counts, nil
@@ -585,10 +688,14 @@ func (m *MemoryGrantStore) RoleHolders(ctx context.Context, target scope.ScopeRe
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	seen := map[scope.PrincipalRef]struct{}{}
 	var out []scope.PrincipalRef
 	for ak := range m.assignments {
 		if ak.scope == target && ak.roleID == roleID {
-			out = append(out, ak.principal)
+			if _, dup := seen[ak.principal]; !dup {
+				seen[ak.principal] = struct{}{}
+				out = append(out, ak.principal)
+			}
 		}
 	}
 	slices.SortFunc(out, func(a, b scope.PrincipalRef) int {
@@ -622,7 +729,10 @@ func (m *MemoryGrantStore) ListRoleAssignments(ctx context.Context, target scope
 		if c := strings.Compare(a.Principal.Kind, b.Principal.Kind); c != 0 {
 			return c
 		}
-		return strings.Compare(a.Principal.ID, b.Principal.ID)
+		if c := strings.Compare(a.Principal.ID, b.Principal.ID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Origin, b.Origin)
 	})
 	return out, nil
 }
@@ -638,6 +748,10 @@ type GrantAuthorizer struct {
 	Registry *Registry
 }
 
+func validPolicyPrincipal(p scope.PrincipalRef) bool {
+	return p.ID != "" && strings.TrimSpace(p.ID) == p.ID && (p.Kind == "user" || p.Kind == "service")
+}
+
 // Authorize implements Authorizer for the current trusted scope binding.
 func (a *GrantAuthorizer) Authorize(ctx context.Context, permission string) error {
 	if a == nil || a.Store == nil || ctx == nil || permission == "" {
@@ -647,32 +761,77 @@ func (a *GrantAuthorizer) Authorize(ctx context.Context, permission string) erro
 	if !ok {
 		return scope.ErrDenied
 	}
+	return a.AuthorizePrincipal(ctx, b.Ref, b.Principal, permission)
+}
+
+func (a *GrantAuthorizer) prepareEvaluation(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) ([]string, error) {
+	if a == nil || a.Store == nil || ctx == nil || permission == "" || strings.TrimSpace(permission) != permission || scope.Validate(target) != nil || !validPolicyPrincipal(principal) {
+		return nil, scope.ErrDenied
+	}
 	if a.Registry != nil {
-		if err := a.Registry.ValidateForScope(permission, b.Ref.Kind); err != nil {
-			return fmt.Errorf("%w: %w", scope.ErrDenied, err)
+		if err := a.Registry.ValidateForScope(permission, target.Kind); err != nil {
+			return nil, fmt.Errorf("%w: %w", scope.ErrDenied, err)
 		}
 	}
-	roleIDs, err := a.Store.PrincipalRoleIDs(ctx, b.Ref, b.Principal)
+	return a.Store.PrincipalRoleIDs(ctx, target, principal)
+}
+
+// AuthorizePrincipal implements PrincipalAuthorizer by evaluating positive
+// permission grants and explicit/ancestor denies for an explicit (target,
+// principal) pair without modifying context identity. An ancestor explicit deny
+// blocks child permissions unless overridden by a higher-priority Allow on that
+// ancestor (consistent with Allowed(Rules) precedence).
+func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
+	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
 	if err != nil {
 		return err
 	}
-	// If any ancestor permission is explicitly denied for this user, deny the child too.
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
-			ancRules, err := a.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, anc)
+			ancRules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
 			if err != nil {
 				return err
 			}
-			if ancRules.User == Deny {
+			if RulesExplicitlyDenied(ancRules) && !Allowed(ancRules) {
 				return scope.ErrDenied
 			}
 		}
 	}
-	rules, err := a.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, permission)
+	rules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
 	if err != nil {
 		return err
 	}
 	if !Allowed(rules) {
+		return scope.ErrDenied
+	}
+	return nil
+}
+
+// CheckRestrictions implements RestrictionChecker by verifying scope-kind
+// validity and ensuring no explicit deny exists on the permission or any
+// ancestor across user, role, tenant, or system layers.
+// It never grants positive access.
+func (a *GrantAuthorizer) CheckRestrictions(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
+	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
+	if err != nil {
+		return err
+	}
+	if a.Registry != nil {
+		for _, anc := range a.Registry.Ancestors(permission) {
+			ancRules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
+			if err != nil {
+				return err
+			}
+			if RulesExplicitlyDenied(ancRules) {
+				return scope.ErrDenied
+			}
+		}
+	}
+	rules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
+	if err != nil {
+		return err
+	}
+	if RulesExplicitlyDenied(rules) {
 		return scope.ErrDenied
 	}
 	return nil
@@ -693,7 +852,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		return nil, err
 	}
 	defs := a.Registry.All()
-	userDenied := make(map[string]bool, len(defs))
+	deniedAncestors := make(map[string]bool, len(defs))
 	allowedSet := make(map[string]bool, len(defs))
 	for _, d := range defs {
 		if !d.AllowsScopeKind(b.Ref.Kind) {
@@ -703,10 +862,11 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		if err != nil {
 			return nil, err
 		}
-		if rules.User == Deny {
-			userDenied[d.Code] = true
+		isAllowed := Allowed(rules)
+		if RulesExplicitlyDenied(rules) && !isAllowed {
+			deniedAncestors[d.Code] = true
 		}
-		if Allowed(rules) {
+		if isAllowed {
 			allowedSet[d.Code] = true
 		}
 	}
@@ -717,7 +877,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		}
 		blocked := false
 		for _, anc := range a.Registry.Ancestors(d.Code) {
-			if userDenied[anc] {
+			if deniedAncestors[anc] {
 				blocked = true
 				break
 			}
@@ -729,7 +889,11 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 	return effective, nil
 }
 
-var _ Authorizer = (*GrantAuthorizer)(nil)
+var (
+	_ Authorizer          = (*GrantAuthorizer)(nil)
+	_ PrincipalAuthorizer = (*GrantAuthorizer)(nil)
+	_ RestrictionChecker  = (*GrantAuthorizer)(nil)
+)
 
 // ManagerOption configures optional behavior on Manager.
 type ManagerOption func(*Manager)

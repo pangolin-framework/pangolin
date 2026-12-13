@@ -13,20 +13,57 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	sharelinkdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
 	slhttp "github.com/pangolin-framework/pangolin/modules/sharelink/http"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
-func setupSharelink(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, opts ...sharelink.Option) (*sharelink.Service, *ucharness.Actors) {
+// sharelinkUC calls owner operations through the transport Command/Query path
+// (a UOW on the application role) and redemption the way the redeem endpoint
+// does. On PostgreSQL redemption resolves tokens through the SECURITY DEFINER
+// functions get_by_token_hash/consume_use granted to the application role.
+type sharelinkUC struct {
+	svc *sharelink.Service
+	mgr uow.UnitOfWorkManager
+}
+
+func (s sharelinkUC) Create(ctx context.Context, req sharelink.CreateRequest) (sharelink.Link, string, error) {
+	var (
+		link  sharelink.Link
+		token string
+	)
+	err := ucharness.Exec(s.mgr, ctx, func(work context.Context) error {
+		var err error
+		link, token, err = s.svc.Create(work, req)
+		return err
+	})
+	return link, token, err
+}
+
+func (s sharelinkUC) List(ctx context.Context, resourceType, resourceID string) ([]sharelink.Link, error) {
+	return ucharness.InQuery(s.mgr, ctx, func(work context.Context) ([]sharelink.Link, error) {
+		return s.svc.List(work, resourceType, resourceID)
+	})
+}
+
+func (s sharelinkUC) Revoke(ctx context.Context, id string) error {
+	return ucharness.Exec(s.mgr, ctx, func(work context.Context) error { return s.svc.Revoke(work, id) })
+}
+
+func (s sharelinkUC) Redeem(ctx context.Context, token, action string) (sharelink.Grant, error) {
+	return s.svc.Redeem(ctx, token, action)
+}
+
+func setupSharelink(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, opts ...sharelink.Option) (sharelinkUC, *ucharness.Actors) {
 	t.Helper()
 	ucharness.Migrate(t, env,
 		ucharness.TenancyMigration(env.Engine),
 		ucharness.ScopeMigration(env.Engine),
 		ucharness.SharelinkMigration(env.Engine),
 	)
-	st, err := sharelinkdb.NewStore(env.DB, env.Dialect)
+	st, err := sharelinkdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("sharelinkdb.NewStore: %v", err)
 	}
@@ -38,7 +75,7 @@ func setupSharelink(t *testing.T, env *ucharness.Env, clk *ucharness.Clock, opts
 	actors := ucharness.NewActors(t, env)
 	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
 	actors.EnsureScope(t, scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"})
-	return svc, actors
+	return sharelinkUC{svc: svc, mgr: env.NewUOW()}, actors
 }
 
 func TestUC_SHR_01_CreateReturnsTokenOnceDBStoresHashOnly(t *testing.T) {
@@ -267,7 +304,7 @@ func TestUC_SHR_07_OwnerScopeIsolationAndHTTPPermissions(t *testing.T) {
 	_ = gStore.SetGrant(context.Background(), policy.Grant{Scope: scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"}, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "bob", Kind: "user"}), Permission: sharelink.PermissionManage, Decision: policy.Allow})
 	_ = gStore.SetGrant(context.Background(), policy.Grant{Scope: scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"}, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: "bob", Kind: "user"}), Permission: sharelink.PermissionRead, Decision: policy.Allow})
 
-	h, err := slhttp.NewHandler(svc, authz)
+	h, err := slhttp.NewHandler(svc.svc, authz)
 	if err != nil {
 		t.Fatalf("slhttp.NewHandler: %v", err)
 	}

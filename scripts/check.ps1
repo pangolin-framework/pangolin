@@ -1,19 +1,18 @@
 param(
-    [string]$Project = 'pangolin-m6-dev',
-    [switch]$Race,
-    [ValidateSet('release', 'realtime')][string]$Scope = 'release'
+    [string]$Project = 'pangolin-verify-dev',
+    [switch]$Race
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ($Project -notmatch '^pangolin-(m[67]|release|realtime)-[a-z0-9-]+$') {
-    throw "project must be a dedicated pangolin-release-*, pangolin-realtime-*, pangolin-m6-*, or pangolin-m7-* project"
+if ($Project -notmatch '^pangolin-(verify|ci|release|realtime|dev|m[67])-[a-z0-9-]+$') {
+    throw "project must be a dedicated pangolin-verify-*, pangolin-ci-*, pangolin-release-*, or pangolin-dev-* project"
 }
 Push-Location -LiteralPath $repoRoot
 try {
-    $arguments = @('scripts/verify.py', 'verify', '--project', $Project, '--scope', $Scope)
+    $arguments = @('scripts/verify.py', 'verify', '--project', $Project)
     if ($Race) { $arguments += '--race' }
     & python @arguments
-    if ($LASTEXITCODE -ne 0) { throw "cumulative verification gate ($Scope) failed; inspect artifacts report" }
+    if ($LASTEXITCODE -ne 0) { throw "unified verification gate failed; inspect artifacts report" }
 } finally {
     Pop-Location
 }

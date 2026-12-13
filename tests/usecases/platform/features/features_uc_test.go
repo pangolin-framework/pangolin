@@ -25,7 +25,7 @@ func TestUC_FEA_01_BooleanNumericEditionAndTenantOverride(t *testing.T) {
 			ucharness.TenancyMigration(env.Engine),
 			ucharness.FeaturesMigration(env.Engine),
 		)
-		store, err := featuresdb.NewStore(env.DB, env.Dialect)
+		store, err := featuresdb.NewStore(env.AppDB, env.Dialect)
 		if err != nil {
 			t.Fatalf("featuresdb.NewStore: %v", err)
 		}

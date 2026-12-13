@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/platform/cache"
@@ -87,6 +88,21 @@ type DetailedSnapshot struct {
 type DetailedProvider interface {
 	Provider
 	ReadDetailed(ctx context.Context, layers []Layer, key string) (DetailedSnapshot, error)
+}
+
+// WritableProvider is the multi-key read/write/delete surface exposed inside an
+// AtomicProvider transaction.
+type WritableProvider interface {
+	DetailedProvider
+	DeleteProvider
+	Put(ctx context.Context, l Layer, key string, value json.RawMessage) (uint64, error)
+}
+
+// AtomicProvider is an optional extension implemented by transactional settings
+// backends (settings/database.Store and MemoryProvider) to execute multi-key
+// read-modify-write sequences atomically under serialization.
+type AtomicProvider interface {
+	RunAtomic(ctx context.Context, fn func(tx WritableProvider) error) error
 }
 
 // DeleteProvider is an optional Provider extension supporting deleting/resetting
@@ -827,9 +843,171 @@ func (p *MemoryProvider) Delete(ctx context.Context, l Layer, key string) (uint6
 	return version, nil
 }
 
+// RunAtomic executes fn under MemoryProvider's write lock with copy-on-write
+// rollback semantics: if fn returns a non-nil error, all mutations performed
+// through tx are reverted cleanly and no Change notifications are published.
+func (p *MemoryProvider) RunAtomic(ctx context.Context, fn func(tx WritableProvider) error) error {
+	if p == nil || ctx == nil || fn == nil {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			p.mu.Unlock()
+		}
+	}()
+	staged := make(map[Layer]map[string]json.RawMessage, len(p.values))
+	for l, m := range p.values {
+		cp := make(map[string]json.RawMessage, len(m))
+		for k, v := range m {
+			cp[k] = append(json.RawMessage(nil), v...)
+		}
+		staged[l] = cp
+	}
+	tx := &memTx{values: staged, version: p.version}
+	defer tx.close()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	committedValues, committedVersion, changes := tx.commitAndClose()
+	p.values = committedValues
+	p.version = committedVersion
+	pub := p.publisher
+	unlocked = true
+	p.mu.Unlock()
+	if pub != nil {
+		var pubErrs []error
+		for _, ch := range changes {
+			if err := pub.Publish(ctx, ch); err != nil {
+				pubErrs = append(pubErrs, fmt.Errorf("setting stored at version %d; invalidation failed: %w", ch.Version, err))
+			}
+		}
+		if len(pubErrs) > 0 {
+			return errors.Join(pubErrs...)
+		}
+	}
+	return nil
+}
+
+type memTx struct {
+	mu      sync.Mutex
+	closed  bool
+	values  map[Layer]map[string]json.RawMessage
+	version uint64
+	changes []Change
+}
+
+func (t *memTx) close() {
+	t.mu.Lock()
+	t.closed = true
+	t.values = nil
+	t.changes = nil
+	t.mu.Unlock()
+}
+
+func (t *memTx) commitAndClose() (map[Layer]map[string]json.RawMessage, uint64, []Change) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	vals := t.values
+	ver := t.version
+	ch := t.changes
+	t.closed = true
+	t.values = nil
+	t.changes = nil
+	return vals, ver, ch
+}
+
+func (t *memTx) Read(ctx context.Context, layers []Layer, key string) (Snapshot, error) {
+	if ctx == nil {
+		return Snapshot{}, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return Snapshot{}, ErrTxClosed
+	}
+	snap := Snapshot{Version: t.version}
+	for _, l := range layers {
+		if v, ok := t.values[l][key]; ok {
+			snap.Values = append(snap.Values, append(json.RawMessage(nil), v...))
+		}
+	}
+	return snap, nil
+}
+
+func (t *memTx) ReadDetailed(ctx context.Context, layers []Layer, key string) (DetailedSnapshot, error) {
+	if ctx == nil {
+		return DetailedSnapshot{}, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return DetailedSnapshot{}, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return DetailedSnapshot{}, ErrTxClosed
+	}
+	ds := DetailedSnapshot{Version: t.version, ByLayer: make(map[Layer]json.RawMessage, len(layers))}
+	for _, l := range layers {
+		if v, ok := t.values[l][key]; ok {
+			ds.ByLayer[l] = append(json.RawMessage(nil), v...)
+		}
+	}
+	return ds, nil
+}
+
+func (t *memTx) Put(ctx context.Context, l Layer, key string, value json.RawMessage) (uint64, error) {
+	if ctx == nil || key == "" || !json.Valid(value) || l.Ref != (scope.ScopeRef{}) && scope.Validate(l.Ref) != nil {
+		return 0, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return 0, ErrTxClosed
+	}
+	if t.values[l] == nil {
+		t.values[l] = map[string]json.RawMessage{}
+	}
+	t.values[l][key] = append(json.RawMessage(nil), value...)
+	t.version++
+	t.changes = append(t.changes, Change{Layer: l, Key: key, Version: t.version})
+	return t.version, nil
+}
+
+func (t *memTx) Delete(ctx context.Context, l Layer, key string) (uint64, error) {
+	if ctx == nil || key == "" || l.Ref != (scope.ScopeRef{}) && scope.Validate(l.Ref) != nil {
+		return 0, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return 0, ErrTxClosed
+	}
+	if bucket := t.values[l]; bucket != nil {
+		delete(bucket, key)
+	}
+	t.version++
+	t.changes = append(t.changes, Change{Layer: l, Key: key, Version: t.version})
+	return t.version, nil
+}
+
 var (
 	_ DetailedProvider = (*MemoryProvider)(nil)
 	_ DeleteProvider   = (*MemoryProvider)(nil)
+	_ AtomicProvider   = (*MemoryProvider)(nil)
 	_ DetailedProvider = (*ConfigurationProvider)(nil)
 	_ DeleteProvider   = (*ConfigurationProvider)(nil)
 	_ LockChecker      = (*ConfigurationProvider)(nil)

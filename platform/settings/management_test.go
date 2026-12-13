@@ -758,3 +758,154 @@ func TestDisallowUserLayerAndIsLocked(t *testing.T) {
 		t.Fatalf("Resolve after tenant delete = (%+v, %v), want global-val", res, err)
 	}
 }
+
+func TestMemoryProviderRunAtomicCommitRollbackAndErrors(t *testing.T) {
+	ctx := context.Background()
+	var published []Change
+	var pubErr error
+	mp := NewMemoryProvider(PublisherFunc(func(_ context.Context, ch Change) error {
+		published = append(published, ch)
+		return pubErr
+	}))
+
+	// Invalid args & canceled context.
+	var nilMP *MemoryProvider
+	if err := nilMP.RunAtomic(ctx, func(WritableProvider) error { return nil }); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nilMP.RunAtomic = %v", err)
+	}
+	if err := mp.RunAtomic(nil, func(WritableProvider) error { return nil }); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("RunAtomic(nil ctx) = %v", err)
+	}
+	if err := mp.RunAtomic(ctx, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("RunAtomic(nil fn) = %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := mp.RunAtomic(cctx, func(WritableProvider) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunAtomic(canceled) = %v", err)
+	}
+
+	// Commit with Read, ReadDetailed, Put, Delete inside tx.
+	l := Layer{}
+	if err := mp.RunAtomic(ctx, func(tx WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "k1", json.RawMessage(`"v1"`)); err != nil {
+			return err
+		}
+		if _, err := tx.Put(ctx, l, "k2", json.RawMessage(`"v2"`)); err != nil {
+			return err
+		}
+		snap, err := tx.Read(ctx, []Layer{l}, "k1")
+		if err != nil || string(snap.Values[0]) != `"v1"` {
+			t.Fatalf("tx.Read = (%+v, %v)", snap, err)
+		}
+		ds, err := tx.ReadDetailed(ctx, []Layer{l}, "k2")
+		if err != nil || string(ds.ByLayer[l]) != `"v2"` {
+			t.Fatalf("tx.ReadDetailed = (%+v, %v)", ds, err)
+		}
+		if _, err := tx.Delete(ctx, l, "k2"); err != nil {
+			return err
+		}
+		// Exercise tx validation & canceled checks.
+		if _, err := tx.Read(nil, []Layer{l}, "k1"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("tx.Read(nil) = %v", err)
+		}
+		if _, err := tx.Read(cctx, []Layer{l}, "k1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tx.Read(canceled) = %v", err)
+		}
+		if _, err := tx.ReadDetailed(nil, []Layer{l}, "k1"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("tx.ReadDetailed(nil) = %v", err)
+		}
+		if _, err := tx.ReadDetailed(cctx, []Layer{l}, "k1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tx.ReadDetailed(canceled) = %v", err)
+		}
+		if _, err := tx.Put(ctx, l, "", json.RawMessage(`1`)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("tx.Put empty = %v", err)
+		}
+		if _, err := tx.Put(cctx, l, "k3", json.RawMessage(`1`)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tx.Put canceled = %v", err)
+		}
+		if _, err := tx.Delete(ctx, l, ""); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("tx.Delete empty = %v", err)
+		}
+		if _, err := tx.Delete(cctx, l, "k1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tx.Delete canceled = %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RunAtomic commit failed: %v", err)
+	}
+	if len(published) != 3 {
+		t.Fatalf("expected 3 published changes, got %d", len(published))
+	}
+
+	// Rollback on error leaves existing state untouched and publishes nothing.
+	published = nil
+	boom := errors.New("abort tx")
+	if err := mp.RunAtomic(ctx, func(tx WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "k1", json.RawMessage(`"mutated"`)); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("RunAtomic rollback = %v, want boom", err)
+	}
+	if len(published) != 0 {
+		t.Fatalf("rolled back tx must not publish: %+v", published)
+	}
+	ds, _ := mp.ReadDetailed(ctx, []Layer{l}, "k1")
+	if string(ds.ByLayer[l]) != `"v1"` {
+		t.Fatalf("rollback failed to restore k1: %s", string(ds.ByLayer[l]))
+	}
+
+	// Round 1 P1 #2: memTx.Read must return dense slice (no nil holes for missing layers) and deep-copied bytes.
+	missingLayer := Layer{Ref: scope.ScopeRef{TenantID: "t-missing", Kind: "tenant", ID: "t-missing"}}
+	if err := mp.RunAtomic(ctx, func(tx WritableProvider) error {
+		snap, err := tx.Read(ctx, []Layer{missingLayer, l}, "k1")
+		if err != nil {
+			return err
+		}
+		if len(snap.Values) != 1 || string(snap.Values[0]) != `"v1"` {
+			t.Fatalf("memTx.Read expected dense slice [`\"v1\"`], got %+v", snap.Values)
+		}
+		snap.Values[0][0] = 'X' // mutate returned slice; must not corrupt store
+		return nil
+	}); err != nil {
+		t.Fatalf("dense read check failed: %v", err)
+	}
+	if dsCheck, _ := mp.ReadDetailed(ctx, []Layer{l}, "k1"); string(dsCheck.ByLayer[l]) != `"v1"` {
+		t.Fatalf("memTx.Read leaked internal slice: %s", string(dsCheck.ByLayer[l]))
+	}
+
+	// Round 1 P1 #3: panic inside fn(tx) must release write lock (no deadlock) and roll back mutations.
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic to propagate")
+			}
+		}()
+		_ = mp.RunAtomic(ctx, func(tx WritableProvider) error {
+			_, _ = tx.Put(ctx, l, "k1", json.RawMessage(`"panicked"`))
+			panic("boom inside RunAtomic")
+		})
+	}()
+	// Lock must be released and k1 untouched.
+	if dsAfter, err := mp.ReadDetailed(ctx, []Layer{l}, "k1"); err != nil || string(dsAfter.ByLayer[l]) != `"v1"` {
+		t.Fatalf("after panic: ds=%+v err=%v", dsAfter, err)
+	}
+
+	// Round 1 P3: Publish failures must still attempt all remaining changes and aggregate errors via errors.Join.
+	published = nil
+	pubErr = errors.New("pub failed")
+	if err := mp.RunAtomic(ctx, func(tx WritableProvider) error {
+		if _, err := tx.Put(ctx, l, "k3", json.RawMessage(`"v3"`)); err != nil {
+			return err
+		}
+		_, err := tx.Put(ctx, l, "k4", json.RawMessage(`"v4"`))
+		return err
+	}); !errors.Is(err, pubErr) {
+		t.Fatalf("RunAtomic pubErr = %v", err)
+	}
+	if len(published) != 2 {
+		t.Fatalf("expected Publish called for all 2 changes despite 1st error, got %d", len(published))
+	}
+}

@@ -7,4 +7,4 @@
 
 Bookstore 專用 crash-worker／m1-query 已歸 [examples/bookstore/internal/testkit](../../examples/bookstore/internal/testkit/README.md)。正式產品入口在各擁有者的 cmd，測試結果寫 artifacts。驗證入口與 fixture 的使用範圍見 [測試索引](../../tests/README.md)。
 
-M5 的 cmd/template-db 僅接受 m5_template_* 專用資料庫名稱，提供 create／drop／reconcile：獨立管理連線對帳生成物的 business／Audit／Outbox／Idempotency 記錄、FORCE RLS、應用角色權限與 Profile schema。它不是產品 CLI，逐檔列入 test fixture 排除 manifest。
+`cmd/template-db` 僅接受 `pangolin_template_*`、`pangolin_rt_*`（或相容舊名 `m5_template_*`）專用資料庫名稱，提供 create／drop／reconcile：獨立管理連線對帳生成物的 business／Audit／Outbox／Idempotency 記錄、FORCE RLS、應用角色權限與 Profile schema。它不是產品 CLI，逐檔列入 test fixture 排除 manifest。
