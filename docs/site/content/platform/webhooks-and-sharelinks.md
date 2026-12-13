@@ -11,7 +11,7 @@ description: 租戶對外 Webhook 訂閱、Standard Webhooks 雙密鑰輪替與 
 
 - **宣告式事件目錄與 OpenAPI 3.1**：各模組透過 `webhook.EventRegistry` 宣告事件名稱、版本與 JSON Schema，並以 `OpenAPIWebhooks()` 直接匯出至 OpenAPI 3.1 `webhooks` 區段。
 - **Standard Webhooks 簽章與雙密鑰重疊輪替**：送出 `webhook-id`、`webhook-timestamp` 與 `webhook-signature`（`v1,<base64>`）；呼叫 `RotateSecret(ctx, subID, gracePeriod)` 後於寬限期內同時簽發新舊兩組簽章，搭配 `security/keyring` 信封加密落地並提供收端 `webhook.VerifySignature` 驗簽工具。
-- **撥號層 SSRF 防護與熔斷**：`NewSSRFProtectedClient` 於 TCP 撥號當下檢查解析後的 IP，阻斷 Loopback、RFC1918 私網、CGNAT、Link-Local／雲端 Metadata IP 及 HTTP 重導向；失敗採指數退避重試，連續失敗達門檻時自動熔斷停用訂閱，並支援 `PruneExpiredDeliveries` 保留期清理。
+- **撥號層 SSRF 防護與單交易租約熔斷**：`NewSSRFProtectedClient` 於 TCP 撥號當下檢查解析後的 IP，阻斷 Loopback、RFC1918 私網、CGNAT、Link-Local／雲端 Metadata IP 及 HTTP 重導向；失敗採指數退避重試，並自 `v0.8.0` 起於單一交易 `Store.FinalizeDelivery` 內嚴格核對 `lease_until > now` 並原子更新投遞結果與連續失敗熔斷狀態（MySQL 佇列掃描採短交易 `READ COMMITTED`），支援 `PruneExpiredDeliveries` 保留期清理。
 
 ```go
 package example

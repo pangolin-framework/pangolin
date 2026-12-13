@@ -47,7 +47,7 @@ func nextMemberCode(ctx context.Context, store *sequence.Store) (string, error) 
 - **構造化セグメント（`Segment`）**：`literal`、`date`、`field`（`CodeSet` 列挙と `ContextValue` コンテキスト値）、`disk`（`digit` 数字・`alpha` 英字・`custom` カスタム文字盤）に対応し、キー順不同・大文字小文字非依存の camelCase JSON デシリアライズをサポートします。
 - **混合基数オドメーターエンジン**：区切り文字を挟む複数の文字盤を単一の `int64` カウンタへ一対一対応させ、コンパイル時に層内文字盤の単射性検証（可変幅カスタム記号の連結衝突を防止）、動的計画法による `Start` 開始値解析、および D7 日付階層ガードを実行します。
 - **多層 `OverflowTiers` と静的排他証明**：主空間が枯渇すると次のオーバーフロー層（同幅・異幅対応）へ自動移行します。構築時に全層の出力集合が互いに素であることを静的証明し、24 文字（96-bit）`StructureHash` + `TierEpoch` と長さプレフィックス付き `CounterKey` により、稼働中の末尾オーバーフロー層追加でもカウンタリセット不要です（既存 `OverflowTiers` の変更／縮小時は `TierEpoch` が増加して新規カウンタ空間になるため、期間切替時に実施し業務テーブルの `UNIQUE` 制約と併用してください）。
-- **一意性範囲と `v0.5.0` からの移行**：発番の一意性は各 `(tenant, dispenser, period, counter-key)` 空間内で保証されます。異なる `ContextValue.Key` 間で表示文字列の一意性が必要な場合は `Key ↔ Text` の 1 対 1 対応と業務テーブルの `UNIQUE` 制約を設けてください。`v0.5.0` から直接アップグレードする既存 DB は書き込み停止ウィンドウ内で `serialnumber.DetectLegacyV050Counters`／`serialnumber.MigrateV050Counters` を実行して旧 8-hex 高水位を移行してください。
+- **一意性範囲と `v0.5.0` からの移行**：発番の一意性は各 `(tenant, dispenser, period, counter-key)` 空間内で保証されます。異なる `ContextValue.Key` 間で表示文字列の一意性が必要な場合は `Key ↔ Text` の 1 対 1 対応と業務テーブルの `UNIQUE` 制約を設けてください。`v0.5.0` から直接アップグレードする既存 DB は書き込み停止ウィンドウ内で `serialnumber.DetectLegacyV050Counters` と `serialnumber.MigrateV050CountersStrict`（`v0.8.0` 追加、`V050MigrationOptions{DryRun: true, Strict: true}` と PostgreSQL `BYPASSRLS` 事前検証付き。従来の `MigrateV050Counters` も維持）を実行して旧 8-hex 高水位を移行してください。
 - **容量警告と管理 HTTP API**：使用率が閾値を超えると同一トランザクションで `CapacityWarningEvent` を発行し、`modules/serialnumber/http` が `/serial-numbers/catalog`、`/serial-numbers/sources/{source}/values`、`/serial-numbers/validate`、`/serial-numbers/dispensers[/{name}]` を提供します。
 
 ```go

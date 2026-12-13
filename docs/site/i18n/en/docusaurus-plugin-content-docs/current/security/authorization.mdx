@@ -196,6 +196,16 @@ One of the easiest bugs to ship is typing `"book.write"` instead of `"books.writ
 - **Atomic cascade delete**: `DeleteRoleCascade` removes all role assignments, role grants, and the role row in one transaction (while still protecting static system roles).
 - **Custom management permission codes**: `policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` lets applications map admin endpoints to their own permission namespace.
 
+### Step 4: v0.8.0 Stable Policy Composition, Multi-Origin Roles & Standalone PostgreSQL RLS
+
+:::tip[New in v0.8.0]
+`v0.8.0` hardens policy evaluation and persistence across all three engines (migrations `4920005_policy_role_assignment_origin.sql` and `4920006_policy_origin_lock.sql`; see ADR16, ADR17, ADR19):
+:::
+
+- **Stable composition & unified ancestor deny**: Adds `policy.PrincipalAuthorizer`, `policy.RestrictionChecker`, and `policy.RulesExplicitlyDenied`; `*policy.GrantAuthorizer` unifies ancestor explicit-deny across User, Role, Tenant, and System layers so transparent decorators never alter authorization outcomes.
+- **Origin-scoped role ownership (`Origin`)**: `policy.RoleAssignment` adds first-class `Origin` along with atomic `SyncOriginRoles`, `UnassignRoleByOrigin`, and stable origin lock rows so manual assignments and multiple OIDC IdPs never overwrite one another.
+- **Standalone PostgreSQL `FORCE RLS`**: All `security/policy/database.Store` methods route through `withExec`, opening a short store-owned transaction carrying trusted `scope.Current` transaction-local RLS settings when called outside a business UOW and committing atomically across all three engines.
+
 ## Next Steps
 
 - If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.

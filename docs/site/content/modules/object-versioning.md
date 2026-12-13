@@ -3,8 +3,8 @@ title: 物件版本與檔案覆寫留版（ObjectVersioning）
 description: 明確操作驅動的線性版本快照、CollectionKey 正規化 SHA-256 去重、RFC 6902 Diff、泛型 Reconcile 還原、具名 Label 與案件 Pin 保護、As-Of 查詢、週期修剪與 Blob 覆寫橋接。
 ---
 
-:::tip[New in v0.5.0 · Updated in v0.5.1]
-`v0.5.0` 新增 `modules/objectversioning`、`modules/objectversioning/database`（遷移 `4800004_objectversioning.sql`）、`modules/objectversioning/http`、獨立橋接包 `modules/objectversioning/blob`，並於 `platform/blob` 新增可選 `OverwritePolicy`。`v0.5.1` 新增補丁遷移 `4800010_objectversioning_v051.sql` 補齊完整 `(tenant_id, scope_kind, scope_id)` 擁有者隔離與原生原子 UPSERT，並修補 `Canonicalize`/`Diff`/`Reconcile`/`Prune` 邊界與 Blob 覆寫／回收生命週期。
+:::tip[New in v0.5.0 · Updated in v0.8.0]
+`v0.5.0` 新增 `modules/objectversioning`、`modules/objectversioning/database`（遷移 `4800004_objectversioning.sql`）、`modules/objectversioning/http`、獨立橋接包 `modules/objectversioning/blob`，並於 `platform/blob` 新增可選 `OverwritePolicy`。`v0.5.1` 新增補丁遷移 `4800010_objectversioning_v051.sql` 補齊完整 `(tenant_id, scope_kind, scope_id)` 擁有者隔離與原生原子 UPSERT。`v0.8.0` 進一步強化 `modules/objectversioning/blob`：`BeforeOverwrite` 與 `PruneCleanup` 均強制在活躍可寫 UOW 內執行，並以共享引用檢查＋交易內 `StateDeleting` 墓碑取代提交前實體刪檔（詳見下文與 ADR20）。
 :::
 
 ## 明確產版與正規化去重

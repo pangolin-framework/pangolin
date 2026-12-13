@@ -196,6 +196,16 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 - **原子的カスケード削除**：`DeleteRoleCascade` は同一トランザクションでロール割当・ロール権限付与・ロール本体を一括削除します（静的システムロール保護は維持）。
 - **管理権限コードのカスタマイズ**：`policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` で既定の `permissions.read`／`permissions.manage` を上書き可能です。
 
+### ステップ 4：v0.8.0 安定ポリシー合成、多ソースロール所有権と Standalone PostgreSQL RLS
+
+:::tip[New in v0.8.0]
+`v0.8.0` では権限評価と 3DB 永続化を体系的に強化しました（マイグレーション `4920005_policy_role_assignment_origin.sql`・`4920006_policy_origin_lock.sql`、ADR16・ADR17・ADR19 参照）：
+:::
+
+- **安定合成と 4 層共通の親権限拒否**：`policy.PrincipalAuthorizer`・`policy.RestrictionChecker`・`policy.RulesExplicitlyDenied` を追加。`*policy.GrantAuthorizer` は User／Role／Tenant／System 全 4 層で親権限の明示 Deny を統一適用し、透過的な decorator で判定が変わらないことを保証します。
+- **由来別ロール所有権（`Origin`）**：`policy.RoleAssignment` に第一級フィールド `Origin` と原子的 `SyncOriginRoles`／`UnassignRoleByOrigin`・安定ロック行を導入し、手動割当と複数 OIDC IdP のロール同期が互いに上書きしないよう分離しました。
+- **UOW 外の単独読み書きに対する PostgreSQL `FORCE RLS`**：`security/policy/database.Store` の全メソッドを `withExec` 経由へ統一し、業務 UOW 外の入口認可読み取りや管理操作でも PostgreSQL で信頼済み `scope.Current` の transaction-local RLS 付き短トランザクションを実行して 3DB で原子コミットします。
+
 ## 次のステップ
 
 - プロジェクトがシンプルなマルチテナント（1 顧客 1 データ境界）の場合は、そのまま **[HTTP エントリーと監査](http-and-audit.md)** へ進み、認証・認可・トランザクション・セキュリティログを接続しましょう。

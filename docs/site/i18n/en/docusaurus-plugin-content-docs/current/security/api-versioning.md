@@ -161,8 +161,8 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 - **❌ Pitfall: Registering `/livez` or `/readyz` under `v1.Handle`**
   Health and metrics endpoints belong to platform operations and should never carry version prefixes or `Deprecation` headers—always use `vr.HandleUnversioned`.
 - **❌ Pitfall: Maintaining hand-edited OpenAPI copies separate from your router**
-  Separate static files drift quickly; generate per-version specs directly from `VersionedRouter` via `OpenAPIHandler` or `WriteOpenAPIFiles`.
+  Separate static files drift quickly; generate per-version specs directly from `VersionedRouter` via `OpenAPIHandler` or `WriteOpenAPIFiles`. Since `v0.8.0`, `VersionedRouter` also rejects normalized OpenAPI path collisions at registration time and supports `RouteMeta.SuccessStatus`, `Responses`, `OpenAPIPath`, and `ExcludeFromOpenAPI`.
 
 ## Next Steps
 
-- Ready to upgrade an existing `v0.2.0` project or review all 18 `v0.2.0` audit defect fixes in `v0.3.0`? Continue to **[Version Selection & Safe Upgrade Guide](../reference/upgrading.md)**.
+- Ready to pin dependency versions or plan a safe cross-version upgrade? Continue to **[Version Selection & Safe Upgrade Guide](../reference/upgrading.md)**.

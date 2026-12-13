@@ -60,4 +60,8 @@ func uploadInvoice(ctx context.Context, meta blob.MetadataStore, quota blob.Quot
 
 ## Isolated `platform/blob/s3` Sub-Module
 
-`platform/blob/s3` isolates `aws-sdk-go-v2/service/s3` in its own `go.mod`, supporting AWS S3 and S3-compatible stores (RustFS, MinIO, Cloudflare R2, Garage via custom `Endpoint` and `UsePathStyle: true`).
+`platform/blob/s3` isolates `aws-sdk-go-v2/service/s3` in its own `go.mod`, supporting AWS S3 and S3-compatible stores (RustFS, MinIO, Cloudflare R2, Garage via custom `Endpoint` and `UsePathStyle: true`):
+
+```bash
+go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.8.0
+```

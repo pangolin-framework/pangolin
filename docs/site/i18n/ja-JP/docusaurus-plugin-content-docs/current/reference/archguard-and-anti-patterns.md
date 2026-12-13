@@ -52,8 +52,8 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `LAYER_DOMAIN_PURITY` | `domain/` が `database/sql`、`net/http`、DB ドライバ、または `persistence/`、`transport/` を import することを禁止 | なし（純粋性を強制） |
 | `LAYER_APPLICATION_BOUNDARY` | `application/` が具体的な DB ドライバや `transport/http` を import することを禁止 | なし |
 | `LAYER_NO_EXAMPLES_IMPORT` | production パッケージが `examples/` を逆 import することを禁止 | なし |
-| `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | 業務パッケージが `sql.Open`、`pgxpool.New`、`.BeginTx()`、`.Pool()` を直接呼び出すことを禁止 | `//archguard:allow-raw-sql reason=...` |
-| `DATAFILTER_SOFT_DELETE_ESCAPE` | `SoftDeleteTables` に対する Raw SQL `SELECT`/`UPDATE` で `WHERE`/`ON` 句内の `deleted_at` 条件漏れを検査（SQL コメント除去および `SELECT deleted_at` 偽装対策済み） | `//archguard:allow-soft-delete-escape reason=...` |
+| `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | 業務パッケージが `sql.Open`、`pgxpool.New`、`pgx.Connect*`、`.Begin()`、`.BeginTx()`、`.Conn()`、`.Acquire()`、`.Pool()` や生 `QueryRowContext` を直接呼び出すことを禁止（`v0.8.0` で拡充） | `//archguard:allow-raw-sql reason=...` |
+| `DATAFILTER_SOFT_DELETE_ESCAPE` | `SoftDeleteTables` に対する Raw SQL `SELECT`/`UPDATE` で `WHERE`/`ON` 句内の `deleted_at` 条件漏れを検査（SQL コメント除去・`SELECT deleted_at` 偽装対策に加え、`v0.8.0` で `WHERE ... OR` 恒真式および未フィルタ `UNION` 分岐の検知を強化） | `//archguard:allow-soft-delete-escape reason=...` |
 | `SEED_NO_DIALECT_SQL` | Seed ファイル内での方言固有 SQL（`$1` + `ON CONFLICT`、`INSERT IGNORE`、`INSERT OR IGNORE` 等）の直書きを禁止 | `//archguard:allow-dialect-sql reason=...` |
 | `PERMISSION_UNDEFINED` | （`v0.3.0` 新規）`Config.DefinedPermissions`（例：`policyRegistry.Codes()`）指定時、`policy.Require` や `.Authorize` 内の未定義権限コードを検出 | `//archguard:allow-dynamic-permission reason=...` |
 | `I18N_KEY_MISSING` | （`v0.4.0` 新規）`Config.DefinedI18nKeys` 指定時、未定義の翻訳キーを静的検出 | `//archguard:allow-dynamic-i18n reason=...` |

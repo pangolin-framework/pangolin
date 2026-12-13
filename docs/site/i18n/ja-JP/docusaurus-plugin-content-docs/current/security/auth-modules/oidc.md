@@ -40,7 +40,7 @@ OIDC コールバックで `id_token.email == local_user.email` だけを見て�
 ## ステップ 1：独立サブモジュールの追加とマイグレーション（`4400002_identity_oidc.sql`）
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.0
 ```
 
 `4400001_identity.sql` の後に `oidc.MigrationsFor(dialect.Engine)` を適用します：
@@ -244,7 +244,17 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **社内閉域網 IdP と自己署名 CA TLS**：`Config.AllowPrivateNetworks`（RFC1918／ULA／CGNAT の HTTPS を許可しつつ loopback と `169.254.169.254`／`fe80::/10` メタデータ SSRF を遮断）、`Config.AllowLoopback`（テスト用 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify`、`Config.HTTPClientForProvider`。
 - **エンタープライズ認可ゲートと登録ポリシー**：`ProviderConfig.AllowedGroups`（不一致時は `ErrGroupNotAllowed`）および `ProviderConfig.RegistrationMode`（`""` 既定／`"auto"`／`"approval"`／`"disabled"` で `ErrRegistrationDisabled`）。
 - **差し替え可能 `Config.StateStore`**：短命な `AuthState` と `LinkTicket` を `StateStore` インターフェースへ抽象化（既定は上限付きメモリ実装）し、マルチレプリカ環境での Redis／DB 共有に対応。
-- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。さらに各 `ExternalLink` は不変の `LinkID`（マイグレーション `4920009_oidc_link_id.sql`）とインスタンス単位の `ExternalLink.RoleOrigin()` を持ち、`RoleStore` の有無にかかわらずコールバックと連携解除の双方が完全な `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` でフェンシングされ、解除後の再連携（別アカウント／同一アカウント ABA）による古いコールバックのトークン発行や誤削除を防止します。
+- **連携プレビューとリンク管理**：`PeekLinkTicket`（非機密の読み取り専用プレビュー）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（代理拒否、既定でメール一致検証）、`ListAccountLinks`、`UnbindAccountLink`（所有者チェック強制）。
+
+## v0.8.0 強化：信頼世代、設定 Revision／Incarnation、インスタンス単位の `LinkID` フェンスと UOW 原子コミット
+
+:::tip[New in v0.8.0]
+`v0.8.0` では 3DB 追加マイグレーション **`4920004_oidc_issuer_generation.sql`**・**`4920008_oidc_provider_revision.sql`**・**`4920009_oidc_link_id.sql`**（および `security/policy` の `4920005`–`4920006` ロール由来所有権）を導入し、Provider 更新・承認待ちコミット・解除後再連携 ABA の競合を根本解消しました（ADR17・ADR18・ADR20 参照）：
+:::
+
+- **承認待ちアカウントの原子的コミット**：`CompleteUnboundCreate` は `(CreateResult, error)`（`CreateAuthenticated`／`CreatePendingApproval`）を返し、承認待ち時も `err == nil` とすることで外層 `uow.Within` が `Account`＋`ExternalLink` を原子コミットできます（ポリシー検証前の `LinkTicket` 消費も防止）。
+- **信頼世代・設定 Revision・非再利用 Incarnation**：`ProviderConfig` に `Generation`・`Revision`（設定全体の楽観的排他トークン）・128-bit `Incarnation`（`AuthState`／`LinkTicket` へ紐付け）を追加。既存リンクがある状態では Provider 削除や `IssuerURL`/`ClientID` のインプレース変更を拒否（`RotateProviderTrust` を使用）し、`Store.CompareAndSwapProvider(ctx, p, expectedRevision)` で更新を直列化します。
+- **インスタンス単位 `LinkID` フェンスと共有トランザクション `Config.LinkTx`**：各 `ExternalLink` は不変 `LinkID` とインスタンス固有の `RoleOrigin()` を保持します。`Config.LinkTx` を設定するとコールバック・作成／連携・解除で `Store` と `RoleStore` が同一トランザクションを共有し、`RoleStore` の有無にかかわらず（`UpdateLinkSyncedRoles`／`VerifyLink`／`DeleteLink`）完全な `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` でフェンシングして別アカウントおよび同一アカウント ABA 競合を遮断します。
 
 ---
 

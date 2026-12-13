@@ -165,8 +165,8 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 - **❌ 誤區：把 `/livez`、`/readyz` 註冊在 `v1.Handle` 底下**
   健康檢查與 Prometheus `/metrics` 屬於平台運維端點，不應隨業務 API 版本變動或帶上 `Deprecation` 標頭，請一律使用 `vr.HandleUnversioned`。
 - **❌ 誤區：另外手寫靜態 OpenAPI 檔案跟真實路由分開維護**
-  手寫檔案很快就會與實際程式碼漂移；透過 `VersionedRouter` 註冊路由並以 `OpenAPIHandler` 或 `WriteOpenAPIFiles` 輸出，才能確保各版本文件永遠與實際路由一致。
+  手寫檔案很快就會與實際程式碼漂移；透過 `VersionedRouter` 註冊路由並以 `OpenAPIHandler` 或 `WriteOpenAPIFiles` 輸出，才能確保各版本文件永遠與實際路由一致。自 `v0.8.0` 起，`VersionedRouter` 亦會在註冊期攔截正規化後的 OpenAPI 路徑碰撞，並支援於 `RouteMeta` 指定 `SuccessStatus`、`Responses`、`OpenAPIPath` 與 `ExcludeFromOpenAPI`。
 
 ## 下一步
 
-- 準備升級既有 `v0.2.0` 專案，或檢視 `v0.3.0` 修復的 18 項核心審計缺陷？接著閱讀 **[選擇版本與安全升級指南](../reference/upgrading.md)**。
+- 準備固定版本依賴或規劃跨版本安全升級？接著閱讀 **[選擇版本與安全升級指南](../reference/upgrading.md)**。
