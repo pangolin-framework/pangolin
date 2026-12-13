@@ -1,0 +1,105 @@
+---
+title: "Transaction Propagation: Shared vs. Independent Commits"
+description: Test Required shared transactions, independent RequiresNew commits with parent rollback, and automatic context invalidation after scope exit against real PostgreSQL.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/transactions.go';
+
+> **Where you are in the architecture**: `Nested Application Calls ->` **`[ Required (shared root tx) vs. RequiresNew (independent root UOW, separate connection commit, without locking parent view) ]`**
+>
+> **Prerequisites**: Complete [Step 1 of the Bookstore Tutorial (Prepare Demo Services)](bookstore.md) to start local PostgreSQL (only the database is needed; API and Worker can be stopped).
+
+After reading the theory in [Unit of Work](../data/unit-of-work.md), the best way to internalize it is to run an experiment against real PostgreSQL. This sample verifies 5 critical transactional invariants in a single run:
+
+1. Does a `Required` child scope truly share the same root transaction (same Scope ID)?
+2. Does a `RequiresNew` child scope truly start a brand-new root transaction (different Scope ID)?
+3. When the outer parent transaction intentionally fails, are all parent writes rolled back?
+4. Do writes committed earlier by the inner `RequiresNew` transaction survive when the parent rolls back?
+5. After exiting `Within`, is the saved `parent` context invalidated so it can no longer be used for transaction operations?
+
+---
+
+## 1. Prepare the Database and Run the Experiment
+
+With Bookstore's demo PostgreSQL running, change to **`pangolin/examples/basics`** in the repository:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:PANGOLIN_DSN = 'postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable'
+go run ./transactions
+Remove-Item Env:PANGOLIN_DSN
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+PANGOLIN_DSN='postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable' \
+  go run ./transactions
+```
+
+</TabItem>
+</Tabs>
+
+Expected output (all 5 lines print `true`):
+
+```text
+Required shares root: true
+RequiresNew has new root: true
+Parent rolled back: true
+Child committed: true
+Scope closed: true
+```
+
+---
+
+## 2. Full Annotated Source Code
+
+<CodeBlock language="go" title="examples/basics/transactions/main.go">{source}</CodeBlock>
+
+> **Security boundary note**: The hardcoded `local-demo` identity on line 42 is only for this local CLI experiment. In a real HTTP application, `IdentityReader` must come from an authenticated Authn adapter — never trust a Tenant or role claimed in a request body.
+
+---
+
+## 3. Execution Timeline Diagram
+
+Comparing with the code above, here is the exact sequence of events on PostgreSQL:
+
+```text
+Time ──────────────────────────────────────────────────────────────────────────────▶
+
+Conn #1 (Parent tx):   BEGIN ──▶ INSERT(parentID) ──▶ [Required ReadOnly shares Conn #1] ────────────────────────▶ ROLLBACK ❌
+                                                                                            │
+Conn #2 (Child tx):                                                                         └─▶ BEGIN ──▶ INSERT(childID) ──▶ COMMIT ✅
+
+Conn #1 (Verify):      BEGIN READ ONLY ──▶ SELECT count(*) ──▶ Result: parentCount=0, childCount=1
+```
+
+### Why These 5 Verification Results Matter
+
+1. **Required shares root + read-only child view**: Wrapping a child service with `Mode: uow.ReadOnly` inside a writable parent transaction shares the exact same transaction (no extra connection consumed) while strictly locking the child to read-only so it cannot mutate data.
+2. **RequiresNew is not a Savepoint**: Once the child transaction commits, it is durable immediately; even when the parent returns an error on the next line, `childID` stays safely committed in the database.
+3. **Scope invalidation on exit**: Storing `ended = parent` and calling `manager.Current(ended)` after `Within` returns `false`, completely preventing background goroutines from reusing a closed transaction view.
+
+> **Data cleanup**: Each run leaves one new demo book row (with a random ID) in `tenant-a`; run Bookstore's `demo.ps1 down` or reset the demo environment when you finish.
+
+---
+
+## 4. Decision Matrix: `Required` vs. `RequiresNew`
+
+| Business Requirement | Choice | Key Caveats |
+|---|---|---|
+| Multiple services participate in one atomic unit of work (e.g., "create order + reserve stock + write Outbox") | **`uow.Required`** (default) | Any failing child marks the root transaction rollback-only; catching the error in the outer caller cannot allow a commit. |
+| A record must persist independently even if the outer business flow fails (e.g., audit log, external webhook receipt) | **`uow.RequiresNew`** | 1. The child **cannot see** uncommitted parent writes;<br/>2. The pool needs at least a second free connection;<br/>3. Updating a row locked by the parent will wait until timeout. |
+
+Both propagation modes **strictly preserve the parent's Tenant, Principal, Scope Binding, and remaining Deadline** — `RequiresNew` cannot be used to extend a deadline or switch tenants.
+
+## Next Steps
+
+- Return to **[Transactions and Unit of Work](../data/unit-of-work.md)** to review high-level `application.CommandResult` patterns and the 5 common anti-patterns.
+- Continue to **[Neutral Data Access and Database Selection](../data/database.md)** to learn how to rewrite `writeBook` above as a neutral repository portable across PostgreSQL, MySQL, and SQLite.
