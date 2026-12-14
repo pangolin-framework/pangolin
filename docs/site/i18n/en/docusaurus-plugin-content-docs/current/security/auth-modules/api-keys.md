@@ -388,6 +388,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 }
 ```
 
+### v0.8.2 Paginated Listing & Filtering (`ListPage` / `ListByCreatorPage`)
+
+:::tip[New in v0.8.2]
+`v0.8.2` preserves `List` and `ListByCreator` while adding **`svc.ListPage(ctx, authz, req)`** and **`svc.ListByCreatorPage(ctx, authz, creator, req)`** backed by `Store.ListPage` and tri-dialect composite index migration **`4930001_apikey_list_indexes.sql`** (see ADR21):
+:::
+
+- **Keyset cursor & bounded offset**: `apikey.ListRequest` supports `Limit` (default `50`, max `100`), mutually exclusive `Cursor` (opaque `(created_at DESC, id DESC)` keyset token cryptographically bound to the target `ScopeRef`, optional `Creator`, and active filters to reject cross-scope or altered-filter replay) and bounded `Offset` (max `10000`), plus `Status` and `Mode` filters; returned `KeyPage.Items` are always hash-sanitized.
+
 ---
 
 ## Common Pitfalls

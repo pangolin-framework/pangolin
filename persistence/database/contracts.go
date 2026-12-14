@@ -36,6 +36,15 @@ type Capabilities struct {
 	// Isolations lists every isolation level the backend can honor. An
 	// empty list means only the default level is admitted.
 	Isolations []uow.Isolation
+	// RowLockWaitOptions reports engine support for NOWAIT and SKIP LOCKED
+	// row-lock variants (PostgreSQL, MySQL 8+). SQLite reports false; it
+	// serializes ReadWrite transactions instead of locking rows.
+	RowLockWaitOptions bool
+	// TransactionAdvisoryLock reports transaction-scoped advisory locks
+	// released automatically on COMMIT/ROLLBACK (PostgreSQL
+	// pg_advisory_xact_lock). MySQL GET_LOCK is session-scoped and reports
+	// false; SQLite reports false.
+	TransactionAdvisoryLock bool
 }
 
 // Supports reports whether the backend can enforce the requested level.
@@ -61,9 +70,11 @@ var (
 // allowed to run. Admit rejects unsupported combinations; a backend never
 // silently promises an engine guarantee it does not have.
 type Requirements struct {
-	RowLevelSecurity    bool
-	TransactionReadOnly bool
-	Isolation           uow.Isolation
+	RowLevelSecurity        bool
+	TransactionReadOnly     bool
+	Isolation               uow.Isolation
+	RowLockWaitOptions      bool
+	TransactionAdvisoryLock bool
 }
 
 // Admit validates requirements against a truthful capability set and fails
@@ -78,6 +89,12 @@ func Admit(c Capabilities, r Requirements) error {
 	}
 	if r.Isolation != uow.IsolationDefault && !c.Supports(r.Isolation) {
 		missing = append(missing, "isolation-"+isolationName(r.Isolation))
+	}
+	if r.RowLockWaitOptions && !c.RowLockWaitOptions {
+		missing = append(missing, "row-lock-wait-options")
+	}
+	if r.TransactionAdvisoryLock && !c.TransactionAdvisoryLock {
+		missing = append(missing, "transaction-advisory-lock")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%w: backend %s lacks %s", ErrCapabilityRequired, c.Backend, strings.Join(missing, ","))

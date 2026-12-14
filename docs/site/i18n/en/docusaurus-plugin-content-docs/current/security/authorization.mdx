@@ -206,6 +206,15 @@ One of the easiest bugs to ship is typing `"book.write"` instead of `"books.writ
 - **Origin-scoped role ownership (`Origin`)**: `policy.RoleAssignment` adds first-class `Origin` along with atomic `SyncOriginRoles`, `UnassignRoleByOrigin`, and stable origin lock rows so manual assignments and multiple OIDC IdPs never overwrite one another.
 - **Standalone PostgreSQL `FORCE RLS`**: All `security/policy/database.Store` methods route through `withExec`, opening a short store-owned transaction carrying trusted `scope.Current` transaction-local RLS settings when called outside a business UOW and committing atomically across all three engines.
 
+### Step 5: v0.8.2 UOW-Aware `application.Runner` Authorization Timing (`AuthzTiming`)
+
+:::tip[New in v0.8.2]
+`v0.8.2` adds `AuthzTiming` to `application.Runner` and defaults `Permission` checks to **`AuthzTimingInUOW`** (see ADR21):
+:::
+
+- **Read live grants & lock rows inside UOW**: `Runner.RunCommand` and `RunQuery` evaluate `policy.Require(txCtx, ...)` inside the opened UOW **before idempotency replay and business execution**, allowing DB-backed authorizers using `database.Current(txCtx)` or row locks to work directly with `CommandSpec.Permission` / `QuerySpec.Permission` while ensuring revoked callers cannot replay cached idempotent results.
+- **Configurable per runner or operation**: Use `application.WithAuthzTiming(...)` or per-spec `CommandSpec.AuthzTiming` / `QuerySpec.AuthzTiming` to select `AuthzTimingInUOW`, `AuthzTimingBeforeUOW` (fast pre-connection stateless rejection), or `AuthzTimingBeforeAndInUOW`; `AuthorizedCommand` and `AuthorizedQuery` preserve their dual-check contract unchanged.
+
 ## Next Steps
 
 - If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.

@@ -97,6 +97,15 @@ API プロセス自体は **`Apply` を一切呼び出しません**。代わり
 ### Scope Provider の差し替えまたは組織モジュール削除時の追加チェック
 プロジェクトでリソース Scope を有効にしている場合、起動チェックでは `postgres.ScopeInventory`（完全なメタデータを読み取れる信頼された接続経由で使用し、**RLS でフィルタリングされる通常の app Pool を使ってはなりません**）を用いて `registry.CheckInventory` も併せて呼び出し、中立 `resource_scopes`、業務テーブル、未完了イベント、未完了 Job の中に削除済みの Scope Kind が残留していないか確認してください。
 
+### v0.8.2 名前空間を跨ぐバックフィルとモジュール完全性チェック
+
+:::tip[New in v0.8.2]
+フレームワークと下流プロダクトが `pangolin.goose_db_version` を共有し、プロダクト側が大きいバージョン帯（例：`9000001+`）を使用している場合でも、`v0.8.2` からは後から追加された小さい番号のフレームワーク Migration（例：`4930001`）が既定で安全に適用されます（`migration.WithAllowOutOfOrder(true)`、ADR21 参照）：
+:::
+
+- **モジュール単位の完全性検証**：起動チェックでは `runner.CheckModulesCompatibility(ctx, modules)`（または `migration.WithRequiredModules(modules)` 指定による `CheckCompatibility` 自動委譲）を使用し、登録されたモジュール DAG の全 SQL ファイルが `is_applied = true` かつ SHA-256 チェックサム一致であることを検証して、`MAX(version_id)` のみによる見落としを防ぎます。
+- **厳密単調増加または独立台帳オプション**：単一ソースで厳密な単調増加を強制したい場合は `migration.WithAllowOutOfOrder(false)` を指定でき、台帳を分離したい場合は `migration.WithTableNames(versionTable, checksumTable)` と `migration.WithLockKey(key)` を指定できます。
+
 ---
 
 ## 4. Tenant-only から ScopeAware（組織分離）へアップグレードする安全な手順
@@ -116,7 +125,7 @@ API プロセス自体は **`Apply` を一切呼び出しません**。代わり
 ## マイグレーションの黄金律
 
 - **常にフォワードフィックス（Forward-only）**：一度本番へ適用した Migration ファイルは事後に書き換えてはなりません。修正が必要な場合は必ず次のバージョン番号の Migration を新規追加してください。
-- **`allow-missing` で順序乱れを隠蔽しない**：順序の乱れたマイグレーションは通常ブランチマージの競合を示しており、デプロイ前にバージョン番号を修正する必要があります。
+- **名前空間バックフィルとブランチ競合を区別する**：`v0.8.2` はチェックサム検証付きの `WithAllowOutOfOrder(true)` を既定で有効化し、`CheckModulesCompatibility` と組み合わせてフレームワーク＋プロダクト間の安全な補完適用を実現します。単一リポジトリで厳密な単調順序を強制したい場合は `migration.WithAllowOutOfOrder(false)` を明示してください。
 
 ## 次のステップ
 

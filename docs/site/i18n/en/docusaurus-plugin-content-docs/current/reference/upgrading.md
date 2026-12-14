@@ -8,21 +8,37 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.8.1** (released `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.8.2** (released `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.8.1` to `v0.8.2`: Downstream Adoption Fixes, Row Locking & API Key Pagination
+
+:::tip[New in v0.8.2]
+`v0.8.2` resolves 5 framework adoption gaps reported by downstream production deployments on `v0.8.1` (see ADR21), adding zero new third-party dependencies in root `go.mod` and shipping a single additive composite-index migration **`4930001_apikey_list_indexes.sql`** for API key pagination.
+:::
+
+| Area | `v0.8.2` Highlights | Upgrade Notes |
+|---|---|---|
+| **Migration Out-of-Order Backfills & Module Completeness** (`persistence/migration`) | `New` / `NewPostgres` accept `Option` values; enables checksum-verified `WithAllowOutOfOrder(true)` by default for shared framework + product ledgers; adds read-only `CheckModulesCompatibility(ctx, modules)` plus `WithRequiredModules`, `WithTableNames`, and `WithLockKey` | Zero database migrations; pass `migration.WithAllowOutOfOrder(false)` if strict monotonic numbering is desired in single-source repos; prefer `CheckModulesCompatibility` for startup checks |
+| **UOW-Aware `application.Runner` Authorization Timing** (`application`) | Adds `AuthzTiming` (defaults to `AuthzTimingInUOW`, evaluated inside the opened UOW before idempotency replay) so DB-backed authorizers can read `database.Current(txCtx)` or lock rows; configurable via `WithAuthzTiming` and `CommandSpec`/`QuerySpec.AuthzTiming` | Zero database migrations; `Authorizer` now receives the transactional `context.Context` by default; select `AuthzTimingBeforeUOW` or `AuthzTimingBeforeAndInUOW` if stateless pre-connection rejection is required |
+| **Driver-Neutral Row Locks & PostgreSQL Transaction Advisory Locks** (`persistence/database`, `persistence/postgres`, `persistence/bob`) | Adds `database.RowLock`, `Dialect.RowLockClause`, `QuerySpec.Lock`, `EntitySelect[T].ForUpdate/ForShare/...` (routed via `QueryWrite`/`QueryRowWrite` requiring `ReadWrite` UOW), capability flags `RowLockWaitOptions`/`TransactionAdvisoryLock`, `postgres.AdvisoryXactLock`, and `bob.RowLockGuardMod` | Purely additive; SQLite fails closed with `ErrCapabilityRequired` on `NoWait`/`SkipLocked` |
+| **API Key Pagination & Composite Indexes** (`modules/apikey`, `modules/apikey/database`) | Preserves `List` and `ListByCreator`; adds `Service.ListPage` / `ListByCreatorPage` (scope/creator/filter-bound keyset `Cursor` or bounded `Offset`) and `Store.ListPage` | Apply **`4930001_apikey_list_indexes.sql`** when using `modules/apikey/database`; **custom `apikey.Store` implementations must add `ListPage(ctx, target, PageQuery)`** |
+| **Strict OIDC `subject` Validation** (`modules/identity/oidc`) | Adds `oidc.ValidateSubject` (`MaxSubjectLength = 255`) and removes silent `strings.TrimSpace` across unbind and `DBStore` paths, rejecting padded or control-character subjects with `ErrInvalid` | Zero database migrations; callers previously passing whitespace-padded subjects must pass the exact subject |
 
 ---
 
 ## Upgrading from `v0.8.0` to `v0.8.1`: Auth Boundary Fixes & CLI Scaffold Fix
 
 :::tip[New in v0.8.1]
-`v0.8.1` is a zero-new-dependency, zero-new-migration, non-breaking patch release on top of `v0.8.0`: it tightens `modules/identity` sliding idle-timeout deadlines and post-check session touching, preserves `modules/identity/oidc` `IssuerURL` trailing slashes for exact OpenID Connect Discovery 1.0 §4.3 matching, and renders the active CLI version in `pangolin new` scaffolded `README.md`. Existing `v0.8.0` projects can upgrade directly to `@v0.8.1`.
+`v0.8.1` is a zero-new-dependency, zero-new-migration, non-breaking patch release on top of `v0.8.0`: it tightens `modules/identity` sliding idle-timeout deadlines and post-check session touching, preserves `modules/identity/oidc` `IssuerURL` trailing slashes for exact OpenID Connect Discovery 1.0 §4.3 matching, and renders the active CLI version in `pangolin new` scaffolded `README.md`.
 :::
 
 | Area | `v0.8.1` Fix Highlights | Upgrade Notes |
 |---|---|---|
 | **Identity Session Idle Timeout & Touch Timing** (`modules/identity`, `modules/identity/database`) | Tightens `isSessionIdleExpired` to an exclusive deadline (`now >= LastSeenAt + IdleTimeout`, matching absolute `ExpiresAt`); adds upfront/pre-touch `ctx.Err()` and ownership checks across `VerifySession`, `checkTokenAccountStatus`, and `Refresh`, invoking `Store.TouchSession` only after all checks (and refresh token issuance) pass | Zero database migrations; requests arriving at exactly `LastSeenAt + IdleTimeout` now expire. Callers running additional post-verification rejection checks should run inside a `ReadWrite` UOW that rolls back on rejection, or inside a `ReadOnly` UOW |
 | **OIDC `IssuerURL` Trailing Slash Preservation** (`modules/identity/oidc`) | `normalizeAndSealProvider` trims surrounding whitespace only and stores `IssuerURL` verbatim (preserving trailing `/`); `HandleCallback` and `validateTicketAgainstProvider` match `IssuerURL` verbatim per OIDC Discovery 1.0 §4.3 (supporting Auth0, Entra ID, Keycloak, and other trailing-slash issuers) | Zero database migrations; configure trailing-slash issuers verbatim in `ProviderConfig.IssuerURL`. Existing providers without trailing slashes are unaffected |
-| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.1` |
+| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2` |
 
 ---
 
@@ -142,8 +158,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.8.1`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.1`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.8.2`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

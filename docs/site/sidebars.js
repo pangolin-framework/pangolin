@@ -15,7 +15,7 @@ module.exports = {manual: [
   ]},
   {type: 'category', label: '資料存取', items: [
     'data/unit-of-work',
-    'data/database',
+    {type: 'doc', id: 'data/database', className: 'pg-sidebar-updated'},
     'data/entity-first',
     'data/data-filtering-and-queries',
     'data/bob-adapter',
@@ -24,7 +24,7 @@ module.exports = {manual: [
     'data/mysql',
     'data/sqlite',
     'data/idempotency',
-    'data/migrations',
+    {type: 'doc', id: 'data/migrations', className: 'pg-sidebar-updated'},
   ]},
   {type: 'category', label: '身分與多租戶', items: [
     'security/authentication',
@@ -38,7 +38,7 @@ module.exports = {manual: [
     'security/keyring',
     'security/multi-tenancy',
     'security/single-tenant',
-    'security/authorization',
+    {type: 'doc', id: 'security/authorization', className: 'pg-sidebar-updated'},
     'security/resource-scopes',
     'security/organizations',
     'security/http-and-audit',

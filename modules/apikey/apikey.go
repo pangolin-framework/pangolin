@@ -344,6 +344,12 @@ type Store interface {
 	FindBySecretHash(ctx context.Context, secretHash string) (APIKey, error)
 	List(ctx context.Context, target scope.ScopeRef) ([]APIKey, error)
 	ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]APIKey, error)
+	// ListPage returns at most q.Limit keys of target ordered by created_at
+	// DESC, id ASC, strictly after q.After when set and skipping q.Offset,
+	// filtered by q.Status (evaluated at q.Now), q.Mode and q.Creator, plus
+	// the total count of matching keys ignoring q.After and q.Offset.
+	// Implementations MUST page in the database, never load every key.
+	ListPage(ctx context.Context, target scope.ScopeRef, q PageQuery) ([]APIKey, int64, error)
 	Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (APIKey, error)
 	Revoke(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error
 	RevokeWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, at time.Time) error
@@ -664,7 +670,8 @@ func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer,
 	return nil
 }
 
-// List lists all API Keys inside the active scope.
+// List lists all API Keys inside the active scope. Prefer ListPage, which
+// bounds the result size.
 func (s *Service) List(ctx context.Context, authz policy.Authorizer) ([]APIKey, error) {
 	if s == nil || s.cfg.Store == nil {
 		return nil, ErrInvalid

@@ -206,6 +206,15 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 - **多來源角色所有權（`Origin`）**：`policy.RoleAssignment` 新增一級公民 `Origin`，搭配 `SyncOriginRoles`、`UnassignRoleByOrigin` 與穩定鎖列防止空集合併發競態，讓手動角色指派與多個 OIDC IdP 角色同步互不覆寫。
 - **UOW 外獨立讀寫 PostgreSQL `FORCE RLS`**：`security/policy/database.Store` 全方法統一經 `withExec`，於 UOW 外進行入口授權讀取或管理寫入時，在 PostgreSQL 自動以短交易帶入可信 `scope.Current` 的 transaction-local RLS 設定並於三庫單一交易提交。
 
+### 步驟 5：v0.8.2 `application.Runner` 交易內授權時機（`AuthzTiming`）
+
+:::tip[New in v0.8.2]
+`v0.8.2` 為 `application.Runner` 新增 `AuthzTiming` 設定，並將 `Permission` 的預設執行時機調整為 **`AuthzTimingInUOW`**（見 ADR21）：
+:::
+
+- **交易內讀取最新權限與列鎖**：`Runner.RunCommand`／`RunQuery` 預設在開啟 UOW 之後、**冪等結果重播與業務 callback 之前**執行 `policy.Require(txCtx, ...)`，讓透過 `database.Current(txCtx)` 讀取最新狀態或加鎖的 DB-backed Authorizer 可直接搭配 `CommandSpec.Permission`／`QuerySpec.Permission` 使用，且被撤權者絕無法透過舊冪等 key 重播結果。
+- **依場景自訂時機**：可透過 `application.WithAuthzTiming(...)` 或個別 `CommandSpec.AuthzTiming`／`QuerySpec.AuthzTiming` 選擇 `AuthzTimingInUOW`、`AuthzTimingBeforeUOW`（開啟 DB 交易前快速擋下無狀態檢查）或 `AuthzTimingBeforeAndInUOW`（雙重檢查）；高敏感入口 `AuthorizedCommand`／`AuthorizedQuery` 則維持原有雙層重驗契約不變。
+
 ## 下一步
 
 - 如果你的專案是單純多租戶（一客戶一資料邊界），直接前往 **[HTTP 入口與稽核](http-and-audit.md)** 把認證、授權、交易與安全日誌串起來。

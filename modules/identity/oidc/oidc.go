@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -869,15 +871,19 @@ func (s *Service) ListAccountLinks(ctx context.Context, tenantID, accountID stri
 // generation (or the sole matching historical generation if rotated). When
 // multiple historical generations hold the same (providerID, subject) for
 // accountID, ErrConflict is returned; use UnbindAccountLinkForGeneration to
-// target a specific generation explicitly.
+// target a specific generation explicitly. subject is an exact identifier:
+// it is never trimmed, and a malformed subject (see ValidateSubject) is
+// rejected with ErrInvalid.
 func (s *Service) UnbindAccountLink(ctx context.Context, tenantID, accountID, providerID, subject string) error {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || strings.TrimSpace(subject) == "" {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" {
 		return ErrInvalid
+	}
+	if err := ValidateSubject(subject); err != nil {
+		return err
 	}
 	tenantID = strings.TrimSpace(tenantID)
 	accountID = strings.TrimSpace(accountID)
 	providerID = strings.TrimSpace(providerID)
-	subject = strings.TrimSpace(subject)
 	return s.linkSection(ctx, tenantID, func(ctx context.Context) error {
 		return s.unbindCurrentOrSoleLink(ctx, tenantID, accountID, providerID, subject)
 	})
@@ -922,15 +928,18 @@ func (s *Service) unbindCurrentOrSoleLink(ctx context.Context, tenantID, account
 
 // UnbindAccountLinkForGeneration verifies that (providerID, generation, subject)
 // belongs to accountID within tenantID, deletes that exact link, and revokes any
-// roles sourced exclusively from that provider generation.
+// roles sourced exclusively from that provider generation. subject is never
+// trimmed; a malformed subject is rejected with ErrInvalid.
 func (s *Service) UnbindAccountLinkForGeneration(ctx context.Context, tenantID, accountID, providerID string, generation int64, subject string) error {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || strings.TrimSpace(subject) == "" || generation <= 0 {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(providerID) == "" || generation <= 0 {
 		return ErrInvalid
+	}
+	if err := ValidateSubject(subject); err != nil {
+		return err
 	}
 	tenantID = strings.TrimSpace(tenantID)
 	accountID = strings.TrimSpace(accountID)
 	providerID = strings.TrimSpace(providerID)
-	subject = strings.TrimSpace(subject)
 	return s.linkSection(ctx, tenantID, func(ctx context.Context) error {
 		link, err := s.cfg.Store.GetLink(ctx, tenantID, providerID, generation, subject)
 		if err != nil {
@@ -1121,6 +1130,9 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 	}
 	if idToken.Nonce != pending.Nonce {
 		return CallbackResult{}, ErrStateInvalid
+	}
+	if err := ValidateSubject(idToken.Subject); err != nil {
+		return CallbackResult{}, err
 	}
 
 	var rawClaims map[string]json.RawMessage
@@ -1530,7 +1542,40 @@ func (s *Service) consumeTicket(ctx context.Context, tenantID, ticket string) (L
 	if !ok || t.TenantID != tenantID || !t.ExpiresAt.After(now) {
 		return LinkTicket{}, ErrTicketInvalid
 	}
+	// A ticket read back from an external StateStore is untrusted input: its
+	// subject must still be an exact, well-formed identifier.
+	if err := ValidateSubject(t.Subject); err != nil {
+		return LinkTicket{}, errors.Join(ErrTicketInvalid, err)
+	}
 	return t, nil
+}
+
+// MaxSubjectLength bounds an external subject; OpenID Connect Core 1.0 §2
+// limits sub to 255 ASCII characters.
+const MaxSubjectLength = 255
+
+// ValidateSubject rejects an external IdP subject that is empty, longer than
+// MaxSubjectLength bytes, padded with leading or trailing whitespace, or that
+// contains control characters (including NUL, tab, CR and LF) or invalid UTF-8.
+// A subject is an exact, case-sensitive identifier: panGOlin never trims or
+// rewrites it, so storage keys, login lookups and role-origin hashes always
+// agree. Interior spaces and printable UTF-8 are accepted for IdPs that use them.
+func ValidateSubject(subject string) error {
+	if subject == "" || len(subject) > MaxSubjectLength {
+		return fmt.Errorf("%w: external subject must be 1..%d bytes", ErrInvalid, MaxSubjectLength)
+	}
+	if !utf8.ValidString(subject) {
+		return fmt.Errorf("%w: external subject is not valid UTF-8", ErrInvalid)
+	}
+	if strings.TrimSpace(subject) != subject {
+		return fmt.Errorf("%w: external subject has leading or trailing whitespace", ErrInvalid)
+	}
+	for _, r := range subject {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("%w: external subject contains a control character", ErrInvalid)
+		}
+	}
+	return nil
 }
 
 // LinkRoleOrigin identifies exactly one external identity contribution. Hashes

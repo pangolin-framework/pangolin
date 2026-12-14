@@ -49,6 +49,7 @@
         "platform/ratelimit:FuzzRateLimitAllowAndLoginThrottle",
         "modules/identity:FuzzVerifyPasswordAndTOTP",
         "modules/apikey:FuzzValidatePrefixAndSettingsParsing",
+        "modules/apikey:FuzzDecodeListCursor",
         "modules/deviceauth:FuzzVerifyHTTPRequestSignature",
         "modules/pubkeyauth:FuzzVerifyChallengeAndHTTPRequest",
         "modules/serialnumber:FuzzCompileRenderAndStartRoundTrip",
@@ -63,7 +64,12 @@
         "persistence/uow:TestPGL006BeginInvalidResultCleansUpAndRejectsTypedNil",
         "persistence/uow:TestImpersonateDetachesActiveUOWAndSlots",
         "persistence/bob:TestBobORPrecedenceIsolationBypassBlocked",
+        "persistence/bob:TestRowLockGuardModRequiresReadWriteUOW",
         "persistence/database:TestBuildOptimisticUpdateRejectsOwnerAndVersionColumns",
+        "persistence/database:TestLockedQueryRequiresReadWriteUOW",
+        "persistence/postgres:TestAdvisoryXactLockFailsClosedOutsideReadWriteUOW",
+        "persistence/migration:TestRunnerOptionValidation",
+        "application:TestRunnerRevokedPrincipalCannotReplayIdempotentResult",
         "persistence/idempotency:TestIdempotencyCompletionRowsAffectedZeroAndCaseMismatchFailClosed",
         "transport/http:TestClientResolverHardeningAndAdversarialHeaders",
         "transport/http:TestSingleTenantDuplicateHeadersFailClosed",
@@ -80,6 +86,8 @@
         "modules/apikey:TestAPIKeyAuthorizerEnforcesExplicitBaseAndAncestorDenies",
         "modules/apikey:TestAPIKeyTransparentDecoratorInvarianceAndIdentityBoundaries",
         "modules/apikey:TestAPIKeySettingsMultiTenantOrgAncestryAndAdversarialFailClosed",
+        "modules/apikey:TestAPIKeyListPageRejectsInvalidAndReplayedRequests",
+        "modules/identity/oidc:TestOIDCSubjectIsExactAndNeverTrimmed",
         "platform/settings:TestDisallowUserLayerAndIsLocked",
         "modules/deviceauth:TestConfirmCodeRedactionAndBruteForceLockout",
         "modules/deviceauth:TestHigh11AuthzNilSelfServiceImpersonationCrossUserAndCrossTenantRevoke",
@@ -126,7 +134,10 @@
         "tests/portability:TestRealThreeDatabasesFullPlatformPortability",
         "tests/database:TestDatabasePostgresCommitRollbackContract",
         "tests/database:TestDatabaseMySQLCommitRollbackContract",
-        "tests/database:TestDatabaseCapabilityAdmissionContract"
+        "tests/database:TestDatabaseCapabilityAdmissionContract",
+        "tests/database:TestDatabasePostgresRowLockContract",
+        "tests/database:TestDatabaseMySQLRowLockContract",
+        "tests/database:TestDatabasePostgresAdvisoryXactLockContract"
       ]
     },
     "T6_contract_archguard_docs_e2e": {

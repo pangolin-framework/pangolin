@@ -390,6 +390,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 }
 ```
 
+### v0.8.2 分頁查詢與過濾（`ListPage` / `ListByCreatorPage`）
+
+:::tip[New in v0.8.2]
+`v0.8.2` 保留既有 `List`／`ListByCreator` 相容性，並新增分頁 API **`svc.ListPage(ctx, authz, req)`** 與 **`svc.ListByCreatorPage(ctx, authz, creator, req)`**（搭配跨三庫複合索引遷移 **`4930001_apikey_list_indexes.sql`**；見 ADR21）：
+:::
+
+- **Keyset Cursor 與有界 Offset**：`apikey.ListRequest` 支援 `Limit`（預設 `50`、上限 `100`）、互斥的 `Cursor`（不透明 `(created_at DESC, id DESC)` 游標，強制綁定目標 `ScopeRef`、選用 `Creator` 與過濾條件以防跨租戶或跨條件重播）與有界 `Offset`（上限 `10000`），以及 `Status`／`Mode` 篩選；回傳的 `KeyPage.Items` 一律經雜湊脫敏，永不外洩雜湊欄位。
+
 ---
 
 ## 常見誤區

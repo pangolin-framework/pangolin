@@ -390,6 +390,9 @@ func (s *DBStore) CountProviderLinks(ctx context.Context, tenantID, providerID s
 }
 
 func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID string, generation int64, subject string) (ExternalLink, error) {
+	if err := ValidateSubject(subject); err != nil {
+		return ExternalLink{}, err
+	}
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return ExternalLink{}, err
@@ -424,17 +427,21 @@ func (s *DBStore) GetLink(ctx context.Context, tenantID, providerID string, gene
 	return l, nil
 }
 
+// normalizeLinkIdentity trims the internal identifiers but never the external
+// subject, which must already be an exact, well-formed identifier.
 func normalizeLinkIdentity(link ExternalLink) (ExternalLink, error) {
 	link.LinkID = strings.TrimSpace(link.LinkID)
 	link.TenantID = strings.TrimSpace(link.TenantID)
 	link.ProviderID = strings.TrimSpace(link.ProviderID)
-	link.ExternalSubject = strings.TrimSpace(link.ExternalSubject)
 	link.AccountID = strings.TrimSpace(link.AccountID)
 	if link.ProviderGeneration <= 0 {
 		link.ProviderGeneration = 1
 	}
-	if link.LinkID == "" || link.TenantID == "" || link.ProviderID == "" || link.ExternalSubject == "" || link.AccountID == "" {
+	if link.LinkID == "" || link.TenantID == "" || link.ProviderID == "" || link.AccountID == "" {
 		return ExternalLink{}, ErrInvalid
+	}
+	if err := ValidateSubject(link.ExternalSubject); err != nil {
+		return ExternalLink{}, err
 	}
 	return link, nil
 }

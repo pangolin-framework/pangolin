@@ -8,21 +8,37 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.8.1** 正式リリースに対応しています（公開済みの `v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.8.2** 正式リリースに対応しています（公開済みの `v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.8.1` から `v0.8.2` へのアップグレード：実プロダクト導入ギャップ解消・行ロック・API Key ページング
+
+:::tip[New in v0.8.2]
+`v0.8.2` は下流プロダクトによる `v0.8.1` 導入フィードバックの 5 項目を解消するリリースです（ADR21 参照）。ルート `go.mod` への新規サードパーティ依存追加はゼロで、API Key ページング用の追加複合インデックスマイグレーション **`4930001_apikey_list_indexes.sql`** 1 本のみを含みます。
+:::
+
+| 領域 | `v0.8.2` の主な修正・拡張点 | アップグレード時の注意 |
+|---|---|---|
+| **Migration の名前空間横断バックフィルと完全性検査**（`persistence/migration`） | `New`／`NewPostgres` に `Option` を追加；SHA-256 検証付き `WithAllowOutOfOrder(true)` を既定で有効化し、共有台帳でのバックフィルを許可；読み取り専用 `CheckModulesCompatibility(ctx, modules)` と `WithRequiredModules`／`WithTableNames`／`WithLockKey` を追加 | DB マイグレーション不要；単一リポジトリで厳密な単調増加を強制する場合は `migration.WithAllowOutOfOrder(false)` を指定；起動時チェックは `CheckModulesCompatibility` を推奨 |
+| **`application.Runner` の UOW 内認可タイミング**（`application`） | `AuthzTiming`（既定 `AuthzTimingInUOW`、UOW 開始後・冪等リプレイ前に評価）を追加し、`database.Current(txCtx)` や行ロックを使う DB バックエンド Authorizer に対応；`WithAuthzTiming` および `CommandSpec`/`QuerySpec.AuthzTiming` で指定可能 | DB マイグレーション不要；`Authorizer` は既定でトランザクション `context.Context` を受け取ります；接続取得前のステートレス拒否が必要な場合は `AuthzTimingBeforeUOW` または `AuthzTimingBeforeAndInUOW` を設定 |
+| **3DB 中立の行ロックと PostgreSQL トランザクション Advisory Lock**（`persistence/database`、`persistence/postgres`、`persistence/bob`） | `database.RowLock`・`Dialect.RowLockClause`・`QuerySpec.Lock`・`EntitySelect[T].ForUpdate/ForShare/...`（`QueryWrite`/`QueryRowWrite` 経由で `ReadWrite` UOW を強制）、機能フラグ `RowLockWaitOptions`/`TransactionAdvisoryLock`、`postgres.AdvisoryXactLock`、`bob.RowLockGuardMod` を追加 | 追加のみの互換変更；SQLite は `NoWait`／`SkipLocked` に対して `ErrCapabilityRequired` を返却 |
+| **API Key ページネーションと複合インデックス**（`modules/apikey`、`modules/apikey/database`） | 既存の `List`／`ListByCreator` を維持し、`Service.ListPage`／`ListByCreatorPage`（Scope／Creator／フィルタ束縛の keyset `Cursor` または有界 `Offset`）と `Store.ListPage` を追加 | `modules/apikey/database` 利用時は **`4930001_apikey_list_indexes.sql`** を適用；**独自の `apikey.Store` 実装は `ListPage(ctx, target, PageQuery)` の追加が必要** |
+| **OIDC `subject` の厳密検証**（`modules/identity/oidc`） | `oidc.ValidateSubject`（`MaxSubjectLength = 255`）を追加し、リンク解除および `DBStore` における暗黙の `strings.TrimSpace` を廃止；前後空白や制御文字を `ErrInvalid` で拒否 | DB マイグレーション不要；前後空白付き `subject` の自動トリムに依存していた呼び出し側は正確な `subject` を渡してください |
 
 ---
 
 ## `v0.8.0` から `v0.8.1` へのアップグレード：認証境界の修正と CLI 雛形修正
 
 :::tip[New in v0.8.1]
-`v0.8.1` は `v0.8.0` に対する新規依存ゼロ・新規 DB マイグレーションゼロ・破壊的 API 変更ゼロのパッチリリースです。`modules/identity` のスライディングアイドルタイムアウト排他境界と全検証通過後のみのセッション更新、`modules/identity/oidc` の `IssuerURL` 末尾スラッシュ保持（OpenID Connect Discovery 1.0 §4.3 厳密一致）、および `pangolin new` 雛形 `README.md` への CLI バージョン出力を修正しています。既存の `v0.8.0` プロジェクトからそのまま `@v0.8.1` へ更新できます。
+`v0.8.1` は `v0.8.0` に対する新規依存ゼロ・新規 DB マイグレーションゼロ・破壊的 API 変更ゼロのパッチリリースです。`modules/identity` のスライディングアイドルタイムアウト排他境界と全検証通過後のみのセッション更新、`modules/identity/oidc` の `IssuerURL` 末尾スラッシュ保持（OpenID Connect Discovery 1.0 §4.3 厳密一致）、および `pangolin new` 雛形 `README.md` への CLI バージョン出力を修正しています。
 :::
 
 | 領域 | `v0.8.1` の主な修正点 | アップグレード時の注意 |
 |---|---|---|
 | **Identity セッションのアイドルタイムアウトと更新タイミング**（`modules/identity`、`modules/identity/database`） | `isSessionIdleExpired` を排他期限（`now >= LastSeenAt + IdleTimeout`、絶対期限 `ExpiresAt` と統一）へ厳格化；`VerifySession`・`checkTokenAccountStatus`・`Refresh` に事前／更新前 `ctx.Err()` と所有者チェックを追加し、全検証（Refresh 時の Access Token 発行含む）通過後のみ `Store.TouchSession` を呼び出すよう修正 | DB マイグレーション不要；ちょうど `LastSeenAt + IdleTimeout` に到達したリクエストはタイムアウト判定になります。`VerifySession` 後に独自の拒否チェックを行う呼び出し側は、`ReadWrite` UOW 内で拒否時にロールバックするか、`ReadOnly` UOW 内で検証してください |
 | **OIDC `IssuerURL` 末尾スラッシュの厳密保持**（`modules/identity/oidc`） | `normalizeAndSealProvider` で前後空白のみトリムし `IssuerURL` の末尾 `/` をそのまま保存；`HandleCallback` と `validateTicketAgainstProvider` も末尾 `/` を落とさず厳密一致で検証（Auth0・Entra ID・Keycloak など末尾 `/` 付き発行者に準拠） | DB マイグレーション不要；ディスカバリ文書の `issuer` に末尾 `/` が含まれる場合はそのまま `ProviderConfig.IssuerURL` に設定してください。末尾 `/` のない既存設定への影響はありません |
-| **CLI 雛形 `README.md` と 3 言語ドキュメント同期**（`internal/scaffold`、`docs/site`） | `pangolin new` が生成する `README.md` の固定 `0.1.0` を `{{VERSION}}` 動的展開へ修正；3 言語の `v0.8` 強化解説および独立サブモジュール導入手順を同期 | `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.1` で CLI を更新すると反映されます |
+| **CLI 雛形 `README.md` と 3 言語ドキュメント同期**（`internal/scaffold`、`docs/site`） | `pangolin new` が生成する `README.md` の固定 `0.1.0` を `{{VERSION}}` 動的展開へ修正；3 言語の `v0.8` 強化解説および独立サブモジュール導入手順を同期 | `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2` で CLI を更新すると反映されます |
 
 ---
 
@@ -142,8 +158,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.8.1` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.1`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.8.2` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

@@ -8,21 +8,37 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.8.1** 正式版本（已發布之 `v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.8.2** 正式版本（已發布之 `v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.8.1` 升級至 `v0.8.2`：下游產品導入缺口修補、列鎖與 API Key 分頁
+
+:::tip[New in v0.8.2]
+`v0.8.2` 針對下游真實產品導入 `v0.8.1` 的回饋完成 5 項框架缺口修補（詳見 ADR21），維持根 `go.mod` 零新增第三方依賴，並透過單一附加索引遷移 **`4930001_apikey_list_indexes.sql`** 支援 API Key 分頁查詢。
+:::
+
+| 領域 | `v0.8.2` 修補與擴充重點 | 升級注意 |
+|---|---|---|
+| **Migration 跨命名空間補跑與完整集合檢查**（`persistence/migration`） | `New`／`NewPostgres` 新增 `Option` 擴充；預設啟用受 SHA-256 雜湊保護的 `WithAllowOutOfOrder(true)` 支援框架與產品分區版號補跑；新增唯讀 `CheckModulesCompatibility(ctx, modules)` 與 `WithRequiredModules`／`WithTableNames`／`WithLockKey` | 零資料庫遷移；若單一來源專案需恢復嚴格遞增檢查，請顯式傳入 `migration.WithAllowOutOfOrder(false)`；建議啟動檢查改掛 `CheckModulesCompatibility` |
+| **`application.Runner` UOW 內授權時機**（`application`） | 新增 `AuthzTiming`（預設 `AuthzTimingInUOW`，於開啟 UOW 後、冪等重播前執行）讓 DB-backed Authorizer 可讀取 `database.Current(txCtx)` 或加列鎖；支援 `WithAuthzTiming` 與個別 `CommandSpec`/`QuerySpec.AuthzTiming` | 零資料庫遷移；`Authorizer` 現預設收到交易 `context.Context`；若需開啟 DB 交易前即攔截無狀態權限，請設定 `AuthzTimingBeforeUOW` 或 `AuthzTimingBeforeAndInUOW` |
+| **跨三庫列鎖與 PostgreSQL 交易諮詢鎖**（`persistence/database`、`persistence/postgres`、`persistence/bob`） | 新增 `database.RowLock`、`Dialect.RowLockClause`、`QuerySpec.Lock`、`EntitySelect[T].ForUpdate/ForShare/...`（自動路由 `QueryWrite`/`QueryRowWrite` 強制 `ReadWrite` UOW）、誠實能力旗標 `RowLockWaitOptions`/`TransactionAdvisoryLock`、`postgres.AdvisoryXactLock` 與 `bob.RowLockGuardMod` | 純新增 API；SQLite 對 `NoWait`／`SkipLocked` 誠實回傳 `ErrCapabilityRequired` |
+| **API Key 分頁查詢與複合索引**（`modules/apikey`、`modules/apikey/database`） | 保留既有 `List`／`ListByCreator`，新增 `Service.ListPage`／`ListByCreatorPage`（綁定 Scope／Creator／篩選條件之 keyset `Cursor` 或有界 `Offset`）與 `Store.ListPage` | 套用 **`4930001_apikey_list_indexes.sql`**（若啟用 `modules/apikey/database`）；**自訂 `apikey.Store` 實作須補齊 `ListPage(ctx, target, PageQuery)`** |
+| **OIDC `subject` 嚴格驗證**（`modules/identity/oidc`） | 新增 `oidc.ValidateSubject`（`MaxSubjectLength = 255`）並移除解綁與 `DBStore` 所有靜默 `strings.TrimSpace`，對前後空白或控制字元一律回傳 `ErrInvalid` | 零資料庫遷移；先前依賴自動修剪空白的呼叫端須改傳精確 `subject` |
 
 ---
 
 ## 從 `v0.8.0` 升級至 `v0.8.1`：認證邊界修補與 CLI 範本修正
 
 :::tip[New in v0.8.1]
-`v0.8.1` 是 `v0.8.0` 的零新依賴、零新資料庫遷移、零破壞性 API 修補版本：收緊 `modules/identity` Session 閒置逾時排他邊界與全數檢查通過後才觸達、保留 `modules/identity/oidc` `IssuerURL` 尾端斜線以符合 OpenID Connect Discovery 1.0 §4.3 精確比對，並修正 `pangolin new` 生成 `README.md` 版本號渲染。既有 `v0.8.0` 專案可直接升級至 `@v0.8.1`。
+`v0.8.1` 是 `v0.8.0` 的零新依賴、零新資料庫遷移、零破壞性 API 修補版本：收緊 `modules/identity` Session 閒置逾時排他邊界與全數檢查通過後才觸達、保留 `modules/identity/oidc` `IssuerURL` 尾端斜線以符合 OpenID Connect Discovery 1.0 §4.3 精確比對，並修正 `pangolin new` 生成 `README.md` 版本號渲染。
 :::
 
 | 領域 | `v0.8.1` 修補重點 | 升級注意 |
 |---|---|---|
 | **Identity Session 閒置逾時與觸達時機**（`modules/identity`、`modules/identity/database`） | 將 `isSessionIdleExpired` 改為排他截止邊界（`now >= LastSeenAt + IdleTimeout` 即判定逾時，與絕對 `ExpiresAt` 一致）；`VerifySession`、`checkTokenAccountStatus` 與 `Refresh` 補齊 `ctx.Err()` 與主體核對，僅於所有檢查（含 Refresh 簽發 Access Token）通過後才呼叫 `Store.TouchSession` | 零資料庫遷移；當請求時間剛好等於 `LastSeenAt + IdleTimeout` 時改判逾時。若呼叫端於 `VerifySession` 後仍有自訂拒絕檢查，請於 `ReadWrite` UOW 內執行並回滾，或先於 `ReadOnly` UOW 驗證 |
 | **OIDC `IssuerURL` 尾端斜線精確比對**（`modules/identity/oidc`） | `normalizeAndSealProvider` 改為僅去除前後空白、原樣保留 `IssuerURL` 尾端 `/`；`HandleCallback` 與 `validateTicketAgainstProvider` 同步改採逐字精確比對，符合 OIDC Discovery 1.0 §4.3（支援 Auth0、Entra ID、Keycloak 等帶尾端 `/` 之發行者） | 零資料庫遷移；若 IdP 探索文件 `issuer` 包含尾端 `/`，可直接寫入含尾端 `/` 的 `IssuerURL`；既有不含尾端 `/` 的設定不受影響 |
-| **CLI 範本與三語系文件同步**（`internal/scaffold`、`docs/site`） | 修正 `pangolin new` 生成之 `README.md` 透過 `{{VERSION}}` 動態渲染當前 CLI 版本號（取代舊硬寫 `0.1.0`）；同步三語系 `v0.8` 特性與子模組安裝文件 | 透過 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.1` 更新 CLI 後即可生效 |
+| **CLI 範本與三語系文件同步**（`internal/scaffold`、`docs/site`） | 修正 `pangolin new` 生成之 `README.md` 透過 `{{VERSION}}` 動態渲染當前 CLI 版本號（取代舊硬寫 `0.1.0`）；同步三語系 `v0.8` 特性與子模組安裝文件 | 透過 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2` 更新 CLI 後即可生效 |
 
 ---
 
@@ -142,8 +158,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.8.1` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.1`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.8.2` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 

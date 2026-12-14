@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,12 +23,15 @@ type SQLRunner struct {
 	dialect          database.Dialect
 	source           fs.FS
 	minimum, maximum int64
+	opts             runnerOptions
 }
 
 var sqliteMigrationMu sync.Mutex
 
-// New constructs a driver-neutral migration Runner for PostgreSQL, MySQL, or SQLite.
-func New(db *sql.DB, dialect database.Dialect, source fs.FS, minimum, maximum int64) (*SQLRunner, error) {
+// New constructs a driver-neutral migration Runner for PostgreSQL, MySQL, or
+// SQLite. Options default to out-of-order application of missing migrations,
+// the shared framework version/checksum tables and LockKey.
+func New(db *sql.DB, dialect database.Dialect, source fs.FS, minimum, maximum int64, opts ...Option) (*SQLRunner, error) {
 	if db == nil || source == nil || minimum < 0 || maximum < minimum {
 		return nil, errors.New("invalid migration configuration")
 	}
@@ -36,7 +41,16 @@ func New(db *sql.DB, dialect database.Dialect, source fs.FS, minimum, maximum in
 	default:
 		return nil, fmt.Errorf("%w: %q", database.ErrUnsupportedEngine, eff.Engine)
 	}
-	return &SQLRunner{db: db, dialect: eff, source: source, minimum: minimum, maximum: maximum}, nil
+	o, err := resolveOptions(eff.Engine, opts)
+	if err != nil {
+		return nil, err
+	}
+	if o.required != nil {
+		if _, err := collect(source, o.required); err != nil {
+			return nil, fmt.Errorf("%w: required modules: %w", ErrInvalidOption, err)
+		}
+	}
+	return &SQLRunner{db: db, dialect: eff, source: source, minimum: minimum, maximum: maximum, opts: o}, nil
 }
 
 func (r *SQLRunner) gooseDialect() goose.Dialect {
@@ -50,12 +64,7 @@ func (r *SQLRunner) gooseDialect() goose.Dialect {
 	}
 }
 
-func (r *SQLRunner) versionTableName() string {
-	if r.dialect.Engine == database.EnginePostgres {
-		return "pangolin.goose_db_version"
-	}
-	return "pangolin_goose_db_version"
-}
+func (r *SQLRunner) versionTableName() string { return r.opts.versionTable }
 
 func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (returned error) {
 	if ctx == nil {
@@ -70,7 +79,7 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 		if r.db.Stats().MaxOpenConnections == 1 {
 			return errors.New("migration pool requires at least two connections")
 		}
-		owned, err := (PostgresLocker{DB: r.db}).Acquire(ctx, LockKey)
+		owned, err := (PostgresLocker{DB: r.db}).Acquire(ctx, r.opts.lockKey)
 		if err != nil {
 			return err
 		}
@@ -79,14 +88,16 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 			defer cancel()
 			returned = errors.Join(returned, owned.Release(cleanup))
 		}()
-		if _, err = owned.(*sessionLock).conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS pangolin"); err != nil {
-			return err
+		for _, schema := range r.schemas() {
+			if _, err = owned.(*sessionLock).conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+r.dialect.Identifier(schema)); err != nil {
+				return err
+			}
 		}
 	case database.EngineMySQL:
 		if r.db.Stats().MaxOpenConnections == 1 {
 			return errors.New("migration pool requires at least two connections")
 		}
-		owned, err := (MySQLLocker{DB: r.db}).Acquire(ctx, LockKey)
+		owned, err := (MySQLLocker{DB: r.db}).Acquire(ctx, r.opts.lockKey)
 		if err != nil {
 			return err
 		}
@@ -104,7 +115,7 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 	if err != nil {
 		return err
 	}
-	checksumTable := checksumTableName(r.dialect.Engine)
+	checksumTable := r.opts.checksumTable
 	if err := ensureChecksumTable(ctx, r.db, checksumTable); err != nil {
 		return err
 	}
@@ -113,7 +124,10 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 		return err
 	}
 
-	provider, err := goose.NewProvider(r.gooseDialect(), r.db, files, goose.WithTableName(r.versionTableName()))
+	provider, err := goose.NewProvider(r.gooseDialect(), r.db, files,
+		goose.WithTableName(r.versionTableName()),
+		goose.WithAllowOutofOrder(r.opts.allowOutOfOrder),
+	)
 	if err != nil {
 		return err
 	}
@@ -125,30 +139,60 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 	return recordErr
 }
 
+// schemas lists the distinct PostgreSQL schemas of the configured tables.
+func (r *SQLRunner) schemas() []string {
+	var out []string
+	for _, table := range []string{r.opts.versionTable, r.opts.checksumTable} {
+		if s := schemaOf(table); s != "" && !containsString(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func containsString(list []string, v string) bool {
+	for _, item := range list {
+		if item == v {
+			return true
+		}
+	}
+	return false
+}
+
+// tableExists reports whether table exists without creating anything.
+func (r *SQLRunner) tableExists(ctx context.Context, table string) (bool, error) {
+	switch r.dialect.Engine {
+	case database.EnginePostgres:
+		var name sql.NullString
+		if err := r.db.QueryRowContext(ctx, "SELECT to_regclass($1)::text", table).Scan(&name); err != nil {
+			return false, err
+		}
+		return name.Valid, nil
+	case database.EngineMySQL:
+		var count int
+		if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", table).Scan(&count); err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	default:
+		var count int
+		if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&count); err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	}
+}
+
+// CheckCompatibility only reads. It verifies the highest applied version lies
+// within [minimum, maximum] and, when WithRequiredModules is configured, that
+// every required migration is applied and unmodified.
 func (r *SQLRunner) CheckCompatibility(ctx context.Context) error {
 	if ctx == nil {
 		return ErrIncompatible
 	}
-	var exists bool
-	switch r.dialect.Engine {
-	case database.EnginePostgres:
-		var table sql.NullString
-		if err := r.db.QueryRowContext(ctx, "SELECT to_regclass('pangolin.goose_db_version')::text").Scan(&table); err != nil {
-			return errors.Join(ErrIncompatible, err)
-		}
-		exists = table.Valid
-	case database.EngineMySQL:
-		var count int
-		if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", r.versionTableName()).Scan(&count); err != nil {
-			return errors.Join(ErrIncompatible, err)
-		}
-		exists = count > 0
-	case database.EngineSQLite:
-		var count int
-		if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", r.versionTableName()).Scan(&count); err != nil {
-			return errors.Join(ErrIncompatible, err)
-		}
-		exists = count > 0
+	exists, err := r.tableExists(ctx, r.versionTableName())
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
 	}
 	if !exists {
 		return ErrIncompatible
@@ -156,7 +200,7 @@ func (r *SQLRunner) CheckCompatibility(ctx context.Context) error {
 	var current int64
 	query := fmt.Sprintf("SELECT COALESCE(MAX(version_id), 0) FROM %s WHERE is_applied = 1", r.versionTableName())
 	if r.dialect.Engine == database.EnginePostgres {
-		query = "SELECT COALESCE(max(version_id),0) FROM pangolin.goose_db_version WHERE is_applied"
+		query = fmt.Sprintf("SELECT COALESCE(max(version_id),0) FROM %s WHERE is_applied", r.versionTableName())
 	}
 	if err := r.db.QueryRowContext(ctx, query).Scan(&current); err != nil {
 		return errors.Join(ErrIncompatible, err)
@@ -164,7 +208,73 @@ func (r *SQLRunner) CheckCompatibility(ctx context.Context) error {
 	if current < r.minimum || current > r.maximum {
 		return fmt.Errorf("%w: version %d outside [%d,%d]", ErrIncompatible, current, r.minimum, r.maximum)
 	}
+	if r.opts.required != nil {
+		return r.CheckModulesCompatibility(ctx, r.opts.required)
+	}
 	return nil
+}
+
+// CheckModulesCompatibility only reads. It fails with ErrIncompatible when any
+// migration of modules is not applied (including gaps below the highest
+// applied version) or when a recorded checksum differs from the source.
+func (r *SQLRunner) CheckModulesCompatibility(ctx context.Context, modules []ModuleMigrations) error {
+	if ctx == nil {
+		return ErrIncompatible
+	}
+	files, err := collect(r.source, modules)
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	digests, err := checksumsForBundle(files)
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	exists, err := r.tableExists(ctx, r.versionTableName())
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	if !exists {
+		return ErrIncompatible
+	}
+	applied, err := appliedVersions(ctx, r.db, r.dialect, r.versionTableName())
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	var missing []int64
+	for version := range digests {
+		if _, ok := applied[version]; !ok {
+			missing = append(missing, version)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+		return fmt.Errorf("%w: %d required migration(s) not applied: %s", ErrIncompatible, len(missing), formatVersions(missing, 10))
+	}
+	hasChecksums, err := r.tableExists(ctx, r.opts.checksumTable)
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	if hasChecksums {
+		if _, err := verifyRecordedChecksums(ctx, r.db, r.opts.checksumTable, digests); err != nil {
+			if errors.Is(err, ErrIncompatible) {
+				return err
+			}
+			return errors.Join(ErrIncompatible, err)
+		}
+	}
+	return nil
+}
+
+func formatVersions(versions []int64, limit int) string {
+	parts := make([]string, 0, limit+1)
+	for i, v := range versions {
+		if i == limit {
+			parts = append(parts, fmt.Sprintf("... (+%d)", len(versions)-limit))
+			break
+		}
+		parts = append(parts, fmt.Sprint(v))
+	}
+	return strings.Join(parts, ",")
 }
 
 // MySQLLocker acquires a session-bound MySQL advisory lock via GET_LOCK / RELEASE_LOCK.

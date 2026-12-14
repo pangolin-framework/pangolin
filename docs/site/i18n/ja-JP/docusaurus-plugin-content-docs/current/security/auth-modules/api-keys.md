@@ -386,6 +386,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 }
 ```
 
+### v0.8.2 ページネーション一覧とフィルタリング（`ListPage` / `ListByCreatorPage`）
+
+:::tip[New in v0.8.2]
+`v0.8.2` では既存の `List`／`ListByCreator` を維持したまま、ページング API **`svc.ListPage(ctx, authz, req)`** と **`svc.ListByCreatorPage(ctx, authz, creator, req)`**（および 3DB 複合インデックスマイグレーション **`4930001_apikey_list_indexes.sql`**）を追加しました（ADR21 参照）：
+:::
+
+- **Keyset カーソルと有界 Offset**：`apikey.ListRequest` は `Limit`（既定 `50`・上限 `100`）、排他的な `Cursor`（`(created_at DESC, id DESC)` の不透明キーセットカーソル。対象 `ScopeRef`・任意の `Creator`・フィルタ条件を束縛して別スコープや別条件への再利用を拒否）および有界 `Offset`（上限 `10000`）、さらに `Status`／`Mode` フィルタに対応し、返却される `KeyPage.Items` は常にハッシュ除去済みです。
+
 ---
 
 ## よくある落とし穴

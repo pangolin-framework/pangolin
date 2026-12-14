@@ -164,6 +164,12 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 | **引擎級唯讀交易** | ✅ 支援 | ✅ 支援 | ❌ 不提供操作級切換（由 UOW 層攔截宣告的寫入） |
 | **`RequiresNew` 傳播** | ✅ 獨立連線與獨立交易 | ✅ 獨立連線與獨立交易 | ⚠️ 獨立連線；受限單一 writer，父持寫鎖時子寫入可能失敗 |
 | **支援隔離級別** | ReadCommitted / RepeatableRead / Serializable | ReadCommitted / RepeatableRead / Serializable | 僅 `Serializable`（須明示設定） |
+| **列級鎖定（`FOR UPDATE` / `FOR SHARE`）** | ✅ 支援（含 `NOWAIT` / `SKIP LOCKED`） | ✅ 支援（MySQL 8.0+，含 `NOWAIT` / `SKIP LOCKED`） | ⚠️ `Update`/`Share` 仰賴 ReadWrite UOW 序列化；`NoWait`/`SkipLocked` 拒絕並回傳 `ErrCapabilityRequired` |
+| **交易綁定諮詢鎖（`TransactionAdvisoryLock`）** | ✅ `postgres.AdvisoryXactLock` / `TryAdvisoryXactLock` | ❌ 不以 Session 級 `GET_LOCK` 偽裝 | ❌ 不提供 |
+
+:::tip[New in v0.8.2]
+`v0.8.2` 新增一等公民列鎖與交易諮詢鎖契約（見 ADR21）：`QuerySpec.Lock` 與 `EntitySelect[T].ForUpdate()`／`ForShare()`／`ForUpdateNoWait()`／`ForUpdateSkipLocked()` 統一透過 `Dialect.RowLockClause` 產生鎖定子句，並自動經由 `QueryWrite`／`QueryRowWrite` 強制要求可寫 `ReadWrite` UOW（`persistence/bob` 亦提供對應的 `bob.RowLockGuardMod`）；組裝層可透過 `database.Requirements{RowLockWaitOptions: true, TransactionAdvisoryLock: true}` 在啟動前執行誠實能力檢查。
+:::
 
 > **v0.2.0 三資料庫能力說明**：從 `v0.2.0` 起，全平台 7 大基礎設施模組（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`）皆已完成方言中立化並通過真實 **PostgreSQL / MySQL / SQLite** 整合驗證；搭配 [Entity-First 設計](entity-first.md)即可由設定切換引擎。惟 MySQL 與 SQLite 無原生 `FORCE RLS`，高安全隔離仍仰賴 Repository Owner 條件或 PostgreSQL `FORCE RLS`；`examples/bookstore` 與 `pangolin new` 預設範本仍以 PostgreSQL 組裝示範。
 

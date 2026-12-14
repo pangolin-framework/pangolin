@@ -29,3 +29,15 @@ SQL Placeholder 及識別字 quoting 使用 Adapter 的 Dialect；不把 Postgre
 資源不符、無 UOW、唯讀寫入、重疊 SQL 與已結束 context 遵守 uow 契約。錯誤保留 cause；無法確認的 Commit 不可聲稱已回滾。只有 Manager 完成交易，Pool 的最終關閉由建立它的組裝端負責。
 
 SQLite 使用真實 Driver，PostgreSQL／MySQL 使用實際服務；三引擎與完整累積 Gate 已於來源 0d811a21f8b599196f0bad2dd2ee9033d1aa184b 通過，見 [驗收證據](../../docs/evidence/v0.1.0.md)與 [M5 重現指南](../../docs/guides/development.md)。
+
+## 資料列鎖
+
+`database.RowLock` 宣告列鎖：`QuerySpec.Lock` 或 `EntitySelect[T].ForUpdate()`／`ForShare()`／`ForUpdateNoWait()`／`ForShareNoWait()`／`ForUpdateSkipLocked()`／`ForShareSkipLocked()`，SQL 由 `Dialect.RowLockClause` 產生。帶鎖查詢屬寫入意圖：使用 `QuerySpec`／`EntitySelect` 的 `Query`／`QueryRow`（自動走 `QueryWrite`／`QueryRowWrite`），或自行呼叫寫入方法；ReadOnly UOW 一律拒絕。`BuildCount` 不接受列鎖。
+
+| 引擎 | `ForUpdate`／`ForShare` | `NOWAIT`／`SKIP LOCKED` | 交易級 advisory lock |
+|---|---|---|---|
+| PostgreSQL | `FOR UPDATE`／`FOR SHARE` | 支援 | `postgres.AdvisoryXactLock` |
+| MySQL 8.4 | `FOR UPDATE`／`FOR SHARE` | 支援 | 不提供（`GET_LOCK` 為 session 級） |
+| SQLite | 不產生子句，依 ReadWrite 交易單寫序列化 | `ErrCapabilityRequired` | 不提供 |
+
+依賴 `NOWAIT`／`SKIP LOCKED` 或交易級 advisory lock 的組裝以 `Requirements{RowLockWaitOptions: true}`／`{TransactionAdvisoryLock: true}` 交給 `Admit` 檢查（[ADR21](../../docs/adr/ADR21-v082-framework-gap-remediation.md)）。

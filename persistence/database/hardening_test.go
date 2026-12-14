@@ -442,8 +442,27 @@ func FuzzQuerySpecBuildAndIdentifiers(f *testing.F) {
 			Sorts:            []SortField{{Field: sortField}},
 			Limit:            limit,
 			Offset:           offset,
+			Lock:             RowLock((modeSelector >> 2) % 8),
 		}
 		selSQL, _, selErr := spec.BuildSelect(ctx, d)
+		switch {
+		case !spec.Lock.Valid():
+			if selErr == nil {
+				t.Fatalf("invalid row lock %d accepted: %s", spec.Lock, selSQL)
+			}
+		case d.Engine == EngineSQLite && spec.Lock > RowLockShare:
+			if selErr == nil {
+				t.Fatalf("sqlite accepted wait option %d: %s", spec.Lock, selSQL)
+			}
+		case selErr == nil && spec.Lock != RowLockNone:
+			clause, _ := d.RowLockClause(spec.Lock)
+			if !strings.HasSuffix(selSQL, clause) {
+				t.Fatalf("locked select missing trailing %q: %s", clause, selSQL)
+			}
+			if d.Engine == EngineSQLite && (strings.HasSuffix(selSQL, " FOR UPDATE") || strings.HasSuffix(selSQL, " FOR SHARE")) {
+				t.Fatalf("sqlite rendered a row-lock clause: %s", selSQL)
+			}
+		}
 		if selErr == nil {
 			if !strings.Contains(selSQL, "tenant_id") {
 				t.Fatalf("valid BuildSelect missing tenant_id predicate: %s", selSQL)

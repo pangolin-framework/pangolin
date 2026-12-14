@@ -179,6 +179,46 @@ func (s *EntitySelect[T]) Build(ctx context.Context, d Dialect) (string, []any, 
 	return s.spec.BuildSelect(ctx, d)
 }
 
+// WithLock sets the row-locking strategy; see RowLock for engine semantics.
+func (s *EntitySelect[T]) WithLock(lock RowLock) *EntitySelect[T] {
+	s.spec.Lock = lock
+	return s
+}
+
+// ForUpdate locks the selected rows exclusively (FOR UPDATE).
+func (s *EntitySelect[T]) ForUpdate() *EntitySelect[T] { return s.WithLock(RowLockUpdate) }
+
+// ForShare locks the selected rows in shared mode (FOR SHARE).
+func (s *EntitySelect[T]) ForShare() *EntitySelect[T] { return s.WithLock(RowLockShare) }
+
+// ForUpdateNoWait fails immediately instead of waiting for a row lock.
+func (s *EntitySelect[T]) ForUpdateNoWait() *EntitySelect[T] { return s.WithLock(RowLockUpdateNoWait) }
+
+// ForShareNoWait fails immediately instead of waiting for a shared row lock.
+func (s *EntitySelect[T]) ForShareNoWait() *EntitySelect[T] { return s.WithLock(RowLockShareNoWait) }
+
+// ForUpdateSkipLocked skips rows already locked by another transaction.
+func (s *EntitySelect[T]) ForUpdateSkipLocked() *EntitySelect[T] {
+	return s.WithLock(RowLockUpdateSkipLocked)
+}
+
+// ForShareSkipLocked skips rows already locked by another transaction.
+func (s *EntitySelect[T]) ForShareSkipLocked() *EntitySelect[T] {
+	return s.WithLock(RowLockShareSkipLocked)
+}
+
+// Query builds and runs the SELECT on the current unit of work; a locked
+// select runs through QueryWrite and therefore requires a ReadWrite UOW.
+func (s *EntitySelect[T]) Query(ctx context.Context, d Dialect) (Rows, error) {
+	return s.spec.Query(ctx, d)
+}
+
+// QueryRow builds and runs the SELECT as a single-row statement; a locked
+// select runs through QueryRowWrite and therefore requires a ReadWrite UOW.
+func (s *EntitySelect[T]) QueryRow(ctx context.Context, d Dialect) Row {
+	return s.spec.QueryRow(ctx, d)
+}
+
 // BuildCount renders SELECT COUNT(*) with automatic Owner and DataFilter predicates.
 func (m *EntityMeta[T]) BuildCount(ctx context.Context, d Dialect, whereFn func(*WhereBuilder)) (string, []any, error) {
 	spec := m.baseSpec()

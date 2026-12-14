@@ -290,6 +290,10 @@ type QuerySpec struct {
 	Offset           int
 	MaxLimit         int
 	Where            func(*WhereBuilder)
+	// Lock appends an engine row-locking clause to BuildSelect; see RowLock.
+	// Locked SELECTs must run through QueryWrite/QueryRowWrite (Query and
+	// QueryRow helpers do so). BuildCount rejects a locked spec.
+	Lock RowLock
 }
 
 func (q QuerySpec) effectiveMaxLimit() int {
@@ -361,6 +365,10 @@ func (q QuerySpec) BuildSelect(ctx context.Context, d Dialect) (string, []any, e
 	if q.Offset < 0 {
 		return "", nil, fmt.Errorf("%w: offset must be >= 0, got %d", ErrInvalidQuerySpec, q.Offset)
 	}
+	lockClause, err := d.RowLockClause(q.Lock)
+	if err != nil {
+		return "", nil, err
+	}
 
 	prefix := q.columnPrefix(d)
 	cols := make([]string, len(q.Columns))
@@ -416,6 +424,7 @@ func (q QuerySpec) BuildSelect(ctx context.Context, d Dialect) (string, []any, e
 		b.WriteString(d.Placeholder(len(args) + 1))
 		args = append(args, q.Offset)
 	}
+	b.WriteString(lockClause)
 	return b.String(), args, nil
 }
 
@@ -424,6 +433,9 @@ func (q QuerySpec) BuildSelect(ctx context.Context, d Dialect) (string, []any, e
 func (q QuerySpec) BuildCount(ctx context.Context, d Dialect) (string, []any, error) {
 	if d.Placeholder == nil || d.Identifier == nil {
 		return "", nil, fmt.Errorf("%w: invalid dialect", ErrInvalidQuerySpec)
+	}
+	if q.Lock != RowLockNone {
+		return "", nil, fmt.Errorf("%w: COUNT cannot take a row lock", ErrInvalidQuerySpec)
 	}
 	tableSQL, err := q.tableSQL(d)
 	if err != nil {
