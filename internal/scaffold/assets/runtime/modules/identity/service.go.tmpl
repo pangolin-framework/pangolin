@@ -26,11 +26,16 @@ type Config struct {
 	AllowOptionalEmail bool
 	RequireApproval    bool
 	// RequireTOTP optionally enforces TOTP for a tenant (returns true when MFA is mandatory).
-	RequireTOTP          func(ctx context.Context, tenantID string) bool
-	AccessTTL            time.Duration
-	RefreshTTL           time.Duration
-	SessionTTL           time.Duration
-	IdleTimeout          time.Duration
+	RequireTOTP func(ctx context.Context, tenantID string) bool
+	AccessTTL   time.Duration
+	RefreshTTL  time.Duration
+	SessionTTL  time.Duration
+	// IdleTimeout, when positive, enforces a sliding idle expiry with an
+	// exclusive deadline: sessions are rejected at now >= LastSeenAt + IdleTimeout
+	// (consistent with absolute ExpiresAt rejection at now >= ExpiresAt).
+	IdleTimeout time.Duration
+	// SessionTouchInterval throttles best-effort Store.TouchSession updates
+	// (default 30s) performed only after all built-in verification checks pass.
 	SessionTouchInterval time.Duration
 	ImpersonationTTL     time.Duration
 	// TTLResolver optionally resolves dynamic token/session TTLs per tenant at
@@ -204,12 +209,14 @@ func (s *Service) effectiveTTL(ctx context.Context, tenantID string) TTLPolicy {
 	return p
 }
 
+// isSessionIdleExpired reports whether sess has reached or passed its exclusive
+// sliding idle deadline (now >= LastSeenAt + idleTimeout) when idleTimeout > 0.
 func (s *Service) isSessionIdleExpired(sess Session, now time.Time, idleTimeout time.Duration) bool {
-	return idleTimeout > 0 && now.Sub(sess.LastSeenAt) > idleTimeout
+	return idleTimeout > 0 && !now.Before(sess.LastSeenAt.Add(idleTimeout))
 }
 
 func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.Time) {
-	if now.Sub(sess.LastSeenAt) >= s.cfg.SessionTouchInterval {
+	if !now.Before(sess.LastSeenAt.Add(s.cfg.SessionTouchInterval)) {
 		_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
 	}
 }
@@ -242,10 +249,17 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	if err != nil || acc.State != StateActive {
 		return ErrAccountSuspended
 	}
-	if claims.Actor != nil && claims.Actor.Kind == secid.PrincipalUser {
-		actorAcc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Actor.ID)
-		if err != nil || actorAcc.State != StateActive {
+	if claims.Actor != nil {
+		if claims.Actor.ID == "" ||
+			(claims.Actor.Kind != secid.PrincipalUser && claims.Actor.Kind != secid.PrincipalService) ||
+			(claims.Actor.Kind == claims.PrincipalKind && claims.Actor.ID == claims.Subject) {
 			return ErrAccountSuspended
+		}
+		if claims.Actor.Kind == secid.PrincipalUser {
+			actorAcc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Actor.ID)
+			if err != nil || actorAcc.State != StateActive {
+				return ErrAccountSuspended
+			}
 		}
 	}
 	if claims.SessionID == "" {
@@ -273,12 +287,17 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
 		return ErrSessionRevoked
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.maybeTouchSession(ctx, sess, now)
 	return nil
 }
 
 // AccessTokenVerifier returns the KeyRingJWT verifier implementing identity.Verifier
-// (BearerKind) with real-time account suspension and revision enforcement.
+// (BearerKind) with real-time account suspension, revision, and exclusive
+// sliding idle-timeout (now >= LastSeenAt + IdleTimeout) enforcement. Session
+// touches run only after all checks pass.
 func (s *Service) AccessTokenVerifier() *authn.KeyRingJWT { return s.jwt }
 
 // SessionVerifier returns an identity.Verifier accepting opaque browser session
@@ -312,14 +331,26 @@ func (v sessionVerifier) Verify(ctx context.Context, cred secid.Credential) (sec
 	}, nil
 }
 
-// VerifySession validates an opaque session token against the store and active account state.
+// VerifySession validates an opaque session token against the store and active
+// account state. Both absolute expiry (ExpiresAt) and sliding idle timeout
+// (LastSeenAt + IdleTimeout when IdleTimeout > 0) use exclusive deadlines: a
+// session is rejected when now >= deadline. Store.TouchSession (throttled by
+// SessionTouchInterval) is invoked only after all built-in session, idle,
+// account, revision, and context checks pass, so a rejected verification never
+// extends LastSeenAt. Callers performing additional post-verification rejection
+// checks should run inside a persistence/uow ReadWrite transaction that rolls
+// back on rejection, or inside a ReadOnly UOW where database.Store.TouchSession
+// is a safe no-op.
 func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Session, Account, error) {
 	if ctx == nil || strings.TrimSpace(sessionToken) == "" {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
+	if err := ctx.Err(); err != nil {
+		return Session{}, Account{}, err
+	}
 	now := s.now()
 	sess, err := s.cfg.Store.GetSessionByTokenHash(ctx, hashOpaqueToken(sessionToken))
-	if err != nil || sess.Revoked || !sess.ExpiresAt.After(now) {
+	if err != nil || sess.Revoked || sess.TenantID == "" || sess.AccountID == "" || !sess.ExpiresAt.After(now) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
 	ttl := s.effectiveTTL(ctx, sess.TenantID)
@@ -327,11 +358,14 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 		return Session{}, Account{}, ErrSessionRevoked
 	}
 	acc, err := s.cfg.Store.GetAccount(ctx, sess.TenantID, sess.AccountID)
-	if err != nil || acc.State != StateActive {
+	if err != nil || acc.State != StateActive || acc.ID != sess.AccountID || acc.TenantID != sess.TenantID {
 		return Session{}, Account{}, ErrAccountSuspended
 	}
 	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
 		return Session{}, Account{}, ErrSessionRevoked
+	}
+	if err := ctx.Err(); err != nil {
+		return Session{}, Account{}, err
 	}
 	s.maybeTouchSession(ctx, sess, now)
 	return sess, acc, nil
@@ -595,6 +629,9 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	if ctx == nil || strings.TrimSpace(opaqueRefreshToken) == "" {
 		return AuthTokens{}, ErrSessionRevoked
 	}
+	if err := ctx.Err(); err != nil {
+		return AuthTokens{}, err
+	}
 	rt, err := s.cfg.Store.GetRefreshTokenByHash(ctx, hashOpaqueToken(opaqueRefreshToken))
 	if err != nil {
 		return AuthTokens{}, ErrSessionRevoked
@@ -671,7 +708,6 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		}
 		return AuthTokens{}, ErrRefreshReplay
 	}
-	_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
 
 	accessExp := now.Add(ttl.AccessTTL)
 	amr := []string{"refresh"}
@@ -690,6 +726,7 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	if err != nil {
 		return AuthTokens{}, err
 	}
+	_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "refresh.rotated", clientIP, rt.FamilyID)
 	return AuthTokens{
 		Account:      acc,
