@@ -156,6 +156,18 @@
 
 ---
 
+## `v0.8.1` — 認證邊界與 CLI 腳手架修補版
+
+**主題**：於 `v0.8.0` 基線上交付零新依賴、零新遷移的精準缺陷修補：收緊 `modules/identity` Session 閒置逾時排他截止邊界與全檢查通過後才觸達、保留 `modules/identity/oidc` `IssuerURL` 尾端斜線以符合 OIDC Discovery 1.0 §4.3 精確比對，並修正 `pangolin new` 範本 `README.md` 版本號渲染與三語系文件同步。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **Identity 閒置逾時排他邊界與觸達時機修復** | `isSessionIdleExpired` 改採排他截止邊界（`now >= LastSeenAt + IdleTimeout`）；`VerifySession`／`checkTokenAccountStatus`／`Refresh` 補齊 `ctx.Err()` 與主體核對並於全數檢查與發證通過後才呼叫 `Store.TouchSession` | **100% 自建**，零新依賴／零新遷移 | 已交付（`v0.8.1`） |
+| **OIDC `IssuerURL` 尾端斜線精確比對修復** | `normalizeAndSealProvider`、`HandleCallback` 與 `validateTicketAgainstProvider` 原樣保留並逐字比對 `IssuerURL` 尾端斜線，符合 OIDC Discovery 1.0 §4.3 | **100% 自建**，零新依賴／零新遷移 | 已交付（`v0.8.1`） |
+| **CLI 範本 `README.md` 版本渲染與三語系文件同步** | `internal/scaffold` 以 `{{VERSION}}` 動態渲染生成專案 `README.md` 版本號；補齊三語系 `v0.8` 特性與獨立子模組安裝文件 | **100% 自建** | 已交付（`v0.8.1`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。

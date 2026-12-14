@@ -5,6 +5,23 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-14
+
+Targeted patch release on top of `v0.8.0` fixing `modules/identity` sliding idle-timeout boundary and post-check session touching, preserving `modules/identity/oidc` `IssuerURL` trailing slashes for exact OpenID Connect Discovery 1.0 §4.3 matching, rendering the active CLI version in `pangolin new` scaffolded `README.md`, and syncing tri-locale `v0.8` documentation. Zero new third-party dependencies, zero new database migrations, and zero breaking API changes.
+See [docs/release-notes/0.8.1.md](docs/release-notes/0.8.1.md) for the full release notes and [docs/evidence/v0.8.1.md](docs/evidence/v0.8.1.md) for verification evidence.
+
+### Fixed
+
+- **Identity Exclusive Idle-Timeout Boundary & Post-Check Session Touch (`modules/identity`, `modules/identity/database`)**:
+  - Tightened `isSessionIdleExpired` to an exclusive sliding deadline (`now >= LastSeenAt + IdleTimeout`), aligning with absolute `ExpiresAt` expiry semantics (`!ExpiresAt.After(now)`).
+  - Guarded `VerifySession`, `checkTokenAccountStatus`, and `Refresh` with upfront/pre-touch `ctx.Err()` checks and session/account ownership checks, and moved `Refresh`'s `Store.TouchSession` call after `IssueAccessToken` succeeds so rejected verifications or failed refreshes never extend `LastSeenAt`.
+- **OIDC `IssuerURL` Trailing Slash Preservation (`modules/identity/oidc`)**:
+  - Updated `normalizeAndSealProvider` to store `ProviderConfig.IssuerURL` verbatim after trimming surrounding whitespace (preserving trailing slashes required by OpenID Connect Discovery 1.0 §4.3 for issuers such as Auth0, Entra ID, or Keycloak).
+  - Updated `HandleCallback` and `validateTicketAgainstProvider` to compare `IssuerURL` verbatim without stripping trailing slashes, closing exact-issuer mismatch bugs.
+- **CLI Scaffold README Version Rendering & Tri-Locale Docs Sync (`internal/scaffold`, `docs/site`)**:
+  - Replaced the hardcoded `0.1.0` string in `internal/scaffold/assets/common/README.md.tmpl` with `{{VERSION}}` rendered from `scaffold.Version`, covered by regression tests in `internal/scaffold/cli_test.go`.
+  - Synced `v0.8` hardening guidance and independent sub-module `go get` install commands across all three documentation locales (`zh-Hant`, `en`, `ja-JP`).
+
 ## [0.8.0] - 2026-12-13
 
 Delivers pre-`v1.0.0` security, transactional atomicity, concurrency fencing, and regression-prevention hardening across the framework: introduces creator-bound API keys with stable policy composition and worker credential revalidation (ADR16), hardens OIDC provider trust generations, whole-config revisions, non-reused provider incarnations, immutable `ExternalLink.LinkID` instance fences, and origin-scoped role ownership (ADR17, ADR18, ADR20), enforces Blob hard storage quotas, hard upload leases, late-write fence tombstones, and transactional `objectversioning/blob` prune tombstones, routes all standalone `security/policy/database` reads and writes under PostgreSQL `FORCE RLS` (ADR19), adds `postgres.ValidateAppRole` startup privilege/RLS verification, and consolidates cumulative verification with invariant traceability, historical cross-process upgrade checks, and 27 targeted source mutants. Maintains zero new third-party dependencies in root `go.mod` and keeps all `3000001`–`4910004` migrations immutable via additive migrations `4920001`–`4920009`.
