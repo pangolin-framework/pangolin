@@ -75,9 +75,12 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 // is a random identity assigned when the provider row is created and never
 // reused, so a provider deleted and re-created under the same ID is distinct.
 type ProviderConfig struct {
-	TenantID           string            `json:"tenant_id"`
-	ID                 string            `json:"id"`
-	Name               string            `json:"name"`
+	TenantID string `json:"tenant_id"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	// IssuerURL is stored verbatim after trimming surrounding whitespace;
+	// trailing slashes are preserved because OpenID Connect Discovery 1.0 §4.3
+	// requires exact issuer matching.
 	IssuerURL          string            `json:"issuer_url"`
 	ClientID           string            `json:"client_id"`
 	ClientSecret       string            `json:"-"`
@@ -643,7 +646,7 @@ func (s *Service) normalizeAndSealProvider(ctx context.Context, p ProviderConfig
 	p.TenantID = strings.TrimSpace(p.TenantID)
 	p.ID = strings.TrimSpace(p.ID)
 	p.Name = strings.TrimSpace(p.Name)
-	p.IssuerURL = strings.TrimRight(strings.TrimSpace(p.IssuerURL), "/")
+	p.IssuerURL = strings.TrimSpace(p.IssuerURL)
 	p.ClientID = strings.TrimSpace(p.ClientID)
 	p.RedirectURL = strings.TrimSpace(p.RedirectURL)
 	p.CAPEM = strings.TrimSpace(p.CAPEM)
@@ -1161,7 +1164,7 @@ func (s *Service) HandleCallback(ctx context.Context, tenantID, providerID, stat
 		if err != nil {
 			return err
 		}
-		if link.IssuerURL != "" && strings.TrimRight(link.IssuerURL, "/") != cur.IssuerURL {
+		if link.IssuerURL != "" && link.IssuerURL != cur.IssuerURL {
 			return ErrIssuerChangeDenied
 		}
 		acc, err := s.cfg.Identity.GetAccount(ctx, tenantID, link.AccountID)
@@ -1268,7 +1271,7 @@ func validateTicketAgainstProvider(t LinkTicket, p ProviderConfig) error {
 	if p.Incarnation == "" || t.ProviderIncarnation != p.Incarnation || t.ProviderGeneration != gen {
 		return ErrTicketInvalid
 	}
-	if strings.TrimRight(t.IssuerURL, "/") != p.IssuerURL {
+	if t.IssuerURL != p.IssuerURL {
 		return ErrTicketInvalid
 	}
 	if t.ClientID != p.ClientID {
