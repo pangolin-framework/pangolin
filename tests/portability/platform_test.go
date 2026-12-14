@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application"
 	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/distributed"
@@ -198,6 +199,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := runner.CheckCompatibility(ctx); err != nil {
 		t.Fatalf("[%s] migration.CheckCompatibility: %v", h.Name, err)
+	}
+	if err := runner.CheckModulesCompatibility(ctx, mods); err != nil {
+		t.Fatalf("[%s] migration.CheckModulesCompatibility: %v", h.Name, err)
 	}
 
 	// Seed tenant memberships and tenant scope catalog row using dialect-neutral SQL.
@@ -1348,6 +1352,52 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	// Restore aliceCtx for downstream sections.
 	aliceCtx = bindTenant(alice)
 
+	// 12c. v0.8.2 API Key ListPage / ListByCreatorPage (4930001 composite indexes), Runner in-UOW AuthzTiming, and dialect-neutral RowLock across PG/MySQL/SQLite.
+	page1, err := cbSvc.ListPage(aliceCtx, polMgr.Authorizer(), apikey.ListRequest{Limit: 1})
+	if err != nil || page1.Total < 2 || len(page1.Items) != 1 || !page1.HasMore || page1.NextCursor == "" || page1.Items[0].SecretHash != "" {
+		t.Fatalf("[%s] cbSvc.ListPage page1 = (%+v, %v)", h.Name, page1, err)
+	}
+	page2, err := cbSvc.ListPage(aliceCtx, polMgr.Authorizer(), apikey.ListRequest{Limit: 1, Cursor: page1.NextCursor})
+	if err != nil || len(page2.Items) != 1 || page2.Items[0].ID == page1.Items[0].ID {
+		t.Fatalf("[%s] cbSvc.ListPage page2 = (%+v, %v)", h.Name, page2, err)
+	}
+	revPage, err := cbSvc.ListPage(aliceCtx, polMgr.Authorizer(), apikey.ListRequest{Status: apikey.StatusRevoked})
+	if err != nil || revPage.Total < 1 {
+		t.Fatalf("[%s] cbSvc.ListPage(StatusRevoked) = (%+v, %v)", h.Name, revPage, err)
+	}
+	selfPage, err := cbSvc.ListByCreatorPage(noMail1Ctx, nil, noMail1P, apikey.ListRequest{Limit: 10})
+	if err != nil || selfPage.Total < 1 {
+		t.Fatalf("[%s] cbSvc.ListByCreatorPage(self) = (%+v, %v)", h.Name, selfPage, err)
+	}
+	inUOWAuth := portUOWAuthorizer{base: polMgr.Authorizer()}
+	appRunner, err := application.NewRunner(mgr, inUOWAuth, nil)
+	if err != nil {
+		t.Fatalf("[%s] application.NewRunner: %v", h.Name, err)
+	}
+	lockedKeyID, err := application.RunCommand(aliceCtx, appRunner, application.CommandSpec{Permission: apikey.PermissionRead}, func(txCtx context.Context) (string, error) {
+		ex, err := dbport.Current(txCtx)
+		if err != nil {
+			return "", err
+		}
+		lockSQL, err := dialect.RowLockClause(dbport.RowLockUpdate)
+		if err != nil {
+			return "", err
+		}
+		q := fmt.Sprintf(
+			"SELECT id FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s ORDER BY created_at DESC, id ASC LIMIT 1%s",
+			dialect.Table("pangolin_security", "api_keys"),
+			dialect.Placeholder(1), dialect.Placeholder(2), dialect.Placeholder(3), lockSQL,
+		)
+		var id string
+		if err := ex.QueryRowWrite(txCtx, q, tenantRef.TenantID, tenantRef.Kind, tenantRef.ID).Scan(&id); err != nil {
+			return "", err
+		}
+		return id, nil
+	})
+	if err != nil || lockedKeyID == "" {
+		t.Fatalf("[%s] application.RunCommand in-UOW authz + RowLockUpdate = (%q, %v)", h.Name, lockedKeyID, err)
+	}
+
 	// 13. Neutral modules/deviceauth/database (Registration, Challenge-Response, Signed HTTP Request, Rotation, Revocation)
 	devStore, err := devdb.NewStore(h.AuthorityDB, dialect)
 	if err != nil {
@@ -2192,6 +2242,17 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if cnt, err := whSvc.Publish(bobOrgCtx, "port.ping", json.RawMessage(`{"scope":"org"}`)); err != nil || cnt != 0 {
 		t.Fatalf("[%s] webhook cross-scope Publish = (%d, %v), want (0, nil)", h.Name, cnt, err)
 	}
+}
+
+type portUOWAuthorizer struct {
+	base policy.Authorizer
+}
+
+func (a portUOWAuthorizer) Authorize(ctx context.Context, perm string) error {
+	if _, err := dbport.Current(ctx); err != nil {
+		return err
+	}
+	return a.base.Authorize(ctx, perm)
 }
 
 type portArchiveSink struct {

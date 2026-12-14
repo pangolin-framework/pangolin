@@ -228,6 +228,9 @@ func (s *stubStore) List(ctx context.Context, target scope.ScopeRef) ([]apikey.A
 func (s *stubStore) ListByCreator(ctx context.Context, target scope.ScopeRef, creator scope.PrincipalRef) ([]apikey.APIKey, error) {
 	return s.base.ListByCreator(ctx, target, creator)
 }
+func (s *stubStore) ListPage(ctx context.Context, target scope.ScopeRef, q apikey.PageQuery) ([]apikey.APIKey, int64, error) {
+	return s.base.ListPage(ctx, target, q)
+}
 func (s *stubStore) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
 	if s.rotateErr != nil {
 		return apikey.APIKey{}, s.rotateErr

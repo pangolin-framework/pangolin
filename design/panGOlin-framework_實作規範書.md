@@ -339,6 +339,8 @@ flowchart TB
 | Event Consumer | Explicit | 有本機狀態與 Inbox 時使用 Transaction | Broker ACK 以持久化結果為準 |
 | Streaming | Per-operation | 不保留長時間交易 | 使用操作確認機制 |
 
+`application.Runner` 以 `AuthzTiming` 決定 Permission 的評估位置，預設 `AuthzTimingInUOW`：於 admission 後以交易 context 評估 Permission 與可選 Resource Policy，且早於冪等重播；`AuthzTimingBeforeUOW` 僅於 UOW 前評估 Permission；`AuthzTimingBeforeAndInUOW` 兩處皆評估。任何時機下，設定錯誤（缺 Authorizer、Resource Policy 未配 Permission、冪等或 UOW 選項不合法、未知時機）都必須在開 UOW 前拒絕。粗粒度入口政策仍屬 §3.1 第 4 步的 Transport 責任（ADR21）。
+
 <a id="s-3.3"></a>
 
 ### 3.3 標準錯誤契約
@@ -1153,6 +1155,7 @@ API Key 模組必須明確區分兩種持久化授權模式（`authority_mode`�
 2. **受控主體評估邊界**：評估持久化建立者時保留 API Key 自身的獨立服務主體（`service:apikey:<id>`），透過中立 `scope.MembershipChecker`、`policy.PrincipalAuthorizer` 與帳號活性 Port 評估建立者，絕不公開任意修改已驗證 `Identity(ctx)` 的 setter、不濫用 impersonation `Actor`、也不允許 API Key 遞迴建立 `creator_bound` 金鑰。依賴故障時可區分「拒絕」與「權威不可用（`ErrAuthorityUnavailable`）」，但兩者皆不可授予存取，絕不回退至持久化權限快照。
 3. **穩定 Policy 組合契約**：`security/policy` 以獨立公開介面區分正向授權（`PrincipalAuthorizer`）與僅能縮限的顯式拒絕（`RestrictionChecker`），統一父權限顯式拒絕跨 User／Role／Tenant／System 層級的阻擋語意（正向評估遵循 `Allowed(Rules)` 優先序，高優先層 Allow 可覆寫低優先層父權限 Deny；`RestrictionChecker` 對任何顯式拒絕一律阻擋）；對任何 `policy.Authorizer` 套用透明記錄／追蹤 decorator 不得改變允許或拒絕結果。領域資源授權（如站台／專案 allowlist 與即時 ownership）仍由領域模組透過既有 `policy.Require` 與 `ResourcePolicy` 搭配可信金鑰中繼資料接線，不把業務資源模型寫進通用框架。
 4. **背景工作與交易線性化**：由 API Key 觸發的委派背景工作在 `jobs.Job` 僅保存非機密 `CredentialID`（絕不保存明文 secret，且 `jobs/database` 與 `jobs/postgres` 入列時皆核對與呼叫端主體一致）。可信內部 Worker（非 API Key 之 `PrincipalService` 綁定目標 Scope）在執行前與最終 `uow.ReadWrite` 寫入交易內呼叫 `apikey.Service.Revalidate`（搭配 `LockRow: true` 透過 `Store.GetForShare` 鎖定金鑰列），與併發撤銷操作嚴格線性化。
+5. **有界列表**：API Key 管理列表使用 `ListPage`／`ListByCreatorPage`，排序固定 `created_at DESC, id ASC`，`Limit` 上限 100、Offset 上限 `MaxPageOffset`，Offset 與 keyset Cursor 互斥；Cursor 綁定 scope、creator 與篩選條件，重放於其他範圍必須拒絕；`Store.ListPage` 必須在資料庫分頁，回傳不含 secret hash（ADR21）。
 
 <a id="s-8"></a>
 
@@ -1167,6 +1170,8 @@ Domain/Application 定義專用 Repository Port，PostgreSQL Adapter 以 `pgx` �
 中立 `database.Executor` 依操作宣告 SQL 意圖：`Exec`、`QueryRowWrite`、`QueryWrite` 是寫入；`QueryRow`、`Query` 是讀取。`QueryRowWrite` 用於會回傳單列的 INSERT／UPDATE／DELETE，`QueryWrite` 用於會回傳多列的寫入。所有寫入方法先檢查目前 UOW 為可寫交易；ReadOnly 根與 ReadOnly Required 子視圖一律拒絕。Adapter 與 Repository 不得把會變更資料的 SQL 傳給讀取方法。
 
 讀取方法的寫入限制是呼叫端 API 契約，不是任意 SQL 分類器或安全沙箱；中立 Port 不承諾辨識或阻擋被錯誤傳入 `Query`／`QueryRow` 的變更語句。引擎唯讀交易屬獨立 capability：要求強制引擎唯讀的 Profile 必須在組裝時拒絕不具該能力的 Adapter。故 SQLite 的 UOW 寫入 guard 保護明示寫入 API，不宣稱 SQLite 可對誤用讀取 API 的 SQL 強制唯讀。
+
+資料列鎖以 `database.RowLock` 宣告：PostgreSQL／MySQL 產生 `FOR UPDATE`／`FOR SHARE`（可帶 `NOWAIT`／`SKIP LOCKED`）；SQLite 不產生子句，依 ReadWrite 交易單寫序列化，`NOWAIT`／`SKIP LOCKED` 必須以 `ErrCapabilityRequired` 拒絕而非靜默等待。帶鎖查詢屬寫入意圖，必須經 `QueryWrite`／`QueryRowWrite` 執行（`QuerySpec`／`EntitySelect` 的 `Query`／`QueryRow` 自動處理），ReadOnly 範圍一律拒絕。需要 `NOWAIT`／`SKIP LOCKED` 或交易級 advisory lock 的 Profile 以 `Requirements.RowLockWaitOptions`／`TransactionAdvisoryLock` 在組裝時 admission；交易級 advisory lock 僅 PostgreSQL 提供（`postgres.AdvisoryXactLock`），MySQL `GET_LOCK` 為 session 級，不得冒充（ADR21）。
 
 <a id="s-8.2"></a>
 
@@ -1238,6 +1243,8 @@ M0 固定部署 Port 於 `persistence/migration/contracts.go`：Runner.Apply／C
 
 
 正式環境採單一 Migration Tool（建議在啟動週期前選定 `goose` 或 `golang-migrate`，不得每模組混用）。每個模組獨立版本目錄，部署管線負責排序與衝突檢測；API 程序啟動時只檢查相容性，不自行偷偷修改正式 DB。Rollback 必須評估不可逆資料遷移，採向前修復而非盲目 Down。
+
+框架與產品共用版本空間時，框架新版可能帶入低於已套用產品版本的 migration；部署 Runner 預設補跑這些缺漏版本（`WithAllowOutOfOrder`，可關閉），並可用 `WithTableNames` 讓產品使用獨立版本表。只比對最高版本不足以判定相容：Ready 前的相容性檢查應以 `CheckModulesCompatibility` 或 `WithRequiredModules` 唯讀驗證全部必要版本已套用且 checksum 未變（ADR21）。
 
 <a id="s-9"></a>
 

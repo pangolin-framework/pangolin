@@ -1,11 +1,22 @@
 # Goose 部署遷移
 
-`NewPostgres(sqlDB, fs, minimum, maximum)` 實作部署 Runner；`Apply` 驗證模組 DAG、缺漏／重複版本與版本順序，再以 Goose v3.30.0 執行。所有模組共用 `pangolin.goose_db_version` 及 `LockKey=0x70616e676f6c696e` 的 session advisory lock。JoinFS 可掛載各 package 的 embedded migration。
+`New(sqlDB, dialect, fs, minimum, maximum, opts...)` 實作 PostgreSQL／MySQL／SQLite 部署 Runner；`NewPostgres(sqlDB, fs, minimum, maximum, opts...)` 是同一實作的 PostgreSQL 形式。`Apply` 驗證模組 DAG、缺漏／重複版本與版本順序，再以 Goose v3.30.0 執行。預設所有模組共用 `pangolin.goose_db_version`（MySQL／SQLite 為 `pangolin_goose_db_version`）及 `LockKey=0x70616e676f6c696e` 的 session advisory lock。JoinFS 可掛載各 package 的 embedded migration。
+
+## 補跑與版本空間（Options）
+
+- `WithAllowOutOfOrder(bool)`：預設 `true`。框架與產品共用版本空間時，框架新版常帶入比已套用產品 migration 更小的版本號；Runner 會先補跑缺漏版本、再套用新版本（Goose `WithAllowOutofOrder`）。傳入 `false` 恢復嚴格遞增，遇缺漏版本在任何 DDL 前拒絕。
+- `WithTableNames(versionTable, checksumTable)`：讓產品使用獨立的版本表與 checksum 表。PostgreSQL 接受 `schema.table` 或 `table`；MySQL／SQLite 只接受單層名稱。每段需符合 `[A-Za-z_][A-Za-z0-9_]*` 且 ≤ 63 bytes，兩表不得同名；違反時回傳 `ErrInvalidOption`。
+- `WithRequiredModules(modules)`：讓 `CheckCompatibility` 另外驗證這些模組的每一個 migration 都已套用且未被竄改。
+- `WithLockKey(key)`：覆寫部署鎖鍵；同一資料庫的 Runner 應維持相同鍵讓 DDL 序列化。
+
+## 鎖與連線
 
 `PostgresLocker.Acquire` 的 Lock 保有獨占 SQL session，Release 同 session 解鎖。取消不略過有界清理；無法確認鎖狀態就丟棄連線，不交回可能持鎖的 Pool。Injected sql.DB 由部署組裝關閉。
 
-`Apply` 使用 Goose `PostgresSessionLocker`／`WithLockID` 保護整個部署操作，包含 `Up` 在正式執行前的 `HasPending` 與版本表初始化。Provider 不再重複取得相同鎖；遷移 SQL 使用另一條部署連線，因此 Pool 必須允許至少兩條連線（未設定最大值亦可）。各模組 SQL 檔名版本在整個應用中唯一；相依模組的最大版本必須小於使用者模組的最小版本，缺漏、循環、重複或倒序會在任何 DDL 前拒絕。
+`Apply` 使用 session advisory lock（PostgreSQL）或 `GET_LOCK`（MySQL）保護整個部署操作，包含 `Up` 在正式執行前的 `HasPending` 與版本表初始化。遷移 SQL 使用另一條部署連線，因此 Pool 必須允許至少兩條連線（未設定最大值亦可）。各模組 SQL 檔名版本在整個應用中唯一；使用者模組的最小版本必須大於其相依模組的最小版本，缺漏、循環、重複或倒序會在任何 DDL 前拒絕。
 
-`CheckCompatibility` 只讀版本範圍，不執行遷移，供 API Ready 前使用。遷移預設向前修復，不能以啟動 API 自動升級。`ScopeMigrations` 提供中立 `pangolin.resource_scopes` catalog，tenant-only 應用不載入組織 schema。
+## 相容性檢查
+
+`CheckCompatibility` 只讀，不執行遷移、不建表，供 API Ready 前使用：檢查最高已套用版本位於 `[minimum, maximum]`。只看最高版本無法發現「低於最高版本的缺漏」（例如已套用產品 `5000001`，但框架 `4930001` 尚未補跑），因此正式部署應以 `WithRequiredModules` 或 `CheckModulesCompatibility(ctx, modules)` 驗證完整版本集合與 checksum。遷移預設向前修復，不能以啟動 API 自動升級。`ScopeMigrations` 提供中立 `pangolin.resource_scopes` catalog，tenant-only 應用不載入組織 schema。
 
 驗證：`go test ./persistence/migration` 及 `go test -tags=integration ./tests/integration/isolation`；雙部署與中斷復原必須使用真實 PostgreSQL，單純 SQL 字串測試不代表資料庫驗收完成。

@@ -103,6 +103,23 @@ func WriteGuardHook[T any](ctx context.Context, _ bob.Executor, _ T) (context.Co
 	return WithWriteQueryIntent(ctx), nil
 }
 
+// RowLockGuardMod guards a bob SELECT carrying a row lock (for example
+// sm.ForUpdate() / sm.ForShare()). It fails closed unless the active Unit of
+// Work is ReadWrite and marks the returned context with write query intent, so
+// Executor.QueryContext routes through database.Executor.QueryWrite. SQLite
+// renders no lock clause, so this guard is what keeps a ReadOnly UOW from
+// silently reading without the intended writer serialization. When the mod is
+// applied by bob at build time the ReadWrite check still runs; pass the
+// returned context to bob.One/All/Cursor to also carry the write intent.
+func RowLockGuardMod[Q any]() bob.ContextualModFunc[Q] {
+	return func(ctx context.Context, _ Q) (context.Context, error) {
+		if err := uow.Check(ctx, true); err != nil {
+			return ctx, err
+		}
+		return WithWriteQueryIntent(ctx), nil
+	}
+}
+
 // ContextualOwnerMod returns a bob.ContextualModFunc that automatically binds
 // the trusted Owner from database.CurrentOwner(ctx) into every query's WHERE
 // clause. Missing or untrusted scope bindings fail closed with scope.ErrDenied.
