@@ -42,6 +42,8 @@ type PermissionCodes struct {
 
 // TTLPolicy configures dynamic token and session lifetimes returned by
 // Config.TTLResolver. Zero-value fields fall back to the static Config TTLs.
+// IdleTimeout, when positive, uses an exclusive sliding deadline
+// (rejected when now >= LastSeenAt + IdleTimeout).
 type TTLPolicy struct {
 	AccessTTL   time.Duration
 	RefreshTTL  time.Duration

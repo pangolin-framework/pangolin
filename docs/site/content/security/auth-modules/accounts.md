@@ -243,7 +243,7 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
   - `UpdateProfile`／`AdminUpdateAccount`：樂觀鎖更新 `DisplayName` 與 `Email` 且**不遞增 `Revision`**（避免無故踢除線上 Session）。
   - `DeleteAccount`（含 `Config.OnAccountDeleted` 回呼）：拒絕代入操作，刪除帳號並由資料庫外鍵級聯清理 Session、Refresh Token 與復原碼。
   - `ResetPassword`（管理員，拒絕代入）與 `ResetPasswordSystem`（CLI／Bootstrap 無主體重設），以及 `RegisterRequest.InitialState` 與 `CreateExternalAccountWithOptions`。
-- **動態 TTL、閒置逾時與節流觸達**：支援 `Config.TTLResolver` 動態計算 Access／Refresh／Session TTL、`Config.IdleTimeout` 滑動閒置期限與 `Config.SessionTouchInterval`（預設 `30s`，唯讀 UOW 內安全跳過寫入）。
+- **動態 TTL、閒置逾時與節流觸達**：支援 `Config.TTLResolver` 動態計算 Access／Refresh／Session TTL、`Config.IdleTimeout` 滑動閒置期限（採排他截止邊界 `now >= LastSeenAt + IdleTimeout` 即判定逾時，與絕對 `ExpiresAt` 一致）與 `Config.SessionTouchInterval`（預設 `30s`，僅在所有內建驗證檢查通過後才觸達，唯讀 UOW 內安全跳過寫入；若呼叫端於 `VerifySession` 後仍有自訂拒絕檢查，請於 `ReadWrite` UOW 內執行並在拒絕時回滾，或先於 `ReadOnly` UOW 驗證）。
 - **可自訂權限碼（`Config.Permissions`）**：允許產品依自身命名空間覆寫預設 `identity.accounts.*`／`identity.impersonate` 權限碼。
 
 ---
