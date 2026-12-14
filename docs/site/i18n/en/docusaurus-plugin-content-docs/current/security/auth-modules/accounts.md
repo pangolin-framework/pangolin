@@ -235,7 +235,7 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
   - `UpdateProfile` / `AdminUpdateAccount`: optimistic-locked updates of `DisplayName` and `Email` **without incrementing `Revision`** so active sessions are not kicked.
   - `DeleteAccount` (with `Config.OnAccountDeleted`): rejects impersonated callers and cascades session, refresh-token, and recovery-code cleanup.
   - `ResetPassword` (admin, rejects impersonation), `ResetPasswordSystem` (CLI/bootstrap reset), `RegisterRequest.InitialState`, and `CreateExternalAccountWithOptions`.
-- **Dynamic TTL, sliding idle timeout & throttled touch**: `Config.TTLResolver`, `Config.IdleTimeout`, and `Config.SessionTouchInterval` (default `30s`; safely skipped inside read-only UOWs).
+- **Dynamic TTL, sliding idle timeout & throttled touch**: `Config.TTLResolver`, `Config.IdleTimeout` (exclusive deadline: sessions are rejected at `now >= LastSeenAt + IdleTimeout`, matching absolute `ExpiresAt`), and `Config.SessionTouchInterval` (default `30s`; invoked only after all built-in verification checks pass and safely skipped inside read-only UOWs — callers adding custom post-verification rejection checks should run inside a `ReadWrite` UOW that rolls back on rejection or verify inside a `ReadOnly` UOW).
 - **Custom permission codes (`Config.Permissions`)**: Override default `identity.accounts.*` / `identity.impersonate` codes to fit product namespaces.
 
 ---

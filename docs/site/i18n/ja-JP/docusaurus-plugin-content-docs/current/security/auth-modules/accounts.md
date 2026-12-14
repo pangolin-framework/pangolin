@@ -231,7 +231,7 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
   - `UpdateProfile`／`AdminUpdateAccount`：楽観ロックで `DisplayName` と `Email` を更新しつつ **`Revision` を加算しない**ため、既存セッションを強制切断しません。
   - `DeleteAccount`（`Config.OnAccountDeleted` コールバック付き）：代理操作を拒否し、セッション・Refresh Token・リカバリコードを連鎖削除します。
   - `ResetPassword`（管理者向け・代理拒否）、`ResetPasswordSystem`（CLI／ブートストラップ向け）、`RegisterRequest.InitialState` および `CreateExternalAccountWithOptions`。
-- **動的 TTL・スライディングアイドルタイムアウト・スロットル更新**：`Config.TTLResolver`、`Config.IdleTimeout`、`Config.SessionTouchInterval`（既定 `30s`、読み取り専用 UOW では安全にスキップ）。
+- **動的 TTL・スライディングアイドルタイムアウト・スロットル更新**：`Config.TTLResolver`、`Config.IdleTimeout`（排他的締切：`now >= LastSeenAt + IdleTimeout` で失効と判定し、絶対期限 `ExpiresAt` と統一）、`Config.SessionTouchInterval`（既定 `30s`、組み込み検証チェックがすべて通過した後にのみ更新され、読み取り専用 UOW では安全にスキップ。呼び出し側で `VerifySession` 後に追加の拒否チェックを行う場合は、`ReadWrite` UOW 内で実行し拒否時にロールバックするか、`ReadOnly` UOW で検証してください）。
 - **カスタム権限コード（`Config.Permissions`）**：既定の `identity.accounts.*`／`identity.impersonate` を製品独自の権限コードへ上書きできます。
 
 ---
