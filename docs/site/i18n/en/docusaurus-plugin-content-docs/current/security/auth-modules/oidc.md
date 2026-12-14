@@ -40,7 +40,7 @@ Many tutorials automatically link an OIDC callback to an existing local account 
 ## Step 1: Install the Isolated Sub-Module & Apply Migration (`4400002_identity_oidc.sql`)
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.0
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.1
 ```
 
 Add `oidc.MigrationsFor(dialect.Engine)` right after `4400001_identity.sql`:
@@ -255,6 +255,7 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **Atomic pending-approval creation**: `CompleteUnboundCreate` returns `(CreateResult, error)` (`CreateAuthenticated` / `CreatePendingApproval`), returning `err == nil` for pending accounts so outer `uow.Within` commits `Account` + `ExternalLink` atomically without pre-burning `LinkTicket` before policy checks.
 - **Trust generation, config revision & non-reused incarnation**: `ProviderConfig` adds `Generation`, `Revision` (whole-config optimistic concurrency token), and a 128-bit `Incarnation` bound into `AuthState` and `LinkTicket`; live links block provider deletion and in-place `IssuerURL`/`ClientID` edits (use `RotateProviderTrust`), with `Store.CompareAndSwapProvider(ctx, p, expectedRevision)` as the write linearization point.
 - **Instance-level `LinkID` fence & shared-transaction `Config.LinkTx`**: Every `ExternalLink` carries an immutable `LinkID` and instance-scoped `RoleOrigin()`. Configure `Config.LinkTx` so callbacks, create/bind, and unbind share one DB transaction across `Store` and `RoleStore`. Whether `RoleStore` is wired (`UpdateLinkSyncedRoles`) or `nil` (`VerifyLink`), login callbacks and unbinds (`DeleteLink`) fence on the exact `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` tuple to block cross-account and same-account ABA races.
+- **Exact `IssuerURL` trailing-slash preservation (`v0.8.1`)**: `ProviderConfig.IssuerURL` trims surrounding whitespace only and **preserves trailing `/`** verbatim across storage, callback, and `LinkTicket` checks for exact OpenID Connect Discovery 1.0 §4.3 matching (such as Auth0, Entra ID, or Keycloak trailing-slash issuers).
 
 ---
 

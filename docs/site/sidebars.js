@@ -29,7 +29,7 @@ module.exports = {manual: [
   {type: 'category', label: '身分與多租戶', items: [
     'security/authentication',
     {type: 'category', label: '內建認證模組', link: {type: 'doc', id: 'security/auth-modules/overview'}, items: [
-      'security/auth-modules/accounts',
+      {type: 'doc', id: 'security/auth-modules/accounts', className: 'pg-sidebar-updated'},
       {type: 'doc', id: 'security/auth-modules/oidc', className: 'pg-sidebar-updated'},
       {type: 'doc', id: 'security/auth-modules/api-keys', className: 'pg-sidebar-updated'},
       'security/auth-modules/pubkey-auth',
