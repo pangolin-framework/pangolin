@@ -42,7 +42,7 @@ description: 完整教學如何安裝獨立子模組 modules/identity/oidc、執
 因為 `modules/identity/oidc` 擁有自己的 `go.mod`，請先把它加入你的專案相依：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.1
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.2
 ```
 
 接著把 `oidc.MigrationsFor(dialect.Engine)` 加入你的資料庫遷移清單（注意必須先跑過 `4400001_identity.sql`）：
@@ -262,6 +262,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **信任世代、設定 Revision 與不重用 Incarnation**：`ProviderConfig` 新增 `Generation`、`Revision`（整份設定樂觀並行 token）與 128-bit `Incarnation`（寫入 `AuthState` 與 `LinkTicket`）；有既有連結時禁止刪除 Provider 或就地修改 `IssuerURL`/`ClientID`（須改用 `RotateProviderTrust`），所有 Provider 更新經由 `Store.CompareAndSwapProvider(ctx, p, expectedRevision)` 線性化。
 - **實例級 `LinkID` 圍欄與共用交易 `Config.LinkTx`**：每筆 `ExternalLink` 攜帶不可變 `LinkID` 與實例專屬 `RoleOrigin()`；設定 `Config.LinkTx` 可讓回呼、建立／綁定與解綁在單一資料庫交易中共用 `Store` 與 `RoleStore`；不論是否掛載 `RoleStore`，登入回呼（`UpdateLinkSyncedRoles`／`VerifyLink`）與解綁（`DeleteLink`）皆以完整 `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` 執行實例圍欄，阻擋跨帳號與同帳號 ABA 競態。
 - **精確 `IssuerURL` 尾端斜線保留（`v0.8.1`）**：`ProviderConfig.IssuerURL` 僅修剪前後空白並**原樣保留尾端 `/`**，且於回呼與 `LinkTicket` 驗證時逐字精確比對，完整相容依 OpenID Connect Discovery 1.0 §4.3 宣告尾端斜線 `issuer` 的 IdP（如 Auth0、Entra ID、Keycloak）。
+
+## v0.8.2 加固：嚴格 OIDC `sub` 驗證（禁止靜默 `TrimSpace`）
+
+:::tip[New in v0.8.2]
+`v0.8.2` 新增 `oidc.ValidateSubject` 與 `oidc.MaxSubjectLength`（`255` bytes，依據 OpenID Connect Core 1.0 §2），並全面移除先前解綁與 `DBStore` 對 `external_subject` 的靜默 `strings.TrimSpace`（見 ADR21）：
+:::
+
+- **逐字精確比對、非法格式直接拒絕**：所有回呼、票券兌換、`UnbindAccountLink`／`UnbindAccountLinkForGeneration` 及 `DBStore`（`GetLink`、`CreateLink`、`VerifyLink`、`UpdateLinkSyncedRoles`、`DeleteLink`）統一呼叫 `oidc.ValidateSubject`，對空字串、超過 `255` bytes、非法 UTF-8、含前後空白或任何控制字元（`unicode.IsControl`）的 `sub` 直接回傳 `ErrInvalid`（容許中間一般空白與可列印 UTF-8），杜絕將外部識別值靜默改寫成其他連結的碰撞風險。
 
 ---
 

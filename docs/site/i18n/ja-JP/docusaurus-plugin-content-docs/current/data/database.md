@@ -164,6 +164,12 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 | **エンジン級読み取り専用トランザクション** | ✅ 対応 | ✅ 対応 | ❌ 操作単位の切り替えなし（UOW 層で宣言された書き込みを遮断） |
 | **`RequiresNew` 伝播** | ✅ 独立接続・独立トランザクション | ✅ 独立接続・独立トランザクション | ⚠️ 独立接続。単一 writer 制約により、親が書き込みロック保持中の子書き込みは失敗しうる |
 | **対応分離レベル** | ReadCommitted / RepeatableRead / Serializable | ReadCommitted / RepeatableRead / Serializable | `Serializable` のみ（明示設定が必要） |
+| **行ロック（`FOR UPDATE` / `FOR SHARE`）** | ✅ 対応（`NOWAIT` / `SKIP LOCKED` 含む） | ✅ 対応（MySQL 8.0+、`NOWAIT` / `SKIP LOCKED` 含む） | ⚠️ `Update`/`Share` は ReadWrite UOW 直列化に委譲。`NoWait`/`SkipLocked` は `ErrCapabilityRequired` で拒否 |
+| **トランザクション束縛 Advisory Lock（`TransactionAdvisoryLock`）** | ✅ `postgres.AdvisoryXactLock` / `TryAdvisoryXactLock` | ❌ セッション単位の `GET_LOCK` で偽装しない | ❌ 非提供 |
+
+:::tip[New in v0.8.2]
+`v0.8.2` で第一級の行ロックおよびトランザクション Advisory Lock 契約を追加しました（ADR21 参照）。`QuerySpec.Lock` と `EntitySelect[T].ForUpdate()`／`ForShare()`／`ForUpdateNoWait()`／`ForUpdateSkipLocked()` は `Dialect.RowLockClause` を通じてロック句を生成し、自動的に `QueryWrite`／`QueryRowWrite` 経由で `ReadWrite` UOW を強制します（`persistence/bob` にも `bob.RowLockGuardMod` を追加）。起動時には `database.Requirements{RowLockWaitOptions: true, TransactionAdvisoryLock: true}` で機能検査を行えます。
+:::
 
 > **v0.2.0 3 DB サポートの補足**：`v0.2.0` より、プラットフォーム 7 大基盤モジュール（`persistence/migration`、`tenancy/database`、`platform/audit`、`persistence/idempotency`、`events/database`、`platform/jobs/database`、`modules/organization`）はすべて方言中立化され、実際の **PostgreSQL / MySQL / SQLite** で統合検証済みです。[Entity-First 設計](entity-first.md)と組み合わせることで設定のみでエンジンを切り替えられます。ただし MySQL・SQLite にはネイティブ `FORCE RLS` が無いため Repository の owner 条件に依存し、`examples/bookstore` および `pangolin new` 雛形は既定で PostgreSQL 構成です。
 

@@ -16,15 +16,18 @@ import (
 )
 
 // Capabilities is the truthful MySQL contract: no engine row-level security,
-// enforced read-only transactions and the three standard isolation levels.
-// MySQL ignores non-default isolation inside SAVEPOINT nesting; that is
-// rejected by the manager before Begin.
+// enforced read-only transactions, the three standard isolation levels and
+// NOWAIT/SKIP LOCKED row locks (MySQL 8+). GET_LOCK is session-scoped, so no
+// transaction-scoped advisory lock is advertised. MySQL ignores non-default
+// isolation inside SAVEPOINT nesting; that is rejected by the manager before
+// Begin.
 func Capabilities() database.Capabilities {
 	return database.Capabilities{
 		Backend:             "mysql",
 		RowLevelSecurity:    false,
 		TransactionReadOnly: true,
 		Isolations:          []uow.Isolation{uow.ReadCommitted, uow.RepeatableRead, uow.Serializable},
+		RowLockWaitOptions:  true,
 	}
 }
 

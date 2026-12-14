@@ -97,6 +97,15 @@ The API process itself **never calls `Apply`**. Instead, it creates a Runner wit
 ### Extra Check When Swapping Scope Providers or Removing the Organization Module
 If your project uses Resource Scopes, startup checks should also use `postgres.ScopeInventory` (via a trusted connection able to read full metadata—**never the RLS-filtered regular app Pool**) to call `registry.CheckInventory`, ensuring no residual records of a removed Scope Kind remain in neutral `resource_scopes`, business tables, unfinished events, or unfinished Jobs.
 
+### v0.8.2 Out-of-Order Framework Backfills & Module Completeness Checks
+
+:::tip[New in v0.8.2]
+When framework and product migrations share `pangolin.goose_db_version` using disjoint version ranges (for example, product migrations at `9000001+`), newly added lower-numbered framework migrations (such as `4930001`) are safely applied out-of-order by default (`migration.WithAllowOutOfOrder(true)`) instead of failing below `MAX(version_id)` (see ADR21):
+:::
+
+- **Full module completeness check**: Wire `runner.CheckModulesCompatibility(ctx, modules)` (or pass `migration.WithRequiredModules(modules)` so `CheckCompatibility` delegates automatically) to verify every migration file in the registered module DAG has `is_applied = true` and a matching SHA-256 checksum, eliminating `MAX(version_id)` false positives.
+- **Strict monotonic or isolated ledgers**: Single-source projects desiring strict monotonic numbering can pass `migration.WithAllowOutOfOrder(false)`, or isolate ledgers via `migration.WithTableNames(versionTable, checksumTable)` and `migration.WithLockKey(key)`.
+
 ---
 
 ## 4. Safe Steps to Upgrade From Tenant-only to ScopeAware (Organization Isolation)
@@ -116,7 +125,7 @@ If an existing production database already holds business data and needs to upgr
 ## Migration Golden Rules
 
 - **Always fix forward (Forward-only)**: Never modify a migration file already applied in production; when fixes are needed, always add a new migration with the next version number.
-- **Never mask out-of-order migrations with `allow-missing`**: Out-of-order migrations usually indicate branch merge conflicts and must have their version numbers fixed before deployment.
+- **Distinguish multi-namespace backfills from branch conflicts**: `v0.8.2` enables checksum-verified `WithAllowOutOfOrder(true)` by default for framework + product version ranges paired with `CheckModulesCompatibility`; single-source repositories wanting strict monotonic enforcement can pass `migration.WithAllowOutOfOrder(false)`.
 
 ## Next Steps
 

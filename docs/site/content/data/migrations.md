@@ -97,6 +97,15 @@ API 程序本身**不呼叫 `Apply`**，而是用唯讀查詢權限建立 Runner
 ### 更換 Scope Provider 或移除組織模組時的額外檢查
 若專案有啟用資源 Scope，啟動檢查應一併使用 `postgres.ScopeInventory`（透過可讀取完整 metadata 的受信任連線，**不能用受 RLS 過濾的一般 app Pool**）呼叫 `registry.CheckInventory`，確認中立 `resource_scopes`、業務資料表、未完成事件與未完成 Job 中沒有殘留已移除的 Scope Kind。
 
+### v0.8.2 跨命名空間補跑與模組完整性檢查
+
+:::tip[New in v0.8.2]
+當框架與下游產品共用 `pangolin.goose_db_version` 且產品使用較高版本區間（如 `9000001+`）時，框架後續版本新增的較小版號遷移（如 `4930001`）自 `v0.8.2` 起預設可安全補跑（`migration.WithAllowOutOfOrder(true)`），不再被 Goose 因小於 `MAX(version_id)` 而阻擋（見 ADR21）：
+:::
+
+- **完整模組遷移核對**：請優先在啟動檢查掛載 `runner.CheckModulesCompatibility(ctx, modules)`（或建構 Runner 時傳入 `migration.WithRequiredModules(modules)` 讓 `CheckCompatibility` 自動委派），逐檔確認已註冊模組 DAG 的每一支 SQL 皆為 `is_applied = true` 且 SHA-256 雜湊一致，避免僅看 `MAX(version_id)` 漏掉中間未套用的框架遷移。
+- **嚴格單調或獨立帳本選項**：單一來源專案若需強制單調遞增可顯式設定 `migration.WithAllowOutOfOrder(false)`；若需隔離框架與產品帳本可透過 `migration.WithTableNames(versionTable, checksumTable)` 與 `migration.WithLockKey(key)` 指定獨立表名與鎖鍵。
+
 ---
 
 ## 4. 從 Tenant-only 升級為 ScopeAware（組織隔離）的安全步驟
@@ -116,7 +125,7 @@ API 程序本身**不呼叫 `Apply`**，而是用唯讀查詢權限建立 Runner
 ## 遷移黃金法則
 
 - **永遠向前修復（Forward-only）**：已套用到線上的 Migration 檔絕不事後修改；需要修正時一律新增下一個版本號的 Migration。
-- **不用 `allow-missing` 掩蓋亂序**：亂序遷移往往代表團隊分支合併衝突，必須在部署前修正版本編號。
+- **同團隊分支衝突與跨模組補跑分流**：`v0.8.2` 預設開啟受 SHA-256 雜湊保護的 `WithAllowOutOfOrder(true)` 以支援框架與產品分區版本號補跑，並搭配 `CheckModulesCompatibility` 逐檔驗證無遺漏；單一倉庫若要禁止同源分支亂序合併，可顯式傳入 `migration.WithAllowOutOfOrder(false)`。
 
 ## 下一步
 

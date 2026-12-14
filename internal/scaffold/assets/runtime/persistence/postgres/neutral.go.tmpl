@@ -10,14 +10,17 @@ import (
 )
 
 // Capabilities is truthful: PostgreSQL enforces transaction-local FORCE RLS,
-// engine read-only transactions and all three explicit isolation levels. The
+// engine read-only transactions, all three explicit isolation levels,
+// NOWAIT/SKIP LOCKED row locks and transaction-scoped advisory locks. The
 // returned snapshot is detached.
 func (r *Resource) Capabilities() database.Capabilities {
 	return database.Capabilities{
-		Backend:             "postgres",
-		RowLevelSecurity:    true,
-		TransactionReadOnly: true,
-		Isolations:          []uow.Isolation{uow.ReadCommitted, uow.RepeatableRead, uow.Serializable},
+		Backend:                 "postgres",
+		RowLevelSecurity:        true,
+		TransactionReadOnly:     true,
+		Isolations:              []uow.Isolation{uow.ReadCommitted, uow.RepeatableRead, uow.Serializable},
+		RowLockWaitOptions:      true,
+		TransactionAdvisoryLock: true,
 	}
 }
 

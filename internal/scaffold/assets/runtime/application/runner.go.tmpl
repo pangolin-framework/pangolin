@@ -15,22 +15,74 @@ type IdempotencyExecutor interface {
 	Execute(ctx context.Context, operation, key string, body []byte, work func(context.Context) ([]byte, error)) ([]byte, bool, error)
 }
 
+// AuthzTiming selects where Runner evaluates Permission relative to the unit
+// of work. Configuration errors (missing Authorizer, ResourcePolicy without
+// Permission, invalid idempotency or UOW options, invalid timing) always fail
+// closed before a UOW is opened, whatever the timing.
+type AuthzTiming uint8
+
+const (
+	// AuthzTimingDefault inherits Runner.AuthzTiming; when that is also the
+	// default it resolves to AuthzTimingInUOW.
+	AuthzTimingDefault AuthzTiming = iota
+	// AuthzTimingInUOW evaluates Permission and the optional ResourcePolicy
+	// inside the admitted UOW, with the transaction context, before
+	// idempotency replay and work. Authorizers reading through
+	// database.Current(ctx) or locking live rows share the UOW snapshot.
+	AuthzTimingInUOW
+	// AuthzTimingBeforeUOW evaluates Permission before opening the UOW and
+	// only the ResourcePolicy (when set) inside it (v0.8.1 behavior).
+	AuthzTimingBeforeUOW
+	// AuthzTimingBeforeAndInUOW rejects early before opening the UOW and
+	// re-evaluates Permission plus the optional ResourcePolicy inside it.
+	AuthzTimingBeforeAndInUOW
+)
+
+// Valid reports whether t is a known timing.
+func (t AuthzTiming) Valid() bool { return t <= AuthzTimingBeforeAndInUOW }
+
 // Runner is a single DI-injectable operation runner combining UOW admission,
 // authorization policy checks and optional command idempotency.
 type Runner struct {
 	Manager     uow.UnitOfWorkManager
 	Authorizer  policy.Authorizer
 	Idempotency IdempotencyExecutor
+	// AuthzTiming is the default authorization timing for all operations;
+	// CommandSpec/QuerySpec.AuthzTiming overrides it per operation.
+	AuthzTiming AuthzTiming
+}
+
+// RunnerOption configures a Runner at construction.
+type RunnerOption func(*Runner) error
+
+// WithAuthzTiming sets the Runner default authorization timing.
+func WithAuthzTiming(timing AuthzTiming) RunnerOption {
+	return func(r *Runner) error {
+		if !timing.Valid() {
+			return uow.ErrOptionsInvalid
+		}
+		r.AuthzTiming = timing
+		return nil
+	}
 }
 
 // NewRunner creates a Runner with a required UnitOfWorkManager and optional
 // Authorizer and IdempotencyExecutor. Attempting a permissioned or idempotent
 // operation without the corresponding dependency fails closed.
-func NewRunner(manager uow.UnitOfWorkManager, authorizer policy.Authorizer, idempotency IdempotencyExecutor) (*Runner, error) {
+func NewRunner(manager uow.UnitOfWorkManager, authorizer policy.Authorizer, idempotency IdempotencyExecutor, opts ...RunnerOption) (*Runner, error) {
 	if isNilInterface(manager) {
 		return nil, uow.ErrOptionsInvalid
 	}
-	return &Runner{Manager: manager, Authorizer: authorizer, Idempotency: idempotency}, nil
+	r := &Runner{Manager: manager, Authorizer: authorizer, Idempotency: idempotency}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, uow.ErrOptionsInvalid
+		}
+		if err := opt(r); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
 }
 
 // CommandSpec declares the authorization, UOW and optional idempotency policy
@@ -42,6 +94,8 @@ type CommandSpec struct {
 	IdempotencyOp  string
 	IdempotencyKey string
 	Fingerprint    []byte
+	// AuthzTiming overrides Runner.AuthzTiming for this operation.
+	AuthzTiming AuthzTiming
 }
 
 // QuerySpec declares the authorization and UOW policy of one query execution.
@@ -49,28 +103,81 @@ type QuerySpec struct {
 	Permission     string
 	ResourcePolicy policy.ResourcePolicy
 	Options        *uow.Options
+	// AuthzTiming overrides Runner.AuthzTiming for this operation.
+	AuthzTiming AuthzTiming
+}
+
+func resolveAuthzTiming(runner, spec AuthzTiming) (AuthzTiming, error) {
+	if !runner.Valid() || !spec.Valid() {
+		return 0, uow.ErrOptionsInvalid
+	}
+	timing := spec
+	if timing == AuthzTimingDefault {
+		timing = runner
+	}
+	if timing == AuthzTimingDefault {
+		timing = AuthzTimingInUOW
+	}
+	return timing, nil
+}
+
+// authzPlan holds the validated authorization decision points of one call.
+type authzPlan struct {
+	authorizer policy.Authorizer
+	permission string
+	resource   policy.ResourcePolicy
+	timing     AuthzTiming
+}
+
+// planAuthz validates the authorization configuration without evaluating it.
+func planAuthz(r *Runner, permission string, resource policy.ResourcePolicy, specTiming AuthzTiming) (authzPlan, error) {
+	if resource != nil && permission == "" {
+		return authzPlan{}, scope.ErrDenied
+	}
+	timing, err := resolveAuthzTiming(r.AuthzTiming, specTiming)
+	if err != nil {
+		return authzPlan{}, err
+	}
+	if permission != "" && isNilInterface(r.Authorizer) {
+		return authzPlan{}, scope.ErrDenied
+	}
+	return authzPlan{authorizer: r.Authorizer, permission: permission, resource: resource, timing: timing}, nil
+}
+
+// before evaluates the entry permission outside the UOW when the timing asks.
+func (p authzPlan) before(ctx context.Context) error {
+	if p.permission == "" || (p.timing != AuthzTimingBeforeUOW && p.timing != AuthzTimingBeforeAndInUOW) {
+		return nil
+	}
+	return policy.Require(ctx, p.authorizer, p.permission, nil)
+}
+
+// inside evaluates authorization with the UOW transaction context.
+func (p authzPlan) inside(ctx context.Context) error {
+	if p.permission == "" {
+		return nil
+	}
+	if p.timing == AuthzTimingBeforeUOW && p.resource == nil {
+		return nil
+	}
+	return policy.Require(ctx, p.authorizer, p.permission, p.resource)
 }
 
 // RunCommand executes work under a ReadWrite transactional unit of work
-// (honoring compatible spec.Options overrides), enforcing entry/resource
-// authorization and optional command idempotency with JSON replay.
-// Any missing Authorizer for a Permission or missing IdempotencyExecutor for an
-// idempotent spec fails closed.
+// (honoring compatible spec.Options overrides), enforcing authorization at the
+// resolved AuthzTiming and optional command idempotency with JSON replay.
+// Inside the UOW, authorization always precedes idempotency replay, so a
+// revoked principal never replays an earlier stored result. Any missing
+// Authorizer for a Permission or missing IdempotencyExecutor for an idempotent
+// spec fails closed before the UOW is opened.
 func RunCommand[T any](ctx context.Context, r *Runner, spec CommandSpec, work func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if r == nil || isNilInterface(r.Manager) || isNilInterface(ctx) || work == nil {
 		return zero, uow.ErrOptionsInvalid
 	}
-	if spec.ResourcePolicy != nil && spec.Permission == "" {
-		return zero, scope.ErrDenied
-	}
-	if spec.Permission != "" {
-		if isNilInterface(r.Authorizer) {
-			return zero, scope.ErrDenied
-		}
-		if err := policy.Require(ctx, r.Authorizer, spec.Permission, nil); err != nil {
-			return zero, err
-		}
+	plan, err := planAuthz(r, spec.Permission, spec.ResourcePolicy, spec.AuthzTiming)
+	if err != nil {
+		return zero, err
 	}
 	useIdempotency := spec.IdempotencyOp != "" || spec.IdempotencyKey != "" || len(spec.Fingerprint) > 0
 	if useIdempotency {
@@ -91,13 +198,14 @@ func RunCommand[T any](ctx context.Context, r *Runner, spec CommandSpec, work fu
 			return zero, uow.ErrOptionsInvalid
 		}
 	}
+	if err := plan.before(ctx); err != nil {
+		return zero, err
+	}
 
 	return executeResult(ctx, r.Manager, opts, func(c context.Context) (T, error) {
 		var empty T
-		if spec.Permission != "" && spec.ResourcePolicy != nil {
-			if err := policy.Require(c, r.Authorizer, spec.Permission, spec.ResourcePolicy); err != nil {
-				return empty, err
-			}
+		if err := plan.inside(c); err != nil {
+			return empty, err
 		}
 		if !useIdempotency {
 			return work(c)
@@ -134,22 +242,16 @@ func RunCommand[T any](ctx context.Context, r *Runner, spec CommandSpec, work fu
 }
 
 // RunQuery executes work under a ReadOnly unit of work (honoring compatible
-// spec.Options overrides) with fail-closed entry and optional resource policy checks.
+// spec.Options overrides) with fail-closed authorization evaluated at the
+// resolved AuthzTiming.
 func RunQuery[T any](ctx context.Context, r *Runner, spec QuerySpec, work func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if r == nil || isNilInterface(r.Manager) || isNilInterface(ctx) || work == nil {
 		return zero, uow.ErrOptionsInvalid
 	}
-	if spec.ResourcePolicy != nil && spec.Permission == "" {
-		return zero, scope.ErrDenied
-	}
-	if spec.Permission != "" {
-		if isNilInterface(r.Authorizer) {
-			return zero, scope.ErrDenied
-		}
-		if err := policy.Require(ctx, r.Authorizer, spec.Permission, nil); err != nil {
-			return zero, err
-		}
+	plan, err := planAuthz(r, spec.Permission, spec.ResourcePolicy, spec.AuthzTiming)
+	if err != nil {
+		return zero, err
 	}
 	opts := uow.Options{Mode: uow.ReadOnly}
 	if spec.Options != nil {
@@ -161,13 +263,14 @@ func RunQuery[T any](ctx context.Context, r *Runner, spec QuerySpec, work func(c
 			return zero, uow.ErrOptionsInvalid
 		}
 	}
+	if err := plan.before(ctx); err != nil {
+		return zero, err
+	}
 
 	return executeResult(ctx, r.Manager, opts, func(c context.Context) (T, error) {
 		var empty T
-		if spec.Permission != "" && spec.ResourcePolicy != nil {
-			if err := policy.Require(c, r.Authorizer, spec.Permission, spec.ResourcePolicy); err != nil {
-				return empty, err
-			}
+		if err := plan.inside(c); err != nil {
+			return empty, err
 		}
 		return work(c)
 	})

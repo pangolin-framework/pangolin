@@ -40,7 +40,7 @@ OIDC コールバックで `id_token.email == local_user.email` だけを見て�
 ## ステップ 1：独立サブモジュールの追加とマイグレーション（`4400002_identity_oidc.sql`）
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.1
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.2
 ```
 
 `4400001_identity.sql` の後に `oidc.MigrationsFor(dialect.Engine)` を適用します：
@@ -256,6 +256,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **信頼世代・設定 Revision・非再利用 Incarnation**：`ProviderConfig` に `Generation`・`Revision`（設定全体の楽観的排他トークン）・128-bit `Incarnation`（`AuthState`／`LinkTicket` へ紐付け）を追加。既存リンクがある状態では Provider 削除や `IssuerURL`/`ClientID` のインプレース変更を拒否（`RotateProviderTrust` を使用）し、`Store.CompareAndSwapProvider(ctx, p, expectedRevision)` で更新を直列化します。
 - **インスタンス単位 `LinkID` フェンスと共有トランザクション `Config.LinkTx`**：各 `ExternalLink` は不変 `LinkID` とインスタンス固有の `RoleOrigin()` を保持します。`Config.LinkTx` を設定するとコールバック・作成／連携・解除で `Store` と `RoleStore` が同一トランザクションを共有し、`RoleStore` の有無にかかわらず（`UpdateLinkSyncedRoles`／`VerifyLink`／`DeleteLink`）完全な `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` でフェンシングして別アカウントおよび同一アカウント ABA 競合を遮断します。
 - **`IssuerURL` 末尾スラッシュの厳密保持（`v0.8.1`）**：`ProviderConfig.IssuerURL` は前後空白のみトリムし**末尾の `/` をそのまま保持**して保存し、コールバックおよび `LinkTicket` 検証でも厳密一致で照合するため、OpenID Connect Discovery 1.0 §4.3 に従い末尾スラッシュ付き `issuer` を返す IdP（Auth0・Entra ID・Keycloak など）と完全互換です。
+
+## v0.8.2 強化：OIDC `sub` の厳密検証（暗黙の `TrimSpace` を廃止）
+
+:::tip[New in v0.8.2]
+`v0.8.2` では OpenID Connect Core 1.0 §2 に準拠した `oidc.ValidateSubject` と `oidc.MaxSubjectLength`（`255` バイト）を導入し、リンク解除および `DBStore` における `external_subject` への暗黙的な `strings.TrimSpace` をすべて撤廃しました（ADR21 参照）：
+:::
+
+- **完全一致と不正値の即時拒否**：コールバック検証・チケット消費・`UnbindAccountLink`／`UnbindAccountLinkForGeneration` および `DBStore` の全リンク操作（`GetLink`・`CreateLink`・`VerifyLink`・`UpdateLinkSyncedRoles`・`DeleteLink`）で `oidc.ValidateSubject` を強制し、空文字列・`255` バイト超・不正 UTF-8・前後の空白・すべての制御文字（`unicode.IsControl`）を `ErrInvalid` で即時拒否します（中間の通常スペースおよび印字可能 UTF-8 は許容）。外部識別子が暗黙のうちに別のリンクへ丸め込まれるリスクを根絶します。
 
 ---
 

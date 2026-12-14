@@ -5,6 +5,29 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-14
+
+Downstream adoption gap remediation and data-locking/pagination enhancements on top of `v0.8.1` ([ADR21](docs/adr/ADR21-v082-framework-gap-remediation.md)): enables checksum-verified out-of-order lower-version framework migration backfills by default alongside `CheckModulesCompatibility` full-set verification, defaults `application.Runner` authorization checks to `AuthzTimingInUOW` (before idempotency replay), introduces driver-neutral `database.RowLock` with truthful engine capabilities and PostgreSQL transaction-scoped `AdvisoryXactLock`, adds cursor/offset API key pagination (`ListPage` / `ListByCreatorPage` + additive index migration `4930001_apikey_list_indexes.sql`), and enforces strict `oidc.ValidateSubject` checks without silent `TrimSpace`. Zero new third-party dependencies in root `go.mod`.
+See [docs/release-notes/0.8.2.md](docs/release-notes/0.8.2.md) for the full release notes and [docs/evidence/v0.8.2.md](docs/evidence/v0.8.2.md) for verification evidence.
+
+### Added
+
+- **Migration out-of-order application and required-set compatibility (`persistence/migration`)**: `New`/`NewPostgres` accept options `WithAllowOutOfOrder`, `WithTableNames`, `WithRequiredModules`, `WithLockKey`; new read-only `CheckModulesCompatibility` detects migrations missing below the highest applied version.
+- **Runner authorization timing (`application`)**: `AuthzTiming` (`InUOW`, `BeforeUOW`, `BeforeAndInUOW`), `WithAuthzTiming`, and per-operation `CommandSpec`/`QuerySpec.AuthzTiming`.
+- **Row locks and transaction advisory locks (`persistence/database`, `persistence/postgres`, `persistence/bob`)**: `RowLock`, `Dialect.RowLockClause`, `QuerySpec.Lock`, `EntitySelect.ForUpdate/ForShare/...NoWait/...SkipLocked`, write-guarded `Query`/`QueryRow` helpers, capability flags `RowLockWaitOptions`/`TransactionAdvisoryLock`, `postgres.AdvisoryXactLock`/`TryAdvisoryXactLock`/`AdvisoryXactKey`, and `bob.RowLockGuardMod`.
+- **API Key pagination (`modules/apikey`, migration `4930001_apikey_list_indexes.sql`)**: `Service.ListPage`/`ListByCreatorPage` with bounded offset or scope-bound keyset cursors, status/mode filters, and `Store.ListPage`.
+- **OIDC subject validation (`modules/identity/oidc`)**: `ValidateSubject` and `MaxSubjectLength`.
+
+### Changed
+
+- `migration` runners apply out-of-order migrations by default; pass `WithAllowOutOfOrder(false)` for strict ordering.
+- `application.Runner` authorizes inside the UOW by default; use `AuthzTimingBeforeUOW` for the previous behavior.
+- `apikey.Store` gains `ListPage`; custom stores must implement it.
+
+### Fixed
+
+- OIDC external subjects are no longer silently trimmed in `UnbindAccountLink`, `UnbindAccountLinkForGeneration`, or `DBStore` link operations; malformed subjects (padding, control characters, oversize, invalid UTF-8) are rejected with `ErrInvalid` at every entry point, including the IdP ID-token subject.
+
 ## [0.8.1] - 2026-12-14
 
 Targeted patch release on top of `v0.8.0` fixing `modules/identity` sliding idle-timeout boundary and post-check session touching, preserving `modules/identity/oidc` `IssuerURL` trailing slashes for exact OpenID Connect Discovery 1.0 §4.3 matching, rendering the active CLI version in `pangolin new` scaffolded `README.md`, and syncing tri-locale `v0.8` documentation. Zero new third-party dependencies, zero new database migrations, and zero breaking API changes.

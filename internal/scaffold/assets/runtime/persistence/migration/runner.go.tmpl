@@ -18,97 +18,43 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
-	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 )
 
 var ErrIncompatible = errors.New("SCHEMA_INCOMPATIBLE")
 
 // PostgresRunner runs deployment SQL migrations. CheckCompatibility only reads.
-// Source may be an embed.FS, a joined FS, or os.DirFS(repositoryRoot).
+// Source may be an embed.FS, a joined FS, or os.DirFS(repositoryRoot). It is
+// the PostgreSQL form of SQLRunner and shares its exact behavior and options.
 type PostgresRunner struct {
-	db               *sql.DB
-	source           fs.FS
-	minimum, maximum int64
+	inner *SQLRunner
 }
 
-func NewPostgres(db *sql.DB, source fs.FS, minimum, maximum int64) (*PostgresRunner, error) {
-	if db == nil || source == nil || minimum < 0 || maximum < minimum {
-		return nil, errors.New("invalid migration configuration")
+// NewPostgres constructs a PostgreSQL deployment Runner. Goose Up calls
+// HasPending before its configured session locker, so Apply holds the
+// deployment lock around the complete operation, including schema and
+// version-table initialization; the lock session is never given to business code.
+func NewPostgres(db *sql.DB, source fs.FS, minimum, maximum int64, opts ...Option) (*PostgresRunner, error) {
+	inner, err := New(db, database.PostgresDialect, source, minimum, maximum, opts...)
+	if err != nil {
+		return nil, err
 	}
-	return &PostgresRunner{db: db, source: source, minimum: minimum, maximum: maximum}, nil
+	return &PostgresRunner{inner: inner}, nil
 }
 
-func (r *PostgresRunner) Apply(ctx context.Context, modules []ModuleMigrations) (returned error) {
-	if ctx == nil {
-		return errors.New("migration context required")
-	}
-	files, err := collect(r.source, modules)
-	if err != nil {
-		return err
-	}
-	// Goose Up calls HasPending before its configured session locker. Hold the
-	// deployment lock around the complete operation, including schema/version-table
-	// initialization. The dedicated lock session is never given to business code.
-	if r.db.Stats().MaxOpenConnections == 1 {
-		return errors.New("migration pool requires at least two connections")
-	}
-	owned, err := (PostgresLocker{DB: r.db}).Acquire(ctx, LockKey)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		returned = errors.Join(returned, owned.Release(cleanup))
-	}()
-	if _, err = owned.(*sessionLock).conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS pangolin"); err != nil {
-		return err
-	}
-	digests, err := checksumsForBundle(files)
-	if err != nil {
-		return err
-	}
-	checksumTable := checksumTableName(database.EnginePostgres)
-	if err := ensureChecksumTable(ctx, r.db, checksumTable); err != nil {
-		return err
-	}
-	recorded, err := verifyRecordedChecksums(ctx, r.db, checksumTable, digests)
-	if err != nil {
-		return err
-	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, r.db, files, goose.WithTableName("pangolin.goose_db_version"))
-	if err != nil {
-		return err
-	}
-	_, upErr := provider.Up(ctx)
-	recordErr := recordAppliedChecksums(ctx, r.db, database.PostgresDialect, "pangolin.goose_db_version", checksumTable, digests, recorded)
-	if upErr != nil {
-		return upErr
-	}
-	return recordErr
+func (r *PostgresRunner) Apply(ctx context.Context, modules []ModuleMigrations) error {
+	return r.inner.Apply(ctx, modules)
 }
 
+// CheckCompatibility only reads; down migrations are deliberately absent from
+// this forward-only runner.
 func (r *PostgresRunner) CheckCompatibility(ctx context.Context) error {
-	if ctx == nil {
-		return ErrIncompatible
-	}
-	var table sql.NullString
-	if err := r.db.QueryRowContext(ctx, "SELECT to_regclass('pangolin.goose_db_version')::text").Scan(&table); err != nil {
-		return errors.Join(ErrIncompatible, err)
-	}
-	if !table.Valid {
-		return ErrIncompatible
-	}
-	var current int64
-	// Down migrations are deliberately absent from this forward-only runner.
-	if err := r.db.QueryRowContext(ctx, "SELECT COALESCE(max(version_id),0) FROM pangolin.goose_db_version WHERE is_applied").Scan(&current); err != nil {
-		return errors.Join(ErrIncompatible, err)
-	}
-	if current < r.minimum || current > r.maximum {
-		return fmt.Errorf("%w: version %d outside [%d,%d]", ErrIncompatible, current, r.minimum, r.maximum)
-	}
-	return nil
+	return r.inner.CheckCompatibility(ctx)
+}
+
+// CheckModulesCompatibility only reads; see SQLRunner.CheckModulesCompatibility.
+func (r *PostgresRunner) CheckModulesCompatibility(ctx context.Context, modules []ModuleMigrations) error {
+	return r.inner.CheckModulesCompatibility(ctx, modules)
 }
 
 // PostgresLocker implements the deployment Port with an exclusively owned session.

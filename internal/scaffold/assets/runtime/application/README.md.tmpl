@@ -16,6 +16,16 @@ callback 僅使用傳入的 context。UOW 完成階段執行 Local Event／flush
 
 需要單一 DI 注入點整合交易、授權與可選 Command 冪等時，使用 `NewRunner(manager, authorizer, idempotency)` 搭配泛型 `RunCommand[T](ctx, runner, CommandSpec{...}, work)` 與 `RunQuery[T](ctx, runner, QuerySpec{...}, work)`。`IdempotencyExecutor` 為本套件定義的中立介面（與 `*idempotency.Store` 相容），不引入具體資料庫相依。若指定 `Permission` 但缺少 `Authorizer`，或指定 `IdempotencyOp`／`IdempotencyKey` 但缺少 `Idempotency`，一律 fail-closed 拒絕。
 
+`Runner` 的授權時機由 `AuthzTiming` 決定（`NewRunner(..., WithAuthzTiming(t))` 設定預設值，`CommandSpec.AuthzTiming`／`QuerySpec.AuthzTiming` 逐次覆寫）：
+
+| 時機 | UOW 前 | UOW 內（交易 context） |
+|---|---|---|
+| `AuthzTimingInUOW`（預設） | 只做設定檢查 | Permission＋可選 ResourcePolicy |
+| `AuthzTimingBeforeUOW`（v0.8.1 行為） | Permission | 僅 ResourcePolicy（有設定時） |
+| `AuthzTimingBeforeAndInUOW` | Permission（提早拒絕） | Permission＋可選 ResourcePolicy |
+
+預設在 UOW 內授權，讓經 `database.Current(ctx)` 讀取或鎖定最新狀態的 Authorizer 與業務共用同一交易快照。缺 Authorizer、ResourcePolicy 未配 Permission、冪等或 UOW 選項不合法、未知時機等設定錯誤，在任何時機下都於開 UOW 前拒絕。UOW 內授權一律早於冪等重播，已撤權主體不能藉舊紀錄重播成功結果。粗粒度入口政策仍由 Transport Middleware 負責；`AuthorizedCommand`／`AuthorizedQuery` 維持入口＋交易內雙檢查契約不變。
+
 驗證：`go test ./application`。背景工作持久化由 [platform/jobs](../platform/jobs/README.md) 提供；可靠 Consumer 使用相同交易政策與明示服務授權。
 
 ## 運維與追蹤整合

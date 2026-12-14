@@ -164,6 +164,12 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 | **Engine-Level Read-Only Transactions** | ✅ Supported | ✅ Supported | ❌ No per-operation switch (UOW layer blocks declared writes) |
 | **`RequiresNew` Propagation** | ✅ Independent connection & independent transaction | ✅ Independent connection & independent transaction | ⚠️ Independent connection; constrained by single writer—child writes may fail if parent holds write lock |
 | **Supported Isolation Levels** | ReadCommitted / RepeatableRead / Serializable | ReadCommitted / RepeatableRead / Serializable | `Serializable` only (must be explicitly configured) |
+| **Row Locking (`FOR UPDATE` / `FOR SHARE`)** | ✅ Supported (including `NOWAIT` / `SKIP LOCKED`) | ✅ Supported (MySQL 8.0+, including `NOWAIT` / `SKIP LOCKED`) | ⚠️ `Update`/`Share` rely on ReadWrite UOW serialization; `NoWait`/`SkipLocked` fail closed with `ErrCapabilityRequired` |
+| **Transaction Advisory Lock (`TransactionAdvisoryLock`)** | ✅ `postgres.AdvisoryXactLock` / `TryAdvisoryXactLock` | ❌ Never faked with session-scoped `GET_LOCK` | ❌ Not provided |
+
+:::tip[New in v0.8.2]
+`v0.8.2` introduces first-class row locking and transaction-scoped advisory locks (see ADR21): `QuerySpec.Lock` and `EntitySelect[T].ForUpdate()` / `ForShare()` / `ForUpdateNoWait()` / `ForUpdateSkipLocked()` render locking clauses via `Dialect.RowLockClause` and automatically route through `QueryWrite` / `QueryRowWrite` to enforce an active `ReadWrite` UOW (`persistence/bob` also provides `bob.RowLockGuardMod`). Composition roots can require `database.Requirements{RowLockWaitOptions: true, TransactionAdvisoryLock: true}` at startup via `database.Admit`.
+:::
 
 > **v0.2.0 Three-Database Support Note**: Starting in `v0.2.0`, all 7 core platform infrastructure modules (`persistence/migration`, `tenancy/database`, `platform/audit`, `persistence/idempotency`, `events/database`, `platform/jobs/database`, and `modules/organization`) are dialect-neutral and verified live against **PostgreSQL, MySQL, and SQLite**; combined with [Entity-First design](entity-first.md), deployments switch SQL engines purely through configuration. Note that MySQL and SQLite lack native `FORCE RLS` (relying on Repository owner predicates), and `examples/bookstore` / `pangolin new` scaffolds still default to PostgreSQL assembly.
 

@@ -168,6 +168,20 @@
 
 ---
 
+## `v0.8.2` — 下游產品導入缺口修補與資料鎖／分頁補強版
+
+**主題**：於 `v0.8.1` 基線上收斂下游真實產品導入回饋之 5 項框架缺口（ADR21），維持根 `go.mod` 零新增第三方依賴並透過單一附加索引遷移 `4930001_apikey_list_indexes.sql` 保持歷史遷移不可變。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **Migration 跨命名空間補跑與模組完整性檢查** | `migration.WithAllowOutOfOrder(true)` 預設啟用（Goose `WithAllowMissing` + SHA-256 checksum 把關）、`WithTableNames`、`WithLockKey`、`WithRequiredModules` 與唯讀 `CheckModulesCompatibility` | **100% 自建**，零新依賴 | 已交付（`v0.8.2`） |
+| **`application.Runner` UOW 內授權時機（`AuthzTiming`）** | 新增 `AuthzTiming`（預設 `AuthzTimingInUOW`，早於冪等重播）讓 DB-backed Authorizer 可於開啟之 UOW 內讀取最新狀態或加鎖，保留 `AuthzTimingBeforeUOW`／`BeforeAndInUOW` 與 A13 雙層檢查契約 | **100% 自建**，零新依賴 | 已交付（`v0.8.2`） |
+| **跨三庫列鎖契約與 PostgreSQL 交易諮詢鎖** | `database.RowLock`、`Dialect.RowLockClause`、`QuerySpec.Lock`、`EntitySelect[T].ForUpdate/ForShare/...` 自動路由 `QueryWrite`/`QueryRowWrite`、誠實能力旗標 `RowLockWaitOptions`/`TransactionAdvisoryLock`、`postgres.AdvisoryXactLock` 與 `bob.RowLockGuardMod` | **100% 自建**，零新依賴 | 已交付（`v0.8.2`） |
+| **API Key Cursor／Offset 分頁與複合索引** | `apikey.Service.ListPage`／`ListByCreatorPage`（綁定 Scope 與條件之 keyset `Cursor`／有界 `Offset`、`Status`／`Mode` 篩選、雜湊脫敏 `KeyPage`）與 `Store.ListPage` | **100% 自建**，三庫附加遷移 `4930001_apikey_list_indexes.sql` | 已交付（`v0.8.2`） |
+| **OIDC `subject` 嚴格驗證（禁止靜默裁切）** | 新增 `oidc.ValidateSubject`（`MaxSubjectLength = 255`，拒絕前後空白與控制字元）並移除解綁與 `DBStore` 所有靜默 `TrimSpace` | **100% 自建**，零新依賴／零新遷移 | 已交付（`v0.8.2`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。

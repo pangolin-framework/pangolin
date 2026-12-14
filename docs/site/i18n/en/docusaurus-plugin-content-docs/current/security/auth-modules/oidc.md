@@ -40,7 +40,7 @@ Many tutorials automatically link an OIDC callback to an existing local account 
 ## Step 1: Install the Isolated Sub-Module & Apply Migration (`4400002_identity_oidc.sql`)
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.1
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.2
 ```
 
 Add `oidc.MigrationsFor(dialect.Engine)` right after `4400001_identity.sql`:
@@ -256,6 +256,14 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **Trust generation, config revision & non-reused incarnation**: `ProviderConfig` adds `Generation`, `Revision` (whole-config optimistic concurrency token), and a 128-bit `Incarnation` bound into `AuthState` and `LinkTicket`; live links block provider deletion and in-place `IssuerURL`/`ClientID` edits (use `RotateProviderTrust`), with `Store.CompareAndSwapProvider(ctx, p, expectedRevision)` as the write linearization point.
 - **Instance-level `LinkID` fence & shared-transaction `Config.LinkTx`**: Every `ExternalLink` carries an immutable `LinkID` and instance-scoped `RoleOrigin()`. Configure `Config.LinkTx` so callbacks, create/bind, and unbind share one DB transaction across `Store` and `RoleStore`. Whether `RoleStore` is wired (`UpdateLinkSyncedRoles`) or `nil` (`VerifyLink`), login callbacks and unbinds (`DeleteLink`) fence on the exact `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` tuple to block cross-account and same-account ABA races.
 - **Exact `IssuerURL` trailing-slash preservation (`v0.8.1`)**: `ProviderConfig.IssuerURL` trims surrounding whitespace only and **preserves trailing `/`** verbatim across storage, callback, and `LinkTicket` checks for exact OpenID Connect Discovery 1.0 §4.3 matching (such as Auth0, Entra ID, or Keycloak trailing-slash issuers).
+
+## v0.8.2 Hardening: Strict OIDC `sub` Validation (No Silent `TrimSpace`)
+
+:::tip[New in v0.8.2]
+`v0.8.2` introduces `oidc.ValidateSubject` and `oidc.MaxSubjectLength` (`255` bytes per OpenID Connect Core 1.0 §2) and removes all silent `strings.TrimSpace` mutations on `external_subject` across unbind and `DBStore` paths (see ADR21):
+:::
+
+- **Exact byte-for-byte identity & fail-closed rejection**: Callback verification, ticket consumption, `UnbindAccountLink` / `UnbindAccountLinkForGeneration`, and every `DBStore` link method (`GetLink`, `CreateLink`, `VerifyLink`, `UpdateLinkSyncedRoles`, `DeleteLink`) enforce `oidc.ValidateSubject`, rejecting empty strings, `> 255` bytes, invalid UTF-8, leading/trailing whitespace, and any control character (`unicode.IsControl`) with `ErrInvalid` (while allowing interior ASCII spaces and printable UTF-8) so external identifiers are never silently coerced onto another subject.
 
 ---
 

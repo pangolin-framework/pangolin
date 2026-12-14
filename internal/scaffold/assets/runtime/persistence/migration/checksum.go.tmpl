@@ -83,6 +83,34 @@ func verifyRecordedChecksums(ctx context.Context, db *sql.DB, table string, expe
 	return recorded, nil
 }
 
+// appliedVersions reads the set of applied (positive) versions; it only reads.
+func appliedVersions(ctx context.Context, db *sql.DB, d database.Dialect, versionTable string) (map[int64]struct{}, error) {
+	query := fmt.Sprintf("SELECT version_id FROM %s WHERE is_applied = 1 AND version_id > 0", versionTable)
+	if d.Engine == database.EnginePostgres {
+		query = fmt.Sprintf("SELECT version_id FROM %s WHERE is_applied AND version_id > 0", versionTable)
+	}
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64]struct{}{}
+	for rows.Next() {
+		var ver int64
+		if err := rows.Scan(&ver); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[ver] = struct{}{}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func recordAppliedChecksums(
 	ctx context.Context,
 	db *sql.DB,
@@ -91,28 +119,13 @@ func recordAppliedChecksums(
 	expected map[int64]migrationDigest,
 	recorded map[int64]string,
 ) error {
-	query := fmt.Sprintf("SELECT version_id FROM %s WHERE is_applied = 1 AND version_id > 0", versionTable)
-	if d.Engine == database.EnginePostgres {
-		query = fmt.Sprintf("SELECT version_id FROM %s WHERE is_applied AND version_id > 0", versionTable)
-	}
-	rows, err := db.QueryContext(ctx, query)
+	set, err := appliedVersions(ctx, db, d, versionTable)
 	if err != nil {
 		return err
 	}
-	var applied []int64
-	for rows.Next() {
-		var ver int64
-		if err := rows.Scan(&ver); err != nil {
-			_ = rows.Close()
-			return err
-		}
+	applied := make([]int64, 0, len(set))
+	for ver := range set {
 		applied = append(applied, ver)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	sort.Slice(applied, func(i, j int) bool { return applied[i] < applied[j] })
 
