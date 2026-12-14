@@ -1,0 +1,105 @@
+---
+title: "トランザクション伝播：共有コミットと独立コミット"
+description: 実際の PostgreSQL を使って、Required によるトランザクション共有、RequiresNew による独立コミットと親トランザクションのロールバック、およびスコープ離脱後の古い context 自動無効化を検証します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/transactions.go';
+
+> **アーキテクチャ上の現在地**：`Application ネスト呼び出し →` **`[ Required（ルートトランザクション共有） vs RequiresNew（独立ルート UOW・別接続で独立コミット、親ビューをロックしない）]`**
+>
+> **前提条件**：[Bookstore チュートリアルのステップ 1（デモサービスの準備）](bookstore.md) を実行してローカル PostgreSQL を起動しておいてください（データベースのみで十分であり、API と Worker は停止していて構いません）。
+
+[Unit of Work](../data/unit-of-work.md) の理論を読んだ後は、実際の PostgreSQL に対して実験を実行するのが最も理解を深める近道です。このサンプルは 1 回の実行で次の 5 つの重要なトランザクション不変条件を同時に検証します：
+
+1. `Required` サブスコープが本当に同一のルートトランザクション（同じ Scope ID）を共有するか？
+2. `RequiresNew` サブスコープが本当に新しいルートトランザクション（異なる Scope ID）を開始するか？
+3. 外側の親トランザクションが意図的に失敗したとき、親トランザクションの書き込みが確実にすべてロールバックされるか？
+4. 内側の `RequiresNew` で先にコミットしたデータが、親のロールバックに巻き込まれず確実に残るか？
+5. `Within` を抜けた後、保持しておいた古い `parent` context が確実に無効化され、トランザクション操作に使えなくなるか？
+
+---
+
+## 1. データベースを準備して実験を実行する
+
+Bookstore のデモ用 PostgreSQL が稼働している状態で、サンプルリポジトリの **`pangolin/examples/basics`** に移動します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:PANGOLIN_DSN = 'postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable'
+go run ./transactions
+Remove-Item Env:PANGOLIN_DSN
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+PANGOLIN_DSN='postgres://pangolin_app:local-app-only@127.0.0.1:15542/pangolin_m0?sslmode=disable' \
+  go run ./transactions
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力（5 行すべてが `true`）：
+
+```text
+Required shares root: true
+RequiresNew has new root: true
+Parent rolled back: true
+Child committed: true
+Scope closed: true
+```
+
+---
+
+## 2. 完全なサンプルコード（ステップ解説コメント付き）
+
+<CodeBlock language="go" title="examples/basics/transactions/main.go">{source}</CodeBlock>
+
+> **セキュリティ境界に関する注意**：コード 42 行目の固定 `local-demo` ID はこのローカル CLI 実験専用です。本番の HTTP アプリケーションでは、`IdentityReader` は必ず検証済みの Authn アダプタから供給し、リクエストボディが自己申告した Tenant やロールを信頼してはなりません。
+
+---
+
+## 3. 実行タイムラインの図解
+
+上記のコードと照らし合わせると、PostgreSQL 上では実際に次の時系列イベントが発生しています：
+
+```text
+時間 ─────────────────────────────────────────────────────────────────────────────▶
+
+接続 #1（親 tx）:   BEGIN ──▶ INSERT(parentID) ──▶ [Required ReadOnly は接続 #1 を共有] ────────────────────────▶ ROLLBACK ❌
+                                                                                           │
+接続 #2（子 tx）:                                                                          └─▶ BEGIN ──▶ INSERT(childID) ──▶ COMMIT ✅
+
+接続 #1（検証）:    BEGIN READ ONLY ──▶ SELECT count(*) ──▶ 結果：parentCount=0, childCount=1
+```
+
+### なぜこれら 5 つの検証結果が重要なのか？
+
+1. **Required のルート共有 + 読み取り専用子ビュー**：書き込み可能な親トランザクション内で `Mode: uow.ReadOnly` の子サービスを包むと、同じトランザクションを共有する（追加コネクションを消費しない）だけでなく、子サービスは厳格に読み取り専用にロックされ、誤ってデータを書き換えることができません。
+2. **RequiresNew は Savepoint ではない**：子トランザクションはコミットした瞬間に永続化されます。親トランザクションが次の行でエラーを返しても、子トランザクションが書き込んだ `childID` はデータベースに安全に残ります。
+3. **スコープ終了即無効化**：`ended = parent` を変数に保存しておき、`Within` を抜けた後に `manager.Current(ended)` を呼ぶと `false` が返ります。これにより、バックグラウンドゴルーチンがすでに閉じたトランザクションビューを誤って再利用するバグを根絶できます。
+
+> **データクリーンアップについて**：実行するたびに `tenant-a` にランダム ID のデモ書籍レコードが 1 件残ります。チュートリアル完了後に Bookstore の `demo.ps1 down` を実行するかデモ環境を初期化してください。
+
+---
+
+## 4. 実務判断表：`Required` と `RequiresNew` の使い分け
+
+| 業務要件 | 選択 | 重要な注意点 |
+|---|---|---|
+| 複数サービスが協調して 1 つのアトミックな業務を完了する（例：「注文作成 + 在庫引当 + Outbox 書込」） | **`uow.Required`**（既定） | いずれかの子サービスが失敗するとルートトランザクションが rollback-only にマークされ、外側でエラーを握りつぶしてもコミットできません。 |
+| 主処理が最終的に失敗しても、ある記録だけは独立して永続化したい（例：監査ログ、外部 Webhook 受信記録） | **`uow.RequiresNew`** | 1. 子トランザクションからは親の未コミットデータが**見えません**；<br/>2. コネクションプールに少なくとも 2 本目の空き接続が必要です；<br/>3. 親がロック中の同一行を更新するとタイムアウトまで待機します。 |
+
+どちらの伝播モードでも**親操作の Tenant、Principal、Scope Binding、および残存 Deadline が厳格に引き継がれます**——`RequiresNew` を使って操作期限を延長したりテナントをすり替えたりすることはできません。
+
+## 次のステップ
+
+- **[トランザクションと Unit of Work](../data/unit-of-work.md)** に戻り、高レベル `application.CommandResult` と 5 大アンチパターンを復習しましょう。
+- 続いて **[中立データアクセスとデータベース選択](../data/database.md)** を読み、上記の `writeBook` を PostgreSQL / MySQL / SQLite で共通利用できる中立 Repository へ書き換える方法を学びましょう。
