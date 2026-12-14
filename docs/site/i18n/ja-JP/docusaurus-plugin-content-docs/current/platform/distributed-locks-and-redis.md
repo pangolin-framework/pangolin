@@ -76,4 +76,8 @@ func runExclusive(ctx context.Context, locker lock.Locker) error {
 
 ## 独立した `platform/cache/redis` サブモジュール
 
-コア `go.mod` を最小に保つため、`github.com/redis/go-redis/v9` は独立サブモジュール `platform/cache/redis` に隔離され、`NewCache`・`NewEphemeralStore`・`NewLocker`・`NewRateLimitStore`・`NewLoginThrottleStore` を一括提供します。
+コア `go.mod` を最小に保つため、`github.com/redis/go-redis/v9` は独立サブモジュール `platform/cache/redis` に隔離され、`NewCache`・`NewEphemeralStore`・`NewLocker`・`NewRateLimitStore`・`NewLoginThrottleStore` を一括提供します：
+
+```bash
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.1
+```

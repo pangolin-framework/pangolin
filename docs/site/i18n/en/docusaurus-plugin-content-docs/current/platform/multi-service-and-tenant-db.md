@@ -68,7 +68,7 @@ Enterprise SaaS deployments often mix a shared database with dedicated databases
 
 - **Envelope-Encrypted DSN Registry**: Dedicated tenant DSNs are envelope-encrypted with `security/keyring` in `4800008_tenant_databases.sql` / `4800014_tenantdb_v051.sql` and never leaked in logs or API responses.
 - **Bounded Pool Cache (`PoolCache`)**: Enforces LRU capacity and `IdleTTL` eviction while protecting active transactions from premature pool closure.
-- **Deduplicated Migrations & Seeding**: `MigrateAll` and `SeedAll` deduplicate shared DSNs so every physical database is migrated and seeded cleanly in one pass.
+- **Deduplicated Migrations, Seeding & Strict Dedicated Mode**: `MigrateAll` and `SeedAll` deduplicate shared DSNs so every physical database is migrated and seeded cleanly in one pass; since `v0.8.0`, set `RouterConfig.RequireDedicated: true` to fail closed whenever a tenant lacks a dedicated database entry instead of falling back to the shared pool.
 
 ```go
 package example

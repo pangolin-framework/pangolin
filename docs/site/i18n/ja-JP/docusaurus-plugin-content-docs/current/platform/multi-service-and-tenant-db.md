@@ -68,7 +68,7 @@ func syncDefinitions(ctx context.Context, store *defdb.Store, bundle definitions
 
 - **エンベロープ暗号化 DSN カタログ**：テナント専用 DSN は `security/keyring` で暗号化して `4800008_tenant_databases.sql`／`4800014_tenantdb_v051.sql` に保存し、ログや API へ平文を露出しません。
 - **有界コネクションプールキャッシュ（`PoolCache`）**：LRU 上限と `IdleTTL` 回収を備え、実行中トランザクションを抱えるプールの誤クローズを防ぎます。
-- **重複排除マイグレーション＆シード**：`MigrateAll` と `SeedAll` が DSN 単位で重複排除し、共有 DB と全専用テナント DB を一括更新します。
+- **重複排除マイグレーション＆シードと厳格専用モード**：`MigrateAll` と `SeedAll` が DSN 単位で重複排除し、共有 DB と全専用テナント DB を一括更新します。`v0.8.0` 以降は `RouterConfig.RequireDedicated: true` を設定することで、専用 DB 未登録のテナントを共有プールへフォールバックせず fail-closed で拒否できます。
 
 ```go
 package example

@@ -161,8 +161,8 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 - **❌ 落とし穴：`/livez` や `/readyz` を `v1.Handle` 配下に登録してしまう**
   ヘルスチェックや `/metrics` はプラットフォーム運用エンドポイントのため、必ず `vr.HandleUnversioned` で登録してください。
 - **❌ 落とし穴：手書きの静的 OpenAPI ファイルをルーターと別に保守する**
-  実装と仕様がすぐに乖離します。`VersionedRouter` を単一の信頼ソースとして `OpenAPIHandler` または `WriteOpenAPIFiles` から出力してください。
+  実装と仕様がすぐに乖離します。`VersionedRouter` を単一の信頼ソースとして `OpenAPIHandler` または `WriteOpenAPIFiles` から出力してください。`v0.8.0` 以降は登録時に正規化後の OpenAPI パス衝突も自動検知し、`RouteMeta.SuccessStatus`・`Responses`・`OpenAPIPath`・`ExcludeFromOpenAPI` をサポートします。
 
 ## 次のステップ
 
-- 既存の `v0.2.0` プロジェクトをアップグレードする、または `v0.3.0` で修正された 18 件の不具合を確認したい場合は **[バージョン選択と安全なアップグレードガイド](../reference/upgrading.md)** へ進みましょう。
+- バージョン固定や安全なアップグレード手順を確認したい場合は **[バージョン選択と安全なアップグレードガイド](../reference/upgrading.md)** へ進みましょう。

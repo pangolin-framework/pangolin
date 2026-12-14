@@ -42,7 +42,7 @@ description: 完整教學如何安裝獨立子模組 modules/identity/oidc、執
 因為 `modules/identity/oidc` 擁有自己的 `go.mod`，請先把它加入你的專案相依：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.1
 ```
 
 接著把 `oidc.MigrationsFor(dialect.Engine)` 加入你的資料庫遷移清單（注意必須先跑過 `4400001_identity.sql`）：
@@ -250,7 +250,18 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 - **內網 IdP 與自簽 CA TLS**：`Config.AllowPrivateNetworks`（允許 RFC1918／ULA／CGNAT HTTPS，持續封鎖 loopback 與 `169.254.169.254`／`fe80::/10` 雲端 Metadata SSRF）、`Config.AllowLoopback`（僅限測試 HTTPS loopback）、`ProviderConfig.CAPEM`、`ProviderConfig.InsecureSkipVerify` 與 `Config.HTTPClientForProvider`。
 - **企業授權閘門與註冊政策**：`ProviderConfig.AllowedGroups`（未命中即回 `ErrGroupNotAllowed`）與 `ProviderConfig.RegistrationMode`（`""` 預設／`"auto"`／`"approval"`／`"disabled"` 回 `ErrRegistrationDisabled`）。
 - **可替換 `Config.StateStore`**：將短效 `AuthState` 與 `LinkTicket` 抽象為 `StateStore` 介面（預設維持有界記憶體實作），方便多副本部署改掛 Redis／DB 共享狀態。
-- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。每筆 `ExternalLink` 亦攜帶不可變 `LinkID`（遷移 `4920009_oidc_link_id.sql`）與實例專屬角色來源 `ExternalLink.RoleOrigin()`，不論是否配置 `RoleStore`，回呼與解綁皆以完整 `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` 通過精確實例圍欄，阻擋解綁再綁定（跨帳號或同帳號 ABA）造成的過期回呼發證或誤刪。
+- **綁定預覽與已綁定清單管理**：新增 `PeekLinkTicket`（唯讀非機密預覽）、`CompleteUnboundBindForAccount(ctx, BindRequest)`（拒絕代入，預設強制驗證 Email 匹配）、`ListAccountLinks` 與 `UnbindAccountLink`（驗證擁有者防跨帳號解綁）。
+
+## v0.8.0 加固：信任世代、設定 Revision／Incarnation、實例級 `LinkID` 圍欄與 UOW 原子提交
+
+:::tip[New in v0.8.0]
+`v0.8.0` 透過跨三庫附加遷移 **`4920004_oidc_issuer_generation.sql`**、**`4920008_oidc_provider_revision.sql`** 與 **`4920009_oidc_link_id.sql`**（搭配 `security/policy` 的 `4920005`–`4920006` 角色來源所有權）全面消除 Provider 變更、核准帳號提交與解綁／重綁 ABA 競態（詳見 ADR17、ADR18、ADR20）：
+:::
+
+- **核准帳號原子提交**：`CompleteUnboundCreate` 回傳 `(CreateResult, error)`（`CreateAuthenticated`／`CreatePendingApproval`），待審核帳號回傳 `err == nil` 讓外層 `uow.Within` 原子提交 `Account`＋`ExternalLink`，且於政策驗證失敗前不預燒 `LinkTicket`。
+- **信任世代、設定 Revision 與不重用 Incarnation**：`ProviderConfig` 新增 `Generation`、`Revision`（整份設定樂觀並行 token）與 128-bit `Incarnation`（寫入 `AuthState` 與 `LinkTicket`）；有既有連結時禁止刪除 Provider 或就地修改 `IssuerURL`/`ClientID`（須改用 `RotateProviderTrust`），所有 Provider 更新經由 `Store.CompareAndSwapProvider(ctx, p, expectedRevision)` 線性化。
+- **實例級 `LinkID` 圍欄與共用交易 `Config.LinkTx`**：每筆 `ExternalLink` 攜帶不可變 `LinkID` 與實例專屬 `RoleOrigin()`；設定 `Config.LinkTx` 可讓回呼、建立／綁定與解綁在單一資料庫交易中共用 `Store` 與 `RoleStore`；不論是否掛載 `RoleStore`，登入回呼（`UpdateLinkSyncedRoles`／`VerifyLink`）與解綁（`DeleteLink`）皆以完整 `(tenant_id, provider_id, provider_generation, external_subject, link_id, account_id)` 執行實例圍欄，阻擋跨帳號與同帳號 ABA 競態。
+- **精確 `IssuerURL` 尾端斜線保留（`v0.8.1`）**：`ProviderConfig.IssuerURL` 僅修剪前後空白並**原樣保留尾端 `/`**，且於回呼與 `LinkTicket` 驗證時逐字精確比對，完整相容依 OpenID Connect Discovery 1.0 §4.3 宣告尾端斜線 `issuer` 的 IdP（如 Auth0、Entra ID、Keycloak）。
 
 ---
 

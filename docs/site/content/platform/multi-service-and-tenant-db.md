@@ -68,7 +68,7 @@ func syncDefinitions(ctx context.Context, store *defdb.Store, bundle definitions
 
 - **信封加密 DSN 目錄**：租戶專屬連線字串經 `security/keyring` 信封加密後保存於平台庫（`4800008_tenant_databases.sql`／`4800014_tenantdb_v051.sql`），絕不於日誌或 API 外洩明文憑證。
 - **有界連線池快取（`PoolCache`）**：具最大連線池上限（LRU）與閒置回收（`IdleTTL`），並保護執行中交易不會在驅逐時被強行關閉。
-- **去重遷移與資料種子**：`MigrateAll` 與 `SeedAll` 自動依目標 DSN 去重，一次完成共享庫與所有獨立租戶庫的 Schema 升級與初始資料種入。
+- **去重遷移、資料種子與嚴格專屬模式**：`MigrateAll` 與 `SeedAll` 自動依目標 DSN 去重，一次完成共享庫與所有獨立租戶庫的 Schema 升級與初始資料種入；自 `v0.8.0` 起可於 `RouterConfig` 設定 `RequireDedicated: true`，對未設定專屬庫的租戶 fail-closed 拒絕而不退回共享庫。
 
 ```go
 package example

@@ -76,4 +76,8 @@ func runExclusive(ctx context.Context, locker lock.Locker) error {
 
 ## Isolated `platform/cache/redis` Sub-Module
 
-To keep the root `go.mod` minimal, `github.com/redis/go-redis/v9` is isolated in `platform/cache/redis`, providing `NewCache`, `NewEphemeralStore`, `NewLocker`, `NewRateLimitStore`, and `NewLoginThrottleStore`.
+To keep the root `go.mod` minimal, `github.com/redis/go-redis/v9` is isolated in `platform/cache/redis`, providing `NewCache`, `NewEphemeralStore`, `NewLocker`, `NewRateLimitStore`, and `NewLoginThrottleStore`:
+
+```bash
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.1
+```

@@ -307,7 +307,9 @@ func embeddedProjectFiles(name, profile string, realtime bool) (map[string][]byt
 			return err
 		}
 		if group != "runtime" {
-			raw = []byte(strings.ReplaceAll(string(raw), "{{MODULE}}", "example.com/"+name))
+			content := strings.ReplaceAll(string(raw), "{{MODULE}}", "example.com/"+name)
+			content = strings.ReplaceAll(content, "{{VERSION}}", Version)
+			raw = []byte(content)
 		}
 		files[destination] = raw
 		return nil
