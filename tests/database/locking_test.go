@@ -65,10 +65,20 @@ func (s fixtureStore) setValue(ctx context.Context, id string, value int64) erro
 	if err != nil {
 		return err
 	}
-	clause, args := database.OwnerPredicate(s.dialect, "", o)
-	query := "UPDATE " + s.tableRef() + " SET " + s.dialect.Identifier("value") + " = " + s.dialect.Placeholder(len(args)+1) + " WHERE " + clause + " AND " + s.dialect.Identifier("id") + " = " + s.dialect.Placeholder(len(args)+2)
-	_, err = ex.Exec(ctx, query, append(args, value, id)...)
-	return err
+	query := "UPDATE " + s.tableRef() +
+		" SET " + s.dialect.Identifier("value") + " = " + s.dialect.Placeholder(1) +
+		" WHERE " + s.dialect.Identifier("tenant_id") + " = " + s.dialect.Placeholder(2) +
+		" AND " + s.dialect.Identifier("scope_kind") + " = " + s.dialect.Placeholder(3) +
+		" AND " + s.dialect.Identifier("scope_id") + " = " + s.dialect.Placeholder(4) +
+		" AND " + s.dialect.Identifier("id") + " = " + s.dialect.Placeholder(5)
+	res, err := ex.Exec(ctx, query, value, o.TenantID, o.ScopeKind, o.ScopeID, id)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected != 1 {
+		return database.ErrNoRows
+	}
+	return nil
 }
 
 // holdLock locks id with FOR UPDATE inside a ReadWrite UOW, signals locked,
