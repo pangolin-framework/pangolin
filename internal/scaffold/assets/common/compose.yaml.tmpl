@@ -31,7 +31,7 @@ services:
       PANGOLIN_LISTEN: 0.0.0.0:8080
       PANGOLIN_DSN: postgres://pangolin_app:local-app-only@postgres:5432/pangolin_m0?sslmode=disable
       PANGOLIN_AUTHORITY_DSN: postgres://pangolin_worker:local-worker-only@postgres:5432/pangolin_m0?sslmode=disable
-      PANGOLIN_ISSUER: http://localhost:${PANGOLIN_IDP_PORT:-18280}
+{{SCOPE_AUTHORITY_ENV}}      PANGOLIN_ISSUER: http://localhost:${PANGOLIN_IDP_PORT:-18280}
       PANGOLIN_JWKS_URL: http://idp:8080/jwks.json
     ports: ["127.0.0.1:${PANGOLIN_API_PORT:-18281}:8080"]
     depends_on:

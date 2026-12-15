@@ -110,6 +110,8 @@ API 程序本身**不呼叫 `Apply`**，而是用唯讀查詢權限建立 Runner
 
 ## 4. 從 Tenant-only 升級為 ScopeAware（組織隔離）的安全步驟
 
+**MySQL 8.4 後裝**　先備份並停止相關寫入。請一起更新 Runner 和模組，保留預設的亂序補跑。`3100000` 和 `4000000` 分別讓 Organization 和 Jobs 相容已轉為 `utf8mb4_bin` 的父表。曾在 `3100002` 遇到 3780 可直接重跑部署。若提示父列不符，先核對既有 `tenant_id`、`enterprise_id` 的大小寫，勿清表或改帳本。`4800017` 需要建立 Trigger，若 `log_bin=ON` 且 `log_bin_trust_function_creators=0`，請先由 DBA 確認部署權限以避免 1419。
+
 若既有線上資料庫已有業務資料，要從預設的 Tenant-only 升級到支援 Enterprise／Organization 的 ScopeAware Schema，請嚴格按以下順序執行：
 
 1. **備份並實測還原**：先依[備份、還原與升級檢查](../platform/backup-restore.md)建立完整備份，並在隔離空庫演練還原。

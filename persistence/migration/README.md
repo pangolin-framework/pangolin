@@ -17,6 +17,8 @@
 
 ## 相容性檢查
 
+框架模組若需在歷史初始版本前補跑獨立的相容性遷移，可在一份較低版號的 SQL 第一行宣告 `-- pangolin:preflight-for 3100002`（數字為同目錄第一個一般遷移的版本）。每個模組至多一份，目標錯誤會拒絕執行。此檔仍有獨立唯一版本、部署鎖、Goose 紀錄和 checksum，並納入必要版本檢查。模組相依排序仍驗證一般遷移的最低版本。相容性遷移可能早於相依表建立，必須自行辨識空庫並能重入。嚴格遞增模式仍拒絕補跑低版本。
+
 `CheckCompatibility` 只讀，不執行遷移、不建表，供 API Ready 前使用：檢查最高已套用版本位於 `[minimum, maximum]`。只看最高版本無法發現「低於最高版本的缺漏」（例如已套用產品 `5000001`，但框架 `4930001` 尚未補跑），因此正式部署應以 `WithRequiredModules` 或 `CheckModulesCompatibility(ctx, modules)` 驗證完整版本集合與 checksum。遷移預設向前修復，不能以啟動 API 自動升級。`ScopeMigrations` 提供中立 `pangolin.resource_scopes` catalog，tenant-only 應用不載入組織 schema。
 
 驗證：`go test ./persistence/migration` 及 `go test -tags=integration ./tests/integration/isolation`；雙部署與中斷復原必須使用真實 PostgreSQL，單純 SQL 字串測試不代表資料庫驗收完成。

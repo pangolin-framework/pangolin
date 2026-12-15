@@ -26,13 +26,17 @@ During startup assembly, explicitly inject the following 7 dependencies (make su
 
 | `StoreOptions` Field | Responsibility & Security Boundary |
 |---|---|
-| `AuthorityPool` | Dedicated metadata read pool with `pangolin_scope_authority` capability; **does not have RLS bypass on general business tables** |
-| `Manager` | PostgreSQL UOW Manager wired with Outbox via `events/postgres.Resource` |
+| `AuthorityPool` / `AuthorityDB` | Use a dedicated read-only login with pgx or a `*sql.DB` and the matching `Dialect`. |
+| `Manager` | Choose the UOW manager for your engine and record governance events in the same transaction through the Outbox. |
 | `Identity` / `Tenants` | Trusted identity and current Tenant qualification (e.g., `tenancy.Identity` and `tenancy/postgres.Authority`) |
 | `Permissions` | Evaluates actions using trusted snapshot roles/revisions and upper-layer restrictions (deny by default) |
 | `Effects` | Persists required Audit records and governance Outbox entries in the same UOW (failures must return an error to roll back the transaction) |
 | `UseChecker` | Checks whether the target scope still has business data, unfinished events, or unfinished jobs (refuses archival if status cannot be confirmed) |
 | `Idempotency` | Configured `idempotency.Store` with result protection and retention window |
+
+**PostgreSQL** — Keep the original Tenant migration source and apply the Organization migrations including `3100005`. Grant a dedicated login only `pangolin_scope_authority`. Keep it separate from App and Worker, without SUPERUSER or BYPASSRLS. It can read membership projections and organization metadata across tenants. Catalog access is limited to `org.enterprise` and `org.organization`. Use a separate account for projection writes.
+
+**SQLite** — With a single writer connection or `_txlock=immediate`, enable WAL and open the same file with `sql.Open("sqlite", "file:org.db?mode=ro")` for a separate `AuthorityDB`. Set the matching `Dialect`, omit `immediate` from the reader and close the pool in the owning module. Increasing writer connections can still cause `SQLITE_BUSY`.
 
 > **Security Configuration**: Connection pools and HTTP servers are always owned and closed by the module that injects them; `PrivateSchema` may only come from trusted startup configuration and must never be accepted from external request DTOs.
 

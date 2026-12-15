@@ -1,0 +1,5 @@
+-- Only for disposable Compose databases. The migration reuses this group.
+CREATE ROLE pangolin_scope_authority NOLOGIN NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE pangolin_org_reader LOGIN PASSWORD 'local-reader-only' NOSUPERUSER NOBYPASSRLS;
+GRANT CONNECT ON DATABASE pangolin_m0 TO pangolin_org_reader;
+GRANT pangolin_scope_authority TO pangolin_org_reader;

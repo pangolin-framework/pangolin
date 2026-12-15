@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	eventpg "github.com/pangolin-framework/pangolin/events/postgres"
@@ -61,6 +62,22 @@ func governanceFixture(t *testing.T) *governance {
 		return p
 	}
 	g := &governance{admin: open("", ""), app: open("pangolin_app", "local-app-only"), worker: open("pangolin_worker", "local-worker-only"), tenant: "governance-" + rand.Text()}
+	// Independent connections catch missing grants hidden by the worker's
+	// additional catalog policy. The login is unique across concurrent tests.
+	login, password := "authority_"+strings.ToLower(rand.Text()), rand.Text()
+	role := pgx.Identifier{login}.Sanitize()
+	if _, err := db.Exec("CREATE ROLE " + role + " LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '" + password + "'"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP ROLE " + role); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := db.Exec("GRANT pangolin_scope_authority TO " + role); err != nil {
+		t.Fatal(err)
+	}
+	authority := open(login, password)
 	g.ctx, _ = tenantContext(t, g.admin, g.app, g.tenant, scope.PrincipalRef{ID: "alice", Kind: "user"})
 	schemas := []distributed.Schema{}
 	for _, name := range []string{"enterprise.created", "organization.created", "organization.membership.changed", "organization.membership.removed", "enterprise.role.changed", "organization.transferred", "scope.suspended", "scope.active", "scope.archived", "organization.provider.imported"} {
@@ -98,7 +115,7 @@ func governanceFixture(t *testing.T) *governance {
 		}
 		return publisher.Publish(c, distributed.Envelope{ID: id, Type: change.Action, SchemaVersion: 1, OccurredAt: time.Now().UTC(), TenantID: change.OperationScope.TenantID, ScopeKind: change.OperationScope.Kind, ScopeID: change.OperationScope.ID, CorrelationID: id, Producer: "organization", Payload: payload})
 	})
-	g.options = organization.StoreOptions{AuthorityPool: g.worker, Manager: m, Identity: tenancy.Identity, Tenants: a, Idempotency: orgIdempotency(t), Permissions: organization.PermissionFunc(func(_ context.Context, s organization.Snapshot, action string) error {
+	g.options = organization.StoreOptions{AuthorityPool: authority, Manager: m, Identity: tenancy.Identity, Tenants: a, Idempotency: orgIdempotency(t), Permissions: organization.PermissionFunc(func(_ context.Context, s organization.Snapshot, action string) error {
 		if s.Role == "tenant" && (action == "tenant.enterprise.create" || action == "tenant.organization.create" || action == "tenant.scope.recover" || action == "tenant.organization.export" || action == "tenant.organization.import") {
 			return nil
 		}
@@ -215,6 +232,65 @@ func TestA83Governance(t *testing.T) {
 	}
 }
 func ptr(s string) *string { return &s }
+func TestGovernanceDedicatedAuthority(t *testing.T) {
+	g := governanceFixture(t)
+	org := g.newOrg(t, nil)
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	db := stdlib.OpenDBFromPool(g.options.AuthorityPool)
+	defer db.Close()
+	opts := g.options
+	opts.AuthorityDB, opts.AuthorityPool = db, nil
+	neutral, err := organization.NewStore(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob := scope.PrincipalRef{Kind: "user", ID: "bob"}
+	bobCtx, _ := tenantContext(t, g.admin, g.app, g.tenant, bob)
+	otherOrg := g.newOrg(t, nil)
+	if _, err := neutral.SetOrganizationMembership(g.ctx, contracts.SetMembership{
+		Command: g.command(org.Ref, 1), Principal: bob, Role: "member",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, store := range []*organization.Store{g.store, neutral} {
+		if _, err := store.Resolve(bobCtx, bob, org.Ref); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Resolve(bobCtx, bob, otherOrg.Ref); !errors.Is(err, organization.ErrNotFound) {
+			t.Fatalf("cross organization: %v", err)
+		}
+		if _, err := store.Resolve(g.ctx, alice, org.Ref); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CheckMembership(g.ctx, alice, org.Ref); err != nil {
+			t.Fatal(err)
+		}
+		other := org.Ref
+		other.TenantID = "another"
+		if _, err := store.Resolve(g.ctx, alice, other); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("cross tenant: %v", err)
+		}
+	}
+	var safe bool
+	if err := db.QueryRow(`SELECT NOT rolsuper AND NOT rolbypassrls AND NOT pg_has_role(current_user,'pangolin_worker','MEMBER')
+	 AND NOT pg_has_role(current_user,'pangolin_app','MEMBER') FROM pg_roles WHERE rolname=current_user`).Scan(&safe); err != nil || !safe {
+		t.Fatal(err, safe)
+	}
+	for _, q := range []string{
+		"UPDATE pangolin_organization.organizations SET version=2 WHERE false",
+		"DELETE FROM pangolin_organization.owners WHERE false",
+		"UPDATE pangolin.resource_scopes SET version=2 WHERE false",
+		"UPDATE pangolin_security.tenant_memberships SET revision=2 WHERE false",
+		"SELECT * FROM pangolin_m3.records WHERE false",
+		"DELETE FROM pangolin_m3.records WHERE false",
+		"SELECT * FROM pangolin_events.outbox WHERE false",
+	} {
+		if _, err := db.Exec(q); err == nil || !strings.Contains(err.Error(), "42501") {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
 func TestA84MembershipAndRevocation(t *testing.T) {
 	g := governanceFixture(t)
 	a, b := g.newOrg(t, nil), g.newOrg(t, nil)

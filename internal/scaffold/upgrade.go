@@ -309,6 +309,13 @@ func embeddedProjectFiles(name, profile string, realtime bool) (map[string][]byt
 		if group != "runtime" {
 			content := strings.ReplaceAll(string(raw), "{{MODULE}}", "example.com/"+name)
 			content = strings.ReplaceAll(content, "{{VERSION}}", Version)
+			if destination == "compose.yaml" {
+				var reader string
+				if profile == "organization-enabled" {
+					reader = "      PANGOLIN_SCOPE_AUTHORITY_DSN: postgres://pangolin_org_reader:local-reader-only@postgres:5432/pangolin_m0?sslmode=disable\n"
+				}
+				content = strings.ReplaceAll(content, "{{SCOPE_AUTHORITY_ENV}}", reader)
+			}
 			raw = []byte(content)
 		}
 		files[destination] = raw

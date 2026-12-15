@@ -5,6 +5,16 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-15
+
+### Fixed
+
+- MySQL installations can add Organization and Jobs after the parent tables have moved to `utf8mb4_bin`. The runner applies two versioned compatibility migrations and can resume a failed Organization installation without rewriting migration history.
+- PostgreSQL logins with only `pangolin_scope_authority` can resolve organization membership. Migration `3100005` grants read access to the tenant projection and uses RLS to limit catalog reads to enterprise and organization rows.
+- New Organization projects can configure a separate metadata reader using `PANGOLIN_SCOPE_AUTHORITY_DSN`. The upgrade guide also covers SQLite with a single writer and an independent read-only pool.
+
+Back up the database and stop affected MySQL writers before migrating. See the [release notes](docs/release-notes/0.8.3.md) and [verification results](docs/evidence/v0.8.3.md).
+
 ## [0.8.2] - 2026-12-14
 
 Downstream adoption gap remediation and data-locking/pagination enhancements on top of `v0.8.1` ([ADR21](docs/adr/ADR21-v082-framework-gap-remediation.md)): enables checksum-verified out-of-order lower-version framework migration backfills by default alongside `CheckModulesCompatibility` full-set verification, defaults `application.Runner` authorization checks to `AuthzTimingInUOW` (before idempotency replay), introduces driver-neutral `database.RowLock` with truthful engine capabilities and PostgreSQL transaction-scoped `AdvisoryXactLock`, adds cursor/offset API key pagination (`ListPage` / `ListByCreatorPage` + additive index migration `4930001_apikey_list_indexes.sql`), and enforces strict `oidc.ValidateSubject` checks without silent `TrimSpace`. Zero new third-party dependencies in root `go.mod`.

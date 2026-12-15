@@ -6,20 +6,20 @@ description: pangolin CLI 建置方式、工作目錄規則、子命令導航、
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.8.2`。
+> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.8.3`。
 
 ---
 
 ## 1. 安裝並驗證 `pangolin` CLI
 
-透過標準 `go install` 安裝 `v0.8.2` 版本的 `pangolin` CLI，並確認版本輸出為 `0.8.2`：
+透過標準 `go install` 安裝 `v0.8.3` 版本的 `pangolin` CLI，並確認版本輸出為 `0.8.3`：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 安裝 v0.8.2 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2
+# 安裝 v0.8.3 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3
 
 # 驗證版本與說明
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 安裝 v0.8.2 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2
+# 安裝 v0.8.3 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3
 
 # 驗證版本與說明
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.2) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
+也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.3) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
 
 ---
 
@@ -100,7 +100,8 @@ CLI 生成專案與開發命令所使用的環境變數整理如下。**敏感�
 |---|---|---|---|
 | `PANGOLIN_MIGRATION_DSN` | `cmd/migrate`、`migrate status`、`doctor --live` | 無（必填） | 具備 DDL 與 Goose 版本表權限的部署資料庫連線字串 |
 | `PANGOLIN_DSN` | 生成 API、`doctor --live` | 無（必填） | 受 RLS 保護的最小權限應用角色（`pangolin_app`）連線字串 |
-| `PANGOLIN_AUTHORITY_DSN` | 生成 API | 無（必填） | 查詢當前 Tenant／組織資格與事件儲存的 metadata 帳號（`pangolin_worker`） |
+| `PANGOLIN_AUTHORITY_DSN` | 生成 API | 無（必填） | Tenant 資格、事件及使用狀況檢查的 Worker 連線 |
+| `PANGOLIN_SCOPE_AUTHORITY_DSN` | 生成 API | 選填 | 組織治理的唯讀 metadata login，加入 `pangolin_scope_authority`。未設定時沿用 `PANGOLIN_AUTHORITY_DSN` |
 | `PANGOLIN_ISSUER` | 生成 API、`devidp` | Compose 預設 `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | 可信 JWT issuer |
 | `PANGOLIN_JWKS_URL` | 生成 API | Compose 預設 `http://idp:8080/jwks.json` | 驗證 JWT RS256 簽章用的公鑰 JWKS 位址 |
 | `PANGOLIN_LISTEN` | 生成 API（原生執行） | `127.0.0.1:18081`（Compose 容器內為 `0.0.0.0:8080`） | HTTP 伺服器監聽位址 |
