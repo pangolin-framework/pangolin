@@ -1,0 +1,166 @@
+---
+title: Configuration
+description: Understand panGOlin's layered startup configuration precedence, required-field and format validation rules, and why startup config is separated from runtime Settings.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/configuration.go';
+
+> **Where You Are in the Architecture**: `Application Entry main.go` **`[ Load & Validate Startup Config (defaults < file < environment < cli) ]`** `→ Produce Read-Only config.Reader → Pass to Module Start`
+>
+> **Prerequisites**: Complete the [Greeting Application Tutorial](../tutorials/greeting-application.mdx) first.
+
+## Why Layer and Validate Startup Configuration Before Boot?
+
+In production, configuration mistakes are among the most preventable outages:
+- Everything works locally, but in production someone forgets `DATABASE_URL` or types `http://` instead of `postgres://`—the app starts fine and only crashes when the first customer sends a request.
+- `os.Getenv("...")` calls are scattered across the codebase, so nobody knows which environment variables are actually read, what their defaults are, or whether a config file or environment variable wins when both are set.
+
+`kernel/config` eliminates these risks with three clear rules:
+1. **Fixed Precedence**: `compiled/module defaults < config file (file) < environment variables (environment) < CLI flags (cli)`. Later layers always override earlier ones, and duplicate key registrations within the same layer are rejected.
+2. **Explicit Allowlist Mapping**: The application entry explicitly maps external environment variables to config keys (for example, `APP_NAME` → `app.name`), rather than silently scanning the entire OS environment.
+3. **Fail-Fast Validation into a Read-Only Reader**: All required-field and format checks finish before any business module's `Start` runs, producing an **immutable `config.Reader`** so runtime configuration can never be accidentally mutated.
+
+> **Key Distinction: `kernel/config` vs `platform/settings`**
+> - **`kernel/config` (this page)** manages **how the process starts** (listen addresses, database connections, timeout limits, external IdP URLs) as read-only startup configuration.
+> - **`platform/settings`** manages **dynamic per-tenant/per-user preferences and product settings** (such as dark mode or notification channels) that can be layered and overridden at runtime; see [Layered Settings & Features](../platform/settings.mdx).
+
+---
+
+## 1. Complete Runnable Example
+
+Run from `examples/basics` in the framework source:
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./configuration
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./configuration
+```
+
+</TabItem>
+</Tabs>
+
+By default it outputs `Application: My App`. You can paste this program directly into your own `main.go`:
+
+<CodeBlock language="go" title="examples/basics/configuration/main.go">{source}</CodeBlock>
+
+### Walkthrough
+
+1. **Read environment variables explicitly (Step 1)**: Use `os.LookupEnv("APP_NAME")` instead of `os.Getenv`. The critical difference is that `LookupEnv` distinguishes **unset** (fall back to default) from **explicitly set to an empty string `APP_NAME=""`** (overrides the default and triggers a required-field failure!).
+2. **Declare rules and load (Step 2)**: `config.NewLoader(rules).Load(sources)` merges sources in order and validates every `config.Rule`.
+3. **Check errors first (Step 3)**: Always inspect the `err` returned by `Load` and abort startup immediately on failure.
+
+---
+
+## 2. Testing Overrides and Automatic Rejection of Invalid Config
+
+### Test A: Override the Default with an Environment Variable
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:APP_NAME = 'Bookstore'
+go run ./configuration
+Remove-Item Env:APP_NAME
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+APP_NAME=Bookstore go run ./configuration
+```
+
+</TabItem>
+</Tabs>
+
+Expected output: `Application: Bookstore`.
+
+### Test B: Pass an Empty String to Verify `Required: true` Enforcement
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:APP_NAME = ''
+go run ./configuration
+Remove-Item Env:APP_NAME
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+APP_NAME='' go run ./configuration
+```
+
+</TabItem>
+</Tabs>
+
+Expected result: The program exits immediately with a non-zero exit code and reports a configuration validation error, instead of printing a blank `Application:`.
+
+---
+
+## 3. Common Validation Rules and Secrets Handling
+
+### Built-in Validation Patterns
+
+| Validation Need | Rule Definition | Description |
+|---|---|---|
+| Required field (cannot be missing or blank) | `{Key: "app.name", Required: true}` | Fails startup immediately if the key is missing or set to an empty string |
+| URL and scheme allowlist | `{Key: "database.dsn", Required: true, Validate: config.URL("postgres", "postgresql")}` | Permits only listed URL schemes, catching typos or invalid strings |
+| Custom format validation | `{Key: "http.timeout", Validate: func(v string) error { ... }}` | Use `time.ParseDuration`, `strconv.Atoi`, etc. to validate positivity and bounds |
+
+### Iron Rules for Secrets
+
+- **Database passwords, JWT signing keys, API tokens**, and other secrets must always be injected at deploy time via trusted environment variables or an external Secret Manager.
+- **Never** hardcode production passwords in `SetDefault`, sample config files, or Git commits.
+- **Never** dump the full config map or DSNs containing passwords into structured logs.
+
+---
+
+## 4. Wiring Configuration in a Full Application
+
+In a full application composed from a Root module, you do not need to call `config.NewLoader` manually:
+1. Each module declares its own defaults inside `Configure(b module.RootBuilder)` using `b.SetDefault("key", "default")`.
+2. The application entry `main.go` passes `file` / `environment` / `cli` sources via `app.Sources(...)` and extra validation rules via `app.ConfigRules(...)`.
+3. Modules read the immutable values inside `Start(ctx, rt)` using `rt.Config().Lookup("key")`.
+
+For the complete list of built-in configuration keys (including UOW timeouts, observability, HTTP, etc.), see the **[Configuration Reference](../reference/configuration.md)**.
+
+## 5. Optional Environment Variable Naming Styles (`EnvSource`)
+
+:::tip[New in v0.2.0]
+This section documents a feature introduced in **v0.2.0** (not available in `v0.1.0`).
+:::
+
+`kernel/config` provides zero-dependency `EnvSource` / `EnvSourceFromOS` helpers supporting multiple environment variable naming conventions while rejecting key collisions (`ErrDuplicateEnvKey`, without ever leaking secret values):
+
+| Style Constant | Example Environment Variable | Mapped Key |
+|---|---|---|
+| `config.EnvStyleDotNet` | `PANGOLIN__Uow__DefaultTimeout=5s` | `Uow:DefaultTimeout` (case-insensitive matching & collision detection) |
+| `config.EnvStyleDoubleUnderscoreUpper` | `PANGOLIN__UOW__DEFAULT_TIMEOUT=10s` | `uow.default_timeout` (preserves single underscores) |
+| `config.EnvStyleUpperSnake` | `PANGOLIN_UOW_DEFAULT_TIMEOUT=15s` (with `KnownKeys`) | `uow.default_timeout` |
+
+```go
+envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
+	Prefix:    "PANGOLIN_",
+	Style:     config.EnvStyleUpperSnake,
+	KnownKeys: config.KnownKeysFromRules(config.StartupRules()),
+})
+```
+
+## Next Steps
+
+Continue to **[Application Startup & Shutdown](application-startup.mdx)** to see how multiple modules start in dependency order and how services perform zero-data-loss graceful shutdown (Quiesce & Drain) while handling live traffic.
