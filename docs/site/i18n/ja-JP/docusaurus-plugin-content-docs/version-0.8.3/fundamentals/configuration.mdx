@@ -1,0 +1,166 @@
+---
+title: アプリケーション設定（Configuration）
+description: panGOlin における起動時設定の階層化上書き順序、必須・形式検証ルール、および起動時設定と実行時 Settings を分離して管理する理由を理解します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/configuration.go';
+
+> **アーキテクチャ上の位置づけ**：`アプリエントリ main.go` **`[ 起動時設定の読み込みと検証（defaults < file < environment < cli）]`** `→ 読み取り専用 config.Reader に変換 → モジュールの Start へ渡す`
+>
+> **前提知識**：先に[挨拶サービスチュートリアル](../tutorials/greeting-application.mdx)を完了しておくことを推奨します。
+
+## なぜ起動時設定を階層化し、起動前に検証するのか？
+
+実運用において、設定ミスによる障害は最も防げたはずの事故のひとつです：
+- ローカルでは問題なく動いていたのに、本番環境で `DATABASE_URL` を設定し忘れたり `postgres://` を `http://` と打ち間違えたりして、アプリはそのまま起動してしまい、最初のリクエストが来た瞬間にクラッシュする。
+- コードのあちこちに `os.Getenv("...")` が散在し、どの環境変数が使われているのか、デフォルト値は何か、設定ファイルと環境変数のどちらが優先されるのか誰にもわからない。
+
+`kernel/config` は 3 つの明確なルールでこれらのリスクを排除します：
+1. **固定された優先順位**：`コンパイル／モジュールデフォルト (defaults) < 設定ファイル (file) < 環境変数 (environment) < CLI 引数 (cli)`。常に右側が左側を上書きし、同一レイヤー内での重複登録は禁止されます。
+2. **明示的なホワイトリストマッピング**：アプリのエントリポイントで外部環境変数を設定キーへ明示的にマッピングします（例：`APP_NAME` → `app.name`）。OS の環境変数全体を密かにスキャンすることはありません。
+3. **Fail-fast 検証後に読み取り専用化**：業務モジュールの `Start` が走る前にすべての必須・形式チェックを完了し、通過後に**不変な `config.Reader`** を生成することで、実行中の設定改変を防ぎます。
+
+> **重要な区別：`kernel/config` vs `platform/settings`**
+> - **`kernel/config`（本ページ）** は「**プロセスをどう起動するか**」（リッスンアドレス、DB 接続、タイムアウト上限、外部 IdP URL など）を扱う起動時読み取り専用設定です。
+> - **`platform/settings`** は「**マルチテナント／ユーザーごとの動的な設定や機能設定**」（ダークテーマ、通知チャネルなど）を扱い、実行時にテナント／ユーザー単位で階層的に上書きできます。詳細は[階層化設定と Features](../platform/settings.mdx)を参照してください。
+
+---
+
+## 1. 実行可能な完全サンプル
+
+フレームワークソースの `examples/basics` から実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./configuration
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./configuration
+```
+
+</TabItem>
+</Tabs>
+
+デフォルトでは `Application: My App` が出力されます。このコードはそのままご自身のプロジェクトの `main.go` に貼り付けて実行できます：
+
+<CodeBlock language="go" title="examples/basics/configuration/main.go">{source}</CodeBlock>
+
+### コード解説
+
+1. **環境変数を明示的に読み取る（ステップ 1）**：`os.Getenv` ではなく `os.LookupEnv("APP_NAME")` を使用します。決定的な違いは、`LookupEnv` が「**環境変数が未設定**（デフォルト値へフォールバックすべき）」と「**意図的に空文字 `APP_NAME=""` が設定された**（デフォルトを上書きし、必須チェックエラーを発生させる！）」を区別できる点です。
+2. **ルールを宣言して読み込む（ステップ 2）**：`config.NewLoader(rules).Load(sources)` がソースを順番にマージし、すべての `config.Rule` を検証します。
+3. **エラーを最優先で処理する（ステップ 3）**：`Load` が返した `err` を必ず最初に確認し、失敗時は即座に起動を中断します。
+
+---
+
+## 2. 上書きと「不正設定の自動拒否」を検証する
+
+### テスト A：環境変数でデフォルト値を上書きする
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:APP_NAME = 'Bookstore'
+go run ./configuration
+Remove-Item Env:APP_NAME
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+APP_NAME=Bookstore go run ./configuration
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力：`Application: Bookstore`
+
+### テスト B：空文字列を意図的に渡し、`Required: true` が機能することを確認する
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:APP_NAME = ''
+go run ./configuration
+Remove-Item Env:APP_NAME
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+APP_NAME='' go run ./configuration
+```
+
+</TabItem>
+</Tabs>
+
+期待される結果：空の `Application:` を出力することなく、即座に非ゼロ終了コードで終了し設定検証エラーを報告します。
+
+---
+
+## 3. 主な検証ルールとシークレット管理の原則
+
+### よく使う組み込み検証パターン
+
+| 検証要件 | ルール記述例 | 説明 |
+|---|---|---|
+| 必須項目（欠落・空文字不可） | `{Key: "app.name", Required: true}` | キーが存在しないか値が空文字の場合、起動時に即座に失敗する |
+| URL とスキームのホワイトリスト | `{Key: "database.dsn", Required: true, Validate: config.URL("postgres", "postgresql")}` | 指定した URL スキームのみを許可し、スペルミスや不正文字列を遮断する |
+| カスタム形式チェック | `{Key: "http.timeout", Validate: func(v string) error { ... }}` | `time.ParseDuration` や `strconv.Atoi` などで正の値や上下限を検証可能 |
+
+### シークレット（Secrets）取り扱いの鉄則
+
+- **DB パスワード、JWT 署名秘密鍵、API トークン**などのシークレットは、デプロイ時に信頼できる環境変数または外部シークレット管理サービス（Secret Manager）から注入します。
+- 本番用パスワードを `SetDefault`、設定ファイル例、Git コミットに**決して書かないでください**。
+- 設定マップ全体やパスワードを含む DSN を構造化ログ（Log）に**決してそのまま出力しないでください**。
+
+---
+
+## 4. フルアプリケーションでの設定組み込み方法
+
+Root 構成を用いた完全なアプリケーションでは、`config.NewLoader` を手動で呼び出す必要はありません：
+1. 各モジュールが自身の `Configure(b module.RootBuilder)` 内で `b.SetDefault("key", "default")` を使ってデフォルト値を宣言します。
+2. アプリのエントリ `main.go` が `app.Sources(...)` で `file`／`environment`／`cli` ソースを渡し、`app.ConfigRules(...)` で追加の検証ルールを渡します。
+3. モジュールは `Start(ctx, rt)` 内で `rt.Config().Lookup("key")` から読み取り専用の結果を参照します。
+
+組み込み設定キーの一覧（UOW タイムアウト、オブザーバビリティ、HTTP などを含む）は **[設定キーリファレンス](../reference/configuration.md)** を参照してください。
+
+## 5. オプションの環境変数命名スタイル（`EnvSource`）
+
+:::tip[New in v0.2.0]
+このセクションは **v0.2.0** で追加された新機能です（`v0.1.0` には含まれません）。
+:::
+
+`kernel/config` は依存ゼロの `EnvSource` / `EnvSourceFromOS` を提供しており、チームの慣習に合わせて環境変数の命名スタイルを選べます。また、**キー衝突時は即座に起動を拒否**（`ErrDuplicateEnvKey`、設定値は一切漏洩しない）します：
+
+| スタイル定数 | 環境変数の例 | マッピング結果 |
+|---|---|---|
+| `config.EnvStyleDotNet` | `PANGOLIN__Uow__DefaultTimeout=5s` | `Uow:DefaultTimeout`（大文字小文字を区別しない照合・衝突検出） |
+| `config.EnvStyleDoubleUnderscoreUpper` | `PANGOLIN__UOW__DEFAULT_TIMEOUT=10s` | `uow.default_timeout`（単一アンダースコアを保持） |
+| `config.EnvStyleUpperSnake` | `PANGOLIN_UOW_DEFAULT_TIMEOUT=15s`（`KnownKeys` 併用） | `uow.default_timeout` |
+
+```go
+envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
+	Prefix:    "PANGOLIN_",
+	Style:     config.EnvStyleUpperSnake,
+	KnownKeys: config.KnownKeysFromRules(config.StartupRules()),
+})
+```
+
+## 次のステップ
+
+続けて **[アプリケーションの起動と停止](application-startup.mdx)** を読み、複数モジュールがどのように依存順に起動し、リクエスト処理中でもデータ損失ゼロのグレースフルシャットダウン（Quiesce & Drain）を実現するかを確認しましょう。

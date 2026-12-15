@@ -1,0 +1,100 @@
+---
+title: オブザーバビリティとヘルスチェック（Observability & Health）
+description: 明示的に注入された OpenTelemetry Tracer／Meter、構造化 JSON ログ、および /livez・/readyz プローブを通じて、リクエスト横断および非同期バックグラウンド処理を一気通貫で追跡します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/observability.go';
+
+> **アーキテクチャ上の位置づけ**：`横断的オブザーバビリティ層` **`[ observability（Trace + Metrics + JSON Log + /livez /readyz）]`** `HTTP → UOW → PostgreSQL → Outbox/Inbox → Jobs を貫通`
+>
+> **事前の推奨事項**：[インストールページ](../getting-started/installation.md)を完了してください。本ページのサンプルは **Docker やデータベース不要** です。
+
+## なぜ panGOlin は「Telemetry の明示的注入」を要求し、無制限な Labels を禁止するのか？
+
+本番運用に入った後、チームが最も陥りやすいオブザーバビリティの落とし穴が 2 つあります。
+1. **グローバルシングルトンによるテスト汚染**：フレームワークが内部で勝手にグローバル変数へ TracerProvider を格納すると、複数の統合テストを並列実行した際に Span 同士が干渉し、停止時の有界シャットダウンも制御できなくなります。
+2. **高カーディナリティ（High Cardinality）による監視基盤のパンク**：`tenant_id`、`organization_id`、`user_id`、`event_id` を Prometheus／OTel の Metric Label に入れてしまうと、数千社の顧客が利用した時点で時系列データが爆発します！
+
+panGOlin のオブザーバビリティ設計は 3 つの規律を徹底しています。**Provider の明示的注入**、**Metrics は固定の低カーディナリティ語彙のみ使用（詳細は Trace／Log へ）**、そして**資格情報と生 SQL の厳格なマスキング**です。
+
+---
+
+## 1. データベース不要の完全なオブザーバビリティサンプルを実行する
+
+フレームワークソースコードの `examples/basics` から次を実行します（またはご自身のプロジェクトの `main.go` に直接貼り付けて `go mod tidy` と `go run .` を順に実行してください）。
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./observability
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./observability
+```
+
+</TabItem>
+</Tabs>
+
+<CodeBlock language="go" title="examples/basics/observability/main.go">{source}</CodeBlock>
+
+期待される出力：
+
+```text
+Trace correlated: true
+/livez: 204
+/readyz: 204
+JSON log recorded: true
+```
+
+> **セキュリティに関する注意**：`observability.Restore` で `traceparent` を復元しても引き継がれるのは分散トレースの TraceID のみであり、本人資格情報、テナント権限、任意の baggage が運ばれることは**決してありません**。
+
+---
+
+## 2. 同じ Telemetry をアプリケーション全体へ接続する方法
+
+アプリケーション起動層で OpenTelemetry SDK を構築（デプロイ環境の OTLP Exporter 接続、サンプリングレート、有界シャットダウンを設定）したうえで `observability.New(tracerProvider, meterProvider, writer, module)` に渡し、下表に従って各層へ接続します。
+
+| 層／コンポーネント | 接続方法 | 自動で得られるオブザーバビリティ |
+|---|---|---|
+| **HTTP エントリーポイント** | `telemetry.HTTP(handler)` で Router をラップする | OperationID を自動生成し、W3C `traceparent` を解析してリクエスト結果とレイテンシを記録 |
+| **Application Use Case** | `telemetry.Context(ctx)` を持つ context 配下で `application.CommandResult`／`QueryResult`（またはカスタムの `observability.Start`）を呼び出す | `use_case` Span を自動生成し、成功／失敗をマーク |
+| **UOW トランザクション** | `manager.Within` が context 内の Telemetry を自動読み取り | トランザクションのライフサイクルと確定済み Commit Outcome を自動記録 |
+| **PostgreSQL Pool** | `pgxpool` 作成前に `poolConfig.ConnConfig.Tracer` へ `telemetry` を設定 | 接続／クエリ所要時間を記録し、**生 SQL とパラメータを自動マスキング**（機密漏洩防止） |
+| **Outbox／Inbox** | Worker 起動時に `telemetry.Context(workerCtx)` を渡す | Envelope に保存された `traceparent` を通じて非同期コンシューマーを元の HTTP リクエストへ連結 |
+| **Jobs Worker** | `bind` でサービス認可を完了した後に `telemetry.Context(bound)` を返す | JobID、OperationID、元の `traceparent` を一気通貫で関連付け |
+
+> **Audit と Trace を混同しないこと**：本番環境では Trace は通常一部のみサンプリング（Sampling）されます。**必須のセキュリティ監査（[platform/audit](../security/http-and-audit.md)）は必ず独立して同一トランザクション内でデータベースに書き込む**必要があり、Trace がサンプリングされなかったことを理由に監査記録が欠落してはなりません。
+
+---
+
+## 3. キュー滞留アラートと Pool Metrics
+
+Outbox／Inbox／Jobs Store から定期的に `Stats`（pending、processing、dead、oldest）を読み取り、フレームワークへ報告します。
+- **`telemetry.Queue(ctx, name, pending, dead, oldest, countLimit, ageLimit)`**：`name` は `outbox`、`inbox`、`jobs` のみ受け付けます。滞留数や最古待機時間がしきい値に達した場合、または `dead` レコードが出現した場合に、自動的に `QUEUE_PRESSURE` アラートを出力します。
+- **`telemetry.Pool(ctx, stat.AcquiredConns(), stat.MaxConns())`**：コネクションプールの使用状況を追跡します。
+- **機密データを観測情報に書き込むことは厳禁**：トークン、リクエスト Payload、SQL パラメータ、生パスワード、個人プライバシーデータは Trace 属性や Log に一切含めてはなりません。
+
+---
+
+## 4. `/livez`（Liveness）と `/readyz`（Readiness）の正しい役割分担
+
+`observability.Health{Ready: host.Ready, Required: checks, Timeout: 2*time.Second}` 経由でヘルスチェックエンドポイントをマウントします。
+
+| エンドポイント | 答えるべき問い | 何をチェックすべきか？ | よくある誤り ❌ |
+|---|---|---|---|
+| **`/livez`** | プロセス自体が生きているか？（失敗すると K8s が Pod を再起動） | **外部サービスを一切確認せず**、プロセスがデッドロックしていなければ即 `204` を返す | ❌ `/livez` に DB Ping を入れてしまい、DB の 3 秒の瞬断で全 API Pod が連鎖再起動してしまう！ |
+| **`/readyz`** | いま外部トラフィックを受け付けられるか？（失敗すると Load Balancer から一時除外） | `host.Ready()` が true であることと、`Required` な必須依存（業務 DB の Ping など）がタイムアウト内に健全であることを確認し、そうでなければ `503` を返す | ❌ API 専用プロセスの `/readyz` に非コアのオプション Broker を入れてしまい、NATS の瞬断時にすべての API が Outbox へ書き込めなくなる。 |
+
+シャットダウン開始時、Runtime は**最優先で `/readyz` を未準備（`503`）へ切り替え**、Load Balancer がトラフィックを切り離して Drain が完了した後に、初めてモジュールを停止してリソースをクローズします。
+
+## 次のステップ
+
+監視が `QUEUE_PRESSURE` を発報した場合や、システムが上限到達 429／Broker 切断に直面した場合はどう対処すべきでしょうか？続いて **[容量・停止・復旧](operations.md)** をお読みください。

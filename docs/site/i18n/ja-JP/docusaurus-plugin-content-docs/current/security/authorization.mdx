@@ -182,6 +182,12 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 }
 ```
 
+**有効な権限一覧の読み方**
+
+上の例で第 3 引数に `nil` を指定すると、既定の `GrantAuthorizer` が現在のスコープの Grant を評価します。操作時に Scope Registry で組織の制限を確認している場合は、同じ Registry を `policy.NewManager(store, reg, scopeRegistry)` に渡してください。
+
+v0.8.5 以降、`mgr.EffectivePermissions(ctx)` と `GET /permissions/effective` は、現在のスコープに適用できる登録済みの権限のうち、`policy.Require(ctx, mgr.Authorizer(), code, nil)` を通過したものだけを返します。テナントが `permissions.read` を禁止した場合、一覧はその権限を除いて 200 を返し、定義の取得は 403 を返します。認可元の障害時は一覧の取得全体が失敗します。操作時には所有権とリソースポリシーも確認してください。
+
 ### ステップ 2：`reg.Codes()` を `tools/archguard` へ渡し、権限文字列のタイプミスを即座に防ぐ
 
 開発者がよくやってしまう失敗が、あるハンドラーで `"books.write"` を `"book.write"` と打ち間違え、本番公開後にボタンがずっと 403 を返して初めて気づくケースです。プロジェクトの `archguard_test.go` で `reg.Codes()` を `archguard.Config.DefinedPermissions` に渡しておけば、`go test` がすべての `policy.Require` と `.Authorize` 呼び出しを静的スキャンし、`PERMISSION_UNDEFINED` として即座に警告してくれます！

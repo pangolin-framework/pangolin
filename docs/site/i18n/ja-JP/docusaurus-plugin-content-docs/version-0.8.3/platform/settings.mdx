@@ -1,0 +1,221 @@
+---
+title: 階層型設定と Features（Settings）
+description: 外部依存なしの完全なサンプルを実行し、panGOlin の 5〜7 層設定継承解決、JSON 配列設定キー、更新、およびキャッシュバージョンの収束メカニズムを習得します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/platform-services.go';
+
+> **アーキテクチャ上の位置づけ**：`実行時プラットフォームサービス` **`[ platform/settings（5〜7 層の動的設定・プロダクト設定）+ platform/cache（バージョン検証キャッシュ）]`**
+>
+> **事前の推奨事項**：まず「プロセスをどう起動するか」を担当する起動設定（[kernel/config](../fundamentals/configuration.mdx)）と、「システム起動後の各テナント／組織／ユーザーの動的な設定やプロダクトルール」を担当する本ページの **`platform/settings`** の役割を区別してください。
+
+## なぜマルチテナント製品に「階層型設定」が必要なのか？
+
+SaaS システムでは次のような要件が頻繁に発生します。サイト全体のデフォルトテーマはライト、企業 A（Tenant）はダークブルーにしたい、配下の特定部門（Organization）には独自の設定があり、さらに社員の Alice は個人設定で上書きしたい——こうしたルールを各 Service 内に `if/else` で散在させると保守が困難になるだけでなく、キャッシュがテナントを区別し忘れて別顧客のデータが混ざる事故につながります。
+
+panGOlin は階層解決、バージョン照合、テナント分離をすべて `platform/settings` に集約しています。
+
+---
+
+## 1. 完全なプラットフォームサービスサンプルを実行する（Docker・DB 不要）
+
+サンプルリポジトリの **`pangolin/examples/basics`** に移動し、次を実行します。
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./platform-services
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./platform-services
+```
+
+</TabItem>
+</Tabs>
+
+このプログラムは **Scoped Cache、Settings の 5 層解決、JSON 配列キー、Feature Quota 上限、Permission 優先、およびキャッシュ通知失敗後のバージョン収束** を一度に検証し、次の 8 行を出力します。
+
+```text
+Tenant cache isolated: true
+Tenant setting: "blue"
+JSON array setting: "mail"
+Setting layers: [user tenant global config default]
+Effective quota: 10
+Feature cannot grant permission: true
+Stored update despite notification failure: true
+Version converged: true
+```
+
+完全なソースコードは以下のとおりです（ステップごとのコメント付き。ご自身のプロジェクトの `main.go` にそのまま貼り付けて実行することもできます）。
+
+<CodeBlock language="go" title="examples/basics/platform-services/main.go">{source}</CodeBlock>
+
+> **セキュリティ境界に関する注意**：サンプル内の `demoContext` はローカル CLI 学習専用です。実際の HTTP／Job／Consumer では、信頼された入口で本人確認・Tenant・Scope の検証を完了させる必要があり、Request Body から認可情報を組み立ててはいけません。
+
+---
+
+## 2. 設定はどのような順序で解決されるのか？（5 層〜7 層の優先順位）
+
+値が見つからない場合は上位から下位へ順次フォールバックします。なお、**`Config`**（読み取り専用の起動設定ファイル／JSON 由来）と **`Global`**（実行時に更新可能なグローバル保存値）は独立した別々の層である点に注意してください。
+
+```text
+[ Tenant-only モード（基本 5 層）]
+  高 ──▶ User-in-Tenant ──▶ Tenant ──▶ Global ──▶ Config ──▶ Default ◀── 低
+
+[ Organization-enabled モード（最大 7 層）]
+  高 ──▶ User-in-Scope ──▶ Organization ──▶ 所属 Enterprise（存在する場合）──▶ Tenant ──▶ Global ──▶ Config ──▶ Default ◀── 低
+```
+
+| 現在の Scope | 高優先から低優先への完全な解決順序 |
+|---|---|
+| `tenant` | User-in-Tenant → Tenant → Global → Config → Default |
+| `org.enterprise` | User-in-Scope → Enterprise → Tenant → Global → Config → Default |
+| `org.organization` | User-in-Scope → Organization → 現在の Enterprise（独立 Org の場合はなし）→ Tenant → Global → Config → Default |
+
+### 重要ルール
+1. **継承は明示的に有効化する必要がある**：`settings.Definition` に `Inherit: true` を設定した場合のみ上位層へ遡って探索します。継承を有効にしていないキーは現在の User／Scope と Default のみを参照します。ユーザーが Org A で行った設定が Org B に適用されることは決してありません。
+2. **中立的な Ancestry 注入**：Settings は組織モジュールに密結合しません。組織機能を有効にしたプロジェクトでは、組み立てた `organization.Store` を `settings.New` の `ancestry` 引数に渡すことで現在の親層を照会できます。`tenant-only` プロジェクトでは単に `nil` を渡します。
+3. **入力検証とエラー処理**：`Definition.Validate` が値の形式を検証します。未知のキー、不正な値、信頼された Scope の欠如、または権威ソースの障害に遭遇した場合はすべて明確にエラーを返します。`Resolve` は最終的な `Value`、`Version`、および優先順に並んだ `Candidates`（Features の上限計算で使用）を返します。
+
+---
+
+## 3. 設定の更新と「キャッシュ通知失敗」はどう扱うのか？
+
+- **管理 Port とユーザー更新の分離**：`MemoryProvider.Put` は組み立て／管理側向けの低レベル書き込みです（未検証の HTTP 層 DTO を直接渡さないでください）。一般ユーザーによる更新は必ず `Service.Update` を呼び出します。`Service.Update` は先に `settings.write` 権限を検査し、現在の正確な Scope のみ変更を許可します。
+- **通知失敗は書き込み失敗を意味しない**：`Update` は先に新しい値とインクリメントしたバージョン番号を保存してから、キャッシュ無効化通知を送出します。通知が失敗しても、元のデータ自体はすでに正常に書き込まれています。この場合 `Update` は **非ゼロのバージョン番号とエラー** を返し、呼び出し側へ最新状態との照合が必要なことを伝えます。
+- **バージョン照合で古いキャッシュの残存を防ぐ**：`Resolve` は Scoped Cache にヒットした場合でも、必ずソースのアトミックな Snapshot とバージョン・解決階層を照合します（ソース障害時に未照合の古い値で代用することは決してありません）。そのためサンプルの末尾 2 行が示すように、キャッシュ無効化通知が失敗しても次の `Resolve` では最新値 `"cream"` へと収束します。
+- **永続化に関する注意**：`MemoryProvider` は単一プロセスのメモリ内にのみ保持されます。プロセスをまたいで永続化する場合は、独自の `Provider` を実装してください（`Read` が返す候補値とバージョンが同一のアトミック Snapshot 由来であることを保証してください）。
+
+---
+
+## 4. JSON 起動設定キーのフラット化ルール（Config 層）
+
+JSON 設定は `config.ParseJSON` を通じて Config 層へ取り込まれます。たとえば `{"Settings":{"Channels":[{"Name":"mail"}]}}` は `Settings:Channels:0:Name` へとフラット化され、Setting 名 `Channels:0:Name` に対応します。
+- 配列インデックスは `0` から始まり、多層配列はすべてコロン `:` で区切られます。`Settings` は `Settings:` に完全な名前を付加して検索するため、`App.Mailing.Smtp.Host` 内のドットが分割されることはありません（ドットはリテラル文字であり、ネストされたオブジェクトのコロンパスとは区別されます）。
+- JSON キーの照合は大文字・小文字を区別せず、重複キーやフラット化時の衝突は即座に拒否されます。
+- 型変換は .NET 10 の規約に従います。`null` と空オブジェクトは文字列値を生成せず、空配列は空文字列、`bool` は `True`/`False`、数値は元のリテラル文字列をそのまま保持します。Configuration Provider は型を推測せず、デフォルトで JSON 文字列を返します。
+
+---
+
+## 5. 本番運用の必須機能：3DB 永続化・暗号化設定・設定ロック・解決チェーン検査
+
+:::tip[New in v0.3.0]
+ローカルデモからマルチノードの本番環境へ進むと、設定の DB 永続化、SMTP／Webhook 秘密鍵の暗号化保存、運用環境変数のロック（管理画面からの誤変更防止）、そして「今どの層の値が効いているか」の可視化が必要になります。**v0.3.0** はこれら一式をまとめて提供します。
+:::
+
+### ステップバイステップで 3DB 永続化・暗号化・設定ロック付き Settings を組む
+
+```go title="3DB 対応 Store・設定ロック・AES-256-GCM 暗号化設定・管理 HTTP API の組み立て ✅"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
+	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	settingshttp "github.com/pangolin-framework/pangolin/platform/settings/http"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func setupProductionSettings(
+	db *sql.DB,
+	dialect dbport.Dialect,
+	cfg config.Reader,
+	enc keyring.EnvelopeEncryptor,
+	authz policy.Authorizer,
+) (*settings.Service, http.Handler, error) {
+	// ステップ 1：PostgreSQL / MySQL / SQLite 対応の永続 Store を作成（マイグレーション 4300002_settings.sql）。
+	// 書き込みごとにグローバルバージョンを原子的に加算するため、他ノードも次回 Resolve で即座に最新値を観測！
+	store, err := settingsdb.NewStore(db, dialect, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// ステップ 2：WithLockedConfiguration で運用環境変数由来のキー（例："smtp.host"）をロック。
+	// ロックされたキーを管理 API から更新・削除しようとすると ErrLocked（HTTP 423 Locked）で明確に拒否。
+	prov, err := settings.WithLockedConfiguration(store, cfg, nil, "smtp.host")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	memCache, err := cache.NewMemory("myapp", "v1", 256)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// ステップ 3：設定定義を宣言——暗号化設定・リスト項目キー検証・削除前保護フックを含む。
+	svc, err := settings.NewWithOptions(prov, memCache, nil, 5*time.Minute,
+		settings.WithEncryptor(enc, keyring.PurposeSettingsEncryption),
+		settings.WithDefinitions(
+			settings.Definition{
+				Key:     "smtp.host",
+				Group:   "mail",
+				Default: json.RawMessage(`"localhost"`),
+				Inherit: true,
+			},
+			settings.Definition{
+				Key:       "smtp.password",
+				Group:     "mail",
+				Default:   json.RawMessage(`""`),
+				Inherit:   true,
+				Encrypted: true, // (layer, key) 束縛 AAD 付き AES-256-GCM で保存；Inspect は "[REDACTED]" を返しキャッシュ非保存！
+			},
+			settings.Definition{
+				Key:     "notify.channels",
+				Group:   "notify",
+				Default: json.RawMessage(`[]`),
+				Inherit: true,
+				ListItemKey: func(raw json.RawMessage) (string, error) {
+					var item struct{ ID string `json:"id"` }
+					if err := json.Unmarshal(raw, &item); err != nil || item.ID == "" {
+						return "", errors.New("missing channel id")
+					}
+					return item.ID, nil
+				},
+				BeforeItemRemove: func(ctx context.Context, _ settings.Layer, itemKey string, _ json.RawMessage) error {
+					// ここで DB 上のルールが itemKey を参照中か検査し、使用中ならエラーを返して誤削除を阻止（ErrDeleteProtected）
+					return nil
+				},
+			},
+		),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// ステップ 4：管理 HTTP API をマウント（GET /settings、GET/PUT/DELETE /settings/{key}、POST /settings/reload）
+	handler, err := settingshttp.NewHandler(settingshttp.Options{
+		Service:    svc,
+		Authorizer: authz,
+	})
+	return svc, handler, err
+}
+```
+
+### なぜ管理画面では `Resolve` ではなく `Inspect` を呼ぶべきなのか？
+
+- **`Resolve(ctx, key)`** は**バックエンド業務ロジック向け**です：`Encrypted: true` の値を復号して最終有効値を返すため、そのまま管理 UI へシリアライズして返却してはいけません。
+- **`Inspect(ctx, key)`** は**管理画面 UI 向け**です：暗号化項目は常に `"[REDACTED]"` へマスクされ、`Locked` フラグ・`EffectiveLayer`・完全な `Chain` 配列（`User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default` 各層の `Defined`・`Value`・`Active`・`Locked`）を返すため、管理者が「なぜ編集不可なのか／どの層が上書きしているのか」を一目で把握できます。
+- **クロスノード即時リロード**：メッセージブローカー経由で他ノードの変更通知を受け取ったら `svc.HandleChange(ctx, change)` または `svc.Reload(ctx)` を呼ぶことで、ローカルキャッシュを即時破棄し全 `OnReload` リスナーを発火できます。
+
+## 次のステップ
+
+- 続いて **[Features とクォータ](features.md)** を読み、Permission 許可後に `Ceiling: true` を使って下位層から突破されないクォータ上限を実装する方法を学びましょう。
+- さらに **[Scoped Memory Cache](cache.md)** で、同様のマルチテナント分離キャッシュを自身の業務データに適用する方法を確認します。

@@ -17,9 +17,9 @@ description: A modular application framework for Go engineers with explicit DI, 
 
 For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
 
-## Current Release Scope (`v0.8.3`)
+## Current Release Scope (`v0.8.5`)
 
-This documentation covers **panGOlin Framework v0.8.3** (released `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots are preserved separately under **`v0.8.2`**, **`v0.8.1`**, **`v0.7.1`**, **`v0.6.0`**, **`v0.5.1`**, **`v0.4.0`**, **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher; `v0.7.0` is retracted and superseded by `v0.7.1` and later releases):
+This documentation covers **panGOlin Framework v0.8.5** (released `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots are preserved separately under **`v0.8.3`**, **`v0.8.2`**, **`v0.8.1`**, **`v0.7.1`**, **`v0.6.0`**, **`v0.5.1`**, **`v0.4.0`**, **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher; `v0.7.0` is retracted and superseded by `v0.7.1` and later releases):
 
 - [Modular Resource Overlay (`kernel/vfs`)](fundamentals/vfs.md)
 - [`kernel/config` `EnvSource` naming styles](fundamentals/configuration.mdx)
@@ -39,3 +39,4 @@ This documentation covers **panGOlin Framework v0.8.3** (released `v0.8.2`, `v0.
 - **v0.8.1 Patch Release (Zero New Dependencies, Zero New Migrations)**: Fixed [`modules/identity` exclusive sliding idle-timeout deadline (`now >= LastSeenAt + IdleTimeout`) and post-check `TouchSession` invocation](security/auth-modules/accounts.md), preserved [`modules/identity/oidc` `IssuerURL` trailing slashes for exact OpenID Connect Discovery 1.0 §4.3 matching](security/auth-modules/oidc.md), and rendered the active CLI version in `pangolin new` scaffolded `README.md` alongside tri-locale documentation updates
 - **v0.8.2 Downstream Adoption Fixes, Row Locking & Pagination Release (Zero New Dependencies, Additive Index Migration `4930001`)**: Delivered [`persistence/migration` default out-of-order lower-version backfills (`WithAllowOutOfOrder(true)`) and `CheckModulesCompatibility` full-set verification](data/migrations.md), [`application.Runner` default in-UOW authorization timing (`AuthzTimingInUOW`)](security/authorization.mdx), [driver-neutral `RowLock`, truthful wait/advisory capabilities & PostgreSQL `AdvisoryXactLock`](data/database.md), [`modules/apikey` cursor/offset pagination (`ListPage` / `ListByCreatorPage` + `4930001` composite indexes)](security/auth-modules/api-keys.md), and [`modules/identity/oidc` strict `ValidateSubject` enforcement removing silent `TrimSpace`](security/auth-modules/oidc.md)
 - **v0.8.3 Organization fixes** resolve foreign key errors when adding Organization or Jobs to existing MySQL databases and restore PostgreSQL access for the dedicated reader. See the [upgrade steps](reference/upgrading.md).
+- **v0.8.5** fixes the [effective permission list](security/authorization.mdx) so it respects organization restrictions.

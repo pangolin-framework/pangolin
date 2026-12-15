@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -844,8 +845,11 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		return nil, ErrInvalid
 	}
 	b, ok := scope.Current(ctx)
-	if !ok {
+	if !ok || !validPolicyPrincipal(b.Principal) {
 		return nil, scope.ErrDenied
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	roleIDs, err := a.Store.PrincipalRoleIDs(ctx, b.Ref, b.Principal)
 	if err != nil {
@@ -857,6 +861,9 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 	for _, d := range defs {
 		if !d.AllowsScopeKind(b.Ref.Kind) {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		rules, err := a.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, d.Code)
 		if err != nil {
@@ -885,6 +892,9 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		if !blocked {
 			effective = append(effective, d.Code)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return effective, nil
 }
@@ -960,10 +970,59 @@ func (m *Manager) ListDefinitions(ctx context.Context) ([]PermissionGroup, []Per
 	return m.registry.Groups(), m.registry.All(), nil
 }
 
-// EffectivePermissions returns the caller's own allowed permissions in the active scope.
+// EffectivePermissions lists registered permissions allowed by the configured
+// authorizer in the active scope. Operations must still enforce resource policies.
 func (m *Manager) EffectivePermissions(ctx context.Context) ([]string, error) {
-	ga := &GrantAuthorizer{Store: m.store, Registry: m.registry}
-	return ga.EffectivePermissions(ctx)
+	// Only the unwrapped grant evaluator with the same definition set can
+	// batch role reads. A decorator may inherit its list method by embedding.
+	if ga, ok := m.authorizer.(*GrantAuthorizer); ok && ga != nil && ga.Registry == m.registry {
+		return ga.EffectivePermissions(ctx)
+	}
+	if ctx == nil {
+		return nil, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, scope.ErrDenied
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var allowed []string
+	for _, code := range m.registry.codes {
+		if !m.registry.defs[code].AllowsScopeKind(b.Ref.Kind) {
+			continue
+		}
+		err := Require(ctx, m.authorizer, code, nil)
+		if err != nil && !permissionDeniedOnly(err) {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err == nil {
+			allowed = append(allowed, code)
+		}
+	}
+	return allowed, nil
+}
+
+// A denial joined with an authority or storage failure is still a failure.
+func permissionDeniedOnly(err error) bool {
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := e.Unwrap()
+		for _, cause := range causes {
+			if !permissionDeniedOnly(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	case interface{ Unwrap() error }:
+		return permissionDeniedOnly(e.Unwrap())
+	default:
+		return errors.Is(err, scope.ErrDenied)
+	}
 }
 
 // SetGrant validates the permission code against the Registry and persists the grant

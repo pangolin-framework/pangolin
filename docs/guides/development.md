@@ -118,6 +118,7 @@ docker compose -p pangolin-verify-dev -f deploy/compose/ci.yaml down --volumes -
 ## 延伸閱讀
 
 - [倉庫目錄指南](repository-layout.md)
+- [v0.8.5 驗收證據總覽](../evidence/v0.8.5.md)
 - [v0.8.3 驗收證據總覽](../evidence/v0.8.3.md)
 - [v0.8.2 驗收證據總覽](../evidence/v0.8.2.md)
 - [發布演練手冊](../runbooks/release.md)與[運維手冊](../runbooks/operations.md)
