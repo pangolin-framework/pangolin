@@ -7,3 +7,9 @@
 驗證：倉庫根目錄執行 `go test ./security/policy`。權威快照與上層治理限制由所選 Provider 負責，不能把客戶端 DTO 當作 Rules。
 
 `Host.Run` 是獨立控制面 Port：明示 target Tenant／action，先驗 Host Policy 與必要 Audit，才呼叫受限制 Query Port。不安裝空 Tenant／萬用 binding，不授予一般業務連線 bypass；Audit 失敗就拒絕執行。
+
+## 有效權限清單
+
+在同一個可信 Scope binding 下，`Manager.EffectivePermissions(ctx)` 依權限碼排序，只列出 Registry 已宣告、適用此 Scope 且通過 `Require(ctx, mgr.Authorizer(), code, nil)` 的權限。一般拒絕會略過該項，授權來源故障或取消會讓整次查詢失敗。呼叫端仍須在操作時檢查特定資源。
+
+`NewManager(store, registry, nil)` 使用 `GrantAuthorizer`，只評估同一 Scope 的 Grant 與父權限拒絕。若組織治理由 Scope Registry 執行，第三個參數請傳入該 Registry。自訂授權器會逐項收到檢查，請留意大型權限集的查詢成本。

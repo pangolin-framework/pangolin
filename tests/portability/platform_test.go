@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -826,6 +827,19 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if err := polMgr.Authorizer().Authorize(bobCtx, "books.write"); err != nil {
 		t.Fatalf("[%s] Authorize(bob, books.write): %v", h.Name, err)
+	}
+	// Even with a stored role grant, the caller's configured authority can deny.
+	restricted, err := policy.NewManager(polStore, polReg, restrictedBooks{polMgr.Authorizer()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		manager *policy.Manager
+		want    bool
+	}{{polMgr, true}, {restricted, false}} {
+		if got, err := check.manager.EffectivePermissions(bobCtx); err != nil || slices.Contains(got, "books.write") != check.want {
+			t.Fatalf("[%s] effective books.write = %v, %v, want %t", h.Name, got, err, check.want)
+		}
 	}
 	if err := polMgr.SetGrant(aliceCtx, policy.ProviderUser, policy.PrincipalKey(bob), "books.read", policy.Deny); err != nil {
 		t.Fatalf("[%s] SetGrant bob deny ancestor: %v", h.Name, err)
@@ -2294,4 +2308,13 @@ func TestFullPlatformPortabilitySQLite(t *testing.T) {
 		AuthorityDB: res.Pool(),
 		Resource:    res,
 	})
+}
+
+type restrictedBooks struct{ policy.Authorizer }
+
+func (a restrictedBooks) Authorize(ctx context.Context, code string) error {
+	if code == "books.write" {
+		return scope.ErrDenied
+	}
+	return a.Authorizer.Authorize(ctx, code)
 }
