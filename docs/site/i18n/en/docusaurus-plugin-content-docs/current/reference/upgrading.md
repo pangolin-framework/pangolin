@@ -8,7 +8,16 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.8.2** (released `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.8.3** (released `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.8.2` to `v0.8.3`
+
+1. Back up the database. Upgrade the runner and enabled modules together. Keep out-of-order migrations enabled and apply them before starting the new services. Strict ordering rejects lower versions.
+2. **MySQL 8.4** — Stop affected writers before applying the [Organization and Jobs migrations](../data/migrations.md). Versions `3100000` and `4000000` handle parent tables already using `utf8mb4_bin`. If `3100002` failed with 3780, rerun deployment. If parent and child IDs differ in case, reconcile them first. Keep the original tables and migration history.
+3. **PostgreSQL** — Keep the original Tenant migration source and apply `3100005`. Follow the [Organization guide](../security/organizations.md) to provision a dedicated read-only login. New projects can set `PANGOLIN_SCOPE_AUTHORITY_DSN`. Leaving it unset preserves the existing connection.
+4. **Existing CLI projects** — Check the root `go.mod` after the [runtime upgrade](cli-openapi-upgrade.md). To adopt the dedicated login, compare `foundation/profile.go`, `compose.yaml` and `deploy/init/002-organization.sql` with the new Organization template and provision the role separately on existing databases. The upgrade preserves these project files.
 
 ---
 
@@ -38,7 +47,7 @@ This guide corresponds to **panGOlin v0.8.2** (released `v0.8.1`, `v0.7.1`, `v0.
 |---|---|---|
 | **Identity Session Idle Timeout & Touch Timing** (`modules/identity`, `modules/identity/database`) | Tightens `isSessionIdleExpired` to an exclusive deadline (`now >= LastSeenAt + IdleTimeout`, matching absolute `ExpiresAt`); adds upfront/pre-touch `ctx.Err()` and ownership checks across `VerifySession`, `checkTokenAccountStatus`, and `Refresh`, invoking `Store.TouchSession` only after all checks (and refresh token issuance) pass | Zero database migrations; requests arriving at exactly `LastSeenAt + IdleTimeout` now expire. Callers running additional post-verification rejection checks should run inside a `ReadWrite` UOW that rolls back on rejection, or inside a `ReadOnly` UOW |
 | **OIDC `IssuerURL` Trailing Slash Preservation** (`modules/identity/oidc`) | `normalizeAndSealProvider` trims surrounding whitespace only and stores `IssuerURL` verbatim (preserving trailing `/`); `HandleCallback` and `validateTicketAgainstProvider` match `IssuerURL` verbatim per OIDC Discovery 1.0 §4.3 (supporting Auth0, Entra ID, Keycloak, and other trailing-slash issuers) | Zero database migrations; configure trailing-slash issuers verbatim in `ProviderConfig.IssuerURL`. Existing providers without trailing slashes are unaffected |
-| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2` |
+| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3` |
 
 ---
 
@@ -158,8 +167,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.8.2`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.8.3`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

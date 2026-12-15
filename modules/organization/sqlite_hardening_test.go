@@ -46,9 +46,20 @@ type sqliteOrgFixture struct {
 
 func newSQLiteOrgFixture(t *testing.T, tenant string) *sqliteOrgFixture {
 	t.Helper()
+	return sqliteOrgFixtureWithReader(t, tenant, false)
+}
+
+func sqliteOrgFixtureWithReader(t *testing.T, tenant string, dedicated bool) *sqliteOrgFixture {
+	t.Helper()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "org.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-	res, err := sqlite.Open(sqlite.Config{Path: dbPath, MaxOpen: 4})
+	maxOpen := 4
+	if dedicated {
+		t.Chdir(t.TempDir())
+		dbPath = "file:org.db?_pragma=journal_mode(WAL)&_txlock=immediate"
+		maxOpen = 1
+	}
+	res, err := sqlite.Open(sqlite.Config{Path: dbPath, MaxOpen: maxOpen})
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
@@ -130,8 +141,17 @@ func newSQLiteOrgFixture(t *testing.T, tenant string) *sqliteOrgFixture {
 		t.Fatalf("idempotency.NewWithDialect: %v", err)
 	}
 
+	reader := f.db
+	if dedicated {
+		reader, err = sql.Open("sqlite", "file:org.db?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reader.Close() })
+		reader.SetMaxOpenConns(1)
+	}
 	store, err := NewStore(StoreOptions{
-		AuthorityDB: f.db,
+		AuthorityDB: reader,
 		Dialect:     dialect,
 		Manager:     mgr,
 		Identity:    tenancy.Identity,
@@ -176,6 +196,34 @@ func newSQLiteOrgFixture(t *testing.T, tenant string) *sqliteOrgFixture {
 	}
 	f.registry = reg
 	return f
+}
+
+func TestSQLiteImmediateWriterDedicatedReader(t *testing.T) {
+	f := sqliteOrgFixtureWithReader(t, "single", true)
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	bob := scope.PrincipalRef{Kind: "user", ID: "bob"}
+	f.seedTenantMember(alice)
+	f.seedTenantMember(bob)
+	ctx := f.tenantCtx(alice)
+	org, err := f.store.CreateOrganization(ctx, contracts.CreateOrganization{TenantID: f.tenant, Slug: "single", IdempotencyKey: "create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.options.AuthorityDB.Exec("UPDATE pangolin_resource_scopes SET version=2"); err == nil || !strings.Contains(err.Error(), "readonly") {
+		t.Fatalf("expected read-only SQLite: %v", err)
+	}
+	if _, err = f.store.SetOrganizationMembership(ctx, contracts.SetMembership{Command: contracts.Command{Target: org.Ref, ExpectedVersion: 1, IdempotencyKey: "add"}, Principal: bob, Role: "member"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.CheckMembership(ctx, bob, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.RemoveOrganizationMembership(ctx, contracts.RemoveMembership{Command: contracts.Command{Target: org.Ref, ExpectedVersion: 2, IdempotencyKey: "remove"}, Principal: bob}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.CheckMembership(ctx, bob, org.Ref); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("revoked: %v", err)
+	}
 }
 
 func (f *sqliteOrgFixture) seedTenantMember(p scope.PrincipalRef) {

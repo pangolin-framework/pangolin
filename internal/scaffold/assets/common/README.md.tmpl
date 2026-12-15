@@ -15,6 +15,8 @@ Invoke-RestMethod http://localhost:18281/books/book-1 -Headers $headers
 
 Expected: readiness returns 204, POST and GET return the same book. Repeating the same key/body replays the result; another body with that key conflicts. Tokens and seeded memberships belong to this disposable local fixture. The unauthenticated IdP and public local passwords must be replaced for deployment.
 
+With the organization profile, Compose provisions a separate metadata reader for new databases. For an existing installation, run pending migrations, grant only `pangolin_scope_authority` to a dedicated login, and set `PANGOLIN_SCOPE_AUTHORITY_DSN` for the API. Keep `PANGOLIN_AUTHORITY_DSN` for the worker-backed inventory and event store. Omitting the new variable retains the shared pool for compatibility.
+
 The bundled `framework/` is the exact version-bound runtime source, with checksums in runtime-manifest.json. Its local module replacement permits pre-release use before the version is published. Keep the bundle and generator version together. After publication an application may replace the bundle with the equivalent tagged dependency, following its own upgrade review.
 
 Business layers live in internal/domain, internal/application and internal/infrastructure. Application depends on Ports. HTTP uses JWT verification, current Tenant authority, exact Scope binding, explicit Permission, strict decoding and a short UOW. Reads use read-only transactions. Writes atomically save the book, required Audit, versioned Outbox fact and idempotency result; 2xx is sent after confirmed Commit. Outbox rows are durable; a delivery Worker/Broker is a separate deployment concern. The generated API does not promise external delivery without that Worker.

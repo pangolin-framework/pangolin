@@ -8,7 +8,7 @@
 
 | 選項 | 責任 |
 |---|---|
-| `AuthorityPool` | 治理 metadata 專用唯讀 infrastructure pool；可用 `pangolin_scope_authority` 成員 login，沒有業務表 bypass |
+| `AuthorityPool` 或 `AuthorityDB` | 前者為 PostgreSQL pgx pool，後者為搭配 `Dialect` 的 `*sql.DB`。兩者都用專用唯讀治理連線，注入其中一種即可 |
 | `Manager` | PostgreSQL UOW；可靠事件透過 `events/postgres.Resource` 接上 Outbox 完成階段 |
 | `Identity`／`Tenants` | 已驗證 Principal／Tenant 與目前 Tenant 資格；例如 `tenancy.Identity` 及 `tenancy/postgres.Authority` |
 | `Permissions` | 依 Snapshot 的 scope、role、revision 執行 Permission／Resource Policy；未明示允許必須拒絕，Feature 不授權 |
@@ -35,6 +35,12 @@ Resolver／新根 UOW admission 向權威重新解析，JWT 的組織聲明與 T
 錯誤保留 cause，可用 `errors.Is` 判斷 `ErrNotFound`、`ErrConflict`、`ErrLastOwner`、`ErrInUse` 及中立 Scope／UOW／Idempotency 錯誤。對外 lookup 統一 404、不暴露跨 Tenant 存在性；可識別的 action 拒絕為 403；版本／最後 owner／非空衝突為 409。Commit Unknown 仍由 UOW 保存 Unknown，不因後續清理而宣稱未提交。
 
 ## 部署、替換與 HTTP
+
+PostgreSQL 部署請保留原有 Tenant migration 來源並補跑 `3100005`。將 `pangolin_scope_authority` 授予獨立的非 owner login，禁用 SUPERUSER、BYPASSRLS，不授予 App 或 Worker。此角色可跨租戶讀取七張組織表、`pangolin_security.tenant_memberships` 與 catalog 的兩種組織 Scope，只供可信服務做資格判斷。投影寫入、事件與 inventory 使用各自的授權連線。生成範本以 `PANGOLIN_SCOPE_AUTHORITY_DSN` 指定讀取連線。
+
+MySQL 8.4 後裝請先備份、停止相關寫入，再用新版 Runner 預設補跑。相容遷移 `3100000` 會檢查父表與既有 Enterprise 關聯，處理舊 `3100002` 失敗留下的兩張表。若目標 `utf8mb4_bin` 下父列不符，須對帳後再重試。歷史 `4800017` 會重建外鍵及 Trigger，應先確認部署帳號具備建立程序與 Trigger 的權限，尤其是 binlog 啟用時的 1419 前提。
+
+檔案型 SQLite 使用 WAL、單一寫入連線或 `_txlock=immediate` 時，以 `sql.Open("sqlite", "file:org.db?mode=ro")` 開啟同一檔案作為獨立 `AuthorityDB`，勿沿用寫入端的 immediate。由注入者管理連線生命週期。測試見 `TestSQLiteImmediateWriterDedicatedReader`。
 
 `Migrations()` 是 Goose SQL fs.FS，需與 Tenant projection、中立 catalog、Audit、Events、Idempotency 以全域部署鎖及相依順序合併套用。API 只檢查相容性，不自行執行 DDL。私有表啟用 FORCE RLS；應用角色只在可信 Tenant 控制面 UOW 內存取，專用權威角色只有 metadata SELECT。
 

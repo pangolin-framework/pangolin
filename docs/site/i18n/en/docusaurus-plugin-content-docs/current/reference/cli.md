@@ -6,20 +6,20 @@ description: How to install the pangolin CLI, working directory rules, subcomman
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.8.2`.
+> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.8.3`.
 
 ---
 
 ## 1. Install and Verify the `pangolin` CLI
 
-Install version `v0.8.2` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.8.2`:
+Install version `v0.8.3` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.8.3`:
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# Install the v0.8.2 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2
+# Install the v0.8.3 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3
 
 # Verify version and help output
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# Install the v0.8.2 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2
+# Install the v0.8.3 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3
 
 # Verify version and help output
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.2) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
+You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.3) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
 
 ---
 
@@ -100,7 +100,8 @@ The environment variables used by CLI-generated projects and development command
 |---|---|---|---|
 | `PANGOLIN_MIGRATION_DSN` | `cmd/migrate`, `migrate status`, `doctor --live` | None (required) | Deployment database DSN with DDL and Goose version-table privileges |
 | `PANGOLIN_DSN` | Generated API, `doctor --live` | None (required) | Least-privilege RLS-enforced application role (`pangolin_app`) DSN |
-| `PANGOLIN_AUTHORITY_DSN` | Generated API | None (required) | Metadata role (`pangolin_worker`) DSN for querying current tenant/organization eligibility and event stores |
+| `PANGOLIN_AUTHORITY_DSN` | Generated API | None (required) | Worker connection for Tenant eligibility, events and inventory checks. |
+| `PANGOLIN_SCOPE_AUTHORITY_DSN` | Generated API | Optional | Organization metadata reader with `pangolin_scope_authority`. Defaults to `PANGOLIN_AUTHORITY_DSN` when unset. |
 | `PANGOLIN_ISSUER` | Generated API, `devidp` | Compose default `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | Trusted JWT issuer |
 | `PANGOLIN_JWKS_URL` | Generated API | Compose default `http://idp:8080/jwks.json` | Public JWKS endpoint URL used to verify RS256 JWT signatures |
 | `PANGOLIN_LISTEN` | Generated API (native run) | `127.0.0.1:18081` (`0.0.0.0:8080` inside Compose) | HTTP server listen address |

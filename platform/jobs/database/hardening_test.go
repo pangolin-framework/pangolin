@@ -23,6 +23,9 @@ func TestJobsMigrationsV051PresentAcrossEngines(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
 		entries, err := fs.ReadDir(jobsdb.MigrationsFor(eng), ".")
 		expected := []string{"4000001_jobs.sql", "4000002_jobs_capacity.sql", "4800020_jobs_v051.sql"}
+		if eng == dbport.EngineMySQL {
+			expected = append([]string{"4000000_jobs_scope_compat.sql"}, expected...)
+		}
 		if eng == dbport.EnginePostgres {
 			expected = append(expected, "4920007_jobs_worker_enqueue.sql")
 		}

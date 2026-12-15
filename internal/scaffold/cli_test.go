@@ -186,13 +186,17 @@ func TestA94(t *testing.T) {
 	t.Run("explicit-organization-template", func(t *testing.T) {
 		dir := create(t, true)
 		raw, _ := os.ReadFile(filepath.Join(dir, "foundation", "profile.go"))
-		if !strings.Contains(string(raw), "organization.NewStore") || !strings.Contains(string(raw), "orghttp.NewHandler") {
+		if !strings.Contains(string(raw), "organization.NewStore") || !strings.Contains(string(raw), "orghttp.NewHandler") || !strings.Contains(string(raw), "PANGOLIN_SCOPE_AUTHORITY_DSN") {
 			t.Fatal("incomplete profile")
+		}
+		compose, err := os.ReadFile(filepath.Join(dir, "compose.yaml"))
+		if err != nil || !strings.Contains(string(compose), "PANGOLIN_SCOPE_AUTHORITY_DSN: postgres://pangolin_org_reader:") {
+			t.Fatal("organization profile requires dedicated metadata login", err)
 		}
 	})
 	t.Run("complete-module-migrations", func(t *testing.T) {
 		dir := create(t, true)
-		for _, file := range []string{"framework/modules/organization/migrations/3100002_organization.sql", "framework/modules/organization/migrations/3100004_owner_qualification.sql", "contracts/runtime_test.go", "internal/app/migrations/5000000_books.sql"} {
+		for _, file := range []string{"framework/modules/organization/migrations/3100002_organization.sql", "framework/modules/organization/migrations/3100004_owner_qualification.sql", "framework/modules/organization/migrations/3100005_authority_reads.sql", "framework/modules/organization/migrations_mysql/3100000_organization_compat.sql", "deploy/init/002-organization.sql", "contracts/runtime_test.go", "internal/app/migrations/5000000_books.sql"} {
 			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(file))); err != nil {
 				t.Fatal(err)
 			}

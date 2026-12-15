@@ -6,20 +6,20 @@ description: pangolin CLI のインストール方法、作業ディレクトリ
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.8.2` です。
+> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.8.3` です。
 
 ---
 
 ## 1. `pangolin` CLI のインストールと確認
 
-標準の `go install` を使用して `v0.8.2` の `pangolin` CLI をインストールし、出力バージョンが `0.8.2` であることを確認します。
+標準の `go install` を使用して `v0.8.3` の `pangolin` CLI をインストールし、出力バージョンが `0.8.3` であることを確認します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# v0.8.2 CLI をインストール（"$(go env GOPATH)\bin" が PATH に含まれていることを確認してください）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2
+# v0.8.3 CLI をインストール（"$(go env GOPATH)\bin" が PATH に含まれていることを確認してください）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3
 
 # バージョンとヘルプを確認
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# v0.8.2 CLI をインストール（"$(go env GOPATH)/bin" が PATH に含まれていることを確認してください）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2
+# v0.8.3 CLI をインストール（"$(go env GOPATH)/bin" が PATH に含まれていることを確認してください）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3
 
 # バージョンとヘルプを確認
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-また、[GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.2) からお使いの OS 向けビルド済みバイナリをダウンロードして `PATH` に配置することもできます。ソースからビルドする場合は、`pangolin` リポジトリのルートディレクトリで `go install ./cmd/pangolin` を実行してください。以降の各サブページでは `pangolin` コマンドを直接使用する前提で説明します。
+また、[GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.3) からお使いの OS 向けビルド済みバイナリをダウンロードして `PATH` に配置することもできます。ソースからビルドする場合は、`pangolin` リポジトリのルートディレクトリで `go install ./cmd/pangolin` を実行してください。以降の各サブページでは `pangolin` コマンドを直接使用する前提で説明します。
 
 ---
 
@@ -100,7 +100,8 @@ CLI が生成するプロジェクトおよび開発コマンドで使用され�
 |---|---|---|---|
 | `PANGOLIN_MIGRATION_DSN` | `cmd/migrate`、`migrate status`、`doctor --live` | なし（必須） | DDL および Goose バージョン管理テーブルへの権限を持つデプロイ用データベース接続文字列 |
 | `PANGOLIN_DSN` | 生成された API、`doctor --live` | なし（必須） | RLS が有効な最小権限アプリケーションロール（`pangolin_app`）の接続文字列 |
-| `PANGOLIN_AUTHORITY_DSN` | 生成された API | なし（必須） | 現在のテナント／組織資格やイベントストアを参照するメタデータロール（`pangolin_worker`）の接続文字列 |
+| `PANGOLIN_AUTHORITY_DSN` | 生成された API | なし（必須） | Tenant 資格、イベント、利用状況の確認に使う Worker 接続。 |
+| `PANGOLIN_SCOPE_AUTHORITY_DSN` | 生成された API | 任意 | `pangolin_scope_authority` を持つ組織メタデータの読み取り接続。省略時は `PANGOLIN_AUTHORITY_DSN` を使用します。 |
 | `PANGOLIN_ISSUER` | 生成された API、`devidp` | Compose デフォルト `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | 信頼する JWT issuer |
 | `PANGOLIN_JWKS_URL` | 生成された API | Compose デフォルト `http://idp:8080/jwks.json` | RS256 JWT 署名検証に使用する公開鍵 JWKS エンドポイント URL |
 | `PANGOLIN_LISTEN` | 生成された API（ネイティブ実行） | `127.0.0.1:18081`（Compose コンテナ内は `0.0.0.0:8080`） | HTTP サーバーのリッスンアドレス |

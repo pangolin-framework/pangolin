@@ -104,20 +104,22 @@ pangolin upgrade verify
 
 ### Expected Output Summary
 
+This example upgrades an unmodified Organization project from v0.8.2. The `migrations` count includes Go code and documentation under the migration package. Three new files are SQL migrations.
+
 - **`upgrade plan` / `--dry-run`**:
   ```text
-  current version: 0.2.0
-  target version: 0.8.2
-  framework/... unchanged
+  current version: 0.8.2
+  target version: 0.8.3
+  framework/modules/organization/migrations/3100005_authority_reads.sql add
   ...
-  api inventory: 0 public Go file(s) changed
-  migrations: 0 file(s) changed
+  api inventory: 2 public Go file(s) changed
+  migrations: 5 file(s) changed
   settings/config: 0 file(s) changed
   ```
 - **`upgrade runtime`** (prints the created backup path and rollback instructions at the end):
   ```text
-  upgraded runtime to 0.8.2
-  backup: .pangolin-backup/20261127T080000Z
+  upgraded runtime to 0.8.3
+  backup: .pangolin-backup/20261215T075601Z
   rollback: ...
   ```
 - **`upgrade verify`**:

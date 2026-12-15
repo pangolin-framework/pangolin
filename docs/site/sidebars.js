@@ -40,7 +40,7 @@ module.exports = {manual: [
     'security/single-tenant',
     {type: 'doc', id: 'security/authorization', className: 'pg-sidebar-updated'},
     'security/resource-scopes',
-    'security/organizations',
+    {type: 'doc', id: 'security/organizations', className: 'pg-sidebar-updated'},
     'security/http-and-audit',
     'security/http-hardening',
     'security/api-versioning',
