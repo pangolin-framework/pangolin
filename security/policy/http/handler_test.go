@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -133,5 +135,34 @@ func TestPermissionManagementHTTP(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("DELETE in-use role status = %d, want 409", rec.Code)
+	}
+}
+
+type unavailableReader struct{}
+
+func (unavailableReader) Authorize(_ context.Context, code string) error {
+	if code == policy.PermissionPermissionsRead {
+		return fmt.Errorf("private authority failure: %w", scope.ErrAuthorityUnavailable)
+	}
+	return nil
+}
+
+func TestEffectivePermissionsAuthorityFailure(t *testing.T) {
+	reg, err := policy.NewRegistry(policy.DefinitionProviderFunc(policy.RegisterManagementPermissions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := policy.NewManager(policy.NewMemoryGrantStore(), reg, unavailableReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := policyhttp.NewHandler(policyhttp.Options{Manager: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(bindUser(t, "alice"), http.MethodGet, "/permissions/effective", nil))
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "private") || strings.Contains(rec.Body.String(), policy.PermissionPermissionsManage) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

@@ -182,6 +182,12 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 }
 ```
 
+**Reading the effective permission list**
+
+The third argument, `nil`, selects the default `GrantAuthorizer`, which evaluates grants in the current scope. If a Scope Registry enforces organization restrictions on operations, pass that same registry to `policy.NewManager(store, reg, scopeRegistry)`.
+
+As of v0.8.5, `mgr.EffectivePermissions(ctx)` and `GET /permissions/effective` list only registered codes applicable to the current scope that pass `policy.Require(ctx, mgr.Authorizer(), code, nil)`. If the tenant blocks `permissions.read`, the list returns 200 and omits that code. Reading definitions returns 403. An authority failure aborts the entire query. Check ownership and resource policies separately when performing the operation.
+
 ### Step 2: Feed `reg.Codes()` to `tools/archguard` to Catch Typoed Permission Strings
 
 One of the easiest bugs to ship is typing `"book.write"` instead of `"books.write"` in a handler—only to discover in production that a button always returns 403. Pass `reg.Codes()` to `archguard.Config.DefinedPermissions` in your project's `archguard_test.go`, and `go test` will statically scan every `policy.Require` and `.Authorize` call and flag typos with `PERMISSION_UNDEFINED`!

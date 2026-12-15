@@ -5,6 +5,14 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.5] - 2026-12-15
+
+### Fixed
+
+- `Manager.EffectivePermissions` and `GET /permissions/effective` now use the configured authorizer. Organization restrictions can hide a granted permission, and custom authorizers can allow registered codes independently of grants. Authorization failures abort the list without partial results.
+
+No database migration is required when upgrading from v0.8.3. See the [release notes](docs/release-notes/0.8.5.md) and [verification results](docs/evidence/v0.8.5.md).
+
 ## [0.8.3] - 2026-12-15
 
 ### Fixed

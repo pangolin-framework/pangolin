@@ -40,7 +40,7 @@ OIDC コールバックで `id_token.email == local_user.email` だけを見て�
 ## ステップ 1：独立サブモジュールの追加とマイグレーション（`4400002_identity_oidc.sql`）
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.3
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.5
 ```
 
 `4400001_identity.sql` の後に `oidc.MigrationsFor(dialect.Engine)` を適用します：

@@ -1,15 +1,15 @@
 ---
 title: Feature Compatibility & Support Boundaries
-description: Overview of all verified capabilities, three-database platform neutralization, toolchain versions, and explicit boundaries in panGOlin v0.8.3.
+description: Overview of all verified capabilities, three-database platform neutralization, toolchain versions, and explicit boundaries in panGOlin v0.8.5.
 ---
 
-This page covers **panGOlin Framework v0.8.3** (released `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` matrices are preserved separately under **`v0.8.2`**, **`v0.8.1`**, **`v0.7.1`**, **`v0.6.0`**, **`v0.5.1`**, **`v0.4.0`**, **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher; `v0.7.0` is retracted and superseded by `v0.7.1` and later releases). Before adopting a capability in production, check its verified support boundaries below.
+This page covers **panGOlin Framework v0.8.5** (released `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` matrices are preserved separately under **`v0.8.3`**, **`v0.8.2`**, **`v0.8.1`**, **`v0.7.1`**, **`v0.6.0`**, **`v0.5.1`**, **`v0.4.0`**, **`v0.3.0`**, **`v0.2.0`**, and **`v0.1.0`** in the version switcher; `v0.7.0` is retracted and superseded by `v0.7.1` and later releases). Before adopting a capability in production, check its verified support boundaries below.
 
 ---
 
 ## 1. Core & Platform Capability Matrix
 
-| Capability | Delivered & Verified in v0.8.3 ✅ | Explicit Boundaries to Note Before Adoption ⚠️ |
+| Capability | Delivered & Verified in v0.8.5 ✅ | Explicit Boundaries to Note Before Adoption ⚠️ |
 |---|---|---|
 | **Modules & Lifecycle** | Root type-dependency DAG, stable topological sort, three-stage Configure, graceful shutdown drain, `kernel/vfs` resource overlay | Runtime dynamic module hot-swapping is intentionally not supported |
 | **Dependency Injection (DI) & Clock DI** | Constructor auto-wiring, `AddSingleton` / `AddTransient` / `AddOperation`, generic `Resolve[T]`, `rt.OpenScope`, cross-module `Export`, explicit `Replace` tracking; `kernel/clock` dual-layer interfaces (`Clock` / `TimerClock` / `System()` / `*Fake` / `NewSentinelFake()`) auto-injected as host built-in Singletons | Singletons must not capture Operation-scoped services; constructors must return concrete types; direct `time.Now()` / `time.Sleep()` / SQL `NOW()` are forbidden in business code |

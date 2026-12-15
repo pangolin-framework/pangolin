@@ -182,6 +182,12 @@ func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *po
 }
 ```
 
+**如何解讀有效權限清單**
+
+上例的第三個參數 `nil` 使用預設的 `GrantAuthorizer`，只評估目前 Scope 的 Grant。若實際操作由 Scope Registry 檢查組織治理限制，請把同一個 Registry 傳入 `policy.NewManager(store, reg, scopeRegistry)`。
+
+從 v0.8.5 起，`mgr.EffectivePermissions(ctx)` 和 `GET /permissions/effective` 只列出已註冊、適用目前 Scope 且通過 `policy.Require(ctx, mgr.Authorizer(), code, nil)` 的權限。例如租戶禁止 `permissions.read` 時，清單仍回 200 並移除該項，讀取定義則回 403。授權來源故障時整次查詢失敗。操作時仍須另外檢查資源擁有權與 Resource Policy。
+
 ### 步驟 2：把 `reg.Codes()` 交給 `tools/archguard`，在寫錯權限字串時立刻攔截
 
 開發者最容易犯的錯，是在某支 Handler 裡把 `"books.write"` 拼成 `"book.write"`——直到上線後才發現按鈕永遠 403。只要在專案的 `archguard_test.go` 把 `reg.Codes()` 傳給 `archguard.Config.DefinedPermissions`，`go test` 就會在靜態階段掃描所有 `policy.Require` 與 `.Authorize` 呼叫並報出 `PERMISSION_UNDEFINED`！
