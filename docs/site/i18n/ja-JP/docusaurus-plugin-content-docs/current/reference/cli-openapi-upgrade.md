@@ -104,22 +104,22 @@ pangolin upgrade verify
 
 ### 期待される出力サマリー
 
-以下は未変更の組織プロジェクトを v0.8.2 から更新した例です。`migrations` の件数にはマイグレーションパッケージの Go ファイルと説明文書が含まれ、追加された SQL ファイルは 3 件です。
+未変更の組織プロジェクトを v0.8.3 から更新した例です。Go ファイルが 2 件変わります。公開 API のシグネチャは変わらず、マイグレーションは不要です。
 
 - **`upgrade plan` / `--dry-run`**:
   ```text
-  current version: 0.8.2
-  target version: 0.8.3
-  framework/modules/organization/migrations/3100005_authority_reads.sql add
+  current version: 0.8.3
+  target version: 0.8.5
+  framework/security/policy/grants.go update
   ...
   api inventory: 2 public Go file(s) changed
-  migrations: 5 file(s) changed
+  migrations: 0 file(s) changed
   settings/config: 0 file(s) changed
   ```
 - **`upgrade runtime`**（末尾に作成されたバックアップパスとロールバック案内が出力されます）:
   ```text
-  upgraded runtime to 0.8.3
-  backup: .pangolin-backup/20261215T075601Z
+  upgraded runtime to 0.8.5
+  backup: .pangolin-backup/20261215T112629Z
   rollback: ...
   ```
 - **`upgrade verify`**:

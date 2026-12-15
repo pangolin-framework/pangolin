@@ -1,0 +1,100 @@
+---
+title: Observability and Health Checks (Observability & Health)
+description: Trace across requests and asynchronous background operations end-to-end with explicitly injected OpenTelemetry Tracer/Meter, structured JSON logging, and /livez and /readyz probes.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/observability.go';
+
+> **Where you are in the architecture**: `Cross-cutting Observability Layer` **`[ observability (Trace + Metrics + JSON Log + /livez /readyz) ]`** `spanning HTTP → UOW → PostgreSQL → Outbox/Inbox → Jobs`
+>
+> **Recommended prerequisites**: Complete the [Installation page](../getting-started/installation.md). The example on this page **requires no Docker or database**.
+
+## Why Does panGOlin Require "Explicitly Injected Telemetry" and Forbid Unbounded Labels?
+
+In production operations, teams most commonly fall into two major observability traps:
+1. **Global singletons polluting tests**: If a framework quietly tucks a `TracerProvider` into a global variable, concurrent integration tests interfere with each other's spans and cannot enforce bounded shutdown on exit.
+2. **High cardinality blowing up monitoring systems**: Placing `tenant_id`, `organization_id`, `user_id`, or `event_id` into Prometheus/OTel metric labels causes time-series cardinality to explode once you onboard thousands of customers!
+
+panGOlin's observability design enforces three rules: **explicitly inject Providers**, **use only fixed low-cardinality labels for Metrics (put details in Traces/Logs)**, and **strictly redact credentials and raw SQL**.
+
+---
+
+## 1. Run the Complete Database-Free Observability Example
+
+Run this from `examples/basics` in the framework repository (or paste it into your own project's `main.go` and run `go mod tidy` then `go run .`):
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./observability
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./observability
+```
+
+</TabItem>
+</Tabs>
+
+<CodeBlock language="go" title="examples/basics/observability/main.go">{source}</CodeBlock>
+
+Expected output:
+
+```text
+Trace correlated: true
+/livez: 204
+/readyz: 204
+JSON log recorded: true
+```
+
+> **Security reminder**: Restoring `traceparent` via `observability.Restore` continues only the distributed tracing TraceID; it **never** carries identity credentials, tenant permissions, or arbitrary baggage.
+
+---
+
+## 2. How Do You Wire the Same Telemetry Across the Entire Application?
+
+Configure the OpenTelemetry SDK at application startup (attaching your environment's OTLP Exporter, sampling rate, and bounded shutdown), pass it to `observability.New(tracerProvider, meterProvider, writer, module)`, and wire each layer as follows:
+
+| Layer / Component | Wiring Approach | Observability Gained Automatically |
+|---|---|---|
+| **HTTP Entrypoint** | Wrap the Router with `telemetry.HTTP(handler)` | Automatically creates OperationID, parses W3C `traceparent`, and records request outcomes and latency |
+| **Application Use Case** | Call `application.CommandResult` / `QueryResult` (or custom `observability.Start`) with a `telemetry.Context(ctx)` context | Automatically emits a `use_case` Span and marks success/failure |
+| **UOW Transaction** | `manager.Within` automatically reads Telemetry from context | Automatically records transaction lifecycle and confirmed Commit Outcome |
+| **PostgreSQL Pool** | Set `poolConfig.ConnConfig.Tracer` to `telemetry` before creating `pgxpool` | Records connection/query duration and **automatically redacts raw SQL and parameters** (preventing secret leaks) |
+| **Outbox / Inbox** | Pass `telemetry.Context(workerCtx)` when starting Workers | Links asynchronous consumers back to the originating HTTP request via the `traceparent` stored in the Envelope |
+| **Jobs Worker** | Return `telemetry.Context(bound)` after `bind` finishes service authorization | Correlates JobID, OperationID, and the originating `traceparent` end-to-end |
+
+> **Do not conflate Audit and Trace**: Production tracing is usually sampled; **mandatory security audit records ([platform/audit](../security/http-and-audit.md)) must be written independently to the database in the same transaction**—never miss an audit entry simply because a trace wasn't sampled.
+
+---
+
+## 3. Queue Backlog Alerts and Pool Metrics
+
+Periodically read `Stats` (`pending`, `processing`, `dead`, `oldest`) from Outbox/Inbox/Jobs Stores and report them to the framework:
+- **`telemetry.Queue(ctx, name, pending, dead, oldest, countLimit, ageLimit)`**: `name` accepts only `outbox`, `inbox`, or `jobs`; automatically emits a `QUEUE_PRESSURE` alert when backlog count or oldest wait age hits its threshold or when `dead` records appear.
+- **`telemetry.Pool(ctx, stat.AcquiredConns(), stat.MaxConns())`**: Tracks connection pool saturation.
+- **Never write sensitive data into telemetry**: Tokens, request payloads, SQL parameters, raw passwords, and personal private data must never be placed in Trace attributes or Logs.
+
+---
+
+## 4. Proper Division of Responsibility Between `/livez` (Liveness) and `/readyz` (Readiness)
+
+Mount health endpoints via `observability.Health{Ready: host.Ready, Required: checks, Timeout: 2*time.Second}`:
+
+| Endpoint | Question It Answers | What Should It Check? | Common Mistakes ❌ |
+|---|---|---|---|
+| **`/livez`** | Is the process itself still alive? (Failure causes Kubernetes to restart the Pod) | **Checks zero external services**; returns `204` as long as the process is not deadlocked | ❌ Putting a DB ping into `/livez`, causing a 3-second DB hiccup to cascade-restart every API Pod! |
+| **`/readyz`** | Can it accept external traffic right now? (Failure temporarily removes it from the Load Balancer) | Verifies both `host.Ready()` is true and `Required` dependencies (such as the business DB ping) respond within timeout; otherwise returns `503` | ❌ Putting a non-core optional Broker into an API-only `/readyz`, preventing all APIs from writing to Outbox during a brief NATS blip. |
+
+When shutdown begins, the Runtime **switches `/readyz` to unready (`503`) first**, waits for the Load Balancer to shift traffic away and completes Drain, and only then stops modules and closes resources.
+
+## Next Steps
+
+What should you do when monitoring raises `QUEUE_PRESSURE` or the system encounters full-capacity 429s or a Broker disconnect? Read **[Capacity, Shutdown, and Recovery](operations.md)** next.

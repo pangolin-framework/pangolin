@@ -13,3 +13,9 @@ Endpoints:
 - `DELETE /roles/{id}` (`permissions.manage`)
 - `POST /roles/{id}/assignments` (`permissions.manage`)
 - `DELETE /roles/{id}/assignments` (`permissions.manage`)
+
+## Effective permissions
+
+`GET /permissions/effective` returns the registered codes allowed by the Manager's configured authorizer in the caller's bound scope. A restriction can remove `permissions.read` even when a grant allows it. The list still returns HTTP 200 (possibly `{"permissions":[]}`), while `GET /permissions/definitions` returns 403. An authority failure aborts the list without partial results.
+
+Pass the same authorizer used for operations to `policy.NewManager` to include organization restrictions. The default evaluates grants alone. Check resource policies and ownership again when performing an operation.

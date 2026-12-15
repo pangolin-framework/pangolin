@@ -12,7 +12,7 @@ description: 独立した Go サブモジュールを通じて stephenafamo/bob 
 > **依存分離の原則**：`persistence/bob` は独立した `go.mod` を持っており、コアの `github.com/pangolin-framework/pangolin` およびデフォルトの `pangolin new` プロジェクトには `stephenafamo/bob` は導入されません。
 
 ```bash
-go get github.com/pangolin-framework/pangolin/persistence/bob@v0.8.3
+go get github.com/pangolin-framework/pangolin/persistence/bob@v0.8.5
 ```
 
 ## コア機能
