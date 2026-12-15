@@ -110,6 +110,8 @@ When framework and product migrations share `pangolin.goose_db_version` using di
 
 ## 4. Safe Steps to Upgrade From Tenant-only to ScopeAware (Organization Isolation)
 
+**Adding modules on MySQL 8.4** — Back up the database and stop affected writers. Update the runner and modules together with default out-of-order execution. `3100000` and `4000000` match Organization and Jobs to existing `utf8mb4_bin` parents. Retry deployment after error 3780 in `3100002`. If a parent mismatch is reported, reconcile the case of `tenant_id` and `enterprise_id` before retrying. Preserve the tables and ledger. `4800017` creates a trigger. When `log_bin=ON` and `log_bin_trust_function_creators=0`, have the DBA verify deployment privileges to avoid error 1419.
+
 If an existing production database already holds business data and needs to upgrade from default Tenant-only to a ScopeAware Schema supporting Enterprise / Organization, follow these steps strictly in order:
 
 1. **Back up and test restore**: Follow [Backup, Restore, and Upgrade Checks](../platform/backup-restore.md) to take a full backup and rehearse restoration into an isolated empty database.

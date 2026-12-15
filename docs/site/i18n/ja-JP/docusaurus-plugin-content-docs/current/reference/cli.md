@@ -100,7 +100,8 @@ CLI が生成するプロジェクトおよび開発コマンドで使用され�
 |---|---|---|---|
 | `PANGOLIN_MIGRATION_DSN` | `cmd/migrate`、`migrate status`、`doctor --live` | なし（必須） | DDL および Goose バージョン管理テーブルへの権限を持つデプロイ用データベース接続文字列 |
 | `PANGOLIN_DSN` | 生成された API、`doctor --live` | なし（必須） | RLS が有効な最小権限アプリケーションロール（`pangolin_app`）の接続文字列 |
-| `PANGOLIN_AUTHORITY_DSN` | 生成された API | なし（必須） | 現在のテナント／組織資格やイベントストアを参照するメタデータロール（`pangolin_worker`）の接続文字列 |
+| `PANGOLIN_AUTHORITY_DSN` | 生成された API | なし（必須） | Tenant 資格、イベント、利用状況の確認に使う Worker 接続。 |
+| `PANGOLIN_SCOPE_AUTHORITY_DSN` | 生成された API | 任意 | `pangolin_scope_authority` を持つ組織メタデータの読み取り接続。省略時は `PANGOLIN_AUTHORITY_DSN` を使用します。 |
 | `PANGOLIN_ISSUER` | 生成された API、`devidp` | Compose デフォルト `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | 信頼する JWT issuer |
 | `PANGOLIN_JWKS_URL` | 生成された API | Compose デフォルト `http://idp:8080/jwks.json` | RS256 JWT 署名検証に使用する公開鍵 JWKS エンドポイント URL |
 | `PANGOLIN_LISTEN` | 生成された API（ネイティブ実行） | `127.0.0.1:18081`（Compose コンテナ内は `0.0.0.0:8080`） | HTTP サーバーのリッスンアドレス |

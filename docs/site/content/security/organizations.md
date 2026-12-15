@@ -26,13 +26,17 @@ description: 深入了解可選 modules/organization 模組的組裝相依、成
 
 | `StoreOptions` 欄位 | 責任與安全邊界 |
 |---|---|
-| `AuthorityPool` | 專用 metadata 讀取 Pool，具備 `pangolin_scope_authority` 能力，**不具備一般業務表的 RLS bypass** |
-| `Manager` | PostgreSQL UOW Manager，須透過 `events/postgres.Resource` 接上 Outbox |
+| `AuthorityPool` / `AuthorityDB` | PostgreSQL 可選 pgx 連線池或搭配 `Dialect` 的 `*sql.DB`。兩者都使用專用唯讀帳號 |
+| `Manager` | 依引擎選用 UOW Manager，將治理事件接入同一筆交易的 Outbox |
 | `Identity`／`Tenants` | 可信身分與當前 Tenant 資格（例如 `tenancy.Identity` 與 `tenancy/postgres.Authority`） |
 | `Permissions` | 依可信 Snapshot 的 role／revision 與上層限制評估動作（預設拒絕） |
 | `Effects` | 在傳入的同一筆 UOW 中保存必要 Audit 與治理 Outbox（記錄失敗必須回傳錯誤使交易回滾） |
 | `UseChecker` | 檢查目標 Scope 是否仍有業務資料、未完成事件或未完成 Job（無法確認即拒絕封存） |
 | `Idempotency` | 已配置結果保護與保留期限的 `idempotency.Store` |
+
+**PostgreSQL**　保留原本的 Tenant migration 來源，執行含 `3100005` 的組織遷移。為獨立 login 授予 `pangolin_scope_authority`，不要授予 App、Worker、SUPERUSER 或 BYPASSRLS。它可以跨租戶讀取成員資格投影與組織 metadata，catalog 限於 `org.enterprise`、`org.organization`。投影寫入另用同步帳號。
+
+**SQLite**　若寫入端使用單一連線或 `_txlock=immediate`，請啟用 WAL，再用 `sql.Open("sqlite", "file:org.db?mode=ro")` 開啟同一檔案作為獨立的 `AuthorityDB`，並設定 `Dialect`。唯讀池不帶 `immediate`，由組裝端關閉。增加寫入連線數仍可能遇到 `SQLITE_BUSY`。
 
 > **安全設定**：連線池與 HTTP Server 一律由注入它們的模組擁有並關閉；`PrivateSchema` 僅能來自受信任的啟動設定，絕不接受外部請求 DTO 指定。
 

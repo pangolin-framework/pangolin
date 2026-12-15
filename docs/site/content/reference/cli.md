@@ -100,7 +100,8 @@ CLI 生成專案與開發命令所使用的環境變數整理如下。**敏感�
 |---|---|---|---|
 | `PANGOLIN_MIGRATION_DSN` | `cmd/migrate`、`migrate status`、`doctor --live` | 無（必填） | 具備 DDL 與 Goose 版本表權限的部署資料庫連線字串 |
 | `PANGOLIN_DSN` | 生成 API、`doctor --live` | 無（必填） | 受 RLS 保護的最小權限應用角色（`pangolin_app`）連線字串 |
-| `PANGOLIN_AUTHORITY_DSN` | 生成 API | 無（必填） | 查詢當前 Tenant／組織資格與事件儲存的 metadata 帳號（`pangolin_worker`） |
+| `PANGOLIN_AUTHORITY_DSN` | 生成 API | 無（必填） | Tenant 資格、事件及使用狀況檢查的 Worker 連線 |
+| `PANGOLIN_SCOPE_AUTHORITY_DSN` | 生成 API | 選填 | 組織治理的唯讀 metadata login，加入 `pangolin_scope_authority`。未設定時沿用 `PANGOLIN_AUTHORITY_DSN` |
 | `PANGOLIN_ISSUER` | 生成 API、`devidp` | Compose 預設 `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | 可信 JWT issuer |
 | `PANGOLIN_JWKS_URL` | 生成 API | Compose 預設 `http://idp:8080/jwks.json` | 驗證 JWT RS256 簽章用的公鑰 JWKS 位址 |
 | `PANGOLIN_LISTEN` | 生成 API（原生執行） | `127.0.0.1:18081`（Compose 容器內為 `0.0.0.0:8080`） | HTTP 伺服器監聽位址 |

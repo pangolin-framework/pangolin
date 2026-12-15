@@ -26,13 +26,17 @@ description: オプションの modules/organization モジュールについて
 
 | `StoreOptions` フィールド | 責務とセキュリティ境界 |
 |---|---|
-| `AuthorityPool` | `pangolin_scope_authority` 権限を持つ専用のメタデータ読み取りプール。**一般業務テーブルに対する RLS bypass 権限は持たない** |
-| `Manager` | `events/postgres.Resource` 経由で Outbox を接続した PostgreSQL UOW Manager |
+| `AuthorityPool` / `AuthorityDB` | PostgreSQL では pgx または `Dialect` を指定した `*sql.DB` を使用し、読み取り専用の接続を分離します。 |
+| `Manager` | エンジンに合わせた UOW Manager を選択し、同じトランザクションの Outbox にイベントを保存します。 |
 | `Identity` / `Tenants` | 信頼済み ID と現在の Tenant 資格（例：`tenancy.Identity` および `tenancy/postgres.Authority`） |
 | `Permissions` | 信頼済みスナップショットの role / revision と上位レイヤー制限に基づき操作を評価（デフォルト拒否） |
 | `Effects` | 渡された同一 UOW 内で必須 Audit とガバナンス Outbox を保存（記録失敗時はエラーを返しトランザクションをロールバックさせる） |
 | `UseChecker` | 対象 Scope に業務データ・未完了イベント・未完了 Job が残っていないか検査（確認不能時はアーカイブを拒否） |
 | `Idempotency` | 結果保護と保持期間が構成された `idempotency.Store` |
+
+**PostgreSQL**　既存の Tenant マイグレーションの提供元を維持し、`3100005` を含む組織マイグレーションを適用します。専用ログインには `pangolin_scope_authority` のみを付与します。App、Worker、SUPERUSER、BYPASSRLS は付与しません。テナントをまたいでメンバー資格の投影と組織メタデータを読み取れます。カタログの対象は `org.enterprise` と `org.organization` に限られます。投影の更新には別のアカウントを使います。
+
+**SQLite**　書き込み接続が 1 本の場合や `_txlock=immediate` を使う場合は WAL を有効にし、同じファイルを `sql.Open("sqlite", "file:org.db?mode=ro")` で開いて専用の `AuthorityDB` に渡します。`Dialect` を指定し、読み取り側には `immediate` を付けず、所有モジュールでプールを閉じます。書き込み接続を増やしても `SQLITE_BUSY` が起こり得ます。
 
 > **セキュリティ設定**：コネクションプールと HTTP Server は常にそれらを注入したモジュールが所有しクローズします。`PrivateSchema` は信頼された起動設定からのみ指定可能であり、外部リクエスト DTO からの指定は絶対に受け付けません。
 

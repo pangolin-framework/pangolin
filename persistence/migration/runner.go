@@ -238,6 +238,7 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 		}
 		count := 0
 		var minimum int64
+		var preflightTarget int64
 		for _, entry := range directory {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 				continue
@@ -256,6 +257,20 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 			}
 			files.files[entry.Name()] = raw
 			versions[version] = m.Module
+			// An independent, versioned preflight may need to run before a
+			// dependency exists on fresh installs. Keep it in the same Goose
+			// bundle and checksum ledger, but validate the module DAG against
+			// the original first migration it explicitly targets.
+			const marker = "-- pangolin:preflight-for "
+			if bytes.HasPrefix(raw, []byte(marker)) {
+				line, _, _ := bytes.Cut(raw, []byte("\n"))
+				target, err := strconv.ParseInt(strings.TrimSpace(string(line[len(marker):])), 10, 64)
+				if err != nil || target <= version || preflightTarget != 0 {
+					return nil, fmt.Errorf("invalid migration preflight %s", entry.Name())
+				}
+				preflightTarget = target
+				continue
+			}
 			count++
 			if minimum == 0 || version < minimum {
 				minimum = version
@@ -263,6 +278,9 @@ func collect(source fs.FS, modules []ModuleMigrations) (*bundleFS, error) {
 		}
 		if count == 0 {
 			return nil, fmt.Errorf("no SQL migrations for %s", m.Module)
+		}
+		if preflightTarget != 0 && preflightTarget != minimum {
+			return nil, fmt.Errorf("migration preflight for %s must target initial version %d", m.Module, minimum)
 		}
 		for _, dep := range m.DependsOn {
 			if minimum <= minima[dep] {

@@ -100,7 +100,8 @@ The environment variables used by CLI-generated projects and development command
 |---|---|---|---|
 | `PANGOLIN_MIGRATION_DSN` | `cmd/migrate`, `migrate status`, `doctor --live` | None (required) | Deployment database DSN with DDL and Goose version-table privileges |
 | `PANGOLIN_DSN` | Generated API, `doctor --live` | None (required) | Least-privilege RLS-enforced application role (`pangolin_app`) DSN |
-| `PANGOLIN_AUTHORITY_DSN` | Generated API | None (required) | Metadata role (`pangolin_worker`) DSN for querying current tenant/organization eligibility and event stores |
+| `PANGOLIN_AUTHORITY_DSN` | Generated API | None (required) | Worker connection for Tenant eligibility, events and inventory checks. |
+| `PANGOLIN_SCOPE_AUTHORITY_DSN` | Generated API | Optional | Organization metadata reader with `pangolin_scope_authority`. Defaults to `PANGOLIN_AUTHORITY_DSN` when unset. |
 | `PANGOLIN_ISSUER` | Generated API, `devidp` | Compose default `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | Trusted JWT issuer |
 | `PANGOLIN_JWKS_URL` | Generated API | Compose default `http://idp:8080/jwks.json` | Public JWKS endpoint URL used to verify RS256 JWT signatures |
 | `PANGOLIN_LISTEN` | Generated API (native run) | `127.0.0.1:18081` (`0.0.0.0:8080` inside Compose) | HTTP server listen address |

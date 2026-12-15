@@ -18,6 +18,25 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+func TestCollectIndependentPreflight(t *testing.T) {
+	source := fstest.MapFS{
+		"scope/10_scope.sql": {Data: []byte("-- +goose Up\nSELECT 1;")},
+		"org/11_org.sql":     {Data: []byte("-- +goose Up\nSELECT 2;")},
+	}
+	mods := []ModuleMigrations{{Module: "scope", Directory: "scope"}, {Module: "org", Directory: "org", DependsOn: []string{"scope"}}}
+	for _, target := range []string{"11", "12", "9", "invalid"} {
+		source["org/9_prepare.sql"] = &fstest.MapFile{Data: []byte("-- pangolin:preflight-for " + target + "\r\n-- +goose Up\nSELECT 3;")}
+		files, err := collect(source, mods)
+		if target == "11" {
+			if err != nil || len(files.files) != 3 {
+				t.Fatalf("preflight missing: %v", err)
+			}
+		} else if err == nil {
+			t.Fatalf("accepted invalid target %s", target)
+		}
+	}
+}
+
 func TestCollectAllowsForwardOnlyPatchOnBaseDependency(t *testing.T) {
 	// Base module has initial 3100001 AND forward-only additive patch 4800016;
 	// dependent module org starts at 3100002 (> 3100001). MUST be admitted!

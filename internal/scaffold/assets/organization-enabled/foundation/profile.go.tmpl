@@ -8,10 +8,13 @@ package foundation
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
 	"net/http"
+	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -89,6 +92,7 @@ func composeProfile(b module.RootBuilder) error {
 	// constructor graph stays acyclic while the business store, every
 	// idempotency replay and the control plane resolve the same instances.
 	if err := module.Register(b.Services()).
+		Singleton(newOrganizationReader).
 		Singleton(newOrganizationRuntime).
 		Singleton(newOrganizationStoreProjection).
 		Export(module.Service[*organization.Store]()).
@@ -117,12 +121,28 @@ type organizationRuntime struct {
 	Idem     *idempotency.Store
 }
 
+type organizationReader struct{ pool *pgxpool.Pool }
+
+// Existing deployments can keep the shared pool until they provision the
+// dedicated login. A configured reader never falls back on connection errors.
+func newOrganizationReader(ctx context.Context, shared AuthorityDB) (organizationReader, func(context.Context) error, error) {
+	dsn := os.Getenv("PANGOLIN_SCOPE_AUTHORITY_DSN")
+	if dsn == "" {
+		return organizationReader{shared.Pool}, nil, nil
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return organizationReader{}, nil, errors.New("invalid scope authority database")
+	}
+	return organizationReader{pool}, func(context.Context) error { pool.Close(); return nil }, nil
+}
+
 // newOrganizationRuntime builds the whole organization runtime in one factory:
 // the store receives the local idempotency store, whose authorization callback
 // closes over the registry of this same bundle, so organization writes and
 // every replay check run against the exact registry the HTTP entry surface
 // binds and authorizes on.
-func newOrganizationRuntime(db AuthorityDB, units uow.UnitOfWorkManager, effects infrastructure.Effects) (*organizationRuntime, error) {
+func newOrganizationRuntime(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, effects infrastructure.Effects) (*organizationRuntime, error) {
 	rt := &organizationRuntime{}
 	var err error
 	rt.Idem, err = newIdempotencyStore(func(c context.Context, operation string) error {
@@ -136,14 +156,14 @@ func newOrganizationRuntime(db AuthorityDB, units uow.UnitOfWorkManager, effects
 	if err != nil {
 		return nil, err
 	}
-	if rt.Store, err = newOrganizationStore(db, units, rt.Idem, effects); err != nil {
+	if rt.Store, err = newOrganizationStore(db, reader, units, rt.Idem, effects); err != nil {
 		return nil, err
 	}
 	provider, err := organization.NewProvider(rt.Store)
 	if err != nil {
 		return nil, err
 	}
-	if rt.Registry, err = scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: db.Pool}, Permission: permission}, provider); err != nil {
+	if rt.Registry, err = scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: reader.pool}, Permission: permission}, provider); err != nil {
 		return nil, err
 	}
 	return rt, nil
@@ -162,8 +182,8 @@ func newOrganizationIdempotencyProjection(rt *organizationRuntime) *idempotency.
 // database with the organization permission and effect policies layered on
 // the baseline application policy; the runtime bundle factory calls it with
 // the local idempotency store.
-func newOrganizationStore(db AuthorityDB, units uow.UnitOfWorkManager, idem *idempotency.Store, effects infrastructure.Effects) (*organization.Store, error) {
-	return organization.NewStore(organization.StoreOptions{AuthorityPool: db.Pool, Manager: units, Identity: tenancy.Identity, Tenants: tenantpg.Authority{Pool: db.Pool}, Idempotency: idem, Permissions: organization.PermissionFunc(func(_ context.Context, s organization.Snapshot, action string) error {
+func newOrganizationStore(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, idem *idempotency.Store, effects infrastructure.Effects) (*organization.Store, error) {
+	return organization.NewStore(organization.StoreOptions{AuthorityPool: reader.pool, Manager: units, Identity: tenancy.Identity, Tenants: tenantpg.Authority{Pool: reader.pool}, Idempotency: idem, Permissions: organization.PermissionFunc(func(_ context.Context, s organization.Snapshot, action string) error {
 		if s.Principal.ID != "alice" {
 			return scope.ErrDenied
 		}
