@@ -104,20 +104,22 @@ pangolin upgrade verify
 
 ### 預期輸出摘要
 
+以下為未自訂的組織範例從 v0.8.2 升級的輸出摘要。`migrations` 統計包含遷移套件的 Go 檔和說明文件，這次新增三個 SQL 檔。
+
 - **`upgrade plan` / `--dry-run`**：
   ```text
-  current version: 0.2.0
-  target version: 0.8.2
-  framework/... unchanged
+  current version: 0.8.2
+  target version: 0.8.3
+  framework/modules/organization/migrations/3100005_authority_reads.sql add
   ...
-  api inventory: 0 public Go file(s) changed
-  migrations: 0 file(s) changed
+  api inventory: 2 public Go file(s) changed
+  migrations: 5 file(s) changed
   settings/config: 0 file(s) changed
   ```
 - **`upgrade runtime`**（結尾會印出實際建立的備份路徑與回滾提示）：
   ```text
-  upgraded runtime to 0.8.2
-  backup: .pangolin-backup/20261127T080000Z
+  upgraded runtime to 0.8.3
+  backup: .pangolin-backup/20261215T075601Z
   rollback: ...
   ```
 - **`upgrade verify`**：

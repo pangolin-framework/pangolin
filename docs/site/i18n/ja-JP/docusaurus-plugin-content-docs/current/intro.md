@@ -49,7 +49,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
 ```
 
-1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.8.2` パッケージを導入します。
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.8.3` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
 3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
@@ -64,9 +64,9 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## 本バージョン（v0.8.2）のサポート状況
+## 本バージョン（v0.8.3）のサポート状況
 
-このドキュメントは **panGOlin Framework v0.8.2** 正式リリースに対応しています（リリース済みの `v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています。`v0.7.0` は `retract` され `v0.7.1` 以降のリリースに置き換えられました）。
+このドキュメントは **panGOlin Framework v0.8.3** 正式リリースに対応しています（リリース済みの `v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています。`v0.7.0` は `retract` され `v0.7.1` 以降のリリースに置き換えられました）。
 
 - **v0.1.0 基盤機能**：Root モジュール組み立てとコンストラクタ DI、階層化設定とグレースフルシャットダウン、UOW（`Required` / `RequiresNew`）および高レベル `CommandResult` / `QueryResult`、PostgreSQL / MySQL / SQLite 中立データアクセス、拡張可能な認証とマルチテナント / オプションの組織ガバナンス、Local Event と Outbox / Inbox 信頼配信、永続バックグラウンドジョブ（Jobs）とキャパシティバックプレッシャー、OpenTelemetry 可観測性とヘルスチェック、階層化 Settings / Features / Scoped Cache、オプションの SignalR リアルタイム通信、および `pangolin` CLI。
 - **v0.2.0 の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
@@ -79,6 +79,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 - **v0.8.0 セキュリティ・並行フェンス・回帰防止の全面強化**：[Creator-bound API Key と安定した Policy 合成・ワーカー再検証（`4920001`）](security/auth-modules/api-keys.md)、[OIDC 信頼世代／設定 Revision／Incarnation／インスタンス単位 `LinkID` フェンスと多ソースロール所有権（`4920004`–`4920006`、`4920008`–`4920009`）](security/auth-modules/oidc.md)、[Blob ハードクォータ台帳／ハードアップロードリース／遅延書き込み tombstone と ObjectVersioning のトランザクション tombstone 削除（`4920002`–`4920003`）](platform/blob-storage.md)、`security/policy/database` 全操作の PostgreSQL `FORCE RLS` 対応と `postgres.ValidateAppRole` 起動時ロール検査（`4920007`）、および [アップグレード・破壊的変更ガイド](reference/upgrading.md) を提供。
 - **v0.8.1 パッチリリース（新規依存・新規マイグレーションなし）**：[`modules/identity` のスライディングアイドルタイムアウト排他期限（`now >= LastSeenAt + IdleTimeout`）および全検証通過後のみの `TouchSession` 実行を修正](security/auth-modules/accounts.md)、[`modules/identity/oidc` の `IssuerURL` 末尾スラッシュ保持（OpenID Connect Discovery 1.0 §4.3 厳密一致）を修正](security/auth-modules/oidc.md)、および `pangolin new` 雛形 `README.md` への CLI バージョン出力と 3 言語ドキュメント同期を実施。
 - **v0.8.2 実プロダクト導入フィードバック対応・行ロック／ページング強化リリース（新規依存なし・追加インデックス `4930001`）**：[`persistence/migration` の名前空間を跨ぐバックフィル既定有効化（`WithAllowOutOfOrder(true)`）と `CheckModulesCompatibility` 完全性検査](data/migrations.md)、[`application.Runner` の UOW 内認可タイミング既定化（`AuthzTimingInUOW`）](security/authorization.mdx)、[3DB 中立の行ロック `RowLock`・誠実な機能フラグ・PostgreSQL トランザクション `AdvisoryXactLock`](data/database.md)、[`modules/apikey` のカーソル／Offset ページング（`ListPage`／`ListByCreatorPage`＋`4930001` 複合インデックス）](security/auth-modules/api-keys.md)、および [`modules/identity/oidc` の厳密な `ValidateSubject` 検証（暗黙 `TrimSpace` 廃止）](security/auth-modules/oidc.md) を追加。
+- **v0.8.3 組織モジュールの修正**　既存の MySQL 環境に Organization または Jobs を追加する際の外部キーエラーと、PostgreSQL の読み取り専用ロールの権限不足を修正しました。[アップグレード手順](reference/upgrading.md)をご確認ください。
 - **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 
 ---

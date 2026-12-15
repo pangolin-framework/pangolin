@@ -1,6 +1,6 @@
 # panGOlin 官方文件網站
 
-Docusaurus 3.10.2、React 與 Markdown／MDX，使用 `@easyops-cn/docusaurus-search-local` 生成中文／英文靜態搜尋。產品版本仍是根目錄 [VERSION](../../VERSION) 的 0.1.0；網站引擎及第三方套件版本各自獨立。技術決策見 [ADR12](../adr/ADR12-documentation-site.md)。
+Docusaurus 3.10.2、React 與 Markdown／MDX，使用 `@easyops-cn/docusaurus-search-local` 生成繁體中文、英文與日文靜態搜尋。產品版本以根目錄 [VERSION](../../VERSION) 為準，網站引擎及第三方套件版本各自獨立。技術決策見 [ADR12](../adr/ADR12-documentation-site.md)。
 
 **讀者是套件使用者。** 依開始使用／循序教學／功能指南／參考分類，從建立使用者自己的 Go 專案開始。公開內容不放規格、Gate、驗收證據、內部里程碑或討論紀錄。自架網站與維護流程放在本 README；套件使用範例放在 [examples/basics](../../examples/basics/README.md) 的獨立 module。
 

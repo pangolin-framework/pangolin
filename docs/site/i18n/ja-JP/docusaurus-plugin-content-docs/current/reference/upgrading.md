@@ -8,7 +8,16 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.8.2** 正式リリースに対応しています（公開済みの `v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.8.3** 正式リリースに対応しています（公開済みの `v0.8.2`・`v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されています）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.8.2` から `v0.8.3` へのアップグレード
+
+1. データベースをバックアップし、Runner と有効なモジュールを一緒に更新します。既定の順不同適用を有効にしたまま、サービスの起動前にマイグレーションを実行します。厳密な昇順モードでは、番号の小さい未適用の処理が拒否されます。
+2. **MySQL 8.4** では、[Organization と Jobs のマイグレーション](../data/migrations.md)の前に関連する書き込みを停止します。`3100000` と `4000000` は親テーブルがすでに `utf8mb4_bin` の場合に対応します。`3100002` がエラー 3780 で失敗した場合はデプロイを再実行してください。親子の ID の大文字と小文字が一致しない場合は、元のテーブルと履歴を保持し、先にデータを照合してください。
+3. **PostgreSQL** では従来の Tenant マイグレーションのソースを維持し、`3100005` を適用します。[組織の権限設定](../security/organizations.md)に従って読み取り専用のログインを用意します。新しいテンプレートで `PANGOLIN_SCOPE_AUTHORITY_DSN` を省略すると従来の接続が使われます。
+4. **既存の CLI プロジェクト** では[ランタイムの更新](cli-openapi-upgrade.md)後にルートの `go.mod` を確認します。専用ログインを使う場合は新しい組織テンプレートの `foundation/profile.go`、`compose.yaml`、`deploy/init/002-organization.sql` と比較し、既存のデータベースにロールを別途設定してください。これらのプロジェクトファイルは自動的には上書きされません。
 
 ---
 
@@ -38,7 +47,7 @@ import TabItem from '@theme/TabItem';
 |---|---|---|
 | **Identity セッションのアイドルタイムアウトと更新タイミング**（`modules/identity`、`modules/identity/database`） | `isSessionIdleExpired` を排他期限（`now >= LastSeenAt + IdleTimeout`、絶対期限 `ExpiresAt` と統一）へ厳格化；`VerifySession`・`checkTokenAccountStatus`・`Refresh` に事前／更新前 `ctx.Err()` と所有者チェックを追加し、全検証（Refresh 時の Access Token 発行含む）通過後のみ `Store.TouchSession` を呼び出すよう修正 | DB マイグレーション不要；ちょうど `LastSeenAt + IdleTimeout` に到達したリクエストはタイムアウト判定になります。`VerifySession` 後に独自の拒否チェックを行う呼び出し側は、`ReadWrite` UOW 内で拒否時にロールバックするか、`ReadOnly` UOW 内で検証してください |
 | **OIDC `IssuerURL` 末尾スラッシュの厳密保持**（`modules/identity/oidc`） | `normalizeAndSealProvider` で前後空白のみトリムし `IssuerURL` の末尾 `/` をそのまま保存；`HandleCallback` と `validateTicketAgainstProvider` も末尾 `/` を落とさず厳密一致で検証（Auth0・Entra ID・Keycloak など末尾 `/` 付き発行者に準拠） | DB マイグレーション不要；ディスカバリ文書の `issuer` に末尾 `/` が含まれる場合はそのまま `ProviderConfig.IssuerURL` に設定してください。末尾 `/` のない既存設定への影響はありません |
-| **CLI 雛形 `README.md` と 3 言語ドキュメント同期**（`internal/scaffold`、`docs/site`） | `pangolin new` が生成する `README.md` の固定 `0.1.0` を `{{VERSION}}` 動的展開へ修正；3 言語の `v0.8` 強化解説および独立サブモジュール導入手順を同期 | `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2` で CLI を更新すると反映されます |
+| **CLI 雛形 `README.md` と 3 言語ドキュメント同期**（`internal/scaffold`、`docs/site`） | `pangolin new` が生成する `README.md` の固定 `0.1.0` を `{{VERSION}}` 動的展開へ修正；3 言語の `v0.8` 強化解説および独立サブモジュール導入手順を同期 | `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3` で CLI を更新すると反映されます |
 
 ---
 
@@ -158,8 +167,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.8.2` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.2`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.8.3` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.3`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

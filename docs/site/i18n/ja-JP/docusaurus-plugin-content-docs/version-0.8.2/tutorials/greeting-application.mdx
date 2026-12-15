@@ -1,0 +1,127 @@
+---
+title: 設定可能な挨拶サービスの構築
+description: 最初のアプリケーションを発展させ、モジュール内でコンストラクタによる DI サービス登録、モジュールデフォルト設定の宣言、環境変数による動的上書きを学びます。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/root-greeting.go';
+
+> **アーキテクチャ上の現在地**：`エントリー main.go →` **`[ Module.Configure（デフォルト値宣言 + DI コンストラクタ登録）→ Module.Start（設定読込 + サービス解決）]`**
+>
+> **前提条件**：[最初のアプリケーション](../getting-started/quickstart.mdx) を完了していること。このページでも引き続き **`hello-pangolin`** プロジェクトを使用します（追加パッケージや DB は不要です）。
+
+前回のサンプルでは `Start` 内に `fmt.Println("Hello, panGOlin!")` を直接ハードコードしていました。実務のプロジェクトでは、業務ロジックを独立した **Service** に切り出し、環境ごとの差異（名称、接続先、タイムアウトなど）を **Configuration** に分離します。このチュートリアルでは、この 2 つを panGOlin モジュールへ自然に組み込む方法を学びます。
+
+---
+
+## このページで身につく 3 つの設計原則
+
+1. **なぜ `Start` 内で直接 `NewGreetingService()` せず、`Configure` でサービスを登録するのか？**
+   DI コンテナにサービスを管理させることで、Runtime がコンストラクタの依存関係を自動解決し、ライフタイム（Singleton / Transient / Operation）を統制し、シャットダウン時のリソース解放を一括実行し、さらにテストや拡張時の実装差し替えを明確に行えるようになります。
+2. **なぜ同一モジュール内の `GreetingService` には最初からインターフェース（Interface）を作らないのか？**
+   Go で何でも先にインターフェースを切ると不要なボイラープレートが増えます。panGOlin では同一モジュール内であれば具象型 `*GreetingService` のまま直接登録・解決でき、**他モジュールから呼び出す必要が生じたときだけ** インターフェースを `contracts` パッケージに切り出して `Export` します（詳細は [依存性注入 (DI)](../fundamentals/dependency-injection.mdx)）。
+3. **設定の優先順位はどう決まるのか？**
+   ```text
+   低優先 ──────────────────────────────────────────────────────▶ 高優先
+   組み込み・モジュール規定値 (SetDefault)  <  設定ファイル (file)  <  環境変数 (environment)  <  CLI 引数 (cli)
+   ```
+   右側のソースが左側の値を自動的に上書きします。これにより、モジュール開発者は安全なローカル規定値だけを用意し、運用担当者がデプロイ時にコード変更なしで環境変数から上書きできます。
+
+---
+
+## 1. `hello-pangolin/main.go` を置き換える
+
+前のページの `main.go` を以下の完全なプログラムで上書きしてください（各ステップのコメントもあわせて読んでみましょう）：
+
+<CodeBlock language="go" title="hello-pangolin/main.go">{source}</CodeBlock>
+
+### コードの解説：`Configure` と `Start` の役割分担
+
+1. **`b.SetDefault("app.name", "World")`**（`Configure` 内）
+   - モジュール自身が利用する設定キーとデフォルト値を宣言します。複数モジュールが誤って同じキーに競合するデフォルト値を宣言した場合、起動前にエラーとなり、暗黙の上書きは起きません。
+2. **`module.AddSingleton(b.Services(), NewGreetingService)`**（`Configure` 内）
+   - 型安全なジェネリックヘルパーでコンストラクタを登録します。解決キーはコンストラクタの正確な戻り値型 `*GreetingService` です。
+   - `AddSingleton` はアプリ全体で 1 インスタンスを共有します。毎回新規生成したい場合は `module.AddTransient`、リクエスト／操作ごとに分離したい場合は `module.AddOperation` を使います（いずれも `module.As(contract)` と組み合わせてインターフェース実装として提供可能）。
+3. **`rt.Config().Lookup("app.name")`**（`Start` 内）
+   - `Start` フェーズに到達した時点で、全設定レイヤはマージ・検証済みで読み取り専用に確定しているため、`Lookup` で最終有効値を取得できます。
+4. **`module.Resolve[*GreetingService](ctx, rt.Services())`**（`Start` 内）
+   - 型安全なジェネリック関数 `Resolve[T]` によりコンパイル時に型検査が行われ、手動の `value.(*GreetingService)` 型アサーションが不要になります。
+5. **`app.Sources(config.Source{Name: "environment", Values: env})`**（`main` 内）
+   - panGOlin はホスト上の全環境変数を勝手にスキャンしません。アプリケーションのエントリーポイント側で「どの環境変数をどの設定キーに割り当てるか」を明示することで、綴りミスや機密環境変数による意図しない上書きを防ぎます。
+
+---
+
+## 2. 実行して環境変数による上書きを確認する
+
+**`hello-pangolin`** ディレクトリで、まずデフォルト設定のまま実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run .
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run .
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力（モジュール既定値 `"World"` を使用）：
+
+```text
+Hello, World!
+```
+
+次に環境変数 `APP_NAME=Reader` を与えてデフォルト値を上書きし、再実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+$env:APP_NAME = 'Reader'
+go run .
+Remove-Item Env:APP_NAME
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+APP_NAME=Reader go run .
+```
+
+</TabItem>
+</Tabs>
+
+今度は次のように表示されるはずです：
+
+```text
+Hello, Reader!
+```
+
+> **ヒント**：フレームワークソースリポジトリの `examples/basics` ディレクトリから `go run ./root-greeting` を実行しても、まったく同じ結果を確認できます。
+
+---
+
+## 初心者が陥りやすい注意点
+
+- **`b.Services()` を struct フィールドに保持して `Start` で後から登録しない**：`Configure` 終了時に登録権限は即座に取り消され（Revoke）、以後の登録呼び出しは拒否されます。これにより起動前にサービスグラフが完全に確定します。
+- **`Configure` の中でサービスを解決（`Resolve`）しようとしない**：この段階では他モジュールがまだ登録を完了していない可能性があります。解決と実処理はすべて `Start` または後続のリクエスト処理で行ってください。
+
+---
+
+## 次のステップ
+
+これで panGOlin の単一モジュール開発サイクルを習得しました。次は目的に応じて以下へ進めます：
+
+- マルチモジュール分割とモジュール間インターフェース契約を深く学ぶ：**[機能モジュール](../fundamentals/modules.md)** と **[依存性注入 (DI)](../fundamentals/dependency-injection.mdx)**。
+- 設定に必須チェックや URL バリデーションを追加する方法を学ぶ：**[アプリケーション設定](../fundamentals/configuration.mdx)**。
+- JWT 認証・PostgreSQL トランザクション・バックグラウンドイベントを備えた完全な API を体験する：**[Bookstore チュートリアル](bookstore.md)**。
