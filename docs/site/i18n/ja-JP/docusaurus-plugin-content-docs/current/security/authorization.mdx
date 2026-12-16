@@ -1,6 +1,7 @@
 ---
-title: 認可とリソースポリシー（Authorization）
-description: 完全な認可サンプルを実行し、panGOlin の三大セキュリティ鉄則（デフォルト拒否・明示的 User Deny 優先・Feature は権限を付与しない）と、高機密ユースケース向け二重チェックの実装方法を習得します。
+title: 権限と認可の概要（Authorization & Policy）
+sidebar_label: 概要と認可モデル
+description: panGOlin の階層型認可アーキテクチャ、デフォルト拒否・階層別短絡評価ルール、およびユースケースでの policy.Require・AuthorizedCommand・Runner（AuthzTiming）・policy.Host の統合方法を習得します。
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -8,15 +9,45 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import source from '../_snippets/authorization.go';
 
-> **アーキテクチャ上の位置づけ**：`バインド済み Tenant / Scope →` **`[ Entry Policy（アクション権限チェック）→ UOW → Resource Policy（特定レコードのルールチェック）]`**
+> **アーキテクチャ上の位置づけ**：`認証済み ID + バインド済み Tenant / Scope →` **`[ Entry Policy（アクション検査）→ UOW（資格リビジョン再検証）→ UOW 内 Permission & Resource Policy ]`**
 >
 > **事前準備**：先に[拡張可能なログイン](authentication.md)と[マルチテナンシーとデータ分離](multi-tenancy.md)をお読みください。
 
-**認証（Authentication）は「あなたが誰か」に答え、マルチテナンシーは「どの境界に属するか」に答え、認可（Authorization）は「この Scope／このレコードに対して今この操作を行えるか」に答えます。**
+**認証（Authentication）は「あなたが誰か」に答え、マルチテナンシーは「どの境界に属するか」に答え、認可（Authorization）は「この Scope／レコードに対して今この操作を実行できるか」に答えます。**
 
 ---
 
-## 1. 完全な認可サンプルを実行する（データベース不要）
+## 1. 権限システムの全体アーキテクチャ
+
+`security/policy` は認可の責務を 4 つの明確なコンポーネントに分割し、`security/scope`・`application`・Unit of Work のトランザクション境界と連携します：
+
+```text
+HTTP / Job / CLI エントリーポイント
+  │  1. 認証 & Tenant / Scope 解決（不変の ScopeBinding を装着）
+  │  2. Entry Policy（任意：UOW 開始前に明らかな権限不足を高速拒否）
+  ▼
+UnitOfWork / application.Runner / AuthorizedCommand
+  │  3. scope.Admit（DB リソース取得前に権威あるメンバーシップリビジョンを再照合）
+  │  4. policy.Require(txCtx, authz, permission, resourcePolicy)
+  │       │
+  │       ▼  *policy.GrantAuthorizer（Authorizer / PrincipalAuthorizer / RestrictionChecker を実装）
+  │       ├── policy.Registry          ◀── 起動時宣言グループ・親子階層・AllowedScopeKinds
+  │       ├── policy.GrantStore        ◀── MemoryGrantStore または 3DB 対応 database.Store（FORCE RLS）
+  │       └── policy.Manager / HTTP    ◀── テナント管理画面：カスタムロール CRUD・割当・Grant API
+  │
+  ▼  独立したシステム横断・クロススコープ制御面
+  policy.Host.Run（Host ID + Check + Audit を強制。業務リポジトリへのワイルドカード開通は禁止）
+```
+
+| サブページ | 主な内容 | 読むタイミング |
+|---|---|---|
+| **本ページ（概要と認可モデル）** | 実行可能なクイックスタート、`policy.Allowed` の階層評価ルール、三大セキュリティ鉄則、`policy.Require`・`AuthorizedCommand`・`Runner`（`AuthzTiming`）・`policy.Host` | ユースケースやエントリーポイントに認可チェックを組み込むとき |
+| **[権限定義・ロール・4 層 Grant・多由来同期](permissions/definitions-and-grants.md)** | `DefinitionProvider`・`Registry`・`archguard` 静的検査・4 層 `Grant`・`scope.Registry` 接続・カスタムロールライフサイクル・`Origin` 別ロール同期 | モジュール権限の宣言、RBAC/ABAC 設計、OIDC/SCIM ロール同期の実装時 |
+| **[3DB 永続化・FORCE RLS・管理 HTTP API](permissions/storage-and-http.md)** | `security/policy/database`（PostgreSQL / MySQL 8.4 / SQLite）・4 マイグレーション・UOW 外短トランザクション `FORCE RLS`・`policy.Manager`・管理用 10 ルート | 権限データの DB 永続化や管理 HTTP API のマウント時 |
+
+---
+
+## 2. 完全な認可サンプルを実行する（データベース不要）
 
 サンプルリポジトリの **`pangolin/examples/basics`** に移動し、次を実行します：
 
@@ -37,7 +68,7 @@ go run ./authorization
 </TabItem>
 </Tabs>
 
-期待される出力（panGOlin の三大認可鉄則を直接検証する 3 行）：
+期待される出力（panGOlin の認可不変条件を直接検証する 3 行）：
 
 ```text
 read allowed
@@ -49,179 +80,228 @@ feature enabled: write denied
 
 <CodeBlock language="go" title="examples/basics/authorization/main.go">{source}</CodeBlock>
 
-> **チュートリアル用 Fixture の説明**：サンプル冒頭の `demoIdentity` と `demoAuthority` は、データベースや IdP がない環境で Permission ロジックを練習するためのものです。本番アプリでは検証済みの JWT / Session ID と `tenancy/postgres.Authority` に置き換えてください。
+> **チュートリアル用 Fixture の説明**：サンプル冒頭の `demoIdentity` と `demoAuthority` は、DB や IdP がない環境で Permission ロジックを練習するためのものです。本番アプリでは検証済みの JWT / Session ID と `tenancy/database.Authority` に置き換えてください。
 
 ---
 
-## 2. 認可判定ルール：妥協なき 3 つのセキュリティ鉄則
+## 3. 認可判定ルールと三大セキュリティ鉄則
 
-### 鉄則 1：デフォルト拒否（Deny by Default）、User の明示的 Deny が常に勝つ
+### 鉄則 1：デフォルト拒否（Deny by Default）と階層別短絡評価
 
-`policy.Allowed(rules)` の評価ロジックは極めてシンプルかつ不可逆です：
+`policy.Rules` は「単一 Scope 内の単一権限」に対する 4 層の `policy.Decision`（`Abstain` / `Allow` / `Deny`）を保持します。`policy.Allowed(r)` は厳格に上位層から短絡評価（**`User > Roles > Tenant > System`**）を行います：
 
 ```text
-1. まず User レイヤーが policy.Deny かを確認 ──▶ 該当すれば即座に false を返す（Role / Tenant / System がすべて Allow でも無効！）
-2. 次に User、Roles、Tenant、System の順にいずれか 1 つでも policy.Allow があるか探索 ──▶ 見つかれば true を返す
-3. それ以外 ──▶ デフォルトで false（拒否）を返す
+1. User 層   ──▶ r.User == Deny  → 即座に false（拒否）
+             ──▶ r.User == Allow → 即座に true（User の明示的 Allow は Role/Tenant/System の Deny に優先）
+2. Roles 層  ──▶ r.Roles スライスを走査：
+                 - いずれか 1 つでも Deny  → 即座に false（他ロールの Allow や下位層に優先）
+                 - いずれか 1 つでも Allow → 即座に true
+3. Tenant 層 ──▶ r.Tenant != Abstain → r.Tenant == Allow を返す（Tenant の Deny は System の Allow を遮断）
+4. System 層 ──▶ r.System == Allow を返す（全層 Abstain ならデフォルトで false）
 ```
 
-すべての `policy.Rules` は**信頼できる現在の権威ソース**から取得しなければならず、リクエストヘッダーや DTO から渡されたロール一覧を信じてはいけません。
+`policy.Registry` で親子階層が定義されている場合、`*policy.GrantAuthorizer` はさらに**すべての祖先権限**を走査し、いずれかの祖先で `RulesExplicitlyDenied(ancRules) && !Allowed(ancRules)`（明示的 Deny があり、より上位層の Allow で上書きされていない状態）が成立すると子権限も拒否します。
+
+> **単一の信頼できる情報源**：すべての `policy.Rules` は信頼された `GrantStore` から有効な `scope.Current(ctx)` の下で取得しなければならず、リクエストヘッダーや DTO のロール一覧を信用してはいけません。
 
 ### 鉄則 2：Feature Flag と Settings は**決して**権限を付与しない
 
-多くのシステムで `if featureEnabled || hasPermission { allow }` という致命的なバグが誤って書かれがちです。panGOlin では明確に役割が分かれています：
-- **Permission** は「操作する権限があるか」（セキュリティ要件）を決定します。
-- **Feature / Settings** は「この顧客プランで該当機能が有効か／クオータが足りているか」（製品・ビジネスルール）を決定します。
-- 両者の関係は **AND（論理積）** です：顧客が課金して機能を有効にしていても、`books.write` 権限を持たないユーザーは依然として拒否されます（上記の 3 行目出力 `feature enabled: write denied` がまさにこのルールを実証しています）。
+多くのシステムで `if featureEnabled || hasPermission { allow }` という致命的なバグが書かれがちです。panGOlin では明確に役割が分離されています：
+- **Permission** は「**このユーザー**に操作する資格があるか」（セキュリティ境界）を決定します。
+- **Feature / Settings** は「**この顧客の契約プラン**で機能が有効か／クオータが残っているか」（ビジネス境界）を決定します。
+- 両者は **AND（論理積）** です：顧客が課金して機能を有効にしても、対応する権限を持たないユーザーは拒否されます（上記 3 行目の `feature enabled: write denied`）。詳細は [Features とクォータ](../platform/features.md) をご覧ください。
 
-### 鉄則 3：上位レイヤーのガバナンス権限は下位コンテンツ権限を自動付与しない
+### 鉄則 3：上位ガバナンス権限は下位コンテンツ権限を自動付与しない
 
-プロジェクトで組織モジュールを有効にしている場合でも、Enterprise のガバナンス管理者ロールは配下 Organization の業務コンテンツへのアクセス権を**自動的に取得しません**。完全な owner 境界については[リソース Scope と組織拡張](resource-scopes.md)をご覧ください。
-
----
-
-## 3. 自身の Use Case で権限チェックをどう書くか？
-
-### 方式 A：通常チェックおよびリソース単位チェック（`policy.Require`）
-
-```go title="Use Case 内でのアクション権限と特定リソースルールのチェック ✅"
-// 1. アクション権限のみをチェック（特定レコードに依存しない場合、第 4 引数に nil を渡す）
-if err := policy.Require(ctx, registry, "books.write", nil); err != nil {
-	return err
-}
-
-// 2. 特定レコードに応じて判定する場合（例：「下書きの作成者本人のみ編集可能」）：
-// UOW 内でレコードを読み込んだ後、ResourcePolicy 関数を渡して合わせてチェックする
-if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Context, b scope.ScopeBinding) error {
-	if draft.AuthorID != b.Principal.ID {
-		return scope.ErrDenied
-	}
-	return nil
-}); err != nil {
-	return err
-}
-```
-
-### 方式 B：高機密書き込み向けの `application.AuthorizedCommand`（エントリー迂回防止）
-
-削除・送金・権限変更など機密性の高い書き込み処理では、HTTP ハンドラー側だけのチェックでは不十分です——将来バックグラウンドジョブや別の内部サービスが Application Service を直接呼び出した際に検証漏れが起きる可能性があるためです。
-
-**`application.AuthorizedCommand`** を使うことで、「エントリー時チェック + 新しいルート UOW 開始後の再チェック + Resource Policy + 業務実行」を 1 つの標準フローに固定できます：
-- 進入前にまず 1 度目の権限チェックを実施；
-- 新しいルート UOW を開き、権威ある revision の再検証を完了した後に**もう一度チェック**；
-- すべてが完了し、データベースの Commit が成功して初めて `nil` を返却。
-
-> **短時間 UOW のスナップショットセマンティクス**：新しいトップレベル UOW は DB リソースを取得する前に必ず現在の資格 revision を再照合し、「`Bind` 直後に権限剥奪された」隙を塞ぎます。承認を通過した短時間 UOW はその時点のスナップショットに従って完了し、`Required` と `RequiresNew` はいずれも親の binding と期限を引き継ぐため、認可を延長する手段としては使えません。
+組織モジュールが有効な場合でも、Enterprise のガバナンス管理者ロールは配下 Organization の業務コンテンツへのアクセス権を自動的に取得しません。`*policy.GrantAuthorizer` は権限評価前に `AllowedScopeKinds` も検証します。完全な owner 境界は [リソース Scope と組織拡張](resource-scopes.md) を参照してください。
 
 ---
 
-## 4. 本番実践：権限定義レジストリ、カスタムロール、DB 永続化と静的権限コード検査
+## 4. 自身の Use Case で権限チェックを実装する
 
-:::tip[New in v0.3.0]
-先ほどのサンプルでは権限ルールを手書きしました。実際のプロジェクトでは、各モジュールが自身の権限一覧を宣言し、テナント管理者が画面からカスタムロールを作成でき、さらに CI の段階でタイプミスした権限コードを検出したくなるはずです。**v0.3.0** ではこの仕組み一式を標準搭載しました。
-:::
+### 方式 A：`policy.Require` と `application.AuthorizedCommand`
 
-### ステップ 1：`policy.DefinitionProvider` で権限階層と適用 Scope を宣言する
+`policy.Require(ctx, authorizer, permission, resourcePolicy)` が基本的な強制入口です：
+- 第 4 引数 `resourcePolicy` の型は `type ResourcePolicy func(context.Context) error` です。レコード単位の所有者チェックが必要な場合は、関数内で `scope.Current(ctx)` を呼び出して信頼済み binding を取得してください（`scope.ScopeBinding` を第 2 引数として書いてはいけません）。
+- 削除・送金・権限変更など高機密の書き込みでは、HTTP ハンドラーだけの検査では不十分です（将来バックグラウンドジョブや他モジュールから直接呼ばれた際に漏れるリスクがあるため）。**`application.AuthorizedCommand` / `AuthorizedCommandResult` / `AuthorizedQuery` / `AuthorizedQueryResult`** を使うと、「入口チェック → 新しいルート UOW 開始（資格リビジョン再照合）→ トランザクション内での権限・`ResourcePolicy` 再検査 → 実行と Commit 確定」を 1 つの迂回不能フローとして強制できます。
 
-各業務モジュール内で権限グループと親子関係を集中宣言します。起動時の `Build()` で、重複コード・循環参照・「子権限が親権限より `AllowedScopeKinds` を緩めている」設定ミスを自動検出します：
-
-```go title="権限定義の宣言、3DB 対応 GrantStore、管理 HTTP API の組み立て ✅"
-package main
+```go
+package example
 
 import (
-	"database/sql"
-	"net/http"
+	"context"
 
-	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
-	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
-	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
-	// 1. 不変の権限定義レジストリを構築（組み込み permissions.read / permissions.manage も同時登録）
-	reg, err := policy.NewRegistry(
-		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
-		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
-			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "書籍管理"}).
-				Add(policy.PermissionDefinition{
-					Code:              "books.read",
-					Group:             "books",
-					DisplayName:       "書籍を閲覧",
-					AllowedScopeKinds: []string{"tenant", "org.organization"},
-				}).
-				Add(policy.PermissionDefinition{
-					Code:              "books.write",
-					Group:             "books",
-					Parent:            "books.read", // books.read に明示的 Deny がある場合、子権限 books.write も自動で遮断！
-					DisplayName:       "書籍を編集",
-					AllowedScopeKinds: []string{"org.organization"},
-				})
+type Draft struct {
+	ID       string
+	AuthorID string
+	Title    string
+}
+
+type DraftRepo interface {
+	FindByID(ctx context.Context, id string) (Draft, error)
+	Save(ctx context.Context, d Draft) error
+}
+
+func updateDraftTitle(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	repo DraftRepo,
+	draftID, newTitle string,
+) (Draft, error) {
+	// 1. アクション権限のみチェック（特定レコードに依存しない場合は nil）
+	if err := policy.Require(ctx, authz, "books.read", nil); err != nil {
+		return Draft{}, err
+	}
+
+	// 2. 高機密書き込みは AuthorizedCommandResult で入口検証・新ルート UOW・トランザクション内 ResourcePolicy を統一
+	return application.AuthorizedCommandResult(
+		ctx,
+		mgr,
+		authz,
+		"books.write",
+		func(txCtx context.Context) error {
+			b, ok := scope.Current(txCtx)
+			if !ok {
+				return scope.ErrDenied
+			}
+			draft, err := repo.FindByID(txCtx, draftID)
+			if err != nil {
+				return err
+			}
+			if draft.AuthorID != b.Principal.ID {
+				return scope.ErrDenied
+			}
 			return nil
-		}),
+		},
+		func(txCtx context.Context) (Draft, error) {
+			draft, err := repo.FindByID(txCtx, draftID)
+			if err != nil {
+				return Draft{}, err
+			}
+			draft.Title = newTitle
+			if err := repo.Save(txCtx, draft); err != nil {
+				return Draft{}, err
+			}
+			return draft, nil
+		},
 	)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 2. PostgreSQL / MySQL / SQLite 対応の永続 GrantStore を作成（マイグレーション 4300001_permissions.sql）
-	store, err := policydb.NewStore(db, dialect)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 3. 管理サービスを作成（楽観ロック付きカスタムロール CRUD、静的・割当中ロールの削除保護、EffectivePermissions 照会）
-	mgr, err := policy.NewManager(store, reg, nil)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 4. 管理 HTTP API をマウント（AdminSecurityHeadersConfig: Cache-Control: no-store を自動適用）
-	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
-	return reg, mgr, handler, err
 }
 ```
 
-**有効な権限一覧の読み方**
+> **短時間 UOW のスナップショットセマンティクス**：新しいトップレベル UOW は DB リソース取得前に必ず `scope.Admit` で現在の資格リビジョンを再照合し、`Bind` 直後の権限剥奪の隙を塞ぎます。承認を通過した短時間 UOW はそのスナップショットで完了し、`Required`・`RequiresNew` のいずれも親の binding と期限を引き継ぎます。
 
-上の例で第 3 引数に `nil` を指定すると、既定の `GrantAuthorizer` が現在のスコープの Grant を評価します。操作時に Scope Registry で組織の制限を確認している場合は、同じ Registry を `policy.NewManager(store, reg, scopeRegistry)` に渡してください。
+### 方式 B：`application.Runner` と `AuthzTiming`（v0.8.2 から既定で UOW 内認可）
 
-v0.8.5 以降、`mgr.EffectivePermissions(ctx)` と `GET /permissions/effective` は、現在のスコープに適用できる登録済みの権限のうち、`policy.Require(ctx, mgr.Authorizer(), code, nil)` を通過したものだけを返します。テナントが `permissions.read` を禁止した場合、一覧はその権限を除いて 200 を返し、定義の取得は 403 を返します。認可元の障害時は一覧の取得全体が失敗します。操作時には所有権とリソースポリシーも確認してください。
+**UOW 管理 + Permission チェック + 冪等性制御**を一体で扱う場合は `application.Runner` を注入します。`v0.8.2` 以降、`application.WithAuthzTiming(...)` または操作ごとの `CommandSpec.AuthzTiming` / `QuerySpec.AuthzTiming` で認可の実行タイミングを選択できます：
 
-### ステップ 2：`reg.Codes()` を `tools/archguard` へ渡し、権限文字列のタイプミスを即座に防ぐ
+| `AuthzTiming` 定数 | 実行タイミング | 特徴とセキュリティ保証 |
+|---|---|---|
+| **`AuthzTimingInUOW`**（既定） | UOW 開始**後**、冪等リプレイおよび `work` **前**に `policy.Require(txCtx, ...)` を実行 | `database.Current(txCtx)` や行ロックを使う DB バックエンドの Authorizer がそのまま利用でき、**権限剥奪後の冪等キャッシュ再生を確実に遮断** |
+| **`AuthzTimingBeforeUOW`** | UOW 開始**前**に `Permission` を評価（`ResourcePolicy` は設定時のみ UOW 内で実行） | ステートレス／インメモリ Authorizer 向けに DB 接続取得前の高速拒否を行う場合に適する |
+| **`AuthzTimingBeforeAndInUOW`** | UOW 開始前に早期拒否し、UOW 開始後にもトランザクション文脈で `Permission` と `ResourcePolicy` を再評価 | 「不要な DB 接続消費の回避」と「トランザクション内最新状態＋リプレイ防止」を両立 |
 
-開発者がよくやってしまう失敗が、あるハンドラーで `"books.write"` を `"book.write"` と打ち間違え、本番公開後にボタンがずっと 403 を返して初めて気づくケースです。プロジェクトの `archguard_test.go` で `reg.Codes()` を `archguard.Config.DefinedPermissions` に渡しておけば、`go test` がすべての `policy.Require` と `.Authorize` 呼び出しを静的スキャンし、`PERMISSION_UNDEFINED` として即座に警告してくれます！
+```go
+package example
 
-### ステップ 3：v0.7.0 ロール名逆引き、一括集計、カスケード削除と管理権限コードの上書き
+import (
+	"context"
+	"encoding/json"
 
-:::tip[New in v0.7.0]
-`v0.7.0` では DB マイグレーション不要で `policy.GrantStore` と `policy.Manager` を拡張しました（`MemoryGrantStore` と UOW 対応 `security/policy/database` の双方に実装）：
-:::
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
 
-- **名前検索と保有者監査**：`GetRoleByName`、`RoleHolderCounts`（1 クエリでロール一覧の N+1 を解消）、`RoleHolders`、`ListRoleAssignments`。
-- **原子的カスケード削除**：`DeleteRoleCascade` は同一トランザクションでロール割当・ロール権限付与・ロール本体を一括削除します（静的システムロール保護は維持）。
-- **管理権限コードのカスタマイズ**：`policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` で既定の `permissions.read`／`permissions.manage` を上書き可能です。
+type PublishInput struct {
+	BookID string `json:"book_id"`
+}
 
-### ステップ 4：v0.8.0 安定ポリシー合成、多ソースロール所有権と Standalone PostgreSQL RLS
+type PublishReceipt struct {
+	BookID string `json:"book_id"`
+	Status string `json:"status"`
+}
 
-:::tip[New in v0.8.0]
-`v0.8.0` では権限評価と 3DB 永続化を体系的に強化しました（マイグレーション `4920005_policy_role_assignment_origin.sql`・`4920006_policy_origin_lock.sql`、ADR16・ADR17・ADR19 参照）：
-:::
+func publishBookWithRunner(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	idem application.IdempotencyExecutor,
+	idemKey string,
+	in PublishInput,
+	publishFn func(context.Context, string) error,
+) (PublishReceipt, error) {
+	runner, err := application.NewRunner(
+		mgr,
+		authz,
+		idem,
+		application.WithAuthzTiming(application.AuthzTimingInUOW),
+	)
+	if err != nil {
+		return PublishReceipt{}, err
+	}
 
-- **安定合成と 4 層共通の親権限拒否**：`policy.PrincipalAuthorizer`・`policy.RestrictionChecker`・`policy.RulesExplicitlyDenied` を追加。`*policy.GrantAuthorizer` は User／Role／Tenant／System 全 4 層で親権限の明示 Deny を統一適用し、透過的な decorator で判定が変わらないことを保証します。
-- **由来別ロール所有権（`Origin`）**：`policy.RoleAssignment` に第一級フィールド `Origin` と原子的 `SyncOriginRoles`／`UnassignRoleByOrigin`・安定ロック行を導入し、手動割当と複数 OIDC IdP のロール同期が互いに上書きしないよう分離しました。
-- **UOW 外の単独読み書きに対する PostgreSQL `FORCE RLS`**：`security/policy/database.Store` の全メソッドを `withExec` 経由へ統一し、業務 UOW 外の入口認可読み取りや管理操作でも PostgreSQL で信頼済み `scope.Current` の transaction-local RLS 付き短トランザクションを実行して 3DB で原子コミットします。
+	fingerprint, err := json.Marshal(in)
+	if err != nil {
+		return PublishReceipt{}, err
+	}
 
-### ステップ 5：v0.8.2 `application.Runner` の UOW 内認可タイミング（`AuthzTiming`）
+	return application.RunCommand(ctx, runner, application.CommandSpec{
+		Permission:     "books.publish",
+		IdempotencyOp:  "books.publish",
+		IdempotencyKey: idemKey,
+		Fingerprint:    fingerprint,
+		AuthzTiming:    application.AuthzTimingBeforeAndInUOW,
+	}, func(txCtx context.Context) (PublishReceipt, error) {
+		if err := publishFn(txCtx, in.BookID); err != nil {
+			return PublishReceipt{}, err
+		}
+		return PublishReceipt{BookID: in.BookID, Status: "published"}, nil
+	})
+}
+```
 
-:::tip[New in v0.8.2]
-`v0.8.2` では `application.Runner` に `AuthzTiming` を追加し、`Permission` 検査の既定タイミングを **`AuthzTimingInUOW`** に統一しました（ADR21 参照）：
-:::
+### 方式 C：`policy.Host.Run` による監査付きクロステナント制御面
 
-- **トランザクション内での最新状態参照と行ロック**：`Runner.RunCommand`／`RunQuery` は UOW 開始後、**冪等リプレイおよび業務コールバックより前**に `policy.Require(txCtx, ...)` を実行します。これにより `database.Current(txCtx)` や行ロックを使う DB バックエンドの Authorizer を `CommandSpec.Permission`／`QuerySpec.Permission` にそのまま指定でき、権限剥奪後の冪等キャッシュ再生も確実に遮断します。
-- **柔軟なタイミング選択**：`application.WithAuthzTiming(...)` または操作単位の `CommandSpec.AuthzTiming`／`QuerySpec.AuthzTiming` で `AuthzTimingInUOW`・`AuthzTimingBeforeUOW`（DB 接続取得前の高速拒否）・`AuthzTimingBeforeAndInUOW` を選択可能です（`AuthorizedCommand`／`AuthorizedQuery` の二重検証契約はそのまま維持されます）。
+プラットフォーム運用者が特定テナントを調査する例外的なクロススコープ処理では、通常の業務リポジトリに空テナントやワイルドカード `"*"` を許可してはなりません。必ず `policy.Host.Run` を経由してください。空文字または `"*"` の `targetTenant` を拒否し、信頼済み ID・`Check`・必須 `Audit` のすべてを通過した場合のみ `query` を実行します：
+
+```go
+package example
+
+import (
+	"context"
+
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func runHostSupportAction(
+	ctx context.Context,
+	targetTenant string,
+	checkHostAdmin func(context.Context, scope.PrincipalRef, string, string) error,
+	recordHostAudit func(context.Context, scope.PrincipalRef, string, string) error,
+	inspectTenant func(context.Context, string) error,
+) error {
+	host := policy.Host{
+		Identity: secid.Identity,
+		Check:    checkHostAdmin,
+		Audit:    recordHostAudit,
+	}
+	return host.Run(ctx, targetTenant, "host.tenant.inspect", inspectTenant)
+}
+```
+
+---
 
 ## 次のステップ
 
-- プロジェクトがシンプルなマルチテナント（1 顧客 1 データ境界）の場合は、そのまま **[HTTP エントリーと監査](http-and-audit.md)** へ進み、認証・認可・トランザクション・セキュリティログを接続しましょう。
-- 1 つの Tenant 配下で部門や子会社（Enterprise / Organization）ごとにデータを分離する必要がある場合は、先に **[リソース Scope と組織拡張](resource-scopes.md)** をお読みください。
+1. **[権限定義・ロール・4 層 Grant・多由来同期](permissions/definitions-and-grants.md)** へ進み、権限階層宣言・`archguard` 静的検査・ロール管理・OIDC ロール同期の実装を学びましょう。
+2. **[3DB 永続化・FORCE RLS・管理 HTTP API](permissions/storage-and-http.md)** へ進み、PostgreSQL / MySQL / SQLite への永続化と管理 HTTP エンドポイントを構築しましょう。
+3. HTTP リクエスト入口での認証・認可・監査ログ全体の組み立ては、**[HTTP エントリーと監査](http-and-audit.md)** や **[リソース Scope と組織拡張](resource-scopes.md)** を参照してください。

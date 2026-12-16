@@ -38,7 +38,10 @@ module.exports = {manual: [
     'security/keyring',
     'security/multi-tenancy',
     'security/single-tenant',
-    'security/authorization',
+    {type: 'category', label: '權限與授權', link: {type: 'doc', id: 'security/authorization'}, items: [
+      'security/permissions/definitions-and-grants',
+      'security/permissions/storage-and-http',
+    ]},
     'security/resource-scopes',
     'security/organizations',
     'security/http-and-audit',
