@@ -33,7 +33,7 @@ description: panGOlin の modules/identity モジュールを順を追って組�
 
 ---
 
-## ステップ 1：3DB 対応マイグレーション（`4400001_identity.sql`）と権限定義の登録
+## ステップ 1：3DB 対応マイグレーション（`4400001…4930002`）と権限定義の登録
 
 ```go title="modules/identity のマイグレーション適用と権限定義登録 ✅"
 package main
@@ -51,7 +51,7 @@ import (
 )
 
 func bootstrapIdentitySchemaAndPerms(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
-	// 1. 4400001_identity.sql を適用（dialect.Engine に応じて PostgreSQL / MySQL / SQLite DDL を選択）
+	// 1. 4400001…4930002 を適用（dialect.Engine に応じて PostgreSQL / MySQL / SQLite DDL を選択）
 	sources := migration.JoinFS(map[string]fs.FS{
 		"identity": iddb.MigrationsFor(dialect.Engine),
 	})
@@ -159,6 +159,60 @@ func wireIdentityModule(
 	return svc, pipe, handler, nil
 }
 ```
+
+---
+
+## ユーザー名の大文字と小文字を区別する
+
+:::tip[New in v0.9.0]
+既定では `Alice` と `alice` は同じアカウントを指します。`CaseSensitiveUsername` を有効にすると別々に登録できます。`Alice` だけを登録した場合、`alice` ではログインできません。メールアドレスの大文字と小文字は引き続き区別しません。
+:::
+
+バックアップを取り、API、ワーカーなどアカウントを読み書きするすべてのプロセスを停止します。ステップ 1 のデプロイ用接続で `4930002_identity_username_policy.sql` を含むすべてのマイグレーションを適用します。新規・既存とも初期値は false です。既定のままならステップ 2 のコンストラクターを利用できます。
+
+アプリの Go モジュールで、最初の関数をデプロイツール、次の関数を起動処理に追加します。停止中に全アカウントを扱える接続で `switchOffline(ctx, adminDB, dialect, modid.UniquenessPerTenant, true)` を実行します。全体で一意性を管理している場合は `modid.UniquenessGlobal` を指定します。
+
+```go
+package main
+
+import (
+    "context"
+    "database/sql"
+    "fmt"
+
+    modid "github.com/pangolin-framework/pangolin/modules/identity"
+    iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+    dbport "github.com/pangolin-framework/pangolin/persistence/database"
+)
+
+func switchOffline(ctx context.Context, admin *sql.DB, d dbport.Dialect,
+    scope modid.UniquenessMode, exact bool) (iddb.UsernameCaseReport, error) {
+    opts := iddb.UsernameCaseOptions{Uniqueness: scope, CaseSensitiveUsername: exact}
+    pre, err := iddb.InspectUsernameCase(ctx, admin, d, opts)
+    if err != nil {
+        return pre, err
+    }
+    if !pre.CanApply() {
+        return pre, fmt.Errorf("invalid accounts=%d, collision groups=%d",
+            pre.Invalid, pre.ConflictGroups)
+    }
+    return iddb.MigrateUsernameCase(ctx, admin, d, opts, pre.Source)
+}
+
+func openIdentity(ctx context.Context, pool *sql.DB, d dbport.Dialect,
+    cfg modid.Config) (*modid.Service, error) {
+    store, err := iddb.NewStoreWithUsernameCase(ctx, pool, d, cfg.CaseSensitiveUsername)
+    if err != nil {
+        return nil, err
+    }
+    cfg.Store = store
+    return modid.NewService(cfg)
+}
+```
+
+切り替えに成功すると世代が 1 増え、`Updated` に更新件数が入ります。同じモードなら世代は変わりません。照合後に全インスタンスでステップ 2 の設定に `CaseSensitiveUsername: true` を追加し、`openIdentity` を呼び出します。設定が一致しないと起動できません。メモリ上のテストには `modid.NewMemoryStoreWithUsernameCase(true)` を使います。
+
+false に戻す前に `InspectUsernameCase` を実行し、一意性の範囲ごとに名前の衝突を解消します。`Unknown` が true の場合やコミット後にエラーが出た場合は、停止したまま正本の世代と全キーを照合し、すぐには再試行しないでください。`Issues` の閲覧は運用担当者に限定します。
 
 ---
 

@@ -79,6 +79,14 @@ func signRS256(t *testing.T, priv *rsa.PrivateKey, kid string, claims map[string
 }
 
 func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
+	testOIDCUsernameCase(t, false)
+}
+
+func TestOIDCUsernameCase(t *testing.T) {
+	testOIDCUsernameCase(t, true)
+}
+
+func testOIDCUsernameCase(t *testing.T, exact bool) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -170,7 +178,20 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	idStore, _ := iddb.NewStore(res.Pool(), dialect)
+	if exact {
+		o := iddb.UsernameCaseOptions{Uniqueness: modid.UniquenessPerTenant, CaseSensitiveUsername: true}
+		pre, err := iddb.InspectUsernameCase(ctx, res.Pool(), dialect, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = iddb.MigrateUsernameCase(ctx, res.Pool(), dialect, o, pre.Source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idStore, err := iddb.NewStoreWithUsernameCase(ctx, res.Pool(), dialect, exact)
+	if err != nil {
+		t.Fatal(err)
+	}
 	oidcStore, _ := oidc.NewDBStore(res.Pool(), dialect)
 	krStore, _ := keyring.NewMemoryStore()
 	krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
@@ -180,7 +201,7 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 	enc, _ := keyring.NewAESGCMEncryptor(krMgr, true)
 
 	idSvc, err := modid.NewService(modid.Config{
-		Store:          idStore,
+		Store: idStore, CaseSensitiveUsername: exact,
 		KeyRing:        krMgr,
 		Issuer:         "https://pangolin.test",
 		Audience:       "api",
@@ -247,6 +268,12 @@ func TestOIDCAuthCodePKCEUnboundCreateBindAndGroupRoleSync(t *testing.T) {
 		t.Fatalf("CompleteUnboundCreate = (%+v, %v)", created, err)
 	}
 	acc := created.Account
+	if exact {
+		variant, err := idSvc.CreateExternalAccount(ctx, "t1", "alt@example.com", "Alice_oidc", "")
+		if err != nil || variant.ID == acc.ID {
+			t.Fatal("OIDC username collision", err)
+		}
+	}
 	roles, _ := roleStore.PrincipalRoleIDs(ctx, t1Ref, scope.PrincipalRef{Kind: "user", ID: acc.ID})
 	if !slices.Equal(roles, []string{"role-lead", "role-reader"}) {
 		t.Fatalf("synced roles = %v, want [role-lead role-reader]", roles)

@@ -26,7 +26,46 @@ type SQLRunner struct {
 	opts             runnerOptions
 }
 
-var sqliteMigrationMu sync.Mutex
+var sqliteDeployment = make(chan struct{}, 1)
+
+type sqliteLock struct{ once sync.Once }
+
+func (l *sqliteLock) Release(context.Context) error {
+	l.once.Do(func() { <-sqliteDeployment })
+	return nil
+}
+
+// AcquireDeploymentLock serializes offline data conversions with SQLRunner.Apply.
+// Use the runner's lock key and release the lock with a bounded cleanup context.
+// SQLite serialization is process-local. Run only one deployment process per file.
+func AcquireDeploymentLock(ctx context.Context, db *sql.DB, dialect database.Dialect, key int64) (Lock, error) {
+	if ctx == nil || db == nil {
+		return nil, errors.New("migration lock requires database and context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	engine := dialect.Effective().Engine
+	if engine == database.EngineSQLite {
+		select {
+		case sqliteDeployment <- struct{}{}:
+			return &sqliteLock{}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if db.Stats().MaxOpenConnections == 1 {
+		return nil, errors.New("migration pool requires at least two connections")
+	}
+	switch engine {
+	case database.EnginePostgres:
+		return (PostgresLocker{DB: db}).Acquire(ctx, key)
+	case database.EngineMySQL:
+		return (MySQLLocker{DB: db}).Acquire(ctx, key)
+	default:
+		return nil, database.ErrUnsupportedEngine
+	}
+}
 
 // New constructs a driver-neutral migration Runner for PostgreSQL, MySQL, or
 // SQLite. Options default to out-of-order application of missing migrations,
@@ -74,41 +113,21 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 	if err != nil {
 		return err
 	}
-	switch r.dialect.Engine {
-	case database.EnginePostgres:
-		if r.db.Stats().MaxOpenConnections == 1 {
-			return errors.New("migration pool requires at least two connections")
-		}
-		owned, err := (PostgresLocker{DB: r.db}).Acquire(ctx, r.opts.lockKey)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			returned = errors.Join(returned, owned.Release(cleanup))
-		}()
+	owned, err := AcquireDeploymentLock(ctx, r.db, r.dialect, r.opts.lockKey)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		returned = errors.Join(returned, owned.Release(cleanup))
+	}()
+	if r.dialect.Engine == database.EnginePostgres {
 		for _, schema := range r.schemas() {
 			if _, err = owned.(*sessionLock).conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+r.dialect.Identifier(schema)); err != nil {
 				return err
 			}
 		}
-	case database.EngineMySQL:
-		if r.db.Stats().MaxOpenConnections == 1 {
-			return errors.New("migration pool requires at least two connections")
-		}
-		owned, err := (MySQLLocker{DB: r.db}).Acquire(ctx, r.opts.lockKey)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			returned = errors.Join(returned, owned.Release(cleanup))
-		}()
-	case database.EngineSQLite:
-		sqliteMigrationMu.Lock()
-		defer sqliteMigrationMu.Unlock()
 	}
 
 	digests, err := checksumsForBundle(files)

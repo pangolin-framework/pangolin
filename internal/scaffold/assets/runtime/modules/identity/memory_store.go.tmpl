@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
 )
 
 type accountKey struct {
@@ -26,6 +28,7 @@ type recoveryRecord struct {
 // MemoryStore is a concurrency-safe in-memory implementation of Store for
 // tests and lightweight single-process deployments.
 type MemoryStore struct {
+	exact         bool
 	mu            sync.RWMutex
 	accounts      map[accountKey]Account
 	uniqueScopes  map[accountKey]string
@@ -41,7 +44,16 @@ type MemoryStore struct {
 
 // NewMemoryStore creates an empty in-memory identity Store.
 func NewMemoryStore() *MemoryStore {
+	return NewMemoryStoreWithUsernameCase(false)
+}
+
+// CaseSensitiveUsername reports the comparison mode fixed at construction.
+func (m *MemoryStore) CaseSensitiveUsername() bool { return m.exact }
+
+// NewMemoryStoreWithUsernameCase creates a store with the specified name comparison mode.
+func NewMemoryStoreWithUsernameCase(exact bool) *MemoryStore {
 	return &MemoryStore{
+		exact:         exact,
 		accounts:      map[accountKey]Account{},
 		uniqueScopes:  map[accountKey]string{},
 		emailIndex:    map[uniqueKey]accountKey{},
@@ -57,9 +69,13 @@ func NewMemoryStore() *MemoryStore {
 func (m *MemoryStore) CreateAccount(_ context.Context, acc Account, uniqueScope string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	acc.Username = strings.TrimSpace(acc.Username)
+	if !names.Valid(acc.Username) {
+		return ErrInvalid
+	}
 	ak := accountKey{tenantID: acc.TenantID, accountID: acc.ID}
 	emailNorm := strings.ToLower(strings.TrimSpace(acc.Email))
-	uk := uniqueKey{scope: uniqueScope, value: strings.ToLower(acc.Username)}
+	uk := uniqueKey{scope: uniqueScope, value: names.Key(acc.Username, m.exact)}
 	if _, exists := m.accounts[ak]; exists {
 		return ErrConflict
 	}
@@ -94,7 +110,7 @@ func (m *MemoryStore) GetAccount(_ context.Context, tenantID, accountID string) 
 func (m *MemoryStore) FindAccountByIdentifier(_ context.Context, tenantID, identifier string) (Account, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	norm := strings.ToLower(strings.TrimSpace(identifier))
+	norm := names.Key(identifier, m.exact)
 	if norm == "" {
 		return Account{}, ErrNotFound
 	}
@@ -104,10 +120,10 @@ func (m *MemoryStore) FindAccountByIdentifier(_ context.Context, tenantID, ident
 			continue
 		}
 		if isEmail {
-			if strings.ToLower(acc.Email) == norm {
+			if names.Key(acc.Email, false) == norm {
 				return acc, nil
 			}
-		} else if strings.ToLower(acc.Username) == norm {
+		} else if names.Key(acc.Username, m.exact) == norm {
 			return acc, nil
 		}
 	}
@@ -224,7 +240,7 @@ func (m *MemoryStore) DeleteAccount(_ context.Context, tenantID, accountID strin
 	if oldEmail := strings.ToLower(strings.TrimSpace(acc.Email)); oldEmail != "" {
 		delete(m.emailIndex, uniqueKey{scope: scopeKey, value: oldEmail})
 	}
-	delete(m.usernameIndex, uniqueKey{scope: scopeKey, value: strings.ToLower(acc.Username)})
+	delete(m.usernameIndex, uniqueKey{scope: scopeKey, value: names.Key(acc.Username, m.exact)})
 	delete(m.accounts, ak)
 	delete(m.uniqueScopes, ak)
 	delete(m.recovery, ak)

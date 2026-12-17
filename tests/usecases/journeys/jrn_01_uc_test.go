@@ -110,7 +110,10 @@ func TestUC_JRN_01_SaaSOnboardingEndToEnd(t *testing.T) {
 		}
 		orgProv, _ := organization.NewProvider(orgStore)
 
-		idStore, _ := identitydb.NewStore(env.AppDB, env.Dialect)
+		idStore, storeErr := identitydb.NewStore(env.AppDB, env.Dialect)
+		if storeErr != nil {
+			t.Fatal(storeErr)
+		}
 		jwtKey, _ := keyring.GenerateKey(keyring.PurposeJWTSigning, keyring.AlgEd25519, clk.Now())
 		krSt, _ := keyring.NewMemoryStore(jwtKey)
 		kr, _ := keyring.NewManager(krSt)

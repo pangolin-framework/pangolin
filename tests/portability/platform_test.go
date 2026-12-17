@@ -205,6 +205,8 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		t.Fatalf("[%s] migration.CheckModulesCompatibility: %v", h.Name, err)
 	}
 
+	t.Run("UsernameCase", func(t *testing.T) { testUsernameCase(t, h, dialect) })
+
 	// Seed tenant memberships and tenant scope catalog row using dialect-neutral SQL.
 	tenantID := "t-port"
 	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}

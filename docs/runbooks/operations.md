@@ -25,3 +25,21 @@ Readiness 先撤回，再停止 HTTP 接入與 Worker 認領；Drain 已接入�
 監測定期讀取 Outbox／Inbox／Jobs Stats，記錄 count、oldest age、dead、retry 與 pool saturation；`Telemetry.Queue` 以部署閾值告警。Metrics 不放 tenant／org／principal label；詳查使用帶安全 ID 的 logs／trace／必要 Audit。Sampling 與 trace／log retention 在應用 SDK／collector 部署中明示，Telemetry 故障不改寫已確認 Commit。
 
 演練在專用環境停止 Broker 至工作達重試／容量上限，再恢復、授權 replay、排空並核對無遺失及 owner 不變。保存 lag／pool／heap／retry／drain 曲線；以實際停機時間至最後對帳完成量測 RTO。備份須包含 DB、schema 與可靠 Broker 狀態，以還原後獨立對帳量測 RPO／RTO，未測得生產還原結果前不承諾零損失。
+
+## Identity 使用者名稱大小寫切換
+
+### 升級與預檢
+
+1. 以備份做還原演練，保存來源版本、校驗值、帳號數、範圍、關聯資料及容量基線。在隔離副本量測耗時、記憶體與交易空間。停止所有 API、Worker、排程、舊工具、直連讀寫與自動重啟。等候在途工作完成。切換期間禁止混用不同版本或設定。
+2. 用部署身分套用完整 `identity` migration，含 `4930002_identity_username_policy.sql`。既有及空資料庫均初始化為 false、generation 1。保留 `(unique_scope, username_norm)`。用同一來源及版本表執行 `CheckModulesCompatibility`。MySQL 若建表後中斷，先核對表結構及 ledger，再重跑未完成的 Apply。已套用後缺列不得手動猜測補值。
+3. 使用可檢視全體帳號的權威連線，禁止租戶過濾或唯讀副本。PostgreSQL 的 pangolin_app、pangolin_worker 僅獲此設定表的 SELECT。MySQL 另以表級權限限制執行身分，移除任何涵蓋設定表的廣泛寫權。SQLite 需限制檔案與程序存取。設定檢查無法隔離已運行的舊服務。
+4. 以 [Identity 部署 API](../../modules/identity/database/README.md) 的 `InspectUsernameCase` 指定現有唯一範圍與目標模式。先確認無錯誤，再確認 `CanApply()`。以範圍和目標鍵偵測衝突，包含停權、待審、拒絕及外部帳號。報告有截斷標記時分次處置並重跑。僅限受權人員檢視 Issues。一般日誌只保留操作者、操作識別、模式、世代、統計和結果，不輸出帳號、憑證或原始資料庫錯誤。
+5. 以相同 options 和此次 `Source` 執行 `MigrateUsernameCase`。既有庫即使沒有大寫名稱，也必須顯式切換。不得用 SQL LOWER 批次取代 Go 演算法。不可自動改名、刪除、忽略或合併碰撞帳號。上限為預設十萬筆、識別資料 64 MiB、單次十分鐘；超量需先評估空間與停機時段。變更 `MaxAccounts`、`MaxBytes` 後須重新預檢。
+
+### 放行與復原
+
+從獨立連線核對 `Source == 原報告.Target`、`CanApply()`、`Changed == 0`、原帳號數、逐筆 ID、範圍、拼法、版本、狀態、雜湊與 Session／Refresh／TOTP／OIDC 關聯。在所有實例設定相同模式，確認 Ready、正確拼法登入、錯誤拼法拒絕與 Email 登入後再放行。啟用後通知使用者以原始大小寫登入。
+
+- 提交前故障、鎖逾時、世代過期或唯一鍵衝突時，核對原世代和全部原鍵後再重新預檢。任何疑點保持停機。
+- `Unknown` 或遺失提交回應時先確認原交易已結束。完整符合目標才確認完成。完整符合來源並確認未提交才可重新執行。世代或鍵不一致時使用備份人工復原。若 `Committed` 為 true 且有清理或對帳錯誤，禁止重送。
+- 退版也需先停止所有讀寫方，使用新版工具以 false 重新預檢、反向切換及對帳。若已有大小寫變體，交由資料擁有者處置後重驗。保留設定表，確認舊執行檔的版本相容窗口後才可恢復服務。

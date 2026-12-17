@@ -164,6 +164,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | Use Case、Domain、HTTP 與錯誤 | `application`、`domain`、`transport/http`、`kernel/errors` | §1、§3、§4、§5.6 |
 | 工作單元、Repository、SQL、遷移 | `persistence/uow`、中立 `persistence/database`、各引擎 Adapter `persistence/{postgres,mysql,sqlite}`、`persistence/migration` | §5、§8；跨引擎補正見 ADR14 |
 | 身分、Permission、Tenant、Scope | `security/*`、`tenancy` | §7.1–§7.5、§7.7、§7.9–§7.10 |
+| 帳號、登入與使用者名稱大小寫 | `modules/identity`、`modules/identity/database` | §7.4、§8.4；CaseSensitiveUsername 預設 false，離線切換與對帳見[運維手冊](docs/runbooks/operations.md) |
 | Enterprise／Organization／Membership | `modules/organization` | §7.6–§7.12 |
 | Local／Integration Event、Outbox／Inbox | `events/local`、`events/distributed`、`events/outbox`、`events/inbox` | §6 |
 | 必要稽核與安全事件 | `platform/audit` | §9.1；必要稽核同業務交易，失敗安全事件走獨立日誌 |

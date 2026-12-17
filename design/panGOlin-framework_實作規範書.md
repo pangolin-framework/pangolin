@@ -933,6 +933,8 @@ WITH CHECK (
 
 ### 7.4 Authentication / Authorization
 
+**選用 Identity 帳號。** `CaseSensitiveUsername` 預設 false，在同一帳號儲存區固定。一般名稱去除頭尾空白，保留拼法，唯一鍵與查找鍵一律取 Go `strings.ToLower`（false）或原拼法（true）。含 @ 的登入識別字只走現行 Email 鍵，Email 型名稱維持小寫鍵。唯一範圍、租戶及 OIDC subject 不變。Store 和 Service 模式不一致或啟用時 Store 未宣告能力即拒絕啟動。
+
 - Authentication：OIDC/OAuth 2.0 JWT 驗證 Issuer、Audience、Expiry、Signature、JWKS Rotation；拒絕無法確認演算法與來源的 Token。
 - JWKS Key Cache：驗證器快取一組已取得且可用於驗證的 key set，快取擁有有界 TTL、每次取用 fetch Timeout（含每個等待者的個別取消語意）、取用 cooldown 與 key 數量／回應大小上限；快取鎖在進行網路取用時不得全程持有。Refresh（缺失 kid 或快取過期）必須單一併發合併且允許任一等待者取消而不觸發重複取用。快取過期且端點不可用時必須 fail closed；過期快取不視為可用驗證材料。回應缺 key、為 null 或非陣列視為格式錯誤並保留未過期快照；明確的空 key 陣列在允許的 refresh 中代表撤回。同一 kid 的簽章輪換在 TTL 到期後可觀察；快取僅管理簽章驗證材料，不得取代、繞過或改變既有的 Tenant／Scope Permission 判斷。預設值（TTL 5m、cooldown 5s、fetch timeout 5s、32 keys、64 KiB 上限）記錄於 `security/authn` README 並由該 package 為唯一擁有者。此段釐清 SEC-001 與 A12 的既驗證行為，不新增需求 ID 或版本變更。
 - Authorization：`Principal`、Permission、Role、Resource Policy 三種判斷；**預設拒絕**，且所有敏感 Use Case 除 Transport 外仍應明確授權。
@@ -1238,6 +1240,8 @@ Outbox Worker 查詢需處理 `processing` 已過期的 Lease，並以每次認�
 <a id="s-8.4"></a>
 
 ### 8.4 Migration 政策
+
+Identity 部署以單列模式與遞增世代識別鍵演算法。初始為不區分、世代 1。啟動僅唯讀核對，缺失、損壞或設定不符不得 Ready。雙向切換先停止所有帳號讀寫方，部署端逐範圍預檢及重新驗證，衝突或漂移整批拒絕。模式、世代和 username_norm 在同一交易更新。禁止自動合併、改名、跳過或混用舊執行個體。提交不明先離線對帳。
 
 M0 固定部署 Port 於 `persistence/migration/contracts.go`：Runner.Apply／CheckCompatibility、Locker.Acquire／Lock.Release；全模組同一 DB 使用 session advisory LockKey `0x70616e676f6c696e`，版本表為 `pangolin.goose_db_version`。Goose v3.30.0 以 PostgresSessionLocker 的 WithLockID 綁定該鍵，Acquire／Release 使用同一獨占連線；失敗不能交還仍可能持鎖的連線到 Pool。這些 Port 只用於部署，不暴露給業務 Repository 或 UOW callback。DATA-002／A59 的正式 Adapter 與 migration 驗收仍按里程碑交付。
 
@@ -1628,6 +1632,8 @@ CI 量測順序：
 <a id="s-13.6"></a>
 
 ### 13.6 案例子情境與證據索引
+
+Identity 增量由 SEC-001（A12）驗證登入與名稱隔離，DATA-002（A59）驗證模式一致、三庫雙向升級、競爭、回滾與對帳。測試入口見里程碑的 Identity 增量映射。
 
 A01–A95 是穩定案例群組 ID。每列含多個刺激／邊界時拆成具名 subtests，例如 A76/required-switch、A76/requires-new-switch；群組只有全部適用子情境通過才算通過，不能選一個 happy path 代表整列。每個 Profile manifest 列出需求 ID、案例／subtest、適用理由、狀態、證據檔及來源 commit。N/A 僅依 §13.4 的適用邊界，不用來隱藏未實作。
 

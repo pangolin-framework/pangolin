@@ -14,6 +14,7 @@ import (
 	"time"
 
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
@@ -51,6 +52,7 @@ type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
 	writeMu sync.Mutex
+	policy  UsernamePolicy
 }
 
 func (s *Store) lockSQLiteWrite(d dbport.Dialect) func() {
@@ -61,12 +63,9 @@ func (s *Store) lockSQLiteWrite(d dbport.Dialect) func() {
 	return s.writeMu.Unlock
 }
 
-// NewStore validates db and constructs a persistent identity Store.
+// NewStore opens a migrated store in the default case-insensitive mode.
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
-	if db == nil {
-		return nil, fmt.Errorf("%w: nil *sql.DB", modid.ErrInvalid)
-	}
-	return &Store{DB: db, Dialect: dialect.Effective()}, nil
+	return NewStoreWithUsernameCase(context.Background(), db, dialect, false)
 }
 
 type sqlRows interface {
@@ -234,13 +233,20 @@ func (s *Store) CreateAccount(ctx context.Context, acc modid.Account, uniqueScop
 		return err
 	}
 	d := s.Dialect.Effective()
+	if s.policy.Generation == 0 {
+		return modid.ErrUsernamePolicyInvalid
+	}
+	acc.Username = strings.TrimSpace(acc.Username)
+	if !names.Valid(acc.Username) {
+		return modid.ErrInvalid
+	}
 	insSQL := fmt.Sprintf(
 		"INSERT INTO %s(id, tenant_id, unique_scope, username, username_norm, email, email_norm, display_name, state, password_hash, revision, totp_enabled, totp_secret_enc, pending_totp_secret_enc, last_totp_step, created_at, updated_at) VALUES(%s)",
 		s.accountsTable(), d.Placeholders(1, 17),
 	)
 	_, err = exec.exec(ctx, insSQL,
 		acc.ID, acc.TenantID, uniqueScope,
-		acc.Username, strings.ToLower(acc.Username),
+		acc.Username, names.Key(acc.Username, s.policy.CaseSensitiveUsername),
 		acc.Email, nullableEmailNorm(acc.Email),
 		acc.DisplayName, string(acc.State), acc.PasswordHash,
 		acc.Revision, boolParam(d, acc.TOTPEnabled), acc.TOTPSecretEnc, acc.PendingTOTPSecretEnc, acc.LastTOTPStep,
@@ -274,7 +280,10 @@ func (s *Store) FindAccountByIdentifier(ctx context.Context, tenantID, identifie
 		return modid.Account{}, err
 	}
 	d := s.Dialect.Effective()
-	norm := strings.ToLower(strings.TrimSpace(identifier))
+	if s.policy.Generation == 0 {
+		return modid.Account{}, modid.ErrUsernamePolicyInvalid
+	}
+	norm := names.Key(identifier, s.policy.CaseSensitiveUsername)
 	if norm == "" {
 		return modid.Account{}, modid.ErrNotFound
 	}

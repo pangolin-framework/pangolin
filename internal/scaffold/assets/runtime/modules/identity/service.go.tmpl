@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -17,14 +19,16 @@ import (
 
 // Config configures the identity Service.
 type Config struct {
-	Store              Store
-	KeyRing            keyring.KeyRing
-	Encryptor          keyring.EnvelopeEncryptor
-	Issuer             string
-	Audience           string
-	Uniqueness         UniquenessMode
-	AllowOptionalEmail bool
-	RequireApproval    bool
+	Store      Store
+	KeyRing    keyring.KeyRing
+	Encryptor  keyring.EnvelopeEncryptor
+	Issuer     string
+	Audience   string
+	Uniqueness UniquenessMode
+	// CaseSensitiveUsername must match the Store. It never changes email lookup.
+	CaseSensitiveUsername bool
+	AllowOptionalEmail    bool
+	RequireApproval       bool
 	// RequireTOTP optionally enforces TOTP for a tenant (returns true when MFA is mandatory).
 	RequireTOTP func(ctx context.Context, tenantID string) bool
 	AccessTTL   time.Duration
@@ -106,8 +110,13 @@ type StoreConfig struct {
 
 // NewService validates cfg and constructs an identity Service.
 func NewService(cfg Config) (*Service, error) {
-	if cfg.Store == nil || cfg.KeyRing == nil || strings.TrimSpace(cfg.Issuer) == "" || strings.TrimSpace(cfg.Audience) == "" {
+	storeValue := reflect.ValueOf(cfg.Store)
+	if !storeValue.IsValid() || (storeValue.Kind() == reflect.Pointer && storeValue.IsNil()) || cfg.KeyRing == nil || strings.TrimSpace(cfg.Issuer) == "" || strings.TrimSpace(cfg.Audience) == "" {
 		return nil, fmt.Errorf("%w: store, keyring, issuer, and audience are required", ErrInvalid)
+	}
+	provider, supportsCase := cfg.Store.(UsernameCaseProvider)
+	if (supportsCase && provider.CaseSensitiveUsername()) != cfg.CaseSensitiveUsername {
+		return nil, ErrUsernamePolicyMismatch
 	}
 	if cfg.Uniqueness == "" {
 		cfg.Uniqueness = UniquenessPerTenant
@@ -387,7 +396,7 @@ func validateEmailAndUsername(rawEmail, rawUsername string, allowOptionalEmail b
 			return "", "", fmt.Errorf("%w: invalid email", ErrInvalid)
 		}
 		username := strings.TrimSpace(rawUsername)
-		if username == "" || len(username) > 255 || strings.ContainsAny(username, "\r\n") || strings.Contains(username, "@") {
+		if !names.Valid(username) || strings.Contains(username, "@") {
 			return "", "", fmt.Errorf("%w: invalid username", ErrInvalid)
 		}
 		return "", username, nil
@@ -400,7 +409,7 @@ func validateEmailAndUsername(rawEmail, rawUsername string, allowOptionalEmail b
 	if username == "" {
 		username = email
 	}
-	if len(username) > 255 || strings.ContainsAny(username, "\r\n") {
+	if !names.Valid(username) {
 		return "", "", fmt.Errorf("%w: invalid username", ErrInvalid)
 	}
 	if strings.Contains(username, "@") && !strings.EqualFold(username, email) {

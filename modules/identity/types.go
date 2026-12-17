@@ -12,16 +12,18 @@ import (
 )
 
 var (
-	ErrInvalid            = errors.New("IDENTITY_INVALID")
-	ErrNotFound           = errors.New("IDENTITY_NOT_FOUND")
-	ErrConflict           = errors.New("IDENTITY_CONFLICT")
-	ErrInvalidCredentials = errors.New("IDENTITY_INVALID_CREDENTIALS")
-	ErrAccountPending     = errors.New("IDENTITY_ACCOUNT_PENDING")
-	ErrAccountSuspended   = errors.New("IDENTITY_ACCOUNT_SUSPENDED")
-	ErrTOTPRequired       = errors.New("IDENTITY_TOTP_REQUIRED")
-	ErrInvalidTOTP        = errors.New("IDENTITY_INVALID_TOTP")
-	ErrRefreshReplay      = errors.New("IDENTITY_REFRESH_REPLAY_DETECTED")
-	ErrSessionRevoked     = errors.New("IDENTITY_SESSION_REVOKED")
+	ErrUsernamePolicyMismatch = errors.New("IDENTITY_USERNAME_POLICY_MISMATCH")
+	ErrUsernamePolicyInvalid  = errors.New("IDENTITY_USERNAME_POLICY_INVALID")
+	ErrInvalid                = errors.New("IDENTITY_INVALID")
+	ErrNotFound               = errors.New("IDENTITY_NOT_FOUND")
+	ErrConflict               = errors.New("IDENTITY_CONFLICT")
+	ErrInvalidCredentials     = errors.New("IDENTITY_INVALID_CREDENTIALS")
+	ErrAccountPending         = errors.New("IDENTITY_ACCOUNT_PENDING")
+	ErrAccountSuspended       = errors.New("IDENTITY_ACCOUNT_SUSPENDED")
+	ErrTOTPRequired           = errors.New("IDENTITY_TOTP_REQUIRED")
+	ErrInvalidTOTP            = errors.New("IDENTITY_INVALID_TOTP")
+	ErrRefreshReplay          = errors.New("IDENTITY_REFRESH_REPLAY_DETECTED")
+	ErrSessionRevoked         = errors.New("IDENTITY_SESSION_REVOKED")
 )
 
 // Permission codes declared by modules/identity.
@@ -155,6 +157,12 @@ type SecurityEvent struct {
 	ClientIP  string    `json:"client_ip,omitempty"`
 	Details   string    `json:"details,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// UsernameCaseProvider advertises the fixed comparison mode of a Store.
+// Custom stores without this capability support only the default mode.
+type UsernameCaseProvider interface {
+	CaseSensitiveUsername() bool
 }
 
 // Store is the driver-neutral persistence Port for modules/identity.

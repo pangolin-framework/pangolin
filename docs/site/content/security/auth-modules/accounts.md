@@ -33,7 +33,7 @@ description: 一步步組裝 panGOlin 的 modules/identity 模組：資料庫遷
 
 ---
 
-## 步驟 1：套用跨三資料庫遷移（`4400001_identity.sql`）與宣告權限
+## 步驟 1：套用跨三資料庫遷移（`4400001…4930002`）與宣告權限
 
 在你的部署遷移清單加入 `iddb.MigrationsFor(dialect.Engine)`，並在 `policy.NewRegistry` 註冊 `modid.RegisterPermissions`（會宣告 `identity.accounts.read`、`identity.accounts.manage`、`identity.impersonate` 三個權限碼）：
 
@@ -53,7 +53,7 @@ import (
 )
 
 func bootstrapIdentitySchemaAndPerms(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
-	// 1. 套用 4400001_identity.sql（自動依 dialect.Engine 挑選 PostgreSQL / MySQL / SQLite DDL）
+	// 1. 套用 4400001…4930002（自動依 dialect.Engine 挑選 PostgreSQL / MySQL / SQLite DDL）
 	sources := migration.JoinFS(map[string]fs.FS{
 		"identity": iddb.MigrationsFor(dialect.Engine),
 	})
@@ -166,6 +166,60 @@ func wireIdentityModule(
 	return svc, pipe, handler, nil
 }
 ```
+
+---
+
+## 使用者名稱需要區分大小寫時
+
+:::tip[New in v0.9.0]
+預設 `Alice` 和 `alice` 指向同一個帳號。啟用 `CaseSensitiveUsername` 後可以分別註冊。若只註冊了 `Alice`，輸入 `alice` 就會登入失敗。Email 登入仍不分大小寫。
+:::
+
+先備份資料並停止所有 API、Worker 與其他帳號讀寫程序。用步驟 1 的部署連線套用完整遷移，包含 `4930002_identity_username_policy.sql`。新庫與升級後的舊庫皆從 false 開始。若要保留預設模式，可直接沿用步驟 2 的建構子。
+
+在應用程式的 Go module 內，把以下兩個函式分別放在部署工具與啟動程式。離線時以具有全庫權限的連線呼叫 `switchOffline(ctx, adminDB, dialect, modid.UniquenessPerTenant, true)`。原本採全域唯一的應用請傳 `modid.UniquenessGlobal`。
+
+```go
+package main
+
+import (
+    "context"
+    "database/sql"
+    "fmt"
+
+    modid "github.com/pangolin-framework/pangolin/modules/identity"
+    iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+    dbport "github.com/pangolin-framework/pangolin/persistence/database"
+)
+
+func switchOffline(ctx context.Context, admin *sql.DB, d dbport.Dialect,
+    scope modid.UniquenessMode, exact bool) (iddb.UsernameCaseReport, error) {
+    opts := iddb.UsernameCaseOptions{Uniqueness: scope, CaseSensitiveUsername: exact}
+    pre, err := iddb.InspectUsernameCase(ctx, admin, d, opts)
+    if err != nil {
+        return pre, err
+    }
+    if !pre.CanApply() {
+        return pre, fmt.Errorf("invalid accounts=%d, collision groups=%d",
+            pre.Invalid, pre.ConflictGroups)
+    }
+    return iddb.MigrateUsernameCase(ctx, admin, d, opts, pre.Source)
+}
+
+func openIdentity(ctx context.Context, pool *sql.DB, d dbport.Dialect,
+    cfg modid.Config) (*modid.Service, error) {
+    store, err := iddb.NewStoreWithUsernameCase(ctx, pool, d, cfg.CaseSensitiveUsername)
+    if err != nil {
+        return nil, err
+    }
+    cfg.Store = store
+    return modid.NewService(cfg)
+}
+```
+
+成功切換後世代增加 1，`Updated` 是變更的帳號數。若已在目標模式，世代不變。先對帳，再讓所有實例使用步驟 2 的設定，加入 `CaseSensitiveUsername: true` 並用 `openIdentity` 建立服務。設定不一致會拒絕啟動。記憶體測試請搭配 `modid.NewMemoryStoreWithUsernameCase(true)`。
+
+切回 false 前先用 `InspectUsernameCase` 預檢，解決同一唯一範圍的大小寫撞名。若 `Unknown` 為 true 或已提交卻收到錯誤，保持停機，從權威庫重查世代與全部鍵，禁止直接重試。僅讓維運人員查看 `Issues`。
 
 ---
 

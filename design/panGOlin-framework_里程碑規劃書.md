@@ -485,3 +485,7 @@ Core／Scope Port 先固定再分工；治理資料與業務資料的交界由 A
 **Exit** [M7 符合性矩陣](panGOlin-framework_實作規範書.md#s-13-realtime) 全部適用情境通過，三組 Profile 與同來源報告齊備。報告保存工具與依賴版本、授權檢查、完整命令、原始 coverage 計數及實跑結果。
 
 **Gate** Windows／Linux 同來源的累積 Gate 通過，含 Linux race 與 D1–D5、Root／DI、兩種 CLI 生成 Profile 的適用回歸。依 §8 保存發布及復原證據後才更新狀態。
+
+## Identity 使用者名稱策略增量（0.9.0-dev）
+
+In progress。沿用 SEC-001／A12 和 DATA-002／A59 的交付責任，增量驗收由 modules/identity、modules/identity/database、modules/identity/http、modules/identity/oidc 及 tests/portability 的 UsernameCase 情境承擔。需同版三庫、歷史升級、併發、遷移復原及發布 Gate 證據。

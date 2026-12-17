@@ -205,6 +205,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_identity_sessions",
 			"pangolin_identity_totp_recovery_codes",
 			"pangolin_identity_accounts",
+			"pangolin_identity_username_policy",
 			"pangolin_settings_entries",
 			"pangolin_settings_meta",
 			"pangolin_security_role_origin_locks",

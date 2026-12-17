@@ -61,7 +61,10 @@ func TestUC_AK_07_CreatorBoundResourcePolicyOwnershipAndAllowlist(t *testing.T) 
 		akStore, _ := apikeydb.NewStore(env.AppDB, env.Dialect)
 		polStore, _ := policydb.NewStore(env.AppDB, env.Dialect)
 		polStore.Clock = clk
-		idStore, _ := identitydb.NewStore(env.AppDB, env.Dialect)
+		idStore, storeErr := identitydb.NewStore(env.AppDB, env.Dialect)
+		if storeErr != nil {
+			t.Fatal(storeErr)
+		}
 		krStore, _ := keyring.NewMemoryStore()
 		krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
 			keyring.PurposeJWTSigning: keyring.AlgEd25519,
@@ -238,7 +241,10 @@ func TestUC_AK_08_AsyncWorkerCredentialRevalidationAndAuditRedaction(t *testing.
 	akStore, _ := apikeydb.NewStore(env.AppDB, env.Dialect)
 	polStore, _ := policydb.NewStore(env.AppDB, env.Dialect)
 	polStore.Clock = clk
-	idStore, _ := identitydb.NewStore(env.AppDB, env.Dialect)
+	idStore, storeErr := identitydb.NewStore(env.AppDB, env.Dialect)
+	if storeErr != nil {
+		t.Fatal(storeErr)
+	}
 	krStore, _ := keyring.NewMemoryStore()
 	krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
 		keyring.PurposeJWTSigning: keyring.AlgEd25519,

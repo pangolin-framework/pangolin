@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -50,57 +51,28 @@ func TestSQLiteUpgradeToV070OptionalEmailPreservesFKData(t *testing.T) {
 		t.Fatalf("apply old migrations: %v", err)
 	}
 
-	store, err := iddb.NewStore(res.Pool(), res.Dialect())
-	if err != nil {
-		t.Fatal(err)
+	if _, err := iddb.NewStore(res.Pool(), res.Dialect()); !errors.Is(err, modid.ErrUsernamePolicyInvalid) {
+		t.Fatalf("legacy schema allowed: %v", err)
 	}
-	existing := modid.Account{
-		ID:           "usr-old",
-		TenantID:     "t1",
-		Username:     "legacy",
-		Email:        "legacy@example.com",
-		DisplayName:  "Legacy User",
-		State:        modid.StateActive,
-		PasswordHash: "hash",
-		Revision:     1,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	if err := store.CreateAccount(ctx, existing, "t1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetPendingTOTPSecret(ctx, "t1", existing.ID, "enc:secret", now); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.EnableTOTP(ctx, "t1", existing.ID, 10, []string{"rc-hash-1"}, now); err != nil {
-		t.Fatal(err)
-	}
-	sess := modid.Session{
-		ID:              "ses-old",
-		TenantID:        "t1",
-		AccountID:       existing.ID,
-		AccountRevision: 1,
-		TokenHash:       "tok-hash-old",
-		ExpiresAt:       now.Add(time.Hour),
-		CreatedAt:       now,
-		LastSeenAt:      now,
-	}
-	if err := store.CreateSession(ctx, sess); err != nil {
-		t.Fatal(err)
-	}
-	rt := modid.RefreshToken{
-		ID:              "rt-old",
-		FamilyID:        "fam-old",
-		TenantID:        "t1",
-		AccountID:       existing.ID,
-		SessionID:       sess.ID,
-		AccountRevision: 1,
-		TokenHash:       "rt-hash-old",
-		ExpiresAt:       now.Add(24 * time.Hour),
-		CreatedAt:       now,
-	}
-	if err := store.CreateRefreshToken(ctx, rt); err != nil {
-		t.Fatal(err)
+	// Seed the released schema before the policy table existed.
+	stamp := dbport.TimestampParam(res.Dialect(), now)
+	exp := dbport.TimestampParam(res.Dialect(), now.Add(time.Hour))
+	for _, q := range []string{
+		"INSERT INTO pangolin_identity_accounts(id,tenant_id,unique_scope,username,username_norm,email,email_norm,state,password_hash,revision,totp_enabled,totp_secret_enc,last_totp_step,created_at,updated_at) VALUES('usr-old','t1','t1','Legacy','legacy','legacy@example.com','legacy@example.com','active','hash',1,1,'enc:secret',10,?1,?1)",
+		"INSERT INTO pangolin_identity_totp_recovery_codes(tenant_id,account_id,code_hash) VALUES('t1','usr-old','rc-hash-1')",
+		"INSERT INTO pangolin_identity_sessions(id,tenant_id,account_id,token_hash,expires_at,created_at,last_seen_at) VALUES('ses-old','t1','usr-old','tok-hash-old',?2,?1,?1)",
+		"INSERT INTO pangolin_identity_refresh_tokens(id,family_id,tenant_id,account_id,session_id,token_hash,expires_at,created_at) VALUES('rt-old','fam-old','t1','usr-old','ses-old','rt-hash-old',?2,?1)",
+	} {
+		var args []any
+		if strings.Contains(q, "?1") {
+			args = append(args, stamp)
+		}
+		if strings.Contains(q, "?2") {
+			args = append(args, exp)
+		}
+		if _, err := res.Pool().ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// 2. Apply full migrations including 4910001_identity_optional_email.sql (SQLite 12-step rebuild).
@@ -117,17 +89,21 @@ func TestSQLiteUpgradeToV070OptionalEmailPreservesFKData(t *testing.T) {
 	if err := res.Pool().QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
 		t.Fatalf("PRAGMA foreign_keys after upgrade = (%d, %v), want 1", fk, err)
 	}
-	gotAcc, err := store.GetAccount(ctx, "t1", existing.ID)
+	store, err := iddb.NewStore(res.Pool(), res.Dialect())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAcc, err := store.GetAccount(ctx, "t1", "usr-old")
 	if err != nil || !gotAcc.TOTPEnabled || gotAcc.Email != "legacy@example.com" {
 		t.Fatalf("upgraded account = (%+v, %v)", gotAcc, err)
 	}
-	if _, err := store.GetSession(ctx, "t1", sess.ID); err != nil {
+	if _, err := store.GetSession(ctx, "t1", "ses-old"); err != nil {
 		t.Fatalf("existing session lost during table rebuild: %v", err)
 	}
-	if _, err := store.GetRefreshTokenByHash(ctx, rt.TokenHash); err != nil {
+	if _, err := store.GetRefreshTokenByHash(ctx, "rt-hash-old"); err != nil {
 		t.Fatalf("existing refresh token lost during table rebuild: %v", err)
 	}
-	consumed, err := store.ConsumeRecoveryCode(ctx, "t1", existing.ID, "rc-hash-1", now)
+	consumed, err := store.ConsumeRecoveryCode(ctx, "t1", "usr-old", "rc-hash-1", now)
 	if err != nil || !consumed {
 		t.Fatalf("existing recovery code lost during table rebuild: (%v, %v)", consumed, err)
 	}
@@ -199,6 +175,13 @@ func TestIdentityDatabaseStoreUOWAndNewMethodsCoverage(t *testing.T) {
 	// Exercise all multi-statement & new methods INSIDE a ReadWrite UOW (SQLite MaxOpen=1).
 	var sessID string
 	err = mgr.Within(bctx, uow.Options{Mode: uow.ReadWrite}, func(uctx context.Context) error {
+		o := iddb.UsernameCaseOptions{Uniqueness: modid.UniquenessPerTenant, CaseSensitiveUsername: true}
+		if _, e := iddb.InspectUsernameCase(uctx, res.Pool(), res.Dialect(), o); !errors.Is(e, modid.ErrInvalid) {
+			return errors.New("inspection accepted application UOW")
+		}
+		if _, e := iddb.MigrateUsernameCase(uctx, res.Pool(), res.Dialect(), o, iddb.UsernamePolicy{Generation: 1}); !errors.Is(e, modid.ErrInvalid) {
+			return errors.New("migration accepted application UOW")
+		}
 		acc := modid.Account{
 			ID: "u1", TenantID: "t1", Username: "u1", Email: "u1@example.com",
 			DisplayName: "U1", State: modid.StateActive, Revision: 1, CreatedAt: now, UpdatedAt: now,
