@@ -364,6 +364,9 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		}
 		r.active = false
 		v.active = false
+		if errors.Is(beginErr, ErrSQLiteWriterConflict) {
+			return fail(ErrSQLiteWriterConflict, id, NotStarted, beginErr)
+		}
 		return fail(errors.New("UOW_BEGIN_FAILED"), id, NotStarted, beginErr)
 	}
 	if work == nil || isNilTransaction(tx) {

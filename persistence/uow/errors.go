@@ -19,11 +19,12 @@ var (
 	// ErrSuspended is retained for source and error-code compatibility. Under
 	// the immutable Copy-on-Write ambient UOW model, RequiresNew no longer
 	// suspends or mutates the parent scope, so Manager does not emit this code.
-	ErrSuspended     = errors.New("UOW_SUSPENDED")
-	ErrBusy          = errors.New("UOW_BUSY")
-	ErrDepthExceeded = errors.New("UOW_DEPTH_EXCEEDED")
-	ErrRollbackOnly  = errors.New("UOW_ROLLBACK_ONLY")
-	ErrCommitUnknown = errors.New("UOW_COMMIT_UNKNOWN")
+	ErrSuspended            = errors.New("UOW_SUSPENDED")
+	ErrSQLiteWriterConflict = errors.New("UOW_SQLITE_WRITER_CONFLICT")
+	ErrBusy                 = errors.New("UOW_BUSY")
+	ErrDepthExceeded        = errors.New("UOW_DEPTH_EXCEEDED")
+	ErrRollbackOnly         = errors.New("UOW_ROLLBACK_ONLY")
+	ErrCommitUnknown        = errors.New("UOW_COMMIT_UNKNOWN")
 )
 
 type failure struct {

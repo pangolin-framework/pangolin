@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -49,7 +50,14 @@ type Config struct {
 
 const defaultFileMaxOpen = 4
 
-var activeWriteResourceVar = ambient.New[*Resource]()
+// A nested root may switch resources and then re-enter an ancestor.
+type writerLease struct {
+	resource *Resource
+	parent   *writerLease
+	released atomic.Bool
+}
+
+var activeWriteResourceVar = ambient.New[*writerLease]()
 
 // Resource is a real SQLite database resource on the neutral Port.
 type Resource struct {
@@ -176,11 +184,17 @@ func Open(c Config) (*Resource, error) {
 type writeLockTx struct {
 	inner uow.Transaction
 	sem   chan struct{}
+	lease *writerLease
 	once  sync.Once
 }
 
 func (t *writeLockTx) release() {
-	t.once.Do(func() { <-t.sem })
+	t.once.Do(func() {
+		if t.lease != nil {
+			t.lease.released.Store(true)
+		}
+		<-t.sem
+	})
 }
 
 func (t *writeLockTx) Prepare(ctx context.Context) error {
@@ -219,24 +233,31 @@ func (t *writeLockTx) CommitFailureOutcome(err error) uow.Outcome {
 }
 
 func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
-	if r.writeSem != nil && o.Mode == uow.ReadWrite {
-		if active, ok := activeWriteResourceVar.Current(ctx); !ok || active != r {
-			select {
-			case r.writeSem <- struct{}{}:
-			case <-ctx.Done():
-				return nil, nil, ctx.Err()
-			}
-			nextCtx, tx, err := r.resource.Begin(ctx, o)
-			if err != nil {
-				<-r.writeSem
-				return nil, nil, err
-			}
-			nextCtx = activeWriteResourceVar.With(nextCtx, r)
-			return nextCtx, &writeLockTx{inner: tx, sem: r.writeSem}, nil
+	if r.writeSem == nil || o.Mode != uow.ReadWrite {
+		return r.resource.Begin(ctx, o)
+	}
+	active, _ := activeWriteResourceVar.Current(ctx)
+	for a := active; a != nil; a = a.parent {
+		if a.resource == r && !a.released.Load() {
+			// The SQL adapter distinguishes an actual write from a
+			// reserved writer that has not executed a mutation yet.
+			return r.resource.Begin(ctx, o)
 		}
 	}
-	return r.resource.Begin(ctx, o)
+	select {
+	case r.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	nextCtx, tx, err := r.resource.Begin(ctx, o)
+	if err != nil {
+		<-r.writeSem
+		return nil, nil, err
+	}
+	lease := &writerLease{resource: r, parent: active}
+	return activeWriteResourceVar.With(nextCtx, lease), &writeLockTx{inner: tx, sem: r.writeSem, lease: lease}, nil
 }
+
 func (r *Resource) DatabaseKey() string                 { return r.resource.DatabaseKey() }
 func (r *Resource) RequiresTransaction() bool           { return r.resource.RequiresTransaction() }
 func (r *Resource) Capabilities() database.Capabilities { return r.resource.Capabilities() }
