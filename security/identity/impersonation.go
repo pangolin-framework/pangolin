@@ -62,7 +62,7 @@ func (i *Impersonator) Impersonate(ctx context.Context, req ImpersonationRequest
 		return nil, err
 	}
 	// Never allow nested/chained impersonation.
-	if IsImpersonating(ctx) {
+	if _, _, delegated := DelegatedKey(ctx); delegated || IsImpersonating(ctx) {
 		return nil, ErrImpersonationDenied
 	}
 	actor, _, ok := Identity(ctx)

@@ -17,6 +17,7 @@ import (
 	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -70,6 +71,7 @@ func (rec Recorder) Record(ctx context.Context, r Record) error {
 	if err != nil {
 		return err
 	}
+	attributeCredential(ctx, &r)
 	d := rec.Dialect.Effective()
 	if len(r.Extra.Keys()) == 0 {
 		query := fmt.Sprintf(
@@ -163,6 +165,7 @@ func (l *SecurityLog) Write(ctx context.Context, r Record) error {
 	if ctx == nil || l == nil || !valid(r) {
 		return ErrInvalid
 	}
+	attributeCredential(ctx, &r)
 	if len(r.Extra.Keys()) > 0 {
 		cleanExtra, _, err := prepareExtraProperties(r.Extra, extraGuardConfig{})
 		if err != nil {
@@ -207,5 +210,18 @@ func MigrationsFor(engine database.Engine) fs.FS {
 	default:
 		sub, _ := fs.Sub(Migrations, "migrations")
 		return sub
+	}
+}
+
+// delegated_key_id is reserved for verified, non-secret key attribution.
+func attributeCredential(ctx context.Context, r *Record) {
+	id, _, ok := identity.DelegatedKey(ctx)
+	if !ok && !r.Extra.Has("delegated_key_id") {
+		return
+	}
+	r.Extra = r.Extra.Clone()
+	r.Extra.Delete("delegated_key_id")
+	if ok {
+		r.Extra.Set("delegated_key_id", id)
 	}
 }

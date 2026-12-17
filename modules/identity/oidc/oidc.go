@@ -1414,7 +1414,7 @@ func (s *Service) CompleteUnboundBind(ctx context.Context, tenantID, linkTicket,
 	if ctx == nil || strings.TrimSpace(accountID) == "" {
 		return modid.AuthTokens{}, ErrInvalid
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return modid.AuthTokens{}, secid.ErrImpersonationDenied
 	}
 	b, ok := scope.Current(ctx)
@@ -1442,7 +1442,7 @@ func (s *Service) CompleteUnboundBindForAccount(ctx context.Context, req BindReq
 	if ctx == nil || strings.TrimSpace(req.TenantID) == "" || strings.TrimSpace(req.AccountID) == "" {
 		return modid.AuthTokens{}, ErrInvalid
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return modid.AuthTokens{}, secid.ErrImpersonationDenied
 	}
 	tenantID := strings.TrimSpace(req.TenantID)

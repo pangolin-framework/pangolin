@@ -840,7 +840,7 @@ func (s *Service) DeleteAccount(ctx context.Context, authz policy.Authorizer, ac
 	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return err
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return secid.ErrImpersonationDenied
 	}
 	if strings.TrimSpace(accountID) == "" {
@@ -872,7 +872,7 @@ func (s *Service) ResetPassword(ctx context.Context, authz policy.Authorizer, ac
 	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return Account{}, err
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return Account{}, secid.ErrImpersonationDenied
 	}
 	b, _ := scope.Current(ctx)
@@ -1159,7 +1159,7 @@ func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targ
 	if err := policy.Require(ctx, authz, s.permImpersonate(), nil); err != nil {
 		return "", err
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return "", secid.ErrImpersonationDenied
 	}
 	b, _ := scope.Current(ctx)

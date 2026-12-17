@@ -126,6 +126,18 @@ func NewHandler(opts Options) (http.Handler, error) {
 		}
 	}
 
+	// Self-service routes rely on direct ownership rather than a named
+	// permission. A creator-bound key must not acquire a user's login factors.
+	withSelf := func(fn func(http.ResponseWriter, *http.Request, scope.ScopeBinding)) http.HandlerFunc {
+		return withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+			if _, _, delegated := secid.DelegatedKey(r.Context()); delegated {
+				writeError(w, scope.ErrDenied)
+				return
+			}
+			fn(w, r, b)
+		})
+	}
+
 	// --- Public Auth Endpoints ---
 	mux.HandleFunc("POST /auth/register", func(w http.ResponseWriter, r *http.Request) {
 		var req modid.RegisterRequest
@@ -174,7 +186,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, tokens)
 	})
 
-	mux.HandleFunc("POST /auth/logout", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("POST /auth/logout", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		if secid.IsImpersonating(r.Context()) {
 			writeError(w, secid.ErrImpersonationDenied)
 			return
@@ -194,7 +206,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	// --- Self-Service Endpoints (/me) ---
-	mux.HandleFunc("GET /me", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("GET /me", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		acc, err := opts.Service.GetAccount(r.Context(), b.Ref.TenantID, b.Principal.ID)
 		if err != nil {
 			writeError(w, err)
@@ -203,7 +215,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, acc)
 	}))
 
-	mux.HandleFunc("POST /me/password", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("POST /me/password", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		if secid.IsImpersonating(r.Context()) {
 			writeError(w, secid.ErrImpersonationDenied)
 			return
@@ -225,7 +237,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, acc)
 	}))
 
-	mux.HandleFunc("GET /me/sessions", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("GET /me/sessions", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		limit, offset, err := parsePagination(r)
 		if err != nil {
 			writeError(w, err)
@@ -245,7 +257,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		})
 	}))
 
-	mux.HandleFunc("DELETE /me/sessions/{id}", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("DELETE /me/sessions/{id}", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		if secid.IsImpersonating(r.Context()) {
 			writeError(w, secid.ErrImpersonationDenied)
 			return
@@ -257,7 +269,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 	}))
 
-	mux.HandleFunc("POST /me/totp/enroll", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("POST /me/totp/enroll", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		if secid.IsImpersonating(r.Context()) {
 			writeError(w, secid.ErrImpersonationDenied)
 			return
@@ -270,7 +282,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, enr)
 	}))
 
-	mux.HandleFunc("POST /me/totp/confirm", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("POST /me/totp/confirm", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		if secid.IsImpersonating(r.Context()) {
 			writeError(w, secid.ErrImpersonationDenied)
 			return
@@ -290,7 +302,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 	}))
 
-	mux.HandleFunc("DELETE /me/totp", withScope(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
+	mux.HandleFunc("DELETE /me/totp", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
 		if secid.IsImpersonating(r.Context()) {
 			writeError(w, secid.ErrImpersonationDenied)
 			return

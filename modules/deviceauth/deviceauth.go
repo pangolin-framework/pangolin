@@ -265,7 +265,7 @@ func (s *Service) StartRegistration(ctx context.Context, req StartRegistrationRe
 // ApproveRegistration approves a pending registration inside the authenticated
 // user's trusted scope, checking the optional confirmation code and activating the device.
 func (s *Service) ApproveRegistration(ctx context.Context, authz policy.Authorizer, registrationID, confirmCode string) (Device, error) {
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return Device{}, secid.ErrImpersonationDenied
 	}
 	b, ok := scope.Current(ctx)
@@ -623,7 +623,7 @@ func (s *Service) Revoke(ctx context.Context, authz policy.Authorizer, deviceID 
 		if err := policy.Require(ctx, authz, PermissionManage, nil); err != nil {
 			return err
 		}
-	} else if secid.IsImpersonating(ctx) {
+	} else if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return secid.ErrImpersonationDenied
 	}
 	dev, err := s.cfg.Store.GetDevice(ctx, deviceID)

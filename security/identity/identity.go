@@ -17,6 +17,7 @@ import (
 )
 
 type identity struct {
+	delegation KeyDelegation
 	principal  scope.PrincipalRef
 	actor      *scope.PrincipalRef
 	tenant     string
@@ -80,7 +81,19 @@ func install(ctx context.Context, result Result) (context.Context, error) {
 		a := *result.Actor
 		actorCopy = &a
 	}
-	return identityVar.With(ctx, identity{
+	// A verifier that drops the key metadata must never turn an API key
+	// into an unrestricted user session.
+	if result.Method == MethodAPIKey && result.Principal.Kind == PrincipalUser && result.Delegation == nil {
+		return nil, ErrUnauthenticated
+	}
+	var key KeyDelegation
+	if result.Delegation != nil {
+		key = *result.Delegation
+		if result.Method != MethodAPIKey || result.Actor != nil || key.ID == "" || key.Check == nil || key.Scope.TenantID != result.Tenant || scope.Validate(key.Scope) != nil {
+			return nil, ErrUnauthenticated
+		}
+	}
+	return identityVar.With(ctx, identity{delegation: key,
 		principal:  result.Principal,
 		actor:      actorCopy,
 		tenant:     result.Tenant,
@@ -126,4 +139,23 @@ func complete(result Result) (Result, error) {
 // value cannot change what callers already received.
 func detach(c *Challenge) *Challenge {
 	return &Challenge{ID: c.ID, Reason: c.Reason, Methods: append([]string(nil), c.Methods...)}
+}
+
+// DelegatedKey reads the immutable, non-secret source of a creator identity.
+func DelegatedKey(ctx context.Context) (string, scope.ScopeRef, bool) {
+	v, ok := value(ctx)
+	return v.delegation.ID, v.delegation.Scope, ok && v.delegation.ID != ""
+}
+
+// CheckDelegation enforces credential limits in addition to user permissions.
+func CheckDelegation(ctx context.Context, permission string) error {
+	v, ok := value(ctx)
+	if !ok || v.delegation.ID == "" {
+		return nil
+	}
+	b, bound := scope.Current(ctx)
+	if !bound || b.Principal != v.principal || b.Ref != v.delegation.Scope || permission == "" {
+		return scope.ErrDenied
+	}
+	return v.delegation.Check(ctx, permission)
 }
