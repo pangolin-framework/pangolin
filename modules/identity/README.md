@@ -7,6 +7,12 @@ Optional account, login, stateful browser session, opaque refresh token rotation
 - **Persistence**: Driver-neutral `modules/identity/database` across PostgreSQL, MySQL, and SQLite (`4400001_identity.sql`).
 - **External OIDC Login**: Isolated in the independent Go sub-module `modules/identity/oidc`.
 
+## Atomic login issuance
+
+Password and external logins sign the access token before storing the session and initial refresh token. Custom `identity.Store` implementations must implement `CreateSessionWithRefreshToken` atomically. Decorators that intercept credential creation must wrap this method. Use `Session.ValidateInitialRefreshToken` to check tenant, account, revision, session and initial state. Two independent calls to `CreateSession` and `CreateRefreshToken` cannot provide this guarantee.
+
+The SQL store joins an active writable UOW or opens one short transaction when called outside a UOW. Return credentials to the client only after the outer UOW commits. The atomic pair excludes MFA consumption and security event delivery. No schema migration is required.
+
 ## Username comparison
 
 `Config.CaseSensitiveUsername` defaults to false. Configure the store and service from the same startup value. Use `NewMemoryStoreWithUsernameCase(true)` for an empty exact-case store or [open a migrated database](database/README.md). Existing constructors expect false. Prefer keyed Config literals. Custom stores and decorators must implement or forward `UsernameCaseProvider` to opt in. A mismatch returns `ErrUsernamePolicyMismatch` during construction.

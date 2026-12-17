@@ -576,10 +576,6 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		CreatedAt:       now,
 		LastSeenAt:      now,
 	}
-	if err := s.cfg.Store.CreateSession(ctx, sess); err != nil {
-		return AuthTokens{}, err
-	}
-
 	familyID, err := generateID("fam")
 	if err != nil {
 		return AuthTokens{}, err
@@ -603,10 +599,8 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		ExpiresAt:       now.Add(ttl.RefreshTTL),
 		CreatedAt:       now,
 	}
-	if err := s.cfg.Store.CreateRefreshToken(ctx, rt); err != nil {
-		return AuthTokens{}, err
-	}
 
+	// Finish all fallible token generation before opening the store transaction.
 	accessExp := now.Add(ttl.AccessTTL)
 	accessJWT, err := s.jwt.Sign(ctx, authn.TokenClaims{
 		Subject:         acc.ID,
@@ -618,6 +612,9 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		ExpiresAt:       accessExp.Unix(),
 	})
 	if err != nil {
+		return AuthTokens{}, err
+	}
+	if err := s.cfg.Store.CreateSessionWithRefreshToken(ctx, sess, rt); err != nil {
 		return AuthTokens{}, err
 	}
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "login.succeeded", clientIP, sess.ID)

@@ -353,15 +353,41 @@ func (m *MemoryStore) ConsumeRecoveryCode(_ context.Context, tenantID, accountID
 	return false, nil
 }
 
+// CreateSessionWithRefreshToken publishes both records under one lock.
+func (m *MemoryStore) CreateSessionWithRefreshToken(ctx context.Context, sess Session, rt RefreshToken) error {
+	if err := sess.ValidateInitialRefreshToken(rt); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, sessionExists := m.sessions[sess.ID]
+	_, sessionHashExists := m.sessionByHash[sess.TokenHash]
+	_, refreshExists := m.refresh[rt.ID]
+	_, refreshHashExists := m.refreshByHash[rt.TokenHash]
+	if sessionExists || sessionHashExists || refreshExists || refreshHashExists {
+		return ErrConflict
+	}
+	m.insertSessionLocked(sess)
+	m.insertRefreshLocked(rt)
+	return nil
+}
+
 func (m *MemoryStore) CreateSession(_ context.Context, sess Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.insertSessionLocked(sess)
+	return nil
+}
+
+func (m *MemoryStore) insertSessionLocked(sess Session) {
 	if sess.AccountRevision <= 0 {
 		sess.AccountRevision = 1
 	}
 	m.sessions[sess.ID] = sess
 	m.sessionByHash[sess.TokenHash] = sess.ID
-	return nil
 }
 
 func (m *MemoryStore) GetSession(_ context.Context, tenantID, sessionID string) (Session, error) {
@@ -446,12 +472,16 @@ func (m *MemoryStore) RevokeAllAccountSessions(_ context.Context, tenantID, acco
 func (m *MemoryStore) CreateRefreshToken(_ context.Context, rt RefreshToken) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.insertRefreshLocked(rt)
+	return nil
+}
+
+func (m *MemoryStore) insertRefreshLocked(rt RefreshToken) {
 	if rt.AccountRevision <= 0 {
 		rt.AccountRevision = 1
 	}
 	m.refresh[rt.ID] = rt
 	m.refreshByHash[rt.TokenHash] = rt.ID
-	return nil
 }
 
 func (m *MemoryStore) GetRefreshTokenByHash(_ context.Context, tokenHash string) (RefreshToken, error) {

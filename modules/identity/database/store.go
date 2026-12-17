@@ -689,11 +689,55 @@ func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error)
 	return sess, nil
 }
 
+// CreateSessionWithRefreshToken persists the initial login credentials as
+// one unit. Never retry against the pool after an ambient executor fails.
+func (s *Store) CreateSessionWithRefreshToken(ctx context.Context, sess modid.Session, rt modid.RefreshToken) (err error) {
+	if err = sess.ValidateInitialRefreshToken(rt); err != nil {
+		return err
+	}
+	exec, inUOW, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	insert := func(exec queryExec) error {
+		if e := s.insertSession(ctx, exec, sess); e != nil {
+			return e
+		}
+		return s.insertRefreshToken(ctx, exec, rt)
+	}
+	if inUOW {
+		if err = uow.Check(ctx, true); err != nil {
+			return err
+		}
+		// A driver may also report zero affected rows without a SQL error.
+		return uow.Fail(ctx, insert(exec))
+	}
+	defer s.lockSQLiteWrite(s.Dialect)()
+	//archguard:allow-raw-sql reason=infrastructure identity store atomic login issuance outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rollback := tx.Rollback(); rollback != nil && !errors.Is(rollback, sql.ErrTxDone) {
+			err = errors.Join(err, rollback)
+		}
+	}()
+	if err = insert(stdExec{db: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) CreateSession(ctx context.Context, sess modid.Session) error {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
+	return s.insertSession(ctx, exec, sess)
+}
+
+func (s *Store) insertSession(ctx context.Context, exec queryExec, sess modid.Session) error {
 	d := s.Dialect.Effective()
 	accRev := sess.AccountRevision
 	if accRev <= 0 {
@@ -703,13 +747,16 @@ func (s *Store) CreateSession(ctx context.Context, sess modid.Session) error {
 		"INSERT INTO %s(id, tenant_id, account_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, expires_at, created_at, last_seen_at) VALUES(%s)",
 		s.sessionsTable(), d.Placeholders(1, 12),
 	)
-	_, err = exec.exec(ctx, q,
+	n, err := exec.exec(ctx, q,
 		sess.ID, sess.TenantID, sess.AccountID, accRev, sess.TokenHash,
 		sess.ClientIP, sess.UserAgent, boolParam(d, sess.Revoked), boolParam(d, sess.MFAVerified),
 		dbport.TimestampParam(d, sess.ExpiresAt),
 		dbport.TimestampParam(d, sess.CreatedAt),
 		dbport.TimestampParam(d, sess.LastSeenAt),
 	)
+	if err == nil && n != 1 {
+		return modid.ErrConflict
+	}
 	return err
 }
 
@@ -874,6 +921,10 @@ func (s *Store) CreateRefreshToken(ctx context.Context, rt modid.RefreshToken) e
 	if err != nil {
 		return err
 	}
+	return s.insertRefreshToken(ctx, exec, rt)
+}
+
+func (s *Store) insertRefreshToken(ctx context.Context, exec queryExec, rt modid.RefreshToken) error {
 	d := s.Dialect.Effective()
 	accRev := rt.AccountRevision
 	if accRev <= 0 {
@@ -883,12 +934,15 @@ func (s *Store) CreateRefreshToken(ctx context.Context, rt modid.RefreshToken) e
 		"INSERT INTO %s(id, family_id, tenant_id, account_id, session_id, account_revision, token_hash, used_at, revoked, expires_at, created_at) VALUES(%s)",
 		s.refreshTable(), d.Placeholders(1, 11),
 	)
-	_, err = exec.exec(ctx, q,
+	n, err := exec.exec(ctx, q,
 		rt.ID, rt.FamilyID, rt.TenantID, rt.AccountID, rt.SessionID, accRev, rt.TokenHash,
 		nil, boolParam(d, rt.Revoked),
 		dbport.TimestampParam(d, rt.ExpiresAt),
 		dbport.TimestampParam(d, rt.CreatedAt),
 	)
+	if err == nil && n != 1 {
+		return modid.ErrConflict
+	}
 	return err
 }
 

@@ -165,6 +165,14 @@ func wireIdentityModule(
 
 ---
 
+## How login credentials are saved
+
+:::tip[New in v0.9.0]
+Password and external logins sign the JWT before saving the session and its first refresh token together. If the refresh insert fails, the login leaves no session behind. With a writable UOW, wait for the outer commit before returning credentials. Outside a UOW, the SQL store opens one short transaction.
+
+Custom `identity.Store` implementations must implement `CreateSessionWithRefreshToken` so both rows commit or roll back together. Update decorators to intercept this method. No schema change is required.
+:::
+
 ## Case-sensitive usernames
 
 :::tip[New in v0.9.0]

@@ -937,6 +937,8 @@ WITH CHECK (
 
 ### 7.4 Authentication / Authorization
 
+**登入憑證的原子性。** 密碼登入與外部登入先完成憑證產生及 Access JWT 簽章，再由 Store 原子建立同一租戶、帳號、Revision 的 Session 和首枚 Refresh Token。SQL Store 加入現有可寫 UOW，UOW 外使用單一短交易。任一筆新增失敗時不得留下單邊資料、回傳憑證或記錄登入成功。UOW 內須等根交易成功提交才可將憑證送給用戶端。此保證僅涵蓋憑證對，未改變 TOTP、復原碼消耗或事件紀錄的交易範圍。
+
 **選用 Identity 帳號。** `CaseSensitiveUsername` 預設 false，在同一帳號儲存區固定。一般名稱去除頭尾空白，保留拼法，唯一鍵與查找鍵一律取 Go `strings.ToLower`（false）或原拼法（true）。含 @ 的登入識別字只走現行 Email 鍵，Email 型名稱維持小寫鍵。唯一範圍、租戶及 OIDC subject 不變。Store 和 Service 模式不一致或啟用時 Store 未宣告能力即拒絕啟動。
 
 - Authentication：OIDC/OAuth 2.0 JWT 驗證 Issuer、Audience、Expiry、Signature、JWKS Rotation；拒絕無法確認演算法與來源的 Token。

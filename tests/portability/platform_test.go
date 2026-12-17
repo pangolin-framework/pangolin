@@ -914,14 +914,16 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, err := krMgr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519); err != nil {
 		t.Fatalf("[%s] keyring EnsureActive JWT: %v", h.Name, err)
 	}
-	idSvc, err := modid.NewService(modid.Config{
+	idConfig := modid.Config{
 		Store:          idStore,
 		KeyRing:        krMgr,
 		Encryptor:      enc,
 		Issuer:         "https://port.pangolin.local",
 		Audience:       "pangolin-api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-	})
+	}
+	t.Run("LoginAtomicity", func(t *testing.T) { checkLoginRollback(t, h, idConfig, mgr, bobCtx, tenantID) })
+	idSvc, err := modid.NewService(idConfig)
 	if err != nil {
 		t.Fatalf("[%s] modid.NewService: %v", h.Name, err)
 	}

@@ -169,6 +169,14 @@ func wireIdentityModule(
 
 ---
 
+## 登入憑證如何一起寫入
+
+:::tip[New in v0.9.0]
+密碼登入與外部登入都先完成 JWT 簽章，再一起儲存 session 和第一枚 refresh token。如果 refresh token 寫入失敗，這次登入不會留下 session。使用可寫 UOW 時，請等最外層交易提交成功後才回傳憑證。UOW 外由 SQL Store 自行開一筆短交易。
+
+自訂 `identity.Store` 必須實作 `CreateSessionWithRefreshToken`，確保兩筆資料一起提交或回滾。若以裝飾器攔截登入寫入，請改為攔截這個方法。既有資料庫不需變更 schema。
+:::
+
 ## 使用者名稱需要區分大小寫時
 
 :::tip[New in v0.9.0]

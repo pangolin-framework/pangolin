@@ -11,6 +11,8 @@
 
 ## 工作樹驗證結果
 
+[登入憑證原子性回歸](login-atomicity.md) 記錄合併前審查所發現的 session 殘留問題及三庫修正結果。
+
 [合併前審查與修正紀錄](premerge-review.md) 涵蓋七項變更、修復前後的回歸測試與尚存風險。
 
 [七項壓力、故障注入與 Linux race 驗證](race-evidence.md) 記錄本輪實測、兩項修復與重現命令。
