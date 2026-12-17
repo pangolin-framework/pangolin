@@ -2258,6 +2258,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if cnt, err := whSvc.Publish(bobOrgCtx, "port.ping", json.RawMessage(`{"scope":"org"}`)); err != nil || cnt != 0 {
 		t.Fatalf("[%s] webhook cross-scope Publish = (%d, %v), want (0, nil)", h.Name, cnt, err)
 	}
+	t.Run("AccountImport", func(t *testing.T) {
+		testAccountImport(t, aliceCtx, mgr, polReg, polStore, idStore, idSvc, akStore, akSvc, pkStore, pkSvc)
+	})
 }
 
 type portUOWAuthorizer struct {

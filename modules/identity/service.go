@@ -1315,3 +1315,14 @@ func (s *Service) recordEvent(ctx context.Context, tenantID, accountID, kind, cl
 		CreatedAt: s.now(),
 	})
 }
+
+// ImportIdentifiers validates the same identifiers as registration and
+// derives the exact deployment lookup key for duplicate detection.
+func ImportIdentifiers(store Store, email, name string, optional bool) (string, string, string, error) {
+	e, n, err := validateEmailAndUsername(email, name, optional)
+	if err != nil {
+		return "", "", "", err
+	}
+	provider, ok := store.(UsernameCaseProvider)
+	return e, n, names.Key(n, ok && provider.CaseSensitiveUsername()), nil
+}
