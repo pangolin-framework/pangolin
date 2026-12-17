@@ -338,6 +338,12 @@ if err != nil {
 
 ---
 
+## 將 Ent 加入交易
+
+:::tip[New in v0.9.0]
+以 `persistence/ent.NewDriver(resource.Dialect())` 建立 Ent driver。查詢和寫入都要傳入 Within 的 context。在 UOW 外會得到 `UOW_REQUIRED`。`client.Tx` 加入目前的交易，內層回滾會使根交易無法提交。SQLite 同一連線池的祖先已執行寫入時，可寫 `RequiresNew` 會回傳 `UOW_SQLITE_WRITER_CONFLICT`，需要共同回滾請用 `Required`。
+:::
+
 ## 導入檢查清單與下一步
 
 在把 UOW 導入你的第一個業務模組前，請快速核對：

@@ -409,6 +409,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 - **❌ Pitfall: Logging plaintext secrets or trying to display them again later**
   `APIKey.SecretHash` and `PrevSecretHash` carry `json:"-"`; list UIs display only the non-secret `Prefix` hint (e.g., `pgak_7xK9mPqR` or `acme_live_7xK9mPqR`).
 
+## Attribute actions to the creator
+
+:::tip[New in v0.9.0]
+The service principal is the default. With `Config.CreatorAsPrincipal`, `creator_bound` keys use the creator as principal and audit records include `delegated_key_id`. Use `NewAuthorizer` and `policy.Require` to enforce current permissions, the key ceiling and the original scope. Delegated credentials cannot issue or rotate keys.
+
+For SQL audit records, apply `audit.MigrationsFor` and `audit.ChainMigrationsFor` through `4900002_audit_v060.sql` to add `extra_properties` first.
+:::
+
 ## Next Steps
 
 - Building a developer CLI or desktop client with passwordless Ed25519 authentication? Continue to **[Public-Key Challenge-Response Auth with Out-of-Band Enrollment (`modules/pubkeyauth`)](pubkey-auth.md)**.

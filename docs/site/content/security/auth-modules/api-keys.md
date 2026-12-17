@@ -411,6 +411,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 - **❌ 誤區：試圖把明文 Secret 存進日誌或後續列表 API**
   `APIKey.SecretHash` 與 `PrevSecretHash` 皆標記 `json:"-"`，列表介面只顯示前綴提示（如 `pgak_7xK9mPqR` 或 `acme_live_7xK9mPqR`）供維運辨識。
 
+## 將動作歸屬給建立者
+
+:::tip[New in v0.9.0]
+預設使用服務主體。啟用 `Config.CreatorAsPrincipal` 後，`creator_bound` 的主體為建立者，稽核會另記 `delegated_key_id`。使用 `NewAuthorizer` 與 `policy.Require` 同時檢查即時權限、金鑰上限和原始 Scope。委派金鑰不能簽發或輪換其他金鑰。
+
+使用 SQL 稽核時，先套用 `audit.MigrationsFor` 與 `audit.ChainMigrationsFor` 至 `4900002_audit_v060.sql`，以建立 `extra_properties` 欄位。
+:::
+
 ## 下一步
 
 - 想為 CLI 工具或本機桌面端打造免密碼的 Ed25519 公鑰帶外註冊與挑戰—回應認證？接著閱讀 **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`）](pubkey-auth.md)**。

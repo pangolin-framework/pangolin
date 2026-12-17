@@ -11,10 +11,10 @@ module.exports = {manual: [
     'fundamentals/clock',
     'fundamentals/configuration',
     'fundamentals/vfs',
-    'fundamentals/application-startup',
+    {type: 'doc', id: 'fundamentals/application-startup', className: 'pg-sidebar-updated'},
   ]},
   {type: 'category', label: '資料存取', items: [
-    'data/unit-of-work',
+    {type: 'doc', id: 'data/unit-of-work', className: 'pg-sidebar-updated'},
     'data/database',
     'data/entity-first',
     'data/data-filtering-and-queries',
@@ -31,7 +31,7 @@ module.exports = {manual: [
     {type: 'category', label: '內建認證模組', link: {type: 'doc', id: 'security/auth-modules/overview'}, items: [
       {type: 'doc', id: 'security/auth-modules/accounts', className: 'pg-sidebar-updated'},
       'security/auth-modules/oidc',
-      'security/auth-modules/api-keys',
+      {type: 'doc', id: 'security/auth-modules/api-keys', className: 'pg-sidebar-updated'},
       'security/auth-modules/pubkey-auth',
       'security/auth-modules/device-login',
     ]},

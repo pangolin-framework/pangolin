@@ -127,6 +127,12 @@ DB を利用するアプリケーションが、最初のリクエストを受�
 
 ---
 
+## 長時間接続を管理する
+
+:::tip[New in v0.9.0]
+`Start` 中に `runtime.RegisterParticipant(rt, p)` を呼びます。起動失敗時も登録済みの処理を終了します。Quiesce 後は `ServerParticipant.Wrap` が `Retry-After` 付きの 503 を返します。WebSocket では `runtime.BeforeCancel(r.Context(), notify)` で close 1001 を登録し、接続が終了するまで handler を維持します。TCP と引き渡した hijack 接続は別の WorkGroup で追跡し、listener を閉じてから Drain します。通知の期限はグループ全体で 250 ms です。
+:::
+
 ## 次のステップ
 
 panGOlin の 4 つの基盤（モジュール、DI、設定、ライフサイクル）を習得しました！次はフレームワークの要であるデータ層へ進み、**[トランザクションと Unit of Work（UOW）](../data/unit-of-work.md)** を読んで、`application.CommandResult`／`Within` で各 DB トランザクションを安全に管理する方法を学びましょう。

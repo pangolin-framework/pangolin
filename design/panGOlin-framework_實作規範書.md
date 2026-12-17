@@ -345,6 +345,8 @@ flowchart TB
 
 ### 3.3 標準錯誤契約
 
+模組可於 Start 登記停機參與者，啟動失敗也受全域停機流程管理。停止接收後，尚未進入 handler 的新請求應回 503 SERVICE_DRAINING。活躍串流可登記有界的取消前通知，逾時仍強制取消。
+
 API 使用 `application/problem+json`（RFC 9457 風格），包含 `type`、`title`、`status`、`detail`（經安全過濾）、`instance`、`traceId`、`code`。業務錯誤標準化：`MALFORMED_REQUEST=400、VALIDATION_FAILED=422`、`UNAUTHENTICATED=401`、`PERMISSION_DENIED=403`、`NOT_FOUND=404`、`CONFLICT=409`、`RATE_LIMITED=429`、`DEPENDENCY_UNAVAILABLE=503`、`INTERNAL=500`。公開訊息不可洩露租戶存在性、SQL 或堆疊資訊。
 
 <a id="s-3.4"></a>
@@ -541,6 +543,8 @@ type UnitOfWorkManager interface {
 | 已結束的 Scope context／跨視圖混用 context | Repository／事件／回呼註冊 | UOW_CLOSED／UOW_SCOPE_MISMATCH；不得退回 Pool 或建立替代交易（`UOW_SUSPENDED` 僅保留作為向後相容 sentinel，不再由 Manager 觸發） |
 
 Required 失敗包含 callback error、Panic、取消、Repository DB 錯誤、顯式 rollback-only 與相容性拒絕。已標記的根交易不可恢復；外層捕捉錯誤僅能改變控制流程，不能重新授權提交。若要捕捉並隔離局部失敗，使用 RequiresNew，且接受其獨立提交結果。
+
+SQLite 同一資源的祖先已透過受控 Executor 取得寫入權時，巢狀可寫根須在取用第二條連線前拒絕並回報 UOW_SQLITE_WRITER_CONFLICT，不能因父層僅為 ReadWrite 就拒絕。Ent 轉接使用目前 UOW 的受控 Executor，巢狀交易遵守 Required 的完成與失敗規則。
 
 RequiresNew **不是 Savepoint**：子交易看不到父交易未提交資料，子提交也不等待父成功；父持有的列鎖可能使子交易等待。呼叫方不應讓子操作依賴父未提交寫入。Pool 耗盡／鎖等待依 deadline 失敗，不自動借用父連線。子錯誤被父捕捉時不自動污染父交易，但傳回父 callback、父本身被取消或父自己的 SQL 出錯仍使父失敗。若父 Scope 已關閉或已進入 Completing 階段，RequiresNew 一律 fail-closed 拒絕（UOW_CLOSED／UOW_BUSY）。
 
@@ -1146,6 +1150,8 @@ v0.1.0 的授權與治理變更以本地一致的權威投影及同 DB UOW 為�
 
 ### 7.13 API Key 授權模式、Policy 組合與非同步憑證重驗
 
+明示選用 CreatorAsPrincipal 時，creator_bound 以持久化建立者為有效主體。驗證管線保留不可變的原始金鑰 ID、建立者與 Scope，授權仍須逐次驗證金鑰、權限上限與即時權威。稽核同時記錄主體與金鑰來源，不授予 impersonation、遞迴簽發或背景重驗能力。部署匯入限明確授權，以獨立根交易隔離每組帳號、角色與憑證，預檢不得寫入。
+
 API Key 模組必須明確區分兩種持久化授權模式（`authority_mode`），並禁止以「provider 非 nil 才檢查」的可選安全接線或依賴具體型別斷言決定授權語意（決策詳見 `docs/adr/ADR16-apikey-creator-bound-and-policy-composition.md`）：
 
 | 模式 | 授權來源 | 使用時必要條件（邏輯 AND） |
@@ -1154,7 +1160,7 @@ API Key 模組必須明確區分兩種持久化授權模式（`authority_mode`�
 | `creator_bound` | 持久化建立者目前有效權限與金鑰 ceiling 交集 | `KeyValid` AND `CreatorActiveAndAdmitted` AND `CreatorCurrentlyAuthorized(permission)` AND `KeyCeilingContains(permission)` AND `RestrictionsPermit` |
 
 1. **啟動 Fail-Closed 與既有資料語意**：`apikey.Service` 啟動時必須顯式宣告 `DefaultMode`（及可選 `AllowedModes`）；只要允許 `creator_bound`，缺少 `CreatorAuthority`（活性、Scope membership 與主體正向權限評估）必須於建構期拒絕啟動。舊版資料庫記錄於 migration 明確回填為 `independent_service`，不得在缺乏遷移決策下靜默重解為 `creator_bound`。
-2. **受控主體評估邊界**：評估持久化建立者時保留 API Key 自身的獨立服務主體（`service:apikey:<id>`），透過中立 `scope.MembershipChecker`、`policy.PrincipalAuthorizer` 與帳號活性 Port 評估建立者，絕不公開任意修改已驗證 `Identity(ctx)` 的 setter、不濫用 impersonation `Actor`、也不允許 API Key 遞迴建立 `creator_bound` 金鑰。依賴故障時可區分「拒絕」與「權威不可用（`ErrAuthorityUnavailable`）」，但兩者皆不可授予存取，絕不回退至持久化權限快照。
+2. **受控主體評估邊界**：預設保留 API Key 自身的獨立服務主體（`service:apikey:<id>`），透過中立 `scope.MembershipChecker`、`policy.PrincipalAuthorizer` 與帳號活性 Port 評估建立者，絕不公開任意修改已驗證 `Identity(ctx)` 的 setter、不濫用 impersonation `Actor`、也不允許 API Key 遞迴建立 `creator_bound` 金鑰。依賴故障時可區分「拒絕」與「權威不可用（`ErrAuthorityUnavailable`）」，但兩者皆不可授予存取，絕不回退至持久化權限快照。
 3. **穩定 Policy 組合契約**：`security/policy` 以獨立公開介面區分正向授權（`PrincipalAuthorizer`）與僅能縮限的顯式拒絕（`RestrictionChecker`），統一父權限顯式拒絕跨 User／Role／Tenant／System 層級的阻擋語意（正向評估遵循 `Allowed(Rules)` 優先序，高優先層 Allow 可覆寫低優先層父權限 Deny；`RestrictionChecker` 對任何顯式拒絕一律阻擋）；對任何 `policy.Authorizer` 套用透明記錄／追蹤 decorator 不得改變允許或拒絕結果。領域資源授權（如站台／專案 allowlist 與即時 ownership）仍由領域模組透過既有 `policy.Require` 與 `ResourcePolicy` 搭配可信金鑰中繼資料接線，不把業務資源模型寫進通用框架。
 4. **背景工作與交易線性化**：由 API Key 觸發的委派背景工作在 `jobs.Job` 僅保存非機密 `CredentialID`（絕不保存明文 secret，且 `jobs/database` 與 `jobs/postgres` 入列時皆核對與呼叫端主體一致）。可信內部 Worker（非 API Key 之 `PrincipalService` 綁定目標 Scope）在執行前與最終 `uow.ReadWrite` 寫入交易內呼叫 `apikey.Service.Revalidate`（搭配 `LockRow: true` 透過 `Store.GetForShare` 鎖定金鑰列），與併發撤銷操作嚴格線性化。
 5. **有界列表**：API Key 管理列表使用 `ListPage`／`ListByCreatorPage`，排序固定 `created_at DESC, id ASC`，`Limit` 上限 100、Offset 上限 `MaxPageOffset`，Offset 與 keyset Cursor 互斥；Cursor 綁定 scope、creator 與篩選條件，重放於其他範圍必須拒絕；`Store.ListPage` 必須在資料庫分頁，回傳不含 secret hash（ADR21）。

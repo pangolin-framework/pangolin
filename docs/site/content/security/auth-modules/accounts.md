@@ -311,6 +311,12 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 - **❌ 誤區：自己寫 SQL 更新密碼而沒有遞增 `Revision`**
   一律透過 `svc.ChangePassword` 或 `svc.SuspendAccount` 操作，確保帳號 `Revision` 原子遞增並同步撤銷既有 Session 與 Refresh Token。
 
+## 離線匯入既有帳號
+
+:::tip[New in v0.9.0]
+以 `modules/accountimport.RegisterPermissions` 註冊 `identity.accounts.import`，使用受信任的租戶管理員在 UOW 外呼叫 `svc.Run(ctx, batch, true)` 預檢。改用 `false` 匯入指定 ID、Argon2id PHC、角色、授權、SHA-256 金鑰雜湊與 Ed25519 公鑰。每個帳號及其憑證整組提交，衝突時跳過該組。逐筆檢查報告，遇到 `commit_unknown` 先對帳。
+:::
+
 ## 下一步
 
 - 想支援 Google、Microsoft Entra ID 或企業 Okta 單一登入？繼續閱讀 **[外部登入（OIDC）](oidc.md)**。

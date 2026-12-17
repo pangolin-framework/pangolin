@@ -127,6 +127,12 @@ if err := app.Run(ctx, rootModule,
 
 ---
 
+## 讓模組管理長連線
+
+:::tip[New in v0.9.0]
+在 `Start` 中呼叫 `runtime.RegisterParticipant(rt, p)`，啟動失敗時 Host 也會排空已登記的工作。`ServerParticipant.Wrap` 在 Quiesce 後以 503 和 `Retry-After` 拒絕新請求。升級 WebSocket 後用 `runtime.BeforeCancel(r.Context(), notify)` 登記 close 1001，並保持 handler 到連線結束。TCP 或已轉交的 hijack 連線需用自己的 WorkGroup 追蹤，關 listener 後排空。每組通知共用 250 ms 期限。
+:::
+
 ## 下一步
 
 你已經掌握了 panGOlin 的四大基石（模組、DI、組態、生命週期）！接下來進入框架最核心的資料層：閱讀 **[使用交易與工作單元（UOW）](../data/unit-of-work.md)**，學會如何用 `application.CommandResult`／`Within` 安全管理每一筆資料庫交易。

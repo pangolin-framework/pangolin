@@ -338,6 +338,12 @@ When the composition root calls `uow.NewManager(resource, opts)`, all four of th
 
 ---
 
+## Use Ent inside a transaction
+
+:::tip[New in v0.9.0]
+Create the driver with `persistence/ent.NewDriver(resource.Dialect())`. Pass the Within context to all queries and writes. Calls outside a UOW return `UOW_REQUIRED`. `client.Tx` joins the transaction and an inner rollback prevents root commit. On SQLite a writable `RequiresNew` returns `UOW_SQLITE_WRITER_CONFLICT` once an ancestor has written through the same pool. Use `Required` for a shared rollback.
+:::
+
 ## Adoption Checklist & Next Steps
 
 Before adopting UOW in your first business module, quickly verify:

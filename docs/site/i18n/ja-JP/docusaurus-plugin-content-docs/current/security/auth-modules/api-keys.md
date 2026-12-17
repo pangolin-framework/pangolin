@@ -407,6 +407,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
 - **❌ 落とし穴：平文シークレットをログに出したり、一覧 API で再表示しようとする**
   `APIKey.SecretHash` と `PrevSecretHash` は `json:"-"` が付いており、一覧では識別用の `Prefix` ヒント（例：`pgak_7xK9mPqR`、`acme_live_7xK9mPqR`）のみ表示します。
 
+## 作成者を操作の主体にする
+
+:::tip[New in v0.9.0]
+既定ではサービスが主体です。`Config.CreatorAsPrincipal` を有効にすると `creator_bound` の主体は作成者になり、監査には `delegated_key_id` が残ります。`NewAuthorizer` と `policy.Require` で現在の権限、キーの上限と元のスコープを確認します。委任されたキーで発行やローテーションはできません。
+
+SQL 監査では、先に `audit.MigrationsFor` と `audit.ChainMigrationsFor` を `4900002_audit_v060.sql` まで適用し、`extra_properties` を追加します。
+:::
+
 ## 次のステップ
 
 - CLI ツールやデスクトップ向けにパスワードレスの Ed25519 公開鍵認証を組みたい場合は **[公開鍵アウトオブバンド認証（`modules/pubkeyauth`）](pubkey-auth.md)** へ進みましょう。

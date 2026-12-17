@@ -303,6 +303,12 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 - **❌ Pitfall: Updating passwords via raw SQL without bumping `Revision`**
   Always call `svc.ChangePassword` or `svc.SuspendAccount` so `Revision` increments atomically and existing sessions/refresh tokens are revoked together.
 
+## Import existing accounts offline
+
+:::tip[New in v0.9.0]
+Register `identity.accounts.import` with `modules/accountimport.RegisterPermissions`. As a trusted tenant administrator outside a UOW, call `svc.Run(ctx, batch, true)` for a dry run. Use `false` to import IDs, Argon2id PHC strings, roles, grants, SHA-256 key digests and Ed25519 public keys. Each account commits with its credentials. Conflicts skip that group. Check each result and reconcile `commit_unknown` before retrying.
+:::
+
 ## Next Steps
 
 - Need Google, Microsoft Entra ID, or Okta single sign-on? Continue to **[OIDC External Login](oidc.md)**.

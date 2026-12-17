@@ -299,6 +299,12 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 - **❌ 落とし穴：生 SQL でパスワードを書き換えて `Revision` を更新しない**
   必ず `svc.ChangePassword` または `svc.SuspendAccount` を経由し、`Revision` の原子的加算と既存 Session／Refresh Token の失効を同時に実行してください。
 
+## 既存アカウントをオフラインで取り込む
+
+:::tip[New in v0.9.0]
+`modules/accountimport.RegisterPermissions` で `identity.accounts.import` を登録します。信頼できるテナント管理者が UOW 外で `svc.Run(ctx, batch, true)` を呼び、事前確認します。`false` で ID、Argon2id PHC、ロール、権限、SHA-256 のキーハッシュと Ed25519 公開鍵を取り込みます。アカウントと認証情報はまとめてコミットし、競合時はその組をスキップします。各結果を確認し、`commit_unknown` は再実行前に照合します。
+:::
+
 ## 次のステップ
 
 - Google・Microsoft Entra ID・Okta 連携を導入したい場合は **[OIDC 外部ログイン](oidc.md)** へ進みましょう。
