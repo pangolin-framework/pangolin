@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
@@ -57,9 +59,13 @@ func (p *ServerParticipant) Add(participants ...runtime.Participant) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, participant := range participants {
-		if participant != nil && !isNilInterface(participant) {
-			p.extras = append(p.extras, participant)
+		if isNilInterface(participant) || participant == p || participant == p.work {
+			continue
 		}
+		if reflect.ValueOf(participant).Comparable() && slices.Contains(p.extras, participant) {
+			continue
+		}
+		p.extras = append(p.extras, participant)
 	}
 }
 
@@ -73,6 +79,10 @@ func (p *ServerParticipant) Wrap(next http.Handler) http.Handler {
 		}
 		ctx, done, err := p.work.Enter(r.Context())
 		if err != nil {
+			if errors.Is(err, runtime.ErrAdmissionClosed) {
+				w.Header().Set("Retry-After", "1")
+				err = NewProblemError(http.StatusServiceUnavailable, "SERVICE_DRAINING", err)
+			}
 			WriteError(w, r, err)
 			return
 		}

@@ -36,3 +36,11 @@ err = runtime.StartRoot(ctx, host, &appRoot{})
 執行順序：閉環驗證（重名、循環、無效 Type、版本不符，錯誤攜帶相依路徑）→ 三階段完整屏障（全部模組 PreConfigure → Configure → PostConfigure）→ Config 載入（模組 SetDefault 併入 defaults 層）→ provenance 封存 Seal → StartupChecks → RequiredScopeKinds → 依拓撲順序 Start → Ready。每個 hook 只取得自己的 trusted RootBuilder；hook 返回（含錯誤與 panic）後 builder 與引擎註冊把手即被撤銷，hook 外操作一律拒絕。Start／Stop 只拿到逐模組受限 Resolver，解析自身與直接相依的 export 契約，沒有全域 Resolver 逃逸。失敗與 panic 沿既有 `shutdown` 路徑：先 Drain 參與者，反序 Stop，最後 `container.Close`；建構子 Cleanup 由 Container 擁有，`Stop` 不重複關閉。
 
 `kernel/app.Run(ctx, root, opts...)` 是簡單正式應用的預設入口：有界預算、全部 `config.StartupRules()` 必要鍵作為 defaults、opt-in `Sources`／`StartupChecks`／`Participants`，ctx 取消後以有界 Stop 收尾；不需要外部服務或環境變數。
+
+## 模組擁有的 listener
+
+在模組 `Start(ctx, rt)` 內準備 listener 後、啟動 accept loop 前呼叫 `runtime.RegisterParticipant(rt, p)`。傳入具有穩定身分的指標。登記失敗由模組自行關閉 listener，登記成功後交給 Host，包含此次或後續 Start 失敗。Start 返回後不能追加，請勿同時傳給 `runtime.New`。
+
+原始 TCP participant 的 `Quiesce` 先關閉 WorkGroup admission，再關 listener 以喚醒 Accept。每次 Accept 後立即 `Enter`，失敗即關閉連線。若位於 L4 後方，僅允許可信代理傳送 PROXY protocol v1/v2，在已登記的工作內加上讀取期限並解析標頭。將連線關閉綁到工作取消以解除阻塞讀取，釋放資源後才呼叫 done。`Drain` 等待 accept loop 與 WorkGroup，`Cancel` 呼叫 WorkGroup.Cancel。每個操作使用短 UOW。
+
+`runtime.BeforeCancel(work, notify)` 可為該工作登記一個通知。排空失敗時同組通知並行執行，共用 250 ms 期限。通知返回或到期後取消工作。正常完成不觸發通知。通知需遵守期限並容許對端同時斷線，Go 無法強制結束阻塞的 callback。

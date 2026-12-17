@@ -94,16 +94,39 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	if password == "" || encoded == "" {
 		return false, nil
 	}
+	salt, expected, p, err := decodePasswordHash(encoded)
+	if err != nil {
+		return false, err
+	}
+	actual := argon2.IDKey([]byte(password), salt, p.Iterations, p.MemoryKiB, p.Parallelism, uint32(len(expected)))
+	return subtle.ConstantTimeCompare(actual, expected) == 1, nil
+}
+
+// ValidatePasswordHash validates imported Argon2id PHC strings without
+// deriving a key. Require at least 8 salt bytes, 16 digest bytes and the
+// minimum memory for the encoded lane count.
+func ValidatePasswordHash(encoded string) error {
+	salt, digest, p, err := decodePasswordHash(encoded)
+	if err != nil || len(salt) < 8 || len(digest) < 16 || p.MemoryKiB < 8*uint32(p.Parallelism) || strings.ContainsAny(encoded, "\r\n") {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func decodePasswordHash(encoded string) ([]byte, []byte, PasswordParams, error) {
+	if len(encoded) > 4096 {
+		return nil, nil, PasswordParams{}, ErrInvalid
+	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
-		return false, ErrInvalid
+		return nil, nil, PasswordParams{}, ErrInvalid
 	}
 	if !strings.HasPrefix(parts[2], "v=") {
-		return false, ErrInvalid
+		return nil, nil, PasswordParams{}, ErrInvalid
 	}
 	version, err := strconv.Atoi(parts[2][2:])
 	if err != nil || version != argon2.Version {
-		return false, ErrInvalid
+		return nil, nil, PasswordParams{}, ErrInvalid
 	}
 	var mem, timeCost uint32
 	var threads uint8
@@ -111,46 +134,46 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	for _, kv := range strings.Split(parts[3], ",") {
 		pair := strings.SplitN(kv, "=", 2)
 		if len(pair) != 2 {
-			return false, ErrInvalid
+			return nil, nil, PasswordParams{}, ErrInvalid
 		}
 		v, err := strconv.ParseUint(pair[1], 10, 32)
 		if err != nil {
-			return false, ErrInvalid
+			return nil, nil, PasswordParams{}, ErrInvalid
 		}
 		switch pair[0] {
 		case "m":
 			if seenM || v == 0 || v > maxArgon2MemoryKiB {
-				return false, ErrInvalid
+				return nil, nil, PasswordParams{}, ErrInvalid
 			}
 			mem = uint32(v)
 			seenM = true
 		case "t":
 			if seenT || v == 0 || v > maxArgon2Iterations {
-				return false, ErrInvalid
+				return nil, nil, PasswordParams{}, ErrInvalid
 			}
 			timeCost = uint32(v)
 			seenT = true
 		case "p":
 			if seenP || v == 0 || v > maxArgon2Parallelism {
-				return false, ErrInvalid
+				return nil, nil, PasswordParams{}, ErrInvalid
 			}
 			threads = uint8(v)
 			seenP = true
 		default:
-			return false, ErrInvalid
+			return nil, nil, PasswordParams{}, ErrInvalid
 		}
 	}
 	if !seenM || !seenT || !seenP || mem == 0 || timeCost == 0 || threads == 0 {
-		return false, ErrInvalid
+		return nil, nil, PasswordParams{}, ErrInvalid
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil || len(salt) == 0 || len(salt) > maxArgon2DecodedLen {
-		return false, ErrInvalid
+		return nil, nil, PasswordParams{}, ErrInvalid
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(expected) == 0 || len(expected) > maxArgon2DecodedLen {
-		return false, ErrInvalid
+		return nil, nil, PasswordParams{}, ErrInvalid
 	}
-	actual := argon2.IDKey([]byte(password), salt, timeCost, mem, threads, uint32(len(expected)))
-	return subtle.ConstantTimeCompare(actual, expected) == 1, nil
+
+	return salt, expected, PasswordParams{MemoryKiB: mem, Iterations: timeCost, Parallelism: threads}, nil
 }

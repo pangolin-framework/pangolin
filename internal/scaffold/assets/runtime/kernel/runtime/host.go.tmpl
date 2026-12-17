@@ -48,9 +48,16 @@ func New(options Options, sources []config.Source, participants ...Participant) 
 			return nil, fmt.Errorf("nil startup check")
 		}
 	}
+	seen := make(map[Participant]bool, len(participants))
 	for _, p := range participants {
 		if isNilInterface(p) {
 			return nil, fmt.Errorf("nil drain participant")
+		}
+		if reflect.ValueOf(p).Comparable() {
+			if seen[p] || p != p {
+				return nil, fmt.Errorf("duplicate or invalid drain participant")
+			}
+			seen[p] = true
 		}
 	}
 	for _, s := range sources {
@@ -184,7 +191,7 @@ func (h *host) Start(ctx context.Context, modules []module.Module) (err error) {
 			return err
 		}
 		if m.Start != nil {
-			if err = m.Start(ctx, view{h.container, h.reader}); err != nil {
+			if err = h.startModule(ctx, view{h.container, h.reader}, m.Start); err != nil {
 				return fmt.Errorf("start %s: %w", m.Name, err)
 			}
 		}

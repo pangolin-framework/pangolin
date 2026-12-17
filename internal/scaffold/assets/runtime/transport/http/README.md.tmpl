@@ -35,3 +35,11 @@ Challenge／Pending 分別映射 AUTHENTICATION_CHALLENGE_REQUIRED／AUTHENTICAT
 - **嵌入式 SPA 伺服（`NewSPAHandler`）**：建於 `io/fs.FS`（相容 `*kernel/vfs.Overlay` 與 `embed.FS`），支援 History API fallback、`index.html` `no-cache` + ETag、content-hashed 資源 `immutable` cache，並嚴格排除 API 與缺失 chunk 路徑不回退 HTML。
 - **單租戶模式（`SingleTenantResolvers` / `WithSingleTenant`）**：直接對接 `tenancy.SingleTenant`，免除每條路由的 Tenant／Scope Hint 處理，同時對偽造外來 `X-Tenant-ID`／`X-Scope-*` 標頭維持 fail-closed。
 - **API 版本控管（`NewVersionedRouter` / `VersionGroup`）**：支援同服務並存多版本前綴路由、群組與單路由層級的 RFC 9745 `Deprecation` / RFC 8594 `Sunset` / `Link` 標頭、`HandleUnversioned` 保護框架內建端點不受影響，以及依版本分組產出 OpenAPI 3.1 文件（`OpenAPIDocuments` / `OpenAPIHandler`）。
+
+## 排空與 WebSocket
+
+`ServerParticipant.Wrap` 在 Quiesce 後拒絕新請求，回 503 Problem Details、`SERVICE_DRAINING`、`Retry-After: 1`。這只適用於已到達 handler 的請求。listener 已關閉時，用戶端可能直接收到連線錯誤。
+
+升級成功後可在 handler 內登記 `runtime.BeforeCancel(r.Context(), notify)`。在 notify 內設定寫入期限並送出 WebSocket close 1001（`server shutdown`），避免與一般資料寫入競爭。參見 框架原始碼的 `transport/http/shutdown_test.go`。網路已中斷時無法保證送達。
+
+`http.Server.Shutdown` 不追蹤 hijack 連線。保持 Wrap handler 到連線釋放後才返回。若轉交給 goroutine，需先在獨立、已登記的 WorkGroup 以服務生命週期 context 呼叫 Enter，並用該 work 登記通知。取消時關閉連線以解除讀取阻塞，最後呼叫 done。

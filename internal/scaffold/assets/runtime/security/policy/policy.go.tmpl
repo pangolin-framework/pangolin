@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -84,6 +85,9 @@ func Require(ctx context.Context, a Authorizer, permission string, resource Reso
 	}
 	if _, ok := scope.Current(ctx); !ok {
 		return scope.ErrDenied
+	}
+	if err := identity.CheckDelegation(ctx, permission); err != nil {
+		return err
 	}
 	if err := a.Authorize(ctx, permission); err != nil {
 		return err
