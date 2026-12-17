@@ -189,7 +189,7 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 			return fmt.Errorf("start %s: %w", m.Name, resolveErr)
 		}
 		if hooks.start != nil {
-			if err = hooks.start(ctx, view{resolver, h.reader}); err != nil {
+			if err = h.startModule(ctx, view{resolver, h.reader}, hooks.start); err != nil {
 				return fmt.Errorf("start %s: %w", m.Name, err)
 			}
 		}
