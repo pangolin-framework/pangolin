@@ -156,7 +156,8 @@ class ContractChecks(unittest.TestCase):
         expensive = (
             'execute(["go", "mod", "verify"], "go-module-verify")',
             'execute([sys.executable, "scripts/templates_verify.py", "compose"',
-            'race = execute(["go", "test"',
+            'for name, argv in integration_race_commands(race_dirs):',
+            'validate_tests(execute(argv, name))',
         )
         for command in expensive:
             with self.subTest(command=command):
