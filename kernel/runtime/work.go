@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -24,8 +25,11 @@ func NewWorkGroup() *WorkGroup {
 func (g *WorkGroup) Enter(ctx context.Context) (context.Context, func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if contextIsNil(ctx) || g.closed {
-		return nil, nil, fmt.Errorf("work admission closed")
+	if contextIsNil(ctx) {
+		return nil, nil, fmt.Errorf("work context required")
+	}
+	if g.closed {
+		return nil, nil, ErrAdmissionClosed
 	}
 	if e := ctx.Err(); e != nil {
 		return nil, nil, e
@@ -78,3 +82,6 @@ func (g *WorkGroup) Cancel() {
 		cancel()
 	}
 }
+
+// ErrAdmissionClosed identifies work rejected before its handler started.
+var ErrAdmissionClosed = errors.New("work admission closed")
