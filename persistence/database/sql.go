@@ -721,6 +721,13 @@ func (c *cursor) Columns() ([]string, error) {
 	return c.rows.Columns()
 }
 
+func (c *cursor) ColumnTypes() ([]*sql.ColumnType, error) {
+	if err := uow.Check(c.binding.work, false); err != nil {
+		return nil, err
+	}
+	return c.rows.ColumnTypes()
+}
+
 func (c *cursor) Err() error {
 	if v := c.err.Load(); v != nil {
 		return *v

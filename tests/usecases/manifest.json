@@ -3014,6 +3014,16 @@
     "invariants": ["INV-UOW"]
   },
   {
+    "id": "UC-ENT-01",
+    "priority": "P1",
+    "test": "persistence/ent.TestUC_ENT_01_UsesCurrentTransaction",
+    "subtests": ["happy-mixed-commit-and-rollback", "negative-outside-uow", "boundary-write-intent"],
+    "engines": ["sqlite"],
+    "status": "catalogued",
+    "spec": ["§5"],
+    "invariants": ["INV-UOW"]
+  },
+  {
     "id": "UC-BOB-01",
     "priority": "P1",
     "test": "persistence/bob.TestUC_BOB_01_ExecutesInsideUOWExecutorAndDiscardsOnRollback",

@@ -427,6 +427,20 @@ type Rows interface {
 	Err() error
 }
 
+// ColumnRows is the metadata contract implemented by all built-in cursors.
+// Names preserve result order, including aliases and duplicate labels.
+type ColumnRows interface {
+	Rows
+	Columns() ([]string, error)
+}
+
+// ColumnTypeRows optionally exposes database/sql types. Native pgx has no
+// database/sql ColumnType and does not advertise this capability.
+type ColumnTypeRows interface {
+	ColumnRows
+	ColumnTypes() ([]*sql.ColumnType, error)
+}
+
 // Executor never exposes Begin, Commit, Rollback or raw connections. Exec, QueryRowWrite, and
 // QueryWrite carry explicit write intent and require a read-write
 // transaction. Query and QueryRow are for read SQL by caller contract. This

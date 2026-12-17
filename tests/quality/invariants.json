@@ -89,6 +89,7 @@
     "statement": "SQL 只能透過有效的 owner/UOW 操作；回滾、Unknown、隔離與 migration 歷史不得改寫已確認的提交結果。",
     "spec": "design/panGOlin-framework_實作規範書.md#s-5",
     "usecases": [
+      "UC-ENT-01",
       "UC-DB-01",
       "UC-DB-02",
       "UC-DB-03",
@@ -162,6 +163,7 @@
       "kind": "observable-contract",
       "observation": "以契約固定的成功／拒絕／狀態結果比較公開 API；資料庫案例另以獨立 Observer、實體物件或原始 wire 結果對帳。原始命令、leaf 與雜湊由證據 gate 核對，登錄本身不是 PASS。",
       "sources": [
+        "persistence/ent.TestUC_ENT_01_UsesCurrentTransaction",
         "tests/usecases/persistence/database.TestUC_DB_01_EntityMetaCRUDSortPagination",
         "tests/usecases/persistence/database.TestUC_DB_02_OptimisticLockingAndConcurrentRace",
         "tests/usecases/persistence/database.TestUC_DB_03_UniqueViolationAndNotFoundAcrossEngines",

@@ -20,6 +20,7 @@
   "per_package_exempt_packages": [],
   "optional_submodules": [
     "persistence/bob",
+    "persistence/ent",
     "modules/identity/oidc",
     "platform/blob/s3",
     "platform/cache/redis"
