@@ -139,3 +139,11 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 - Command の重複送信防止をまだ確認していない場合は、**[Command 冪等性と結果突合](../data/idempotency.md)** へお進みください。
 - バックエンドでコミット完了したイベントをブラウザへリアルタイムにプッシュしたい場合は、**[SignalR リアルタイム通知](../platform/realtime.md)** をお読みください。
 - スケジュール実行やイベント駆動以外のバックグラウンドタスクが必要な場合は、**[永続バックグラウンドジョブ](../platform/jobs.md)** をお読みください。
+
+:::tip[New in v0.9.0]
+
+`outbox.NewPublisherWithAdmission` に `broker.CheckPayload` を渡し、コミット前に Envelope 全体とメッセージ ID、期待する Stream のヘッダーを含むサイズを検査します。オフラインの送信元では `nats.PayloadAdmission(stream, limit)` にサーバーと Stream の上限の小さい方を指定します。超過するとコミットできません。[取り消した Nested](../data/nested-uow.md) の Outbox は残りません。
+
+[Domain Event の SQLite 例](../domain/domain-event.md)でコミット前の処理順序を追い、成功時と失敗時の注文と領収書を比較できます。
+
+:::

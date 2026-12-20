@@ -11,8 +11,21 @@ const snippetDirs = [
 ];
 for (const snippets of snippetDirs) {
   mkdirSync(snippets, {recursive: true});
-  for (const sample of ['hello', 'greeting-app', 'root-greeting', 'configuration', 'dependency-injection', 'root-lifecycle', 'lifecycle', 'event-envelope', 'transactions', 'authorization', 'observability', 'platform-services']) {
+  for (const sample of ['hello', 'checkout', 'greeting-app', 'root-greeting', 'configuration', 'dependency-injection', 'root-lifecycle', 'lifecycle', 'event-envelope', 'transactions', 'authorization', 'observability', 'platform-services']) {
     copyFileSync(path.resolve(site, '../../examples/basics', sample, 'main.go'), path.join(snippets, `${sample}.go`));
+  }
+  const checkout = [
+    'application/checkout.go', 'application/ports.go', 'application/query.go',
+    'bootstrap/run.go', 'bootstrap/server.go', 'bootstrap/checkout.go', 'bootstrap/module_test.go',
+    'transport/http/orders.go', 'infrastructure/query.go', 'bootstrap/http_test.go',
+    'domain/order.go', 'domain/quantity.go', 'domain/discount.go', 'domain/repository.go',
+    'infrastructure/repository.go', 'infrastructure/receipt.go',
+    'internal/demo/fixtures.go', 'internal/demo/run.go',
+    'domain/order_test.go', 'main_test.go',
+  ];
+  for (const file of checkout) {
+    copyFileSync(path.join(repo, 'examples/basics/checkout', file),
+      path.join(snippets, `checkout-${file.replaceAll('/', '-')}`));
   }
   const moduleapp = [
     ['examples/moduleapp/catalog/contracts/contracts.go', 'moduleapp-contracts.go'],
@@ -23,4 +36,4 @@ for (const snippets of snippetDirs) {
     copyFileSync(path.resolve(repo, source), path.join(snippets, target));
   }
 }
-console.log('Synced twelve basics examples and the moduleapp contract example; release snapshots retain their own code assets.');
+console.log('Synced basics examples and the moduleapp contract example; release snapshots retain their own code assets.');

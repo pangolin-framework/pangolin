@@ -10,7 +10,7 @@ description: A modular application framework for Go engineers with explicit DI, 
 
 1. **[Installation](getting-started/installation.md)**: Create a standalone Go module and install panGOlin.
 2. **[Quickstart](getting-started/quickstart.mdx)**: Build your first module and run it with graceful shutdown.
-3. **[Architecture Overview](concepts/architecture.md)**: Understand layer boundaries, lifecycle phases, and the request pipeline.
+3. **[Architecture Overview](concepts/architecture.md)**: Understand layer boundaries, lifecycle phases, and the request pipeline. In v0.9.0 development builds, start with [entities](domain/entity.md) and [value objects](domain/value-objects.md). See how [aggregate roots](domain/aggregate-root.md) enforce rules, a [domain service](domain/domain-service.md) calculates discounts, a [repository](domain/repository.md) saves orders and [domain events](domain/domain-event.md) convey results. Put all six concepts together in the [bookstore checkout API](domain/checkout.mdx).
 4. **[Greeting Application](tutorials/greeting-application.mdx)**: Combine constructor DI, layered configuration, and environment overrides.
 5. **[Bookstore Tutorial](tutorials/bookstore.md)**: Run PostgreSQL, NATS, and a demo IdP to exercise transactions, tenant isolation, and events.
 6. **[CLI Generated Bookstore](tutorials/generated-bookstore.md)**: Scaffold a standalone application with `pangolin new`.

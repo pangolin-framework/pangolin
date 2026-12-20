@@ -139,3 +139,5 @@ func (m *Module) DependsOn() []module.Ref {
 ## 下一步
 
 學會把系統切成模組後，接著閱讀 **[依賴注入（DI）](dependency-injection.mdx)**，了解模組內建構子如何自動注入參數，以及模組之間如何透過 `contracts` 與 `Export` 安全共享服務。
+
+查看[書店結帳實戰](../domain/checkout.mdx)如何用 `DependsOn` 連接 HTTP 模組與結帳模組，並限制跨模組可用的介面。

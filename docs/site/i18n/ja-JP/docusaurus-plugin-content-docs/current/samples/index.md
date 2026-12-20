@@ -1,6 +1,6 @@
 ---
 title: パッケージサンプル一覧
-description: 学習段階別に整理された実行可能な panGOlin サンプルプログラム集。各サンプルの解説、実行コマンド、期待される出力を確認できます。
+description: 学習段階ごとに panGOlin のサンプルのバージョン、実行ディレクトリ、コマンド、出力例を確認できます。
 ---
 
 import Tabs from '@theme/Tabs';
@@ -8,7 +8,9 @@ import TabItem from '@theme/TabItem';
 
 このページでは、すぐに実行できる panGOlin の全サンプルプログラムをまとめています。まずは**外部サービスの起動が不要**な基礎サンプルから動かし、期待どおりの挙動を確認してから自分のプロジェクトへパターンを取り入れてみてください。
 
-> **サンプルリポジトリの取得**：まだソースコードを取得していない場合は、`git clone --branch v0.8.5 https://github.com/pangolin-framework/pangolin.git` を実行してください。特記がない限り、ステージ 1 のサンプルは `pangolin/examples/basics` ディレクトリから実行します：
+**サンプルのバージョンを選ぶ**　書店の会計には `examples/basics/checkout` が含まれる **v0.9.0 開発版**が必要です。手元にある場合はリポジトリ直下で `cd examples/basics` を実行します。
+
+リリース済みの **v0.8.5** の基本サンプルを試す場合は `git clone --branch v0.8.5 https://github.com/pangolin-framework/pangolin.git` を実行し、複製先の親ディレクトリから次のように移動します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -39,13 +41,27 @@ cd pangolin/examples/basics
 | DI サービス登録、既定設定、環境変数による上書き | `go run ./root-greeting` | `Hello, World!`（`APP_NAME=Reader` 設定時は `Hello, Reader!`） | [挨拶サービスのチュートリアル](../tutorials/greeting-application.mdx) |
 | 設定読込、優先順位による上書き、必須バリデーション | `go run ./configuration` | `Application: My App` | [アプリケーション設定](../fundamentals/configuration.mdx) |
 | マルチモジュールの型ベース依存順起動と逆順停止 | `go run ./root-lifecycle` | `storage` → `books` の順に起動し、`books` → `storage` の順に停止 | [アプリの起動と停止](../fundamentals/application-startup.mdx) |
+| モジュール一覧の明示と手動起動 | `go run ./greeting-app` | `Hello, World!` | [挨拶サービス](../tutorials/greeting-application.mdx) |
+| ホストの準備状態を確認 | `go run ./lifecycle` | 両モジュールの起動後に `ready: true`、その後は逆順に停止 | [起動と停止](../fundamentals/application-startup.mdx) |
 | 独立した低レベル DI コンテナ（`di.NewRegistry` / `Seal`） | `go run ./dependency-injection` | `Hello, Alice!` | [依存性注入 (DI)](../fundamentals/dependency-injection.mdx) |
 | 権限判定、User 明示 Deny、Feature による非認可 | `go run ./authorization` | `read allowed`、`write denied`、`feature enabled: write denied` | [認可とリソースポリシー](../security/authorization.mdx) |
-| 階層化 Settings（5〜7 層）、クォータ、Scoped Cache | `go run ./platform-services` | 8 行の検証出力（テナントキャッシュ分離やバージョン収束を含む） | [階層化設定と Features](../platform/settings.mdx) |
+| 設定の階層、クォータ、テナントキャッシュ | `go run ./platform-services` | `Setting layers: [user tenant global config default]`、`Effective quota: 10` など 8 行 | [設定と機能](../platform/settings.mdx) |
 | バージョン付き Event Envelope の生成とデシリアライズ | `go run ./event-envelope` | イベント ID、型、スキーマバージョン、書籍 JSON | [イベント形式と設計](../events/integration-events.mdx) |
 | OpenTelemetry Trace、JSON Log、`/livez` / `/readyz` | `go run ./observability` | `Trace correlated: true`、`/livez: 204`、`/readyz: 204` | [可観測性と Health](../platform/observability.mdx) |
 
 > **メモ**：ターミナルで環境変数 `APP_NAME` を設定したままにしていると、設定サンプルと挨拶サンプルはその値を出力します。環境変数を削除すれば表の既定出力に戻ります。
+
+---
+
+## ドメインモデルの実践
+
+:::tip[New in v0.9.0]
+
+[書店の会計](../domain/checkout.mdx)では HTTP API で 6 つのドメイン概念をつなぎます。**v0.9.0 開発版**の `examples/basics` で `go run ./checkout` を実行して会計とロールバックを確認します。curl で操作するには `go run ./checkout -serve`、各層のテストには `go test ./checkout/...` を使います。
+
+`bootstrap/checkout.go` で会計モジュールが `Confirmation` と `Inquiry` を公開する箇所を確認し、`bootstrap/server.go` の HTTP モジュールで DI がリクエストごとにハンドラーを生成する流れを追います。
+
+:::
 
 ---
 
@@ -82,7 +98,7 @@ MODULEAPP_DEADLINE=2s go run .
 
 ## ステージ 3：実データベースと完全システムのサンプル（要 Docker）
 
-実際の PostgreSQL トランザクション、JWT ログイン、RLS マルチテナント分離、NATS バックグラウンドイベントを体験する準備ができたら、次の順に進めてください：
+以下の三つのガイドでは書店システム全体、そのデータベースを使うトランザクション演習、CLI で独立したプロジェクトを生成する方法を扱います。
 
 1. **[Bookstore フル API とイベント Worker](../tutorials/bookstore.md)**
    - 隔離された PostgreSQL、NATS、ローカルデモ IdP を起動します。
