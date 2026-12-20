@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 )
 
 type Store interface {
+	Delete(context.Context, string, string, int64) (bool, error)
 	Lock(context.Context, string, string) error
 	Read(context.Context, string, string) ([]byte, int64, error)
 	Write(context.Context, string, string, int64, []byte) error
@@ -47,7 +49,10 @@ type Auditor interface {
 
 // Access is evaluated in the admitted tenant. For management operations the
 // caller comes from scope.Current, never from form or JSON fields.
-type Access struct{ Action, Resource, ClientID, Subject, Scopes string }
+type Access struct {
+	Action, Resource, ClientID, Subject, Scopes string
+	Owner                                       scope.ScopeRef
+}
 
 // Mapping supplies a namespaced ID Token claim from a trusted host policy.
 // Resolve must recheck current owner membership and never return credentials.
@@ -57,6 +62,10 @@ type Mapping struct {
 }
 
 type Config struct {
+	Owners                                                 map[string]OwnerPolicy
+	Brand                                                  interactionui.Brand
+	Lifetimes                                              Lifetimes
+	AuditReader                                            AuditReader
 	DCR                                                    *DCRConfig
 	MCP                                                    *MCPConfig
 	Sessions                                               SessionResolver
@@ -98,11 +107,24 @@ func New(ctx context.Context, c Config) (*Server, error) {
 	if e != nil || !identifier.MatchString(c.Tenant) || !validIssuer(c.Issuer) || c.Issuer != "https://"+u.Host+"/t/"+c.Tenant || c.Product == "" || c.Clock == nil || c.Keys == nil || c.Identity == nil || c.UOW == nil || c.Store == nil || c.Audit == nil || c.Authorize == nil || !validAudiences(c.UserAudience, c.ServiceAudience) {
 		return nil, invalid
 	}
+	c.Brand, e = c.Brand.Normalize()
+	if e != nil {
+		return nil, e
+	}
+	if e := c.Lifetimes.normalize(); e != nil {
+		return nil, e
+	}
 	if e := c.extensions(); e != nil {
 		return nil, e
 	}
 	c.Scopes = slices.Clone(c.Scopes)
 	c.Mappings = maps.Clone(c.Mappings)
+	c.Owners = maps.Clone(c.Owners)
+	for client, p := range c.Owners {
+		if !validClientID(client) || scope.Validate(p.Ref) != nil || p.Ref.TenantID != c.Tenant || p.Ref.Kind == "tenant" || p.Membership == nil || p.Permissions == nil || strings.TrimSpace(p.Permission) == "" {
+			return nil, invalid
+		}
+	}
 	for name, m := range c.Mappings {
 		if !strings.HasPrefix(name, "pg_") || !identifier.MatchString(name) || !slices.Contains(c.Scopes, m.Scope) || m.Resolve == nil {
 			return nil, invalid
@@ -193,6 +215,9 @@ func unavailable(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, `{"error":"temporarily_unavailable"}`)
 }
 
+//go:embed login.css
+var loginStyle []byte
+
 var routes = map[string]string{
 	"/external/callback":                "GET",
 	"/.well-known/openid-configuration": "GET",
@@ -230,6 +255,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, s.path)
+	if path == "/login.css" && s.cfg.UI != nil && r.Method == "GET" {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		_, _ = w.Write(loginStyle)
+		return
+	}
 	if path == "/register" {
 		if _, ok := uow.Current(r.Context()); ok {
 			unavailable(w)
@@ -350,6 +380,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route == "/.well-known/openid-configuration" && out.status == 200 {
 		if e = s.discovery(out); e != nil {
 			unavailable(w)
+			return
+		}
+	}
+	if (route == "/authorize/" || route == "/logout/") && out.status == http.StatusBadRequest && s.cfg.UI != nil && strings.Contains(r.Header.Get("Accept"), "text/html") {
+		body, err := s.cfg.UI.Render(r.Context(), interactionui.View{Product: s.cfg.Product, Brand: s.cfg.Brand, Step: "error", Action: s.path + "/", Style: s.path + "/login.css"})
+		if err != nil || len(body) == 0 || len(body) > maxResponse {
+			unavailable(w)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(body)
+		return
+	}
+	if (route == "/authorize/" || route == "/logout/") && out.status == http.StatusSeeOther && out.header.Get("Location") != "" && r.Header.Get("Sec-Fetch-Mode") == "navigate" {
+		for _, v := range out.header.Values("Set-Cookie") {
+			w.Header().Add("Set-Cookie", v)
+		}
+		if browserReturn(w, r, out.header.Get("Location")) {
 			return
 		}
 	}

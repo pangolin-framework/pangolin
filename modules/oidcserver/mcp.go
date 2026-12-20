@@ -104,11 +104,11 @@ func (s *Server) verifyMCP(ctx context.Context, raw string, _ *http.Request) (*a
 		if e != nil || grant.Subject != claims.Subject || grant.RevokedAt != 0 || !slices.Equal([]string(grant.Resources), []string{resource}) || !subset(scopes, strings.Fields(grant.Scopes)) {
 			return denied
 		}
-		if s.cfg.Authorize(c, Access{Action: "mcp.access", Resource: resource, Subject: claims.Subject, ClientID: claims.Client, Scopes: claims.Scope}) != nil {
+		if s.cfg.Authorize(c, Access{Action: "mcp.access", Owner: s.cfg.Owners[claims.Client].Ref, Resource: resource, Subject: claims.Subject, ClientID: claims.Client, Scopes: claims.Scope}) != nil {
 			// A valid token with no effective scope produces the SDK's 403.
 			scopes = nil
 		}
-		info = auth.TokenInfo{UserID: claims.Subject, Scopes: scopes, Expiration: claims.Expiry.Time(), Extra: map[string]any{"tenant": claims.Tenant, "client_id": claims.Client}}
+		info = auth.TokenInfo{UserID: claims.Subject, Scopes: scopes, Expiration: claims.Expiry.Time(), Extra: map[string]any{"tenant": claims.Tenant, "client_id": claims.Client, "owner": s.cfg.Owners[claims.Client].Ref}}
 		return nil
 	})
 	if e != nil {

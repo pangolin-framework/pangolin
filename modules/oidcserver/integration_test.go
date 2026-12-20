@@ -38,6 +38,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	web "github.com/pangolin-framework/pangolin/transport/http"
@@ -103,8 +104,8 @@ func openNode(t *testing.T, engine, file string, kr *keyring.Manager) *node {
 		}
 		ok(db.QueryRow(q).Scan(&version))
 		t.Log(engine, version)
-		runner := must(migration.New(db, d, migration.JoinFS(map[string]fs.FS{"upstream": upstream.MigrationsFor(d.Engine), "identity": iddb.MigrationsFor(d.Engine), "oidcserver": store.MigrationsFor(d.Engine), "events": ev.MigrationsFor(d.Engine), "audit": audit.MigrationsFor(d.Engine)}), 4400002, 5000000))
-		ok(runner.Apply(ctx, []migration.ModuleMigrations{{Module: "identity", Directory: "identity"}, {Module: "audit", Directory: "audit"}, {Module: "events", Directory: "events"}, {Module: "upstream", Directory: "upstream", DependsOn: []string{"identity"}}, {Module: "oidcserver", Directory: "oidcserver"}}))
+		runner := must(migration.New(db, d, migration.JoinFS(map[string]fs.FS{"upstream": upstream.MigrationsFor(d.Engine), "identity": iddb.MigrationsFor(d.Engine), "oidcserver": store.MigrationsFor(d.Engine), "events": ev.MigrationsFor(d.Engine), "audit": audit.MigrationsFor(d.Engine), "audit_chain": audit.ChainMigrationsFor(d.Engine)}), 4400002, 5000000))
+		ok(runner.Apply(ctx, []migration.ModuleMigrations{{Module: "identity", Directory: "identity"}, {Module: "audit", Directory: "audit"}, {Module: "audit_chain", Directory: "audit_chain", DependsOn: []string{"audit"}}, {Module: "events", Directory: "events"}, {Module: "upstream", Directory: "upstream", DependsOn: []string{"identity"}}, {Module: "oidcserver", Directory: "oidcserver"}}))
 	}
 	svc := must(identity.NewService(identity.Config{Store: must(iddb.NewStore(db, d)), KeyRing: kr, Encryptor: must(keyring.NewAESGCMEncryptor(kr, true)), Issuer: "https://id.test", Audience: "api", PasswordParams: identity.PasswordParams{MemoryKiB: 8192, Iterations: 1, Parallelism: 1, MinLength: 8}}))
 	return &node{d, db, defaults, m, svc, r}
@@ -154,10 +155,22 @@ func exerciseProvider(t *testing.T, engine string) {
 	ctx := oidc.ClientContext(t.Context(), hc)
 	path := "/t/" + tenant
 	iss := srv.URL + path
+	// Issue an existing Identity JWT before provisioning any OP key.
+	must(n.svc.Register(ctx, identity.RegisterRequest{TenantID: tenant, Username: "legacy", Email: "legacy@example.org", Password: "Test-only-3xy!"}))
+	existing := must(n.svc.Login(ctx, identity.LoginRequest{TenantID: tenant, Identifier: "legacy", Password: "Test-only-3xy!"}))
+	legacy := must(secid.NewPipeline(n.svc.AccessTokenVerifier()))
+	must(legacy.Authenticate(ctx, existing.AccessToken))
+	original := must(kr.Active(ctx, keyring.PurposeJWTSigning))
 	must(kr.Rotate(ctx, "oidc."+tenant, keyring.AlgRS256))
 	account := must(n.svc.Register(ctx, identity.RegisterRequest{TenantID: tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
 	cfg := op.Config{Tenant: tenant, Issuer: iss, Product: "Example", UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Keys: kr, Clock: clock.System(), Identity: n.svc, UOW: n.mgr, Store: must(store.New(n.d, must(keyring.NewAESGCMEncryptor(kr, true)))), Audit: audit.NewRecorder(n.d)}
 	log := &faultAudit{Auditor: cfg.Audit}
+	auditDB := n.db
+	if pg, ok := n.res.(*postgres.Resource); ok {
+		auditDB = stdlib.OpenDBFromPool(pg.Pool)
+		t.Cleanup(func() { auditDB.Close() })
+	}
+	cfg.AuditReader = checkedAudit{must(audit.NewManager(auditDB, n.d)), t}
 	cfg.Audit = log
 	var deny atomic.Bool
 	var denyPolicy atomic.Bool
@@ -175,6 +188,7 @@ func exerciseProvider(t *testing.T, engine string) {
 		}
 		return []string{"reader"}, nil
 	}}}
+	members, roleStore := ownerFixture(ctx, &cfg, account.ID)
 	host := must(rt.New(rt.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, []config.Source{{Name: "defaults", Values: map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4"}}}))
 	bridge := newBridge(t, ctx, n, kr, tenant, account.ID, iss)
 	root := &op.Module{Tenants: []op.Config{cfg}}
@@ -221,6 +235,10 @@ func exerciseProvider(t *testing.T, engine string) {
 	const j = "application/json"
 	const form = "application/x-www-form-urlencoded"
 	base := iss + "/api/v1/oidc-admin/"
+	metadata := string(req("GET", iss+"/.well-known/openid-configuration", "", "", "", 200))
+	if !strings.Contains(metadata, "claims_supported") || !strings.Contains(metadata, "pg_roles") {
+		t.Fatal("missing claims metadata")
+	}
 	req("GET", iss+"/token", "", "", "", 405)
 	req("GET", iss+"/unknown", "", "", "", 404)
 	req("POST", iss+"/token", "a=1&a=2", form, "", 400)
@@ -307,6 +325,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	if local.Subject != account.ID || local.Issuer != iss {
 		t.Fatal("wrong issuer after external authentication")
 	}
+	exerciseOwner(t, ctx, members, roleStore, oa, iss, req)
 	invalidCode := authorize()
 	goodVerifier := invalidCode.Get("code_verifier")
 	invalidCode.Set("code_verifier", oauth2.GenerateVerifier())
@@ -346,6 +365,18 @@ func exerciseProvider(t *testing.T, engine string) {
 	if user.Subject != id.Subject {
 		t.Fatal("userinfo subject")
 	}
+	must(legacy.Authenticate(ctx, existing.AccessToken))
+	for _, token := range []string{pair["access_token"].(string), pair["id_token"].(string)} {
+		if _, err := legacy.Authenticate(ctx, token); !errors.Is(err, secid.ErrUnauthenticated) {
+			t.Fatal("OIDC token accepted by local JWT validator")
+		}
+	}
+	if _, err := rp.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: existing.AccessToken})); err == nil {
+		t.Fatal("local JWT accepted by OP")
+	}
+	if active(map[string]any{"access_token": existing.AccessToken}) {
+		t.Fatal("local JWT introspected as OIDC")
+	}
 	if active(revoked) || !active(pair) || token(code, 400)["error"] != "invalid_grant" || active(pair) {
 		t.Fatal("code reuse")
 	}
@@ -364,14 +395,19 @@ func exerciseProvider(t *testing.T, engine string) {
 	peerConfig.UOW, peerConfig.Identity = peerNode.mgr, peerNode.svc
 	peerConfig.Store = must(store.New(peerNode.d, must(keyring.NewAESGCMEncryptor(kr, true))))
 	peer := must(op.New(ctx, peerConfig))
-	race := func(v url.Values) {
+	race := func(v url.Values, separate bool) {
 		type reply struct {
 			status  int
 			payload map[string]any
 		}
 		replies := make(chan reply, 2)
 		start := make(chan struct{})
-		for _, handler := range []*op.Server{server, peer} {
+		for i, handler := range []*op.Server{server, peer} {
+			if separate && i == 1 {
+				invoke := processPeer(t, kr, peerInput{Engine: engine, File: file, Issuer: iss, Tenant: tenant, Body: v.Encode(), Secret: result.Secret})
+				go func() { <-start; v := invoke(); replies <- reply{v.Status, v.Payload} }()
+				continue
+			}
 			r := httptest.NewRequestWithContext(ctx, "POST", oa.Endpoint.TokenURL, strings.NewReader(v.Encode()))
 			r.SetBasicAuth("demo", result.Secret)
 			r.Header.Set("Content-Type", form)
@@ -393,7 +429,20 @@ func exerciseProvider(t *testing.T, engine string) {
 			t.Fatalf("contenders: %d %d", win.status, lose.status)
 		}
 	}
-	race(authorize())
+	race(authorize(), false)
+	race(authorize(), true)
+	if os.Getenv("OIDC_PREVIOUS_TEST_BINARY") != "" {
+		previous := processPeer(t, kr, peerInput{Engine: engine, File: file, Issuer: iss, Tenant: tenant, Secret: result.Secret})()
+		if previous.Status != 200 || !active(previous.Payload) {
+			t.Fatal("previous grant unreadable")
+		}
+		request := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {previous.Payload["refresh_token"].(string)}}
+		rotated := token(request, 200)
+		if !active(rotated) || token(request, 400)["error"] != "invalid_grant" || active(rotated) {
+			t.Fatal("previous family replay")
+		}
+		t.Log("previous grant rotation and replay passed", engine)
+	}
 	narrow := token(authorize(), 200)
 	projectionFail.Store(true)
 	narrowed := token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {narrow["refresh_token"].(string)}, "scope": {"openid"}}, 200)
@@ -405,7 +454,9 @@ func exerciseProvider(t *testing.T, engine string) {
 		t.Fatal("lost scope still present in ID token")
 	}
 	issued := token(authorize(), 200)
-	race(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {issued["refresh_token"].(string)}})
+	race(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {issued["refresh_token"].(string)}}, false)
+	issued = token(authorize(), 200)
+	race(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {issued["refresh_token"].(string)}}, true)
 	issued = token(authorize(), 200)
 	type listing struct {
 		Items []struct {
@@ -595,6 +646,11 @@ func exerciseProvider(t *testing.T, engine string) {
 		}
 	}
 	for _, mutate := range []func(*op.Config){
+		func(c *op.Config) { c.Brand.Logo = "../bad" },
+		func(c *op.Config) { c.Lifetimes.Code = 3600 },
+		func(c *op.Config) {
+			c.Owners = map[string]op.OwnerPolicy{"demo": {Ref: scope.ScopeRef{TenantID: other, Kind: "org.organization", ID: "x"}}}
+		},
 		func(c *op.Config) { c.Issuer += "/" },
 		func(c *op.Config) { c.Scopes = []string{"openid"} },
 		func(c *op.Config) { c.Mappings = nil; c.Scopes = []string{"openid"} },
@@ -611,6 +667,16 @@ func exerciseProvider(t *testing.T, engine string) {
 		t.Fatal("insecure admin origin")
 	}
 	must(kr.Rotate(ctx, "oidc."+tenant, keyring.AlgRS256))
+	if must(kr.Active(ctx, keyring.PurposeJWTSigning)).ID != original.ID {
+		t.Fatal("OP key rotation changed the local signing key")
+	}
+	must(legacy.Authenticate(ctx, existing.AccessToken))
+	refreshed := must(n.svc.Refresh(ctx, existing.RefreshToken, ""))
+	must(legacy.Authenticate(ctx, refreshed.AccessToken))
+	ok(n.svc.RevokeSession(ctx, tenant, existing.Account.ID, existing.SessionID))
+	if _, err := legacy.Authenticate(ctx, refreshed.AccessToken); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatal("local JWT revocation ignored")
+	}
 	var set struct{ Keys []map[string]any }
 	ok(json.Unmarshal(req("GET", iss+"/jwks", "", "", "", 200), &set))
 	if len(set.Keys) != 2 || set.Keys[0]["kid"] == set.Keys[1]["kid"] {
@@ -653,6 +719,68 @@ func exerciseProvider(t *testing.T, engine string) {
 	}
 	deny.Store(true)
 	req("GET", base+"operations/"+problem.OperationID, "", j, "admin", 403)
+	deny.Store(false)
+	// An injected downstream error carries a distinct RequiresNew operation.
+	// Use a read transaction so SQLite never needs a second concurrent writer.
+	fault := cfg
+	var childID string
+	fault.Append = func(c context.Context, _ audit.Record) error {
+		return fault.UOW.Within(c, uow.Options{Mode: uow.ReadOnly, Transaction: uow.Transactional, Propagation: uow.RequiresNew}, func(child context.Context) error {
+			sc, _ := uow.Current(child)
+			childID = sc.ID()
+			_, rev, e := fault.Store.Read(child, "client", "demo")
+			if rev != 3 {
+				return errors.New("unexpected independent snapshot")
+			}
+			return e
+		})
+	}
+	mixed := must(must(op.New(ctx, fault)).Admin(srv.URL, adminAuth))
+	request := httptest.NewRequest("POST", base+"clients/demo/rotate-secret", strings.NewReader(`{"revision":3}`))
+	request.Header = rotate.Header.Clone()
+	answer := httptest.NewRecorder()
+	mixed.ServeHTTP(answer, request)
+	var detail web.Problem
+	ok(json.Unmarshal(answer.Body.Bytes(), &detail))
+	if answer.Code != 503 || detail.Outcome != "rolled_back" || detail.OperationID == "" || detail.OperationID == childID || len(detail.RelatedTransactions) != 1 || detail.RelatedTransactions[0].OperationID != childID || detail.RelatedTransactions[0].Code != "UOW_COMMIT_UNKNOWN" || strings.Contains(answer.Body.String(), "clientSecret") || strings.Contains(answer.Body.String(), "private_marker") {
+		t.Fatalf("nested outcome %d %s %s related=%d", answer.Code, detail.Outcome, detail.Code, len(detail.RelatedTransactions))
+	}
+	req("GET", base+"operations/"+detail.OperationID, "", j, "admin", 404)
+	req("GET", base+"operations/"+childID, "", j, "admin", 404)
+	var unchanged op.Client
+	ok(json.Unmarshal(req("GET", base+"clients/demo", "", j, "admin", 200), &unchanged))
+	if unchanged.Revision != 3 {
+		t.Fatal("nested failure changed client")
+	}
+	events := string(req("GET", base+"audit?action=oidc.login", "", j, "admin", 200))
+	if !strings.Contains(events, "oidc.login") || strings.Contains(events, "clientSecret") || strings.Contains(events, "oidc.client.") {
+		t.Fatal("audit query did not isolate actions")
+	}
+	req("GET", base+"audit?action=other", "", j, "admin", 422)
+	req("GET", base+"audit?after=bad", "", j, "admin", 422)
+	for _, query := range []string{"actor=a&actor=b", "before=yesterday", "from=bad", "from=2025-03-02T00:00:00Z&to=2024-03-02T00:00:00Z", "resourceHash=abc", "result=%20", "unsupported=x"} {
+		req("GET", base+"audit?"+query, "", j, "admin", 422)
+	}
+	var records struct {
+		Items []struct{ Actor, ResourceHash, Result string }
+	}
+	ok(json.Unmarshal([]byte(events), &records))
+	event := records.Items[0]
+	filter := url.Values{"actor": {event.Actor}, "resourceHash": {event.ResourceHash}, "result": {event.Result}, "from": {"2020-01-01T00:00:00Z"}, "to": {"2100-01-01T00:00:00Z"}}
+	if !strings.Contains(string(req("GET", base+"audit?"+filter.Encode(), "", j, "admin", 200)), event.ResourceHash) {
+		t.Fatal("audit filter lost event")
+	}
+	filter.Set("actor", "nobody")
+	if strings.Contains(string(req("GET", base+"audit?"+filter.Encode(), "", j, "admin", 200)), event.ResourceHash) {
+		t.Fatal("ignored actor filter")
+	}
+	bound := must(adminAuth(func() *http.Request {
+		r := httptest.NewRequest("GET", base, nil)
+		r.Header.Set("X-Test", "admin")
+		return r
+	}()))
+	cfg.UOW = n.mgr
+	checkCleanup(t, cfg, bound)
 }
 
 type lostResource struct{ database.Resource }

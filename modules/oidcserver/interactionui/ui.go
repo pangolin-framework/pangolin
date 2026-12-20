@@ -21,6 +21,9 @@ type Provider struct {
 
 // View contains only display data and a single-use form proof.
 type View struct {
+	Owner        string     `json:"owner,omitempty"`
+	Brand        Brand      `json:"brand"`
+	Style        string     `json:"-"`
 	RedirectHost string     `json:"redirectHost,omitempty"`
 	Resource     string     `json:"resource,omitempty"`
 	Account      string     `json:"account,omitempty"`

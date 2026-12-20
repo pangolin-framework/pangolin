@@ -1,0 +1,15 @@
+* { box-sizing: border-box }
+html { --accent:#116349; background:#f3f7f5; color:#182824; font:16px/1.55 system-ui,sans-serif }
+html[data-palette=ocean] { --accent:#175799 }
+html[data-palette=plum] { --accent:#753a73 }
+html[data-background=mist] { background:linear-gradient(140deg,#e2edf3,#f9fbfa 60%,#e2eee7) }
+body { margin:0; min-height:100svh; display:grid; place-items:center; padding:1rem }
+main { width:min(100%,28rem); background:white; box-shadow:0 .6rem 3rem #18333210; border:1px solid #dbe4e2; border-radius:1rem; padding:clamp(1rem,5vw,2rem); overflow-wrap:anywhere }
+h1 { font-size:1rem; color:var(--accent); margin:0 }
+h2 { font-size:1.35rem; margin:.8rem 0 }
+img { max-width:10rem; max-height:3rem }
+label { display:block; margin:.75rem 0 }
+input,button { display:block; width:100%; border-radius:.45rem; padding:.65rem; font:inherit; color:inherit; background:white; border:1px solid #849490 }
+button { margin-top:.75rem; background:var(--accent); color:white; border:0; cursor:pointer }
+button[value=deny],button[name=provider] { background:#eef3f3; color:var(--accent) }
+:focus-visible { outline:3px solid var(--accent); outline-offset:3px }

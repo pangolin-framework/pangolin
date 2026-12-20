@@ -10,6 +10,12 @@ description: 在開發分支測試租戶專用的 OpenID Provider，選配管理
 
 若要讓其他應用使用你的帳號系統登入，可在 Host 裡組裝 `modules/oidcserver`。若要讓使用者以外部供應商登入你的應用，請參閱[外部登入](oidc.md)。
 
+## 只需要原有 JWT 時
+
+單一應用或封閉網路可繼續使用 [Identity](accounts.md)。沿用原本的簽章金鑰、Issuer、Audience 與 Session 儲存區，使用 `Service.Login` 和 `Service.Refresh` 取得本機 JWT，透過 `Service.AccessTokenVerifier()` 驗證。只需 Identity 遷移，不需安裝 OIDC Server、設定外部 IdP、建立 OAuth Client 或開放探索端點。
+
+若同時啟用 OIDC，原 API 仍走既有 JWT 驗證器。OP 另用 `oidc.<tenant>` 簽章用途及獨立的 Issuer 和 Audience。由路由指定驗證器，憑證不符時直接拒絕。
+
 ## 先在本機完成一次登入
 
 取得包含此子模組的原始碼與專案指定的 Go 工具鏈，在倉庫根目錄執行下列指令。
@@ -32,3 +38,11 @@ go -C modules/oidcserver test -count=1 -v ./...
 透過 `SessionResolver` 接入宿主的 Identity Session。確認同一租戶、登入時間及 MFA 政策後，可直接進入同意步驟。透過 `AuthenticationProvider` 可將本機帳密和 `upstreamoidc.Method` 放在同一頁。外部回呼須設為 `{issuer}/external/callback`，帳號必須完成本機綁定。組裝方式見 `bridge_test.go`。
 
 MCP 和 DCR 都要明確啟用。設定 `Config.MCP` 的資源網址和 Scope，使用 `ProtectMCP` 包裝工具服務，另將資源探索及授權伺服器探索路徑導到同一個 Handler。若要自動註冊公開 Client，設定 `Config.DCR` 的準入、數量上限及 Scope。MCP 用戶端要把同一個資源網址用於註冊政策、授權及兌碼。可執行範例見 `mcp_test.go`。
+
+## 設定登入外觀、稽核及清理
+
+先以 `Config.Brand` 設定租戶的 `Language`（`zh-Hant`、`en`、`ja`）、`Palette`（`forest`、`ocean`、`plum`）和 `Background`（`plain`、`mist`）。例如 `Logo` 設為 `portal` 時，宿主需提供同源檔案 `/oidc-brand/portal.svg`。請保留 `{issuer}/login.css` 路由。
+
+`oidcserver.AdminOpenAPI()` 回傳管理 API 的 OpenAPI 3.0.3 JSON。需要查詢稽核事件時，依序套用 `audit.MigrationsFor`、`audit.ChainMigrationsFor`，再將 `audit.NewManager` 建立的服務傳入 `Config.AuditReader`。使用有 `audit.read` 權限的管理 Session 呼叫 `GET audit?action=oidc.login`。未設定讀取服務時此端點回 404。
+
+`Config.Lifetimes` 使用秒數，零值採預設設定。由宿主排程呼叫 `Server.Cleanup`，從空的 `Cursor` 開始，每次成功後沿用 `Next`，直到 `Next.Kind` 為空。也可以在宿主工作程序執行 `Server.RunCleanup`，以取消 context 停止。

@@ -10,6 +10,12 @@ This module is in development on `0.9.0-dev`. Its release version is undecided.
 
 Use `modules/oidcserver` to let other applications sign in through your accounts. To accept sign-ins from another provider, see [External login](oidc.md).
 
+## Keep using local JWTs
+
+For a standalone or isolated deployment, keep [Identity](accounts.md), its signing keys, issuer, audience and session store. Use `Service.Login` and `Service.Refresh` to obtain local JWTs and `Service.AccessTokenVerifier()` to verify them. Only Identity migrations are needed. You can omit the OIDC Server, upstream provider, OAuth clients and discovery endpoints.
+
+When both modes run together, keep the existing JWT verifier on your API routes. Give the OP its own `oidc.<tenant>` signing purpose, issuer and audience. Select the verifier by route and reject mismatched credentials.
+
 ## Run a local login flow
 
 Check out a revision containing this module, install the project's Go toolchain and run this command from the repository root.
@@ -32,3 +38,11 @@ go -C modules/oidcserver test -count=1 -v ./...
 Use `SessionResolver` to supply an existing Identity session. The OP checks the tenant, authentication time and MFA policy before proceeding to consent. An `AuthenticationProvider` can offer both passwords and `upstreamoidc.Method`. Register `{issuer}/external/callback` upstream and link the local account first. See `bridge_test.go` for the wiring.
 
 MCP and DCR are independently opt-in. Configure the resource URL and scopes in `Config.MCP`, wrap the tool service with `ProtectMCP` and route resource and authorization server discovery requests to that handler. To register public clients dynamically, set admission, capacity and scopes in `Config.DCR`. Use the same MCP resource URL for the registration policy, authorization and code exchange. See `mcp_test.go` for a runnable example.
+
+## Configure the sign-in page, audit access and cleanup
+
+Set `Language` (`zh-Hant`, `en`, `ja`), `Palette` (`forest`, `ocean`, `plum`) and `Background` (`plain`, `mist`) in `Config.Brand` for each tenant. If `Logo` is `portal`, serve `/oidc-brand/portal.svg` on the same origin. Keep the `{issuer}/login.css` route available.
+
+`oidcserver.AdminOpenAPI()` returns the management API contract as OpenAPI 3.0.3 JSON. To query audit events, apply `audit.MigrationsFor` followed by `audit.ChainMigrationsFor`. Pass the manager from `audit.NewManager` to `Config.AuditReader`. Use an admin session with `audit.read` to call `GET audit?action=oidc.login`. Without a reader, this endpoint returns 404.
+
+`Config.Lifetimes` uses seconds. Leave the struct empty for defaults. Schedule `Server.Cleanup` with an empty `Cursor`. After each successful batch, pass `Next` to the next call until `Next.Kind` is empty. Alternatively, run `Server.RunCleanup` in a host worker and cancel its context to stop it.

@@ -2,6 +2,12 @@
 
 本目錄是選配的 Go 子模組。請用同一個 checkout 的框架與子模組執行，因為 `identity.Service.CheckSession` 仍在開發分支。尚未發行，不提供獨立執行檔或管理前端。外部登入用戶端位於 `modules/identity/oidc`。
 
+## 僅使用既有 JWT 的部署
+
+封閉網路或只需本機驗證的服務可繼續使用 [Identity](../identity/README.md)。維持現有 Issuer、Audience、`keyring.PurposeJWTSigning`、Session 資料和有效期政策，使用 `Service.Login`、`Service.AccessTokenVerifier()`、`Service.Refresh` 和 `Service.RevokeSession`。不需要安裝此子模組、設定 OP 金鑰、套用 OP 遷移或連到探索端點。[獨立測試](../identity/database/jwt_compat_test.go)只套用 Identity 遷移。
+
+並存時保持原有 API 的 JWT 驗證管線。OP 使用專屬簽章用途，對使用者及服務配置獨立受眾。不要把 OP 的 ID Token 或 Access Token 當成本機 JWT，或在驗證失敗時改用另一套驗證器。原有憑證仍須符合時效、帳號及撤銷政策。
+
 ## 從可執行範例開始
 
 在倉庫根目錄使用專案指定的 Go 工具鏈。
@@ -63,4 +69,24 @@ go -C modules/oidcserver vet ./...
 
 機密與服務 Client 的密鑰只在建立或輪替成功時顯示。過期版本回 409。收到 `UOW_COMMIT_UNKNOWN` 時，保留 `operationId` 並以原管理者查詢 `operations/{id}`，無紀錄仍不能視為回滾。切勿自動重送。對帳不返回原密鑰，如有必要，確認當前版本後重新授權輪替。
 
-目前 `audit` 僅列出管理操作紀錄。已驗項目與缺口見[實作驗證紀錄](../../docs/evidence/oidcserver-implementation.md)。
+用 `oidcserver.AdminOpenAPI()` 取得[管理契約](admin.v1.openapi.json)的獨立副本。Host 決定是否提供文件下載。若要查詢必要稽核，部署時須在 `audit.MigrationsFor` 後套用 `audit.ChainMigrationsFor`，再用應用程式角色的連線呼叫 `audit.NewManager`，把回傳的 Manager 設定到 `Config.AuditReader`。未提供讀取服務時 `GET audit` 回 404，必要稽核仍須寫入。
+
+`GET audit` 接受 `action`、`actor`、`result`、`resourceHash`、`from`、`to` 和 `after`。時間為 RFC 3339，起訖皆包含，資源用 64 位十六進位摘要。回傳目前租戶的 OIDC 事件，先檢查 `audit.read`，再逐項以事件 ID 驗權，不提供原始紀錄或擴充欄位。`after` 使用上次的 `next`，是即時分頁的位移量。新增事件可能改變排序位置。
+
+## 單一 owner 與角色投影
+
+只需租戶權限的應用可省略 `Config.Owners`。需要組織隔離時，由宿主以 Client ID 對應一筆 `OwnerPolicy`，指定同租戶的 `Ref`、`Membership`、`Permissions` 和 `Permission`。不能在授權網址或註冊內容指定 owner。`scope.MembershipChecker` 必須在退出再加入後給予新版本。`policy.PrincipalAuthorizer` 必須檢查指定主體的目前權限。宿主另以 `Config.Authorize` 的 `owner.access` 檢查治理限制，`Access.Owner` 是已設定的完整資源範圍，`Resource` 是需要的權限。
+
+同意頁會顯示 owner ID。授權繫結 owner、權限和會員版本，變更或移除繫結會使既有組織授權失效。Claim 解析器只可查詢 `Access.Owner` 中該主體的角色。MCP 工具可從 `Extra["owner"]` 取得指定的 `scope.ScopeRef`，未指定時為零值。工具仍需自行查驗實際資料歸屬。見[整合範例](owner_test.go)。
+
+## 登入外觀及回呼
+
+每租戶的 `Config.Brand` 支援語言 `zh-Hant`、`en`、`ja`，主色 `forest`、`ocean`、`plum` 和背景 `plain`、`mist`。Logo 僅接受 1 至 48 個英數、底線或連字號，宿主提供同源的 `/oidc-brand/{Logo}.svg`。啟用 UI 後由模組提供 `{issuer}/login.css`。原生表單只送到同源。瀏覽器導覽型 POST 透過無腳本頁面與備用連結前往已驗證的 RP 或上游登入頁。JSON 客戶端仍按 303 處理，應自行管理 Cookie，避免記錄帶有 code 的 Location。
+
+## 期限與清理
+
+`Config.Lifetimes` 為全零時，互動、授權碼、Access Token、ID Token、Refresh Token、家族上限、過期保留時間依序為 600、300、900、600、3600、86400、86400 秒。自訂時必須填完七項。既有家族沿用儲存的上限，早於此欄位的授權沿用一天。Identity Session 仍受 Identity 的有效期和閒置政策限制。
+
+由宿主在沒有既有 UOW 的背景工作呼叫 `Server.Cleanup(ctx, cursor, limit)`。從 `oidcserver.Cursor{}` 開始，每次掃描單一類別的 1 至 500 筆，只在成功時保存 `Batch.Next`，其 `Kind` 為空代表掃完。失敗或提交未確認時保留原游標。也可使用有 `clock.TimerClock` 的 `Server.RunCleanup(ctx, interval, limit)`，每個間隔做一頁，遇錯停止，宿主負責取消、等待和重新啟動。
+
+清理以租戶、類別、ID 及版本條件刪除。家族到期後另保留最長 Access Token 期限與保留時間，刪除 grant 後才清理對應 code、Refresh 摘要與同意。操作對帳保留 30 天再加保留時間。無法確定期限的歷史 Session 或對帳列會保留。此工作不刪除 Client、DCR 額度、Identity 資料或平台稽核。已驗項目與限制見[實作驗證紀錄](../../docs/evidence/oidcserver-implementation.md)。

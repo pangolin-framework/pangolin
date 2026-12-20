@@ -1,7 +1,7 @@
-<h2>完成第二步驗證</h2>
-<p>請再次輸入帳號、密碼，並提供驗證碼或復原碼。</p>
-<label>帳號 <input name="username" autocomplete="username" required></label>
-<label>密碼 <input name="password" type="password" autocomplete="current-password" required></label>
-<label>驗證碼 <input name="totp" autocomplete="one-time-code"></label>
-<label>復原碼 <input name="recovery" type="password" autocomplete="off"></label>
-<button>驗證</button>
+<h2>{{.Text "完成第二步驗證" "Complete verification" "追加認証"}}</h2>
+<p>{{.Text "請再次輸入帳號、密碼，並提供驗證碼或復原碼。" "Enter your credentials again and supply an authenticator or recovery code." "ログイン情報と認証コードまたはリカバリーコードを入力してください。"}}</p>
+<label>{{.Text "帳號 " "Account " "アカウント "}}<input name="username" autocomplete="username" required></label>
+<label>{{.Text "密碼 " "Password " "パスワード "}}<input name="password" type="password" autocomplete="current-password" required></label>
+<label>{{.Text "驗證碼 " "Authenticator code " "認証コード "}}<input name="totp" autocomplete="one-time-code"></label>
+<label>{{.Text "復原碼 " "Recovery code " "リカバリーコード "}}<input name="recovery" type="password" autocomplete="off"></label>
+<button>{{.Text "驗證" "Verify" "確認"}}</button>

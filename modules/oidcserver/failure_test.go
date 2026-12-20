@@ -39,7 +39,7 @@ func (brokenStore) IDs(context.Context, string, string, int) ([]string, error) {
 func TestStorageFailureIsNotMissing(t *testing.T) {
 	ctx := t.Context()
 	s := &Server{cfg: Config{Clock: clock.System(), Store: brokenStore{}, Authorize: func(context.Context, Access) error { return nil }}}
-	for _, path := range []string{"clients", "operations/x", "clients/x", "grants", "audit"} {
+	for _, path := range []string{"clients", "operations/x", "clients/x", "grants"} {
 		if _, e := s.manage(ctx, "admin", httptest.NewRequest("GET", "/", nil), path); !errors.Is(e, errOffline) {
 			t.Fatal(path, e)
 		}

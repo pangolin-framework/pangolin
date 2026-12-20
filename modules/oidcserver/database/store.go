@@ -152,3 +152,17 @@ func (s *Store) IDs(ctx context.Context, kind, after string, limit int) ([]strin
 	}
 	return ids, rows.Err()
 }
+
+// Delete fences cleanup against a concurrent state change.
+func (s *Store) Delete(ctx context.Context, kind, id string, revision int64) (bool, error) {
+	ex, t, e := current(ctx)
+	if e != nil {
+		return false, e
+	}
+	p := s.d.Placeholder
+	result, e := ex.Exec(ctx, "DELETE FROM "+s.table+" WHERE tenant_id="+p(1)+" AND category="+p(2)+" AND record_id="+p(3)+" AND revision="+p(4), t, kind, id, revision)
+	if e != nil {
+		return false, e
+	}
+	return result.RowsAffected == 1, nil
+}

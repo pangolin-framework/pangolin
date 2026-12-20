@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"maps"
 	"net/http"
 	"net/url"
@@ -36,6 +37,8 @@ func validProof(r *http.Request, id, proof string) bool {
 
 func (a *adapter) render(w http.ResponseWriter, r *http.Request, v interactionui.View, id string) (string, error) {
 	v.Product = a.cfg.Product
+	v.Brand = a.cfg.Brand
+	v.Style = a.path + "/login.css"
 	browser := oauth2.GenerateVerifier()
 	v.CSRF = oauth2.GenerateVerifier()
 	proof := digest(browser + "." + v.CSRF)
@@ -57,9 +60,31 @@ func (a *adapter) render(w http.ResponseWriter, r *http.Request, v interactionui
 	if len(body) == 0 || len(body) > maxResponse {
 		return "", a.fail(invalid)
 	}
-	a.cookie(w, id, browser, 600)
+	a.cookie(w, id, browser, a.cfg.Lifetimes.Interaction)
 	_, e = w.Write(body)
 	return proof, a.fail(e)
+}
+
+// Browsers apply form-action to redirects too. End a same-origin form
+// submission before navigating to the validated RP or external provider.
+var continuePage = template.Must(template.New("continue").Parse(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={{.}}"><title>Continue</title></head><body><a rel="noreferrer" href="{{.}}">Continue</a></body></html>`))
+
+func browserReturn(w http.ResponseWriter, r *http.Request, target string) bool {
+	if r.Method != "POST" || r.Header.Get("Sec-Fetch-Mode") != "navigate" || target == "" {
+		return false
+	}
+	if !validRedirect(target) && !loopback(target) {
+		unavailable(w)
+		return true
+	}
+	h := w.Header()
+	h.Del("Location")
+	h.Del("Content-Length")
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Content-Security-Policy", "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+	h.Set("Referrer-Policy", "no-referrer")
+	_ = continuePage.Execute(w, target)
+	return true
 }
 
 func rejected() (g.Status, error) {
@@ -82,6 +107,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 				return rejected()
 			}
 			view.RedirectHost, view.Resource, view.Account = redirect.Host, client.Resource, accountName
+			view.Owner = a.cfg.Owners[cl.ID].Ref.ID
 		}
 		if step == "login" {
 			methods, e := a.methods(c, x)
@@ -131,6 +157,9 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		}
 		sessionToken, e = methods.Password(c, identity.LoginRequest{TenantID: a.cfg.Tenant, Identifier: name, Password: r.PostForm.Get("password"), TOTPCode: r.PostForm.Get("totp"), RecoveryCode: r.PostForm.Get("recovery")})
 		if errors.Is(e, identity.ErrTOTPRequired) {
+			if step == "mfa" {
+				return rejected()
+			}
 			x.Store["user"] = digest(name)
 			return show("mfa")
 		}
@@ -171,7 +200,15 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			return show("login")
 		}
 	}
-	if !valid || a.cfg.Authorize(c, Access{Action: "grant.consent", ClientID: cl.ID, Subject: account.ID, Scopes: x.Scopes}) != nil {
+	if valid && step != "consent" {
+		stamp, err := a.ownerStamp(c, cl.ID, account.ID)
+		if err != nil {
+			valid = false
+		} else if stamp != "" {
+			x.Store["owner_stamp"] = stamp
+		}
+	}
+	if !valid || step == "consent" && !a.ownerMatches(c, cl.ID, account.ID, x.Store) || a.cfg.Authorize(c, Access{Action: "grant.consent", Owner: a.cfg.Owners[cl.ID].Ref, ClientID: cl.ID, Subject: account.ID, Scopes: x.Scopes}) != nil {
 		if step == "login" || step == "mfa" || step == "external" {
 			// Roll back the newly created Identity session if the host
 			// cannot admit this login to the consent step.
@@ -185,7 +222,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			return g.StatusFailure, a.fail(e)
 		}
 		if v == 0 {
-			if e = save(c, a.cfg.Store, "session", digest(sess.ID), 0, sessionLink{Subject: account.ID, Session: sess.ID}); e != nil {
+			if e = save(c, a.cfg.Store, "session", digest(sess.ID), 0, sessionLink{ExpiresAt: sess.ExpiresAt.Unix(), Subject: account.ID, Session: sess.ID}); e != nil {
 				return g.StatusFailure, a.fail(e)
 			}
 		} else if link.Subject != account.ID || link.Session != sess.ID || link.Revoked {

@@ -37,11 +37,13 @@ type clientRecord struct {
 }
 
 type consent struct {
+	Owner                   scope.ScopeRef
 	Client, Subject, Scopes string
 	Revoked                 bool
 }
 
 type sessionLink struct {
+	ExpiresAt        int64 `json:"expires_at,omitempty"`
 	Subject, Session string
 	Revoked          bool
 }
@@ -65,11 +67,12 @@ func (s *Server) endSession(ctx context.Context, id string, rev int64) error {
 }
 
 type receipt struct {
-	ID       string `json:"operationId"`
-	Action   string `json:"action"`
-	Resource string `json:"resource"`
-	Revision int64  `json:"revision"`
-	Actor    string `json:"actor"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	ID        string `json:"operationId"`
+	Action    string `json:"action"`
+	Resource  string `json:"resource"`
+	Revision  int64  `json:"revision"`
+	Actor     string `json:"actor"`
 }
 
 func (s *Server) validClient(c Client) bool {
@@ -87,6 +90,9 @@ func (s *Server) validClient(c Client) bool {
 		}
 	}
 	if c.Kind == "service" {
+		if _, owned := s.cfg.Owners[c.ID]; owned {
+			return false
+		}
 		return len(c.Claims) == 0 && len(c.RedirectURIs) == 0 && len(c.LogoutURIs) == 0 && !slices.Contains(c.Scopes, "openid")
 	}
 	seenClaims := map[string]bool{}
@@ -229,11 +235,11 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 		case "capabilities":
 			var ops []string
 			for _, a := range []string{"client.read", "client.create", "client.policy", "client.edit", "client.disable", "client.enable", "client.rotate-secret", "grant.read", "grant.revoke", "session.read", "session.revoke", "consent.read", "consent.revoke", "issuer.read", "audit.read"} {
-				if allowed(a, "") {
+				if (a != "audit.read" || s.cfg.AuditReader != nil) && allowed(a, "") {
 					ops = append(ops, a)
 				}
 			}
-			return map[string]any{"operations": ops}, nil
+			return map[string]any{"operations": ops, "pageSize": 50, "maxBodyBytes": 65536, "clientKinds": []string{"public", "confidential", "service"}, "dcr": s.cfg.DCR != nil, "mcp": s.cfg.MCP != nil}, nil
 		case "issuer", "keys", "scopes", "audiences", "claim-mappings":
 			if !allowed("issuer.read", "") {
 				return nil, denied
@@ -253,8 +259,10 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 				return []string{s.cfg.UserAudience, s.cfg.ServiceAudience}, nil
 			}
 			return map[string]string{"issuer": s.cfg.Issuer}, nil
-		case "clients", "grants", "audit", "sessions", "consents":
-			kind := map[string]string{"clients": "client", "grants": "grant", "audit": "operation", "sessions": "session", "consents": "consent"}[path]
+		case "audit":
+			return s.auditEvents(ctx, r, allowed)
+		case "clients", "grants", "sessions", "consents":
+			kind := map[string]string{"clients": "client", "grants": "grant", "sessions": "session", "consents": "consent"}[path]
 			action := strings.TrimSuffix(path, "s") + ".read"
 			if !allowed(action, "") {
 				return nil, denied
@@ -303,12 +311,6 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 						return nil, e
 					}
 					items = append(items, entry)
-				case "operation":
-					entry, _, e := load[receipt](ctx, db, kind, key)
-					if e != nil {
-						return nil, e
-					}
-					items = append(items, entry)
 				}
 			}
 			return map[string]any{"items": items, "next": next}, nil
@@ -325,6 +327,7 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 			if v == 0 || op.Actor != actor || !allowed(op.Action, op.Resource) {
 				return nil, missing
 			}
+			op.ExpiresAt = 0
 			return op, nil
 		case "clients":
 			if !allowed("client.read", id) {
@@ -382,7 +385,7 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 		return nil, denied
 	}
 	sc, _ := uow.Current(ctx)
-	op := receipt{sc.ID(), action, id, edit.Revision + 1, actor}
+	op := receipt{s.cfg.Clock.Now().Unix() + 30*86400, sc.ID(), action, id, edit.Revision + 1, actor}
 	out := map[string]any{"operationId": op.ID, "revision": op.Revision}
 	if action == "grant.revoke" || action == "session.revoke" || action == "consent.revoke" {
 		if e := s.revoke(ctx, id, edit.Revision, action); e != nil {

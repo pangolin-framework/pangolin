@@ -10,6 +10,12 @@ description: テナントごとの OpenID Provider を試し、管理 API の有
 
 自分のサービスのアカウントで他のアプリにもログインできるようにするには、`modules/oidcserver` を使います。外部プロバイダーで自分のアプリにログインする場合は[外部ログイン](oidc.md)をご覧ください。
 
+## 既存の JWT を使い続ける場合
+
+単独のアプリや閉域網では [Identity](accounts.md) の署名鍵、Issuer、Audience、セッションストアを引き続き使用できます。`Service.Login` と `Service.Refresh` でローカル JWT を取得し、`Service.AccessTokenVerifier()` で検証します。必要な移行は Identity のみです。OIDC Server、外部 IdP、OAuth クライアント、探索エンドポイントは不要です。
+
+併用時も既存の API では従来の JWT 検証器を使用します。OP には専用の署名用途 `oidc.<tenant>`、Issuer、Audience を設定してください。ルートごとに検証器を指定し、対象外の認証情報は拒否します。
+
 ## ローカルでログインを試す
 
 このモジュールを含むソースコードと指定の Go ツールチェーンを用意し、リポジトリのルートで次のコマンドを実行します。
@@ -32,3 +38,11 @@ go -C modules/oidcserver test -count=1 -v ./...
 `SessionResolver` でホストの Identity セッションを渡せます。OP はテナント、認証時刻、MFA ポリシーを確認してから同意画面に進みます。`AuthenticationProvider` でパスワードと `upstreamoidc.Method` を併用できます。外部プロバイダーには `{issuer}/external/callback` を登録し、ローカルアカウントを事前に連携します。構成例は `bridge_test.go` を参照してください。
 
 MCP と DCR は個別に有効化します。`Config.MCP` にリソース URL とスコープを設定し、`ProtectMCP` でツールサービスを保護します。リソースと認可サーバーの検出リクエストもこのハンドラーに転送します。公開クライアントを動的に登録するには、`Config.DCR` で受付条件、件数上限、スコープを設定します。登録ポリシー、認可、コード交換には同じリソース URL を使用します。実行例は `mcp_test.go` にあります。
+
+## ログイン画面、監査、データ削除の設定
+
+テナントごとに `Config.Brand` の `Language`（`zh-Hant`、`en`、`ja`）、`Palette`（`forest`、`ocean`、`plum`）、`Background`（`plain`、`mist`）を設定します。`Logo` が `portal` の場合は、同一オリジンから `/oidc-brand/portal.svg` を配信します。`{issuer}/login.css` のルートを維持してください。
+
+`oidcserver.AdminOpenAPI()` は管理 API の仕様を OpenAPI 3.0.3 の JSON で返します。監査イベントを検索する場合は `audit.MigrationsFor`、`audit.ChainMigrationsFor` の順に適用し、`audit.NewManager` で作成したサービスを `Config.AuditReader` に渡します。`audit.read` 権限のある管理セッションで `GET audit?action=oidc.login` を呼び出します。読み取りサービスが未設定の場合は 404 を返します。
+
+`Config.Lifetimes` は秒単位です。構造体のゼロ値で既定値を使えます。ホストから `Server.Cleanup` を定期的に呼び出す場合、空の `Cursor` で開始します。成功するたびに `Next` を渡し、`Next.Kind` が空になったら終了します。ホストのワーカーで `Server.RunCleanup` を実行する場合は、コンテキストをキャンセルして停止します。

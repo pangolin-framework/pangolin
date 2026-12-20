@@ -1,7 +1,9 @@
 <!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="{{.Brand.Language}}" data-palette="{{.Brand.Palette}}" data-background="{{.Brand.Background}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+{{if .Style}}<link rel="stylesheet" href="{{.Style}}">{{end}}
 <title>{{.Product}}</title></head>
 <body><main>
+{{if .Brand.Logo}}<img alt="" src="/oidc-brand/{{.Brand.Logo}}.svg">{{end}}
 <h1>{{.Product}}</h1>
 {{if eq .Step "error"}}{{template "body" .}}{{else}}
 <form method="post" action="{{.Action}}">

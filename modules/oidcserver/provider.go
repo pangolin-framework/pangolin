@@ -45,7 +45,7 @@ func (s *Server) keys(ctx context.Context) (g.JSONWebKeySet, error) {
 	if e != nil {
 		return keys, e
 	}
-	if key.Algorithm != keyring.AlgRS256 || key.State != keyring.StateActive || key.ID == "" || key.ExpiresAt != nil && !key.ExpiresAt.After(s.cfg.Clock.Now()) {
+	if key.Purpose != purpose || key.Algorithm != keyring.AlgRS256 || key.State != keyring.StateActive || key.ID == "" || key.ExpiresAt != nil && !key.ExpiresAt.After(s.cfg.Clock.Now()) {
 		return keys, invalid
 	}
 	signer, e := key.Signer()
@@ -58,12 +58,18 @@ func (s *Server) keys(ctx context.Context) (g.JSONWebKeySet, error) {
 		return keys, e
 	}
 	for _, k := range list {
+		if k.Purpose != purpose || k.ID == "" {
+			return keys, invalid
+		}
 		if k.ID == key.ID || k.State != keyring.StateRetiring || k.Algorithm != keyring.AlgRS256 || k.ExpiresAt != nil && !k.ExpiresAt.After(s.cfg.Clock.Now()) {
 			continue
 		}
 		old, e := s.cfg.Keys.Get(ctx, purpose, k.ID)
 		if e != nil {
 			return keys, e
+		}
+		if old.Purpose != purpose || old.ID != k.ID || old.State != keyring.StateRetiring || old.Algorithm != keyring.AlgRS256 || old.ExpiresAt != nil && !old.ExpiresAt.After(s.cfg.Clock.Now()) {
+			return keys, invalid
 		}
 		priv, e := old.Signer()
 		if e != nil {
@@ -198,7 +204,13 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 	}
 	login := g.NewPolicy("interaction", func(*http.Request, *g.AuthnSession, *g.Client) bool { return true }, a.interact)
 	logout := g.NewLogoutPolicy("logout", func(*http.Request, *g.LogoutSession) bool { return true }, a.logout)
+	ttl := a.cfg.Lifetimes
 	options := []p.Option{
+		p.WithClaims(append([]string{"iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "tenant_id"}, slices.Sorted(maps.Keys(a.cfg.Mappings))...)...),
+		p.WithAuthSessionLifetime(ttl.Interaction), p.WithIDTokenLifetime(ttl.ID),
+		p.WithTokenOptions(func(context.Context, *g.Grant, *g.Client) g.TokenOptions {
+			return g.NewJWTTokenOptions(g.SigAlgRS256, ttl.Access)
+		}),
 		p.WithSecretBasicAuthn(), p.WithNoneAuthn(),
 		p.WithClientSecretVerifier(func(_ context.Context, stored, raw string) error {
 			if raw == "" || subtle.ConstantTimeCompare([]byte(stored), []byte(digest(raw))) != 1 {
@@ -207,8 +219,8 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 			return nil
 		}),
 		p.WithScopes(scopes...), p.WithJTIConsumer(a.jti),
-		p.WithAuthCodeGrant(p.AuthCodeGrantConfig{Manager: a, ResponseTypes: []g.ResponseType{g.ResponseTypeCode}}, p.WithIssuerResponseParameter(), p.WithAuthPolicies(login), p.WithPKCE([]g.CodeChallengeMethod{g.CodeChallengeMethodSHA256}, p.WithPKCERequired())),
-		p.WithClientCredentialsGrant(), p.WithRefreshTokenGrant(a, p.WithRefreshTokenRotation(), p.WithRefreshTokenLifetime(3600)),
+		p.WithAuthCodeGrant(p.AuthCodeGrantConfig{Manager: a, ResponseTypes: []g.ResponseType{g.ResponseTypeCode}}, p.WithAuthCodeLifetime(ttl.Code), p.WithIssuerResponseParameter(), p.WithAuthPolicies(login), p.WithPKCE([]g.CodeChallengeMethod{g.CodeChallengeMethodSHA256}, p.WithPKCERequired())),
+		p.WithClientCredentialsGrant(), p.WithRefreshTokenGrant(a, p.WithRefreshTokenRotation(), p.WithRefreshTokenLifetime(ttl.Refresh)),
 		p.WithTokenIntrospection(func(_ context.Context, c *g.Client, i g.TokenInfo) bool {
 			return c.ID == i.ClientID && a.clients[c.ID].Kind != "public"
 		}),
@@ -273,7 +285,7 @@ func (a *adapter) prepareIDClaims(ctx context.Context, token *g.Token, x *g.Gran
 		if !slices.Contains(scopes, m.Scope) {
 			continue
 		}
-		values, err := m.Resolve(ctx, Access{Action: "claim.issue", Resource: key, Subject: x.Subject, ClientID: x.ClientID, Scopes: m.Scope})
+		values, err := m.Resolve(ctx, Access{Action: "claim.issue", Owner: a.cfg.Owners[x.ClientID].Ref, Resource: key, Subject: x.Subject, ClientID: x.ClientID, Scopes: m.Scope})
 		if err != nil {
 			return a.fail(err)
 		}
@@ -347,11 +359,11 @@ func (a *adapter) SaveGrant(c context.Context, x *g.Grant) error {
 	if cl.Kind != "service" && a.versions["grant:"+x.ID] == 0 {
 		// One explicit consent per interactive grant. A new delegation
 		// does not reactivate any previously revoked record.
-		if e := save(c, a.cfg.Store, "consent", x.ID, 0, consent{Client: x.ClientID, Subject: x.Subject, Scopes: x.Scopes}); e != nil {
+		if e := save(c, a.cfg.Store, "consent", x.ID, 0, consent{Owner: a.cfg.Owners[x.ClientID].Ref, Client: x.ClientID, Subject: x.Subject, Scopes: x.Scopes}); e != nil {
 			return a.fail(e)
 		}
 	}
-	if x.RevokedAt == 0 && a.cfg.Authorize(c, Access{Action: "grant.issue", Resource: x.ID, ClientID: cl.ID, Subject: x.Subject, Scopes: x.Scopes}) != nil {
+	if x.RevokedAt == 0 && a.cfg.Authorize(c, Access{Action: "grant.issue", Owner: a.cfg.Owners[x.ClientID].Ref, Resource: x.ID, ClientID: cl.ID, Subject: x.Subject, Scopes: x.Scopes}) != nil {
 		return a.fail(denied)
 	}
 	// Keep each historical refresh reference until the family expires.
@@ -372,8 +384,15 @@ func (a *adapter) SaveGrant(c context.Context, x *g.Grant) error {
 			return a.fail(invalid)
 		}
 	}
-	if x.RefreshTokenExpiresAt > x.CreatedAt+86400 {
-		x.RefreshTokenExpiresAt = x.CreatedAt + 86400
+	end := x.CreatedAt + 86400
+	if a.versions["grant:"+x.ID] == 0 {
+		end = x.CreatedAt + a.cfg.Lifetimes.Family
+		x.Store["family_end"] = end
+	} else if stored, ok := x.Store["family_end"].(float64); ok {
+		end = int(stored)
+	}
+	if x.RefreshTokenExpiresAt > end {
+		x.RefreshTokenExpiresAt = end
 	}
 	a.changed = x.ID
 	return a.write(c, "grant", x.ID, x)
@@ -393,7 +412,7 @@ func (a *adapter) Grant(c context.Context, id string) (*g.Grant, error) {
 		if e != nil {
 			return nil, a.fail(e)
 		}
-		if v == 0 || con.Revoked || con.Subject != x.Subject || con.Client != x.ClientID || con.Scopes != x.Scopes {
+		if v == 0 || con.Revoked || con.Owner != a.cfg.Owners[x.ClientID].Ref || !a.ownerMatches(c, x.ClientID, x.Subject, x.Store) || con.Subject != x.Subject || con.Client != x.ClientID || con.Scopes != x.Scopes {
 			return nil, g.ErrNotFound
 		}
 		sid, _ := x.Store["sid"].(string)
@@ -401,7 +420,7 @@ func (a *adapter) Grant(c context.Context, id string) (*g.Grant, error) {
 			return nil, g.ErrNotFound
 		}
 	}
-	if a.cfg.Authorize(c, Access{Action: "grant.use", Resource: id, ClientID: cl.ID, Subject: x.Subject, Scopes: x.Scopes}) != nil {
+	if a.cfg.Authorize(c, Access{Action: "grant.use", Owner: a.cfg.Owners[x.ClientID].Ref, Resource: id, ClientID: cl.ID, Subject: x.Subject, Scopes: x.Scopes}) != nil {
 		return nil, g.ErrNotFound
 	}
 	return x, nil
