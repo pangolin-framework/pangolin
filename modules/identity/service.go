@@ -359,7 +359,42 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	}
 	now := s.now()
 	sess, err := s.cfg.Store.GetSessionByTokenHash(ctx, hashOpaqueToken(sessionToken))
-	if err != nil || sess.Revoked || sess.TenantID == "" || sess.AccountID == "" || !sess.ExpiresAt.After(now) {
+	if err != nil {
+		return Session{}, Account{}, ErrSessionRevoked
+	}
+	sess, acc, err := s.checkSession(ctx, sess, now)
+	if err != nil {
+		return Session{}, Account{}, err
+	}
+	s.maybeTouchSession(ctx, sess, now)
+	return sess, acc, nil
+}
+
+// CheckSession checks an existing delegation without authenticating the caller
+// or extending the browser's idle deadline. It never returns bearer material.
+func (s *Service) CheckSession(ctx context.Context, tenantID, accountID, sessionID string) error {
+	if ctx == nil || tenantID == "" || accountID == "" || sessionID == "" {
+		return ErrSessionRevoked
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sess, err := s.cfg.Store.GetSession(ctx, tenantID, sessionID)
+	if err != nil {
+		return err
+	}
+	if sess.TenantID != tenantID || sess.AccountID != accountID || sess.ID != sessionID {
+		return ErrSessionRevoked
+	}
+	_, acc, err := s.checkSession(ctx, sess, s.now())
+	if err == nil && !sess.MFAVerified && (acc.TOTPEnabled || s.cfg.RequireTOTP != nil && s.cfg.RequireTOTP(ctx, tenantID)) {
+		return ErrTOTPRequired
+	}
+	return err
+}
+
+func (s *Service) checkSession(ctx context.Context, sess Session, now time.Time) (Session, Account, error) {
+	if sess.Revoked || sess.TenantID == "" || sess.AccountID == "" || !sess.ExpiresAt.After(now) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
 	ttl := s.effectiveTTL(ctx, sess.TenantID)
@@ -376,7 +411,6 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if err := ctx.Err(); err != nil {
 		return Session{}, Account{}, err
 	}
-	s.maybeTouchSession(ctx, sess, now)
 	return sess, acc, nil
 }
 

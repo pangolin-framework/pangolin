@@ -1,0 +1,6 @@
+<h2>允許 {{.Client}} 存取您的資料嗎？</h2>
+<p>目前帳號為 {{.Account}}，核准後將返回 {{.RedirectHost}}。</p>
+{{if .Resource}}<p>目標資源為 {{.Resource}}</p>{{end}}
+<p>申請的權限為 {{.Scopes}}</p>
+<button name="decision" value="deny">拒絕</button>
+<button name="decision" value="allow">同意</button>

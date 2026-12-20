@@ -1895,6 +1895,20 @@ v0.1.0 可調整尚未穩定的 API，但每次變更附 Release Notes／Migrati
 
 **設計理由（說明性）。** 候選 [philippseith/signalr](https://github.com/philippseith/signalr) 採 MIT 授權，可查核的 [v0.8.0 標籤](https://github.com/philippseith/signalr/releases/tag/v0.8.0) 日期為 2025-08-14。候選提供 WebSocket、SSE、TCP、JSON、MessagePack 及以 Hub 方法為基礎的派送。[候選握手程式](https://github.com/philippseith/signalr/blob/master/server.go) 的協定表包含 MessagePack，派送能力超出本章宣告的範圍。選用 [coder/websocket](https://github.com/coder/websocket) 作為 RFC 6455 升級與 framing 基礎，Hub 格式及派送由獨立 Adapter 控制。相容性以官方 [Hub Protocol](https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/HubProtocol.md) 與 [Transport Protocol](https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/TransportProtocols.md) 為依據，並由 A96／A97 實測。
 
+<a id="s-18"></a>
+
+## 18. 可選 OIDC Server
+
+本節為開發中模組的增量契約。交付狀態與驗收歸屬見[里程碑規劃書](panGOlin-framework_里程碑規劃書.md)，詳細流程見[模組規劃書](panGOlin-framework_OIDC%20Server%20模組規劃書.md)。既有外部登入與 JWT 驗證的證據不涵蓋 OP。
+
+- OP-001（OP-A01）每個公開 issuer 對應單一可信租戶及專用簽章用途。驗證 Discovery、JWKS、精確回呼、授權碼與 S256、服務授權及兩類受眾分離。未知來源、跨租戶與未啟用端點必須拒絕。
+- OP-002（OP-A02）登入、同意及登出須驗證瀏覽器綁定、來源、單次證明及當前步驟。互動 GET 只建立短效授權上下文或沿用已驗證 Session 的關聯。外部登入 GET 回呼另依 OP-005 消耗已綁定的 state。HTML 及 Headless 共用狀態機。Identity 依租戶、帳號與 Session ID 提供唯讀狀態與 MFA 政策查核，不觸碰閒置時間。
+- OP-003（OP-A03）授權狀態與必要稽核由同一可寫根 UOW 完成。只在確認提交後輸出憑證。三庫驗證單次兌換、Refresh 輪替、重放撤銷、跨節點競爭、稽核故障及提交結果不明。已驗證的重放須在撤銷提交後才回協定拒絕。
+- OP-004（OP-A04）管理 API 獨立選配。以目前租戶、權限及資源歸屬控制操作與對帳，變更具 revision 條件。測試一次性密鑰、過期版本、撤權、結果遮罩、禁止自動重送與未掛載後台資產。
+- OP-005（OP-A05）以獨立 Root DI 契約 `InteractionUI`、`SessionResolver`、`AuthenticationProvider` 處理呈現、既有 Session 及登入方式。重驗租戶、權威 Session、強度、新鮮度、授權與同意。上游交換在 OP 交易外進行。原瀏覽器、互動、來源與單次 state 必須吻合，取得本機 Identity Session 後才能核發本機授權碼。測試重放、撤權、未綁定、權威故障及強制重新登入。
+- OP-006（OP-A06）選配 MCP HTTP 授權。驗證受保護資源探索、精確 resource、S256、issuer、專用 audience、Scope 和線上撤權。工具以使用者當前身分與資源權限檢查每次呼叫，拒絕上游或其他受眾的 Token。
+- OP-007（OP-A07）選配 DCR，預設關閉。僅可註冊公開 Client。驗證準入、數量上限、回呼、Scope 與 grant 白名單及同交易稽核。不得透過註冊取得管理能力或密鑰。以官方 MCP SDK 驗證兩項擴充的整合流程。
+
 ## 附錄 A｜關鍵時序快查（說明性）
 
 ### A.1 一般寫入請求

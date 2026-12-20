@@ -2,7 +2,7 @@
 
 | 項目 | 決議 |
 |---|---|
-| 文件狀態 | Planned。首版管理功能以 API 交付，`pangolin-console` 管理後台列入[後續規劃](../ROADMAP.md#pangolin-console-管理後台)，版本未定 |
+| 文件狀態 | In progress。見[目前實作與測試範圍](../docs/evidence/oidcserver-implementation.md)。首版管理功能以 API 交付，`pangolin-console` 管理後台列入[後續規劃](../ROADMAP.md#pangolin-console-管理後台)，版本未定 |
 | 目標 | 應用可透過選配模組成為 OpenID Provider（OP）與 OAuth 2.0 Authorization Server（AS），讓多個應用共用同一租戶的登入 |
 | 已確認選型 | `github.com/luikyv/go-oidc v0.25.0`、每 Tenant 獨立 Issuer、Go `html/template` 登入互動頁與獨立 `InteractionUI` DI 契約。後續管理後台採 Vue 3 與獨立 `AdminUI` DI 契約 |
 | 評估基線 | [VERSION](../VERSION) 為 `0.9.0-dev`。初測 `1cad79b`，合併 develop `c0def49` 後以 `e594452` 補驗交易與值物件。未指定發行版或日期 |
@@ -14,13 +14,14 @@
 
 | 首次交付 | 支援範圍 |
 |---|---|
-| 使用者登入 | Authorization Code、強制 PKCE S256、公開與機密 Client、SSO、MFA 銜接、同意與拒絕、RP-Initiated Logout |
+| 使用者登入 | Authorization Code、強制 PKCE S256、公開與機密 Client、SSO、MFA 銜接、同意與拒絕、RP-Initiated Logout。登入呈現、Session 取得與登入方式可分別經 DI 替換 |
+| MCP 與 DCR | 兩項均在本次實作，預設關閉，可獨立啟用。MCP 提供 HTTP 授權及受保護資源探索，DCR 提供受限的公開 Client 註冊。詳見 §4.1.5 |
 | 服務授權 | 機密 Client 的 Client Credentials，獨立 Service Principal、API audience 和 Scope 上限 |
 | 協定 | Discovery、JWKS、Token、UserInfo、Refresh Token 輪替及家族撤銷、Introspection、Revocation |
 | 管理 API | 可選的版本化管理入口，涵蓋 Client 與密鑰、Scope／Audience、Claims、同意與授權、Session 關聯、Issuer／公鑰狀態、稽核及操作對帳。首版不掛載管理頁面或靜態資產 |
 | 可擴充性 | 租戶與指定組織的 Claims、角色投影、登入品牌設定、單頁模板覆寫、整套登入 UI 替換、無畫面整合、三庫共用程式碼 |
 
-不開放 Implicit、Hybrid、Resource Owner Password Credentials、PKCE plain 或未登錄回呼。DCR、MCP 授權、Device Flow、DPoP、PAR、FAPI、跨 RP 前後通道登出及跨租戶 SSO 均在本次範圍外。原生 App 首次交付採預先登錄且精確比對的 HTTPS 回呼。自訂 URI 與動態 loopback port 需要另外定義例外政策。
+不開放 Implicit、Hybrid、Resource Owner Password Credentials、PKCE plain 或未登錄回呼。Device Flow、DPoP、PAR、FAPI、跨 RP 前後通道登出及跨租戶 SSO 均在本次範圍外。回呼預設精確比對 HTTPS。DCR 公開 Client 另支援登錄時指定連接埠的本機 loopback HTTP 回呼，不接受任意 port 或自訂 URI。
 
 ### 決策依據
 
@@ -58,12 +59,14 @@
 | `/.well-known/openid-configuration`、`/jwks` | GET | 公開。只公告啟用的能力，JWKS 僅含公開金鑰 |
 | `/authorize` | GET、POST | 檢查 Client、redirect URI、response type、Scopes、S256，啟動互動 |
 | `/authorize/{interaction}` | POST | 受瀏覽器綁定、期限與 CSRF 保護的互動續行。拒絕任意 GET 完成授權 |
+| `/external/callback` | GET | 只消耗已綁定的上游回呼，取得本機 Session 後續行同意步驟 |
+| `/register` | POST | 僅在啟用 DCR 時提供，依 §4.1.5 受理公開 Client |
 | `/token` | POST | code、refresh_token、client_credentials。按已登錄 Client 類型驗證 |
 | `/userinfo` | GET、POST | 有效的使用者 Access Token 和 openid 授權，核對目前資格 |
 | `/introspect`、`/revoke` | POST | 驗證呼叫者並限制可查詢／撤銷的 Client、資源與 grant |
 | `/logout` | GET、POST | GET 顯示確認，已驗證的 POST 完成登出。只回已登錄的 post-logout URI |
 
-**與既有 HTTP 管線的接點。** 實作規範 §3.2 的一般 GET 採唯讀。協定允許以 GET 開始授權，實測建立待續互動時會呼叫 `SaveSession`。因此只在啟用 OP 的協定入口明列建立短效互動的寫入政策，經 Application Command 開短交易。不得把所有 GET 改為可寫，或讓 GET 作出同意、登出或撤銷決定。Discovery、JWKS 保持唯讀。§3.3 的 Problem Details 繼續適用於管理介面，對外協定的回呼及錯誤欄位另列於正式規範。
+**與既有 HTTP 管線的接點。** 實作規範 §3.2 的一般 GET 採唯讀。授權起始、登出確認頁和外部回呼使用 §18 的明列例外，以短交易建立待續互動、關聯有效 Session 或消耗外部 state。GET 不得作出同意、登出或撤銷決定。Discovery、JWKS 與資源探索保持唯讀。§3.3 的 Problem Details 繼續適用於管理介面，對外協定的回呼及錯誤欄位另列於正式規範。
 
 **Discovery 轉接是必要條件。** [OIDC Discovery §4.1](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig) 要求外部路徑為 `/t/acme/.well-known/openid-configuration`。在 [v0.25.0 路由](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/discovery/api.go) 下，掛載移除租戶前綴後，僅於內部將此請求轉至 `/.well-known/openid-configuration/t/acme`。其他協定端點只移除前綴，禁止重複拼接、公開內部路徑或修改回傳的 issuer。官方測試已重現原始失敗及轉接後成功。
 
@@ -116,7 +119,7 @@ sequenceDiagram
 
 **預設 UI。** 提供登入、MFA／復原、同意、拒絕、登出確認和已失效頁。顯示已核對的租戶、應用名稱、申請資料和 owner，避免直接渲染 Client 輸入的 HTML 或外部腳本。上一個應用的同意不自動授予下一個應用。支援同租戶有效 Session 的 SSO，依使用者、Client、owner、Scope 集合與政策版本辨認既有同意。要求重新登入、驗證時間過舊或 MFA 強度不足必須再次驗證。
 
-**登入銜接。** 既有 [Identity HTTP Handler](../modules/identity/http/handler.go) 的登入成功回應包含完整 AuthTokens。OP 登入頁直接經 Identity 公開服務完成驗證，只將 Session 放進受保護的 Cookie。禁止向 RP 或 Headless 回應轉交內部 Access／Refresh Token。若啟用外部登入，將上游 callback 對應到同一待續互動，分開管理上下游的 state、nonce 和 PKCE。帳號建立或綁定尚未完成時不簽發下游 code。
+**登入銜接。** 既有 [Identity HTTP Handler](../modules/identity/http/handler.go) 的登入成功回應包含完整 AuthTokens。OP 透過 `AuthenticationProvider` 呼叫 Identity，只將本機 Session 放進受保護的 Cookie。禁止向 RP 或 Headless 回應轉交內部 Access／Refresh Token。外部登入須將上游 callback 對應到同一待續互動，分開管理上下游的 state、nonce 和 PKCE。帳號建立或綁定尚未完成時不簽發下游 code。
 
 **Headless API。** 使用相同狀態機。回傳僅限當前步驟的短效互動識別、步驟名稱、必要顯示資料、CSRF 證明及允許操作。登入、驗證及同意以 POST 續行。提交者不得覆寫 issuer、subject、redirect、owner 或最終 Claims。前端可替換畫面，不可自行宣告成功。使用同源、安全 Cookie、明確 Path、HttpOnly、Secure、SameSite、來源檢查與一次性 CSRF，登入後更換 Session 與步驟證明。禁止在 URL 或前端儲存區放入 Identity 憑證。
 
@@ -159,6 +162,24 @@ type InteractionUI interface {
 - **首次登入**可展開第二因素欄位，一次提交帳號、密碼及 TOTP 或復原碼，兩者不得同填。依 [Identity.Login](../modules/identity/service.go) 的實際契約，每次驗證都需要密碼。
 - **補驗**在 `ErrTOTPRequired` 時只保留短效互動及受綁定的帳號識別，更新表單證明。使用者須重新輸入密碼及一種第二因素，不能在補驗中切換帳號。禁止把密碼放入隱藏欄位、Cookie、互動記錄或日誌。補驗仍要求第二因素且無法完成時停止發行，提供安全的重新開始或既有帳號處理入口，避免無限迴圈。
 - **原生表單**使用 HTTPS、`Referrer-Policy: strict-origin`、嚴格 CSP 及含 `no-store` 的快取政策。受保護的續行 POST 須精確核對已設定的來源並驗證 Cookie 與一次性 CSRF。缺少、為 `null` 或不符的 Origin 均拒絕。此檢查限本機互動續行，不能套用到 RP 初次發起的授權請求。實測 `no-referrer` 會使原生表單送出 `Origin: null`，故互動頁須個別設定。管理 SPA 仍依 §4.4。參考 [Fetch 的 Origin 規則](https://fetch.spec.whatwg.org/#append-a-request-origin-header)與 [Referrer-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Referrer-Policy)。
+
+#### 4.1.4 既有 Session 與混合登入
+
+三個契約分別註冊。`interactionui.Module` 擁有 `InteractionUI`，`oidcserver.Module` 擁有 `SessionResolver`、`AuthenticationProvider`。Host 在 `PostConfigure` 以 `ReplaceContract` 分別替換，啟動時解析。直接建構與 Root DI 的組裝方式見[模組指南](../modules/oidcserver/README.md)。
+
+- `SessionResolver.Resolve` 預設從 OP Cookie 取得本機 Session 憑證。宿主可提供既有 Identity Session。空值代表無登入，權威查詢錯誤中止請求。OP 重驗帳號與 Session 所屬、撤權、MFA、新鮮度及 Client 目前權限。符合條件時省略重複輸密碼，仍須判斷同意。`prompt=none` 不顯示畫面。
+- `AuthenticationProvider.Methods` 依租戶和 Client 決定本機密碼及上游選項。預設支援帳密、TOTP 及復原碼。選配 `upstreamoidc.Method` 使用既有 Identity OIDC Client。現有上游介面未提供可供 OP 驗證的原始驗證時間及 MFA 證明，要求 `prompt=login`、`max_age` 或強制 MFA 時不提供該上游選項。已啟用 MFA 的帳號不能單靠外部登入取得授權。
+- 外部登入先驗證同源續行 POST、步驟、Cookie 及 CSRF，依政策選擇 Provider。在 OP 交易外進行探索與交換。`/t/{tenant}/external/callback` 核對一次性 state、瀏覽器、原互動、Provider、到期與 Client revision。先提交 state 消耗才交換上游 code。未綁定帳號拒絕本次授權。取得本機 Session 後回原互動判斷同意，授權碼、Token 與 issuer 由本地 OP 產生。
+
+#### 4.1.5 MCP HTTP 授權與 DCR
+
+兩項預設關閉。實作以 [MCP 授權規格](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)、[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)、[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) 與 [RFC 7591](https://www.rfc-editor.org/rfc/rfc7591.html) 為依據，驗收以[實測範圍](../docs/evidence/oidcserver-implementation.md)為準。
+
+| 功能 | 本次範圍與限制 |
+|---|---|
+| MCP 探索 | 每個 Server 可設定一個 HTTPS 資源。`ProtectMCP` 保護 Host 提供的 HTTP Handler，401 回傳 `resource_metadata`。受保護資源文件指向該租戶的 issuer，以 `/.well-known/oauth-authorization-server/t/{tenant}` 取得 AS 文件。 |
+| 授權 | 預先註冊或 DCR 建立的 MCP Client 需指定同一 `resource`。授權及兌碼精確比對，Refresh 可省略並沿用原資源。MCP Token 限該受眾，須驗證簽章、issuer、租戶、主體、期限、grant、Session、同意與目前權限。工具實作另驗證每一項操作及 owner。 |
+| 動態註冊 | 啟用 DCR 才公告 `POST /t/{tenant}/register`。只允許公開 Client，授權碼必須用 S256，依註冊結果決定是否允許 Refresh。登錄 1 至 10 個精確回呼，HTTP 限指定埠的 `127.0.0.1`、`[::1]` 或 `localhost`。不擷取 Client 提交的描述網址。Host 負責準入與速率限制，模組對每租戶持久化數量上限並寫入稽核。 |
 
 ### 4.2 租戶管理後台（後續）
 
@@ -361,6 +382,7 @@ SQL 儲存點無法復原共用指標。每個操作持有獨立的 go-oidc Gran
 | 5．組織與替換 | 角色／Claims 映射、外部登入接續、可替換登入 UI 和 Provider | tenant-only、organization-enabled、replacement contract 均跑適用情境。驗外部解除綁定、撤權、跨組織、角色消失、顯式 deny 和權威不可用 |
 | 6．管理 API | §4.4 的管理操作、授權、稽核與對帳，支援僅開管理 API 或關閉管理入口 | 兩種組裝都不掛載後台頁面和資產。關閉管理入口時管理 API 也回 404。驗證兩種組裝的登入與 OP 協定，以及下列管理 API 案例 |
 | 7．交付證據 | 使用者指南、範例、運維手冊、模組 README、授權與依賴清單、子模組發布盤點 | 同提交的 Windows／Linux、race、契約、Fuzz、真三庫、官方測試及三語文件通過，依賴與工具鏈風險已處置 |
+| 8．MCP 與 DCR | §4.1.5 兩項獨立開關及整合 | 官方 MCP Go SDK 由資源探索、註冊、登入同意到實際工具呼叫。驗錯資源、額度、撤權、輪替及重放，停用 DCR 不得公告註冊端點 |
 
 ### 首版登入與管理入口驗收
 

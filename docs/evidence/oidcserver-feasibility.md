@@ -1,5 +1,7 @@
 # OIDC Server 整合可行性驗證
 
+本頁保留早期原型的測試範圍。新增的三項登入 DI 契約、外部登入回接、MCP 與 DCR 以[子模組實測紀錄](oidcserver-implementation.md)為準。
+
 初測於 2026-12-18，Windows amd64，來源 `1cad79bd0de09f10e4bf6a57904abd549f05d2b3`，根 [VERSION](../../VERSION) 為 `0.9.0-dev`。本紀錄支持[模組規劃](../../design/panGOlin-framework_OIDC%20Server%20模組規劃書.md)。協定與雙 UI 原型以獨立 Go module 的 `replace` 指向本機框架。管理後台 DI 初測直接使用根模組。未將原型註冊成產品模組或發布證據。
 
 2026-12-20 補驗基線為 `e5944522851beb0008baed6726aca47448e2f0c5`，包含 develop 的 `c0def49`。新版 UOW 及值物件的適用範圍見下方「新版 UOW 與領域值物件」。其餘段落保留各次原始驗證基線。

@@ -4129,6 +4129,16 @@
     "invariants": ["INV-SECURITY"]
   },
   {
+    "id": "UC-OP-01",
+    "priority": "P0",
+    "test": "modules/oidcserver.TestUC_OP_01_ProviderLifecycle",
+    "subtests": ["sqlite"],
+    "engines": ["sqlite"],
+    "status": "catalogued",
+    "spec": ["OP-001", "OP-002", "OP-003", "OP-004", "OP-005", "OP-006", "OP-007"],
+    "invariants": ["INV-SECURITY"]
+  },
+  {
     "id": "UC-VER-11",
     "priority": "P1",
     "test": "tests/usecases/modules/objectversioning.TestUC_VER_11_BlobBridgePruneRollbackRetryAndSharedReferenceSafety",

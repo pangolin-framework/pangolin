@@ -22,6 +22,7 @@
     "persistence/bob",
     "persistence/ent",
     "modules/identity/oidc",
+    "modules/oidcserver",
     "platform/blob/s3",
     "platform/cache/redis"
   ],

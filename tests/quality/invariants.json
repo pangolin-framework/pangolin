@@ -305,7 +305,8 @@
       "UC-OIDC-04",
       "UC-OIDC-05",
       "UC-OIDC-06",
-      "UC-OIDC-07"
+      "UC-OIDC-07",
+      "UC-OP-01"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -375,7 +376,8 @@
         "modules/identity/oidc.TestUC_OIDC_04_RealDatabaseTrustCASAndSubjectRoleLineage",
         "modules/identity/oidc.TestUC_OIDC_05_ProviderRevisionAndIncarnationFence",
         "modules/identity/oidc.TestUC_OIDC_06_CallbackRoleSyncAndUnbindShareOneFence",
-        "modules/identity/oidc.TestUC_OIDC_07_LinkIdentityABAAndRolelessFence"
+        "modules/identity/oidc.TestUC_OIDC_07_LinkIdentityABAAndRolelessFence",
+        "modules/oidcserver.TestUC_OP_01_ProviderLifecycle"
       ]
     }
   },

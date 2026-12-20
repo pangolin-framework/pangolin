@@ -1,0 +1,9 @@
+<h2>登入以繼續使用 {{.Client}}</h2>
+{{if .ShowPassword}}
+<p><label>帳號 <input name="username" autocomplete="username" required></label></p>
+<p><label>密碼 <input name="password" type="password" autocomplete="current-password" required></label></p>
+<p><label>驗證碼（如有） <input name="totp" autocomplete="one-time-code" inputmode="numeric"></label></p>
+<p><label>復原碼（可取代驗證碼） <input name="recovery" type="password" autocomplete="off"></label></p>
+<button>登入</button>
+{{end}}
+{{range .Providers}}<button type="submit" formnovalidate name="provider" value="{{.ID}}">使用 {{.Label}} 登入</button>{{end}}
