@@ -2,11 +2,11 @@
 
 | 項目 | 決議 |
 |---|---|
-| 文件狀態 | 2026-12-20，更新雙倉庫交付與安裝驗收。產品狀態為 Planned，遠端發布待驗證 |
+| 文件狀態 | 2026-12-20，已納入新版 UOW、管理對帳與領域值物件。產品維持 Planned，遠端發布待驗證 |
 | 目標 | 應用可透過選配模組成為 OpenID Provider（OP）與 OAuth 2.0 Authorization Server（AS），讓多個應用共用同一租戶的登入 |
 | 已確認選型 | `github.com/luikyv/go-oidc v0.25.0`、每 Tenant 獨立 Issuer、Go `html/template` 登入互動頁、Vue 3 管理後台。兩套 UI 各有獨立 DI 契約及 Headless 整合方式 |
-| 評估基線 | [VERSION](../VERSION) 為 `0.9.0-dev`，來源 `1cad79b`。未指定發行版或日期 |
-| 驗證來源 | [實測紀錄與重現方法](../docs/evidence/oidcserver-feasibility.md)，含三庫雙程序、兩個 Go 版本、官方 Config OP、登出公告、雙 UI 裝配、瀏覽器測試、獨立倉庫本機 CI、Release Artifact、模組封裝與乾淨安裝 |
+| 評估基線 | [VERSION](../VERSION) 為 `0.9.0-dev`。初測 `1cad79b`，合併 develop `c0def49` 後以 `e594452` 補驗交易與值物件。未指定發行版或日期 |
+| 驗證來源 | [實測紀錄與重現方法](../docs/evidence/oidcserver-feasibility.md)，含三庫雙程序、Nested 復原、稽核與 Outbox 故障、提交結果對帳、五種值物件、兩個 Go 版本、官方 Config OP、登出公告、雙 UI 裝配、瀏覽器測試、獨立倉庫本機 CI、Release Artifact、模組封裝與乾淨安裝 |
 
 ## 1. 交付邊界
 
@@ -35,7 +35,7 @@
 | 擁有者 | 責任與相依 |
 |---|---|
 | oidcserver 根模組 | 編譯期註冊、Root DI、組態驗證及生命週期。明示相依公開契約擁有者 |
-| application／domain | Client、互動、授權、撤回與到期規則。以小型 Port 存取 Identity、權限、Claims、金鑰及持久層，公開 API 不出現第三方型別 |
+| application／domain | §3 的值物件、Client、互動、授權、撤回與到期規則。以小型 Port 存取 Identity、權限、Claims、金鑰及持久層，公開 API 不出現第三方型別 |
 | protocol | 唯一接觸 go-oidc 的 Adapter。持有每個 Issuer 的不可變設定，轉換 AuthManager、GrantManager、RefreshTokenManager、LogoutManager、Claims 和 JTI 回呼 |
 | database | 依據 [database](../persistence/database/README.md) 與 UOW 組裝 EntityMeta、Repository、三套遷移與並發條件更新。只讀寫本模組資料 |
 | HTTP／互動流程 | 明確路由白名單、互動狀態機銜接、同源表單與 Headless JSON、Cookie、CSRF、大小及期限限制、回應緩衝、敏感資料遮罩 |
@@ -45,7 +45,7 @@
 
 **啟動。** 先驗證 HTTPS 公開基底、Issuer 與租戶一對一、簽章用途及有效 key、Token 期限、Client/Scope/Audience 政策和必要 Provider。資料庫相容性由啟動檢查確認，遷移由部署工具執行。驗證失敗阻止 Ready。未開啟模組時不掛路由、不啟動清理工作、不要求 OP schema。
 
-**執行。** Singleton 只保留安全共用的設定與 Port。透過每次操作的 context 傳入身份、Scope、UOW 和狀態。禁止以 Header 或 DTO 直接建立可信租戶。尚無使用者的協定步驟以已配置、權限受限的租戶服務身分進入，後續另驗證實際 Client、帳號與 owner。服務身分不可取得使用者授權。
+**執行。** Singleton 只保留安全共用的設定與 Port。透過每次操作的 context 傳入身份、Scope、UOW 和狀態。禁止以 Header 或 DTO 直接建立可信租戶。尚無使用者的協定步驟以已配置、權限受限的租戶服務身分進入，後續另驗證實際 Client、帳號與 owner。服務身分不可取得使用者授權。會發行憑證、回寫 Cookie、重新導向或交付一次性秘密的寫入入口，由 §6 指定的最外層操作掌握回應送出時機。
 
 **停止。** 停止接入、停止清理認領、等待有界的交易完成，反序釋放自有資源。共享 DB、Clock、Keyring 由原擁有者管理。不得持有跨頁面的 UOW 或連線。
 
@@ -75,6 +75,20 @@
 - 只在建立與輪替成功後回傳一次新密鑰。使用不可逆驗證值、受保護的密鑰材料與常數時間比較，清單及日誌永不回傳原文。更新必帶預期 revision，衝突回 409。停用、密鑰或信任政策變更使舊互動和授權失效，重新啟用不復活舊憑證。
 - [套件的 Client 查詢](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/client/util.go)先查靜態清單。採用已驗證的不可變 Client 快照與 `WithClientSecretVerifier`，每次以權威 revision 決定可用設定。只在配置變更後替換快照，舊實例在完成授權前仍須核對 revision。禁止以開啟公開 DCR 解決內部管理需求。
 - OAuth Scope 是委託的能力名稱，資源 ScopeRef 是資料 owner。核准的能力取請求、Client 上限、使用者或服務的現行權限及使用者同意的交集。機器沒有使用者同意步驟。未知或越權的 Scope 直接拒絕，Refresh 不得擴權。
+
+### 領域值物件與資料轉換
+
+依[實作規範 §4.1](panGOlin-framework_實作規範書.md#s-4.1)，下列五型別直接嵌入 `domain.ValueObject`，使用私有不可變欄位與值接收者。建構與從資料庫、DTO 還原時執行 `domain.Check`。以 `domain.Equal` 比較業務值，`domain.Hash` 僅供程序內的值比較使用，不作為憑證摘要。
+
+| 值物件 | 建構與比較規則 |
+|---|---|
+| `Issuer` | 採已登錄的 HTTPS URL，不含使用者資訊、查詢或 fragment。保留原字串，區分路徑大小寫。與 [OIDC Core 的 Issuer 定義](https://openid.net/specs/openid-connect-core-1_0.html#Terminology)一致 |
+| `ClientID` | 非空，拒絕首尾空白，大小寫有別。查詢另綁定租戶與 Client 實例 |
+| `RedirectURI` | 首版 Web 回呼採 HTTPS，允許已登錄的查詢，禁止 fragment。依 [RFC 9700 §2.1](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1) 精確比對，`%2F`、`%2f` 和 `/` 不互換 |
+| `ScopeSet` | 以 `domain.Set` 保存逐項驗證的 Scope 名稱。按 [RFC 6749 §3.3](https://www.rfc-editor.org/rfc/rfc6749.html#section-3.3) 解析空格分隔的 token，名稱區分大小寫。參數缺省由流程先決定預設值 |
+| `AudienceSet` | 使用不同於 Scope 的元素型別，保留每個非空識別字的大小寫。依 [RFC 7519 §4.1.3](https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.3) 解析單一字串或陣列，再檢查用途與允許的接收者 |
+
+兩種集合建構時都必須至少有一個元素，透過 `NestedValues` 納入子值驗證。內部集合忽略順序、相等元素只保留一筆。HTTP、JWT、資料庫與版本化事件各自明列投影欄位，固定集合輸出順序。先依各輸入格式處理非法值及重複鍵，不以集合去重掩蓋格式錯誤。不得直接把私有欄位交給預設 JSON 編碼器。
 
 ## 4. 使用者流程與可替換介面
 
@@ -227,7 +241,7 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 3. **驗證與匯入。** 在隔離暫存區檢查封裝大小、重複名稱、允許的路徑、來源、API 主版本、完整檔案集合及逐檔摘要。取得失敗、路徑越界、多檔、缺檔或內容不符均中止。通過後整批替換 `dist/`，連同清單和鎖檔一起提交。回退時一起還原，已發行的 Go 版本以新版本修正。
 4. **框架 CI。** 資產更新 PR 和正式發布候選提交須以唯讀工作重新下載指定 Release，對照鎖檔、清單和 Git 追蹤的實際內容。驗證工作不得自動提交或使用舊檔掩蓋下載失敗。一般 Go 編譯、安裝與啟動直接使用隨附資產，不連線到前端倉庫。
 
-**遠端驗收尚未完成。** [本機演練](../docs/evidence/oidcserver-feasibility.md)已通過兩個獨立倉庫、HTTP 取件、升版及回退。實際 GitHub Actions 仍須在目標倉庫驗證發布、下載和拒絕存取。GitHub 的 [工作流程權杖](https://docs.github.com/en/actions/concepts/security/github_token)限於所在倉庫。公開資產可匿名讀取。私有倉庫須另授予前端倉庫的 [Contents 讀取權限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。不得向未受信任的 PR 程式碼提供該憑證。
+**遠端驗收尚未完成。** 已確認 `pangolin-console` 尚未建庫。[本機演練](../docs/evidence/oidcserver-feasibility.md)已通過兩個獨立倉庫、HTTP 取件、升版及回退。實際 GitHub Actions 仍須在目標倉庫驗證發布、下載和拒絕存取。GitHub 的 [工作流程權杖](https://docs.github.com/en/actions/concepts/security/github_token)限於所在倉庫。公開資產可匿名讀取。私有倉庫須另授予前端倉庫的 [Contents 讀取權限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。不得向未受信任的 PR 程式碼提供該憑證。
 
 #### 4.3.3 Go Module 發布與使用者安裝
 
@@ -247,10 +261,21 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 建議使用獨立管理來源 `https://admin.example.com`，同源提供管理 UI 與 API。管理登入沿用 Host 的 Identity 驗證與 MFA 政策，使用獨立的管理 Session。RP 授權、Client 憑證、機器 Token 及 OP 登入 Cookie 都不能單獨取得管理權。管理路徑不列入 Issuer 的 Discovery。
 
 - **頁面**使用 `/t/{tenant}/admin/oidc/`，僅接受 GET／HEAD。驗證身分、租戶與入口權限後才移除前綴。只在該前綴下提供 SPA 深層連結，缺少的 `assets/` 檔案回 404。管理 API、健康檢查及協定端點不得回傳 SPA 首頁。
-- **管理 API** 使用 `/t/{tenant}/api/v1/oidc-admin/`。GET `capabilities` 回傳當前可用頁面、操作及政策上限。GET `clients`、`clients/{id}`、`scopes`、`audiences`、`claim-mappings`、`consents`、`grants`、`sessions`、`issuer`、`keys`、`audit` 提供授權後的資料。POST `clients` 建立，PUT `clients/{id}` 一次提交 Client 與其白名單及映射。POST `clients/{id}/disable`、`enable`、`rotate-secret` 及 `grants/{id}/revoke`、`consents/{id}/revoke` 各自驗權。正式交付附版本化 OpenAPI、錯誤範例及最小替換模組。
+- **管理 API** 使用 `/t/{tenant}/api/v1/oidc-admin/`。GET `capabilities` 回傳當前可用頁面、操作及政策上限。GET `clients`、`clients/{id}`、`scopes`、`audiences`、`claim-mappings`、`consents`、`grants`、`sessions`、`issuer`、`keys`、`audit` 提供授權後的資料。POST `clients` 建立，PUT `clients/{id}` 一次提交 Client 與其白名單及映射。POST `clients/{id}/disable`、`enable`、`rotate-secret` 及 `sessions/{id}/revoke`、`grants/{id}/revoke`、`consents/{id}/revoke` 各自驗權。正式交付附版本化 OpenAPI、錯誤範例及最小替換模組。
 - **分權**以 `oidc.admin.access` 控制入口，另分 Client 讀取、建立與編輯、狀態切換、密鑰發行、政策編輯、授權查詢、撤銷、簽章資訊及稽核讀取。各操作預設拒絕。清單及詳情按權限裁剪。一般編輯權不能修改受保護欄位，伺服器檢查實際差異，禁止整份更新繞過分權。以 [EffectivePermissions](../security/policy/README.md) 投影導覽，每次操作另在 Application 重新檢查可信 binding、當前權限與資源歸屬。權威不可用時拒絕操作。
 - **瀏覽器防護**使用 [AdminSecurityHeadersConfig](../transport/http/security_headers.go)，明設 `IndexCacheControl`、`StaticCacheControl` 及 `ImmutableCacheControl` 均為 `no-store`，避免 SPA 自己覆寫外層設定。禁止第三方腳本。Cookie 採 Secure、HttpOnly、SameSite，寫入檢查來源與 Session 綁定的 CSRF 證明。高風險操作重新確認驗證強度。密鑰不得進入 URL、持久化前端狀態、遙測、錯誤報告或稽核。[OWASP 授權指引](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)與 [CSRF 指引](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
-- **失敗復原**沿用 §3 的 revision 及 §6 的提交規則。401 清除敏感狀態後重新登入，403 更新能力並中止操作，409 保留非敏感草稿並提供差異重載，422 標示欄位，429 提示稍後重試。結果不明時以操作識別查詢遮罩後的結果，重新驗權，禁止自動再次輪替、撤銷或重播密鑰。必要稽核失敗須回滾，查詢稽核頁時只顯示已保存的事件。
+- **失敗復原**沿用 §3 的 revision 及 §6 的提交規則。401 清除敏感狀態後重新登入，403 更新能力並中止操作，409 保留非敏感草稿並提供差異重載，422 標示欄位，429 提示稍後重試。必要稽核失敗須回滾，查詢稽核頁時只顯示已保存的事件。
+
+#### 管理操作的提交結果與對帳
+
+管理 API v1 沿用 [Problem Details](../transport/http/response.go)。`code` 用於判斷整體錯誤，`operationId`、`transactionCode`、`outcome` 描述本次根交易。若錯誤鏈含結果不明的其他獨立交易，另讀 [`relatedTransactions[]`](../persistence/uow/policy.go) 內各自的三個欄位。以下為遺失 Commit 確認時實測的兩種 HTTP 503。
+
+| `code` | 根交易 `transactionCode` 與 `outcome` | 後台處理 |
+|---|---|---|
+| `UOW_COMMIT_UNKNOWN` | `UOW_COMMIT_UNKNOWN`、`unknown` | 以根 `operationId` 查詢。沒有關聯項目也須對帳 |
+| `UOW_COMMIT_UNKNOWN` | `UOW_ROLLED_BACK`、`rolled_back` | 顯示根已回滾，另列結果不明的獨立操作，依各自 ID 去重查詢。禁止將整體顯示為全數回滾 |
+
+規劃在管理前綴提供唯讀 `GET operations/{operationId}`。每次以新操作驗證目前身分、租戶、資源及該動作權限，按原操作歸屬查詢同交易留下的遮罩結果。僅提供必要的狀態、資源識別及 revision，不重播一次性密鑰。查無紀錄仍保留「待確認」，撤權後停止顯示。內建與替換後台都禁止自動重送輪替或撤銷。這些交易欄位不傳給 RP，也不寫入協定錯誤、Cookie 或重新導向 URL。
 
 ## 5. Token、Claims 與撤權語意
 
@@ -283,15 +308,29 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 | 互動與同意 | 互動 ID、期限、瀏覽器綁定、步驟、Client revision、PKCE、nonce 與回呼。長期同意獨立保存主體、Client、owner、授權集合、政策版本與撤回資訊 |
 | code 與 grant | 以 code 摘要唯一定位，綁定 grant、Issuer、Client、redirect、challenge、Session、主體、scope、時效與消耗狀態 |
 | Refresh 家族 | 家族識別、版本、目前及歷史 Token 摘要、發行／消耗／撤銷、絕對期限。歷史至少保留到家族失效及容差結束 |
-| 安全事件 | 必要操作稽核、發行結果識別及撤銷原因。啟用 JWT 防重放的路徑以發行者、用途與 jti 原子去重並設期限 |
+| 安全事件 | 保存必要稽核與撤銷原因。操作 ID 與遮罩結果須綁定租戶、操作人、動作及資源。啟用 JWT 防重放的路徑以發行者、用途與 jti 原子去重並設期限 |
+
+### 根交易與回應責任
+
+依[實作規範 §5.3](panGOlin-framework_實作規範書.md#s-5.3)及 [ADR22](../docs/adr/ADR22-nested-uow-values.md)，每次 code 兌換、Token 發行、Refresh 輪替、重放判定與家族撤銷、Client 密鑰輪替或 Session／Grant 撤銷，各由一個頂層 `ReadWrite` UOW 完成。同一操作的狀態變更、必要稽核、對帳紀錄及已啟用的可靠事件 Outbox 必須共用該根交易。
+
+- 寫入入口先檢查 `uow.Current(ctx)`。已有 UOW 時在呼叫 Provider 或寫入前拒絕，修正 Host 的重複包裝。不得藉 `Detach` 或 `RequiresNew` 繞過。內部 `Required` 可以共用根交易，但其 callback 結束不代表已提交。
+- 只有最外層 `Within` 確認提交後才交付緩衝回應。授權、簽章、儲存、必要稽核或應寫入的 Outbox 發生技術失敗時，保留原因並向根傳遞。若經過局部分支，呼叫 `uow.ForceRootRollback(ctx, cause)` 並一併處理其錯誤，避免中途捕捉錯誤後仍提交。失敗安全日誌不能替代必要稽核。
+- §4.4 的獨立交易對帳適用於框架可能回報的複合故障，不拆分上述操作。協定拒絕是否須提交，依下面的重放規則判定。
+
+### Nested 與記憶體狀態
+
+`Nested` 限用於失敗後可完整捨棄、且不影響授權結果的附加工作。透過 `Within` 建立，禁止手動 Savepoint。`Required` 失敗會標記最近的 Nested 或根。只有 `errors.Is(err, uow.ErrNestedRolledBack)`、原因符合該分支預先允許的失敗，且 `uow.RollbackStatus(parent) == nil` 三者都成立時，父層才可繼續。取消、控制失敗與其他未預期錯誤一律向上傳遞。
+
+SQL 儲存點無法復原共用指標。每個操作持有獨立的 go-oidc Grant／Session 快照，禁止分支直接修改父層指標、map 或 slice。需要合併的附加狀態在組裝時註冊 [`uow.ValueResource`](../persistence/uow/managed_value.go)，由 `NewManagedManager` 管理。根從初值開始，子分支首次 `Load` 回 `uow.Absent`。明確寫入分支變更，成功才依合併函式更新父層。分支或合併失敗時保留父值。合併完成仍須等待根提交。
 
 ### 單次兌換的交易邊界
 
 1. 限制請求大小與內容型別，在可信租戶內完成 Client 驗證和輸入檢查。先確認憑證歸屬，再允許重放處置。未通過身分驗證的第三方不得觸發合法家族撤銷。
-2. 在同一 Write UOW 內序列化該授權的狀態轉換。透過條件更新及受影響列數判定唯一成功者。舊版本讀取後無條件覆寫不符合要求。PostgreSQL、MySQL 可使用方言支援的寫入鎖，SQLite 優先取得寫入權並以條件更新裁決，不依賴程序內 mutex。
+2. 在同一根 `ReadWrite` UOW 內序列化該授權的狀態轉換。透過條件更新及受影響列數判定唯一成功者。舊版本讀取後無條件覆寫不符合要求。PostgreSQL、MySQL 可使用方言支援的寫入鎖，SQLite 優先取得寫入權並以條件更新裁決，不依賴程序內 mutex。
 3. 檢查目前權威狀態，消耗 code 或舊 Refresh、建立新發行紀錄、簽章及寫入必要稽核。可靠通知同交易寫 Outbox。禁止把上游 IdP HTTP、等待瀏覽器或外部通知包在資料交易內。
 4. go-oidc 會在 Handler 內建立 HTTP 回應，Adapter 須以有界記憶體暫存狀態、標頭、Cookie、Location 及內容。只有確認 Commit 成功才送出。序列化失敗、超出上限、取消或內部錯誤均不得送出成功資料。
-5. **已驗證的重放拒絕也可能需要提交。** 同一 code 二次兌換或 Refresh 重放時，原子撤銷關聯 grant／家族並保存稽核，提交成功後才回 `invalid_grant`。禁止把所有 HTTP 400 一律回滾。套件的 [code 流程](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/token/auth_code.go) 會在部分失敗路徑寫入撤銷狀態，Adapter 必須區分協定拒絕與基礎設施故障。
+5. **已驗證的重放拒絕也可能需要提交。** 同一 code 二次兌換或 Refresh 重放時，原子撤銷關聯 grant／家族並保存稽核，提交成功後才回 `invalid_grant`。禁止把所有 HTTP 400 一律回滾。套件的 [code 流程](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/token/auth_code.go) 會在部分失敗路徑寫入撤銷狀態，Adapter 必須區分協定拒絕與基礎設施故障。若撤銷、稽核或 Outbox 寫入失敗，棄置原有 400，回傳不含憑證的 503，不能聲稱家族已失效。
 6. 已確認回滾時不殘留發行結果。Commit Unknown 時棄置暫存回應，依內部操作 ID 對帳，不重跑 callback 或重新送出原始憑證。已提交後連線中斷不改寫結果。RP 無法取得憑證時重新授權，避免重放一次性憑證。
 
 [Refresh 處理](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/token/refresh_token.go)會替換 grant 上的現值，故另存已用摘要與家族關係。若套件回呼需在交易中再次取得憑證原文，使用有用途區隔的信封加密並縮短保留期，禁止把第三方結構直接持久化為明文。比較 code、Token、subject 和 URI 採精確比對，特別驗證 MySQL collation。跨庫 Repository 使用框架中立介面，PostgreSQL 強制 RLS 並分離遷移與應用角色。
@@ -314,7 +353,7 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 | 先後 | 需要完成的契約 | 驗收條件 |
 |---|---|---|
 | 1．安全邊界 | 原生獨立子模組、威脅模型、Root DI、租戶路由、Identity 唯讀狀態 Port、Keyring、公開設定 | 未安裝無副作用。缺必要依賴拒絕啟動。不同租戶同名 Client、偽造 Host、錯 issuer、錯 kid、前後版本 JWKS 都有負向測試 |
-| 2．管理與儲存 | Client 版本、Scope、同意、grant、撤銷、稽核、三庫 migration 與升級策略 | 競爭更新只有一個合法版本。三庫皆驗證歷史升級、重啟、回滾、重建隔離、錯誤 owner 拒絕及 PostgreSQL FORCE RLS |
+| 2．管理與儲存 | 五種值物件、Client 版本、Scope、同意、grant、撤銷、稽核、三庫 migration 與升級策略 | 驗證值相等性、大小寫與百分比編碼、集合去重、DTO 往返及跨庫精確比較。競爭更新只有一個合法版本。三庫皆驗證歷史升級、重啟、回滾、重建隔離、錯誤 owner 拒絕及 PostgreSQL FORCE RLS |
 | 3．互動與發行 | 預設 UI、Headless、登入／MFA、SSO、同意、公開及機密 Client、code、UserInfo | 用兩個獨立 RP 做瀏覽器 E2E。驗拒絕、取消、CSRF、Session fixation、同意重放、prompt、max_age、錯 verifier、錯 redirect、nonce、跨 Client 及跨租戶誤用 |
 | 4．授權生命週期 | Refresh、Client Credentials、重放處置、Introspection、Revocation、登出、清理 | 三庫兩程序屏障競爭。驗單次成功、家族失效、失敗稽核持久化、跨節點撤權、服務與使用者 Token 互斥、故障前後對帳 |
 | 5．組織與替換 | 角色／Claims 映射、外部登入接續、可替換 UI 和 Provider | tenant-only、organization-enabled、replacement contract 均跑適用情境。驗外部解除綁定、撤權、跨組織、角色消失、顯式 deny 和權威不可用 |
@@ -331,7 +370,7 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 
 1. 以兩套可辨識的前端建置產物跑同一條瀏覽器流程。建立 Client、設定回呼與授權上限、取得一次性密鑰、以獨立 RP 登入、檢視同意、撤銷、核對 Introspection 與稽核。另測機器 Client、輪替、停用與重啟，三庫以獨立連線核對結果。
 2. 使用唯讀、可編輯、可輪替及稽核人員的不同權限組合，檢查頁面、按鈕、直接 API 呼叫與回傳欄位。涵蓋跨租戶同名 Client、組織切換、讀取後撤權、偽造 owner、過期 Session、CSRF、跳過確認與稽核來源故障。
-3. 兩名管理員同時修改，過期 revision 必須衝突。輪替遇到稽核失敗、提交結果不明、回應遺失、重新整理或瀏覽器上一頁，均不得再次顯示原始密鑰。檢查 URL、瀏覽器儲存區、快取與日誌。
+3. 兩名管理員同時修改，過期 revision 必須衝突。輪替遇到稽核失敗、提交結果不明、回應遺失、重新整理或瀏覽器上一頁，均不得再次顯示原始密鑰。檢查 URL、瀏覽器儲存區、快取與日誌。分別注入根 Unknown 及根已回滾而獨立操作 Unknown，核對 §4.4 的 ID、重新驗權、查無紀錄與禁止重送。
 4. 驗證深層連結、重新整理、缺少資產、錯誤與空狀態、窄螢幕、鍵盤及讀屏。對替換契約加入缺相依、錯型別、缺理由、API 版本不符與缺首頁的啟動負測，不得靜默切回預設後台。
 5. 乾淨環境依鎖檔重建，檢查型別、授權、已知漏洞與發布資產。用同一 Go 建置掛載兩個租戶，驗證延遲載入、切換語系、Pinia 狀態清除、管理 JSON POST 與 CSP。確認不需要外部 CDN 或前端開發伺服器。
 6. 依 §4.3.2–§4.3.3 驗證前端獨立發版、框架固定取版、升級及回退，並在 Windows、Linux 核對模組 ZIP 與乾淨消費端。涵蓋下載失敗、摘要或來源不符、API 不相容、越界路徑、殘留舊檔、缺少延遲載入資產與缺少 Go 子模組標籤。正式發布前保留兩個目標倉庫的 CI 執行紀錄及實際取件證據。
@@ -342,7 +381,9 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 |---|---|
 | 讀到同一份未用 code／Refresh，兩個程序同時兌換 | 成功至多一次，確認重放後勝方關聯授權亦失效，由獨立連線對帳 |
 | 登入後、同意前或兌換前停用 Client、撤回 Session、移除會員 | 不發 Token，不將原同意移轉至新的 Client 或會員實例 |
-| 簽章、持久化、必要稽核或緩衝失敗 | 交易失敗時無可用新憑證、成功 Cookie 或成功回呼。針對已確認的重放，獨立核對拒絕與撤銷的持久性 |
+| Host 預先包入根 UOW、必要錯誤被分支捕捉 | 入口拒絕重入，無提前輸出。分別驗證 Required、Nested、ForceRootRollback 與根最終失敗，對照 UOW-008／A22、UOW-013／A27 |
+| 分支修改記憶體後回滾、合併失敗、下個請求重用 Provider | 保留未受管指標的反例。正式實作不得污染父狀態、下一次操作或持久化快照 |
+| 簽章、持久化、必要稽核、Outbox 或緩衝失敗 | 已回滾時無新憑證、成功 Cookie 或回呼。重放撤銷失敗回 503，獨立核對授權狀態、稽核與 Outbox。撤銷提交後才回 400 並驗證 Introspection 失效 |
 | Commit 回覆遺失、提交後傳輸失敗 | 前者保留 Unknown 並可對帳，後者保留 Committed。兩者均不再次交付同一份秘密 |
 | 金鑰緊急撤回、JWKS 暫時不可達 | 驗證端遵守有界快取與拒絕政策，分開記錄新抓取及快取中的驗證結果 |
 | 關閉節點、重啟、清理與兌換競爭 | 已提交的撤銷和防重放歷史不遺失，過期互動不復活，其他租戶正常運作 |

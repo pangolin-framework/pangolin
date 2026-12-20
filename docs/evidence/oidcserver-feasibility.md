@@ -1,6 +1,8 @@
 # OIDC Server 整合可行性驗證
 
-2026-12-18，Windows amd64，來源 `1cad79bd0de09f10e4bf6a57904abd549f05d2b3`，根 [VERSION](../../VERSION) 為 `0.9.0-dev`。本紀錄支持[模組規劃](../../design/panGOlin-framework_OIDC%20Server%20模組規劃書.md)。協定與雙 UI 原型以獨立 Go module 的 `replace` 指向本機框架。管理後台 DI 初測直接使用根模組。未將原型註冊成產品模組或發布證據。
+初測於 2026-12-18，Windows amd64，來源 `1cad79bd0de09f10e4bf6a57904abd549f05d2b3`，根 [VERSION](../../VERSION) 為 `0.9.0-dev`。本紀錄支持[模組規劃](../../design/panGOlin-framework_OIDC%20Server%20模組規劃書.md)。協定與雙 UI 原型以獨立 Go module 的 `replace` 指向本機框架。管理後台 DI 初測直接使用根模組。未將原型註冊成產品模組或發布證據。
+
+2026-12-20 補驗基線為 `e5944522851beb0008baed6726aca47448e2f0c5`，包含 develop 的 `c0def49`。新版 UOW 及值物件的適用範圍見下方「新版 UOW 與領域值物件」。其餘段落保留各次原始驗證基線。
 
 ## 驗證結果
 
@@ -14,7 +16,7 @@
 | 交易及重放 | 對同一份 code 與同一枚 Refresh Token 分別用屏障同時送往兩個程序。每次均一筆 200、一筆 400 `invalid_grant`，再查成功方的 Access Token 已失效。注入提交前失敗，HTTP 503 無 Token，另一程序可用原 code 成功兌換 | 原型在短 UOW 內先更新租戶資料列、讀寫 AES-GCM 加密快照、暫存 HTTP 回應。可證明序列化與提交門檻。未量測細粒度 schema 吞吐量 |
 | 身分及撤銷 | `WithTokenClaims` 設定獨立 API 和機器 audience。`authn.Validator` 與 `NewServiceAuthenticator` 的兩條路徑各自拒絕另一種 Token。ID Token 無法用於 API。撤銷 JWT grant 後 introspection 為 inactive，離線 JWT 驗簽仍成功。撤回 Refresh Token、未知 Token 撤銷、禁止機器取得 openid、RP 登出及錯誤登出 URI 皆通過 | 驗證線上查核必要性。已發出的離線 JWT 不能靠移除 DB 記錄立即失效 |
 | Client、角色及組織 | 透過交易內 Client 快照及自訂密鑰驗證器，第二程序接受新密鑰、拒絕舊密鑰及停用 Client。Discovery 無註冊端點，POST register 回 404。實際 `MemoryGrantStore` 只回傳指定 owner 角色，模擬撤銷會員後 introspection 失效 | 成員資料採 fixture。另以原框架完整三庫 portability 驗證真實 Organization、Policy、Identity 和遷移。兩者尚未構成產品端到端授權保證 |
-| 框架回歸 | `TestRealThreeDatabasesFullPlatformPortability` 完整執行通過，包括各庫 LoginAtomicity、TwoProcesses、Bulk 與 PostgreSQL LostCommitAcknowledgment。另跑 Identity、HTTP、Organization、Policy、UOW 共七個指定測試通過 | 遺失 Commit 回覆是既有匯入測試。OIDC 原型只注入提交前失敗 |
+| 框架回歸 | `TestRealThreeDatabasesFullPlatformPortability` 完整執行通過，包括各庫 LoginAtomicity、TwoProcesses、Bulk 與 PostgreSQL LostCommitAcknowledgment。另跑 Identity、HTTP、Organization、Policy、UOW 共七個指定測試通過 | 遺失 Commit 回覆是既有匯入測試。初測 OIDC 原型只注入提交前失敗，後續管理對帳故障注入另列 |
 
 ### 版本與重複次數
 
@@ -99,6 +101,68 @@ Remove-Item Env:GOTOOLCHAIN
 
 瀏覽器只對本機臨時 HTTPS 伺服器略過測試憑證驗證。日誌可見瀏覽器初次連線的自簽憑證握手訊息，判定需核對兩款瀏覽器各自的 alpha、beta 成功記錄、原生表單正反例與四組 Go 測試結果。Edge 首次在沙箱中因程序管道中斷而退出，在允許啟動隔離瀏覽器的環境重跑後通過。驗證腳本資料及 TLS 設定僅供本機測試。
 
+## 新版 UOW 與領域值物件
+
+2026-12-20，Windows amd64，Go 1.27.4 與 1.27.5，go-oidc v0.25.0。兩版均在 PostgreSQL 18.7 Alpine、MySQL 8.4.13、SQLite 3.54.1 執行。PostgreSQL 由管理角色建庫與核對結果，操作使用無 BYPASSRLS 的 `pangolin_app`，快照表啟用 FORCE RLS。使用獨立 Go 模組指向上述合併提交，未更動正式程式或資料表。
+
+### 既有反例與回歸
+
+保留第一包的 `TestOP`、`TestMatrix` 及 `TestOIDCBoundaries` 結果。後者每庫七個子案例，另驗證無根時 `Nested` 回 `ErrRequired`。測試中的「通過」包含刻意重現下列錯誤用法。
+
+| 操作 | 獨立查詢或 HTTP 觀察 |
+|---|---|
+| 套用 [§5.3](../../design/panGOlin-framework_實作規範書.md#s-5.3) 與 [ADR22](../adr/ADR22-nested-uow-values.md) | 根內捕捉 `Required` 的模擬稽核錯誤，根增量為 0。在 `Nested` 內捕捉相同錯誤，分支增量為 0，根增量仍為 1。呼叫 `ForceRootRollback` 或分支成功後根再失敗，最終增量均為 0 |
+| `unmanaged` | 分支修改共用指標後回滾，SQL 已復原。父層保存加密快照後，下一個操作仍讀到該旗標 |
+| `joined-response`、`guarded` | 讓協定 Handler 加入外層交易，HTTP 測試器先收到 200 標記，外層其後回滾，資料增量為 0。先檢查 `uow.Current` 則不進入 Handler。另測頂層強制回滾只回 503，沒有成功標記。使用模擬文字，未送出真實密鑰 |
+
+`regress.log` 記錄 UOW、HTTP、Identity、Policy、Runtime 五個套件通過。`http-unknown.log` 記錄框架 `TestNested/sqlite` 六個子案例通過，含獨立交易結果不明、錯誤合併、交易控制與根回滾。這組框架回歸僅涵蓋所列範圍。
+
+### 補驗結果
+
+兩版 Go 各跑一次 `TestMatrix`、`TestOperations` 和 `TestValues`，皆通過，無跳過。前兩項每版各覆蓋三庫，值物件測試不依賴資料庫。Go 1.27.5 的 `go vet .` 通過。另將第二包解至乾淨目錄，重跑 SQLite 及值物件案例通過。
+
+| 驗證 | 實測結果 |
+|---|---|
+| `TestMatrix` 雙程序 | 每庫分別同時兌換一份 code 及輪替一份 Refresh，各得到一次 200 與一次 400 `invalid_grant`。Introspection 確認勝方 Access Token 隨重放處置失效。沿用加密租戶快照與兩程序屏障 |
+| `effects_test.go` 必要稽核與 Outbox | 套用 Identity、Audit、Events 真實 migration。先寫 Outbox 再以空 Trace 觸發 `audit.Recorder` 拒絕，另一路先寫稽核再以相同事件 ID 重複 `Append`。兩條流程各自先兌換 code，再分別測試 code 重放、Refresh 輪替與重放。以上五個寫入點各注入兩種故障，每庫每版共 10 次故障，均為 503，內容僅有 `unavailable`，無 Location 或 Set-Cookie。密文與已提交的稽核、Outbox 筆數不變 |
+| 撤銷對帳 | 撤銷回滾後原 Access Token 仍有效。測試另發無故障請求，撤銷提交後才收到 400 `invalid_grant`，Introspection 轉為 inactive。每庫本組測試共兩次 code 發行、一次輪替、兩次重放撤銷。以租戶及測試操作 ID 聯結稽核 Trace 與 Outbox 事件 ID，兩表各 5 筆、聯結 5 筆。未測 Broker 配送 |
+| `TestOperations` 受管狀態 | 向 `Registry` 註冊 `ValueResource[ScopeSet]`，再建立 `NewManagedManager`。分支初讀為 `uow.Absent`。主動放棄與合併函式拒絕均保留原父值，錯誤同時符合 `ErrNestedRolledBack` 和預期原因，`RollbackStatus(parent)` 為 nil。成功分支合併新值，下一根操作仍讀初值 |
+| 管理錯誤投影 | 在真實 `Commit` 成功後由測試包裝器回傳錯誤。`transport/http.WriteError` 兩案皆回 503 與 `code=UOW_COMMIT_UNKNOWN`，未輸出內部錯誤標記。根確認遺失時 `transactionCode=UOW_COMMIT_UNKNOWN`、`outcome=unknown`，無關聯項。獨立子交易確認遺失時根為 `UOW_ROLLED_BACK`、`rolled_back`，同一錯誤經 `errors.Join` 重複傳入，`relatedTransactions` 仍只有一個不同 ID 的 unknown |
+| 管理對帳 | 用 revision 加一與一筆輪替稽核模擬管理寫入。每案只增加一次。以新 tenant binding、`policy.Require` 和唯讀 UOW 查核，實際寫入者的操作 ID 各命中 1 筆，已回滾的父 ID 與不存在的 ID 均為 0 筆。租戶不符及撤權後拒絕查詢。故障注入使用 `RequiresNew` 製造獨立結果，正式輪替維持單一根交易 |
+| `TestValues` | `Issuer`、`ClientID`、`RedirectURI`、`ScopeSet`、`AudienceSet` 通過 `domain.Certify` 與 `Check`。拒絕含查詢的 issuer、含 fragment 或非 HTTPS 的回呼、空 ClientID、非法 Scope 字元及空集合。路徑與識別字大小寫、`%2F`／`%2f`／`/` 各有差異。集合去重且與順序無關，等價 Scope 集合雜湊一致。私有欄位的 Issuer 直接編碼為 `{}`，明示 DTO 將輸入排序去重後，五型別均可從 JSON 重建並比對相等 |
+
+**證據界線。** 交易原型序列化單一租戶快照，故障開關與事件內容僅供測試。管理對帳使用框架錯誤輸出、記憶體授權與稽核查詢，未實作正式操作結果表、密鑰輪替 API 或瀏覽器復原流程。測試模擬提交成功但確認遺失，不代表所有 Unknown 都已提交。值物件案例涵蓋列出的輸入與轉換，尚未驗收產品解析器、資料庫 collation 或完整版本化事件。未重跑全套發布 Gate。
+
+### 重現 UOW 補驗
+
+兩份封存檔保留在本機框架根目錄的 `.cache/`，不納入 Git。第一包沿用其 `README.md` 的指令與原日誌，第二包包含補驗原始碼、`compose.yaml`、`go.mod`、`go.sum` 及 `verification-1.27.4.log`、`verification-1.27.5.log`。
+
+| 檔名 | SHA-256 |
+|---|---|
+| `oidc-uow-e594452.zip` | `1a7ccf5f66276b5346cd5b92ace0ccad1f68d8082d320cb02894485e33580403` |
+| `oidc-uow-review-e594452.zip` | `1f0e2efc201797a33740d9d881d097faa4051f0efaaa42c78367ca78d796c2f2` |
+
+在上述合併提交的乾淨工作樹根目錄準備第二包，確認 25671、25672 連接埠與下列 Compose 專案名稱未被占用，兩版 Go、`postgres:18.7-alpine` 及 `mysql:8.4` 映像可用。核對實際引擎版本。僅使用新建隔離庫，兩包分開執行，勿指向共用資料庫。
+
+```powershell
+python -m zipfile -e .cache/oidc-uow-review-e594452.zip .cache/oidc-review
+Set-Location .cache/oidc-review
+docker compose -p pangolin-oidc-review-e594 up -d --wait --pull never postgres mysql
+if ($LASTEXITCODE -ne 0) { throw '資料庫啟動失敗，先核對本次建立的資源' }
+try {
+    foreach ($v in 'go1.27.4', 'go1.27.5') {
+        $env:GOTOOLCHAIN = $v
+        go version
+        go test -timeout=150s -count=1 -v -run '^(TestMatrix|TestValues|TestOperations)$' .
+        if ($LASTEXITCODE -ne 0) { throw "驗證失敗 $v" }
+    }
+    go vet .
+    if ($LASTEXITCODE -ne 0) { throw 'go vet 失敗' }
+} finally {
+    docker compose -p pangolin-oidc-review-e594 down --volumes
+}
+```
+
 ## 兩個獨立倉庫的 CI、Release Artifact 與 Go 安裝驗證
 
 2026-12-20，以框架快照 `1cad79bd0de09f10e4bf6a57904abd549f05d2b3` 和前述 Vue 原型，另建 `pangolin-console`、Go 框架兩個本機 Git 倉庫。後端使用最小 `modules/oidcserver` 測試模組與框架既有的 `kernel/vfs`。Windows 使用 Git 2.56.1.windows.2、Python 3.13.5、Go 1.27.5，Linux 使用基線指定的 Go 1.27.4。兩端使用 Node.js 22.23.4、npm 10.9.9。以下版本及提交僅存在於隔離測試倉庫。
@@ -119,7 +183,7 @@ Remove-Item Env:GOTOOLCHAIN
 | 乾淨安裝 | Windows 以 `GOPROXY=direct` 和程序內限定的 Git URL 對應直取本機標籤，再用下載結果建立 `file://` 代理。Windows 與 `--network none` 的 Linux 容器透過該代理安裝，PATH 均無 Git 與 Node。三次都從空模組快取開始，`GOWORK=off`，消費端無 `replace`。`go mod verify` 通過，三份 `go.sum` 一致。切換 `GOPROXY=off` 後編譯並執行，三次均讀到 API v1 和四個相符的雜湊 |
 | 模組封裝 | OIDC 模組 ZIP 內有 `adminui/bundle.go`、兩份 JSON 與完整四檔，無 Vue、TypeScript 或 npm 鎖檔。根模組 ZIP 不含該巢狀模組。本輪 OIDC 模組校驗值為 `h1:0ctUtzZse+sve44wibrk7pYgR/JD0zdUGcvt7pso9e0=` |
 
-**遠端界線。** GitHub 查詢 `pangolin-framework/pangolin-console` 回傳 404，無從區分尚未建立與目前無權存取。另以 `curl.exe -fsSL` 下載 [GitHub CLI v2.70.0 的公開校驗檔](https://github.com/cli/cli/releases/download/v2.70.0/gh_2.70.0_checksums.txt)，經一次重新導向取得 HTTP 200、1,950 bytes。此測試只涵蓋公開下載。本機工作由腳本串接，預選摘要由測試程式提供。未驗證實際 GitHub Actions 身分與權限、正式 Release 上傳、跨倉庫審核或公開 Go 代理及校驗資料庫。未推送、發布或部署產品。
+**遠端界線。** GitHub 查詢 `pangolin-framework/pangolin-console` 回傳 404，其後已由專案負責人確認尚未建庫，保留本機驗證成果。另以 `curl.exe -fsSL` 下載 [GitHub CLI v2.70.0 的公開校驗檔](https://github.com/cli/cli/releases/download/v2.70.0/gh_2.70.0_checksums.txt)，經一次重新導向取得 HTTP 200、1,950 bytes。此測試只涵蓋公開下載。本機工作由腳本串接，預選摘要由測試程式提供。未驗證實際 GitHub Actions 身分與權限、正式 Release 上傳、跨倉庫審核或公開 Go 代理及校驗資料庫。未推送、發布或部署產品。
 
 ### 重現獨立倉庫演練
 
