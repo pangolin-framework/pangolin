@@ -204,7 +204,7 @@ func barrierResource(t *testing.T, key string) *SQLResource {
 // blocked driver call, discard the connection, and the pool must report
 // no in-use connection afterwards — without races or duplicate cleanup.
 func TestCleanupCancelsInFlightQueryAndReusesPool(t *testing.T) {
-	const qname = "cleanup-inflight"
+	const qname = "SELECT 'cleanup-inflight'"
 	q := registerBlock(qname)
 	r := barrierResource(t, "barrier-cleanup")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -278,7 +278,7 @@ func requireIdlePoolSoon(t *testing.T, r *SQLResource) {
 // cleanup. The late-registration state (registration after the cleanup
 // completed) is tested separately by TestSetBusyAfterCleanupIsDoomedAndSelfCloses.
 func TestCleanupEndsStatementRegisteredWhileBusy(t *testing.T) {
-	const qname = "cleanup-late"
+	const qname = "SELECT 'cleanup-late'"
 	q := registerBlock(qname)
 	r := barrierResource(t, "barrier-late")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -413,7 +413,7 @@ func TestSetBusyAfterCleanupIsDoomedAndSelfCloses(t *testing.T) {
 // is already expired does not block on the cleanup job at all, while the
 // job itself still runs to completion in the background.
 func TestCleanupWaitIsBoundedByDeadline(t *testing.T) {
-	const qname = "cleanup-deadline"
+	const qname = "SELECT 'cleanup-deadline'"
 	q := registerHeldBlock(qname)
 	r := barrierResource(t, "barrier-deadline")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -513,7 +513,7 @@ func TestCleanupWaitIsBoundedByDeadline(t *testing.T) {
 // force-releases it, and the pooled statement's context is canceled so no
 // pooled connection stays reserved.
 func TestPooledBusyCursorCleanupReleasesSession(t *testing.T) {
-	const qname = "cleanup-pooled"
+	const qname = "SELECT 'cleanup-pooled'"
 	q := registerBlock(qname)
 	r := barrierResource(t, "barrier-pooled")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -623,7 +623,7 @@ func TestAbandonedCursorCloseAfterCleanupIsIdempotent(t *testing.T) {
 // pooled connection. Channels replace every sleep: the held driver close
 // starts before the caller proceeds and is released before the asserts.
 func TestCursorCloseAndErrRaceSessionCleanup(t *testing.T) {
-	const qname = "cleanup-cursor-race"
+	const qname = "SELECT 'cleanup-cursor-race'"
 	h := registerHold(qname)
 	r := barrierResource(t, "barrier-cursor-race")
 	m, _ := uow.NewManager(r, faultDefaults())

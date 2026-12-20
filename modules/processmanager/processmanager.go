@@ -162,15 +162,15 @@ func detachedHookContext(base, hookCtx context.Context) (context.Context, contex
 	return context.WithCancel(detached)
 }
 
-func (sc *SagaContext) registerPendingCancels() {
+func (sc *SagaContext) registerPendingCancels() error {
 	if len(sc.pendingCancels) == 0 || sc.timeouts == nil {
-		return
+		return nil
 	}
 	ids := append([]string(nil), sc.pendingCancels...)
 	timeouts := sc.timeouts
 	baseCtx := sc.ctx
 	if active, ok := uow.Current(baseCtx); ok {
-		_ = active.OnCompleted(func(hookCtx context.Context, _ uow.Completion) error {
+		return active.OnCompleted(func(hookCtx context.Context, _ uow.Completion) error {
 			cancelCtx, stop := detachedHookContext(baseCtx, hookCtx)
 			defer stop()
 			for _, id := range ids {
@@ -178,12 +178,12 @@ func (sc *SagaContext) registerPendingCancels() {
 			}
 			return nil
 		})
-		return
 	}
 	cancelCtx := uow.Detach(context.WithoutCancel(baseCtx))
 	for _, id := range ids {
 		_ = timeouts.CancelTimeout(cancelCtx, id)
 	}
+	return nil
 }
 
 // ScheduleTimeout creates a fresh unique timeout_token (job_id), schedules the
@@ -560,8 +560,7 @@ func (r *Runner) advanceWithEvent(ctx context.Context, b scope.ScopeBinding, def
 			return err
 		}
 	}
-	sc.registerPendingCancels()
-	return nil
+	return sc.registerPendingCancels()
 }
 
 func runCompensations(ctx context.Context, def *Definition, sc *SagaContext) error {
@@ -654,7 +653,9 @@ func (r *Runner) HandleTimeout(ctx context.Context, processType, correlationID, 
 	if err := r.store.Update(ctx, inst, prevVer); err != nil {
 		return false, err
 	}
-	sc.registerPendingCancels()
+	if err := sc.registerPendingCancels(); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 

@@ -2,6 +2,7 @@ package uow_test
 
 import (
 	"context"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"testing"
 	"time"
 
@@ -88,6 +89,32 @@ func BenchmarkUOWRequiresNew(b *testing.B) {
 			return mgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew}, func(context.Context) error {
 				return nil
 			})
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type benchNested struct{ benchResource }
+
+func (benchNested) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	return savepoint.With(ctx, savepoint.Control{
+		Execute:   func(context.Context, string) error { return nil },
+		Duplicate: func(error) bool { return false },
+	}), benchTx{}, nil
+}
+
+// Measure manager overhead independently of database round trips.
+func BenchmarkUOWSavepoint(b *testing.B) {
+	mgr, e := uow.NewManager(benchNested{}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4})
+	if e != nil {
+		b.Fatal(e)
+	}
+	ctx := benchBoundContext(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+			return mgr.Within(c, uow.Options{Propagation: uow.Nested}, func(context.Context) error { return nil })
 		}); err != nil {
 			b.Fatal(err)
 		}

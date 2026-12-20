@@ -3,7 +3,7 @@
   "product_version": "0.9.0-dev",
   "version_scope": "v0.9.0-dev",
   "requirements": 104,
-  "subtests": 593,
+  "subtests": 602,
   "profiles": [
     {
       "profile": "tenant-only",

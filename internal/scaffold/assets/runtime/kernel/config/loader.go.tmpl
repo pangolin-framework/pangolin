@@ -78,7 +78,7 @@ func StartupRules() []Rule {
 	for _, key := range []string{"uow.default_timeout", "uow.cleanup_timeout", "uow.hook_timeout"} {
 		rules = append(rules, Rule{key, true, positiveDuration})
 	}
-	return append(rules, Rule{"uow.max_requires_new_depth", true, positiveInt})
+	return append(rules, Rule{"uow.max_requires_new_depth", true, positiveInt}, Rule{"uow.max_nested_depth", false, positiveInt}, Rule{"uow.max_nested_count", false, positiveInt})
 }
 
 // URL validates a configured adapter URL without including credentials in errors.

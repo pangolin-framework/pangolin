@@ -9,3 +9,7 @@ Worker 不關閉注入的 Store／Broker；組裝擁有者在 Drain 後關閉。
 ## 運維與追蹤整合
 
 Publisher 在未指定 TraceParent 時保存目前 W3C traceparent。Worker 還原追蹤並保留 CorrelationID；呼叫端以 Telemetry.Context 注入觀測。容量組裝使用 events/postgres.NewBoundedStore；容量超限會使同一業務交易失敗，不能退化成直接送 Broker。
+
+## v0.9.0 開發版
+
+NewPublisherWithAdmission 於入列前核對固定 wire 及傳輸容量。搭配 JetStream 時傳入 broker.CheckPayload，任何預檢失敗都使根交易失敗。

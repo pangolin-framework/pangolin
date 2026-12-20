@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -118,6 +119,20 @@ func Wrap(db *sql.DB, key string) (*Resource, error) {
 }
 
 func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	if o.Transactional && o.Mode == uow.ReadWrite {
+		ctx = savepoint.With(ctx, savepoint.Control{
+			Execute: func(c context.Context, q string) error {
+				x, e := database.Current(c)
+				if e != nil {
+					return e
+				}
+				_, e = x.Exec(c, q)
+				return e
+			},
+			Duplicate: func(e error) bool { x, ok := e.(*mysql.MySQLError); return ok && x.Number == 1062 },
+		})
+	}
+
 	return r.resource.Begin(ctx, o)
 }
 func (r *Resource) DatabaseKey() string                 { return r.resource.DatabaseKey() }

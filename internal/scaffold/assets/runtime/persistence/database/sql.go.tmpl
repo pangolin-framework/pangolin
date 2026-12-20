@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"sync"
 	"sync/atomic"
 
@@ -143,7 +144,9 @@ func (r *SQLResource) beginTransaction(ctx context.Context, o uow.EffectiveOptio
 		s.writer, _ = sqliteWriters.Current(ctx)
 	}
 	s.cancelTx = func() { s.finish(false) }
+	s.txMu.Lock()
 	s.stopCtxWatch = context.AfterFunc(ctx, s.cancelTx)
+	s.txMu.Unlock()
 	return WithExecutor(ctx, s), s, nil
 }
 
@@ -571,7 +574,7 @@ func (s *session) wrote() {
 
 func (v *view) record(err error) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		uow.Fail(v.work, err)
+		uow.Fail(v.work, savepoint.StatementError{Cause: err})
 	}
 	return err
 }
@@ -579,6 +582,9 @@ func (v *view) record(err error) error {
 // Exec is a write and therefore requires a read-write transaction; the
 // UOW Check in enter has already refused pooled non-transactional views.
 func (v *view) Exec(ctx context.Context, query string, args ...any) (ExecResult, error) {
+	if e := uow.CheckStatement(v.work, query); e != nil {
+		return ExecResult{}, e
+	}
 	if err := v.enter(ctx, true); err != nil {
 		return ExecResult{}, err
 	}
@@ -607,7 +613,9 @@ func (v *view) Exec(ctx context.Context, query string, args ...any) (ExecResult,
 		// cannot be trusted on a finished connection.
 		return ExecResult{}, v.record(context.Canceled)
 	}
-	v.session.wrote()
+	if !uow.IsControl(ctx) {
+		v.session.wrote()
+	}
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return ExecResult{}, v.record(err)
@@ -626,6 +634,9 @@ func (v *view) QueryWrite(ctx context.Context, query string, args ...any) (Rows,
 }
 
 func (v *view) query(ctx context.Context, write bool, query string, args ...any) (Rows, error) {
+	if e := uow.CheckStatement(v.work, query); e != nil {
+		return nil, e
+	}
 	if err := v.enter(ctx, write); err != nil {
 		return nil, err
 	}
@@ -675,6 +686,9 @@ func (v *view) QueryRowWrite(ctx context.Context, query string, args ...any) Row
 }
 
 func (v *view) queryRow(ctx context.Context, write bool, query string, args ...any) Row {
+	if e := uow.CheckStatement(v.work, query); e != nil {
+		return failedRow{e}
+	}
 	if err := v.enter(ctx, write); err != nil {
 		return failedRow{err}
 	}

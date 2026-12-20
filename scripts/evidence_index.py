@@ -1,4 +1,4 @@
-"""Specification 13.6 unified per-profile evidence index (104 requirements / 593 subtests).
+"""Specification 13.6 unified per-profile evidence index (104 requirements / 602 subtests).
 
 build_index(report, directory) turns one same-commit verification report into
 the complete per-profile evidence index written to profile-evidence.json.

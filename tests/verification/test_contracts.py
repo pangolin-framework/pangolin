@@ -30,7 +30,7 @@ class ContractChecks(unittest.TestCase):
     def test_all_named_plans_and_fixture_references(self):
         self.assertEqual(
             contracts.check_data(ROOT),
-            {"groups": 104, "named_subtests": 593, "profiles": 3, "fixture_files": 4},
+            {"groups": 104, "named_subtests": 602, "profiles": 3, "fixture_files": 4},
         )
 
     def test_tools_check_verifies_coverpkg_exclusions(self):

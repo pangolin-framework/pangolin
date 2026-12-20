@@ -932,6 +932,46 @@
       "evidence": "artifacts/{commit}/{profile}/A22/explicit-rollback-only/"
     },
     {
+      "id": "A22/nested-rollback-and-continue",
+      "requirement": "UOW-008",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A22/nested-rollback-and-continue/"
+    },
+    {
+      "id": "A22/nested-force-root",
+      "requirement": "UOW-008",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A22/nested-force-root/"
+    },
+    {
+      "id": "A22/nested-event-hook-isolation",
+      "requirement": "UOW-008",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A22/nested-event-hook-isolation/"
+    },
+    {
+      "id": "A22/nested-managed-atomic-merge",
+      "requirement": "UOW-008",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A22/nested-managed-atomic-merge/"
+    },
+    {
+      "id": "A22/nested-unknown",
+      "requirement": "UOW-008",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A22/nested-unknown/"
+    },
+    {
       "id": "A23/independent-resource",
       "requirement": "UOW-009",
       "applicability": "required",
@@ -1034,6 +1074,38 @@
       "reason": "§13.4: framework/core contract or applicable negative scenario",
       "status": "planned",
       "evidence": "artifacts/{commit}/{profile}/A27/no-suppress-api/"
+    },
+    {
+      "id": "A27/nested-admission",
+      "requirement": "UOW-013",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A27/nested-admission/"
+    },
+    {
+      "id": "A27/nested-limits",
+      "requirement": "UOW-013",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A27/nested-limits/"
+    },
+    {
+      "id": "A27/nested-routing",
+      "requirement": "UOW-013",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A27/nested-routing/"
+    },
+    {
+      "id": "A27/nested-sql-guard",
+      "requirement": "UOW-013",
+      "applicability": "required",
+      "reason": "§13.4: framework/core contract or applicable negative scenario",
+      "status": "planned",
+      "evidence": "artifacts/{commit}/{profile}/A27/nested-sql-guard/"
     },
     {
       "id": "A28/pool-deadline",

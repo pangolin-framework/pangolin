@@ -5,7 +5,7 @@ Usage:
   python scripts/verify.py gate --commit <40-hex-sha>
 
 Runs the complete framework acceptance pipeline in a single unified flow:
-104 requirements / 593 named subtests, real PostgreSQL/MySQL/SQLite/NATS/IdP
+104 requirements / 602 named subtests, real PostgreSQL/MySQL/SQLite/NATS/IdP
 suites, Bookstore multi-process E2E, CLI-generated Bookstore profiles, official
 @microsoft/signalr client E2E across all three profiles, five executable release
 drills, raw >=92% overall / >=90% per-framework-package statement coverage, and

@@ -413,7 +413,7 @@ UOW 是操作範圍，持有有效選項、已驗證 Tenant／Principal／ScopeR
 
 Required 的子 context 是加入根 Scope 的受限視圖；子 callback 結束即失效，但不關閉根資源。`Current` 對無 Scope、已結束或未持受控完成標記的完成中視圖返回 false；資料存取仍回傳對應生命週期錯誤，不因 Current=false 就自動另開交易。子視圖的 ID 指向共享根 Scope，Options 則保留該子視圖的唯讀／deadline 限制。`uow.Detach(ctx)` 透過 `ambient.Var.Clear` 清除當前 UOW 視圖、完成標記與已掛載的資源槽位（資料庫 Executor、本機／Outbox 事件佇列），同時保留已驗證的身分、Tenant、ScopeBinding、Telemetry 與期限，供平行 goroutine 啟動重新執行 `scope.Admit` 的獨立頂層 UOW。
 
-第一版提供可寫交易、唯讀交易、非交易唯讀範圍、`Required`、`RequiresNew`。**不提供非交易業務寫入、Savepoint、Suppress、跨資料庫原子提交或隱式重試。**這些情境的結果是明確拒絕，不是默默降級。純健康檢查可不建立 UOW；它不取得業務 Repository 權限。業務 Repository 在沒有有效 Scope 時連讀取也拒絕，由 Application 入口建立 ReadOnly Scope；明示的健康檢查與佇列候選枚舉使用專用 Infrastructure Port。
+提供可寫交易、唯讀交易、非交易唯讀範圍、`Required`、`RequiresNew`、`Nested`。**不提供非交易業務寫入、手動 Savepoint、Suppress、跨資料庫原子提交或隱式重試。**這些情境的結果是明確拒絕，不是默默降級。純健康檢查可不建立 UOW；它不取得業務 Repository 權限。業務 Repository 在沒有有效 Scope 時連讀取也拒絕，由 Application 入口建立 ReadOnly Scope；明示的健康檢查與佇列候選枚舉使用專用 Infrastructure Port。
 
 <a id="s-5.2"></a>
 
@@ -438,6 +438,7 @@ type Propagation uint8
 const (
     Required Propagation = iota
     RequiresNew
+    Nested
 )
 
 type Isolation uint8
@@ -461,6 +462,8 @@ type DefaultOptions struct {
     CleanupTimeout      time.Duration
     HookTimeout         time.Duration
     MaxRequiresNewDepth int
+    MaxNestedDepth int
+    MaxNestedCount int
 }
 
 type EffectiveOptions struct {
@@ -531,6 +534,9 @@ type UnitOfWorkManager interface {
 
 | 外層 | 內層要求 | 結果 |
 |---|---|---|
+| 無 Scope 或缺能力 | Nested | 拒絕，不建立替代交易 |
+| 活動可寫視圖 | Nested | 同交易的受管分支，繼承身分、資源、隔離級別和最早期限 |
+| 根已標記 rollback-only | 所有傳播模式 | 拒絕新工作，已獨立提交的結果不變 |
 | 無 Scope | Required | 建立根 Scope，由 Manager 完成 |
 | 任一有效 Scope | Required + 未指定選項 | 共用根資源；內層結束不 Commit、不釋放連線、不觸發根完成回呼 |
 | 可寫交易 | Required + ReadOnly | 共用交易但子 context 僅可讀；子結束後父 context 恢復原有可寫限制 |
@@ -542,7 +548,13 @@ type UnitOfWorkManager interface {
 | 任一 Scope | RequiresNew + 不同 Tenant／Principal／ScopeRef | 拒絕；跨租戶或跨資源 scope 操作只走重新授權的頂層入口 |
 | 已結束的 Scope context／跨視圖混用 context | Repository／事件／回呼註冊 | UOW_CLOSED／UOW_SCOPE_MISMATCH；不得退回 Pool 或建立替代交易（`UOW_SUSPENDED` 僅保留作為向後相容 sentinel，不再由 Manager 觸發） |
 
-Required 失敗包含 callback error、Panic、取消、Repository DB 錯誤、顯式 rollback-only 與相容性拒絕。已標記的根交易不可恢復；外層捕捉錯誤僅能改變控制流程，不能重新授權提交。若要捕捉並隔離局部失敗，使用 RequiresNew，且接受其獨立提交結果。
+Required 的業務失敗與 SetRollbackOnly 標記最近的 Nested，否則標記根。取消、Panic、不相容、重疊、未完成子工作及無法安全復原的 SQL 錯誤阻止根提交。ForceRootRollback 明確要求整筆回滾，完成中回 Busy，關閉後回 Closed。RollbackStatus 依操作和分支查詢，不能以其他交易的 cause 判定本根。
+
+**受管 Nested。** 只有 Manager 能建立、撤銷、釋放儲存點。深度與單根累計預設 8 與 128，回滾不退累計，超限僅拒絕該次。Required 與 Nested 僅可沿當前路徑同步進入。Begin、建立儲存點後及合併前重驗生命週期、期限及取消。局部復原須確認 Rollback To、Release 及清理成功。失去交易控制且無法確認結果時回 Unknown。交易僅支援受控查詢與交易式 DML，MySQL 使用 InnoDB 和獨立部署權限。
+
+分支隔離受管資料、Local、Outbox 及回呼。所有候選值準備成功並釋放儲存點後才安裝。已撤銷的失敗及清理通知隨根清理後發出，保留原 ScopeID。受控完成視圖只允許同步 Required，可標記內部失敗及登記完成通知，Handler 返回即封閉。父回滾和獨立子交易結果不明分別記錄，HTTP 503 以 relatedTransactions 列出待對帳子操作，transactionCode 和 outcome 屬於本根。
+
+**值與事件。** Domain 值物件直接嵌入 domain.ValueObject，私有欄位只含不可變值，逐次驗證。Equal、Hash、List、Set、Dict 共用業務比較，預設全部欄位，明示覆寫不影響完整快照。Set 保留首筆，Dict 與 wire 拒絕重複語意鍵。Codec 只投影明示版本欄位，檢查 Unicode、完整欄位及降版鍵碰撞，失敗不覆寫。Local 各 Handler 持有獨立快照，可靠事件須在提交前核對最終 Envelope 和實際路由標頭大小。
 
 SQLite 同一資源的祖先已透過受控 Executor 取得寫入權時，巢狀可寫根須在取用第二條連線前拒絕並回報 UOW_SQLITE_WRITER_CONFLICT，不能因父層僅為 ReadWrite 就拒絕。Ent 轉接使用目前 UOW 的受控 Executor，巢狀交易遵守 Required 的完成與失敗規則。
 
@@ -595,7 +607,7 @@ Disposed 是資源生命週期，不覆蓋保存的 Outcome。Begin 前失敗是
 
 pgx 的 Begin context 取消不自動回滾。Manager 以 defer 覆蓋錯誤、Panic 與正常出口；清理 context 不繼承已取消的業務訊號，但受 CleanupTimeout 約束。Rollback／Close 的失敗以 `errors.Join` 保留原始原因；不能證明安全可重用的連線被丟棄，不放回 Pool。已經 Unknown 的提交不會因補做 Rollback 就被宣稱確定未提交。
 
-回呼註冊只允許有效 Active Scope；Required 註冊到同一根集合。`OnCompleted` 是非可靠 after-commit 通知，沒有 DB Executor；hook context 從允許的追蹤／身分 metadata 重建，`Current` 為空，不直接用保留舊 UOW 的 `WithoutCancel` context。每個 hook 使用獨立 HookTimeout、依序執行，錯誤／Panic 被記錄後繼續下一個 hook；回呼需遵守 context 取消，框架不承諾強制終止不合作的 Go 程式。可靠工作寫 Outbox，不能依賴 hook 必然執行。
+回呼註冊限有效 Active 或受控 Handler 視圖，Required 登記至最近分支。`OnCompleted` 是非可靠 after-commit 通知，沒有 DB Executor；hook context 從允許的追蹤／身分 metadata 重建，`Current` 為空，不直接用保留舊 UOW 的 `WithoutCancel` context。每個 hook 使用獨立 HookTimeout、依序執行，錯誤／Panic 被記錄後繼續下一個 hook；回呼需遵守 context 取消，框架不承諾強制終止不合作的 Go 程式。可靠工作寫 Outbox，不能依賴 hook 必然執行。
 
 `OnFailed` 接收主要錯誤與 RolledBack／Unknown／NotStarted 結果（只有已建立根 Scope 才有可註冊回呼）；Panic 仍在觀察與清理後向外重拋。`OnDisposed` 在資源清理後一次，成功時位於 OnCompleted 之後，失敗時位於 OnFailed 之後。所有觀察器使用同樣的有界、錯誤隔離政策。
 
@@ -637,11 +649,11 @@ Manager 不自動重跑 callback。對 PostgreSQL serialization failure／deadlo
 
 - UOW-005 — Repository 服務 MUST 拒絕沒有有效可寫交易 Scope 的寫入，包括唯讀 Scope、非交易 Scope 及已完成 Scope。
 
-- UOW-006 — UOW Manager 服務 MUST 對巢狀 Required 共用根 Scope 的交易、連線、Tenant、事件佇列與完成責任。
+- UOW-006 — UOW Manager 服務 MUST 對巢狀 Required 共用根 Scope 的交易、連線、Tenant 和完成責任，使用當前分支的事件佇列。
 
 - UOW-007 — UOW Manager 服務 MUST 依 §5.3 的相容性矩陣拒絕巢狀 Required 的不相容 Tenant、交易模式、讀寫模式或明示隔離級別，並將根 Scope 標記 rollback-only。
 
-- UOW-008 — UOW Manager 服務 MUST 在 Required callback 回傳錯誤或其 Scope 被 SetRollbackOnly 時永久標記根 Scope 為 rollback-only。
+- UOW-008 — UOW Manager 服務 MUST 在 Required 業務失敗或其 Scope 被 SetRollbackOnly 時永久標記最近 Nested 或根為 rollback-only。
 
 - UOW-009 — UOW Manager 服務 MUST 對 RequiresNew 透過不可變 Copy-on-Write Ambient Scope 鏈建立獨立 Scope、獨立交易資源與隔離資源槽位，不修改或暫停父 Scope，使有效父 Scope 下的平行 RequiresNew 互不干擾且父 Scope 持續維持獨立生命週期。
 
@@ -651,7 +663,7 @@ Manager 不自動重跑 callback。對 PostgreSQL serialization failure／deadlo
 
 - UOW-012 — UOW Manager 服務 MUST 拒絕超過 MaxRequiresNewDepth 的新 Scope，並使子 Scope 的連線取得與鎖等待受其有效 deadline 約束。
 
-- UOW-013 — UOW Manager 服務 MUST 拒絕 Savepoint、Suppress 與未定義的傳播模式，且不將它們默認轉為 Required 或 RequiresNew。
+- UOW-013 — UOW Manager 服務 MUST 依 §5.3 管理 Nested，拒絕手動 Savepoint、Suppress 與未定義的傳播模式，且不將它們默認轉為 Required 或 RequiresNew。
 
 - UOW-014 — UOW Manager 服務 MUST 以 §5.2 的 deadline 規則限制整個操作，包括 Pool Acquire、Begin、SQL、提交前 Handler 及 Commit。
 
@@ -1504,12 +1516,12 @@ A01–A16 保留原 ID，其中 A05 限定「確定回滾」；結果未知另�
 | A19 | UOW-003 | 同一 Use Case 的 HTTP、Job、Consumer 入口 | 各入口呼叫相同 Command 與 Query | Command 使用可寫交易；Query 使用唯讀政策；沒有反射攔截器或 HTTP method 偷改 Use Case 語意 |
 | A20 | UOW-005 | 同一 Insert 方法與上述三類無寫入資格的 context | 分別呼叫 Insert；另在合法可寫 Scope 呼叫 | 非法情境回傳對應 UOW 錯誤且無資料變動；合法情境成功；不退回 Pool 自動提交 |
 | A21 | UOW-007 | 各種外層模式與內層明示選項的組合 | 逐格執行 Required，捕捉不相容錯誤後嘗試正常返回 | 相容格共用交易；不相容格 callback 不執行且根 Scope 無法提交 |
-| A22 | UOW-008 | 外層已有寫入、內層回傳錯誤 | 外層捕捉錯誤並回傳 nil；另測顯式 SetRollbackOnly | 外層返回 UOW_ROLLBACK_ONLY，所有同交易修改與 Outbox 都未提交 |
+| A22 | UOW-008 | 外層已有寫入、內層回傳錯誤 | 外層捕捉錯誤並回傳 nil；另測顯式 SetRollbackOnly | 無 Nested 時根回 UOW_ROLLBACK_ONLY，資料與 Outbox 不提交。另驗 Nested 中吞錯只撤銷該分支 |
 | A23 | UOW-009 | 外層交易，Pool 可提供第二條連線 | 建立 RequiresNew；驗證父子各自持有獨立交易與連線，且父 Scope 不受子修改並可繼續運作 | 父子 Scope／交易 ID 不同；子期間父視圖在自身 context 下仍有效且不受子汙染；子結束後父 Scope 維持原交易可繼續 |
 | A24 | UOW-010 | 父子交易寫入互不鎖定的資料列 | 子 RequiresNew 成功提交，外層回傳錯誤 | 子資料及子 Outbox 存在，父資料及父 Outbox 不存在；沒有宣稱整個呼叫鏈原子性 |
 | A25 | UOW-011 | 父 Scope 寫入 A，子 Scope 寫入 B 後失敗 | 父捕捉子錯誤後成功；另測父直接傳回子錯誤 | 捕捉情境 A 提交、B 回滾；傳回情境 A 與 B 均回滾 |
 | A26 | UOW-012 | 深度上限、Pool 僅一連線、父持鎖三組情境 | 要求超深 RequiresNew、等待第二連線、子存取父鎖住的列 | 超深 callback 不執行；等待在期限內失敗；父資源仍按原生命週期清理；沒有無限等待 |
-| A27 | UOW-013 | 公開 API 與傳入未知 Propagation 的測試 | 嘗試未支援的傳播／Savepoint 呼叫 | 公開契約無 Savepoint／Suppress 入口；未知模式回傳 UOW_OPTIONS_INVALID，無 callback／Begin |
+| A27 | UOW-013 | 公開 API 與傳入未知 Propagation 的測試 | 嘗試未支援的傳播／Savepoint 呼叫 | 只允許 Within 的 Nested，無手動 Savepoint／Suppress 入口。未知模式回 UOW_OPTIONS_INVALID，無 callback／Begin |
 | A28 | UOW-014 | 設定 DefaultTimeout；父 context 有更短 deadline | 對各階段注入延遲，另測內層指定較長或較短 timeout | 最早 deadline 生效；內層無法延長父期限；提交前超時導致回滾；Commit 期間斷線依 outcome 分類 |
 | A29 | UOW-015 | callback 已寫入但尚未提交 | 取消 context 後讓 callback 返回 nil | 不開始新的 Commit；清理使用獨立有界 context；業務修改回滾 |
 | A30 | UOW-016 | 同一 Scope 的第一個 Query 以 barrier 保持執行中，或已回傳但 Rows 尚未關閉 | 第二個 goroutine 對相同 Executor 發送 Query；另注入 Rows.Err | 第二個操作被拒絕；第一個完成後最終仍回滾；延遲讀取錯誤不提交；race detector 無資料競態 |

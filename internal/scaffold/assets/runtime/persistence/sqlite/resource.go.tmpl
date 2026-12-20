@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"net/url"
 	"strings"
 	"sync"
@@ -233,6 +234,23 @@ func (t *writeLockTx) CommitFailureOutcome(err error) uow.Outcome {
 }
 
 func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	if o.Transactional && o.Mode == uow.ReadWrite {
+		ctx = savepoint.With(ctx, savepoint.Control{
+			Execute: func(c context.Context, q string) error {
+				x, e := database.Current(c)
+				if e != nil {
+					return e
+				}
+				_, e = x.Exec(c, q)
+				return e
+			},
+			Duplicate: func(e error) bool {
+				x, ok := e.(interface{ Code() int })
+				return ok && (x.Code() == 1555 || x.Code() == 2067)
+			},
+		})
+	}
+
 	if r.writeSem == nil || o.Mode != uow.ReadWrite {
 		return r.resource.Begin(ctx, o)
 	}

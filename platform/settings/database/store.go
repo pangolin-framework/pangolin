@@ -289,7 +289,9 @@ func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value jso
 		if err != nil {
 			return 0, err
 		}
-		s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version})
+		if e := s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version}); e != nil {
+			return 0, uow.Fail(ctx, e)
+		}
 		return version, nil
 	}
 	//archguard:allow-raw-sql reason=infrastructure settings store atomic write and version bump outside business UOW
@@ -366,7 +368,9 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 		if err != nil {
 			return 0, err
 		}
-		s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version})
+		if e := s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version}); e != nil {
+			return 0, uow.Fail(ctx, e)
+		}
 		return version, nil
 	}
 	//archguard:allow-raw-sql reason=infrastructure settings store atomic delete and version bump outside business UOW
@@ -412,18 +416,19 @@ func (s *Store) deleteWith(ctx context.Context, exec queryExec, l settings.Layer
 	return version, nil
 }
 
-func (s *Store) deferPublishInUOW(ctx context.Context, ch settings.Change) {
+func (s *Store) deferPublishInUOW(ctx context.Context, ch settings.Change) error {
 	if s.Publisher == nil {
-		return
+		return nil
 	}
 	if sc, ok := uow.Current(ctx); ok {
-		_ = sc.OnCompleted(func(hctx context.Context, c uow.Completion) error {
+		return sc.OnCompleted(func(hctx context.Context, c uow.Completion) error {
 			if c.Outcome == uow.Committed {
 				return s.Publisher.Publish(hctx, ch)
 			}
 			return nil
 		})
 	}
+	return uow.ErrClosed
 }
 
 // RunAtomic implements settings.AtomicProvider. It opens a single database
@@ -432,7 +437,7 @@ func (s *Store) deferPublishInUOW(ctx context.Context, ch settings.Change) {
 // reads (ensuring cross-node serialized visibility on PostgreSQL, MySQL 8.4,
 // and SQLite), executes fn with a transactional WritableProvider, and defers
 // Change notifications until after commit.
-func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvider) error) error {
+func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvider) error) (result error) {
 	if s == nil || s.DB == nil || ctx == nil || fn == nil {
 		return settings.ErrInvalid
 	}
@@ -455,7 +460,9 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 					if cause == nil {
 						cause = errors.New("settings RunAtomic aborted")
 					}
-					_ = sc.SetRollbackOnly(cause)
+					if markErr := sc.SetRollbackOnly(cause); markErr != nil {
+						result = errors.Join(result, markErr)
+					}
 				}
 			}
 		}()
@@ -469,7 +476,9 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 		}
 		changes := txp.takeChangesAndClose()
 		for _, ch := range changes {
-			s.deferPublishInUOW(ctx, ch)
+			if runErr = s.deferPublishInUOW(ctx, ch); runErr != nil {
+				return runErr
+			}
 		}
 		completed = true
 		return nil

@@ -44,6 +44,8 @@ func (v Violation) String() string {
 
 // Config controls which directory tree and rules archguard checks.
 type Config struct {
+	// VOExports optionally supplies the Go export file index for value object checks.
+	VOExports string
 	// RootDir is the directory to walk for .go files.
 	RootDir string
 	// ModulePath is the Go module path (used to identify internal layer paths).
@@ -264,6 +266,11 @@ func Check(cfg Config) ([]Violation, error) {
 
 	for _, dirKey := range dirOrder {
 		files := byDir[dirKey]
+		if cfg.VOExports != "" || declaresValueObject(files) {
+			if e := checkVO(fset, files, path.Join(modulePath, dirKey), filepath.Join(cfg.RootDir, dirKey), cfg.VOExports, &violations); e != nil {
+				return nil, e
+			}
+		}
 		pkgTypes := collectPackageTypeEnv(files, modulePath)
 		pkgConsts := collectPackageStringConsts(files)
 		for _, pf := range files {

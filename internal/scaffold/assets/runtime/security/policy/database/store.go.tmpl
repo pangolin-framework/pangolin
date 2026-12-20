@@ -917,7 +917,9 @@ func (s *Store) SyncOriginRoles(ctx context.Context, target scope.ScopeRef, prin
 		}
 		if err := s.syncOriginRolesWith(ctx, exec, target, principal, normOrigin, desired); err != nil {
 			if sc, ok := uow.Current(ctx); ok {
-				_ = sc.SetRollbackOnly(err)
+				if markErr := sc.SetRollbackOnly(err); markErr != nil {
+					err = errors.Join(err, markErr)
+				}
 			}
 			return err
 		}

@@ -3,6 +3,7 @@ package database_test
 import (
 	"context"
 	"errors"
+	"github.com/pangolin-framework/pangolin/domain"
 	"io/fs"
 	"path/filepath"
 	"testing"
@@ -19,10 +20,23 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
+type ticketValue struct {
+	domain.ValueObject
+	id, state string
+}
+
+func (x ticketValue) Validate() error {
+	if x.id == "" || x.state == "" {
+		return domain.Invalid
+	}
+	return nil
+}
+
 type ticket struct {
-	ID     string
-	Tenant string
-	State  string
+	private []byte
+	ID      string
+	Tenant  string
+	State   string
 }
 
 func (t *ticket) GetID() string       { return t.ID }
@@ -99,7 +113,7 @@ func TestHistoryStoreAndRecorderSQLite(t *testing.T) {
 
 	store := smdb.NewHistoryStore(d)
 	rec := smdb.NewHistoryRecorder[*ticket, string, string](store)
-	bus, err := local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4}, rec.LocalHandler(10))
+	bus, err := local.NewBus(local.Limits{MaxEventsPerUOW: 16, MaxDispatchDepth: 4}, smdb.NewHistoryRecorder[ticketValue, string, string](store).LocalHandler(10))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +146,9 @@ func TestHistoryStoreAndRecorderSQLite(t *testing.T) {
 	runnerLocal, _ := statemachine.NewRunner(def,
 		statemachine.WithEntityType[*ticket, string, string]("ticket"),
 		statemachine.WithLocalBus[*ticket, string, string](bus),
+		statemachine.WithEventProjection(func(tr statemachine.Transition[*ticket, string, string]) (ticketValue, error) {
+			return ticketValue{id: tr.Entity.ID, state: tr.Entity.State}, nil
+		}),
 	)
 	runnerHook, _ := statemachine.NewRunner(def,
 		statemachine.WithEntityType[*ticket, string, string]("ticket"),
