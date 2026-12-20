@@ -158,3 +158,5 @@ panGOlin で最初の本格的な業務機能（例：「注文 `orders`」）�
 
 - 最初のアプリを動かしたばかりなら、**[設定可能な挨拶サービスの構築](../tutorials/greeting-application.mdx)** でモジュール・DI・設定を実際に書いてみましょう。
 - コア機構を体系的に深掘りしたい場合は、**[機能モジュール](../fundamentals/modules.md)** → **[依存性注入](../fundamentals/dependency-injection.mdx)** → **[Ambient Scope](../fundamentals/ambient-scope.md)** → **[トランザクションと Unit of Work](../data/unit-of-work.md)** の順に読み進めてください。
+
+[書店の会計](../domain/checkout.mdx)では HTTP リクエストからユースケースとドメインルールを経てレシートを保存するまでを追えます。

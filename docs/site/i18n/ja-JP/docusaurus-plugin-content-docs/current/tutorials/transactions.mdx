@@ -103,3 +103,9 @@ Scope closed: true
 
 - **[トランザクションと Unit of Work](../data/unit-of-work.md)** に戻り、高レベル `application.CommandResult` と 5 大アンチパターンを復習しましょう。
 - 続いて **[中立データアクセスとデータベース選択](../data/database.md)** を読み、上記の `writeBook` を PostgreSQL / MySQL / SQLite で共通利用できる中立 Repository へ書き換える方法を学びましょう。
+
+:::tip[New in v0.9.0]
+
+一部だけを取り消し、成功した処理を親と一緒に確定するには [Nested でクーポンを適用する例](../data/nested-uow.md)を試してください。
+
+:::

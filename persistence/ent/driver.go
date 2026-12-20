@@ -187,7 +187,7 @@ func (j *joined) check(ctx context.Context, write bool) error {
 		return err
 	}
 	sc, ok := uow.Current(ctx)
-	if !ok || sc.ID() != j.scope.ID() {
+	if !ok || sc != j.scope {
 		return uow.Fail(j.ctx, uow.ErrScopeMismatch)
 	}
 	return nil
@@ -218,5 +218,5 @@ func (j *joined) Rollback() error {
 	if !j.done.CompareAndSwap(false, true) {
 		return sql.ErrTxDone
 	}
-	return j.scope.SetRollbackOnly(uow.ErrRollbackOnly)
+	return j.scope.SetRollbackOnly(nil)
 }

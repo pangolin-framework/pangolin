@@ -117,7 +117,11 @@ func (t *transaction) Flush(ctx context.Context) error {
 }
 func (t *transaction) BeforeCommit(ctx context.Context) error {
 	if t.local != nil {
-		if err := t.local.Drain(ctx, t.Flush); err != nil {
+		flush := t.Flush
+		if sc, ok := uow.Current(ctx); ok {
+			flush = sc.SaveChanges
+		}
+		if err := t.local.Drain(ctx, flush); err != nil {
 			return err
 		}
 	}

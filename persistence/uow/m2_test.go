@@ -256,13 +256,16 @@ func TestM2ViewGuards(t *testing.T) {
 	var s Scope
 	if err := m.Within(ctx, Options{Mode: ReadWrite}, func(root context.Context) error {
 		s, _ = m.Current(root)
+		if e := m.Within(root, Options{Mode: ReadOnly}, func(c context.Context) error { child = c; return nil }); e != nil {
+			t.Fatal(e)
+		}
 		if CheckResource(root, "second", false) == nil {
 			t.Fatal("second database")
 		}
 		if s.SaveChanges(ctx) == nil {
 			t.Fatal("wrong SaveChanges context")
 		}
-		return m.Within(root, Options{Mode: ReadOnly}, func(c context.Context) error { child = c; return nil })
+		return m.Within(root, Options{Mode: ReadOnly}, func(c context.Context) error { t.Fatal("admitted after resource mismatch"); return nil })
 	}); !errors.Is(err, ErrRollbackOnly) {
 		t.Fatal(err)
 	}

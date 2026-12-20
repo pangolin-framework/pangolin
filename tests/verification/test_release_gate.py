@@ -312,19 +312,19 @@ class ReleaseGates(unittest.TestCase):
         verify.validate_mapping(self.mapping)
         test_runner.check_module_docs(self.mapping)
         closure = release_manifest.check_closure(self.mapping, self.groups)
-        self.assertEqual(closure["mapped"], 593)
+        self.assertEqual(closure["mapped"], 602)
         summary = release_manifest.check_manifest(self.manifest, ROOT)
         self.assertEqual(summary["requirements"], 104)
-        self.assertEqual(summary["subtests"], 593)
+        self.assertEqual(summary["subtests"], 602)
         self.assertIn("events/nats", summary["critical_packages"])
         self.assertIn("modules/realtime", summary["critical_packages"])
         self.assertIn("deploy/release/client-dependencies.json", self.manifest["assets"])
         self.assertIn("deploy/compose/ci.yaml", self.manifest["assets"])
         self.assertIn("deploy/docker/Dockerfile.ci-runner", self.manifest["assets"])
         rows = {row["profile"]: row for row in summary["profiles"]}
-        self.assertEqual((rows["tenant-only"]["required"], rows["tenant-only"]["not_applicable"]), (512, 81))
-        self.assertEqual((rows["organization-enabled"]["required"], rows["organization-enabled"]["not_applicable"]), (593, 0))
-        self.assertEqual((rows["replacement-contract"]["required"], rows["replacement-contract"]["not_applicable"]), (593, 0))
+        self.assertEqual((rows["tenant-only"]["required"], rows["tenant-only"]["not_applicable"]), (521, 81))
+        self.assertEqual((rows["organization-enabled"]["required"], rows["organization-enabled"]["not_applicable"]), (602, 0))
+        self.assertEqual((rows["replacement-contract"]["required"], rows["replacement-contract"]["not_applicable"]), (602, 0))
         profile = contracts.load(ROOT / "tests/contract/profiles/tenant-only.json")
         plan = {entry["id"]: entry for entry in profile["subtests"]}
         org_owned = {"A98/enterprise-child-negative", "A98/multi-membership", "A99/disabled-scope"}
@@ -530,7 +530,7 @@ class RealtimePreparedGateTestCase(unittest.TestCase):
             "versions": {"runtime": ver},
             "event_schemas": [],
             "requirements": 104,
-            "subtests": 593,
+            "subtests": 602,
             "deliveries": {},
             "profiles": [],
             "closure": {},

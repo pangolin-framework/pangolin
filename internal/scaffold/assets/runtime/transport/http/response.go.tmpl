@@ -19,15 +19,17 @@ import (
 
 // Problem exposes safe metadata without SQL, DSN, token or raw error text.
 type Problem struct {
-	Type        string `json:"type"`
-	Title       string `json:"title"`
-	Status      int    `json:"status"`
-	Detail      string `json:"detail"`
-	Instance    string `json:"instance"`
-	TraceID     string `json:"traceId"`
-	Code        string `json:"code"`
-	OperationID string `json:"operationId,omitempty"`
-	Outcome     string `json:"outcome,omitempty"`
+	TransactionCode     string        `json:"transactionCode,omitempty"`
+	RelatedTransactions []uow.Related `json:"relatedTransactions,omitempty"`
+	Type                string        `json:"type"`
+	Title               string        `json:"title"`
+	Status              int           `json:"status"`
+	Detail              string        `json:"detail"`
+	Instance            string        `json:"instance"`
+	TraceID             string        `json:"traceId"`
+	Code                string        `json:"code"`
+	OperationID         string        `json:"operationId,omitempty"`
+	Outcome             string        `json:"outcome,omitempty"`
 }
 
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
@@ -76,6 +78,33 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 				status, code = 409, sentinel.Error()
 			}
 		}
+	}
+	var related []uow.Related
+	if failure != nil {
+		related = uow.RelatedTransactions(failure)
+		if len(related) > 0 && failure.Outcome() != uow.Unknown {
+			status, code = 503, related[0].Code
+			for _, x := range related {
+				if x.Code == "UOW_COMMIT_UNKNOWN" {
+					code = x.Code
+				}
+			}
+		}
+	}
+	if failure != nil && (failure.Outcome() == uow.RolledBack || failure.Outcome() == uow.Unknown) {
+		state := "rolled_back"
+		if failure.Outcome() == uow.Unknown {
+			state = "unknown"
+		}
+		tx := "UOW_ROLLED_BACK"
+		switch failure.Code() {
+		case "UOW_ROLLBACK_ONLY", "UOW_CLEANUP_FAILED", "UOW_COMMIT_UNKNOWN":
+			tx = failure.Code()
+		}
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(Problem{Type: "about:blank", Title: http.StatusText(status), Status: status, Detail: http.StatusText(status), Instance: r.URL.Path, TraceID: r.Header.Get("X-Request-ID"), Code: code, OperationID: id, Outcome: state, TransactionCode: tx, RelatedTransactions: related})
+		return
 	}
 	writeProblem(w, r, status, code, id, outcome)
 }

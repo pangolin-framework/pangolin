@@ -5,7 +5,9 @@
     "default_timeout": "5s",
     "cleanup_timeout": "2s",
     "hook_timeout": "1s",
-    "max_requires_new_depth": 4
+    "max_requires_new_depth": 4,
+    "max_nested_depth": 8,
+    "max_nested_count": 128
   },
   "events": {
     "max_events_per_uow": 256,

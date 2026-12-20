@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"github.com/pangolin-framework/pangolin/domain"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -59,6 +60,9 @@ func NewEnvelope(ctx context.Context, producer, eventType string, schemaVersion 
 	}
 	var raw json.RawMessage
 	switch v := payload.(type) {
+	case domain.Marker:
+		// Private domain fields have no implicit public representation.
+		return Envelope{}, ErrSchemaUnsupported
 	case json.RawMessage:
 		raw = append(json.RawMessage(nil), v...)
 	case []byte:

@@ -155,3 +155,9 @@ func resolveDialect(cfg config.Reader) (database.Dialect, error) {
 - **[資料種子（Data Seeding）與 `pangolin seed`](seeding.md)**：以 `seed.EnsureEntities[T, K]` 與 `seed.Runner` 依 Module DAG 順序執行跨引擎冪等資料種子。
 - **[可選 `persistence/bob` Adapter](bob-adapter.md)**：單一資料庫專案選用 `stephenafamo/bob` 組合 `QueryMod` 時，如何透過 `ContextualMods` 保持相同的 Owner 與 `datafilter` 保護。
 - **[架構護欄（`archguard`）與反模式指南](../reference/archguard-and-anti-patterns.md)**：透過 `SEED_NO_DIALECT_SQL` 與 `DATAFILTER_SOFT_DELETE_ESCAPE` 在 `go test` 自動攔截退回手寫方言 SQL 或漏掉軟刪除的行為。
+
+:::tip[New in v0.9.0]
+
+為事件建立快照時，逐欄核對 ID、版本、租戶、Scope 及業務欄位。建立新 Entity 的建構函式可能重設版本。請看[用 Value Object 保存下單時的價格](value-objects.md)。 若要觀察回滾對記憶體資料的影響，請執行 [Bookstore 快照範例](../domain/snapshots.md)。
+
+:::

@@ -136,3 +136,5 @@ if err := app.Run(ctx, rootModule,
 ## 下一步
 
 你已經掌握了 panGOlin 的四大基石（模組、DI、組態、生命週期）！接下來進入框架最核心的資料層：閱讀 **[使用交易與工作單元（UOW）](../data/unit-of-work.md)**，學會如何用 `application.CommandResult`／`Within` 安全管理每一筆資料庫交易。
+
+在[書店結帳實戰](../domain/checkout.mdx)查看服務何時開始接收請求，以及監聽失敗時如何釋放已開啟的資料庫。

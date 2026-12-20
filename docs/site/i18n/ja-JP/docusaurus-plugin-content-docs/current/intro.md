@@ -51,7 +51,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.8.5` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
-3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。
+3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。 v0.9.0 開発版では[エンティティ](domain/entity.md)と[値オブジェクト](domain/value-objects.md)から始め、[集約ルート](domain/aggregate-root.md)によるルールの管理、[ドメインサービス](domain/domain-service.md)による割引計算、[リポジトリ](domain/repository.md)による注文の保存、[ドメインイベント](domain/domain-event.md)による結果の伝達を学べます。 最後に[書店の会計](domain/checkout.mdx)で六つの概念を HTTP API にまとめます。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
 5. **[Bookstore チュートリアル](tutorials/bookstore.md)**：実際の PostgreSQL、NATS、デモ IdP を起動し、トランザクション、クロステナント 403 ブロック、バックグラウンドイベント投影を体験します。
 6. **[CLI で自分の Bookstore を作る](tutorials/generated-bookstore.md)**：`pangolin` CLI を使ってそのまま開発できる独立プロジェクトのスケルトンを生成します。

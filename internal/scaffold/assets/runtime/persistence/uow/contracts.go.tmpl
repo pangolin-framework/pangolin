@@ -27,6 +27,8 @@ type Propagation uint8
 const (
 	Required Propagation = iota
 	RequiresNew
+	// Nested requires an active writable transaction with savepoint support.
+	Nested
 )
 
 type Isolation uint8
@@ -52,6 +54,8 @@ type DefaultOptions struct {
 	CleanupTimeout      time.Duration
 	HookTimeout         time.Duration
 	MaxRequiresNewDepth int
+	// Zero selects the defaults of 8 active levels and 128 attempts per root.
+	MaxNestedDepth, MaxNestedCount int
 	// DefaultIsolation is the isolation level applied when a transactional
 	// operation requests none explicitly. It must be a level the backend
 	// can enforce; a value the backend rejects fails Begin instead of being

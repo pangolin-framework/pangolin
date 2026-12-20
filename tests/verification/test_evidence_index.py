@@ -1,4 +1,4 @@
-"""Unit tests for the unified Spec 13.6 per-profile evidence index (104 reqs / 593 subtests)."""
+"""Unit tests for the unified Spec 13.6 per-profile evidence index (104 reqs / 602 subtests)."""
 import copy
 import json
 from contextlib import ExitStack
@@ -486,11 +486,11 @@ class GateChecksProofTestCase(unittest.TestCase):
 class ClosureTestCase(unittest.TestCase):
     maxDiff = None
 
-    def test_production_mapping_covers_all_593_subtests(self):
+    def test_production_mapping_covers_all_602_subtests(self):
         groups = evidence_index._subtest_groups(ROOT)
         closure = release_manifest.check_closure(evidence_index._mapping(ROOT), groups)
-        self.assertEqual(closure["mapped"], 593)
-        self.assertEqual(sum(len(group["subtests"]) for group in groups), 593)
+        self.assertEqual(closure["mapped"], 602)
+        self.assertEqual(sum(len(group["subtests"]) for group in groups), 602)
 
     def test_builder_rejects_duplicate_production_mapping(self):
         mapping = copy.deepcopy(evidence_index._mapping(ROOT))

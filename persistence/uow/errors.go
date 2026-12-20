@@ -3,6 +3,7 @@ package uow
 import (
 	"context"
 	"errors"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 )
 
 var (
@@ -78,7 +79,15 @@ func Fail(ctx context.Context, cause error) error {
 	v.root.mu.Lock()
 	defer v.root.mu.Unlock()
 	if v.active && v.root.active {
-		v.root.rollback = errors.Join(v.root.rollback, cause)
+		stmt, driver := cause.(savepoint.StatementError)
+		if driver {
+			cause = stmt.Cause
+		}
+		if f := v.frame; driver && f != nil && f == v.root.top && !f.sealed && !v.control && f.dupe(cause) {
+			v.markNearest(cause)
+		} else {
+			v.root.rollback = errors.Join(v.root.rollback, cause)
+		}
 	}
 	return cause
 }

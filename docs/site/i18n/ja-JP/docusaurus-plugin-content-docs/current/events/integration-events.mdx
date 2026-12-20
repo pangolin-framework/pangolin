@@ -89,3 +89,9 @@ event-1 / bookstore.book_created / schema 1
 ## 次のステップ
 
 **[信頼性の高いイベント配送の組み立て](reliable-delivery.md)** へ進み、プロジェクトにそのまま組み込める完全な `setup/events.go` コードを入手して、Local Event、Outbox Worker、Inbox Worker、およびキャパシティバックプレッシャー設定を詳しく理解しましょう。
+
+:::tip[New in v0.9.0]
+
+[Value Object のコーデック](../data/value-objects.md)を生成し、版ごとにスキーマを登録します。受信側で変換するときも元のペイロードを保持します。
+
+:::

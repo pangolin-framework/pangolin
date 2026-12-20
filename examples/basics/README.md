@@ -1,11 +1,12 @@
 # 套件使用範例
 
-這是一個獨立 Go module，透過 require／本機 replace 引用 Framework，展示應用開發者如何使用公開 API。下表的核心範例不需要 DB、Broker、Python 或 Node。
+這是一個獨立 Go module，透過 require／本機 replace 引用 Framework，展示應用開發者如何使用公開 API。下表的核心範例不需要外部資料庫、Broker、Python 或 Node。
 
 從本目錄執行：
 
 | 命令 | 學習目標 |
 |---|---|
+| `go run ./checkout` | [書店結帳](checkout/README.md)以兩個模組和 DI 組裝 HTTP API，透過記憶體 SQLite 串起六個領域概念，驗證成功、重複確認與收據失敗回滾 |
 | `go run ./hello` | 建立並執行第一個 Root 裝配模組（`kernel/app.Run`） |
 | `go run ./root-greeting` | Root 裝配：建構子註冊、模組預設與環境覆寫 |
 | `go run ./greeting-app` | 進階相容：明示 `module.Module` 清單與 `Host.Start` |

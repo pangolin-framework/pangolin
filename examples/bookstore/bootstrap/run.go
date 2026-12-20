@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +81,11 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 		defer cancel()
 	}
 	values := map[string]string{"database.dsn": os.Getenv("PANGOLIN_DSN"), "jwt.issuer": os.Getenv("PANGOLIN_ISSUER"), "jwt.audience": "pangolin-bookstore", "broker.url": os.Getenv("PANGOLIN_NATS_URL"), "worker.tenants": os.Getenv("PANGOLIN_WORKER_TENANTS")}
+	for key, env := range map[string]string{"uow.max_nested_depth": "PANGOLIN_UOW_MAX_NESTED_DEPTH", "uow.max_nested_count": "PANGOLIN_UOW_MAX_NESTED_COUNT"} {
+		if value, ok := os.LookupEnv(env); ok {
+			values[key] = value
+		}
+	}
 	values["jwt.jwks_url"] = os.Getenv("PANGOLIN_JWKS_URL")
 	if values["jwt.jwks_url"] == "" {
 		values["jwt.jwks_url"] = strings.TrimRight(values["jwt.issuer"], "/") + "/jwks.json"
@@ -103,7 +109,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 	if mode == "worker" {
 		participant = &workerParticipant{group, cancelWorker}
 	}
-	defaults := map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4"}
+	defaults := map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4", "uow.max_nested_depth": "8", "uow.max_nested_count": "128"}
 	h, e := runtime.New(runtime.Options{DrainTimeout: 15 * time.Second, CleanupTimeout: 5 * time.Second}, []config.Source{{Name: "defaults", Values: defaults}, {Name: "environment", Values: values}}, participant)
 	if e != nil {
 		return e
@@ -138,7 +144,11 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 			if _, e = pool.Exec(start, "SELECT id FROM pangolin.books LIMIT 0"); e != nil {
 				return fmt.Errorf("schema compatibility check failed: %w", e)
 			}
-			manager, e := uow.NewManager(&postgres.Resource{Pool: pool}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4})
+			depth, _ := r.Config().Lookup("uow.max_nested_depth")
+			count, _ := r.Config().Lookup("uow.max_nested_count")
+			maxDepth, _ := strconv.Atoi(depth)
+			maxCount, _ := strconv.Atoi(count)
+			manager, e := uow.NewManager(&postgres.Resource{Pool: pool}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, MaxNestedDepth: maxDepth, MaxNestedCount: maxCount})
 			if e != nil {
 				return e
 			}

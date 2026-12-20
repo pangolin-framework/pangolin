@@ -51,7 +51,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.8.5` 套件。
 2. **[第一個應用](getting-started/quickstart.mdx)**：寫出第一個模組並透過 `app.Run` 啟動與優雅停機。
-3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。
+3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。 使用 v0.9.0 開發版時，可從[實體](domain/entity.md)與[值物件](domain/value-objects.md)開始，再看[聚合根](domain/aggregate-root.md)如何維護規則、[領域服務](domain/domain-service.md)如何計算折扣、[儲存庫](domain/repository.md)如何保存訂單，以及[領域事件](domain/domain-event.md)如何傳遞結果。 最後用[書店結帳實戰](domain/checkout.mdx)把六個概念串成 HTTP API。
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
 5. **[Bookstore 教學](tutorials/bookstore.md)**：啟動真實 PostgreSQL、NATS 與示範登入服務，實際體驗交易、跨租戶 403 攔截與背景事件投影。
 6. **[用 CLI 建立自己的 Bookstore](tutorials/generated-bookstore.md)**：改用 `pangolin` CLI 生成可直接開發的獨立專案骨架。

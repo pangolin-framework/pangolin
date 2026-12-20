@@ -52,12 +52,20 @@ func (b *Broker) Send(ctx context.Context, e distributed.Envelope) error {
 	if err != nil {
 		return err
 	}
+	if err = b.CheckPayload(e.ID, len(raw)); err != nil {
+		return err
+	}
 	info, err := b.js.StreamInfo(b.stream, nats.Context(ctx))
 	if err != nil {
 		return err
 	}
 	if info == nil || info.Config.Storage != nats.FileStorage {
 		return fmt.Errorf("JetStream file persistence required")
+	}
+	if limit := info.Config.MaxMsgSize; limit > 0 {
+		if err := checkPayload(b.stream, int64(limit), e.ID, len(raw)); err != nil {
+			return err
+		}
 	}
 	message := nats.NewMsg(b.subject)
 	message.Data = raw
@@ -156,3 +164,32 @@ func (s *Subscription) Close() error {
 	return s.subscription.Unsubscribe()
 }
 func (b *Broker) Close() { b.connection.Close() }
+
+// CheckPayload includes both headers added by Send. The stream provisioned
+// by this adapter is bounded by 1 MiB and the active server's payload limit.
+func (b *Broker) CheckPayload(id string, size int) error {
+	limit := int64(1 << 20)
+	if b.connection != nil {
+		limit = min(limit, b.connection.MaxPayload())
+	}
+	return checkPayload(b.stream, limit, id, size)
+}
+
+// PayloadAdmission builds a preflight check for an offline Outbox producer.
+// Configure the lower of the server and stream limits, including headers.
+func PayloadAdmission(stream string, limit int64) (func(string, int) error, error) {
+	if stream == "" || limit <= 0 {
+		return nil, errors.New("NATS stream and positive payload limit required")
+	}
+	return func(id string, size int) error { return checkPayload(stream, min(limit, 1<<20), id, size) }, nil
+}
+
+func checkPayload(stream string, limit int64, id string, size int) error {
+	msg := nats.NewMsg("")
+	msg.Header.Set(nats.MsgIdHdr, id)
+	msg.Header.Set(nats.ExpectedStreamHdr, stream)
+	if size < 0 || int64(size) > limit-int64(msg.Size()) {
+		return nats.ErrMaxPayload
+	}
+	return nil
+}

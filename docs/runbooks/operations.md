@@ -43,3 +43,18 @@ Readiness 先撤回，再停止 HTTP 接入與 Worker 認領；Drain 已接入�
 - 提交前故障、鎖逾時、世代過期或唯一鍵衝突時，核對原世代和全部原鍵後再重新預檢。任何疑點保持停機。
 - `Unknown` 或遺失提交回應時先確認原交易已結束。完整符合目標才確認完成。完整符合來源並確認未提交才可重新執行。世代或鍵不一致時使用備份人工復原。若 `Committed` 為 true 且有清理或對帳錯誤，禁止重送。
 - 退版也需先停止所有讀寫方，使用新版工具以 false 重新預檢、反向切換及對帳。若已有大小寫變體，交由資料擁有者處置後重驗。保留設定表，確認舊執行檔的版本相容窗口後才可恢復服務。
+
+## Nested 訂單未能提交時的對帳
+
+適用於 0.9.0-dev。先停止對受影響操作的自動重送，記下根與相關交易各自的 operationId、transactionCode、outcome 及追蹤識別。不要在日誌記錄完整事件、付款資料或冪等鍵。
+
+| 觀察結果 | 處理 |
+|---|---|
+| 分支已撤銷，父層仍可寫 | 僅在業務允許時繼續。以 ScopeID 核對分支的失敗和處置回呼。已撤銷的事件不應出現在 Outbox |
+| UOW_ROLLBACK_ONLY | 顯示操作無法提交。停止在原 context 下建立工作，等根完成再依實際結果處理 |
+| 根或 relatedTransactions 有 unknown | 顯示結果待確認。逐一以目前身分重新授權，依原操作和原冪等鍵查詢。父已回滾也要核對獨立子交易。查無結果時保留未決狀態 |
+| 事件過大 | 核對編碼後的 Envelope、訊息 ID 與預期 Stream 標頭。比較實際伺服器及 Stream 上限與發布端設定。已提交的 Outbox 由 Worker 依原 Event ID 恢復配送 |
+
+Bookstore 和新產生的服務可用 `PANGOLIN_UOW_MAX_NESTED_DEPTH` 及 `PANGOLIN_UOW_MAX_NESTED_COUNT` 設定正整數，預設為 8 與 128。後者含已回滾的分支。產生的服務可用 `PANGOLIN_NATS_STREAM` 和 `PANGOLIN_NATS_MAX_PAYLOAD` 設定預檢，已設定的 `PANGOLIN_REALTIME_STREAM` 優先。自訂組裝請將實際路由的檢查函式交給 `outbox.NewPublisherWithAdmission`。路由變更時同步更新發布端與 Worker。
+
+發現跨 owner、回呼重複、儲存點遺失或資料不一致時，暫停新的 Nested 操作，排空進行中交易，核對業務資料、必要稽核、冪等結果和 Outbox／Inbox。回退前確認舊消費端可處理現存事件版本。保留原始事件及識別，禁止自動更換傳播模式。

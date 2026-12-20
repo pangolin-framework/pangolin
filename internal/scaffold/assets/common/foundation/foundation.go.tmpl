@@ -10,10 +10,13 @@ package foundation
 import (
 	"context"
 	"errors"
+	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/events/distributed"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	eventpg "github.com/pangolin-framework/pangolin/events/postgres"
@@ -27,7 +30,6 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenantpg "github.com/pangolin-framework/pangolin/tenancy/postgres"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"{{MODULE}}/internal/infrastructure"
 )
 
@@ -220,7 +222,23 @@ func newEventPublisher(db AuthorityDB) (*outbox.Publisher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return outbox.NewPublisher(serializer, eventStore)
+	stream := os.Getenv("PANGOLIN_REALTIME_STREAM")
+	if stream == "" {
+		stream = os.Getenv("PANGOLIN_NATS_STREAM")
+	}
+	_, configured := os.LookupEnv("PANGOLIN_NATS_MAX_PAYLOAD")
+	if stream == "" && !configured {
+		return outbox.NewPublisher(serializer, eventStore)
+	}
+	limit, err := positiveEnv("PANGOLIN_NATS_MAX_PAYLOAD", 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	check, err := broker.PayloadAdmission(stream, int64(limit))
+	if err != nil {
+		return nil, err
+	}
+	return outbox.NewPublisherWithAdmission(serializer, eventStore, check)
 }
 
 // newWorkUnits composes the unit-of-work manager over the APPLICATION
@@ -228,8 +246,28 @@ func newEventPublisher(db AuthorityDB) (*outbox.Publisher, error) {
 // business UOWs read and write through DB; the authority pool stays limited
 // to tenant/event/scope metadata. Keep the handle typed (DB, not AuthorityDB)
 // so a swap cannot silently route business SQL through the worker role.
+func positiveEnv(key string, fallback int) (int, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, errors.New(key + " must be a positive integer")
+	}
+	return value, nil
+}
+
 func newWorkUnits(db DB, publisher *outbox.Publisher) (WorkUnits, error) {
-	manager, err := uow.NewManager(&eventpg.Resource{Base: &postgres.Resource{Pool: db.Pool}, Publisher: publisher}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4})
+	depth, err := positiveEnv("PANGOLIN_UOW_MAX_NESTED_DEPTH", 8)
+	if err != nil {
+		return WorkUnits{}, err
+	}
+	count, err := positiveEnv("PANGOLIN_UOW_MAX_NESTED_COUNT", 128)
+	if err != nil {
+		return WorkUnits{}, err
+	}
+	manager, err := uow.NewManager(&eventpg.Resource{Base: &postgres.Resource{Pool: db.Pool}, Publisher: publisher}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, MaxNestedDepth: depth, MaxNestedCount: count})
 	if err != nil {
 		return WorkUnits{}, err
 	}

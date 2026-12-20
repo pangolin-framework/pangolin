@@ -31,7 +31,7 @@ var builtinDefaults = map[string]string{
 	"uow.default_timeout":        "5s",
 	"uow.cleanup_timeout":        "2s",
 	"uow.hook_timeout":           "1s",
-	"uow.max_requires_new_depth": "4",
+	"uow.max_requires_new_depth": "4", "uow.max_nested_depth": "8", "uow.max_nested_count": "128",
 }
 
 type runOptions struct {

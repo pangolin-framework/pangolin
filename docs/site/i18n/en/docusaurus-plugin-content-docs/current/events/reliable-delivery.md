@@ -139,3 +139,11 @@ This is one of the most critical architectural distinctions in distributed syste
 - Haven't covered duplicate Command protection yet? Read **[Command Idempotency and Result Reconciliation](../data/idempotency.md)**.
 - Need to push committed backend events to browser clients in real time? Read **[Real-Time Notifications with SignalR](../platform/realtime.md)**.
 - Need scheduled or non-event-driven background work? Read **[Persistent Background Jobs](../platform/jobs.md)**.
+
+:::tip[New in v0.9.0]
+
+Pass `broker.CheckPayload` to `outbox.NewPublisherWithAdmission` to check the entire envelope, message ID and expected stream headers before commit. Offline producers can use `nats.PayloadAdmission(stream, limit)` with the lower of the server and stream limits. Oversized messages block commit. [Discarded Nested branches](../data/nested-uow.md) leave no Outbox entries.
+
+Run the [Domain Event example with SQLite](../domain/domain-event.md) to trace handler order before commit and compare the order and receipt records after success and failure.
+
+:::

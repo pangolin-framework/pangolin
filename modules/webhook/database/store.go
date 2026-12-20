@@ -598,7 +598,9 @@ func (s *Store) FinalizeDelivery(ctx context.Context, params webhook.FinalizeDel
 		res, runErr := run(r)
 		if runErr != nil {
 			if sc, ok := uow.Current(ctx); ok {
-				_ = sc.SetRollbackOnly(runErr)
+				if markErr := sc.SetRollbackOnly(runErr); markErr != nil {
+					runErr = errors.Join(runErr, markErr)
+				}
 			}
 		}
 		return res, runErr

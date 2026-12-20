@@ -2,7 +2,7 @@
 
 The committed manifest (deploy/release/manifest.json) declares the complete
 framework release contract: baseline, product version, all 104 unique
-requirement deliveries (95 core + 9 realtime RT-001..RT-009), 593 named
+requirement deliveries (95 core + 9 realtime RT-001..RT-009), 602 named
 subtests, three profile applicability rows, runtime/CLI/template version
 bindings, published event schemas, critical coverage packages (including
 modules/realtime and events/nats), official client dependency lock, required
@@ -26,7 +26,7 @@ BASELINE = "v1.3"
 PRODUCT_VERSION = product_version_mod.read(ROOT)
 VERSION_SCOPE = "v" + PRODUCT_VERSION
 REQUIREMENTS = 104
-NAMED_SUBTESTS = 593
+NAMED_SUBTESTS = 602
 MANIFEST_REL = "deploy/release/manifest.json"
 MAPPING_REL = "tests/contract/verification.json"
 CLIENT_DEPS_REL = "deploy/release/client-dependencies.json"

@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"bytes"
 	"github.com/pangolin-framework/pangolin/events/distributed"
-	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -64,27 +64,35 @@ type Store interface {
 	Complete(context.Context, Claim, bool, time.Duration, string) error
 }
 type Publisher struct {
-	registry *distributed.Registry
-	store    Store
-	queue    *ambient.Var[*Queue]
+	admission func(string, int) error
+	registry  *distributed.Registry
+	store     Store
+	queue     *uow.ManagedFIFO[string]
 }
 
 func NewPublisher(registry *distributed.Registry, store Store) (*Publisher, error) {
+	return newPublisher(registry, store, nil)
+}
+
+// NewPublisherWithAdmission checks the frozen envelope against the transport budget before enqueue.
+func NewPublisherWithAdmission(registry *distributed.Registry, store Store, check func(string, int) error) (*Publisher, error) {
+	if check == nil {
+		return nil, ErrUnavailable
+	}
+	return newPublisher(registry, store, check)
+}
+func newPublisher(registry *distributed.Registry, store Store, check func(string, int) error) (*Publisher, error) {
 	if registry == nil || store == nil {
 		return nil, ErrUnavailable
 	}
-	return &Publisher{registry: registry, store: store, queue: ambient.New[*Queue]()}, nil
+	return &Publisher{admission: check, registry: registry, store: store, queue: uow.NewManagedFIFO[string](0, nil)}, nil
 }
 
-type queued struct {
-	envelope distributed.Envelope
-	raw      []byte
-}
 type Queue struct {
 	publisher *Publisher
 	mu        sync.Mutex
-	events    []queued
-	closed    bool
+
+	closed bool
 }
 
 func (p *Publisher) Attach(ctx context.Context) (context.Context, *Queue) {
@@ -92,8 +100,7 @@ func (p *Publisher) Attach(ctx context.Context) (context.Context, *Queue) {
 	if p == nil || p.queue == nil {
 		return ctx, q
 	}
-	ctx = p.queue.With(ctx, q)
-	ctx = uow.AttachSlot(ctx, p.queue)
+	ctx = p.queue.Attach(ctx)
 	return ctx, q
 }
 func (p *Publisher) Publish(ctx context.Context, event any) error {
@@ -103,8 +110,7 @@ func (p *Publisher) Publish(ctx context.Context, event any) error {
 	if p == nil || p.queue == nil {
 		return uow.Fail(ctx, ErrUnavailable)
 	}
-	q, _ := p.queue.Current(ctx)
-	if q == nil {
+	if !p.queue.Bound(ctx) {
 		return uow.Fail(ctx, ErrUnavailable)
 	}
 	e, ok := event.(distributed.Envelope)
@@ -118,34 +124,54 @@ func (p *Publisher) Publish(ctx context.Context, event any) error {
 	if e.TenantID != b.Ref.TenantID || e.ScopeKind != b.Ref.Kind || e.ScopeID != b.Ref.ID {
 		return uow.Fail(ctx, scope.ErrDenied)
 	}
-	raw, err := p.registry.Encode(e)
+	// Own the wire bytes before calling any validator. Validate a detached copy.
+	raw, err := distributed.Encode(e)
 	if err != nil {
 		return uow.Fail(ctx, err)
 	}
-	// Copy the full wire envelope now so callers cannot mutate queued payloads.
-	e.Payload = append(e.Payload[:0:0], e.Payload...)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return uow.Fail(ctx, uow.ErrClosed)
+	checked, err := distributed.Decode(raw)
+	if err != nil {
+		return uow.Fail(ctx, err)
 	}
-	q.events = append(q.events, queued{e, raw})
-	return nil
+	validated, err := p.registry.Encode(checked)
+	if err != nil {
+		return uow.Fail(ctx, err)
+	}
+	if !bytes.Equal(raw, validated) {
+		return uow.Fail(ctx, distributed.ErrSchemaUnsupported)
+	}
+	if p.admission != nil {
+		if e := p.admission(checked.ID, len(raw)); e != nil {
+			return uow.Fail(ctx, e)
+		}
+	}
+	return p.queue.Append(ctx, string(raw))
 }
 func (q *Queue) Flush(ctx context.Context) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.closed {
+		q.mu.Unlock()
 		return uow.ErrClosed
 	}
 	q.closed = true
-	for _, e := range q.events {
-		if err := q.publisher.store.Append(ctx, e.envelope, e.raw); err != nil {
-			return uow.Fail(ctx, err)
+	q.mu.Unlock()
+	for {
+		s, ok, e := q.publisher.queue.Next(ctx)
+		if e != nil {
+			return e
+		}
+		if !ok {
+			return nil
+		}
+		raw := []byte(s)
+		env, e := distributed.Decode(raw)
+		if e != nil {
+			return uow.Fail(ctx, e)
+		}
+		if e := q.publisher.store.Append(ctx, env, raw); e != nil {
+			return uow.Fail(ctx, e)
 		}
 	}
-	q.events = nil
-	return nil
 }
 
 type Worker struct {

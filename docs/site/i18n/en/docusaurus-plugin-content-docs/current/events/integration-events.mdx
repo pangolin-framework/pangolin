@@ -89,3 +89,9 @@ Full source code (demonstrating Envelope creation, encoding, and decoding):
 ## Next Steps
 
 Head to **[Assembling Reliable Event Delivery](reliable-delivery.md)** for a drop-in `setup/events.go` assembly file and a deep dive into Local Events, Outbox Workers, Inbox Workers, and capacity backpressure.
+
+:::tip[New in v0.9.0]
+
+Generate public fields with a [Value Object codec](../data/value-objects.md) and register a schema per version. Preserve the original payload when upgrading a value on the consumer.
+
+:::

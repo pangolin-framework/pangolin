@@ -139,3 +139,11 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 - 還沒看過 Command 重複提交防呆？前往 **[Command 冪等與結果對帳](../data/idempotency.md)**。
 - 需要把後端提交完成的事件即時推播給前端瀏覽器？閱讀 **[SignalR 即時通知](../platform/realtime.md)**。
 - 需要排程與非事件驅動的背景任務？閱讀 **[持久化背景工作](../platform/jobs.md)**。
+
+:::tip[New in v0.9.0]
+
+將 `broker.CheckPayload` 傳給 `outbox.NewPublisherWithAdmission`，在提交前檢查完整 Envelope、訊息 ID 與預期 Stream 標頭。離線發布端可使用 `nats.PayloadAdmission(stream, limit)`，上限取伺服器和 Stream 的較小值。過大的事件會阻止提交。[已撤銷的 Nested 分支](../data/nested-uow.md)不會留下 Outbox 項目。
+
+想先看提交前的處理順序，請執行 [Domain Event 的 SQLite 範例](../domain/domain-event.md)，比較成功和失敗時留下的訂單及收據。
+
+:::

@@ -1,6 +1,7 @@
 package distributed
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,7 +64,14 @@ func (r *Registry) check(e Envelope) error {
 		}
 	}
 	if s.Validate != nil {
-		return s.Validate(e.Payload)
+		probe := bytes.Clone(e.Payload)
+		if err := s.Validate(probe); err != nil {
+			return err
+		}
+		if !bytes.Equal(probe, e.Payload) {
+			return ErrSchemaUnsupported
+		}
+		return nil
 	}
 	return nil
 }

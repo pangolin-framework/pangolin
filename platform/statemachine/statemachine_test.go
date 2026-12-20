@@ -533,36 +533,45 @@ func TestRunnerAdditionalErrorPaths(t *testing.T) {
 	}
 
 	mgr, _ := newUOWManager(t, nil)
-	_ = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
-		if _, err := runner.Fire(uctx, &altEntity{tenant: "t1", state: stateOrphan}, trigSubmit); !errors.Is(err, statemachine.ErrTransitionNotPermitted) {
-			t.Fatalf("unknown state Fire: %v", err)
+	// Each failure is independent. A failed transition can block its whole root.
+	fire := func(entity *altEntity, trigger docTrigger) error {
+		var result error
+		err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+			_, result = runner.Fire(uctx, entity, trigger)
+			return result
+		})
+		if result == nil {
+			return err
 		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "err", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, guardErr) {
-			t.Fatalf("guard err Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "fail", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, statemachine.ErrTransitionNotPermitted) {
-			t.Fatalf("guard fail Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigTouch); !errors.Is(err, actErr) {
-			t.Fatalf("internal err Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigRoute); !errors.Is(err, dynErr) {
-			t.Fatalf("dyn err Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigReject); !errors.Is(err, exitErr) {
-			t.Fatalf("exit err Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "act-err", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, actErr) {
-			t.Fatalf("action err Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "hook-err", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, hookErr) {
-			t.Fatalf("hook err Fire: %v", err)
-		}
-		if _, err := runner.Fire(uctx, &altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, busErr) {
-			t.Fatalf("bus err Fire: %v", err)
-		}
-		return nil
-	})
+		return result
+	}
+	if err := fire(&altEntity{tenant: "t1", state: stateOrphan}, trigSubmit); !errors.Is(err, statemachine.ErrTransitionNotPermitted) {
+		t.Fatalf("unknown state Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "err", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, guardErr) {
+		t.Fatalf("guard err Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "fail", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, statemachine.ErrTransitionNotPermitted) {
+		t.Fatalf("guard fail Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigTouch); !errors.Is(err, actErr) {
+		t.Fatalf("internal err Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigRoute); !errors.Is(err, dynErr) {
+		t.Fatalf("dyn err Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigReject); !errors.Is(err, exitErr) {
+		t.Fatalf("exit err Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "act-err", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, actErr) {
+		t.Fatalf("action err Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "hook-err", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, hookErr) {
+		t.Fatalf("hook err Fire: %v", err)
+	}
+	if err := fire(&altEntity{id: "ok", tenant: "t1", state: stateDraft}, trigSubmit); !errors.Is(err, busErr) {
+		t.Fatalf("bus err Fire: %v", err)
+	}
 }
 
 type customErrAuth struct {

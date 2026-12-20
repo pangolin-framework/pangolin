@@ -158,3 +158,5 @@ app.Run(ctx, rootModule, opts...)
 
 - 剛跑完第一個程式？接著實作 **[建立可設定的問候服務](../tutorials/greeting-application.mdx)**，親手體驗模組、DI 與組態。
 - 想直接深入核心機制？依序閱讀 **[功能模組](../fundamentals/modules.md)** → **[依賴注入](../fundamentals/dependency-injection.mdx)** → **[Ambient Scope](../fundamentals/ambient-scope.md)** → **[使用交易與工作單元](../data/unit-of-work.md)**。
+
+在[書店結帳實戰](../domain/checkout.mdx)沿著一次 HTTP 請求，從入口、用例、領域規則追到收據寫入。
