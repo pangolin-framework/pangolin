@@ -5,7 +5,7 @@
 <body><main>
 {{if .Brand.Logo}}<img alt="" src="/oidc-brand/{{.Brand.Logo}}.svg">{{end}}
 <h1>{{.Product}}</h1>
-{{if eq .Step "error"}}{{template "body" .}}{{else}}
+{{if eq .Step "error" "signed-out"}}{{template "body" .}}{{else}}
 <form method="post" action="{{.Action}}">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 {{template "body" .}}

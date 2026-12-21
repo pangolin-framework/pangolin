@@ -329,6 +329,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
+	if route == "/token" || route == "/introspect" || route == "/revoke" {
+		// Reject unsupported assertions and ambiguous authentication before
+		// touching a code, token, or grant. Public clients have no secret.
+		if r.PostForm.Has("client_assertion") || r.PostForm.Has("client_assertion_type") || r.PostForm.Has("client_secret") && (len(r.Header.Values("Authorization")) != 0 || route != "/token" || r.PostForm.Get("client_secret") == "" || r.PostForm.Get("client_id") == "") {
+			protocolError(w, 400, "invalid_request")
+			return
+		}
+	}
 	r.URL.Path = path
 	if path == "/.well-known/openid-configuration" {
 		r.URL.Path += s.path
@@ -398,7 +406,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if (route == "/authorize/" || route == "/logout/") && out.status == http.StatusBadRequest && s.cfg.UI != nil && strings.Contains(r.Header.Get("Accept"), "text/html") {
+	if (route == "/authorize" || route == "/authorize/" || route == "/logout/" || route == "/logout") && (out.status == http.StatusBadRequest || out.status == http.StatusForbidden) && s.cfg.UI != nil && strings.Contains(r.Header.Get("Accept"), "text/html") {
 		body, err := s.cfg.UI.Render(r.Context(), interactionui.View{Product: s.cfg.Product, Brand: s.cfg.Brand, Step: "error", Action: s.path + "/", Style: s.path + "/login.css"})
 		if err != nil || len(body) == 0 || len(body) > maxResponse {
 			unavailable(w)
@@ -406,7 +414,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(out.status)
 		_, _ = w.Write(body)
 		return
 	}

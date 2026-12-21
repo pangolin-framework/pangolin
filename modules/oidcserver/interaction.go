@@ -195,7 +195,9 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			if !valid || fresh {
 				return g.StatusFailure, g.WrapError(g.ErrorCodeLoginRequired, "login required", denied)
 			}
-			return g.StatusFailure, g.WrapError(g.ErrorCode("consent_required"), "consent required", denied)
+			if hint := x.IDTokenHintClaims; x.IDTokenHint != "" && (hint == nil || hint.Subject != account.ID || hint.AdditionalClaims["sid"] != a.sessionHint(cl.ID, sess.ID)) {
+				return g.StatusFailure, g.WrapError(g.ErrorCodeLoginRequired, "login required", denied)
+			}
 		}
 		if !valid || fresh {
 			return show("login")
@@ -223,6 +225,9 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			return g.StatusFailure, a.fail(e)
 		}
 		if v == 0 {
+			if x.Prompt == g.PromptTypeNone {
+				return g.StatusFailure, g.WrapError(g.ErrorCode("consent_required"), "consent required", denied)
+			}
 			if e = save(c, a.cfg.Store, "session", digest(sess.ID), 0, sessionLink{ExpiresAt: sess.ExpiresAt.Unix(), Subject: account.ID, Session: sess.ID}); e != nil {
 				return g.StatusFailure, a.fail(e)
 			}
@@ -239,6 +244,12 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		x.Store["auth_time"] = sess.CreatedAt.Unix()
 		x.Store["mfa"] = sess.MFAVerified
 		delete(x.Store, "user")
+		if x.Prompt == g.PromptTypeNone {
+			if r.Form.Has("claims") || r.Form.Has("authorization_details") {
+				return g.StatusFailure, g.WrapError(g.ErrorCode("consent_required"), "consent required", denied)
+			}
+			return a.silent(c, x, client, account.ID)
+		}
 		accountName = account.Username
 		return show("consent")
 	}
@@ -265,13 +276,25 @@ func (a *adapter) logout(w http.ResponseWriter, r *http.Request, l *g.LogoutSess
 		return g.StatusFailure, a.fail(e)
 	}
 	sess, acc, valid := a.verify(ctx, token)
-	if !valid || l.Status != g.StatusPending || sess.TenantID != a.cfg.Tenant || acc.TenantID != a.cfg.Tenant || l.IDTokenHintClaims == nil || l.IDTokenHintClaims.Subject != acc.ID {
+	if !valid || l.Status != g.StatusPending || sess.TenantID != a.cfg.Tenant || acc.TenantID != a.cfg.Tenant {
+		return rejected()
+	}
+	if l.ClientID != "" {
+		cl, found := a.clients[l.ClientID]
+		if !found || l.PostLogoutRedirectURI != "" && !slices.Contains(cl.LogoutURIs, l.PostLogoutRedirectURI) {
+			return rejected()
+		}
+	}
+	// go-oidc does not serialize IDToken.AdditionalClaims (including sid).
+	// Verify sid at entry, then bind the persisted proof to that session.
+	if l.IDTokenHintClaims == nil {
+		if l.IDTokenHint != "" || l.PostLogoutRedirectURI != "" {
+			return rejected()
+		}
+	} else if l.ClientID == "" || l.IDTokenHintClaims.Subject != acc.ID || l.StepID == "" && l.IDTokenHintClaims.AdditionalClaims["sid"] != a.sessionHint(l.ClientID, sess.ID) {
 		return rejected()
 	}
 	if l.StepID == "" {
-		if l.IDTokenHintClaims.AdditionalClaims["sid"] != a.sessionHint(l.ClientID, sess.ID) {
-			return rejected()
-		}
 		proof, e := a.render(w, r, interactionui.View{Step: "logout", Action: a.path + "/logout/" + l.ID}, l.ID)
 		if e != nil {
 			return g.StatusFailure, e
@@ -292,4 +315,22 @@ func (a *adapter) logout(w http.ResponseWriter, r *http.Request, l *g.LogoutSess
 	a.cookie(w, "sid", "", -1)
 	a.cookie(w, l.ID, "", -1)
 	return g.StatusSuccess, nil
+}
+
+func (a *adapter) signedOut(w http.ResponseWriter, r *http.Request, _ *g.LogoutSession) error {
+	if a.cfg.UI == nil || !strings.Contains(r.Header.Get("Accept"), "text/html") {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
+	page, err := a.cfg.UI.Render(r.Context(), interactionui.View{Product: a.cfg.Product, Brand: a.cfg.Brand, Action: a.path + "/", Style: a.path + "/login.css", Step: "signed-out"})
+	if err != nil {
+		return a.fail(err)
+	}
+	if len(page) == 0 || len(page) > maxResponse {
+		return a.fail(invalid)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+	_, err = w.Write(page)
+	return a.fail(err)
 }

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -239,6 +240,19 @@ func exerciseProvider(t *testing.T, engine string) {
 	const form = "application/x-www-form-urlencoded"
 	base := iss + "/api/v1/oidc-admin/"
 	metadata := string(req("GET", iss+"/.well-known/openid-configuration", "", "", "", 200))
+	var discovery struct {
+		PKCE    []string `json:"code_challenge_methods_supported"`
+		Token   []string `json:"token_endpoint_auth_methods_supported"`
+		Inspect []string `json:"introspection_endpoint_auth_methods_supported"`
+		Revoke  []string `json:"revocation_endpoint_auth_methods_supported"`
+	}
+	ok(json.Unmarshal([]byte(metadata), &discovery))
+	slices.Sort(discovery.Token)
+	basicOnly := []string{"client_secret_basic"}
+	if !slices.Equal(discovery.PKCE, []string{"S256"}) || !slices.Equal(discovery.Token, []string{"client_secret_basic", "client_secret_post", "none"}) ||
+		!slices.Equal(discovery.Inspect, basicOnly) || !slices.Equal(discovery.Revoke, basicOnly) {
+		t.Fatalf("inaccurate endpoint metadata %+v", discovery)
+	}
 	if !strings.Contains(metadata, "claims_supported") || !strings.Contains(metadata, "pg_roles") {
 		t.Fatal("missing claims metadata")
 	}

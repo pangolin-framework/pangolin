@@ -177,3 +177,90 @@ Go vet、模組依賴差異、Identity、Organization、API Key、UOW、ArchGuar
 ### 仍未完成的外部驗收
 
 正式 OpenID 認證、實際 PreviewHub 整合、宿主正式治理政策與金鑰快取策略、同提交 GitHub Actions 全倉 Gate、正式版升級與公開安裝尚無完整證據。未建前端倉庫，跨倉庫 CI 與 Release 相關項目維持原 Roadmap 範圍。
+
+## 第四階段強制 S256 與相容性驗收
+
+基線為 `codex/oidc-provider-assessment` 的 `e02345c08841be01176a685f9969c6ea97932079` 加本次工作樹，版本 `0.9.0-dev`。**本機功能驗收通過。官方原版仍有 34 項失敗，未取得 OpenID 認證。** 下列數字以測試結束或停在審閱步驟時的狀態為準，未向外部送出截圖或測試資料。
+
+### 技術驗證與修正
+
+先在隔離副本重現舊 Client 欄位被拒，再驗證新行為。三庫的雙節點案例通過後，Chrome 初測發現帶提示登出的確認 POST 回 400。`go-oidc v0.25.0` 的 `IDToken.AdditionalClaims` 不隨 JSON 保存，讀回後缺少 `sid`。改為第一次驗簽後比對主體及 `sid`，再以單次證明綁定該 Session。八組瀏覽器案例通過後移入子模組。集中驗收另發現套件把 Token 認證方法複製到內省與撤銷的 Discovery 欄位。對運行中的端點及 SQLite 回歸案例都重現後修正，最後以同一份 OP 程式重跑原版及診斷版。
+
+| 範圍 | 已驗證的行為 |
+|---|---|
+| 相容性與 S256 | 所有授權碼 Client 都要 S256，缺少 challenge 及 `plain` 皆無法發碼。支援 GET、POST、`display=page/popup`。無 ACR 來源時可接受自願性 `acr_values`，不簽發未驗證的 ACR。拒絕 `request` 和 `request_uri`，不解讀內部回呼，僅能將錯誤送到外層已登記的精確回呼。 |
+| 認證互斥 | Token 端點為個別機密 Client 選定 Basic 或 POST，預設 Basic。三個端點均拒絕混用及未支援的 assertion。帶有效 code 混用後，仍能以正確方式兌碼。POST 專用 Client 改用 Basic 回 401。內省與撤銷只公告 Basic。 |
+| 同意紀錄 | 非 MCP 互動式 Client 可明確啟用 `reuseConsent`。預設仍須逐次同意。`prompt=none` 在同租戶、Issuer、Client 版本、主體、Session、MFA、owner 權限、回呼、Scope 序列與設定的 Claims 相符時才沿用。確認 `max_age=0` 要求登入、增加 Scope 不沿用、`prompt=consent` 仍顯示同意頁。沿用會稽核並引用原同意，未新增第二筆同意。 |
+| 到期與撤權 | 索引和同意同交易寫入既有加密 Store，原同意沿用上限為建立時的家族期限，沿用不展延。拒絕逾期、來源缺漏、讀寫失敗及會員退會後重加。撤銷唯一一筆同意後，原始及衍生 Access Token 的內省均為 inactive。只在資源端離線驗簽無法即時得知撤銷。 |
+| 登出確認 | 有效提示亦須確認。無提示只允許本地登出，附轉址、變造提示、未註冊或增添查詢參數的回呼均被拒。確認前重查 Session 和回呼。同帳號不同 Session、錯誤 CSRF 與重播均被拒。完成後 `prompt=none` 回 `login_required`。無 RP 轉址時 HTML 顯示無表單的 `signed-out`，JSON 回 204。 |
+
+對應 [跨節點案例](../../modules/oidcserver/compatibility_test.go)、[故障案例](../../modules/oidcserver/failure_test.go)、[Discovery 驗證](../../modules/oidcserver/integration_test.go) 與 [Chrome 測試](../../modules/oidcserver/testdata/browser.mjs)。本專案全面要求 S256。安全與協定依據見 [RFC 9700 §2.1.1](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.1)、[RFC 6749 §2.3](https://www.rfc-editor.org/rfc/rfc6749.html#section-2.3)、[OIDC Core §3.1.2](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint) 及 [RP-Initiated Logout §2](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RPLogout)。
+
+### 本機功能回歸
+
+- 逐檔核對 Windows Go 1.27.5 與 Linux Go 1.27.4 測試使用的子模組 54 個檔案。PostgreSQL 18.7、MySQL 8.4.13、SQLite 3.54.1 皆通過 `TestOwnerAcrossNodes`、協定及交易回歸。Linux `-race` 三庫通過。Linux 未配置外部 Keycloak、Chrome 及 Node，這些整合以 Windows 結果為準。
+- Windows 的 Keycloak 跨節點、Chrome 八組、管理 OpenAPI、Go SDK 的 MCP 與 DCR、三庫外部 Node MCP 呼叫通過。子模組 coverage 依同一區塊合併計數，合計 1610/1740（92.53%）。`oidcserver` 1423/1537、`database` 79/87、`interactionui` 55/59、`upstreamoidc` 53/57。此數字只涵蓋 OIDC 子模組。
+- `go vet ./...`、`go mod tidy -diff` 通過。`FuzzOPRequestBoundaries` 以 2 個 worker 執行 10 秒，共 87,493 次，無失敗。契約、發布清單、137 項 Python 測試及相關根套件回歸通過。三語網站建置通過，檢查 2,532 頁及 215,319 個內部連結。
+- `GOWORK=off GOPROXY=off` 下五個既有 JWT 相關套件通過。`go list -deps ./modules/identity` 所列 217 個項目不含 OP、Identity OIDC、go-oidc 或 MCP SDK。此輪未改既有 JWT 或實作 `pangolin-console`。
+
+### 原版與診斷版對照
+
+本機使用 Conformance Suite `release-v5.3.5`，來源 `246b2c14b8562012b02d0ac462d667fe49e1a937`。兩輪使用同一運行中的 OP、相同簽章及政策。靜態 Client `demo` 為 Basic 並啟用同意沿用，`other` 為第二個 Basic Client，`formclient` 為獨立 POST Client。密鑰由測試啟動時產生，僅在容器 tmpfs 交接。
+
+| 測試 | 案例 | 通過 | 失敗 | 警告 | 跳過 | 等待審閱 |
+|---|---:|---:|---:|---:|---:|---:|
+| 原版 Config、Basic、RP-Initiated Logout | 47 | 4 | 34 | 0 | 7 | 2 |
+| 加入 S256 的測試端，只重測前一階段失敗集合 | 35 | 20 | 0 | 4 | 1 | 10 |
+
+原版計畫編號依序為 `nomFCUw9gQcgH`、`1Y5qwPeQz7m8y`、`5wDB7GtE7NkMf`。34 項失敗的首個授權請求皆缺 challenge，均收到 `invalid_request`。其中 33 項中斷，`prompt-none-not-logged-in` 因錯誤碼不符而失敗。有效 S256 正向案例與兩項 Discovery 通過。`response-type-missing` 雖標 PASSED，仍附審閱提示。兩項非法回呼停在 WAITING，Chrome 實見 HTTP 400。跳過包含原有六項和依 `request_not_supported` 略過的未簽章 Request Object。
+
+診斷計畫編號為 `NOD0qMD3eud16` 及 `6DY41GBbJbIhO`。僅在測試端的 `AbstractOIDCCServerTest` 接上原套件的 `SetupPkceAndAddToAuthorizationRequest` 和 `AddCodeVerifierToTokenEndpointRequest`。未簽章 Request Object 案例自訂授權步驟，仍未送 challenge，亦未發碼。以下只列原先 35 項，最右欄為實際觀察到的 S256 授權請求數。
+
+| 測試模組 | 原版 | 診斷版 | S256 次數 |
+|---|---|---|---:|
+| `oidcc-server` | FAILED | WARNING | 1 |
+| `oidcc-userinfo-get` | FAILED | PASSED | 1 |
+| `oidcc-userinfo-post-header` | FAILED | PASSED | 1 |
+| `oidcc-userinfo-post-body` | FAILED | WARNING | 1 |
+| `oidcc-ensure-request-without-nonce-succeeds-for-code-flow` | FAILED | PASSED | 1 |
+| `oidcc-display-page` | FAILED | PASSED | 1 |
+| `oidcc-display-popup` | FAILED | PASSED | 1 |
+| `oidcc-prompt-none-not-logged-in` | FAILED | PASSED | 1 |
+| `oidcc-prompt-none-logged-in` | FAILED | PASSED | 2 |
+| `oidcc-max-age-10000` | FAILED | PASSED | 2 |
+| `oidcc-ensure-request-with-unknown-parameter-succeeds` | FAILED | PASSED | 1 |
+| `oidcc-id-token-hint` | FAILED | PASSED | 2 |
+| `oidcc-login-hint` | FAILED | PASSED | 1 |
+| `oidcc-ui-locales` | FAILED | PASSED | 1 |
+| `oidcc-claims-locales` | FAILED | PASSED | 1 |
+| `oidcc-ensure-request-with-acr-values-succeeds` | FAILED | WARNING | 1 |
+| `oidcc-codereuse` | FAILED | PASSED | 1 |
+| `oidcc-codereuse-30seconds` | FAILED | PASSED | 1 |
+| `oidcc-ensure-post-request-succeeds` | FAILED | PASSED | 1 |
+| `oidcc-server-client-secret-post` | FAILED | PASSED | 1 |
+| `oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported` | SKIPPED | SKIPPED | 無 |
+| `oidcc-claims-essential` | FAILED | WARNING | 1 |
+| `oidcc-refresh-token` | FAILED | PASSED | 2 |
+| `oidcc-prompt-login` | FAILED | WAITING | 2 |
+| `oidcc-max-age-1` | FAILED | WAITING | 2 |
+| `oidcc-rp-initiated-logout` | FAILED | PASSED | 2 |
+| `oidcc-rp-initiated-logout-bad-post-logout-redirect-uri` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-modified-id-token-hint` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-no-id-token-hint` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-no-params` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-no-post-logout-redirect-uri` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-no-state` | FAILED | PASSED | 2 |
+| `oidcc-rp-initiated-logout-only-state` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-query-added-to-post-logout-redirect-uri` | FAILED | WAITING | 1 |
+| `oidcc-rp-initiated-logout-bad-id-token-hint` | FAILED | WAITING | 1 |
+
+四個警告各有不同原因。`oidcc-server` 指出未請求的 `tenant_id`，本輪保留既有租戶 Claim。UserInfo 不接受表單內的 Bearer Token，使用 Authorization header 的 GET、POST 均通過。自願性 ACR 要求未回傳 ACR。此測試 Client 沒有提供 `name` 映射，未回傳所要求的姓名。這些警告均保留。
+
+兩個重新登入案例第一次由測試工具接手瀏覽器時未完成第二次回呼。保留原始 RuntimeError，修正 Cookie 路徑和回呼等待條件後以 `a7KA56CUS9FIs` 補驗，兩案均完成兩次回呼。表中每案只計補驗一次。其餘八項待審閱中，五項留在本機錯誤頁，三項經使用者確認後到達登出完成頁。加上原版兩項回呼錯誤，共保存 15 張 Chrome 截圖，含三張登出確認頁。未將待審、警告、跳過或診斷版的結果計入原版通過數。
+
+### 重現與封存
+
+1. 按本頁「重現」及第三階段的外部整合設定啟動測試。將 `go test -race -mod=vendor -c` 的 Linux 測試檔置於 `oidc-review/oidfprobe2`。使用套件同版的 `.gitlab-ci/local-provider-oidcc.crt` 與 `local-provider.key`，放在 `oidc-review/oidf/.gitlab-ci/`。測試憑證及私鑰未收進封存。
+2. 在封存的 `oidc-review` 目錄以 Compose 專案 `op-verify-e023` 載入 `compose.yaml`、`op-fixture.yaml`、`op-basic.yaml`，啟動 `nginx` 和 `oidcc-provider` 及相依服務。僅在隔離本機使用。設定 `OIDC_PLAYWRIGHT` 指向 Playwright Core 的 `index.mjs`，清除 `DIAG`。逐次設 `GATE_PROFILE` 為 `config`、`basic`、`rp-initiated-logout`，執行 `python -u verify5.py`。
+3. 將上述固定提交的 `AbstractOIDCCServerTest.java` 複製為 `op-research/AbstractOIDCCServerTest.java`，依封存的 `test-client.diff` 僅套用兩處測試端變動。額外載入 `op-diag4.yaml`，僅重建 `server nginx`，保留 OP。設 `DIAG=1`，執行 Basic、RP 登出兩個 profile。輸出保存在上一層 `op5-native-<profile>.log`、`op5-diag-<profile>.log`。全新重跑使用修正過的瀏覽器腳本，無需另跑第一次的工具故障。
+4. 關閉測試環境前以 `python extract5.py` 核對逐案 challenge 方法、結果和錯誤代碼。`.cache/op5-evidence.zip` 為本機忽略檔，SHA-256 為 `6cec70e6f13b7fe0bcf2f63647b2aadc6c2257632cbe4a8e2da27daf23b4d3f5`。已檢查 ZIP 完整性、逐檔摘要、82 筆結果及與第三階段失敗集合的一致性。原版完整認證、實際宿主驗收及同一提交的遠端 CI 仍未完成。

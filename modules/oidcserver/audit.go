@@ -30,7 +30,7 @@ type auditEvent struct {
 
 var actions = []string{
 	"oidc.client.create", "oidc.client.edit", "oidc.client.disable", "oidc.client.enable", "oidc.client.rotate-secret", "oidc.client.register",
-	"oidc.grant.change", "oidc.grant.revoke", "oidc.session.revoke", "oidc.consent.revoke", "oidc.login", "oidc.logout",
+	"oidc.grant.change", "oidc.grant.revoke", "oidc.session.revoke", "oidc.consent.revoke", "oidc.consent.reuse", "oidc.login", "oidc.logout",
 }
 
 func (s *Server) auditEvents(c context.Context, r *http.Request, allowed func(string, string) bool) (any, error) {

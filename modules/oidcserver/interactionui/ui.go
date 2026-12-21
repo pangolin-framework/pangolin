@@ -87,7 +87,7 @@ func newPages(base, overrides fs.FS) (*Pages, error) {
 	}
 	files := b.Build()
 	p := &Pages{steps: make(map[string]*template.Template)}
-	for _, name := range []string{"login", "mfa", "consent", "logout", "error"} {
+	for _, name := range []string{"login", "mfa", "consent", "logout", "error", "signed-out"} {
 		src, e := fs.ReadFile(files, name+".html")
 		if e != nil {
 			return nil, e

@@ -1288,6 +1288,14 @@
           "resource": {
             "type": "string"
           },
+          "reuseConsent": {
+            "type": "boolean",
+            "default": false
+          },
+          "tokenEndpointAuthMethod": {
+            "type": "string",
+            "enum": ["", "client_secret_basic", "client_secret_post"]
+          },
           "codeOnly": {
             "type": "boolean"
           },
@@ -1354,6 +1362,14 @@
           },
           "resource": {
             "type": "string"
+          },
+          "reuseConsent": {
+            "type": "boolean",
+            "default": false
+          },
+          "tokenEndpointAuthMethod": {
+            "type": "string",
+            "enum": ["", "client_secret_basic", "client_secret_post"]
           },
           "codeOnly": {
             "type": "boolean"
@@ -1557,6 +1573,11 @@
           },
           "clientId": {
             "type": "string"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Consent reuse deadline in Unix seconds. Zero indicates no reuse."
           },
           "revoked": {
             "type": "boolean"

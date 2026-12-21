@@ -186,6 +186,10 @@ func (s *Server) discovery(w *response) error {
 		doc["registration_endpoint"] = s.cfg.Issuer + "/register"
 	}
 	doc["authorization_response_iss_parameter_supported"] = true
+	// go-oidc copies all token methods to both endpoints. Neither accepts
+	// public clients or form secrets under our endpoint policies.
+	doc["introspection_endpoint_auth_methods_supported"] = []string{"client_secret_basic"}
+	doc["revocation_endpoint_auth_methods_supported"] = []string{"client_secret_basic"}
 	w.body.Reset()
 	w.header.Del("Content-Length")
 	return json.NewEncoder(w).Encode(doc)

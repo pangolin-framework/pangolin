@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -181,6 +182,10 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 				}
 			}
 			a.clients[id] = c
+			if c.Kind == "public" && a.route == "/token" && r.PostForm.Has("client_secret") {
+				protocolError(w, http.StatusUnauthorized, "invalid_client")
+				return nil
+			}
 			method := g.AuthnMethodSecretBasic
 			grants := []g.GrantType{g.GrantAuthorizationCode, g.GrantRefreshToken}
 			if c.CodeOnly {
@@ -194,8 +199,15 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 				grants = []g.GrantType{g.GrantClientCredentials}
 				responses = nil
 			}
-			clients = append(clients, &g.Client{ID: id, Secret: rec.Digest, ClientMeta: g.ClientMeta{ScopeIDs: strings.Join(c.Scopes, " "), RedirectURIs: c.RedirectURIs, PostLogoutRedirectURIs: c.LogoutURIs, GrantTypes: grants, ResponseTypes: responses, TokenAuthnMethod: method, TokenIntrospectionAuthnMethod: method, TokenRevocationAuthnMethod: method}})
+			tokenMethod := method
+			if c.TokenEndpointAuthMethod == "client_secret_post" {
+				tokenMethod = g.AuthnMethodSecretPost
+			}
+			clients = append(clients, &g.Client{ID: id, Secret: rec.Digest, ClientMeta: g.ClientMeta{ScopeIDs: strings.Join(c.Scopes, " "), RedirectURIs: c.RedirectURIs, PostLogoutRedirectURIs: c.LogoutURIs, GrantTypes: grants, ResponseTypes: responses, TokenAuthnMethod: tokenMethod, TokenIntrospectionAuthnMethod: method, TokenRevocationAuthnMethod: method}})
 		}
+	}
+	if a.route == "/authorize" && (r.Form.Has("request") || r.Form.Has("request_uri")) {
+		return a.rejectObject(w, r, a.clients[id])
 	}
 	a.verifier = r.PostForm.Get("code_verifier")
 	a.redirect = r.PostForm.Get("redirect_uri")
@@ -212,7 +224,8 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 		p.WithTokenOptions(func(context.Context, *g.Grant, *g.Client) g.TokenOptions {
 			return g.NewJWTTokenOptions(g.SigAlgRS256, ttl.Access)
 		}),
-		p.WithSecretBasicAuthn(), p.WithNoneAuthn(),
+		p.WithSecretBasicAuthn(), p.WithNoneAuthn(), p.WithSecretPostAuthn(),
+		p.WithDisplayValues(g.DisplayValuePage, g.DisplayValuePopup, g.DisplayValueTouch, g.DisplayValueWAP),
 		p.WithClientSecretVerifier(func(_ context.Context, stored, raw string) error {
 			if raw == "" || subtle.ConstantTimeCompare([]byte(stored), []byte(digest(raw))) != 1 {
 				return invalid
@@ -253,7 +266,7 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 			maps.Copy(claims, a.claims)
 			return claims
 		}),
-		p.WithLogout(p.LogoutConfig{Manager: a, HandleFunc: func(w http.ResponseWriter, _ *http.Request, _ *g.LogoutSession) error { w.WriteHeader(204); return nil }}, p.WithLogoutPolicies(logout)),
+		p.WithLogout(p.LogoutConfig{Manager: a, HandleFunc: a.signedOut}, p.WithLogoutPolicies(logout)),
 	}
 	if a.cfg.MCP != nil {
 		options = append(options, p.WithResourceIndicators([]g.ResourceIndicator{a.cfg.MCP.Resource}))
@@ -264,6 +277,15 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 	op, e := p.New(p.Config{Issuer: a.cfg.Issuer, Manager: a, JWKS: a.keys, IDTokenAlgs: []g.SignatureAlgorithm{g.SigAlgRS256}}, options...)
 	if e != nil {
 		return e
+	}
+	// There is no ACR provider. An optional preference cannot change the
+	// tenant authentication policy or cause us to assert an unverified ACR.
+	if a.route == "/authorize" && r.Form.Has("acr_values") && !r.Form.Has("claims") && !r.Form.Has("request_uri") {
+		delete(r.Form, "acr_values")
+		delete(r.PostForm, "acr_values")
+		q := r.URL.Query()
+		q.Del("acr_values")
+		r.URL.RawQuery = q.Encode()
 	}
 	op.Handler().ServeHTTP(w, r)
 	if a.changed != "" {
@@ -358,10 +380,8 @@ func (a *adapter) SaveGrant(c context.Context, x *g.Grant) error {
 		return a.fail(invalid)
 	}
 	if cl.Kind != "service" && a.versions["grant:"+x.ID] == 0 {
-		// One explicit consent per interactive grant. A new delegation
-		// does not reactivate any previously revoked record.
-		if e := save(c, a.cfg.Store, "consent", x.ID, 0, consent{Owner: a.cfg.Owners[x.ClientID].Ref, Client: x.ClientID, Subject: x.Subject, Scopes: x.Scopes}); e != nil {
-			return a.fail(e)
+		if err := a.saveConsent(c, x, cl); err != nil {
+			return a.fail(err)
 		}
 	}
 	if x.RevokedAt == 0 && a.cfg.Authorize(c, Access{Action: "grant.issue", Owner: a.cfg.Owners[x.ClientID].Ref, Resource: x.ID, ClientID: cl.ID, Subject: x.Subject, Scopes: x.Scopes}) != nil {
@@ -409,7 +429,7 @@ func (a *adapter) Grant(c context.Context, id string) (*g.Grant, error) {
 		return nil, g.ErrNotFound
 	}
 	if cl.Kind != "service" {
-		con, v, e := load[consent](c, a.cfg.Store, "consent", id)
+		con, v, e := a.currentConsent(c, x)
 		if e != nil {
 			return nil, a.fail(e)
 		}
@@ -514,4 +534,33 @@ func (s *Server) revoke(ctx context.Context, id string, rev int64, action string
 	}
 	x.RevokedAt = int(s.cfg.Clock.Now().Unix())
 	return save(ctx, s.cfg.Store, "grant", id, v, x)
+}
+
+// Only the outer, registered callback is trusted. Never parse an unsupported
+// Request Object to obtain a redirect URI, a state value or client identity.
+func (a *adapter) rejectObject(w http.ResponseWriter, r *http.Request, cl Client) error {
+	raw := r.Form.Get("redirect_uri")
+	if !slices.Contains(cl.RedirectURIs, raw) || r.Form.Has("request") && r.Form.Has("request_uri") {
+		protocolError(w, 400, "invalid_request")
+		return nil
+	}
+	dest, e := url.Parse(raw)
+	if e != nil {
+		return e
+	}
+	code := "request_not_supported"
+	if r.Form.Has("request_uri") {
+		code = "request_uri_not_supported"
+	}
+	q := url.Values{"error": {code}, "iss": {a.cfg.Issuer}}
+	if state := r.Form.Get("state"); state != "" {
+		q.Set("state", state)
+	}
+	if dest.RawQuery != "" {
+		dest.RawQuery += "&"
+	}
+	dest.RawQuery += q.Encode()
+	w.Header().Set("Location", dest.String())
+	w.WriteHeader(http.StatusSeeOther)
+	return nil
 }

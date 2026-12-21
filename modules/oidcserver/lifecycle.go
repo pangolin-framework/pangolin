@@ -32,7 +32,7 @@ type Batch struct {
 	Next             Cursor
 }
 
-var sweepKinds = []string{"interaction", "logout", "external", "upstream_state", "upstream_ticket", "jti", "grant", "code", "refresh", "consent", "session", "operation"}
+var sweepKinds = []string{"interaction", "logout", "external", "upstream_state", "upstream_ticket", "jti", "approval", "grant", "code", "refresh", "consent", "session", "operation"}
 
 // Cleanup scans a bounded page of a single category. Callers only advance
 // the cursor after a confirmed commit. No client, quota or audit row is purged.

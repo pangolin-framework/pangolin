@@ -33,6 +33,14 @@ go -C modules/oidcserver test -count=1 -v ./...
 3. To customize the login form, supply `login.html` through `interactionui.Module.Overrides`. To replace all pages, call `ReplaceContract` for `InteractionUI` in `PostConfigure`. Preserve the form action and `csrf` field supplied by the server. See `interactionui/ui_test.go` for a runnable example.
 4. Optionally mount `Server.Admin` at `/t/{tenant}/api/v1/oidc-admin/`. The host must verify a separate administrator session, MFA and CSRF for writes. Start with `GET capabilities` to check permissions. No administration pages are included.
 
+## Configure client authentication, consent and logout
+
+Every code flow requires `code_challenge_method=S256` and a matching `code_challenge` at authorization. Send the original `code_verifier` at exchange. Interactive confidential clients default to `client_secret_basic`. For form credentials at the token endpoint, set `tokenEndpointAuthMethod` to `client_secret_post`. Use only the registered method. Introspection and revocation still use Basic. Keep secrets out of form logs.
+
+Consent is interactive by default. Interactive clients outside MCP can enable `reuseConsent`. With `prompt=none`, an active approval must match the session, account, client revision, owner permissions, MFA status, redirect URI and ordered scopes. Restart interactively on `login_required` or `consent_required`. Revoking the original consent invalidates derived grants at the OP. Use introspection when resource servers need immediate revocation.
+
+Logout always requires confirmation in the same session. Omit `post_logout_redirect_uri` when no `id_token_hint` is available. Local completion renders the form-free `signed-out` step in HTML or returns HTTP 204 for JSON clients. Support this step in custom `InteractionUI` implementations.
+
 ## Reuse sign-in and protect MCP tools
 
 Use `SessionResolver` to supply an existing Identity session. The OP checks the tenant, authentication time and MFA policy before proceeding to consent. An `AuthenticationProvider` can offer both passwords and `upstreamoidc.Method`. Register `{issuer}/external/callback` upstream and link the local account first. See `bridge_test.go` for the wiring.

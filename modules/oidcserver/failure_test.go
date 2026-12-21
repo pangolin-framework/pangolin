@@ -36,6 +36,49 @@ func (brokenStore) IDs(context.Context, string, string, int) ([]string, error) {
 	return nil, errOffline
 }
 
+func TestConsentLookupFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	cl := Client{ID: "app", Revision: 1, ReuseConsent: true}
+	s := &Server{cfg: Config{Clock: clock.System(), Store: brokenStore{}}}
+	a := &adapter{Server: s, clients: map[string]Client{cl.ID: cl}}
+	x := &g.Grant{ID: "id", ClientID: cl.ID, Subject: "user", Store: map[string]any{"sid": "session"}}
+	if err := a.saveConsent(ctx, x, cl); !errors.Is(err, errOffline) {
+		t.Fatal("index read failure", err)
+	}
+	if status, err := a.silent(ctx, &g.AuthnSession{}, cl, x.Subject); status != g.StatusFailure || !errors.Is(err, errOffline) {
+		t.Fatal("authority unavailable", err)
+	}
+	s.cfg.Store = brokenStore{kind: "approval", value: consentIndex{Source: "old", ExpiresAt: 1}}
+	if err := a.saveConsent(ctx, x, cl); !errors.Is(err, errOffline) {
+		t.Fatal("index write failure", err)
+	}
+	if status, err := a.silent(ctx, &g.AuthnSession{}, cl, x.Subject); status != g.StatusFailure || !errors.Is(err, denied) {
+		t.Fatal("expired approval", err)
+	}
+	for _, source := range []any{nil, "", 1} {
+		x.Store["consent_source"] = source
+		if _, rev, err := a.currentConsent(ctx, x); rev != 0 || err != nil {
+			t.Fatal("invalid source", rev, err)
+		}
+	}
+	x.Store["consent_source"] = "old"
+	key := a.consentBinding(cl, x.Subject, "", "", x.Store)
+	for _, item := range []consent{
+		{Binding: key, ExpiresAt: s.cfg.Clock.Now().Unix()},
+		{Binding: key, ExpiresAt: s.cfg.Clock.Now().Unix() + 60, Revoked: true},
+		{Binding: "other", ExpiresAt: s.cfg.Clock.Now().Unix() + 60},
+	} {
+		s.cfg.Store = brokenStore{kind: "consent", value: item}
+		if _, rev, err := a.currentConsent(ctx, x); rev != 0 || err != nil {
+			t.Fatal("inactive consent", rev, err)
+		}
+	}
+	s.cfg.Store = brokenStore{kind: "consent", value: consent{Binding: key, ExpiresAt: s.cfg.Clock.Now().Unix() + 60}}
+	if _, rev, err := a.currentConsent(ctx, x); rev != 0 || !errors.Is(err, errOffline) {
+		t.Fatal("missing source grant authority", rev, err)
+	}
+}
+
 func TestStorageFailureIsNotMissing(t *testing.T) {
 	ctx := t.Context()
 	s := &Server{cfg: Config{Clock: clock.System(), Store: brokenStore{}, Authorize: func(context.Context, Access) error { return nil }}}

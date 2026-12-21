@@ -66,7 +66,7 @@
 | `/introspect`、`/revoke` | POST | 驗證呼叫者並限制可查詢／撤銷的 Client、資源與 grant |
 | `/logout` | GET、POST | GET 顯示確認，已驗證的 POST 完成登出。只回已登錄的 post-logout URI |
 
-**與既有 HTTP 管線的接點。** 實作規範 §3.2 的一般 GET 採唯讀。授權起始、登出確認頁和外部回呼使用 §18 的明列例外，以短交易建立待續互動、關聯有效 Session 或消耗外部 state。GET 不得作出同意、登出或撤銷決定。Discovery、JWKS 與資源探索保持唯讀。§3.3 的 Problem Details 繼續適用於管理介面，對外協定的回呼及錯誤欄位另列於正式規範。
+**與既有 HTTP 管線的接點。** 實作規範 §3.2 的一般 GET 採唯讀。授權起始、登出確認頁和外部回呼使用 §18 的明列例外，以短交易建立待續互動、關聯有效 Session 或消耗外部 state。`prompt=none` 可依仍有效的同意及 Session 發碼。GET 不得新增或擴大同意、完成登出或撤銷授權。Discovery、JWKS 與資源探索保持唯讀。§3.3 的 Problem Details 繼續適用於管理介面，對外協定的回呼及錯誤欄位另列於正式規範。
 
 **Discovery 轉接是必要條件。** [OIDC Discovery §4.1](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig) 要求外部路徑為 `/t/acme/.well-known/openid-configuration`。在 [v0.25.0 路由](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/discovery/api.go) 下，掛載移除租戶前綴後，僅於內部將此請求轉至 `/.well-known/openid-configuration/t/acme`。其他協定端點只移除前綴，禁止重複拼接、公開內部路徑或修改回傳的 issuer。官方測試已重現原始失敗及轉接後成功。
 
@@ -74,7 +74,7 @@
 
 管理操作使用框架自己的管理 API 及 Problem Details，協定端點遵循 OAuth/OIDC 錯誤格式。管理入口需要本租戶權限、資源層檢查與必要稽核。跨租戶支援人員走獨立 Host 流程。一般管理者不能取得其他租戶清單或私鑰。
 
-- 建立時固定 Client 類型、識別實例、可用 grant、精確回呼集合、可用 audience、業務 Scope、Claims 與需要的同意政策。公開 Client 無密鑰，機密 Client 首版採 `client_secret_basic`。機器與互動式 Client 分開登錄。
+- 建立時固定 Client 類型、識別實例、可用 grant、精確回呼集合、可用 audience、業務 Scope、Claims 與需要的同意政策。公開 Client 無密鑰，機密 Client 預設採 `client_secret_basic`，互動式機密 Client 可改登記 `client_secret_post`，兩者在 Token 端點互斥。內省與撤銷不接受表單密鑰。機器與互動式 Client 分開登錄。
 - 只在建立與輪替成功後回傳一次新密鑰。使用不可逆驗證值、受保護的密鑰材料與常數時間比較，清單及日誌永不回傳原文。更新必帶預期 revision，衝突回 409。停用、密鑰或信任政策變更使舊互動和授權失效，重新啟用不復活舊憑證。
 - [套件的 Client 查詢](https://github.com/luikyv/go-oidc/blob/v0.25.0/internal/client/util.go)先查靜態清單。採用已驗證的不可變 Client 快照與 `WithClientSecretVerifier`，每次以權威 revision 決定可用設定。只在配置變更後替換快照，舊實例在完成授權前仍須核對 revision。禁止以開啟公開 DCR 解決內部管理需求。
 - OAuth Scope 是委託的能力名稱，資源 ScopeRef 是資料 owner。核准的能力取請求、Client 上限、使用者或服務的現行權限及使用者同意的交集。機器沒有使用者同意步驟。未知或越權的 Scope 直接拒絕，Refresh 不得擴權。
@@ -123,13 +123,13 @@ sequenceDiagram
 
 **Headless API。** 使用相同狀態機。回傳僅限當前步驟的短效互動識別、步驟名稱、必要顯示資料、CSRF 證明及允許操作。登入、驗證及同意以 POST 續行。提交者不得覆寫 issuer、subject、redirect、owner 或最終 Claims。前端可替換畫面，不可自行宣告成功。使用同源、安全 Cookie、明確 Path、HttpOnly、Secure、SameSite、來源檢查與一次性 CSRF，登入後更換 Session 與步驟證明。禁止在 URL 或前端儲存區放入 Identity 憑證。
 
-**協定細節。** `prompt=none` 不顯示 UI，缺登入或同意回相應錯誤。尊重 `prompt=login`、`prompt=consent`、`max_age`。原樣回傳 state，若收到 nonce 必須綁定並寫入 ID Token。錯誤的 Client 或回呼只在本地回錯，禁止導向未核准位置。合法回呼上的拒絕使用 `access_denied`。使用者端寫入成功、回呼 3xx 及 Set-Cookie 都受提交門檻保護。
+**協定細節。** `prompt=none` 不顯示 UI，缺登入或同意回相應錯誤。預設逐次同意。非 MCP 互動式 Client 明示 `reuseConsent` 時，僅對同一 Session、使用者、Client 版本、owner 權限、MFA、回呼及相同 Scope 序列沿用有效同意，衍生授權不得延長原同意，撤銷原同意後一併拒絕。尊重 `prompt=login`、`prompt=consent`、`max_age`。原樣回傳 state，若收到 nonce 必須綁定並寫入 ID Token。錯誤的 Client 或回呼只在本地回錯，禁止導向未核准位置。合法回呼上的拒絕使用 `access_denied`。使用者端寫入成功、回呼 3xx 及 Set-Cookie 都受提交門檻保護。
 
-**登出。** 驗證 id_token_hint 的簽章、Issuer、Client、使用者與 Session 關聯。核對已登錄的 post_logout_redirect_uri，不接受任意加參數。缺少可信提示時要求使用者明確確認，無法證明回呼合法時留在本地。完成後撤銷本機 Session、關聯授權與 Refresh 家族，清除 Cookie。第三方 RP 自有 Session 的終止需另行整合。[RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)
+**登出。** 驗證 id_token_hint 的簽章、Issuer、Client、使用者與 Session 關聯。核對已登錄的 post_logout_redirect_uri，不接受任意加參數。一律須由同一 Session 確認。未附提示只允許本機登出，附帶回呼或提示無效時拒絕。完成後撤銷本機 Session、關聯授權與 Refresh 家族，清除 Cookie。第三方 RP 自有 Session 的終止需另行整合。[RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)
 
 #### 4.1.1 登入 UI 的獨立 DI 契約
 
-登入、MFA／復原、同意、登出確認與錯誤頁使用 [Go html/template](https://pkg.go.dev/html/template)、同源 CSS 及原生表單。基本流程須在停用 JavaScript 時可完成。登入頁不依賴管理後台。後續加入 `AdminUI` 時，Host 仍可分別替換兩套 UI。
+登入、MFA／復原、同意、登出確認、登出完成（`signed-out`）與錯誤頁使用 [Go html/template](https://pkg.go.dev/html/template)、同源 CSS 及原生表單。基本流程須在停用 JavaScript 時可完成。登入頁不依賴管理後台。後續加入 `AdminUI` 時，Host 仍可分別替換兩套 UI。
 
 以下是驗證使用的介面形狀。正式型別歸 `interactionui`，`View` 是按當前步驟裁剪的顯示資料。
 

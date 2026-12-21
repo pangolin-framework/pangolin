@@ -33,6 +33,14 @@ go -C modules/oidcserver test -count=1 -v ./...
 3. 只改登入表單時，用 `interactionui.Module.Overrides` 提供 `login.html`。整套替換時，在 `PostConfigure` 呼叫 `ReplaceContract` 替換 `InteractionUI`。保留伺服器給的表單網址與 `csrf` 欄位。可執行範例見 `interactionui/ui_test.go`。
 4. 需要管理 API 時才掛載 `Server.Admin` 至 `/t/{tenant}/api/v1/oidc-admin/`。Host 負責驗證獨立管理 Session、MFA 及寫入請求的 CSRF。可先用 `GET capabilities` 查詢權限。此模組不提供管理後台頁面。
 
+## 設定 Client 認證、同意和登出
+
+所有授權碼流程都要在授權時傳送 `code_challenge_method=S256` 和對應的 `code_challenge`，換碼時送出原始 `code_verifier`。互動式機密 Client 預設用 `client_secret_basic`。若需在 Token 端點用表單傳送密鑰，將 `tokenEndpointAuthMethod` 設為 `client_secret_post`。每次只用登記的方式，內省與撤銷仍使用 Basic。禁止記錄表單密鑰。
+
+預設逐次確認同意。非 MCP 的互動式 Client 可啟用 `reuseConsent`。此後 `prompt=none` 只會沿用相同 Session、帳號、Client 版本、owner 權限、MFA 狀態、回呼及相同 Scope 順序的有效同意。收到 `login_required` 或 `consent_required` 時請重新啟動互動流程。撤銷原同意後，OP 會拒絕衍生授權。需要即時撤權的資源端應使用內省。
+
+登出時一律要求同一個 Session 確認。未帶 `id_token_hint` 時請省略 `post_logout_redirect_uri`。本機登出成功時 HTML 顯示 `signed-out`，JSON 介面回傳 HTTP 204。自訂 `InteractionUI` 需支援這個無表單步驟。
+
 ## 沿用登入並保護 MCP 服務
 
 透過 `SessionResolver` 接入宿主的 Identity Session。確認同一租戶、登入時間及 MFA 政策後，可直接進入同意步驟。透過 `AuthenticationProvider` 可將本機帳密和 `upstreamoidc.Method` 放在同一頁。外部回呼須設為 `{issuer}/external/callback`，帳號必須完成本機綁定。組裝方式見 `bridge_test.go`。

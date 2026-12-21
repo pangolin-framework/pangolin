@@ -18,17 +18,20 @@ import (
 )
 
 type Client struct {
-	Resource     string   `json:"resource,omitempty"`
-	CodeOnly     bool     `json:"codeOnly,omitempty"`
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Kind         string   `json:"kind"`
-	RedirectURIs []string `json:"redirectUris,omitempty"`
-	LogoutURIs   []string `json:"postLogoutRedirectUris,omitempty"`
-	Scopes       []string `json:"scopes"`
-	Claims       []string `json:"claims,omitempty"`
-	Revision     int64    `json:"revision"`
-	Disabled     bool     `json:"disabled"`
+	// ReuseConsent permits prompt=none for an exact, still-active local approval.
+	ReuseConsent            bool     `json:"reuseConsent,omitempty"`
+	TokenEndpointAuthMethod string   `json:"tokenEndpointAuthMethod,omitempty"`
+	Resource                string   `json:"resource,omitempty"`
+	CodeOnly                bool     `json:"codeOnly,omitempty"`
+	ID                      string   `json:"id"`
+	Name                    string   `json:"name"`
+	Kind                    string   `json:"kind"`
+	RedirectURIs            []string `json:"redirectUris,omitempty"`
+	LogoutURIs              []string `json:"postLogoutRedirectUris,omitempty"`
+	Scopes                  []string `json:"scopes"`
+	Claims                  []string `json:"claims,omitempty"`
+	Revision                int64    `json:"revision"`
+	Disabled                bool     `json:"disabled"`
 }
 
 type clientRecord struct {
@@ -37,6 +40,8 @@ type clientRecord struct {
 }
 
 type consent struct {
+	Binding                 string
+	ExpiresAt               int64
 	Owner                   scope.ScopeRef
 	Client, Subject, Scopes string
 	Revoked                 bool
@@ -76,6 +81,12 @@ type receipt struct {
 }
 
 func (s *Server) validClient(c Client) bool {
+	if c.ReuseConsent && (c.Kind == "service" || c.Resource != "") {
+		return false
+	}
+	if method := c.TokenEndpointAuthMethod; method != "" && !(c.Kind == "confidential" && (method == "client_secret_basic" || method == "client_secret_post")) {
+		return false
+	}
 	if !validClientID(c.ID) || strings.TrimSpace(c.Name) == "" || len(c.Name) > 160 || !validScopes(c.Scopes) {
 		return false
 	}
@@ -298,7 +309,7 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 					if e != nil {
 						return nil, e
 					}
-					items = append(items, map[string]any{"id": key, "revision": v, "clientId": item.Client, "scope": item.Scopes, "revoked": item.Revoked})
+					items = append(items, map[string]any{"id": key, "revision": v, "clientId": item.Client, "scope": item.Scopes, "revoked": item.Revoked, "expiresAt": item.ExpiresAt})
 				case "client":
 					entry, _, e := load[clientRecord](ctx, db, kind, key)
 					if e != nil {
@@ -411,7 +422,7 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 				return nil, bad
 			}
 			old := entry.Client
-			if (old.Resource != edit.Resource || old.CodeOnly != edit.CodeOnly || !slices.Equal(old.RedirectURIs, edit.RedirectURIs) || !slices.Equal(old.LogoutURIs, edit.LogoutURIs) || !slices.Equal(old.Claims, edit.Claims) || !slices.Equal(old.Scopes, edit.Scopes)) && !allowed("client.policy", id) {
+			if (old.TokenEndpointAuthMethod != edit.TokenEndpointAuthMethod || old.ReuseConsent != edit.ReuseConsent || old.Resource != edit.Resource || old.CodeOnly != edit.CodeOnly || !slices.Equal(old.RedirectURIs, edit.RedirectURIs) || !slices.Equal(old.LogoutURIs, edit.LogoutURIs) || !slices.Equal(old.Claims, edit.Claims) || !slices.Equal(old.Scopes, edit.Scopes)) && !allowed("client.policy", id) {
 				return nil, denied
 			}
 			entry.Client = edit

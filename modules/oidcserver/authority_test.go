@@ -45,11 +45,14 @@ func boundUser(ctx context.Context, tenant, id string) context.Context {
 	}).Bind(ctx, scope.ScopeRef{Kind: "tenant", TenantID: tenant, ID: tenant}))
 }
 
-func createRP(t *testing.T, s *op.Server, issuer, tenant, id, callback string) string {
+func createRP(t *testing.T, s *op.Server, issuer, tenant, id, callback string, options ...func(*op.Client)) string {
 	t.Helper()
 	origin := strings.Split(issuer, "/t/")[0]
 	h := must(s.Admin(origin, func(r *http.Request) (context.Context, error) { return boundUser(r.Context(), tenant, "admin"), nil }))
 	client := op.Client{ID: id, Name: "Local RP", Kind: "confidential", Scopes: []string{"openid", "api.read"}, RedirectURIs: []string{callback}, LogoutURIs: []string{strings.TrimSuffix(callback, "/callback") + "/post_logout_redirect"}}
+	for _, configure := range options {
+		configure(&client)
+	}
 	r := httptest.NewRequest("POST", issuer+"/api/v1/oidc-admin/clients", strings.NewReader(string(must(json.Marshal(client)))))
 	r.Header.Set("Origin", origin)
 	r.Header.Set("Content-Type", "application/json")
@@ -182,6 +185,13 @@ func TestOwnerAcrossNodes(t *testing.T) {
 				jar["__Secure-op-sid"].Value = login.SessionToken
 			})
 			exchange(t, first, issuer, secret, authorizeInPeer(t, second, issuer), 200)
+			t.Run("compatibility", func(t *testing.T) {
+				ca.Owners["remember"], cb.Owners["remember"] = ca.Owners["demo"], cb.Owners["demo"]
+				checkCompatibility(t, ca, cb, func() {
+					ok(left.RemoveOrganizationMembership(admin, contracts.RemoveMembership{Command: cmd(4, "leave-again"), Principal: principal}))
+					must(left.SetOrganizationMembership(admin, contracts.SetMembership{Command: cmd(5, "rejoin-again"), Principal: principal, Role: "member"}))
+				})
+			})
 			t.Run("effects", func(t *testing.T) { checkEffects(t, a, ca, cb, admin) })
 		})
 	}

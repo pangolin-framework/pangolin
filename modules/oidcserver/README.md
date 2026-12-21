@@ -50,6 +50,16 @@ go -C modules/oidcserver vet ./...
 3. 需要自動註冊時設定 `Config.DCR`，包含 `Admit`、`MaxClients`、`Scopes` 和選用的 `Resource`。`Admit` 要在 Host 實作準入與限制頻率，`Authorize` 另檢查 `client.register`。不設定 `Resource` 時只能註冊含 `openid` 的一般公開 Client。停用後不再公告 `registration_endpoint`。停用註冊不會撤銷既有 Client。
 4. `POST {issuer}/register` 接收 JSON，最多 64 KiB。例如 `{"redirect_uris":["http://127.0.0.1:47231/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`。所有回呼精確比對，loopback 登錄與授權時的連接埠須一致。未要求 Refresh 時只允許授權碼。此入口不發放 Client Secret，也不提供註冊管理權。
 
+## 設定 Client 認證、同意和登出
+
+所有授權碼流程都要在授權時傳送 `code_challenge_method=S256` 和對應的 `code_challenge`，換碼時送出原始 `code_verifier`。互動式機密 Client 預設用 `client_secret_basic`。若需在 Token 端點用表單傳送密鑰，將 `tokenEndpointAuthMethod` 設為 `client_secret_post`。每次只用登記的方式，內省與撤銷仍使用 Basic。禁止記錄表單密鑰。
+
+預設逐次確認同意。非 MCP 的互動式 Client 可啟用 `reuseConsent`。此後 `prompt=none` 只會沿用相同 Session、帳號、Client 版本、owner 權限、MFA 狀態、回呼及相同 Scope 順序的有效同意。收到 `login_required` 或 `consent_required` 時請重新啟動互動流程。撤銷原同意後，OP 會拒絕衍生授權。需要即時撤權的資源端應使用內省。
+
+登出時一律要求同一個 Session 確認。未帶 `id_token_hint` 時請省略 `post_logout_redirect_uri`。本機登出成功時 HTML 顯示 `signed-out`，JSON 介面回傳 HTTP 204。自訂 `InteractionUI` 需支援這個無表單步驟。
+
+`expiresAt` 是同意可沿用的截止時間（Unix 秒），0 表示不可沿用。`prompt=consent` 仍需使用者確認。登出可覆寫 `signed-out.html`，提示不存在時禁止返回 RP。詳見 [跨節點驗收](compatibility_test.go)。
+
 ## 管理 API
 
 視需要把 `Server.Admin(origin, session)` 的 Handler 掛載到 `/t/{tenant}/api/v1/oidc-admin/`。Host 必須在 `AdminSession` 驗證獨立管理 Session、MFA、寫入請求的 CSRF，回傳已綁定該租戶管理使用者的情境。寫入另需同源 `Origin` 與 `application/json`。未掛載時該路徑回 404。

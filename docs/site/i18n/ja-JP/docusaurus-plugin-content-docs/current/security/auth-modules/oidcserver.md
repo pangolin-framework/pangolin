@@ -33,6 +33,14 @@ go -C modules/oidcserver test -count=1 -v ./...
 3. ログインフォームだけを変更する場合は `interactionui.Module.Overrides` に `login.html` を渡します。すべての画面を変更する場合は `PostConfigure` で `ReplaceContract` を呼び、`InteractionUI` を差し替えます。サーバーが渡すフォームの送信先と `csrf` フィールドを維持してください。実行例は `interactionui/ui_test.go` にあります。
 4. 管理 API が必要な場合は `Server.Admin` を `/t/{tenant}/api/v1/oidc-admin/` に登録します。ホスト側で独立した管理セッションと MFA を確認し、書き込み時には CSRF も検証します。権限は `GET capabilities` で確認できます。管理画面は含まれていません。
 
+## クライアント認証、同意、ログアウトの設定
+
+すべての認可コードフローで `code_challenge_method=S256` と対応する `code_challenge` を送り、コード交換時に元の `code_verifier` を渡します。対話型の機密クライアントの既定値は `client_secret_basic` です。トークンエンドポイントでフォームを使う場合は `tokenEndpointAuthMethod` に `client_secret_post` を指定し、登録した方式だけを使います。イントロスペクションと失効には引き続き Basic を使います。フォームの秘密情報はログに残さないでください。
+
+既定では毎回同意を求めます。MCP 以外の対話型クライアントで `reuseConsent` を有効にすると、`prompt=none` でセッション、アカウント、クライアントの版、所有者の権限、MFA 状態、リダイレクト URI、スコープの順序が一致する有効な同意を再利用できます。`login_required` または `consent_required` の場合は対話を再開します。元の同意を取り消すと OP は派生した認可も拒否します。即時失効が必要な場合はイントロスペクションを使います。
+
+ログアウトには同じセッションでの確認が必要です。`id_token_hint` がなければ `post_logout_redirect_uri` は省略します。ローカルで完了すると HTML ではフォームのない `signed-out` を表示し、JSON では HTTP 204 を返します。独自の `InteractionUI` でもこの画面を実装してください。
+
 ## ログイン状態の再利用と MCP サービスの保護
 
 `SessionResolver` でホストの Identity セッションを渡せます。OP はテナント、認証時刻、MFA ポリシーを確認してから同意画面に進みます。`AuthenticationProvider` でパスワードと `upstreamoidc.Method` を併用できます。外部プロバイダーには `{issuer}/external/callback` を登録し、ローカルアカウントを事前に連携します。構成例は `bridge_test.go` を参照してください。

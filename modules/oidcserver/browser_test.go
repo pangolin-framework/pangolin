@@ -32,7 +32,7 @@ func webFixture(t *testing.T, issuer, tenant string) op.Config {
 }
 
 // The external suite reaches the real OP handler in an isolated test network.
-// No management route is exposed. Only the optional Basic suite seeds a client.
+// No management route is exposed. Only the optional Basic suite seeds clients.
 func TestDiscoveryFixture(t *testing.T) {
 	if os.Getenv("OIDC_DISCOVERY_FIXTURE") != "1" {
 		return
@@ -43,9 +43,12 @@ func TestDiscoveryFixture(t *testing.T) {
 	s := must(op.New(t.Context(), cfg))
 	if path := os.Getenv("OIDC_BASIC_SECRET_FILE"); path != "" {
 		must(cfg.Identity.(*identity.Service).Register(t.Context(), identity.RegisterRequest{TenantID: cfg.Tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
-		secret := createRP(t, s, cfg.Issuer, cfg.Tenant, "demo", "https://localhost.emobix.co.uk:8443/test/a/pangolingate/callback")
+		const callback = "https://localhost.emobix.co.uk:8443/test/a/pangolingate/callback"
+		secret := createRP(t, s, cfg.Issuer, cfg.Tenant, "demo", callback, func(c *op.Client) { c.ReuseConsent = true })
 		ok(os.WriteFile(path, []byte(secret), 0600))
-		second := createRP(t, s, cfg.Issuer, cfg.Tenant, "other", "https://localhost.emobix.co.uk:8443/test/a/pangolingate/callback")
+		third := createRP(t, s, cfg.Issuer, cfg.Tenant, "formclient", callback, func(c *op.Client) { c.TokenEndpointAuthMethod = "client_secret_post" })
+		ok(os.WriteFile(path+"3", []byte(third), 0600))
+		second := createRP(t, s, cfg.Issuer, cfg.Tenant, "other", callback)
 		ok(os.WriteFile(path+"2", []byte(second), 0600))
 	}
 	server := &http.Server{Addr: ":3000", Handler: s, ReadHeaderTimeout: 5 * time.Second}

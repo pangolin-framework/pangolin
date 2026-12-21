@@ -25,6 +25,15 @@ try {
       const target='https://'+name+'.example.org/cb';
       const start=f.issuer+'/authorize?'+new URLSearchParams({client_id:name,redirect_uri:target,response_type:'code',scope:'openid',state:'state-'+name,code_challenge:f.challenge,code_challenge_method:'S256'});
       let cb;
+      if(name==='one'&&f.mode!=='headless'){
+        const wrong=new URL(start);
+        wrong.searchParams.set('redirect_uri',target+'/unregistered');
+        const refused=await page.goto(wrong.href);
+        assert.equal(refused.status(),400);
+        assert.equal(new URL(page.url()).origin,origin);
+        assert.match(await page.locator('main h2').innerText(),/無法完成要求/);
+        assert.equal(await page.locator('form').count(),0);
+      }
       if(f.mode==='headless'){
         let step=await (await api.get(start,{headers})).json();
         if(name==='one'){
@@ -80,9 +89,14 @@ try {
         const refused=new URL(page.url());
         assert.equal(refused.searchParams.get('error'),'access_denied');
         assert.equal(refused.searchParams.has('code'),false);
-        await page.goto(f.issuer+'/logout?id_token_hint='+encodeURIComponent(data.id_token));
+        await page.goto(f.issuer+'/logout'+(f.management?'?id_token_hint='+encodeURIComponent(data.id_token):'?state=local'));
+        await page.locator('[value=logout]').waitFor();
         const [reply]=await Promise.all([page.waitForResponse(r=>r.request().method()==='POST'),page.locator('[value=logout]').click()]);
-        assert.equal(reply.status(),204);
+        assert.equal(reply.status(),200);
+        await page.locator('form').waitFor({state:'detached',timeout:5000});
+        await page.locator('main h2').waitFor();
+        assert.equal(await page.locator('form').count(),0);
+        assert.ok(page.url().startsWith(f.issuer+'/logout/'));
       }
     }
     console.log('PASS',f.mode,f.management?'with admin':'no admin');
