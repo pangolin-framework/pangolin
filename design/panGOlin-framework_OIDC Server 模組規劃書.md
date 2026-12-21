@@ -2,9 +2,9 @@
 
 | 項目 | 決議 |
 |---|---|
-| 文件狀態 | In progress。見[目前實作與測試範圍](../docs/evidence/oidcserver-implementation.md)。首版管理功能以 API 交付，`pangolin-console` 管理後台列入[後續規劃](../ROADMAP.md#pangolin-console-管理後台)，版本未定 |
+| 文件狀態 | In progress。見[目前實作與測試範圍](../docs/evidence/oidcserver-implementation.md)。首版管理功能以 API 交付，`pangolin-ui` 管理後台列入[後續規劃](../ROADMAP.md#pangolin-ui-管理後台)，版本未定 |
 | 目標 | 應用可透過選配模組成為 OpenID Provider（OP）與 OAuth 2.0 Authorization Server（AS），讓多個應用共用同一租戶的登入 |
-| 已確認選型 | `github.com/luikyv/go-oidc v0.25.0`、每 Tenant 獨立 Issuer、Go `html/template` 登入互動頁與獨立 `InteractionUI` DI 契約。後續管理後台採 Vue 3 與獨立 `AdminUI` DI 契約 |
+| 已確認選型 | `github.com/luikyv/go-oidc v0.25.0`、每 Tenant 獨立 Issuer、獨立倉庫 `pangolin-ui` 的 Go `html/template` 登入互動頁與獨立 `InteractionUI` DI 契約。後續管理後台採 Vue 3 與獨立 `AdminUI` DI 契約 |
 | 評估基線 | [VERSION](../VERSION) 為 `0.9.0-dev`。初測 `1cad79b`，合併 develop `c0def49` 後以 `e594452` 補驗交易與值物件。未指定發行版或日期 |
 | 驗證來源 | [實測紀錄與重現方法](../docs/evidence/oidcserver-feasibility.md)，含三庫雙程序、Nested 復原、稽核與 Outbox 故障、提交結果對帳、五種值物件、兩個 Go 版本、官方 Config OP、登出公告、雙 UI 裝配、瀏覽器測試、獨立倉庫本機 CI、Release Artifact、模組封裝與乾淨安裝 |
 
@@ -14,7 +14,7 @@
 
 | 首次交付 | 支援範圍 |
 |---|---|
-| 使用者登入 | Authorization Code、強制 PKCE S256、公開與機密 Client、SSO、MFA 銜接、同意與拒絕、RP-Initiated Logout。登入呈現、Session 取得與登入方式可分別經 DI 替換 |
+| 使用者登入 | Authorization Code、PKCE S256（公開與 MCP Client 必須使用，其他機密 Client 建議使用）、SSO、MFA 銜接、同意與拒絕、RP-Initiated Logout。登入呈現、Session 取得與登入方式可分別經 DI 替換 |
 | MCP 與 DCR | 兩項均在本次實作，預設關閉，可獨立啟用。MCP 提供 HTTP 授權及受保護資源探索，DCR 提供受限的公開 Client 註冊。詳見 §4.1.5 |
 | 服務授權 | 機密 Client 的 Client Credentials，獨立 Service Principal、API audience 和 Scope 上限 |
 | 協定 | Discovery、JWKS、Token、UserInfo、Refresh Token 輪替及家族撤銷、Introspection、Revocation |
@@ -36,11 +36,12 @@
 | 擁有者 | 責任與相依 |
 |---|---|
 | oidcserver 根模組 | 編譯期註冊、Root DI、組態驗證及生命週期。明示相依公開契約擁有者 |
+| identityadapter | 由宿主注入既有 Identity Service 和同一份組態，轉換 OP 的 Session、登入與撤銷契約。既有模組不依賴 OP |
 | application／domain | §3 的值物件、Client、互動、授權、撤回與到期規則。以小型 Port 存取 Identity、權限、Claims、金鑰及持久層，公開 API 不出現第三方型別 |
 | protocol | 唯一接觸 go-oidc 的 Adapter。持有每個 Issuer 的不可變設定，轉換 AuthManager、GrantManager、RefreshTokenManager、LogoutManager、Claims 和 JTI 回呼 |
-| database | 依據 [database](../persistence/database/README.md) 與 UOW 組裝 EntityMeta、Repository、三套遷移與並發條件更新。只讀寫本模組資料 |
+| database | 依據 [database](../persistence/database/README.md) 與 UOW 組裝 EntityMeta、Repository、三套遷移與並發條件更新。只寫本模組資料。選配的 CatalogMembership 透過目前 UOW 唯讀查詢中立 Scope 目錄版本 |
 | HTTP／互動流程 | 明確路由白名單、互動狀態機銜接、同源表單與 Headless JSON、Cookie、CSRF、大小及期限限制、回應緩衝、敏感資料遮罩 |
-| interactionui | 可選的 Root 模組，擁有 `InteractionUI` 契約、內建 Go 模板、品牌與覆寫層。只將伺服器核准的當前步驟轉成 HTML，與 adminui 無相依 |
+| interactionui | 框架只保留 `InteractionUI`、顯示資料與選配樣式、導覽契約。獨立倉庫 `pangolin-ui/modules/oidcserver` 的 `oidcui` 提供模板、晨光藍砂樣式與覆寫層 |
 | adminapi | 獨立的管理 HTTP 入口，透過 Application 執行查詢與命令，負責版本化 DTO、Problem Details 與操作結果。無前端相依 |
 | adminui（後續） | 可選的 Root 模組，直接相依 adminapi，擁有 `AdminUI` 契約、預設前端資產與受保護的頁面掛載。自訂模組只須直接相依 adminui 即可替換資產 |
 
@@ -57,7 +58,7 @@
 | Issuer 下的路徑 | 方法 | 授權與行為 |
 |---|---|---|
 | `/.well-known/openid-configuration`、`/jwks` | GET | 公開。只公告啟用的能力，JWKS 僅含公開金鑰 |
-| `/authorize` | GET、POST | 檢查 Client、redirect URI、response type、Scopes、S256，啟動互動 |
+| `/authorize` | GET、POST | 檢查 Client、redirect URI、response type、Scopes 及適用的 PKCE 條件，啟動互動 |
 | `/authorize/{interaction}` | POST | 受瀏覽器綁定、期限與 CSRF 保護的互動續行。拒絕任意 GET 完成授權 |
 | `/external/callback` | GET | 只消耗已綁定的上游回呼，取得本機 Session 後續行同意步驟 |
 | `/register` | POST | 僅在啟用 DCR 時提供，依 §4.1.5 受理公開 Client |
@@ -141,7 +142,7 @@ type InteractionUI interface {
 
 | 分工 | 責任 |
 |---|---|
-| Host 組裝 | 在有 HTML 的組裝中，頁面掛載方直接相依 `interactionui`。Configure 以 `module.AddAndExportSingleton[InteractionUI]` 註冊預設實作。自訂模組直接相依契約擁有者，在 PostConfigure 以 `ReplaceContract(module.Contract[InteractionUI](), NewPortalLogin, "企業登入頁", module.Singleton())` 明示替換 |
+| Host 組裝 | `oidcserver.Module` 在 Configure 註冊 JSON 預設。提供 HTML 時另註冊 `oidcui.Module` 或自訂模組，直接相依 `oidcserver.Module`，在 PostConfigure 以 `ReplaceContract(module.Contract[InteractionUI](), NewPortalLogin, "企業登入頁", module.Singleton())` 明示替換 |
 | 啟動與生命週期 | Seal 後在 Start 以 `module.Resolve[InteractionUI]` 解析。檢查品牌、模板與必要步驟，失敗阻止 Ready。Singleton 只保留可並行讀取的已解析模板與靜態設定。每次 Render 使用獨立資料與緩衝，不保留請求 context |
 | 伺服器 | 驗證租戶、瀏覽器綁定、來源、CSRF、當前步驟與允許動作。產生同源提交路徑、一次性表單證明及顯示欄位。負責呼叫 Identity、決定下一步、處理錯誤與輸出 Cookie、回呼或 JSON |
 | 呈現實作 | 只接收必要的品牌、顯示名稱、申請範圍、owner、允許操作及表單資料。不傳入密碼、TOTP、復原碼、原始 Session、Token、資料庫、`ResponseWriter` 或 go-oidc 型別。輸出經 §6 回應緩衝與提交門檻。呈現失敗時丟棄部分輸出 |
@@ -153,19 +154,20 @@ type InteractionUI interface {
 | 品牌設定 | 由可信租戶對照選定產品名稱、Logo 與已登錄的配色和背景樣式 | 套用內建版型。文字依輸出位置跳脫，樣式與圖檔只接受同源資產清單中的識別，禁止任意 URL、CSS 或 HTML |
 | 單頁模板 | 透過 [kernel/vfs](../kernel/vfs/README.md) 先掛內嵌模板，再掛應用的覆寫層，例如只提供 `login.html` | 僅替換指定步驟。共用外框保留表單 action 與 CSRF。未提供的步驟沿用內建內容，覆寫檔存在但無法解析或執行時拒絕啟動 |
 | 整套替換 | 應用提供自己的 `InteractionUI` 建構子 | 接手全部步驟，可選擇重用預設呈現器。Host 不再自動套用預設模板覆寫層。自訂程式受信任且須通過同一套契約驗收 |
-| Headless | 只組裝互動 HTTP 與應用服務，不載入 `interactionui` 或替換模組 | 由 Host 的同源前端承接互動，經 §4.1 的 JSON 與受保護 POST 續行。最終協定回呼由 OP 產生。後台是否啟用另依 §4.3 決定 |
+| Headless | 只組裝互動 HTTP 與應用服務，不載入 `oidcui.Module` 或替換模組 | 由 Host 的同源前端承接互動，經 §4.1 的 JSON 與受保護 POST 續行。最終協定回呼由 OP 產生。後台是否啟用另依 §4.3 決定 |
 
-先由 Host 決定是否需要 HTML，再由 DI 決定使用哪一套呈現器。內建呈現器在啟動時按固定步驟清單分別解析外框與各頁，逐頁試渲染以檢查錯誤欄位。請求中的步驟字串不得直接當作檔名。模板屬受信任的建置資產，租戶管理員只能選擇已核准的品牌，不提供上傳或執行模板的入口。整套替換與模板異動在重新部署後生效。
+先由 Host 決定是否需要 HTML，再由 DI 決定使用哪一套呈現器。`pangolin-ui` 的預設呈現器在啟動時按固定步驟清單分別解析外框與各頁，逐頁試渲染以檢查錯誤欄位。請求中的步驟字串不得直接當作檔名。模板屬受信任的建置資產，租戶管理員只能選擇已核准的品牌，不提供上傳或執行模板的入口。整套替換與模板異動在重新部署後生效。
 
 #### 4.1.3 表單、MFA 與來源檢查
 
-- **首次登入**可展開第二因素欄位，一次提交帳號、密碼及 TOTP 或復原碼，兩者不得同填。依 [Identity.Login](../modules/identity/service.go) 的實際契約，每次驗證都需要密碼。
-- **補驗**在 `ErrTOTPRequired` 時只保留短效互動及受綁定的帳號識別，更新表單證明。使用者須重新輸入密碼及一種第二因素，不能在補驗中切換帳號。禁止把密碼放入隱藏欄位、Cookie、互動記錄或日誌。補驗仍要求第二因素且無法完成時停止發行，提供安全的重新開始或既有帳號處理入口，避免無限迴圈。
+- **首次登入**只提交帳號和密碼。後端依帳號與既有政策決定是否補驗。既有 Headless 可一次提交帳號、密碼及 TOTP 或復原碼，兩種第二因素不得同填。
+- **登入補驗**由 [Identity](../modules/identity/challenge.go) 驗證帳密後發出五分鐘有效的一次性 Challenge。OP 透過 `MFAAuthenticator` 綁定原互動，補驗只提交 `code` 和當次 CSRF。驗證碼與復原碼共用同一欄。錯碼可在 Challenge 有效期限內重試。完成驗證後才建立 Session，跨步驟不得保留或重送密碼。
+- **帳號綁定**由已登入的本人從帳號設定另行發起。登入 Challenge 不能取得設定權限。OP 不提供綁定或替換驗證器的操作。呈現與互動測試均在獨立的 `pangolin-ui`。
 - **原生表單**使用 HTTPS、`Referrer-Policy: strict-origin`、嚴格 CSP 及含 `no-store` 的快取政策。受保護的續行 POST 須精確核對已設定的來源並驗證 Cookie 與一次性 CSRF。缺少、為 `null` 或不符的 Origin 均拒絕。此檢查限本機互動續行，不能套用到 RP 初次發起的授權請求。實測 `no-referrer` 會使原生表單送出 `Origin: null`，故互動頁須個別設定。管理 SPA 仍依 §4.4。參考 [Fetch 的 Origin 規則](https://fetch.spec.whatwg.org/#append-a-request-origin-header)與 [Referrer-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Referrer-Policy)。
 
 #### 4.1.4 既有 Session 與混合登入
 
-三個契約分別註冊。`interactionui.Module` 擁有 `InteractionUI`，`oidcserver.Module` 擁有 `SessionResolver`、`AuthenticationProvider`。Host 在 `PostConfigure` 以 `ReplaceContract` 分別替換，啟動時解析。直接建構與 Root DI 的組裝方式見[模組指南](../modules/oidcserver/README.md)。
+三個契約分別註冊。`oidcserver.Module` 擁有 `InteractionUI`、`SessionResolver`、`AuthenticationProvider`。Host 在 `PostConfigure` 以 `ReplaceContract` 分別替換，啟動時解析。直接建構與 Root DI 的組裝方式見[模組指南](../modules/oidcserver/README.md)。
 
 - `SessionResolver.Resolve` 預設從 OP Cookie 取得本機 Session 憑證。宿主可提供既有 Identity Session。空值代表無登入，權威查詢錯誤中止請求。OP 重驗帳號與 Session 所屬、撤權、MFA、新鮮度及 Client 目前權限。符合條件時省略重複輸密碼，仍須判斷同意。`prompt=none` 不顯示畫面。
 - `AuthenticationProvider.Methods` 依租戶和 Client 決定本機密碼及上游選項。預設支援帳密、TOTP 及復原碼。選配 `upstreamoidc.Method` 使用既有 Identity OIDC Client。現有上游介面未提供可供 OP 驗證的原始驗證時間及 MFA 證明，要求 `prompt=login`、`max_age` 或強制 MFA 時不提供該上游選項。已啟用 MFA 的帳號不能單靠外部登入取得授權。
@@ -183,14 +185,14 @@ type InteractionUI interface {
 
 ### 4.2 租戶管理後台（後續）
 
-以下保留 `pangolin-console` 的設計。管理員可直接完成新應用上線、權限調整、密鑰輪替、授權撤回與稽核查證，日常操作無須手動呼叫 API。登入互動頁與後台可分別選配。更換後台不改變 RP 的登入、同意、登出或 Discovery 行為。
+以下保留 `pangolin-ui` 管理後台的設計。管理員可直接完成新應用上線、權限調整、密鑰輪替、授權撤回與稽核查證，日常操作無須手動呼叫 API。登入互動頁與後台可分別選配。更換後台不改變 RP 的登入、同意、登出或 Discovery 行為。
 
 以接入報表系統為例，管理員選定租戶後建立互動式機密 Client，填入登入與登出回呼，勾選允許的 Audience、Scope 和 Claims。確認差異並儲存後，取得 Client ID、一次性密鑰與可複製的公開端點。應用完成登入後，管理員可從 Client 詳情找到一筆授權、檢視影響範圍、撤回並用操作識別查核稽核結果。
 
 | 導覽與頁面 | 可執行的工作 | 邊界與例外 |
 |---|---|---|
 | 總覽與接入資訊 | 固定顯示目前租戶、Issuer、公開端點、可用流程和警示。依權限提供待處理項目及詳情連結 | 各區塊獨立授權。無權看清單者也不顯示數量或名稱。查詢失敗顯示無法取得，避免誤報為零 |
-| 應用程式 | 依名稱、ID、類型、狀態搜尋及分頁。建立公開、機密互動式或機器 Client，編輯名稱、精確回呼、登出回呼、同意政策、可用 grant，停用或重新啟用 | 類型與實例建立後固定。互動式強制 S256，機器模式隱藏回呼與使用者 Claims。停用前列出受影響授權，保留歷史 |
+| 應用程式 | 依名稱、ID、類型、狀態搜尋及分頁。建立公開、機密互動式或機器 Client，編輯名稱、精確回呼、登出回呼、同意政策、可用 grant，停用或重新啟用 | 類型與實例建立後固定。公開與 MCP Client 強制 S256，機器模式隱藏回呼與使用者 Claims。停用前列出受影響授權，保留歷史 |
 | Client 憑證 | 顯示驗證方式與最近輪替資訊。機密 Client 可輪替並一次取得新 secret | 公開 Client 不提供密鑰操作。建立含憑證的 Client 也須具發行權限。新密鑰只在確認提交後顯示，離頁清除，遺失須重新輪替 |
 | Scope 與 Audience | 檢視部署允許的資源與能力，維護每個 Client 的白名單，顯示相依關係與調整前後差異 | 不可擴大部署上限或用 OAuth Scope 指定資料 owner。機器模式拒絕 `openid` 及使用者專屬能力 |
 | Claims 與角色 | 選擇核准的映射、輸出目的地與來源，預覽欄位名稱及範例值。啟用 Organization 時選擇單一已授權 owner | 預覽用合成資料。禁止輸入腳本、覆寫保留欄位、列出無權組織或跨 owner 合併角色。租戶模式不顯示組織選單 |
@@ -235,6 +237,8 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 
 #### 4.3.1 內建後台技術選型與建置
 
+> §4.3.1 至 §4.3.3 記錄原管理後台交付方案。將 UI 成品提交到框架的做法已停用。現行框架不含頁面或前端成品，所有模組的預設 UI 實作歸獨立的 `pangolin-ui`。登入頁依 §4.1.1 組裝。
+
 | 層次 | 選型 | 使用方式 |
 |---|---|---|
 | 頁面與型別 | Vue 3、TypeScript、Vue 單檔元件 | 按功能分頁。透過 `vue-tsc --noEmit` 檢查型別，表單與 API DTO 分離 |
@@ -242,7 +246,7 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 | 路由 | [Vue Router](https://router.vuejs.org/guide/essentials/history-mode.html) | History 模式，清單與詳情可直接開啟及重新整理。路由守衛只改善操作體驗 |
 | 狀態 | [Pinia](https://pinia.vuejs.org/core-concepts/) | 共用非敏感的查詢條件、清單與操作能力。切換租戶、登出或失去權限時清空。一次性密鑰只在當前畫面短暫持有 |
 | 語系 | [Vue I18n](https://vue-i18n.intlify.dev/guide/advanced/optimization) | 使用受信任的本地訊息資源，切換語系不重建授權。不得為翻譯或元件放寬 CSP |
-| 建置與交付 | [Vite](https://vite.dev/guide/build.html)、[Go embed.FS](https://pkg.go.dev/embed) | `pangolin-console` 獨立建置，框架依 §4.3.2 驗證並內嵌指定版本的成品。安裝已發行模組及部署不需 Node.js |
+| 建置與交付 | [Vite](https://vite.dev/guide/build.html)、[Go embed.FS](https://pkg.go.dev/embed) | `pangolin-ui` 獨立建置，框架依 §4.3.2 驗證並內嵌指定版本的成品。安裝已發行模組及部署不需 Node.js |
 
 同一份建置服務多個租戶路徑。Vite 設 `base: './'`，Host 在啟動時依已登錄的掛載路徑為每個租戶建立獨立首頁，於資產參照前放入唯一的同源 `<base href="/t/acme/admin/oidc/">`。透過 VFS 覆寫該首頁，其他檔案共用內嵌資產。路徑須有結尾斜線，不得採用未驗證的 Host 或請求參數。Vue Router 以 `document.baseURI` 的 pathname 初始化，API 以同一可信基底解析到 §4.4 的獨立前綴，禁止依目前詳情頁的深度推算。
 
@@ -250,21 +254,21 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 
 #### 4.3.2 獨立倉庫與跨倉庫 CI
 
-**前端由 `pangolin-console` 獨立發版，框架以 PR 選定要隨 Go 模組交付的版本。** 兩個 Git 倉庫各自管理權限、分支、測試及標籤，不使用 Git Submodule。`pangolin-console` 可容納其他管理功能，OIDC 只出現在後台交付的資產名稱與 API 契約。登入互動頁仍由 §4.1 的獨立 DI 契約管理。
+**前端由 `pangolin-ui` 獨立發版，框架以 PR 選定要隨 Go 模組交付的版本。** 兩個 Git 倉庫各自管理權限、分支、測試及標籤，不使用 Git Submodule。`pangolin-ui` 可容納其他管理功能，OIDC 只出現在後台交付的資產名稱與 API 契約。登入互動頁仍由 §4.1 的獨立 DI 契約管理。
 
 | 維護位置 | 責任與交付物 |
 |---|---|
-| `pangolin-console` | 維護 Vue 原始碼、npm 鎖檔、Vite 設定與前端測試。每個核准的前端版本發布 OIDC 專用 `pangolin-console-oidc-<tag>.zip` 與同名 `.zip.sha256` |
+| `pangolin-ui` | 維護 Vue 原始碼、npm 鎖檔、Vite 設定與前端測試。每個核准的前端版本發布 OIDC 專用 `pangolin-ui-oidc-<tag>.zip` 與同名 `.zip.sha256` |
 | 框架 `modules/oidcserver/adminui/console.lock.json` | 記錄核准的來源倉庫、前端標籤、完整提交、資產名稱、ZIP SHA-256、npm 鎖檔 SHA-256 和管理 API 主版本。前端與 Go 版本可各自演進 |
 | 同目錄的 `assets.json` | 保留 ZIP 內的原始清單，含來源、標籤、提交、資產名稱、npm 鎖檔摘要、API 主版本、相對檔名和逐檔 SHA-256。兩份 JSON 均位於公開靜態目錄之外 |
 | 同目錄的 `dist/` | 僅追蹤當版 `index.html` 與 `assets/` 下的 JS、CSS。於 `.gitattributes` 設 `-text` 保留原始位元組。Go 倉庫因此保留編譯後的資產歷史，Vue 原始碼與 Node 工具鏈由前端團隊維護 |
 
-1. **前端發布。** 由 `pangolin-console` 的 CI 對已審查的標籤提交，用固定工具鏈執行 [npm ci](https://docs.npmjs.com/cli/v10/commands/npm-ci/) `--ignore-scripts`、`npm run build`（含型別檢查）與前端測試。將 `assets.json` 和 `dist/` 封裝為 ZIP，計算完整 ZIP 的 SHA-256，隨該版 Release 提供下載。前端 CI 不寫入 Go 倉庫。
+1. **前端發布。** 由 `pangolin-ui` 的 CI 對已審查的標籤提交，用固定工具鏈執行 [npm ci](https://docs.npmjs.com/cli/v10/commands/npm-ci/) `--ignore-scripts`、`npm run build`（含型別檢查）與前端測試。將 `assets.json` 和 `dist/` 封裝為 ZIP，計算完整 ZIP 的 SHA-256，隨該版 Release 提供下載。前端 CI 不寫入 Go 倉庫。
 2. **框架選版。** 維護者在框架 PR 核對發行來源、提交及摘要，指定完整版本。從核准倉庫依標籤和檔名下載，禁止追蹤 `latest`。先核對 PR 鎖定的 ZIP 摘要與校驗檔，再檢查清單。若只信任同一下載位置提供的校驗檔，無法核對審查時選定的成品。
 3. **驗證與匯入。** 在隔離暫存區檢查封裝大小、重複名稱、允許的路徑、來源、API 主版本、完整檔案集合及逐檔摘要。取得失敗、路徑越界、多檔、缺檔或內容不符均中止。通過後整批替換 `dist/`，連同清單和鎖檔一起提交。回退時一起還原，已發行的 Go 版本以新版本修正。
 4. **框架 CI。** 資產更新 PR 和正式發布候選提交須以唯讀工作重新下載指定 Release，對照鎖檔、清單和 Git 追蹤的實際內容。驗證工作不得自動提交或使用舊檔掩蓋下載失敗。一般 Go 編譯、安裝與啟動直接使用隨附資產，不連線到前端倉庫。
 
-**遠端驗收尚未完成。** 已確認 `pangolin-console` 尚未建庫。[本機演練](../docs/evidence/oidcserver-feasibility.md)已通過兩個獨立倉庫、HTTP 取件、升版及回退。實際 GitHub Actions 仍須在目標倉庫驗證發布、下載和拒絕存取。GitHub 的 [工作流程權杖](https://docs.github.com/en/actions/concepts/security/github_token)限於所在倉庫。公開資產可匿名讀取。私有倉庫須另授予前端倉庫的 [Contents 讀取權限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。不得向未受信任的 PR 程式碼提供該憑證。
+**遠端驗收尚未完成。** 本機已建立 `pangolin-ui`，未設定遠端。[本機演練](../docs/evidence/oidcserver-feasibility.md)已通過兩個獨立倉庫、HTTP 取件、升版及回退。實際 GitHub Actions 仍須在目標倉庫驗證發布、下載和拒絕存取。GitHub 的 [工作流程權杖](https://docs.github.com/en/actions/concepts/security/github_token)限於所在倉庫。公開資產可匿名讀取。私有倉庫須另授予前端倉庫的 [Contents 讀取權限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。不得向未受信任的 PR 程式碼提供該憑證。
 
 #### 4.3.3 Go Module 發布與使用者安裝
 
@@ -315,11 +319,11 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 
 - Access Token 保留 `tenant_id`。ID Token 預設省略，互動式非 MCP Client 可明確啟用 `includeTenantID`。Client 政策變更會更新 revision。既有 RP 如依賴 ID Token 的租戶欄位，升級時須先核對設定。
 - `ACRProvider` 依租戶宣告支援值，只能以經驗證的本地 Session 證據判定實際 ACR。自願性 `acr_values` 不構成驗證證據。無法符合必要 `acr` 時拒絕。兌碼與更新沿用已證明的等級，不得升級。多節點必須部署一致的 ACR 政策。
-- `UserInfoClaimsProvider` 首版只回傳型別化的 `name`。需要 Client 的 `userInfoClaims` 允許、明示 `claims.userinfo.name`、使用者同意、有效授權及當下 `claim.issue` 核准。名稱未提供或不符限制時省略，權威查詢失敗時捨棄整份回應。UserInfo 僅接受 Authorization Bearer 標頭，不接受查詢或表單 Token。兩個 Provider 預設停用，可各自透過 DI 替換。
+- `UserInfoClaimsProvider` 首版只回傳型別化的 `name`。需要 Client 的 `userInfoClaims` 允許、明示 `claims.userinfo.name`、使用者同意、有效授權及當下 `claim.issue` 核准。名稱未提供或不符限制時省略，權威查詢失敗時捨棄整份回應。UserInfo 接受 Authorization Bearer 標頭或 RFC 6750 §2.2 的 POST 表單 Token，拒絕查詢及混用。兩個 Provider 預設停用，可各自透過 DI 替換。
 
-**組織與角色。** Tenant-only 不需要 Organization。啟用組織投影時，每份委託只指向一個明確的 `(TenantID, Kind, ID)`。透過 [MembershipChecker](../security/scope/contracts.go)、[授權與角色查詢](../security/policy/grants.go) 核對目前會員資格、角色來源、User deny 與治理限制。只投影該 owner 允許的資料，禁止將所有組織合併到同一枚 Token。撤銷資格或 revision 改變後，原授權失效，重新加入不能恢復原授權。
+**組織與角色。** Tenant-only 不需要 Organization。啟用組織投影時，每份委託只指向一個明確的 `(TenantID, Kind, ID)`。透過 [MembershipChecker](../security/scope/contracts.go)、[授權與角色查詢](../security/policy/grants.go) 核對目前會員資格、角色來源、User deny 與治理限制。只投影該 owner 允許的資料，禁止將所有組織合併到同一枚 Token。撤銷資格或 revision 改變後，原授權失效，重新加入不能恢復原授權。內建 Organization 經 [CatalogMembership](../modules/oidcserver/database/membership.go) 逐次查驗會員資格，使用中立目錄的 owner 版本與租戶資格版本跨節點比對。替換來源可直接實作 `scope.MembershipChecker` 並回傳穩定版本。
 
-**線上撤銷。** 使用者在授權、兌碼、Refresh、UserInfo 及 Introspection 時都要確認 Client、授權紀錄、Session、帳號、同意與相關 owner 仍有效。瀏覽器端沿用 [VerifySession](../modules/identity/service.go)。後端兌換沒有 Cookie，須由 Identity 新增依 Session ID、帳號與租戶查核狀態的唯讀公開 Port，共用帳號 revision、絕對期限與動態閒置政策。不得保存原始 Session Token、直接讀 Identity 表或透過背景換票延長閒置時間。
+**線上撤銷。** 使用者在授權、兌碼、Refresh、UserInfo 及 Introspection 時都要確認 Client、授權紀錄、Session、帳號、同意與相關 owner 仍有效。瀏覽器端沿用 [VerifySession](../modules/identity/service.go)。後端兌換沒有 Cookie，由 OP 的 [Identity Adapter](../modules/oidcserver/identityadapter/adapter.go) 使用既有公開方法 `ListSessions` 和 `GetAccount`，逐筆比對租戶、帳號與 Session ID，檢查撤銷、帳號 revision、絕對期限與動態閒置政策。不得保存原始 Session Token、直接讀 Identity 表或透過背景換票延長閒置時間。
 
 - 撤銷已提交後，新操作依權威狀態拒絕。已取得 admission 的短操作依框架快照規則完成。撤銷來源故障不得降級為允許。
 - 線上 API 需要立即撤權時，每次操作查 grant 或使用經授權的 Introspection。無效或不可揭露的憑證回 `active=false`，呼叫者驗證失敗另行拒絕。撤銷未知 Token 回成功且不揭露存在性。撤銷 JWT Access Token 時使用 `WithTokenRevocationRevokeGrantOnAccessToken`。
@@ -390,14 +394,14 @@ SQL 儲存點無法復原共用指標。每個操作持有獨立的 go-oidc Gran
 
 ### 首版登入與管理入口驗收
 
-1. 將登入內建、單頁覆寫、整套替換、Headless 分別搭配僅開管理 API 及關閉管理入口，共 8 組。驗證啟停、協定回呼與錯誤一致。登入模板缺漏、非法品牌、無效替換與依賴循環必須在 Ready 前失敗。
-2. 關閉 JavaScript，以瀏覽器驗證帳密登入、首次連同第二因素送驗、補驗、復原碼、同意或拒絕、登出與失效頁。加入第二因素重放、中途換帳號、錯誤來源、空來源、CSRF、跨租戶 Cookie、過期互動與 HTML 注入反例。以 Headless 重跑相同狀態轉換。
+1. 將預設登入頁、單頁覆寫、整套替換、Headless 分別搭配僅開管理 API 及關閉管理入口，共 8 組。驗證啟停、協定回呼與錯誤一致。登入模板缺漏、非法品牌、無效替換與依賴循環必須在 Ready 前失敗。
+2. 關閉 JavaScript，以瀏覽器驗證一般帳密登入、後端要求的補驗、復原碼、同意或拒絕、登出與失效頁。另驗 Headless 首次連同第二因素送驗。加入第二因素重放、中途換帳號、錯誤來源、空來源、CSRF、跨租戶 Cookie、過期互動與 HTML 注入反例。以 Headless 重跑相同狀態轉換。
 3. 同一程序並行使用不同品牌及租戶。核對 Logo、背景、主色、名稱、所有步驟的欄位、語系與表單目標。單頁替換不得污染其他步驟或租戶。操作中取消、模板輸出失敗與超限時，不得洩漏部分回應。
 4. 直接呼叫管理 API，驗證 Client 建立、輪替、停用、授權撤銷與稽核。涵蓋權限分級、跨租戶拒絕、撤權、過期 revision、必要稽核失敗及 §4.4 兩種提交結果不明的對帳。三庫獨立核對寫入結果，對帳不得再次交付密鑰。
 
 ### 管理後台驗收（後續）
 
-隨 `pangolin-console` 驗收 §4.2 全部頁面、§4.3 的資產與 DI 契約、自訂範例及下列案例。將四種登入組裝分別搭配內建後台、替換後台、僅管理 API，共 12 組，另測關閉管理入口。逐組確認兩個 DI 契約互不影響，登入與 OP 協定行為一致。
+隨 `pangolin-ui` 驗收 §4.2 全部頁面、§4.3 的資產與 DI 契約、自訂範例及下列案例。將四種登入組裝分別搭配內建後台、替換後台、僅管理 API，共 12 組，另測關閉管理入口。逐組確認兩個 DI 契約互不影響，登入與 OP 協定行為一致。
 
 1. 以兩套可辨識的前端建置產物跑同一條瀏覽器流程。建立 Client、設定回呼與授權上限、取得一次性密鑰、以獨立 RP 登入、檢視同意、撤銷、核對 Introspection 與稽核。另測機器 Client、輪替、停用與重啟，三庫以獨立連線核對結果。
 2. 使用唯讀、可編輯、可輪替及稽核人員的不同權限組合，檢查頁面、按鈕、直接 API 呼叫與回傳欄位。涵蓋跨租戶同名 Client、組織切換、讀取後撤權、偽造 owner、過期 Session、CSRF、跳過確認與稽核來源故障。
@@ -419,7 +423,7 @@ SQL 儲存點無法復原共用指標。每個操作持有獨立的 go-oidc Gran
 | 金鑰緊急撤回、JWKS 暫時不可達 | 驗證端遵守有界快取與拒絕政策，分開記錄新抓取及快取中的驗證結果 |
 | 關閉節點、重啟、清理與兌換競爭 | 已提交的撤銷和防重放歷史不遺失，過期互動不復活，其他租戶正常運作 |
 
-正式 Gate 使用 [tests/quality/standard.json](../tests/quality/standard.json) 的原始門檻，整體 ≥92%、框架各 production package ≥90%。對產品組裝重跑 [OpenID Conformance Suite](https://openid.net/certification/about-conformance-suite/) 的 Config OP、適用的 Basic OP 與 RP-Initiated Logout。記錄每一模組結果及不適用理由，不能靠放寬 S256 或啟用範圍外功能換取通過。通過測試與取得 OpenID 認證須分開聲明。
+正式 Gate 使用 [tests/quality/standard.json](../tests/quality/standard.json) 的原始門檻，整體 ≥92%、框架各 production package ≥90%。對產品組裝重跑 [OpenID Conformance Suite](https://openid.net/certification/about-conformance-suite/) 的 Config OP、適用的 Basic OP 與 RP-Initiated Logout。記錄每一模組結果及不適用理由，使用原版測試套件，按 Client 類型驗證 PKCE。通過測試與取得 OpenID 認證須分開聲明。
 
 ### 協定依據
 

@@ -77,6 +77,19 @@ func clientIP(r *http.Request) string {
 
 // NewHandler builds the identity HTTP handler with AdminSecurityHeadersConfig.
 func NewHandler(opts Options) (http.Handler, error) {
+	return newHandler(opts, nil)
+}
+
+// NewHandlerWithMFA enables challenges on POST /auth/login and adds POST /auth/login/mfa.
+// Clients that already supply both factors can still log in with one request.
+func NewHandlerWithMFA(opts Options, challenges modid.MFAChallengeStore) (http.Handler, error) {
+	if challenges == nil {
+		return nil, modid.ErrInvalid
+	}
+	return newHandler(opts, challenges)
+}
+
+func newHandler(opts Options, challenges modid.MFAChallengeStore) (http.Handler, error) {
 	if opts.Service == nil {
 		return nil, modid.ErrInvalid
 	}
@@ -160,9 +173,20 @@ func NewHandler(opts Options) (http.Handler, error) {
 			writeError(w, err)
 			return
 		}
-		req.ClientIP = clientIP(r)
-		req.UserAgent = r.UserAgent()
-		tokens, err := opts.Service.Login(r.Context(), req)
+		req.ClientIP, req.UserAgent = clientIP(r), r.UserAgent()
+		var tokens modid.AuthTokens
+		var err error
+		if challenges != nil && req.TOTPCode == "" && req.RecoveryCode == "" {
+			var challenge string
+			tokens, challenge, err = opts.Service.BeginLogin(r.Context(), req, challenges)
+			if err == nil && challenge != "" {
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusAccepted, map[string]any{"mfaRequired": true, "challenge": challenge})
+				return
+			}
+		} else {
+			tokens, err = opts.Service.Login(r.Context(), req)
+		}
 		if err != nil {
 			writeError(w, err)
 			return
@@ -170,6 +194,22 @@ func NewHandler(opts Options) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, tokens)
 	})
 
+	if challenges != nil {
+		mux.HandleFunc("POST /auth/login/mfa", func(w http.ResponseWriter, r *http.Request) {
+			var req modid.MFARequest
+			if err := decode(r, &req); err != nil {
+				writeError(w, err)
+				return
+			}
+			req.ClientIP, req.UserAgent = clientIP(r), r.UserAgent()
+			tokens, err := opts.Service.CompleteLogin(r.Context(), req, challenges)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, tokens)
+		})
+	}
 	mux.HandleFunc("POST /auth/refresh", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			RefreshToken string `json:"refresh_token"`

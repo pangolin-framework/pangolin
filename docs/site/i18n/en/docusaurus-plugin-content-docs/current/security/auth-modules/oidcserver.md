@@ -28,14 +28,16 @@ go -C modules/oidcserver test -count=1 -v ./...
 
 ## Mount the provider and customize login
 
+Set `Config.Identity` to `identityadapter.New(svc, cfg)` using the existing Identity service and the same configuration used to create it. A custom provider can implement `oidcserver.Identity` directly. External-only providers can omit `PasswordAuthenticator`. For the built-in Organization provider, use `database.CatalogMembership` across nodes.
+
 1. Configure [Identity](accounts.md), KeyRing, audit and the unit of work. Apply the module migrations. Assign each tenant a fixed `https://host/t/{tenant}` issuer and enforce permissions through `Config.Authorize`.
-2. Register `oidcserver.Module` and `interactionui.Module` together. After startup, mount `Server(tenant)` under its tenant path. Check the issuer at `/t/{tenant}/.well-known/openid-configuration`.
-3. To customize the login form, supply `login.html` through `interactionui.Module.Overrides`. To replace all pages, call `ReplaceContract` for `InteractionUI` in `PostConfigure`. Preserve the form action and `csrf` field supplied by the server. See `interactionui/ui_test.go` for a runnable example.
+2. Register `oidcserver.Module` alone for JSON interactions. For HTML pages, also register `oidcui.Module` from the separate `pangolin-ui/modules/oidcserver` project. After startup, mount `Server(tenant)` under its tenant path. Check the issuer at `/t/{tenant}/.well-known/openid-configuration`.
+3. To customize the login form, supply `login.html` through `oidcui.Module.Overrides`. To replace all pages, call `ReplaceContract` for `InteractionUI` in `PostConfigure`. Preserve the form action and `csrf` field supplied by the server. See `pangolin-ui/modules/oidcserver/ui_test.go` for a runnable example.
 4. Optionally mount `Server.Admin` at `/t/{tenant}/api/v1/oidc-admin/`. The host must verify a separate administrator session, MFA and CSRF for writes. Start with `GET capabilities` to check permissions. No administration pages are included.
 
 ## Configure client authentication, consent and logout
 
-Every code flow requires `code_challenge_method=S256` and a matching `code_challenge` at authorization. Send the original `code_verifier` at exchange. Interactive confidential clients default to `client_secret_basic`. For form credentials at the token endpoint, set `tokenEndpointAuthMethod` to `client_secret_post`. Use only the registered method. Introspection and revocation still use Basic. Keep secrets out of form logs.
+Public and MCP clients must use PKCE. Other confidential clients should use it. For PKCE, send `code_challenge_method=S256` and a matching `code_challenge` at authorization. Send the original `code_verifier` at exchange. Interactive confidential clients default to `client_secret_basic`. For form credentials at the token endpoint, set `tokenEndpointAuthMethod` to `client_secret_post`. Use only the registered method. Introspection and revocation still use Basic. Keep secrets out of form logs.
 
 Consent is interactive by default. Interactive clients outside MCP can enable `reuseConsent`. With `prompt=none`, an active approval must match the session, account, client revision, owner permissions, MFA status, redirect URI and ordered scopes. Restart interactively on `login_required` or `consent_required`. Revoking the original consent invalidates derived grants at the OP. Use introspection when resource servers need immediate revocation.
 
@@ -48,7 +50,7 @@ Before upgrading, check whether existing RPs read `tenant_id` from ID tokens. It
 In Root DI, replace `ACRProvider` and `UserInfoClaimsProvider` independently with `ReplaceContract` in `PostConfigure`. When calling `New` directly, set `Config.ACR` and `Config.UserInfo` instead. Both default to no additional data.
 
 - Derive ACR from a verified session. Deploy consistent supported values across nodes. Never echo `acr_values` or guess upstream assurance. An unmet essential `acr` fails authorization.
-- For a name, enable `["name"]` in the client's `userInfoClaims`. Send `{"userinfo":{"name":{"essential":true}}}` in the authorization request's `claims` parameter. After consent, use the `Authorization: Bearer` header at UserInfo. The OP rechecks the grant and `claim.issue`. Tokens in the query or form are rejected.
+- For a name, enable `["name"]` in the client's `userInfoClaims`. Send `{"userinfo":{"name":{"essential":true}}}` in the authorization request's `claims` parameter. After consent, use the `Authorization: Bearer` header at UserInfo. The OP rechecks the grant and `claim.issue`. You can also send `access_token` in an `application/x-www-form-urlencoded` POST body. Use one method per request and keep tokens out of URLs.
 
 Custom consent pages should describe disclosures from `View.IncludeTenantID` and `View.UserInfoClaims`. Use `View.LogoutError` to select a fixed message without exposing tokens or redirect URIs.
 
@@ -60,7 +62,7 @@ MCP and DCR are independently opt-in. Configure the resource URL and scopes in `
 
 ## Configure the sign-in page, audit access and cleanup
 
-Set `Language` (`zh-Hant`, `en`, `ja`), `Palette` (`forest`, `ocean`, `plum`) and `Background` (`plain`, `mist`) in `Config.Brand` for each tenant. If `Logo` is `portal`, serve `/oidc-brand/portal.svg` on the same origin. Keep the `{issuer}/login.css` route available.
+The default pages use the Dawn palette (`dawn`) and the `mist` background. Set `Language` (`zh-Hant`, `en`, `ja`), `Palette` (`dawn`) and `Background` (`plain`, `mist`) in `Config.Brand` for each tenant. If `Logo` is `portal`, serve `/oidc-brand/portal.svg` on the same origin. Keep the `{issuer}/login.css` route available.
 
 `oidcserver.AdminOpenAPI()` returns the management API contract as OpenAPI 3.0.3 JSON. To query audit events, apply `audit.MigrationsFor` followed by `audit.ChainMigrationsFor`. Pass the manager from `audit.NewManager` to `Config.AuditReader`. Use an admin session with `audit.read` to call `GET audit?action=oidc.login`. Without a reader, this endpoint returns 404.
 

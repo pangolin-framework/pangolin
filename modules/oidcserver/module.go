@@ -2,21 +2,29 @@ package oidcserver
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 )
 
 // Module constructs the tenant handlers after Root DI has sealed the UI
-// contract. Use New with a nil UI for JSON-only hosts.
+// contract. Without a renderer replacement, interactions use JSON.
 type Module struct {
 	Tenants []Config
 	servers map[string]*Server
 }
 
-func (*Module) DependsOn() []module.Ref { return []module.Ref{module.Of[interactionui.Module]()} }
+type headless struct{}
+
+func (*headless) Render(_ context.Context, v interactionui.View) ([]byte, error) {
+	return json.Marshal(v)
+}
 
 func (*Module) Configure(b module.RootBuilder) error {
+	if e := module.AddAndExportSingleton[interactionui.InteractionUI](b.Services(), func() *headless { return &headless{} }); e != nil {
+		return e
+	}
 	if e := module.AddAndExportSingleton[SessionResolver](b.Services(), func() *OPSession { return &OPSession{} }); e != nil {
 		return e
 	}
@@ -59,7 +67,9 @@ func (m *Module) Start(ctx context.Context, r module.Runtime) error {
 			return invalid
 		}
 		cfg.ACR, cfg.UserInfo = acr, profile
-		cfg.UI = renderer
+		if _, jsonOnly := renderer.(*headless); !jsonOnly {
+			cfg.UI = renderer
+		}
 		cfg.Sessions, cfg.Authentication = sessions, auth
 		s, e := New(ctx, cfg)
 		if e != nil {

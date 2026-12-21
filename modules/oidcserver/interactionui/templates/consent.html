@@ -1,9 +1,0 @@
-<h2>{{if eq .Brand.Language "en"}}Allow {{.Client}} to access your data?{{else if eq .Brand.Language "ja"}}{{.Client}} にアクセスを許可しますか？{{else}}允許 {{.Client}} 存取您的資料嗎？{{end}}</h2>
-<p>{{if eq .Brand.Language "en"}}Account {{.Account}}, returning to {{.RedirectHost}}.{{else if eq .Brand.Language "ja"}}アカウント {{.Account}}、戻り先 {{.RedirectHost}}。{{else}}目前帳號為 {{.Account}}，核准後將返回 {{.RedirectHost}}。{{end}}</p>
-{{if .Owner}}<p>{{.Text "資源擁有者" "Resource owner" "リソース所有者"}} {{.Owner}}</p>{{end}}
-{{if .Resource}}<p>{{.Text "目標資源為" "Target resource" "対象リソース"}} {{.Resource}}</p>{{end}}
-<p>{{.Text "申請的權限為" "Requested permissions" "要求された権限"}} {{.Scopes}}</p>
-{{if .IncludeTenantID}}<p>{{.Text "ID Token 將包含租戶識別碼。" "The ID token will include your tenant ID." "ID トークンにテナント ID が含まれます。"}}</p>{{end}}
-{{if .UserInfoClaims}}<p>{{.Text "允許應用程式從 UserInfo 讀取您的姓名。" "Allow this application to read your name from UserInfo." "このアプリに UserInfo からの氏名の取得を許可します。"}}</p>{{end}}
-<button name="decision" value="deny">{{.Text "拒絕" "Deny" "拒否"}}</button>
-<button name="decision" value="allow">{{.Text "同意" "Allow" "許可"}}</button>

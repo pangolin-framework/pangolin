@@ -492,7 +492,7 @@ In progress。沿用 SEC-001／A12 和 DATA-002／A59 的交付責任，增量�
 
 ## 選配 OIDC Server（尚未指定版本）
 
-In progress。`modules/oidcserver` 與 Identity 唯讀 Session 查核負責 OP-001／OP-A01、OP-002／OP-A02、OP-003／OP-A03、OP-004／OP-A04。登入 DI 與外部回接對應 OP-005／OP-A05，MCP HTTP 授權對應 OP-006／OP-A06，DCR 對應 OP-007／OP-A07。依[規劃書 §8](panGOlin-framework_OIDC%20Server%20模組規劃書.md)累積驗收，見[開發中實測](../docs/evidence/oidcserver-implementation.md)。管理後台 `pangolin-console` 另見 [ROADMAP](../ROADMAP.md)。既有發行矩陣不代表上述案例已驗收。
+In progress。`modules/oidcserver` 與 Identity 唯讀 Session 查核負責 OP-001／OP-A01、OP-002／OP-A02、OP-003／OP-A03、OP-004／OP-A04。登入 DI 與外部回接對應 OP-005／OP-A05，MCP HTTP 授權對應 OP-006／OP-A06，DCR 對應 OP-007／OP-A07。依[規劃書 §8](panGOlin-framework_OIDC%20Server%20模組規劃書.md)累積驗收，見[開發中實測](../docs/evidence/oidcserver-implementation.md)。預設互動頁由獨立的 `pangolin-ui` 提供，管理後台另見 [ROADMAP](../ROADMAP.md)。既有發行矩陣不代表上述案例已驗收。
 
 ## 0.9 開發版的受管交易與值物件
 

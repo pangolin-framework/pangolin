@@ -1,9 +1,0 @@
-<h2>{{.Text "登入以繼續使用" "Sign in to" "ログイン先"}} {{.Client}}</h2>
-{{if .ShowPassword}}
-<p><label>{{.Text "帳號" "Account" "アカウント"}} <input name="username" autocomplete="username" required></label></p>
-<p><label>{{.Text "密碼" "Password" "パスワード"}} <input name="password" type="password" autocomplete="current-password" required></label></p>
-<p><label>{{.Text "驗證碼（如有）" "Authenticator code (if enabled)" "認証コード（設定済みの場合）"}} <input name="totp" autocomplete="one-time-code" inputmode="numeric"></label></p>
-<p><label>{{.Text "復原碼（可取代驗證碼）" "Recovery code (instead of a code)" "リカバリーコード（認証コードの代わり）"}} <input name="recovery" type="password" autocomplete="off"></label></p>
-<button>{{.Text "登入" "Sign in" "ログイン"}}</button>
-{{end}}
-{{range .Providers}}<button type="submit" formnovalidate name="provider" value="{{.ID}}">{{$.Text "使用下列服務登入" "Sign in with" "ログイン方法"}} {{.Label}}</button>{{end}}

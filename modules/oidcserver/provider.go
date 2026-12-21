@@ -23,6 +23,7 @@ import (
 // adapter is confined to one HTTP request and one root transaction.
 // Nothing in the server caches a grant, a request or an executor.
 type adapter struct {
+	factorEndpoint bool
 	*Server
 	resume                            continuation
 	route, caller, verifier, redirect string
@@ -224,6 +225,12 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 	}
 	a.verifier = r.PostForm.Get("code_verifier")
 	a.redirect = r.PostForm.Get("redirect_uri")
+	// go-oidc requires PKCE for public clients. MCP requires it for
+	// confidential clients too. Other confidential RPs may omit it.
+	var pkce []p.PKCEOption
+	if a.clients[id].Resource != "" {
+		pkce = append(pkce, p.WithPKCERequired())
+	}
 	scopes := []g.Scope{g.ScopeOpenID}
 	for _, v := range a.cfg.Scopes {
 		scopes = append(scopes, g.NewScope(v))
@@ -269,7 +276,7 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 			return nil
 		}),
 		p.WithScopes(scopes...), p.WithJTIConsumer(a.jti),
-		p.WithAuthCodeGrant(p.AuthCodeGrantConfig{Manager: a, ResponseTypes: []g.ResponseType{g.ResponseTypeCode}}, p.WithClaimsParameter(), p.WithAuthCodeLifetime(ttl.Code), p.WithIssuerResponseParameter(), p.WithAuthPolicies(login), p.WithPKCE([]g.CodeChallengeMethod{g.CodeChallengeMethodSHA256}, p.WithPKCERequired())),
+		p.WithAuthCodeGrant(p.AuthCodeGrantConfig{Manager: a, ResponseTypes: []g.ResponseType{g.ResponseTypeCode}}, p.WithClaimsParameter(), p.WithAuthCodeLifetime(ttl.Code), p.WithIssuerResponseParameter(), p.WithAuthPolicies(login), p.WithPKCE([]g.CodeChallengeMethod{g.CodeChallengeMethodSHA256}, pkce...)),
 		p.WithClientCredentialsGrant(), p.WithRefreshTokenGrant(a, p.WithRefreshTokenRotation(), p.WithRefreshTokenLifetime(ttl.Refresh)),
 		p.WithTokenIntrospection(func(_ context.Context, c *g.Client, i g.TokenInfo) bool {
 			return c.ID == i.ClientID && a.clients[c.ID].Kind != "public"
@@ -523,7 +530,16 @@ func (a *adapter) GrantByAuthCode(c context.Context, code string) (*g.Grant, err
 	if e != nil {
 		return nil, e
 	}
-	if x.AuthCode != code || x.AuthParams.RedirectURI != a.redirect || a.verifier == "" || oauth2.S256ChallengeFromVerifier(a.verifier) != x.AuthParams.CodeChallenge {
+	if x.AuthCode != code || x.AuthParams.RedirectURI != a.redirect {
+		return nil, g.ErrNotFound
+	}
+	// Check the original binding before consuming the code, including
+	// unsolicited verifiers (RFC 9700 §2.1.1).
+	if challenge := x.AuthParams.CodeChallenge; challenge != "" {
+		if a.verifier == "" || oauth2.S256ChallengeFromVerifier(a.verifier) != challenge {
+			return nil, g.ErrNotFound
+		}
+	} else if client := a.clients[x.ClientID]; a.verifier != "" || client.Kind != "confidential" || client.Resource != "" {
 		return nil, g.ErrNotFound
 	}
 	return x, nil

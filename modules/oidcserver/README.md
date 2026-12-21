@@ -1,10 +1,10 @@
 # OIDC Server（開發中）
 
-本目錄是選配的 Go 子模組。請用同一個 checkout 的框架與子模組執行，因為 `identity.Service.CheckSession` 仍在開發分支。尚未發行，不提供獨立執行檔或管理前端。外部登入用戶端位於 `modules/identity/oidc`。
+本目錄是選配的 Go 子模組。既有 Identity 與 Organization 不需要安裝此子模組。尚未發行，不提供獨立執行檔或管理前端。外部登入用戶端位於 `modules/identity/oidc`。
 
 ## 僅使用既有 JWT 的部署
 
-封閉網路或只需本機驗證的服務可繼續使用 [Identity](../identity/README.md)。維持現有 Issuer、Audience、`keyring.PurposeJWTSigning`、Session 資料和有效期政策，使用 `Service.Login`、`Service.AccessTokenVerifier()`、`Service.Refresh` 和 `Service.RevokeSession`。不需要安裝此子模組、設定 OP 金鑰、套用 OP 遷移或連到探索端點。[獨立測試](../identity/database/jwt_compat_test.go)只套用 Identity 遷移。
+封閉網路或只需本機驗證的服務可繼續使用 [Identity](../identity/README.md)。維持現有 Issuer、Audience、`keyring.PurposeJWTSigning`、Session 資料和有效期政策，使用 `Service.Login`、`Service.AccessTokenVerifier()`、`Service.Refresh` 和 `Service.RevokeSession`。不需要安裝此子模組、設定 OP 金鑰、套用 OP 遷移或連到探索端點。[獨立測試](../../tests/compatibility/jwt/jwt_compat_test.go)只套用 Identity 遷移。
 
 並存時保持原有 API 的 JWT 驗證管線。OP 使用專屬簽章用途，對使用者及服務配置獨立受眾。不要把 OP 的 ID Token 或 Access Token 當成本機 JWT，或在驗證失敗時改用另一套驗證器。原有憑證仍須符合時效、帳號及撤銷政策。
 
@@ -29,11 +29,19 @@ go -C modules/oidcserver vet ./...
 
 1. 由部署程序套用 Identity、Audit、Events 與 `database.MigrationsFor`（4940001）。設定可共用的持久 KeyRing，為每個 Tenant 準備 `oidc.<tenant>` 的 RS256 簽章金鑰與 `oidc.records.<tenant>` 的 AES-256-GCM 金鑰。保留可驗證既有 Token 的 retiring key 及可讀舊資料的加密金鑰。
 2. 每個 `Config` 固定 `Tenant`、`Issuer`（`https://host/t/{tenant}`）、產品名稱、互異的使用者與服務受眾及 Scope 清單。`openid` 自動加入。提供 Clock、Keys、Identity、UOW、Store 與 Audit。透過 `Authorize` 在當前交易內依操作與資源授權，預設拒絕。自訂 ID Token 欄位僅接受 `pg_` 前綴，`Mappings` 的解析器須重新查驗成員資格。選用的 `Append` 只能在同一交易寫 Outbox。
-3. 將 `&oidcserver.Module{Tenants: configs}` 與 `&interactionui.Module{}` 註冊到 Root，啟動後取得 `Server(tenant)`。掛載在 `/t/{tenant}/`，保留完整路徑。Host 負責 HTTPS、可信來源、逾時及限流。不要外包一層 UOW。可從 `.well-known/openid-configuration` 讀取端點。
-4. 預設 UI 使用 `html/template`。調整單一畫面可將 `fs.FS` 傳給 `interactionui.Module.Overrides`，以 `login.html`、`mfa.html`、`consent.html` 或 `logout.html` 取代對應內容，外層表單仍由框架提供。完整替換見 [PostConfigure 範例](interactionui/ui_test.go)，以 `ReplaceContract` 註冊 `InteractionUI.Render(context.Context, View)`。自訂頁必須以 POST 送至 `View.Action`，保留 `csrf` 及各步驟欄位。Renderer 是受信任的應用程式碼，不應保存請求情境或記錄憑證。
+3. 將 `&oidcserver.Module{Tenants: configs}` 註冊到 Root，預設使用 JSON 互動，啟動後取得 `Server(tenant)`。掛載在 `/t/{tenant}/`，保留完整路徑。Host 負責 HTTPS、可信來源、逾時及限流。不要外包一層 UOW。可從 `.well-known/openid-configuration` 讀取端點。
+4. 需要 HTML 時，另從獨立的 `github.com/pangolin-framework/pangolin-ui/modules/oidcserver` 匯入 `oidcui` 並一同註冊 `&oidcui.Module{}`。直接建立 Server 也可將 `oidcui.New(nil)` 成功回傳的呈現器傳給 `Config.UI`。調整單一畫面可將 `fs.FS` 傳給 `oidcui.Module.Overrides`，以 `login.html`、`mfa.html`、`consent.html` 或 `logout.html` 取代對應內容，外層表單仍由 `pangolin-ui` 提供。完整替換時改用直接相依 `oidcserver.Module` 的宿主模組，在 `PostConfigure` 以 `ReplaceContract` 註冊 `InteractionUI.Render(context.Context, View)`。自訂頁必須以 POST 送至 `View.Action`，保留 `csrf` 及各步驟欄位。Renderer 是受信任的應用程式碼，不應保存請求情境或記錄憑證。
 5. 純 JSON 互動可直接呼叫 `oidcserver.New` 並讓 `Config.UI` 為 nil，或在有 UI 時送 `Accept: application/json`。仍須保存 Cookie，使用同源 POST 與當次證明。測試的記憶體金鑰、低成本密碼設定、允許所有操作的回呼及 `X-Test` 標頭只供隔離測試。
 
 ## 宿主 Session 與外部登入
+
+在宿主組裝時，將同一個 `identity.Service` 和建立它的 `identity.Config` 傳給 [identityadapter.New](identityadapter/adapter.go)，把結果設為每個租戶的 `Config.Identity`。Adapter 沿用原時鐘、閒置期限、`TTLResolver` 及 `RequireTOTP`。瀏覽器用 `VerifySession`，背景查核用 `ListSessions` 及 `GetAccount`，不延長閒置期限。後者的查詢量隨帳號的 Session 數量增加。
+
+單一程序可使用 `identityadapter.New` 的記憶體 Challenge 儲存。跨節點請使用 `identityadapter.NewWithChallenges(svc, cfg, identityadapter.ChallengeStore{Store: db})`，其中 `db` 是同租戶的 OP Store。透過 `identity.NewServiceWithMFA` 替換第二因素驗證器，或以 `LoginMethods.MFA` 注入其他登入來源。
+
+帳號綁定由宿主已登入的帳號設定處理。OIDC 登入進入 `mfa` 時使用回應的 `action`、新 CSRF 及單一 `code` 欄。收到 `invalidFactor` 時沿用原互動並更新 CSRF。OP 不提供綁定端點。
+
+自訂來源實作 [Identity](authentication.go) 的 `VerifySession`、`CheckSession`、`RevokeSession`。本機密碼登入另由 `PasswordAuthenticator` 提供，登入結果只傳回本機 Session 憑證。
 
 `oidcserver.Module` 在 Root DI 匯出兩個登入契約，預設使用 `OPSession` 和 `LocalAuthentication`。與登入畫面分開替換，完整啟動與回呼案例見 [bridge_test.go](bridge_test.go)。
 
@@ -52,7 +60,7 @@ go -C modules/oidcserver vet ./...
 
 ## 設定 Client 認證、同意和登出
 
-所有授權碼流程都要在授權時傳送 `code_challenge_method=S256` 和對應的 `code_challenge`，換碼時送出原始 `code_verifier`。互動式機密 Client 預設用 `client_secret_basic`。若需在 Token 端點用表單傳送密鑰，將 `tokenEndpointAuthMethod` 設為 `client_secret_post`。每次只用登記的方式，內省與撤銷仍使用 Basic。禁止記錄表單密鑰。
+公開與 MCP Client 必須使用 PKCE，其他機密 Client 建議使用。使用時，授權請求傳送 `code_challenge_method=S256` 和對應的 `code_challenge`，換碼時送出原始 `code_verifier`。互動式機密 Client 預設用 `client_secret_basic`。若需在 Token 端點用表單傳送密鑰，將 `tokenEndpointAuthMethod` 設為 `client_secret_post`。每次只用登記的方式，內省與撤銷仍使用 Basic。禁止記錄表單密鑰。
 
 預設逐次確認同意。非 MCP 的互動式 Client 可啟用 `reuseConsent`。此後 `prompt=none` 只會沿用相同 Session、帳號、Client 版本、owner 權限、MFA 狀態、回呼及相同 Scope 順序的有效同意。收到 `login_required` 或 `consent_required` 時請重新啟動互動流程。撤銷原同意後，OP 會拒絕衍生授權。需要即時撤權的資源端應使用內省。
 
@@ -67,7 +75,7 @@ go -C modules/oidcserver vet ./...
 在 Root 的 `PostConfigure` 分別以 `ReplaceContract` 替換 `ACRProvider` 和 `UserInfoClaimsProvider`。直接使用 `New` 時改用 `Config.ACR`、`Config.UserInfo`。兩者預設不提供額外資料。
 
 - ACR 只能來自已驗證的 Session。所有節點應公告一致的支援值。不可照抄 `acr_values` 或推測上游驗證強度。必要的 `acr` 條件無法滿足時會拒絕授權。
-- 要讀取姓名，將 Client 的 `userInfoClaims` 設為 `["name"]`，並在授權請求的 `claims` 參數傳入 `{"userinfo":{"name":{"essential":true}}}`。經使用者同意後，以 `Authorization: Bearer` 標頭呼叫 UserInfo。OP 重新檢查授權和 `claim.issue`。查詢字串或表單中的 Token 會被拒絕。
+- 要讀取姓名，將 Client 的 `userInfoClaims` 設為 `["name"]`，並在授權請求的 `claims` 參數傳入 `{"userinfo":{"name":{"essential":true}}}`。經使用者同意後，以 `Authorization: Bearer` 標頭呼叫 UserInfo。OP 重新檢查授權和 `claim.issue`。也可使用 `application/x-www-form-urlencoded` 的 POST 表單傳送 `access_token`。請勿混用兩種方式或把 Token 放在網址中。
 
 自訂同意頁應顯示 `View.IncludeTenantID` 和 `View.UserInfoClaims` 所代表的揭露項目。登出錯誤頁按 `View.LogoutError` 顯示固定原因，避免輸出 Token 或回呼網址。
 
@@ -100,13 +108,15 @@ go -C modules/oidcserver vet ./...
 
 ## 單一 owner 與角色投影
 
+搭配內建 Organization 時，將 [database.CatalogMembership](database/membership.go) 設為 `OwnerPolicy.Membership`。注入既有會員資格 Provider、租戶 Authority 和資料庫方言。它在目前 UOW 使用中立目錄版本與租戶資格版本比對授權，每次仍呼叫會員資格 Provider。組裝範例見 [TestOwnerAcrossNodes](authority_test.go)。
+
 只需租戶權限的應用可省略 `Config.Owners`。需要組織隔離時，由宿主以 Client ID 對應一筆 `OwnerPolicy`，指定同租戶的 `Ref`、`Membership`、`Permissions` 和 `Permission`。不能在授權網址或註冊內容指定 owner。`scope.MembershipChecker` 必須在退出再加入後給予新版本。`policy.PrincipalAuthorizer` 必須檢查指定主體的目前權限。宿主另以 `Config.Authorize` 的 `owner.access` 檢查治理限制，`Access.Owner` 是已設定的完整資源範圍，`Resource` 是需要的權限。
 
 同意頁會顯示 owner ID。授權繫結 owner、權限和會員版本，變更或移除繫結會使既有組織授權失效。Claim 解析器只可查詢 `Access.Owner` 中該主體的角色。MCP 工具可從 `Extra["owner"]` 取得指定的 `scope.ScopeRef`，未指定時為零值。工具仍需自行查驗實際資料歸屬。見[整合範例](owner_test.go)。
 
 ## 登入外觀及回呼
 
-每租戶的 `Config.Brand` 支援語言 `zh-Hant`、`en`、`ja`，主色 `forest`、`ocean`、`plum` 和背景 `plain`、`mist`。Logo 僅接受 1 至 48 個英數、底線或連字號，宿主提供同源的 `/oidc-brand/{Logo}.svg`。啟用 UI 後由模組提供 `{issuer}/login.css`。原生表單只送到同源。瀏覽器導覽型 POST 透過無腳本頁面與備用連結前往已驗證的 RP 或上游登入頁。JSON 客戶端仍按 303 處理，應自行管理 Cookie，避免記錄帶有 code 的 Location。
+每租戶的 `Config.Brand` 支援語言 `zh-Hant`、`en`、`ja`，預設配色 `dawn`（晨光藍砂）和背景 `mist`，也可選 `plain`。舊配色識別仍可傳入，預設頁面統一使用晨光藍砂。Logo 僅接受 1 至 48 個英數、底線或連字號，宿主提供同源的 `/oidc-brand/{Logo}.svg`。實作 `interactionui.StylesheetProvider` 才提供 `{issuer}/login.css`。預設頁面同時實作 `interactionui.Navigator`。原生表單只送到同源。瀏覽器導覽型 POST 透過無腳本頁面與備用連結前往已驗證的 RP 或上游登入頁。JSON 客戶端仍按 303 處理，應自行管理 Cookie，避免記錄帶有 code 的 Location。
 
 ## 期限與清理
 

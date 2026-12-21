@@ -51,7 +51,7 @@ func TestTokenProcess(t *testing.T) {
 	}
 	kr := must(keyring.NewManager(must(keyring.NewMemoryStore(keys...))))
 	n := openNode(t, in.Engine, in.File, kr)
-	cfg := op.Config{Tenant: in.Tenant, Issuer: in.Issuer, Product: "Example", UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Keys: kr, Clock: clock.System(), Identity: n.svc, UOW: n.mgr, Store: must(store.New(n.d, must(keyring.NewAESGCMEncryptor(kr, true)))), Audit: audit.NewRecorder(n.d)}
+	cfg := op.Config{Tenant: in.Tenant, Issuer: in.Issuer, Product: "Example", UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Keys: kr, Clock: clock.System(), Identity: n.identity, UOW: n.mgr, Store: must(store.New(n.d, must(keyring.NewAESGCMEncryptor(kr, true)))), Audit: audit.NewRecorder(n.d)}
 	cfg.ACR, cfg.UserInfo = &assurance{}, &directory{}
 	cfg.Authorize = func(context.Context, op.Access) error { return nil }
 	cfg.Mappings = map[string]op.Mapping{"pg_roles": {Scope: "api.read", Resolve: func(context.Context, op.Access) ([]string, error) { return []string{"reader"}, nil }}}

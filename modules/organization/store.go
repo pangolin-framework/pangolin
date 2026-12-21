@@ -247,14 +247,7 @@ func (s *Store) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref s
 		}
 		return "", err
 	}
-	// Grants compare revisions across replicas. A revision is only a change
-	// detector, never the process-local signed binding returned by Resolve.
-	raw, err := json.Marshal(snapshot)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(raw)
-	return "membership.v1." + base64.RawURLEncoding.EncodeToString(sum[:]), nil
+	return s.sign(snapshot), nil
 }
 
 var _ scope.MembershipChecker = (*Store)(nil)

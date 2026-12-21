@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/pangolin-framework/pangolin/modules/identity"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"golang.org/x/oauth2"
@@ -133,7 +132,10 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 	assertError(silent(""), "login_required")
 	manage("clients", strings.Replace(metadata, `"reuseConsent":true`, `"userInfoClaims":["sub"]`, 1), 422)
 	visit(start()+"&claims=broken", nil, "", 400)
-	for _, target := range []string{rp.AuthCodeURL("round"), strings.Replace(start(), "S256", "plain", 1)} {
+	manage("clients", `{"id":"browser","name":"Web","kind":"public","redirectUris":["https://client.example.org/cb"],"scopes":["openid"]}`, 201)
+	public := rp
+	public.ClientID = "browser"
+	for _, target := range []string{public.AuthCodeURL("round"), strings.Replace(start(), "S256", "plain", 1)} {
 		assertError(location(visit(target, nil, "", 303)), "invalid_request")
 	}
 	visit(strings.Replace(start(), "remember", "unknown", 1)+"&request=invalid", nil, "", 400)
@@ -191,6 +193,12 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 		return decoded
 	}
 	initialCode := grant()
+	unbound := location(visit(rp.AuthCodeURL("round")+"&prompt=none", nil, "", 303))
+	exchange := url.Values{"code": {unbound.Get("code")}, "grant_type": {"authorization_code"}, "redirect_uri": {cb}, "code_verifier": {verifier}}
+	visit(a.Issuer+"/token", exchange, "remember", 400)
+	exchange.Del("code_verifier")
+	visit(a.Issuer+"/token", exchange, "remember", 200)
+	visit(a.Issuer+"/token", exchange, "remember", 400)
 	otherNode := b
 	otherNode.ACR = nil
 	server = must(op.New(ctx, otherNode))
@@ -315,9 +323,12 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 			t.Fatal("profile disclosure")
 		}
 	}
-	for _, token := range []string{"", access} {
-		userinfo(token, url.Values{"access_token": {access}}, 400)
+	form := url.Values{"access_token": {access}}
+	if info := userinfo("", form, 200); info["sub"] != claims["sub"] || info["name"] != "Demo Person" {
+		t.Fatal("form token returned a different profile")
 	}
+	userinfo(access, form, 400)
+	userinfo("", url.Values{"access_token": {"bad"}}, 401)
 	for _, header := range []string{"", "Basic " + access, "Other " + access} {
 		req := httptest.NewRequest("GET", a.Issuer+"/userinfo", nil)
 		req.Header.Set("Authorization", header)
@@ -350,8 +361,8 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 	visit(a.Issuer+"/logout?id_token_hint=bad", nil, "", 400)
 	visit(a.Issuer+"/logout", nil, "", 200)
 	original := jar["__Secure-op-sid"].Value
-	other := must(b.Identity.(*identity.Service).Login(ctx, identity.LoginRequest{TenantID: a.Tenant, Identifier: "demo", Password: "Test-only-3xy!"}))
-	jar["__Secure-op-sid"].Value = other.SessionToken
+	other := must(b.Identity.(op.PasswordAuthenticator).Login(ctx, op.LoginRequest{TenantID: a.Tenant, Identifier: "demo", Password: "Test-only-3xy!"}))
+	jar["__Secure-op-sid"].Value = other
 	visit(origin+view.Action, url.Values{"csrf": {view.CSRF}, "decision": {"logout"}}, "", 403)
 	jar["__Secure-op-sid"].Value = original
 	visit(a.Issuer+"/logout", nil, "", 200)

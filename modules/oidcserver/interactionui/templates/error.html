@@ -1,5 +1,0 @@
-<h2>{{.Text "無法完成要求" "Unable to complete this request" "処理できませんでした"}}</h2>
-{{if eq .LogoutError "missing_hint"}}<p>{{.Text "缺少 ID Token 提示，無法返回應用程式。" "A redirect requires an ID token hint." "リダイレクトには ID トークンのヒントが必要です。"}}</p>
-{{else if eq .LogoutError "invalid_hint"}}<p>{{.Text "ID Token 提示無效。" "The ID token hint is invalid." "ID トークンのヒントが無効です。"}}</p>
-{{else if eq .LogoutError "invalid_redirect"}}<p>{{.Text "登出回呼網址未登記或不符。" "The logout redirect URI does not match a registered URI." "ログアウト後のリダイレクト URI が登録内容と一致しません。"}}</p>
-{{end}}<p>{{.Text "請返回應用程式重新開始。" "Return to the application to start again." "アプリケーションに戻ってやり直してください。"}}</p>

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"maps"
 	"net/http"
 	"net/url"
@@ -13,7 +12,6 @@ import (
 	"strings"
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
-	"github.com/pangolin-framework/pangolin/modules/identity"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"golang.org/x/oauth2"
 )
@@ -36,10 +34,10 @@ func validProof(r *http.Request, id, proof string) bool {
 }
 
 func (a *adapter) render(w http.ResponseWriter, r *http.Request, v interactionui.View, id string) (string, error) {
+	browser := oauth2.GenerateVerifier()
 	v.Product = a.cfg.Product
 	v.Brand = a.cfg.Brand
 	v.Style = a.path + "/login.css"
-	browser := oauth2.GenerateVerifier()
 	v.CSRF = oauth2.GenerateVerifier()
 	proof := digest(browser + "." + v.CSRF)
 	var body []byte
@@ -67,13 +65,20 @@ func (a *adapter) render(w http.ResponseWriter, r *http.Request, v interactionui
 
 // Browsers apply form-action to redirects too. End a same-origin form
 // submission before navigating to the validated RP or external provider.
-var continuePage = template.Must(template.New("continue").Parse(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={{.}}"><title>Continue</title></head><body><a rel="noreferrer" href="{{.}}">Continue</a></body></html>`))
-
-func browserReturn(w http.ResponseWriter, r *http.Request, target string) bool {
+func browserReturn(w http.ResponseWriter, r *http.Request, ui interactionui.InteractionUI, target string) bool {
 	if r.Method != "POST" || r.Header.Get("Sec-Fetch-Mode") != "navigate" || target == "" {
 		return false
 	}
 	if !validRedirect(target) && !loopback(target) {
+		unavailable(w)
+		return true
+	}
+	nav, ok := ui.(interactionui.Navigator)
+	if !ok {
+		return false
+	}
+	body, err := nav.Continue(target)
+	if err != nil || len(body) == 0 || len(body) > maxResponse {
 		unavailable(w)
 		return true
 	}
@@ -83,7 +88,7 @@ func browserReturn(w http.ResponseWriter, r *http.Request, target string) bool {
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Content-Security-Policy", "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
 	h.Set("Referrer-Policy", "no-referrer")
-	_ = continuePage.Execute(w, target)
+	_, _ = w.Write(body)
 	return true
 }
 
@@ -99,8 +104,13 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		return rejected()
 	}
 	var accountName string
+	var invalidFactor bool
 	show := func(step string) (g.Status, error) {
 		view := interactionui.View{Step: step, Action: a.path + "/authorize/" + x.ID, Client: client.Name, Scopes: x.Scopes}
+		if step == "mfa" {
+			view.Action += "/mfa"
+			view.InvalidFactor = invalidFactor
+		}
 		if step == "consent" {
 			redirect, err := url.Parse(x.RedirectURI)
 			if err != nil || redirect.Host == "" {
@@ -118,7 +128,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			if e != nil {
 				return g.StatusFailure, a.fail(e)
 			}
-			view.ShowPassword = methods.Password != nil
+			view.ShowPassword = methods.Password != nil || methods.MFA != nil
 			for _, id := range slices.Sorted(maps.Keys(methods.External)) {
 				if a.cfg.Authorize(c, Access{Action: "login.external", Resource: id, ClientID: x.ClientID, Scopes: x.Scopes}) == nil {
 					view.Providers = append(view.Providers, interactionui.Provider{ID: id, Label: methods.External[id].Label})
@@ -138,6 +148,9 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		return g.StatusPending, nil
 	}
 	step, _ := x.Store["step"].(string)
+	if a.factorEndpoint != (step == "mfa") {
+		return rejected()
+	}
 	if step != "" && step != "external" {
 		proof, _ := x.Store["proof"].(string)
 		if !validProof(r, x.ID, proof) || x.Store["revision"] != revision {
@@ -148,24 +161,43 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 	var sessionToken string
 	switch step {
 	case "login", "mfa":
-		name := r.PostForm.Get("username")
-		if step == "mfa" && digest(name) != x.Store["user"] {
-			return rejected()
-		}
 		methods, e := a.methods(c, x)
 		if e != nil {
 			return g.StatusFailure, a.fail(e)
 		}
-		if methods.Password == nil || r.PostForm.Get("totp") != "" && r.PostForm.Get("recovery") != "" {
+		in := LoginRequest{TenantID: a.cfg.Tenant, TOTPCode: r.PostForm.Get("totp"), RecoveryCode: r.PostForm.Get("recovery")}
+		if in.TOTPCode != "" && in.RecoveryCode != "" {
 			return rejected()
 		}
-		sessionToken, e = methods.Password(c, identity.LoginRequest{TenantID: a.cfg.Tenant, Identifier: name, Password: r.PostForm.Get("password"), TOTPCode: r.PostForm.Get("totp"), RecoveryCode: r.PostForm.Get("recovery")})
-		if errors.Is(e, identity.ErrTOTPRequired) {
-			if step == "mfa" {
+		if step == "mfa" {
+			if r.PostForm.Has("code") {
+				if r.PostForm.Has("totp") || r.PostForm.Has("recovery") {
+					return rejected()
+				}
+				in.TOTPCode = r.PostForm.Get("code")
+			}
+			challenge, _ := x.Store["challenge"].(string)
+			if methods.MFA == nil || challenge == "" || r.PostForm.Has("password") || r.PostForm.Has("username") || in.TOTPCode == "" && in.RecoveryCode == "" {
 				return rejected()
 			}
-			x.Store["user"] = digest(name)
-			return show("mfa")
+			sessionToken, e = methods.MFA.CompleteLogin(c, FactorRequest{TenantID: in.TenantID, Challenge: challenge, Code: in.TOTPCode, RecoveryCode: in.RecoveryCode})
+			if errors.Is(e, ErrInvalidFactor) {
+				a.incident = "login.failed"
+				invalidFactor = true
+				return show("mfa")
+			}
+			delete(x.Store, "challenge")
+		} else {
+			in.Identifier, in.Password = r.PostForm.Get("username"), r.PostForm.Get("password")
+			var challenge string
+			sessionToken, challenge, e = methods.begin(c, in)
+			if e == nil && challenge != "" {
+				if sessionToken != "" {
+					return g.StatusFailure, a.fail(invalid)
+				}
+				x.Store["challenge"] = challenge
+				return show("mfa")
+			}
 		}
 		if e != nil {
 			a.incident = "login.failed"
@@ -186,7 +218,10 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 	default:
 		return rejected()
 	}
-	sess, account, valid := a.verify(c, sessionToken)
+	sess, valid := a.verify(c, sessionToken)
+	if step == "mfa" && !sess.MFAVerified {
+		valid = false
+	}
 	if step == "consent" && x.MaxAuthnAgeSecs != nil && *x.MaxAuthnAgeSecs > 0 && a.cfg.Clock.Now().Unix()-sess.CreatedAt.Unix() >= int64(*x.MaxAuthnAgeSecs) {
 		return rejected()
 	}
@@ -199,7 +234,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			if !valid || fresh {
 				return g.StatusFailure, g.WrapError(g.ErrorCodeLoginRequired, "login required", denied)
 			}
-			if hint := x.IDTokenHintClaims; x.IDTokenHint != "" && (hint == nil || hint.Subject != account.ID || hint.AdditionalClaims["sid"] != a.sessionHint(cl.ID, sess.ID)) {
+			if hint := x.IDTokenHintClaims; x.IDTokenHint != "" && (hint == nil || hint.Subject != sess.AccountID || hint.AdditionalClaims["sid"] != a.sessionHint(cl.ID, sess.ID)) {
 				return g.StatusFailure, g.WrapError(g.ErrorCodeLoginRequired, "login required", denied)
 			}
 		}
@@ -208,14 +243,14 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		}
 	}
 	if valid && step != "consent" {
-		stamp, err := a.ownerStamp(c, cl.ID, account.ID)
+		stamp, err := a.ownerStamp(c, cl.ID, sess.AccountID)
 		if err != nil {
 			valid = false
 		} else if stamp != "" {
 			x.Store["owner_stamp"] = stamp
 		}
 	}
-	if !valid || step == "consent" && !a.ownerMatches(c, cl.ID, account.ID, x.Store) || a.cfg.Authorize(c, Access{Action: "grant.consent", Owner: a.cfg.Owners[cl.ID].Ref, ClientID: cl.ID, Subject: account.ID, Scopes: x.Scopes}) != nil {
+	if !valid || step == "consent" && !a.ownerMatches(c, cl.ID, sess.AccountID, x.Store) || a.cfg.Authorize(c, Access{Action: "grant.consent", Owner: a.cfg.Owners[cl.ID].Ref, ClientID: cl.ID, Subject: sess.AccountID, Scopes: x.Scopes}) != nil {
 		if step == "login" || step == "mfa" || step == "external" {
 			// Roll back the newly created Identity session if the host
 			// cannot admit this login to the consent step.
@@ -224,7 +259,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		return rejected()
 	}
 	if step != "consent" {
-		if err := a.attest(c, x, ACRRequest{Tenant: a.cfg.Tenant, ClientID: cl.ID, Subject: account.ID, SessionID: sess.ID, AuthTime: sess.CreatedAt, MFAVerified: sess.MFAVerified}); err != nil {
+		if err := a.attest(c, x, ACRRequest{Tenant: a.cfg.Tenant, ClientID: cl.ID, Subject: sess.AccountID, SessionID: sess.ID, AuthTime: sess.CreatedAt, MFAVerified: sess.MFAVerified}); err != nil {
 			if a.failure != nil {
 				return g.StatusFailure, err
 			}
@@ -243,10 +278,10 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			if x.Prompt == g.PromptTypeNone {
 				return g.StatusFailure, g.WrapError(g.ErrorCode("consent_required"), "consent required", denied)
 			}
-			if e = save(c, a.cfg.Store, "session", digest(sess.ID), 0, sessionLink{ExpiresAt: sess.ExpiresAt.Unix(), Subject: account.ID, Session: sess.ID}); e != nil {
+			if e = save(c, a.cfg.Store, "session", digest(sess.ID), 0, sessionLink{ExpiresAt: sess.ExpiresAt.Unix(), Subject: sess.AccountID, Session: sess.ID}); e != nil {
 				return g.StatusFailure, a.fail(e)
 			}
-		} else if link.Subject != account.ID || link.Session != sess.ID || link.Revoked {
+		} else if link.Subject != sess.AccountID || link.Session != sess.ID || link.Revoked {
 			return rejected()
 		}
 		if step != "" {
@@ -258,14 +293,13 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		x.Store["sid"] = sess.ID
 		x.Store["auth_time"] = sess.CreatedAt.Unix()
 		x.Store["mfa"] = sess.MFAVerified
-		delete(x.Store, "user")
 		if x.Prompt == g.PromptTypeNone {
 			if r.Form.Has("claims") || r.Form.Has("authorization_details") {
 				return g.StatusFailure, g.WrapError(g.ErrorCode("consent_required"), "consent required", denied)
 			}
-			return a.silent(c, x, client, account.ID)
+			return a.silent(c, x, client, sess.AccountID)
 		}
-		accountName = account.Username
+		accountName = sess.Username
 		return show("consent")
 	}
 	a.cookie(w, x.ID, "", -1)
@@ -274,7 +308,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		return rejected()
 	}
 	delete(x.Store, "step")
-	x.Subject = account.ID
+	x.Subject = sess.AccountID
 	x.GrantedScopes = x.Scopes
 	x.GrantedResources = x.Resources
 	return g.StatusSuccess, nil
@@ -290,8 +324,8 @@ func (a *adapter) logout(w http.ResponseWriter, r *http.Request, l *g.LogoutSess
 	if e != nil {
 		return g.StatusFailure, a.fail(e)
 	}
-	sess, acc, valid := a.verify(ctx, token)
-	if !valid || l.Status != g.StatusPending || sess.TenantID != a.cfg.Tenant || acc.TenantID != a.cfg.Tenant {
+	sess, valid := a.verify(ctx, token)
+	if !valid || l.Status != g.StatusPending || sess.TenantID != a.cfg.Tenant {
 		return rejected()
 	}
 	if l.ClientID != "" {
@@ -306,7 +340,7 @@ func (a *adapter) logout(w http.ResponseWriter, r *http.Request, l *g.LogoutSess
 		if l.IDTokenHint != "" || l.PostLogoutRedirectURI != "" {
 			return rejected()
 		}
-	} else if l.ClientID == "" || l.IDTokenHintClaims.Subject != acc.ID || l.StepID == "" && l.IDTokenHintClaims.AdditionalClaims["sid"] != a.sessionHint(l.ClientID, sess.ID) {
+	} else if l.ClientID == "" || l.IDTokenHintClaims.Subject != sess.AccountID || l.StepID == "" && l.IDTokenHintClaims.AdditionalClaims["sid"] != a.sessionHint(l.ClientID, sess.ID) {
 		return rejected()
 	}
 	if l.StepID == "" {

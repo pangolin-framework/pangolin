@@ -2,6 +2,60 @@
 
 第一階段從 `408ff91` 開始，提交於 `codex/oidc-provider-assessment` 的 `551c01e9`。第二階段使用該提交上的本機工作樹。下方分別記錄各階段的適用範圍。[技術驗證](oidcserver-feasibility.md)的原型結果不計入產品測試。
 
+## MFA 調整後的後端補驗
+
+在 `codex/oidc-provider-assessment` 的 `91986a3` 工作樹，以 Windows Go 1.27.5 補驗下列項目。
+
+- 上次三庫測試跳過 `TestKeycloakAcrossNodes`。依本文的隔離 Realm 設定 Keycloak 26.4.7 及 `OIDC_TEST_KEYCLOAK_CA`。第一次測試環境無法連到本機 28447，授權回應 503。確認 HTTPS Discovery 可達及 issuer 正確後，執行 `go -C modules/oidcserver test -run '^TestKeycloakAcrossNodes$' -v .` 通過。涵蓋外部登入、跨節點續接、拒絕重播及本機換票。
+- 依歷史相容性步驟使用 `408ff91` 建置舊版簽發程序，指定 `PANGOLIN_TEST_JWT_BINARY` 後執行 `go test -count=1 -v ./tests/compatibility/jwt` 通過。`python scripts/template_bundle.py --check` 通過。
+- 沿用下節三庫及 MCP 紀錄，以及同一批 MFA 變更的契約、發版清單、137 項 Python、ArchGuard、範本與 Go 測試紀錄。此次補驗未重跑 OpenID 官方套件、UI 或遠端 CI。下方官方結果屬於 MFA 調整前的工作樹。
+
+## MFA 登入與帳號設定分離驗收
+
+使用 `91986a3` 的未提交工作樹、獨立 `pangolin-ui` 及 Go 1.27.5。依據 Aedes `962c4fc` 的 `Me.cshtml`、`_TotpCard.cshtml`、`Login.cshtml`、`SessionModels.cs` 及 `AdminService.cs` 核對流程。這次驗收涵蓋綁定與登入，未重跑 OpenID 官方套件。
+
+- 框架執行 `go test -count=1 ./modules/identity/... ./tests/compatibility/jwt ./security/identity/... ./security/authn/...`。涵蓋單次登入、202 待補驗、無 Session、拒絕將設定憑證用於登入或反向使用、逾時、重放、帳號版本異動與替代 MFA Provider。
+- 使用下方三庫環境變數執行 `go -C modules/oidcserver test -count=1 -timeout=240s -v ./...`。SQLite、PostgreSQL 18.7、MySQL 8.4.13 均通過。驗證錯碼後更新 CSRF，另一節點仍能續驗，拒絕同意及重放復原碼均未發碼。未啟動外部 Keycloak。
+- 在 UI 倉庫依 README 設定工作區、Playwright 和獨立讀碼器，執行 `go -C modules/oidcserver test -count=1 -v ./...`。Chrome 關閉 JavaScript，管理 API 開關搭配預設、覆寫、替換和 Headless 共八組。預設與 Headless 的帳號均從瀏覽器登入、點選「我的帳號」啟用。由 ZXing 解碼實際 QR 截圖，PyOTP 產生驗證碼。錯碼後保留同一張 QR，確認後只顯示一次復原碼。登出後以帳密重新登入，待補驗時嘗試存取、發起及提交綁定均為 401，已啟用後重送設定為 409。
+- OIDC 登入同一驗證欄分別通過下一時段的驗證器碼與復原碼，補驗送出的欄位只有 `code`、`csrf`。通過同意、回呼、換發 Token 及登出。未啟用帳號直接進入同意頁。此為瀏覽器自動操作，不含手機 App 實機或人工驗收。外部 Discovery 測試服務未啟動。
+
+## 還原既有模組後重跑 OpenID 官方套件
+
+使用 `91986a3` 加本機工作樹，搭配獨立的 `pangolin-ui` 工作樹，未修改官方 Conformance Suite `release-v5.3.5`。沿用前次三組設定、靜態 Client 與本機測試憑證。47 項皆為 FINISHED，逐案比對前次結果相同。FAILED、WARNING、WAITING 均為 0。
+
+| 計畫 | 本機執行 ID | PASSED | REVIEW | SKIPPED |
+|---|---|---:|---:|---:|
+| Config | `WPloJ3vz6Qt27` | 1 | 0 | 0 |
+| Basic | `QXGKvtVvsh9kx` | 24 | 4 | 7 |
+| RP-Initiated Logout | `W7bL7DhSbbCTF` | 3 | 8 | 0 |
+| 合計 | | 28 | 12 | 7 |
+
+12 項 REVIEW 包括兩次重新登入、兩次授權回呼錯誤、五次登出錯誤及三次登出完成。套件內的 12 張附件經讀回核對，另存三張登出確認畫面。六項因未公告所需 Scope 跳過，一項因未支援 Request Object 跳過。待審及跳過均未列為通過。未向 OpenID Foundation 送審。
+
+重現時使用 Go 1.27.5，設定 `GOOS=linux`、`CGO_ENABLED=0`。從獨立的 `pangolin-ui/modules/oidcserver` 執行 `go test -c -o <lab>/oidfprobe2 .`，以 Go workspace 指向本次框架、OIDC Server 與上游登入模組。使用前次三份 Compose YAML、專案名稱 `op9-verify` 及封存的驅動程式。設定 `OIDC_PLAYWRIGHT`，依序將 `GATE_PROFILE` 設為 `config`、`basic`、`rp-initiated-logout` 執行 `python -u verify8.py`，各自輸出至 `../op9-native-<profile>.log`，再執行 `extract8.py` 和 `audit.py` 逐案讀回。套件與 OP 僅在本機隔離環境運行。
+
+本機報告 `.cache/op9-report.html` 內嵌全部 15 張截圖。封存 `.cache/op9-evidence.zip` 含逐案結果、兩個模組的檔案摘要、映像識別、驗收腳本及截圖，SHA-256 為 `e74d36af18c4beec89c11bb604769d7c5e55dc9a1ed09e46972c7c78af5ccaeb`。
+
+## 還原既有模組並驗證 OIDC Adapter
+
+本輪使用 `codex/oidc-provider-assessment` 的 `91986a3` 加工作樹變更。比對 `develop` 的 `c0def49`，Identity、Organization、Security、HTTP、Kernel、UOW、CLI 範本與公開 API 基線無差異。從 OIDC 子模組執行 `go list -deps .`，核心不引入 Identity 或 Organization。從根模組檢查這兩個既有模組的相依，均不引入 OIDC Server。
+
+- [Identity Adapter](../../modules/oidcserver/identityadapter/adapter.go) 使用既有登入、Session 驗證與撤銷方法。唯讀狀態檢查使用公開的帳號及 Session 清單查詢，沿用宿主的時鐘與政策。[回歸測試](../../modules/oidcserver/identityadapter/session_status_test.go) 涵蓋非本人、跨租戶、撤銷、動態 MFA 政策及閒置到期邊界。另測試僅支援宿主 Session 的替代來源。
+- [跨節點驗證](../../modules/oidcserver/authority_test.go) 以兩個未修改的 Organization Store 組裝 [CatalogMembership](../../modules/oidcserver/database/membership.go)。會員查核仍走公開 Port，持久授權只比對中立 Scope 版本與租戶資格版本。三庫均可跨節點兌碼，退出再加入後原授權無法恢復。先前依快照摘要建立的組織授權無法沿用新比對值，需重新授權。
+- Windows Go 1.27.5，依下方重現步驟使用 PostgreSQL 18.7、MySQL 8.4.13、SQLite 3.54.1、Keycloak 26.4.7 和 Node MCP SDK 1.32.3。設好 `OIDC_TEST_THREE`、資料庫連線、`OIDC_TEST_KEYCLOAK_CA`、`OIDC_TEST_MCP_SDK` 與 `OIDC_PREVIOUS_TEST_BINARY` 後，在子模組執行 `go test -count=1 -timeout=240s -v -coverpkg=./... -coverprofile=op.cover ./...`。57 筆測試及子測試通過，無跳過，涵蓋管理 API、外部登入、MCP、DCR 及舊版換票。按 statement block 取聯集為 1770/1921（92.14%），僅代表 OIDC 子模組。另通過 `go vet ./...`。
+- 獨立 [JWT 測試](../../tests/compatibility/jwt/jwt_compat_test.go) 使用 `408ff91` 的測試程序簽發舊憑證，現行服務續用、刷新及撤銷通過。根模組相關 Go 套件、ArchGuard、範本、`python scripts/contracts.py check`、`python scripts/release_manifest.py --check` 和 137 項 Python 測試通過。發版測試使用暫時的本機 Git 倉庫。
+- 獨立 `pangolin-ui` 的測試裝配改用相同 Adapter。在該專案的 `modules/oidcserver` 設定 `OIDC_PLAYWRIGHT` 後執行 `go test -count=1 -v ./...`，Chrome 八種組合、登入 DI 及覆寫測試通過。供外部套件使用的 `TestDiscoveryFixture` 未啟動，該次瀏覽器回歸未包含 OpenID 官方套件，後續獨立重跑結果見上節。
+
+## 預設互動頁移至 pangolin-ui
+
+框架以 `91986a3` 加本機變更驗證，UI 使用獨立倉庫 `pangolin-ui` 的本機工作樹。以下舊記錄保留當時的路徑、測試與覆蓋率。瀏覽器測試及 OpenID 測試用的 `TestDiscoveryFixture` 已隨頁面移出。
+
+- 在框架執行 `go -C modules/oidcserver test -count=1 ./...` 和 `go -C modules/oidcserver vet ./...` 通過。Root DI 預設以 JSON 回傳登入步驟與一次性證明，未裝樣式時 `login.css` 回 404。使用 SQLite，未重跑外部資料庫。
+- 在 UI 倉庫以本機 `go.work` 指向同一框架工作樹，設定 `OIDC_PLAYWRIGHT` 指向 Playwright Core 1.62.1 的 `index.mjs`，同樣兩條 Go 指令通過。Node 22.23.4、Chrome 關閉 JavaScript，預設、單頁覆寫、整套替換及 Headless 搭配管理 API 開關共 8 組通過。另驗三語文案、DI、模板錯誤、同源樣式和導覽跳脫。
+- `OIDC_SCREENSHOTS` 指向 UI 的 `.cache/ui-preview`。登入、MFA、復原碼、同意、登出確認、登出完成及錯誤頁各輸出 960 與 390 像素寬截圖，確認無水平溢位。此次未重跑 OpenID 官方套件。
+- 此次歷史測試曾在補驗時重送密碼，且預先注入測試用驗證碼，不能證明使用者能自己綁定。此項結論由上方分離驗收取代。
+- 在同一測試服務以已啟用 TOTP 的帳號補驗，只送帳密和有效的 CSRF，收到 `access_denied`，沒有授權碼或 `__Secure-op-sid`。Headless 保留原有一次送驗能力。未調整 Identity 或 OIDC 的 MFA 政策。
+
 ## 重現
 
 1. 依[模組 README](../../modules/oidcserver/README.md)設定拋棄式資料庫與四項環境變數。PostgreSQL 以遷移及應用兩組連線執行，OP Store 使用 `pangolin_app`。測試會套用 Identity、Identity OIDC、Audit、Events 及 OIDC Server 遷移。
@@ -14,7 +68,7 @@ Windows amd64、Go 1.27.5、go-oidc v0.25.0、PostgreSQL 18.7、MySQL 8.4.13、S
 
 | 案例 | 實際檢查 |
 |---|---|
-| OP-A01、OP-A02 | [HTTPS 整合測試](../../modules/oidcserver/integration_test.go)以獨立 RP 驗證 Discovery、簽章、nonce、Claim、UserInfo、公開及機密 Client 的 S256 與服務授權。驗證 HTML 表單來源政策、JSON 登入、MFA 復原碼、同意拒絕、登入 Session 與登出提示綁定。另驗[預設、覆寫及替換 UI](../../modules/oidcserver/interactionui/ui_test.go)。 |
+| OP-A01、OP-A02 | [HTTPS 整合測試](../../modules/oidcserver/integration_test.go)以獨立 RP 驗證 Discovery、簽章、nonce、Claim、UserInfo、公開及機密 Client 的 S256 與服務授權。驗證 HTML 表單來源政策、JSON 登入、MFA 復原碼、同意拒絕、登入 Session 與登出提示綁定。另驗預設、覆寫及替換 UI（現位於 `pangolin-ui/modules/oidcserver/ui_test.go`）。 |
 | OP-A03 | 同程序兩個 Server、兩個連線池與兩個 UOW Manager 同步競爭 code 及 Refresh，各一筆成功、一筆 `invalid_grant`，重放後檢查家族失效。注入必要稽核及 Claim 解析失敗，確認沒有發出成功回應。 |
 | OP-A04 | 管理端測試使用隔離的驗證回呼。涵蓋資源授權、跨租戶拒絕、Client 修改、啟停、一次性密鑰、版本衝突、撤銷及 API 關閉時的 404。真實提交後注入確認遺失，回 503 及 `UOW_COMMIT_UNKNOWN`，透過 `operationId` 查到版本 3，無密鑰及內部錯誤。 |
 | OP-A05 | [混合登入](../../modules/oidcserver/bridge_test.go)用 Root DI 替換 Session 與驗證來源。宿主 Session 可直接進入同意，撤銷後重登。驗 `prompt=none`、`prompt=login`、`max_age=0`、權威不可用。既有 Identity OIDC Service 對本機 HTTPS 測試 IdP 執行 Discovery、PKCE、nonce 與驗簽，未綁定、不同瀏覽器或重放被拒絕。成功後驗本機 issuer 與 subject。 |
@@ -26,14 +80,14 @@ Windows amd64、Go 1.27.5、go-oidc v0.25.0、PostgreSQL 18.7、MySQL 8.4.13、S
 
 | 範圍 | 重現方式及觀察 |
 |---|---|
-| 既有 JWT 獨立部署 | [TestStandaloneJWTContinuity](../../modules/identity/database/jwt_compat_test.go) 在獨立程序使用 OIDC Server 加入前的 `408ff91` 程式碼，僅套用 Identity 的 SQLite 遷移並以 Ed25519 簽發 JWT。新版使用相同金鑰、Issuer、Audience 及資料庫，驗證舊 JWT、輪替舊 Refresh、驗證新 JWT，撤銷 Session 後兩枚 JWT 都被拒絕。測試用金鑰與憑證透過匿名管線傳送。 |
+| 既有 JWT 獨立部署 | [TestStandaloneJWTContinuity](../../tests/compatibility/jwt/jwt_compat_test.go) 在獨立程序使用 OIDC Server 加入前的 `408ff91` 程式碼，僅套用 Identity 的 SQLite 遷移並以 Ed25519 簽發 JWT。新版使用相同金鑰、Issuer、Audience 及資料庫，驗證舊 JWT、輪替舊 Refresh、驗證新 JWT，撤銷 Session 後兩枚 JWT 都被拒絕。測試用金鑰與憑證透過匿名管線傳送。 |
 | 共存與隔離 | 三庫的 [exerciseProvider](../../modules/oidcserver/integration_test.go) 在建立 OP 金鑰前以 HS256 簽發既有 Identity JWT。OP 上線及專屬 RS256 金鑰輪替後，原金鑰 ID 不變，舊 JWT 仍能驗證、續期和撤銷。原驗證器拒絕 OP Access Token 及 ID Token。OP UserInfo 與 Introspection 拒絕原 JWT。[故障注入](../../modules/oidcserver/boundary_test.go)涵蓋替換 KeyRing 回錯用途、跨租戶輪替金鑰、清單失敗或過期。 |
 | 授權資料升級與併發 | 以 `551c01e9` 的正式程式碼和目前的[測試程序](../../modules/oidcserver/process_test.go)發出授權碼並兌換。新版在三庫讀取舊 grant，確認可用、輪替 Refresh，再重放舊值，後繼 Token 失效。另一組由兩個新版 OS 程序同步競爭授權碼及 Refresh。各一次 200、一次 400，並確認整個家族失效。資料表沿用遷移 4940001。 |
 | 交易及清理 | 真實 Commit 後遺失確認，使用原管理者及操作 ID 對帳。另在輪替密鑰時注入獨立的唯讀交易遺失確認，回 503，根為 `rolled_back`，子操作為 `unknown`，ID 不同，兩者皆查無成功紀錄，Client 維持原 revision。三庫的[清理案例](../../modules/oidcserver/lifecycle_test.go)使用可控時鐘測試跨頁、版本衝突、取消、保留期限、舊記錄、相依資料與損壞列整頁回滾。 |
 | 角色與 owner | [owner_test.go](../../modules/oidcserver/owner_test.go) 以框架 `GrantAuthorizer`、`MemoryGrantStore` 和替換的 `MembershipChecker` 在三庫 OP 上驗證。使用者有兩個組織的角色，ID Token 只含指定 owner 的角色。拒絕會員來源故障、空版本、退出再加入、治理拒絕、User deny 和角色移除後的 Refresh。未接實際 Organization Store。 |
 | 管理契約與稽核 | [管理 API](../../modules/oidcserver/admin.v1.openapi.json) 共 19 條路徑、21 個操作。`TestAdminSchema` 檢查方法及路徑，`python -m openapi_spec_validator modules/oidcserver/admin.v1.openapi.json` 通過。Audit Manager 讀取 `extra_properties`，只有基礎 Audit 遷移時查詢失敗。依序套用 Audit 與 Audit Chain 後，三庫驗證動作、時間、資源摘要、操作人及結果過濾。另驗跨租戶回傳、單筆拒絕、讀取故障與敏感欄位遮罩。 |
 | 瀏覽器 | 將 `OIDC_PLAYWRIGHT` 設為 `playwright-core@1.66.1` 的 `index.mjs` 絕對路徑，使用 Node 22.23.4 和本機 Chrome，執行 `go -C modules/oidcserver test -count=1 -run TestBrowserMatrix -v .`。內建、單頁覆寫、整套替換、Headless 分別搭配管理 API 開關共八組。HTML 關閉 JavaScript，Headless 使用同一瀏覽器情境的 API。每組驗兩個 RP 回呼與兌碼。內建和 Headless 另驗復原碼首次與分步送驗。HTML 驗拒絕、登出及錯誤頁。Chrome 原先因 CSP 阻擋同源表單後的跨站 303。保留 `form-action 'self'`，將導覽型回應改為提交後的無腳本頁面後通過。 |
-| OpenID 官方探索 | 本機 Conformance Suite `release-v5.3.5` 的 Config OP 起初警告缺少 `claims_supported`。加入 `WithClaims` 後，`oidcc-discovery-endpoint-verification` 及 `oidcc-rp-initiated-logout-discovery-endpoint-verification` 均為 `FINISHED PASSED`。實際對象是 [TestDiscoveryFixture](../../modules/oidcserver/browser_test.go) 掛載的本版 Server。只執行上述兩個模組。 |
+| OpenID 官方探索 | 本機 Conformance Suite `release-v5.3.5` 的 Config OP 起初警告缺少 `claims_supported`。加入 `WithClaims` 後，`oidcc-discovery-endpoint-verification` 及 `oidcc-rp-initiated-logout-discovery-endpoint-verification` 均為 `FINISHED PASSED`。實際對象是 TestDiscoveryFixture（現位於 `pangolin-ui/modules/oidcserver/browser_test.go`） 掛載的本版 Server。只執行上述兩個模組。 |
 
 ### 重現歷史相容性
 
@@ -49,11 +103,12 @@ foreach ($rev in '408ff91','551c01e9') {
     git archive --format=tar --output=".cache/$rev.tar" $rev -- go.mod go.sum application domain events internal kernel modules observability persistence platform security tenancy transport
     tar -xf ".cache/$rev.tar" -C ".cache/$rev"
 }
-Copy-Item modules/identity/database/jwt_compat_test.go .cache/408ff91/modules/identity/database/
-go -C .cache/408ff91 test -c -o ../jwt-origin.exe ./modules/identity/database
+New-Item -ItemType Directory -Force .cache/408ff91/tests/compatibility/jwt
+Copy-Item tests/compatibility/jwt/jwt_compat_test.go .cache/408ff91/tests/compatibility/jwt/
+go -C .cache/408ff91 test -c -o ../jwt-origin.exe ./tests/compatibility/jwt
 $env:PANGOLIN_TEST_JWT_BINARY = (Resolve-Path .cache/jwt-origin.exe).Path
-go test -count=1 -v -run TestStandaloneJWTContinuity ./modules/identity/database
-Copy-Item modules/oidcserver/process_test.go .cache/551c01e9/modules/oidcserver/
+go test -count=1 -v -run TestStandaloneJWTContinuity ./tests/compatibility/jwt
+git show 61075c0:modules/oidcserver/process_test.go | Set-Content .cache/551c01e9/modules/oidcserver/process_test.go -Encoding utf8NoBOM
 go -C .cache/551c01e9/modules/oidcserver test -c -o ../../../op-previous.exe .
 $env:OIDC_PREVIOUS_TEST_BINARY = (Resolve-Path .cache/op-previous.exe).Path
 go -C modules/oidcserver test -count=1 -coverpkg=./... -coverprofile=../../.cache/op2.cover -v ./...
@@ -81,9 +136,9 @@ Linux 使用 `golang:1.27.4-bookworm` 及 `go mod vendor` 產物，於隔離測�
 | OP-A06 MCP | Go SDK 完成授權及受保護工具呼叫。三庫另以 Node.js 獨立程序使用 `@modelcontextprotocol/sdk@1.32.3` 連線呼叫 `whoami`，信任測試 TLS 憑證。Node 程序透過 stdin 接收 Go 取得的短效憑證，未測其自行登入。未對 PreviewHub 部署執行驗收。 |
 | OP-A07 DCR | Go SDK 驗證動態註冊、S256、指定資源、授權、撤權、刷新與重播。沿用註冊準入、額度、回呼、Scope 和 grant 限制測試。 |
 
-### 驗收中修正的跨節點問題
+### 先前驗收的跨節點問題（原修正已撤回）
 
-三庫初次均在另一節點兌碼時收到 `invalid_grant`。增加直接斷言後重現同一成員快照在不同 Store 取得不同版本。原因是 `CheckMembership` 原先使用各程序的簽署金鑰。現在以相同快照的 SHA-256 摘要作為版本比對值，`Resolve` 與 `verify` 繼續使用程序內的簽章。版本字串不授予權限。部署時既有舊格式的組織授權會因版本不符而需要重新授權，勿混用兩種版本來判定同一筆授權。已同步 CLI 範本與 manifest。
+三庫初次均在另一節點兌碼時收到 `invalid_grant`。增加直接斷言後重現同一成員快照在不同 Store 取得不同版本。原因是 `CheckMembership` 原先使用各程序的簽署金鑰。該階段曾以相同快照的 SHA-256 摘要作為版本比對值，`Resolve` 與 `verify` 繼續使用程序內的簽章。版本字串不授予權限。部署時既有舊格式的組織授權會因版本不符而需要重新授權，勿混用兩種版本來判定同一筆授權。此處的 Organization 修改與 CLI 範本、manifest 已還原。現行版本比對見本文開頭。
 
 ### 金鑰快取及上游狀態
 
@@ -194,7 +249,7 @@ Go vet、模組依賴差異、Identity、Organization、API Key、UOW、ArchGuar
 | 到期與撤權 | 索引和同意同交易寫入既有加密 Store，原同意沿用上限為建立時的家族期限，沿用不展延。拒絕逾期、來源缺漏、讀寫失敗及會員退會後重加。撤銷唯一一筆同意後，原始及衍生 Access Token 的內省均為 inactive。只在資源端離線驗簽無法即時得知撤銷。 |
 | 登出確認 | 有效提示亦須確認。無提示只允許本地登出，附轉址、變造提示、未註冊或增添查詢參數的回呼均被拒。確認前重查 Session 和回呼。同帳號不同 Session、錯誤 CSRF 與重播均被拒。完成後 `prompt=none` 回 `login_required`。無 RP 轉址時 HTML 顯示無表單的 `signed-out`，JSON 回 204。 |
 
-對應 [跨節點案例](../../modules/oidcserver/compatibility_test.go)、[故障案例](../../modules/oidcserver/failure_test.go)、[Discovery 驗證](../../modules/oidcserver/integration_test.go) 與 [Chrome 測試](../../modules/oidcserver/testdata/browser.mjs)。本專案全面要求 S256。安全與協定依據見 [RFC 9700 §2.1.1](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.1)、[RFC 6749 §2.3](https://www.rfc-editor.org/rfc/rfc6749.html#section-2.3)、[OIDC Core §3.1.2](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint) 及 [RP-Initiated Logout §2](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RPLogout)。
+對應 [跨節點案例](../../modules/oidcserver/compatibility_test.go)、[故障案例](../../modules/oidcserver/failure_test.go)、[Discovery 驗證](../../modules/oidcserver/integration_test.go) 與 Chrome 測試（現位於 `pangolin-ui/modules/oidcserver/testdata/browser.mjs`）。本專案全面要求 S256。安全與協定依據見 [RFC 9700 §2.1.1](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.1)、[RFC 6749 §2.3](https://www.rfc-editor.org/rfc/rfc6749.html#section-2.3)、[OIDC Core §3.1.2](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint) 及 [RP-Initiated Logout §2](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RPLogout)。
 
 ### 本機功能回歸
 
@@ -276,7 +331,7 @@ Go vet、模組依賴差異、Identity、Organization、API Key、UOW、ArchGuar
 - [跨節點案例](../../modules/oidcserver/compatibility_test.go)核對首次及刷新後 ID Token 預設省略 `tenant_id`，Access Token 保留租戶。既有 RP 如有依賴，升級前應對該互動式 Client 設 `includeTenantID: true` 並重新授權。使用者同意範圍涵蓋租戶欄位及姓名，紀錄只保存揭露選項，不保存姓名值。
 - ACR 取自已驗證 Session 的身分、時間與 MFA 證據。RP 的 `acr_values` 不能決定實際強度。必要條件不符拒絕授權，來源故障或回傳未公告值時拒絕發行。測試用的 `urn:example:verified-session` 與 `Demo Person` 只驗證介接和傳輸，宿主仍須提供真實的保證等級與目錄資料。
 - 姓名須同時具備 `userInfoClaims: ["name"]`、請求和同意。UserInfo 重新檢查授權與 `claim.issue`，GET 和 POST 均核對與 ID Token 相同的 `sub`。無效 Session 回 401 且不呼叫目錄，查詢故障回 503 且不回傳部分資料。拒絕查詢字串、表單 Token 及混用傳送方式。
-- [登出頁測試](../../modules/oidcserver/interactionui/disclosure_test.go)核對三語文案與同意畫面。`View.LogoutError` 區分 `missing_hint`、`invalid_hint`、`invalid_redirect`。回呼未登記的分類依賴 go-oidc v0.25.0 的錯誤原因字串，升級時須重驗。錯誤頁只顯示固定文案，未提供可送出表單，沒有轉往未登記的 RP。
+- 登出頁測試（現位於 `pangolin-ui/modules/oidcserver/disclosure_test.go`）核對三語文案與同意畫面。`View.LogoutError` 區分 `missing_hint`、`invalid_hint`、`invalid_redirect`。回呼未登記的分類依賴 go-oidc v0.25.0 的錯誤原因字串，升級時須重驗。錯誤頁只顯示固定文案，未提供可送出表單，沒有轉往未登記的 RP。
 
 ### 集中回歸
 
@@ -316,3 +371,22 @@ Chrome 核對原版兩項無效授權回呼、診斷版兩項再次登入、五�
 1. 依第四階段重現步驟準備 Linux 測試執行檔及同版測試憑證，工作目錄改為封存中的 `op7-lab`。使用 Compose 專案 `op7-verify` 及 `compose.yaml`、`op-fixture.yaml`、`op-basic.yaml`。啟動 `nginx`、`oidcc-provider` 和相依服務。設定 `OIDC_PLAYWRIGHT`，清除 `DIAG`，依序設 `GATE_PROFILE` 為 `config`、`basic`、`rp-initiated-logout`，執行 `python -u verify7.py`，分別保存至 `../op7-native-<profile>.log`。本輪計畫 ID 依序為 `4u113S01GHhpz`、`x27Sj4gNw9eou`、`tbqQt4tHuzfQi`。
 2. 將同版 `AbstractOIDCCServerTest.java` 套用 `op-research/test-client.diff` 後置於 `op7-lab`，加載 `op-diag6.yaml`，只重建 `server nginx`。設 `DIAG=1`，重跑 Basic 和 RP 登出，保存至 `../op7-diag-<profile>.log`。本輪計畫 ID 為 `HdmSDEMwnPoir`、`WHEJfrsZwDV4n`。`review7.mjs` 負責擷取畫面。關閉前執行 `python -u extract7.py`，保存至 `../op7-observations.log` 核對最終結果及授權參數。
 3. 本機忽略檔 `.cache/op7-evidence.zip` 的 SHA-256 為 `64aa3398683f7c6837a2628191cf4a85b0dd099e131bc830c5c5134d936ea787`。內含 `manifest.json`、腳本、逐案結果、截圖、回歸日誌和覆蓋率。`op7-package.py` 是本次工作樹的封存檢查，另需保留 Linux 副本、測試執行檔與第四階段封存。已核對 ZIP、來源摘要、82 筆結果與附件。一次性容器、網路、快取和測試憑證已清除。
+
+## 第六階段原版套件驗收
+
+基線為 `91986a3` 加本次工作樹差異。依 [RFC 9700 §2.1.1](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.1)，公開 Client 必須使用 PKCE，一般機密 Client 建議使用，MCP 維持其規範要求。已提供 challenge 時必須驗證 S256，未提供時拒絕額外的 verifier。UserInfo 支援 Bearer 標頭及 [RFC 6750 §2.2](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.2) 的 POST 表單，拒絕混用與網址 Token。
+
+使用未修改的 OpenID Conformance Suite `release-v5.3.5`，直接執行全部三組計畫。47 項均為 FINISHED，0 FAILED、0 WARNING、0 WAITING。
+
+| 計畫 | 執行 ID | PASSED | REVIEW | SKIPPED |
+|---|---|---:|---:|---:|
+| Config | `gnlh56GG8TcAr` | 1 | 0 | 0 |
+| Basic | `zHkxOvITnl4kh` | 24 | 4 | 7 |
+| RP-Initiated Logout | `UKwpZSyp7ZFhQ` | 3 | 8 | 0 |
+| 合計 | | 28 | 12 | 7 |
+
+原先 34 項失敗中，24 項通過、10 項附圖待審。本輪 12 份審閱附件已在本機套件讀回核對。套件因未公告相關 Scope 跳過 6 項，因未支援 Request Object 跳過 1 項。未向 OpenID Foundation 提交認證。
+
+重現時沿用第五階段的測試憑證及三個靜態 Client。以 Go 1.27.5 設定 `GOOS=linux CGO_ENABLED=0`，從子模組執行 `go test -c -o ../../.cache/op8-lab/oidfprobe2 .`。在 `op8-lab` 依 Compose 掛載路徑提供憑證，使用專案 `op8-verify` 和前述三份原版 YAML。設定 `OIDC_PLAYWRIGHT`，依序設定三個 `GATE_PROFILE` 執行 `python -u verify8.py`，輸出至 `../op8-native-<profile>.log`，最後以 `python extract8.py` 核對。未套用測試端補丁。
+
+本機封存 `.cache/op8-evidence.zip` 的 SHA-256 為 `6e2a48d1267880b1435e5fb248fdb6e7a013d9c361bfbc58ad8fb8d9fa973c82`。含 57 個模組檔案摘要、逐案結果、操作腳本與 15 張截圖。此次 Go 回歸使用 SQLite，未重跑外部資料庫及 Keycloak。

@@ -949,6 +949,8 @@ WITH CHECK (
 
 ### 7.4 Authentication / Authorization
 
+**分階段登入。** 啟用 Identity Challenge 的 HTTP Adapter 沿用 `POST /auth/login`。帳密驗證後依既有帳號及租戶政策決定是否補驗。驗證方式與 Challenge 儲存可分別透過 DI 替換，預設使用既有 TOTP 與復原碼。無須補驗時直接完成登入。需補驗並可進行驗證時回傳 202 及五分鐘有效的一次性 Challenge，尚不建立 Session 或簽發憑證。`POST /auth/login/mfa` 僅接受 Challenge 與驗證碼或復原碼其中一種，重查帳號、租戶、啟用狀態、Revision 與效期，驗證通過並原子消耗 Challenge 後才簽發憑證。不得跨步驟保留或重送密碼。既有單次 Login 及未接入 Challenge 的 HTTP Adapter 保持相容。 登入 Challenge 不具帳號管理權限。設定驗證器須從已驗證的本人帳號另行發起，已綁定帳號不能以登入或重送設定覆寫。登入補驗只提供一個輸入欄，驗證失敗且 Challenge 仍有效時允許原頁重試。
+
 **登入憑證的原子性。** 密碼登入與外部登入先完成憑證產生及 Access JWT 簽章，再由 Store 原子建立同一租戶、帳號、Revision 的 Session 和首枚 Refresh Token。SQL Store 加入現有可寫 UOW，UOW 外使用單一短交易。任一筆新增失敗時不得留下單邊資料、回傳憑證或記錄登入成功。UOW 內須等根交易成功提交才可將憑證送給用戶端。此保證僅涵蓋憑證對，未改變 TOTP、復原碼消耗或事件紀錄的交易範圍。
 
 **選用 Identity 帳號。** `CaseSensitiveUsername` 預設 false，在同一帳號儲存區固定。一般名稱去除頭尾空白，保留拼法，唯一鍵與查找鍵一律取 Go `strings.ToLower`（false）或原拼法（true）。含 @ 的登入識別字只走現行 Email 鍵，Email 型名稱維持小寫鍵。唯一範圍、租戶及 OIDC subject 不變。Store 和 Service 模式不一致或啟用時 Store 未宣告能力即拒絕啟動。
@@ -1901,8 +1903,8 @@ v0.1.0 可調整尚未穩定的 API，但每次變更附 Release Notes／Migrati
 
 本節為開發中模組的增量契約。交付狀態與驗收歸屬見[里程碑規劃書](panGOlin-framework_里程碑規劃書.md)，詳細流程見[模組規劃書](panGOlin-framework_OIDC%20Server%20模組規劃書.md)。既有外部登入與 JWT 驗證的證據不涵蓋 OP。
 
-- OP-001（OP-A01）每個公開 issuer 對應單一可信租戶及專用簽章用途。驗證 Discovery、JWKS、精確回呼、授權碼與 S256、服務授權及兩類受眾分離。未知來源、跨租戶與未啟用端點必須拒絕。原有 Identity JWT 可獨立部署，登入、驗證、續期與撤銷均不得依賴 OP、外部 IdP、Discovery 或 OP 遷移。共存時，啟用或輪替 OP 簽章金鑰不得改變既有 JWT 簽章用途及驗證政策。各入口只接受指定的憑證，驗證失敗不得跨方案降級。所有授權碼流程強制 S256。每個機密 Client 的 Token 端點僅接受已登記的一種認證方式，預設 Basic。混用認證須在消耗憑證前拒絕。 UserInfo 僅接受 Authorization Bearer 標頭，拒絕查詢及表單 Token。Access Token 保留 `tenant_id`，ID Token 依 Client 明確選配。
-- OP-002（OP-A02）登入、同意及登出須驗證瀏覽器綁定、來源、單次證明及當前步驟。互動 GET 可建立短效授權上下文、關聯已驗證 Session，或在符合下述沿用條件時依既有同意發碼。GET 不得建立或擴大同意，也不得完成登出。外部登入 GET 回呼另依 OP-005 消耗已綁定的 state。HTML 及 Headless 共用狀態機。Identity 依租戶、帳號與 Session ID 提供唯讀狀態與 MFA 政策查核，不觸碰閒置時間。預設逐次確認同意。僅允許明確啟用的互動式非 MCP Client 在 `prompt=none` 沿用同一 Session、主體、Client 版本、owner 權限、MFA、回呼與同範圍的有效同意。衍生授權須持續核對原同意及授權，禁止延長原同意。無提示登出只允許本機確認，禁止轉址。有效提示也須確認，送出時重驗 Session 及回呼。 同意畫面與紀錄須明列租戶識別碼及 UserInfo 姓名揭露。登出錯誤頁使用固定分類，不回顯憑證與回呼。
+- OP-001（OP-A01）每個公開 issuer 對應單一可信租戶及專用簽章用途。驗證 Discovery、JWKS、精確回呼、授權碼與 S256、服務授權及兩類受眾分離。未知來源、跨租戶與未啟用端點必須拒絕。原有 Identity JWT 可獨立部署，登入、驗證、續期與撤銷均不得依賴 OP、外部 IdP、Discovery 或 OP 遷移。共存時，啟用或輪替 OP 簽章金鑰不得改變既有 JWT 簽章用途及驗證政策。各入口只接受指定的憑證，驗證失敗不得跨方案降級。公開及 MCP Client 必須使用 PKCE，其他機密 Client 建議使用。支援 S256，兌碼時驗證原始 challenge 與 verifier 的綁定，拒絕降級。每個機密 Client 的 Token 端點僅接受已登記的一種認證方式，預設 Basic。混用認證須在消耗憑證前拒絕。UserInfo 支援 Authorization Bearer 標頭及 RFC 6750 §2.2 的 POST 表單 Token，拒絕查詢及混用。Access Token 保留 `tenant_id`，ID Token 依 Client 明確選配。
+- OP-002（OP-A02）登入、同意及登出須驗證瀏覽器綁定、來源、單次證明及當前步驟。互動 GET 可建立短效授權上下文、關聯已驗證 Session，或在符合下述沿用條件時依既有同意發碼。GET 不得建立或擴大同意，也不得完成登出。外部登入 GET 回呼另依 OP-005 消耗已綁定的 state。HTML 及 Headless 共用狀態機。分階段登入透過公開 Port 注入，OP 將 Challenge 綁定至原互動，僅於補驗步驟接受對應的驗證碼或復原碼。OP 透過自身的身分契約，依租戶、帳號與 Session ID 唯讀查核狀態及既有 MFA 政策，不觸碰閒置時間。預設逐次確認同意。僅允許明確啟用的互動式非 MCP Client 在 `prompt=none` 沿用同一 Session、主體、Client 版本、owner 權限、MFA、回呼與同範圍的有效同意。衍生授權須持續核對原同意及授權，禁止延長原同意。無提示登出只允許本機確認，禁止轉址。有效提示也須確認，送出時重驗 Session 及回呼。 同意畫面與紀錄須明列租戶識別碼及 UserInfo 姓名揭露。登出錯誤頁使用固定分類，不回顯憑證與回呼。
 - OP-003（OP-A03）授權狀態與必要稽核由同一可寫根 UOW 完成。只在確認提交後輸出憑證。三庫驗證單次兌換、Refresh 輪替、重放撤銷、跨節點競爭、稽核故障及提交結果不明。已驗證的重放須在撤銷提交後才回協定拒絕。
 - OP-004（OP-A04）管理 API 獨立選配。以目前租戶、權限及資源歸屬控制操作與對帳，變更具 revision 條件。測試一次性密鑰、過期版本、撤權、結果遮罩、禁止自動重送與未掛載後台資產。變更同意沿用或 Token 認證方式需 Client 政策權限。 調整 `includeTenantID` 或 `userInfoClaims` 同樣需要 `client.policy`，服務及 MCP Client 不得開啟。
 - OP-005（OP-A05）以獨立 Root DI 契約 `InteractionUI`、`SessionResolver`、`AuthenticationProvider` 處理呈現、既有 Session 及登入方式。重驗租戶、權威 Session、強度、新鮮度、授權與同意。上游交換在 OP 交易外進行。原瀏覽器、互動、來源與單次 state 必須吻合，取得本機 Identity Session 後才能核發本機授權碼。測試重放、撤權、未綁定、權威故障及強制重新登入。 ACRProvider、UserInfoClaimsProvider 分別由 DI 替換，預設不提供額外資料。ACR 只用已驗證 Session 的可信證據，必要等級無法滿足時拒絕。UserInfo 只在 Client 允許、明確請求、同意和當前授權均有效時提供姓名，Provider 故障不得回傳部分資料。

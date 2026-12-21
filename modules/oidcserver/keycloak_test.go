@@ -64,7 +64,7 @@ func TestKeycloakAcrossNodes(t *testing.T) {
 			p := must(svc.UpsertProvider(ctx, upstream.ProviderConfig{ID: "corp", TenantID: tenant, Name: "Corp", ClientID: "upstream", ClientSecret: "fixture-only", IssuerURL: idp + "/realms/oidc-gate", RedirectURL: issuer + "/external/callback", Enabled: true, CAPEM: string(pem)}))
 			ok(db.CreateLink(ctx, upstream.ExternalLink{TenantID: tenant, ProviderID: p.ID, ProviderGeneration: p.Generation, IssuerURL: p.IssuerURL, ExternalSubject: "bc0ed39b-25fe-42cf-a9b6-e918da438e47", AccountID: user.ID, LinkedAt: time.Now()}))
 		}
-		return must(op.New(ctx, op.Config{Tenant: tenant, Issuer: issuer, Identity: n.svc, Keys: kr, Store: records, UOW: n.mgr, Audit: audit.NewRecorder(n.d), Authentication: &mixed{&bridge{client: svc}}, Product: "Gate", Clock: clock.System(), UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Authorize: func(context.Context, op.Access) error { return nil }}))
+		return must(op.New(ctx, op.Config{Tenant: tenant, Issuer: issuer, Identity: n.identity, Keys: kr, Store: records, UOW: n.mgr, Audit: audit.NewRecorder(n.d), Authentication: &mixed{&bridge{client: svc}}, Product: "Gate", Clock: clock.System(), UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Authorize: func(context.Context, op.Access) error { return nil }}))
 	}
 	server := nodeFor(true)
 	secret := createRP(t, server, issuer, tenant, "demo", "https://rp.test/cb")

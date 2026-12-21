@@ -248,6 +248,8 @@ Before switching back to false, run `InspectUsernameCase` and resolve case colli
 
 ### A. Enrolling and Confirming TOTP 2FA
 
+Inject a challenge store into `NewHandlerWithMFA`. If `POST /auth/login` returns 202, send the `challenge` and either `code` or `recoveryCode` to `POST /auth/login/mfa`. Only signed-in users can enroll through `/me/totp/enroll` and `/me/totp/confirm`.
+
 ```go title="Enroll and confirm RFC 6238 TOTP 2FA ✅"
 func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
 	// 1. Generate a pending secret and otpauth:// URI (render as QR code; TOTP is not yet enabled)

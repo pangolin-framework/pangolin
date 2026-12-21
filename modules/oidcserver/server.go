@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +19,6 @@ import (
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
-	"github.com/pangolin-framework/pangolin/modules/identity"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
@@ -34,13 +32,6 @@ type Store interface {
 	Read(context.Context, string, string) ([]byte, int64, error)
 	Write(context.Context, string, string, int64, []byte) error
 	IDs(context.Context, string, string, int) ([]string, error)
-}
-
-type Identity interface {
-	Login(context.Context, identity.LoginRequest) (identity.AuthTokens, error)
-	VerifySession(context.Context, string) (identity.Session, identity.Account, error)
-	CheckSession(context.Context, string, string, string) error
-	RevokeSession(context.Context, string, string, string) error
 }
 
 type Auditor interface {
@@ -228,9 +219,6 @@ func unavailable(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, `{"error":"temporarily_unavailable"}`)
 }
 
-//go:embed login.css
-var loginStyle []byte
-
 var routes = map[string]string{
 	"/external/callback":                "GET",
 	"/.well-known/openid-configuration": "GET",
@@ -268,9 +256,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, s.path)
-	if path == "/login.css" && s.cfg.UI != nil && r.Method == "GET" {
+	if path == "/login.css" && r.Method == "GET" {
+		style, ok := s.cfg.UI.(interactionui.StylesheetProvider)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		_, _ = w.Write(loginStyle)
+		_, _ = io.WriteString(w, style.Stylesheet())
 		return
 	}
 	if path == "/register" {
@@ -285,6 +278,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.register(ctx, w, r)
 		return
+	}
+	// Keep the provider's continuation path while binding the public form
+	// endpoint to the pending second-factor step.
+	factorEndpoint := strings.HasPrefix(path, "/authorize/") && strings.HasSuffix(path, "/mfa")
+	if factorEndpoint {
+		path = strings.TrimSuffix(path, "/mfa")
+		if !identifier.MatchString(strings.TrimPrefix(path, "/authorize/")) {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	route := path
 	for _, prefix := range []string{"/authorize/", "/logout/"} {
@@ -339,8 +342,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if route == "/userinfo" {
 		if r.Form.Has("access_token") {
-			protocolError(w, 400, "invalid_request")
-			return
+			// ParseForm populates PostForm only for form-encoded POSTs here.
+			// Normalize a single RFC 6750 §2.2 credential on the cloned request.
+			token := r.PostForm.Get("access_token")
+			if token == "" || len(r.Header.Values("Authorization")) != 0 || strings.IndexFunc(token, func(r rune) bool { return r <= ' ' || r > '~' }) >= 0 {
+				protocolError(w, 400, "invalid_request")
+				return
+			}
+			r.Header.Set("Authorization", "Bearer "+token)
+			r.PostForm.Del("access_token")
+			r.Form.Del("access_token")
 		}
 		fields := strings.Fields(r.Header.Get("Authorization"))
 		if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
@@ -368,6 +379,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var resume continuation
 	if route == "/authorize/" && r.PostForm.Has("provider") {
+		if factorEndpoint {
+			w.WriteHeader(400)
+			return
+		}
 		s.beginExternal(ctx, w, r)
 		return
 	}
@@ -392,7 +407,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out := &response{header: make(http.Header)}
 	var incident audit.Record
 	e = s.cfg.UOW.Within(ctx, uow.Options{Mode: mode}, func(c context.Context) error {
-		a := &adapter{Server: s, versions: map[string]int64{}, route: route, resume: resume}
+		a := &adapter{Server: s, versions: map[string]int64{}, route: route, resume: resume, factorEndpoint: factorEndpoint}
 		defer func() {
 			if a.incident != "" {
 				sc, _ := uow.Current(c)
@@ -438,11 +453,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 		return
 	}
-	if (route == "/authorize/" || route == "/logout/") && out.status == http.StatusSeeOther && out.header.Get("Location") != "" && r.Header.Get("Sec-Fetch-Mode") == "navigate" {
+	if _, hasNav := s.cfg.UI.(interactionui.Navigator); hasNav && (route == "/authorize/" || route == "/logout/") && out.status == http.StatusSeeOther && out.header.Get("Location") != "" && r.Header.Get("Sec-Fetch-Mode") == "navigate" {
 		for _, v := range out.header.Values("Set-Cookie") {
 			w.Header().Add("Set-Cookie", v)
 		}
-		if browserReturn(w, r, out.header.Get("Location")) {
+		if browserReturn(w, r, s.cfg.UI, out.header.Get("Location")) {
 			return
 		}
 	}

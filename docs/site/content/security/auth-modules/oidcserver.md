@@ -28,14 +28,16 @@ go -C modules/oidcserver test -count=1 -v ./...
 
 ## 掛載服務與替換登入頁
 
+由宿主將既有 Identity 服務與建立它的同一份組態交給 `identityadapter.New(svc, cfg)`，結果設為 `Config.Identity`。自訂來源可直接實作 `oidcserver.Identity`。只使用外部登入時可省略 `PasswordAuthenticator`。內建 Organization 跨節點授權使用 `database.CatalogMembership`。
+
 1. 準備 [Identity](accounts.md)、KeyRing、稽核及 UOW，套用子模組遷移。每個租戶指定一個固定的 `https://host/t/{tenant}`，並以 `Config.Authorize` 檢查權限。
-2. 一起註冊 `oidcserver.Module` 與 `interactionui.Module`。啟動後取得 `Server(tenant)`，掛到該租戶路徑。可讀取 `/t/{tenant}/.well-known/openid-configuration` 確認 issuer。
-3. 只改登入表單時，用 `interactionui.Module.Overrides` 提供 `login.html`。整套替換時，在 `PostConfigure` 呼叫 `ReplaceContract` 替換 `InteractionUI`。保留伺服器給的表單網址與 `csrf` 欄位。可執行範例見 `interactionui/ui_test.go`。
+2. 只註冊 `oidcserver.Module` 時採用 JSON 互動。需要預設 HTML 頁面時，另從 `pangolin-ui/modules/oidcserver` 匯入 `oidcui` 並一同註冊 `oidcui.Module`。啟動後取得 `Server(tenant)`，掛到該租戶路徑。可讀取 `/t/{tenant}/.well-known/openid-configuration` 確認 issuer。
+3. 只改登入表單時，用 `oidcui.Module.Overrides` 提供 `login.html`。整套替換時，在 `PostConfigure` 呼叫 `ReplaceContract` 替換 `InteractionUI`。保留伺服器給的表單網址與 `csrf` 欄位。可執行範例見 `pangolin-ui/modules/oidcserver/ui_test.go`。
 4. 需要管理 API 時才掛載 `Server.Admin` 至 `/t/{tenant}/api/v1/oidc-admin/`。Host 負責驗證獨立管理 Session、MFA 及寫入請求的 CSRF。可先用 `GET capabilities` 查詢權限。此模組不提供管理後台頁面。
 
 ## 設定 Client 認證、同意和登出
 
-所有授權碼流程都要在授權時傳送 `code_challenge_method=S256` 和對應的 `code_challenge`，換碼時送出原始 `code_verifier`。互動式機密 Client 預設用 `client_secret_basic`。若需在 Token 端點用表單傳送密鑰，將 `tokenEndpointAuthMethod` 設為 `client_secret_post`。每次只用登記的方式，內省與撤銷仍使用 Basic。禁止記錄表單密鑰。
+公開與 MCP Client 必須使用 PKCE，其他機密 Client 建議使用。使用時，授權請求傳送 `code_challenge_method=S256` 和對應的 `code_challenge`，換碼時送出原始 `code_verifier`。互動式機密 Client 預設用 `client_secret_basic`。若需在 Token 端點用表單傳送密鑰，將 `tokenEndpointAuthMethod` 設為 `client_secret_post`。每次只用登記的方式，內省與撤銷仍使用 Basic。禁止記錄表單密鑰。
 
 預設逐次確認同意。非 MCP 的互動式 Client 可啟用 `reuseConsent`。此後 `prompt=none` 只會沿用相同 Session、帳號、Client 版本、owner 權限、MFA 狀態、回呼及相同 Scope 順序的有效同意。收到 `login_required` 或 `consent_required` 時請重新啟動互動流程。撤銷原同意後，OP 會拒絕衍生授權。需要即時撤權的資源端應使用內省。
 
@@ -48,7 +50,7 @@ go -C modules/oidcserver test -count=1 -v ./...
 在 Root 的 `PostConfigure` 分別以 `ReplaceContract` 替換 `ACRProvider` 和 `UserInfoClaimsProvider`。直接使用 `New` 時改用 `Config.ACR`、`Config.UserInfo`。兩者預設不提供額外資料。
 
 - ACR 只能來自已驗證的 Session。所有節點應公告一致的支援值。不可照抄 `acr_values` 或推測上游驗證強度。必要的 `acr` 條件無法滿足時會拒絕授權。
-- 要讀取姓名，將 Client 的 `userInfoClaims` 設為 `["name"]`，並在授權請求的 `claims` 參數傳入 `{"userinfo":{"name":{"essential":true}}}`。經使用者同意後，以 `Authorization: Bearer` 標頭呼叫 UserInfo。OP 重新檢查授權和 `claim.issue`。查詢字串或表單中的 Token 會被拒絕。
+- 要讀取姓名，將 Client 的 `userInfoClaims` 設為 `["name"]`，並在授權請求的 `claims` 參數傳入 `{"userinfo":{"name":{"essential":true}}}`。經使用者同意後，以 `Authorization: Bearer` 標頭呼叫 UserInfo。OP 重新檢查授權和 `claim.issue`。也可使用 `application/x-www-form-urlencoded` 的 POST 表單傳送 `access_token`。請勿混用兩種方式或把 Token 放在網址中。
 
 自訂同意頁應顯示 `View.IncludeTenantID` 和 `View.UserInfoClaims` 所代表的揭露項目。登出錯誤頁按 `View.LogoutError` 顯示固定原因，避免輸出 Token 或回呼網址。
 
@@ -60,7 +62,7 @@ MCP 和 DCR 都要明確啟用。設定 `Config.MCP` 的資源網址和 Scope，
 
 ## 設定登入外觀、稽核及清理
 
-先以 `Config.Brand` 設定租戶的 `Language`（`zh-Hant`、`en`、`ja`）、`Palette`（`forest`、`ocean`、`plum`）和 `Background`（`plain`、`mist`）。例如 `Logo` 設為 `portal` 時，宿主需提供同源檔案 `/oidc-brand/portal.svg`。請保留 `{issuer}/login.css` 路由。
+預設頁面採用晨光藍砂（`dawn`）與 `mist` 背景。先以 `Config.Brand` 設定租戶的 `Language`（`zh-Hant`、`en`、`ja`）、`Palette`（`dawn`）和 `Background`（`plain`、`mist`）。例如 `Logo` 設為 `portal` 時，宿主需提供同源檔案 `/oidc-brand/portal.svg`。請保留 `{issuer}/login.css` 路由。
 
 `oidcserver.AdminOpenAPI()` 回傳管理 API 的 OpenAPI 3.0.3 JSON。需要查詢稽核事件時，依序套用 `audit.MigrationsFor`、`audit.ChainMigrationsFor`，再將 `audit.NewManager` 建立的服務傳入 `Config.AuditReader`。使用有 `audit.read` 權限的管理 Session 呼叫 `GET audit?action=oidc.login`。未設定讀取服務時此端點回 404。
 

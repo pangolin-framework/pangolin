@@ -2,13 +2,55 @@ package oidcserver
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
-	"github.com/pangolin-framework/pangolin/modules/identity"
 )
+
+// Identity is the local session authority for a tenant. CheckSession is
+// read-only and must not extend a session's idle deadline.
+type Identity interface {
+	VerifySession(context.Context, string) (Session, error)
+	CheckSession(context.Context, string, string, string) error
+	RevokeSession(context.Context, string, string, string) error
+}
+
+// Session exposes only the claims used by the OP.
+type Session struct {
+	ID, TenantID, AccountID, Username string
+	CreatedAt, ExpiresAt              time.Time
+	MFAVerified                       bool
+}
+
+// PasswordAuthenticator is optional for hosts using external login only.
+type PasswordAuthenticator interface {
+	Login(context.Context, LoginRequest) (string, error)
+}
+
+// MFAAuthenticator delegates both steps to the same login authority.
+// BeginLogin returns exactly one of a session token or a pending challenge.
+type MFAAuthenticator interface {
+	BeginLogin(context.Context, LoginRequest) (sessionToken, challenge string, err error)
+	CompleteLogin(context.Context, FactorRequest) (string, error)
+}
+
+type FactorRequest struct {
+	TenantID, Challenge, Code, RecoveryCode string
+}
+
+type LoginRequest struct {
+	TenantID, Identifier, Password, TOTPCode, RecoveryCode string
+}
+
+// ErrInvalidFactor allows retrying the existing challenge with a new browser proof.
+var ErrInvalidFactor = errors.New("oidc: invalid second factor")
+
+// ErrFactorRequired is returned only when the login authority requests it.
+var ErrFactorRequired = errors.New("oidc: additional authentication required")
 
 // SessionResolver returns a candidate local Identity session token. An empty
 // token means no session. An error means the authority could not be consulted.
@@ -37,7 +79,8 @@ type LoginContext struct {
 	Identity         Identity
 }
 type LoginMethods struct {
-	Password func(context.Context, identity.LoginRequest) (string, error)
+	MFA      MFAAuthenticator
+	Password func(context.Context, LoginRequest) (string, error)
 	External map[string]ExternalMethod
 }
 
@@ -52,16 +95,33 @@ type ExternalMethod struct {
 type LocalAuthentication struct{}
 
 func (LocalAuthentication) Methods(_ context.Context, in LoginContext) (LoginMethods, error) {
-	return LoginMethods{Password: func(ctx context.Context, req identity.LoginRequest) (string, error) {
-		result, err := in.Identity.Login(ctx, req)
-		if err != nil {
-			return "", err
+	var methods LoginMethods
+	if auth, ok := in.Identity.(PasswordAuthenticator); ok {
+		methods.Password = auth.Login
+	}
+	methods.MFA, _ = in.Identity.(MFAAuthenticator)
+	return methods, nil
+}
+
+// A supplied challenge provider owns both staged and single-request logins.
+// An inline factor must never select a different password-only authority.
+func (m LoginMethods) begin(ctx context.Context, in LoginRequest) (token, challenge string, err error) {
+	if m.MFA == nil {
+		if m.Password == nil {
+			return "", "", denied
 		}
-		if result.Account.TenantID != in.Tenant {
-			return "", invalid
-		}
-		return result.SessionToken, nil
-	}}, nil
+		token, err = m.Password(ctx, in)
+		return token, "", err
+	}
+	proof := FactorRequest{TenantID: in.TenantID, Code: in.TOTPCode, RecoveryCode: in.RecoveryCode}
+	in.TOTPCode, in.RecoveryCode = "", ""
+	token, challenge, err = m.MFA.BeginLogin(ctx, in)
+	if err != nil || challenge == "" || token != "" || proof.Code == "" && proof.RecoveryCode == "" {
+		return token, challenge, err
+	}
+	proof.Challenge = challenge
+	token, err = m.MFA.CompleteLogin(ctx, proof)
+	return token, "", err
 }
 
 func (s *Server) methods(ctx context.Context, x *g.AuthnSession) (LoginMethods, error) {
@@ -78,22 +138,17 @@ func (s *Server) methods(ctx context.Context, x *g.AuthnSession) (LoginMethods, 
 			return LoginMethods{}, invalid
 		}
 	}
-	if m.Password == nil && len(m.External) == 0 {
+	if m.Password == nil && m.MFA == nil && len(m.External) == 0 {
 		return LoginMethods{}, denied
 	}
 	return m, nil
 }
 
-func (s *Server) verify(ctx context.Context, token string) (identity.Session, identity.Account, bool) {
+func (s *Server) verify(ctx context.Context, token string) (Session, bool) {
 	if token == "" {
-		return identity.Session{}, identity.Account{}, false
+		return Session{}, false
 	}
-	sess, acc, err := s.cfg.Identity.VerifySession(ctx, token)
-	valid := err == nil && sess.ID != "" && sess.TenantID == s.cfg.Tenant && acc.TenantID == s.cfg.Tenant && acc.ID != "" && acc.ID == sess.AccountID && (!s.cfg.RequireMFA && !acc.TOTPEnabled || sess.MFAVerified)
-	// Recheck the Identity tenant's current MFA policy, including sessions
-	// issued by an external login or before MFA became mandatory.
-	if valid && !sess.MFAVerified {
-		valid = s.cfg.Identity.CheckSession(ctx, s.cfg.Tenant, acc.ID, sess.ID) == nil
-	}
-	return sess, acc, valid
+	sess, err := s.cfg.Identity.VerifySession(ctx, token)
+	valid := err == nil && sess.ID != "" && sess.AccountID != "" && sess.TenantID == s.cfg.Tenant && (!s.cfg.RequireMFA || sess.MFAVerified)
+	return sess, valid
 }

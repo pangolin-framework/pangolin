@@ -32,6 +32,7 @@ import (
 	upstream "github.com/pangolin-framework/pangolin/modules/identity/oidc"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	store "github.com/pangolin-framework/pangolin/modules/oidcserver/database"
+	"github.com/pangolin-framework/pangolin/modules/oidcserver/identityadapter"
 	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -60,6 +61,7 @@ type node struct {
 	defaults uow.DefaultOptions
 	mgr      uow.UnitOfWorkManager
 	svc      *identity.Service
+	identity op.Identity
 	res      database.Resource
 }
 
@@ -109,8 +111,9 @@ func openNode(t *testing.T, engine, file string, kr *keyring.Manager) *node {
 		runner := must(migration.New(db, d, migration.JoinFS(map[string]fs.FS{"upstream": upstream.MigrationsFor(d.Engine), "identity": iddb.MigrationsFor(d.Engine), "oidcserver": store.MigrationsFor(d.Engine), "events": ev.MigrationsFor(d.Engine), "audit": audit.MigrationsFor(d.Engine), "audit_chain": audit.ChainMigrationsFor(d.Engine)}), 4400002, 5000000))
 		ok(runner.Apply(ctx, []migration.ModuleMigrations{{Module: "identity", Directory: "identity"}, {Module: "audit", Directory: "audit"}, {Module: "audit_chain", Directory: "audit_chain", DependsOn: []string{"audit"}}, {Module: "events", Directory: "events"}, {Module: "upstream", Directory: "upstream", DependsOn: []string{"identity"}}, {Module: "oidcserver", Directory: "oidcserver"}}))
 	}
-	svc := must(identity.NewService(identity.Config{Store: must(iddb.NewStore(db, d)), KeyRing: kr, Encryptor: must(keyring.NewAESGCMEncryptor(kr, true)), Issuer: "https://id.test", Audience: "api", PasswordParams: identity.PasswordParams{MemoryKiB: 8192, Iterations: 1, Parallelism: 1, MinLength: 8}}))
-	return &node{d, db, defaults, m, svc, r}
+	cfg := identity.Config{Store: must(iddb.NewStore(db, d)), KeyRing: kr, Encryptor: must(keyring.NewAESGCMEncryptor(kr, true)), Issuer: "https://id.test", Audience: "api", PasswordParams: identity.PasswordParams{MemoryKiB: 8192, Iterations: 1, Parallelism: 1, MinLength: 8}}
+	svc := must(identity.NewService(cfg))
+	return &node{d, db, defaults, m, svc, identityadapter.NewWithChallenges(svc, cfg, identityadapter.ChallengeStore{Store: must(store.New(d, cfg.Encryptor))}), r}
 }
 
 type faultAudit struct {
@@ -165,7 +168,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	original := must(kr.Active(ctx, keyring.PurposeJWTSigning))
 	must(kr.Rotate(ctx, "oidc."+tenant, keyring.AlgRS256))
 	account := must(n.svc.Register(ctx, identity.RegisterRequest{TenantID: tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
-	cfg := op.Config{Tenant: tenant, Issuer: iss, Product: "Example", UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Keys: kr, Clock: clock.System(), Identity: n.svc, UOW: n.mgr, Store: must(store.New(n.d, must(keyring.NewAESGCMEncryptor(kr, true)))), Audit: audit.NewRecorder(n.d)}
+	cfg := op.Config{Tenant: tenant, Issuer: iss, Product: "Example", UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Keys: kr, Clock: clock.System(), Identity: n.identity, UOW: n.mgr, Store: must(store.New(n.d, must(keyring.NewAESGCMEncryptor(kr, true)))), Audit: audit.NewRecorder(n.d)}
 	log := &faultAudit{Auditor: cfg.Audit}
 	var incidents bytes.Buffer
 	cfg.SecurityLog = must(audit.NewSecurityLog(&incidents))
@@ -196,7 +199,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	host := must(rt.New(rt.Options{DrainTimeout: time.Second, CleanupTimeout: time.Second}, []config.Source{{Name: "defaults", Values: map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4"}}}))
 	bridge := newBridge(t, ctx, n, kr, tenant, account.ID, iss)
 	root := &op.Module{Tenants: []op.Config{cfg}}
-	ok(rt.StartRoot(ctx, host, root, &ui.Module{}, bridge))
+	ok(rt.StartRoot(ctx, host, root, bridge))
 	defer func() { ok(host.Stop(ctx)) }()
 	server, found := root.Server(tenant)
 	if !found {
@@ -328,11 +331,13 @@ func exerciseProvider(t *testing.T, engine string) {
 	deny.Store(false)
 	start := oa.AuthCodeURL("state", oauth2.S256ChallengeOption(oauth2.GenerateVerifier()))
 	page := must(hc.Get(start))
-	html := string(must(io.ReadAll(page.Body)))
+	var loginView ui.View
+	ok(json.NewDecoder(page.Body).Decode(&loginView))
 	page.Body.Close()
-	if page.Header.Get("Referrer-Policy") != "strict-origin" || !strings.Contains(html, `name="csrf"`) || !strings.Contains(html, `type="password"`) || !strings.Contains(html, "Corporate SSO") {
-		t.Fatal("missing HTML login")
+	if page.Header.Get("Content-Type") != "application/json" || loginView.Step != "login" || loginView.CSRF == "" || !loginView.ShowPassword || len(loginView.Providers) != 1 || loginView.Providers[0].Label != "Corporate SSO" {
+		t.Fatal("missing headless login")
 	}
+	req("GET", iss+"/login.css", "", "", "", 404)
 	badOrigin := must(http.NewRequest("POST", iss+"/authorize/probe", strings.NewReader("csrf=fake")))
 	badOrigin.Header.Set("Content-Type", form)
 	badOrigin.Header.Set("Origin", "https://other.test")
@@ -418,7 +423,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	peerNode := openNode(t, engine, file, kr)
 	peerConfig := cfg
 	peerConfig.ACR, peerConfig.UserInfo = &assurance{}, &directory{}
-	peerConfig.UOW, peerConfig.Identity = peerNode.mgr, peerNode.svc
+	peerConfig.UOW, peerConfig.Identity = peerNode.mgr, peerNode.identity
 	peerConfig.Store = must(store.New(peerNode.d, must(keyring.NewAESGCMEncryptor(kr, true))))
 	peer := must(op.New(ctx, peerConfig))
 	race := func(v url.Values, separate bool) {
@@ -583,12 +588,32 @@ func exerciseProvider(t *testing.T, engine string) {
 	ok(json.Unmarshal(req("GET", start+"&prompt=login", "", form, "", 200), &step))
 	login := url.Values{"username": {"demo"}, "password": {"Test-only-3xy!"}, "csrf": {step.CSRF}}
 	ok(json.Unmarshal(req("POST", srv.URL+step.Action, login.Encode(), form, "", 200), &step))
-	if step.Step != "mfa" {
+	if step.Step != "mfa" || !strings.HasSuffix(step.Action, "/mfa") {
 		t.Fatal("missing second factor")
 	}
-	login.Set("csrf", step.CSRF)
-	login.Set("recovery", codes[0])
-	ok(json.Unmarshal(req("POST", srv.URL+step.Action, login.Encode(), form, "", 200), &step))
+	// A wrong code retains the challenge and rotates the browser proof.
+	firstProof := step.CSRF
+	bad := url.Values{"csrf": {firstProof}, "code": {"wrong"}}
+	ok(json.Unmarshal(req("POST", srv.URL+step.Action, bad.Encode(), form, "", 200), &step))
+	if step.Step != "mfa" || !step.InvalidFactor || step.CSRF == firstProof {
+		t.Fatal("cannot retry MFA")
+	}
+	// Resume on a second OP instance with only the browser proof and factor.
+	factor := url.Values{"csrf": {step.CSRF}, "code": {codes[0]}}
+	second := httptest.NewRequestWithContext(ctx, "POST", srv.URL+step.Action, strings.NewReader(factor.Encode()))
+	second.Header.Set("Content-Type", form)
+	second.Header.Set("Origin", srv.URL)
+	second.Header.Set("Accept", "application/json")
+	for _, cookie := range hc.Jar.Cookies(second.URL) {
+		second.AddCookie(cookie)
+	}
+	out := httptest.NewRecorder()
+	peer.ServeHTTP(out, second)
+	if out.Code != 200 {
+		t.Fatalf("second factor on peer returned %d", out.Code)
+	}
+	hc.Jar.SetCookies(second.URL, out.Result().Cookies())
+	ok(json.Unmarshal(out.Body.Bytes(), &step))
 	if step.Step != "consent" {
 		t.Fatal("recovery code did not complete MFA")
 	}
@@ -599,6 +624,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	// The old recovery code cannot be used in a new interaction.
 	ok(json.Unmarshal(req("GET", start+"&prompt=login", "", form, "", 200), &step))
 	login.Set("csrf", step.CSRF)
+	login.Set("recovery", codes[0])
 	replayed := req("POST", srv.URL+step.Action, login.Encode(), form, "", 303)
 	if !strings.Contains(string(replayed), "error=access_denied") {
 		t.Fatal("recovery replay")

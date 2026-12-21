@@ -108,11 +108,11 @@ func TestOwnerAcrossNodes(t *testing.T) {
 			config := func(n *node) op.Config {
 				keys := must(keyring.NewManager(must(krdb.NewStore(n.db, d, wrapper))))
 				enc := must(keyring.NewAESGCMEncryptor(keys, true))
-				return op.Config{Tenant: tenant, Issuer: issuer, Identity: n.svc, Keys: keys, Store: must(store.New(d, enc)), UOW: n.mgr, Audit: audit.NewRecorder(d), Product: "Gate", Clock: clock.System(), UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Authorize: func(context.Context, op.Access) error { return nil }}
+				return op.Config{Tenant: tenant, Issuer: issuer, Identity: n.identity, Keys: keys, Store: must(store.New(d, enc)), UOW: n.mgr, Audit: audit.NewRecorder(d), Product: "Gate", Clock: clock.System(), UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Authorize: func(context.Context, op.Access) error { return nil }}
 			}
 			ca, cb := config(a), config(b)
 			must(ca.Keys.Rotate(ctx, "oidc."+tenant, keyring.AlgRS256))
-			user := must(ca.Identity.(*identity.Service).Register(ctx, identity.RegisterRequest{TenantID: tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
+			user := must(a.svc.Register(ctx, identity.RegisterRequest{TenantID: tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
 			principal := scope.PrincipalRef{Kind: "user", ID: user.ID}
 			for _, id := range []string{"admin", user.ID} {
 				q := fmt.Sprintf("INSERT INTO %s(tenant_id,principal_kind,principal_id,state,revision) VALUES(%s)", d.Table("pangolin_security", "tenant_memberships"), d.Placeholders(1, 5))
@@ -140,13 +140,56 @@ func TestOwnerAcrossNodes(t *testing.T) {
 			}
 			must(left.SetOrganizationMembership(admin, contracts.SetMembership{Command: cmd(1, "join"), Principal: principal, Role: "member"}))
 			grants := policy.NewMemoryGrantStore()
-			if must(left.CheckMembership(ctx, principal, ref)) != must(right.CheckMembership(ctx, principal, ref)) {
-				t.Fatal("unchanged membership revision differs across nodes")
-			}
 			ok(grants.SetGrant(ctx, policy.Grant{Scope: ref, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(principal), Permission: "reports.read", Decision: policy.Allow}))
-			for c, st := range map[*op.Config]*organization.Store{&ca: left, &cb: right} {
-				c.Owners = map[string]op.OwnerPolicy{"demo": {Ref: ref, Membership: must(organization.NewProvider(st)), Permissions: &policy.GrantAuthorizer{Store: grants}, Permission: "reports.read"}}
+			membershipFor := func(n *node, org *organization.Store) store.CatalogMembership {
+				return store.CatalogMembership{Membership: must(organization.NewProvider(org)), Tenants: tenancydb.Authority{DB: n.db, Dialect: d}, Dialect: d}
 			}
+			var revision string
+			for c, membership := range map[*op.Config]store.CatalogMembership{&ca: membershipFor(a, left), &cb: membershipFor(b, right)} {
+				c.Owners = map[string]op.OwnerPolicy{"demo": {Ref: ref, Membership: membership, Permissions: &policy.GrantAuthorizer{Store: grants}, Permission: "reports.read"}}
+				ok(c.UOW.Within(admin, uow.Options{Mode: uow.ReadOnly}, func(ctx context.Context) error {
+					current, err := membership.CheckMembership(ctx, principal, ref)
+					if err != nil {
+						return err
+					}
+					if current == "" || revision != "" && revision != current {
+						return errors.New("membership revision differs across OP nodes")
+					}
+					revision = current
+					return nil
+				}))
+			}
+			t.Run("catalog", func(t *testing.T) {
+				m := membershipFor(a, left)
+				if _, err := m.CheckMembership(ctx, principal, ref); err == nil {
+					t.Fatal("missing scope accepted")
+				}
+				ok(a.mgr.Within(admin, uow.Options{Mode: uow.ReadOnly}, func(work context.Context) error {
+					other := ref
+					other.TenantID = "other"
+					if _, e := m.CheckMembership(work, principal, other); e == nil {
+						return errors.New("another tenant accepted")
+					}
+					if _, e := m.CheckMembership(work, scope.PrincipalRef{ID: "missing", Kind: "user"}, ref); e == nil {
+						return errors.New("missing tenant membership accepted")
+					}
+					if _, e := m.CheckMembership(work, principal, scope.ScopeRef{}); e == nil {
+						return errors.New("invalid owner accepted")
+					}
+					other = ref
+					other.ID = "00000000-0000-4000-8000-000000000000"
+					if _, e := m.CheckMembership(work, principal, other); e == nil {
+						return errors.New("absent owner accepted")
+					}
+					fake := &membership{ref: ref, user: principal}
+					fake.revision.Store(-2)
+					m.Membership = fake
+					if _, e := m.CheckMembership(work, principal, ref); !errors.Is(e, scope.ErrAuthorityUnavailable) {
+						return errors.New("empty revision accepted")
+					}
+					return nil
+				}))
+			})
 			first, second := must(op.New(ctx, ca)), must(op.New(ctx, cb))
 			secret := createRP(t, first, issuer, tenant, "demo", "https://rp.test/cb")
 			t.Run("shared-state", func(t *testing.T) { sharedState(t, ca, cb, second) })

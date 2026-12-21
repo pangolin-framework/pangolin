@@ -12,7 +12,7 @@ import (
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
-	"github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
@@ -112,8 +112,8 @@ func TestLoginStepBoundaries(t *testing.T) {
 	invoke := func(step string, methods authMethodStub, fields url.Values) {
 		t.Helper()
 		s.cfg.Authentication = methods
-		a := &adapter{Server: s, clients: map[string]Client{"app": {Kind: "public", Revision: 1}}}
-		x := &g.AuthnSession{ID: "challenge", Status: g.StatusPending, ClientID: "app", Store: map[string]any{"step": step, "revision": "1", "user": digest("demo"), "proof": digest("browser.csrf")}}
+		a := &adapter{Server: s, factorEndpoint: step == "mfa", clients: map[string]Client{"app": {Kind: "public", Revision: 1}}}
+		x := &g.AuthnSession{ID: "challenge", Status: g.StatusPending, ClientID: "app", Store: map[string]any{"step": step, "revision": "1", "challenge": "opaque", "proof": digest("browser.csrf")}}
 		x.Scopes = "openid"
 		r := httptest.NewRequest("POST", "/authorize/challenge", nil)
 		r.AddCookie(&http.Cookie{Name: "__Secure-op-challenge", Value: "browser"})
@@ -132,7 +132,7 @@ func TestLoginStepBoundaries(t *testing.T) {
 	invoke("external", unavailable, url.Values{})
 	invoke("unknown", unavailable, url.Values{})
 	invoke("mfa", unavailable, url.Values{"username": {"switched"}})
-	prompt := authMethodStub{methods: LoginMethods{Password: func(context.Context, identity.LoginRequest) (string, error) { return "", identity.ErrTOTPRequired }}}
+	prompt := authMethodStub{methods: LoginMethods{Password: func(context.Context, LoginRequest) (string, error) { return "", ErrFactorRequired }}}
 	invoke("mfa", prompt, url.Values{"username": {"demo"}})
 	invoke("mfa", prompt, url.Values{"username": {"demo"}, "totp": {"123456"}, "recovery": {"unused"}})
 	onlyExternal := authMethodStub{methods: LoginMethods{External: map[string]ExternalMethod{"test": {Label: "External", Begin: func(context.Context) (string, string, error) { return "", "", errOffline }, Complete: func(context.Context, string, string) (string, error) { return "", errOffline }}}}}
@@ -200,17 +200,142 @@ func TestMalformedCleanupRecords(t *testing.T) {
 	}
 }
 
+type testNavigation struct{ brokenUI }
+
+func (n testNavigation) Continue(target string) ([]byte, error) { return []byte(target), n.err }
+
 func TestBrowserReturnValidation(t *testing.T) {
 	r := httptest.NewRequest("POST", "/authorize/continue", nil)
 	r.Header.Set("Sec-Fetch-Mode", "navigate")
 	for _, target := range []string{"javascript:bad", "//other", "https://a.test/\r\nHeader:"} {
 		out := httptest.NewRecorder()
-		if !browserReturn(out, r, target) || out.Code != 503 || strings.Contains(out.Body.String(), target) {
+		if !browserReturn(out, r, testNavigation{}, target) || out.Code != 503 || strings.Contains(out.Body.String(), target) {
 			t.Fatal("invalid navigation target")
 		}
 	}
 	out := httptest.NewRecorder()
-	if !browserReturn(out, r, "https://rp.test/cb?a=1&b=%23") || !strings.Contains(out.Body.String(), "a=1&amp;b=%23") || out.Header().Get("Referrer-Policy") != "no-referrer" {
+	if !browserReturn(out, r, testNavigation{}, "https://rp.test/cb?a=1&b=%23") || !strings.Contains(out.Body.String(), "a=1&b=%23") || out.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatal("callback not preserved")
+	}
+	if browserReturn(httptest.NewRecorder(), r, nil, "https://rp.test/cb") {
+		t.Fatal("headless navigation")
+	}
+	out = httptest.NewRecorder()
+	if !browserReturn(out, r, testNavigation{brokenUI{err: errOffline}}, "https://rp.test/cb") || out.Code != 503 {
+		t.Fatal("navigation failure")
+	}
+}
+
+// A host that already authenticates its users need not implement password login.
+type sessionOnly struct{ session Session }
+
+func (h sessionOnly) VerifySession(_ context.Context, token string) (Session, error) {
+	if token != "host-cookie" {
+		return Session{}, denied
+	}
+	return h.session, nil
+}
+func (h sessionOnly) CheckSession(_ context.Context, tenant, subject, sid string) error {
+	if tenant != h.session.TenantID || subject != h.session.AccountID || sid != h.session.ID {
+		return denied
+	}
+	return nil
+}
+func (h sessionOnly) RevokeSession(context.Context, string, string, string) error { return errOffline }
+
+func TestHostSessionWithoutPassword(t *testing.T) {
+	ctx := t.Context()
+	host := sessionOnly{Session{ID: "s", AccountID: "user", TenantID: "one"}}
+	s := Server{cfg: Config{Tenant: "one", Identity: host}}
+	methods, err := (LocalAuthentication{}).Methods(ctx, LoginContext{Identity: host, Tenant: "one"})
+	if err != nil || methods.Password != nil {
+		t.Fatal("unexpected password login")
+	}
+	if _, ok := s.verify(ctx, "host-cookie"); !ok {
+		t.Fatal("host session rejected")
+	}
+	if _, ok := s.verify(ctx, "wrong"); ok {
+		t.Fatal("invalid cookie accepted")
+	}
+	s.cfg.Tenant = "other"
+	if _, ok := s.verify(ctx, "host-cookie"); ok {
+		t.Fatal("cross-tenant session accepted")
+	}
+}
+
+type rendererProbe struct{}
+
+func (rendererProbe) Render(_ context.Context, v interactionui.View) ([]byte, error) {
+	return []byte(v.Step), nil
+}
+func (rendererProbe) Stylesheet() string { return "test" }
+
+func TestReplaceableRendererAtLogout(t *testing.T) {
+	a := adapter{Server: &Server{host: "op.test", path: "/t/one", cfg: Config{UI: rendererProbe{}}}}
+	req := httptest.NewRequest("GET", "https://op.test/t/one/logout", nil)
+	req.Header.Set("Accept", "text/html")
+	out := httptest.NewRecorder()
+	if err := a.signedOut(out, req, nil); err != nil || out.Body.String() != "signed-out" {
+		t.Fatalf("renderer result %q %v", out.Body.String(), err)
+	}
+	out = httptest.NewRecorder()
+	a.ServeHTTP(out, httptest.NewRequest("GET", "https://op.test/t/one/login.css", nil))
+	if out.Body.String() != "test" || out.Header().Get("Content-Type") != "text/css; charset=utf-8" {
+		t.Fatal("stylesheet contract")
+	}
+	for _, failure := range []error{nil, errOffline} {
+		a := adapter{Server: &Server{cfg: Config{UI: brokenUI{failure}}}}
+		out := httptest.NewRecorder()
+		if a.signedOut(out, req, nil) == nil || out.Body.Len() != 0 {
+			t.Fatal("renderer failure ignored")
+		}
+	}
+}
+
+type replacementLogin struct {
+	begun     bool
+	completed bool
+}
+
+func (r *replacementLogin) BeginLogin(_ context.Context, in LoginRequest) (string, string, error) {
+	r.begun = in.Password == "pw" && in.Identifier == "demo" && in.TOTPCode == "" && in.RecoveryCode == ""
+	return "", "opaque", nil
+}
+func (r *replacementLogin) CompleteLogin(_ context.Context, in FactorRequest) (string, error) {
+	r.completed = in.Challenge == "opaque" && in.Code == "provider-code" && in.TenantID == "tenant"
+	return "verified", nil
+}
+
+func TestReplaceMFAIndependently(t *testing.T) {
+	for _, inline := range []bool{true, false} {
+		replacement := new(replacementLogin)
+		methods := LoginMethods{MFA: replacement}
+		if inline {
+			methods.Password = func(context.Context, LoginRequest) (string, error) {
+				t.Fatal("bypassed MFA via legacy login")
+				return "", denied
+			}
+		}
+		s := Server{cfg: Config{Authentication: authMethodStub{methods: methods}}}
+		if _, err := s.methods(t.Context(), &g.AuthnSession{}); err != nil {
+			t.Fatal(err)
+		}
+		in := LoginRequest{TenantID: "tenant", Identifier: "demo", Password: "pw"}
+		if inline {
+			in.TOTPCode = "provider-code"
+		}
+		token, pending, err := methods.begin(t.Context(), in)
+		if err != nil || !replacement.begun {
+			t.Fatal(err)
+		}
+		if !inline {
+			if token != "" || pending != "opaque" {
+				t.Fatal("issued before verification")
+			}
+			token, err = methods.MFA.CompleteLogin(t.Context(), FactorRequest{TenantID: "tenant", Challenge: pending, Code: "provider-code"})
+		}
+		if err != nil || !replacement.completed || token != "verified" {
+			t.Fatal("wrong login authority")
+		}
 	}
 }

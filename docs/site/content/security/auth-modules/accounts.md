@@ -254,6 +254,8 @@ func openIdentity(ctx context.Context, pool *sql.DB, d dbport.Dialect,
 
 ### A. TOTP 雙因素驗證完整程式碼流程
 
+需要分階段登入時，將 Challenge 儲存注入 `NewHandlerWithMFA`。若 `POST /auth/login` 回 202，向 `POST /auth/login/mfa` 提交 `challenge` 和 `code` 或 `recoveryCode`。綁定驗證器仍須從已登入的本人帳號呼叫 `/me/totp/enroll` 和 `/me/totp/confirm`。
+
 ```go title="在 Service 層啟用 TOTP 並用 6 碼登入 ✅"
 func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
 	// 1. 產生暫存 Secret 與 otpauth:// URI（此時尚未啟用 TOTP，前端可將 URI 繪成 QR Code）

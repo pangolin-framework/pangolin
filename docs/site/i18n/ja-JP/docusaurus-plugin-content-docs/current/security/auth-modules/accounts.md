@@ -245,6 +245,8 @@ false に戻す前に `InspectUsernameCase` を実行し、一意性の範囲ご
 
 ### A. TOTP 二要素認証の登録と確認
 
+段階的なログインには `NewHandlerWithMFA` にチャレンジストアを注入します。`POST /auth/login` が 202 を返したら、`challenge` と `code` または `recoveryCode` を `POST /auth/login/mfa` に送信します。登録はログイン後に `/me/totp/enroll` と `/me/totp/confirm` で行います。
+
 ```go title="RFC 6238 TOTP の登録開始と 6 桁コード確認 ✅"
 func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
 	// 1. 一時シークレットと otpauth:// URI を発行（QR コード表示用；この時点では未有効化）

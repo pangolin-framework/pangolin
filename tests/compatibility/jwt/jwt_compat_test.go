@@ -1,4 +1,4 @@
-package database_test
+package jwt_test
 
 import (
 	"bytes"
