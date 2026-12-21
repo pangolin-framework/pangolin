@@ -46,3 +46,9 @@ MCP 和 DCR 都要明確啟用。設定 `Config.MCP` 的資源網址和 Scope，
 `oidcserver.AdminOpenAPI()` 回傳管理 API 的 OpenAPI 3.0.3 JSON。需要查詢稽核事件時，依序套用 `audit.MigrationsFor`、`audit.ChainMigrationsFor`，再將 `audit.NewManager` 建立的服務傳入 `Config.AuditReader`。使用有 `audit.read` 權限的管理 Session 呼叫 `GET audit?action=oidc.login`。未設定讀取服務時此端點回 404。
 
 `Config.Lifetimes` 使用秒數，零值採預設設定。由宿主排程呼叫 `Server.Cleanup`，從空的 `Cursor` 開始，每次成功後沿用 `Next`，直到 `Next.Kind` 為空。也可以在宿主工作程序執行 `Server.RunCleanup`，以取消 context 停止。
+
+多節點部署時，將 `upstreamoidc.NewStateStore(tenant, manager, store)` 建立的物件傳給 Identity OIDC 的 `Config.StateStore`。各節點共用同一租戶的資料庫、紀錄加密金鑰及簽章金鑰。每個實例使用自己的 UOW Manager。上游狀態只能從已綁定的 OP 服務情境讀寫，呼叫前必須先結束外層交易。可參考 `keycloak_test.go` 的組裝方式。
+
+將 `audit.NewSecurityLog` 建立的服務傳入 `Config.SecurityLog`，可在請求交易結束後獨立記錄登入失敗、同意拒絕和 Refresh Token 重播。請為日誌配置可靠的寫入與告警。
+
+緊急撤鑰時，先撤銷受影響的金鑰，確認 JWKS 只列出可用公鑰，並使驗證端的舊金鑰快取失效。已載入公鑰的驗證端可能繼續接受舊 Token。要求立即生效的路由應每次重新取鑰，取鑰失敗時拒絕請求。

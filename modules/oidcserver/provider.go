@@ -29,6 +29,7 @@ type adapter struct {
 	versions                          map[string]int64
 	failure                           error
 	changed                           string
+	incident                          string
 }
 
 func (a *adapter) fail(e error) error {
@@ -462,6 +463,7 @@ func (a *adapter) GrantByRefreshToken(c context.Context, raw string) (*g.Grant, 
 	}
 	if x.RefreshToken != raw {
 		if a.route == "/token" && x.RevokedAt == 0 {
+			a.incident = "refresh.replay"
 			x.RevokedAt = int(a.cfg.Clock.Now().Unix())
 			if e = a.SaveGrant(c, x); e != nil {
 				return nil, e

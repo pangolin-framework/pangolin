@@ -80,8 +80,13 @@ type Config struct {
 	UOW                                                    uow.UnitOfWorkManager
 	Store                                                  Store
 	Audit                                                  Auditor
-	UI                                                     interactionui.InteractionUI
-	Authorize                                              func(context.Context, Access) error
+	// SecurityLog receives redacted rejections outside the request UOW.
+	// A failed sink never rolls back a committed refresh-family revocation.
+	SecurityLog interface {
+		Write(context.Context, audit.Record) error
+	}
+	UI        interactionui.InteractionUI
+	Authorize func(context.Context, Access) error
 	// Append must enqueue, never publish directly. It runs in the same UOW.
 	Append func(context.Context, audit.Record) error
 }
@@ -357,8 +362,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mode = uow.ReadOnly
 	}
 	out := &response{header: make(http.Header)}
+	var incident audit.Record
 	e = s.cfg.UOW.Within(ctx, uow.Options{Mode: mode}, func(c context.Context) error {
 		a := &adapter{Server: s, versions: map[string]int64{}, route: route, resume: resume}
+		defer func() {
+			if a.incident != "" {
+				sc, _ := uow.Current(c)
+				incident = audit.Record{Action: "oidc." + a.incident, Resource: digest(a.caller), Trace: sc.ID(), Result: "denied"}
+			}
+		}()
 		if err := a.handle(c, out, r.WithContext(c)); err != nil {
 			return err
 		}
@@ -373,6 +385,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if incident.Action != "" && s.cfg.SecurityLog != nil {
+		e = errors.Join(e, s.cfg.SecurityLog.Write(ctx, incident))
+	}
 	if e != nil {
 		unavailable(w)
 		return
@@ -402,6 +417,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if browserReturn(w, r, out.header.Get("Location")) {
 			return
 		}
+	}
+	if route == "/jwks" {
+		out.header.Set("Cache-Control", "no-store")
 	}
 	out.flush(w)
 }

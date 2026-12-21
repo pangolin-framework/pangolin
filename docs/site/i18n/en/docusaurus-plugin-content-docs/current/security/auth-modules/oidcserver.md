@@ -46,3 +46,9 @@ Set `Language` (`zh-Hant`, `en`, `ja`), `Palette` (`forest`, `ocean`, `plum`) an
 `oidcserver.AdminOpenAPI()` returns the management API contract as OpenAPI 3.0.3 JSON. To query audit events, apply `audit.MigrationsFor` followed by `audit.ChainMigrationsFor`. Pass the manager from `audit.NewManager` to `Config.AuditReader`. Use an admin session with `audit.read` to call `GET audit?action=oidc.login`. Without a reader, this endpoint returns 404.
 
 `Config.Lifetimes` uses seconds. Leave the struct empty for defaults. Schedule `Server.Cleanup` with an empty `Cursor`. After each successful batch, pass `Next` to the next call until `Next.Kind` is empty. Alternatively, run `Server.RunCleanup` in a host worker and cancel its context to stop it.
+
+For multiple replicas, pass the store returned by `upstreamoidc.NewStateStore(tenant, manager, store)` to the Identity OIDC client's `Config.StateStore`. Share the tenant database, record encryption keys and signing keys. Give each instance its own UOW manager. Access upstream state only with the bound OP service context outside a transaction. See `keycloak_test.go` for an example.
+
+Pass the service returned by `audit.NewSecurityLog` to `Config.SecurityLog` to log failed logins, denied consent and refresh token replay after the request transaction ends. Configure durable log storage and alerts.
+
+For emergency rotation, revoke the affected key, verify the public keys in JWKS and invalidate verifier caches. A verifier with a cached key can still accept an old token. Routes requiring immediate enforcement should fetch keys for every request and deny access if the fetch fails.

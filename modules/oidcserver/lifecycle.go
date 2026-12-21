@@ -32,7 +32,7 @@ type Batch struct {
 	Next             Cursor
 }
 
-var sweepKinds = []string{"interaction", "logout", "external", "jti", "grant", "code", "refresh", "consent", "session", "operation"}
+var sweepKinds = []string{"interaction", "logout", "external", "upstream_state", "upstream_ticket", "jti", "grant", "code", "refresh", "consent", "session", "operation"}
 
 // Cleanup scans a bounded page of a single category. Callers only advance
 // the cursor after a confirmed commit. No client, quota or audit row is purged.
@@ -99,6 +99,14 @@ func (s *Server) Cleanup(ctx context.Context, cursor Cursor, limit int) (Batch, 
 func (s *Server) expired(c context.Context, kind, id string, raw []byte, cutoff int64) (bool, error) {
 	var deadline int64
 	switch kind {
+	case "upstream_state", "upstream_ticket":
+		var x struct {
+			ExpiresAt time.Time `json:"expires_at"`
+		}
+		if e := json.Unmarshal(raw, &x); e != nil {
+			return false, e
+		}
+		deadline = x.ExpiresAt.Unix()
 	case "code", "refresh", "consent":
 		// Keep every spent digest until the grant is gone. A rotated token
 		// must continue to trigger family revocation, including after restart.

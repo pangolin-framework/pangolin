@@ -3,15 +3,20 @@ package oidcserver_test
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -201,6 +206,22 @@ func exerciseMCP(t *testing.T, ctx context.Context, cfg op.Config) {
 	token := must(must(handler.TokenSource(ctx)).Token())
 	if token.RefreshToken == "" || token.Extra("id_token") != nil {
 		t.Fatal("MCP grant")
+	}
+	if sdk := os.Getenv("OIDC_TEST_MCP_SDK"); sdk != "" {
+		// Pass a short-lived bearer only through stdin. Trust only the added
+		// fixture certificate, without disabling TLS verification.
+		ca := filepath.Join(t.TempDir(), "mcp.pem")
+		ok(os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600))
+		child, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(child, "node", "testdata/mcp-client.mjs", sdk, resource)
+		cmd.Env = append(os.Environ(), "NODE_EXTRA_CA_CERTS="+ca)
+		cmd.Stdin = strings.NewReader(token.AccessToken)
+		out, err := cmd.Output()
+		if err != nil || string(out) != "verified" {
+			t.Fatalf("external MCP client failed: %v", err)
+		}
+		t.Log("external MCP client verified")
 	}
 	deny.Store(true)
 	check("GET", resource, "", "", token.AccessToken, 403)

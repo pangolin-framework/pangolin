@@ -46,3 +46,9 @@ MCP と DCR は個別に有効化します。`Config.MCP` にリソース URL �
 `oidcserver.AdminOpenAPI()` は管理 API の仕様を OpenAPI 3.0.3 の JSON で返します。監査イベントを検索する場合は `audit.MigrationsFor`、`audit.ChainMigrationsFor` の順に適用し、`audit.NewManager` で作成したサービスを `Config.AuditReader` に渡します。`audit.read` 権限のある管理セッションで `GET audit?action=oidc.login` を呼び出します。読み取りサービスが未設定の場合は 404 を返します。
 
 `Config.Lifetimes` は秒単位です。構造体のゼロ値で既定値を使えます。ホストから `Server.Cleanup` を定期的に呼び出す場合、空の `Cursor` で開始します。成功するたびに `Next` を渡し、`Next.Kind` が空になったら終了します。ホストのワーカーで `Server.RunCleanup` を実行する場合は、コンテキストをキャンセルして停止します。
+
+複数ノードで運用する場合は、`upstreamoidc.NewStateStore(tenant, manager, store)` で作成したストアを Identity OIDC クライアントの `Config.StateStore` に渡します。テナントのデータベース、レコード暗号化鍵、署名鍵を共有し、各ノードに専用の UOW マネージャーを設定します。上流の認証状態には、OP サービスにバインドされたコンテキストを使ってトランザクションの外からアクセスします。構成例は `keycloak_test.go` を参照してください。
+
+`audit.NewSecurityLog` で作成したサービスを `Config.SecurityLog` に渡すと、ログイン失敗、同意拒否、リフレッシュトークンの再利用を、リクエストのトランザクション終了後に記録できます。ログの永続化とアラートを設定してください。
+
+緊急時には対象の鍵を失効させ、JWKS の公開鍵を確認し、検証側の鍵キャッシュを無効化します。鍵をキャッシュした検証側では古いトークンが通る場合があります。即時失効が必要な経路ではリクエストごとに鍵を取得し、取得に失敗した場合はアクセスを拒否してください。

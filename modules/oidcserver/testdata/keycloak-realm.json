@@ -1,0 +1,40 @@
+{
+  "realm": "oidc-gate",
+  "enabled": true,
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "upstream",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "fixture-only",
+      "redirectUris": [
+        "https://127.0.0.1:28446/t/gate/external/callback"
+      ],
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      }
+    }
+  ],
+  "users": [
+    {
+      "id": "bc0ed39b-25fe-42cf-a9b6-e918da438e47",
+      "username": "fixture",
+      "firstName": "Gate",
+      "lastName": "Test",
+      "enabled": true,
+      "email": "gate@example.org",
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Local-Only-42!",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

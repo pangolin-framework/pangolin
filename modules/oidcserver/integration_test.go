@@ -1,6 +1,7 @@
 package oidcserver_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -165,6 +166,8 @@ func exerciseProvider(t *testing.T, engine string) {
 	account := must(n.svc.Register(ctx, identity.RegisterRequest{TenantID: tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
 	cfg := op.Config{Tenant: tenant, Issuer: iss, Product: "Example", UserAudience: "reports", ServiceAudience: "worker", Scopes: []string{"api.read"}, Keys: kr, Clock: clock.System(), Identity: n.svc, UOW: n.mgr, Store: must(store.New(n.d, must(keyring.NewAESGCMEncryptor(kr, true)))), Audit: audit.NewRecorder(n.d)}
 	log := &faultAudit{Auditor: cfg.Audit}
+	var incidents bytes.Buffer
+	cfg.SecurityLog = must(audit.NewSecurityLog(&incidents))
 	auditDB := n.db
 	if pg, ok := n.res.(*postgres.Resource); ok {
 		auditDB = stdlib.OpenDBFromPool(pg.Pool)
@@ -343,7 +346,9 @@ func exerciseProvider(t *testing.T, engine string) {
 	}
 	log.fail.Store(false)
 	pair := token(code, 200)
-	id := must(rp.Verifier(&oidc.Config{ClientID: "demo"}).Verify(ctx, pair["id_token"].(string)))
+	oldID := pair["id_token"].(string)
+	warm := rp.Verifier(&oidc.Config{ClientID: "demo"})
+	id := must(warm.Verify(ctx, oldID))
 	if id.Nonce != "nonce" {
 		t.Fatal("nonce")
 	}
@@ -570,6 +575,23 @@ func exerciseProvider(t *testing.T, engine string) {
 	if !strings.Contains(string(refusal), "error=access_denied") {
 		t.Fatal("consent refusal ignored")
 	}
+	// The old recovery code cannot be used in a new interaction.
+	ok(json.Unmarshal(req("GET", start+"&prompt=login", "", form, "", 200), &step))
+	login.Set("csrf", step.CSRF)
+	replayed := req("POST", srv.URL+step.Action, login.Encode(), form, "", 303)
+	if !strings.Contains(string(replayed), "error=access_denied") {
+		t.Fatal("recovery replay")
+	}
+	for _, action := range []string{"oidc.login.failed", "oidc.consent.denied", "oidc.refresh.replay"} {
+		if !strings.Contains(incidents.String(), action) {
+			t.Fatal("missing event", action)
+		}
+	}
+	for _, sensitive := range []string{codes[0], login.Get("password"), result.Secret, refresh.Get("refresh_token")} {
+		if sensitive == "" || strings.Contains(incidents.String(), sensitive) {
+			t.Fatal("security log contained credential")
+		}
+	}
 	req("POST", base+"clients/demo/rotate-secret", `{"revision":1}`, j, "admin", 200)
 	token(old, 401)
 	req("POST", base+"clients/demo/disable", `{"revision":1}`, j, "admin", 409)
@@ -781,6 +803,38 @@ func exerciseProvider(t *testing.T, engine string) {
 	}()))
 	cfg.UOW = n.mgr
 	checkCleanup(t, cfg, bound)
+	activeKey := must(kr.Active(ctx, "oidc."+tenant))
+	for _, k := range must(kr.List(ctx, "oidc."+tenant)) {
+		if k.State == keyring.StateRetiring {
+			ok(kr.Revoke(ctx, k.Purpose, k.ID))
+		}
+	}
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, httptest.NewRequest("GET", iss+"/jwks", nil))
+	ok(json.Unmarshal(response.Body.Bytes(), &set))
+	if response.Code != 200 || len(set.Keys) != 1 || set.Keys[0]["kid"] != activeKey.ID || !strings.Contains(response.Header().Get("Cache-Control"), "no-store") {
+		t.Fatal("revoked key or stale JWKS")
+	}
+	ok(kr.Revoke(ctx, activeKey.Purpose, activeKey.ID))
+	// The reference RP retains a fetched key. The strict no-cache RP
+	// constructs a fresh key set for each decision and rejects outages.
+	fresh := func(raw string) error {
+		verifier := oidc.NewVerifier(iss, oidc.NewRemoteKeySet(ctx, iss+"/jwks"), &oidc.Config{ClientID: "demo"})
+		_, err := verifier.Verify(ctx, raw)
+		return err
+	}
+	must(warm.Verify(ctx, oldID))
+	if fresh(oldID) == nil {
+		t.Fatal("cold RP accepted revoked key during outage")
+	}
+	if data := req("GET", iss+"/jwks", "", "", "", 503); strings.Contains(string(data), "keys") {
+		t.Fatal("stale key fallback")
+	}
+	must(kr.Rotate(ctx, "oidc."+tenant, keyring.AlgRS256))
+	req("GET", iss+"/jwks", "", "", "", 200)
+	if fresh(oldID) == nil {
+		t.Fatal("revoked ID token accepted after recovery")
+	}
 }
 
 type lostResource struct{ database.Resource }

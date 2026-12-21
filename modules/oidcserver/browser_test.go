@@ -32,13 +32,23 @@ func webFixture(t *testing.T, issuer, tenant string) op.Config {
 }
 
 // The external suite reaches the real OP handler in an isolated test network.
-// No seeded client or management route is exposed by this fixture.
+// No management route is exposed. Only the optional Basic suite seeds a client.
 func TestDiscoveryFixture(t *testing.T) {
 	if os.Getenv("OIDC_DISCOVERY_FIXTURE") != "1" {
 		return
 	}
 	cfg := webFixture(t, "https://oidcc-provider:3000/t/alpha", "alpha")
-	server := &http.Server{Addr: ":3000", Handler: must(op.New(t.Context(), cfg)), ReadHeaderTimeout: 5 * time.Second}
+	cfg.Scopes = []string{"api.read"}
+	cfg.UI = must(ui.New(nil))
+	s := must(op.New(t.Context(), cfg))
+	if path := os.Getenv("OIDC_BASIC_SECRET_FILE"); path != "" {
+		must(cfg.Identity.(*identity.Service).Register(t.Context(), identity.RegisterRequest{TenantID: cfg.Tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
+		secret := createRP(t, s, cfg.Issuer, cfg.Tenant, "demo", "https://localhost.emobix.co.uk:8443/test/a/pangolingate/callback")
+		ok(os.WriteFile(path, []byte(secret), 0600))
+		second := createRP(t, s, cfg.Issuer, cfg.Tenant, "other", "https://localhost.emobix.co.uk:8443/test/a/pangolingate/callback")
+		ok(os.WriteFile(path+"2", []byte(second), 0600))
+	}
+	server := &http.Server{Addr: ":3000", Handler: s, ReadHeaderTimeout: 5 * time.Second}
 	t.Fatal(server.ListenAndServeTLS("/cert", "/key"))
 }
 

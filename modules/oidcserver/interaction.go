@@ -164,6 +164,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			return show("mfa")
 		}
 		if e != nil {
+			a.incident = "login.failed"
 			return rejected()
 		}
 	case "external":
@@ -243,6 +244,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 	}
 	a.cookie(w, x.ID, "", -1)
 	if x.Store["sid"] != sess.ID || r.PostForm.Get("decision") != "allow" {
+		a.incident = "consent.denied"
 		return rejected()
 	}
 	delete(x.Store, "step")

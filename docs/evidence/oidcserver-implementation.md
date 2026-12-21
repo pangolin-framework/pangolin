@@ -65,6 +65,115 @@ Linux 使用 `golang:1.27.4-bookworm` 及 `go mod vendor` 產物，於隔離測�
 
 本機執行 `go vet`、`go mod tidy -diff`，Cookie 邊界 Fuzz 10 秒通過。驗證工具 137 項通過。三語網站 `npm.cmd --prefix docs/site run build` 通過 2,532 頁、215,313 個內部連結、36 個搜尋索引及 267 份 Markdown 鏡像。
 
-## 尚未涵蓋
+## 第三階段集中驗收
 
-上述測試不代表正式 OpenID 認證、正式版升級、實際第三方 IdP、外部 MCP 用戶端、完整組織資料庫組裝或遠端發布 Gate 已通過。跨程序測試只共用本機測試金鑰和資料庫，外部登入仍須部署共用 StateStore。未建置或發布 `pangolin-console`，未推送。
+基線為 `codex/oidc-provider-assessment` 的 `61075c0` 加本次工作樹。版本 `0.9.0-dev`。Windows Go 1.27.5 與 Linux Go 1.27.4 使用相同 OIDC 子模組 51 個檔案，逐檔比對相同。Linux vendor 內的 Organization Store 也與工作樹相同。本次未推送，尚無同一提交的遠端驗收證據。
+
+**結論為本機功能回歸通過，完整協定驗收未通過。** 下表列出本機已測邊界。正式交付狀態維持開發中，未取得 OpenID 認證。既有 JWT 可獨立部署。未建置管理後台 `pangolin-console`。
+
+| 驗收項目 | 本機結果與限制 |
+|---|---|
+| OP-A01 租戶、金鑰、JWT | 角色分離、服務授權、JWT 與 OP 互拒、輪替與撤鑰通過。移除舊鑰後 JWKS 只回傳現行公鑰，撤銷最後一把可用鑰時回 503，恢復後回 200。既有 Identity 的離線依賴計數 285，無 OP、Identity OIDC、go-oidc 或 MCP SDK。歷史 JWT 二進位互通沿用第二階段。 |
+| OP-A02 互動及撤權 | 真實 Organization 成員資料、兩組 DB 連線、獨立 OP 與持久化 OP KeyRing 通過三庫。A 發碼 B 兌換，移除會員後舊 Refresh 失效，重加亦不恢復。退會重加、同意前撤回 Session、換成同帳號其他 Session 或其他租戶 Cookie 均未發碼。重新授權成功。組織權限採記憶體 GrantStore，組織管理使用測試政策，未涵蓋實際宿主治理。 |
+| OP-A03 交易及故障 | 三庫驗證 code 和 Refresh 的跨程序競爭、必要稽核故障、Unknown 對帳。新增同交易寫入真實 Outbox 後的 Required 失敗、Nested 強制根回滾和追加失敗。失敗時客戶端版本與 Outbox 均未改變。成功時兩者均提交。提交後回應寫入失敗，舊版本重送回 409，沒有再次交付秘密。另驗清理與換碼同時起跑，未強制指定資料庫內部鎖順序。 |
+| OP-A04 管理 API | 沿用掛載開關、角色、版本、密鑰、操作對帳與稽核查詢測試。新增回應中斷案例。管理 UI 留在 Roadmap。 |
+| OP-A05 登入 DI | Windows Chrome 八組通過。MFA 復原碼再次登入被拒。獨立安全日誌記錄登入失敗、拒絕同意和 Refresh 重播，檢查未包含受測密碼、復原碼、Client Secret 和 Refresh Token。實際 Keycloak 26.4.7 經 HTTPS 表單登入，重建 OP 實例後接續原互動，由本機 OP 兌碼，回呼重播回 403。該案例使用 SQLite 及共用記憶體 KeyRing。另在三庫驗證共享 StateStore 的單次競爭、禁止覆寫、Ticket 預覽與取用、租戶及交易限制與過期清理。 |
+| OP-A06 MCP | Go SDK 完成授權及受保護工具呼叫。三庫另以 Node.js 獨立程序使用 `@modelcontextprotocol/sdk@1.32.3` 連線呼叫 `whoami`，信任測試 TLS 憑證。Node 程序透過 stdin 接收 Go 取得的短效憑證，未測其自行登入。未對 PreviewHub 部署執行驗收。 |
+| OP-A07 DCR | Go SDK 驗證動態註冊、S256、指定資源、授權、撤權、刷新與重播。沿用註冊準入、額度、回呼、Scope 和 grant 限制測試。 |
+
+### 驗收中修正的跨節點問題
+
+三庫初次均在另一節點兌碼時收到 `invalid_grant`。增加直接斷言後重現同一成員快照在不同 Store 取得不同版本。原因是 `CheckMembership` 原先使用各程序的簽署金鑰。現在以相同快照的 SHA-256 摘要作為版本比對值，`Resolve` 與 `verify` 繼續使用程序內的簽章。版本字串不授予權限。部署時既有舊格式的組織授權會因版本不符而需要重新授權，勿混用兩種版本來判定同一筆授權。已同步 CLI 範本與 manifest。
+
+### 金鑰快取及上游狀態
+
+實測先前已快取公鑰的 go-oidc RP 在撤銷且 JWKS 故障時仍能驗證舊 ID Token。每次建立新 RemoteKeySet 的驗證端在故障與復原後都拒絕該 Token。OP 回傳 `Cache-Control: no-store`。若部署要求即時撤銷，需同步失效 RP 快取或採每次取鑰並在故障時拒絕的策略。未證明任意第三方 RP 有固定快取上限。
+
+多節點外部登入需明確設定 `upstreamoidc.NewStateStore`，使用相同租戶的加密 OP Store。Identity OIDC 預設記憶體模式仍只適合單實例。範例見 [Keycloak 測試](../../modules/oidcserver/keycloak_test.go) 與 [跨節點測試](../../modules/oidcserver/authority_test.go)。獨立安全事件需將 `audit.NewSecurityLog` 的結果傳入 `Config.SecurityLog`，本次以記憶體接收器驗證內容，未驗證宿主的持久化日誌及告警服務。
+
+### 重跑與證據
+
+沿用第二階段三庫環境、Go 工具鏈及 Chrome 設定。使用一次性空庫，PostgreSQL 18.7、MySQL 8.4.13、SQLite 3.54.1。匯入 [Keycloak 測試 Realm](../../modules/oidcserver/testdata/keycloak-realm.json) 至隔離的 Keycloak，使用 `https://127.0.0.1:28447` 及僅供測試的 IP SAN 憑證。設定 `OIDC_TEST_KEYCLOAK_CA` 為該 PEM 的絕對路徑。安裝上述 Node SDK 至暫存目錄並將 `OIDC_TEST_MCP_SDK` 指向其套件根目錄。只在本機隔離測試環境使用固定測試帳密。
+
+```powershell
+$env:OIDC_TEST_THREE = '1'
+go -C modules/oidcserver test -count=1 -timeout=300s -coverpkg=./... -coverprofile=../../.cache/op-gate.cover -v ./...
+go -C modules/oidcserver vet ./...
+go -C modules/oidcserver mod tidy -diff
+go -C modules/oidcserver test -run '^$' -fuzz '^FuzzOPRequestBoundaries$' -fuzztime=10s -parallel=2 .
+python scripts/template_bundle.py --check
+python scripts/contracts.py check
+python scripts/release_manifest.py --check
+python -m unittest discover -v -s tests/verification -p 'test_*.py'
+npm.cmd --prefix docs/site run build
+```
+
+Windows 以相同檔案及 statement block 取聯集，分別為主套件 1313/1416、database 79/87、interactionui 55/59、upstreamoidc 53/57，合計 1500/1619（92.65%）。此數值限 OIDC 子模組。Linux 使用 `golang:1.27.4-bookworm` 與離線 vendor，三庫 `go test -mod=vendor -count=1 -race -v -timeout=300s ./...` 通過。Keycloak、Node MCP 與 Chrome 由 Windows 負責，Linux 的 Keycloak 測試明示跳過。未重跑歷史二進位案例。
+
+Go vet、模組依賴差異、Identity、Organization、API Key、UOW、ArchGuard 回歸通過。Fuzz 10 秒 46,310 次。Python 首次檢出 CLI 範本不同步，更新後 137 項全數通過。三語文件建置通過 2,532 頁、215,313 個內部連結、36 個搜尋索引及 267 份 Markdown 鏡像。既有框架契約計數仍是 104 群、602 子測，不能視為 OP-A01 至 OP-A07 已納入正式遠端 Gate。
+
+### OpenID Conformance Suite 各項結果
+
+沿用 [技術驗證紀錄](oidcserver-feasibility.md) 的本機 `release-v5.3.5` 環境。以 `TestDiscoveryFixture`、`OIDC_DISCOVERY_FIXTURE=1`、`OIDC_BASIC_SECRET_FILE=/tmp/secret` 在隔離網路掛載服務，測試客戶端密鑰保存在容器 tmpfs。選用 static client、discovery、code。Alias 為 `pangolingate`。本機程式代為送出登入、同意和回呼頁要求的 fragment POST，未改寫授權參數。只將 HTTP 客戶端導向本機測試網路。執行編號為 Config `5hedVLYIoyvFU`、Basic `cDUacg5BLlA2c`、RP 登出 `dxXY7gwz5Wwqk`。
+
+47 項中 4 項由工具標示 PASSED，含 1 項仍要求人工審閱。35 項失敗、6 項由套件跳過、2 項停在人工審閱。35 項失敗的初始授權要求均未帶 `code_challenge`，均收到 `invalid_request`。其中 34 項提前中斷，另 1 項 `prompt=none` 收到非預期錯誤碼。帶 S256 的正向案例完成換碼。這些結果無法證明其他參數均相容，亦無法用來宣稱官方登出流程已通過。六項跳過涉及未宣告的 Scope。兩項待審閱的 redirect URI 測試都收到 HTTP 400。保留強制 S256 與既有功能邊界。
+
+| 官方模組 | 套件狀態及結果 | 觀察 |
+|---|---|---|
+| `oidcc-discovery-endpoint-verification` | FINISHED / PASSED | 通過 |
+| `oidcc-server` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-response-type-missing` | FINISHED / PASSED | 通過，附人工審閱要求 |
+| `oidcc-userinfo-get` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-userinfo-post-header` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-userinfo-post-body` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ensure-request-without-nonce-succeeds-for-code-flow` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-scope-profile` | FINISHED / SKIPPED | 套件跳過，Scope 未宣告 |
+| `oidcc-scope-email` | FINISHED / SKIPPED | 套件跳過，Scope 未宣告 |
+| `oidcc-scope-address` | FINISHED / SKIPPED | 套件跳過，Scope 未宣告 |
+| `oidcc-scope-phone` | FINISHED / SKIPPED | 套件跳過，Scope 未宣告 |
+| `oidcc-scope-all` | FINISHED / SKIPPED | 套件跳過，Scope 未宣告 |
+| `oidcc-alternate-happy-flow` | FINISHED / SKIPPED | 套件跳過，Scope 未宣告 |
+| `oidcc-display-page` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-display-popup` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-prompt-login` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-prompt-none-not-logged-in` | FINISHED / FAILED | 預期錯誤碼不符 |
+| `oidcc-prompt-none-logged-in` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-max-age-1` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-max-age-10000` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ensure-request-with-unknown-parameter-succeeds` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-id-token-hint` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-login-hint` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ui-locales` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-claims-locales` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ensure-request-with-acr-values-succeeds` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-codereuse` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-codereuse-30seconds` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ensure-registered-redirect-uri` | WAITING / — | HTTP 400，待人工審閱 |
+| `oidcc-ensure-post-request-succeeds` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-server-client-secret-post` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-claims-essential` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ensure-request-object-with-redirect-uri` | WAITING / — | HTTP 400，待人工審閱 |
+| `oidcc-refresh-token` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-ensure-request-with-valid-pkce-succeeds` | FINISHED / PASSED | 通過 |
+| `oidcc-rp-initiated-logout-discovery-endpoint-verification` | FINISHED / PASSED | 通過 |
+| `oidcc-rp-initiated-logout` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-bad-post-logout-redirect-uri` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-modified-id-token-hint` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-no-id-token-hint` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-no-params` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-no-post-logout-redirect-uri` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-no-state` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-only-state` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-query-added-to-post-logout-redirect-uri` | INTERRUPTED / FAILED | 授權中斷 |
+| `oidcc-rp-initiated-logout-bad-id-token-hint` | INTERRUPTED / FAILED | 授權中斷 |
+
+### 本機封存
+
+`.cache/op-acceptance.zip` 的 SHA-256 為 `f0391a4e0141f5916378c19e21ed65bca3fc734d745185872344213005dd9f3c`。本機忽略檔，包含 52 個測試來源檔的摘要、三份官方模組日誌、Go coverage、各項回歸日誌與本機套件操作腳本。已核對 47 個模組名稱和結果與上表一致。最終模板、契約與版本檢查通過，`GOWORK=off`、`GOPROXY=off` 下的五個 JWT 相關套件及 `internal/scaffold` 測試通過。
+
+重跑官方測試時，使用先前可行性演練的隔離 Compose 環境，專案名 `pangolin-oidc-61075c0`，套用 `op-fixture.yaml` 與 `op-basic.yaml` 並掛載本次 Linux 測試程式。僅在此本機隔離環境使用該腳本。從封存內的 `oidc-review` 目錄，將 `GATE_PROFILE` 分別設為 `config`、`basic`、`rp-initiated-logout` 後執行 `python oidrun.py`。以每一列的狀態與結果判讀，腳本正常結束只表示完成呼叫。
+
+### 仍未完成的外部驗收
+
+正式 OpenID 認證、實際 PreviewHub 整合、宿主正式治理政策與金鑰快取策略、同提交 GitHub Actions 全倉 Gate、正式版升級與公開安裝尚無完整證據。未建前端倉庫，跨倉庫 CI 與 Release 相關項目維持原 Roadmap 範圍。

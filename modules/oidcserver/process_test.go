@@ -77,6 +77,11 @@ func TestTokenProcess(t *testing.T) {
 // Build this test file against a previous checkout to issue a genuine
 // historical grant. Only public HTTP and the existing test fixtures are used.
 func authorizeInPeer(t *testing.T, server http.Handler, issuer string) string {
+	return peerConsent(t, server, issuer, nil)
+}
+
+// A mutation between authentication and consent must prevent issuance.
+func peerConsent(t *testing.T, server http.Handler, issuer string, mutate func(map[string]*http.Cookie)) string {
 	t.Helper()
 	u := must(url.Parse(issuer))
 	origin := "https://" + u.Host
@@ -111,7 +116,16 @@ func authorizeInPeer(t *testing.T, server http.Handler, issuer string) string {
 	rp := oauth2.Config{ClientID: "demo", Endpoint: oauth2.Endpoint{AuthURL: issuer + "/authorize"}, RedirectURL: "https://rp.test/cb", Scopes: []string{"openid", "api.read"}}
 	visit(rp.AuthCodeURL("previous", oauth2.S256ChallengeOption(verifier)), nil, 200)
 	visit(origin+step.Action, url.Values{"username": {"demo"}, "password": {"Test-only-3xy!"}, "csrf": {step.CSRF}}, 200)
+	if mutate != nil {
+		mutate(cookies)
+	}
 	cb := must(url.Parse(visit(origin+step.Action, url.Values{"decision": {"allow"}, "csrf": {step.CSRF}}, 303)))
+	if mutate != nil {
+		if cb.Query().Get("error") != "access_denied" || cb.Query().Get("code") != "" {
+			t.Fatal("invalidated consent issued a code")
+		}
+		return ""
+	}
 	if cb.Query().Get("state") != "previous" || cb.Query().Get("code") == "" {
 		t.Fatal("peer grant")
 	}
