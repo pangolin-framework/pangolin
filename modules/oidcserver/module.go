@@ -20,6 +20,12 @@ func (*Module) Configure(b module.RootBuilder) error {
 	if e := module.AddAndExportSingleton[SessionResolver](b.Services(), func() *OPSession { return &OPSession{} }); e != nil {
 		return e
 	}
+	if e := module.AddAndExportSingleton[ACRProvider](b.Services(), func() *NoACR { return &NoACR{} }); e != nil {
+		return e
+	}
+	if e := module.AddAndExportSingleton[UserInfoClaimsProvider](b.Services(), func() *NoUserInfoClaims { return &NoUserInfoClaims{} }); e != nil {
+		return e
+	}
 	return module.AddAndExportSingleton[AuthenticationProvider](b.Services(), func() *LocalAuthentication { return &LocalAuthentication{} })
 }
 
@@ -39,11 +45,20 @@ func (m *Module) Start(ctx context.Context, r module.Runtime) error {
 	if e != nil {
 		return e
 	}
+	acr, e := module.Resolve[ACRProvider](ctx, r.Services())
+	if e != nil {
+		return e
+	}
+	profile, e := module.Resolve[UserInfoClaimsProvider](ctx, r.Services())
+	if e != nil {
+		return e
+	}
 	servers := make(map[string]*Server, len(m.Tenants))
 	for _, cfg := range m.Tenants {
-		if cfg.UI != nil || cfg.Sessions != nil || cfg.Authentication != nil || servers[cfg.Tenant] != nil {
+		if cfg.ACR != nil || cfg.UserInfo != nil || cfg.UI != nil || cfg.Sessions != nil || cfg.Authentication != nil || servers[cfg.Tenant] != nil {
 			return invalid
 		}
+		cfg.ACR, cfg.UserInfo = acr, profile
 		cfg.UI = renderer
 		cfg.Sessions, cfg.Authentication = sessions, auth
 		s, e := New(ctx, cfg)

@@ -2,12 +2,15 @@ package oidcserver_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/modules/identity"
@@ -16,10 +19,39 @@ import (
 	"golang.org/x/oauth2"
 )
 
+type assurance struct{ unavailable bool }
+
+const testACR = "urn:example:verified-session"
+
+func (*assurance) SupportedACRs(string) []string { return []string{testACR} }
+func (p *assurance) ResolveACR(_ context.Context, r op.ACRRequest) (string, error) {
+	if p.unavailable || r.Subject == "" || r.SessionID == "" || r.AuthTime.IsZero() || r.Tenant == "" || r.ClientID == "" {
+		return "", errors.New("no evidence")
+	}
+	return testACR, nil
+}
+
+type directory struct {
+	fail  bool
+	calls atomic.Int64
+}
+
+func (*directory) SupportedUserInfoClaims(string) []string { return []string{"name"} }
+func (d *directory) UserInfoClaims(_ context.Context, r op.UserInfoRequest) (op.UserInfoClaims, error) {
+	d.calls.Add(1)
+	if d.fail || r.Tenant == "" || r.Subject == "" || r.ClientID == "" {
+		return op.UserInfoClaims{}, errors.New("no directory")
+	}
+	return op.UserInfoClaims{Name: "Demo Person"}, nil
+}
+
 func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 	ctx := t.Context()
 	origin := strings.Split(a.Issuer, "/t/")[0]
 	const cb = "https://client.example.org/cb"
+	acr, dir := &assurance{}, &directory{}
+	a.ACR, b.ACR = acr, acr
+	a.UserInfo, b.UserInfo = dir, dir
 	first, second := must(op.New(ctx, a)), must(op.New(ctx, b))
 	admin := must(first.Admin(origin, func(r *http.Request) (context.Context, error) { return boundUser(r.Context(), a.Tenant, "admin"), nil }))
 	manage := func(path, body string, status int) []byte {
@@ -45,7 +77,7 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 	}
 	ok(json.Unmarshal(manage("clients", metadata, 201), &result))
 	secret := result.Secret
-	ok(json.Unmarshal(manage("clients", strings.Replace(strings.Replace(metadata, "remember", "postonly", 1), `"reuseConsent":true`, `"tokenEndpointAuthMethod":"client_secret_post"`, 1), 201), &result))
+	ok(json.Unmarshal(manage("clients", strings.Replace(strings.Replace(metadata, "remember", "postonly", 1), `"reuseConsent":true`, `"tokenEndpointAuthMethod":"client_secret_post","includeTenantID":true,"userInfoClaims":["name"]`, 1), 201), &result))
 	postSecret := result.Secret
 	server := first
 	jar := map[string]*http.Cookie{}
@@ -99,6 +131,8 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 		}
 	}
 	assertError(silent(""), "login_required")
+	manage("clients", strings.Replace(metadata, `"reuseConsent":true`, `"userInfoClaims":["sub"]`, 1), 422)
+	visit(start()+"&claims=broken", nil, "", 400)
 	for _, target := range []string{rp.AuthCodeURL("round"), strings.Replace(start(), "S256", "plain", 1)} {
 		assertError(location(visit(target, nil, "", 303)), "invalid_request")
 	}
@@ -148,10 +182,33 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 		w := visit(a.Issuer+"/token", f, client, 200)
 		var out map[string]any
 		ok(json.Unmarshal(w.Body.Bytes(), &out))
-		return map[string]string{"access": out["access_token"].(string), "id": out["id_token"].(string)}
+		return map[string]string{"access": out["access_token"].(string), "id": out["id_token"].(string), "refresh": out["refresh_token"].(string)}
 	}
-	initial := redeem(grant(), "remember")
+	decodeToken := func(token string) map[string]any {
+		t.Helper()
+		var decoded map[string]any
+		ok(json.Unmarshal(must(base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])), &decoded))
+		return decoded
+	}
+	initialCode := grant()
+	otherNode := b
+	otherNode.ACR = nil
+	server = must(op.New(ctx, otherNode))
+	visit(a.Issuer+"/token", url.Values{"code": {initialCode.Get("code")}, "grant_type": {"authorization_code"}, "code_verifier": {verifier}, "redirect_uri": {cb}}, "remember", 503)
+	server = first
+	initial := redeem(initialCode, "remember")
+	if decodeToken(initial["id"])["tenant_id"] != nil || decodeToken(initial["access"])["tenant_id"] != a.Tenant {
+		t.Fatal("tenant claim locations")
+	}
 	server = second
+	refreshResponse := visit(a.Issuer+"/token", url.Values{"grant_type": {"refresh_token"}, "refresh_token": {initial["refresh"]}}, "remember", 200)
+	var refreshed struct {
+		ID string `json:"id_token"`
+	}
+	ok(json.Unmarshal(refreshResponse.Body.Bytes(), &refreshed))
+	if refreshed.ID == "" || decodeToken(refreshed.ID)["acr"] != testACR || decodeToken(refreshed.ID)["tenant_id"] != nil {
+		t.Fatal("incorrect refresh assertion")
+	}
 	assertError(silent("&max_age=0"), "login_required")
 	assertError(silent("&authorization_details=%5B%5D"), "consent_required")
 	rp.Scopes = append(rp.Scopes, "api.read")
@@ -196,9 +253,98 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 		t.Fatal("membership revision was ignored")
 	}
 	assertError(silent(""), "consent_required")
+	userinfo := func(token string, f url.Values, code int) map[string]any {
+		t.Helper()
+		method := "GET"
+		if f != nil {
+			method = "POST"
+		}
+		r := httptest.NewRequest(method, a.Issuer+"/userinfo", strings.NewReader(f.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		if w.Code != code {
+			t.Fatalf("userinfo %d want %d", w.Code, code)
+		}
+		var out map[string]any
+		if code == 200 {
+			ok(json.Unmarshal(w.Body.Bytes(), &out))
+		} else if strings.Contains(w.Body.String(), "Demo Person") {
+			t.Fatal("leak")
+		}
+		return out
+	}
+	nameRequest := "&claims=" + url.QueryEscape(`{"userinfo":{"name":{"essential":true}}}`)
+	visit(start()+nameRequest, nil, "", 200)
+	if len(view.UserInfoClaims) != 0 {
+		t.Fatal("unregistered name offered")
+	}
+	unlisted := redeem(grant(), "remember")
+	if userinfo(unlisted["access"], nil, 200)["name"] != nil || dir.calls.Load() != 0 {
+		t.Fatal("unregistered claim")
+	}
 	rp.ClientID = "postonly"
 	visit(start()+"&display=page", nil, "", 200)
+	if !view.IncludeTenantID || len(view.UserInfoClaims) > 0 {
+		t.Fatal("unexpected disclosure")
+	}
+	plain := redeem(grant(), "postonly")
+	if decodeToken(plain["id"])["tenant_id"] != a.Tenant || userinfo(plain["access"], nil, 200)["name"] != nil || dir.calls.Load() != 0 {
+		t.Fatal("client opt-in or unsolicited name")
+	}
+	visit(start()+nameRequest+"&acr_values=not-asserted", nil, "", 200)
+	if len(view.UserInfoClaims) != 1 || view.UserInfoClaims[0] != "name" {
+		t.Fatal("consent missing")
+	}
+	profile := redeem(grant(), "postonly")
+	claims := decodeToken(profile["id"])
+	if claims["acr"] != testACR || claims["name"] != nil {
+		t.Fatal("assurance or ID claim")
+	}
+	consents := string(manage("consents", "", 200))
+	if !strings.Contains(consents, `"userInfoClaims":["name"]`) || !strings.Contains(consents, `"includeTenantID":true`) || strings.Contains(consents, "Demo Person") {
+		t.Fatal("consent disclosure summary")
+	}
+	access := profile["access"]
+	for _, f := range []url.Values{nil, {}} {
+		info := userinfo(access, f, 200)
+		if info["name"] != "Demo Person" || info["sub"] != claims["sub"] || len(info) != 2 {
+			t.Fatal("profile disclosure")
+		}
+	}
+	for _, token := range []string{"", access} {
+		userinfo(token, url.Values{"access_token": {access}}, 400)
+	}
+	for _, header := range []string{"", "Basic " + access, "Other " + access} {
+		req := httptest.NewRequest("GET", a.Issuer+"/userinfo", nil)
+		req.Header.Set("Authorization", header)
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		if w.Code != 401 {
+			t.Fatal("unexpected authentication scheme")
+		}
+	}
+	visit(a.Issuer+"/userinfo?access_token=untrusted", nil, "", 400)
+	dir.fail = true
+	userinfo(access, nil, 503)
+	dir.fail = false
+	requireACR := func(value string) string {
+		return "&claims=" + url.QueryEscape(fmt.Sprintf(`{"id_token":{"acr":{"essential":true,"values":[%q]}}}`, value))
+	}
+	assertError(location(visit(start()+requireACR("unknown"), nil, "", 303)), "access_denied")
+	visit(start()+requireACR(testACR), nil, "", 200)
 	redeem(grant(), "postonly")
+	visit(start()+"&claims="+url.QueryEscape(`{"userinfo":{"name":{"value":"Other"}}}`), nil, "", 200)
+	constrained := redeem(grant(), "postonly")
+	if userinfo(constrained["access"], nil, 200)["name"] != nil {
+		t.Fatal("mismatched name")
+	}
+	acr.unavailable = true
+	visit(start(), nil, "", 503)
+	acr.unavailable = false
 	assertError(silent(""), "consent_required")
 	visit(a.Issuer+"/logout?client_id=postonly&post_logout_redirect_uri="+url.QueryEscape(cb), nil, "", 400)
 	visit(a.Issuer+"/logout?id_token_hint=bad", nil, "", 400)
@@ -217,6 +363,11 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 	action := origin + view.Action
 	proof := url.Values{"csrf": {view.CSRF}, "decision": {"logout"}}
 	visit(action, proof, "", 204)
+	before := dir.calls.Load()
+	userinfo(access, nil, 401)
+	if dir.calls.Load() != before {
+		t.Fatal("provider after revocation")
+	}
 	visit(action, proof, "", 403)
 	assertError(silent(""), "login_required")
 }

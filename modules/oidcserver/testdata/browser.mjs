@@ -89,6 +89,18 @@ try {
         const refused=new URL(page.url());
         assert.equal(refused.searchParams.get('error'),'access_denied');
         assert.equal(refused.searchParams.has('code'),false);
+        for(const [query,reason] of [
+          ['post_logout_redirect_uri='+encodeURIComponent(target),'缺少 ID Token 提示'],
+          ['id_token_hint=bad.secret.value','ID Token 提示無效'],
+          ['id_token_hint='+encodeURIComponent(data.id_token)+'&post_logout_redirect_uri='+encodeURIComponent(target),'登出回呼網址未登記']
+        ]){
+          const fail=await page.goto(f.issuer+'/logout?'+query);
+          assert.equal(fail.status(),400);
+          assert.ok((await page.locator('main').innerText()).includes(reason));
+          assert.equal(await page.locator('form').count(),0);
+          assert.ok(!(await page.content()).includes('bad.secret.value'));
+          assert.ok(!(await page.content()).includes(data.id_token));
+        }
         await page.goto(f.issuer+'/logout'+(f.management?'?id_token_hint='+encodeURIComponent(data.id_token):'?state=local'));
         await page.locator('[value=logout]').waitFor();
         const [reply]=await Promise.all([page.waitForResponse(r=>r.request().method()==='POST'),page.locator('[value=logout]').click()]);

@@ -241,12 +241,18 @@ func exerciseProvider(t *testing.T, engine string) {
 	base := iss + "/api/v1/oidc-admin/"
 	metadata := string(req("GET", iss+"/.well-known/openid-configuration", "", "", "", 200))
 	var discovery struct {
-		PKCE    []string `json:"code_challenge_methods_supported"`
-		Token   []string `json:"token_endpoint_auth_methods_supported"`
-		Inspect []string `json:"introspection_endpoint_auth_methods_supported"`
-		Revoke  []string `json:"revocation_endpoint_auth_methods_supported"`
+		Claims    []string `json:"claims_supported"`
+		ACRs      []string `json:"acr_values_supported"`
+		Parameter bool     `json:"claims_parameter_supported"`
+		PKCE      []string `json:"code_challenge_methods_supported"`
+		Token     []string `json:"token_endpoint_auth_methods_supported"`
+		Inspect   []string `json:"introspection_endpoint_auth_methods_supported"`
+		Revoke    []string `json:"revocation_endpoint_auth_methods_supported"`
 	}
 	ok(json.Unmarshal([]byte(metadata), &discovery))
+	if !discovery.Parameter || !slices.Equal(discovery.ACRs, []string{testACR}) || !slices.Contains(discovery.Claims, "name") || !slices.Contains(discovery.Claims, "acr") {
+		t.Fatal("DI claims providers not active")
+	}
 	slices.Sort(discovery.Token)
 	basicOnly := []string{"client_secret_basic"}
 	if !slices.Equal(discovery.PKCE, []string{"S256"}) || !slices.Equal(discovery.Token, []string{"client_secret_basic", "client_secret_post", "none"}) ||
@@ -411,6 +417,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	// Two server instances, separate connection pools and UOW managers.
 	peerNode := openNode(t, engine, file, kr)
 	peerConfig := cfg
+	peerConfig.ACR, peerConfig.UserInfo = &assurance{}, &directory{}
 	peerConfig.UOW, peerConfig.Identity = peerNode.mgr, peerNode.svc
 	peerConfig.Store = must(store.New(peerNode.d, must(keyring.NewAESGCMEncryptor(kr, true))))
 	peer := must(op.New(ctx, peerConfig))

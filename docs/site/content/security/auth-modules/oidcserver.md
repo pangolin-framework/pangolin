@@ -41,6 +41,17 @@ go -C modules/oidcserver test -count=1 -v ./...
 
 登出時一律要求同一個 Session 確認。未帶 `id_token_hint` 時請省略 `post_logout_redirect_uri`。本機登出成功時 HTML 顯示 `signed-out`，JSON 介面回傳 HTTP 204。自訂 `InteractionUI` 需支援這個無表單步驟。
 
+## 設定 ID Token 與 UserInfo 的資料揭露
+
+升級前先確認既有 RP 是否讀取 ID Token 的 `tenant_id`。預設會省略該欄位。互動式非 MCP Client 可用 `includeTenantID: true` 明確開啟。Access Token 仍保留租戶欄位。調整政策會更新 Client 版本，既有授權需重新取得。
+
+在 Root 的 `PostConfigure` 分別以 `ReplaceContract` 替換 `ACRProvider` 和 `UserInfoClaimsProvider`。直接使用 `New` 時改用 `Config.ACR`、`Config.UserInfo`。兩者預設不提供額外資料。
+
+- ACR 只能來自已驗證的 Session。所有節點應公告一致的支援值。不可照抄 `acr_values` 或推測上游驗證強度。必要的 `acr` 條件無法滿足時會拒絕授權。
+- 要讀取姓名，將 Client 的 `userInfoClaims` 設為 `["name"]`，並在授權請求的 `claims` 參數傳入 `{"userinfo":{"name":{"essential":true}}}`。經使用者同意後，以 `Authorization: Bearer` 標頭呼叫 UserInfo。OP 重新檢查授權和 `claim.issue`。查詢字串或表單中的 Token 會被拒絕。
+
+自訂同意頁應顯示 `View.IncludeTenantID` 和 `View.UserInfoClaims` 所代表的揭露項目。登出錯誤頁按 `View.LogoutError` 顯示固定原因，避免輸出 Token 或回呼網址。
+
 ## 沿用登入並保護 MCP 服務
 
 透過 `SessionResolver` 接入宿主的 Identity Session。確認同一租戶、登入時間及 MFA 政策後，可直接進入同意步驟。透過 `AuthenticationProvider` 可將本機帳密和 `upstreamoidc.Method` 放在同一頁。外部回呼須設為 `{issuer}/external/callback`，帳號必須完成本機綁定。組裝方式見 `bridge_test.go`。

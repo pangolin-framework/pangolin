@@ -62,6 +62,8 @@ type Mapping struct {
 }
 
 type Config struct {
+	ACR                                                    ACRProvider
+	UserInfo                                               UserInfoClaimsProvider
 	Owners                                                 map[string]OwnerPolicy
 	Brand                                                  interactionui.Brand
 	Lifetimes                                              Lifetimes
@@ -92,6 +94,8 @@ type Config struct {
 }
 
 type Server struct {
+	acrs               []string
+	nameEnabled        bool
 	cfg                Config
 	host, path, origin string
 }
@@ -139,6 +143,9 @@ func New(ctx context.Context, c Config) (*Server, error) {
 		return nil, invalid
 	}
 	s := &Server{cfg: c, host: u.Host, path: u.Path, origin: "https://" + u.Host}
+	if err := s.initClaims(); err != nil {
+		return nil, err
+	}
 	if _, e = s.keys(ctx); e != nil {
 		return nil, e
 	}
@@ -180,10 +187,11 @@ func save(ctx context.Context, db Store, kind, id string, rev int64, v any) erro
 const maxResponse = 1 << 20
 
 type response struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-	failed error
+	logoutError interactionui.LogoutError
+	header      http.Header
+	status      int
+	body        bytes.Buffer
+	failed      error
 }
 
 func (w *response) Header() http.Header { return w.header }
@@ -329,6 +337,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
+	if route == "/userinfo" {
+		if r.Form.Has("access_token") {
+			protocolError(w, 400, "invalid_request")
+			return
+		}
+		fields := strings.Fields(r.Header.Get("Authorization"))
+		if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			protocolError(w, 401, "invalid_token")
+			return
+		}
+	}
 	if route == "/token" || route == "/introspect" || route == "/revoke" {
 		// Reject unsupported assertions and ambiguous authentication before
 		// touching a code, token, or grant. Public clients have no secret.
@@ -407,7 +427,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if (route == "/authorize" || route == "/authorize/" || route == "/logout/" || route == "/logout") && (out.status == http.StatusBadRequest || out.status == http.StatusForbidden) && s.cfg.UI != nil && strings.Contains(r.Header.Get("Accept"), "text/html") {
-		body, err := s.cfg.UI.Render(r.Context(), interactionui.View{Product: s.cfg.Product, Brand: s.cfg.Brand, Step: "error", Action: s.path + "/", Style: s.path + "/login.css"})
+		body, err := s.cfg.UI.Render(r.Context(), interactionui.View{Product: s.cfg.Product, Brand: s.cfg.Brand, Step: "error", LogoutError: out.logoutError, Action: s.path + "/", Style: s.path + "/login.css"})
 		if err != nil || len(body) == 0 || len(body) > maxResponse {
 			unavailable(w)
 			return

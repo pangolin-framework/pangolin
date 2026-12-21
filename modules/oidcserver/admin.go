@@ -18,6 +18,8 @@ import (
 )
 
 type Client struct {
+	IncludeTenantID bool     `json:"includeTenantID,omitempty"`
+	UserInfoClaims  []string `json:"userInfoClaims,omitempty"`
 	// ReuseConsent permits prompt=none for an exact, still-active local approval.
 	ReuseConsent            bool     `json:"reuseConsent,omitempty"`
 	TokenEndpointAuthMethod string   `json:"tokenEndpointAuthMethod,omitempty"`
@@ -40,6 +42,8 @@ type clientRecord struct {
 }
 
 type consent struct {
+	IncludeTenantID         bool
+	UserInfoClaims          []string
 	Binding                 string
 	ExpiresAt               int64
 	Owner                   scope.ScopeRef
@@ -81,7 +85,10 @@ type receipt struct {
 }
 
 func (s *Server) validClient(c Client) bool {
-	if c.ReuseConsent && (c.Kind == "service" || c.Resource != "") {
+	if len(c.UserInfoClaims) > 0 && (!s.nameEnabled || !slices.Equal(c.UserInfoClaims, []string{"name"})) {
+		return false
+	}
+	if (c.ReuseConsent || c.IncludeTenantID || len(c.UserInfoClaims) > 0) && (c.Kind == "service" || c.Resource != "") {
 		return false
 	}
 	if method := c.TokenEndpointAuthMethod; method != "" && !(c.Kind == "confidential" && (method == "client_secret_basic" || method == "client_secret_post")) {
@@ -309,7 +316,11 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 					if e != nil {
 						return nil, e
 					}
-					items = append(items, map[string]any{"id": key, "revision": v, "clientId": item.Client, "scope": item.Scopes, "revoked": item.Revoked, "expiresAt": item.ExpiresAt})
+					summary := map[string]any{"id": key, "revision": v, "clientId": item.Client, "scope": item.Scopes, "revoked": item.Revoked, "expiresAt": item.ExpiresAt, "includeTenantID": item.IncludeTenantID}
+					if len(item.UserInfoClaims) > 0 {
+						summary["userInfoClaims"] = item.UserInfoClaims
+					}
+					items = append(items, summary)
 				case "client":
 					entry, _, e := load[clientRecord](ctx, db, kind, key)
 					if e != nil {
@@ -422,7 +433,7 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 				return nil, bad
 			}
 			old := entry.Client
-			if (old.TokenEndpointAuthMethod != edit.TokenEndpointAuthMethod || old.ReuseConsent != edit.ReuseConsent || old.Resource != edit.Resource || old.CodeOnly != edit.CodeOnly || !slices.Equal(old.RedirectURIs, edit.RedirectURIs) || !slices.Equal(old.LogoutURIs, edit.LogoutURIs) || !slices.Equal(old.Claims, edit.Claims) || !slices.Equal(old.Scopes, edit.Scopes)) && !allowed("client.policy", id) {
+			if (old.IncludeTenantID != edit.IncludeTenantID || !slices.Equal(old.UserInfoClaims, edit.UserInfoClaims) || old.TokenEndpointAuthMethod != edit.TokenEndpointAuthMethod || old.ReuseConsent != edit.ReuseConsent || old.Resource != edit.Resource || old.CodeOnly != edit.CodeOnly || !slices.Equal(old.RedirectURIs, edit.RedirectURIs) || !slices.Equal(old.LogoutURIs, edit.LogoutURIs) || !slices.Equal(old.Claims, edit.Claims) || !slices.Equal(old.Scopes, edit.Scopes)) && !allowed("client.policy", id) {
 				return nil, denied
 			}
 			entry.Client = edit

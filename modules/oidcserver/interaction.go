@@ -106,6 +106,10 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			if err != nil || redirect.Host == "" {
 				return rejected()
 			}
+			view.IncludeTenantID = client.IncludeTenantID
+			if x.Store["userinfo_name"] == true {
+				view.UserInfoClaims = []string{"name"}
+			}
 			view.RedirectHost, view.Resource, view.Account = redirect.Host, client.Resource, accountName
 			view.Owner = a.cfg.Owners[cl.ID].Ref.ID
 		}
@@ -220,6 +224,17 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 		return rejected()
 	}
 	if step != "consent" {
+		if err := a.attest(c, x, ACRRequest{Tenant: a.cfg.Tenant, ClientID: cl.ID, Subject: account.ID, SessionID: sess.ID, AuthTime: sess.CreatedAt, MFAVerified: sess.MFAVerified}); err != nil {
+			if a.failure != nil {
+				return g.StatusFailure, err
+			}
+			return rejected()
+		}
+		if x.Claims != nil && slices.Contains(client.UserInfoClaims, "name") {
+			if _, ok := x.Claims.UserInfoClaim("name"); ok {
+				x.Store["userinfo_name"] = true
+			}
+		}
 		link, v, e := load[sessionLink](c, a.cfg.Store, "session", digest(sess.ID))
 		if e != nil {
 			return g.StatusFailure, a.fail(e)

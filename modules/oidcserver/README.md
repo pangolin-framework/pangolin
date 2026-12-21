@@ -35,7 +35,7 @@ go -C modules/oidcserver vet ./...
 
 ## 宿主 Session 與外部登入
 
-`oidcserver.Module` 在 Root DI 匯出兩個契約，預設使用 `OPSession` 和 `LocalAuthentication`。與登入畫面分開替換，完整啟動與回呼案例見 [bridge_test.go](bridge_test.go)。
+`oidcserver.Module` 在 Root DI 匯出兩個登入契約，預設使用 `OPSession` 和 `LocalAuthentication`。與登入畫面分開替換，完整啟動與回呼案例見 [bridge_test.go](bridge_test.go)。
 
 - `SessionResolver.Resolve` 取得本機 Identity Session Token。宿主可讀取自己的已驗證 Cookie，沒有宿主登入時再委派給 `OPSession{}.Resolve`。若同時有兩種 Cookie，務必讓使用者剛完成的重新登入能在同意步驟取得同一個 Session。沒有 Session 回傳空字串，權威服務異常回傳錯誤。不要接受表單中的使用者 ID。
 - `AuthenticationProvider.Methods` 可先取得 `LocalAuthentication{}.Methods` 的結果，再往 `LoginMethods.External` 加入 `upstreamoidc.Method(service, tenant, providerID, label)`。只提供上游登入時可省略 `Password`。`Config.RequireMFA`、`prompt=login` 或有 `max_age` 的請求須有能證明本機驗證強度與時間的登入方式，內建橋接此時不列出外部選項。
@@ -59,6 +59,21 @@ go -C modules/oidcserver vet ./...
 登出時一律要求同一個 Session 確認。未帶 `id_token_hint` 時請省略 `post_logout_redirect_uri`。本機登出成功時 HTML 顯示 `signed-out`，JSON 介面回傳 HTTP 204。自訂 `InteractionUI` 需支援這個無表單步驟。
 
 `expiresAt` 是同意可沿用的截止時間（Unix 秒），0 表示不可沿用。`prompt=consent` 仍需使用者確認。登出可覆寫 `signed-out.html`，提示不存在時禁止返回 RP。詳見 [跨節點驗收](compatibility_test.go)。
+
+## 設定 ID Token 與 UserInfo 的資料揭露
+
+升級前先確認既有 RP 是否讀取 ID Token 的 `tenant_id`。預設會省略該欄位。互動式非 MCP Client 可用 `includeTenantID: true` 明確開啟。Access Token 仍保留租戶欄位。調整政策會更新 Client 版本，既有授權需重新取得。
+
+在 Root 的 `PostConfigure` 分別以 `ReplaceContract` 替換 `ACRProvider` 和 `UserInfoClaimsProvider`。直接使用 `New` 時改用 `Config.ACR`、`Config.UserInfo`。兩者預設不提供額外資料。
+
+- ACR 只能來自已驗證的 Session。所有節點應公告一致的支援值。不可照抄 `acr_values` 或推測上游驗證強度。必要的 `acr` 條件無法滿足時會拒絕授權。
+- 要讀取姓名，將 Client 的 `userInfoClaims` 設為 `["name"]`，並在授權請求的 `claims` 參數傳入 `{"userinfo":{"name":{"essential":true}}}`。經使用者同意後，以 `Authorization: Bearer` 標頭呼叫 UserInfo。OP 重新檢查授權和 `claim.issue`。查詢字串或表單中的 Token 會被拒絕。
+
+自訂同意頁應顯示 `View.IncludeTenantID` 和 `View.UserInfoClaims` 所代表的揭露項目。登出錯誤頁按 `View.LogoutError` 顯示固定原因，避免輸出 Token 或回呼網址。
+
+實作 [Claims 契約](claims.go) 時，依 Tenant 固定宣告支援項目。`SupportedACRs` 回傳不重複的非空識別值。`ResolveACR` 取得已驗證的主體、Session ID、驗證時間與 MFA 狀態，無可信證據時回傳空字串。`SupportedUserInfoClaims` 目前只接受空清單或 `["name"]`。`UserInfoClaims` 在唯讀 UOW 內按 Tenant、Client、Subject 和 Owner 查詢授權範圍內的資料，姓名無法提供時留空，權威查詢錯誤須回傳 error。Provider 為並行共用的 Singleton，不可保存請求情境。參考 [DI 接線](bridge_test.go) 和 [跨節點案例](compatibility_test.go)，範例資料僅供隔離測試。
+
+管理 API 的揭露政策受 `client.policy` 控制。請在所有節點部署一致的 Provider 和 Client 設定。當一個節點無法辨認先前已證明的 ACR 時，會拒絕兌碼。停用姓名來源前應先移除相依 Client 的揭露設定。UserInfo 不支援以 `pg_` ID Token mapping 提供姓名。
 
 ## 管理 API
 

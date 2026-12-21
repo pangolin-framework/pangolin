@@ -17,7 +17,12 @@ type consentIndex struct {
 
 func (s *Server) consentBinding(cl Client, subject, redirect, scopes string, store map[string]any) string {
 	// All values are trusted strings or a boolean. Preserve exact scope order.
-	raw, _ := json.Marshal([]any{s.cfg.Issuer, cl.ID, cl.Revision, subject, store["sid"], store["mfa"], store["owner_stamp"], redirect, scopes, cl.Resource, cl.Claims})
+	binding := []any{s.cfg.Issuer, cl.ID, cl.Revision, subject, store["sid"], store["mfa"], store["owner_stamp"], redirect, scopes, cl.Resource, cl.Claims}
+	// Preserve bindings of existing clients with no new disclosure policy.
+	if cl.IncludeTenantID || len(cl.UserInfoClaims) > 0 || store["acr"] != nil {
+		binding = append(binding, cl.IncludeTenantID, cl.UserInfoClaims, store["userinfo_name"], store["acr"])
+	}
+	raw, _ := json.Marshal(binding)
 	return digest(string(raw))
 }
 
@@ -27,6 +32,10 @@ func (a *adapter) saveConsent(ctx context.Context, x *g.Grant, cl Client) error 
 		return nil
 	}
 	con := consent{Owner: a.cfg.Owners[x.ClientID].Ref, Client: x.ClientID, Subject: x.Subject, Scopes: x.Scopes}
+	con.IncludeTenantID = cl.IncludeTenantID
+	if x.Store["userinfo_name"] == true {
+		con.UserInfoClaims = []string{"name"}
+	}
 	if cl.ReuseConsent {
 		con.Binding = a.consentBinding(cl, x.Subject, x.AuthParams.RedirectURI, x.Scopes, x.Store)
 		con.ExpiresAt = int64(x.CreatedAt) + int64(a.cfg.Lifetimes.Family)

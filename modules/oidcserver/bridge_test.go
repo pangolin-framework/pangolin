@@ -60,6 +60,12 @@ func (b *bridge) PostConfigure(r module.RootBuilder) error {
 	if err := r.Services().ReplaceContract(module.Contract[op.SessionResolver](), func() *hostResolver { return &hostResolver{b} }, "host session", module.Singleton()); err != nil {
 		return err
 	}
+	if e := r.Services().ReplaceContract(module.Contract[op.ACRProvider](), func() *assurance { return &assurance{} }, "trusted session", module.Singleton()); e != nil {
+		return e
+	}
+	if e := r.Services().ReplaceContract(module.Contract[op.UserInfoClaimsProvider](), func() *directory { return &directory{} }, "test directory", module.Singleton()); e != nil {
+		return e
+	}
 	return r.Services().ReplaceContract(module.Contract[op.AuthenticationProvider](), func() *mixed { return &mixed{b} }, "mixed login", module.Singleton())
 }
 

@@ -1288,6 +1288,20 @@
           "resource": {
             "type": "string"
           },
+          "includeTenantID": {
+            "type": "boolean",
+            "default": false,
+            "description": "Include tenant_id in ID tokens. Access token isolation is independent."
+          },
+          "userInfoClaims": {
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["name"]
+            }
+          },
           "reuseConsent": {
             "type": "boolean",
             "default": false
@@ -1362,6 +1376,20 @@
           },
           "resource": {
             "type": "string"
+          },
+          "includeTenantID": {
+            "type": "boolean",
+            "default": false,
+            "description": "Include tenant_id in ID tokens. Access token isolation is independent."
+          },
+          "userInfoClaims": {
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["name"]
+            }
           },
           "reuseConsent": {
             "type": "boolean",
@@ -1578,6 +1606,20 @@
             "type": "integer",
             "format": "int64",
             "description": "Consent reuse deadline in Unix seconds. Zero indicates no reuse."
+          },
+          "includeTenantID": {
+            "type": "boolean",
+            "default": false,
+            "description": "Include tenant_id in ID tokens. Access token isolation is independent."
+          },
+          "userInfoClaims": {
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["name"]
+            }
           },
           "revoked": {
             "type": "boolean"

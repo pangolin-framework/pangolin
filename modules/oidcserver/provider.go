@@ -15,6 +15,7 @@ import (
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	p "github.com/luikyv/go-oidc/pkg/provider"
+	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"golang.org/x/oauth2"
 )
@@ -158,6 +159,18 @@ func (a *adapter) lookup(ctx context.Context, r *http.Request) (string, error) {
 
 func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) error {
 	a.clients = map[string]Client{}
+	if a.route == "/logout" && r.Form.Get("id_token_hint") == "" && r.Form.Get("post_logout_redirect_uri") != "" {
+		w.logoutError = interactionui.MissingLogoutHint
+		protocolError(w, 400, "invalid_request")
+		return nil
+	}
+	if a.route == "/authorize" && r.Form.Has("claims") {
+		var requested *g.ClaimsObject
+		if json.Unmarshal([]byte(r.Form.Get("claims")), &requested) != nil || requested == nil || invalidConstraint(requested.IDToken["acr"]) || invalidConstraint(requested.UserInfo["name"]) {
+			protocolError(w, 400, "invalid_request")
+			return nil
+		}
+	}
 	var clients []*g.Client
 	id, e := a.lookup(ctx, r)
 	if e != nil && !errors.Is(e, g.ErrNotFound) {
@@ -218,8 +231,31 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 	login := g.NewPolicy("interaction", func(*http.Request, *g.AuthnSession, *g.Client) bool { return true }, a.interact)
 	logout := g.NewLogoutPolicy("logout", func(*http.Request, *g.LogoutSession) bool { return true }, a.logout)
 	ttl := a.cfg.Lifetimes
+	supported := append([]string{"iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "tenant_id"}, slices.Sorted(maps.Keys(a.cfg.Mappings))...)
+	if len(a.acrs) > 0 {
+		supported = append(supported, "acr")
+	}
+	if a.nameEnabled {
+		supported = append(supported, "name")
+	}
 	options := []p.Option{
-		p.WithClaims(append([]string{"iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "tenant_id"}, slices.Sorted(maps.Keys(a.cfg.Mappings))...)...),
+		p.WithClaims(supported...), p.WithUserInfoClaims(a.userInfoClaims),
+		p.WithErrorHandler(func(_ context.Context, err error) {
+			if a.route != "/logout" || r.Form.Get("id_token_hint") == "" {
+				return
+			}
+			var oe g.Error
+			if !errors.As(err, &oe) || oe.Code != g.ErrorCodeInvalidRequest {
+				return
+			}
+			// The pinned provider verifies the hint before the redirect URI.
+			// Never reflect a URL, hint or the provider's diagnostic into HTML.
+			if cause := oe.Unwrap(); cause != nil && cause.Error() == "post_logout_redirect_uri is not registered for the client" {
+				w.logoutError = interactionui.InvalidLogoutRedirect
+			} else {
+				w.logoutError = interactionui.InvalidLogoutHint
+			}
+		}),
 		p.WithAuthSessionLifetime(ttl.Interaction), p.WithIDTokenLifetime(ttl.ID),
 		p.WithTokenOptions(func(context.Context, *g.Grant, *g.Client) g.TokenOptions {
 			return g.NewJWTTokenOptions(g.SigAlgRS256, ttl.Access)
@@ -233,7 +269,7 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 			return nil
 		}),
 		p.WithScopes(scopes...), p.WithJTIConsumer(a.jti),
-		p.WithAuthCodeGrant(p.AuthCodeGrantConfig{Manager: a, ResponseTypes: []g.ResponseType{g.ResponseTypeCode}}, p.WithAuthCodeLifetime(ttl.Code), p.WithIssuerResponseParameter(), p.WithAuthPolicies(login), p.WithPKCE([]g.CodeChallengeMethod{g.CodeChallengeMethodSHA256}, p.WithPKCERequired())),
+		p.WithAuthCodeGrant(p.AuthCodeGrantConfig{Manager: a, ResponseTypes: []g.ResponseType{g.ResponseTypeCode}}, p.WithClaimsParameter(), p.WithAuthCodeLifetime(ttl.Code), p.WithIssuerResponseParameter(), p.WithAuthPolicies(login), p.WithPKCE([]g.CodeChallengeMethod{g.CodeChallengeMethodSHA256}, p.WithPKCERequired())),
 		p.WithClientCredentialsGrant(), p.WithRefreshTokenGrant(a, p.WithRefreshTokenRotation(), p.WithRefreshTokenLifetime(ttl.Refresh)),
 		p.WithTokenIntrospection(func(_ context.Context, c *g.Client, i g.TokenInfo) bool {
 			return c.ID == i.ClientID && a.clients[c.ID].Kind != "public"
@@ -253,7 +289,13 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 		p.WithIDTokenClaims(func(_ context.Context, x *g.Grant) map[string]any {
 			// A persisted map decodes numbers as float64. The provider's
 			// logout parser expects integer NumericDate, not exponent form.
-			claims := map[string]any{"tenant_id": a.cfg.Tenant}
+			claims := map[string]any{}
+			if a.clients[x.ClientID].IncludeTenantID {
+				claims["tenant_id"] = a.cfg.Tenant
+			}
+			if v, ok := x.Store["acr"].(string); ok && slices.Contains(a.acrs, v) {
+				claims["acr"] = v
+			}
 			if sid, ok := x.Store["sid"].(string); ok && sid != "" {
 				claims["sid"] = a.sessionHint(x.ClientID, sid)
 			}
@@ -268,6 +310,13 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 		}),
 		p.WithLogout(p.LogoutConfig{Manager: a, HandleFunc: a.signedOut}, p.WithLogoutPolicies(logout)),
 	}
+	if len(a.acrs) > 0 {
+		acrs := make([]g.ACR, len(a.acrs))
+		for i, v := range a.acrs {
+			acrs[i] = g.ACR(v)
+		}
+		options = append(options, p.WithACRs(acrs...))
+	}
 	if a.cfg.MCP != nil {
 		options = append(options, p.WithResourceIndicators([]g.ResourceIndicator{a.cfg.MCP.Resource}))
 	}
@@ -278,9 +327,8 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 	if e != nil {
 		return e
 	}
-	// There is no ACR provider. An optional preference cannot change the
-	// tenant authentication policy or cause us to assert an unverified ACR.
-	if a.route == "/authorize" && r.Form.Has("acr_values") && !r.Form.Has("claims") && !r.Form.Has("request_uri") {
+	// Unknown voluntary preferences cannot grant assurance or reject login.
+	if a.route == "/authorize" && r.Form.Has("acr_values") {
 		delete(r.Form, "acr_values")
 		delete(r.PostForm, "acr_values")
 		q := r.URL.Query()
@@ -301,6 +349,11 @@ func (a *adapter) prepareIDClaims(ctx context.Context, token *g.Token, x *g.Gran
 	scopes := strings.Fields(token.Scopes)
 	if !slices.Contains(scopes, "openid") {
 		return nil
+	}
+	// Never upgrade a refresh to new assurance or silently drop an
+	// essential attestation when nodes have different configurations.
+	if v, ok := x.Store["acr"].(string); ok && !slices.Contains(a.acrs, v) {
+		return a.fail(denied)
 	}
 	a.claims = make(map[string]any)
 	for _, key := range a.clients[x.ClientID].Claims {

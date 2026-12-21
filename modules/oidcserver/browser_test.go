@@ -40,11 +40,12 @@ func TestDiscoveryFixture(t *testing.T) {
 	cfg := webFixture(t, "https://oidcc-provider:3000/t/alpha", "alpha")
 	cfg.Scopes = []string{"api.read"}
 	cfg.UI = must(ui.New(nil))
+	cfg.ACR, cfg.UserInfo = &assurance{}, &directory{}
 	s := must(op.New(t.Context(), cfg))
 	if path := os.Getenv("OIDC_BASIC_SECRET_FILE"); path != "" {
 		must(cfg.Identity.(*identity.Service).Register(t.Context(), identity.RegisterRequest{TenantID: cfg.Tenant, Username: "demo", Email: "demo@example.org", Password: "Test-only-3xy!"}))
 		const callback = "https://localhost.emobix.co.uk:8443/test/a/pangolingate/callback"
-		secret := createRP(t, s, cfg.Issuer, cfg.Tenant, "demo", callback, func(c *op.Client) { c.ReuseConsent = true })
+		secret := createRP(t, s, cfg.Issuer, cfg.Tenant, "demo", callback, func(c *op.Client) { c.ReuseConsent = true; c.UserInfoClaims = []string{"name"} })
 		ok(os.WriteFile(path, []byte(secret), 0600))
 		third := createRP(t, s, cfg.Issuer, cfg.Tenant, "formclient", callback, func(c *op.Client) { c.TokenEndpointAuthMethod = "client_secret_post" })
 		ok(os.WriteFile(path+"3", []byte(third), 0600))

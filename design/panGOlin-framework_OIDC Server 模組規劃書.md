@@ -125,7 +125,7 @@ sequenceDiagram
 
 **協定細節。** `prompt=none` 不顯示 UI，缺登入或同意回相應錯誤。預設逐次同意。非 MCP 互動式 Client 明示 `reuseConsent` 時，僅對同一 Session、使用者、Client 版本、owner 權限、MFA、回呼及相同 Scope 序列沿用有效同意，衍生授權不得延長原同意，撤銷原同意後一併拒絕。尊重 `prompt=login`、`prompt=consent`、`max_age`。原樣回傳 state，若收到 nonce 必須綁定並寫入 ID Token。錯誤的 Client 或回呼只在本地回錯，禁止導向未核准位置。合法回呼上的拒絕使用 `access_denied`。使用者端寫入成功、回呼 3xx 及 Set-Cookie 都受提交門檻保護。
 
-**登出。** 驗證 id_token_hint 的簽章、Issuer、Client、使用者與 Session 關聯。核對已登錄的 post_logout_redirect_uri，不接受任意加參數。一律須由同一 Session 確認。未附提示只允許本機登出，附帶回呼或提示無效時拒絕。完成後撤銷本機 Session、關聯授權與 Refresh 家族，清除 Cookie。第三方 RP 自有 Session 的終止需另行整合。[RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)
+**登出。** 驗證 id_token_hint 的簽章、Issuer、Client、使用者與 Session 關聯。核對已登錄的 post_logout_redirect_uri，不接受任意加參數。一律須由同一 Session 確認。未附提示只允許本機登出，附帶回呼或提示無效時拒絕。完成後撤銷本機 Session、關聯授權與 Refresh 家族，清除 Cookie。第三方 RP 自有 Session 的終止需另行整合。[RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html) HTML 錯誤頁分為缺少提示、提示無效、登出回呼不符。其餘保留通用錯誤，不反映使用者輸入。
 
 #### 4.1.1 登入 UI 的獨立 DI 契約
 
@@ -312,6 +312,10 @@ func (*PortalModule) PostConfigure(b module.RootBuilder) error {
 **受眾分離。** [JWT 驗證器](../security/authn/jwt.go) 成功時產生 user。機器入口使用 [ServiceAuthenticator](../security/authn/service.go) 搭配獨立的 ServiceVerifier，先驗證機器專用 issuer／audience、Token 類別及現行 Client，再映射 service 主體。禁止把簽章有效當作路由身分分類，或在一般使用者 Bearer 驗證失敗後自動換一種身分嘗試。實測兩條驗證路徑互相拒絕。
 
 **Claims 發行。** `sub` 使用 Issuer 內穩定且不回收的識別，不使用 email、可更名欄位或上游 subject。UserInfo 的 sub 必須等於 ID Token。只發行已驗證的 `auth_time`、`amr` 等資訊。核心 Claims 由系統持有，自訂 mapper 不得覆寫 iss、sub、aud、exp、nonce、租戶、驗證強度等安全欄位。由於套件的 Claims 回呼回傳 map，要求權威查核先在可回錯的階段完成，再將核准快照交給 mapper。缺必要資訊即拒發。
+
+- Access Token 保留 `tenant_id`。ID Token 預設省略，互動式非 MCP Client 可明確啟用 `includeTenantID`。Client 政策變更會更新 revision。既有 RP 如依賴 ID Token 的租戶欄位，升級時須先核對設定。
+- `ACRProvider` 依租戶宣告支援值，只能以經驗證的本地 Session 證據判定實際 ACR。自願性 `acr_values` 不構成驗證證據。無法符合必要 `acr` 時拒絕。兌碼與更新沿用已證明的等級，不得升級。多節點必須部署一致的 ACR 政策。
+- `UserInfoClaimsProvider` 首版只回傳型別化的 `name`。需要 Client 的 `userInfoClaims` 允許、明示 `claims.userinfo.name`、使用者同意、有效授權及當下 `claim.issue` 核准。名稱未提供或不符限制時省略，權威查詢失敗時捨棄整份回應。UserInfo 僅接受 Authorization Bearer 標頭，不接受查詢或表單 Token。兩個 Provider 預設停用，可各自透過 DI 替換。
 
 **組織與角色。** Tenant-only 不需要 Organization。啟用組織投影時，每份委託只指向一個明確的 `(TenantID, Kind, ID)`。透過 [MembershipChecker](../security/scope/contracts.go)、[授權與角色查詢](../security/policy/grants.go) 核對目前會員資格、角色來源、User deny 與治理限制。只投影該 owner 允許的資料，禁止將所有組織合併到同一枚 Token。撤銷資格或 revision 改變後，原授權失效，重新加入不能恢復原授權。
 

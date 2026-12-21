@@ -41,6 +41,17 @@ go -C modules/oidcserver test -count=1 -v ./...
 
 ログアウトには同じセッションでの確認が必要です。`id_token_hint` がなければ `post_logout_redirect_uri` は省略します。ローカルで完了すると HTML ではフォームのない `signed-out` を表示し、JSON では HTTP 204 を返します。独自の `InteractionUI` でもこの画面を実装してください。
 
+## ID トークンと UserInfo の開示設定
+
+更新前に既存 RP が ID トークンの `tenant_id` に依存しているか確認します。既定では省略します。MCP 以外の対話型クライアントでは `includeTenantID: true` で有効にできます。アクセストークンにはテナントの情報が残ります。ポリシー変更でクライアントの版が更新され、再認可が必要になります。
+
+Root DI では `PostConfigure` で `ReplaceContract` を使い、`ACRProvider` と `UserInfoClaimsProvider` を個別に置き換えます。`New` を直接呼ぶ場合は `Config.ACR` と `Config.UserInfo` を設定します。既定ではどちらも追加情報を返しません。
+
+- ACR は検証済みセッションから判定し、全ノードで対応値を統一します。`acr_values` の転記や上流の認証強度の推測は避けます。必須の `acr` を満たせない場合は認可を拒否します。
+- 氏名が必要な場合は `userInfoClaims` に `["name"]` を設定し、認可リクエストの `claims` に `{"userinfo":{"name":{"essential":true}}}` を指定します。同意後、`Authorization: Bearer` ヘッダーで UserInfo を呼び出します。OP は認可と `claim.issue` を再確認し、クエリやフォームのトークンを拒否します。
+
+独自の同意画面には `View.IncludeTenantID` と `View.UserInfoClaims` の開示項目を表示します。ログアウトエラーは `View.LogoutError` から固定文を選び、トークンやリダイレクト URI を表示しません。
+
 ## ログイン状態の再利用と MCP サービスの保護
 
 `SessionResolver` でホストの Identity セッションを渡せます。OP はテナント、認証時刻、MFA ポリシーを確認してから同意画面に進みます。`AuthenticationProvider` でパスワードと `upstreamoidc.Method` を併用できます。外部プロバイダーには `{issuer}/external/callback` を登録し、ローカルアカウントを事前に連携します。構成例は `bridge_test.go` を参照してください。

@@ -41,6 +41,17 @@ Consent is interactive by default. Interactive clients outside MCP can enable `r
 
 Logout always requires confirmation in the same session. Omit `post_logout_redirect_uri` when no `id_token_hint` is available. Local completion renders the form-free `signed-out` step in HTML or returns HTTP 204 for JSON clients. Support this step in custom `InteractionUI` implementations.
 
+## Control ID token and UserInfo disclosures
+
+Before upgrading, check whether existing RPs read `tenant_id` from ID tokens. It is omitted by default. Interactive clients outside MCP can set `includeTenantID: true`. Access tokens retain tenant binding. A policy edit changes the client revision and requires fresh authorization.
+
+In Root DI, replace `ACRProvider` and `UserInfoClaimsProvider` independently with `ReplaceContract` in `PostConfigure`. When calling `New` directly, set `Config.ACR` and `Config.UserInfo` instead. Both default to no additional data.
+
+- Derive ACR from a verified session. Deploy consistent supported values across nodes. Never echo `acr_values` or guess upstream assurance. An unmet essential `acr` fails authorization.
+- For a name, enable `["name"]` in the client's `userInfoClaims`. Send `{"userinfo":{"name":{"essential":true}}}` in the authorization request's `claims` parameter. After consent, use the `Authorization: Bearer` header at UserInfo. The OP rechecks the grant and `claim.issue`. Tokens in the query or form are rejected.
+
+Custom consent pages should describe disclosures from `View.IncludeTenantID` and `View.UserInfoClaims`. Use `View.LogoutError` to select a fixed message without exposing tokens or redirect URIs.
+
 ## Reuse sign-in and protect MCP tools
 
 Use `SessionResolver` to supply an existing Identity session. The OP checks the tenant, authentication time and MFA policy before proceeding to consent. An `AuthenticationProvider` can offer both passwords and `upstreamoidc.Method`. Register `{issuer}/external/callback` upstream and link the local account first. See `bridge_test.go` for the wiring.

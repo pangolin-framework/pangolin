@@ -264,3 +264,55 @@ Go vet、模組依賴差異、Identity、Organization、API Key、UOW、ArchGuar
 2. 在封存的 `oidc-review` 目錄以 Compose 專案 `op-verify-e023` 載入 `compose.yaml`、`op-fixture.yaml`、`op-basic.yaml`，啟動 `nginx` 和 `oidcc-provider` 及相依服務。僅在隔離本機使用。設定 `OIDC_PLAYWRIGHT` 指向 Playwright Core 的 `index.mjs`，清除 `DIAG`。逐次設 `GATE_PROFILE` 為 `config`、`basic`、`rp-initiated-logout`，執行 `python -u verify5.py`。
 3. 將上述固定提交的 `AbstractOIDCCServerTest.java` 複製為 `op-research/AbstractOIDCCServerTest.java`，依封存的 `test-client.diff` 僅套用兩處測試端變動。額外載入 `op-diag4.yaml`，僅重建 `server nginx`，保留 OP。設 `DIAG=1`，執行 Basic、RP 登出兩個 profile。輸出保存在上一層 `op5-native-<profile>.log`、`op5-diag-<profile>.log`。全新重跑使用修正過的瀏覽器腳本，無需另跑第一次的工具故障。
 4. 關閉測試環境前以 `python extract5.py` 核對逐案 challenge 方法、結果和錯誤代碼。`.cache/op5-evidence.zip` 為本機忽略檔，SHA-256 為 `6cec70e6f13b7fe0bcf2f63647b2aadc6c2257632cbe4a8e2da27daf23b4d3f5`。已檢查 ZIP 完整性、逐檔摘要、82 筆結果及與第三階段失敗集合的一致性。原版完整認證、實際宿主驗收及同一提交的遠端 CI 仍未完成。
+
+## 第五階段資料揭露、驗證強度與登出頁驗收
+
+基線為 `ec55cc6537d1200d2a0d918444614e76a3ad6e6d` 加本次工作樹差異。以封存清單的 57 個檔案摘要識別受測 OIDC 子模組。所有 Client 繼續強制 S256，UserInfo 僅接受 `Authorization: Bearer`。本節更新第四階段的結果，保留歷史數據。
+
+### 前置實驗與實作核對
+
+- 在隔離副本先重現預設 ID Token 含 `tenant_id`、兩個停用契約共用同一具體型別造成 DI 重複註冊，以及另一節點缺少 ACR 設定時兌碼回 503。修正後用同設定節點重驗單次兌碼，另以不相容節點驗證 503 後仍可在正確節點兌換同一個 code。前置實驗日誌保留在本機 `.cache/op7-probe*.log`。
+- [DI 接線](../../modules/oidcserver/bridge_test.go) 與[政策邊界](../../modules/oidcserver/claims_test.go)涵蓋獨立的 `ACRProvider`、`UserInfoClaimsProvider`，停用實作分別為 `NoACR` 和 `NoUserInfoClaims`。直接建構時使用 `Config.ACR`、`Config.UserInfo`。管理 API 以 `client.policy` 控制揭露設定，服務與 MCP Client 不接受這兩項互動式揭露選項。
+- [跨節點案例](../../modules/oidcserver/compatibility_test.go)核對首次及刷新後 ID Token 預設省略 `tenant_id`，Access Token 保留租戶。既有 RP 如有依賴，升級前應對該互動式 Client 設 `includeTenantID: true` 並重新授權。使用者同意範圍涵蓋租戶欄位及姓名，紀錄只保存揭露選項，不保存姓名值。
+- ACR 取自已驗證 Session 的身分、時間與 MFA 證據。RP 的 `acr_values` 不能決定實際強度。必要條件不符拒絕授權，來源故障或回傳未公告值時拒絕發行。測試用的 `urn:example:verified-session` 與 `Demo Person` 只驗證介接和傳輸，宿主仍須提供真實的保證等級與目錄資料。
+- 姓名須同時具備 `userInfoClaims: ["name"]`、請求和同意。UserInfo 重新檢查授權與 `claim.issue`，GET 和 POST 均核對與 ID Token 相同的 `sub`。無效 Session 回 401 且不呼叫目錄，查詢故障回 503 且不回傳部分資料。拒絕查詢字串、表單 Token 及混用傳送方式。
+- [登出頁測試](../../modules/oidcserver/interactionui/disclosure_test.go)核對三語文案與同意畫面。`View.LogoutError` 區分 `missing_hint`、`invalid_hint`、`invalid_redirect`。回呼未登記的分類依賴 go-oidc v0.25.0 的錯誤原因字串，升級時須重驗。錯誤頁只顯示固定文案，未提供可送出表單，沒有轉往未登記的 RP。
+
+### 集中回歸
+
+沿用第三、四階段的三庫、瀏覽器及外部服務設定。Windows Go 1.27.5、Linux Go 1.27.4 的受測模組逐檔相同。
+
+| 項目 | 本次結果 |
+|---|---|
+| PostgreSQL 18.7、MySQL 8.4.13、SQLite 3.54.1 | Windows 三庫及 Linux 三庫 `-race` 通過。Linux 未執行外部 Keycloak、Chrome 及 Node 整合，另由 Windows 驗證。 |
+| 瀏覽器與外部服務 | Chrome 八組、管理 OpenAPI、Go MCP／DCR 及三庫外部 Node MCP 呼叫通過。Keycloak 26.4.7 首次因 Realm 匯入檔名錯誤停止，改掛 `/opt/keycloak/data/import/oidc-gate-realm.json`，同一產品程式完整重跑通過，包含跨節點登入。封存保留 `op7-full.log` 和最終 `op7-final.log`。 |
+| Windows 子模組覆蓋率 | `go test -count=1 -v -coverpkg=./... -coverprofile=... ./...` 同區塊聯集 1734/1869（92.78%）。`oidcserver` 1547/1666、`database` 79/87、`interactionui` 55/59、`upstreamoidc` 53/57。未計作全框架覆蓋率。 |
+| 開發檢查 | `go vet ./...`、`go mod tidy -diff`、`FuzzOPRequestBoundaries`（10 秒、2 workers、67,726 次）、契約、發行清單、Python 137 項及 Identity、Organization、API Key、authn、security/identity、ArchGuard、UOW 回歸通過。 |
+| 獨立 JWT 部署 | `GOWORK=off GOPROXY=off` 下 `modules/identity`、其 `database` 和 `http`、`security/authn`、`security/identity` 五套件通過。`go list -deps ./modules/identity` 共 217 項，未引入 OP、Identity OIDC、go-oidc 或 MCP SDK。 |
+| 三語開發版教學 | 建置及靜態檢查通過，2,532 頁、215,325 個站內連結、36 個搜尋索引、267 個 Markdown 鏡像。 |
+
+### OpenID 套件與截圖
+
+本機執行 `release-v5.3.5`（`246b2c14b8562012b02d0ac462d667fe49e1a937`）。沿用第四階段三個靜態 Client，`demo` 允許請求姓名，預設不傳租戶欄位。兩輪共用同一個運行中的測試 OP。原版執行 Config、Basic 和 RP 登出，診斷版只重跑第三階段的 35 個失敗案例。兩組各自與第四階段的案例集合比對相符。
+
+| 測試端 | 案例數 | PASSED | WARNING | REVIEW | SKIPPED | FAILED | WAITING |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 原版 | 47 | 4 | 0 | 2 | 7 | 34 | 0 |
+| 測試端補 S256 | 35 | 23 | 1 | 10 | 1 | 0 | 0 |
+
+原版 34 個失敗案例中有 33 個 `INTERRUPTED`、1 個 `FINISHED`。逐案核對授權導向均缺少 `code_challenge`，回傳 `invalid_request`。診斷版只在測試 Client 加入 challenge 及兌碼的 verifier。兩輪的未簽章 Request Object 案例都因 `request_not_supported` 跳過。診斷版其餘 34 項均觀察到 S256。
+
+| 第四階段診斷版警告 | 本輪診斷版 | 核對結果 |
+|---|---|---|
+| `oidcc-server` | PASSED | 未要求的 `tenant_id` 已省略。 |
+| `oidcc-ensure-request-with-acr-values-succeeds` | PASSED | ID Token 帶有測試 Provider 證明的 ACR。 |
+| `oidcc-claims-essential` | PASSED | 獲同意後從 UserInfo 取得 `name`。 |
+| `oidcc-userinfo-post-body` | WARNING | 維持拒絕表單 Token。[RFC 6750 §2.2](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.2) 將此傳送方式列為選配。標頭 GET、POST 均通過。 |
+
+Chrome 核對原版兩項無效授權回呼、診斷版兩項再次登入、五項登出錯誤（缺少提示 1、無效提示 2、未登記回呼 2）及三項本機登出完成。12 張對應截圖傳入本機套件指定的附件欄位，讀回逐位元組相符，狀態均為 `FINISHED / REVIEW`。另存三張登出確認頁，共 15 張。人工審閱尚未核准。依 [OpenID Foundation OP 測試說明](https://openid.net/certification/connect_op_testing/)，原版仍有失敗，診斷版結果不能替代正式認證。沒有對外提交、執行遠端 CI 或驗證實際宿主。
+
+### 第五階段重現與封存
+
+1. 依第四階段重現步驟準備 Linux 測試執行檔及同版測試憑證，工作目錄改為封存中的 `op7-lab`。使用 Compose 專案 `op7-verify` 及 `compose.yaml`、`op-fixture.yaml`、`op-basic.yaml`。啟動 `nginx`、`oidcc-provider` 和相依服務。設定 `OIDC_PLAYWRIGHT`，清除 `DIAG`，依序設 `GATE_PROFILE` 為 `config`、`basic`、`rp-initiated-logout`，執行 `python -u verify7.py`，分別保存至 `../op7-native-<profile>.log`。本輪計畫 ID 依序為 `4u113S01GHhpz`、`x27Sj4gNw9eou`、`tbqQt4tHuzfQi`。
+2. 將同版 `AbstractOIDCCServerTest.java` 套用 `op-research/test-client.diff` 後置於 `op7-lab`，加載 `op-diag6.yaml`，只重建 `server nginx`。設 `DIAG=1`，重跑 Basic 和 RP 登出，保存至 `../op7-diag-<profile>.log`。本輪計畫 ID 為 `HdmSDEMwnPoir`、`WHEJfrsZwDV4n`。`review7.mjs` 負責擷取畫面。關閉前執行 `python -u extract7.py`，保存至 `../op7-observations.log` 核對最終結果及授權參數。
+3. 本機忽略檔 `.cache/op7-evidence.zip` 的 SHA-256 為 `64aa3398683f7c6837a2628191cf4a85b0dd099e131bc830c5c5134d936ea787`。內含 `manifest.json`、腳本、逐案結果、截圖、回歸日誌和覆蓋率。`op7-package.py` 是本次工作樹的封存檢查，另需保留 Linux 副本、測試執行檔與第四階段封存。已核對 ZIP、來源摘要、82 筆結果與附件。一次性容器、網路、快取和測試憑證已清除。
