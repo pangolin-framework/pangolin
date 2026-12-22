@@ -121,12 +121,15 @@ module.exports = {manual: [
     'modules/workflow-and-saga',
     'modules/process-manager-saga',
   ]},
-  {type: 'category', label: 'AI、工具與 MCP', items: [
-    {type: 'doc', id: 'ai/overview-and-tools', className: 'pg-sidebar-new'},
-    {type: 'doc', id: 'ai/mcp', className: 'pg-sidebar-new'},
-    {type: 'doc', id: 'ai/agent-runtime', className: 'pg-sidebar-new'},
-    {type: 'doc', id: 'ai/workspaces-and-policies', className: 'pg-sidebar-new'},
-  ]},
+  {type: 'category', label: 'AI、工具與 MCP', className: 'pg-sidebar-new',
+    link: {type: 'doc', id: 'ai/index'},
+    items: [
+      {type: 'doc', id: 'ai/overview-and-tools', className: 'pg-sidebar-new'},
+      {type: 'doc', id: 'ai/mcp', className: 'pg-sidebar-new'},
+      {type: 'doc', id: 'ai/agent-runtime', className: 'pg-sidebar-new'},
+      {type: 'doc', id: 'ai/workspaces-and-policies', className: 'pg-sidebar-new'},
+    ],
+  },
   {type: 'category', label: '背景工作與維運', items: [
     'platform/jobs',
     'platform/audit-logging',

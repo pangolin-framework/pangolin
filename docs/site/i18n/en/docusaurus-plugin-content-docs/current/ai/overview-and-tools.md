@@ -1,65 +1,82 @@
 ---
-title: AI Model Abstraction & Tool Governance (ai / aitools)
+title: Structured Decisions & Tool Governance (ai / aitools)
 sidebar_label: AI Models & Tools
-description: Provider-neutral structured decisions with modules/ai, Operation-First tool catalogs, approvals, and unidirectional HTTP projection with modules/aitools.
+description: Walk through ticket classification and document search/refund approval examples to run typed LLM decisions with modules/ai and share one Query/Command across HTTP, Agents, MCP, and durable approvals.
 ---
 
+> **Where you are**　Business workflows / API → **`modules/ai` (optional `modules/ai/openai`)** and **`modules/aitools` (`schema`, `toolhttp`, `database`)**
+>
+> **Prerequisites**　[AI, Tools & MCP Overview](index.md) · [Unit of Work](../data/unit-of-work.md) · [Authorization](../security/authorization.mdx)
+
 :::tip[New in v0.9.0]
-`0.9.0-dev` adds the optional `internal/jsonschema`, `modules/ai`, and `modules/aitools` packages (including `schema`, `toolhttp`, and `database`), plus the optional nested Go sub-module `modules/ai/openai` (no published `go get` tag yet). The root `go.mod` adds **zero third-party dependencies** and leaves `transport/http/endpoints.go` untouched.
+`modules/ai`, `modules/aitools`, and `internal/jsonschema` live in the root module (zero new third-party deps). `modules/ai/openai` is an optional nested Go sub-module (no published `go get` tag yet). Core `transport/http/endpoints.go` stays completely unchanged.
 :::
 
-## 1. Four-Tier Incremental Adoption & Isolation
+Suppose your support system already handles incoming tickets and you now have two concrete goals:
 
-panGOlin separates AI and tool governance into four independent adoption profiles so unused layers never pull extra SDKs or tables into your binary:
+1. **Ask an LLM to classify ticket risk from backend Go code**: You want a guaranteed typed Go struct, and on refusals, truncation, or bad JSON you want an **explicit error** instead of silently receiving a zero struct.
+2. **Share one business operation across HTTP API, AI Agents, and MCP**: Define search or refund actions once so input validation, authorization, UOW transactions, idempotency keys, and high-risk human approvals apply uniformly everywhere.
 
-| Profile | Modules Added | Use Case |
-|---|---|---|
-| `zero-ai` | None | Existing multi-tenant monoliths stay completely unchanged |
-| `decision-only` | `modules/ai` (optional `modules/ai/openai`) | Strict typed structured decisions inside business workflows |
-| `tools-mcp-only` | `modules/aitools` (optional `modules/mcp`) | Operation-First tool catalog exposed over MCP with no agent loop |
-| `full-agent` | `modules/aiagent` + `modules/aiworkspace` | Multi-turn agent loop, SSE streaming, approval resume, and scoped policy governance |
+```text
+                       ┌──────────────────► HTTP API   (toolhttp.QueryHandler / CommandHandler)
+  Single QueryDef /    │
+  CommandDef       ──► Registry.Seal() ───► AI Agent   (modules/aiagent)
+                       │
+                       └──────────────────► MCP Server (modules/mcp)
+```
 
-Unidirectional dependencies across all AI and MCP packages are enforced by the `AI_MODULE_ISOLATION` rule in `tools/archguard` (see [ArchGuard & Anti-Patterns](../reference/archguard-and-anti-patterns.md)).
+---
 
-## 2. `modules/ai`: Small Capability Interfaces & Strict Decisions
+## Part A: Strict Structured Decisions with `modules/ai`
 
-`modules/ai` defines provider-neutral IR types (`Message`, `ContentPart`, `ToolCall`, `ToolResult`) and four focused capability interfaces: `Generator`, `Streamer`, `StructuredGenerator`, and `Compactor`. The optional `modules/ai/openai` sub-module implements all four via the OpenAI Responses API without leaking any SDK type past its package boundary.
+### Step 1: Connect `modules/ai/openai` (skip if using another provider)
 
-`ai.NewDecisionSchema[T]` compiles strict JSON Schema at startup (rejecting `any`, `map`, cyclic graphs, and opaque types). `ai.Decide[T]` returns explicit errors (`ErrRefusal`, `ErrTruncated`, `ErrIncomplete`, `ErrSchemaMismatch`) on refusal, truncation, incomplete output, or schema mismatch so a zero-value `T` is never treated as a valid decision.
+During local development, add the nested sub-module to your app's `go.work` (use `go work use` if a `go.work` already exists):
 
-## 3. `modules/aitools`: Operation-First Catalog, Approvals & HTTP Projection
+```sh
+go work init . ../pangolin ../pangolin/modules/ai/openai
+```
 
-A single `QueryDef[In, Out]` or `CommandDef[In, Out]` serves Agents, MCP, and HTTP simultaneously:
+Wrap your API key in `keyring.NewSecretBytes` so it cannot leak into logs or JSON, then construct `openai.Client`. It implements `ai.Generator`, `ai.Streamer`, `ai.StructuredGenerator`, and `ai.Compactor` without exposing any OpenAI SDK types:
 
-- **Sealed `Catalog`**: Register definitions in a `Registry` and call `Seal()` to freeze an immutable snapshot with schema hashes, permission codes, and verified `IdempotencyOp` mappings.
-- **Dual execution modes**: `ExecutionManaged` runs through `application.Runner` with a framework-managed UOW; `ExecutionSelfManaged` lets existing use cases control their own transaction and idempotency boundary.
-- **Unidirectional HTTP projection (`modules/aitools/toolhttp`)**: `QueryHandler` and `CommandHandler` project `ExecutionManaged` definitions onto existing `transport/http` factories without modifying `transport/http/endpoints.go`.
-- **Durable human approvals**: `ApprovalService` drives the `Pending -> Approved/Rejected/Cancelled -> Executing -> Succeeded/Failed/Unknown` state machine. `modules/aitools/database` ships `4950001_aitools_approvals.sql` for PostgreSQL (`ENABLE` / `FORCE RLS`), MySQL 8.4, and SQLite. Setting `RequireDurableApprovals: true` rejects in-memory stores.
+```go title="openai_client.go"
+package example
 
-```go
+import (
+	"os"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/ai/openai"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+)
+
+func NewOpenAIClient(clk clock.Clock) (*openai.Client, error) {
+	return openai.New(openai.Config{
+		APIKey:       keyring.NewSecretBytes([]byte(os.Getenv("OPENAI_API_KEY"))),
+		DefaultModel: "gpt-4.1-mini",
+		Timeout:      30 * time.Second,
+		Clock:        clk,
+	})
+}
+```
+
+### Step 2: Compile the schema at startup and call `ai.Decide[T]`
+
+`ai.NewDecisionSchema[T]` validates struct tags and compiles a strict JSON Schema at startup—unsupported types like `any`, `map`, or cyclic pointers fail immediately rather than in production.
+
+```go title="classify_ticket.go"
 package example
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/pangolin-framework/pangolin/modules/ai"
-	"github.com/pangolin-framework/pangolin/modules/aitools"
-	"github.com/pangolin-framework/pangolin/modules/aitools/toolhttp"
-	pghttp "github.com/pangolin-framework/pangolin/transport/http"
 )
 
 type RiskDecision struct {
 	Category string `json:"category" jsonschema:"required,minLength=1"`
 	Summary  string `json:"summary" jsonschema:"required"`
-}
-
-type SearchDocsInput struct {
-	Keyword string `json:"keyword" jsonschema:"required,minLength=1"`
-}
-
-type SearchDocsOutput struct {
-	Items []string `json:"items"`
 }
 
 func ClassifyTicket(ctx context.Context, gen ai.StructuredGenerator, text string) (RiskDecision, error) {
@@ -77,9 +94,63 @@ func ClassifyTicket(ctx context.Context, gen ai.StructuredGenerator, text string
 	}
 	return res.Value, nil
 }
+```
 
-func RegisterSearchTool(ep *pghttp.Endpoints) (*aitools.Catalog, http.Handler, error) {
-	def := aitools.QueryDef[SearchDocsInput, SearchDocsOutput]{
+Use `errors.Is` to distinguish failure modes cleanly:
+
+| Error | Meaning | Recommended Handling |
+|---|---|---|
+| `ai.ErrRefusal` | Model refused the prompt | Route to human triage or safe fallback |
+| `ai.ErrTruncated` | Hit output token ceiling | Raise `MaxOutputTokens` or trim input |
+| `ai.ErrIncomplete` | Response ended abnormally | Log and retry if appropriate |
+| `ai.ErrSchemaMismatch` | Output violated strict JSON Schema | Reject the output; never treat zero `T` as valid |
+
+---
+
+## Part B: Operation-First Tools & Human Approvals with `modules/aitools`
+
+### Step 3: Define each Query/Command once and project to HTTP + sealed `Catalog`
+
+Choose an **`ExecutionMode`** per tool:
+
+| Mode | Who Owns UOW & Idempotency | When to Use |
+|---|---|---|
+| `ExecutionManaged` | `aitools.Executor` (via `application.Runner`) | New operations shared across HTTP, Agent, and MCP |
+| `ExecutionSelfManaged` | Your existing use case | Existing functions that already manage their own transaction boundary |
+
+This example registers a read-only query (`docs.search`) and a high-risk write (`refund.issue`), seals them into an immutable `Catalog`, and projects both onto HTTP handlers:
+
+```go title="register_tools.go"
+package example
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/pangolin-framework/pangolin/modules/aitools"
+	"github.com/pangolin-framework/pangolin/modules/aitools/toolhttp"
+	pghttp "github.com/pangolin-framework/pangolin/transport/http"
+)
+
+type SearchDocsInput struct {
+	Keyword string `json:"keyword" jsonschema:"required,minLength=1"`
+}
+
+type SearchDocsOutput struct {
+	Items []string `json:"items"`
+}
+
+type IssueRefundInput struct {
+	OrderID string `json:"order_id" jsonschema:"required,minLength=1"`
+	Amount  int64  `json:"amount" jsonschema:"required,minimum=1"`
+}
+
+type IssueRefundOutput struct {
+	RefundID string `json:"refund_id"`
+}
+
+func RegisterToolsAndHTTP(ep *pghttp.Endpoints) (*aitools.Catalog, http.Handler, http.Handler, error) {
+	searchDef := aitools.QueryDef[SearchDocsInput, SearchDocsOutput]{
 		Name:              "docs.search",
 		Version:           "1.0.0",
 		Description:       "Search authorized documents inside the current scope.",
@@ -92,26 +163,157 @@ func RegisterSearchTool(ep *pghttp.Endpoints) (*aitools.Catalog, http.Handler, e
 			return SearchDocsOutput{Items: []string{in.Keyword}}, nil
 		},
 	}
+
+	refundDef := aitools.CommandDef[IssueRefundInput, IssueRefundOutput]{
+		Name:              "refund.issue",
+		Version:           "1.0.0",
+		Description:       "Issue a refund for an order (always requires human approval).",
+		Permission:        "refund.issue",
+		IdempotencyOp:     "refund.issue",
+		AllowedScopeKinds: []string{"org.organization"},
+		ExecutionMode:     aitools.ExecutionManaged,
+		RiskLevel:         aitools.RiskHighWrite,
+		AllowAutoApprove:  false,
+		Exposure:          aitools.ExposeAgent | aitools.ExposeMCP,
+		Handler: func(_ context.Context, in IssueRefundInput) (IssueRefundOutput, error) {
+			return IssueRefundOutput{RefundID: "rf-" + in.OrderID}, nil
+		},
+	}
+
 	reg := aitools.NewRegistry()
-	if err := aitools.RegisterQuery(reg, def); err != nil {
-		return nil, nil, err
+	if err := aitools.RegisterQuery(reg, searchDef); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := aitools.RegisterCommand(reg, refundDef); err != nil {
+		return nil, nil, nil, err
 	}
 	cat, err := reg.Seal()
 	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	searchHTTP, err := toolhttp.QueryHandler(ep, searchDef, func(_ context.Context, in pghttp.QueryInput) (SearchDocsInput, error) {
+		return SearchDocsInput{Keyword: in.Request.URL.Query().Get("q")}, nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	refundHTTP, err := toolhttp.CommandHandler(ep, refundDef)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return cat, searchHTTP, refundHTTP, nil
+}
+```
+
+### Step 4: Apply migration `4950001` and wire durable approvals
+
+Because `refund.issue` sets `AllowAutoApprove: false`, invoking it from an Agent or MCP creates a durable approval record and returns `*aitools.ApprovalRequiredError` (with `ApprovalID`) instead of mutating data:
+
+```text
+  Agent / MCP calls refund.issue
+              │
+              ▼
+         [ Pending ] ── Reject / Cancel / Expire
+              │
+        Reviewer Approves
+              ▼
+         [ Approved ] ── Claim & Run ──► [ Executing ] ──► [ Succeeded ] / [ Failed ]
+                                              │
+                                    Commit result unknown
+                                              ▼
+                                         [ Unknown ] ──► ReconcileUnknown
+```
+
+Add `aitoolsdb.MigrationsFor(d.Engine)` to your migration list (PostgreSQL enables `ENABLE` / `FORCE RLS`, with MySQL 8.4 and SQLite dialects included), then wire `Executor` and `ApprovalService`:
+
+```go title="approvals.go"
+package example
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/aitools"
+	aitoolsdb "github.com/pangolin-framework/pangolin/modules/aitools/database"
+	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func MigrateApprovals(ctx context.Context, db *sql.DB, d database.Dialect) error {
+	sources := migration.JoinFS(map[string]fs.FS{
+		"aitools": aitoolsdb.MigrationsFor(d.Engine),
+	})
+	runner, err := migration.New(db, d, sources, 4950001, 5000000)
+	if err != nil {
+		return err
+	}
+	return runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "aitools", Directory: "aitools"},
+	})
+}
+
+func WireExecutorAndApprovals(
+	db *sql.DB,
+	d database.Dialect,
+	cat *aitools.Catalog,
+	runner *application.Runner,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	auditor aitools.Auditor,
+	clk clock.Clock,
+) (*aitools.Executor, *aitools.ApprovalService, error) {
+	store, err := aitoolsdb.NewStore(db, d)
+	if err != nil {
 		return nil, nil, err
 	}
-	handler, err := toolhttp.QueryHandler(ep, def, func(_ context.Context, in pghttp.QueryInput) (SearchDocsInput, error) {
-		return SearchDocsInput{Keyword: in.Request.URL.Query().Get("q")}, nil
+	exec, err := aitools.NewExecutor(aitools.ExecutorConfig{
+		Catalog:                 cat,
+		Runner:                  runner,
+		Manager:                 mgr,
+		Authorizer:              authz,
+		ApprovalStore:           store,
+		Audit:                   auditor,
+		Clock:                   clk,
+		RequireDurableApprovals: true,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return cat, handler, nil
+	approvals, err := aitools.NewApprovalService(aitools.ApprovalServiceConfig{
+		Manager:    mgr,
+		Store:      store,
+		Authorizer: authz,
+		Audit:      auditor,
+		Clock:      clk,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return exec, approvals, nil
+}
+
+func ApproveRequest(ctx context.Context, svc *aitools.ApprovalService, approvalID string, revision int64) (aitools.ApprovalRecord, error) {
+	return svc.Decide(ctx, approvalID, revision, aitools.EventApprove, "approved after review")
 }
 ```
 
+## Troubleshooting
+
+| Symptom | Check & Fix |
+|---|---|
+| `AITOOLS_DURABLE_STORE_REQUIRED` at startup | `RequireDurableApprovals: true` rejects `NewMemoryApprovalStore()`; pass `aitoolsdb.NewStore(db, d)` in production |
+| Tool call returns `APPROVAL_REQUIRED` | Expected pause for high-risk writes. Save `ApprovalID`, have a reviewer with `aitools.approval.decide` call `ApprovalService.Decide`, then resume |
+| `NewDecisionSchema` or `RegisterQuery` fails | Remove `any`, `map`, or cyclic pointers from input/output structs; strict JSON Schema requires explicit named fields |
+| `Seal()` rejects `idempotency_op` mismatch | By default `IdempotencyOp` must equal `Permission`; pass `aitools.WithIdempotencyOpMapping(...)` when they intentionally differ |
+
 ## Next Steps
 
-- [Multi-Org Single-Install MCP Server & Client](mcp.md)
-- [AI Agent Runtime & SSE Streaming](agent-runtime.md)
-- [AI Workspaces, Policy Resolution & Governance](workspaces-and-policies.md)
+- **[Multi-Org Single-Install MCP Server & Client](mcp.md)**: Expose this `Catalog` to Cursor/Claude with one install and one login across all authorized organizations.
+- **[AI Agent Runtime & SSE Streaming](agent-runtime.md)**: Let an embedded assistant call these tools and pause/resume cleanly around approvals.
+- **[AI Workspaces & Policies](workspaces-and-policies.md)**: Layer tenant/org toggles and immutable hard ceilings over your tools.
