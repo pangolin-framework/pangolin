@@ -26,3 +26,17 @@ MemoryProvider 是本機組態來源；Put 是僅供已授權管理組裝呼叫�
 解析規則固定以高至低層級取第一個非空候選值，Inherit 與完整 Scope 隔離一律按本專案的明示契約控制。
 
 若設定屬於租戶／組織政策（如 `apikeys.prefix`、`apikeys.secret_length`）且不應讓持有 `settings.write.user` 的一般成員於個人層覆寫或降級，可在 `Definition` 宣告 `DisallowUserLayer: true`：`Layers`、`Resolve` 與 `Inspect` 會一致排除 `LayerUser`，且 `UpdateLayer`/`DeleteLayer` 對 `LayerUser` 的寫入／重置將直接 fail-closed 回傳 `ErrInvalid`。`Service.IsLocked(key)` 可供下游模組以 O(1) 查詢鍵是否受 `WithLockedKeys` 或 `WithLockedConfiguration` 鎖定。
+
+## 領域有效範圍 vs 可調管理政策（與 AI Agent 設計線索）
+
+設計 `Definition` 與 `features` 時，務必區分**本質領域不變量**與**可調管理政策**，避免把日常政策預設值誤寫死成驗證上限或 `Ceiling`：
+
+| 範例 | 分類 | 正確放法 | 錯誤寫法（禁止） |
+|---|---|---|---|
+| 百分比 `0～100` | 領域不變量（Domain know-how） | `Validate` 檢查 `0 <= v <= 100` | 不驗證，讓 `-5` 或 `150` 寫入 |
+| TCP Port `0～65535` | 協定／領域不變量 | `Validate` 檢查 `0 <= v <= 65535` | 放任負數或 `> 65535` 通過 |
+| 上傳容量 `50 MiB` | 可調管理政策 | `Default: 50 MiB` + `DisallowUserLayer: true`；`Validate` 僅驗 `> 0` | 在 `Validate` 寫死 `<= 50 MiB`，或誤掛 `features.Ceiling: true`（`Default=50 MiB` 會讓租戶永遠調不上去） |
+| 掃描逾時 `120 秒` | 可調管理政策 | `Default: 120` + `DisallowUserLayer: true`；`Validate` 僅驗 `> 0` | 在 `Validate` 寫死 `<= 120`，或未經維運要求就用 `WithLockedConfiguration` / `WithLockedKeys` 鎖死 |
+
+- `WithConfiguration` 用於提供**可覆寫**的啟動預設值；`WithLockedConfiguration` 會將該鍵釘死在啟動 `Config` 層並拒絕寫入（`ErrLocked`）；`WithLockedKeys` 則是凍結執行期寫入但保留目前儲存值。
+- 若某設定同時作為 `features.Definition{Ceiling: true}` 的來源，`Default` 會參與上限交集；因此 `Default` 必須是系統／領域真正的最高上限（如布林 `true`、百分比 `100`），絕不能填日常政策值（如 `50 MiB` 或 `120 秒`）。

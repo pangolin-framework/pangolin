@@ -86,6 +86,29 @@ When a value is missing, resolution falls back from highest precedence to lowest
 2. **Neutral Ancestry injection**: Settings does not hard-couple to the organization module. If your project enables organizations, pass the assembled `organization.Store` as the `ancestry` parameter to `settings.New` to query the current parent layer; `tenant-only` projects simply pass `nil`.
 3. **Input validation and error handling**: `Definition.Validate` validates value formats; unknown keys, invalid values, missing trusted Scope, or authoritative source failures all return explicit errors. `Resolve` returns the final `Value`, `Version`, and precedence-ordered `Candidates` (used by Features for ceiling calculation).
 
+### Golden Rule: Domain Validity Bounds vs. Adjustable Management Policy
+
+When designing a `settings.Definition`, always separate **intrinsic domain validity ranges** from **adjustable operational or administrative policies**:
+
+| Example | Classification | Correct Placement | Common Mistake to Avoid |
+|---|---|---|---|
+| **Percentage `0–100`** | Domain invariant (domain know-how) | Enforce `0 <= v <= 100` in `Validate` | Leaving it unchecked so `-5` or `150` is accepted |
+| **TCP Port `0–65535`** | Protocol / domain invariant | Enforce `0 <= v <= 65535` in `Validate` | Allowing negative values or values `> 65535` |
+| **Upload size `50 MiB`** | Adjustable management policy | Put `50 MiB` in `Default` with `DisallowUserLayer: true`; `Validate` checks only `> 0` | Hardcoding `<= 50 MiB` in `Validate`, or wrapping with `features.Ceiling: true` (`Default=50 MiB` permanently blocks raising it) |
+| **Scan timeout `120s`** | Adjustable management policy | Put `120` in `Default` with `DisallowUserLayer: true`; `Validate` checks only `> 0` | Hardcoding `<= 120` in `Validate`, or locking it with `WithLockedConfiguration` / `WithLockedKeys` |
+
+Quick field guide for `settings.Definition`:
+
+| Field / Option | Purpose | Watch Out For |
+|---|---|---|
+| `Validate` | Intrinsic domain/protocol invariants only (type, format, `0–100`, `0–65535`, `> 0`) | Never hardcode today's adjustable policy cap here |
+| `Default` | Lowest-precedence fallback value | If this key backs `features.Definition{Ceiling: true}`, `Default` enters the intersection and **must be the true system/domain maximum** (e.g., `true` or `100`), not `50 MiB` or `120s` |
+| `Inherit` | Walks Enterprise / Tenant / Global / Config only when `true` | When `false`, reads only User, own-scope, and Default |
+| `DisallowUserLayer` | Set `true` for org/tenant policies (upload cap, scan timeout, AI switches) | Stops users with `settings.write.user` from overriding scope policy; keep `false` only for personal preferences (theme, locale) |
+| `Encrypted` | AES-256-GCM bound to `(layer, key)`; masked as `"[REDACTED]"` in `Inspect` | Use only for secrets (passwords, tokens), not normal policies |
+| `WithLockedConfiguration` vs `WithLockedKeys` | Former pins the key to startup `Config` (`ErrLocked` on writes); latter freezes runtime mutations on the currently stored value | For adjustable policies, use `WithConfiguration` to supply an overridable deployment default |
+| `ListItemValidator` / `ListItemKey` / `BeforeItemRemove` / `BeforeDelete` | Array element domain checks, unique keys, and delete guards (`ErrDeleteProtected`) | Protects referenced items from accidental deletion |
+
 ---
 
 ## 3. How Are Settings Updated and Cache Notification Failures Handled?

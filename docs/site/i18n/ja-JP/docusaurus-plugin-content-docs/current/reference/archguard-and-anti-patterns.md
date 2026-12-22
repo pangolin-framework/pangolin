@@ -68,6 +68,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `CLOCK_NO_INLINE_SYSTEM_CLOCK` | （`v0.7.1` 新規、`EnforceClockDiscipline: true`）業務ロジック内でのインライン `clock.System()` やリテラル `nil` を渡す `clock.Effective(nil)`／`clock.EffectiveTimer(nil)`／`clock.Func(nil)` を禁止（`cmd/`・`bootstrap/`・`kernel/clock` 自身は除外） | `//archguard:allow-wall-clock reason=...` |
 | `CLOCK_NO_SQL_WALL_CLOCK` | （`v0.7.1` 新規、`EnforceClockDiscipline: true`）Go 内 SQL DML 文字列中の `NOW()`・`CURRENT_TIMESTAMP`・`DATETIME('now')`・`UNIXEPOCH()` を検出（DDL `DEFAULT` 句は除外） | `//archguard:allow-sql-wall-clock reason=...` |
 | `TEST_NO_WALL_CLOCK_WAIT` | （`v0.7.1` 新規、`EnforceTestClockDiscipline: true`）テストファイル（`*_test.go`）内の未注釈 `time.Sleep`／`time.After` を禁止し、`*clock.Fake` またはチャネル同期を強制 | `//archguard:allow-test-wait reason=...`（実 OS タイムアウトや実ブローカー I/O 待機のみ） |
+| `AI_MODULE_ISOLATION` | （`v0.9.0` 新規）`modules/ai`・`modules/aitools`・`modules/aiagent`・`modules/aiworkspace`・`modules/mcp`・`transport/http` 間の単方向分離を強制し、SDK やコアトランスポートの逆結合を防止 | なし |
 
 :::tip[New in v0.7.1]
 `pangolin new` で生成されるプロジェクトには、`v0.7.1` より `EnforceModuleContracts: true`・`EnforceClockDiscipline: true`・`EnforceTestClockDiscipline: true` が有効化された `archguard_test.go` と、クロック注入規約入りの `AGENTS.md`・`.github/copilot-instructions.md` が標準同梱されます。詳細は [クロックと決定論的時間制御](../fundamentals/clock.md) を参照してください。

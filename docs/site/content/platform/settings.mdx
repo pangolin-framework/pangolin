@@ -86,6 +86,29 @@ Version converged: true
 2. **中立 Ancestry 注入**：Settings 不綁死組織模組；若專案啟用組織，把組裝好的 `organization.Store` 傳入 `settings.New` 的 `ancestry` 參數即可查詢當前父層；`tenant-only` 專案直接傳 `nil`。
 3. **輸入驗證與錯誤處理**：`Definition.Validate` 驗證值格式；遇到未知 key、非法值、無可信 Scope 或權威來源故障皆明確回錯。`Resolve` 回傳最終 `Value`、`Version` 與按優先序排列的 `Candidates`（供 Features 上限計算使用）。
 
+### 設計設定的黃金守則：領域有效範圍 vs 可調管理政策
+
+設計 `settings.Definition` 時，務必分清「**領域知識決定的有效值範圍**」與「**可隨時調整的管理政策**」：
+
+| 範例 | 性質分類 | 正確放法 | 常見誤用（避免） |
+|---|---|---|---|
+| **百分比 `0～100`** | 領域不變量（Domain know-how） | 寫入 `Validate`（`0 <= v <= 100`） | 沒驗證，讓 `-5` 或 `150` 寫入 |
+| **TCP Port `0～65535`** | 協定／領域不變量 | 寫入 `Validate`（`0 <= v <= 65535`） | 放任負數或 `> 65535` 通過 |
+| **上傳容量 `50 MiB`** | 可調管理政策 | 放 `Default`（50 MiB）+ `DisallowUserLayer: true`；`Validate` 僅驗 `> 0` | 在 `Validate` 寫死 `<= 50 MiB`，或誤開 `features.Ceiling: true`（`Default=50 MiB` 會讓所有租戶永遠無法調高） |
+| **掃描逾時 `120 秒`** | 可調管理政策 | 放 `Default`（120）+ `DisallowUserLayer: true`；`Validate` 僅驗 `> 0` | 在 `Validate` 寫死 `<= 120`，或誤用 `WithLockedConfiguration` / `WithLockedKeys` 鎖死 |
+
+`settings.Definition` 關鍵欄位選擇指南：
+
+| 欄位 / 選項 | 用途 | 提醒 |
+|---|---|---|
+| `Validate` | 僅驗證領域／協定不變量（型別、格式、`0..100`、`0..65535`、`> 0`） | 切勿把當前管理政策上限寫死在此 |
+| `Default` | 最低優先序的預設值 | 若此設定綁定 `features.Definition{Ceiling: true}`，`Default` 會參與上限交集，**必須設為系統真實上限**（如 `true` 或 `100`），不可填 `50 MiB`／`120 秒` |
+| `Inherit` | 設 `true` 才會往父層（Enterprise / Tenant / Global / Config）回退 | 設 `false` 時只看 User、目前 Scope 與 Default |
+| `DisallowUserLayer` | 租戶／組織管理政策（如上傳上限、掃描逾時、AI 治理開關）**應設 `true`** | 防止持有 `settings.write.user` 的一般成員在個人層覆寫組織政策；僅個人偏好（主題、語系）留 `false` |
+| `Encrypted` | AES-256-GCM 綁定 `(layer, key)` 加密儲存、`Inspect` 回 `"[REDACTED]"` | 僅用於機密（密碼、Token），不需用於一般政策 |
+| `WithLockedConfiguration` vs `WithLockedKeys` | 前者將鍵釘死於啟動 `Config` 並拒寫（`ErrLocked`）；後者保留目前儲存值但凍結執行期修改 | 可調管理政策改用 `WithConfiguration` 提供可覆寫的部署預設值即可 |
+| `ListItemValidator` / `ListItemKey` / `BeforeItemRemove` / `BeforeDelete` | 清單元素領域驗證、唯一鍵與刪除前引用保護（回錯即 `ErrDeleteProtected`） | 用於防止刪到仍被引用的通道或規則 |
+
 ---
 
 ## 3. 更新設定與「快取通知失敗」怎麼處理？

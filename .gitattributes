@@ -13,3 +13,4 @@
 Dockerfile* text eol=lf
 .githooks/* text eol=lf
 VERSION text eol=lf
+docs/site/scripts/zh-hant-dict.txt text eol=lf

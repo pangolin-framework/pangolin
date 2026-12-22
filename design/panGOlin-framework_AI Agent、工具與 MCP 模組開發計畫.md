@@ -1,341 +1,571 @@
 # panGOlin-framework｜AI Agent、工具與 MCP 模組開發計畫
 
-讓 panGOlin 開發者用一份具型別的操作定義，將 Service 方法或端點提供給 Agent 與 MCP。應用可只使用結構化決策、只部署 MCP，或組裝完整的多組織 Agent。所有交付限於 panGOlin 框架，工具的業務內容由應用定義。
+讓 panGOlin 開發者用一份 **Operation-First 的具型別操作定義**，安全地向外投影給 HTTP Endpoint、內部 AI Agent 與雙向 MCP。應用可單獨採用結構化決策（零 DB 遷移）、單獨部署多組織 MCP Server／Client（零 LLM SDK 依賴），或完整組裝具備核准暫停／恢復、撤權安全壓縮與多組織 Workspace 政策繼承的 AI Agent 平台。
 
-**狀態　Planned（草案）**　對照 panGOlin 0.9.0-dev，提交 `f0f1dba`。範圍限框架，未指定發行版。文中的新增介面、套件劃分與編號均為擬議契約。已確認的需求見第 1 節，既有證據及限制見第 11 節。
+> **狀態**：`Planned`（重擬版 v2）  
+> **對照基線**：[VERSION](../VERSION) `0.9.0-dev`，提交 `072132e`（已納入 [ADR24 Middleware 與 Options](../docs/adr/ADR24-middleware-and-options.md) 及 [ADR25 MVC、Pages 與模組 Web 資源](../docs/adr/ADR25-mvc-pages-web-resources.md)）  
+> **契約界線**：本文中所有新增套件、介面、Go API、資料表、遷移檔名、`AI-001`–`AI-012` 與 `INV-AI-001`–`INV-AI-006` 均為**擬議契約**，尚未交付或指定發行版。現行系統行為一律以 `072132e` 原始碼與既有測試證據為準；既有實測基線與未驗證缺口見 [§11](#s-11)。
 
-## 1. 交付邊界與使用情境
+---
 
-- **工具註冊**。顯式註冊 Service 方法和具型別端點的 `AsTool` 共用一份目錄。
-- **決策與執行**。應用可以單獨取得結構化決策，也能讓 Agent 多輪選工具、執行並產生回答。
-- **OpenAI 壓縮**。支援自動門檻和應用主動呼叫 `Compact`。
-- **MCP**。Server 透過 `tools/list` 和 `tools/call` 提供已註冊且允許公開的工具，Client 連接外部 MCP 以取得及呼叫工具。兩端都支援 Streamable HTTP 與 stdio。框架不預載特定應用的工具。
-- **MCP 多組織存取**。同一個 Client 以使用者身分登入後，能在同一租戶內操作該使用者有權存取的各組織。組織由系統管理，無須為 Client 另建組織清單、逐一註冊或切換時重新登入。每次呼叫限定一個目標，由 panGOlin 檢查當前會員資格、操作 Permission 和資源歸屬。
-- **Workspace**。程式提供系統範本。組織可依範本新增 Workspace，自訂模型、指令、工具與 MCP。
-- **工具政策**。參考 ABP，啟用和核准可分別繼承或覆寫。下層可重新啟用工具，執行仍須通過 panGOlin Permission。
-- **核准**。查詢預設自動執行，寫入預設需核准。應用可明示允許低風險自動化。框架提供暫停、核准、拒絕、恢復及可替換的儲存介面。應用提供 UI 與儲存實作。
-- **Scope**。支援純租戶與多組織。畫面標示目前 Scope，對話、壓縮內容與核准紀錄按完整 Scope 和身分隔離。
+## 0. 舊版計畫（`f0f1dba`）問題清查與重擬依據
 
-**隔離範例**　同一位使用者在 A 有寫入權，在 B 只有讀取權。在 A 等待核准時切到 B，視窗顯示 B 的歷史，A 的延遲回應只能回到 A。B 的寫入直接拒絕。回到 A 後，若使用者已遭撤權，即使核准通過也不能執行。
+舊版計畫書停留在 `f0f1dba`（比現行 `develop` 落後 25 個 commit），並有多處與框架實碼矛盾、責任倒置或違反單向依賴的缺陷。以下為逐檔查核原始碼後確認的 **10 項核心問題** 與重擬版修正方向：
 
-## 2. 正式契約差異與裝配
+| # | 舊版問題 | 實碼查證依據（`072132e`） | 新版修正方向 |
+|---|---|---|---|
+| 1 | **基線落後 25 個 commit，漏接 ADR24 與 ADR25** | 舊版未涵蓋 [`kernel/options/options.go`](../kernel/options/options.go)（`StartRoot` 在 `readerWithDefaults` 後、`comp.seal` 前的物化與深拷貝封存）、[`kernel/runtime/root.go`](../kernel/runtime/root.go)（`StartRootWithVisitor`）、[`kernel/app/app.go`](../kernel/app/app.go)（`WithRootVisitor`）、[`transport/http/application.go`](../transport/http/application.go)（`Build`／`BuildAround`）、[`transport/http/bind.go`](../transport/http/bind.go)（`BindService`／`BindHandler`）、ADR24 §7 協定端點安全標頭隔離，以及 [`internal/scaffold/assets/common/internal/app/app.go.tmpl`](../internal/scaffold/assets/common/internal/app/app.go.tmpl) 的 Ready 視窗封口。 | 以 `072132e` 為唯一基線；全套 AI／MCP 模組採用 `kernel/options.Add[T]` 與 `transport/http.Application` 組裝，明定協定與串流端點留在通用 `SecurityHeaders` 鏈外，並對齊 `StartRoot` → `options` 物化 → `DI Seal` → `RootVisitor` → `Start` → `Ready` → `Serve` 完整生命週期。 |
+| 2 | **工具註冊方向顛倒（Transport-First + 拆解私有 `EndpointOption`）** | [`transport/http/endpoints.go`](../transport/http/endpoints.go) 中 `endpointOptions` 為未匯出 struct，`EndpointOption` 是閉包；`Endpoints` 必開根 UOW（與自管 UOW 或 `AuthzTimingBeforeUOW` Service 衝突）；`WithResourcePolicy[Req]` 依賴 HTTP Body 泛型（`QueryEndpoint` 無 `Req`）；`WithResourceCheck` 綁 `*http.Request`；`WithIdempotencyHeader` 僅抽出 `Input[Req].IdempotencyKey`；舊版讓 `toolhttp` 吃 `...web.EndpointOption` 並要求修改 `transport/http` 曝露私有投影，且讓 HTTP Handler 依賴 `*aitools.Registry`。 | 改採 **Operation-First 單一定義向外投影**（`aitools.QueryDef[In, Out]`／`CommandDef[In, Out]`），由 `toolhttp` 單向呼叫公開的 `transport/http` 既有工廠。**核心 `transport/http/endpoints.go` 零改動**，HTTP 端點不反向依賴工具目錄或 Agent。 |
+| 3 | **`modules/oidcserver/mcp.go` 與 `security/identity` 委派機制不相容** | [`modules/oidcserver/mcp.go`](../modules/oidcserver/mcp.go) 的 `verifyMCP` 只回傳 `go-sdk/auth.TokenInfo`（未安裝 `security/identity`、`tenancy` 或 `scope`），且 `Extra` 僅含 `tenant`、`client_id`、`owner`，缺少 `grant_id`。同時 [`security/identity/identity.go`](../security/identity/identity.go) 與 [`security/identity/pipeline.go`](../security/identity/pipeline.go) 將 `KeyDelegation` 鎖死於 `APIKeyKind` + `MethodAPIKey` + 單一固定 `ScopeRef`。 | **不更動既有 `KeyDelegation` 語意**。在 `modules/oidcserver/mcp.go` 做最小加法於 `Extra` 補曝露 `"grant_id": claims.Grant` 並提供唯讀 grant 存活性查核契約；由 `modules/mcp` 的 `TokenBridge` 透過可信 `identity.Verifier` 接入 `identity.Pipeline`，再以 package-private `ambient.Var[OAuthDelegation]` 搭配 `policy.Authorizer` 裝飾器強制 OAuth `scopes` 天花板與固定 `owner` 鎖定。 |
+| 4 | **多組織 MCP 目標選擇與 `ProtectMCP` 單一路徑矛盾** | [`modules/oidcserver/mcp.go`](../modules/oidcserver/mcp.go) 強制 `r.URL.Path != u.Path && r.URL.Path != meta` 交回 OP 處理，只支援單一精確路徑（無法掛載 `/mcp/orgs/{id}`），且標準 IDE MCP Client 無法逐次更換 HTTP Header。 | 明定三種 MCP Scope 模式，其中**啟用組織模組時以 `ScopeModeMultiOrg` 為標準預設**（純租戶為 `ScopeModeTenantOnly`，`ScopeModeFixedOwner` 僅供專用鎖定 Client）；單一 MCP 安裝即可承載使用者在 1 個或多個組織的不同權限而無須重裝。透過可驗證 `ScopeSelector`（HTTP Header、MCP `_meta` 或在 `ScopeModeMultiOrg` 預設啟用、驗證綁定後即剝離的參數信封）與租戶 Scope 自動綁定的組織探索工具接入模式（核心不依賴 `modules/organization`），禁止靜默猜測組織，多來源衝突一律 `SCOPE_HINT_CONFLICT`。 |
+| 5 | **核准儲存責任倒置與 `statemachine.Fire` 交易陷阱** | 舊版要應用自寫併發難度最高的 `ApprovalStore`，卻由框架宣告 `INV-AI-002` 與三庫 `FORCE RLS` 責任；同時 [`platform/statemachine/statemachine.go`](../platform/statemachine/statemachine.go) 的 `Runner.Fire` 強制要求活動中的 `ReadWrite` Transactional UOW（呼叫 `uow.Check(ctx, true)` 且 `activeUOW.Options().Transactional` 為真），不能直接套用於記憶體或非交易儲存。 | 框架交付中立 `ApprovalStore` Port + 記憶體參考實作（僅測試／單節點不可恢復）+ **官方三庫（PostgreSQL／MySQL／SQLite）`modules/aitools/database` Adapter 與遷移 `4950001`**；**只有核准 UI 歸應用或 `pangolin-ui`**。核准狀態轉移改為純 Domain 狀態轉換函式，由 Application 在 `ReadWrite` Transactional UOW 內執行 `expectedRevision` + `claim_token` CAS 持久化。 |
+| 6 | **`platform/settings` Locked 優先序反轉與動態工具鍵爆炸** | [`platform/settings/management.go`](../platform/settings/management.go) 與 [`platform/settings/configuration.go`](../platform/settings/configuration.go) 中，被 `WithLockedConfiguration` 鎖定的 `Config` 層會**跳至最高優先序**覆蓋所有可變層；舊版把 `Workspace` 擺在最高層會繞過鎖定。且 `settings.Service` 要求建構期靜態宣告所有 `Definition` key，無法容納動態外部 MCP 工具，也會在每輪產生 `2N` 次逐鍵查詢。 | 明確分工：`platform/settings` 只承載粗粒度全域／Scope AI 開關（並明確先檢查 `IsLocked`，鎖定鍵不可被 Workspace 或任何可變層覆寫）；逐工具覆寫（含靜態與動態外部 MCP 工具）改走專用批次可讀 `ToolPolicyStore`，複用可信 [`settings.Ancestry`](../platform/settings/settings.go) 繼承鏈。 |
+| 7 | **過度綁定 OpenAI 專屬 Responses API 壓縮契約** | 舊版把供應商專屬不透明壓縮項目直接放入第 1 節核心需求，未建立供應商中立的 Model IR、嚴格 JSON Schema 編譯規則（ADR22 Value Object／nullable／`time.Time`），也沒有撤權或換模型時的上下文失效降級模型。 | `modules/ai` 完全供應商中立，`Compactor` 為選配能力介面。`ConversationStore` 保存中立可讀歷史真源，`ProviderContextStore` 獨立保存綁定 `(Provider, Model, AuthRevision, PolicyVersion, ContextRevision)` 的可失效快照；任一條件異動即作廢快照，僅由仍有權讀取的中立歷史重建。 |
+| 8 | **遺漏既有實碼關鍵契約（冪等授權、SSRF、`WriteTimeout`、stdio 隔離）** | (a) [`persistence/idempotency/store.go`](../persistence/idempotency/store.go) 的 `identity()` 會把 `IdempotencyOp` 原樣交給 `s.authorize(ctx, operation)`，未映射工具 Permission 會直接被拒；(b) [`modules/webhook/webhook.go`](../modules/webhook/webhook.go) 已有 dial-time `IsBlockedIP` 與禁重導護欄，舊版未對齊；(c) [`internal/scaffold/assets/common/internal/app/app.go.tmpl`](../internal/scaffold/assets/common/internal/app/app.go.tmpl) 預設 `WriteTimeout: 6 * time.Second`，會腰斬 Streamable HTTP SSE 與 Agent 串流；(d) 舊版未規範 stdio 的 `stdout` 獨占、環境變數白名單與跨平台程序群組回收。 | 逐項補齊強制契約：冪等 `IdempotencyOp` ↔ Permission 映射與正規化 JSON `Fingerprint`；外部 MCP HTTP Client 對齊 dial-time SSRF 與禁憑證重導；串流端點使用 `http.ResponseController` 管理寫入期限；stdio 強制日誌導向 `stderr`、執行檔／環境白名單與 Windows／Unix 程序樹回收。 |
+| 9 | **治理機制與子模組登錄對接錯誤** | [`scripts/release_manifest.py`](../scripts/release_manifest.py) 鎖死既有核心 104 需求／602 子測；[`tests/quality/invariants.json`](../tests/quality/invariants.json) 為實際機器檢核 JSON 登錄檔（非工程品質規範 §3.3 示意 YAML）；[`tests/quality/standard.json`](../tests/quality/standard.json) `optional_submodules` 與 [`scripts/usecase_evidence.py`](../scripts/usecase_evidence.py) `OPTIONAL` 須同步；[`scripts/check_release_versions.py`](../scripts/check_release_versions.py) 與 [`tools/archguard/archguard_test.go`](../tools/archguard/archguard_test.go) 會動態掃描全部巢狀 `go.mod` 與時鐘紀律。 | 收斂為 **2 個選配 Go 子模組**（`modules/ai/openai`、`modules/mcp`），比照 §18 OIDC Server 以增量章節（擬增列實作規範 §19 與里程碑規劃書附節）納管，不更動核心 104／602 鎖定範圍，並明確列出所有須同步的治理清單。 |
+| 10 | **缺乏分期 MVP 切線與前期技術 Spike 門檻** | 舊版沒有具體 Go 型別簽名、資料表／遷移號規劃與可驗證的技術 Spike 門檻，一次堆疊工具、核准、MCP、OpenAI、Agent 與 Workspace 風險過高。 | 改採 **Stage 0 Spike → Stage 1–4 漸進交付**，每階段均具備獨立編譯價值與明確 Exit Gate；在進入高風險整合前先以最小隔離實驗證實 SDK 契約與邊界。 |
 
-**文件權責**　依實作規範 §1–§4、§5–§9、§13–§18 及工程品質規範 §3、§5 管理。P0 先在實作規範增列正式需求與 §13 案例，再於里程碑規劃書建立唯一交付映射，最後同步架構導覽。此頁的編號供對照，不改已發布契約、版本或驗收狀態。若變更既有公開行為，須另記 ADR、相容性與升級路徑。
+---
 
-**既有行為保留**　保留 `CommandEndpoint`、`QueryEndpoint` 的函式簽名與原有 HTTP 行為。沿用 OP-006 的 MCP HTTP 授權及 OP-007 的選配動態註冊。未安裝 AI 模組時，既有 JWT、OIDC、HTTP 與資料庫部署不增加必要設定、遷移或背景工作。
+<a id="s-1"></a>
 
-### 2.1 套件歸屬與直接相依
+## 1. 交付邊界、四種獨立組裝與核心情境
 
-| 擬議位置 | 公開責任 | 裝配限制 |
+### 1.1 四種獨立組裝矩陣（Profiles）
+
+所有 AI／工具／MCP／Agent／Workspace 能力皆為純選配；框架絕不預載特定應用的業務工具，也不在未安裝時對既有部署增加任何依賴、設定、遷移或背景工作。
+
+| 組裝模式 | 引入套件 | 額外第三方執行期依賴 | 必要 DB 遷移 | 獨立可用能力 |
+|---|---|---|---|---|
+| **1. 純框架（Zero AI）** | 既有核心模組 | 無（根 `go.mod` 零新增） | 無 | 既有 JWT、OIDC、HTTP、MVC／Pages、UOW 與三庫部署 100% 不變 |
+| **2. 僅 AI 結構化決策** | `modules/ai`（+ 選配子模組 `modules/ai/openai`） | 僅子模組引入 OpenAI Go SDK | 無 | `NewDecisionSchema[T]` + `ai.Decide[T]` 型別安全結構化決策、串流與選配壓縮 |
+| **3. 僅工具與企業級 MCP** | `modules/aitools`（+ 選配 `toolhttp`、`database`）+ 子模組 `modules/mcp` | 僅子模組引入 MCP Go SDK（對齊 `modules/oidcserver`） | 若啟用核准持久化：`4950001` | Operation-First 工具目錄、雙投影 HTTP、多組織 MCP Server（可接 `oidcserver.ProtectMCP`）、外部 MCP Client 與核准流程 |
+| **4. 完整多組織 AI Agent 平台** | 模式 2 + 3 + `modules/aiagent`（+ 選配 `database`、`http`、`modules/aiworkspace`） | 同上（根 `go.mod` 零新增） | `4950001` + `4950002`（+ 選配 `4950003`） | 多輪工具呼叫、SSE 串流、核准暫停／恢復、撤權安全壓縮與多組織 Workspace 政策繼承 |
+
+### 1.2 必須滿足的核心業務情境
+
+- **單一操作定義多入口複用**：業務開發者宣告一次型別化 Query／Command 操作定義，同時提供 HTTP JSON API、內部 Agent 工具與外部 MCP 工具，權限、驗證、資源政策與交易邊界完全一致。
+- **多組織 MCP 單一登入存取**：一位使用者在 MCP Client 只會安裝**一個** MCP Server、登入**一次**，無法也不應為不同組織或不同權限（如組織 A Admin、組織 B Viewer）各裝一套 MCP。只要系統啟用組織模組，即使使用者目前僅屬單一組織，單一安裝從第一天即採多組織就緒契約；未來新增／移除組織或調整任一組織角色時，無須重裝或重登即可自動反映最新系統權限。每次呼叫仍限定單一 `ScopeRef`，逐次重驗成員資格、Permission 與資源歸屬。
+- **A/B 多組織隔離範例**：同一位使用者在組織 A 具寫入權、在組織 B 僅具讀取權。在 A 發起寫入並等待核准期間切換至 B：畫面標示目前位於 B 且僅顯示 B 的歷史；A 的延遲串流或壓縮結果只能回到 A，絕不顯示或寫入 B；在 B 嘗試寫入直接拒絕；切回 A 後，若使用者已遭撤權，即使先前核准已通過仍阻止執行。
+- **核准與風險控制**：查詢預設自動執行，寫入預設需人工核准；只有應用在程式碼定義明示 `AllowAutoApprove: true` 的低風險寫入，才可依有效政策放行自動執行。**框架交付核准狀態機與官方三庫 `ApprovalStore`，應用（或 `pangolin-ui`）僅負責核准 UI。**
+- **嚴格 Scope 與純租戶相容**：支援 `tenant-only` 與 `organization-enabled`；對話、壓縮視窗、Run、工具呼叫與核准紀錄均按完整 `ScopeRef` 與主體隔離。
+
+---
+
+<a id="s-2"></a>
+
+## 2. 套件拓撲、依賴方向與 Root DI／Options／Lifecycle 裝配
+
+### 2.1 套件歸屬與子模組收斂
+
+相較於現行根 [`go.mod`](../go.mod) 零新第三方依賴原則，本次僅新增 **2 個選配可發布 Go 子模組**（比照 `persistence/bob`、`persistence/ent`、`modules/identity/oidc`、`modules/oidcserver`、`platform/blob/s3`、`platform/cache/redis`）：
+
+| 位置（擬議） | 模組形態 | 公開責任 | 強制依賴限制 |
+|---|---|---|---|
+| `modules/ai` | 根模組（零新依賴） | 模型能力介面（`Generator`、`Streamer`、`StructuredGenerator`、`Compactor`）、中立 IR、`NewDecisionSchema[T]`、`Decide[T]` | 不匯入任何 AI SDK、`aitools`、`aiagent`、`aiworkspace`、`mcp`、`transport/http` 或具體 DB driver |
+| `modules/ai/openai` | **選配 Go 子模組** | OpenAI Responses API Adapter、嚴格 Schema 轉換、自動門檻與顯式 `Compact` | SDK 型別完全封裝於 Adapter 內部；不反向匯入 `aitools`、`aiagent`、`mcp` |
+| `modules/aitools` | 根模組（零新依賴） | Operation-First 工具定義（`QueryDef`／`CommandDef`）、封存目錄、呼叫管線、純 Domain 核准狀態機、`ApprovalStore`／`ToolPolicyStore`／`ResultReconciler` 中立 Port | 僅依賴 `kernel/*`、`application`、`security/*`、`platform/audit`、`persistence/uow`、`persistence/idempotency`（中立介面）；不匯入 `transport/http`、`ai`、`aiagent`、`mcp` 或具體 DB driver |
+| `modules/aitools/schema` | 根模組子套件（零新依賴） | 嚴格 JSON 解碼（對齊 `transport/http/endpoints.go`）、Go Struct → JSON Schema 編譯（MCP 投影／LLM Strict 投影）、ADR22 Value Object `JSONSchemaProvider` | 不匯入 `transport/http`、`modules/ai`、`modules/mcp` |
+| `modules/aitools/toolhttp` | 根模組橋接套件 | 單向將 `aitools.QueryDef`／`CommandDef` 投影為 `transport/http` `http.Handler` | 唯一同時匯入 `modules/aitools` 與 `transport/http` 的橋接套件；**`transport/http` 絕不反向匯入** |
+| `modules/aitools/database` | 根模組三庫 Adapter | 官方 `ApprovalStore` 三庫實作（PG／MySQL／SQLite）與遷移 `4950001_aitools_approvals.sql` | 透過 `persistence/database` 方言中立介面實作；支援 `database.Current(ctx)` 與 PG `FORCE RLS` |
+| `modules/mcp` | **選配 Go 子模組** | 雙向 MCP Server／Client（Streamable HTTP + stdio）、`TokenBridge`（OIDC ↔ `identity.Pipeline`）、`ScopeSelector`、SSRF 與 stdio 隔離、外部 `ToolSource` 轉接 | 對齊 [`modules/oidcserver/go.mod`](../modules/oidcserver/go.mod) 的 `github.com/modelcontextprotocol/go-sdk v1.9.1` 避免 MVS 衝突；不硬依賴 `modules/oidcserver`、`modules/organization` 或 `modules/aiagent` |
+| `modules/aiagent` | 根模組（零新依賴） | 多輪 Agent 執行器、`ConversationStore`／`RunStore`／`ProviderContextStore` Port、撤權失效判定、有界 `EventSink` 串流、選配工具執行與恢復 | 依賴 `modules/ai` 與選配中立 `modules/aitools` Port；純對話模式免工具 Provider；不匯入任何 SDK 或 `transport/http` |
+| `modules/aiagent/database` | 根模組三庫 Adapter | 官方對話／Run／工具呼叫／供應商上下文三庫實作與遷移 `4950002_aiagent.sql` | Entity-First、`database.Current(ctx)`、PG `FORCE RLS` |
+| `modules/aiagent/http` | 根模組橋接套件 | Agent SSE 串流與恢復 HTTP 端點（使用 `transport/http.Application` 與 `http.ResponseController`） | 僅橋接 `modules/aiagent` 與 `transport/http` |
+| `modules/aiworkspace` | 根模組（零新依賴） | 不可變 `Template`、租戶／組織 `Workspace` 實例、外部 MCP 連線設定（僅存密鑰參照）、批次政策覆寫與有效政策解析器 | 選配；複用 `platform/settings.Ancestry`；不讓 `aitools` 或 `aiagent` 查其私有表 |
+| `modules/aiworkspace/database` | 根模組三庫 Adapter | 官方 Workspace／ToolPolicy／MCPConnection 三庫實作與遷移 `4950003_aiworkspace.sql` | Entity-First、`database.Current(ctx)`、PG `FORCE RLS` |
+
+### 2.2 單向依賴拓撲
+
+```mermaid
+flowchart LR
+  subgraph Core["框架既有核心（零反向依賴）"]
+    K["kernel/* (options, runtime, ambient, clock)"]
+    APP["application / persistence/* / security/* / platform/*"]
+    HTTP["transport/http (Application, Endpoints)"]
+  end
+
+  subgraph RootAI["新增根模組套件（零新第三方依賴）"]
+    AI["modules/ai"]
+    TOOLS["modules/aitools (+ schema)"]
+    THTTP["modules/aitools/toolhttp"]
+    TDB["modules/aitools/database"]
+    AGENT["modules/aiagent"]
+    AHTTP["modules/aiagent/http"]
+    ADB["modules/aiagent/database"]
+    WS["modules/aiworkspace"]
+    WDB["modules/aiworkspace/database"]
+  end
+
+  subgraph SubMods["選配 Go 子模組（隔離外部 SDK）"]
+    OPENAI["modules/ai/openai"]
+    MCP["modules/mcp"]
+  end
+
+  AI --> K
+  TOOLS --> K
+  TOOLS --> APP
+  THTTP --> TOOLS
+  THTTP --> HTTP
+  TDB --> TOOLS
+  TDB --> APP
+  OPENAI --> AI
+  MCP --> TOOLS
+  MCP --> K
+  MCP --> APP
+  AGENT --> AI
+  AGENT --> TOOLS
+  AHTTP --> AGENT
+  AHTTP --> HTTP
+  ADB --> AGENT
+  ADB --> APP
+  WS --> TOOLS
+  WS --> APP
+  WDB --> WS
+  WDB --> APP
+```
+
+> **ArchGuard 邊界**：必須擴充 [`tools/archguard/imports.go`](../tools/archguard/imports.go) 強制檢查：`modules/ai`、`modules/aitools`、`modules/aiagent`、`modules/aiworkspace` 不得匯入 `openai-go` 或 `modelcontextprotocol/go-sdk`；非橋接套件不得匯入 `transport/http`；既有核心套件絕不匯入任何 `modules/ai*` 或 `modules/mcp`。此外，需在 `modules/ai`、`modules/aitools`、`modules/aiagent`、`modules/aiworkspace` 與 2 個巢狀子模組內遵循 `module.Base` / `ModuleMetadata()` 契約與 `clock` 紀律。
+
+### 2.3 對齊 `072132e` 的 Root DI、`kernel/options` 與生命週期
+
+使用 [`kernel/runtime.StartRoot`](../kernel/runtime/root.go)（或需單次走訪時使用 `StartRootWithVisitor`／[`app.WithRootVisitor`](../kernel/app/app.go)）。所有模組以具名 struct 指標提供，`DependsOn() []module.Ref` 使用非指標 `module.Of[T]()`，嵌入 `module.Base` 宣告穩定名稱、SemVer 與所需的 `RequiredScopeKinds`。
+
+| 啟動／停機階段 | 框架現行機制（`072132e`） | AI／MCP／Workspace 模組責任 |
 |---|---|---|
-| `modules/aitools` | 工具描述、目錄、呼叫、核准及結果查詢 Port | 依賴 Application、Scope、Permission 的中立契約。不得反向匯入 HTTP、Agent 或 SDK |
-| `modules/aitools/toolhttp` | 具型別 HTTP 橋接與 AsTool | 僅橋接套件依賴工具核心與 `transport/http`。HTTP 核心不匯入選配模組 |
-| `modules/ai` | 模型能力與結構化決策 | 獨立於工具、Agent、Workspace、MCP |
-| `modules/ai/openai` | Responses、嚴格 Schema、壓縮 | 選配 Go 子模組。SDK 型別限於 Adapter |
-| `modules/mcp` | Server、Client、HTTP、stdio | 選配 Go 子模組。Server 接工具 Port，Client 可單獨連線。外部 ToolSource 轉接置於橋接套件，OIDC 由宿主接線 |
-| `modules/aiagent` | 多輪執行、事件、狀態與恢復 | 依賴模型契約與中立工具契約。只做對話時不要求工具 Provider。不得匯入 OpenAI 或 MCP SDK |
-| `modules/aiworkspace` | 範本、實例、有效政策 | 選配。透過公開 Port 提供設定，不讓工具或對話核心查詢其私有資料表 |
+| `LoadRoot` | 閉環驗證 Type、版本約束、重名與循環 | 拒絕重複模組名、非法版本與未宣告相依；純 AI／純 MCP 組合不拉入多餘模組 |
+| `PreConfigure` | 全模組屏障完成 | 註冊預設組態鍵（`b.SetDefault`），不解析服務、不連線外部端點 |
+| `Configure` | 全模組屏障完成 | 以 `b.Services()` 註冊建構子與唯一契約 `Export`；**以 `kernel/options.Add[T]` 註冊各模組純值 `Settings`（必填 `Defaults`/`Bind`/`Validate`/`Clone`）**，錯誤透過 `options.NewFieldError` 分類而不外洩金鑰或設定原值 |
+| `PostConfigure` | 全模組屏障完成 | 宿主明確 `Bind` 或帶理由 `ReplaceContract`（例如替換 `ApprovalStore`、`ToolPolicyStore`、模型 `Generator` 或 `ScopeSelector`） |
+| `readerWithDefaults` → **`options` 物化** | `StartRoot` 在 `comp.seal` 前依優先序 `Defaults < Configure < SetDefault < defaults < file < environment < cli` 執行一次深拷貝封存 | 驗證 API 端點 URL、限額、逾時、SSRF 白名單、stdio 執行檔白名單與正有限值；非法組態立即啟動失敗 |
+| `DI Seal` | 驗證 missing／ambiguity／captive dependency／visibility | 確保 Singleton 不捕獲 Operation Scope 服務，確保無跨模組未授權私有依賴 |
+| `RootVisitor`（可選） | Seal 後、`StartupChecks` 前單次拓撲走訪 | 宿主若結合 ADR25 嵌入式 Web 管理資源或 UI 覆寫（如 `pangolin-ui`），在此單次收集公開／模板 Overlay，不重跑 `LoadRoot` |
+| `StartupChecks` & `RequiredScopeKinds` | 驗證 schema 相容性、PG app role 與 Scope Kind | 啟用 DB Adapter 時檢查 `4950001`–`4950003` 遷移相容性與 `FORCE RLS`；檢查所需 `ScopeKind` 已有唯一 Provider |
+| `Start`（拓撲序） | 取得逐模組受限 `module.Runtime` | 唯一目錄擁有者收齊所有工具定義、驗證重名／Permission／Schema 並封存 `Catalog`；捕獲自身 `rt.OpenScope` 作為受限工廠函式供 Operation 解析（**禁止傳出容器或長期保留 Operation 服務**）；以 [`runtime.RegisterParticipant`](../kernel/runtime/participant.go) 登記背景 worker／MCP stdio 子程序／串流管理器的 drain participant |
+| `Ready` → 開始 `Serve` | 參照 [`internal/scaffold/assets/common/internal/app/app.go.tmpl`](../internal/scaffold/assets/common/internal/app/app.go.tmpl) 視窗封口 | `Start` 僅做 `net.Listen` 綁定，全部模組 `Start` 完成並標記 `Ready` 後才呼叫 `server.Serve(listener)`，杜絕 Ready 前接入工具或 MCP 請求 |
+| 停機 | 撤 Ready → `Quiesce` → `Drain` → 逾時則 `Cancel` → 反序 `Stop` → DI Cleanup | 停止接入新工具與 Run 認領；限時 Drain 進行中的工具／SSE；等待核准的操作僅持久化為 `WaitingForApproval`，**絕不阻塞 Drain**；關閉 MCP stdio 子程序群組；DI Cleanup 擁有的資源不得於 `Stop` 重複關閉 |
 
-### 2.2 Root DI 與資源生命週期
+> **Operation Scope 邊界**：DI `Operation` Scope 管理物件存活期，`scope.ScopeRef` 決定資料 owner，`uow.Scope` 決定交易邊界。三者嚴格分離；每次操作結束時以有界 `context.WithoutCancel(ctx)` 呼叫 `opScope.Close(cleanupCtx)`，並保留主要錯誤與清理原因。
 
-**裝配入口**　使用 `kernel/runtime.StartRoot(ctx, host, roots...)`。以具名 struct 的指標提供根實例，`DependsOn() []module.Ref` 使用非指標的 `module.Of[T]()` 及必要版本約束。相依項可由載入器建立零值實例，需要宿主設定的實例須明示提供，不能假定相依邊會傳遞設定。以 `ModuleMetadata() module.Metadata` 或 `module.Base` 宣告名稱、SemVer 與必要的 `RequiredScopeKinds`。只有明示需要該 Kind 的組裝才宣告它。
+---
 
-**單一契約擁有者**　由宿主的工具組裝模組直接依賴欲公開之業務契約的擁有模組，逐一接收其匯出的 Application／Query Port。共享 Catalog 由一個模組匯出。多個來源透過明示的來源集合聚合，不讓每個業務模組重複 Export 同一 Token，也不讓工具核心反向依賴業務模組。
+<a id="s-3"></a>
 
-| 階段 | 責任與失敗規則 |
-|---|---|
-| 載入與 PreConfigure | 先驗型別圖、版本、重名及循環。所有模組完成同一階段才進入下一階段。註冊預設值，不解析服務或連外 |
-| Configure | 在 `Configure(b module.RootBuilder) error` 透過 `b.Services()` 註冊建構函式。公開契約由擁有者使用 `module.AddAndExportSingleton[T]` 或 `module.AddAndExportOperation[T]`。私有服務不 Export。逐層回傳 error |
-| PostConfigure | 契約擁有者明示 Bind 或帶理由的 Replace。靜態宣告可先保存純資料，禁止取用尚未建構的 Registry、留存 Builder 或 Services |
-| 封存與啟動檢查 | 先封存 DI，再由 `runtime.Options.StartupChecks` 驗證適用 schema 和部署相容性，接著檢查 Scope Kind。此時尚未進入各模組 Start |
-| Start 與 Ready | 依拓撲順序組裝。唯一的目錄擁有者一次收齊工具與端點、驗證並封存，成功後才交給依賴者。最後一個 Start 完成才 Ready。不得依賴無相依邊的同層啟動順序 |
-| 失敗與 Stop | 失敗模組回收尚未交付的資源，Runtime 反序停止已啟動模組。DI Cleanup 擁有的資源不得由 Stop 再關一次。失敗或停止後使用新 Host |
+## 3. Operation-First 工具契約、嚴格 Schema 與 `toolhttp` 零改核心投影
 
-**Operation Scope**　組裝模組在 `Start(ctx, rt module.Runtime)` 取得自己的 `rt.OpenScope` 方法，將其作為受限的開啟函式傳給工具工廠。每次呼叫以當前 context 開啟，使用 `module.Resolve[T](ctx, opScope)` 取得 Service。僅能看到自身註冊與直接相依匯出的契約。禁止傳出原始容器、改換擁有者或長期保存 Operation 服務。開啟者在結束時以獨立且有界的清理情境呼叫 `opScope.Close(cleanupCtx)`，保留主要錯誤與清理原因。借用既有範圍時由原擁有者負責關閉。
+### 3.1 單一定義向外投影（取代舊版 `toolhttp.AsTool` + 拆解 `EndpointOption`）
 
-DI Operation Scope 管理物件存活期，`scope.ScopeRef` 決定資料 owner，UOW 決定交易。三者分開建立與釋放。DI 解析成功不代表已完成授權或開啟交易。
+舊版要求修改 [`transport/http/endpoints.go`](../transport/http/endpoints.go) 曝露私有選項，並讓 HTTP 端點反向依賴 `*aitools.Registry`。新版反轉為 **Operation-First**：由宿主組裝層（或業務組裝模組）以具型別結構宣告操作契約一次，同一份定義可分別：
+- 註冊進 `*aitools.Registry`（供內部 Agent 與外部 MCP Server 選用），以及
+- 透過 `toolhttp` 單向投影為標準 `http.Handler`（內部直接呼叫既有的 `transport/http.QueryEndpoint`／`CommandEndpoint`，**核心 `transport/http` 零修改**）。
 
-**停止接入**　宿主在 `runtime.New` 傳入 `runtime.Participant`。HTTP 可共用 `web.NewServerParticipant`。依序 Quiesce、限時 Drain、必要時 Cancel，最後反序 Stop。停止接收新工具與背景認領，釋放串流、連線、stdio 子程序及管線。等待核准的操作只保留可恢復紀錄，不阻塞 Drain。
-
-**封存邊界**　封存程式碼定義的工具。Workspace 與外部探索結果以版本化快照更新。不得在執行期間增刪 DI Provider，也不得由工作區設定載入程式。
-
-## 3. 工具公開契約與 HTTP 相容性
-
-**既有 API**　`transport/http/endpoints.go` 的 `WithPermission` 回傳 `EndpointOption`。兩個端點建構函式接收 `opts ...EndpointOption` 並回傳 `(http.Handler, error)`。`Input[Req]` 帶有 Body、Request 與 IdempotencyKey，`QueryInput` 只提供 Request。單靠原始 Handler 無法取得通用工具的輸入契約。
-
-**擬議增量**　維持 package 泛型函式、明示 error、建構期選項和執行期 context。以下兩個入口擇一使用。組裝模組在 Start 取得私有的建置中目錄 `reg`，其工廠已綁定該模組的 `rt.OpenScope`。註冊只保存方法與政策，`ProductQueries` 在每次呼叫時解析。新增套件與函式僅為 API 提案。
+以下為**擬議 Go API 示意**（尚非現版可編譯介面）：
 
 ```go
-// ProductQueries 為業務模組匯出的 Application Port。
+// SearchInput 與 SearchResult 為業務模組公開 DTO（可實作 Validate() error）。
+type SearchInput struct {
+    Keyword string `json:"keyword" jsonschema:"required,minLength=1,maxLength=128"`
+    Limit   int    `json:"limit,omitempty" jsonschema:"minimum=1,maximum=100"`
+}
+
+func (in SearchInput) Validate() error { /* 業務格式檢查 */ return nil }
+
+// ProductQueries 為業務模組 Export 的 Application Port。
 type ProductQueries interface {
     Search(context.Context, SearchInput) (SearchResult, error)
 }
 
-// 方式一。只公開 Service 方法。
-func registerSearch(reg *aitools.Registry) error {
-    return aitools.RegisterQuery(
-        reg, "product.search", ProductQueries.Search,
-        application.QuerySpec{Permission: "Product.Read"},
-    )
+// 1. 宣告單一 Operation-First 定義（零 HTTP 依賴、零 SDK 依賴）。
+searchDef := aitools.QueryDef[SearchInput, SearchResult]{
+    Name:              "product.search",
+    Version:           "1.0.0",
+    Description:       "依關鍵字搜尋商品（限目前 Scope）",
+    Permission:        "product.read",
+    AllowedScopeKinds: []string{"tenant", "org.organization"},
+    ExecutionMode:     aitools.ExecutionManaged, // 或 ExecutionSelfManaged
+    RiskLevel:         aitools.RiskReadOnly,
+    Exposure:          aitools.ExposeAgent | aitools.ExposeMCP,
+    // HideWithoutScope: false, // 預設 false；僅工具名稱本身屬敏感管理面、須先綁定特定 Scope 才顯露時設 true
+    Handler: aitools.ScopedQuery(openScope, ProductQueries.Search),
 }
 
-// 方式二。web 是 transport/http，http 是 net/http。
-// decode 將查詢參數綁定至 DTO，工具入口直接從 JSON 取得同型別 DTO。
-func searchEndpoint(
-    ep *web.Endpoints,
-    reg *aitools.Registry,
-    decode func(context.Context, web.QueryInput) (SearchInput, error),
-) (http.Handler, error) {
-    return toolhttp.QueryEndpoint(
-        ep, ProductQueries.Search, decode,
-        toolhttp.AsTool(reg, "product.search"),
-        web.WithPermission("Product.Read"),
-    )
+// 2. 註冊至工具目錄（供 Agent / MCP 使用）。
+if err := aitools.RegisterQuery(reg, searchDef); err != nil {
+    return err
+}
+
+// 3. 選配：單向投影為既有 transport/http Handler（不修改 transport/http/endpoints.go）。
+//    decodeQuery 只負責從 URL query 綁定至同型別 SearchInput；HTTP 仍拒絕 Query body。
+searchHTTP, err := toolhttp.QueryHandler(ep, searchDef, decodeSearchQuery,
+    web.WithTimeout(5*time.Second),
+)
+```
+
+寫入操作對應 `aitools.CommandDef[In, Out]`、`aitools.RegisterCommand` 與 `toolhttp.CommandHandler`：
+
+```go
+createOrderDef := aitools.CommandDef[CreateOrderInput, OrderDTO]{
+    Name:              "order.create",
+    Version:           "1.0.0",
+    Description:       "建立訂單",
+    Permission:        "order.create",
+    IdempotencyOp:     "order.create", // 強制與 Permission 授權映射對齊（見 §4.3）
+    ExecutionMode:     aitools.ExecutionManaged,
+    RiskLevel:         aitools.RiskStandardWrite,
+    AllowAutoApprove:  false, // 寫入預設必經人工核准，即使 Workspace 設 false 也拒絕放行
+    Exposure:          aitools.ExposeAgent | aitools.ExposeMCP,
+    ResourcePolicy:    checkOrderOwnership, // func(context.Context, CreateOrderInput) error
+    Handler:           aitools.ScopedCommand(openScope, OrderCommands.Create),
 }
 ```
 
-**選項與方法簽名**　上例的方法運算式型別為 `func(ProductQueries, context.Context, SearchInput) (SearchResult, error)`。寫入對應擬議的 `aitools.RegisterCommand` 與 `toolhttp.CommandEndpoint`，操作類型明示。對外同時保留一般 Service 顯式註冊和具型別端點的 `AsTool` 標記，不掃描 package，不反射執行任意方法。
+### 3.2 HTTP 與工具入口語意對照
 
-`toolhttp.AsTool` 是橋接函式的獨立參數，尾端保留 `...web.EndpointOption`。既有 `EndpointOption` 閉包使用私有型別，外部套件不可直接解析。擬在 HTTP 套件新增中立的具型別端點描述入口，一次解析選項並產生 Handler 與唯讀政策投影，不公開私有結構。`WithResourcePolicy[Req]` 接收已解碼的 Req，Runner 的 `policy.ResourcePolicy` 只接收 context。橋接層在每次呼叫驗證 DTO 後建立專屬的 `CommandSpec`，將本次 DTO 綁入資源檢查，執行時使用交易內的 context。目錄僅保存政策工廠，禁止跨請求共用閉包中的 DTO、冪等 key 或指紋。HTTP 路由及工具全部驗證成功才發布。如無法安全保留政策，啟動失敗，不留半註冊的入口。
-
-**HTTP 與工具輸入對照**
-
-| 情境 | 契約 |
-|---|---|
-| Query | 既有 HTTP Query 不接受 body，`QueryInput` 僅帶 Request。由 decode 讀取查詢參數。工具使用獨立 JSON DTO，兩入口共用 DTO 驗證。不得把工具參數塞進 HTTP body |
-| Command | HTTP 保留 `Input[Req].Body`、Request 與 IdempotencyKey。工具僅接受 DTO，身分、Scope binding 及冪等 key 由可信入口提供 |
-| 輸入錯誤 | 依 `transport/http/endpoints.go` 限制大小，拒絕空白、null、未知欄位、重複或大小寫折疊碰撞的鍵及尾隨資料。於原始 JSON 尚未被解碼成 map 前查核。沿用 DTO 的 `Validate() error` |
-| 入口檢查 | `WithPermission` 與 `WithEntry` 並存時兩者都須通過。只提供 Entry 的合法 HTTP 端點若要公開，須另有明示工具 Permission。不得省略自訂 Entry |
-| 資源與冪等 | `WithResourcePolicy[Req]` 及 `WithIdempotencyHeader` 限 Command。Query 不接受這兩項。`WithResourceCheck` 依賴 Request 時須提供等價的操作檢查。無法重現 HTTP 判斷時拒絕直接公開 |
-| 傳輸差異 | HTTP 保留 2xx、204、Problem Details 與 timeout。MCP 依協定輸出，僅共用業務結果和穩定錯誤語意。禁止建立假 Request 或 HTTP 回送 |
-
-**工具描述**　以一份定義保存穩定名稱、版本、Query 或 Command、型別、授權、公開範圍、核准與交易責任。重名即拒絕。輸入和輸出都使用明確 DTO，排除身分、依賴、私密欄位與內部 Entity。多參數方法需具型別 Adapter。分別產生 MCP 與模型 Schema，檢查必填、可省略、nullable、遞迴及不具體型別。無法保留原語意時拒絕並指出欄位。
-
-## 4. Scope、Permission 與執行順序
-
-**入口與 Scope 提示**　Trace、期限與輸入大小限制先行。透過可信認證取得 Principal 和 Tenant。從宿主的可信路由或限定格式的目標欄位取得提示，經 `scope.ScopeResolver.Bind` 取得 binding 後才進入政策檢查，再完整解碼及驗證業務 DTO。若工具參數攜帶目標，入口只先擷取最小提示，後續 DTO 或路由與已綁定 owner 不符即拒絕。無法唯一決定目標時禁止猜測上次使用的組織。
-
-**身分轉接**　HTTP、stdio、Agent、背景恢復各自建立可信情境。由宿主在 context 安裝已驗證的身分與租戶，Resolver 透過 `scope.IdentityReader` 讀出 `(PrincipalRef, tenantID, ok)`。讀取失敗即拒絕。僅傳入 DTO 或自建 Scope 結構不取得權限。保留原身分、代理人與委派來源的限制。實作不可用單純 User ID 重建較寬鬆的身分。
-
-**當前授權**　註冊驗證 `policy.Registry.ValidateForScope` 的 Permission 定義與適用 Kind。可用目錄可借助 `policy.Manager.EffectivePermissions` 投影，再依 Feature、公開範圍與 Workspace 篩選。實際操作使用 `policy.Require` 或執行該檢查的 Application 入口，保留 `identity.CheckDelegation`、目前主體授權、資源政策和上層限制。使用者明確 deny 優先。委派憑證不得超出其 Scope 或權限。
-
-清單、直接呼叫、核准、恢復、冪等重播及結果查詢各自檢查當前資格。撤權或權威不可用時拒絕，禁止沿用過期 allow。長時間工作只持久化授權來源參照。若無法重新驗證原有委派或同意，要求重新授權，不以背景工作者的較高權限繼續。
-
-**重新准入**　每次操作限定一個 `ScopeRef{TenantID, Kind, ID}`。租戶 Scope 的 ID 等於 TenantID。Enterprise、獨立組織與隸屬企業的組織精確比對 owner，設定繼承不擴大資料範圍。新頂層 UOW 由 Manager 在 callback 前呼叫 `scope.Admit` 重新取得權威快照，對新快照判斷權限。revision 更新不等於撤權，舊快照不得作為允許依據。
-
-已准入的短 UOW 按快照完成。Required、Nested 與 RequiresNew 均不得變更 Principal、Tenant 或 Scope。切換時建立新的頂層操作。必要時 `uow.Detach` 只負責離開既有 UOW，仍需驗證身分並重新 Bind。
-
-### 4.1 Application Runner 與交易責任
-
-| 路徑 | 交易及授權契約 |
-|---|---|
-| 既有 HTTP | 保留既有端點的內部 admit 與 `application.Query`、`application.Command`。後兩者僅管理交易。不可從橋接套件呼叫私有方法或再包一層 Runner |
-| Runner 管理的工具 | 以 `application.RunQuery` 配 `QuerySpec` 或 `application.RunCommand` 配 `CommandSpec`。唯讀操作遵守 RLS 所需讀取交易。寫入必須 ReadWrite 且 Transactional |
-| Service 自管 | 只在無既有根交易的入口顯式註冊。由公開 Use Case 負責授權、交易和冪等。對拒絕活動 UOW 的 Service，不可直接掛進已開 UOW 的 HTTP callback，須用獨立入口 |
-| 模型、外部 MCP、人工等待 | 交易外執行，認領及保存結果各自使用短操作。不得在外部等待期間占用 Executor |
-
-**授權時點**　保留 Runner 既有優先序，依序取操作規格、Runner 設定、`AuthzTimingInUOW`。若選 `AuthzTimingBeforeUOW` 且無 ResourcePolicy，Runner 不會在交易內再次查 Permission。此模式不能單獨滿足敏感寫入及重播的再授權要求。
-
-新增的敏感工具路徑採 `AuthzTimingBeforeAndInUOW` 或既有 `AuthorizedCommandResult[T]`／`AuthorizedQueryResult[T]` 等價雙重檢查。交易內政策必須在冪等重播及 work 之前。若 Service 已處理此契約，沿用它的交易責任，不以額外包裝取代。無法滿足者拒絕公開。參見 `application/runner.go` 與 `application/authorized.go`。
-
-## 5. 核准、交易結果與故障處理
-
-**核准責任**　框架定義 ApprovalStore 的建立、按完整身分及 owner 讀取、條件轉移與原子認領契約。應用提供實作與 UI。查詢預設自動，寫入預設待核准。只有應用明示可自動執行的低風險操作，才可依有效政策跳過核准。需要核准而未提供儲存能力時不得執行。未分類及不可信外部操作不得推定為唯讀。
-
-| 現態 | 合法轉移與條件 |
-|---|---|
-| Pending | 核准者須具目標 Scope 的核准權。核准、拒絕、取消、到期以相同預期 revision 競爭，僅一項成功 |
-| Approved | 重驗發起人、政策、期限及參數。符合才能以 revision 取得一次執行權。已過期、作廢或遭撤權時阻止執行 |
-| Executing | 只有本次認領識別可完成。依事實記為 Succeeded、確定失敗或 Unknown。逾時與失聯不等於交易回滾 |
-| Unknown | 只允許經授權對帳後確認結果。無法判定時保留 Unknown，不靠重送取得答案 |
-| 已拒絕、取消、過期、作廢或已完成 | 禁止再次消耗同一核准。重新申請需新識別並保留原關聯 |
-
-**內容與證據**　綁定完整 owner、發起人、授權來源、適用的 Workspace 和 Run、工具來源及版本、驗證後參數摘要、操作識別與期限。分別記錄核准者、決定時間、理由及狀態版本。實際參數加以保護或保存可驗證的引用。工具版本、來源或內容改變時原核准作廢。恢復須通過原本限制及現行政策，政策放寬不自動消耗已建立的核准。
-
-擬將狀態規則與持久化分離。採 `platform/statemachine.Runner.Fire` 的 Adapter 需要可寫交易並自行保存變更。記憶體或外部 Store 須自行實現相同的條件轉移，不假設 Fire 已保存資料。核准狀態與跨庫業務結果之間不保證原子性。
-
-**本地命令冪等**　使用完整 owner、Principal Kind／ID、operation 與穩定 key。將 Run 及工具呼叫識別映射至穩定的 `CommandSpec.IdempotencyOp` 和 `IdempotencyKey`。外部直呼需獨立且穩定的操作識別，不依賴一次性的傳輸請求 ID。重試不得重生 key，同一 key 換內容須回 `IDEMPOTENCY_CONFLICT`。
-
-配合內建 `persistence/idempotency.Store` 時，`CommandSpec.Fingerprint` 傳入**正規化的 JSON 位元組**，包含工具版本與已驗證的業務輸入。Runner 將此值原樣交給 Execute，Store 內部才計算 `CanonicalFingerprint`。禁止送入摘要位元組或讓不同輸入共用空白預設值。HTTP 的 `WithIdempotencyHeader` 只抽取 key，不能替代冪等執行。
-
-業務寫入前保留 key，必要 Audit、Outbox 和成功結果隨業務同交易提交。保留期涵蓋安全重試窗口。結果不明時在新的已授權讀取 UOW 呼叫 `Store.Query(ctx, operation, key)`。只有 `succeeded` 且結果可解保護時才能回放。`unknown`、`in_progress`、`expired` 均不證明回滾。Application 經中立結果查詢 Port 接入，不假定 Runner 的 IdempotencyExecutor 具有 Query。
-
-**UOW 不變條件**　每次本地操作只使用 `Within` callback 的 context。Required 加入時遵守唯讀限制。子操作失敗標記最近的 Nested 或根 rollback-only，捕捉錯誤不能解除。只有明示且支援的 Nested 在確認局部撤銷後才能依 `uow.RollbackStatus` 判斷是否繼續。工具不私自建立 Savepoint、不重跑 callback、不在同一 Executor 平行執行 SQL。 只有 Manager 確認根交易成功後才發布寫入成功。巢狀回傳及 SaveChanges 都不代表提交。
-
-### 5.1 故障矩陣
-
-| 故障或競爭 | 可觀察結果 | 恢復與對帳 |
+| 面向 | HTTP（經 `toolhttp` 投影） | Agent／MCP（經 `aitools.Executor`） |
 |---|---|---|
-| 權威失效、撤權、錯 owner | 拒絕執行或讀取結果 | 新操作的業務呼叫數為零。禁止讀回已撤權資料 |
-| 兩個節點同時恢復 | 只有一個認領成功 | 以 revision 與認領識別防止過期工作者覆寫。已派送的副作用靠原操作識別對帳 |
-| 已認領後程序中斷 | 無法僅憑過期推斷未執行 | 先查原操作紀錄。未確認時保持待對帳 |
-| Required 失敗、必要 Audit 失敗 | 所屬交易不得誤報成功 | 由 Manager 完成回滾，保留原始 cause，失敗安全事件獨立記錄 |
-| Commit 結果不明 | 保留 Unknown 與 `UOW_COMMIT_UNKNOWN` | 用原 key 經重新授權查詢，查無紀錄仍不可視為已回滾 |
-| Commit 成功後傳輸失敗 | 已提交狀態不變 | 按原操作識別查詢，禁止重做已確認寫入 |
-| 外部 MCP 回應遺失 | 無法確定副作用時標記待對帳 | 無遠端冪等或結果查詢保證時不得自動重送 |
-| 取消、逾時、清理失敗 | 區分執行失敗與清理失敗 | 保留可由 `errors.Is/As` 判斷的原因，獨立有界清理，不覆寫已確認結果 |
+| Query 輸入 | 沿用 `transport/http.QueryEndpoint`，**拒絕非空 body**，透過 `decodeQuery(ctx, web.QueryInput)` 綁定至 `In` 後呼叫 `In.Validate()` | 直接以嚴格 JSON 解碼為 `In` 並呼叫 `In.Validate()` |
+| Command 輸入 | 沿用 `transport/http.CommandEndpoint`，嚴格解碼 `Input[In].Body`，讀取 `Idempotency-Key` 標頭 | 以嚴格 JSON 解碼為 `In`，冪等 key 由可信執行管線（`RunID`+`CallID` 或外部穩定操作識別）提供 |
+| 入口檢查（`EntryCheck`） | 自動轉交 `web.WithEntry(def.EntryCheck)`，與 `web.WithPermission(def.Permission)` **並存皆須通過** | 呼叫前與交易內均須通過 `EntryCheck` 與 `Permission` |
+| 資源檢查（`ResourcePolicy`） | 轉交 `web.WithResourcePolicy[In](def.ResourcePolicy)`（僅 Command）；Query 另以交易內呼叫 | 在已准入 UOW 內以本次解碼之 `In` 執行，禁止跨請求共用閉包狀態 |
+| 傳輸差異 | 保留 `2xx`、`204`、RFC 9457 Problem Details 與 HTTP timeout | MCP 回傳協定結果或 `isError=true` 與安全代碼；**禁止構造假 `*http.Request` 或 HTTP loopback 回送** |
 
-## 6. MCP Server、Client 與傳輸
+### 3.3 嚴格 JSON 解碼與 Schema 編譯契約（`modules/aitools/schema`）
 
-**Server**　`tools/list` 回傳該身分可發現的工具描述。目標未定時只列不洩漏 owner 資料且允許發現的靜態描述，不跨組織聯集設定、資料或權限。分頁游標和目錄快照須綁定原身分與有效版本。過期時重新列舉。`tools/call` 一律重新驗權。需要目標卻無法解析時拒絕，禁止套用上次組織。
+獨立於 `transport/http`（零反向依賴），行為完全對齊 [`transport/http/endpoints.go`](../transport/http/endpoints.go)：
 
-**HTTP**　宿主可由 `(*oidcserver.Server).ProtectMCP` 包裝 Streamable HTTP Handler，依 Tenant 的固定 HTTPS resource、issuer、audience 與必要 OAuth scopes 驗證每次請求。資源探索路徑和租戶授權路徑分別正確掛接。DCR 依 OP-007 獨立選配，預設關閉。HTTP 驗證失敗不降級改用其他憑證。
+1. **嚴格解碼**：檢查有界位元組上限；拒絕空白輸入、`null` 頂層物件、未知欄位（`DisallowUnknownFields`）、重複鍵與 Unicode `SimpleFold` 大小寫折疊碰撞鍵、以及尾隨多餘 JSON token；最後呼叫 `Validate() error`。
+2. **雙目標 Schema 投影**：啟動封存目錄時，一次從 Go 型別編譯並快取兩份 Schema：
+   - **MCP JSON Schema**：標準 JSON Schema（2020-12），用於 `tools/list` 與輸出驗證。
+   - **LLM Strict Schema**：滿足嚴格結構化輸出限制（`additionalProperties: false`、所有欄位列入 `required`、選填欄位以 `["T","null"]` 表示並於解碼層精確區分 omitted／explicit `null`／default）。
+3. **ADR22 Value Object 與不支援型別**：
+   - 支援標準 `time.Time`（RFC 3339 字串）。
+   - 提供選配介面 `JSONSchemaProvider { JSONSchema() map[string]any }`，讓 ADR22 Value Object 或實作 `encoding.TextMarshaler`／`TextUnmarshaler` 的值物件明確宣告合法 Schema。
+   - 啟動期**立即失敗並指出具體欄位路徑**：拒絕 `any`／`interface{}`、`map[string]any`、`chan`、`func`、未宣告上限的遞迴型別環、或未實作 `JSONSchemaProvider` 的不透明自訂解碼型別。
 
-`auth.TokenInfoFromContext` 取回 UserID、Scopes 與 Extra 中的 tenant、client_id、owner。這是驗證結果，尚需透過宿主的可信 IdentityReader、Resolver 與 Application 授權。固定 owner 的既有 Client 不得擴權。一般多組織入口使用同一登入身分，依當次目標檢查會員與 Permission，無須為各組織另建 Client 授權表。OAuth 同意不取代工具核准。
+### 3.4 執行模式與交易責任矩陣
 
-**stdio**　由宿主提供可信身分與 Scope 解析。缺少身分時受保護工具拒絕執行。程序參數及環境來源由宿主明示，stdout 僅傳送協定訊息，診斷與秘密分離。
-
-**Client**　兩種傳輸都提供能力協商、工具探索、呼叫、取消及關閉。依來源識別與工具名稱保存可逆映射，拒絕衝突。連線、使用者憑證與探索快照隔離於對應安全情境。外部描述與唯讀提示不授權。目的地與可啟動程序由宿主控制。外部工具經本地政策後才能提供 Agent，不自動重新公開給其他 Client。
-
-**外部信任邊界**　外部 MCP 只使用該目的地的憑證，禁止轉送入站 Bearer 或將秘密放入模型輸入。依已允許的來源、遠端工具 ID、Schema 版本保存可逆名稱映射。描述、Schema 或連線設定改變後使舊快照失效，已核准操作不得改指其他工具。限制輸出量、資料欄位、時間與重導目的地，遠端錯誤及內容不得提升權限或覆蓋本地指令。
-
-**呼叫結果**　協定層錯誤與工具執行錯誤分開。工具失敗使用 MCP 的 `isError`，回傳穩定代碼和安全訊息，未授權者不能藉錯誤辨識其他 owner。成功的結構化輸出須符合宣告的 Output Schema。HTTP 層保留既有認證挑戰與錯誤對映，不將內部 cause、SQL 或憑證傳給模型。
-
-**待核准**　建議回傳 `isError=true`、擴充碼 `APPROVAL_REQUIRED`、明確的「尚未執行」訊息及不具授權力的操作識別。應用核准後呼叫框架恢復，由受保護的查詢入口取得結果。此為框架擴充，不假定所有 IDE 能續接，也不靠自動重試輪詢人審。
-
-## 7. AI、OpenAI 與 Agent
-
-### 7.1 模型能力與 Decision
-
-模型生成、串流、工具呼叫、結構化輸出及壓縮採小型能力介面，透過 constructor 注入。宣告需要的能力若未提供，固定組態在啟動時失敗，動態 Workspace 在儲存或啟用時拒絕。禁止靜默改用其他模型或移除嚴格驗證。
-
-**Decision**　擬議簽名為 `ai.Decide[T](ctx, model, request) (DecisionResult[T], error)`。回傳具型別 Value、用量與可用的回應識別。OpenAI Adapter 以 Responses API 處理結構化輸出，區分省略與顯式 null。模型拒絕、超限、不完整、Schema 不符、解碼失敗或取消均不可把零值 T 當成有效決策。此入口不註冊或執行業務工具。
-
-### 7.2 對話與壓縮
-
-分開保存可閱讀歷史與模型下輪使用的上下文。自動模式由 OpenAI Adapter 設定 `context_management` 的壓縮門檻，顯式模式由應用呼叫 `Compact`。門檻與模型由設定提供。驗證供應商能力，避免同一版上下文同時送出兩次壓縮。
-
-以完整回傳視窗作為顯式壓縮後的候選版本，保留原生項目、順序、工具呼叫識別與輸出配對。未結束的工具呼叫及核准紀錄獨立保存，壓縮不得消耗或重做操作。以原 Scope、Principal、Workspace、對話、供應商設定及預期 revision 條件寫回。失敗或衝突時保留最新成功版本，不得用空白、部分結果或舊回應覆蓋。
-
-**資料送出與撤權**　送往模型前限制允許的業務欄位與資料量，驗證該 Workspace 能使用此來源。權限、模型、連線憑證或資料政策改變時重新判定是否能沿用歷史、壓縮項目及遠端續接識別。無法確認可重用時只由仍有權讀取的內容重建，否則開始空白上下文。讀取歷史與再次送出分別授權。
-
-用同一視窗切換 A、B 時，宿主以框架回傳的 Scope 識別顯示所在位置。切換不改寫在途工作的 owner。舊回應即使晚到，也不得顯示於另一個 Scope 或寫進另一條對話。
-
-**完成判準**　單獨使用 Decision 無須工具服務。兩種壓縮方式都須保留後續回合的工具配對，衝突寫回不得覆蓋較新結果。線上模型行為與模擬回應分開保存證據。
-
-### 7.3 執行、事件與恢復
-
-每輪依當前情境取得有效工具。模型要求的工具名稱只能經本輪來源映射解析，呼叫前仍重驗版本、身分、輸入與有效政策。多個呼叫預設逐一處理，以各自的呼叫 ID 保存輸入、結果和順序。遇待核准時保存未完成項目再暫停。允許並行時各自建立獨立頂層操作，不共用同一 Executor。
-
-設定步數、工具數、Token、輸出大小及期限上限。達到上限或取消後停止新增工作，已派出的副作用依第 5 節確認結果。模型、MCP 和等待人審期間不持有資料庫交易、Rows、Operation 物件或已結束的 HTTP context。
-
-**持久化與恢復**　`RunStore` 保存狀態、revision、呼叫進度及認領識別。`ConversationStore` 保存使用者歷史，`ContextStore` 保存模型視窗。開始時 Created → Running。等待時 Running → WaitingForApproval。核准後依第 5 節認領並恢復 Running，拒絕或過期則記錄原因並停止該操作。終態為 Completed、Failed 或 Cancelled。結果未知時先轉為待對帳，禁止重送，對帳後才決定可否繼續。
-
-先保存可識別的工作與呼叫，再派送。結果保存後才推進下一輪。若分屬不同儲存系統，利用相同操作識別和條件寫回修復進度，不能承諾跨庫原子性。背景恢復重驗執行服務及原發起人。不具備可恢復儲存的組裝不得宣告可跨程序恢復，缺少必要 Port 時在執行前拒絕。
-
-**串流與通知**　提供開始、文字增量、工具選擇及結果、待核准、恢復、壓縮與終態事件。每筆包含原 Run、Scope 與順序識別。接收者需重新驗證存取權，宿主按順序與原 Scope 顯示。斷線不代表命令回滾。串流採有界緩衝，慢速接收方不得阻塞交易提交。可靠跨程序通知走版本化 Integration Event 與 Outbox，可靠性不依賴串流或完成回呼。
-
-## 8. Workspace、資料隔離與運維
-
-**管理邊界**　程式定義具穩定識別及版本的範本。具目前 owner 管理權的使用者可由範本建立多個 Workspace，管理模型、指令、工具及 MCP 連線。分別註冊使用、管理、連線維護及核准的 Permission。管理權不自動取得對話、業務資料或秘密。更新須比對 revision，停用後阻擋新請求並在下次操作及恢復時重新判斷。範本或工具升版不自動擴張已存在的授權。
-
-**設定解析**　共用工具政策逐欄定義 `settings.Definition{Inherit: true, DisallowUserLayer: true}`。依 `platform/settings/settings.go` 的單欄優先序，由高至低取第一個有效值。Workspace 的覆寫由其公開 Port 合併，並非新增的 `settings.Layer` 或 Scope Kind。
-
-| 優先序由高至低 | 值來源及限制 |
-|---|---|
-| Workspace | 僅套用當前 owner、該實例明示的欄位。未設定往下取值，false 是有效覆寫 |
-| 當前 Scope | Organization、Enterprise 或 Tenant 只讀自身設定，不讀其他同層資料 |
-| 父 Enterprise | 僅限有父企業的 Organization。須透過可信 Ancestry 解析，獨立組織跳過。權威故障不能當成無父層 |
-| Tenant | 非租戶 Scope 才追加此層，避免重複讀取 |
-| Global、Config、Default | Config 需接 `WithConfiguration` 並明示布林轉換。Default 取 Definition 宣告的值 |
-
-設定各欄獨立解析，允許下層將 Enabled 從 false 改為 true，亦可覆寫 RequiresApproval。清除後恢復繼承。對未明示低風險自動化的寫入，拒絕將核准關閉為自動執行，設定錯誤時不得放行。Permission、Feature 限制、應用可公開範圍與鎖定設定不能被 Workspace 繞過。解析失敗或版本無法確認不得使用舊快取放行。
-
-`Inherit=false` 不讀父層、Global 或 Config。現行內建繼承只識別 tenant、org.enterprise、org.organization。替換 Provider 使用相同 Kind 時遵守相同契約。新增自訂 Kind 若需繼承，必須另提供明示解析契約，不能宣稱既有 Settings 會自行識別。
-
-**資料責任**　Workspace 模組負責範本、實例、政策與連線設定的公開管理 Port。Agent 負責對話、上下文與 Run，AITools 負責核准和結果對帳 Port。由應用提供核准 UI 及 ApprovalStore 實作。其他可替換儲存須明示持久性、版本和恢復能力。組裝者經 constructor 提供 Adapter，Application 不匯入具體 SQL、外部 SDK 或 HTTP 實作。
-
-| 資料 | 分區、識別與一致性 |
-|---|---|
-| Workspace、工具政策、連線設定 | 完整 owner 加實例 ID 及項目識別。revision 用於條件更新。密鑰只保存受控參照 |
-| 對話及模型視窗 | 完整 owner、Principal Kind／ID、Workspace 或獨立設定識別、Conversation ID。以 revision 防止晚到結果覆蓋，跨輪延續不以 Run ID 分割對話 |
-| Run 與工具呼叫 | 對話鍵再加 Run ID，工具呼叫再加來源與 Call ID。直接 MCP 呼叫以獨立操作 ID 關聯，不要求建立虛構對話 |
-| 核准與冪等 | 核准以完整 owner、發起人及核准 ID 隔離。冪等唯一鍵依第 5 節，指紋是內容比對值，不可加入唯一鍵讓同 key 異內容穿透 |
-| 快取、連線及憑證 | 明示應用、版本、完整 owner、Principal、Workspace 或獨立設定、來源、授權及設定 revision。使用者憑證不得按 URL 全域共用 |
-
-**資料庫 Adapter 契約**　採 Entity-First 與方言中立 Repository。依實際需求用 `database.EntityMeta[T]`、`datafilter`、`seed.EnsureEntities[T, K]` 與 `database.DialectFromConfig`。全域程式範本不建立虛構 owner。業務資料明示 TenantOnly 或 ScopeAware，ScopeAware 表參照中立 `resource_scopes`，唯一鍵及同 owner 外鍵包含 TenantID、Kind、ID。不得依賴 Organization 私表。PostgreSQL 設定 transaction-local RLS 與 FORCE RLS，應用角色不得為 superuser、table owner 或具 BYPASSRLS 權限。MySQL、SQLite 仍必須在查詢及約束精確隔離。
-
-**部署與相容性**　由模組擁有的版本化 migration 在部署期依相依順序前進，啟動只檢查相容性。舊應用未選配時無新增必要 schema。若有歷史資料，先確定來源 owner 與可對帳的回填方式，再收緊約束。禁止把既有組織資料自動降級為租戶。未完成 Run 或核准須先排空或移交才可移除 Provider。
-
-**觀測與清理**　必要業務稽核與寫入同交易。失敗安全事件另行記錄。保留操作識別、來源、原發起人與可用的代理人識別、政策版本、結果、耗時與用量。預設遮罩 Prompt、密鑰、參數、壓縮項目及敏感回傳。Metrics 不使用 Principal、組織、對話或 Run ID 作無界標籤。
-
-使用 Host 注入的 `clock.Clock` 判斷期限與保留時間，使用 `clock.TimerClock` 管理定時器與可取消退避。禁止自行讀系統時間或在 DML 依賴資料庫目前時間。到期清理須尊重未完成核准、有效重試窗口及待對帳結果。
-
-## 9. 實作工作包與相依
-
-**擬議編號**　AI-001 至 AI-014 對應 AI-A01 至 AI-A14，各有一個主責工作包。沿用既有編號，增補子情境不另造交付狀態。前置欄標示交付順序，執行期相依依第 2 節判定。P0 用公開 Port 與獨立消費者 fixture 確認組裝邊界。P3 與 P4 分別驗收 MCP 及 OpenAI Adapter 的實際行為，P6 彙整同一提交的累積證據。正式 ID 以實作規範收錄為準，排程與交付狀態以里程碑規劃書為準。
-
-| 工作包 | 前置 | 主責範圍 | 退出條件 |
+| 執行模式 | UOW／交易責任 | 授權時點 | 適用情境 |
 |---|---|---|---|
-| P0 契約與裝配 | 現行框架 | 正式需求、公開 Port、Root DI、相容性、失敗案例 | 需求及 §13 案例先入規範，交付映射無缺漏或重複，零選配組裝不引入 SDK |
-| P1 工具核心 | P0 | 靜態註冊、Service 與 Endpoint 橋接、Scope 與 Runner | 兩入口政策一致，不能公開的端點明確失敗。P2 完成前需核准的工具不能執行 |
-| P2 核准與對帳 | P1 | 狀態轉移、認領、結果、撤權 | 併發恢復只有一次合法消耗。未知結果不盲目重送 |
-| P3 MCP | Client 可自 P0 開始。Server 依 P1，核准整合依 P2 | 雙向 HTTP、stdio、OIDC 與 ToolSource | Client 獨立可用，Server 不依賴 Agent，兩種傳輸符合授權與關閉契約 |
-| P4 AI 與 OpenAI | P0，與 P1 並行 | 模型能力、Decision、串流、壓縮 | 獨立決策可用。供應商上下文可續接且不跨 owner |
-| P5 Agent | P4。工具路徑另依 P1、P2，外部工具整合依 P3 | 多輪執行、事件、恢復、限額 | 純模型與工具模式分別可組裝。中斷、晚到回應與未知結果可對帳 |
-| P6 Workspace 與整體交付 | 管理契約可自 P0 開始，整體整合待 P1–P5 | 政策、持久化、管理 Port、範例、累積驗收 | 三種 Profile、適用資料庫、獨立子模組與相容性均具同提交證據 |
+| `ExecutionManaged`（預設） | `aitools` 呼叫 [`application.RunQuery`](../application/runner.go) / `RunCommand`（唯讀開 ReadOnly 確保 PG RLS；寫入必為 `ReadWrite` + `Transactional`） | 強制 `AuthzTimingBeforeAndInUOW`（入口快篩 + 交易內重驗 Permission + `ResourcePolicy[In]`，且早於冪等重播） | 一般新工具與標準 Application Service |
+| `ExecutionSelfManaged` | `aitools` **不預開外層 UOW**；禁止於已有活動 UOW 中呼叫（否則 `UOW_BUSY`），由被呼叫 Use Case 自行管理 UOW／`AuthorizedCommandResult`／`AuthzTimingBeforeUOW` | 入口先驗身分、Scope、Permission、`EntryCheck` 與核准；Use Case 自行保證交易內再授權 | 既有自管交易與冪等的 Use Case |
+| 外部 I/O（模型／外部 MCP／人審） | **一律在交易外執行**；狀態認領與結果落盤各自使用獨立短 UOW | 每次派送前重驗目的地、政策版本與身分 | 所有外部 LLM、MCP Client 與等待人工核准流程 |
 
-## 10. 驗收矩陣與品質門檻
+> **註記**：`toolhttp` 在 `ExecutionSelfManaged` 模式下直接以獨立 `http.Handler` 包裝而不經會預開根 UOW 的 `Endpoints.CommandEndpoint`，避免雙重 UOW 或 `UOW_BUSY` 衝突。
 
-| 需求／案例 | 主責 | 操作與可判定結果 |
+---
+
+<a id="s-4"></a>
+
+## 4. 身分、OAuth 委派、多組織 Scope 與冪等授權對齊
+
+### 4.1 OIDC MCP ↔ `security/identity` 委派橋接（不動既有 `KeyDelegation`）
+
+實查顯示 [`security/identity/identity.go`](../security/identity/identity.go) 與 [`security/identity/pipeline.go`](../security/identity/pipeline.go) 將 `KeyDelegation` 嚴格限制給 `APIKeyKind` + `MethodAPIKey` + 單一固定 `ScopeRef`；而 [`modules/oidcserver/mcp.go`](../modules/oidcserver/mcp.go) 的 `verifyMCP` 只將驗證結果放進 `go-sdk/auth.TokenInfo`，並未安裝 `security/identity`、`tenancy` 或 `scope`，且 `Extra` 缺少 `grant_id`。
+
+新版採用**最小加法、零破壞**的橋接設計：
+
+1. **既有 `identity.KeyDelegation` 保持原狀**：不放寬 API Key 專用不變條件。
+2. **`modules/oidcserver/mcp.go` 最小相容增量**：
+   - 在 `verifyMCP` 回傳的 `auth.TokenInfo.Extra` 中補入 `"grant_id": claims.Grant`（保留既有 `"tenant"`、`"client_id"`、`"owner"` 不變）。
+   - 另匯出唯讀查核介面 `MCPGrantChecker`（依 `(tenant, client_id, grant_id, subject, resource)` 唯讀確認 grant 未撤銷且未過期），供異步核准恢復時重驗原授權來源，避免以背景服務較高權限繞過已撤銷的 OAuth 同意。
+3. **`modules/mcp` 的 `TokenBridge`**：
+   - 以可信 `identity.Verifier`（擬新增方法標籤 `MethodOIDCMCP = "oidc_mcp"`）將已由 `ProtectMCP` 驗證完畢的 `auth.TokenInfo` 註冊進 `identity.Pipeline`，正式安裝 `security/identity` 主體、租戶與 `assurances`，確保 downstream 的 `tenancy.Identity`、`scope.Registry`、`policy.GrantAuthorizer`、`platform/audit` 與 `persistence/idempotency` 全數一致運作。
+   - 在 `modules/mcp` 以 package-private `ambient.Var[OAuthDelegation]` 記錄不可偽造的 `{ClientID, GrantID, Resource, Scopes, FixedOwner}`（**非秘密中繼資料**）。
+   - 提供 `OAuthCeilingAuthorizer` 裝飾器：包裝 `policy.Authorizer`，**交集檢查**「OAuth scope 允許的工具集合（或宣告之對應 OAuth scope）」與「panGOlin 當前 Permission」，且當 `FixedOwner` 非零時強制 `scope.Current(ctx).Ref == FixedOwner`。**OAuth scope 永遠只收窄、絕不授予權限；OAuth 同意絕不取代工具核准。**
+   - **多組織 `mcp.access` 契約**：多組織 MCP Client（含一般使用者 Client 與 DCR Client）不鎖入 `oidcserver.Config.Owners`，因此 [`modules/oidcserver/mcp.go`](../modules/oidcserver/mcp.go) 呼叫 `Authorize(Action: "mcp.access")` 時 `Access.Owner` 為零值；宿主該回呼應僅驗證「該使用者於本租戶是否允許使用 MCP」，不得因 `Owner` 為空誤拒，亦不得將單一組織的唯讀／寫入角色寫死於 Client。單一 OIDC 登入承載使用者 MCP 能力天花板，各組織實際讀寫權限由每次工具呼叫透過 `scope.Registry.Bind` + `policy.Authorizer` 即時裁決。
+
+### 4.2 當前授權、Scope 再准入與 UOW 不變條件
+
+- **入口與提示順序**：`Trace／Timeout → 有界讀取 → 可信認證（安裝 identity） → Resolve Tenant → Resolve/Bind Scope → Entry Policy → 嚴格解碼與 DTO Validate →（如需）核准檢查 → 頂層 UOW（scope.Admit 再准入）→ 交易內 Permission + ResourcePolicy → 冪等預留/重播 → Work → 確認 Commit`。
+- **禁止猜測組織**：工具參數或請求中若無法唯一決定目標 `ScopeRef`，一律回傳 `SCOPE_REQUIRED`；路由／Header／`_meta`／參數提示彼此衝突時一律回傳 `SCOPE_HINT_CONFLICT`。
+- **委派與撤權**：工具清單（`tools/list`）、直接呼叫（`tools/call`）、核准決定、核准恢復、冪等重播與結果查詢皆獨立重驗當前資格。使用者明確 deny 與祖先 deny 優先；權威離線時 fail-closed。
+- **UOW 邊界**：每個頂層 UOW 均由 Manager 在 callback 前呼叫 [`scope.Admit`](../security/scope/tenant.go) 重驗權威 revision；`Required`、`Nested`、`RequiresNew` 均不得切換 Principal、Tenant 或 ScopeRef。跨租戶／跨組織工作一律先 [`uow.Detach`](../persistence/uow/README.md)（僅脫離舊 UOW，不移交授權）再以新情境重新認證與 `Bind`。子操作失敗標記最近的 Nested 或根 rollback-only，須依 [`uow.RollbackStatus`](../persistence/uow/nested.go) 判定；**只有 Manager 確認根交易提交成功後才可輸出寫入成功**。
+
+### 4.3 `persistence/idempotency.Store` 授權對齊（關鍵實碼修正）
+
+查核 [`persistence/idempotency/store.go`](../persistence/idempotency/store.go) 確認：`Store.Execute` 與 `Store.Query` 均會以傳入的 `operation` 字串直接呼叫 `s.authorize(ctx, operation)`。因此 `aitools` 強制約束：
+
+1. **`IdempotencyOp` 授權映射**：預設 `IdempotencyOp` 必須等於該工具已註冊的 `Permission`；若宿主因命名規範需區分兩者，必須在組裝期透過顯式 `OperationAuthorizer` 將 `IdempotencyOp` 映射回對應工具的當前 `Permission` 檢查，**否則啟動封存失敗**（杜絕執行期意外 403 或授權漏檢）。
+2. **正規化 JSON 指紋**：搭配 `persistence/idempotency.Store` 時，`CommandSpec.Fingerprint` **必須傳入正規化的 JSON 位元組**，內容固定包含 `{tool_name, tool_version, schema_hash, owner, input}`。Runner 原樣交給 `Store.Execute`，由 Store 內部計算 `CanonicalFingerprint`。**禁止傳入已雜湊位元組或空白 `{}`**（避免同 key 不同輸入穿透）。
+3. **中性結果查詢 Port（`ResultReconciler`）**：由於 [`application.IdempotencyExecutor`](../application/runner.go) 僅定義 `Execute`，不具 `Query` 方法，`modules/aitools` 另定義中立的 `ResultReconciler` Port（`Query(ctx, operation, key) (ReconcileResult, error)`），由 `persistence/idempotency.Store` 轉接。對帳時必須於**新的已授權 `ReadOnly` UOW** 內呼叫；只有 `State == "succeeded"` 且成功解保護時才可視為完成，`unknown`、`in_progress`、`expired` 均不得推定已回滾。
+
+---
+
+<a id="s-5"></a>
+
+## 5. 核准工作流、官方三庫持久化與故障矩陣
+
+### 5.1 框架提供官方三庫 `ApprovalStore`（僅 UI 歸應用）
+
+修正舊版「要求應用自寫最複雜的併發儲存」的責任倒置：
+- **框架交付**：
+  1. `aitools.ApprovalStore` 中立 Port。
+  2. `aitools.MemoryApprovalStore` 參考實作（**僅限測試或明示不支援跨程序恢復的單節點情境**；未配置持久化 Store 且宣告需跨節點恢復時，執行前拒絕）。
+  3. **`modules/aitools/database` 官方三庫 Adapter**（PostgreSQL／MySQL／SQLite，遷移 `4950001_aitools_approvals.sql`，PG 啟用 `ENABLE` + `FORCE ROW LEVEL SECURITY` 與 `pangolin_app` role）。
+- **應用／`pangolin-ui` 責任**：核准管理畫面、通知介面與自訂核准人分派規則。
+
+### 5.2 純 Domain 狀態機 + UOW CAS 轉移（避開 `statemachine.Fire` 限制）
+
+不強制透過要求活動 ReadWrite Transactional UOW 的 [`platform/statemachine.Runner.Fire`](../platform/statemachine/statemachine.go) 綁死非交易／記憶體實作。核准狀態規則以**純 Domain 轉換函式** `approval.Transition(current, event, now) (next, error)` 表達（零 DB、零 I/O），再由 `ApprovalService` 於 `ReadWrite` Transactional UOW 內以 `expectedRevision` 樂觀鎖 CAS 寫入，並於同一交易寫入必要 [`platform/audit`](../platform/audit/README.md) 紀錄。
+
+| 現態 | 合法轉移 | 保護條件與並發 fencing |
 |---|---|---|
-| AI-001／AI-A01 | P0 | 純框架、單獨 Decision、MCP Client、Server 的契約消費者分開編譯。缺必要 Port、循環、私有或間接契約越界拒絕。啟動失敗與停機都只清理一次 |
-| AI-002／AI-A02 | P1 | Service 與端點的 Query、Command 分別註冊。DTO 與業務結果一致。兩個請求交錯執行時，資源檢查只看到各自的 DTO 和交易情境。重複鍵、未知欄位、非法 Schema、缺等價 Entry／資源政策拒絕。既有 HTTP Query 拒絕 body |
-| AI-003／AI-A03 | P1 | 列出後撤權、Bind 後改 revision、委派越界、跨租戶同 ID、治理角色讀子層、權威離線。未准入的業務呼叫數為零 |
-| AI-004／AI-A04 | P1 | 驗證各 AuthzTiming、敏感操作雙重檢查、讀取內寫入、Required 失敗、ResourcePolicy 拒絕重播及 Service 自管交易。既有 HTTP 行為不變 |
-| AI-005／AI-A05 | P2 | 明示低風險才可自動寫入。核准與拒絕、取消、過期競爭。工具改版、參數竄改、撤權後不得恢復，雙節點僅一方可認領 |
-| AI-006／AI-A06 | P2 | 同 key 同內容重播，異內容衝突。認領後中斷、Commit 前後失聯、過期及未知結果均用原識別對帳。獨立連線核對業務、Outbox、Audit 及冪等結果 |
-| AI-007／AI-A07 | P3 | HTTP 探索、驗證、分頁、呼叫、核准結果。A、B 同登入可用，移除 A 不影響 B。驗證錯誤受眾、固定 owner 不擴權、DCR 關閉。沿用 OP-A06、OP-A07 |
-| AI-008／AI-A08 | P3 | HTTP 與 stdio 雙向互通。驗缺身分、同名工具、Schema 替換、取消、限制目的地、憑證隔離、錯誤遮罩及程序回收 |
-| AI-009／AI-A09 | P4 | Decision 正常、拒絕、截斷、nullable、非法型別及取消。失敗無有效決策且無業務副作用 |
-| AI-010／AI-A10 | P4 | 兩種壓縮後續接。保存未完成呼叫配對。壓縮失敗保留原版，過期寫回、撤權、換模型及 A→B→A 不混用上下文 |
-| AI-011／AI-A11 | P5 | 多工具中途暫停、重啟、取消與超限。外部等待無活動業務 UOW，完成者不重做，未知者待對帳。串流晚到不寫錯對話 |
-| AI-012／AI-A12 | P6 | 同範本建立兩個 Workspace。覆寫 false、重新啟用、清除、Config／Global 回退、無父企業、權威故障與舊快取。只更新目標實例，不授權、不洩密 |
-| AI-013／AI-A13 | P6 | 持久化 Adapter 在 PostgreSQL、MySQL、SQLite 驗首裝、歷史升級、錯 owner、同 ID、條件更新與回滾。PostgreSQL 另驗應用角色及 FORCE RLS |
-| AI-014／AI-A14 | P6 | 三種 Profile、既有消費者、子模組、文件範例與發布清單一致。確認時鐘可替換、停機、遮罩、未完成工作及移除選配模組的限制 |
+| `Pending` | `Approved` / `Rejected` / `Cancelled` / `Expired` | 核准／拒絕者須具目標 Scope 的核准權（`aitools.approval.decide`）；全部轉移以 `expectedRevision` 條件更新競爭，僅一方成功 |
+| `Approved` | `Executing` / `Expired` / `Invalidated` | 認領前重驗：未過期、工具版本與 `SchemaHash` 未變、參數摘要一致、原發起人與授權來源（如 OAuth `grant_id`／API Key `credential_id`）仍有效且具現行權限；成功寫入唯一 `claim_token` 與新 `revision` 取得一次執行權 |
+| `Executing` | `Succeeded` / `Failed` / `Unknown` | 僅持有對應 `claim_token` 的工作者可寫回終態；逾時、斷線或程序中斷**不得推定回滾**，須轉 `Unknown` 或保持待對帳 |
+| `Unknown` | `Succeeded` / `Failed` | 僅經授權對帳（`ResultReconciler` 查原 `IdempotencyKey` 或人工確認遠端狀態）後更新；無法判定時永久保持 `Unknown`，禁止盲目重送 |
+| `Rejected` / `Cancelled` / `Expired` / `Invalidated` / `Succeeded` / `Failed` | （終態） | 嚴禁再次消耗同一核准；重新申請必須建立新 `ApprovalID` 並保留 `ParentApprovalID` 追溯關聯 |
 
-### 10.1 跨模組不變量與故障判準
+**必備綁定欄位**：`ApprovalID`、`Owner (ScopeRef)`、`Initiator (PrincipalRef)`、`Actor (*PrincipalRef)`（代入情境）、`AuthSourceRef`（非秘密：`method`、`client_id`、`grant_id`、`credential_id`）、`WorkspaceID`、`RunID`、`CallID`、`ToolSource`、`ToolName`、`ToolVersion`、`SchemaHash`、`ArgsDigest`、`EncryptedArgs`（由 `keyring.EnvelopeEncryptor` 以 `tenant|kind|id|approval_id|tool_name` 為 AAD 加密）、`IdempotencyOp`、`IdempotencyKey`、`ExpiresAt`、`DecidedBy`、`DecidedAt`、`DecisionReason`、`ClaimToken`、`Revision`。
 
-擬議契約版本 v1，狀態 Planned。表中第一個模組為維護責任歸屬。相依與適用環境見 §2、§8，失敗與恢復見 §5。P0 將各項對應至工程品質規範 §3.2 的登錄欄位及證據位置。既有缺陷須引用可查紀錄，新增缺陷補上能重現的反例。
+- **低風險自動化守衛**：`AllowAutoApprove == false`（預設）的寫入工具，任何政策層皆**無法**關閉核准；若設定企圖關閉，拒絕並記錄安全事件。未分類或外部 MCP 工具一律不得推定為唯讀。
+- **選配 `platform/jobs` 恢復整合**：背景到期掃描與核准後異步恢復可選配 [`platform/jobs`](../platform/jobs/jobs.go)，透過 `jobs.Job.CredentialID` 與 `AuthSourceRevalidator` 同時重驗執行服務身分與原發起人／委派來源。
 
-| 不變量／主責 | 生效時點與禁止結果 | 獨立判定依據 |
+### 5.3 故障矩陣
+
+| 故障或競爭場景 | 可觀察系統結果 | 恢復與對帳策略 |
 |---|---|---|
-| INV-AI-001 · AITools | 新操作准入並重驗後才可執行，舊清單與委派不能擴權 | AI-A02–AI-A04、AI-A07。以實際業務呼叫次數及 owner 判定 |
-| INV-AI-002 · AITools | 認領以條件更新成功為界，業務成功以根交易提交為界。禁止將兩者混為一次提交 | AI-A05–AI-A06。以競爭勝者數、原操作識別及提交後獨立查詢判定 |
-| INV-AI-003 · Agent | 上下文按原對話版本條件寫回，禁止跨 owner、遺失配對及過期覆寫 | AI-A10–AI-A11。比較兩份歷史、續接輸入、事件順序及實際派送數 |
-| INV-AI-004 · Workspace | 版本更新提交後，過期設定不得放行。父層不能讀取子層內容 | AI-A12–AI-A13。停用快取失效通知後以權威讀取及另一 owner 對照 |
-| INV-AI-005 · MCP | 派送前確認目的地與工具來源。舊認領、重導及同名工具不得改變接收者 | AI-A07–AI-A08。依接收端身分、實際請求數及資源關閉紀錄判定 |
+| 權威離線、撤權、錯 owner | 拒絕執行與讀取結果，業務呼叫數 = 0 | 保持 fail-closed；不得回傳舊快取或已撤權資料 |
+| 雙節點同時認領同一 `Approved` 紀錄 | 僅一方 CAS 成功取得 `claim_token` | 敗方收到衝突並停止；過期工作者憑舊 token 無法覆寫狀態 |
+| 已認領（`Executing`）後程序中斷 | 不因逾時推定未執行 | 恢復流程先以原 `IdempotencyKey` 呼叫 `ResultReconciler`，查無結果仍標 `Unknown` 待對帳 |
+| `Required` 子失敗或必要 `Audit` 寫入失敗 | 所屬交易整筆回滾，絕不回報成功 | 保留原始 cause；失敗安全事件經獨立 `SecurityLog` 寫出 |
+| `UOW_COMMIT_UNKNOWN` | 回傳可識別 `UOW_COMMIT_UNKNOWN`，核准記為 `Unknown` | 授權後以原 `IdempotencyKey` 查新唯讀 UOW；查無紀錄不代表已回滾 |
+| Commit 成功後回應／串流中斷 | 已提交狀態與核准 `Succeeded` 不變 | 以原操作識別查詢結果，嚴禁重做已確認寫入 |
+| 外部 MCP 呼叫回應遺失 | 標記 `Unknown` 待對帳 | 無遠端冪等或查詢保證時**嚴禁自動重送** |
+| 取消、逾時、清理失敗 | 區分主要錯誤與清理錯誤（保留 `errors.Is/As`） | 獨立有界 `context.WithoutCancel` 清理，絕不覆寫已確認提交結果 |
 
-### 10.2 品質與交付
+---
 
-依框架工程品質規範和 `tests/quality/standard.json` 執行 T1–T7。整體手寫 production statement 覆蓋率至少 92%，每個受管 production package 至少 90%，以原始計數判定。納入 Schema 與協定解碼 Fuzz、對抗式負向案例、屏障併發、Linux race、故障注入、真三庫、ArchGuard、獨立消費者、E2E 及 Benchmark 冒煙。
+<a id="s-6"></a>
 
-**證據歸屬**　tenant-only、organization-enabled、replacement contract 分開留存。證據綁定同一提交、工具鏈、依賴版本、Profile、組態與 seed。併發以屏障控制順序，程序中斷以持久狀態核對。既有案例與新案例累積回歸，適用案例跳過不算通過。Windows、Linux 及遠端 CI 依現有程序執行。未有同版完整證據不標 Verified。
+## 6. 雙向 MCP Server／Client、多組織目標解析與傳輸加固
 
-**子模組與文件**　新增 Go 子模組必須納入 `tests/quality/standard.json` 的 `optional_submodules`、各自的建置及 CI、ArchGuard、依賴授權盤點、版本一致性與 release manifest。根目錄的 `./...` 不足以覆蓋巢狀 module。以獨立消費模組確認公開 import 與依賴可用，禁止 production 匯入 examples。同步 README、三語系 Docusaurus、可編譯範例及操作手冊。發行版本與發布動作依現有版本政策另行管理。
+### 6.1 三種 MCP Scope 模式（解決 `ProtectMCP` 單一路徑限制）
 
-### 10.3 建議預設與取捨
+因應 [`modules/oidcserver/mcp.go`](../modules/oidcserver/mcp.go) 強制單一精確資源路徑 `u.Path`，`modules/mcp` Server 顯式支援三種 Scope 模式：
 
-**工具公開與設定**　建議顯式註冊後可供內部 Agent 選用，另行明示才對外 MCP 公開。Workspace 採選配，以便單獨使用 MCP 或 Decision。第 6 節的待核准結果格式同為提案。
+| 模式 | 適用場景 | 目標解析規則 |
+|---|---|---|
+| `ScopeModeTenantOnly`（純租戶部署預設） | 純租戶部署 | 綁定 `{TenantID, "tenant", TenantID}`；拒絕任何非租戶 Scope 提示 |
+| `ScopeModeMultiOrg`（**啟用組織模組時的標準預設**） | 一般使用者以單一 MCP 安裝操作同租戶下 1 個或多個具不同權限的組織 | (1) 若 `Extra["owner"]` 已固定則仍不可逃逸；(2) **租戶級工具**（`AllowedScopeKinds` 含 `"tenant"` 且請求未帶組織目標）：自動呼叫 `scope.Registry.Bind` 綁定已認證使用者的 `{TenantID, "tenant", TenantID}`（滿足如 `ListMyOrganizations` 內部 `actorFromContext` 必須已綁定 Scope 的實碼要求）；(3) **組織／企業級工具**：經 `ScopeSelector` 讀取可信來源：(a) HTTP Header `X-Scope-Kind`／`X-Scope-ID`、(b) MCP `_meta["pangolin/scope"]`、或 (c) **預設啟用的協定層剝離式目標 Scope 參數信封**（於解碼業務 DTO 前由 `modules/mcp` 抽取、驗證並呼叫 `scope.Registry.Bind` 後剝離，不進入業務 DTO，維持「業務 DTO body 不可搬移 owner」原則）；(4) 多來源同時存在但值不同一律回 `SCOPE_HINT_CONFLICT`；缺目標且工具需組織／企業 Scope 時回可行動的 `SCOPE_REQUIRED`（提示先呼叫組織探索工具並指定目標組織），**即使使用者目前僅屬唯一一個組織也不靜默猜測**（避免原組織遭替換為新組織時靜默誤寫，並符合 [實作規範書 §7.10](panGOlin-framework_實作規範書.md#L1134)「沒有選使用者第一個組織的預設」規則；實務上 AI 透過組織探索工具取得清單後，單組織時自動帶入、多組織時依語意指定或詢問使用者，從 1→N 組織零重裝自然銜接） |
+| `ScopeModeFixedOwner` | 僅限少數刻意鎖死單一組織／企業的專用整合或機器人 Client（`Extra["owner"]` 非零），不作為一般多組織使用者的預設 | 強制綁定該固定 `ScopeRef`；若請求另帶不同目標提示一律 `SCOPE_HINT_CONFLICT` 拒絕 |
 
-**供應商與維護成本**　建議使用 [OpenAI Go SDK](https://github.com/openai/openai-go) 和 [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk)，由 panGOlin 維護工具、授權、調度及恢復。這可沿用現有 DI 與 Scope，代價是框架須自行維護狀態轉移、故障處理及供應商轉接。
+> **組織探索與能力查詢工具**：框架不內建也不硬依賴 `modules/organization`。啟用組織模組的宿主可透過 `aitools.RegisterQuery` 註冊兩個標準工具：
+> 1. **組織清單工具**（`AllowedScopeKinds: ["tenant"]`，自動綁定使用者租戶 Scope，內部呼叫 `modules/organization/contracts.Management.ListMyOrganizations`，回傳目前有權存取的組織清單）。
+> 2. **可選的組織有效能力查詢工具**（需綁定指定組織 `ScopeRef`，回傳該使用者在該組織內實際可用且啟用的工具與唯讀／需核准狀態，讓單一 MCP 連線能在 Admin 與 Viewer 組織間精準判斷而不必盲目試誤）。
 
-## 11. 既有驗證結果與適用範圍
+### 6.2 `tools/list`、`tools/call` 與待核准回應契約
 
-**證據界線**　下列是評估階段的既有觀察。計畫修訂只核對規範與原始碼。新增的 HTTP 描述入口、`toolhttp.AsTool`、跨節點恢復、Workspace 儲存及 SDK 完整整合均未交付。第 3 節的 API 為設計示意，不能當成現版可編譯範例。
+- **`tools/list`**：
+  - 在已綁定單一固定組織（`ScopeModeFixedOwner` 或請求已透過 Header 綁定單一組織）時，僅列該組織有效允許且使用者有權列舉的工具。
+  - 在 `ScopeModeMultiOrg` 且尚未預綁固定組織時（標準 MCP Client 連線初始化場景），**列出部署已啟用 Scope Kind 相容、具 `ExposeMCP` 且未標記 `HideWithoutScope: true` 的系統靜態工具**（組織級工具自動由 MCP 層附帶剝離式目標 Scope 信封 Schema），使單一 MCP 連線在 1→N 組織及權限變動下皆可直接運作而無須重連或重裝；**嚴禁**在未綁定特定組織時洩漏任何單一組織私有的 Workspace 覆寫、動態外部工具或業務資料，也不做跨組織資料聯集。
+  - 分頁游標以 HMAC 綁定原 `Principal`、`Tenant`、`ScopeRef` 與目錄／政策版本，過期或異動要求重新列舉。
+- **`tools/call`**：一律重驗當前身分、目標 `ScopeRef`、OAuth 天花板、panGOlin Permission、工具版本與 `ToolPolicy`。即使 `tools/list` 列出了系統靜態寫入工具，在僅具唯讀權限的組織 B 呼叫時仍會於 `scope.Registry.Bind` + `policy.Authorizer` + `ToolPolicyStore` 階段即時拒絕（`PERMISSION_DENIED`），零業務執行且不影響組織 A。若需核准且尚未核准，回傳 MCP `isError=true` 與穩定擴充結構：`code: "APPROVAL_REQUIRED"`、明確「尚未執行」訊息、以及不具授權力的 `approval_id`（不假定所有外部 IDE 皆可自動續接，也不以自動重試輪詢人審）。
+- **錯誤分類**：協定層錯誤（JSON-RPC error）與工具業務錯誤（`isError=true`）分離；僅輸出穩定代碼與安全訊息，絕不回傳 SQL、堆疊、內部 cause、秘密或其他 owner 存在性。成功之結構化輸出須驗證符合宣告的 Output Schema。
 
-**審查依據**　裝配見 `kernel/module/README.md`、`kernel/runtime/root.go` 與 `kernel/runtime/host.go`。HTTP 及交易見 `transport/http/endpoints.go`、`application/runner.go`、`application/authorized.go` 與 `persistence/idempotency/store.go`。授權及繼承見 `security/scope/registry.go`、`security/policy/policy.go`、`modules/oidcserver/mcp.go` 與 `platform/settings/settings.go`。
+### 6.3 HTTP 掛載與 SSE 串流逾時加固（對齊 ADR24／ADR25）
 
-**身分與 Scope**　開發基線為 panGOlin `0.9.0-dev`（`f0f1dba`）。多組織 HTTP 案例使用未固定單一 owner 的使用者授權。原本已限定 owner 的憑證保留其限制。組織清單工具和特定參數名稱均非框架前提。
+- **安全標頭隔離**：依 [ADR24](../docs/adr/ADR24-middleware-and-options.md) §7，將 MCP Streamable HTTP 端點透過 `transport/http.Application.BuildAround` 或獨立群組掛載於通用 `SecurityHeaders` 鏈之外，保留 [`ServerParticipant.Wrap`](../transport/http/server.go) 在最外層與 `oidcserver.ProtectMCP` 的 RFC 9728 探索／Bearer 驗證邊界。
+- **WriteTimeout 防護**：現行生成宿主 [`internal/scaffold/assets/common/internal/app/app.go.tmpl`](../internal/scaffold/assets/common/internal/app/app.go.tmpl) 預設 `http.Server.WriteTimeout: 6 * time.Second`。MCP Streamable HTTP SSE 回應必須在 Handler 內使用標準庫 `http.NewResponseController(w).SetWriteDeadline(...)` 依心跳間隔展延或解除寫入期限（仍保留頂層 `ctx` 取消與 `ServerParticipant` Drain 上限），避免 SSE 連線被預設 6 秒腰斬。
+- **DCR 選配**：沿用 OP-007 預設關閉；DCR 與管理 API 分離，不因啟用 MCP 自動開啟。
 
-**HTTP 整合**　Go 1.27.5、SQLite 3.54.1、MCP Go SDK v1.9.1。既有案例可在倉庫根目錄以以下命令重現。
+### 6.4 Stdio Server 與雙傳輸 Client 安全邊界
 
-```sh
-go -C modules/oidcserver test -count=1 -run '^(TestUC_OP_01_ProviderLifecycle|TestOwnerAcrossNodes)$' .
-```
+- **Stdio Server**：強制 `stdout` 專供 MCP JSON-RPC 訊息，將所有 `slog`／診斷輸出重導向 `stderr`；由宿主顯式注入可信身分與 Scope 解析器，缺少身分時受保護工具拒絕執行。
+- **HTTP Client SSRF 與憑證隔離**：對齊 [`modules/webhook/webhook.go`](../modules/webhook/webhook.go) 的 dial-time 防護，阻擋 loopback、RFC1918、CGNAT、link-local／雲端 metadata、NAT64、保留網段與未授權 HTTP scheme（除非宿主在 `Options` 白名單明確放行本機或私網目的地）；禁用自動跟隨不信任重導（且跨 origin 重導絕不轉送 `Authorization`）；**嚴禁轉送入站使用者的 Bearer Token**，僅使用該目的地專屬憑證參照；限制回應大小與請求逾時。
+- **Stdio Client 子程序隔離**：僅允許啟動宿主設定白名單內的執行檔與固定參數範本（禁止透過 shell 字串拼接）；環境變數採顯式白名單（絕不繼承宿主 DB DSN、金鑰或環境密鑰）；隔離工作目錄；停止或逾時時執行跨平台程序群組回收（Windows Job Object／程序樹終止，Unix process group SIGTERM → SIGKILL）。
+- **外部工具信任邊界**：探索到的外部工具依 `(source_id, remote_tool_name, schema_hash)` 保存可逆本地映射並拒絕衝突。外部描述、Schema 或連線設定改變即失效舊快照，已核准操作不得改指其他工具。外部工具一律標記 `Origin: External`、**不採信遠端 `readOnlyHint` 作為授權或自動核准依據**、預設需核准、遠端回傳內容不得覆蓋本地指令或提升權限，且**禁止自動重新透過本機 MCP Server 對外公開**。
 
-另以暫時的 Go overlay 在同一登入工作階段接入 OIDC、Organization Store、Scope Registry 與記憶體授權資料的 GrantAuthorizer。當時的 overlay 已清除，下列延伸案例未收錄於上述命令。
+---
 
-同一個動態註冊的 Client、同一登入工作階段逐次呼叫測試工具。A、B 成功。未指定組織、非會員的 C 被拒絕。對 A 明確拒絕權限或移除會員資格時，A 失敗而 B 保持成功。重新加入 A 且具有操作權限後可再存取。此測試確認 HTTP 授權接線可行，未驗證完整工具目錄、寫入核准或 stdio。
+<a id="s-7"></a>
 
-**先前驗證**。在 `1cad79b` 以 Go 1.27.4 與 `openai-go/v4 v4.12.0` 搭配模擬回應驗證了 A、B 切換時的請求隔離。尚未驗證實際模型的壓縮效果。
+## 7. 供應商中立 AI 核心、結構化決策、Agent 執行與安全壓縮
+
+### 7.1 `modules/ai` 能力介面與 `ai.Decide[T]`（零 SDK 依賴）
+
+採小型能力介面，透過 constructor 注入；宣告需要的能力未提供時，固定組態於啟動期失敗，動態 Workspace 於儲存／啟用時拒絕，**禁止靜默降級模型或關閉嚴格驗證**。
+
+- **核心能力介面**：`Generator`（單次生成）、`Streamer`（事件串流）、`StructuredGenerator`（嚴格 JSON 結構化輸出）、選配 `Compactor`（上下文壓縮）。
+- **中立 Model IR**：統一 `Message`、`ContentPart`、`ToolCall`、`ToolResult`、`Usage`、`FinishReason`（`stop`／`length`／`refusal`／`tool_calls`／`cancelled`／`incomplete`），不含任何供應商專屬結構。
+- **結構化決策 `NewDecisionSchema[T]` + `ai.Decide[T]`**：啟動期以 `modules/aitools/schema` 編譯並驗證 `T` 的嚴格 Schema（失敗即早阻斷），執行期回傳 `DecisionResult[T]{Value, Usage, FinishReason, ResponseID}`。模型拒絕、截斷（`length`）、不完整、Schema 不符、嚴格解碼失敗或取消時，一律回傳明確錯誤，**絕不把零值 `T` 當作有效決策**。此路徑不依賴 `aitools`、`aiagent`、`mcp` 或資料庫。
+
+### 7.2 `modules/ai/openai` 選配子模組
+
+封裝官方 [OpenAI Go SDK](https://github.com/openai/openai-go)，實作上述能力介面：
+- 以 Responses API 承載生成、串流、工具呼叫與嚴格結構化輸出（顯式區分 omitted 與 `null`）。
+- 支援設定自訂 HTTPS BaseURL（校驗 URL 安全與可選 SSRF 白名單）、組織／專案 ID、金鑰參照、逾時與有界重試（僅限確定未生效的暫態錯誤）。
+- 實作選配 `Compactor`：支援 `context_management` 自動門檻壓縮與應用主動呼叫 `Compact`；同時驗證供應商能力，防止同一版上下文重複觸發壓縮。
+
+### 7.3 `modules/aiagent` 執行迴圈、三層儲存與撤權安全壓縮
+
+**執行迴圈紀律**：
+- 支援純對話模式（免工具服務）與工具模式（統一透過 `aitools` 執行本地與外部 MCP 工具）。
+- 每輪向 `aitools` 重算目前 `(Owner, Principal, Workspace)` 的有效工具集合；模型輸出的工具名稱僅能經本輪快照映射解析，實際呼叫前再次重驗版本、身分、輸入與有效政策。
+- 預設循序執行多筆工具呼叫，逐筆保存 `call_id`、輸入、結果與順序；遇待核准項目即保存進度並暫停於 `WaitingForApproval`。僅在顯式啟用並行時，對可並行的呼叫各開獨立頂層操作（不共用同一 UOW Executor）。
+- 強制正有限上限：最大步數（`MaxSteps`）、最大工具呼叫數（`MaxToolCalls`）、Token 預算、單次工具輸出 bytes、總執行期限。
+
+**三層儲存分離（核心修正）**：
+
+| 儲存 Port | 職責與分區鍵 | 一致性與失效規則 |
+|---|---|---|
+| `ConversationStore` | **供應商中立的可閱讀歷史真源**。鍵：`(Owner, Principal, WorkspaceID/ConfigID, ConversationID)` | 以 `expectedRevision` CAS 更新；**跨輪延續不以 `RunID` 切割對話** |
+| `RunStore` | Run 狀態（`Created → Running → WaitingForApproval | PendingReconciliation | Completed | Failed | Cancelled`）、工具呼叫進度、`claim_token`、用量 | 先落盤可識別呼叫，再執行派送；結果保存後才推進下一輪；無持久化 Store 時拒絕宣告可跨程序恢復 |
+| `ProviderContextStore`（選配） | 供應商專屬上下文視窗／壓縮快照。強制附帶 `(Provider, Model, AuthRevision, PolicyVersion, ContextRevision)` | **撤權安全規則**：壓縮與寫回以 `expectedRevision` CAS 保護，失敗或衝突保留最新成功版，絕不寫入空值或舊結果；未結束工具呼叫與核准紀錄獨立保存，壓縮不得消耗或重做工具；**權限、模型、供應商、憑證或資料政策任一異動時，舊壓縮快照即刻失效**，改由當前仍有權讀取的中立歷史重建，或開啟空白上下文 |
+
+**串流與跨程序通知**：
+- 有界緩衝 `EventSink`（事件含 `RunID`、`Owner ScopeRef`、`Seq`）：涵蓋開始、文字增量、工具選擇與結果、待核准、恢復、壓縮與終態。接收端逐筆重新驗證存取權並依 `Owner` 顯示，防止 A→B 切換時晚到事件串入錯誤對話。
+- `modules/aiagent/http` 提供 SSE 端點（使用 `http.ResponseController` 管理寫入期限，與宿主 `WriteTimeout` 相容）。斷線不代表命令回滾。
+- 跨程序可靠通知一律走版本化 Integration Event + Outbox（不依賴 SSE 或完成回呼）。
+- **零長交易鐵律**：呼叫 LLM、呼叫外部 MCP、等待人工核准期間，**絕不持有** UOW、DB 連線、Rows、Operation DI Scope 或已結束的 HTTP Context。
+
+---
+
+<a id="s-8"></a>
+
+## 8. 可選 Workspace、批次工具政策繼承、三庫資料模型與運維
+
+### 8.1 Workspace 管理邊界
+
+- 程式提供不可變、具穩定識別與 SemVer 的 `Template`。
+- 具目前 owner 管理權的使用者可依範本建立多個 `Workspace`，自訂模型、指令、工具覆寫與外部 MCP 連線設定（密鑰一律僅存受控參照，如 KeyRing／環境／Vault ID）。
+- 獨立註冊四類 Permission：`aiworkspace.use`、`aiworkspace.manage`、`aiworkspace.connections.manage`、`aitools.approval.decide`。**管理權不自動取得他人對話、業務資料或明文密鑰**。
+- 所有更新比對 `revision`；停用 Workspace 後立即阻擋新請求，並在進行中 Run 的下一輪操作與核准恢復時重新判斷；範本或工具升版不自動擴張既有授權。
+
+### 8.2 工具政策解析優先序（修正 `IsLocked` 與鍵爆炸問題）
+
+將**不可覆寫的硬天花板**與**可繼承覆寫值**嚴格分離：
+
+1. **硬天花板（任何層皆不可突破）**：
+   - panGOlin Permission（含顯式 deny 與祖先 deny）
+   - `platform/features`（`Ceiling: true` 之布林／配額上限）
+   - 程式碼宣告之 `Exposure` 邊界
+   - 程式碼宣告之 `AllowAutoApprove == false`（寫入不可被政策關閉核准）
+   - **`platform/settings` Locked Configuration（`Service.IsLocked(key) == true`）**——對齊 [`platform/settings/management.go`](../platform/settings/management.go) 實碼，確保鎖定鍵高於包含 `Workspace` 在內的所有可變層
+2. **粗粒度 AI 開關**（走 `platform/settings`，靜態少數 key）：如 `ai.enabled`、`ai.mcp.enabled`、`ai.tools.default_auto_approve_low_risk`，直接支援 `WithConfiguration`／`WithLockedConfiguration` 與 `Inspect` 解析鏈。
+3. **逐工具細粒度政策**（走專用批次可讀 `ToolPolicyStore`，同時涵蓋靜態與動態外部 MCP 工具，避免靜態 Setting 鍵爆炸與每輪 `2N` 查詢）：每筆工具的 `Enabled` 與 `RequiresApproval` **各欄獨立解析**，由高至低取第一個有效設定值（`false` 為有效覆寫，清除即回復繼承）：
+
+| 優先序 | 來源 | 說明 |
+|---|---|---|
+| 1 | `Workspace` | 僅套用目前 owner 該 Workspace 實例之明示欄位 |
+| 2 | `Current Scope` | `org.organization`、`org.enterprise` 或 `tenant` 只讀自身設定 |
+| 3 | `Parent Enterprise` | 僅隸屬企業的 Organization；經可信 [`settings.Ancestry`](../platform/settings/settings.go) 解析，獨立組織跳過，權威故障 fail-closed |
+| 4 | `Tenant` | 非租戶 Scope 時追加此層 |
+| 5 | `Global` / 未鎖定 `Config` / `Code Default` | 最後回退至程式碼宣告預設值 |
+
+解析失敗或版本無法確認時一律拒絕放行，不得沿用舊快取。`Tenant`、`Enterprise`、`Organization` 仍各自隔離業務資料，政策繼承絕不擴大資料存取範圍。
+
+### 8.3 三庫資料模型與遷移規劃
+
+嚴格遵守框架遷移號 `< 5000000` 區間（接續既有最新 [`4940001_oidc_records.sql`](../modules/oidcserver/database/migrations_postgres/4940001_oidc_records.sql)），採用 Entity-First 與方言中立 Repository（`database.EntityMeta[T]`、`persistence/datafilter`、`database.DialectFromConfig`、`database.Current(ctx)` 感知活動 UOW）：
+
+| 遷移編號 | 擁有套件 | 資料表（PG Schema 例） | 隔離與關鍵約束 |
+|---|---|---|---|
+| `4950001_aitools_approvals.sql` | `modules/aitools/database` | `pangolin_aitools.approvals` | **ScopeAware**；參照中立 `pangolin.resource_scopes(tenant_id, scope_kind, scope_id)`；含 `approval_id`、`initiator`、`auth_source_ref`、`tool_version`、`schema_hash`、`args_digest`、`encrypted_args`、`idempotency_op/key`、`status`、`claim_token`、`revision`、`expires_at` |
+| `4950002_aiagent.sql` | `modules/aiagent/database` | `pangolin_aiagent.conversations`、`messages`、`runs`、`tool_calls`、`provider_contexts` | **ScopeAware**；複合唯一鍵與外鍵含完整 `(tenant_id, scope_kind, scope_id)`；`provider_contexts` 記錄 `(provider, model, auth_revision, policy_version, context_revision)` |
+| `4950003_aiworkspace.sql` | `modules/aiworkspace/database` | `pangolin_aiworkspace.workspaces`、`tool_policies`、`mcp_connections` | **ScopeAware**；`tool_policies` 支援批次依 `(owner, workspace_id, ancestor_chain)` 讀取；`mcp_connections` 僅存密鑰參照與允許目的地設定 |
+
+- **PostgreSQL**：所有業務表啟用 `ENABLE` + `FORCE ROW LEVEL SECURITY`，使用 transaction-local `app.tenant_id` / scope 設定；應用角色不得為 superuser、table owner 或具 `BYPASSRLS`。
+- **MySQL 8.4／SQLite**：於 Repository 查詢、複合唯一鍵與外鍵層精確執行相同 `(tenant_id, scope_kind, scope_id)` 隔離與樂觀鎖 CAS。
+- **不依賴 Organization 私表**：僅參照中立 `pangolin.resource_scopes`；未完成核准／Run 或非 Tenant 資料存在時，阻擋移除模組或降級為 `tenant-only`。
+- **歷史遷移不可變**：既有 `4940001` 以前遷移絕不修改；API 啟動只檢查相容性，不在啟動期自動跑 migration。
+
+### 8.4 可觀測性、遮罩與時鐘紀律
+
+- **稽核**：必要業務稽核與狀態異動同一交易寫入 `platform/audit`；失敗安全事件（越權、SSRF 阻擋、簽章／Schema 拒絕、撤權後恢復）經獨立 `SecurityLog` 寫出。
+- **敏感資料遮罩**：預設遮罩 Prompt、工具參數、密鑰、壓縮項目、遠端錯誤內文與敏感回傳。Metrics 嚴禁使用 `tenant_id`、`org_id`、`principal_id`、`conversation_id`、`run_id` 作為無界標籤。
+- **統一可注入時鐘**：所有新增套件與 2 個巢狀子模組強制注入 Host 的 `clock.Clock`／`clock.TimerClock`（用於核准期限、壓縮保留、退避與排程），禁止直接呼叫 `time.Now`／`time.Sleep` 或 SQL `NOW()`／`CURRENT_TIMESTAMP`，受 `tools/archguard` 5 條時鐘規則自動把關。
+
+---
+
+<a id="s-9"></a>
+
+## 9. 分期交付路線圖（Stage 0 Spike → Stage 1–4）
+
+每個 Stage 均交付可獨立編譯、測試與使用的能力，降低單次整合風險：
+
+| 階段 | 工作包 | 前置相依 | 主責套件／範圍 | 可驗證 Exit Gate（獨立交付價值） |
+|---|---|---|---|---|
+| **Stage 0** | **S0 技術 Spike** | 現行 `072132e` | 隔離工作樹驗證：(1) `oidcserver` `Extra["grant_id"]` + `identity.Pipeline` 橋接；(2) `go-sdk v1.9.1` `_meta`/Header 與 `ResponseController` SSE；(3) `openai-go` Responses 嚴格 Schema + `Compact` 實測；(4) ADR22 VO → JSON Schema | 產出最小可重現驗證紀錄與依賴清單審查草案，消除所有未知 SDK 假設 |
+| **Stage 1** | **WP1 契約與治理定位** + **WP2 工具核心與 Schema** + **WP3 `modules/ai` 與 `openai`** | S0 | 實作規範 §19／里程碑附節、`modules/aitools`、`schema`、`toolhttp`、`modules/ai`、`modules/ai/openai` | **可獨立使用 `aitools` + `toolhttp` + `ai.Decide[T]`**；零改 `transport/http/endpoints.go`；純框架／純 Decision 消費者獨立編譯通過；`toolhttp` 與直接註冊行為一致；`openai-go` 子模組通過 ArchGuard 與授權檢查 |
+| **Stage 2** | **WP4 核准三庫持久化** + **WP5 雙向 MCP** | WP2（MCP Client 可自 WP1 並行） | `modules/aitools/database`（`4950001`）、`modules/oidcserver/mcp.go`（最小加法）、`modules/mcp` | **可獨立部署企業級多組織 MCP Server／Client 與人審核准**；真三庫 + PG `FORCE RLS` 驗證 CAS／`claim_token`／Unknown 對帳；HTTP／stdio 雙向互通、SSRF 與程序群組回收通過 |
+| **Stage 3** | **WP6 多輪 Agent 與安全壓縮** | WP3、WP4（外部工具整合另依 WP5） | `modules/aiagent`、`modules/aiagent/database`（`4950002`）、`modules/aiagent/http` | **可部署完整 AI Agent**；純對話與工具模式皆可組裝；三層儲存分離、撤權／換模型使壓縮快照失效重建、A→B→A 零串頁、外部 I/O 零 UOW 佔用、SSE 與有界停機通過 |
+| **Stage 4** | **WP7 Workspace 與批次政策** + **WP8 全倉累積驗收** | WP1–WP6 | `modules/aiworkspace`、`modules/aiworkspace/database`（`4950003`）、範例、三語系 Docusaurus 文件、`standard.json`／`invariants.json` 登錄 | 三種 Profile（`tenant-only`／`organization-enabled`／`replacement-contract`）、真三庫、T1–T7 門檻與四組獨立消費者皆取得同 commit 完整證據 |
+
+---
+
+<a id="s-10"></a>
+
+## 10. 驗收矩陣、跨模組不變量與倉庫治理對接
+
+### 10.1 需求與驗收案例（`AI-001`–`AI-012`／`AI-A01`–`AI-A12`）
+
+> 比照 [`實作規範書 §18`](panGOlin-framework_實作規範書.md#s-18) OIDC Server 前例，正式落地時擬以增量章節（§19）與里程碑規劃書附節收錄，**不動既有核心 104 需求／602 子測的 [`scripts/release_manifest.py`](../scripts/release_manifest.py) 鎖定範圍**。
+
+| 需求／案例 | 主責 | 可判定刺激與預期結果 |
+|---|---|---|
+| `AI-001`／`AI-A01` | WP1 | 分別編譯四種獨立消費者（純框架、純 Decision、純 MCP Client／Server、完整 Agent）。缺必要 Port、循環、SDK 滲漏、反向依賴 `transport/http` 均拒絕；啟動失敗與停機只清理一次 |
+| `AI-002`／`AI-A02` | WP2 | 同一定義投影 `toolhttp` 與直接註冊 `aitools` 的 Query／Command。交錯執行時各自只見自身 DTO 與交易情境；Query 拒 body；嚴格 JSON 拒空白、`null`、重複鍵、折疊碰撞、未知欄位、尾隨資料；`any`／`map[string]any`／非法遞迴於啟動拒絕；ADR22 VO `JSONSchemaProvider` 正確投影 |
+| `AI-003`／`AI-A03` | WP2 | 列出後撤權、Bind 後改 revision、OAuth `grant_id` 撤銷、委派越界、跨租戶同 ID、企業治理角色讀組織內容、權威離線。未准入業務呼叫數 = 0；既有 `KeyDelegation` 行為不變 |
+| `AI-004`／`AI-A04` | WP2 | 驗證 `ExecutionManaged`（`AuthzTimingBeforeAndInUOW` + 交易內 `ResourcePolicy`）與 `ExecutionSelfManaged`（拒嵌套活動 UOW）。驗證 `IdempotencyOp` ↔ Permission 授權映射、正規化 JSON `Fingerprint`、同鍵重播、異內容 `IDEMPOTENCY_CONFLICT`、撤權後不可重播與 `ResultReconciler` 唯讀對帳 |
+| `AI-005`／`AI-A05` | WP4 | 寫入預設必經核准且不可被政策關閉（除非 `AllowAutoApprove: true`）。`Pending` 核准／拒絕／取消／過期併發競爭僅一方成功；工具改版、`SchemaHash` 變更、參數竄改、撤權或 `grant_id` 失效阻擋執行；雙節點僅一方取得 `claim_token` |
+| `AI-006`／`AI-A06` | WP4 | `Executing` 後中斷、Commit 前後失聯（`UOW_COMMIT_UNKNOWN`）、必要 Audit 失敗、Required 回滾。獨立連線核對核准狀態、業務資料、Audit、Outbox 與冪等表；未知結果絕不盲目重送 |
+| `AI-007`／`AI-A07` | WP5 | `ScopeModeTenantOnly`／`MultiOrg`／`FixedOwner` 三模式搭配 `oidcserver.ProtectMCP` 實測。單一使用者單一 MCP 安裝在 `ScopeModeMultiOrg` 下完整驗證「僅屬組織 A → 新增權限不同的組織 B（A Admin / B Viewer）→ 移除 A 改加入 C」演進全程零重裝、零重登；驗證 `mcp.access` 零值 `Owner`、租戶級 `ListMyOrganizations` 自動綁定 `tenant` Scope、`tools/list` 列出系統靜態工具（含剝離式信封、隱藏 `HideWithoutScope`、不洩漏組織私有覆寫）、剝離信封不污染業務 DTO、在 B 呼叫寫入工具即時拒決且不影響 A、缺目標回 `SCOPE_REQUIRED`（含僅有單一組織時不靜默猜測）、衝突回 `SCOPE_HINT_CONFLICT`、固定 owner 不可逃逸，並沿用 OP-A06／OP-A07 |
+| `AI-008`／`AI-A08` | WP5 | Streamable HTTP 與 stdio 雙向互通。驗 SSE 不受預設 6s `WriteTimeout` 腰斬、stdio `stdout` 零雜訊、執行檔與環境變數白名單、程序群組回收、dial-time SSRF 阻擋私網／metadata、重導不轉送憑證、不轉送入站 Bearer、同名／Schema 異動失效、遠端 `readOnlyHint` 不授權、外部工具不自動轉公開 |
+| `AI-009`／`AI-A09` | WP3 | `ai.Decide[T]` 正常、拒絕、截斷、不完整、nullable 與省略區分、非法型別與取消。失敗均回錯且不回傳有效零值 `T`，零業務副作用 |
+| `AI-010`／`AI-A10` | WP3、WP6 | 自動門檻與顯式 `Compact` 壓縮後續接保留工具呼叫配對；壓縮失敗／衝突寫回保留最新版；撤權、換模型／供應商或憑證異動時舊壓縮快照即失效並由授權中立歷史重建；A→B→A 零混用 |
+| `AI-011`／`AI-A11` | WP6 | 多工具中途暫停、重啟恢復、取消與限額超限。外部 LLM／MCP／人審等待期間活動 UOW／連線數 = 0；已完成工具不重做、未知者待對帳；晚到 SSE 不寫入或顯示於錯誤 Scope |
+| `AI-012`／`AI-A12` | WP7、WP8 | 同範本建立兩個 Workspace。驗證 **`IsLocked` 鎖定鍵不可被 Workspace 覆寫**、逐欄覆寫 `false`／重啟用／清除繼承、無父企業跳過、權威故障 fail-closed、動態外部工具批次政策讀取。真三庫（PG 18.7／MySQL 8.4／SQLite）驗 `4950001`–`4950003` 首裝、升級、PG `FORCE RLS` 與 `pangolin_app`、時鐘替換、遮罩與未完成工作阻擋卸載 |
+
+### 10.2 跨模組不變量（`INV-AI-001`–`INV-AI-006`）
+
+交付時必須正式登錄至 [`tests/quality/invariants.json`](../tests/quality/invariants.json)（對應 `tests/usecases/manifest.json`，由 `scripts/regression_governance.py` 與 `scripts/usecase_evidence.py` 檢核，而非停留於文件表格）：
+
+| 不變量 | 主責 | 生效時點與禁止結果 | 獨立判定依據 |
+|---|---|---|---|
+| `INV-AI-001` | `modules/aitools` | 每次清單、呼叫、恢復、重播與查詢均須通過當前 panGOlin 授權與 OAuth 委派天花板；舊清單／同意／`readOnlyHint` 絕不擴權 | `AI-A02`–`AI-A04`、`AI-A07`（業務呼叫計數 = 0） |
+| `INV-AI-002` | `modules/aitools` | 認領以 `expectedRevision` + `claim_token` CAS 成功為界，業務成功以根 UOW Commit 確認為界；禁止混淆兩者或對 `Unknown` 盲目重送 | `AI-A05`–`AI-A06`（競爭勝者 = 1、獨立連線對帳） |
+| `INV-AI-003` | `modules/aiagent` | `ConversationStore` 為中立真源；`ProviderContextStore` 綁定 `(Provider, Model, AuthRevision, PolicyVersion, ContextRevision)`，異動即失效且禁止跨 owner 或過期覆寫 | `AI-A10`–`AI-A11`（兩份歷史／事件序／派送次數） |
+| `INV-AI-004` | `modules/aiworkspace` | 硬天花板與 `platform/settings.IsLocked` 永遠高於 Workspace；政策版本異動後舊快取不得放行；父層不得讀子層內容 | `AI-A12`（停用失效通知後以權威讀取與異 owner 對照） |
+| `INV-AI-005` | `modules/mcp` | 派送前必須通過 SSRF／白名單／憑證隔離與 `(source, name, schema_hash)` 驗證；重導與同名衝突絕不改變接收者或洩漏入站憑證 | `AI-A07`–`AI-A08`（接收端身分、實際請求數、程序回收） |
+| `INV-AI-006` | `modules/aiagent` / `modules/mcp` | 模型呼叫、外部 MCP 與人審等待期間活動 UOW／DB 連線／Operation Scope 數量必為 0；停機受 `ServerParticipant` 有界排空且不阻塞於待審任務 | `AI-A08`、`AI-A11`（連線池／UOW 觀測計數與 drain 時間） |
+
+### 10.3 倉庫治理與 T1–T7 門檻對接清單
+
+新增 2 個選配 Go 子模組（`modules/ai/openai`、`modules/mcp`）與根模組套件時，必須同步更新並通過以下自動化門檻：
+
+1. **子模組清單同步**：更新 [`tests/quality/standard.json`](../tests/quality/standard.json) 的 `optional_submodules` 與 [`scripts/usecase_evidence.py`](../scripts/usecase_evidence.py) 的 `OPTIONAL`，確保 [`scripts/test_quality_gate.py`](../scripts/test_quality_gate.py) 與 [`scripts/check_release_versions.py`](../scripts/check_release_versions.py) 動態掃描一致。
+2. **依賴與授權審查**：新增的 OpenAI Go SDK、MCP Go SDK 及傳遞依賴須登錄 [`deploy/dependencies.json`](../deploy/dependencies.json) 並通過 `scripts/dependencies.py` 授權白名單審查；`modules/mcp` 的 SDK 版本須與 [`modules/oidcserver/go.mod`](../modules/oidcserver/go.mod) 對齊（`v1.9.1`）。
+3. **ArchGuard 靜態護欄**：通過 `tools/archguard:TestFrameworkRepositorySelfCheck`（含動態探索巢狀子模組與 5 條時鐘紀律規則），並新增 AI／MCP／橋接邊界與 SDK 隔離規則。
+4. **T1–T7 品質門檻**：
+   - **T1**：原始整數 statement coverage 整體 ≥ `92.00%`、每個受管框架 production package（含新套件與 2 個子模組）逐一 ≥ `90.00%`。
+   - **T2**：新增原生 `Fuzz*`（嚴格工具 JSON／重複折疊鍵、Schema 編譯器、MCP frame／遊標編碼、SSRF URL 驗證器）。
+   - **T3**：對抗式安全負測試（撤權後重播／恢復、OAuth 天花板突破、`IsLocked` 繞過、SSRF／重導竊取憑證、stdio 注入、`readOnlyHint` 欺騙）。
+   - **T4**：屏障併發、Linux `-race`、CAS 競爭與故障注入（`UOW_COMMIT_UNKNOWN`、認領後崩潰、壓縮衝突寫回）。
+   - **T5**：真實 PostgreSQL 18.7（含非特權 `pangolin_app` + `FORCE RLS`）、MySQL 8.4 與 SQLite 跨引擎測試。
+   - **T6**：契約／ArchGuard／四組獨立消費者模組編譯／E2E／三語系 Docusaurus 文件與可編譯範例。
+   - **T7**：工具目錄查詢、Schema 驗證與批次政策解析 `Benchmark*` 冒煙測試。
+5. **兩段式發版一致性**：所有巢狀可發布子模組的 tag 與根 `vX.Y.Z` tag 由 `.githooks/pre-push` 與 `scripts/check_release_versions.py` 動態檢查，不需硬編寫腳本名單。
+
+---
+
+<a id="s-11"></a>
+
+## 11. 既有實測基線與未驗證邊界
+
+> **證據界線**：以下保留早期評估階段的歷史觀察，僅作為參考前測，**不構成 `072132e` 現行基線下任何 AI／MCP 新增模組的產品驗收證據**。
+
+- **現行倉庫已驗證相關能力（`072132e`）**：
+  - `modules/oidcserver` 的 HTTP MCP 保護與 DCR 可於子模組執行：`go -C modules/oidcserver test -count=1 -run '^(TestUC_OP_01_ProviderLifecycle|TestOwnerAcrossNodes)$' .`（使用 Go SDK `v1.9.1`，見 [`modules/oidcserver/mcp_test.go`](../modules/oidcserver/mcp_test.go)）。
+  - ADR24 的 `kernel/options`、`transport/http.Application`、`BindService`／`BindHandler` 與 ADR25 的 `StartRootWithVisitor`、`webassets`、`staticfiles`、`views`、HTML Endpoints 已併入 `develop`（`072132e`）。
+- **早期歷史前測（`f0f1dba`／`1cad79b`，未重跑於 `072132e`）**：
+  - `f0f1dba` 曾以暫時 Go overlay（已清除）驗證同一動態註冊 Client 在同一登入工作階段逐次存取組織 A／B、拒絕無目標與非會員 C、撤權 A 不影響 B。未驗證完整工具目錄、寫入核准、OAuth `grant_id` 橋接或 stdio。
+  - `1cad79b` 曾以 `openai-go/v4 v4.12.0` 搭配模擬回應驗證 A／B 切換時的請求隔離，**尚未驗證真實模型的 Responses API 結構化輸出與壓縮行為**。
+- **待 Stage 0 Spike 與 Stage 1–4 實際驗證的缺口**：
+  1. `oidcserver` `Extra["grant_id"]` 最小增量與 `MCPGrantChecker` 跨節點撤銷重驗。
+  2. 多組織單一 MCP 安裝（`tools/list` 靜態工具 + 剝離式目標信封 + 租戶級 `ListMyOrganizations` 工具 + 1→N 組織異質權限切換）與 `oidcserver` `mcp.access` 零值 `Owner` 實測。
+  3. `modules/aitools/schema` 支援 ADR22 Value Object、nullable／omitted 區分與 `openai-go` 嚴格 Schema 互通性。
+  4. Streamable HTTP SSE 搭配 `http.ResponseController` 在宿主 `WriteTimeout` 與 `ServerParticipant` Drain 下的實測行為。
+  5. MCP stdio 跨平台（Windows／Linux）程序群組回收與 `stdout` 零污染驗證。
+  6. 官方三庫（PG／MySQL／SQLite）`4950001`–`4950003` 遷移、PG `FORCE RLS`、CAS 競爭、`UOW_COMMIT_UNKNOWN` 對帳與歷史升級測試。
+  7. 真實 OpenAI 模型線上行為（Structured Outputs 拒絕／截斷、自動與顯式 `Compact` 配對保留）與模擬測試分開存證。

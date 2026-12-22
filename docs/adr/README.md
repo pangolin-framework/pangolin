@@ -35,3 +35,5 @@
 [ADR24 選配 HTTP Middleware 組裝、Root Options 與靜態順序警告](ADR24-middleware-and-options.md)
 
 [ADR25 MVC、Pages、靜態檔、隔離模板與模組 Web 資源](ADR25-mvc-pages-web-resources.md)
+
+[ADR26 AI Agent、工具治理、Workspace 與多組織 MCP](ADR26-ai-agent-tools-and-mcp.md)

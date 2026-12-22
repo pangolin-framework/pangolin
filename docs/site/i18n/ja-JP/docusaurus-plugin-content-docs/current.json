@@ -15,6 +15,7 @@
   "sidebar.manual.category.事件與即時通訊": {"message": "イベントとリアルタイム"},
   "sidebar.manual.category.平台服務": {"message": "プラットフォームサービス"},
   "sidebar.manual.category.業務文件與工作流": {"message": "業務ドキュメントとワークフロー"},
+  "sidebar.manual.category.AI、工具與 MCP": {"message": "AI・ツール・MCP"},
   "sidebar.manual.category.背景工作與維運": {"message": "バックグラウンドジョブと運用"},
   "sidebar.manual.category.參考與疑難排解": {"message": "リファレンスとトラブルシューティング"},
   "sidebar.manual.category.pangolin CLI 參考": {"message": "pangolin CLI リファレンス"}

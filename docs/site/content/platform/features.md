@@ -75,6 +75,12 @@ description: 掌握 panGOlin「權限先於功能」安全鐵律，使用 Settin
 | **Quota** | 取所有候選層的**最小值**（如 Tenant=10、User=50 → 有效配額 `10`） | `Default` 須設為系統允許的最大上限值 |
 | **Enum** | 依 `Options` 陣列由低到高的順序，取**最低等級**（如 `["basic", "pro"]` 中，父層 `basic` 會壓住子層 `pro`） | `Options` 必須依等級「由低至高」排列 |
 
+:::warning[切勿將 `Ceiling: true` 誤用於「領域有效範圍」或「可調管理政策」]
+- **領域有效範圍（Domain know-how）**：例如百分比 `0～100`、TCP Port `0～65535`，應寫在 `settings.Definition.Validate`（或模型 B 的 `FeatureDefinition.Min`／`Max`），**不是** `Ceiling`。
+- **可調管理政策**：例如上傳容量 `50 MiB`、掃描逾時 `120 秒` 是管理員需要能**往上調高也能往下調低**的政策值。若你把 `50 MiB` 或 `120 秒` 寫進 `settings.Definition.Default` 並開啟 `Ceiling: true`，所有租戶都會被永久壓死在 `50 MiB`／`120 秒` 以下，永遠調不上去！這類政策請用一般 `platform/settings`（`Ceiling: false` + `DisallowUserLayer: true` + `Validate` 只驗 `> 0`）或模型 B **`PlanEvaluator`**（`Default < Edition < Tenant` 雙向可調）。
+- **`Ceiling: true` 僅適用於**「下層只准更嚴格、絕不准放寬」且 `Default` 已設為真實系統上限的單調限制（例如布林總開關 `Default: true`、百分比上限 `Default: 100`）。
+:::
+
 ### 範例：定義與評估 Settings-Backed Feature Flags
 
 ```go

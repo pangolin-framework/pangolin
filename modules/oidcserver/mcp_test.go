@@ -54,11 +54,14 @@ func exerciseMCP(t *testing.T, ctx context.Context, cfg op.Config) {
 	type result struct {
 		User string `json:"user"`
 	}
+	var capturedGrant, capturedUser string
 	mcp.AddTool(tools, &mcp.Tool{Name: "whoami"}, func(c context.Context, r *mcp.CallToolRequest, a args) (*mcp.CallToolResult, result, error) {
 		info := auth.TokenInfoFromContext(c)
 		if info == nil || info.UserID == "" {
 			return nil, result{}, errors.New("no principal")
 		}
+		capturedUser = info.UserID
+		capturedGrant, _ = info.Extra["grant_id"].(string)
 		return nil, result{User: info.UserID}, nil
 	})
 	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, &mcp.StreamableHTTPOptions{Stateless: true})
@@ -202,6 +205,18 @@ func exerciseMCP(t *testing.T, ctx context.Context, cfg op.Config) {
 	if reply.IsError || reply.StructuredContent == nil {
 		t.Fatal("missing MCP identity")
 	}
+	if capturedGrant == "" || capturedUser == "" {
+		t.Fatalf("expected grant_id in TokenInfo.Extra, got grant=%q user=%q", capturedGrant, capturedUser)
+	}
+	if err := server.CheckMCPGrant(ctx, cfg.Tenant, clientID, capturedGrant, capturedUser, resource); err != nil {
+		t.Fatalf("expected active grant to pass CheckMCPGrant, got %v", err)
+	}
+	if err := server.CheckMCPGrant(ctx, "wrong-tenant", clientID, capturedGrant, capturedUser, resource); err == nil {
+		t.Fatal("wrong tenant must fail CheckMCPGrant")
+	}
+	if err := server.CheckMCPGrant(ctx, cfg.Tenant, clientID, capturedGrant, "wrong-user", resource); err == nil {
+		t.Fatal("wrong subject must fail CheckMCPGrant")
+	}
 	token := must(must(handler.TokenSource(ctx)).Token())
 	if token.RefreshToken == "" || token.Extra("id_token") != nil {
 		t.Fatal("MCP grant")
@@ -237,6 +252,9 @@ func exerciseMCP(t *testing.T, ctx context.Context, cfg op.Config) {
 	}
 	check("POST", cfg.Issuer+"/token", refresh.Encode(), form, "", 400)
 	check("GET", resource, "", "", pair.Access, 401)
+	if err := server.CheckMCPGrant(ctx, cfg.Tenant, clientID, capturedGrant, capturedUser, resource); err == nil {
+		t.Fatal("revoked grant after refresh replay must fail CheckMCPGrant")
+	}
 	check("POST", register, good, j, "", 201)
 	check("POST", register, good, j, "", 503)
 }

@@ -165,6 +165,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | 選配 Root 強型別啟動 Options | `kernel/options`、`kernel/runtime/root.go` | 實作規範 §2.4、ADR24；零額外依賴、`StartRoot` 封存前物化與深拷貝隔離 |
 | 選配 HTTP Middleware 組裝、DI 綁定與靜態順序警告 | `transport/http`、`tools/archguard`、`cmd/pangolin` | 實作規範 §3.1、§13.1、ADR24；`Application`／`BuildAround`／`BindService`／`BindHandler` 與非阻斷 `CheckMiddlewareOrder` |
 | 選配 Root 單次走訪、MVC、Pages 與模組 Web 資源 | `kernel/runtime`、`kernel/app`、`transport/http/{webassets,staticfiles,views,mvc,pages}` | 實作規範 §2.4、§3.1、§4.3、ADR25；雙分離 Overlay、`os.OpenRoot`、`Settings`／`DevRootsConfig` 與 HTML／Scoped HTML Endpoint |
+| 選配 AI Agent、工具治理、Workspace 與多組織 MCP | `internal/jsonschema`、`modules/ai`、`modules/ai/openai`、`modules/aitools`、`modules/mcp`、`modules/aiagent`、`modules/aiworkspace`、`modules/oidcserver/mcp.go` | ADR26；四層零根相依隔離（`AI_MODULE_ISOLATION`）、Operation-First HTTP 投影、單一安裝多組織 MCP、零持有 UOW 迴圈與硬上限策略解析 |
 | Use Case、Domain、HTTP 與錯誤 | `application`、`domain`、`transport/http`、`kernel/errors` | §1、§3、§4、§5.6 |
 | 工作單元、Repository、SQL、遷移 | `persistence/uow`、中立 `persistence/database`、各引擎 Adapter `persistence/{postgres,mysql,sqlite}`、`persistence/migration` | §5、§8；跨引擎補正見 ADR14 |
 | 身分、Permission、Tenant、Scope | `security/*`、`tenancy` | §7.1–§7.5、§7.7、§7.9–§7.10 |

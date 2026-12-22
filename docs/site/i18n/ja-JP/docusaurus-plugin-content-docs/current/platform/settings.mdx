@@ -86,6 +86,29 @@ Version converged: true
 2. **中立的な Ancestry 注入**：Settings は組織モジュールに密結合しません。組織機能を有効にしたプロジェクトでは、組み立てた `organization.Store` を `settings.New` の `ancestry` 引数に渡すことで現在の親層を照会できます。`tenant-only` プロジェクトでは単に `nil` を渡します。
 3. **入力検証とエラー処理**：`Definition.Validate` が値の形式を検証します。未知のキー、不正な値、信頼された Scope の欠如、または権威ソースの障害に遭遇した場合はすべて明確にエラーを返します。`Resolve` は最終的な `Value`、`Version`、および優先順に並んだ `Candidates`（Features の上限計算で使用）を返します。
 
+### 設定設計の黄金則：ドメイン有効範囲 vs 調整可能な管理ポリシー
+
+`settings.Definition` を設計する際は、**ドメイン知識で決まる本質的な有効値範囲**と**運用で変更しうる管理ポリシー**を明確に分離してください。
+
+| 例 | 分類 | 正しい配置先 | 避けるべき誤用 |
+|---|---|---|---|
+| **パーセント `0〜100`** | ドメイン不変条件（Domain know-how） | `Validate` で `0 <= v <= 100` を検証 | 未検証のまま `-5` や `150` を通す |
+| **TCP Port `0〜65535`** | プロトコル／ドメイン不変条件 | `Validate` で `0 <= v <= 65535` を検証 | 負数や `> 65535` を許可する |
+| **アップロード容量 `50 MiB`** | 調整可能な管理ポリシー | `Default`（50 MiB）＋ `DisallowUserLayer: true`；`Validate` は `> 0` のみ検証 | `Validate` に `<= 50 MiB` を直書き、または `features.Ceiling: true` を誤適用（`Default=50 MiB` で上限が永久に固定される） |
+| **スキャンタイムアウト `120 秒`** | 調整可能な管理ポリシー | `Default`（120）＋ `DisallowUserLayer: true`；`Validate` は `> 0` のみ検証 | `Validate` に `<= 120` を直書き、または `WithLockedConfiguration` / `WithLockedKeys` でロック |
+
+`settings.Definition` フィールド早見表：
+
+| フィールド／オプション | 用途 | 注意点 |
+|---|---|---|
+| `Validate` | ドメイン／プロトコル不変条件のみ（型、形式、`0〜100`、`0〜65535`、`> 0`） | 現在の管理ポリシー上限をハードコードしない |
+| `Default` | 最下位の既定値 | `features.Definition{Ceiling: true}` の裏付けに使う場合は `Default` も交差対象になるため、**システム本来の最大値**（例：`true` や `100`）を設定し、`50 MiB` や `120 秒` を入れない |
+| `Inherit` | `true` のときのみ親層（Enterprise / Tenant / Global / Config）へフォールバック | `false` では User・自スコープ・Default のみ参照 |
+| `DisallowUserLayer` | 組織／テナントの管理ポリシー（アップロード上限・タイムアウト・AI 制御）では **`true` 必須** | `settings.write.user` を持つ一般メンバーの個人上書きを防止。個人設定（テーマ・言語）のみ `false` |
+| `Encrypted` | `(layer, key)` 束縛 AES-256-GCM 暗号化、`Inspect` は `"[REDACTED]"` | 秘密情報（パスワード・トークン）専用 |
+| `WithLockedConfiguration` vs `WithLockedKeys` | 前者は起動 `Config` に固定して書き込み拒否（`ErrLocked`）、後者は現在値を維持したまま実行時変更を凍結 | 調整可能な管理ポリシーには上書き可能な `WithConfiguration` を使う |
+| `ListItemValidator` / `ListItemKey` / `BeforeItemRemove` / `BeforeDelete` | 配列要素のドメイン検証・一意キー・削除保護（`ErrDeleteProtected`） | 参照中のチャネル等の誤削除を防止 |
+
 ---
 
 ## 3. 設定の更新と「キャッシュ通知失敗」はどう扱うのか？

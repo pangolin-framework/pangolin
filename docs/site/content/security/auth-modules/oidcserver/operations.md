@@ -17,7 +17,7 @@ description: 調整 Claims、外部登入、MCP、DCR 與多節點設定，排�
 ## 需要外部登入、MCP 或多節點部署時
 
 - **[外部登入](../oidc.md)**　透過 `AuthenticationProvider` 加入 `upstreamoidc.Method`。上游回呼為 `{issuer}/external/callback`，須完成本機帳號綁定。多節點將 `upstreamoidc.NewStateStore(tenant, manager, store)` 傳入上游的 `Config.StateStore`，每個節點使用自己的 UOW Manager。
-- **MCP 與動態註冊**　兩者預設關閉。以 `Config.MCP` 設定資源網址和 Scope，將探索路徑交給同一 Handler，並用 `ProtectMCP` 保護工具。以 `Config.DCR` 限定公開 Client 的註冊資格、數量和 Scope。註冊、授權及兌碼使用相同的資源網址。
+- **MCP 與動態註冊**　兩者預設關閉。以 `Config.MCP` 設定資源網址和 Scope，將探索路徑交給同一 Handler，並用 `ProtectMCP` 保護工具。以 `Config.DCR` 限定公開 Client 的註冊資格、數量和 Scope。註冊、授權及兌碼使用相同的資源網址。多組織單一安裝 MCP 整合（`TokenBridge` 與 `CheckMCPGrant`）詳見 [多組織單一安裝 MCP 伺服器與客戶端](../../../ai/mcp.md)。
 - **稽核與清理**　設定 `Config.AuditReader` 並授予 `audit.read` 後，可用 `GET audit?action=oidc.login` 查詢登入。`Config.SecurityLog` 可獨立記錄拒絕與重播。以 `Server.RunCleanup` 執行清理，或分批呼叫 `Server.Cleanup`，從空的 `Cursor` 開始，沿用 `Next` 直到 `Next.Kind` 為空。緊急撤鑰時也要處理驗證端的 JWKS 快取。
 
 ## 常見問題

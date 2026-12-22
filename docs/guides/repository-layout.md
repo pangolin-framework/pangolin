@@ -104,3 +104,12 @@ v0.8.0 完成跨模組安全、交易原子性、併發圍欄與防回歸治理�
 - `transport/http/views`（純標準庫）：按入口邏輯路徑隔離的 `html/template` 引擎、`Settings` 與型別化 `Renderer[T]`。
 - `transport/http/html_endpoints.go`、`transport/http/mvc`、`transport/http/pages`：共用流程的 HTML／Scoped HTML Endpoint，以及可掛入 `Application` 群組或獨立 `Build()` 的 MVC／Pages 路由器。
 - `tests/integration/webresources`：真實 SQLite、`idempotency.Store`、`kernel/options`、`Application`、五種獨立選配矩陣與生成腳手架相容性整合測試。
+
+0.9.0-dev 新增選配 AI Agent、工具治理、Workspace 與多組織單一安裝 MCP 模組（詳見 [ADR26](../adr/ADR26-ai-agent-tools-and-mcp.md) 與 [使用指南](ai-agent-tools-and-mcp.md)）：
+- `internal/jsonschema`：零第三方相依的嚴格 JSON Schema 編譯與解碼核心（已納入 `scripts/template_bundle.py`）。
+- `modules/ai` 與嵌套子模組 `modules/ai/openai`：Provider 中立訊息 IR、能力介面、`ai.Decide[T]` 與 OpenAI Responses API 轉接（SDK 型別零外洩）。
+- `modules/aitools`、`modules/aitools/schema`、`modules/aitools/toolhttp` 與 `modules/aitools/database`（`4950001_aitools_approvals.sql`）：Operation-First 工具目錄、雙執行模式、HTTP 單向投影（不改 `transport/http/endpoints.go`）與三方言持久化審批。
+- `modules/mcp`（嵌套子模組）與 `modules/oidcserver/mcp.go`：單一安裝多組織 MCP、`grant_id`／`CheckMCPGrant`、`TokenBridge`、`GrantRevalidator`、SSRF 防護與隔離 Stdio 客戶端。
+- `modules/aiagent`、`modules/aiagent/database`（`4950002_aiagent.sql`）與 `modules/aiagent/http`：零持有 UOW Agent 迴圈、審批暫停／續跑、撤權安全快照與 SSE HTTP 端點。
+- `modules/aiworkspace` 與 `modules/aiworkspace/database`（`4950003_aiworkspace.sql`）：不可變 SemVer 模板、引用式 MCP 連線與硬上限優先的批次策略解析器。
+- `tools/archguard` 與 `tests/usecases/modules/ai`：`AI_MODULE_ISOLATION` 隔離規則與 `TestUC_AI_01`–`06` 端到端用例。

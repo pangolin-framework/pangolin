@@ -75,6 +75,12 @@ description: panGOlin の「権限優先」不変条件を押さえ、Settings �
 | **Quota** | 全候補層の**最小値**を採用（例：Tenant=10、User=50 → `10`） | `Default` には製品として許可する最大クオータを設定してください |
 | **Enum** | `Options` の低→高順に従い**最も低いレベル**を採用（例：`["basic", "pro"]`） | `Options` は必ず低いグレードから高いグレードの順に並べてください |
 
+:::warning[`Ceiling: true` をドメイン有効範囲や調整可能な管理ポリシーに誤用しないこと]
+- **ドメイン有効範囲（Domain know-how）**：パーセント `0〜100` や TCP Port `0〜65535` は `settings.Definition.Validate`（またはモデル B の `FeatureDefinition.Min` / `Max`）で検証し、`Ceiling` には使いません。
+- **調整可能な管理ポリシー**：アップロード容量 `50 MiB` やスキャンタイムアウト `120 秒` は管理者が**上下どちらにも**変更できる必要があります。`50 MiB` や `120 秒` を `settings.Definition.Default` に置いて `Ceiling: true` を付けると、全テナントが永久にその値以下へロックされます。通常の `platform/settings`（`Ceiling: false`・`DisallowUserLayer: true`・`Validate` は `> 0` のみ）またはモデル B の **`PlanEvaluator`**（`Default < Edition < Tenant` で双方向に上書き可能）を使ってください。
+- **`Ceiling: true` の対象**は、「下位層は厳格化のみ可・緩和不可」かつ `Default` が本来の最大値（例：ブール全体スイッチは `true`、パーセント上限は `100`）である単調上限のみです。
+:::
+
 ### サンプル：Settings 連携 Feature Flags の定義と評価
 
 ```go
