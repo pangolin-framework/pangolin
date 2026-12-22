@@ -33,7 +33,6 @@ import (
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	store "github.com/pangolin-framework/pangolin/modules/oidcserver/database"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/identityadapter"
-	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/mysql"
@@ -305,7 +304,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	oa := oauth2.Config{ClientID: "demo", ClientSecret: result.Secret, Endpoint: rp.Endpoint(), RedirectURL: "https://rp.test/cb", Scopes: []string{"openid", "api.read"}}
 	authorize := func() url.Values {
 		v := oauth2.GenerateVerifier()
-		var step ui.View
+		var step op.Interaction
 		ok(json.Unmarshal(req("GET", oa.AuthCodeURL("state", oauth2.S256ChallengeOption(v), oidc.Nonce("nonce")), "", form, "", 200), &step))
 		if step.Step == "login" {
 			login := url.Values{"username": {"demo"}, "password": {"Test-only-3xy!"}, "csrf": {step.CSRF}}
@@ -330,8 +329,10 @@ func exerciseProvider(t *testing.T, engine string) {
 	req("GET", base+"clients", "", j, "admin", 403)
 	deny.Store(false)
 	start := oa.AuthCodeURL("state", oauth2.S256ChallengeOption(oauth2.GenerateVerifier()))
-	page := must(hc.Get(start))
-	var loginView ui.View
+	loginRequest := must(http.NewRequest("GET", start, nil))
+	loginRequest.Header.Set("Accept", "text/html")
+	page := must(hc.Do(loginRequest))
+	var loginView op.Interaction
 	ok(json.NewDecoder(page.Body).Decode(&loginView))
 	page.Body.Close()
 	if page.Header.Get("Content-Type") != "application/json" || loginView.Step != "login" || loginView.CSRF == "" || !loginView.ShowPassword || len(loginView.Providers) != 1 || loginView.Providers[0].Label != "Corporate SSO" {
@@ -521,7 +522,7 @@ func exerciseProvider(t *testing.T, engine string) {
 		t.Fatal("consent withdrawal")
 	}
 	issued = token(authorize(), 200)
-	var logout ui.View
+	var logout op.Interaction
 	foreignLogout := must(hc.Get(iss + "/logout?id_token_hint=" + url.QueryEscape(extPair["id_token"].(string))))
 	foreignPage := string(must(io.ReadAll(foreignLogout.Body)))
 	foreignLogout.Body.Close()
@@ -584,7 +585,7 @@ func exerciseProvider(t *testing.T, engine string) {
 	otp, _, err := identity.GenerateTOTPCode(enrolled.Secret, cfg.Clock.Now())
 	ok(err)
 	codes := must(n.svc.ConfirmTOTP(ctx, tenant, account.ID, otp))
-	var step ui.View
+	var step op.Interaction
 	ok(json.Unmarshal(req("GET", start+"&prompt=login", "", form, "", 200), &step))
 	login := url.Values{"username": {"demo"}, "password": {"Test-only-3xy!"}, "csrf": {step.CSRF}}
 	ok(json.Unmarshal(req("POST", srv.URL+step.Action, login.Encode(), form, "", 200), &step))
@@ -715,7 +716,6 @@ func exerciseProvider(t *testing.T, engine string) {
 		}
 	}
 	for _, mutate := range []func(*op.Config){
-		func(c *op.Config) { c.Brand.Logo = "../bad" },
 		func(c *op.Config) { c.Lifetimes.Code = 3600 },
 		func(c *op.Config) {
 			c.Owners = map[string]op.OwnerPolicy{"demo": {Ref: scope.ScopeRef{TenantID: other, Kind: "org.organization", ID: "x"}}}

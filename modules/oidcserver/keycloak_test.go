@@ -22,7 +22,6 @@ import (
 	upstream "github.com/pangolin-framework/pangolin/modules/identity/oidc"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	store "github.com/pangolin-framework/pangolin/modules/oidcserver/database"
-	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/upstreamoidc"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
@@ -69,7 +68,7 @@ func TestKeycloakAcrossNodes(t *testing.T) {
 	server := nodeFor(true)
 	secret := createRP(t, server, issuer, tenant, "demo", "https://rp.test/cb")
 	cookies := map[string]*http.Cookie{}
-	var v ui.View
+	var v op.Interaction
 	visit := func(target string, form url.Values, want int) string {
 		t.Helper()
 		method := "GET"

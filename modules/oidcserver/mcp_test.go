@@ -22,7 +22,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
-	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 )
 
 func exerciseMCP(t *testing.T, ctx context.Context, cfg op.Config) {
@@ -175,7 +174,7 @@ func exerciseMCP(t *testing.T, ctx context.Context, cfg op.Config) {
 				}
 				return &auth.AuthorizationResult{State: q.Get("state"), Code: q.Get("code"), Iss: q.Get("iss")}, nil
 			}
-			var view ui.View
+			var view op.Interaction
 			if json.Unmarshal(data, &view) != nil || view.Action == "" {
 				return nil, errors.New("missing browser interaction")
 			}

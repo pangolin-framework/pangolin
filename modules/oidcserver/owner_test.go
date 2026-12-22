@@ -10,7 +10,6 @@ import (
 
 	oidc "github.com/coreos/go-oidc/v3/oidc"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
-	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"golang.org/x/oauth2"
@@ -79,7 +78,7 @@ func exerciseOwner(t *testing.T, ctx context.Context, m *membership, db *policy.
 	oa.ClientID = "owned"
 	issue := func() map[string]any {
 		v := oauth2.GenerateVerifier()
-		var step ui.View
+		var step op.Interaction
 		ok(json.Unmarshal(req("GET", oa.AuthCodeURL("state", oauth2.S256ChallengeOption(v)), "", form, "", 200), &step))
 		if step.Step == "login" {
 			body := url.Values{"username": {"demo"}, "password": {"Test-only-3xy!"}, "csrf": {step.CSRF}}

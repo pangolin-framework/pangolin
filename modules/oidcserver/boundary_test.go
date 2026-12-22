@@ -12,7 +12,6 @@ import (
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
-	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
@@ -200,32 +199,6 @@ func TestMalformedCleanupRecords(t *testing.T) {
 	}
 }
 
-type testNavigation struct{ brokenUI }
-
-func (n testNavigation) Continue(target string) ([]byte, error) { return []byte(target), n.err }
-
-func TestBrowserReturnValidation(t *testing.T) {
-	r := httptest.NewRequest("POST", "/authorize/continue", nil)
-	r.Header.Set("Sec-Fetch-Mode", "navigate")
-	for _, target := range []string{"javascript:bad", "//other", "https://a.test/\r\nHeader:"} {
-		out := httptest.NewRecorder()
-		if !browserReturn(out, r, testNavigation{}, target) || out.Code != 503 || strings.Contains(out.Body.String(), target) {
-			t.Fatal("invalid navigation target")
-		}
-	}
-	out := httptest.NewRecorder()
-	if !browserReturn(out, r, testNavigation{}, "https://rp.test/cb?a=1&b=%23") || !strings.Contains(out.Body.String(), "a=1&b=%23") || out.Header().Get("Referrer-Policy") != "no-referrer" {
-		t.Fatal("callback not preserved")
-	}
-	if browserReturn(httptest.NewRecorder(), r, nil, "https://rp.test/cb") {
-		t.Fatal("headless navigation")
-	}
-	out = httptest.NewRecorder()
-	if !browserReturn(out, r, testNavigation{brokenUI{err: errOffline}}, "https://rp.test/cb") || out.Code != 503 {
-		t.Fatal("navigation failure")
-	}
-}
-
 // A host that already authenticates its users need not implement password login.
 type sessionOnly struct{ session Session }
 
@@ -263,31 +236,25 @@ func TestHostSessionWithoutPassword(t *testing.T) {
 	}
 }
 
-type rendererProbe struct{}
-
-func (rendererProbe) Render(_ context.Context, v interactionui.View) ([]byte, error) {
-	return []byte(v.Step), nil
-}
-func (rendererProbe) Stylesheet() string { return "test" }
-
-func TestReplaceableRendererAtLogout(t *testing.T) {
-	a := adapter{Server: &Server{host: "op.test", path: "/t/one", cfg: Config{UI: rendererProbe{}}}}
+func TestHeadlessInteractionOnly(t *testing.T) {
+	a := adapter{Server: &Server{host: "op.test", path: "/t/one"}}
 	req := httptest.NewRequest("GET", "https://op.test/t/one/logout", nil)
 	req.Header.Set("Accept", "text/html")
 	out := httptest.NewRecorder()
-	if err := a.signedOut(out, req, nil); err != nil || out.Body.String() != "signed-out" {
-		t.Fatalf("renderer result %q %v", out.Body.String(), err)
+	if err := a.signedOut(out, req, nil); err != nil || out.Code != http.StatusNoContent || out.Body.Len() != 0 {
+		t.Fatalf("logout returned %d %v", out.Code, err)
 	}
 	out = httptest.NewRecorder()
-	a.ServeHTTP(out, httptest.NewRequest("GET", "https://op.test/t/one/login.css", nil))
-	if out.Body.String() != "test" || out.Header().Get("Content-Type") != "text/css; charset=utf-8" {
-		t.Fatal("stylesheet contract")
+	if _, err := a.writeInteraction(out, Interaction{Step: "login", Action: "/t/one/authorize/id", ShowPassword: true}, "id"); err != nil {
+		t.Fatal(err)
 	}
-	for _, failure := range []error{nil, errOffline} {
-		a := adapter{Server: &Server{cfg: Config{UI: brokenUI{failure}}}}
-		out := httptest.NewRecorder()
-		if a.signedOut(out, req, nil) == nil || out.Body.Len() != 0 {
-			t.Fatal("renderer failure ignored")
+	var data map[string]any
+	if out.Header().Get("Content-Type") != "application/json" || json.Unmarshal(out.Body.Bytes(), &data) != nil || data["step"] != "login" || data["showPassword"] != true || data["csrf"] == nil || data["action"] != "/t/one/authorize/id" || len(out.Result().Cookies()) != 1 {
+		t.Fatal("invalid interaction")
+	}
+	for _, field := range []string{"brand", "style", "logoutError"} {
+		if _, ok := data[field]; ok {
+			t.Fatal("unexpected presentation field", field)
 		}
 	}
 }

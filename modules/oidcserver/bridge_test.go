@@ -22,7 +22,6 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/identity"
 	upstream "github.com/pangolin-framework/pangolin/modules/identity/oidc"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
-	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/upstreamoidc"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -118,7 +117,7 @@ func (b *bridge) exercise(t *testing.T, hc *http.Client, start string, ctx conte
 	t.Helper()
 	client := &http.Client{Transport: hc.Transport, Jar: must(cookiejar.New(nil)), CheckRedirect: hc.CheckRedirect}
 	origin := strings.Split(iss, "/t/")[0]
-	visit := func(target string, form url.Values, want int) (ui.View, string) {
+	visit := func(target string, form url.Values, want int) (op.Interaction, string) {
 		t.Helper()
 		method := "GET"
 		if form != nil {
@@ -136,7 +135,7 @@ func (b *bridge) exercise(t *testing.T, hc *http.Client, start string, ctx conte
 		if res.StatusCode != want || strings.Contains(string(raw), "private-upstream") || strings.Contains(string(raw), "link_ticket") {
 			t.Fatalf("bridge %s status %d want %d", r.URL.Path, res.StatusCode, want)
 		}
-		var v ui.View
+		var v op.Interaction
 		if want == 200 {
 			ok(json.Unmarshal(raw, &v))
 		}

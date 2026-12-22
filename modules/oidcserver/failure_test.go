@@ -11,7 +11,6 @@ import (
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
-	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
 
@@ -146,17 +145,11 @@ func TestStorageFailureIsNotMissing(t *testing.T) {
 	}
 }
 
-type brokenUI struct{ err error }
-
-func (u brokenUI) Render(context.Context, interactionui.View) ([]byte, error) { return nil, u.err }
-
 func TestInteractionFailsClosed(t *testing.T) {
-	for _, e := range []error{nil, errOffline} {
-		a := &adapter{Server: &Server{cfg: Config{UI: brokenUI{e}}}}
-		out := httptest.NewRecorder()
-		if _, err := a.render(out, httptest.NewRequest("GET", "/", nil), interactionui.View{}, "id"); err == nil || a.failure == nil || out.Header().Get("Set-Cookie") != "" {
-			t.Fatal("published a broken page")
-		}
+	a := &adapter{Server: &Server{}}
+	recorder := httptest.NewRecorder()
+	if _, err := a.writeInteraction(recorder, Interaction{Client: strings.Repeat("x", maxResponse)}, "id"); err == nil || a.failure == nil || recorder.Header().Get("Set-Cookie") != "" || recorder.Body.Len() != 0 {
+		t.Fatal("published an oversized interaction")
 	}
 	out := &response{header: make(http.Header)}
 	if _, err := out.Write(make([]byte, maxResponse+1)); err == nil || out.failed == nil || out.body.Len() != 0 {

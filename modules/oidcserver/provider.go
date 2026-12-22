@@ -15,7 +15,6 @@ import (
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	p "github.com/luikyv/go-oidc/pkg/provider"
-	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"golang.org/x/oauth2"
 )
@@ -161,7 +160,6 @@ func (a *adapter) lookup(ctx context.Context, r *http.Request) (string, error) {
 func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) error {
 	a.clients = map[string]Client{}
 	if a.route == "/logout" && r.Form.Get("id_token_hint") == "" && r.Form.Get("post_logout_redirect_uri") != "" {
-		w.logoutError = interactionui.MissingLogoutHint
 		protocolError(w, 400, "invalid_request")
 		return nil
 	}
@@ -247,22 +245,6 @@ func (a *adapter) handle(ctx context.Context, w *response, r *http.Request) erro
 	}
 	options := []p.Option{
 		p.WithClaims(supported...), p.WithUserInfoClaims(a.userInfoClaims),
-		p.WithErrorHandler(func(_ context.Context, err error) {
-			if a.route != "/logout" || r.Form.Get("id_token_hint") == "" {
-				return
-			}
-			var oe g.Error
-			if !errors.As(err, &oe) || oe.Code != g.ErrorCodeInvalidRequest {
-				return
-			}
-			// The pinned provider verifies the hint before the redirect URI.
-			// Never reflect a URL, hint or the provider's diagnostic into HTML.
-			if cause := oe.Unwrap(); cause != nil && cause.Error() == "post_logout_redirect_uri is not registered for the client" {
-				w.logoutError = interactionui.InvalidLogoutRedirect
-			} else {
-				w.logoutError = interactionui.InvalidLogoutHint
-			}
-		}),
 		p.WithAuthSessionLifetime(ttl.Interaction), p.WithIDTokenLifetime(ttl.ID),
 		p.WithTokenOptions(func(context.Context, *g.Grant, *g.Client) g.TokenOptions {
 			return g.NewJWTTokenOptions(g.SigAlgRS256, ttl.Access)

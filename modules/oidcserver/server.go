@@ -19,7 +19,6 @@ import (
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
-	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -56,7 +55,6 @@ type Config struct {
 	ACR                                                    ACRProvider
 	UserInfo                                               UserInfoClaimsProvider
 	Owners                                                 map[string]OwnerPolicy
-	Brand                                                  interactionui.Brand
 	Lifetimes                                              Lifetimes
 	AuditReader                                            AuditReader
 	DCR                                                    *DCRConfig
@@ -78,7 +76,6 @@ type Config struct {
 	SecurityLog interface {
 		Write(context.Context, audit.Record) error
 	}
-	UI        interactionui.InteractionUI
 	Authorize func(context.Context, Access) error
 	// Append must enqueue, never publish directly. It runs in the same UOW.
 	Append func(context.Context, audit.Record) error
@@ -106,10 +103,6 @@ func New(ctx context.Context, c Config) (*Server, error) {
 	u, e := url.Parse(c.Issuer)
 	if e != nil || !identifier.MatchString(c.Tenant) || !validIssuer(c.Issuer) || c.Issuer != "https://"+u.Host+"/t/"+c.Tenant || c.Product == "" || c.Clock == nil || c.Keys == nil || c.Identity == nil || c.UOW == nil || c.Store == nil || c.Audit == nil || c.Authorize == nil || !validAudiences(c.UserAudience, c.ServiceAudience) {
 		return nil, invalid
-	}
-	c.Brand, e = c.Brand.Normalize()
-	if e != nil {
-		return nil, e
 	}
 	if e := c.Lifetimes.normalize(); e != nil {
 		return nil, e
@@ -178,11 +171,10 @@ func save(ctx context.Context, db Store, kind, id string, rev int64, v any) erro
 const maxResponse = 1 << 20
 
 type response struct {
-	logoutError interactionui.LogoutError
-	header      http.Header
-	status      int
-	body        bytes.Buffer
-	failed      error
+	header http.Header
+	status int
+	body   bytes.Buffer
+	failed error
 }
 
 func (w *response) Header() http.Header { return w.header }
@@ -256,16 +248,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, s.path)
-	if path == "/login.css" && r.Method == "GET" {
-		style, ok := s.cfg.UI.(interactionui.StylesheetProvider)
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		_, _ = io.WriteString(w, style.Stylesheet())
-		return
-	}
 	if path == "/register" {
 		if _, ok := uow.Current(r.Context()); ok {
 			unavailable(w)
@@ -438,26 +420,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route == "/.well-known/openid-configuration" && out.status == 200 {
 		if e = s.discovery(out); e != nil {
 			unavailable(w)
-			return
-		}
-	}
-	if (route == "/authorize" || route == "/authorize/" || route == "/logout/" || route == "/logout") && (out.status == http.StatusBadRequest || out.status == http.StatusForbidden) && s.cfg.UI != nil && strings.Contains(r.Header.Get("Accept"), "text/html") {
-		body, err := s.cfg.UI.Render(r.Context(), interactionui.View{Product: s.cfg.Product, Brand: s.cfg.Brand, Step: "error", LogoutError: out.logoutError, Action: s.path + "/", Style: s.path + "/login.css"})
-		if err != nil || len(body) == 0 || len(body) > maxResponse {
-			unavailable(w)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
-		w.WriteHeader(out.status)
-		_, _ = w.Write(body)
-		return
-	}
-	if _, hasNav := s.cfg.UI.(interactionui.Navigator); hasNav && (route == "/authorize/" || route == "/logout/") && out.status == http.StatusSeeOther && out.header.Get("Location") != "" && r.Header.Get("Sec-Fetch-Mode") == "navigate" {
-		for _, v := range out.header.Values("Set-Cookie") {
-			w.Header().Add("Set-Cookie", v)
-		}
-		if browserReturn(w, r, s.cfg.UI, out.header.Get("Location")) {
 			return
 		}
 	}

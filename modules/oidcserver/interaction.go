@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
-	"github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
 	"golang.org/x/oauth2"
 )
 
@@ -33,63 +32,48 @@ func validProof(r *http.Request, id, proof string) bool {
 	return r.Method == "POST" && submitted != "" && subtle.ConstantTimeCompare([]byte(proof), []byte(digest(cookie(r, id)+"."+submitted))) == 1
 }
 
-func (a *adapter) render(w http.ResponseWriter, r *http.Request, v interactionui.View, id string) (string, error) {
-	browser := oauth2.GenerateVerifier()
-	v.Product = a.cfg.Product
-	v.Brand = a.cfg.Brand
-	v.Style = a.path + "/login.css"
-	v.CSRF = oauth2.GenerateVerifier()
-	proof := digest(browser + "." + v.CSRF)
-	var body []byte
-	var e error
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	if a.cfg.UI == nil || r.Header.Get("Accept") == "application/json" {
-		w.Header().Set("Content-Type", "application/json")
-		body, e = json.Marshal(v)
-	} else {
-		// Native forms need the origin on the next same-origin POST.
-		w.Header().Set("Referrer-Policy", "strict-origin")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		body, e = a.cfg.UI.Render(r.Context(), v)
-	}
-	if e != nil {
-		return "", a.fail(e)
-	}
-	if len(body) == 0 || len(body) > maxResponse {
-		return "", a.fail(invalid)
-	}
-	a.cookie(w, id, browser, a.cfg.Lifetimes.Interaction)
-	_, e = w.Write(body)
-	return proof, a.fail(e)
+// LoginProvider identifies a login method available for this request.
+type LoginProvider struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
 }
 
-// Browsers apply form-action to redirects too. End a same-origin form
-// submission before navigating to the validated RP or external provider.
-func browserReturn(w http.ResponseWriter, r *http.Request, ui interactionui.InteractionUI, target string) bool {
-	if r.Method != "POST" || r.Header.Get("Sec-Fetch-Mode") != "navigate" || target == "" {
-		return false
+// Interaction describes a pending authorization or logout step. Submit the
+// single-use CSRF proof to Action with the cookies from the same user agent.
+type Interaction struct {
+	InvalidFactor   bool            `json:"invalidFactor,omitempty"`
+	IncludeTenantID bool            `json:"includeTenantID,omitempty"`
+	UserInfoClaims  []string        `json:"userInfoClaims,omitempty"`
+	Owner           string          `json:"owner,omitempty"`
+	RedirectHost    string          `json:"redirectHost,omitempty"`
+	Resource        string          `json:"resource,omitempty"`
+	Account         string          `json:"account,omitempty"`
+	ShowPassword    bool            `json:"showPassword,omitempty"`
+	Providers       []LoginProvider `json:"providers,omitempty"`
+	Step            string          `json:"step"`
+	Product         string          `json:"product"`
+	Client          string          `json:"client,omitempty"`
+	Scopes          string          `json:"scopes,omitempty"`
+	Action          string          `json:"action"`
+	CSRF            string          `json:"csrf"`
+}
+
+func (a *adapter) writeInteraction(w http.ResponseWriter, v Interaction, id string) (string, error) {
+	browser := oauth2.GenerateVerifier()
+	v.Product = a.cfg.Product
+	v.CSRF = oauth2.GenerateVerifier()
+	body, err := json.Marshal(v)
+	if err != nil {
+		return "", a.fail(err)
 	}
-	if !validRedirect(target) && !loopback(target) {
-		unavailable(w)
-		return true
+	if len(body) > maxResponse {
+		return "", a.fail(invalid)
 	}
-	nav, ok := ui.(interactionui.Navigator)
-	if !ok {
-		return false
-	}
-	body, err := nav.Continue(target)
-	if err != nil || len(body) == 0 || len(body) > maxResponse {
-		unavailable(w)
-		return true
-	}
-	h := w.Header()
-	h.Del("Location")
-	h.Del("Content-Length")
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
-	h.Set("Referrer-Policy", "no-referrer")
-	_, _ = w.Write(body)
-	return true
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+	a.cookie(w, id, browser, a.cfg.Lifetimes.Interaction)
+	_, err = w.Write(body)
+	return digest(browser + "." + v.CSRF), a.fail(err)
 }
 
 func rejected() (g.Status, error) {
@@ -106,7 +90,7 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 	var accountName string
 	var invalidFactor bool
 	show := func(step string) (g.Status, error) {
-		view := interactionui.View{Step: step, Action: a.path + "/authorize/" + x.ID, Client: client.Name, Scopes: x.Scopes}
+		view := Interaction{Step: step, Action: a.path + "/authorize/" + x.ID, Client: client.Name, Scopes: x.Scopes}
 		if step == "mfa" {
 			view.Action += "/mfa"
 			view.InvalidFactor = invalidFactor
@@ -131,14 +115,14 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			view.ShowPassword = methods.Password != nil || methods.MFA != nil
 			for _, id := range slices.Sorted(maps.Keys(methods.External)) {
 				if a.cfg.Authorize(c, Access{Action: "login.external", Resource: id, ClientID: x.ClientID, Scopes: x.Scopes}) == nil {
-					view.Providers = append(view.Providers, interactionui.Provider{ID: id, Label: methods.External[id].Label})
+					view.Providers = append(view.Providers, LoginProvider{ID: id, Label: methods.External[id].Label})
 				}
 			}
 			if !view.ShowPassword && len(view.Providers) == 0 {
 				return rejected()
 			}
 		}
-		proof, e := a.render(w, r, view, x.ID)
+		proof, e := a.writeInteraction(w, view, x.ID)
 		if e != nil {
 			return g.StatusFailure, e
 		}
@@ -344,7 +328,7 @@ func (a *adapter) logout(w http.ResponseWriter, r *http.Request, l *g.LogoutSess
 		return rejected()
 	}
 	if l.StepID == "" {
-		proof, e := a.render(w, r, interactionui.View{Step: "logout", Action: a.path + "/logout/" + l.ID}, l.ID)
+		proof, e := a.writeInteraction(w, Interaction{Step: "logout", Action: a.path + "/logout/" + l.ID}, l.ID)
 		if e != nil {
 			return g.StatusFailure, e
 		}
@@ -366,20 +350,7 @@ func (a *adapter) logout(w http.ResponseWriter, r *http.Request, l *g.LogoutSess
 	return g.StatusSuccess, nil
 }
 
-func (a *adapter) signedOut(w http.ResponseWriter, r *http.Request, _ *g.LogoutSession) error {
-	if a.cfg.UI == nil || !strings.Contains(r.Header.Get("Accept"), "text/html") {
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	}
-	page, err := a.cfg.UI.Render(r.Context(), interactionui.View{Product: a.cfg.Product, Brand: a.cfg.Brand, Action: a.path + "/", Style: a.path + "/login.css", Step: "signed-out"})
-	if err != nil {
-		return a.fail(err)
-	}
-	if len(page) == 0 || len(page) > maxResponse {
-		return a.fail(invalid)
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
-	_, err = w.Write(page)
-	return a.fail(err)
+func (a *adapter) signedOut(w http.ResponseWriter, _ *http.Request, _ *g.LogoutSession) error {
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }

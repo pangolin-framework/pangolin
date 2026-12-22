@@ -2,6 +2,13 @@
 
 第一階段從 `408ff91` 開始，提交於 `codex/oidc-provider-assessment` 的 `551c01e9`。第二階段使用該提交上的本機工作樹。下方分別記錄各階段的適用範圍。[技術驗證](oidcserver-feasibility.md)的原型結果不計入產品測試。
 
+## Headless 互動與宿主範例
+
+在 `52bcd32` 的工作樹移除 OIDC Server 的呈現契約。以下舊紀錄中的 UI 與 DI 組裝僅適用於當時版本。
+
+- 在框架根目錄執行 `go -C modules/oidcserver test -count=1 -v ./...` 與 `go -C modules/oidcserver vet ./...` 通過。含 SQLite 與要求 HTML 仍回傳 JSON 的案例。本次未配置 PostgreSQL、MySQL 及 Keycloak，兩個外部整合測試跳過。
+- 依[服務掛載](../site/content/security/auth-modules/oidcserver/host.md)及[最小登入 UI](../site/content/security/auth-modules/oidcserver/login.md)將文件中的 `login.go` 加入宿主，三語範例均可編譯。以同一宿主執行[快速開始](../site/content/security/auth-modules/oidcserver/quickstart.md)的命令列流程，完成換碼並比對 UserInfo 的 `sub`。Chrome 停用 JavaScript，以新登入分別同意與拒絕，核對回呼的授權碼及 `access_denied`。此瀏覽器實測未涵蓋 MFA 與外部登入。
+
 ## MFA 調整後的後端補驗
 
 在 `codex/oidc-provider-assessment` 的 `91986a3` 工作樹，以 Windows Go 1.27.5 補驗下列項目。

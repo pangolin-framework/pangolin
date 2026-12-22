@@ -193,10 +193,10 @@
 
 ### pangolin-ui 管理後台
 
-**Planned。** OIDC Server 提供版本化管理 API。登入、MFA、同意、登出與錯誤頁實作已移至獨立的 `pangolin-ui/modules/oidcserver`。管理後台 UI 另行排程，首版建置、安裝及驗收均不依賴前端資產。
+**Planned。** OIDC Server 提供版本化管理 API。登入、MFA、同意和登出透過 Headless API 續行。管理後台 UI 另行排程，首版建置、安裝及驗收均不依賴前端資產。
 
 - **功能範圍**涵蓋 OIDC 總覽、Client 與密鑰、Scope／Audience、Claims、同意與授權、Session、Issuer／公鑰及稽核。Vue 3 專案可容納其他模組的管理頁面。
-- **整合方式**採獨立 Git 倉庫與版本，不使用 Git Submodule。框架透過 `AdminUI` DI 契約支援整套替換，保留僅啟用管理 API 的部署方式。
+- **整合方式**採獨立 Git 倉庫與版本，不使用 Git Submodule。管理後台由獨立專案消費版本化管理 API。框架不註冊 UI 契約或掛載前端資產。
 - **交付驗收**涵蓋跨倉庫 CI、Release 成品校驗、UI 端 `go:embed` 封裝、乾淨環境 `go get` 安裝及內建與替換後台的瀏覽器測試。
 
 詳細設計見 [OIDC Server 模組規劃書](design/panGOlin-framework_OIDC%20Server%20模組規劃書.md) §4.2–§4.3、§8。[本機驗證紀錄](docs/evidence/oidcserver-feasibility.md)保留原型結果，目標倉庫的 Actions 與 Release 流程待建庫後驗證。

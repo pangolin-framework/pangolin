@@ -77,9 +77,6 @@ func (s *Server) beginExternal(ctx context.Context, w http.ResponseWriter, r *ht
 		unavailable(w)
 		return
 	}
-	if browserReturn(w, r, s.cfg.UI, target) {
-		return
-	}
 	w.Header().Set("Location", target)
 	w.WriteHeader(http.StatusSeeOther)
 }

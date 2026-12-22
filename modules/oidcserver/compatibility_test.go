@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
-	ui "github.com/pangolin-framework/pangolin/modules/oidcserver/interactionui"
+
 	"golang.org/x/oauth2"
 )
 
@@ -80,7 +80,7 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 	postSecret := result.Secret
 	server := first
 	jar := map[string]*http.Cookie{}
-	var view ui.View
+	var view op.Interaction
 	visit := func(target string, f url.Values, auth string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		method := "GET"
@@ -106,7 +106,7 @@ func checkCompatibility(t *testing.T, a, b op.Config, rejoin func()) {
 			jar[c.Name] = c
 		}
 		if status == 200 {
-			view = ui.View{}
+			view = op.Interaction{}
 			ok(json.Unmarshal(w.Body.Bytes(), &view))
 		}
 		return w
