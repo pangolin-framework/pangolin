@@ -35,12 +35,15 @@ var builtinDefaults = map[string]string{
 }
 
 type runOptions struct {
-	roots         []any
-	sources       []config.Source
-	startupChecks []func(context.Context, module.Runtime) error
-	participants  []runtime.Participant
-	clock         clock.Clock
-	onReady       []func()
+	roots          []any
+	sources        []config.Source
+	startupChecks  []func(context.Context, module.Runtime) error
+	participants   []runtime.Participant
+	clock          clock.Clock
+	onReady        []func()
+	rootVisitor    runtime.RootVisitor
+	hasRootVisitor bool
+	optionErr      error
 }
 
 type RunOption func(*runOptions)
@@ -74,6 +77,27 @@ func Participants(participants ...runtime.Participant) RunOption {
 // registered by kernel/runtime for the application composition.
 func WithClock(clk clock.Clock) RunOption {
 	return func(o *runOptions) { o.clock = clk }
+}
+
+// WithRootVisitor registers a single-pass RootVisitor executed once per module
+// in topological order after options materialization and DI seal, and before
+// StartupChecks. It may only be configured once with a non-nil callback.
+func WithRootVisitor(visit runtime.RootVisitor) RunOption {
+	return func(o *runOptions) {
+		if o.optionErr != nil {
+			return
+		}
+		if visit == nil {
+			o.optionErr = errors.New("root visitor is required")
+			return
+		}
+		if o.hasRootVisitor {
+			o.optionErr = errors.New("root visitor may only be configured once")
+			return
+		}
+		o.rootVisitor = visit
+		o.hasRootVisitor = true
+	}
 }
 
 // OnReady registers callbacks invoked synchronously right after the runtime
@@ -125,6 +149,9 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 			opt(&o)
 		}
 	}
+	if o.optionErr != nil {
+		return o.optionErr
+	}
 	defaults, sources := mergedDefaults(o.sources)
 	sources = append(sources, config.Source{Name: "defaults", Values: defaults})
 	host, err := runtime.New(runtime.Options{
@@ -136,7 +163,13 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 	if err != nil {
 		return err
 	}
-	if err = runtime.StartRoot(ctx, host, append([]any{root}, o.roots...)...); err != nil {
+	allRoots := append([]any{root}, o.roots...)
+	if o.rootVisitor != nil {
+		err = runtime.StartRootWithVisitor(ctx, host, o.rootVisitor, allRoots...)
+	} else {
+		err = runtime.StartRoot(ctx, host, allRoots...)
+	}
+	if err != nil {
 		return err
 	}
 	for _, fn := range o.onReady {
