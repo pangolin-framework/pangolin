@@ -17,7 +17,7 @@ description: クレーム、外部ログイン、MCP、DCR、複数ノードの�
 ## 外部ログイン、MCP と運用
 
 - [外部ログイン](../oidc.md)では `AuthenticationProvider` で `upstreamoidc.Method` を追加し、`{issuer}/external/callback` を登録してローカルアカウントと連携します。複数ノードでは上流の `Config.StateStore` に `upstreamoidc.NewStateStore(tenant, manager, store)` を渡し、ノードごとに UOW Manager を用意します。
-- MCP と DCR は個別に有効化します。`Config.MCP` にリソースとスコープを設定し、同じ Handler に探索リクエストを渡して `ProtectMCP` でツールを保護します。`Config.DCR` で登録条件、件数、スコープを制限します。登録、認可、交換のリソース URL は統一します。
+- MCP と DCR は個別に有効化します。`Config.MCP` にリソースとスコープを設定し、同じ Handler に探索リクエストを渡して `ProtectMCP` でツールを保護します。`Config.DCR` で登録条件、件数、スコープを制限します。登録、認可、交換のリソース URL は統一します。`TokenBridge` と `CheckMCPGrant` を使ったマルチ組織 MCP 連携は [マルチ組織単一インストール MCP サーバー＆クライアント](../../../ai/mcp.md) を参照してください。
 - `GET audit?action=oidc.login` には `Config.AuditReader` と `audit.read` が必要です。拒否や再利用は `Config.SecurityLog` に記録します。`Server.RunCleanup` を使用するか、空の `Cursor` から `Server.Cleanup` を呼び、`Next.Kind` が空になるまで `Next` を渡します。緊急の鍵失効では検証側の JWKS キャッシュも無効にします。
 
 ## トラブルシューティング

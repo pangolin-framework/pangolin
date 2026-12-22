@@ -17,7 +17,7 @@ Use the `0.9.0-dev` source tree. The OIDC Server Go submodule has no published r
 ## External providers, MCP and operations
 
 - For [external sign-in](../oidc.md), add `upstreamoidc.Method` through `AuthenticationProvider`, register `{issuer}/external/callback` and link local accounts. For multiple nodes set upstream `Config.StateStore` to `upstreamoidc.NewStateStore(tenant, manager, store)`. Each node owns its UOW manager.
-- MCP and DCR are independently opt-in. Set resource and scopes on `Config.MCP`, route discovery to the same handler and wrap tools with `ProtectMCP`. Limit admission, capacity and scopes in `Config.DCR`. Keep the resource URL identical across registration, authorization and exchange.
+- MCP and DCR are independently opt-in. Set resource and scopes on `Config.MCP`, route discovery to the same handler and wrap tools with `ProtectMCP`. Limit admission, capacity and scopes in `Config.DCR`. Keep the resource URL identical across registration, authorization and exchange. See [Multi-Org Single-Install MCP Server & Client](../../../ai/mcp.md) for `TokenBridge` and `CheckMCPGrant` integration.
 - For `GET audit?action=oidc.login` configure `Config.AuditReader` and grant `audit.read`. Use `Config.SecurityLog` for denials and replays. Run `Server.RunCleanup` or call `Server.Cleanup` with an empty `Cursor` and follow `Next` until `Next.Kind` is empty. Invalidate verifier JWKS caches when revoking a key urgently.
 
 ## Troubleshooting
