@@ -1,5 +1,6 @@
 ---
 title: 管理 Enterprise 與 Organization（組織治理）
+sidebar_label: 企業與組織治理
 description: 深入了解可選 modules/organization 模組的組裝相依、成員與生命週期規則、Ownerless 復原流程、HTTP 管理路由，以及如何無痛替換持久化 Provider。
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: Aggregate Root と整合性の境界
-sidebar_label: Aggregate Root（集約ルート）
+sidebar_label: 集約ルート
 description: 注文が明細、合計冊数、確定状態を管理する仕組みと、集約ルート単位の Repository を設計します。
 ---
 

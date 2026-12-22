@@ -1,10 +1,13 @@
 ---
-title: Webhooks 與分享碼（Share Links）
-description: 租戶對外 Webhook 訂閱、Standard Webhooks 雙密鑰輪替與 SSRF 防護；資源受限分享碼、原子次數上限與即時撤銷。
+title: Outbound Webhooks（對外事件通知）
+sidebar_label: Outbound Webhooks
+description: 租戶對外 Webhook 訂閱、Standard Webhooks 雙密鑰輪替、撥號層 SSRF 防護與單交易租約熔斷。
 ---
 
+> **相關頁面**：受限資源分享碼（`modules/sharelink`）已獨立移至 **[受限分享碼](../security/share-links.md)**。
+
 :::tip[New in v0.4.0]
-`v0.4.0` 新增 `modules/webhook`（遷移 `4700006_webhook.sql`）與 `modules/sharelink`（遷移 `4700007_sharelink.sql`），完整支援 PostgreSQL（含 `FORCE RLS`）、MySQL 8.4 與 SQLite。
+`v0.4.0` 新增 `modules/webhook`（遷移 `4700006_webhook.sql`），完整支援 PostgreSQL（含 `FORCE RLS`）、MySQL 8.4 與 SQLite。
 :::
 
 ## Outbound Webhooks（`modules/webhook`）
@@ -38,32 +41,6 @@ func rotate(ctx context.Context, svc *webhook.Service, subID string) (string, er
 }
 ```
 
-## 受限分享碼（`modules/sharelink`）
+## 下一步
 
-擁有者對單筆資源發放受限分享碼（綁定 `(TenantID, ScopeKind, ScopeID, ResourceType, ResourceID, AllowedActions)`）：
-
-- **絕不存明文**：資料庫僅保存 SHA-256 雜湊（`TokenHash`），原始 Token 只在建立當下回傳一次。
-- **嚴格存取控制**：可設定 `AllowAnonymous`（匿名或須登入）、效期 `TTL`、最大使用次數 `MaxUses`（資料庫原子遞增 `used_count < max_uses` 防止併發超用）、即時 `Revoke` 與 `AuditSink` 完整稽核。
-
-```go
-package example
-
-import (
-	"context"
-	"time"
-
-	"github.com/pangolin-framework/pangolin/modules/sharelink"
-)
-
-func issueLink(ctx context.Context, svc *sharelink.Service) (string, error) {
-	_, rawToken, err := svc.Create(ctx, sharelink.CreateRequest{
-		ResourceType:   "invoice",
-		ResourceID:     "inv-42",
-		AllowedActions: []string{"read", "download"},
-		AllowAnonymous: true,
-		MaxUses:        5,
-		TTL:            48 * time.Hour,
-	})
-	return rawToken, err
-}
-```
+- **[受限分享碼](../security/share-links.md)**：為單筆資源發放僅存雜湊、具次數上限與即時撤銷能力的受限分享碼。

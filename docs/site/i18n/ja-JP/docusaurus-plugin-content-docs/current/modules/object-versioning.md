@@ -1,5 +1,6 @@
 ---
 title: オブジェクトバージョン管理と Blob 上書き保持（ObjectVersioning）
+sidebar_label: オブジェクトバージョニング
 description: 明示操作による線形スナップショット、CollectionKey 正規化 SHA-256 重複排除、RFC 6902 Diff、ジェネリック Reconcile 復元、Label・Pin 保護、As-Of 検索、安全プルーニング、および Blob ブリッジ。
 ---
 

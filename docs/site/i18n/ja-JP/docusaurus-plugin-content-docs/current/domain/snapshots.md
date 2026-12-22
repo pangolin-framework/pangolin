@@ -1,6 +1,6 @@
 ---
 title: Entity からイベントのスナップショットを作る
-sidebar_label: Entity のスナップショットと UOW
+sidebar_label: スナップショットと UOW
 description: Bookstore、SQLite、Local Event を使って不変の値と Nested のロールバックを確認します。
 ---
 

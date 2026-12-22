@@ -1,5 +1,6 @@
 ---
 title: 選擇版本與安全升級指南
+sidebar_label: 升級指南
 description: 說明如何固定 panGOlin 版本依賴、升級前的標準檢查，以及透過 pangolin upgrade 安全升級生成專案。
 ---
 
@@ -187,7 +188,7 @@ import TabItem from '@theme/TabItem';
 
 ## 3. CLI 生成專案的安全升級工作流（`pangolin upgrade`）
 
-對於以 `pangolin new` 建立的專案，框架提供「**先預覽、零靜默覆寫、自動備份、可驗證回滾**」的四步升級流程（使用目標版本的同源 CLI 於生成專案根目錄執行；完整參數、預期輸出與回滾命令見[規格與升級 CLI 手冊](cli-openapi-upgrade.md)）：
+對於以 `pangolin new` 建立的專案，框架提供「**先預覽、零靜默覆寫、自動備份、可驗證回滾**」的四步升級流程（使用目標版本的同源 CLI 於生成專案根目錄執行；完整參數、預期輸出與回滾命令見[安全升級 CLI 手冊](cli-upgrade.md)）：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -239,7 +240,7 @@ pangolin upgrade verify
 | `missing` | 基準版與目標版相同，但你本地刪除了此受管檔 | **拒絕套用**，提示補回或處理 |
 
 - 若 `runtime` 帶來新的 SQL Migration，升級並驗證完成後請執行 `go run ./cmd/migrate`，再啟動 API。
-- 若套用中途出錯，CLI 會自動嘗試從 `.pangolin-backup/<UTC>/` 還原並附上明確的回滾指令（Windows PowerShell 與 Bash 手動還原步驟見[規格與升級 CLI 手冊](cli-openapi-upgrade.md#3-自動回復與手動回滾)）。
+- 若套用中途出錯，CLI 會自動嘗試從 `.pangolin-backup/<UTC>/` 還原並附上明確的回滾指令（Windows PowerShell 與 Bash 手動還原步驟見[安全升級 CLI 手冊](cli-upgrade.md#2-自動回復與手動回滾)）。
 - **仍須人工審查的項目**：`plan` 摘要中的 API／Migration／設定數量變化僅供分類參考，DB Migration、事件 Schema 相容性、Profile 切換與第三方相容性仍須工程師人工 Review。
 
 ### 組織 Profile 不可靠改設定檔切換

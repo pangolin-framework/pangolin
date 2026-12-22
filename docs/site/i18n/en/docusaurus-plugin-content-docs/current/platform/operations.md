@@ -1,5 +1,6 @@
 ---
 title: Capacity, Shutdown, and Recovery (Operations Guide)
+sidebar_label: Capacity & Recovery
 description: Understand database-level bounded queue backpressure (429), standard Broker outage recovery procedures, graceful shutdown sequencing, and a live incident troubleshooting quick-reference.
 ---
 

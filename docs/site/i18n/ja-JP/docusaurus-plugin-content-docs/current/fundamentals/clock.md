@@ -1,5 +1,6 @@
 ---
 title: クロックと決定論的時間制御（Clock DI）
+sidebar_label: クロックと時刻制御
 description: 依存ゼロの kernel/clock インターフェース、Runtime 組み込み Singleton 自動注入、および決定論的 *clock.Fake によって実時間依存と不安定なテストを根絶します。
 ---
 

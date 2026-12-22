@@ -1,5 +1,6 @@
 ---
 title: Optional persistence/bob Adapter
+sidebar_label: Bob Adapter
 description: Independent Go sub-module integrating stephenafamo/bob with panGOlin UOW, database.Executor, WriteGuardHook, and ContextualMods.
 ---
 

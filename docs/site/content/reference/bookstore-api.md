@@ -1,5 +1,6 @@
 ---
 title: Bookstore HTTP API 參考
+sidebar_label: Bookstore API 參考
 description: 框架內建 Bookstore 範例 API 的端點規格、JSON 格式、Tenant Header 規則與 RFC 9457 Problem Details 錯誤碼處理指引。
 ---
 

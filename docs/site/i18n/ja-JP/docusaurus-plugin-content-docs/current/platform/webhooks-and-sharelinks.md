@@ -1,10 +1,13 @@
 ---
-title: Webhooks と共有リンク（Share Links）
-description: Standard Webhooks 二重シークレットローテーション・SSRF 防御を備えた送信 Webhook、およびハッシュ保存のスコープ付きリソース共有リンク。
+title: Outbound Webhooks（送信 Webhook）
+sidebar_label: Outbound Webhooks
+description: Standard Webhooks 二重シークレットローテーション、ダイアル時 SSRF 防御、単一トランザクションのリース付きサーキットブレーカーを備えたテナント送信 Webhook。
 ---
 
+> **関連ページ**：スコープ付き共有リンク（`modules/sharelink`）は **[制限付き共有リンク](../security/share-links.md)** へ分離されました。
+
 :::tip[New in v0.4.0]
-`v0.4.0` では `modules/webhook`（マイグレーション `4700006_webhook.sql`）と `modules/sharelink`（マイグレーション `4700007_sharelink.sql`）を追加し、PostgreSQL（`FORCE RLS`）・MySQL 8.4・SQLite に対応しました。
+`v0.4.0` では `modules/webhook`（マイグレーション `4700006_webhook.sql`）を追加し、PostgreSQL（`FORCE RLS`）・MySQL 8.4・SQLite に対応しました。
 :::
 
 ## Outbound Webhooks（`modules/webhook`）
@@ -38,32 +41,6 @@ func rotate(ctx context.Context, svc *webhook.Service, subID string) (string, er
 }
 ```
 
-## スコープ付き共有リンク（`modules/sharelink`）
+## 次のステップ
 
-所有者は単一リソース `(TenantID, ScopeKind, ScopeID, ResourceType, ResourceID, AllowedActions)` に対して制限付き共有リンクを発行できます：
-
-- **ハッシュのみ保存**：DB には SHA-256 `TokenHash` のみを保存し、生トークンは発行時に 1 回だけ返却します。
-- **厳格なアクセス制御**：`AllowAnonymous`（匿名許可／要ログイン）、有効期限 `TTL`、原子的回数上限 `MaxUses`（`used_count < max_uses`）、即時 `Revoke` および `AuditSink` 監査ログに対応します。
-
-```go
-package example
-
-import (
-	"context"
-	"time"
-
-	"github.com/pangolin-framework/pangolin/modules/sharelink"
-)
-
-func issueLink(ctx context.Context, svc *sharelink.Service) (string, error) {
-	_, rawToken, err := svc.Create(ctx, sharelink.CreateRequest{
-		ResourceType:   "invoice",
-		ResourceID:     "inv-42",
-		AllowedActions: []string{"read", "download"},
-		AllowAnonymous: true,
-		MaxUses:        5,
-		TTL:            48 * time.Hour,
-	})
-	return rawToken, err
-}
-```
+- **[制限付き共有リンク](../security/share-links.md)**：ハッシュのみを保存し、原子的回数上限と即時失効を備えた単一リソース向け共有リンクを発行します。

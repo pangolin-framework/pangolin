@@ -1,6 +1,6 @@
 ---
 title: Minimal sign-in UI
-sidebar_label: Minimal sign-in UI
+sidebar_label: Minimal Login UI
 description: Handle sign-in, MFA, consent and logout in your host while keeping JSON clients.
 ---
 

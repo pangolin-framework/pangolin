@@ -1,5 +1,6 @@
 ---
 title: Backup, Restore, and Upgrade Checks (Disaster Recovery & Upgrade Runbook)
+sidebar_label: Backup & Restore
 description: Use native PostgreSQL tools to create verifiable backups, restore into an isolated empty database and verify owners, RLS, and pending work, then safely deploy a compatible release.
 ---
 

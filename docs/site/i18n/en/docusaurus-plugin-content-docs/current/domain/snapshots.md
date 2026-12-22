@@ -1,6 +1,6 @@
 ---
 title: Capture an entity snapshot for an event
-sidebar_label: Entity snapshots and UOW
+sidebar_label: Snapshots & UOW
 description: Use Bookstore, SQLite and a local event to observe immutable snapshots and Nested rollback.
 ---
 

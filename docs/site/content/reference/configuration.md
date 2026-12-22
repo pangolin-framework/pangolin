@@ -1,5 +1,6 @@
 ---
 title: Bookstore 設定參考
+sidebar_label: Bookstore 設定參考
 description: 框架內建 Bookstore 範例 API、背景 Worker 的環境變數、命令列旗標，以及 Jobs 與觀測的起始調校建議。
 ---
 

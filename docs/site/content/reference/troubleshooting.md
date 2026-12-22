@@ -1,5 +1,6 @@
 ---
 title: 疑難排解（Troubleshooting）
+sidebar_label: 疑難排解
 description: 依「環境與安裝 → 模組與 DI → 交易與 UOW → 安全與租戶 → 事件與背景工作」分類的快速診斷手冊：症狀、根本原因與修復方式一次查清。
 ---
 

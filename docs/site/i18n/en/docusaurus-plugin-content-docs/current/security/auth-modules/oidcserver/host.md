@@ -1,6 +1,6 @@
 ---
 title: Integrate with a Go application
-sidebar_label: Integrate with a Go application
+sidebar_label: Host Integration
 description: Connect migrations, keys, Identity, authorization, admin APIs and Root DI.
 ---
 

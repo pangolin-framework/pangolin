@@ -1,5 +1,6 @@
 ---
 title: Bookstore HTTP API Reference
+sidebar_label: Bookstore API
 description: Endpoint specifications, JSON payloads, tenant header rules, and RFC 9457 Problem Details error code handling for the built-in Bookstore sample API.
 ---
 

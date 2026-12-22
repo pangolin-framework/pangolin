@@ -1,5 +1,6 @@
 ---
 title: 強型別啟動設定（Options）
+sidebar_label: 強型別設定
 description: 使用 kernel/options 為 Root 模組宣告強型別、不可變且具安全錯誤診斷的啟動設定，並理解與 kernel/config 及 platform/settings 的分工。
 ---
 

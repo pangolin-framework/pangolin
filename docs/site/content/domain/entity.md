@@ -1,6 +1,6 @@
 ---
 title: Entity 的身分與生命週期
-sidebar_label: 實體（Entity）
+sidebar_label: 實體
 description: 用書店的訂單明細示範如何保持身分、驗證狀態變更並辨識過期版本。
 ---
 

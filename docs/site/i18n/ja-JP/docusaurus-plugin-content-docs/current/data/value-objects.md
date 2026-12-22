@@ -1,6 +1,6 @@
 ---
 title: Value Object で注文時の価格を保存する
-sidebar_label: Money とバージョン別コーデック
+sidebar_label: バージョン付きコーデック
 description: 不変の金額を定義し、値を比較してバージョン別のイベント形式を生成します。
 ---
 

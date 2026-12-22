@@ -1,5 +1,6 @@
 ---
 title: モジュールリソースオーバーレイ（kernel/vfs）
+sidebar_label: リソース重ね合わせ（VFS）
 description: 依存ゼロの io/fs.FS オーバーレイを使って Module DAG 順にモジュール埋め込みリソースをマウントし、OpenAll による階層マージと開発時の os.DirFS 上書きを実現します。
 ---
 

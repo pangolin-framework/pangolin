@@ -1,5 +1,6 @@
 ---
 title: 模組資源疊層（kernel/vfs）
+sidebar_label: 資源疊層（VFS）
 description: 使用零依賴的 io/fs.FS 疊層器依 Module DAG 順序掛載模組內嵌資源，支援 OpenAll 逐層合併與開發期 os.DirFS 覆寫。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: 信頼性の高いイベント配送の組み立て（Local Event・Outbox・Inbox）
+sidebar_label: 信頼イベント配信
 description: Local Event Bus、有界 Outbox／Inbox Store、PostgreSQL UOW を一体化して接続する完全な実装例と、リーストークン・行ロック処理・デッドレター手動再送の仕組みを詳しく解説します。
 ---
 
@@ -134,12 +135,6 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 2. **デッドレターの手動再送（ReplayDead）**：`eventpg.NewMaintenance(...).ReplayDead` を通じて独立した運用 UOW（`queuePool` を使用）で実行し、信頼済み owner、専用 Permission、および同一トランザクション Audit が必要です。再送時は元の `EventID`、バージョン、完全な Envelope が保持され、すでに `processed` となったイベントはリセットできません。
 3. **削除と保持ウィンドウ（Purge）**：`Purge` は保持期限を超過した `sent` / `processed` レコードのみを削除し、`pending` / `dead` は一律保持します。**Inbox の保持期間は「Broker 保持期間 + 手動再送ウィンドウ」より長く**設定してください。Inbox レコードを早く消しすぎると、再送されたメッセージが新規イベントと誤認される恐れがあります。
 
-## 次のステップ
-
-- Command の重複送信防止をまだ確認していない場合は、**[Command 冪等性と結果突合](../data/idempotency.md)** へお進みください。
-- バックエンドでコミット完了したイベントをブラウザへリアルタイムにプッシュしたい場合は、**[SignalR リアルタイム通知](../platform/realtime.md)** をお読みください。
-- スケジュール実行やイベント駆動以外のバックグラウンドタスクが必要な場合は、**[永続バックグラウンドジョブ](../platform/jobs.md)** をお読みください。
-
 :::tip[New in v0.9.0]
 
 `outbox.NewPublisherWithAdmission` に `broker.CheckPayload` を渡し、コミット前に Envelope 全体とメッセージ ID、期待する Stream のヘッダーを含むサイズを検査します。オフラインの送信元では `nats.PayloadAdmission(stream, limit)` にサーバーと Stream の上限の小さい方を指定します。超過するとコミットできません。[取り消した Nested](../data/nested-uow.md) の Outbox は残りません。
@@ -147,3 +142,9 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 [Domain Event の SQLite 例](../domain/domain-event.md)でコミット前の処理順序を追い、成功時と失敗時の注文と領収書を比較できます。
 
 :::
+
+## 次のステップ
+
+- Command の重複送信防止をまだ確認していない場合は、**[Command 冪等性と結果突合](../data/idempotency.md)** へお進みください。
+- バックエンドでコミット完了したイベントをブラウザへリアルタイムにプッシュしたい場合は、**[SignalR リアルタイム通知](../platform/realtime.md)** をお読みください。
+- スケジュール実行やイベント駆動以外のバックグラウンドタスクが必要な場合は、**[永続バックグラウンドジョブ](../platform/jobs.md)** をお読みください。

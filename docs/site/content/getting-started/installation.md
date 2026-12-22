@@ -1,5 +1,6 @@
 ---
 title: 安裝與建立專案
+sidebar_label: 安裝與建立專案
 description: 準備 Go 環境，建立獨立的應用專案並透過標準 Go module 安裝 panGOlin v0.8.5 套件與 CLI。
 ---
 

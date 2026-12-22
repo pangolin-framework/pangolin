@@ -1,5 +1,6 @@
 ---
 title: 持久化背景工作（Jobs）
+sidebar_label: 背景工作與排程
 description: 學習如何將延後或耗時任務與業務資料同交易寫入 PostgreSQL 佇列，以獨立服務資格與租約 token 可靠執行，並安全管理重試、取消與重送。
 ---
 
@@ -143,12 +144,6 @@ panGOlin 拒絕無界佇列，所有參數都必須明示正值（`JitterFractio
 - `Replay` **只接受仍在 `Deadline` 內的 `dead` 工作**（保留原 ID／owner／schema）；若 Deadline 已過，請先對帳再另建新操作，不可偷偷延長舊期限。
 - `Purge` 只清理超過 `Retention` 的成功／取消終態，`dead` 紀錄一律保留供人工排查與稽核。
 
-## 下一步
-
-- 前往 **[觀測與健康檢查](observability.mdx)**，學會追蹤背景工作與 API 之間的完整 Trace，並監控佇列積壓告警。
-- 面對滿額 429 或 Broker 斷線怎麼應急？見 **[容量、停機與恢復](operations.md)**。
-
-
 ## 5 欄位 Cron、時區／DST 與逐租戶排程
 
 :::tip[New in v0.4.0]
@@ -158,3 +153,8 @@ panGOlin 拒絕無界佇列，所有參數都必須明示正值（`JitterFractio
 - **完整時區與 DST 處理**：`jobs.ParseCron` 與 `CronSchedule.Next(after, loc)` 正確跨越夏令時間前跳（spring-forward）與回撥（fall-back），支援 `@hourly`／`@daily`／`@weekly`／`@monthly`／`@yearly`。
 - **Misfire 與多實例選主防重**：支援 `MisfireSkip`、`MisfireFireOnce` 與有界 `MisfireFireAll`，整合 `platform/lock.Locker` 選主與冪等 `dispatch_key` 杜絕多節點重複派發。
 - **逐租戶故障隔離展開**：設定 `PerTenant: true` 時，依各租戶各自的 IANA 時區與精確 `ScopeRef` 獨立排程，單一租戶失敗不影響其他租戶。
+
+## 下一步
+
+- 前往 **[觀測與健康檢查](observability.mdx)**，學會追蹤背景工作與 API 之間的完整 Trace，並監控佇列積壓告警。
+- 面對滿額 429 或 Broker 斷線怎麼應急？見 **[容量、停機與恢復](operations.md)**。

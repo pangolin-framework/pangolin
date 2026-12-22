@@ -1,5 +1,6 @@
 ---
 title: Installation and Project Setup
+sidebar_label: Installation
 description: Set up your Go environment, create a standalone application module, and install the panGOlin v0.8.5 package and CLI.
 ---
 

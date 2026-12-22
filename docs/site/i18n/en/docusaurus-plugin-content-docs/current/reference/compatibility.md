@@ -1,5 +1,6 @@
 ---
 title: Feature Compatibility & Support Boundaries
+sidebar_label: Compatibility
 description: Overview of all verified capabilities, three-database platform neutralization, toolchain versions, and explicit boundaries in panGOlin v0.8.5.
 ---
 

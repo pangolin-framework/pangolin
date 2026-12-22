@@ -1,5 +1,6 @@
 ---
 title: Equality, nested values and immutable collections
+sidebar_label: Collections & Equality
 description: Define product code equality, look up bundles by value and validate nested fields.
 ---
 

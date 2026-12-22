@@ -1,5 +1,6 @@
 ---
 title: Bookstore：建立有登入與資料庫的 API
+sidebar_label: Bookstore 教學
 description: 啟動完整的 Bookstore API 與獨立事件 Worker，親手驗證 JWT 登入、PostgreSQL 交易提交、跨租戶 403 攔截與非同步事件投影，並學會如何閱讀範例原始碼。
 ---
 

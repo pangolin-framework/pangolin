@@ -1,6 +1,6 @@
 ---
 title: Permission Definitions, Roles, 4-Layer Grants, and Multi-Origin Sync
-sidebar_label: Definitions, Roles & Grants
+sidebar_label: Definitions & Roles
 description: Declare permission hierarchies and scope restrictions with DefinitionBuilder, catch typos statically with tools/archguard, manage custom roles and 4-layer grants, and isolate external IdP role assignments via Origin.
 ---
 

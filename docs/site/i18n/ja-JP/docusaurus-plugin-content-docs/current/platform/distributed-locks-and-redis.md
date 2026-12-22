@@ -1,47 +1,14 @@
 ---
-title: 分散キャッシュ・分散ロックと Redis Adapter
-description: 型安全な Typed Cache、一括 GetMany/SetMany、明示的 Host Key、短期認証状態 EphemeralStore、Fencing Token 付き分散ロックおよび独立した platform/cache/redis サブモジュール。
+title: 分散ロックと Fencing Token（platform/lock）
+sidebar_label: 分散ロック
+description: 中立 Locker／Lease インターフェース、単調増加 Fencing Token、AcquireWait、StartAutoRenew、および Memory と PostgreSQL Advisory Lock（platform/lock/postgres）バックエンド。
 ---
 
+> **関連ページ**：`cache.Typed[T]`・`HostResource`・`EphemeralStore` は **[キャッシュと短期状態](cache.md)** に統合されています。独立サブモジュール `platform/cache/redis`（Redis 分散ロックを含む）は **[Redis アダプタ](redis-adapter.md)** を参照してください。
+
 :::tip[New in v0.4.0]
-`v0.4.0` では `platform/cache` にジェネリック `Typed[T]`・明示的 `HostResource`・一括 `GetMany`/`SetMany`・原子的な `EphemeralStore` を追加し、`platform/lock`（Memory / PostgreSQL Advisory Lock）と独立 Go サブモジュール `platform/cache/redis` を提供します。
+`v0.4.0` では `platform/lock`（Memory / PostgreSQL Advisory Lock `platform/lock/postgres`）を追加し、バックエンド間で一貫した `Locker`・`Lease`・Fencing Token 契約を提供します。
 :::
-
-## 型安全キャッシュ・一括読み書き・明示的 Host Key
-
-`platform/cache` は中立インターフェース `cache.Store` でメモリと Redis を抽象化し、`cache.Typed[T]` で型安全なシリアライズと Stampede 防止を提供します：
-
-```go
-package example
-
-import (
-	"context"
-	"time"
-
-	"github.com/pangolin-framework/pangolin/platform/cache"
-)
-
-type PlanSummary struct {
-	Code  string `json:"code"`
-	Quota int64  `json:"quota"`
-}
-
-func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) {
-	typed, err := cache.NewTyped[PlanSummary](store)
-	if err != nil {
-		return PlanSummary{}, err
-	}
-	// 明示的 Host Key はテナント束縛を必要とせず、テナントキーと構造上衝突しません
-	res := cache.HostResource("editions", "plan", "pro")
-	return typed.Load(ctx, res, 5*time.Minute, func(context.Context) (PlanSummary, error) {
-		return PlanSummary{Code: "pro", Quota: 1000}, nil
-	})
-}
-```
-
-## 短期認証状態の原子的ストア（`EphemeralStore`）
-
-ログイン Challenge、Device Registration、Nonce リプレイ防止、スロットリングカウンタは共通インターフェース `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`）を利用し、単一ノードでは `cache.NewMemoryEphemeral`、複数ノードでは `platform/cache/redis` の Lua バックエンドを同一契約で切り替えられます。
 
 ## 分散ロックと Fencing Token（`platform/lock`）
 
@@ -49,7 +16,7 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 - 単一ノード／テスト：`lock.NewMemory()`
 - PostgreSQL：`platform/lock/postgres`（リースごとに専用 `*sql.Conn` で `pg_try_advisory_lock` を保持；既定の `FencingToken()` カウンタは単一インスタンス限定のため、**複数ノード／再起動を跨ぐ古い書き込み防止には `postgres.WithFencingSource(postgres.TableFencing(...))` の注入が必須**）
-- Redis 複数ノード：`platform/cache/redis`（Cluster Hash Tag 付き Lua スクリプトで原子取得・延長・解放と単調増加 Fencing Token を実現）
+- Redis 複数ノード：`platform/cache/redis`（Cluster Hash Tag 付き Lua スクリプトで原子取得・延長・解放と単調増加 Fencing Token を実現；詳細は **[Redis アダプタ](redis-adapter.md)** を参照）
 
 ```go
 package example
@@ -74,10 +41,7 @@ func runExclusive(ctx context.Context, locker lock.Locker) error {
 }
 ```
 
-## 独立した `platform/cache/redis` サブモジュール
+## 次のステップ
 
-コア `go.mod` を最小に保つため、`github.com/redis/go-redis/v9` は独立サブモジュール `platform/cache/redis` に隔離され、`NewCache`・`NewEphemeralStore`・`NewLocker`・`NewRateLimitStore`・`NewLoginThrottleStore` を一括提供します：
-
-```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.5
-```
+- **[Redis アダプタ](redis-adapter.md)**：独立サブモジュール `platform/cache/redis` を通じて複数ノード向け Redis ロック・キャッシュ・短期状態・レート制限を有効化します。
+- **[キャッシュと短期状態](cache.md)**：マルチテナント分離キャッシュ、`Typed[T]`、`HostResource`、`EphemeralStore` を確認します。

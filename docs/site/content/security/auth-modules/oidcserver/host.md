@@ -1,6 +1,6 @@
 ---
 title: 接入既有 Go 專案
-sidebar_label: 接入既有 Go 專案
+sidebar_label: 接入既有專案
 description: 設定資料庫、金鑰、Identity、授權政策、管理 API 和 Root DI。
 ---
 

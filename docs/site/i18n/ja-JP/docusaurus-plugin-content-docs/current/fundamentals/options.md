@@ -1,5 +1,6 @@
 ---
 title: 型付き起動オプション（Options）
+sidebar_label: 型付き Options
 description: kernel/options を使って Root モジュール向けの型付き・不変かつ安全な診断エラーを備えた起動オプションを宣言し、kernel/config や platform/settings との役割分担を理解します。
 ---
 

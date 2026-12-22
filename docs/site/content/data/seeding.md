@@ -1,5 +1,6 @@
 ---
 title: 資料種子（Data Seeding）與 pangolin seed
+sidebar_label: 資料種子
 description: 使用 persistence/seed 與 seed.EnsureEntities 依 Module DAG 順序執行多租戶冪等初始資料種子，並透過 pangolin seed CLI 預覽與執行。
 ---
 

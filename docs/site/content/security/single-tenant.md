@@ -1,6 +1,6 @@
 ---
 title: 單租戶模式預設（Single-Tenant Preset）
-sidebar_label: 單租戶模式預設
+sidebar_label: 單租戶模式
 description: 學習如何使用 tenancy.NewSingleTenant 與 transport.WithSingleTenant 快速組裝單一客戶或內部系統，省略多租戶樣板程式碼，同時保留與多租戶 100% 一致的資料庫 Schema 與安全邊界。
 ---
 

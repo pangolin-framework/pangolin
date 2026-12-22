@@ -1,6 +1,6 @@
 ---
 title: Domain Event とコミット前の処理
-sidebar_label: Domain Event（ドメインイベント）
+sidebar_label: ドメインイベント
 description: 注文確定から領収書の作成までを追い、イベント登録、処理順序、失敗時のロールバックを確認します。
 ---
 

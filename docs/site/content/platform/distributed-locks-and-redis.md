@@ -1,47 +1,14 @@
 ---
-title: 分散式快取、鎖與 Redis Adapter
-description: 泛型 Typed Cache、批次操作、顯式 Host Key、短期認證狀態原子儲存、分散式鎖與獨立 platform/cache/redis sub-module。
+title: 分散式鎖與 Fencing Token（platform/lock）
+sidebar_label: 分散式鎖
+description: 中立 Locker 與 Lease 介面、單調遞增 Fencing Token、AcquireWait、StartAutoRenew，以及 Memory 與 PostgreSQL Advisory Lock（platform/lock/postgres）後端。
 ---
 
+> **相關頁面**：`cache.Typed[T]`、`HostResource` 與 `EphemeralStore` 已收斂至 **[快取與短期狀態](cache.md)**；獨立 `platform/cache/redis` 子模組（含 Redis 分散式鎖）請見 **[Redis Adapter](redis-adapter.md)**。
+
 :::tip[New in v0.4.0]
-`v0.4.0` 擴充 `platform/cache` 支援泛型 `Typed[T]`、顯式 `HostResource`、批次 `GetMany`/`SetMany` 與短期認證狀態 `EphemeralStore`；新增 `platform/lock`（Memory 與 PostgreSQL Advisory Lock）及獨立 Go sub-module `platform/cache/redis`。
+`v0.4.0` 新增 `platform/lock`（Memory 與 PostgreSQL Advisory Lock `platform/lock/postgres`），提供跨後端一致的 `Locker`、`Lease` 與 Fencing Token 契約。
 :::
-
-## 泛型快取、批次讀寫與顯式 Host Key
-
-`platform/cache` 透過中立 `cache.Store` 介面解耦記憶體與 Redis 後端，並以 `cache.Typed[T]` 提供型別安全與 Stampede 防護：
-
-```go
-package example
-
-import (
-	"context"
-	"time"
-
-	"github.com/pangolin-framework/pangolin/platform/cache"
-)
-
-type PlanSummary struct {
-	Code  string `json:"code"`
-	Quota int64  `json:"quota"`
-}
-
-func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) {
-	typed, err := cache.NewTyped[PlanSummary](store)
-	if err != nil {
-		return PlanSummary{}, err
-	}
-	// 顯式 Host Key 不依賴租戶綁定，且與租戶鍵在結構上永不碰撞
-	res := cache.HostResource("editions", "plan", "pro")
-	return typed.Load(ctx, res, 5*time.Minute, func(context.Context) (PlanSummary, error) {
-		return PlanSummary{Code: "pro", Quota: 1000}, nil
-	})
-}
-```
-
-## 短期認證狀態原子儲存（`EphemeralStore`）
-
-登入 Challenge、Device Registration、Nonce 重放防護與節流計數共用 `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`），單機使用 `cache.NewMemoryEphemeral`，多實例使用 `platform/cache/redis` 的 Lua 原子後端。
 
 ## 分散式鎖與 Fencing Token（`platform/lock`）
 
@@ -49,7 +16,7 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 - 單機開發與測試：`lock.NewMemory()`
 - PostgreSQL 環境：`platform/lock/postgres`（每條 Lease 獨占一條 `*sql.Conn` 執行 `pg_try_advisory_lock`；預設 `FencingToken()` 僅為單實例原子遞增，**跨實例／重啟防過期寫入必須注入 `postgres.WithFencingSource(postgres.TableFencing(...))`**）
-- Redis 多實例：`platform/cache/redis`（單一 Lua 腳本原子搶鎖＋遞增 Fencing Token，搭配 Cluster Hash Tag）
+- Redis 多實例：`platform/cache/redis`（單一 Lua 腳本原子搶鎖＋遞增 Fencing Token，搭配 Cluster Hash Tag；見 **[Redis Adapter](redis-adapter.md)**）
 
 ```go
 package example
@@ -74,10 +41,7 @@ func runExclusive(ctx context.Context, locker lock.Locker) error {
 }
 ```
 
-## 獨立 `platform/cache/redis` Sub-Module
+## 下一步
 
-為保持核心 `go.mod` 極簡，`github.com/redis/go-redis/v9` 完全隔離在 `platform/cache/redis` 獨立 Go sub-module 中，一次提供四種 Redis Lua 實作：`NewCache`、`NewEphemeralStore`、`NewLocker`、`NewRateLimitStore` 與 `NewLoginThrottleStore`：
-
-```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.5
-```
+- **[Redis Adapter](redis-adapter.md)**：透過獨立 `platform/cache/redis` 子模組啟用多實例 Redis 鎖、快取、短期狀態與限流。
+- **[快取與短期狀態](cache.md)**：了解多租戶隔離快取、`Typed[T]`、`HostResource` 與 `EphemeralStore`。

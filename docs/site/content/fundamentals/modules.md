@@ -1,5 +1,6 @@
 ---
 title: 功能模組（Module）
+sidebar_label: 功能模組
 description: 理解 panGOlin 如何用編譯期 Module struct 與 Type 相依圖（DAG）劃分業務邊界，並自動規劃啟停順序。
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: SSO、拡張とトラブルシューティング
-sidebar_label: SSO、拡張とトラブルシューティング
+sidebar_label: SSO・拡張・運用
 description: クレーム、外部ログイン、MCP、DCR、複数ノードの設定を確認します。
 ---
 

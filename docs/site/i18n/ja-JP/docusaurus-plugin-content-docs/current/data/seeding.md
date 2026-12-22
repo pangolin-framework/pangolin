@@ -1,5 +1,6 @@
 ---
 title: データシーディング（Data Seeding）と pangolin seed
+sidebar_label: データシーディング
 description: persistence/seed と seed.EnsureEntities を使って Module DAG 順にマルチテナント冪等シードを実行し、pangolin seed CLI で計画確認と実行を行います。
 ---
 

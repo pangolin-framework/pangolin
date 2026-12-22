@@ -1,5 +1,6 @@
 ---
 title: 採番シーケンスとオドメーター発番（Sequence & SerialNumber）
+sidebar_label: 採番とシーケンス
 description: 3 データベース対応のアトミック採番カウンタ、コード定義の静的フォーマッタ、および OverflowTiers と無停止拡張を備えたテナント設定可能な混合基数オドメーター発番モジュール。
 ---
 

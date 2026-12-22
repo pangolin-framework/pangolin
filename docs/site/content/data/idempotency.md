@@ -1,5 +1,6 @@
 ---
 title: Command 冪等與結果對帳（Idempotency）
+sidebar_label: Command 冪等
 description: 透過資料庫唯一約束與同交易結果保存，讓付款、建單等關鍵寫入可安全重試，並在發生 UOW_COMMIT_UNKNOWN 時可靠對帳。
 ---
 

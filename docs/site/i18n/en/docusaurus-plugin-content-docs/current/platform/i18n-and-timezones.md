@@ -1,5 +1,6 @@
 ---
 title: Runtime Localization & Tenant Timezones
+sidebar_label: i18n & Timezones
 description: VFS-layered modular localization, resource inheritance, BCP-47 Accept-Language negotiation, DB dynamic overrides, tenant timezones, and archguard missing-key verification.
 ---
 

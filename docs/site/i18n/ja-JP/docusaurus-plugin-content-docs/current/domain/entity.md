@@ -1,6 +1,6 @@
 ---
 title: Entity の識別とライフサイクル
-sidebar_label: Entity（エンティティ）
+sidebar_label: エンティティ
 description: 書店の注文明細を例に、同一性を保ちながら変更を検証し、古いバージョンを検出します。
 ---
 

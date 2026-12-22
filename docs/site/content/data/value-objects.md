@@ -1,6 +1,6 @@
 ---
 title: 用 Value Object 保存下單時的價格
-sidebar_label: 金額與版本化編解碼
+sidebar_label: 版本化編解碼
 description: 建立不可變金額、定義比較語意、產生版本化事件格式。
 ---
 

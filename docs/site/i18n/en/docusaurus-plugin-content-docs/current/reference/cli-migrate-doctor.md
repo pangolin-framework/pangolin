@@ -1,15 +1,16 @@
 ---
-title: "Migrations & Health Checks: pangolin migrate and pangolin doctor"
-description: Complete guide to pangolin migrate create, migrate status, deployment-time go run ./cmd/migrate, offline pangolin doctor, and live pangolin doctor --live checks.
+title: "Database Migrations: pangolin migrate"
+sidebar_label: migrate
+description: Complete guide to pangolin migrate create, deployment-time go run ./cmd/migrate, and pangolin migrate status workflows, flags, and common errors.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-This page covers the two operational command groups for CLI-generated projects:
-1. **Database migration workflow**: `pangolin migrate create`, `go run ./cmd/migrate`, `pangolin migrate status`.
-2. **Layered health checks**: `pangolin doctor` (offline static checks) and `pangolin doctor --live` (live environment checks).
+This page covers the database migration workflow for CLI-generated projects: `pangolin migrate create`, `go run ./cmd/migrate`, and `pangolin migrate status`.
 
+> **Related Commands**: Offline and live health checks have moved to **[Environment Diagnostics: `pangolin doctor`](cli-doctor.md)**. Data seeding has moved to **[Data Seeding: `pangolin seed`](cli-seed.md)**.
+>
 > **Working Directory Reminder**: Run every command on this page from the **generated project root directory**.
 
 ---
@@ -110,119 +111,15 @@ unset PANGOLIN_MIGRATION_DSN
 
 ---
 
-## 4. Offline and Live Diagnostics: `pangolin doctor` and `pangolin doctor --live`
-
-```text
-pangolin doctor [--live]
-```
-
-`doctor` strictly separates offline static checks from live environment checks. Both modes are **strictly read-only, never start Docker Compose automatically, and never echo DSN secrets**.
-
-### Offline Diagnostics (Default: `pangolin doctor`)
-
-Runs the following checks in sequence (2-minute timeout cap):
-
-| Output Line | What Is Checked | Common Causes of Failure |
-|---|---|---|
-| `[PASS] project files` | `pangolin.json` is valid and version-compatible with the CLI; `go.mod` and `modules/registry.go` are regular files | Not in project root, or key project files are missing or converted into symlinks |
-| `[PASS] runtime manifest` | `framework/go.mod` exists, and every managed file's SHA-256 in `runtime-manifest.json` matches local `framework/` | Manual edits inside `framework/`, or a corrupted `runtime-manifest.json` |
-| `[PASS] go build ./...` | Compiles the entire project with `go build -mod=readonly ./...` and verifies `go.mod` and `go.sum` are byte-identical before and after | Compilation errors, or `go.mod` / `go.sum` not yet tidied |
-| `[SKIP] database, requires --live` | Explicitly reports that database connectivity checks are skipped in offline mode | — |
-| `[SKIP] migrations, requires --live` | Explicitly reports that migration ledger checks are skipped in offline mode | — |
-
-### Live Diagnostics (`pangolin doctor --live`)
-
-Runs all offline static checks first, then executes all 5 live checks below (each with a bounded 3–5 second timeout; all checks run to completion and report individual lines):
-
-| Output Line | Live Check Action | Required Env Vars / Prerequisites |
-|---|---|---|
-| `[PASS] compose state` | Runs `docker compose ps --format json` and confirms the project's `api` service is `running` | Docker Compose stack started via `docker compose up -d` |
-| `[PASS] database connection` | Connects with `pgx` and pings the database (5s timeout) | `PANGOLIN_DSN` (least-privilege app role) |
-| `[PASS] migration ledger` | Queries `pangolin.goose_db_version` and confirms at least one row with `is_applied = true` | `PANGOLIN_MIGRATION_DSN` |
-| `[PASS] API /livez` | `GET <API_URL>/livez` returns HTTP `2xx` (3s timeout) | `PANGOLIN_API_URL` (defaults to `http://127.0.0.1:${PANGOLIN_API_PORT:-18281}`) |
-| `[PASS] API /readyz` | `GET <API_URL>/readyz` returns HTTP `2xx` (3s timeout) | Same as above |
-
-When every check passes, the command ends with `[PASS] doctor --live`. If any check fails, it prints the corresponding `[FAIL]` line and exits with `doctor --live completed with failures` (non-zero exit code).
-
-### Dual-Environment Diagnostics Example
-
-<Tabs groupId="os">
-<TabItem value="powershell" label="Windows PowerShell">
-
-```powershell
-# 1. Offline static check (no Docker or DSNs needed)
-pangolin doctor
-
-# 2. Live check after starting services
-$env:PANGOLIN_DSN = 'postgres://pangolin_app:local-app-only@127.0.0.1:15642/pangolin_m0?sslmode=disable'
-$env:PANGOLIN_MIGRATION_DSN = 'postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15642/pangolin_m0?sslmode=disable'
-$env:PANGOLIN_API_URL = 'http://127.0.0.1:18281'
-pangolin doctor --live
-
-# Clean up demo env vars in the current shell
-Remove-Item Env:PANGOLIN_DSN, Env:PANGOLIN_MIGRATION_DSN, Env:PANGOLIN_API_URL
-```
-
-</TabItem>
-<TabItem value="bash" label="Linux / macOS (Bash)">
-
-```bash
-# 1. Offline static check (no Docker or DSNs needed)
-pangolin doctor
-
-# 2. Live check after starting services
-PANGOLIN_DSN='postgres://pangolin_app:local-app-only@127.0.0.1:15642/pangolin_m0?sslmode=disable' \
-PANGOLIN_MIGRATION_DSN='postgres://pangolin_bootstrap:local-bootstrap-only@127.0.0.1:15642/pangolin_m0?sslmode=disable' \
-PANGOLIN_API_URL='http://127.0.0.1:18281' \
-  pangolin doctor --live
-```
-
-</TabItem>
-</Tabs>
-
-### Expected Output (`doctor --live` All Green)
-
-```text
-[PASS] project files
-[PASS] runtime manifest
-[PASS] go build ./...
-[PASS] compose state
-[PASS] database connection
-[PASS] migration ledger
-[PASS] API /livez
-[PASS] API /readyz
-[PASS] doctor --live
-```
-
----
-
-## 5. Running Data Seeders: `pangolin seed`
-
-:::tip[New in v0.2.0]
-This section documents a feature introduced in **v0.2.0** (not available in `v0.1.0`).
-:::
-
-```text
-pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]
-```
-
-- `--dry-run`: Computes the module DAG topological order from `pangolin.json` and prints the modules and tenants that would run without modifying data.
-- `--tenant`: Specifies a single tenant ID or comma-separated list of tenant IDs (defaults to `host`).
-- `--module`: Runs seeders for the specified module only.
-- Without `--dry-run`, forwards arguments to `go run ./cmd/seed` inside the project (see **[Data Seeding](../../data/seeding/)**).
-
----
-
-## 6. Common Errors and Troubleshooting
+## 4. Common Errors and Troubleshooting
 
 | Error Message | Cause | Remediation |
 |---|---|---|
 | `registered --module required` | `--module` omitted or module is not listed in `pangolin.json` | Register the module with `pangolin module add` first or verify spelling |
 | `PANGOLIN_MIGRATION_DSN required` | `migrate status` run without `PANGOLIN_MIGRATION_DSN` set | Export `PANGOLIN_MIGRATION_DSN` in the current terminal and retry |
-| `[FAIL] runtime manifest: bundled runtime checksum mismatch` | Files under `framework/` were edited manually | Revert edits under `framework/`; never edit the managed runtime directly—use `pangolin upgrade` |
-| `[FAIL] compose state: Docker Compose is unavailable or no running project service returned` | Compose stack is not running or `api` container exited | Inspect with `docker compose ps` and `docker compose logs api migrate` |
-| `[FAIL] API /readyz: HTTP 503` | API is alive, but DB connectivity or startup compatibility is not ready | Verify PostgreSQL health and that `go run ./cmd/migrate` has completed |
 
-## Next Step
+## Next Steps
 
-Learn how to export OpenAPI specs and safely upgrade the bundled runtime: proceed to **[Specs & Upgrades: `pangolin generate openapi` and `pangolin upgrade`](cli-openapi-upgrade.md)**.
+- Verify project files and the live environment after migrating: go to **[Environment Diagnostics: `pangolin doctor`](cli-doctor.md)**.
+- Run idempotent Module-DAG-ordered data seeders: go to **[Data Seeding: `pangolin seed`](cli-seed.md)**.
+- Export the OpenAPI spec: go to **[Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md)**.

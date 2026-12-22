@@ -1,5 +1,6 @@
 ---
 title: MySQL Adapter 組裝
+sidebar_label: MySQL
 description: 在組裝層接上 go-sql-driver/mysql 與中立 database.Resource，了解 MySQL 的能力邊界與沒有引擎 RLS 時的隔離責任。
 ---
 

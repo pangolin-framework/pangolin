@@ -1,6 +1,6 @@
 ---
 title: Device Key Login (modules/deviceauth, Deprecated)
-sidebar_label: Device Key Login (Deprecated)
+sidebar_label: Device Login (Deprecated)
 description: Complete guide to wiring panGOlin's modules/deviceauth—cross-3-DB migrations, browser approval URL + fingerprint verification, Challenge-Response, Ed25519 HTTP request signing middleware, CLI signing code, and dual-proof key rotation.
 ---
 

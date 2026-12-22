@@ -1,5 +1,6 @@
 ---
 title: ファイル管理（Blob Containers）・使用量・クォータ
+sidebar_label: Blob ストレージ
 description: Typed Blob Container、デフォルトフォールバック、2 段階 Stage/Commit、孤児ファイル GC、使用量集計、プランクォータおよび独立 S3 サブモジュール。
 ---
 

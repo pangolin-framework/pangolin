@@ -1,11 +1,16 @@
 ---
-title: Scoped Memory Cache（マルチテナント分離キャッシュ）
-description: 完全な Tenant／Scope キーを自動付与するインメモリキャッシュと、TTL・並列ロード結合（Coalescing）・無効化通知を組み合わせ、マルチテナント間でのキャッシュデータ混在を根本から防ぎます。
+title: マルチテナント分離キャッシュと短期状態（Cache & Ephemeral Store）
+sidebar_label: キャッシュと短期状態
+description: 完全な Tenant／Scope キーを自動付与するキャッシュに加え、ジェネリック Typed[T]・明示的 HostResource・一括 GetMany/SetMany・原子的 EphemeralStore・TTL・並列ロード結合・無効化通知を組み合わせ、マルチテナント間でのキャッシュ混在を根本から防ぎます。
 ---
 
 > **アーキテクチャ上の位置づけ**：`Application / Platform 読み取りパス` **`[ platform/cache（Scope キー自動付与 + TTL + Load 結合 + 無効化イベント）]`**
 >
 > **事前の推奨事項**：先に[階層型設定の完全サンプル](settings.mdx)（`go run ./platform-services`）を実行し、1 行目の出力 `Tenant cache isolated: true` を確認してください。
+
+:::tip[New in v0.4.0]
+`v0.4.0` では `platform/cache` を拡張し、中立インターフェース `cache.Store`・ジェネリック `Typed[T]`・明示的 `HostResource`・一括 `GetMany`/`SetMany`・原子的な `EphemeralStore` を追加しました。複数インスタンス向けの共有 Redis バックエンドは **[Redis アダプタ](redis-adapter.md)** を参照してください。
+:::
 
 ## なぜマルチテナントシステムでは通常の `map` や手組みのキャッシュキーを使ってはいけないのか？
 
@@ -45,7 +50,7 @@ Private=true（権限関連結果）：さらに principal_kind / principal_id /
 1. **古いロードの書き戻し防止**：`Delete` でローカルキャッシュを削除すると、「`Delete` より前にすでに開始していた `loader`」の反映もブロックし、遅れて返ってきた古いデータが削除直後のキャッシュを上書きするのを防ぎます。
 2. **ノード間無効化通知**：`NewMemory` には任意で `Publisher` を注入し、`application`／`version`／完全な `Scope` を含む無効化イベントを発行できます。受信側は現在のサービス資格で該当 Scope を再認可したうえで `Apply` を呼び出します（異なるアプリ／バージョン／Scope のイベントは即座に拒否され、`Apply` は対象リソース配下のすべての `principal`/`revision` バリアントを一括削除して再発行は行いません）。
 3. **プロセス間信頼性通知とマルチノードの境界**：
-   - `platform/cache` の Memory Adapter 自体には**プロセス間の共有や信頼配送の保証はありません**（プロセス間で確実な無効化が必要な場合は [Outbox](../events/reliable-delivery.md) と併用し、複数インスタンス間の共有キャッシュには独立サブモジュール `platform/cache/redis` を利用してください。詳細は [分散ロックと Redis キャッシュ](distributed-locks-and-redis.md) を参照）。
+   - `platform/cache` の Memory Adapter 自体には**プロセス間の共有や信頼配送の保証はありません**（プロセス間で確実な無効化が必要な場合は [Outbox](../events/reliable-delivery.md) と併用し、複数インスタンス間の共有キャッシュには独立サブモジュール `platform/cache/redis` を利用してください。詳細は **[Redis アダプタ](redis-adapter.md)** を参照）。
    - データベースコミット後の `cache.Delete` 失敗は**業務トランザクションのロールバックを意味しません**。整合性に極めて敏感な読み取りでは、ソースバージョン照合（[Settings](settings.mdx) の手法）を組み込むか、直接ソース DB を参照してください。
 
 ---
@@ -55,6 +60,48 @@ Private=true（権限関連結果）：さらに principal_kind / principal_id /
 - `Stats()` を呼び出すと `Hits`、`Misses`、`Loads`、`Coalesced`、`Invalidations`、`Evictions` の各カウンタを取得できます（無制限な Tenant／Organization ラベルは持たないため、メトリクス爆発を防ぎます）。
 - 本サービスは常駐バックグラウンド goroutine を起動しないため個別の `Close()` は不要であり、ライフサイクルは作成した組み立てモジュールが所有します。
 
+---
+
+## 5. 型安全キャッシュ・一括読み書き・明示的 Host Key
+
+`platform/cache` は中立インターフェース `cache.Store` でメモリと Redis を抽象化し、一括 `GetMany`/`SetMany` をサポートするとともに、`cache.Typed[T]` で型安全なシリアライズと Stampede 防止を提供します：
+
+```go
+package example
+
+import (
+	"context"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/platform/cache"
+)
+
+type PlanSummary struct {
+	Code  string `json:"code"`
+	Quota int64  `json:"quota"`
+}
+
+func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) {
+	typed, err := cache.NewTyped[PlanSummary](store)
+	if err != nil {
+		return PlanSummary{}, err
+	}
+	// 明示的 Host Key はテナント束縛を必要とせず、テナントキーと構造上衝突しません
+	res := cache.HostResource("editions", "plan", "pro")
+	return typed.Load(ctx, res, 5*time.Minute, func(context.Context) (PlanSummary, error) {
+		return PlanSummary{Code: "pro", Quota: 1000}, nil
+	})
+}
+```
+
+---
+
+## 6. 短期認証状態の原子的ストア（`EphemeralStore`）
+
+ログイン Challenge、Device Registration、Nonce リプレイ防止、スロットリングカウンタは共通インターフェース `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`）を利用し、単一ノードでは `cache.NewMemoryEphemeral`、複数ノードでは `platform/cache/redis` の Lua バックエンドを同一契約で切り替えられます（詳細は **[Redis アダプタ](redis-adapter.md)** を参照）。
+
 ## 次のステップ
 
-次はバックグラウンドジョブと本番運用の章に進みます。まず **[永続化バックグラウンドジョブ（Jobs）](jobs.md)** から始め、時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びましょう。
+- **[分散ロック（platform/lock）](distributed-locks-and-redis.md)**：`Locker`・`Lease`・Fencing Token・PostgreSQL Advisory Lock の実装を学びます。
+- **[Redis アダプタ](redis-adapter.md)**：`Cache`・`EphemeralStore`・`Locker`・レート制限・ログインスロットリングを共有 Redis Lua バックエンドへ切り替えます。
+- **[永続化バックグラウンドジョブ（Jobs）](jobs.md)**：時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びます。

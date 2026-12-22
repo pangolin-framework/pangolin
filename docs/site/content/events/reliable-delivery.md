@@ -1,5 +1,6 @@
 ---
 title: 組裝可靠事件配送（Local Event、Outbox 與 Inbox）
+sidebar_label: 可靠事件配送
 description: 完整示範如何將 Local Event Bus、有界 Outbox／Inbox Store 與 PostgreSQL UOW 串接在一起，並深入理解租約 token、行鎖處理與死信人工重送。
 ---
 
@@ -134,12 +135,6 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 2. **人工重送死信（ReplayDead）**：透過 `eventpg.NewMaintenance(...).ReplayDead` 走獨立維運 UOW（使用 `queuePool`），須具可信 owner、獨立 Permission 與同交易 Audit；重送會保留原 `EventID`、版本與完整 Envelope，已 `processed` 的事件不可重設。
 3. **清理與保留視窗（Purge）**：`Purge` 只清理超過保留期的 `sent`／`processed` 紀錄，`pending`／`dead` 一律保留。請確保 **Inbox retention 長於「Broker 保留期 + 人工重送視窗」**，否則過早清掉 Inbox 紀錄可能讓重送訊息被誤當成新事件。
 
-## 下一步
-
-- 還沒看過 Command 重複提交防呆？前往 **[Command 冪等與結果對帳](../data/idempotency.md)**。
-- 需要把後端提交完成的事件即時推播給前端瀏覽器？閱讀 **[SignalR 即時通知](../platform/realtime.md)**。
-- 需要排程與非事件驅動的背景任務？閱讀 **[持久化背景工作](../platform/jobs.md)**。
-
 :::tip[New in v0.9.0]
 
 將 `broker.CheckPayload` 傳給 `outbox.NewPublisherWithAdmission`，在提交前檢查完整 Envelope、訊息 ID 與預期 Stream 標頭。離線發布端可使用 `nats.PayloadAdmission(stream, limit)`，上限取伺服器和 Stream 的較小值。過大的事件會阻止提交。[已撤銷的 Nested 分支](../data/nested-uow.md)不會留下 Outbox 項目。
@@ -147,3 +142,9 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 想先看提交前的處理順序，請執行 [Domain Event 的 SQLite 範例](../domain/domain-event.md)，比較成功和失敗時留下的訂單及收據。
 
 :::
+
+## 下一步
+
+- 還沒看過 Command 重複提交防呆？前往 **[Command 冪等與結果對帳](../data/idempotency.md)**。
+- 需要把後端提交完成的事件即時推播給前端瀏覽器？閱讀 **[SignalR 即時通知](../platform/realtime.md)**。
+- 需要排程與非事件驅動的背景任務？閱讀 **[持久化背景工作](../platform/jobs.md)**。

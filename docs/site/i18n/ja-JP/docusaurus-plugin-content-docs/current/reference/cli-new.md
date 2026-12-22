@@ -1,5 +1,6 @@
 ---
 title: "プロジェクト作成：pangolin new"
+sidebar_label: new（プロジェクト作成）
 description: pangolin new を用いて tenant-only、organization-enabled、または SignalR リアルタイム対応の独立した Go プロジェクトを作成し、ディレクトリ構成と起動確認手順を確認します。
 ---
 

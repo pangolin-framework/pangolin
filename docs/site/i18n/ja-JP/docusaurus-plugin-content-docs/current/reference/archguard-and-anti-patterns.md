@@ -1,5 +1,6 @@
 ---
 title: アーキテクチャガードレール（archguard）と AI アンチパターン対策
+sidebar_label: ArchGuard とアンチパターン
 description: 依存関係ゼロの go/ast ツール tools/archguard によるレイヤー境界・UOW・SoftDelete フィルタの自動検証と、典型的なアンチパターンおよび生成プロジェクト同梱 AGENTS.md の概要。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: 中立資料存取與資料庫選擇
+sidebar_label: 中立資料存取
 description: 透過 persistence/database 中立執行器與 Dialect，讓同一份 Application 與 Repository 程式碼無痛對應 PostgreSQL、MySQL 或 SQLite。
 ---
 

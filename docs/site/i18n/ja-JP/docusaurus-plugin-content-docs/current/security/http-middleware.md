@@ -1,5 +1,6 @@
 ---
 title: HTTP ミドルウェアと DI バインディング
+sidebar_label: Middleware と DI
 description: transport/http の Application・BuildAround・BindService・BindHandler でネイティブ HTTP ミドルウェアチェーンを明示的に組み立て、公式順序規則と 5 モジュールのセキュリティヘッダー推奨事項を確認します。
 ---
 

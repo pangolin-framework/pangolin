@@ -1,5 +1,6 @@
 ---
 title: 建立專案：pangolin new
+sidebar_label: new（建立專案）
 description: 使用 pangolin new 建立 tenant-only、organization-enabled 或含 SignalR 即時通訊的獨立 Go 專案，檢視目錄結構與完整啟動流程。
 ---
 

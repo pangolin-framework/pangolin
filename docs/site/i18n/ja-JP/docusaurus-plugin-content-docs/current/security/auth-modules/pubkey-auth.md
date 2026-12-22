@@ -1,6 +1,6 @@
 ---
 title: 公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証（modules/pubkeyauth）
-sidebar_label: 公開鍵アウトオブバンド認証
+sidebar_label: 公開鍵チャレンジ認証
 description: panGOlin の modules/pubkeyauth 完全ガイド：Public-Key Challenge-Response Authentication with Out-of-Band Enrollment、RFC 10027 Section 6.1.16 確認コードフロー、手動公開鍵インポート、3 ヘッダー NUL 区切り Audience 結合 Ed25519 検証、および二重証明鍵輪換。
 ---
 

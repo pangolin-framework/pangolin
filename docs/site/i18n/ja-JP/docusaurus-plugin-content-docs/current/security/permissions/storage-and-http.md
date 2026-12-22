@@ -1,6 +1,6 @@
 ---
 title: 3DB 永続化・FORCE RLS・管理 HTTP API
-sidebar_label: DB 永続化と管理 API
+sidebar_label: 永続化と管理 API
 description: security/policy/database で PostgreSQL・MySQL 8.4・SQLite にロールと Grant を永続化し、UOW 内外の FORCE RLS 短トランザクションと security/policy/http 管理エンドポイントを構成します。
 ---
 

@@ -1,11 +1,16 @@
 ---
-title: Scoped Memory Cache (Multi-Tenant Isolated Cache)
-description: Use an in-memory cache that automatically includes full Tenant/Scope keys, paired with TTL, concurrent load coalescing, and invalidation notifications to eliminate cross-tenant cache leaks.
+title: Multi-Tenant Cache & Ephemeral Store
+sidebar_label: Cache & Ephemeral Store
+description: Use an automatically tenant/scope-isolated cache with generic Typed[T], explicit HostResource, batch GetMany/SetMany, atomic EphemeralStore, TTL, concurrent load coalescing, and invalidation notifications.
 ---
 
 > **Where you are in the architecture**: `Application / Platform Read Path` **`[ platform/cache (auto-scoped Keys + TTL + Load coalescing + Invalidation events) ]`**
 >
 > **Recommended prerequisites**: Run the [Layered Settings complete example](settings.mdx) (`go run ./platform-services`) first and observe the first line of output: `Tenant cache isolated: true`.
+
+:::tip[New in v0.4.0]
+`v0.4.0` extends `platform/cache` with the neutral `cache.Store` interface, generic `Typed[T]`, explicit `HostResource`, batch `GetMany`/`SetMany`, and atomic `EphemeralStore`. For the shared multi-instance Redis backend, see **[Redis Adapter](redis-adapter.md)**.
+:::
 
 ## Why Can't Multi-Tenant Systems Just Use a Plain `map` or Hand-Concatenated Cache Keys?
 
@@ -45,7 +50,7 @@ Private=true (permission-sensitive result): also appends principal_kind / princi
 1. **Prevent stale loads from backfilling**: Calling `Delete` to remove a local cache entry also blocks any in-flight `loader` that started *before* `Delete`, preventing slow stale results from overwriting the freshly cleared entry.
 2. **Cross-node invalidation notifications**: `NewMemory` can optionally inject a `Publisher` to emit invalidation events carrying `application`/`version`/full `Scope`. Receivers must first re-authorize that Scope using current service credentials before calling `Apply` (events for a different application, version, or Scope are rejected immediately; `Apply` clears all `principal`/`revision` variants under that resource without re-publishing).
 3. **Cross-process reliability and multi-node boundaries**:
-   - The Memory Adapter of `platform/cache` itself provides **no cross-process sharing or reliable delivery guarantees** (for reliable cross-process invalidation, pair it with [Outbox](../events/reliable-delivery.md); for shared multi-instance caching, use the isolated `platform/cache/redis` sub-module covered in [Distributed Locks and Redis Cache](distributed-locks-and-redis.md)).
+   - The Memory Adapter of `platform/cache` itself provides **no cross-process sharing or reliable delivery guarantees** (for reliable cross-process invalidation, pair it with [Outbox](../events/reliable-delivery.md); for shared multi-instance caching, use the isolated `platform/cache/redis` sub-module covered in **[Redis Adapter](redis-adapter.md)**).
    - A `cache.Delete` failure after database commit **does not roll back the business transaction**. For consistency-critical reads, add source version verification (as in [Settings](settings.mdx)) or query the source database directly.
 
 ---
@@ -55,6 +60,48 @@ Private=true (permission-sensitive result): also appends principal_kind / princi
 - Call `Stats()` to obtain `Hits`, `Misses`, `Loads`, `Coalesced`, `Invalidations`, and `Evictions` counters (without unbounded Tenant/Organization labels, preventing metric cardinality explosion).
 - This service starts no background goroutines, so it requires no separate `Close()`; its lifecycle belongs to the assembling module that created it.
 
+---
+
+## 5. Typed Cache, Batch Reads/Writes & Explicit Host Keys
+
+`platform/cache` decouples memory and Redis backends behind `cache.Store` with batch `GetMany`/`SetMany` support, while `cache.Typed[T]` provides type-safe serialization and singleflight stampede protection:
+
+```go
+package example
+
+import (
+	"context"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/platform/cache"
+)
+
+type PlanSummary struct {
+	Code  string `json:"code"`
+	Quota int64  `json:"quota"`
+}
+
+func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) {
+	typed, err := cache.NewTyped[PlanSummary](store)
+	if err != nil {
+		return PlanSummary{}, err
+	}
+	// Explicit Host keys require no tenant binding and are structurally disjoint from scoped keys.
+	res := cache.HostResource("editions", "plan", "pro")
+	return typed.Load(ctx, res, 5*time.Minute, func(context.Context) (PlanSummary, error) {
+		return PlanSummary{Code: "pro", Quota: 1000}, nil
+	})
+}
+```
+
+---
+
+## 6. Atomic Ephemeral Auth State (`EphemeralStore`)
+
+Login challenges, device registrations, replay nonces, and window counters share `cache.EphemeralStore` (`SetNX`, `GetAndDelete`, `CompareAndSwap`, `IncrementWindow`) with identical Memory (`cache.NewMemoryEphemeral`) and Redis Lua (`platform/cache/redis`) implementations. See **[Redis Adapter](redis-adapter.md)** for multi-instance deployment.
+
 ## Next Steps
 
-Move into background jobs and production operations: start with **[Persistent Background Jobs](jobs.md)** to learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.
+- **[Distributed Locks (`platform/lock`)](distributed-locks-and-redis.md)**: Learn `Locker`, `Lease`, fencing tokens, and PostgreSQL advisory locks.
+- **[Redis Adapter](redis-adapter.md)**: Switch `Cache`, `EphemeralStore`, `Locker`, rate limiting, and login throttling to the shared Redis Lua backend.
+- **[Persistent Background Jobs](jobs.md)**: Learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.

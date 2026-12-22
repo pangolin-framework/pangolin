@@ -1,5 +1,6 @@
 ---
 title: Command Idempotency & Reconciliation
+sidebar_label: Idempotency
 description: Use database unique constraints and same-transaction result persistence so critical writes like payments and order creation can be safely retried and reliably reconciled on UOW_COMMIT_UNKNOWN.
 ---
 

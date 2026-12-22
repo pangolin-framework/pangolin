@@ -1,5 +1,6 @@
 ---
 title: "Bookstore: 認証とデータベースを備えた API の構築"
+sidebar_label: Bookstore チュートリアル
 description: 完全な Bookstore API と独立したイベント Worker を起動し、JWT 認証・PostgreSQL トランザクションコミット・クロステナント 403 拒否・非同期イベント投影を実際に検証するとともに、サンプルソースの読み方を学びます。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: 機能モジュール（Module）
+sidebar_label: モジュール
 description: panGOlin がコンパイル時の Module struct と型付き依存グラフ（DAG）を使って業務境界を定義し、起動・停止順序を自動計画する仕組みを理解します。
 ---
 

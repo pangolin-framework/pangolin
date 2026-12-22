@@ -1,5 +1,6 @@
 ---
 title: 用 Nested 撤銷選用步驟
+sidebar_label: 巢狀交易（Nested）
 description: 以套用優惠券為例，區分局部回滾、整筆只能回滾，以及提交結果未知。
 ---
 

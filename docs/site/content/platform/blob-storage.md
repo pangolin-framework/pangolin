@@ -1,5 +1,6 @@
 ---
 title: 檔案管理（Blob Containers）、用量與配額
+sidebar_label: 檔案儲存（Blob）
 description: Typed Blob Container、預設 Fallback、兩階段 Stage/Commit、背景孤兒檔 GC、用量統計、方案配額與獨立 S3 sub-module。
 ---
 

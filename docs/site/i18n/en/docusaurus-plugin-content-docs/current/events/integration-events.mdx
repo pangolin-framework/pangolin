@@ -1,5 +1,6 @@
 ---
 title: Using Integration Events (Versioned Event Contracts)
+sidebar_label: Integration Events
 description: Learn the standard Event Envelope structure through a dependency-free example and understand why cross-process events must use the two-phase "same-transaction Outbox → Broker → Inbox deduplication" pattern.
 ---
 
@@ -86,12 +87,12 @@ Full source code (demonstrating Envelope creation, encoding, and decoding):
 
 > Want to experience a complete end-to-end API + NATS + Worker event flow? Run the **[Bookstore Tutorial](../tutorials/bookstore.md)** (the demo automatically provisions the dedicated `BOOKSTORE_DEMO` stream).
 
-## Next Steps
-
-Head to **[Assembling Reliable Event Delivery](reliable-delivery.md)** for a drop-in `setup/events.go` assembly file and a deep dive into Local Events, Outbox Workers, Inbox Workers, and capacity backpressure.
-
 :::tip[New in v0.9.0]
 
 Generate public fields with a [Value Object codec](../data/value-objects.md) and register a schema per version. Preserve the original payload when upgrading a value on the consumer.
 
 :::
+
+## Next Steps
+
+Head to **[Assembling Reliable Event Delivery](reliable-delivery.md)** for a drop-in `setup/events.go` assembly file and a deep dive into Local Events, Outbox Workers, Inbox Workers, and capacity backpressure.

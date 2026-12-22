@@ -1,5 +1,6 @@
 ---
 title: "Creating a Project: pangolin new"
+sidebar_label: new
 description: Create a standalone tenant-only, organization-enabled, or SignalR realtime Go project with pangolin new, inspect the directory layout, and run the startup verification flow.
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: Extensible Login and Authentication
+sidebar_label: Authentication
 description: Learn how panGOlin separates credential extraction, login verification, and trusted identity installation to support JWT, sessions, or custom authentication modules seamlessly.
 ---
 

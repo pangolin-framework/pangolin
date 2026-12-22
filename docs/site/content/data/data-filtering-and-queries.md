@@ -1,5 +1,6 @@
 ---
 title: 型別安全 DataFilter 與查詢建構
+sidebar_label: 過濾與查詢建構
 description: 使用泛型 persistence/datafilter 管理業務濾鏡（軟刪除與自訂濾鏡），並以 EntityMeta[T] 流暢建構跨方言查詢、樂觀更新與軟刪除 SQL。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: Declarative State Machine
+sidebar_label: State Machine
 description: Zero-dependency generic state machine with startup graph validation, Mermaid export, strict UOW and tenant boundaries, sync/async guards, permissions, events, and 3-DB transition history.
 ---
 

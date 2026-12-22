@@ -1,5 +1,6 @@
 ---
 title: 用 CLI 建立自己的 Bookstore
+sidebar_label: CLI 生成 Bookstore
 description: 使用 pangolin CLI 一鍵生成獨立 Go 專案（支援 tenant-only 與 organization 兩種 Profile），學會新增可執行測試的業務模組、產生 OpenAPI 與執行 doctor 診斷。
 ---
 

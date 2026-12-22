@@ -1,6 +1,6 @@
 ---
 title: Capture an order price with a Value Object
-sidebar_label: Money and versioned codecs
+sidebar_label: Versioned Wire Codec
 description: Build immutable money values, compare them and generate versioned event codecs.
 ---
 

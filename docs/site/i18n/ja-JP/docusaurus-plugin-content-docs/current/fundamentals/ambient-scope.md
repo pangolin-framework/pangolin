@@ -1,5 +1,6 @@
 ---
 title: Ambient Scope（明示的環境スコープ）
+sidebar_label: Ambient Scope
 description: panGOlin が kernel/ambient の不変 Copy-on-Write ネストチェーンによって GLS を置き換え、並行分離、明示的コンテキスト伝播、および改ざん防止セキュリティ境界を両立する仕組みを理解します。
 ---
 

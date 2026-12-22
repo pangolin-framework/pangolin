@@ -1,5 +1,6 @@
 ---
 title: "Bookstore: Build an API with Authentication and a Database"
+sidebar_label: Bookstore API
 description: Start the complete Bookstore API and standalone event worker to verify JWT authentication, PostgreSQL transactions, cross-tenant 403 enforcement, asynchronous event projection, and source layout.
 ---
 
