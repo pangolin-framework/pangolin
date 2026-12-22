@@ -274,6 +274,8 @@ func (m *CatalogModule) Configure(b module.RootBuilder) error {
 
 **Root 選配強型別啟動 Options（0.9.0-dev 增補）：** Root 裝配模式另提供選配 `kernel/options`（`Add[T]`、`Spec[T]`、`Configure[T]`、`Options[T].Value()`、`NewStatic[T]`），僅依賴 `kernel/module`、`kernel/config` 與標準庫。唯一整合點位於 `kernel/runtime/root.go` 的 `StartRoot` 內 `readerWithDefaults` 之後、`comp.seal` 之前（不更動公開 `module.RootBuilder`、`runtime.Options`、`Host.Start`、`config.Reader` 與 `app.Run`）。優先序固定為 `Defaults() < 宿主 Configure 委派（依傳入順序）< SetDefault < defaults < file < environment < cli`；只綁定 `config.Reader` 既有鍵，不回寫 Reader。由 owner 提供無副作用的 `Clone` 隔離可變引用，並於初始、委派後、驗證副本、封存及每次 `Value()` 複製。預設註冊為模組私有 Singleton（跨模組需顯式 `Export` + 直接相依，不自動雙註冊裸 `T`）；物化失敗或 panic 以 `Err*` 分類與受控安全欄位回傳（不洩漏原值、任意解析錯誤或 panic payload）並阻止進入 `Seal`、`Start` 與 `Ready`。首版明確排除綁定後通用 `PostConfigure`、新的 `Named` Options API（改用 `di.NewKey` 或獨立型別）、每請求 `Snapshot` 重綁與熱更新 `Monitor`（動態租戶值歸 `platform/settings`／`platform/features`）。
 
+**Root 選配單次走訪（0.9.0-dev 增補）：** `kernel/runtime` 另提供 `RootVisitor`、`VisitingRootHost` 與 `StartRootWithVisitor(ctx, host, visit, roots...)`，`kernel/app` 另提供 `WithRootVisitor(visit)`（均不更動 `Host`、`RootHost`、`module.Runtime`、`module.Module` 或既有 `StartRoot`／`app.Run` 行為）。僅在顯式啟用時，於 `options` 物化與 `comp.seal` 之後、`StartupChecks` 之前，依 `plan.Plan.Ordered` 單次走訪同一份 `plan.Instances`，逐筆檢查取消；非法圖零回呼、未支援自訂 `Host` 回錯、重複或 nil `WithRootVisitor` 拒絕啟動。任何走訪錯誤皆觸發完整清理且不得進入 `StartupChecks`、`Start` 或 `Ready`。
+
 <a id="s-3"></a>
 
 ## 3. 請求管線與應用服務
@@ -330,6 +332,8 @@ flowchart TB
 **例外：** Streaming／SSE／WebSocket 的回應可能先於工作完成，因此不得讓同一個資料庫交易涵蓋串流生命週期。使用獨立短交易、明確確認訊息或狀態輪詢，對外文件不得宣稱「串流完成等同交易提交」。
 
 **選配原生 HTTP Middleware 組裝與 DI 綁定（0.9.0-dev 增補）：** `transport/http` 提供選配 `Application`（`NewApplication`、`NewApplicationWithRuntime`、`Use`、`Group`、`Handle`、`Build`、`BuildAround`）與 `BindService[Owner, T]`、`BindHandler[Owner, T]`（不公開裸 `UseService[T]`，不反向 import `platform/*` 或業務模組）。宿主獨占 `Use` 決定權與註冊順序；載入模組、註冊服務與建置皆不得隱式掛載中介或依相依圖重排。`BuildAround(existing)` 專用於包裝既有 mux／`VersionedRouter`／協定入口（僅允許全域 `Use`，拒絕混用自建路由或群組，保留既有 404／405／redirect）；`Build()` 依「全域 → 外群組 → 內群組 → 單路由 → Handler」組裝新路由（`Group` 僅繼承中介、不拼接路徑），封存一次且失敗不發布半成品。受保護 `Pipeline`／`Endpoints` 維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序，首版不拆成可漏掛或自由換序的全域中介；`ServerParticipant.Wrap` 維持最外層 admission/drain。使用 DI 綁定時僅擷取 `rt.OpenScope`，於 admission 後為每請求建立單一 `Operation` scope（經私有 `ambient.Var[di.Scope]` 傳遞）並一律以 `context.WithoutCancel` defer 關閉。新 `Application` 預設不掛載任何安全標頭或預設中介；`oidcserver` 與 `realtime`/SignalR 應留在通用標頭鏈外，`objecttags`、`objectversioning`、`serialnumber` 若選配安全標頭建議僅套於目標群組，HSTS 須由站台或顯式組態控制。
+
+**選配 HTML Endpoint、靜態檔、MVC 與 Pages（0.9.0-dev 增補）：** `transport/http` 另提供 `HTMLQueryEndpoint[Res]`、`HTMLCommandEndpoint[Req, Res]`、`ScopedHTMLQueryEndpoint[Action, Res]`、`ScopedHTMLCommandEndpoint[Action, Req, Res]` 與 `WithMaxHTMLBytes`、`WithScopeCleanupTimeout`，與既有 JSON `QueryEndpoint`／`CommandEndpoint` 共用同一條 admission、嚴格輸入解碼、UOW（`ReadOnly`／`ReadWrite`）、`ResourcePolicy`／`ResourceCheck` 與安全錯誤路徑；Scoped 變體僅在 admission 與輸入驗證通過後才開啟單一 `Operation` DI Scope，並於結束／取消／panic 時以有界 `context.WithoutCancel` 關閉。`Command` 確認提交後渲染失敗、超限或 panic（尚未送出標頭時）回 `500` 問題回應並保留 `outcome: "committed"` 與 `operationId`；`Query` 渲染失敗不標 `committed`；`UOW_COMMIT_UNKNOWN` 維持 `503`、`unknown` 且不執行渲染；已送出標頭後僅記錄結果，不再寫出第二份回應。`transport/http/staticfiles` 僅依賴標準庫並回傳 `func(http.Handler) http.Handler`，可獨立掛入 `Application` 並保留外層 `Cache-Control: no-store`（含 Go 1.27 `http.ServeContent` 的 `416` 回應）。`transport/http/mvc` 與 `transport/http/pages` 單向呼叫父套件工廠，提供 `Router.Mount(*pghttp.Application, ...pghttp.Middleware)` 與獨立 `Build()`，不得自行建立中介堆疊、UOW 或 HTTP Server，且不反射掃描路由或更動 `CookieCredentials` 的預設 CSRF 拒絕邊界。
 
 <a id="s-3.2"></a>
 
@@ -402,6 +406,8 @@ Aggregate 可保留尚未派送的事件（或由 Use Case 明確追加）；Rep
 允許的整合方式：直接呼叫公開 Application Port（同程序同步）、本機 Domain/Application Event（同程序流程）、版本化 Distributed Integration Event（跨服務非同步）。禁止其他模組直接操作對方的資料表、依賴私有 Go package、或持有對方 Aggregate 的具體實作。跨模組共享查詢優先使用 Query Port 或專用 Read Model。
 
 **中立公開契約的擁有權（2026-11-25 增補）。** 中立介面 Type（如 `security/scope` 等 Port）的**契約擁有者固定且獨立於實作來源**：擁有者明示 export 該契約；實作的註冊／替換來源可以是其他模組（組織 Provider、認證 Adapter 等），但替換仍須遵守 §7.12 的公開契約、Scope ID／membership／revision 保留規則，契約本身不因替換換手。消費方解析該契約只須**直接相依契約擁有者**；Root 安裝的實作模組對其直接依賴的中立契約經進階 As／binding 明示貢獻後即成為該契約的可見實作，消費方不需相依實作模組。未被任何擁有者宣告關聯的跨擁有者型別不會進入候選，結構滿足本身不構成隱式 export；契約擁有者本 package 內對其契約的介面配對（owner-local matching）明確允許。**public export 的範圍只及於跨模組公開 Port：** 模組內部 Repository／Use Case 等私有介面的注入由 §2.2 的擁有者本模組私有介面推論承載，不需要也不得被強制 Export 才可解析——「把內部服務 export 成公開契約」不是合規解法。契約 export 集中在擁有者 package，實作側 As／binding 集中在實作 package（細則見 §2.2／§2.3 Root 裝配契約）。此邊界不得以「可編譯」「剛好滿足介面」宣稱符合性。
+
+**模組化 Web 資源與隔離模板（0.9.0-dev 增補）：** `transport/http/webassets`（僅依賴 `kernel/vfs` 與標準庫）將模組可選宣告 `Resources() (string, fs.FS, error)` 依穩定拓撲順序與四層優先序（模組預設 → 單一可選主題 → 宿主 → 明示開發根）合成分離且不可變的公開（`modules/{id}/...`）與模板（`Views/{id}/...`、`Pages/{id}/...`）兩個 `*vfs.Overlay`，並於疊加前逐層檢查 ID、重複、未知模組覆寫、特殊檔、檔案／目錄／祖先衝突與大小寫別名碰撞。開發期覆寫由 `webassets.OpenDevRoots` 為各授權目錄分別建立互不重疊的 `os.OpenRoot`，禁止共同父目錄搭配 `os.DirFS`／`fs.Sub`。`transport/http/views`（僅依賴標準庫）以 `html/template` 與 `missingkey=error` 為每個入口建立隔離模板集合，拒絕額外 `define`／`block` 與未宣告引用，正式環境於啟動期試渲染後不可變發布；開發期 `ReloadOnRender` 按次重建完整集合，失敗不汙染既有實例。`staticfiles.Settings`、`views.Settings`、`webassets.DevRootsConfig` 提供 `Clone`／`Validate`，可直接搭配 `kernel/options.Add` 管理啟動組態。
 
 <a id="s-5"></a>
 

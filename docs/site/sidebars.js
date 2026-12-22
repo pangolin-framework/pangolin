@@ -67,9 +67,13 @@ module.exports = {manual: [
     ]},
     'security/resource-scopes',
     'security/organizations',
+  ]},
+  {type: 'category', label: 'HTTP 與 Web', items: [
     'security/http-and-audit',
     'security/http-hardening',
     {type: 'doc', id: 'security/http-middleware', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'security/web-resources-staticfiles', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'security/web-resources-mvc-pages', className: 'pg-sidebar-new'},
     'security/api-versioning',
   ]},
   {type: 'category', label: '事件', items: [
