@@ -272,6 +272,8 @@ func (m *CatalogModule) Configure(b module.RootBuilder) error {
 
 預設優先序：`編譯期預設 < config file < environment < CLI flags`；Secrets 由環境或密鑰管理服務注入，不能寫入可提交至 Git 的檔案。啟動時驗證：Port 範圍、PostgreSQL DSN、JWT Issuer/Audience、Broker 選擇、租戶模式、Outbox 開關及 Worker 容量。支援以不同 Config Profile 建立測試 Runtime，但不允許在請求途中改寫已封存的啟動設定。
 
+**Root 選配強型別啟動 Options（0.9.0-dev 增補）：** Root 裝配模式另提供選配 `kernel/options`（`Add[T]`、`Spec[T]`、`Configure[T]`、`Options[T].Value()`、`NewStatic[T]`），僅依賴 `kernel/module`、`kernel/config` 與標準庫。唯一整合點位於 `kernel/runtime/root.go` 的 `StartRoot` 內 `readerWithDefaults` 之後、`comp.seal` 之前（不更動公開 `module.RootBuilder`、`runtime.Options`、`Host.Start`、`config.Reader` 與 `app.Run`）。優先序固定為 `Defaults() < 宿主 Configure 委派（依傳入順序）< SetDefault < defaults < file < environment < cli`；只綁定 `config.Reader` 既有鍵，不回寫 Reader。由 owner 提供無副作用的 `Clone` 隔離可變引用，並於初始、委派後、驗證副本、封存及每次 `Value()` 複製。預設註冊為模組私有 Singleton（跨模組需顯式 `Export` + 直接相依，不自動雙註冊裸 `T`）；物化失敗或 panic 以 `Err*` 分類與受控安全欄位回傳（不洩漏原值、任意解析錯誤或 panic payload）並阻止進入 `Seal`、`Start` 與 `Ready`。首版明確排除綁定後通用 `PostConfigure`、新的 `Named` Options API（改用 `di.NewKey` 或獨立型別）、每請求 `Snapshot` 重綁與熱更新 `Monitor`（動態租戶值歸 `platform/settings`／`platform/features`）。
+
 <a id="s-3"></a>
 
 ## 3. 請求管線與應用服務
@@ -326,6 +328,8 @@ flowchart TB
 **注意：** 伺服器在 Commit 後送出成功回應時，網路中斷仍可能造成「資料已提交、用戶端沒收到結果」。因此對可重試寫入 API 必須使用 Idempotency-Key 或操作狀態查詢。
 
 **例外：** Streaming／SSE／WebSocket 的回應可能先於工作完成，因此不得讓同一個資料庫交易涵蓋串流生命週期。使用獨立短交易、明確確認訊息或狀態輪詢，對外文件不得宣稱「串流完成等同交易提交」。
+
+**選配原生 HTTP Middleware 組裝與 DI 綁定（0.9.0-dev 增補）：** `transport/http` 提供選配 `Application`（`NewApplication`、`NewApplicationWithRuntime`、`Use`、`Group`、`Handle`、`Build`、`BuildAround`）與 `BindService[Owner, T]`、`BindHandler[Owner, T]`（不公開裸 `UseService[T]`，不反向 import `platform/*` 或業務模組）。宿主獨占 `Use` 決定權與註冊順序；載入模組、註冊服務與建置皆不得隱式掛載中介或依相依圖重排。`BuildAround(existing)` 專用於包裝既有 mux／`VersionedRouter`／協定入口（僅允許全域 `Use`，拒絕混用自建路由或群組，保留既有 404／405／redirect）；`Build()` 依「全域 → 外群組 → 內群組 → 單路由 → Handler」組裝新路由（`Group` 僅繼承中介、不拼接路徑），封存一次且失敗不發布半成品。受保護 `Pipeline`／`Endpoints` 維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序，首版不拆成可漏掛或自由換序的全域中介；`ServerParticipant.Wrap` 維持最外層 admission/drain。使用 DI 綁定時僅擷取 `rt.OpenScope`，於 admission 後為每請求建立單一 `Operation` scope（經私有 `ambient.Var[di.Scope]` 傳遞）並一律以 `context.WithoutCancel` defer 關閉。新 `Application` 預設不掛載任何安全標頭或預設中介；`oidcserver` 與 `realtime`/SignalR 應留在通用標頭鏈外，`objecttags`、`objectversioning`、`serialnumber` 若選配安全標頭建議僅套於目標群組，HSTS 須由站台或顯式組態控制。
 
 <a id="s-3.2"></a>
 
@@ -1488,6 +1492,8 @@ pangolin generate openapi
 - Security／Performance：跨租戶與權限矩陣、敏感資料遮罩、容量、p95／p99、長時間積壓與復原。
 
 **每個下列表列都是可執行驗收案例：** setup 為前置欄，刺激為操作欄，預期結果為斷言欄；任何相反結果皆失敗。證據一律包含 commit／Go／DB／Broker 版本、配置與 seed、測試命令／結果、經遮罩的事件／操作 ID；資料一致性案例另存提交後獨立連線查詢結果與訊息觀測，併發案例另存 barrier 時點，coverage 案例另存原始 profile 與分母清單。測試過程讀到未提交資料不能充當提交證據。
+
+- **官方 Middleware 靜態順序警告（開發工具，0.9.0-dev 增補）**：`tools/archguard.CheckMiddlewareOrder`（獨立 CLI 子命令 `pangolin middleware-check`）與 `archguard.Check` 的阻斷式 `Violation` 分流，僅於開發期執行、不進入建置／啟動／請求路徑。首版僅針對可由 `go/ast` + `go/types` 確定的兩類反例（`MW_ORDER_RATELIMIT_BEFORE_CLIENT`、`MW_ORDER_FEATURE_BEFORE_PROPAGATION`）輸出警告；順序警告單獨出現時程序結束碼為 0，不附自動修正，不確定時一律略過，解析或型別資訊不足則另列「未分析」。
 
 <a id="s-13.2"></a>
 

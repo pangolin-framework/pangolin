@@ -31,3 +31,5 @@
 - [ADR13：首版 CLI 的同版 Runtime Bundle](ADR13-cli-runtime-bundle.md)
 
 [ADR22 交易內的局部復原與值快照](ADR22-nested-uow-values.md)
+
+[ADR24 選配 HTTP Middleware 組裝、Root Options 與靜態順序警告](ADR24-middleware-and-options.md)

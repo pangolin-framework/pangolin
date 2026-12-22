@@ -90,3 +90,9 @@ v0.8.0 完成跨模組安全、交易原子性、併發圍欄與防回歸治理�
 - OIDC 世代／Revision／Incarnation／LinkID 實例圍欄與多來源角色所有權（`4920004`、`4920005`、`4920006`、`4920008`、`4920009`）：`CompareAndSwapProvider`、`Config.LinkTx`、`VerifyLink`、`policy.RoleAssignment.Origin` 與歷史對帳指南（[oidc-origin-reconciliation.md](oidc-origin-reconciliation.md)）。
 - Blob 硬配額帳本／硬上傳租約／晚到寫入圍欄墓碑與 ObjectVersioning 交易墓碑修剪（`4920002`、`4920003`）：`AbandonUpload`、`FinalizeOrphan`、`Replace`、`OverwriteFromStaged` 與 `objectversioning/blob.PruneCleanup` 共享引用保護。
 - PostgreSQL `FORCE RLS` 完整覆蓋與啟動檢查（`4920007_jobs_worker_enqueue.sql`）：`security/policy/database.Store` 全方法經 `withExec` 帶入可信 binding RLS、`postgres.ValidateAppRole`，以及統一驗證管線與不變量／歷史升級／定向變異防回歸治理體系（`tests/quality/invariants.json`、`scripts/regression_governance.py`、`scripts/usecase_evidence.py`、`scripts/history_regressions.py`、`scripts/regression_mutations.py`）。
+
+0.9.0-dev 新增選配 HTTP Middleware 組裝、Root Options 與非阻斷靜態順序分析（詳見 [ADR24](../adr/ADR24-middleware-and-options.md) 與 [使用指南](middleware-and-options.md)）：
+- `kernel/options` 與 `kernel/runtime/root.go`：純選配 Root 強型別啟動設定（`Add[T]`、`Options[T].Value()`、`NewStatic[T]`）。
+- `transport/http`（`application.go`、`bind.go`）：`Application`（`Build`／`BuildAround`）與 `BindService`／`BindHandler` Operation DI 綁定。
+- `tools/archguard/middleware_order.go` 與 `cmd/pangolin`（`middleware-check`）：與阻斷式 `Violation` 分流的官方中介靜態順序警告。
+- `tests/integration/middleware`：SQLite UOW、32 併發與官方中介順序語意整合測試。

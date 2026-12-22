@@ -134,6 +134,7 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 		return err
 	}
 	defaults := map[string]string{}
+	var pending []pendingConfig
 	// Full phase barriers: all modules per phase, then the next phase. Each
 	// hook gets a trusted builder stamped with its owner; the builder and the
 	// engine-side registrar handles are revoked when the hook exits, so
@@ -158,7 +159,7 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 			if hook == nil {
 				continue
 			}
-			b := newRootBuilder(comp, m.Name, defaults)
+			b := newRootBuilder(comp, m.Name, defaults, &pending)
 			if err = runRootHook(hook, b); err != nil {
 				return fmt.Errorf("%s %s: %w", phase.name, m.Name, err)
 			}
@@ -166,6 +167,14 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 	}
 	if h.reader, err = h.readerWithDefaults(defaults); err != nil {
 		return err
+	}
+	for _, step := range pending {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = step.fn(h.reader); err != nil {
+			return fmt.Errorf("options %s: %w", step.owner, err)
+		}
 	}
 	if h.container, err = comp.seal(ctx); err != nil {
 		return err
@@ -284,10 +293,16 @@ type rootComposition interface {
 // operations against revoke: Revoke waits for in-flight operations to
 // complete, so no SetDefault write or engine registration lands after the
 // revoke barrier; the engine keeps its own session guards for Services.
+type pendingConfig struct {
+	owner string
+	fn    func(config.Reader) error
+}
+
 type rootBuilder struct {
 	comp     rootComposition
 	owner    string
 	defaults map[string]string
+	pending  *[]pendingConfig
 	services module.Services
 
 	mu       sync.Mutex
@@ -295,10 +310,31 @@ type rootBuilder struct {
 	inFlight sync.WaitGroup
 }
 
-func newRootBuilder(comp rootComposition, owner string, defaults map[string]string) *rootBuilder {
-	b := &rootBuilder{comp: comp, owner: owner, defaults: defaults, live: true}
+func newRootBuilder(comp rootComposition, owner string, defaults map[string]string, pending *[]pendingConfig) *rootBuilder {
+	b := &rootBuilder{comp: comp, owner: owner, defaults: defaults, pending: pending, live: true}
 	b.services = comp.services(owner)
 	return b
+}
+
+// Owner returns the module name stamped on this hook's builder.
+func (b *rootBuilder) Owner() string {
+	return b.owner
+}
+
+// OnConfig registers a reader-only callback executed after readerWithDefaults
+// succeeds and before comp.seal runs. The callback is rejected after the hook
+// window closes or when nil.
+func (b *rootBuilder) OnConfig(fn func(config.Reader) error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.live {
+		return fmt.Errorf("composition builder for %s is no longer active", b.owner)
+	}
+	if fn == nil || b.pending == nil {
+		return fmt.Errorf("invalid config callback for %s", b.owner)
+	}
+	*b.pending = append(*b.pending, pendingConfig{owner: b.owner, fn: fn})
+	return nil
 }
 
 func (b *rootBuilder) begin() error {

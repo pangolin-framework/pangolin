@@ -497,3 +497,13 @@ In progress。`modules/oidcserver` 與 Identity 唯讀 Session 查核負責 OP-0
 ## 0.9 開發版的受管交易與值物件
 
 沿用既有需求歸屬，UOW-008／013（A22／A27）與完成、事件及對帳案例依[實作計畫](panGOlin-framework_Nested%20UOW%20與%20Value%20Object%20實作計畫.md) P0–P9、V01–V16 交付。本次狀態為 In progress，已記錄[本機整合結果](../docs/evidence/nested-uow-dev.md)。歷史 M2／M3 證據不涵蓋新增行為。
+
+## 0.9 開發版的 Middleware 與 Options
+
+**狀態**：In progress。依[Middleware 與 Options 實作計畫](panGOlin-framework_Middleware%20與%20Options%20實作計畫.md)以純加法、選配組裝交付，15 個既有模組強制遷移數為 0：
+
+- **WP03／M1**：對應 `MOD-001`–`MOD-003`、`CFG-001`、`OPS-001` 及驗收案例 `A01`、`A02`、`A15`、`A46`、`A47`。`kernel/options` 透過 `kernel/runtime/root.go` 的 `StartRoot` 選配回呼（`readerWithDefaults` 之後、`comp.seal` 之前）完成一次綁定、驗證與不可變快照封存；不更動既有 `Host.Start`、`module.RootBuilder`、`runtime.Options`、`config.Reader` 與 `app.Run` 契約。
+- **WP07／M2**：對應 `API-001`、`API-002` 及驗收案例 `A14`、`A48`。`transport/http` 提供選配的 `Application`（`Build`／`BuildAround`）與 `BindService`／`BindHandler`；保留 `ServerParticipant.Wrap` 最外層 admission/drain 及受保護 `Pipeline`／`Endpoints` 內的 `Authenticate → ResolveTenant → ResolveScope` 固定順序，預設不掛載任何中介或安全標頭。
+- **官方靜態順序分析**：`tools/archguard.CheckMiddlewareOrder`（CLI 子命令 `pangolin middleware-check`）與 `archguard.Check` 的 `Violation` 分流，僅針對可靜態證明的兩條規則輸出警告，警告單獨出現時結束碼為 0。
+
+歷史 M1／M2／M6 證據不涵蓋上述新增選配能力，須於同 commit 執行對應單元、併發、整合與閘門驗證後更新狀態。

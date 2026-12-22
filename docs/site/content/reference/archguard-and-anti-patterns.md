@@ -81,3 +81,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - **樂觀鎖傳入 `expectedVersion == 0`**：改用 `domain.Versioned`（從 `1` 起算）與 `EntityMeta[T].BuildOptimisticUpdate`。
 - **Raw SQL 漏加軟刪除條件**：優先使用 `database.EntityMeta[T]` 或 `persistence/bob.ContextualSoftDeleteMod`。
 - **在業務程式或 SQL 中硬寫 `time.Now()`、`time.Sleep()`、`NOW()`**：一律改由建構子注入 `clock.Clock`／`clock.TimerClock`（見[時鐘與時間控制](../fundamentals/clock.md)），測試使用 `*clock.Fake`（推薦 `clock.NewSentinelFake()`）與 `Advance(...)`。
+
+:::tip[New in v0.9.0]
+開發期間可另行執行非阻塞的靜態中介順序警告檢查：`pangolin middleware-check -dir .`（或直接呼叫 `tools/archguard.CheckMiddlewareOrder`）。此工具與 `archguard.Check` 的 `Violation` 完全分流，單獨出現順序警告時結束碼為 `0`，不會自動改寫程式碼，也不進入啟動或請求執行期。首版規則包含 `MW_ORDER_RATELIMIT_BEFORE_CLIENT` 與 `MW_ORDER_FEATURE_BEFORE_PROPAGATION`，無法解析或型別不足的套件會列於 `Unanalyzed` 而不誤報。完整順序表與組裝指南見 [HTTP Middleware 組裝與 DI 綁定](../security/http-middleware.md)。
+:::

@@ -81,3 +81,7 @@ Projects scaffolded with `pangolin new` now ship `archguard_test.go` with `Enfor
 - **Passing `expectedVersion == 0` to optimistic locks**: Use `domain.Versioned` (1-based) and `EntityMeta[T].BuildOptimisticUpdate`.
 - **Forgetting soft-delete filters in raw SQL**: Prefer `database.EntityMeta[T]` or `persistence/bob.ContextualSoftDeleteMod`.
 - **Hardcoding `time.Now()`, `time.Sleep()`, or SQL `NOW()`**: Always inject `clock.Clock` / `clock.TimerClock` via constructors (see [Clock & Deterministic Time](../fundamentals/clock.md)), and test with `*clock.Fake` (prefer `clock.NewSentinelFake()`) plus `Advance(...)`.
+
+:::tip[New in v0.9.0]
+During development, you can run the non-blocking static middleware ordering analyzer via `pangolin middleware-check -dir .` (or `tools/archguard.CheckMiddlewareOrder`). It is separate from `archguard.Check` `Violation`s, exits `0` when only advisory warnings are reported, never rewrites source code, and does not run at startup or request time. Initial rules are `MW_ORDER_RATELIMIT_BEFORE_CLIENT` and `MW_ORDER_FEATURE_BEFORE_PROPAGATION`; packages that cannot be parsed or type-checked are listed under `Unanalyzed` rather than producing false positives. See [HTTP Middleware & DI Binding](../security/http-middleware.md) for the full ordering guide.
+:::
