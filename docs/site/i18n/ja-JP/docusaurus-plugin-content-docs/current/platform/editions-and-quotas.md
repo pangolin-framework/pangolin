@@ -24,6 +24,10 @@ description: features.PlanEvaluator・3DB 対応 platform/features/database・pl
 | `features.Numeric` | 64 ビット整数文字列；`Min` / `Max` およびカスタム `Validator` をサポート | 数値クオータ；`RequireQuota` では **負数（`< 0`）を無制限（unlimited）** として扱います |
 | `features.Selection` | `Options` に含まれる文字列が必須 | プラン階層や動作モードの選択（例：`"free"` / `"pro"` / `"enterprise"`） |
 
+:::note[`Min` / `Max` / `Validator` はドメイン有効範囲専用（調整可能な管理ポリシーは入れない）]
+パーセント `0〜100` や TCP Port `0〜65535`（`RequireQuota` で負数を無制限扱いするなら `>= -1`）のような本質的不変条件を `Min` / `Max` / `Validator` に置きます。**アップロード容量 `50 MiB` やスキャンタイムアウト `120 秒`**のような調整可能な管理ポリシーは `DefaultValue` や各 Edition・Tenant の上書きで表現し、`Max` で固定しないでください。
+:::
+
 `FeatureDefinition` には多言語キー用の `DisplayNameKey` / `DescriptionKey` と、リクエスト評価時に先行検証される任意の `Permission` も設定できます。
 
 ---

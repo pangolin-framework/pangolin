@@ -75,6 +75,12 @@ Register flags via `features.New(settingsResolver, authorizer, definitions)`. Ea
 | **Quota** | Picks the **minimum** across all candidate layers (e.g., Tenant=10, User=50 → `10`) | Set `Default` to the product's maximum allowed quota |
 | **Enum** | Picks the **lowest tier** according to `Options` order (e.g., `["basic", "pro"]`) | Order `Options` strictly from lowest tier to highest tier |
 
+:::warning[Do NOT misuse `Ceiling: true` for domain ranges or adjustable management policies]
+- **Domain validity ranges (domain know-how)**: Values such as percentage `0–100` or TCP port `0–65535` belong in `settings.Definition.Validate` (or `FeatureDefinition.Min` / `Max` in Model B), **not** `Ceiling`.
+- **Adjustable management policies**: Operational defaults such as upload size `50 MiB` or scan timeout `120s` must remain adjustable both **up and down** by admins. If you store `50 MiB` or `120s` as `settings.Definition.Default` and enable `Ceiling: true`, lower layers will be permanently capped at `50 MiB` / `120s` and unable to raise it. Use regular `platform/settings` (`Ceiling: false`, `DisallowUserLayer: true`, domain-only `Validate > 0`) or Model B **`PlanEvaluator`** (`Default < Edition < Tenant`, overridable in both directions).
+- **Use `Ceiling: true` only** for strict monotonic limits where lower layers may tighten further and never loosen, with `Default` set to the true domain/system maximum (e.g., `true` for a boolean kill-switch or `100` for a percentage cap).
+:::
+
 ### Example: Defining and Evaluating Settings-Backed Feature Flags
 
 ```go

@@ -153,7 +153,12 @@ func WithEncryptor(enc keyring.EnvelopeEncryptor, purpose string) ServiceOption 
 	}
 }
 
-// WithLockedKeys explicitly marks setting keys as locked against runtime writes.
+// WithLockedKeys explicitly marks setting keys as locked against runtime writes
+// (returning ErrLocked on Update/Delete) while continuing to resolve whatever
+// value is already stored. Unlike WithLockedConfiguration, this does not pin
+// the key to startup Config. Do NOT lock adjustable administrative policies
+// (e.g., upload size 50 MiB, scan timeout 120s) unless runtime tuning is
+// intentionally forbidden.
 func WithLockedKeys(keys ...string) ServiceOption {
 	return func(s *Service) error {
 		for _, k := range keys {

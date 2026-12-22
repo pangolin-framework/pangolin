@@ -24,6 +24,10 @@ description: 使用 features.PlanEvaluator、跨三資料庫 platform/features/d
 | `features.Numeric` | 64 位元整數字串；支援 `Min`／`Max` 上下限與自訂 `Validator` | 配額上限；在 `RequireQuota` 中，**負數（`< 0`）代表無上限（unlimited）** |
 | `features.Selection` | 必須為 `Options` 清單內的值 | 方案等級或模式選擇（例如 `"free"` / `"pro"` / `"enterprise"`） |
 
+:::note[`Min` / `Max` / `Validator` 只放「領域有效範圍」，不放「可調管理政策」]
+例如百分比 `0～100`、TCP Port `0～65535`（或在 `RequireQuota` 允許負數無上限時的 `>= -1`）屬於領域不變量，應設在 `Min`／`Max`／`Validator`；而**上傳容量 `50 MiB`、掃描逾時 `120 秒`**屬於可隨方案與營運調整的管理政策，請放進 `DefaultValue` 或各 Edition 覆寫，不要寫死成 `Max` 上限阻礙未來調整。
+:::
+
 每個 `FeatureDefinition` 還支援：
 - `DisplayNameKey`／`DescriptionKey`：對接 `platform/i18n` 多語系鍵。
 - `Permission`（選填）：若有設定，所有請求範圍評估方法都會先呼叫 `policy.Require(ctx, authorizer, def.Permission, nil)`。

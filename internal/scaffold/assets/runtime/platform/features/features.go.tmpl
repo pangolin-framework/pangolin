@@ -24,14 +24,43 @@ const (
 	Enum    Kind = "enum"
 )
 
+// Definition registers a Settings-backed feature evaluated strictly after
+// Permission authorization.
 type Definition struct {
-	Setting, Permission string
-	Kind                Kind
-	// Ceiling intersects booleans, takes the minimum quota, or caps an enum by
-	// its explicit ascending Options order. Lower layers cannot loosen a parent.
-	Ceiling    bool
-	Options    []string
-	ScopeKinds []string // Empty permits any trusted kind; nonempty is an allowlist.
+	// Setting is the backing key in platform/settings.
+	Setting string
+	// Permission is the mandatory security permission checked via policy.Require
+	// before any setting value is read.
+	Permission string
+	// Kind selects the strict JSON value shape (Boolean, Quota, or Enum).
+	Kind Kind
+	// Ceiling enables monotonic hierarchical capping across ALL candidates,
+	// INCLUDING settings.Definition.Default:
+	//   - Boolean: logical AND across every layer (Default must be true).
+	//   - Quota:   minimum across every layer (Default must be the true max).
+	//   - Enum:    lowest index in ascending Options order.
+	//
+	// WARNING for developers and AI agents — do NOT misuse Ceiling: true:
+	//   - Use Ceiling: true ONLY when lower layers may tighten further and must
+	//     NEVER exceed a parent or system upper bound (e.g., commercial plan cap
+	//     or kill-switch), with settings.Definition.Default set to the real
+	//     domain/system maximum.
+	//   - Do NOT enable Ceiling: true for adjustable management policies (e.g.,
+	//     upload size 50 MiB, scan timeout 120s) whose Default is an everyday
+	//     value — Default would permanently prevent admins/tenants from raising
+	//     that policy above 50 MiB or 120s. Use regular platform/settings
+	//     (Ceiling: false, DisallowUserLayer: true, domain-only Validate > 0)
+	//     or PlanEvaluator instead.
+	//   - Intrinsic domain validity ranges (e.g., percentage 0..100, TCP port
+	//     0..65535) belong in settings.Definition.Validate or FeatureDefinition
+	//     Min/Max, NOT in Ceiling.
+	Ceiling bool
+	// Options lists allowed enum strings in strictly ascending tier order when
+	// Kind is Enum.
+	Options []string
+	// ScopeKinds optionally restricts evaluation to listed trusted scope kinds.
+	// Empty permits any trusted kind; a nonempty slice acts as an allowlist.
+	ScopeKinds []string
 }
 type Resolver interface {
 	Resolve(context.Context, string) (settings.Result, error)

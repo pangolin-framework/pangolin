@@ -24,6 +24,10 @@ Modules register `Group` and `FeatureDefinition` entries with `features.NewDefin
 | `features.Numeric` | Signed 64-bit integer string; supports `Min` / `Max` and custom `Validator` | Numeric quota; in `RequireQuota`, **negative limits (`< 0`) mean unlimited quota** |
 | `features.Selection` | Must match an entry in `Options` | Plan tier or mode selection (e.g., `"free"`, `"pro"`, `"enterprise"`) |
 
+:::note[`Min` / `Max` / `Validator` encode domain validity bounds, not adjustable management policy]
+Put intrinsic domain invariants such as percentage `0–100`, TCP port `0–65535` (or `>= -1` when negative limits mean unlimited in `RequireQuota`) in `Min`, `Max`, or `Validator`. Keep **adjustable management policies** (such as upload size `50 MiB` or scan timeout `120s`) in `DefaultValue` and Edition/Tenant overrides—never hardcode them as `Max` caps that block future tuning.
+:::
+
 `FeatureDefinition` also supports `DisplayNameKey` / `DescriptionKey` for i18n keys and an optional `Permission` prerequisite checked automatically during request-scoped evaluation.
 
 ---
