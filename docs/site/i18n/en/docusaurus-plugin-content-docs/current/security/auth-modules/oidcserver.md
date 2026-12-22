@@ -1,5 +1,5 @@
 ---
-title: Run an OIDC Server (modules/oidcserver)
+title: OIDC Server (modules/oidcserver)
 sidebar_label: OIDC Server
 description: Connect a reports app to Identity, register a client, exchange a code with PKCE, verify an ID token, and mount the provider in your Go application.
 ---

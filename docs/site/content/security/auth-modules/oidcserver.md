@@ -1,6 +1,6 @@
 ---
-title: 架設 OIDC Server（modules/oidcserver）
-sidebar_label: OIDC Server
+title: OIDC 登入與授權（modules/oidcserver）
+sidebar_label: OIDC 登入與授權
 description: 用既有的 Identity 帳號讓報表系統登入。從啟動 HTTPS、註冊 Client、授權碼與 PKCE 換票，到驗證 ID Token、串接 MFA 與掛載管理 API。
 ---
 

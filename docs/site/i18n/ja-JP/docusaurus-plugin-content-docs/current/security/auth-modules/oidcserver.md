@@ -1,6 +1,6 @@
 ---
-title: OIDC Server を構築する（modules/oidcserver）
-sidebar_label: OIDC Server
+title: OIDC サーバー（modules/oidcserver）
+sidebar_label: OIDC サーバー
 description: Identity のアカウントでレポートアプリにログインします。クライアント登録、PKCE、ID トークン検証、Go アプリへの組み込みを順に説明します。
 ---
 

@@ -45,7 +45,7 @@ module.exports = {manual: [
     {type: 'category', label: '內建認證模組', link: {type: 'doc', id: 'security/auth-modules/overview'}, items: [
       {type: 'doc', id: 'security/auth-modules/accounts', className: 'pg-sidebar-updated'},
       'security/auth-modules/oidc',
-      {type: 'category', label: 'OIDC Server', className: 'pg-sidebar-new',
+      {type: 'category', label: 'OIDC 登入與授權', className: 'pg-sidebar-new',
         link: {type: 'doc', id: 'security/auth-modules/oidcserver'},
         items: [
           'security/auth-modules/oidcserver/quickstart',
