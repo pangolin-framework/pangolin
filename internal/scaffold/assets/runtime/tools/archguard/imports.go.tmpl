@@ -64,7 +64,78 @@ func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath stri
 				Remediation: rem,
 			})
 		}
+
+		// Rule: AI/MCP SDKs, bridge packages, and core layers remain strictly isolated.
+		if msg, rem := checkAIModuleIsolation(relSlash, imp, modulePath); msg != "" {
+			*out = append(*out, Violation{
+				Rule:        "AI_MODULE_ISOLATION",
+				File:        relSlash,
+				Line:        line,
+				Message:     msg,
+				Remediation: rem,
+			})
+		}
 	}
+}
+
+func checkAIModuleIsolation(relSlash, imp, modulePath string) (string, string) {
+	prefix := strings.TrimSuffix(modulePath, "/")
+	inDir := func(dir string) bool {
+		return relSlash == dir || strings.HasPrefix(relSlash, dir+"/")
+	}
+	matchesImp := func(target string) bool {
+		return target != "" && (imp == target || strings.HasPrefix(imp, target+"/"))
+	}
+
+	// Core layers must never import AI/MCP optional modules.
+	for _, core := range []string{"kernel", "application", "domain", "persistence", "security", "tenancy", "events", "platform", "transport"} {
+		if inDir(core) && prefix != "" {
+			for _, aiMod := range []string{"modules/ai", "modules/aitools", "modules/aiagent", "modules/aiworkspace", "modules/mcp"} {
+				if matchesImp(prefix + "/" + aiMod) {
+					return fmt.Sprintf("core package %q imports optional AI/MCP module %q", relSlash, imp),
+						"keep core layers independent of optional AI/MCP modules"
+				}
+			}
+		}
+	}
+
+	// Root AI/tools/agent/workspace packages must never import external AI/MCP SDKs.
+	isOpenAISub := inDir("modules/ai/openai")
+	isMCPSub := inDir("modules/mcp")
+	if !isOpenAISub && !isMCPSub &&
+		(inDir("modules/ai") || inDir("modules/aitools") || inDir("modules/aiagent") || inDir("modules/aiworkspace")) {
+		if strings.HasPrefix(imp, "github.com/openai/openai-go") {
+			return fmt.Sprintf("root AI package %q imports OpenAI SDK %q", relSlash, imp),
+				"keep OpenAI SDK strictly encapsulated inside modules/ai/openai"
+		}
+		if strings.HasPrefix(imp, "github.com/modelcontextprotocol/go-sdk") {
+			return fmt.Sprintf("root AI package %q imports MCP SDK %q", relSlash, imp),
+				"keep MCP Go SDK strictly encapsulated inside modules/mcp"
+		}
+	}
+
+	// Only dedicated HTTP bridge packages may import transport/http.
+	if prefix != "" && matchesImp(prefix+"/transport/http") {
+		if (inDir("modules/ai") && !isOpenAISub) ||
+			(inDir("modules/aitools") && !inDir("modules/aitools/toolhttp")) ||
+			(inDir("modules/aiagent") && !inDir("modules/aiagent/http")) ||
+			inDir("modules/aiworkspace") {
+			return fmt.Sprintf("non-bridge AI package %q imports transport/http (%q)", relSlash, imp),
+				"move HTTP projections into dedicated bridge packages (modules/aitools/toolhttp or modules/aiagent/http)"
+		}
+	}
+
+	// modules/ai (excluding modules/ai/openai) stays decoupled from higher AI/MCP modules.
+	if inDir("modules/ai") && !isOpenAISub && prefix != "" {
+		for _, upper := range []string{"modules/aitools", "modules/aiagent", "modules/aiworkspace", "modules/mcp"} {
+			if matchesImp(prefix + "/" + upper) {
+				return fmt.Sprintf("modules/ai imports higher-level module %q", imp),
+					"keep modules/ai provider-neutral and decoupled from tools, agent, workspace, and MCP"
+			}
+		}
+	}
+
+	return "", ""
 }
 
 func checkModuleBridgeIsolation(relSlash, imp, modulePath string) (string, string) {
