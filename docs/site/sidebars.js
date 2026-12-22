@@ -59,6 +59,8 @@ module.exports = {manual: [
     {type: 'doc', id: 'security/http-middleware', className: 'pg-sidebar-new'},
     'security/http-hardening',
     'security/spa-hosting',
+    {type: 'doc', id: 'security/web-resources-staticfiles', className: 'pg-sidebar-new'},
+    {type: 'doc', id: 'security/web-resources-mvc-pages', className: 'pg-sidebar-new'},
     'security/api-versioning',
     'security/http-propagation',
   ]},

@@ -96,3 +96,11 @@ v0.8.0 完成跨模組安全、交易原子性、併發圍欄與防回歸治理�
 - `transport/http`（`application.go`、`bind.go`）：`Application`（`Build`／`BuildAround`）與 `BindService`／`BindHandler` Operation DI 綁定。
 - `tools/archguard/middleware_order.go` 與 `cmd/pangolin`（`middleware-check`）：與阻斷式 `Violation` 分流的官方中介靜態順序警告。
 - `tests/integration/middleware`：SQLite UOW、32 併發與官方中介順序語意整合測試。
+
+0.9.0-dev 新增選配 MVC、Pages、靜態檔、隔離模板與模組 Web 資源（詳見 [ADR25](../adr/ADR25-mvc-pages-web-resources.md) 與 [使用指南](mvc-pages-web-resources.md)）：
+- `kernel/runtime/root.go` 與 `kernel/app/app.go`：選配單次走訪 `RootVisitor`、`VisitingRootHost`、`StartRootWithVisitor` 與 `WithRootVisitor`。
+- `transport/http/webassets`：僅依賴 `kernel/vfs` 與標準庫的雙分離 Overlay 收集器與獨立 `os.OpenRoot` 開發根（`OpenDevRoots`、`DevRootsConfig`）。
+- `transport/http/staticfiles`（純標準庫）：獨立靜態檔 middleware、`Settings` 與 Go 1.27 `416` `no-store` 標頭保護。
+- `transport/http/views`（純標準庫）：按入口邏輯路徑隔離的 `html/template` 引擎、`Settings` 與型別化 `Renderer[T]`。
+- `transport/http/html_endpoints.go`、`transport/http/mvc`、`transport/http/pages`：共用流程的 HTML／Scoped HTML Endpoint，以及可掛入 `Application` 群組或獨立 `Build()` 的 MVC／Pages 路由器。
+- `tests/integration/webresources`：真實 SQLite、`idempotency.Store`、`kernel/options`、`Application`、五種獨立選配矩陣與生成腳手架相容性整合測試。

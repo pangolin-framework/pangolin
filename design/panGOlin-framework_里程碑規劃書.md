@@ -507,3 +507,13 @@ In progress。`modules/oidcserver` 與 Identity 唯讀 Session 查核負責 OP-0
 - **官方靜態順序分析**：`tools/archguard.CheckMiddlewareOrder`（CLI 子命令 `pangolin middleware-check`）與 `archguard.Check` 的 `Violation` 分流，僅針對可靜態證明的兩條規則輸出警告，警告單獨出現時結束碼為 0。
 
 歷史 M1／M2／M6 證據不涵蓋上述新增選配能力，須於同 commit 執行對應單元、併發、整合與閘門驗證後更新狀態。
+
+## 0.9 開發版的 MVC、Pages 與模組 Web 資源
+
+**狀態**：In progress。依[MVC、Pages 與模組 Web 資源規劃書](panGOlin-framework_MVC、Pages%20與模組%20Web%20資源規劃書.md)與 [ADR25](../docs/adr/ADR25-mvc-pages-web-resources.md) 以純加法、獨立選配交付，並整合 `kernel/options` 與 `transport/http.Application`：
+
+- **WP03／M1**：對應 `MOD-001`–`MOD-003`、`CFG-001`、`OPS-001` 及驗收案例 `A01`、`A02`、`A46`。`kernel/runtime`（`RootVisitor`、`VisitingRootHost`、`StartRootWithVisitor`）、`kernel/app`（`WithRootVisitor`）與 `transport/http/webassets`（雙分離 Overlay、`OpenDevRoots`、`DevRootsConfig`）完成單次走訪與四層資源覆寫。
+- **WP07／M2**：對應 `API-001`、`API-002` 及驗收案例 `A08`、`A13`–`A15`、`A19`、`A42`、`A48`、`A75`。`transport/http/staticfiles`（獨立 stdlib middleware）、`transport/http/views`（隔離 `html/template` 引擎）、`transport/http`（共用流程的 HTML／Scoped HTML Endpoint）、`transport/http/mvc` 與 `transport/http/pages`（支援 `Mount(*pghttp.Application, ...)` 與獨立 `Build()`），保留 `ServerParticipant.Wrap` 與 `CookieCredentials` CSRF 邊界。
+- **生成宿主視窗封口**：`internal/scaffold/assets/common/internal/app/app.go.tmpl` 於 `Start` 僅綁定 listener，於 `StartRoot` 成功 `Ready` 後才啟動 `Serve`。
+
+歷史 M1／M2／M6 證據不涵蓋上述新增 Web 能力，須於同 commit 執行單元、併發 `-race`、fuzz、SQLite 整合、腳手架相容與閘門驗證後更新狀態。

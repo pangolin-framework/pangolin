@@ -39,6 +39,7 @@
         "kernel/vfs:FuzzOverlayPathAndReadDir",
         "transport/http:FuzzClientResolverAndDecodeStrictJSON",
         "transport/http:FuzzSPAHandlerPath",
+        "transport/http/staticfiles:FuzzStaticFilesPath",
         "transport/http/propagation:FuzzVerifyContextToken",
         "persistence/database:FuzzQuerySpecBuildAndIdentifiers",
         "persistence/datafilter:FuzzFilterProtectedTypes",
