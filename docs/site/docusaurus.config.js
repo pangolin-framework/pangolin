@@ -49,9 +49,16 @@ module.exports = {
     theme: {customCss: './src/css/custom.css'},
   }]],
   themes: [['@easyops-cn/docusaurus-search-local', {
-    hashed: 'filename', language: ['en', 'zh', 'ja'], docsDir: 'content',
-    indexBlog: false, indexPages: true, highlightSearchTermsOnTargetPage: true,
-    searchBarPosition: 'right', searchResultLimits: 8,
+    hashed: 'filename',
+    language: ['en', 'zh'],
+    docsDir: 'content',
+    indexBlog: false,
+    indexPages: true,
+    highlightSearchTermsOnTargetPage: true,
+    searchBarPosition: 'right',
+    searchResultLimits: 8,
+    ignoreCssSelectors: ['pre'],
+    zhUserDictPath: path.join(__dirname, 'scripts/zh-hant-dict.txt'),
   }]],
   plugins: [function buildMetadata(context) {
     return {
