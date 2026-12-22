@@ -19,10 +19,12 @@
   ],
   "per_package_exempt_packages": [],
   "optional_submodules": [
+    "modules/ai/openai",
+    "modules/identity/oidc",
+    "modules/mcp",
+    "modules/oidcserver",
     "persistence/bob",
     "persistence/ent",
-    "modules/identity/oidc",
-    "modules/oidcserver",
     "platform/blob/s3",
     "platform/cache/redis"
   ],
@@ -58,7 +60,8 @@
         "modules/serialnumber:FuzzCompileRenderAndStartRoundTrip",
         "modules/serialnumber:FuzzCounterKeyDistinct",
         "modules/objectversioning:FuzzCanonicalizeAndDiff",
-        "modules/webhook:FuzzValidateTargetURLAndSSRF"
+        "modules/webhook:FuzzValidateTargetURLAndSSRF",
+        "modules/aitools/schema:FuzzDecodeStrictAndCompile"
       ]
     },
     "T3_adversarial_security": {
@@ -100,7 +103,12 @@
         "platform/audit:TestAuditExtraPropertiesSensitiveKeyGuardAndTamper",
         "modules/webhook:TestWebhookHardeningSSRFScopesLeaseAndConcurrency",
         "modules/workflow:TestW3_StepOnceCrossTenantAndCrossScopeDenied",
-        "modules/workflow:TestW7_SameTenantDifferentScopeIsolation"
+        "modules/workflow:TestW7_SameTenantDifferentScopeIsolation",
+        "internal/jsonschema:TestDecodeStrictRejections",
+        "modules/aitools:TestPureTransitionApprovalAndPolicyCeilings",
+        "modules/aiworkspace:TestWorkspaceIsLockedCannotBeOverridden",
+        "modules/aiworkspace:TestMCPConnectionSecretRefAndSSRFValidation",
+        "modules/aiagent/http:TestAgentSSEClearsWriteDeadlineAndRejectsUnauthenticated"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -127,7 +135,10 @@
         "platform/audit:TestAuditMonotonicTimestampPrefixArchiveAndConcurrency",
         "platform/audit:TestAuditConcurrentExtraIndexedAttributesAndCursor",
         "platform/jobs:TestCronEnqueueFirstMisfireDeadlineRingBufferAndSkipErrors",
-        "modules/workflow:TestW5_ConcurrentPublishEventAndWaitForEventNoLostEvents"
+        "modules/workflow:TestW5_ConcurrentPublishEventAndWaitForEventNoLostEvents",
+        "modules/aitools:TestExecutorApprovalLifecycleConcurrencyAndUnknownReconciliation",
+        "modules/aitools/database:TestApprovalStoreSQLiteCRUDIsolationEncryptionAndCAS",
+        "modules/aiagent:TestAgentMultiToolPauseResumeNoReplayAndRevocationBlocked"
       ]
     },
     "T5_real_3db_portability": {
@@ -157,7 +168,8 @@
         "tools/archguard:TestFrameworkRepositorySelfCheck",
         "tools/archguard:TestArchguardDetectsViolationsAndHonorsEscapeHatches",
         "tools/archguard:TestArchguardV051AuditRegressions",
-        "tools/archguard:TestArchguardClockDisciplineAdversarialBypasses"
+        "tools/archguard:TestArchguardClockDisciplineAdversarialBypasses",
+        "tools/archguard:TestArchguardEnforcesAIModuleIsolation"
       ]
     },
     "T7_benchmark_and_resource_leak": {
@@ -174,7 +186,9 @@
         "events/local",
         "events/database",
         "modules/serialnumber",
-        "modules/objectversioning"
+        "modules/objectversioning",
+        "modules/aitools",
+        "modules/aiworkspace"
       ]
     }
   }

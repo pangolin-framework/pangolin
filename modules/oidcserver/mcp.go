@@ -14,6 +14,43 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
 
+// MCPGrantChecker performs a read-only liveness check on an OAuth grant issued
+// for this tenant's MCP resource.
+type MCPGrantChecker interface {
+	CheckMCPGrant(ctx context.Context, tenant, clientID, grantID, subject, resource string) error
+}
+
+// CheckMCPGrant verifies in a detached read-only UOW that grantID remains
+// active (not revoked), matches subject/resource, and belongs to an enabled
+// client bound to this server's MCP resource.
+func (s *Server) CheckMCPGrant(ctx context.Context, tenant, clientID, grantID, subject, resource string) error {
+	if s == nil || s.cfg.MCP == nil || ctx == nil {
+		return denied
+	}
+	if tenant != s.cfg.Tenant || resource != s.cfg.MCP.Resource ||
+		strings.TrimSpace(clientID) == "" || strings.TrimSpace(grantID) == "" || strings.TrimSpace(subject) == "" {
+		return denied
+	}
+	boundCtx, err := s.bind(uow.Detach(ctx))
+	if err != nil {
+		return err
+	}
+	return s.cfg.UOW.Within(boundCtx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		cl, v, e := load[clientRecord](c, s.cfg.Store, "client", clientID)
+		if e != nil || v == 0 || cl.Client.Revision != v || cl.Client.Disabled || cl.Client.Resource != resource || !s.validClient(cl.Client) {
+			return denied
+		}
+		a := adapter{Server: s, versions: map[string]int64{}, clients: map[string]Client{clientID: cl.Client}}
+		grant, e := a.Grant(c, grantID)
+		if e != nil || grant.Subject != subject || grant.RevokedAt != 0 || !slices.Equal([]string(grant.Resources), []string{resource}) {
+			return denied
+		}
+		return nil
+	})
+}
+
+var _ MCPGrantChecker = (*Server)(nil)
+
 // MCPConfig describes one canonical HTTPS resource controlled by this tenant.
 type MCPConfig struct {
 	Resource string
@@ -108,7 +145,7 @@ func (s *Server) verifyMCP(ctx context.Context, raw string, _ *http.Request) (*a
 			// A valid token with no effective scope produces the SDK's 403.
 			scopes = nil
 		}
-		info = auth.TokenInfo{UserID: claims.Subject, Scopes: scopes, Expiration: claims.Expiry.Time(), Extra: map[string]any{"tenant": claims.Tenant, "client_id": claims.Client, "owner": s.cfg.Owners[claims.Client].Ref}}
+		info = auth.TokenInfo{UserID: claims.Subject, Scopes: scopes, Expiration: claims.Expiry.Time(), Extra: map[string]any{"tenant": claims.Tenant, "client_id": claims.Client, "grant_id": claims.Grant, "owner": s.cfg.Owners[claims.Client].Ref}}
 		return nil
 	})
 	if e != nil {

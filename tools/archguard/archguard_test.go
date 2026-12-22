@@ -110,6 +110,57 @@ import _ "example.com/app/platform/blob"
 	}
 }
 
+func TestArchguardEnforcesAIModuleIsolation(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, src string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	write("modules/ai/bad_sdk.go", `package ai
+import _ "github.com/openai/openai-go/v4"
+`)
+	write("modules/ai/bad_tools.go", `package ai
+import _ "example.com/app/modules/aitools"
+`)
+	write("modules/aitools/bad_http.go", `package aitools
+import _ "example.com/app/transport/http"
+`)
+	write("modules/aitools/toolhttp/ok_http.go", `package toolhttp
+import _ "example.com/app/transport/http"
+`)
+	write("modules/aiagent/bad_mcp.go", `package aiagent
+import _ "github.com/modelcontextprotocol/go-sdk/mcp"
+`)
+	write("modules/aiagent/http/ok_http.go", `package http
+import _ "example.com/app/transport/http"
+`)
+	write("transport/http/bad_ai.go", `package http
+import _ "example.com/app/modules/aitools"
+`)
+	violations, err := archguard.Check(archguard.Config{
+		RootDir:    root,
+		ModulePath: "example.com/app",
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	count := 0
+	for _, v := range violations {
+		if v.Rule == "AI_MODULE_ISOLATION" {
+			count++
+		}
+	}
+	if count != 5 {
+		t.Fatalf("expected 5 AI_MODULE_ISOLATION violations, got %d: %+v", count, violations)
+	}
+}
+
 func TestFrameworkRepositorySelfCheck(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

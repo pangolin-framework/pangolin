@@ -960,5 +960,107 @@
         "tests/usecases/journeys.TestUC_JRN_09_ApprovalWorkflowI18nReminderCronAndSettings"
       ]
     }
+  },
+  {
+    "id": "INV-AI-001",
+    "owner": "modules/aitools",
+    "statement": "每次清單、呼叫、恢復、重播與查詢均須通過當前 panGOlin 授權與 OAuth 委派天花板；舊清單、同意與 readOnlyHint 絕不擴權。",
+    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "usecases": [
+      "UC-AI-01",
+      "UC-AI-02"
+    ],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "直接執行與 toolhttp 投影之嚴格 JSON、授權撤銷、冪等重播阻擋及跨範圍拒絕結果。",
+      "sources": [
+        "tests/usecases/modules/ai.TestUC_AI_01_StrictSchemaAndToolHTTPParity",
+        "tests/usecases/modules/ai.TestUC_AI_02_AuthzRevocationAndOAuthCeiling"
+      ]
+    }
+  },
+  {
+    "id": "INV-AI-002",
+    "owner": "modules/aitools",
+    "statement": "認領以 expectedRevision 與 claim_token CAS 成功為界，業務成功以根 UOW Commit 確認為界；禁止對 Unknown 盲目重送。",
+    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "usecases": [
+      "UC-AI-03"
+    ],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "核准轉移 CAS、參數竄改拒絕與 UOW_COMMIT_UNKNOWN 轉 Unknown 後唯讀對帳結果。",
+      "sources": [
+        "tests/usecases/modules/ai.TestUC_AI_03_ApprovalCASClaimTokenAndCommitUnknown"
+      ]
+    }
+  },
+  {
+    "id": "INV-AI-003",
+    "owner": "modules/aiagent",
+    "statement": "ConversationStore 為中立真源；ProviderContextStore 綁定 Provider、Model、AuthRevision 與 PolicyVersion，異動即失效。",
+    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "usecases": [
+      "UC-AI-04",
+      "UC-OPENAI-01"
+    ],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "三層儲存分離、撤權與換模型失效壓縮快照、A/B 切換隔離及 Decide 拒絕零值 T。",
+      "sources": [
+        "tests/usecases/modules/ai.TestUC_AI_04_AgentThreeLayerStoreAndRevocationCompaction",
+        "modules/ai/openai.TestUC_OPENAI_01_ResponsesStrictDecisionAndCompact"
+      ]
+    }
+  },
+  {
+    "id": "INV-AI-004",
+    "owner": "modules/aiworkspace",
+    "statement": "硬天花板與 platform/settings.IsLocked 永遠高於 Workspace；政策繼承依可信 Ancestry 且權威故障 fail-closed。",
+    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "usecases": [
+      "UC-AI-05"
+    ],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "逐欄批次繼承、IsLocked/FeatureCeiling 壓制 Workspace 覆寫、獨立組織跳過企業與權威故障拒絕。",
+      "sources": [
+        "tests/usecases/modules/ai.TestUC_AI_05_WorkspaceIsLockedCeilingAndBatchInheritance"
+      ]
+    }
+  },
+  {
+    "id": "INV-AI-005",
+    "owner": "modules/mcp",
+    "statement": "單一 MCP 安裝在 ScopeModeMultiOrg 下動態重驗每個組織權限，剝離式信封不污染業務 DTO，固定 owner 不可逃逸。",
+    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "usecases": [
+      "UC-MCP-01"
+    ],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "多組織異質權限切換、SCOPE_REQUIRED/SCOPE_HINT_CONFLICT 拒絕與 FixedOwner 不可逃逸。",
+      "sources": [
+        "modules/mcp.TestUC_MCP_01_MultiOrgSingleInstallAndScopeBoundary"
+      ]
+    }
+  },
+  {
+    "id": "INV-AI-006",
+    "owner": "modules/aiagent",
+    "statement": "LLM、外部 MCP 與人審等待期間活動 UOW 數必為 0；出站 HTTP 強制 SSRF 與憑證隔離，stdio 強制白名單與環境淨化。",
+    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "usecases": [
+      "UC-AI-06",
+      "UC-MCP-02"
+    ],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "零活動 UOW 計數、主動拒絕嵌套 UOW、SSE WriteDeadline 解除、SSRF/重導阻擋與 stdio 白名單。",
+      "sources": [
+        "tests/usecases/modules/ai.TestUC_AI_06_AgentZeroActiveUOWAndBoundedShutdown",
+        "modules/mcp.TestUC_MCP_02_SSRFStdioAndZeroActiveUOW"
+      ]
+    }
   }
 ]
