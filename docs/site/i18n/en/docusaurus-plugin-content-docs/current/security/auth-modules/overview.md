@@ -1,33 +1,36 @@
 ---
 title: Built-in Auth Modules Overview
 sidebar_label: Built-in Auth Modules
-description: Choose the right panGOlin built-in auth module by caller type (Accounts, OIDC, API Key, Device Login) and see how all four share one unified security/identity.Pipeline.
+description: Choose the right panGOlin auth module from five active options (Accounts, OIDC Client, API Key, Public-Key Auth, OIDC Server) and see how they integrate with security/identity.Pipeline and modules/identity.
 ---
 
-> **Where You Are in the Architecture**: `HTTP / CLI / S2S Entry →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+> **Where You Are in the Architecture**: `HTTP / CLI / S2S / RP Entry →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth | modules/oidcserver ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
 >
 > **Recommended Prerequisites**: Read [Extensible Login & Authentication](../authentication.md) and [Persistent KeyRing](../keyring.md) first.
 
-:::tip[New in v0.3.0]
-**v0.3.0** ships four opt-in authentication modules covering **humans, devices, and services**, all verified live across **PostgreSQL 18.7, MySQL 8.4, and SQLite**.
+:::tip[New in v0.3.0 – v0.9.0-dev]
+panGOlin ships five active opt-in authentication modules covering **humans, external SSO, services, devices, and OpenID Provider (OP) workflows** (introduced starting in `v0.3.0`; `v0.6.0` superseded deprecated `modules/deviceauth` with `modules/pubkeyauth`; `0.9.0-dev` adds the isolated `modules/oidcserver` sub-module).
 :::
 
 ## 1. Pick the Right Module by Caller Type
 
-You do **not** need to install all four modules at once. Pick only the module(s) matching who calls your API:
+You do **not** need to install all five active modules at once. Pick only the module(s) matching who calls your API:
 
-| Who Is Calling? | Module | Principal Kind Issued | Migration File | Full Integration Guide |
+| Who Is Calling? | Module | Principal / Token Issued | Migration File | Full Integration Guide |
 |---|---|---|---|---|
 | **Human users (password / browser / app)** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [Accounts & Login](accounts.md) |
-| **Users signing in with Google / corporate SSO** | `modules/identity/oidc` (isolated Go sub-module) | `PrincipalUser` | `4400002_identity_oidc.sql` | [OIDC External Login](oidc.md) |
+| **Users signing in with Google / corporate SSO** | `modules/identity/oidc` (isolated Go sub-module) | `PrincipalUser` (issued via `modules/identity`) | `4400002_identity_oidc.sql` | [External Login (OIDC Client)](oidc.md) |
 | **External services / CI / cron jobs (S2S)** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key Auth](api-keys.md) |
 | **Developer CLI / daemon / desktop (public-key challenge-response)** | `modules/pubkeyauth` (new in v0.6.0, supersedes deprecated `modules/deviceauth`) | `PrincipalUser` | `4900001_pubkeyauth.sql` | [Public-Key Out-of-Band Auth](pubkey-auth.md) |
+| **External apps / relying parties (panGOlin acting as OP)** | `modules/oidcserver` (isolated Go sub-module, `0.9.0-dev` source) | ID Token & Access Token (backed by `modules/identity`) | `4940001_oidc_records.sql` | [OIDC Server](oidcserver.md) |
+
+> **Deprecation Note**: `modules/deviceauth` has been deprecated since **v0.6.0** and is retained only for backwards compatibility (see [Device Key Login (Deprecated)](device-login.md)). Use `modules/pubkeyauth` for new projects.
 
 ---
 
-## 2. How All Four Modules Share One HTTP Pipeline
+## 2. How Credential Verifiers Share One HTTP Pipeline
 
-Every auth module implements **`security/identity.Verifier`** and plugs into a single **`security/identity.Pipeline`** at your composition root:
+API credential verifiers implement **`security/identity.Verifier`** and plug into a single **`security/identity.Pipeline`** at your composition root (`modules/identity/oidc` and `modules/oidcserver` both build on `modules/identity`: the former issues `modules/identity` tokens, while the latter acts as an OP issuing ID and Access tokens for external relying parties):
 
 ```text
 Incoming HTTP Request
@@ -119,3 +122,4 @@ Jump directly to the module you need—each page walks through **migrations, Sto
 2. **[OIDC External Login (`modules/identity/oidc`)](oidc.md)** — Isolated Go sub-module setup, Auth-Code + PKCE, dynamic encrypted providers, unbound `create`/`bind` HTTP handlers, and group-to-role sync.
 3. **[API Key Auth (`modules/apikey`)](api-keys.md)** — Creator permission ceiling, zero-downtime rotation grace periods, `OnRevoked` hooks, expiry reminder jobs, and `Pipeline`/`Authorizer` wiring.
 4. **[Public-Key Challenge-Response Auth with Out-of-Band Enrollment (`modules/pubkeyauth`, new in v0.6.0)](pubkey-auth.md)** — Local Ed25519 keypairs, out-of-band enrollment, RFC 10027 Section 6.1.16 confirmation codes, manual key import, 3-header NUL-delimited audience-bound single-use challenge verification, and dual-proof key rotation (supersedes deprecated [`modules/deviceauth`](device-login.md)).
+5. **[OIDC Server (`modules/oidcserver`, `0.9.0-dev` source)](oidcserver.md)** — Act as an OpenID Provider (OP) backed by `modules/identity` with Authorization Code + PKCE, client registration, ID/Access token issuance, MFA integration, and admin APIs (isolated Go sub-module; no published `go get` release yet).

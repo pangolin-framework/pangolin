@@ -1,5 +1,6 @@
 ---
 title: Ambient Scope（顯式環境範圍）
+sidebar_label: 顯式環境範圍
 description: 理解 panGOlin 如何以 kernel/ambient 的不可變 Copy-on-Write 巢狀鏈取代 GLS，兼顧多執行緒平行隔離、顯式上下文傳遞與防偽造安全邊界。
 ---
 

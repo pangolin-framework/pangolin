@@ -1,5 +1,6 @@
 ---
 title: Entity-First 與設定驅動跨資料庫設計
+sidebar_label: Entity-First 設計
 description: 理解 panGOlin v0.8.5 的核心資料設計原則：以零依賴 domain 能力介面、EntityMeta[T] 與 DialectFromConfig 打造一套程式碼跨 PostgreSQL、MySQL 與 SQLite 的企業應用。
 ---
 

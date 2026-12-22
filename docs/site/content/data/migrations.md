@@ -1,5 +1,6 @@
 ---
 title: 部署資料庫遷移（Migrations）
+sidebar_label: 資料庫遷移
 description: 理解為什麼要將「部署期 DDL 遷移」與「API 啟動期相容性檢查」分離，並學會使用 Goose 與全域鎖安全管理多模組 Schema。
 ---
 

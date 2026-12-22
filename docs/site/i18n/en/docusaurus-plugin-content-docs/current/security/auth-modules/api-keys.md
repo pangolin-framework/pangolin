@@ -1,6 +1,6 @@
 ---
 title: API Key Auth (modules/apikey)
-sidebar_label: API Key Auth
+sidebar_label: API Keys
 description: Complete guide to wiring panGOlin's modules/apikey—cross-3-DB migrations, plugging into identity.Pipeline and X-API-Key extraction, enforcing the creator permission ceiling via Authorizer, zero-downtime rotation, revocation hooks, and expiry reminders.
 ---
 

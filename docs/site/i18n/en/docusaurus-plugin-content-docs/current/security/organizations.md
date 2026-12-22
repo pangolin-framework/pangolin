@@ -1,5 +1,6 @@
 ---
 title: Managing Enterprises and Organizations (Organization Governance)
+sidebar_label: Organizations
 description: Deep dive into the dependencies, membership and lifecycle rules, Ownerless recovery flow, HTTP management routes, and zero-business-change Provider replacement for the optional modules/organization module.
 ---
 

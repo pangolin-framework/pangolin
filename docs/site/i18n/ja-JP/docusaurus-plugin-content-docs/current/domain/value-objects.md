@@ -1,6 +1,6 @@
 ---
 title: Value Object の設計と使い方
-sidebar_label: Value Object 入門
+sidebar_label: 値オブジェクト入門
 description: 注文と数量の違いから Entity と Value Object を使い分け、Go で不変の値を作成、検証、更新します。
 ---
 

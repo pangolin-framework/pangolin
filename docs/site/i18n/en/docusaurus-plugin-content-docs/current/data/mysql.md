@@ -1,5 +1,6 @@
 ---
 title: MySQL Adapter Assembly
+sidebar_label: MySQL
 description: Wire go-sql-driver/mysql and neutral database.Resource at the composition root, and understand MySQL's capability boundaries and isolation responsibilities without engine RLS.
 ---
 

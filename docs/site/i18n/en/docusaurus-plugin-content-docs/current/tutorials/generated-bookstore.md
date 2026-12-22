@@ -1,5 +1,6 @@
 ---
 title: Build Your Own Bookstore with the CLI
+sidebar_label: CLI Bookstore
 description: Use the pangolin CLI to scaffold a standalone Go project (supporting tenant-only and organization profiles), add testable business modules, generate OpenAPI specs, and run doctor diagnostics.
 ---
 

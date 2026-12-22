@@ -1,5 +1,6 @@
 ---
 title: インストールとプロジェクト作成
+sidebar_label: インストール
 description: Go 環境を準備し、独立したアプリケーションプロジェクトを作成して標準 Go module から panGOlin v0.8.5 パッケージと CLI をインストールします。
 ---
 

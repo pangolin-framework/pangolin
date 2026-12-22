@@ -1,6 +1,6 @@
 ---
 title: Aggregate Root 與一致性邊界
-sidebar_label: 聚合根（Aggregate Root）
+sidebar_label: 聚合根
 description: 讓訂單統一控制明細、總數上限與確認狀態，並設計以聚合根為單位的 Repository。
 ---
 

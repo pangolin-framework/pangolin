@@ -1,6 +1,6 @@
 ---
 title: ローカルログインとコード交換
-sidebar_label: ローカルログインとコード交換
+sidebar_label: ローカル起動と交換
 description: SQLite と HTTPS を使ってアプリを登録し、同意、拒否、トークン検証を確認します。
 ---
 

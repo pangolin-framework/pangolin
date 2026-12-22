@@ -1,6 +1,6 @@
 ---
 title: 領域服務如何決定會員折扣
-sidebar_label: 領域服務（Domain Service）
+sidebar_label: 領域服務
 description: 用訂單和會員資格算出折扣，區分領域服務、聚合根、應用服務和儲存庫的責任。
 ---
 

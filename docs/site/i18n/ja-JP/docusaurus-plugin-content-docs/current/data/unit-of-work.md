@@ -1,5 +1,6 @@
 ---
 title: トランザクションとユニットオブワーク（Unit of Work）の利用
+sidebar_label: Unit of Work
 description: panGOlin がユニットオブワークを通じてデータベーストランザクション境界、ネストしたサービス呼び出し、コミット結果をどのように管理し、*sql.Tx の手動引き回しによる保守リスクを回避するかを理解します。
 ---
 
@@ -345,6 +346,16 @@ if err != nil {
 `persistence/ent.NewDriver(resource.Dialect())` で driver を作成し、読み書きに Within の context を渡します。UOW 外では `UOW_REQUIRED` を返します。`client.Tx` は現在のトランザクションに参加し、内側のロールバックでルートのコミットも禁止されます。SQLite の同じプールで親が書き込んだ後の書き込み用 `RequiresNew` は `UOW_SQLITE_WRITER_CONFLICT` を返します。一緒に取り消す場合は `Required` を使います。
 :::
 
+## 任意の処理が失敗しても注文を続ける
+
+:::tip[New in v0.9.0]
+
+書き込み可能な Command 内でクーポン適用を Nested に分けます。アプリで定義した ErrCouponExpired が原因で、この分岐だけの取り消しを確認できた場合に注文を続けます。例では context、errors、persistence/uow を使います。
+
+:::
+
+[注文処理とエラーの判別](nested-uow.md)、[注文価格の保存](value-objects.md)も参照してください。
+
 ## 導入チェックリストと次のステップ
 
 最初の業務モジュールへ UOW を導入する前に、以下をすばやく確認してください。
@@ -359,13 +370,3 @@ if err != nil {
 1. [中立データアクセスとデータベース選択](database.md)：上記の `BookStore` に対応する `books/repository.go` を実装し、PostgreSQL／MySQL／SQLite 間でコードを中立に保つ方法を学びます。
 2. [トランザクション伝播チュートリアル](../tutorials/transactions.mdx)：実際の PostgreSQL を使って `Required` と `RequiresNew` を自分の手で検証します。
 3. [高信頼イベント配送の組み立て](../events/reliable-delivery.md)：Local Event と Outbox を UOW の完了フェーズへ組み込む方法を学びます。
-
-## 任意の処理が失敗しても注文を続ける
-
-:::tip[New in v0.9.0]
-
-書き込み可能な Command 内でクーポン適用を Nested に分けます。アプリで定義した ErrCouponExpired が原因で、この分岐だけの取り消しを確認できた場合に注文を続けます。例では context、errors、persistence/uow を使います。
-
-:::
-
-[注文処理とエラーの判別](nested-uow.md)、[注文価格の保存](value-objects.md)も参照してください。

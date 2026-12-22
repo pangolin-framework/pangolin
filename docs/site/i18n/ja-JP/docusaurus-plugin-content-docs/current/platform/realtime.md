@@ -1,5 +1,6 @@
 ---
 title: SignalR リアルタイム通知（Realtime）
+sidebar_label: SignalR リアルタイム
 description: オプションの SignalR モジュールと NATS JetStream を使用し、業務トランザクションのコミット確定後に、認可済みユーザーへ安全に分離されたリアルタイムプッシュ通知を配信します。
 ---
 

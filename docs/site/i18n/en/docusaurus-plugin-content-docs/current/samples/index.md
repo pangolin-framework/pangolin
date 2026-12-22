@@ -1,5 +1,6 @@
 ---
 title: Package Samples Overview
+sidebar_label: Package Samples
 description: Find the source version, working directory, commands and expected output for each stage of the panGOlin examples.
 ---
 

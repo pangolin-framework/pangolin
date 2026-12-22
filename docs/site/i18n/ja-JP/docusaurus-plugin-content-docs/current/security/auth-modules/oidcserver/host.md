@@ -1,6 +1,6 @@
 ---
 title: 既存の Go アプリに組み込む
-sidebar_label: 既存の Go アプリに組み込む
+sidebar_label: 既存プロジェクト接続
 description: マイグレーション、鍵、Identity、認可、管理 API、Root DI を設定します。
 ---
 

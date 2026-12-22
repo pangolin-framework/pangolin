@@ -1,5 +1,6 @@
 ---
 title: Blob Containers, Usage & Quotas
+sidebar_label: Blob Storage
 description: Typed Blob Containers, default fallback providers, two-phase Stage/Commit uploads, orphan GC, usage tracking, edition quotas, and the isolated S3 sub-module.
 ---
 

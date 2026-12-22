@@ -1,10 +1,13 @@
 ---
-title: Webhooks & Share Links
-description: Tenant outbound webhooks with Standard Webhooks dual-secret rotation and SSRF protection, plus hash-only scoped resource share links.
+title: Outbound Webhooks
+sidebar_label: Outbound Webhooks
+description: Tenant outbound webhooks with Standard Webhooks dual-secret rotation, dial-time SSRF protection, and single-transaction lease circuit breaking.
 ---
 
+> **Related page**: Scoped resource share links (`modules/sharelink`) now live on **[Share Links](../security/share-links.md)**.
+
 :::tip[New in v0.4.0]
-`v0.4.0` adds `modules/webhook` (migration `4700006_webhook.sql`) and `modules/sharelink` (migration `4700007_sharelink.sql`) across PostgreSQL (`FORCE RLS`), MySQL 8.4, and SQLite.
+`v0.4.0` adds `modules/webhook` (migration `4700006_webhook.sql`) across PostgreSQL (`FORCE RLS`), MySQL 8.4, and SQLite.
 :::
 
 ## Outbound Webhooks (`modules/webhook`)
@@ -38,32 +41,6 @@ func rotate(ctx context.Context, svc *webhook.Service, subID string) (string, er
 }
 ```
 
-## Scoped Share Links (`modules/sharelink`)
+## Next Steps
 
-Owners issue restricted links bound to `(TenantID, ScopeKind, ScopeID, ResourceType, ResourceID, AllowedActions)`:
-
-- **Hash-Only Persistence**: only SHA-256 `TokenHash` is stored; the raw token is returned once at issuance.
-- **Strict Controls**: configurable `AllowAnonymous`, `TTL`, atomic database `MaxUses` cap (`used_count < max_uses`), instant `Revoke`, and `AuditSink` logging.
-
-```go
-package example
-
-import (
-	"context"
-	"time"
-
-	"github.com/pangolin-framework/pangolin/modules/sharelink"
-)
-
-func issueLink(ctx context.Context, svc *sharelink.Service) (string, error) {
-	_, rawToken, err := svc.Create(ctx, sharelink.CreateRequest{
-		ResourceType:   "invoice",
-		ResourceID:     "inv-42",
-		AllowedActions: []string{"read", "download"},
-		AllowAnonymous: true,
-		MaxUses:        5,
-		TTL:            48 * time.Hour,
-	})
-	return rawToken, err
-}
-```
+- **[Share Links](../security/share-links.md)**: Issue hash-only, single-resource share links with atomic usage caps and instant revocation.

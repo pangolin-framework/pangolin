@@ -1,5 +1,6 @@
 ---
 title: Modules
+sidebar_label: Modules
 description: Understand how panGOlin uses compile-time Module structs and a typed dependency graph (DAG) to define business boundaries and automatically plan startup and shutdown order.
 ---
 

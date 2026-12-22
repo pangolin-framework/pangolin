@@ -1,5 +1,6 @@
 ---
 title: Object Versioning & Blob Overwrite Retention
+sidebar_label: Object Versioning
 description: Explicit-action linear snapshots, CollectionKey canonical SHA-256 deduplication, RFC 6902 key-aligned diffs, generic Reconcile restores, labels, pins, As-Of queries, protected pruning, and Blob bridge.
 ---
 

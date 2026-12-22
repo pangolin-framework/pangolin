@@ -1,6 +1,6 @@
 ---
 title: Local sign-in and code exchange
-sidebar_label: Local sign-in and code exchange
+sidebar_label: Local Quickstart
 description: Start with SQLite and HTTPS, register the reports app and verify the result.
 ---
 

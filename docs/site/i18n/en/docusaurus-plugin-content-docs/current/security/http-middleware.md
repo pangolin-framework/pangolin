@@ -1,5 +1,6 @@
 ---
 title: HTTP Middleware & DI Binding
+sidebar_label: Middleware & DI
 description: Compose native HTTP middleware chains explicitly with transport/http Application, BuildAround, BindService, and BindHandler, including official ordering rules and five-module security header guidance.
 ---
 

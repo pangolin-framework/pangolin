@@ -1,5 +1,6 @@
 ---
 title: 宣告式狀態機（State Machine）
+sidebar_label: 宣告式狀態機
 description: 零外部依賴泛型狀態機：啟動期圖形驗證、Mermaid 匯出、UOW 交易邊界與租戶檢查、同步／非同步 Guard、權限檢查、狀態事件與三資料庫遷移歷史。
 ---
 

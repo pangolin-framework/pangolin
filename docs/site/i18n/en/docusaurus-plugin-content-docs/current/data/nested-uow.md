@@ -1,5 +1,6 @@
 ---
 title: Undo an optional step with Nested
+sidebar_label: Nested UOW
 description: Handle a rejected coupon, a rollback-only order, and an unknown commit outcome.
 ---
 

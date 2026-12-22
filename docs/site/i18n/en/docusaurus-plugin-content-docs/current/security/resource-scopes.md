@@ -1,5 +1,6 @@
 ---
 title: Resource Scopes and Organization Extension
+sidebar_label: Resource Scopes
 description: Understand the exact-owner isolation model of ScopeRef (TenantID, Kind, ID) and how to compose the optional modules/organization module on demand through neutral ports.
 ---
 

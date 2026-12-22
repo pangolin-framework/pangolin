@@ -1,5 +1,6 @@
 ---
 title: 使用交易與工作單元（Unit of Work）
+sidebar_label: 工作單元（UOW）
 description: 理解 panGOlin 如何透過工作單元管理資料庫交易邊界、巢狀服務呼叫與提交結果，避免手動傳遞 *sql.Tx 帶來的維護風險。
 ---
 
@@ -345,6 +346,16 @@ if err != nil {
 以 `persistence/ent.NewDriver(resource.Dialect())` 建立 Ent driver。查詢和寫入都要傳入 Within 的 context。在 UOW 外會得到 `UOW_REQUIRED`。`client.Tx` 加入目前的交易，內層回滾會使根交易無法提交。SQLite 同一連線池的祖先已執行寫入時，可寫 `RequiresNew` 會回傳 `UOW_SQLITE_WRITER_CONFLICT`，需要共同回滾請用 `Required`。
 :::
 
+## 讓選用步驟失敗後仍能結帳
+
+:::tip[New in v0.9.0]
+
+在可寫的 Command 裡把優惠券套用包成 Nested。只有確認已撤銷而且原因是應用程式定義的 ErrCouponExpired，才繼續結帳。範例使用 context、errors 和 persistence/uow。
+
+:::
+
+請看[可編譯的結帳範例與錯誤分支](nested-uow.md)和[訂單價格快照](value-objects.md)。
+
 ## 導入檢查清單與下一步
 
 在把 UOW 導入你的第一個業務模組前，請快速核對：
@@ -359,13 +370,3 @@ if err != nil {
 1. [中立資料存取與資料庫選擇](database.md)：接著實作上面 `BookStore` 對應的 `books/repository.go`，學習如何在 PostgreSQL／MySQL／SQLite 間保持程式碼中立。
 2. [交易傳播教學](../tutorials/transactions.mdx)：用真實 PostgreSQL 親手驗證 `Required` 與 `RequiresNew`。
 3. [組裝可靠事件配送](../events/reliable-delivery.md)：學習如何把 Local Event 與 Outbox 掛進 UOW 的完成階段。
-
-## 讓選用步驟失敗後仍能結帳
-
-:::tip[New in v0.9.0]
-
-在可寫的 Command 裡把優惠券套用包成 Nested。只有確認已撤銷而且原因是應用程式定義的 ErrCouponExpired，才繼續結帳。範例使用 context、errors 和 persistence/uow。
-
-:::
-
-請看[可編譯的結帳範例與錯誤分支](nested-uow.md)和[訂單價格快照](value-objects.md)。

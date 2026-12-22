@@ -1,6 +1,6 @@
 ---
 title: 跨三庫持久化、RLS 與管理 HTTP API
-sidebar_label: 資料庫持久化與管理 API
+sidebar_label: 持久化與管理 API
 description: 使用 security/policy/database 在 PostgreSQL、MySQL 8.4 與 SQLite 持久化角色與授權規則，掌握 UOW 內外 FORCE RLS 短交易機制，並掛載 security/policy/http 管理端點。
 ---
 

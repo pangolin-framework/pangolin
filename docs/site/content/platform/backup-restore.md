@@ -1,5 +1,6 @@
 ---
 title: 備份、還原與升級檢查（Disaster Recovery & Upgrade Runbook）
+sidebar_label: 備份與還原
 description: 使用 PostgreSQL 原生工具建立可驗證備份、在隔離空資料庫還原並核對 owner、RLS 與待處理工作，再安全部署相容版本。
 ---
 

@@ -50,7 +50,7 @@ You can also download the prebuilt binary for your OS from [GitHub Releases](htt
 There is one core rule governing where commands must be executed:
 
 - **`pangolin new`**: Must be run from the **parent directory** of your target project directory (it creates `<name>/` under the current directory).
-- **All other subcommands** (`module add`, `migrate`, `doctor`, `generate openapi`, `upgrade`): Must always be run from the **root directory of the generated project** (the directory containing the regular file `pangolin.json`).
+- **All other project-scoped subcommands** (`module add`, `migrate`, `doctor`, `seed`, `generate openapi`, `upgrade`): Must always be run from the **root directory of the generated project** (the directory containing the regular file `pangolin.json`).
 
 If you run a project-scoped subcommand outside a project root (or if `pangolin.json` is not a regular file, or its version does not match the CLI), the CLI aborts immediately with a non-zero exit code.
 
@@ -64,8 +64,12 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 |---|---|---|
 | **Create Project** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [Creating a Project: `pangolin new`](cli-new.md) |
 | **Add Business Module** | `pangolin module add NAME [--depends ...] [--preset service]` | [Adding Modules: `pangolin module add`](cli-module.md) |
-| **Migrations & Health Checks** | `pangolin migrate create`, `pangolin migrate status`, `go run ./cmd/migrate`, `pangolin doctor [--live]` | [Migrations & Health Checks: `migrate` and `doctor`](cli-migrate-doctor.md) |
-| **Spec Export & Runtime Upgrade** | `pangolin generate openapi`, `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [Specs & Upgrades: `openapi` and `upgrade`](cli-openapi-upgrade.md) |
+| **Database Migrations** | `pangolin migrate create`, `pangolin migrate status`, `go run ./cmd/migrate` | [Database Migrations: `pangolin migrate`](cli-migrate-doctor.md) |
+| **Environment Diagnostics** | `pangolin doctor [--live]` | [Environment Diagnostics: `pangolin doctor`](cli-doctor.md) |
+| **Data Seeding** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [Data Seeding: `pangolin seed`](cli-seed.md) |
+| **Spec Export** | `pangolin generate openapi` | [Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md) |
+| **Safe Runtime Upgrade** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [Safe Upgrade: `pangolin upgrade`](cli-upgrade.md) |
+| **Middleware Order Check** | `pangolin middleware-check -dir .` | [HTTP Middleware & DI Binding](../security/http-middleware.md) |
 | **Version & Help** | `pangolin --version`, `pangolin --help` | This page |
 
 ---

@@ -1,5 +1,6 @@
 ---
 title: 多租戶與資料隔離（Multi-Tenancy）
+sidebar_label: 多租戶隔離
 description: 理解 panGOlin 如何將外部 Tenant 提示視為候選值、向權威來源即時確認資格，並結合 Scope Binding 與 PostgreSQL RLS 徹底杜絕跨租戶洩漏。
 ---
 

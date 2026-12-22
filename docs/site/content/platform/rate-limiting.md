@@ -1,5 +1,6 @@
 ---
 title: 限流與登入防爆破節流
+sidebar_label: 限流與防爆破
 description: 多維度分層限流（固定窗、滑動窗、Token Bucket、租戶時區日曆窗）與三維度原子預扣登入防爆破節流。
 ---
 

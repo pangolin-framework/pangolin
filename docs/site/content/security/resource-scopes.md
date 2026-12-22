@@ -1,5 +1,6 @@
 ---
 title: 資源 Scope 與組織擴充（Resource Scopes）
+sidebar_label: 資源 Scope
 description: 理解 ScopeRef (TenantID, Kind, ID) 的精確 owner 隔離模型，以及如何透過中立 Port 按需組裝可選的 modules/organization 模組。
 ---
 

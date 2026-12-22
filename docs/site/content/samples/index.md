@@ -1,5 +1,6 @@
 ---
 title: 套件使用範例總覽
+sidebar_label: 套件範例總覽
 description: 依學習階段查找 panGOlin 範例的原始碼版本、執行目錄、命令和預期輸出。
 ---
 

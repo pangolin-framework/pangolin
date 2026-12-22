@@ -1,5 +1,6 @@
 ---
 title: 可擴充登入與身分驗證（Authentication）
+sidebar_label: 身分驗證架構
 description: 理解 panGOlin 如何將「憑證擷取」「登入驗證」「可信身分安裝」拆開，無痛支援 JWT、Session 或自訂驗證模組。
 ---
 

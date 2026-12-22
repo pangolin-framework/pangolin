@@ -1,5 +1,6 @@
 ---
 title: Using Transactions and Unit of Work (UOW)
+sidebar_label: Unit of Work
 description: Understand how panGOlin manages database transaction boundaries, nested service calls, and commit outcomes through Unit of Work, avoiding the maintenance risks of manually passing *sql.Tx.
 ---
 
@@ -345,6 +346,16 @@ When the composition root calls `uow.NewManager(resource, opts)`, all four of th
 Create the driver with `persistence/ent.NewDriver(resource.Dialect())`. Pass the Within context to all queries and writes. Calls outside a UOW return `UOW_REQUIRED`. `client.Tx` joins the transaction and an inner rollback prevents root commit. On SQLite a writable `RequiresNew` returns `UOW_SQLITE_WRITER_CONFLICT` once an ancestor has written through the same pool. Use `Required` for a shared rollback.
 :::
 
+## Keep checkout open after an optional step fails
+
+:::tip[New in v0.9.0]
+
+Inside a writable Command, apply a coupon in a Nested scope. Continue only after confirmed rollback for the application error ErrCouponExpired. This example uses context, errors and persistence/uow.
+
+:::
+
+See the [checkout example and recovery rules](nested-uow.md) and [price snapshots](value-objects.md).
+
 ## Adoption Checklist & Next Steps
 
 Before adopting UOW in your first business module, quickly verify:
@@ -359,13 +370,3 @@ Before adopting UOW in your first business module, quickly verify:
 1. [Neutral Data Access & Database Selection](database.md): Implement `books/repository.go` corresponding to `BookStore` above, and learn how to stay code-neutral across PostgreSQL / MySQL / SQLite.
 2. [Transaction Propagation Tutorial](../tutorials/transactions.mdx): Verify `Required` and `RequiresNew` hands-on against a real PostgreSQL instance.
 3. [Assembling Reliable Event Delivery](../events/reliable-delivery.md): Learn how to hook Local Events and Outbox into the UOW completion phase.
-
-## Keep checkout open after an optional step fails
-
-:::tip[New in v0.9.0]
-
-Inside a writable Command, apply a coupon in a Nested scope. Continue only after confirmed rollback for the application error ErrCouponExpired. This example uses context, errors and persistence/uow.
-
-:::
-
-See the [checkout example and recovery rules](nested-uow.md) and [price snapshots](value-objects.md).

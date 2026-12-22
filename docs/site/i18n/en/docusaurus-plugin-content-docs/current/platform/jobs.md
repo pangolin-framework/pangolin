@@ -1,5 +1,6 @@
 ---
 title: Persistent Background Jobs (Jobs)
+sidebar_label: Jobs & Cron
 description: Learn how to enqueue deferred or long-running tasks into the PostgreSQL queue in the same transaction as business data, execute them reliably with standalone service credentials and lease tokens, and safely manage retries, cancellations, and replays.
 ---
 
@@ -143,12 +144,6 @@ Call `store.Enqueue(work, job)` inside an authorized writable UOW callback:
 - `Replay` **only accepts `dead` jobs still within their `Deadline`** (preserving original ID/owner/schema). If the Deadline has passed, reconcile state first and create a new operation instead of silently extending an expired deadline.
 - `Purge` cleans up only succeeded or cancelled terminal records past `Retention`; `dead` records are always preserved for manual inspection and audit.
 
-## Next Steps
-
-- Continue to **[Observability and Health Checks](observability.mdx)** to trace end-to-end flows between background jobs and APIs and monitor queue backlog alerts.
-- How do you respond to a full-capacity 429 or Broker outage? See **[Capacity, Shutdown, and Recovery](operations.md)**.
-
-
 ## 5-Field Cron, Timezones/DST & Per-Tenant Fan-Out
 
 :::tip[New in v0.4.0]
@@ -158,3 +153,8 @@ Call `store.Enqueue(work, job)` inside an authorized writable UOW callback:
 - **IANA Timezone & DST Safety**: `jobs.ParseCron` and `CronSchedule.Next(after, loc)` accurately handle spring-forward gaps and fall-back overlaps, plus standard `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly` macros.
 - **Misfire & Multi-Instance Deduplication**: supports `MisfireSkip`, `MisfireFireOnce`, and bounded `MisfireFireAll` with `platform/lock.Locker` leader election and idempotent `dispatch_key` guards.
 - **Per-Tenant Isolated Fan-Out**: when `PerTenant: true`, expands jobs per tenant timezone and exact `ScopeRef` with strict per-tenant failure isolation.
+
+## Next Steps
+
+- Continue to **[Observability and Health Checks](observability.mdx)** to trace end-to-end flows between background jobs and APIs and monitor queue backlog alerts.
+- How do you respond to a full-capacity 429 or Broker outage? See **[Capacity, Shutdown, and Recovery](operations.md)**.

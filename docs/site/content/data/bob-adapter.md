@@ -1,5 +1,6 @@
 ---
 title: 可選 persistence/bob 業務層 Adapter
+sidebar_label: Bob Adapter
 description: 透過獨立 Go sub-module 將 stephenafamo/bob 橋接至 panGOlin 的 UOW、database.Executor 與 persistence/datafilter。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: リソース Scope と組織拡張（Resource Scopes）
+sidebar_label: リソース Scope
 description: ScopeRef (TenantID, Kind, ID) による厳密な owner 分離モデルと、中立 Port を通じてオプションの modules/organization モジュールをオンデマンドで組み込む方法を解説します。
 ---
 

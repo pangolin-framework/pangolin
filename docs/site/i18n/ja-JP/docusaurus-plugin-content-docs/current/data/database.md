@@ -1,5 +1,6 @@
 ---
 title: 中立データアクセスとデータベース選択
+sidebar_label: 中立データアクセス
 description: persistence/database の中立 Executor と Dialect を通じて、同一の Application と Repository コードを PostgreSQL、MySQL、SQLite にシームレスに対応させます。
 ---
 

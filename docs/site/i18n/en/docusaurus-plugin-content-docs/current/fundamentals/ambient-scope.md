@@ -1,5 +1,6 @@
 ---
 title: Ambient Scope
+sidebar_label: Ambient Scope
 description: Understand how panGOlin replaces GLS with kernel/ambient's immutable Copy-on-Write nested chains for concurrent isolation, explicit context propagation, and anti-forgery security boundaries.
 ---
 

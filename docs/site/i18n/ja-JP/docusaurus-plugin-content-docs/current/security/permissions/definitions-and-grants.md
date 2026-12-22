@@ -1,6 +1,6 @@
 ---
 title: 権限定義・ロール・4 層 Grant・多由来同期
-sidebar_label: 権限定義・ロール・付与ルール
+sidebar_label: 権限定義とロール
 description: DefinitionBuilder による権限階層と Scope 制限の宣言、tools/archguard による静的タイプミス検出、カスタムロールと 4 層 Grant の運用、および Origin による外部 IdP ロール同期の分離を解説します。
 ---
 

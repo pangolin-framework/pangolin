@@ -94,7 +94,7 @@ for (const file of html) {
   }
   if (rel.startsWith('ja-JP/') && !rel.startsWith('ja-JP/docs/0.1.0/')) {
     const visible = stripCodeAndScripts(readFileSync(file, 'utf8'));
-    for (const leakedZh of ['所有文件版本', '應用開發指南', '開始使用', '循序教學', '基礎功能', '資料存取', '身分與多租戶', '參考與疑難排解', '開發中']) {
+    for (const leakedZh of ['所有文件版本', '應用開發指南', '開始使用', '循序教學', '基礎功能', '資料存取', '身分與多租戶', 'HTTP 與 Web', '安全、身分與多租戶', '事件與即時通訊', '平台服務', '多租戶與組織', '值物件', '資料庫 Adapter', 'OIDC Server（登入與授權）', '參考與疑難排解', '開發中']) {
       assert(!visible.includes(leakedZh), `Traditional Chinese UI text '${leakedZh}' leaked into Japanese page ${rel}`);
     }
   }

@@ -1,6 +1,6 @@
 ---
 title: 最小限のログイン UI
-sidebar_label: 最小限のログイン UI
+sidebar_label: 最小ログイン UI
 description: JSON クライアントを維持しながら、ホストでログイン、MFA、同意、ログアウトを処理します。
 ---
 

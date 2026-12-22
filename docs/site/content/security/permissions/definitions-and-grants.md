@@ -1,6 +1,6 @@
 ---
 title: 權限定義、角色、四層授權與多來源同步
-sidebar_label: 權限定義、角色與授權規則
+sidebar_label: 權限定義與角色
 description: 學習如何使用 DefinitionBuilder 宣告權限階層與 Scope 限制、透過 tools/archguard 在編譯測試期揪出打錯的權限碼、管理角色與四層 Grant，以及安全隔離多來源角色指派（Origin）。
 ---
 

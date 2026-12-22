@@ -1,5 +1,6 @@
 ---
 title: Version Selection & Safe Upgrade Guide
+sidebar_label: Upgrading
 description: How to pin panGOlin dependency versions, standard pre-upgrade checks, and safely upgrading generated projects with pangolin upgrade.
 ---
 
@@ -187,7 +188,7 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 3. Safe Upgrade Workflow for CLI-Generated Projects (`pangolin upgrade`)
 
-For projects created with `pangolin new`, the framework provides a four-step workflow designed around **preview first, zero silent overwrites, automatic backups, and verifiable rollback** (run with the target version's matching CLI from the generated project root; for complete flags, expected output, and rollback commands, see [Specs & Upgrades CLI Reference](cli-openapi-upgrade.md)):
+For projects created with `pangolin new`, the framework provides a four-step workflow designed around **preview first, zero silent overwrites, automatic backups, and verifiable rollback** (run with the target version's matching CLI from the generated project root; for complete flags, expected output, and rollback commands, see [Safe Upgrade CLI Reference](cli-upgrade.md)):
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -239,7 +240,7 @@ pangolin upgrade verify
 | `missing` | Unchanged between base and target, but deleted locally | **Refuses to apply**; prompts to restore or resolve |
 
 - If `runtime` introduces new SQL migrations, run `go run ./cmd/migrate` after verification passes and before starting the API.
-- If a failure occurs mid-apply, the CLI automatically attempts to restore from `.pangolin-backup/<UTC>/` and prints explicit rollback instructions (see [Specs & Upgrades CLI Reference](cli-openapi-upgrade.md#3-automatic-recovery-and-manual-rollback) for Windows PowerShell and Bash manual restore steps).
+- If a failure occurs mid-apply, the CLI automatically attempts to restore from `.pangolin-backup/<UTC>/` and prints explicit rollback instructions (see [Safe Upgrade CLI Reference](cli-upgrade.md#2-automatic-recovery-and-manual-rollback) for Windows PowerShell and Bash manual restore steps).
 - **Items still requiring human review**: The API/migration/settings change counts in `plan` are classification summaries only—DB migrations, event schema compatibility, profile switches, and third-party compatibility still require engineer review.
 
 ### Do Not Switch Organization Profile via Config Edits

@@ -1,6 +1,6 @@
 ---
 title: Designing and using Value Objects
-sidebar_label: Value Object basics
+sidebar_label: Basics
 description: Learn when to model an entity or a value object and how to create, validate and replace immutable values in Go.
 ---
 

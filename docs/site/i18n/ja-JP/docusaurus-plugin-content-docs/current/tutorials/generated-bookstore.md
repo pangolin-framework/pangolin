@@ -1,5 +1,6 @@
 ---
 title: CLI で自分の Bookstore を作る
+sidebar_label: CLI で Bookstore 構築
 description: pangolin CLI を使って独立した Go プロジェクト（tenant-only と organization の 2 種類のプロファイルに対応）を一発生成し、テスト可能な業務モジュールの追加、OpenAPI 生成、doctor 診断の実行方法を学びます。
 ---
 

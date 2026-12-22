@@ -1,5 +1,6 @@
 ---
 title: マルチテナンシーとデータ分離（Multi-Tenancy）
+sidebar_label: マルチテナント分離
 description: 外部からの Tenant ヒントを信頼できない候補値として扱い、権威ソースへリアルタイムに資格を確認し、Scope Binding と PostgreSQL RLS の組み合わせによってテナント間漏洩を完全に防ぐ仕組みを解説します。
 ---
 

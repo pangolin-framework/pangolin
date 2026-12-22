@@ -1,5 +1,6 @@
 ---
 title: Bookstore 設定リファレンス
+sidebar_label: Bookstore 設定リファレンス
 description: フレームワーク組み込みの Bookstore サンプル API およびバックグラウンドワーカーの環境変数、コマンドラインフラグ、Jobs と可観測性の推奨初期チューニング値をまとめます。
 ---
 

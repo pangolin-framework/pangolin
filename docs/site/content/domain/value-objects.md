@@ -1,6 +1,6 @@
 ---
 title: Value Object 的設計與使用
-sidebar_label: 值物件入門（Value Object）
+sidebar_label: 值物件入門
 description: 從訂單與數量的差別，學會選擇 Entity 或 Value Object，並在 Go 中建立、驗證和更新不可變值。
 ---
 

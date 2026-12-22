@@ -1,5 +1,6 @@
 ---
 title: Type-Safe DataFilter & Query Building
+sidebar_label: DataFilter & Queries
 description: Control soft-delete and custom business filters with generic persistence/datafilter, and build dialect-neutral queries, optimistic updates, and soft deletes with EntityMeta[T].
 ---
 

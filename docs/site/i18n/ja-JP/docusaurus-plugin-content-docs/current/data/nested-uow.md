@@ -1,5 +1,6 @@
 ---
 title: Nested で任意の処理だけを取り消す
+sidebar_label: ネスト UOW
 description: クーポン適用を例に、部分ロールバック、注文全体のロールバック、コミット結果不明を判別します。
 ---
 

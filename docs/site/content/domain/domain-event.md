@@ -1,6 +1,6 @@
 ---
 title: Domain Event 與提交前的處理
-sidebar_label: 領域事件（Domain Event）
+sidebar_label: 領域事件
 description: 從訂單確認到建立收據，觀察事件如何入列、依序執行，以及 Handler 失敗如何影響交易。
 ---
 

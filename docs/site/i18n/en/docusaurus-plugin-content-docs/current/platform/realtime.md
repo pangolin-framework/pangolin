@@ -1,5 +1,6 @@
 ---
 title: SignalR Real-Time Notifications (Realtime)
+sidebar_label: SignalR Realtime
 description: Use the optional SignalR module and NATS JetStream so authorized users receive securely isolated real-time push notifications after business transactions commit.
 ---
 

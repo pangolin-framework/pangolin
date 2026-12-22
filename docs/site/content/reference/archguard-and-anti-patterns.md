@@ -1,5 +1,6 @@
 ---
 title: 架構護欄（archguard）與 AI 防禦反模式
+sidebar_label: 架構護欄與反模式
 description: 使用零依賴 go/ast 工具 tools/archguard 自動守護分層邊界、UOW 與 SoftDelete 濾鏡，並檢視常見反模式與生成專案內附 AGENTS.md。
 ---
 

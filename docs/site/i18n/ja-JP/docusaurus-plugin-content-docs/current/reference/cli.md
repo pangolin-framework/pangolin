@@ -50,7 +50,7 @@ pangolin --help
 コマンドを実行する場所には、明確な原則が 1 つあります。
 
 - **`pangolin new`**: 作成先プロジェクトディレクトリの**親ディレクトリ**で実行する必要があります（現在のディレクトリ配下に `<name>/` を新規作成します）。
-- **その他のすべてのサブコマンド**（`module add`、`migrate`、`doctor`、`generate openapi`、`upgrade`）: 必ず**生成プロジェクトのルートディレクトリ**（通常ファイル `pangolin.json` が存在するディレクトリ）で実行してください。
+- **その他のプロジェクト内サブコマンド**（`module add`、`migrate`、`doctor`、`seed`、`generate openapi`、`upgrade`）: 必ず**生成プロジェクトのルートディレクトリ**（通常ファイル `pangolin.json` が存在するディレクトリ）で実行してください。
 
 プロジェクトルート以外（または `pangolin.json` が通常ファイルでない場合、あるいは CLI とバージョンが一致しない場合）でプロジェクト内コマンドを実行すると、CLI は即座に中断し、非ゼロの終了コードを返します。
 
@@ -64,8 +64,12 @@ pangolin --help
 |---|---|---|
 | **プロジェクト作成** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [プロジェクト作成：`pangolin new`](cli-new.md) |
 | **業務モジュール追加** | `pangolin module add NAME [--depends ...] [--preset service]` | [モジュール追加：`pangolin module add`](cli-module.md) |
-| **DB マイグレーションと診断** | `pangolin migrate create`、`pangolin migrate status`、`go run ./cmd/migrate`、`pangolin doctor [--live]` | [マイグレーションと診断：`migrate` と `doctor`](cli-migrate-doctor.md) |
-| **仕様出力とランタイム更新** | `pangolin generate openapi`、`pangolin upgrade plan \| --dry-run \| runtime \| verify` | [仕様とアップグレード：`openapi` と `upgrade`](cli-openapi-upgrade.md) |
+| **データベースマイグレーション** | `pangolin migrate create`、`pangolin migrate status`、`go run ./cmd/migrate` | [データベースマイグレーション：`pangolin migrate`](cli-migrate-doctor.md) |
+| **環境診断** | `pangolin doctor [--live]` | [環境診断：`pangolin doctor`](cli-doctor.md) |
+| **データシード** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [データシード：`pangolin seed`](cli-seed.md) |
+| **仕様出力** | `pangolin generate openapi` | [仕様出力：`pangolin generate openapi`](cli-openapi-upgrade.md) |
+| **ランタイム安全アップグレード** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [安全アップグレード：`pangolin upgrade`](cli-upgrade.md) |
+| **Middleware 順序検査** | `pangolin middleware-check -dir .` | [HTTP ミドルウェアと DI バインディング](../security/http-middleware.md) |
 | **バージョンとヘルプ** | `pangolin --version`、`pangolin --help` | 本ページ |
 
 ---

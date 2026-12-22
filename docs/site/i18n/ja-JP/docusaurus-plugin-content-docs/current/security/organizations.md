@@ -1,5 +1,6 @@
 ---
 title: Enterprise と Organization の管理（組織ガバナンス）
+sidebar_label: 企業・組織ガバナンス
 description: オプションの modules/organization モジュールについて、構成依存関係、メンバーシップとライフサイクルルール、Ownerless リカバリ手順、管理 HTTP ルート、および業務ロジック無変更での永続化 Provider 差し替え方法を詳しく解説します。
 ---
 

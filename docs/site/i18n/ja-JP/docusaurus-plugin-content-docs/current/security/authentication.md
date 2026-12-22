@@ -1,5 +1,6 @@
 ---
 title: 拡張可能なログインと認証（Authentication）
+sidebar_label: 認証アーキテクチャ
 description: panGOlin が「資格情報の抽出」「ログイン検証」「信頼済み ID のインストール」をどのように分離し、JWT・セッション・カスタム認証モジュールをシームレスにサポートするか解説します。
 ---
 

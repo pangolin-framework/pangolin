@@ -1,6 +1,6 @@
 ---
 title: SSO, extensions and troubleshooting
-sidebar_label: SSO, extensions and troubleshooting
+sidebar_label: SSO, Extensions & Ops
 description: Configure claims, external sign-in, MCP, DCR and multiple nodes.
 ---
 

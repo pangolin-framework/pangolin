@@ -1,6 +1,6 @@
 ---
 title: Public-Key Challenge-Response Authentication with Out-of-Band Enrollment (modules/pubkeyauth)
-sidebar_label: Public-Key Out-of-Band Auth
+sidebar_label: Public-Key Auth
 description: Complete guide to panGOlin's modules/pubkeyauth — Public-Key Challenge-Response Authentication with Out-of-Band Enrollment, RFC 10027 Section 6.1.16 Request Initiation Verification, manual key import, 3-header NUL-delimited audience-bound Ed25519 verification, and dual-proof key rotation.
 ---
 

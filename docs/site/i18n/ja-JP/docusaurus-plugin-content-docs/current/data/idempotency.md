@@ -1,5 +1,6 @@
 ---
 title: Command の冪等性と結果突合（Idempotency）
+sidebar_label: Command べき等性
 description: データベースの一意制約と同一トランザクション内での結果保存により、決済や注文作成などの重要な書き込みを安全にリトライ可能にし、UOW_COMMIT_UNKNOWN 発生時にも確実に突合します。
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: 用儲存庫載入訂單與防止覆寫
-sidebar_label: 儲存庫（Repository）
+sidebar_label: 儲存庫
 description: 以訂單折扣示範如何定義儲存庫介面、限制擁有者範圍，在工作單元中以版本檢查防止舊資料覆寫。
 ---
 

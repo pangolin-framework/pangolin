@@ -1,5 +1,6 @@
 ---
 title: Structuring Your Application (Architecture Overview)
+sidebar_label: Architecture
 description: "Build a mental model for panGOlin: understand the layered responsibilities, module startup lifecycle, write request pipeline, and how to add a business module from scratch."
 ---
 

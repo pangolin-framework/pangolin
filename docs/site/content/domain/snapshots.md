@@ -1,6 +1,6 @@
 ---
 title: 從 Entity 建立事件快照
-sidebar_label: 實體快照與工作單元
+sidebar_label: 實體快照與 UOW
 description: 用 Bookstore、SQLite 和 Local Event 觀察不可變快照與 Nested 回滾。
 ---
 

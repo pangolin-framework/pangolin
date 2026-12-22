@@ -1,5 +1,6 @@
 ---
 title: Typed Startup Options
+sidebar_label: Typed Options
 description: Declare strongly typed, immutable startup options for Root modules with kernel/options, safe sanitized diagnostics, and clear boundaries with kernel/config and platform/settings.
 ---
 

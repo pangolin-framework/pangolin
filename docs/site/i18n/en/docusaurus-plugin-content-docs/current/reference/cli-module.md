@@ -1,5 +1,6 @@
 ---
 title: "Adding Modules: pangolin module add"
+sidebar_label: module add
 description: Add a minimal skeleton or --preset service vertical slice with pangolin module add, and understand --depends translation, UserRoot aggregation, and constructor injection rules.
 ---
 

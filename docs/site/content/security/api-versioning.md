@@ -1,6 +1,6 @@
 ---
 title: API 版本控管與 OpenAPI（VersionedRouter）
-sidebar_label: API 版本控管與 OpenAPI
+sidebar_label: API 版本與 OpenAPI
 description: 學習如何使用 transport/http.VersionedRouter 註冊版本化 API 群組、在改版時並存新舊版本並送出 RFC 9745 Deprecation / RFC 8594 Sunset 標頭，以及直接從真實路由提供與匯出各版本 OpenAPI 3.1 文件。
 ---
 

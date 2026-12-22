@@ -1,6 +1,6 @@
 ---
 title: 帳號與登入（modules/identity）
-sidebar_label: 帳號與登入（Identity）
+sidebar_label: 帳號與登入
 description: 一步步組裝 panGOlin 的 modules/identity 模組：資料庫遷移、Argon2id 密碼雜湊、短效 KeyRing JWT + 有狀態 Session、Refresh 家族防重放、RFC 6238 TOTP 2FA、受稽核的管理員代入，以及掛載開箱即用的 HTTP 端點。
 ---
 

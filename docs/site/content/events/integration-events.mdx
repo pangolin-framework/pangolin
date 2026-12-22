@@ -1,5 +1,6 @@
 ---
 title: 使用 Integration Event（版本化事件契約）
+sidebar_label: 整合事件契約
 description: 透過免外部服務的範例認識標準 Event Envelope 結構，並理解為什麼跨程序事件必須走「同交易 Outbox → Broker → Inbox 去重」兩階段模式。
 ---
 
@@ -86,12 +87,12 @@ event-1 / bookstore.book_created / schema 1
 
 > 想親手體驗完整的 API + NATS + Worker 端到端事件流動？請執行 **[Bookstore 教學](../tutorials/bookstore.md)**（該範例會自動準備專屬 `BOOKSTORE_DEMO` 串流）。
 
-## 下一步
-
-前往 **[組裝可靠事件配送](reliable-delivery.md)**，取得可直接放進專案的完整 `setup/events.go` 組裝程式碼，深入了解 Local Event、Outbox Worker、Inbox Worker 與容量背壓設定。
-
 :::tip[New in v0.9.0]
 
 用 [Value Object 編解碼器](../data/value-objects.md)產生公開欄位，對每個版本登記相應的 Schema。保留原始 Payload，在消費端另建升版後的值。
 
 :::
+
+## 下一步
+
+前往 **[組裝可靠事件配送](reliable-delivery.md)**，取得可直接放進專案的完整 `setup/events.go` 組裝程式碼，深入了解 Local Event、Outbox Worker、Inbox Worker 與容量背壓設定。

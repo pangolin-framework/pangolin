@@ -1,5 +1,6 @@
 ---
 title: Integration Event の利用（バージョニングされたイベント契約）
+sidebar_label: 統合イベント契約
 description: 外部サービス不要のサンプルを通じて標準的な Event Envelope 構造を理解し、プロセス間イベントがなぜ「同一トランザクション Outbox → Broker → Inbox 重複排除」の二段階パターンを通らなければならないかを解説します。
 ---
 
@@ -86,12 +87,12 @@ event-1 / bookstore.book_created / schema 1
 
 > API + NATS + Worker のエンドツーエンドなイベントフローを実際に体験したい場合は、**[Bookstore チュートリアル](../tutorials/bookstore.md)** を実行してください（このサンプルでは専用の `BOOKSTORE_DEMO` ストリームが自動準備されます）。
 
-## 次のステップ
-
-**[信頼性の高いイベント配送の組み立て](reliable-delivery.md)** へ進み、プロジェクトにそのまま組み込める完全な `setup/events.go` コードを入手して、Local Event、Outbox Worker、Inbox Worker、およびキャパシティバックプレッシャー設定を詳しく理解しましょう。
-
 :::tip[New in v0.9.0]
 
 [Value Object のコーデック](../data/value-objects.md)を生成し、版ごとにスキーマを登録します。受信側で変換するときも元のペイロードを保持します。
 
 :::
+
+## 次のステップ
+
+**[信頼性の高いイベント配送の組み立て](reliable-delivery.md)** へ進み、プロジェクトにそのまま組み込める完全な `setup/events.go` コードを入手して、Local Event、Outbox Worker、Inbox Worker、およびキャパシティバックプレッシャー設定を詳しく理解しましょう。

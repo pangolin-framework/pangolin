@@ -1,6 +1,6 @@
 ---
 title: OIDC External Login (modules/identity/oidc)
-sidebar_label: OIDC External Login
+sidebar_label: External Login (OIDC Client)
 description: Complete guide to installing the isolated modules/identity/oidc sub-module, running migration 4400002, managing KeyRing-encrypted dynamic providers, wiring Auth-Code + PKCE and unbound create/bind HTTP handlers, and syncing IdP group roles.
 ---
 
@@ -271,8 +271,8 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 
 - **❌ Pitfall: Reading `account_id` from the request body in `POST /auth/oidc/complete-bind`**
   Allowing an unauthenticated caller to pass an arbitrary `account_id` lets anyone bind their Google account to an admin. Always require the user to sign in first and take `b.Principal.ID` strictly from `scope.Current(r.Context())`.
-- **❌ Pitfall: Forgetting sticky sessions for `/auth/oidc/` in multi-replica deployments**
-  `BeginAuth` stores short-lived `state` and `LinkTicket` entries in memory; enable brief reverse-proxy session affinity on `/auth/oidc/` across replicas.
+- **❌ Pitfall: Keeping the default in-memory `StateStore` in multi-replica deployments without affinity**
+  `BeginAuth` stores short-lived `state` and `LinkTicket` entries in memory by default. Since `v0.7.0`, configure the pluggable **`Config.StateStore`** interface with a shared Redis/DB backing store for multi-replica deployments (or enable brief reverse-proxy session affinity on `/auth/oidc/` if keeping the default in-memory store).
 - **❌ Pitfall: Passing an empty `ClientSecret` when updating non-secret provider fields**
   `UpsertProvider` automatically preserves the existing encrypted `ClientSecretEnc` when updating an existing provider with an empty `ClientSecret`. When updating an existing provider, send back the `Revision` and `Incarnation` you read; if another administrator changed it meanwhile (or it was deleted and re-created) the call returns `ErrConflict`, so reload and decide again.
 

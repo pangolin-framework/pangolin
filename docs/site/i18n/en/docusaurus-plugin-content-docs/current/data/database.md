@@ -1,5 +1,6 @@
 ---
 title: Neutral Data Access & Database Selection
+sidebar_label: Neutral Database
 description: Use the neutral persistence/database executor and Dialect so the same Application and Repository code works seamlessly across PostgreSQL, MySQL, and SQLite.
 ---
 

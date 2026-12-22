@@ -1,6 +1,6 @@
 ---
 title: Cross-3-DB Persistence, RLS, and Management HTTP API
-sidebar_label: Persistence & Admin HTTP API
+sidebar_label: Persistence & Admin API
 description: Persist roles and grants across PostgreSQL, MySQL 8.4, and SQLite with security/policy/database, understand standalone FORCE RLS transactions, and mount the security/policy/http admin endpoints.
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: API バージョニングと OpenAPI（VersionedRouter）
-sidebar_label: API バージョニング
+sidebar_label: API バージョンと OpenAPI
 description: transport/http.VersionedRouter でバージョン別 API グループを登録し、改版時に RFC 9745 Deprecation・RFC 8594 Sunset ヘッダー付きで新旧バージョンを並存させ、実ルートから直接 OpenAPI 3.1 仕様を配信・書き出しする方法を解説します。
 ---
 

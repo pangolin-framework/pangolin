@@ -1,5 +1,6 @@
 ---
 title: Architecture Guardrails (archguard) & AI Anti-Patterns
+sidebar_label: ArchGuard & Anti-Patterns
 description: Use the zero-dependency go/ast tool tools/archguard to automatically enforce layer boundaries, UOW discipline, SoftDelete SQL filters, and defined permission codes, plus review common anti-patterns and generated AGENTS.md.
 ---
 

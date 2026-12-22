@@ -1,5 +1,6 @@
 ---
 title: HTTP Middleware 組裝與 DI 綁定
+sidebar_label: Middleware 與 DI
 description: 使用 transport/http 的 Application、BuildAround、BindService 與 BindHandler 顯式組裝原生 HTTP middleware 鏈，並掌握官方中介順序與五模組安全標頭建議。
 ---
 

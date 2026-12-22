@@ -1,5 +1,6 @@
 ---
 title: オプション persistence/bob ビジネス層 Adapter
+sidebar_label: Bob アダプタ
 description: 独立した Go サブモジュールを通じて stephenafamo/bob を panGOlin の UOW、database.Executor、persistence/datafilter に接続します。
 ---
 

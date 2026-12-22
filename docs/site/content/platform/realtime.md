@@ -1,5 +1,6 @@
 ---
 title: SignalR 即時通知（Realtime）
+sidebar_label: SignalR 即時通知
 description: 使用可選的 SignalR 模組與 NATS JetStream，讓已授權的使用者在業務交易確認提交後收到安全隔離的即時推播。
 ---
 

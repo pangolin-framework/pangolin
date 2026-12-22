@@ -1,5 +1,6 @@
 ---
 title: 發號機與里程表序號（Sequence & SerialNumber）
+sidebar_label: 序號與發號機
 description: 跨三資料庫原子序列計數器、程式定義靜態編碼產生器，以及租戶自組混合進位里程表發號機（含多層 OverflowTiers 與零停機擴容）。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: Troubleshooting
+sidebar_label: Troubleshooting
 description: Fast diagnostic reference organized by Environment & Setup -> Modules & DI -> Transactions & UOW -> Security & Tenancy -> Events & Jobs, covering symptoms, root causes, and fixes.
 ---
 

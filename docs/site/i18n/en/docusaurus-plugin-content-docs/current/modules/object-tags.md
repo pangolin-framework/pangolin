@@ -1,5 +1,6 @@
 ---
 title: Object Tags & ShareLink Bridge (ObjectTags)
+sidebar_label: Object Tags
 description: FK-free two-table polymorphic object tags, decoupled tag permissions vs. resource visibility, batch N+1-free reads, forward filtering, reverse lookup, and the isolated ObjectTags x ShareLinks bridge.
 ---
 

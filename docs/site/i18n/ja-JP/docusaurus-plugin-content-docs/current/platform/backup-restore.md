@@ -1,5 +1,6 @@
 ---
 title: バックアップ・リストア・アップグレード検証（Disaster Recovery & Upgrade Runbook）
+sidebar_label: バックアップと復元
 description: PostgreSQL ネイティブツールで検証可能なバックアップを作成し、分離された空データベースへリストアして owner・RLS・未処理ジョブを照合したうえで、互換バージョンのデプロイを安全に行います。
 ---
 
