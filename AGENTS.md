@@ -162,6 +162,8 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | 顯式不可變 Ambient Scope 原語 | `kernel/ambient` | 實作規範 §3.4；零內部依賴，不可變 Copy-on-Write 巢狀鏈與 package-private `ambient.Var[T]` |
 | 可 DI 注入統一時鐘與反繞過護欄 | `kernel/clock`、`tools/archguard` | 實作規範 §3.5、ADR15；零內部依賴雙層介面（`Clock`／`TimerClock`）、Host 內建 Singleton 自動注入與 5 條靜態防繞過規則 |
 | 模組 DAG、DI、組態、啟停 | `kernel/module`、`kernel/di`、`kernel/config`、`kernel/runtime` | 實作規範 §2、§14.3 |
+| 選配 Root 強型別啟動 Options | `kernel/options`、`kernel/runtime/root.go` | 實作規範 §2.4、ADR24；零額外依賴、`StartRoot` 封存前物化與深拷貝隔離 |
+| 選配 HTTP Middleware 組裝、DI 綁定與靜態順序警告 | `transport/http`、`tools/archguard`、`cmd/pangolin` | 實作規範 §3.1、§13.1、ADR24；`Application`／`BuildAround`／`BindService`／`BindHandler` 與非阻斷 `CheckMiddlewareOrder` |
 | Use Case、Domain、HTTP 與錯誤 | `application`、`domain`、`transport/http`、`kernel/errors` | §1、§3、§4、§5.6 |
 | 工作單元、Repository、SQL、遷移 | `persistence/uow`、中立 `persistence/database`、各引擎 Adapter `persistence/{postgres,mysql,sqlite}`、`persistence/migration` | §5、§8；跨引擎補正見 ADR14 |
 | 身分、Permission、Tenant、Scope | `security/*`、`tenancy` | §7.1–§7.5、§7.7、§7.9–§7.10 |

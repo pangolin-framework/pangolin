@@ -81,3 +81,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - **楽観ロックに `expectedVersion == 0` を渡す**: `domain.Versioned`（`1` から開始）と `EntityMeta[T].BuildOptimisticUpdate` を使用してください。
 - **Raw SQL で論理削除条件を書き忘れる**: `database.EntityMeta[T]` または `persistence/bob.ContextualSoftDeleteMod` の利用を優先してください。
 - **業務コードや SQL に `time.Now()`・`time.Sleep()`・`NOW()` を直書きする**: コンストラクタで `clock.Clock`／`clock.TimerClock` を注入し（[クロックと決定論的時間制御](../fundamentals/clock.md)）、テストでは `*clock.Fake`（推奨 `clock.NewSentinelFake()`）と `Advance(...)` を使用してください。
+
+:::tip[New in v0.9.0]
+開発中は非ブロッキングの静的ミドルウェア順序チェック `pangolin middleware-check -dir .`（または `tools/archguard.CheckMiddlewareOrder`）を実行できます。`archguard.Check` の `Violation` とは完全に分離されており、順序警告のみなら終了コード `0` を返し、コードの自動書き換えや起動時・リクエスト時の実行は行いません。初期ルールは `MW_ORDER_RATELIMIT_BEFORE_CLIENT` と `MW_ORDER_FEATURE_BEFORE_PROPAGATION` で、解析不能または型情報不足のパッケージは誤検知を避け `Unanalyzed` に記録されます。詳細は [HTTP ミドルウェアと DI バインディング](../security/http-middleware.md) を参照してください。
+:::
