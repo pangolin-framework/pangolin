@@ -33,7 +33,7 @@ plan, err := module.LoadRoot(&appRoot{})    // 診斷用規劃，不執行任何
 err = runtime.StartRoot(ctx, host, &appRoot{})
 ```
 
-執行順序：閉環驗證（重名、循環、無效 Type、版本不符，錯誤攜帶相依路徑）→ 三階段完整屏障（全部模組 PreConfigure → Configure → PostConfigure）→ Config 載入（模組 SetDefault 併入 defaults 層）→ provenance 封存 Seal → StartupChecks → RequiredScopeKinds → 依拓撲順序 Start → Ready。每個 hook 只取得自己的 trusted RootBuilder；hook 返回（含錯誤與 panic）後 builder 與引擎註冊把手即被撤銷，hook 外操作一律拒絕。Start／Stop 只拿到逐模組受限 Resolver，解析自身與直接相依的 export 契約，沒有全域 Resolver 逃逸。失敗與 panic 沿既有 `shutdown` 路徑：先 Drain 參與者，反序 Stop，最後 `container.Close`；建構子 Cleanup 由 Container 擁有，`Stop` 不重複關閉。
+執行順序：閉環驗證（重名、循環、無效 Type、版本不符，錯誤攜帶相依路徑）→ 三階段完整屏障（全部模組 PreConfigure → Configure → PostConfigure）→ Config 載入（模組 SetDefault 併入 defaults 層）→ 選配 Options 物化（`readerWithDefaults` 之後、`comp.seal` 之前，經具體 `rootBuilder.OnConfig` 依註冊順序同步執行）→ provenance 封存 Seal → StartupChecks → RequiredScopeKinds → 依拓撲順序 Start → Ready。每個 hook 只取得自己的 trusted RootBuilder；hook 返回（含錯誤與 panic）後 builder 與引擎註冊把手即被撤銷，hook 外操作一律拒絕。Start／Stop 只拿到逐模組受限 Resolver，解析自身與直接相依的 export 契約，沒有全域 Resolver 逃逸。失敗與 panic 沿既有 `shutdown` 路徑：先 Drain 參與者，反序 Stop，最後 `container.Close`；建構子 Cleanup 由 Container 擁有，`Stop` 不重複關閉。既有 `Host.Start` 路徑不受影響。
 
 `kernel/app.Run(ctx, root, opts...)` 是簡單正式應用的預設入口：有界預算、全部 `config.StartupRules()` 必要鍵作為 defaults、opt-in `Sources`／`StartupChecks`／`Participants`，ctx 取消後以有界 Stop 收尾；不需要外部服務或環境變數。
 

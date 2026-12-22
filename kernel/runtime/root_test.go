@@ -469,7 +469,8 @@ func TestRootBuilderRevokeWaitsInFlight(t *testing.T) {
 		<-release
 	}}
 	defaults := map[string]string{}
-	b := newRootBuilder(fake, "conc", defaults)
+	var pending []pendingConfig
+	b := newRootBuilder(fake, "conc", defaults, &pending)
 
 	// The live window validates keys before any in-flight accounting.
 	if err := b.SetDefault("", "v"); err == nil || !strings.Contains(err.Error(), "empty default key") {
