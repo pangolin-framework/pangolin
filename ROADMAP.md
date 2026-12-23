@@ -10,7 +10,7 @@
 - **Minor 版本（`v0.x.0`）採世代主題制**：比照 ABP 等企業級模組化框架的演進節奏，每個 Minor 版本交付一組完整、有感的平台能力或模組群；開發過程在倉庫內拆分為獨立可驗收的 Milestone／工作包推進。
 - **Patch 版本（`v0.x.Z`）嚴格只用於修錯**：最尾號僅保留給 Bug 修正與安全修補，不塞入 Roadmap 新功能。
 - **正式版發布後主動推進開發版號（`-dev`）**：每次正式版發布完成後，須先向維護者確認下一個預計版號，並於開發主線／功能分支將 `VERSION` 及連動宣告更新為 `<next>-dev`（例如 `0.2.0-dev`、`0.3.0-dev`）；**`main` 上的 hotfix（`v0.x.Z`）不列入此規則**。
-- **文件網站可持續演進**：不牽涉 Runtime API 變更的文件修正與多國語言化可隨主線持續更新，並於 Minor 發版時一併定版。
+- **文件網站可持續演進**：不牽涉 Runtime API 變更的文件修正與多國語言化可隨主線持續更新，並於 Minor 發版時一併定版；自 `v1.0.0` 起官方文件站將歸檔退場過渡期 `0.x` 快照、以 `v1.0.0` 為首個正式版本快照基線，並改採 **`Major.Minor` 世代切版制**（Patch 修錯原位更新不另切快照）。
 - **核心不變條件不妥協**：所有新模組皆須遵守顯式依賴注入、受控 `context.Context` / `kernel/ambient` 傳遞、嚴格工作單元與 fail-closed 租戶／Scope 隔離。
 - **設定驅動跨資料庫部署（Configuration-Driven Database Portability）**：框架內建模組、Entity Repository 與 Data Seeding 一律採 Entity-First 與方言中立設計（`domain` 能力介面 + 泛型 `datafilter` + `database.EntityMeta[T]` + `seed.EnsureEntities[T, K]`），確保企業應用**不動程式碼即可透過設定直接切換 PostgreSQL / MySQL / SQLite**，方便客戶依環境靈活部署。
 - **跨選用模組採橋接模組（Bridge Module）**：各選用模組互不相依、未裝即零感知；跨模組整合（如 `ObjectTags × ShareLinks`、`Blob × ObjectVersioning`、`RateLimiting × Organization`）一律以獨立橋接模組接縫。
@@ -217,21 +217,82 @@
 
 ---
 
-## `v1.0.0` — 公開契約穩定版
+## `v0.10.0` — AI 反繞過與 Permission 鐵籠、公開測試工具箱、Web／出站網路邊界補完與功能導覽
 
-- 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。
-- 提供完整跨版本升級遷移指南、相容性承諾與長期維護政策。
+**主題**：在零新增資料庫遷移與維持根 `go.mod` 零新增第三方依賴的前提下，優先封死兩類 AI 代理（能力見底主動造假型、便宜行事放棄思考型）繞過框架與偷渡 RBAC `isAdmin` 的所有破口，開放下游十行真實整合測試工具箱 `pangolintest`、選配 `kernel/uid` 契約、補齊 Web／全模式 API 版本控管／出站 HTTP 安全韌性基座，並建立三語系功能與套件選型導覽。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **AI 反繞過鐵籠、Permission 授權防偷渡與 `--preset crud`（`tools/archguard` + `cmd/pangolin`）** | 1. **應用程式鐵籠模式（`EnforceAppArchitecture`）**：`APP_NO_SHADOW_PACKAGES`（禁於 `modules/*` 外私開業務套件，並將腳手架 `books` 示範由 `internal/` 遷入標準 `modules/books/` 消除壞榜樣）、`APP_ENTRYPOINT_INTEGRITY` 與收緊 `AllowRawSQLDirs`、`HTTP_NO_UNBOUNDED_MUX_OR_SERVE`、`GOMOD_NO_COMPETING_STACK`（攔截私引平行 ORM／Router／Config）與 `DIRECTIVE_BUDGET_LOCK`（預設 `MaxEscapeDirectives = 0`，逃生口須於 `pangolin.json` 顯式核准）<br>2. **Permission-based 授權護欄**：升級腳手架預設接妥 `security/policy`（`Registry` + `GrantAuthorizer` + `DefinedPermissions` 靜態檢查，拔除硬寫 `"alice"`）；新增 `AUTHZ_NO_RBAC_BYPASS`（攔截業務碼私造 `IsAdmin`/`HasRole` 或硬比對角色名，保護 Creator-bound API Key 天花板、Explicit Deny 與組織縮限）與 `AUTHZ_ENDPOINT_REQUIRES_POLICY`；內建 `ResourcePolicy`「本人（`*.update`）或特權覆寫（`*.update.any`）」標準雙權限食譜<br>3. **外部裁判與最小阻力正門**：新增 **`pangolin check`** CLI 命令（整合 `pangolin doctor` 與預設 `.githooks/pre-commit`，校驗 `archguard_test.go` 未被刪改或 `t.Skip()`）；實作 **`pangolin module add <name> --preset crud`** 完整合規垂直切片；同步生成 `AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`.cursor/rules/pangolin.mdc`，寫入「先語意對齊再施工」與**反瀏覽器／E2E 驗收造假鐵律**（嚴禁 DevTools／JS 執行期注入改寫行為，強制 Hard Reload ＋ 後端 DB／`platform/audit` 真實落盤對帳與寫碼／唯讀驗收角色分離） | **100% 自建（`go/ast` + `cmd/pangolin`）**，零新依賴／零遷移 | 規劃中 |
+| **下游公開測試工具箱（`pangolintest`）** | 解決 `internal/testkit` 僅供框架內部使用之限制，提供下游應用公開零外部服務依賴測試夾具：十行內以記憶體 SQLite（或指定測試 DB）啟動真實 Module DAG、真實 UOW 提交／回滾、真實 Migration、真實 `security/policy` 授權器、`clock.NewSentinelFake()`／`uid.NewFake()`、受控 Principal／Tenant／Organization Context 建構器與 HTTP Endpoint 測試 Client，徹底淘汰手刻假 UOW／假授權 Stub | **100% 自建（複用 `persistence/sqlite` + `kernel/runtime` + `kernel/clock`）**，零新依賴／零遷移 | 規劃中 |
+| **選配可 DI 注入 UUID 契約與測試替身（`kernel/uid`）** | 比照 `kernel/clock` 定位為純選配契約與測試替身工具：提供零依賴 `uid.UUID`（`[16]byte` 大端序＋Text/JSON/`database/sql` 編解碼）、`uid.Generator`（`Effective`／`Func`）、吃容器 `clock.Clock` 之單調遞增 **RFC 9562 UUIDv7** `NewV7(clk)`（消除隨機 UUID B-Tree page split）、`NewV4()` 與確定性 `NewFake(...)`（由 `kernel/runtime`／`kernel/app` 提供預設 Singleton 注入）。**不設 `archguard` 強制規則、不變動框架既有 `<prefix>_...` 字串 ID 與多型 `object_id` `string` 契約** | **100% 自建（純 stdlib + `kernel/clock`）**，零新依賴／零遷移 | 規劃中 |
+| **Web 安全、全模式 API 版本控管與受控串流端點補完（`transport/http`）** | 1. **Fail-closed `CORS` 中介層**：嚴格 Origin 白名單、`Vary: Origin`、預檢快取，啟動期拒絕 `*` 搭配 `AllowCredentials: true`<br>2. **通用 Session `CSRF` 驗證器與表單／標頭輔助**：結合 `Sec-Fetch-Site` Fetch Metadata 與 Session-bound HMAC Token，直接對接 `CookieCredentials`、`mvc`、`pages` 與 `HTMLCommandEndpoint`<br>3. **API 版本控管補齊 `Path`／`Query`／`Header` 單選與組合解析（`VersionedRouter` 演進）**：完整支援 **`Path`（`/api/v1/...`）、`Query String`（如 `?api-version=v2`）與 `HTTP Header`（如 `X-API-Version` / `API-Version`）** 單一模式或三合一組合啟用；開啟非路徑來源或未指定版本預設策略時，自動雙掛共用同一受保護 Endpoint Handler 之無版本基礎路由（啟動期靜態攔截業務首段路徑與版本名撞名）；多來源版號不一致時 **fail-closed 回 `400 AMBIGUOUS_API_VERSION`**；未帶版號支援 `UnspecifiedPolicy`（預設 `Reject` 回 `400` 附 `API-Supported-Versions`、向後相容固定 `DefaultVersion("v1")`，或顯式開啟 `LatestActive`）；啟用 Header 自動注入 `Vary` 防快取串版，並依 `PrimaryLocation` 輸出不重複之分版 OpenAPI 3.1<br>4. **通用 `SSEEndpoint` 與串流檔案端點**：將受控 SSE 提煉為 `transport/http` 標準端點（完整經認證／租戶／Scope／授權管線、短交易 `StreamOperation` 防占死 DB Pool、`TimerClock` 心跳與 `ServerParticipant` 優雅排空），並補齊不爆記憶體之受控 Multipart 串流上傳與二進位串流下載端點 | **100% 自建（純 stdlib `net/http` + `kernel/clock`）**，零新依賴／零遷移 | 規劃中 |
+| **出站 HTTP 韌性客戶端與下游換證（`platform/httpclient` + `propagation/tokenexchange`）** | 統一提煉出站 `http.RoundTripper` 韌性管線：防 DNS Rebinding 之 SSRF 守衛、基於 `clock.TimerClock` 的有界退避重試與 `Retry-After` 解析、Circuit Breaker、單次嘗試與總體 Timeout 預算、W3C `traceparent` 傳遞與敏感 Header／URL 日誌脫敏；內附純標準庫 **RFC 8693 OAuth 2.0 Token Exchange** 下游換證處理器（SHA-256 雜湊鍵短效快取、fail-closed 絕不退回原 Token、禁 Redirect） | **100% 自建（純 stdlib `net/http` + `kernel/clock`）**，零新依賴／零遷移 | 規劃中 |
+| **官方文件《功能與套件選型導覽》與 `llms.txt` 決策地圖** | 於 Docusaurus 頂層（`zh-Hant` / `en` / `ja-JP`）與根目錄 `README.md` 新增《功能與套件選型導覽》，提供資料存取／認證／Web 呈現／流程規則四大情境選型決策表與 9 大功能域完整套件索引（明列核心／選用／獨立 sub-module／橋接、DB 遷移與 Scope 行為），自動編入 `llms.txt` 置頂區防止開發者迷路與 AI 重造輪子，並由 `check_docs_imports.py` 持續校驗 | **自建（整合既有 Docusaurus i18n 與 `llms.cjs` 管線）** | 規劃中 |
 
 ---
 
-## 後續項目（版本未定）
+## `v0.11.0` — 欄位級個資合規、高頻企業協作模組群與 SaaS 維運控制面
+
+**主題**：合併交付受監管企業與跨行業 B2B 系統必備的欄位級個資加密／盲索引／遮罩、物件協作三模組（外部中繼資料、簽出編輯鎖、跨區間短碼與匿名會期分享）、多通道通知中心、虛擬檔案目錄與表格串流匯入匯出、長流程動態配置／逾時補強與人工雙人覆核簽核，以及支撐 `pangolin-ui` 的租戶與佇列／排程運維控制面（跨三庫附加遷移規劃於 `4960xxx` 區間，嚴格維持 `< 5000000`）。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **欄位級個資保護與修改前後差異稽核（`security/pii` + `platform/audit`）** | 1. **版本化加密欄位與 HMAC 盲索引（Blind Index）**：建於 `security/keyring` 之 `ValueObject`／SQL Codec（帶金鑰版號前綴支援無停機輪替重加密），搭配跨三庫可走 B-Tree 精確查詢（`WHERE col_bidx = ?`）之確定性 HMAC 盲索引<br>2. **權限驅動資料遮罩（Data Masking）**：預設輸出遮罩格式，僅在通過 `policy.Require(..., "*.unmask")` 時解遮罩並強制於同交易寫入 `platform/audit` 查閱紀錄<br>3. **顯式欄位變更 Diff 稽核輔助**：於 `platform/audit` 提供非反射黑箱之修改前後欄位差異快照建構器（自動遮罩機敏欄位），滿足內稽內控變更明細查核 | **100% 自建（純 stdlib + `security/keyring` + `platform/audit`）**，零新依賴 | 規劃中 |
+| **企業物件協作三模組（`objectmetadata`、`objectlocking`、`sharelink` 跨區間強化）** | 統一維持多型 `object_id` 為 `string`（`TEXT`/`VARCHAR(128)`）契約並啟用 PostgreSQL `FORCE RLS`：<br>1. **外部中繼資料（`modules/objectmetadata`）**：單表無 FK，供非擁有者（ERP 對照、同步游標、管理註記）掛載 `namespace + key -> string(<=500)` 且**不觸動目標聚合根版號與事件**；支援宣告式驗證、單句 `EXISTS` 反查、整頁取值與殘留清理<br>2. **業務簽出編輯鎖（`modules/objectlocking`）**：WebDAV 式一次性隨機 Token（僅存 SHA-256 雜湊、到期、持有者）、`X-Lock-Token`／Ambient 出示（背景任務自動清空）、`Break` 強制解鎖告警、`domain.Lockable` + `EntityMeta[T]` 單句 SQL 原子比對防覆寫，以及 `objectversioning/objectlocking` 簽入留版橋接<br>3. **資源分享進階補強（`modules/sharelink` v2）**：Crockford Base32 短碼／換碼＋`ratelimit` 失敗出示防猜測、無狀態 `keyring` 封裝匿名訪客 `HolderKey`、`CrossBoundaryAccessScope` 單句 SQL 合成＋防再委派 `Suspend`，以及獨立 `sharelink/organization` 跨組織非成員持碼存取與 `propagation` 轉送橋接 | **100% 自建（純 stdlib + `persistence/database` + `keyring` + `ratelimit`）**，跨三庫遷移 | 規劃中 |
+| **多通道通知中心與交易信件／IM 投遞（`platform/mail` + `modules/notification`）** | 1. **`platform/mail`**：純標準庫 `net/smtp`（支援 STARTTLS／隱式 TLS）、開發與測試用記憶體／Mailpit 攔截器，以及結合 `kernel/vfs` 與 `platform/i18n` 的多語系信件／文字範本渲染（雲端 SES／SendGrid 留作獨立可選 sub-module）<br>2. **`modules/notification`**：三庫中立站內通知信箱（未讀計數、單筆／全部已讀、嚴重度分類、使用者每通道訂閱偏好），經 `events/outbox` + `platform/jobs` 非同步可靠投遞外部通道（Email／Slack／Teams／Webhook），並提供 `modules/notification/realtime` 橋接交易提交後即時推播 | **核心 100% 自建（純 stdlib）**，跨三庫遷移 | 規劃中 |
+| **虛擬檔案目錄管理與表格串流匯入匯出（`modules/filemanagement` + `platform/tabular`）** | 1. **`modules/filemanagement`**：建於 `platform/blob` 與 `platform/features` 之上，單表統一管理虛擬資料夾樹與檔案（同層不分大小寫唯一命名、改名／搬移子樹不動物理 Blob、Breadcrumb／虛擬路徑反查、垃圾桶 `rootsOnly` 子樹收斂與同批次遞迴還原、非交易串流上傳＋獨立 UOW 配額預留 `Reservation`、**上傳掃毒／檔案 Magic Header 檢驗 Hook**、預簽名直傳 Port，以及 `objectversioning` 與 `sharelink` 橋接）<br>2. **`platform/tabular`**：零依賴泛型串流匯入／匯出契約＋純標準庫 CSV（內建 `=,+,-,@` 公式注入防護、逐列欄位型別驗證 `RowError` 回報、大檔轉 `platform/jobs` + `platform/blob` 非同步匯出）；`.xlsx` 讀寫隔離於獨立子模組 `platform/tabular/excel` | **核心 100% 自建**；Excel 採用 **`github.com/xuri/excelize/v2`**（隔離於獨立 sub-module `platform/tabular/excel`），跨三庫遷移 | 規劃中 |
+| **長流程動態配置／SLA 逾時補強與人工雙人覆核簽核（`modules/workflow` 演進 + `modules/approval`）** | **不重造第二套流程狀態機**，先強化既有 `modules/workflow` 再於其上疊加薄層簽核治理：<br>1. **`modules/workflow` 動態配置與 `WaitForEventWithTimeout`**：與程式碼 `NewDefinition` 雙軌並存，新增三庫 `pangolin_workflow.definitions` 宣告式流程圖（支援 Host 範本與租戶／Scope 配置；**嚴禁任意腳本防 RCE**，副作用與補償一律綁定編譯期註冊於 `ActivityRegistry` 之具名 Go Handler；發佈期靜態驗證已註冊 Activity、無孤立節點與防無 `Wait*` 同步死迴圈），並於 `instances` 附加 `definition_version`（程式碼定義為 `0` 相容）釘死開單版本確保線上改版不破壞進行中實例與 `StepBack`；複用既有 `wait_event_*` 與 `next_wake_at` 欄位及 `wf:inst -> wf:ev` 鎖序實作 **`WaitForEventWithTimeout`** 原子裁決事件通關或 SLA 逾時轉移（催辦／升級／退回）；官方文件同步提供不建簽核表之輕量雙人覆核標準食譜（`workflow` + `policy.ResourcePolicy` + `objectlocking`）<br>2. **`modules/approval` 人類簽核治理薄層**：底層狀態推進與 SLA 計時直接複用 `workflow.Runtime`，專注負責：(a) `approval_tasks` 待辦收件匣索引表（高效查詢「待我簽／我代理／我發起」）；(b) **`Maker != Checker` 強制禁自審守衛**（穿透休假職務代理人 Delegation 鏈防代理自審）；(c) 單簽／會簽／比例決（Quorum `N-of-M` 計票去重達標才向 `workflow` 發通關事件）與執行期臨時加簽／轉派；(d) 送審單據快照 SHA-256 Hash 校驗，並以獨立橋接包對接 `objectlocking`、`objectversioning` 與 `notification` | **100% 自建（擴充既有 `modules/workflow` + `security/policy` + `platform/audit`）**，跨三庫附加遷移 | 規劃中 |
+| **Host 租戶生命週期管理與跨三庫佇列／排程運維控制面（`modules/tenantmanagement` + `events`/`jobs` Admin）** | 1. **`modules/tenantmanagement`**：Host 端租戶主檔 CRUD（穩定 ID＋可改名、軟刪除不釋出名稱防子網域／外部參照劫持）、停用即時失效快取斷流（下一請求與名下 API Key 立即 `403`，含防查無穿透之負快取）、加密專屬 DSN 管理（對接 `persistence/tenantdb` + `keyring`）、`ExtraProperties` 擴充與建立租戶 Outbox 事件（觸發新租戶自動 Migration＋`persistence/seed`）<br>2. **佇列與排程運維管理 API**：跨三庫中立之 Outbox／Inbox／Jobs 積壓統計、死信（DLQ）明細查詢、受授權且同交易寫入 `platform/audit` 之單筆／批次死信重送、執行中／待執行 Job 取消，以及 Cron 排程暫停／恢復／立即觸發之版本化管理 API（直接支撐 `pangolin-ui` 維運面板） | **100% 自建（純 stdlib + `persistence/tenantdb` + `events/database` + `platform/jobs/database`）**，跨三庫遷移 | 規劃中 |
+
+---
+
+## `v0.12.0` — 引擎中立決策層、靜態型別 CEL／狀態化規則引擎與高階企業身分治理
+
+**主題**：於 `v1.0.0` 契約凍結前完成高複雜度企業決策評估層、零外部依賴靜態型別 CEL 規則引擎（含 DMN 決策表、平行決策圖與三庫 SQL 轉譯）、八類跨時間狀態化條件引擎，並補齊核心已預留接縫的 WebAuthn / Passkeys 防釣魚認證與 SCIM 2.0 企業目錄即時同步（跨三庫附加遷移規劃於 `4970xxx` 區間，嚴格維持 `< 5000000`）。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **引擎中立決策核心與脫敏決策紀錄（`modules/decisions`）** | 1. `DottedName`（`<=150`）決策宣告、強型別／動態／批次 `Evaluator`、啟動期 Provider 與輸入輸出 JSON Schema 一次完整對照檢查<br>2. **三態結果語意**：`Determined` / `Undetermined` 搭配 9 種標準錯誤碼（`ProviderUnavailable`、`ModelNotFound`、`InvalidInput`、`TypeMismatch`、`ParseError`、`Timeout`、`LowConfidence`、`ProviderFatal`、`General`），**無法判斷絕不靜默當成 `false`**；支援 `MinConfidence` 門檻與 `kernel/ambient` 巢狀 `ParentDecisionID`／剩餘期限傳遞<br>3. **多租戶版本解析鏈**：`ModelResolver`（可依 `platform/features` 方案動態指派）→ 租戶已發佈 → Host 已發佈 → 程式碼預設<br>4. **決策紀錄（`modules/decisions/database`）**：支援 `All` / `UndeterminedOnly` / `None` 政策、遞迴敏感欄位遮罩（`***`）與二進位 `{sha256, length}` 摘要、維持 `string` `DecisionID` 契約，並以獨立非阻塞 UOW 寫入確保外層業務回滾不遺失失敗決策軌跡 | **100% 自建（純 stdlib + `internal/jsonschema` + `kernel/ambient`）**，跨三庫遷移 | 規劃中 |
+| **自建靜態型別 CEL 規則引擎與 AI 決策橋接（`modules/decisions/cel` + `modules/decisions/ai`）** | 1. **靜態型別 CEL 子集編譯器**：不引入重型 ANTLR／Protobuf 依賴，依輸入 JSON Schema 於儲存期完成型別檢查、位置診斷（JSON Pointer＋行欄／列欄）、靜態成本預算上限（`MaxCost`／長度／深度）與 Go 原生 RE2 線性不回溯 `matches`，以官方 `cel-expr/cel-conformance` 選定子集與 `Fuzz*` 驗證<br>2. **三種規則集與版本治理**：單一運算式、**DMN 決策表**（一元測試格、`Unique`/`Any`/`First`/`RuleOrder`/`Collect` 彙總、儲存期靜態**重疊與缺口分析**）、**平行決策圖**（三道防循環）；不可變草稿版本、發佈與回滾強制通過測試案例關卡，可轉查詢布林規則之三庫 `PredicateSQL` / `EntitySelect[T]` 轉譯（記憶體與 SQL 結果一致），以及獨立橋接包對接 `modules/workflow` 動態分支條件<br>3. **AI 決策橋接（`modules/decisions/ai`）**：遵守 `AI_MODULE_ISOLATION` 橋接 `modules/ai`／`modules/aiworkspace`，支援固定模型版本問題集、多題一次請求（`Choice`／`Score`／`Binary`）、信心度門檻攔截與可選型別化決策模型 HTTP 協定 Adapter | **100% 自建（純 stdlib + 複用 `modules/ai`）**，跨三庫遷移 | 規劃中 |
+| **跨時間狀態化條件引擎（`modules/decisions/stateful`）** | 結構化時間語意層（條件本身委由 `modules/decisions` 評估），完整涵蓋八類規則（State-based、Event-based、失聯 `absentFor`、持續 `for`、窗口計次 `window`、跨對象分組關聯 `groupBy`+`minSubjects`、防抖恢復 `clear`）：固定 `Inactive / Pending / Active` 狀態機、支援 `ProcessingTime` 與 `EventTime` 亂序保護、**兩段分區鎖重算一致性**（對象鎖 UOW 更新 → 同交易 `events/local` 觸發組鎖重算同組 Active 數 → 同交易 `events/outbox` 發佈帶轉換序號冪等鍵之 `ConditionStarted` / `ConditionEnded` 事件）、`kernel/clock` 每租戶 `DueAt` 到期掃描 Worker 與無副作用記憶體模擬 `Simulate` | **100% 自建（複用 `modules/decisions` + `platform/lock` + `uow` + `events/local` + `events/outbox` + `platform/jobs`）**，跨三庫遷移 | 規劃中 |
+| **WebAuthn / Passkeys 防釣魚認證與 SCIM 2.0 企業目錄同步（`modules/identity/webauthn` + `modules/scim`）** | 補齊核心已預留接縫之兩大企業級身分標準：<br>1. **WebAuthn / Passkeys（`modules/identity/webauthn`）**：對接 `security/identity` `"webauthn"` 認證／MFA 契約與 `modules/oidcserver`，支援硬體安全金鑰（YubiKey）與平台生物辨識（TouchID／Windows Hello）防釣魚無密碼登入與 AAL3 高強度二階段驗證（Challenge 經 `platform/cache.EphemeralStore` 單次原子消耗、SignCount 複製偵測與跨三庫憑證存放）<br>2. **SCIM 2.0 企業目錄同步（`modules/scim`）**：提供 RFC 7643／7644 `/scim/v2/Users` 與 `/scim/v2/Groups` 入站佈建端點（綁定專屬 Creator-bound／Scoped Bearer 憑證），對接 Okta／Microsoft Entra ID 自動開通帳號、透過 `v0.8.0` `policy.SyncOriginRoles`（`Origin = "scim:<provider>"`）精確對帳群組角色，並於員工離職／停用時**即時撤銷全部有效 Session、Refresh Token 與名下委派憑證** | **核心 SCIM 2.0 100% 自建（純 stdlib）**；WebAuthn CBOR／COSE 驗簽優先評估純標準庫或極簡獨立 sub-module 隔離，跨三庫遷移 | 規劃中 |
+
+---
+
+## `v1.0.0` — 公開契約穩定版（目標發布：2027/01）
+
+- **公開契約全面凍結**：正式凍結核心公開 Port（`kernel/*`、`domain`、`application`、`persistence/*`、`transport/http`、`security/*`、`tenancy`、`events/*`、`platform/*`、`pangolintest`）、Module 生命週期、CLI／`pangolin check` 護欄契約與分散式事件 Wire Contract，進入嚴格 SemVer 2.0 相容性承諾。
+- **官方文件 `1.0` 全站重整與 `0.x` 預覽快照退場**：重整三語系（`zh-Hant` / `en` / `ja-JP`）文件資訊架構並移除正文中過渡性的 `New in v0.x` 標記與版本流水帳；將 Docusaurus 網站內累積的 `0.x` 歷史快照歸檔退場，以乾淨的 `v1.0.0` 作為官方文件站首個正式基線（Git 倉庫內 `docs/release-notes/`、`docs/evidence/` 與歷史 Git Tags 完整保留，並解耦 `check_release_versions.py` 歷史版號檢查來源）；自 `1.0` 起文件快照改採 **`Major.Minor` 世代切版制**（Patch 修錯原位更新不另切快照）。
+- **累積品質與防回歸總驗收**：通過全倉七維度測試品質門檻（T1 全倉覆蓋率 ≥ 92%／全框架套件逐一 ≥ 90%、T2 `Fuzz*`、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入、T5 真實三庫整合測試、T6 契約／ArchGuard／文件範例編譯／E2E／災難復原演練、T7 `Benchmark*`）。
+- **升級與長期維護治理**：發布完整 `v0.x`→`v1.0.0` 跨版本升級遷移指南、棄用退場政策、安全通報與長期維護（LTS）支援承諾。
+
+---
+
+## 後續項目（`v1.x` 選配生態與版本未定項目）
+
+以下項目皆建構於 `v1.0.0` 已凍結的公開 Port 與版本化管理 API 之上，可作為獨立倉庫或獨立可選 Go sub-module 按需交付，不破壞核心相容性亦不阻塞 `v1.0.0` 發版：
 
 ### pangolin-ui 管理後台
 
 **Planned。** OIDC Server 提供版本化管理 API。登入、MFA、同意和登出透過 Headless API 續行。管理後台 UI 另行排程，首版建置、安裝及驗收均不依賴前端資產。
 
-- **功能範圍**涵蓋 OIDC 總覽、Client 與密鑰、Scope／Audience、Claims、同意與授權、Session、Issuer／公鑰及稽核。Vue 3 專案可容納其他模組的管理頁面。
+- **功能範圍**涵蓋 OIDC 總覽、Client 與密鑰、Scope／Audience、Claims、同意與授權、Session、Issuer／公鑰及稽核，並可同步納入租戶生命週期（`modules/tenantmanagement`）、權限／設定／方案及 Outbox／Inbox／Jobs 死信重送與排程運維管理頁面。Vue 3 專案可容納其他模組的管理頁面。
 - **整合方式**採獨立 Git 倉庫與版本，不使用 Git Submodule。管理後台由獨立專案消費版本化管理 API。框架不註冊 UI 契約或掛載前端資產。
 - **交付驗收**涵蓋跨倉庫 CI、Release 成品校驗、UI 端 `go:embed` 封裝、乾淨環境 `go get` 安裝及內建與替換後台的瀏覽器測試。
 
 詳細設計見 [OIDC Server 模組規劃書](design/panGOlin-framework_OIDC%20Server%20模組規劃書.md) §4.2–§4.3、§8。[本機驗證紀錄](docs/evidence/oidcserver-feasibility.md)保留原型結果，目標倉庫的 Actions 與 Release 流程待建庫後驗證。
+
+### 外部雲端 KMS / Vault 金鑰供應器子模組（`security/keyring/kms`、`security/keyring/vault`）
+
+**Planned（選配獨立 Go sub-module）。** 實作核心已凍結之 `security/keyring.EnvelopeEncryptor` Port，提供 AWS KMS、GCP Cloud KMS、Azure Key Vault 與 HashiCorp Vault 根金鑰封裝（KEK 包覆本機／DB DEK）子模組，滿足金融與受監管產業「主金鑰永不落地應用伺服器與資料庫」之合規要求，同時將重型雲端 SDK 完全隔離於根 `go.mod` 之外。
+
+### 微服務內部 gRPC 傳輸與額外訊息匯流排子模組（`transport/grpc`、`events/kafka`、`events/redis`）
+
+**Planned（選配獨立 Go sub-module）。** 針對從模組化單體按領域拆分為多服務部署的大型團隊：
+- **`transport/grpc`**：提供自動傳遞與驗證 W3C `traceparent`、`transport/http/propagation` 簽章身分／Tenant／Scope／分享憑證、剩餘 Deadline 預算與標準錯誤碼映射之 Unary／Stream Interceptor。
+- **`events/kafka` 與 `events/redis`**：實作既有 `events/outbox`／`events/inbox` Broker 傳輸 Port，供已標準化採用 Apache Kafka 或 Redis Streams 的企業環境免額外維運 NATS 即可接入可靠事件匯流排。
+
+### ONNX 機器學習決策提供者（`modules/decisions/onnx`）
+
+**Planned（選配獨立 CGO 子模組）。** 為外部訓練匯出之 ONNX 決策樹／樹集成與迴歸模型（`ai.onnx.ml.TreeEnsemble`）提供行程內 `modules/decisions` 提供者（支援單筆與 `[N, 特徵]` 批次推論、分類機率信心度映射、`platform/settings` 多租戶模型版本切換與啟動期 DTO／模型 Shape 對照檢查）。因 Go 綁定 ONNX Runtime 需依賴 CGO 與各作業系統原生動態庫（`libonnxruntime`），一律隔離於獨立可選 Go sub-module，確保核心與純 Go 模組維持 100% 零 CGO 單一靜態執行檔體驗。
