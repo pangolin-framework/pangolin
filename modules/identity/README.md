@@ -6,3 +6,17 @@ Optional account, login, stateful browser session, opaque refresh token rotation
 - **Self-issued Access JWT**: Pure stdlib `security/authn.KeyRingJWT` supporting `HS256`, `EdDSA`, `ES256`, and `RS256` with per-request status/revision verification for instant suspension.
 - **Persistence**: Driver-neutral `modules/identity/database` across PostgreSQL, MySQL, and SQLite (`4400001_identity.sql`).
 - **External OIDC Login**: Isolated in the independent Go sub-module `modules/identity/oidc`.
+
+## Atomic login issuance
+
+Password and external logins sign the access token before storing the session and initial refresh token. Custom `identity.Store` implementations must implement `CreateSessionWithRefreshToken` atomically. Decorators that intercept credential creation must wrap this method. Use `Session.ValidateInitialRefreshToken` to check tenant, account, revision, session and initial state. Two independent calls to `CreateSession` and `CreateRefreshToken` cannot provide this guarantee.
+
+The SQL store joins an active writable UOW or opens one short transaction when called outside a UOW. Return credentials to the client only after the outer UOW commits. The atomic pair excludes MFA consumption and security event delivery. No schema migration is required.
+
+## Username comparison
+
+`Config.CaseSensitiveUsername` defaults to false. Configure the store and service from the same startup value. Use `NewMemoryStoreWithUsernameCase(true)` for an empty exact-case store or [open a migrated database](database/README.md). Existing constructors expect false. Prefer keyed Config literals. Custom stores and decorators must implement or forward `UsernameCaseProvider` to opt in. A mismatch returns `ErrUsernamePolicyMismatch` during construction.
+
+Names are trimmed and stored with their spelling intact. Plain names use Go lowercase keys by default, or preserve case in exact mode. Email identifiers always use lowercase keys. No normalization of Unicode composition is performed. Per-tenant and global uniqueness are independent choices. Sessions, MFA, permissions and external identities continue to use account IDs. A failed lookup is indistinguishable from a bad password.
+
+Memory mode is immutable. To switch, rebuild from the authoritative data while offline and resolve conflicts before serving requests. The application owns database and keyring cleanup. Run `go test -count=1 ./modules/identity/...` and the separate OIDC module tests.

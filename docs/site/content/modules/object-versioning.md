@@ -1,5 +1,6 @@
 ---
 title: 物件版本與檔案覆寫留版（ObjectVersioning）
+sidebar_label: 物件版本
 description: 明確操作驅動的線性版本快照、CollectionKey 正規化 SHA-256 去重、RFC 6902 Diff、泛型 Reconcile 還原、具名 Label 與案件 Pin 保護、As-Of 查詢、週期修剪與 Blob 覆寫橋接。
 ---
 

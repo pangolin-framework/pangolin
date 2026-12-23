@@ -18,3 +18,16 @@ Zero-dependency Go stdlib static architectural and SQL-safety guardrail for panG
 - ArchGuard is a **defense-in-depth static guardrail**, not a security isolation boundary. Tenant/Scope isolation is enforced at runtime by `database.CurrentOwner`, `persistence/uow`, and PostgreSQL `FORCE RLS`.
 - Dynamically constructed SQL across function boundaries cannot be fully proven statically; business code should prefer `database.EntityMeta[T]` / `QuerySpec` or `persistence/bob` `ContextualMods` and back any raw SQL with real database integration tests.
 - Nested Go sub-modules (directories with their own `go.mod`, such as `persistence/bob` and `examples/moduleapp`) are skipped by root scans and should run their own package/archguard tests.
+
+## v0.9.0 新增
+
+對直接嵌入 domain.ValueObject 的套件，以 go/types 檢查 Validate、NestedValues、私有欄位及自訂相等性誤用。介面抹除型別後仍需執行期檢查。
+
+## 官方 Middleware 靜態順序警告（`CheckMiddlewareOrder`）
+
+獨立診斷入口 `CheckMiddlewareOrder(MiddlewareOrderConfig)`（CLI：`pangolin middleware-check -dir <path>`）與 `archguard.Check` 的阻斷式 `Violation` 分流，只在開發期執行、不附自動修正，單獨出現順序警告時程序結束碼為 0：
+
+- `MW_ORDER_RATELIMIT_BEFORE_CLIENT`：可靜態追溯至具固定 `DimensionIP` 規則的 `ratelimit.NewEngine` 且 `ratelimit.Middleware` 早於 `transport/http.ClientMiddleware`（且前方無有效 `ClientMiddleware`）。
+- `MW_ORDER_FEATURE_BEFORE_PROPAGATION`：可證明非 nil evaluator 的 `features.RequireFeatureMiddleware` 在封閉鏈中早於必填標頭模式的 `propagation.Middleware`（且前方無有效提供者）。
+
+所有無法靜態確定的動態規則、條件分支、逸出 `Application`、兄弟群組、可選標頭模式或未知外層包裝一律略過；解析或型別檢查失敗的套件另列 `Unanalyzed`。

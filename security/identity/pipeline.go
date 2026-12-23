@@ -90,9 +90,18 @@ type PendingError struct{ Challenge Challenge }
 func (e *PendingError) Error() string { return ErrPending.Error() }
 func (e *PendingError) Unwrap() error { return ErrPending }
 
+// KeyDelegation identifies a verified creator-bound credential. Only the
+// trusted pipeline installs it. Check reloads current authority per action.
+type KeyDelegation struct {
+	ID    string
+	Scope scope.ScopeRef
+	Check func(context.Context, string) error
+}
+
 // Result is the verifier's completed outcome. Verifiers return results; only
 // the trusted pipeline installs authenticated identity.
 type Result struct {
+	Delegation *KeyDelegation `json:"-"`
 	Status     Status
 	Principal  scope.PrincipalRef
 	Actor      *scope.PrincipalRef
@@ -176,6 +185,24 @@ func (p *Pipeline) AuthenticateCredential(ctx context.Context, credential Creden
 	result, err = complete(result)
 	if err != nil {
 		return nil, err
+	}
+	if credential.Kind == APIKeyKind {
+		if result.Method != MethodAPIKey || result.Actor != nil {
+			return nil, ErrUnauthenticated
+		}
+		// Custom verifiers may identify a service directly. A reserved
+		// creator-key assurance, however, must retain its delegation.
+		if id, reserved := strings.CutPrefix(result.Principal.ID, "apikey:"); result.Principal.Kind == PrincipalService && reserved && (id == "" || strings.TrimSpace(id) != id || result.Delegation != nil) {
+			return nil, ErrUnauthenticated
+		}
+		for _, assurance := range result.Assurances {
+			if id, delegated := strings.CutPrefix(assurance, "apikey:"); delegated && (result.Delegation == nil || result.Delegation.ID != id) {
+				return nil, ErrUnauthenticated
+			}
+		}
+	}
+	if result.Delegation != nil && credential.Kind != APIKeyKind {
+		return nil, ErrUnauthenticated
 	}
 	return install(ctx, result)
 }

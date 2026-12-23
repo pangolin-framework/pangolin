@@ -54,6 +54,9 @@ type rootApplication struct {
 	bridge   *transport.ServerParticipant
 	serveErr chan error
 	listen   string
+	server   *http.Server
+	listener net.Listener
+	serving  bool
 }
 
 func (ra *rootApplication) ModuleMetadata() module.Metadata {
@@ -217,7 +220,8 @@ func (ra *rootApplication) Start(ctx context.Context, rt module.Runtime) error {
 		if listenErr != nil {
 			return listenErr
 		}
-		go func() { ra.serveErr <- server.Serve(listener) }()
+		ra.server = server
+		ra.listener = listener
 	}
 	return nil
 }
@@ -301,7 +305,16 @@ func maxUserMigrationPrefix() (int64, error) {
 	return maximum, err
 }
 
-func (ra *rootApplication) Stop(context.Context, module.Runtime) error { return nil }
+func (ra *rootApplication) Stop(context.Context, module.Runtime) error {
+	if ra.listener != nil && !ra.serving {
+		err := ra.listener.Close()
+		ra.listener = nil
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			return err
+		}
+	}
+	return nil
+}
 
 // Run hands the root module to StartRoot only; every pool, broker and
 // profile resource is created later by the foundation factories, and the
@@ -309,13 +322,17 @@ func (ra *rootApplication) Stop(context.Context, module.Runtime) error { return 
 func Run(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	root := &rootApplication{serveErr: serveErr, bridge: transport.NewServerParticipant(runtime.NewWorkGroup()), listen: os.Getenv("PANGOLIN_LISTEN")}
-	defaults := []config.Source{{Name: "defaults", Values: map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4"}}}
+	defaults := []config.Source{{Name: "defaults", Values: map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4", "uow.max_nested_depth": "8", "uow.max_nested_count": "128"}}}
 	host, err := runtime.New(runtime.Options{DrainTimeout: 15 * time.Second, CleanupTimeout: 5 * time.Second}, defaults, root.bridge)
 	if err != nil {
 		return err
 	}
 	if err = runtime.StartRoot(ctx, host, append([]any{root}, root.realtime.roots()...)...); err != nil {
 		return err
+	}
+	if root.server != nil && root.listener != nil {
+		root.serving = true
+		go func() { root.serveErr <- root.server.Serve(root.listener) }()
 	}
 	defer host.Stop(context.Background())
 	select {

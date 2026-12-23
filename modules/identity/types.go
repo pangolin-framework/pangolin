@@ -12,16 +12,18 @@ import (
 )
 
 var (
-	ErrInvalid            = errors.New("IDENTITY_INVALID")
-	ErrNotFound           = errors.New("IDENTITY_NOT_FOUND")
-	ErrConflict           = errors.New("IDENTITY_CONFLICT")
-	ErrInvalidCredentials = errors.New("IDENTITY_INVALID_CREDENTIALS")
-	ErrAccountPending     = errors.New("IDENTITY_ACCOUNT_PENDING")
-	ErrAccountSuspended   = errors.New("IDENTITY_ACCOUNT_SUSPENDED")
-	ErrTOTPRequired       = errors.New("IDENTITY_TOTP_REQUIRED")
-	ErrInvalidTOTP        = errors.New("IDENTITY_INVALID_TOTP")
-	ErrRefreshReplay      = errors.New("IDENTITY_REFRESH_REPLAY_DETECTED")
-	ErrSessionRevoked     = errors.New("IDENTITY_SESSION_REVOKED")
+	ErrUsernamePolicyMismatch = errors.New("IDENTITY_USERNAME_POLICY_MISMATCH")
+	ErrUsernamePolicyInvalid  = errors.New("IDENTITY_USERNAME_POLICY_INVALID")
+	ErrInvalid                = errors.New("IDENTITY_INVALID")
+	ErrNotFound               = errors.New("IDENTITY_NOT_FOUND")
+	ErrConflict               = errors.New("IDENTITY_CONFLICT")
+	ErrInvalidCredentials     = errors.New("IDENTITY_INVALID_CREDENTIALS")
+	ErrAccountPending         = errors.New("IDENTITY_ACCOUNT_PENDING")
+	ErrAccountSuspended       = errors.New("IDENTITY_ACCOUNT_SUSPENDED")
+	ErrTOTPRequired           = errors.New("IDENTITY_TOTP_REQUIRED")
+	ErrInvalidTOTP            = errors.New("IDENTITY_INVALID_TOTP")
+	ErrRefreshReplay          = errors.New("IDENTITY_REFRESH_REPLAY_DETECTED")
+	ErrSessionRevoked         = errors.New("IDENTITY_SESSION_REVOKED")
 )
 
 // Permission codes declared by modules/identity.
@@ -146,6 +148,17 @@ type RefreshToken struct {
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
+// ValidateInitialRefreshToken checks that a fresh token belongs to this
+// session and the same principal revision before either row is persisted.
+func (s Session) ValidateInitialRefreshToken(rt RefreshToken) error {
+	if s.ID == "" || s.TenantID == "" || s.AccountID == "" || s.TokenHash == "" || s.Revoked ||
+		rt.ID == "" || rt.FamilyID == "" || rt.TokenHash == "" || rt.UsedAt != nil || rt.Revoked ||
+		s.ID != rt.SessionID || s.TenantID != rt.TenantID || s.AccountID != rt.AccountID || s.AccountRevision != rt.AccountRevision {
+		return ErrInvalid
+	}
+	return nil
+}
+
 // SecurityEvent records a non-secret authentication or account lifecycle event.
 type SecurityEvent struct {
 	ID        string    `json:"id"`
@@ -155,6 +168,12 @@ type SecurityEvent struct {
 	ClientIP  string    `json:"client_ip,omitempty"`
 	Details   string    `json:"details,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// UsernameCaseProvider advertises the fixed comparison mode of a Store.
+// Custom stores without this capability support only the default mode.
+type UsernameCaseProvider interface {
+	CaseSensitiveUsername() bool
 }
 
 // Store is the driver-neutral persistence Port for modules/identity.
@@ -174,6 +193,9 @@ type Store interface {
 	UpdateLastTOTPStep(ctx context.Context, tenantID, accountID string, step int64) error
 	ConsumeRecoveryCode(ctx context.Context, tenantID, accountID, codeHash string, now time.Time) (bool, error)
 
+	// CreateSessionWithRefreshToken inserts both records atomically. SQL
+	// stores join the caller's writable UOW or own a single local transaction.
+	CreateSessionWithRefreshToken(ctx context.Context, sess Session, rt RefreshToken) error
 	CreateSession(ctx context.Context, sess Session) error
 	GetSession(ctx context.Context, tenantID, sessionID string) (Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)

@@ -1,5 +1,6 @@
 ---
 title: Runtime 多語系與租戶時區
+sidebar_label: 多語系與時區
 description: 建於 kernel/vfs 的模組化多語系疊層合併、資源繼承、BCP-47 協商、DB 動態覆寫、租戶時區與 archguard 缺翻譯檢查。
 ---
 

@@ -364,8 +364,10 @@ type expiryNotificationReleaser interface {
 
 // Config configures the API Key Service.
 type Config struct {
-	Store Store
-	Clock clock.Clock
+	// CreatorAsPrincipal attributes creator-bound actions to their live creator.
+	CreatorAsPrincipal bool
+	Store              Store
+	Clock              clock.Clock
 	// DefaultMode is REQUIRED and selects the default AuthorityMode applied
 	// when CreateRequest.Mode is empty.
 	DefaultMode AuthorityMode
@@ -483,6 +485,9 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	if s == nil || s.cfg.Store == nil {
 		return IssuedKey{}, ErrInvalid
 	}
+	if delegated(ctx) {
+		return IssuedKey{}, scope.ErrDenied
+	}
 	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
 	}
@@ -572,6 +577,9 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID string, gracePeriod time.Duration) (IssuedKey, error) {
 	if s == nil || s.cfg.Store == nil {
 		return IssuedKey{}, ErrInvalid
+	}
+	if delegated(ctx) {
+		return IssuedKey{}, scope.ErrDenied
 	}
 	if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 		return IssuedKey{}, err
@@ -745,7 +753,8 @@ func (s *Service) Kind() string { return secid.APIKeyKind }
 // Verify implements security/identity.Verifier for API keys.
 // Supports active and in-grace-window rotated secrets, rejects revoked/expired
 // keys immediately, enforces live creator checks for AuthorityModeCreatorBound
-// keys, and always mints PrincipalService (never PrincipalUser or impersonation).
+// keys, and uses the key service principal by default. CreatorAsPrincipal
+// preserves the credential limits when acting as the persisted creator.
 func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Result, error) {
 	if s == nil || s.cfg.Store == nil || ctx == nil || cred.Kind != secid.APIKeyKind || strings.TrimSpace(cred.Value) == "" {
 		return secid.Result{}, secid.ErrUnauthenticated
@@ -789,13 +798,26 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 		}
 	}
 	_ = s.cfg.Store.TouchLastUsed(ctx, k.Scope, k.ID, now)
-	return secid.Result{
+	result := secid.Result{
 		Status:     secid.StatusAuthenticated,
 		Principal:  k.PrincipalRef(),
 		Tenant:     k.Scope.TenantID,
 		Method:     secid.MethodAPIKey,
 		Assurances: []string{"apikey"},
-	}, nil
+	}
+	if s.cfg.CreatorAsPrincipal && k.AuthorityMode == AuthorityModeCreatorBound {
+		creator, id, target := k.Creator, k.ID, k.Scope
+		if _, recursive := KeyPrincipalID(creator); recursive {
+			return secid.Result{}, secid.ErrUnauthenticated
+		}
+		result.Principal = creator
+		result.Assurances = append(result.Assurances, "apikey:"+id)
+		result.Delegation = &secid.KeyDelegation{ID: id, Scope: target, Check: func(c context.Context, permission string) error {
+			_, e := s.checkDelegated(c, creator, target, id, permission, nil)
+			return e
+		}}
+	}
+	return result, nil
 }
 
 // AuthorizerConfig configures the explicit, stable policy composition for API
@@ -833,6 +855,31 @@ func (s *Service) NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error)
 	}, nil
 }
 
+func delegated(ctx context.Context) bool { _, _, ok := secid.DelegatedKey(ctx); return ok }
+
+// Never fall back to the ordinary principal policy on delegation failure.
+func (s *Service) checkDelegated(ctx context.Context, creator scope.PrincipalRef, target scope.ScopeRef, id, permission string, restrictions policy.RestrictionChecker) (APIKey, error) {
+	b, ok := scope.Current(ctx)
+	principal, tenant, verified := secid.Identity(ctx)
+	if !s.cfg.CreatorAsPrincipal || !ok || !verified || principal != creator || tenant != target.TenantID || b.Principal != creator || b.Ref != target {
+		return APIKey{}, scope.ErrDenied
+	}
+	k, err := s.cfg.Store.Get(ctx, target, id)
+	if errors.Is(err, ErrNotFound) {
+		return APIKey{}, scope.ErrDenied
+	}
+	if err != nil {
+		return APIKey{}, joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+	}
+	if k.Creator != creator || k.AuthorityMode != AuthorityModeCreatorBound {
+		return APIKey{}, scope.ErrDenied
+	}
+	if _, err = s.authorizeLoadedKey(ctx, target, id, k, permission, nil, restrictions); err != nil {
+		return APIKey{}, err
+	}
+	return sanitizeKey(k), nil
+}
+
 type keyAuthorizer struct {
 	svc           *Service
 	base          policy.Authorizer
@@ -847,6 +894,10 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 	b, ok := scope.Current(ctx)
 	if !ok {
 		return scope.ErrDenied
+	}
+	if id, target, delegated := secid.DelegatedKey(ctx); delegated {
+		_, err := a.svc.checkDelegated(ctx, b.Principal, target, id, permission, a.restrictions)
+		return err
 	}
 	if keyID, isKey := KeyPrincipalID(b.Principal); isKey {
 		k, err := a.svc.cfg.Store.Get(ctx, b.Ref, keyID)
@@ -938,6 +989,9 @@ func (s *Service) CurrentKey(ctx context.Context) (APIKey, error) {
 	if !ok {
 		return APIKey{}, scope.ErrDenied
 	}
+	if id, target, delegated := secid.DelegatedKey(ctx); delegated {
+		return s.checkDelegated(ctx, b.Principal, target, id, "", nil)
+	}
 	keyID, isKey := KeyPrincipalID(b.Principal)
 	if !isKey {
 		return APIKey{}, scope.ErrDenied
@@ -1026,7 +1080,7 @@ func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest) (Revali
 	if !ok || b.Ref != req.Target || b.Principal.Kind != secid.PrincipalService {
 		return RevalidatedKey{}, scope.ErrDenied
 	}
-	if _, isKey := KeyPrincipalID(b.Principal); isKey {
+	if _, isKey := KeyPrincipalID(b.Principal); isKey || delegated(ctx) {
 		return RevalidatedKey{}, scope.ErrDenied
 	}
 	var (

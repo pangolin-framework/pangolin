@@ -272,6 +272,10 @@ func (m *CatalogModule) Configure(b module.RootBuilder) error {
 
 預設優先序：`編譯期預設 < config file < environment < CLI flags`；Secrets 由環境或密鑰管理服務注入，不能寫入可提交至 Git 的檔案。啟動時驗證：Port 範圍、PostgreSQL DSN、JWT Issuer/Audience、Broker 選擇、租戶模式、Outbox 開關及 Worker 容量。支援以不同 Config Profile 建立測試 Runtime，但不允許在請求途中改寫已封存的啟動設定。
 
+**Root 選配強型別啟動 Options（0.9.0-dev 增補）：** Root 裝配模式另提供選配 `kernel/options`（`Add[T]`、`Spec[T]`、`Configure[T]`、`Options[T].Value()`、`NewStatic[T]`），僅依賴 `kernel/module`、`kernel/config` 與標準庫。唯一整合點位於 `kernel/runtime/root.go` 的 `StartRoot` 內 `readerWithDefaults` 之後、`comp.seal` 之前（不更動公開 `module.RootBuilder`、`runtime.Options`、`Host.Start`、`config.Reader` 與 `app.Run`）。優先序固定為 `Defaults() < 宿主 Configure 委派（依傳入順序）< SetDefault < defaults < file < environment < cli`；只綁定 `config.Reader` 既有鍵，不回寫 Reader。由 owner 提供無副作用的 `Clone` 隔離可變引用，並於初始、委派後、驗證副本、封存及每次 `Value()` 複製。預設註冊為模組私有 Singleton（跨模組需顯式 `Export` + 直接相依，不自動雙註冊裸 `T`）；物化失敗或 panic 以 `Err*` 分類與受控安全欄位回傳（不洩漏原值、任意解析錯誤或 panic payload）並阻止進入 `Seal`、`Start` 與 `Ready`。首版明確排除綁定後通用 `PostConfigure`、新的 `Named` Options API（改用 `di.NewKey` 或獨立型別）、每請求 `Snapshot` 重綁與熱更新 `Monitor`（動態租戶值歸 `platform/settings`／`platform/features`）。
+
+**Root 選配單次走訪（0.9.0-dev 增補）：** `kernel/runtime` 另提供 `RootVisitor`、`VisitingRootHost` 與 `StartRootWithVisitor(ctx, host, visit, roots...)`，`kernel/app` 另提供 `WithRootVisitor(visit)`（均不更動 `Host`、`RootHost`、`module.Runtime`、`module.Module` 或既有 `StartRoot`／`app.Run` 行為）。僅在顯式啟用時，於 `options` 物化與 `comp.seal` 之後、`StartupChecks` 之前，依 `plan.Plan.Ordered` 單次走訪同一份 `plan.Instances`，逐筆檢查取消；非法圖零回呼、未支援自訂 `Host` 回錯、重複或 nil `WithRootVisitor` 拒絕啟動。任何走訪錯誤皆觸發完整清理且不得進入 `StartupChecks`、`Start` 或 `Ready`。
+
 <a id="s-3"></a>
 
 ## 3. 請求管線與應用服務
@@ -327,6 +331,10 @@ flowchart TB
 
 **例外：** Streaming／SSE／WebSocket 的回應可能先於工作完成，因此不得讓同一個資料庫交易涵蓋串流生命週期。使用獨立短交易、明確確認訊息或狀態輪詢，對外文件不得宣稱「串流完成等同交易提交」。
 
+**選配原生 HTTP Middleware 組裝與 DI 綁定（0.9.0-dev 增補）：** `transport/http` 提供選配 `Application`（`NewApplication`、`NewApplicationWithRuntime`、`Use`、`Group`、`Handle`、`Build`、`BuildAround`）與 `BindService[Owner, T]`、`BindHandler[Owner, T]`（不公開裸 `UseService[T]`，不反向 import `platform/*` 或業務模組）。宿主獨占 `Use` 決定權與註冊順序；載入模組、註冊服務與建置皆不得隱式掛載中介或依相依圖重排。`BuildAround(existing)` 專用於包裝既有 mux／`VersionedRouter`／協定入口（僅允許全域 `Use`，拒絕混用自建路由或群組，保留既有 404／405／redirect）；`Build()` 依「全域 → 外群組 → 內群組 → 單路由 → Handler」組裝新路由（`Group` 僅繼承中介、不拼接路徑），封存一次且失敗不發布半成品。受保護 `Pipeline`／`Endpoints` 維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序，首版不拆成可漏掛或自由換序的全域中介；`ServerParticipant.Wrap` 維持最外層 admission/drain。使用 DI 綁定時僅擷取 `rt.OpenScope`，於 admission 後為每請求建立單一 `Operation` scope（經私有 `ambient.Var[di.Scope]` 傳遞）並一律以 `context.WithoutCancel` defer 關閉。新 `Application` 預設不掛載任何安全標頭或預設中介；`oidcserver` 與 `realtime`/SignalR 應留在通用標頭鏈外，`objecttags`、`objectversioning`、`serialnumber` 若選配安全標頭建議僅套於目標群組，HSTS 須由站台或顯式組態控制。
+
+**選配 HTML Endpoint、靜態檔、MVC 與 Pages（0.9.0-dev 增補）：** `transport/http` 另提供 `HTMLQueryEndpoint[Res]`、`HTMLCommandEndpoint[Req, Res]`、`ScopedHTMLQueryEndpoint[Action, Res]`、`ScopedHTMLCommandEndpoint[Action, Req, Res]` 與 `WithMaxHTMLBytes`、`WithScopeCleanupTimeout`，與既有 JSON `QueryEndpoint`／`CommandEndpoint` 共用同一條 admission、嚴格輸入解碼、UOW（`ReadOnly`／`ReadWrite`）、`ResourcePolicy`／`ResourceCheck` 與安全錯誤路徑；Scoped 變體僅在 admission 與輸入驗證通過後才開啟單一 `Operation` DI Scope，並於結束／取消／panic 時以有界 `context.WithoutCancel` 關閉。`Command` 確認提交後渲染失敗、超限或 panic（尚未送出標頭時）回 `500` 問題回應並保留 `outcome: "committed"` 與 `operationId`；`Query` 渲染失敗不標 `committed`；`UOW_COMMIT_UNKNOWN` 維持 `503`、`unknown` 且不執行渲染；已送出標頭後僅記錄結果，不再寫出第二份回應。`transport/http/staticfiles` 僅依賴標準庫並回傳 `func(http.Handler) http.Handler`，可獨立掛入 `Application` 並保留外層 `Cache-Control: no-store`（含 Go 1.27 `http.ServeContent` 的 `416` 回應）。`transport/http/mvc` 與 `transport/http/pages` 單向呼叫父套件工廠，提供 `Router.Mount(*pghttp.Application, ...pghttp.Middleware)` 與獨立 `Build()`，不得自行建立中介堆疊、UOW 或 HTTP Server，且不反射掃描路由或更動 `CookieCredentials` 的預設 CSRF 拒絕邊界。
+
 <a id="s-3.2"></a>
 
 ### 3.2 Command 與 Query Policy
@@ -344,6 +352,8 @@ flowchart TB
 <a id="s-3.3"></a>
 
 ### 3.3 標準錯誤契約
+
+模組可於 Start 登記停機參與者，啟動失敗也受全域停機流程管理。停止接收後，尚未進入 handler 的新請求應回 503 SERVICE_DRAINING。活躍串流可登記有界的取消前通知，逾時仍強制取消。
 
 API 使用 `application/problem+json`（RFC 9457 風格），包含 `type`、`title`、`status`、`detail`（經安全過濾）、`instance`、`traceId`、`code`。業務錯誤標準化：`MALFORMED_REQUEST=400、VALIDATION_FAILED=422`、`UNAUTHENTICATED=401`、`PERMISSION_DENIED=403`、`NOT_FOUND=404`、`CONFLICT=409`、`RATE_LIMITED=429`、`DEPENDENCY_UNAVAILABLE=503`、`INTERNAL=500`。公開訊息不可洩露租戶存在性、SQL 或堆疊資訊。
 
@@ -397,6 +407,8 @@ Aggregate 可保留尚未派送的事件（或由 Use Case 明確追加）；Rep
 
 **中立公開契約的擁有權（2026-11-25 增補）。** 中立介面 Type（如 `security/scope` 等 Port）的**契約擁有者固定且獨立於實作來源**：擁有者明示 export 該契約；實作的註冊／替換來源可以是其他模組（組織 Provider、認證 Adapter 等），但替換仍須遵守 §7.12 的公開契約、Scope ID／membership／revision 保留規則，契約本身不因替換換手。消費方解析該契約只須**直接相依契約擁有者**；Root 安裝的實作模組對其直接依賴的中立契約經進階 As／binding 明示貢獻後即成為該契約的可見實作，消費方不需相依實作模組。未被任何擁有者宣告關聯的跨擁有者型別不會進入候選，結構滿足本身不構成隱式 export；契約擁有者本 package 內對其契約的介面配對（owner-local matching）明確允許。**public export 的範圍只及於跨模組公開 Port：** 模組內部 Repository／Use Case 等私有介面的注入由 §2.2 的擁有者本模組私有介面推論承載，不需要也不得被強制 Export 才可解析——「把內部服務 export 成公開契約」不是合規解法。契約 export 集中在擁有者 package，實作側 As／binding 集中在實作 package（細則見 §2.2／§2.3 Root 裝配契約）。此邊界不得以「可編譯」「剛好滿足介面」宣稱符合性。
 
+**模組化 Web 資源與隔離模板（0.9.0-dev 增補）：** `transport/http/webassets`（僅依賴 `kernel/vfs` 與標準庫）將模組可選宣告 `Resources() (string, fs.FS, error)` 依穩定拓撲順序與四層優先序（模組預設 → 單一可選主題 → 宿主 → 明示開發根）合成分離且不可變的公開（`modules/{id}/...`）與模板（`Views/{id}/...`、`Pages/{id}/...`）兩個 `*vfs.Overlay`，並於疊加前逐層檢查 ID、重複、未知模組覆寫、特殊檔、檔案／目錄／祖先衝突與大小寫別名碰撞。開發期覆寫由 `webassets.OpenDevRoots` 為各授權目錄分別建立互不重疊的 `os.OpenRoot`，禁止共同父目錄搭配 `os.DirFS`／`fs.Sub`。`transport/http/views`（僅依賴標準庫）以 `html/template` 與 `missingkey=error` 為每個入口建立隔離模板集合，拒絕額外 `define`／`block` 與未宣告引用，正式環境於啟動期試渲染後不可變發布；開發期 `ReloadOnRender` 按次重建完整集合，失敗不汙染既有實例。`staticfiles.Settings`、`views.Settings`、`webassets.DevRootsConfig` 提供 `Clone`／`Validate`，可直接搭配 `kernel/options.Add` 管理啟動組態。
+
 <a id="s-5"></a>
 
 ## 5. Unit of Work 嚴格契約
@@ -411,7 +423,7 @@ UOW 是操作範圍，持有有效選項、已驗證 Tenant／Principal／ScopeR
 
 Required 的子 context 是加入根 Scope 的受限視圖；子 callback 結束即失效，但不關閉根資源。`Current` 對無 Scope、已結束或未持受控完成標記的完成中視圖返回 false；資料存取仍回傳對應生命週期錯誤，不因 Current=false 就自動另開交易。子視圖的 ID 指向共享根 Scope，Options 則保留該子視圖的唯讀／deadline 限制。`uow.Detach(ctx)` 透過 `ambient.Var.Clear` 清除當前 UOW 視圖、完成標記與已掛載的資源槽位（資料庫 Executor、本機／Outbox 事件佇列），同時保留已驗證的身分、Tenant、ScopeBinding、Telemetry 與期限，供平行 goroutine 啟動重新執行 `scope.Admit` 的獨立頂層 UOW。
 
-第一版提供可寫交易、唯讀交易、非交易唯讀範圍、`Required`、`RequiresNew`。**不提供非交易業務寫入、Savepoint、Suppress、跨資料庫原子提交或隱式重試。**這些情境的結果是明確拒絕，不是默默降級。純健康檢查可不建立 UOW；它不取得業務 Repository 權限。業務 Repository 在沒有有效 Scope 時連讀取也拒絕，由 Application 入口建立 ReadOnly Scope；明示的健康檢查與佇列候選枚舉使用專用 Infrastructure Port。
+提供可寫交易、唯讀交易、非交易唯讀範圍、`Required`、`RequiresNew`、`Nested`。**不提供非交易業務寫入、手動 Savepoint、Suppress、跨資料庫原子提交或隱式重試。**這些情境的結果是明確拒絕，不是默默降級。純健康檢查可不建立 UOW；它不取得業務 Repository 權限。業務 Repository 在沒有有效 Scope 時連讀取也拒絕，由 Application 入口建立 ReadOnly Scope；明示的健康檢查與佇列候選枚舉使用專用 Infrastructure Port。
 
 <a id="s-5.2"></a>
 
@@ -436,6 +448,7 @@ type Propagation uint8
 const (
     Required Propagation = iota
     RequiresNew
+    Nested
 )
 
 type Isolation uint8
@@ -459,6 +472,8 @@ type DefaultOptions struct {
     CleanupTimeout      time.Duration
     HookTimeout         time.Duration
     MaxRequiresNewDepth int
+    MaxNestedDepth int
+    MaxNestedCount int
 }
 
 type EffectiveOptions struct {
@@ -529,6 +544,9 @@ type UnitOfWorkManager interface {
 
 | 外層 | 內層要求 | 結果 |
 |---|---|---|
+| 無 Scope 或缺能力 | Nested | 拒絕，不建立替代交易 |
+| 活動可寫視圖 | Nested | 同交易的受管分支，繼承身分、資源、隔離級別和最早期限 |
+| 根已標記 rollback-only | 所有傳播模式 | 拒絕新工作，已獨立提交的結果不變 |
 | 無 Scope | Required | 建立根 Scope，由 Manager 完成 |
 | 任一有效 Scope | Required + 未指定選項 | 共用根資源；內層結束不 Commit、不釋放連線、不觸發根完成回呼 |
 | 可寫交易 | Required + ReadOnly | 共用交易但子 context 僅可讀；子結束後父 context 恢復原有可寫限制 |
@@ -540,7 +558,15 @@ type UnitOfWorkManager interface {
 | 任一 Scope | RequiresNew + 不同 Tenant／Principal／ScopeRef | 拒絕；跨租戶或跨資源 scope 操作只走重新授權的頂層入口 |
 | 已結束的 Scope context／跨視圖混用 context | Repository／事件／回呼註冊 | UOW_CLOSED／UOW_SCOPE_MISMATCH；不得退回 Pool 或建立替代交易（`UOW_SUSPENDED` 僅保留作為向後相容 sentinel，不再由 Manager 觸發） |
 
-Required 失敗包含 callback error、Panic、取消、Repository DB 錯誤、顯式 rollback-only 與相容性拒絕。已標記的根交易不可恢復；外層捕捉錯誤僅能改變控制流程，不能重新授權提交。若要捕捉並隔離局部失敗，使用 RequiresNew，且接受其獨立提交結果。
+Required 的業務失敗與 SetRollbackOnly 標記最近的 Nested，否則標記根。取消、Panic、不相容、重疊、未完成子工作及無法安全復原的 SQL 錯誤阻止根提交。ForceRootRollback 明確要求整筆回滾，完成中回 Busy，關閉後回 Closed。RollbackStatus 依操作和分支查詢，不能以其他交易的 cause 判定本根。
+
+**受管 Nested。** 只有 Manager 能建立、撤銷、釋放儲存點。深度與單根累計預設 8 與 128，回滾不退累計，超限僅拒絕該次。Required 與 Nested 僅可沿當前路徑同步進入。Begin、建立儲存點後及合併前重驗生命週期、期限及取消。局部復原須確認 Rollback To、Release 及清理成功。失去交易控制且無法確認結果時回 Unknown。交易僅支援受控查詢與交易式 DML，MySQL 使用 InnoDB 和獨立部署權限。
+
+分支隔離受管資料、Local、Outbox 及回呼。所有候選值準備成功並釋放儲存點後才安裝。已撤銷的失敗及清理通知隨根清理後發出，保留原 ScopeID。受控完成視圖只允許同步 Required，可標記內部失敗及登記完成通知，Handler 返回即封閉。父回滾和獨立子交易結果不明分別記錄，HTTP 503 以 relatedTransactions 列出待對帳子操作，transactionCode 和 outcome 屬於本根。
+
+**值與事件。** Domain 值物件直接嵌入 domain.ValueObject，私有欄位只含不可變值，逐次驗證。Equal、Hash、List、Set、Dict 共用業務比較，預設全部欄位，明示覆寫不影響完整快照。Set 保留首筆，Dict 與 wire 拒絕重複語意鍵。Codec 只投影明示版本欄位，檢查 Unicode、完整欄位及降版鍵碰撞，失敗不覆寫。Local 各 Handler 持有獨立快照，可靠事件須在提交前核對最終 Envelope 和實際路由標頭大小。
+
+SQLite 同一資源的祖先已透過受控 Executor 取得寫入權時，巢狀可寫根須在取用第二條連線前拒絕並回報 UOW_SQLITE_WRITER_CONFLICT，不能因父層僅為 ReadWrite 就拒絕。Ent 轉接使用目前 UOW 的受控 Executor，巢狀交易遵守 Required 的完成與失敗規則。
 
 RequiresNew **不是 Savepoint**：子交易看不到父交易未提交資料，子提交也不等待父成功；父持有的列鎖可能使子交易等待。呼叫方不應讓子操作依賴父未提交寫入。Pool 耗盡／鎖等待依 deadline 失敗，不自動借用父連線。子錯誤被父捕捉時不自動污染父交易，但傳回父 callback、父本身被取消或父自己的 SQL 出錯仍使父失敗。若父 Scope 已關閉或已進入 Completing 階段，RequiresNew 一律 fail-closed 拒絕（UOW_CLOSED／UOW_BUSY）。
 
@@ -591,7 +617,7 @@ Disposed 是資源生命週期，不覆蓋保存的 Outcome。Begin 前失敗是
 
 pgx 的 Begin context 取消不自動回滾。Manager 以 defer 覆蓋錯誤、Panic 與正常出口；清理 context 不繼承已取消的業務訊號，但受 CleanupTimeout 約束。Rollback／Close 的失敗以 `errors.Join` 保留原始原因；不能證明安全可重用的連線被丟棄，不放回 Pool。已經 Unknown 的提交不會因補做 Rollback 就被宣稱確定未提交。
 
-回呼註冊只允許有效 Active Scope；Required 註冊到同一根集合。`OnCompleted` 是非可靠 after-commit 通知，沒有 DB Executor；hook context 從允許的追蹤／身分 metadata 重建，`Current` 為空，不直接用保留舊 UOW 的 `WithoutCancel` context。每個 hook 使用獨立 HookTimeout、依序執行，錯誤／Panic 被記錄後繼續下一個 hook；回呼需遵守 context 取消，框架不承諾強制終止不合作的 Go 程式。可靠工作寫 Outbox，不能依賴 hook 必然執行。
+回呼註冊限有效 Active 或受控 Handler 視圖，Required 登記至最近分支。`OnCompleted` 是非可靠 after-commit 通知，沒有 DB Executor；hook context 從允許的追蹤／身分 metadata 重建，`Current` 為空，不直接用保留舊 UOW 的 `WithoutCancel` context。每個 hook 使用獨立 HookTimeout、依序執行，錯誤／Panic 被記錄後繼續下一個 hook；回呼需遵守 context 取消，框架不承諾強制終止不合作的 Go 程式。可靠工作寫 Outbox，不能依賴 hook 必然執行。
 
 `OnFailed` 接收主要錯誤與 RolledBack／Unknown／NotStarted 結果（只有已建立根 Scope 才有可註冊回呼）；Panic 仍在觀察與清理後向外重拋。`OnDisposed` 在資源清理後一次，成功時位於 OnCompleted 之後，失敗時位於 OnFailed 之後。所有觀察器使用同樣的有界、錯誤隔離政策。
 
@@ -633,11 +659,11 @@ Manager 不自動重跑 callback。對 PostgreSQL serialization failure／deadlo
 
 - UOW-005 — Repository 服務 MUST 拒絕沒有有效可寫交易 Scope 的寫入，包括唯讀 Scope、非交易 Scope 及已完成 Scope。
 
-- UOW-006 — UOW Manager 服務 MUST 對巢狀 Required 共用根 Scope 的交易、連線、Tenant、事件佇列與完成責任。
+- UOW-006 — UOW Manager 服務 MUST 對巢狀 Required 共用根 Scope 的交易、連線、Tenant 和完成責任，使用當前分支的事件佇列。
 
 - UOW-007 — UOW Manager 服務 MUST 依 §5.3 的相容性矩陣拒絕巢狀 Required 的不相容 Tenant、交易模式、讀寫模式或明示隔離級別，並將根 Scope 標記 rollback-only。
 
-- UOW-008 — UOW Manager 服務 MUST 在 Required callback 回傳錯誤或其 Scope 被 SetRollbackOnly 時永久標記根 Scope 為 rollback-only。
+- UOW-008 — UOW Manager 服務 MUST 在 Required 業務失敗或其 Scope 被 SetRollbackOnly 時永久標記最近 Nested 或根為 rollback-only。
 
 - UOW-009 — UOW Manager 服務 MUST 對 RequiresNew 透過不可變 Copy-on-Write Ambient Scope 鏈建立獨立 Scope、獨立交易資源與隔離資源槽位，不修改或暫停父 Scope，使有效父 Scope 下的平行 RequiresNew 互不干擾且父 Scope 持續維持獨立生命週期。
 
@@ -647,7 +673,7 @@ Manager 不自動重跑 callback。對 PostgreSQL serialization failure／deadlo
 
 - UOW-012 — UOW Manager 服務 MUST 拒絕超過 MaxRequiresNewDepth 的新 Scope，並使子 Scope 的連線取得與鎖等待受其有效 deadline 約束。
 
-- UOW-013 — UOW Manager 服務 MUST 拒絕 Savepoint、Suppress 與未定義的傳播模式，且不將它們默認轉為 Required 或 RequiresNew。
+- UOW-013 — UOW Manager 服務 MUST 依 §5.3 管理 Nested，拒絕手動 Savepoint、Suppress 與未定義的傳播模式，且不將它們默認轉為 Required 或 RequiresNew。
 
 - UOW-014 — UOW Manager 服務 MUST 以 §5.2 的 deadline 規則限制整個操作，包括 Pool Acquire、Begin、SQL、提交前 Handler 及 Commit。
 
@@ -933,6 +959,12 @@ WITH CHECK (
 
 ### 7.4 Authentication / Authorization
 
+**分階段登入。** 啟用 Identity Challenge 的 HTTP Adapter 沿用 `POST /auth/login`。帳密驗證後依既有帳號及租戶政策決定是否補驗。驗證方式與 Challenge 儲存可分別透過 DI 替換，預設使用既有 TOTP 與復原碼。無須補驗時直接完成登入。需補驗並可進行驗證時回傳 202 及五分鐘有效的一次性 Challenge，尚不建立 Session 或簽發憑證。`POST /auth/login/mfa` 僅接受 Challenge 與驗證碼或復原碼其中一種，重查帳號、租戶、啟用狀態、Revision 與效期，驗證通過並原子消耗 Challenge 後才簽發憑證。不得跨步驟保留或重送密碼。既有單次 Login 及未接入 Challenge 的 HTTP Adapter 保持相容。 登入 Challenge 不具帳號管理權限。設定驗證器須從已驗證的本人帳號另行發起，已綁定帳號不能以登入或重送設定覆寫。登入補驗只提供一個輸入欄，驗證失敗且 Challenge 仍有效時允許原頁重試。
+
+**登入憑證的原子性。** 密碼登入與外部登入先完成憑證產生及 Access JWT 簽章，再由 Store 原子建立同一租戶、帳號、Revision 的 Session 和首枚 Refresh Token。SQL Store 加入現有可寫 UOW，UOW 外使用單一短交易。任一筆新增失敗時不得留下單邊資料、回傳憑證或記錄登入成功。UOW 內須等根交易成功提交才可將憑證送給用戶端。此保證僅涵蓋憑證對，未改變 TOTP、復原碼消耗或事件紀錄的交易範圍。
+
+**選用 Identity 帳號。** `CaseSensitiveUsername` 預設 false，在同一帳號儲存區固定。一般名稱去除頭尾空白，保留拼法，唯一鍵與查找鍵一律取 Go `strings.ToLower`（false）或原拼法（true）。含 @ 的登入識別字只走現行 Email 鍵，Email 型名稱維持小寫鍵。唯一範圍、租戶及 OIDC subject 不變。Store 和 Service 模式不一致或啟用時 Store 未宣告能力即拒絕啟動。
+
 - Authentication：OIDC/OAuth 2.0 JWT 驗證 Issuer、Audience、Expiry、Signature、JWKS Rotation；拒絕無法確認演算法與來源的 Token。
 - JWKS Key Cache：驗證器快取一組已取得且可用於驗證的 key set，快取擁有有界 TTL、每次取用 fetch Timeout（含每個等待者的個別取消語意）、取用 cooldown 與 key 數量／回應大小上限；快取鎖在進行網路取用時不得全程持有。Refresh（缺失 kid 或快取過期）必須單一併發合併且允許任一等待者取消而不觸發重複取用。快取過期且端點不可用時必須 fail closed；過期快取不視為可用驗證材料。回應缺 key、為 null 或非陣列視為格式錯誤並保留未過期快照；明確的空 key 陣列在允許的 refresh 中代表撤回。同一 kid 的簽章輪換在 TTL 到期後可觀察；快取僅管理簽章驗證材料，不得取代、繞過或改變既有的 Tenant／Scope Permission 判斷。預設值（TTL 5m、cooldown 5s、fetch timeout 5s、32 keys、64 KiB 上限）記錄於 `security/authn` README 並由該 package 為唯一擁有者。此段釐清 SEC-001 與 A12 的既驗證行為，不新增需求 ID 或版本變更。
 - Authorization：`Principal`、Permission、Role、Resource Policy 三種判斷；**預設拒絕**，且所有敏感 Use Case 除 Transport 外仍應明確授權。
@@ -1144,6 +1176,8 @@ v0.1.0 的授權與治理變更以本地一致的權威投影及同 DB UOW 為�
 
 ### 7.13 API Key 授權模式、Policy 組合與非同步憑證重驗
 
+明示選用 CreatorAsPrincipal 時，creator_bound 以持久化建立者為有效主體。驗證管線保留不可變的原始金鑰 ID、建立者與 Scope，授權仍須逐次驗證金鑰、權限上限與即時權威。稽核同時記錄主體與金鑰來源，不授予 impersonation、遞迴簽發或背景重驗能力。部署匯入限明確授權，以獨立根交易隔離每組帳號、角色與憑證，預檢不得寫入。
+
 API Key 模組必須明確區分兩種持久化授權模式（`authority_mode`），並禁止以「provider 非 nil 才檢查」的可選安全接線或依賴具體型別斷言決定授權語意（決策詳見 `docs/adr/ADR16-apikey-creator-bound-and-policy-composition.md`）：
 
 | 模式 | 授權來源 | 使用時必要條件（邏輯 AND） |
@@ -1152,7 +1186,7 @@ API Key 模組必須明確區分兩種持久化授權模式（`authority_mode`�
 | `creator_bound` | 持久化建立者目前有效權限與金鑰 ceiling 交集 | `KeyValid` AND `CreatorActiveAndAdmitted` AND `CreatorCurrentlyAuthorized(permission)` AND `KeyCeilingContains(permission)` AND `RestrictionsPermit` |
 
 1. **啟動 Fail-Closed 與既有資料語意**：`apikey.Service` 啟動時必須顯式宣告 `DefaultMode`（及可選 `AllowedModes`）；只要允許 `creator_bound`，缺少 `CreatorAuthority`（活性、Scope membership 與主體正向權限評估）必須於建構期拒絕啟動。舊版資料庫記錄於 migration 明確回填為 `independent_service`，不得在缺乏遷移決策下靜默重解為 `creator_bound`。
-2. **受控主體評估邊界**：評估持久化建立者時保留 API Key 自身的獨立服務主體（`service:apikey:<id>`），透過中立 `scope.MembershipChecker`、`policy.PrincipalAuthorizer` 與帳號活性 Port 評估建立者，絕不公開任意修改已驗證 `Identity(ctx)` 的 setter、不濫用 impersonation `Actor`、也不允許 API Key 遞迴建立 `creator_bound` 金鑰。依賴故障時可區分「拒絕」與「權威不可用（`ErrAuthorityUnavailable`）」，但兩者皆不可授予存取，絕不回退至持久化權限快照。
+2. **受控主體評估邊界**：預設保留 API Key 自身的獨立服務主體（`service:apikey:<id>`），透過中立 `scope.MembershipChecker`、`policy.PrincipalAuthorizer` 與帳號活性 Port 評估建立者，絕不公開任意修改已驗證 `Identity(ctx)` 的 setter、不濫用 impersonation `Actor`、也不允許 API Key 遞迴建立 `creator_bound` 金鑰。依賴故障時可區分「拒絕」與「權威不可用（`ErrAuthorityUnavailable`）」，但兩者皆不可授予存取，絕不回退至持久化權限快照。
 3. **穩定 Policy 組合契約**：`security/policy` 以獨立公開介面區分正向授權（`PrincipalAuthorizer`）與僅能縮限的顯式拒絕（`RestrictionChecker`），統一父權限顯式拒絕跨 User／Role／Tenant／System 層級的阻擋語意（正向評估遵循 `Allowed(Rules)` 優先序，高優先層 Allow 可覆寫低優先層父權限 Deny；`RestrictionChecker` 對任何顯式拒絕一律阻擋）；對任何 `policy.Authorizer` 套用透明記錄／追蹤 decorator 不得改變允許或拒絕結果。領域資源授權（如站台／專案 allowlist 與即時 ownership）仍由領域模組透過既有 `policy.Require` 與 `ResourcePolicy` 搭配可信金鑰中繼資料接線，不把業務資源模型寫進通用框架。
 4. **背景工作與交易線性化**：由 API Key 觸發的委派背景工作在 `jobs.Job` 僅保存非機密 `CredentialID`（絕不保存明文 secret，且 `jobs/database` 與 `jobs/postgres` 入列時皆核對與呼叫端主體一致）。可信內部 Worker（非 API Key 之 `PrincipalService` 綁定目標 Scope）在執行前與最終 `uow.ReadWrite` 寫入交易內呼叫 `apikey.Service.Revalidate`（搭配 `LockRow: true` 透過 `Store.GetForShare` 鎖定金鑰列），與併發撤銷操作嚴格線性化。
 5. **有界列表**：API Key 管理列表使用 `ListPage`／`ListByCreatorPage`，排序固定 `created_at DESC, id ASC`，`Limit` 上限 100、Offset 上限 `MaxPageOffset`，Offset 與 keyset Cursor 互斥；Cursor 綁定 scope、creator 與篩選條件，重放於其他範圍必須拒絕；`Store.ListPage` 必須在資料庫分頁，回傳不含 secret hash（ADR21）。
@@ -1238,6 +1272,8 @@ Outbox Worker 查詢需處理 `processing` 已過期的 Lease，並以每次認�
 <a id="s-8.4"></a>
 
 ### 8.4 Migration 政策
+
+Identity 部署以單列模式與遞增世代識別鍵演算法。初始為不區分、世代 1。啟動僅唯讀核對，缺失、損壞或設定不符不得 Ready。雙向切換先停止所有帳號讀寫方，部署端逐範圍預檢及重新驗證，衝突或漂移整批拒絕。模式、世代和 username_norm 在同一交易更新。禁止自動合併、改名、跳過或混用舊執行個體。提交不明先離線對帳。
 
 M0 固定部署 Port 於 `persistence/migration/contracts.go`：Runner.Apply／CheckCompatibility、Locker.Acquire／Lock.Release；全模組同一 DB 使用 session advisory LockKey `0x70616e676f6c696e`，版本表為 `pangolin.goose_db_version`。Goose v3.30.0 以 PostgresSessionLocker 的 WithLockID 綁定該鍵，Acquire／Release 使用同一獨占連線；失敗不能交還仍可能持鎖的連線到 Pool。這些 Port 只用於部署，不暴露給業務 Repository 或 UOW callback。DATA-002／A59 的正式 Adapter 與 migration 驗收仍按里程碑交付。
 
@@ -1463,6 +1499,8 @@ pangolin generate openapi
 
 **每個下列表列都是可執行驗收案例：** setup 為前置欄，刺激為操作欄，預期結果為斷言欄；任何相反結果皆失敗。證據一律包含 commit／Go／DB／Broker 版本、配置與 seed、測試命令／結果、經遮罩的事件／操作 ID；資料一致性案例另存提交後獨立連線查詢結果與訊息觀測，併發案例另存 barrier 時點，coverage 案例另存原始 profile 與分母清單。測試過程讀到未提交資料不能充當提交證據。
 
+- **官方 Middleware 靜態順序警告（開發工具，0.9.0-dev 增補）**：`tools/archguard.CheckMiddlewareOrder`（獨立 CLI 子命令 `pangolin middleware-check`）與 `archguard.Check` 的阻斷式 `Violation` 分流，僅於開發期執行、不進入建置／啟動／請求路徑。首版僅針對可由 `go/ast` + `go/types` 確定的兩類反例（`MW_ORDER_RATELIMIT_BEFORE_CLIENT`、`MW_ORDER_FEATURE_BEFORE_PROPAGATION`）輸出警告；順序警告單獨出現時程序結束碼為 0，不附自動修正，不確定時一律略過，解析或型別資訊不足則另列「未分析」。
+
 <a id="s-13.2"></a>
 
 ### 13.2 強制驗收案例
@@ -1492,12 +1530,12 @@ A01–A16 保留原 ID，其中 A05 限定「確定回滾」；結果未知另�
 | A19 | UOW-003 | 同一 Use Case 的 HTTP、Job、Consumer 入口 | 各入口呼叫相同 Command 與 Query | Command 使用可寫交易；Query 使用唯讀政策；沒有反射攔截器或 HTTP method 偷改 Use Case 語意 |
 | A20 | UOW-005 | 同一 Insert 方法與上述三類無寫入資格的 context | 分別呼叫 Insert；另在合法可寫 Scope 呼叫 | 非法情境回傳對應 UOW 錯誤且無資料變動；合法情境成功；不退回 Pool 自動提交 |
 | A21 | UOW-007 | 各種外層模式與內層明示選項的組合 | 逐格執行 Required，捕捉不相容錯誤後嘗試正常返回 | 相容格共用交易；不相容格 callback 不執行且根 Scope 無法提交 |
-| A22 | UOW-008 | 外層已有寫入、內層回傳錯誤 | 外層捕捉錯誤並回傳 nil；另測顯式 SetRollbackOnly | 外層返回 UOW_ROLLBACK_ONLY，所有同交易修改與 Outbox 都未提交 |
+| A22 | UOW-008 | 外層已有寫入、內層回傳錯誤 | 外層捕捉錯誤並回傳 nil；另測顯式 SetRollbackOnly | 無 Nested 時根回 UOW_ROLLBACK_ONLY，資料與 Outbox 不提交。另驗 Nested 中吞錯只撤銷該分支 |
 | A23 | UOW-009 | 外層交易，Pool 可提供第二條連線 | 建立 RequiresNew；驗證父子各自持有獨立交易與連線，且父 Scope 不受子修改並可繼續運作 | 父子 Scope／交易 ID 不同；子期間父視圖在自身 context 下仍有效且不受子汙染；子結束後父 Scope 維持原交易可繼續 |
 | A24 | UOW-010 | 父子交易寫入互不鎖定的資料列 | 子 RequiresNew 成功提交，外層回傳錯誤 | 子資料及子 Outbox 存在，父資料及父 Outbox 不存在；沒有宣稱整個呼叫鏈原子性 |
 | A25 | UOW-011 | 父 Scope 寫入 A，子 Scope 寫入 B 後失敗 | 父捕捉子錯誤後成功；另測父直接傳回子錯誤 | 捕捉情境 A 提交、B 回滾；傳回情境 A 與 B 均回滾 |
 | A26 | UOW-012 | 深度上限、Pool 僅一連線、父持鎖三組情境 | 要求超深 RequiresNew、等待第二連線、子存取父鎖住的列 | 超深 callback 不執行；等待在期限內失敗；父資源仍按原生命週期清理；沒有無限等待 |
-| A27 | UOW-013 | 公開 API 與傳入未知 Propagation 的測試 | 嘗試未支援的傳播／Savepoint 呼叫 | 公開契約無 Savepoint／Suppress 入口；未知模式回傳 UOW_OPTIONS_INVALID，無 callback／Begin |
+| A27 | UOW-013 | 公開 API 與傳入未知 Propagation 的測試 | 嘗試未支援的傳播／Savepoint 呼叫 | 只允許 Within 的 Nested，無手動 Savepoint／Suppress 入口。未知模式回 UOW_OPTIONS_INVALID，無 callback／Begin |
 | A28 | UOW-014 | 設定 DefaultTimeout；父 context 有更短 deadline | 對各階段注入延遲，另測內層指定較長或較短 timeout | 最早 deadline 生效；內層無法延長父期限；提交前超時導致回滾；Commit 期間斷線依 outcome 分類 |
 | A29 | UOW-015 | callback 已寫入但尚未提交 | 取消 context 後讓 callback 返回 nil | 不開始新的 Commit；清理使用獨立有界 context；業務修改回滾 |
 | A30 | UOW-016 | 同一 Scope 的第一個 Query 以 barrier 保持執行中，或已回傳但 Rows 尚未關閉 | 第二個 goroutine 對相同 Executor 發送 Query；另注入 Rows.Err | 第二個操作被拒絕；第一個完成後最終仍回滾；延遲讀取錯誤不提交；race detector 無資料競態 |
@@ -1628,6 +1666,8 @@ CI 量測順序：
 <a id="s-13.6"></a>
 
 ### 13.6 案例子情境與證據索引
+
+Identity 增量由 SEC-001（A12）驗證登入與名稱隔離，DATA-002（A59）驗證模式一致、三庫雙向升級、競爭、回滾與對帳。測試入口見里程碑的 Identity 增量映射。
 
 A01–A95 是穩定案例群組 ID。每列含多個刺激／邊界時拆成具名 subtests，例如 A76/required-switch、A76/requires-new-switch；群組只有全部適用子情境通過才算通過，不能選一個 happy path 代表整列。每個 Profile manifest 列出需求 ID、案例／subtest、適用理由、狀態、證據檔及來源 commit。N/A 僅依 §13.4 的適用邊界，不用來隱藏未實作。
 
@@ -1868,6 +1908,20 @@ v0.1.0 可調整尚未穩定的 API，但每次變更附 Release Notes／Migrati
 中立核心只使用既有 Principal、Tenant、Scope、Policy 與相關公開 Port。組織 Provider 及替代 Provider 經中立契約裝配。一般應用宣告直接根模組依賴、明確註冊 handler／constructor 並注入公開服務。未啟用時保留原 Root 與低階入口；兩種 CLI Profile 可選用相符的模組與範例。發行包提供可運行 server、官方 client 工作範例、組織與撤權演示、設定／遷移文件和同來源驗收證據。
 
 **設計理由（說明性）。** 候選 [philippseith/signalr](https://github.com/philippseith/signalr) 採 MIT 授權，可查核的 [v0.8.0 標籤](https://github.com/philippseith/signalr/releases/tag/v0.8.0) 日期為 2025-08-14。候選提供 WebSocket、SSE、TCP、JSON、MessagePack 及以 Hub 方法為基礎的派送。[候選握手程式](https://github.com/philippseith/signalr/blob/master/server.go) 的協定表包含 MessagePack，派送能力超出本章宣告的範圍。選用 [coder/websocket](https://github.com/coder/websocket) 作為 RFC 6455 升級與 framing 基礎，Hub 格式及派送由獨立 Adapter 控制。相容性以官方 [Hub Protocol](https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/HubProtocol.md) 與 [Transport Protocol](https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/TransportProtocols.md) 為依據，並由 A96／A97 實測。
+
+<a id="s-18"></a>
+
+## 18. 可選 OIDC Server
+
+本節為開發中模組的增量契約。交付狀態與驗收歸屬見[里程碑規劃書](panGOlin-framework_里程碑規劃書.md)，詳細流程見[模組規劃書](panGOlin-framework_OIDC%20Server%20模組規劃書.md)。既有外部登入與 JWT 驗證的證據不涵蓋 OP。
+
+- OP-001（OP-A01）每個公開 issuer 對應單一可信租戶及專用簽章用途。驗證 Discovery、JWKS、精確回呼、授權碼與 S256、服務授權及兩類受眾分離。未知來源、跨租戶與未啟用端點必須拒絕。原有 Identity JWT 可獨立部署，登入、驗證、續期與撤銷均不得依賴 OP、外部 IdP、Discovery 或 OP 遷移。共存時，啟用或輪替 OP 簽章金鑰不得改變既有 JWT 簽章用途及驗證政策。各入口只接受指定的憑證，驗證失敗不得跨方案降級。公開及 MCP Client 必須使用 PKCE，其他機密 Client 建議使用。支援 S256，兌碼時驗證原始 challenge 與 verifier 的綁定，拒絕降級。每個機密 Client 的 Token 端點僅接受已登記的一種認證方式，預設 Basic。混用認證須在消耗憑證前拒絕。UserInfo 支援 Authorization Bearer 標頭及 RFC 6750 §2.2 的 POST 表單 Token，拒絕查詢及混用。Access Token 保留 `tenant_id`，ID Token 依 Client 明確選配。
+- OP-002（OP-A02）登入、同意及登出須驗證瀏覽器綁定、來源、單次證明及當前步驟。互動 GET 可建立短效授權上下文、關聯已驗證 Session，或在符合下述沿用條件時依既有同意發碼。GET 不得建立或擴大同意，也不得完成登出。外部登入 GET 回呼另依 OP-005 消耗已綁定的 state。OP 的登入、補驗、同意與登出確認僅提供 Headless JSON 互動，回呼維持協定轉址。分階段登入透過公開 Port 注入，OP 將 Challenge 綁定至原互動，僅於補驗步驟接受對應的驗證碼或復原碼。OP 透過自身的身分契約，依租戶、帳號與 Session ID 唯讀查核狀態及既有 MFA 政策，不觸碰閒置時間。預設逐次確認同意。僅允許明確啟用的互動式非 MCP Client 在 `prompt=none` 沿用同一 Session、主體、Client 版本、owner 權限、MFA、回呼與同範圍的有效同意。衍生授權須持續核對原同意及授權，禁止延長原同意。無提示登出只允許本機確認，禁止轉址。有效提示也須確認，送出時重驗 Session 及回呼。 同意步驟的 JSON 與紀錄須明列租戶識別碼及 UserInfo 姓名揭露。登出錯誤不得回顯憑證與回呼。
+- OP-003（OP-A03）授權狀態與必要稽核由同一可寫根 UOW 完成。只在確認提交後輸出憑證。三庫驗證單次兌換、Refresh 輪替、重放撤銷、跨節點競爭、稽核故障及提交結果不明。已驗證的重放須在撤銷提交後才回協定拒絕。
+- OP-004（OP-A04）管理 API 獨立選配。以目前租戶、權限及資源歸屬控制操作與對帳，變更具 revision 條件。測試一次性密鑰、過期版本、撤權、結果遮罩、禁止自動重送與未掛載後台資產。變更同意沿用或 Token 認證方式需 Client 政策權限。 調整 `includeTenantID` 或 `userInfoClaims` 同樣需要 `client.policy`，服務及 MCP Client 不得開啟。
+- OP-005（OP-A05）由獨立 Root DI 契約 `SessionResolver`、`AuthenticationProvider` 處理既有 Session 及登入方式。宿主自行呈現互動，框架不提供呈現、樣式、品牌或導覽契約。重驗租戶、權威 Session、強度、新鮮度、授權與同意。上游交換在 OP 交易外進行。原瀏覽器、互動、來源與單次 state 必須吻合，取得本機 Identity Session 後才能核發本機授權碼。測試重放、撤權、未綁定、權威故障及強制重新登入。 ACRProvider、UserInfoClaimsProvider 分別由 DI 替換，預設不提供額外資料。ACR 只用已驗證 Session 的可信證據，必要等級無法滿足時拒絕。UserInfo 只在 Client 允許、明確請求、同意和當前授權均有效時提供姓名，Provider 故障不得回傳部分資料。
+- OP-006（OP-A06）選配 MCP HTTP 授權。驗證受保護資源探索、精確 resource、S256、issuer、專用 audience、Scope 和線上撤權。工具以使用者當前身分與資源權限檢查每次呼叫，拒絕上游或其他受眾的 Token。
+- OP-007（OP-A07）選配 DCR，預設關閉。僅可註冊公開 Client。驗證準入、數量上限、回呼、Scope 與 grant 白名單及同交易稽核。不得透過註冊取得管理能力或密鑰。以官方 MCP SDK 驗證兩項擴充的整合流程。
 
 ## 附錄 A｜關鍵時序快查（說明性）
 

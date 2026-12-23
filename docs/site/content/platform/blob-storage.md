@@ -1,5 +1,6 @@
 ---
 title: 檔案管理（Blob Containers）、用量與配額
+sidebar_label: 檔案儲存（Blob）
 description: Typed Blob Container、預設 Fallback、兩階段 Stage/Commit、背景孤兒檔 GC、用量統計、方案配額與獨立 S3 sub-module。
 ---
 
@@ -63,5 +64,5 @@ func uploadInvoice(ctx context.Context, meta blob.MetadataStore, quota blob.Quot
 `platform/blob/s3` 將 `aws-sdk-go-v2/service/s3` 隔離於獨立 `go.mod`，支援 AWS S3 與任何 S3 相容服務（RustFS、MinIO、Cloudflare R2、Garage，設定 `Endpoint` 與 `UsePathStyle: true` 即可互通）：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.8.5
+go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.9.0
 ```

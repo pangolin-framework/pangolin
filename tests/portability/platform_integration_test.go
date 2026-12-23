@@ -50,6 +50,10 @@ func ensureMySQLParseTime(dsn string) string {
 // jobs, and modules/organization) against live PostgreSQL, MySQL, and SQLite
 // instances using identical code driven solely by config ("database.driver").
 func TestRealThreeDatabasesFullPlatformPortability(t *testing.T) {
+	if os.Getenv("PANGOLIN_IMPORT_PEER") != "" {
+		importPeerProcess(t)
+		return
+	}
 	t.Run("postgres", func(t *testing.T) {
 		ctx := context.Background()
 		explicitDSN := os.Getenv("PANGOLIN_TEST_POSTGRES_DSN")
@@ -137,6 +141,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			AuthorityDB: adminDB,
 			Resource:    res,
 		})
+		t.Run("ImportStress", func(t *testing.T) { stressImport(t, "postgres", targetDSN) })
 	})
 
 	t.Run("mysql", func(t *testing.T) {
@@ -205,6 +210,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_identity_sessions",
 			"pangolin_identity_totp_recovery_codes",
 			"pangolin_identity_accounts",
+			"pangolin_identity_username_policy",
 			"pangolin_settings_entries",
 			"pangolin_settings_meta",
 			"pangolin_security_role_origin_locks",
@@ -259,6 +265,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			AuthorityDB: db,
 			Resource:    res,
 		})
+		t.Run("ImportStress", func(t *testing.T) { stressImport(t, "mysql", dsn) })
 	})
 
 	t.Run("sqlite", func(t *testing.T) {
@@ -276,5 +283,6 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			AuthorityDB: res.Pool(),
 			Resource:    res,
 		})
+		t.Run("ImportStress", func(t *testing.T) { stressImport(t, "sqlite", dbPath) })
 	})
 }

@@ -234,14 +234,20 @@ func TestLocalQueueGuards(t *testing.T) {
 		}
 	})
 	t.Run("flush-error", func(t *testing.T) {
-		ctx, q := b.Attach(context.Background())
-		q.events = []entry{{event: event(1)}}
 		cause := errors.New("flush failed")
-		if e := q.Drain(ctx, func(context.Context) error { return cause }); !errors.Is(e, cause) {
-			t.Fatal(e)
-		}
-		if e := q.Drain(ctx, nil); e == nil {
-			t.Fatal("double drain accepted")
+		err := manager(t, b).Within(bound(t), uow.Options{Mode: uow.ReadWrite}, func(ctx context.Context) error {
+			if e := b.Enqueue(ctx, event(1)); e != nil {
+				return e
+			}
+			q := &Queue{bus: b}
+			e := q.Drain(ctx, func(context.Context) error { return cause })
+			if e := q.Drain(ctx, nil); e == nil {
+				t.Fatal("double drain accepted")
+			}
+			return e
+		})
+		if !errors.Is(err, cause) {
+			t.Fatal(err)
 		}
 	})
 	t.Run("cancel", func(t *testing.T) {

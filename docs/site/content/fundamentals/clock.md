@@ -1,5 +1,6 @@
 ---
 title: 時鐘與時間控制（Clock DI）
+sidebar_label: 時鐘與時間控制
 description: 使用零依賴 kernel/clock 介面、Runtime 內建 Singleton 自動注入與確定性 *clock.Fake，根除牆鐘耦合與不穩定時間測試。
 ---
 

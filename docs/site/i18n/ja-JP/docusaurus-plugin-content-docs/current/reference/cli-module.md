@@ -1,5 +1,6 @@
 ---
 title: "モジュール追加：pangolin module add"
+sidebar_label: module add（モジュール追加）
 description: pangolin module add で最小スケルトンまたは --preset service の垂直スライスを追加し、--depends の型変換、UserRoot 集約、コンストラクタ注入ルールを理解します。
 ---
 

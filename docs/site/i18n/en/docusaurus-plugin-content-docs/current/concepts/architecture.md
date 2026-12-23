@@ -1,5 +1,6 @@
 ---
 title: Structuring Your Application (Architecture Overview)
+sidebar_label: Architecture
 description: "Build a mental model for panGOlin: understand the layered responsibilities, module startup lifecycle, write request pipeline, and how to add a business module from scratch."
 ---
 
@@ -158,3 +159,5 @@ To see these five layers implemented in real Go code right away, open the built-
 
 - Just finished the quickstart? Build **[Building a Configurable Greeting Service](../tutorials/greeting-application.mdx)** to try modules, DI, and configuration hands-on.
 - Ready to dive into the core mechanisms? Read **[Modules](../fundamentals/modules.md)** -> **[Dependency Injection](../fundamentals/dependency-injection.mdx)** -> **[Ambient Scope](../fundamentals/ambient-scope.md)** -> **[Transactions and Unit of Work](../data/unit-of-work.md)**.
+
+Follow an HTTP request through the use case and domain rules to the receipt write in [bookstore checkout](../domain/checkout.mdx).

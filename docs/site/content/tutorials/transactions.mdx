@@ -1,5 +1,6 @@
 ---
 title: 交易傳播：共用或獨立提交
+sidebar_label: 交易傳播實戰
 description: 用真實 PostgreSQL 動手實測 Required 共用交易、RequiresNew 獨立提交與父交易回滾，以及離開 Scope 後舊 context 自動失效。
 ---
 
@@ -103,3 +104,9 @@ Scope closed: true
 
 - 回到 **[使用交易與工作單元](../data/unit-of-work.md)** 複習高階 `application.CommandResult` 與 5 大踩坑反例。
 - 接著閱讀 **[中立資料存取與資料庫選擇](../data/database.md)**，學會把上面的 `writeBook` 改寫成跨 PostgreSQL／MySQL／SQLite 共用的中立 Repository。
+
+:::tip[New in v0.9.0]
+
+若要撤銷內層的部分寫入，又讓成功的部分跟外層一起提交，接著練習[用 Nested 套用優惠券](../data/nested-uow.md)。
+
+:::

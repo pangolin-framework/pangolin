@@ -482,7 +482,7 @@ func TestPostgresLockerNoDoubleCloseAndRunnersCheckCompatibility(t *testing.T) {
 		t.Fatalf("SQLRunner PG CheckCompatibility: %v", err)
 	}
 
-	// Concurrent SQLite migrations serialize safely via sqliteMigrationMu.
+	// Concurrent SQLite migrations share the deployment lock.
 	sqDB, err := sql.Open("sqlite", "file:mig_concurrent?mode=memory&cache=shared")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -508,5 +508,39 @@ func TestPostgresLockerNoDoubleCloseAndRunnersCheckCompatibility(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent SQLite migration Apply failed: %v", err)
+	}
+}
+
+func TestSQLiteDeploymentLockCancellationAndRelease(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	first, err := AcquireDeploymentLock(t.Context(), db, database.SQLiteDialect, LockKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { _, e := AcquireDeploymentLock(ctx, db, database.SQLiteDialect, LockKey); result <- e }()
+	cancel()
+	if err = <-result; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err = first.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	second, err := AcquireDeploymentLock(t.Context(), db, database.SQLiteDialect, LockKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release(t.Context())
+	if err = first.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = AcquireDeploymentLock(nil, db, database.SQLiteDialect, LockKey); err == nil {
+		t.Fatal("nil context accepted")
 	}
 }

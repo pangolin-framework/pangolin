@@ -1,5 +1,6 @@
 ---
 title: 架構護欄（archguard）與 AI 防禦反模式
+sidebar_label: 架構護欄與反模式
 description: 使用零依賴 go/ast 工具 tools/archguard 自動守護分層邊界、UOW 與 SoftDelete 濾鏡，並檢視常見反模式與生成專案內附 AGENTS.md。
 ---
 
@@ -67,6 +68,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `CLOCK_NO_INLINE_SYSTEM_CLOCK` | （`v0.7.1` 新增，`EnforceClockDiscipline: true`）禁止在業務邏輯內私建 `clock.System()` 或傳字面 `nil` 給 `clock.Effective(nil)`／`clock.EffectiveTimer(nil)`／`clock.Func(nil)`（組裝層 `cmd/`、`bootstrap/` 與 `kernel/clock` 自身除外） | `//archguard:allow-wall-clock reason=...` |
 | `CLOCK_NO_SQL_WALL_CLOCK` | （`v0.7.1` 新增，`EnforceClockDiscipline: true`）掃描 Go 內嵌 SQL DML 字串中的 `NOW()`、`CURRENT_TIMESTAMP`、`DATETIME('now')`、`UNIXEPOCH()` 等資料庫牆鐘函式（自動排除 DDL `DEFAULT` 定義） | `//archguard:allow-sql-wall-clock reason=...` |
 | `TEST_NO_WALL_CLOCK_WAIT` | （`v0.7.1` 新增，`EnforceTestClockDiscipline: true`）禁止測試檔案（`*_test.go`）使用未標註的 `time.Sleep`／`time.After` 牆鐘等待，強制改用 `*clock.Fake` 或通道同步 | `//archguard:allow-test-wait reason=...`（僅限真實 OS 逾時或外部 Broker I/O 等待） |
+| `AI_MODULE_ISOLATION` | （`v0.9.0` 新增）強制 `modules/ai`、`modules/aitools`、`modules/aiagent`、`modules/aiworkspace`、`modules/mcp` 與 `transport/http` 的單向依賴隔離，防止模型 SDK 或核心傳輸層反向耦合 | 無 |
 
 :::tip[New in v0.7.1]
 `pangolin new` 生成專案自 `v0.7.1` 起預設於 `archguard_test.go` 同時開啟 `EnforceModuleContracts: true`、`EnforceClockDiscipline: true` 與 `EnforceTestClockDiscipline: true`，並在 `AGENTS.md` 與 `.github/copilot-instructions.md` 納入強制使用 `kernel/clock` 注入的規則。詳見[時鐘與時間控制（Clock DI）](../fundamentals/clock.md)。
@@ -81,3 +83,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - **樂觀鎖傳入 `expectedVersion == 0`**：改用 `domain.Versioned`（從 `1` 起算）與 `EntityMeta[T].BuildOptimisticUpdate`。
 - **Raw SQL 漏加軟刪除條件**：優先使用 `database.EntityMeta[T]` 或 `persistence/bob.ContextualSoftDeleteMod`。
 - **在業務程式或 SQL 中硬寫 `time.Now()`、`time.Sleep()`、`NOW()`**：一律改由建構子注入 `clock.Clock`／`clock.TimerClock`（見[時鐘與時間控制](../fundamentals/clock.md)），測試使用 `*clock.Fake`（推薦 `clock.NewSentinelFake()`）與 `Advance(...)`。
+
+:::tip[New in v0.9.0]
+開發期間可另行執行非阻塞的靜態中介順序警告檢查：`pangolin middleware-check -dir .`（或直接呼叫 `tools/archguard.CheckMiddlewareOrder`）。此工具與 `archguard.Check` 的 `Violation` 完全分流，單獨出現順序警告時結束碼為 `0`，不會自動改寫程式碼，也不進入啟動或請求執行期。首版規則包含 `MW_ORDER_RATELIMIT_BEFORE_CLIENT` 與 `MW_ORDER_FEATURE_BEFORE_PROPAGATION`，無法解析或型別不足的套件會列於 `Unanalyzed` 而不誤報。完整順序表與組裝指南見 [HTTP Middleware 組裝與 DI 綁定](../security/http-middleware.md)。
+:::

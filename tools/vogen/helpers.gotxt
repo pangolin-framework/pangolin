@@ -1,0 +1,144 @@
+func strict(b []byte, dst any, names ...string) error {
+	if !validUnicode(b) {
+		return vo.Invalid
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	x, e := d.Token()
+	if e != nil || x != json.Delim('{') {
+		return vo.Invalid
+	}
+	keys := map[string]bool{}
+	for _, k := range names {
+		keys[k] = true
+	}
+	for d.More() {
+		a, e := d.Token()
+		k, ok := a.(string)
+		if e != nil || !ok || !keys[k] {
+			return vo.Invalid
+		}
+		delete(keys, k)
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil || string(raw) == "null" {
+			return vo.Invalid
+		}
+	}
+	if len(keys) != 0 {
+		return vo.Invalid
+	}
+	return json.Unmarshal(b, dst)
+}
+
+type wirePair[A, B any] struct {
+	K A `json:"key"`
+	V B `json:"value"`
+}
+
+func (p *wirePair[A, B]) UnmarshalJSON(b []byte) error {
+	type plain wirePair[A, B]
+	return strict(b, (*plain)(p), "key", "value")
+}
+func encodeList[T vo.Value, W any](l vo.List[T], f func(T) W) []W {
+	a := []W{}
+	for _, x := range l.Values() {
+		a = append(a, f(x))
+	}
+	return a
+}
+func decodeList[T vo.Value, W any](l []W, f func(W) (T, error)) (vo.List[T], error) {
+	xs := []T{}
+	for _, w := range l {
+		x, e := f(w)
+		if e != nil {
+			return vo.List[T]{}, e
+		}
+		xs = append(xs, x)
+	}
+	return vo.NewList(xs...)
+}
+func sorted[A any](a []A) []A {
+	sort.Slice(a, func(i, j int) bool {
+		x, _ := json.Marshal(a[i])
+		y, _ := json.Marshal(a[j])
+		return bytes.Compare(x, y) < 0
+	})
+	return a
+}
+func encodeSet[T vo.Key, W any](l vo.Set[T], f func(T) W) []W {
+	a := []W{}
+	for _, x := range l.Values() {
+		a = append(a, f(x))
+	}
+	return sorted(a)
+}
+func decodeSet[T vo.Key, W any](l []W, f func(W) (T, error)) (vo.Set[T], error) {
+	xs, e := decodeList(l, f)
+	if e != nil {
+		return vo.Set[T]{}, e
+	}
+	s, e := vo.NewSet(xs.Values()...)
+	if e == nil && s.Len() != len(l) {
+		return vo.Set[T]{}, vo.Duplicate
+	}
+	return s, e
+}
+func encodeDict[K vo.Key, V vo.Value, A, B any](d vo.Dict[K, V], fk func(K) A, fv func(V) B) []wirePair[A, B] {
+	a := []wirePair[A, B]{}
+	for _, p := range d.Entries() {
+		k, v := p.K, p.V
+		a = append(a, wirePair[A, B]{fk(k), fv(v)})
+	}
+	return sorted(a)
+}
+func decodeDict[K vo.Key, V vo.Value, A, B any](w []wirePair[A, B], fk func(A) (K, error), fv func(B) (V, error)) (vo.Dict[K, V], error) {
+	var m []vo.Entry[K, V]
+	for _, p := range w {
+		k, e := fk(p.K)
+		if e != nil {
+			return vo.Dict[K, V]{}, e
+		}
+		v, e := fv(p.V)
+		if e != nil {
+			return vo.Dict[K, V]{}, e
+		}
+		m = append(m, vo.Entry[K, V]{K: k, V: v})
+	}
+	return vo.FromEntries(m...)
+}
+func safeString(s string) bool { return utf8.ValidString(s) }
+func validUnicode(b []byte) bool {
+	if !utf8.Valid(b) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(b) {
+			return false
+		}
+		if b[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(b) {
+			return false
+		}
+		n, e := strconv.ParseUint(string(b[i+1:i+5]), 16, 16)
+		if e != nil || n >= 0xdc00 && n <= 0xdfff {
+			return false
+		}
+		i += 4
+		if n >= 0xd800 && n <= 0xdbff {
+			if i+6 >= len(b) || string(b[i+1:i+3]) != "\\u" {
+				return false
+			}
+			m, e := strconv.ParseUint(string(b[i+3:i+7]), 16, 16)
+			if e != nil || m < 0xdc00 || m > 0xdfff {
+				return false
+			}
+			i += 6
+		}
+	}
+	return true
+}

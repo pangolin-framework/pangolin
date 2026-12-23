@@ -1,5 +1,6 @@
 ---
 title: Integration Event の利用（バージョニングされたイベント契約）
+sidebar_label: 統合イベント契約
 description: 外部サービス不要のサンプルを通じて標準的な Event Envelope 構造を理解し、プロセス間イベントがなぜ「同一トランザクション Outbox → Broker → Inbox 重複排除」の二段階パターンを通らなければならないかを解説します。
 ---
 
@@ -85,6 +86,12 @@ event-1 / bookstore.book_created / schema 1
 4. **接続の所有権と復旧**：`stream` / `subject` / `durable consumer` の設定は一貫している必要があり、接続はシャットダウン時の Drain 後に単一の所有者モジュールがクローズします。現行バージョンでは Broker 接続が切断された場合、プロセス再起動によって復旧し、フレームワークがバックグラウンドで業務コールバックを自動再実行することはありません。
 
 > API + NATS + Worker のエンドツーエンドなイベントフローを実際に体験したい場合は、**[Bookstore チュートリアル](../tutorials/bookstore.md)** を実行してください（このサンプルでは専用の `BOOKSTORE_DEMO` ストリームが自動準備されます）。
+
+:::tip[New in v0.9.0]
+
+[Value Object のコーデック](../data/value-objects.md)を生成し、版ごとにスキーマを登録します。受信側で変換するときも元のペイロードを保持します。
+
+:::
 
 ## 次のステップ
 

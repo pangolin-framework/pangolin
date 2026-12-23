@@ -82,10 +82,6 @@ type execResultAdapter struct {
 func (a execResultAdapter) LastInsertId() (int64, error) { return a.res.LastInsertID, nil }
 func (a execResultAdapter) RowsAffected() (int64, error) { return a.res.RowsAffected, nil }
 
-type columnRows interface {
-	Columns() ([]string, error)
-}
-
 type rowsAdapter struct {
 	rows database.Rows
 }
@@ -96,7 +92,7 @@ func (r rowsAdapter) Close() error {
 }
 
 func (r rowsAdapter) Columns() ([]string, error) {
-	if cr, ok := r.rows.(columnRows); ok {
+	if cr, ok := r.rows.(database.ColumnRows); ok {
 		return cr.Columns()
 	}
 	return nil, ErrColumnsUnsupported

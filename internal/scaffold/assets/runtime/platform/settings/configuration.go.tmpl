@@ -29,6 +29,9 @@ type conversionError struct{ cause error }
 func (e conversionError) Error() string { return "SETTING_CONFIGURATION_INVALID" }
 func (e conversionError) Unwrap() error { return e.cause }
 
+// WithConfiguration attaches the standard Config layer below Global and above
+// Default. Use this when startup config supplies an overridable deployment
+// default for adjustable policies (e.g., upload size 50 MiB, scan timeout 120s).
 func WithConfiguration(base Provider, configuration config.Reader, converters map[string]func(string) (json.RawMessage, error)) (*ConfigurationProvider, error) {
 	if base == nil || configuration == nil {
 		return nil, ErrInvalid
@@ -48,6 +51,11 @@ func WithConfiguration(base Provider, configuration config.Reader, converters ma
 // Update/Delete calls return ErrLocked. When lockKeys is empty, every key
 // present under Settings:<key> in configuration is locked; otherwise only the
 // named keys are locked.
+//
+// Design note for developers and AI agents: reserve locking for deployment
+// invariants or explicit operator kill-switches. Do NOT lock adjustable
+// administrative policies (such as upload size 50 MiB or scan timeout 120s)
+// unless ops intentionally forbids changing them at runtime.
 func WithLockedConfiguration(base Provider, configuration config.Reader, converters map[string]func(string) (json.RawMessage, error), lockKeys ...string) (*ConfigurationProvider, error) {
 	p, err := WithConfiguration(base, configuration, converters)
 	if err != nil {

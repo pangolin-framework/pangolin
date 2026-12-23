@@ -1,15 +1,17 @@
 ---
-title: HTTP Hardening & Embedded SPA (ClientResolver / SecurityHeaders / SPAHandler)
-sidebar_label: HTTP Hardening & SPA
-description: Learn how to wire panGOlin's trusted reverse-proxy ClientResolver, standard and admin SecurityHeaders, and embedded SPAHandler (with embed.FS or kernel/vfs) in transport/http.
+title: Reverse-Proxy Trust and Security Headers (ClientResolver / SecurityHeaders)
+sidebar_label: Proxy & Security Headers
+description: Learn how to wire panGOlin's trusted reverse-proxy ClientResolver and standard/admin SecurityHeaders middleware in transport/http.
 ---
 
-> **Where You Are in the Architecture**: `Nginx / Cloudflare / Ingress →` **`[ ClientResolver → SecurityHeaders → API Router / SPAHandler ]`** `→ Business Endpoints`
+> **Split into focused pages**: Embedded SPA static hosting (`SPAHandler`) now lives in [Embedded SPA Hosting](spa-hosting.md).
 >
-> **Recommended Prerequisites**: Read [HTTP Entrypoints & Audit](http-and-audit.md) and [Module Asset Overlay (`kernel/vfs`)](../fundamentals/vfs.md) first.
+> **Where You Are in the Architecture**: `Nginx / Cloudflare / Ingress →` **`[ ClientResolver → SecurityHeaders → API Router ]`** `→ Business Endpoints`
+>
+> **Recommended Prerequisite**: Read [HTTP Request Pipeline and Endpoints](http-and-audit.md) first.
 
 :::tip[New in v0.3.0]
-`ClientResolver`, `SecurityHeaders`, and `SPAHandler` are added in **v0.3.0** inside `transport/http` with zero external dependencies.
+`ClientResolver` and `SecurityHeaders` are added in **v0.3.0** inside `transport/http` with zero external dependencies.
 :::
 
 ## 1. Trusted Reverse-Proxy Resolution (`ClientResolver`)
@@ -61,22 +63,12 @@ func clientIPFromRequest(r *http.Request) (ip string, trustedProxy bool) {
 
 ---
 
-## 3. Embedded SPA Serving (`SPAHandler`)
+## 3. Complete Wiring Example
 
-When bundling a React / Vue / Svelte SPA inside your Go binary via `embed.FS` or `kernel/vfs.Overlay`, use `transport.NewSPAHandler`:
-- **Strict API Separation**: Missing paths under `APIPrefixes` (e.g., `/api/`, `/livez`) strictly return **404**, never `index.html`.
-- **Smart Cache Headers**: Hashed files under `ImmutablePrefixes` (e.g., `/assets/`) get `Cache-Control: public, max-age=31536000, immutable`; `index.html` gets `Cache-Control: no-cache` + `ETag` (`304 Not Modified`).
-- **Path Traversal Guard**: Blocks `..` traversal attempts automatically.
-
----
-
-## 4. Complete Wiring Example
-
-```go title="Chain ClientResolver, SecurityHeaders, and SPAHandler ✅"
+```go title="Chain ClientResolver and SecurityHeaders ✅"
 package main
 
 import (
-	"io/fs"
 	"net/http"
 
 	transport "github.com/pangolin-framework/pangolin/transport/http"
@@ -85,7 +77,6 @@ import (
 func buildProductionHTTPHandler(
 	apiHandler http.Handler,
 	adminHandler http.Handler,
-	frontendFS fs.FS, // Accepts embed.FS or *kernel/vfs.Overlay
 ) (http.Handler, error) {
 	// 1. Configure trusted internal proxy / Load Balancer CIDRs
 	resolver, err := transport.NewClientResolver(transport.ProxyConfig{
@@ -95,24 +86,12 @@ func buildProductionHTTPHandler(
 		return nil, err
 	}
 
-	// 2. Create the embedded SPA Handler
-	spa, err := transport.NewSPAHandler(transport.SPAConfig{
-		FS:                frontendFS,
-		IndexFile:         "index.html",
-		APIPrefixes:       []string{"/api/", "/admin/", "/livez", "/readyz"},
-		ImmutablePrefixes: []string{"/assets/"},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// 3. Mount routes: wrap admin APIs with AdminSecurityHeadersConfig (Cache-Control: no-store)
+	// 2. Mount routes: wrap admin APIs with AdminSecurityHeadersConfig (Cache-Control: no-store)
 	mux := http.NewServeMux()
 	mux.Handle("/api/", apiHandler)
 	mux.Handle("/admin/", transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(adminHandler))
-	mux.Handle("/", spa)
 
-	// 4. Wrap outer mux with default SecurityHeaders and ClientResolver
+	// 3. Wrap outer mux with default SecurityHeaders and ClientResolver
 	h := transport.SecurityHeaders(transport.DefaultSecurityHeadersConfig())(mux)
 	h = transport.ClientMiddleware(resolver)(h)
 	return h, nil
@@ -121,13 +100,12 @@ func buildProductionHTTPHandler(
 
 ---
 
-## 5. Common Pitfalls
+## 4. Common Pitfalls
 
 - **❌ Pitfall: Setting `TrustedCIDRs` to `0.0.0.0/0`**
   That trusts `X-Forwarded-For` from anyone on the internet and defeats anti-spoofing completely. Only list your real internal proxy or Load Balancer CIDRs.
-- **❌ Pitfall: Omitting backend prefixes from `SPAHandler.APIPrefixes`**
-  Without `/api/` in `APIPrefixes`, a mistyped frontend API path returns `200 OK` + `index.html`, causing confusing JSON parse failures.
 
 ## Next Steps
 
+- Need to bundle a frontend SPA into a single Go binary? Continue to **[Embedded SPA Hosting](spa-hosting.md)**.
 - Need versioned API routes, deprecation headers, and per-version OpenAPI specs? Continue to **[API Versioning & OpenAPI](api-versioning.md)**.

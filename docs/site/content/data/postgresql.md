@@ -1,5 +1,6 @@
 ---
 title: PostgreSQL Adapter 組裝
+sidebar_label: PostgreSQL
 description: 在組裝層接上 pgxpool 與 PostgreSQL Adapter，並理解 RLS、最小權限 DB 角色與原生 pgx 擴充邊界。
 ---
 

@@ -553,6 +553,7 @@ func (m *Manager) Record(ctx context.Context, r Record) (StoredRecord, error) {
 	if !valid(r) {
 		return StoredRecord{}, ErrInvalid
 	}
+	attributeCredential(ctx, &r)
 	cleanExtra, extraJSON, err := prepareExtraProperties(r.Extra, m.extraGuard())
 	if err != nil {
 		return StoredRecord{}, err

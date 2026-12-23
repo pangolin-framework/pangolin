@@ -3,6 +3,7 @@ package uow
 import (
 	"context"
 	"errors"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 )
 
 var (
@@ -19,11 +20,12 @@ var (
 	// ErrSuspended is retained for source and error-code compatibility. Under
 	// the immutable Copy-on-Write ambient UOW model, RequiresNew no longer
 	// suspends or mutates the parent scope, so Manager does not emit this code.
-	ErrSuspended     = errors.New("UOW_SUSPENDED")
-	ErrBusy          = errors.New("UOW_BUSY")
-	ErrDepthExceeded = errors.New("UOW_DEPTH_EXCEEDED")
-	ErrRollbackOnly  = errors.New("UOW_ROLLBACK_ONLY")
-	ErrCommitUnknown = errors.New("UOW_COMMIT_UNKNOWN")
+	ErrSuspended            = errors.New("UOW_SUSPENDED")
+	ErrSQLiteWriterConflict = errors.New("UOW_SQLITE_WRITER_CONFLICT")
+	ErrBusy                 = errors.New("UOW_BUSY")
+	ErrDepthExceeded        = errors.New("UOW_DEPTH_EXCEEDED")
+	ErrRollbackOnly         = errors.New("UOW_ROLLBACK_ONLY")
+	ErrCommitUnknown        = errors.New("UOW_COMMIT_UNKNOWN")
 )
 
 type failure struct {
@@ -77,7 +79,15 @@ func Fail(ctx context.Context, cause error) error {
 	v.root.mu.Lock()
 	defer v.root.mu.Unlock()
 	if v.active && v.root.active {
-		v.root.rollback = errors.Join(v.root.rollback, cause)
+		stmt, driver := cause.(savepoint.StatementError)
+		if driver {
+			cause = stmt.Cause
+		}
+		if f := v.frame; driver && f != nil && f == v.root.top && !f.sealed && !v.control && f.dupe(cause) {
+			v.markNearest(cause)
+		} else {
+			v.root.rollback = errors.Join(v.root.rollback, cause)
+		}
 	}
 	return cause
 }

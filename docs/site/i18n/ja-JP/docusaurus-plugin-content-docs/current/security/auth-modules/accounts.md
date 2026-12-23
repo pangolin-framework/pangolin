@@ -33,7 +33,7 @@ description: panGOlin の modules/identity モジュールを順を追って組�
 
 ---
 
-## ステップ 1：3DB 対応マイグレーション（`4400001_identity.sql`）と権限定義の登録
+## ステップ 1：3DB 対応マイグレーション（`4400001…4930002`）と権限定義の登録
 
 ```go title="modules/identity のマイグレーション適用と権限定義登録 ✅"
 package main
@@ -51,7 +51,7 @@ import (
 )
 
 func bootstrapIdentitySchemaAndPerms(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
-	// 1. 4400001_identity.sql を適用（dialect.Engine に応じて PostgreSQL / MySQL / SQLite DDL を選択）
+	// 1. 4400001…4930002 を適用（dialect.Engine に応じて PostgreSQL / MySQL / SQLite DDL を選択）
 	sources := migration.JoinFS(map[string]fs.FS{
 		"identity": iddb.MigrationsFor(dialect.Engine),
 	})
@@ -162,6 +162,68 @@ func wireIdentityModule(
 
 ---
 
+## ログイン時の認証情報の保存
+
+:::tip[New in v0.9.0]
+パスワード認証と外部認証では、JWT に署名してからセッションと最初のリフレッシュトークンをまとめて保存します。トークンの保存に失敗すると、そのログインのセッションも残りません。書き込み可能な UOW 内では、最外層のコミットが成功してから認証情報を返してください。UOW の外では SQL Store が短いトランザクションを開始します。
+
+独自の `identity.Store` では `CreateSessionWithRefreshToken` を実装し、両方のレコードをまとめてコミットまたはロールバックしてください。デコレーターもこのメソッドに対応させます。スキーマの変更は不要です。
+:::
+
+## ユーザー名の大文字と小文字を区別する
+
+:::tip[New in v0.9.0]
+既定では `Alice` と `alice` は同じアカウントを指します。`CaseSensitiveUsername` を有効にすると別々に登録できます。`Alice` だけを登録した場合、`alice` ではログインできません。メールアドレスの大文字と小文字は引き続き区別しません。
+:::
+
+バックアップを取り、API、ワーカーなどアカウントを読み書きするすべてのプロセスを停止します。ステップ 1 のデプロイ用接続で `4930002_identity_username_policy.sql` を含むすべてのマイグレーションを適用します。新規・既存とも初期値は false です。既定のままならステップ 2 のコンストラクターを利用できます。
+
+アプリの Go モジュールで、最初の関数をデプロイツール、次の関数を起動処理に追加します。停止中に全アカウントを扱える接続で `switchOffline(ctx, adminDB, dialect, modid.UniquenessPerTenant, true)` を実行します。全体で一意性を管理している場合は `modid.UniquenessGlobal` を指定します。
+
+```go
+package main
+
+import (
+    "context"
+    "database/sql"
+    "fmt"
+
+    modid "github.com/pangolin-framework/pangolin/modules/identity"
+    iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+    dbport "github.com/pangolin-framework/pangolin/persistence/database"
+)
+
+func switchOffline(ctx context.Context, admin *sql.DB, d dbport.Dialect,
+    scope modid.UniquenessMode, exact bool) (iddb.UsernameCaseReport, error) {
+    opts := iddb.UsernameCaseOptions{Uniqueness: scope, CaseSensitiveUsername: exact}
+    pre, err := iddb.InspectUsernameCase(ctx, admin, d, opts)
+    if err != nil {
+        return pre, err
+    }
+    if !pre.CanApply() {
+        return pre, fmt.Errorf("invalid accounts=%d, collision groups=%d",
+            pre.Invalid, pre.ConflictGroups)
+    }
+    return iddb.MigrateUsernameCase(ctx, admin, d, opts, pre.Source)
+}
+
+func openIdentity(ctx context.Context, pool *sql.DB, d dbport.Dialect,
+    cfg modid.Config) (*modid.Service, error) {
+    store, err := iddb.NewStoreWithUsernameCase(ctx, pool, d, cfg.CaseSensitiveUsername)
+    if err != nil {
+        return nil, err
+    }
+    cfg.Store = store
+    return modid.NewService(cfg)
+}
+```
+
+切り替えに成功すると世代が 1 増え、`Updated` に更新件数が入ります。同じモードなら世代は変わりません。照合後に全インスタンスでステップ 2 の設定に `CaseSensitiveUsername: true` を追加し、`openIdentity` を呼び出します。設定が一致しないと起動できません。メモリ上のテストには `modid.NewMemoryStoreWithUsernameCase(true)` を使います。
+
+false に戻す前に `InspectUsernameCase` を実行し、一意性の範囲ごとに名前の衝突を解消します。`Unknown` が true の場合やコミット後にエラーが出た場合は、停止したまま正本の世代と全キーを照合し、すぐには再試行しないでください。`Issues` の閲覧は運用担当者に限定します。
+
+---
+
 ## ステップ 3：`idhttp.NewHandler` が提供するエンドポイント一覧
 
 | グループ | HTTP ルート | 内容と必要権限 |
@@ -182,6 +244,8 @@ func wireIdentityModule(
 ## ステップ 4：TOTP 2FA と代理操作（Subject vs Actor）のコード実装
 
 ### A. TOTP 二要素認証の登録と確認
+
+段階的なログインには `NewHandlerWithMFA` にチャレンジストアを注入します。`POST /auth/login` が 202 を返したら、`challenge` と `code` または `recoveryCode` を `POST /auth/login/mfa` に送信します。登録はログイン後に `/me/totp/enroll` と `/me/totp/confirm` で行います。
 
 ```go title="RFC 6238 TOTP の登録開始と 6 桁コード確認 ✅"
 func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
@@ -244,6 +308,12 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
   `/me/*` と `/admin/*` は `scope.Current(r.Context())` を必須とするため、未認証のまま到達すると 403 `SCOPE_DENIED` になります。
 - **❌ 落とし穴：生 SQL でパスワードを書き換えて `Revision` を更新しない**
   必ず `svc.ChangePassword` または `svc.SuspendAccount` を経由し、`Revision` の原子的加算と既存 Session／Refresh Token の失効を同時に実行してください。
+
+## 既存アカウントをオフラインで取り込む
+
+:::tip[New in v0.9.0]
+`modules/accountimport.RegisterPermissions` で `identity.accounts.import` を登録します。信頼できるテナント管理者が UOW 外で `svc.Run(ctx, batch, true)` を呼び、事前確認します。`false` で ID、Argon2id PHC、ロール、権限、SHA-256 のキーハッシュと Ed25519 公開鍵を取り込みます。アカウントと認証情報はまとめてコミットし、競合時はその組をスキップします。各結果を確認し、`commit_unknown` は再実行前に照合します。
+:::
 
 ## 次のステップ
 

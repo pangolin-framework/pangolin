@@ -1,5 +1,6 @@
 ---
 title: ファイル管理（Blob Containers）・使用量・クォータ
+sidebar_label: Blob ストレージ
 description: Typed Blob Container、デフォルトフォールバック、2 段階 Stage/Commit、孤児ファイル GC、使用量集計、プランクォータおよび独立 S3 サブモジュール。
 ---
 
@@ -63,5 +64,5 @@ func uploadInvoice(ctx context.Context, meta blob.MetadataStore, quota blob.Quot
 `platform/blob/s3` は `aws-sdk-go-v2/service/s3` を独立 `go.mod` に隔離し、AWS S3 および S3 互換ストア（RustFS・MinIO・Cloudflare R2・Garage など、`Endpoint` と `UsePathStyle: true` を指定）に対応します：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.8.5
+go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.9.0
 ```

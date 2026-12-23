@@ -1,5 +1,6 @@
 ---
 title: Architecture Guardrails (archguard) & AI Anti-Patterns
+sidebar_label: ArchGuard & Anti-Patterns
 description: Use the zero-dependency go/ast tool tools/archguard to automatically enforce layer boundaries, UOW discipline, SoftDelete SQL filters, and defined permission codes, plus review common anti-patterns and generated AGENTS.md.
 ---
 
@@ -67,6 +68,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `CLOCK_NO_INLINE_SYSTEM_CLOCK` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Forbids inline `clock.System()` or literal `nil` passed to `clock.Effective(nil)` / `clock.EffectiveTimer(nil)` / `clock.Func(nil)` inside business code (composition roots `cmd/` / `bootstrap/` and `kernel/clock` exempt) | `//archguard:allow-wall-clock reason=...` |
 | `CLOCK_NO_SQL_WALL_CLOCK` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Scans Go SQL DML strings for database wall-clock calls (`NOW()`, `CURRENT_TIMESTAMP`, `DATETIME('now')`, `UNIXEPOCH()`), excluding DDL `DEFAULT` clauses | `//archguard:allow-sql-wall-clock reason=...` |
 | `TEST_NO_WALL_CLOCK_WAIT` | (New in `v0.7.1`, `EnforceTestClockDiscipline: true`) Forbids unannotated `time.Sleep` / `time.After` in `*_test.go`, requiring `*clock.Fake` or channel synchronization | `//archguard:allow-test-wait reason=...` (genuine OS timeouts or live external broker waits only) |
+| `AI_MODULE_ISOLATION` | (New in `v0.9.0`) Enforces unidirectional isolation across `modules/ai`, `modules/aitools`, `modules/aiagent`, `modules/aiworkspace`, `modules/mcp`, and `transport/http` so SDKs and core transports never couple backwards | None |
 
 :::tip[New in v0.7.1]
 Projects scaffolded with `pangolin new` now ship `archguard_test.go` with `EnforceModuleContracts: true`, `EnforceClockDiscipline: true`, and `EnforceTestClockDiscipline: true` enabled by default, plus clock-injection rules in `AGENTS.md` and `.github/copilot-instructions.md`. See [Clock & Deterministic Time](../fundamentals/clock.md).
@@ -81,3 +83,7 @@ Projects scaffolded with `pangolin new` now ship `archguard_test.go` with `Enfor
 - **Passing `expectedVersion == 0` to optimistic locks**: Use `domain.Versioned` (1-based) and `EntityMeta[T].BuildOptimisticUpdate`.
 - **Forgetting soft-delete filters in raw SQL**: Prefer `database.EntityMeta[T]` or `persistence/bob.ContextualSoftDeleteMod`.
 - **Hardcoding `time.Now()`, `time.Sleep()`, or SQL `NOW()`**: Always inject `clock.Clock` / `clock.TimerClock` via constructors (see [Clock & Deterministic Time](../fundamentals/clock.md)), and test with `*clock.Fake` (prefer `clock.NewSentinelFake()`) plus `Advance(...)`.
+
+:::tip[New in v0.9.0]
+During development, you can run the non-blocking static middleware ordering analyzer via `pangolin middleware-check -dir .` (or `tools/archguard.CheckMiddlewareOrder`). It is separate from `archguard.Check` `Violation`s, exits `0` when only advisory warnings are reported, never rewrites source code, and does not run at startup or request time. Initial rules are `MW_ORDER_RATELIMIT_BEFORE_CLIENT` and `MW_ORDER_FEATURE_BEFORE_PROPAGATION`; packages that cannot be parsed or type-checked are listed under `Unanalyzed` rather than producing false positives. See [HTTP Middleware & DI Binding](../security/http-middleware.md) for the full ordering guide.
+:::

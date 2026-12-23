@@ -235,17 +235,25 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
   .theme-doc-markdown h1 {font-size: 2rem;}
 }
 
-/* Version-added badges in sidebar (v0.8.5 current docs only). */
+/* Version-added badges in sidebar (v0.9.0 current docs only). */
 .pg-sidebar-new > .menu__link,
-.pg-sidebar-updated > .menu__link {
+.pg-sidebar-updated > .menu__link,
+.pg-sidebar-new > .menu__list-item-collapsible > .menu__link:not(.menu__link--sublist-caret),
+.pg-sidebar-updated > .menu__list-item-collapsible > .menu__link:not(.menu__link--sublist-caret) {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: .4rem;
 }
-.pg-sidebar-new > .menu__link::after {
+.pg-sidebar-new > .menu__list-item-collapsible > .menu__link:not(.menu__link--sublist-caret),
+.pg-sidebar-updated > .menu__list-item-collapsible > .menu__link:not(.menu__link--sublist-caret) {
+  padding-right: .25rem;
+}
+.pg-sidebar-new > .menu__link::after,
+.pg-sidebar-new > .menu__list-item-collapsible > .menu__link:not(.menu__link--sublist-caret)::after {
   content: 'NEW';
   flex-shrink: 0;
+  transform: none;
   font-size: .64rem;
   font-weight: 700;
   letter-spacing: .04em;
@@ -256,9 +264,11 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
   color: var(--pg-accent);
   border: 1px solid var(--pg-sand);
 }
-.pg-sidebar-updated > .menu__link::after {
-  content: 'v0.8';
+.pg-sidebar-updated > .menu__link::after,
+.pg-sidebar-updated > .menu__list-item-collapsible > .menu__link:not(.menu__link--sublist-caret)::after {
+  content: 'v0.9';
   flex-shrink: 0;
+  transform: none;
   font-size: .64rem;
   font-weight: 700;
   letter-spacing: .02em;

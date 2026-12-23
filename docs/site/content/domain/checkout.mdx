@@ -1,0 +1,364 @@
+---
+title: 從訂單明細到收據的書店結帳實戰
+sidebar_label: 書店結帳實戰
+description: 從模組註冊、依賴注入到 HTTP 請求，逐步實作書店結帳並核對訂單與收據的提交和回滾。
+---
+
+:::tip[New in v0.9.0]
+
+店員替會員結帳。兩本單價 350 元的書，加上一本 300 元的書，剛好達到滿千折百的門檻。顧客應付 900 元。如果店員又按一次確認，會不會多開一張收據？如果收據檢查失敗，訂單會停在哪個狀態？
+
+:::
+
+import CodeBlock from '@theme/CodeBlock';
+import entrySource from '../_snippets/checkout.go';
+import compositionSource from '../_snippets/checkout-bootstrap-run.go';
+import useCaseSource from '../_snippets/checkout-application-checkout.go';
+import orderSource from '../_snippets/checkout-domain-order.go';
+import quantitySource from '../_snippets/checkout-domain-quantity.go';
+import discountSource from '../_snippets/checkout-domain-discount.go';
+import portSource from '../_snippets/checkout-domain-repository.go';
+import ordersSource from '../_snippets/checkout-infrastructure-repository.go';
+import receiptsSource from '../_snippets/checkout-infrastructure-receipt.go';
+import fixturesSource from '../_snippets/checkout-internal-demo-fixtures.go';
+import demoSource from '../_snippets/checkout-internal-demo-run.go';
+import domainTests from '../_snippets/checkout-domain-order_test.go';
+import flowTests from '../_snippets/checkout-main_test.go';
+import httpSource from '../_snippets/checkout-transport-http-orders.go';
+import httpTests from '../_snippets/checkout-bootstrap-http_test.go';
+import serverSource from '../_snippets/checkout-bootstrap-server.go';
+import querySource from '../_snippets/checkout-application-query.go';
+import readSource from '../_snippets/checkout-infrastructure-query.go';
+import portsSource from '../_snippets/checkout-application-ports.go';
+import checkoutModuleSource from '../_snippets/checkout-bootstrap-checkout.go';
+import moduleTests from '../_snippets/checkout-bootstrap-module_test.go';
+
+## 先執行，再看資料庫留下什麼
+
+使用 **v0.9.0 原始碼**和專案指定的 Go 1.27.4 工具鏈。從倉庫根目錄執行以下命令。範例模組透過 `replace` 使用本機框架，每次啟動都會建立新的記憶體 SQLite 資料庫，無須 Docker 或外部服務。
+
+先確認倉庫根目錄的 `VERSION` 是 `0.9.0`，且有 `examples/basics/checkout/main.go`。若只有較早版本的原始碼，會找不到這個範例。`examples/basics/go.mod` 中的 `replace github.com/pangolin-framework/pangolin => ../..` 指向目前倉庫原始碼。
+
+預設模式會啟動一個臨時本機 HTTP 伺服器。示範用戶端依序送出三次 POST，每次都再用 GET 查詢，印出結果後伺服器自動停止。
+
+```sh
+cd examples/basics
+go run ./checkout
+```
+
+```text
+O-7 committed status=confirmed version=2 discount=100 due=900 receipts=1
+O-7 already-confirmed status=confirmed version=2 discount=100 due=900 receipts=1
+O-8 receipt-failed status=draft version=1 discount=0 due=0 receipts=0
+```
+
+每行都在[工作單元](../data/unit-of-work.md)結束後重新查詢資料庫。兩張訂單一開始都有相同的明細，狀態是草稿，版本是 1。
+
+- **第一次確認 `O-7`**，根與收據在同一筆交易提交。訂單升到第 2 版，應付 900 元。
+- **再次確認 `O-7`**，根讀到已確認狀態，拒絕變更。沒有新事件，版本和收據數都不變。
+- **確認 `O-8`**，收據寫入後的檢查刻意失敗。訂單和收據一起回滾。`due=0` 表示草稿尚未記錄結帳金額，這張訂單仍須結帳。
+
+## 親手呼叫 HTTP API
+
+留在 `examples/basics`，於第一個終端機啟動常駐模式。它會準備兩張新草稿，等你送出請求。
+
+```sh
+go run ./checkout -serve
+```
+
+預設只監聽 `http://127.0.0.1:18089`。若連接埠已被占用，加上 `-port 0`，並把下方網址換成程式印出的網址。按 Ctrl+C 停止，重新啟動可重設資料。
+
+在第二個終端機依序執行以下命令。Windows PowerShell 可將 `curl` 寫成 `curl.exe`。`demo-clerk` 可查詢及結帳，`demo-reader` 只能查詢。兩者都是公開的本機示範憑證，固定綁定到 `shop` 租戶。
+
+### 1. 查詢草稿並確認訂單
+
+```sh
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-7
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-7/checkout
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-7
+```
+
+第一個 GET 會讀到 `draft` 和第 1 版。POST 只需要路徑上的訂單編號，沒有請求本文。伺服器自行查會員、算折扣，提交成功才回傳 `200 OK`。
+
+```json
+{"orderId":"O-7","status":"confirmed","version":2,"discount":100,"due":900}
+```
+
+最後一個 GET 開啟新的唯讀交易，讀取資料庫中的訂單和收據。`receipts` 只在查詢結果出現。
+
+```json
+{"orderId":"O-7","status":"confirmed","version":2,"discount":100,"due":900,"receipts":1}
+```
+
+### 2. 重複確認與收據回滾
+
+```sh
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-7/checkout
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-8/checkout
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-8
+```
+
+兩個 POST 都回傳 `application/problem+json`。重複確認 `O-7` 時，聚合根拒絕變更，得到 `409 ORDER_ALREADY_CONFIRMED`。`O-8` 先寫入收據，接著處理器故意失敗，得到 `500 RECEIPT_CHECK_FAILED`。以下節錄第二個回應的關鍵欄位。
+
+```json
+{
+  "status": 500,
+  "code": "RECEIPT_CHECK_FAILED",
+  "transactionCode": "UOW_ROLLBACK_ONLY",
+  "outcome": "rolled_back"
+}
+```
+
+`code` 指出失敗原因，`transactionCode` 表示交易當時已無法提交，`outcome` 確認最後完成回滾。完整回應的 `operationId` 可用來追查這次操作。若遇到 `outcome: unknown`，要先對帳，不能假設交易已回滾。最後的 GET 應讀到原來的草稿。
+
+```json
+{"orderId":"O-8","status":"draft","version":1,"discount":0,"due":0,"receipts":0}
+```
+
+### 3. 檢查入口授權
+
+```sh
+curl -i http://127.0.0.1:18089/orders/O-8
+curl -i -X POST -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-8/checkout
+```
+
+未帶有效憑證得到 `401`，唯讀帳號結帳得到 `403`。兩種請求都在進入結帳用例前遭到拒絕。有權操作的店員若傳入請求本文或查詢參數，會得到 `400 INVALID_REQUEST`。查詢範圍內不存在的訂單得到 `404 ORDER_NOT_FOUND`。
+
+訂單編號必須是大寫 `O-` 加 1 至 12 位數字。用 `demo-reader` 查詢 `/orders/abc` 會得到 `400 INVALID_ORDER_ID`，查詢 `/orders/O-9` 則是 `404 ORDER_NOT_FOUND`。另有兩種業務錯誤可在 `respond` 查到。儲存時原版本不符回傳 `409 VERSION_CONFLICT`，領域規則拒絕訂單則回傳 `422 INVALID_ORDER`。
+
+## 先看專案結構
+
+這個教學專案位於 `examples/basics/checkout`，可獨立執行。[完整書店系統](../tutorials/bookstore.md)位於 `examples/bookstore`，另有 PostgreSQL 和背景 Worker。閱讀結帳範例時，先從 `bootstrap/run.go` 看服務如何啟動，再沿 `transport/http/orders.go` 追到 `application/checkout.go` 和 `application/query.go`。業務規則放在 `domain/`，持久化實作放在 `infrastructure/`。
+
+```text
+examples/basics/checkout/
+├── main.go
+├── bootstrap/
+│   ├── checkout.go
+│   ├── module_test.go
+│   ├── run.go
+│   ├── server.go
+│   └── http_test.go
+├── transport/http/
+│   └── orders.go
+├── application/
+│   ├── ports.go
+│   ├── checkout.go
+│   └── query.go
+├── domain/
+│   ├── order.go
+│   ├── quantity.go
+│   ├── discount.go
+│   ├── repository.go
+│   └── order_test.go
+├── infrastructure/
+│   ├── repository.go
+│   ├── query.go
+│   └── receipt.go
+├── internal/demo/
+│   ├── fixtures.go
+│   └── run.go
+└── main_test.go
+```
+
+**為什麼有兩個 `repository.go`？** `domain.OrderRepository` 定義 `Load` 和 `Save`。`CheckoutModule.Configure` 只註冊一次 `infrastructure.NewOrders`。它建立的物件同時滿足寫入端的 `domain.OrderRepository` 和查詢端的 `application.OrderReader`。容器依建構子參數型別選用介面，應用層無須匯入 SQLite。
+
+## 六個角色如何分工
+
+| 概念 | 程式中的角色 | 這次結帳要解決的問題 |
+|---|---|---|
+| [實體](entity.md) | `Line` | 用訂單編號和明細編號識別一筆明細。`O-7` 和 `O-8` 的 `L-1` 是不同明細。 |
+| [值物件](value-objects.md) | `Quantity` | 每筆明細只能買 1 至 99 本，從資料庫讀回時也要驗證。 |
+| [聚合根](aggregate-root.md) | `Order.Confirm` | 檢查整張訂單最多 99 本，計算應付金額，只允許草稿確認一次。 |
+| [領域服務](domain-service.md) | `DiscountPolicy.Quote` | 核對顧客、會員資格和訂單小計，決定能折抵多少。 |
+| [儲存庫](repository.md) | `OrderRepository` | 在目前擁有者範圍載入訂單與明細，以原始版本為條件保存。 |
+| [領域事件](domain-event.md) | `OrderConfirmed` | 將訂單編號、確認版本和應付金額交給收據處理器。 |
+
+## 用 Module 與 DI 組裝結帳 API
+
+先從一個問題讀起。`api.NewHandler` 需要兩個介面，誰把它們交給 Handler？沿著下面兩條路徑看，第一條是啟動時宣告的依賴，第二條是收到請求後的呼叫順序。
+
+```text
+app.Run → HTTPModule ── DependsOn → CheckoutModule
+
+HTTP → Routes → scopedHandler → NewHandler
+                                ├─ POST → Confirmation.Run → Checkout.Run
+                                └─ GET  → Inquiry.Get      → Orders.Get
+```
+
+### 第一步，決定模組公開哪些操作
+
+`CheckoutModule` 負責結帳和查詢。`HTTPModule` 只需要確認訂單與讀取摘要的能力。先看這兩個小介面，就能知道 HTTP 入口能呼叫什麼。
+
+<CodeBlock language="go" title="examples/basics/checkout/application/ports.go">{portsSource}</CodeBlock>
+
+`HTTPModule.DependsOn` 用 `module.Of[CheckoutModule]()` 宣告直接依賴。提供方用 `module.Contract` 指定介面，`module.As` 把建構結果綁到介面，再用 `Export` 允許相依模組取得它。少了直接依賴，即使兩個模組都已載入，HTTP 端仍無法注入這兩個服務。
+
+### 第二步，按生命週期註冊建構子
+
+在 `Configure` 階段只註冊建構子，最後用 `Err()` 回傳註冊錯誤。讀下表時，可以把每一列對回下方程式中的 `Singleton` 或 `Operation`。
+
+| 註冊位置與生命週期 | 提供的物件 | 使用方式 |
+|---|---|---|
+| `checkout` · `Singleton` | SQLite、方言、`Orders`、`Receipts` | 共用連線池。儲存庫從每次呼叫的 context 取得交易。 |
+| `checkout` · `Singleton` | `newBus`、`newWorkUnits`、會員查詢、折扣政策 | 結帳與工作單元共用同一個事件匯流排。每筆交易各自排隊。 |
+| `checkout` · `Operation` | `NewCheckout` → `Confirmation`、`NewOrders` → `Inquiry` | 依建構子參數注入各自需要的服務。 |
+| `checkout-http` · `Singleton` | `api.Authorize` | 共用驗證函式，每次請求重新驗證憑證。 |
+| `checkout-http` · `Operation` | `api.NewHandler` | 同一個操作範圍重用 Handler。下一個請求會取得新實例。 |
+
+<details>
+<summary>結帳模組的完整註冊、事件處理與資源清理</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/checkout.go">{checkoutModuleSource}</CodeBlock>
+
+</details>
+
+`newWorkUnits` 回傳具體型別 `workUnits`，透過嵌入提供 `uow.UnitOfWorkManager`。同樣地，`*local.Bus` 符合 `application.EventQueue`。這些介面只供模組內解決依賴，HTTP 端無法透過 DI 取得私有的儲存庫或 SQLite 連線池。
+
+### 第三步，啟動服務並處理一次請求
+
+1. `main.go` 選擇 `bootstrap.Run` 或 `bootstrap.Serve`。兩者都以 `HTTPModule` 為根呼叫 `app.Run`。容器檢查依賴並建立共用服務後，`CheckoutModule.Start` 準備示範資料，接著 `HTTPModule.Start` 開啟監聽。`OnReady` 才開始自動示範或印出網址。
+2. `Routes` 完成授權與輸入驗證後，`scopedHandler` 用 `rt.OpenScope(ctx)` 建立操作範圍。呼叫 `module.Resolve[*api.Handler](ctx, scope)` 時，容器依序備妥兩個用例並傳給 `api.NewHandler`。
+3. 租戶與資源範圍決定「能存取哪一筆資料」，DI 範圍決定「哪些物件可以重用」，工作單元決定「哪些寫入一起提交」。因此 POST 和 GET 各自開交易，Handler 返回後才由 `scope.Close` 釋放操作資源。
+
+停機時，`WorkGroup` 停止接收新工作並等待進行中的請求，`HTTPModule.Stop` 關閉伺服器，容器再呼叫 `openDatabase` 回傳的清理函式。即使監聽連接埠被占用，已開啟的資料庫仍會釋放。
+
+相關章節有[模組](../fundamentals/modules.md)、[依賴注入](../fundamentals/dependency-injection.mdx)與[啟動和停機](../fundamentals/application-startup.mdx)。
+
+<details>
+<summary>完整入口、HTTP 模組與每次請求的 DI 範圍</summary>
+
+在 `run.go` 找到 `app.Participants(root.work)`，再對照 `server.go` 的 `work.Enter` 和 `defer done()`。這三處讓主程式知道還有哪些請求正在執行。
+
+<CodeBlock language="go" title="examples/basics/checkout/main.go">{entrySource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/run.go">{compositionSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/server.go">{serverSource}</CodeBlock>
+
+</details>
+
+## 從 HTTP 入口追到應用層
+
+**傳輸層（Transport）**的 `Routes` 設定 5 秒期限、擷取 Bearer 憑證，呼叫 `demo.Authorize` 驗證權限並綁定租戶，再檢查路由、訂單編號和請求內容。`NewHandler` 接收兩個應用層介面，`ServeHTTP` 把已授權的 context 傳給對應的用例。
+
+| 請求 | 應用層 | 交易與回應 |
+|---|---|---|
+| `POST /orders/{id}/checkout` | `Checkout.Run` | `CommandResult` 開啟可寫工作單元。訂單與收據一起提交後，傳輸層才將結果轉成 JSON。 |
+| `GET /orders/{id}` | `Orders.Get` | `OrderReader` 在同一筆唯讀交易查詢訂單與收據。傳輸層只回傳畫面需要的欄位。 |
+
+<details>
+<summary>HTTP 路由、授權與錯誤回應</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/transport/http/orders.go">{httpSource}</CodeBlock>
+
+</details>
+
+`respond` 用 `NewProblemError` 補上 HTTP 狀態與公開錯誤碼，保留原始錯誤供 `WriteError` 辨識交易結果。成功回應的 `status` 是訂單狀態字串，Problem Details 的 `status` 則是 HTTP 狀態數字。用戶端應先讀取 HTTP 狀態碼，再選擇要解碼的格式。
+
+## 沿著 Checkout.Run 讀一次
+
+`Checkout.Run` 先用 `manager.Current(ctx)` 檢查是否已有工作單元。若有，就回傳 `uow.ErrBusy`。這讓此入口能等自己的根交易提交後再交回成功結果。追蹤讀寫時，注意回呼內傳給儲存庫與事件佇列的是 `work`。
+
+<CodeBlock language="go" title="examples/basics/checkout/application/checkout.go">{useCaseSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/application/query.go">{querySource}</CodeBlock>
+
+### 1. 重建訂單
+
+`Orders.Load` 用同一個 `work` 讀取根與明細。`OwnerModeScopeAware` 依已綁定的租戶、範圍種類與範圍 ID 限制查詢。建構 `Quantity` 時以 `framework.Check` 驗證數量。若發現 0 本，載入就失敗。
+
+為什麼查 `Page(100, 0)`？每筆至少一本，所以合法訂單最多有 99 筆明細。多讀一筆可以讓根偵測超量，避免只取前 99 筆就結帳。`Load` 返回前會檢查 `rows.Err()` 並關閉游標，後面的儲存操作才能使用同一條連線。
+
+`Orders.Load` 將欄位讀進 `domain.OrderState` 和 `[]domain.Line`，再呼叫 `domain.RestoreOrder`。它保留已儲存的版本，並複製明細切片。`Order.State()` 只傳回一份不含明細的值副本。應用層用它記住顧客和原版本，儲存庫用它取得確認後的金額，兩者都無法直接修改根的私有欄位。
+
+### 2. 決定金額與狀態
+
+`Checkout` 依訂單上的顧客編號取得會員資料。`Order.Confirm` 先檢查草稿、明細與總冊數，按整元計算 `350 × 2 + 300 × 1 = 1,000`。範例限制單價在 1 到 1,000,000 元之間。`Quote` 核對是同一位顧客後，依會員資格回傳折扣。會員失效可按原價結帳，會員資料屬於別人則必須停止。
+
+根檢查折扣範圍，推進版本並回傳 `OrderConfirmed`。到這一步，只有記憶體裡的訂單已確認。
+
+### 3. 保存後再將事件入列
+
+`Save` 用 `BuildOptimisticUpdate` 比對擁有者、訂單編號和原版本 1。若有另一筆交易先更新，影響列數為零，回傳 `framework.ErrVersionConflict`，不執行 `Enqueue`。本例結帳只更新根，明細維持原樣。若另開編輯明細的功能，也要經由根，在同一筆交易推進根版本，結帳才能察覺變更。
+
+`eventdb.Resource` 讓根在提交前處理 `bus` 上的事件。優先序 10 的 `Receipts.Record` 先寫收據，優先序 20 的 `demo.CheckReceipt` 再檢查。檢查失敗時 `CommandResult` 交回錯誤，傳輸層不會把記憶體中已確認的訂單當作成功結果送出。
+
+## 動手測試邊界
+
+留在 `examples/basics` 執行下列命令。`checkout/domain/order_test.go` 直接呼叫領域模型，無須啟動資料庫。
+
+```sh
+go test -v ./checkout/...
+```
+
+| 測試 | 要觀察的結果 |
+|---|---|
+| `threshold` / `below` / `inactive` | 剛好滿千應付 900 元。少買一本 350 元的書，應付 650 元。會員失效時原訂單應付 1,000 元。 |
+| `wrong_customer` | 拒絕確認，維持第 1 版草稿，沒有可入列的事件。 |
+| `99_copies` / `100_copies` | 分別買 98 加 1 本可結帳。改成 99 加 1 本，兩筆數量都合法，根仍會拒絕。 |
+| `TestInvalidQuantity` | 單筆 0 本與 100 本都在建立值物件時被拒絕。 |
+| `TestRestoreKeepsVersionAndOwnsLines` | 從第 7 版重建，修改外部明細後仍按原單價計算折扣，確認後升至第 8 版。 |
+| `TestCheckoutFlow` | `main_test.go` 啟動完整組裝，用記憶體 SQLite 核對三次交易結束後的狀態。 |
+| `TestCheckoutHTTP` | 透過真實 HTTP 請求檢查授權、輸入驗證、重複確認與回滾，並從資料庫核對收據筆數。 |
+| `TestOperationScopeAndVisibility` | 同一範圍內重用 Handler，跨範圍取得不同實例。HTTP 模組無法解析私有的 SQLite 資源與儲存庫。 |
+| `TestMissingModuleEdge` | 缺少直接依賴，在開啟資料庫前就啟動失敗。 |
+| `TestListenerFailureReleasesDatabase` | 連接埠被占用時不進入 Ready，資料庫只關閉一次。 |
+
+## 按層閱讀完整程式
+
+本頁的 Go 程式碼直接取自可執行範例。入口和模組已在組裝步驟展開說明，下方收錄領域模型、資料讀寫、示範資料與測試。
+
+<details>
+<summary>領域模型與儲存庫介面</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/order.go">{orderSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/quantity.go">{quantitySource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/discount.go">{discountSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/repository.go">{portSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>訂單儲存庫與收據寫入</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/repository.go">{ordersSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/receipt.go">{receiptsSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/query.go">{readSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>範例資料、故障模擬與結果核對</summary>
+
+想驗證回滾原因，可暫時將 `internal/demo/fixtures.go` 的 `CheckReceipt` 裡的 `"O-8"` 改為 `"O-9"`，保留其他程式，重跑 `go run ./checkout`。第三行會變成 `committed`、`version=2`、`receipts=1`。跑測試前請還原這一處。
+
+<CodeBlock language="go" title="examples/basics/checkout/internal/demo/fixtures.go">{fixturesSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/internal/demo/run.go">{demoSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>領域、HTTP、模組與 DI 的完整測試</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/order_test.go">{domainTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/main_test.go">{flowTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/http_test.go">{httpTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/module_test.go">{moduleTests}</CodeBlock>
+
+</details>
+
+## 套用到自己的專案
+
+1. 先把整個 `checkout/` 複製到使用相同框架版本的 Go 模組根目錄。若 `go.mod` 宣告 `module example.org/shop`，將所有 Go 檔案（含測試）的 `example.com/pangolin-basics/checkout/` 改為 `example.org/shop/checkout/`。在該模組執行 `go mod tidy`、`go test ./checkout/...` 和 `go run ./checkout`，核對三行輸出。
+2. 在 `HTTPModule.Configure` 換掉 `demo.Authorize`，改由正式的身分驗證、租戶與資源授權建立情境。在 `CheckoutModule.Configure` 換掉 `demo.Member` 和記憶體資料庫建構子。透過部署遷移建表，移除 `CheckoutModule.Start` 的 `demo.Prepare`、固定憑證與 `newBus` 的 `demo.CheckReceipt`，保留交易內的 `Receipts.Record`。
+3. 拒絕重複確認只能保護訂單狀態。若顧客在送出後斷線，需要查回第一次的結果，請加入[命令冪等](../data/idempotency.md)。寄送收據郵件這類無法隨 SQL 回滾的動作，改由 [Outbox](../events/reliable-delivery.md) 在提交後配送。

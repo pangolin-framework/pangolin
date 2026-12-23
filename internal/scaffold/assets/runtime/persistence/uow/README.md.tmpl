@@ -33,3 +33,7 @@ Resource 由 DI 綁定 DatabaseKey，PostgreSQL 以 Pool 身分預設；同根�
 ## 運維與追蹤整合
 
 明確注入 observability context 時，Within 建立 UOW span 與有限 cardinality 的結果／duration Metrics。只記安全錯誤碼，Telemetry 故障不改寫 Commit outcome；未注入時不建立全域 Provider。
+
+## v0.9.0 新增
+
+用 Within(ctx, Options{Propagation: Nested}, fn) 加入可寫交易。成功只合併，局部失敗於確認撤銷後回 ErrNestedRolledBack。先查 RollbackStatus，再判斷預期的業務錯誤。ForceRootRollback 會阻止整筆交易提交。Registry 在 Manager 建立時封存，Register 與 ValueResource 以純函式合併分支增量。MaxNestedDepth 和 MaxNestedCount 預設 8、128。

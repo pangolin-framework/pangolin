@@ -1,27 +1,30 @@
 ---
 title: 內建認證模組總覽
 sidebar_label: 內建認證模組
-description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 內建認證模組（帳號與登入、OIDC、API Key、裝置金鑰），並看懂四個模組如何共用同一條 security/identity.Pipeline。
+description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 五個現役內建認證模組（帳號與登入、OIDC Client、API Key、公鑰挑戰—回應、OIDC Server），並看懂它們如何與 security/identity.Pipeline 及 modules/identity 協作。
 ---
 
-> **你在架構中的位置**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+> **你在架構中的位置**：`HTTP / CLI / S2S / RP 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth | modules/oidcserver ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
 >
 > **前置建議**：先閱讀[可擴充登入與身分驗證](../authentication.md)與[持久化金鑰庫（KeyRing）](../keyring.md)。
 
-:::tip[New in v0.3.0]
-**v0.3.0** 補齊了涵蓋「人、裝置、系統」三類主體的四個開箱即用認證模組。所有模組皆為**可選組裝**，且全面通過 **PostgreSQL 18.7、MySQL 8.4 與 SQLite** 真實三資料庫整合驗證。
+:::tip[New in v0.3.0 – v0.9.0]
+panGOlin 提供五個可選組裝的現役認證模組，涵蓋「人、外部 SSO、系統、裝置、跨應用 OP」情境（`v0.3.0` 起陸續加入，`v0.6.0` 以 `modules/pubkeyauth` 取代已作廢的 `modules/deviceauth`，`v0.9.0` 新增獨立子模組 `modules/oidcserver`）。
 :::
 
 ## 1. 先按「呼叫主體」挑選要啟用的模組
 
-剛導入 panGOlin 時，**不需要**把四個模組一次全裝起來。請先看你的系統會有哪些呼叫端，按需選擇對應章節閱讀與組裝：
+剛導入 panGOlin 時，**不需要**把五個現役模組一次全裝起來。請先看你的系統會有哪些呼叫端，按需選擇對應章節閱讀與組裝：
 
-| 呼叫主體是誰？ | 對應模組 | 核發主體類型 | 資料庫遷移檔 | 完整接入教學 |
+| 呼叫主體是誰？ | 對應模組 | 核發主體／憑證類型 | 資料庫遷移檔 | 完整接入教學 |
 |---|---|---|---|---|
 | **一般人類使用者（密碼 / 瀏覽器 / App）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [帳號與登入（Identity）](accounts.md) |
-| **用 Google / 企業 SSO 登入的使用者** | `modules/identity/oidc`（獨立 Go 子模組） | `PrincipalUser` | `4400002_identity_oidc.sql` | [外部登入（OIDC）](oidc.md) |
+| **用 Google / 企業 SSO 登入的使用者** | `modules/identity/oidc`（獨立 Go 子模組） | `PrincipalUser`（透過 `modules/identity` 核發） | `4400002_identity_oidc.sql` | [外部登入（OIDC Client）](oidc.md) |
 | **外部系統 / CI / 背景排程（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認證](api-keys.md) |
 | **開發者 CLI / Daemon / 桌面端（公鑰挑戰—回應）** | `modules/pubkeyauth`（v0.6.0 新增，取代已作廢的 `modules/deviceauth`） | `PrincipalUser` | `4900001_pubkeyauth.sql` | [公鑰帶外註冊與挑戰—回應認證](pubkey-auth.md) |
+| **跨應用單一登入（由 panGOlin 擔任 OP）** | `modules/oidcserver`（獨立 Go 子模組，`v0.9.0`） | ID Token 與 Access Token（由 `modules/identity` 驗證帳號） | `4940001_oidc_records.sql` | [OIDC Server（登入與授權）](oidcserver.md) |
+
+> **已作廢模組提醒**：`modules/deviceauth` 已於 **v0.6.0** 宣告作廢，僅保留舊版相容（詳見[裝置金鑰登入（已作廢）](device-login.md)），新專案請改用 `modules/pubkeyauth`。
 
 ---
 
@@ -29,7 +32,7 @@ description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 
 
 初學者常擔心：「如果我的服務同時要支援瀏覽器登入、手機 App Bearer JWT、合作夥伴 API Key，還有 CLI 裝置認證，是不是每個 Handler 都要寫四套 `if/else`？」
 
-在 panGOlin 裡完全不需要。所有認證模組都實作同一個標準介面 **`security/identity.Verifier`**，並在 Composition Root 一次掛進 **`security/identity.Pipeline`**：
+在 panGOlin 裡完全不需要。所有 API 端點驗證器都實作同一個標準介面 **`security/identity.Verifier`**，並在 Composition Root 一次掛進 **`security/identity.Pipeline`**（`modules/identity/oidc` 與 `modules/oidcserver` 則皆建立在 `modules/identity` 之上，前者換回 `modules/identity` 憑證，後者對外部 RP 簽發 ID／Access Token）：
 
 ```text
 HTTP 請求進來
@@ -121,3 +124,4 @@ func buildUnifiedAuthPipeline(
 2. **[外部登入（`modules/identity/oidc`）](oidc.md)** — 獨立 Go 子模組安裝、Auth-Code + PKCE、動態加密 Provider、未綁定 `create`/`bind` HTTP 實作與群組角色同步。
 3. **[API Key 認證（`modules/apikey`）](api-keys.md)** — 建立者權限天花板、零停機輪換寬限期、`OnRevoked` 鉤子、到期提醒排程與完整 `Pipeline`／`Authorizer` 串接。
 4. **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`，v0.6.0 新增）](pubkey-auth.md)** — 本機 Ed25519 金鑰對、帶外註冊、RFC 10027 Section 6.1.16 反向確認碼、手動匯入公鑰、三標頭 NUL 分隔 Audience 綁定單次挑戰驗證與雙重證明金鑰輪換（取代已作廢的 [`modules/deviceauth`](device-login.md)）。
+5. **[OIDC Server（`modules/oidcserver`，`v0.9.0`）](oidcserver.md)** — 以既有 `modules/identity` 帳號擔任 OpenID Provider（OP），提供授權碼 + PKCE、Client 註冊、ID／Access Token 簽發、MFA 串接與管理 API（獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0` 安裝）。

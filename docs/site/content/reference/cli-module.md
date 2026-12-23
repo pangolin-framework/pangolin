@@ -1,5 +1,6 @@
 ---
 title: 新增模組：pangolin module add
+sidebar_label: module add（新增模組）
 description: 使用 pangolin module add 新增預設骨架或 --preset service 垂直切片，理解 --depends 轉譯、UserRoot 聚合與建構子注入規則。
 ---
 

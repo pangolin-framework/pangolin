@@ -1,6 +1,7 @@
 ---
 title: Package Samples Overview
-description: Runnable panGOlin sample programs organized by learning stage, with walkthrough notes, commands, and expected outputs.
+sidebar_label: Package Samples
+description: Find the source version, working directory, commands and expected output for each stage of the panGOlin examples.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -8,7 +9,9 @@ import TabItem from '@theme/TabItem';
 
 This page indexes all runnable panGOlin sample programs. Start with the foundational samples that require **no external services**, verify their behavior, and then copy or adapt the patterns into your own project.
 
-> **Get the sample repository**: If you have not downloaded the source yet, run `git clone --branch v0.8.5 https://github.com/pangolin-framework/pangolin.git`. Unless noted otherwise, run Stage 1 samples from `pangolin/examples/basics`:
+**Choose the right source version.** Bookstore checkout requires the **v0.9.0 source** containing `examples/basics/checkout`. With that source, run `cd examples/basics` from the repository root.
+
+For the released **v0.9.0** basics, run `git clone --branch v0.9.0 https://github.com/pangolin-framework/pangolin.git` and enter the sample directory from the parent of the clone.
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -39,13 +42,27 @@ These samples do not require Docker, a database, or any external services and pr
 | DI service registration, defaults, and env override | `go run ./root-greeting` | `Hello, World!` (becomes `Hello, Reader!` with `APP_NAME=Reader`) | [Greeting Application Tutorial](../tutorials/greeting-application.mdx) |
 | Reading config, precedence override, and required validation | `go run ./configuration` | `Application: My App` | [Configuration](../fundamentals/configuration.mdx) |
 | Multi-module typed dependency ordering and reverse shutdown | `go run ./root-lifecycle` | Starts `storage` -> `books`, stops `books` -> `storage` | [Application Startup and Shutdown](../fundamentals/application-startup.mdx) |
+| Explicit module list and manual startup | `go run ./greeting-app` | `Hello, World!` | [Greeting application](../tutorials/greeting-application.mdx) |
+| Inspect host readiness | `go run ./lifecycle` | `ready: true` after both starts, then reverse shutdown | [Application lifecycle](../fundamentals/application-startup.mdx) |
 | Standalone low-level DI container (`di.NewRegistry` / `Seal`) | `go run ./dependency-injection` | `Hello, Alice!` | [Dependency Injection](../fundamentals/dependency-injection.mdx) |
 | Permission evaluation, explicit User deny, and non-authorizing Features | `go run ./authorization` | `read allowed`, `write denied`, `feature enabled: write denied` | [Authorization and Resource Policy](../security/authorization.mdx) |
-| Layered Settings (5–7 layers), quotas, and Scoped Cache | `go run ./platform-services` | 8 verification lines (including tenant cache isolation and version convergence) | [Layered Settings and Features](../platform/settings.mdx) |
+| Setting layers, quotas and tenant cache | `go run ./platform-services` | Eight lines including `Setting layers: [user tenant global config default]` and `Effective quota: 10` | [Settings and features](../platform/settings.mdx) |
 | Creating and deserializing versioned Event Envelopes | `go run ./event-envelope` | Event ID, type, schema version, and book JSON | [Event Format and Design](../events/integration-events.mdx) |
 | OpenTelemetry Trace, JSON Log, and `/livez` / `/readyz` | `go run ./observability` | `Trace correlated: true`, `/livez: 204`, `/readyz: 204` | [Observability and Health](../platform/observability.mdx) |
 
 > **Note**: If `APP_NAME` is set in your terminal environment, the configuration and greeting samples will print that value instead; unset `APP_NAME` to restore the default output shown in the table.
+
+---
+
+## Domain model walkthrough
+
+:::tip[New in v0.9.0]
+
+[Bookstore checkout](../domain/checkout.mdx) connects six domain concepts through real HTTP endpoints. In `examples/basics` on **v0.9.0**, use `go run ./checkout` for an automated checkout and rollback, `go run ./checkout -serve` to try curl, and `go test ./checkout/...` to test the layers.
+
+Read `bootstrap/checkout.go` to see how the checkout module exports `Confirmation` and `Inquiry`. Then follow the HTTP module in `bootstrap/server.go` to see how DI constructs a handler for each request.
+
+:::
 
 ---
 
@@ -82,7 +99,7 @@ For the full source walkthrough and cross-module visibility rules, see **[Depend
 
 ## Stage 3: Real Database and Full-System Samples (Docker Required)
 
-When you are ready to run real PostgreSQL transactions, JWT authentication, RLS multi-tenant isolation, and NATS background events, follow these guides in order:
+These three guides cover the full bookstore, transaction exercises using its database and a separate CLI project tutorial.
 
 1. **[Bookstore Full API and Event Worker](../tutorials/bookstore.md)**
    - Starts isolated PostgreSQL, NATS, and a local demo IdP.

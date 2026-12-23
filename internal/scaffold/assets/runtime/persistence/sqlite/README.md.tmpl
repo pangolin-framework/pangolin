@@ -14,7 +14,9 @@ Repository 必須使用可信 Tenant／完整 Scope 條件及同 owner 複合約
 
 ## RequiresNew 與清理
 
-RequiresNew 使用獨立連線，不是 Savepoint。先完成的子交易不隨父交易回滾；父交易已持有寫鎖時，另一連線的子寫入可因 SQLite 單一 writer 限制失敗。應用需檢查錯誤，不隱式重試或放寬隔離。
+`RequiresNew` 使用獨立連線，已提交的子交易不隨父交易回滾。若同一連線池的祖先已成功執行 `Exec`、`QueryWrite` 或 `QueryRowWrite`，下一個可寫 `RequiresNew` 會在取得連線前以 `UOW_SQLITE_WRITER_CONFLICT` 拒絕。以 `errors.Is(err, uow.ErrSQLiteWriterConflict)` 辨識。子 callback 不會執行，父層可處理錯誤後繼續。父交易只宣告 `ReadWrite` 尚未寫入時，仍允許子交易先完成，需有空閒連線。
+
+此檢查適用於 `Open` 的檔案與 Memory 模式，也適用於 `Wrap`。判斷依據是受控 Executor 的寫入意圖，並未探測 OS 檔案鎖。請將純讀查詢送到 `Query` 或 `QueryRow`。不同 pool、外部程序、並行寫入競爭仍受 SQLite 鎖與 busy timeout 影響。需要共同回滾時請用 `Required`。
 
 Pool 必須容納使用情境需要的獨立連線；記憶體資料庫還需維持其生命週期。組裝端在操作 Drain 後關閉 Pool。Row／Rows 必須完成 Scan／Close 並檢查延遲錯誤。
 

@@ -30,7 +30,7 @@ class ContractChecks(unittest.TestCase):
     def test_all_named_plans_and_fixture_references(self):
         self.assertEqual(
             contracts.check_data(ROOT),
-            {"groups": 104, "named_subtests": 593, "profiles": 3, "fixture_files": 4},
+            {"groups": 104, "named_subtests": 602, "profiles": 3, "fixture_files": 4},
         )
 
     def test_tools_check_verifies_coverpkg_exclusions(self):
@@ -156,7 +156,8 @@ class ContractChecks(unittest.TestCase):
         expensive = (
             'execute(["go", "mod", "verify"], "go-module-verify")',
             'execute([sys.executable, "scripts/templates_verify.py", "compose"',
-            'race = execute(["go", "test"',
+            'for name, argv in integration_race_commands(race_dirs):',
+            'validate_tests(execute(argv, name))',
         )
         for command in expensive:
             with self.subTest(command=command):

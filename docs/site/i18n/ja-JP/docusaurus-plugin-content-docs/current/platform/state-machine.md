@@ -1,5 +1,6 @@
 ---
 title: 宣言的ステートマシン（State Machine）
+sidebar_label: 宣言的ステートマシン
 description: 外部依存ゼロのジェネリックステートマシン：起動時グラフ検証、Mermaid 出力、厳格な UOW／テナント境界、同期・非同期 Guard、権限チェック、イベント、および 3 DB 遷移履歴。
 ---
 

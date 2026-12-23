@@ -15,3 +15,13 @@ Optional API Key authentication, authorization, and lifecycle module (100% Go st
 ## 分頁列表
 
 `ListPage(ctx, authz, ListRequest)` 與 `ListByCreatorPage(ctx, authz, creator, ListRequest)` 回傳 `KeyPage`（`Items`、`Total`、`Limit`、`Offset`、`NextCursor`、`HasMore`），排序固定為 `created_at DESC, id ASC`。`Limit` 預設 `DefaultPageLimit`（50）、上限 `MaxPageLimit`（100）；`Offset` 上限 `MaxPageOffset`，與 `Cursor` 互斥；`Status` 可為 `active`、`expired`、`revoked`，`Mode` 可篩選授權模式。`NextCursor` 綁定目前 scope、creator 與篩選條件，重放到其他租戶、creator 或篩選條件回傳 `ErrInvalid`。`ListByCreatorPage` 查自己免 `apikeys.read`、查他人需要。回傳不含 secret hash。自訂 `Store` 須實作 `ListPage(ctx, target, PageQuery)` 並在資料庫分頁；三庫索引由 `4930001_apikey_list_indexes.sql` 提供。既有 `List`／`ListByCreator` 保留，新程式建議改用分頁 API（[ADR21](../../docs/adr/ADR21-v082-framework-gap-remediation.md)）。
+
+## Attribute a creator-bound action to its owner
+
+Set `Config.CreatorAsPrincipal` to publish the persisted creator as `Result.Principal` for `creator_bound` keys. Independent keys and the default configuration keep the service principal. Use the authenticated pipeline and `Service.NewAuthorizer` with `policy.Require`. The service checks key validity, the original scope, the permission ceiling, and the current creator authority on each protected action. Checking only a user ID loses the credential restrictions.
+
+`identity.DelegatedKey(ctx)` returns the verified key ID and scope. The assurance `apikey:<id>` and reserved audit field `delegated_key_id` identify the credential without its secret. The actor remains unset. Delegated keys cannot issue or rotate keys, impersonate users or act as trusted revalidation workers.
+
+Before enabling creator attribution with SQL auditing, apply both `audit.MigrationsFor` and `audit.ChainMigrationsFor` through `4900002_audit_v060.sql`. The latter adds `extra_properties`. Missing the column causes a mandatory audit write to fail and roll back the operation.
+
+自訂 API key 驗證器必須回傳 `MethodAPIKey`。使用建立者身分時須保留 `Delegation`，即使建立者本身是 service 也一樣。官方未委派金鑰使用 `service` 主體和 `apikey:<id>` 識別碼。自訂驗證器可使用自己的服務名稱。若回傳 `apikey:<id>` assurance，必須與委派的金鑰 ID 一致。`Actor` 保留給管理員代理登入。

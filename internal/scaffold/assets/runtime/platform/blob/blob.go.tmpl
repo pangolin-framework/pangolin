@@ -796,7 +796,9 @@ func (c *Container) overwriteStaged(ctx context.Context, tenantID, scopeKind, sc
 		replacement, err := atomicStore.Replace(ctx, existing, staged, preserveOld, c.registry.now())
 		if err != nil {
 			if sc, active := uow.Current(ctx); active {
-				_ = sc.SetRollbackOnly(err)
+				if markErr := sc.SetRollbackOnly(err); markErr != nil {
+					err = errors.Join(err, markErr)
+				}
 			}
 			return Object{}, err
 		}
@@ -814,7 +816,9 @@ func (c *Container) overwriteStaged(ctx context.Context, tenantID, scopeKind, sc
 	replacement, err := c.Commit(ctx, staged.ID)
 	if err != nil {
 		if sc, active := uow.Current(ctx); active {
-			_ = sc.SetRollbackOnly(err)
+			if markErr := sc.SetRollbackOnly(err); markErr != nil {
+				err = errors.Join(err, markErr)
+			}
 		}
 		cleanupStaged()
 		return Object{}, err

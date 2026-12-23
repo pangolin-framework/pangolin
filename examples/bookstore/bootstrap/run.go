@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +81,11 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 		defer cancel()
 	}
 	values := map[string]string{"database.dsn": os.Getenv("PANGOLIN_DSN"), "jwt.issuer": os.Getenv("PANGOLIN_ISSUER"), "jwt.audience": "pangolin-bookstore", "broker.url": os.Getenv("PANGOLIN_NATS_URL"), "worker.tenants": os.Getenv("PANGOLIN_WORKER_TENANTS")}
+	for key, env := range map[string]string{"uow.max_nested_depth": "PANGOLIN_UOW_MAX_NESTED_DEPTH", "uow.max_nested_count": "PANGOLIN_UOW_MAX_NESTED_COUNT"} {
+		if value, ok := os.LookupEnv(env); ok {
+			values[key] = value
+		}
+	}
 	values["jwt.jwks_url"] = os.Getenv("PANGOLIN_JWKS_URL")
 	if values["jwt.jwks_url"] == "" {
 		values["jwt.jwks_url"] = strings.TrimRight(values["jwt.issuer"], "/") + "/jwks.json"
@@ -103,14 +109,14 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 	if mode == "worker" {
 		participant = &workerParticipant{group, cancelWorker}
 	}
-	defaults := map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4"}
+	defaults := map[string]string{"uow.default_timeout": "5s", "uow.cleanup_timeout": "2s", "uow.hook_timeout": "1s", "uow.max_requires_new_depth": "4", "uow.max_nested_depth": "8", "uow.max_nested_count": "128"}
 	h, e := runtime.New(runtime.Options{DrainTimeout: 15 * time.Second, CleanupTimeout: 5 * time.Second}, []config.Source{{Name: "defaults", Values: defaults}, {Name: "environment", Values: values}}, participant)
 	if e != nil {
 		return e
 	}
 	poolKey := di.NewKey[*pgxpool.Pool]("postgres")
 	brokerKey := di.NewKey[*broker.Broker]("broker")
-	modules := []module.Module{{Name: "database", Version: "0.8.5", Configure: func(b module.Builder) error {
+	modules := []module.Module{{Name: "database", Version: "0.9.0", Configure: func(b module.Builder) error {
 		return b.Provide(di.Provider{Key: poolKey, Lifetime: di.Singleton, Factory: func(ctx context.Context, _ di.Resolver) (any, di.Cleanup, error) {
 			c, e := pgxpool.ParseConfig(values["database.dsn"])
 			if e != nil {
@@ -126,7 +132,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 	}}}
 	errorsChannel := make(chan error, 1)
 	if mode == "api" {
-		modules = append(modules, module.Module{Name: "api", Version: "0.8.5", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.8.5"}}, Start: func(start context.Context, r module.Runtime) error {
+		modules = append(modules, module.Module{Name: "api", Version: "0.9.0", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.9.0"}}, Start: func(start context.Context, r module.Runtime) error {
 			value, e := r.Services().Resolve(start, poolKey)
 			if e != nil {
 				return e
@@ -138,7 +144,11 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 			if _, e = pool.Exec(start, "SELECT id FROM pangolin.books LIMIT 0"); e != nil {
 				return fmt.Errorf("schema compatibility check failed: %w", e)
 			}
-			manager, e := uow.NewManager(&postgres.Resource{Pool: pool}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4})
+			depth, _ := r.Config().Lookup("uow.max_nested_depth")
+			count, _ := r.Config().Lookup("uow.max_nested_count")
+			maxDepth, _ := strconv.Atoi(depth)
+			maxCount, _ := strconv.Atoi(count)
+			manager, e := uow.NewManager(&postgres.Resource{Pool: pool}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, MaxNestedDepth: maxDepth, MaxNestedCount: maxCount})
 			if e != nil {
 				return e
 			}
@@ -171,7 +181,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 		if subject == "" {
 			subject = "pangolin.m1.book_created"
 		}
-		modules = append(modules, module.Module{Name: "broker", Version: "0.8.5", Configure: func(b module.Builder) error {
+		modules = append(modules, module.Module{Name: "broker", Version: "0.9.0", Configure: func(b module.Builder) error {
 			return b.Provide(di.Provider{Key: brokerKey, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
 				client, e := broker.Connect(values["broker.url"], stream, subject)
 				if e != nil {
@@ -180,7 +190,7 @@ func Run(ctx context.Context, mode string, args []string, out io.Writer, decorat
 				return client, func(context.Context) error { client.Close(); return nil }, nil
 			}})
 		}})
-		modules = append(modules, module.Module{Name: "worker", Version: "0.8.5", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.8.5"}, {Name: "broker", VersionConstraint: "=0.8.5"}}, Start: func(start context.Context, r module.Runtime) error {
+		modules = append(modules, module.Module{Name: "worker", Version: "0.9.0", DependsOn: []module.Dependency{{Name: "database", VersionConstraint: "=0.9.0"}, {Name: "broker", VersionConstraint: "=0.9.0"}}, Start: func(start context.Context, r module.Runtime) error {
 			db, e := r.Services().Resolve(start, poolKey)
 			if e != nil {
 				return e

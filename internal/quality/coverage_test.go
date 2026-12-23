@@ -77,3 +77,22 @@ func TestCoverageRejectsMissingOrCorruptEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestCoverageIgnoresZeroStatementNonInventoryMarkerFiles(t *testing.T) {
+	profile := "mode: atomic\nx/p/a.go:1.1,2.1 10 1\nx/empty/marker.go:6.28,6.28 0 0\n"
+	got, err := CountCoverage([]io.Reader{strings.NewReader(profile)}, []string{"x/p/a.go"})
+	if err != nil {
+		t.Fatalf("zero-statement marker file rejected: %v", err)
+	}
+	if got.Overall != (Counts{10, 10}) {
+		t.Fatalf("wrong counts: %+v", got)
+	}
+	if _, exists := got.Packages["x/empty"]; exists {
+		t.Fatalf("empty marker package entered coverage map: %+v", got.Packages)
+	}
+
+	mixed := "mode: atomic\nx/p/a.go:1.1,2.1 10 1\nx/empty/marker.go:6.28,6.28 0 0\nx/empty/marker.go:8.1,9.1 1 1\n"
+	if _, err := CountCoverage([]io.Reader{strings.NewReader(mixed)}, []string{"x/p/a.go"}); err == nil {
+		t.Fatal("unexpected non-zero statement file accepted")
+	}
+}

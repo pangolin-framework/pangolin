@@ -32,6 +32,14 @@ func (staticTenant) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.S
 func (staticTenant) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
 
 func TestIdentityHTTPFlow(t *testing.T) {
+	testHTTPUsernameCase(t, false)
+}
+
+func TestHTTPUsernameCase(t *testing.T) {
+	testHTTPUsernameCase(t, true)
+}
+
+func testHTTPUsernameCase(t *testing.T, exact bool) {
 	ctx := context.Background()
 	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "idhttp.db"), MaxOpen: 2})
 	if err != nil {
@@ -46,13 +54,26 @@ func TestIdentityHTTPFlow(t *testing.T) {
 	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "identity", Directory: "identity"}}); err != nil {
 		t.Fatal(err)
 	}
-	store, _ := iddb.NewStore(res.Pool(), dialect)
+	if exact {
+		o := iddb.UsernameCaseOptions{Uniqueness: modid.UniquenessPerTenant, CaseSensitiveUsername: true}
+		pre, err := iddb.InspectUsernameCase(ctx, res.Pool(), dialect, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = iddb.MigrateUsernameCase(ctx, res.Pool(), dialect, o, pre.Source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := iddb.NewStoreWithUsernameCase(ctx, res.Pool(), dialect, exact)
+	if err != nil {
+		t.Fatal(err)
+	}
 	krStore, _ := keyring.NewMemoryStore()
 	krMgr, _ := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
 		keyring.PurposeJWTSigning: keyring.AlgHS256,
 	}))
 	svc, err := modid.NewService(modid.Config{
-		Store:          store,
+		Store: store, CaseSensitiveUsername: exact,
 		KeyRing:        krMgr,
 		Issuer:         "https://id.test",
 		Audience:       "api",
@@ -75,6 +96,15 @@ func TestIdentityHTTPFlow(t *testing.T) {
 	}
 	var acc modid.Account
 	_ = json.Unmarshal(rec.Body.Bytes(), &acc)
+
+	if exact {
+		req = httptest.NewRequest(http.MethodPost, "/auth/login", bytes.NewBufferString(`{"tenant_id":"t1","identifier":"Bob","password":"Password#1234"}`))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !bytes.Contains(rec.Body.Bytes(), []byte("IDENTITY_INVALID_CREDENTIALS")) {
+			t.Fatalf("case mismatch status=%d", rec.Code)
+		}
+	}
 
 	// Login
 	req = httptest.NewRequest(http.MethodPost, "/auth/login", bytes.NewBufferString(`{"tenant_id":"t1","identifier":"bob","password":"Password#1234"}`))

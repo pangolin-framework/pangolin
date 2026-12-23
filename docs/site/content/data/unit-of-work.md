@@ -1,5 +1,6 @@
 ---
 title: 使用交易與工作單元（Unit of Work）
+sidebar_label: 工作單元（UOW）
 description: 理解 panGOlin 如何透過工作單元管理資料庫交易邊界、巢狀服務呼叫與提交結果，避免手動傳遞 *sql.Tx 帶來的維護風險。
 ---
 
@@ -173,7 +174,7 @@ func (s *Service) CreateIsolatedAudit(ctx context.Context, title string) error {
 
 ---
 
-## 服務呼叫服務：理解交易傳播（`Required` vs `RequiresNew`）
+## 選擇交易傳播模式
 
 真實專案中，Service A 常會呼叫 Service B，而兩邊各自都包了 UOW。這時你需要決定它們的交易關係：
 
@@ -191,7 +192,7 @@ Service A: Command (ReadWrite) ─────────[ 根交易 #1 開始 
 ```
 
 - **子範圍結束時不會提交**：只有最外層的根範圍結束，才會執行唯一的 Commit。
-- **Rollback-only 不可逆**：只要內層失敗（或選項衝突），根交易就會被標記為 rollback-only。**就算外層刻意忽略或捕捉內層錯誤，外層仍不可能把這筆交易提交成功**——這徹底杜絕了「子服務寫壞一半、父服務還硬把它提交」的資料損毀問題。
+- `Required` 的一般業務失敗會標記最近的 `Nested`，沒有時才標記根。選項衝突會讓整筆交易只能回滾。捕捉錯誤無法清除標記。
 - **唯讀子視圖權限縮限**：可寫根交易內呼叫 `Query`（唯讀 Required）是允許的，但該唯讀子視圖內**禁止寫入**，且子回呼結束後，子 `work` context 立即失效（父 `work` 仍可繼續使用）。
 - **不可升級為可寫**：外層是 `ReadOnly` 時，內層如果要求 `ReadWrite` + `Required`，會因為選項衝突直接失敗（`ErrOptionsConflict`）。
 
@@ -266,7 +267,7 @@ application.Command(ctx, s.transactions, func(work context.Context) error {
 })
 ```
 
-**✅ 正確做法**：如果子步驟「失敗可容許且不該影響主交易」，就不要讓它跑在同一個失敗會污染交易的 `Required` 內，應先檢查條件或改用 `RequiresNew` 隔離；若屬於同一個原子業務，則必須誠實 `return err`。
+選用步驟需要隨主交易一起提交時，請用 [Nested 儲存點](nested-uow.md)。只有需要獨立提交時才使用 `RequiresNew`。
 
 ### 地雷 3：在 `OnCompleted` 回呼裡操作資料庫或做不可丟失的副作用
 
@@ -317,7 +318,7 @@ if err != nil {
 |---|---|---|
 | `Mode` | 預設 `AccessDefault`（等效 `ReadOnly`）、`ReadOnly`、`ReadWrite` | 未指定時預設唯讀，防止忘記宣告卻意外寫入。 |
 | `Transaction` | 預設 `TransactionAuto`、`Transactional`、`NonTransactional` | `ReadWrite` 強制開交易；啟用 transaction-local RLS 的 Adapter 連唯讀也自動開交易。`NonTransactional` 僅適用於不依賴 RLS 的唯讀資源，**不支援非交易寫入**。 |
-| `Propagation` | 預設 `Required`、`RequiresNew` | 同一個操作中，兩者皆不可切換 Tenant、Principal 或 ScopeRef。 |
+| `Propagation` | `Required` / `Nested` / `RequiresNew` | 預設 `Required`。三者都保留 Tenant、Principal 和 ScopeRef。 |
 | `Isolation` | 預設 `IsolationDefault`、`ReadCommitted`、`RepeatableRead`、`Serializable` | `Required` 子範圍若明示級別，必須與父交易一致；使用 SQLite 時須於 Manager 明示 `DefaultIsolation: uow.Serializable`。 |
 | `Timeout` | 零值（繼承預設或父剩餘期限）或正值 | 子範圍設定正值**只能縮短**期限，不能延長父操作期限。連線取得、Begin、SQL、完成階段與 Commit 全程受有效 Deadline 控管。 |
 
@@ -329,14 +330,31 @@ if err != nil {
 - `CleanupTimeout`：交易失敗或逾時後，執行 Rollback 與資源清理的獨立有界期限（避免主 context 已取消導致 Rollback 無法執行）。
 - `HookTimeout`：`OnCompleted`／`OnFailed`／`OnDisposed` 每個觀察器的獨立逾時上限；觀察器錯誤或 panic 只會記錄，絕不會把已確認 Commit 的交易改寫成失敗。
 - `MaxRequiresNewDepth`：`RequiresNew` 允許的最大巢狀深度上限，防止無窮遞迴耗盡連線池。
+- `MaxNestedDepth` 預設 8，`MaxNestedCount` 每根預設 128。
 
 ### 3. 重試原則與串流邊界
 
 - **Manager 絕不自動重跑回呼**：只有上層明確判定「已確認回滾（非 `Unknown`）」、「Use Case 可重試」且具備有界退避時，才由外層開啟新的根 UOW 重試整個 Use Case。
 - **HTTP 與串流**：HTTP 寫入端點可搭配共用 `transport/http.Command` 確保「Commit 成功後才回傳 2xx」（它會拒絕加入外層既有 UOW）；SSE／WebSocket 等長連線應針對每次互動呼叫 `StreamOperation` 開啟短 UOW，**切勿用一筆長交易包住整條串流連線**。
-- **目前明確不提供的功能**：非交易業務寫入、Savepoint、Suppress（暫停交易改用無交易）、跨資料庫分散式原子提交、隱式自動重試。完整邊界見[功能相容性](../reference/compatibility.md)。
+- **目前明確不提供的功能**：非交易業務寫入、Suppress（暫停交易改用無交易）、跨資料庫分散式原子提交、隱式自動重試。完整邊界見[功能相容性](../reference/compatibility.md)。
 
 ---
+
+## 將 Ent 加入交易
+
+:::tip[New in v0.9.0]
+以 `persistence/ent.NewDriver(resource.Dialect())` 建立 Ent driver。查詢和寫入都要傳入 Within 的 context。在 UOW 外會得到 `UOW_REQUIRED`。`client.Tx` 加入目前的交易，內層回滾會使根交易無法提交。SQLite 同一連線池的祖先已執行寫入時，可寫 `RequiresNew` 會回傳 `UOW_SQLITE_WRITER_CONFLICT`，需要共同回滾請用 `Required`。
+:::
+
+## 讓選用步驟失敗後仍能結帳
+
+:::tip[New in v0.9.0]
+
+在可寫的 Command 裡把優惠券套用包成 Nested。只有確認已撤銷而且原因是應用程式定義的 ErrCouponExpired，才繼續結帳。範例使用 context、errors 和 persistence/uow。
+
+:::
+
+請看[可編譯的結帳範例與錯誤分支](nested-uow.md)和[訂單價格快照](value-objects.md)。
 
 ## 導入檢查清單與下一步
 

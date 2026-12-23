@@ -1,5 +1,6 @@
 ---
 title: 用 CLI 建立自己的 Bookstore
+sidebar_label: CLI 生成 Bookstore
 description: 使用 pangolin CLI 一鍵生成獨立 Go 專案（支援 tenant-only 與 organization 兩種 Profile），學會新增可執行測試的業務模組、產生 OpenAPI 與執行 doctor 診斷。
 ---
 
@@ -27,8 +28,8 @@ import TabItem from '@theme/TabItem';
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 步驟 1：安裝 pangolin v0.8.5 CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# 步驟 1：安裝 pangolin v0.9.0 CLI（若已安裝可略過）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # 步驟 2：生成獨立專案 bookstore
 pangolin new bookstore --template modular-monolith
@@ -42,8 +43,8 @@ go test ./...
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 步驟 1：安裝 pangolin v0.8.5 CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# 步驟 1：安裝 pangolin v0.9.0 CLI（若已安裝可略過）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # 步驟 2：生成獨立專案 bookstore
 pangolin new bookstore --template modular-monolith
@@ -56,9 +57,9 @@ go test ./...
 </TabItem>
 </Tabs>
 
-預期看到 `Created bookstore profile tenant-only runtime 0.8.5` 與通過的測試結果。接下來的所有指令都在你自己的 **`bookstore`** 目錄執行。
+預期看到 `Created bookstore profile tenant-only runtime 0.9.0` 與通過的測試結果。接下來的所有指令都在你自己的 **`bookstore`** 目錄執行。
 
-> **受管 Runtime Bundle 說明**：`pangolin new` 產生的專案會內附與 CLI 同版（`0.8.5`）的 `framework/` 與 `runtime-manifest.json` 雜湊清單，確保可重現的離線建置與完整性驗證。日後升級時請使用[安全升級工作流](../reference/upgrading.md)（`pangolin upgrade`），切勿只手動替換部分檔案。
+> **受管 Runtime Bundle 說明**：`pangolin new` 產生的專案會內附與 CLI 同版（`0.9.0`）的 `framework/` 與 `runtime-manifest.json` 雜湊清單，確保可重現的離線建置與完整性驗證。日後升級時請使用[安全升級工作流](../reference/upgrading.md)（`pangolin upgrade`），切勿只手動替換部分檔案。
 
 ---
 

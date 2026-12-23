@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -17,14 +19,16 @@ import (
 
 // Config configures the identity Service.
 type Config struct {
-	Store              Store
-	KeyRing            keyring.KeyRing
-	Encryptor          keyring.EnvelopeEncryptor
-	Issuer             string
-	Audience           string
-	Uniqueness         UniquenessMode
-	AllowOptionalEmail bool
-	RequireApproval    bool
+	Store      Store
+	KeyRing    keyring.KeyRing
+	Encryptor  keyring.EnvelopeEncryptor
+	Issuer     string
+	Audience   string
+	Uniqueness UniquenessMode
+	// CaseSensitiveUsername must match the Store. It never changes email lookup.
+	CaseSensitiveUsername bool
+	AllowOptionalEmail    bool
+	RequireApproval       bool
 	// RequireTOTP optionally enforces TOTP for a tenant (returns true when MFA is mandatory).
 	RequireTOTP func(ctx context.Context, tenantID string) bool
 	AccessTTL   time.Duration
@@ -91,6 +95,7 @@ type AuthTokens struct {
 // Service implements account lifecycle, login, session & refresh rotation,
 // instant suspension, TOTP 2FA, approval queue, impersonation, and security events.
 type Service struct {
+	mfa       MFAProvider
 	cfg       StoreConfig
 	jwt       *authn.KeyRingJWT
 	dummyHash string
@@ -106,8 +111,13 @@ type StoreConfig struct {
 
 // NewService validates cfg and constructs an identity Service.
 func NewService(cfg Config) (*Service, error) {
-	if cfg.Store == nil || cfg.KeyRing == nil || strings.TrimSpace(cfg.Issuer) == "" || strings.TrimSpace(cfg.Audience) == "" {
+	storeValue := reflect.ValueOf(cfg.Store)
+	if !storeValue.IsValid() || (storeValue.Kind() == reflect.Pointer && storeValue.IsNil()) || cfg.KeyRing == nil || strings.TrimSpace(cfg.Issuer) == "" || strings.TrimSpace(cfg.Audience) == "" {
 		return nil, fmt.Errorf("%w: store, keyring, issuer, and audience are required", ErrInvalid)
+	}
+	provider, supportsCase := cfg.Store.(UsernameCaseProvider)
+	if (supportsCase && provider.CaseSensitiveUsername()) != cfg.CaseSensitiveUsername {
+		return nil, ErrUsernamePolicyMismatch
 	}
 	if cfg.Uniqueness == "" {
 		cfg.Uniqueness = UniquenessPerTenant
@@ -387,7 +397,7 @@ func validateEmailAndUsername(rawEmail, rawUsername string, allowOptionalEmail b
 			return "", "", fmt.Errorf("%w: invalid email", ErrInvalid)
 		}
 		username := strings.TrimSpace(rawUsername)
-		if username == "" || len(username) > 255 || strings.ContainsAny(username, "\r\n") || strings.Contains(username, "@") {
+		if !names.Valid(username) || strings.Contains(username, "@") {
 			return "", "", fmt.Errorf("%w: invalid username", ErrInvalid)
 		}
 		return "", username, nil
@@ -400,7 +410,7 @@ func validateEmailAndUsername(rawEmail, rawUsername string, allowOptionalEmail b
 	if username == "" {
 		username = email
 	}
-	if len(username) > 255 || strings.ContainsAny(username, "\r\n") {
+	if !names.Valid(username) {
 		return "", "", fmt.Errorf("%w: invalid username", ErrInvalid)
 	}
 	if strings.Contains(username, "@") && !strings.EqualFold(username, email) {
@@ -454,12 +464,27 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (Account, e
 // Login verifies credentials (and TOTP/recovery code if enabled) and issues a
 // short-lived Access JWT, stateful Session, and Opaque Refresh Token family.
 func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, error) {
+	acc, err := s.authenticatePassword(ctx, req)
+	if err != nil {
+		return AuthTokens{}, err
+	}
+	required, err := s.MFARequired(ctx, acc)
+	if err != nil {
+		return AuthTokens{}, err
+	}
+	if !required {
+		return s.issueSessionAndTokens(ctx, acc, []string{"pwd"}, false, req.ClientIP, req.UserAgent)
+	}
+	return s.finishMFA(ctx, acc, MFARequest{Code: req.TOTPCode, RecoveryCode: req.RecoveryCode, ClientIP: req.ClientIP, UserAgent: req.UserAgent}, nil)
+}
+
+func (s *Service) authenticatePassword(ctx context.Context, req LoginRequest) (Account, error) {
 	if ctx == nil || strings.TrimSpace(req.Identifier) == "" || req.Password == "" {
-		return AuthTokens{}, ErrInvalidCredentials
+		return Account{}, ErrInvalidCredentials
 	}
 	lookupTenant := strings.TrimSpace(req.TenantID)
 	if s.cfg.Uniqueness != UniquenessGlobal && lookupTenant == "" {
-		return AuthTokens{}, ErrInvalidCredentials
+		return Account{}, ErrInvalidCredentials
 	}
 
 	acc, err := s.cfg.Store.FindAccountByIdentifier(ctx, lookupTenant, req.Identifier)
@@ -467,80 +492,94 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokens, erro
 		if len(req.Password) <= maxPasswordBytes {
 			_, _ = VerifyPassword(req.Password, s.dummyHash)
 		}
-		return AuthTokens{}, ErrInvalidCredentials
+		return Account{}, ErrInvalidCredentials
 	}
 	if lookupTenant != "" && acc.TenantID != lookupTenant {
 		if len(req.Password) <= maxPasswordBytes {
 			_, _ = VerifyPassword(req.Password, s.dummyHash)
 		}
-		return AuthTokens{}, ErrInvalidCredentials
+		return Account{}, ErrInvalidCredentials
 	}
 	if acc.PasswordHash == "" {
 		if len(req.Password) <= maxPasswordBytes {
 			_, _ = VerifyPassword(req.Password, s.dummyHash)
 		}
 		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_password")
-		return AuthTokens{}, ErrInvalidCredentials
+		return Account{}, ErrInvalidCredentials
 	}
 	ok, err := VerifyPassword(req.Password, acc.PasswordHash)
 	if err != nil || !ok {
 		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_password")
-		return AuthTokens{}, ErrInvalidCredentials
+		return Account{}, ErrInvalidCredentials
 	}
 	switch acc.State {
 	case StatePending:
 		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.blocked", req.ClientIP, "account_pending")
-		return AuthTokens{}, ErrAccountPending
+		return Account{}, ErrAccountPending
 	case StateSuspended, StateRejected:
 		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.blocked", req.ClientIP, string(acc.State))
-		return AuthTokens{}, ErrAccountSuspended
+		return Account{}, ErrAccountSuspended
 	}
 
-	amr := []string{"pwd"}
-	mfaVerified := false
-	totpRequired := acc.TOTPEnabled
-	if !totpRequired && s.cfg.RequireTOTP != nil && s.cfg.RequireTOTP(ctx, acc.TenantID) {
-		totpRequired = true
-	}
-	if totpRequired {
-		if !acc.TOTPEnabled {
-			return AuthTokens{}, ErrTOTPRequired
-		}
-		if req.TOTPCode == "" && req.RecoveryCode == "" {
-			s.recordEvent(ctx, acc.TenantID, acc.ID, "login.totp_required", req.ClientIP, "")
-			return AuthTokens{}, ErrTOTPRequired
-		}
-		if req.TOTPCode != "" {
-			secret, err := s.openTOTPSecret(ctx, acc, acc.TOTPSecretEnc)
-			if err != nil {
-				return AuthTokens{}, ErrInvalidTOTP
-			}
-			valid, step := VerifyTOTPCode(secret, req.TOTPCode, s.now(), acc.LastTOTPStep)
-			if !valid {
-				s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_totp")
-				return AuthTokens{}, ErrInvalidTOTP
-			}
-			if err := s.cfg.Store.UpdateLastTOTPStep(ctx, acc.TenantID, acc.ID, step); err != nil {
-				if errors.Is(err, ErrInvalidTOTP) {
-					s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "totp_replay")
-					return AuthTokens{}, ErrInvalidTOTP
-				}
-				return AuthTokens{}, err
-			}
-			amr = append(amr, "totp")
-			mfaVerified = true
-		} else {
-			consumed, err := s.cfg.Store.ConsumeRecoveryCode(ctx, acc.TenantID, acc.ID, hashOpaqueToken(normalizeRecoveryCode(req.RecoveryCode)), s.now())
-			if err != nil || !consumed {
-				s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_recovery_code")
-				return AuthTokens{}, ErrInvalidTOTP
-			}
-			amr = append(amr, "recovery")
-			mfaVerified = true
-		}
-	}
+	return acc, nil
+}
 
-	return s.issueSessionAndTokens(ctx, acc, amr, mfaVerified, req.ClientIP, req.UserAgent)
+func (s *Service) finishMFA(ctx context.Context, acc Account, req MFARequest, consume func() error) (AuthTokens, error) {
+	if s.mfa == nil && !acc.TOTPEnabled {
+		return AuthTokens{}, ErrTOTPRequired
+	}
+	if req.Code == "" && req.RecoveryCode == "" {
+		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.totp_required", req.ClientIP, "")
+		return AuthTokens{}, ErrTOTPRequired
+	}
+	var method string
+	var err error
+	if s.mfa != nil {
+		method, err = s.mfa.Verify(ctx, subjectOf(acc), MFAProof{Code: req.Code, RecoveryCode: req.RecoveryCode})
+	} else {
+		method, err = s.verifyTOTP(ctx, acc, req)
+	}
+	if err != nil {
+		return AuthTokens{}, err
+	}
+	if method == "" {
+		return AuthTokens{}, ErrInvalidCredentials
+	}
+	amr := []string{"pwd", method}
+	if consume != nil {
+		if err := consume(); err != nil {
+			return AuthTokens{}, err
+		}
+	}
+	return s.issueSessionAndTokens(ctx, acc, amr, true, req.ClientIP, req.UserAgent)
+}
+
+func (s *Service) verifyTOTP(ctx context.Context, acc Account, req MFARequest) (string, error) {
+	if req.Code != "" {
+		secret, err := s.openTOTPSecret(ctx, acc, acc.TOTPSecretEnc)
+		if err != nil {
+			return "", ErrInvalidTOTP
+		}
+		valid, step := VerifyTOTPCode(secret, req.Code, s.now(), acc.LastTOTPStep)
+		if !valid {
+			s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_totp")
+			return "", ErrInvalidTOTP
+		}
+		if err := s.cfg.Store.UpdateLastTOTPStep(ctx, acc.TenantID, acc.ID, step); err != nil {
+			if errors.Is(err, ErrInvalidTOTP) {
+				s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "totp_replay")
+				return "", ErrInvalidTOTP
+			}
+			return "", err
+		}
+		return "totp", nil
+	}
+	consumed, err := s.cfg.Store.ConsumeRecoveryCode(ctx, acc.TenantID, acc.ID, hashOpaqueToken(normalizeRecoveryCode(req.RecoveryCode)), s.now())
+	if err != nil || !consumed {
+		s.recordEvent(ctx, acc.TenantID, acc.ID, "login.failed", req.ClientIP, "invalid_recovery_code")
+		return "", ErrInvalidTOTP
+	}
+	return "recovery", nil
 }
 
 func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []string, mfaVerified bool, clientIP, userAgent string) (AuthTokens, error) {
@@ -567,10 +606,6 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		CreatedAt:       now,
 		LastSeenAt:      now,
 	}
-	if err := s.cfg.Store.CreateSession(ctx, sess); err != nil {
-		return AuthTokens{}, err
-	}
-
 	familyID, err := generateID("fam")
 	if err != nil {
 		return AuthTokens{}, err
@@ -594,10 +629,8 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		ExpiresAt:       now.Add(ttl.RefreshTTL),
 		CreatedAt:       now,
 	}
-	if err := s.cfg.Store.CreateRefreshToken(ctx, rt); err != nil {
-		return AuthTokens{}, err
-	}
 
+	// Finish all fallible token generation before opening the store transaction.
 	accessExp := now.Add(ttl.AccessTTL)
 	accessJWT, err := s.jwt.Sign(ctx, authn.TokenClaims{
 		Subject:         acc.ID,
@@ -609,6 +642,9 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		ExpiresAt:       accessExp.Unix(),
 	})
 	if err != nil {
+		return AuthTokens{}, err
+	}
+	if err := s.cfg.Store.CreateSessionWithRefreshToken(ctx, sess, rt); err != nil {
 		return AuthTokens{}, err
 	}
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "login.succeeded", clientIP, sess.ID)
@@ -831,7 +867,7 @@ func (s *Service) DeleteAccount(ctx context.Context, authz policy.Authorizer, ac
 	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return err
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return secid.ErrImpersonationDenied
 	}
 	if strings.TrimSpace(accountID) == "" {
@@ -863,7 +899,7 @@ func (s *Service) ResetPassword(ctx context.Context, authz policy.Authorizer, ac
 	if err := policy.Require(ctx, authz, s.permAccountsManage(), nil); err != nil {
 		return Account{}, err
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return Account{}, secid.ErrImpersonationDenied
 	}
 	b, _ := scope.Current(ctx)
@@ -1150,7 +1186,7 @@ func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targ
 	if err := policy.Require(ctx, authz, s.permImpersonate(), nil); err != nil {
 		return "", err
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return "", secid.ErrImpersonationDenied
 	}
 	b, _ := scope.Current(ctx)
@@ -1305,4 +1341,15 @@ func (s *Service) recordEvent(ctx context.Context, tenantID, accountID, kind, cl
 		Details:   details,
 		CreatedAt: s.now(),
 	})
+}
+
+// ImportIdentifiers validates the same identifiers as registration and
+// derives the exact deployment lookup key for duplicate detection.
+func ImportIdentifiers(store Store, email, name string, optional bool) (string, string, string, error) {
+	e, n, err := validateEmailAndUsername(email, name, optional)
+	if err != nil {
+		return "", "", "", err
+	}
+	provider, ok := store.(UsernameCaseProvider)
+	return e, n, names.Key(n, ok && provider.CaseSensitiveUsername()), nil
 }

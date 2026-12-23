@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -41,11 +42,14 @@ type ResourceResolver interface {
 }
 
 type manager struct {
-	resource Resource
-	resolver ResourceResolver
-	defaults DefaultOptions
-	key      string
-	rls      bool
+	pending             []func(context.Context) error
+	maxNested, maxCount int
+	bindings            []func(context.Context) context.Context
+	resource            Resource
+	resolver            ResourceResolver
+	defaults            DefaultOptions
+	key                 string
+	rls                 bool
 }
 
 var (
@@ -55,6 +59,15 @@ var (
 )
 
 type operation struct {
+	controlSQL         func(context.Context, string) error
+	duplicate          func(error) bool
+	leaf               *view
+	sealed, uncertain  bool
+	joined             int
+	bindingPhase       bool
+	top                *branch
+	seq                int
+	parts              []factory
 	mu                 sync.Mutex
 	id                 string
 	owner              *manager
@@ -67,9 +80,13 @@ type operation struct {
 	hooks              [3][]func(context.Context, Completion) error
 }
 type view struct {
-	root    *operation
-	options EffectiveOptions
-	active  bool
+	parent     *view
+	completion bool
+	frame      *branch
+	control    bool
+	root       *operation
+	options    EffectiveOptions
+	active     bool
 }
 
 // AttachSlot registers a UOW-scoped ambient variable (such as a database
@@ -125,10 +142,10 @@ func isCompleting(ctx context.Context, r *operation) bool {
 
 // NewManager validates mandatory limits before any operation can start.
 func NewManager(resource Resource, defaults DefaultOptions) (UnitOfWorkManager, error) {
-	if resource == nil || defaults.DefaultTimeout <= 0 || defaults.CleanupTimeout <= 0 || defaults.HookTimeout <= 0 || defaults.MaxRequiresNewDepth <= 0 || defaults.DefaultIsolation > Serializable {
+	if resource == nil || defaults.DefaultTimeout <= 0 || defaults.CleanupTimeout <= 0 || defaults.HookTimeout <= 0 || defaults.MaxNestedDepth < 0 || defaults.MaxNestedCount < 0 || defaults.MaxRequiresNewDepth <= 0 || defaults.DefaultIsolation > Serializable {
 		return nil, fail(ErrOptionsInvalid, "", NotStarted, nil)
 	}
-	m := &manager{resource: resource, defaults: defaults, key: "resource:" + rand.Text(), rls: true}
+	m := &manager{maxNested: limit(defaults.MaxNestedDepth, 8), maxCount: limit(defaults.MaxNestedCount, 128), resource: resource, defaults: defaults, key: "resource:" + rand.Text(), rls: true}
 	if rr, ok := resource.(ResourceResolver); ok {
 		m.resolver = rr
 	}
@@ -147,10 +164,10 @@ func NewManager(resource Resource, defaults DefaultOptions) (UnitOfWorkManager, 
 // NewRoutingManager constructs a UnitOfWorkManager that resolves one Resource
 // per root UOW via resolver (such as persistence/tenantdb.TenantResourceRouter).
 func NewRoutingManager(resolver ResourceResolver, defaults DefaultOptions) (UnitOfWorkManager, error) {
-	if resolver == nil || defaults.DefaultTimeout <= 0 || defaults.CleanupTimeout <= 0 || defaults.HookTimeout <= 0 || defaults.MaxRequiresNewDepth <= 0 || defaults.DefaultIsolation > Serializable {
+	if resolver == nil || defaults.DefaultTimeout <= 0 || defaults.CleanupTimeout <= 0 || defaults.HookTimeout <= 0 || defaults.MaxNestedDepth < 0 || defaults.MaxNestedCount < 0 || defaults.MaxRequiresNewDepth <= 0 || defaults.DefaultIsolation > Serializable {
 		return nil, fail(ErrOptionsInvalid, "", NotStarted, nil)
 	}
-	return &manager{resolver: resolver, defaults: defaults, key: "routing:" + rand.Text(), rls: true}, nil
+	return &manager{maxNested: limit(defaults.MaxNestedDepth, 8), maxCount: limit(defaults.MaxNestedCount, 128), resolver: resolver, defaults: defaults, key: "routing:" + rand.Text(), rls: true}, nil
 }
 func currentView(ctx context.Context) *view {
 	v, _ := scopeVar.Current(ctx)
@@ -165,7 +182,7 @@ func Current(ctx context.Context) (Scope, bool) {
 	}
 	v.root.mu.Lock()
 	defer v.root.mu.Unlock()
-	if !v.active || !v.root.active || (v.root.completing && !isCompleting(ctx, v.root)) {
+	if !v.live() || (v.root.completing && !isCompleting(ctx, v.root)) {
 		return nil, false
 	}
 	return v, true
@@ -199,8 +216,11 @@ func Check(ctx context.Context, write bool) error {
 		}
 		return fail(code, r.id, NotStarted, cause)
 	}
-	if !v.active || !r.active {
+	if !v.live() {
 		return reject(ErrClosed, nil, false)
+	}
+	if e := v.guardLocked(); e != nil {
+		return e
 	}
 	if r.completing && !isCompleting(ctx, r) {
 		return reject(ErrBusy, nil, true)
@@ -224,7 +244,7 @@ func Check(ctx context.Context, write bool) error {
 	return nil
 }
 func valid(o Options) bool {
-	return o.Timeout >= 0 && o.Mode <= ReadWrite && o.Transaction <= NonTransactional && o.Propagation <= RequiresNew && o.Isolation <= Serializable
+	return o.Timeout >= 0 && o.Mode <= ReadWrite && o.Transaction <= NonTransactional && o.Propagation <= Nested && o.Isolation <= Serializable
 }
 func (m *manager) Within(ctx context.Context, o Options, callback func(context.Context) error) (err error) {
 	if ctx != nil {
@@ -244,7 +264,7 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		id := ""
 		if p != nil {
 			id = p.root.id
-			if o.Propagation == Required {
+			if o.Propagation != RequiresNew {
 				markRollback(p, errors.Join(code, cause))
 			}
 		}
@@ -259,11 +279,16 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	}
 	if p != nil {
 		p.root.mu.Lock()
-		active := p.active && p.root.active
+		active := p.live()
 		completing := p.root.completing
+		blocked := p.root.rollback
+
 		p.root.mu.Unlock()
 		if !active {
 			return reject(ErrClosed, nil)
+		}
+		if blocked != nil {
+			return &RootRollbackOnlyError{p.root.id, blocked}
 		}
 		if completing && !(completionJoin && o.Propagation == Required) {
 			return reject(ErrBusy, nil)
@@ -271,13 +296,16 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		if e := bindingError(b, p.root.binding); e != nil {
 			return reject(e, nil)
 		}
-		if o.Propagation == Required {
+		if o.Propagation != RequiresNew {
 			return m.join(ctx, p, o, callback)
 		}
-		if p.root.depth >= m.defaults.MaxRequiresNewDepth {
+		if p.root.depth >= p.root.owner.defaults.MaxRequiresNewDepth {
 			return reject(ErrDepthExceeded, nil)
 		}
 	} else {
+		if o.Propagation == Nested {
+			return reject(ErrRequired, nil)
+		}
 		admitted, admissionErr := scope.Admit(ctx)
 		if admissionErr != nil {
 			return reject(admissionErr, admissionErr)
@@ -350,20 +378,32 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	if p != nil {
 		r.depth = p.root.depth + 1
 	}
-	v := &view{r, effective, true}
+	v := &view{root: r, options: effective, active: true}
+	r.leaf = v
 	// Isolate the new root from any parent resource slots (executors, event
 	// queues) and completion markers before Begin installs its own slots.
 	// Parent contexts are immutable and remain completely unaffected.
 	work = clearSlots(work)
 	work = completingVar.Clear(work)
 	work = scopeVar.With(work, v)
+
+	r.bindingPhase = true
+	for _, attach := range m.bindings {
+		work = attach(work)
+	}
 	work, tx, beginErr := activeRes.Begin(work, effective)
+	r.mu.Lock()
+	r.bindingPhase = false
+	r.mu.Unlock()
 	if beginErr != nil {
 		if !isNilTransaction(tx) {
 			cleanupAbandonedTx(ctx, tx, effective.Transactional, m.defaults.CleanupTimeout)
 		}
 		r.active = false
 		v.active = false
+		if errors.Is(beginErr, ErrSQLiteWriterConflict) {
+			return fail(ErrSQLiteWriterConflict, id, NotStarted, beginErr)
+		}
 		return fail(errors.New("UOW_BEGIN_FAILED"), id, NotStarted, beginErr)
 	}
 	if work == nil || isNilTransaction(tx) {
@@ -373,6 +413,10 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		r.active = false
 		v.active = false
 		return fail(ErrOptionsInvalid, id, NotStarted, errors.New("invalid resource result"))
+	}
+	if ctl := savepoint.From(work); ctl.Duplicate != nil && ctl.Execute != nil {
+		r.controlSQL, r.duplicate = ctl.Execute, ctl.Duplicate
+		work = savepoint.With(work, savepoint.Control{})
 	}
 	handedOff = true
 	if flusher, ok := tx.(interface{ Flush(context.Context) error }); ok {
@@ -413,12 +457,38 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		r.mu.Lock()
 		r.active = false
 		v.active = false
+		if r.top != nil {
+			// Collect already registered hooks for a child that outlived its root.
+			var stack []*branch
+			for b := r.top; b != nil; b = b.outer {
+				stack = append(stack, b)
+			}
+			for j := len(stack) - 1; j >= 0; j-- {
+				b := stack[j]
+				for k := 1; k < 3; k++ {
+					r.hooks[k] = append(r.hooks[k], b.hooks[k]...)
+					b.hooks[k] = nil
+				}
+			}
+		}
+		if r.uncertain && outcome != Committed {
+			outcome = Unknown
+		}
 		hooks := r.hooks
+		clean := r.rollback == nil
 		r.mu.Unlock()
 		if err != nil {
 			code := errorCode(err)
 			if errors.Is(err, ErrRollbackOnly) {
 				code = ErrRollbackOnly
+			}
+
+			if outcome == RolledBack {
+				if !clean {
+					code = ErrRollbackOnly
+				} else if errors.Is(err, ErrCommitUnknown) || errors.Is(err, ErrRollbackOnly) {
+					code = errors.New("UOW_ROLLED_BACK")
+				}
 			}
 			if outcome == Unknown {
 				if commitAttempted {
@@ -443,7 +513,32 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 			panic(panicValue)
 		}
 	}()
-	if err = callback(work); err != nil {
+	if p != nil {
+		p.root.mu.Lock()
+		stopped := p.root.rollback
+		open := p.active && p.root.active && !p.root.completing && p.live()
+		p.root.mu.Unlock()
+		if stopped != nil {
+			return &RootRollbackOnlyError{p.root.id, stopped}
+		}
+		if !open {
+			return ErrClosed
+		}
+	}
+	if e := work.Err(); e != nil {
+		return e
+	}
+	err = callback(work)
+	r.mu.Lock()
+	r.completing = true
+	if r.top != nil || r.joined != 0 {
+		r.rollback = errors.Join(r.rollback, ErrBusy)
+	}
+	if err != nil && r.rollback != nil {
+		err = errors.Join(err, ErrRollbackOnly, r.rollback)
+	}
+	r.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	if err = work.Err(); err != nil {
@@ -458,8 +553,8 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	}
 	// Only this private completion context can use the executor while completing.
 	completionContext := completingVar.With(work, r)
-	if r.flush != nil {
-		if err = r.flush(completionContext); err != nil {
+	if r.flush != nil || len(m.pending) > 0 {
+		if err = m.flushWork(completionContext, r.flush); err != nil {
 			return err
 		}
 	}
@@ -468,12 +563,22 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 			return err
 		}
 	}
+	// Local handlers may have staged new writes during BeforeCommit.
+	if len(m.pending) > 0 && effective.Mode == ReadWrite {
+		if err = m.flushWork(completionContext, nil); err != nil {
+			return Fail(completionContext, err)
+		}
+	}
 	if f, ok := tx.(interface{ Prepare(context.Context) error }); ok {
 		if err = f.Prepare(completionContext); err != nil {
 			return err
 		}
 	}
 	r.mu.Lock()
+	r.sealed = true
+	if r.leaf != v || r.joined != 0 || r.top != nil {
+		r.rollback = errors.Join(r.rollback, ErrBusy)
+	}
 	rollback = r.rollback
 	r.mu.Unlock()
 	if rollback != nil {
@@ -541,25 +646,69 @@ func (m *manager) join(ctx context.Context, p *view, o Options, callback func(co
 		child, stop = context.WithTimeout(child, o.Timeout)
 		defer stop()
 	}
-	v := &view{root: p.root, options: p.options, active: true}
+	if o.Propagation == Nested {
+		if mode != ReadWrite || !p.options.Transactional {
+			return conflict(ErrOptionsConflict)
+		}
+		if p.root.controlSQL == nil {
+			return conflict(ErrNestedUnsupported)
+		}
+		return nested(child, p.root.controlSQL, p.root.duplicate, callback)
+	}
+	v := &view{parent: p, completion: isCompleting(ctx, p.root), root: p.root, frame: p.frame, options: p.options, active: true}
 	v.options.Mode = mode
 	v.options.Deadline, _ = child.Deadline()
+	p.root.mu.Lock()
+	if !p.active || !p.root.active || p.root.completing && !isCompleting(ctx, p.root) {
+		p.root.mu.Unlock()
+		return ErrClosed
+	}
+	if e := p.guardLocked(); e != nil {
+		p.root.mu.Unlock()
+		return e
+	}
+	p.root.leaf = v
+	if v.frame == nil {
+		p.root.joined++
+	} else {
+		v.frame.joined++
+	}
+	p.root.mu.Unlock()
 	child = scopeVar.With(child, v)
 	defer func() {
 		pv := recover()
 		p.root.mu.Lock()
+		if p.root.leaf != v && p.root.active {
+			p.root.rollback = errors.Join(p.root.rollback, ErrBusy)
+			err = errors.Join(err, ErrBusy)
+		}
+		if p.root.leaf == v {
+			p.root.leaf = p
+		}
+		if v.frame != nil {
+			v.frame.joined--
+		} else {
+			p.root.joined--
+		}
 		v.active = false
 		if pv != nil {
 			p.root.rollback = errors.Join(p.root.rollback, errors.New("Required callback panic"))
 		}
 		if err != nil {
-			p.root.rollback = errors.Join(p.root.rollback, err)
+			if child.Err() != nil {
+				p.root.rollback = errors.Join(p.root.rollback, err)
+			} else {
+				v.markNearest(err)
+			}
 		}
 		p.root.mu.Unlock()
 		if pv != nil {
 			panic(pv)
 		}
 	}()
+	if child.Err() != nil {
+		return child.Err()
+	}
 	err = callback(child)
 	if err == nil {
 		err = child.Err()
@@ -574,7 +723,13 @@ func (m *manager) observe(f func(context.Context, Completion) error, c Completio
 			slog.Error("UOW observer panicked", "operation_id", c.OperationID, "outcome", c.Outcome)
 		}
 	}()
-	if err := f(ctx, c); err != nil {
+	// Callbacks share ordered application state. A deadline requests cooperative
+	// cancellation, it cannot safely authorize a concurrent successor.
+	err := f(ctx, c)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
 		slog.Error("UOW observer failed", "operation_id", c.OperationID, "outcome", c.Outcome)
 	}
 }
@@ -593,25 +748,36 @@ func (v *view) SaveChanges(ctx context.Context) error {
 	if rollback != nil {
 		return fail(ErrRollbackOnly, v.root.id, NotStarted, rollback)
 	}
-	if flush != nil {
-		return Fail(ctx, flush(ctx))
-	}
-	return nil
+	return Fail(ctx, v.root.owner.flushWork(ctx, flush))
 }
 func (v *view) SetRollbackOnly(cause error) error {
 	r := v.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !v.active || !r.active {
+	if !v.live() {
 		return fail(ErrClosed, r.id, NotStarted, nil)
 	}
-	if r.completing {
+	if r.completing && !(v.completion && !r.sealed) {
 		return fail(ErrBusy, r.id, NotStarted, nil)
+	}
+	if r.leaf != v || !v.live() {
+		return ErrClosed
+	}
+	if v.frame != nil {
+		if cause == nil {
+			cause = ErrNestedRollbackOnly
+		}
+		v.markNearest(errors.Join(ErrNestedRollbackOnly, cause))
+		return nil
 	}
 	if cause == nil {
 		cause = ErrRollbackOnly
 	}
-	r.rollback = errors.Join(r.rollback, cause)
+	if r.top != v.frame {
+		r.rollback = errors.Join(r.rollback, ErrBusy)
+		return ErrBusy
+	}
+	v.markNearest(cause)
 	return nil
 }
 func (v *view) addHook(i int, f func(context.Context, Completion) error) error {
@@ -621,13 +787,21 @@ func (v *view) addHook(i int, f func(context.Context, Completion) error) error {
 	if f == nil {
 		return fail(ErrOptionsInvalid, r.id, NotStarted, nil)
 	}
-	if !v.active || !r.active {
+	if !v.live() {
 		return fail(ErrClosed, r.id, NotStarted, nil)
 	}
-	if r.completing {
+	if r.completing && !(v.completion && !r.sealed) {
 		return fail(ErrBusy, r.id, NotStarted, nil)
 	}
-	r.hooks[i] = append(r.hooks[i], f)
+	if e := v.guardLocked(); e != nil {
+		return e
+	}
+	if v.frame != nil {
+		id, fn := v.frame.id, f
+		f = func(c context.Context, h Completion) error { h.ScopeID = id; return fn(c, h) }
+	}
+	h := v.hooksForBranch()
+	h[i] = append(h[i], f)
 	return nil
 }
 func (v *view) OnCompleted(f func(context.Context, Completion) error) error { return v.addHook(0, f) }

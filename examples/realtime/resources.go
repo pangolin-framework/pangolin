@@ -99,7 +99,7 @@ func (f *demoFoundation) open() (*demoResources, di.Cleanup, error) {
 	if err != nil {
 		return nil, cleanup, err
 	}
-	publisher, err := outbox.NewPublisher(registry, store)
+	publisher, err := outbox.NewPublisherWithAdmission(registry, store, broker.CheckPayload)
 	if err != nil {
 		return nil, cleanup, err
 	}

@@ -1,5 +1,6 @@
 ---
 title: MySQL Adapter の組み立て
+sidebar_label: MySQL
 description: コンポジション層で go-sql-driver/mysql と中立 database.Resource を接続し、MySQL の機能境界とエンジン RLS がない環境での分離責務を理解します。
 ---
 

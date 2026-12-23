@@ -559,10 +559,25 @@ func TestPostgresFailurePathsAndScopeInventory(t *testing.T) {
 		if _, err := ex.Query(txCtx, "SELECT bad"); err == nil {
 			t.Fatalf("expected query error")
 		}
+		if _, err := ex.Exec(txCtx, "INSERT INTO x VALUES(1)"); !errors.Is(err, uow.ErrRollbackOnly) {
+			t.Fatal(err)
+		}
+		return nil
+	}); !errors.Is(err, uow.ErrRollbackOnly) {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		ex, _ := Current(txCtx, true)
 		// Scope mismatch on enter & errorRow.
 		if _, err := ex.Exec(context.Background(), "INSERT INTO x VALUES(1)"); !errors.Is(err, uow.ErrScopeMismatch) {
 			t.Fatalf("expected ErrScopeMismatch, got %v", err)
 		}
+		return nil
+	}); !errors.Is(err, uow.ErrScopeMismatch) {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(txCtx context.Context) error {
+		ex, _ := Current(txCtx, true)
 		if err := ex.QueryRow(context.Background(), "SELECT 1").Scan(new(int)); !errors.Is(err, uow.ErrScopeMismatch) {
 			t.Fatalf("errorRow expected ErrScopeMismatch, got %v", err)
 		}

@@ -82,18 +82,45 @@ type Group struct {
 
 // FeatureDefinition declares a typed SaaS feature with default value,
 // validation rules, multilingual display keys, and optional permission gate.
+//
+// Design rule for developers and AI agents: Min, Max, and Validator encode
+// INTRINSIC DOMAIN VALIDITY BOUNDS (determined by domain know-how), such as:
+//   - percentage: 0..100
+//   - TCP port:   0..65535
+//   - RequireQuota numeric limit: >= -1 when negative values mean unlimited
+//
+// Do NOT set Min/Max to today's adjustable management policy default (e.g.,
+// upload size 50 MiB or scan timeout 120s), or billing/ops admins will be
+// unable to adjust plans above that value without recompiling.
 type FeatureDefinition struct {
-	Name           string                 `json:"name"`
-	Group          string                 `json:"group"`
-	Kind           ValueKind              `json:"kind"`
-	DisplayNameKey string                 `json:"display_name_key,omitempty"`
-	DescriptionKey string                 `json:"description_key,omitempty"`
-	DefaultValue   string                 `json:"default_value"`
-	Min            *int64                 `json:"min,omitempty"`
-	Max            *int64                 `json:"max,omitempty"`
-	Options        []string               `json:"options,omitempty"`
-	Permission     string                 `json:"permission,omitempty"`
-	Validator      func(val string) error `json:"-"`
+	// Name is the unique feature identifier within the registry.
+	Name string `json:"name"`
+	// Group organizes related feature definitions declared by a module.
+	Group string `json:"group"`
+	// Kind selects Toggle, Numeric, or Selection.
+	Kind ValueKind `json:"kind"`
+	// DisplayNameKey is an optional i18n key for UI display names.
+	DisplayNameKey string `json:"display_name_key,omitempty"`
+	// DescriptionKey is an optional i18n key for UI descriptions.
+	DescriptionKey string `json:"description_key,omitempty"`
+	// DefaultValue is the baseline value when neither Edition nor Tenant sets an
+	// override (unlike settings-backed Ceiling features, PlanEvaluator allows
+	// Edition/Tenant overrides both above and below DefaultValue).
+	DefaultValue string `json:"default_value"`
+	// Min is an optional inclusive lower DOMAIN validity bound for Numeric values
+	// (e.g., 0 for percentage/port, or -1 if unlimited quotas are allowed).
+	Min *int64 `json:"min,omitempty"`
+	// Max is an optional inclusive upper DOMAIN validity bound for Numeric values
+	// (e.g., 100 for percentage, 65535 for TCP port). Do NOT hardcode adjustable
+	// management policy values (like 50 MiB upload cap or 120s scan timeout) here.
+	Max *int64 `json:"max,omitempty"`
+	// Options lists allowed values for Selection features.
+	Options []string `json:"options,omitempty"`
+	// Permission optionally names a prerequisite permission checked on request-
+	// scoped evaluation calls.
+	Permission string `json:"permission,omitempty"`
+	// Validator optionally enforces extra intrinsic domain/format invariants.
+	Validator func(val string) error `json:"-"`
 }
 
 // ValidateValue verifies raw conforms to the definition's kind, bounds, and validator.

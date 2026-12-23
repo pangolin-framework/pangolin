@@ -205,6 +205,8 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		t.Fatalf("[%s] migration.CheckModulesCompatibility: %v", h.Name, err)
 	}
 
+	t.Run("UsernameCase", func(t *testing.T) { testUsernameCase(t, h, dialect) })
+
 	// Seed tenant memberships and tenant scope catalog row using dialect-neutral SQL.
 	tenantID := "t-port"
 	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
@@ -912,14 +914,16 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, err := krMgr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519); err != nil {
 		t.Fatalf("[%s] keyring EnsureActive JWT: %v", h.Name, err)
 	}
-	idSvc, err := modid.NewService(modid.Config{
+	idConfig := modid.Config{
 		Store:          idStore,
 		KeyRing:        krMgr,
 		Encryptor:      enc,
 		Issuer:         "https://port.pangolin.local",
 		Audience:       "pangolin-api",
 		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
-	})
+	}
+	t.Run("LoginAtomicity", func(t *testing.T) { checkLoginRollback(t, h, idConfig, mgr, bobCtx, tenantID) })
+	idSvc, err := modid.NewService(idConfig)
 	if err != nil {
 		t.Fatalf("[%s] modid.NewService: %v", h.Name, err)
 	}
@@ -2256,6 +2260,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if cnt, err := whSvc.Publish(bobOrgCtx, "port.ping", json.RawMessage(`{"scope":"org"}`)); err != nil || cnt != 0 {
 		t.Fatalf("[%s] webhook cross-scope Publish = (%d, %v), want (0, nil)", h.Name, cnt, err)
 	}
+	t.Run("AccountImport", func(t *testing.T) {
+		testAccountImport(t, aliceCtx, mgr, polReg, polStore, idStore, idSvc, akStore, akSvc, pkStore, pkSvc)
+	})
 }
 
 type portUOWAuthorizer struct {

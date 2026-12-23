@@ -1,5 +1,6 @@
 ---
 title: PostgreSQL Adapter Assembly
+sidebar_label: PostgreSQL
 description: Wire pgxpool and the PostgreSQL Adapter at the composition root, and understand RLS, least-privilege DB roles, and native pgx extension boundaries.
 ---
 

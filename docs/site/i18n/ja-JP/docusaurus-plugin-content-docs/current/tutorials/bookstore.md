@@ -1,5 +1,6 @@
 ---
 title: "Bookstore: 認証とデータベースを備えた API の構築"
+sidebar_label: Bookstore チュートリアル
 description: 完全な Bookstore API と独立したイベント Worker を起動し、JWT 認証・PostgreSQL トランザクションコミット・クロステナント 403 拒否・非同期イベント投影を実際に検証するとともに、サンプルソースの読み方を学びます。
 ---
 
@@ -27,7 +28,7 @@ import TabItem from '@theme/TabItem';
 
 ## 事前準備
 
-- [最初のアプリケーション](../getting-started/quickstart.mdx) を完了し、`v0.8.5` リポジトリを取得済みであること（`git clone --branch v0.8.5 https://github.com/pangolin-framework/pangolin.git`）。
+- [最初のアプリケーション](../getting-started/quickstart.mdx) を完了し、`v0.9.0` リポジトリを取得済みであること（`git clone --branch v0.9.0 https://github.com/pangolin-framework/pangolin.git`）。
 - **Docker Desktop**（または利用可能な Docker Linux Engine）と Docker Compose。
 - **ターミナル環境**：Windows では **PowerShell**（PowerShell 7 `pwsh` 推奨）、Linux / macOS では **Bash** と `curl`（下のタブは 1 度選択するとサイト全体で同期されます）。
 - ローカルの以下 4 つの loopback ポートが他プロセスに使用されていないこと：`15542`（PostgreSQL）、`14322`（NATS）、`18180`（デモ IdP）、`18181`（Bookstore API）。

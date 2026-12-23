@@ -1,6 +1,6 @@
 ---
 title: 公鑰帶外註冊與挑戰—回應認證（modules/pubkeyauth）
-sidebar_label: 公鑰帶外註冊與挑戰—回應認證
+sidebar_label: 公鑰挑戰認證
 description: 完整教學 panGOlin 的 modules/pubkeyauth 模組：Public-Key Challenge-Response Authentication with Out-of-Band Enrollment、RFC 10027 Section 6.1.16 反向確認碼流程、手動匯入公鑰、三標頭 NUL 分隔 Audience 綁定 Ed25519 挑戰與 HTTP 請求驗證，以及雙重證明金鑰輪換。
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: 功能模組（Module）
+sidebar_label: 功能模組
 description: 理解 panGOlin 如何用編譯期 Module struct 與 Type 相依圖（DAG）劃分業務邊界，並自動規劃啟停順序。
 ---
 
@@ -139,3 +140,5 @@ func (m *Module) DependsOn() []module.Ref {
 ## 下一步
 
 學會把系統切成模組後，接著閱讀 **[依賴注入（DI）](dependency-injection.mdx)**，了解模組內建構子如何自動注入參數，以及模組之間如何透過 `contracts` 與 `Export` 安全共享服務。
+
+查看[書店結帳實戰](../domain/checkout.mdx)如何用 `DependsOn` 連接 HTTP 模組與結帳模組，並限制跨模組可用的介面。

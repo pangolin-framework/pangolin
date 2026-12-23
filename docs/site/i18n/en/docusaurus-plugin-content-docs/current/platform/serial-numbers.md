@@ -1,5 +1,6 @@
 ---
 title: Sequences & Odometer Serial Numbers
+sidebar_label: Serial Numbers
 description: Three-database atomic sequence counters, code-defined static formatters, and tenant-configurable mixed-radix odometer dispensers with OverflowTiers and zero-downtime capacity expansion.
 ---
 

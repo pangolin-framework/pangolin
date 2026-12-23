@@ -56,6 +56,9 @@ http {
     location ${base}assets/ {${baseHeaders}
       add_header Cache-Control "public, max-age=31536000, immutable" always;
     }
+    location ~* /search-index[^/]*\\.json$ {${baseHeaders}
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
   }
 }
 `);

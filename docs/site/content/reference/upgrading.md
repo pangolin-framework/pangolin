@@ -1,5 +1,6 @@
 ---
 title: 選擇版本與安全升級指南
+sidebar_label: 升級指南
 description: 說明如何固定 panGOlin 版本依賴、升級前的標準檢查，以及透過 pangolin upgrade 安全升級生成專案。
 ---
 
@@ -8,7 +9,35 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.8.5** 正式版本（已發布之 `v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.9.0** 正式版本（已發布之 `v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.8.5` 升級至 `v0.9.0`
+
+:::tip[New in v0.9.0]
+`v0.9.0` 交付 Nested UOW 與不可變 `domain.ValueObject`（ADR22）、選配 Headless `modules/oidcserver` 子模組（ADR23）、選配 `kernel/options` 與 HTTP Middleware 組裝（ADR24）、選配 MVC／Pages／靜態檔／隔離模板與模組 Web 資源（ADR25）、四層隔離 AI Agent／工具治理／Workspace／多組織單一安裝 MCP 堆疊（ADR26）、`persistence/ent` 子模組及多項下游強化。根 `go.mod` 未新增任何第三方套件（僅將既有 `filippo.io/edwards25519 v1.2.0` 由 indirect 升為直接依賴），既有 15 個模組零強制遷移。
+:::
+
+1. **更新根模組與選配子模組**（僅升級或安裝有使用的項目）：
+   ```sh
+   go get github.com/pangolin-framework/pangolin@v0.9.0
+   # 選配子模組（同版 tag）：
+   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
+   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
+   ```
+2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0`，依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`。
+3. **附加型三方言遷移**（僅在啟用對應模組時套用）：
+   - `4930002_identity_username_policy.sql`（`modules/identity/database`；`CaseSensitiveUsername` 預設 `false`，啟用前請先離線對帳）
+   - `4940001_oidc_records.sql`（`modules/oidcserver/database`，選配）
+   - `4950001_aitools_approvals.sql`（`modules/aitools/database`，選配）
+   - `4950002_aiagent.sql`（`modules/aiagent/database`，選配）
+   - `4950003_aiworkspace.sql`（`modules/aiworkspace/database`，選配）
+4. **組態與行為檢查**：
+   - `uow.max_nested_depth` 與 `uow.max_nested_count` 為選填，預設 `8`／`128`；若明示則僅接受正整數。
+   - 若使用 `modules/oidcserver`，升級前確認既有 RP 是否依賴 ID Token 的 `tenant_id`（預設省略，可按 Client 設定 `includeTenantID: true`）。
+   - `transport/http.ServerParticipant.Wrap` 在 Quiesce 後回傳 `503` Problem Details（`SERVICE_DRAINING`、`Retry-After: 1`）。
+   - 完整清單見 [0.9.0 發布說明](https://github.com/pangolin-framework/pangolin/blob/v0.9.0/docs/release-notes/0.9.0.md)。
 
 ---
 
@@ -51,7 +80,7 @@ import TabItem from '@theme/TabItem';
 |---|---|---|
 | **Identity Session 閒置逾時與觸達時機**（`modules/identity`、`modules/identity/database`） | 將 `isSessionIdleExpired` 改為排他截止邊界（`now >= LastSeenAt + IdleTimeout` 即判定逾時，與絕對 `ExpiresAt` 一致）；`VerifySession`、`checkTokenAccountStatus` 與 `Refresh` 補齊 `ctx.Err()` 與主體核對，僅於所有檢查（含 Refresh 簽發 Access Token）通過後才呼叫 `Store.TouchSession` | 零資料庫遷移；當請求時間剛好等於 `LastSeenAt + IdleTimeout` 時改判逾時。若呼叫端於 `VerifySession` 後仍有自訂拒絕檢查，請於 `ReadWrite` UOW 內執行並回滾，或先於 `ReadOnly` UOW 驗證 |
 | **OIDC `IssuerURL` 尾端斜線精確比對**（`modules/identity/oidc`） | `normalizeAndSealProvider` 改為僅去除前後空白、原樣保留 `IssuerURL` 尾端 `/`；`HandleCallback` 與 `validateTicketAgainstProvider` 同步改採逐字精確比對，符合 OIDC Discovery 1.0 §4.3（支援 Auth0、Entra ID、Keycloak 等帶尾端 `/` 之發行者） | 零資料庫遷移；若 IdP 探索文件 `issuer` 包含尾端 `/`，可直接寫入含尾端 `/` 的 `IssuerURL`；既有不含尾端 `/` 的設定不受影響 |
-| **CLI 範本與三語系文件同步**（`internal/scaffold`、`docs/site`） | 修正 `pangolin new` 生成之 `README.md` 透過 `{{VERSION}}` 動態渲染當前 CLI 版本號（取代舊硬寫 `0.1.0`）；同步三語系 `v0.8` 特性與子模組安裝文件 | 透過 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5` 更新 CLI 後即可生效 |
+| **CLI 範本與三語系文件同步**（`internal/scaffold`、`docs/site`） | 修正 `pangolin new` 生成之 `README.md` 透過 `{{VERSION}}` 動態渲染當前 CLI 版本號（取代舊硬寫 `0.1.0`）；同步三語系 `v0.8` 特性與子模組安裝文件 | 透過 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0` 更新 CLI 後即可生效 |
 
 ---
 
@@ -171,8 +200,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.8.5` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.9.0` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 
@@ -187,7 +216,7 @@ import TabItem from '@theme/TabItem';
 
 ## 3. CLI 生成專案的安全升級工作流（`pangolin upgrade`）
 
-對於以 `pangolin new` 建立的專案，框架提供「**先預覽、零靜默覆寫、自動備份、可驗證回滾**」的四步升級流程（使用目標版本的同源 CLI 於生成專案根目錄執行；完整參數、預期輸出與回滾命令見[規格與升級 CLI 手冊](cli-openapi-upgrade.md)）：
+對於以 `pangolin new` 建立的專案，框架提供「**先預覽、零靜默覆寫、自動備份、可驗證回滾**」的四步升級流程（使用目標版本的同源 CLI 於生成專案根目錄執行；完整參數、預期輸出與回滾命令見[安全升級 CLI 手冊](cli-upgrade.md)）：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -239,7 +268,7 @@ pangolin upgrade verify
 | `missing` | 基準版與目標版相同，但你本地刪除了此受管檔 | **拒絕套用**，提示補回或處理 |
 
 - 若 `runtime` 帶來新的 SQL Migration，升級並驗證完成後請執行 `go run ./cmd/migrate`，再啟動 API。
-- 若套用中途出錯，CLI 會自動嘗試從 `.pangolin-backup/<UTC>/` 還原並附上明確的回滾指令（Windows PowerShell 與 Bash 手動還原步驟見[規格與升級 CLI 手冊](cli-openapi-upgrade.md#3-自動回復與手動回滾)）。
+- 若套用中途出錯，CLI 會自動嘗試從 `.pangolin-backup/<UTC>/` 還原並附上明確的回滾指令（Windows PowerShell 與 Bash 手動還原步驟見[安全升級 CLI 手冊](cli-upgrade.md#2-自動回復與手動回滾)）。
 - **仍須人工審查的項目**：`plan` 摘要中的 API／Migration／設定數量變化僅供分類參考，DB Migration、事件 Schema 相容性、Profile 切換與第三方相容性仍須工程師人工 Review。
 
 ### 組織 Profile 不可靠改設定檔切換

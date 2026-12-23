@@ -11,6 +11,11 @@ import (
 // violation mapped by backend adapters.
 var ErrConflict = errors.New("DATABASE_CONFLICT")
 
+// ErrWriteContention identifies a transient database writer conflict.
+// It never proves rollback. Only retry a replayable operation after a
+// confirmed rollback, in a new transaction with a bounded retry budget.
+var ErrWriteContention = errors.New("DATABASE_WRITE_CONTENTION")
+
 // IsNotFound reports whether err represents a missing row (ErrNoRows / sql.ErrNoRows).
 func IsNotFound(err error) bool { return errors.Is(err, ErrNoRows) }
 

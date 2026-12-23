@@ -1,5 +1,6 @@
 ---
 title: Blob Containers, Usage & Quotas
+sidebar_label: Blob Storage
 description: Typed Blob Containers, default fallback providers, two-phase Stage/Commit uploads, orphan GC, usage tracking, edition quotas, and the isolated S3 sub-module.
 ---
 
@@ -63,5 +64,5 @@ func uploadInvoice(ctx context.Context, meta blob.MetadataStore, quota blob.Quot
 `platform/blob/s3` isolates `aws-sdk-go-v2/service/s3` in its own `go.mod`, supporting AWS S3 and S3-compatible stores (RustFS, MinIO, Cloudflare R2, Garage via custom `Endpoint` and `UsePathStyle: true`):
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.8.5
+go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.9.0
 ```

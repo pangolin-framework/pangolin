@@ -1,5 +1,6 @@
 ---
 title: 應用啟動與停止（生命週期與優雅停機）
+sidebar_label: 應用啟動與停機
 description: 透過真實範例理解多模組依相依順序啟動、啟動前檢查，以及收到停止訊號時如何先 Quiesce、Drain 再反序停止所有資源。
 ---
 
@@ -127,6 +128,14 @@ if err := app.Run(ctx, rootModule,
 
 ---
 
+## 讓模組管理長連線
+
+:::tip[New in v0.9.0]
+在 `Start` 中呼叫 `runtime.RegisterParticipant(rt, p)`，啟動失敗時 Host 也會排空已登記的工作。`ServerParticipant.Wrap` 在 Quiesce 後以 503 和 `Retry-After` 拒絕新請求。升級 WebSocket 後用 `runtime.BeforeCancel(r.Context(), notify)` 登記 close 1001，並保持 handler 到連線結束。TCP 或已轉交的 hijack 連線需用自己的 WorkGroup 追蹤，關 listener 後排空。每組通知共用 250 ms 期限。
+:::
+
 ## 下一步
 
 你已經掌握了 panGOlin 的四大基石（模組、DI、組態、生命週期）！接下來進入框架最核心的資料層：閱讀 **[使用交易與工作單元（UOW）](../data/unit-of-work.md)**，學會如何用 `application.CommandResult`／`Within` 安全管理每一筆資料庫交易。
+
+在[書店結帳實戰](../domain/checkout.mdx)查看服務何時開始接收請求，以及監聽失敗時如何釋放已開啟的資料庫。

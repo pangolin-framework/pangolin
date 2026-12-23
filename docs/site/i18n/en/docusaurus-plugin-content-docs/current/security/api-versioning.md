@@ -1,6 +1,6 @@
 ---
 title: API Versioning & OpenAPI (VersionedRouter)
-sidebar_label: API Versioning
+sidebar_label: API Versioning & OpenAPI
 description: Learn how to register versioned API groups with transport/http.VersionedRouter, run coexisting versions with RFC 9745 Deprecation and RFC 8594 Sunset headers, and serve or export per-version OpenAPI 3.1 specs directly from live routes.
 ---
 

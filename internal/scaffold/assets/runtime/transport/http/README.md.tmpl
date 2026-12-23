@@ -35,3 +35,25 @@ Challenge／Pending 分別映射 AUTHENTICATION_CHALLENGE_REQUIRED／AUTHENTICAT
 - **嵌入式 SPA 伺服（`NewSPAHandler`）**：建於 `io/fs.FS`（相容 `*kernel/vfs.Overlay` 與 `embed.FS`），支援 History API fallback、`index.html` `no-cache` + ETag、content-hashed 資源 `immutable` cache，並嚴格排除 API 與缺失 chunk 路徑不回退 HTML。
 - **單租戶模式（`SingleTenantResolvers` / `WithSingleTenant`）**：直接對接 `tenancy.SingleTenant`，免除每條路由的 Tenant／Scope Hint 處理，同時對偽造外來 `X-Tenant-ID`／`X-Scope-*` 標頭維持 fail-closed。
 - **API 版本控管（`NewVersionedRouter` / `VersionGroup`）**：支援同服務並存多版本前綴路由、群組與單路由層級的 RFC 9745 `Deprecation` / RFC 8594 `Sunset` / `Link` 標頭、`HandleUnversioned` 保護框架內建端點不受影響，以及依版本分組產出 OpenAPI 3.1 文件（`OpenAPIDocuments` / `OpenAPIHandler`）。
+
+## 排空與 WebSocket
+
+`ServerParticipant.Wrap` 在 Quiesce 後拒絕新請求，回 503 Problem Details、`SERVICE_DRAINING`、`Retry-After: 1`。這只適用於已到達 handler 的請求。listener 已關閉時，用戶端可能直接收到連線錯誤。
+
+升級成功後可在 handler 內登記 `runtime.BeforeCancel(r.Context(), notify)`。在 notify 內設定寫入期限並送出 WebSocket close 1001（`server shutdown`），避免與一般資料寫入競爭。參見 框架原始碼的 `transport/http/shutdown_test.go`。網路已中斷時無法保證送達。
+
+`http.Server.Shutdown` 不追蹤 hijack 連線。保持 Wrap handler 到連線釋放後才返回。若轉交給 goroutine，需先在獨立、已登記的 WorkGroup 以服務生命週期 context 呼叫 Enter，並用該 work 登記通知。取消時關閉連線以解除讀取阻塞，最後呼叫 done。
+
+## 選配原生 Middleware 組裝與 DI 綁定（v0.9.0）
+
+- `NewApplication()` / `NewApplicationWithRuntime(rt)` 提供純選配的原生 `func(http.Handler) http.Handler` 組裝器，不反向 import `platform/*` 或業務模組，預設不掛載任何中介或安全標頭。
+- 兩條路徑分離：`BuildAround(existing)` 直接包裝既有 mux、`VersionedRouter` 或協定伺服器（僅允許全域 `Use`，拒絕混用自建路由或群組，保留既有 404/405/redirect）；`Build()` 依「全域 → 外群組 → 內群組 → 單路由 → Handler」組裝新路由（`Group` 僅繼承中介、不拼接路徑），封存一次且失敗不發布半成品。
+- DI 綁定：`BindService[Owner, T]` 與 `BindHandler[Owner, T]` 在模組 `Configure` 期註冊 Operation 綁定（缺相依於 `Seal` 即報錯，不公開裸 `UseService[T]`）。宿主呼叫回傳閉包時才將其掛入鏈。請求於 admission 後開一個 `Operation` scope（經私有 `ambient.Var[di.Scope]` 傳遞），無論成功、短路、取消、panic 或清理錯誤皆以 `context.WithoutCancel` defer 關閉。
+- 受保護 `Pipeline`／`Endpoints` 維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序；`ServerParticipant.Wrap` 維持最外層。詳細順序與五模組安全標頭相容建議見 [Middleware 與 Options 指南](../../docs/guides/middleware-and-options.md)。
+
+## 選配 HTML Endpoint 與 Web 子套件（v0.9.0）
+
+- `HTMLRenderer[Res]`、`HTMLQueryEndpoint[Res]`、`HTMLCommandEndpoint[Req, Res]`、`ScopedHTMLQueryEndpoint[Action, Res]`、`ScopedHTMLCommandEndpoint[Action, Req, Res]`、`WithMaxHTMLBytes` 與 `WithScopeCleanupTimeout`：與既有 JSON `QueryEndpoint`／`CommandEndpoint` 共用同一套 admission、嚴格輸入解碼、UOW 與安全錯誤處理，不反向匯入子套件。
+- Scoped 變體僅在 admission 與輸入驗證通過後才開啟單一 `Operation` DI Scope，並於結束／取消／panic 時以有界 `context.WithoutCancel` defer 關閉。
+- `Command` 提交確認後渲染失敗／panic／超限（尚未送出標頭時）回 `500` 問題回應並保留 `outcome: "committed"` 與 `operationId`；`Query` 渲染失敗不標 `committed`；`UOW_COMMIT_UNKNOWN` 回 `503`、`unknown` 且不渲染；`204` 跳過渲染，`HEAD` 不送 body。
+- 搭配子套件：[webassets](webassets/README.md)、[staticfiles](staticfiles/README.md)、[views](views/README.md)、[mvc](mvc/README.md)、[pages](pages/README.md)；完整說明見 [MVC、Pages 與模組 Web 資源指南](../../docs/guides/mvc-pages-web-resources.md)。

@@ -42,6 +42,7 @@ def main():
     run(['go', 'mod', 'edit', '-replace=github.com/pangolin-framework/pangolin=' + ROOT.as_posix()])
     samples = {
         'hello': 'Hello, panGOlin!',
+        'checkout': 'O-7 committed status=confirmed version=2 discount=100 due=900 receipts=1\nO-7 already-confirmed status=confirmed version=2 discount=100 due=900 receipts=1\nO-8 receipt-failed status=draft version=1 discount=0 due=0 receipts=0',
         'root-greeting': 'Hello, World!',
         'greeting-app': 'Hello, World!',
         'configuration': 'Application: My App',
@@ -57,6 +58,19 @@ def main():
         'platform-services': 'Tenant cache isolated: true\nTenant setting: "blue"\nJSON array setting: "mail"\nSetting layers: [user tenant global config default]\nEffective quota: 10\nFeature cannot grant permission: true\nStored update despite notification failure: true\nVersion converged: true',
     }
     for sample, expected in samples.items():
+        if sample == 'checkout':
+            # Import the whole example using the consumer's own module path.
+            source = ROOT / 'examples/basics/checkout'
+            for path in source.rglob('*.go'):
+                target = project / 'checkout' / path.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                code = path.read_text(encoding='utf-8').replace(
+                    '"example.com/pangolin-basics/checkout/', '"example.com/hello-pangolin/checkout/')
+                target.write_text(code, encoding='utf-8')
+            run(['go', 'mod', 'tidy'])
+            run(['go', 'test', '-count=1', './checkout/...'])
+            run(['go', 'run', './checkout'], expected)
+            continue
         shutil.copyfile(ROOT / f'examples/basics/{sample}/main.go', project / 'main.go')
         run(['go', 'mod', 'tidy'])
         run(['go', 'run', '.'], expected)

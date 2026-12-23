@@ -1,5 +1,6 @@
 ---
 title: Bookstore Configuration Reference
+sidebar_label: Bookstore Config
 description: Environment variables, CLI flags, and recommended starter tuning values for Jobs and observability in the built-in Bookstore sample API and background worker.
 ---
 

@@ -27,7 +27,7 @@ func TestM2ExecutorFailures(t *testing.T) {
 			err := m.Within(ctx, uow.Options{Isolation: isolation}, func(c context.Context) error {
 				ex, _ := postgres.Current(c, false)
 				var actual string
-				if e := ex.QueryRow(c, "SHOW transaction_isolation").Scan(&actual); e != nil {
+				if e := ex.QueryRow(c, "SELECT current_setting('transaction_isolation')").Scan(&actual); e != nil {
 					return e
 				}
 				if actual != map[uow.Isolation]string{uow.ReadCommitted: "read committed", uow.RepeatableRead: "repeatable read", uow.Serializable: "serializable"}[isolation] {

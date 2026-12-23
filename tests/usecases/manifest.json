@@ -3014,6 +3014,16 @@
     "invariants": ["INV-UOW"]
   },
   {
+    "id": "UC-ENT-01",
+    "priority": "P1",
+    "test": "persistence/ent.TestUC_ENT_01_UsesCurrentTransaction",
+    "subtests": ["happy-mixed-commit-and-rollback", "negative-outside-uow", "boundary-write-intent"],
+    "engines": ["sqlite"],
+    "status": "catalogued",
+    "spec": ["§5"],
+    "invariants": ["INV-UOW"]
+  },
+  {
     "id": "UC-BOB-01",
     "priority": "P1",
     "test": "persistence/bob.TestUC_BOB_01_ExecutesInsideUOWExecutorAndDiscardsOnRollback",
@@ -4119,6 +4129,16 @@
     "invariants": ["INV-SECURITY"]
   },
   {
+    "id": "UC-OP-01",
+    "priority": "P0",
+    "test": "modules/oidcserver.TestUC_OP_01_ProviderLifecycle",
+    "subtests": ["sqlite"],
+    "engines": ["sqlite"],
+    "status": "catalogued",
+    "spec": ["OP-001", "OP-002", "OP-003", "OP-004", "OP-005", "OP-006", "OP-007"],
+    "invariants": ["INV-SECURITY"]
+  },
+  {
     "id": "UC-VER-11",
     "priority": "P1",
     "test": "tests/usecases/modules/objectversioning.TestUC_VER_11_BlobBridgePruneRollbackRetryAndSharedReferenceSafety",
@@ -4127,5 +4147,95 @@
     "status": "catalogued",
     "spec": [],
     "invariants": ["INV-WORKFLOW", "INV-BLOB"]
+  },
+  {
+    "id": "UC-AI-01",
+    "priority": "P0",
+    "test": "tests/usecases/modules/ai.TestUC_AI_01_StrictSchemaAndToolHTTPParity",
+    "subtests": ["happy-toolhttp-and-direct-parity", "negative-strict-json-duplicate-fold-unknown-trailing-rejected", "boundary-vo-jsonschema-and-any-map-rejected"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-002"],
+    "invariants": ["INV-AI-001"]
+  },
+  {
+    "id": "UC-AI-02",
+    "priority": "P0",
+    "test": "tests/usecases/modules/ai.TestUC_AI_02_AuthzRevocationAndOAuthCeiling",
+    "subtests": ["happy-authorized-tool-executes-with-idempotency", "negative-revoked-principal-and-oauth-ceiling-blocked", "boundary-cross-tenant-and-enterprise-governance-denied"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-003", "AI-004"],
+    "invariants": ["INV-AI-001"]
+  },
+  {
+    "id": "UC-AI-03",
+    "priority": "P0",
+    "test": "tests/usecases/modules/ai.TestUC_AI_03_ApprovalCASClaimTokenAndCommitUnknown",
+    "subtests": ["happy-approve-claim-and-execute-once", "negative-concurrent-claim-single-winner-and-tamper-rejected", "boundary-commit-unknown-transitions-to-unknown-and-reconciles"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-005", "AI-006"],
+    "invariants": ["INV-AI-002"]
+  },
+  {
+    "id": "UC-AI-04",
+    "priority": "P0",
+    "test": "tests/usecases/modules/ai.TestUC_AI_04_AgentThreeLayerStoreAndRevocationCompaction",
+    "subtests": ["happy-conversation-run-and-compact-preserve-pairing", "negative-revocation-and-model-change-invalidate-compacted-context", "boundary-scope-switch-a-b-a-zero-crosstalk"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-010"],
+    "invariants": ["INV-AI-003"]
+  },
+  {
+    "id": "UC-AI-05",
+    "priority": "P0",
+    "test": "tests/usecases/modules/ai.TestUC_AI_05_WorkspaceIsLockedCeilingAndBatchInheritance",
+    "subtests": ["happy-batch-inheritance-and-per-field-clear", "negative-islocked-and-feature-ceiling-beat-workspace", "boundary-standalone-org-skips-enterprise-and-authority-error-fail-closed"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-012"],
+    "invariants": ["INV-AI-004"]
+  },
+  {
+    "id": "UC-AI-06",
+    "priority": "P0",
+    "test": "tests/usecases/modules/ai.TestUC_AI_06_AgentZeroActiveUOWAndBoundedShutdown",
+    "subtests": ["happy-zero-active-uow-during-llm-and-external-call", "negative-active-uow-rejected-before-agent-run", "boundary-sse-response-controller-survives-short-write-timeout"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-011"],
+    "invariants": ["INV-AI-006"]
+  },
+  {
+    "id": "UC-OPENAI-01",
+    "priority": "P0",
+    "test": "modules/ai/openai.TestUC_OPENAI_01_ResponsesStrictDecisionAndCompact",
+    "subtests": ["happy-strict-decide-and-compact-roundtrip", "negative-refusal-truncation-and-incomplete-never-return-zero-t", "boundary-insecure-http-blocked-unless-explicitly-allowed"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-009", "AI-010"],
+    "invariants": ["INV-AI-003"]
+  },
+  {
+    "id": "UC-MCP-01",
+    "priority": "P0",
+    "test": "modules/mcp.TestUC_MCP_01_MultiOrgSingleInstallAndScopeBoundary",
+    "subtests": ["happy-single-install-evolves-across-orgs-with-heterogeneous-roles", "negative-scope-required-even-single-org-and-hint-conflict-rejected", "boundary-fixed-owner-no-escape-and-stripped-envelope-clean-dto"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-007"],
+    "invariants": ["INV-AI-005"]
+  },
+  {
+    "id": "UC-MCP-02",
+    "priority": "P0",
+    "test": "modules/mcp.TestUC_MCP_02_SSRFStdioAndZeroActiveUOW",
+    "subtests": ["happy-streamable-http-and-stdio-roundtrip", "negative-ssrf-private-ip-redirect-bearer-strip-and-readonlyhint-untrusted", "boundary-stdio-env-whitelist-and-process-cleanup"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["AI-008"],
+    "invariants": ["INV-AI-006"]
   }
 ]

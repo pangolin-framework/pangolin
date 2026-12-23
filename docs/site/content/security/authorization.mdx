@@ -1,6 +1,7 @@
 ---
-title: 權限與資源政策（Authorization）
-description: 執行完整授權範例，掌握 panGOlin「預設拒絕、User 明確 Deny 優先、Feature 不授予權限」三大安全鐵律，以及敏感 Use Case 的雙層檢查做法。
+title: 權限與授權總覽（Authorization & Policy）
+sidebar_label: 權限與授權
+description: 掌握 panGOlin 的分層授權架構、預設拒絕與逐層短路求值規則，以及如何在 Use Case 中整合 policy.Require、AuthorizedCommand、Runner（AuthzTiming）與 policy.Host。
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -8,15 +9,45 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import source from '../_snippets/authorization.go';
 
-> **你在架構中的位置**：`已綁定 Tenant / Scope →` **`[ Entry Policy（動作權限檢查）→ UOW → Resource Policy（特定資料規則檢查）]`**
+> **你在架構中的位置**：`已驗證身分 + 綁定 Tenant / Scope →` **`[ Entry Policy（入口動作檢查）→ UOW（權威 revision 重驗）→ In-UOW Permission & Resource Policy ]`**
 >
 > **前置建議**：先閱讀[可擴充登入](authentication.md)與[多租戶與資料隔離](multi-tenancy.md)。
 
-**登入（Authentication）回答「你是誰」，多租戶回答「你屬於哪個邊界」，而授權（Authorization）回答「你現在能不能對這個 Scope／這筆資料做這件事」。**
+**登入（Authentication）回答「你是誰」，多租戶回答「你屬於哪個邊界」，而授權（Authorization）回答「你現在能不能在這個 Scope 對這筆資料做這件事」。**
 
 ---
 
-## 1. 動手執行完整授權範例（不需資料庫）
+## 1. 權限系統整體架構
+
+`security/policy` 將授權拆分為四個職責清晰的元件，並與 `security/scope`、`application` 和資料庫交易邊界嚴格配合：
+
+```text
+HTTP / Job / CLI 入口
+  │  1. Authenticate & Resolve Tenant / Scope（安裝不可變 ScopeBinding）
+  │  2. Entry Policy（可選：進 UOW 前先擋下明顯無權限的請求）
+  ▼
+UnitOfWork / application.Runner / AuthorizedCommand
+  │  3. scope.Admit（開啟新根 UOW 前重新核對權威資格 revision）
+  │  4. policy.Require(txCtx, authz, permission, resourcePolicy)
+  │       │
+  │       ▼  *policy.GrantAuthorizer（實作 Authorizer / PrincipalAuthorizer / RestrictionChecker）
+  │       ├── policy.Registry          ◀── 編譯啟動期宣告群組、父子階層與 AllowedScopeKinds
+  │       ├── policy.GrantStore        ◀── MemoryGrantStore 或三庫 security/policy/database.Store（FORCE RLS）
+  │       └── policy.Manager / HTTP    ◀── 租戶管理端：角色 CRUD、指派與 Grant 管理 API
+  │
+  ▼  另外的系統級跨租戶控制面
+  policy.Host.Run（強制驗證 Host Identity + Check + Audit，絕不對一般 Repository 開萬用 Scope）
+```
+
+| 子章節 | 涵蓋主題 | 適合何時閱讀 |
+|---|---|---|
+| **本頁（總覽與授權模型）** | 可執行入門範例、`policy.Allowed` 逐層求值規則、三大安全鐵律、Use Case 雙層防護、`Runner` (`AuthzTiming`) 與 `policy.Host` | 初次導入授權、設計 Application Use Case 與入口防線時 |
+| **[權限定義、角色、四層授權與多來源同步](permissions/definitions-and-grants.md)** | `DefinitionProvider`、`Registry`、`archguard` 靜態掃描、四層 `Grant`、`GrantAuthorizer` 接入 `scope.Registry`、自訂角色生命週期與多來源 `Origin` 角色同步 | 模組宣告權限碼、組裝角色與 RBAC/ABAC、接 OIDC/SCIM 角色同步時 |
+| **[跨三庫持久化、RLS 與管理 HTTP API](permissions/storage-and-http.md)** | `security/policy/database`（PostgreSQL / MySQL 8.4 / SQLite）、4 支遷移、UOW 外短交易 `FORCE RLS`、`policy.Manager` 設定與 10 條管理端 HTTP 路由 | 將權限落地資料庫、掛載管理後台 API 與排查 HTTP 錯誤碼時 |
+
+---
+
+## 2. 動手執行完整授權範例（不需資料庫）
 
 切到範例倉庫的 **`pangolin/examples/basics`**，執行：
 
@@ -37,7 +68,7 @@ go run ./authorization
 </TabItem>
 </Tabs>
 
-預期輸出（三行結果直接驗證 panGOlin 三大授權鐵律）：
+預期輸出（三行結果直接驗證 panGOlin 核心安全規則）：
 
 ```text
 read allowed
@@ -49,179 +80,228 @@ feature enabled: write denied
 
 <CodeBlock language="go" title="examples/basics/authorization/main.go">{source}</CodeBlock>
 
-> **教學 Fixture 說明**：範例開頭的 `demoIdentity` 與 `demoAuthority` 只是為了讓你在沒有資料庫與 IdP 的環境練習 Permission 邏輯；正式應用請改用已驗證的 JWT／Session 身分與 `tenancy/postgres.Authority`。
+> **教學 Fixture 說明**：範例開頭的 `demoIdentity` 與 `demoAuthority` 只是為了讓你在沒有資料庫與 IdP 的環境練習 Permission 邏輯；正式應用請改用已驗證的 JWT／Session 身分與 `tenancy/database.Authority`。
 
 ---
 
-## 2. 授權判斷規則：三條絕不妥協的安全鐵律
+## 3. 授權判斷規則與三大安全鐵律
 
-### 鐵律 1：預設拒絕（Deny by Default），User 明確 Deny 永遠勝出
+### 規則 1：預設拒絕（Deny by Default）與逐層短路求值
 
-`policy.Allowed(rules)` 的評估邏輯非常單純且不可逆：
+`policy.Rules` 針對「單一 Scope 內的單一權限」匯總四個權威層級的 `policy.Decision`（`Abstain` / `Allow` / `Deny`）。`policy.Allowed(r)` 的實際求值順序採**嚴格分層短路（`User > Roles > Tenant > System`）**：
 
 ```text
-1. 先檢查 User 層是否為 policy.Deny ──▶ 若是，立即回傳 false（就算 Role / Tenant / System 全部 Allow 也沒用！）
-2. 再依序尋找 User、Roles、Tenant、System 是否有任何一個 policy.Allow ──▶ 找到回傳 true
-3. 否則 ──▶ 預設回傳 false（拒絕）
+1. User 層   ──▶ 若 r.User == Deny  → 立即回傳 false（拒絕）
+             ──▶ 若 r.User == Allow → 立即回傳 true（User 明確允許優先於 Role/Tenant/System 的 Deny）
+2. Roles 層  ──▶ 檢查 r.Roles 陣列：
+                 - 只要任一角色為 Deny → 立即回傳 false（拒絕優先於其他角色的 Allow 與下層設定）
+                 - 否則若任一角色為 Allow → 立即回傳 true
+3. Tenant 層 ──▶ 若 r.Tenant != Abstain → 回傳 r.Tenant == Allow（Tenant Deny 會擋掉 System Allow）
+4. System 層 ──▶ 回傳 r.System == Allow（全層皆 Abstain 時預設回傳 false）
 ```
 
-所有 `policy.Rules` 必須來自**受信任的當前權威來源**，絕不可相信請求 Header 或 DTO 傳來的角色清單。
+當透過 `policy.Registry` 建立父子權限階層時，`*policy.GrantAuthorizer` 還會**沿祖先鏈向上檢查**：若任一祖先權限觸發「`RulesExplicitlyDenied(ancRules) && !Allowed(ancRules)`」（也就是有顯式拒絕且未被更高層級 `Allow` 覆寫），子權限也會一併被拒絕。
 
-### 鐵律 2：Feature Flag 與 Settings **永遠不會** 授予權限
+> **唯一可信來源**：所有 `policy.Rules` 必須由後端權威來源（`GrantStore`）於受信任的 `scope.Current(ctx)` 內讀取，絕不相信請求 Header 或 DTO 自報的角色清單。
 
-很多系統會不小心寫出 `if featureEnabled || hasPermission { allow }` 的致命 Bug。在 panGOlin 中：
-- **Permission** 決定「你有沒有權限做」（安全性問題）。
-- **Feature／Settings** 決定「這個客戶方案有沒有開啟此功能／配額夠不夠」（產品與商業規則）。
-- 兩者是 **AND（且）** 關係：即使客戶付費開了某個 Feature，沒有 `books.write` 權限的使用者依然被拒絕（正是上方第 3 行輸出 `feature enabled: write denied` 所驗證的規則）。
+### 規則 2：Feature Flag 與 Settings **永遠不會** 授予權限
 
-### 鐵律 3：上層治理權不自動等於下層內容權
+許多系統會誤寫成 `if featureEnabled || hasPermission { allow }` 的漏洞。在 panGOlin 中：
+- **Permission** 決定「**這個使用者**有沒有資格執行這個動作」（安全邊界）。
+- **Feature／Settings** 決定「**這個客戶方案**有沒有開啟此功能／配額是否足夠」（產品與商業規則）。
+- 兩者是 **AND（且）** 關係：即使客戶付費開啟某個 Feature，缺少對應 Permission 的使用者依然會被拒絕（如上方第 3 行輸出 `feature enabled: write denied` 所示）。詳見[Features 與配額](../platform/features.md)。
 
-若專案啟用組織模組，Enterprise 的治理管理員角色**不會**自動取得旗下 Organization 的業務內容權限；完整 owner 邊界請見[資源 Scope 與組織擴充](resource-scopes.md)。
+### 規則 3：上層治理權不自動等於下層內容權
+
+若專案啟用組織模組，Enterprise 的治理管理員角色**不會**自動取得旗下 Organization 的業務內容權限；同時 `policy.GrantAuthorizer` 亦會先驗證該權限碼是否允許在目前 Scope Kind（`AllowedScopeKinds`）使用。完整 owner 邊界請見[資源 Scope 與組織擴充](resource-scopes.md)。
 
 ---
 
-## 3. 在自己的 Use Case 裡怎麼做權限檢查？
+## 4. 在 Use Case 中執行權限檢查
 
-### 方式 A：一般與資源級檢查（`policy.Require`）
+### 方式 A：`policy.Require` 與 `application.AuthorizedCommand`
 
-```go title="在 Use Case 裡檢查動作權限與特定資源規則 ✅"
-// 1. 僅檢查動作權限（不依賴特定資料列時，第四參數傳 nil）
-if err := policy.Require(ctx, registry, "books.write", nil); err != nil {
-	return err
-}
+`policy.Require(ctx, authorizer, permission, resourcePolicy)` 是最基礎的檢查入口：
+- 第四參數 `resourcePolicy` 的正式簽章為 `type ResourcePolicy func(context.Context) error`（需要比對資源擁有者時，在函式內部呼叫 `scope.Current(ctx)` 取得可信 binding，切勿把 `ScopeBinding` 當作第二參數寫入簽章）。
+- 對於刪除、核銷、變更權限等高敏感寫入，光在 HTTP Handler 檢查還不夠——若未來背景 Job 或另一模組直接呼叫 Application Service 就可能漏驗。使用 **`application.AuthorizedCommand`／`AuthorizedCommandResult`／`AuthorizedQuery`／`AuthorizedQueryResult`** 可強制固定「入口預檢 → 開啟新根 UOW（重驗資格 revision）→ 交易內重驗權限與 `ResourcePolicy` → 執行並確認 Commit」的雙重防線。
 
-// 2. 需依特定資料列決定時（例如「只有草稿作者本人可以編輯」）：
-// 在 UOW 裡載入資料後，傳入 ResourcePolicy 函式一起檢查
-if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Context, b scope.ScopeBinding) error {
-	if draft.AuthorID != b.Principal.ID {
-		return scope.ErrDenied
-	}
-	return nil
-}); err != nil {
-	return err
-}
-```
-
-### 方式 B：敏感寫入用 `application.AuthorizedCommand`（防繞過入口）
-
-對於刪除、轉帳、變更權限等高敏感寫入，光在 HTTP Handler 檢查還不夠——萬一未來某個背景 Job 或另一支內部服務直接呼叫 Application Service 就可能漏驗。
-
-使用 **`application.AuthorizedCommand`** 把「入口檢查 + 開啟新根 UOW 後重驗 + Resource Policy + 業務執行」鎖在同一個標準流程裡：
-- 進入前先驗一次權限；
-- 開啟新根 UOW 並完成權威 revision 重驗後**再驗一次**；
-- 確認全部完成且資料庫 Commit 成功才回傳 `nil`。
-
-> **短 UOW 快照語意提醒**：每個新頂層 UOW 在取得 DB 資源前都會重新核對當前資格 revision，防堵「Bind 後立刻被撤權」的空窗；已通過准入的短 UOW 則按當下快照完成，`Required` 與 `RequiresNew` 均保留父 binding 與期限，不會藉此延長授權。
-
----
-
-## 4. 進階實戰：權限定義註冊表、自訂角色、DB 持久化與靜態權限碼檢查
-
-:::tip[New in v0.3.0]
-在前面的範例中我們手寫了權限規則；在真實專案裡，你會希望由各模組宣告自己的權限清單、讓租戶管理員在畫面上建立自訂角色，並且在 CI 階段就揪出打錯字的權限碼。**v0.3.0** 已將這整套機制開箱即用補齊。
-:::
-
-### 步驟 1：用 `policy.DefinitionProvider` 宣告權限階層與適用 Scope
-
-在每個業務模組中集中宣告權限群組與父子關係。啟動期呼叫 `Build()` 時，框架會自動抓出重複碼、循環相依與「子權限比父權限放寬 `AllowedScopeKinds`」的設定錯誤：
-
-```go title="宣告權限定義、接上跨三庫 GrantStore 與管理端 HTTP API ✅"
-package main
+```go
+package example
 
 import (
-	"database/sql"
-	"net/http"
+	"context"
 
-	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
-	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
-	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
-	// 1. 建立不可變的權限定義註冊表（同時註冊內建 permissions.read / permissions.manage）
-	reg, err := policy.NewRegistry(
-		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
-		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
-			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "書籍管理"}).
-				Add(policy.PermissionDefinition{
-					Code:              "books.read",
-					Group:             "books",
-					DisplayName:       "瀏覽書籍",
-					AllowedScopeKinds: []string{"tenant", "org.organization"},
-				}).
-				Add(policy.PermissionDefinition{
-					Code:              "books.write",
-					Group:             "books",
-					Parent:            "books.read", // 若使用者對 books.read 被顯式 Deny，子權限 books.write 也會一併被擋！
-					DisplayName:       "編輯書籍",
-					AllowedScopeKinds: []string{"org.organization"},
-				})
+type Draft struct {
+	ID       string
+	AuthorID string
+	Title    string
+}
+
+type DraftRepo interface {
+	FindByID(ctx context.Context, id string) (Draft, error)
+	Save(ctx context.Context, d Draft) error
+}
+
+func updateDraftTitle(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	repo DraftRepo,
+	draftID, newTitle string,
+) (Draft, error) {
+	// 1. 僅檢查動作權限（不依賴特定資料列時，ResourcePolicy 傳 nil）
+	if err := policy.Require(ctx, authz, "books.read", nil); err != nil {
+		return Draft{}, err
+	}
+
+	// 2. 高敏感寫入用 AuthorizedCommandResult 封裝入口檢查、新根 UOW 與交易內 ResourcePolicy
+	return application.AuthorizedCommandResult(
+		ctx,
+		mgr,
+		authz,
+		"books.write",
+		func(txCtx context.Context) error {
+			b, ok := scope.Current(txCtx)
+			if !ok {
+				return scope.ErrDenied
+			}
+			draft, err := repo.FindByID(txCtx, draftID)
+			if err != nil {
+				return err
+			}
+			if draft.AuthorID != b.Principal.ID {
+				return scope.ErrDenied
+			}
 			return nil
-		}),
+		},
+		func(txCtx context.Context) (Draft, error) {
+			draft, err := repo.FindByID(txCtx, draftID)
+			if err != nil {
+				return Draft{}, err
+			}
+			draft.Title = newTitle
+			if err := repo.Save(txCtx, draft); err != nil {
+				return Draft{}, err
+			}
+			return draft, nil
+		},
 	)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 2. 建立跨 PostgreSQL / MySQL / SQLite 的持久化 GrantStore（遷移檔 4300001_permissions.sql）
-	store, err := policydb.NewStore(db, dialect)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 3. 建立管理服務（含自訂角色樂觀鎖 CRUD、靜態角色與指派中防刪除保護、EffectivePermissions 查詢）
-	mgr, err := policy.NewManager(store, reg, nil)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 4. 掛載管理端 HTTP API（自動套用 AdminSecurityHeadersConfig: Cache-Control: no-store）
-	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
-	return reg, mgr, handler, err
 }
 ```
 
-**如何解讀有效權限清單**
+> **短 UOW 快照語意**：每個新頂層 UOW 在取得資料庫資源前都會呼叫 `scope.Admit` 重新核對當前資格 revision，防堵「Bind 後立刻被撤權」的空窗；已通過准入的短 UOW 則依當下快照完成，`Required` 與 `RequiresNew` 均保留父 binding 與期限，不會藉此延長授權。
 
-上例的第三個參數 `nil` 使用預設的 `GrantAuthorizer`，只評估目前 Scope 的 Grant。若實際操作由 Scope Registry 檢查組織治理限制，請把同一個 Registry 傳入 `policy.NewManager(store, reg, scopeRegistry)`。
+### 方式 B：`application.Runner` 與 `AuthzTiming`（v0.8.2 起預設交易內授權）
 
-從 v0.8.5 起，`mgr.EffectivePermissions(ctx)` 和 `GET /permissions/effective` 只列出已註冊、適用目前 Scope 且通過 `policy.Require(ctx, mgr.Authorizer(), code, nil)` 的權限。例如租戶禁止 `permissions.read` 時，清單仍回 200 並移除該項，讀取定義則回 403。授權來源故障時整次查詢失敗。操作時仍須另外檢查資源擁有權與 Resource Policy。
+當業務命令需要統一組合 **UOW 管理 + Permission 授權 + Command 冪等保護** 時，推薦在模組 DI 中注入 `application.Runner`。自 `v0.8.2` 起，透過 `application.WithAuthzTiming(...)` 或每個 `CommandSpec`／`QuerySpec` 的 `AuthzTiming`，你可以精確控制授權發生在開交易前還是開交易後：
 
-### 步驟 2：把 `reg.Codes()` 交給 `tools/archguard`，在寫錯權限字串時立刻攔截
+| `AuthzTiming` 常數 | 執行時機 | 適用場景與安全保證 |
+|---|---|---|
+| **`AuthzTimingInUOW`**（預設） | 在開啟 UOW **之後**、冪等重播與 `work` **之前**執行 `policy.Require(txCtx, ...)` | 搭配讀取 `database.Current(txCtx)` 或列鎖的 DB-backed Authorizer，確保讀到最新交易快照，且**被撤權者絕無法透過舊冪等 Key 重播先前結果** |
+| **`AuthzTimingBeforeUOW`** | 在開啟 UOW **之前**執行 `Permission`；若有 `ResourcePolicy` 仍在交易內執行 | 適合無狀態快取／記憶體內權限檢查，可在佔用資料庫連線前快速拒絕 |
+| **`AuthzTimingBeforeAndInUOW`** | UOW 前先快篩拒絶，開啟 UOW 後再以交易 context 重驗 `Permission` 與 `ResourcePolicy` | 兼具「未授權不佔 DB 連線」與「交易內即時狀態＋冪等防重播」雙重保障 |
 
-開發者最容易犯的錯，是在某支 Handler 裡把 `"books.write"` 拼成 `"book.write"`——直到上線後才發現按鈕永遠 403。只要在專案的 `archguard_test.go` 把 `reg.Codes()` 傳給 `archguard.Config.DefinedPermissions`，`go test` 就會在靜態階段掃描所有 `policy.Require` 與 `.Authorize` 呼叫並報出 `PERMISSION_UNDEFINED`！
+```go
+package example
 
-### 步驟 3：v0.7.0 角色反查、批次計數、級聯刪除與自訂管理權限碼
+import (
+	"context"
+	"encoding/json"
 
-:::tip[New in v0.7.0]
-`v0.7.0` 零遷移演進 `policy.GrantStore` 與 `policy.Manager`（`MemoryGrantStore` 與 `security/policy/database` 同步實作並完全相容 UOW）：
-:::
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
 
-- **名稱反查與成員稽核**：`GetRoleByName`（精確大小寫查詢）、`RoleHolderCounts`（單次聚合消除角色列表 N+1 查詢）、`RoleHolders` 與 `ListRoleAssignments`。
-- **原子級聯刪除**：`DeleteRoleCascade` 於同一交易清除該角色全部指派、角色授權與角色本體（仍保留系統靜態角色不可刪除保護）。
-- **自訂管理權限碼**：`policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` 可依應用命名空間覆寫內建 `permissions.read`／`permissions.manage`。
+type PublishInput struct {
+	BookID string `json:"book_id"`
+}
 
-### 步驟 4：v0.8.0 穩定組合介面、多來源角色所有權與 Standalone PostgreSQL RLS
+type PublishReceipt struct {
+	BookID string `json:"book_id"`
+	Status string `json:"status"`
+}
 
-:::tip[New in v0.8.0]
-`v0.8.0` 針對權限評估與三庫儲存進行系統性安全加固（遷移 `4920005_policy_role_assignment_origin.sql`、`4920006_policy_origin_lock.sql`；詳見 ADR16、ADR17、ADR19）：
-:::
+func publishBookWithRunner(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	idem application.IdempotencyExecutor,
+	idemKey string,
+	in PublishInput,
+	publishFn func(context.Context, string) error,
+) (PublishReceipt, error) {
+	runner, err := application.NewRunner(
+		mgr,
+		authz,
+		idem,
+		application.WithAuthzTiming(application.AuthzTimingInUOW),
+	)
+	if err != nil {
+		return PublishReceipt{}, err
+	}
 
-- **穩定組合與統一父層拒絕**：新增 `policy.PrincipalAuthorizer`、`policy.RestrictionChecker` 與 `policy.RulesExplicitlyDenied`；`*policy.GrantAuthorizer` 統一跨 User／Role／Tenant／System 四層父權限顯式拒絕阻擋語意，確保透明 decorator 包裝不改變授權結果。
-- **多來源角色所有權（`Origin`）**：`policy.RoleAssignment` 新增一級公民 `Origin`，搭配 `SyncOriginRoles`、`UnassignRoleByOrigin` 與穩定鎖列防止空集合併發競態，讓手動角色指派與多個 OIDC IdP 角色同步互不覆寫。
-- **UOW 外獨立讀寫 PostgreSQL `FORCE RLS`**：`security/policy/database.Store` 全方法統一經 `withExec`，於 UOW 外進行入口授權讀取或管理寫入時，在 PostgreSQL 自動以短交易帶入可信 `scope.Current` 的 transaction-local RLS 設定並於三庫單一交易提交。
+	fingerprint, err := json.Marshal(in)
+	if err != nil {
+		return PublishReceipt{}, err
+	}
 
-### 步驟 5：v0.8.2 `application.Runner` 交易內授權時機（`AuthzTiming`）
+	return application.RunCommand(ctx, runner, application.CommandSpec{
+		Permission:     "books.publish",
+		IdempotencyOp:  "books.publish",
+		IdempotencyKey: idemKey,
+		Fingerprint:    fingerprint,
+		AuthzTiming:    application.AuthzTimingBeforeAndInUOW,
+	}, func(txCtx context.Context) (PublishReceipt, error) {
+		if err := publishFn(txCtx, in.BookID); err != nil {
+			return PublishReceipt{}, err
+		}
+		return PublishReceipt{BookID: in.BookID, Status: "published"}, nil
+	})
+}
+```
 
-:::tip[New in v0.8.2]
-`v0.8.2` 為 `application.Runner` 新增 `AuthzTiming` 設定，並將 `Permission` 的預設執行時機調整為 **`AuthzTimingInUOW`**（見 ADR21）：
-:::
+### 方式 C：`policy.Host.Run` 跨租戶受稽核控制面
 
-- **交易內讀取最新權限與列鎖**：`Runner.RunCommand`／`RunQuery` 預設在開啟 UOW 之後、**冪等結果重播與業務 callback 之前**執行 `policy.Require(txCtx, ...)`，讓透過 `database.Current(txCtx)` 讀取最新狀態或加鎖的 DB-backed Authorizer 可直接搭配 `CommandSpec.Permission`／`QuerySpec.Permission` 使用，且被撤權者絕無法透過舊冪等 key 重播結果。
-- **依場景自訂時機**：可透過 `application.WithAuthzTiming(...)` 或個別 `CommandSpec.AuthzTiming`／`QuerySpec.AuthzTiming` 選擇 `AuthzTimingInUOW`、`AuthzTimingBeforeUOW`（開啟 DB 交易前快速擋下無狀態檢查）或 `AuthzTimingBeforeAndInUOW`（雙重檢查）；高敏感入口 `AuthorizedCommand`／`AuthorizedQuery` 則維持原有雙層重驗契約不變。
+極少數平台維運（例如客服協助排查特定租戶）需要跨租戶操作時，**絕不可**為一般業務 Repository 開放「空 Tenant」或萬用字元 `"*"` Scope。請透過獨立的 `policy.Host` 控制面執行，`Host.Run` 會強制拒絕空字串或 `"*"` 的 `targetTenant`，依序驗證可信身分、`Check` 策略與不可跳過的 `Audit` 寫入成功後，才允許執行 `query`：
+
+```go
+package example
+
+import (
+	"context"
+
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func runHostSupportAction(
+	ctx context.Context,
+	targetTenant string,
+	checkHostAdmin func(context.Context, scope.PrincipalRef, string, string) error,
+	recordHostAudit func(context.Context, scope.PrincipalRef, string, string) error,
+	inspectTenant func(context.Context, string) error,
+) error {
+	host := policy.Host{
+		Identity: secid.Identity,
+		Check:    checkHostAdmin,
+		Audit:    recordHostAudit,
+	}
+	return host.Run(ctx, targetTenant, "host.tenant.inspect", inspectTenant)
+}
+```
+
+---
 
 ## 下一步
 
-- 如果你的專案是單純多租戶（一客戶一資料邊界），直接前往 **[HTTP 入口與稽核](http-and-audit.md)** 把認證、授權、交易與安全日誌串起來。
-- 如果需要在同一個 Tenant 下再切出不同部門／子公司（Enterprise／Organization）各自隔離，請先閱讀 **[資源 Scope 與組織擴充](resource-scopes.md)**。
+1. 前往 **[權限定義、角色、四層授權與多來源同步](permissions/definitions-and-grants.md)**：宣告權限階層、`archguard` 靜態檢查、設定角色／四層 Grant 與 OIDC 多來源角色同步。
+2. 前往 **[跨三庫持久化、RLS 與管理 HTTP API](permissions/storage-and-http.md)**：將權限儲存落地到 PostgreSQL／MySQL／SQLite，並掛載管理後台 HTTP 端點。
+3. 若還需要了解如何在 HTTP 請求進入 Application 前串起完整驗證管線與稽核日誌，請接著閱讀 **[HTTP 入口與稽核](http-and-audit.md)** 或 **[資源 Scope 與組織擴充](resource-scopes.md)**。

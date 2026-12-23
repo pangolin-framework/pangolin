@@ -1,6 +1,7 @@
 ---
 title: Entity-First & Config-Driven Portability
-description: Understand panGOlin v0.8.5's core data design principle—building one codebase that deploys across PostgreSQL, MySQL, and SQLite via zero-dependency domain interfaces, EntityMeta[T], and DialectFromConfig.
+sidebar_label: Entity-First
+description: Understand panGOlin v0.9.0's core data design principle—building one codebase that deploys across PostgreSQL, MySQL, and SQLite via zero-dependency domain interfaces, EntityMeta[T], and DialectFromConfig.
 ---
 
 :::tip[New in v0.2.0]
@@ -155,3 +156,9 @@ With the Entity-First foundation in place, each follow-up chapter focuses strict
 - **[Data Seeding & `pangolin seed`](seeding.md)**: DAG-ordered, multi-tenant idempotent seeding with `seed.EnsureEntities[T, K]` and `seed.Runner`.
 - **[Optional `persistence/bob` Adapter](bob-adapter.md)**: Using `stephenafamo/bob` `QueryMod`s in single-engine apps while keeping `ContextualMods` owner and filter enforcement.
 - **[Architecture Guardrails (`archguard`) & Anti-Patterns](../reference/archguard-and-anti-patterns.md)**: Enforcing `SEED_NO_DIALECT_SQL` and `DATAFILTER_SOFT_DELETE_ESCAPE` automatically in `go test`.
+
+:::tip[New in v0.9.0]
+
+When projecting an entity, check its ID, version, tenant, scope and business fields individually. A constructor for new entities may reset the version. See [price snapshots](value-objects.md). Run the [Bookstore snapshot example](../domain/snapshots.md) to see how rollback affects in-memory state.
+
+:::

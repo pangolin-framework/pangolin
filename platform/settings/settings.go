@@ -53,20 +53,79 @@ type Layer struct {
 	Ref  scope.ScopeRef
 	User scope.PrincipalRef
 }
+
+// Definition declares a typed runtime setting, its fallback default, layer
+// participation rules, and intrinsic domain validation.
+//
+// Design rule for developers and AI agents — separate DOMAIN VALIDITY BOUNDS
+// from ADJUSTABLE MANAGEMENT POLICIES:
+//   - Put intrinsic domain, protocol, or mathematical invariants in Validate
+//     (e.g., percentage 0..100, TCP port 0..65535, duration > 0, valid URL).
+//   - Keep adjustable operational or administrative policies (e.g., max upload
+//     size 50 MiB, scan timeout 120s) in Default with DisallowUserLayer: true,
+//     and do NOT hardcode those policy values as upper bounds in Validate —
+//     operators and tenants must remain able to raise or lower them at runtime.
 type Definition struct {
-	Key               string
-	Default           json.RawMessage
-	Inherit           bool
+	// Key is the unique setting identifier (dots are literal characters, not split
+	// paths; Config lookups match the exact key "Settings:" + Key).
+	Key string
+
+	// Default is the lowest-precedence JSON fallback (Default < Config < Global <
+	// Tenant < Enterprise < Organization < User).
+	//
+	// WARNING for features.Definition{Ceiling: true}: Default IS included in the
+	// ceiling intersection (Candidates ends with Default). When a setting backs a
+	// Ceiling feature, Default MUST be the true domain/system maximum (e.g., true
+	// for a boolean switch or 100 for a percentage cap), NOT an everyday policy
+	// default like 50 MiB or 120s, which would become an unbreakable cap.
+	Default json.RawMessage
+
+	// Inherit controls whether Resolve walks Enterprise, Tenant, Global, and
+	// Config above Default. When false, only User (unless DisallowUserLayer),
+	// own-scope, and Default participate (unless locked by WithLockedConfiguration).
+	Inherit bool
+
+	// DisallowUserLayer MUST be true for tenant/organization administrative or
+	// security policies (e.g., upload limit 50 MiB, scan timeout 120s, API key
+	// rules, AI governance switches) so ordinary users holding settings.write.user
+	// cannot override or weaken scope policy on LayerUser. Leave false only for
+	// true personal preferences (e.g., theme, locale).
 	DisallowUserLayer bool
-	Validate          func(json.RawMessage) error
-	Group             string
-	DisplayName       string
-	Description       string
-	Encrypted         bool
+
+	// Validate enforces ONLY intrinsic domain/protocol/mathematical invariants
+	// determined by domain know-how — for example:
+	//   - percentage: 0 <= v <= 100
+	//   - TCP port:   0 <= v <= 65535
+	//   - upload cap or timeout: v > 0 (positive bytes or seconds)
+	// NEVER hardcode an adjustable administrative policy (such as <= 50 MiB or
+	// <= 120s) inside Validate, or admins will be unable to raise it via Settings
+	// without changing code and redeploying.
+	Validate func(json.RawMessage) error
+
+	// Group is an optional metadata group label returned by Inspect.
+	Group string
+	// DisplayName is an optional human-readable label returned by Inspect.
+	DisplayName string
+	// Description is an optional human-readable explanation returned by Inspect.
+	Description string
+
+	// Encrypted seals stored values at rest using AES-256-GCM bound to (layer, key)
+	// AAD, requires WithEncryptor, masks Inspect output as "[REDACTED]", and skips
+	// caching. Use only for secrets (SMTP passwords, API tokens), not ordinary policies.
+	Encrypted bool
+
+	// ListItemValidator enforces intrinsic domain invariants on each element when
+	// the setting value is a JSON array.
 	ListItemValidator func(json.RawMessage) error
-	ListItemKey       func(json.RawMessage) (string, error)
-	BeforeItemRemove  func(ctx context.Context, layer Layer, itemKey string, item json.RawMessage) error
-	BeforeDelete      func(ctx context.Context, layer Layer, current json.RawMessage) error
+	// ListItemKey extracts a unique stable identifier from each element of a JSON
+	// array setting so duplicate items are rejected and deletions can be guarded.
+	ListItemKey func(json.RawMessage) (string, error)
+	// BeforeItemRemove guards removal of a keyed array element; returning an error
+	// aborts the update with ErrDeleteProtected.
+	BeforeItemRemove func(ctx context.Context, layer Layer, itemKey string, item json.RawMessage) error
+	// BeforeDelete guards deleting/resetting a stored layer value; returning an
+	// error aborts the delete with ErrDeleteProtected.
+	BeforeDelete func(ctx context.Context, layer Layer, current json.RawMessage) error
 }
 type Snapshot struct {
 	Version  uint64

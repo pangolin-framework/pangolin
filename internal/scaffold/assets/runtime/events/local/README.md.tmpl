@@ -8,3 +8,7 @@
 
 
 Local Event Handler 在 UOW 的受控完成階段可呼叫標準 application.Command／application.Query，其 Required work 加入相同根交易；Handler 捕捉巢狀失敗也不能清除 rollback-only。RequiresNew 與一般外部 Completing 重入仍拒絕。
+
+## v0.9.0 新增
+
+以受管 FIFO 隔離 Nested 佇列，入列及交付每個 Handler 時分別擷取快照。Handler 同步加入 Required，返回後視圖失效。私有可變 Entity 必須明確投影。

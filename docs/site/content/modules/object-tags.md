@@ -1,5 +1,6 @@
 ---
 title: 物件標籤與分享碼橋接（ObjectTags）
+sidebar_label: 物件標籤
 description: 兩張表無外鍵的多型物件標籤目錄、權限與資料可見性解耦、批次防 N+1 載入、前向篩選與反查，以及獨立 ObjectTags × ShareLinks 橋接模組。
 ---
 

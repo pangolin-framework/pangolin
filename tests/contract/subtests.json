@@ -1080,8 +1080,8 @@
       "status": "planned",
       "setup": "外層已有寫入、內層回傳錯誤",
       "stimulus": "外層捕捉錯誤並回傳 nil；另測顯式 SetRollbackOnly",
-      "expected": "外層返回 UOW_ROLLBACK_ONLY，所有同交易修改與 Outbox 都未提交",
-      "source_sha256": "af375103eea53fb61950269a7d894b8f4808563e6ac57be31b745d0d580b0878",
+      "expected": "無 Nested 時根回 UOW_ROLLBACK_ONLY，資料與 Outbox 不提交。另驗 Nested 中吞錯只撤銷該分支",
+      "source_sha256": "d29a0eaaf65ca42ba75df04a99c1c50e06363a8fb9f12c54e11d9e427bc210a3",
       "fixture": "tests/fixtures/manifest.json",
       "subtests": [
         {
@@ -1097,6 +1097,41 @@
           "assertion_ref": "A22.expected",
           "status": "planned",
           "evidence": "artifacts/{commit}/{profile}/A22/explicit-rollback-only/"
+        },
+        {
+          "id": "A22/nested-rollback-and-continue",
+          "stimulus_variant": "nested-rollback-and-continue",
+          "assertion_ref": "A22.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A22/nested-rollback-and-continue/"
+        },
+        {
+          "id": "A22/nested-force-root",
+          "stimulus_variant": "nested-force-root",
+          "assertion_ref": "A22.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A22/nested-force-root/"
+        },
+        {
+          "id": "A22/nested-event-hook-isolation",
+          "stimulus_variant": "nested-event-hook-isolation",
+          "assertion_ref": "A22.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A22/nested-event-hook-isolation/"
+        },
+        {
+          "id": "A22/nested-managed-atomic-merge",
+          "stimulus_variant": "nested-managed-atomic-merge",
+          "assertion_ref": "A22.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A22/nested-managed-atomic-merge/"
+        },
+        {
+          "id": "A22/nested-unknown",
+          "stimulus_variant": "nested-unknown",
+          "assertion_ref": "A22.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A22/nested-unknown/"
         }
       ]
     },
@@ -1229,8 +1264,8 @@
       "status": "planned",
       "setup": "公開 API 與傳入未知 Propagation 的測試",
       "stimulus": "嘗試未支援的傳播／Savepoint 呼叫",
-      "expected": "公開契約無 Savepoint／Suppress 入口；未知模式回傳 UOW_OPTIONS_INVALID，無 callback／Begin",
-      "source_sha256": "f42663474994ec2fb0d8ba9fd650ffd676ca3c42f465516d0122d72ca6108904",
+      "expected": "只允許 Within 的 Nested，無手動 Savepoint／Suppress 入口。未知模式回 UOW_OPTIONS_INVALID，無 callback／Begin",
+      "source_sha256": "2827c83ea4c1406c18cb77b4c55adb5dcf2619229c42d0a447ac1bb37799531a",
       "fixture": "tests/fixtures/manifest.json",
       "subtests": [
         {
@@ -1253,6 +1288,34 @@
           "assertion_ref": "A27.expected",
           "status": "planned",
           "evidence": "artifacts/{commit}/{profile}/A27/no-suppress-api/"
+        },
+        {
+          "id": "A27/nested-admission",
+          "stimulus_variant": "nested-admission",
+          "assertion_ref": "A27.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A27/nested-admission/"
+        },
+        {
+          "id": "A27/nested-limits",
+          "stimulus_variant": "nested-limits",
+          "assertion_ref": "A27.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A27/nested-limits/"
+        },
+        {
+          "id": "A27/nested-routing",
+          "stimulus_variant": "nested-routing",
+          "assertion_ref": "A27.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A27/nested-routing/"
+        },
+        {
+          "id": "A27/nested-sql-guard",
+          "stimulus_variant": "nested-sql-guard",
+          "assertion_ref": "A27.expected",
+          "status": "planned",
+          "evidence": "artifacts/{commit}/{profile}/A27/nested-sql-guard/"
         }
       ]
     },

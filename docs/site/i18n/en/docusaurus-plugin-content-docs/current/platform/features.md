@@ -1,68 +1,164 @@
 ---
-title: Features and Quotas (Feature Flags & Quotas)
-description: After Permission authorization succeeds, manage Boolean feature flags, Quota limits, and ordered Enum plan tiers, using Ceiling to prevent lower layers from overriding upper limits.
+title: Feature Flags (features.Service)
+sidebar_label: Feature Flags
+description: Enforce panGOlin's permission-before-feature invariant with Settings-backed Feature Flags (features.Service), Ceiling convergence, and ScopeKinds filtering.
 ---
 
-> **Where you are in the architecture**: `Passed Permission Check →` **`[ platform/features (evaluate whether customer plan enables feature / quota cap) ]`**
+> **Where You Are in the Architecture**: `Passed Permission Check →` **`[ platform/features (Settings-backed Feature Flags & Ceiling Caps) ]`**
 >
-> **Recommended prerequisites**: Run the [Layered Settings complete example](settings.mdx) (`go run ./platform-services`) first and review the `books.limit` and `books.edit` output.
-
-## Why Must Features and Permissions Be Strictly Separated?
-
-In multi-tenant product development, two concepts are frequently conflated:
-- **Permission**: Determines whether "**this user** is authorized to perform this action" (security boundary).
-- **Feature (Product Capability / Plan Quota)**: Determines whether "**the plan this customer purchased** includes this capability and how many records they can create" (commercial boundary).
-
-panGOlin enforces two safeguards in `platform/features`:
-1. **Check Permission first; skip Settings entirely on failure**: If the user lacks the required Permission (or the authoritative source fails), `Evaluate` denies immediately and never lets a Feature set to `true` grant access.
-2. **Features never back-propagate into normal Permissions**: Turning off a feature flag simply makes that Feature unavailable; it does not alter the user's underlying Permission evaluation.
+> **Recommended Prerequisite**: Read [Layered Settings (Settings)](settings.mdx) (`go run ./platform-services`) and [Permissions and Authorization Overview](../security/authorization.mdx) first.
+>
+> **Related Page**: Model B **SaaS Editions / Plans** (`PlanEvaluator`, cross-3-DB `platform/features/database`, and 8 admin HTTP endpoints) now lives on **[Editions & Quotas](editions-and-quotas.md)**.
 
 ---
 
-## 1. Defining and Evaluating Features
+## 1. Core Architecture: Separating Permissions from Features
 
-Register a list of capabilities using `features.New(settingsResolver, authorizer, definitions)`. Each `features.Definition` must explicitly specify `Setting` (the corresponding setting key), `Permission` (the required prerequisite permission), and `Kind` (value type), and may optionally set `ScopeKinds` to restrict allowed Scope kinds (leaving it empty accepts any authorized Scope).
+In multi-tenant SaaS development, two distinct concerns are often conflated:
+- **Permission**: Answers "is **this user** authorized to perform this action?" (security boundary).
+- **Feature / Edition**: Answers "does **this customer's plan** include this capability, and what is their usage quota?" (commercial boundary).
 
-Three strictly typed kinds are supported (mismatched types or unknown features always return `FEATURE_INVALID`):
+`platform/features` enforces two non-negotiable protections:
+1. **Permission first; skip Settings/Plans on failure**: Whenever a feature declares a `Permission`, `Evaluate` and `PlanEvaluator.Resolve` invoke `policy.Require(ctx, authz, perm, nil)` first. If the caller lacks the permission or the authority fails, access is denied immediately regardless of whether the feature is enabled.
+2. **Features never weaken or grant Permissions**: Turning a feature off only disables that capability or quota; it never alters ordinary permission decisions.
 
-| `Kind` | Valid Values | Rejected Invalid Values | Result Field |
+### Choosing Between the Two Models in `platform/features`
+
+The package provides two complementary models for different SaaS needs:
+
+```text
+                        ┌─► Model A: features.Service (Settings-backed Feature Flags)
+                        │     Reads platform/settings (5-7 layers + ScopeKinds + Ceiling caps)
+Your Service / Handler ─┤     Best for: Org/user hierarchical caps and settings-coupled flags
+                        │
+                        └─► Model B: features.PlanEvaluator (SaaS Editions / Plans)
+                              Reads EditionStore (Default < Edition < Tenant)
+                              Best for: Pricing tiers (Free / Pro / Enterprise), per-tenant overrides & admin API
+```
+
+| Dimension | Model A: `features.Service` (Settings-backed) | Model B: `features.PlanEvaluator` (Editions / Plans) |
+|---|---|---|
+| **Backing Store** | `platform/settings` (5-7 layer inheritance & versioned cache) | `features.EditionStore` (`MemoryEditionStore` or cross-3-DB `features/database`) |
+| **Supported Types** | `features.Boolean`, `features.Quota` (`>= 0`), `features.Enum` | `features.Toggle`, `features.Numeric` (negative = unlimited), `features.Selection` |
+| **Layering Model** | User / Org / Enterprise / Tenant / Global / Config / Default with optional `Ceiling: true` | Fixed 3 layers: `Default < Edition < Tenant` override |
+| **Scope Control** | Optional `Definition.ScopeKinds` allowlist | Tenant-scoped plan & quota resolution (`ScopeBinding.Ref.TenantID`) |
+| **Guards & HTTP** | Typed `Value` returned from `Service.Evaluate(ctx, key)` | Built-in `RequireFeature`, `RequireQuota`, `RequireFeatureMiddleware`, and 8 admin HTTP routes |
+
+> This page covers **Model A (`features.Service`)**. For standard SaaS pricing tiers, tenant overrides, and management APIs, head to **[Editions & Quotas (Model B)](editions-and-quotas.md)**.
+
+---
+
+## 2. Model A: Settings-Backed Feature Flags (`features.Service`)
+
+### Strict Typing and Validation
+
+Register flags via `features.New(settingsResolver, authorizer, definitions)`. Each `features.Definition` declares:
+- `Setting`: Corresponding setting key in `platform/settings`.
+- `Permission`: Mandatory prerequisite permission code.
+- `Kind`: Strictly typed value kind (mismatched types or unknown keys always return `features.ErrInvalid` / `FEATURE_INVALID`).
+- `ScopeKinds` (optional): Allowlist of authorized scope kinds (empty allows any trusted scope; mismatches return `scope.ErrDenied`).
+
+| `Kind` | Valid JSON Values | Rejected Invalid Values | Result Field |
 |---|---|---|---|
 | `features.Boolean` | `true` / `false` | `null`, numbers, strings | `val.Boolean` |
-| `features.Quota` | Non-negative integer (`>= 0`) | Negative numbers, floats, `null` | `val.Quota` |
-| `features.Enum` | Strings listed in `Definition.Options` | Values outside the option list | `val.Enum` |
+| `features.Quota` | Non-negative integer (`>= 0`) | Negative integers, floats, `null` | `val.Quota` |
+| `features.Enum` | Strings listed in `Definition.Options` | Any string outside `Options` | `val.Enum` |
 
----
+### Standard Override vs. Ceiling Convergence (`Ceiling: true`)
 
-## 2. Standard Override vs. Ceiling Convergence (`Ceiling: true`)
+- **Preference flag (`Ceiling: false`, default)**: Uses `settings.Result.Value` (highest-priority layer wins).
+- **Commercial / security limit (`Ceiling: true`)**: Evaluates all `settings.Result.Candidates` (**including `Default`**) to converge to the strictest bound so lower layers can never exceed a parent/plan cap:
 
-This is the easiest place to get SaaS quota logic wrong. Consider two examples:
-- **Scenario A (Standard preference flag, e.g. "Show tips")**: The company (Tenant) defaults to `false`, and an employee sets `true` -> use the employee's highest-priority override (`Ceiling: false`, the default).
-- **Scenario B (Security or paid quota cap, e.g. "Max books allowed")**: The company's plan allows at most `10` books (Tenant = `10`). If an employee sets `50` at the User layer, **the employee must never override and exceed the company's plan limit**! In this case you must explicitly set **`Ceiling: true`**.
-
-When `Ceiling: true` is enabled, the engine converges all candidate layers (**including `Default`**) to the strictest bound:
-
-| Type | Convergence Rule with `Ceiling: true` | Practical Tip |
+| Type | Convergence Rule (`Ceiling: true`) | Practical Pitfall Warning |
 |---|---|---|
-| **Boolean** | Enabled only when **every** candidate layer is `true` (any upper `false` disables it) | `Default` must be `true` (allowing the highest ceiling), otherwise you will accidentally disable all lower layers! |
-| **Quota** | Takes the **minimum** across all candidate layers (e.g., Tenant=10, User=50 -> effective quota `10`) | `Default` must be set to the product's maximum allowed cap. |
-| **Enum** | Follows the low-to-high order of `Options` and picks the **lowest tier** (e.g., in `["basic", "pro"]`, a parent `basic` caps a child's `pro`) | `Options` is an ordered tier ladder, not an arbitrary string intersection. |
+| **Boolean** | Enabled only when **every** candidate layer is `true` | Set `Default` to `true` (maximum capability), or it will disable all tenants |
+| **Quota** | Picks the **minimum** across all candidate layers (e.g., Tenant=10, User=50 → `10`) | Set `Default` to the product's maximum allowed quota |
+| **Enum** | Picks the **lowest tier** according to `Options` order (e.g., `["basic", "pro"]`) | Order `Options` strictly from lowest tier to highest tier |
+
+:::warning[Do NOT misuse `Ceiling: true` for domain ranges or adjustable management policies]
+- **Domain validity ranges (domain know-how)**: Values such as percentage `0–100` or TCP port `0–65535` belong in `settings.Definition.Validate` (or `FeatureDefinition.Min` / `Max` in Model B), **not** `Ceiling`.
+- **Adjustable management policies**: Operational defaults such as upload size `50 MiB` or scan timeout `120s` must remain adjustable both **up and down** by admins. If you store `50 MiB` or `120s` as `settings.Definition.Default` and enable `Ceiling: true`, lower layers will be permanently capped at `50 MiB` / `120s` and unable to raise it. Use regular `platform/settings` (`Ceiling: false`, `DisallowUserLayer: true`, domain-only `Validate > 0`) or Model B **`PlanEvaluator`** (`Default < Edition < Tenant`, overridable in both directions).
+- **Use `Ceiling: true` only** for strict monotonic limits where lower layers may tighten further and never loosen, with `Default` set to the true domain/system maximum (e.g., `true` for a boolean kill-switch or `100` for a percentage cap).
+:::
+
+### Example: Defining and Evaluating Settings-Backed Feature Flags
+
+```go
+package example
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/pangolin-framework/pangolin/platform/features"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
+
+func evaluateSettingsBackedFeatures(
+	ctx context.Context,
+	resolver features.Resolver,
+	authz policy.Authorizer,
+) error {
+	svc, err := features.New(resolver, authz, map[string]features.Definition{
+		"books.limit": {
+			Setting:    "books.max_count",
+			Permission: "books.read",
+			Kind:       features.Quota,
+			Ceiling:    true,
+			ScopeKinds: []string{"tenant", "org.organization"},
+		},
+		"books.export": {
+			Setting:    "books.export_enabled",
+			Permission: "books.export",
+			Kind:       features.Boolean,
+			Ceiling:    true,
+		},
+		"books.plan_tier": {
+			Setting:    "books.tier",
+			Permission: "books.read",
+			Kind:       features.Enum,
+			Ceiling:    true,
+			Options:    []string{"basic", "pro", "enterprise"},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	limit, err := svc.Evaluate(ctx, "books.limit")
+	if err != nil {
+		return err
+	}
+	exportFlag, err := svc.Evaluate(ctx, "books.export")
+	if err != nil {
+		return err
+	}
+	tier, err := svc.Evaluate(ctx, "books.plan_tier")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("quota=%d export=%v tier=%s (ver=%d)\n", limit.Quota, exportFlag.Boolean, tier.Enum, limit.Version)
+	return nil
+}
+```
 
 ---
 
-## 3. Lifecycle and Ownership
+## 3. Error Reference & Lifecycle Ownership
 
-The `features` service itself holds no background goroutines or resources requiring shutdown; persistence is delegated entirely to the underlying Settings Provider.
+| Error Sentinel | Code String | HTTP Status | Typical Cause |
+|---|---|---|---|
+| `features.ErrInvalid` | `"FEATURE_INVALID"` | `400` | Unknown feature, kind mismatch, or enum value outside `Options` |
+| `scope.ErrDenied` | `"PERMISSION_DENIED"` | `403` | Missing prerequisite `Permission` or disallowed `ScopeKinds` |
+
+> Model B (`PlanEvaluator`) error sentinels (`ErrNotFound`, `ErrFeatureDisabled`, `ErrQuotaExceeded`) and `*sql.DB` ownership are documented on **[Editions & Quotas](editions-and-quotas.md)**.
+
+- **Lifecycle**: `features.Service` runs no background goroutines and holds no closable handles; Settings persistence belongs to the underlying Settings Provider.
+
+---
 
 ## Next Steps
 
-Head to **[Scoped Memory Cache](cache.md)** to learn how business data caches can benefit from the same full Scope isolation and concurrent stampede protection (Singleflight).
-
-
-## Editions & Plans
-
-:::tip[New in v0.4.0]
-`v0.4.0` extends `platform/features` with cross-3-DB `platform/features/database` (migration `4700002_editions.sql`) and `platform/features/http` management endpoints.
-:::
-
-- Modules declare `Group` and typed `FeatureDefinition` (`Toggle`, `Numeric`, `Selection`, bounds/custom `Validator`, i18n keys, and optional required `Permission`) via `features.NewDefinitionBuilder()`.
-- `features.PlanEvaluator` resolves values in `Default < Edition < Tenant` order while always evaluating security permissions first, and exposes `RequireFeature`, `RequireQuota`, and `RequireFeatureMiddleware`.
+- Head to **[Editions & Quotas](editions-and-quotas.md)** to manage Free / Pro / Enterprise plans with `PlanEvaluator`, `platform/features/database`, and 8 admin HTTP endpoints.
+- Head to **[Cache & Ephemeral Store](cache.md)** to add full scope isolation and concurrent request coalescing (Singleflight) to your business data caches.
+- Review **[Permissions and Authorization Overview](../security/authorization.mdx)** for how permissions and features work together across use cases.

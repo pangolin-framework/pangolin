@@ -1,6 +1,6 @@
 ---
 title: API Key Auth (modules/apikey)
-sidebar_label: API Key Auth
+sidebar_label: API Keys
 description: Complete guide to wiring panGOlin's modules/apikey—cross-3-DB migrations, plugging into identity.Pipeline and X-API-Key extraction, enforcing the creator permission ceiling via Authorizer, zero-downtime rotation, revocation hooks, and expiry reminders.
 ---
 
@@ -408,6 +408,14 @@ func notifyExpiringKeysJob(ctx context.Context, svc *apikey.Service, target scop
   `transport.OneCredential` fails closed with `ErrAmbiguousCredential` (401) rather than guessing which credential was intended.
 - **❌ Pitfall: Logging plaintext secrets or trying to display them again later**
   `APIKey.SecretHash` and `PrevSecretHash` carry `json:"-"`; list UIs display only the non-secret `Prefix` hint (e.g., `pgak_7xK9mPqR` or `acme_live_7xK9mPqR`).
+
+## Attribute actions to the creator
+
+:::tip[New in v0.9.0]
+The service principal is the default. With `Config.CreatorAsPrincipal`, `creator_bound` keys use the creator as principal and audit records include `delegated_key_id`. Use `NewAuthorizer` and `policy.Require` to enforce current permissions, the key ceiling and the original scope. Delegated credentials cannot issue or rotate keys.
+
+For SQL audit records, apply `audit.MigrationsFor` and `audit.ChainMigrationsFor` through `4900002_audit_v060.sql` to add `extra_properties` first.
+:::
 
 ## Next Steps
 

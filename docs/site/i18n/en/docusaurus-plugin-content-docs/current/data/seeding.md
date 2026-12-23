@@ -1,5 +1,6 @@
 ---
 title: Data Seeding & pangolin seed
+sidebar_label: Data Seeding
 description: Run multi-tenant, Module-DAG-ordered idempotent data seeds with persistence/seed, seed.EnsureEntities, and the pangolin seed CLI.
 ---
 

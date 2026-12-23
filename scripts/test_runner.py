@@ -58,7 +58,7 @@ def integration_tagged_packages(root=ROOT, exclude=()):
         errors="replace",
     )
     if out.returncode != 0:
-        return []
+        raise ValueError("integration package discovery failed: " + out.stderr.strip())
     for raw in out.stdout.splitlines():
         rel = raw.strip().replace("\\", "/")
         if not rel or rel.startswith(("artifacts/", ".cache/", "docs/")):
@@ -79,6 +79,24 @@ def integration_tagged_packages(root=ROOT, exclude=()):
             if pkg_dir not in excluded and not is_usecase_package(pkg_dir):
                 dirs.add(pkg_dir)
     return sorted(dirs)
+
+
+def integration_race_commands(packages, root=ROOT):
+    """Run each tagged package from its owning Go module, including nested modules."""
+    groups = {}
+    for package in packages:
+        path = Path(package)
+        module = next((p for p in (path, *path.parents) if (root / p / "go.mod").is_file()), Path("."))
+        relative = path.relative_to(module).as_posix()
+        groups.setdefault(module, []).append("." if relative == "." else "./" + relative)
+
+    flags = ["test", "-p=1", "-count=1", "-json", "-race", "-tags=integration"]
+    for module, dirs in sorted(groups.items()):
+        if module == Path("."):
+            yield "race", ["go", *flags, *dirs]
+        else:
+            name = "race-" + "-".join(module.parts)
+            yield name, ["go", "-C", module.as_posix(), *flags, *dirs]
 
 
 def validate_usecase_tests(text, *, profile="fast", module="root", commit=None):
@@ -384,8 +402,8 @@ def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
             # tests/designcorrections) here so zero tests are executed twice.
             extra_race_dirs = integration_tagged_packages(ROOT, exclude=integration_dirs)
             race_dirs = extra_race_dirs or [p for p in contracts.go_packages(tags=True) if not is_usecase_package(p)]
-            race = execute(["go", "test", "-p=1", "-count=1", "-json", "-race", "-tags=integration", *race_dirs], "race")
-            validate_tests(race)
+            for name, argv in integration_race_commands(race_dirs):
+                validate_tests(execute(argv, name))
         validate_commands(report["commands"], args.race)
         if extra_steps:
             extra_steps(report, output, execute)

@@ -1,5 +1,6 @@
 ---
 title: SQLite Adapter 組裝
+sidebar_label: SQLite
 description: 在組裝層接上純 Go SQLite（檔案或記憶體模式），理解 Serializable 強制要求與單一 writer 限制。
 ---
 

@@ -15,9 +15,12 @@ import (
 	"unicode"
 
 	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/identity"
 )
+
+const defaultMaxHTMLBytes int64 = 2 << 20
 
 // EndpointConfig holds shared transport dependencies configured once at startup
 // and reused across every CommandEndpoint and QueryEndpoint without rebuilding
@@ -75,6 +78,10 @@ type EndpointOption func(*endpointOptions) error
 type endpointOptions struct {
 	timeout             time.Duration
 	maxBodyBytes        int64
+	maxHTMLBytes        int64
+	maxHTMLBytesSet     bool
+	scopeCleanupTimeout time.Duration
+	scopeCleanupSet     bool
 	status              int
 	permission          string
 	entry               func(context.Context) error
@@ -186,13 +193,19 @@ func WithMaxBodyBytes(n int64) EndpointOption {
 }
 
 func (ep *Endpoints) buildOptions(query bool, opts []EndpointOption) (endpointOptions, error) {
+	return ep.buildOptionsFor(query, false, opts)
+}
+
+func (ep *Endpoints) buildOptionsFor(query, html bool, opts []EndpointOption) (endpointOptions, error) {
 	if ep == nil {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
 	resolved := endpointOptions{
-		timeout:      ep.config.Timeout,
-		maxBodyBytes: ep.config.MaxBodyBytes,
-		status:       http.StatusOK,
+		timeout:             ep.config.Timeout,
+		maxBodyBytes:        ep.config.MaxBodyBytes,
+		maxHTMLBytes:        defaultMaxHTMLBytes,
+		scopeCleanupTimeout: ep.config.Timeout,
+		status:              http.StatusOK,
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -202,6 +215,9 @@ func (ep *Endpoints) buildOptions(query bool, opts []EndpointOption) (endpointOp
 			return endpointOptions{}, err
 		}
 	}
+	if !resolved.scopeCleanupSet {
+		resolved.scopeCleanupTimeout = resolved.timeout
+	}
 	if resolved.permission == "" && resolved.entry == nil {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
@@ -209,6 +225,9 @@ func (ep *Endpoints) buildOptions(query bool, opts []EndpointOption) (endpointOp
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
 	if query && (resolved.idempotencyHeader != "" || resolved.resourcePolicy != nil) {
+		return endpointOptions{}, uow.ErrOptionsInvalid
+	}
+	if !html && (resolved.maxHTMLBytesSet || resolved.scopeCleanupSet) {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
 	return resolved, nil
@@ -223,10 +242,34 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 	if handler == nil {
 		return nil, uow.ErrOptionsInvalid
 	}
-	resolved, err := ep.buildOptions(false, opts)
+	resolved, err := ep.buildOptionsFor(false, false, opts)
 	if err != nil {
 		return nil, err
 	}
+	return ep.newCommandHandler(resolved, nil, func(c context.Context, _ di.Scope, in Input[Req]) (Res, error) {
+		return handler(c, in)
+	}, func(w http.ResponseWriter, cloned *http.Request, _ context.Context, wroteHeader *bool, opID string, result Res) {
+		encoded, marshalErr := marshalResponse(result)
+		if marshalErr != nil {
+			*wroteHeader = true
+			writeProblem(w, cloned, http.StatusInternalServerError, "INTERNAL", opID, "committed")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		*wroteHeader = true
+		w.WriteHeader(resolved.status)
+		if _, writeErr := w.Write(encoded); writeErr != nil {
+			slog.Error("HTTP response failed after commit", "operation_id", opID, "outcome", "committed")
+		}
+	}), nil
+}
+
+func (ep *Endpoints) newCommandHandler[Req, Res any](
+	resolved endpointOptions,
+	openScope func(context.Context) (di.Scope, error),
+	run func(context.Context, di.Scope, Input[Req]) (Res, error),
+	writeSuccess func(http.ResponseWriter, *http.Request, context.Context, *bool, string, Res),
+) http.Handler {
 	cfg := ep.config
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel, cloned, fail, ok := ep.admit(w, r, resolved)
@@ -237,8 +280,14 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 			return
 		}
 		defer cancel()
+		wroteHeader := false
+		var opID string
 		defer func() {
 			if recover() != nil {
+				if wroteHeader {
+					slog.Error("HTTP response panicked after header write", "operation_id", opID, "outcome", "committed")
+					return
+				}
 				fail(errors.New("INTERNAL"))
 			}
 		}()
@@ -273,8 +322,28 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 			return
 		}
 
+		var sc di.Scope
+		if openScope != nil {
+			var scopeErr error
+			sc, scopeErr = openScope(ctx)
+			if scopeErr != nil || isNilInterface(sc) {
+				fail(ErrApplicationScope)
+				return
+			}
+			defer func() {
+				closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), resolved.scopeCleanupTimeout)
+				defer closeCancel()
+				if closeErr := sc.Close(closeCtx); closeErr != nil {
+					slog.Error("HTTP endpoint DI scope cleanup failed",
+						"code", ErrApplicationScope.Error(),
+						"operation_id", opID,
+						"trace_id", cloned.Header.Get("X-Request-ID"),
+					)
+				}
+			}()
+		}
+
 		var result Res
-		var opID string
 		err = application.Command(ctx, cfg.Manager, func(c context.Context) error {
 			if s, hasScope := cfg.Manager.Current(c); hasScope {
 				opID = s.ID()
@@ -290,7 +359,7 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 				}
 			}
 			var workErr error
-			result, workErr = handler(c, Input[Req]{Body: body, Request: cloned, IdempotencyKey: idemKey})
+			result, workErr = run(c, sc, Input[Req]{Body: body, Request: cloned, IdempotencyKey: idemKey})
 			return workErr
 		})
 		if err != nil {
@@ -298,20 +367,12 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 			return
 		}
 		if resolved.status == http.StatusNoContent {
+			wroteHeader = true
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		encoded, err := marshalResponse(result)
-		if err != nil {
-			writeProblem(w, cloned, http.StatusInternalServerError, "INTERNAL", opID, "committed")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resolved.status)
-		if _, err = w.Write(encoded); err != nil {
-			slog.Error("HTTP response failed after commit", "operation_id", opID, "outcome", "committed")
-		}
-	}), nil
+		writeSuccess(w, cloned, ctx, &wroteHeader, opID, result)
+	})
 }
 
 // QueryEndpoint builds a startup-initialized, type-safe HTTP handler for a
@@ -322,10 +383,24 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 	if handler == nil {
 		return nil, uow.ErrOptionsInvalid
 	}
-	resolved, err := ep.buildOptions(true, opts)
+	resolved, err := ep.buildOptionsFor(true, false, opts)
 	if err != nil {
 		return nil, err
 	}
+	return ep.newQueryHandler(resolved, nil, func(c context.Context, _ di.Scope, in QueryInput) (Res, error) {
+		return handler(c, in)
+	}, func(w http.ResponseWriter, cloned *http.Request, _ context.Context, wroteHeader *bool, _ func(error), result Res) {
+		*wroteHeader = true
+		writeResultWithStatus(w, cloned, resolved.status, result)
+	}), nil
+}
+
+func (ep *Endpoints) newQueryHandler[Res any](
+	resolved endpointOptions,
+	openScope func(context.Context) (di.Scope, error),
+	run func(context.Context, di.Scope, QueryInput) (Res, error),
+	writeSuccess func(http.ResponseWriter, *http.Request, context.Context, *bool, func(error), Res),
+) http.Handler {
 	cfg := ep.config
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel, cloned, fail, ok := ep.admit(w, r, resolved)
@@ -336,8 +411,13 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 			return
 		}
 		defer cancel()
+		wroteHeader := false
 		defer func() {
 			if recover() != nil {
+				if wroteHeader {
+					slog.Error("HTTP query response panicked after header write", "trace_id", cloned.Header.Get("X-Request-ID"))
+					return
+				}
 				fail(errors.New("INTERNAL"))
 			}
 		}()
@@ -357,6 +437,26 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 			return
 		}
 
+		var sc di.Scope
+		if openScope != nil {
+			var scopeErr error
+			sc, scopeErr = openScope(ctx)
+			if scopeErr != nil || isNilInterface(sc) {
+				fail(ErrApplicationScope)
+				return
+			}
+			defer func() {
+				closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), resolved.scopeCleanupTimeout)
+				defer closeCancel()
+				if closeErr := sc.Close(closeCtx); closeErr != nil {
+					slog.Error("HTTP endpoint DI scope cleanup failed",
+						"code", ErrApplicationScope.Error(),
+						"trace_id", cloned.Header.Get("X-Request-ID"),
+					)
+				}
+			}()
+		}
+
 		var result Res
 		err = application.Query(ctx, cfg.Manager, func(c context.Context) error {
 			if resolved.resourceCheck != nil {
@@ -365,7 +465,7 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 				}
 			}
 			var workErr error
-			result, workErr = handler(c, QueryInput{Request: cloned})
+			result, workErr = run(c, sc, QueryInput{Request: cloned})
 			return workErr
 		})
 		if err != nil {
@@ -373,11 +473,12 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 			return
 		}
 		if resolved.status == http.StatusNoContent {
+			wroteHeader = true
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writeResultWithStatus(w, cloned, resolved.status, result)
-	}), nil
+		writeSuccess(w, cloned, ctx, &wroteHeader, fail, result)
+	})
 }
 
 func (ep *Endpoints) admit(w http.ResponseWriter, r *http.Request, resolved endpointOptions) (ctx context.Context, cancel context.CancelFunc, cloned *http.Request, fail func(error), ok bool) {

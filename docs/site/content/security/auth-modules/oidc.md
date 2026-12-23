@@ -1,6 +1,6 @@
 ---
 title: 外部登入（modules/identity/oidc）
-sidebar_label: 外部登入（OIDC）
+sidebar_label: 外部登入（OIDC Client）
 description: 完整教學如何安裝獨立子模組 modules/identity/oidc、執行 4400002 資料庫遷移、以 KeyRing 加密管理動態 Provider、實作 Auth-Code + PKCE 登入與未綁定 create/bind HTTP 流程，並自動同步 IdP 群組角色。
 ---
 
@@ -42,7 +42,7 @@ description: 完整教學如何安裝獨立子模組 modules/identity/oidc、執
 因為 `modules/identity/oidc` 擁有自己的 `go.mod`，請先把它加入你的專案相依：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.5
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.9.0
 ```
 
 接著把 `oidc.MigrationsFor(dialect.Engine)` 加入你的資料庫遷移清單（注意必須先跑過 `4400001_identity.sql`）：
@@ -277,8 +277,8 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 
 - **❌ 誤區：在 `POST /auth/oidc/complete-bind` 直接從 Request Body 讀取 `account_id`**
   如果允許未驗證請求自己填 `account_id`，任何人都能把自己的 Google 帳號綁定到管理員身上！請永遠像上面範例那樣，要求使用者先登入既有帳號，並只從已驗證的 `scope.Current(r.Context()).Principal.ID` 取帳號 ID。
-- **❌ 誤區：多節點部署卻沒注意 `BeginAuth` 的 `state` 與 `LinkTicket` 預設存於單機記憶體**
-  單機或 sticky-session 環境可直接使用內建記憶體表；若為無 sticky-session 的多副本部署，請設定反向代理對 `/auth/oidc/` 啟用短暫 session affinity（或使用共用共享狀態層）。
+- **❌ 誤區：多節點部署仍使用預設單機記憶體 `StateStore`**
+  `BeginAuth` 的短效 `state` 與 `LinkTicket` 預設存於單機記憶體；自 `v0.7.0` 起已支援可替換的 **`Config.StateStore`** 介面，無 sticky-session 的多副本部署請改掛 Redis／DB 共享實作（若沿用預設記憶體實作，則須在反向代理對 `/auth/oidc/` 啟用短暫 session affinity）。
 - **❌ 誤區：更新 Provider 的其他欄位時把 `ClientSecret` 傳空字串擔心被清掉**
   不用擔心：`UpsertProvider` 在 `ClientSecret == ""` 且該 Provider 已存在時，會自動沿用資料庫裡原本加密好的 `ClientSecretEnc`，不會清空既有密鑰。更新既有 Provider 時，請把讀到的 `Revision` 與 `Incarnation` 原樣帶回；期間有其他管理者修改過（或 Provider 已刪除重建）會回傳 `ErrConflict`，請重新讀取後再決定是否套用。
 

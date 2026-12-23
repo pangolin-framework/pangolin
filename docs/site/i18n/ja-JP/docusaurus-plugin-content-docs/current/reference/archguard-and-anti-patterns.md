@@ -1,5 +1,6 @@
 ---
 title: アーキテクチャガードレール（archguard）と AI アンチパターン対策
+sidebar_label: ArchGuard とアンチパターン
 description: 依存関係ゼロの go/ast ツール tools/archguard によるレイヤー境界・UOW・SoftDelete フィルタの自動検証と、典型的なアンチパターンおよび生成プロジェクト同梱 AGENTS.md の概要。
 ---
 
@@ -67,6 +68,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `CLOCK_NO_INLINE_SYSTEM_CLOCK` | （`v0.7.1` 新規、`EnforceClockDiscipline: true`）業務ロジック内でのインライン `clock.System()` やリテラル `nil` を渡す `clock.Effective(nil)`／`clock.EffectiveTimer(nil)`／`clock.Func(nil)` を禁止（`cmd/`・`bootstrap/`・`kernel/clock` 自身は除外） | `//archguard:allow-wall-clock reason=...` |
 | `CLOCK_NO_SQL_WALL_CLOCK` | （`v0.7.1` 新規、`EnforceClockDiscipline: true`）Go 内 SQL DML 文字列中の `NOW()`・`CURRENT_TIMESTAMP`・`DATETIME('now')`・`UNIXEPOCH()` を検出（DDL `DEFAULT` 句は除外） | `//archguard:allow-sql-wall-clock reason=...` |
 | `TEST_NO_WALL_CLOCK_WAIT` | （`v0.7.1` 新規、`EnforceTestClockDiscipline: true`）テストファイル（`*_test.go`）内の未注釈 `time.Sleep`／`time.After` を禁止し、`*clock.Fake` またはチャネル同期を強制 | `//archguard:allow-test-wait reason=...`（実 OS タイムアウトや実ブローカー I/O 待機のみ） |
+| `AI_MODULE_ISOLATION` | （`v0.9.0` 新規）`modules/ai`・`modules/aitools`・`modules/aiagent`・`modules/aiworkspace`・`modules/mcp`・`transport/http` 間の単方向分離を強制し、SDK やコアトランスポートの逆結合を防止 | なし |
 
 :::tip[New in v0.7.1]
 `pangolin new` で生成されるプロジェクトには、`v0.7.1` より `EnforceModuleContracts: true`・`EnforceClockDiscipline: true`・`EnforceTestClockDiscipline: true` が有効化された `archguard_test.go` と、クロック注入規約入りの `AGENTS.md`・`.github/copilot-instructions.md` が標準同梱されます。詳細は [クロックと決定論的時間制御](../fundamentals/clock.md) を参照してください。
@@ -81,3 +83,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - **楽観ロックに `expectedVersion == 0` を渡す**: `domain.Versioned`（`1` から開始）と `EntityMeta[T].BuildOptimisticUpdate` を使用してください。
 - **Raw SQL で論理削除条件を書き忘れる**: `database.EntityMeta[T]` または `persistence/bob.ContextualSoftDeleteMod` の利用を優先してください。
 - **業務コードや SQL に `time.Now()`・`time.Sleep()`・`NOW()` を直書きする**: コンストラクタで `clock.Clock`／`clock.TimerClock` を注入し（[クロックと決定論的時間制御](../fundamentals/clock.md)）、テストでは `*clock.Fake`（推奨 `clock.NewSentinelFake()`）と `Advance(...)` を使用してください。
+
+:::tip[New in v0.9.0]
+開発中は非ブロッキングの静的ミドルウェア順序チェック `pangolin middleware-check -dir .`（または `tools/archguard.CheckMiddlewareOrder`）を実行できます。`archguard.Check` の `Violation` とは完全に分離されており、順序警告のみなら終了コード `0` を返し、コードの自動書き換えや起動時・リクエスト時の実行は行いません。初期ルールは `MW_ORDER_RATELIMIT_BEFORE_CLIENT` と `MW_ORDER_FEATURE_BEFORE_PROPAGATION` で、解析不能または型情報不足のパッケージは誤検知を避け `Unanalyzed` に記録されます。詳細は [HTTP ミドルウェアと DI バインディング](../security/http-middleware.md) を参照してください。
+:::

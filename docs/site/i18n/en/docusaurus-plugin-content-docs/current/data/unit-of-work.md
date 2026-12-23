@@ -1,5 +1,6 @@
 ---
 title: Using Transactions and Unit of Work (UOW)
+sidebar_label: Unit of Work
 description: Understand how panGOlin manages database transaction boundaries, nested service calls, and commit outcomes through Unit of Work, avoiding the maintenance risks of manually passing *sql.Tx.
 ---
 
@@ -173,7 +174,7 @@ func (s *Service) CreateIsolatedAudit(ctx context.Context, title string) error {
 
 ---
 
-## Service Calling Service: Understanding Transaction Propagation (`Required` vs `RequiresNew`)
+## Choose a propagation mode
 
 In real-world projects, Service A often calls Service B, and both wrap their methods in UOW. You need to decide their transactional relationship:
 
@@ -191,7 +192,7 @@ Service A: Command (ReadWrite) ─────────[ Root TX #1 Starts ]�
 ```
 
 - **Child scopes do not commit on exit**: Only when the outermost root scope finishes is the single `Commit` executed.
-- **Rollback-only is irreversible**: Whenever an inner scope fails (or has conflicting options), the root transaction is marked rollback-only. **Even if the outer code intentionally ignores or catches the inner error, the outer scope can never commit this transaction**—completely eliminating data corruption where a child service half-writes and the parent still commits.
+- An ordinary `Required` failure marks the nearest `Nested` scope, or the root if there is none. An options conflict blocks the entire transaction. Catching an error cannot clear a mark.
 - **Read-only child views restrict permissions**: Calling `Query` (read-only `Required`) inside a writable root transaction is allowed, but **writes are forbidden** inside that read-only child view, and the child `work` context becomes invalid immediately after the child callback returns (the parent `work` remains usable).
 - **Cannot upgrade to writable**: When the outer scope is `ReadOnly`, an inner call requesting `ReadWrite` + `Required` fails immediately due to option conflict (`ErrOptionsConflict`).
 
@@ -266,7 +267,7 @@ application.Command(ctx, s.transactions, func(work context.Context) error {
 })
 ```
 
-**✅ Correct Approach**: If a sub-step is "tolerable on failure and must not affect the main transaction", do not run it inside the same `Required` scope where failure taints the transaction—check conditions beforehand or isolate it with `RequiresNew`; if it belongs to the same atomic business operation, honestly `return err`.
+Use a [Nested savepoint](nested-uow.md) for an optional step that must commit with the order. Use `RequiresNew` for an independent commit.
 
 ### Pitfall 3: Touching the Database or Performing Unlosable Side Effects Inside `OnCompleted`
 
@@ -317,7 +318,7 @@ if err != nil {
 |---|---|---|
 | `Mode` | Default `AccessDefault` (equivalent to `ReadOnly`), `ReadOnly`, `ReadWrite` | Defaults to read-only when unspecified to prevent accidental writes. |
 | `Transaction` | Default `TransactionAuto`, `Transactional`, `NonTransactional` | `ReadWrite` forces a transaction; Adapters with transaction-local RLS open a transaction even for `ReadOnly`. `NonTransactional` applies only to read-only resources that don't rely on RLS; **non-transactional writes are not supported**. |
-| `Propagation` | Default `Required`, `RequiresNew` | Neither may switch Tenant, Principal, or ScopeRef within the same operation. |
+| `Propagation` | `Required` / `Nested` / `RequiresNew` | Defaults to `Required`. All three preserve Tenant, Principal and ScopeRef. |
 | `Isolation` | Default `IsolationDefault`, `ReadCommitted`, `RepeatableRead`, `Serializable` | If a `Required` child scope specifies a level, it must match the parent transaction; with SQLite, the Manager must explicitly set `DefaultIsolation: uow.Serializable`. |
 | `Timeout` | Zero value (inherits default or parent remaining deadline) or positive value | Setting a positive value on a child scope **can only shorten** the deadline, never extend the parent's deadline. Connection acquisition, Begin, SQL, completion, and Commit are all governed by the effective Deadline. |
 
@@ -329,14 +330,31 @@ When the composition root calls `uow.NewManager(resource, opts)`, all four of th
 - `CleanupTimeout`: Independent bounded timeout for executing Rollback and resource cleanup after failure or timeout (prevents an already-canceled main context from blocking Rollback).
 - `HookTimeout`: Independent per-observer timeout for `OnCompleted` / `OnFailed` / `OnDisposed`; observer errors or panics are only logged and never turn an already-confirmed Commit into a failure.
 - `MaxRequiresNewDepth`: Maximum nesting depth allowed for `RequiresNew`, preventing infinite recursion from exhausting the connection pool.
+- `MaxNestedDepth` defaults to 8 and `MaxNestedCount` to 128 per root.
 
 ### 3. Retry Policy and Streaming Boundaries
 
 - **Manager never automatically re-runs callbacks**: Only when the upper layer explicitly determines "confirmed rolled back (not `Unknown`)", "Use Case is retryable", and bounded backoff is configured may the outer layer start a new root UOW to retry the entire Use Case.
 - **HTTP and Streaming**: HTTP write endpoints can use the shared `transport/http.Command` to guarantee "2xx is returned only after Commit succeeds" (it refuses to join an existing outer UOW); long-lived connections like SSE/WebSocket should call `StreamOperation` per interaction to open a short UOW—**never wrap the entire streaming connection in a single long transaction**.
-- **Explicitly not provided**: Non-transactional business writes, Savepoints, Suppress (suspending a transaction for non-transactional work), distributed atomic commits across multiple databases, and implicit auto-retries. See [Feature Compatibility](../reference/compatibility.md) for full boundaries.
+- **Explicitly not provided**: Non-transactional business writes, Suppress (suspending a transaction for non-transactional work), distributed atomic commits across multiple databases, and implicit auto-retries. See [Feature Compatibility](../reference/compatibility.md) for full boundaries.
 
 ---
+
+## Use Ent inside a transaction
+
+:::tip[New in v0.9.0]
+Create the driver with `persistence/ent.NewDriver(resource.Dialect())`. Pass the Within context to all queries and writes. Calls outside a UOW return `UOW_REQUIRED`. `client.Tx` joins the transaction and an inner rollback prevents root commit. On SQLite a writable `RequiresNew` returns `UOW_SQLITE_WRITER_CONFLICT` once an ancestor has written through the same pool. Use `Required` for a shared rollback.
+:::
+
+## Keep checkout open after an optional step fails
+
+:::tip[New in v0.9.0]
+
+Inside a writable Command, apply a coupon in a Nested scope. Continue only after confirmed rollback for the application error ErrCouponExpired. This example uses context, errors and persistence/uow.
+
+:::
+
+See the [checkout example and recovery rules](nested-uow.md) and [price snapshots](value-objects.md).
 
 ## Adoption Checklist & Next Steps
 

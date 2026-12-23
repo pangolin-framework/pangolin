@@ -1,5 +1,6 @@
 ---
 title: Modular Resource Overlay (kernel/vfs)
+sidebar_label: Resource Overlay (VFS)
 description: Zero-dependency io/fs.FS overlay mounting embedded module assets in Module DAG order with OpenAll/ReadAll merging and os.DirFS dev overrides.
 ---
 

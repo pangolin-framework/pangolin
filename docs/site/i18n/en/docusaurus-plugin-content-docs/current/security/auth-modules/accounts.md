@@ -33,7 +33,7 @@ User login (Email/Username + Argon2id password [+ TOTP])
 
 ---
 
-## Step 1: Apply the Cross-3-DB Migration (`4400001_identity.sql`) & Register Permissions
+## Step 1: Apply the Cross-3-DB Migration (`4400001…4930002`) & Register Permissions
 
 Add `iddb.MigrationsFor(dialect.Engine)` to your migration runner and register `modid.RegisterPermissions` (`identity.accounts.read`, `identity.accounts.manage`, `identity.impersonate`) in `policy.NewRegistry`:
 
@@ -53,7 +53,7 @@ import (
 )
 
 func bootstrapIdentitySchemaAndPerms(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
-	// 1. Apply 4400001_identity.sql (selects PostgreSQL / MySQL / SQLite DDL by dialect.Engine)
+	// 1. Apply 4400001…4930002 (selects PostgreSQL / MySQL / SQLite DDL by dialect.Engine)
 	sources := migration.JoinFS(map[string]fs.FS{
 		"identity": iddb.MigrationsFor(dialect.Engine),
 	})
@@ -165,6 +165,68 @@ func wireIdentityModule(
 
 ---
 
+## How login credentials are saved
+
+:::tip[New in v0.9.0]
+Password and external logins sign the JWT before saving the session and its first refresh token together. If the refresh insert fails, the login leaves no session behind. With a writable UOW, wait for the outer commit before returning credentials. Outside a UOW, the SQL store opens one short transaction.
+
+Custom `identity.Store` implementations must implement `CreateSessionWithRefreshToken` so both rows commit or roll back together. Update decorators to intercept this method. No schema change is required.
+:::
+
+## Case-sensitive usernames
+
+:::tip[New in v0.9.0]
+By default, `Alice` and `alice` identify the same account. With `CaseSensitiveUsername` enabled, they can register separately. If only `Alice` exists, signing in as `alice` fails. Email sign-in stays case-insensitive.
+:::
+
+Back up the database and stop every API, worker and other account reader or writer. Use the deployment connection in step 1 to apply the full migration set, including `4930002_identity_username_policy.sql`. New and upgraded databases start in false mode. Keep the constructors in step 2 for that default.
+
+In your application's Go module, put the first function in the deployment tool and the second in startup code. While offline, call `switchOffline(ctx, adminDB, dialect, modid.UniquenessPerTenant, true)` with access to all accounts. Pass `modid.UniquenessGlobal` if you already enforce global uniqueness.
+
+```go
+package main
+
+import (
+    "context"
+    "database/sql"
+    "fmt"
+
+    modid "github.com/pangolin-framework/pangolin/modules/identity"
+    iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+    dbport "github.com/pangolin-framework/pangolin/persistence/database"
+)
+
+func switchOffline(ctx context.Context, admin *sql.DB, d dbport.Dialect,
+    scope modid.UniquenessMode, exact bool) (iddb.UsernameCaseReport, error) {
+    opts := iddb.UsernameCaseOptions{Uniqueness: scope, CaseSensitiveUsername: exact}
+    pre, err := iddb.InspectUsernameCase(ctx, admin, d, opts)
+    if err != nil {
+        return pre, err
+    }
+    if !pre.CanApply() {
+        return pre, fmt.Errorf("invalid accounts=%d, collision groups=%d",
+            pre.Invalid, pre.ConflictGroups)
+    }
+    return iddb.MigrateUsernameCase(ctx, admin, d, opts, pre.Source)
+}
+
+func openIdentity(ctx context.Context, pool *sql.DB, d dbport.Dialect,
+    cfg modid.Config) (*modid.Service, error) {
+    store, err := iddb.NewStoreWithUsernameCase(ctx, pool, d, cfg.CaseSensitiveUsername)
+    if err != nil {
+        return nil, err
+    }
+    cfg.Store = store
+    return modid.NewService(cfg)
+}
+```
+
+A successful switch increments the generation by one. `Updated` counts changed accounts. An unchanged mode keeps the same generation. Verify the data, set `CaseSensitiveUsername: true` in the step 2 configuration on every instance and call `openIdentity`. A mismatch prevents startup. For in-memory tests use `modid.NewMemoryStoreWithUsernameCase(true)`.
+
+Before switching back to false, run `InspectUsernameCase` and resolve case collisions within each uniqueness scope. If `Unknown` is true or an error follows a successful commit, stay offline and verify the generation and all keys on the authoritative database before retrying. Restrict access to `Issues` to operators.
+
+---
+
 ## Step 3: Ready-to-Use Endpoints Provided by `idhttp.NewHandler`
 
 | Group | HTTP Routes | Description & Required Permission |
@@ -185,6 +247,8 @@ func wireIdentityModule(
 ## Step 4: TOTP 2FA and Inspecting Impersonated Callers in Application Code
 
 ### A. Enrolling and Confirming TOTP 2FA
+
+Inject a challenge store into `NewHandlerWithMFA`. If `POST /auth/login` returns 202, send the `challenge` and either `code` or `recoveryCode` to `POST /auth/login/mfa`. Only signed-in users can enroll through `/me/totp/enroll` and `/me/totp/confirm`.
 
 ```go title="Enroll and confirm RFC 6238 TOTP 2FA ✅"
 func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
@@ -248,6 +312,12 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
   `/me/*` and `/admin/*` require a trusted `scope.Current(r.Context())` and return 403 `SCOPE_DENIED` otherwise.
 - **❌ Pitfall: Updating passwords via raw SQL without bumping `Revision`**
   Always call `svc.ChangePassword` or `svc.SuspendAccount` so `Revision` increments atomically and existing sessions/refresh tokens are revoked together.
+
+## Import existing accounts offline
+
+:::tip[New in v0.9.0]
+Register `identity.accounts.import` with `modules/accountimport.RegisterPermissions`. As a trusted tenant administrator outside a UOW, call `svc.Run(ctx, batch, true)` for a dry run. Use `false` to import IDs, Argon2id PHC strings, roles, grants, SHA-256 key digests and Ed25519 public keys. Each account commits with its credentials. Conflicts skip that group. Check each result and reconcile `commit_unknown` before retrying.
+:::
 
 ## Next Steps
 

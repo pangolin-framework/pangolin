@@ -1,5 +1,6 @@
 ---
 title: PostgreSQL Adapter の組み立て
+sidebar_label: PostgreSQL
 description: コンポジション層で pgxpool と PostgreSQL Adapter を接続し、RLS、最小権限 DB ロール、およびネイティブ pgx 拡張の境界を理解します。
 ---
 

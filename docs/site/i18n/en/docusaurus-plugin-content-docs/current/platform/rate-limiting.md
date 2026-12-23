@@ -1,5 +1,6 @@
 ---
 title: Rate Limiting & Login Brute-Force Throttling
+sidebar_label: Rate Limiting
 description: Multi-dimensional layered rate limiting (Fixed Window, Sliding Window, Token Bucket, Tenant-Timezone Calendar Window) and three-dimensional atomic pre-deduction login throttling.
 ---
 

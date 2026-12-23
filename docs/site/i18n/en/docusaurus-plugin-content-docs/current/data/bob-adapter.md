@@ -1,5 +1,6 @@
 ---
 title: Optional persistence/bob Adapter
+sidebar_label: Bob Adapter
 description: Independent Go sub-module integrating stephenafamo/bob with panGOlin UOW, database.Executor, WriteGuardHook, and ContextualMods.
 ---
 
@@ -10,7 +11,7 @@ This page documents a feature introduced in **v0.2.0** (not available in `v0.1.0
 For single-database business applications that want composable `QueryMod` queries without bypassing panGOlin's UOW or filter invariants, use the optional sub-module **`github.com/pangolin-framework/pangolin/persistence/bob`**:
 
 ```bash
-go get github.com/pangolin-framework/pangolin/persistence/bob@v0.8.5
+go get github.com/pangolin-framework/pangolin/persistence/bob@v0.9.0
 ```
 
 - Isolated in its own `go.mod` so core panGOlin stays dependency-minimal.

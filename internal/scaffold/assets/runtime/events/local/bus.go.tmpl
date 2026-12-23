@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/managedcopy"
 	"reflect"
 	"sort"
 	"sync"
@@ -25,7 +26,7 @@ type Handler struct {
 type Bus struct {
 	limits   Limits
 	handlers []Handler
-	queue    *ambient.Var[*Queue]
+	queue    *uow.ManagedFIFO[entry]
 }
 
 // NewBus seals registrations. Event specifies an example value's exact Go type.
@@ -33,7 +34,7 @@ func NewBus(limits Limits, handlers ...Handler) (*Bus, error) {
 	if limits.MaxEventsPerUOW <= 0 || limits.MaxDispatchDepth <= 0 {
 		return nil, fmt.Errorf("positive local event limits required")
 	}
-	b := &Bus{limits: limits, handlers: append([]Handler(nil), handlers...), queue: ambient.New[*Queue]()}
+	b := &Bus{limits: limits, handlers: append([]Handler(nil), handlers...), queue: uow.NewManagedFIFO[entry](limits.MaxEventsPerUOW, ErrEventLimit)}
 	for _, h := range b.handlers {
 		if h.Event == nil || h.Handle == nil {
 			return nil, fmt.Errorf("invalid local handler")
@@ -46,14 +47,13 @@ func NewBus(limits Limits, handlers ...Handler) (*Bus, error) {
 var depthVar = ambient.New[int]()
 
 type entry struct {
-	event any
-	depth int
+	Event any
+	Depth int
 }
 type Queue struct {
-	bus      *Bus
-	mu       sync.Mutex
-	events   []entry
-	total    int
+	bus *Bus
+	mu  sync.Mutex
+
 	draining bool
 	closed   bool
 }
@@ -64,8 +64,7 @@ func (b *Bus) Attach(ctx context.Context) (context.Context, *Queue) {
 	if b == nil || b.queue == nil {
 		return ctx, q
 	}
-	ctx = b.queue.With(ctx, q)
-	ctx = uow.AttachSlot(ctx, b.queue)
+	ctx = b.queue.Attach(ctx)
 	ctx = uow.AttachSlot(ctx, depthVar)
 	return ctx, q
 }
@@ -76,28 +75,17 @@ func (b *Bus) Enqueue(ctx context.Context, event any) error {
 	if b == nil || b.queue == nil {
 		return uow.Fail(ctx, ErrQueueRequired)
 	}
-	q, _ := b.queue.Current(ctx)
-	if q == nil || event == nil {
+	if !b.queue.Bound(ctx) || event == nil {
 		return uow.Fail(ctx, ErrQueueRequired)
 	}
 	depth := 0
 	if n, ok := depthVar.Current(ctx); ok {
 		depth = n + 1
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return uow.Fail(ctx, uow.ErrClosed)
-	}
 	if depth > b.limits.MaxDispatchDepth {
 		return uow.Fail(ctx, ErrDepthLimit)
 	}
-	if q.total >= b.limits.MaxEventsPerUOW {
-		return uow.Fail(ctx, ErrEventLimit)
-	}
-	q.total++
-	q.events = append(q.events, entry{event, depth})
-	return nil
+	return b.queue.Append(ctx, entry{event, depth})
 }
 
 // Drain iterates FIFO and flushes each event's mutations, including new events.
@@ -109,23 +97,26 @@ func (q *Queue) Drain(ctx context.Context, flush func(context.Context) error) er
 	}
 	q.draining = true
 	q.mu.Unlock()
-	defer func() { q.mu.Lock(); q.draining = false; q.closed = true; q.events = nil; q.mu.Unlock() }()
+	defer func() { q.mu.Lock(); q.draining = false; q.closed = true; q.mu.Unlock() }()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		q.mu.Lock()
-		if len(q.events) == 0 {
-			q.mu.Unlock()
+		next, ok, err := q.bus.queue.Next(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return nil
 		}
-		next := q.events[0]
-		q.events = q.events[1:]
-		q.mu.Unlock()
-		handlerContext := depthVar.With(ctx, next.depth)
+		handlerContext := depthVar.With(ctx, next.Depth)
 		for _, h := range q.bus.handlers {
-			if reflect.TypeOf(h.Event) == reflect.TypeOf(next.event) {
-				if err := h.Handle(handlerContext, next.event); err != nil {
+			if reflect.TypeOf(h.Event) == reflect.TypeOf(next.Event) {
+				arg, err := managedcopy.Copy(next.Event)
+				if err != nil {
+					return uow.Fail(ctx, err)
+				}
+				if err := uow.WithinHandler(handlerContext, func(child context.Context) error { return h.Handle(child, arg) }); err != nil {
 					return uow.Fail(ctx, err)
 				}
 			}

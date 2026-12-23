@@ -1,5 +1,6 @@
 ---
 title: オブジェクトタグと共有リンクブリッジ（ObjectTags）
+sidebar_label: オブジェクトタグ
 description: 外部キーなしの 2 テーブル構成ポリモーフィックタグ、タグ権限とリソース可視性の分離、N+1 回避バッチ読込、順方向フィルタ・逆引き、および独立した ObjectTags × ShareLinks ブリッジ。
 ---
 

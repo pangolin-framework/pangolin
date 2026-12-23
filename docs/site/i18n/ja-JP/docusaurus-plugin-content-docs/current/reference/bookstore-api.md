@@ -1,5 +1,6 @@
 ---
 title: Bookstore HTTP API リファレンス
+sidebar_label: Bookstore API リファレンス
 description: フレームワーク組み込みの Bookstore サンプル API のエンドポイント仕様、JSON フォーマット、Tenant ヘッダールール、および RFC 9457 Problem Details エラーコード処理ガイド。
 ---
 

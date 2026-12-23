@@ -196,7 +196,7 @@ func TestServerParticipantLifecycle(t *testing.T) {
 	// New request after Quiesce must be rejected.
 	rejected := httptest.NewRecorder()
 	wrapped.ServeHTTP(rejected, httptest.NewRequest(http.MethodGet, "/slow", nil))
-	if rejected.Code != http.StatusInternalServerError {
+	if rejected.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected admission refusal after quiesce, got %d", rejected.Code)
 	}
 

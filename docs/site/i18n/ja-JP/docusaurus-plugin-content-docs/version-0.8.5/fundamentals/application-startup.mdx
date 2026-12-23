@@ -1,0 +1,132 @@
+---
+title: アプリケーションの起動と停止（ライフサイクルとグレースフルシャットダウン）
+description: 実際のサンプルを通じて、複数モジュールの依存順起動、起動前チェック、および停止シグナル受信時の Quiesce・Drain・逆順リソース解放の仕組みを理解します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/root-lifecycle.go';
+
+> **アーキテクチャ上の位置づけ**：`起動前検証（Seal + StartupChecks）→` **`[ 順次 Start → Ready → Quiesce/Drain → 逆順 Stop → Cleanup ]`**
+>
+> **前提知識**：先に[機能モジュール](modules.md)と[依存性注入](dependency-injection.mdx)を読むことを推奨します。
+
+## なぜ制御された起動・停止順序と Drain が必要なのか？
+
+本番の Go サービスでデータ破損や 502 エラーが発生するのは、通常稼働中よりも**デプロイ時のローリングアップデート（Rolling Update）による再起動の数秒間**であることがほとんどです：
+
+- **起動順序の不整合**：DB スキーマ互換性の確認が終わっていない、あるいはバックグラウンドキャッシュのウォームアップが済んでいないうちに HTTP サーバーが外部リクエストを受け付け始め、最初のトラフィックがすべて 500 エラーになる。
+- **乱暴な強制切断**：Pod が `SIGTERM` を受け取って即座にプロセス終了したり DB プールを先に閉じてしまったりして、その瞬間に実行中だった 20 件の HTTP 書き込みや Outbox ワーカーのトランザクションが中断され、接続エラーが発生する。
+
+panGOlin はアプリケーション全体の起動と停止を、順序が逆転しない厳格なステートマシンとして標準化しています：
+
+```text
+[起動フロー]
+  1. モジュール DAG の計画（循環・重複名・依存欠落を拒否）
+  2. 全 PreConfigure → 全 Configure → 全 PostConfigure
+  3. 設定のマージと検証 + DI コンテナのシール（Seal）
+  4. StartupChecks の実行（DB マイグレーション互換性、Scope Inventory の検証など）
+  5. 依存順（下位リソースから）で各モジュールを Start
+  6. すべて成功 ──▶ Ready（この時点で初めて外部へ準備完了を公開）
+
+[グレースフルシャットダウンフロー（ctx キャンセル / SIGTERM 受信時）]
+  1. Quiesce：すべての Participant に新規リクエスト受付停止および新規 Job / Outbox クレーム停止を通知
+  2. Drain：  DrainTimeout 以内に、受付済み HTTP リクエストおよび進行中タスクの自然な完了を待機
+  3. Cancel： タイムアウト後も残存作業がある場合は有界のキャンセルシグナルを発行
+  4. Stop：   依存の「逆順」（業務モジュール先、DB／Broker 最後）で各モジュールの Stop を呼び出し
+  5. Cleanup：CleanupTimeout 以内に逆順で DI Cleanup を実行しすべてのリソースをクローズ
+```
+
+---
+
+## 1. 複数モジュールの起動・停止サンプルを実行する
+
+フレームワークソースの `examples/basics` から実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./root-lifecycle
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./root-lifecycle
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力（下位の `storage` が先に起動し最後に停止、上位の `books` が後に起動し先に停止することが明確に確認できます）：
+
+```text
+start storage
+start books
+stop books
+stop storage
+```
+
+コード全体は以下のとおりです（ここでの `storage` はサンプル用のモジュール名であり、データベースは不要です）：
+
+<CodeBlock language="go" title="examples/basics/root-lifecycle/main.go">{source}</CodeBlock>
+
+### コード解説
+
+1. **`app.Run` にはルートモジュールだけを渡す**：コード 58 行目では `&booksModule{}` だけを渡しており、`storageModule` を手動で配列に入れていません。ローダーが `booksModule.DependsOn()` をたどって `storageModule` を自動検出し、先に配置します。
+2. **起動失敗時の自動ロールバック**：仮に `storage.Start` が成功し `books.Start` がエラーを返した場合、Runtime は `storage` を放置せず、即座に逆順で `storage.Stop` と DI Cleanup を呼び出してリソースを完全に回収してから起動エラーを返します。
+3. **常駐本番サービスでの `ctx` の書き方**：サンプルではコマンドラインデモが終了しやすいよう `context.WithTimeout(..., time.Second)` を使っていますが、本番の API や Worker では標準ライブラリのシグナル監視を使用します：
+
+```go title="本番常駐サービスで Ctrl+C と SIGTERM を監視する ✅"
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+
+if err := app.Run(ctx, rootModule,
+	app.Sources(envSource),
+	app.StartupChecks(checkSchemaCompatibility),
+	app.Participants(httpParticipant),
+); err != nil {
+	log.Fatal(err)
+}
+```
+
+---
+
+## 2. 起動前の防衛線：`StartupChecks`
+
+DB を利用するアプリケーションが、最初のリクエストを受けてから「マイグレーションを流し忘れていた」「組織 Scope Provider が不足していた」と気づくようでは手遅れです。
+
+`app.StartupChecks(...)`（または `runtime.Options.StartupChecks`）で登録されたチェック関数は、**DI コンテナの Seal 後、どの `Module.Start` よりも前**にまとめて実行されます：
+- いずれか 1 つでもエラーを返すと、アプリケーションは `Start` および `Ready` 状態に進みません。
+- 主な用途には、DB スキーマバージョンの互換性検証（`runner.CheckCompatibility`：[データベースマイグレーションのデプロイ](../data/migrations.md) を参照）や完全な Scope Inventory 検査（[リソース Scope](../security/resource-scopes.md) を参照）があります。
+
+---
+
+## 3. リクエスト処理中の安全な停止（`Participant` と `WorkGroup`）
+
+真のゼロダウンタイム・データ損失ゼロの停止を実現するには、HTTP サーバーやバックグラウンドワーカーを Runtime の **Quiesce / Drain** フローに組み込む必要があります：
+
+1. **進行中処理の追跡**：`wg := runtime.NewWorkGroup()` を使用します。リクエストやタスクが到着したら `done, ok := wg.Enter()` を呼び、`ok == false` の場合は停止処理中（Quiesce）であるため新規受付を即座に拒否します（例：`503 Service Unavailable` を返す）。**トランザクションが Commit されコネクションが返却された後で**初めて `done()` を呼んでください。
+2. **Participant の登録**：`app.Participants(...)` を通じて HTTP／Worker を停止スケジュールに登録します。停止シグナルを受信すると、Runtime はまず全 Participant に新規受付停止（Quiesce）を要求し、続いて `DrainTimeout` 以内に `WorkGroup` がゼロになるのを待ち、書き込み途中のデータがないことを確認してから逆順でモジュール `Stop` と DB プールクローズを実行します。
+3. **HTTP Server の Shutdown**：HTTP リスナー自体の `http.Server.Shutdown(ctx)` は引き続きアプリケーション側で Participant または専用モジュール内に組み込み、新規 TCP 接続を受け付けずポートを解放するようにします。
+
+> **`DrainTimeout`／`CleanupTimeout` の調整や `host.Ready()` の参照が必要ですか？**
+> `runtime.New(runtime.Options{DrainTimeout: ..., CleanupTimeout: ...}, sources)` でカスタムホストを作成し、`runtime.StartRoot(ctx, host, rootModule)` で同じルートモジュールを起動できます。全モジュールの起動が完了して初めて `host.Ready()` が `true` になるため、そのまま `/readyz` プローブに接続できます。CLI 生成プロジェクトもこの構成を採用しています（[CLI で Bookstore を構築する](../tutorials/generated-bookstore.md) および [Bookstore 実践チュートリアル](../tutorials/bookstore.md) を参照）。
+
+---
+
+## よくあるアンチパターン
+
+- **❌ アンチパターン：すでに `Cleanup` を登録済みのコネクションプールを `Module.Stop` でも手動クローズする**
+  各リソースのクローズ責任者は 1 つだけでなければなりません。コンストラクタが返した `Cleanup` で閉じるプールは停止最終フェーズでコンテナに任せ、専用モジュールの `Stop` で閉じる場合は `Cleanup` を重複登録しないでください。
+- **❌ アンチパターン：停止クリーンアップにキャンセル済みのメイン `ctx` を使い回す**
+  メインの `ctx` が `SIGTERM` でキャンセルされた後にそれをそのまま DB 後処理へ渡すと即座に `context.Canceled` になります。panGOlin は `Stop` と `Cleanup` の双方で独立した有界のクリーンアップ用コンテキストを渡すため、独自の後処理ロジックも渡された cleanup `ctx` の期限を尊重してください。
+
+---
+
+## 次のステップ
+
+panGOlin の 4 つの基盤（モジュール、DI、設定、ライフサイクル）を習得しました！次はフレームワークの要であるデータ層へ進み、**[トランザクションと Unit of Work（UOW）](../data/unit-of-work.md)** を読んで、`application.CommandResult`／`Within` で各 DB トランザクションを安全に管理する方法を学びましょう。

@@ -1,5 +1,6 @@
 ---
 title: 永続化バックグラウンドジョブ（Jobs）
+sidebar_label: ジョブと Cron
 description: 遅延実行や長時間かかるタスクを業務データと同一トランザクションで PostgreSQL キューに書き込み、独立したサービス資格とリーストークンで確実に実行し、リトライ・キャンセル・リプレイを安全に管理する方法を学びます。
 ---
 
@@ -143,12 +144,6 @@ panGOlin は無制限なキューを拒否するため、すべてのパラメ�
 - `Replay` は **`Deadline` 内の `dead` ジョブのみ**を受け付けます（元の ID／owner／schema を維持）。すでに Deadline を過ぎている場合は、古い期限を密かに延長するのではなく、先に突合（Reconcile）を行ってから新規操作として作成してください。
 - `Purge` は `Retention` を過ぎた成功／キャンセル終端状態のみを削除し、`dead` レコードは人手による調査と監査のため常に保持されます。
 
-## 次のステップ
-
-- **[オブザーバビリティとヘルスチェック](observability.mdx)** へ進み、バックグラウンドジョブと API 間の完全なトレース追跡とキュー滞留アラートの監視方法を学びましょう。
-- 容量上限 429 や Broker 切断が発生した際の緊急対応は **[容量・停止・復旧](operations.md)** を参照してください。
-
-
 ## 5 フィールド Cron・タイムゾーン／DST・テナント別展開
 
 :::tip[New in v0.4.0]
@@ -158,3 +153,8 @@ panGOlin は無制限なキューを拒否するため、すべてのパラメ�
 - **IANA タイムゾーンと DST 対応**：`jobs.ParseCron` と `CronSchedule.Next(after, loc)` は夏時間のスキップ・重複を正確に処理し、`@hourly`／`@daily`／`@weekly`／`@monthly`／`@yearly` にも対応します。
 - **Misfire とマルチインスタンス重複防止**：`MisfireSkip`・`MisfireFireOnce`・有界 `MisfireFireAll` に加え、`platform/lock.Locker` リーダー選出と冪等な `dispatch_key` で重複発火を防ぎます。
 - **テナント別障害分離ファンアウト**：`PerTenant: true` により各テナントのタイムゾーンと正確な `ScopeRef` で個別展開し、1 テナントの障害が他へ波及しません。
+
+## 次のステップ
+
+- **[オブザーバビリティとヘルスチェック](observability.mdx)** へ進み、バックグラウンドジョブと API 間の完全なトレース追跡とキュー滞留アラートの監視方法を学びましょう。
+- 容量上限 429 や Broker 切断が発生した際の緊急対応は **[容量・停止・復旧](operations.md)** を参照してください。

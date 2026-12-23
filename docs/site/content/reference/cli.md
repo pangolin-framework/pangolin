@@ -6,20 +6,20 @@ description: pangolin CLI 建置方式、工作目錄規則、子命令導航、
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.8.5`。
+> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.9.0`。
 
 ---
 
 ## 1. 安裝並驗證 `pangolin` CLI
 
-透過標準 `go install` 安裝 `v0.8.5` 版本的 `pangolin` CLI，並確認版本輸出為 `0.8.5`：
+透過標準 `go install` 安裝 `v0.9.0` 版本的 `pangolin` CLI，並確認版本輸出為 `0.9.0`：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 安裝 v0.8.5 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# 安裝 v0.9.0 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # 驗證版本與說明
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 安裝 v0.8.5 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# 安裝 v0.9.0 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # 驗證版本與說明
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.5) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
+也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.9.0) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
 
 ---
 
@@ -50,7 +50,7 @@ pangolin --help
 執行位置只有一條核心原則：
 
 - **`pangolin new`**：必須在「目標專案目錄的**上層資料夾**」執行（會在目前目錄下新建 `<name>/`）。
-- **其餘所有子命令**（`module add`、`migrate`、`doctor`、`generate openapi`、`upgrade`）：一律在「**生成專案的根目錄**」（包含一般檔案 `pangolin.json` 的目錄）執行。
+- **其餘所有專案內子命令**（`module add`、`migrate`、`doctor`、`seed`、`generate openapi`、`upgrade`）：一律在「**生成專案的根目錄**」（包含一般檔案 `pangolin.json` 的目錄）執行。
 
 若在非專案目錄（或 `pangolin.json` 非一般檔案、版本與 CLI 不符）執行專案內命令，CLI 會立即中止並回傳非零結束碼。
 
@@ -64,8 +64,12 @@ pangolin --help
 |---|---|---|
 | **建立專案** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [建立專案：`pangolin new`](cli-new.md) |
 | **新增業務模組** | `pangolin module add NAME [--depends ...] [--preset service]` | [新增模組：`pangolin module add`](cli-module.md) |
-| **資料庫遷移與健檢** | `pangolin migrate create`、`pangolin migrate status`、`go run ./cmd/migrate`、`pangolin doctor [--live]` | [遷移與健檢：`migrate` 與 `doctor`](cli-migrate-doctor.md) |
-| **規格輸出與 Runtime 升級** | `pangolin generate openapi`、`pangolin upgrade plan \| --dry-run \| runtime \| verify` | [規格與升級：`openapi` 與 `upgrade`](cli-openapi-upgrade.md) |
+| **資料庫遷移** | `pangolin migrate create`、`pangolin migrate status`、`go run ./cmd/migrate` | [資料庫遷移：`pangolin migrate`](cli-migrate-doctor.md) |
+| **環境健檢** | `pangolin doctor [--live]` | [環境健檢：`pangolin doctor`](cli-doctor.md) |
+| **資料種子** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [資料種子：`pangolin seed`](cli-seed.md) |
+| **規格輸出** | `pangolin generate openapi` | [規格輸出：`pangolin generate openapi`](cli-openapi-upgrade.md) |
+| **Runtime 安全升級** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [安全升級：`pangolin upgrade`](cli-upgrade.md) |
+| **Middleware 順序檢查** | `pangolin middleware-check -dir .` | [HTTP Middleware 組裝與 DI 綁定](../security/http-middleware.md) |
 | **版本與說明** | `pangolin --version`、`pangolin --help` | 本頁 |
 
 ---

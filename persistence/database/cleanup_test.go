@@ -33,11 +33,26 @@ var (
 // blockQuery describes one registered blocking statement.
 type blockQuery struct {
 	started  chan struct{} // closed when the driver call begins
+	canceled chan struct{} // optional: closed when the driver observes ctx.Done()
+	unblock  chan struct{} // optional: driver waits for this before returning after cancel
 	released chan struct{} // closed when the driver call returns
 }
 
 func registerBlock(name string) *blockQuery {
 	q := &blockQuery{started: make(chan struct{}), released: make(chan struct{})}
+	barrierMu.Lock()
+	barrierQueries[name] = q
+	barrierMu.Unlock()
+	return q
+}
+
+func registerHeldBlock(name string) *blockQuery {
+	q := &blockQuery{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		unblock:  make(chan struct{}),
+		released: make(chan struct{}),
+	}
 	barrierMu.Lock()
 	barrierQueries[name] = q
 	barrierMu.Unlock()
@@ -145,6 +160,12 @@ func (s *barrierStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 	close(q.started)
 	select {
 	case <-ctx.Done():
+		if q.canceled != nil {
+			close(q.canceled)
+		}
+		if q.unblock != nil {
+			<-q.unblock
+		}
 		close(q.released)
 		return nil, ctx.Err()
 	case <-q.released:
@@ -183,7 +204,7 @@ func barrierResource(t *testing.T, key string) *SQLResource {
 // blocked driver call, discard the connection, and the pool must report
 // no in-use connection afterwards — without races or duplicate cleanup.
 func TestCleanupCancelsInFlightQueryAndReusesPool(t *testing.T) {
-	const qname = "cleanup-inflight"
+	const qname = "SELECT 'cleanup-inflight'"
 	q := registerBlock(qname)
 	r := barrierResource(t, "barrier-cleanup")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -257,7 +278,7 @@ func requireIdlePoolSoon(t *testing.T, r *SQLResource) {
 // cleanup. The late-registration state (registration after the cleanup
 // completed) is tested separately by TestSetBusyAfterCleanupIsDoomedAndSelfCloses.
 func TestCleanupEndsStatementRegisteredWhileBusy(t *testing.T) {
-	const qname = "cleanup-late"
+	const qname = "SELECT 'cleanup-late'"
 	q := registerBlock(qname)
 	r := barrierResource(t, "barrier-late")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -392,15 +413,25 @@ func TestSetBusyAfterCleanupIsDoomedAndSelfCloses(t *testing.T) {
 // is already expired does not block on the cleanup job at all, while the
 // job itself still runs to completion in the background.
 func TestCleanupWaitIsBoundedByDeadline(t *testing.T) {
-	const qname = "cleanup-deadline"
-	q := registerBlock(qname)
+	const qname = "SELECT 'cleanup-deadline'"
+	q := registerHeldBlock(qname)
 	r := barrierResource(t, "barrier-deadline")
 	m, _ := uow.NewManager(r, faultDefaults())
 	ctx := trustedContext(t, "tenant-a")
 
 	var wg sync.WaitGroup
+	var waitOnce sync.Once
+	waitQuery := func() { waitOnce.Do(wg.Wait) }
+	defer waitQuery()
+
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(q.unblock) }) }
+	defer unblock()
+
 	var queryErr error
 	err := m.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		defer unblock()
+
 		ex, err := Current(c)
 		if err != nil {
 			return err
@@ -413,12 +444,11 @@ func TestCleanupWaitIsBoundedByDeadline(t *testing.T) {
 		select {
 		case <-q.started:
 		case <-time.After(5 * time.Second):
-			queryErr = errors.New("barrier query never started")
+			return errors.New("barrier query never started")
 		}
 		// An already-expired cleanup context must return immediately
-		// while the blocked query still holds mu. The job itself keeps
-		// running in the background; wg.Wait below proves it finished
-		// before the pool is checked.
+		// while the held driver call still pins s.mu; the background
+		// cleanup job keeps running after Rollback returns.
 		expired, cancel := context.WithCancel(context.Background())
 		cancel()
 		b, _ := executorVar.Current(c)
@@ -430,17 +460,45 @@ func TestCleanupWaitIsBoundedByDeadline(t *testing.T) {
 		if time.Since(start) > 2*time.Second {
 			t.Errorf("expired cleanup wait blocked: %v", time.Since(start))
 		}
-		// A second completion joins the same finished job; the bounded
-		// wait returns immediately and no second cleanup runs.
-		if err := s.Rollback(expired); !errors.Is(err, uow.ErrBusy) && !errors.Is(err, sql.ErrTxDone) {
-			t.Errorf("repeated rollback failed wrongly: %v", err)
+		// Wait until the background cleanup job cancels the in-flight
+		// driver call even though the expired caller already returned.
+		select {
+		case <-q.canceled:
+		case <-time.After(5 * time.Second):
+			return errors.New("cleanup job never canceled held query")
+		}
+		// A second completion while the driver call is still held joins
+		// the same in-progress job and returns ErrBusy without blocking.
+		start = time.Now()
+		if err := s.Rollback(expired); !errors.Is(err, uow.ErrBusy) {
+			t.Errorf("second expired rollback while busy = %v, want uow.ErrBusy", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("second expired cleanup wait blocked: %v", time.Since(start))
+		}
+		// Release the held driver call and wait deterministically for both
+		// the query goroutine (to unlock s.mu) and the background cleanup
+		// job (to roll back and discard the connection).
+		cleanupDone := s.scheduleCleanup()
+		unblock()
+		waitQuery()
+		select {
+		case <-cleanupDone:
+		case <-time.After(5 * time.Second):
+			return errors.New("cleanup job did not finish after unblock")
+		}
+		// A repeated completion after cleanup finishes joins the finished
+		// job idempotently without blocking or starting a second cleanup.
+		start = time.Now()
+		if err := s.Rollback(expired); err != nil {
+			t.Errorf("repeated rollback after cleanup failed: %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("post-cleanup wait blocked: %v", time.Since(start))
 		}
 		return nil
 	})
-	wg.Wait()
-	// The background job discarded the doomed connection only after the
-	// canceled driver call returned; the pool must be idle now.
-	requireIdlePoolSoon(t, r)
+	waitQuery()
 	if err == nil {
 		t.Fatal("deadline root reported success")
 	}
@@ -455,7 +513,7 @@ func TestCleanupWaitIsBoundedByDeadline(t *testing.T) {
 // force-releases it, and the pooled statement's context is canceled so no
 // pooled connection stays reserved.
 func TestPooledBusyCursorCleanupReleasesSession(t *testing.T) {
-	const qname = "cleanup-pooled"
+	const qname = "SELECT 'cleanup-pooled'"
 	q := registerBlock(qname)
 	r := barrierResource(t, "barrier-pooled")
 	m, _ := uow.NewManager(r, faultDefaults())
@@ -565,7 +623,7 @@ func TestAbandonedCursorCloseAfterCleanupIsIdempotent(t *testing.T) {
 // pooled connection. Channels replace every sleep: the held driver close
 // starts before the caller proceeds and is released before the asserts.
 func TestCursorCloseAndErrRaceSessionCleanup(t *testing.T) {
-	const qname = "cleanup-cursor-race"
+	const qname = "SELECT 'cleanup-cursor-race'"
 	h := registerHold(qname)
 	r := barrierResource(t, "barrier-cursor-race")
 	m, _ := uow.NewManager(r, faultDefaults())

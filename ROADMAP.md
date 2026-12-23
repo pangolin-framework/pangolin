@@ -182,7 +182,56 @@
 
 ---
 
+## `v0.8.3` — MySQL 欄位定序相容與 Organization 獨立讀取角色修補版
+
+**主題**：補齊 MySQL `utf8mb4_bin` 既有父表新增 Organization／Jobs 之相容遷移與 PostgreSQL `pangolin_scope_authority` 最小權限讀取，並新增 `PANGOLIN_SCOPE_AUTHORITY_DSN` 與 SQLite 獨立唯讀連線池指引。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **MySQL 定序相容遷移與 PG 權限讀取** | 兩個版控相容遷移支援 `utf8mb4_bin` 與可續跑 Organization 安裝；`3100005` 授權 `pangolin_scope_authority` 唯讀 tenant 投影與 RLS 目錄讀取；腳手架支援 `PANGOLIN_SCOPE_AUTHORITY_DSN` | **100% 自建**，零新依賴 | 已交付（`v0.8.3`） |
+
+---
+
+## `v0.8.5` — `EffectivePermissions` 授權器一致性修補版
+
+**主題**：修正 `policy.Manager.EffectivePermissions` 與 `GET /permissions/effective` 忽略注入授權器之問題，零新依賴、零新遷移。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **有效權限清單授權器對齊** | 清單改經注入之授權器過濾，反映組織治理限制與自訂授權規則；授權來源故障中止查詢不回傳局部結果 | **100% 自建**，零新依賴／零新遷移 | 已交付（`v0.8.5`） |
+
+---
+
+## `v0.9.0` — 巢狀 UOW、選配 OIDC Server、Middleware／Options、Web 資源與 AI／MCP 堆疊
+
+**主題**：在維持核心 `go.mod` 零新增第三方依賴的前提下，補齊交易內局部復原與不可變 Domain 值物件（ADR22）、選配 Headless OIDC Server 子模組（ADR23）、選配 `kernel/options` 與 HTTP Middleware 組裝（ADR24）、選配 MVC／Pages／隔離模板與模組 Web 資源（ADR25）、四層隔離 AI Agent／工具治理／Workspace／多組織單一安裝 MCP 堆疊（ADR26）、`persistence/ent` 子模組及多項下游實務強化。
+
+| 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
+|---|---|---|---|
+| **Nested UOW、不可變 Value Object 與 `vogen`（ADR22）** | `uow.Nested`、`ValueResource`、`NewManagedRoutingManager`、`ManagedFIFO`、`domain.ValueObject`、`tools/vogen`、`statemachine.WithEventProjection`／`NewHistoryRecorder`、`events/outbox.NewPublisherWithAdmission`、`events/nats.CheckPayload` 與 `uow.max_nested_{depth,count}` | **100% 自建**，零新依賴／零新遷移 | 已交付（`v0.9.0`） |
+| **選配 OIDC Server（ADR23）** | 獨立子模組 `modules/oidcserver`（`luikyv/go-oidc` 封裝）、Headless 登入／MFA／同意／登出互動契約、管理 API、選配 MCP 與 DCR、`identityadapter`、`upstreamoidc`、`database.CatalogMembership`、`ACRProvider`／`UserInfoClaimsProvider` 與保留既有 JWT 獨立運作 | **獨立子模組**，三庫附加遷移 `4940001_oidc_records.sql` | 已交付（`v0.9.0`） |
+| **Middleware 組裝、`kernel/options` 與靜態順序警告（ADR24）** | `kernel/options`、`transport/http.Application`（`Build`／`BuildAround`）、`BindService`／`BindHandler` 與非阻斷 `archguard.CheckMiddlewareOrder`（CLI `pangolin middleware-check`） | **100% 自建**，零新依賴 | 已交付（`v0.9.0`） |
+| **MVC、Pages、靜態檔、隔離模板與模組 Web 資源（ADR25）** | `StartRootWithVisitor`／`WithRootVisitor`、`transport/http/{webassets,staticfiles,views,mvc,pages}` 與 HTML／Scoped HTML Endpoint | **100% 自建**（`staticfiles`／`views` 純 stdlib），零新依賴 | 已交付（`v0.9.0`） |
+| **AI Agent、工具治理、Workspace 與多組織 MCP（ADR26）** | `internal/jsonschema`、`modules/ai`、`modules/ai/openai`、`modules/aitools`、`modules/mcp`、`modules/aiagent`、`modules/aiworkspace`、`AI_MODULE_ISOLATION` 與 `oidcserver.ProtectMCP` | 核心零新增依賴；重型 SDK 隔離於 `modules/ai/openai` 與 `modules/mcp`；三庫附加遷移 `4950001`–`4950003` | 已交付（`v0.9.0`） |
+| **Ent 子模組與下游實務補強** | `persistence/ent` 綁定 UOW、`modules/identity` 大小寫使用者名稱（`4930002`）與登入 Session／Refresh 原子寫入、`modules/accountimport`、委託 API Key 權限天花板與稽核、SQLite 巢狀寫入快速失敗、HTTP Quiesce 503、啟動期 shutdown participant 與 `BeforeCancel` 串流通知 | **自建**（Ent 隔離於獨立子模組） | 已交付（`v0.9.0`） |
+
+---
+
 ## `v1.0.0` — 公開契約穩定版
 
 - 凍結核心公開 Port、Module 生命週期與事件 Wire Contract。
 - 提供完整跨版本升級遷移指南、相容性承諾與長期維護政策。
+
+---
+
+## 後續項目（版本未定）
+
+### pangolin-ui 管理後台
+
+**Planned。** OIDC Server 提供版本化管理 API。登入、MFA、同意和登出透過 Headless API 續行。管理後台 UI 另行排程，首版建置、安裝及驗收均不依賴前端資產。
+
+- **功能範圍**涵蓋 OIDC 總覽、Client 與密鑰、Scope／Audience、Claims、同意與授權、Session、Issuer／公鑰及稽核。Vue 3 專案可容納其他模組的管理頁面。
+- **整合方式**採獨立 Git 倉庫與版本，不使用 Git Submodule。管理後台由獨立專案消費版本化管理 API。框架不註冊 UI 契約或掛載前端資產。
+- **交付驗收**涵蓋跨倉庫 CI、Release 成品校驗、UI 端 `go:embed` 封裝、乾淨環境 `go get` 安裝及內建與替換後台的瀏覽器測試。
+
+詳細設計見 [OIDC Server 模組規劃書](design/panGOlin-framework_OIDC%20Server%20模組規劃書.md) §4.2–§4.3、§8。[本機驗證紀錄](docs/evidence/oidcserver-feasibility.md)保留原型結果，目標倉庫的 Actions 與 Release 流程待建庫後驗證。

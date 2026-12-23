@@ -1,6 +1,6 @@
 ---
 title: 帳號與登入（modules/identity）
-sidebar_label: 帳號與登入（Identity）
+sidebar_label: 帳號與登入
 description: 一步步組裝 panGOlin 的 modules/identity 模組：資料庫遷移、Argon2id 密碼雜湊、短效 KeyRing JWT + 有狀態 Session、Refresh 家族防重放、RFC 6238 TOTP 2FA、受稽核的管理員代入，以及掛載開箱即用的 HTTP 端點。
 ---
 
@@ -33,7 +33,7 @@ description: 一步步組裝 panGOlin 的 modules/identity 模組：資料庫遷
 
 ---
 
-## 步驟 1：套用跨三資料庫遷移（`4400001_identity.sql`）與宣告權限
+## 步驟 1：套用跨三資料庫遷移（`4400001…4930002`）與宣告權限
 
 在你的部署遷移清單加入 `iddb.MigrationsFor(dialect.Engine)`，並在 `policy.NewRegistry` 註冊 `modid.RegisterPermissions`（會宣告 `identity.accounts.read`、`identity.accounts.manage`、`identity.impersonate` 三個權限碼）：
 
@@ -53,7 +53,7 @@ import (
 )
 
 func bootstrapIdentitySchemaAndPerms(ctx context.Context, adminDB *sql.DB, dialect dbport.Dialect) (*policy.Registry, error) {
-	// 1. 套用 4400001_identity.sql（自動依 dialect.Engine 挑選 PostgreSQL / MySQL / SQLite DDL）
+	// 1. 套用 4400001…4930002（自動依 dialect.Engine 挑選 PostgreSQL / MySQL / SQLite DDL）
 	sources := migration.JoinFS(map[string]fs.FS{
 		"identity": iddb.MigrationsFor(dialect.Engine),
 	})
@@ -169,6 +169,68 @@ func wireIdentityModule(
 
 ---
 
+## 登入憑證如何一起寫入
+
+:::tip[New in v0.9.0]
+密碼登入與外部登入都先完成 JWT 簽章，再一起儲存 session 和第一枚 refresh token。如果 refresh token 寫入失敗，這次登入不會留下 session。使用可寫 UOW 時，請等最外層交易提交成功後才回傳憑證。UOW 外由 SQL Store 自行開一筆短交易。
+
+自訂 `identity.Store` 必須實作 `CreateSessionWithRefreshToken`，確保兩筆資料一起提交或回滾。若以裝飾器攔截登入寫入，請改為攔截這個方法。既有資料庫不需變更 schema。
+:::
+
+## 使用者名稱需要區分大小寫時
+
+:::tip[New in v0.9.0]
+預設 `Alice` 和 `alice` 指向同一個帳號。啟用 `CaseSensitiveUsername` 後可以分別註冊。若只註冊了 `Alice`，輸入 `alice` 就會登入失敗。Email 登入仍不分大小寫。
+:::
+
+先備份資料並停止所有 API、Worker 與其他帳號讀寫程序。用步驟 1 的部署連線套用完整遷移，包含 `4930002_identity_username_policy.sql`。新庫與升級後的舊庫皆從 false 開始。若要保留預設模式，可直接沿用步驟 2 的建構子。
+
+在應用程式的 Go module 內，把以下兩個函式分別放在部署工具與啟動程式。離線時以具有全庫權限的連線呼叫 `switchOffline(ctx, adminDB, dialect, modid.UniquenessPerTenant, true)`。原本採全域唯一的應用請傳 `modid.UniquenessGlobal`。
+
+```go
+package main
+
+import (
+    "context"
+    "database/sql"
+    "fmt"
+
+    modid "github.com/pangolin-framework/pangolin/modules/identity"
+    iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+    dbport "github.com/pangolin-framework/pangolin/persistence/database"
+)
+
+func switchOffline(ctx context.Context, admin *sql.DB, d dbport.Dialect,
+    scope modid.UniquenessMode, exact bool) (iddb.UsernameCaseReport, error) {
+    opts := iddb.UsernameCaseOptions{Uniqueness: scope, CaseSensitiveUsername: exact}
+    pre, err := iddb.InspectUsernameCase(ctx, admin, d, opts)
+    if err != nil {
+        return pre, err
+    }
+    if !pre.CanApply() {
+        return pre, fmt.Errorf("invalid accounts=%d, collision groups=%d",
+            pre.Invalid, pre.ConflictGroups)
+    }
+    return iddb.MigrateUsernameCase(ctx, admin, d, opts, pre.Source)
+}
+
+func openIdentity(ctx context.Context, pool *sql.DB, d dbport.Dialect,
+    cfg modid.Config) (*modid.Service, error) {
+    store, err := iddb.NewStoreWithUsernameCase(ctx, pool, d, cfg.CaseSensitiveUsername)
+    if err != nil {
+        return nil, err
+    }
+    cfg.Store = store
+    return modid.NewService(cfg)
+}
+```
+
+成功切換後世代增加 1，`Updated` 是變更的帳號數。若已在目標模式，世代不變。先對帳，再讓所有實例使用步驟 2 的設定，加入 `CaseSensitiveUsername: true` 並用 `openIdentity` 建立服務。設定不一致會拒絕啟動。記憶體測試請搭配 `modid.NewMemoryStoreWithUsernameCase(true)`。
+
+切回 false 前先用 `InspectUsernameCase` 預檢，解決同一唯一範圍的大小寫撞名。若 `Unknown` 為 true 或已提交卻收到錯誤，保持停機，從權威庫重查世代與全部鍵，禁止直接重試。僅讓維運人員查看 `Issues`。
+
+---
+
 ## 步驟 3：`idhttp.NewHandler` 開箱即用端點清單
 
 掛載 `handler` 後，立即擁有以下三組端點（所有回應都強制加上 `Cache-Control: no-store`）：
@@ -191,6 +253,8 @@ func wireIdentityModule(
 ## 步驟 4：如何在業務程式中實作 TOTP 2FA 與安全判讀代入身分？
 
 ### A. TOTP 雙因素驗證完整程式碼流程
+
+需要分階段登入時，將 Challenge 儲存注入 `NewHandlerWithMFA`。若 `POST /auth/login` 回 202，向 `POST /auth/login/mfa` 提交 `challenge` 和 `code` 或 `recoveryCode`。綁定驗證器仍須從已登入的本人帳號呼叫 `/me/totp/enroll` 和 `/me/totp/confirm`。
 
 ```go title="在 Service 層啟用 TOTP 並用 6 碼登入 ✅"
 func totpWorkflow(ctx context.Context, svc *modid.Service, tenantID, accountID, totpCodeFromApp string) ([]string, error) {
@@ -256,6 +320,12 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
   `/me/*` 與 `/admin/*` 端點嚴格檢查 `scope.Current(r.Context())`，若請求未經過認證與 Scope 綁定就會回 403 `SCOPE_DENIED`。請務必在 `ResolveContext` 或外層中介層先完成 `Pipeline` 認證與 Scope 綁定。
 - **❌ 誤區：自己寫 SQL 更新密碼而沒有遞增 `Revision`**
   一律透過 `svc.ChangePassword` 或 `svc.SuspendAccount` 操作，確保帳號 `Revision` 原子遞增並同步撤銷既有 Session 與 Refresh Token。
+
+## 離線匯入既有帳號
+
+:::tip[New in v0.9.0]
+以 `modules/accountimport.RegisterPermissions` 註冊 `identity.accounts.import`，使用受信任的租戶管理員在 UOW 外呼叫 `svc.Run(ctx, batch, true)` 預檢。改用 `false` 匯入指定 ID、Argon2id PHC、角色、授權、SHA-256 金鑰雜湊與 Ed25519 公鑰。每個帳號及其憑證整組提交，衝突時跳過該組。逐筆檢查報告，遇到 `commit_unknown` 先對帳。
+:::
 
 ## 下一步
 

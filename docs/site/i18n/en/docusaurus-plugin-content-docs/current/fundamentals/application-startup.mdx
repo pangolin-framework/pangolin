@@ -1,5 +1,6 @@
 ---
 title: Application Startup & Shutdown (Lifecycle & Graceful Teardown)
+sidebar_label: Startup & Shutdown
 description: Learn through a real example how multiple modules start in dependency order, pass pre-start checks, and perform Quiesce, Drain, and reverse-order resource cleanup on shutdown.
 ---
 
@@ -127,6 +128,14 @@ To achieve zero-dropped-request shutdown, your HTTP server and background worker
 
 ---
 
+## Manage long-lived connections
+
+:::tip[New in v0.9.0]
+Call `runtime.RegisterParticipant(rt, p)` during `Start`. The host also drains registered work on startup failure. After Quiesce, `ServerParticipant.Wrap` returns 503 with `Retry-After`. After a WebSocket upgrade, register close 1001 with `runtime.BeforeCancel(r.Context(), notify)` and keep the handler alive. Track raw TCP and handed-off hijacked sockets in a separate WorkGroup. Close the listener before draining. Notifications share a 250 ms deadline per group.
+:::
+
 ## Next Steps
 
 You have mastered panGOlin's four foundational pillars (Modules, DI, Configuration, and Lifecycle)! Next, dive into the core data layer by reading **[Transactions & Unit of Work (UOW)](../data/unit-of-work.md)** to learn how `application.CommandResult` and `Within` safely manage every database transaction.
+
+Use [bookstore checkout](../domain/checkout.mdx) to trace request admission and database cleanup when a listener fails to start.

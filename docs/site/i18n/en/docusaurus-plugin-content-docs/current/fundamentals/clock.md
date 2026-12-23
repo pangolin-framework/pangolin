@@ -1,5 +1,6 @@
 ---
 title: Clock & Deterministic Time (Clock DI)
+sidebar_label: Clock & Time
 description: Use the zero-dependency kernel/clock interfaces, host built-in Singleton DI injection, and deterministic *clock.Fake to eliminate wall-clock coupling and flaky time-based tests.
 ---
 

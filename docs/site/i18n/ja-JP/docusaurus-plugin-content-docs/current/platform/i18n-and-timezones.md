@@ -1,5 +1,6 @@
 ---
 title: ランタイム多言語化とテナントタイムゾーン
+sidebar_label: 多言語とタイムゾーン
 description: kernel/vfs ベースのモジュール多言語マージ、リソース継承、BCP-47 ネゴシエーション、DB 動的オーバーライド、テナントタイムゾーンと archguard 翻訳漏れ検査。
 ---
 

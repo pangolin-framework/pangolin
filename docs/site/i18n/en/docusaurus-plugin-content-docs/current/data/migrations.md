@@ -1,5 +1,6 @@
 ---
 title: Deploying Database Migrations
+sidebar_label: Migrations
 description: Understand why deployment-time DDL migrations are separated from API startup compatibility checks, and learn to safely manage multi-module schemas with Goose and global locks.
 ---
 

@@ -20,12 +20,23 @@ type RootHost interface {
 	StartRoot(ctx context.Context, roots []any) error
 }
 
+// RootVisitor inspects one resolved root module instance in topological order
+// after options materialization and DI seal, and before StartupChecks or Start.
+// owner is the trusted module name resolved by the loader.
+type RootVisitor func(ctx context.Context, owner string, instance any) error
+
+// VisitingRootHost is the additive optional interface for hosts that support a
+// single-pass RootVisitor without reloading the root module graph.
+type VisitingRootHost interface {
+	StartRootWithVisitor(ctx context.Context, visit RootVisitor, roots []any) error
+}
+
 // StartRoot asserts the host supports root composition and starts it with the
 // typed root modules. Roots are module instances declaring
 // module.ModuleMetadata/module.DependsOn; the closure, deduplication and
 // validation happen in kernel/module before any hook or constructor runs.
 func StartRoot(ctx context.Context, host Host, roots ...any) error {
-	if host == nil {
+	if isNilInterface(host) {
 		return fmt.Errorf("host is required")
 	}
 	rootHost, ok := host.(RootHost)
@@ -33,6 +44,24 @@ func StartRoot(ctx context.Context, host Host, roots ...any) error {
 		return fmt.Errorf("host does not support root composition")
 	}
 	return rootHost.StartRoot(ctx, roots)
+}
+
+// StartRootWithVisitor starts a root-composed host with an optional single-pass
+// visitor executed once per module in topological order after DI seal and
+// before StartupChecks. Hosts that do not implement VisitingRootHost fail
+// closed instead of silently ignoring visit.
+func StartRootWithVisitor(ctx context.Context, host Host, visit RootVisitor, roots ...any) error {
+	if isNilInterface(host) {
+		return fmt.Errorf("host is required")
+	}
+	if visit == nil {
+		return fmt.Errorf("root visitor is required")
+	}
+	visitingHost, ok := host.(VisitingRootHost)
+	if !ok {
+		return fmt.Errorf("host does not support root visitor composition")
+	}
+	return visitingHost.StartRootWithVisitor(ctx, visit, roots)
 }
 
 // engineComposition adapts the module composition engine (kernel/module) to
@@ -101,7 +130,21 @@ func (s erroringServices) ReplaceContract(di.Token, any, string, ...module.AddOp
 // barriers, config, provenance-checked seal, startup checks, scope registry,
 // then Start in topo order with restricted per-module resolvers. Ready only
 // after every Start succeeds; failure reverses stops and closes the container.
-func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
+func (h *host) StartRoot(ctx context.Context, roots []any) error {
+	return h.startRoot(ctx, nil, roots)
+}
+
+// StartRootWithVisitor executes the same root composition lifecycle as
+// StartRoot and invokes visit once per module in topological order after DI
+// seal and before StartupChecks.
+func (h *host) StartRootWithVisitor(ctx context.Context, visit RootVisitor, roots []any) error {
+	if visit == nil {
+		return fmt.Errorf("root visitor is required")
+	}
+	return h.startRoot(ctx, visit, roots)
+}
+
+func (h *host) startRoot(ctx context.Context, visit RootVisitor, roots []any) (err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if contextIsNil(ctx) || h.attempted || h.stopped {
@@ -134,6 +177,7 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 		return err
 	}
 	defaults := map[string]string{}
+	var pending []pendingConfig
 	// Full phase barriers: all modules per phase, then the next phase. Each
 	// hook gets a trusted builder stamped with its owner; the builder and the
 	// engine-side registrar handles are revoked when the hook exits, so
@@ -158,7 +202,7 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 			if hook == nil {
 				continue
 			}
-			b := newRootBuilder(comp, m.Name, defaults)
+			b := newRootBuilder(comp, m.Name, defaults, &pending)
 			if err = runRootHook(hook, b); err != nil {
 				return fmt.Errorf("%s %s: %w", phase.name, m.Name, err)
 			}
@@ -167,8 +211,30 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 	if h.reader, err = h.readerWithDefaults(defaults); err != nil {
 		return err
 	}
+	for _, step := range pending {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = step.fn(h.reader); err != nil {
+			return fmt.Errorf("options %s: %w", step.owner, err)
+		}
+	}
 	if h.container, err = comp.seal(ctx); err != nil {
 		return err
+	}
+	if visit != nil {
+		for _, m := range plan.Plan.Ordered {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			inst, ok := plan.Instances[m.Name]
+			if !ok || isNilHook(inst) {
+				return fmt.Errorf("visit %s: missing or nil instance", m.Name)
+			}
+			if err = visit(ctx, m.Name, inst); err != nil {
+				return fmt.Errorf("visit %s: %w", m.Name, err)
+			}
+		}
 	}
 	if err = h.runStartupChecks(ctx); err != nil {
 		return err
@@ -189,7 +255,7 @@ func (h *host) StartRoot(ctx context.Context, roots []any) (err error) {
 			return fmt.Errorf("start %s: %w", m.Name, resolveErr)
 		}
 		if hooks.start != nil {
-			if err = hooks.start(ctx, view{resolver, h.reader}); err != nil {
+			if err = h.startModule(ctx, view{resolver, h.reader}, hooks.start); err != nil {
 				return fmt.Errorf("start %s: %w", m.Name, err)
 			}
 		}
@@ -284,10 +350,16 @@ type rootComposition interface {
 // operations against revoke: Revoke waits for in-flight operations to
 // complete, so no SetDefault write or engine registration lands after the
 // revoke barrier; the engine keeps its own session guards for Services.
+type pendingConfig struct {
+	owner string
+	fn    func(config.Reader) error
+}
+
 type rootBuilder struct {
 	comp     rootComposition
 	owner    string
 	defaults map[string]string
+	pending  *[]pendingConfig
 	services module.Services
 
 	mu       sync.Mutex
@@ -295,10 +367,31 @@ type rootBuilder struct {
 	inFlight sync.WaitGroup
 }
 
-func newRootBuilder(comp rootComposition, owner string, defaults map[string]string) *rootBuilder {
-	b := &rootBuilder{comp: comp, owner: owner, defaults: defaults, live: true}
+func newRootBuilder(comp rootComposition, owner string, defaults map[string]string, pending *[]pendingConfig) *rootBuilder {
+	b := &rootBuilder{comp: comp, owner: owner, defaults: defaults, pending: pending, live: true}
 	b.services = comp.services(owner)
 	return b
+}
+
+// Owner returns the module name stamped on this hook's builder.
+func (b *rootBuilder) Owner() string {
+	return b.owner
+}
+
+// OnConfig registers a reader-only callback executed after readerWithDefaults
+// succeeds and before comp.seal runs. The callback is rejected after the hook
+// window closes or when nil.
+func (b *rootBuilder) OnConfig(fn func(config.Reader) error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.live {
+		return fmt.Errorf("composition builder for %s is no longer active", b.owner)
+	}
+	if fn == nil || b.pending == nil {
+		return fmt.Errorf("invalid config callback for %s", b.owner)
+	}
+	*b.pending = append(*b.pending, pendingConfig{owner: b.owner, fn: fn})
+	return nil
 }
 
 func (b *rootBuilder) begin() error {

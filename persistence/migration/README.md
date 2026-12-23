@@ -22,3 +22,7 @@
 `CheckCompatibility` 只讀，不執行遷移、不建表，供 API Ready 前使用：檢查最高已套用版本位於 `[minimum, maximum]`。只看最高版本無法發現「低於最高版本的缺漏」（例如已套用產品 `5000001`，但框架 `4930001` 尚未補跑），因此正式部署應以 `WithRequiredModules` 或 `CheckModulesCompatibility(ctx, modules)` 驗證完整版本集合與 checksum。遷移預設向前修復，不能以啟動 API 自動升級。`ScopeMigrations` 提供中立 `pangolin.resource_scopes` catalog，tenant-only 應用不載入組織 schema。
 
 驗證：`go test ./persistence/migration` 及 `go test -tags=integration ./tests/integration/isolation`；雙部署與中斷復原必須使用真實 PostgreSQL，單純 SQL 字串測試不代表資料庫驗收完成。
+
+## 部署資料轉換鎖
+
+`AcquireDeploymentLock(ctx, db, dialect, key)` 和 `SQLRunner.Apply` 共用鎖。先等 Apply 返回，再以相同的 key 取得部署鎖。PostgreSQL／MySQL 需保留持鎖連線及資料交易連線。SQLite 只在同一程序內序列化，部署時須排除其他程序。取得成功後以獨立有界 context 呼叫 `Release`，保留操作及清理兩種錯誤。不可在業務 UOW 中使用。

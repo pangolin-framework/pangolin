@@ -1,0 +1,91 @@
+---
+title: Integration Event の利用（バージョニングされたイベント契約）
+description: 外部サービス不要のサンプルを通じて標準的な Event Envelope 構造を理解し、プロセス間イベントがなぜ「同一トランザクション Outbox → Broker → Inbox 重複排除」の二段階パターンを通らなければならないかを解説します。
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import source from '../_snippets/event-envelope.go';
+
+> **アーキテクチャ上の位置づけ**：`Application 書き込みトランザクション内 →` **`[ バージョニング済み distributed.Envelope を構築 → Outbox へ書き込み ]`** `→ Worker が NATS JetStream へ配送 → Consumer Inbox で重複排除処理`
+>
+> **事前準備**：先に[作業単位（Unit of Work）](../data/unit-of-work.md)のトランザクション境界を理解しておいてください。本ページの基本サンプルは **NATS やデータベースのインストール不要** です。
+
+## なぜ Service 内で直接 `nats.Publish(...)` を呼んではいけないのか？
+
+「書籍の新規登録」が成功した後、検索インデックスの更新、通知メールの送信、あるいは別のマイクロサービスへの通知を行いたい場面はよくあります。初心者は `CreateBook` で DB 書き込みを終えた直後に `nats.Publish(...)` を呼び出してしまいがちですが、これは本番環境で即座に **「二重書き込み問題（Dual-Write Problem）」** を引き起こします：
+
+- **ケース A（メッセージを先に送信してから Commit）**：NATS メッセージはすでに送信されたのに、次のミリ秒で DB Commit が失敗してロールバック → 下流サービスに「存在しないはずの書籍」のゴーストイベントが届いてしまう！
+- **ケース B（Commit してからメッセージを送信）**：DB への書き込みは成功したものの、`nats.Publish` を呼ぶ直前にネットワーク瞬断や Pod 再起動が発生 → データは永続化されたのに、通知だけが永遠に消滅する！
+
+panGOlin は **標準化された Event Envelope + Outbox / Inbox パターン** によって二重書き込み問題を根本から解決します：
+
+```text
+[同一の業務 DB トランザクション]                   [独立したバックグラウンド配送プロセス]         [下流コンシューマー]
+  1. INSERT INTO books ...                     3. Outbox Worker が短時間 tx でクレーム      5. Inbox Receiver が署名検証し
+  2. INSERT INTO outbox (Envelope)  ──Commit─▶ 4. tx 外で NATS JetStream へ送信      ───▶    永続化・重複排除してから ACK
+     （一蓮托生、決して分裂しない！）              （永続化 ACK 確認後にのみ sent に更新）    6. Inbox Worker が同一 tx で業務処理
+```
+
+---
+
+## 1. まずは NATS なしで標準イベントの作成とエンコード／デコードを試す
+
+サンプルリポジトリの **`pangolin/examples/basics`** に移動し、次を実行します：
+
+<Tabs groupId="os">
+<TabItem value="powershell" label="Windows PowerShell">
+
+```powershell
+go run ./event-envelope
+```
+
+</TabItem>
+<TabItem value="bash" label="Linux / macOS (Bash)">
+
+```bash
+go run ./event-envelope
+```
+
+</TabItem>
+</Tabs>
+
+期待される出力：
+
+```text
+event-1 / bookstore.book_created / schema 1
+{"id":"book-1","title":"Go in Action"}
+```
+
+完全なプログラムは以下のとおりです（Envelope の構築とエンコード／デコードのみを実演）：
+
+<CodeBlock language="go" title="examples/basics/event-envelope/main.go">{source}</CodeBlock>
+
+---
+
+## 2. `distributed.Envelope` 各フィールドの因果的意味
+
+| フィールド | 用途と記述ルール | なぜ省略できないのか？ |
+|---|---|---|
+| `ID` | このイベントのグローバルかつ安定的な一意識別子 | 再送時に必ず**元の ID を保持**し、下流の Inbox が `(consumer_group, event_id)` で重複排除できるようにするため。 |
+| `Type`、`SchemaVersion` | イベントの意味名とペイロードバージョン（例：`bookstore.book_created` + `1`） | **旧バージョンのコンシューマーを壊さずに**システムを長期進化させるため。公開済みバージョンの構造はその場で改変しない。 |
+| `TenantID`、`ScopeKind`、`ScopeID` | この操作における信頼済みのリソース所有者 | 検証済みの [Scope context](../security/multi-tenancy.md) から自動設定する（**イベントフィールド自体は権限を付与しない**。コンシューマー実行時にも再認可が必要）。 |
+| `OccurredAt` | イベントが実際に発生した UTC 時刻 | 順序整理、デバッグ、監査突合に利用する。 |
+| `CorrelationID`、`CausationID` | リクエストチェーン全体（Correlation）と直接のトリガー原因（Causation）を連結 | サービス間非同期処理のデバッグ時に「このイベントはどのリクエストが発端か」を追跡するため。 |
+| `Producer`、`Payload` | 発行モジュール名とバージョニング済み JSON コンテンツ | 受信側はフィールドの自己申告だけを鵜呑みにせず、Broker の信頼済み接続／ACL によってプロデューサーの身元を検証する。 |
+
+---
+
+## 3. 実運用と NATS JetStream Adapter の要点
+
+1. **Registry による厳格な Schema 検証**：汎用 Outbox / Inbox を使用する際は、`distributed.Registry` にすべての `distributed.Schema{Type, Version, Required, Validate}` を明示的に登録する必要があります。未登録または形式不正のイベントは書き込み時または受信時に拒否されます。
+2. **Broker ACK ≠ 業務完了**：`events/nats` は `Connect` で接続を確立し、`Provision` で `FileStorage` ストリームを作成し、`Send` で JetStream の永続化確認を待機します。重要な点として、**publish ACK は Broker がメッセージを安全に受け取ったことを示すだけであり、下流コンシューマーが業務処理を完了したことを意味しません**。
+3. **二段階消費の保証**：`Subscribe` / `Next` でメッセージを受信した後、汎用 Inbox Receiver は完全な Envelope を検証して Inbox テーブルに永続化してから NATS へ ACK を返し、その後独立した Inbox Worker が同一の業務トランザクション内で業務処理と `processed` マーキングを完了します。
+4. **接続の所有権と復旧**：`stream` / `subject` / `durable consumer` の設定は一貫している必要があり、接続はシャットダウン時の Drain 後に単一の所有者モジュールがクローズします。現行バージョンでは Broker 接続が切断された場合、プロセス再起動によって復旧し、フレームワークがバックグラウンドで業務コールバックを自動再実行することはありません。
+
+> API + NATS + Worker のエンドツーエンドなイベントフローを実際に体験したい場合は、**[Bookstore チュートリアル](../tutorials/bookstore.md)** を実行してください（このサンプルでは専用の `BOOKSTORE_DEMO` ストリームが自動準備されます）。
+
+## 次のステップ
+
+**[信頼性の高いイベント配送の組み立て](reliable-delivery.md)** へ進み、プロジェクトにそのまま組み込める完全な `setup/events.go` コードを入手して、Local Event、Outbox Worker、Inbox Worker、およびキャパシティバックプレッシャー設定を詳しく理解しましょう。

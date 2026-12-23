@@ -1,5 +1,6 @@
 ---
 title: "Transaction Propagation: Shared vs. Independent Commits"
+sidebar_label: Transactions Lab
 description: Test Required shared transactions, independent RequiresNew commits with parent rollback, and automatic context invalidation after scope exit against real PostgreSQL.
 ---
 
@@ -103,3 +104,9 @@ Both propagation modes **strictly preserve the parent's Tenant, Principal, Scope
 
 - Return to **[Transactions and Unit of Work](../data/unit-of-work.md)** to review high-level `application.CommandResult` patterns and the 5 common anti-patterns.
 - Continue to **[Neutral Data Access and Database Selection](../data/database.md)** to learn how to rewrite `writeBook` above as a neutral repository portable across PostgreSQL, MySQL, and SQLite.
+
+:::tip[New in v0.9.0]
+
+To undo one step while committing successful steps with the outer transaction, try [applying a coupon with Nested](../data/nested-uow.md).
+
+:::

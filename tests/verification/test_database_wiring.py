@@ -2,7 +2,9 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -89,6 +91,36 @@ class IntegrationSeamAndEnforcement(unittest.TestCase):
         extra = test_runner.integration_tagged_packages(ROOT, exclude=test_runner.INTEGRATION_PACKAGES)
         self.assertIn("./persistence/seed", extra)
         self.assertNotIn("./tests/integration/flow", extra)
+
+    def test_extra_race_discovery_does_not_hide_git_failure(self):
+        with mock.patch.object(test_runner.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="git failure")):
+            with self.assertRaisesRegex(ValueError, "git failure"):
+                test_runner.integration_tagged_packages(ROOT)
+
+    def test_extra_race_runs_ent_from_its_own_module(self):
+        packages = test_runner.integration_tagged_packages(ROOT, exclude=test_runner.INTEGRATION_PACKAGES)
+        self.assertIn("./persistence/ent", packages)
+        commands = dict(test_runner.integration_race_commands(packages, ROOT))
+        flags = ["test", "-p=1", "-count=1", "-json", "-race", "-tags=integration"]
+        self.assertEqual(commands["race-persistence-ent"], ["go", "-C", "persistence/ent", *flags, "."])
+        self.assertNotIn("./persistence/ent", commands["race"])
+        self.assertIn("./persistence/seed", commands["race"])
+        self.assertIn("./tests/designcorrections", commands["race"])
+
+    def test_extra_race_uses_closest_go_mod_and_keeps_relative_package_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (".", "optional", "optional/nested"):
+                module = root / name
+                module.mkdir(exist_ok=True)
+                (module / "go.mod").touch()
+            packages = ["./kernel", "./optional/a", "./optional/b", "./optional/nested/query"]
+            commands = dict(test_runner.integration_race_commands(packages, root))
+            self.assertEqual(set(commands), {"race", "race-optional", "race-optional-nested"})
+            self.assertEqual(commands["race"][-1], "./kernel")
+            self.assertEqual(commands["race-optional"][-2:], ["./a", "./b"])
+            self.assertEqual(commands["race-optional-nested"][:3], ["go", "-C", "optional/nested"])
+            self.assertEqual(commands["race-optional-nested"][-1], "./query")
 
     def test_required_integration_tests_composition(self):
         self.assertEqual(

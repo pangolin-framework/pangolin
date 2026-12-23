@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/events/local"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -569,6 +570,7 @@ type Runner[E any, S comparable, T comparable] struct {
 	entityType   string
 	authorizer   policy.Authorizer
 	localBus     local.LocalEventBus
+	projectEvent func(Transition[E, S, T]) (any, error)
 	onTransition []func(context.Context, Transition[E, S, T]) error
 	clock        clock.Clock
 }
@@ -593,8 +595,31 @@ func WithLocalBus[E any, S comparable, T comparable](bus local.LocalEventBus) Ru
 	return func(r *Runner[E, S, T]) { r.localBus = bus }
 }
 
-// WithOnTransition registers a hook invoked in-transaction after state change
-// and OnEntry hooks (for example, persisting transition history).
+// WithEventProjection freezes the transition as a domain value before enqueue.
+// Register StateChangedEvent[V,S,T] for the corresponding history handler.
+func WithEventProjection[E any, S, T comparable, V domain.Value](project func(Transition[E, S, T]) (V, error)) RunnerOption[E, S, T] {
+	return func(r *Runner[E, S, T]) {
+		r.projectEvent = func(tr Transition[E, S, T]) (any, error) {
+			if project == nil {
+				return nil, ErrBoundary
+			}
+			v, err := project(tr)
+			if err != nil {
+				return nil, err
+			}
+			if err := domain.Check(v); err != nil {
+				return nil, err
+			}
+			return StateChangedEvent[V, S, T]{Transition: Transition[V, S, T]{
+				Machine: tr.Machine, EntityType: tr.EntityType, EntityID: tr.EntityID, Entity: v,
+				From: tr.From, To: tr.To, Trigger: tr.Trigger, Actor: tr.Actor, Scope: tr.Scope,
+				Reason: tr.Reason, At: tr.At, Changed: tr.Changed, Internal: tr.Internal, Ignored: tr.Ignored,
+			}}, nil
+		}
+	}
+}
+
+// WithOnTransition registers a hook invoked after state change and OnEntry hooks (for example, persisting transition history).
 func WithOnTransition[E any, S comparable, T comparable](fn func(context.Context, Transition[E, S, T]) error) RunnerOption[E, S, T] {
 	return func(r *Runner[E, S, T]) {
 		if fn != nil {
@@ -886,7 +911,15 @@ func (r *Runner[E, S, T]) Fire(ctx context.Context, entity E, trigger T, opts ..
 	}
 
 	if r.localBus != nil {
-		if err := r.localBus.Enqueue(ctx, StateChangedEvent[E, S, T]{Transition: tr}); err != nil {
+		var event any = StateChangedEvent[E, S, T]{Transition: tr}
+		if r.projectEvent != nil {
+			value, err := r.projectEvent(tr)
+			if err != nil {
+				return revert(err)
+			}
+			event = value
+		}
+		if err := r.localBus.Enqueue(ctx, event); err != nil {
 			return revert(err)
 		}
 	}

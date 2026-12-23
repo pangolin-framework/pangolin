@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -762,6 +763,9 @@ func (a *GrantAuthorizer) Authorize(ctx context.Context, permission string) erro
 	if !ok {
 		return scope.ErrDenied
 	}
+	if e := identity.CheckDelegation(ctx, permission); e != nil {
+		return e
+	}
 	return a.AuthorizePrincipal(ctx, b.Ref, b.Principal, permission)
 }
 
@@ -890,6 +894,12 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 			}
 		}
 		if !blocked {
+			if err := identity.CheckDelegation(ctx, d.Code); err != nil {
+				if permissionDeniedOnly(err) {
+					continue
+				}
+				return nil, err
+			}
 			effective = append(effective, d.Code)
 		}
 	}

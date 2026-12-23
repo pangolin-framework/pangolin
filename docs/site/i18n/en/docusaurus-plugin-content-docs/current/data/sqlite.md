@@ -1,5 +1,6 @@
 ---
 title: SQLite Adapter Assembly
+sidebar_label: SQLite
 description: Wire pure-Go SQLite (file or in-memory mode) at the composition root, and understand the mandatory Serializable requirement and single-writer constraint.
 ---
 

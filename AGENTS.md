@@ -6,7 +6,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 文件權威與原則
 
-產品版本以根目錄 [VERSION](VERSION) 為準（`v0.8.5`，前版 `v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.8.0`、`v0.7.1`、`v0.7.0`（retracted）、`v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.8.5 驗收證據](docs/evidence/v0.8.5.md)、[v0.8.3 驗收證據](docs/evidence/v0.8.3.md)、[v0.8.2 驗收證據](docs/evidence/v0.8.2.md)、[v0.8.1 驗收證據](docs/evidence/v0.8.1.md)、[v0.8.0 驗收證據](docs/evidence/v0.8.0.md)、[v0.7.1 驗收證據](docs/evidence/v0.7.1.md)、[v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
+產品版本以根目錄 [VERSION](VERSION) 為準（`v0.9.0`，前版 `v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.8.0`、`v0.7.1`、`v0.7.0`（retracted）、`v0.6.0`、`v0.5.1`、`v0.5.0`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）；驗收摘要見 [v0.9.0 驗收證據](docs/evidence/v0.9.0.md)、[v0.8.5 驗收證據](docs/evidence/v0.8.5.md)、[v0.8.3 驗收證據](docs/evidence/v0.8.3.md)、[v0.8.2 驗收證據](docs/evidence/v0.8.2.md)、[v0.8.1 驗收證據](docs/evidence/v0.8.1.md)、[v0.8.0 驗收證據](docs/evidence/v0.8.0.md)、[v0.7.1 驗收證據](docs/evidence/v0.7.1.md)、[v0.7.0 驗收證據](docs/evidence/v0.7.0.md)、[v0.6.0 驗收證據](docs/evidence/v0.6.0.md)、[v0.5.1 驗收證據](docs/evidence/v0.5.1.md)、[v0.5.0 驗收證據](docs/evidence/v0.5.0.md)、[v0.4.0 驗收證據](docs/evidence/v0.4.0.md)、[v0.3.0 驗收證據](docs/evidence/v0.3.0.md)、[v0.2.0 驗收證據](docs/evidence/v0.2.0.md) 與 [v0.1.0 驗收證據](docs/evidence/v0.1.0.md)，本機環境與 Gate 操作見 [開發與驗證指南](docs/guides/development.md)。本檔僅維護長期規則與架構不變條件，不記錄階段性里程碑進度。
 
 | 文件 | 唯一責任 | 何時閱讀 |
 |---|---|---|
@@ -39,8 +39,8 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 1. **本機快速靜態與單元驗證（秒級完成，禁止把 GitHub Actions 當除錯試錯迴圈）**：
    - 一般程式／測試改動：跑快篩（`python scripts/contracts.py check`、`python scripts/release_manifest.py --check`、`python -m unittest discover -v -s tests/verification -p test_*.py`、`go test -count=1 <受影響套件>`），確認無基本錯誤再交由遠端 CI 做完整驗證。
    - 若本機需要局部除錯真實服務、覆蓋率或文件網站，可**按需**使用 `python scripts/local_ci.py --only <gate> --pkg <pkg>`（可選關卡：`contracts,python,go-host,go-linux-fast,go-linux-ci,fuzz,cli-fast,cli-release,docs`；支援 `--keep-compose` / `--down-compose` 與原子雜湊快取）。
-   - 完整統一累積驗證入口為 `python scripts/verify.py verify --project <name> [--race]`（單一流程涵蓋 104 需求／593 子測、`tests/verification` 單步 `python-gates`、`tests/integration/*` + `tests/database` + `tests/portability`、`e2e`、`templates`、`e2e-realtime`、5 項演練與單份 `release-manifest.json` + `profile-evidence.json`；不再拆分 `m0`–`m7` 或 `--scope release|realtime`）。
-   - **七維度測試驗收標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：強制查核 T1 覆蓋率（全倉原始 statement ≥ 92.00%、全框架 production package 逐一 ≥ 90.00%，含 4 個可選子模組）、T2 原生 `Fuzz*`（22 支）、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入測試、T5 真實三資料庫跨引擎測試（PostgreSQL 18.7 / MySQL 8.4 / SQLite）、T6 契約／ArchGuard／獨立文件範例編譯／E2E／演練，以及 T7 `Benchmark*` 冒煙（11 套件）。
+   - 完整統一累積驗證入口為 `python scripts/verify.py verify --project <name> [--race]`（單一流程涵蓋 104 需求／602 子測、`tests/verification` 單步 `python-gates`、`tests/integration/*` + `tests/database` + `tests/portability`、`e2e`、`templates`、`e2e-realtime`、5 項演練與單份 `release-manifest.json` + `profile-evidence.json`；不再拆分 `m0`–`m7` 或 `--scope release|realtime`）。
+   - **七維度測試驗收標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：強制查核 T1 覆蓋率（全倉原始 statement ≥ 92.00%、全框架 production package 逐一 ≥ 90.00%，含 8 個可選子模組）、T2 原生 `Fuzz*`（27 支）、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入測試、T5 真實三資料庫跨引擎測試（PostgreSQL 18.7 / MySQL 8.4 / SQLite）、T6 契約／ArchGuard／獨立文件範例編譯／E2E／演練，以及 T7 `Benchmark*` 冒煙（14 套件）。
 2. **快速本機 Pre-Push 發布安全鎖（< 2 秒，免跑本機 Docker CI）**：
    - 啟用一次：`git config core.hooksPath .githooks`。
    - `.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）在**不強制本機 Docker 驗證章**的前提下，於 2 秒內強制把關四條不可變發版硬鎖 + 動態多模組與靜態版本一致檢查：
@@ -120,7 +120,8 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 - Commit 結果無法確認時保存 `Unknown`，回傳可識別的 `UOW_COMMIT_UNKNOWN`；補做 Rollback 不能把它變成「確定未提交」。已確認 Committed 不因後續取消、回呼或傳輸失敗改寫。
 - 清理使用獨立且有界的 CleanupTimeout；Panic 清理後重拋。完成回呼有 HookTimeout、沒有舊 UOW Executor，失敗不改寫已確認結果；可靠工作使用 Outbox。
 - Manager 不自動重跑 callback。上層只有在確定回滾、Use Case 明示可重試且有界退避時，才以新根 Scope 重跑整個操作。
-- 首版不提供非交易業務寫入、Savepoint、Suppress、跨 DB 原子提交或隱式重試；不以靜默降級補足未支援模式。
+- Nested 只加入受支援的可寫交易。Required 的業務錯誤標記最近的 Nested 或根。用 uow.RollbackStatus 判定能否繼續，控制失敗須保留根原因。
+- 首版不提供非交易業務寫入、手動 Savepoint、Suppress、跨 DB 原子提交或隱式重試；不以靜默降級補足未支援模式。
 
 ### Tenant、資源 Scope 與 Organization
 
@@ -161,9 +162,14 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | 顯式不可變 Ambient Scope 原語 | `kernel/ambient` | 實作規範 §3.4；零內部依賴，不可變 Copy-on-Write 巢狀鏈與 package-private `ambient.Var[T]` |
 | 可 DI 注入統一時鐘與反繞過護欄 | `kernel/clock`、`tools/archguard` | 實作規範 §3.5、ADR15；零內部依賴雙層介面（`Clock`／`TimerClock`）、Host 內建 Singleton 自動注入與 5 條靜態防繞過規則 |
 | 模組 DAG、DI、組態、啟停 | `kernel/module`、`kernel/di`、`kernel/config`、`kernel/runtime` | 實作規範 §2、§14.3 |
+| 選配 Root 強型別啟動 Options | `kernel/options`、`kernel/runtime/root.go` | 實作規範 §2.4、ADR24；零額外依賴、`StartRoot` 封存前物化與深拷貝隔離 |
+| 選配 HTTP Middleware 組裝、DI 綁定與靜態順序警告 | `transport/http`、`tools/archguard`、`cmd/pangolin` | 實作規範 §3.1、§13.1、ADR24；`Application`／`BuildAround`／`BindService`／`BindHandler` 與非阻斷 `CheckMiddlewareOrder` |
+| 選配 Root 單次走訪、MVC、Pages 與模組 Web 資源 | `kernel/runtime`、`kernel/app`、`transport/http/{webassets,staticfiles,views,mvc,pages}` | 實作規範 §2.4、§3.1、§4.3、ADR25；雙分離 Overlay、`os.OpenRoot`、`Settings`／`DevRootsConfig` 與 HTML／Scoped HTML Endpoint |
+| 選配 AI Agent、工具治理、Workspace 與多組織 MCP | `internal/jsonschema`、`modules/ai`、`modules/ai/openai`、`modules/aitools`、`modules/mcp`、`modules/aiagent`、`modules/aiworkspace`、`modules/oidcserver/mcp.go` | ADR26；四層零根相依隔離（`AI_MODULE_ISOLATION`）、Operation-First HTTP 投影、單一安裝多組織 MCP、零持有 UOW 迴圈與硬上限策略解析 |
 | Use Case、Domain、HTTP 與錯誤 | `application`、`domain`、`transport/http`、`kernel/errors` | §1、§3、§4、§5.6 |
 | 工作單元、Repository、SQL、遷移 | `persistence/uow`、中立 `persistence/database`、各引擎 Adapter `persistence/{postgres,mysql,sqlite}`、`persistence/migration` | §5、§8；跨引擎補正見 ADR14 |
 | 身分、Permission、Tenant、Scope | `security/*`、`tenancy` | §7.1–§7.5、§7.7、§7.9–§7.10 |
+| 帳號、登入與使用者名稱大小寫 | `modules/identity`、`modules/identity/database` | §7.4、§8.4；CaseSensitiveUsername 預設 false，離線切換與對帳見[運維手冊](docs/runbooks/operations.md) |
 | Enterprise／Organization／Membership | `modules/organization` | §7.6–§7.12 |
 | Local／Integration Event、Outbox／Inbox | `events/local`、`events/distributed`、`events/outbox`、`events/inbox` | §6 |
 | 必要稽核與安全事件 | `platform/audit` | §9.1；必要稽核同業務交易，失敗安全事件走獨立日誌 |

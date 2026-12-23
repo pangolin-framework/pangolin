@@ -649,7 +649,7 @@ func (s *Service) authorizeUserScope(ctx context.Context, authz policy.Authorize
 	if ctx == nil {
 		return scope.ScopeBinding{}, ErrInvalid
 	}
-	if secid.IsImpersonating(ctx) {
+	if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return scope.ScopeBinding{}, secid.ErrImpersonationDenied
 	}
 	b, ok := scope.Current(ctx)
@@ -1196,7 +1196,7 @@ func (s *Service) RevokeKeyWithReason(ctx context.Context, authz policy.Authoriz
 		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 			return err
 		}
-	} else if secid.IsImpersonating(ctx) {
+	} else if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
 		return secid.ErrImpersonationDenied
 	}
 	key, err := s.cfg.Store.GetKey(ctx, strings.TrimSpace(keyID))

@@ -1,33 +1,36 @@
 ---
 title: 組み込み認証モジュール概要
 sidebar_label: 組み込み認証モジュール
-description: 呼び出し主体の種類に応じて panGOlin の組み込み認証モジュール（アカウント・OIDC・API Key・デバイス鍵）を選び、4 モジュールすべてが単一の security/identity.Pipeline を共有する仕組みを理解します。
+description: 呼び出し主体の種類に応じて panGOlin の 5 つの現役認証モジュール（アカウント・OIDC Client・API Key・公開鍵認証・OIDC サーバー）を選び、security/identity.Pipeline と modules/identity との連携を理解します。
 ---
 
-> **アーキテクチャ上の位置づけ**：`HTTP / CLI / S2S 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+> **アーキテクチャ上の位置づけ**：`HTTP / CLI / S2S / RP 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth | modules/oidcserver ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
 >
 > **前提のおすすめ**：先に[拡張可能なログインと本人確認](../authentication.md)と[永続キーリング（KeyRing）](../keyring.md)をお読みください。
 
-:::tip[New in v0.3.0]
-**v0.3.0** では「人・デバイス・システム」3 種類の主体に対応する 4 つの選択式認証モジュールを提供します。すべて **PostgreSQL 18.7・MySQL 8.4・SQLite** の実データベースで統合検証済みです。
+:::tip[New in v0.3.0 – v0.9.0]
+panGOlin は「人・外部 SSO・システム・デバイス・アプリ間 OP」に対応する 5 つの選択式・現役認証モジュールを提供します（`v0.3.0` から順次追加し、`v0.6.0` で非推奨化された `modules/deviceauth` を `modules/pubkeyauth` に置き換え、`v0.9.0` で独立サブモジュール `modules/oidcserver` を追加しました）。
 :::
 
 ## 1. 呼び出し主体から導入するモジュールを選ぶ
 
-4 モジュールをすべて一度に導入する必要はありません。API の呼び出し元に合わせて必要なモジュールだけを選んでください：
+5 つの現役モジュールをすべて一度に導入する必要はありません。API の呼び出し元に合わせて必要なモジュールだけを選んでください：
 
-| 呼び出し主体は誰か？ | 対応モジュール | 発行される主体タイプ | マイグレーション | 導入ガイド |
+| 呼び出し主体は誰か？ | 対応モジュール | 発行される主体／トークン種別 | マイグレーション | 導入ガイド |
 |---|---|---|---|---|
 | **一般ユーザー（パスワード／ブラウザ／アプリ）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [アカウントとログイン](accounts.md) |
-| **Google／企業 SSO でログインするユーザー** | `modules/identity/oidc`（独立 Go サブモジュール） | `PrincipalUser` | `4400002_identity_oidc.sql` | [OIDC 外部ログイン](oidc.md) |
+| **Google／企業 SSO でログインするユーザー** | `modules/identity/oidc`（独立 Go サブモジュール） | `PrincipalUser`（`modules/identity` 経由で発行） | `4400002_identity_oidc.sql` | [外部ログイン（OIDC Client）](oidc.md) |
 | **外部システム／CI／定期バッチ（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認証](api-keys.md) |
 | **開発者 CLI／Daemon／デスクトップ（公開鍵チャレンジ・レスポンス）** | `modules/pubkeyauth`（v0.6.0 新設、非推奨化された `modules/deviceauth` の後継） | `PrincipalUser` | `4900001_pubkeyauth.sql` | [公開鍵アウトオブバンド認証](pubkey-auth.md) |
+| **他アプリからのシングルサインオン（panGOlin が OP を担当）** | `modules/oidcserver`（独立 Go サブモジュール・`v0.9.0`） | ID Token・Access Token（`modules/identity` で認証） | `4940001_oidc_records.sql` | [OIDC サーバー](oidcserver.md) |
+
+> **非推奨モジュールについて**：`modules/deviceauth` は **v0.6.0** で非推奨となり、後方互換性のためにのみ保持されています（[デバイス鍵ログイン（非推奨）](device-login.md)を参照）。新規プロジェクトでは `modules/pubkeyauth` を使用してください。
 
 ---
 
-## 2. 4 モジュールが 1 本の HTTP Pipeline を共有する仕組み
+## 2. 資格情報 Verifier が 1 本の HTTP Pipeline を共有する仕組み
 
-すべての認証モジュールは共通インターフェース **`security/identity.Verifier`** を実装しており、Composition Root で 1 本の **`security/identity.Pipeline`** へまとめて登録できます：
+API の資格情報 Verifier は共通インターフェース **`security/identity.Verifier`** を実装しており、Composition Root で 1 本の **`security/identity.Pipeline`** へまとめて登録できます（`modules/identity/oidc` と `modules/oidcserver` はいずれも `modules/identity` 上に構築され、前者は `modules/identity` のトークンを発行し、後者は外部 RP 向けに ID／Access Token を発行する OP として動作します）：
 
 ```text
 着信 HTTP リクエスト
@@ -118,3 +121,4 @@ func buildUnifiedAuthPipeline(
 2. **[OIDC 外部ログイン（`modules/identity/oidc`）](oidc.md)** — 独立サブモジュール導入、Auth-Code + PKCE、動的暗号化 Provider、未紐付け `create`/`bind` HTTP 実装、グループロール同期。
 3. **[API Key 認証（`modules/apikey`）](api-keys.md)** — 作成者権限上限、ゼロダウンタイム輪換、`OnRevoked` フック、期限通知ジョブ、`Pipeline`／`Authorizer` 接続。
 4. **[公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証（`modules/pubkeyauth`・v0.6.0 新設）](pubkey-auth.md)** — ローカル Ed25519 鍵ペア、アウトオブバンド登録、RFC 10027 Section 6.1.16 確認コード、手動公開鍵インポート、3 ヘッダー NUL 区切り Audience 結合チャレンジ検証、二重証明鍵輪換（非推奨となった [`modules/deviceauth`](device-login.md) の後継）。
+5. **[OIDC サーバー（`modules/oidcserver`・`v0.9.0`）](oidcserver.md)** — 既存の `modules/identity` アカウントを OpenID Provider（OP）として公開し、認可コード + PKCE、クライアント登録、ID／Access Token 発行、MFA 連携、管理 API を提供します（独立サブモジュール、`go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0`）。

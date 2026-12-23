@@ -1,6 +1,7 @@
 ---
-title: Authorization and Resource Policies
-description: Run the full authorization example and master panGOlin's three hard security rules—deny by default, explicit user deny wins, and features never grant permissions—plus two-layer checks for sensitive use cases.
+title: Permissions and Authorization Overview
+sidebar_label: Permissions & Authorization
+description: Master panGOlin's layered authorization architecture, deny-by-default short-circuit evaluation, and how to integrate policy.Require, AuthorizedCommand, Runner (AuthzTiming), and policy.Host in use cases.
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -8,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import source from '../_snippets/authorization.go';
 
-> **Where You Are in the Architecture**: `Bound Tenant / Scope →` **`[ Entry Policy (Action Permission Check) → UOW → Resource Policy (Record-Specific Rules) ]`**
+> **Where You Are in the Architecture**: `Authenticated Identity + Bound Tenant / Scope →` **`[ Entry Policy (Action Check) → UOW (Authority Revision Re-Check) → In-UOW Permission & Resource Policy ]`**
 >
 > **Recommended Prerequisite**: Read [Extensible Login](authentication.md) and [Multi-Tenancy & Data Isolation](multi-tenancy.md) first.
 
@@ -16,7 +17,37 @@ import source from '../_snippets/authorization.go';
 
 ---
 
-## 1. Run the Complete Authorization Example (No Database Required)
+## 1. Permission System Architecture
+
+`security/policy` separates authorization responsibilities cleanly across four building blocks that integrate with `security/scope`, `application`, and Unit of Work transaction boundaries:
+
+```text
+HTTP / Job / CLI Entrypoint
+  │  1. Authenticate & Resolve Tenant / Scope (install immutable ScopeBinding)
+  │  2. Entry Policy (optional: reject clearly unauthorized requests before opening a UOW)
+  ▼
+UnitOfWork / application.Runner / AuthorizedCommand
+  │  3. scope.Admit (re-verify authoritative membership revision before acquiring DB resources)
+  │  4. policy.Require(txCtx, authz, permission, resourcePolicy)
+  │       │
+  │       ▼  *policy.GrantAuthorizer (implements Authorizer / PrincipalAuthorizer / RestrictionChecker)
+  │       ├── policy.Registry          ◀── Startup-declared groups, parent hierarchy, AllowedScopeKinds
+  │       ├── policy.GrantStore        ◀── MemoryGrantStore or cross-3-DB security/policy/database.Store (FORCE RLS)
+  │       └── policy.Manager / HTTP    ◀── Tenant admin surface: custom role CRUD, assignments, and grants
+  │
+  ▼  Separate System-Level Cross-Tenant Control Plane
+  policy.Host.Run (strictly enforces Host Identity + Check + Audit; never opens wildcard scopes on repos)
+```
+
+| Section | Topics Covered | When to Read |
+|---|---|---|
+| **This Page (Overview & Authz Model)** | Runnable quickstart, `policy.Allowed` layered evaluation, 3 security rules, `policy.Require`, `AuthorizedCommand`, `Runner` (`AuthzTiming`), and `policy.Host` | Integrating authorization into application use cases and entrypoints |
+| **[Definitions, Roles, 4-Layer Grants & Multi-Origin Sync](permissions/definitions-and-grants.md)** | `DefinitionProvider`, `Registry`, `archguard` static checks, 4-layer `Grant`, wiring `GrantAuthorizer` into `scope.Registry`, custom roles, and `Origin`-scoped role sync | Declaring module permission codes, RBAC/ABAC setup, or OIDC/SCIM role sync |
+| **[Cross-3-DB Persistence, RLS & Management HTTP API](permissions/storage-and-http.md)** | `security/policy/database` (PostgreSQL / MySQL 8.4 / SQLite), 4 migrations, standalone `FORCE RLS`, `policy.Manager`, and all 10 admin HTTP routes | Persisting roles/grants in SQL and mounting the admin HTTP endpoints |
+
+---
+
+## 2. Run the Complete Authorization Example (No Database Required)
 
 Change into **`pangolin/examples/basics`** in the example repository and run:
 
@@ -37,7 +68,7 @@ go run ./authorization
 </TabItem>
 </Tabs>
 
-Expected output (three lines that directly verify panGOlin's three authorization rules):
+Expected output (three lines directly verifying panGOlin's core authorization invariants):
 
 ```text
 read allowed
@@ -49,179 +80,228 @@ Full source code (with step-by-step comments):
 
 <CodeBlock language="go" title="examples/basics/authorization/main.go">{source}</CodeBlock>
 
-> **Tutorial Fixture Note**: `demoIdentity` and `demoAuthority` at the top of the example exist solely so you can practice Permission logic without a database or IdP. In production applications, replace them with verified JWT/Session identities and `tenancy/postgres.Authority`.
+> **Tutorial Fixture Note**: `demoIdentity` and `demoAuthority` at the top of the example exist solely so you can practice Permission logic without a database or IdP. In production applications, replace them with verified JWT/Session identities and `tenancy/database.Authority`.
 
 ---
 
-## 2. Authorization Evaluation Rules: Three Non-Negotiable Security Rules
+## 3. Evaluation Rules and Three Non-Negotiable Security Rules
 
-### Rule 1: Deny by Default — Explicit User Deny Always Wins
+### Rule 1: Deny by Default and Layer-by-Layer Short-Circuiting
 
-The evaluation logic of `policy.Allowed(rules)` is simple and irreversible:
+`policy.Rules` captures the `policy.Decision` (`Abstain` / `Allow` / `Deny`) across four authority layers for one permission inside one scope. `policy.Allowed(r)` evaluates strictly layer by layer (**`User > Roles > Tenant > System`**):
 
 ```text
-1. Check if the User layer has policy.Deny ──▶ If yes, immediately return false (even if Role / Tenant / System all Allow!)
-2. Otherwise check User, Roles, Tenant, and System in order for any policy.Allow ──▶ Return true if found
-3. Otherwise ──▶ Return false by default (deny)
+1. User Layer   ──▶ If r.User == Deny  → immediately return false (denied)
+                ──▶ If r.User == Allow → immediately return true (explicit user allow overrides Role/Tenant/System Deny)
+2. Roles Layer  ──▶ Inspect r.Roles slice:
+                    - If ANY role is Deny  → immediately return false (overrides other roles' Allow and lower layers)
+                    - Else if ANY is Allow → immediately return true
+3. Tenant Layer ──▶ If r.Tenant != Abstain → return r.Tenant == Allow (Tenant Deny blocks System Allow)
+4. System Layer ──▶ Return r.System == Allow (all Abstain returns false by default)
 ```
 
-All `policy.Rules` must come from a **trusted current authoritative source**—never trust role lists passed in request headers or DTOs.
+When permissions form a parent-child hierarchy in `policy.Registry`, `*policy.GrantAuthorizer` also walks **every ancestor permission**: if any ancestor satisfies `RulesExplicitlyDenied(ancRules) && !Allowed(ancRules)` (explicitly denied and not overridden by a higher-priority `Allow`), child permissions are denied automatically.
+
+> **Single Authoritative Source**: Every `policy.Rules` snapshot must come from the trusted backend `GrantStore` inside an admitted `scope.Current(ctx)`. Never trust role lists supplied in request headers or DTOs.
 
 ### Rule 2: Feature Flags and Settings **Never** Grant Permissions
 
 Many systems accidentally introduce the fatal bug `if featureEnabled || hasPermission { allow }`. In panGOlin:
-- **Permission** decides "are you allowed to do this?" (a security question).
-- **Features / Settings** decide "is this feature enabled on the customer's plan / is there enough quota?" (a product and commercial rule).
-- The relationship is **AND**: even if a customer has paid to enable a feature, a user without the `books.write` permission is still denied (as verified by the third output line `feature enabled: write denied`).
+- **Permission** decides "is **this user** allowed to perform this action?" (security boundary).
+- **Features / Settings** decide "does **this customer's plan** enable this capability / have enough quota?" (commercial boundary).
+- The relationship is **AND**: even if a customer has paid to enable a feature, a user without the required permission is still denied (as shown by `feature enabled: write denied` above). See [Features and Quotas](../platform/features.md).
 
 ### Rule 3: Upper-Level Governance Does Not Automatically Grant Lower-Level Content Access
 
-When the organization module is enabled, an Enterprise governance admin role does **not** automatically gain access to business content inside child Organizations. See [Resource Scopes & Organization Extension](resource-scopes.md) for full owner boundary rules.
+When the organization module is enabled, an Enterprise governance admin role does **not** automatically gain access to business content inside child Organizations. `*policy.GrantAuthorizer` also checks `AllowedScopeKinds` before evaluating grants. See [Resource Scopes & Organization Extension](resource-scopes.md) for full owner boundary rules.
 
 ---
 
-## 3. How to Check Permissions in Your Own Use Cases
+## 4. Enforcing Permissions in Your Application Use Cases
 
-### Approach A: Standard & Resource-Level Checks (`policy.Require`)
+### Approach A: `policy.Require` and `application.AuthorizedCommand`
 
-```go title="Checking Action Permissions and Resource-Specific Rules in a Use Case ✅"
-// 1. Check action permission only (pass nil as the fourth argument when not depending on a specific record)
-if err := policy.Require(ctx, registry, "books.write", nil); err != nil {
-	return err
-}
+`policy.Require(ctx, authorizer, permission, resourcePolicy)` is the core enforcement entrypoint:
+- The fourth parameter `resourcePolicy` has the exact type `type ResourcePolicy func(context.Context) error`. When record-level ownership checks are needed, read the trusted binding inside the function using `scope.Current(ctx)` (never pass `scope.ScopeBinding` as a second callback parameter).
+- For high-sensitivity writes such as deletions, transfers, or permission mutations, checking only in the HTTP handler is not enough—a background job or another module calling the Application Service directly later could bypass it. **`application.AuthorizedCommand` / `AuthorizedCommandResult` / `AuthorizedQuery` / `AuthorizedQueryResult`** lock "entry check → open new root UOW (re-verify qualification revision) → re-check permission and `ResourcePolicy` inside the transaction → execute and commit" into one unbypassable flow.
 
-// 2. When a decision depends on a specific record (e.g., "only the draft's author may edit"):
-// Load the record inside the UOW, then pass a ResourcePolicy function to evaluate together
-if err := policy.Require(workCtx, registry, "books.edit", func(ctx context.Context, b scope.ScopeBinding) error {
-	if draft.AuthorID != b.Principal.ID {
-		return scope.ErrDenied
-	}
-	return nil
-}); err != nil {
-	return err
-}
-```
-
-### Approach B: `application.AuthorizedCommand` for Sensitive Writes (Entrypoint Bypass Protection)
-
-For high-sensitivity writes such as deletions, transfers, or permission changes, checking only in the HTTP handler is not enough—a background job or internal service calling the Application Service directly later might skip the check.
-
-Use **`application.AuthorizedCommand`** to lock "entry check + re-check after opening a new root UOW + Resource Policy + business execution" into one standard flow:
-- Checks permission before entering;
-- Opens a new root UOW, re-verifies the authoritative revision, and **checks permission again**;
-- Returns `nil` only after everything completes and the database transaction commits successfully.
-
-> **Short-UOW Snapshot Semantics**: Every new top-level UOW re-verifies the current qualification revision before acquiring DB resources, closing the window where access is revoked right after `Bind`. Once admitted, a short UOW completes under that snapshot; both `Required` and `RequiresNew` preserve the parent binding and deadline and cannot be used to extend authorization.
-
----
-
-## 4. Production Deep Dive: Permission Registry, Custom Roles, DB Persistence & Static Checks
-
-:::tip[New in v0.3.0]
-In the earlier example we wrote permission rules by hand. In a real project, you want each module to declare its own permissions, let tenant admins create custom roles from a UI, and catch typoed permission strings in CI. **v0.3.0** ships this entire stack out of the box.
-:::
-
-### Step 1: Declare Permission Hierarchies & Allowed Scopes via `policy.DefinitionProvider`
-
-Declare permission groups and parent-child hierarchies inside each business module. When `Build()` runs at startup, the framework automatically catches duplicate codes, dependency cycles, and child permissions that illegally widen their parent's `AllowedScopeKinds`:
-
-```go title="Declare permission definitions, wire cross-3-DB GrantStore & management HTTP API ✅"
-package main
+```go
+package example
 
 import (
-	"database/sql"
-	"net/http"
+	"context"
 
-	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
-	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
-	policyhttp "github.com/pangolin-framework/pangolin/security/policy/http"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-func setupPermissions(db *sql.DB, dialect dbport.Dialect) (*policy.Registry, *policy.Manager, http.Handler, error) {
-	// 1. Build an immutable permission registry (also registers built-in permissions.read / permissions.manage)
-	reg, err := policy.NewRegistry(
-		policy.DefinitionProviderFunc(policy.RegisterManagementPermissions),
-		policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
-			b.AddGroup(policy.PermissionGroup{Name: "books", DisplayName: "Book Management"}).
-				Add(policy.PermissionDefinition{
-					Code:              "books.read",
-					Group:             "books",
-					DisplayName:       "View Books",
-					AllowedScopeKinds: []string{"tenant", "org.organization"},
-				}).
-				Add(policy.PermissionDefinition{
-					Code:              "books.write",
-					Group:             "books",
-					Parent:            "books.read", // Explicit Deny on books.read automatically blocks child books.write too!
-					DisplayName:       "Edit Books",
-					AllowedScopeKinds: []string{"org.organization"},
-				})
+type Draft struct {
+	ID       string
+	AuthorID string
+	Title    string
+}
+
+type DraftRepo interface {
+	FindByID(ctx context.Context, id string) (Draft, error)
+	Save(ctx context.Context, d Draft) error
+}
+
+func updateDraftTitle(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	repo DraftRepo,
+	draftID, newTitle string,
+) (Draft, error) {
+	// 1. Action-only check (pass nil when not depending on a specific record)
+	if err := policy.Require(ctx, authz, "books.read", nil); err != nil {
+		return Draft{}, err
+	}
+
+	// 2. High-sensitivity write via AuthorizedCommandResult: entry check + new root UOW + in-tx ResourcePolicy
+	return application.AuthorizedCommandResult(
+		ctx,
+		mgr,
+		authz,
+		"books.write",
+		func(txCtx context.Context) error {
+			b, ok := scope.Current(txCtx)
+			if !ok {
+				return scope.ErrDenied
+			}
+			draft, err := repo.FindByID(txCtx, draftID)
+			if err != nil {
+				return err
+			}
+			if draft.AuthorID != b.Principal.ID {
+				return scope.ErrDenied
+			}
 			return nil
-		}),
+		},
+		func(txCtx context.Context) (Draft, error) {
+			draft, err := repo.FindByID(txCtx, draftID)
+			if err != nil {
+				return Draft{}, err
+			}
+			draft.Title = newTitle
+			if err := repo.Save(txCtx, draft); err != nil {
+				return Draft{}, err
+			}
+			return draft, nil
+		},
 	)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 2. Create the cross-3-DB GrantStore for PostgreSQL / MySQL / SQLite (migration 4300001_permissions.sql)
-	store, err := policydb.NewStore(db, dialect)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 3. Create the Manager (optimistic-locked custom role CRUD, static & in-use delete guards, EffectivePermissions)
-	mgr, err := policy.NewManager(store, reg, nil)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// 4. Mount the management HTTP API (auto-wrapped with AdminSecurityHeadersConfig: Cache-Control: no-store)
-	handler, err := policyhttp.NewHandler(policyhttp.Options{Manager: mgr})
-	return reg, mgr, handler, err
 }
 ```
 
-**Reading the effective permission list**
+> **Short-UOW Snapshot Semantics**: Every new top-level UOW invokes `scope.Admit` before acquiring database resources, closing the race window where access is revoked right after `Bind`. Once admitted, a short UOW completes under that snapshot; `Required` and `RequiresNew` both preserve the parent binding and deadline and cannot extend authorization.
 
-The third argument, `nil`, selects the default `GrantAuthorizer`, which evaluates grants in the current scope. If a Scope Registry enforces organization restrictions on operations, pass that same registry to `policy.NewManager(store, reg, scopeRegistry)`.
+### Approach B: `application.Runner` and `AuthzTiming` (In-UOW Default Since v0.8.2)
 
-As of v0.8.5, `mgr.EffectivePermissions(ctx)` and `GET /permissions/effective` list only registered codes applicable to the current scope that pass `policy.Require(ctx, mgr.Authorizer(), code, nil)`. If the tenant blocks `permissions.read`, the list returns 200 and omits that code. Reading definitions returns 403. An authority failure aborts the entire query. Check ownership and resource policies separately when performing the operation.
+When an operation combines **UOW management + Permission enforcement + Command Idempotency**, inject `application.Runner`. Since `v0.8.2`, `application.WithAuthzTiming(...)` or per-spec `CommandSpec.AuthzTiming` / `QuerySpec.AuthzTiming` controls when `Permission` is evaluated:
 
-### Step 2: Feed `reg.Codes()` to `tools/archguard` to Catch Typoed Permission Strings
+| `AuthzTiming` Constant | When It Evaluates | Trade-offs & Security Guarantees |
+|---|---|---|
+| **`AuthzTimingInUOW`** (default) | Inside the opened UOW **before** idempotency replay and `work` | Works with DB-backed authorizers using `database.Current(txCtx)` or row locks, and prevents revoked callers from replaying previously cached idempotent results |
+| **`AuthzTimingBeforeUOW`** | Before opening the UOW (`ResourcePolicy`, if set, still runs inside UOW) | Ideal for stateless/in-memory authorizers to reject unauthorized calls before allocating a DB connection |
+| **`AuthzTimingBeforeAndInUOW`** | Rejects early before opening the UOW, then re-checks inside the UOW | Combines zero-DB-connection fast rejection with live transactional snapshot & anti-replay guarantees |
 
-One of the easiest bugs to ship is typing `"book.write"` instead of `"books.write"` in a handler—only to discover in production that a button always returns 403. Pass `reg.Codes()` to `archguard.Config.DefinedPermissions` in your project's `archguard_test.go`, and `go test` will statically scan every `policy.Require` and `.Authorize` call and flag typos with `PERMISSION_UNDEFINED`!
+```go
+package example
 
-### Step 3: v0.7.0 Role Lookups, Batch Holder Counts, Cascade Delete & Custom Admin Permissions
+import (
+	"context"
+	"encoding/json"
 
-:::tip[New in v0.7.0]
-`v0.7.0` evolves `policy.GrantStore` and `policy.Manager` with zero database migrations (implemented identically in `MemoryGrantStore` and UOW-aware `security/policy/database`):
-:::
+	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/policy"
+)
 
-- **Name lookup & holder auditing**: `GetRoleByName`, `RoleHolderCounts` (single aggregated query eliminating role-list N+1 queries), `RoleHolders`, and `ListRoleAssignments`.
-- **Atomic cascade delete**: `DeleteRoleCascade` removes all role assignments, role grants, and the role row in one transaction (while still protecting static system roles).
-- **Custom management permission codes**: `policy.NewManager(store, reg, hooks, policy.WithPermissionCodes(readCode, manageCode))` lets applications map admin endpoints to their own permission namespace.
+type PublishInput struct {
+	BookID string `json:"book_id"`
+}
 
-### Step 4: v0.8.0 Stable Policy Composition, Multi-Origin Roles & Standalone PostgreSQL RLS
+type PublishReceipt struct {
+	BookID string `json:"book_id"`
+	Status string `json:"status"`
+}
 
-:::tip[New in v0.8.0]
-`v0.8.0` hardens policy evaluation and persistence across all three engines (migrations `4920005_policy_role_assignment_origin.sql` and `4920006_policy_origin_lock.sql`; see ADR16, ADR17, ADR19):
-:::
+func publishBookWithRunner(
+	ctx context.Context,
+	mgr uow.UnitOfWorkManager,
+	authz policy.Authorizer,
+	idem application.IdempotencyExecutor,
+	idemKey string,
+	in PublishInput,
+	publishFn func(context.Context, string) error,
+) (PublishReceipt, error) {
+	runner, err := application.NewRunner(
+		mgr,
+		authz,
+		idem,
+		application.WithAuthzTiming(application.AuthzTimingInUOW),
+	)
+	if err != nil {
+		return PublishReceipt{}, err
+	}
 
-- **Stable composition & unified ancestor deny**: Adds `policy.PrincipalAuthorizer`, `policy.RestrictionChecker`, and `policy.RulesExplicitlyDenied`; `*policy.GrantAuthorizer` unifies ancestor explicit-deny across User, Role, Tenant, and System layers so transparent decorators never alter authorization outcomes.
-- **Origin-scoped role ownership (`Origin`)**: `policy.RoleAssignment` adds first-class `Origin` along with atomic `SyncOriginRoles`, `UnassignRoleByOrigin`, and stable origin lock rows so manual assignments and multiple OIDC IdPs never overwrite one another.
-- **Standalone PostgreSQL `FORCE RLS`**: All `security/policy/database.Store` methods route through `withExec`, opening a short store-owned transaction carrying trusted `scope.Current` transaction-local RLS settings when called outside a business UOW and committing atomically across all three engines.
+	fingerprint, err := json.Marshal(in)
+	if err != nil {
+		return PublishReceipt{}, err
+	}
 
-### Step 5: v0.8.2 UOW-Aware `application.Runner` Authorization Timing (`AuthzTiming`)
+	return application.RunCommand(ctx, runner, application.CommandSpec{
+		Permission:     "books.publish",
+		IdempotencyOp:  "books.publish",
+		IdempotencyKey: idemKey,
+		Fingerprint:    fingerprint,
+		AuthzTiming:    application.AuthzTimingBeforeAndInUOW,
+	}, func(txCtx context.Context) (PublishReceipt, error) {
+		if err := publishFn(txCtx, in.BookID); err != nil {
+			return PublishReceipt{}, err
+		}
+		return PublishReceipt{BookID: in.BookID, Status: "published"}, nil
+	})
+}
+```
 
-:::tip[New in v0.8.2]
-`v0.8.2` adds `AuthzTiming` to `application.Runner` and defaults `Permission` checks to **`AuthzTimingInUOW`** (see ADR21):
-:::
+### Approach C: `policy.Host.Run` Audited Cross-Tenant Control Plane
 
-- **Read live grants & lock rows inside UOW**: `Runner.RunCommand` and `RunQuery` evaluate `policy.Require(txCtx, ...)` inside the opened UOW **before idempotency replay and business execution**, allowing DB-backed authorizers using `database.Current(txCtx)` or row locks to work directly with `CommandSpec.Permission` / `QuerySpec.Permission` while ensuring revoked callers cannot replay cached idempotent results.
-- **Configurable per runner or operation**: Use `application.WithAuthzTiming(...)` or per-spec `CommandSpec.AuthzTiming` / `QuerySpec.AuthzTiming` to select `AuthzTimingInUOW`, `AuthzTimingBeforeUOW` (fast pre-connection stateless rejection), or `AuthzTimingBeforeAndInUOW`; `AuthorizedCommand` and `AuthorizedQuery` preserve their dual-check contract unchanged.
+In rare operational workflows (such as platform support inspecting a specific tenant), **never** open an empty tenant or wildcard `"*"` scope on business repositories. Route the workflow through `policy.Host.Run`, which rejects empty or `"*"` `targetTenant` values and executes `query` only after verifying trusted identity, `Check`, and mandatory `Audit`:
+
+```go
+package example
+
+import (
+	"context"
+
+	secid "github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func runHostSupportAction(
+	ctx context.Context,
+	targetTenant string,
+	checkHostAdmin func(context.Context, scope.PrincipalRef, string, string) error,
+	recordHostAudit func(context.Context, scope.PrincipalRef, string, string) error,
+	inspectTenant func(context.Context, string) error,
+) error {
+	host := policy.Host{
+		Identity: secid.Identity,
+		Check:    checkHostAdmin,
+		Audit:    recordHostAudit,
+	}
+	return host.Run(ctx, targetTenant, "host.tenant.inspect", inspectTenant)
+}
+```
+
+---
 
 ## Next Steps
 
-- If your project uses simple multi-tenancy (one customer, one data boundary), head directly to **[HTTP Entrypoints and Audit](http-and-audit.md)** to wire authentication, authorization, transactions, and security logs together.
-- If you need to partition a single Tenant into separate departments or subsidiaries (Enterprise / Organization) with isolated data, read **[Resource Scopes & Organization Extension](resource-scopes.md)** first.
+1. Head to **[Definitions, Roles, 4-Layer Grants & Multi-Origin Sync](permissions/definitions-and-grants.md)** to declare permission hierarchies, enable `archguard` typo checks, manage roles/grants, and isolate OIDC role sync via `Origin`.
+2. Head to **[Cross-3-DB Persistence, RLS & Management HTTP API](permissions/storage-and-http.md)** to persist policies across PostgreSQL, MySQL, and SQLite and mount the built-in admin API.
+3. For full HTTP pipeline wiring and security logging, continue to **[HTTP Entrypoints and Audit](http-and-audit.md)** or **[Resource Scopes & Organization Extension](resource-scopes.md)**.

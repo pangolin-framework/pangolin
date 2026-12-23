@@ -12,7 +12,7 @@ type ModuleMigrations struct {
 	Directory string
 }
 
-// Lock owns an exclusive PostgreSQL session; Release never releases another session's lock.
+// Lock owns a deployment lock. Release only releases the caller's lock.
 type Lock interface {
 	Release(context.Context) error
 }

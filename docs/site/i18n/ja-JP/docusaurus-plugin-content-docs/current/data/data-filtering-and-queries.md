@@ -1,5 +1,6 @@
 ---
 title: 型安全な DataFilter とクエリ構築
+sidebar_label: フィルタとクエリ構築
 description: ジェネリック persistence/datafilter による論理削除・カスタムフィルタ制御と、EntityMeta[T] を使った方言中立クエリ・楽観更新・論理削除 SQL の構築。
 ---
 

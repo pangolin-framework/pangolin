@@ -1,5 +1,6 @@
 ---
 title: トランザクションとユニットオブワーク（Unit of Work）の利用
+sidebar_label: Unit of Work
 description: panGOlin がユニットオブワークを通じてデータベーストランザクション境界、ネストしたサービス呼び出し、コミット結果をどのように管理し、*sql.Tx の手動引き回しによる保守リスクを回避するかを理解します。
 ---
 
@@ -173,7 +174,7 @@ func (s *Service) CreateIsolatedAudit(ctx context.Context, title string) error {
 
 ---
 
-## サービス間呼び出し：トランザクション伝播の理解（`Required` vs `RequiresNew`）
+## トランザクションの伝播を選ぶ
 
 実際のプロジェクトでは、Service A が Service B を呼び出し、双方がそれぞれ UOW でラップされていることがよくあります。このとき両者のトランザクション関係を決定する必要があります。
 
@@ -191,7 +192,7 @@ Service A: Command (ReadWrite) ─────────[ ルート TX #1 開�
 ```
 
 - **子スコープ終了時にはコミットしない**：最も外側のルートスコープが終了したときのみ、唯一の Commit が実行されます。
-- **Rollback-only は不可逆**：内側で 1 回でも失敗（またはオプション競合）すると、ルートトランザクションは rollback-only にマークされます。**外側が意図的に内側のエラーを無視・捕捉しても、外側がこのトランザクションをコミット成功させることは不可能です**。これにより「子サービスが途中まで書き換えて失敗したのに親がコミットしてしまう」データ破損を根絶します。
+- `Required` の業務エラーは最も近い `Nested` を、なければルートをマークします。オプションの競合は全体をロールバック対象にします。エラーを捕捉しても解除できません。
 - **読み取り専用子ビューの権限制限**：書き込み可能なルートトランザクション内で `Query`（読み取り専用 `Required`）を呼ぶことは許可されますが、その読み取り専用子ビュー内での**書き込みは禁止**され、子コールバック終了直後に子 `work` コンテキストは無効化されます（親 `work` は引き続き使用可能）。
 - **書き込み可能への昇格は不可**：外側が `ReadOnly` の状態で内側が `ReadWrite` + `Required` を要求すると、オプション競合により即座に失敗（`ErrOptionsConflict`）します。
 
@@ -266,7 +267,7 @@ application.Command(ctx, s.transactions, func(work context.Context) error {
 })
 ```
 
-**✅ 正しいアプローチ**：サブステップが「失敗しても許容でき、メイントランザクションに影響を与えるべきでない」場合は、失敗でトランザクション全体を汚染する `Required` 内で実行せず、事前チェックまたは `RequiresNew` で分離してください。同一のアトミック業務に属する場合は、素直に `return err` する必要があります。
+注文と同時に確定する任意の処理には [Nested のセーブポイント](nested-uow.md) を使います。独立して確定する場合に `RequiresNew` を選びます。
 
 ### 地雷 3：`OnCompleted` コールバック内で DB 操作や欠損不可能な副作用を行う
 
@@ -317,7 +318,7 @@ if err != nil {
 |---|---|---|
 | `Mode` | デフォルト `AccessDefault`（`ReadOnly` と等価）、`ReadOnly`、`ReadWrite` | 未指定時のデフォルトは読み取り専用であり、宣言忘れによる誤書き込みを防ぎます。 |
 | `Transaction` | デフォルト `TransactionAuto`、`Transactional`、`NonTransactional` | `ReadWrite` はトランザクションを強制開始します。transaction-local RLS を持つ Adapter は読み取り専用でも自動でトランザクションを開始します。`NonTransactional` は RLS に依存しない読み取り専用リソースにのみ適用され、**非トランザクション書き込みは非対応**です。 |
-| `Propagation` | デフォルト `Required`、`RequiresNew` | 同一操作内で、どちらも Tenant、Principal、ScopeRef を切り替えることはできません。 |
+| `Propagation` | `Required` / `Nested` / `RequiresNew` | 既定は `Required`。すべて Tenant、Principal、ScopeRef を保持します。 |
 | `Isolation` | デフォルト `IsolationDefault`、`ReadCommitted`、`RepeatableRead`、`Serializable` | `Required` 子スコープがレベルを明示する場合は親トランザクションと一致している必要があります。SQLite 使用時は Manager で `DefaultIsolation: uow.Serializable` の明示が必須です。 |
 | `Timeout` | ゼロ値（デフォルトまたは親の残存期限を継承）または正の値 | 子スコープで正の値を設定すると期限を**短縮することのみ可能**で、親操作の期限を延長することはできません。接続取得、Begin、SQL、完了フェーズ、Commit のすべてが有効な Deadline の制御下にあります。 |
 
@@ -329,14 +330,31 @@ if err != nil {
 - `CleanupTimeout`：トランザクション失敗またはタイムアウト後に、Rollback とリソース解放を実行するための独立した有界期限（メインコンテキストがすでにキャンセルされて Rollback が実行できなくなるのを防ぐ）。
 - `HookTimeout`：`OnCompleted`／`OnFailed`／`OnDisposed` 各オブザーバの独立タイムアウト上限。オブザーバのエラーや panic はログ出力されるのみで、すでに Commit 確定済みのトランザクションを失敗に書き換えることは決してありません。
 - `MaxRequiresNewDepth`：`RequiresNew` に許可される最大ネスト深度。無限再帰によるコネクションプール枯渇を防ぎます。
+- `MaxNestedDepth` の既定は 8、`MaxNestedCount` はルートごとに 128 です。
 
 ### 3. リトライ原則とストリーミングの境界
 
 - **Manager はコールバックを自動再実行しない**：上位層が「ロールバック確定（`Unknown` ではない）」「ユースケースがリトライ可能」「有界バックオフあり」と明示的に判定した場合のみ、外側から新しいルート UOW を開いてユースケース全体を再試行します。
 - **HTTP とストリーミング**：HTTP 書き込みエンドポイントでは共有の `transport/http.Command` を組み合わせることで「Commit 成功後にのみ 2xx を返す」ことを保証できます（既存の外側 UOW への参加は拒否します）。SSE／WebSocket などのロングコネクションではインタラクションごとに `StreamOperation` を呼んで短い UOW を開いてください。**ストリーミング接続全体を 1 本の長いトランザクションで包んではなりません**。
-- **明示的に提供されない機能**：非トランザクション業務書き込み、Savepoint、Suppress（トランザクションを一時停止して非トランザクション実行）、複数 DB 間の分散アトミックコミット、暗黙の自動リトライ。完全な境界は[機能互換性](../reference/compatibility.md)を参照してください。
+- **明示的に提供されない機能**：非トランザクション業務書き込み、Suppress（トランザクションを一時停止して非トランザクション実行）、複数 DB 間の分散アトミックコミット、暗黙の自動リトライ。完全な境界は[機能互換性](../reference/compatibility.md)を参照してください。
 
 ---
+
+## Ent をトランザクションに参加させる
+
+:::tip[New in v0.9.0]
+`persistence/ent.NewDriver(resource.Dialect())` で driver を作成し、読み書きに Within の context を渡します。UOW 外では `UOW_REQUIRED` を返します。`client.Tx` は現在のトランザクションに参加し、内側のロールバックでルートのコミットも禁止されます。SQLite の同じプールで親が書き込んだ後の書き込み用 `RequiresNew` は `UOW_SQLITE_WRITER_CONFLICT` を返します。一緒に取り消す場合は `Required` を使います。
+:::
+
+## 任意の処理が失敗しても注文を続ける
+
+:::tip[New in v0.9.0]
+
+書き込み可能な Command 内でクーポン適用を Nested に分けます。アプリで定義した ErrCouponExpired が原因で、この分岐だけの取り消しを確認できた場合に注文を続けます。例では context、errors、persistence/uow を使います。
+
+:::
+
+[注文処理とエラーの判別](nested-uow.md)、[注文価格の保存](value-objects.md)も参照してください。
 
 ## 導入チェックリストと次のステップ
 

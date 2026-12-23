@@ -1,6 +1,6 @@
 ---
 title: デバイス鍵ログイン（modules/deviceauth・非推奨）
-sidebar_label: デバイス鍵ログイン（非推奨）
+sidebar_label: デバイス認証（非推奨）
 description: panGOlin の modules/deviceauth を完全解説：3DB マイグレーション、ブラウザ承認 URL と公開鍵指紋照合、Challenge-Response、Ed25519 HTTP リクエスト署名ミドルウェア、CLI 署名コード、二重証明鍵輪換。
 ---
 

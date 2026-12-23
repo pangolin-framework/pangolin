@@ -1,6 +1,6 @@
 ---
 title: Single-Tenant Preset (Host-Only Mode)
-sidebar_label: Single-Tenant Preset
+sidebar_label: Single-Tenant Mode
 description: Learn how to use tenancy.NewSingleTenant and transport.WithSingleTenant to wire internal tools or single-customer self-hosted apps without multi-tenant boilerplate while preserving a 100% compatible schema and security boundary.
 ---
 

@@ -1,5 +1,6 @@
 ---
 title: Assembling Reliable Event Delivery (Local Events, Outbox, and Inbox)
+sidebar_label: Reliable Delivery
 description: Complete guide to wiring Local Event Bus, bounded Outbox/Inbox Stores, and PostgreSQL UOW together, with a deep dive into lease tokens, row-locked processing, and manual dead-letter replay.
 ---
 
@@ -133,6 +134,14 @@ This is one of the most critical architectural distinctions in distributed syste
 1. **Idempotency Responsibility for External Side Effects**: Outbox/Inbox provides **at-least-once** delivery guarantees and does not claim end-to-end exactly-once semantics. When a consumer invokes external payment or email APIs, generate a stable external idempotency key with `inbox.ExternalKey(group, event, operation)` paired with an idempotent provider, or dispatch via another Outbox event.
 2. **Manual Dead-Letter Replay (`ReplayDead`)**: Executed via `eventpg.NewMaintenance(...).ReplayDead` in a dedicated operations UOW (using `queuePool`), requiring a trusted owner, dedicated permission, and same-transaction Audit. Replay preserves the original `EventID`, version, and complete Envelope; `processed` events can never be reset.
 3. **Cleanup and Retention Window (`Purge`)**: `Purge` only removes `sent` / `processed` records past the retention period; `pending` / `dead` rows are always kept. Ensure **Inbox retention is longer than "Broker retention + manual replay window"**—otherwise premature cleanup could cause a replayed message to be mistaken for a brand-new event.
+
+:::tip[New in v0.9.0]
+
+Pass `broker.CheckPayload` to `outbox.NewPublisherWithAdmission` to check the entire envelope, message ID and expected stream headers before commit. Offline producers can use `nats.PayloadAdmission(stream, limit)` with the lower of the server and stream limits. Oversized messages block commit. [Discarded Nested branches](../data/nested-uow.md) leave no Outbox entries.
+
+Run the [Domain Event example with SQLite](../domain/domain-event.md) to trace handler order before commit and compare the order and receipt records after success and failure.
+
+:::
 
 ## Next Steps
 

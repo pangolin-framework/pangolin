@@ -1,5 +1,6 @@
 ---
 title: Modules
+sidebar_label: Modules
 description: Understand how panGOlin uses compile-time Module structs and a typed dependency graph (DAG) to define business boundaries and automatically plan startup and shutdown order.
 ---
 
@@ -139,3 +140,5 @@ Pay special attention to panGOlin's **all-modules-per-phase progression rule**: 
 ## Next Steps
 
 Now that you know how to partition your system into modules, read **[Dependency Injection (DI)](dependency-injection.mdx)** to learn how module constructors automatically inject dependencies and how modules safely share services via `contracts` and `Export`.
+
+See how [bookstore checkout](../domain/checkout.mdx) uses `DependsOn` to connect the HTTP and checkout modules and limit access to exported contracts.

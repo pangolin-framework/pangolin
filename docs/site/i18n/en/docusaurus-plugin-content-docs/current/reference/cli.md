@@ -6,20 +6,20 @@ description: How to install the pangolin CLI, working directory rules, subcomman
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.8.5`.
+> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.9.0`.
 
 ---
 
 ## 1. Install and Verify the `pangolin` CLI
 
-Install version `v0.8.5` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.8.5`:
+Install version `v0.9.0` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.9.0`:
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# Install the v0.8.5 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# Install the v0.9.0 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # Verify version and help output
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# Install the v0.8.5 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# Install the v0.9.0 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # Verify version and help output
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.8.5) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
+You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.9.0) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
 
 ---
 
@@ -50,7 +50,7 @@ You can also download the prebuilt binary for your OS from [GitHub Releases](htt
 There is one core rule governing where commands must be executed:
 
 - **`pangolin new`**: Must be run from the **parent directory** of your target project directory (it creates `<name>/` under the current directory).
-- **All other subcommands** (`module add`, `migrate`, `doctor`, `generate openapi`, `upgrade`): Must always be run from the **root directory of the generated project** (the directory containing the regular file `pangolin.json`).
+- **All other project-scoped subcommands** (`module add`, `migrate`, `doctor`, `seed`, `generate openapi`, `upgrade`): Must always be run from the **root directory of the generated project** (the directory containing the regular file `pangolin.json`).
 
 If you run a project-scoped subcommand outside a project root (or if `pangolin.json` is not a regular file, or its version does not match the CLI), the CLI aborts immediately with a non-zero exit code.
 
@@ -64,8 +64,12 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 |---|---|---|
 | **Create Project** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [Creating a Project: `pangolin new`](cli-new.md) |
 | **Add Business Module** | `pangolin module add NAME [--depends ...] [--preset service]` | [Adding Modules: `pangolin module add`](cli-module.md) |
-| **Migrations & Health Checks** | `pangolin migrate create`, `pangolin migrate status`, `go run ./cmd/migrate`, `pangolin doctor [--live]` | [Migrations & Health Checks: `migrate` and `doctor`](cli-migrate-doctor.md) |
-| **Spec Export & Runtime Upgrade** | `pangolin generate openapi`, `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [Specs & Upgrades: `openapi` and `upgrade`](cli-openapi-upgrade.md) |
+| **Database Migrations** | `pangolin migrate create`, `pangolin migrate status`, `go run ./cmd/migrate` | [Database Migrations: `pangolin migrate`](cli-migrate-doctor.md) |
+| **Environment Diagnostics** | `pangolin doctor [--live]` | [Environment Diagnostics: `pangolin doctor`](cli-doctor.md) |
+| **Data Seeding** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [Data Seeding: `pangolin seed`](cli-seed.md) |
+| **Spec Export** | `pangolin generate openapi` | [Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md) |
+| **Safe Runtime Upgrade** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [Safe Upgrade: `pangolin upgrade`](cli-upgrade.md) |
+| **Middleware Order Check** | `pangolin middleware-check -dir .` | [HTTP Middleware & DI Binding](../security/http-middleware.md) |
 | **Version & Help** | `pangolin --version`, `pangolin --help` | This page |
 
 ---

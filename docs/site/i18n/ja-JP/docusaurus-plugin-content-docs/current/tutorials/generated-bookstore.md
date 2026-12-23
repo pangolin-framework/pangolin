@@ -1,5 +1,6 @@
 ---
 title: CLI で自分の Bookstore を作る
+sidebar_label: CLI で Bookstore 構築
 description: pangolin CLI を使って独立した Go プロジェクト（tenant-only と organization の 2 種類のプロファイルに対応）を一発生成し、テスト可能な業務モジュールの追加、OpenAPI 生成、doctor 診断の実行方法を学びます。
 ---
 
@@ -27,8 +28,8 @@ import TabItem from '@theme/TabItem';
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# ステップ 1：pangolin v0.8.5 CLI をインストール（導入済みなら省略可）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# ステップ 1：pangolin v0.9.0 CLI をインストール（導入済みなら省略可）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # ステップ 2：独立プロジェクト bookstore を生成
 pangolin new bookstore --template modular-monolith
@@ -42,8 +43,8 @@ go test ./...
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# ステップ 1：pangolin v0.8.5 CLI をインストール（導入済みなら省略可）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5
+# ステップ 1：pangolin v0.9.0 CLI をインストール（導入済みなら省略可）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0
 
 # ステップ 2：独立プロジェクト bookstore を生成
 pangolin new bookstore --template modular-monolith
@@ -56,9 +57,9 @@ go test ./...
 </TabItem>
 </Tabs>
 
-`Created bookstore profile tenant-only runtime 0.8.5` とテスト成功の出力が表示されるはずです。以降のコマンドはすべて自分の **`bookstore`** ディレクトリ内で実行します。
+`Created bookstore profile tenant-only runtime 0.9.0` とテスト成功の出力が表示されるはずです。以降のコマンドはすべて自分の **`bookstore`** ディレクトリ内で実行します。
 
-> **マネージド Runtime Bundle について**：`pangolin new` が生成するプロジェクトには、CLI と同バージョン（`0.8.5`）の `framework/` バンドルと `runtime-manifest.json` ハッシュマニフェストが同梱され、再現可能なオフラインビルドと整合性検証を保証します。将来のアップグレードには必ず [安全なアップグレードワークフロー](../reference/upgrading.md)（`pangolin upgrade`）を使用し、一部ファイルだけを手動で差し替えないでください。
+> **マネージド Runtime Bundle について**：`pangolin new` が生成するプロジェクトには、CLI と同バージョン（`0.9.0`）の `framework/` バンドルと `runtime-manifest.json` ハッシュマニフェストが同梱され、再現可能なオフラインビルドと整合性検証を保証します。将来のアップグレードには必ず [安全なアップグレードワークフロー](../reference/upgrading.md)（`pangolin upgrade`）を使用し、一部ファイルだけを手動で差し替えないでください。
 
 ---
 

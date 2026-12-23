@@ -1,5 +1,6 @@
 ---
 title: Multi-Tenancy and Data Isolation
+sidebar_label: Multi-Tenancy
 description: Learn how panGOlin treats external tenant hints as untrusted candidates, verifies current qualification against an authority, and prevents cross-tenant leaks with Scope Binding and PostgreSQL RLS.
 ---
 

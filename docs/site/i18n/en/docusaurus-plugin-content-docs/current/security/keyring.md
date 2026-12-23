@@ -1,6 +1,6 @@
 ---
 title: Persistent KeyRing & Envelope Encryption
-sidebar_label: KeyRing & Encryption
+sidebar_label: KeyRing
 description: Understand from first principles why production applications need a unified KeyRing, learn how to manage JWT signing, settings encryption, and OIDC secrets across PostgreSQL/MySQL/SQLite using stdlib-only security/keyring, and safely perform zero-downtime key rotation and immediate revocation.
 ---
 

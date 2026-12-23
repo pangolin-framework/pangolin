@@ -1,6 +1,7 @@
 ---
 title: Entity-First と設定駆動の DB 可搬性
-description: panGOlin v0.8.5 の中核データ設計原則：依存ゼロの domain 能力インターフェース、EntityMeta[T]、DialectFromConfig により、1 つのコードベースで PostgreSQL / MySQL / SQLite へ展開します。
+sidebar_label: Entity-First 設計
+description: panGOlin v0.9.0 の中核データ設計原則：依存ゼロの domain 能力インターフェース、EntityMeta[T]、DialectFromConfig により、1 つのコードベースで PostgreSQL / MySQL / SQLite へ展開します。
 ---
 
 :::tip[New in v0.2.0]
@@ -155,3 +156,9 @@ Entity-First の土台を押さえたうえで、各専用ページでは固有�
 - **[データシーディングと `pangolin seed`](seeding.md)**：`seed.EnsureEntities[T, K]` と `seed.Runner` による Module DAG 順・マルチテナント対応の冪等シード実行。
 - **[任意 `persistence/bob` アダプタ](bob-adapter.md)**：単一 DB プロジェクトで `stephenafamo/bob` の `QueryMod` を使う際に、`ContextualMods` で同一の Owner・フィルタ保護を保つ方法。
 - **[アーキテクチャガードレール（`archguard`）とアンチパターン](../reference/archguard-and-anti-patterns.md)**：`SEED_NO_DIALECT_SQL`・`DATAFILTER_SOFT_DELETE_ESCAPE` により `go test` で方言 SQL 漏れや論理削除漏れを自動防止。
+
+:::tip[New in v0.9.0]
+
+イベント用の投影では ID、バージョン、テナント、Scope、業務項目を個別に確認します。新規作成用のコンストラクターはバージョンを初期化する場合があります。[価格の保存例](value-objects.md)を参照してください。 ロールバックとメモリ上の状態の関係は [Bookstore の例](../domain/snapshots.md)で確認できます。
+
+:::

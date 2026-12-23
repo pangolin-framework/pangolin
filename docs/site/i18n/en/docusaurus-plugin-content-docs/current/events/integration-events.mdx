@@ -1,5 +1,6 @@
 ---
 title: Using Integration Events (Versioned Event Contracts)
+sidebar_label: Integration Events
 description: Learn the standard Event Envelope structure through a dependency-free example and understand why cross-process events must use the two-phase "same-transaction Outbox → Broker → Inbox deduplication" pattern.
 ---
 
@@ -85,6 +86,12 @@ Full source code (demonstrating Envelope creation, encoding, and decoding):
 4. **Connection Ownership & Recovery**: `stream`, `subject`, and `durable consumer` settings must match consistently, and the connection must be closed by its single owning module after shutdown draining. In the current release, if the Broker connection drops, recovery occurs via process restart—the framework does not automatically rerun business callbacks in the background.
 
 > Want to experience a complete end-to-end API + NATS + Worker event flow? Run the **[Bookstore Tutorial](../tutorials/bookstore.md)** (the demo automatically provisions the dedicated `BOOKSTORE_DEMO` stream).
+
+:::tip[New in v0.9.0]
+
+Generate public fields with a [Value Object codec](../data/value-objects.md) and register a schema per version. Preserve the original payload when upgrading a value on the consumer.
+
+:::
 
 ## Next Steps
 

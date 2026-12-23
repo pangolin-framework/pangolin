@@ -1,5 +1,6 @@
 ---
 title: SQLite Adapter の組み立て
+sidebar_label: SQLite
 description: コンポジション層で pure Go の SQLite（ファイルまたはメモリモード）を接続し、Serializable の必須要件と単一 writer 制約を理解します。
 ---
 

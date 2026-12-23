@@ -1,6 +1,6 @@
 ---
 title: シングルテナント設定（Single-Tenant Preset）
-sidebar_label: シングルテナント設定
+sidebar_label: シングルテナント
 description: tenancy.NewSingleTenant と transport.WithSingleTenant を使って、社内システムや単一顧客向けセルフホスト構成の定型コードを省きつつ、マルチテナントと 100% 同一のスキーマと安全境界を保つ手順を学びます。
 ---
 

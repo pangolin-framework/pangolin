@@ -1,5 +1,6 @@
 ---
 title: トラブルシューティング（Troubleshooting）
+sidebar_label: トラブルシューティング
 description: 「環境・インストール -> モジュール・DI -> トランザクション・UOW -> セキュリティ・マルチテナント -> イベント・ジョブ」別に整理した迅速な診断ガイド：症状、根本原因、修正方法。
 ---
 
@@ -14,7 +15,7 @@ import TabItem from '@theme/TabItem';
 
 ### `go get` または `go mod tidy` でパッケージをダウンロードできない
 - **原因**: 現在のターミナルが `hello-pangolin` プロジェクトディレクトリにいない、Go バージョンが `1.27.4` 未満、またはローカルネットワーク／`GOPROXY` がモジュールプロキシや GitHub に到達できない。
-- **修正**: `go version` と `go env GOPROXY` で環境を確認し、[インストールページ](../getting-started/installation.md) に従ってプロジェクトディレクトリ内で `go get github.com/pangolin-framework/pangolin@v0.8.5` を実行してください。
+- **修正**: `go version` と `go env GOPROXY` で環境を確認し、[インストールページ](../getting-started/installation.md) に従ってプロジェクトディレクトリ内で `go get github.com/pangolin-framework/pangolin@v0.9.0` を実行してください。
 
 ### `no Go files` エラー、または `go mod tidy` 実行後に依存関係が消える
 - **原因**: `.go` ファイルを 1 つも作成する前に `go mod tidy` を実行すると、Go が未参照の `require` 行を削除してしまいます。

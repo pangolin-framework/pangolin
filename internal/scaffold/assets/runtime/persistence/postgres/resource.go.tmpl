@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"sync"
 	"sync/atomic"
 
@@ -126,6 +127,17 @@ func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.C
 	// transaction; wrappers (events/postgres.Resource) delegating to this
 	// Begin expose the neutral Port automatically.
 	ctx = database.WithExecutor(ctx, &neutralBinder{key: r.DatabaseKey()})
+	ctx = savepoint.With(ctx, savepoint.Control{
+		Execute: func(c context.Context, q string) error {
+			x, e := Current(c, true)
+			if e != nil {
+				return e
+			}
+			_, e = x.Exec(c, q)
+			return e
+		},
+		Duplicate: func(e error) bool { pg, ok := e.(*pgconn.PgError); return ok && pg.Code == "23505" },
+	})
 	ctx = executorVar.With(ctx, t)
 	ctx = uow.AttachSlot(ctx, executorVar)
 	return ctx, t, nil
@@ -167,11 +179,14 @@ func (e *Executor) enter(ctx context.Context, write bool) error {
 func (e *Executor) record(err error) error {
 	// A lookup miss is a normal domain result, not a failed SQL statement.
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		uow.Fail(e.ctx, err)
+		uow.Fail(e.ctx, savepoint.StatementError{Cause: err})
 	}
 	return err
 }
 func (e *Executor) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if e := uow.CheckStatement(e.ctx, sql); e != nil {
+		return pgconn.CommandTag{}, e
+	}
 	if err := e.enter(ctx, true); err != nil {
 		return pgconn.CommandTag{}, err
 	}
@@ -209,6 +224,9 @@ type errorRow struct{ err error }
 
 func (r errorRow) Scan(...any) error { return r.err }
 func (e *Executor) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if e := uow.CheckStatement(e.ctx, sql); e != nil {
+		return errorRow{e}
+	}
 	if err := e.enter(ctx, e.write); err != nil {
 		return errorRow{err}
 	}
@@ -290,6 +308,9 @@ func (r *rows) Next() bool {
 func (r *rows) Scan(dest ...any) error { return r.executor.record(r.Rows.Scan(dest...)) }
 func (r *rows) Values() ([]any, error) { v, err := r.Rows.Values(); return v, r.executor.record(err) }
 func (e *Executor) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if e := uow.CheckStatement(e.ctx, sql); e != nil {
+		return nil, e
+	}
 	if err := e.enter(ctx, e.write); err != nil {
 		return nil, err
 	}

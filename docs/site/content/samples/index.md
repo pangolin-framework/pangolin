@@ -1,6 +1,7 @@
 ---
 title: 套件使用範例總覽
-description: 依學習階段分類的所有可執行 panGOlin 範例程式，每個範例皆附有中文導讀註解、執行命令與預期輸出。
+sidebar_label: 套件範例總覽
+description: 依學習階段查找 panGOlin 範例的原始碼版本、執行目錄、命令和預期輸出。
 ---
 
 import Tabs from '@theme/Tabs';
@@ -8,7 +9,9 @@ import TabItem from '@theme/TabItem';
 
 這一頁彙整了 panGOlin 所有可直接執行的範例程式。你可以先從**無需啟動外部服務**的基礎範例跑起，確認行為符合預期後，再直接參考或搬移到自己的專案。
 
-> **取得範例倉庫**：如果尚未下載範例原始碼，先執行 `git clone --branch v0.8.5 https://github.com/pangolin-framework/pangolin.git`。除非特別標示，基礎範例一律從 `pangolin/examples/basics` 目錄執行：
+**選擇範例版本**　書店結帳需要包含 `examples/basics/checkout` 的 **v0.9.0**。已有這份原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
+
+若要執行已發布的 **v0.9.0** 基礎範例，可先執行 `git clone --branch v0.9.0 https://github.com/pangolin-framework/pangolin.git`，再從下載位置進入範例目錄。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -39,13 +42,27 @@ cd pangolin/examples/basics
 | 註冊 DI 服務、預設設定與環境變數覆寫 | `go run ./root-greeting` | `Hello, World!`（設 `APP_NAME=Reader` 變 `Hello, Reader!`） | [問候服務教學](../tutorials/greeting-application.mdx) |
 | 讀取設定、優先序覆寫與必填驗證 | `go run ./configuration` | `Application: My App` | [應用設定](../fundamentals/configuration.mdx) |
 | 多模組 Type 相依排序與反序停機 | `go run ./root-lifecycle` | 啟動 `storage` → `books`，反序停止 `books` → `storage` | [應用啟動與停止](../fundamentals/application-startup.mdx) |
+| 明示模組清單與手動啟動 | `go run ./greeting-app` | `Hello, World!` | [問候服務](../tutorials/greeting-application.mdx) |
+| 手動檢查 Host 就緒狀態 | `go run ./lifecycle` | 兩個模組啟動後印出 `ready: true`，再反序停止 | [應用啟停](../fundamentals/application-startup.mdx) |
 | 獨立低階 DI 容器（`di.NewRegistry`／`Seal`） | `go run ./dependency-injection` | `Hello, Alice!` | [依賴注入](../fundamentals/dependency-injection.mdx) |
 | 權限判斷、User 明確 Deny 與 Feature 不授權 | `go run ./authorization` | `read allowed`、`write denied`、`feature enabled: write denied` | [權限與資源政策](../security/authorization.mdx) |
-| 分層 Settings（5–7 層）、配額與 Scoped Cache | `go run ./platform-services` | 8 行驗證輸出（含租戶快取隔離、版本收斂等） | [分層設定與 Features](../platform/settings.mdx) |
+| 分層設定、配額與租戶快取 | `go run ./platform-services` | `Setting layers: [user tenant global config default]`、`Effective quota: 10` 等 8 行 | [分層設定與 Features](../platform/settings.mdx) |
 | 建立與反序列化版本化 Event Envelope | `go run ./event-envelope` | 事件 ID、型別、Schema 版本與書籍 JSON | [事件格式與設計](../events/integration-events.mdx) |
 | OpenTelemetry Trace、JSON Log 與 `/livez`／`/readyz` | `go run ./observability` | `Trace correlated: true`、`/livez: 204`、`/readyz: 204` | [觀測與 Health](../platform/observability.mdx) |
 
 > **小提醒**：如果你在終端機設定過 `APP_NAME` 環境變數，設定與問候範例會改印該值；移除該環境變數即可恢復表中的預設輸出。
+
+---
+
+## 領域模型實戰
+
+:::tip[New in v0.9.0]
+
+[書店結帳](../domain/checkout.mdx)透過真實 HTTP API 串起六個領域概念。在 **v0.9.0** 的 `examples/basics` 執行 `go run ./checkout` 自動核對結帳與回滾，或用 `go run ./checkout -serve` 啟動服務，以 curl 操作。執行 `go test ./checkout/...` 驗證各層。
+
+從 `bootstrap/checkout.go` 看結帳模組如何公開 `Confirmation` 和 `Inquiry`，再對照 `bootstrap/server.go` 的 HTTP 模組，追蹤 DI 如何為每次請求建立 Handler。
+
+:::
 
 ---
 
@@ -82,7 +99,7 @@ MODULEAPP_DEADLINE=2s go run .
 
 ## 階段 3：真實資料庫與完整系統範例（需要 Docker）
 
-當你準備好體驗真實 PostgreSQL 交易、JWT 登入、RLS 多租戶隔離與 NATS 背景事件時，依序操作以下兩項：
+以下三篇涵蓋完整書店系統、沿用同一資料庫的交易練習，以及獨立的 CLI 專案產生教學。
 
 1. **[Bookstore 完整 API 與事件 Worker](../tutorials/bookstore.md)**
    - 啟動隔離的 PostgreSQL、NATS 與本機示範 IdP。

@@ -1,6 +1,6 @@
 ---
 title: OIDC 外部ログイン（modules/identity/oidc）
-sidebar_label: OIDC 外部ログイン
+sidebar_label: 外部ログイン（OIDC Client）
 description: 独立サブモジュール modules/identity/oidc の導入、4400002 マイグレーション、KeyRing 暗号化による動的 Provider 管理、Auth-Code + PKCE と未紐付け create/bind HTTP 実装、IdP グループロール同期を完全解説します。
 ---
 
@@ -40,7 +40,7 @@ OIDC コールバックで `id_token.email == local_user.email` だけを見て�
 ## ステップ 1：独立サブモジュールの追加とマイグレーション（`4400002_identity_oidc.sql`）
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.5
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.9.0
 ```
 
 `4400001_identity.sql` の後に `oidc.MigrationsFor(dialect.Engine)` を適用します：
@@ -271,8 +271,8 @@ func mountOIDCRoutes(mux *http.ServeMux, oidcSvc *oidc.Service) {
 
 - **❌ 落とし穴：`POST /auth/oidc/complete-bind` でリクエストボディから `account_id` を受け取る**
   未認証リクエストから `account_id` を指定できると、誰でも自分の Google アカウントを管理者へ紐付けられてしまいます。必ず先に既存アカウントへログインさせ、`scope.Current(r.Context()).Principal.ID` のみを使ってください。
-- **❌ 落とし穴：複数レプリカ構成で `/auth/oidc/` のスティッキーセッションを忘れる**
-  `BeginAuth` の短命 `state` と `LinkTicket` はメモリ上に保持されます。複数インスタンス構成ではリバースプロキシで `/auth/oidc/` に短時間の session affinity を設定してください。
+- **❌ 落とし穴：複数レプリカ構成で既定のインメモリ `StateStore` のまま運用する**
+  `BeginAuth` の短命 `state` と `LinkTicket` は既定で単一プロセスのメモリに保持されます。`v0.7.0` 以降は差し替え可能な **`Config.StateStore`** インターフェースに Redis／DB 等の共有ストアを接続してください（既定のインメモリ実装を使い続ける場合は、リバースプロキシで `/auth/oidc/` に短時間の session affinity を設定します）。
 - **❌ 落とし穴：Provider の他項目を更新する際に `ClientSecret` を空にして秘密が消えるのではと心配する**
   既存 Provider に対して `ClientSecret == ""` で `UpsertProvider` を呼んだ場合、DB 内の既存 `ClientSecretEnc` が自動で保持されます。既存 Provider を更新するときは、読み取った `Revision` と `Incarnation` をそのまま返送してください。その間に他の管理者が変更した場合（または削除・再作成された場合）は `ErrConflict` が返るため、再読み込みしてから判断します。
 

@@ -6,9 +6,11 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"sync"
 	"sync/atomic"
 
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -138,10 +140,32 @@ func (r *SQLResource) beginTransaction(ctx context.Context, o uow.EffectiveOptio
 		beginCtx:    ctx,
 		rawCancelTx: rawCancelTx,
 	}
+	if o.Mode == uow.ReadWrite && r.dialect.Engine == EngineSQLite {
+		s.writer, _ = sqliteWriters.Current(ctx)
+	}
 	s.cancelTx = func() { s.finish(false) }
+	s.txMu.Lock()
 	s.stopCtxWatch = context.AfterFunc(ctx, s.cancelTx)
+	s.txMu.Unlock()
 	return WithExecutor(ctx, s), s, nil
 }
+
+// SQLite serializes writers per database. This private ancestry survives
+// executor slot isolation without exposing an ancestor executor to a child.
+// It is scoped to the physical pool, not a caller-controlled database key.
+type sqliteWriter struct {
+	pool   *sql.DB
+	parent *sqliteWriter
+	state  atomic.Uint32
+}
+
+const (
+	writerIdle uint32 = iota
+	writerActive
+	writerClosed
+)
+
+var sqliteWriters = ambient.New[*sqliteWriter]()
 
 // Begin installs the session binder. Transactional operations own a
 // dedicated connection; non-transactional reads run pooled statements and
@@ -158,6 +182,15 @@ func (r *SQLResource) Begin(ctx context.Context, o uow.EffectiveOptions) (contex
 		s := &session{resource: r, pooled: true}
 		return WithExecutor(ctx, s), s, nil
 	}
+	if r.dialect.Engine == EngineSQLite && o.Mode == uow.ReadWrite {
+		parent, _ := sqliteWriters.Current(ctx)
+		for a := parent; a != nil; a = a.parent {
+			if a.pool == r.pool && a.state.Load() == writerActive {
+				return nil, nil, uow.ErrSQLiteWriterConflict
+			}
+		}
+		ctx = sqliteWriters.With(ctx, &sqliteWriter{pool: r.pool, parent: parent})
+	}
 	return r.beginTransaction(ctx, o)
 }
 
@@ -168,6 +201,7 @@ func (r *SQLResource) Begin(ctx context.Context, o uow.EffectiveOptions) (contex
 // Required child context shares the session while its view stays bound to
 // the child, exactly like postgres.Current.
 type session struct {
+	writer   *sqliteWriter
 	resource *SQLResource
 	mu       sync.Mutex
 	pooled   bool
@@ -219,6 +253,9 @@ func (s *session) Bind(ctx context.Context) (Executor, error) {
 // s.txMu and have already ended s.tx synchronously so database/sql's
 // tx.awaitDone observes tx.done=true and never touches s.conn concurrently.
 func (s *session) closeConnLocked(discard bool) {
+	if s.writer != nil {
+		s.writer.state.Store(writerClosed)
+	}
 	if s.connClosed {
 		return
 	}
@@ -527,9 +564,17 @@ func (v *view) enter(ctx context.Context, write bool) error {
 	return nil
 }
 
+// Record successful write-intent operations. Do not take txMu here:
+// concurrent rollback can be waiting for this operation to close its rows.
+func (s *session) wrote() {
+	if s.writer != nil {
+		s.writer.state.CompareAndSwap(writerIdle, writerActive)
+	}
+}
+
 func (v *view) record(err error) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		uow.Fail(v.work, err)
+		uow.Fail(v.work, savepoint.StatementError{Cause: err})
 	}
 	return err
 }
@@ -537,6 +582,9 @@ func (v *view) record(err error) error {
 // Exec is a write and therefore requires a read-write transaction; the
 // UOW Check in enter has already refused pooled non-transactional views.
 func (v *view) Exec(ctx context.Context, query string, args ...any) (ExecResult, error) {
+	if e := uow.CheckStatement(v.work, query); e != nil {
+		return ExecResult{}, e
+	}
 	if err := v.enter(ctx, true); err != nil {
 		return ExecResult{}, err
 	}
@@ -551,6 +599,12 @@ func (v *view) Exec(ctx context.Context, query string, args ...any) (ExecResult,
 	owner.end()
 	v.session.clearBusy(owner)
 	if err != nil {
+		// SQLite extended result codes retain the primary code in the low
+		// byte. A stale WAL snapshot (BUSY_SNAPSHOT) needs a new transaction.
+		var result interface{ Code() int }
+		if v.session.writer != nil && errors.As(err, &result) && result.Code()&0xff == 5 {
+			err = errors.Join(ErrWriteContention, err)
+		}
 		return ExecResult{}, v.record(err)
 	}
 	if doomed {
@@ -558,6 +612,9 @@ func (v *view) Exec(ctx context.Context, query string, args ...any) (ExecResult,
 		// statement was canceled through its owner, and its result
 		// cannot be trusted on a finished connection.
 		return ExecResult{}, v.record(context.Canceled)
+	}
+	if !uow.IsControl(ctx) {
+		v.session.wrote()
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
@@ -577,6 +634,9 @@ func (v *view) QueryWrite(ctx context.Context, query string, args ...any) (Rows,
 }
 
 func (v *view) query(ctx context.Context, write bool, query string, args ...any) (Rows, error) {
+	if e := uow.CheckStatement(v.work, query); e != nil {
+		return nil, e
+	}
 	if err := v.enter(ctx, write); err != nil {
 		return nil, err
 	}
@@ -599,6 +659,9 @@ func (v *view) query(ctx context.Context, write bool, query string, args ...any)
 		v.session.clearBusy(owner)
 		v.session.mu.Unlock()
 		return nil, v.record(err)
+	}
+	if write {
+		v.session.wrote()
 	}
 	c := &cursor{rows: rows, binding: v, owner: owner}
 	if !owner.upgrade(c.Close) {
@@ -623,6 +686,9 @@ func (v *view) QueryRowWrite(ctx context.Context, query string, args ...any) Row
 }
 
 func (v *view) queryRow(ctx context.Context, write bool, query string, args ...any) Row {
+	if e := uow.CheckStatement(v.work, query); e != nil {
+		return failedRow{e}
+	}
 	if err := v.enter(ctx, write); err != nil {
 		return failedRow{err}
 	}
@@ -634,6 +700,9 @@ func (v *view) queryRow(ctx context.Context, write bool, query string, args ...a
 		row = v.session.resource.pool.QueryRowContext(stmtCtx, query, args...)
 	} else {
 		row = v.session.tx.QueryRowContext(stmtCtx, query, args...)
+	}
+	if write && row.Err() == nil {
+		v.session.wrote()
 	}
 	r := &singleRow{row: row, binding: v, owner: owner}
 	if !owner.upgrade(r.forceRelease) {
@@ -719,6 +788,13 @@ func (c *cursor) Columns() ([]string, error) {
 		return nil, err
 	}
 	return c.rows.Columns()
+}
+
+func (c *cursor) ColumnTypes() ([]*sql.ColumnType, error) {
+	if err := uow.Check(c.binding.work, false); err != nil {
+		return nil, err
+	}
+	return c.rows.ColumnTypes()
 }
 
 func (c *cursor) Err() error {
