@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	mysqladapter "github.com/pangolin-framework/pangolin/persistence/mysql"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // scopedFixtureTable is the acceptance-fixture schema. It is deliberately
@@ -538,6 +538,78 @@ func TestDatabaseMySQLGuardContract(t *testing.T) {
 	ctx := binding(t, "tenant-a")
 	store := fixtureStore{dialect: database.QuestionDialect, table: scopedFixtureTable}
 	runGuardContract(t, m, other, ctx, store)
+}
+
+func TestDatabaseMySQLNestedSavepointContract(t *testing.T) {
+	resource, closeFn := mysqlFromEnv(t)
+	defer closeFn()
+	setupMySQLFixture(t, resource)
+	m := newManager(t, resource)
+	ctx := binding(t, "tenant-a")
+	store := fixtureStore{dialect: database.QuestionDialect, table: scopedFixtureTable}
+
+	if err := m.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		ex, err := database.Current(c)
+		if err != nil {
+			return err
+		}
+		if err := store.insert(c, ex, "outer-1", 1); err != nil {
+			return err
+		}
+		if err := m.Within(c, uow.Options{Propagation: uow.Nested}, func(child context.Context) error {
+			childEx, err := database.Current(child)
+			if err != nil {
+				return err
+			}
+			return store.insert(child, childEx, "nested-ok", 2)
+		}); err != nil {
+			return err
+		}
+		nestedErr := m.Within(c, uow.Options{Propagation: uow.Nested}, func(child context.Context) error {
+			childEx, err := database.Current(child)
+			if err != nil {
+				return err
+			}
+			if err := store.insert(child, childEx, "nested-undo", 3); err != nil {
+				return err
+			}
+			return store.insert(child, childEx, "outer-1", 4)
+		})
+		if !errors.Is(nestedErr, uow.ErrNestedRolledBack) {
+			t.Fatalf("nested duplicate error = %v, want ErrNestedRolledBack", nestedErr)
+		}
+		if err := uow.RollbackStatus(c); err != nil {
+			t.Fatalf("outer rollback status after nested duplicate = %v, want nil", err)
+		}
+		return store.insert(c, ex, "outer-2", 5)
+	}); err != nil {
+		t.Fatalf("root transaction failed: %v", err)
+	}
+
+	if err := m.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		ex, err := database.Current(c)
+		if err != nil {
+			return err
+		}
+		n, err := store.count(c, ex)
+		if err != nil {
+			return err
+		}
+		if n != 3 {
+			t.Fatalf("committed rows = %d, want 3", n)
+		}
+		for id, want := range map[string]int64{"outer-1": 1, "nested-ok": 2, "outer-2": 5} {
+			if got, err := store.get(c, ex, id); err != nil || got != want {
+				t.Fatalf("row %s = (%d, %v), want (%d, nil)", id, got, err, want)
+			}
+		}
+		if _, err := store.get(c, ex, "nested-undo"); !errors.Is(err, database.ErrNoRows) {
+			t.Fatalf("rolled-back nested row visible: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDatabaseCapabilityAdmissionContract(t *testing.T) {

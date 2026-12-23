@@ -3,13 +3,18 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 func TestCapabilitiesAreTruthful(t *testing.T) {
@@ -192,5 +197,140 @@ func TestNormalizeDSNConfigEnforcesSafetyFlagsWithoutMutatingCaller(t *testing.T
 	bad.TLSConfig = "nonexistent-custom-tls-profile"
 	if _, err := Open(Config{DSNConfig: bad}); err == nil {
 		t.Fatalf("invalid TLSConfig accepted")
+	}
+}
+
+type savepointStubDriver struct{}
+
+func (savepointStubDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+type savepointStubConnector struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (c *savepointStubConnector) Connect(context.Context) (driver.Conn, error) {
+	return &savepointStubConn{parent: c}, nil
+}
+
+func (c *savepointStubConnector) Driver() driver.Driver { return savepointStubDriver{} }
+
+func (c *savepointStubConnector) record(query string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.queries = append(c.queries, query)
+}
+
+func (c *savepointStubConnector) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.queries...)
+}
+
+type savepointStubConn struct {
+	parent *savepointStubConnector
+}
+
+func (c *savepointStubConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unused")
+}
+func (c *savepointStubConn) Close() error              { return nil }
+func (c *savepointStubConn) Begin() (driver.Tx, error) { return &savepointStubTx{}, nil }
+func (c *savepointStubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &savepointStubTx{}, nil
+}
+func (c *savepointStubConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.parent.record(query)
+	if strings.Contains(query, "dup_trigger") {
+		return nil, &mysql.MySQLError{Number: 1062, Message: "Duplicate entry"}
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type savepointStubTx struct{}
+
+func (*savepointStubTx) Commit() error   { return nil }
+func (*savepointStubTx) Rollback() error { return nil }
+
+func TestBeginInstallsSavepointControl(t *testing.T) {
+	resolver := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{ID: "alice", Kind: "user"}, "tenant-a", true
+	})
+	bound, err := resolver.Bind(context.Background(), scope.ScopeRef{TenantID: "tenant-a", Kind: "tenant", ID: "tenant-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connector := &savepointStubConnector{}
+	db := sql.OpenDB(connector)
+	defer db.Close()
+	r, err := Wrap(db, "mysql-savepoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := uow.NewManager(r, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		if err := m.Within(c, uow.Options{Propagation: uow.Nested}, func(child context.Context) error {
+			ex, err := database.Current(child)
+			if err != nil {
+				return err
+			}
+			_, err = ex.Exec(child, "INSERT INTO items(id) VALUES(1)")
+			return err
+		}); err != nil {
+			return err
+		}
+		err := m.Within(c, uow.Options{Propagation: uow.Nested}, func(child context.Context) error {
+			ex, err := database.Current(child)
+			if err != nil {
+				return err
+			}
+			_, err = ex.Exec(child, "INSERT INTO dup_trigger(id) VALUES(1)")
+			return err
+		})
+		if !errors.Is(err, uow.ErrNestedRolledBack) {
+			t.Fatalf("nested duplicate error = %v, want ErrNestedRolledBack", err)
+		}
+		return uow.RollbackStatus(c)
+	}); err != nil {
+		t.Fatalf("root failed after rolled-back nested savepoint: %v", err)
+	}
+	recorded := strings.Join(connector.snapshot(), "\n")
+	for _, want := range []string{"SAVEPOINT sp_1", "ROLLBACK TO SAVEPOINT sp_1", "RELEASE SAVEPOINT sp_1"} {
+		if !strings.Contains(recorded, want) {
+			t.Fatalf("recorded SQL missing %q:\n%s", want, recorded)
+		}
+	}
+
+	txCtx, tx, err := r.Begin(bound, uow.EffectiveOptions{
+		Transactional: true,
+		Mode:          uow.ReadWrite,
+		DatabaseKey:   r.DatabaseKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	ctrl := savepoint.From(txCtx)
+	if err := ctrl.Execute(context.Background(), "SAVEPOINT sp_err"); !errors.Is(err, uow.ErrRequired) {
+		t.Fatalf("savepoint Execute without UOW = %v, want ErrRequired", err)
+	}
+	if !ctrl.Duplicate(&mysql.MySQLError{Number: 1062}) {
+		t.Fatal("expected MySQL error 1062 to be classified as duplicate")
+	}
+	if ctrl.Duplicate(&mysql.MySQLError{Number: 1205}) {
+		t.Fatal("expected MySQL error 1205 not to be classified as duplicate")
+	}
+	if ctrl.Duplicate(errors.New("other")) {
+		t.Fatal("expected generic error not to be classified as duplicate")
 	}
 }

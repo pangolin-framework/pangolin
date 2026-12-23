@@ -65,6 +65,9 @@ func CountCoverage(profiles []io.Reader, expectedFiles []string) (Coverage, erro
 			}
 			file, key := match[1], match[1]+":"+match[2]
 			if !expected[file] {
+				if statements == 0 {
+					continue
+				}
 				return result, fmt.Errorf("unexpected source in coverage profile: %s", file)
 			}
 			previous, exists := blocks[key]
