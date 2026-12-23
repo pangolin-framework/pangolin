@@ -1,6 +1,6 @@
-# OIDC Server（開發中）
+# OIDC Server
 
-本目錄是選配的 Go 子模組。既有 Identity 與 Organization 不需要安裝此子模組。尚未發行，不提供獨立執行檔或管理前端。外部登入用戶端位於 `modules/identity/oidc`。
+本目錄是選配的 Go 子模組。既有 Identity 與 Organization 不需要安裝此子模組。已隨 v0.9.0 發布，不提供獨立執行檔或管理前端。外部登入用戶端位於 `modules/identity/oidc`。
 
 ## 僅使用既有 JWT 的部署
 

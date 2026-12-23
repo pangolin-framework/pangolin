@@ -68,7 +68,7 @@ This example upgrades an unmodified Organization project from v0.8.3. Two Go fil
 - **`upgrade plan` / `--dry-run`**:
   ```text
   current version: 0.8.3
-  target version: 0.8.5
+  target version: 0.9.0
   framework/security/policy/grants.go update
   ...
   api inventory: 2 public Go file(s) changed
@@ -77,7 +77,7 @@ This example upgrades an unmodified Organization project from v0.8.3. Two Go fil
   ```
 - **`upgrade runtime`** (prints the created backup path and rollback instructions at the end):
   ```text
-  upgraded runtime to 0.8.5
+  upgraded runtime to 0.9.0
   backup: .pangolin-backup/20261215T112629Z
   rollback: ...
   ```

@@ -11,7 +11,7 @@ description: Isolated Go sub-module encapsulating go-redis/v9 to provide atomic 
 ## Installing the Sub-Module
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.5
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.9.0
 ```
 
 ## Included Redis Lua Backends

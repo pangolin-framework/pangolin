@@ -5,7 +5,7 @@ description: オプトインの webassets と staticfiles を使い、4 層オ�
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` ではオプトインの `transport/http/webassets` と `transport/http/staticfiles` を追加しました。未有効時はリソース収集・ディレクトリオープン・静的ルート登録を行いません。
+`v0.9.0` ではオプトインの `transport/http/webassets` と `transport/http/staticfiles` を追加しました。未有効時はリソース収集・ディレクトリオープン・静的ルート登録を行いません。
 :::
 
 ## 1. パッケージと依存境界

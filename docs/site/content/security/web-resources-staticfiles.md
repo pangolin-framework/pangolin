@@ -5,7 +5,7 @@ description: 使用選配的 webassets 與 staticfiles 建立四層覆寫的公�
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` 新增純選配的 `transport/http/webassets` 與 `transport/http/staticfiles`。未啟用時不會收集資源、不開目錄，也不會掛載任何靜態檔路由。
+`v0.9.0` 新增純選配的 `transport/http/webassets` 與 `transport/http/staticfiles`。未啟用時不會收集資源、不開目錄，也不會掛載任何靜態檔路由。
 :::
 
 ## 1. 套件與依賴邊界

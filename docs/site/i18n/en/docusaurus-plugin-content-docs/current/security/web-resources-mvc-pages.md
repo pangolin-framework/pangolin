@@ -5,7 +5,7 @@ description: Use opt-in views, HTMLQueryEndpoint/HTMLCommandEndpoint, mvc, and p
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` adds opt-in `transport/http/views`, `transport/http` HTML endpoints, `transport/http/mvc`, and `transport/http/pages`. Public static files and four-layer `webassets` overlays live in [Static Files & Web Assets](web-resources-staticfiles.md).
+`v0.9.0` adds opt-in `transport/http/views`, `transport/http` HTML endpoints, `transport/http/mvc`, and `transport/http/pages`. Public static files and four-layer `webassets` overlays live in [Static Files & Web Assets](web-resources-staticfiles.md).
 :::
 
 ## 1. Packages and Dependency Boundaries

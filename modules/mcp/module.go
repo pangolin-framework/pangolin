@@ -97,7 +97,7 @@ func NewModule(cfgOpts ...options.Configure[Settings]) *Module {
 	return &Module{
 		Base: module.Base{
 			Name:    "mcp",
-			Version: "0.9.0-dev",
+			Version: "0.9.0",
 		},
 		ConfigureOptions: append([]options.Configure[Settings](nil), cfgOpts...),
 	}

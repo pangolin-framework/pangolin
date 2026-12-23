@@ -9,7 +9,7 @@ description: 用既有的 Identity 帳號讓報表系統登入。從啟動 HTTPS
 > **前置閱讀**　[帳號與登入](accounts.md) · [持久化金鑰庫](../keyring.md) · [權限與資源政策](../authorization.mdx)
 
 :::tip[New in v0.9.0]
-本篇使用 `0.9.0-dev` 原始碼。OIDC Server 是獨立的 Go 子模組，目前還沒有可供 `go get` 的正式發行版本。
+本篇對應 **v0.9.0**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0` 安裝。
 :::
 
 假設公司已有員工帳號，現在要讓另一套報表系統也能用員工帳號登入。**誰負責核對密碼？報表系統怎麼知道登入的是誰？**

@@ -9,7 +9,35 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.8.5** (released `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.9.0** (released `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.8.5` to `v0.9.0`
+
+:::tip[New in v0.9.0]
+`v0.9.0` delivers Nested UOW and immutable `domain.ValueObject` (ADR22), the optional headless `modules/oidcserver` sub-module (ADR23), optional `kernel/options` and HTTP middleware assembly (ADR24), optional MVC/Pages/static/views/webassets (ADR25), the four-tier isolated AI Agent/tools/workspace/multi-org MCP stack (ADR26), the `persistence/ent` sub-module, and downstream adoption hardening. Root `go.mod` adds zero new third-party packages (`filippo.io/edwards25519 v1.2.0` was promoted from indirect to direct) and existing modules require zero forced migration.
+:::
+
+1. **Upgrade root and optional sub-modules** (only install/bump the sub-modules you use):
+   ```sh
+   go get github.com/pangolin-framework/pangolin@v0.9.0
+   # Optional sub-modules (matching v0.9.0 tags):
+   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
+   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
+   ```
+2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0` and follow [Runtime Upgrade](cli-openapi-upgrade.md) (`pangolin upgrade`).
+3. **Additive tri-engine migrations** (apply only for enabled modules):
+   - `4930002_identity_username_policy.sql` (`modules/identity/database`; `CaseSensitiveUsername` defaults to `false`—reconcile offline before enabling)
+   - `4940001_oidc_records.sql` (`modules/oidcserver/database`, optional)
+   - `4950001_aitools_approvals.sql` (`modules/aitools/database`, optional)
+   - `4950002_aiagent.sql` (`modules/aiagent/database`, optional)
+   - `4950003_aiworkspace.sql` (`modules/aiworkspace/database`, optional)
+4. **Configuration & behavior checks**:
+   - `uow.max_nested_depth` and `uow.max_nested_count` are optional (defaults `8`/`128`); when explicitly set, they must be positive integers.
+   - If adopting `modules/oidcserver`, confirm whether existing RPs read `tenant_id` from ID Tokens (omitted by default; opt in per client via `includeTenantID: true`).
+   - `transport/http.ServerParticipant.Wrap` returns `503` Problem Details (`SERVICE_DRAINING`, `Retry-After: 1`) after quiesce.
+   - Full notes: [v0.9.0 release notes](https://github.com/pangolin-framework/pangolin/blob/v0.9.0/docs/release-notes/0.9.0.md).
 
 ---
 
@@ -52,7 +80,7 @@ Update the Go module or [upgrade the bundled runtime](cli-openapi-upgrade.md) wi
 |---|---|---|
 | **Identity Session Idle Timeout & Touch Timing** (`modules/identity`, `modules/identity/database`) | Tightens `isSessionIdleExpired` to an exclusive deadline (`now >= LastSeenAt + IdleTimeout`, matching absolute `ExpiresAt`); adds upfront/pre-touch `ctx.Err()` and ownership checks across `VerifySession`, `checkTokenAccountStatus`, and `Refresh`, invoking `Store.TouchSession` only after all checks (and refresh token issuance) pass | Zero database migrations; requests arriving at exactly `LastSeenAt + IdleTimeout` now expire. Callers running additional post-verification rejection checks should run inside a `ReadWrite` UOW that rolls back on rejection, or inside a `ReadOnly` UOW |
 | **OIDC `IssuerURL` Trailing Slash Preservation** (`modules/identity/oidc`) | `normalizeAndSealProvider` trims surrounding whitespace only and stores `IssuerURL` verbatim (preserving trailing `/`); `HandleCallback` and `validateTicketAgainstProvider` match `IssuerURL` verbatim per OIDC Discovery 1.0 §4.3 (supporting Auth0, Entra ID, Keycloak, and other trailing-slash issuers) | Zero database migrations; configure trailing-slash issuers verbatim in `ProviderConfig.IssuerURL`. Existing providers without trailing slashes are unaffected |
-| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5` |
+| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0` |
 
 ---
 
@@ -172,8 +200,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.8.5`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.8.5`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.9.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

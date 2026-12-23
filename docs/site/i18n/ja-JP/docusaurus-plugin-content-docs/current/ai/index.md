@@ -1,7 +1,7 @@
 ---
 title: AI・ツール・MCP 概要
 sidebar_label: AI・ツール・MCP 概要
-description: 実際の開発シナリオから、panGOlin 0.9.0-dev の 4 層オプション AI 構成（構造化判断、Operation-First ツール、単一インストール複数組織 MCP、Agent ランタイム、Workspace ポリシー）を案内します。
+description: 実際の開発シナリオから、panGOlin v0.9.0 の 4 層オプション AI 構成（構造化判断、Operation-First ツール、単一インストール複数組織 MCP、Agent ランタイム、Workspace ポリシー）を案内します。
 ---
 
 > **アーキテクチャ上の位置**　既存の panGOlin モノリス → **`modules/ai` / `modules/aitools` / `modules/mcp` / `modules/aiagent` / `modules/aiworkspace`**（すべて任意・必要な層だけ導入）
@@ -9,7 +9,7 @@ description: 実際の開発シナリオから、panGOlin 0.9.0-dev の 4 層オ
 > **前提知識**　[Unit of Work](../data/unit-of-work.md) · [権限と認可](../security/authorization.mdx) · [企業と組織の管理](../security/organizations.md) · [OIDC サーバー](../security/auth-modules/oidcserver.md)
 
 :::tip[New in v0.9.0]
-本セクションのパッケージはすべて `0.9.0-dev` のオプション機能です。ルート `go.mod` への**サードパーティ依存追加はゼロ**で、`transport/http/endpoints.go` も変更しません。`modules/ai/openai` と `modules/mcp` は独立したネスト Go サブモジュールであり、`go get` 用の正式タグはまだ未公開です。
+本セクションのパッケージはすべて `v0.9.0` のオプション機能です。ルート `go.mod` への**新規サードパーティパッケージ追加はゼロ**（既存の `filippo.io/edwards25519 v1.2.0` を indirect から直接依存へ昇格）で、`transport/http/endpoints.go` も変更しません。`modules/ai/openai` と `modules/mcp` は独立したネスト Go サブモジュールで、`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.0` および `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.0` でインストールできます。
 :::
 
 すでに運用中の panGOlin マルチテナントアプリへ AI を組み込む場面を想像してください。**LLM の出力を必ず正しい型で受け取るには？既存 API を権限チェックを飛ばさずに AI や IDE へ公開するには？同じ社員が組織 A と組織 B で異なる権限を持つ場合、MCP サーバーを 2 つ入れる必要があるのでしょうか？**

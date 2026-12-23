@@ -91,13 +91,13 @@ v0.8.0 完成跨模組安全、交易原子性、併發圍欄與防回歸治理�
 - Blob 硬配額帳本／硬上傳租約／晚到寫入圍欄墓碑與 ObjectVersioning 交易墓碑修剪（`4920002`、`4920003`）：`AbandonUpload`、`FinalizeOrphan`、`Replace`、`OverwriteFromStaged` 與 `objectversioning/blob.PruneCleanup` 共享引用保護。
 - PostgreSQL `FORCE RLS` 完整覆蓋與啟動檢查（`4920007_jobs_worker_enqueue.sql`）：`security/policy/database.Store` 全方法經 `withExec` 帶入可信 binding RLS、`postgres.ValidateAppRole`，以及統一驗證管線與不變量／歷史升級／定向變異防回歸治理體系（`tests/quality/invariants.json`、`scripts/regression_governance.py`、`scripts/usecase_evidence.py`、`scripts/history_regressions.py`、`scripts/regression_mutations.py`）。
 
-0.9.0-dev 新增選配 HTTP Middleware 組裝、Root Options 與非阻斷靜態順序分析（詳見 [ADR24](../adr/ADR24-middleware-and-options.md) 與 [使用指南](middleware-and-options.md)）：
+v0.9.0 新增選配 HTTP Middleware 組裝、Root Options 與非阻斷靜態順序分析（詳見 [ADR24](../adr/ADR24-middleware-and-options.md) 與 [使用指南](middleware-and-options.md)）：
 - `kernel/options` 與 `kernel/runtime/root.go`：純選配 Root 強型別啟動設定（`Add[T]`、`Options[T].Value()`、`NewStatic[T]`）。
 - `transport/http`（`application.go`、`bind.go`）：`Application`（`Build`／`BuildAround`）與 `BindService`／`BindHandler` Operation DI 綁定。
 - `tools/archguard/middleware_order.go` 與 `cmd/pangolin`（`middleware-check`）：與阻斷式 `Violation` 分流的官方中介靜態順序警告。
 - `tests/integration/middleware`：SQLite UOW、32 併發與官方中介順序語意整合測試。
 
-0.9.0-dev 新增選配 MVC、Pages、靜態檔、隔離模板與模組 Web 資源（詳見 [ADR25](../adr/ADR25-mvc-pages-web-resources.md) 與 [使用指南](mvc-pages-web-resources.md)）：
+v0.9.0 新增選配 MVC、Pages、靜態檔、隔離模板與模組 Web 資源（詳見 [ADR25](../adr/ADR25-mvc-pages-web-resources.md) 與 [使用指南](mvc-pages-web-resources.md)）：
 - `kernel/runtime/root.go` 與 `kernel/app/app.go`：選配單次走訪 `RootVisitor`、`VisitingRootHost`、`StartRootWithVisitor` 與 `WithRootVisitor`。
 - `transport/http/webassets`：僅依賴 `kernel/vfs` 與標準庫的雙分離 Overlay 收集器與獨立 `os.OpenRoot` 開發根（`OpenDevRoots`、`DevRootsConfig`）。
 - `transport/http/staticfiles`（純標準庫）：獨立靜態檔 middleware、`Settings` 與 Go 1.27 `416` `no-store` 標頭保護。
@@ -105,7 +105,7 @@ v0.8.0 完成跨模組安全、交易原子性、併發圍欄與防回歸治理�
 - `transport/http/html_endpoints.go`、`transport/http/mvc`、`transport/http/pages`：共用流程的 HTML／Scoped HTML Endpoint，以及可掛入 `Application` 群組或獨立 `Build()` 的 MVC／Pages 路由器。
 - `tests/integration/webresources`：真實 SQLite、`idempotency.Store`、`kernel/options`、`Application`、五種獨立選配矩陣與生成腳手架相容性整合測試。
 
-0.9.0-dev 新增選配 AI Agent、工具治理、Workspace 與多組織單一安裝 MCP 模組（詳見 [ADR26](../adr/ADR26-ai-agent-tools-and-mcp.md) 與 [使用指南](ai-agent-tools-and-mcp.md)）：
+v0.9.0 新增選配 AI Agent、工具治理、Workspace 與多組織單一安裝 MCP 模組（詳見 [ADR26](../adr/ADR26-ai-agent-tools-and-mcp.md) 與 [使用指南](ai-agent-tools-and-mcp.md)）：
 - `internal/jsonschema`：零第三方相依的嚴格 JSON Schema 編譯與解碼核心（已納入 `scripts/template_bundle.py`）。
 - `modules/ai` 與嵌套子模組 `modules/ai/openai`：Provider 中立訊息 IR、能力介面、`ai.Decide[T]` 與 OpenAI Responses API 轉接（SDK 型別零外洩）。
 - `modules/aitools`、`modules/aitools/schema`、`modules/aitools/toolhttp` 與 `modules/aitools/database`（`4950001_aitools_approvals.sql`）：Operation-First 工具目錄、雙執行模式、HTTP 單向投影（不改 `transport/http/endpoints.go`）與三方言持久化審批。

@@ -44,14 +44,14 @@ Challenge／Pending 分別映射 AUTHENTICATION_CHALLENGE_REQUIRED／AUTHENTICAT
 
 `http.Server.Shutdown` 不追蹤 hijack 連線。保持 Wrap handler 到連線釋放後才返回。若轉交給 goroutine，需先在獨立、已登記的 WorkGroup 以服務生命週期 context 呼叫 Enter，並用該 work 登記通知。取消時關閉連線以解除讀取阻塞，最後呼叫 done。
 
-## 選配原生 Middleware 組裝與 DI 綁定（0.9.0-dev）
+## 選配原生 Middleware 組裝與 DI 綁定（v0.9.0）
 
 - `NewApplication()` / `NewApplicationWithRuntime(rt)` 提供純選配的原生 `func(http.Handler) http.Handler` 組裝器，不反向 import `platform/*` 或業務模組，預設不掛載任何中介或安全標頭。
 - 兩條路徑分離：`BuildAround(existing)` 直接包裝既有 mux、`VersionedRouter` 或協定伺服器（僅允許全域 `Use`，拒絕混用自建路由或群組，保留既有 404/405/redirect）；`Build()` 依「全域 → 外群組 → 內群組 → 單路由 → Handler」組裝新路由（`Group` 僅繼承中介、不拼接路徑），封存一次且失敗不發布半成品。
 - DI 綁定：`BindService[Owner, T]` 與 `BindHandler[Owner, T]` 在模組 `Configure` 期註冊 Operation 綁定（缺相依於 `Seal` 即報錯，不公開裸 `UseService[T]`）。宿主呼叫回傳閉包時才將其掛入鏈。請求於 admission 後開一個 `Operation` scope（經私有 `ambient.Var[di.Scope]` 傳遞），無論成功、短路、取消、panic 或清理錯誤皆以 `context.WithoutCancel` defer 關閉。
 - 受保護 `Pipeline`／`Endpoints` 維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序；`ServerParticipant.Wrap` 維持最外層。詳細順序與五模組安全標頭相容建議見 [Middleware 與 Options 指南](../../docs/guides/middleware-and-options.md)。
 
-## 選配 HTML Endpoint 與 Web 子套件（0.9.0-dev）
+## 選配 HTML Endpoint 與 Web 子套件（v0.9.0）
 
 - `HTMLRenderer[Res]`、`HTMLQueryEndpoint[Res]`、`HTMLCommandEndpoint[Req, Res]`、`ScopedHTMLQueryEndpoint[Action, Res]`、`ScopedHTMLCommandEndpoint[Action, Req, Res]`、`WithMaxHTMLBytes` 與 `WithScopeCleanupTimeout`：與既有 JSON `QueryEndpoint`／`CommandEndpoint` 共用同一套 admission、嚴格輸入解碼、UOW 與安全錯誤處理，不反向匯入子套件。
 - Scoped 變體僅在 admission 與輸入驗證通過後才開啟單一 `Operation` DI Scope，並於結束／取消／panic 時以有界 `context.WithoutCancel` defer 關閉。

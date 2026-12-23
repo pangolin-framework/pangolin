@@ -22,7 +22,7 @@ An **aggregate** groups objects whose rules must hold together after a change. I
 
 ## Reject oversized orders and edits after confirmation
 
-Create `playground/aggregate/main.go` in the v0.9.0 development checkout. This standalone model keys each line by an ID unique within the order. One root version covers all changes.
+Create `playground/aggregate/main.go` in the v0.9.0 checkout. This standalone model keys each line by an ID unique within the order. One root version covers all changes.
 
 ```go
 package main

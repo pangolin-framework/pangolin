@@ -8,7 +8,7 @@ require (
 	entgo.io/ent v0.14.6
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.12.0
-	github.com/pangolin-framework/pangolin v0.8.5
+	github.com/pangolin-framework/pangolin v0.9.0
 )
 
 require (

@@ -16,7 +16,7 @@ description: Bookstore、SQLite、Local Event を使って不変の値と Nested
 
 ## 2 つの分岐を実行する
 
-v0.9.0 開発版のルートに `playground/snapshot/main.go` を作成します。固定のテスト用ユーザーと 1 回の処理専用の Manager を使います。SQLite で実際のトランザクションとセーブポイントを作り、書籍の状態は UOW のメモリに保持します。書籍テーブルや Broker は不要です。
+v0.9.0 のルートに `playground/snapshot/main.go` を作成します。固定のテスト用ユーザーと 1 回の処理専用の Manager を使います。SQLite で実際のトランザクションとセーブポイントを作り、書籍の状態は UOW のメモリに保持します。書籍テーブルや Broker は不要です。
 
 ```go
 package main

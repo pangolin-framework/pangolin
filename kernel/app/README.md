@@ -17,6 +17,6 @@ err := app.Run(ctx, &myapp.Root{},
 - Runtime 的 drain／cleanup 預算目前是固定常數（10s／5s），不透過組態覆蓋；這不是組態契約，需要調整時以明示 Runtime 選項擴充，不會以組態值暗示可設定。
 - `Stop` 預算 25s；ctx 已取消後仍以 `WithoutCancel` 執行收尾。
 - `Roots` 可提供需配置的相依模組實例。Root loader 仍會檢查完整 Type 相依圖。
-- `WithRootVisitor(visit)`（`0.9.0-dev`）將選配單次 `runtime.RootVisitor` 轉交 `runtime.StartRootWithVisitor`（僅允許設定一次且不可為 `nil`），供宿主於 DI `Seal` 後、`StartupChecks` 前收集模組宣告。
+- `WithRootVisitor(visit)`（`v0.9.0`）將選配單次 `runtime.RootVisitor` 轉交 `runtime.StartRootWithVisitor`（僅允許設定一次且不可為 `nil`），供宿主於 DI `Seal` 後、`StartupChecks` 前收集模組宣告。
 
 生命週期、失敗與證據責任同 [runtime](../runtime/README.md)：任何啟動錯誤不報 Ready、反序 Stop、Container 單一擁有關閉責任。驗證：`go test ./kernel/app`。

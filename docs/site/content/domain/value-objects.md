@@ -24,7 +24,7 @@ Domain 層用業務用語表達規則。數量型別可以保證單筆明細為 
 
 ## 動手建立 Quantity
 
-使用包含 `domain.ValueObject` 的 v0.9.0 開發版原始碼與專案指定的 Go 工具鏈。從倉庫根目錄建立 `playground/quantity/main.go`。若自己的 Go Module 已引用相同版本，也可直接使用。此範例不需要資料庫或 CLI。
+使用包含 `domain.ValueObject` 的 v0.9.0 原始碼與專案指定的 Go 工具鏈。從倉庫根目錄建立 `playground/quantity/main.go`。若自己的 Go Module 已引用相同版本，也可直接使用。此範例不需要資料庫或 CLI。
 
 ```go
 package main

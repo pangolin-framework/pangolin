@@ -40,7 +40,7 @@ Many tutorials automatically link an OIDC callback to an existing local account 
 ## Step 1: Install the Isolated Sub-Module & Apply Migration (`4400002_identity_oidc.sql`)
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.8.5
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.9.0
 ```
 
 Add `oidc.MigrationsFor(dialect.Engine)` right after `4400001_identity.sql`:

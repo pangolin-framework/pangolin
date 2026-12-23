@@ -8,7 +8,7 @@ replace github.com/pangolin-framework/pangolin => ../../..
 
 require (
 	github.com/openai/openai-go/v4 v4.12.0
-	github.com/pangolin-framework/pangolin v0.8.5
+	github.com/pangolin-framework/pangolin v0.9.0
 )
 
 require (

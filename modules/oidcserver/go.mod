@@ -12,8 +12,8 @@ require (
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/luikyv/go-oidc v0.25.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/pangolin-framework/pangolin v0.8.5
-	github.com/pangolin-framework/pangolin/modules/identity/oidc v0.8.5
+	github.com/pangolin-framework/pangolin v0.9.0
+	github.com/pangolin-framework/pangolin/modules/identity/oidc v0.9.0
 	golang.org/x/oauth2 v0.38.0
 )
 

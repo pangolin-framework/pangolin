@@ -37,7 +37,7 @@ err = runtime.StartRoot(ctx, host, &appRoot{})
 
 `kernel/app.Run(ctx, root, opts...)` 是簡單正式應用的預設入口：有界預算、全部 `config.StartupRules()` 必要鍵作為 defaults、opt-in `Sources`／`StartupChecks`／`Participants`，ctx 取消後以有界 Stop 收尾；不需要外部服務或環境變數。
 
-選配單次走訪：`RootVisitor`、`VisitingRootHost` 與 `StartRootWithVisitor(ctx, host, visit, roots...)`（`0.9.0-dev`）在不更動既有 `Host`／`RootHost`／`StartRoot` 的前提下，於 `options` 物化與 DI `Seal` 之後、`StartupChecks` 之前依拓撲順序單次走訪 `plan.Instances` 並逐筆檢查取消；非法圖零回呼，未實作 `VisitingRootHost` 的自訂 Host 一律回錯。
+選配單次走訪：`RootVisitor`、`VisitingRootHost` 與 `StartRootWithVisitor(ctx, host, visit, roots...)`（`v0.9.0`）在不更動既有 `Host`／`RootHost`／`StartRoot` 的前提下，於 `options` 物化與 DI `Seal` 之後、`StartupChecks` 之前依拓撲順序單次走訪 `plan.Instances` 並逐筆檢查取消；非法圖零回呼，未實作 `VisitingRootHost` 的自訂 Host 一律回錯。
 
 ## 模組擁有的 listener
 

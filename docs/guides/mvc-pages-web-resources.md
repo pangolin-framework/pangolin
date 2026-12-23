@@ -1,6 +1,6 @@
 # MVC、Pages 與模組 Web 資源使用指南
 
-本指南說明 panGOlin 0.9.0-dev 新增的純選配 Web 資源與伺服器渲染組裝能力：`kernel/runtime` 單次走訪、`transport/http/webassets` 雙分離 Overlay、`transport/http/staticfiles` 靜態檔 middleware、`transport/http/views` 隔離模板引擎、`transport/http` HTML Endpoint，以及 `transport/http/mvc` 與 `transport/http/pages`，並示範如何搭配 `kernel/options` 與 `transport/http.Application`。
+本指南說明 panGOlin v0.9.0 新增的純選配 Web 資源與伺服器渲染組裝能力：`kernel/runtime` 單次走訪、`transport/http/webassets` 雙分離 Overlay、`transport/http/staticfiles` 靜態檔 middleware、`transport/http/views` 隔離模板引擎、`transport/http` HTML Endpoint，以及 `transport/http/mvc` 與 `transport/http/pages`，並示範如何搭配 `kernel/options` 與 `transport/http.Application`。
 
 ## 1. 依賴方向與獨立選配原則
 

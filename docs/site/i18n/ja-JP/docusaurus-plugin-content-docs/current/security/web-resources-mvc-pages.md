@@ -5,7 +5,7 @@ description: オプトインの views、HTMLQueryEndpoint／HTMLCommandEndpoint�
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` ではオプトインの `transport/http/views`、`transport/http` HTML Endpoints、`transport/http/mvc`、`transport/http/pages` を追加しました。公開静的ファイルと 4 層 `webassets` オーバーレイは [静的ファイルと Web リソース](web-resources-staticfiles.md) に分離されています。
+`v0.9.0` ではオプトインの `transport/http/views`、`transport/http` HTML Endpoints、`transport/http/mvc`、`transport/http/pages` を追加しました。公開静的ファイルと 4 層 `webassets` オーバーレイは [静的ファイルと Web リソース](web-resources-staticfiles.md) に分離されています。
 :::
 
 ## 1. パッケージと依存境界

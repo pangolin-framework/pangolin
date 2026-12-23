@@ -11,7 +11,7 @@ description: 隔離 go-redis/v9 的獨立 Go sub-module，一次提供多實例 
 ## 安裝獨立 Sub-Module
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.8.5
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.9.0
 ```
 
 ## 涵蓋的 Redis Lua 後端

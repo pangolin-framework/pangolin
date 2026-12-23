@@ -22,6 +22,6 @@ Runtime 使用 `StartupRules()` 要求 `uow.default_timeout`、`uow.cleanup_time
 
 對照來源：[.NET 10 JSON Configuration parser](https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/Microsoft.Extensions.Configuration.Json/src/JsonConfigurationFileParser.cs)。
 
-## v0.9.0 開發版
+## v0.9.0 新增
 
 uow.max_nested_depth 與 uow.max_nested_count 可省略，明示時只接受正整數。

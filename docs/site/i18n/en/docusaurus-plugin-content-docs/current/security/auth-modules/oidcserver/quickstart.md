@@ -5,7 +5,7 @@ description: Start with SQLite and HTTPS, register the reports app and verify th
 ---
 
 :::tip[New in v0.9.0]
-Use the `0.9.0-dev` source tree. The OIDC Server Go submodule has no published release for `go get` yet.
+This guide targets **v0.9.0**. Install the OIDC Server Go sub-module via `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0`.
 :::
 
 Open two terminals in the **panGOlin repository root**. Install Go 1.27, OpenSSL and curl. The example uses SQLite and runs without Docker, an external IdP or a frontend.

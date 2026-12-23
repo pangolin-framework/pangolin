@@ -25,7 +25,7 @@ A rule that locks a confirmed order belongs on `Order` itself. When cart preview
 
 ## Implement a stateless discount policy
 
-Create `playground/pricing/main.go` at the root of the v0.9.0 development checkout. This example uses only the Go standard library. Both inputs are values taken from authorized order and membership records. Amounts are whole Taiwan dollars. Each call depends only on its inputs.
+Create `playground/pricing/main.go` at the root of the v0.9.0 checkout. This example uses only the Go standard library. Both inputs are values taken from authorized order and membership records. Amounts are whole Taiwan dollars. Each call depends only on its inputs.
 
 ```go
 package main

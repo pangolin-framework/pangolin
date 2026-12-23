@@ -23,6 +23,6 @@ Outbox 的租約、退避及 dead-letter 由 [Outbox](../outbox/README.md) 與 [
 
 驗證：`go test ./events/nats` 檢查無效設定與 ACK guards；`go test -tags=integration ./tests/integration/isolation -run TestA52Broker` 使用固定版本的真實 NATS，驗證 durable ACK、routing 拒絕、DiscardNew 拒絕、timeout、MemoryStorage 拒絕與 Broker 重啟後還原消息／durable consumer。重啟子情境必須透過開發指南的專用 fixture controller 提供 `PANGOLIN_M3_BROKER_RESTART_DIR`；缺少時驗收失敗，不跳過。測試為每次執行建立唯一 stream 並精確清除。
 
-## v0.9.0 開發版
+## v0.9.0 新增
 
 CheckPayload 同時計入 Message ID 和 Expected Stream 標頭，採用伺服器與 1 MiB 兩者較小上限。Send 仍需確認持久化回覆。

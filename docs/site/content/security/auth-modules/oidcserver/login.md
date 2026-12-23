@@ -5,7 +5,7 @@ description: 在宿主用 Go 表單處理登入、MFA、同意與登出，保留
 ---
 
 :::tip[New in v0.9.0]
-本篇使用 `0.9.0-dev` 原始碼。OIDC Server 是獨立的 Go 子模組，目前還沒有可供 `go get` 的正式發行版本。
+本篇對應 **v0.9.0**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0` 安裝。
 :::
 
 ## 登入時，下一個請求要送到哪裡？

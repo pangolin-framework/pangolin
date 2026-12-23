@@ -5,7 +5,7 @@ description: Use opt-in webassets and staticfiles to build four-layer public sta
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` adds opt-in `transport/http/webassets` and `transport/http/staticfiles`. When not enabled, no resources are collected, no directories are opened, and no static file routes are mounted.
+`v0.9.0` adds opt-in `transport/http/webassets` and `transport/http/staticfiles`. When not enabled, no resources are collected, no directories are opened, and no static file routes are mounted.
 :::
 
 ## 1. Packages and Dependency Boundaries

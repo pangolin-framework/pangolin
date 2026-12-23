@@ -14,7 +14,7 @@ description: 不変の金額を定義し、値を比較してバージョン別�
 
 ## 検証可能な金額を作る
 
-v0.9.0 開発版のルートに `model/money.go` を作成します。先頭に `domain.ValueObject` を直接埋め込み、データは非公開にします。インスタンスごとに検証し、金額の 0 は許可して空の通貨は拒否します。
+v0.9.0 のルートに `model/money.go` を作成します。先頭に `domain.ValueObject` を直接埋め込み、データは非公開にします。インスタンスごとに検証し、金額の 0 は許可して空の通貨は拒否します。
 
 ```go
 package example
@@ -48,7 +48,7 @@ func (m Money) Cents() int64 { return m.cents }
 
 ## 2 つの形式を生成して確認する
 
-v0.9.0 開発版のルートで実行します。1 行目は `model/zz_pangolin_vo.gen.go` を生成し、2 行目は生成物の不足や更新漏れだけを検査します。同じ版の CLI があれば `go run ./cmd/pangolin` を `pangolin` に置き換えられます。
+v0.9.0 のルートで実行します。1 行目は `model/zz_pangolin_vo.gen.go` を生成し、2 行目は生成物の不足や更新漏れだけを検査します。同じ版の CLI があれば `go run ./cmd/pangolin` を `pangolin` に置き換えられます。
 
 ```sh
 go run ./cmd/pangolin vo -dir ./model -versions 2

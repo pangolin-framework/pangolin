@@ -49,9 +49,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   8. 用 CLI 生成獨立專案 ──▶ 9. 依需求深入資料存取、多租戶、可靠事件與背景工作
 ```
 
-1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.8.5` 套件。
+1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.9.0` 套件。
 2. **[第一個應用](getting-started/quickstart.mdx)**：寫出第一個模組並透過 `app.Run` 啟動與優雅停機。
-3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。 使用 v0.9.0 開發版時，可從[實體](domain/entity.md)與[值物件](domain/value-objects.md)開始，再看[聚合根](domain/aggregate-root.md)如何維護規則、[領域服務](domain/domain-service.md)如何計算折扣、[儲存庫](domain/repository.md)如何保存訂單，以及[領域事件](domain/domain-event.md)如何傳遞結果。 最後用[書店結帳實戰](domain/checkout.mdx)把六個概念串成 HTTP API。
+3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。從 v0.9.0 起，也可從[實體](domain/entity.md)與[值物件](domain/value-objects.md)開始，再看[聚合根](domain/aggregate-root.md)如何維護規則、[領域服務](domain/domain-service.md)如何計算折扣、[儲存庫](domain/repository.md)如何保存訂單，以及[領域事件](domain/domain-event.md)如何傳遞結果。最後用[書店結帳實戰](domain/checkout.mdx)把六個概念串成 HTTP API。
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
 5. **[Bookstore 教學](tutorials/bookstore.md)**：啟動真實 PostgreSQL、NATS 與示範登入服務，實際體驗交易、跨租戶 403 攔截與背景事件投影。
 6. **[用 CLI 建立自己的 Bookstore](tutorials/generated-bookstore.md)**：改用 `pangolin` CLI 生成可直接開發的獨立專案骨架。
@@ -64,9 +64,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 本版本（v0.8.5）支援現況
+## 本版本（v0.9.0）支援現況
 
-本文件對應 **panGOlin Framework v0.8.5** 正式版本（已發布版本 `v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中；`v0.7.0` 已宣告 `retract` 並由 `v0.7.1` 及後續版本完整取代）。
+本文件對應 **panGOlin Framework v0.9.0** 正式版本（已發布版本 `v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中；`v0.7.0` 已宣告 `retract` 並由 `v0.7.1` 及後續版本完整取代）。
 
 - **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
 - **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。
@@ -81,6 +81,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 - **v0.8.2 下游產品導入缺口修補與資料鎖／分頁補強（零新依賴、附加索引遷移 `4930001`）**：支援 [`persistence/migration` 跨命名空間預設亂序補跑（`WithAllowOutOfOrder(true)`）與 `CheckModulesCompatibility` 模組完整集合核對](data/migrations.md)、[`application.Runner` 預設 UOW 內授權時機（`AuthzTimingInUOW`）](security/authorization.mdx)、[跨三庫中立列鎖 `RowLock`／誠實能力旗標與 PostgreSQL 交易諮詢鎖 `AdvisoryXactLock`](data/database.md)、[`modules/apikey` Cursor／Offset 分頁（`ListPage`／`ListByCreatorPage` 與 `4930001` 複合索引）](security/auth-modules/api-keys.md)，以及 [`modules/identity/oidc` 嚴格 `ValidateSubject` 驗證並移除靜默 `TrimSpace`](security/auth-modules/oidc.md)。
 - **v0.8.3 組織模組修補**　修正 MySQL 後裝 Organization 或 Jobs 的外鍵錯誤，以及 PostgreSQL 專用讀取帳號的權限缺漏。請先閱讀[升級步驟](reference/upgrading.md)。
 - **v0.8.5** 修正[有效權限清單](security/authorization.mdx)誤列組織治理已拒絕的權限。
+- **v0.9.0 新增能力**：交付[巢狀工作單元與不可變 Value Object（ADR22）](data/value-objects.md)、[選配 Headless OIDC Server 子模組（`modules/oidcserver`，`4940001`）](security/auth-modules/oidcserver.md)、[選配 `kernel/options` 與 `transport/http.Application` Middleware 組裝（ADR24）](security/http-middleware.md)、[選配 MVC／Pages／靜態檔／隔離模板與模組 Web 資源（ADR25）](security/web-resources-mvc-pages.md)、[四層隔離 AI Agent／工具治理／Workspace／多組織 MCP 堆疊（`4950001`–`4950003`）](ai/index.md)、`persistence/ent` 子模組，以及 `modules/identity` 大小寫使用者名稱政策（`4930002`）、原子登入 Session／Refresh、`modules/accountimport`、委託 API Key 天花板稽核與 HTTP Quiesce 503／`BeforeCancel` 優雅停機。
 - **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 
 ---

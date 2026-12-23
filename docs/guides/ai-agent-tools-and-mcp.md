@@ -1,6 +1,6 @@
 # AI Agent、工具治理、Workspace 與多組織 MCP 使用指南
 
-本指南彙整 panGOlin 0.9.0-dev 新增的 AI／工具／MCP 模組邊界、三方言遷移編號與組裝重點，完整教學與可編譯範例請見 Docusaurus 手冊（`docs/site/content/ai/`）。
+本指南彙整 panGOlin v0.9.0 新增的 AI／工具／MCP 模組邊界、三方言遷移編號與組裝重點，完整教學與可編譯範例請見 Docusaurus 手冊（`docs/site/content/ai/`）。
 
 ## 1. 套件一覽與依賴隔離
 

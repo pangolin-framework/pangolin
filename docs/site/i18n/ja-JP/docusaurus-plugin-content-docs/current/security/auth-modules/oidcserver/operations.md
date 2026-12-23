@@ -5,7 +5,7 @@ description: クレーム、外部ログイン、MCP、DCR、複数ノードの�
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` のソースを使用します。OIDC Server は独立した Go サブモジュールです。`go get` 用の正式版はまだ公開されていません。
+本ガイドは **v0.9.0** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0` でインストールできます。
 :::
 
 ## SSO、ログアウトとクレーム

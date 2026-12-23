@@ -5,6 +5,27 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-23
+
+Deliver Nested UOW and immutable `domain.ValueObject` / `tools/vogen` (ADR22), optional headless `modules/oidcserver` sub-module (ADR23), optional `kernel/options` and `transport/http.Application` middleware assembly plus non-blocking `archguard.CheckMiddlewareOrder` (ADR24), optional MVC/Pages/static/views/webassets stack (ADR25), four-tier isolated AI Agent/tools/workspace/multi-org MCP stack (ADR26), optional `persistence/ent` sub-module, and downstream adoption hardening. Zero new third-party dependencies added to root `go.mod` (`filippo.io/edwards25519 v1.2.0` promoted from indirect to direct).
+See [docs/release-notes/0.9.0.md](docs/release-notes/0.9.0.md) and [docs/evidence/v0.9.0.md](docs/evidence/v0.9.0.md).
+
+### Added
+
+- **Nested UOW & Immutable Value Objects (ADR22)**: `uow.Nested`, `ValueResource`, `NewManagedRoutingManager`, `ManagedFIFO`, `RollbackStatus`, `ForceRootRollback`, `domain.ValueObject`, `tools/vogen`, `statemachine.WithEventProjection` / `NewHistoryRecorder`, `events/outbox.NewPublisherWithAdmission`, `events/nats.CheckPayload`, and optional `uow.max_nested_{depth,count}` rules.
+- **Optional OIDC Server (ADR23)**: publishable sub-module `modules/oidcserver` (additive tri-engine migration `4940001_oidc_records.sql`) with headless JSON interaction contracts, versioned admin API, optional MCP (`ProtectMCP`/`CheckMCPGrant`) and DCR, `identityadapter`, `upstreamoidc`, `database.CatalogMembership`, `ACRProvider`/`UserInfoClaimsProvider`, and cursor cleanup.
+- **Optional Options & Middleware Assembly (ADR24)**: `kernel/options`, `transport/http.Application` (`Build`/`BuildAround`), `BindService`/`BindHandler`, and non-blocking `archguard.CheckMiddlewareOrder` (`pangolin middleware-check`).
+- **Optional Web Resources & SSR (ADR25)**: `StartRootWithVisitor`/`WithRootVisitor`, `transport/http/webassets` (`os.OpenRoot` dev roots), stdlib `staticfiles` and `views`, `mvc`, `pages`, and HTML/Scoped HTML endpoints.
+- **Optional AI, Tools, Workspace & Multi-Org MCP Stack (ADR26)**: `internal/jsonschema`, `modules/ai`, sub-module `modules/ai/openai`, `modules/aitools` (`4950001_aitools_approvals.sql`), sub-module `modules/mcp`, `modules/aiagent` (`4950002_aiagent.sql`), `modules/aiworkspace` (`4950003_aiworkspace.sql`), and `AI_MODULE_ISOLATION`.
+- **Ent & Downstream Hardening**: publishable sub-module `persistence/ent` bound to UOW, `modules/identity` case-sensitive username policy (`4930002_identity_username_policy.sql`), `modules/accountimport`, delegated API key ceilings and creator auditing, startup shutdown participant registration, and pre-cancel stream notifications (`BeforeCancel`).
+
+### Fixed
+
+- Atomic persistence of login sessions and initial refresh tokens in `modules/identity`.
+- Fast-fail nested writes across the full writer ancestry in `persistence/sqlite`.
+- Retryable `503` Problem Details (`SERVICE_DRAINING`, `Retry-After: 1`) from `transport/http.ServerParticipant.Wrap` after quiesce.
+- Release readiness fixes: `internal/jsonschema` and `modules/mcp` `go vet` warnings, `tests/usecases/kernel/{module,runtime}` optional startup-rule defaults, and `persistence/uow` coverage (92.63%).
+
 ## [0.8.5] - 2026-12-15
 
 ### Fixed

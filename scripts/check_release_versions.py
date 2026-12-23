@@ -65,6 +65,12 @@ EXCLUDED_EXACT = {
     "ROADMAP.md",
 }
 
+HISTORICAL_DEV_EVIDENCE = {
+    "docs/evidence/nested-uow-dev.md",
+    "docs/evidence/oidcserver-feasibility.md",
+    "docs/evidence/oidcserver-implementation.md",
+}
+
 HISTORICAL_CONTEXT_HINTS = (
     "不包含於",
     "歷史快照",
@@ -540,7 +546,7 @@ def check_submodule_tag_push(
 def is_excluded(rel: str, older_versions: list[str]) -> bool:
     if rel == "go.sum" or rel.endswith("/go.sum"):
         return True
-    if rel in EXCLUDED_EXACT or rel.startswith(EXCLUDED_PREFIXES):
+    if rel in EXCLUDED_EXACT or rel in HISTORICAL_DEV_EVIDENCE or rel.startswith(EXCLUDED_PREFIXES):
         return True
     if rel.startswith("docs/evidence/review-") and rel.endswith(".md"):
         return True

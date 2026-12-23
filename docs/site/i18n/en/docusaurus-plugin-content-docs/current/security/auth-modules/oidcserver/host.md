@@ -5,7 +5,7 @@ description: Connect migrations, keys, Identity, authorization, admin APIs and R
 ---
 
 :::tip[New in v0.9.0]
-Use the `0.9.0-dev` source tree. The OIDC Server Go submodule has no published release for `go get` yet.
+This guide targets **v0.9.0**. Install the OIDC Server Go sub-module via `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0`.
 :::
 
 Place the following files in one `package main`. The first three functions come from `docs/site/static/examples/oidcserver.go`. Reuse your existing Identity service and unit of work.

@@ -5,7 +5,7 @@ description: 使用選配的 views、HTMLQueryEndpoint／HTMLCommandEndpoint、m
 ---
 
 :::tip[New in v0.9.0]
-`0.9.0-dev` 新增純選配的 `transport/http/views`、`transport/http` HTML Endpoints、`transport/http/mvc` 與 `transport/http/pages`。公開靜態檔與四層 `webassets` 疊層已拆至 [靜態檔與 Web 資源](web-resources-staticfiles.md)。
+`v0.9.0` 新增純選配的 `transport/http/views`、`transport/http` HTML Endpoints、`transport/http/mvc` 與 `transport/http/pages`。公開靜態檔與四層 `webassets` 疊層已拆至 [靜態檔與 Web 資源](web-resources-staticfiles.md)。
 :::
 
 ## 1. 套件與依賴邊界

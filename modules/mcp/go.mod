@@ -8,7 +8,7 @@ replace github.com/pangolin-framework/pangolin => ../..
 
 require (
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/pangolin-framework/pangolin v0.8.5
+	github.com/pangolin-framework/pangolin v0.9.0
 )
 
 require (
