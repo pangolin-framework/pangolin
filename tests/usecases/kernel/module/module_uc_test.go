@@ -87,6 +87,9 @@ func defaultModSources() []config.Source {
 		"uow.max_requires_new_depth": "4",
 	}
 	for _, r := range config.StartupRules() {
+		if !r.Required {
+			continue
+		}
 		if _, ok := vals[r.Key]; !ok {
 			vals[r.Key] = "default"
 		}

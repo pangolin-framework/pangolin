@@ -1,6 +1,7 @@
 package jsonschema_test
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -224,11 +225,11 @@ func TestCoverageAllSchemaAndValidationBranches(t *testing.T) {
 	if _, err := jsonschema.Compile[emptyEnum](); err == nil {
 		t.Fatal("expected empty enum error")
 	}
-	type dupJSON struct {
-		A string `json:"x"`
-		B string `json:"x"`
-	}
-	if _, err := jsonschema.Compile[dupJSON](); err == nil {
+	dupJSON := reflect.StructOf([]reflect.StructField{
+		{Name: "A", Type: reflect.TypeOf(""), Tag: `json:"x"`},
+		{Name: "B", Type: reflect.TypeOf(""), Tag: `json:"x"`},
+	})
+	if _, err := jsonschema.CompileType(dupJSON); err == nil {
 		t.Fatal("expected duplicate json field error")
 	}
 	type optStruct struct {

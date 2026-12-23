@@ -239,7 +239,6 @@ func TestSingleMCPInstallationEvolvesAcrossOrganizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewExecutor: %v", err)
 	}
-	var grantRevoked atomic.Bool
 	srv, err := pmcp.NewServer(pmcp.ServerConfig{
 		Catalog:    cat,
 		Executor:   exec,
@@ -259,7 +258,6 @@ func TestSingleMCPInstallationEvolvesAcrossOrganizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	_ = grantRevoked
 
 	// Connect ONE client session for the entire 1->2->org-swap lifecycle.
 	ctx := context.Background()

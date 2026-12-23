@@ -32,6 +32,8 @@
 
 [ADR22 交易內的局部復原與值快照](ADR22-nested-uow-values.md)
 
+[ADR23 選配 OIDC Server](ADR23-oidcserver.md)
+
 [ADR24 選配 HTTP Middleware 組裝、Root Options 與靜態順序警告](ADR24-middleware-and-options.md)
 
 [ADR25 MVC、Pages、靜態檔、隔離模板與模組 Web 資源](ADR25-mvc-pages-web-resources.md)

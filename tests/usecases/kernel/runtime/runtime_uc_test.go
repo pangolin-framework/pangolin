@@ -27,6 +27,9 @@ func defaultRuntimeSources() []config.Source {
 		"observability.log_level":    "info",
 	}
 	for _, r := range config.StartupRules() {
+		if !r.Required {
+			continue
+		}
 		if _, ok := vals[r.Key]; !ok {
 			vals[r.Key] = "default"
 		}
