@@ -17,10 +17,17 @@ type MiddlewareConfig struct {
 	EndpointResolver func(*http.Request) string
 	EditionResolver  func(context.Context) string
 	LocationResolver func(context.Context) *time.Location
+	Ancestry         scope.Ancestry
 }
 
 // MiddlewareOption configures the HTTP rate limit middleware.
 type MiddlewareOption func(*MiddlewareConfig)
+
+// WithScopeAncestry attaches a scope.Ancestry resolver so child scopes nested
+// under an org.organization also roll up into their parent organization bucket.
+func WithScopeAncestry(a scope.Ancestry) MiddlewareOption {
+	return func(c *MiddlewareConfig) { c.Ancestry = a }
+}
 
 // WithEndpointResolver customizes the canonical endpoint key (default: "METHOD /path").
 func WithEndpointResolver(fn func(*http.Request) string) MiddlewareOption {
@@ -65,8 +72,19 @@ func Middleware(engine *Engine, opts ...MiddlewareOption) func(http.Handler) htt
 			}
 			if b, ok := scope.Current(ctx); ok {
 				sub.TenantID = b.Ref.TenantID
+				sub.ScopeKind = b.Ref.Kind
+				sub.ScopeID = b.Ref.ID
 				if b.Ref.Kind == "org.organization" {
 					sub.OrganizationID = b.Ref.ID
+				} else if cfg.Ancestry != nil {
+					if ancs, err := cfg.Ancestry.Ancestors(ctx, b); err == nil {
+						for _, anc := range ancs {
+							if anc.Ref.Kind == "org.organization" {
+								sub.OrganizationID = anc.Ref.ID
+								break
+							}
+						}
+					}
 				}
 				sub.UserID = b.Principal.ID
 			}

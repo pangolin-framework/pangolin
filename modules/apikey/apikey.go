@@ -163,8 +163,10 @@ type APIKey struct {
 	PrevExpiresAt    *time.Time         `json:"prev_expires_at,omitempty"`
 	Creator          scope.PrincipalRef `json:"creator"`
 	AuthorityMode    AuthorityMode      `json:"authority_mode"`
-	Permissions      []string           `json:"permissions"`
-	ExpiresAt        *time.Time         `json:"expires_at,omitempty"`
+	Permissions      []string             `json:"permissions"`
+	ScopePolicy      secid.KeyScopePolicy `json:"scope_policy,omitempty"`
+	AllowedScopes    []scope.ScopeRef     `json:"allowed_scopes,omitempty"`
+	ExpiresAt        *time.Time           `json:"expires_at,omitempty"`
 	ExpiryNotifiedAt *time.Time         `json:"expiry_notified_at,omitempty"`
 	RevokedAt        *time.Time         `json:"revoked_at,omitempty"`
 	RevokeReason     string             `json:"revoke_reason,omitempty"`
@@ -176,6 +178,13 @@ type APIKey struct {
 // PrincipalRef returns the canonical service PrincipalRef for this API key.
 func (k APIKey) PrincipalRef() scope.PrincipalRef {
 	return scope.PrincipalRef{Kind: secid.PrincipalService, ID: "apikey:" + k.ID}
+}
+
+func (k APIKey) effectiveScopePolicy() secid.KeyScopePolicy {
+	if k.ScopePolicy == "" {
+		return secid.ScopePolicyExact
+	}
+	return k.ScopePolicy
 }
 
 // KeyPrincipalID extracts the API key ID from a canonical API key service
@@ -391,6 +400,9 @@ type Config struct {
 	Settings SettingsResolver
 	// AllowEmptyName permits creating API keys with an empty Name/label (defaults to false).
 	AllowEmptyName bool
+	// Ancestry optionally enables ScopePolicySubtree and ScopePolicyAllowlist
+	// evaluation for parent-owned API keys across custom/parallel hierarchies.
+	Ancestry scope.Ancestry
 	// Permissions optionally overrides PermissionRead and PermissionManage.
 	Permissions *PermissionCodes
 	// OnRevoked is called immediately upon Revoke (e.g. to disconnect active realtime sessions).
@@ -467,10 +479,12 @@ func (s *Service) permManage() string {
 
 // CreateRequest requests a new API Key scoped to the caller's active ScopeBinding.
 type CreateRequest struct {
-	Name        string        `json:"name"`
-	Mode        AuthorityMode `json:"mode,omitempty"`
-	Permissions []string      `json:"permissions"`
-	ExpiresAt   *time.Time    `json:"expires_at,omitempty"`
+	Name          string               `json:"name"`
+	Mode          AuthorityMode        `json:"mode,omitempty"`
+	Permissions   []string             `json:"permissions"`
+	ScopePolicy   secid.KeyScopePolicy `json:"scope_policy,omitempty"`
+	AllowedScopes []scope.ScopeRef     `json:"allowed_scopes,omitempty"`
+	ExpiresAt     *time.Time           `json:"expires_at,omitempty"`
 }
 
 // IssuedKey bundles the stored metadata and the one-time plaintext secret.
@@ -498,6 +512,31 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	}
 	if !s.allowsMode(mode) {
 		return IssuedKey{}, ErrModeUnsupported
+	}
+	scopePol := req.ScopePolicy
+	if scopePol == "" {
+		scopePol = secid.ScopePolicyExact
+	}
+	var allowedScopes []scope.ScopeRef
+	switch scopePol {
+	case secid.ScopePolicyExact, secid.ScopePolicySubtree:
+		if len(req.AllowedScopes) > 0 {
+			return IssuedKey{}, fmt.Errorf("%w: allowed_scopes is only valid for allowlist scope_policy", ErrInvalid)
+		}
+	case secid.ScopePolicyAllowlist:
+		if len(req.AllowedScopes) == 0 {
+			return IssuedKey{}, fmt.Errorf("%w: allowlist scope_policy requires allowed_scopes", ErrInvalid)
+		}
+		for _, ref := range req.AllowedScopes {
+			if scope.Validate(ref) != nil || ref.TenantID != b.Ref.TenantID {
+				return IssuedKey{}, fmt.Errorf("%w: invalid allowed scope", ErrInvalid)
+			}
+			if !slices.Contains(allowedScopes, ref) {
+				allowedScopes = append(allowedScopes, ref)
+			}
+		}
+	default:
+		return IssuedKey{}, fmt.Errorf("%w: unsupported scope_policy %q", ErrInvalid, scopePol)
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	if (!s.cfg.AllowEmptyName && req.Name == "") || len(req.Permissions) == 0 {
@@ -562,6 +601,8 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 		Creator:       b.Principal,
 		AuthorityMode: mode,
 		Permissions:   dedup,
+		ScopePolicy:   scopePol,
+		AllowedScopes: allowedScopes,
 		ExpiresAt:     expiresAt,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -804,6 +845,11 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 		Tenant:     k.Scope.TenantID,
 		Method:     secid.MethodAPIKey,
 		Assurances: []string{"apikey"},
+		ScopeConstraint: &secid.KeyScopeConstraint{
+			BoundScope: k.Scope,
+			Policy:     k.effectiveScopePolicy(),
+			Allowlist:  slices.Clone(k.AllowedScopes),
+		},
 	}
 	if s.cfg.CreatorAsPrincipal && k.AuthorityMode == AuthorityModeCreatorBound {
 		creator, id, target := k.Creator, k.ID, k.Scope
@@ -858,13 +904,13 @@ func (s *Service) NewAuthorizer(cfg AuthorizerConfig) (policy.Authorizer, error)
 func delegated(ctx context.Context) bool { _, _, ok := secid.DelegatedKey(ctx); return ok }
 
 // Never fall back to the ordinary principal policy on delegation failure.
-func (s *Service) checkDelegated(ctx context.Context, creator scope.PrincipalRef, target scope.ScopeRef, id, permission string, restrictions policy.RestrictionChecker) (APIKey, error) {
+func (s *Service) checkDelegated(ctx context.Context, creator scope.PrincipalRef, keyScope scope.ScopeRef, id, permission string, restrictions policy.RestrictionChecker) (APIKey, error) {
 	b, ok := scope.Current(ctx)
 	principal, tenant, verified := secid.Identity(ctx)
-	if !s.cfg.CreatorAsPrincipal || !ok || !verified || principal != creator || tenant != target.TenantID || b.Principal != creator || b.Ref != target {
+	if !s.cfg.CreatorAsPrincipal || !ok || !verified || principal != creator || tenant != keyScope.TenantID || b.Principal != creator || b.Ref.TenantID != keyScope.TenantID {
 		return APIKey{}, scope.ErrDenied
 	}
-	k, err := s.cfg.Store.Get(ctx, target, id)
+	k, err := s.cfg.Store.Get(ctx, keyScope, id)
 	if errors.Is(err, ErrNotFound) {
 		return APIKey{}, scope.ErrDenied
 	}
@@ -874,7 +920,7 @@ func (s *Service) checkDelegated(ctx context.Context, creator scope.PrincipalRef
 	if k.Creator != creator || k.AuthorityMode != AuthorityModeCreatorBound {
 		return APIKey{}, scope.ErrDenied
 	}
-	if _, err = s.authorizeLoadedKey(ctx, target, id, k, permission, nil, restrictions); err != nil {
+	if _, err = s.authorizeLoadedKey(ctx, b.Ref, id, k, permission, nil, restrictions); err != nil {
 		return APIKey{}, err
 	}
 	return sanitizeKey(k), nil
@@ -900,7 +946,11 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 		return err
 	}
 	if keyID, isKey := KeyPrincipalID(b.Principal); isKey {
-		k, err := a.svc.cfg.Store.Get(ctx, b.Ref, keyID)
+		lookupScope := b.Ref
+		if ks, hasKS := secid.KeyScope(ctx); hasKS && ks.BoundScope.TenantID == b.Ref.TenantID {
+			lookupScope = ks.BoundScope
+		}
+		k, err := a.svc.cfg.Store.Get(ctx, lookupScope, keyID)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return scope.ErrDenied
@@ -925,8 +975,24 @@ func (s *Service) authorizeLoadedKey(
 	servicePolicy policy.PrincipalAuthorizer,
 	restrictions policy.RestrictionChecker,
 ) (string, error) {
-	if k.ID != expectedKeyID || k.Scope != expectedTarget {
+	if k.ID != expectedKeyID {
 		return "", scope.ErrDenied
+	}
+	if k.Scope != expectedTarget {
+		ok, err := secid.CheckKeyScope(ctx, expectedTarget, secid.KeyScopeConstraint{
+			BoundScope: k.Scope,
+			Policy:     k.effectiveScopePolicy(),
+			Allowlist:  k.AllowedScopes,
+		}, s.cfg.Ancestry)
+		if err != nil {
+			if errors.Is(err, scope.ErrDenied) {
+				return "", err
+			}
+			return "", joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+		}
+		if !ok {
+			return "", scope.ErrDenied
+		}
 	}
 	if k.RevokedAt != nil || (k.ExpiresAt != nil && !k.ExpiresAt.After(s.now())) {
 		return "", scope.ErrDenied
@@ -939,7 +1005,7 @@ func (s *Service) authorizeLoadedKey(
 			return "", scope.ErrDenied
 		}
 		if restrictions != nil {
-			if err := restrictions.CheckRestrictions(ctx, k.Scope, k.PrincipalRef(), permission); err != nil {
+			if err := restrictions.CheckRestrictions(ctx, expectedTarget, k.PrincipalRef(), permission); err != nil {
 				if errors.Is(err, scope.ErrDenied) {
 					return "", err
 				}
@@ -953,12 +1019,12 @@ func (s *Service) authorizeLoadedKey(
 			return "", ErrCreatorAuthorityRequired
 		}
 		if permission == "" {
-			return s.cfg.CreatorAuthority.CheckCreator(ctx, k.Scope, k.Creator)
+			return s.cfg.CreatorAuthority.CheckCreator(ctx, expectedTarget, k.Creator)
 		}
-		return s.cfg.CreatorAuthority.AuthorizeCreator(ctx, k.Scope, k.Creator, permission)
+		return s.cfg.CreatorAuthority.AuthorizeCreator(ctx, expectedTarget, k.Creator, permission)
 	case AuthorityModeIndependentService:
 		if permission != "" && servicePolicy != nil {
-			if err := servicePolicy.AuthorizePrincipal(ctx, k.Scope, k.PrincipalRef(), permission); err != nil {
+			if err := servicePolicy.AuthorizePrincipal(ctx, expectedTarget, k.PrincipalRef(), permission); err != nil {
 				if errors.Is(err, scope.ErrDenied) {
 					return "", err
 				}
@@ -975,6 +1041,7 @@ func sanitizeKey(k APIKey) APIKey {
 	k.SecretHash = ""
 	k.PrevSecretHash = ""
 	k.Permissions = slices.Clone(k.Permissions)
+	k.AllowedScopes = slices.Clone(k.AllowedScopes)
 	return k
 }
 

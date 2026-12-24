@@ -31,8 +31,9 @@ func Validate(ref ScopeRef) error {
 
 // Registry is sealed at construction. Each kind has exactly one authority.
 type Registry struct {
-	identity  IdentityReader
-	providers map[string]ScopeProvider
+	identity      IdentityReader
+	providers     map[string]ScopeProvider
+	registrations map[string]KindRegistration
 }
 
 func NewRegistry(identity IdentityReader, providers ...ScopeProvider) (*Registry, error) {
@@ -72,14 +73,26 @@ func (r *Registry) Bind(ctx context.Context, ref ScopeRef) (context.Context, err
 		return nil, e
 	}
 	p, tenant, ok := r.identity(ctx)
-	if !ok || p.ID == "" || (p.Kind != "user" && p.Kind != "service") || tenant != ref.TenantID {
+	if !ok || p.ID == "" || (p.Kind != "user" && p.Kind != "service" && !(p.Kind == PrincipalAnonymous && p.ID == PrincipalAnonymous)) || tenant != ref.TenantID {
 		return nil, ErrDenied
 	}
 	provider := r.providers[ref.Kind]
 	if provider == nil {
 		return nil, ErrKindUnsupported
 	}
-	b, err := provider.Resolve(ctx, p, ref)
+	var (
+		b   ScopeBinding
+		err error
+	)
+	if p.Kind == PrincipalAnonymous {
+		asp, isAnon := provider.(AnonymousScopeProvider)
+		if !isAnon {
+			return nil, ErrDenied
+		}
+		b, err = asp.ResolveAnonymous(ctx, ref)
+	} else {
+		b, err = provider.Resolve(ctx, p, ref)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +125,19 @@ func (r *Registry) Admit(ctx context.Context, b ScopeBinding) (ScopeBinding, err
 	if p == nil {
 		return ScopeBinding{}, ErrKindUnsupported
 	}
-	current, err := p.Resolve(ctx, b.Principal, b.Ref)
+	var (
+		current ScopeBinding
+		err     error
+	)
+	if b.Principal.Kind == PrincipalAnonymous {
+		asp, isAnon := p.(AnonymousScopeProvider)
+		if !isAnon || b.Principal.ID != PrincipalAnonymous {
+			return ScopeBinding{}, ErrDenied
+		}
+		current, err = asp.ResolveAnonymous(ctx, b.Ref)
+	} else {
+		current, err = p.Resolve(ctx, b.Principal, b.Ref)
+	}
 	if err != nil {
 		return ScopeBinding{}, err
 	}

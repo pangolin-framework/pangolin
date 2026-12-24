@@ -89,6 +89,23 @@ type endpointOptions struct {
 	idempotencyRequired bool
 	resourcePolicy      func(context.Context, any) error
 	resourceCheck       func(context.Context, *http.Request) error
+	allowAnonymous      bool
+	anonymousTenant     func(*http.Request) (string, error)
+}
+
+// WithAnonymousAllowed opts a strictly read-only endpoint into unauthenticated
+// access for Public scopes when no credential is supplied. It is rejected at
+// construction on command endpoints, and if a request carries a credential that
+// fails authentication, it never falls back to anonymous.
+func WithAnonymousAllowed(tenantResolver func(*http.Request) (string, error)) EndpointOption {
+	return func(o *endpointOptions) error {
+		if tenantResolver == nil {
+			return uow.ErrOptionsInvalid
+		}
+		o.allowAnonymous = true
+		o.anonymousTenant = tenantResolver
+		return nil
+	}
 }
 
 // WithPermission requires Authorize(ctx, permission) at entry before body
@@ -225,6 +242,9 @@ func (ep *Endpoints) buildOptionsFor(query, html bool, opts []EndpointOption) (e
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
 	if query && (resolved.idempotencyHeader != "" || resolved.resourcePolicy != nil) {
+		return endpointOptions{}, uow.ErrOptionsInvalid
+	}
+	if !query && resolved.allowAnonymous {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
 	if !html && (resolved.maxHTMLBytesSet || resolved.scopeCleanupSet) {
@@ -507,10 +527,23 @@ func (ep *Endpoints) admit(w http.ResponseWriter, r *http.Request, resolved endp
 		return nil, cancel, cloned, fail, false
 	}
 	if !present || credential.Value == "" {
-		fail(identity.ErrUnauthenticated)
-		return nil, cancel, cloned, fail, false
-	}
-	if cfg.AuthenticateCredential != nil {
+		if !present && resolved.allowAnonymous && resolved.anonymousTenant != nil {
+			tenantID, tenantErr := resolved.anonymousTenant(cloned)
+			if tenantErr != nil || strings.TrimSpace(tenantID) == "" || tenantID == "*" {
+				fail(identity.ErrUnauthenticated)
+				return nil, cancel, cloned, fail, false
+			}
+			anonCtx, anonErr := identity.WithAnonymous(ctx, tenantID)
+			if anonErr != nil {
+				fail(anonErr)
+				return nil, cancel, cloned, fail, false
+			}
+			ctx = anonCtx
+		} else {
+			fail(identity.ErrUnauthenticated)
+			return nil, cancel, cloned, fail, false
+		}
+	} else if cfg.AuthenticateCredential != nil {
 		authenticated, err := cfg.AuthenticateCredential(ctx, credential)
 		if err != nil {
 			fail(err)

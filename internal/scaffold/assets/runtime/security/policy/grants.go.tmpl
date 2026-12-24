@@ -118,6 +118,7 @@ type Role struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	IsStatic    bool           `json:"is_static"`
+	Inheritable bool           `json:"inheritable,omitempty"`
 	Version     int64          `json:"version"`
 	CreatedAt   time.Time      `json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
@@ -744,10 +745,12 @@ var _ GrantStore = (*MemoryGrantStore)(nil)
 // GrantAuthorizer evaluates permissions against a GrantStore and optional
 // PermissionDefinition Registry, honoring deny-by-default and explicit-deny
 // precedence across user, role, tenant, and system providers as well as
-// ancestor explicit-deny propagation.
+// ancestor explicit-deny propagation and optional multi-hop/parallel DAG ancestry.
 type GrantAuthorizer struct {
-	Store    GrantStore
-	Registry *Registry
+	Store            GrantStore
+	Registry         *Registry
+	Ancestry         scope.Ancestry
+	InheritableRoles map[string]bool
 }
 
 func validPolicyPrincipal(p scope.PrincipalRef) bool {
@@ -781,15 +784,216 @@ func (a *GrantAuthorizer) prepareEvaluation(ctx context.Context, target scope.Sc
 	return a.Store.PrincipalRoleIDs(ctx, target, principal)
 }
 
+func (a *GrantAuthorizer) filterInheritableRoles(ctx context.Context, target scope.ScopeRef, roleIDs []string) ([]string, error) {
+	if len(roleIDs) == 0 {
+		return nil, nil
+	}
+	var out []string
+	for _, rid := range roleIDs {
+		if a.InheritableRoles[rid] {
+			out = append(out, rid)
+			continue
+		}
+		role, err := a.Store.GetRole(ctx, target, rid)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		if role.Inheritable || a.InheritableRoles[role.Name] {
+			out = append(out, rid)
+		}
+	}
+	return out, nil
+}
+
+func hasLayerExplicitDeny(rules Rules, providers ...ProviderKind) bool {
+	for _, p := range providers {
+		switch p {
+		case ProviderSystem:
+			if rules.System == Deny {
+				return true
+			}
+		case ProviderTenant:
+			if rules.Tenant == Deny {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *GrantAuthorizer) snapshotWithPermissionAncestors(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (permRules Rules, ancDenied bool, anyAncDenied bool, err error) {
+	if a.Registry != nil {
+		for _, anc := range a.Registry.Ancestors(permission) {
+			ar, e := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
+			if e != nil {
+				return Rules{}, false, false, e
+			}
+			if RulesExplicitlyDenied(ar) {
+				anyAncDenied = true
+				if !Allowed(ar) {
+					ancDenied = true
+				}
+			}
+		}
+	}
+	permRules, err = a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
+	return permRules, ancDenied, anyAncDenied, err
+}
+
+func (a *GrantAuthorizer) scopeBindingFor(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) scope.ScopeBinding {
+	if b, ok := scope.Current(ctx); ok && b.Ref == target && b.Principal == principal {
+		return b
+	}
+	return scope.ScopeBinding{Ref: target, Principal: principal}
+}
+
+func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string, targetRoleIDs []string) (bool, error) {
+	binding := a.scopeBindingFor(ctx, target, principal)
+	ancestors, err := a.Ancestry.Ancestors(ctx, binding)
+	if err != nil {
+		return false, err
+	}
+	conflictMode := a.Ancestry.ParallelConflict(target.Kind)
+
+	targetRules, targetAncDenied, _, err := a.snapshotWithPermissionAncestors(ctx, target, principal, targetRoleIDs, permission)
+	if err != nil {
+		return false, err
+	}
+	// Hard boundaries (always evaluated before positive grants in every mode):
+	// 1. Target scope explicit deny (un-overridden) on permission or permission ancestors.
+	if targetAncDenied || (RulesExplicitlyDenied(targetRules) && !Allowed(targetRules)) {
+		return false, nil
+	}
+	// 2. System/Tenant layer explicit deny at target.
+	if hasLayerExplicitDeny(targetRules, ProviderSystem, ProviderTenant) {
+		return false, nil
+	}
+
+	type ancEval struct {
+		node        scope.AncestorNode
+		allRoles    []string
+		inhRoles    []string
+		allRules    Rules
+		allAncDeny  bool
+		posRules    Rules
+		posAncDeny  bool
+		posLoaded   bool
+	}
+	evals := make([]ancEval, len(ancestors))
+	for i, anc := range ancestors {
+		allRoles, err := a.Store.PrincipalRoleIDs(ctx, anc.Ref, principal)
+		if err != nil {
+			return false, err
+		}
+		allRules, allAncDeny, _, err := a.snapshotWithPermissionAncestors(ctx, anc.Ref, principal, allRoles, permission)
+		if err != nil {
+			return false, err
+		}
+		ev := ancEval{
+			node:       anc,
+			allRoles:   allRoles,
+			allRules:   allRules,
+			allAncDeny: allAncDeny,
+		}
+		// Hard boundaries: HardRestriction ancestor deny, or ProviderSystem/ProviderTenant deny.
+		if anc.HardRestriction && (allAncDeny || (RulesExplicitlyDenied(allRules) && !Allowed(allRules))) {
+			return false, nil
+		}
+		if hasLayerExplicitDeny(allRules, ProviderSystem, ProviderTenant) {
+			return false, nil
+		}
+		if anc.Ref.Kind == "tenant" && (allAncDeny || (RulesExplicitlyDenied(allRules) && !Allowed(allRules))) {
+			return false, nil
+		}
+		evals[i] = ev
+	}
+
+	loadPositive := func(ev *ancEval) error {
+		if ev.posLoaded || !ev.node.PositiveReachable {
+			return nil
+		}
+		inhRoles, err := a.filterInheritableRoles(ctx, ev.node.Ref, ev.allRoles)
+		if err != nil {
+			return err
+		}
+		posRules, posAncDeny, _, err := a.snapshotWithPermissionAncestors(ctx, ev.node.Ref, principal, inhRoles, permission)
+		if err != nil {
+			return err
+		}
+		ev.inhRoles = inhRoles
+		ev.posRules = posRules
+		ev.posAncDeny = posAncDeny
+		ev.posLoaded = true
+		return nil
+	}
+
+	if conflictMode == scope.ParallelPrecedenceOverride {
+		if Allowed(targetRules) {
+			return true, nil
+		}
+		for i := range evals {
+			ev := &evals[i]
+			if ev.node.PositiveReachable {
+				if err := loadPositive(ev); err != nil {
+					return false, err
+				}
+			}
+			deniedHere := ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !Allowed(ev.allRules))
+			if ev.node.PositiveReachable && !deniedHere && !ev.posAncDeny && Allowed(ev.posRules) {
+				return true, nil
+			}
+			if deniedHere {
+				return false, nil
+			}
+		}
+		return false, nil
+	}
+
+	// Default: ParallelDenyWins (fail-closed intersection).
+	for i := range evals {
+		ev := &evals[i]
+		if ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !Allowed(ev.allRules)) {
+			return false, nil
+		}
+	}
+	if Allowed(targetRules) {
+		return true, nil
+	}
+	for i := range evals {
+		ev := &evals[i]
+		if !ev.node.PositiveReachable {
+			continue
+		}
+		if err := loadPositive(ev); err != nil {
+			return false, err
+		}
+		if !ev.posAncDeny && Allowed(ev.posRules) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // AuthorizePrincipal implements PrincipalAuthorizer by evaluating positive
 // permission grants and explicit/ancestor denies for an explicit (target,
-// principal) pair without modifying context identity. An ancestor explicit deny
-// blocks child permissions unless overridden by a higher-priority Allow on that
-// ancestor (consistent with Allowed(Rules) precedence).
+// principal) pair without modifying context identity.
 func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
 	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
 	if err != nil {
 		return err
+	}
+	if a.Ancestry != nil {
+		ok, err := a.evaluateWithAncestry(ctx, target, principal, permission, roleIDs)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return scope.ErrDenied
+		}
+		return nil
 	}
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
@@ -814,12 +1018,31 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 
 // CheckRestrictions implements RestrictionChecker by verifying scope-kind
 // validity and ensuring no explicit deny exists on the permission or any
-// ancestor across user, role, tenant, or system layers.
-// It never grants positive access.
+// ancestor across user, role, tenant, or system layers (and scope ancestors
+// when Ancestry is configured). It never grants positive access.
 func (a *GrantAuthorizer) CheckRestrictions(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
 	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
 	if err != nil {
 		return err
+	}
+	if a.Ancestry != nil {
+		ancestors, err := a.Ancestry.Ancestors(ctx, a.scopeBindingFor(ctx, target, principal))
+		if err != nil {
+			return err
+		}
+		for _, anc := range ancestors {
+			ancRoles, err := a.Store.PrincipalRoleIDs(ctx, anc.Ref, principal)
+			if err != nil {
+				return err
+			}
+			ancRules, _, anyPermAncDeny, err := a.snapshotWithPermissionAncestors(ctx, anc.Ref, principal, ancRoles, permission)
+			if err != nil {
+				return err
+			}
+			if anyPermAncDeny || RulesExplicitlyDenied(ancRules) {
+				return scope.ErrDenied
+			}
+		}
 	}
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
@@ -860,6 +1083,35 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		return nil, err
 	}
 	defs := a.Registry.All()
+	if a.Ancestry != nil {
+		var effective []string
+		for _, d := range defs {
+			if !d.AllowsScopeKind(b.Ref.Kind) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			allowed, err := a.evaluateWithAncestry(ctx, b.Ref, b.Principal, d.Code, roleIDs)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				continue
+			}
+			if err := identity.CheckDelegation(ctx, d.Code); err != nil {
+				if permissionDeniedOnly(err) {
+					continue
+				}
+				return nil, err
+			}
+			effective = append(effective, d.Code)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return effective, nil
+	}
 	deniedAncestors := make(map[string]bool, len(defs))
 	allowedSet := make(map[string]bool, len(defs))
 	for _, d := range defs {
