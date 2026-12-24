@@ -24,7 +24,7 @@ Domain 層は業務の言葉でルールを表現します。数量型は明細�
 
 ## Quantity を作る
 
-`domain.ValueObject` を含む v0.9.0 とプロジェクト指定の Go を使います。リポジトリのルートに `playground/quantity/main.go` を作成します。同じ版を参照する別の Go Module でも実行できます。DB や CLI は不要です。
+`domain.ValueObject` を含む v0.9.1 とプロジェクト指定の Go を使います。リポジトリのルートに `playground/quantity/main.go` を作成します。同じ版を参照する別の Go Module でも実行できます。DB や CLI は不要です。
 
 ```go
 package main

@@ -55,6 +55,26 @@ jobs:
           python3 scripts/template_bundle.py --check
           python3 scripts/check_release_versions.py
           python3 scripts/check_release_versions.py --verify-tags "${TAG_NAME}" --remote origin
+          GOMODCACHE="${GITHUB_WORKSPACE}/.cache/go-mod" GOTMPDIR="${GITHUB_WORKSPACE}/.cache/go-tmp" \
+            python3 scripts/check_go_get.py --version "${TAG_NAME}"
+          STAGE_GOGET="$(mktemp -d)"
+          STAGE_MODCACHE="$(mktemp -d)"
+          (
+            cd "${STAGE_GOGET}"
+            go mod init example.com/release-goget-smoke
+            GOMODCACHE="${STAGE_MODCACHE}" \
+            GONOPROXY="github.com/pangolin-framework/pangolin" \
+            GONOSUMDB="github.com/pangolin-framework/pangolin" \
+              go get "github.com/pangolin-framework/pangolin@${TAG_NAME}"
+            for submod in $(python3 "${GITHUB_WORKSPACE}/scripts/check_release_versions.py" --list-submodules --plain); do
+              GOMODCACHE="${STAGE_MODCACHE}" \
+              GONOPROXY="github.com/pangolin-framework/pangolin" \
+              GONOSUMDB="github.com/pangolin-framework/pangolin" \
+                go get "github.com/pangolin-framework/pangolin/${submod}@${TAG_NAME}"
+            done
+          )
+          GOMODCACHE="${STAGE_MODCACHE}" go clean -modcache
+          rm -rf "${STAGE_GOGET}" "${STAGE_MODCACHE}"
 
       - name: Run unit tests
         env:

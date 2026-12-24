@@ -5,6 +5,22 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-24
+
+Supersedes and retracts `v0.9.0` (`retract v0.9.0` in root `go.mod` and all 8 publishable Go sub-modules), resolving the `go get` module zip failure caused by non-letter Unicode punctuation (`、` U+3001) in two `design/` document filenames, and adding end-to-end `go get` installability verification across CI and pre-push gates. Zero database migrations, zero dependency changes, and zero Go API changes from `v0.9.0`.
+See [docs/release-notes/0.9.1.md](docs/release-notes/0.9.1.md) and [docs/evidence/v0.9.1.md](docs/evidence/v0.9.1.md).
+
+### Fixed
+
+- **Go Module Zip & `go get` Installability (`design/`, `go.mod`, 8 publishable sub-modules)**:
+  - Renamed `design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md` and `design/panGOlin-framework_MVC、Pages 與模組 Web 資源規劃書.md` to replace `、` (U+3001, rejected by Go's `golang.org/x/mod/module.CheckFilePath` during `modzip.Create`) with `及`, and updated all authority/ADR references.
+  - Declared `retract v0.9.0` in root `go.mod` and all 8 publishable Go sub-modules (`modules/ai/openai`, `modules/identity/oidc`, `modules/mcp`, `modules/oidcserver`, `persistence/bob`, `persistence/ent`, `platform/blob/s3`, `platform/cache/redis`).
+
+### Added
+
+- **Real `go get` CI & Pre-Push Installability Gate (`scripts/check_go_get.py`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/local_ci.py`, `tests/verification/test_go_get_gate.py`)**:
+  - Executes real `go get` in isolated `replace`-free consumer modules against a loopback Git Smart HTTP mirror of the candidate commit across Linux CI, Windows CI, release workflows, and root release-tag pre-push checks, proving module zip creation and cross-submodule `require` resolution for the root module and every publishable sub-module before tags are published.
+
 ## [0.9.0] - 2026-12-23
 
 Deliver Nested UOW and immutable `domain.ValueObject` / `tools/vogen` (ADR22), optional headless `modules/oidcserver` sub-module (ADR23), optional `kernel/options` and `transport/http.Application` middleware assembly plus non-blocking `archguard.CheckMiddlewareOrder` (ADR24), optional MVC/Pages/static/views/webassets stack (ADR25), four-tier isolated AI Agent/tools/workspace/multi-org MCP stack (ADR26), optional `persistence/ent` sub-module, and downstream adoption hardening. Zero new third-party dependencies added to root `go.mod` (`filippo.io/edwards25519 v1.2.0` promoted from indirect to direct).

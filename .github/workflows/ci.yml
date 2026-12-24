@@ -41,6 +41,11 @@ jobs:
           go mod download all
           go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
           CGO_ENABLED=0 go build -o artifacts/test-idp ./internal/testkit/cmd/idp
+      - name: Verify root and sub-modules install via go get
+        env:
+          GOMODCACHE: ${{ github.workspace }}/.cache/go-mod
+          GOTMPDIR: ${{ github.workspace }}/.cache/go-tmp
+        run: python3 scripts/check_go_get.py
       - name: Start this job's isolated services
         env:
           PANGOLIN_SOURCE_COMMIT: ${{ github.sha }}
@@ -87,6 +92,9 @@ jobs:
         with:
           go-version: '1.27.4'
           cache: false
+      - name: Verify root and sub-modules install via go get
+        shell: pwsh
+        run: python scripts/check_go_get.py
       - name: Native Windows build, vet and unit cases
         shell: pwsh
         run: |

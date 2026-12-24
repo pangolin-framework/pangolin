@@ -24,7 +24,7 @@ The same concept can play both roles. An address book entry with its own edit hi
 
 ## Build a Quantity
 
-Use the v0.9.0 source containing `domain.ValueObject` and the Go toolchain specified by the project. From the repository root, create `playground/quantity/main.go`. An existing Go module using the same framework version also works. No database or CLI is required.
+Use the v0.9.1 source containing `domain.ValueObject` and the Go toolchain specified by the project. From the repository root, create `playground/quantity/main.go`. An existing Go module using the same framework version also works. No database or CLI is required.
 
 ```go
 package main

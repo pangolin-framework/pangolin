@@ -49,7 +49,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
 ```
 
-1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.9.0` パッケージを導入します。
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.9.1` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
 3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。v0.9.0 からは[エンティティ](domain/entity.md)と[値オブジェクト](domain/value-objects.md)から始め、[集約ルート](domain/aggregate-root.md)によるルールの管理、[ドメインサービス](domain/domain-service.md)による割引計算、[リポジトリ](domain/repository.md)による注文の保存、[ドメインイベント](domain/domain-event.md)による結果の伝達を学べます。最後に[書店の会計](domain/checkout.mdx)で六つの概念を HTTP API にまとめます。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
@@ -64,9 +64,9 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## 本バージョン（v0.9.0）のサポート状況
+## 本バージョン（v0.9.1）のサポート状況
 
-このドキュメントは **panGOlin Framework v0.9.0** 正式リリースに対応しています（リリース済みの `v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています。`v0.7.0` は `retract` され `v0.7.1` 以降のリリースに置き換えられました）。
+このドキュメントは **panGOlin Framework v0.9.1** 正式リリースに対応しています（リリース済みの `v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0` ドキュメントは上部バージョンメニューの **`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** に凍結保存されています。`v0.7.0` と `v0.9.0` は `retract` され、それぞれ `v0.7.1` と `v0.9.1` 以降のリリースに置き換えられました）。
 
 - **v0.1.0 基盤機能**：Root モジュール組み立てとコンストラクタ DI、階層化設定とグレースフルシャットダウン、UOW（`Required` / `RequiresNew`）および高レベル `CommandResult` / `QueryResult`、PostgreSQL / MySQL / SQLite 中立データアクセス、拡張可能な認証とマルチテナント / オプションの組織ガバナンス、Local Event と Outbox / Inbox 信頼配信、永続バックグラウンドジョブ（Jobs）とキャパシティバックプレッシャー、OpenTelemetry 可観測性とヘルスチェック、階層化 Settings / Features / Scoped Cache、オプションの SignalR リアルタイム通信、および `pangolin` CLI。
 - **v0.2.0 の新機能**：[モジュールリソースオーバーレイ（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境変数命名スタイル（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First と設定駆動の DB 可搬性](data/entity-first.md)、[型安全な DataFilter とクエリ構築](data/data-filtering-and-queries.md)、[オプションの `persistence/bob` Adapter](data/bob-adapter.md)、[データシーディング（`persistence/seed`）と `pangolin seed`](data/seeding.md)、[アーキテクチャガードレール（`tools/archguard`）とアンチパターン](reference/archguard-and-anti-patterns.md)、および多言語ドキュメント（`zh-Hant` / `en` / `ja-JP`）。
@@ -82,6 +82,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 - **v0.8.3 組織モジュールの修正**　既存の MySQL 環境に Organization または Jobs を追加する際の外部キーエラーと、PostgreSQL の読み取り専用ロールの権限不足を修正しました。[アップグレード手順](reference/upgrading.md)をご確認ください。
 - **v0.8.5** では[有効な権限一覧](security/authorization.mdx)に組織の制限が反映されるようになりました。
 - **v0.9.0 の新機能**：[Nested UOW と不変値オブジェクト（ADR22）](data/value-objects.md)、[オプションのヘッドレス OIDC Server サブモジュール（`modules/oidcserver`、`4940001`）](security/auth-modules/oidcserver.md)、[オプションの `kernel/options` と `transport/http.Application` ミドルウェア（ADR24）](security/http-middleware.md)、[オプションの MVC／Pages／静的ファイル／分離テンプレート／Web リソース（ADR25）](security/web-resources-mvc-pages.md)、[4 層分離 AI Agent／ツール／Workspace／マルチ組織 MCP（`4950001`–`4950003`）](ai/index.md)、`persistence/ent` サブモジュール、および `modules/identity` 大文字小文字区別ユーザー名ポリシー（`4930002`）・原子的ログイン Session／Refresh・`modules/accountimport`・委任 API Key 上限監査・HTTP Quiesce 503／`BeforeCancel` を提供します。
+- **v0.9.1 モジュール取得修正と実 `go get` CI ゲート（`v0.9.0` を `retract`・置換）**：Go モジュール zip 生成で許可されない読点（`、`）を含んでいた `design/` 配下 2 ファイルを改名して `go get @v0.9.0` が失敗する不具合を修正し、ルートおよび全 8 公開サブモジュールで `retract v0.9.0` を宣言するとともに、CI・pre-push・リリースワークフローに実際の `go get` によるエンドツーエンド検証ゲートを追加しました（新規依存・新規 DB マイグレーションなし。[アップグレードガイド](reference/upgrading.md)を参照）。
 - **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 
 ---

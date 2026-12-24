@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 
+import check_go_get
 import check_release_versions
 import contracts
 import test_runner
@@ -362,6 +363,7 @@ def run_static_contracts() -> None:
     _run_step("release_manifest.py --check", [sys.executable, "scripts/release_manifest.py", "--check"])
     _run_step("template_bundle.py --check", [sys.executable, "scripts/template_bundle.py", "--check"])
     _run_step("check_release_versions.py", [sys.executable, "scripts/check_release_versions.py"])
+    _run_step("check_go_get.py", [sys.executable, "scripts/check_go_get.py"])
     _run_step("test_quality_gate.py --check-static", [sys.executable, "scripts/test_quality_gate.py", "--check-static"])
 
 
@@ -980,6 +982,25 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                     f"{[s.expected_tag(tag_name) for s in discovered]}",
                     file=sys.stderr,
                 )
+            try:
+                root_mod_text = check_release_versions._read_repo_file("go.mod", root=root, rev=target_commit)
+                root_mod_path, _ = check_release_versions.parse_go_mod(root_mod_text, source="go.mod")
+            except (ValueError, RuntimeError, OSError):
+                root_mod_path = ""
+            if root_mod_path.startswith(("github.com/", "bitbucket.org/")):
+                try:
+                    check_go_get.verify_go_get(
+                        root=root,
+                        rev=target_commit,
+                        version=tag_name,
+                        verify_packages=False,
+                    )
+                except (RuntimeError, ValueError, OSError) as exc:
+                    print(
+                        f"[BLOCKED] Pre-push guard rejected {remote_ref}: real `go get` verification failed at {target_commit[:7]}:\n{exc}",
+                        file=sys.stderr,
+                    )
+                    return 1
         elif is_submod_release_tag:
             sub_errors = check_release_versions.check_submodule_tag_push(
                 tag_name,

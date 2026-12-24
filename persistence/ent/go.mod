@@ -4,11 +4,13 @@ go 1.27.0
 
 toolchain go1.27.4
 
+retract v0.9.0 // Retracted due to invalid character in design document filenames breaking module zip creation; superseded by v0.9.1.
+
 require (
 	entgo.io/ent v0.14.6
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.12.0
-	github.com/pangolin-framework/pangolin v0.9.0
+	github.com/pangolin-framework/pangolin v0.9.1
 )
 
 require (

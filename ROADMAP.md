@@ -202,9 +202,9 @@
 
 ---
 
-## `v0.9.0` — 巢狀 UOW、選配 OIDC Server、Middleware／Options、Web 資源與 AI／MCP 堆疊
+## `v0.9.0`／`v0.9.1` — 巢狀 UOW、選配 OIDC Server、Middleware／Options、Web 資源與 AI／MCP 堆疊
 
-**主題**：在維持核心 `go.mod` 零新增第三方依賴的前提下，補齊交易內局部復原與不可變 Domain 值物件（ADR22）、選配 Headless OIDC Server 子模組（ADR23）、選配 `kernel/options` 與 HTTP Middleware 組裝（ADR24）、選配 MVC／Pages／隔離模板與模組 Web 資源（ADR25）、四層隔離 AI Agent／工具治理／Workspace／多組織單一安裝 MCP 堆疊（ADR26）、`persistence/ent` 子模組及多項下游實務強化。
+**主題**：在維持核心 `go.mod` 零新增第三方依賴的前提下，補齊交易內局部復原與不可變 Domain 值物件（ADR22）、選配 Headless OIDC Server 子模組（ADR23）、選配 `kernel/options` 與 HTTP Middleware 組裝（ADR24）、選配 MVC／Pages／隔離模板與模組 Web 資源（ADR25）、四層隔離 AI Agent／工具治理／Workspace／多組織單一安裝 MCP 堆疊（ADR26）、`persistence/ent` 子模組及多項下游實務強化（`v0.9.1` 修正 `design/` 檔名非 `unicode.IsLetter` 字元導致之 `go get` 打包失敗、撤回 `v0.9.0` 並補上 CI 真實 `go get` 查驗）。
 
 | 項目 | 目標內容 | 實作策略（自建 / 採用套件） | 狀態 |
 |---|---|---|---|

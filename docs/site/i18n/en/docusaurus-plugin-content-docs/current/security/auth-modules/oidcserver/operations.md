@@ -5,7 +5,7 @@ description: Configure claims, external sign-in, MCP, DCR and multiple nodes.
 ---
 
 :::tip[New in v0.9.0]
-This guide targets **v0.9.0**. Install the OIDC Server Go sub-module via `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0`.
+This guide targets **v0.9.1**. Install the OIDC Server Go sub-module via `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1`.
 :::
 
 ## SSO, logout and claims

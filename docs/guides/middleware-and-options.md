@@ -1,6 +1,6 @@
 # Middleware 與 Options 使用指南
 
-本指南說明 panGOlin v0.9.0 新增的兩項純選配組裝能力：`transport/http` 原生中介鏈（含 DI 綁定）與 `kernel/options` Root 強型別啟動設定。15 個既有模組維持零強制遷移，預設不掛載任何中介或安全標頭。
+本指南說明 panGOlin v0.9 新增的兩項純選配組裝能力：`transport/http` 原生中介鏈（含 DI 綁定）與 `kernel/options` Root 強型別啟動設定。15 個既有模組維持零強制遷移，預設不掛載任何中介或安全標頭。
 
 ## 1. HTTP Middleware 組裝與順序規則
 
