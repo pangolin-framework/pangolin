@@ -1,0 +1,39 @@
+package books
+
+import (
+	pangolinapp "github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	"github.com/pangolin-framework/pangolin/persistence/idempotency"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"{{MODULE}}/foundation"
+	"{{MODULE}}/modules/books/application"
+	"{{MODULE}}/modules/books/contracts"
+	"{{MODULE}}/modules/books/infrastructure"
+)
+
+// Module implements the starter bookstore domain under modules/books.
+// It exports only the public contracts.Service boundary and keeps its
+// repository and persistence adapters strictly module-private.
+type Module struct{}
+
+func (m *Module) ModuleMetadata() module.Metadata {
+	return module.Metadata{Name: "books", Version: "0.1.0", RequiredScopeKinds: foundation.ScopeKinds()}
+}
+
+func (m *Module) DependsOn() []module.Ref {
+	return []module.Ref{module.Of[foundation.Module]()}
+}
+
+func newRunner(units uow.UnitOfWorkManager, scopes foundation.ScopeAccess, idem *idempotency.Store) (*pangolinapp.Runner, error) {
+	return pangolinapp.NewRunner(units, scopes, idem)
+}
+
+func (m *Module) Configure(b module.RootBuilder) error {
+	return module.Register(b.Services()).
+		Singleton(infrastructure.NewRepository, module.As(module.Contract[application.Repository]())).
+		Singleton(infrastructure.NewBookEffects, module.As(module.Contract[application.Effects]())).
+		Singleton(newRunner).
+		Singleton(application.NewBooks, module.As(module.Contract[contracts.Service]())).
+		Export(module.Contract[contracts.Service]()).
+		Err()
+}

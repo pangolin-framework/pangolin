@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 
 	pangolinapp "github.com/pangolin-framework/pangolin/application"
-	"{{MODULE}}/internal/domain"
+	"{{MODULE}}/modules/books/contracts"
+	"{{MODULE}}/modules/books/domain"
 )
 
 type Repository interface {
@@ -23,7 +24,13 @@ type Books struct {
 	Effects    Effects
 }
 
-func (s Books) Create(ctx context.Context, b domain.Book, key string) (domain.Book, error) {
+var _ contracts.Service = (*Books)(nil)
+
+func NewBooks(repo Repository, runner *pangolinapp.Runner, effects Effects) *Books {
+	return &Books{Repository: repo, Runner: runner, Effects: effects}
+}
+
+func (s *Books) Create(ctx context.Context, b domain.Book, key string) (domain.Book, error) {
 	if err := b.Validate(); err != nil {
 		return domain.Book{}, err
 	}
@@ -47,7 +54,7 @@ func (s Books) Create(ctx context.Context, b domain.Book, key string) (domain.Bo
 	})
 }
 
-func (s Books) Get(ctx context.Context, id string) (domain.Book, error) {
+func (s *Books) Get(ctx context.Context, id string) (domain.Book, error) {
 	return pangolinapp.RunQuery(ctx, s.Runner, pangolinapp.QuerySpec{
 		Permission: "books.read",
 	}, func(c context.Context) (domain.Book, error) {

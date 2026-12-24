@@ -132,6 +132,19 @@ func WithEntry(fn func(context.Context) error) EndpointOption {
 	}
 }
 
+// WithPublicEntry declares an intentional non-permission entry policy (such as
+// a public or custom-guarded endpoint) with a required non-empty reason so
+// static authorization checks distinguish deliberate choices from omissions.
+func WithPublicEntry(reason string, fn func(context.Context) error) EndpointOption {
+	return func(o *endpointOptions) error {
+		if strings.TrimSpace(reason) == "" || fn == nil {
+			return uow.ErrOptionsInvalid
+		}
+		o.entry = fn
+		return nil
+	}
+}
+
 // WithStatus overrides the default 200 OK success HTTP status code (must be 2xx).
 func WithStatus(code int) EndpointOption {
 	return func(o *endpointOptions) error {

@@ -1,6 +1,7 @@
 module.exports = {manual: [
   'intro',
   {type: 'category', label: '開始使用', collapsed: false, items: [
+    'getting-started/capability-catalog',
     'getting-started/installation',
     'getting-started/quickstart',
     'concepts/architecture',

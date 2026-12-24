@@ -89,8 +89,8 @@ func TestP3DefaultSkeletonAndCRUDUnsupported(t *testing.T) {
 		t.Fatalf("default skeleton user-module import is not aliased:\n%s", ordersRaw)
 	}
 
-	if code, out := invoke(t, dir, "module", "add", "customers", "--preset", "crud"); code == 0 || !strings.Contains(out, "unsupported preset") || !strings.Contains(out, "crud") {
-		t.Fatalf("crud must be explicitly unsupported, got code=%d out=%s", code, out)
+	if code, out := invoke(t, dir, "module", "add", "customers", "--preset", "fancy"); code == 0 || !strings.Contains(out, "unsupported preset") || !strings.Contains(out, "fancy") {
+		t.Fatalf("unknown preset must be explicitly unsupported, got code=%d out=%s", code, out)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "modules", "customers")); !os.IsNotExist(err) {
 		t.Fatal("unsupported preset left a module directory")

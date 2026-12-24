@@ -1,0 +1,33 @@
+package contracts
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"unicode/utf8"
+)
+
+// Book is the public DTO/value contract exposed by the books module.
+type Book struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+// ErrInvalid reports malformed book fields.
+var ErrInvalid = errors.New("VALIDATION_FAILED")
+
+// Validate checks domain invariants on Book fields.
+func (b Book) Validate() error {
+	if strings.TrimSpace(b.ID) == "" || utf8.RuneCountInString(b.ID) > 128 ||
+		strings.TrimSpace(b.Title) == "" || utf8.RuneCountInString(b.Title) > 300 ||
+		strings.ContainsRune(b.ID, 0) || strings.ContainsRune(b.Title, 0) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// Service is the public application contract exported by modules/books.
+type Service interface {
+	Create(ctx context.Context, b Book, idempotencyKey string) (Book, error)
+	Get(ctx context.Context, id string) (Book, error)
+}

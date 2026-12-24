@@ -1,101 +1,101 @@
 // Package foundation is the platform module of this generated application:
 // it owns every database and event resource, publishes the public framework
-// contracts ordinary modules inject exactly by type, and hands every cleanup
-// to the DI container, which releases them once after the root graph
-// validated and every factory succeeded. User modules depend on Module by
-// Type; the profile module swaps profile implementations only under
-// contracts owned by this module, so the contract owner never changes.
+// contracts ordinary modules inject exactly by type, wires a real
+// security/policy Registry + GrantAuthorizer, and hands every cleanup to the
+// DI container.
 package foundation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	eventpg "github.com/pangolin-framework/pangolin/events/postgres"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	"github.com/pangolin-framework/pangolin/security/identity"
+	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenantpg "github.com/pangolin-framework/pangolin/tenancy/postgres"
-	"{{MODULE}}/internal/infrastructure"
 )
 
-// Module acquires every platform resource. Its Type is the single direct
-// dependency of the profile composition and of user modules that inject
-// framework services; nothing here can fail or acquire a resource before the
-// whole root graph validated, because factories only run during seal.
+const defaultPostgresRLSMode = "{{POSTGRES_RLS_MODE}}"
+
+// PostgresRLSMode resolves the configured PostgreSQL RLS posture
+// (enforced | app_only) from PANGOLIN_POSTGRES_RLS_MODE or the project default.
+func PostgresRLSMode() dbport.RLSMode {
+	raw := os.Getenv("PANGOLIN_POSTGRES_RLS_MODE")
+	if raw == "" {
+		raw = defaultPostgresRLSMode
+	}
+	mode, err := dbport.ParseRLSMode(raw)
+	if err != nil {
+		return dbport.RLSEnforced
+	}
+	return mode
+}
+
+// EventEffects publishes reliable Outbox integration events bound to the active UOW.
+type EventEffects struct {
+	Publisher *outbox.Publisher
+	Manager   uow.UnitOfWorkManager
+}
+
+func (e EventEffects) Operation(ctx context.Context) (string, error) {
+	s, ok := uow.Current(ctx)
+	if !ok {
+		return "", uow.ErrRequired
+	}
+	return s.ID(), nil
+}
+
+func (e EventEffects) Event(ctx context.Context, eventType string, payload json.RawMessage) error {
+	return e.Publisher.ForProducer("bookstore").PublishJSON(ctx, eventType, 1, payload)
+}
+
+// Module acquires every platform resource.
 type Module struct{}
 
 func (m *Module) ModuleMetadata() module.Metadata {
 	return module.Metadata{Name: "foundation", Version: "0.1.0"}
 }
 
-// Public framework contracts. Ordinary modules inject them exactly by type
-// in their constructors; pools are only reachable through the typed handles
-// below and stay platform-internal to profile composition, not to business
-// modules, which read and write exclusively through the unit-of-work
-// contract.
 var (
-	// UnitOfWork is the transaction contract: operations open, complete and
-	// scope every database access.
-	UnitOfWork = module.Contract[uow.UnitOfWorkManager]()
-	// Scopes binds and authorizes the tenant/owner context of an operation.
-	Scopes = module.Contract[ScopeAccess]()
-	// Effects publishes outbound events under the active operation.
-	Effects = module.Service[infrastructure.Effects]()
-	// Publisher is the reliable outbox publisher.
-	Publisher = module.Service[*outbox.Publisher]()
-	// Idempotency stores command idempotency keys next to the results.
-	Idempotency = module.Service[*idempotency.Store]()
-	// Tenants resolves tenant principals.
-	Tenants = module.Service[*tenancy.Resolver]()
-	// Validator authenticates bearer credentials.
-	Validator = module.Service[*authn.Validator]()
-)
-
-// DB is the typed handle of the application database pool.
-type DB struct{ Pool *pgxpool.Pool }
-
-// AuthorityDB is the typed handle of the security/event database pool. Both
-// handles exist because two pools share one Go type; typed injection must
-// name a specific database. Direct SQL through them is platform composition;
-// ordinary modules read and write exclusively through UnitOfWork.
-type AuthorityDB struct{ Pool *pgxpool.Pool }
-
-var (
+	UnitOfWork          = module.Contract[uow.UnitOfWorkManager]()
+	Scopes              = module.Contract[ScopeAccess]()
+	Effects             = module.Service[EventEffects]()
+	Publisher           = module.Service[*outbox.Publisher]()
+	Idempotency         = module.Service[*idempotency.Store]()
+	Tenants             = module.Service[*tenancy.Resolver]()
+	Validator           = module.Service[*authn.Validator]()
 	ApplicationDatabase = module.Service[DB]()
 	AuthorityDatabase   = module.Service[AuthorityDB]()
+	OptionalHandler     = di.NewKey[http.Handler]("app.optional-handler")
 )
 
-// OptionalHandler carries the optional profile control-plane surface; the
-// tenant-only profile keeps the Unmounted stand-in, the organization-enabled
-// profile replaces it under this same exported identity.
-var OptionalHandler = di.NewKey[http.Handler]("app.optional-handler")
+type DB struct{ Pool *pgxpool.Pool }
 
-// Unmounted is the stand-in value proving no profile handler is mounted: the
-// DI container rejects nil service values, so the HTTP assembly compares the
-// resolved control-plane handler against this concrete type instead.
+type AuthorityDB struct{ Pool *pgxpool.Pool }
+
 type Unmounted struct{}
 
 func (Unmounted) ServeHTTP(http.ResponseWriter, *http.Request) {}
 
-// ScopeAccess is the scope capability user modules inject: binding,
-// authorization and inspection of the current operation context. The
-// framework registry realizes it; profiles may replace the implementation
-// through this contract but never change its owner.
 type ScopeAccess interface {
 	Bind(context.Context, scope.ScopeRef) (context.Context, error)
 	Authorize(context.Context, string) error
@@ -103,16 +103,8 @@ type ScopeAccess interface {
 	Admit(context.Context, scope.ScopeBinding) (scope.ScopeBinding, error)
 }
 
-// ApplicationRegistry is the canonical concrete identity of the realized
-// scope registry: user modules inject it exactly by type, and the contract
-// interface and this service keep pointing at the same instance.
 func ApplicationRegistry() di.Token { return module.Service[*scope.Registry]() }
 
-// Profile is the profile composition module: its Type is declared by the app
-// root, and Configure runs the per-profile swap inside the graph. Profile
-// implementations replace contributions only under contracts owned by
-// Module, so replacing implementations re-points the dependency without
-// changing the contract owner; the per-profile file defines composeProfile.
 type Profile struct{}
 
 func (Profile) ModuleMetadata() module.Metadata {
@@ -122,11 +114,6 @@ func (Profile) ModuleMetadata() module.Metadata {
 func (Profile) DependsOn() []module.Ref { return []module.Ref{module.Of[Module]()} }
 
 func (Profile) Configure(b module.RootBuilder) error {
-	// The startup scope-kind check resolves this stable framework token from
-	// the raw container; it always serves the realized registry instance.
-	// The alias provider lives on the profile module: a foundation-owned
-	// *scope.Registry entry would be counted as a second owner-local
-	// implementation of the Scopes contract at seal.
 	if err := b.Provide(di.Provider{Key: scope.RegistryKey, Lifetime: di.Singleton, DependsOn: []di.Token{ApplicationRegistry()}, Factory: func(ctx context.Context, resolve di.Resolver) (any, di.Cleanup, error) {
 		registry, err := module.Resolve[*scope.Registry](ctx, resolve)
 		if err != nil {
@@ -139,10 +126,6 @@ func (Profile) Configure(b module.RootBuilder) error {
 	return composeProfile(b)
 }
 
-// WorkUnits adapts the composed unit-of-work manager to the public contract.
-// The manager concrete type is not exported by persistence/uow, so the
-// typed constructor contribution requires this contributor value; users still
-// inject the uow.UnitOfWorkManager contract parameter, not this type.
 type WorkUnits struct{ uow.UnitOfWorkManager }
 
 func (m *Module) Configure(b module.RootBuilder) error {
@@ -159,8 +142,6 @@ func (m *Module) Configure(b module.RootBuilder) error {
 		Err(); err != nil {
 		return err
 	}
-	// The optional control-plane surface starts as the Unmounted stand-in;
-	// profiles replace this provider under the same exported identity.
 	if err := b.Provide(di.Provider{Key: OptionalHandler, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) {
 		return Unmounted{}, nil, nil
 	}}); err != nil {
@@ -210,9 +191,6 @@ func newValidator() *authn.Validator {
 	return authn.NewValidator(os.Getenv("PANGOLIN_ISSUER"), "pangolin-bookstore", os.Getenv("PANGOLIN_JWKS_URL"), &http.Client{Timeout: 2 * time.Second})
 }
 
-// newEventPublisher owns the bounded event store and the schema registry:
-// both are event resources, so the publisher is their single composition
-// point. The schema set is the app baseline plus the profile additions.
 func newEventPublisher(db AuthorityDB) (*outbox.Publisher, error) {
 	eventStore, err := eventpg.NewBoundedStore(db.Pool, outbox.Policy{Lease: 30 * time.Second, SendTimeout: 5 * time.Second, RetryInitial: 250 * time.Millisecond, RetryMax: 30 * time.Second, MaxAttempts: 8}, eventpg.Capacity{Outbox: 100000, Inbox: 100000})
 	if err != nil {
@@ -241,11 +219,6 @@ func newEventPublisher(db AuthorityDB) (*outbox.Publisher, error) {
 	return outbox.NewPublisherWithAdmission(serializer, eventStore, check)
 }
 
-// newWorkUnits composes the unit-of-work manager over the APPLICATION
-// database handle: business tables are granted to the application role, so
-// business UOWs read and write through DB; the authority pool stays limited
-// to tenant/event/scope metadata. Keep the handle typed (DB, not AuthorityDB)
-// so a swap cannot silently route business SQL through the worker role.
 func positiveEnv(key string, fallback int) (int, error) {
 	raw, ok := os.LookupEnv(key)
 	if !ok {
@@ -267,56 +240,128 @@ func newWorkUnits(db DB, publisher *outbox.Publisher) (WorkUnits, error) {
 	if err != nil {
 		return WorkUnits{}, err
 	}
-	manager, err := uow.NewManager(&eventpg.Resource{Base: &postgres.Resource{Pool: db.Pool}, Publisher: publisher}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, MaxNestedDepth: depth, MaxNestedCount: count})
+	manager, err := uow.NewManager(&eventpg.Resource{Base: &postgres.Resource{Pool: db.Pool, RLSMode: PostgresRLSMode()}, Publisher: publisher}, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: time.Second, MaxRequiresNewDepth: 4, MaxNestedDepth: depth, MaxNestedCount: count})
 	if err != nil {
 		return WorkUnits{}, err
 	}
 	return WorkUnits{UnitOfWorkManager: manager}, nil
 }
 
-// newIdempotencyStore builds the command idempotency store with the shared
-// bounded configuration; the injected callback authorizes every pending and
-// replayed operation and fails closed.
 func newIdempotencyStore(authorize func(context.Context, string) error) (*idempotency.Store, error) {
 	copyBytes := func(b []byte) ([]byte, error) { return append([]byte(nil), b...), nil }
 	return idempotency.New(idempotency.Config{MaxKeyBytes: 128, MaxBodyBytes: 1 << 20, RetryWindow: 24 * time.Hour, Retention: 168 * time.Hour, Protect: copyBytes, Unprotect: copyBytes}, authorize)
 }
 
-// newIdempotency authorizes pending commands and replays through the
-// realized scope registry: the Scopes contract resolves the exact registry
-// instance the HTTP entry surface and the business stores use, so replay
-// revocation is honored without a second authorization surface.
 func newIdempotency(scopes ScopeAccess) (*idempotency.Store, error) {
 	return newIdempotencyStore(scopes.Authorize)
 }
 
-func newEffects(publisher *outbox.Publisher, units uow.UnitOfWorkManager) (infrastructure.Effects, error) {
-	return infrastructure.Effects{Publisher: publisher, Manager: units}, nil
+func newEffects(publisher *outbox.Publisher, units uow.UnitOfWorkManager) (EventEffects, error) {
+	return EventEffects{Publisher: publisher, Manager: units}, nil
 }
 
-// permission is the baseline deny-by-default application policy; profiles
-// realize their scope registry with it and may layer organization policy on
-// top inside their own implementation.
-func permission(_ context.Context, b scope.ScopeBinding, action string) error {
-	if b.Principal.ID != "alice" {
-		return scope.ErrDenied
+var baselinePermissions = []policy.PermissionDefinition{
+	{Code: "books.read", Group: "books", DisplayName: "Read books"},
+	{Code: "books.write", Group: "books", DisplayName: "Create or update books"},
+	{Code: "tenant.enterprise.create", Group: "tenancy", DisplayName: "Create enterprise"},
+	{Code: "tenant.organization.create", Group: "tenancy", DisplayName: "Create organization"},
+	{Code: "tenant.scope.recover", Group: "tenancy", DisplayName: "Recover scope"},
+	{Code: "organization.create", Group: "organization", DisplayName: "Create organization"},
+	{Code: "organization.directory", Group: "organization", DisplayName: "Read organization directory"},
+}
+
+var (
+	extraPermsMu sync.Mutex
+	extraPerms   []policy.PermissionDefinition
+)
+
+// RegisterModulePermissions registers additional module PermissionDefinitions
+// so foundation.RegisteredPermissionRegistry and archguard include them.
+func RegisterModulePermissions(defs ...policy.PermissionDefinition) {
+	extraPermsMu.Lock()
+	defer extraPermsMu.Unlock()
+	extraPerms = append(extraPerms, defs...)
+}
+
+// RegisteredPermissionRegistry builds the sealed application permission registry.
+func RegisteredPermissionRegistry() (*policy.Registry, error) {
+	b := policy.NewDefinitionBuilder()
+	if err := policy.RegisterManagementPermissions(b); err != nil {
+		return nil, err
 	}
-	switch action {
-	case "books.read", "books.write", "tenant.enterprise.create", "tenant.organization.create", "organization.create", "organization.directory", "tenant.scope.recover":
+	for _, def := range baselinePermissions {
+		b.Add(def)
+	}
+	extraPermsMu.Lock()
+	extras := append([]policy.PermissionDefinition(nil), extraPerms...)
+	extraPermsMu.Unlock()
+	for _, def := range extras {
+		b.Add(def)
+	}
+	return b.Build()
+}
+
+// RegisteredPermissionCodes returns all registered permission codes for archguard.
+func RegisteredPermissionCodes() []string {
+	reg, err := RegisteredPermissionRegistry()
+	if err != nil {
 		return nil
 	}
-	return scope.ErrDenied
+	return reg.Codes()
 }
 
-// newScopes is the default scope registry: tenant owner binding and the
-// baseline permission policy. Profile implementations replace this
-// contribution through the Scopes contract while the owner stays this module.
+func newPolicyStore() (*policy.MemoryGrantStore, *policy.GrantAuthorizer, error) {
+	reg, err := RegisteredPermissionRegistry()
+	if err != nil {
+		return nil, nil, err
+	}
+	store := policy.NewMemoryGrantStore()
+	if err := seedDemoTenantGrants(store); err != nil {
+		return nil, nil, err
+	}
+	return store, &policy.GrantAuthorizer{Store: store, Registry: reg}, nil
+}
+
+func seedDemoTenantGrants(store *policy.MemoryGrantStore) error {
+	ctx := context.Background()
+	principal := policy.PrincipalKey(scope.PrincipalRef{Kind: "user", ID: "alice"})
+	codes := []string{
+		"books.read",
+		"books.write",
+		"tenant.enterprise.create",
+		"tenant.organization.create",
+		"tenant.scope.recover",
+		"organization.create",
+		"organization.directory",
+	}
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		ref := scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant}
+		for _, code := range codes {
+			if err := store.SetGrant(ctx, policy.Grant{
+				Scope:       ref,
+				Provider:    policy.ProviderUser,
+				ProviderKey: principal,
+				Permission:  code,
+				Decision:    policy.Allow,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func newScopes(db AuthorityDB) (*scope.Registry, error) {
-	return scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: db.Pool}, Permission: permission})
+	_, authz, err := newPolicyStore()
+	if err != nil {
+		return nil, err
+	}
+	perm := func(ctx context.Context, b scope.ScopeBinding, action string) error {
+		return authz.AuthorizePrincipal(ctx, b.Ref, b.Principal, action)
+	}
+	return scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: db.Pool}, Permission: perm})
 }
 
-// baseSchemas is the bookstore wire schema baseline; the per-profile file
-// defines profileSchemas with this baseline plus its own event types.
 func baseSchemas() []distributed.Schema {
 	return []distributed.Schema{{Type: "bookstore.book.created", Version: 1, Required: []string{"id", "title"}}}
 }

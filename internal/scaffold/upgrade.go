@@ -270,6 +270,13 @@ func (c CLI) readLocalFramework() (map[string][]byte, error) {
 }
 
 func embeddedProjectFiles(name, profile string, realtime bool) (map[string][]byte, error) {
+	return embeddedProjectFilesWithRLS(name, profile, realtime, "enforced")
+}
+
+func embeddedProjectFilesWithRLS(name, profile string, realtime bool, rlsMode string) (map[string][]byte, error) {
+	if rlsMode == "" {
+		rlsMode = "enforced"
+	}
 	files := map[string][]byte{}
 	err := fs.WalkDir(assets, "assets", func(assetPath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -309,6 +316,7 @@ func embeddedProjectFiles(name, profile string, realtime bool) (map[string][]byt
 		if group != "runtime" {
 			content := strings.ReplaceAll(string(raw), "{{MODULE}}", "example.com/"+name)
 			content = strings.ReplaceAll(content, "{{VERSION}}", Version)
+			content = strings.ReplaceAll(content, "{{POSTGRES_RLS_MODE}}", rlsMode)
 			if destination == "compose.yaml" {
 				var reader string
 				if profile == "organization-enabled" {

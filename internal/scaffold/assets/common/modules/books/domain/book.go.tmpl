@@ -1,0 +1,9 @@
+package domain
+
+import "{{MODULE}}/modules/books/contracts"
+
+// Book aliases the module's public Book value contract inside domain.
+type Book = contracts.Book
+
+// ErrInvalid aliases the canonical validation error.
+var ErrInvalid = contracts.ErrInvalid

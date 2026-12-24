@@ -4,8 +4,8 @@ CREATE TABLE bookstore.profile(name text PRIMARY KEY CHECK(name='tenant-only'));
 INSERT INTO bookstore.profile VALUES('tenant-only');
 GRANT SELECT ON bookstore.profile TO pangolin_app;
 CREATE TABLE bookstore.books(
- tenant_id text NOT NULL,scope_kind text NOT NULL CHECK(scope_kind='tenant'),scope_id text NOT NULL,
- id text NOT NULL,title text NOT NULL,PRIMARY KEY(tenant_id,scope_kind,scope_id,id),CHECK(scope_id=tenant_id),
+ tenant_id text NOT NULL,scope_kind text NOT NULL,scope_id text NOT NULL,
+ id text NOT NULL,title text NOT NULL,PRIMARY KEY(tenant_id,scope_kind,scope_id,id),
  FOREIGN KEY(tenant_id,scope_kind,scope_id) REFERENCES pangolin.resource_scopes(tenant_id,scope_kind,scope_id)
 );
 ALTER TABLE bookstore.books ENABLE ROW LEVEL SECURITY;

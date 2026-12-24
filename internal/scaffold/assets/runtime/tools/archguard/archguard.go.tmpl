@@ -101,6 +101,28 @@ type Config struct {
 	// EnforceTestClockDiscipline scans *_test.go files for raw wall-clock waits
 	// (time.Sleep) unless annotated with //archguard:allow-test-wait reason=...
 	EnforceTestClockDiscipline bool
+	// EnforceAppArchitecture enables application-level AI iron-cage rules:
+	// APP_NO_SHADOW_PACKAGES, APP_ENTRYPOINT_INTEGRITY,
+	// HTTP_NO_UNBOUNDED_MUX_OR_SERVE, GOMOD_NO_COMPETING_STACK,
+	// AUTHZ_NO_RBAC_BYPASS, and AUTHZ_ENDPOINT_REQUIRES_POLICY.
+	EnforceAppArchitecture bool
+	// AllowedAppDirs lists top-level/prefix directories allowed when
+	// EnforceAppArchitecture is true. Defaults to DefaultAllowedAppDirs().
+	AllowedAppDirs []string
+	// AllowedExternalModules permits specific go.mod module prefixes otherwise
+	// blocked by GOMOD_NO_COMPETING_STACK.
+	AllowedExternalModules []string
+	// EnforceZeroEscapeBudget locks unapproved //archguard:allow-* directives to 0.
+	EnforceZeroEscapeBudget bool
+	// MaxEscapeDirectives caps unapproved //archguard:allow-* directives when
+	// EnforceZeroEscapeBudget is false.
+	MaxEscapeDirectives int
+	// AllowedDirectives maps slash-normalized relative file paths to approved
+	// //archguard:allow-* directive tokens excluded from DIRECTIVE_BUDGET_LOCK.
+	AllowedDirectives map[string][]string
+	// AuthzControlPlaneDirs lists path prefixes exempt from AUTHZ_NO_RBAC_BYPASS
+	// (defaults to DefaultAuthzControlPlaneDirs()).
+	AuthzControlPlaneDirs []string
 }
 
 // DefaultAllowRawSQLDirs returns standard infrastructure paths allowed to
@@ -192,7 +214,8 @@ func Check(cfg Config) ([]Violation, error) {
 			return nil
 		}
 		isTestFile := strings.HasSuffix(d.Name(), "_test.go")
-		if isTestFile && !cfg.EnforceTestClockDiscipline {
+		needTests := cfg.EnforceTestClockDiscipline || cfg.EnforceZeroEscapeBudget || cfg.MaxEscapeDirectives > 0 || len(cfg.AllowedDirectives) > 0
+		if isTestFile && !needTests {
 			return nil
 		}
 
@@ -301,6 +324,12 @@ func Check(cfg Config) ([]Violation, error) {
 			modRoots = []string{"modules"}
 		}
 		checkModuleContracts(fset, byDir, dirOrder, modulePath, modRoots, &violations)
+	}
+	if cfg.EnforceAppArchitecture {
+		checkAppArchitecture(fset, cfg, byDir, dirOrder, modulePath, &violations)
+	}
+	if cfg.EnforceZeroEscapeBudget || cfg.MaxEscapeDirectives > 0 || len(cfg.AllowedDirectives) > 0 {
+		checkDirectiveBudget(fset, cfg, byDir, dirOrder, testFiles, &violations)
 	}
 	return violations, nil
 }
