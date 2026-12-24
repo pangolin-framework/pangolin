@@ -184,3 +184,37 @@ func TestVersionedRouterFullModes(t *testing.T) {
 		t.Fatalf("unexpected query OpenAPI param: %+v", qParams)
 	}
 }
+
+func FuzzVersionedRouterDispatch(f *testing.F) {
+	f.Add("v1", "v1")
+	f.Add("v1", "v2")
+	f.Add("", "v99")
+	f.Add("v2", "")
+	r, err := phttp.NewVersionedRouterWithConfig(phttp.VersionRouterConfig{
+		Locations:   []phttp.VersionLocation{phttp.VersionLocationPath, phttp.VersionLocationQuery, phttp.VersionLocationHeader},
+		Unspecified: phttp.UnspecifiedReject,
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	v1, _ := r.Group(phttp.APIVersion{Name: "v1"})
+	v2, _ := r.Group(phttp.APIVersion{Name: "v2"})
+	_ = v1.Handle(http.MethodGet, "/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	_ = v2.Handle(http.MethodGet, "/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	f.Fuzz(func(t *testing.T, qVer, hVer string) {
+		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+		if qVer != "" {
+			q := req.URL.Query()
+			q.Set("api-version", qVer)
+			req.URL.RawQuery = q.Encode()
+		}
+		if hVer != "" {
+			req.Header.Set("X-API-Version", hVer)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK && rec.Code != http.StatusBadRequest {
+			t.Fatalf("unexpected status %d for q=%q h=%q", rec.Code, qVer, hVer)
+		}
+	})
+}

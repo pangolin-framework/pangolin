@@ -120,3 +120,35 @@ func TestPresetCRUDGeneratesBuildableTestedCompliantModule(t *testing.T) {
 		})
 	}
 }
+
+func TestUpgradeRuntimeSyncsAIGuardrailFiles(t *testing.T) {
+	dir := create(t, false)
+	// Remove two AI rule files and stale-edit AGENTS.md.
+	if err := os.Remove(filepath.Join(dir, "CLAUDE.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, ".cursor", "rules", "pangolin.mdc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := invoke(t, dir, "upgrade", "runtime"); code != 0 {
+		t.Fatalf("upgrade runtime failed (%d): %s", code, out)
+	}
+	for _, rel := range []string{
+		"AGENTS.md",
+		"CLAUDE.md",
+		".github/copilot-instructions.md",
+		".cursor/rules/pangolin.mdc",
+		".githooks/pre-commit",
+	} {
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("expected synced file %s: %v", rel, err)
+		}
+		if len(raw) == 0 || string(raw) == "stale" {
+			t.Fatalf("file %s was not refreshed: %q", rel, string(raw))
+		}
+	}
+}

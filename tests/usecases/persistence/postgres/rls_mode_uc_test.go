@@ -11,6 +11,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pangolin-framework/pangolin/internal/scaffold"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
@@ -429,6 +433,64 @@ func TestUC_PGRLS_04_ReconcileRLSBidirectionalUpgrade(t *testing.T) {
 		}
 		if totalRows != 2 {
 			t.Fatalf("expected 2 preserved rows after bidirectional reconcile, got %d", totalRows)
+		}
+	})
+}
+
+func TestUC_PGRLS_05_CLIScaffoldAppOnlyInterop(t *testing.T) {
+	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
+		sfx := randomHexSuffix(t)
+		roleName := "pg_cli_owner_" + sfx
+		dbName := "pg_cli_apponly_" + sfx
+		password := "cli-owner-pw-" + sfx
+
+		ctx := t.Context()
+		if _, err := env.AdminDB.ExecContext(ctx, fmt.Sprintf(
+			`CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEROLE NOBYPASSRLS`,
+			roleName, password,
+		)); err != nil {
+			t.Fatalf("create single owner role: %v", err)
+		}
+		if _, err := env.AdminDB.ExecContext(ctx, fmt.Sprintf(
+			`CREATE DATABASE %s OWNER %s`, dbName, roleName,
+		)); err != nil {
+			_, _ = env.AdminDB.ExecContext(ctx, `DROP ROLE IF EXISTS `+roleName)
+			t.Fatalf("create isolated db: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.AdminDB.ExecContext(context.Background(), fmt.Sprintf(`DROP DATABASE IF EXISTS %s WITH (FORCE)`, dbName))
+			_, _ = env.AdminDB.ExecContext(context.Background(), `DROP ROLE IF EXISTS `+roleName)
+		})
+
+		root := t.TempDir()
+		var out, errBuf bytes.Buffer
+		rootCLI := scaffold.CLI{Dir: root, Out: &out, Err: &errBuf}
+		if code := rootCLI.Run(ctx, []string{"new", "myapp", "--postgres-rls=app_only"}); code != 0 {
+			t.Fatalf("pangolin new app_only failed (%d): %s %s", code, out.String(), errBuf.String())
+		}
+		appDir := filepath.Join(root, "myapp")
+		appCLI := scaffold.CLI{Dir: appDir, Out: &out, Err: &errBuf}
+		if code := appCLI.Run(ctx, []string{"module", "add", "orders", "--preset", "crud", "--depends", "persistence,authorization"}); code != 0 {
+			t.Fatalf("pangolin module add --preset crud failed (%d): %s %s", code, out.String(), errBuf.String())
+		}
+		if code := appCLI.Run(ctx, []string{"check"}); code != 0 {
+			t.Fatalf("pangolin check failed (%d): %s %s", code, out.String(), errBuf.String())
+		}
+		testCmd := exec.CommandContext(ctx, "go", "-C", appDir, "test", "-count=1", "./...")
+		if testOut, err := testCmd.CombinedOutput(); err != nil {
+			t.Fatalf("generated app go test ./... failed: %v\n%s", err, testOut)
+		}
+
+		ownerDSN := dsnWithUserAndDB(t, env.AdminDSN, roleName, password, dbName)
+		migCmd := exec.CommandContext(ctx, "go", "-C", appDir, "run", "./cmd/migrate", "--seed")
+		migCmd.Env = append(os.Environ(),
+			"PANGOLIN_MIGRATION_DSN="+ownerDSN,
+			"PANGOLIN_DSN="+ownerDSN,
+			"PANGOLIN_AUTHORITY_DSN="+ownerDSN,
+			"PANGOLIN_POSTGRES_RLS_MODE=app_only",
+		)
+		if migOut, err := migCmd.CombinedOutput(); err != nil {
+			t.Fatalf("generated app cmd/migrate --seed failed in app_only mode: %v\n%s", err, migOut)
 		}
 	})
 }

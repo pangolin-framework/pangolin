@@ -389,3 +389,14 @@ func TestClientRetryRedirectBreakerAndRedaction(t *testing.T) {
 		t.Fatalf("unexpected RedactHeaders: %v", redactedHdr)
 	}
 }
+
+func FuzzValidateTargetURLAndRedact(f *testing.F) {
+	f.Add("https://example.com/path?token=abc")
+	f.Add("http://127.0.0.1/admin")
+	f.Add("https://user:pass@169.254.169.254/latest")
+	f.Add("://broken")
+	f.Fuzz(func(_ *testing.T, raw string) {
+		_ = ValidateTargetURL(raw, false, false)
+		_ = RedactURL(raw)
+	})
+}

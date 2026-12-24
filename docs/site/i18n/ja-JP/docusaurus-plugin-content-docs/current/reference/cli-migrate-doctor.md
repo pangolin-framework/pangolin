@@ -123,3 +123,11 @@ unset PANGOLIN_MIGRATION_DSN
 - マイグレーション適用後にプロジェクトと実機環境を確認する：**[環境診断：`pangolin doctor`](cli-doctor.md)**。
 - モジュール DAG 順で冪等データシードを実行する：**[データシード：`pangolin seed`](cli-seed.md)**。
 - OpenAPI 仕様を出力する：**[仕様出力：`pangolin generate openapi`](cli-openapi-upgrade.md)**。
+
+
+---
+
+## 5. `pangolin migrate reconcile-rls` と `pangolin check`
+
+- **`pangolin migrate reconcile-rls --mode=enforced|app_only [--dsn DSN]`**：デプロイロック下で既存 PostgreSQL の RLS 状態を双方向に切り替え、データと正規 SHA-256 checksum を保持します。
+- **`pangolin check [--json]`**：外部 CLI から `EnforceAppArchitecture`・`EnforceModuleContracts`・`EnforceClockDiscipline`・`EnforceZeroEscapeBudget`・`archguard_test.go` 改ざん検知を実行します（`pangolin doctor` にも統合済み）。

@@ -209,3 +209,15 @@ func TestPostgresRLSFilterEdgeCases(t *testing.T) {
 		t.Fatalf("expected ErrInvalidRLSMode, got %v", err)
 	}
 }
+
+func FuzzExtractPostgresRLS(f *testing.F) {
+	f.Add([]byte("-- +goose Up\nCREATE TABLE t (id text);\nALTER TABLE t ENABLE ROW LEVEL SECURITY;\n-- +goose Down\nDROP TABLE t;\n"))
+	f.Add([]byte("-- +goose Up\n-- +goose StatementBegin\nDO $$ BEGIN EXECUTE format('CREATE POLICY p ON %I.%I', 's', 't'); END $$;\n-- +goose StatementEnd\n-- +goose Down\nSELECT 1;\n"))
+	f.Add([]byte("/* unclosed comment"))
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		filtered, _, _, err := ExtractPostgresRLS(raw)
+		if err == nil && len(filtered) == 0 && len(raw) > 0 {
+			return
+		}
+	})
+}

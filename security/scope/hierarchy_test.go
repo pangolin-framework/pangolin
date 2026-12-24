@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -348,7 +349,158 @@ func TestAnonymousScopeProviderAndUseCheckerRegistry(t *testing.T) {
 	if err := ucr.CheckAll(context.Background(), pubRef); !errors.Is(err, ErrInUse) {
 		t.Fatalf("expected ErrInUse, got %v", err)
 	}
+	if err := ucr.Register("", stubUseChecker{name: "bad"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for empty name, got %v", err)
+	}
+	var nilUCR *UseCheckerRegistry
+	if err := nilUCR.Register("x", stubUseChecker{name: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on nil registry Register, got %v", err)
+	}
+	if err := nilUCR.CheckAll(context.Background(), pubRef); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on nil registry CheckAll, got %v", err)
+	}
+	if err := ucr.CheckAll(context.Background(), ScopeRef{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on invalid ref CheckAll, got %v", err)
+	}
 	if !reflect.DeepEqual(calls, []string{"a-children"}) {
 		t.Fatalf("expected sorted short-circuit calls [a-children], got %v", calls)
+	}
+	// Nil/invalid RegistryBuilder and RegisterKind edge cases.
+	var nilBuilder *RegistryBuilder
+	if err := nilBuilder.Register(plain); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nil builder Register: %v", err)
+	}
+	if err := nilBuilder.RegisterKind(KindRegistration{Kind: "x", Provider: plain}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nil builder RegisterKind: %v", err)
+	}
+	if _, err := nilBuilder.Build(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nil builder Build: %v", err)
+	}
+	bEdge, _ := NewRegistryBuilder(anonCtx)
+	if err := bEdge.Register(staticCheckProvider{kinds: []string{" "}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid kind name: %v", err)
+	}
+	if err := bEdge.RegisterKind(KindRegistration{Kind: "unlisted", Provider: plain}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("provider kind mismatch: %v", err)
+	}
+	if err := bEdge.RegisterKind(KindRegistration{
+		Kind:     "harbor.project",
+		Provider: hp,
+		Parents:  []ParentEdge{{ParentKind: "tenant"}, {ParentKind: "tenant"}},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate parent edge: %v", err)
+	}
+	// ParallelConflict and KindRegistration on non-registered kind + Registry.Authorize/Admit denied.
+	if reg.ParallelConflict("unknown") != ParallelDenyWins {
+		t.Fatal("expected ParallelDenyWins for unknown kind")
+	}
+	if _, ok := reg.KindRegistration("unknown"); ok {
+		t.Fatal("expected false for unknown KindRegistration")
+	}
+	if err := reg.Authorize(context.Background(), "p"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied without binding, got %v", err)
+	}
+	if err := reg.Authorize(bound, ""); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied for empty permission, got %v", err)
+	}
+	if _, err := reg.Admit(nil, b); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied on nil ctx Admit, got %v", err)
+	}
+	if _, err := reg.Admit(bound, ScopeBinding{Ref: ScopeRef{TenantID: "t1", Kind: "missing", ID: "x"}, Principal: b.Principal}); !errors.Is(err, ErrKindUnsupported) {
+		t.Fatalf("expected ErrKindUnsupported on Admit, got %v", err)
+	}
+	// TenantResolver.Admit mismatch guards.
+	tr := NewTenantResolver(func(context.Context) (PrincipalRef, string, bool) {
+		return PrincipalRef{Kind: "user", ID: "u1"}, "t1", true
+	})
+	admitter, ok := tr.(ScopeAdmitter)
+	if !ok {
+		t.Fatal("expected NewTenantResolver to implement ScopeAdmitter")
+	}
+	if _, err := admitter.Admit(context.Background(), ScopeBinding{Ref: ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}, Principal: PrincipalRef{Kind: "user", ID: "u1"}}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied for tenant mismatch in TenantResolver.Admit, got %v", err)
+	}
+	// Ancestors invalid binding and MaxTotalAncestors overflow.
+	if _, err := reg.Ancestors(nil, ScopeBinding{Ref: pubRef}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for nil ctx Ancestors, got %v", err)
+	}
+	if _, err := reg.Ancestors(context.Background(), ScopeBinding{Ref: ScopeRef{TenantID: "t1", Kind: "missing", ID: "x"}}); !errors.Is(err, ErrKindUnsupported) {
+		t.Fatalf("expected ErrKindUnsupported for unknown kind Ancestors, got %v", err)
+	}
+	hpOver := &stubHierarchyProvider{kinds: []string{"tenant", "node.o"}, parents: map[ScopeRef][]ParentLink{}}
+	prev := ScopeRef{TenantID: "t1", Kind: "node.o", ID: "n0"}
+	start := prev
+	for i := 1; i <= MaxTotalAncestors+2; i++ {
+		next := ScopeRef{TenantID: "t1", Kind: "node.o", ID: "n" + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))}
+		hpOver.parents[prev] = []ParentLink{{Ref: next}}
+		prev = next
+	}
+	bOver, _ := NewRegistryBuilder(anonCtx)
+	_ = bOver.Register(hpOver)
+	regOver, _ := bOver.Build()
+	if _, err := regOver.Ancestors(context.Background(), ScopeBinding{Ref: start}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for exceeding MaxTotalAncestors, got %v", err)
+	}
+}
+
+func TestAncestorsConcurrentLinearization(t *testing.T) {
+	t1 := ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	acme := ScopeRef{TenantID: "t1", Kind: "org.organization", ID: "acme"}
+	repo := ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "api"}
+	prod := ScopeRef{TenantID: "t1", Kind: "workspace.env", ID: "prod"}
+	svc := ScopeRef{TenantID: "t1", Kind: "deploy.service", ID: "s1"}
+
+	hp := &stubHierarchyProvider{
+		kinds: []string{"tenant", "org.organization", "git.repo", "workspace.env", "deploy.service"},
+		parents: map[ScopeRef][]ParentLink{
+			svc:  {{Ref: prod, EdgeMode: InheritPermissions}, {Ref: repo, EdgeMode: InheritPermissions}},
+			prod: {{Ref: acme, EdgeMode: InheritPermissions}},
+			repo: {{Ref: acme, EdgeMode: InheritPermissions}},
+			acme: {{Ref: t1, EdgeMode: GovernanceOnly}},
+		},
+	}
+	b, _ := NewRegistryBuilder(func(context.Context) (PrincipalRef, string, bool) {
+		return PrincipalRef{Kind: "user", ID: "u1"}, "t1", true
+	})
+	_ = b.RegisterKind(KindRegistration{Kind: "tenant", Provider: hp})
+	_ = b.RegisterKind(KindRegistration{Kind: "org.organization", Provider: hp, Parents: []ParentEdge{{ParentKind: "tenant", Mode: GovernanceOnly}}})
+	_ = b.RegisterKind(KindRegistration{Kind: "git.repo", Provider: hp, Parents: []ParentEdge{{ParentKind: "org.organization", Mode: InheritPermissions}}})
+	_ = b.RegisterKind(KindRegistration{Kind: "workspace.env", Provider: hp, Parents: []ParentEdge{{ParentKind: "org.organization", Mode: InheritPermissions}}})
+	_ = b.RegisterKind(KindRegistration{
+		Kind:                 "deploy.service",
+		Provider:             hp,
+		AllowMultipleParents: true,
+		Parents: []ParentEdge{
+			{ParentKind: "workspace.env", Mode: InheritPermissions, Priority: 200},
+			{ParentKind: "git.repo", Mode: InheritPermissions, Priority: 100},
+		},
+	})
+	reg, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				ancs, err := reg.Ancestors(context.Background(), ScopeBinding{Ref: svc})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if len(ancs) != 4 || ancs[0].Ref != prod || ancs[1].Ref != repo || ancs[2].Ref != acme || ancs[3].Ref != t1 {
+					errs <- errors.New("non-deterministic ancestor order")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

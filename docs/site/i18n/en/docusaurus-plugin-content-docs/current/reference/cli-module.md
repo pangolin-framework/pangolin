@@ -163,3 +163,14 @@ Running `go test ./...` afterward should pass completely.
 ## Next Step
 
 Create database migrations for your new business module and run health checks: proceed to **[Migrations & Health Checks: `pangolin migrate` and `pangolin doctor`](cli-migrate-doctor.md)**.
+
+
+---
+
+## `v0.10.0`: `--preset crud` Full Vertical Slice
+
+Starting in `v0.10.0`, `pangolin module add <name> --preset crud --depends persistence,authorization` is implemented (superseding the earlier unsupported-preset note above):
+
+- Generates `module.go` (exporting only `contracts.Service`), `permissions.go` (`read`/`create`/`update`/`update.any`/`delete`/`delete.any` auto-registered in `foundation`), `contracts/contracts.go`, and `domain/<name>.go` (`Audited` + `Versioned`).
+- Generates dialect-neutral `infrastructure/repository.go`, `application/service.go` (dual-permission `ResourcePolicy`, no `isAdmin`), and `http/routes.go` (`WithPermission` + `Idempotency-Key`).
+- Generates `migrations/<5000xxx>_<name>.sql` (without `CHECK(scope_kind='tenant')`) and `module_test.go` using real SQLite via `pangolintest` and `idempotency.Store`.

@@ -41,3 +41,11 @@ func newInternalClient(ring keyring.KeyRing) (*http.Client, error) {
 	}, nil
 }
 ```
+
+
+---
+
+## アウトバウンド HTTP クライアントと RFC 8693 トークン交換
+
+- **`github.com/pangolin-framework/pangolin/platform/httpclient`**：接続時 SSRF 保護（DNS リバインディング・クラウド Metadata 遮断）、既定リダイレクト拒否（有効時はクロスオリジンで `Authorization` / `Cookie` を除去）、冪等リクエスト限定リトライ（`clock.TimerClock`・`Retry-After` 上限）、ホスト別サーキットブレーカー、`traceparent` 付与、`RedactURL` / `RedactHeaders` を提供します。
+- **`github.com/pangolin-framework/pangolin/transport/http/propagation/tokenexchange`**：外部依存ゼロの RFC 8693 `RoundTripper`。HTTPS 強制・リダイレクト禁止・`SHA-256(subjectToken)` キャッシュと Singleflight・失敗時 Fail-closed・エラーからの機密マスキングを実装しています。

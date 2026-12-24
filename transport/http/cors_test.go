@@ -119,3 +119,30 @@ func TestCORSMiddlewareAllowAndReject(t *testing.T) {
 		t.Fatalf("wildcard hdr=%v", wildRec.Header())
 	}
 }
+
+func FuzzCORSMiddlewareOrigin(f *testing.F) {
+	f.Add("https://app.example.com")
+	f.Add("null")
+	f.Add("https://evil.example.com/path")
+	f.Add("http://localhost:3000")
+	mw, err := phttp.NewCORSMiddleware(phttp.CORSConfig{
+		AllowedOrigins:   []string{"https://app.example.com"},
+		AllowCredentials: true,
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	f.Fuzz(func(t *testing.T, origin string) {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+			t.Fatalf("missing Vary: Origin for origin %q", origin)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" && got != "https://app.example.com" {
+			t.Fatalf("unexpected allowed origin %q for input %q", got, origin)
+		}
+	})
+}

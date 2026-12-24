@@ -123,3 +123,11 @@ unset PANGOLIN_MIGRATION_DSN
 - Verify project files and the live environment after migrating: go to **[Environment Diagnostics: `pangolin doctor`](cli-doctor.md)**.
 - Run idempotent Module-DAG-ordered data seeders: go to **[Data Seeding: `pangolin seed`](cli-seed.md)**.
 - Export the OpenAPI spec: go to **[Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md)**.
+
+
+---
+
+## 5. `pangolin migrate reconcile-rls` & `pangolin check`
+
+- **`pangolin migrate reconcile-rls --mode=enforced|app_only [--dsn DSN]`**: Bidirectionally transitions an existing PostgreSQL database between `enforced` and `app_only` under deployment lock while preserving data and canonical SHA-256 checksums.
+- **`pangolin check [--json]`**: Runs the external AI iron-cage gate (`EnforceAppArchitecture`, `EnforceModuleContracts`, `EnforceClockDiscipline`, `EnforceZeroEscapeBudget`, and `CheckArchguardTestIntegrity`). Also invoked automatically by `pangolin doctor`.

@@ -87,3 +87,18 @@ Projects scaffolded with `pangolin new` now ship `archguard_test.go` with `Enfor
 :::tip[New in v0.9.0]
 During development, you can run the non-blocking static middleware ordering analyzer via `pangolin middleware-check -dir .` (or `tools/archguard.CheckMiddlewareOrder`). It is separate from `archguard.Check` `Violation`s, exits `0` when only advisory warnings are reported, never rewrites source code, and does not run at startup or request time. Initial rules are `MW_ORDER_RATELIMIT_BEFORE_CLIENT` and `MW_ORDER_FEATURE_BEFORE_PROPAGATION`; packages that cannot be parsed or type-checked are listed under `Unanalyzed` rather than producing false positives. See [HTTP Middleware & DI Binding](../security/http-middleware.md) for the full ordering guide.
 :::
+
+
+---
+
+## 3. AI Iron Cage Mode & External Gate (`EnforceAppArchitecture` & `pangolin check`)
+
+`v0.10.0` adds application-level iron-cage rules enforced externally by **`pangolin check [--json]`** (integrated into `pangolin doctor` and `.githooks/pre-commit`):
+
+- `APP_NO_SHADOW_PACKAGES`: Allows only `cmd/*`, `foundation`, `internal/app`, `internal/devidp`, `contracts`, and `modules/*`. The starter `books` domain now lives under `modules/books/`.
+- `APP_ENTRYPOINT_INTEGRITY`: Forbids DB imports/calls in `cmd/` and requires `cmd/api/main.go` to invoke `app.Run` or `runtime.StartRoot`.
+- `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`: Forbids `http.ListenAndServe*`, `http.DefaultServeMux`, and `http.Handle*` outside host assembly.
+- `GOMOD_NO_COMPETING_STACK`: Blocks competing ORMs, routers, and config libraries unless allowlisted in `pangolin.json`.
+- `DIRECTIVE_BUDGET_LOCK`: Enforces zero unapproved `//archguard:allow-*` directives by default.
+- `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`: Blocks `IsAdmin`/`HasRole` and role-string comparisons, requiring `WithPermission` or `WithPublicEntry` on endpoints.
+- `CheckArchguardTestIntegrity`: Emits `ARCHGUARD_TAMPERED` if `archguard_test.go` is deleted, build-constrained, skipped, or weakened.

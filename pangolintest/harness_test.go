@@ -1,6 +1,7 @@
 package pangolintest_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -374,6 +375,59 @@ func TestHarnessCustomDBAndScopeKinds(t *testing.T) {
 	if resp := h2.CallHTTP(t, echoHandler, http.MethodPost, "/raw", []byte("xyz")); resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("unexpected status %d", resp.StatusCode)
 	}
+	if resp := h2.CallHTTP(t, echoHandler, http.MethodPost, "/raw", bytes.NewReader([]byte("rdr"))); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("unexpected status %d", resp.StatusCode)
+	}
+	// Default empty Options{} uses SentinelTime and sequential UID, empty ActorSpec defaults cleanly.
+	defH := pangolintest.New(t, pangolintest.Options{})
+	if !defH.Clock().Now().Equal(clock.SentinelTime) {
+		t.Fatalf("expected SentinelTime, got %s", defH.Clock().Now())
+	}
+	if audits := defH.AuditRecords(t); len(audits) != 0 {
+		t.Fatalf("expected 0 audits, got %d", len(audits))
+	}
+	if envs := defH.OutboxEnvelopes(t); len(envs) != 0 {
+		t.Fatalf("expected 0 envelopes, got %d", len(envs))
+	}
+	defCtx := defH.ContextAs(t, pangolintest.ActorSpec{})
+	if b, ok := scope.Current(defCtx); !ok || b.Principal.ID != "u-test" || b.Ref.TenantID != "t-test" {
+		t.Fatalf("unexpected default actor binding: ok=%v b=%+v", ok, b)
+	}
+	// Invalid bearer token returns 401; non-user/service principal fails scope Bind; ScopeKinds overrides built-in.
+	ep, err := defH.Endpoints()
+	if err != nil {
+		t.Fatalf("defH.Endpoints: %v", err)
+	}
+	qh, err := phttp.QueryEndpoint(ep, func(_ context.Context, _ phttp.QueryInput) (string, error) {
+		return "ok", nil
+	}, phttp.WithPermission("items.read"))
+	if err != nil {
+		t.Fatalf("QueryEndpoint: %v", err)
+	}
+	badTokResp := defH.CallHTTP(t, qh, http.MethodGet, "/x", nil, http.Header{"Authorization": {"Bearer missing"}})
+	if badTokResp.StatusCode != http.StatusUnauthorized || badTokResp.Problem == nil {
+		t.Fatalf("expected 401 for unknown token, got %d %+v", badTokResp.StatusCode, badTokResp.Problem)
+	}
+	if _, err := defH.ScopeRegistry().Bind(defCtx, scope.ScopeRef{TenantID: "t-test", Kind: "org.enterprise", ID: "e1"}); err != nil {
+		t.Fatalf("Bind org.enterprise: %v", err)
+	}
+	// Override built-in org.enterprise kind.
+	overH := pangolintest.New(t, pangolintest.Options{
+		ScopeKinds: []scope.KindRegistration{{Kind: "org.enterprise", Provider: &customEnterpriseProvider{}}},
+	})
+	if err := overH.ScopeRegistry().Require("org.enterprise", "tenant"); err != nil {
+		t.Fatalf("expected overridden org.enterprise registered: %v", err)
+	}
+}
+
+type customEnterpriseProvider struct{}
+
+func (*customEnterpriseProvider) Kinds() []string { return []string{"org.enterprise"} }
+func (*customEnterpriseProvider) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "ent-1"}, nil
+}
+func (*customEnterpriseProvider) Authorize(context.Context, scope.ScopeBinding, string) error {
+	return nil
 }
 
 type customKindProvider struct{}

@@ -167,3 +167,12 @@ When combined with [HTTP Entry & Audit](http-and-audit.md) and [HTTP Hardening &
 During development, run `pangolin middleware-check -dir .` or call `tools/archguard.CheckMiddlewareOrder` to flag statically proven ordering conflicts (warnings exit `0` and never rewrite code). See [Architecture Guardrails (archguard) & AI Anti-Patterns](../reference/archguard-and-anti-patterns.md).
 
 For typed startup options, see [Typed Startup Options](../fundamentals/options.md).
+
+
+---
+
+## 7. CORS, Session CSRF & Controlled Streaming Endpoints (`transport/http`)
+
+- **Fail-Closed CORS (`NewCORSMiddleware`)**: Rejects empty configs and `*` combined with `AllowCredentials: true`; validates strict `http(s)://host[:port]` origins; always emits `Vary: Origin`; emits zero `Access-Control-Allow-*` headers for disallowed origins; returns `204` on preflight with `MaxAge <= 24h`.
+- **Session CSRF (`NewCSRFProtector` / `SessionCSRFCredentials`)**: Checks `Sec-Fetch-Site` and `Origin`/`Referer` plus `security/keyring`-backed HMAC tokens (`X-CSRF-Token` header or bounded `_csrf` form field restoring `r.Body`).
+- **Streaming Endpoints**: `SSEEndpoint` runs full `admit` and zero-UOW verification before `200 OK`, using `ResponseController.SetWriteDeadline`, `clock.EffectiveTimer` heartbeats, and `runtime.BeforeCancel` shutdown events. `StreamUploadEndpoint` streams via `MaxBytesReader` + `MultipartReader`; `StreamDownloadEndpoint` emits RFC 6266 `Content-Disposition` and `nosniff`.

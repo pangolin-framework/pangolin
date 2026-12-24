@@ -894,10 +894,34 @@ func (c CLI) upgradeRuntime(ctx context.Context) (retErr error) {
 			return rollback(fmt.Errorf("verify installed upgrade: checksum mismatch: %s", relative))
 		}
 	}
+	if err := c.syncProjectAIGuardrailFiles(p); err != nil {
+		return fmt.Errorf("sync AI guardrail files: %w", err)
+	}
 
 	fmt.Fprintf(c.Out, "upgraded runtime to %s\n", Version)
 	fmt.Fprintf(c.Out, "backup: .pangolin-backup/%s\n", backupName)
 	fmt.Fprintf(c.Out, "rollback: Remove-Item -Recurse -Force .\\framework; Copy-Item -Recurse .\\.pangolin-backup\\%s\\framework .\\framework; Copy-Item .\\.pangolin-backup\\%s\\runtime-manifest.json .\\runtime-manifest.json; Copy-Item .\\.pangolin-backup\\%s\\pangolin.json .\\pangolin.json\n", backupName, backupName, backupName)
+	return nil
+}
+
+func (c CLI) syncProjectAIGuardrailFiles(p Project) error {
+	for _, relDir := range []string{".github", filepath.Join(".cursor", "rules"), ".githooks"} {
+		if err := c.safeDirectory(relDir); err != nil {
+			return err
+		}
+	}
+	files := map[string][]byte{
+		"AGENTS.md":                       []byte(generatedProjectAgentsMD(p.Name, p.Profile, p.Realtime)),
+		"CLAUDE.md":                       []byte(generatedClaudeMD(p.Name)),
+		".github/copilot-instructions.md": []byte(generatedCopilotInstructionsMD(p.Name)),
+		".cursor/rules/pangolin.mdc":      []byte(generatedCursorRulesMDC(p.Name)),
+		".githooks/pre-commit":            []byte("#!/bin/sh\nset -e\npangolin check\n"),
+	}
+	for _, rel := range sortedUpgradeKeys(files) {
+		if err := writeFile(filepath.Join(c.Dir, filepath.FromSlash(rel)), files[rel]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
