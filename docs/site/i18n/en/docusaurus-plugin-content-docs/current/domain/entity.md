@@ -24,7 +24,7 @@ The quantity itself is a good [Value Object](value-objects.md). The order can ac
 
 ## Implement a line that rejects stale edits
 
-Use the v0.9.0 checkout and its Go toolchain. Create `playground/entity/main.go` at the repository root. This example runs in memory. The bookstore sets its own limit of 1 to 99 copies per line.
+Use the v0.9.1 checkout and its Go toolchain. Create `playground/entity/main.go` at the repository root. This example runs in memory. The bookstore sets its own limit of 1 to 99 copies per line.
 
 ```go
 package main

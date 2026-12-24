@@ -9,9 +9,9 @@ import TabItem from '@theme/TabItem';
 
 This page indexes all runnable panGOlin sample programs. Start with the foundational samples that require **no external services**, verify their behavior, and then copy or adapt the patterns into your own project.
 
-**Choose the right source version.** Bookstore checkout requires the **v0.9.0 source** containing `examples/basics/checkout`. With that source, run `cd examples/basics` from the repository root.
+**Choose the right source version.** Bookstore checkout requires the **v0.9.1 source** containing `examples/basics/checkout`. With that source, run `cd examples/basics` from the repository root.
 
-For the released **v0.9.0** basics, run `git clone --branch v0.9.0 https://github.com/pangolin-framework/pangolin.git` and enter the sample directory from the parent of the clone.
+For the released **v0.9.1** basics, run `git clone --branch v0.9.1 https://github.com/pangolin-framework/pangolin.git` and enter the sample directory from the parent of the clone.
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -58,7 +58,7 @@ These samples do not require Docker, a database, or any external services and pr
 
 :::tip[New in v0.9.0]
 
-[Bookstore checkout](../domain/checkout.mdx) connects six domain concepts through real HTTP endpoints. In `examples/basics` on **v0.9.0**, use `go run ./checkout` for an automated checkout and rollback, `go run ./checkout -serve` to try curl, and `go test ./checkout/...` to test the layers.
+[Bookstore checkout](../domain/checkout.mdx) connects six domain concepts through real HTTP endpoints. In `examples/basics` on **v0.9.1**, use `go run ./checkout` for an automated checkout and rollback, `go run ./checkout -serve` to try curl, and `go test ./checkout/...` to test the layers.
 
 Read `bootstrap/checkout.go` to see how the checkout module exports `Confirmation` and `Inquiry`. Then follow the HTTP module in `bootstrap/server.go` to see how DI constructs a handler for each request.
 

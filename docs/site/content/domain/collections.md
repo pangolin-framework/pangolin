@@ -16,7 +16,7 @@ description: 用商品代碼和套組實作自訂比較、語意鍵查找及巢�
 
 ## 實作一個文具套組
 
-在 v0.9.0 倉庫根目錄建立 `playground/kit/main.go`。套組的包裝順序有意義，因此內容用 `List` 表示。整個套組可當成 `Dict` 的鍵來查出銷售代碼。
+在 v0.9.1 倉庫根目錄建立 `playground/kit/main.go`。套組的包裝順序有意義，因此內容用 `List` 表示。整個套組可當成 `Dict` 的鍵來查出銷售代碼。
 
 ```go
 package main

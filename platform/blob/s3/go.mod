@@ -5,13 +5,14 @@ go 1.27.0
 toolchain go1.27.4
 
 retract v0.7.0 // Retracted due to tag republish checksum mismatch; superseded by v0.7.1.
+retract v0.9.0 // Retracted due to invalid character in design document filenames breaking module zip creation; superseded by v0.9.1.
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.36.3
 	github.com/aws/aws-sdk-go-v2/credentials v1.17.67
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.79.3
 	github.com/aws/smithy-go v1.22.3
-	github.com/pangolin-framework/pangolin v0.9.0
+	github.com/pangolin-framework/pangolin v0.9.1
 )
 
 require (

@@ -5,7 +5,7 @@ description: 設定資料庫、金鑰、Identity、授權政策、管理 API 和
 ---
 
 :::tip[New in v0.9.0]
-本篇對應 **v0.9.0**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0` 安裝。
+本篇對應 **v0.9.1**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1` 安裝。
 :::
 
 下列 Go 片段可放在同一個 `package main`。前三個函式來自 `docs/site/static/examples/oidcserver.go`。已有 Identity 和 UOW 的專案可直接沿用現有服務。

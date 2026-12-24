@@ -13,7 +13,7 @@ description: 透過獨立 Go sub-module 將 stephenafamo/bob 橋接至 panGOlin 
 > **依賴隔離原則**：`persistence/bob` 擁有獨立的 `go.mod`，核心 `github.com/pangolin-framework/pangolin` 與預設 `pangolin new` 專案皆不引入 `stephenafamo/bob`。
 
 ```bash
-go get github.com/pangolin-framework/pangolin/persistence/bob@v0.9.0
+go get github.com/pangolin-framework/pangolin/persistence/bob@v0.9.1
 ```
 
 ## 核心能力

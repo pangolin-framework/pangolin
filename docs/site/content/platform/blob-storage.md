@@ -64,5 +64,5 @@ func uploadInvoice(ctx context.Context, meta blob.MetadataStore, quota blob.Quot
 `platform/blob/s3` 將 `aws-sdk-go-v2/service/s3` 隔離於獨立 `go.mod`，支援 AWS S3 與任何 S3 相容服務（RustFS、MinIO、Cloudflare R2、Garage，設定 `Endpoint` 與 `UsePathStyle: true` 即可互通）：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.9.0
+go get github.com/pangolin-framework/pangolin/platform/blob/s3@v0.9.1
 ```

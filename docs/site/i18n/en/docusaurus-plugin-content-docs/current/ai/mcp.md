@@ -9,7 +9,7 @@ description: Follow Alice (Admin in Org A, Viewer in Org B) to install one MCP e
 > **Prerequisites**　[AI Models & Tools](overview-and-tools.md) · [Organizations](../security/organizations.md) · [SSO, Extensions & Ops](../security/auth-modules/oidcserver/operations.md)
 
 :::tip[New in v0.9.0]
-`modules/mcp` is an optional nested Go sub-module wrapping `github.com/modelcontextprotocol/go-sdk v1.9.1` with zero new third-party packages in the root `go.mod`; install with `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.0`.
+`modules/mcp` is an optional nested Go sub-module wrapping `github.com/modelcontextprotocol/go-sdk v1.9.1` with zero new third-party packages in the root `go.mod`; install with `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.1`.
 :::
 
 Suppose **Alice** belongs to two organizations: she is **Admin** in Taipei HQ (`org-a`, can search and refund) and **Viewer** in Kaohsiung Branch (`org-b`, search only, no refunds).

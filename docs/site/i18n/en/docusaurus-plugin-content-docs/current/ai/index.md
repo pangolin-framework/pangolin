@@ -1,7 +1,7 @@
 ---
 title: AI, Tools & MCP Overview
 sidebar_label: AI, Tools & MCP Overview
-description: "A scenario-first map of panGOlin v0.9.0's four-tier opt-in AI stack: structured decisions, Operation-First tool governance, single-install multi-org MCP, Agent Runtime, and Workspace policy ceilings."
+description: "A scenario-first map of panGOlin v0.9.1's four-tier opt-in AI stack: structured decisions, Operation-First tool governance, single-install multi-org MCP, Agent Runtime, and Workspace policy ceilings."
 ---
 
 > **Where you are**　Existing panGOlin monolith → **`modules/ai` / `modules/aitools` / `modules/mcp` / `modules/aiagent` / `modules/aiworkspace`** (all opt-in; enable only what you need)
@@ -9,7 +9,7 @@ description: "A scenario-first map of panGOlin v0.9.0's four-tier opt-in AI stac
 > **Prerequisites**　[Unit of Work](../data/unit-of-work.md) · [Authorization](../security/authorization.mdx) · [Organizations](../security/organizations.md) · [OIDC Server](../security/auth-modules/oidcserver.md)
 
 :::tip[New in v0.9.0]
-Everything in this section is an opt-in addition in `v0.9.0`. The root `go.mod` adds **zero new third-party packages** (`filippo.io/edwards25519 v1.2.0` was promoted from indirect to direct) and leaves `transport/http/endpoints.go` untouched. `modules/ai/openai` and `modules/mcp` are optional nested Go sub-modules installable via `go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.0` and `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.0`.
+Everything in this section is an opt-in addition in `v0.9.0`. The root `go.mod` adds **zero new third-party packages** (`filippo.io/edwards25519 v1.2.0` was promoted from indirect to direct) and leaves `transport/http/endpoints.go` untouched. `modules/ai/openai` and `modules/mcp` are optional nested Go sub-modules installable via `go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.1` and `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.1`.
 :::
 
 Suppose you already run a multi-tenant panGOlin application and now need AI features: **How do you guarantee typed LLM output without silent failures? How do you expose business operations to an AI assistant or IDE without bypassing permissions? And if one employee belongs to Org A and Org B with different roles, surely they should not have to install two separate MCP servers?**

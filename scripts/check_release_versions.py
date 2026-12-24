@@ -665,8 +665,8 @@ def main(argv: list[str] | None = None) -> int:
     for old in older_versions:
         esc = re.escape(old)
         stale_patterns[old] = [
-            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/cmd/pangolin)?@v{esc}\b"),
-            re.compile(rf"github\.com/pangolin-framework/pangolin\s+v{esc}\b"),
+            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/[A-Za-z0-9_./-]+)?@v{esc}\b"),
+            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/[A-Za-z0-9_./-]+)?\s+v{esc}\b"),
             re.compile(rf"git clone\s+--branch\s+v{esc}\b"),
             re.compile(rf"releases/tag/v{esc}\b"),
             re.compile(rf"badge/version-v{esc}\b"),

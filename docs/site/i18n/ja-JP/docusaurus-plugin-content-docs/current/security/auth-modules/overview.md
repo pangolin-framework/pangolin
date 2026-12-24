@@ -121,4 +121,4 @@ func buildUnifiedAuthPipeline(
 2. **[OIDC 外部ログイン（`modules/identity/oidc`）](oidc.md)** — 独立サブモジュール導入、Auth-Code + PKCE、動的暗号化 Provider、未紐付け `create`/`bind` HTTP 実装、グループロール同期。
 3. **[API Key 認証（`modules/apikey`）](api-keys.md)** — 作成者権限上限、ゼロダウンタイム輪換、`OnRevoked` フック、期限通知ジョブ、`Pipeline`／`Authorizer` 接続。
 4. **[公開鍵アウトオブバンド登録とチャレンジ・レスポンス認証（`modules/pubkeyauth`・v0.6.0 新設）](pubkey-auth.md)** — ローカル Ed25519 鍵ペア、アウトオブバンド登録、RFC 10027 Section 6.1.16 確認コード、手動公開鍵インポート、3 ヘッダー NUL 区切り Audience 結合チャレンジ検証、二重証明鍵輪換（非推奨となった [`modules/deviceauth`](device-login.md) の後継）。
-5. **[OIDC サーバー（`modules/oidcserver`・`v0.9.0`）](oidcserver.md)** — 既存の `modules/identity` アカウントを OpenID Provider（OP）として公開し、認可コード + PKCE、クライアント登録、ID／Access Token 発行、MFA 連携、管理 API を提供します（独立サブモジュール、`go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.0`）。
+5. **[OIDC サーバー（`modules/oidcserver`・`v0.9.0`）](oidcserver.md)** — 既存の `modules/identity` アカウントを OpenID Provider（OP）として公開し、認可コード + PKCE、クライアント登録、ID／Access Token 発行、MFA 連携、管理 API を提供します（独立サブモジュール、`go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1`）。

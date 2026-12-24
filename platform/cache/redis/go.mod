@@ -5,9 +5,10 @@ go 1.27.0
 toolchain go1.27.4
 
 retract v0.7.0 // Retracted due to tag republish checksum mismatch; superseded by v0.7.1.
+retract v0.9.0 // Retracted due to invalid character in design document filenames breaking module zip creation; superseded by v0.9.1.
 
 require (
-	github.com/pangolin-framework/pangolin v0.9.0
+	github.com/pangolin-framework/pangolin v0.9.1
 	github.com/redis/go-redis/v9 v9.11.0
 )
 
