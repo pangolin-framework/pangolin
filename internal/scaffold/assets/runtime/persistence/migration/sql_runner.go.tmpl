@@ -130,12 +130,14 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 		}
 	}
 
+	// Always hash the unmodified embedded SQL so switching rls_mode or running
+	// reconcile-rls later stays checksum-compatible.
 	digests, err := checksumsForBundle(files)
 	if err != nil {
 		return err
 	}
 	checksumTable := r.opts.checksumTable
-	if err := ensureChecksumTable(ctx, r.db, checksumTable); err != nil {
+	if err := ensureChecksumTable(ctx, r.db, r.dialect, checksumTable); err != nil {
 		return err
 	}
 	recorded, err := verifyRecordedChecksums(ctx, r.db, checksumTable, digests)
@@ -143,7 +145,15 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 		return err
 	}
 
-	provider, err := goose.NewProvider(r.gooseDialect(), r.db, files,
+	applyFiles := files
+	if r.dialect.Engine == database.EnginePostgres && !r.opts.postgresRLS {
+		applyFiles, err = filterBundleForAppOnly(files)
+		if err != nil {
+			return err
+		}
+	}
+
+	provider, err := goose.NewProvider(r.gooseDialect(), r.db, applyFiles,
 		goose.WithTableName(r.versionTableName()),
 		goose.WithAllowOutofOrder(r.opts.allowOutOfOrder),
 	)
@@ -151,7 +161,7 @@ func (r *SQLRunner) Apply(ctx context.Context, modules []ModuleMigrations) (retu
 		return err
 	}
 	_, upErr := provider.Up(ctx)
-	recordErr := recordAppliedChecksums(ctx, r.db, r.dialect, r.versionTableName(), checksumTable, digests, recorded)
+	recordErr := recordAppliedChecksums(ctx, r.db, r.dialect, r.versionTableName(), checksumTable, digests, recorded, r.opts.targetPosture())
 	if upErr != nil {
 		return upErr
 	}
@@ -227,8 +237,38 @@ func (r *SQLRunner) CheckCompatibility(ctx context.Context) error {
 	if current < r.minimum || current > r.maximum {
 		return fmt.Errorf("%w: version %d outside [%d,%d]", ErrIncompatible, current, r.minimum, r.maximum)
 	}
+	if err := r.checkPostgresRLSPosture(ctx); err != nil {
+		return err
+	}
 	if r.opts.required != nil {
 		return r.CheckModulesCompatibility(ctx, r.opts.required)
+	}
+	return nil
+}
+
+func (r *SQLRunner) checkPostgresRLSPosture(ctx context.Context) error {
+	if r.dialect.Engine != database.EnginePostgres || !r.opts.postgresRLS {
+		return nil
+	}
+	hasChecksums, err := r.tableExists(ctx, r.opts.checksumTable)
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	if !hasChecksums {
+		return nil
+	}
+	hasCol, err := hasRLSPostureColumn(ctx, r.db, r.dialect, r.opts.checksumTable)
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	if !hasCol {
+		return nil
+	}
+	if err := checkRLSPostureEnforced(ctx, r.db, r.opts.checksumTable); err != nil {
+		if errors.Is(err, ErrIncompatible) {
+			return err
+		}
+		return errors.Join(ErrIncompatible, err)
 	}
 	return nil
 }
@@ -281,7 +321,7 @@ func (r *SQLRunner) CheckModulesCompatibility(ctx context.Context, modules []Mod
 			return errors.Join(ErrIncompatible, err)
 		}
 	}
-	return nil
+	return r.checkPostgresRLSPosture(ctx)
 }
 
 func formatVersions(versions []int64, limit int) string {

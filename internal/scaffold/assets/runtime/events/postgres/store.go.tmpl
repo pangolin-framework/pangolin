@@ -19,6 +19,7 @@ import (
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/observability"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	persistence "github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -31,10 +32,18 @@ type Store struct {
 	policy   outbox.Policy
 	capacity Capacity
 	clock    clock.Clock
+	rlsMode  database.RLSMode
 }
 
 // StoreOption customizes PostgreSQL event Store construction.
 type StoreOption func(*Store)
+
+// WithRLSMode configures whether PostgreSQL inbox Retry executes set_config.
+func WithRLSMode(mode database.RLSMode) StoreOption {
+	return func(s *Store) {
+		s.rlsMode = mode
+	}
+}
 
 // WithClock injects a deterministic Clock for PostgreSQL outbox/inbox timestamps.
 func WithClock(c clock.Clock) StoreOption {
@@ -275,8 +284,10 @@ func (s *Store) Retry(ctx context.Context, c inbox.Candidate, maxAttempts int, d
 	}
 	defer rollback(tx)
 	e := c.Envelope
-	if _, err = tx.Exec(ctx, `SELECT set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`, e.TenantID, e.ScopeKind, e.ScopeID); err != nil {
-		return err
+	if s.rlsMode.Effective() == database.RLSEnforced {
+		if _, err = tx.Exec(ctx, `SELECT set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`, e.TenantID, e.ScopeKind, e.ScopeID); err != nil {
+			return err
+		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE pangolin_events.inbox SET attempts=attempts+1,state=CASE WHEN attempts+1 >= $4 THEN 'dead' ELSE 'pending' END,next_attempt_at=$5,version=version+1 WHERE consumer_group=$1 AND event_id=$2 AND state='pending' AND version=$3 AND fingerprint=$6`, c.Group, c.ID, c.Version, maxAttempts, s.now().Add(delay), c.Fingerprint)
 	if err != nil {

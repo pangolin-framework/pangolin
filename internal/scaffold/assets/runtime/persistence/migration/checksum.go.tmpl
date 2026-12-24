@@ -46,13 +46,91 @@ func checksumsForBundle(files *bundleFS) (map[int64]migrationDigest, error) {
 	return out, nil
 }
 
-func ensureChecksumTable(ctx context.Context, db *sql.DB, table string) error {
+func ensureChecksumTable(ctx context.Context, db *sql.DB, d database.Dialect, table string) error {
 	query := fmt.Sprintf(
-		"CREATE TABLE IF NOT EXISTS %s (version_id BIGINT PRIMARY KEY, filename VARCHAR(255) NOT NULL, sha256 VARCHAR(64) NOT NULL)",
+		"CREATE TABLE IF NOT EXISTS %s (version_id BIGINT PRIMARY KEY, filename VARCHAR(255) NOT NULL, sha256 VARCHAR(64) NOT NULL, rls_posture VARCHAR(16) NOT NULL DEFAULT 'enforced')",
 		table,
 	)
-	_, err := db.ExecContext(ctx, query)
-	return err
+	if _, err := db.ExecContext(ctx, query); err != nil {
+		return err
+	}
+	hasCol, err := hasRLSPostureColumn(ctx, db, d, table)
+	if err != nil {
+		return err
+	}
+	if !hasCol {
+		alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN rls_posture VARCHAR(16) NOT NULL DEFAULT 'enforced'", table)
+		if _, err := db.ExecContext(ctx, alter); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hasRLSPostureColumn performs a read-only metadata probe so CheckCompatibility
+// works safely on pre-v0.10.0 databases and read-only application roles.
+func hasRLSPostureColumn(ctx context.Context, db *sql.DB, d database.Dialect, table string) (bool, error) {
+	switch d.Effective().Engine {
+	case database.EnginePostgres:
+		schema, tbl := "public", table
+		if s, t, ok := strings.Cut(table, "."); ok {
+			schema, tbl = s, t
+		}
+		var count int
+		if err := db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = 'rls_posture'",
+			schema, tbl,
+		).Scan(&count); err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	case database.EngineMySQL:
+		var count int
+		if err := db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'rls_posture'",
+			table,
+		).Scan(&count); err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	default:
+		rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+				return false, err
+			}
+			if strings.EqualFold(name, "rls_posture") {
+				return true, nil
+			}
+		}
+		return false, rows.Err()
+	}
+}
+
+func checkRLSPostureEnforced(ctx context.Context, db *sql.DB, table string) error {
+	var version int64
+	var filename, posture string
+	q := fmt.Sprintf("SELECT version_id, filename, rls_posture FROM %s WHERE rls_posture <> 'enforced' ORDER BY version_id ASC LIMIT 1", table)
+	err := db.QueryRowContext(ctx, q).Scan(&version, &filename, &posture)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf(
+		"%w: migration %d (%s) was applied with rls_posture=%q; run 'pangolin migrate reconcile-rls --mode=enforced' or set database.postgres.rls_mode=app_only",
+		ErrIncompatible, version, filename, posture,
+	)
 }
 
 func verifyRecordedChecksums(ctx context.Context, db *sql.DB, table string, expected map[int64]migrationDigest) (map[int64]string, error) {
@@ -118,6 +196,7 @@ func recordAppliedChecksums(
 	versionTable, checksumTable string,
 	expected map[int64]migrationDigest,
 	recorded map[int64]string,
+	posture string,
 ) error {
 	set, err := appliedVersions(ctx, db, d, versionTable)
 	if err != nil {
@@ -129,7 +208,10 @@ func recordAppliedChecksums(
 	}
 	sort.Slice(applied, func(i, j int) bool { return applied[i] < applied[j] })
 
-	insertSQL := d.InsertIgnoreSQL(checksumTable, []string{"version_id", "filename", "sha256"})
+	if posture == "" {
+		posture = string(database.RLSEnforced)
+	}
+	insertSQL := d.InsertIgnoreSQL(checksumTable, []string{"version_id", "filename", "sha256", "rls_posture"})
 	for _, ver := range applied {
 		if _, already := recorded[ver]; already {
 			continue
@@ -138,7 +220,7 @@ func recordAppliedChecksums(
 		if !ok {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, insertSQL, want.version, want.filename, want.sha256); err != nil {
+		if _, err := db.ExecContext(ctx, insertSQL, want.version, want.filename, want.sha256, posture); err != nil {
 			return err
 		}
 		recorded[ver] = want.sha256

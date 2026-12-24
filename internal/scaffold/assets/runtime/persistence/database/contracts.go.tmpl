@@ -142,6 +142,26 @@ type Dialect struct {
 	Placeholder func(n int) string
 	// Identifier quotes an identifier chain, for example schema.table.
 	Identifier func(parts ...string) string
+	// PostgresRLSMode carries the configured PostgreSQL RLS mode ("enforced"
+	// default, or "app_only") so dialect-aware stores skip set_config cleanly.
+	PostgresRLSMode RLSMode
+}
+
+// WithRLSMode returns a copy of d configured with mode when d is PostgreSQL.
+func (d Dialect) WithRLSMode(mode RLSMode) Dialect {
+	if d.Effective().Engine != EnginePostgres {
+		return d
+	}
+	d.PostgresRLSMode = mode.Effective()
+	return d
+}
+
+// EffectiveRLSMode returns d's PostgreSQL RLS mode, defaulting to RLSEnforced.
+func (d Dialect) EffectiveRLSMode() RLSMode {
+	if d.Engine != "" && d.Engine != EnginePostgres {
+		return RLSEnforced
+	}
+	return d.PostgresRLSMode.Effective()
 }
 
 // Effective returns d normalized so a zero-value Dialect defaults to
@@ -150,10 +170,15 @@ func (d Dialect) Effective() Dialect {
 	if d.Engine == "" || d.Placeholder == nil || d.Identifier == nil {
 		if d.Engine != "" {
 			if resolved, err := DialectForEngine(string(d.Engine)); err == nil {
+				if resolved.Engine == EnginePostgres {
+					resolved.PostgresRLSMode = d.PostgresRLSMode
+				}
 				return resolved
 			}
 		}
-		return PostgresDialect
+		out := PostgresDialect
+		out.PostgresRLSMode = d.PostgresRLSMode
+		return out
 	}
 	return d
 }
@@ -344,7 +369,18 @@ func DialectFromConfig(r config.Reader, key string) (Dialect, error) {
 	if !ok || strings.TrimSpace(raw) == "" {
 		return Dialect{}, fmt.Errorf("%w: missing configuration key %q", ErrUnsupportedEngine, key)
 	}
-	return DialectForEngine(raw)
+	d, err := DialectForEngine(raw)
+	if err != nil {
+		return Dialect{}, err
+	}
+	if d.Engine == EnginePostgres {
+		mode, err := RLSModeFromConfig(r, "database.postgres.rls_mode")
+		if err != nil {
+			return Dialect{}, err
+		}
+		d = d.WithRLSMode(mode)
+	}
+	return d, nil
 }
 
 // IsUniqueViolation reports whether err represents a unique or primary-key

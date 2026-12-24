@@ -70,6 +70,7 @@ type Store struct {
 	policy   outbox.Policy
 	capacity Capacity
 	clock    clock.Clock
+	rlsMode  dbport.RLSMode
 }
 
 var _ outbox.Store = (*Store)(nil)
@@ -77,6 +78,20 @@ var _ inbox.Store = (*Store)(nil)
 
 // StoreOption customizes events database Store construction.
 type StoreOption func(*Store)
+
+// WithRLSMode configures whether PostgreSQL inbox Retry executes set_config.
+func WithRLSMode(mode dbport.RLSMode) StoreOption {
+	return func(s *Store) {
+		s.rlsMode = mode
+	}
+}
+
+func (s *Store) effectiveRLSMode() dbport.RLSMode {
+	if s.rlsMode != "" {
+		return s.rlsMode.Effective()
+	}
+	return s.dialect.EffectiveRLSMode()
+}
 
 // WithClock injects a deterministic Clock for outbox/inbox timestamps, leases,
 // and retry schedules.
@@ -548,7 +563,7 @@ func (s *Store) Retry(ctx context.Context, c inbox.Candidate, maxAttempts int, d
 	defer rollbackSQL(tx)
 	d := s.dialect
 	e := c.Envelope
-	if d.Engine == dbport.EnginePostgres {
+	if d.Engine == dbport.EnginePostgres && s.effectiveRLSMode() == dbport.RLSEnforced {
 		if _, err = tx.ExecContext(ctx, `SELECT set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`, e.TenantID, e.ScopeKind, e.ScopeID); err != nil {
 			return err
 		}
