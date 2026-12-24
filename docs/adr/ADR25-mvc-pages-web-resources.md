@@ -1,6 +1,6 @@
 # ADR25：MVC、Pages、靜態檔、隔離模板與模組 Web 資源
 
-- **狀態**：Accepted（0.9.0-dev，依[規劃書](../../design/panGOlin-framework_MVC、Pages%20與模組%20Web%20資源規劃書.md)）
+- **狀態**：Accepted（0.9.0-dev，依[規劃書](../../design/panGOlin-framework_MVC%20及%20Pages%20與模組%20Web%20資源規劃書.md)）
 - **影響範圍**：`kernel/runtime`、`kernel/app`、`transport/http`、`transport/http/webassets`、`transport/http/staticfiles`、`transport/http/views`、`transport/http/mvc`、`transport/http/pages`、`internal/scaffold`
 
 ## 決策

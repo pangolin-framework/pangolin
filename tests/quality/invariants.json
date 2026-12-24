@@ -965,7 +965,7 @@
     "id": "INV-AI-001",
     "owner": "modules/aitools",
     "statement": "每次清單、呼叫、恢復、重播與查詢均須通過當前 panGOlin 授權與 OAuth 委派天花板；舊清單、同意與 readOnlyHint 絕不擴權。",
-    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "spec": "design/panGOlin-framework_AI Agent 及工具與 MCP 模組開發計畫.md#s-10",
     "usecases": [
       "UC-AI-01",
       "UC-AI-02"
@@ -983,7 +983,7 @@
     "id": "INV-AI-002",
     "owner": "modules/aitools",
     "statement": "認領以 expectedRevision 與 claim_token CAS 成功為界，業務成功以根 UOW Commit 確認為界；禁止對 Unknown 盲目重送。",
-    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "spec": "design/panGOlin-framework_AI Agent 及工具與 MCP 模組開發計畫.md#s-10",
     "usecases": [
       "UC-AI-03"
     ],
@@ -999,7 +999,7 @@
     "id": "INV-AI-003",
     "owner": "modules/aiagent",
     "statement": "ConversationStore 為中立真源；ProviderContextStore 綁定 Provider、Model、AuthRevision 與 PolicyVersion，異動即失效。",
-    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "spec": "design/panGOlin-framework_AI Agent 及工具與 MCP 模組開發計畫.md#s-10",
     "usecases": [
       "UC-AI-04",
       "UC-OPENAI-01"
@@ -1017,7 +1017,7 @@
     "id": "INV-AI-004",
     "owner": "modules/aiworkspace",
     "statement": "硬天花板與 platform/settings.IsLocked 永遠高於 Workspace；政策繼承依可信 Ancestry 且權威故障 fail-closed。",
-    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "spec": "design/panGOlin-framework_AI Agent 及工具與 MCP 模組開發計畫.md#s-10",
     "usecases": [
       "UC-AI-05"
     ],
@@ -1033,7 +1033,7 @@
     "id": "INV-AI-005",
     "owner": "modules/mcp",
     "statement": "單一 MCP 安裝在 ScopeModeMultiOrg 下動態重驗每個組織權限，剝離式信封不污染業務 DTO，固定 owner 不可逃逸。",
-    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "spec": "design/panGOlin-framework_AI Agent 及工具與 MCP 模組開發計畫.md#s-10",
     "usecases": [
       "UC-MCP-01"
     ],
@@ -1049,7 +1049,7 @@
     "id": "INV-AI-006",
     "owner": "modules/aiagent",
     "statement": "LLM、外部 MCP 與人審等待期間活動 UOW 數必為 0；出站 HTTP 強制 SSRF 與憑證隔離，stdio 強制白名單與環境淨化。",
-    "spec": "design/panGOlin-framework_AI Agent、工具與 MCP 模組開發計畫.md#s-10",
+    "spec": "design/panGOlin-framework_AI Agent 及工具與 MCP 模組開發計畫.md#s-10",
     "usecases": [
       "UC-AI-06",
       "UC-MCP-02"

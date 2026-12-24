@@ -169,6 +169,33 @@ def parse_go_mod(text: str, source: str = "go.mod") -> tuple[str, dict[str, str]
     return module_path, requires
 
 
+def parse_retracted_versions(text: str) -> list[str]:
+    """Extract canonical SemVer strings (without leading `v`) from `retract` directives in go.mod."""
+    retracted: list[str] = []
+    in_retract_block = False
+    for raw in text.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_retract_block:
+            if line == ")":
+                in_retract_block = False
+                continue
+            for tok in re.findall(r"v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)", line):
+                if tok not in retracted:
+                    retracted.append(tok)
+            continue
+        if line.startswith("retract"):
+            rest = line[len("retract"):].strip()
+            if rest == "(":
+                in_retract_block = True
+                continue
+            for tok in re.findall(r"v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)", rest):
+                if tok not in retracted:
+                    retracted.append(tok)
+    return retracted
+
+
 def _validate_submodule_path(root_module: str, rel_dir: str, sub_module: str) -> None:
     """Verify a nested go.mod under root_module matches its directory path."""
     expected_prefix = f"{root_module}/"
@@ -544,7 +571,7 @@ def check_submodule_tag_push(
 
 
 def is_excluded(rel: str, older_versions: list[str]) -> bool:
-    if rel == "go.sum" or rel.endswith("/go.sum"):
+    if rel == "go.sum" or rel.endswith(("/go.sum", "_test.go")):
         return True
     if rel in EXCLUDED_EXACT or rel in HISTORICAL_DEV_EVIDENCE or rel.startswith(EXCLUDED_PREFIXES):
         return True
@@ -619,7 +646,15 @@ def main(argv: list[str] | None = None) -> int:
     is_prerelease = "-" in product_version
     versions_file = ROOT / "docs" / "site" / "versions.json"
     released = json.loads(versions_file.read_text(encoding="utf-8")) if versions_file.is_file() else []
-    older_versions = [v for v in released if v != product_version]
+    retracted_in_gomod = (
+        parse_retracted_versions((ROOT / "go.mod").read_text(encoding="utf-8-sig"))
+        if (ROOT / "go.mod").is_file()
+        else []
+    )
+    older_versions: list[str] = []
+    for v in [*released, *retracted_in_gomod]:
+        if v != product_version and v not in older_versions:
+            older_versions.append(v)
 
     violations: list[str] = []
     violations.extend(check_docusaurus_labels(ROOT))

@@ -165,6 +165,7 @@
         "scripts/release_drills.py",
         "scripts/release_manifest.py",
         "scripts/check_release_versions.py",
+        "scripts/check_go_get.py",
         "tools/archguard:TestFrameworkRepositorySelfCheck",
         "tools/archguard:TestArchguardDetectsViolationsAndHonorsEscapeHatches",
         "tools/archguard:TestArchguardV051AuditRegressions",

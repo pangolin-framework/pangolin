@@ -1,6 +1,6 @@
 # ADR26：AI Agent、工具治理、Workspace 與多組織 MCP
 
-- **狀態**：Accepted（0.9.0-dev，依[開發計畫](../../design/panGOlin-framework_AI%20Agent、工具與%20MCP%20模組開發計畫.md)）
+- **狀態**：Accepted（0.9.0-dev，依[開發計畫](../../design/panGOlin-framework_AI%20Agent%20及工具與%20MCP%20模組開發計畫.md)）
 - **影響範圍**：`internal/jsonschema`、`modules/ai`、`modules/ai/openai`、`modules/aitools`（含 `schema`、`toolhttp`、`database`）、`modules/mcp`、`modules/oidcserver/mcp.go`、`modules/aiagent`（含 `database`、`http`）、`modules/aiworkspace`（含 `database`）、`tools/archguard`、`internal/scaffold`
 
 ## 決策
