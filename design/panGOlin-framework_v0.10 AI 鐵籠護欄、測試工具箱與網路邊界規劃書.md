@@ -2,7 +2,7 @@
 
 > **狀態**：`Planned`（對應 [ROADMAP](../ROADMAP.md) `v0.10.0` 與 `v1.0.0` 文件重整規範）  
 > **對照基線**：[VERSION](../VERSION) `0.10.0-dev`（以已發布之 `v0.9.0` 原始碼與測試證據為現況基線）  
-> **契約界線**：本文中所有新增套件、AST 規則碼、CLI 子命令、Go API 與重整流程均為**擬議設計契約**，尚未交付執行期實作。正式需求 ID 與驗收映射於實作階段依 [實作規範書](panGOlin-framework_實作規範書.md) 與 [里程碑規劃書](panGOlin-framework_里程碑規劃書.md) 增列納管；本世代維持**根 `go.mod` 零新增第三方依賴、零新增資料庫遷移**。
+> **契約界線**：本文中所有新增套件、AST 規則碼、CLI 子命令、Go API 與重整流程均為**擬議設計契約**，尚未交付執行期實作。正式需求 ID 與驗收映射於實作階段依 [實作規範書](panGOlin-framework_實作規範書.md) 與 [里程碑規劃書](panGOlin-framework_里程碑規劃書.md) 增列納管；本世代維持**根 `go.mod` 零新增第三方依賴、零新增業務資料表遷移（既有歷史 `.sql` 100% 不可變）**。
 
 ---
 
@@ -113,7 +113,7 @@ func (s *Service) checkCanModifyOrder(ctx context.Context, order domain.Order) e
 - `modules/<name>/infrastructure/repository.go`：基於 `database.EntityMeta[T]`、`database.CurrentWithScope(ctx)` 與 `datafilter` 的跨三庫（PG / MySQL / SQLite）中立倉儲。
 - `modules/<name>/application/service.go`：基於 `application.Runner`（`ReadWrite` / `ReadOnly`、`AuthzTimingInUOW`、冪等鍵與上述 `ResourcePolicy` 雙權限食譜）之應用服務。
 - `modules/<name>/http/routes.go`：綁定 `WithPermission` 與 `WithIdempotencyHeader` 之 `CommandEndpoint` / `QueryEndpoint` 路由註冊器。
-- `modules/<name>/migrations/<5000xxx>_<name>.sql`：含完整 owner 欄位與 PostgreSQL `FORCE RLS` 之遷移範本。
+- `modules/<name>/migrations/<5000xxx>_<name>.sql`：含完整 owner 欄位（**嚴禁寫死 `CHECK(scope_kind='tenant')`**，統一以 `pangolin.resource_scopes` 複合外鍵把關，確保專案後期掛載自訂或平行權限階層時既有業務表零 `ALTER TABLE`；詳見 [可自訂權限隔離階層體系規劃書 §1.3](panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-1)）與 PostgreSQL `FORCE RLS` 之遷移範本。
 - `modules/<name>/module_test.go`：使用 `pangolintest`（§2）驗證真實交易提交／回滾、跨租戶 `404`/`403` 隔離、非本人無 `*.any` 拒絕與 `clock.NewSentinelFake()` 確定性時間戳之整合級測試。
 
 ### 1.5 全工具鏈 AI 規則檔與「反驗收造假＋先語意對齊再施工」紀律
@@ -286,7 +286,62 @@ func (s *Service) checkCanModifyOrder(ctx context.Context, order domain.Order) e
 
 <a id="s-7"></a>
 
-## 7. 實作防踩坑清單（Implementation Pitfalls & Repo Couplings）
+## 7. PostgreSQL RLS 可選配雙態治理、受限雲端單一帳號部署與漸進遷移（高優先）
+
+### 7.1 真實導入痛點與四大實碼阻礙點清查
+
+`panGOlin` 的多租戶與多階層資料隔離第一道主防線由應用層（`persistence/uow` + `security/scope` + `database.EntityMeta[T]` + `OwnerPredicate` + `persistence/datafilter` + `bob`/`ent` + `tools/archguard`）強制執行——MySQL 8.4 與 SQLite 本就無引擎級 RLS（`Capabilities().RowLevelSecurity == false`），全模組依然通過嚴格三庫隔離驗收。PostgreSQL `FORCE ROW LEVEL SECURITY` 是**深度防禦的第二道引擎防線**，但在以下兩大高頻真實場景若無選配開關，將直接阻斷導入：
+
+1. **受限託管雲端 PostgreSQL 或企業 DBA 單一帳號配發**：AWS RDS、Supabase、Neon、Cloud SQL 或客戶內部 PG 常不授予應用團隊 `CREATEROLE` 權限，僅配發單一資料庫擁有者（Table Owner）帳號，無法建立 `pangolin_app`、`pangolin_worker`、`pangolin_scope_authority` 三組分離角色。
+2. **既有舊專案漸進式重構搬遷（Strangler Fig 共用資料庫）**：舊系統（Go／Java／Python／.NET 既有微服務或 BI 報表工具）與新 `panGOlin` 服務過渡期讀寫同一座 PG；一旦開啟 `FORCE RLS`，所有未在每筆交易開頭呼叫 `SELECT set_config('app.tenant_id', ...)` 的舊系統查詢會瞬間被 PG 過濾成 0 筆而全面癱瘓。
+
+逐檔清查現行實碼之 4 處硬綁定點：
+- **阻礙 A（遷移硬寫三角色與 `FORCE RLS`）**：`migrations_postgres/*.sql`（如 [`3100001_scope_catalog.sql`](../persistence/migration/migrations/3100001_scope_catalog.sql)、[`4300001_permissions.sql`](../security/policy/database/migrations_postgres/4300001_permissions.sql)、[`4800025_permissions_v051.sql`](../security/policy/database/migrations_postgres/4800025_permissions_v051.sql)、[`4800027_identity_v051.sql`](../modules/identity/database/migrations_postgres/4800027_identity_v051.sql)、[`4800029_apikey_v051.sql`](../modules/apikey/database/migrations_postgres/4800029_apikey_v051.sql)、[`4950003_aiworkspace.sql`](../modules/aiworkspace/database/migrations_postgres/4950003_aiworkspace.sql)）直接執行 `GRANT ... TO pangolin_app, pangolin_worker`、`CREATE POLICY ... TO pangolin_app` 與 `FORCE ROW LEVEL SECURITY`（缺角色即遷移失敗；且開啟 `FORCE RLS` 後若無對應角色 Policy，連單一 Table Owner 帳號都會讀寫 0 筆）。
+- **阻礙 B（啟動硬拒 Table Owner）**：[`persistence/postgres/role_check.go`](../persistence/postgres/role_check.go) 之 `ValidateAppRole` 硬性要求連線角色不得擁有任何資料表且目標表必開 `FORCE RLS`（否則回 `POSTGRES_UNSAFE_APP_ROLE`）。
+- **阻礙 C（全倉 4 處 `SELECT set_config` 固定往返開銷）**：除 [`persistence/postgres/resource.go:120`](../persistence/postgres/resource.go) 每次 `Begin` 外，[`security/policy/database/store.go:179`](../security/policy/database/store.go)、[`platform/blob/database/store.go:159`](../platform/blob/database/store.go) 與 [`platform/audit/chain.go:484`](../platform/audit/chain.go) 亦在 UOW 外為 PG 額外包一層唯讀交易打 `SELECT set_config(...)`。
+- **阻礙 D（無免改歷史 `.sql` 的姿態切換工具）**：[`persistence/migration/checksum.go`](../persistence/migration/checksum.go) 鎖定所有已發布 `.sql` 檔案的正規 SHA-256，絕不能靠手改歷史遷移檔關閉 RLS。
+
+### 7.2 雙態組態契約（`database.postgres.rls_mode = enforced | app_only`）
+
+| 面向 | `enforced`（**預設，零行為變更**） | `app_only`（**顯式選配，應用層隔離模式**） |
+|---|---|---|
+| **適用場景** | 標準綠地多租戶 SaaS、高合規金融／政府雙重防線部署 | 無 `CREATEROLE` 之雲端託管單一帳號、舊專案共用 PG 漸進搬遷、單租戶極致低延遲部署 |
+| **DB 連線角色要求** | 強制分離遷移 Owner、`pangolin_app`、`pangolin_worker`（及選配 `pangolin_scope_authority`） | **單一普通非 Superuser DB Owner 帳號即可跑完遷移、API 與 Worker**（`ValidateAppRole` 仍拒絕 `SUPERUSER` 除非顯式開發旗標，允許 Table Owner，並於啟動日誌明確記錄 `postgres_rls_mode=app_only`） |
+| **每交易 `set_config`** | `postgres.Resource.Begin` 與 3 個獨立 Store 正常執行 `SELECT set_config(...)` | **全倉 4 處全面跳過 `set_config`**（獨立 Store 在 UOW 外直接走連線池查詢，省去額外 `BEGIN/set_config/COMMIT` 網路往返） |
+| **`Capabilities().RowLevelSecurity`** | `true` | **誠實回報 `false`**（對齊 MySQL / SQLite；若有模組顯式呼叫 `database.Admit(..., Requirements{RowLevelSecurity: true})` 必 fail-closed 回 `DATABASE_CAPABILITY_REQUIRED`，絕不偽裝已啟用引擎 RLS） |
+| **應用層隔離防線** | `uow` + `scope` + `EntityMeta[T]` + `OwnerPredicate` + `datafilter` + `archguard` **＋ PG `FORCE RLS`** | `uow` + `scope` + `EntityMeta[T]` + `OwnerPredicate` + `datafilter` + `archguard`（與 MySQL / SQLite 完全同等強度） |
+
+### 7.3 免改歷史 `.sql` 之遷移過濾器（`WithPostgresRLS(false)`）與雙向 `reconcile-rls`
+
+1. **正規 Checksum 不變＋姿態欄位記錄（`rls_posture`）**：
+   - `persistence/migration` 新增 `WithPostgresRLS(enabled bool)`（預設 `true`）；`pangolin.migration_checksums` 自動向後相容擴充 `rls_posture VARCHAR(16) NOT NULL DEFAULT 'enforced'` 欄位。
+   - **正規 `sha256` 始終以未修改之原始嵌入 `.sql` 位元組計算**（確保日後執行 `reconcile-rls` 升級至 `enforced` 時歷史檔案雜湊 100% 相容！）。
+   - 當 `WithPostgresRLS(false)` 執行遷移時，以 **Goose Statement 解析邊界**（正確涵蓋 `-- +goose StatementBegin ... -- +goose StatementEnd` 多行 `DO $$` 區塊）在送交 PG 執行前精確剝離：(a) `ALTER TABLE ... ENABLE/DISABLE/FORCE/NO FORCE ROW LEVEL SECURITY`；(b) `CREATE/ALTER/DROP POLICY`；(c) 針對 `pangolin_app`、`pangolin_worker`、`pangolin_scope_authority`、`pangolin_host` 之 `GRANT`/`REVOKE` 與專屬 `DO $$` 動態 Policy 建立區塊，保留全部 `CREATE SCHEMA/TABLE/INDEX/FUNCTION` 與資料 DDL/DML。
+2. **啟動期防假安全盲區（Fail-Closed Posture Mismatch Check）**：
+   - 若執行期組態為預設 `rls_mode = enforced`，但 `CheckCompatibility` 讀到 `migration_checksums` 存在 `rls_posture = 'app_only'`（或 `ValidateAppRole` 發現核心表 `relforcerowsecurity = false`），**啟動第一秒立即拒絕 Ready**，並回傳可操作錯誤訊息提示執行 `pangolin migrate reconcile-rls --mode=enforced`（或明確設定 `database.postgres.rls_mode=app_only`），杜絕「以為開了 RLS 其實沒開」的資安盲區。
+3. **雙向無停機重灌遷移工具 `pangolin migrate reconcile-rls --mode=enforced|app_only`**：
+   - 舊專案完成 Strangler Fig 搬遷後，無須重灌資料庫：由 DBA 建好三組角色後執行 `pangolin migrate reconcile-rls --mode=enforced`，工具在持有 `AcquireDeploymentLock` 下重新掃描已套用模組遷移內之權限與 RLS Policy 語句冪等補齊、驗證 `relforcerowsecurity = true` 並將 `rls_posture` 更新為 `enforced`；反之 `--mode=app_only` 可安全卸除 RLS Policy 與 `FORCE RLS` 旗標退回單帳號模式。
+   - `pangolin new`、`pangolin.json`、`--preset crud` 與 `--preset scope` 同步支援 `--postgres-rls=enforced|app_only`。
+
+### 7.4 正式驗收案例（`UC-PGRLS-01`–`UC-PGRLS-05`）與核對準則
+
+嚴格遵循 [`tests/usecases/USE_CASES.md`](../tests/usecases/USE_CASES.md) R1–R14 標準於真實 PostgreSQL 18.7 驗收（禁止以 SQL 字串單元測試代替）：
+
+| UC ID | 優先序／層級 | 對應測試函式與必測變體 | 刺激情境與必驗結果（Oracle） |
+|---|---|---|---|
+| **`UC-PGRLS-01`** | `[P0][I:P]` | `TestUC_PGRLS_01_SingleOwnerNoCreateRoleFullIsolation`<br>• `migrate-all-modules-without-pangolin-roles`<br>• `twin-tenant-and-custom-scope-exact-isolation` | 於真實 PG 18.7 建立獨立測試資料庫與**唯一一個 `NOSUPERUSER NOCREATEROLE NOBYPASSRLS` 普通帳號**（確認 `pg_roles` 不存在 `pangolin_app`/`pangolin_worker`/`pangolin_scope_authority`）→ 以 `WithPostgresRLS(false)` 跑通全套核心＋選用模組（含帶 `DO $$` 之 `3100001`、`4800025`、`4800027`、`4800029`、`4950001`–`4950003`）遷移零報錯；啟動 `rls_mode=app_only` 驗證 `t-alpha` / `t-beta` 雙租戶與自訂階層在業務表、API Key、Settings、Policy、Audit、Outbox/Jobs **100% 讀寫與軟刪除隔離、零跨租戶外洩**。 |
+| **`UC-PGRLS-02`** | `[P0][I:P]` | `TestUC_PGRLS_02_LegacyCoexistenceAndZeroSetConfig`<br>• `legacy-external-sql-unblocked`<br>• `zero-set-config-roundtrips` | **舊系統共用 DB 共存與零 `set_config` 實測**：同一座 `app_only` PG 庫同時以模擬舊系統之原生 `*sql.DB`（完全不呼叫 `set_config`）直連讀寫共用表 → 正常讀回資料列（不被擋成 0 筆）；同時攔截／統計 PG 執行語句，斷言 `postgres.Resource.Begin` 與 `policy`/`blob`/`audit` 獨立讀取發出的 **`set_config` 次數嚴格為 `0`**。 |
+| **`UC-PGRLS-03`** | `[P0][I:P]` | `TestUC_PGRLS_03_PostureMismatchFailClosedAndCapabilities`<br>• `truthful-capability-false-rejects-rls-requirement`<br>• `enforced-config-on-apponly-db-blocks-startup` | ① `app_only` 下 `Capabilities().RowLevelSecurity == false`，呼叫 `database.Admit(..., Requirements{RowLevelSecurity: true})` 必回 `ErrCapabilityRequired`；② 對 `app_only` 建好之 DB 將啟動設定切為 `rls_mode=enforced`（未跑 `reconcile-rls`）→ `CheckCompatibility` 與 `ValidateAppRole` 於任何模組服務流量前立即失敗並點名 `reconcile-rls`。 |
+| **`UC-PGRLS-04`** | `[P0][I:P]` | `TestUC_PGRLS_04_ReconcileRLSBidirectionalUpgrade`<br>• `upgrade-apponly-to-enforced-zero-data-loss`<br>• `downgrade-enforced-to-apponly` | 在 `app_only` 寫入雙租戶資料後，建立三角色並執行 `reconcile-rls --mode=enforced` → ① 既有資料筆數與正規 SHA-256 checksum 100% 吻合、`rls_posture='enforced'`；② 切換 `pangolin_app` 連線通過 `ValidateAppRole`，且在交易內故意下無 `WHERE` 裸 `SELECT` 確認引擎 `FORCE RLS` 真實生效；③ 反向執行 `--mode=app_only` 後單一帳號與外部無 `set_config` 連線恢復暢通。 |
+| **`UC-PGRLS-05`** | `[P1][C:P]` | `TestUC_PGRLS_05_CLIScaffoldAppOnlyInterop` | 子程序執行 `pangolin new --postgres-rls=app_only` + `pangolin module add --preset crud` 於無 `pangolin_*` 角色之 PG 18.7 實例一次通過遷移、`pangolin check` 與整合測試。 |
+
+- **必登錄不變量**：`INV-DB-RLS-001`（誠實能力回報與姿態不符必拒絕啟動，嚴禁假裝啟用 RLS）、`INV-DB-RLS-002`（原始遷移檔 SHA-256 恆定不變且 `reconcile-rls` 雙向轉換零資料遺失）。
+
+---
+
+<a id="s-8"></a>
+
+## 8. 實作防踩坑清單（Implementation Pitfalls & Repo Couplings）
 
 實作 `v0.10.0` 與 `v1.0.0` 文件重整時，必須逐項避開以下已查證之倉庫耦合地雷：
 
@@ -302,5 +357,9 @@ func (s *Service) checkCanModifyOrder(ctx context.Context, order domain.Order) e
 5. **`v1.0.0` 清空 `versions.json` 時的兩處腳本硬耦合**：
    - [`scripts/check_release_versions.py`](../scripts/check_release_versions.py) 依賴 `versions.json` 建立 `older_versions`（同時用於「攔截殘留舊版安裝指令」與 `is_excluded`「豁免 `docs/release-notes/{old}.md` 及 `docs/evidence/v{old}.md`」）；清空 `versions.json` 前**必須先將該腳本改為掃描 `docs/release-notes/*.md` 檔名聯集 `versions.json`**，否則既有 `0.1.0`–`0.12.0` 的發布說明與驗收證據檔反而會被誤判為違規！
    - [`docs/site/scripts/check-build.mjs`](../docs/site/scripts/check-build.mjs) 內有針對舊快照與下拉選單順序的斷言（如 `en/docs/0.1.0/` 特例排除），清零時須一併清理並跑通 `node docs/site/scripts/check-versioning.mjs`。
-6. **核心 `104 / 602` 契約鎖定不變量**：
-   - [`scripts/contracts.py`](../scripts/contracts.py) 與 [`scripts/release_manifest.py`](../scripts/release_manifest.py) 鎖定 M0–M7 既有 104 需求／602 子測映射；新增功能應比照 `v0.9.0` OIDC Server／AI 模組以增量章節、`tests/quality/invariants.json` 與 `tests/usecases/` 擴充，勿破壞歷史鎖定基線。
+6. **核心 `104 / 602` 契約鎖定不變量與可自訂權限階層 SPI 協同**：
+   - [`scripts/contracts.py`](../scripts/contracts.py) 與 [`scripts/release_manifest.py`](../scripts/release_manifest.py) 鎖定 M0–M7 既有 104 需求／602 子測映射（含 `tests/fixtures/modules.json` 兩個既有 Bookstore Profile 名單）；新增功能與 `v0.10.0` 同步交付之**可自訂／平行權限隔離階層核心去硬編碼 SPI**（詳見 [可自訂權限隔離階層體系規劃書](panGOlin-framework_可自訂權限隔離階層體系規劃書.md)）應以增量章節、`tests/quality/invariants.json` 與 `tests/usecases/` 擴充，勿破壞歷史鎖定基線。
+7. **`WithPostgresRLS(false)` 過濾 Goose `DO $$ ... END $$;` 動態 Policy 區塊地雷**：
+   - [`3100001_scope_catalog.sql`](../persistence/migration/migrations/3100001_scope_catalog.sql)、[`4800025_permissions_v051.sql`](../security/policy/database/migrations_postgres/4800025_permissions_v051.sql)、[`4800027_identity_v051.sql`](../modules/identity/database/migrations_postgres/4800027_identity_v051.sql) 與 [`4800029_apikey_v051.sql`](../modules/apikey/database/migrations_postgres/4800029_apikey_v051.sql) 皆使用 `-- +goose StatementBegin ... DO $$ BEGIN EXECUTE format('CREATE POLICY ...'); END $$; -- +goose StatementEnd` 動態建立 `_deployment` 與 `pangolin_host` Policy！過濾器**嚴禁**只按分號 `;` 或單行前綴切分（否則會切碎 PL/pgSQL 語法或殘留半套 Policy 鎖死單一帳號），必須先按 Goose Statement 區塊解析，辨識並整塊略過純 RLS／角色授權區塊。
+8. **`rls_mode = app_only` 全倉 4 處 `set_config` 漏改地雷**：
+   - 全倉共有 **4 處**直接發送 `SELECT set_config('app.tenant_id', ...)`：[`persistence/postgres/resource.go:120`](../persistence/postgres/resource.go)、[`security/policy/database/store.go:195`](../security/policy/database/store.go)、[`platform/blob/database/store.go:144`](../platform/blob/database/store.go) 與 [`platform/audit/chain.go:490`](../platform/audit/chain.go)。實作 `app_only` 時必須將 4 處統一收斂至共用 `RLSMode` 開關（且後三者在 `app_only` 非寫入讀取時無須再額外開 `BeginTx` 唯讀交易），並由 `UC-PGRLS-02` 攔截 SQL 計數驗證 `set_config == 0`。
