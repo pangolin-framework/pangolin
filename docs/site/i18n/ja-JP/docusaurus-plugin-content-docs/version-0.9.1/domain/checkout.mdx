@@ -1,0 +1,364 @@
+---
+title: 書店の会計を注文の明細からレシートまで実装する
+sidebar_label: 書店チェックアウト実践
+description: モジュールと DI で書店の会計 API を組み立て、HTTP リクエストで注文とレシートのコミットとロールバックを確認します。
+---
+
+:::tip[New in v0.9.0]
+
+会員が単価 350 台湾ドルの本を 2 冊と、300 台湾ドルの本を 1 冊購入します。小計はちょうど 1,000 台湾ドルで、100 台湾ドルの割引後に支払う金額は 900 台湾ドルです。確定を 2 回押すとレシートが 2 枚できるでしょうか。レシートの検査に失敗した注文はどうなるでしょうか。
+
+:::
+
+import CodeBlock from '@theme/CodeBlock';
+import entrySource from '../_snippets/checkout.go';
+import compositionSource from '../_snippets/checkout-bootstrap-run.go';
+import useCaseSource from '../_snippets/checkout-application-checkout.go';
+import orderSource from '../_snippets/checkout-domain-order.go';
+import quantitySource from '../_snippets/checkout-domain-quantity.go';
+import discountSource from '../_snippets/checkout-domain-discount.go';
+import portSource from '../_snippets/checkout-domain-repository.go';
+import ordersSource from '../_snippets/checkout-infrastructure-repository.go';
+import receiptsSource from '../_snippets/checkout-infrastructure-receipt.go';
+import fixturesSource from '../_snippets/checkout-internal-demo-fixtures.go';
+import demoSource from '../_snippets/checkout-internal-demo-run.go';
+import domainTests from '../_snippets/checkout-domain-order_test.go';
+import flowTests from '../_snippets/checkout-main_test.go';
+import httpSource from '../_snippets/checkout-transport-http-orders.go';
+import httpTests from '../_snippets/checkout-bootstrap-http_test.go';
+import serverSource from '../_snippets/checkout-bootstrap-server.go';
+import querySource from '../_snippets/checkout-application-query.go';
+import readSource from '../_snippets/checkout-infrastructure-query.go';
+import portsSource from '../_snippets/checkout-application-ports.go';
+import checkoutModuleSource from '../_snippets/checkout-bootstrap-checkout.go';
+import moduleTests from '../_snippets/checkout-bootstrap-module_test.go';
+
+## 実行して保存結果を確認する
+
+**v0.9.1 のソース**とプロジェクト指定の Go 1.27.4 を使い、リポジトリ直下から実行します。サンプルのモジュールは `replace` でローカルのフレームワークを参照します。起動のたびに SQLite のメモリ内データベースを作成するため、Docker や外部サービスは不要です。
+
+リポジトリ直下の `VERSION` が `0.9.1` で、`examples/basics/checkout/main.go` があることを確認してください。これ以前のリリースにはこの例が含まれていません。`examples/basics/go.mod` の `replace github.com/pangolin-framework/pangolin => ../..` がローカルのリポジトリソースを参照します。
+
+既定モードでは一時的なローカル HTTP サーバーを起動します。クライアントは 3 回の POST のたびに GET で結果を照会します。表示後にサーバーは自動停止します。
+
+```sh
+cd examples/basics
+go run ./checkout
+```
+
+```text
+O-7 committed status=confirmed version=2 discount=100 due=900 receipts=1
+O-7 already-confirmed status=confirmed version=2 discount=100 due=900 receipts=1
+O-8 receipt-failed status=draft version=1 discount=0 due=0 receipts=0
+```
+
+各行は[作業単位](../data/unit-of-work.md)の終了後にデータベースを読み直した結果です。どちらも同じ明細を持つ第 1 版の下書きから始まります。
+
+- **`O-7` の初回確定**で集約ルートとレシートを同時にコミットします。注文は第 2 版になり、支払額は 900 台湾ドルです。
+- **`O-7` の再確定**では、確定済みのためルートが変更を拒否します。新しいイベントは発生せず、版もレシート数も変わりません。
+- **`O-8` の確定**ではレシート挿入後の検査を意図的に失敗させます。両方の書き込みが取り消されます。`due=0` は下書きに支払額がまだ記録されていないことを表し、会計は未完了です。
+
+## HTTP API を呼び出す
+
+`examples/basics` に移動し、最初の端末でサーバーを起動します。新しい下書き 2 件を用意してリクエストを待ちます。
+
+```sh
+go run ./checkout -serve
+```
+
+既定では `http://127.0.0.1:18089` だけで待ち受けます。ポートが使用中の場合は `-port 0` を追加し、以下の URL を表示されたアドレスに置き換えてください。Ctrl+C で停止し、再起動するとデータが初期化されます。
+
+別の端末で次のコマンドを順番に実行します。Windows PowerShell では `curl.exe` を使います。`demo-clerk` は照会と会計、`demo-reader` は照会のみ可能です。どちらもテナント `shop` に紐づくローカル実習専用の公開トークンです。
+
+### 1. 下書きを照会して注文を確定する
+
+```sh
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-7
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-7/checkout
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-7
+```
+
+最初の GET では第 1 版の `draft` が返ります。POST に必要なのはパスの注文番号だけで、リクエストボディは不要です。サーバーで会員資格を取得して割引額を計算し、コミット成功後に `200 OK` を返します。
+
+```json
+{"orderId":"O-7","status":"confirmed","version":2,"discount":100,"due":900}
+```
+
+最後の GET は新しい読み取り専用トランザクションで注文とレシートを読み直します。`receipts` は照会結果だけに含まれます。
+
+```json
+{"orderId":"O-7","status":"confirmed","version":2,"discount":100,"due":900,"receipts":1}
+```
+
+### 2. 再確定とロールバックを試す
+
+```sh
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-7/checkout
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-8/checkout
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-8
+```
+
+どちらの POST も `application/problem+json` を返します。`O-7` は集約ルートが再確定を拒否して `409 ORDER_ALREADY_CONFIRMED` を返します。`O-8` はレシート挿入後にハンドラーが意図的に失敗し、`500 RECEIPT_CHECK_FAILED` になります。2 件目の主なフィールドを抜粋します。
+
+```json
+{
+  "status": 500,
+  "code": "RECEIPT_CHECK_FAILED",
+  "transactionCode": "UOW_ROLLBACK_ONLY",
+  "outcome": "rolled_back"
+}
+```
+
+`code` は失敗の原因、`transactionCode` はコミットできなくなった状態、`outcome` はロールバックの完了を示します。追跡には完全な応答に含まれる `operationId` を使います。`outcome` が `unknown` のときは再試行前に結果を照合します。最後の GET で元の下書きを確認できます。
+
+```json
+{"orderId":"O-8","status":"draft","version":1,"discount":0,"due":0,"receipts":0}
+```
+
+### 3. 入口の認可を確認する
+
+```sh
+curl -i http://127.0.0.1:18089/orders/O-8
+curl -i -X POST -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-8/checkout
+```
+
+認証情報がないか無効な場合は `401`、閲覧者による会計は `403` です。いずれもユースケース実行前に拒否されます。店員が本文やクエリパラメーターを送ると `400 INVALID_REQUEST`、スコープ内で注文が見つからない場合は `404 ORDER_NOT_FOUND` が返ります。
+
+注文 ID は大文字の `O-` と 1～12 桁の数字で指定します。`demo-reader` で `/orders/abc` を取得すると `400 INVALID_ORDER_ID`、`/orders/O-9` なら `404 ORDER_NOT_FOUND` です。`respond` は保存時のバージョン不一致を `409 VERSION_CONFLICT`、ドメインルール違反を `422 INVALID_ORDER` に変換します。
+
+## プロジェクト構成を確認する
+
+このチュートリアルは `examples/basics/checkout` で単独実行できます。`examples/bookstore` にある[書店システム全体](../tutorials/bookstore.md)は PostgreSQL とワーカーを使います。起動は `bootstrap/run.go`、リクエストは `transport/http/orders.go` から `application/checkout.go` と `application/query.go` へ進んでください。業務ルールは `domain/`、永続化は `infrastructure/` にあります。
+
+```text
+examples/basics/checkout/
+├── main.go
+├── bootstrap/
+│   ├── checkout.go
+│   ├── module_test.go
+│   ├── run.go
+│   ├── server.go
+│   └── http_test.go
+├── transport/http/
+│   └── orders.go
+├── application/
+│   ├── ports.go
+│   ├── checkout.go
+│   └── query.go
+├── domain/
+│   ├── order.go
+│   ├── quantity.go
+│   ├── discount.go
+│   ├── repository.go
+│   └── order_test.go
+├── infrastructure/
+│   ├── repository.go
+│   ├── query.go
+│   └── receipt.go
+├── internal/demo/
+│   ├── fixtures.go
+│   └── run.go
+└── main_test.go
+```
+
+**`repository.go` が二つある理由**　`domain.OrderRepository` が `Load` と `Save` を定義します。`CheckoutModule.Configure` は `infrastructure.NewOrders` を一度だけ登録します。その戻り値は更新用の `domain.OrderRepository` と参照用の `application.OrderReader` を両方実装しています。コンテナが引数の型から依存先を解決するため、アプリケーション層で SQLite をインポートする必要はありません。
+
+## 6 つの役割と連携
+
+| 概念 | コード | 会計での役割 |
+|---|---|---|
+| [エンティティ](entity.md) | `Line` | 注文番号と明細番号で識別します。`O-7` と `O-8` の `L-1` は別の明細です。 |
+| [値オブジェクト](value-objects.md) | `Quantity` | 1 明細あたり 1～99 冊に制限し、DB からの復元時にも検査します。 |
+| [集約ルート](aggregate-root.md) | `Order.Confirm` | 注文全体を 99 冊までに制限し、支払額を計算して下書きを一度だけ確定します。 |
+| [ドメインサービス](domain-service.md) | `DiscountPolicy.Quote` | 顧客、会員資格、小計を照合して割引額を決めます。 |
+| [リポジトリ](repository.md) | `OrderRepository` | 現在の所有者の注文と明細を取得し、元の版を条件に保存します。 |
+| [ドメインイベント](domain-event.md) | `OrderConfirmed` | 注文番号、確定時の版、支払額をレシート処理に渡します。 |
+
+## モジュールと DI で会計 API を組み立てる
+
+`api.NewHandler` が受け取る二つのインターフェースは、どこで実装と結び付くのでしょうか。まず起動時に宣言する依存関係を、次にリクエストを処理する順序を追います。
+
+```text
+app.Run → HTTPModule ── DependsOn → CheckoutModule
+
+HTTP → Routes → scopedHandler → NewHandler
+                                ├─ POST → Confirmation.Run → Checkout.Run
+                                └─ GET  → Inquiry.Get      → Orders.Get
+```
+
+### 1. 公開する操作を決める
+
+`CheckoutModule` がユースケースを提供します。`HTTPModule` に必要なのは注文の確定と概要の取得です。ハンドラーから呼び出せる操作を二つのインターフェースで表します。
+
+<CodeBlock language="go" title="examples/basics/checkout/application/ports.go">{portsSource}</CodeBlock>
+
+`HTTPModule.DependsOn` は `module.Of[CheckoutModule]()` で直接依存を宣言します。提供側は `module.Contract` でインターフェースを指定し、`module.As` でコンストラクターの戻り値に対応付け、`Export` で依存元に公開します。両方のモジュールを読み込んでも、直接依存の宣言がなければ HTTP 側にサービスを注入できません。
+
+### 2. ライフタイムごとにコンストラクターを登録する
+
+`Configure` ではコンストラクターを登録し、登録時のエラーを `Err()` で返します。次の表とコードの `Singleton`、`Operation` を照らし合わせてください。
+
+| 登録元とライフタイム | 提供するもの | 使い方 |
+|---|---|---|
+| `checkout` · `Singleton` | SQLite、方言、`Orders`、`Receipts` | プールを共有し、呼び出しごとの context からトランザクションを取得します。 |
+| `checkout` · `Singleton` | `newBus`、`newWorkUnits`、会員検索、割引ポリシー | 会計と UOW マネージャーはバスを共有し、イベントはトランザクションごとにキューに入ります。 |
+| `checkout` · `Operation` | `NewCheckout` → `Confirmation`、`NewOrders` → `Inquiry` | 各ユースケースのコンストラクター引数に必要な依存先を注入します。 |
+| `checkout-http` · `Singleton` | `api.Authorize` | 関数を共有し、認証情報は毎回検証します。 |
+| `checkout-http` · `Operation` | `api.NewHandler` | 同じ操作スコープではハンドラーを再利用し、次のリクエストでは新しく生成します。 |
+
+<details>
+<summary>会計モジュールの登録、イベント処理、リソース解放の全コード</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/checkout.go">{checkoutModuleSource}</CodeBlock>
+
+</details>
+
+`newWorkUnits` は `uow.UnitOfWorkManager` を埋め込んだ具象型 `workUnits` を返します。同様に `*local.Bus` は `application.EventQueue` を実装します。これらはモジュール内部で解決します。HTTP 側から DI を通じて非公開のリポジトリや SQLite リソースを取得することはできません。
+
+### 3. ホストを起動し、リクエストを処理する
+
+1. `main.go` が `bootstrap.Run` または `bootstrap.Serve` を選びます。どちらも `HTTPModule` をルートに `app.Run` を呼びます。依存関係の検証と共有サービスの生成後、`CheckoutModule.Start` がサンプルデータを準備し、`HTTPModule.Start` が待ち受けを開始します。`OnReady` でデモを実行するか URL を表示します。
+2. `Routes` が認可と入力検証を終えると、`scopedHandler` が `rt.OpenScope(ctx)` で操作スコープを開きます。`module.Resolve[*api.Handler](ctx, scope)` を呼び出すと、コンテナが二つのユースケースを `api.NewHandler` に渡します。
+3. テナントとリソースのスコープでアクセス可能なデータを、DI スコープでインスタンスの共有範囲を、作業単位で一緒にコミットする変更を決めます。POST と GET はそれぞれトランザクションを開き、ハンドラーが戻った後に `scope.Close` が操作用のリソースを解放します。
+
+停止時は `WorkGroup` が新規受付を止め、処理中のリクエストを待ちます。`HTTPModule.Stop` がサーバーを停止し、コンテナが `openDatabase` の返した解放関数を呼びます。起動時にポートが使用中だった場合も、開いたデータベースは解放されます。
+
+各 API の詳細は[モジュール](../fundamentals/modules.md)、[依存性注入](../fundamentals/dependency-injection.mdx)、[起動と停止](../fundamentals/application-startup.mdx)を参照してください。
+
+<details>
+<summary>エントリーポイント、HTTP モジュール、リクエストごとの DI スコープ</summary>
+
+`run.go` の `app.Participants(root.work)` と `server.go` の `work.Enter`、`defer done()` を見比べてください。この三か所でホストが処理中のリクエストを把握します。
+
+<CodeBlock language="go" title="examples/basics/checkout/main.go">{entrySource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/run.go">{compositionSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/server.go">{serverSource}</CodeBlock>
+
+</details>
+
+## HTTP リクエストからアプリケーション層を追う
+
+**トランスポート層**の `Routes` は期限を 5 秒に設定し、Bearer トークンを抽出します。`demo.Authorize` で権限を確認してテナントを紐付け、ルート、注文 ID、入力を検証します。`NewHandler` は二つのアプリケーションインターフェースを受け取り、`ServeHTTP` が認可済みの context をユースケースに渡します。
+
+| リクエスト | アプリケーション層 | トランザクションと応答 |
+|---|---|---|
+| `POST /orders/{id}/checkout` | `Checkout.Run` | `CommandResult` が書き込み可能な作業単位を開始します。注文とレシートを一緒にコミットした後で結果を JSON にします。 |
+| `GET /orders/{id}` | `Orders.Get` | `OrderReader` が同じ読み取り専用トランザクションで注文とレシートを取得し、必要な項目だけを返します。 |
+
+<details>
+<summary>HTTP ルーティング、認可、エラー応答</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/transport/http/orders.go">{httpSource}</CodeBlock>
+
+</details>
+
+`respond` は `NewProblemError` で HTTP ステータスと公開用コードを付け、`WriteError` がトランザクション結果を判定できるよう原因を保持します。成功時の `status` は注文状態の文字列、Problem Details の `status` は HTTP ステータスの数値です。クライアントは HTTP ステータスコードを確認してからデコード形式を選びます。
+
+## Checkout.Run を順に追う
+
+`Checkout.Run` は `manager.Current(ctx)` で既存の作業単位を確認し、有効なら `uow.ErrBusy` を返します。自身が開始したルートトランザクションのコミットを待ってから成功を返せます。コールバック内ではリポジトリとイベントキューの両方に `work` を渡します。
+
+<CodeBlock language="go" title="examples/basics/checkout/application/checkout.go">{useCaseSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/application/query.go">{querySource}</CodeBlock>
+
+### 1. 注文を復元する
+
+`Orders.Load` は同じ `work` でルートと明細を取得します。`OwnerModeScopeAware` により、両方の検索をバインド済みのテナント、スコープ種別、スコープ ID に限定します。`Quantity` の復元時に `framework.Check` で検証し、0 冊の行があれば読み込みに失敗します。
+
+`Page(100, 0)` で 100 行取得するのは、各明細が最低 1 冊で、有効な注文の明細は最大 99 行だからです。1 行多く読み取ることで、先頭 99 行だけで精算してしまうのを防ぎます。`Load` は `rows.Err()` を確認してカーソルを閉じ、後続の処理が同じ接続を使えるようにします。
+
+`Orders.Load` は列を `domain.OrderState` と `[]domain.Line` に読み込み、`domain.RestoreOrder` を呼び出します。保存済みの版を維持し、明細のスライスをコピーします。`Order.State()` は明細を含まない値のコピーを返します。アプリケーション層はそこから顧客と元の版を取得し、リポジトリは確定後のコピーから金額を取得します。どちらもルートの非公開フィールドを直接変更できません。
+
+### 2. 金額と状態を決める
+
+`Checkout` は注文の顧客番号で会員情報を取得します。`Order.Confirm` は下書き状態、明細、総冊数を検査し、台湾ドル単位で `350 × 2 + 300 × 1 = 1,000` を計算します。単価は 1～1,000,000 に制限しています。`Quote` は顧客の一致を確認してから資格に応じた割引額を返します。資格が失効していれば定価で購入できますが、別の顧客の情報なら会計を中止します。
+
+ルートは割引額の範囲を確認し、版を進めて `OrderConfirmed` を返します。この段階で確定しているのはメモリ上の注文だけです。
+
+### 3. 保存してからイベントをキューに入れる
+
+`Save` は `BuildOptimisticUpdate` で所有者、注文番号、元の版 1 を照合します。ほかの更新が先に成功し、更新件数が 0 件になると、`framework.ErrVersionConflict` を返し、`Enqueue` には進みません。この会計ではルートだけを更新します。明細編集を追加する場合もルートを通し、同一トランザクションでルートの版を進めると会計時に変更を検出できます。
+
+`eventdb.Resource` によりコミット前にルートがイベントを処理します。優先度 10 の `Receipts.Record` がレシートを保存し、優先度 20 の `demo.CheckReceipt` が検査します。検査に失敗すると `CommandResult` がエラーを返し、ハンドラーはメモリ上の確定結果を成功として返しません。
+
+## 境界値をテストする
+
+`examples/basics` にいる状態で実行します。`checkout/domain/order_test.go` はデータベースを起動せずにドメインモデルを直接呼び出します。
+
+```sh
+go test -v ./checkout/...
+```
+
+| テスト | 確認する結果 |
+|---|---|
+| `threshold` / `below` / `inactive` | 条件を満たすと 900、350 の本を 1 冊減らすと 650、元の注文で資格が失効していれば 1,000 です。 |
+| `wrong_customer` | 確定を拒否し、第 1 版の下書きを維持します。配信できるイベントはありません。 |
+| `99_copies` / `100_copies` | 98 冊と 1 冊なら成功します。99 冊と 1 冊はどちらの数量も有効ですが、合計冊数でルートが拒否します。 |
+| `TestInvalidQuantity` | 1 行の数量が 0 冊または 100 冊なら値オブジェクトの生成時に拒否します。 |
+| `TestRestoreKeepsVersionAndOwnsLines` | 第 7 版を復元し、外部の明細を変更しても元の価格で計算され、第 8 版になることを検証します。 |
+| `TestCheckoutFlow` | `main_test.go` がアプリケーション全体を起動し、SQLite で 3 回のトランザクション終了後の状態を確認します。 |
+| `TestCheckoutHTTP` | 実際の HTTP リクエストで認可、入力検証、再確定、ロールバックを確認し、SQLite のレシート件数と照合します。 |
+| `TestOperationScopeAndVisibility` | 同じスコープ内でハンドラーを再利用し、別のスコープでは新しく生成します。HTTP 側から非公開の SQLite リソースとリポジトリは取得できません。 |
+| `TestMissingModuleEdge` | 直接依存の宣言が欠けると、データベースを開く前に起動が失敗します。 |
+| `TestListenerFailureReleasesDatabase` | ポートが使用中なら Ready にならず、データベースは一度だけ閉じられます。 |
+
+## 層ごとにコードを読む
+
+Go コードは実行可能なサンプルから直接取り込んでいます。エントリーポイントとモジュールは組み立ての節で、ドメイン型、永続化、デモデータ、テストは以下で確認できます。
+
+<details>
+<summary>ドメインモデルとリポジトリのインターフェース</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/order.go">{orderSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/quantity.go">{quantitySource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/discount.go">{discountSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/repository.go">{portSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>注文リポジトリとレシートの保存</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/repository.go">{ordersSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/receipt.go">{receiptsSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/query.go">{readSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>初期データ、障害の再現、結果の照合</summary>
+
+ロールバックの原因を確認するには、`internal/demo/fixtures.go` の `CheckReceipt` 内だけで `"O-8"` を `"O-9"` に変えて `go run ./checkout` を再実行します。3 行目も `committed`、`version=2`、`receipts=1` になります。テストの前に変更を戻してください。
+
+<CodeBlock language="go" title="examples/basics/checkout/internal/demo/fixtures.go">{fixturesSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/internal/demo/run.go">{demoSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>ドメイン、HTTP、モジュール、DI のテスト</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/order_test.go">{domainTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/main_test.go">{flowTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/http_test.go">{httpTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/module_test.go">{moduleTests}</CodeBlock>
+
+</details>
+
+## 自分のプロジェクトに取り込む
+
+1. 同じバージョンのフレームワークを使う Go モジュール直下に `checkout/` を丸ごとコピーします。`module example.org/shop` の場合はテストを含む全 Go ファイルで `example.com/pangolin-basics/checkout/` を `example.org/shop/checkout/` に置換します。モジュール直下で `go mod tidy`、`go test ./checkout/...`、`go run ./checkout` を実行し、出力の 3 行を照合します。
+2. `HTTPModule.Configure` の `demo.Authorize` を実際の認証、テナントの紐付け、リソース認可に置き換えます。`CheckoutModule.Configure` の `demo.Member` とインメモリ DB のコンストラクターを差し替えます。テーブルはデプロイ時のマイグレーションで作り、`CheckoutModule.Start` の `demo.Prepare`、固定の認証情報、`newBus` の `demo.CheckReceipt` を取り除きます。`Receipts.Record` はトランザクション内に残します。
+3. 再確定の拒否は注文の状態を守ります。通信が切れた後に初回の結果を取得するには[コマンドの冪等性](../data/idempotency.md)を利用します。レシートのメール送信など SQL で取り消せない処理は [Outbox](../events/reliable-delivery.md) を使ってコミット後に配信します。
