@@ -1,7 +1,7 @@
 # panGOlin-framework｜v0.12 決策規則引擎與高階企業身分規劃書
 
 > **狀態**：`Planned`（對應 [ROADMAP](../ROADMAP.md) `v0.12.0` 與 `v1.x` 選配 CGO `decisions/onnx` 子模組）  
-> **對照基線**：[VERSION](../VERSION) `0.10.0-dev`（以已發布之 `v0.9.0` `internal/jsonschema`、`modules/ai`、`security/identity`、`security/policy` 實碼為基礎）  
+> **對照基線**：[VERSION](../VERSION) `0.10.0-dev`（以已發布之 `v0.9.1` `internal/jsonschema`、`modules/ai`、`security/identity`、`security/policy` 實碼為基礎）  
 > **契約界線**：本文中所有新增套件、編譯器規則、資料表與遷移編號（規劃於 `4970xxx` 區間，嚴格 `< 5000000`）均為**擬議設計契約**，尚未交付執行期實作。核心與純 Go 模組維持 **100% 零 CGO、根 `go.mod` 零新增第三方依賴與跨三庫（PostgreSQL / MySQL / SQLite）可攜性**。
 
 ---
