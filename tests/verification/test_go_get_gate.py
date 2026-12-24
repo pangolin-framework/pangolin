@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -95,6 +96,50 @@ class GoGetInstallabilityGateTests(unittest.TestCase):
                     "github.com/pangolin-test-fixture/fw/sub/ext",
                 ],
             )
+
+    def test_verify_go_get_inside_git_hook_worktree_env_preserves_annotated_tags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pg-goget-hookenv-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git_env = check_go_get._sanitized_env()
+            git_env.update({
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            })
+            subprocess.run(["git", "init", "-b", "main", "--quiet"], cwd=repo, check=True, env=git_env)
+            (repo / "VERSION").write_text("0.1.0\n", encoding="utf-8", newline="\n")
+            (repo / "go.mod").write_text(
+                "module github.com/pangolin-test-fixture/hookfw\n\ngo 1.27.0\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (repo / "pkg.go").write_text("package hookfw\n\nconst V = 1\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=git_env)
+            subprocess.run(["git", "commit", "--quiet", "-m", "release v0.1.0"], cwd=repo, check=True, env=git_env)
+            subprocess.run(["git", "tag", "-a", "v0.1.0", "-m", "annotated v0.1.0"], cwd=repo, check=True, env=git_env)
+            tag_obj_before = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.1.0"], cwd=repo, text=True, env=git_env).strip()
+            tag_type_before = subprocess.check_output(["git", "cat-file", "-t", "refs/tags/v0.1.0"], cwd=repo, text=True, env=git_env).strip()
+            self.assertEqual(tag_type_before, "tag")
+
+            # Simulate environment exported by `git -c ... -C <worktree> push origin v0.1.0` inside `.githooks/pre-push`.
+            polluted = {
+                "GIT_DIR": str((repo / ".git").resolve()),
+                "GIT_COMMON_DIR": str((repo / ".git").resolve()),
+                "GIT_WORK_TREE": str(repo.resolve()),
+                "GIT_INDEX_FILE": str((repo / ".git" / "index").resolve()),
+                "GIT_PREFIX": "",
+                "GIT_CONFIG_PARAMETERS": "'credential.helper='",
+            }
+            with mock.patch.dict(os.environ, polluted, clear=False):
+                result = check_go_get.verify_go_get(repo, rev="HEAD", version="v0.1.0")
+
+            self.assertEqual(result["status"], "passed")
+            tag_obj_after = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.1.0"], cwd=repo, text=True, env=git_env).strip()
+            tag_type_after = subprocess.check_output(["git", "cat-file", "-t", "refs/tags/v0.1.0"], cwd=repo, text=True, env=git_env).strip()
+            self.assertEqual(tag_type_after, "tag")
+            self.assertEqual(tag_obj_after, tag_obj_before)
 
     def test_repository_root_and_all_submodules_pass_real_go_get(self) -> None:
         result = check_go_get.verify_go_get(ROOT, verify_packages=False)
