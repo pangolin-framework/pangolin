@@ -1606,24 +1606,44 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		t.Fatalf("[%s] auditExtMgr VerifyChain: %+v err=%v", h.Name, chainRep2, err)
 	}
 
-	// 17c. v0.6.0 modules/pubkeyauth/database (4900001: Out-of-Band Enrollment + RFC 10027 Confirm + Challenge/HTTP Signing + ImportKey + Rotate + Revoke)
+	// 17c. v0.6.0 modules/pubkeyauth/database (4900001: Out-of-Band Enrollment + RFC 10027 Confirm + Challenge/HTTP Signing + ImportKey + Rotate + Revoke + live owner liveness)
+	pkNow := time.Now().UTC().Truncate(time.Second)
+	pkClk := clock.Func(func() time.Time { return pkNow })
+	if err := idStore.CreateAccount(ctx, modid.Account{
+		ID:        alice.ID,
+		TenantID:  tenantID,
+		Email:     "alice-port@example.com",
+		Username:  "alice-port",
+		State:     modid.StateActive,
+		Revision:  1,
+		CreatedAt: pkNow,
+		UpdatedAt: pkNow,
+	}, tenantID); err != nil {
+		t.Fatalf("[%s] seed alice account for pubkeyauth: %v", h.Name, err)
+	}
 	pkStore, err := pkdb.NewStore(h.AuthorityDB, dialect)
 	if err != nil {
 		t.Fatalf("[%s] pkdb.NewStore: %v", h.Name, err)
 	}
-	pkSvc, err := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: pkStore,
-		Protocol: pubkeyauth.Protocol{
-			Audience:        "https://port.example.com",
-			ChallengeDomain: "port-device-key-challenge-v2",
-			RequestDomain:   "port-device-key-request-v1",
-			Headers: pubkeyauth.HeaderNames{
-				KeyID:     "X-Port-Key-Id",
-				Challenge: "X-Port-Challenge",
-				Signature: "X-Port-Signature",
-			},
+	pkProto := pubkeyauth.Protocol{
+		Audience:        "https://port.example.com",
+		ChallengeDomain: "port-device-key-challenge-v2",
+		RequestDomain:   "port-device-key-request-v1",
+		Headers: pubkeyauth.HeaderNames{
+			KeyID:     "X-Port-Key-Id",
+			Challenge: "X-Port-Challenge",
+			Signature: "X-Port-Signature",
 		},
+	}
+	pkSvc, err := pubkeyauth.NewService(pubkeyauth.Config{
+		Store:              pkStore,
+		Accounts:           idSvc,
+		Protocol:           pkProto,
+		EnrollmentTTL:      10 * time.Minute,
+		ConfirmTTL:         10 * time.Minute,
+		ChallengeTTL:       10 * time.Minute,
 		MaxConfirmAttempts: 3,
+		Clock:              pkClk,
 	})
 	if err != nil {
 		t.Fatalf("[%s] pubkeyauth.NewService: %v", h.Name, err)
@@ -1670,6 +1690,69 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if _, _, err := pkSvc.VerifyHTTPRequest(ctx, pkAPIReq); err != nil {
 		t.Fatalf("[%s] pubkeyauth VerifyHTTPRequest: %v", h.Name, err)
 	}
+	pkBaseKey, err := pkSvc.GetKey(aliceCtx, nil, pkConf.KeyID)
+	if err != nil || pkBaseKey.LastUsedAt == nil {
+		t.Fatalf("[%s] pubkeyauth baseline GetKey: (%+v, %v)", h.Name, pkBaseKey, err)
+	}
+
+	// Pre-issue challenge & awaiting enrollment before suspending alice, then verify all 6 paths reject with unchanged LastUsedAt.
+	pkPreCh, err := pkSvc.IssueChallenge(ctx, pkConf.KeyID)
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth pre-suspend IssueChallenge: %v", h.Name, err)
+	}
+	pkPreWS := httptest.NewRequest(http.MethodGet, "/v1/connect", nil)
+	_ = pkSvc.Protocol().SignChallengeRequest(pkPreWS, pkConf.KeyID, pkPreCh.Challenge, pkPriv1)
+	pkPreHTTP := httptest.NewRequest(http.MethodPost, "/v1/admin/ping", bytes.NewReader([]byte(`{"ok":true}`)))
+	_ = pkSvc.Protocol().SignHTTPRequest(pkPreHTTP, pkConf.KeyID, pkPreCh.Challenge, pkPriv1)
+	pkAwaitPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	pkAwaitEnr, err := pkSvc.StartEnrollment(ctx, pubkeyauth.StartEnrollmentRequest{
+		TenantID: tenantID, PublicKey: pkAwaitPub, Hostname: "await-cli",
+	})
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth await StartEnrollment: %v", h.Name, err)
+	}
+	pkAwaitAppr, err := pkSvc.ApproveEnrollment(aliceCtx, nil, pubkeyauth.ApproveEnrollmentRequest{
+		Handle: pkAwaitEnr.Handle, RequireConfirmCode: true,
+	})
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth await ApproveEnrollment: %v", h.Name, err)
+	}
+	pkRotPub, pkRotPriv, _ := ed25519.GenerateKey(rand.Reader)
+	pkOldProof := ed25519.Sign(pkPriv1, pkSvc.Protocol().RotationPayload(pkConf.KeyID, pubkeyauth.PublicKeyFingerprint(pkRotPub)))
+	pkNewProof := ed25519.Sign(pkRotPriv, pkSvc.Protocol().RotationPayload(pkConf.KeyID, pkBaseKey.Fingerprint))
+
+	pkNow = pkNow.Add(time.Minute)
+	if _, err := idSvc.SuspendAccount(aliceCtx, portAllowAll{}, alice.ID, "portability suspend"); err != nil {
+		t.Fatalf("[%s] suspend alice for pubkeyauth: %v", h.Name, err)
+	}
+	if _, _, err := pkSvc.VerifyChallengeRequest(ctx, pkPreWS); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+		t.Fatalf("[%s] suspended VerifyChallengeRequest = %v", h.Name, err)
+	}
+	if _, _, err := pkSvc.VerifyHTTPRequest(ctx, pkPreHTTP); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+		t.Fatalf("[%s] suspended VerifyHTTPRequest = %v", h.Name, err)
+	}
+	if _, err := pkSvc.IssueChallenge(ctx, pkConf.KeyID); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+		t.Fatalf("[%s] suspended IssueChallenge = %v", h.Name, err)
+	}
+	if _, err := pkSvc.ConfirmEnrollment(ctx, pkAwaitEnr.Handle, pkAwaitAppr.ConfirmCode); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+		t.Fatalf("[%s] suspended ConfirmEnrollment = %v", h.Name, err)
+	}
+	if _, err := pkSvc.RotateKey(ctx, pkConf.KeyID, pkRotPub, pkOldProof, pkNewProof); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+		t.Fatalf("[%s] suspended RotateKey = %v", h.Name, err)
+	}
+	if pkAfterSusp, err := pkSvc.GetKey(aliceCtx, nil, pkConf.KeyID); err != nil || pkAfterSusp.LastUsedAt == nil || !pkAfterSusp.LastUsedAt.Equal(*pkBaseKey.LastUsedAt) {
+		t.Fatalf("[%s] suspended verify mutated LastUsedAt: before=%v after=%v err=%v", h.Name, pkBaseKey.LastUsedAt, pkAfterSusp.LastUsedAt, err)
+	}
+	if _, err := idSvc.ActivateAccount(aliceCtx, portAllowAll{}, alice.ID); err != nil {
+		t.Fatalf("[%s] reactivate alice for pubkeyauth: %v", h.Name, err)
+	}
+	if _, _, err := pkSvc.VerifyChallengeRequest(ctx, pkPreWS); err != nil {
+		t.Fatalf("[%s] reactivated VerifyChallengeRequest: %v", h.Name, err)
+	}
+	if _, err := pkSvc.ConfirmEnrollment(ctx, pkAwaitEnr.Handle, pkAwaitAppr.ConfirmCode); err != nil {
+		t.Fatalf("[%s] reactivated ConfirmEnrollment: %v", h.Name, err)
+	}
+
 	pkPub2, _, _ := ed25519.GenerateKey(rand.Reader)
 	if _, err := pkSvc.ImportKey(aliceCtx, nil, pubkeyauth.ImportKeyRequest{
 		PublicKey: pkPub2, Hostname: "manual-box", Label: "Imported",
@@ -1682,7 +1765,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if err := pkSvc.RevokeKeyWithReason(aliceCtx, nil, pkConf.KeyID, "portability revoke"); err != nil {
 		t.Fatalf("[%s] pubkeyauth RevokeKeyWithReason: %v", h.Name, err)
 	}
-	if ownedKeys, err := pkSvc.ListKeysForOwner(aliceCtx, nil, alice); err != nil || len(ownedKeys) != 2 {
+	if ownedKeys, err := pkSvc.ListKeysForOwner(aliceCtx, nil, alice); err != nil || len(ownedKeys) != 3 {
 		t.Fatalf("[%s] pubkeyauth ListKeysForOwner: %+v err=%v", h.Name, ownedKeys, err)
 	} else {
 		var sawReason bool
@@ -1694,6 +1777,44 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		if !sawReason {
 			t.Fatalf("[%s] pubkeyauth RevokeKeyWithReason did not persist metadata: %+v", h.Name, ownedKeys)
 		}
+	}
+	// Verify optional Membership enforcement on a dedicated Service instance and bulk RevokeOwnerKeys across all 3 engines.
+	pkSvcMem, err := pubkeyauth.NewService(pubkeyauth.Config{
+		Store:      pkStore,
+		Accounts:   idSvc,
+		Membership: orgScopeReg,
+		Protocol:   pkProto,
+		Clock:      pkClk,
+	})
+	if err != nil {
+		t.Fatalf("[%s] pubkeyauth.NewService(membership): %v", h.Name, err)
+	}
+	memUserAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: tenantID, Email: "pkmem@example.com", Username: "pkmem", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatalf("[%s] Register pkmem: %v", h.Name, err)
+	}
+	memUserP := scope.PrincipalRef{Kind: secid.PrincipalUser, ID: memUserAcc.ID}
+	if _, err := h.AdminDB.ExecContext(ctx, insTM, tenantID, memUserP.Kind, memUserP.ID, "active", 1); err != nil {
+		t.Fatalf("[%s] seed tenant_membership pkmem: %v", h.Name, err)
+	}
+	memUserCtx := bindTenant(memUserP)
+	memPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	memKey, err := pkSvcMem.ImportKey(memUserCtx, nil, pubkeyauth.ImportKeyRequest{PublicKey: memPub, Hostname: "mem-box"})
+	if err != nil {
+		t.Fatalf("[%s] pkSvcMem ImportKey: %v", h.Name, err)
+	}
+	revokeMemSQL := fmt.Sprintf("UPDATE %s SET state='revoked' WHERE tenant_id=%s AND principal_kind=%s AND principal_id=%s",
+		tmTbl, dialect.Placeholder(1), dialect.Placeholder(2), dialect.Placeholder(3))
+	if _, err := h.AdminDB.ExecContext(ctx, revokeMemSQL, tenantID, memUserP.Kind, memUserP.ID); err != nil {
+		t.Fatalf("[%s] revoke tenant_membership pkmem: %v", h.Name, err)
+	}
+	if _, err := pkSvcMem.IssueChallenge(ctx, memKey.ID); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] revoked membership IssueChallenge = %v, want ErrOwnerInactive+ErrDenied", h.Name, err)
+	}
+	if revCnt, err := pkSvc.RevokeOwnerKeys(aliceCtx, nil, alice, "portability bulk revoke"); err != nil || revCnt != 2 {
+		t.Fatalf("[%s] RevokeOwnerKeys(alice) = (%d, %v), want (2, nil)", h.Name, revCnt, err)
 	}
 
 	// 18. Neutral platform/jobs/database CronStore (4700005: idempotent dispatch & watermark)
@@ -2264,6 +2385,10 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		testAccountImport(t, aliceCtx, mgr, polReg, polStore, idStore, idSvc, akStore, akSvc, pkStore, pkSvc)
 	})
 }
+
+type portAllowAll struct{}
+
+func (portAllowAll) Authorize(context.Context, string) error { return nil }
 
 type portUOWAuthorizer struct {
 	base policy.Authorizer

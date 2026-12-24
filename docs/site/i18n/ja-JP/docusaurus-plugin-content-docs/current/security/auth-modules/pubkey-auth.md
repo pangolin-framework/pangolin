@@ -68,14 +68,16 @@ import (
 	"net/url"
 	"time"
 
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pubkeydb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport.Dialect) (*pubkeyauth.Service, error) {
+func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport.Dialect, idSvc *modid.Service, membership scope.MembershipChecker) (*pubkeyauth.Service, error) {
 	// 1. 4900001_pubkeyauth.sql を適用（enrollments・keys・challenges の 3 テーブル）
 	sources := migration.JoinFS(map[string]fs.FS{
 		"pubkeyauth": pubkeydb.MigrationsFor(dialect.Engine),
@@ -93,13 +95,15 @@ func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport
 	// 2. pubkeyauth.keys.manage 権限を登録（共通の policy.NewRegistry へ組み込む）
 	_, _ = policy.NewRegistry(policy.DefinitionProviderFunc(pubkeyauth.RegisterPermissions))
 
-	// 3. 3DB 対応 Store と Service を構築
+	// 3. 3DB 対応 Store と Service を構築（Accounts 必須・*identity.Service を直接指定、Membership は任意）
 	store, err := pubkeydb.NewStore(appDB, dialect)
 	if err != nil {
 		return nil, err
 	}
 	return pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
+		Store:      store,
+		Accounts:   idSvc,
+		Membership: membership,
 		Protocol: pubkeyauth.Protocol{
 			Audience:        "api.example.com",
 			ChallengeDomain: "example-pubkey-challenge-v1",
@@ -396,6 +400,8 @@ func clientRotateKey(
   すべてのサーバーチャレンジは使い捨て 32-byte ナンスであり、有効な署名検証直後に原子的に消費されます（`ErrReplayDetected`）。リトライ時は必ず `IssueChallenge` で新しいチャレンジを取得してください。
 - **❌ 落とし穴：ステージング環境と本番環境で同じ `Protocol.Audience` を使い回す**
   環境・サービスごとに一意の `Protocol.Audience` を設定し、別環境への署名リプレイを防止してください。
+- **❌ 落とし穴：`pubkeyauth.Config` に `Accounts: idSvc` を渡し忘れる**
+  `NewService` は fail-closed です。`Config.Accounts` が未指定（typed-nil の `*identity.Service` を含む）の場合は `ErrAccountCheckerRequired` を返して起動を拒否します。`*identity.Service` をそのまま渡せ、任意の `Config.Membership`（例：`*scope.Registry`）で `Key.Scope` 所属も再検証できます。検証順序は「Ed25519 署名検証 → 所有者アカウント活性チェック → チャレンジ消費／`last_used_at` 更新」で固定されており、未認証の状態プローブを防止します。ローカルアカウント権威がない構成や単体テストに限り `pubkeyauth.WithoutAccountCheck()` を明示指定してください。退職・アカウント削除時の一括失効には `svc.RevokeOwnerKeys(ctx, authz, owner, reason)` を利用できます。
 - **❌ 落とし穴：`PruneExpiredChallenges` の定期実行を忘れる**
   バックグラウンドジョブで定期的に `svc.PruneExpiredChallenges(ctx)` を呼び、期限切れのチャレンジ行を整理してください。
 

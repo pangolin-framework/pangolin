@@ -160,6 +160,7 @@ func TestPortholeQalumExactWireVectorsAndFullFlow(t *testing.T) {
 	}
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:              store,
+		Accounts:           pubkeyauth.WithoutAccountCheck(),
 		Protocol:           qalumProto,
 		ApprovalBaseURL:    "https://qalum.example.com/console/devices/approve",
 		EnrollmentTTL:      10 * time.Minute,
@@ -390,6 +391,7 @@ func TestConfirmCodeRedactionBruteForceLockoutAndAttemptsLeft(t *testing.T) {
 	now := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:              store,
+		Accounts:           pubkeyauth.WithoutAccountCheck(),
 		MaxConfirmAttempts: 3,
 		Clock:              clock.Func(func() time.Time { return now }),
 	})
@@ -517,8 +519,9 @@ func TestConcurrentEnrollmentConfirmationChallengeAndRotateKeyCAS(t *testing.T) 
 
 	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:    store,
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -722,6 +725,7 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:        store,
+		Accounts:     pubkeyauth.WithoutAccountCheck(),
 		MaxBodyBytes: 16,
 		Clock:        clock.Func(func() time.Time { return now }),
 		ApprovalURLBuilder: func(handle, fp string) (string, error) {
@@ -746,12 +750,13 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 	}
 
 	// Bad ApprovalBaseURL and bad ApprovalURLBuilder.
-	badURLSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{Store: store, ApprovalBaseURL: "http://[::1]:bad"})
+	badURLSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{Store: store, Accounts: pubkeyauth.WithoutAccountCheck(), ApprovalBaseURL: "http://[::1]:bad"})
 	if _, err := badURLSvc.StartEnrollment(ctx, pubkeyauth.StartEnrollmentRequest{TenantID: "t1", PublicKey: pub, Hostname: "h"}); !errors.Is(err, pubkeyauth.ErrInvalid) {
 		t.Fatal(err)
 	}
 	badBuilderSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
+		Store:    store,
+		Accounts: pubkeyauth.WithoutAccountCheck(),
 		ApprovalURLBuilder: func(string, string) (string, error) {
 			return "", errors.New("builder boom")
 		},
@@ -986,8 +991,9 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 
 	// ConfirmCodeGenerator error & empty code branches.
 	badGenSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:    store,
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    clock.Func(func() time.Time { return now }),
 		ConfirmCodeGenerator: func() (string, error) {
 			return "", errors.New("gen fail")
 		},
@@ -997,8 +1003,9 @@ func TestPubKeyAuthEdgeCasesAndValidation(t *testing.T) {
 		t.Fatal("expected generator error")
 	}
 	emptyGenSvc, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:    store,
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    clock.Func(func() time.Time { return now }),
 		ConfirmCodeGenerator: func() (string, error) {
 			return "---", nil
 		},
@@ -1030,7 +1037,7 @@ func TestVerifyChallengeAndHTTPRejectConcurrentRevokeAndRotate(t *testing.T) {
 	fk := clock.NewFake(clock.SentinelTime)
 	ctx := bindUser(t, "alice", "t1")
 
-	svcAdmin, err := pubkeyauth.NewService(pubkeyauth.Config{Store: store, Clock: fk})
+	svcAdmin, err := pubkeyauth.NewService(pubkeyauth.Config{Store: store, Accounts: pubkeyauth.WithoutAccountCheck(), Clock: fk})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1053,8 +1060,9 @@ func TestVerifyChallengeAndHTTPRejectConcurrentRevokeAndRotate(t *testing.T) {
 	atConsume1 := make(chan struct{})
 	release1 := make(chan struct{})
 	svcVerify1, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: &barrierCheckedStore{Store: store, beforeConsume: func() { close(atConsume1); <-release1 }},
-		Clock: fk,
+		Store:    &barrierCheckedStore{Store: store, beforeConsume: func() { close(atConsume1); <-release1 }},
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    fk,
 	})
 	var wg sync.WaitGroup
 	var err1 error
@@ -1092,8 +1100,9 @@ func TestVerifyChallengeAndHTTPRejectConcurrentRevokeAndRotate(t *testing.T) {
 	atConsume2 := make(chan struct{})
 	release2 := make(chan struct{})
 	svcVerify2, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: &barrierCheckedStore{Store: store, beforeConsume: func() { close(atConsume2); <-release2 }},
-		Clock: fk,
+		Store:    &barrierCheckedStore{Store: store, beforeConsume: func() { close(atConsume2); <-release2 }},
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    fk,
 	})
 	var err2 error
 	wg.Add(1)
@@ -1124,8 +1133,9 @@ func TestVerifyChallengeAndHTTPRejectConcurrentRevokeAndRotate(t *testing.T) {
 	ch3, _ := svcAdmin.IssueChallenge(ctx, key3.ID)
 	sig3, _ := svcAdmin.Protocol().SignChallenge(key3.ID, ch3.Challenge, priv3)
 	svcPlain, _ := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: plainDecoratorStore{Store: store},
-		Clock: fk,
+		Store:    plainDecoratorStore{Store: store},
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    fk,
 	})
 	if _, res, err := svcPlain.VerifyChallenge(ctx, key3.ID, ch3.Challenge, sig3); err != nil || res.Status != secid.StatusAuthenticated {
 		t.Fatalf("decorator store VerifyChallenge = (%+v, %v)", res, err)

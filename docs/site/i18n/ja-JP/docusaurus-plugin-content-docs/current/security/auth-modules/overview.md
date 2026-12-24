@@ -21,7 +21,7 @@ panGOlin は「人・外部 SSO・システム・デバイス・アプリ間 OP�
 | **一般ユーザー（パスワード／ブラウザ／アプリ）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [アカウントとログイン](accounts.md) |
 | **Google／企業 SSO でログインするユーザー** | `modules/identity/oidc`（独立 Go サブモジュール） | `PrincipalUser`（`modules/identity` 経由で発行） | `4400002_identity_oidc.sql` | [外部ログイン（OIDC Client）](oidc.md) |
 | **外部システム／CI／定期バッチ（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認証](api-keys.md) |
-| **開発者 CLI／Daemon／デスクトップ（公開鍵チャレンジ・レスポンス）** | `modules/pubkeyauth`（v0.6.0 新設、非推奨化された `modules/deviceauth` の後継） | `PrincipalUser` | `4900001_pubkeyauth.sql` | [公開鍵アウトオブバンド認証](pubkey-auth.md) |
+| **開発者 CLI／Daemon／デスクトップ（公開鍵チャレンジ・レスポンス）** | `modules/pubkeyauth`（v0.6.0 新設、非推奨化された `modules/deviceauth` の後継） | `PrincipalUser`（`Config.Accounts` で稼働状態を再検証） | `4900001_pubkeyauth.sql` | [公開鍵アウトオブバンド認証](pubkey-auth.md) |
 | **他アプリからのシングルサインオン（panGOlin が OP を担当）** | `modules/oidcserver`（独立 Go サブモジュール・`v0.9.0`） | ID Token・Access Token（`modules/identity` で認証） | `4940001_oidc_records.sql` | [OIDC サーバー](oidcserver.md) |
 
 > **非推奨モジュールについて**：`modules/deviceauth` は **v0.6.0** で非推奨となり、後方互換性のためにのみ保持されています（[デバイス鍵ログイン（非推奨）](device-login.md)を参照）。新規プロジェクトでは `modules/pubkeyauth` を使用してください。

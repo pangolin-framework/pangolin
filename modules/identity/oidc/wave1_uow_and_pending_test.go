@@ -95,7 +95,16 @@ func TestOIDCUnboundCreateRequireApprovalPersistsLinkAndAllowsLoginAfterApprove(
 	}
 
 	// Admin approves the pending account.
-	adminCtx := bindUserScope(t, "t1", "admin-1")
+	adminAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1",
+		Email:    "admin@example.com",
+		Username: "admin",
+		Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCtx := bindUserScope(t, "t1", adminAcc.ID)
 	approved, err := idSvc.ApproveAccount(adminCtx, allowAll{}, pendingAcc.ID)
 	if err != nil || approved.State != modid.StateActive {
 		t.Fatalf("ApproveAccount = (%+v, %v)", approved, err)
@@ -223,8 +232,9 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	pkSvc, err := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: pkStore,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:    pkStore,
+		Accounts: idSvc,
+		Clock:    clock.Func(func() time.Time { return now }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +269,16 @@ func TestSQLiteMaxOpenOneMultiStoreUOWCommitAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	adminCtx := bindUserScope(t, "t1", "admin-1")
+	adminAcc, err := idSvc.Register(ctx, modid.RegisterRequest{
+		TenantID: "t1",
+		Email:    "admin@example.com",
+		Username: "admin",
+		Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCtx := bindUserScope(t, "t1", adminAcc.ID)
 	pub1, _, _ := ed25519.GenerateKey(rand.Reader)
 	pub2, _, _ := ed25519.GenerateKey(rand.Reader)
 

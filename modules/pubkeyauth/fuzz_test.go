@@ -23,6 +23,7 @@ func FuzzVerifyChallengeAndHTTPRequest(f *testing.F) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
 		Store:        store,
+		Accounts:     pubkeyauth.WithoutAccountCheck(),
 		MaxBodyBytes: 1024,
 		Clock:        clock.Func(func() time.Time { return now }),
 	})

@@ -21,7 +21,7 @@ You do **not** need to install all five active modules at once. Pick only the mo
 | **Human users (password / browser / app)** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [Accounts & Login](accounts.md) |
 | **Users signing in with Google / corporate SSO** | `modules/identity/oidc` (isolated Go sub-module) | `PrincipalUser` (issued via `modules/identity`) | `4400002_identity_oidc.sql` | [External Login (OIDC Client)](oidc.md) |
 | **External services / CI / cron jobs (S2S)** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key Auth](api-keys.md) |
-| **Developer CLI / daemon / desktop (public-key challenge-response)** | `modules/pubkeyauth` (new in v0.6.0, supersedes deprecated `modules/deviceauth`) | `PrincipalUser` | `4900001_pubkeyauth.sql` | [Public-Key Out-of-Band Auth](pubkey-auth.md) |
+| **Developer CLI / daemon / desktop (public-key challenge-response)** | `modules/pubkeyauth` (new in v0.6.0, supersedes deprecated `modules/deviceauth`) | `PrincipalUser` (live account liveness via `Config.Accounts`) | `4900001_pubkeyauth.sql` | [Public-Key Out-of-Band Auth](pubkey-auth.md) |
 | **External apps / relying parties (panGOlin acting as OP)** | `modules/oidcserver` (isolated Go sub-module, `v0.9.0`) | ID Token & Access Token (backed by `modules/identity`) | `4940001_oidc_records.sql` | [OIDC Server](oidcserver.md) |
 
 > **Deprecation Note**: `modules/deviceauth` has been deprecated since **v0.6.0** and is retained only for backwards compatibility (see [Device Key Login (Deprecated)](device-login.md)). Use `modules/pubkeyauth` for new projects.

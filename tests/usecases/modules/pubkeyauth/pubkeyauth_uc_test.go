@@ -12,26 +12,53 @@ import (
 	"testing"
 	"time"
 
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
+	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pubkeyauthdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
+	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
-func setupPubKeyAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*pubkeyauth.Service, *ucharness.Actors, policy.Authorizer, *policy.MemoryGrantStore, *atomic.Int64) {
+func setupPubKeyAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*pubkeyauth.Service, *modid.Service, *ucharness.Actors, policy.Authorizer, *policy.MemoryGrantStore, *atomic.Int64) {
 	t.Helper()
 	ucharness.Migrate(t, env,
 		ucharness.TenancyMigration(env.Engine),
+		ucharness.IdentityMigration(env.Engine),
 		ucharness.PubKeyAuthMigration(env.Engine),
 	)
+	idStore, err := identitydb.NewStore(env.AppDB, env.Dialect)
+	if err != nil {
+		t.Fatalf("identitydb.NewStore: %v", err)
+	}
+	krStore, _ := keyring.NewMemoryStore()
+	krMgr, err := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning: keyring.AlgEd25519,
+	}), keyring.WithClock(clk))
+	if err != nil {
+		t.Fatalf("keyring.NewManager: %v", err)
+	}
+	idSvc, err := modid.NewService(modid.Config{
+		Store:          idStore,
+		KeyRing:        krMgr,
+		Issuer:         "https://uc.example.com",
+		Audience:       "uc-api",
+		PasswordParams: modid.PasswordParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, MinLength: 8},
+		Clock:          clk,
+	})
+	if err != nil {
+		t.Fatalf("identity.NewService: %v", err)
+	}
 	store, err := pubkeyauthdb.NewStore(env.AppDB, env.Dialect)
 	if err != nil {
 		t.Fatalf("pubkeyauthdb.NewStore: %v", err)
 	}
 	var revoked atomic.Int64
 	svc, err := pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
+		Store:    store,
+		Accounts: idSvc,
 		Protocol: pubkeyauth.Protocol{
 			Audience:        "https://uc.example.com",
 			ChallengeDomain: "uc-pubkey-challenge-v2",
@@ -52,33 +79,45 @@ func setupPubKeyAuth(t *testing.T, env *ucharness.Env, clk *ucharness.Clock) (*p
 	if err != nil {
 		t.Fatalf("pubkeyauth.NewService: %v", err)
 	}
-	reg, err := policy.NewRegistry(policy.DefinitionProviderFunc(pubkeyauth.RegisterPermissions))
+	reg, err := policy.NewRegistry(
+		policy.DefinitionProviderFunc(pubkeyauth.RegisterPermissions),
+		policy.DefinitionProviderFunc(modid.RegisterPermissions),
+	)
 	if err != nil {
 		t.Fatalf("policy.NewRegistry: %v", err)
 	}
 	gStore := policy.NewMemoryGrantStore()
 	authz := &policy.GrantAuthorizer{Store: gStore, Registry: reg}
-	return svc, ucharness.NewActors(t, env), authz, gStore, &revoked
+	return svc, idSvc, ucharness.NewActors(t, env), authz, gStore, &revoked
 }
 
 func grantPubKeyManage(actors *ucharness.Actors, t *testing.T, gStore *policy.MemoryGrantStore, tenant, user string) context.Context {
 	t.Helper()
 	ctx := actors.AsUser(t, tenant, user)
-	_ = gStore.SetGrant(context.Background(), policy.Grant{
-		Scope:       scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant},
-		Provider:    policy.ProviderUser,
-		ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: user, Kind: "user"}),
-		Permission:  pubkeyauth.PermissionManage,
-		Decision:    policy.Allow,
-	})
+	for _, perm := range []string{pubkeyauth.PermissionManage, modid.PermissionAccountsManage} {
+		_ = gStore.SetGrant(context.Background(), policy.Grant{
+			Scope:       scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant},
+			Provider:    policy.ProviderUser,
+			ProviderKey: policy.PrincipalKey(scope.PrincipalRef{ID: user, Kind: "user"}),
+			Permission:  perm,
+			Decision:    policy.Allow,
+		})
+	}
 	return ctx
 }
 
 func TestUC_PKA_01_OutOfBandEnrollmentRFC10027ConfirmationAndSignedRequests(t *testing.T) {
 	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
 		clk := ucharness.NewDefaultClock()
-		svc, actors, authz, gStore, revoked := setupPubKeyAuth(t, env, clk)
-		aliceCtx := grantPubKeyManage(actors, t, gStore, "t-alpha", "alice")
+		svc, idSvc, actors, authz, gStore, revoked := setupPubKeyAuth(t, env, clk)
+		aliceAcc, err := idSvc.Register(context.Background(), modid.RegisterRequest{
+			TenantID: "t-alpha", Email: "alice@example.com", Username: "alice", Password: "StrongPassword123!",
+		})
+		if err != nil {
+			t.Fatalf("Register alice: %v", err)
+		}
+		aliceCtx := grantPubKeyManage(actors, t, gStore, "t-alpha", aliceAcc.ID)
+		adminCtx := grantPubKeyManage(actors, t, gStore, "t-alpha", "admin")
 
 		var activeKeyID string
 		var activePub ed25519.PublicKey
@@ -113,11 +152,52 @@ func TestUC_PKA_01_OutOfBandEnrollmentRFC10027ConfirmationAndSignedRequests(t *t
 			if err := svc.Protocol().SignHTTPRequest(req, activeKeyID, ch.Challenge, priv); err != nil {
 				t.Fatalf("SignHTTPRequest: %v", err)
 			}
-			if _, res, err := svc.VerifyHTTPRequest(context.Background(), req); err != nil || res.Principal.ID != "alice" {
+			if _, res, err := svc.VerifyHTTPRequest(context.Background(), req); err != nil || res.Principal.ID != aliceAcc.ID {
 				t.Fatalf("VerifyHTTPRequest: (%+v, %v)", res, err)
 			}
 			if _, _, err := svc.VerifyHTTPRequest(context.Background(), req); !errors.Is(err, pubkeyauth.ErrReplayDetected) {
 				t.Fatalf("replayed signed request = %v, want ErrReplayDetected", err)
+			}
+		})
+
+		t.Run("negative-suspended-owner-blocked-across-all-paths-until-reactivated", func(t *testing.T) {
+			preCh, err := svc.IssueChallenge(context.Background(), activeKeyID)
+			if err != nil {
+				t.Fatalf("pre-suspend IssueChallenge: %v", err)
+			}
+			preSig, err := svc.Protocol().SignChallenge(activeKeyID, preCh.Challenge, activePriv)
+			if err != nil {
+				t.Fatalf("SignChallenge: %v", err)
+			}
+			preReq := httptest.NewRequest(http.MethodPost, "/v1/admin/deploy", bytes.NewReader([]byte(`{"ok":true}`)))
+			_ = svc.Protocol().SignHTTPRequest(preReq, activeKeyID, preCh.Challenge, activePriv)
+
+			beforeKey, err := svc.GetKey(adminCtx, authz, activeKeyID)
+			if err != nil || beforeKey.LastUsedAt == nil {
+				t.Fatalf("before GetKey: (%+v, %v)", beforeKey, err)
+			}
+			clk.Advance(10 * time.Second)
+			if _, err := idSvc.SuspendAccount(adminCtx, authz, aliceAcc.ID, "uc suspension"); err != nil {
+				t.Fatalf("SuspendAccount: %v", err)
+			}
+			if _, _, err := svc.VerifyChallenge(context.Background(), activeKeyID, preCh.Challenge, preSig); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+				t.Fatalf("suspended VerifyChallenge = %v", err)
+			}
+			if _, _, err := svc.VerifyHTTPRequest(context.Background(), preReq); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+				t.Fatalf("suspended VerifyHTTPRequest = %v", err)
+			}
+			if _, err := svc.IssueChallenge(context.Background(), activeKeyID); !errors.Is(err, pubkeyauth.ErrOwnerInactive) || !errors.Is(err, modid.ErrAccountSuspended) {
+				t.Fatalf("suspended IssueChallenge = %v", err)
+			}
+			afterKey, err := svc.GetKey(adminCtx, authz, activeKeyID)
+			if err != nil || afterKey.LastUsedAt == nil || !afterKey.LastUsedAt.Equal(*beforeKey.LastUsedAt) {
+				t.Fatalf("suspended verify mutated LastUsedAt: before=%v after=%v err=%v", beforeKey.LastUsedAt, afterKey.LastUsedAt, err)
+			}
+			if _, err := idSvc.ActivateAccount(adminCtx, authz, aliceAcc.ID); err != nil {
+				t.Fatalf("ActivateAccount: %v", err)
+			}
+			if _, _, err := svc.VerifyChallenge(context.Background(), activeKeyID, preCh.Challenge, preSig); err != nil {
+				t.Fatalf("reactivated VerifyChallenge = %v", err)
 			}
 		})
 

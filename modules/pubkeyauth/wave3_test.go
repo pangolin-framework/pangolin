@@ -58,8 +58,9 @@ func openWave3PubKeyService(t *testing.T, cfgMod func(*pubkeyauth.Config)) (*pub
 	}
 	now := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
 	cfg := pubkeyauth.Config{
-		Store: st,
-		Clock: clock.Func(func() time.Time { return now }),
+		Store:    st,
+		Accounts: pubkeyauth.WithoutAccountCheck(),
+		Clock:    clock.Func(func() time.Time { return now }),
 	}
 	if cfgMod != nil {
 		cfgMod(&cfg)

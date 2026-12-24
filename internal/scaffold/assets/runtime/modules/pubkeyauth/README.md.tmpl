@@ -9,3 +9,20 @@
 > 3. The client polls (`PollEnrollment`) and prompts the user to enter the browser-displayed code (`ConfirmEnrollment`), returning structured `InvalidCodeError{AttemptsLeft}` on wrong guesses and activating the key atomically on match.
 > 4. Control channels and HTTP management APIs authenticate via single-use 32-byte server challenges (`IssueChallenge`) with configurable NUL-separated, audience-bound Ed25519 signatures over 3 configurable headers (`VerifyChallengeRequest` / `VerifyHTTPRequest`).
 > 5. Authenticated users can also directly import an Ed25519 public key via `ImportKey`.
+
+## Live Owner Account Liveness (Fail-Closed)
+
+`Config.Accounts` (`AccountChecker`) is **required** at `NewService` construction (untyped `nil` and typed-nil values are rejected with `ErrAccountCheckerRequired` wrapping `ErrInvalid`):
+
+- Pass `*modules/identity.Service` directly (`Accounts: idSvc`) — no wrapper or callback is needed.
+- Optionally pass `Config.Membership` (`scope.MembershipChecker`, such as `*scope.Registry`) to also revalidate that `Key.Owner` remains admitted to `Key.Scope`.
+- Only deployments without a local account authority or isolated protocol tests may opt out explicitly via `Accounts: pubkeyauth.WithoutAccountCheck()`.
+
+Enforcement rules:
+
+- `authorizeUserScope` requires a non-empty `PrincipalUser` even when `authz != nil`.
+- `ApproveEnrollment`, `ImportKey`, and `IssueChallenge` reject inactive owners with `ErrOwnerInactive` (wrapping `scope.ErrDenied` and the underlying cause such as `identity.ErrAccountSuspended`).
+- `ConfirmEnrollment` checks the confirmation code first, then revalidates the approved owner before creating the key.
+- `VerifyChallenge`, `VerifyChallengeRequest`, `VerifyHTTPRequest`, and `RotateKey` verify Ed25519 signatures **before** checking owner liveness (preventing unauthenticated status probing or unnecessary DB reads), and check liveness **before** calling `ConsumeChallenge` or writing rotation proofs (so rejected verifications never burn challenges or update `last_used_at`).
+- Authority outages or canceled contexts return `ErrAuthorityUnavailable` (wrapping `scope.ErrAuthorityUnavailable`, never `scope.ErrDenied`). `Verify` maps inactive owners to `security/identity.ErrUnauthenticated` and joins `ErrAuthorityUnavailable` / `scope.ErrAuthorityUnavailable` on outages.
+- Admin inspection and revocation (`GetKey`, `ListKeysForOwner`, `RevokeKey`, `RevokeKeyWithReason`) remain available for suspended owners. `RevokeOwnerKeys` revokes all active keys owned by a user in the active scope without changing the `Store` interface.
