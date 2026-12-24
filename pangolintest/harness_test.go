@@ -5,7 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -20,6 +24,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	phttp "github.com/pangolin-framework/pangolin/transport/http"
@@ -437,3 +442,198 @@ func (*customKindProvider) Resolve(_ context.Context, p scope.PrincipalRef, ref 
 	return scope.ScopeBinding{Ref: ref, Principal: p, AuthorityRevision: "dept-1"}, nil
 }
 func (*customKindProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+type fatalCatchingTB struct {
+	testing.TB
+	mu     sync.Mutex
+	failed bool
+	msg    string
+}
+
+func (f *fatalCatchingTB) Helper() {}
+
+func (f *fatalCatchingTB) Fatal(args ...any) {
+	f.mu.Lock()
+	f.failed = true
+	f.msg = fmt.Sprint(args...)
+	f.mu.Unlock()
+	runtime.Goexit()
+}
+
+func (f *fatalCatchingTB) Fatalf(format string, args ...any) {
+	f.mu.Lock()
+	f.failed = true
+	f.msg = fmt.Sprintf(format, args...)
+	f.mu.Unlock()
+	runtime.Goexit()
+}
+
+func expectFatal(t *testing.T, wantSubstr string, fn func(testing.TB)) {
+	t.Helper()
+	tb := &fatalCatchingTB{TB: t}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn(tb)
+	}()
+	<-done
+	tb.mu.Lock()
+	failed, msg := tb.failed, tb.msg
+	tb.mu.Unlock()
+	if !failed {
+		t.Fatalf("expected fatal containing %q, but function returned normally", wantSubstr)
+	}
+	if !strings.Contains(msg, wantSubstr) {
+		t.Fatalf("expected fatal containing %q, got %q", wantSubstr, msg)
+	}
+}
+
+type failingStartModule struct{}
+
+func (*failingStartModule) ModuleMetadata() module.Metadata {
+	return module.Metadata{Name: "failing"}
+}
+
+func (*failingStartModule) Start(context.Context, module.Runtime) error {
+	return errors.New("start boom")
+}
+
+type noPoolResource struct {
+	database.Resource
+}
+
+type deviceVerifier struct{}
+
+func (deviceVerifier) Kind() string { return "device" }
+
+func (deviceVerifier) Verify(context.Context, identity.Credential) (identity.Result, error) {
+	return identity.Result{
+		Status:    identity.StatusAuthenticated,
+		Principal: scope.PrincipalRef{Kind: "device", ID: "d1"},
+		Tenant:    "t1",
+		Method:    identity.MethodJWT,
+	}, nil
+}
+
+func TestHarnessReachableEdgesAndCallerErrorGuards(t *testing.T) {
+	// applyMigrations fallback when m.Directory is empty (uses m.Module).
+	migFS := fstest.MapFS{
+		"notes/5000001_notes.sql": {Data: []byte("-- +goose Up\nCREATE TABLE notes (id TEXT PRIMARY KEY);\n-- +goose Down\nDROP TABLE notes;\n")},
+	}
+	h := pangolintest.New(t, pangolintest.Options{
+		MigrationFS: migFS,
+		Migrations:  []migration.ModuleMigrations{{Module: "notes", DependsOn: []string{"tenancy"}}},
+	})
+
+	// harnessScopeProvider.Resolve rejects non-user/service principals when reached directly;
+	// identity.Pipeline itself already rejects non-user/service kinds fail-closed.
+	pipe, err := identity.NewPipeline(deviceVerifier{})
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	if _, err := pipe.AuthenticateCredential(t.Context(), identity.Credential{Kind: "device", Value: "tok"}); !errors.Is(err, identity.ErrUnauthenticated) {
+		t.Fatalf("expected ErrUnauthenticated for device principal, got %v", err)
+	}
+
+	// extractBearerValue returns "" on non-Bearer Authorization header.
+	ep, err := h.Endpoints()
+	if err != nil {
+		t.Fatalf("Endpoints: %v", err)
+	}
+	qh, err := phttp.QueryEndpoint(ep, func(_ context.Context, _ phttp.QueryInput) (string, error) {
+		return "ok", nil
+	}, phttp.WithPermission("notes.read"))
+	if err != nil {
+		t.Fatalf("QueryEndpoint: %v", err)
+	}
+	basicResp := h.CallHTTP(t, qh, http.MethodGet, "/notes", nil, http.Header{"Authorization": {"Basic abc"}})
+	if basicResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for Basic auth header, got %d", basicResp.StatusCode)
+	}
+
+	// Caller-error guards on New, CallHTTP, ContextAs.
+	expectFatal(t, "build permission registry", func(tb testing.TB) {
+		pangolintest.New(tb, pangolintest.Options{
+			Permissions: []policy.PermissionDefinition{{Code: ""}},
+		})
+	})
+	expectFatal(t, "build scope registry", func(tb testing.TB) {
+		pangolintest.New(tb, pangolintest.Options{
+			ScopeKinds: []scope.KindRegistration{{Kind: ""}},
+		})
+	})
+	expectFatal(t, "apply migrations", func(tb testing.TB) {
+		pangolintest.New(tb, pangolintest.Options{
+			MigrationFS: fstest.MapFS{"bad/5000001_bad.sql": {Data: []byte("-- +goose Up\nINVALID SQL;\n")}},
+			Migrations:  []migration.ModuleMigrations{{Module: "bad", Directory: "bad"}},
+		})
+	})
+	expectFatal(t, "start root modules", func(tb testing.TB) {
+		pangolintest.New(tb, pangolintest.Options{
+			Modules: []any{&failingStartModule{}},
+		})
+	})
+	echoHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	expectFatal(t, "nil handler", func(tb testing.TB) {
+		h.CallHTTP(tb, nil, http.MethodGet, "/", nil)
+	})
+	expectFatal(t, "marshal body", func(tb testing.TB) {
+		h.CallHTTP(tb, echoHandler, http.MethodPost, "/", make(chan int))
+	})
+	expectFatal(t, "ContextAs", func(tb testing.TB) {
+		h.ContextAs(tb, pangolintest.ActorSpec{TenantID: "t1", ScopeKind: "unregistered.kind", ScopeID: "x"})
+	})
+
+	// Database resource without Pool() *sql.DB fails AuditRecords / OutboxEnvelopes cleanly.
+	opened, err := sqlite.Open(sqlite.Config{
+		Path:    t.TempDir() + "/nopool.db",
+		Key:     "nopool",
+		MaxOpen: 2,
+	})
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Pool().Close() })
+	noPoolH := pangolintest.New(t, pangolintest.Options{Database: noPoolResource{Resource: opened}})
+	expectFatal(t, "requires a SQL database", func(tb testing.TB) {
+		noPoolH.AuditRecords(tb)
+	})
+	expectFatal(t, "requires a SQL database", func(tb testing.TB) {
+		noPoolH.OutboxEnvelopes(tb)
+	})
+
+	// Corrupt outbox JSON and dropped tables fail cleanly.
+	badDB, err := sqlite.Open(sqlite.Config{
+		Path:    t.TempDir() + "/corrupt.db",
+		Key:     "corrupt",
+		MaxOpen: 2,
+	})
+	if err != nil {
+		t.Fatalf("sqlite.Open corrupt: %v", err)
+	}
+	t.Cleanup(func() { _ = badDB.Pool().Close() })
+	badH := pangolintest.New(t, pangolintest.Options{SQLDB: badDB.Pool()})
+	outboxTbl := badH.Dialect().Table("pangolin_events", "outbox")
+	auditTbl := badH.Dialect().Table("pangolin_audit", "records")
+	if _, err := badDB.Pool().ExecContext(t.Context(),
+		"INSERT INTO "+outboxTbl+"(event_id, tenant_id, scope_kind, scope_id, envelope, next_attempt_at, created_at) VALUES('e1', 't1', 'tenant', 't1', '{not-json', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')"); err != nil {
+		t.Fatalf("insert corrupt outbox row: %v", err)
+	}
+	expectFatal(t, "unmarshal outbox envelope", func(tb testing.TB) {
+		badH.OutboxEnvelopes(tb)
+	})
+	if _, err := badDB.Pool().ExecContext(t.Context(), "DROP TABLE "+auditTbl); err != nil {
+		t.Fatalf("drop audit table: %v", err)
+	}
+	expectFatal(t, "query audit records", func(tb testing.TB) {
+		badH.AuditRecords(tb)
+	})
+	if _, err := badDB.Pool().ExecContext(t.Context(), "DROP TABLE "+outboxTbl); err != nil {
+		t.Fatalf("drop outbox table: %v", err)
+	}
+	expectFatal(t, "query outbox envelopes", func(tb testing.TB) {
+		badH.OutboxEnvelopes(tb)
+	})
+}
