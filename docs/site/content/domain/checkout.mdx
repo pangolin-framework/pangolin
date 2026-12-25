@@ -35,9 +35,9 @@ import moduleTests from '../_snippets/checkout-bootstrap-module_test.go';
 
 ## 先執行，再看資料庫留下什麼
 
-使用 **v0.9.1 原始碼**和專案指定的 Go 1.27.4 工具鏈。從倉庫根目錄執行以下命令。範例模組透過 `replace` 使用本機框架，每次啟動都會建立新的記憶體 SQLite 資料庫，無須 Docker 或外部服務。
+使用 **v0.9.2 原始碼**和專案指定的 Go 1.27.4 工具鏈。從倉庫根目錄執行以下命令。範例模組透過 `replace` 使用本機框架，每次啟動都會建立新的記憶體 SQLite 資料庫，無須 Docker 或外部服務。
 
-先確認倉庫根目錄的 `VERSION` 是 `0.9.1`，且有 `examples/basics/checkout/main.go`。若只有較早版本的原始碼，會找不到這個範例。`examples/basics/go.mod` 中的 `replace github.com/pangolin-framework/pangolin => ../..` 指向目前倉庫原始碼。
+先確認倉庫根目錄的 `VERSION` 是 `0.9.2`，且有 `examples/basics/checkout/main.go`。若只有較早版本的原始碼，會找不到這個範例。`examples/basics/go.mod` 中的 `replace github.com/pangolin-framework/pangolin => ../..` 指向目前倉庫原始碼。
 
 預設模式會啟動一個臨時本機 HTTP 伺服器。示範用戶端依序送出三次 POST，每次都再用 GET 查詢，印出結果後伺服器自動停止。
 

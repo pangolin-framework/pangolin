@@ -9,7 +9,41 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.9.1** 正式版本（已發布之 `v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 取代）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應 **panGOlin v0.9.2** 正式版本（已發布之 `v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+
+---
+
+## 從 `v0.9.1` 升級至 `v0.9.2`（`pubkeyauth` 擁有者帳號即時活性修補）
+
+:::tip[New in v0.9.2]
+`v0.9.2` 為 `main` 上的安全修補版本，修復已停權或非啟用帳號仍可透過 `modules/pubkeyauth` 裝置公鑰通過驗證、簽發挑戰或完成註冊／輪換的缺陷（已於 `v0.6.0` 作廢的 `modules/deviceauth` 明確排除在外）。**零資料庫遷移、零新增第三方依賴。**
+:::
+
+1. **更新根模組與選配子模組**（僅升級或安裝有使用的項目）：
+   ```sh
+   go get github.com/pangolin-framework/pangolin@v0.9.2
+   # 選配子模組（同版 v0.9.2 tag）：
+   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
+   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
+   ```
+2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2`，依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`。
+3. **組態必要更新（`modules/pubkeyauth` fail-closed）**：
+   - `pubkeyauth.Config.Accounts`（`pubkeyauth.AccountChecker`）現改為**預設必填**：`NewService` 若收到 `nil` 或 typed-nil 會直接回傳 `ErrAccountCheckerRequired`。
+   - `*modules/identity.Service` 直接實作 `CheckAccountActive(ctx, tenantID, accountID) error`，可直接傳入 `Accounts: idSvc`（零包裝、零跨模組 import）；另可選配 `Membership: scopeRegistry` 同步重驗 `Key.Scope` 成員資格。
+   - 僅在無本地帳號生命週期或純協定單元測試時，才顯式傳入 `pubkeyauth.WithoutAccountCheck()`（仍會拒絕空白或未 trim 的主體識別）。
+   ```go
+   svc, err := pubkeyauth.NewService(pubkeyauth.Config{
+       Store:      store,
+       Accounts:   idSvc,         // *identity.Service directly satisfies AccountChecker
+       Membership: scopeRegistry, // optional: revalidates Key.Scope membership
+   })
+   ```
+4. **驗證順序、錯誤映射與管理清退**：
+   - 驗證順序固定為：`!key.Revoked` → Ed25519 簽章（防止未持私鑰者探測帳號狀態）→ `Accounts`（及選配 `Membership`）即時活性檢查 → `ConsumeChallenge`（失敗時絕不更新 `last_used_at`）。
+   - `Verify`（`security/identity.Verifier`）會將停權／非啟用擁有者映射為 `secid.ErrUnauthenticated`；權威來源故障則保留 `ErrAuthorityUnavailable`（及 `scope.ErrAuthorityUnavailable`）。
+   - `authorizeUserScope` 收緊要求非空且已 trim 的 `PrincipalUser`（即使已傳入 `authz`）。
+   - 新增 `Service.RevokeOwnerKeys(ctx, authz, owner, reason) (int, error)` 供離職／刪帳一次撤銷該帳號名下所有有效金鑰（不變更 `pubkeyauth.Store` 介面）。
+   - 完整清單見 [0.9.2 發布說明](https://github.com/pangolin-framework/pangolin/blob/v0.9.2/docs/release-notes/0.9.2.md)。
 
 ---
 
@@ -19,25 +53,18 @@ import TabItem from '@theme/TabItem';
 `v0.9.1` 正式取代 `v0.9.0`（因 `design/` 兩份規劃書檔名含頓號 `、` 導致 Go 建立模組 zip 失敗，根模組與全部 8 個可發布子模組均已宣告 `retract v0.9.0`，並在 CI／Pre-Push／Release 加入真實 `go get` 端對端驗證），完整交付 `v0.9` 世代能力：Nested UOW 與不可變 `domain.ValueObject`（ADR22）、選配 Headless `modules/oidcserver` 子模組（ADR23）、選配 `kernel/options` 與 HTTP Middleware 組裝（ADR24）、選配 MVC／Pages／靜態檔／隔離模板與模組 Web 資源（ADR25）、四層隔離 AI Agent／工具治理／Workspace／多組織單一安裝 MCP 堆疊（ADR26）、`persistence/ent` 子模組及多項下游強化。根 `go.mod` 未新增任何第三方套件（僅將既有 `filippo.io/edwards25519 v1.2.0` 由 indirect 升為直接依賴），既有 15 個模組零強制遷移。
 :::
 
-1. **更新根模組與選配子模組**（僅升級或安裝有使用的項目，請直接鎖定 `v0.9.1`，勿使用已撤回的 `v0.9.0`）：
-   ```sh
-   go get github.com/pangolin-framework/pangolin@v0.9.1
-   # 選配子模組（同版 v0.9.1 tag）：
-   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
-   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
-   ```
-2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.1`，依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`。
-3. **附加型三方言遷移**（僅在啟用對應模組時套用）：
+1. **更新根模組與選配子模組**：請直接依上方「從 `v0.9.1` 升級至 `v0.9.2`」安裝最新 `v0.9.2` 套件與 CLI（勿使用已撤回的 `v0.9.0`）。
+2. **附加型三方言遷移**（僅在啟用對應模組時套用）：
    - `4930002_identity_username_policy.sql`（`modules/identity/database`；`CaseSensitiveUsername` 預設 `false`，啟用前請先離線對帳）
    - `4940001_oidc_records.sql`（`modules/oidcserver/database`，選配）
    - `4950001_aitools_approvals.sql`（`modules/aitools/database`，選配）
    - `4950002_aiagent.sql`（`modules/aiagent/database`，選配）
    - `4950003_aiworkspace.sql`（`modules/aiworkspace/database`，選配）
-4. **組態與行為檢查**：
+3. **組態與行為檢查**：
    - `uow.max_nested_depth` 與 `uow.max_nested_count` 為選填，預設 `8`／`128`；若明示則僅接受正整數。
    - 若使用 `modules/oidcserver`，升級前確認既有 RP 是否依賴 ID Token 的 `tenant_id`（預設省略，可按 Client 設定 `includeTenantID: true`）。
    - `transport/http.ServerParticipant.Wrap` 在 Quiesce 後回傳 `503` Problem Details（`SERVICE_DRAINING`、`Retry-After: 1`）。
-   - 完整清單見 [0.9.1 發布說明](https://github.com/pangolin-framework/pangolin/blob/v0.9.1/docs/release-notes/0.9.1.md)。
+   - 歷史清單見 [0.9.1 發布說明](https://github.com/pangolin-framework/pangolin/blob/v0.9.1/docs/release-notes/0.9.1.md)。
 
 ---
 
@@ -80,7 +107,7 @@ import TabItem from '@theme/TabItem';
 |---|---|---|
 | **Identity Session 閒置逾時與觸達時機**（`modules/identity`、`modules/identity/database`） | 將 `isSessionIdleExpired` 改為排他截止邊界（`now >= LastSeenAt + IdleTimeout` 即判定逾時，與絕對 `ExpiresAt` 一致）；`VerifySession`、`checkTokenAccountStatus` 與 `Refresh` 補齊 `ctx.Err()` 與主體核對，僅於所有檢查（含 Refresh 簽發 Access Token）通過後才呼叫 `Store.TouchSession` | 零資料庫遷移；當請求時間剛好等於 `LastSeenAt + IdleTimeout` 時改判逾時。若呼叫端於 `VerifySession` 後仍有自訂拒絕檢查，請於 `ReadWrite` UOW 內執行並回滾，或先於 `ReadOnly` UOW 驗證 |
 | **OIDC `IssuerURL` 尾端斜線精確比對**（`modules/identity/oidc`） | `normalizeAndSealProvider` 改為僅去除前後空白、原樣保留 `IssuerURL` 尾端 `/`；`HandleCallback` 與 `validateTicketAgainstProvider` 同步改採逐字精確比對，符合 OIDC Discovery 1.0 §4.3（支援 Auth0、Entra ID、Keycloak 等帶尾端 `/` 之發行者） | 零資料庫遷移；若 IdP 探索文件 `issuer` 包含尾端 `/`，可直接寫入含尾端 `/` 的 `IssuerURL`；既有不含尾端 `/` 的設定不受影響 |
-| **CLI 範本與三語系文件同步**（`internal/scaffold`、`docs/site`） | 修正 `pangolin new` 生成之 `README.md` 透過 `{{VERSION}}` 動態渲染當前 CLI 版本號（取代舊硬寫 `0.1.0`）；同步三語系 `v0.8` 特性與子模組安裝文件 | 透過 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.1` 更新 CLI 後即可生效 |
+| **CLI 範本與三語系文件同步**（`internal/scaffold`、`docs/site`） | 修正 `pangolin new` 生成之 `README.md` 透過 `{{VERSION}}` 動態渲染當前 CLI 版本號（取代舊硬寫 `0.1.0`）；同步三語系 `v0.8` 特性與子模組安裝文件 | 透過 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2` 更新 CLI 後即可生效 |
 
 ---
 
@@ -200,8 +227,8 @@ import TabItem from '@theme/TabItem';
 
 ## 1. 如何穩定固定依賴？
 
-- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.9.1` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
-- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.1`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
+- **標準 Go 專案**：透過 `go get github.com/pangolin-framework/pangolin@v0.9.2` 在 `go.mod` 固定具體發行版本，並將 `go.mod` 與 `go.sum` 一同納入版本控制，確保團隊與 CI 使用完全一致的相依版本。
+- **CLI 生成專案**：確保安裝的 `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2`）、內附 `framework/` 與 `runtime-manifest.json` 維持同版一致；升級時一律透過目標版本的 `pangolin upgrade` 完成三路比對與雜湊驗證。
 
 ---
 

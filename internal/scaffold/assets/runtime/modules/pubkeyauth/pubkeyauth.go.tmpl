@@ -35,6 +35,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -45,14 +46,17 @@ import (
 )
 
 var (
-	ErrInvalid        = errors.New("PUBKEYAUTH_INVALID")
-	ErrNotFound       = errors.New("PUBKEYAUTH_NOT_FOUND")
-	ErrConflict       = errors.New("PUBKEYAUTH_CONFLICT")
-	ErrExpired        = errors.New("PUBKEYAUTH_EXPIRED")
-	ErrRevoked        = errors.New("PUBKEYAUTH_REVOKED")
-	ErrInvalidCode    = errors.New("PUBKEYAUTH_INVALID_CONFIRM_CODE")
-	ErrInvalidSig     = errors.New("PUBKEYAUTH_INVALID_SIGNATURE")
-	ErrReplayDetected = errors.New("PUBKEYAUTH_REPLAY_DETECTED")
+	ErrInvalid                = errors.New("PUBKEYAUTH_INVALID")
+	ErrNotFound               = errors.New("PUBKEYAUTH_NOT_FOUND")
+	ErrConflict               = errors.New("PUBKEYAUTH_CONFLICT")
+	ErrExpired                = errors.New("PUBKEYAUTH_EXPIRED")
+	ErrRevoked                = errors.New("PUBKEYAUTH_REVOKED")
+	ErrInvalidCode            = errors.New("PUBKEYAUTH_INVALID_CONFIRM_CODE")
+	ErrInvalidSig             = errors.New("PUBKEYAUTH_INVALID_SIGNATURE")
+	ErrReplayDetected         = errors.New("PUBKEYAUTH_REPLAY_DETECTED")
+	ErrAccountCheckerRequired = errors.New("PUBKEYAUTH_ACCOUNT_CHECKER_REQUIRED")
+	ErrOwnerInactive          = errors.New("PUBKEYAUTH_OWNER_INACTIVE")
+	ErrAuthorityUnavailable   = errors.New("PUBKEYAUTH_AUTHORITY_UNAVAILABLE")
 )
 
 const (
@@ -500,9 +504,89 @@ type Store interface {
 	PruneExpiredChallenges(ctx context.Context, now time.Time) (int64, error)
 }
 
+// AccountChecker verifies whether an account in tenantID is currently active.
+// *modules/identity.Service satisfies this interface directly without introducing
+// a cross-module dependency.
+type AccountChecker interface {
+	CheckAccountActive(ctx context.Context, tenantID, accountID string) error
+}
+
+// AccountCheckerFunc adapts a function to AccountChecker.
+type AccountCheckerFunc func(ctx context.Context, tenantID, accountID string) error
+
+func (f AccountCheckerFunc) CheckAccountActive(ctx context.Context, tenantID, accountID string) error {
+	if f == nil {
+		return errors.Join(ErrAccountCheckerRequired, ErrInvalid)
+	}
+	return f(ctx, tenantID, accountID)
+}
+
+type uncheckedAccountChecker struct{}
+
+func (uncheckedAccountChecker) CheckAccountActive(_ context.Context, tenantID, accountID string) error {
+	if tenantID == "" || strings.TrimSpace(tenantID) != tenantID || accountID == "" || strings.TrimSpace(accountID) != accountID {
+		return errors.Join(scope.ErrDenied, ErrInvalid)
+	}
+	return nil
+}
+
+// WithoutAccountCheck returns an explicit opt-out AccountChecker for
+// deployments without a local account authority or isolated protocol unit tests.
+// Production deployments using modules/identity should pass *identity.Service
+// directly to Config.Accounts instead.
+func WithoutAccountCheck() AccountChecker { return uncheckedAccountChecker{} }
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func joinUnique(err error, sentinels ...error) error {
+	errs := make([]error, 0, len(sentinels)+1)
+	for _, s := range sentinels {
+		if s != nil && !errors.Is(err, s) {
+			errs = append(errs, s)
+		}
+	}
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
+}
+
+func classifyAuthorityError(err error, deniedExtra error) error {
+	if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+		return joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+	}
+	if errors.Is(err, ErrOwnerInactive) || errors.Is(err, scope.ErrDenied) || errors.Is(err, scope.ErrKindUnsupported) {
+		return joinUnique(err, deniedExtra, scope.ErrDenied)
+	}
+	return joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+}
+
 // Config configures the Public-Key Authentication Service.
 type Config struct {
-	Store                 Store
+	Store Store
+	// Accounts verifies that a key owner's account is currently active across
+	// enrollment approval/confirmation, key import, challenge issuance,
+	// challenge/HTTP signature verification, and key rotation. Pass
+	// *modules/identity.Service directly, or WithoutAccountCheck() explicitly
+	// when no local account authority exists. Required (fail-closed).
+	Accounts AccountChecker
+	// Membership optionally revalidates that the key owner remains admitted to
+	// Key.Scope (for example by passing *scope.Registry).
+	Membership            scope.MembershipChecker
 	Protocol              Protocol
 	ApprovalBaseURL       string
 	ApprovalURLBuilder    func(handle, fingerprint string) (string, error)
@@ -531,7 +615,13 @@ type Service struct {
 
 // NewService constructs a validated pubkeyauth Service.
 func NewService(cfg Config) (*Service, error) {
-	if cfg.Store == nil {
+	if isNilInterface(cfg.Store) {
+		return nil, ErrInvalid
+	}
+	if isNilInterface(cfg.Accounts) {
+		return nil, errors.Join(ErrAccountCheckerRequired, ErrInvalid)
+	}
+	if cfg.Membership != nil && isNilInterface(cfg.Membership) {
 		return nil, ErrInvalid
 	}
 	if strings.TrimSpace(cfg.ApprovalBaseURL) == "" {
@@ -645,6 +735,34 @@ func (s *Service) StartEnrollment(ctx context.Context, req StartEnrollmentReques
 	return e, nil
 }
 
+func (s *Service) checkOwnerActive(ctx context.Context, target scope.ScopeRef, owner scope.PrincipalRef) error {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return joinUnique(err, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+	}
+	if scope.Validate(target) != nil || owner.Kind != secid.PrincipalUser || owner.ID == "" || strings.TrimSpace(owner.ID) != owner.ID {
+		return joinUnique(nil, ErrOwnerInactive, scope.ErrDenied)
+	}
+	if isNilInterface(s.cfg.Accounts) {
+		return errors.Join(ErrAccountCheckerRequired, ErrInvalid)
+	}
+	if err := s.cfg.Accounts.CheckAccountActive(ctx, target.TenantID, owner.ID); err != nil {
+		return classifyAuthorityError(err, ErrOwnerInactive)
+	}
+	if s.cfg.Membership != nil {
+		rev, err := s.cfg.Membership.CheckMembership(ctx, owner, target)
+		if err != nil {
+			return classifyAuthorityError(err, ErrOwnerInactive)
+		}
+		if strings.TrimSpace(rev) == "" {
+			return errors.Join(ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+		}
+	}
+	return nil
+}
+
 func (s *Service) authorizeUserScope(ctx context.Context, authz policy.Authorizer) (scope.ScopeBinding, error) {
 	if ctx == nil {
 		return scope.ScopeBinding{}, ErrInvalid
@@ -656,12 +774,13 @@ func (s *Service) authorizeUserScope(ctx context.Context, authz policy.Authorize
 	if !ok {
 		return scope.ScopeBinding{}, scope.ErrDenied
 	}
+	if b.Principal.Kind != secid.PrincipalUser || b.Principal.ID == "" || strings.TrimSpace(b.Principal.ID) != b.Principal.ID {
+		return scope.ScopeBinding{}, scope.ErrDenied
+	}
 	if authz != nil {
 		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
 			return scope.ScopeBinding{}, err
 		}
-	} else if b.Principal.Kind != secid.PrincipalUser || strings.TrimSpace(b.Principal.ID) == "" {
-		return scope.ScopeBinding{}, scope.ErrDenied
 	}
 	return b, nil
 }
@@ -680,6 +799,9 @@ func (s *Service) ApproveEnrollment(ctx context.Context, authz policy.Authorizer
 	}
 	b, err := s.authorizeUserScope(ctx, authz)
 	if err != nil {
+		return ApprovalResult{}, err
+	}
+	if err := s.checkOwnerActive(ctx, b.Ref, b.Principal); err != nil {
 		return ApprovalResult{}, err
 	}
 	req.Handle = strings.TrimSpace(req.Handle)
@@ -848,6 +970,9 @@ func (s *Service) ConfirmEnrollment(ctx context.Context, handle, code string) (C
 		}
 		return ConfirmResult{}, &InvalidCodeError{AttemptsLeft: left}
 	}
+	if err := s.checkOwnerActive(ctx, *e.ApprovedScope, *e.ApprovedOwner); err != nil {
+		return ConfirmResult{}, err
+	}
 
 	keyID, err := randomHex("pk", 12)
 	if err != nil {
@@ -920,6 +1045,9 @@ func (s *Service) ImportKey(ctx context.Context, authz policy.Authorizer, req Im
 	if len(req.PublicKey) != ed25519.PublicKeySize || (!s.cfg.AllowEmptyDeviceLabel && req.Hostname == "" && req.Label == "") {
 		return Key{}, ErrInvalid
 	}
+	if err := s.checkOwnerActive(ctx, b.Ref, b.Principal); err != nil {
+		return Key{}, err
+	}
 	keyID, err := randomHex("pk", 12)
 	if err != nil {
 		return Key{}, err
@@ -957,6 +1085,9 @@ func (s *Service) IssueChallenge(ctx context.Context, keyID string) (Challenge, 
 	}
 	if key.Revoked {
 		return Challenge{}, ErrRevoked
+	}
+	if err := s.checkOwnerActive(ctx, key.Scope, key.Owner); err != nil {
+		return Challenge{}, err
 	}
 	rawNonce := make([]byte, challengeNonceSize)
 	if _, err := rand.Read(rawNonce); err != nil {
@@ -1011,6 +1142,9 @@ func (s *Service) VerifyChallenge(ctx context.Context, keyID, challenge, sigB64 
 	payload := s.proto.ChallengePayload(key.ID, rawNonce)
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
+	}
+	if err := s.checkOwnerActive(ctx, key.Scope, key.Owner); err != nil {
+		return Key{}, secid.Result{}, err
 	}
 	if _, err := s.consumeChallenge(ctx, key, s.proto.EncodeChallenge(rawNonce)); err != nil {
 		return Key{}, secid.Result{}, err
@@ -1092,6 +1226,9 @@ func (s *Service) VerifyHTTPRequest(ctx context.Context, r *http.Request) (Key, 
 	if !ed25519.Verify(ed25519.PublicKey(key.PublicKey), payload, sig) {
 		return Key{}, secid.Result{}, ErrInvalidSig
 	}
+	if err := s.checkOwnerActive(ctx, key.Scope, key.Owner); err != nil {
+		return Key{}, secid.Result{}, err
+	}
 	if _, err := s.consumeChallenge(ctx, key, s.proto.EncodeChallenge(rawNonce)); err != nil {
 		return Key{}, secid.Result{}, err
 	}
@@ -1127,6 +1264,9 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 	challenge := rest[midDot+1:]
 	_, res, err := s.VerifyChallenge(ctx, keyID, challenge, sig)
 	if err != nil {
+		if errors.Is(err, ErrAuthorityUnavailable) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+			return secid.Result{}, joinUnique(err, secid.ErrUnauthenticated, ErrAuthorityUnavailable, scope.ErrAuthorityUnavailable)
+		}
 		return secid.Result{}, secid.ErrUnauthenticated
 	}
 	return res, nil
@@ -1155,6 +1295,9 @@ func (s *Service) RotateKey(ctx context.Context, keyID string, newPub ed25519.Pu
 	}
 	if len(newProofSig) != ed25519.SignatureSize || !ed25519.Verify(newPub, s.proto.RotationPayload(key.ID, key.Fingerprint), newProofSig) {
 		return Key{}, ErrInvalidSig
+	}
+	if err := s.checkOwnerActive(ctx, key.Scope, key.Owner); err != nil {
+		return Key{}, err
 	}
 	now := s.now()
 	proofExpiry := now.AddDate(100, 0, 0)
@@ -1216,6 +1359,53 @@ func (s *Service) RevokeKeyWithReason(ctx context.Context, authz policy.Authoriz
 		s.cfg.OnRevoked(ctx, b.Ref.TenantID, key.ID)
 	}
 	return nil
+}
+
+// RevokeOwnerKeys revokes all non-revoked public keys owned by owner in the
+// active scope, recording reason and invoking OnRevoked for each newly revoked
+// key. Self-revocation (authz == nil) requires owner == current principal and
+// rejects impersonated or delegated calls; admin revocation requires authz
+// holding PermissionManage (or Config.PermissionManage).
+func (s *Service) RevokeOwnerKeys(ctx context.Context, authz policy.Authorizer, owner scope.PrincipalRef, reason string) (int, error) {
+	if s == nil || ctx == nil || owner.Kind != secid.PrincipalUser || owner.ID == "" || strings.TrimSpace(owner.ID) != owner.ID {
+		return 0, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return 0, scope.ErrDenied
+	}
+	if authz != nil {
+		if err := policy.Require(ctx, authz, s.permManage(), nil); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, _, delegated := secid.DelegatedKey(ctx); delegated || secid.IsImpersonating(ctx) {
+			return 0, secid.ErrImpersonationDenied
+		}
+		if owner != b.Principal {
+			return 0, scope.ErrDenied
+		}
+	}
+	keys, err := s.cfg.Store.ListKeys(ctx, b.Ref, owner)
+	if err != nil {
+		return 0, err
+	}
+	trimmedReason := strings.TrimSpace(reason)
+	now := s.now()
+	revoked := 0
+	for _, k := range keys {
+		if k.Revoked {
+			continue
+		}
+		if err := s.cfg.Store.RevokeKeyWithReason(ctx, b.Ref, k.ID, trimmedReason, now); err != nil {
+			return revoked, err
+		}
+		revoked++
+		if s.cfg.OnRevoked != nil {
+			s.cfg.OnRevoked(ctx, b.Ref.TenantID, k.ID)
+		}
+	}
+	return revoked, nil
 }
 
 // GetKey retrieves a key by ID inside the active scope (enforcing owner check

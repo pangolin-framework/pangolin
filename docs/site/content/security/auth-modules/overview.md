@@ -21,7 +21,7 @@ panGOlin 提供五個可選組裝的現役認證模組，涵蓋「人、外部 S
 | **一般人類使用者（密碼 / 瀏覽器 / App）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [帳號與登入（Identity）](accounts.md) |
 | **用 Google / 企業 SSO 登入的使用者** | `modules/identity/oidc`（獨立 Go 子模組） | `PrincipalUser`（透過 `modules/identity` 核發） | `4400002_identity_oidc.sql` | [外部登入（OIDC Client）](oidc.md) |
 | **外部系統 / CI / 背景排程（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認證](api-keys.md) |
-| **開發者 CLI / Daemon / 桌面端（公鑰挑戰—回應）** | `modules/pubkeyauth`（v0.6.0 新增，取代已作廢的 `modules/deviceauth`） | `PrincipalUser` | `4900001_pubkeyauth.sql` | [公鑰帶外註冊與挑戰—回應認證](pubkey-auth.md) |
+| **開發者 CLI / Daemon / 桌面端（公鑰挑戰—回應）** | `modules/pubkeyauth`（v0.6.0 新增，取代已作廢的 `modules/deviceauth`） | `PrincipalUser`（經 `Config.Accounts` 驗證帳號活性） | `4900001_pubkeyauth.sql` | [公鑰帶外註冊與挑戰—回應認證](pubkey-auth.md) |
 | **跨應用單一登入（由 panGOlin 擔任 OP）** | `modules/oidcserver`（獨立 Go 子模組，`v0.9.0`） | ID Token 與 Access Token（由 `modules/identity` 驗證帳號） | `4940001_oidc_records.sql` | [OIDC Server（登入與授權）](oidcserver.md) |
 
 > **已作廢模組提醒**：`modules/deviceauth` 已於 **v0.6.0** 宣告作廢，僅保留舊版相容（詳見[裝置金鑰登入（已作廢）](device-login.md)），新專案請改用 `modules/pubkeyauth`。
@@ -124,4 +124,4 @@ func buildUnifiedAuthPipeline(
 2. **[外部登入（`modules/identity/oidc`）](oidc.md)** — 獨立 Go 子模組安裝、Auth-Code + PKCE、動態加密 Provider、未綁定 `create`/`bind` HTTP 實作與群組角色同步。
 3. **[API Key 認證（`modules/apikey`）](api-keys.md)** — 建立者權限天花板、零停機輪換寬限期、`OnRevoked` 鉤子、到期提醒排程與完整 `Pipeline`／`Authorizer` 串接。
 4. **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`，v0.6.0 新增）](pubkey-auth.md)** — 本機 Ed25519 金鑰對、帶外註冊、RFC 10027 Section 6.1.16 反向確認碼、手動匯入公鑰、三標頭 NUL 分隔 Audience 綁定單次挑戰驗證與雙重證明金鑰輪換（取代已作廢的 [`modules/deviceauth`](device-login.md)）。
-5. **[OIDC Server（`modules/oidcserver`，`v0.9.0`）](oidcserver.md)** — 以既有 `modules/identity` 帳號擔任 OpenID Provider（OP），提供授權碼 + PKCE、Client 註冊、ID／Access Token 簽發、MFA 串接與管理 API（獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1` 安裝）。
+5. **[OIDC Server（`modules/oidcserver`，`v0.9.0`）](oidcserver.md)** — 以既有 `modules/identity` 帳號擔任 OpenID Provider（OP），提供授權碼 + PKCE、Client 註冊、ID／Access Token 簽發、MFA 串接與管理 API（獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2` 安裝）。

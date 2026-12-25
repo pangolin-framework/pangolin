@@ -5,7 +5,7 @@ description: JSON クライアントを維持しながら、ホストでログ�
 ---
 
 :::tip[New in v0.9.0]
-本ガイドは **v0.9.1** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1` でインストールできます。
+本ガイドは **v0.9.2** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2` でインストールできます。
 :::
 
 ## 次のリクエストの送り先

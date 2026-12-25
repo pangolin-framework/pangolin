@@ -9,7 +9,7 @@ description: Identity のアカウントでレポートアプリにログイン�
 > **事前に読む記事**　[アカウントとログイン](accounts.md) · [KeyRing](../keyring.md) · [権限とリソースポリシー](../authorization.mdx)
 
 :::tip[New in v0.9.0]
-本ガイドは **v0.9.1** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1` でインストールできます。
+本ガイドは **v0.9.2** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2` でインストールできます。
 :::
 
 社員のアカウントはすでにあります。新しいレポートアプリが社員のパスワードを預からずに本人を確認するには、どうすればよいでしょうか。

@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/jackc/pgx/v5 v5.12.0
-	github.com/pangolin-framework/pangolin v0.9.1
+	github.com/pangolin-framework/pangolin v0.9.2
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0

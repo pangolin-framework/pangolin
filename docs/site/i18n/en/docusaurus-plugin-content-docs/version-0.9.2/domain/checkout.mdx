@@ -1,0 +1,364 @@
+---
+title: Bookstore checkout from order lines to receipts
+sidebar_label: Checkout Walkthrough
+description: Assemble a bookstore checkout API with modules and DI, send HTTP requests and verify that orders and receipts commit or roll back together.
+---
+
+:::tip[New in v0.9.0]
+
+A member buys two books at NT$350 each and another at NT$300. The subtotal meets the NT$1,000 threshold for a NT$100 discount, so the member owes NT$900. Does confirming twice create another receipt? What happens to the order if a receipt check fails?
+
+:::
+
+import CodeBlock from '@theme/CodeBlock';
+import entrySource from '../_snippets/checkout.go';
+import compositionSource from '../_snippets/checkout-bootstrap-run.go';
+import useCaseSource from '../_snippets/checkout-application-checkout.go';
+import orderSource from '../_snippets/checkout-domain-order.go';
+import quantitySource from '../_snippets/checkout-domain-quantity.go';
+import discountSource from '../_snippets/checkout-domain-discount.go';
+import portSource from '../_snippets/checkout-domain-repository.go';
+import ordersSource from '../_snippets/checkout-infrastructure-repository.go';
+import receiptsSource from '../_snippets/checkout-infrastructure-receipt.go';
+import fixturesSource from '../_snippets/checkout-internal-demo-fixtures.go';
+import demoSource from '../_snippets/checkout-internal-demo-run.go';
+import domainTests from '../_snippets/checkout-domain-order_test.go';
+import flowTests from '../_snippets/checkout-main_test.go';
+import httpSource from '../_snippets/checkout-transport-http-orders.go';
+import httpTests from '../_snippets/checkout-bootstrap-http_test.go';
+import serverSource from '../_snippets/checkout-bootstrap-server.go';
+import querySource from '../_snippets/checkout-application-query.go';
+import readSource from '../_snippets/checkout-infrastructure-query.go';
+import portsSource from '../_snippets/checkout-application-ports.go';
+import checkoutModuleSource from '../_snippets/checkout-bootstrap-checkout.go';
+import moduleTests from '../_snippets/checkout-bootstrap-module_test.go';
+
+## Run checkout and inspect the stored results
+
+Use a **v0.9.2 checkout** and the project's Go 1.27.4 toolchain. Start at the repository root. The sample module uses the local framework through `replace` and creates a fresh in-memory SQLite database each run. No Docker or external services are required.
+
+Check that `VERSION` at the repository root reads `0.9.2` and that `examples/basics/checkout/main.go` exists. Earlier releases lack this example. In `examples/basics/go.mod`, `replace github.com/pangolin-framework/pangolin => ../..` points to the local repository source.
+
+The default mode starts a temporary loopback HTTP server. The demo client sends three POST requests, follows each with a GET and prints the results. The server then stops automatically.
+
+```sh
+cd examples/basics
+go run ./checkout
+```
+
+```text
+O-7 committed status=confirmed version=2 discount=100 due=900 receipts=1
+O-7 already-confirmed status=confirmed version=2 discount=100 due=900 receipts=1
+O-8 receipt-failed status=draft version=1 discount=0 due=0 receipts=0
+```
+
+Each line reports a fresh database read after the [unit of work](../data/unit-of-work.md) finishes. Both orders start as version 1 drafts with identical lines.
+
+- **First confirmation of `O-7`** commits the root and receipt together. The order advances to version 2 with NT$900 due.
+- **Confirming `O-7` again** finds an already confirmed order. The root rejects the change, emits no further event and leaves both the version and receipt count unchanged.
+- **Confirming `O-8`** deliberately fails a check after the receipt insert. Both writes roll back. The draft shows `due=0` because checkout has yet to record an amount. The customer still needs to check out.
+
+## Call the HTTP API yourself
+
+From `examples/basics`, start the server in the first terminal. It creates two fresh drafts and waits for requests.
+
+```sh
+go run ./checkout -serve
+```
+
+The server listens only on `http://127.0.0.1:18089` by default. If the port is taken, add `-port 0` and use the printed address in the commands below. Stop with Ctrl+C. Restart to reset the data.
+
+Run the commands in order in a second terminal. Use `curl.exe` in Windows PowerShell. `demo-clerk` can read and check out orders. `demo-reader` can only read. Both are public tokens for this local demo, bound to the `shop` tenant.
+
+### 1. Read a draft and confirm it
+
+```sh
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-7
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-7/checkout
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-7
+```
+
+The first GET returns a version 1 draft. POST needs only the order ID in the path and has no request body. The server looks up membership, calculates the discount and returns `200 OK` only after commit.
+
+```json
+{"orderId":"O-7","status":"confirmed","version":2,"discount":100,"due":900}
+```
+
+The final GET opens a new read-only transaction and checks the stored order and receipt. Only the query response includes `receipts`.
+
+```json
+{"orderId":"O-7","status":"confirmed","version":2,"discount":100,"due":900,"receipts":1}
+```
+
+### 2. Repeat confirmation and trigger rollback
+
+```sh
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-7/checkout
+curl -i -X POST -H "Authorization: Bearer demo-clerk" http://127.0.0.1:18089/orders/O-8/checkout
+curl -i -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-8
+```
+
+Both POST requests return `application/problem+json`. The root rejects a second confirmation of `O-7` with `409 ORDER_ALREADY_CONFIRMED`. For `O-8`, a handler deliberately fails after the receipt insert, resulting in `500 RECEIPT_CHECK_FAILED`. These are the key fields from the second response.
+
+```json
+{
+  "status": 500,
+  "code": "RECEIPT_CHECK_FAILED",
+  "transactionCode": "UOW_ROLLBACK_ONLY",
+  "outcome": "rolled_back"
+}
+```
+
+`code` identifies the failure. `transactionCode` says the transaction could no longer commit. `outcome` confirms that rollback finished. Keep the `operationId` from the full response for investigation. If `outcome` is `unknown`, reconcile the operation before retrying. The last GET should return the original draft.
+
+```json
+{"orderId":"O-8","status":"draft","version":1,"discount":0,"due":0,"receipts":0}
+```
+
+### 3. Check access at the HTTP boundary
+
+```sh
+curl -i http://127.0.0.1:18089/orders/O-8
+curl -i -X POST -H "Authorization: Bearer demo-reader" http://127.0.0.1:18089/orders/O-8/checkout
+```
+
+Missing or invalid credentials return `401`. A read-only user attempting checkout gets `403`. Both requests stop before the use case runs. A clerk sending a body or query parameters gets `400 INVALID_REQUEST`. An order absent from the current scope yields `404 ORDER_NOT_FOUND`.
+
+An ID must start with uppercase `O-` followed by 1–12 digits. With `demo-reader`, GET `/orders/abc` returns `400 INVALID_ORDER_ID` and GET `/orders/O-9` returns `404 ORDER_NOT_FOUND`. In `respond`, a stale version during save maps to `409 VERSION_CONFLICT` and an order rejected by domain rules maps to `422 INVALID_ORDER`.
+
+## Start with the project layout
+
+This standalone tutorial lives in `examples/basics/checkout`. The [full bookstore](../tutorials/bookstore.md) in `examples/bookstore` uses PostgreSQL and a worker. Start with `bootstrap/run.go` for startup, then follow `transport/http/orders.go` to `application/checkout.go` and `application/query.go`. Business rules live in `domain/` and persistence in `infrastructure/`.
+
+```text
+examples/basics/checkout/
+├── main.go
+├── bootstrap/
+│   ├── checkout.go
+│   ├── module_test.go
+│   ├── run.go
+│   ├── server.go
+│   └── http_test.go
+├── transport/http/
+│   └── orders.go
+├── application/
+│   ├── ports.go
+│   ├── checkout.go
+│   └── query.go
+├── domain/
+│   ├── order.go
+│   ├── quantity.go
+│   ├── discount.go
+│   ├── repository.go
+│   └── order_test.go
+├── infrastructure/
+│   ├── repository.go
+│   ├── query.go
+│   └── receipt.go
+├── internal/demo/
+│   ├── fixtures.go
+│   └── run.go
+└── main_test.go
+```
+
+**Why two `repository.go` files?** `domain.OrderRepository` defines `Load` and `Save`. `CheckoutModule.Configure` registers `infrastructure.NewOrders` once. Its result satisfies both `domain.OrderRepository` for checkout and `application.OrderReader` for queries. The container matches constructor parameter types, keeping SQLite out of the application layer.
+
+## How the six roles work together
+
+| Concept | Code | Checkout responsibility |
+|---|---|---|
+| [Entity](entity.md) | `Line` | Identify a line by order and line ID. `L-1` in `O-7` and `L-1` in `O-8` are distinct. |
+| [Value Object](value-objects.md) | `Quantity` | Accept 1–99 copies per line, including when rebuilding a line from storage. |
+| [Aggregate Root](aggregate-root.md) | `Order.Confirm` | Cap the entire order at 99 copies, calculate the amount due and confirm a draft once. |
+| [Domain Service](domain-service.md) | `DiscountPolicy.Quote` | Match the customer, membership and subtotal to determine the discount. |
+| [Repository](repository.md) | `OrderRepository` | Load the order and lines for the current owner and save against the original version. |
+| [Domain Event](domain-event.md) | `OrderConfirmed` | Carry the order ID, confirmed version and amount due to the receipt handler. |
+
+## Assemble the checkout API with modules and DI
+
+Who supplies the two interfaces that `api.NewHandler` expects? The first path shows the dependency declared at startup. The second follows a request through the application.
+
+```text
+app.Run → HTTPModule ── DependsOn → CheckoutModule
+
+HTTP → Routes → scopedHandler → NewHandler
+                                ├─ POST → Confirmation.Run → Checkout.Run
+                                └─ GET  → Inquiry.Get      → Orders.Get
+```
+
+### Step 1. Choose the public operations
+
+`CheckoutModule` owns the use cases. `HTTPModule` needs just two capabilities, confirming an order and reading its summary. These interfaces define what the HTTP handler can call.
+
+<CodeBlock language="go" title="examples/basics/checkout/application/ports.go">{portsSource}</CodeBlock>
+
+`HTTPModule.DependsOn` declares a direct dependency with `module.Of[CheckoutModule]()`. The provider identifies each interface with `module.Contract`, binds a constructor result to it with `module.As` and makes it available to consumers with `Export`. Without the direct dependency, loading both modules still leaves the HTTP module unable to inject the services.
+
+### Step 2. Register constructors by lifetime
+
+Each `Configure` method registers constructors and returns registration errors through `Err()`. Match each row to the `Singleton` or `Operation` call in the source below.
+
+| Module and lifetime | Services | How they are used |
+|---|---|---|
+| `checkout` · `Singleton` | SQLite, dialect, `Orders`, `Receipts` | Share the pool. Repositories use the transaction from each call’s context. |
+| `checkout` · `Singleton` | `newBus`, `newWorkUnits`, membership lookup, discount policy | Checkout and the UOW manager share one bus. Each transaction has its own queue. |
+| `checkout` · `Operation` | `NewCheckout` → `Confirmation`, `NewOrders` → `Inquiry` | Constructor parameters determine which dependencies each use case receives. |
+| `checkout-http` · `Singleton` | `api.Authorize` | Share the function and verify credentials on every request. |
+| `checkout-http` · `Operation` | `api.NewHandler` | Resolve the same handler within one scope and a fresh one for the next request. |
+
+<details>
+<summary>Full checkout registration, event handlers and resource cleanup</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/checkout.go">{checkoutModuleSource}</CodeBlock>
+
+</details>
+
+`newWorkUnits` returns a concrete `workUnits` that embeds `uow.UnitOfWorkManager`. Likewise, `*local.Bus` satisfies `application.EventQueue`. These dependencies stay inside the module. HTTP cannot resolve the private repository or SQLite resource through DI.
+
+### Step 3. Start the host and handle a request
+
+1. `main.go` selects `bootstrap.Run` or `bootstrap.Serve`. Both call `app.Run` with `HTTPModule` as the root. After validation and singleton construction, `CheckoutModule.Start` prepares the sample data and `HTTPModule.Start` opens the listener. `OnReady` starts the demo or prints the URL.
+2. Once `Routes` authorizes and validates the request, `scopedHandler` opens an operation scope with `rt.OpenScope(ctx)`. Calling `module.Resolve[*api.Handler](ctx, scope)` supplies both use cases to `api.NewHandler`.
+3. Authorization determines which records are accessible. The DI scope controls instance reuse. The unit of work determines which writes commit together. POST and GET each start their own transaction. `scope.Close` releases operation resources after the handler returns.
+
+On shutdown, `WorkGroup` stops admitting work and waits for active requests. `HTTPModule.Stop` shuts down the server, then the container calls the cleanup function returned by `openDatabase`. An occupied port during startup also triggers cleanup of the database already opened.
+
+For the underlying APIs, see [Modules](../fundamentals/modules.md), [Dependency injection](../fundamentals/dependency-injection.mdx) and [Application startup and shutdown](../fundamentals/application-startup.mdx).
+
+<details>
+<summary>Entry point, HTTP module and per-request DI scope</summary>
+
+Find `app.Participants(root.work)` in `run.go` and pair it with `work.Enter` and `defer done()` in `server.go`. Together they let the host track requests still in progress.
+
+<CodeBlock language="go" title="examples/basics/checkout/main.go">{entrySource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/run.go">{compositionSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/server.go">{serverSource}</CodeBlock>
+
+</details>
+
+## Follow the HTTP request into the application
+
+In the **Transport layer**, `Routes` sets a five-second deadline, extracts the bearer token, calls `demo.Authorize` to check access and bind the tenant, then validates routing, order ID and request input. `NewHandler` receives the two application interfaces. `ServeHTTP` passes the authorized context to the selected use case.
+
+| Request | Application | Transaction and response |
+|---|---|---|
+| `POST /orders/{id}/checkout` | `Checkout.Run` | `CommandResult` opens a writable unit of work. Transport serializes the result after the order and receipt commit together. |
+| `GET /orders/{id}` | `Orders.Get` | `OrderReader` reads the order and receipt in one read-only transaction. Transport returns only the fields needed by the client. |
+
+<details>
+<summary>HTTP routing, authorization and errors</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/transport/http/orders.go">{httpSource}</CodeBlock>
+
+</details>
+
+`respond` uses `NewProblemError` to add a safe HTTP status and code while keeping the original cause for `WriteError` to identify the transaction outcome. A successful response uses a string `status` for the order. Problem Details uses a numeric HTTP `status`. Check the HTTP status code before choosing which format to decode.
+
+## Trace one call to Checkout.Run
+
+`Checkout.Run` checks `manager.Current(ctx)` and returns `uow.ErrBusy` if a unit of work is active. Owning the root transaction lets this entry point wait for commit before returning success. Notice how the callback passes `work` to both the repository and the event queue.
+
+<CodeBlock language="go" title="examples/basics/checkout/application/checkout.go">{useCaseSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/application/query.go">{querySource}</CodeBlock>
+
+### 1. Rebuild the order
+
+`Orders.Load` uses the same `work` context for the root and its lines. `OwnerModeScopeAware` restricts both queries by the bound tenant, scope kind and scope ID. `framework.Check` validates each `Quantity` during reconstruction. A row with zero copies fails the load.
+
+Why request `Page(100, 0)`? Each line represents at least one copy, so a valid order can have at most 99 lines. One extra row lets the root detect an oversized order instead of charging for only its first 99 lines. `Load` checks `rows.Err()` and closes the cursor before the next operation reuses the connection.
+
+`Orders.Load` reads columns into `domain.OrderState` and `[]domain.Line`, then calls `domain.RestoreOrder`. It preserves the stored version and copies the line slice. `Order.State()` returns a value copy without the lines. Application code reads the customer and original version from it. The repository reads the confirmed amounts from a later copy. Neither can edit the root’s private fields.
+
+### 2. Decide the amount and state
+
+`Checkout` looks up membership by the customer ID on the order. `Order.Confirm` checks draft status, lines and total copies, then computes `350 × 2 + 300 × 1 = 1,000` in whole NT dollars. This example allows unit prices from 1 to 1,000,000. `Quote` matches the customer before applying the membership rule. Inactive members can pay full price. A customer mismatch stops checkout.
+
+The root checks the discount bounds, advances its version and returns `OrderConfirmed`. At this point the confirmation exists only in memory.
+
+### 3. Save before queuing the event
+
+`Save` uses `BuildOptimisticUpdate` to match the owner, order ID and original version 1. If another update wins and no row matches, `Save` returns `framework.ErrVersionConflict` before `Enqueue`. This checkout updates only the root. A separate line editor must also go through the root and advance its version in the same transaction so checkout can detect the edit.
+
+`eventdb.Resource` connects the bus to root completion before commit. `Receipts.Record` inserts the receipt at priority 10, then `demo.CheckReceipt` runs at priority 20. On failure `CommandResult` returns an error and the HTTP handler discards the in-memory confirmation.
+
+## Test the boundaries
+
+Run the following from `examples/basics`. The tests in `checkout/domain/order_test.go` call the domain model directly without starting a database.
+
+```sh
+go test -v ./checkout/...
+```
+
+| Test | What to look for |
+|---|---|
+| `threshold` / `below` / `inactive` | Pay 900 at the threshold, 650 after removing one 350 book, or 1,000 for the original basket with inactive membership. |
+| `wrong_customer` | Reject confirmation, keep the version 1 draft and return no usable event. |
+| `99_copies` / `100_copies` | 98 plus 1 succeeds. With 99 plus 1, both quantities are individually valid but the root rejects the total. |
+| `TestInvalidQuantity` | Constructing a quantity rejects both 0 and 100 copies on one line. |
+| `TestRestoreKeepsVersionAndOwnsLines` | Restore version 7, change the external slice and check that the original price still applies at version 8. |
+| `TestCheckoutFlow` | `main_test.go` starts the wired application and checks the stored results of all three transactions with in-memory SQLite. |
+| `TestCheckoutHTTP` | Send real HTTP requests to verify authorization, input checks, duplicate confirmation and rollback. Cross-check the receipt count in SQLite. |
+| `TestOperationScopeAndVisibility` | A handler is reused within a scope and replaced across scopes. HTTP cannot resolve the private SQLite resource or repository. |
+| `TestMissingModuleEdge` | A missing direct dependency prevents startup before the database opens. |
+| `TestListenerFailureReleasesDatabase` | An occupied port prevents readiness. The database is closed exactly once. |
+
+## Read the source by layer
+
+The Go listings come directly from the runnable sample. The wiring section covers the entry point and modules. Expand the sections below for domain types, persistence, fixtures and tests.
+
+<details>
+<summary>Domain model and repository interface</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/order.go">{orderSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/quantity.go">{quantitySource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/discount.go">{discountSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/repository.go">{portSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>Order repository and receipt persistence</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/repository.go">{ordersSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/receipt.go">{receiptsSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/infrastructure/query.go">{readSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>Fixtures, simulated failure and result checks</summary>
+
+To isolate the rollback, temporarily change `"O-8"` to `"O-9"` only in `CheckReceipt` in `internal/demo/fixtures.go`. Run `go run ./checkout` again. The third line now shows `committed`, `version=2` and `receipts=1`. Restore the check before running the tests.
+
+<CodeBlock language="go" title="examples/basics/checkout/internal/demo/fixtures.go">{fixturesSource}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/internal/demo/run.go">{demoSource}</CodeBlock>
+
+</details>
+
+<details>
+<summary>Domain, HTTP, module and DI tests</summary>
+
+<CodeBlock language="go" title="examples/basics/checkout/domain/order_test.go">{domainTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/main_test.go">{flowTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/http_test.go">{httpTests}</CodeBlock>
+
+<CodeBlock language="go" title="examples/basics/checkout/bootstrap/module_test.go">{moduleTests}</CodeBlock>
+
+</details>
+
+## Adapt the example to your project
+
+1. Copy the entire `checkout/` directory into the root of a Go module using the same framework version. For `module example.org/shop`, replace `example.com/pangolin-basics/checkout/` with `example.org/shop/checkout/` in every Go file, including tests. Run `go mod tidy`, `go test ./checkout/...` and `go run ./checkout` there and compare the three output lines.
+2. Replace `demo.Authorize` in `HTTPModule.Configure` with real authentication, tenant binding and resource authorization. Replace `demo.Member` and the in-memory database constructor in `CheckoutModule.Configure`. Create tables through deployment migrations. Remove `demo.Prepare` from `CheckoutModule.Start`, the fixed credentials and `demo.CheckReceipt` from `newBus`. Keep `Receipts.Record` in the transaction.
+3. Rejecting a second confirmation protects order state. Use [command idempotency](../data/idempotency.md) to recover the original result after a disconnect. For effects SQL cannot undo, such as sending a receipt email, use an [Outbox](../events/reliable-delivery.md) for delivery after commit.

@@ -68,14 +68,16 @@ import (
 	"net/url"
 	"time"
 
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pubkeydb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport.Dialect) (*pubkeyauth.Service, error) {
+func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport.Dialect, idSvc *modid.Service, membership scope.MembershipChecker) (*pubkeyauth.Service, error) {
 	// 1. 套用 4900001_pubkeyauth.sql（enrollments、keys、challenges 三張跨三庫資料表）
 	sources := migration.JoinFS(map[string]fs.FS{
 		"pubkeyauth": pubkeydb.MigrationsFor(dialect.Engine),
@@ -93,13 +95,15 @@ func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport
 	// 2. 宣告 pubkeyauth.keys.manage 權限（實務上註冊進共用 policy.NewRegistry）
 	_, _ = policy.NewRegistry(policy.DefinitionProviderFunc(pubkeyauth.RegisterPermissions))
 
-	// 3. 建立跨三庫 Store 與 Service（依你的應用組態設定 Audience、Domain Tag 與 3 個標頭）
+	// 3. 建立跨三庫 Store 與 Service（必填 Accounts 直通 *identity.Service；選配 Membership 重驗 Scope 資格）
 	store, err := pubkeydb.NewStore(appDB, dialect)
 	if err != nil {
 		return nil, err
 	}
 	return pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
+		Store:      store,
+		Accounts:   idSvc,
+		Membership: membership,
 		Protocol: pubkeyauth.Protocol{
 			Audience:        "api.example.com",
 			ChallengeDomain: "example-pubkey-challenge-v1",
@@ -396,6 +400,8 @@ func clientRotateKey(
   每個伺服器 Challenge 為單次 32-byte 隨機數，驗證通過後立即原子標記為已使用（`ErrReplayDetected`）。每次請求或重試都必須重新呼叫 `IssueChallenge` 取得新 Challenge 再簽章。
 - **❌ 誤區：省略 `Protocol.Audience` 而直接沿用不同環境的相同設定**
   正式環境請務必設定對應服務的唯一 `Audience`（例如 API 主機名或環境識別），防止簽章在不同環境間被跨站重播。
+- **❌ 誤區：忘記在 `pubkeyauth.Config` 接上 `Accounts: idSvc`**
+  `NewService` 採預設 fail-closed：未提供 `Config.Accounts`（含 typed-nil `*identity.Service`）會直接回傳 `ErrAccountCheckerRequired` 拒絕啟動。`*identity.Service` 可直接傳入無須額外包裝；選配 `Config.Membership`（如 `*scope.Registry`）可同步重驗 `Key.Scope` 成員資格。驗證順序固定為「先驗 Ed25519 簽章 → 再驗帳號活性 → 最後才消耗 Challenge／更新 `last_used_at`」，停權帳號無法通過驗證也不會被未持私鑰者探測狀態。僅在無本地帳號表或純協定測試時才顯式使用 `pubkeyauth.WithoutAccountCheck()`；離職／刪帳清退可呼叫 `svc.RevokeOwnerKeys(ctx, authz, owner, reason)` 一次撤銷該使用者名下所有未撤銷金鑰。
 - **❌ 誤區：忘記排程呼叫 `PruneExpiredChallenges`**
   請於背景定期呼叫 `svc.PruneExpiredChallenges(ctx)` 清理過期挑戰列，保持 `pangolin_pubkeyauth_challenges` 表精簡。
 

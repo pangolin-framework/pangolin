@@ -3967,7 +3967,7 @@
     "id": "UC-PKA-01",
     "priority": "P0",
     "test": "tests/usecases/modules/pubkeyauth.TestUC_PKA_01_OutOfBandEnrollmentRFC10027ConfirmationAndSignedRequests",
-    "subtests": ["happy-out-of-band-enrollment-rfc10027-confirmation-and-signed-http", "negative-wrong-code-attempts-left-and-revoked-key-fail-closed", "boundary-manual-import-and-dual-proof-key-rotation"],
+    "subtests": ["happy-out-of-band-enrollment-rfc10027-confirmation-and-signed-http", "negative-suspended-owner-blocked-across-all-paths-until-reactivated", "negative-wrong-code-attempts-left-and-revoked-key-fail-closed", "boundary-manual-import-and-dual-proof-key-rotation"],
     "engines": ["sqlite", "postgres", "mysql"],
     "status": "catalogued",
     "spec": [],

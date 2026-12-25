@@ -8,7 +8,7 @@ retract v0.7.0 // Retracted due to tag republish checksum mismatch; superseded b
 retract v0.9.0 // Retracted due to invalid character in design document filenames breaking module zip creation; superseded by v0.9.1.
 
 require (
-	github.com/pangolin-framework/pangolin v0.9.1
+	github.com/pangolin-framework/pangolin v0.9.2
 	github.com/stephenafamo/bob v0.51.0
 	github.com/stephenafamo/scan v0.9.0
 )
