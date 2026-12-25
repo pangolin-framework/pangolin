@@ -85,6 +85,7 @@ module.exports = {manual: [
       'security/auth-modules/device-login',
     ]},
     'security/keyring',
+    'security/pii-and-audit-diff',
     {type: 'category', label: '權限與授權', link: {type: 'doc', id: 'security/authorization'}, items: [
       'security/permissions/definitions-and-grants',
       'security/permissions/storage-and-http',
@@ -121,7 +122,11 @@ module.exports = {manual: [
     'platform/serial-numbers',
     'modules/object-tags',
     'modules/object-versioning',
+    'modules/object-collaboration',
+    'modules/notifications-and-mail',
+    'modules/file-management-and-tabular',
     'modules/workflow-and-saga',
+    'modules/approvals-and-dynamic-workflow',
     'modules/process-manager-saga',
   ]},
   {type: 'category', label: 'AI、工具與 MCP',
@@ -135,6 +140,7 @@ module.exports = {manual: [
   },
   {type: 'category', label: '背景工作與維運', items: [
     'platform/jobs',
+    'platform/tenant-management-and-ops',
     'platform/audit-logging',
     'platform/observability',
     'platform/operations',

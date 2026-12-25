@@ -113,3 +113,12 @@ v0.9.0 新增選配 AI Agent、工具治理、Workspace 與多組織單一安裝
 - `modules/aiagent`、`modules/aiagent/database`（`4950002_aiagent.sql`）與 `modules/aiagent/http`：零持有 UOW Agent 迴圈、審批暫停／續跑、撤權安全快照與 SSE HTTP 端點。
 - `modules/aiworkspace` 與 `modules/aiworkspace/database`（`4950003_aiworkspace.sql`）：不可變 SemVer 模板、引用式 MCP 連線與硬上限優先的批次策略解析器。
 - `tools/archguard` 與 `tests/usecases/modules/ai`：`AI_MODULE_ISOLATION` 隔離規則與 `TestUC_AI_01`–`06` 端到端用例。
+
+v0.11.0（`0.11.0-dev`，附加遷移 `4960001`–`4960012`）新增企業合規、業務協作、可自訂 Scope 階層與維運控制面能力：
+- `persistence/scopecatalog`（PG `4960001`）、`modules/aiworkspace`（PG `4960002`）與 `security/scope/hierarchy`（三庫 `4960003`）：開放式 `resource_scopes` 目錄、宣告式多父／平行 DAG Scope 階層、`modules/organization` 並存支援與 CLI `--preset scope`。
+- `security/pii` 與 `platform/audit/diff.go`：AES-256-GCM 欄位加密（綁定 `(tenant, table, column)` AAD）、HMAC-SHA256 盲索引、受稽核解遮罩與顯式 `DiffBuilder`。
+- `domain/lockable.go`、`modules/objectmetadata`（`4960004`）、`modules/objectlocking`（`4960005`）、`modules/objectversioning/objectlocking` 與 `modules/sharelink` v2（`4960006`、`modules/sharelink/organization`、`transport/http/propagation`）。
+- `platform/mail`（純標準庫 SMTP/TLS/CRLF 防護與模板）與 `modules/notification`（`4960007`、`modules/notification/realtime`）。
+- `modules/filemanagement`（`4960008`、`objectversioning/`、`sharelink/`）、`platform/tabular`（零依賴串流 CSV）與獨立子模組 `platform/tabular/excel`（隔離 `excelize/v2`）。
+- `modules/workflow` 動態 JSON 流程圖（`4960009`）與 `modules/approval`（`4960010`、`notification/`、`objectlocking/`、`objectversioning/`）。
+- `modules/tenantmanagement`（`4960011`）與 `modules/tenantmanagement/http`、`events/database/admin.go` 與 `events/http`（零 `modules/*` 依賴）、以及 `platform/jobs/database/admin.go`（`4960012`）與 `platform/jobs/http`。
