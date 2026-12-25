@@ -95,6 +95,7 @@ module.exports = {manual: [
       'security/single-tenant',
       'security/resource-scopes',
       'security/organizations',
+      'security/custom-scope-hierarchy',
     ]},
   ]},
   {type: 'category', label: '事件與即時通訊', items: [
