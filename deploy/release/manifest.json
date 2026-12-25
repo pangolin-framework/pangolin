@@ -1,7 +1,7 @@
 {
   "baseline": "v1.3",
-  "product_version": "0.9.1",
-  "version_scope": "v0.9.1",
+  "product_version": "0.9.2",
+  "version_scope": "v0.9.2",
   "requirements": 104,
   "subtests": 602,
   "profiles": [
@@ -438,17 +438,17 @@
   },
   "version_bindings": {
     "runtime": {
-      "version": "0.9.1",
+      "version": "0.9.2",
       "file": "VERSION"
     },
     "cli": {
-      "version": "0.9.1",
+      "version": "0.9.2",
       "file": "internal/scaffold/cli.go"
     },
     "template": {
-      "version": "0.9.1",
+      "version": "0.9.2",
       "source": "internal/scaffold/assets",
-      "runtime_require": "v0.9.1"
+      "runtime_require": "v0.9.2"
     }
   },
   "event_schemas": {

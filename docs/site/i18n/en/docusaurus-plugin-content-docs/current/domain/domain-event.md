@@ -25,7 +25,7 @@ Name events in the past tense and capture only the data handlers need. Leave mut
 
 ## Observe commit and rollback with SQLite
 
-Create `playground/event/main.go` at the root of the v0.9.1 checkout. This standalone example starts immediately after the aggregate returns an event and supplies two sample results. It uses in-memory SQLite, a test tenant and two handlers. No broker is required. The second handler deliberately fails for `O-8`.
+Create `playground/event/main.go` at the root of the v0.9.2 checkout. This standalone example starts immediately after the aggregate returns an event and supplies two sample results. It uses in-memory SQLite, a test tenant and two handlers. No broker is required. The second handler deliberately fails for `O-8`.
 
 ```go
 package main

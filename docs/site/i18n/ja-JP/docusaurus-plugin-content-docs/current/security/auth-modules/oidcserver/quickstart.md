@@ -5,7 +5,7 @@ description: SQLite と HTTPS を使ってアプリを登録し、同意、拒�
 ---
 
 :::tip[New in v0.9.0]
-本ガイドは **v0.9.1** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.1` でインストールできます。
+本ガイドは **v0.9.2** を対象としています。OIDC Server サブモジュールは `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2` でインストールできます。
 :::
 
 **panGOlin リポジトリのルート**でターミナルを 2 つ開きます。Go 1.27、OpenSSL、curl を用意してください。SQLite を使うため、Docker、外部 IdP、フロントエンドは不要です。

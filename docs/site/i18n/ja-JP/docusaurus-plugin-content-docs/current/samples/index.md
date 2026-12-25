@@ -9,9 +9,9 @@ import TabItem from '@theme/TabItem';
 
 このページでは、すぐに実行できる panGOlin の全サンプルプログラムをまとめています。まずは**外部サービスの起動が不要**な基礎サンプルから動かし、期待どおりの挙動を確認してから自分のプロジェクトへパターンを取り入れてみてください。
 
-**サンプルのバージョンを選ぶ**　書店の会計には `examples/basics/checkout` が含まれる **v0.9.1** が必要です。手元にある場合はリポジトリ直下で `cd examples/basics` を実行します。
+**サンプルのバージョンを選ぶ**　書店の会計には `examples/basics/checkout` が含まれる **v0.9.2** が必要です。手元にある場合はリポジトリ直下で `cd examples/basics` を実行します。
 
-リリース済みの **v0.9.1** の基本サンプルを試す場合は `git clone --branch v0.9.1 https://github.com/pangolin-framework/pangolin.git` を実行し、複製先の親ディレクトリから次のように移動します。
+リリース済みの **v0.9.2** の基本サンプルを試す場合は `git clone --branch v0.9.2 https://github.com/pangolin-framework/pangolin.git` を実行し、複製先の親ディレクトリから次のように移動します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -58,7 +58,7 @@ cd pangolin/examples/basics
 
 :::tip[New in v0.9.0]
 
-[書店の会計](../domain/checkout.mdx)では HTTP API で 6 つのドメイン概念をつなぎます。**v0.9.1** の `examples/basics` で `go run ./checkout` を実行して会計とロールバックを確認します。curl で操作するには `go run ./checkout -serve`、各層のテストには `go test ./checkout/...` を使います。
+[書店の会計](../domain/checkout.mdx)では HTTP API で 6 つのドメイン概念をつなぎます。**v0.9.2** の `examples/basics` で `go run ./checkout` を実行して会計とロールバックを確認します。curl で操作するには `go run ./checkout -serve`、各層のテストには `go test ./checkout/...` を使います。
 
 `bootstrap/checkout.go` で会計モジュールが `Confirmation` と `Inquiry` を公開する箇所を確認し、`bootstrap/server.go` の HTTP モジュールで DI がリクエストごとにハンドラーを生成する流れを追います。
 
