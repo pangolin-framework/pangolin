@@ -515,7 +515,7 @@ func TestUC_SN_08_Concurrent16NextAllUnique(t *testing.T) {
 			seen := map[string]bool{}
 			errs := ucharness.RunBarrier(16, func(int) error {
 				var serial string
-				err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite}, func(work context.Context) error {
+				err := mgr.Within(alphaCtx, uow.Options{Mode: uow.ReadWrite, Timeout: 30 * time.Second}, func(work context.Context) error {
 					var err error
 					serial, err = svc.Next(work, "conc", nil)
 					return err
