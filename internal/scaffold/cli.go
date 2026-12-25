@@ -573,23 +573,46 @@ func (c CLI) createMigration(args []string) error {
 		}
 	}
 	// A project-wide monotonic sequence keeps module files globally unique.
-	var maximum int64 = 5000000
-	err = filepath.WalkDir(filepath.Join(c.Dir, "modules"), func(path string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if !d.IsDir() && strings.HasSuffix(path, ".sql") {
-			var n int64
-			if _, e = fmt.Sscanf(filepath.Base(path), "%d_", &n); e == nil && n > maximum {
-				maximum = n
-			}
-		}
-		return nil
-	})
+	maximum, err := maxProjectModuleMigrationVersion(c.Dir)
 	if err != nil {
 		return err
 	}
 	return exclusive(filepath.Join(dir, fmt.Sprintf("%d_%s.sql", maximum+1, name)), []byte("-- +goose Up\n-- Add forward-only SQL, owner constraints, grants and FORCE RLS here.\n\n-- +goose Down\nSELECT 1;\n"))
+}
+
+func maxProjectModuleMigrationVersion(projectDir string) (int64, error) {
+	var maximum int64 = 5000000
+	modulesDir := filepath.Join(projectDir, "modules")
+	mods, err := os.ReadDir(modulesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return maximum, nil
+		}
+		return 0, err
+	}
+	for _, mod := range mods {
+		if !mod.IsDir() {
+			continue
+		}
+		migDir := filepath.Join(modulesDir, mod.Name(), "migrations")
+		entries, err := os.ReadDir(migDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+				continue
+			}
+			var n int64
+			if _, scanErr := fmt.Sscanf(entry.Name(), "%d_", &n); scanErr == nil && n > maximum {
+				maximum = n
+			}
+		}
+	}
+	return maximum, nil
 }
 
 func migrationEntryName(filename string) (string, bool) {

@@ -266,8 +266,22 @@ var baselinePermissions = []policy.PermissionDefinition{
 	{Code: "tenant.enterprise.create", Group: "tenancy", DisplayName: "Create enterprise"},
 	{Code: "tenant.organization.create", Group: "tenancy", DisplayName: "Create organization"},
 	{Code: "tenant.scope.recover", Group: "tenancy", DisplayName: "Recover scope"},
+	{Code: "tenant.organization.export", Group: "tenancy", DisplayName: "Export organization bundle"},
+	{Code: "tenant.organization.import", Group: "tenancy", DisplayName: "Import organization bundle"},
 	{Code: "organization.create", Group: "organization", DisplayName: "Create organization"},
 	{Code: "organization.directory", Group: "organization", DisplayName: "Read organization directory"},
+	{Code: "organization.membership.set", Group: "organization", DisplayName: "Set organization membership"},
+	{Code: "organization.membership.remove", Group: "organization", DisplayName: "Remove organization membership"},
+	{Code: "organization.transfer", Group: "organization", DisplayName: "Transfer organization enterprise"},
+	{Code: "enterprise.organization.create", Group: "organization", DisplayName: "Create organization in enterprise"},
+	{Code: "enterprise.organizations.list", Group: "organization", DisplayName: "List enterprise organizations"},
+	{Code: "enterprise.organization.attach", Group: "organization", DisplayName: "Attach organization to enterprise"},
+	{Code: "enterprise.organization.detach", Group: "organization", DisplayName: "Detach organization from enterprise"},
+	{Code: "enterprise.organization.join-as-owner", Group: "organization", DisplayName: "Join enterprise organization as owner"},
+	{Code: "enterprise.role.set", Group: "organization", DisplayName: "Set enterprise role"},
+	{Code: "scope.suspended", Group: "scope", DisplayName: "Suspend scope"},
+	{Code: "scope.active", Group: "scope", DisplayName: "Activate or resume scope"},
+	{Code: "scope.archived", Group: "scope", DisplayName: "Archive scope"},
 }
 
 var (
@@ -331,8 +345,11 @@ func seedDemoTenantGrants(store *policy.MemoryGrantStore) error {
 		"tenant.enterprise.create",
 		"tenant.organization.create",
 		"tenant.scope.recover",
+		"tenant.organization.export",
+		"tenant.organization.import",
 		"organization.create",
 		"organization.directory",
+		"scope.active",
 	}
 	for _, tenant := range []string{"tenant-a", "tenant-b"} {
 		ref := scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant}
