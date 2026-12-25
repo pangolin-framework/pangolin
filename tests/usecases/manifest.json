@@ -4287,5 +4287,37 @@
     "status": "catalogued",
     "spec": [],
     "invariants": ["INV-DB-RLS-001"]
+  },
+  {"id": "UC-SH-01", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_01_MultiModuleProviderDAG", "subtests": ["four-layer-valid-dag", "duplicate-kind-rejected", "missing-required-parent-rejected", "optional-parent-absent-ok", "cycle-and-max-depth-rejected"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-001"]},
+  {"id": "UC-SH-02", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_02_DomainOwnedCustomScopeLifecycle", "subtests": ["domain-lifecycle-and-inventory"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-001"]},
+  {"id": "UC-SH-03", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_03_LateAddedLayerZeroAlterTable", "subtests": ["twin-tenant-zero-alter"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-002", "INV-SH-008"]},
+  {"id": "UC-SH-04", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_04_AncestrySnapshotAndReparentInvalidation", "subtests": ["reparent-and-parent-suspend"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-003"]},
+  {"id": "UC-SH-05", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_05_PolicyInheritanceModesAndExplicitDeny", "subtests": ["inherit-and-explicit-deny"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-004"]},
+  {"id": "UC-SH-06", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_06_HarborProjectRobotExactIsolation", "subtests": ["robot-exact-isolation"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-005"]},
+  {"id": "UC-SH-07", "priority": "P1", "test": "tests/usecases/security/scope.TestUC_SH_07_ParentScopeSubtreeAndAllowlistRobot", "subtests": ["allowlist-and-reparent-revoke"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-005"]},
+  {"id": "UC-SH-08", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_08_CreatorBoundKeyAcrossCustomHierarchy", "subtests": ["creator-revocation-fenced"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-003"]},
+  {"id": "UC-SH-09", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_09_MultiHopSettingsResolutionAndLock", "subtests": ["multi-hop-and-aad-isolation"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-006"]},
+  {"id": "UC-SH-10", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_10_HierarchicalFeatureQuotaCeiling", "subtests": ["monotonic-quota-min-and-tightening"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-006"]},
+  {"id": "UC-SH-11", "priority": "P1", "test": "tests/usecases/security/scope.TestUC_SH_11_RateLimitCustomScopeDimension", "subtests": ["per-project-and-org-cap"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-006"]},
+  {"id": "UC-SH-12", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_12_RouteSlugResolverAndRenameSafety", "subtests": ["rename-reuse-and-conflict"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-007"]},
+  {"id": "UC-SH-13", "priority": "P1", "test": "tests/usecases/security/scope.TestUC_SH_13_PublicInternalPrivateVisibility", "subtests": ["private-internal-public-matrix"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-007"]},
+  {"id": "UC-SH-14", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_14_PostgresForceRLSAndAuthorityRoleMatrix", "subtests": ["postgres-rls-matrix"], "engines": ["postgres"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-002"]},
+  {"id": "UC-SH-15", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_15_BarrierConcurrencyRaceAndRevocation", "subtests": ["barrier-concurrent-revoke"], "engines": ["sqlite", "postgres", "mysql"], "status": "catalogued", "spec": [], "invariants": ["INV-SH-003"]},
+  {"id": "UC-SH-16", "priority": "P1", "test": "tests/usecases/security/scope.TestUC_SH_16_CLIScaffoldPresetScopeAndArchGuard", "subtests": ["scope-preset-dag-valid"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-008"]},
+  {"id": "UC-SH-17", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_17_DiamondParallelHierarchyAndPrecedence", "subtests": ["diamond-kahn-and-tie-reject"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-009"]},
+  {"id": "UC-SH-18", "priority": "P0", "test": "tests/usecases/security/scope.TestUC_SH_18_ParallelConflictModesAndCeilingIntersection", "subtests": ["conflict-modes-and-quota-min"], "engines": [], "status": "catalogued", "spec": [], "invariants": ["INV-SH-009"]},
+  {
+    "id": "UC-TAB-01",
+    "priority": "P1",
+    "test": "platform/tabular/excel.TestUC_TAB_01_ExcelStreamingAndFormulaDefense",
+    "subtests": [
+      "happy-streaming-export-and-import-roundtrip",
+      "negative-formula-injection-neutralized-and-corrupt-input-rejected",
+      "boundary-row-errors-bounded-by-max-errors-and-invalid-sheet-rejected"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-TAB-001"]
   }
 ]

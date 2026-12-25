@@ -591,6 +591,11 @@ func (s *Store) state(ctx context.Context, c contracts.Command, state string) er
 			if used {
 				return nil, ErrInUse
 			}
+			if s.options.ExtraUseCheckers != nil {
+				if err := s.options.ExtraUseCheckers.CheckAll(work, c.Target); err != nil {
+					return nil, err
+				}
+			}
 			if c.Target.Kind == contracts.EnterpriseKind {
 				var n int
 				q := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE tenant_id=%s AND enterprise_id=%s", oe.tbl("pangolin_organization", "organizations"), d.Placeholder(1), d.Placeholder(2))

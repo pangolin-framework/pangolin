@@ -10,6 +10,7 @@ Black-box verification suite. The current executable inventory is [manifest.json
   - `modules/identity/oidc/oidc_uc_test.go` & `modules/identity/oidc/oidc_p1_uc_test.go`
   - `platform/blob/s3/s3_uc_test.go`
   - `platform/cache/redis/redis_uc_test.go`
+  - `platform/tabular/excel/excel_uc_test.go`
 - `tests/usecases/variants_guard_test.go`: AST guard checking `>= 3` named variants; this structural check does not prove execution or meaningful assertions. The JSON evidence gate requires the reviewed paths to actually run and pass.
 - `tests/usecases/manifest.json`: machine-readable catalog mapping every UC ID to its test function, subtests, engines, and catalogue status. Only same-candidate runtime evidence can establish PASS.
 - `tests/usecases/defects.md`: confirmed framework defects (kept RED in tests, never skipped).
@@ -32,6 +33,7 @@ go -C persistence/bob test -count=1 -run TestUC_ .
 go -C modules/identity/oidc test -count=1 -run TestUC_ .
 go -C platform/blob/s3 test -count=1 -run TestUC_ .
 go -C platform/cache/redis test -count=1 -run TestUC_ .
+go -C platform/tabular/excel test -count=1 -run TestUC_ .
 ```
 
 ### 2. Three-Database Mode (SQLite + PostgreSQL + MySQL)

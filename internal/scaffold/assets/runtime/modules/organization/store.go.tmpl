@@ -84,8 +84,9 @@ type StoreOptions struct {
 	Tenants     TenantAccess
 	Permissions Permission
 	Effects     Effects
-	UseChecker  UseChecker
-	Idempotency *idempotency.Store
+	UseChecker       UseChecker
+	ExtraUseCheckers *scope.UseCheckerRegistry
+	Idempotency      *idempotency.Store
 	// PrivateSchema permits an independently deployed replacement to import the
 	// logical Bundle into its own tables. It never changes the neutral catalog.
 	PrivateSchema string
@@ -251,6 +252,65 @@ func (s *Store) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref s
 }
 
 var _ scope.MembershipChecker = (*Store)(nil)
+
+// Parents returns the verified parent scope link for org.enterprise or
+// org.organization strictly from the authority snapshot (never from DTO hints).
+func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.ParentLink, error) {
+	if s == nil || ctx == nil || scope.Validate(b.Ref) != nil {
+		return nil, scope.ErrDenied
+	}
+	tenantRef := scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: "tenant", ID: b.Ref.TenantID}
+	if b.Ref.Kind == contracts.EnterpriseKind {
+		return []scope.ParentLink{{Ref: tenantRef, EdgeMode: scope.GovernanceOnly}}, nil
+	}
+	if b.Ref.Kind != contracts.OrganizationKind || !validOrganizationID(b.Ref.ID) {
+		return nil, scope.ErrDenied
+	}
+	var parentID sql.NullString
+	d := s.dialect
+	q := fmt.Sprintf(
+		"SELECT enterprise_id FROM %s WHERE tenant_id = %s AND id = %s",
+		s.tbl("pangolin_organization", "organizations"), d.Placeholder(1), d.Placeholder(2),
+	)
+	if ex, err := dbport.Current(ctx); err == nil {
+		err = ex.QueryRow(ctx, q, b.Ref.TenantID, b.Ref.ID).Scan(&parentID)
+		if isNoRows(err) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+	} else if errors.Is(err, uow.ErrRequired) {
+		tx, tErr := s.authority.BeginReadTx(ctx)
+		if tErr != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, tErr)
+		}
+		defer func() {
+			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_ = tx.Rollback(clean)
+		}()
+		err = tx.QueryRow(ctx, q, b.Ref.TenantID, b.Ref.ID).Scan(&parentID)
+		if isNoRows(err) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+	} else {
+		return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	if parentID.Valid && parentID.String != "" {
+		return []scope.ParentLink{{
+			Ref:      scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: contracts.EnterpriseKind, ID: parentID.String},
+			EdgeMode: scope.GovernanceOnly,
+		}}, nil
+	}
+	return []scope.ParentLink{{Ref: tenantRef, EdgeMode: scope.GovernanceOnly}}, nil
+}
 
 func (s *Store) Authorize(ctx context.Context, b scope.ScopeBinding, action string) error {
 	if ctx == nil || action == "" || scope.Validate(b.Ref) != nil || !validPrincipal(b.Principal) || s.options.Permissions == nil {

@@ -27,7 +27,8 @@
     "persistence/bob",
     "persistence/ent",
     "platform/blob/s3",
-    "platform/cache/redis"
+    "platform/cache/redis",
+    "platform/tabular/excel"
   ],
   "dimensions": {
     "T1_unit_and_coverage": {
@@ -66,7 +67,10 @@
         "persistence/migration:FuzzExtractPostgresRLS",
         "transport/http:FuzzCORSMiddlewareOrigin",
         "transport/http:FuzzVersionedRouterDispatch",
-        "platform/httpclient:FuzzValidateTargetURLAndRedact"
+        "platform/httpclient:FuzzValidateTargetURLAndRedact",
+        "transport/http:FuzzRouteScopeResolver",
+        "security/scope:FuzzScopeAncestryChain",
+        "security/pii:FuzzPIICodecAndBlindIndex"
       ]
     },
     "T3_adversarial_security": {

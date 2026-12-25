@@ -1100,5 +1100,155 @@
         "tests/usecases/persistence/postgres.TestUC_PGRLS_04_ReconcileRLSBidirectionalUpgrade"
       ]
     }
+  },
+  {
+    "id": "INV-SH-001",
+    "owner": "security/scope",
+    "statement": "階層圖無環與存在性：未註冊必填父 Kind、重複 Kind 或存在有向環／超深之組裝，絕不得進入 Start 或 Ready。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-01", "UC-SH-02"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "啟動期 DAG 驗證攔截重複 Kind、缺少必填父 Kind 與有向環；CheckInventory 攔截缺 Provider。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_01_MultiModuleProviderDAG",
+        "tests/usecases/security/scope.TestUC_SH_02_DomainOwnedCustomScopeLifecycle"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-002",
+    "owner": "security/scope/hierarchy",
+    "statement": "Exact-Owner 與 parent-is-not-union：在任何父層 Scope 開啟之交易絕不得讀寫子層或兄弟層之業務資料列。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-03", "UC-SH-14"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "雙租戶同 ID 與父／子精確隔離，PG FORCE RLS 與 app_only 均零跨層外洩。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_03_LateAddedLayerZeroAlterTable",
+        "tests/usecases/security/scope.TestUC_SH_14_PostgresForceRLSAndAuthorityRoleMatrix"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-003",
+    "owner": "security/scope/hierarchy",
+    "statement": "父鏈版本連帶失效：任一祖先節點停用、撤權或子節點跨父搬移提交後，舊 AuthorityRevision 與快取於下一個頂層操作必失效。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-04", "UC-SH-08", "UC-SH-15"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "搬移遞增 resource_scopes.version、父層停用拒絕子層 Resolve、成員撤權即時斷流。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_04_AncestrySnapshotAndReparentInvalidation",
+        "tests/usecases/security/scope.TestUC_SH_08_CreatorBoundKeyAcrossCustomHierarchy",
+        "tests/usecases/security/scope.TestUC_SH_15_BarrierConcurrencyRaceAndRevocation"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-004",
+    "owner": "security/policy",
+    "statement": "上層 Deny 絕對優先與 GovernanceOnly 斷路：上層 Explicit Deny 永遠否決下層 Allow；正向授權不跨越 GovernanceOnly。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-05"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "Org Deny 否決 Env Allow；GovernanceOnly 阻斷 Enterprise 角色下溢。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_05_PolicyInheritanceModesAndExplicitDeny"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-005",
+    "owner": "modules/apikey",
+    "statement": "Scoped Robot 圍欄：Exact 機器人僅可存取自身 ScopeRef；Subtree/Allowlist 於子節點移出父樹後立即失權。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-06", "UC-SH-07"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "專案機器人跨專案拒絕；搬移後原組織 Allowlist 機器人立即失權。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_06_HarborProjectRobotExactIsolation",
+        "tests/usecases/security/scope.TestUC_SH_07_ParentScopeSubtreeAndAllowlistRobot"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-006",
+    "owner": "platform/settings",
+    "statement": "多層配額單調封頂與 AAD 隔離：子層絕不突破父層 Ceiling:true 上限；跨專案複製密文解密必失敗。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-09", "UC-SH-10", "UC-SH-11"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "多跳 Settings 解析、父層收緊即時壓低子層配額、自訂 Scope 限流與 AAD 跨 Scope 解密失敗。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_09_MultiHopSettingsResolutionAndLock",
+        "tests/usecases/security/scope.TestUC_SH_10_HierarchicalFeatureQuotaCeiling",
+        "tests/usecases/security/scope.TestUC_SH_11_RateLimitCustomScopeDimension"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-007",
+    "owner": "transport/http",
+    "statement": "Slug 改名零串讀與匿名唯讀硬邊界：改名重用絕不讀舊 Scope 資料；anonymous 僅限 Public 唯讀。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-12", "UC-SH-13"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "Header/Route 衝突拒絕、改名重用解析至新 UUID、匿名拒入 Private 與拒寫 Public。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_12_RouteSlugResolverAndRenameSafety",
+        "tests/usecases/security/scope.TestUC_SH_13_PublicInternalPrivateVisibility"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-008",
+    "owner": "persistence/scopecatalog",
+    "statement": "後期掛載零 ALTER TABLE 相容性：既有 ScopeAware 業務與平台表在新增自訂 ScopeKind 後無須修改結構即可並行讀寫。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-03", "UC-SH-16"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "CLI --preset scope 與零 ALTER 多層掛載測試通過。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_03_LateAddedLayerZeroAlterTable",
+        "tests/usecases/security/scope.TestUC_SH_16_CLIScaffoldPresetScopeAndArchGuard"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-009",
+    "owner": "security/scope",
+    "statement": "平行階層拓撲保序與優先級決定性：菱形 DAG Kahn 拓撲保序、拒絕平手歧義且平行 Ceiling 配額永遠取最小交集。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-17", "UC-SH-18"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "共同祖父不越級、平手優先級回 SCOPE_AMBIGUOUS_PRECEDENCE、HardRestriction Deny 與配額交集最小值。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_17_DiamondParallelHierarchyAndPrecedence",
+        "tests/usecases/security/scope.TestUC_SH_18_ParallelConflictModesAndCeilingIntersection"
+      ]
+    }
+  },
+  {
+    "id": "INV-TAB-001",
+    "owner": "platform/tabular/excel",
+    "statement": "Excel (.xlsx) 串流匯出預設啟用公式注入中和，串流匯入以有界 RowError 精確回報欄位錯誤並於錯誤／取消時安全關閉檔案資源。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-6",
+    "usecases": ["UC-TAB-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "串流匯出／匯入往返一致、公式觸發字元預設中和、毀損輸入拒絕、無效工作表拒絕與 RowError 上限封頂。",
+      "sources": [
+        "platform/tabular/excel.TestUC_TAB_01_ExcelStreamingAndFormulaDefense"
+      ]
+    }
   }
 ]

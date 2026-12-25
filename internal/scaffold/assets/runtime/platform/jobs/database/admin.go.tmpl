@@ -1,0 +1,174 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/platform/jobs"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+// CronControl stores pause/resume state and manual trigger timestamps for Cron schedules.
+type CronControl struct {
+	ScheduleName    string     `json:"schedule_name"`
+	Paused          bool       `json:"paused"`
+	ManualTriggerAt *time.Time `json:"manual_trigger_at,omitempty"`
+	UpdatedBy       string     `json:"updated_by,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+func (s *CronStore) controlsTable() string {
+	return s.Dialect.Effective().Table("pangolin_jobs", "cron_controls")
+}
+
+// SetPaused pauses or resumes a Cron schedule across all worker instances.
+func (s *CronStore) SetPaused(ctx context.Context, scheduleName string, paused bool, actorID string, now time.Time) error {
+	if strings.TrimSpace(scheduleName) == "" {
+		return jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, now.UTC())
+	var q string
+	if d.Engine == dbport.EngineMySQL {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, paused, updated_by, updated_at) VALUES (%s) "+
+				"ON DUPLICATE KEY UPDATE paused = VALUES(paused), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
+			s.controlsTable(), d.Placeholders(1, 4),
+		)
+	} else {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, paused, updated_by, updated_at) VALUES (%s) "+
+				"ON CONFLICT (schedule_name) DO UPDATE SET paused = EXCLUDED.paused, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
+			s.controlsTable(), d.Placeholders(1, 4),
+		)
+	}
+	_, err := s.DB.ExecContext(ctx, q, scheduleName, paused, actorID, ts)
+	return err
+}
+
+// TriggerNow records an audited manual trigger request for scheduleName.
+func (s *CronStore) TriggerNow(ctx context.Context, scheduleName, actorID string, now time.Time) error {
+	if strings.TrimSpace(scheduleName) == "" {
+		return jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, now.UTC())
+	var q string
+	if d.Engine == dbport.EngineMySQL {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, paused, manual_trigger_at, updated_by, updated_at) VALUES (%s) "+
+				"ON DUPLICATE KEY UPDATE manual_trigger_at = VALUES(manual_trigger_at), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
+			s.controlsTable(), d.Placeholders(1, 5),
+		)
+	} else {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, paused, manual_trigger_at, updated_by, updated_at) VALUES (%s) "+
+				"ON CONFLICT (schedule_name) DO UPDATE SET manual_trigger_at = EXCLUDED.manual_trigger_at, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
+			s.controlsTable(), d.Placeholders(1, 5),
+		)
+	}
+	_, err := s.DB.ExecContext(ctx, q, scheduleName, false, ts, actorID, ts)
+	return err
+}
+
+// GetControl returns the control-plane status for scheduleName.
+func (s *CronStore) GetControl(ctx context.Context, scheduleName string) (CronControl, bool, error) {
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("SELECT schedule_name, paused, manual_trigger_at, updated_by, updated_at FROM %s WHERE schedule_name = %s",
+		s.controlsTable(), d.Placeholder(1))
+	var cc CronControl
+	var rawPaused, rawTrig, rawU any
+	if err := s.DB.QueryRowContext(ctx, q, scheduleName).Scan(&cc.ScheduleName, &rawPaused, &rawTrig, &cc.UpdatedBy, &rawU); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CronControl{}, false, nil
+		}
+		return CronControl{}, false, err
+	}
+	cc.Paused, _ = dbport.ParseBool(rawPaused)
+	if rawTrig != nil {
+		if ts, err := dbport.ParseTimestamp(rawTrig); err == nil {
+			cc.ManualTriggerAt = &ts
+		}
+	}
+	cc.UpdatedAt, _ = dbport.ParseTimestamp(rawU)
+	return cc, true, nil
+}
+
+// ListCronControls returns all configured Cron control states.
+func (s *CronStore) ListCronControls(ctx context.Context) ([]CronControl, error) {
+	q := fmt.Sprintf("SELECT schedule_name, paused, manual_trigger_at, updated_by, updated_at FROM %s ORDER BY schedule_name", s.controlsTable())
+	rows, err := s.DB.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []CronControl
+	for rows.Next() {
+		var cc CronControl
+		var rawPaused, rawTrig, rawU any
+		if err := rows.Scan(&cc.ScheduleName, &rawPaused, &rawTrig, &cc.UpdatedBy, &rawU); err != nil {
+			return nil, err
+		}
+		cc.Paused, _ = dbport.ParseBool(rawPaused)
+		if rawTrig != nil {
+			if ts, err := dbport.ParseTimestamp(rawTrig); err == nil {
+				cc.ManualTriggerAt = &ts
+			}
+		}
+		cc.UpdatedAt, _ = dbport.ParseTimestamp(rawU)
+		out = append(out, cc)
+	}
+	return out, rows.Err()
+}
+
+// ReplayDeadBatch replays a bounded batch of dead jobs inside the active
+// authorized UOW, preserving original Job IDs and ScopeRef owners with audit.
+func (s *Store) ReplayDeadBatch(ctx context.Context, ids []string, trace string) (int64, error) {
+	if len(ids) == 0 || len(ids) > 200 {
+		return 0, jobs.ErrInvalid
+	}
+	if err := s.authorize(ctx, "jobs.replay"); err != nil {
+		return 0, err
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return 0, scope.ErrDenied
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return 0, err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return 0, err
+	}
+	d := s.dialect
+	nowP := dbport.TimestampParam(d, s.now())
+	phs := make([]string, len(ids))
+	args := []any{false, nowP, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, nowP}
+	for i, id := range ids {
+		phs[i] = d.Placeholder(7 + i)
+		args = append(args, strings.TrimSpace(id))
+	}
+	q := fmt.Sprintf(
+		"UPDATE %s SET state='pending', cancel_requested=%s, attempts=0, due_at=%s, finished_at=NULL, last_error=NULL WHERE tenant_id=%s AND scope_kind=%s AND scope_id=%s AND state='dead' AND deadline > %s AND id IN (%s)",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), strings.Join(phs, ","),
+	)
+	res, err := ex.Exec(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	rec := audit.NewRecorder(d)
+	rec.Clock = s.clock
+	ar := audit.Record{Action: "jobs.replay_batch", Resource: fmt.Sprintf("jobs:%d", res.RowsAffected), Result: "replayed", Trace: trace}
+	if err := rec.Record(ctx, ar); err != nil {
+		return 0, err
+	}
+	return res.RowsAffected, nil
+}
