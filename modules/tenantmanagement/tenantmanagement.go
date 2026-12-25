@@ -178,6 +178,11 @@ func (s *Service) requireHost(ctx context.Context) error {
 	return nil
 }
 
+// IsHost reports whether ctx belongs to the Host control plane.
+func (s *Service) IsHost(ctx context.Context) bool {
+	return s.requireHost(ctx) == nil
+}
+
 func (s *Service) invalidate(id string, names ...string) {
 	s.mu.Lock()
 	if id != "" {

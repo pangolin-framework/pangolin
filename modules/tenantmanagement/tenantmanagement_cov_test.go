@@ -115,7 +115,13 @@ func TestTenantManagementRenameSuspendRotateAndCache(t *testing.T) {
 		t.Fatalf("suspended CheckActive = %v", err)
 	}
 	// Non-host rejected on Rename/RotateDSN/Suspend.
+	if !svc.IsHost(hCtx) {
+		t.Fatal("expected IsHost true")
+	}
 	isHost = false
+	if svc.IsHost(hCtx) {
+		t.Fatal("expected IsHost false")
+	}
 	if err := svc.Rename(hCtx, "x", "y", 1); !errors.Is(err, tm.ErrHostOnly) {
 		t.Fatal(err)
 	}
