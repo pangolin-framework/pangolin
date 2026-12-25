@@ -20,7 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/internal/scaffold"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
@@ -70,8 +70,8 @@ func dsnWithUserAndDB(t *testing.T, baseDSN, user, pass, dbName string) string {
 func setupSingleOwnerPG(t *testing.T, env *ucharness.Env) (ownerDB *sql.DB, ownerPool *pgxpool.Pool, tracer *setConfigTracer, cleanup func()) {
 	t.Helper()
 	sfx := randomHexSuffix(t)
-	roleName := "pg_owner_" + sfx
-	dbName := "pg_apponly_" + sfx
+	roleName := "uc_rls_owner_" + sfx
+	dbName := "uc_rls_apponly_" + sfx
 	password := "owner-pw-" + sfx
 
 	ctx := t.Context()
@@ -89,27 +89,22 @@ func setupSingleOwnerPG(t *testing.T, env *ucharness.Env) (ownerDB *sql.DB, owne
 	}
 
 	ownerDSN := dsnWithUserAndDB(t, env.AdminDSN, roleName, password, dbName)
-	var err error
-	ownerDB, err = sql.Open("pgx", ownerDSN)
-	if err != nil {
-		t.Fatalf("sql.Open ownerDB: %v", err)
-	}
-	ownerDB.SetMaxOpenConns(8)
-
 	tracer = &setConfigTracer{}
 	poolCfg, err := pgxpool.ParseConfig(ownerDSN)
 	if err != nil {
 		t.Fatalf("pgxpool.ParseConfig: %v", err)
 	}
+	poolCfg.MaxConns = 8
 	poolCfg.ConnConfig.Tracer = tracer
 	ownerPool, err = pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		t.Fatalf("pgxpool.NewWithConfig: %v", err)
 	}
+	ownerDB = stdlib.OpenDBFromPool(ownerPool)
 
 	cleanup = func() {
-		ownerPool.Close()
 		_ = ownerDB.Close()
+		ownerPool.Close()
 		_, _ = env.AdminDB.ExecContext(context.Background(),
 			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, dbName)
 		_, _ = env.AdminDB.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+dbName)
@@ -258,6 +253,7 @@ func TestUC_PGRLS_02_LegacyCoexistenceAndZeroSetConfig(t *testing.T) {
 			ucharness.PolicyMigration(ucharness.Postgres),
 			ucharness.BlobMigration(ucharness.Postgres),
 			ucharness.AuditMigration(ucharness.Postgres),
+			ucharness.AuditChainMigration(ucharness.Postgres),
 		}
 		joined, mods := joinedFrameworkMigrations(sources)
 		runner, err := migration.New(ownerDB, database.PostgresDialect.WithRLSMode(database.RLSAppOnly), joined, ucharness.MinMigrationVersion, ucharness.MaxMigrationVersion, migration.WithPostgresRLS(false))
@@ -302,15 +298,27 @@ func TestUC_PGRLS_02_LegacyCoexistenceAndZeroSetConfig(t *testing.T) {
 
 		// Standalone policy/blob/audit reads must emit 0 set_config statements.
 		t.Run("boundary-standalone-stores-emit-zero-set-config", func(t *testing.T) {
-			policySt, _ := policydb.NewStore(ownerDB, res.Dialect())
-			_, _ = policySt.ListRoles(alphaCtx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
-			blobSt, _ := blobdb.NewStore(ownerDB, res.Dialect())
-			_, _, _ = blobSt.Get(alphaCtx, "missing", "docs", "t-alpha", "tenant", "t-alpha")
+			policySt, err := policydb.NewStore(ownerDB, res.Dialect())
+			if err != nil {
+				t.Fatalf("policydb.NewStore: %v", err)
+			}
+			if _, err := policySt.ListRoles(alphaCtx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}); err != nil {
+				t.Fatalf("policySt.ListRoles: %v", err)
+			}
+			blobSt, err := blobdb.NewStore(ownerDB, res.Dialect())
+			if err != nil {
+				t.Fatalf("blobdb.NewStore: %v", err)
+			}
+			if _, found, err := blobSt.Get(alphaCtx, "missing", "docs", "t-alpha", "tenant", "t-alpha"); err != nil || found {
+				t.Fatalf("blobSt.Get = (found=%v, err=%v), want (false, nil)", found, err)
+			}
 			auditMgr, err := audit.NewManager(ownerDB, res.Dialect(), audit.WithRLSMode(database.RLSAppOnly))
 			if err != nil {
 				t.Fatalf("audit.NewManager: %v", err)
 			}
-			_, _ = auditMgr.Query(alphaCtx, audit.QueryFilter{Limit: 5})
+			if _, err := auditMgr.Query(alphaCtx, audit.QueryFilter{Limit: 5}); err != nil {
+				t.Fatalf("auditMgr.Query: %v", err)
+			}
 
 			if n := tracer.count.Load(); n != 0 {
 				t.Fatalf("expected strictly 0 set_config queries in app_only, got %d", n)
@@ -477,8 +485,8 @@ func TestUC_PGRLS_04_ReconcileRLSBidirectionalUpgrade(t *testing.T) {
 func TestUC_PGRLS_05_CLIScaffoldAppOnlyInterop(t *testing.T) {
 	ucharness.ForEngines(t, []database.Engine{ucharness.Postgres}, func(t *testing.T, env *ucharness.Env) {
 		sfx := randomHexSuffix(t)
-		roleName := "pg_cli_owner_" + sfx
-		dbName := "pg_cli_apponly_" + sfx
+		roleName := "uc_cli_owner_" + sfx
+		dbName := "uc_cli_apponly_" + sfx
 		password := "cli-owner-pw-" + sfx
 
 		ctx := t.Context()
