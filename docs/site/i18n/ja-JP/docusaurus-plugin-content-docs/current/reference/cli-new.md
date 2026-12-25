@@ -163,3 +163,12 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## 次のステップ
 
 プロジェクトの作成と起動確認ができたら、次は **[モジュール追加：`pangolin module add`](cli-module.md)** で最初の独自業務モジュールを追加しましょう。
+
+
+---
+
+## `v0.10.0` 追加オプションと出力
+
+- **`--postgres-rls=enforced|app_only`**：`pangolin.json` と `foundation` の既定 PostgreSQL RLS モードを指定します（`PANGOLIN_POSTGRES_RLS_MODE` で上書き可）。
+- **標準 `modules/books/` サンプル**：`internal/` から移行し、`CHECK(scope_kind='tenant')` を撤去しました。
+- **4 種類の AI ルールファイルとフック**：`AGENTS.md`・`CLAUDE.md`・`.github/copilot-instructions.md`・`.cursor/rules/pangolin.mdc`・`.githooks/pre-commit` を生成し、`pangolin upgrade runtime` 時に同期更新します。

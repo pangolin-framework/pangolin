@@ -87,3 +87,18 @@ func TestArchitectureGuardrails(t *testing.T) {
 :::tip[New in v0.9.0]
 開発中は非ブロッキングの静的ミドルウェア順序チェック `pangolin middleware-check -dir .`（または `tools/archguard.CheckMiddlewareOrder`）を実行できます。`archguard.Check` の `Violation` とは完全に分離されており、順序警告のみなら終了コード `0` を返し、コードの自動書き換えや起動時・リクエスト時の実行は行いません。初期ルールは `MW_ORDER_RATELIMIT_BEFORE_CLIENT` と `MW_ORDER_FEATURE_BEFORE_PROPAGATION` で、解析不能または型情報不足のパッケージは誤検知を避け `Unanalyzed` に記録されます。詳細は [HTTP ミドルウェアと DI バインディング](../security/http-middleware.md) を参照してください。
 :::
+
+
+---
+
+## 3. AI 鉄籠モードと外部ゲート（`EnforceAppArchitecture` & `pangolin check`）
+
+`v0.10.0` では、外部 CLI **`pangolin check [--json]`**（`pangolin doctor`・`.githooks/pre-commit` 連携）で強制するアプリ級ルールを追加しました：
+
+- `APP_NO_SHADOW_PACKAGES`：`cmd/*`・`foundation`・`internal/app`・`internal/devidp`・`contracts`・`modules/*` 以外のシャドーパッケージを禁止（サンプルは `modules/books/` へ移行済み）。
+- `APP_ENTRYPOINT_INTEGRITY`：`cmd/` での DB 直接利用を禁止し、`app.Run` / `runtime.StartRoot` 呼び出しを強制。
+- `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`：業務コードでの `http.ListenAndServe*` / `http.Handle*` 等を禁止。
+- `GOMOD_NO_COMPETING_STACK`：競合 ORM／ルーター／設定ライブラリの無断追加を防止。
+- `DIRECTIVE_BUDGET_LOCK`：既定で未承認の `//archguard:allow-*` 予算は `0`。
+- `AUTHZ_NO_RBAC_BYPASS` / `AUTHZ_ENDPOINT_REQUIRES_POLICY`：`IsAdmin`・ロール文字列比較を禁止し、端点への `WithPermission` / `WithPublicEntry` 明示を強制。
+- `CheckArchguardTestIntegrity`：`archguard_test.go` の削除・`//go:build ignore`・`t.Skip*`・フラグ無効化を `ARCHGUARD_TAMPERED` として検知。

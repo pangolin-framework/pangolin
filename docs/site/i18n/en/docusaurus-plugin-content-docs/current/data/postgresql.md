@@ -87,3 +87,15 @@ When UOW opens a transaction ──▶ Automatically executes transaction-local 
 
 - Need to support other databases too? Read **[MySQL Adapter](mysql.md)** and **[SQLite Adapter](sqlite.md)**.
 - Ready to manage table schemas? Head to **[Deploying Database Migrations](migrations.md)**.
+
+
+---
+
+## PostgreSQL RLS Dual-Mode (`enforced | app_only`)
+
+`v0.10.0` adds `database.postgres.rls_mode` (defaulting to `enforced`) for managed cloud PostgreSQL accounts without `CREATEROLE` and incremental Strangler Fig migrations:
+
+- **`enforced` (default)**: Keeps separated roles (`pangolin_app` / `pangolin_worker`), `FORCE ROW LEVEL SECURITY`, and per-transaction `set_config`; `Capabilities().RowLevelSecurity` reports `true`.
+- **`app_only` (opt-in)**: Runs migrations and runtime traffic on one non-superuser table owner, skips `set_config` across all stores, reports `Capabilities().RowLevelSecurity = false`, and relies on app-layer enforcement (`uow`, `EntityMeta[T]`, `datafilter`, `archguard`).
+- **Unmodified historical `.sql`**: `persistence/migration.WithPostgresRLS(false)` filters RLS/policy/role-grant Goose statements while keeping canonical SHA-256 on the original `.sql` files and recording `rls_posture`. Mismatched `enforced` config on an `app_only` database fails closed at startup.
+- **Bidirectional reconciliation**: Use `migration.ReconcilePostgresRLS` or `pangolin migrate reconcile-rls --mode=enforced|app_only [--dsn DSN]`.

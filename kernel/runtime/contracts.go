@@ -7,6 +7,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/module"
+	"github.com/pangolin-framework/pangolin/kernel/uid"
 )
 
 type Options struct {
@@ -18,6 +19,9 @@ type Options struct {
 	// Clock injects the framework's shared Singleton clock.Clock and
 	// clock.TimerClock into the DI container (defaults to clock.System()).
 	Clock clock.Clock
+	// UID injects the optional shared Singleton uid.Generator into the DI
+	// container (defaults to uid.NewV7 backed by the resolved Clock).
+	UID uid.Generator
 }
 
 type Host interface {

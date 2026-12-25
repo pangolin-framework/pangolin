@@ -17,12 +17,14 @@ import (
 )
 
 type identity struct {
-	delegation KeyDelegation
-	principal  scope.PrincipalRef
-	actor      *scope.PrincipalRef
-	tenant     string
-	method     string
-	assurances []string
+	delegation      KeyDelegation
+	scopeConstraint KeyScopeConstraint
+	hasScopeLimit   bool
+	principal       scope.PrincipalRef
+	actor           *scope.PrincipalRef
+	tenant          string
+	method          string
+	assurances      []string
 }
 
 var identityVar = ambient.New[identity]()
@@ -93,13 +95,52 @@ func install(ctx context.Context, result Result) (context.Context, error) {
 			return nil, ErrUnauthenticated
 		}
 	}
-	return identityVar.With(ctx, identity{delegation: key,
-		principal:  result.Principal,
-		actor:      actorCopy,
-		tenant:     result.Tenant,
-		method:     result.Method,
-		assurances: append([]string(nil), result.Assurances...),
+	var sc KeyScopeConstraint
+	var hasSC bool
+	if result.ScopeConstraint != nil {
+		if result.Method != MethodAPIKey || !result.ScopeConstraint.valid(result.Tenant) {
+			return nil, ErrUnauthenticated
+		}
+		sc = *result.ScopeConstraint
+		sc.Policy = sc.effectivePolicy()
+		sc.Allowlist = append([]scope.ScopeRef(nil), sc.Allowlist...)
+		hasSC = true
+	}
+	return identityVar.With(ctx, identity{
+		delegation:      key,
+		scopeConstraint: sc,
+		hasScopeLimit:   hasSC,
+		principal:       result.Principal,
+		actor:           actorCopy,
+		tenant:          result.Tenant,
+		method:          result.Method,
+		assurances:      append([]string(nil), result.Assurances...),
 	}), nil
+}
+
+// WithAnonymous installs a strictly scoped anonymous read-only principal for
+// endpoints that explicitly opt in with WithAnonymousAllowed. It never installs
+// a user or service principal and requires a non-empty tenantID.
+func WithAnonymous(ctx context.Context, tenantID string) (context.Context, error) {
+	if ctx == nil || tenantID == "" || tenantID == "*" {
+		return nil, ErrUnauthenticated
+	}
+	return identityVar.With(ctx, identity{
+		principal: scope.PrincipalRef{Kind: scope.PrincipalAnonymous, ID: scope.PrincipalAnonymous},
+		tenant:    tenantID,
+		method:    "anonymous",
+	}), nil
+}
+
+// KeyScope returns a detached copy of the verified API key scope constraint, if any.
+func KeyScope(ctx context.Context) (KeyScopeConstraint, bool) {
+	v, ok := value(ctx)
+	if !ok || !v.hasScopeLimit {
+		return KeyScopeConstraint{}, false
+	}
+	cp := v.scopeConstraint
+	cp.Allowlist = append([]scope.ScopeRef(nil), cp.Allowlist...)
+	return cp, true
 }
 
 // complete validates a verifier result. Authenticated results must carry a
@@ -154,7 +195,11 @@ func CheckDelegation(ctx context.Context, permission string) error {
 		return nil
 	}
 	b, bound := scope.Current(ctx)
-	if !bound || b.Principal != v.principal || b.Ref != v.delegation.Scope || permission == "" {
+	if !bound || b.Principal != v.principal || permission == "" {
+		return scope.ErrDenied
+	}
+	pol := v.scopeConstraint.effectivePolicy()
+	if b.Ref != v.delegation.Scope && (!v.hasScopeLimit || pol == ScopePolicyExact) {
 		return scope.ErrDenied
 	}
 	return v.delegation.Check(ctx, permission)

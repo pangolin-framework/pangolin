@@ -21,10 +21,21 @@ import (
 var executorVar = ambient.New[*transaction]()
 
 // Resource is a single database resource. Key defaults to the pool's identity.
-// Transaction-local RLS requires transactions for reads as well as writes.
+// RLSMode defaults to RLSEnforced (transaction-local FORCE RLS requires
+// transactions for reads as well as writes); RLSAppOnly skips per-transaction
+// set_config and reports Capabilities().RowLevelSecurity = false.
 type Resource struct {
-	Pool *pgxpool.Pool
-	Key  string
+	Pool    *pgxpool.Pool
+	Key     string
+	RLSMode RLSMode
+}
+
+// EffectiveRLSMode returns r's RLS mode, defaulting the zero value to RLSEnforced.
+func (r *Resource) EffectiveRLSMode() RLSMode {
+	if r == nil {
+		return RLSEnforced
+	}
+	return r.RLSMode.Effective()
 }
 
 func (r *Resource) DatabaseKey() string {
@@ -85,6 +96,9 @@ func (t *transaction) Rollback(ctx context.Context) error {
 	return err
 }
 func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	if r.RLSMode != "" && !r.RLSMode.Valid() {
+		return nil, nil, fmt.Errorf("%w: %q", database.ErrInvalidRLSMode, r.RLSMode)
+	}
 	b, ok := scope.Current(ctx)
 	if !ok || r.Pool == nil || !o.Transactional || o.DatabaseKey != r.DatabaseKey() {
 		return nil, nil, uow.ErrResourceMismatch
@@ -116,11 +130,13 @@ func (r *Resource) Begin(ctx context.Context, o uow.EffectiveOptions) (context.C
 		return nil, nil, err
 	}
 	t := &transaction{tx: tx, conn: conn, key: r.DatabaseKey()}
-	// Keep the original tenant-only variable for the shipped M1 schema.
-	_, err = tx.Exec(ctx, `SELECT set_config('pangolin.tenant_id',$1,true),set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID)
-	if err != nil {
-		t.release.Do(func() { c := conn.Hijack(); _ = c.PgConn().Conn().Close() })
-		return nil, nil, err
+	if r.EffectiveRLSMode() == RLSEnforced {
+		// Keep the original tenant-only variable for the shipped M1 schema.
+		_, err = tx.Exec(ctx, `SELECT set_config('pangolin.tenant_id',$1,true),set_config('app.tenant_id',$1,true),set_config('app.scope_kind',$2,true),set_config('app.scope_id',$3,true)`, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID)
+		if err != nil {
+			t.release.Do(func() { c := conn.Hijack(); _ = c.PgConn().Conn().Close() })
+			return nil, nil, err
+		}
 	}
 	// Install the driver-neutral Port view next to the guarded pgx
 	// executor. Both share the same operation, database identity and

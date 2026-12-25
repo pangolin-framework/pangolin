@@ -166,3 +166,15 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 ## Next Steps
 
 - Ready to pin dependency versions or plan a safe cross-version upgrade? Continue to **[Version Selection & Safe Upgrade Guide](../reference/upgrading.md)**.
+
+
+---
+
+## 5. Multi-Location API Versioning (`Path` / `Query` / `Header`)
+
+`v0.10.0` adds `NewVersionedRouterWithConfig(VersionRouterConfig)` while keeping `NewVersionedRouter()` path-only and backward compatible:
+
+- Supports `VersionLocationPath`, `VersionLocationQuery` (default `api-version`), and `VersionLocationHeader` (default `X-API-Version`) singly or combined, dual-mounting the exact same protected handler on the unversioned base prefix (with first-segment collision checks at registration).
+- Conflicting selectors fail closed with `400 AMBIGUOUS_API_VERSION`; unknown versions return `400 UNSUPPORTED_API_VERSION` with `API-Supported-Versions` (pure path-only keeps `404`).
+- `UnspecifiedPolicy` supports `UnspecifiedReject` (default), `UnspecifiedAssumeVersion`, and `UnspecifiedAssumeLatestActive`.
+- Enabling `Header` emits `Vary: <HeaderName>`; `OpenAPIDocuments` deduplicates routes by `PrimaryLocation`.

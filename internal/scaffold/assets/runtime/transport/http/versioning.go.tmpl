@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,29 +90,227 @@ type OpenAPIDocInfo struct {
 	Description string `json:"description,omitempty"`
 }
 
+// VersionLocation identifies where clients supply an API version selector.
+type VersionLocation uint8
+
+const (
+	// VersionLocationPath selects the version from the URL path prefix (default).
+	VersionLocationPath VersionLocation = iota + 1
+	// VersionLocationQuery selects the version from a query parameter.
+	VersionLocationQuery
+	// VersionLocationHeader selects the version from an HTTP request header.
+	VersionLocationHeader
+)
+
+// UnspecifiedPolicy decides how non-path base routes handle requests that carry
+// no query or header API version selector.
+type UnspecifiedPolicy uint8
+
+const (
+	// UnspecifiedReject fails closed with 400 API_VERSION_UNSPECIFIED (default).
+	UnspecifiedReject UnspecifiedPolicy = iota
+	// UnspecifiedAssumeVersion routes unspecified requests to DefaultVersion.
+	UnspecifiedAssumeVersion
+	// UnspecifiedAssumeLatestActive routes unspecified requests to the latest
+	// non-deprecated version registered for that route.
+	UnspecifiedAssumeLatestActive
+)
+
+// VersionRouterConfig configures multi-location API versioning while keeping
+// NewVersionedRouter() pure path-only and backward compatible.
+type VersionRouterConfig struct {
+	Locations       []VersionLocation
+	PrimaryLocation VersionLocation
+	BasePrefix      string
+	QueryParam      string
+	HeaderName      string
+	Unspecified     UnspecifiedPolicy
+	DefaultVersion  string
+}
+
+type baseRouteSlot struct {
+	handlers map[string]http.Handler // version name -> exact wrapped handler
+}
+
 // VersionedRouter hosts coexisting versioned API groups alongside unversioned
 // framework built-in endpoints (such as /livez, /readyz, /healthz, /metrics).
 // Built-in endpoints registered via HandleUnversioned are never prefixed or
 // stamped with version/deprecation headers.
 type VersionedRouter struct {
+	cfg                 VersionRouterConfig
 	mux                 *http.ServeMux
 	groups              map[string]*VersionGroup
-	prefixes            map[string]string // normalized prefix -> version name
-	seenRoutes          map[string]bool   // "METHOD fullPath"
-	seenOpenAPI         map[string]string // "version\x00METHOD\x00canonicalOpenAPIPath" -> "METHOD fullPath"
-	seenOpenAPITemplate map[string]string // "version\x00canonicalOpenAPIPath" -> literal oaPath (OpenAPI 3.1.0 §4.7.9)
+	order               []string // declaration order for UnspecifiedAssumeLatestActive
+	prefixes            map[string]string
+	baseRoutes          map[string]*baseRouteSlot // "METHOD basePath" -> slot
+	seenRoutes          map[string]bool           // "METHOD fullPath"
+	seenOpenAPI         map[string]string         // "version\x00METHOD\x00canonicalOpenAPIPath" -> "METHOD fullPath"
+	seenOpenAPITemplate map[string]string         // "version\x00canonicalOpenAPIPath" -> literal oaPath (OpenAPI 3.1.0 §4.7.9)
 }
 
-// NewVersionedRouter creates an empty VersionedRouter.
+func defaultVersionRouterConfig() VersionRouterConfig {
+	return VersionRouterConfig{
+		Locations:       []VersionLocation{VersionLocationPath},
+		PrimaryLocation: VersionLocationPath,
+		BasePrefix:      "/api",
+		QueryParam:      "api-version",
+		HeaderName:      "X-API-Version",
+		Unspecified:     UnspecifiedReject,
+	}
+}
+
+func normalizeVersionRouterConfig(cfg VersionRouterConfig) (VersionRouterConfig, error) {
+	if len(cfg.Locations) == 0 {
+		cfg.Locations = []VersionLocation{VersionLocationPath}
+	}
+	dedup := make([]VersionLocation, 0, len(cfg.Locations))
+	for _, loc := range cfg.Locations {
+		switch loc {
+		case VersionLocationPath, VersionLocationQuery, VersionLocationHeader:
+		default:
+			return cfg, fmt.Errorf("%w: invalid version location %d", ErrInvalidVersion, loc)
+		}
+		if !slices.Contains(dedup, loc) {
+			dedup = append(dedup, loc)
+		}
+	}
+	cfg.Locations = dedup
+	if cfg.PrimaryLocation == 0 {
+		cfg.PrimaryLocation = cfg.Locations[0]
+	} else if !slices.Contains(cfg.Locations, cfg.PrimaryLocation) {
+		return cfg, fmt.Errorf("%w: PrimaryLocation must be included in Locations", ErrInvalidVersion)
+	}
+
+	bp := strings.TrimSpace(cfg.BasePrefix)
+	if bp == "" {
+		bp = "/api"
+	}
+	if !strings.HasPrefix(bp, "/") {
+		bp = "/" + bp
+	}
+	bp = strings.TrimRight(bp, "/")
+	if bp == "" || hasInvalidPatternChars(bp) {
+		return cfg, fmt.Errorf("%w: invalid BasePrefix %q", ErrInvalidVersion, cfg.BasePrefix)
+	}
+	cfg.BasePrefix = bp
+
+	cfg.QueryParam = strings.TrimSpace(cfg.QueryParam)
+	if cfg.QueryParam == "" {
+		cfg.QueryParam = "api-version"
+	}
+	cfg.HeaderName = strings.TrimSpace(cfg.HeaderName)
+	if cfg.HeaderName == "" {
+		cfg.HeaderName = "X-API-Version"
+	}
+	if cfg.Unspecified == UnspecifiedAssumeVersion {
+		cfg.DefaultVersion = strings.TrimSpace(cfg.DefaultVersion)
+		if cfg.DefaultVersion == "" {
+			return cfg, fmt.Errorf("%w: DefaultVersion required for UnspecifiedAssumeVersion", ErrInvalidVersion)
+		}
+	} else if cfg.Unspecified != UnspecifiedReject && cfg.Unspecified != UnspecifiedAssumeLatestActive {
+		return cfg, fmt.Errorf("%w: invalid UnspecifiedPolicy %d", ErrInvalidVersion, cfg.Unspecified)
+	}
+	return cfg, nil
+}
+
+// NewVersionedRouter creates an empty path-only VersionedRouter.
 func NewVersionedRouter() *VersionedRouter {
 	return &VersionedRouter{
+		cfg:                 defaultVersionRouterConfig(),
 		mux:                 http.NewServeMux(),
 		groups:              map[string]*VersionGroup{},
 		prefixes:            map[string]string{},
+		baseRoutes:          map[string]*baseRouteSlot{},
 		seenRoutes:          map[string]bool{},
 		seenOpenAPI:         map[string]string{},
 		seenOpenAPITemplate: map[string]string{},
 	}
+}
+
+// NewVersionedRouterWithConfig creates a VersionedRouter supporting any
+// combination of Path, Query, and Header version selection.
+func NewVersionedRouterWithConfig(cfg VersionRouterConfig) (*VersionedRouter, error) {
+	norm, err := normalizeVersionRouterConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &VersionedRouter{
+		cfg:                 norm,
+		mux:                 http.NewServeMux(),
+		groups:              map[string]*VersionGroup{},
+		prefixes:            map[string]string{},
+		baseRoutes:          map[string]*baseRouteSlot{},
+		seenRoutes:          map[string]bool{},
+		seenOpenAPI:         map[string]string{},
+		seenOpenAPITemplate: map[string]string{},
+	}, nil
+}
+
+func (r *VersionedRouter) hasLocation(loc VersionLocation) bool {
+	return slices.Contains(r.cfg.Locations, loc)
+}
+
+func (r *VersionedRouter) basePath(cleanPath string) string {
+	if cleanPath == "/" {
+		return r.cfg.BasePrefix
+	}
+	return r.cfg.BasePrefix + cleanPath
+}
+
+func (r *VersionedRouter) supportedVersionsHeader() string {
+	names := make([]string, 0, len(r.groups))
+	for name := range r.groups {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
+func (r *VersionedRouter) extractQueryAndHeaderVersions(req *http.Request) (qVer, hVer string, conflict bool) {
+	if r.hasLocation(VersionLocationQuery) {
+		vals := req.URL.Query()[r.cfg.QueryParam]
+		for _, raw := range vals {
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				continue
+			}
+			if qVer != "" && qVer != v {
+				return "", "", true
+			}
+			qVer = v
+		}
+	}
+	if r.hasLocation(VersionLocationHeader) {
+		vals := req.Header.Values(r.cfg.HeaderName)
+		for _, raw := range vals {
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				continue
+			}
+			if hVer != "" && hVer != v {
+				return "", "", true
+			}
+			hVer = v
+		}
+	}
+	if qVer != "" && hVer != "" && qVer != hVer {
+		return "", "", true
+	}
+	return qVer, hVer, false
+}
+
+func (r *VersionedRouter) resolveLatestActive(slot *baseRouteSlot) string {
+	for i := len(r.order) - 1; i >= 0; i-- {
+		name := r.order[i]
+		g := r.groups[name]
+		if g == nil || g.version.Deprecated {
+			continue
+		}
+		if _, ok := slot.handlers[name]; ok {
+			return name
+		}
+	}
+	return ""
 }
 
 // ServeHTTP dispatches incoming requests to versioned and unversioned routes.
@@ -309,7 +508,7 @@ func (r *VersionedRouter) Group(ver APIVersion) (*VersionGroup, error) {
 	}
 	prefix := strings.TrimSpace(ver.Prefix)
 	if prefix == "" {
-		prefix = "/api/" + name
+		prefix = r.cfg.BasePrefix + "/" + name
 	}
 	if !strings.HasPrefix(prefix, "/") {
 		prefix = "/" + prefix
@@ -321,8 +520,16 @@ func (r *VersionedRouter) Group(ver APIVersion) (*VersionGroup, error) {
 	if hasInvalidPatternChars(prefix) {
 		return nil, fmt.Errorf("%w: invalid prefix %q", ErrInvalidVersion, ver.Prefix)
 	}
-	if owner, exists := r.prefixes[prefix]; exists {
-		return nil, fmt.Errorf("%w: prefix %q already owned by version %q", ErrInvalidVersion, prefix, owner)
+	if r.hasLocation(VersionLocationPath) {
+		if owner, exists := r.prefixes[prefix]; exists {
+			return nil, fmt.Errorf("%w: prefix %q already owned by version %q", ErrInvalidVersion, prefix, owner)
+		}
+		for baseKey := range r.baseRoutes {
+			_, bp, _ := strings.Cut(baseKey, " ")
+			if bp == prefix || strings.HasPrefix(bp, prefix+"/") {
+				return nil, fmt.Errorf("%w: prefix %q collides with unversioned base route %q", ErrInvalidVersion, prefix, bp)
+			}
+		}
 	}
 	ver = cloneAPIVersion(ver)
 	ver.Name = name
@@ -335,7 +542,10 @@ func (r *VersionedRouter) Group(ver APIVersion) (*VersionGroup, error) {
 		version: ver,
 	}
 	r.groups[name] = g
-	r.prefixes[prefix] = name
+	r.order = append(r.order, name)
+	if r.hasLocation(VersionLocationPath) {
+		r.prefixes[prefix] = name
+	}
 	return g, nil
 }
 
@@ -407,9 +617,13 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			if rt.Meta.ExcludeFromOpenAPI {
 				continue
 			}
-			oaPath, err := effectiveOpenAPIPath(rt.FullPath, rt.Meta.OpenAPIPath)
+			docRoutePath := rt.FullPath
+			if r.cfg.PrimaryLocation != VersionLocationPath {
+				docRoutePath = r.basePath(rt.Path)
+			}
+			oaPath, err := effectiveOpenAPIPath(docRoutePath, rt.Meta.OpenAPIPath)
 			if err != nil {
-				oaPath = openAPIPath(rt.FullPath)
+				oaPath = openAPIPath(docRoutePath)
 			}
 			if doc.Paths[oaPath] == nil {
 				doc.Paths[oaPath] = map[string]any{}
@@ -441,15 +655,32 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			op := map[string]any{
 				"responses": responses,
 			}
-			paramSource := rt.FullPath
+			paramSource := docRoutePath
 			if strings.TrimSpace(rt.Meta.OpenAPIPath) != "" {
 				paramSource = oaPath
 			}
-			if params := extractPathParameters(paramSource); len(params) > 0 {
+			params := extractPathParameters(paramSource)
+			switch r.cfg.PrimaryLocation {
+			case VersionLocationQuery:
+				params = append(params, map[string]any{
+					"name":     r.cfg.QueryParam,
+					"in":       "query",
+					"required": r.cfg.Unspecified == UnspecifiedReject,
+					"schema":   map[string]any{"type": "string", "enum": []string{ver.Name}},
+				})
+			case VersionLocationHeader:
+				params = append(params, map[string]any{
+					"name":     r.cfg.HeaderName,
+					"in":       "header",
+					"required": r.cfg.Unspecified == UnspecifiedReject,
+					"schema":   map[string]any{"type": "string", "enum": []string{ver.Name}},
+				})
+			}
+			if len(params) > 0 {
 				op["parameters"] = params
 			}
-			if oaPath != rt.FullPath {
-				op["x-serve-mux-pattern"] = rt.FullPath
+			if oaPath != docRoutePath {
+				op["x-serve-mux-pattern"] = docRoutePath
 			}
 			if rt.Meta.Summary != "" {
 				op["summary"] = rt.Meta.Summary
@@ -589,7 +820,27 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 	if cleanPath == "/" {
 		fullPath = g.version.Prefix
 	}
-	key := m + " " + fullPath
+	useNonPath := g.router.hasLocation(VersionLocationQuery) || g.router.hasLocation(VersionLocationHeader)
+	basePath := g.router.basePath(cleanPath)
+	if useNonPath && g.router.hasLocation(VersionLocationPath) {
+		firstSeg := strings.TrimPrefix(cleanPath, "/")
+		if i := strings.IndexByte(firstSeg, '/'); i >= 0 {
+			firstSeg = firstSeg[:i]
+		}
+		if _, isVersion := g.router.groups[firstSeg]; isVersion && g.router.cfg.BasePrefix+"/"+firstSeg == g.router.groups[firstSeg].version.Prefix {
+			return fmt.Errorf("%w: route %q first segment %q collides with version prefix", ErrInvalidVersion, cleanPath, firstSeg)
+		}
+		for pfx, owner := range g.router.prefixes {
+			if basePath == pfx || strings.HasPrefix(basePath, pfx+"/") {
+				return fmt.Errorf("%w: base route %q collides with version %q prefix %q", ErrInvalidVersion, basePath, owner, pfx)
+			}
+		}
+	}
+	routeIdentity := fullPath
+	if !g.router.hasLocation(VersionLocationPath) {
+		routeIdentity = g.version.Name + ":" + basePath
+	}
+	key := m + " " + routeIdentity
 	if g.router.seenRoutes[key] {
 		return fmt.Errorf("%w: duplicate route %q", ErrInvalidVersion, key)
 	}
@@ -600,32 +851,107 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 			rm.Deprecated = true
 		}
 	}
+	docRoutePath := fullPath
+	if g.router.cfg.PrimaryLocation != VersionLocationPath {
+		docRoutePath = basePath
+	}
 	var oaKey, tplKey, oaPath string
 	if !rm.ExcludeFromOpenAPI {
 		var err error
-		oaPath, err = effectiveOpenAPIPath(fullPath, rm.OpenAPIPath)
+		oaPath, err = effectiveOpenAPIPath(docRoutePath, rm.OpenAPIPath)
 		if err != nil {
 			return err
 		}
 		canonical := openAPICanonicalKey(oaPath)
 		oaKey = g.version.Name + "\x00" + m + "\x00" + canonical
 		if prev, exists := g.router.seenOpenAPI[oaKey]; exists {
-			return fmt.Errorf("%w: OpenAPI path collision for %s %q (normalizes to %q, conflicts with %q); set RouteMeta.ExcludeFromOpenAPI or RouteMeta.OpenAPIPath", ErrInvalidVersion, m, fullPath, oaPath, prev)
+			return fmt.Errorf("%w: OpenAPI path collision for %s %q (normalizes to %q, conflicts with %q); set RouteMeta.ExcludeFromOpenAPI or RouteMeta.OpenAPIPath", ErrInvalidVersion, m, docRoutePath, oaPath, prev)
 		}
 		tplKey = g.version.Name + "\x00" + canonical
 		if prevPath, exists := g.router.seenOpenAPITemplate[tplKey]; exists && prevPath != oaPath {
-			return fmt.Errorf("%w: OpenAPI path template collision for %s %q (normalizes to %q, conflicts with %q per OpenAPI 3.1.0 §4.7.9)", ErrInvalidVersion, m, fullPath, oaPath, prevPath)
+			return fmt.Errorf("%w: OpenAPI path template collision for %s %q (normalizes to %q, conflicts with %q per OpenAPI 3.1.0 §4.7.9)", ErrInvalidVersion, m, docRoutePath, oaPath, prevPath)
 		}
 	}
 
 	ver := cloneAPIVersion(g.version)
 	rmForHandler := cloneRouteMeta(rm)
-	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if g.router.hasLocation(VersionLocationHeader) {
+			addVary(w.Header(), g.router.cfg.HeaderName)
+		}
 		writeVersionHeaders(w.Header(), ver, rmForHandler)
-		handler.ServeHTTP(w, r)
+		handler.ServeHTTP(w, req)
 	})
-	if err := g.router.registerMux(key, wrapped); err != nil {
-		return err
+	if g.router.hasLocation(VersionLocationPath) {
+		pathHandler := wrapped
+		if useNonPath {
+			pathHandler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if g.router.hasLocation(VersionLocationHeader) {
+					addVary(w.Header(), g.router.cfg.HeaderName)
+				}
+				qVer, hVer, conflict := g.router.extractQueryAndHeaderVersions(req)
+				if conflict || (qVer != "" && qVer != ver.Name) || (hVer != "" && hVer != ver.Name) {
+					w.Header().Set("API-Supported-Versions", g.router.supportedVersionsHeader())
+					writeProblem(w, req, http.StatusBadRequest, "AMBIGUOUS_API_VERSION", "", "")
+					return
+				}
+				wrapped.ServeHTTP(w, req)
+			})
+		}
+		if err := g.router.registerMux(m+" "+fullPath, pathHandler); err != nil {
+			return err
+		}
+	}
+	if useNonPath {
+		baseKey := m + " " + basePath
+		slot, exists := g.router.baseRoutes[baseKey]
+		if !exists {
+			slot = &baseRouteSlot{handlers: map[string]http.Handler{}}
+			dispatch := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if g.router.hasLocation(VersionLocationHeader) {
+					addVary(w.Header(), g.router.cfg.HeaderName)
+				}
+				qVer, hVer, conflict := g.router.extractQueryAndHeaderVersions(req)
+				if conflict {
+					w.Header().Set("API-Supported-Versions", g.router.supportedVersionsHeader())
+					writeProblem(w, req, http.StatusBadRequest, "AMBIGUOUS_API_VERSION", "", "")
+					return
+				}
+				chosen := qVer
+				if chosen == "" {
+					chosen = hVer
+				}
+				if chosen == "" {
+					switch g.router.cfg.Unspecified {
+					case UnspecifiedAssumeVersion:
+						chosen = g.router.cfg.DefaultVersion
+					case UnspecifiedAssumeLatestActive:
+						chosen = g.router.resolveLatestActive(slot)
+					}
+				}
+				if chosen == "" {
+					w.Header().Set("API-Supported-Versions", g.router.supportedVersionsHeader())
+					writeProblem(w, req, http.StatusBadRequest, "API_VERSION_UNSPECIFIED", "", "")
+					return
+				}
+				if _, known := g.router.groups[chosen]; !known {
+					w.Header().Set("API-Supported-Versions", g.router.supportedVersionsHeader())
+					writeProblem(w, req, http.StatusBadRequest, "UNSUPPORTED_API_VERSION", "", "")
+					return
+				}
+				target, ok := slot.handlers[chosen]
+				if !ok {
+					http.NotFound(w, req)
+					return
+				}
+				target.ServeHTTP(w, req)
+			})
+			if err := g.router.registerMux(baseKey, dispatch); err != nil {
+				return err
+			}
+			g.router.baseRoutes[baseKey] = slot
+		}
+		slot.handlers[ver.Name] = wrapped
 	}
 	g.router.seenRoutes[key] = true
 	if oaKey != "" {

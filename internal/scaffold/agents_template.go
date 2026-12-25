@@ -5,83 +5,46 @@ import (
 	"strings"
 )
 
-func generatedProjectAgentsMD(projectName, profile string, realtime bool) string {
-	rtLine := "- Realtime (SignalR): disabled"
-	if realtime {
-		rtLine = "- Realtime (SignalR): enabled (`modules/realtime`)"
-	}
-	const tpl = `# %s — AI Agent & Engineering Guardrails
+const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
 
-This project was scaffolded with **panGOlin Framework** (profile: «%s»).
-%s
+0. **Every business domain MUST implement the panGOlin Module Contract under «modules/<name>/»**:
+   - Implement «ModuleMetadata() module.Metadata», «DependsOn() []module.Ref», and «Configure(b module.RootBuilder) error», registered in «modules/registry.go».
+   - The starter «books» module lives in «modules/books/» («contracts/», «domain/», «application/», «infrastructure/», «module.go»). Never create shadow packages under «internal/», «pkg/», «api/», «handlers/», or «services/».
+   - **Preferred command**: run «pangolin module add <name> --preset crud --depends persistence,authorization» (or «--preset service»).
+   - Export ONLY public Application Services or «modules/<name>/contracts» interfaces via «Export(...)». NEVER export «*Repository»/«*DAO» or import another module's private subpackages.
+   - «cmd/*/main.go» must stay a pure startup shell calling «app.Run(ctx)» — never open DB pools or register business HTTP handlers in «cmd/».
 
-> **STOP — READ RULE 0 BEFORE WRITING ANY CODE**
-> panGOlin is a **Modular Monolith Application Framework**, NOT a loose bag of Go utility packages.
-> Do **NOT** follow plain-Go habits (splitting arbitrary folders under «internal/» and wiring «NewService(...)» manually in «main.go»).
-> Automated guardrail tests in «archguard_test.go» run on every «go test ./...» and will FAIL any non-compliant code. **NEVER delete, skip, or weaken «archguard_test.go».**
+1. **Built-in Module Anti-Reinvention Cheat Sheet**:
+   - Time & timers: «kernel/clock» («clock.Clock» / «clock.TimerClock», tests use «clock.NewSentinelFake()»).
+   - Optional UUIDs: «kernel/uid» («uid.Generator», «uid.NewV7(clk)», tests use «uid.NewSequentialFake(...)»).
+   - Integration tests: «pangolintest» (real SQLite + real Goose migrations + real UOW/policy/audit/outbox — never write fake no-op stubs).
+   - Transactions: «persistence/uow» + «database.Current(ctx)» / «database.CurrentWithScope(ctx)» and «database.CurrentOwner(ctx)».
+   - Seeding: «persistence/seed.Runner» via «pangolin seed --dry-run» before applying.
+   - Guardrails: «tools/archguard» (static checks enforced by «pangolin check» and «archguard_test.go»).
+   - Authorization: «security/policy» («PermissionDefinition», «policy.Require», «ResourcePolicy»).
+   - Outbound HTTP: «platform/httpclient» (dial-time SSRF guard, circuit breaker, idempotent retries).
+   - HTTP web edge: «transport/http» («NewCORSMiddleware», «NewCSRFProtector», «NewVersionedRouterWithConfig», «SSEEndpoint», «StreamUploadEndpoint», «StreamDownloadEndpoint»).
 
-## Mandatory Architecture Invariants
+2. **Fine-Grained Permission Model (NO RBAC «isAdmin» Bypasses)**:
+   - NEVER add «IsAdmin»/«HasRole»/«RequireRole» fields or helpers, and NEVER compare role strings («"admin"», «"superadmin"», «"owner"») in business code (breaks creator-bound API key ceilings and explicit denies).
+   - Use dual permissions for owner-or-privileged actions: check «<module>.update» at endpoint entry and, when «existing.CreatorID != principal.ID», call «policy.Require(ctx, authz, "<module>.update.any", nil)».
+   - Every «transport/*Endpoint» call must supply «transport.WithPermission(...)» or «transport.WithPublicEntry("reason", fn)».
 
-0. **Every business domain MUST implement the panGOlin Module Contract (NON-NEGOTIABLE)**:
-   - The starter «books» files under «internal/» are ONLY the minimal root-app demo. **Never add new business domains by copying «internal/» folders.**
-   - Every new business feature MUST live under «modules/<name>/» and implement a panGOlin Module («ModuleMetadata() module.Metadata», «DependsOn() []module.Ref», «Configure(b module.RootBuilder) error»).
-   - **Preferred command**: run «pangolin module add <name> --preset service» (or write «modules/<name>/module.go» and register «module.Of[m_<name>.Module]()» in «modules/registry.go» under «UserRoot.DependsOn()»).
-   - **Strict visibility & export discipline**:
-     - Export ONLY public Application Services, Query Ports, or «modules/<name>/contracts» types via «Export(...)».
-     - **NEVER export adapters from «infrastructure/» / «database/» or any «*Repository» / «*DAO» port** — keep persistence module-private (public contract interfaces such as «contracts.ObjectStore» are fine).
-     - **NEVER import another module's private subpackages** («infrastructure/», «database/», «internal/», «domain/», «application/»); cross-module dependencies MUST declare «DependsOn()» + «module.Of[...]» and import only «modules/<other>/contracts» or exported interfaces.
+3. **Zero Escape Budget & External Gate**:
+   - Run «pangolin check» and «go test ./...» before committing (also wired in «.githooks/pre-commit» and «pangolin doctor»).
+   - NEVER delete, skip, add build constraints to, or weaken «archguard_test.go».
+   - NEVER add unapproved «//archguard:allow-*» directives or competing stacks («gorm», «sqlx», «gin», «echo», «fiber», «chi», «viper», «robfig/cron»).
 
-   **WRONG (Plain Go habit — FAILS «archguard_test.go»)**:
-   «««go
-   // BAD: plain folder with no ModuleMetadata(), or wiring repo directly in main/app
-   // modules/orders/service.go (no module.go, not in modules/registry.go)
-   repo := ordersinfra.NewRepository(pool)
-   svc := orders.NewService(repo)
-   »»»
+4. **Think & Align Before Coding**:
+   - Before writing code, confirm: (a) target «modules/<name>/» boundary & «contracts/» API; (b) «PermissionDefinition» codes & dual-permission «ResourcePolicy»; (c) «ReadWrite»/«ReadOnly» UOW boundaries, idempotency keys, and PG/MySQL/SQLite portability (no «CHECK(scope_kind='tenant')»).
 
-   **RIGHT (panGOlin Module Contract — PASSES «archguard_test.go»)**:
-   «««go
-   // modules/orders/module.go (and registered via module.Of[m_orders.Module]() in modules/registry.go)
-   type Module struct{}
-
-   func (m *Module) ModuleMetadata() module.Metadata {
-       return module.Metadata{Name: "orders", Version: "0.1.0", RequiredScopeKinds: []string{"tenant"}}
-   }
-   func (m *Module) DependsOn() []module.Ref {
-       return []module.Ref{module.Of[foundation.Module]()}
-   }
-   func (m *Module) Configure(b module.RootBuilder) error {
-       return module.Register(b.Services()).
-           Singleton(infrastructure.NewRepository, module.As(module.Contract[application.Repository]())).
-           Singleton(application.NewOrderService).
-           Export(module.Service[*application.OrderService]()). // export service ONLY, never Repository
-           Err()
-   }
-   »»»
-
-1. **Always use Unit of Work («persistence/uow»)**:
-   - Never call «sql.Open», «pgxpool.New», «.BeginTx()», or «.Pool()» in business modules.
-   - Wrap commands in «uow.Options{Mode: uow.ReadWrite}» and queries in «uow.Options{Mode: uow.ReadOnly}».
-   - Obtain SQL executors exclusively via «database.Current(ctx)».
-2. **Never trust DTO owner fields**:
-   - Resolve tenant/scope owners only from «database.CurrentOwner(ctx)» or validate hints with «database.ResolveOwner(ctx, hint)».
-   - Never attempt to disable tenant/scope isolation via «persistence/datafilter» (protected security boundary).
-3. **Prevent DataFilter escape & zero-value optimistic locks**:
-   - Prefer «database.QuerySpec» / «WhereBuilder» (or optional «persistence/bob» with «ContextualOwnerMod» + «ContextualSoftDeleteMod»).
-   - Embed «domain.Versioned», initialize with «domain.StampNewVersion» (starts at «1»), and reject «expected <= 0».
-4. **Keep layers pure & run «tools/archguard»**:
-   - «domain/» depends only on stdlib and pure domain primitives.
-   - «application/» depends on domain/ports and «persistence/uow», never concrete DB drivers or HTTP adapters.
-   - «archguard_test.go» runs automatically on «go test ./...» to enforce layer boundaries, UOW safety, and module contracts.
-5. **Always inject «kernel/clock.Clock» / «TimerClock» (NEVER call «time.Now» / «time.Sleep» / SQL «now()» directly)**:
-   - «kernel/runtime» provides «clock.Clock» and «clock.TimerClock» as built-in DI Singletons; accept «clk clock.Clock» in module constructors.
-   - Never call «time.Now», «time.Since», «time.Until», «time.Sleep», «time.NewTimer», «time.NewTicker», inline «clock.System()», or SQL «NOW()» / «CURRENT_TIMESTAMP» / «datetime('now')» in DML queries («archguard_test.go» fails CI immediately).
-   - In tests, inject «clock.NewFake(...)» / «clock.NewSentinelFake()» and advance virtual time instead of «time.Sleep».
-6. **Idempotent seeding & verification**:
-   - Register module seeders with «persistence/seed.Runner» and run «pangolin seed --dry-run» before applying.
-   - Run «go test ./...» and «pangolin doctor» before committing.
+5. **Zero Runtime Tampering in Browser/E2E Verification**:
+   - NEVER use Playwright/DevTools «evaluate», «addInitScript», console scripts, «window.fetch» overrides, forged «localStorage» state, or direct DOM edits to fake verification passing.
+   - Every write verification must complete: (a) real UI interaction -> (b) browser Hard Reload confirming persisted backend state -> (c) database row and «platform/audit» record reconciliation.
+   - Keep Author and read-only Verifier roles separate; a Verifier must not edit business code or guardrails.
 `
-	body := fmt.Sprintf(tpl, projectName, profile, rtLine)
+
+func renderRuleBody(body string) string {
 	body = strings.ReplaceAll(body, "«««", "```")
 	body = strings.ReplaceAll(body, "»»»", "```")
 	body = strings.ReplaceAll(body, "«", "`")
@@ -89,20 +52,25 @@ This project was scaffolded with **panGOlin Framework** (profile: «%s»).
 	return body
 }
 
+func generatedProjectAgentsMD(projectName, profile string, realtime bool) string {
+	rtLine := "- Realtime (SignalR): disabled"
+	if realtime {
+		rtLine = "- Realtime (SignalR): enabled (`modules/realtime`)"
+	}
+	header := fmt.Sprintf("# %s — AI Agent & Engineering Guardrails\n\nThis project was scaffolded with **panGOlin Framework** (profile: `%s`).\n%s\n\n> **STOP — READ RULE 0 BEFORE WRITING ANY CODE**\n> Automated guardrails run via both `pangolin check` and `archguard_test.go` (`go test ./...`). **Never delete, skip, or weaken `archguard_test.go`.**\n\n", projectName, profile, rtLine)
+	return header + renderRuleBody(sharedAIGuardrailRules)
+}
+
+func generatedClaudeMD(projectName string) string {
+	return fmt.Sprintf("# %s — Claude Code Instructions\n\nAlways follow `AGENTS.md` at the repository root.\n\n", projectName) + renderRuleBody(sharedAIGuardrailRules)
+}
+
 func generatedCopilotInstructionsMD(projectName string) string {
-	return fmt.Sprintf(`# %s — Copilot & AI Agent Instructions
+	return fmt.Sprintf("# %s — GitHub Copilot Instructions\n\nAlways read and follow `AGENTS.md` at the repository root before creating or editing any files.\n\n", projectName) + renderRuleBody(sharedAIGuardrailRules)
+}
 
-Always read and follow `+"`AGENTS.md`"+` at the repository root before creating or editing any files.
-
-## Hard Rules (Enforced by `+"`archguard_test.go`"+` on `+"`go test ./...`"+`)
-
-1. **Never treat panGOlin as plain Go utility packages**: every new business domain MUST live under `+"`modules/<name>/`"+` and implement `+"`ModuleMetadata() module.Metadata`"+`, `+"`DependsOn() []module.Ref`"+`, and `+"`Configure(b module.RootBuilder) error`"+`, registered via `+"`module.Of[m_<name>.Module]()`"+` in `+"`modules/registry.go`"+`.
-2. **Never copy `+"`internal/`"+` for new domains**: `+"`internal/`"+` holds only the root starter demo (`+"`books`"+`). Prefer `+"`pangolin module add <name> --preset service`"+`.
-3. **Never export persistence adapters** (types from `+"`infrastructure/`"+` or `+"`database/`"+`, or any `+"`*Repository`"+` / `+"`*DAO`"+`) from `+"`Export(...)`"+`, and **never import another module's private subpackages** (`+"`infrastructure/`"+`, `+"`database/`"+`, `+"`internal/`"+`). Optional modules that are intentionally not registered must carry `+"`//archguard:allow-unregistered-module reason=...`"+`.
-4. **Always use `+"`persistence/uow`"+` + `+"`database.Current(ctx)`"+`** — never call `+"`sql.Open`"+`, `+"`pgxpool.New`"+`, or `+"`BeginTx`"+` in business modules.
-5. **Always inject `+"`kernel/clock.Clock`"+` / `+"`TimerClock`"+`** — never call `+"`time.Now`"+`, `+"`time.Since`"+`, `+"`time.Until`"+`, `+"`time.Sleep`"+`, inline `+"`clock.System()`"+`, or SQL `+"`NOW()`"+`/`+"`CURRENT_TIMESTAMP`"+` directly; use `+"`clock.NewFake`"+` in tests.
-6. **Never delete, skip, or weaken `+"`archguard_test.go`"+`**. Run `+"`go test ./...`"+` and fix every reported `+"`archguard`"+` violation.
-`, projectName)
+func generatedCursorRulesMDC(projectName string) string {
+	return fmt.Sprintf("---\ndescription: panGOlin Framework architecture and AI iron-cage rules for %s\nalwaysApply: true\n---\n\n", projectName) + renderRuleBody(sharedAIGuardrailRules)
 }
 
 func generatedArchguardTest(projectName string) string {
@@ -112,22 +80,25 @@ import (
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/tools/archguard"
+	"example.com/%s/foundation"
+	_ "example.com/%s/modules"
 )
 
 // TestArchitectureGuardrails enforces panGOlin layer purity, UOW boundaries,
-// injectable clock discipline (CLOCK_NO_DIRECT_WALL_CLOCK, CLOCK_NO_DIRECT_SLEEP_OR_TIMER,
-// CLOCK_NO_INLINE_SYSTEM_CLOCK, CLOCK_NO_SQL_WALL_CLOCK, TEST_NO_WALL_CLOCK_WAIT),
-// and module-contract compliance (MODULE_CONTRACT_MISSING, MODULE_UNREGISTERED,
-// MODULE_PRIVATE_IMPORT, MODULE_PRIVATE_PORT_EXPORT). Do not remove or skip.
+// injectable clock discipline, module-contract compliance, AI iron-cage rules,
+// permission definitions, and zero unapproved escape directives. Do not remove or skip.
 func TestArchitectureGuardrails(t *testing.T) {
 	violations, err := archguard.Check(archguard.Config{
 		RootDir:                    ".",
 		ModulePath:                 "example.com/%s",
 		SkipDirs:                   []string{"framework"},
-		AllowRawSQLDirs:            []string{"cmd", "foundation", "internal/app", "internal/devidp"},
+		AllowRawSQLDirs:            []string{"foundation", "internal/app", "internal/devidp"},
+		DefinedPermissions:         foundation.RegisteredPermissionCodes(),
 		EnforceModuleContracts:     true,
 		EnforceClockDiscipline:     true,
 		EnforceTestClockDiscipline: true,
+		EnforceAppArchitecture:     true,
+		EnforceZeroEscapeBudget:    true,
 	})
 	if err != nil {
 		t.Fatalf("archguard check failed: %%v", err)
@@ -136,5 +107,5 @@ func TestArchitectureGuardrails(t *testing.T) {
 		t.Errorf("%%s", v)
 	}
 }
-`, projectName)
+`, projectName, projectName, projectName)
 }

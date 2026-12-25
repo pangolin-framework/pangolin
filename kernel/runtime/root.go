@@ -176,6 +176,9 @@ func (h *host) startRoot(ctx context.Context, visit RootVisitor, roots []any) (e
 	if err = comp.provideBuiltIn(di.TimerClockProvider(h.options.Clock)); err != nil {
 		return err
 	}
+	if err = comp.provideBuiltIn(di.UIDGeneratorProvider(h.options.UID, nil)); err != nil {
+		return err
+	}
 	defaults := map[string]string{}
 	var pending []pendingConfig
 	// Full phase barriers: all modules per phase, then the next phase. Each

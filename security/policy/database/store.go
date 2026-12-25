@@ -52,6 +52,14 @@ type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
 	Clock   clock.Clock
+	RLSMode dbport.RLSMode
+}
+
+func (s *Store) effectiveRLSMode() dbport.RLSMode {
+	if s.RLSMode != "" {
+		return s.RLSMode.Effective()
+	}
+	return s.Dialect.EffectiveRLSMode()
 }
 
 // NewStore constructs a driver-neutral persistent GrantStore.
@@ -177,7 +185,7 @@ func (s *Store) withExec(ctx context.Context, write bool, fn func(queryExec) err
 		return fn(exec)
 	}
 	b, bound := scope.Current(ctx)
-	scoped := bound && s.Dialect.Effective().Engine == dbport.EnginePostgres
+	scoped := bound && s.Dialect.Effective().Engine == dbport.EnginePostgres && s.effectiveRLSMode() == dbport.RLSEnforced
 	if !write && !scoped {
 		return fn(exec)
 	}

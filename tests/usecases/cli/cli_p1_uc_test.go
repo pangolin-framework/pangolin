@@ -63,7 +63,7 @@ func TestUC_CLI_04_ModuleAddRealtimeBuildsCleanly(t *testing.T) {
 		}
 	})
 
-	t.Run("negative-unknown-dependency-and-unsupported-crud-preset-rejected", func(t *testing.T) {
+	t.Run("negative-unknown-dependency-and-unsupported-preset-rejected", func(t *testing.T) {
 		work := t.TempDir()
 		if code, out := runCLI(t, bin, work, "new", "negmodapp", "--template", "modular-monolith"); code != 0 {
 			t.Fatalf("pangolin new failed (%d): %s", code, out)
@@ -72,8 +72,8 @@ func TestUC_CLI_04_ModuleAddRealtimeBuildsCleanly(t *testing.T) {
 		if code, _ := runCLI(t, bin, appDir, "module", "add", "badmod", "--depends", "missing_dep"); code == 0 {
 			t.Fatal("expected unknown dependency to exit non-zero")
 		}
-		if code, _ := runCLI(t, bin, appDir, "module", "add", "crudmod", "--preset", "crud"); code == 0 {
-			t.Fatal("expected unsupported crud preset to exit non-zero")
+		if code, _ := runCLI(t, bin, appDir, "module", "add", "badpreset", "--preset", "unknown"); code == 0 {
+			t.Fatal("expected unsupported preset to exit non-zero")
 		}
 	})
 

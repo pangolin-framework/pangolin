@@ -14,13 +14,11 @@ import (
 	"strings"
 	"time"
 
-	pangolinapp "github.com/pangolin-framework/pangolin/application"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
 	"github.com/pangolin-framework/pangolin/persistence/database"
-	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -30,25 +28,11 @@ import (
 	"github.com/pangolin-framework/pangolin/tenancy"
 	transport "github.com/pangolin-framework/pangolin/transport/http"
 	"{{MODULE}}/foundation"
-	"{{MODULE}}/internal/application"
-	"{{MODULE}}/internal/domain"
-	"{{MODULE}}/internal/infrastructure"
 	"{{MODULE}}/modules"
+	"{{MODULE}}/modules/books"
+	bookscontracts "{{MODULE}}/modules/books/contracts"
 )
 
-// bookToken is the composition identity of the bookstore service this app
-// owns; every framework resource it consumes comes from the foundation module
-// contracts through typed resolution, never from low-level composition here.
-var bookToken = di.NewKey[application.Books]("app.books")
-
-// rootApplication is the HTTP/drain assembly of this generated app. The
-// module owns no platform resource: pools, unit-of-work manager, scope
-// registry and event resources are owned by the foundation module, and the
-// profile module realizes profile-specific implementations under foundation
-// contracts. Ordinary user modules (generated modules.UserRoot) depend on the
-// foundation Type and inject framework services by type; only this root —
-// which the aggregate already pulls in — touches HTTP and drain wiring, so
-// business packages never import the app root.
 type rootApplication struct {
 	realtime realtimeState
 	bridge   *transport.ServerParticipant
@@ -63,40 +47,16 @@ func (ra *rootApplication) ModuleMetadata() module.Metadata {
 	return module.Metadata{Name: "app", Version: "0.1.0", RequiredScopeKinds: foundation.ScopeKinds()}
 }
 
-// DependsOn composes the root closure: foundation resources and contracts
-// first, the profile contribution second, then the typed user module
-// aggregate. The loader plans shared dependency Types exactly once.
 func (ra *rootApplication) DependsOn() []module.Ref {
-	return append([]module.Ref{module.Of[foundation.Module](), module.Of[foundation.Profile](), module.Of[modules.UserRoot]()}, ra.realtime.refs()...)
+	return append([]module.Ref{
+		module.Of[foundation.Module](),
+		module.Of[foundation.Profile](),
+		module.Of[books.Module](),
+		module.Of[modules.UserRoot](),
+	}, ra.realtime.refs()...)
 }
 
-func (ra *rootApplication) Configure(b module.RootBuilder) error {
-	return b.Provide(di.Provider{Key: bookToken, Lifetime: di.Singleton, DependsOn: []di.Token{foundation.UnitOfWork, foundation.Scopes, foundation.Effects, foundation.Idempotency}, Factory: ra.newBooks})
-}
-
-func (ra *rootApplication) newBooks(ctx context.Context, resolve di.Resolver) (any, di.Cleanup, error) {
-	units, err := module.Resolve[uow.UnitOfWorkManager](ctx, resolve)
-	if err != nil {
-		return nil, nil, err
-	}
-	scopes, err := module.Resolve[foundation.ScopeAccess](ctx, resolve)
-	if err != nil {
-		return nil, nil, err
-	}
-	effects, err := module.Resolve[infrastructure.Effects](ctx, resolve)
-	if err != nil {
-		return nil, nil, err
-	}
-	idem, err := module.Resolve[*idempotency.Store](ctx, resolve)
-	if err != nil {
-		return nil, nil, err
-	}
-	runner, err := pangolinapp.NewRunner(units, scopes, idem)
-	if err != nil {
-		return nil, nil, err
-	}
-	return application.Books{Repository: infrastructure.Repository{}, Runner: runner, Effects: effects}, nil, nil
-}
+func (ra *rootApplication) Configure(module.RootBuilder) error { return nil }
 
 func mapBookError(err error) error {
 	switch {
@@ -110,9 +70,6 @@ func mapBookError(err error) error {
 }
 
 func (ra *rootApplication) Start(ctx context.Context, rt module.Runtime) error {
-	// The deployment compatibility check resolves every platform service
-	// first: an incompatible profile or schema refuses Ready and the failure
-	// path reclaims every acquired resource through the container.
 	if err := ra.checkAndResolve(ctx, rt); err != nil {
 		return err
 	}
@@ -132,7 +89,7 @@ func (ra *rootApplication) Start(ctx context.Context, rt module.Runtime) error {
 	if err != nil {
 		return err
 	}
-	books, err := di.ResolveKey(ctx, rt.Services(), bookToken)
+	bookSvc, err := module.Resolve[bookscontracts.Service](ctx, rt.Services())
 	if err != nil {
 		return err
 	}
@@ -183,15 +140,15 @@ func (ra *rootApplication) Start(ctx context.Context, rt module.Runtime) error {
 	if err != nil {
 		return err
 	}
-	createBook, err := transport.CommandEndpoint(endpoints, func(c context.Context, in transport.Input[domain.Book]) (domain.Book, error) {
-		created, createErr := books.Create(c, in.Body, in.IdempotencyKey)
+	createBook, err := transport.CommandEndpoint(endpoints, func(c context.Context, in transport.Input[bookscontracts.Book]) (bookscontracts.Book, error) {
+		created, createErr := bookSvc.Create(c, in.Body, in.IdempotencyKey)
 		return created, mapBookError(createErr)
 	}, transport.WithPermission("books.write"), transport.WithIdempotencyHeader("Idempotency-Key", true))
 	if err != nil {
 		return err
 	}
-	getBook, err := transport.QueryEndpoint(endpoints, func(c context.Context, in transport.QueryInput) (domain.Book, error) {
-		book, getErr := books.Get(c, in.Request.PathValue("id"))
+	getBook, err := transport.QueryEndpoint(endpoints, func(c context.Context, in transport.QueryInput) (bookscontracts.Book, error) {
+		book, getErr := bookSvc.Get(c, in.Request.PathValue("id"))
 		return book, mapBookError(getErr)
 	}, transport.WithPermission("books.read"))
 	if err != nil {
@@ -204,8 +161,6 @@ func (ra *rootApplication) Start(ctx context.Context, rt module.Runtime) error {
 	if err != nil {
 		return err
 	}
-	// Unmounted is the foundation stand-in for "no profile handler"; any
-	// other value is the profile control-plane surface.
 	if _, unmounted := optionalHandler.(foundation.Unmounted); !unmounted && optionalHandler != nil {
 		mux.Handle("/", optionalHandler)
 	}
@@ -226,10 +181,6 @@ func (ra *rootApplication) Start(ctx context.Context, rt module.Runtime) error {
 	return nil
 }
 
-// checkAndResolve runs the deployment migration/profile compatibility check
-// before serving and resolves the platform composition through the module
-// resolver, so every foundation factory has succeeded when the check reads
-// the database.
 func (ra *rootApplication) checkAndResolve(ctx context.Context, rt module.Runtime) error {
 	for _, token := range []di.Token{foundation.UnitOfWork, foundation.Publisher, foundation.Idempotency, foundation.Effects, foundation.Scopes, foundation.Tenants, foundation.Validator, foundation.ApplicationRegistry(), foundation.OptionalHandler} {
 		if _, err := rt.Services().Resolve(ctx, token); err != nil {
@@ -244,7 +195,7 @@ func (ra *rootApplication) checkAndResolve(ctx context.Context, rt module.Runtim
 	if !ok || appDB.Pool == nil {
 		return errors.New("application database pool missing")
 	}
-	if err := postgres.ValidateAppRole(ctx, appDB.Pool); err != nil {
+	if err := postgres.ValidateAppRole(ctx, appDB.Pool, postgres.WithRLSMode(foundation.PostgresRLSMode())); err != nil {
 		return err
 	}
 	check, err := openMigrationSQL(os.Getenv("PANGOLIN_DSN"))
@@ -256,7 +207,7 @@ func (ra *rootApplication) checkAndResolve(ctx context.Context, rt module.Runtim
 	if err != nil {
 		return err
 	}
-	runner, err := migration.NewPostgres(check, migration.Filesystem("."), version, version)
+	runner, err := migration.NewPostgres(check, migration.Filesystem("."), version, version, migration.WithPostgresRLS(foundation.PostgresRLSMode() != database.RLSAppOnly))
 	if err != nil {
 		return err
 	}
@@ -280,9 +231,6 @@ func openMigrationSQL(dsn string) (*sql.DB, error) {
 	return sql.Open("pgx", dsn)
 }
 
-// maxUserMigrationPrefix is the highest user migration prefix for the
-// compatibility check; deployment ordering keeps module migration files
-// globally unique.
 func maxUserMigrationPrefix() (int64, error) {
 	var maximum int64 = 5000000
 	err := filepath.WalkDir("modules", func(path string, d fs.DirEntry, err error) error {
@@ -316,9 +264,6 @@ func (ra *rootApplication) Stop(context.Context, module.Runtime) error {
 	return nil
 }
 
-// Run hands the root module to StartRoot only; every pool, broker and
-// profile resource is created later by the foundation factories, and the
-// loader rejects invalid graphs before any of them runs.
 func Run(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	root := &rootApplication{serveErr: serveErr, bridge: transport.NewServerParticipant(runtime.NewWorkGroup()), listen: os.Getenv("PANGOLIN_LISTEN")}

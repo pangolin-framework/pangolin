@@ -28,6 +28,10 @@ const (
 	ScopeModeFixedOwner
 )
 
+// ScopeModeMultiScope is the semantic alias for ScopeModeMultiOrg when
+// serving arbitrary custom scope hierarchies (for example harbor.project).
+const ScopeModeMultiScope = ScopeModeMultiOrg
+
 var (
 	// ErrScopeRequired reports that an organization/enterprise-scoped tool was
 	// invoked without specifying a target scope.

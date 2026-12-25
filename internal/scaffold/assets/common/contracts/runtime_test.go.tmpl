@@ -5,16 +5,34 @@ package contracts
 import (
 	"context"
 	"errors"
-	"github.com/pangolin-framework/pangolin/persistence/postgres"
-	"github.com/pangolin-framework/pangolin/persistence/uow"
-	"github.com/pangolin-framework/pangolin/security/scope"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
 	"testing"
 	"time"
-	"{{MODULE}}/internal/domain"
-	"{{MODULE}}/internal/infrastructure"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+func insertBook(ctx context.Context, id, title string) error {
+	e, owner, err := postgres.CurrentWithScope(ctx, true)
+	if err != nil {
+		return err
+	}
+	_, err = e.Exec(ctx, "INSERT INTO bookstore.books(tenant_id,scope_kind,scope_id,id,title) VALUES($1,$2,$3,$4,$5)", owner.TenantID, owner.Kind, owner.ID, id, title)
+	return postgres.MapError(err)
+}
+
+func getBook(ctx context.Context, id string) (string, error) {
+	e, owner, err := postgres.CurrentWithScope(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	var title string
+	err = e.QueryRow(ctx, "SELECT title FROM bookstore.books WHERE tenant_id=$1 AND scope_kind=$2 AND scope_id=$3 AND id=$4", owner.TenantID, owner.Kind, owner.ID, id).Scan(&title)
+	return title, postgres.MapError(err)
+}
 
 func TestGeneratedUOWContract(t *testing.T) {
 	dsn := os.Getenv("PANGOLIN_DSN")
@@ -38,14 +56,13 @@ func TestGeneratedUOWContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := infrastructure.Repository{}
 	t.Run("no-scope", func(t *testing.T) {
-		if _, err := repo.Get(ctx, "id"); err == nil {
+		if _, err := getBook(ctx, "id"); err == nil {
 			t.Fatal("repository bypass")
 		}
 	})
 	t.Run("read-only", func(t *testing.T) {
-		err := manager.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { return repo.Insert(c, domain.Book{ID: "read-only", Title: "blocked"}) })
+		err := manager.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error { return insertBook(c, "read-only", "blocked") })
 		if err == nil {
 			t.Fatal("read-only write")
 		}
@@ -53,7 +70,7 @@ func TestGeneratedUOWContract(t *testing.T) {
 	t.Run("required-rollback-only", func(t *testing.T) {
 		sentinel := errors.New("child failure")
 		err := manager.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
-			if err := repo.Insert(c, domain.Book{ID: "rollback", Title: "rollback"}); err != nil {
+			if err := insertBook(c, "rollback", "rollback"); err != nil {
 				return err
 			}
 			_ = manager.Within(c, uow.Options{Mode: uow.ReadWrite}, func(context.Context) error { return sentinel })
@@ -63,7 +80,7 @@ func TestGeneratedUOWContract(t *testing.T) {
 			t.Fatal("caught child committed")
 		}
 		if err = manager.Within(ctx, uow.Options{}, func(c context.Context) error {
-			_, err := repo.Get(c, "rollback")
+			_, err := getBook(c, "rollback")
 			if err == nil {
 				t.Fatal("rollback data visible")
 			}
@@ -76,7 +93,7 @@ func TestGeneratedUOWContract(t *testing.T) {
 		sentinel := errors.New("parent rollback")
 		err := manager.Within(ctx, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
 			if err := manager.Within(c, uow.Options{Mode: uow.ReadWrite, Propagation: uow.RequiresNew}, func(c context.Context) error {
-				return repo.Insert(c, domain.Book{ID: "independent", Title: "committed"})
+				return insertBook(c, "independent", "committed")
 			}); err != nil {
 				return err
 			}
@@ -85,7 +102,7 @@ func TestGeneratedUOWContract(t *testing.T) {
 		if !errors.Is(err, sentinel) {
 			t.Fatal(err)
 		}
-		if err = manager.Within(ctx, uow.Options{}, func(c context.Context) error { _, err := repo.Get(c, "independent"); return err }); err != nil {
+		if err = manager.Within(ctx, uow.Options{}, func(c context.Context) error { _, err := getBook(c, "independent"); return err }); err != nil {
 			t.Fatal(err)
 		}
 	})

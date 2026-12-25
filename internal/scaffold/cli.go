@@ -44,12 +44,19 @@ func (e commandError) Unwrap() error { return e.cause }
 //go:embed all:assets
 var assets embed.FS
 
+type ProjectArchguard struct {
+	AllowedExternalModules []string            `json:"allowedExternalModules,omitempty"`
+	AllowedDirectives      map[string][]string `json:"allowedDirectives,omitempty"`
+}
+
 type Project struct {
-	Name     string              `json:"name"`
-	Version  string              `json:"version"`
-	Profile  string              `json:"profile"`
-	Realtime bool                `json:"realtime,omitempty"`
-	Modules  map[string][]string `json:"modules"`
+	Name        string              `json:"name"`
+	Version     string              `json:"version"`
+	Profile     string              `json:"profile"`
+	PostgresRLS string              `json:"postgres_rls,omitempty"`
+	Realtime    bool                `json:"realtime,omitempty"`
+	Modules     map[string][]string `json:"modules"`
+	Archguard   *ProjectArchguard   `json:"archguard,omitempty"`
 }
 type CLI struct {
 	Dir                 string
@@ -96,7 +103,7 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud]\nmigrate create NAME --module MODULE\nmigrate status\nseed [--tenant ID] [--module NAME] [--dry-run]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
+		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
 		return nil
 	}
 	if args[0] == "--version" && len(args) == 1 {
@@ -117,8 +124,12 @@ func (c CLI) run(ctx context.Context, args []string) error {
 				return c.createMigration(args[2:])
 			case "status":
 				return c.status(ctx, args[2:])
+			case "reconcile-rls":
+				return c.reconcileRLS(ctx, args[2:])
 			}
 		}
+	case "check":
+		return c.checkProject(args[1:])
 	case "doctor":
 		return c.doctor(ctx, args[1:])
 	case "seed":
@@ -247,18 +258,23 @@ func (c CLI) newProject(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	var template, with string
+	var template, with, postgresRLS string
 	var realtime bool
 	f, err := c.flags("new", rest, func(f *flag.FlagSet) {
 		f.StringVar(&template, "template", "modular-monolith", "project template")
 		f.StringVar(&with, "with", "", "optional organization module")
 		f.BoolVar(&realtime, "realtime", false, "include the optional SignalR endpoint")
+		f.StringVar(&postgresRLS, "postgres-rls", "enforced", "PostgreSQL RLS mode: enforced or app_only")
 	})
 	if err != nil {
 		return err
 	}
 	if f.NArg() != 0 || template != "modular-monolith" || with != "" && with != "organization" {
 		return errors.New("unsupported template or module option")
+	}
+	rlsMode, err := dbport.ParseRLSMode(postgresRLS)
+	if err != nil {
+		return fmt.Errorf("invalid --postgres-rls %q: expected enforced or app_only", postgresRLS)
 	}
 	target := filepath.Join(c.Dir, name)
 	if _, err = os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
@@ -273,7 +289,7 @@ func (c CLI) newProject(ctx context.Context, args []string) error {
 	if with == "organization" {
 		profile = "organization-enabled"
 	}
-	projectFiles, err := embeddedProjectFiles(name, profile, realtime)
+	projectFiles, err := embeddedProjectFilesWithRLS(name, profile, realtime, string(rlsMode))
 	if err != nil {
 		return err
 	}
@@ -317,13 +333,22 @@ func (c CLI) newProject(ctx context.Context, args []string) error {
 	if err = writeFile(filepath.Join(stage, "AGENTS.md"), []byte(generatedProjectAgentsMD(name, profile, realtime))); err != nil {
 		return err
 	}
+	if err = writeFile(filepath.Join(stage, "CLAUDE.md"), []byte(generatedClaudeMD(name))); err != nil {
+		return err
+	}
 	if err = writeFile(filepath.Join(stage, ".github", "copilot-instructions.md"), []byte(generatedCopilotInstructionsMD(name))); err != nil {
+		return err
+	}
+	if err = writeFile(filepath.Join(stage, ".cursor", "rules", "pangolin.mdc"), []byte(generatedCursorRulesMDC(name))); err != nil {
+		return err
+	}
+	if err = writeFile(filepath.Join(stage, ".githooks", "pre-commit"), []byte("#!/bin/sh\nset -e\npangolin check\n")); err != nil {
 		return err
 	}
 	if err = writeFile(filepath.Join(stage, "archguard_test.go"), []byte(generatedArchguardTest(name))); err != nil {
 		return err
 	}
-	p := Project{Name: name, Version: Version, Profile: profile, Realtime: realtime, Modules: map[string][]string{"persistence": {}, "authorization": {}, "bookstore": {"persistence", "authorization"}}}
+	p := Project{Name: name, Version: Version, Profile: profile, PostgresRLS: string(rlsMode), Realtime: realtime, Modules: map[string][]string{"persistence": {}, "authorization": {}, "bookstore": {"persistence", "authorization"}}}
 	if with != "" {
 		p.Modules["organization"] = []string{"persistence", "authorization"}
 	}
@@ -411,7 +436,7 @@ func (c CLI) addModule(args []string) error {
 	var deps, preset string
 	f, err := c.flags("module add", rest, func(f *flag.FlagSet) {
 		f.StringVar(&deps, "depends", "", "comma-separated registered dependencies")
-		f.StringVar(&preset, "preset", "", "module generation preset: service (crud is unsupported)")
+		f.StringVar(&preset, "preset", "", "module generation preset: service or crud")
 	})
 	if err != nil {
 		return err
@@ -420,8 +445,8 @@ func (c CLI) addModule(args []string) error {
 		return errors.New("unexpected arguments")
 	}
 	preset = strings.TrimSpace(strings.ToLower(preset))
-	if preset != "" && preset != "service" {
-		return fmt.Errorf("unsupported preset %q: only %q is supported; no files changed", preset, "service")
+	if preset != "" && preset != "service" && preset != "crud" {
+		return fmt.Errorf("unsupported preset %q: only %q or %q is supported; no files changed", preset, "service", "crud")
 	}
 	unlock, err := acquireProjectModuleLock(c.Dir)
 	if err != nil {

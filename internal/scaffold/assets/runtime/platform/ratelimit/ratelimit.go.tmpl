@@ -50,6 +50,7 @@ const (
 	DimensionEdition      Dimension = "edition"
 	DimensionTenant       Dimension = "tenant"
 	DimensionOrganization Dimension = "organization"
+	DimensionScope        Dimension = "scope"
 	DimensionUser         Dimension = "user"
 	DimensionIP           Dimension = "ip"
 )
@@ -72,6 +73,7 @@ type Rule struct {
 	Burst     int64  // TokenBucket capacity; defaults to Limit when <= 0.
 	Cost      int64  // Cost per request; defaults to 1 when <= 0.
 	Edition   string // Optional match filter when Dimension == DimensionEdition.
+	ScopeKind string // Optional match filter when Dimension == DimensionScope.
 }
 
 // Validate checks that a Rule is well-formed.
@@ -80,7 +82,7 @@ func (r Rule) Validate() error {
 		return ErrInvalid
 	}
 	switch r.Dimension {
-	case DimensionGlobal, DimensionEdition, DimensionTenant, DimensionOrganization, DimensionUser, DimensionIP:
+	case DimensionGlobal, DimensionEdition, DimensionTenant, DimensionOrganization, DimensionScope, DimensionUser, DimensionIP:
 	default:
 		return ErrInvalid
 	}
@@ -126,6 +128,8 @@ type Subject struct {
 	Edition        string
 	TenantID       string
 	OrganizationID string
+	ScopeKind      string
+	ScopeID        string
 	UserID         string
 	ClientIP       string
 	Location       *time.Location // Tenant timezone for CalendarDay / CalendarMonth; defaults to UTC.

@@ -6,16 +6,17 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
-	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
-	"{{MODULE}}/internal/domain"
+	"{{MODULE}}/foundation"
+	"{{MODULE}}/modules/books/domain"
 )
 
 type Repository struct{}
 
-func (Repository) Insert(ctx context.Context, b domain.Book) error {
+func NewRepository() *Repository { return &Repository{} }
+
+func (*Repository) Insert(ctx context.Context, b domain.Book) error {
 	e, owner, err := postgres.CurrentWithScope(ctx, true)
 	if err != nil {
 		return err
@@ -24,7 +25,7 @@ func (Repository) Insert(ctx context.Context, b domain.Book) error {
 	return postgres.MapError(err)
 }
 
-func (Repository) Get(ctx context.Context, id string) (domain.Book, error) {
+func (*Repository) Get(ctx context.Context, id string) (domain.Book, error) {
 	e, owner, err := postgres.CurrentWithScope(ctx, false)
 	if err != nil {
 		return domain.Book{}, err
@@ -34,30 +35,25 @@ func (Repository) Get(ctx context.Context, id string) (domain.Book, error) {
 	return b, postgres.MapError(err)
 }
 
-type Effects struct {
-	Publisher *outbox.Publisher
-	Manager   uow.UnitOfWorkManager
+type BookEffects struct {
+	events foundation.EventEffects
 }
 
-func (e Effects) Operation(ctx context.Context) (string, error) {
-	s, ok := uow.Current(ctx)
-	if !ok {
-		return "", uow.ErrRequired
-	}
-	return s.ID(), nil
+func NewBookEffects(events foundation.EventEffects) *BookEffects {
+	return &BookEffects{events: events}
 }
 
-func (e Effects) Event(ctx context.Context, eventType string, payload json.RawMessage) error {
-	return e.Publisher.ForProducer("bookstore").PublishJSON(ctx, eventType, 1, payload)
-}
-
-func (e Effects) Created(ctx context.Context, b domain.Book) error {
-	operation, err := e.Operation(ctx)
+func (e *BookEffects) Created(ctx context.Context, b domain.Book) error {
+	operation, err := e.events.Operation(ctx)
 	if err != nil {
 		return err
 	}
 	if err := (audit.Recorder{}).Record(ctx, audit.Record{Action: "books.created", Resource: fmt.Sprintf("book:%x", sha256.Sum256([]byte(b.ID))), Result: "success", Trace: operation}); err != nil {
 		return err
 	}
-	return e.Publisher.ForProducer("bookstore").PublishJSON(ctx, "bookstore.book.created", 1, b)
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return e.events.Event(ctx, "bookstore.book.created", payload)
 }

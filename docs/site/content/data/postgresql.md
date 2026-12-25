@@ -87,3 +87,15 @@ UOW 開啟交易時 ──▶ 自動執行 transaction-local SET LOCAL（寫入�
 
 - 需要同時支援其他資料庫？閱讀 **[MySQL Adapter](mysql.md)** 與 **[SQLite Adapter](sqlite.md)**。
 - 準備管理資料表結構？前往 **[部署資料庫遷移](migrations.md)**。
+
+
+---
+
+## PostgreSQL RLS 雙態模式（`enforced | app_only`）
+
+`v0.10.0` 新增可選配之 `database.postgres.rls_mode` 雙態治理（預設仍為 `enforced`），支援受限雲端單一 DB Owner 帳號（無 `CREATEROLE`）及舊系統共用資料庫漸進搬遷：
+
+- **`enforced`（預設）**：維持分離角色（`pangolin_app` / `pangolin_worker`）、`FORCE ROW LEVEL SECURITY` 與 `set_config` 保護；`Capabilities().RowLevelSecurity` 回報 `true`。
+- **`app_only`（顯式選配）**：單一非 Superuser 帳號即可執行遷移與讀寫；全倉跳過 `set_config` 往返，`Capabilities().RowLevelSecurity` 誠實回報 `false`，依賴與 MySQL / SQLite 同等之應用層強制隔離（`uow` + `EntityMeta[T]` + `datafilter` + `archguard`）。
+- **免改歷史 `.sql`**：`persistence/migration.WithPostgresRLS(false)` 以 Goose statement 邊界精準略過 `ENABLE/FORCE RLS`、`POLICY` 與角色授權語句，但**正規 SHA-256 仍以原始不可變 `.sql` 計算**並額外記錄 `rls_posture`。若組態為 `enforced` 而資料庫仍為 `app_only`，啟動期 `CheckCompatibility` 與 `ValidateAppRole` 會 fail-closed 拒絕啟動。
+- **雙向無停機切換**：使用 `migration.ReconcilePostgresRLS` 或 CLI `pangolin migrate reconcile-rls --mode=enforced|app_only [--dsn DSN]` 於持有部署鎖下雙向切換姿態。

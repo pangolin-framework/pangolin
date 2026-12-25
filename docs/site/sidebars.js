@@ -1,6 +1,7 @@
 module.exports = {manual: [
   'intro',
   {type: 'category', label: '開始使用', collapsed: false, items: [
+    'getting-started/capability-catalog',
     'getting-started/installation',
     'getting-started/quickstart',
     'concepts/architecture',
@@ -17,6 +18,7 @@ module.exports = {manual: [
     'fundamentals/dependency-injection',
     'fundamentals/ambient-scope',
     'fundamentals/clock',
+    'fundamentals/uid',
     'fundamentals/configuration',
     'fundamentals/options',
     'fundamentals/vfs',
@@ -148,6 +150,7 @@ module.exports = {manual: [
       'reference/cli-upgrade',
     ]},
     'reference/archguard-and-anti-patterns',
+    'reference/testing-harness',
     'reference/configuration',
     'reference/bookstore-api',
     'reference/compatibility',

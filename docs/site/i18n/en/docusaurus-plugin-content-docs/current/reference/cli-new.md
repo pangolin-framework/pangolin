@@ -163,3 +163,12 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## Next Step
 
 Once your project builds and boots cleanly, learn how to add your first business module with **[Adding Modules: `pangolin module add`](cli-module.md)**.
+
+
+---
+
+## `v0.10.0` Options & Output
+
+- **`--postgres-rls=enforced|app_only`**: Sets the project's default PostgreSQL RLS posture in `pangolin.json` and `foundation` (overridable via `PANGOLIN_POSTGRES_RLS_MODE`).
+- **Standard `modules/books/` starter**: Moved out of `internal/{domain,application,infrastructure}` and removes hardcoded `CHECK(scope_kind='tenant')` constraints.
+- **Four AI rule files & pre-commit hook**: Generates `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/pangolin.mdc`, and `.githooks/pre-commit` (calling `pangolin check`), refreshed automatically on `pangolin upgrade runtime`.

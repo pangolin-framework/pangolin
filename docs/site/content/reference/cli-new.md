@@ -163,3 +163,12 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## 下一步
 
 專案建立並跑通後，接著學習用 **[新增模組：`pangolin module add`](cli-module.md)** 加入第一個自己的業務模組。
+
+
+---
+
+## `v0.10.0` 新增選項與產出
+
+- **`--postgres-rls=enforced|app_only`**：設定專案預設 PostgreSQL RLS 模式（寫入 `pangolin.json` 與 `foundation` 預設值，可於執行期以 `PANGOLIN_POSTGRES_RLS_MODE` 覆寫）。
+- **標準 `modules/books/` 示範**：不再放置於 `internal/{domain,application,infrastructure}`，並移除 `tenant-only` 業務表上寫死的 `CHECK(scope_kind='tenant')`。
+- **四份 AI 規則檔與 Hook**：自動產出 `AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`.cursor/rules/pangolin.mdc` 及 `.githooks/pre-commit`（執行 `pangolin check`），並於 `pangolin upgrade runtime` 同步維護。

@@ -167,3 +167,12 @@ func (m *ServerModule) Start(ctx context.Context, rt module.Runtime) error {
 開發期間可執行 `pangolin middleware-check -dir .` 或呼叫 `tools/archguard.CheckMiddlewareOrder` 偵測已證明的中介錯序（單獨警告結束碼為 `0`，不會自動改寫程式）。詳見 [架構護欄（archguard）與 AI 防禦反模式](../reference/archguard-and-anti-patterns.md)。
 
 強型別啟動設定搭配方式請見 [強型別啟動設定（Options）](../fundamentals/options.md)。
+
+
+---
+
+## 7. CORS、Session CSRF 與受控串流端點（`transport/http`）
+
+- **Fail-Closed `CORS`（`NewCORSMiddleware`）**：拒絕空設定與 `*` 併用 `AllowCredentials: true`；Origin 須符合 `http(s)://host[:port]`；始終附加 `Vary: Origin`，非白名單 Origin 不回傳任何 `Access-Control-Allow-*` 標頭，預檢回 `204` 且 `MaxAge <= 24h`。
+- **Session `CSRF`（`NewCSRFProtector` / `SessionCSRFCredentials`）**：檢查 `Sec-Fetch-Site` 與 `Origin`/`Referer`，並以 `security/keyring` HMAC 驗證 `<kid>.<base64url-hmac>` Token（支援 `X-CSRF-Token` 與有界 `_csrf` 表單並還原 `r.Body`）。
+- **受控串流端點**：`SSEEndpoint` 於送出 `200` 前先執行完整 `admit` 與零 UOW 檢查，以 `ResponseController.SetWriteDeadline`、`clock.EffectiveTimer` 心跳與 `runtime.BeforeCancel` 優雅結束；`StreamUploadEndpoint` 使用 `MaxBytesReader` + `MultipartReader`；`StreamDownloadEndpoint` 強制 RFC 6266 安全檔名與 `nosniff`。

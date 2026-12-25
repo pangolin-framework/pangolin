@@ -1,8 +1,4 @@
-// Profile wiring of the organization-enabled assembly: the deployment
-// identity, required scope kinds, migration and seed data, and the profile
-// composition that swaps the scope registry for the organization provider
-// and mounts the organization control-plane handler — every swap under
-// contracts owned by Module, never changing the contract owner.
+// Profile wiring of the organization-enabled assembly.
 package foundation
 
 import (
@@ -25,28 +21,21 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/authn"
+	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenantpg "github.com/pangolin-framework/pangolin/tenancy/postgres"
 	transport "github.com/pangolin-framework/pangolin/transport/http"
-	"{{MODULE}}/internal/infrastructure"
 )
 
-// ProfileName identifies this assembly for the deployment compatibility
-// check.
 const ProfileName = "organization-enabled"
 
-// ScopeKinds declares the scope kinds the startup composition must provide
-// before any module accepts work.
 func ScopeKinds() []string { return []string{"tenant", "org.enterprise", "org.organization"} }
 
-// Migrations adds the organization migration source to the deployment
-// ordering.
 func Migrations() (map[string]fs.FS, []migration.ModuleMigrations) {
 	return map[string]fs.FS{"organization": organization.Migrations()}, []migration.ModuleMigrations{{Module: "organization", Directory: "organization", DependsOn: []string{"scope", "tenant"}}}
 }
 
-// Seeds are explicit disposable development data, never production migrations.
 func Seed(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx, `
 INSERT INTO pangolin.resource_scopes(tenant_id,scope_kind,scope_id) VALUES
@@ -66,8 +55,6 @@ INSERT INTO pangolin_organization.owners(tenant_id,scope_kind,scope_id,principal
 	return err
 }
 
-// profileSchemas returns the bookstore baseline plus every published
-// organization event type.
 func profileSchemas() []distributed.Schema {
 	result := baseSchemas()
 	for _, name := range []string{"enterprise.created", "organization.created", "organization.membership.changed", "organization.membership.removed", "enterprise.role.changed", "organization.transferred", "scope.suspended", "scope.active", "scope.archived", "organization.provider.imported"} {
@@ -76,21 +63,7 @@ func profileSchemas() []distributed.Schema {
 	return result
 }
 
-// composeProfile exchanges the implementation of foundation-owned contracts:
-// the scope registry gains the organization scope provider, the idempotency
-// store authorizes replays against that same realized registry, and the
-// optional control-plane handler becomes the organization handler. The swap
-// is a ReplaceContract/Replace against the same identities Module
-// registered, so the contract owner and the resolution surface are unchanged.
 func composeProfile(b module.RootBuilder) error {
-	// ONE private singleton bundle composes the organization runtime: store,
-	// realized registry and idempotency store are built in a single factory,
-	// and the idempotency authorization callback closes over the registry
-	// field, which is fully initialized before the factory returns and keeps
-	// failing closed while nil. The bundle depends only on foundation
-	// resources — never on the Scopes or Idempotency contracts — so the
-	// constructor graph stays acyclic while the business store, every
-	// idempotency replay and the control plane resolve the same instances.
 	if err := module.Register(b.Services()).
 		Singleton(newOrganizationReader).
 		Singleton(newOrganizationRuntime).
@@ -101,9 +74,6 @@ func composeProfile(b module.RootBuilder) error {
 		Err(); err != nil {
 		return err
 	}
-	// The handler swap is a low-level provider replacement: the RootBuilder
-	// Replace path keeps the exact token identity and the export owner while
-	// moving the implementation source.
 	return b.Replace(di.Provider{Key: OptionalHandler, Lifetime: di.Singleton, DependsOn: []di.Token{module.Service[*organization.Store](), module.Contract[uow.UnitOfWorkManager](), Tenants, Validator, Scopes}, Factory: func(ctx context.Context, resolve di.Resolver) (any, di.Cleanup, error) {
 		handler, err := newOrganizationHandler(ctx, resolve)
 		if err != nil {
@@ -113,8 +83,6 @@ func composeProfile(b module.RootBuilder) error {
 	}}, "organization-enabled profile: organization control-plane handler under the foundation contract")
 }
 
-// organizationRuntime is the private atomic composition bundle of the
-// organization profile; nothing outside this package consumes the type.
 type organizationRuntime struct {
 	Store    *organization.Store
 	Registry *scope.Registry
@@ -123,8 +91,6 @@ type organizationRuntime struct {
 
 type organizationReader struct{ pool *pgxpool.Pool }
 
-// Existing deployments can keep the shared pool until they provision the
-// dedicated login. A configured reader never falls back on connection errors.
 func newOrganizationReader(ctx context.Context, shared AuthorityDB) (organizationReader, func(context.Context) error, error) {
 	dsn := os.Getenv("PANGOLIN_SCOPE_AUTHORITY_DSN")
 	if dsn == "" {
@@ -137,18 +103,14 @@ func newOrganizationReader(ctx context.Context, shared AuthorityDB) (organizatio
 	return organizationReader{pool}, func(context.Context) error { pool.Close(); return nil }, nil
 }
 
-// newOrganizationRuntime builds the whole organization runtime in one factory:
-// the store receives the local idempotency store, whose authorization callback
-// closes over the registry of this same bundle, so organization writes and
-// every replay check run against the exact registry the HTTP entry surface
-// binds and authorizes on.
-func newOrganizationRuntime(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, effects infrastructure.Effects) (*organizationRuntime, error) {
+func newOrganizationRuntime(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, effects EventEffects) (*organizationRuntime, error) {
 	rt := &organizationRuntime{}
-	var err error
+	store, authz, err := newPolicyStore()
+	if err != nil {
+		return nil, err
+	}
 	rt.Idem, err = newIdempotencyStore(func(c context.Context, operation string) error {
 		if rt.Registry == nil {
-			// Nil only before this factory finishes; no replay may be
-			// authorized from an uninitialized composition.
 			return scope.ErrDenied
 		}
 		return rt.Registry.Authorize(c, operation)
@@ -156,48 +118,53 @@ func newOrganizationRuntime(db AuthorityDB, reader organizationReader, units uow
 	if err != nil {
 		return nil, err
 	}
-	if rt.Store, err = newOrganizationStore(db, reader, units, rt.Idem, effects); err != nil {
+	if rt.Store, err = newOrganizationStore(db, reader, units, rt.Idem, effects, store, authz); err != nil {
 		return nil, err
 	}
 	provider, err := organization.NewProvider(rt.Store)
 	if err != nil {
 		return nil, err
 	}
-	if rt.Registry, err = scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: reader.pool}, Permission: permission}, provider); err != nil {
+	perm := func(ctx context.Context, b scope.ScopeBinding, action string) error {
+		return authz.AuthorizePrincipal(ctx, b.Ref, b.Principal, action)
+	}
+	if rt.Registry, err = scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: reader.pool}, Permission: perm}, provider); err != nil {
 		return nil, err
 	}
 	return rt, nil
 }
 
-// Projections keep every published service identity while moving the
-// implementation source to the private bundle: ordinary modules keep
-// injecting the exported foundation contracts exactly by type.
 func newOrganizationStoreProjection(rt *organizationRuntime) *organization.Store { return rt.Store }
 
 func newOrganizationScopesProjection(rt *organizationRuntime) *scope.Registry { return rt.Registry }
 
 func newOrganizationIdempotencyProjection(rt *organizationRuntime) *idempotency.Store { return rt.Idem }
 
-// newOrganizationStore is the organization write model over the authority
-// database with the organization permission and effect policies layered on
-// the baseline application policy; the runtime bundle factory calls it with
-// the local idempotency store.
-func newOrganizationStore(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, idem *idempotency.Store, effects infrastructure.Effects) (*organization.Store, error) {
-	return organization.NewStore(organization.StoreOptions{AuthorityPool: reader.pool, Manager: units, Identity: tenancy.Identity, Tenants: tenantpg.Authority{Pool: reader.pool}, Idempotency: idem, Permissions: organization.PermissionFunc(func(_ context.Context, s organization.Snapshot, action string) error {
-		if s.Principal.ID != "alice" {
-			return scope.ErrDenied
-		}
-		if s.Role == "tenant" {
-			switch action {
-			case "tenant.enterprise.create", "tenant.organization.create", "tenant.scope.recover":
-				return nil
+func orgOwnerPermissions() []string {
+	return []string{
+		"books.read",
+		"books.write",
+		"organization.create",
+		"organization.directory",
+		"tenant.enterprise.create",
+		"tenant.organization.create",
+		"tenant.scope.recover",
+	}
+}
+
+func newOrganizationStore(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, idem *idempotency.Store, effects EventEffects, store *policy.MemoryGrantStore, authz *policy.GrantAuthorizer) (*organization.Store, error) {
+	return organization.NewStore(organization.StoreOptions{AuthorityPool: reader.pool, Manager: units, Identity: tenancy.Identity, Tenants: tenantpg.Authority{Pool: reader.pool}, Idempotency: idem, Permissions: organization.PermissionFunc(func(ctx context.Context, s organization.Snapshot, action string) error {
+		target := s.Ref
+		if s.Role == "owner" && target.Kind != "tenant" {
+			if _, err := store.GetRole(ctx, target, "owner"); errors.Is(err, policy.ErrNotFound) {
+				_, _ = store.CreateRole(ctx, policy.Role{Scope: target, ID: "owner", Name: "owner"})
+				for _, code := range orgOwnerPermissions() {
+					_ = store.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderRole, ProviderKey: "owner", Permission: code, Decision: policy.Allow})
+				}
 			}
-			return scope.ErrDenied
+			_ = store.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: s.Principal, RoleID: "owner"})
 		}
-		if action == "books.read" || action == "books.write" || s.Role == "owner" {
-			return nil
-		}
-		return scope.ErrDenied
+		return authz.AuthorizePrincipal(ctx, target, s.Principal, action)
 	}), Effects: organization.EffectsFunc(func(c context.Context, v organization.Change) error {
 		operation, err := effects.Operation(c)
 		if err != nil {
@@ -214,8 +181,6 @@ func newOrganizationStore(db AuthorityDB, reader organizationReader, units uow.U
 	})})
 }
 
-// newOrganizationHandler builds the control-plane handler under the foundation
-// contracts: same authenticated pipeline, same tenant/scope headers.
 func newOrganizationHandler(ctx context.Context, resolve di.Resolver) (http.Handler, error) {
 	store, err := module.Resolve[*organization.Store](ctx, resolve)
 	if err != nil {

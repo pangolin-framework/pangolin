@@ -163,3 +163,14 @@ Generated pricing preset skeleton
 ## 下一步
 
 為新建立的業務模組產生資料庫遷移並執行健康檢查：前往 **[遷移與健檢：`pangolin migrate` 與 `pangolin doctor`](cli-migrate-doctor.md)**。
+
+
+---
+
+## `v0.10.0`：`--preset crud` 完整垂直切片
+
+自 `v0.10.0` 起，`pangolin module add <name> --preset crud --depends persistence,authorization` 已正式實作（上表舊版 `unsupported preset "crud"` 已由新實作取代），一次產生並註冊：
+
+- `module.go`（僅 `Export(contracts.Service)`）、`permissions.go`（`read`/`create`/`update`/`update.any`/`delete`/`delete.any` 並自動註冊進 `foundation`）、`contracts/contracts.go`、`domain/<name>.go`（含 `Audited` + `Versioned`）。
+- `infrastructure/repository.go`（方言中立 CRUD）、`application/service.go`（雙權限 `ResourcePolicy`，無 `isAdmin`）、`http/routes.go`（全部端點帶 `WithPermission` 與 `Idempotency-Key`）。
+- `migrations/<5000xxx>_<name>.sql`（無 `CHECK(scope_kind='tenant')`）、`module_test.go`（真實 SQLite `pangolintest` + `idempotency.Store` 驗證交易、租戶隔離與 `*.update.any`）。
