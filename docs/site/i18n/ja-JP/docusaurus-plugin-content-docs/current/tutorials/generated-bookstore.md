@@ -28,8 +28,8 @@ import TabItem from '@theme/TabItem';
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# ステップ 1：pangolin v0.9.2 CLI をインストール（導入済みなら省略可）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# ステップ 1：pangolin v0.10.0 CLI をインストール（導入済みなら省略可）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # ステップ 2：独立プロジェクト bookstore を生成
 pangolin new bookstore --template modular-monolith
@@ -43,8 +43,8 @@ go test ./...
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# ステップ 1：pangolin v0.9.2 CLI をインストール（導入済みなら省略可）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# ステップ 1：pangolin v0.10.0 CLI をインストール（導入済みなら省略可）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # ステップ 2：独立プロジェクト bookstore を生成
 pangolin new bookstore --template modular-monolith
@@ -57,9 +57,9 @@ go test ./...
 </TabItem>
 </Tabs>
 
-`Created bookstore profile tenant-only runtime 0.9.2` とテスト成功の出力が表示されるはずです。以降のコマンドはすべて自分の **`bookstore`** ディレクトリ内で実行します。
+`Created bookstore profile tenant-only runtime 0.10.0` とテスト成功の出力が表示されるはずです。以降のコマンドはすべて自分の **`bookstore`** ディレクトリ内で実行します。
 
-> **マネージド Runtime Bundle について**：`pangolin new` が生成するプロジェクトには、CLI と同バージョン（`0.9.2`）の `framework/` バンドルと `runtime-manifest.json` ハッシュマニフェストが同梱され、再現可能なオフラインビルドと整合性検証を保証します。将来のアップグレードには必ず [安全なアップグレードワークフロー](../reference/upgrading.md)（`pangolin upgrade`）を使用し、一部ファイルだけを手動で差し替えないでください。
+> **マネージド Runtime Bundle について**：`pangolin new` が生成するプロジェクトには、CLI と同バージョン（`0.10.0`）の `framework/` バンドルと `runtime-manifest.json` ハッシュマニフェストが同梱され、再現可能なオフラインビルドと整合性検証を保証します。将来のアップグレードには必ず [安全なアップグレードワークフロー](../reference/upgrading.md)（`pangolin upgrade`）を使用し、一部ファイルだけを手動で差し替えないでください。
 
 ---
 
@@ -260,7 +260,7 @@ go test ./...
 ### 生成プロジェクトの Root 組み立て構造を理解する（なぜ拡張しやすいのか？）
 - **`foundation` プラットフォームモジュール**：DB、UOW、Scope、Outbox、Idempotency などの基盤を一元所有し、公開契約を Export します。
 - **`--depends persistence,authorization`**：CLI がコンパイル時の型付き依存 `module.Of[foundation.Module]()` へ自動変換するため、サービスのコンストラクタ引数に `uow.UnitOfWorkManager` や `foundation.ScopeAccess` を書くだけで自動注入されます！
-- **`--preset service`**：`go test ./...` に通る `application` 契約／実装、`module.AddSingleton` と `module.Resolve[T]` を使ったモジュールワイヤリング、エラーパス、およびユニットテスト一式を生成します（`--preset` を省略すると最小雛形のみ生成；`--preset crud` は半端なコードを出さず明示的に非対応を返します）。
+- **`--preset service` / `--preset crud`**：`--preset service` は `go test ./...` に通る `application` 契約／実装とユニットテストを生成します。`v0.10.0` からは `--preset crud` で完全準拠の垂直スライス（二重権限 `ResourcePolicy`・マイグレーション・実 SQLite `pangolintest` テスト）も生成でき、`--preset` 省略時は最小雛形になります。
 - **`pangolin doctor` と `pangolin doctor --live`**：既定の `doctor` はオフライン静的検査（ファイル・manifest・`go build ./...`）のみを行い、DB / Migration / API は `SKIP` と表示します。環境を起動した後に **`pangolin doctor --live`** を実行すれば、Compose・DB 接続・Migration Ledger・`/livez` / `/readyz` を段階的に検証できます（DSN の機密情報は決して出力しません）。
 
 ---

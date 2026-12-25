@@ -9,7 +9,7 @@ description: 以員工 Alice（台北組織 Admin、高雄組織 Viewer）為實
 > **前置閱讀**　[AI 模型與工具治理](overview-and-tools.md) · [企業與組織治理](../security/organizations.md) · [SSO、擴充與排錯](../security/auth-modules/oidcserver/operations.md)
 
 :::tip[New in v0.9.0]
-`modules/mcp` 為獨立選用嵌套 Go 子模組，封裝 `github.com/modelcontextprotocol/go-sdk v1.9.1`，不新增根模組 `go.mod` 第三方套件（安裝指令：`go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.2`）。
+`modules/mcp` 為獨立選用嵌套 Go 子模組，封裝 `github.com/modelcontextprotocol/go-sdk v1.9.1`，不新增根模組 `go.mod` 第三方套件（安裝指令：`go get github.com/pangolin-framework/pangolin/modules/mcp@v0.10.0`）。
 :::
 
 假設員工 **Alice** 同時屬於兩個組織：在台北總部（`org-a`）是 **Admin**（可搜尋也可退款），在高雄分部（`org-b`）只是 **Viewer**（只能搜尋、不能退款）。

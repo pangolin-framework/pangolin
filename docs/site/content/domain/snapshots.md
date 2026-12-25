@@ -16,7 +16,7 @@ description: 用 Bookstore、SQLite 和 Local Event 觀察不可變快照與 Nes
 
 ## 執行兩個分支
 
-從 v0.9.2 倉庫根目錄建立 `playground/snapshot/main.go`。範例使用固定測試身分與單次操作專用的 Manager。SQLite 提供真實交易與儲存點，書籍狀態保存在 UOW 記憶體內。這裡不建立書籍資料表，也不需要 Broker。
+從 v0.10.0 倉庫根目錄建立 `playground/snapshot/main.go`。範例使用固定測試身分與單次操作專用的 Manager。SQLite 提供真實交易與儲存點，書籍狀態保存在 UOW 記憶體內。這裡不建立書籍資料表，也不需要 Broker。
 
 ```go
 package main

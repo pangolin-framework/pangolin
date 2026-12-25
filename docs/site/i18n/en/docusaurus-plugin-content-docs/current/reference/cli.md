@@ -6,20 +6,20 @@ description: How to install the pangolin CLI, working directory rules, subcomman
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.9.2`.
+> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.10.0`.
 
 ---
 
 ## 1. Install and Verify the `pangolin` CLI
 
-Install version `v0.9.2` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.9.2`:
+Install version `v0.10.0` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.10.0`:
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# Install the v0.9.2 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# Install the v0.10.0 CLI (ensure "$(go env GOPATH)\bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # Verify version and help output
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# Install the v0.9.2 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# Install the v0.10.0 CLI (ensure "$(go env GOPATH)/bin" is in your PATH)
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # Verify version and help output
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.9.2) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
+You can also download the prebuilt binary for your OS from [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.10.0) and place it on your `PATH`. To build from source instead, run `go install ./cmd/pangolin` from the `pangolin` repository root. All subpages below invoke `pangolin` directly.
 
 ---
 
@@ -62,9 +62,10 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 
 | Category | Core Commands | Detailed Guide |
 |---|---|---|
-| **Create Project** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [Creating a Project: `pangolin new`](cli-new.md) |
-| **Add Business Module** | `pangolin module add NAME [--depends ...] [--preset service]` | [Adding Modules: `pangolin module add`](cli-module.md) |
-| **Database Migrations** | `pangolin migrate create`, `pangolin migrate status`, `go run ./cmd/migrate` | [Database Migrations: `pangolin migrate`](cli-migrate-doctor.md) |
+| **Create Project** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced\|app_only]` | [Creating a Project: `pangolin new`](cli-new.md) |
+| **Add Business Module** | `pangolin module add NAME [--depends ...] [--preset service\|crud]` | [Adding Modules: `pangolin module add`](cli-module.md) |
+| **Database Migrations** | `pangolin migrate create`, `pangolin migrate status`, `pangolin migrate reconcile-rls --mode=enforced\|app_only`, `go run ./cmd/migrate` | [Database Migrations: `pangolin migrate`](cli-migrate-doctor.md) |
+| **Architecture Iron Cage Check** | `pangolin check [--json]` | [Architecture Guardrails & AI Anti-Patterns](archguard-and-anti-patterns.md) |
 | **Environment Diagnostics** | `pangolin doctor [--live]` | [Environment Diagnostics: `pangolin doctor`](cli-doctor.md) |
 | **Data Seeding** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [Data Seeding: `pangolin seed`](cli-seed.md) |
 | **Spec Export** | `pangolin generate openapi` | [Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md) |
@@ -81,7 +82,7 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 - **Argument position**: The positional `NAME` argument must appear **before** any flags; subsequent flags may be provided in any order.
 - **Project name** (`new NAME`): Must match `^[a-z][a-z0-9_-]{0,47}$` (starts with a lowercase letter, max 48 characters, only lowercase letters, digits, `_`, and `-`).
 - **Module and migration names** (`module add NAME`, `migrate create NAME`): Must match `^[a-z][a-z0-9_]{0,47}$` (starts with a lowercase letter, max 48 characters, only lowercase letters, digits, and `_`; all Go keywords and `main` are rejected).
-- **Strict argument validation**: Any unknown flag, extra positional argument, unknown preset, or `--preset crud` (explicitly unsupported) is rejected immediately without producing partial files.
+- **Strict argument validation**: Any unknown flag, extra positional argument, or unknown preset is rejected immediately without producing partial files (`--preset` supports `service` and `crud`).
 
 ### Atomic Writes and File Protection
 
@@ -106,6 +107,7 @@ The environment variables used by CLI-generated projects and development command
 | `PANGOLIN_DSN` | Generated API, `doctor --live` | None (required) | Least-privilege RLS-enforced application role (`pangolin_app`) DSN |
 | `PANGOLIN_AUTHORITY_DSN` | Generated API | None (required) | Worker connection for Tenant eligibility, events and inventory checks. |
 | `PANGOLIN_SCOPE_AUTHORITY_DSN` | Generated API | Optional | Organization metadata reader with `pangolin_scope_authority`. Defaults to `PANGOLIN_AUTHORITY_DSN` when unset. |
+| `PANGOLIN_POSTGRES_RLS_MODE` | Generated API, `cmd/migrate` | Optional (default `enforced`) | Overrides PostgreSQL RLS posture: `enforced` (`FORCE RLS` + three-role separation) or `app_only` (app-layer enforcement only, no `CREATEROLE`). |
 | `PANGOLIN_ISSUER` | Generated API, `devidp` | Compose default `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | Trusted JWT issuer |
 | `PANGOLIN_JWKS_URL` | Generated API | Compose default `http://idp:8080/jwks.json` | Public JWKS endpoint URL used to verify RS256 JWT signatures |
 | `PANGOLIN_LISTEN` | Generated API (native run) | `127.0.0.1:18081` (`0.0.0.0:8080` inside Compose) | HTTP server listen address |

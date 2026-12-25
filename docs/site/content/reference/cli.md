@@ -6,20 +6,20 @@ description: pangolin CLI 建置方式、工作目錄規則、子命令導航、
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.9.2`。
+> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.10.0`。
 
 ---
 
 ## 1. 安裝並驗證 `pangolin` CLI
 
-透過標準 `go install` 安裝 `v0.9.2` 版本的 `pangolin` CLI，並確認版本輸出為 `0.9.2`：
+透過標準 `go install` 安裝 `v0.10.0` 版本的 `pangolin` CLI，並確認版本輸出為 `0.10.0`：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 安裝 v0.9.2 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# 安裝 v0.10.0 CLI（請確認 "$(go env GOPATH)\bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 驗證版本與說明
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 安裝 v0.9.2 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# 安裝 v0.10.0 CLI（請確認 "$(go env GOPATH)/bin" 已加入 PATH）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 驗證版本與說明
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.9.2) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
+也可以直接從 [GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.10.0) 下載對應作業系統的預編譯執行檔並放入 `PATH`；若需要從原始碼自行建置，可在 `pangolin` 倉庫根目錄執行 `go install ./cmd/pangolin`。以下各子頁皆直接使用 `pangolin` 指令示範。
 
 ---
 
@@ -62,9 +62,10 @@ pangolin --help
 
 | 子命令分類 | 核心指令 | 詳細手冊 |
 |---|---|---|
-| **建立專案** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [建立專案：`pangolin new`](cli-new.md) |
-| **新增業務模組** | `pangolin module add NAME [--depends ...] [--preset service]` | [新增模組：`pangolin module add`](cli-module.md) |
-| **資料庫遷移** | `pangolin migrate create`、`pangolin migrate status`、`go run ./cmd/migrate` | [資料庫遷移：`pangolin migrate`](cli-migrate-doctor.md) |
+| **建立專案** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced\|app_only]` | [建立專案：`pangolin new`](cli-new.md) |
+| **新增業務模組** | `pangolin module add NAME [--depends ...] [--preset service\|crud]` | [新增模組：`pangolin module add`](cli-module.md) |
+| **資料庫遷移** | `pangolin migrate create`、`pangolin migrate status`、`pangolin migrate reconcile-rls --mode=enforced\|app_only`、`go run ./cmd/migrate` | [資料庫遷移：`pangolin migrate`](cli-migrate-doctor.md) |
+| **架構鐵籠檢查** | `pangolin check [--json]` | [架構護欄與 AI 反模式指南](archguard-and-anti-patterns.md) |
 | **環境健檢** | `pangolin doctor [--live]` | [環境健檢：`pangolin doctor`](cli-doctor.md) |
 | **資料種子** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [資料種子：`pangolin seed`](cli-seed.md) |
 | **規格輸出** | `pangolin generate openapi` | [規格輸出：`pangolin generate openapi`](cli-openapi-upgrade.md) |
@@ -81,7 +82,7 @@ pangolin --help
 - **參數位置**：名稱參數（`NAME`）必須放在 flags **之前**，後續 flags 可任意順序排列。
 - **專案名稱**（`new NAME`）：正則 `^[a-z][a-z0-9_-]{0,47}$`（以小寫英文字母開頭，最長 48 字元，僅允許小寫字母、數字、`_`、`-`）。
 - **模組與遷移名稱**（`module add NAME`、`migrate create NAME`）：正則 `^[a-z][a-z0-9_]{0,47}$`（以小寫英文字母開頭，最長 48 字元，僅允許小寫字母、數字與 `_`；同時拒絕所有 Go 語言保留字與 `main`）。
-- **嚴格參數驗證**：任何未知 flag、多餘位置參數、未知 preset 或 `--preset crud`（目前明示不支援）一律直接拒絕，不產生半成品檔案。
+- **嚴格參數驗證**：任何未知 flag、多餘位置參數或未知 preset 一律直接拒絕，不產生半成品檔案（`--preset` 支援 `service` 與 `crud`）。
 
 ### 原子寫入與檔案防護
 
@@ -106,6 +107,7 @@ CLI 生成專案與開發命令所使用的環境變數整理如下。**敏感�
 | `PANGOLIN_DSN` | 生成 API、`doctor --live` | 無（必填） | 受 RLS 保護的最小權限應用角色（`pangolin_app`）連線字串 |
 | `PANGOLIN_AUTHORITY_DSN` | 生成 API | 無（必填） | Tenant 資格、事件及使用狀況檢查的 Worker 連線 |
 | `PANGOLIN_SCOPE_AUTHORITY_DSN` | 生成 API | 選填 | 組織治理的唯讀 metadata login，加入 `pangolin_scope_authority`。未設定時沿用 `PANGOLIN_AUTHORITY_DSN` |
+| `PANGOLIN_POSTGRES_RLS_MODE` | 生成 API、`cmd/migrate` | 選填（預設 `enforced`） | 覆寫 PostgreSQL RLS 模式：`enforced`（強制 `FORCE RLS` 與三角色分離）或 `app_only`（僅應用層強制隔離，免 `CREATEROLE`） |
 | `PANGOLIN_ISSUER` | 生成 API、`devidp` | Compose 預設 `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | 可信 JWT issuer |
 | `PANGOLIN_JWKS_URL` | 生成 API | Compose 預設 `http://idp:8080/jwks.json` | 驗證 JWT RS256 簽章用的公鑰 JWKS 位址 |
 | `PANGOLIN_LISTEN` | 生成 API（原生執行） | `127.0.0.1:18081`（Compose 容器內為 `0.0.0.0:8080`） | HTTP 伺服器監聽位址 |

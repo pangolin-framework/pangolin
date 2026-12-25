@@ -16,14 +16,14 @@ import TabItem from '@theme/TabItem';
 ## 1. 語法與旗標說明
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud]
 ```
 
 | 參數／旗標 | 必填 | 預設值 | 說明 |
 |---|---|---|---|
 | `NAME` | 是（須在 flags 之前） | 無 | 模組套件名稱。須符合 `^[a-z][a-z0-9_]{0,47}$`，不可為 Go 保留字或 `main`，亦不可與既有模組重名 |
 | `--depends` | 否 | 空 | 以逗號分隔的模組相依清單（例如 `persistence,authorization`、`organization`、`realtime` 或其他已註冊的使用者模組） |
-| `--preset` | 否 | 空（精簡骨架） | 傳入 `service` 可生成完整可編譯且含單元測試的垂直切片；`crud` 目前明示拒絕 |
+| `--preset` | 否 | 空（精簡骨架） | 傳入 `service` 生成精簡應用服務垂直切片，或傳入 `crud` 生成完整合規 CRUD 垂直切片（含權限、雙權限 `ResourcePolicy`、遷移與真實 SQLite 測試）；未知 preset 一律拒絕 |
 
 ---
 
@@ -36,15 +36,9 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 | **建構子注入與政策** | 留待自行實作 | 產生 `application.Contract` 公開介面與 `application.Service`，建構子型別化注入 `uow.UnitOfWorkManager` 與 `foundation.ScopeAccess`，並示範以 `frameworkapplication.QueryResult` 開啟唯讀政策及處理 `ErrUnavailable` |
 | **開箱測試** | 專案可編譯 | 內附 `TestServiceStatus`（正常路徑、context 取消、未初始化依賴三條測試），`go test ./...` 立即全綠 |
 
-### 為何刻意拒絕 `--preset crud`？
+### `--preset crud`（自 `v0.10.0` 起支援）
 
-若傳入 `--preset crud`，CLI 會直接回報：
-
-```text
-unsupported preset "crud": only "service" is supported; no files changed
-```
-
-設計原因很明確：真實的多租戶與 ScopeAware 系統中，每個業務資料表都有各自的 owner 邊界、唯一鍵、RLS Policy、樂觀鎖、冪等策略與 Audit 要求。硬套通用 CRUD 程式碼產生器只會產出無法直接上線、甚至暗藏權限破口的半成品。`--preset service` 專注提供乾淨、符合 panGOlin 契約與測試規範的垂直切片起點，讓你安全地往下長出業務邏輯。
+傳入 `--preset crud --depends persistence,authorization` 可一次產生完整合規且不含 `isAdmin` 繞過或硬寫 `CHECK(scope_kind='tenant')` 的 CRUD 垂直切片，詳細產出見下方「`v0.10.0`：`--preset crud` 完整垂直切片」段落；若傳入未知 preset（例如 `--preset unknown`），CLI 會立即拒絕且不改動任何檔案。
 
 ---
 
@@ -158,7 +152,7 @@ Generated pricing preset skeleton
 | `dependency path <name> -> <dep>: missing module; valid candidates: ...` | 指定的相依模組尚未註冊，或目前 Profile 未啟用該能力（例如 `tenant-only` 下寫 `organization`） | 依錯誤訊息列出的 `valid candidates` 修正 `--depends` |
 | `module registry was edited; existing files preserved` | `modules/registry.go` 與 `pangolin.json` 推算出的內容不一致（被手動改動） | 還原 `modules/registry.go` 為 CLI 產生格式，或選擇自行手工維護模組接線 |
 | `module generation already in progress; project files preserved` | 專案根目錄存在 `.pangolin-module.lock` 併發鎖 | 等待另一個 CLI 指令完成；若確認前次程序異常中止，手動檢查後刪除殘留鎖檔 |
-| `unsupported preset "crud": only "service" is supported; no files changed` | 傳入了不支援的 preset 值 | 改用 `--preset service` 或省略 `--preset` |
+| `unsupported preset "<name>": only "service" or "crud" is supported; no files changed` | 傳入了不支援的未知 preset 值 | 改用 `--preset service`、`--preset crud` 或省略 `--preset` |
 
 ## 下一步
 
@@ -169,7 +163,7 @@ Generated pricing preset skeleton
 
 ## `v0.10.0`：`--preset crud` 完整垂直切片
 
-自 `v0.10.0` 起，`pangolin module add <name> --preset crud --depends persistence,authorization` 已正式實作（上表舊版 `unsupported preset "crud"` 已由新實作取代），一次產生並註冊：
+自 `v0.10.0` 起，`pangolin module add <name> --preset crud --depends persistence,authorization` 已正式實作，一次產生並註冊：
 
 - `module.go`（僅 `Export(contracts.Service)`）、`permissions.go`（`read`/`create`/`update`/`update.any`/`delete`/`delete.any` 並自動註冊進 `foundation`）、`contracts/contracts.go`、`domain/<name>.go`（含 `Audited` + `Versioned`）。
 - `infrastructure/repository.go`（方言中立 CRUD）、`application/service.go`（雙權限 `ResourcePolicy`，無 `isAdmin`）、`http/routes.go`（全部端點帶 `WithPermission` 與 `Idempotency-Key`）。

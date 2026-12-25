@@ -35,7 +35,7 @@ go 1.27
 
 require (
 	github.com/gin-gonic/gin v1.10.0
-	github.com/pangolin-framework/pangolin v0.10.0-dev
+	github.com/pangolin-framework/pangolin v0.10.0
 	gorm.io/gorm v1.25.0
 )
 `)

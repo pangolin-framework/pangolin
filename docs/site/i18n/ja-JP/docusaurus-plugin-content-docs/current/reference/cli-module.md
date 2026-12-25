@@ -16,14 +16,14 @@ import TabItem from '@theme/TabItem';
 ## 1. 構文とフラグ一覧
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud]
 ```
 
 | 引数／フラグ | 必須 | デフォルト値 | 説明 |
 |---|---|---|---|
 | `NAME` | はい（flags より前に指定） | なし | モジュールのパッケージ名。`^[a-z][a-z0-9_]{0,47}$` に一致し、Go 予約語・`main`・既存モジュール名と重複しないこと |
 | `--depends` | いいえ | 空 | カンマ区切りの依存モジュール一覧（例：`persistence,authorization`、`organization`、`realtime`、または登録済みの他ユーザーモジュール） |
-| `--preset` | いいえ | 空（最小スケルトン） | `service` を指定すると単体テスト付きのコンパイル可能な垂直スライスを生成します。`crud` は明示的に拒否されます |
+| `--preset` | いいえ | 空（最小スケルトン） | `service` でサービス垂直スライス、`crud` で権限・二重権限 `ResourcePolicy`・マイグレーション・実 SQLite テスト付きの完全準拠 CRUD 垂直スライスを生成します。未知の preset は拒否されます |
 
 ---
 
@@ -36,15 +36,9 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 | **コンストラクタ注入とポリシー** | 独自に実装 | 公開インターフェース `application.Contract` と `application.Service` を生成し、`uow.UnitOfWorkManager` と `foundation.ScopeAccess` を型付きコンストラクタで注入、`frameworkapplication.QueryResult` による読み取り専用ポリシーと `ErrUnavailable` 処理を例示 |
 | **初期テスト** | プロジェクトがコンパイル可能 | `TestServiceStatus`（正常系・context キャンセル・未初期化依存の 3 ケース）を同梱し、`go test ./...` が即座にパス |
 
-### なぜ `--preset crud` を意図的に拒否するのか？
+### `--preset crud`（`v0.10.0` から対応）
 
-`--preset crud` を指定すると、CLI は次のエラーを返して拒否します。
-
-```text
-unsupported preset "crud": only "service" is supported; no files changed
-```
-
-設計理由は明確です。実際のマルチテナントおよび ScopeAware システムでは、業務テーブルごとに固有の owner 境界、一意制約、RLS ポリシー、楽観ロック、冪等性戦略、Audit 要件が異なります。汎用的な CRUD ジェネレーターを無理に適用すると、そのまま本番投入できないばかりか認可の抜け穴を潜ませた半端なコードしか生み出せません。`--preset service` は、panGOlin の契約とテスト規約に沿ったクリーンな垂直スライスの出発点を提供し、安全に業務ロジックを育てられるようにしています。
+`--preset crud --depends persistence,authorization` を指定すると、`isAdmin` バイパスや固定 `CHECK(scope_kind='tenant')` を含まない完全準拠 CRUD 垂直スライスを生成します（詳細は下部を参照）。未知の preset（例：`--preset unknown`）はファイルを変更せず即座に拒否されます。
 
 ---
 
@@ -158,7 +152,7 @@ Generated pricing preset skeleton
 | `dependency path <name> -> <dep>: missing module; valid candidates: ...` | 指定した依存モジュールが未登録、または現在のプロファイルで未有効（例：`tenant-only` で `organization` を指定） | エラーメッセージ内の `valid candidates` に従って `--depends` を修正してください |
 | `module registry was edited; existing files preserved` | `modules/registry.go` と `pangolin.json` から算出される内容が一致しない（手動編集された） | `modules/registry.go` を CLI 生成形式に戻すか、手動でのモジュール配線管理を選択してください |
 | `module generation already in progress; project files preserved` | プロジェクトルートに `.pangolin-module.lock` ロックファイルが存在する | 他の CLI コマンドの完了を待ってください。前回プロセスが異常終了したことが確実な場合は確認後に残存ロックファイルを削除してください |
-| `unsupported preset "crud": only "service" is supported; no files changed` | 非対応の preset 値が指定された | `--preset service` を使用するか、`--preset` を省略してください |
+| `unsupported preset "<name>": only "service" or "crud" is supported; no files changed` | 未知の非対応 preset 値が指定された | `--preset service`、`--preset crud` を使用するか、`--preset` を省略してください |
 
 ## 次のステップ
 

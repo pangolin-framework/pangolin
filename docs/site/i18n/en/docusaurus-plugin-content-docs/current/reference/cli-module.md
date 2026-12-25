@@ -16,14 +16,14 @@ import TabItem from '@theme/TabItem';
 ## 1. Syntax and Flags
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud]
 ```
 
 | Argument / Flag | Required | Default | Description |
 |---|---|---|---|
 | `NAME` | Yes (must precede flags) | None | Module package name. Must match `^[a-z][a-z0-9_]{0,47}$`, cannot be a Go keyword or `main`, and cannot duplicate an existing module |
 | `--depends` | No | Empty | Comma-separated list of module dependencies (e.g., `persistence,authorization`, `organization`, `realtime`, or another registered user module) |
-| `--preset` | No | Empty (minimal skeleton) | Pass `service` to generate a complete, compilable vertical slice with unit tests; `crud` is explicitly rejected |
+| `--preset` | No | Empty (minimal skeleton) | Pass `service` for a service vertical slice or `crud` for a full compliant CRUD vertical slice (permissions, dual-permission `ResourcePolicy`, migration, and real SQLite test); unknown presets are rejected |
 
 ---
 
@@ -36,15 +36,9 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 | **Constructor Injection & Policy** | Left for manual implementation | Generates public `application.Contract` and `application.Service` with typed constructor injection of `uow.UnitOfWorkManager` and `foundation.ScopeAccess`, demonstrating read-only `frameworkapplication.QueryResult` and `ErrUnavailable` handling |
 | **Out-of-the-Box Tests** | Project compiles | Includes `TestServiceStatus` (happy path, canceled context, and uninitialized dependency cases), so `go test ./...` passes immediately |
 
-### Why Is `--preset crud` Intentionally Rejected?
+### `--preset crud` (Supported Since `v0.10.0`)
 
-Passing `--preset crud` causes the CLI to fail immediately with:
-
-```text
-unsupported preset "crud": only "service" is supported; no files changed
-```
-
-The design rationale is deliberate: in real multi-tenant and ScopeAware systems, every business table has distinct owner boundaries, unique keys, RLS policies, optimistic locking, idempotency rules, and audit requirements. A generic CRUD code generator only produces half-baked scaffolding that cannot ship safely and often hides authorization gaps. `--preset service` focuses on giving you a clean vertical-slice starting point aligned with panGOlin's contracts and test conventions so you can safely grow real domain logic from it.
+Passing `--preset crud --depends persistence,authorization` generates a compliant CRUD vertical slice without `isAdmin` bypasses or hardcoded `CHECK(scope_kind='tenant')` constraints (see details below). Unknown presets (such as `--preset unknown`) are rejected immediately without modifying any files.
 
 ---
 
@@ -158,7 +152,7 @@ Running `go test ./...` afterward should pass completely.
 | `dependency path <name> -> <dep>: missing module; valid candidates: ...` | The requested dependency is not registered yet or is unavailable in the active profile (e.g., `organization` under `tenant-only`) | Update `--depends` using the `valid candidates` listed in the error |
 | `module registry was edited; existing files preserved` | `modules/registry.go` differs from what `pangolin.json` produces (manually edited) | Restore `modules/registry.go` to the CLI-generated format, or continue maintaining module wiring manually |
 | `module generation already in progress; project files preserved` | The `.pangolin-module.lock` concurrency lock file exists in the project root | Wait for the other CLI command to finish; if an earlier run crashed, inspect and remove the stale lock file manually |
-| `unsupported preset "crud": only "service" is supported; no files changed` | Unsupported preset value was supplied | Use `--preset service` or omit `--preset` |
+| `unsupported preset "<name>": only "service" or "crud" is supported; no files changed` | Unsupported unknown preset value was supplied | Use `--preset service`, `--preset crud`, or omit `--preset` |
 
 ## Next Step
 
@@ -169,7 +163,7 @@ Create database migrations for your new business module and run health checks: p
 
 ## `v0.10.0`: `--preset crud` Full Vertical Slice
 
-Starting in `v0.10.0`, `pangolin module add <name> --preset crud --depends persistence,authorization` is implemented (superseding the earlier unsupported-preset note above):
+Starting in `v0.10.0`, `pangolin module add <name> --preset crud --depends persistence,authorization` is implemented:
 
 - Generates `module.go` (exporting only `contracts.Service`), `permissions.go` (`read`/`create`/`update`/`update.any`/`delete`/`delete.any` auto-registered in `foundation`), `contracts/contracts.go`, and `domain/<name>.go` (`Audited` + `Versioned`).
 - Generates dialect-neutral `infrastructure/repository.go`, `application/service.go` (dual-permission `ResourcePolicy`, no `isAdmin`), and `http/routes.go` (`WithPermission` + `Idempotency-Key`).

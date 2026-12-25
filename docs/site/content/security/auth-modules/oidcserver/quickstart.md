@@ -5,7 +5,7 @@ description: 從 SQLite 和 HTTPS 開始，註冊報表系統，確認同意、�
 ---
 
 :::tip[New in v0.9.0]
-本篇對應 **v0.9.2**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2` 安裝。
+本篇對應 **v0.10.0**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.10.0` 安裝。
 :::
 
 用兩個終端機分別扮演登入服務和報表系統。兩邊都從 **panGOlin 倉庫根目錄** 開始，需要 Go 1.27、OpenSSL 和 curl。範例自帶 SQLite，無須 Docker、外部 IdP 或前端專案。

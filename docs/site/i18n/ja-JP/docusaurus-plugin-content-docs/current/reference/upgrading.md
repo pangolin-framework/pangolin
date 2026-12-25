@@ -9,7 +9,29 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.9.2** 正式リリースに対応しています（公開済みの `v0.9.1`・`v0.8.5`・`v0.8.3`・`v0.8.2`・`v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置き換えられました）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは **panGOlin v0.10.0** 正式リリースに対応しています（公開済みの `v0.9.2`・`v0.9.1`・`v0.8.5`・`v0.8.3`・`v0.8.2`・`v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置き換えられました）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+
+---
+
+## `v0.9.2` から `v0.10.0` へのアップグレード（AI 鉄籠・Scope DAG SPI・PG RLS 2 モード・`pangolintest`・ネットワーク境界）
+
+:::tip[New in v0.10.0]
+`v0.10.0` は `v0.9.2` の `modules/pubkeyauth` 修正をすべて包含し、AI 迂回防止と Permission 認可の鉄籠（`tools/archguard` + `pangolin check` + `--preset crud` + `modules/books/`）、カスタム／並列 Scope 階層コア SPI、PostgreSQL RLS 2 モード（`enforced | app_only` + `reconcile-rls`）、公開テストハーネス `pangolintest`、任意の `kernel/uid`、CORS／CSRF／全モード API バージョニング／SSE／ストリーミング、`platform/httpclient`・RFC 8693 トークン交換、および 3 言語《機能・パッケージ選定ガイド》を提供します。**ルート `go.mod` への新規サードパーティ依存なし・履歴 `.sql` 変更なし・新規 DB マイグレーションなし。**
+:::
+
+1. **ルートおよび使用中のオプションサブモジュールを更新**:
+   ```sh
+   go get github.com/pangolin-framework/pangolin@v0.10.0
+   # オプションサブモジュール（同一 v0.10.0 タグ）:
+   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
+   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
+   ```
+2. **CLI 生成プロジェクト**: `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0` を導入し、プロジェクトルートで [ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください（`upgrade runtime` 時に `AGENTS.md`・`CLAUDE.md`・`.github/copilot-instructions.md`・`.cursor/rules/pangolin.mdc` の 4 種の AI ルールが同期更新されます）。
+3. **設定・挙動の確認**:
+   - 既存 PostgreSQL 環境は既定で `database.postgres.rls_mode = enforced`（`FORCE RLS` + 3 ロール分離）を維持します。単一 Owner マネージド PG や段階移行時のみ `PANGOLIN_POSTGRES_RLS_MODE=app_only` を明示指定してください。
+   - `pangolin module add <name> --preset crud --depends persistence,authorization` が実装されました。`--preset crud` の失敗を検証していた既存テストは未知の preset（例: `--preset unknown`）へ更新してください。
+   - 新規雛形は `modules/books/` に配置され、`CHECK(scope_kind='tenant')` は撤去されています。
+   - 詳細: [v0.10.0 リリースノート](https://github.com/pangolin-framework/pangolin/blob/v0.10.0/docs/release-notes/0.10.0.md)。
 
 ---
 
@@ -19,14 +41,8 @@ import TabItem from '@theme/TabItem';
 `v0.9.2` は `main` 向けのセキュリティパッチであり、停止・非アクティブアカウントが `modules/pubkeyauth` のデバイス鍵で認証通過・チャレンジ発行・登録／ローテーション完了を行えてしまう不具合を修正します（`v0.6.0` で非推奨化された `modules/deviceauth` は対象外）。**新規 DB マイグレーションなし・新規サードパーティ依存なし。**
 :::
 
-1. **ルートおよび使用中のオプションサブモジュールを更新**:
-   ```sh
-   go get github.com/pangolin-framework/pangolin@v0.9.2
-   # オプションサブモジュール（同一 v0.9.2 タグ）:
-   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
-   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
-   ```
-2. **CLI 生成プロジェクト**: `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2` を導入し、[ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください。
+1. **ルートおよび使用中のオプションサブモジュールを更新**: 上記「`v0.9.2` から `v0.10.0` へのアップグレード」の手順に従い、最新の `v0.10.0` パッケージおよび CLI を導入してください。
+2. **CLI 生成プロジェクト**: 上記の `v0.10.0` CLI を使用して [ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください。
 3. **設定変更（`modules/pubkeyauth` fail-closed 必須化）**:
    - `pubkeyauth.Config.Accounts`（`pubkeyauth.AccountChecker`）が**既定で必須**となりました。未指定または typed-nil の場合、`NewService` は `ErrAccountCheckerRequired` を返します。
    - `*modules/identity.Service` は `CheckAccountActive(ctx, tenantID, accountID) error` をそのまま満たすため、ラッパーやモジュール間 import なしで `Accounts: idSvc` を渡せます。任意で `Membership: scopeRegistry` を指定すると `Key.Scope` 所属も再検証します。
@@ -53,7 +69,7 @@ import TabItem from '@theme/TabItem';
 `v0.9.1` は `v0.9.0` を正式に置き換えます（`design/` 配下 2 ファイルに含まれていた読点 `、` により `go get @v0.9.0` のモジュール zip 生成が失敗した問題を修正し、ルートおよび全 8 公開サブモジュールで `retract v0.9.0` を宣言するとともに、CI・pre-push・リリースワークフローに実際の `go get` 検証ゲートを追加しました）。`v0.9` 世代の全機能として、Nested UOW と不変 `domain.ValueObject`（ADR22）、オプションのヘッドレス `modules/oidcserver` サブモジュール（ADR23）、オプションの `kernel/options` と HTTP ミドルウェア組み立て（ADR24）、オプションの MVC／Pages／静的ファイル／分離テンプレート／Web リソース（ADR25）、4 層分離 AI Agent／ツール／Workspace／マルチ組織単一インストール MCP（ADR26）、`persistence/ent` サブモジュールおよび下流導入強化を提供します。ルート `go.mod` への新規サードパーティパッケージ追加はゼロ（既存の `filippo.io/edwards25519 v1.2.0` を indirect から直接依存へ昇格）で、既存の 15 モジュールに強制移行はありません。
 :::
 
-1. **ルートおよび使用中のオプションサブモジュールを更新**: 上記「`v0.9.1` から `v0.9.2` へのアップグレード」の手順に従い、最新の `v0.9.2` パッケージおよび CLI を導入してください（取り下げ済みの `v0.9.0` は使用しないでください）。
+1. **ルートおよび使用中のオプションサブモジュールを更新**: 上記「`v0.9.2` から `v0.10.0` へのアップグレード」の手順に従い、最新の `v0.10.0` パッケージおよび CLI を導入してください（取り下げ済みの `v0.9.0` は使用しないでください）。
 2. **追加型 3 エンジンマイグレーション**（該当モジュールを有効化する場合のみ適用）:
    - `4930002_identity_username_policy.sql`（`modules/identity/database`；`CaseSensitiveUsername` の既定値は `false`、有効化前にオフライン照合を実施）
    - `4940001_oidc_records.sql`（`modules/oidcserver/database`、オプション）
@@ -107,7 +123,7 @@ Go モジュールを更新するか、v0.8.5 の CLI で[同梱ランタイム�
 |---|---|---|
 | **Identity セッションのアイドルタイムアウトと更新タイミング**（`modules/identity`、`modules/identity/database`） | `isSessionIdleExpired` を排他期限（`now >= LastSeenAt + IdleTimeout`、絶対期限 `ExpiresAt` と統一）へ厳格化；`VerifySession`・`checkTokenAccountStatus`・`Refresh` に事前／更新前 `ctx.Err()` と所有者チェックを追加し、全検証（Refresh 時の Access Token 発行含む）通過後のみ `Store.TouchSession` を呼び出すよう修正 | DB マイグレーション不要；ちょうど `LastSeenAt + IdleTimeout` に到達したリクエストはタイムアウト判定になります。`VerifySession` 後に独自の拒否チェックを行う呼び出し側は、`ReadWrite` UOW 内で拒否時にロールバックするか、`ReadOnly` UOW 内で検証してください |
 | **OIDC `IssuerURL` 末尾スラッシュの厳密保持**（`modules/identity/oidc`） | `normalizeAndSealProvider` で前後空白のみトリムし `IssuerURL` の末尾 `/` をそのまま保存；`HandleCallback` と `validateTicketAgainstProvider` も末尾 `/` を落とさず厳密一致で検証（Auth0・Entra ID・Keycloak など末尾 `/` 付き発行者に準拠） | DB マイグレーション不要；ディスカバリ文書の `issuer` に末尾 `/` が含まれる場合はそのまま `ProviderConfig.IssuerURL` に設定してください。末尾 `/` のない既存設定への影響はありません |
-| **CLI 雛形 `README.md` と 3 言語ドキュメント同期**（`internal/scaffold`、`docs/site`） | `pangolin new` が生成する `README.md` の固定 `0.1.0` を `{{VERSION}}` 動的展開へ修正；3 言語の `v0.8` 強化解説および独立サブモジュール導入手順を同期 | `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2` で CLI を更新すると反映されます |
+| **CLI 雛形 `README.md` と 3 言語ドキュメント同期**（`internal/scaffold`、`docs/site`） | `pangolin new` が生成する `README.md` の固定 `0.1.0` を `{{VERSION}}` 動的展開へ修正；3 言語の `v0.8` 強化解説および独立サブモジュール導入手順を同期 | `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0` で CLI を更新すると反映されます |
 
 ---
 
@@ -227,8 +243,8 @@ Go モジュールを更新するか、v0.8.5 の CLI で[同梱ランタイム�
 
 ## 1. 依存関係を安定して固定する方法
 
-- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.9.2` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
-- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
+- **標準 Go プロジェクト**: `go get github.com/pangolin-framework/pangolin@v0.10.0` で `go.mod` に具体的なリリースタグを固定し、`go.mod` と `go.sum` の両方をバージョン管理に含めることで、チーム全体と CI で完全に同一の依存バージョンを再現できます。
+- **CLI 生成プロジェクト**: インストール済みの `pangolin` CLI（`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0`）、同梱 `framework/`、および `runtime-manifest.json` を同じバージョンに保ち、アップグレード時は必ずターゲットバージョンの `pangolin upgrade` を使用して 3-way 差分比較とハッシュ検証を実行してください。
 
 ---
 

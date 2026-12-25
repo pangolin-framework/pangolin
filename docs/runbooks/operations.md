@@ -46,7 +46,7 @@ Readiness 先撤回，再停止 HTTP 接入與 Worker 認領；Drain 已接入�
 
 ## Nested 訂單未能提交時的對帳
 
-適用於 v0.9.2。先停止對受影響操作的自動重送，記下根與相關交易各自的 operationId、transactionCode、outcome 及追蹤識別。不要在日誌記錄完整事件、付款資料或冪等鍵。
+適用於 v0.10.0。先停止對受影響操作的自動重送，記下根與相關交易各自的 operationId、transactionCode、outcome 及追蹤識別。不要在日誌記錄完整事件、付款資料或冪等鍵。
 
 | 觀察結果 | 處理 |
 |---|---|

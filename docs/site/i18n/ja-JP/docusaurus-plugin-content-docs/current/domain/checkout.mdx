@@ -35,9 +35,9 @@ import moduleTests from '../_snippets/checkout-bootstrap-module_test.go';
 
 ## 実行して保存結果を確認する
 
-**v0.9.2 のソース**とプロジェクト指定の Go 1.27.4 を使い、リポジトリ直下から実行します。サンプルのモジュールは `replace` でローカルのフレームワークを参照します。起動のたびに SQLite のメモリ内データベースを作成するため、Docker や外部サービスは不要です。
+**v0.10.0 のソース**とプロジェクト指定の Go 1.27.4 を使い、リポジトリ直下から実行します。サンプルのモジュールは `replace` でローカルのフレームワークを参照します。起動のたびに SQLite のメモリ内データベースを作成するため、Docker や外部サービスは不要です。
 
-リポジトリ直下の `VERSION` が `0.9.2` で、`examples/basics/checkout/main.go` があることを確認してください。これ以前のリリースにはこの例が含まれていません。`examples/basics/go.mod` の `replace github.com/pangolin-framework/pangolin => ../..` がローカルのリポジトリソースを参照します。
+リポジトリ直下の `VERSION` が `0.10.0` で、`examples/basics/checkout/main.go` があることを確認してください。これ以前のリリースにはこの例が含まれていません。`examples/basics/go.mod` の `replace github.com/pangolin-framework/pangolin => ../..` がローカルのリポジトリソースを参照します。
 
 既定モードでは一時的なローカル HTTP サーバーを起動します。クライアントは 3 回の POST のたびに GET で結果を照会します。表示後にサーバーは自動停止します。
 

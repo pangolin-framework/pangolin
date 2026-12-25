@@ -14,7 +14,7 @@ description: 建立不可變金額、定義比較語意、產生版本化事件�
 
 ## 建立一個可驗證的金額
 
-在 v0.9.2 倉庫根目錄建立 `model/money.go`。第一個欄位直接嵌入 `domain.ValueObject`，其他欄位保持私有。建構時驗證每個實例，讓零元有效並拒絕空幣別。
+在 v0.10.0 倉庫根目錄建立 `model/money.go`。第一個欄位直接嵌入 `domain.ValueObject`，其他欄位保持私有。建構時驗證每個實例，讓零元有效並拒絕空幣別。
 
 ```go
 package example
@@ -48,7 +48,7 @@ func (m Money) Cents() int64 { return m.cents }
 
 ## 產生並檢查兩版格式
 
-從 v0.9.2 倉庫根目錄執行。第一行寫入 `model/zz_pangolin_vo.gen.go`，第二行只檢查檔案是否缺漏或過期。若已安裝同版本 CLI，可用 `pangolin` 取代 `go run ./cmd/pangolin`。
+從 v0.10.0 倉庫根目錄執行。第一行寫入 `model/zz_pangolin_vo.gen.go`，第二行只檢查檔案是否缺漏或過期。若已安裝同版本 CLI，可用 `pangolin` 取代 `go run ./cmd/pangolin`。
 
 ```sh
 go run ./cmd/pangolin vo -dir ./model -versions 2

@@ -49,7 +49,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   8. 用 CLI 生成獨立專案 ──▶ 9. 依需求深入資料存取、多租戶、可靠事件與背景工作
 ```
 
-1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.9.2` 套件。
+1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.10.0` 套件。
 2. **[第一個應用](getting-started/quickstart.mdx)**：寫出第一個模組並透過 `app.Run` 啟動與優雅停機。
 3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。從 v0.9.0 起，也可從[實體](domain/entity.md)與[值物件](domain/value-objects.md)開始，再看[聚合根](domain/aggregate-root.md)如何維護規則、[領域服務](domain/domain-service.md)如何計算折扣、[儲存庫](domain/repository.md)如何保存訂單，以及[領域事件](domain/domain-event.md)如何傳遞結果。最後用[書店結帳實戰](domain/checkout.mdx)把六個概念串成 HTTP API。
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
@@ -64,9 +64,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 本版本（v0.9.2）支援現況
+## 本版本（v0.10.0）支援現況
 
-本文件對應 **panGOlin Framework v0.9.2** 正式版本（已發布版本 `v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.9.1`**／**`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本完整取代）。
+本文件對應 **panGOlin Framework v0.10.0** 正式版本（已發布版本 `v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.9.2`**／**`v0.9.1`**／**`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本完整取代）。
 
 - **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
 - **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。
@@ -84,6 +84,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 - **v0.9.0 新增能力**：交付[巢狀工作單元與不可變 Value Object（ADR22）](data/value-objects.md)、[選配 Headless OIDC Server 子模組（`modules/oidcserver`，`4940001`）](security/auth-modules/oidcserver.md)、[選配 `kernel/options` 與 `transport/http.Application` Middleware 組裝（ADR24）](security/http-middleware.md)、[選配 MVC／Pages／靜態檔／隔離模板與模組 Web 資源（ADR25）](security/web-resources-mvc-pages.md)、[四層隔離 AI Agent／工具治理／Workspace／多組織 MCP 堆疊（`4950001`–`4950003`）](ai/index.md)、`persistence/ent` 子模組，以及 `modules/identity` 大小寫使用者名稱政策（`4930002`）、原子登入 Session／Refresh、`modules/accountimport`、委託 API Key 天花板稽核與 HTTP Quiesce 503／`BeforeCancel` 優雅停機。
 - **v0.9.1 模組安裝修補與真實 `go get` CI Gate（取代並 `retract v0.9.0`）**：重新命名 `design/` 兩份含頓號（`、`）之規劃書以修復 `go get @v0.9.0` 建立模組 zip 失敗的問題、於根模組與全部 8 個可發布子模組宣告 `retract v0.9.0`，並在 CI／Pre-Push／Release 流程加入真實 `go get` 端對端模組下載與套件解析驗證（零新依賴、零新資料庫遷移；見[升級指南](reference/upgrading.md)）。
 - **v0.9.2 公鑰認證擁有者帳號即時活性修補（零新依賴、零新遷移）**：修復已停權／非啟用帳號仍能透過 `modules/pubkeyauth` 裝置公鑰通過驗證或發起挑戰／註冊／輪換的缺陷（不含已作廢之 `modules/deviceauth`）。`Config.Accounts` 改為預設 fail-closed 必填（`*identity.Service` 可直接傳入，另提供選配 `Config.Membership` 與顯式退回 `WithoutAccountCheck()`），並新增 `RevokeOwnerKeys` 與收緊 `authorizeUserScope`；詳見[公鑰認證文件](security/auth-modules/pubkey-auth.md)與[升級指南](reference/upgrading.md)。
+- **v0.10.0 AI 鐵籠護欄、公開測試工具箱、可自訂 Scope DAG、PG RLS 雙態與網路邊界補完（零新依賴、零新遷移）**：新增[功能與套件選型導覽](getting-started/capability-catalog.md)（自動置頂編入 `llms.txt`）、[選配可 DI UUID（`kernel/uid`）](fundamentals/uid.md)、[PostgreSQL RLS 雙態（`enforced`/`app_only`）與雙向 `reconcile-rls`](data/postgresql.md)、[可自訂／平行 DAG Scope 階層 SPI 與核心模組去硬編碼](security/resource-scopes.md)、[公開整合測試工具箱（`pangolintest`）](reference/testing-harness.md)、[`CORS`／`CSRF`／`SSEEndpoint`／串流上下傳](security/http-middleware.md)、[全模式 API 版本控管（`Path`/`Query`/`Header`）](security/api-versioning.md)、[`platform/httpclient` SSRF／熔斷與 RFC 8693 換證](security/http-propagation.md)、[`tools/archguard` 應用鐵籠與 `pangolin check`](reference/archguard-and-anti-patterns.md)，以及 [`pangolin module add --preset crud` 與 `modules/books/` 範本](reference/cli.md)（已完整包含 `v0.9.2` 修補；見[升級指南](reference/upgrading.md)）。
 - **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 
 ---

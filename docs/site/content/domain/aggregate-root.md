@@ -22,7 +22,7 @@ description: 讓訂單統一控制明細、總數上限與確認狀態，並設�
 
 ## 讓訂單拒絕超量和確認後的修改
 
-在 v0.9.2 倉庫根目錄建立 `playground/aggregate/main.go`。這是可獨立執行的簡化模型。明細以訂單內唯一的編號為鍵，所有修改共用一個根版本。
+在 v0.10.0 倉庫根目錄建立 `playground/aggregate/main.go`。這是可獨立執行的簡化模型。明細以訂單內唯一的編號為鍵，所有修改共用一個根版本。
 
 ```go
 package main

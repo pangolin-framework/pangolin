@@ -5,7 +5,7 @@ description: Handle sign-in, MFA, consent and logout in your host while keeping 
 ---
 
 :::tip[New in v0.9.0]
-This guide targets **v0.9.2**. Install the OIDC Server Go sub-module via `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2`.
+This guide targets **v0.10.0**. Install the OIDC Server Go sub-module via `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.10.0`.
 :::
 
 ## Where to send the next request

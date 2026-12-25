@@ -5,7 +5,7 @@ description: 調整 Claims、外部登入、MCP、DCR 與多節點設定，排�
 ---
 
 :::tip[New in v0.9.0]
-本篇對應 **v0.9.2**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.9.2` 安裝。
+本篇對應 **v0.10.0**。OIDC Server 為獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.10.0` 安裝。
 :::
 
 ## 需要 SSO、登出或額外 Claims 時
