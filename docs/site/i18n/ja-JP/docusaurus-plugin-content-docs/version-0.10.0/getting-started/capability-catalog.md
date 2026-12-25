@@ -1,0 +1,118 @@
+---
+title: 機能・パッケージ選定ガイド
+description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン完全パッケージ一覧（Go import パス・提供形態・マイグレーション・Scope 挙動）。
+---
+
+# 機能・パッケージ選定ガイド（Capability & Package Catalog）
+
+本ページは、panGOlin Framework で開発するエンジニアおよび AI エージェント向けの公式パッケージ選定インデックスです。
+
+## 4 大選定マトリクス
+
+### 1. データアクセス選定
+
+| 用途 | 推奨パッケージ | 備考 |
+|---|---|---|
+| PostgreSQL / MySQL / SQLite 3 DB 可搬・外部依存ゼロ | `github.com/pangolin-framework/pangolin/persistence/database`（`EntityMeta[T]`、`CurrentWithScope`） | UOW・`datafilter`・方言プレースホルダを標準対応 |
+| 型安全な SQL QueryMod と複雑な JOIN | `github.com/pangolin-framework/pangolin/persistence/bob` | 独立 Go サブモジュール（別途 `go get`） |
+| Ent スキーマ駆動開発 | `github.com/pangolin-framework/pangolin/persistence/ent` | 独立 Go サブモジュール（`uow` と併用） |
+| 3 DB マイグレーションと PG RLS 二態制御 | `github.com/pangolin-framework/pangolin/persistence/migration` | `WithPostgresRLS(false)`・`reconcile-rls` 対応 |
+
+### 2. 認証方式選定
+
+| クライアント／アクター | 推奨パッケージ | 備考 |
+|---|---|---|
+| 人間（パスワード・Session・JWT・2FA） | `github.com/pangolin-framework/pangolin/modules/identity` | Argon2id・短寿命 JWT・Refresh リプレイ防止・TOTP |
+| ヘッドレス機器／CLI 公開鍵チャレンジ応答 | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | 標準ライブラリ Ed25519（非推奨 `modules/deviceauth` の後継） |
+| システム間連携／委譲スクリプト | `github.com/pangolin-framework/pangolin/modules/apikey` | 作成者権限上限と `ScopePolicy`（`exact`/`subtree`/`allowlist`） |
+| 自前マルチテナント IdP・MCP 保護 | `github.com/pangolin-framework/pangolin/modules/oidcserver` | 組み込み OIDC 認可サーバー |
+
+### 3. HTTP・フロントエンド配信選定
+
+| 構成 | 推奨パッケージ | 備考 |
+|---|---|---|
+| JSON API とマルチ方式バージョニング | `github.com/pangolin-framework/pangolin/transport/http`（`Endpoints`、`NewVersionedRouterWithConfig`） | `Path`/`Query`/`Header` 単一・併用、OpenAPI 3.1 重複排除 |
+| 埋め込み SPA と CORS 制御 | `transport/http`（`NewSPAHandler`、`NewCORSMiddleware`） | Fail-closed Origin 許可リスト、`*` と `AllowCredentials` 併用禁止 |
+| サーバー描画 HTML と CSRF 保護 | `transport/http/mvc`、`transport/http/pages`、`transport/http/views`、`NewCSRFProtector` | Session ID 紐付き HMAC（`security/keyring`） |
+| 単方向ストリーム vs 双方向 Hub | `SSEEndpoint` vs `github.com/pangolin-framework/pangolin/modules/realtime` | SSE は Broker 不要、SignalR は NATS JetStream 連携 |
+
+### 4. 状態・ワークフロー・協調選定
+
+| 用途 | 推奨パッケージ | 備考 |
+|---|---|---|
+| 単一集約の状態遷移制御 | `github.com/pangolin-framework/pangolin/platform/statemachine` | 軽量ライフサイクル管理 |
+| 永続化された多段階イベント待機・SLA | `github.com/pangolin-framework/pangolin/modules/workflow` | 長時間ワークフロー |
+| サービス間イベント駆動 Saga | `github.com/pangolin-framework/pangolin/modules/processmanager` | 非同期補償トランザクション |
+
+---
+
+## 9 ドメイン完全パッケージ一覧
+
+| ドメイン | Go Import パス | 提供形態 | `MigrationsFor` | Scope 挙動 |
+|---|---|---|---|---|
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/ambient` | コア内蔵 | なし | 不変コンテキストチェーン |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | コア内蔵 | なし | Host 起動・`WithUID` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/clock` | コア内蔵 | なし | 組み込み DI Singleton |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | コア内蔵 | なし | 階層設定・`EnvSource` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/di` | コア内蔵 | なし | 明示的可視性 DI |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/module` | コア内蔵 | なし | コンパイル時 DAG |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/options` | コア内蔵 | なし | 型安全モジュールオプション |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/runtime` | コア内蔵 | なし | `StartRoot`・グレースフル停止 |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/uid` | コア内蔵 | なし | 任意 DI UUIDv7/v4・Fake |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/vfs` | コア内蔵 | なし | リソースオーバーレイ |
+| **Domain / App** | `github.com/pangolin-framework/pangolin/domain` | コア内蔵 | なし | 標準ライブラリのみの Mixin |
+| **Domain / App** | `github.com/pangolin-framework/pangolin/application` | コア内蔵 | なし | `Runner`・トランザクション規約 |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/uow` | コア内蔵 | なし | `Required`/`RequiresNew`、匿名書込拒否 |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/database` | コア内蔵 | なし | 方言中立・`RLSMode` 二態 |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/datafilter` | コア内蔵 | なし | 必須 owner・論理削除フィルタ |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/postgres` | コア内蔵 | なし | `enforced` / `app_only` 二態 |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/mysql` | コア内蔵 | なし | アプリ層強制分離 |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/sqlite` | コア内蔵 | なし | 純 Go・直列書込ロック |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/migration` | コア内蔵 | あり（`ScopeMigrationsFor`） | Goose フィルタ・`ReconcilePostgresRLS` |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/idempotency` | コア内蔵 | あり | 厳密 owner 冪等キー |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/seed` | コア内蔵 | なし | 方言中立の冪等シード |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/tenantdb` | コア内蔵 | あり | テナント別専用 DB ルーティング |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/identity` | コア内蔵 | なし | 認証パイプライン・`KeyScopeConstraint`・匿名読取 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/authn` | コア内蔵 | なし | JWT 検証 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/keyring` | コア内蔵 | あり（`database` サブパッケージ） | 鍵ローテーション・失効 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope` | コア内蔵 | なし | カスタム／並列 DAG 階層 SPI |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | コア内蔵 | あり（`database` サブパッケージ） | `GrantAuthorizer`・継承・Deny 優先 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | コア内蔵 | あり（`database` サブパッケージ） | テナント解決・単一テナント既定 |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | コア内蔵 | なし | バージョン付き `Envelope` |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | コア内蔵 | なし | プロセス内イベント |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/outbox` | コア内蔵 | なし | 信頼配送 Outbox |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/inbox` | コア内蔵 | なし | 冪等 Inbox |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/database` | コア内蔵 | あり | 3 DB Outbox / Inbox |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/nats` | コア内蔵 | なし | NATS JetStream アダプタ |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/modules/realtime` | 任意モジュール | なし | SignalR リアルタイム Hub |
+| **Transport & Outbound** | `github.com/pangolin-framework/pangolin/transport/http` | コア内蔵 | なし | CORS・CSRF・全モード版管理・SSE・ストリーム |
+| **Transport & Outbound** | `github.com/pangolin-framework/pangolin/transport/http/propagation` | コア内蔵 | なし | 署名付きコンテキスト伝播 |
+| **Transport & Outbound** | `github.com/pangolin-framework/pangolin/transport/http/propagation/tokenexchange` | コア内蔵 | なし | RFC 8693 トークン交換 |
+| **Transport & Outbound** | `github.com/pangolin-framework/pangolin/platform/httpclient` | コア内蔵 | なし | SSRF 保護・遮断器・冪等リトライ |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/audit` | コア内蔵 | あり | 必須監査・ハッシュチェーン |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/settings` | コア内蔵 | あり（`database` サブパッケージ） | 動的 N 階層設定 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/features` | コア内蔵 | あり（`database` サブパッケージ） | エディション・上限交差 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/cache` | コア内蔵 | なし | メモリキャッシュ |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/lock` | コア内蔵 | なし | 分散ロック・Fencing Token |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/ratelimit` | コア内蔵 | なし | `DimensionScope`・親層集計上限 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/i18n` | コア内蔵 | あり（`database` サブパッケージ） | 多言語・テナントタイムゾーン |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/blob` | コア内蔵 | あり（`database` サブパッケージ） | オブジェクト保存・孤児 GC |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/definitions` | コア内蔵 | あり（`database` サブパッケージ） | 動的定義 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs` | コア内蔵 | あり（`database` サブパッケージ） | 5 フィールド Cron |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/sequence` | コア内蔵 | あり | 採番カウンター |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/organization` | 任意モジュール | あり | 企業／組織多層ガバナンス |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/webhook` | 任意モジュール | あり | Outbound Webhook + SSRF |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/sharelink` | 任意モジュール | あり | 期限付き共有リンク |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objecttags` | 任意モジュール | あり | 多相タグ（`object_id` は `string`） |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectversioning` | 任意モジュール | あり | 多相バージョン履歴 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | 任意モジュール | あり | 永続ワークフロー |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/processmanager` | 任意モジュール | あり | イベント駆動 Saga |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/ai` | 任意モジュール | なし | AI モデル契約 |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aitools` | 任意モジュール | なし | 認可制御付きツール実行 |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiagent` | 任意モジュール | なし | Agent ランタイム |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiworkspace` | 任意モジュール | あり | 動的 Scope 祖先チェーン解決 |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/mcp` | サブモジュール | なし | 別途 `go get`、`ScopeModeMultiScope` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | コア内蔵 | なし | 公開統合テストハーネス（SQLite/Goose） |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | コア内蔵 | なし | 静的ガードレール・AI 鉄籠 |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/observability` | コア内蔵 | なし | OpenTelemetry・`TraceParent` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | なし | `new`・`module add --preset crud`・`check`・`migrate reconcile-rls` |
