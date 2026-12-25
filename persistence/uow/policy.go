@@ -28,6 +28,15 @@ func WithinHandler(c context.Context, fn func(context.Context) error) error {
 	return v.root.owner.Within(c, Options{}, fn)
 }
 
+// OnCompleted registers a post-commit hook on the active UOW scope in c.
+func OnCompleted(c context.Context, fn func(context.Context, Completion) error) error {
+	v := currentView(c)
+	if v == nil {
+		return ErrRequired
+	}
+	return v.OnCompleted(fn)
+}
+
 type Related struct {
 	OperationID string `json:"operationId"`
 	Outcome     string `json:"outcome"`

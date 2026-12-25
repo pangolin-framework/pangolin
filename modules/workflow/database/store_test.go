@@ -31,7 +31,7 @@ func scopedCtx(t *testing.T, tenantID string) context.Context {
 
 func TestWorkflowStoreSQLiteAndUOW(t *testing.T) {
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(wfdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
+		if entries, err := fs.ReadDir(wfdb.MigrationsFor(eng), "."); err != nil || len(entries) != 3 {
 			t.Fatalf("migrations %s: %v %v", eng, entries, err)
 		}
 	}

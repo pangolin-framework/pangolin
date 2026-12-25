@@ -66,8 +66,10 @@ type Claims struct {
 	Scope         scope.ScopeRef      `json:"scp"`
 	Locale        string              `json:"loc,omitempty"`
 	Timezone      string              `json:"tz,omitempty"`
-	TraceParent   string              `json:"tp,omitempty"`
-	OperationID   string              `json:"op,omitempty"`
+	TraceParent    string              `json:"tp,omitempty"`
+	OperationID    string              `json:"op,omitempty"`
+	ShareLinkID    string              `json:"sl,omitempty"`
+	ShareHolderKey string              `json:"shk,omitempty"`
 }
 
 // Signer signs and verifies short-lived context propagation tokens via KeyRing.
@@ -180,6 +182,7 @@ func (s *Signer) SignFromContext(ctx context.Context) (string, error) {
 		ac := actor
 		actorPtr = &ac
 	}
+	shareLinkID, shareHolderKey, _ := ShareClaimsFromContext(ctx)
 	loc, _ := i18n.LocaleFromContext(ctx)
 	tz := ""
 	if z := i18n.TimezoneFromContext(ctx); z != nil {
@@ -187,17 +190,19 @@ func (s *Signer) SignFromContext(ctx context.Context) (string, error) {
 	}
 	now := s.now().UTC()
 	claims := Claims{
-		CallerService: s.serviceName,
-		IssuedAt:      now.Unix(),
-		ExpiresAt:     now.Add(s.ttl).Unix(),
-		Principal:     principal,
-		Actor:         actorPtr,
-		TenantID:      tenant,
-		Scope:         ref,
-		Locale:        loc,
-		Timezone:      tz,
-		TraceParent:   observability.TraceParent(ctx),
-		OperationID:   observability.OperationID(ctx),
+		CallerService:  s.serviceName,
+		IssuedAt:       now.Unix(),
+		ExpiresAt:      now.Add(s.ttl).Unix(),
+		Principal:      principal,
+		Actor:          actorPtr,
+		TenantID:       tenant,
+		Scope:          ref,
+		Locale:         loc,
+		Timezone:       tz,
+		TraceParent:    observability.TraceParent(ctx),
+		OperationID:    observability.OperationID(ctx),
+		ShareLinkID:    shareLinkID,
+		ShareHolderKey: shareHolderKey,
 	}
 	return s.Sign(ctx, claims)
 }
@@ -298,6 +303,12 @@ func (s *Signer) Verify(ctx context.Context, token string) (Claims, error) {
 		if claims.Actor.ID == "" || !validPrincipalKind(claims.Actor.Kind) || *claims.Actor == claims.Principal {
 			return Claims{}, ErrInvalidToken
 		}
+	}
+	if (claims.ShareLinkID == "") != (claims.ShareHolderKey == "") {
+		return Claims{}, ErrInvalidToken
+	}
+	if len(claims.ShareLinkID) > 256 || len(claims.ShareHolderKey) > 256 {
+		return Claims{}, ErrInvalidToken
 	}
 	return claims, nil
 }
@@ -414,7 +425,34 @@ type MiddlewareConfig struct {
 	RequireHeader bool
 }
 
-var verifiedClaimsVar = ambient.New[Claims]()
+type shareClaims struct {
+	linkID    string
+	holderKey string
+}
+
+var (
+	verifiedClaimsVar = ambient.New[Claims]()
+	shareClaimsVar    = ambient.New[shareClaims]()
+)
+
+// WithShareClaims attaches verified ShareLink delegation claims for signed downstream propagation.
+func WithShareClaims(ctx context.Context, shareLinkID, holderKey string) context.Context {
+	linkID := strings.TrimSpace(shareLinkID)
+	hk := strings.TrimSpace(holderKey)
+	if linkID == "" || hk == "" {
+		return shareClaimsVar.Clear(ctx)
+	}
+	return shareClaimsVar.With(ctx, shareClaims{linkID: linkID, holderKey: hk})
+}
+
+// ShareClaimsFromContext returns verified ShareLink delegation claims propagated via HeaderContext.
+func ShareClaimsFromContext(ctx context.Context) (shareLinkID, holderKey string, ok bool) {
+	sc, found := shareClaimsVar.Current(ctx)
+	if !found || sc.linkID == "" || sc.holderKey == "" {
+		return "", "", false
+	}
+	return sc.linkID, sc.holderKey, true
+}
 
 type propagatedVerifier struct{}
 
@@ -522,6 +560,9 @@ func Middleware(cfg MiddlewareConfig) (func(http.Handler) http.Handler, error) {
 			}
 			if claims.OperationID != "" {
 				ctx = observability.WithOperation(ctx, claims.OperationID)
+			}
+			if claims.ShareLinkID != "" && claims.ShareHolderKey != "" {
+				ctx = WithShareClaims(ctx, claims.ShareLinkID, claims.ShareHolderKey)
 			}
 			r2 := r.Clone(ctx)
 			r2.Header.Del(HeaderContext)

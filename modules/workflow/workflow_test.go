@@ -45,7 +45,7 @@ func openWF(t *testing.T) (*wfdb.Store, uow.UnitOfWorkManager, func()) {
 		t.Fatal(err)
 	}
 	d := res.Dialect()
-	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wf": wfdb.MigrationsFor(d.Engine)}), 4800011, 5000000)
+	mig, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"wf": wfdb.MigrationsFor(d.Engine)}), 4960009, 5000000)
 	if err != nil {
 		res.Pool().Close()
 		t.Fatal(err)
