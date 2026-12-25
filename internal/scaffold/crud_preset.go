@@ -2,23 +2,12 @@ package scaffold
 
 import (
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"strings"
 )
 
 func nextCRUDMigrationVersion(projectDir string) int64 {
-	var maxVer int64 = 5000000
-	_ = filepath.WalkDir(filepath.Join(projectDir, "modules"), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".sql") {
-			return nil
-		}
-		var n int64
-		if _, err := fmt.Sscanf(filepath.Base(path), "%d_", &n); err == nil && n > maxVer {
-			maxVer = n
-		}
-		return nil
-	})
+	maxVer, _ := maxProjectModuleMigrationVersion(projectDir)
 	return maxVer + 1
 }
 

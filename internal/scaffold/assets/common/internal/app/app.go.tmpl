@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -233,24 +232,40 @@ func openMigrationSQL(dsn string) (*sql.DB, error) {
 
 func maxUserMigrationPrefix() (int64, error) {
 	var maximum int64 = 5000000
-	err := filepath.WalkDir("modules", func(path string, d fs.DirEntry, err error) error {
+	mods, err := os.ReadDir("modules")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return maximum, nil
+		}
+		return 0, err
+	}
+	for _, mod := range mods {
+		if !mod.IsDir() {
+			continue
+		}
+		migDir := filepath.Join("modules", mod.Name(), "migrations")
+		entries, err := os.ReadDir(migDir)
 		if err != nil {
-			return err
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, err
 		}
-		if d.IsDir() || filepath.Ext(path) != ".sql" {
-			return nil
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+				continue
+			}
+			prefix, _, ok := strings.Cut(entry.Name(), "_")
+			n, parseErr := strconv.ParseInt(prefix, 10, 64)
+			if !ok || parseErr != nil || n <= 0 {
+				return 0, errors.New("invalid module migration filename")
+			}
+			if n > maximum {
+				maximum = n
+			}
 		}
-		prefix, _, ok := strings.Cut(d.Name(), "_")
-		n, parseErr := strconv.ParseInt(prefix, 10, 64)
-		if !ok || parseErr != nil || n <= 0 {
-			return errors.New("invalid module migration filename")
-		}
-		if n > maximum {
-			maximum = n
-		}
-		return nil
-	})
-	return maximum, err
+	}
+	return maximum, nil
 }
 
 func (ra *rootApplication) Stop(context.Context, module.Runtime) error {

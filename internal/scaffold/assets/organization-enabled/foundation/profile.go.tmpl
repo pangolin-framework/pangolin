@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -144,25 +145,55 @@ func orgOwnerPermissions() []string {
 	return []string{
 		"books.read",
 		"books.write",
-		"organization.create",
-		"organization.directory",
 		"tenant.enterprise.create",
 		"tenant.organization.create",
 		"tenant.scope.recover",
+		"tenant.organization.export",
+		"tenant.organization.import",
+		"organization.create",
+		"organization.directory",
+		"organization.membership.set",
+		"organization.membership.remove",
+		"organization.transfer",
+		"enterprise.organization.create",
+		"enterprise.organizations.list",
+		"enterprise.organization.attach",
+		"enterprise.organization.detach",
+		"enterprise.organization.join-as-owner",
+		"enterprise.role.set",
+		"scope.suspended",
+		"scope.active",
+		"scope.archived",
 	}
 }
 
 func newOrganizationStore(db AuthorityDB, reader organizationReader, units uow.UnitOfWorkManager, idem *idempotency.Store, effects EventEffects, store *policy.MemoryGrantStore, authz *policy.GrantAuthorizer) (*organization.Store, error) {
+	var roleInitMu sync.Mutex
 	return organization.NewStore(organization.StoreOptions{AuthorityPool: reader.pool, Manager: units, Identity: tenancy.Identity, Tenants: tenantpg.Authority{Pool: reader.pool}, Idempotency: idem, Permissions: organization.PermissionFunc(func(ctx context.Context, s organization.Snapshot, action string) error {
 		target := s.Ref
 		if s.Role == "owner" && target.Kind != "tenant" {
-			if _, err := store.GetRole(ctx, target, "owner"); errors.Is(err, policy.ErrNotFound) {
-				_, _ = store.CreateRole(ctx, policy.Role{Scope: target, ID: "owner", Name: "owner"})
-				for _, code := range orgOwnerPermissions() {
-					_ = store.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderRole, ProviderKey: "owner", Permission: code, Decision: policy.Allow})
+			roleInitMu.Lock()
+			_, err := store.GetRole(ctx, target, "owner")
+			if errors.Is(err, policy.ErrNotFound) {
+				if _, createErr := store.CreateRole(ctx, policy.Role{Scope: target, ID: "owner", Name: "owner"}); createErr != nil && !errors.Is(createErr, policy.ErrConflict) {
+					roleInitMu.Unlock()
+					return createErr
 				}
+				for _, code := range orgOwnerPermissions() {
+					if grantErr := store.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderRole, ProviderKey: "owner", Permission: code, Decision: policy.Allow}); grantErr != nil {
+						roleInitMu.Unlock()
+						return grantErr
+					}
+				}
+			} else if err != nil {
+				roleInitMu.Unlock()
+				return err
 			}
-			_ = store.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: s.Principal, RoleID: "owner"})
+			if assignErr := store.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: s.Principal, RoleID: "owner"}); assignErr != nil {
+				roleInitMu.Unlock()
+				return assignErr
+			}
+			roleInitMu.Unlock()
 		}
 		return authz.AuthorizePrincipal(ctx, target, s.Principal, action)
 	}), Effects: organization.EffectsFunc(func(c context.Context, v organization.Change) error {
