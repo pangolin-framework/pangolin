@@ -1,7 +1,7 @@
 ---
 title: AI、工具與 MCP 總覽
 sidebar_label: AI、工具與 MCP 總覽
-description: 從實際開發情境出發，一次看懂 panGOlin v0.9.1 如何以四層漸進方式導入結構化決策、Operation-First 工具治理、單一安裝多組織 MCP、Agent Runtime 與 Workspace 策略。
+description: 從實際開發情境出發，一次看懂 panGOlin v0.9.2 如何以四層漸進方式導入結構化決策、Operation-First 工具治理、單一安裝多組織 MCP、Agent Runtime 與 Workspace 策略。
 ---
 
 > **你在架構中的位置**　既有 panGOlin 單體應用 → **`modules/ai` / `modules/aitools` / `modules/mcp` / `modules/aiagent` / `modules/aiworkspace`**（皆為選配，按需啟用）
@@ -9,7 +9,7 @@ description: 從實際開發情境出發，一次看懂 panGOlin v0.9.1 如何�
 > **前置閱讀**　[工作單元（UOW）](../data/unit-of-work.md) · [權限與授權](../security/authorization.mdx) · [企業與組織治理](../security/organizations.md) · [OIDC Server](../security/auth-modules/oidcserver.md)
 
 :::tip[New in v0.9.0]
-本區所有套件皆為 `v0.9.0` 新增之選配能力。根模組 `go.mod` 未新增任何第三方套件（僅將既有 `filippo.io/edwards25519 v1.2.0` 由 indirect 升為直接依賴），也不會修改核心 `transport/http/endpoints.go`；`modules/ai/openai` 與 `modules/mcp` 為獨立嵌套 Go 子模組，可使用 `go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.1` 與 `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.1` 安裝。
+本區所有套件皆為 `v0.9.0` 新增之選配能力。根模組 `go.mod` 未新增任何第三方套件（僅將既有 `filippo.io/edwards25519 v1.2.0` 由 indirect 升為直接依賴），也不會修改核心 `transport/http/endpoints.go`；`modules/ai/openai` 與 `modules/mcp` 為獨立嵌套 Go 子模組，可使用 `go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.2` 與 `go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.2` 安裝。
 :::
 
 假設你已經有一個跑得穩穩的 panGOlin 多租戶應用，現在產品想導入 AI：**怎麼讓 LLM 的輸出保證合法型別？怎麼把既有 API 接給 AI 或 Cursor／Claude 使用而不繞過權限？同一位員工同時在 A、B 兩個組織且權限不同，難道要裝兩個 MCP 嗎？**

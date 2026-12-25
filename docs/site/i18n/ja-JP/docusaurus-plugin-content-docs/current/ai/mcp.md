@@ -9,7 +9,7 @@ description: 台北組織 Admin・高雄組織 Viewer の Alice を例に、1 �
 > **前提知識**　[AI モデルとツール](overview-and-tools.md) · [企業と組織の管理](../security/organizations.md) · [SSO・拡張・運用](../security/auth-modules/oidcserver/operations.md)
 
 :::tip[New in v0.9.0]
-`modules/mcp` は `github.com/modelcontextprotocol/go-sdk v1.9.1` をラップする独立ネスト Go サブモジュールです。ルート `go.mod` への新規サードパーティパッケージ追加はありません（`go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.1`）。
+`modules/mcp` は `github.com/modelcontextprotocol/go-sdk v1.9.1` をラップする独立ネスト Go サブモジュールです。ルート `go.mod` への新規サードパーティパッケージ追加はありません（`go get github.com/pangolin-framework/pangolin/modules/mcp@v0.9.2`）。
 :::
 
 社員の **Alice** が台北本社（`org-a`）では **Admin**（検索も返金も可能）、高雄支店（`org-b`）では **Viewer**（検索のみ・返金不可）だと想定します。

@@ -20,7 +20,7 @@ Two clerks open version 1 of an order. One applies a member discount. The other 
 
 ## Reproduce a stale write with SQLite
 
-Create `playground/orders/main.go` at the root of a v0.9.1 checkout. This standalone example puts the layers in one file and only handles orders still open for repricing. The amounts 100 and 0 stand in for two server quotes. At checkout, recalculate eligibility and the amount on the server.
+Create `playground/orders/main.go` at the root of a v0.9.2 checkout. This standalone example puts the layers in one file and only handles orders still open for repricing. The amounts 100 and 0 stand in for two server quotes. At checkout, recalculate eligibility and the amount on the server.
 
 ```go
 package main

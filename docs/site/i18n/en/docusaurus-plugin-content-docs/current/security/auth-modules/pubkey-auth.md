@@ -68,14 +68,16 @@ import (
 	"net/url"
 	"time"
 
+	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pubkeydb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport.Dialect) (*pubkeyauth.Service, error) {
+func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport.Dialect, idSvc *modid.Service, membership scope.MembershipChecker) (*pubkeyauth.Service, error) {
 	// 1. Apply 4900001_pubkeyauth.sql (creates enrollments, keys, challenges across PG / MySQL / SQLite)
 	sources := migration.JoinFS(map[string]fs.FS{
 		"pubkeyauth": pubkeydb.MigrationsFor(dialect.Engine),
@@ -93,13 +95,15 @@ func setupPubKeyAuth(ctx context.Context, adminDB, appDB *sql.DB, dialect dbport
 	// 2. Register pubkeyauth.keys.manage permission (place inside your shared policy.NewRegistry)
 	_, _ = policy.NewRegistry(policy.DefinitionProviderFunc(pubkeyauth.RegisterPermissions))
 
-	// 3. Create cross-3-DB Store and Service with your configured Protocol
+	// 3. Create cross-3-DB Store and Service (Accounts is required and accepts *identity.Service directly; Membership is optional)
 	store, err := pubkeydb.NewStore(appDB, dialect)
 	if err != nil {
 		return nil, err
 	}
 	return pubkeyauth.NewService(pubkeyauth.Config{
-		Store: store,
+		Store:      store,
+		Accounts:   idSvc,
+		Membership: membership,
 		Protocol: pubkeyauth.Protocol{
 			Audience:        "api.example.com",
 			ChallengeDomain: "example-pubkey-challenge-v1",
@@ -396,6 +400,8 @@ func clientRotateKey(
   Every server challenge is a single-use 32-byte nonce consumed atomically upon valid signature verification (`ErrReplayDetected`). Request a fresh challenge via `IssueChallenge` before retrying.
 - **❌ Pitfall: Leaving `Protocol.Audience` identical across staging and production**
   Set a distinct `Protocol.Audience` per environment/service so signatures cannot be replayed across deployments.
+- **❌ Pitfall: Forgetting to wire `Accounts: idSvc` in `pubkeyauth.Config`**
+  `NewService` fails closed: omitting `Config.Accounts` (or passing a typed-nil `*identity.Service`) returns `ErrAccountCheckerRequired`. Pass `*identity.Service` directly with no wrapper; optionally set `Config.Membership` (such as `*scope.Registry`) to also revalidate `Key.Scope` admission. Verification always runs Ed25519 signature checks first, owner liveness second, and `ConsumeChallenge` / `last_used_at` last, preventing unauthenticated status probing. Use `pubkeyauth.WithoutAccountCheck()` only when no local account authority exists or in isolated protocol unit tests; call `svc.RevokeOwnerKeys(ctx, authz, owner, reason)` to revoke all active keys for an offboarded or deleted user.
 - **❌ Pitfall: Skipping periodic `PruneExpiredChallenges`**
   Schedule `svc.PruneExpiredChallenges(ctx)` in a background job so expired rows are cleaned from `pangolin_pubkeyauth_challenges`.
 

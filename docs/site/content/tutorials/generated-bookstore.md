@@ -28,8 +28,8 @@ import TabItem from '@theme/TabItem';
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 步驟 1：安裝 pangolin v0.9.1 CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.1
+# 步驟 1：安裝 pangolin v0.9.2 CLI（若已安裝可略過）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
 
 # 步驟 2：生成獨立專案 bookstore
 pangolin new bookstore --template modular-monolith
@@ -43,8 +43,8 @@ go test ./...
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 步驟 1：安裝 pangolin v0.9.1 CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.1
+# 步驟 1：安裝 pangolin v0.9.2 CLI（若已安裝可略過）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
 
 # 步驟 2：生成獨立專案 bookstore
 pangolin new bookstore --template modular-monolith
@@ -57,9 +57,9 @@ go test ./...
 </TabItem>
 </Tabs>
 
-預期看到 `Created bookstore profile tenant-only runtime 0.9.1` 與通過的測試結果。接下來的所有指令都在你自己的 **`bookstore`** 目錄執行。
+預期看到 `Created bookstore profile tenant-only runtime 0.9.2` 與通過的測試結果。接下來的所有指令都在你自己的 **`bookstore`** 目錄執行。
 
-> **受管 Runtime Bundle 說明**：`pangolin new` 產生的專案會內附與 CLI 同版（`0.9.1`）的 `framework/` 與 `runtime-manifest.json` 雜湊清單，確保可重現的離線建置與完整性驗證。日後升級時請使用[安全升級工作流](../reference/upgrading.md)（`pangolin upgrade`），切勿只手動替換部分檔案。
+> **受管 Runtime Bundle 說明**：`pangolin new` 產生的專案會內附與 CLI 同版（`0.9.2`）的 `framework/` 與 `runtime-manifest.json` 雜湊清單，確保可重現的離線建置與完整性驗證。日後升級時請使用[安全升級工作流](../reference/upgrading.md)（`pangolin upgrade`），切勿只手動替換部分檔案。
 
 ---
 

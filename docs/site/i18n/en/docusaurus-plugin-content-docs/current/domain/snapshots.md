@@ -16,7 +16,7 @@ A `Book` has a stable ID. `Book.Snapshot` copies the ID, title, version, tenant,
 
 ## Run two branches
 
-Create `playground/snapshot/main.go` at the root of the v0.9.1 checkout. This example uses a fixed test identity and a manager dedicated to one operation. SQLite provides real transactions and savepoints. Book state lives in the UOW's memory. No books table or broker is needed.
+Create `playground/snapshot/main.go` at the root of the v0.9.2 checkout. This example uses a fixed test identity and a manager dedicated to one operation. SQLite provides real transactions and savepoints. Book state lives in the UOW's memory. No books table or broker is needed.
 
 ```go
 package main

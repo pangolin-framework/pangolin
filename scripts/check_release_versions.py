@@ -98,11 +98,35 @@ class SubModule:
         return f"{self.rel_dir}/{root_tag}"
 
 
+_GIT_REPO_BINDING_ENV_VARS = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+)
+
+
+def _git_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in _GIT_REPO_BINDING_ENV_VARS:
+        env.pop(key, None)
+    return env
+
+
 def _run_git(args: list[str], root: Path = ROOT) -> str:
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", *args],
         cwd=root,
-        env=os.environ.copy(),
+        env=_git_subprocess_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -325,7 +349,7 @@ def is_ancestor(ancestor: str, descendant: str, root: Path = ROOT) -> bool:
         return True
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", "merge-base", "--is-ancestor", ancestor, descendant],
-        env=os.environ.copy(),
+        env=_git_subprocess_env(),
         cwd=root,
         capture_output=True,
         text=True,

@@ -104,7 +104,7 @@ func NewModule(cfgOpts ...options.Configure[Settings]) *Module {
 	return &Module{
 		Base: module.Base{
 			Name:    "aiagent",
-			Version: "0.9.1",
+			Version: "0.9.2",
 		},
 		ConfigureOptions: append([]options.Configure[Settings](nil), cfgOpts...),
 	}

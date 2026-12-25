@@ -5,6 +5,31 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-25
+
+Security hotfix on `main` (`v0.9.1` -> `v0.9.2`) enforcing live owner account liveness across `modules/pubkeyauth` so suspended or inactive accounts can no longer pass device-key authentication or enrollment/rotation/challenge flows. Deprecated `modules/deviceauth` (retired in `v0.6.0`) is explicitly excluded. Zero database migrations, zero new third-party dependencies, and zero `pubkeyauth.Store` changes.
+See [docs/release-notes/0.9.2.md](docs/release-notes/0.9.2.md) and [docs/evidence/v0.9.2.md](docs/evidence/v0.9.2.md).
+
+### Fixed
+
+- **Device-Key Owner Account Liveness (`modules/pubkeyauth`)**:
+  - Wired `checkOwnerActive` across all 6 owner paths (`VerifyChallenge`/`VerifyChallengeRequest`/`VerifyHTTPRequest`, `IssueChallenge`, `ApproveEnrollment`, `ImportKey`, `ConfirmEnrollment`, and `RotateKey`) with anti-probing ordering: `!key.Revoked` -> Ed25519 signature verification -> live `Accounts` (and optional `Membership`) check -> `ConsumeChallenge` (never updating `last_used_at` on rejected auth).
+  - `Verify` (`security/identity.Verifier`) maps inactive owners to `secid.ErrUnauthenticated` and preserves `ErrAuthorityUnavailable` / `scope.ErrAuthorityUnavailable` on authority outages.
+  - Tightened `authorizeUserScope` to require non-empty trimmed `PrincipalUser` even when `authz != nil`.
+  - Kept `GetKey`, `ListKeysForOwner`, `RevokeKey`, and `RevokeKeyWithReason` usable for suspended owners.
+- **Worktree/Pre-Push Env Isolation (`scripts/check_go_get.py`, `scripts/check_release_versions.py`)**:
+  - Cherry-picked parent `GIT_*` hook/worktree env sanitization (`3c8543c`) so running `.githooks/pre-push` from a worktree preserves annotated tags and bare mirrors.
+
+### Changed
+
+- **Fail-Closed `pubkeyauth.Config.Accounts` (`modules/pubkeyauth`)**:
+  - `Config.Accounts` (`AccountChecker`, directly satisfied by `*modules/identity.Service`) is now required by default; `NewService` rejects untyped `nil` and typed-nil `Store`/`Accounts`/`Membership` values (`ErrAccountCheckerRequired`).
+
+### Added
+
+- `AccountChecker`, `AccountCheckerFunc`, `WithoutAccountCheck()`, optional `Config.Membership` (`scope.MembershipChecker`), `ErrAccountCheckerRequired`, `ErrOwnerInactive`, `ErrAuthorityUnavailable`, and `Service.RevokeOwnerKeys(ctx, authz, owner, reason) (int, error)` in `modules/pubkeyauth`.
+- Frozen `v0.9.1` tri-locale Docusaurus snapshot (`docs/site/versions.json` + `version-0.9.1`, cherry-picked from `develop` as `f179485`).
+
 ## [0.9.1] - 2026-12-24
 
 Supersedes and retracts `v0.9.0` (`retract v0.9.0` in root `go.mod` and all 8 publishable Go sub-modules), resolving the `go get` module zip failure caused by non-letter Unicode punctuation (`、` U+3001) in two `design/` document filenames, and adding end-to-end `go get` installability verification across CI and pre-push gates. Zero database migrations, zero dependency changes, and zero Go API changes from `v0.9.0`.

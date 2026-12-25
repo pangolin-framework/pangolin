@@ -25,7 +25,7 @@ description: 從訂單確認到建立收據，觀察事件如何入列、依序�
 
 ## 用 SQLite 觀察成功與回滾
 
-在 v0.9.1 倉庫根目錄建立 `playground/event/main.go`。這個獨立範例從聚合回傳事件後開始，直接提供兩筆測試資料。使用記憶體 SQLite、固定的測試租戶和兩個 Handler，不需要 Broker。`O-8` 會刻意在第二個 Handler 失敗。
+在 v0.9.2 倉庫根目錄建立 `playground/event/main.go`。這個獨立範例從聚合回傳事件後開始，直接提供兩筆測試資料。使用記憶體 SQLite、固定的測試租戶和兩個 Handler，不需要 Broker。`O-8` 會刻意在第二個 Handler 失敗。
 
 ```go
 package main

@@ -46,6 +46,40 @@ import check_release_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Git hook / worktree / `-C` / `-c` environment variables exported by a parent
+# `git push` process. If inherited, they bind child `git` invocations (both our
+# bare-mirror setup and `cmd/go`'s internal VCS cache commands) to the outer
+# repository or worktree instead of each subprocess's own `cwd`.
+_GIT_LOCAL_ENV_VARS = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+)
+
+
+def _sanitized_env() -> dict[str, str]:
+    """Return a copy of `os.environ` cleared of parent Git hook/worktree bindings."""
+    env = os.environ.copy()
+    for key in _GIT_LOCAL_ENV_VARS:
+        env.pop(key, None)
+    for key in list(env):
+        if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key, None)
+    return env
+
 
 def _escape_module_path(path: str) -> str:
     """Escape uppercase ASCII letters as `!<lower>` per golang.org/x/mod/module.EscapePath."""
@@ -100,7 +134,7 @@ def _discover_cached_download_uris(root: Path) -> list[str]:
     if env_modcache:
         candidates.append(Path(env_modcache) / "cache" / "download")
 
-    clean_env = os.environ.copy()
+    clean_env = _sanitized_env()
     clean_env.pop("GOMODCACHE", None)
     clean_env["GOTOOLCHAIN"] = "local"
     probe = _run(["go", "env", "GOMODCACHE"], cwd=root, env=clean_env)
@@ -125,7 +159,7 @@ def _build_goproxy_chain(root: Path) -> str:
     uris = _discover_cached_download_uris(root)
     base_proxy = os.environ.get("GOPROXY", "").strip()
     if not base_proxy:
-        clean_env = os.environ.copy()
+        clean_env = _sanitized_env()
         clean_env["GOTOOLCHAIN"] = "local"
         probe = _run(["go", "env", "GOPROXY"], cwd=root, env=clean_env)
         base_proxy = probe.stdout.strip() if probe.returncode == 0 and probe.stdout.strip() else "https://proxy.golang.org,direct"
@@ -134,7 +168,7 @@ def _build_goproxy_chain(root: Path) -> str:
 
 
 def _find_git_http_backend(cwd: Path) -> Path | None:
-    proc = _run(["git", "--exec-path"], cwd=cwd, env=os.environ.copy())
+    proc = _run(["git", "--exec-path"], cwd=cwd, env=_sanitized_env())
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
     exec_dir = Path(proc.stdout.strip())
@@ -162,7 +196,7 @@ def _serve_git_smart_http(project_root: Path, repo_name: str) -> Iterator[str]:
             parsed = urlsplit(self.path)
             length = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(length) if length > 0 else b""
-            cgi_env = os.environ.copy()
+            cgi_env = _sanitized_env()
             cgi_env.update({
                 "GIT_PROJECT_ROOT": str(project_root),
                 "GIT_HTTP_EXPORT_ALL": "1",
@@ -235,7 +269,7 @@ def _prepare_candidate_bare_repo(
     submodule_dirs: list[str],
 ) -> str:
     """Populate `bare_dir` with the candidate tree and synthetic release tags."""
-    git_env = os.environ.copy()
+    git_env = _sanitized_env()
     git_env.update({
         "GIT_AUTHOR_NAME": "panGOlin CI",
         "GIT_AUTHOR_EMAIL": "ci@pangolin.local",
@@ -403,7 +437,7 @@ def verify_go_get(
         )
 
         with _serve_git_smart_http(tmp_base, repo_name) as local_git_url:
-            go_env = os.environ.copy()
+            go_env = _sanitized_env()
             go_env.update({
                 "GOMODCACHE": str(fresh_modcache),
                 "GOTMPDIR": str(go_tmp),

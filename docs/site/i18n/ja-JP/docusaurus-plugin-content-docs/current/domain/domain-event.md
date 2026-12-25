@@ -25,7 +25,7 @@ description: 注文確定から領収書の作成までを追い、イベント�
 
 ## SQLite で成功とロールバックを確認する
 
-v0.9.1 のルートに `playground/event/main.go` を作成します。この例は集約がイベントを返した時点から始め、2 件のテストデータを使います。インメモリ SQLite、固定テナント、2 つの Handler を使い、Broker は不要です。`O-8` は 2 番目の Handler で意図的に失敗させます。
+v0.9.2 のルートに `playground/event/main.go` を作成します。この例は集約がイベントを返した時点から始め、2 件のテストデータを使います。インメモリ SQLite、固定テナント、2 つの Handler を使い、Broker は不要です。`O-8` は 2 番目の Handler で意図的に失敗させます。
 
 ```go
 package main
