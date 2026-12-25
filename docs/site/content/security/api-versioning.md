@@ -170,3 +170,15 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 ## 下一步
 
 - 準備固定版本依賴或規劃跨版本安全升級？接著閱讀 **[選擇版本與安全升級指南](../reference/upgrading.md)**。
+
+
+---
+
+## 5. 全模式 API 版本控管（`Path` / `Query` / `Header`）
+
+`v0.10.0` 新增 `NewVersionedRouterWithConfig(VersionRouterConfig)`（既有 `NewVersionedRouter()` 維持純 `Path` 相容）：
+
+- 支援 `VersionLocationPath`、`VersionLocationQuery`（預設 `api-version`）與 `VersionLocationHeader`（預設 `X-API-Version`）單選或三合一併用，並自動於無版本基礎路徑雙掛同一受保護 Handler（啟動期攔截首段路徑撞名）。
+- 多來源版本不一致時 fail-closed 回傳 `400 AMBIGUOUS_API_VERSION`；未知版本回傳 `400 UNSUPPORTED_API_VERSION` 並附 `API-Supported-Versions`（純 `Path` 模式維持 `404`）。
+- 未指定版本策略 `UnspecifiedPolicy` 支援 `UnspecifiedReject`（預設）、`UnspecifiedAssumeVersion` 與 `UnspecifiedAssumeLatestActive`。
+- 啟用 `Header` 時自動附加 `Vary: <HeaderName>`；`OpenAPIDocuments` 依 `PrimaryLocation` 去重輸出單一正規路徑。

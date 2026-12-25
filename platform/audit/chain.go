@@ -250,6 +250,7 @@ type Manager struct {
 	HashChainEnabled bool
 	SelfAuditDedup   time.Duration
 	Clock            clock.Clock
+	RLSMode          dbport.RLSMode
 
 	indexedProperties   []string
 	enrichers           []Enricher
@@ -289,6 +290,21 @@ func WithManagerClock(c clock.Clock) ManagerOption {
 			m.Clock = c
 		}
 	}
+}
+
+// WithRLSMode configures whether PostgreSQL standalone audit transactions
+// execute transaction-local set_config calls (default RLSEnforced).
+func WithRLSMode(mode dbport.RLSMode) ManagerOption {
+	return func(m *Manager) {
+		m.RLSMode = mode
+	}
+}
+
+func (m *Manager) effectiveRLSMode() dbport.RLSMode {
+	if m.RLSMode != "" {
+		return m.RLSMode.Effective()
+	}
+	return m.Dialect.EffectiveRLSMode()
 }
 
 // WithIndexedProperties declares top-level ExtraProperties keys whose scalar
@@ -482,7 +498,7 @@ func readOnlyTxOpts(d dbport.Dialect) *sql.TxOptions {
 }
 
 func (m *Manager) setPGRLS(ctx context.Context, tx *sql.Tx, tenantID, scopeKind, scopeID string) error {
-	if m.Dialect.Effective().Engine != dbport.EnginePostgres {
+	if m.Dialect.Effective().Engine != dbport.EnginePostgres || m.effectiveRLSMode() != dbport.RLSEnforced {
 		return nil
 	}
 	_, err := tx.ExecContext(

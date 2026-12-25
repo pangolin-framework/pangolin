@@ -118,6 +118,14 @@ func dimensionKey(r Rule, sub Subject) (string, bool) {
 			return "", false
 		}
 		return "org:" + url.PathEscape(sub.TenantID) + ":" + url.PathEscape(sub.OrganizationID), true
+	case DimensionScope:
+		if sub.TenantID == "" || sub.ScopeKind == "" || sub.ScopeID == "" {
+			return "", false
+		}
+		if r.ScopeKind != "" && r.ScopeKind != sub.ScopeKind {
+			return "", false
+		}
+		return "scope:" + url.PathEscape(sub.TenantID) + ":" + url.PathEscape(sub.ScopeKind) + ":" + url.PathEscape(sub.ScopeID), true
 	case DimensionUser:
 		if sub.UserID == "" {
 			return "", false

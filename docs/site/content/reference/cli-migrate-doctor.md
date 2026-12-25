@@ -123,3 +123,11 @@ unset PANGOLIN_MIGRATION_DSN
 - 套用遷移後驗證專案與實機環境：前往 **[環境健檢：`pangolin doctor`](cli-doctor.md)**。
 - 依 Module DAG 執行冪等資料種子：前往 **[資料種子：`pangolin seed`](cli-seed.md)**。
 - 輸出 OpenAPI 規格：前往 **[規格輸出：`pangolin generate openapi`](cli-openapi-upgrade.md)**。
+
+
+---
+
+## 5. `pangolin migrate reconcile-rls` 與 `pangolin check`
+
+- **`pangolin migrate reconcile-rls --mode=enforced|app_only [--dsn DSN]`**：在持有部署鎖下雙向切換既有 PostgreSQL 資料庫之 RLS 姿態（免重灌資料、保留原始正規 SHA-256 checksum），同步更新 `rls_posture`。
+- **`pangolin check [--json]`**：由外部 CLI 直接執行 `EnforceAppArchitecture` AI 鐵籠、`EnforceModuleContracts`、`EnforceClockDiscipline`、`EnforceZeroEscapeBudget` 與 `archguard_test.go` 反竄改檢查（亦已整合進 `pangolin doctor`）。

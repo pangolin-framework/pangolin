@@ -87,3 +87,18 @@ func TestArchitectureGuardrails(t *testing.T) {
 :::tip[New in v0.9.0]
 開發期間可另行執行非阻塞的靜態中介順序警告檢查：`pangolin middleware-check -dir .`（或直接呼叫 `tools/archguard.CheckMiddlewareOrder`）。此工具與 `archguard.Check` 的 `Violation` 完全分流，單獨出現順序警告時結束碼為 `0`，不會自動改寫程式碼，也不進入啟動或請求執行期。首版規則包含 `MW_ORDER_RATELIMIT_BEFORE_CLIENT` 與 `MW_ORDER_FEATURE_BEFORE_PROPAGATION`，無法解析或型別不足的套件會列於 `Unanalyzed` 而不誤報。完整順序表與組裝指南見 [HTTP Middleware 組裝與 DI 綁定](../security/http-middleware.md)。
 :::
+
+
+---
+
+## 3. AI 鐵籠模式與外部裁判（`EnforceAppArchitecture` & `pangolin check`）
+
+`v0.10.0` 新增應用程式級硬鎖規則並由外部 CLI **`pangolin check [--json]`**（已整合進 `pangolin doctor` 與 `.githooks/pre-commit`）強制執行：
+
+- `APP_NO_SHADOW_PACKAGES`：僅允許核准骨架目錄（`cmd/*`、`foundation`、`internal/app`、`internal/devidp`、`contracts`、`modules/*`）；starter `books` 已遷至 `modules/books/`。
+- `APP_ENTRYPOINT_INTEGRITY`：禁止 `cmd/` 直接匯入或開啟資料庫；`cmd/api/main.go` 須呼叫 `app.Run` / `runtime.StartRoot`。
+- `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`：禁止業務套件直接呼叫 `http.ListenAndServe*`、`http.DefaultServeMux`、`http.Handle*`。
+- `GOMOD_NO_COMPETING_STACK`：阻擋私引平行 ORM / Router / Config（可於 `pangolin.json` 顯式列例外）。
+- `DIRECTIVE_BUDGET_LOCK`：預設 `EnforceZeroEscapeBudget: true`（未核准之 `//archguard:allow-*` 配額為 `0`）。
+- `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`：攔截 `IsAdmin` / `HasRole` 與角色字串比對，要求所有 `transport/*Endpoint` 顯式傳入 `WithPermission` 或 `WithPublicEntry`。
+- `CheckArchguardTestIntegrity`：若專案根目錄 `archguard_test.go` 被刪除、加上 `//go:build ignore`、呼叫 `t.Skip*` 或關閉必要旗標，立即回報 `ARCHGUARD_TAMPERED`。

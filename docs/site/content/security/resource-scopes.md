@@ -97,3 +97,15 @@ func OrganizationModule(authority organization.Authority) (module.Module, error)
 ## 下一步
 
 需要完整的組織建立、成員管理、移轉、Ownerless 復原與 Provider 替換功能？繼續閱讀 **[管理 Enterprise 與 Organization](organizations.md)**。
+
+
+---
+
+## 自訂與平行 DAG 權限隔離階層 SPI
+
+`v0.10.0` 在 `security/scope` 開放多模組貢獻與多父平行階層（Diamond DAG）契約：
+
+- **`RegistryBuilder` 與 `KindRegistration`**：啟動期靜態檢查無環、最大深度（`MaxScopeDepth = 8`）與平行 `Priority` 無平手歧義（`ErrAmbiguousPrecedence`）；`GovernanceOnly` 阻斷正向角色穿透而保留 Explicit Deny 縮限，`InheritPermissions` 允許標記 `Inheritable: true` 之角色向下繼承。
+- **Kahn 拓撲優先級線性化（`Ancestry`）**：多父節點（含 `InstancePriority` 覆寫）保證子層必排在共同祖先之前，並同時計算 `PositiveReachable` 與 `HardRestriction` 聯集。
+- **平行衝突裁決與擴充**：`security/policy.GrantAuthorizer` 支援預設 `ParallelDenyWins` 與顯式 `ParallelPrecedenceOverride`；`DefinitionBuilder.ExtendScopeKinds` 允許後期擴充既有權限適用階層。
+- **路由 Slug 解析與公開匿名唯讀**：`transport/http.RouteScopeResolver` 將可改名 Slug 安全轉譯為不可變 `ScopeRef`（Header 衝突回 `400 SCOPE_HINT_CONFLICT`）；`transport/http.WithAnonymousAllowed` 僅允許唯讀端點對 `AnonymousScopeProvider` 放行匿名讀取，`persistence/uow` 硬拒匿名寫入。

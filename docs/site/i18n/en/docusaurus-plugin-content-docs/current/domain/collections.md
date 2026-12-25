@@ -16,7 +16,7 @@ In one catalog, `pen` and `PEN` refer to the same product. Display names can cha
 
 ## Model a stationery kit
 
-At the root of the v0.9.2 checkout, create `playground/kit/main.go`. Packing order matters, so a `List` holds the contents. The entire kit is a `Dict` key for looking up the sales code.
+At the root of the v0.10.0 checkout, create `playground/kit/main.go`. Packing order matters, so a `List` holds the contents. The entire kit is a `Dict` key for looking up the sales code.
 
 ```go
 package main

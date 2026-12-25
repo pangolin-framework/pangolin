@@ -109,6 +109,9 @@ func formatGeneratedGo(relative string, raw []byte) ([]byte, error) {
 
 func (c CLI) writePresetModule(stage, name, preset string, p Project, dependencies []string) error {
 	target := filepath.Join(stage, "module")
+	if preset == "crud" {
+		return c.writeCRUDModule(target, name, p, dependencies)
+	}
 	if preset == "service" {
 		var imports strings.Builder
 		if len(dependencies) > 0 {
@@ -636,6 +639,11 @@ func (c CLI) doctorStatic(ctx context.Context) (Project, error) {
 		return p, errors.New("go build changed go.mod/go.sum")
 	}
 	fmt.Fprintln(c.Out, "[PASS] go build ./...")
+	if err = c.checkProject(nil); err != nil {
+		fmt.Fprintf(c.Out, "[FAIL] archguard: %v\n", err)
+		return p, err
+	}
+	fmt.Fprintln(c.Out, "[PASS] archguard")
 	return p, nil
 }
 

@@ -11,7 +11,7 @@ description: go-redis/v9 を隔離した独立 Go サブモジュール。複数
 ## サブモジュールのインストール
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.9.2
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
 ```
 
 ## 提供される Redis Lua バックエンド

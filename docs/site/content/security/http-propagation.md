@@ -41,3 +41,11 @@ func newInternalClient(ring keyring.KeyRing) (*http.Client, error) {
 	}, nil
 }
 ```
+
+
+---
+
+## 出站 HTTP 韌性客戶端與 RFC 8693 換證
+
+- **`github.com/pangolin-framework/pangolin/platform/httpclient`**：提供 Dial-time SSRF 守衛（防 DNS Rebinding 與雲端 Metadata）、預設阻擋 Redirect（啟用時跨網域剝離 `Authorization` / `Cookie`）、僅限冪等請求或含 `Idempotency-Key` 之有界重試（`clock.TimerClock` + `Retry-After`）、每主機熔斷器（`Closed` / `Open` / `HalfOpen`）、自動注入 `traceparent`，以及 `RedactURL` / `RedactHeaders`。
+- **`github.com/pangolin-framework/pangolin/transport/http/propagation/tokenexchange`**：零外部依賴 RFC 8693 OAuth 2.0 Token Exchange `http.RoundTripper`，強制 HTTPS、禁用 Redirect、以 `SHA-256(subjectToken)` 為快取鍵並支援 Singleflight 合併，失敗時 fail-closed 絕不轉送原始 Token 且遮罩機敏資訊。

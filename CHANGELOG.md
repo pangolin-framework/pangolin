@@ -5,6 +5,34 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-25
+
+Delivers the AI anti-bypass and permission-based authorization iron cage (`tools/archguard` + `pangolin check` + `pangolin module add --preset crud` + `modules/books/`), custom/parallel scope hierarchy core SPI and cross-module de-hardcoding, optional PostgreSQL RLS dual-mode (`enforced | app_only`) with bidirectional `pangolin migrate reconcile-rls`, public integration testing harness (`pangolintest`), optional DI UUID contract (`kernel/uid`), HTTP CORS/CSRF/multi-mode API versioning (`Path`/`Query`/`Header`)/SSE/streaming endpoints, resilient outbound HTTP client (`platform/httpclient`) with RFC 8693 token exchange (`transport/http/propagation/tokenexchange`), and the tri-locale Capability & Package Catalog pinned in `llms.txt`. Includes all `v0.9.2` `modules/pubkeyauth` live owner liveness fixes. Zero new third-party dependencies in root `go.mod`, zero historical `.sql` edits, and zero new database migrations.
+See [docs/release-notes/0.10.0.md](docs/release-notes/0.10.0.md) and [docs/evidence/v0.10.0.md](docs/evidence/v0.10.0.md).
+
+### Added
+
+- **Optional DI UUID & Postgres RLS Dual-Mode (`kernel/uid`, `persistence/database`, `persistence/postgres`, `persistence/migration`, `cmd/pangolin`)**:
+  - Added zero-external-dependency `kernel/uid` (`UUID`, `Generator`, monotonic RFC 9562 `NewV7(clk)`, `NewV4()`, `NewFake(...)`, host default Singleton via `kernel/runtime` / `kernel/app` `WithUID`).
+  - Added `database.RLSMode` (`enforced` default | `app_only`), `WithPostgresRLS(false)` Goose statement filter (preserving raw SQL SHA-256 checksums + recording `rls_posture`), fail-closed `CheckCompatibility` / `ValidateAppRole`, zero `set_config` overhead in `app_only`, bidirectional `ReconcilePostgresRLS` / `pangolin migrate reconcile-rls --mode=enforced|app_only`, and `UC-PGRLS-01`–`05` (catalogued in `tests/usecases/manifest.json` and `tests/quality/invariants.json`).
+- **Custom & Parallel Scope Hierarchy Core SPI (`security/scope`, `security/policy`, `platform/settings`, `platform/features`, `platform/ratelimit`, `modules/apikey`, `modules/aiworkspace`, `modules/mcp`, `transport/http`)**:
+  - Added multi-module `ScopeProvider` composition, Kahn priority DAG linearization (`Ancestry`), `InstancePriority`, `GovernanceOnly` / `InheritPermissions`, `ParallelDenyWins` / `ParallelPrecedenceOverride`, and `HardRestriction`.
+  - De-hardcoded core modules from `org.*`: N-layer dynamic `platform/settings` chain, `security/policy.GrantAuthorizer`, `modules/apikey` `ScopePolicy` (`exact`/`subtree`/`allowlist`), `platform/features` ceiling intersection, `platform/ratelimit` `DimensionScope`, `modules/aiworkspace` dynamic ancestor resolution, `modules/mcp` `ScopeModeMultiScope`, and `transport/http.RouteScopeResolver`.
+- **Public Testing Harness, Web/API/Streaming Boundaries & Resilient Outbound HTTP (`pangolintest`, `transport/http`, `platform/httpclient`, `transport/http/propagation/tokenexchange`)**:
+  - Added `pangolintest` (real SQLite + Goose migrations + UOW + `security/policy` + fake clock/UID + HTTP client) with >=90% statement coverage.
+  - Added `NewCORSMiddleware`, `NewCSRFProtector`, `NewVersionedRouterWithConfig` (`Path`/`Query`/`Header` single and combined modes, `AMBIGUOUS_API_VERSION`, `UnspecifiedPolicy`, `Vary`, OpenAPI 3.1 dedup), `SSEEndpoint`, `StreamUploadEndpoint`, and `StreamDownloadEndpoint`.
+  - Added `platform/httpclient` (SSRF + DNS-rebinding guard, `TimerClock` retry + `Retry-After`, circuit breaker, timeout budget, `traceparent`, redaction) and stdlib RFC 8693 `transport/http/propagation/tokenexchange`.
+- **AI Iron Cage, `pangolin check`, `--preset crud` & Capability Catalog (`tools/archguard`, `internal/scaffold`, `cmd/pangolin`, `docs/site`)**:
+  - Added `EnforceAppArchitecture` (`APP_NO_SHADOW_PACKAGES`, `APP_ENTRYPOINT_INTEGRITY`, `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`, `GOMOD_NO_COMPETING_STACK`, `DIRECTIVE_BUDGET_LOCK`, `AUTHZ_NO_RBAC_BYPASS`, `AUTHZ_ENDPOINT_REQUIRES_POLICY`).
+  - Added `pangolin check [--json]` (including `archguard_test.go` anti-tamper), `pangolin new --postgres-rls=enforced|app_only`, scaffolded `modules/books/` starter (removing hardcoded `CHECK(scope_kind='tenant')`), 4 AI rule files (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/pangolin.mdc`), `.githooks/pre-commit`, `pangolin upgrade runtime` AI rule sync, and `pangolin module add <name> --preset crud`.
+  - Added tri-locale `getting-started/capability-catalog.md` (pinned in `llms.txt`), `fundamentals/uid.md`, and `reference/testing-harness.md`, plus `v0.10.0` updates across 9 existing tri-locale docs.
+
+### Changed
+
+- Updated `UC-CLI-04` (`tests/usecases/cli/cli_p1_uc_test.go` and `tests/usecases/manifest.json`) to test `--preset unknown` now that `--preset crud` is implemented.
+- Added `pangolintest` to `framework_package_prefixes` in `tests/quality/standard.json` alongside 4 new `Fuzz*` targets, 2 T3 adversarial tests, and 1 T4 concurrency test.
+- Included all `v0.9.2` `modules/pubkeyauth` live owner account liveness fixes and `check_go_get.py` worktree env isolation on `develop`.
+
 ## [0.9.2] - 2026-12-25
 
 Security hotfix on `main` (`v0.9.1` -> `v0.9.2`) enforcing live owner account liveness across `modules/pubkeyauth` so suspended or inactive accounts can no longer pass device-key authentication or enrollment/rotation/challenge flows. Deprecated `modules/deviceauth` (retired in `v0.6.0`) is explicitly excluded. Zero database migrations, zero new third-party dependencies, and zero `pubkeyauth.Store` changes.

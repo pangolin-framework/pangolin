@@ -9,7 +9,7 @@ description: Walk through ticket classification and document search/refund appro
 > **Prerequisites**　[AI, Tools & MCP Overview](index.md) · [Unit of Work](../data/unit-of-work.md) · [Authorization](../security/authorization.mdx)
 
 :::tip[New in v0.9.0]
-`modules/ai`, `modules/aitools`, and `internal/jsonschema` live in the root module (zero new third-party packages). `modules/ai/openai` is an optional nested Go sub-module (`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.2`). Core `transport/http/endpoints.go` stays completely unchanged.
+`modules/ai`, `modules/aitools`, and `internal/jsonschema` live in the root module (zero new third-party packages). `modules/ai/openai` is an optional nested Go sub-module (`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.10.0`). Core `transport/http/endpoints.go` stays completely unchanged.
 :::
 
 Suppose your support system already handles incoming tickets and you now have two concrete goals:

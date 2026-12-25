@@ -167,3 +167,12 @@ func (m *ServerModule) Start(ctx context.Context, rt module.Runtime) error {
 開発時は `pangolin middleware-check -dir .` または `tools/archguard.CheckMiddlewareOrder` で静的に証明された順序競合を検出できます（警告のみなら終了コード `0`、コードの自動書き換えは行いません）。詳細は [アーキテクチャガードレール（archguard）と AI アンチパターン対策](../reference/archguard-and-anti-patterns.md) を参照してください。
 
 型付き起動オプションについては [型付き起動オプション（Options）](../fundamentals/options.md) を参照してください。
+
+
+---
+
+## 7. CORS・Session CSRF・制御付きストリーミング端点（`transport/http`）
+
+- **Fail-Closed CORS（`NewCORSMiddleware`）**：空設定と `*` + `AllowCredentials: true` の併用を拒否し、`Vary: Origin` を常時付与。非許可 Origin には `Access-Control-Allow-*` を一切返しません。
+- **Session CSRF（`NewCSRFProtector` / `SessionCSRFCredentials`）**：`Sec-Fetch-Site`・`Origin`/`Referer` に加え、`security/keyring` HMAC トークン（`X-CSRF-Token` または `r.Body` 復元付き `_csrf` フォーム）を検証します。
+- **ストリーミング端点**：`SSEEndpoint` は `200 OK` 前に認証／認可と UOW 不在を確認し、`SetWriteDeadline`・`clock.EffectiveTimer` ハートビート・`runtime.BeforeCancel` 終了イベントに対応。`StreamUploadEndpoint` と `StreamDownloadEndpoint` で安全にファイル入出力します。

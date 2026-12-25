@@ -166,3 +166,15 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 ## 次のステップ
 
 - バージョン固定や安全なアップグレード手順を確認したい場合は **[バージョン選択と安全なアップグレードガイド](../reference/upgrading.md)** へ進みましょう。
+
+
+---
+
+## 5. 全モード API バージョニング（`Path` / `Query` / `Header`）
+
+`v0.10.0` では既存の `NewVersionedRouter()` を維持しつつ、`NewVersionedRouterWithConfig(VersionRouterConfig)` を追加しました：
+
+- `VersionLocationPath`・`VersionLocationQuery`（既定 `api-version`）・`VersionLocationHeader`（既定 `X-API-Version`）の単一および併用に対応し、同一の保護済み Handler を基底ルートへ二重マウントします。
+- 複数指定が競合した場合は `400 AMBIGUOUS_API_VERSION`、未対応バージョンは `400 UNSUPPORTED_API_VERSION` と `API-Supported-Versions` を返します（`Path` 単独は `404` 維持）。
+- `UnspecifiedPolicy` で `UnspecifiedReject`・`UnspecifiedAssumeVersion`・`UnspecifiedAssumeLatestActive` を選択できます。
+- `Header` 有効時は `Vary: <HeaderName>` を付与し、`OpenAPIDocuments` は `PrimaryLocation` 基準で重複排除します。

@@ -74,7 +74,7 @@ func NewModule(cfgOpts ...options.Configure[Settings]) *Module {
 	return &Module{
 		Base: module.Base{
 			Name:    "aiworkspace",
-			Version: "0.9.2",
+			Version: "0.10.0",
 		},
 		ConfigureOptions: append([]options.Configure[Settings](nil), cfgOpts...),
 	}

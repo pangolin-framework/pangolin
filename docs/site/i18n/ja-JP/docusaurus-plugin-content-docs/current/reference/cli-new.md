@@ -7,7 +7,7 @@ description: pangolin new を用いて tenant-only、organization-enabled、ま�
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-`pangolin new` は**現在の作業ディレクトリ配下**に、単独でビルド・テスト可能な Go モジュラーモノリスプロジェクトを新規作成し、CLI と同一バージョン（`0.9.2`）の `framework/` ランタイムと `runtime-manifest.json` ハッシュマニフェストを同梱します。
+`pangolin new` は**現在の作業ディレクトリ配下**に、単独でビルド・テスト可能な Go モジュラーモノリスプロジェクトを新規作成し、CLI と同一バージョン（`0.10.0`）の `framework/` ランタイムと `runtime-manifest.json` ハッシュマニフェストを同梱します。
 
 > **作業ディレクトリの注意**: `pangolin new` を実行する前に、作成先プロジェクトの**親ディレクトリ**へ移動してください。
 
@@ -80,7 +80,7 @@ CLI のインストール、プロジェクト作成、単体テスト実行、D
 
 ```powershell
 # 1. pangolin CLI をインストール（既にインストール済みの場合はスキップ）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 2. 作成先の親ディレクトリでプロジェクトを作成（必要に応じて --with organization や --realtime を追加）
 pangolin new bookstore --template modular-monolith
@@ -99,7 +99,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. pangolin CLI をインストール（既にインストール済みの場合はスキップ）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 2. 作成先の親ディレクトリでプロジェクトを作成（必要に応じて --with organization や --realtime を追加）
 pangolin new bookstore --template modular-monolith
@@ -120,9 +120,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - `pangolin new` が成功すると次のように出力されます。
   ```text
-  Created bookstore profile tenant-only runtime 0.9.2
+  Created bookstore profile tenant-only runtime 0.10.0
   ```
-  （`--with organization` を付けた場合は `Created bookstore-org profile organization-enabled runtime 0.9.2`）
+  （`--with organization` を付けた場合は `Created bookstore-org profile organization-enabled runtime 0.10.0`）
 - `/readyz` ヘルスチェックは HTTP **`204`** を返します。
 
 ### 複数の生成プロジェクトを同時に起動する（カスタムポート）
@@ -163,3 +163,12 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## 次のステップ
 
 プロジェクトの作成と起動確認ができたら、次は **[モジュール追加：`pangolin module add`](cli-module.md)** で最初の独自業務モジュールを追加しましょう。
+
+
+---
+
+## `v0.10.0` 追加オプションと出力
+
+- **`--postgres-rls=enforced|app_only`**：`pangolin.json` と `foundation` の既定 PostgreSQL RLS モードを指定します（`PANGOLIN_POSTGRES_RLS_MODE` で上書き可）。
+- **標準 `modules/books/` サンプル**：`internal/` から移行し、`CHECK(scope_kind='tenant')` を撤去しました。
+- **4 種類の AI ルールファイルとフック**：`AGENTS.md`・`CLAUDE.md`・`.github/copilot-instructions.md`・`.cursor/rules/pangolin.mdc`・`.githooks/pre-commit` を生成し、`pangolin upgrade runtime` 時に同期更新します。

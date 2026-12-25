@@ -51,6 +51,14 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
+	RLSMode dbport.RLSMode
+}
+
+func (s *Store) effectiveRLSMode() dbport.RLSMode {
+	if s.RLSMode != "" {
+		return s.RLSMode.Effective()
+	}
+	return s.Dialect.EffectiveRLSMode()
 }
 
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
@@ -155,7 +163,7 @@ func (s *Store) withReadTx(ctx context.Context, fn func(r sqlRunner) error) erro
 	if err != nil && !errors.Is(err, uow.ErrRequired) {
 		return err
 	}
-	if s.Dialect.Effective().Engine == dbport.EnginePostgres {
+	if s.Dialect.Effective().Engine == dbport.EnginePostgres && s.effectiveRLSMode() == dbport.RLSEnforced {
 		if _, ok := scope.Current(ctx); ok {
 			//archguard:allow-raw-sql reason=infrastructure blob store standalone read transaction setting PostgreSQL FORCE RLS scope outside business UOW
 			tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -221,7 +229,7 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(r sqlRunner) error) err
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if s.Dialect.Effective().Engine == dbport.EnginePostgres {
+	if s.Dialect.Effective().Engine == dbport.EnginePostgres && s.effectiveRLSMode() == dbport.RLSEnforced {
 		if err := applyPostgresRLSScope(ctx, tx); err != nil {
 			return err
 		}

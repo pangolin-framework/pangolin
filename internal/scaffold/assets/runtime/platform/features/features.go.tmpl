@@ -164,3 +164,34 @@ func (s *Service) Evaluate(ctx context.Context, key string) (Value, error) {
 	}
 	return result, nil
 }
+
+// RequireScopedQuota enforces both an optional tenant-level commercial plan
+// quota (planEval + planFeature) and an optional scoped hierarchical quota
+// ceiling (scopedSvc + scopedCapFeature) against projectedUsage in one call.
+func RequireScopedQuota(
+	ctx context.Context,
+	planEval *PlanEvaluator,
+	planFeature string,
+	scopedSvc *Service,
+	scopedCapFeature string,
+	projectedUsage int64,
+) error {
+	if ctx == nil || projectedUsage < 0 {
+		return ErrInvalid
+	}
+	if planEval != nil && strings.TrimSpace(planFeature) != "" {
+		if err := planEval.RequireQuota(ctx, planFeature, projectedUsage); err != nil {
+			return err
+		}
+	}
+	if scopedSvc != nil && strings.TrimSpace(scopedCapFeature) != "" {
+		val, err := scopedSvc.Evaluate(ctx, scopedCapFeature)
+		if err != nil {
+			return err
+		}
+		if projectedUsage > val.Quota {
+			return ErrQuotaExceeded
+		}
+	}
+	return nil
+}

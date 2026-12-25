@@ -105,12 +105,20 @@ func RegisterManagementPermissions(b *DefinitionBuilder) error {
 	return nil
 }
 
+// ScopeKindExtension records an explicit startup-time extension of an existing
+// permission definition's AllowedScopeKinds to support late-added custom kinds.
+type ScopeKindExtension struct {
+	Kind string `json:"kind"`
+	Code string `json:"code"`
+}
+
 // DefinitionBuilder collects groups and permission definitions before freezing
 // them into an immutable Registry.
 type DefinitionBuilder struct {
-	groups map[string]PermissionGroup
-	defs   map[string]PermissionDefinition
-	err    error
+	groups     map[string]PermissionGroup
+	defs       map[string]PermissionDefinition
+	extensions []ScopeKindExtension
+	err        error
 }
 
 // NewDefinitionBuilder creates a new builder for a permission Registry.
@@ -179,6 +187,54 @@ func (b *DefinitionBuilder) Add(d PermissionDefinition) *DefinitionBuilder {
 		b.groups[d.Group] = PermissionGroup{Name: d.Group}
 	}
 	b.defs[d.Code] = d.clone()
+	return b
+}
+
+// ExtendScopeKinds explicitly appends kind to AllowedScopeKinds for each
+// matching permission code or permission group name (for late-added custom
+// hierarchies without modifying upstream modules). Definitions with empty
+// AllowedScopeKinds already accept every scope kind and remain unrestricted.
+func (b *DefinitionBuilder) ExtendScopeKinds(kind string, codesOrGroups ...string) *DefinitionBuilder {
+	if b == nil || b.err != nil {
+		return b
+	}
+	kind = strings.TrimSpace(kind)
+	if kind == "" || kind == "*" || len(codesOrGroups) == 0 {
+		b.err = fmt.Errorf("%w: ExtendScopeKinds requires non-empty kind and targets", ErrInvalid)
+		return b
+	}
+	for _, target := range codesOrGroups {
+		target = strings.TrimSpace(target)
+		if target == "" {
+			b.err = fmt.Errorf("%w: empty target in ExtendScopeKinds", ErrInvalid)
+			return b
+		}
+		matched := false
+		if def, ok := b.defs[target]; ok {
+			matched = true
+			if len(def.AllowedScopeKinds) > 0 && !slices.Contains(def.AllowedScopeKinds, kind) {
+				def.AllowedScopeKinds = append(def.AllowedScopeKinds, kind)
+				slices.Sort(def.AllowedScopeKinds)
+				b.defs[target] = def
+				b.extensions = append(b.extensions, ScopeKindExtension{Kind: kind, Code: target})
+			}
+		}
+		if _, isGroup := b.groups[target]; isGroup {
+			matched = true
+			for code, def := range b.defs {
+				if def.Group == target && len(def.AllowedScopeKinds) > 0 && !slices.Contains(def.AllowedScopeKinds, kind) {
+					def.AllowedScopeKinds = append(def.AllowedScopeKinds, kind)
+					slices.Sort(def.AllowedScopeKinds)
+					b.defs[code] = def
+					b.extensions = append(b.extensions, ScopeKindExtension{Kind: kind, Code: code})
+				}
+			}
+		}
+		if !matched {
+			b.err = fmt.Errorf("%w: ExtendScopeKinds target %q matches no permission code or group", ErrUndefinedPermission, target)
+			return b
+		}
+	}
 	return b
 }
 
@@ -265,22 +321,43 @@ func (b *DefinitionBuilder) Build() (*Registry, error) {
 		slices.Sort(list)
 		children[parent] = list
 	}
+	exts := make([]ScopeKindExtension, len(b.extensions))
+	copy(exts, b.extensions)
+	slices.SortFunc(exts, func(a, c ScopeKindExtension) int {
+		if cmp := strings.Compare(a.Kind, c.Kind); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.Code, c.Code)
+	})
 	return &Registry{
-		groups:    groups,
-		defs:      defs,
-		codes:     codes,
-		ancestors: ancestors,
-		children:  children,
+		groups:     groups,
+		defs:       defs,
+		codes:      codes,
+		ancestors:  ancestors,
+		children:   children,
+		extensions: exts,
 	}, nil
 }
 
 // Registry is an immutable, validated catalog of all declared permissions.
 type Registry struct {
-	groups    []PermissionGroup
-	defs      map[string]PermissionDefinition
-	codes     []string
-	ancestors map[string][]string
-	children  map[string][]string
+	groups     []PermissionGroup
+	defs       map[string]PermissionDefinition
+	codes      []string
+	ancestors  map[string][]string
+	children   map[string][]string
+	extensions []ScopeKindExtension
+}
+
+// ScopeKindExtensions returns the audited list of explicit ExtendScopeKinds
+// additions recorded when the Registry was built.
+func (r *Registry) ScopeKindExtensions() []ScopeKindExtension {
+	if r == nil || len(r.extensions) == 0 {
+		return nil
+	}
+	out := make([]ScopeKindExtension, len(r.extensions))
+	copy(out, r.extensions)
+	return out
 }
 
 // NewRegistry builds a validated Registry directly from providers.

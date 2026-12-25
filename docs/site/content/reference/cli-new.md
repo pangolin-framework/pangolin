@@ -7,7 +7,7 @@ description: 使用 pangolin new 建立 tenant-only、organization-enabled 或�
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-`pangolin new` 會在**目前工作目錄下**建立一個全新、可獨立編譯與測試的 Go 模組化單體專案，並內附與 CLI 同源版本（`0.9.2`）的 `framework/` Runtime 與 `runtime-manifest.json` 雜湊清單。
+`pangolin new` 會在**目前工作目錄下**建立一個全新、可獨立編譯與測試的 Go 模組化單體專案，並內附與 CLI 同源版本（`0.10.0`）的 `framework/` Runtime 與 `runtime-manifest.json` 雜湊清單。
 
 > **工作目錄提醒**：請先切換到目標專案的**上層資料夾**再執行 `pangolin new`。
 
@@ -80,7 +80,7 @@ bookstore/
 
 ```powershell
 # 1. 安裝 pangolin CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 2. 在目標上層目錄建立專案（可依需求加上 --with organization 或 --realtime）
 pangolin new bookstore --template modular-monolith
@@ -99,7 +99,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. 安裝 pangolin CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 2. 在目標上層目錄建立專案（可依需求加上 --with organization 或 --realtime）
 pangolin new bookstore --template modular-monolith
@@ -120,9 +120,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - `pangolin new` 成功時印出：
   ```text
-  Created bookstore profile tenant-only runtime 0.9.2
+  Created bookstore profile tenant-only runtime 0.10.0
   ```
-  （加上 `--with organization` 則為 `Created bookstore-org profile organization-enabled runtime 0.9.2`）
+  （加上 `--with organization` 則為 `Created bookstore-org profile organization-enabled runtime 0.10.0`）
 - `/readyz` 健康檢查回傳 HTTP **`204`**。
 
 ### 同時啟動多個生成專案（自訂 Port）
@@ -163,3 +163,12 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## 下一步
 
 專案建立並跑通後，接著學習用 **[新增模組：`pangolin module add`](cli-module.md)** 加入第一個自己的業務模組。
+
+
+---
+
+## `v0.10.0` 新增選項與產出
+
+- **`--postgres-rls=enforced|app_only`**：設定專案預設 PostgreSQL RLS 模式（寫入 `pangolin.json` 與 `foundation` 預設值，可於執行期以 `PANGOLIN_POSTGRES_RLS_MODE` 覆寫）。
+- **標準 `modules/books/` 示範**：不再放置於 `internal/{domain,application,infrastructure}`，並移除 `tenant-only` 業務表上寫死的 `CHECK(scope_kind='tenant')`。
+- **四份 AI 規則檔與 Hook**：自動產出 `AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`.cursor/rules/pangolin.mdc` 及 `.githooks/pre-commit`（執行 `pangolin check`），並於 `pangolin upgrade runtime` 同步維護。

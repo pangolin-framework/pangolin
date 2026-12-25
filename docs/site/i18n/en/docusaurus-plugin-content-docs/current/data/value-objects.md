@@ -14,7 +14,7 @@ If you are new to this topic, start with [Value Object basics](../domain/value-o
 
 ## Build a validated money value
 
-Create `model/money.go` at the root of the v0.9.2 checkout. Embed `domain.ValueObject` directly as the first field and keep the data private. Validate each instance so zero cents is valid but an empty currency is rejected.
+Create `model/money.go` at the root of the v0.10.0 checkout. Embed `domain.ValueObject` directly as the first field and keep the data private. Validate each instance so zero cents is valid but an empty currency is rejected.
 
 ```go
 package example
@@ -48,7 +48,7 @@ func (m Money) Cents() int64 { return m.cents }
 
 ## Generate and check both versions
 
-Run these commands from the v0.9.2 checkout root. The first writes `model/zz_pangolin_vo.gen.go`. The second only checks for missing or stale output. With a matching CLI installed, replace `go run ./cmd/pangolin` with `pangolin`.
+Run these commands from the v0.10.0 checkout root. The first writes `model/zz_pangolin_vo.gen.go`. The second only checks for missing or stale output. With a matching CLI installed, replace `go run ./cmd/pangolin` with `pangolin`.
 
 ```sh
 go run ./cmd/pangolin vo -dir ./model -versions 2

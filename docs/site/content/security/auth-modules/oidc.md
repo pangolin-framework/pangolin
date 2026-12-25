@@ -42,7 +42,7 @@ description: 完整教學如何安裝獨立子模組 modules/identity/oidc、執
 因為 `modules/identity/oidc` 擁有自己的 `go.mod`，請先把它加入你的專案相依：
 
 ```bash
-go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.9.2
+go get github.com/pangolin-framework/pangolin/modules/identity/oidc@v0.10.0
 ```
 
 接著把 `oidc.MigrationsFor(dialect.Engine)` 加入你的資料庫遷移清單（注意必須先跑過 `4400001_identity.sql`）：

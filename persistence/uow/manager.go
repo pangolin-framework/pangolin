@@ -346,6 +346,9 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 	if mode == AccessDefault {
 		mode = ReadOnly
 	}
+	if mode == ReadWrite && b.Principal.Kind == scope.PrincipalAnonymous {
+		return reject(scope.ErrDenied, scope.ErrDenied)
+	}
 	transactional := o.Transaction == Transactional || o.Transaction == TransactionAuto && (mode == ReadWrite || resRLS)
 	if !transactional && (mode == ReadWrite || resRLS || o.Isolation != IsolationDefault) {
 		return reject(ErrOptionsInvalid, nil)

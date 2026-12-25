@@ -13,6 +13,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
+	"github.com/pangolin-framework/pangolin/kernel/uid"
 )
 
 // Fixed kernel runtime budgets. They are NOT configurable through
@@ -40,6 +41,7 @@ type runOptions struct {
 	startupChecks  []func(context.Context, module.Runtime) error
 	participants   []runtime.Participant
 	clock          clock.Clock
+	uid            uid.Generator
 	onReady        []func()
 	rootVisitor    runtime.RootVisitor
 	hasRootVisitor bool
@@ -77,6 +79,12 @@ func Participants(participants ...runtime.Participant) RunOption {
 // registered by kernel/runtime for the application composition.
 func WithClock(clk clock.Clock) RunOption {
 	return func(o *runOptions) { o.clock = clk }
+}
+
+// WithUID overrides the shared Singleton uid.Generator registered by
+// kernel/runtime for the application composition.
+func WithUID(gen uid.Generator) RunOption {
+	return func(o *runOptions) { o.uid = gen }
 }
 
 // WithRootVisitor registers a single-pass RootVisitor executed once per module
@@ -159,6 +167,7 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 		CleanupTimeout: defaultCleanupTimeout,
 		StartupChecks:  o.startupChecks,
 		Clock:          o.clock,
+		UID:            o.uid,
 	}, sources, o.participants...)
 	if err != nil {
 		return err

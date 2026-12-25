@@ -34,9 +34,10 @@ type PolicyResolver struct {
 	Store     Store
 	Templates *TemplateRegistry
 	Catalog   *aitools.Catalog
-	Settings  SettingsResolver
-	Features  FeatureEvaluator
-	Ancestry  settings.Ancestry
+	Settings      SettingsResolver
+	Features      FeatureEvaluator
+	Ancestry      settings.Ancestry
+	ScopeAncestry scope.Ancestry
 }
 
 type resolvedCeilings struct {
@@ -243,6 +244,35 @@ func resolveBoolSetting(ctx context.Context, sr SettingsResolver, key string) (b
 
 func (r *PolicyResolver) buildScopeChain(ctx context.Context, b scope.ScopeBinding) ([]scope.ScopeRef, error) {
 	owner := b.Ref
+	sa := r.ScopeAncestry
+	if sa == nil && r.Ancestry != nil {
+		if cast, ok := r.Ancestry.(scope.Ancestry); ok {
+			sa = cast
+		}
+	}
+	if sa != nil {
+		ancestors, err := sa.Ancestors(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		chain := []scope.ScopeRef{owner}
+		seen := map[scope.ScopeRef]bool{owner: true}
+		for _, anc := range ancestors {
+			if scope.Validate(anc.Ref) != nil || anc.Ref.TenantID != owner.TenantID {
+				return nil, scope.ErrDenied
+			}
+			if !seen[anc.Ref] {
+				seen[anc.Ref] = true
+				chain = append(chain, anc.Ref)
+			}
+		}
+		tenantRef := scope.ScopeRef{TenantID: owner.TenantID, Kind: "tenant", ID: owner.TenantID}
+		if !seen[tenantRef] {
+			chain = append(chain, tenantRef)
+		}
+		chain = append(chain, scope.ScopeRef{})
+		return chain, nil
+	}
 	chain := []scope.ScopeRef{owner}
 	switch owner.Kind {
 	case "org.organization":

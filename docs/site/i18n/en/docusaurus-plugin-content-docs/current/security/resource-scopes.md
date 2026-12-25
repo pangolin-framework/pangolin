@@ -97,3 +97,15 @@ Before opening **every new top-level UOW**, the framework re-verifies the curren
 ## Next Steps
 
 Need full organization creation, membership management, transfers, Ownerless recovery, and Provider replacement? Continue to **[Managing Enterprises and Organizations](organizations.md)**.
+
+
+---
+
+## Custom & Parallel DAG Scope Hierarchy SPI
+
+`v0.10.0` opens multi-module, multi-parent (Diamond DAG) scope hierarchy registration in `security/scope`:
+
+- **`RegistryBuilder` & `KindRegistration`**: Validates acyclicity, `MaxScopeDepth = 8`, and distinct parallel priorities (`ErrAmbiguousPrecedence`) at startup. `GovernanceOnly` blocks positive role cascading while propagating explicit denies; `InheritPermissions` propagates direct user grants and `Inheritable: true` roles.
+- **Kahn Topological Priority Linearization (`Ancestry`)**: Guarantees children precede shared ancestors (including `InstancePriority` overrides) while unioning `PositiveReachable` and `HardRestriction`.
+- **Conflict Modes & Extensions**: `security/policy.GrantAuthorizer` supports `ParallelDenyWins` (default) and `ParallelPrecedenceOverride`; `DefinitionBuilder.ExtendScopeKinds` lets late-added custom kinds reuse existing permissions.
+- **Slug Routing & Opt-In Anonymous Reads**: `transport/http.RouteScopeResolver` resolves mutable slugs to immutable `ScopeRef` values (`400 SCOPE_HINT_CONFLICT` on mismatch). `transport/http.WithAnonymousAllowed` is read-only only and `persistence/uow` hard-blocks anonymous `ReadWrite` transactions.

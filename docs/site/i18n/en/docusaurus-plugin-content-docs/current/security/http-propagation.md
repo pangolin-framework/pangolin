@@ -41,3 +41,11 @@ func newInternalClient(ring keyring.KeyRing) (*http.Client, error) {
 	}, nil
 }
 ```
+
+
+---
+
+## Outbound HTTP Resilience Client & RFC 8693 Token Exchange
+
+- **`github.com/pangolin-framework/pangolin/platform/httpclient`**: Provides dial-time SSRF protection (blocking DNS rebinding and cloud metadata), redirect refusal by default (stripping `Authorization` / `Cookie` across origins when enabled), idempotent-only retries driven by `clock.TimerClock` and bounded `Retry-After`, per-host circuit breakers, W3C `traceparent` injection, and `RedactURL` / `RedactHeaders`.
+- **`github.com/pangolin-framework/pangolin/transport/http/propagation/tokenexchange`**: Zero-dependency RFC 8693 OAuth 2.0 Token Exchange `http.RoundTripper` enforcing HTTPS, disabling redirects, caching by `SHA-256(subjectToken)` with singleflight coalescing, failing closed without forwarding the original token, and redacting secrets from errors.

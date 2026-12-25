@@ -152,6 +152,9 @@ func (h *host) Start(ctx context.Context, modules []module.Module) (err error) {
 	if err = di.ProvideClock(providers, h.options.Clock); err != nil {
 		return err
 	}
+	if err = di.ProvideUIDGenerator(providers, h.options.UID, nil); err != nil {
+		return err
+	}
 	b := &builder{Builder: providers, defaults: map[string]string{}}
 	for _, phase := range []struct {
 		name string

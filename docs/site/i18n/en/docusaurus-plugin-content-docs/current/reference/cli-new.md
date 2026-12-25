@@ -7,7 +7,7 @@ description: Create a standalone tenant-only, organization-enabled, or SignalR r
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-`pangolin new` creates a brand-new, independently buildable and testable Go modular monolith project in the **current working directory**, bundled with the matching `0.9.2` `framework/` runtime and `runtime-manifest.json` checksum manifest.
+`pangolin new` creates a brand-new, independently buildable and testable Go modular monolith project in the **current working directory**, bundled with the matching `0.10.0` `framework/` runtime and `runtime-manifest.json` checksum manifest.
 
 > **Working Directory Reminder**: Switch to the **parent directory** of your target project before running `pangolin new`.
 
@@ -80,7 +80,7 @@ The steps below show how to install the CLI, scaffold a project, run unit tests,
 
 ```powershell
 # 1. Install the pangolin CLI (skip if already installed)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 2. Create the project from the target parent directory (optionally add --with organization or --realtime)
 pangolin new bookstore --template modular-monolith
@@ -99,7 +99,7 @@ docker compose up -d --build --wait
 
 ```bash
 # 1. Install the pangolin CLI (skip if already installed)
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 2. Create the project from the target parent directory (optionally add --with organization or --realtime)
 pangolin new bookstore --template modular-monolith
@@ -120,9 +120,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18281/readyz
 
 - When `pangolin new` succeeds, it prints:
   ```text
-  Created bookstore profile tenant-only runtime 0.9.2
+  Created bookstore profile tenant-only runtime 0.10.0
   ```
-  (With `--with organization`, it prints `Created bookstore-org profile organization-enabled runtime 0.9.2`.)
+  (With `--with organization`, it prints `Created bookstore-org profile organization-enabled runtime 0.10.0`.)
 - The `/readyz` health check returns HTTP **`204`**.
 
 ### Running Multiple Generated Projects Simultaneously (Custom Ports)
@@ -163,3 +163,12 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## Next Step
 
 Once your project builds and boots cleanly, learn how to add your first business module with **[Adding Modules: `pangolin module add`](cli-module.md)**.
+
+
+---
+
+## `v0.10.0` Options & Output
+
+- **`--postgres-rls=enforced|app_only`**: Sets the project's default PostgreSQL RLS posture in `pangolin.json` and `foundation` (overridable via `PANGOLIN_POSTGRES_RLS_MODE`).
+- **Standard `modules/books/` starter**: Moved out of `internal/{domain,application,infrastructure}` and removes hardcoded `CHECK(scope_kind='tenant')` constraints.
+- **Four AI rule files & pre-commit hook**: Generates `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/pangolin.mdc`, and `.githooks/pre-commit` (calling `pangolin check`), refreshed automatically on `pangolin upgrade runtime`.

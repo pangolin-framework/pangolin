@@ -9,7 +9,7 @@ description: 從客服工單分類與文件搜尋／核准實例出發，學會�
 > **前置閱讀**　[AI、工具與 MCP 總覽](index.md) · [工作單元（UOW）](../data/unit-of-work.md) · [權限與授權](../security/authorization.mdx)
 
 :::tip[New in v0.9.0]
-`modules/ai`、`modules/aitools`、`internal/jsonschema` 位於根模組（零新增第三方套件）；`modules/ai/openai` 為獨立嵌套 Go 子模組（安裝指令：`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.2`）。核心 `transport/http/endpoints.go` 零修改。
+`modules/ai`、`modules/aitools`、`internal/jsonschema` 位於根模組（零新增第三方套件）；`modules/ai/openai` 為獨立嵌套 Go 子模組（安裝指令：`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.10.0`）。核心 `transport/http/endpoints.go` 零修改。
 :::
 
 假設你的客服系統已經能收工單，現在有兩個實際需求：

@@ -9,9 +9,9 @@ import TabItem from '@theme/TabItem';
 
 這一頁彙整了 panGOlin 所有可直接執行的範例程式。你可以先從**無需啟動外部服務**的基礎範例跑起，確認行為符合預期後，再直接參考或搬移到自己的專案。
 
-**選擇範例版本**　書店結帳需要包含 `examples/basics/checkout` 的 **v0.9.2**。已有這份原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
+**選擇範例版本**　書店結帳需要包含 `examples/basics/checkout` 的 **v0.10.0**。已有這份原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
 
-若要執行已發布的 **v0.9.2** 基礎範例，可先執行 `git clone --branch v0.9.2 https://github.com/pangolin-framework/pangolin.git`，再從下載位置進入範例目錄。
+若要執行已發布的 **v0.10.0** 基礎範例，可先執行 `git clone --branch v0.10.0 https://github.com/pangolin-framework/pangolin.git`，再從下載位置進入範例目錄。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -58,7 +58,7 @@ cd pangolin/examples/basics
 
 :::tip[New in v0.9.0]
 
-[書店結帳](../domain/checkout.mdx)透過真實 HTTP API 串起六個領域概念。在 **v0.9.2** 的 `examples/basics` 執行 `go run ./checkout` 自動核對結帳與回滾，或用 `go run ./checkout -serve` 啟動服務，以 curl 操作。執行 `go test ./checkout/...` 驗證各層。
+[書店結帳](../domain/checkout.mdx)透過真實 HTTP API 串起六個領域概念。在 **v0.10.0** 的 `examples/basics` 執行 `go run ./checkout` 自動核對結帳與回滾，或用 `go run ./checkout -serve` 啟動服務，以 curl 操作。執行 `go test ./checkout/...` 驗證各層。
 
 從 `bootstrap/checkout.go` 看結帳模組如何公開 `Confirmation` 和 `Inquiry`，再對照 `bootstrap/server.go` 的 HTTP 模組，追蹤 DI 如何為每次請求建立 Handler。
 

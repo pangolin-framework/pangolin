@@ -1,0 +1,59 @@
+package infrastructure
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+
+	"github.com/pangolin-framework/pangolin/persistence/postgres"
+	"github.com/pangolin-framework/pangolin/platform/audit"
+	"{{MODULE}}/foundation"
+	"{{MODULE}}/modules/books/domain"
+)
+
+type Repository struct{}
+
+func NewRepository() *Repository { return &Repository{} }
+
+func (*Repository) Insert(ctx context.Context, b domain.Book) error {
+	e, owner, err := postgres.CurrentWithScope(ctx, true)
+	if err != nil {
+		return err
+	}
+	_, err = e.Exec(ctx, insertSQL, owner.TenantID, owner.Kind, owner.ID, b.ID, b.Title)
+	return postgres.MapError(err)
+}
+
+func (*Repository) Get(ctx context.Context, id string) (domain.Book, error) {
+	e, owner, err := postgres.CurrentWithScope(ctx, false)
+	if err != nil {
+		return domain.Book{}, err
+	}
+	var b domain.Book
+	err = e.QueryRow(ctx, getSQL, owner.TenantID, owner.Kind, owner.ID, id).Scan(&b.ID, &b.Title)
+	return b, postgres.MapError(err)
+}
+
+type BookEffects struct {
+	events foundation.EventEffects
+}
+
+func NewBookEffects(events foundation.EventEffects) *BookEffects {
+	return &BookEffects{events: events}
+}
+
+func (e *BookEffects) Created(ctx context.Context, b domain.Book) error {
+	operation, err := e.events.Operation(ctx)
+	if err != nil {
+		return err
+	}
+	if err := (audit.Recorder{}).Record(ctx, audit.Record{Action: "books.created", Resource: fmt.Sprintf("book:%x", sha256.Sum256([]byte(b.ID))), Result: "success", Trace: operation}); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return e.events.Event(ctx, "bookstore.book.created", payload)
+}

@@ -9,14 +9,15 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
 
-// Capabilities is truthful: PostgreSQL enforces transaction-local FORCE RLS,
-// engine read-only transactions, all three explicit isolation levels,
+// Capabilities is truthful: PostgreSQL enforces transaction-local FORCE RLS
+// only in RLSEnforced mode (reporting false in RLSAppOnly, matching MySQL and
+// SQLite), engine read-only transactions, all three explicit isolation levels,
 // NOWAIT/SKIP LOCKED row locks and transaction-scoped advisory locks. The
 // returned snapshot is detached.
 func (r *Resource) Capabilities() database.Capabilities {
 	return database.Capabilities{
 		Backend:                 "postgres",
-		RowLevelSecurity:        true,
+		RowLevelSecurity:        r.EffectiveRLSMode() == RLSEnforced,
 		TransactionReadOnly:     true,
 		Isolations:              []uow.Isolation{uow.ReadCommitted, uow.RepeatableRead, uow.Serializable},
 		RowLockWaitOptions:      true,
@@ -24,8 +25,10 @@ func (r *Resource) Capabilities() database.Capabilities {
 	}
 }
 
-// Dialect returns the PostgreSQL SQL generation rules.
-func (r *Resource) Dialect() database.Dialect { return database.PostgresDialect }
+// Dialect returns the PostgreSQL SQL generation rules tagged with the active RLSMode.
+func (r *Resource) Dialect() database.Dialect {
+	return database.PostgresDialect.WithRLSMode(r.EffectiveRLSMode())
+}
 
 // neutralBinder is installed by Begin next to the guarded pgx executor. Every
 // database.Current call binds a fresh view to the caller's operation context,

@@ -6,20 +6,20 @@ description: pangolin CLI のインストール方法、作業ディレクトリ
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.9.2` です。
+> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.10.0` です。
 
 ---
 
 ## 1. `pangolin` CLI のインストールと確認
 
-標準の `go install` を使用して `v0.9.2` の `pangolin` CLI をインストールし、出力バージョンが `0.9.2` であることを確認します。
+標準の `go install` を使用して `v0.10.0` の `pangolin` CLI をインストールし、出力バージョンが `0.10.0` であることを確認します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# v0.9.2 CLI をインストール（"$(go env GOPATH)\bin" が PATH に含まれていることを確認してください）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# v0.10.0 CLI をインストール（"$(go env GOPATH)\bin" が PATH に含まれていることを確認してください）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # バージョンとヘルプを確認
 pangolin --version
@@ -30,8 +30,8 @@ pangolin --help
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# v0.9.2 CLI をインストール（"$(go env GOPATH)/bin" が PATH に含まれていることを確認してください）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# v0.10.0 CLI をインストール（"$(go env GOPATH)/bin" が PATH に含まれていることを確認してください）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # バージョンとヘルプを確認
 pangolin --version
@@ -41,7 +41,7 @@ pangolin --help
 </TabItem>
 </Tabs>
 
-また、[GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.9.2) からお使いの OS 向けビルド済みバイナリをダウンロードして `PATH` に配置することもできます。ソースからビルドする場合は、`pangolin` リポジトリのルートディレクトリで `go install ./cmd/pangolin` を実行してください。以降の各サブページでは `pangolin` コマンドを直接使用する前提で説明します。
+また、[GitHub Releases](https://github.com/pangolin-framework/pangolin/releases/tag/v0.10.0) からお使いの OS 向けビルド済みバイナリをダウンロードして `PATH` に配置することもできます。ソースからビルドする場合は、`pangolin` リポジトリのルートディレクトリで `go install ./cmd/pangolin` を実行してください。以降の各サブページでは `pangolin` コマンドを直接使用する前提で説明します。
 
 ---
 
@@ -62,9 +62,10 @@ pangolin --help
 
 | サブコマンド分類 | 主要コマンド | 詳細ガイド |
 |---|---|---|
-| **プロジェクト作成** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime]` | [プロジェクト作成：`pangolin new`](cli-new.md) |
-| **業務モジュール追加** | `pangolin module add NAME [--depends ...] [--preset service]` | [モジュール追加：`pangolin module add`](cli-module.md) |
-| **データベースマイグレーション** | `pangolin migrate create`、`pangolin migrate status`、`go run ./cmd/migrate` | [データベースマイグレーション：`pangolin migrate`](cli-migrate-doctor.md) |
+| **プロジェクト作成** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced\|app_only]` | [プロジェクト作成：`pangolin new`](cli-new.md) |
+| **業務モジュール追加** | `pangolin module add NAME [--depends ...] [--preset service\|crud]` | [モジュール追加：`pangolin module add`](cli-module.md) |
+| **データベースマイグレーション** | `pangolin migrate create`、`pangolin migrate status`、`pangolin migrate reconcile-rls --mode=enforced\|app_only`、`go run ./cmd/migrate` | [データベースマイグレーション：`pangolin migrate`](cli-migrate-doctor.md) |
+| **アーキテクチャ鉄籠検査** | `pangolin check [--json]` | [アーキテクチャガードレールとアンチパターン](archguard-and-anti-patterns.md) |
 | **環境診断** | `pangolin doctor [--live]` | [環境診断：`pangolin doctor`](cli-doctor.md) |
 | **データシード** | `pangolin seed [--tenant ID[,ID...]] [--module NAME] [--dry-run]` | [データシード：`pangolin seed`](cli-seed.md) |
 | **仕様出力** | `pangolin generate openapi` | [仕様出力：`pangolin generate openapi`](cli-openapi-upgrade.md) |
@@ -81,7 +82,7 @@ pangolin --help
 - **引数の位置**: 位置引数である `NAME` は、必ずすべての flags より**前**に指定してください。後続の flags は任意の順序で指定できます。
 - **プロジェクト名**（`new NAME`）: 正規表現 `^[a-z][a-z0-9_-]{0,47}$` に一致する必要があります（英小文字で始まり、最大 48 文字、使用可能文字は英小文字・数字・`_`・`-` のみ）。
 - **モジュール名とマイグレーション名**（`module add NAME`、`migrate create NAME`）: 正規表現 `^[a-z][a-z0-9_]{0,47}$` に一致する必要があります（英小文字で始まり、最大 48 文字、英小文字・数字・`_` のみ。Go の予約語および `main` は拒否されます）。
-- **厳格な引数検証**: 未知の flag、余分な位置引数、未対応の preset、または `--preset crud`（明示的に非対応）は即座に拒否され、中途半端なファイルは一切生成されません。
+- **厳格な引数検証**: 未知の flag、余分な位置引数、または未対応の preset は即座に拒否され、中途半端なファイルは一切生成されません（`--preset` は `service` および `crud` をサポート）。
 
 ### アトミック書き込みとファイル保護
 
@@ -106,6 +107,7 @@ CLI が生成するプロジェクトおよび開発コマンドで使用され�
 | `PANGOLIN_DSN` | 生成された API、`doctor --live` | なし（必須） | RLS が有効な最小権限アプリケーションロール（`pangolin_app`）の接続文字列 |
 | `PANGOLIN_AUTHORITY_DSN` | 生成された API | なし（必須） | Tenant 資格、イベント、利用状況の確認に使う Worker 接続。 |
 | `PANGOLIN_SCOPE_AUTHORITY_DSN` | 生成された API | 任意 | `pangolin_scope_authority` を持つ組織メタデータの読み取り接続。省略時は `PANGOLIN_AUTHORITY_DSN` を使用します。 |
+| `PANGOLIN_POSTGRES_RLS_MODE` | 生成された API、`cmd/migrate` | 任意（既定 `enforced`） | PostgreSQL RLS モードを上書き：`enforced`（`FORCE RLS` + 3 ロール分離）または `app_only`（アプリ層強制のみ、`CREATEROLE` 不要）。 |
 | `PANGOLIN_ISSUER` | 生成された API、`devidp` | Compose デフォルト `http://localhost:${PANGOLIN_IDP_PORT:-18280}` | 信頼する JWT issuer |
 | `PANGOLIN_JWKS_URL` | 生成された API | Compose デフォルト `http://idp:8080/jwks.json` | RS256 JWT 署名検証に使用する公開鍵 JWKS エンドポイント URL |
 | `PANGOLIN_LISTEN` | 生成された API（ネイティブ実行） | `127.0.0.1:18081`（Compose コンテナ内は `0.0.0.0:8080`） | HTTP サーバーのリッスンアドレス |

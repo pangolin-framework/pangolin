@@ -157,6 +157,7 @@ type Service struct {
 	provider          Provider
 	cache             Cache
 	ancestry          Ancestry
+	scopeAncestry     scope.Ancestry
 	ttl               time.Duration
 	definitions       map[string]Definition
 	encryptor         keyring.EnvelopeEncryptor
@@ -164,6 +165,17 @@ type Service struct {
 	lockedKeys        map[string]bool
 	reloadMu          sync.RWMutex
 	reloadListeners   []func(context.Context, Change)
+}
+
+// WithScopeAncestry attaches a multi-hop/parallel scope.Ancestry resolver so
+// Resolve and Layers dynamically walk arbitrary custom and parallel hierarchies
+// in Kahn topological priority order (without altering existing single-parent
+// settings.Ancestry behavior when unset).
+func (s *Service) WithScopeAncestry(a scope.Ancestry) *Service {
+	if s != nil {
+		s.scopeAncestry = a
+	}
+	return s
 }
 
 func New(provider Provider, c Cache, ancestry Ancestry, ttl time.Duration, definitions ...Definition) (*Service, error) {
@@ -223,6 +235,38 @@ func (s *Service) order(ctx context.Context, b scope.ScopeBinding, d Definition)
 	o.addrs = append(o.addrs, Layer{Ref: b.Ref})
 	if !d.Inherit {
 		o.names = append(o.names, LayerDefault)
+		return o, nil
+	}
+	sa := s.scopeAncestry
+	if sa == nil && s.ancestry != nil {
+		if cast, ok := s.ancestry.(scope.Ancestry); ok {
+			sa = cast
+		}
+	}
+	if sa != nil {
+		ancestors, err := sa.Ancestors(ctx, b)
+		if err != nil {
+			return standardOrder{}, err
+		}
+		seen := map[scope.ScopeRef]bool{b.Ref: true}
+		for _, anc := range ancestors {
+			if scope.Validate(anc.Ref) != nil || anc.Ref.TenantID != b.Ref.TenantID {
+				return standardOrder{}, scope.ErrDenied
+			}
+			if seen[anc.Ref] {
+				continue
+			}
+			seen[anc.Ref] = true
+			o.names = append(o.names, ownLayerName(anc.Ref.Kind))
+			o.addrs = append(o.addrs, Layer{Ref: anc.Ref})
+		}
+		tenantRef := scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: "tenant", ID: b.Ref.TenantID}
+		if !seen[tenantRef] {
+			o.names = append(o.names, LayerTenant)
+			o.addrs = append(o.addrs, Layer{Ref: tenantRef})
+		}
+		o.names = append(o.names, LayerGlobal, LayerConfig, LayerDefault)
+		o.addrs = append(o.addrs, Layer{})
 		return o, nil
 	}
 	switch b.Ref.Kind {

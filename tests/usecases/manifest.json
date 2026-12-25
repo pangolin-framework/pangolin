@@ -3907,7 +3907,7 @@
     "id": "UC-CLI-04",
     "priority": "P1",
     "test": "tests/usecases/cli.TestUC_CLI_04_ModuleAddRealtimeBuildsCleanly",
-    "subtests": ["happy-module-add-realtime-service-preset-builds-and-tests", "negative-unknown-dependency-and-unsupported-crud-preset-rejected", "boundary-skeleton-module-and-duplicate-module-rejected"],
+    "subtests": ["happy-module-add-realtime-service-preset-builds-and-tests", "negative-unknown-dependency-and-unsupported-preset-rejected", "boundary-skeleton-module-and-duplicate-module-rejected"],
     "engines": [],
     "status": "catalogued",
     "spec": [],
@@ -4237,5 +4237,55 @@
     "status": "catalogued",
     "spec": ["AI-008"],
     "invariants": ["INV-AI-006"]
+  },
+  {
+    "id": "UC-PGRLS-01",
+    "priority": "P0",
+    "test": "tests/usecases/persistence/postgres.TestUC_PGRLS_01_SingleOwnerNoCreateRoleFullIsolation",
+    "subtests": ["boundary-owner-role-lacks-superuser-createrole-bypassrls", "boundary-validate-app-role-logs-app-only-posture", "happy-single-owner-migrates-and-isolates-two-tenants"],
+    "engines": ["postgres"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-DB-RLS-001"]
+  },
+  {
+    "id": "UC-PGRLS-02",
+    "priority": "P0",
+    "test": "tests/usecases/persistence/postgres.TestUC_PGRLS_02_LegacyCoexistenceAndZeroSetConfig",
+    "subtests": ["happy-legacy-raw-connection-reads-rows-without-set-config", "boundary-standalone-stores-emit-zero-set-config", "negative-unbound-context-rejected-in-app-only"],
+    "engines": ["postgres"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-DB-RLS-001"]
+  },
+  {
+    "id": "UC-PGRLS-03",
+    "priority": "P0",
+    "test": "tests/usecases/persistence/postgres.TestUC_PGRLS_03_PostureMismatchFailClosedAndCapabilities",
+    "subtests": ["happy-app-only-reports-rls-false-and-fails-admit", "negative-enforced-check-compatibility-rejects-app-only-db", "negative-enforced-validate-app-role-rejects-owner-db"],
+    "engines": ["postgres"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-DB-RLS-001"]
+  },
+  {
+    "id": "UC-PGRLS-04",
+    "priority": "P0",
+    "test": "tests/usecases/persistence/postgres.TestUC_PGRLS_04_ReconcileRLSBidirectionalUpgrade",
+    "subtests": ["happy-reconcile-enforced-preserves-checksums-and-passes-compatibility", "boundary-reconcile-back-to-app-only-preserves-all-rows", "negative-reconcile-invalid-mode-rejected"],
+    "engines": ["postgres"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-DB-RLS-002"]
+  },
+  {
+    "id": "UC-PGRLS-05",
+    "priority": "P0",
+    "test": "tests/usecases/persistence/postgres.TestUC_PGRLS_05_CLIScaffoldAppOnlyInterop",
+    "subtests": ["happy-scaffold-app-only-crud-passes-check-tests-and-migrate-seed", "negative-scaffold-invalid-postgres-rls-rejected", "boundary-reconcile-rls-cli-rejects-invalid-mode"],
+    "engines": ["postgres"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-DB-RLS-001"]
   }
 ]

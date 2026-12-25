@@ -21,6 +21,7 @@ type runnerOptions struct {
 	tablesSet       bool
 	required        []ModuleMigrations
 	lockKey         int64
+	postgresRLS     bool
 }
 
 func defaultRunnerOptions() runnerOptions {
@@ -28,7 +29,26 @@ func defaultRunnerOptions() runnerOptions {
 	// A framework upgrade routinely introduces versions lower than an already
 	// applied product migration, so out-of-order (missing) migrations are
 	// applied by default. WithAllowOutOfOrder(false) restores strict ordering.
-	return runnerOptions{allowOutOfOrder: true, lockKey: LockKey}
+	return runnerOptions{allowOutOfOrder: true, lockKey: LockKey, postgresRLS: true}
+}
+
+// WithPostgresRLS controls whether PostgreSQL migrations apply FORCE RLS,
+// policies, and pangolin_* role grants (default true / "enforced"). Setting
+// false strips those statements at apply time while keeping canonical SHA-256
+// checksums computed over the unmodified embedded SQL files and recording
+// rls_posture = 'app_only'.
+func WithPostgresRLS(enabled bool) Option {
+	return func(o *runnerOptions) error {
+		o.postgresRLS = enabled
+		return nil
+	}
+}
+
+func (o runnerOptions) targetPosture() string {
+	if o.postgresRLS {
+		return string(database.RLSEnforced)
+	}
+	return string(database.RLSAppOnly)
 }
 
 // WithAllowOutOfOrder controls whether Apply runs missing migrations whose

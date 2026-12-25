@@ -15,6 +15,7 @@
     "platform",
     "modules",
     "observability",
+    "pangolintest",
     "tools/archguard"
   ],
   "per_package_exempt_packages": [],
@@ -61,7 +62,11 @@
         "modules/serialnumber:FuzzCounterKeyDistinct",
         "modules/objectversioning:FuzzCanonicalizeAndDiff",
         "modules/webhook:FuzzValidateTargetURLAndSSRF",
-        "modules/aitools/schema:FuzzDecodeStrictAndCompile"
+        "modules/aitools/schema:FuzzDecodeStrictAndCompile",
+        "persistence/migration:FuzzExtractPostgresRLS",
+        "transport/http:FuzzCORSMiddlewareOrigin",
+        "transport/http:FuzzVersionedRouterDispatch",
+        "platform/httpclient:FuzzValidateTargetURLAndRedact"
       ]
     },
     "T3_adversarial_security": {
@@ -108,7 +113,9 @@
         "modules/aitools:TestPureTransitionApprovalAndPolicyCeilings",
         "modules/aiworkspace:TestWorkspaceIsLockedCannotBeOverridden",
         "modules/aiworkspace:TestMCPConnectionSecretRefAndSSRFValidation",
-        "modules/aiagent/http:TestAgentSSEClearsWriteDeadlineAndRejectsUnauthenticated"
+        "modules/aiagent/http:TestAgentSSEClearsWriteDeadlineAndRejectsUnauthenticated",
+        "tools/archguard:TestAppArchitectureIronCage",
+        "security/scope:TestRegistryBuilderValidationAndDiamondKahnLinearization"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -138,7 +145,8 @@
         "modules/workflow:TestW5_ConcurrentPublishEventAndWaitForEventNoLostEvents",
         "modules/aitools:TestExecutorApprovalLifecycleConcurrencyAndUnknownReconciliation",
         "modules/aitools/database:TestApprovalStoreSQLiteCRUDIsolationEncryptionAndCAS",
-        "modules/aiagent:TestAgentMultiToolPauseResumeNoReplayAndRevocationBlocked"
+        "modules/aiagent:TestAgentMultiToolPauseResumeNoReplayAndRevocationBlocked",
+        "security/scope:TestAncestorsConcurrentLinearization"
       ]
     },
     "T5_real_3db_portability": {

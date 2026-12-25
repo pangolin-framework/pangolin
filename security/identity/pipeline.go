@@ -98,17 +98,113 @@ type KeyDelegation struct {
 	Check func(context.Context, string) error
 }
 
+// KeyScopePolicy defines which target scopes a verified API key may access.
+type KeyScopePolicy string
+
+const (
+	// ScopePolicyExact restricts the key strictly to BoundScope (default).
+	ScopePolicyExact KeyScopePolicy = "exact"
+	// ScopePolicySubtree allows access to BoundScope and any live descendant
+	// whose Kahn-linearized ancestry includes BoundScope.
+	ScopePolicySubtree KeyScopePolicy = "subtree"
+	// ScopePolicyAllowlist allows access to BoundScope and listed descendants
+	// whose live ancestry still includes BoundScope.
+	ScopePolicyAllowlist KeyScopePolicy = "allowlist"
+)
+
+// KeyScopeConstraint carries immutable verified scope bounds for an API key.
+type KeyScopeConstraint struct {
+	BoundScope scope.ScopeRef
+	Policy     KeyScopePolicy
+	Allowlist  []scope.ScopeRef
+}
+
+func (c KeyScopeConstraint) effectivePolicy() KeyScopePolicy {
+	if c.Policy == "" {
+		return ScopePolicyExact
+	}
+	return c.Policy
+}
+
+func (c KeyScopeConstraint) valid(tenantID string) bool {
+	if scope.Validate(c.BoundScope) != nil || c.BoundScope.TenantID != tenantID {
+		return false
+	}
+	switch c.effectivePolicy() {
+	case ScopePolicyExact, ScopePolicySubtree:
+		return len(c.Allowlist) == 0
+	case ScopePolicyAllowlist:
+		if len(c.Allowlist) == 0 {
+			return false
+		}
+		for _, ref := range c.Allowlist {
+			if scope.Validate(ref) != nil || ref.TenantID != tenantID {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// CheckKeyScope verifies target against an API key's KeyScopeConstraint.
+// Subtree and Allowlist modes require a live scope.Ancestry resolver and fail
+// closed if a child was re-parented out of BoundScope.
+func CheckKeyScope(ctx context.Context, target scope.ScopeRef, c KeyScopeConstraint, ancestry scope.Ancestry) (bool, error) {
+	if scope.Validate(target) != nil || scope.Validate(c.BoundScope) != nil || target.TenantID != c.BoundScope.TenantID {
+		return false, nil
+	}
+	if target == c.BoundScope {
+		return true, nil
+	}
+	pol := c.effectivePolicy()
+	if pol == ScopePolicyExact {
+		return false, nil
+	}
+	if pol == ScopePolicyAllowlist {
+		found := false
+		for _, allowed := range c.Allowlist {
+			if allowed == target {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false, nil
+		}
+	}
+	if ancestry == nil {
+		return false, scope.ErrAuthorityUnavailable
+	}
+	binding := scope.ScopeBinding{Ref: target}
+	if b, ok := scope.Current(ctx); ok && b.Ref == target {
+		binding = b
+	}
+	ancestors, err := ancestry.Ancestors(ctx, binding)
+	if err != nil {
+		return false, err
+	}
+	for _, anc := range ancestors {
+		if anc.Ref == c.BoundScope {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Result is the verifier's completed outcome. Verifiers return results; only
 // the trusted pipeline installs authenticated identity.
 type Result struct {
-	Delegation *KeyDelegation `json:"-"`
-	Status     Status
-	Principal  scope.PrincipalRef
-	Actor      *scope.PrincipalRef
-	Tenant     string
-	Method     string
-	Assurances []string
-	Challenge  *Challenge
+	Delegation      *KeyDelegation      `json:"-"`
+	ScopeConstraint *KeyScopeConstraint `json:"-"`
+	Status          Status
+	Principal       scope.PrincipalRef
+	Actor           *scope.PrincipalRef
+	Tenant          string
+	Method          string
+	Assurances      []string
+	Challenge       *Challenge
 }
 
 // Verifier verifies one credential kind and returns an authentication result.

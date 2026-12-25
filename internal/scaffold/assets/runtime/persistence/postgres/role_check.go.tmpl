@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -25,10 +26,38 @@ type TableRef struct {
 type roleCheckConfig struct {
 	schemas        []string
 	forceRLSTables []TableRef
+	rlsMode        RLSMode
+	allowSuperuser bool
+	logger         *slog.Logger
 }
 
 // RoleCheckOption customizes ValidateAppRole startup checks.
 type RoleCheckOption func(*roleCheckConfig)
+
+// WithRLSMode configures whether ValidateAppRole enforces full PostgreSQL
+// FORCE RLS and separated non-owner roles (RLSEnforced, default) or permits a
+// single non-superuser table-owner role (RLSAppOnly).
+func WithRLSMode(mode RLSMode) RoleCheckOption {
+	return func(c *roleCheckConfig) {
+		c.rlsMode = mode
+	}
+}
+
+// WithAllowSuperuser permits SUPERUSER roles only when RLSAppOnly is active
+// (intended exclusively for local development fixtures).
+func WithAllowSuperuser(allow bool) RoleCheckOption {
+	return func(c *roleCheckConfig) {
+		c.allowSuperuser = allow
+	}
+}
+
+// WithLogger sets the structured logger used to emit explicit warnings when
+// RLSAppOnly mode is active. Defaults to slog.Default().
+func WithLogger(l *slog.Logger) RoleCheckOption {
+	return func(c *roleCheckConfig) {
+		c.logger = l
+	}
+}
 
 // WithOwnedSchemas restricts the table-ownership check to the specified
 // schemas instead of scanning all non-system schemas. Every listed schema must
@@ -58,7 +87,10 @@ func (r *Resource) ValidateAppRole(ctx context.Context, opts ...RoleCheckOption)
 	if r == nil {
 		return fmt.Errorf("%w: postgres resource is nil", ErrUnsafeRole)
 	}
-	return ValidateAppRole(ctx, r.Pool, opts...)
+	merged := make([]RoleCheckOption, 0, len(opts)+1)
+	merged = append(merged, WithRLSMode(r.EffectiveRLSMode()))
+	merged = append(merged, opts...)
+	return ValidateAppRole(ctx, r.Pool, merged...)
 }
 
 // ValidateAppRole fails closed unless the pool's active PostgreSQL role has
@@ -76,6 +108,10 @@ func ValidateAppRole(ctx context.Context, pool *pgxpool.Pool, opts ...RoleCheckO
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	mode := cfg.rlsMode.Effective()
+	if !mode.Valid() {
+		return fmt.Errorf("%w: invalid postgres RLS mode %q", ErrUnsafeRole, cfg.rlsMode)
 	}
 
 	schemas := make([]string, 0, len(cfg.schemas))
@@ -104,27 +140,31 @@ func ValidateAppRole(ctx context.Context, pool *pgxpool.Pool, opts ...RoleCheckO
 	if err := pool.QueryRow(ctx, `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&roleName, &isSuper, &bypassRLS); err != nil {
 		return fmt.Errorf("validate postgres app role: %w", err)
 	}
-	if isSuper {
+	if isSuper && (mode == RLSEnforced || !cfg.allowSuperuser) {
 		return fmt.Errorf("%w: role %q has SUPERUSER privilege", ErrUnsafeRole, roleName)
 	}
-	if bypassRLS {
+	if mode == RLSEnforced && bypassRLS {
 		return fmt.Errorf("%w: role %q has BYPASSRLS privilege", ErrUnsafeRole, roleName)
 	}
 
-	var (
-		privRole   string
-		privSuper  bool
-		privBypass bool
-	)
-	privErr := pool.QueryRow(ctx, `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname <> current_user AND (rolsuper OR rolbypassrls) AND pg_has_role(current_user, oid, 'MEMBER') ORDER BY rolname LIMIT 1`).Scan(&privRole, &privSuper, &privBypass)
-	if privErr == nil {
-		if privSuper {
-			return fmt.Errorf("%w: role %q is a member of SUPERUSER role %q", ErrUnsafeRole, roleName, privRole)
+	if mode == RLSEnforced || !cfg.allowSuperuser {
+		var (
+			privRole   string
+			privSuper  bool
+			privBypass bool
+		)
+		privErr := pool.QueryRow(ctx, `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname <> current_user AND (rolsuper OR rolbypassrls) AND pg_has_role(current_user, oid, 'MEMBER') ORDER BY rolname LIMIT 1`).Scan(&privRole, &privSuper, &privBypass)
+		if privErr == nil {
+			if privSuper {
+				return fmt.Errorf("%w: role %q is a member of SUPERUSER role %q", ErrUnsafeRole, roleName, privRole)
+			}
+			if mode == RLSEnforced {
+				return fmt.Errorf("%w: role %q is a member of BYPASSRLS role %q", ErrUnsafeRole, roleName, privRole)
+			}
 		}
-		return fmt.Errorf("%w: role %q is a member of BYPASSRLS role %q", ErrUnsafeRole, roleName, privRole)
-	}
-	if !errors.Is(privErr, pgx.ErrNoRows) {
-		return fmt.Errorf("validate postgres role membership privileges: %w", privErr)
+		if privErr != nil && !errors.Is(privErr, pgx.ErrNoRows) {
+			return fmt.Errorf("validate postgres role membership privileges: %w", privErr)
+		}
 	}
 
 	if len(schemas) > 0 {
@@ -136,6 +176,28 @@ func ValidateAppRole(ctx context.Context, pool *pgxpool.Pool, opts ...RoleCheckO
 		if !errors.Is(schemaErr, pgx.ErrNoRows) {
 			return fmt.Errorf("validate postgres schemas: %w", schemaErr)
 		}
+	}
+
+	if mode == RLSAppOnly {
+		for _, tbl := range tables {
+			var owns, rlsEnabled, forceRLS bool
+			err := pool.QueryRow(ctx, `SELECT pg_has_role(current_user, c.relowner, 'MEMBER'), c.relrowsecurity, c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')`, tbl.Schema, tbl.Table).Scan(&owns, &rlsEnabled, &forceRLS)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: required table %s.%s not found", ErrUnsafeRole, tbl.Schema, tbl.Table)
+			}
+			if err != nil {
+				return fmt.Errorf("validate postgres table for %s.%s: %w", tbl.Schema, tbl.Table, err)
+			}
+		}
+		logger := cfg.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.WarnContext(ctx, "postgres rls_mode=app_only active: relying on application-layer isolation",
+			"postgres_rls_mode", string(RLSAppOnly),
+			"role", roleName,
+		)
+		return nil
 	}
 
 	var ownedSchema, ownedTable string

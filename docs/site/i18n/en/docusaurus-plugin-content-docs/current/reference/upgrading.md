@@ -9,7 +9,29 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.9.2** (released `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+ respectively). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide corresponds to **panGOlin v0.10.0** (released `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+ respectively). When future versions are released, historical docs and code samples are frozen and preserved.
+
+---
+
+## Upgrading from `v0.9.2` to `v0.10.0` (AI Iron Cage, Scope DAG SPI, Dual-Mode PG RLS, `pangolintest` & Network Boundaries)
+
+:::tip[New in v0.10.0]
+`v0.10.0` includes all `v0.9.2` `modules/pubkeyauth` fixes and delivers the AI anti-bypass and permission-based authorization iron cage (`tools/archguard` + `pangolin check` + `--preset crud` + `modules/books/`), custom/parallel scope hierarchy core SPI, dual-mode PostgreSQL RLS (`enforced | app_only` + `reconcile-rls`), the public `pangolintest` harness, optional `kernel/uid`, CORS/CSRF/multi-mode API versioning/SSE/streaming endpoints, `platform/httpclient` + RFC 8693 token exchange, and the tri-locale Capability & Package Catalog. **Zero new third-party dependencies in root `go.mod`, zero historical `.sql` edits, and zero new database migrations.**
+:::
+
+1. **Upgrade root and optional sub-modules** (only install/bump the sub-modules you use):
+   ```sh
+   go get github.com/pangolin-framework/pangolin@v0.10.0
+   # Optional sub-modules (matching v0.10.0 tags):
+   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
+   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
+   ```
+2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0` and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-openapi-upgrade.md) (`upgrade runtime` automatically syncs `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `.cursor/rules/pangolin.mdc`).
+3. **Configuration & behavior checks**:
+   - Existing PostgreSQL deployments stay on `database.postgres.rls_mode = enforced` (`FORCE RLS` + three-role separation) by default; opt into `PANGOLIN_POSTGRES_RLS_MODE=app_only` only for single-owner managed PostgreSQL or strangler-fig migrations.
+   - `pangolin module add <name> --preset crud --depends persistence,authorization` is now supported; update any test asserting `--preset crud` fails to assert an unknown preset (e.g. `--preset unknown`).
+   - New scaffolds place the starter module in `modules/books/` without hardcoded `CHECK(scope_kind='tenant')`.
+   - Full notes: [v0.10.0 release notes](https://github.com/pangolin-framework/pangolin/blob/v0.10.0/docs/release-notes/0.10.0.md).
 
 ---
 
@@ -19,14 +41,8 @@ This guide corresponds to **panGOlin v0.9.2** (released `v0.9.1`, `v0.8.5`, `v0.
 `v0.9.2` is a security hotfix on `main` closing the defect where suspended or inactive accounts could still pass `modules/pubkeyauth` device-key verification, issue challenges, or complete enrollment/rotation flows (deprecated `modules/deviceauth`, retired in `v0.6.0`, is explicitly excluded). **Zero database migrations and zero new third-party dependencies.**
 :::
 
-1. **Upgrade root and optional sub-modules** (only install/bump the sub-modules you use):
-   ```sh
-   go get github.com/pangolin-framework/pangolin@v0.9.2
-   # Optional sub-modules (matching v0.9.2 tags):
-   # modules/ai/openai, modules/identity/oidc, modules/mcp, modules/oidcserver,
-   # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis
-   ```
-2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2` and follow [Runtime Upgrade](cli-openapi-upgrade.md) (`pangolin upgrade`).
+1. **Upgrade root and optional sub-modules**: Follow the **Upgrading from `v0.9.2` to `v0.10.0`** section above to install `v0.10.0` packages and CLI.
+2. **CLI-generated projects**: Use the `v0.10.0` CLI above and follow [Runtime Upgrade](cli-openapi-upgrade.md) (`pangolin upgrade`).
 3. **Required configuration update (`modules/pubkeyauth` fail-closed)**:
    - `pubkeyauth.Config.Accounts` (`pubkeyauth.AccountChecker`) is now **required by default**: `NewService` returns `ErrAccountCheckerRequired` for untyped `nil` or typed-nil values.
    - `*modules/identity.Service` directly satisfies `AccountChecker` via `CheckAccountActive(ctx, tenantID, accountID) error` — pass `Accounts: idSvc` with zero wrapper or cross-module import. Optionally set `Membership: scopeRegistry` to revalidate `Key.Scope` admission.
@@ -53,7 +69,7 @@ This guide corresponds to **panGOlin v0.9.2** (released `v0.9.1`, `v0.8.5`, `v0.
 `v0.9.1` supersedes `v0.9.0` (declaring `retract v0.9.0` in the root `go.mod` and all 8 publishable sub-modules after two `design/` filenames containing ideographic comma punctuation broke Go module zip creation on `go get @v0.9.0`, and adding end-to-end real `go get` verification across CI, pre-push, and release workflows). It delivers the complete `v0.9` capability set: Nested UOW and immutable `domain.ValueObject` (ADR22), the optional headless `modules/oidcserver` sub-module (ADR23), optional `kernel/options` and HTTP middleware assembly (ADR24), optional MVC/Pages/static/views/webassets (ADR25), the four-tier isolated AI Agent/tools/workspace/multi-org MCP stack (ADR26), the `persistence/ent` sub-module, and downstream adoption hardening. Root `go.mod` adds zero new third-party packages (`filippo.io/edwards25519 v1.2.0` was promoted from indirect to direct) and existing modules require zero forced migration.
 :::
 
-1. **Upgrade root and optional sub-modules**: Follow the **Upgrading from `v0.9.1` to `v0.9.2`** section above to install `v0.9.2` packages and CLI (never use retracted `v0.9.0`).
+1. **Upgrade root and optional sub-modules**: Follow the **Upgrading from `v0.9.2` to `v0.10.0`** section above to install `v0.10.0` packages and CLI (never use retracted `v0.9.0`).
 2. **Additive tri-engine migrations** (apply only for enabled modules):
    - `4930002_identity_username_policy.sql` (`modules/identity/database`; `CaseSensitiveUsername` defaults to `false`—reconcile offline before enabling)
    - `4940001_oidc_records.sql` (`modules/oidcserver/database`, optional)
@@ -107,7 +123,7 @@ Update the Go module or [upgrade the bundled runtime](cli-openapi-upgrade.md) wi
 |---|---|---|
 | **Identity Session Idle Timeout & Touch Timing** (`modules/identity`, `modules/identity/database`) | Tightens `isSessionIdleExpired` to an exclusive deadline (`now >= LastSeenAt + IdleTimeout`, matching absolute `ExpiresAt`); adds upfront/pre-touch `ctx.Err()` and ownership checks across `VerifySession`, `checkTokenAccountStatus`, and `Refresh`, invoking `Store.TouchSession` only after all checks (and refresh token issuance) pass | Zero database migrations; requests arriving at exactly `LastSeenAt + IdleTimeout` now expire. Callers running additional post-verification rejection checks should run inside a `ReadWrite` UOW that rolls back on rejection, or inside a `ReadOnly` UOW |
 | **OIDC `IssuerURL` Trailing Slash Preservation** (`modules/identity/oidc`) | `normalizeAndSealProvider` trims surrounding whitespace only and stores `IssuerURL` verbatim (preserving trailing `/`); `HandleCallback` and `validateTicketAgainstProvider` match `IssuerURL` verbatim per OIDC Discovery 1.0 §4.3 (supporting Auth0, Entra ID, Keycloak, and other trailing-slash issuers) | Zero database migrations; configure trailing-slash issuers verbatim in `ProviderConfig.IssuerURL`. Existing providers without trailing slashes are unaffected |
-| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2` |
+| **CLI Scaffold README & Tri-Locale Docs** (`internal/scaffold`, `docs/site`) | Renders `{{VERSION}}` dynamically in `pangolin new` `README.md` instead of the hardcoded `0.1.0` string; syncs `v0.8` hardening guidance and sub-module install commands across all three locales | Install updated CLI via `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0` |
 
 ---
 
@@ -227,8 +243,8 @@ Alongside the new authentication and API governance modules, `v0.3.0` remediates
 
 ## 1. How to Pin Dependencies Deterministically
 
-- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.9.2`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
-- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
+- **Standard Go projects**: Pin an exact release tag in `go.mod` via `go get github.com/pangolin-framework/pangolin@v0.10.0`, and commit both `go.mod` and `go.sum` to version control so local builds and CI resolve identical dependency versions.
+- **CLI-generated projects**: Keep your installed `pangolin` CLI (`go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0`), bundled `framework/`, and `runtime-manifest.json` aligned on the same version; always perform upgrades using the target version's `pangolin upgrade` with three-way diffing and checksum verification.
 
 ---
 

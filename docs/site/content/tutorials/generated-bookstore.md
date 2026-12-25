@@ -28,8 +28,8 @@ import TabItem from '@theme/TabItem';
 <TabItem value="powershell" label="Windows PowerShell">
 
 ```powershell
-# 步驟 1：安裝 pangolin v0.9.2 CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# 步驟 1：安裝 pangolin v0.10.0 CLI（若已安裝可略過）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 步驟 2：生成獨立專案 bookstore
 pangolin new bookstore --template modular-monolith
@@ -43,8 +43,8 @@ go test ./...
 <TabItem value="bash" label="Linux / macOS (Bash)">
 
 ```bash
-# 步驟 1：安裝 pangolin v0.9.2 CLI（若已安裝可略過）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.9.2
+# 步驟 1：安裝 pangolin v0.10.0 CLI（若已安裝可略過）
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
 
 # 步驟 2：生成獨立專案 bookstore
 pangolin new bookstore --template modular-monolith
@@ -57,9 +57,9 @@ go test ./...
 </TabItem>
 </Tabs>
 
-預期看到 `Created bookstore profile tenant-only runtime 0.9.2` 與通過的測試結果。接下來的所有指令都在你自己的 **`bookstore`** 目錄執行。
+預期看到 `Created bookstore profile tenant-only runtime 0.10.0` 與通過的測試結果。接下來的所有指令都在你自己的 **`bookstore`** 目錄執行。
 
-> **受管 Runtime Bundle 說明**：`pangolin new` 產生的專案會內附與 CLI 同版（`0.9.2`）的 `framework/` 與 `runtime-manifest.json` 雜湊清單，確保可重現的離線建置與完整性驗證。日後升級時請使用[安全升級工作流](../reference/upgrading.md)（`pangolin upgrade`），切勿只手動替換部分檔案。
+> **受管 Runtime Bundle 說明**：`pangolin new` 產生的專案會內附與 CLI 同版（`0.10.0`）的 `framework/` 與 `runtime-manifest.json` 雜湊清單，確保可重現的離線建置與完整性驗證。日後升級時請使用[安全升級工作流](../reference/upgrading.md)（`pangolin upgrade`），切勿只手動替換部分檔案。
 
 ---
 
@@ -260,7 +260,7 @@ go test ./...
 ### 看懂生成專案的 Root 裝配結構（為什麼這麼好擴充？）
 - **`foundation` 平台模組**：統一擁有 DB、UOW、Scope、Outbox、Idempotency 等基礎設施並 Export 公開契約。
 - **`--depends persistence,authorization`**：CLI 自動把它翻譯成 `module.Of[foundation.Module]()` 的編譯期 Type 相依，你的服務建構子只需直接把 `uow.UnitOfWorkManager`、`foundation.ScopeAccess` 寫在參數上即可自動注入！
-- **`--preset service`**：直接生成可通過 `go test ./...` 的 `application` 契約／實作、使用 `module.AddSingleton` 與 `module.Resolve[T]` 的模組接線、錯誤路徑與單元測試（省略 `--preset` 則只生精簡骨架；`--preset crud` 目前明示回報不支援，不產生半成品）。
+- **`--preset service`／`--preset crud`**：`--preset service` 直接生成可通過 `go test ./...` 的 `application` 契約／實作與單元測試；自 `v0.10.0` 起另提供 `--preset crud` 一次產生完整合規垂直切片（雙權限 `ResourcePolicy`、遷移與真實 SQLite `pangolintest` 測試）；省略 `--preset` 則只生精簡骨架。
 - **`pangolin doctor` vs `pangolin doctor --live`**：預設 `doctor` 只做離線靜態檢查（檔案、manifest、`go build ./...`），DB／Migration／API 顯示 `SKIP`；環境啟動後再跑 **`pangolin doctor --live`** 即可逐層驗證 Compose、資料庫連線、Migration Ledger 與 `/livez`／`/readyz`（絕不回顯 DSN 機密）。
 
 ---

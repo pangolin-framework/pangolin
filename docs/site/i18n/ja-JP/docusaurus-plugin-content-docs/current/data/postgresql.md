@@ -87,3 +87,15 @@ UOW がトランザクションを開始時 ──▶ transaction-local な SET 
 
 - 他のデータベースへの同時対応が必要ですか？ **[MySQL Adapter](mysql.md)** と **[SQLite Adapter](sqlite.md)** をご覧ください。
 - テーブル構造の管理に進みますか？ **[データベースマイグレーションのデプロイ](migrations.md)** へ進みましょう。
+
+
+---
+
+## PostgreSQL RLS 二態モード（`enforced | app_only`）
+
+`v0.10.0` では、`CREATEROLE` を持たないマネージド PostgreSQL 単一アカウントや既存システムとの共存移行向けに `database.postgres.rls_mode`（既定 `enforced`）を追加しました：
+
+- **`enforced`（既定）**：分離ロール（`pangolin_app` / `pangolin_worker`）・`FORCE ROW LEVEL SECURITY`・`set_config` を維持し、`Capabilities().RowLevelSecurity` は `true` を返します。
+- **`app_only`（明示選択）**：非 Superuser の単一オーナーアカウントで移行・稼働でき、`set_config` をスキップし、`Capabilities().RowLevelSecurity` は正直に `false` を返します（アプリ層 `uow` / `datafilter` / `archguard` で隔離を維持）。
+- **履歴 `.sql` 不変**：`persistence/migration.WithPostgresRLS(false)` は Goose statement 単位で RLS/Policy/ロール権限文を除外しつつ、正規 SHA-256 は元の `.sql` で計算し `rls_posture` に記録します。
+- **双方向切替**：`migration.ReconcilePostgresRLS` または `pangolin migrate reconcile-rls --mode=enforced|app_only [--dsn DSN]` を使用します。

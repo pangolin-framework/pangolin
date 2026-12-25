@@ -9,7 +9,7 @@ description: 問い合わせチケット分類や文書検索／返金承認の�
 > **前提知識**　[AI・ツール・MCP 概要](index.md) · [Unit of Work](../data/unit-of-work.md) · [権限と認可](../security/authorization.mdx)
 
 :::tip[New in v0.9.0]
-`modules/ai`・`modules/aitools`・`internal/jsonschema` はルートモジュールに配置され、新規サードパーティパッケージ追加はゼロです。`modules/ai/openai` は独立したネスト Go サブモジュール（`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.9.2`）で、コア `transport/http/endpoints.go` は変更しません。
+`modules/ai`・`modules/aitools`・`internal/jsonschema` はルートモジュールに配置され、新規サードパーティパッケージ追加はゼロです。`modules/ai/openai` は独立したネスト Go サブモジュール（`go get github.com/pangolin-framework/pangolin/modules/ai/openai@v0.10.0`）で、コア `transport/http/endpoints.go` は変更しません。
 :::
 
 既存のサポートシステムに 2 つの要件が増えたと想定してください。
