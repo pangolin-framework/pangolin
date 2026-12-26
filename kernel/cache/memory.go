@@ -88,17 +88,18 @@ func NewMemory(capacity int, clk clock.Clock) (*Memory, error) {
 	}, nil
 }
 
-// NewMemoryWithOptions creates a bounded Memory Store honoring opts.KeyPrefix
-// and opts.MemoryCapacity.
+// NewMemoryWithOptions creates a bounded Memory Store honoring normalized
+// opts.KeyPrefix and opts.MemoryCapacity.
 func NewMemoryWithOptions(opts Options, clk clock.Clock) (*Memory, error) {
-	if err := opts.Validate(); err != nil {
-		return nil, err
-	}
-	m, err := NewMemory(opts.MemoryCapacity, clk)
+	norm, err := opts.Normalize()
 	if err != nil {
 		return nil, err
 	}
-	m.prefix = opts.KeyPrefix
+	m, err := NewMemory(norm.MemoryCapacity, clk)
+	if err != nil {
+		return nil, err
+	}
+	m.prefix = norm.KeyPrefix
 	return m, nil
 }
 

@@ -458,4 +458,24 @@ func TestOrganizationReadWriteAdmitBypassesRequestMemo(t *testing.T) {
 	if err == nil || (!errors.Is(err, scope.ErrDenied) && !errors.Is(err, ErrNotFound)) {
 		t.Fatalf("expected ReadWrite Admit rejection after parent Suspend despite warm memo, got %v", err)
 	}
+
+	// Negative CacheEpochTTL / CacheCleanupTimeout fail closed; positive values accepted.
+	baseOpts := f.store.options
+	badEpoch := baseOpts
+	badEpoch.CacheEpochTTL = -time.Second
+	if _, err := NewStore(badEpoch); !errors.Is(err, scope.ErrInvalid) {
+		t.Fatalf("negative CacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	badTimeout := baseOpts
+	badTimeout.CacheCleanupTimeout = -time.Second
+	if _, err := NewStore(badTimeout); !errors.Is(err, scope.ErrInvalid) {
+		t.Fatalf("negative CacheCleanupTimeout expected ErrInvalid, got %v", err)
+	}
+	goodOpts := baseOpts
+	goodOpts.CacheEpochTTL = 10 * time.Minute
+	goodOpts.CacheCleanupTimeout = 2 * time.Second
+	customStore, err := NewStore(goodOpts)
+	if err != nil || customStore.epochTTL() != 10*time.Minute || customStore.cacheCleanupTimeout() != 2*time.Second {
+		t.Fatalf("custom org cache opts failed: err=%v", err)
+	}
 }

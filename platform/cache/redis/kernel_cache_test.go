@@ -206,10 +206,14 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 		t.Fatalf("expected nil Client error, got %v", err)
 	}
 
-	// #4: redis.Module distinguishes explicit WithPrefix("") from omitted WithPrefix.
+	// #4: redis.Module distinguishes explicit WithPrefix("") from omitted WithPrefix,
+	// and forwards ScopedOptions to platform/cache.NewScoped.
 	rmEmpty := &Module{
-		Client:  fake,
-		Options: []Option{WithPrefix("")},
+		Client:        fake,
+		Options:       []Option{WithPrefix("")},
+		AppName:       "demo",
+		AppVersion:    "v1",
+		ScopedOptions: []cache.ScopedOption{cache.WithMinPrivateVersionTTL(5 * time.Minute)},
 	}
 	hEmpty, err := runtime.New(runtime.Options{
 		DrainTimeout:   time.Second,

@@ -3,6 +3,7 @@ package tenantdb_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -357,5 +358,23 @@ func TestTenantDBRouteCacheSlowReaderBarrierAndRevokedKeyWarmPool(t *testing.T) 
 	}
 	if got := after.(interface{ DatabaseKey() string }).DatabaseKey(); got != "shared" {
 		t.Fatalf("slow reader poisoned RouteCache: got %q, want shared", got)
+	}
+	if _, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		DefaultResource: dummyDBRes{key: "shared"},
+		Store:           store,
+		Encryptor:       enc,
+		Cache:           poolCache,
+		RouteEpochTTL:   -time.Second,
+	}); !errors.Is(err, tenantdb.ErrInvalid) {
+		t.Fatalf("negative RouteEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		DefaultResource: dummyDBRes{key: "shared"},
+		Store:           store,
+		Encryptor:       enc,
+		Cache:           poolCache,
+		RouteEpochTTL:   10 * time.Minute,
+	}); err != nil {
+		t.Fatalf("positive RouteEpochTTL failed: %v", err)
 	}
 }

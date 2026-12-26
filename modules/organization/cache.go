@@ -45,10 +45,14 @@ func (s *Store) cacheTTL() time.Duration {
 }
 
 func (s *Store) epochTTL() time.Duration {
-	if s.cacheTTL()*4 > 5*time.Minute {
-		return s.cacheTTL() * 4
+	return kcache.EffectiveEpochTTL(s.cacheTTL(), s.options.CacheEpochTTL)
+}
+
+func (s *Store) cacheCleanupTimeout() time.Duration {
+	if s.options.CacheCleanupTimeout > 0 {
+		return s.options.CacheCleanupTimeout
 	}
-	return 5 * time.Minute
+	return time.Second
 }
 
 func (s *Store) cacheActive() bool {
@@ -227,7 +231,7 @@ func (s *Store) confirmParentState(ctx context.Context, tenantID, parentID, want
 		return false
 	}
 	defer func() {
-		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cacheCleanupTimeout())
 		defer cancel()
 		_ = tx.Rollback(clean)
 	}()

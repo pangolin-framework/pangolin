@@ -608,4 +608,21 @@ func TestHierarchyAncestorSeqlockCrossTenantAndAdmitOptIn(t *testing.T) {
 	if rwErr == nil {
 		t.Fatal("expected ReadWrite UOW admission rejection despite warm request memo")
 	}
+
+	// Negative CacheEpochTTL fails closed; positive value accepted.
+	if _, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+		Kind:          "corp.bad",
+		LoadNode:      spyLoad,
+		CacheEpochTTL: -time.Second,
+	}); !errors.Is(err, scope.ErrInvalid) {
+		t.Fatalf("negative CacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+		Kind:          "corp.ok",
+		LoadNode:      spyLoad,
+		Cache:         mem,
+		CacheEpochTTL: 10 * time.Minute,
+	}); err != nil {
+		t.Fatalf("positive CacheEpochTTL failed: %v", err)
+	}
 }

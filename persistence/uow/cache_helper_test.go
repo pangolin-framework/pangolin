@@ -578,4 +578,27 @@ func TestCacheInvalidateAfterCommitNestedSavepoints(t *testing.T) {
 	if _, hit, err := mem.Get(ctx, key); err != nil || hit {
 		t.Fatalf("nested release + outer commit MUST invalidate key after outer commit: hit=%v err=%v", hit, err)
 	}
+
+	// CacheReadStamped WithEpochTTL option validation and custom TTL.
+	verKey, err := kcache.NewKey("test", "t1", "optver", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dkFn := func(v string) (kcache.Key, error) { return kcache.NewKey("test", "t1", "optdata", v) }
+	if _, err := uow.CacheReadStamped(ctx, mem, verKey, dkFn, time.Minute, 5*time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: "x"}, nil
+	}, nil); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("nil StampedOption expected ErrInvalid, got %v", err)
+	}
+	if _, err := uow.CacheReadStamped(ctx, mem, verKey, dkFn, time.Minute, 5*time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: "x"}, nil
+	}, uow.WithEpochTTL(0)); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("zero WithEpochTTL expected ErrInvalid, got %v", err)
+	}
+	got, err := uow.CacheReadStamped(ctx, mem, verKey, dkFn, time.Minute, 5*time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: "custom-epoch"}, nil
+	}, uow.WithEpochTTL(10*time.Minute))
+	if err != nil || !got.Found || got.Value != "custom-epoch" {
+		t.Fatalf("custom WithEpochTTL read failed: %+v err=%v", got, err)
+	}
 }

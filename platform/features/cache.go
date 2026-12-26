@@ -21,10 +21,11 @@ const (
 // hits 0 DB queries on warm caches and slow readers cannot poison post-commit
 // invalidations.
 type CachedEditionStore struct {
-	inner  EditionStore
-	store  kcache.Store
-	posTTL time.Duration
-	negTTL time.Duration
+	inner       EditionStore
+	store       kcache.Store
+	posTTL      time.Duration
+	negTTL      time.Duration
+	explicitTTL time.Duration
 }
 
 // CachedEditionStoreOption customizes CachedEditionStore.
@@ -48,6 +49,18 @@ func WithEditionCacheNegativeTTL(d time.Duration) CachedEditionStoreOption {
 			return ErrInvalid
 		}
 		c.negTTL = d
+		return nil
+	}
+}
+
+// WithEditionCacheEpochTTL overrides the TTL for edition/tenant epoch stamp
+// keys (default max(posTTL*4, 5m)).
+func WithEditionCacheEpochTTL(d time.Duration) CachedEditionStoreOption {
+	return func(c *CachedEditionStore) error {
+		if d <= 0 {
+			return ErrInvalid
+		}
+		c.explicitTTL = d
 		return nil
 	}
 }
@@ -78,16 +91,18 @@ func NewCachedEditionStore(inner EditionStore, store kcache.Store, opts ...Cache
 type PlanEvaluatorOption func(*PlanEvaluator) error
 
 // WithPlanCache wraps the evaluator's EditionStore with NewCachedEditionStore.
-func WithPlanCache(store kcache.Store, ttl time.Duration) PlanEvaluatorOption {
+// A non-positive ttl retains the default edition cache TTL for compatibility.
+func WithPlanCache(store kcache.Store, ttl time.Duration, opts ...CachedEditionStoreOption) PlanEvaluatorOption {
 	return func(e *PlanEvaluator) error {
 		if kcache.IsNilStore(store) {
 			return ErrInvalid
 		}
-		var opts []CachedEditionStoreOption
+		var allOpts []CachedEditionStoreOption
 		if ttl > 0 {
-			opts = append(opts, WithEditionCacheTTL(ttl))
+			allOpts = append(allOpts, WithEditionCacheTTL(ttl))
 		}
-		wrapped, err := NewCachedEditionStore(e.store, store, opts...)
+		allOpts = append(allOpts, opts...)
+		wrapped, err := NewCachedEditionStore(e.store, store, allOpts...)
 		if err != nil {
 			return err
 		}
@@ -101,10 +116,7 @@ func (c *CachedEditionStore) active(ctx context.Context) bool {
 }
 
 func (c *CachedEditionStore) epochTTL() time.Duration {
-	if c.posTTL*4 > 5*time.Minute {
-		return c.posTTL * 4
-	}
-	return 5 * time.Minute
+	return kcache.EffectiveEpochTTL(c.posTTL, c.explicitTTL)
 }
 
 func edVerKey() (kcache.Key, error) { return kcache.HostKey("features", "edver", "global") }
@@ -168,7 +180,7 @@ func (c *CachedEditionStore) GetEdition(ctx context.Context, id string) (Edition
 			return kcache.Entry[Edition]{}, gerr
 		}
 		return kcache.Entry[Edition]{Found: found, Value: cloneEdition(ed)}, nil
-	})
+	}, uow.WithEpochTTL(c.epochTTL()))
 	if err != nil {
 		return Edition{}, false, err
 	}
@@ -229,7 +241,7 @@ func (c *CachedEditionStore) GetTenantEdition(ctx context.Context, tenantID stri
 			return kcache.Entry[string]{}, gerr
 		}
 		return kcache.Entry[string]{Found: found, Value: edID}, nil
-	})
+	}, uow.WithEpochTTL(c.epochTTL()))
 	if err != nil {
 		return "", false, err
 	}
@@ -276,7 +288,7 @@ func (c *CachedEditionStore) ListTenantOverrides(ctx context.Context, tenantID s
 			ov = map[string]string{}
 		}
 		return kcache.Entry[map[string]string]{Found: true, Value: ov}, nil
-	})
+	}, uow.WithEpochTTL(c.epochTTL()))
 	if err != nil {
 		return nil, err
 	}

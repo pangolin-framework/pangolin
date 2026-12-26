@@ -621,7 +621,9 @@ type RouterConfig struct {
 	RouteCacheTTL time.Duration
 	// RouteNegativeTTL sets the TTL for negative shared-DB entries (default 10s).
 	RouteNegativeTTL time.Duration
-	// KeyRing optionally supplies the keyring used to verify envelope key
+	// RouteEpochTTL optionally overrides the TTL for routing version-stamp
+	// epoch keys (0 defaults to max(RouteCacheTTL*4, 5m); negative returns ErrInvalid).
+	RouteEpochTTL time.Duration
 	// KeyRing optionally overrides the keyring.KeyRing queried to enforce key
 	// revocation status on warm byEncHash pool hits (auto-detected from
 	// *keyring.AESGCMEncryptor when omitted). Custom wrappers around
@@ -667,6 +669,7 @@ type TenantResourceRouter struct {
 	routeCache       kcache.Store
 	routeTTL         time.Duration
 	routeNegTTL      time.Duration
+	routeEpochTTL    time.Duration
 }
 
 func (r *TenantResourceRouter) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
@@ -692,6 +695,9 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 	if cfg.RouteNegativeTTL <= 0 {
 		cfg.RouteNegativeTTL = defaultRouteNegativeTTL
 	}
+	if cfg.RouteEpochTTL < 0 {
+		return nil, ErrInvalid
+	}
 	ring := cfg.KeyRing
 	if ring == nil {
 		if kp, ok := cfg.Encryptor.(interface{ KeyRing() keyring.KeyRing }); ok {
@@ -711,6 +717,7 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 		routeCache:       kcache.Effective(cfg.RouteCache),
 		routeTTL:         cfg.RouteCacheTTL,
 		routeNegTTL:      cfg.RouteNegativeTTL,
+		routeEpochTTL:    cfg.RouteEpochTTL,
 	}, nil
 }
 
@@ -758,7 +765,7 @@ func (r *TenantResourceRouter) getRouteCached(ctx context.Context, tenantID stri
 				UpdatedAt:    rec.UpdatedAt,
 			},
 		}, nil
-	})
+	}, uow.WithEpochTTL(kcache.EffectiveEpochTTL(r.routeTTL, r.routeEpochTTL)))
 	if err != nil {
 		return Record{}, false, err
 	}

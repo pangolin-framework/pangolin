@@ -30,6 +30,7 @@ type localKeyEntry struct {
 type keyCacheState struct {
 	store    kcache.Store
 	ttl      time.Duration
+	epochTTL time.Duration
 	capacity int
 
 	mu     sync.RWMutex
@@ -68,6 +69,18 @@ func WithCacheCapacity(n int) CacheOption {
 			return fmt.Errorf("%w: cache capacity must be >= 1", ErrInvalid)
 		}
 		s.capacity = n
+		return nil
+	}
+}
+
+// WithCacheEpochTTL overrides the TTL for external keyring version-stamp epoch
+// keys (default max(ttl*4, 5m)).
+func WithCacheEpochTTL(d time.Duration) CacheOption {
+	return func(s *keyCacheState) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: cache epoch TTL must be positive", ErrInvalid)
+		}
+		s.epochTTL = d
 		return nil
 	}
 }
@@ -115,10 +128,7 @@ func (cs *keyCacheState) loadVersion(ctx context.Context, purpose string) (strin
 	if err != nil {
 		return "", false
 	}
-	epochTTL := cs.ttl * 4
-	if epochTTL < 5*time.Minute {
-		epochTTL = 5 * time.Minute
-	}
+	epochTTL := kcache.EffectiveEpochTTL(cs.ttl, cs.epochTTL)
 	ver, err := kcache.LoadEpoch(ctx, cs.store, k, epochTTL)
 	if err != nil || ver == "" {
 		if err != nil {

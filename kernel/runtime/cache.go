@@ -13,25 +13,10 @@ import (
 func resolveCacheOptions(base *kcache.Options, reader config.Reader) (kcache.Options, error) {
 	opts := kcache.DefaultOptions()
 	if base != nil {
-		if base.Validate() == nil {
-			opts = base.Clone()
-		} else {
-			if base.KeyPrefix != "" {
-				opts.KeyPrefix = base.KeyPrefix
-			}
-			if base.DefaultTTL > 0 {
-				opts.DefaultTTL = base.DefaultTTL
-			}
-			if base.NegativeTTL > 0 {
-				opts.NegativeTTL = base.NegativeTTL
-			}
-			if base.MemoryCapacity > 0 {
-				opts.MemoryCapacity = base.MemoryCapacity
-			}
-			if base.NamespaceTTLs != nil {
-				opts.NamespaceTTLs = base.Clone().NamespaceTTLs
-			}
-			opts.RequireDistributed = base.RequireDistributed
+		var err error
+		opts, err = base.Normalize()
+		if err != nil {
+			return kcache.Options{}, err
 		}
 	}
 	if err := kcache.BindOptions(reader, &opts); err != nil {

@@ -2,6 +2,7 @@ package runtime_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -154,9 +155,10 @@ func TestRuntimeBuiltInCacheAndRequireDistributed(t *testing.T) {
 	_ = legacyHost.Stop(t.Context())
 
 	// 6. Audited di.ReplaceCacheOptions overrides RequireDistributed=true to false,
-	// and valid DefaultOptions() with explicit KeyPrefix="" is preserved.
+	// and DisableKeyPrefix=true with empty KeyPrefix is preserved.
 	overrideOpts := kcache.DefaultOptions()
 	overrideOpts.RequireDistributed = false
+	overrideOpts.DisableKeyPrefix = true
 	overrideOpts.KeyPrefix = ""
 	overrideMod := &optionsOverrideMod{opts: overrideOpts}
 	hOverride, err := runtime.New(runtime.Options{
@@ -171,10 +173,26 @@ func TestRuntimeBuiltInCacheAndRequireDistributed(t *testing.T) {
 	if err := runtime.StartRoot(t.Context(), hOverride, overrideMod); err != nil {
 		t.Fatalf("ReplaceCacheOptions(RequireDistributed=false) should override host option, got %v", err)
 	}
-	if overrideMod.gotOpts.RequireDistributed || overrideMod.gotOpts.KeyPrefix != "" {
+	if overrideMod.gotOpts.RequireDistributed || overrideMod.gotOpts.KeyPrefix != "" || !overrideMod.gotOpts.DisableKeyPrefix {
 		t.Fatalf("unexpected overridden opts: %+v", overrideMod.gotOpts)
 	}
-	_ = hOverride.Stop(t.Context())
+	if err := hOverride.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. Negative DefaultTTL in runtime.Options.CacheOptions fails closed with kcache.ErrInvalid at StartRoot.
+	hNeg, err := runtime.New(runtime.Options{
+		DrainTimeout:   time.Second,
+		CleanupTimeout: time.Second,
+		Clock:          fakeClk,
+		CacheOptions:   &kcache.Options{DefaultTTL: -1 * time.Second},
+	}, []config.Source{{Name: "defaults", Values: reqDefaults}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartRoot(t.Context(), hNeg, &optionsOverrideMod{opts: kcache.DefaultOptions()}); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("negative DefaultTTL must fail StartRoot with ErrInvalid, got %v", err)
+	}
 }
 
 type optionsOverrideMod struct {

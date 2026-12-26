@@ -2,6 +2,7 @@ package tenantmanagement_test
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"path/filepath"
 	"sync/atomic"
@@ -282,6 +283,25 @@ func TestTenantManagementSlowReaderBarrierDSNCiphertextAndLifecycleSync(t *testi
 	}
 	if _, found, err := nodeBad.FindByIDOrName(ctx, "t-dsn"); err != nil || !found {
 		t.Fatalf("FindByIDOrName outage fallback failed: found=%v err=%v", found, err)
+	}
+
+	// Custom WithCacheEpochTTL & WithCacheCapacity options + invalid option rejection.
+	if _, err := tm.NewService(baseStore, func(context.Context) bool { return true }, tm.WithCacheEpochTTL(0)); !errors.Is(err, tm.ErrInvalid) {
+		t.Fatalf("zero WithCacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := tm.NewService(baseStore, func(context.Context) bool { return true }, tm.WithCacheCapacity(0)); !errors.Is(err, tm.ErrInvalid) {
+		t.Fatalf("zero WithCacheCapacity expected ErrInvalid, got %v", err)
+	}
+	nodeCap, err := tm.NewService(baseStore, func(context.Context) bool { return true },
+		tm.WithClock(clk),
+		tm.WithCacheCapacity(64),
+		tm.WithCacheEpochTTL(10*time.Minute),
+	)
+	if err != nil {
+		t.Fatalf("custom capacity/epoch service failed: %v", err)
+	}
+	if _, found, err := nodeCap.FindByIDOrName(ctx, "t-dsn"); err != nil || !found {
+		t.Fatalf("nodeCap lookup failed: found=%v err=%v", found, err)
 	}
 }
 

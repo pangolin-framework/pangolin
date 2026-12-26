@@ -47,11 +47,12 @@ func InvalidateTenantMembership(ctx context.Context, store kcache.Store, tenantI
 // scope.ErrDenied is negatively cached; scope.ErrAuthorityUnavailable and
 // backend outages are never cached.
 type CachedAuthority struct {
-	inner  Authority
-	store  kcache.Store
-	posTTL time.Duration
-	negTTL time.Duration
-	clock  clock.Clock
+	inner    Authority
+	store    kcache.Store
+	posTTL   time.Duration
+	negTTL   time.Duration
+	epochTTL time.Duration
+	clock    clock.Clock
 }
 
 // CachedAuthorityOption customizes CachedAuthority.
@@ -75,6 +76,18 @@ func WithAuthorityNegativeTTL(d time.Duration) CachedAuthorityOption {
 			return scope.ErrInvalid
 		}
 		a.negTTL = d
+		return nil
+	}
+}
+
+// WithAuthorityEpochTTL overrides the version-stamp epoch key TTL (default
+// max(posTTL*4, 5m)).
+func WithAuthorityEpochTTL(d time.Duration) CachedAuthorityOption {
+	return func(a *CachedAuthority) error {
+		if d <= 0 {
+			return scope.ErrInvalid
+		}
+		a.epochTTL = d
 		return nil
 	}
 }
@@ -174,7 +187,7 @@ func (a *CachedAuthority) Check(ctx context.Context, p scope.PrincipalRef, tenan
 			return kcache.Entry[string]{}, scope.ErrAuthorityUnavailable
 		}
 		return kcache.Entry[string]{}, cerr
-	})
+	}, uow.WithEpochTTL(kcache.EffectiveEpochTTL(a.posTTL, a.epochTTL)))
 	if err != nil {
 		return "", err
 	}

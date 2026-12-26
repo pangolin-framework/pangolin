@@ -21,11 +21,12 @@ import (
 // AppVersion are set, it also exports a scoped platform/cache.Store backed by
 // the same KernelCache.
 type Module struct {
-	Client       goredis.UniversalClient
-	Options      []Option
-	CacheOptions *kcache.Options
-	AppName      string
-	AppVersion   string
+	Client        goredis.UniversalClient
+	Options       []Option
+	CacheOptions  *kcache.Options
+	AppName       string
+	AppVersion    string
+	ScopedOptions []cache.ScopedOption
 }
 
 var (
@@ -83,8 +84,9 @@ func (m *Module) Configure(b module.RootBuilder) error {
 		return err
 	}
 	if m.AppName != "" && m.AppVersion != "" {
+		scopedOpts := append([]cache.ScopedOption(nil), m.ScopedOptions...)
 		if err := module.AddAndExportSingleton[cache.Store](b.Services(), func(store kcache.Store) (*cache.Scoped, error) {
-			return cache.NewScoped(store, m.AppName, m.AppVersion)
+			return cache.NewScoped(store, m.AppName, m.AppVersion, scopedOpts...)
 		}); err != nil {
 			return err
 		}

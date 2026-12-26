@@ -238,6 +238,12 @@ func TestCachedAuthorityReadWriteAdmitBypassesRequestMemo(t *testing.T) {
 	if !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("expected ReadWrite Admit to bypass RequestMemo and return ErrDenied, got %v", err)
 	}
+	if _, err := tenancy.NewCachedAuthority(inner, kcache.Nop(), tenancy.WithAuthorityEpochTTL(0)); !errors.Is(err, scope.ErrInvalid) {
+		t.Fatalf("zero WithAuthorityEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := tenancy.NewCachedAuthority(inner, kcache.Nop(), tenancy.WithAuthorityEpochTTL(10*time.Minute)); err != nil {
+		t.Fatalf("positive WithAuthorityEpochTTL failed: %v", err)
+	}
 }
 
 type dynamicTenancyAuth struct{ fn func() (string, error) }

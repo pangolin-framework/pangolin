@@ -159,10 +159,13 @@ type Service struct {
 	ring      keyring.KeyRing
 	publisher ProvisionEventPublisher
 	clock     clock.Clock
-	negTTL    time.Duration
-	posTTL    time.Duration
-	cache     kcache.Store
-	typed     *kcache.Typed[cacheEntry]
+	negTTL           time.Duration
+	posTTL           time.Duration
+	explicitEpochTTL time.Duration
+	cacheCapacity    int
+	optErr           error
+	cache            kcache.Store
+	typed            *kcache.Typed[cacheEntry]
 }
 
 type Option func(*Service)
@@ -194,6 +197,30 @@ func WithCacheTTLs(positive, negative time.Duration) Option {
 	}
 }
 
+// WithCacheEpochTTL overrides the TTL for tenant version-stamp epoch keys
+// (default max(posTTL*4, 5m)).
+func WithCacheEpochTTL(d time.Duration) Option {
+	return func(s *Service) {
+		if d <= 0 {
+			s.optErr = ErrInvalid
+			return
+		}
+		s.explicitEpochTTL = d
+	}
+}
+
+// WithCacheCapacity overrides the capacity of the default single-node memory
+// cache used when WithCache is omitted (default 4096).
+func WithCacheCapacity(capacity int) Option {
+	return func(s *Service) {
+		if capacity < 1 {
+			s.optErr = ErrInvalid
+			return
+		}
+		s.cacheCapacity = capacity
+	}
+}
+
 // WithCache replaces the default single-node bounded memory cache with a
 // shared kernel/cache.Store (e.g. Redis) for immediate multi-node tenant
 // suspension, rename, and soft-delete synchronization.
@@ -208,21 +235,25 @@ func NewService(store Store, isHost HostChecker, opts ...Option) (*Service, erro
 		return nil, ErrInvalid
 	}
 	s := &Service{
-		store:  store,
-		isHost: isHost,
-		posTTL: 5 * time.Minute,
-		negTTL: 30 * time.Second,
+		store:         store,
+		isHost:        isHost,
+		posTTL:        5 * time.Minute,
+		negTTL:        30 * time.Second,
+		cacheCapacity: 4096,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	if s.optErr != nil {
+		return nil, s.optErr
+	}
 	s.clock = clock.Effective(s.clock)
 	if s.cache == nil {
 		// Backward-compatible single-node default preserving existing positive/negative
 		// cache tests when WithCache is omitted.
-		mem, err := kcache.NewMemory(4096, s.clock)
+		mem, err := kcache.NewMemory(s.cacheCapacity, s.clock)
 		if err != nil {
 			return nil, err
 		}
@@ -259,10 +290,7 @@ func tenantNameVerKey(norm string) (kcache.Key, error) {
 }
 
 func (s *Service) epochTTL() time.Duration {
-	if s.posTTL*4 > 5*time.Minute {
-		return s.posTTL * 4
-	}
-	return 5 * time.Minute
+	return kcache.EffectiveEpochTTL(s.posTTL, s.explicitEpochTTL)
 }
 
 func (s *Service) invalidateKeys(ctx context.Context, id string, names ...string) error {

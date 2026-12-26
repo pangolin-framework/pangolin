@@ -2,6 +2,7 @@ package di_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -141,6 +142,7 @@ func TestCacheDIProvidersAndReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	emptyPref := kcache.DefaultOptions()
+	emptyPref.DisableKeyPrefix = true
 	emptyPref.KeyPrefix = ""
 	if err := di.ProvideCache(regEmpty, nil, &emptyPref); err != nil {
 		t.Fatal(err)
@@ -162,9 +164,58 @@ func TestCacheDIProvidersAndReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	memEmpty := sEmpty.(*kcache.Memory)
-	memEmpty.SetKeyPrefix("pg")
+	if err := memEmpty.SetKeyPrefix("pg"); err != nil {
+		t.Fatal(err)
+	}
 	if _, hit, gerr := memEmpty.Get(t.Context(), k); gerr != nil || hit {
-		t.Fatalf("valid DefaultOptions() with explicit KeyPrefix=\"\" must NOT force 'pg' prefix: hit=%v err=%v", hit, gerr)
+		t.Fatalf("DisableKeyPrefix=true with empty KeyPrefix must NOT force 'pg' prefix: hit=%v err=%v", hit, gerr)
+	}
+
+	// Round 4 #1: partial struct setting DefaultTTL+NegativeTTL+MemoryCapacity keeps "pg";
+	// CacheOptionsProvider matches CacheProvider; negative values return ErrInvalid.
+	regRichPartial, err := di.NewRegistry(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := di.ProvideClock(regRichPartial, fakeClk); err != nil {
+		t.Fatal(err)
+	}
+	richPartial := kcache.Options{DefaultTTL: 45 * time.Second, NegativeTTL: 10 * time.Second, MemoryCapacity: 500}
+	if err := di.ProvideCacheOptions(regRichPartial, &richPartial); err != nil {
+		t.Fatal(err)
+	}
+	if err := di.ProvideCache(regRichPartial, nil, &richPartial); err != nil {
+		t.Fatal(err)
+	}
+	cRich, err := regRichPartial.Seal(t.Context())
+	if err != nil {
+		t.Fatalf("ProvideCacheOptions must normalize partial Options identically to ProvideCache: %v", err)
+	}
+	defer func() {
+		if cerr := cRich.Close(t.Context()); cerr != nil {
+			t.Errorf("close cRich: %v", cerr)
+		}
+	}()
+	gotRichOpts, err := di.ResolveCacheOptions(t.Context(), cRich)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRichOpts.KeyPrefix != "pg" || gotRichOpts.DefaultTTL != 45*time.Second || gotRichOpts.NegativeTTL != 10*time.Second || gotRichOpts.MemoryCapacity != 500 || gotRichOpts.MinEpochTTL != 5*time.Minute {
+		t.Fatalf("unexpected normalized rich partial options: %+v", gotRichOpts)
+	}
+	regNeg, err := di.NewRegistry(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := di.ProvideClock(regNeg, fakeClk); err != nil {
+		t.Fatal(err)
+	}
+	negOpts := kcache.Options{DefaultTTL: -5 * time.Second}
+	if err := di.ProvideCache(regNeg, nil, &negOpts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regNeg.Seal(t.Context()); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("negative DefaultTTL must fail Seal with ErrInvalid, got %v", err)
 	}
 	_ = context.Background()
 }

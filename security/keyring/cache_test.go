@@ -251,4 +251,10 @@ func TestKeyRingCacheSlowReaderBarrierWithDeleteFailure(t *testing.T) {
 	if _, err := mgr.Get(ctx, keyring.PurposeJWTSigning, k1.ID); !errors.Is(err, keyring.ErrKeyRevoked) {
 		t.Fatalf("slow reader resurrected revoked key into local cache: got %v", err)
 	}
+	if _, err := keyring.NewManager(memStore, keyring.WithCache(rawCache, keyring.WithCacheEpochTTL(0))); !errors.Is(err, keyring.ErrInvalid) {
+		t.Fatalf("zero WithCacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := keyring.NewManager(memStore, keyring.WithCache(rawCache, keyring.WithCacheEpochTTL(10*time.Minute))); err != nil {
+		t.Fatalf("positive WithCacheEpochTTL failed: %v", err)
+	}
 }

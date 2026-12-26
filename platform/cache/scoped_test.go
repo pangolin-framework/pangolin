@@ -239,4 +239,23 @@ func TestScopedZeroWriteMissLongTTLAndBoundedKey(t *testing.T) {
 	if _, hit, err := sc.Get(ctx, rMax); err != nil || hit {
 		t.Fatalf("expected rMax evicted after Delete: hit=%v err=%v", hit, err)
 	}
+
+	// Custom WithMinPrivateVersionTTL option validation and behavior.
+	if _, err := pcache.NewScoped(spy, "app", "v1", nil); !errors.Is(err, pcache.ErrInvalid) {
+		t.Fatalf("nil ScopedOption expected ErrInvalid, got %v", err)
+	}
+	if _, err := pcache.NewScoped(spy, "app", "v1", pcache.WithMinPrivateVersionTTL(0)); !errors.Is(err, pcache.ErrInvalid) {
+		t.Fatalf("zero WithMinPrivateVersionTTL expected ErrInvalid, got %v", err)
+	}
+	scCustom, err := pcache.NewScoped(spy, "app", "v1", pcache.WithMinPrivateVersionTTL(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCustom := pcache.Resource{Module: "docs", Kind: "secret", ID: "custom-floor", Private: true}
+	if err := scCustom.Set(ctx, rCustom, []byte("short-floor"), 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := scCustom.Get(ctx, rCustom); err != nil || !hit || string(got) != "short-floor" {
+		t.Fatalf("custom floor hit failed: hit=%v val=%q err=%v", hit, got, err)
+	}
 }

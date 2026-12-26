@@ -441,3 +441,13 @@ func FuzzCachedGrantStoreMatchesInner(f *testing.F) {
 		}
 	})
 }
+
+func TestCachedGrantStoreEpochTTLOption(t *testing.T) {
+	inner := policy.NewMemoryGrantStore()
+	if _, err := policy.NewCachedGrantStore(inner, kcache.Nop(), policy.WithGrantCacheEpochTTL(0)); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatalf("zero WithGrantCacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := policy.NewCachedGrantStore(inner, kcache.Nop(), policy.WithGrantCacheEpochTTL(10*time.Minute)); err != nil {
+		t.Fatalf("positive WithGrantCacheEpochTTL failed: %v", err)
+	}
+}

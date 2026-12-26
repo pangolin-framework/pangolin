@@ -2,6 +2,7 @@ package i18n_test
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,5 +96,57 @@ func TestI18nWithCacheEliminatesPerRequestVersionQuery(t *testing.T) {
 	loc2, err := mgr.ResolveTenantTimezone(ctx, "t1")
 	if err != nil || loc2.String() != "UTC" {
 		t.Fatalf("updated tz not visible: %v %v", loc2, err)
+	}
+
+	// Custom NegativeCacheTTL & EpochTTL options + NewManager must NOT swallow option errors.
+	if _, err := i18n.NewCachedOverrideStore(spy, dist, i18n.WithOverrideCacheEpochTTL(0)); !errors.Is(err, i18n.ErrInvalid) {
+		t.Fatalf("zero WithOverrideCacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := i18n.NewCachedOverrideStore(spy, dist, i18n.WithOverrideNegativeCacheTTL(0)); !errors.Is(err, i18n.ErrInvalid) {
+		t.Fatalf("zero WithOverrideNegativeCacheTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := i18n.NewManager(nil, "en", []string{"en"}, []i18n.Resource{{Name: "ui"}},
+		i18n.WithOverrideStore(spy),
+		i18n.WithCache(dist, -time.Second),
+	); !errors.Is(err, i18n.ErrInvalid) {
+		t.Fatalf("negative WithCache TTL must fail NewManager with ErrInvalid, got %v", err)
+	}
+	if _, err := i18n.NewManager(nil, "en", []string{"en"}, []i18n.Resource{{Name: "ui"}},
+		i18n.WithOverrideStore(spy),
+		i18n.WithCache(dist, time.Minute, i18n.WithOverrideCacheEpochTTL(0)),
+	); !errors.Is(err, i18n.ErrInvalid) {
+		t.Fatalf("invalid WithCache option must NOT be swallowed by NewManager, got %v", err)
+	}
+	if _, err := i18n.NewManager(nil, "en", []string{"en"}, []i18n.Resource{{Name: "ui"}},
+		i18n.WithOverrideStore(spy),
+		i18n.WithCache(dist, time.Minute, nil),
+	); !errors.Is(err, i18n.ErrInvalid) {
+		t.Fatalf("nil WithCache option must fail NewManager with ErrInvalid, got %v", err)
+	}
+	wrappedCustom, err := i18n.NewCachedOverrideStore(spy, dist,
+		i18n.WithOverrideCacheTTL(time.Minute),
+		i18n.WithOverrideCacheEpochTTL(10*time.Minute),
+		i18n.WithOverrideNegativeCacheTTL(2*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("custom NewCachedOverrideStore failed: %v", err)
+	}
+	if _, found, err := wrappedCustom.GetTenantTimezone(ctx, "missing-tenant"); err != nil || found {
+		t.Fatalf("missing tenant tz failed: found=%v err=%v", found, err)
+	}
+	tzReads0 := spy.tzReads.Load()
+	clk.Advance(time.Second)
+	if _, found, err := wrappedCustom.GetTenantTimezone(ctx, "missing-tenant"); err != nil || found {
+		t.Fatalf("missing tenant tz at 1s failed: found=%v err=%v", found, err)
+	}
+	if spy.tzReads.Load() != tzReads0 {
+		t.Fatalf("expected negative cache hit at 1s: %d->%d", tzReads0, spy.tzReads.Load())
+	}
+	clk.Advance(2 * time.Second)
+	if _, found, err := wrappedCustom.GetTenantTimezone(ctx, "missing-tenant"); err != nil || found {
+		t.Fatalf("missing tenant tz at 3s failed: found=%v err=%v", found, err)
+	}
+	if spy.tzReads.Load() != tzReads0+1 {
+		t.Fatalf("expected negative cache expiry after custom 2s TTL: %d->%d", tzReads0, spy.tzReads.Load())
 	}
 }

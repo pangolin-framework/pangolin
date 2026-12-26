@@ -291,4 +291,17 @@ func TestCachedEditionStoreSlowReaderBarrier(t *testing.T) {
 	if _, found, err := cs.GetEdition(ctx, "pro"); err != nil || found {
 		t.Fatalf("slow reader poisoned edition cache after DeleteEdition: found=%v err=%v", found, err)
 	}
+	if _, err := features.NewCachedEditionStore(base, dist, features.WithEditionCacheEpochTTL(0)); !errors.Is(err, features.ErrInvalid) {
+		t.Fatalf("zero WithEditionCacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	reg, err := features.NewDefinitionBuilder().Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := features.NewPlanEvaluator(reg, base, nil, features.WithPlanCache(dist, time.Minute, features.WithEditionCacheEpochTTL(0))); !errors.Is(err, features.ErrInvalid) {
+		t.Fatalf("forwarded zero WithEditionCacheEpochTTL expected ErrInvalid, got %v", err)
+	}
+	if _, err := features.NewPlanEvaluator(reg, base, nil, features.WithPlanCache(dist, time.Minute, features.WithEditionCacheEpochTTL(10*time.Minute))); err != nil {
+		t.Fatalf("WithPlanCache forwarding WithEditionCacheEpochTTL failed: %v", err)
+	}
 }

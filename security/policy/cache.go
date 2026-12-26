@@ -30,10 +30,11 @@ type PermissionGrantLister interface {
 // rolever). It NEVER caches final boolean authorization decisions and NEVER
 // scans Redis keys.
 type CachedGrantStore struct {
-	inner  GrantStore
-	store  kcache.Store
-	posTTL time.Duration
-	negTTL time.Duration
+	inner       GrantStore
+	store       kcache.Store
+	posTTL      time.Duration
+	negTTL      time.Duration
+	explicitTTL time.Duration
 }
 
 // CachedGrantStoreOption customizes CachedGrantStore.
@@ -58,6 +59,18 @@ func WithGrantCacheNegativeTTL(d time.Duration) CachedGrantStoreOption {
 			return ErrInvalid
 		}
 		c.negTTL = d
+		return nil
+	}
+}
+
+// WithGrantCacheEpochTTL overrides the TTL for policy epoch stamp keys
+// (default max(posTTL*4, 5m)).
+func WithGrantCacheEpochTTL(d time.Duration) CachedGrantStoreOption {
+	return func(c *CachedGrantStore) error {
+		if d <= 0 {
+			return ErrInvalid
+		}
+		c.explicitTTL = d
 		return nil
 	}
 }
@@ -89,10 +102,7 @@ func (c *CachedGrantStore) cacheActive(ctx context.Context) bool {
 }
 
 func (c *CachedGrantStore) epochTTL() time.Duration {
-	if c.posTTL*4 > 5*time.Minute {
-		return c.posTTL * 4
-	}
-	return 5 * time.Minute
+	return kcache.EffectiveEpochTTL(c.posTTL, c.explicitTTL)
 }
 
 func policyGverKey(target scope.ScopeRef) (kcache.Key, error) {
@@ -330,7 +340,7 @@ func (c *CachedGrantStore) GetRole(ctx context.Context, target scope.ScopeRef, r
 			return kcache.Entry[Role]{}, gerr
 		}
 		return kcache.Entry[Role]{Found: true, Value: role}, nil
-	})
+	}, uow.WithEpochTTL(c.epochTTL()))
 	if err != nil {
 		return Role{}, err
 	}
@@ -401,7 +411,7 @@ func (c *CachedGrantStore) PrincipalRoleIDs(ctx context.Context, target scope.Sc
 			return kcache.Entry[[]string]{}, gerr
 		}
 		return kcache.Entry[[]string]{Found: true, Value: ids}, nil
-	})
+	}, uow.WithEpochTTL(c.epochTTL()))
 	if err != nil {
 		return nil, err
 	}

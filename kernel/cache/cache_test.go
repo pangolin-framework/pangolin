@@ -677,18 +677,59 @@ func TestTypedNopOptionsAndMemo(t *testing.T) {
 		"cache.key_prefix":          "app",
 		"cache.default_ttl":         "1m",
 		"cache.negative_ttl":        "3s",
+		"cache.min_epoch_ttl":       "10m",
 		"cache.memory_capacity":     "512",
 		"cache.require_distributed": "true",
 	}
 	if err := kcache.BindOptions(r, &opts); err != nil {
 		t.Fatalf("BindOptions: %v", err)
 	}
-	if opts.KeyPrefix != "app" || opts.DefaultTTL != time.Minute || opts.NegativeTTL != 3*time.Second || opts.MemoryCapacity != 512 || !opts.RequireDistributed {
+	if opts.KeyPrefix != "app" || opts.DisableKeyPrefix || opts.DefaultTTL != time.Minute || opts.NegativeTTL != 3*time.Second || opts.MinEpochTTL != 10*time.Minute || opts.MemoryCapacity != 512 || !opts.RequireDistributed {
 		t.Fatalf("BindOptions values wrong: %+v", opts)
+	}
+	// Explicit empty cache.key_prefix sets DisableKeyPrefix=true.
+	emptyOpts := kcache.DefaultOptions()
+	if err := kcache.BindOptions(mapReader{"cache.key_prefix": ""}, &emptyOpts); err != nil {
+		t.Fatalf("BindOptions empty key_prefix: %v", err)
+	}
+	if emptyOpts.KeyPrefix != "" || !emptyOpts.DisableKeyPrefix {
+		t.Fatalf("expected empty KeyPrefix with DisableKeyPrefix=true, got %+v", emptyOpts)
+	}
+	// EffectiveEpochTTL helper: explicit, 4x, 5m floor, zero/negative posTTL, and overflow safety.
+	if got := kcache.EffectiveEpochTTL(time.Minute, 2*time.Minute); got != 2*time.Minute {
+		t.Fatalf("explicit epoch TTL=%v, want 2m", got)
+	}
+	if got := kcache.EffectiveEpochTTL(2*time.Minute, 0); got != 8*time.Minute {
+		t.Fatalf("4x epoch TTL=%v, want 8m", got)
+	}
+	if got := kcache.EffectiveEpochTTL(10*time.Second, 0); got != 5*time.Minute {
+		t.Fatalf("floor epoch TTL=%v, want 5m", got)
+	}
+	if got := kcache.EffectiveEpochTTL(0, 0); got != 5*time.Minute {
+		t.Fatalf("zero posTTL epoch TTL=%v, want 5m", got)
+	}
+	if got := kcache.EffectiveEpochTTL(time.Duration(1<<62), 0); got != time.Duration(1<<63-1) {
+		t.Fatalf("overflow-safe epoch TTL=%v", got)
+	}
+	// Normalize rejects negative fields and conflicting prefix flags, fills zero defaults.
+	for _, bad := range []kcache.Options{
+		{DisableKeyPrefix: true, KeyPrefix: "pg"},
+		{DefaultTTL: -time.Second},
+		{NegativeTTL: -time.Second},
+		{MinEpochTTL: -time.Second},
+		{MemoryCapacity: -1},
+	} {
+		if _, err := bad.Normalize(); !errors.Is(err, kcache.ErrInvalid) {
+			t.Fatalf("Normalize(%+v) expected ErrInvalid, got %v", bad, err)
+		}
+		if err := bad.Validate(); !errors.Is(err, kcache.ErrInvalid) {
+			t.Fatalf("Validate(%+v) expected ErrInvalid, got %v", bad, err)
+		}
 	}
 	for _, bad := range []mapReader{
 		{"cache.default_ttl": "-1s"},
 		{"cache.negative_ttl": "bad"},
+		{"cache.min_epoch_ttl": "0s"},
 		{"cache.memory_capacity": "0"},
 		{"cache.require_distributed": "nope"},
 	} {
