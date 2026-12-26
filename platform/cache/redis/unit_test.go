@@ -146,6 +146,17 @@ func (p *fakePipeline) Set(ctx context.Context, key string, value any, ttl time.
 	return goredis.NewStatusResult("OK", nil)
 }
 
+func (p *fakePipeline) Del(ctx context.Context, keys ...string) *goredis.IntCmd {
+	cmd := goredis.NewIntCmd(ctx, "del")
+	p.ops = append(p.ops, func() error {
+		res := p.f.Del(ctx, keys...)
+		cmd.SetVal(res.Val())
+		cmd.SetErr(res.Err())
+		return res.Err()
+	})
+	return cmd
+}
+
 func (p *fakePipeline) Exec(ctx context.Context) ([]goredis.Cmder, error) {
 	p.f.mu.Lock()
 	err := p.f.forceErr
@@ -177,6 +188,28 @@ func (f *fakeRedisClient) EvalSha(ctx context.Context, sha string, keys []string
 	if fn != nil {
 		val, serr := fn(sha, keys, args)
 		return goredis.NewCmdResult(val, serr)
+	}
+	if (sha == scriptDeleteIfEqual.Hash() || strings.Contains(sha, `redis.call("GET", KEYS[1]) == ARGV[1]`)) && len(keys) == 1 && len(args) == 1 {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		cur, ok := f.kv[keys[0]]
+		if !ok {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		var expected string
+		switch v := args[0].(type) {
+		case []byte:
+			expected = string(v)
+		case string:
+			expected = v
+		default:
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		if string(cur) == expected {
+			delete(f.kv, keys[0])
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		return goredis.NewCmdResult(int64(0), nil)
 	}
 	return goredis.NewCmdResult(nil, errors.New("no script stub"))
 }

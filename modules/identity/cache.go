@@ -74,9 +74,10 @@ type sessionAuthSnapshot struct {
 	CreatedAt       time.Time `json:"created_at"`
 	LastSeenAt      time.Time `json:"last_seen_at"`
 	AccSessVer      string    `json:"asv,omitempty"`
+	SessVer         string    `json:"sv,omitempty"`
 }
 
-func snapshotFromSession(s Session, accSessVer string) sessionAuthSnapshot {
+func snapshotFromSession(s Session, accSessVer, sessVer string) sessionAuthSnapshot {
 	return sessionAuthSnapshot{
 		ID:              s.ID,
 		AccountID:       s.AccountID,
@@ -90,6 +91,7 @@ func snapshotFromSession(s Session, accSessVer string) sessionAuthSnapshot {
 		CreatedAt:       s.CreatedAt,
 		LastSeenAt:      s.LastSeenAt,
 		AccSessVer:      accSessVer,
+		SessVer:         sessVer,
 	}
 }
 
@@ -178,6 +180,7 @@ func (s *Service) readSessionStamped(
 	verKey kcache.Key,
 	dataKey func(ver string) (kcache.Key, error),
 	knownAccountID string,
+	isHashLookup bool,
 	load func(context.Context) (Session, error),
 ) (Session, error) {
 	if !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
@@ -209,9 +212,17 @@ func (s *Service) readSessionStamped(
 			return Session{}, ErrNotFound
 		}
 		snap := entry.Value
-		if snap.AccSessVer != "" && snap.TenantID != "" && snap.AccountID != "" {
+		if snap.AccSessVer != "" && snap.TenantID != "" && snap.AccountID != "" && (!isHashLookup || (snap.SessVer != "" && snap.ID != "")) {
 			if asvk, aerr := accountSessionsVerKey(snap.TenantID, snap.AccountID); aerr == nil {
-				if raw, rhit, rerr := s.cfg.Cache.Get(ctx, asvk); rerr == nil && rhit && string(raw) == snap.AccSessVer {
+				if isHashLookup {
+					if svk, serr := sessionVerKey(snap.TenantID, snap.ID); serr == nil {
+						if got, merr := s.cfg.Cache.GetMany(ctx, []kcache.Key{asvk, svk}); merr == nil &&
+							string(got[asvk]) == snap.AccSessVer &&
+							string(got[svk]) == snap.SessVer {
+							return snap.toSession(), nil
+						}
+					}
+				} else if raw, rhit, rerr := s.cfg.Cache.Get(ctx, asvk); rerr == nil && rhit && string(raw) == snap.AccSessVer {
 					return snap.toSession(), nil
 				}
 			}
@@ -229,12 +240,37 @@ func (s *Service) readSessionStamped(
 		return Session{}, lerr
 	}
 
-	// Seqlock: verify account session epoch was known before DB read (or confirm
-	// after seeding it) and verify both stamps still match before caching.
+	// Slow-reader fence: if the lookup stamp changed during load, do not seed
+	// secondary epochs or cache a potentially stale session snapshot.
+	if curV, vHit, vErr := s.cfg.Cache.Get(ctx, verKey); vErr != nil || !vHit || string(curV) != ver {
+		return sess, nil
+	}
+
+	// Seqlock: bind hash lookups to both account session epoch and session ID
+	// epoch (so revoke/replay stays effective even when token hash is unknown),
+	// and re-read authoritative session whenever an epoch was freshly seeded.
 	accSessVer := preAccSessVer
+	sessVer := ver
 	asvk, aerr := accountSessionsVerKey(sess.TenantID, sess.AccountID)
 	if aerr != nil {
 		return sess, nil
+	}
+	var (
+		svk         kcache.Key
+		needConfirm bool
+	)
+	if isHashLookup {
+		var serr error
+		svk, serr = sessionVerKey(sess.TenantID, sess.ID)
+		if serr != nil {
+			return sess, nil
+		}
+		sv, sverr := kcache.LoadEpoch(ctx, s.cfg.Cache, svk, epochTTL)
+		if sverr != nil || sv == "" {
+			return sess, nil
+		}
+		sessVer = sv
+		needConfirm = true
 	}
 	if knownAccountID == "" || knownAccountID != sess.AccountID || accSessVer == "" {
 		seeded, serr := kcache.LoadEpoch(ctx, s.cfg.Cache, asvk, epochTTL)
@@ -242,8 +278,9 @@ func (s *Service) readSessionStamped(
 			return sess, nil
 		}
 		accSessVer = seeded
-		// Re-read authoritative session once to guarantee the loaded row isn't
-		// older than the freshly seeded epoch.
+		needConfirm = true
+	}
+	if needConfirm {
 		confirm, cerr := s.cfg.Store.GetSession(ctx, sess.TenantID, sess.ID)
 		if cerr != nil {
 			if errors.Is(cerr, ErrNotFound) {
@@ -256,11 +293,15 @@ func (s *Service) readSessionStamped(
 		}
 		sess = confirm
 	}
-	check, merr := s.cfg.Cache.GetMany(ctx, []kcache.Key{verKey, asvk})
-	if merr != nil || string(check[verKey]) != ver || string(check[asvk]) != accSessVer {
+	keys := []kcache.Key{verKey, asvk}
+	if isHashLookup {
+		keys = append(keys, svk)
+	}
+	check, merr := s.cfg.Cache.GetMany(ctx, keys)
+	if merr != nil || string(check[verKey]) != ver || string(check[asvk]) != accSessVer || (isHashLookup && string(check[svk]) != sessVer) {
 		return sess, nil
 	}
-	_ = typed.Set(ctx, dk, kcache.Entry[sessionAuthSnapshot]{Found: true, Value: snapshotFromSession(sess, accSessVer)}, s.cfg.CacheTTL)
+	_ = typed.Set(ctx, dk, kcache.Entry[sessionAuthSnapshot]{Found: true, Value: snapshotFromSession(sess, accSessVer, sessVer)}, s.cfg.CacheTTL)
 	return sess, nil
 }
 
@@ -274,7 +315,7 @@ func (s *Service) getSessionCached(ctx context.Context, tenantID, accountID, ses
 	}
 	return s.readSessionStamped(ctx, vk, func(ver string) (kcache.Key, error) {
 		return kcache.NewKey("identity", tenantID, "sess", sessionID, ver)
-	}, accountID, func(lctx context.Context) (Session, error) {
+	}, accountID, false, func(lctx context.Context) (Session, error) {
 		return s.cfg.Store.GetSession(lctx, tenantID, sessionID)
 	})
 }
@@ -289,7 +330,7 @@ func (s *Service) getSessionByHashCached(ctx context.Context, tokenHash string) 
 	}
 	return s.readSessionStamped(ctx, vk, func(ver string) (kcache.Key, error) {
 		return kcache.HostKey("identity", "sesshash", tokenHash, ver)
-	}, "", func(lctx context.Context) (Session, error) {
+	}, "", true, func(lctx context.Context) (Session, error) {
 		return s.cfg.Store.GetSessionByTokenHash(lctx, tokenHash)
 	})
 }

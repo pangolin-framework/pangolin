@@ -316,6 +316,7 @@ type stepDef struct {
 // Definition is a code-declared workflow graph.
 type Definition struct {
 	Name      string
+	Version   int64
 	firstStep string
 	steps     map[string]*stepDef
 	order     []string
@@ -440,6 +441,11 @@ func (d *Definition) Validate() error {
 	return nil
 }
 
+type defKey struct {
+	name    string
+	version int64
+}
+
 // Engine is the pure-Go DB-backed implementation of Runtime.
 type Engine struct {
 	store        Store
@@ -454,8 +460,9 @@ type Engine struct {
 	retryBackoff time.Duration
 	deferDelay   time.Duration
 
-	mu   sync.RWMutex
-	defs map[string]*Definition
+	mu     sync.RWMutex
+	defs   map[defKey]*Definition
+	latest map[string]*Definition
 }
 
 func (e *Engine) now() time.Time { return clock.Effective(e.clock).Now().UTC() }
@@ -512,7 +519,8 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 		maxRetries:   3,
 		retryBackoff: 5 * time.Second,
 		deferDelay:   30 * time.Second,
-		defs:         make(map[string]*Definition),
+		defs:         make(map[defKey]*Definition),
+		latest:       make(map[string]*Definition),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -528,21 +536,38 @@ func (e *Engine) Register(def *Definition) error {
 	if err := def.Validate(); err != nil {
 		return err
 	}
+	if def.Version < 0 {
+		return fmt.Errorf("%w: workflow %q version must not be negative", ErrInvalid, def.Name)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, dup := e.defs[def.Name]; dup {
-		return fmt.Errorf("%w: duplicate workflow %q", ErrConflict, def.Name)
+	k := defKey{name: def.Name, version: def.Version}
+	if _, dup := e.defs[k]; dup {
+		return fmt.Errorf("%w: duplicate workflow %q version %d", ErrConflict, def.Name, def.Version)
 	}
-	e.defs[def.Name] = def
+	e.defs[k] = def
+	if cur := e.latest[def.Name]; cur == nil || def.Version >= cur.Version {
+		e.latest[def.Name] = def
+	}
 	return nil
 }
 
-func (e *Engine) getDef(name string) (*Definition, error) {
+func (e *Engine) getLatestDef(name string) (*Definition, error) {
 	e.mu.RLock()
-	d, ok := e.defs[name]
+	d, ok := e.latest[name]
 	e.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: workflow %q not registered", ErrNotFound, name)
+	}
+	return d, nil
+}
+
+func (e *Engine) getDefVersion(name string, version int64) (*Definition, error) {
+	e.mu.RLock()
+	d, ok := e.defs[defKey{name: name, version: version}]
+	e.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: workflow %q version %d not registered", ErrNotFound, name, version)
 	}
 	return d, nil
 }
@@ -578,7 +603,7 @@ func (e *Engine) Start(ctx context.Context, workflowName string, initialData any
 	if !ok {
 		return Instance{}, scope.ErrDenied
 	}
-	def, err := e.getDef(strings.TrimSpace(workflowName))
+	def, err := e.getLatestDef(strings.TrimSpace(workflowName))
 	if err != nil {
 		return Instance{}, err
 	}
@@ -596,12 +621,13 @@ func (e *Engine) Start(ctx context.Context, workflowName string, initialData any
 	}
 	now := e.now().UTC()
 	inst := Instance{
-		ID:           "wfi_" + rand.Text(),
-		TenantID:     b.Ref.TenantID,
-		ScopeKind:    b.Ref.Kind,
-		ScopeID:      b.Ref.ID,
-		WorkflowName: def.Name,
-		Status:       StatusRunning,
+		ID:                "wfi_" + rand.Text(),
+		TenantID:          b.Ref.TenantID,
+		ScopeKind:         b.Ref.Kind,
+		ScopeID:           b.Ref.ID,
+		WorkflowName:      def.Name,
+		DefinitionVersion: def.Version,
+		Status:            StatusRunning,
 		CurrentStep:  def.firstStep,
 		StateJSON:    string(stBytes),
 		StateFormat:  StateFormatV1,
@@ -680,6 +706,7 @@ func (e *Engine) PublishEvent(ctx context.Context, eventName, eventKey string, p
 			}
 			es.EventPayload = rawPayload
 			es.EventReceivedStep = inst.CurrentStep
+			es.TimerFireAt = nil
 			stBytes, err := json.Marshal(es)
 			if err != nil {
 				return err
@@ -740,6 +767,10 @@ func (e *Engine) Suspend(ctx context.Context, instanceID string) error {
 			return err
 		}
 		es.SuspendedFrom = inst.Status
+		if inst.Status == StatusWaiting && es.TimerFireAt == nil && inst.NextWakeAt != nil {
+			t := *inst.NextWakeAt
+			es.TimerFireAt = &t
+		}
 		stBytes, err := json.Marshal(es)
 		if err != nil {
 			return err
@@ -820,6 +851,7 @@ func (e *Engine) Resume(ctx context.Context, instanceID string) error {
 			if foundEv {
 				es.EventPayload = json.RawMessage(ev.PayloadJSON)
 				es.EventReceivedStep = es.WaitingEventStep
+				es.TimerFireAt = nil
 				inst.WaitEventName = ""
 				inst.WaitEventKey = ""
 				if err := e.store.DeleteSubscriptionsForInstance(txCtx, b.Ref.TenantID, inst.ID); err != nil {
@@ -1113,7 +1145,7 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 		return inst, nil
 	}
 
-	def, err := e.getDef(inst.WorkflowName)
+	def, err := e.getDefVersion(inst.WorkflowName, inst.DefinitionVersion)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -1163,7 +1195,11 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 	}
 	if step.kind == kindWaitEvent && es.WaitingEventStep == step.name && es.EventReceivedStep != step.name {
 		// Check SLA timeout race cleanly under wf:inst -> wf:ev lock order.
-		if step.timeoutFn != nil && inst.NextWakeAt != nil && !now.Before(*inst.NextWakeAt) {
+		deadline := inst.NextWakeAt
+		if deadline == nil {
+			deadline = es.TimerFireAt
+		}
+		if step.timeoutFn != nil && deadline != nil && !now.Before(*deadline) {
 			evLease, lErr := e.acquireEventLock(workCtx, expectedRef, inst.WaitEventName, inst.WaitEventKey)
 			if lErr != nil {
 				return Instance{}, lErr
@@ -1186,6 +1222,7 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 				}
 				curES.WaitingEventStep = ""
 				curES.EventReceivedStep = ""
+				curES.TimerFireAt = nil
 				stBytes, mErr := json.Marshal(curES)
 				if mErr != nil {
 					return mErr
@@ -1229,6 +1266,9 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 			instCopy.Status = StatusWaiting
 			if step.timeoutFn == nil {
 				instCopy.NextWakeAt = nil
+			} else if instCopy.NextWakeAt == nil && es.TimerFireAt != nil {
+				t := *es.TimerFireAt
+				instCopy.NextWakeAt = &t
 			}
 			instCopy.UpdatedAt = now
 			instCopy.Version++
@@ -1344,6 +1384,7 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 			if esCopy.EventReceivedStep == step.name {
 				esCopy.WaitingEventStep = ""
 				esCopy.EventReceivedStep = ""
+				esCopy.TimerFireAt = nil
 				esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 			} else {
 				ev, foundEv, err := e.store.ConsumeUnconsumedEvent(txCtx, instCopy.TenantID, step.eventName, waitEventKey, now)
@@ -1354,10 +1395,21 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 					esCopy.EventPayload = json.RawMessage(ev.PayloadJSON)
 					esCopy.WaitingEventStep = ""
 					esCopy.EventReceivedStep = ""
+					esCopy.TimerFireAt = nil
 					esCopy.Checkpoints = append(esCopy.Checkpoints, checkpoint{Step: step.name, Data: preData})
 				} else {
 					esCopy.WaitingEventStep = step.name
 					esCopy.EventReceivedStep = ""
+					esCopy.TimerFireAt = nil
+					instCopy.NextWakeAt = nil
+					if step.timeoutFn != nil {
+						if td := step.timeoutFn(sc); td > 0 {
+							wake := now.Add(td)
+							wakeCopy := wake
+							esCopy.TimerFireAt = &wake
+							instCopy.NextWakeAt = &wakeCopy
+						}
+					}
 					stBytes, err := json.Marshal(esCopy)
 					if err != nil {
 						return err
@@ -1366,16 +1418,6 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 					instCopy.StateJSON = string(stBytes)
 					instCopy.WaitEventName = step.eventName
 					instCopy.WaitEventKey = waitEventKey
-					if step.timeoutFn != nil {
-						if td := step.timeoutFn(sc); td > 0 {
-							wake := now.Add(td)
-							instCopy.NextWakeAt = &wake
-						} else {
-							instCopy.NextWakeAt = nil
-						}
-					} else {
-						instCopy.NextWakeAt = nil
-					}
 					instCopy.UpdatedAt = now
 					instCopy.Version++
 					if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {

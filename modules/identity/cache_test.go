@@ -20,9 +20,10 @@ import (
 
 type spyIdentityStore struct {
 	identity.Store
-	accReads      atomic.Int32
-	sessReads     atomic.Int32
-	sessHashReads atomic.Int32
+	accReads       atomic.Int32
+	sessReads      atomic.Int32
+	sessHashReads  atomic.Int32
+	failGetSession atomic.Bool
 }
 
 func (s *spyIdentityStore) GetAccount(ctx context.Context, tid, aid string) (identity.Account, error) {
@@ -30,6 +31,9 @@ func (s *spyIdentityStore) GetAccount(ctx context.Context, tid, aid string) (ide
 	return s.Store.GetAccount(ctx, tid, aid)
 }
 func (s *spyIdentityStore) GetSession(ctx context.Context, tid, sid string) (identity.Session, error) {
+	if s.failGetSession.Load() {
+		return identity.Session{}, errors.New("temporary read failure")
+	}
 	s.sessReads.Add(1)
 	return s.Store.GetSession(ctx, tid, sid)
 }
@@ -140,6 +144,26 @@ func TestIdentityCacheRedactionHitsAndImmediateRevocation(t *testing.T) {
 		if bytes.Contains(raw, []byte("password_hash")) || bytes.Contains(raw, []byte("token_hash")) {
 			t.Fatal("SECURITY VIOLATION: sensitive field key present in identity cache snapshot!")
 		}
+	}
+
+	// Refresh rotation followed by replay while GetSession transiently fails must still reject VerifySession.
+	if _, err := svc.Refresh(ctx, tokens.RefreshToken, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tokens.SessionToken); err != nil {
+		t.Fatal(err)
+	}
+	spy.failGetSession.Store(true)
+	if _, err := svc.Refresh(ctx, tokens.RefreshToken, ""); !errors.Is(err, identity.ErrRefreshReplay) {
+		t.Fatalf("expected ErrRefreshReplay, got %v", err)
+	}
+	spy.failGetSession.Store(false)
+	ses, err := baseStore.GetSession(ctx, "t1", tokens.SessionID)
+	if err != nil || !ses.Revoked {
+		t.Fatalf("expected revoked session in store: %+v err=%v", ses, err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tokens.SessionToken); err == nil {
+		t.Fatal("VerifySession accepted revoked session after replay")
 	}
 
 	// Suspend account immediately invalidates cached account snapshot.

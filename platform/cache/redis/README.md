@@ -8,3 +8,7 @@ Provides Redis-backed adapters using atomic Lua scripts and Cluster-compatible h
 - `EphemeralStore`: implements `platform/cache.EphemeralStore` (challenges, device registrations, nonces, window counters)
 - `Locker`: implements `platform/lock.Locker` (atomic acquire + monotonic fencing token, owner-checked renew & release)
 - `RateLimitStore` & `LoginThrottleStore`: implement `platform/ratelimit.Store` and `platform/ratelimit.LoginThrottleStore`
+
+### KernelCache wire format
+
+KernelCache writes a PGKC2 frame with a random per-write token and a SHA-256 framing checksum. Get and GetMany retain raw data unless the complete frame validates. The checksum detects format collisions and does not authenticate data. The earlier development-only PGKC1 format is indistinguishable from arbitrary raw bytes. If that development build populated Redis, switch all nodes together to a fresh cache prefix using WithPrefix and let the old keys expire. Do not mix different encoders under one prefix. Run `go test -run TestRegressionRedisData .` from this module.

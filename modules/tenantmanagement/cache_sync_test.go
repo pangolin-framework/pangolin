@@ -325,3 +325,235 @@ func (failingTMCache) SetMany(context.Context, []kcache.Item, time.Duration) err
 func (failingTMCache) Load(context.Context, kcache.Key, time.Duration, func(context.Context) ([]byte, error)) ([]byte, error) {
 	return nil, tm.ErrConflict
 }
+
+func TestTenantManagementExactIDPrecedenceOverWarmedNameAlias(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "tm-alias.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"tm": tmdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960011, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "tm", Directory: "tm"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := tmdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewSentinelFake()
+	sharedCache, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA, err := tm.NewService(store, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeB, err := tm.NewService(store, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "host", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "host", Kind: "tenant", ID: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, cErr := nodeA.Create(txCtx, "t-1", "Acme", "", domain.ExtraProperties{}); cErr != nil {
+			return cErr
+		}
+		_, cErr := nodeA.Create(txCtx, "acme", "Second", "", domain.ExtraProperties{})
+		return cErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := nodeB.CheckActive(ctx, "Acme")
+	if err != nil || a.ID != "t-1" {
+		t.Fatalf("expected Acme -> t-1, got %q err=%v", a.ID, err)
+	}
+	got, err := nodeB.CheckActive(ctx, "acme")
+	if err != nil || got.ID != "acme" {
+		t.Fatalf("exact ID acme must override warmed name Acme, got %q err=%v", got.ID, err)
+	}
+}
+
+type errGetByIDStore struct{ tm.Store }
+
+func (errGetByIDStore) GetByID(context.Context, string) (tm.Tenant, bool, error) {
+	return tm.Tenant{}, false, errors.New("temporary read error")
+}
+
+func TestTenantManagementRotateDSNFailsClosedAndLegacyCacheBypassed(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "tm-rotate-legacy.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"tm": tmdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960011, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "tm", Directory: "tm"}}); err != nil {
+		t.Fatal(err)
+	}
+	baseStore, err := tmdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewSentinelFake()
+	sharedCache, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memRing, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(memRing, keyring.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kr.EnsureActive(ctx, tm.PurposeTenantDSN, keyring.AlgAES256GCM); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "host", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "host", Kind: "tenant", ID: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA, err := tm.NewService(baseStore, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache), tm.WithKeyRing(kr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, cErr := nodeA.Create(txCtx, "t-1", "Acme", "postgres://secret@db/v1", domain.ExtraProperties{})
+		return cErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Warm name cache.
+	if got, found, err := nodeA.FindByIDOrName(ctx, "acme"); err != nil || !found || got.DSNVersion != 1 {
+		t.Fatalf("warmup = (%+v, %v, %v)", got, found, err)
+	}
+	// RotateDSN must fail closed BEFORE UpdateDSN when GetByID errors.
+	errNode, err := tm.NewService(errGetByIDStore{baseStore}, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache), tm.WithKeyRing(kr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, rErr := errNode.RotateDSN(txCtx, "t-1", "postgres://secret@db/v2", 1)
+		return rErr
+	}); err == nil {
+		t.Fatal("expected RotateDSN to fail closed when GetByID errors")
+	}
+	live, ok, err := baseStore.GetByID(ctx, "t-1")
+	if err != nil || !ok || live.DSNVersion != 1 {
+		t.Fatalf("RotateDSN must not mutate DB when GetByID fails: (%+v, %v, %v)", live, ok, err)
+	}
+	// Missing tenant on RotateDSN returns ErrNotFound.
+	if err := mgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, rErr := nodeA.RotateDSN(txCtx, "missing-tenant", "postgres://secret@db/v2", 1)
+		return rErr
+	}); !errors.Is(err, tm.ErrNotFound) {
+		t.Fatalf("RotateDSN missing = %v, want ErrNotFound", err)
+	}
+	// Legacy {"f":true,"t":{...}} cache entry under old "id" key is bypassed,
+	// and malformed {"f":true} under "idv2" / "namev2" falls back cleanly to DB.
+	idvk, err := kcache.HostKey("tenantmgmt", "idver", "t-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idver, err := kcache.LoadEpoch(ctx, sharedCache, idvk, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldIDKey, err := kcache.HostKey("tenantmgmt", "id", "t-1", idver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sharedCache.Set(ctx, oldIDKey, []byte(`{"f":true,"t":{"id":"t-1","name":"Acme","state":"active"}}`), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := nodeA.FindByIDOrName(ctx, "t-1"); err != nil || !found || got.ID != "t-1" {
+		t.Fatalf("legacy id cache = (%+v, %v, %v)", got, found, err)
+	}
+	v2IDKey, err := kcache.HostKey("tenantmgmt", "idv2", "t-1", idver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sharedCache.Set(ctx, v2IDKey, []byte(`{"f":true}`), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := nodeA.FindByIDOrName(ctx, "t-1"); err != nil || !found || got.ID != "t-1" {
+		t.Fatalf("incomplete idv2 cache = (%+v, %v, %v)", got, found, err)
+	}
+	nvk, err := kcache.HostKey("tenantmgmt", "namever", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nver, err := kcache.LoadEpoch(ctx, sharedCache, nvk, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2NameKey, err := kcache.HostKey("tenantmgmt", "namev2", "acme", nver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sharedCache.Set(ctx, v2NameKey, []byte(`{"f":true}`), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := nodeA.FindByIDOrName(ctx, "acme"); err != nil || !found || got.ID != "t-1" {
+		t.Fatalf("incomplete namev2 cache = (%+v, %v, %v)", got, found, err)
+	}
+}

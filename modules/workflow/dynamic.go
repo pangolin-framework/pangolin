@@ -101,7 +101,7 @@ type DefinitionStore interface {
 // CompileDefinitionSpec validates registered activities, reachability (no orphan
 // nodes), and absence of synchronous cycles containing no Wait* pause node.
 func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definition, error) {
-	if reg == nil || strings.TrimSpace(spec.Name) == "" || len(spec.Steps) == 0 {
+	if reg == nil || strings.TrimSpace(spec.Name) == "" || len(spec.Steps) == 0 || spec.Version < 0 {
 		return nil, ErrInvalid
 	}
 	byName := make(map[string]StepSpec, len(spec.Steps))
@@ -207,6 +207,7 @@ func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definit
 
 	// Build executable Definition.
 	def := NewDefinition(spec.Name)
+	def.Version = spec.Version
 	def.firstStep = first
 	for _, st := range spec.Steps {
 		stCopy := st

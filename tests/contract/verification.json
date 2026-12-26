@@ -673,6 +673,12 @@
     "transport/http/README.md"
   ],
   "regression_tests": [
+    "github.com/pangolin-framework/pangolin/modules/approval:TestRegressionMigratedApproval",
+    "github.com/pangolin-framework/pangolin/modules/approval:TestRegressionBasicStore",
+    "github.com/pangolin-framework/pangolin/modules/filemanagement/database:TestRegressionFileUpgrade",
+    "github.com/pangolin-framework/pangolin/platform/jobs/database:TestRegressionCronUpgrade",
+    "github.com/pangolin-framework/pangolin/platform/cache/redis:TestRegressionRedisData",
+    "github.com/pangolin-framework/pangolin/platform/cache/redis:TestKernelCacheUnitAndModuleReplacement",
     "github.com/pangolin-framework/pangolin/kernel/config:TestJSONConfiguration",
     "github.com/pangolin-framework/pangolin/platform/settings:TestA65JSONConfiguration/json-flatmap",
     "github.com/pangolin-framework/pangolin/platform/settings:TestA65JSONConfiguration/configuration-fallback",

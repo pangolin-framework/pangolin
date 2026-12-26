@@ -80,6 +80,27 @@ class EngineeringGates(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 test_runner.validate_python_output(text)
 
+    def test_review011_requires_every_upgrade_regression(self):
+        cases = {
+            "modules/approval:TestRegressionMigratedApproval",
+            "modules/approval:TestRegressionBasicStore",
+            "modules/filemanagement/database:TestRegressionFileUpgrade",
+            "platform/jobs/database:TestRegressionCronUpgrade",
+            "platform/cache/redis:TestRegressionRedisData",
+            "platform/cache/redis:TestKernelCacheUnitAndModuleReplacement",
+        }
+        required = release_manifest.load_mapping(ROOT)["regression_tests"]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertIn("github.com/pangolin-framework/pangolin/" + case, required)
+        events = [json.dumps({"Action": "pass", "Package": name.split(":")[0],
+                             "Test": name.split(":")[1]}) for name in required]
+        test_runner.validate_tests("\n".join(events), required)
+        for index, name in enumerate(required):
+            if name.split("/", 3)[-1] in cases:
+                with self.subTest(missing=name), self.assertRaises(ValueError):
+                    test_runner.validate_tests("\n".join(events[:index] + events[index + 1:]), required)
+
     # A69/race-fails, A69/static-analysis-fails, A69/coverage-cannot-mask-failure
     def test_A69_independent_gates(self):
         test_runner.check_module_docs(release_manifest.load_mapping(ROOT))
@@ -87,7 +108,7 @@ class EngineeringGates(unittest.TestCase):
             test_runner.check_module_docs({"module_docs": ["missing-module/README.md"]})
         names = [
             "inventory", "build", "vet", "go-module-verify",
-            "python-gates", "unit", "integration", "e2e",
+            "python-gates", "unit", "unit-redis", "integration", "e2e",
             "template-source", "cli-build", "templates", "cli-coverage",
             "generation-version", "generation",
             "coverage", "quality-gate", "coverage-html", "race",
@@ -154,7 +175,7 @@ class EngineeringGates(unittest.TestCase):
             artifacts = {name: contracts.digest(root / name) for name in names}
             cmd_names = (
                 "inventory", "build", "vet", "go-module-verify",
-                "python-gates", "unit", "integration", "e2e",
+                "python-gates", "unit", "unit-redis", "integration", "e2e",
                 "template-source", "cli-build", "templates", "cli-coverage",
                 "generation-version", "generation",
                 "coverage", "quality-gate", "coverage-html", "race",
@@ -171,8 +192,19 @@ class EngineeringGates(unittest.TestCase):
                 "commands": commands,
                 "e2e": e2e,
                 "artifacts": artifacts,
-                "tests": list(release_manifest.load_mapping(ROOT)["unit_tests"].values()),
+                "tests": [*release_manifest.load_mapping(ROOT)["unit_tests"].values(),
+                          *release_manifest.load_mapping(ROOT)["regression_tests"]],
             }
+            for name in ("unit", "unit-redis"):
+                filename = name + ".log"
+                events = []
+                for case in report["tests"]:
+                    pkg, test = case.split(":", 1)
+                    if pkg.endswith("/platform/cache/redis") == (name == "unit-redis"):
+                        events.append(json.dumps({"Action": "pass", "Package": pkg, "Test": test}))
+                (root / filename).write_text("\n".join(events), encoding="utf-8")
+                artifacts[filename] = contracts.digest(root / filename)
+                next(c for c in commands if c["name"] == name).update(log=filename, sha256=artifacts[filename])
             report["usecase_evidence"] = {}
             for module in ("root", *usecase_evidence.OPTIONAL):
                 expected = usecase_evidence.catalog(ROOT, module)
@@ -199,6 +231,8 @@ class EngineeringGates(unittest.TestCase):
                 "dirty": lambda r: r.update(working_tree_dirty=True),
                 "status-failed": lambda r: r.update(status="failed"),
                 "wrong-baseline": lambda r: r.update(baseline="wrong"),
+                "missing-redis-command": lambda r: r["commands"].remove(next(c for c in r["commands"] if c["name"] == "unit-redis")),
+                "stale-redis-summary": lambda r: next(c for c in r["commands"] if c["name"] == "unit-redis").update(log="unit.log", sha256=artifacts["unit.log"]),
                 "empty-tests": lambda r: r.update(tests=[]),
                 "no-artifacts": lambda r: r.update(artifacts={}),
                 "missing-cgo-on-linux": lambda r: r["platform"].update(CGO_ENABLED="0"),

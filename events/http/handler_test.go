@@ -134,6 +134,70 @@ func TestEventsHTTPHandler(t *testing.T) {
 	}
 	exec(`UPDATE pangolin_events_outbox SET state='dead', attempts=3, last_error='boom' WHERE event_id='evt-1'`)
 
+	// Cross-tenant isolation: t2 dead event must not leak to t1; ?scope=global requires Host + global perm.
+	exec("INSERT INTO pangolin_resource_scopes(tenant_id,scope_kind,scope_id,state,version) VALUES('t2','tenant','t2','active',1)")
+	exec("UPDATE pangolin_events_outbox SET tenant_id='t2',scope_id='t2' WHERE event_id='evt-1'")
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/dead", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "t2") {
+		t.Fatalf("t1 must not see t2 dead event: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/stats", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dead":0`) {
+		t.Fatalf("t1 stats must not count t2: %d %s", rec.Code, rec.Body.String())
+	}
+	// Non-host global request rejected.
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/dead?scope=global", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-host global dead expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Invalid scope filter rejected.
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/stats?scope=invalid", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid scope filter expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Host checker without global perm rejected; Host checker with global perm allowed.
+	hHostNoPerm, err := evhttp.NewHandler(st, mgr, allow, evhttp.WithHostChecker(func(context.Context) bool { return true }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/dead?scope=global", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	hHostNoPerm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("host without global perm expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+	allowGlobal := permAuthz{
+		evdb.PermissionQueueRead:       true,
+		evdb.PermissionQueueReadGlobal: true,
+		evdb.PermissionQueueReplay:     true,
+	}
+	hGlobal, err := evhttp.NewHandler(st, mgr, allowGlobal, evhttp.WithHostChecker(func(context.Context) bool { return true }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/dead?scope=global", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	hGlobal.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"evt-1"`) {
+		t.Fatalf("host global dead expected evt-1: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/stats?scope=global", nil).WithContext(aCtx)
+	rec = httptest.NewRecorder()
+	hGlobal.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dead":1`) {
+		t.Fatalf("host global stats expected dead=1: %d %s", rec.Code, rec.Body.String())
+	}
+	// Restore row to t1 for remaining tests.
+	exec("UPDATE pangolin_events_outbox SET tenant_id='t1',scope_id='t1' WHERE event_id='evt-1'")
+
 	// Stats
 	req = httptest.NewRequest(http.MethodGet, "/events/queues/outbox/stats", nil).WithContext(aCtx)
 	rec = httptest.NewRecorder()
