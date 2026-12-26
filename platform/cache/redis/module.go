@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"context"
 	"fmt"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -12,9 +13,13 @@ import (
 )
 
 // Module replaces the host's built-in single-node kernel/cache.Store with a
-// Redis-backed KernelCache through an audited DI replacement. Optionally, when
-// both AppName and AppVersion are set, it also exports a scoped
-// platform/cache.Store backed by the same KernelCache.
+// Redis-backed KernelCache through an audited DI replacement.
+//
+// When CacheOptions is nil, the host's config-bound di.CacheOptionsKey is
+// preserved (never overwritten), and KernelCache inherits Options.KeyPrefix
+// unless Options explicitly includes WithPrefix. When both AppName and
+// AppVersion are set, it also exports a scoped platform/cache.Store backed by
+// the same KernelCache.
 type Module struct {
 	Client       goredis.UniversalClient
 	Options      []Option
@@ -36,30 +41,51 @@ func (*Module) ModuleMetadata() module.Metadata {
 	}
 }
 
-// Configure builds KernelCache and replaces the built-in kernel/cache.Store
-// singleton with an explicit audited reason.
+// Configure replaces the built-in kernel/cache.Store singleton with a
+// Redis-backed KernelCache via an explicit audited reason.
 func (m *Module) Configure(b module.RootBuilder) error {
 	if m == nil || m.Client == nil {
 		return fmt.Errorf("platform/cache/redis Module: nil Client")
-	}
-	kc, err := NewKernelCache(m.Client, m.Options...)
-	if err != nil {
-		return err
-	}
-	if err := b.Replace(di.CacheProvider(kc, m.CacheOptions), "platform/cache/redis distributed cache"); err != nil {
-		return err
 	}
 	if m.CacheOptions != nil {
 		if err := b.Replace(di.CacheOptionsProvider(m.CacheOptions), "platform/cache/redis cache options"); err != nil {
 			return err
 		}
 	}
-	if m.AppName != "" && m.AppVersion != "" {
-		scoped, err := cache.NewScoped(kc, m.AppName, m.AppVersion)
-		if err != nil {
-			return err
+	var explicitCfg config
+	for _, opt := range m.Options {
+		if opt != nil {
+			opt(&explicitCfg)
 		}
-		if err := module.AddAndExportSingleton[cache.Store](b.Services(), func() *cache.Scoped { return scoped }); err != nil {
+	}
+	hasExplicitPrefix := explicitCfg.prefix != ""
+	client := m.Client
+	baseOpts := append([]Option(nil), m.Options...)
+	provider := di.Provider{
+		Key:       di.CacheKey,
+		Lifetime:  di.Singleton,
+		DependsOn: []di.Token{di.CacheOptionsKey},
+		Factory: func(ctx context.Context, r di.Resolver) (any, di.Cleanup, error) {
+			effectiveOpts := baseOpts
+			if !hasExplicitPrefix {
+				if hostOpts, err := di.ResolveCacheOptions(ctx, r); err == nil && hostOpts.KeyPrefix != "" {
+					effectiveOpts = append([]Option{WithPrefix(hostOpts.KeyPrefix)}, baseOpts...)
+				}
+			}
+			kc, err := NewKernelCache(client, effectiveOpts...)
+			if err != nil {
+				return nil, nil, err
+			}
+			return kc, nil, nil
+		},
+	}
+	if err := b.Replace(provider, "platform/cache/redis distributed cache"); err != nil {
+		return err
+	}
+	if m.AppName != "" && m.AppVersion != "" {
+		if err := module.AddAndExportSingleton[cache.Store](b.Services(), func(store kcache.Store) (*cache.Scoped, error) {
+			return cache.NewScoped(store, m.AppName, m.AppVersion)
+		}); err != nil {
 			return err
 		}
 	}

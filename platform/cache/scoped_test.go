@@ -3,6 +3,7 @@ package cache_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,5 +100,26 @@ func TestScopedAdapterIsolationBatchAndHostKeys(t *testing.T) {
 	// Unbound context fails closed.
 	if _, _, err := sc.Get(t.Context(), rPub); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("unbound Get: %v", err)
+	}
+
+	// Private Delete invalidates ALL principal & revision variants in O(1),
+	// and large 16KB AuthorityRevision is hashed (never embedded raw into key).
+	bigRev := strings.Repeat("A", 16*1024)
+	ctxBigAlice := scopedCtxFor(t, "tenant-a", "alice", bigRev)
+	ctxBigBob := scopedCtxFor(t, "tenant-a", "bob", "r-bob")
+	if err := sc.Set(ctxBigAlice, rPriv, []byte("alice-secret"), time.Minute); err != nil {
+		t.Fatalf("16KB AuthorityRevision Set failed: %v", err)
+	}
+	if err := sc.Set(ctxBigBob, rPriv, []byte("bob-secret"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.Delete(ctxBigAlice, rPriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := sc.Get(ctxBigAlice, rPriv); err != nil || hit {
+		t.Fatalf("alice private entry must be invalidated: hit=%v err=%v", hit, err)
+	}
+	if _, hit, err := sc.Get(ctxBigBob, rPriv); err != nil || hit {
+		t.Fatalf("bob private entry must also be invalidated via pver: hit=%v err=%v", hit, err)
 	}
 }

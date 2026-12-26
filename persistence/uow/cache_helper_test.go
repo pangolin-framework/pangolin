@@ -209,6 +209,157 @@ func TestUOWCacheHelpersAfterCommitAndDetachMemo(t *testing.T) {
 	}
 }
 
+func TestInWriteTransactionReadOnlyChildInsideRWRoot(t *testing.T) {
+	mgr, err := uow.NewManager(cacheTestResource{}, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: identity.PrincipalUser, ID: "u1"}, "t1", true
+	}
+	reg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(t.Context(), scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := kcache.NewMemory(32, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := kcache.NewKey("test", "t1", "ryow", "1")
+	verKey, _ := kcache.NewKey("test", "t1", "ryowver", "1")
+	rollbackErr := errors.New("rollback root")
+
+	err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(rwCtx context.Context) error {
+		return mgr.Within(rwCtx, uow.Options{Mode: uow.ReadOnly, Propagation: uow.Required, Transaction: uow.Transactional}, func(roChild context.Context) error {
+			if !uow.InWriteTransaction(roChild) {
+				t.Fatal("Required ReadOnly child inside ReadWrite root MUST report InWriteTransaction=true")
+			}
+			got, rerr := uow.CacheReadThrough(roChild, mem, key, time.Minute, func(context.Context) (string, error) {
+				return "uncommitted", nil
+			})
+			if rerr != nil || got != "uncommitted" {
+				t.Fatalf("CacheReadThrough in RO child: %q %v", got, rerr)
+			}
+			ent, serr := uow.CacheReadStamped(roChild, mem, verKey, func(v string) (kcache.Key, error) {
+				return kcache.NewKey("test", "t1", "ryowdata", v)
+			}, time.Minute, 10*time.Second, func(context.Context) (kcache.Entry[string], error) {
+				return kcache.Entry[string]{Found: true, Value: "uncommitted-stamped"}, nil
+			})
+			if serr != nil || ent.Value != "uncommitted-stamped" {
+				t.Fatalf("CacheReadStamped in RO child: %+v %v", ent, serr)
+			}
+			return rollbackErr
+		})
+	})
+	if !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected rollbackErr, got %v", err)
+	}
+	if _, hit, _ := mem.Get(ctx, key); hit {
+		t.Fatal("rollback poisoned CacheReadThrough key from Required ReadOnly child")
+	}
+	if _, hit, _ := mem.Get(ctx, verKey); hit {
+		t.Fatal("rollback poisoned CacheReadStamped verKey from Required ReadOnly child")
+	}
+}
+
+func TestCacheReadStampedSlowReaderBarrier(t *testing.T) {
+	ctx := t.Context()
+	mem, err := kcache.NewMemory(32, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verKey, _ := kcache.NewKey("test", "t1", "entver", "1")
+	dataKey := func(v string) (kcache.Key, error) {
+		return kcache.NewKey("test", "t1", "entdata", v)
+	}
+	var dbState = "active"
+	dbEntered := make(chan struct{})
+	releaseReader := make(chan struct{})
+	readerDone := make(chan error, 1)
+
+	go func() {
+		_, rerr := uow.CacheReadStamped(ctx, mem, verKey, dataKey, time.Minute, 10*time.Second, func(context.Context) (kcache.Entry[string], error) {
+			snap := dbState
+			close(dbEntered)
+			<-releaseReader
+			return kcache.Entry[string]{Found: true, Value: snap}, nil
+		})
+		readerDone <- rerr
+	}()
+
+	<-dbEntered
+	// Writer commits revoked state and invalidates verKey while slow reader is paused.
+	dbState = "revoked"
+	if err := uow.CacheInvalidateAfterCommit(ctx, mem, verKey); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseReader)
+	if err := <-readerDone; err != nil {
+		t.Fatal(err)
+	}
+
+	// Next read MUST observe "revoked", NOT the slow reader's stale "active".
+	ent, err := uow.CacheReadStamped(ctx, mem, verKey, dataKey, time.Minute, 10*time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: dbState}, nil
+	})
+	if err != nil || !ent.Found || ent.Value != "revoked" {
+		t.Fatalf("slow reader poisoned cache: got %+v err=%v", ent, err)
+	}
+	// Hit path returns cached stamped entry without calling loader.
+	hitEnt, err := uow.CacheReadStamped(ctx, mem, verKey, dataKey, time.Minute, 10*time.Second, func(context.Context) (kcache.Entry[string], error) {
+		t.Fatal("expected cache hit")
+		return kcache.Entry[string]{}, nil
+	})
+	if err != nil || !hitEnt.Found || hitEnt.Value != "revoked" {
+		t.Fatalf("expected hit revoked, got %+v err=%v", hitEnt, err)
+	}
+	// Negative entry, nil args, epoch error, read error, set error, and loader error.
+	negVer, _ := kcache.NewKey("test", "t1", "negver", "1")
+	negEnt, err := uow.CacheReadStamped(ctx, mem, negVer, dataKey, time.Minute, 10*time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: false}, nil
+	})
+	if err != nil || negEnt.Found {
+		t.Fatalf("negative entry: %+v %v", negEnt, err)
+	}
+	if _, err := uow.CacheReadStamped[string](ctx, mem, verKey, nil, time.Minute, time.Second, nil); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("nil args: %v", err)
+	}
+	badStore := failingCacheStore{err: errors.New("epoch down")}
+	if fb, err := uow.CacheReadStamped(ctx, badStore, verKey, dataKey, time.Minute, time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: "fallback"}, nil
+	}); err != nil || fb.Value != "fallback" {
+		t.Fatalf("epoch degrade: %+v %v", fb, err)
+	}
+	setErr := failingSetCache{inner: mem, setErr: errors.New("set down")}
+	missVer, _ := kcache.NewKey("test", "t1", "seterrver", "1")
+	if fb, err := uow.CacheReadStamped(ctx, setErr, missVer, dataKey, time.Minute, time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: "set-fb"}, nil
+	}); err != nil || fb.Value != "set-fb" {
+		t.Fatalf("set err degrade: %+v %v", fb, err)
+	}
+	loadErr := errors.New("db down")
+	if _, err := uow.CacheReadStamped(ctx, mem, missVer, dataKey, time.Minute, time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{}, loadErr
+	}); !errors.Is(err, loadErr) {
+		t.Fatalf("loader err: %v", err)
+	}
+	if _, err := uow.CacheReadStamped(ctx, mem, verKey, func(string) (kcache.Key, error) { return kcache.Key{}, kcache.ErrInvalid }, time.Minute, time.Second, func(context.Context) (kcache.Entry[string], error) {
+		return kcache.Entry[string]{Found: true, Value: "bad-dk"}, nil
+	}); err != nil {
+		t.Fatalf("bad dataKey degrade: %v", err)
+	}
+}
+
 type failingSetCache struct {
 	inner  *kcache.Memory
 	setErr error

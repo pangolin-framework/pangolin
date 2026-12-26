@@ -318,47 +318,257 @@ func TestSingleflightBarrierCancelFenceAndPanic(t *testing.T) {
 		t.Fatal("fenced in-flight load must not populate cache")
 	}
 
-	// 3. Independent waiter cancellation.
+	// 2b. Set also fences in-flight loader.
+	ksfSet, _ := kcache.NewKey("ns", "t1", "sf", "setfence")
+	sfEntered := make(chan struct{})
+	sfRelease := make(chan struct{})
+	sfDone := make(chan struct{})
+	go func() {
+		defer close(sfDone)
+		_, _ = mem.Load(ctx, ksfSet, time.Minute, func(context.Context) ([]byte, error) {
+			close(sfEntered)
+			<-sfRelease
+			return []byte("stale-load"), nil
+		})
+	}()
+	<-sfEntered
+	if err := mem.Set(ctx, ksfSet, []byte("fresh-set"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	close(sfRelease)
+	<-sfDone
+	if got, hit, err := mem.Get(ctx, ksfSet); err != nil || !hit || string(got) != "fresh-set" {
+		t.Fatalf("Set fence broken: %q hit=%v err=%v", got, hit, err)
+	}
+
+	// 3. Real mid-flight waiter cancellation (waiter joins flight before canceling).
 	kw, _ := kcache.NewKey("ns", "t1", "sf", "waiter")
 	wEntered := make(chan struct{})
 	wRelease := make(chan struct{})
-	wDone := make(chan []byte, 1)
+	leaderDone := make(chan []byte, 1)
+	leaderErr := make(chan error, 1)
 	go func() {
-		v, _ := mem.Load(ctx, kw, time.Minute, func(context.Context) ([]byte, error) {
+		v, err := mem.Load(ctx, kw, time.Minute, func(context.Context) ([]byte, error) {
 			close(wEntered)
 			<-wRelease
 			return []byte("ok"), nil
 		})
-		wDone <- v
+		leaderErr <- err
+		leaderDone <- v
 	}()
 	<-wEntered
 	waitCtx, waitCancel := context.WithCancel(ctx)
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := mem.Load(waitCtx, kw, time.Minute, func(context.Context) ([]byte, error) {
+			t.Error("waiter must coalesce onto active flight")
+			return nil, nil
+		})
+		waitErr <- err
+	}()
+	for mem.Stats().Coalesced == 0 {
+		// Spin-yield until waiter has joined the flight under mutex.
+		select {
+		case <-waitErr:
+			t.Fatal("waiter returned before coalescing")
+		default:
+		}
+	}
 	waitCancel()
-	if _, err := mem.Load(waitCtx, kw, time.Minute, func(context.Context) ([]byte, error) {
-		t.Fatal("canceled waiter must not run loader")
-		return nil, nil
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
+	if err := <-waitErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected waiter context.Canceled, got %v", err)
 	}
 	close(wRelease)
-	if got := string(<-wDone); got != "ok" {
-		t.Fatalf("leader should still succeed: %q", got)
+	if err := <-leaderErr; err != nil {
+		t.Fatalf("leader should still succeed: %v", err)
+	}
+	if got := string(<-leaderDone); got != "ok" {
+		t.Fatalf("leader value: %q", got)
 	}
 
-	// 4. Panic wakes waiters and re-panics.
-	kp, _ := kcache.NewKey("ns", "t1", "sf", "panic")
-	func() {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected panic to be rethrown")
+	// 3b. Leader cancellation MUST NOT poison live waiters.
+	kl, _ := kcache.NewKey("ns", "t1", "sf", "leadercancel")
+	lcEntered := make(chan struct{})
+	lcRelease := make(chan struct{})
+	lcLeaderCtx, lcLeaderCancel := context.WithCancel(ctx)
+	lcLeaderErr := make(chan error, 1)
+	baseCoalesced := mem.Stats().Coalesced
+	go func() {
+		_, err := mem.Load(lcLeaderCtx, kl, time.Minute, func(lctx context.Context) ([]byte, error) {
+			close(lcEntered)
+			<-lcRelease
+			if lctx.Err() != nil {
+				return nil, lctx.Err()
 			}
+			return []byte("survived"), nil
+		})
+		lcLeaderErr <- err
+	}()
+	<-lcEntered
+	lcWaitVal := make(chan string, 1)
+	lcWaitErr := make(chan error, 1)
+	go func() {
+		v, err := mem.Load(ctx, kl, time.Minute, func(context.Context) ([]byte, error) {
+			t.Error("waiter should have coalesced")
+			return nil, nil
+		})
+		lcWaitErr <- err
+		lcWaitVal <- string(v)
+	}()
+	for mem.Stats().Coalesced == baseCoalesced {
+		select {
+		case err := <-lcWaitErr:
+			t.Fatalf("waiter exited early: %v", err)
+		default:
+		}
+	}
+	lcLeaderCancel()
+	if err := <-lcLeaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled leader expected context.Canceled, got %v", err)
+	}
+	close(lcRelease)
+	if err := <-lcWaitErr; err != nil {
+		t.Fatalf("live waiter must NOT be poisoned by leader cancel: %v", err)
+	}
+	if got := <-lcWaitVal; got != "survived" {
+		t.Fatalf("live waiter value=%q, want survived", got)
+	}
+
+	// 3c. When ALL callers cancel, underlying loader context IS canceled.
+	ka, _ := kcache.NewKey("ns", "t1", "sf", "allcancel")
+	allEntered := make(chan struct{})
+	loaderCanceled := make(chan struct{})
+	allCtx, allCancel := context.WithCancel(ctx)
+	allDone := make(chan error, 1)
+	go func() {
+		_, err := mem.Load(allCtx, ka, time.Minute, func(lctx context.Context) ([]byte, error) {
+			close(allEntered)
+			<-lctx.Done()
+			close(loaderCanceled)
+			return nil, lctx.Err()
+		})
+		allDone <- err
+	}()
+	<-allEntered
+	allCancel()
+	<-loaderCanceled
+	if err := <-allDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 4. Panic wakes live waiters with ErrInvalid and re-panics on leader.
+	kp, _ := kcache.NewKey("ns", "t1", "sf", "panic")
+	pEntered := make(chan struct{})
+	pRelease := make(chan struct{})
+	pLeaderDone := make(chan any, 1)
+	basePanicCoalesced := mem.Stats().Coalesced
+	go func() {
+		defer func() {
+			pLeaderDone <- recover()
 		}()
 		_, _ = mem.Load(ctx, kp, time.Minute, func(context.Context) ([]byte, error) {
+			close(pEntered)
+			<-pRelease
 			panic("boom")
 		})
 	}()
+	<-pEntered
+	pWaitErr := make(chan error, 1)
+	go func() {
+		_, err := mem.Load(ctx, kp, time.Minute, func(context.Context) ([]byte, error) {
+			t.Error("waiter must coalesce")
+			return nil, nil
+		})
+		pWaitErr <- err
+	}()
+	for mem.Stats().Coalesced == basePanicCoalesced {
+		select {
+		case err := <-pWaitErr:
+			t.Fatalf("waiter exited early: %v", err)
+		default:
+		}
+	}
+	close(pRelease)
+	if r := <-pLeaderDone; r == nil {
+		t.Fatal("expected panic to be rethrown on leader")
+	}
+	if err := <-pWaitErr; !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("waiter expected ErrInvalid on leader panic, got %v", err)
+	}
 	if _, hit, _ := mem.Get(ctx, kp); hit {
 		t.Fatal("panicked load must not populate cache")
+	}
+}
+
+func TestSetNXLoadEpochKeyPrefixAndHeapEviction(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	opts := kcache.DefaultOptions()
+	opts.KeyPrefix = "svc1"
+	opts.MemoryCapacity = 3
+	mem, err := kcache.NewMemoryWithOptions(opts, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, _ := kcache.NewKey("ns", "t1", "e", "1")
+	k2, _ := kcache.NewKey("ns", "t1", "e", "2")
+	k3, _ := kcache.NewKey("ns", "t1", "e", "3")
+	k4, _ := kcache.NewKey("ns", "t1", "e", "4")
+
+	// SetNX creates once, rejects second, and succeeds after expiry.
+	ok, err := mem.SetNX(ctx, k1, []byte("v1"), 10*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("first SetNX: ok=%v err=%v", ok, err)
+	}
+	ok, err = mem.SetNX(ctx, k1, []byte("v2"), 10*time.Second)
+	if err != nil || ok {
+		t.Fatalf("second SetNX must return false: ok=%v err=%v", ok, err)
+	}
+	// LoadEpoch converges on existing SetNX winner.
+	ep1, err := kcache.LoadEpoch(ctx, mem, k1, time.Minute)
+	if err != nil || ep1 != "v1" {
+		t.Fatalf("LoadEpoch existing=%q err=%v", ep1, err)
+	}
+	ep2, err := kcache.LoadEpoch(ctx, mem, k2, 30*time.Second)
+	if err != nil || ep2 == "" {
+		t.Fatalf("LoadEpoch cold=%q err=%v", ep2, err)
+	}
+	ep2Again, err := kcache.LoadEpoch(ctx, mem, k2, 30*time.Second)
+	if err != nil || ep2Again != ep2 {
+		t.Fatalf("LoadEpoch repeat=%q want %q err=%v", ep2Again, ep2, err)
+	}
+	// Update existing entry extends expiry and heap order; k1 (10s) evicted before k2 (30s) and k3 (60s).
+	if err := mem.Set(ctx, k3, []byte("v3"), 60*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Set(ctx, k4, []byte("v4"), 60*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, _ := mem.Get(ctx, k1); hit {
+		t.Fatal("earliest-expiring k1 should have been evicted")
+	}
+	if _, hit, _ := mem.Get(ctx, k3); !hit {
+		t.Fatal("longer-TTL k3 must survive eviction")
+	}
+	// Expired root is reclaimed without incrementing eviction count.
+	clk.Advance(35 * time.Second)
+	evBefore := mem.Stats().Evictions
+	k5, _ := kcache.NewKey("ns", "t1", "e", "5")
+	if err := mem.Set(ctx, k5, []byte("v5"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if mem.Stats().Evictions != evBefore {
+		t.Fatalf("expired entry should be reclaimed without eviction count bump: %d->%d", evBefore, mem.Stats().Evictions)
+	}
+	// SetKeyPrefix validation.
+	if err := mem.SetKeyPrefix("bad*"); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for bad prefix, got %v", err)
+	}
+	if err := mem.SetKeyPrefix("svc2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kcache.LoadEpoch(ctx, nil, k1, time.Minute); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatal("nil store LoadEpoch")
 	}
 }
 
@@ -703,4 +913,41 @@ func BenchmarkKeyEncodeAndMemoryStore(b *testing.B) {
 			b.Fatalf("hit=%v err=%v", hit, err)
 		}
 	}
+}
+
+func BenchmarkMemoryStoreAtCapacity(b *testing.B) {
+	ctx := context.Background()
+	const capN = 10000
+	mem, err := kcache.NewMemory(capN, clock.NewSentinelFake())
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := []byte("value")
+	for i := range capN {
+		k, _ := kcache.NewKey("bench", "t1", "item", string(rune('a'+(i%26)))+string(rune('0'+(i%10)))+string(rune('A'+((i/260)%26)))+"-"+itoaSmall(i))
+		if err := mem.Set(ctx, k, payload, time.Duration(i+1)*time.Second); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := range b.N {
+		k, _ := kcache.NewKey("bench", "t1", "new", itoaSmall(capN+i))
+		if err := mem.Set(ctx, k, payload, time.Hour); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func itoaSmall(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
 }

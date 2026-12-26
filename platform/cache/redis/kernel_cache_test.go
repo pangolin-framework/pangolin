@@ -98,6 +98,71 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 		t.Fatalf("expected 1 load, got %d", loads.Load())
 	}
 
+	// SetNX creates once, rejects duplicate.
+	knx, _ := kcache.NewKey("ns", "t1", "nx", "1")
+	if ok, err := kc.SetNX(ctx, knx, []byte("first"), time.Minute); err != nil || !ok {
+		t.Fatalf("first SetNX: ok=%v err=%v", ok, err)
+	}
+	if ok, err := kc.SetNX(ctx, knx, []byte("second"), time.Minute); err != nil || ok {
+		t.Fatalf("second SetNX must return false: ok=%v err=%v", ok, err)
+	}
+
+	// Leader cancellation must NOT poison live waiters in KernelCache.Load.
+	klc, _ := kcache.NewKey("ns", "t1", "sf", "leadercancel")
+	lcEntered := make(chan struct{})
+	lcRelease := make(chan struct{})
+	leaderCtx, leaderCancel := context.WithCancel(ctx)
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := kc.Load(leaderCtx, klc, time.Minute, func(lctx context.Context) ([]byte, error) {
+			close(lcEntered)
+			<-lcRelease
+			if lctx.Err() != nil {
+				return nil, lctx.Err()
+			}
+			return []byte("redis-survived"), nil
+		})
+		leaderErr <- err
+	}()
+	<-lcEntered
+	waitVal := make(chan string, 1)
+	waitErr := make(chan error, 1)
+	go func() {
+		v, err := kc.Load(ctx, klc, time.Minute, func(context.Context) ([]byte, error) {
+			t.Error("waiter must coalesce")
+			return nil, nil
+		})
+		waitErr <- err
+		waitVal <- string(v)
+	}()
+	// Wait until waiter joins flight map.
+	eklc, _ := kcache.Encode("app", klc)
+	for {
+		kc.mu.Lock()
+		f := kc.flights[eklc]
+		waiting := f != nil && f.waiters >= 2
+		kc.mu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waiter exited early: %v", err)
+		default:
+		}
+	}
+	leaderCancel()
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled leader expected context.Canceled, got %v", err)
+	}
+	close(lcRelease)
+	if err := <-waitErr; err != nil {
+		t.Fatalf("live waiter poisoned by leader cancel: %v", err)
+	}
+	if got := <-waitVal; got != "redis-survived" {
+		t.Fatalf("waiter value=%q, want redis-survived", got)
+	}
+
 	// Fault propagation.
 	fake.forceErr = errors.New("boom")
 	if _, _, err := kc.Get(ctx, k1); err == nil {
@@ -108,15 +173,11 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 	}
 	fake.forceErr = nil
 
-	// redis.Module replaces built-in cache and satisfies cache.require_distributed=true.
-	opts := kcache.DefaultOptions()
-	opts.RequireDistributed = true
+	// redis.Module preserves config-bound CacheOptions (KeyPrefix & RequireDistributed) when CacheOptions is nil.
 	rm := &Module{
-		Client:       fake,
-		Options:      []Option{WithPrefix("mod:")},
-		CacheOptions: &opts,
-		AppName:      "demo",
-		AppVersion:   "v1",
+		Client:     fake,
+		AppName:    "demo",
+		AppVersion: "v1",
 	}
 	defaults := []kconfig.Source{{Name: "defaults", Values: map[string]string{
 		"uow.default_timeout":        "5s",
@@ -124,6 +185,7 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 		"uow.hook_timeout":           "1s",
 		"uow.max_requires_new_depth": "4",
 		"cache.require_distributed":  "true",
+		"cache.key_prefix":           "cfgpfx",
 	}}}
 	h, err := runtime.New(runtime.Options{
 		DrainTimeout:   time.Second,
@@ -155,6 +217,14 @@ func (*redisConsumerMod) Start(ctx context.Context, rt module.Runtime) error {
 	ks, err := di.ResolveCache(ctx, rt.Services())
 	if err != nil || kcache.BackendOf(ks) != "redis" {
 		return errors.New("expected redis kernel/cache.Store")
+	}
+	opts, err := di.ResolveCacheOptions(ctx, rt.Services())
+	if err != nil || !opts.RequireDistributed || opts.KeyPrefix != "cfgpfx" {
+		return errors.New("expected config-bound CacheOptions preserved")
+	}
+	kc, ok := ks.(*KernelCache)
+	if !ok || kc.prefix != "cfgpfx" {
+		return errors.New("expected KernelCache to inherit config key_prefix")
 	}
 	ps, err := module.Resolve[cache.Store](ctx, rt.Services())
 	if err != nil || ps == nil {

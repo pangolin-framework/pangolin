@@ -48,6 +48,12 @@ type BackendDescriber interface {
 	Backend() string
 }
 
+// SetNXStore is optionally implemented by cache backends that support atomic
+// set-if-not-exists for contention-safe epoch stamp initialization.
+type SetNXStore interface {
+	SetNX(ctx context.Context, k Key, value []byte, ttl time.Duration) (bool, error)
+}
+
 // IsNilStore reports whether store is nil or holds a typed-nil value.
 func IsNilStore(store Store) bool {
 	if store == nil {

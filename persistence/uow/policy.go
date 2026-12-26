@@ -37,7 +37,8 @@ func OnCompleted(c context.Context, fn func(context.Context, Completion) error) 
 	return v.OnCompleted(fn)
 }
 
-// InWriteTransaction reports whether ctx carries a live ReadWrite unit of work.
+// InWriteTransaction reports whether ctx carries a live ReadWrite root unit of
+// work (including Required ReadOnly child views joined inside a ReadWrite root).
 // Callers use this to bypass caches for Read-Your-Own-Writes consistency and
 // avoid caching uncommitted data.
 func InWriteTransaction(c context.Context) bool {
@@ -47,7 +48,7 @@ func InWriteTransaction(c context.Context) bool {
 	}
 	v.root.mu.Lock()
 	defer v.root.mu.Unlock()
-	return v.live() && v.options.Mode == ReadWrite
+	return v.live() && v.root.options.Mode == ReadWrite
 }
 
 // AfterCommit runs fn only after the active unit of work commits successfully.

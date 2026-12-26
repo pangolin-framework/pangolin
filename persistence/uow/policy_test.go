@@ -253,37 +253,43 @@ func TestManagedFIFOAttachMergePendingAndSavepointErrors(t *testing.T) {
 
 	// Savepoint exec failures (SAVEPOINT, ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT).
 	spBoom := errors.New("sp fail")
-	_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
-		err := nested(uCtx, func(context.Context, string) error { return spBoom }, nil, func(context.Context) error { return nil })
-		if err == nil {
-			t.Fatal("expected SAVEPOINT failure")
+	if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+		nerr := nested(uCtx, func(context.Context, string) error { return spBoom }, nil, func(context.Context) error { return nil })
+		if !errors.Is(nerr, ErrRollbackOnly) && !errors.Is(nerr, spBoom) {
+			t.Fatalf("expected SAVEPOINT failure, got %v", nerr)
 		}
-		return err
-	})
-	_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
-		err := nested(uCtx, func(_ context.Context, sql string) error {
+		return nerr
+	}); !errors.Is(err, ErrRollbackOnly) && !errors.Is(err, spBoom) {
+		t.Fatalf("expected SAVEPOINT rollback from Within, got %v", err)
+	}
+	if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+		nerr := nested(uCtx, func(_ context.Context, sql string) error {
 			if len(sql) > 8 && sql[:8] == "ROLLBACK" {
 				return spBoom
 			}
 			return nil
 		}, nil, func(context.Context) error { return errors.New("cb fail") })
-		if err == nil {
-			t.Fatal("expected ROLLBACK TO SAVEPOINT failure")
+		if !errors.Is(nerr, ErrRollbackOnly) && !errors.Is(nerr, spBoom) {
+			t.Fatalf("expected ROLLBACK TO SAVEPOINT failure, got %v", nerr)
 		}
-		return err
-	})
-	_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
-		err := nested(uCtx, func(_ context.Context, sql string) error {
+		return nerr
+	}); !errors.Is(err, ErrRollbackOnly) && !errors.Is(err, spBoom) {
+		t.Fatalf("expected ROLLBACK TO SAVEPOINT rollback from Within, got %v", err)
+	}
+	if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+		nerr := nested(uCtx, func(_ context.Context, sql string) error {
 			if len(sql) > 7 && sql[:7] == "RELEASE" {
 				return spBoom
 			}
 			return nil
 		}, nil, func(context.Context) error { return nil })
-		if err == nil {
-			t.Fatal("expected RELEASE SAVEPOINT failure")
+		if !errors.Is(nerr, ErrRollbackOnly) && !errors.Is(nerr, spBoom) {
+			t.Fatalf("expected RELEASE SAVEPOINT failure, got %v", nerr)
 		}
-		return err
-	})
+		return nerr
+	}); !errors.Is(err, ErrRollbackOnly) && !errors.Is(err, spBoom) {
+		t.Fatalf("expected RELEASE SAVEPOINT rollback from Within, got %v", err)
+	}
 
 	// Nested maxNested depth exceeded & Attach outside bindingPhase.
 	d := defaults()
@@ -292,18 +298,24 @@ func TestManagedFIFOAttachMergePendingAndSavepointErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = mShallow.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+	if err := mShallow.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
 		return nested(uCtx, func(context.Context, string) error { return nil }, nil, func(n1 context.Context) error {
-			if err := nested(n1, func(context.Context, string) error { return nil }, nil, func(context.Context) error { return nil }); !errors.Is(err, ErrDepthExceeded) {
-				t.Fatalf("expected ErrDepthExceeded, got %v", err)
+			if derr := nested(n1, func(context.Context, string) error { return nil }, nil, func(context.Context) error { return nil }); !errors.Is(derr, ErrDepthExceeded) {
+				t.Fatalf("expected ErrDepthExceeded, got %v", derr)
 			}
 			return nil
 		})
-	})
-	_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
-		_ = q.Attach(uCtx)
+	}); err != nil {
+		t.Fatalf("expected outer UOW commit after caught ErrDepthExceeded, got %v", err)
+	}
+	if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+		if got := q.Attach(uCtx); got != uCtx {
+			t.Fatal("Attach outside bindingPhase must return original ctx")
+		}
 		return nil
-	})
+	}); !errors.Is(err, ErrRollbackOnly) {
+		t.Fatalf("Attach outside bindingPhase must mark rollback-only, got %v", err)
+	}
 
 	// RegisterPending + SaveChanges flush & validation.
 	if _, err := RegisterPending[string](nil, "p", func(context.Context, string) error { return nil }); !errors.Is(err, ErrOptionsInvalid) {
@@ -345,29 +357,46 @@ func TestManagedFIFOAttachMergePendingAndSavepointErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mPendingErr, _ := NewManager(pendingAttachResource{entries: regErr.entries, tx: &testTx{}}, defaults())
+	mPendingErr, err := NewManager(pendingAttachResource{entries: regErr.entries, tx: &testTx{}}, defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
 	mPendingErr.(*manager).pending = regErr.pending
 	if err := mPendingErr.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
-		_ = pe.Append(uCtx, "bad")
+		if aerr := pe.Append(uCtx, "bad"); aerr != nil {
+			return aerr
+		}
 		return currentView(uCtx).SaveChanges(uCtx)
 	}); !errors.Is(err, pErr) {
 		t.Fatalf("expected pErr from flushWork, got %v", err)
 	}
 	// Parent view addHook/guardLocked while nested child is active; AfterCommit skipped on rollback.
 	hookRan := false
-	_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+	rbErr := errors.New("force rb")
+	if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
 		pv := currentView(uCtx)
-		_ = pv.OnCompleted(nil)
-		_ = AfterCommit(uCtx, func(context.Context) error { hookRan = true; return nil })
-		_ = nested(uCtx, func(context.Context, string) error { return nil }, nil, func(nCtx context.Context) error {
-			if err := pv.OnCompleted(func(context.Context, Completion) error { return nil }); !errors.Is(err, ErrBusy) {
-				t.Fatalf("parent OnCompleted during nested = %v, want ErrBusy", err)
+		if herr := pv.OnCompleted(nil); !errors.Is(herr, ErrOptionsInvalid) {
+			t.Fatalf("nil OnCompleted = %v, want ErrOptionsInvalid", herr)
+		}
+		if herr := AfterCommit(uCtx, func(context.Context) error { hookRan = true; return nil }); herr != nil {
+			return herr
+		}
+		nerr := nested(uCtx, func(context.Context, string) error { return nil }, nil, func(nCtx context.Context) error {
+			if berr := pv.OnCompleted(func(context.Context, Completion) error { return nil }); !errors.Is(berr, ErrBusy) {
+				t.Fatalf("parent OnCompleted during nested = %v, want ErrBusy", berr)
 			}
-			_ = nested(nCtx, func(context.Context, string) error { return nil }, nil, func(context.Context) error { return nil })
+			if dnerr := nested(nCtx, func(context.Context, string) error { return nil }, nil, func(context.Context) error { return nil }); dnerr != nil {
+				return dnerr
+			}
 			return errors.New("rb")
 		})
-		return errors.New("force rb")
-	})
+		if !errors.Is(nerr, ErrNestedRolledBack) && !errors.Is(nerr, ErrRollbackOnly) {
+			t.Fatalf("unexpected nested error: %v", nerr)
+		}
+		return rbErr
+	}); !errors.Is(err, rbErr) && !errors.Is(err, ErrRollbackOnly) {
+		t.Fatalf("expected rollback error, got %v", err)
+	}
 	if hookRan {
 		t.Fatal("AfterCommit must not run on rollback")
 	}
@@ -388,14 +417,16 @@ func TestManagedFIFOAttachMergePendingAndSavepointErrors(t *testing.T) {
 				t.Fatal("expected nested panic rethrown")
 			}
 		}()
-		_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+		if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
 			return nested(uCtx, func(context.Context, string) error { return nil }, nil, func(context.Context) error {
 				panic("nested boom")
 			})
-		})
+		}); err != nil {
+			t.Errorf("unexpected error before panic: %v", err)
+		}
 	}()
 	// Closed view addHook/OnCompleted & ReadOnly nested check.
-	_ = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+	if err := m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
 		if err := CheckResource(uCtx, "other-db", false); !errors.Is(err, ErrResourceMismatch) {
 			t.Fatalf("expected ErrResourceMismatch, got %v", err)
 		}
@@ -403,17 +434,23 @@ func TestManagedFIFOAttachMergePendingAndSavepointErrors(t *testing.T) {
 			t.Fatalf("line comment should fail: %v", err)
 		}
 		return nested(uCtx, func(context.Context, string) error { return nil }, nil, func(nCtx context.Context) error {
-			_ = currentView(nCtx).OnCompleted(func(context.Context, Completion) error { return nil })
+			if herr := currentView(nCtx).OnCompleted(func(context.Context, Completion) error { return nil }); herr != nil {
+				return herr
+			}
 			return errors.New("discard hook")
 		})
-	})
+	}); !errors.Is(err, ErrNestedRolledBack) && !errors.Is(err, ErrRollbackOnly) {
+		t.Fatalf("expected nested/rollback error, got %v", err)
+	}
 	cCtx, cancel := context.WithCancel(ctx)
-	_ = m.Within(cCtx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
+	if err := m.Within(cCtx, Options{Mode: ReadWrite, Transaction: Transactional}, func(uCtx context.Context) error {
 		return nested(uCtx, func(context.Context, string) error { return nil }, nil, func(context.Context) error {
 			cancel()
 			return nil
 		})
-	})
+	}); !errors.Is(err, context.Canceled) && !errors.Is(err, ErrRollbackOnly) {
+		t.Fatalf("expected cancel/rollback error, got %v", err)
+	}
 }
 
 type pendingAttachResource struct {
