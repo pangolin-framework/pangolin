@@ -27,6 +27,7 @@ type spyKeyRepo struct {
 	idReads   atomic.Int32
 	touches   atomic.Int32
 	shareRead atomic.Int32
+	failGet   atomic.Bool
 }
 
 func (s *spyKeyRepo) FindBySecretHash(ctx context.Context, h string) (apikey.APIKey, error) {
@@ -34,6 +35,9 @@ func (s *spyKeyRepo) FindBySecretHash(ctx context.Context, h string) (apikey.API
 	return s.Store.FindBySecretHash(ctx, h)
 }
 func (s *spyKeyRepo) Get(ctx context.Context, target scope.ScopeRef, id string) (apikey.APIKey, error) {
+	if s.failGet.Load() {
+		return apikey.APIKey{}, errors.New("temporary read failure")
+	}
 	s.idReads.Add(1)
 	return s.Store.Get(ctx, target, id)
 }
@@ -124,9 +128,18 @@ func TestAPIKeyCacheTouchThrottleAndRevoke(t *testing.T) {
 		t.Fatalf("expected touch after 30s window, got %d", spy.touches.Load())
 	}
 
-	// Revoke immediately blocks subsequent Verify.
+	// Revoke immediately blocks subsequent Verify, even if pre-revoke Get fails transiently.
+	if _, err := svc.Verify(ctx, cred); err != nil {
+		t.Fatal(err)
+	}
+	spy.failGet.Store(true)
 	if err := svc.Revoke(admCtx, allowAuthz{}, issued.Key.ID); err != nil {
 		t.Fatal(err)
+	}
+	spy.failGet.Store(false)
+	dbKey, err := mem.Get(admCtx, issued.Key.Scope, issued.Key.ID)
+	if err != nil || dbKey.RevokedAt == nil {
+		t.Fatalf("expected revoked in DB: key=%+v err=%v", dbKey, err)
 	}
 	if _, err := svc.Verify(ctx, cred); !errors.Is(err, secid.ErrUnauthenticated) {
 		t.Fatalf("revoked key must fail Verify immediately: %v", err)

@@ -325,3 +325,81 @@ func (failingTMCache) SetMany(context.Context, []kcache.Item, time.Duration) err
 func (failingTMCache) Load(context.Context, kcache.Key, time.Duration, func(context.Context) ([]byte, error)) ([]byte, error) {
 	return nil, tm.ErrConflict
 }
+
+func TestTenantManagementExactIDPrecedenceOverWarmedNameAlias(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "tm-alias.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"tm": tmdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960011, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "tm", Directory: "tm"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := tmdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewSentinelFake()
+	sharedCache, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA, err := tm.NewService(store, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeB, err := tm.NewService(store, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "host", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "host", Kind: "tenant", ID: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(hCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, cErr := nodeA.Create(txCtx, "t-1", "Acme", "", domain.ExtraProperties{}); cErr != nil {
+			return cErr
+		}
+		_, cErr := nodeA.Create(txCtx, "acme", "Second", "", domain.ExtraProperties{})
+		return cErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := nodeB.CheckActive(ctx, "Acme")
+	if err != nil || a.ID != "t-1" {
+		t.Fatalf("expected Acme -> t-1, got %q err=%v", a.ID, err)
+	}
+	got, err := nodeB.CheckActive(ctx, "acme")
+	if err != nil || got.ID != "acme" {
+		t.Fatalf("exact ID acme must override warmed name Acme, got %q err=%v", got.ID, err)
+	}
+}

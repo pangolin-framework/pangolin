@@ -12,6 +12,13 @@ import (
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 )
 
+var scriptDeleteIfEqual = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
 type kFlight struct {
 	done     chan struct{}
 	cancel   context.CancelFunc
@@ -138,7 +145,15 @@ func (c *KernelCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error 
 	for _, ek := range encoded {
 		c.fenceFlight(ek, true)
 	}
-	return c.client.Del(ctx, encoded...).Err()
+	if len(encoded) == 1 {
+		return c.client.Del(ctx, encoded[0]).Err()
+	}
+	pipe := c.client.Pipeline()
+	for _, ek := range encoded {
+		pipe.Del(ctx, ek)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func (c *KernelCache) GetMany(ctx context.Context, keys []kcache.Key) (map[kcache.Key][]byte, error) {
@@ -283,7 +298,7 @@ func (c *KernelCache) runFlight(ek string, f *kFlight, loadCtx context.Context, 
 			wasDeleted := f.deleted
 			c.mu.Unlock()
 			if wasDeleted {
-				_ = c.client.Del(loadCtx, ek).Err()
+				_, _ = scriptDeleteIfEqual.Run(loadCtx, c.client, []string{ek}, val).Result()
 			}
 		}
 	}

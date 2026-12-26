@@ -286,6 +286,97 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 	if _, hit, err := kc3.Get(ctx, kdel); err != nil || hit {
 		t.Fatalf("Delete racing after SetNX must clean up key: hit=%v err=%v", hit, err)
 	}
+
+	// Delete followed by Set("new") after SetNX must preserve "new" via conditional Lua delete.
+	hookLater := &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}
+	kcLater, err := NewKernelCache(hookLater)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kLater, err := kcache.NewKey("app", "tenant", "data", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookLater.onSetNX = func(_ string) {
+		if err := kcLater.Delete(ctx, kLater); err != nil {
+			t.Errorf("concurrent Delete failed: %v", err)
+		}
+		if err := kcLater.Set(ctx, kLater, []byte("new"), time.Minute); err != nil {
+			t.Errorf("concurrent Set failed: %v", err)
+		}
+	}
+	if _, err := kcLater.Load(ctx, kLater, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("old"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if val, hit, err := kcLater.Get(ctx, kLater); err != nil || !hit || string(val) != "new" {
+		t.Fatalf("after Delete then Set hit=%v val=%q err=%v", hit, val, err)
+	}
+
+	// Cross-slot DeleteMany pipelines single-key DEL commands for Redis Cluster safety.
+	trackFake := &delTrackingRedisClient{fakeRedisClient: newFakeRedis()}
+	kcCluster, err := NewKernelCache(trackFake, WithPrefix("pg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck1, err := kcache.HostKey("tenantmgmt", "idver", "t-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck2, err := kcache.HostKey("tenantmgmt", "namever", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kcCluster.SetMany(ctx, []kcache.Item{{Key: ck1, Value: []byte("v1")}, {Key: ck2, Value: []byte("v2")}}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := kcCluster.DeleteMany(ctx, ck1, ck2); err != nil {
+		t.Fatal(err)
+	}
+	if trackFake.maxDelArgs != 1 || trackFake.delCalls != 2 {
+		t.Fatalf("expected 2 single-key DEL calls in pipeline, got delCalls=%d maxDelArgs=%d", trackFake.delCalls, trackFake.maxDelArgs)
+	}
+	if _, hit, err := kcCluster.Get(ctx, ck1); err != nil || hit {
+		t.Fatalf("ck1 should be deleted: hit=%v err=%v", hit, err)
+	}
+	if _, hit, err := kcCluster.Get(ctx, ck2); err != nil || hit {
+		t.Fatalf("ck2 should be deleted: hit=%v err=%v", hit, err)
+	}
+}
+
+type delTrackingRedisClient struct {
+	*fakeRedisClient
+	delCalls   int
+	maxDelArgs int
+}
+
+func (d *delTrackingRedisClient) Del(ctx context.Context, keys ...string) *goredis.IntCmd {
+	d.delCalls++
+	if len(keys) > d.maxDelArgs {
+		d.maxDelArgs = len(keys)
+	}
+	return d.fakeRedisClient.Del(ctx, keys...)
+}
+
+func (d *delTrackingRedisClient) Pipeline() goredis.Pipeliner {
+	return &delTrackingPipeline{fakePipeline: &fakePipeline{f: d.fakeRedisClient}, parent: d}
+}
+
+type delTrackingPipeline struct {
+	*fakePipeline
+	parent *delTrackingRedisClient
+}
+
+func (p *delTrackingPipeline) Del(ctx context.Context, keys ...string) *goredis.IntCmd {
+	cmd := goredis.NewIntCmd(ctx, "del")
+	p.ops = append(p.ops, func() error {
+		res := p.parent.Del(ctx, keys...)
+		cmd.SetVal(res.Val())
+		cmd.SetErr(res.Err())
+		return res.Err()
+	})
+	return cmd
 }
 
 type setNXHookRedisClient struct {

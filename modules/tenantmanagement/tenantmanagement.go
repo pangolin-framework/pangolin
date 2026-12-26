@@ -13,7 +13,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -147,25 +146,19 @@ func (c cachedTenant) toTenant() Tenant {
 	}
 }
 
-type cacheEntry struct {
-	Found  bool         `json:"f"`
-	Tenant cachedTenant `json:"t"`
-}
-
 // Service manages Host-only tenant lifecycle with negative caching and post-commit invalidation.
 type Service struct {
-	store     Store
-	isHost    HostChecker
-	ring      keyring.KeyRing
-	publisher ProvisionEventPublisher
-	clock     clock.Clock
+	store            Store
+	isHost           HostChecker
+	ring             keyring.KeyRing
+	publisher        ProvisionEventPublisher
+	clock            clock.Clock
 	negTTL           time.Duration
 	posTTL           time.Duration
 	explicitEpochTTL time.Duration
 	cacheCapacity    int
 	optErr           error
 	cache            kcache.Store
-	typed            *kcache.Typed[cacheEntry]
 }
 
 type Option func(*Service)
@@ -259,11 +252,6 @@ func NewService(store Store, isHost HostChecker, opts ...Option) (*Service, erro
 		}
 		s.cache = mem
 	}
-	typed, err := kcache.NewTyped[cacheEntry](s.cache)
-	if err != nil {
-		return nil, err
-	}
-	s.typed = typed
 	return s, nil
 }
 
@@ -487,11 +475,17 @@ func (s *Service) RotateDSN(ctx context.Context, id, newDSN string, expectedVers
 		if err := s.invalidateKeys(ctx, id, cur.NormalizedName); err != nil {
 			return 0, err
 		}
+	} else {
+		if err := s.invalidateKeys(ctx, id); err != nil {
+			return 0, err
+		}
 	}
 	return ver, nil
 }
 
 // FindByIDOrName resolves a tenant using positive and bounded negative caching.
+// Exact ID lookups always take precedence over normalized name lookups, and
+// ID/name results are cached under separate versioned keys.
 // Oversized or invalid names are rejected without polluting the negative cache.
 func (s *Service) FindByIDOrName(ctx context.Context, idOrName string) (Tenant, bool, error) {
 	trimmed := strings.TrimSpace(idOrName)
@@ -500,101 +494,64 @@ func (s *Service) FindByIDOrName(ctx context.Context, idOrName string) (Tenant, 
 	}
 	isUUID := uuidPattern.MatchString(trimmed)
 	key := strings.ToLower(trimmed)
-	cacheActive := kcache.BackendOf(s.cache) != "nop" && !uow.InWriteTransaction(ctx)
-	var (
-		idVer   string
-		nameVer string
-	)
-	if cacheActive {
-		epochTTL := s.epochTTL()
-		if isUUID {
-			if vk, err := tenantIDVerKey(trimmed); err == nil {
-				if v, verr := kcache.LoadEpoch(ctx, s.cache, vk, epochTTL); verr == nil && v != "" {
-					idVer = v
-					if dk, derr := kcache.HostKey("tenantmgmt", "id", trimmed, idVer); derr == nil {
-						if ce, hit, gerr := s.typed.Get(ctx, dk); gerr == nil && hit {
-							return ce.Tenant.toTenant(), ce.Found, nil
-						} else if gerr != nil {
-							slog.WarnContext(ctx, "tenantmanagement cache read degraded", "error", gerr)
-						}
-					}
-				} else if verr != nil {
-					slog.WarnContext(ctx, "tenantmanagement epoch lookup degraded", "error", verr)
-				}
-			}
-		} else {
-			if nvk, err := tenantNameVerKey(key); err == nil {
-				if v, verr := kcache.LoadEpoch(ctx, s.cache, nvk, epochTTL); verr == nil && v != "" {
-					nameVer = v
-					if nk, derr := kcache.HostKey("tenantmgmt", "name", key, nameVer); derr == nil {
-						if ce, hit, gerr := s.typed.Get(ctx, nk); gerr == nil && hit {
-							return ce.Tenant.toTenant(), ce.Found, nil
-						} else if gerr != nil {
-							slog.WarnContext(ctx, "tenantmanagement cache read degraded", "error", gerr)
-						}
-					}
-				} else if verr != nil {
-					slog.WarnContext(ctx, "tenantmanagement epoch lookup degraded", "error", verr)
-				}
-			}
-			if ivk, err := tenantIDVerKey(trimmed); err == nil {
-				if v, verr := kcache.LoadEpoch(ctx, s.cache, ivk, epochTTL); verr == nil && v != "" {
-					idVer = v
-					if ik, derr := kcache.HostKey("tenantmgmt", "id", trimmed, idVer); derr == nil {
-						if ce, hit, gerr := s.typed.Get(ctx, ik); gerr == nil && hit {
-							return ce.Tenant.toTenant(), ce.Found, nil
-						}
-					}
-				}
-			}
+	epochTTL := s.epochTTL()
+
+	loadID := func(lctx context.Context) (kcache.Entry[cachedTenant], error) {
+		t, found, err := s.store.GetByID(lctx, trimmed)
+		if err != nil {
+			return kcache.Entry[cachedTenant]{}, err
 		}
+		if !found {
+			return kcache.Entry[cachedTenant]{Found: false}, nil
+		}
+		return kcache.Entry[cachedTenant]{Found: true, Value: toCachedTenant(t)}, nil
+	}
+	if ivk, err := tenantIDVerKey(trimmed); err == nil {
+		idEntry, err := uow.CacheReadStamped(ctx, s.cache, ivk, func(ver string) (kcache.Key, error) {
+			return kcache.HostKey("tenantmgmt", "id", trimmed, ver)
+		}, s.posTTL, s.negTTL, loadID, uow.WithEpochTTL(epochTTL))
+		if err != nil {
+			return Tenant{}, false, err
+		}
+		if idEntry.Found {
+			return idEntry.Value.toTenant(), true, nil
+		}
+	} else {
+		t, found, err := s.store.GetByID(ctx, trimmed)
+		if err != nil {
+			return Tenant{}, false, err
+		}
+		if found {
+			return t, true, nil
+		}
+	}
+	if isUUID {
+		return Tenant{}, false, nil
 	}
 
-	var t Tenant
-	var found bool
-	var err error
-	if isUUID {
-		t, found, err = s.store.GetByID(ctx, trimmed)
-	} else {
-		t, found, err = s.store.GetByID(ctx, trimmed)
-		if err == nil && !found {
-			t, found, err = s.store.GetByNormalizedName(ctx, key)
+	loadName := func(lctx context.Context) (kcache.Entry[cachedTenant], error) {
+		t, found, err := s.store.GetByNormalizedName(lctx, key)
+		if err != nil {
+			return kcache.Entry[cachedTenant]{}, err
 		}
-	}
-	if err != nil {
-		return Tenant{}, false, err
-	}
-	if cacheActive {
-		ttl := s.negTTL
-		if found {
-			ttl = s.posTTL
+		if !found {
+			return kcache.Entry[cachedTenant]{Found: false}, nil
 		}
-		entry := cacheEntry{Found: found, Tenant: toCachedTenant(t)}
-		if isUUID {
-			if idVer != "" {
-				if dk, kerr := kcache.HostKey("tenantmgmt", "id", trimmed, idVer); kerr == nil {
-					if serr := s.typed.Set(ctx, dk, entry, ttl); serr != nil {
-						slog.WarnContext(ctx, "tenantmanagement cache write skipped", "error", serr)
-					}
-				}
-			}
-		} else {
-			if nameVer != "" {
-				if nk, kerr := kcache.HostKey("tenantmgmt", "name", key, nameVer); kerr == nil {
-					_ = s.typed.Set(ctx, nk, entry, ttl)
-				}
-			}
-			if found && t.ID == trimmed && idVer != "" {
-				if ik, kerr := kcache.HostKey("tenantmgmt", "id", t.ID, idVer); kerr == nil {
-					_ = s.typed.Set(ctx, ik, entry, ttl)
-				}
-			}
+		return kcache.Entry[cachedTenant]{Found: true, Value: toCachedTenant(t)}, nil
+	}
+	if nvk, err := tenantNameVerKey(key); err == nil {
+		nameEntry, err := uow.CacheReadStamped(ctx, s.cache, nvk, func(ver string) (kcache.Key, error) {
+			return kcache.HostKey("tenantmgmt", "name", key, ver)
+		}, s.posTTL, s.negTTL, loadName, uow.WithEpochTTL(epochTTL))
+		if err != nil {
+			return Tenant{}, false, err
 		}
+		if !nameEntry.Found {
+			return Tenant{}, false, nil
+		}
+		return nameEntry.Value.toTenant(), true, nil
 	}
-	if found && t.State != StateActive {
-		return t, true, nil
-	}
-	return t, found, nil
+	return s.store.GetByNormalizedName(ctx, key)
 }
 
 // CheckActive fails closed when a tenant is missing, suspended, or deleted.

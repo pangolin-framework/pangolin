@@ -39,8 +39,9 @@ type cachedAPIKey struct {
 	RevokedAt        *time.Time           `json:"revoked_at,omitempty"`
 	RevokeReason     string               `json:"revoke_reason,omitempty"`
 	LastUsedAt       *time.Time           `json:"last_used_at,omitempty"`
-	CreatedAt        time.Time            `json:"created_at"`
-	UpdatedAt        time.Time            `json:"updated_at"`
+	CreatedAt        time.Time          `json:"created_at"`
+	UpdatedAt        time.Time          `json:"updated_at"`
+	IDVer            string             `json:"idv,omitempty"`
 }
 
 func toCachedAPIKey(k APIKey) cachedAPIKey {
@@ -139,18 +140,81 @@ func (s *Service) readAPIKeyStamped(
 }
 
 func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string) (APIKey, error) {
-	if !s.cacheActive() {
+	if !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
 		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
 	}
-	vk, err := apiKeyHashVerKey(secretHash)
+	hvk, err := apiKeyHashVerKey(secretHash)
 	if err != nil {
 		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
 	}
-	return s.readAPIKeyStamped(ctx, vk, func(ver string) (kcache.Key, error) {
-		return kcache.HostKey("apikey", "hash", secretHash, ver)
-	}, func(lctx context.Context) (APIKey, error) {
-		return s.cfg.Store.FindBySecretHash(lctx, secretHash)
-	})
+	epochTTL := kcache.EffectiveEpochTTL(s.cfg.CacheTTL, s.cfg.CacheEpochTTL)
+	hashVer, err := kcache.LoadEpoch(ctx, s.cfg.Cache, hvk, epochTTL)
+	if err != nil || hashVer == "" {
+		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
+	}
+	dk, err := kcache.HostKey("apikey", "hash", secretHash, hashVer)
+	if err != nil {
+		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
+	}
+	typed, err := kcache.NewTyped[kcache.Entry[cachedAPIKey]](s.cfg.Cache)
+	if err != nil {
+		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
+	}
+	if entry, hit, gerr := typed.Get(ctx, dk); gerr == nil && hit {
+		if !entry.Found {
+			return APIKey{}, ErrNotFound
+		}
+		snap := entry.Value
+		if snap.IDVer != "" && snap.ID != "" {
+			if ivk, ierr := apiKeyIDVerKey(snap.Scope, snap.ID); ierr == nil {
+				if raw, rhit, rerr := s.cfg.Cache.Get(ctx, ivk); rerr == nil && rhit && string(raw) == snap.IDVer {
+					return snap.toAPIKey(), nil
+				}
+			}
+		}
+	}
+
+	found, lerr := s.cfg.Store.FindBySecretHash(ctx, secretHash)
+	if errors.Is(lerr, ErrNotFound) {
+		_ = typed.Set(ctx, dk, kcache.Entry[cachedAPIKey]{Found: false}, s.negCacheTTL())
+		return APIKey{}, ErrNotFound
+	}
+	if lerr != nil {
+		return APIKey{}, lerr
+	}
+
+	// Slow-reader fence: if hashver changed during the DB read, return without
+	// confirming or caching so we never poison the cache with a pre-revoke row.
+	if curH, hHit, hErr := s.cfg.Cache.Get(ctx, hvk); hErr != nil || !hHit || string(curH) != hashVer {
+		return found, nil
+	}
+	ivk, ierr := apiKeyIDVerKey(found.Scope, found.ID)
+	if ierr != nil {
+		return found, nil
+	}
+	idVer, verr := kcache.LoadEpoch(ctx, s.cfg.Cache, ivk, epochTTL)
+	if verr != nil || idVer == "" {
+		return found, nil
+	}
+	// Re-read after idVer is established so the snapshot cannot predate idVer.
+	confirm, cerr := s.cfg.Store.FindBySecretHash(ctx, secretHash)
+	if cerr != nil {
+		if errors.Is(cerr, ErrNotFound) {
+			return APIKey{}, ErrNotFound
+		}
+		return found, nil
+	}
+	if confirm.ID != found.ID || confirm.Scope != found.Scope {
+		return found, nil
+	}
+	check, merr := s.cfg.Cache.GetMany(ctx, []kcache.Key{hvk, ivk})
+	if merr != nil || string(check[hvk]) != hashVer || string(check[ivk]) != idVer {
+		return confirm, nil
+	}
+	snap := toCachedAPIKey(confirm)
+	snap.IDVer = idVer
+	_ = typed.Set(ctx, dk, kcache.Entry[cachedAPIKey]{Found: true, Value: snap}, s.cfg.CacheTTL)
+	return confirm, nil
 }
 
 func (s *Service) getCached(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error) {
