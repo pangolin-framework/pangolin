@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
@@ -90,6 +91,11 @@ type StoreOptions struct {
 	// PrivateSchema permits an independently deployed replacement to import the
 	// logical Bundle into its own tables. It never changes the neutral catalog.
 	PrivateSchema string
+	// Cache optionally injects a shared kernel/cache.Store for O(1) version-stamped
+	// scope snapshots and parent lookups (default Nop).
+	Cache kcache.Store
+	// CacheTTL sets the TTL for cached scope entries (default 30s).
+	CacheTTL time.Duration
 }
 type Store struct {
 	options    StoreOptions
@@ -122,6 +128,10 @@ func NewStore(o StoreOptions) (*Store, error) {
 	}
 	if !regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`).MatchString(o.PrivateSchema) {
 		return nil, scope.ErrInvalid
+	}
+	o.Cache = kcache.Effective(o.Cache)
+	if o.CacheTTL <= 0 {
+		o.CacheTTL = defaultScopeCacheTTL
 	}
 	d := o.Dialect.Effective()
 	var auth authorityBackend
@@ -266,6 +276,10 @@ func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.Pare
 	if b.Ref.Kind != contracts.OrganizationKind || !validOrganizationID(b.Ref.ID) {
 		return nil, scope.ErrDenied
 	}
+	cachedLinks, parentCacheKey, parentHit := s.readCachedParents(ctx, b.Ref)
+	if parentHit {
+		return cachedLinks, nil
+	}
 	var parentID sql.NullString
 	d := s.dialect
 	q := fmt.Sprintf(
@@ -303,13 +317,17 @@ func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.Pare
 	} else {
 		return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
+	var links []scope.ParentLink
 	if parentID.Valid && parentID.String != "" {
-		return []scope.ParentLink{{
+		links = []scope.ParentLink{{
 			Ref:      scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: contracts.EnterpriseKind, ID: parentID.String},
 			EdgeMode: scope.GovernanceOnly,
-		}}, nil
+		}}
+	} else {
+		links = []scope.ParentLink{{Ref: tenantRef, EdgeMode: scope.GovernanceOnly}}
 	}
-	return []scope.ParentLink{{Ref: tenantRef, EdgeMode: scope.GovernanceOnly}}, nil
+	s.storeCachedParents(ctx, b.Ref, parentCacheKey, links)
+	return links, nil
 }
 
 func (s *Store) Authorize(ctx context.Context, b scope.ScopeBinding, action string) error {
@@ -374,6 +392,15 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 		principal, tenant, ok := s.options.Identity(ctx)
 		if !ok || principal != p || tenant != ref.TenantID {
 			return Snapshot{}, scope.ErrDenied
+		}
+	}
+	activeOnly := len(allowedStates) == 1 && allowedStates[0] == "active"
+	var snapCacheKey kcache.Key
+	if activeOnly {
+		if cached, ck, _, _, hit := s.readCachedSnapshot(ctx, p, ref); hit {
+			return cached, nil
+		} else {
+			snapCacheKey = ck
 		}
 	}
 	var (
@@ -511,6 +538,9 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 	rows.Close()
 	if err = tx.Commit(ctx); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	if activeOnly {
+		s.storeCachedSnapshot(ctx, p, ref, snapCacheKey, result)
 	}
 	return result, nil
 }

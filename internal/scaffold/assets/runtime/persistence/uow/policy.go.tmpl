@@ -37,6 +37,38 @@ func OnCompleted(c context.Context, fn func(context.Context, Completion) error) 
 	return v.OnCompleted(fn)
 }
 
+// InWriteTransaction reports whether ctx carries a live ReadWrite unit of work.
+// Callers use this to bypass caches for Read-Your-Own-Writes consistency and
+// avoid caching uncommitted data.
+func InWriteTransaction(c context.Context) bool {
+	v := currentView(c)
+	if v == nil {
+		return false
+	}
+	v.root.mu.Lock()
+	defer v.root.mu.Unlock()
+	return v.live() && v.options.Mode == ReadWrite
+}
+
+// AfterCommit runs fn only after the active unit of work commits successfully.
+// When no UOW is active on ctx, fn runs immediately. Rollbacks and unknown
+// outcomes skip fn so uncommitted mutations never poison or evict shared state.
+func AfterCommit(c context.Context, fn func(context.Context) error) error {
+	if c == nil || fn == nil {
+		return ErrOptionsInvalid
+	}
+	v := currentView(c)
+	if v == nil {
+		return fn(c)
+	}
+	return v.OnCompleted(func(hctx context.Context, comp Completion) error {
+		if comp.Outcome == Committed {
+			return fn(hctx)
+		}
+		return nil
+	})
+}
+
 type Related struct {
 	OperationID string `json:"operationId"`
 	Outcome     string `json:"outcome"`

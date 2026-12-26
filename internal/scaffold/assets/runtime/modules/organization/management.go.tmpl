@@ -301,6 +301,7 @@ func (s *Store) CreateEnterprise(ctx context.Context, c contracts.CreateEnterpri
 			return nil, err
 		}
 		v := contracts.Enterprise{Ref: ref, Slug: c.Slug, State: "active", Version: 1}
+		_ = s.InvalidateScopeCache(work, ref)
 		return v, s.emit(work, b, ref, "enterprise.created", 1, v)
 	})
 	if err == nil {
@@ -363,6 +364,7 @@ func (s *Store) CreateOrganization(ctx context.Context, c contracts.CreateOrgani
 			return nil, err
 		}
 		v := contracts.Organization{Ref: ref, EnterpriseID: c.EnterpriseID, Slug: c.Slug, State: "active", Version: 1}
+		_ = s.InvalidateScopeCache(work, ref)
 		return v, s.emit(work, b, ref, "organization.created", 1, v)
 	})
 	if err == nil {
@@ -407,6 +409,7 @@ func (s *Store) SetOrganizationMembership(ctx context.Context, c contracts.SetMe
 			return nil, err
 		}
 		v := contracts.Membership{TenantID: c.Target.TenantID, OrganizationID: c.Target.ID, Principal: c.Principal, Role: c.Role, State: "active", Version: version}
+		_ = s.InvalidateScopeCache(work, c.Target)
 		return v, s.emit(work, b, c.Target, "organization.membership.changed", revision, v)
 	})
 	if err == nil {
@@ -452,6 +455,7 @@ func (s *Store) RemoveOrganizationMembership(ctx context.Context, c contracts.Re
 		if err != nil {
 			return nil, err
 		}
+		_ = s.InvalidateScopeCache(work, c.Target)
 		return struct{}{}, s.emit(work, b, c.Target, "organization.membership.removed", revision, c.Principal)
 	})
 	return err
@@ -490,6 +494,7 @@ func (s *Store) SetEnterpriseRole(ctx context.Context, c contracts.SetEnterprise
 		if err != nil {
 			return nil, err
 		}
+		_ = s.InvalidateScopeCache(work, c.Target)
 		return struct{}{}, s.emit(work, b, c.Target, "enterprise.role.changed", revision, c)
 	})
 	return err
@@ -538,6 +543,14 @@ func (s *Store) AssignEnterprise(ctx context.Context, c contracts.AssignEnterpri
 			return nil, err
 		}
 		v := contracts.Organization{Ref: c.Target, EnterpriseID: c.EnterpriseID, Slug: slug, State: state, Version: revision}
+		invRefs := []scope.ScopeRef{c.Target}
+		if old != nil {
+			invRefs = append(invRefs, scope.ScopeRef{TenantID: c.Target.TenantID, Kind: contracts.EnterpriseKind, ID: *old})
+		}
+		if c.EnterpriseID != nil {
+			invRefs = append(invRefs, scope.ScopeRef{TenantID: c.Target.TenantID, Kind: contracts.EnterpriseKind, ID: *c.EnterpriseID})
+		}
+		_ = s.InvalidateScopeCache(work, invRefs...)
 		return v, s.emit(work, b, c.Target, "organization.transferred", revision, v)
 	})
 	if err == nil {
@@ -623,6 +636,7 @@ func (s *Store) state(ctx context.Context, c contracts.Command, state string) er
 		if err != nil {
 			return nil, err
 		}
+		_ = s.InvalidateScopeCache(work, c.Target)
 		return struct{}{}, s.emit(work, b, c.Target, "scope."+state, revision, c.Target)
 	})
 	return err

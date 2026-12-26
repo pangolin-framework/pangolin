@@ -27,6 +27,7 @@ import (
 
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
@@ -86,6 +87,8 @@ type Options struct {
 	Clock clock.Clock
 	// UID overrides the default uid.NewSequentialFake(1).
 	UID uid.Generator
+	// Cache overrides the default isolated kernel/cache.Memory backed by Clock.
+	Cache kcache.Store
 	// ConfigSources are passed to runtime.New when Modules is non-empty.
 	ConfigSources []config.Source
 	// ScopeKinds registers additional custom or overriding scope kinds.
@@ -121,6 +124,7 @@ type AuditEntry struct {
 type Harness struct {
 	clk      clock.Clock
 	uid      uid.Generator
+	cache    kcache.Store
 	dbRes    database.Resource
 	sqlDB    *sql.DB
 	dialect  database.Dialect
@@ -145,6 +149,14 @@ func New(t testing.TB, opts Options) *Harness {
 	uidGen := opts.UID
 	if uidGen == nil {
 		uidGen = uid.NewSequentialFake(1)
+	}
+	cacheStore := opts.Cache
+	if kcache.IsNilStore(cacheStore) {
+		var cErr error
+		cacheStore, cErr = kcache.NewMemory(kcache.DefaultOptions().MemoryCapacity, clk)
+		if cErr != nil {
+			t.Fatalf("pangolintest: create cache store: %v", cErr)
+		}
 	}
 
 	dbRes, sqlDB, ownDB, err := openDatabase(t, opts)
@@ -207,6 +219,7 @@ func New(t testing.TB, opts Options) *Harness {
 	h := &Harness{
 		clk:      clk,
 		uid:      uidGen,
+		cache:    cacheStore,
 		dbRes:    dbRes,
 		sqlDB:    sqlDB,
 		dialect:  dialect,
@@ -233,6 +246,7 @@ func New(t testing.TB, opts Options) *Harness {
 			CleanupTimeout: defaultTestTimeout,
 			Clock:          clk,
 			UID:            uidGen,
+			Cache:          cacheStore,
 		}, sources)
 		if err != nil {
 			t.Fatalf("pangolintest: create runtime host: %v", err)
@@ -412,6 +426,9 @@ func (h *Harness) Clock() clock.Clock { return h.clk }
 
 // UID returns the harness's deterministic uid.Generator.
 func (h *Harness) UID() uid.Generator { return h.uid }
+
+// Cache returns the harness's shared kernel/cache.Store.
+func (h *Harness) Cache() kcache.Store { return h.cache }
 
 // UOW returns the harness's real UnitOfWorkManager.
 func (h *Harness) UOW() uow.UnitOfWorkManager { return h.uow }

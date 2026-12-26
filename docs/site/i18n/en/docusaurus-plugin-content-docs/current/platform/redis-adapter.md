@@ -20,6 +20,7 @@ To keep the root `go.mod` minimal, `platform/cache/redis` provides five shared R
 
 | Constructor | Backing Port / Purpose | Related Documentation |
 |---|---|---|
+| `NewKernelCache` / `Module` | Multi-instance shared `kernel/cache.Store` replacing the host's built-in DI singleton via audited `b.Replace` (also exports `platform/cache.NewScoped` when `AppName` and `AppVersion` are set) | [Cache & Ephemeral Store](cache.md) |
 | `NewCache` | Multi-instance shared `cache.Store` (auto-scoped keys and explicit `HostResource`) | [Cache & Ephemeral Store](cache.md) |
 | `NewEphemeralStore` | Atomic auth state `cache.EphemeralStore` (`SetNX`, `GetAndDelete`, `CompareAndSwap`, `IncrementWindow`) | [Cache & Ephemeral Store](cache.md) |
 | `NewLocker` | Single Lua script for atomic lock acquire + monotonic fencing counter with Cluster hash tags | [Distributed Locks](distributed-locks-and-redis.md) |

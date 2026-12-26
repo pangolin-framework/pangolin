@@ -70,7 +70,8 @@
         "platform/httpclient:FuzzValidateTargetURLAndRedact",
         "transport/http:FuzzRouteScopeResolver",
         "security/scope:FuzzScopeAncestryChain",
-        "security/pii:FuzzPIICodecAndBlindIndex"
+        "security/pii:FuzzPIICodecAndBlindIndex",
+        "kernel/cache:FuzzKeyEncodeAndMemoryStore"
       ]
     },
     "T3_adversarial_security": {
@@ -119,7 +120,11 @@
         "modules/aiworkspace:TestMCPConnectionSecretRefAndSSRFValidation",
         "modules/aiagent/http:TestAgentSSEClearsWriteDeadlineAndRejectsUnauthenticated",
         "tools/archguard:TestAppArchitectureIronCage",
-        "security/scope:TestRegistryBuilderValidationAndDiamondKahnLinearization"
+        "security/scope:TestRegistryBuilderValidationAndDiamondKahnLinearization",
+        "kernel/cache:TestKeyValidationAndCollisionFreedom",
+        "security/keyring:TestKeyRingCacheNoSecretInExternalStoreAndClusterInvalidation",
+        "modules/identity:TestIdentityCacheRedactionHitsAndImmediateRevocation",
+        "persistence/tenantdb:TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -150,7 +155,9 @@
         "modules/aitools:TestExecutorApprovalLifecycleConcurrencyAndUnknownReconciliation",
         "modules/aitools/database:TestApprovalStoreSQLiteCRUDIsolationEncryptionAndCAS",
         "modules/aiagent:TestAgentMultiToolPauseResumeNoReplayAndRevocationBlocked",
-        "security/scope:TestAncestorsConcurrentLinearization"
+        "security/scope:TestAncestorsConcurrentLinearization",
+        "kernel/cache:TestSingleflightBarrierCancelFenceAndPanic",
+        "security/policy:TestCachedGrantStoreEpochCascadeAndConcurrency"
       ]
     },
     "T5_real_3db_portability": {
@@ -201,7 +208,8 @@
         "modules/serialnumber",
         "modules/objectversioning",
         "modules/aitools",
-        "modules/aiworkspace"
+        "modules/aiworkspace",
+        "kernel/cache"
       ]
     }
   }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -88,6 +89,16 @@ type DeclarativeStore struct {
 	dialect     dbport.Dialect
 	clock       clock.Clock
 	useCheckers *scope.UseCheckerRegistry
+	cache       kcache.Store
+}
+
+// SetCache attaches a shared kernel/cache.Store used to invalidate declarative
+// node version stamps after commit.
+func (s *DeclarativeStore) SetCache(store kcache.Store) {
+	if s == nil {
+		return
+	}
+	s.cache = kcache.Effective(store)
 }
 
 // NewDeclarativeStore creates a dialect-neutral store for pangolin_scopes.*.
@@ -224,6 +235,7 @@ func (s *DeclarativeStore) CreateNode(ctx context.Context, node DeclarativeNode)
 	node.CreatedAt = now
 	node.UpdatedAt = now
 	node.Parents = slices.Clone(node.Parents)
+	s.invalidateNode(ctx, node.Ref)
 	return node, nil
 }
 
@@ -368,6 +380,7 @@ func (s *DeclarativeStore) UpdateParents(ctx context.Context, ref scope.ScopeRef
 	if res.RowsAffected == 0 {
 		return 0, scopecatalog.ErrNotFound
 	}
+	s.invalidateNode(ctx, ref)
 	return newVer, nil
 }
 
@@ -402,6 +415,7 @@ func (s *DeclarativeStore) RenameSlug(ctx context.Context, ref scope.ScopeRef, n
 	if res.RowsAffected == 0 {
 		return 0, scopecatalog.ErrNotFound
 	}
+	s.invalidateNode(ctx, ref)
 	return newVer, nil
 }
 
@@ -436,6 +450,7 @@ func (s *DeclarativeStore) SetVisibility(ctx context.Context, ref scope.ScopeRef
 	if res.RowsAffected == 0 {
 		return 0, scopecatalog.ErrNotFound
 	}
+	s.invalidateNode(ctx, ref)
 	return newVer, nil
 }
 
@@ -473,6 +488,7 @@ func (s *DeclarativeStore) SetState(ctx context.Context, ref scope.ScopeRef, sta
 	if res.RowsAffected == 0 {
 		return 0, scopecatalog.ErrNotFound
 	}
+	s.invalidateNode(ctx, ref)
 	return newVer, nil
 }
 
@@ -511,8 +527,11 @@ func (s *DeclarativeStore) SetMembership(ctx context.Context, ref scope.ScopeRef
 	if _, err := ex.Exec(ctx, q, ref.TenantID, ref.Kind, ref.ID, principal.Kind, principal.ID, role, "active", int64(1), now); err != nil {
 		return err
 	}
-	_, err = scopecatalog.BumpVersion(ctx, s.dialect, ref)
-	return err
+	if _, err = scopecatalog.BumpVersion(ctx, s.dialect, ref); err != nil {
+		return err
+	}
+	s.invalidateNode(ctx, ref)
+	return nil
 }
 
 // RemoveMembership revokes a principal's role on ref and bumps catalog version.
@@ -539,8 +558,11 @@ func (s *DeclarativeStore) RemoveMembership(ctx context.Context, ref scope.Scope
 	if res.RowsAffected == 0 {
 		return scopecatalog.ErrNotFound
 	}
-	_, err = scopecatalog.BumpVersion(ctx, s.dialect, ref)
-	return err
+	if _, err = scopecatalog.BumpVersion(ctx, s.dialect, ref); err != nil {
+		return err
+	}
+	s.invalidateNode(ctx, ref)
+	return nil
 }
 
 // LoadNodeFunc builds a LoadNodeFunc backed by pangolin_scopes.nodes and memberships.
@@ -603,6 +625,7 @@ func NewDeclarativeModule(spec DeclarativeSpec, store *DeclarativeStore, identit
 		PublicReadRole:       spec.PublicReadRole,
 		InternalReadRole:     spec.InternalReadRole,
 		RobotRole:            spec.RobotRole,
+		Cache:                store.cache,
 	})
 	if err != nil {
 		return module.Module{}, nil, err

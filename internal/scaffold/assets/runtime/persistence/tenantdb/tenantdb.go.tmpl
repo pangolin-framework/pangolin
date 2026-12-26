@@ -7,13 +7,17 @@ package tenantdb
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -69,6 +73,7 @@ type Opener func(ctx context.Context, driver dbport.Engine, dsn string) (res dbp
 
 type poolEntry struct {
 	key      string
+	encHash  string
 	driver   dbport.Engine
 	dsn      string
 	res      dbport.Resource
@@ -96,12 +101,13 @@ type PoolCache struct {
 	opener   Opener
 	clock    clock.Clock
 
-	mu       sync.Mutex
-	closed   bool
-	epoch    map[string]uint64
-	entries  map[string]*poolEntry
-	inflight map[string]*inflightOpen
-	lru      *list.List
+	mu        sync.Mutex
+	closed    bool
+	epoch     map[string]uint64
+	entries   map[string]*poolEntry
+	byEncHash map[string]*poolEntry
+	inflight  map[string]*inflightOpen
+	lru       *list.List
 }
 
 func (c *PoolCache) now() time.Time { return clock.Effective(c.clock).Now().UTC() }
@@ -130,10 +136,11 @@ func NewPoolCache(cfg CacheConfig) (*PoolCache, error) {
 		idleTTL:  cfg.IdleTTL,
 		opener:   cfg.Opener,
 		clock:    clock.Effective(cfg.Clock),
-		epoch:    make(map[string]uint64),
-		entries:  make(map[string]*poolEntry),
-		inflight: make(map[string]*inflightOpen),
-		lru:      list.New(),
+		epoch:     make(map[string]uint64),
+		entries:   make(map[string]*poolEntry),
+		byEncHash: make(map[string]*poolEntry),
+		inflight:  make(map[string]*inflightOpen),
+		lru:       list.New(),
 	}, nil
 }
 
@@ -158,6 +165,64 @@ func (h *PoolHandle) Release() {
 
 func poolCacheKey(tenantID string, driver dbport.Engine, dsn string) string {
 	return tenantID + "\x00" + string(driver) + "\x00" + dsn
+}
+
+func poolEncHashKey(tenantID string, driver dbport.Engine, encHash string) string {
+	return tenantID + "\x00" + string(driver) + "\x00" + encHash
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// acquireWithEncryptedDSN checks byEncHash first so warm pools skip both
+// encryptor.Decrypt and KeyRing DB reads entirely.
+func (c *PoolCache) acquireWithEncryptedDSN(
+	ctx context.Context,
+	tenantID string,
+	driver dbport.Engine,
+	encDSNHash string,
+	decrypt func() (string, error),
+) (*PoolHandle, error) {
+	if ctx == nil {
+		return nil, ErrInvalid
+	}
+	c.ReapIdle()
+	ehk := poolEncHashKey(tenantID, driver, encDSNHash)
+	now := c.now().UTC()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: pool cache closed", ErrInvalid)
+	}
+	if e, ok := c.byEncHash[ehk]; ok && !e.evicted {
+		e.activeTx++
+		e.lastUsed = now
+		c.lru.MoveToFront(e.elem)
+		c.mu.Unlock()
+		return &PoolHandle{cache: c, entry: e}, nil
+	}
+	c.mu.Unlock()
+
+	plainDSN, err := decrypt()
+	if err != nil {
+		return nil, err
+	}
+	handle, err := c.Acquire(ctx, tenantID, driver, plainDSN)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if !handle.entry.evicted && !c.closed {
+		if handle.entry.encHash != "" && handle.entry.encHash != ehk {
+			delete(c.byEncHash, handle.entry.encHash)
+		}
+		handle.entry.encHash = ehk
+		c.byEncHash[ehk] = handle.entry
+	}
+	c.mu.Unlock()
+	return handle, nil
 }
 
 // Acquire returns a checked-out PoolHandle for (tenantID, driver, dsn),
@@ -324,6 +389,9 @@ func (c *PoolCache) Acquire(ctx context.Context, tenantID string, driver dbport.
 			victim := victimElem.Value.(*poolEntry)
 			c.lru.Remove(victimElem)
 			delete(c.entries, victim.key)
+			if victim.encHash != "" && c.byEncHash[victim.encHash] == victim {
+				delete(c.byEncHash, victim.encHash)
+			}
 			victim.evicted = true
 			if victim.activeTx == 0 && !victim.closed && victim.closeFn != nil {
 				victim.closed = true
@@ -373,6 +441,9 @@ func (c *PoolCache) EvictTenant(tenantID string) {
 		if strings.HasPrefix(k, prefix) {
 			c.lru.Remove(e.elem)
 			delete(c.entries, k)
+			if e.encHash != "" && c.byEncHash[e.encHash] == e {
+				delete(c.byEncHash, e.encHash)
+			}
 			e.evicted = true
 			if e.activeTx == 0 && !e.closed && e.closeFn != nil {
 				e.closed = true
@@ -397,6 +468,9 @@ func (c *PoolCache) ReapIdle() int {
 		if e.activeTx == 0 && now.Sub(e.lastUsed) >= c.idleTTL {
 			c.lru.Remove(elem)
 			delete(c.entries, e.key)
+			if e.encHash != "" && c.byEncHash[e.encHash] == e {
+				delete(c.byEncHash, e.encHash)
+			}
 			e.evicted = true
 			if !e.closed && e.closeFn != nil {
 				e.closed = true
@@ -420,6 +494,9 @@ func (c *PoolCache) Close() error {
 	for k, e := range c.entries {
 		c.lru.Remove(e.elem)
 		delete(c.entries, k)
+		if e.encHash != "" && c.byEncHash[e.encHash] == e {
+			delete(c.byEncHash, e.encHash)
+		}
 		e.evicted = true
 		if e.activeTx == 0 && !e.closed && e.closeFn != nil {
 			e.closed = true
@@ -537,6 +614,33 @@ type RouterConfig struct {
 	// non-host tenant has no dedicated routing record, failing closed with
 	// ErrNotFound instead.
 	RequireDedicated bool
+	// RouteCache optionally caches encrypted routing metadata (EncryptedDSN
+	// ciphertext ONLY, never plaintext DSN) and negative shared-DB lookups.
+	RouteCache kcache.Store
+	// RouteCacheTTL sets the TTL for positive routing entries (default 60s).
+	RouteCacheTTL time.Duration
+	// RouteNegativeTTL sets the TTL for negative shared-DB entries (default 10s).
+	RouteNegativeTTL time.Duration
+}
+
+const (
+	defaultRouteCacheTTL    = 60 * time.Second
+	defaultRouteNegativeTTL = 10 * time.Second
+)
+
+// cachedRouteRecord explicitly serializes EncryptedDSN (ciphertext only; NEVER
+// plaintext DSN) while Record.EncryptedDSN remains json:"-" for public APIs.
+type cachedRouteRecord struct {
+	Found        bool          `json:"f"`
+	TenantID     string        `json:"tenant_id,omitempty"`
+	Driver       dbport.Engine `json:"driver,omitempty"`
+	EncryptedDSN string        `json:"encrypted_dsn,omitempty"`
+	State        State         `json:"state,omitempty"`
+	UpdatedAt    time.Time     `json:"updated_at,omitempty"`
+}
+
+func routeCacheKey(tenantID string) (kcache.Key, error) {
+	return kcache.HostKey("tenantdb", "route", tenantID)
 }
 
 // TenantResourceRouter routes each root UOW to either the shared default
@@ -551,6 +655,9 @@ type TenantResourceRouter struct {
 	cache            *PoolCache
 	clock            clock.Clock
 	requireDedicated bool
+	routeCache       kcache.Store
+	routeTTL         time.Duration
+	routeNegTTL      time.Duration
 }
 
 func (r *TenantResourceRouter) now() time.Time { return clock.Effective(r.clock).Now().UTC() }
@@ -570,6 +677,12 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 	if strings.TrimSpace(cfg.DefaultDSN) != "" && driver == "" {
 		return nil, fmt.Errorf("%w: DefaultDriver required when DefaultDSN is set without DefaultResource", ErrInvalid)
 	}
+	if cfg.RouteCacheTTL <= 0 {
+		cfg.RouteCacheTTL = defaultRouteCacheTTL
+	}
+	if cfg.RouteNegativeTTL <= 0 {
+		cfg.RouteNegativeTTL = defaultRouteNegativeTTL
+	}
 	return &TenantResourceRouter{
 		defaultRes:       cfg.DefaultResource,
 		defaultDriver:    driver,
@@ -579,8 +692,75 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 		cache:            cfg.Cache,
 		clock:            clock.Effective(cfg.Clock),
 		requireDedicated: cfg.RequireDedicated,
+		routeCache:       kcache.Effective(cfg.RouteCache),
+		routeTTL:         cfg.RouteCacheTTL,
+		routeNegTTL:      cfg.RouteNegativeTTL,
 	}, nil
 }
+
+func (r *TenantResourceRouter) invalidateRouteAfterCommit(ctx context.Context, tenantID string) {
+	_ = uow.AfterCommit(ctx, func(hctx context.Context) error {
+		r.cache.EvictTenant(tenantID)
+		if kcache.BackendOf(r.routeCache) == "nop" {
+			return nil
+		}
+		if rk, err := routeCacheKey(tenantID); err == nil {
+			if derr := r.routeCache.Delete(hctx, rk); derr != nil {
+				slog.WarnContext(hctx, "tenantdb route cache invalidation failed", "error", derr)
+				return derr
+			}
+		}
+		return nil
+	})
+}
+
+func (r *TenantResourceRouter) getRouteCached(ctx context.Context, tenantID string) (Record, bool, error) {
+	if kcache.BackendOf(r.routeCache) == "nop" || uow.InWriteTransaction(ctx) {
+		return r.store.Get(ctx, tenantID)
+	}
+	rk, err := routeCacheKey(tenantID)
+	if err != nil {
+		return r.store.Get(ctx, tenantID)
+	}
+	typed, err := kcache.NewTyped[cachedRouteRecord](r.routeCache)
+	if err != nil {
+		return r.store.Get(ctx, tenantID)
+	}
+	if entry, hit, gerr := typed.Get(ctx, rk); gerr == nil && hit {
+		if !entry.Found {
+			return Record{}, false, nil
+		}
+		return Record{
+			TenantID:     entry.Value_TenantID(),
+			Driver:       entry.Driver,
+			EncryptedDSN: entry.EncryptedDSN,
+			State:        entry.State,
+			UpdatedAt:    entry.UpdatedAt,
+		}, true, nil
+	} else if gerr != nil {
+		slog.WarnContext(ctx, "tenantdb route cache read degraded", "error", gerr)
+	}
+	rec, found, err := r.store.Get(ctx, tenantID)
+	if err != nil {
+		return Record{}, false, err
+	}
+	ttl := r.routeNegTTL
+	entry := cachedRouteRecord{Found: found}
+	if found {
+		ttl = r.routeTTL
+		entry.TenantID = rec.TenantID
+		entry.Driver = rec.Driver
+		entry.EncryptedDSN = rec.EncryptedDSN
+		entry.State = rec.State
+		entry.UpdatedAt = rec.UpdatedAt
+	}
+	if serr := typed.Set(ctx, rk, entry, ttl); serr != nil {
+		slog.WarnContext(ctx, "tenantdb route cache write skipped", "error", serr)
+	}
+	return rec, found, nil
+}
+
+func (c cachedRouteRecord) Value_TenantID() string { return c.TenantID }
 
 func dsnAAD(tenantID string, driver dbport.Engine) []byte {
 	return []byte("tenantdb:" + tenantID + ":" + string(driver))
@@ -622,7 +802,7 @@ func (r *TenantResourceRouter) SetTenantDatabase(ctx context.Context, tenantID s
 	if err := r.store.Upsert(ctx, rec); err != nil {
 		return Record{}, err
 	}
-	r.cache.EvictTenant(tid)
+	r.invalidateRouteAfterCommit(ctx, tid)
 	return rec, nil
 }
 
@@ -639,7 +819,7 @@ func (r *TenantResourceRouter) RemoveTenantDatabase(ctx context.Context, tenantI
 	if err := r.store.Delete(ctx, tid); err != nil {
 		return err
 	}
-	r.cache.EvictTenant(tid)
+	r.invalidateRouteAfterCommit(ctx, tid)
 	return nil
 }
 
@@ -660,7 +840,7 @@ func (r *TenantResourceRouter) Resolve(ctx context.Context) (uow.Resource, error
 		}
 		return r.defaultRes, nil
 	}
-	rec, found, err := r.store.Get(ctx, tid)
+	rec, found, err := r.getRouteCached(ctx, tid)
 	if err != nil {
 		return nil, err
 	}
@@ -676,11 +856,14 @@ func (r *TenantResourceRouter) Resolve(ctx context.Context) (uow.Resource, error
 	if rec.State != StateActive {
 		return nil, fmt.Errorf("%w: tenant %q database is %s", ErrTenantDisabled, tid, rec.State)
 	}
-	plainDSN, err := r.encryptor.Decrypt(ctx, PurposeDSNEncryption, []byte(rec.EncryptedDSN), dsnAAD(tid, rec.Driver))
-	if err != nil {
-		return nil, err
-	}
-	handle, err := r.cache.Acquire(ctx, tid, rec.Driver, string(plainDSN))
+	encHash := sha256Hex(rec.EncryptedDSN)
+	handle, err := r.cache.acquireWithEncryptedDSN(ctx, tid, rec.Driver, encHash, func() (string, error) {
+		plainDSN, derr := r.encryptor.Decrypt(ctx, PurposeDSNEncryption, []byte(rec.EncryptedDSN), dsnAAD(tid, rec.Driver))
+		if derr != nil {
+			return "", derr
+		}
+		return string(plainDSN), nil
+	})
 	if err != nil {
 		return nil, err
 	}

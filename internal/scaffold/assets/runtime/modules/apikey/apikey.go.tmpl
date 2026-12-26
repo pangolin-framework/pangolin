@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
@@ -409,6 +410,13 @@ type Config struct {
 	OnRevoked func(ctx context.Context, target scope.ScopeRef, keyID string)
 	// OnExpiring is called by NotifyExpiring for each key nearing expiration.
 	OnExpiring func(ctx context.Context, key APIKey) error
+	// Cache optionally injects a shared kernel/cache.Store (default Nop).
+	Cache kcache.Store
+	// CacheTTL sets the TTL for cached API key metadata (default 30s).
+	CacheTTL time.Duration
+	// LastUsedTouchInterval throttles TouchLastUsed DB writes in Verify
+	// (default 30s; negative disables throttling and writes on every Verify).
+	LastUsedTouchInterval time.Duration
 }
 
 // Service manages API Key issuance, bounded permissions, zero-downtime
@@ -452,6 +460,13 @@ func NewService(cfg Config) (*Service, error) {
 		cfg.DefaultSecretLength = DefaultSecretLength
 	} else if err := ValidateSecretLength(cfg.DefaultSecretLength); err != nil {
 		return nil, err
+	}
+	cfg.Cache = kcache.Effective(cfg.Cache)
+	if cfg.CacheTTL <= 0 {
+		cfg.CacheTTL = defaultAPIKeyCacheTTL
+	}
+	if cfg.LastUsedTouchInterval == 0 {
+		cfg.LastUsedTouchInterval = defaultLastUsedTouchWindow
 	}
 	cfg.Clock = clock.Effective(cfg.Clock)
 	return &Service{cfg: cfg}, nil
@@ -610,6 +625,7 @@ func (s *Service) Create(ctx context.Context, authz policy.Authorizer, req Creat
 	if err := s.cfg.Store.Create(ctx, key); err != nil {
 		return IssuedKey{}, err
 	}
+	s.invalidateKey(ctx, key.Scope, key.ID, key.SecretHash)
 	return IssuedKey{Key: key, Secret: rawSecret}, nil
 }
 
@@ -688,6 +704,7 @@ func (s *Service) Rotate(ctx context.Context, authz policy.Authorizer, keyID str
 	if err != nil {
 		return IssuedKey{}, err
 	}
+	s.invalidateKey(ctx, b.Ref, keyID, existing.SecretHash, existing.PrevSecretHash, updated.SecretHash, updated.PrevSecretHash)
 	return IssuedKey{Key: updated, Secret: rawSecret}, nil
 }
 
@@ -710,9 +727,16 @@ func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer,
 		return ErrInvalid
 	}
 	b, _ := scope.Current(ctx)
+	var oldHashes []string
+	if s.cacheActive() {
+		if existing, gerr := s.cfg.Store.Get(ctx, b.Ref, keyID); gerr == nil {
+			oldHashes = append(oldHashes, existing.SecretHash, existing.PrevSecretHash)
+		}
+	}
 	if err := s.cfg.Store.RevokeWithReason(ctx, b.Ref, keyID, strings.TrimSpace(reason), s.now()); err != nil {
 		return err
 	}
+	s.invalidateKey(ctx, b.Ref, keyID, oldHashes...)
 	if s.cfg.OnRevoked != nil {
 		s.cfg.OnRevoked(ctx, b.Ref, keyID)
 	}
@@ -801,7 +825,7 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 		return secid.Result{}, secid.ErrUnauthenticated
 	}
 	hash := HashSecret(cred.Value)
-	k, err := s.cfg.Store.FindBySecretHash(ctx, hash)
+	k, err := s.findBySecretHashCached(ctx, hash)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return secid.Result{}, secid.ErrUnauthenticated
@@ -838,7 +862,11 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 	}
-	_ = s.cfg.Store.TouchLastUsed(ctx, k.Scope, k.ID, now)
+	if s.cfg.LastUsedTouchInterval < 0 || k.LastUsedAt == nil || !now.Before(k.LastUsedAt.Add(s.cfg.LastUsedTouchInterval)) {
+		if err := s.cfg.Store.TouchLastUsed(ctx, k.Scope, k.ID, now); err == nil {
+			s.invalidateKey(ctx, k.Scope, k.ID, k.SecretHash, k.PrevSecretHash)
+		}
+	}
 	result := secid.Result{
 		Status:     secid.StatusAuthenticated,
 		Principal:  k.PrincipalRef(),
@@ -910,7 +938,7 @@ func (s *Service) checkDelegated(ctx context.Context, creator scope.PrincipalRef
 	if !s.cfg.CreatorAsPrincipal || !ok || !verified || principal != creator || tenant != keyScope.TenantID || b.Principal != creator || b.Ref.TenantID != keyScope.TenantID {
 		return APIKey{}, scope.ErrDenied
 	}
-	k, err := s.cfg.Store.Get(ctx, keyScope, id)
+	k, err := s.getCached(ctx, keyScope, id)
 	if errors.Is(err, ErrNotFound) {
 		return APIKey{}, scope.ErrDenied
 	}
@@ -950,7 +978,7 @@ func (a *keyAuthorizer) Authorize(ctx context.Context, permission string) error 
 		if ks, hasKS := secid.KeyScope(ctx); hasKS && ks.BoundScope.TenantID == b.Ref.TenantID {
 			lookupScope = ks.BoundScope
 		}
-		k, err := a.svc.cfg.Store.Get(ctx, lookupScope, keyID)
+		k, err := a.svc.getCached(ctx, lookupScope, keyID)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return scope.ErrDenied
@@ -1063,7 +1091,7 @@ func (s *Service) CurrentKey(ctx context.Context) (APIKey, error) {
 	if !isKey {
 		return APIKey{}, scope.ErrDenied
 	}
-	k, err := s.cfg.Store.Get(ctx, b.Ref, keyID)
+	k, err := s.getCached(ctx, b.Ref, keyID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return APIKey{}, scope.ErrDenied
@@ -1160,7 +1188,7 @@ func (s *Service) Revalidate(ctx context.Context, req RevalidateRequest) (Revali
 		}
 		k, err = s.cfg.Store.GetForShare(ctx, req.Target, req.KeyID)
 	} else {
-		k, err = s.cfg.Store.Get(ctx, req.Target, req.KeyID)
+		k, err = s.getCached(ctx, req.Target, req.KeyID)
 	}
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {

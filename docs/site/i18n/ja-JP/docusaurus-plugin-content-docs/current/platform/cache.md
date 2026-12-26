@@ -100,6 +100,18 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 ログイン Challenge、Device Registration、Nonce リプレイ防止、スロットリングカウンタは共通インターフェース `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`）を利用し、単一ノードでは `cache.NewMemoryEphemeral`、複数ノードでは `platform/cache/redis` の Lua バックエンドを同一契約で切り替えられます（詳細は **[Redis アダプタ](redis-adapter.md)** を参照）。
 
+---
+
+## 7. 統一キャッシュポートと Host DI 注入（`kernel/cache`、v0.11.0 開発中）
+
+`v0.11.0` ではフレームワーク全体で共有する内部依存ゼロの統一キャッシュポート `kernel/cache` を追加し、`kernel/clock` と同様に Host DI コンテナから標準注入します：
+
+- **衝突しないパーティションキー**：`kernel/cache.NewKey` と `HostKey` は排他的なマーカー（`:t:`／`:h:`）を用い、コロンをエスケープし、ワイルドカード `*` を拒否します。
+- **Host 組み立てと起動時フェイルクローズ**：`kernel/runtime` は既定で上限付き単一ノードの `kernel/cache.Memory` シングルトンを登録します。`app.WithCache(store)` と `app.WithCacheOptions(opts)` で差し替え可能で、`cache.require_distributed=true` を有効にすると、バックエンドが `memory` または `nop` のままでは `StartupChecks` 前に起動を拒否します。
+- **UOW 連携ヘルパー**：`persistence/uow` は `InWriteTransaction`、`AfterCommit`、`CacheReadThrough`、`CacheInvalidateAfterCommit` を提供します。`ReadWrite` UOW 内ではキャッシュの読み書きをバイパスし、無効化はコミット後のみ実行し、`uow.Detach` はリクエスト単位のメモを消去します。
+- **Scoped ブリッジ**：`platform/cache.NewScoped(store, appName, appVersion)` は注入された `kernel/cache.Store`（例：`platform/cache/redis.KernelCache`）を完全な Tenant／Scope キー自動付与の `platform/cache.Store` へ変換します。
+- **外部キャッシュへの機密非保存**：`security/keyring`（非機密バージョンスタンプのみ）、`modules/identity`（マスク済みスナップショット）、`platform/settings`（暗号文のまま保持）、`persistence/tenantdb`（`EncryptedDSN` のみ）はいずれも平文の機密情報を外部キャッシュへ保存せず、ホットパスは O(1) バージョンスタンプ／Epoch 無効化を採用しています。
+
 ## 次のステップ
 
 - **[分散ロック（platform/lock）](distributed-locks-and-redis.md)**：`Locker`・`Lease`・Fencing Token・PostgreSQL Advisory Lock の実装を学びます。

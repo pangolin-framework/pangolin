@@ -100,6 +100,18 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 登入 Challenge、Device Registration、Nonce 重放防護與節流計數共用 `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`），單機使用 `cache.NewMemoryEphemeral`，多實例使用 `platform/cache/redis` 的 Lua 原子後端（見 **[Redis Adapter](redis-adapter.md)**）。
 
+---
+
+## 7. 統一快取抽象與 Host DI 注入（`kernel/cache`，v0.11.0 開發中）
+
+`v0.11.0` 新增零內部依賴的 `kernel/cache` 作為全框架統一的快取 Port，並比照 `kernel/clock` 由 Host 透過 DI 內建注入：
+
+- **鍵結構與防碰撞**：`kernel/cache.NewKey` 與 `HostKey` 使用互斥分區標記（`:t:`／`:h:`），並轉義 `:` 與拒絕萬用字元 `*`。
+- **Host 組裝與啟動防呆**：`kernel/runtime` 預設註冊單機有界 `kernel/cache.Memory` Singleton；可透過 `app.WithCache(store)` 與 `app.WithCacheOptions(opts)` 覆蓋，並於多實例環境設定 `cache.require_distributed=true`（啟動前若後端仍為 `memory` 或 `nop`，立即 fail-closed 拒絕啟動）。
+- **UOW 交易感知輔助**：`persistence/uow` 提供 `InWriteTransaction`、`AfterCommit`、`CacheReadThrough` 與 `CacheInvalidateAfterCommit`；處於 `ReadWrite` UOW 時繞過快取讀寫，失效一律延後至 Commit 成功後執行，`uow.Detach` 同步清除請求級 Memo。
+- **橋接 Scoped Cache**：`platform/cache.NewScoped(store, appName, appVersion)` 可將注入的 `kernel/cache.Store`（例如 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`。
+- **外部快取零密鑰原則**：`security/keyring`（僅存非機密版本戳）、`modules/identity`（脫敏快照）、`platform/settings`（密文維持密文）與 `persistence/tenantdb`（僅存 `EncryptedDSN` 密文）皆不將明文機密寫入外部快取；熱路徑全面採用 O(1) 版本戳／Epoch 失效。
+
 ## 下一步
 
 - **[分散式鎖（platform/lock）](distributed-locks-and-redis.md)**：學習 `Locker`、`Lease`、Fencing Token 與 PostgreSQL Advisory Lock 實作。

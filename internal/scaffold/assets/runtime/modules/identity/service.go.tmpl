@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
 	"github.com/pangolin-framework/pangolin/security/authn"
@@ -50,6 +51,11 @@ type Config struct {
 	Permissions        *PermissionCodes
 	PasswordParams     PasswordParams
 	Clock              clock.Clock
+	// Cache optionally injects a shared kernel/cache.Store for redacted
+	// Account/Session authentication snapshots (default Nop).
+	Cache kcache.Store
+	// CacheTTL sets the TTL for cached identity snapshots (default 30s).
+	CacheTTL           time.Duration
 	ImpersonationAudit func(ctx context.Context, actor, target scope.PrincipalRef, tenantID, reason string) error
 	// OnSessionRevoked is an optional hook (for example to disconnect live realtime sessions).
 	OnSessionRevoked func(ctx context.Context, tenantID, accountID, sessionID string)
@@ -140,6 +146,10 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.SessionTouchInterval <= 0 {
 		cfg.SessionTouchInterval = 30 * time.Second
 	}
+	cfg.Cache = kcache.Effective(cfg.Cache)
+	if cfg.CacheTTL <= 0 {
+		cfg.CacheTTL = defaultIdentityCacheTTL
+	}
 	cfg.Clock = clock.Effective(cfg.Clock)
 	cfg.PasswordParams = cfg.PasswordParams.normalized()
 	dummyPW := "pangolin-dummy-timing-guard"
@@ -225,9 +235,14 @@ func (s *Service) isSessionIdleExpired(sess Session, now time.Time, idleTimeout 
 	return idleTimeout > 0 && !now.Before(sess.LastSeenAt.Add(idleTimeout))
 }
 
-func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.Time) {
+func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.Time, tokenHash string) {
 	if !now.Before(sess.LastSeenAt.Add(s.cfg.SessionTouchInterval)) {
-		_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
+		if err := s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now); err == nil {
+			if tokenHash == "" {
+				tokenHash = sess.TokenHash
+			}
+			s.invalidateSession(ctx, sess.TenantID, sess.ID, tokenHash)
+		}
 	}
 }
 
@@ -255,7 +270,7 @@ func (s *Service) uniquenessScope(tenantID string) string {
 // checkTokenAccountStatus runs on every verified Access JWT so account suspension,
 // password changes, actor suspension, and session revocations take effect immediately.
 func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.TokenClaims) error {
-	acc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Subject)
+	acc, err := s.getAccountCached(ctx, claims.TenantID, claims.Subject)
 	if err != nil || acc.State != StateActive {
 		return ErrAccountSuspended
 	}
@@ -266,7 +281,7 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 			return ErrAccountSuspended
 		}
 		if claims.Actor.Kind == secid.PrincipalUser {
-			actorAcc, err := s.cfg.Store.GetAccount(ctx, claims.TenantID, claims.Actor.ID)
+			actorAcc, err := s.getAccountCached(ctx, claims.TenantID, claims.Actor.ID)
 			if err != nil || actorAcc.State != StateActive {
 				return ErrAccountSuspended
 			}
@@ -282,7 +297,7 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 		return ErrSessionRevoked
 	}
 	now := s.now()
-	sess, err := s.cfg.Store.GetSession(ctx, claims.TenantID, claims.SessionID)
+	sess, err := s.getSessionCached(ctx, claims.TenantID, claims.SessionID)
 	if err != nil || sess.AccountID != claims.Subject || sess.Revoked || !sess.ExpiresAt.After(now) {
 		return ErrSessionRevoked
 	}
@@ -300,7 +315,7 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.maybeTouchSession(ctx, sess, now)
+	s.maybeTouchSession(ctx, sess, now, "")
 	return nil
 }
 
@@ -359,7 +374,8 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 		return Session{}, Account{}, err
 	}
 	now := s.now()
-	sess, err := s.cfg.Store.GetSessionByTokenHash(ctx, hashOpaqueToken(sessionToken))
+	tokenHash := hashOpaqueToken(sessionToken)
+	sess, err := s.getSessionByHashCached(ctx, tokenHash)
 	if err != nil || sess.Revoked || sess.TenantID == "" || sess.AccountID == "" || !sess.ExpiresAt.After(now) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
@@ -367,7 +383,7 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
-	acc, err := s.cfg.Store.GetAccount(ctx, sess.TenantID, sess.AccountID)
+	acc, err := s.getAccountCached(ctx, sess.TenantID, sess.AccountID)
 	if err != nil || acc.State != StateActive || acc.ID != sess.AccountID || acc.TenantID != sess.TenantID {
 		return Session{}, Account{}, ErrAccountSuspended
 	}
@@ -377,7 +393,7 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if err := ctx.Err(); err != nil {
 		return Session{}, Account{}, err
 	}
-	s.maybeTouchSession(ctx, sess, now)
+	s.maybeTouchSession(ctx, sess, now, tokenHash)
 	return sess, acc, nil
 }
 
@@ -457,6 +473,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (Account, e
 	if err := s.cfg.Store.CreateAccount(ctx, acc, s.uniquenessScope(acc.TenantID)); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, acc.TenantID, acc.ID)
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "account.registered", req.ClientIP, string(state))
 	return acc, nil
 }
@@ -675,8 +692,15 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	now := s.now()
 	if rt.UsedAt != nil {
 		// Replay attack detected: revoke the entire family + session!
+		var tokenHash string
+		if s.cacheActive() {
+			if sess, gerr := s.cfg.Store.GetSession(ctx, rt.TenantID, rt.SessionID); gerr == nil {
+				tokenHash = sess.TokenHash
+			}
+		}
 		famErr := s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
 		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
+		s.invalidateSession(ctx, rt.TenantID, rt.SessionID, tokenHash)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
 		if s.cfg.OnSessionRevoked != nil {
 			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
@@ -735,6 +759,7 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		// Concurrent replay race: revoke entire family + session.
 		famErr := s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
 		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
+		s.invalidateSession(ctx, rt.TenantID, rt.SessionID, sess.TokenHash)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
 		if s.cfg.OnSessionRevoked != nil {
 			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
@@ -762,7 +787,9 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	if err != nil {
 		return AuthTokens{}, err
 	}
-	_ = s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now)
+	if err := s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now); err == nil {
+		s.invalidateSession(ctx, sess.TenantID, sess.ID, sess.TokenHash)
+	}
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "refresh.rotated", clientIP, rt.FamilyID)
 	return AuthTokens{
 		Account:      acc,
@@ -805,6 +832,16 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, keepSessionID); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
+	if keepSessionID != "" {
+		var keepTokenHash string
+		if s.cacheActive() {
+			if sess, gerr := s.cfg.Store.GetSession(ctx, tenantID, keepSessionID); gerr == nil {
+				keepTokenHash = sess.TokenHash
+			}
+		}
+		s.invalidateSession(ctx, tenantID, keepSessionID, keepTokenHash)
+	}
 	s.recordEvent(ctx, tenantID, accountID, "password.changed", clientIP, "")
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
@@ -846,6 +883,7 @@ func (s *Service) UpdateProfile(ctx context.Context, tenantID, accountID, displa
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	s.recordEvent(ctx, tenantID, accountID, "account.updated", "", "")
 	return updated, nil
 }
@@ -885,6 +923,7 @@ func (s *Service) DeleteAccount(ctx context.Context, authz policy.Authorizer, ac
 	if err := s.cfg.Store.DeleteAccount(ctx, b.Ref.TenantID, accountID); err != nil {
 		return err
 	}
+	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.deleted", "", b.Principal.ID)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
@@ -934,6 +973,7 @@ func (s *Service) ResetPasswordSystem(ctx context.Context, tenantID, accountID, 
 	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, ""); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	s.recordEvent(ctx, tenantID, accountID, "password.reset", "", "")
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
@@ -958,6 +998,7 @@ func (s *Service) ApproveAccount(ctx context.Context, authz policy.Authorizer, a
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.approved", "", b.Principal.ID)
 	return updated, nil
 }
@@ -979,6 +1020,7 @@ func (s *Service) RejectAccount(ctx context.Context, authz policy.Authorizer, ac
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.rejected", "", reason)
 	return updated, nil
 }
@@ -1007,6 +1049,7 @@ func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, a
 	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, b.Ref.TenantID, accountID, ""); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.suspended", "", reason)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
@@ -1031,6 +1074,7 @@ func (s *Service) ActivateAccount(ctx context.Context, authz policy.Authorizer, 
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.activated", "", b.Principal.ID)
 	return updated, nil
 }
@@ -1061,7 +1105,7 @@ func (s *Service) CheckAccountActive(ctx context.Context, tenantID, accountID st
 	if tenantID == "" || strings.TrimSpace(tenantID) != tenantID || accountID == "" || strings.TrimSpace(accountID) != accountID {
 		return errors.Join(scope.ErrDenied, ErrInvalid)
 	}
-	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	acc, err := s.getAccountCached(ctx, tenantID, accountID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return errors.Join(scope.ErrDenied, err)
@@ -1098,6 +1142,7 @@ func (s *Service) RevokeSession(ctx context.Context, tenantID, accountID, sessio
 	if err := s.cfg.Store.RevokeSession(ctx, tenantID, sessionID); err != nil {
 		return err
 	}
+	s.invalidateSession(ctx, tenantID, sessionID, sess.TokenHash)
 	s.recordEvent(ctx, tenantID, accountID, "session.revoked", "", sessionID)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, sessionID)
@@ -1158,6 +1203,7 @@ func (s *Service) ConfirmTOTP(ctx context.Context, tenantID, accountID, code str
 	if err := s.cfg.Store.EnableTOTP(ctx, tenantID, accountID, step, hashes, s.now()); err != nil {
 		return nil, err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	s.recordEvent(ctx, tenantID, accountID, "totp.enrolled", "", "")
 	return plainCodes, nil
 }
@@ -1175,6 +1221,7 @@ func (s *Service) DisableTOTP(ctx context.Context, tenantID, accountID, password
 	if err := s.cfg.Store.DisableTOTP(ctx, tenantID, accountID, s.now()); err != nil {
 		return err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	s.recordEvent(ctx, tenantID, accountID, "totp.disabled", "", "")
 	return nil
 }
@@ -1275,6 +1322,7 @@ func (s *Service) CreateExternalAccountWithOptions(ctx context.Context, req Exte
 	if err := s.cfg.Store.CreateAccount(ctx, acc, s.uniquenessScope(acc.TenantID)); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, acc.TenantID, acc.ID)
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "account.external_registered", "", string(state))
 	return acc, nil
 }

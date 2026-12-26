@@ -1,0 +1,120 @@
+package cache
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// ErrInvalid indicates an invalid cache key, option, TTL, store, or codec.
+var ErrInvalid = errors.New("CACHE_INVALID")
+
+const hostPartition = "host"
+
+// Key is a comparable, structured cache key immune to delimiter injection.
+// Host-global entries always carry Partition == "host" and are encoded with a
+// disjoint ":h:" marker so tenant partitions (":t:") can never collide with them.
+type Key struct {
+	Namespace string
+	Partition string
+	Kind      string
+	ID        string
+}
+
+func validateSegment(s string) error {
+	if s == "" || strings.TrimSpace(s) != s {
+		return ErrInvalid
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f || b == '*' {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+// escapeSegment applies url.PathEscape (which escapes %, /, spaces, etc.) and
+// additionally escapes ':' (which url.PathEscape leaves unescaped), producing
+// an injective encoding free of ':', '/', and '*'.
+func escapeSegment(s string) string {
+	return strings.ReplaceAll(url.PathEscape(s), ":", "%3A")
+}
+
+func buildKey(namespace, partition, kind string, parts []string, isHost bool) (Key, error) {
+	if err := validateSegment(namespace); err != nil {
+		return Key{}, fmt.Errorf("%w: namespace", err)
+	}
+	if err := validateSegment(kind); err != nil {
+		return Key{}, fmt.Errorf("%w: kind", err)
+	}
+	if !isHost {
+		if err := validateSegment(partition); err != nil {
+			return Key{}, fmt.Errorf("%w: partition", err)
+		}
+		if partition == hostPartition {
+			return Key{}, fmt.Errorf("%w: partition %q is reserved for HostKey", ErrInvalid, hostPartition)
+		}
+	}
+	if len(parts) == 0 {
+		return Key{}, fmt.Errorf("%w: at least one id part required", ErrInvalid)
+	}
+	escaped := make([]string, len(parts))
+	for i, p := range parts {
+		if err := validateSegment(p); err != nil {
+			return Key{}, fmt.Errorf("%w: id part %d", err, i)
+		}
+		escaped[i] = escapeSegment(p)
+	}
+	return Key{
+		Namespace: namespace,
+		Partition: partition,
+		Kind:      kind,
+		ID:        strings.Join(escaped, "/"),
+	}, nil
+}
+
+// NewKey creates a tenant-partitioned structured cache key. The partition
+// "host" is reserved for HostKey so tenant IDs can never collide with global keys.
+func NewKey(namespace, partition, kind string, parts ...string) (Key, error) {
+	return buildKey(namespace, partition, kind, parts, false)
+}
+
+// HostKey creates an explicit host-global structured cache key disjoint from
+// all tenant-partitioned keys.
+func HostKey(namespace, kind string, parts ...string) (Key, error) {
+	return buildKey(namespace, hostPartition, kind, parts, true)
+}
+
+// Encode serializes k into a backend-safe, collision-free string key using
+// optional prefix and disjoint ":h:" (host) vs ":t:" (tenant) markers.
+func Encode(prefix string, k Key) (string, error) {
+	if prefix != "" {
+		if err := validateSegment(prefix); err != nil {
+			return "", fmt.Errorf("%w: prefix", err)
+		}
+	}
+	if err := validateSegment(k.Namespace); err != nil {
+		return "", fmt.Errorf("%w: namespace", err)
+	}
+	if err := validateSegment(k.Partition); err != nil {
+		return "", fmt.Errorf("%w: partition", err)
+	}
+	if err := validateSegment(k.Kind); err != nil {
+		return "", fmt.Errorf("%w: kind", err)
+	}
+	if err := validateSegment(k.ID); err != nil {
+		return "", fmt.Errorf("%w: id", err)
+	}
+	var body string
+	if k.Partition == hostPartition {
+		body = escapeSegment(k.Namespace) + ":h:" + escapeSegment(k.Kind) + ":" + k.ID
+	} else {
+		body = escapeSegment(k.Namespace) + ":t:" + escapeSegment(k.Partition) + ":" + escapeSegment(k.Kind) + ":" + k.ID
+	}
+	if prefix != "" {
+		return escapeSegment(prefix) + ":" + body, nil
+	}
+	return body, nil
+}

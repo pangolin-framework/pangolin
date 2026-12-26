@@ -100,6 +100,18 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 Login challenges, device registrations, replay nonces, and window counters share `cache.EphemeralStore` (`SetNX`, `GetAndDelete`, `CompareAndSwap`, `IncrementWindow`) with identical Memory (`cache.NewMemoryEphemeral`) and Redis Lua (`platform/cache/redis`) implementations. See **[Redis Adapter](redis-adapter.md)** for multi-instance deployment.
 
+---
+
+## 7. Unified Cache Port & Host DI Injection (`kernel/cache`, v0.11.0-dev)
+
+`v0.11.0` introduces `kernel/cache` as the zero-internal-dependency unified cache port injected by the Host DI container (following the same pattern as `kernel/clock`):
+
+- **Collision-free partitioned keys**: `kernel/cache.NewKey` and `HostKey` emit disjoint partition markers (`:t:` / `:h:`), escape colons, and reject wildcard `*` characters.
+- **Host assembly & fail-closed startup guard**: `kernel/runtime` registers a bounded single-node `kernel/cache.Memory` singleton by default; override it via `app.WithCache(store)` and `app.WithCacheOptions(opts)`. Setting `cache.require_distributed=true` rejects startup before `StartupChecks` if the active backend is still `memory` or `nop`.
+- **UOW-aware helpers**: `persistence/uow` provides `InWriteTransaction`, `AfterCommit`, `CacheReadThrough`, and `CacheInvalidateAfterCommit`. Reads and writes bypass cache inside `ReadWrite` transactions, invalidations run only after commit, and `uow.Detach` clears per-request memoization.
+- **Scoped bridge**: `platform/cache.NewScoped(store, appName, appVersion)` adapts an injected `kernel/cache.Store` (such as `platform/cache/redis.KernelCache`) into an auto-scoped `platform/cache.Store`.
+- **Zero secrets in external cache**: `security/keyring` (version stamps only), `modules/identity` (redacted snapshots), `platform/settings` (ciphertext only), and `persistence/tenantdb` (encrypted DSN only) never expose plaintext secrets to shared caches; hot paths use O(1) version-stamp and epoch invalidation.
+
 ## Next Steps
 
 - **[Distributed Locks (`platform/lock`)](distributed-locks-and-redis.md)**: Learn `Locker`, `Lease`, fencing tokens, and PostgreSQL advisory locks.

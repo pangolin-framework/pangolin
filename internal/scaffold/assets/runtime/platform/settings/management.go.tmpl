@@ -231,6 +231,7 @@ func (s *Service) HandleChange(ctx context.Context, ch Change) error {
 	if _, ok := scope.Current(ctx); ok {
 		err = s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: ch.Key, Private: true})
 	}
+	err = errors.Join(err, s.invalidateDistCache(ctx))
 	s.notifyReload(ctx, ch)
 	return err
 }
@@ -693,7 +694,7 @@ func (s *Service) putLayerInternal(ctx context.Context, layer Layer, key string,
 	}
 	version, err := w.Put(ctx, layer, key, toStore)
 	if version > 0 {
-		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}))
+		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}), s.invalidateDistCache(ctx))
 		s.notifyReload(ctx, Change{Layer: layer, Key: key, Version: version})
 	}
 	return version, err
@@ -797,7 +798,7 @@ func (s *Service) DeleteLayer(ctx context.Context, a policy.Authorizer, layerNam
 	}
 	version, err := del.Delete(ctx, layer, key)
 	if version > 0 {
-		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}))
+		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}), s.invalidateDistCache(ctx))
 		s.notifyReload(ctx, Change{Layer: layer, Key: key, Version: version})
 	}
 	return version, err

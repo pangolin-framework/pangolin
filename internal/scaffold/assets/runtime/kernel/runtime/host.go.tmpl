@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -155,6 +156,13 @@ func (h *host) Start(ctx context.Context, modules []module.Module) (err error) {
 	if err = di.ProvideUIDGenerator(providers, h.options.UID, nil); err != nil {
 		return err
 	}
+	resolvedCacheOpts := cache.DefaultOptions()
+	if err = di.ProvideCacheOptions(providers, &resolvedCacheOpts); err != nil {
+		return err
+	}
+	if err = di.ProvideCache(providers, h.options.Cache, &resolvedCacheOpts); err != nil {
+		return err
+	}
 	b := &builder{Builder: providers, defaults: map[string]string{}}
 	for _, phase := range []struct {
 		name string
@@ -179,8 +187,14 @@ func (h *host) Start(ctx context.Context, modules []module.Module) (err error) {
 	if h.reader, err = config.NewLoader(config.StartupRules()).Load(h.mergeDefaults(sources, b.defaults)); err != nil {
 		return err
 	}
+	if resolvedCacheOpts, err = resolveCacheOptions(h.options.CacheOptions, h.reader); err != nil {
+		return err
+	}
 	h.container, err = providers.Seal(ctx)
 	if err != nil {
+		return err
+	}
+	if err = checkCacheBackend(ctx, h.container, resolvedCacheOpts); err != nil {
 		return err
 	}
 	if err = h.runStartupChecks(ctx); err != nil {
