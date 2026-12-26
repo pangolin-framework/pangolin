@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -11,11 +12,19 @@ import (
 	"testing"
 	"time"
 
+	evdb "github.com/pangolin-framework/pangolin/events/database"
+	"github.com/pangolin-framework/pangolin/events/distributed"
+	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/webhook"
+	webhookdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/scopecatalog"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/platform/features"
+	"github.com/pangolin-framework/pangolin/platform/jobs"
+	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
 	"github.com/pangolin-framework/pangolin/platform/ratelimit"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
@@ -445,12 +454,303 @@ func TestUC_SH_18_ParallelConflictModesAndCeilingIntersection(t *testing.T) {
 }
 
 func TestJRN_SH_01_HarborProjectAndScopedRobotJourney(t *testing.T) {
-	TestUC_SH_06_HarborProjectRobotExactIsolation(t)
-	TestUC_SH_10_HierarchicalFeatureQuotaCeiling(t)
-	TestUC_SH_13_PublicInternalPrivateVisibility(t)
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		migs := []ucharness.MigrationSource{
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.AuditMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+		}
+		if env.Engine == ucharness.Postgres {
+			migs = append(migs, ucharness.ScopeCatalogOpenMigration(env.Engine))
+		}
+		migs = append(migs,
+			ucharness.DeclarativeScopesMigration(env.Engine),
+			ucharness.WebhookMigration(env.Engine),
+			ucharness.FeaturesMigration(env.Engine),
+		)
+		ucharness.Migrate(t, env, migs...)
+		env.Observer.Exec(t,
+			fmt.Sprintf("INSERT INTO %s(tenant_id,principal_kind,principal_id,state,revision) VALUES(%s)",
+				env.Observer.Table("pangolin_security", "tenant_memberships"), env.Dialect.Placeholders(1, 5)),
+			"t-alpha", "user", "alice", "active", 1,
+		)
+		clk := clock.NewFake(time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC))
+		useReg := scope.NewUseCheckerRegistry()
+		ds, err := hierarchy.NewDeclarativeStore(env.AppDB, env.Dialect, clk, useReg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := env.NewUOW()
+		tenRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
+		orgRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "harbor-org"}
+		projPub := scope.ScopeRef{TenantID: "t-alpha", Kind: "harbor.project", ID: "proj-pub"}
+		projPriv := scope.ScopeRef{TenantID: "t-alpha", Kind: "harbor.project", ID: "proj-priv"}
+
+		aliceBase := authUserCtx(t, "t-alpha", "alice")
+		tReg, _ := scope.NewRegistry(secid.Identity, scope.TenantScopeProvider{Identity: secid.Identity})
+		aCtx, _ := tReg.Bind(aliceBase, tenRef)
+		if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+			if _, err := ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: orgRef, Slug: "harbor-org"}); err != nil {
+				return err
+			}
+			if _, err := ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: projPub, Slug: "library", Visibility: hierarchy.VisibilityPublic, Parents: []scope.ParentLink{{Ref: orgRef, EdgeMode: scope.InheritPermissions}}}); err != nil {
+				return err
+			}
+			if _, err := ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: projPriv, Slug: "internal-app", Visibility: hierarchy.VisibilityPrivate, Parents: []scope.ParentLink{{Ref: orgRef, EdgeMode: scope.InheritPermissions}}}); err != nil {
+				return err
+			}
+			return ds.SetMembership(uCtx, projPub, scope.PrincipalRef{Kind: "user", ID: "alice"}, "owner")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
+			Kind: "harbor.project", Parents: []scope.ParentEdge{{ParentKind: "org.organization", Mode: scope.InheritPermissions}},
+			AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+			AuthorizeFunc: func(_ context.Context, snap hierarchy.Snapshot, perm string) error {
+				if snap.Role == hierarchy.DefaultPublicReadRole && perm != "artifacts.pull" {
+					return scope.ErrDenied
+				}
+				return nil
+			},
+		})
+		rb, _ := scope.NewRegistryBuilder(secid.Identity)
+		_ = rb.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: secid.Identity}})
+		_ = rb.RegisterKind(scope.KindRegistration{Kind: "org.organization", Provider: &shHierProv{kind: "org.organization", parents: map[scope.ScopeRef][]scope.ParentLink{orgRef: {{Ref: tenRef}}}}, Parents: []scope.ParentEdge{{ParentKind: "tenant"}}})
+		_ = prov.RegisterWithBuilder(rb)
+		reg, _ := rb.Build()
+
+		// 1. Webhook + audit bound strictly to projPub.
+		whStore, err := webhookdb.NewStore(env.AppDB, env.Dialect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		audRec := audit.NewRecorder(env.Dialect)
+		audRec.Clock = clk
+		pubCtx, err := reg.Bind(aliceBase, projPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Within(pubCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+			if err := whStore.CreateSubscription(uCtx, webhook.Subscription{
+				ID: "wh-jrn-1", TenantID: projPub.TenantID, ScopeKind: projPub.Kind, ScopeID: projPub.ID,
+				TargetURL: "https://hooks.example.com/harbor", Events: []string{"artifact.pushed"},
+				PrimarySecret: "whsec_dGVzdHNlY3JldDEyMzQ1Njc4OTA=", Active: true,
+				CreatedAt: clk.Now(), UpdatedAt: clk.Now(),
+			}); err != nil {
+				return err
+			}
+			return audRec.Record(uCtx, audit.Record{Action: "harbor.webhook.created", Resource: "webhook:wh-jrn-1", Result: "ok", Trace: "jrn-sh-01"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// 2. Hierarchical features quota ceiling: org=100, proj=25 -> effective 25; org tightens to 10 -> effective 10.
+		sp := &shTestSettingsProvider{values: map[string]json.RawMessage{}}
+		ss, _ := settings.New(sp, shTestSettingsCache{}, nil, time.Minute, settings.Definition{Key: "quota.gb", Default: json.RawMessage(`500`), Inherit: true, DisallowUserLayer: true})
+		ss.WithScopeAncestry(reg)
+		fs, _ := features.New(ss, shAllowAllAuthz{}, map[string]features.Definition{"storage": {Setting: "quota.gb", Permission: "artifacts.pull", Kind: features.Quota, Ceiling: true}})
+		sp.Save(settings.Layer{Ref: orgRef}, "quota.gb", json.RawMessage(`100`))
+		sp.Save(settings.Layer{Ref: projPub}, "quota.gb", json.RawMessage(`25`))
+		if v, err := fs.Evaluate(pubCtx, "storage"); err != nil || v.Quota != 25 {
+			t.Fatalf("quota = (%+v, %v), want 25", v, err)
+		}
+		sp.Save(settings.Layer{Ref: orgRef}, "quota.gb", json.RawMessage(`10`))
+		if v, err := fs.Evaluate(pubCtx, "storage"); err != nil || v.Quota != 10 {
+			t.Fatalf("tightened org quota = (%+v, %v), want 10", v, err)
+		}
+		// 3. Project-scoped robot key allows projPub, denies projPriv.
+		rPipe, _ := secid.NewPipeline(shStaticVerifier{
+			kind: secid.APIKeyKind,
+			res: secid.Result{
+				Status: secid.StatusAuthenticated, Principal: scope.PrincipalRef{Kind: secid.PrincipalService, ID: "apikey:rb-pub"},
+				Tenant: "t-alpha", Method: secid.MethodAPIKey,
+				ScopeConstraint: &secid.KeyScopeConstraint{BoundScope: projPub, Policy: secid.ScopePolicyExact},
+			},
+		})
+		rCtx, _ := rPipe.AuthenticateCredential(context.Background(), secid.Credential{Kind: secid.APIKeyKind, Value: "robot-key"})
+		if _, err := reg.Bind(rCtx, projPub); err != nil {
+			t.Fatalf("robot projPub bind failed: %v", err)
+		}
+		if _, err := reg.Bind(rCtx, projPriv); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("robot projPriv bind = %v, want ErrDenied", err)
+		}
+		// 4. Public anonymous read allowed, write denied, private denied.
+		anonBase, _ := secid.WithAnonymous(context.Background(), "t-alpha")
+		anonPub, err := reg.Bind(anonBase, projPub)
+		if err != nil {
+			t.Fatalf("anon public bind failed: %v", err)
+		}
+		if err := reg.Authorize(anonPub, "artifacts.pull"); err != nil {
+			t.Fatalf("anon pull failed: %v", err)
+		}
+		if err := reg.Authorize(anonPub, "artifacts.push"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("anon push = %v, want ErrDenied", err)
+		}
+		if _, err := reg.Bind(anonBase, projPriv); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("anon private bind = %v, want ErrDenied", err)
+		}
+		// 5. Independent Observer checks webhook + audit persistence strictly under projPub.
+		if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_webhook", "subscriptions"),
+			fmt.Sprintf("tenant_id = %s AND scope_kind = %s AND scope_id = %s", env.Dialect.Placeholder(1), env.Dialect.Placeholder(2), env.Dialect.Placeholder(3)),
+			"t-alpha", "harbor.project", "proj-pub",
+		); cnt != 1 {
+			t.Fatalf("observer webhook count = %d, want 1", cnt)
+		}
+		if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_audit", "records"),
+			fmt.Sprintf("tenant_id = %s AND trace = %s", env.Dialect.Placeholder(1), env.Dialect.Placeholder(2)),
+			"t-alpha", "jrn-sh-01",
+		); cnt != 1 {
+			t.Fatalf("observer audit count = %d, want 1", cnt)
+		}
+	})
 }
 
 func TestJRN_SH_02_GitRepoTransferAndFourLayerEnvJourney(t *testing.T) {
-	TestUC_SH_04_AncestrySnapshotAndReparentInvalidation(t)
-	TestUC_SH_05_PolicyInheritanceModesAndExplicitDeny(t)
+	ucharness.ForEachEngine(t, func(t *testing.T, env *ucharness.Env) {
+		migs := []ucharness.MigrationSource{
+			ucharness.TenancyMigration(env.Engine),
+			ucharness.AuditMigration(env.Engine),
+			ucharness.ScopeMigration(env.Engine),
+		}
+		if env.Engine == ucharness.Postgres {
+			migs = append(migs, ucharness.ScopeCatalogOpenMigration(env.Engine))
+		}
+		migs = append(migs,
+			ucharness.DeclarativeScopesMigration(env.Engine),
+			ucharness.EventsMigration(env.Engine),
+			ucharness.JobsMigration(env.Engine),
+		)
+		ucharness.Migrate(t, env, migs...)
+		env.Observer.Exec(t,
+			fmt.Sprintf("INSERT INTO %s(tenant_id,principal_kind,principal_id,state,revision) VALUES(%s)",
+				env.Observer.Table("pangolin_security", "tenant_memberships"), env.Dialect.Placeholders(1, 5)),
+			"t-alpha", "user", "alice", "active", 1,
+		)
+		clk := clock.NewFake(time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC))
+		ds, err := hierarchy.NewDeclarativeStore(env.AppDB, env.Dialect, clk, scope.NewUseCheckerRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := env.NewUOW()
+		tenRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
+		orgA := scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "org-a"}
+		orgB := scope.ScopeRef{TenantID: "t-alpha", Kind: "org.organization", ID: "org-b"}
+		repoRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "git.repo", ID: "repo-core"}
+		envRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "workspace.env", ID: "env-prod"}
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+
+		aliceBase := authUserCtx(t, "t-alpha", "alice")
+		tReg, _ := scope.NewRegistry(secid.Identity, scope.TenantScopeProvider{Identity: secid.Identity})
+		aCtx, _ := tReg.Bind(aliceBase, tenRef)
+		if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+			_, _ = ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: orgA, Slug: "org-a"})
+			_, _ = ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: orgB, Slug: "org-b"})
+			_, _ = ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: repoRef, Slug: "core", Parents: []scope.ParentLink{{Ref: orgA, EdgeMode: scope.InheritPermissions}}})
+			_, _ = ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: envRef, Slug: "prod", Parents: []scope.ParentLink{{Ref: repoRef, EdgeMode: scope.InheritPermissions}}})
+			return ds.SetMembership(uCtx, envRef, alice, "owner")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		repoProv, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
+			Kind: "git.repo", Parents: []scope.ParentEdge{{ParentKind: "org.organization", Mode: scope.InheritPermissions}},
+			AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+		})
+		envProv, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
+			Kind: "workspace.env", Parents: []scope.ParentEdge{{ParentKind: "git.repo", Mode: scope.InheritPermissions}},
+			AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+		})
+		rb, _ := scope.NewRegistryBuilder(secid.Identity)
+		_ = rb.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: secid.Identity}})
+		_ = rb.RegisterKind(scope.KindRegistration{Kind: "org.organization", Provider: &shHierProv{kind: "org.organization", parents: map[scope.ScopeRef][]scope.ParentLink{orgA: {{Ref: tenRef}}, orgB: {{Ref: tenRef}}}}, Parents: []scope.ParentEdge{{ParentKind: "tenant"}}})
+		_ = repoProv.RegisterWithBuilder(rb)
+		_ = envProv.RegisterWithBuilder(rb)
+		reg, err := rb.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeSnap, err := reg.Bind(aliceBase, envRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bBefore, _ := scope.Current(beforeSnap)
+
+		// Transfer repo from orgA -> orgB and emit Outbox event + Job + Audit atomically.
+		evPol := outbox.Policy{Lease: 5 * time.Second, SendTimeout: time.Second, RetryInitial: time.Second, RetryMax: 10 * time.Second, MaxAttempts: 1}
+		evStore, err := evdb.NewStore(env.AppDB, env.Dialect, evPol, evdb.WithClock(clk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		jReg, err := jobs.NewRegistry(64<<10, jobs.Definition{
+			Type:     "git.repo.reindex",
+			Version:  1,
+			Validate: func(json.RawMessage) error { return nil },
+			Handle:   func(context.Context, jobs.Job) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jPol := jobs.Policy{
+			Lease: 5 * time.Second, ExecutionTimeout: 3 * time.Second, CleanupTimeout: time.Second,
+			PollInterval: 50 * time.Millisecond, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second,
+			MaxAttempts: 2, Concurrency: 1, BatchSize: 1, MaxPending: 10, Retention: time.Hour,
+		}
+		jStore, err := jobsdb.NewStore(env.AppDB, env.Dialect, jReg, jPol, func(context.Context, string) error { return nil }, jobsdb.WithClock(clk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		audRec := audit.NewRecorder(env.Dialect)
+		audRec.Clock = clk
+
+		if err := mgr.Within(beforeSnap, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+			if _, err := ds.UpdateParents(uCtx, repoRef, []scope.ParentLink{{Ref: orgB, EdgeMode: scope.InheritPermissions}}); err != nil {
+				return err
+			}
+			evt := distributed.Envelope{
+				ID: "evt-jrn-transfer", Type: "git.repo.transferred", SchemaVersion: 1,
+				OccurredAt: clk.Now(), TenantID: envRef.TenantID, ScopeKind: envRef.Kind, ScopeID: envRef.ID,
+				Producer: "git", CorrelationID: "jrn-sh-02", Payload: json.RawMessage(`{"repo":"repo-core","to":"org-b"}`),
+			}
+			rawEvt, _ := distributed.Encode(evt)
+			if err := evStore.Append(uCtx, evt, rawEvt); err != nil {
+				return err
+			}
+			if err := jStore.Enqueue(uCtx, jobs.Job{
+				ID: "job-jrn-reindex", Type: "git.repo.reindex", Version: 1, Owner: envRef, Actor: alice,
+				Payload: json.RawMessage(`{"repo":"repo-core"}`), DueAt: clk.Now(), Deadline: clk.Now().Add(time.Hour),
+			}); err != nil {
+				return err
+			}
+			return audRec.Record(uCtx, audit.Record{Action: "git.repo.transferred", Resource: "repo:repo-core", Result: "ok", Trace: "jrn-sh-02"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Re-binding 4th-layer env must reflect new AuthorityRevision and ancestry orgB.
+		afterSnap, err := reg.Bind(aliceBase, envRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bAfter, _ := scope.Current(afterSnap)
+		if bAfter.AuthorityRevision == bBefore.AuthorityRevision {
+			t.Fatalf("expected AuthorityRevision bump after repo transfer, stayed %q", bAfter.AuthorityRevision)
+		}
+		anc, err := reg.Ancestors(afterSnap, bAfter)
+		if err != nil || len(anc) != 3 || anc[0].Ref != repoRef || anc[1].Ref != orgB || anc[2].Ref != tenRef {
+			t.Fatalf("post-transfer 4-layer ancestry = (%+v, %v), want [repo-core, org-b, t-alpha]", anc, err)
+		}
+		// Independent Observer verifies outbox, jobs, and audit rows.
+		if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_events", "outbox"),
+			fmt.Sprintf("event_id = %s", env.Dialect.Placeholder(1)), "evt-jrn-transfer",
+		); cnt != 1 {
+			t.Fatalf("observer outbox count = %d, want 1", cnt)
+		}
+		if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_jobs", "jobs"),
+			fmt.Sprintf("id = %s", env.Dialect.Placeholder(1)), "job-jrn-reindex",
+		); cnt != 1 {
+			t.Fatalf("observer jobs count = %d, want 1", cnt)
+		}
+		if cnt := env.Observer.Count(t, env.Observer.Table("pangolin_audit", "records"),
+			fmt.Sprintf("trace = %s", env.Dialect.Placeholder(1)), "jrn-sh-02",
+		); cnt != 1 {
+			t.Fatalf("observer audit count = %d, want 1", cnt)
+		}
+	})
 }

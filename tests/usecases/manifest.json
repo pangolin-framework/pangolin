@@ -4319,5 +4319,103 @@
     "status": "catalogued",
     "spec": [],
     "invariants": ["INV-TAB-001"]
+  },
+  {
+    "id": "UC-PII-01",
+    "priority": "P0",
+    "test": "tests/usecases/security/pii.TestUC_PII_01_ClassificationMaskingAndAuditDiff",
+    "subtests": [
+      "happy-aad-encryption-masking-and-audited-unmask",
+      "negative-cross-scope-aad-and-unmasked-diff-rejected",
+      "boundary-blind-index-tenant-isolation-and-masked-diff"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-PII-001"]
+  },
+  {
+    "id": "UC-OM-01",
+    "priority": "P1",
+    "test": "tests/usecases/modules/objectmetadata.TestUC_OM_01_MetadataSubqueryIsolationAndLimits",
+    "subtests": [
+      "happy-crud-and-real-exists-subquery",
+      "negative-cross-scope-isolation-and-sqli-rejected",
+      "boundary-key-value-limits-and-max-keys-per-object"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-OM-001"]
+  },
+  {
+    "id": "UC-OL-01",
+    "priority": "P1",
+    "test": "tests/usecases/modules/objectlocking.TestUC_OL_01_OptimisticVersionAndLeaseFencing",
+    "subtests": [
+      "happy-exclusive-acquire-verify-refresh-release",
+      "negative-contention-wrong-token-and-cross-scope-isolation",
+      "boundary-expiry-takeover-and-audited-break"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-OL-001"]
+  },
+  {
+    "id": "UC-NOTI-01",
+    "priority": "P1",
+    "test": "tests/usecases/modules/notification.TestUC_NOTI_01_MailSanitizationTemplateAndPreferenceRouting",
+    "subtests": [
+      "negative-crlf-header-injection-rejected",
+      "happy-template-escaping-and-memory-mailer",
+      "boundary-preference-opt-out-vs-mandatory-override"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-NOTI-001"]
+  },
+  {
+    "id": "UC-FM-01",
+    "priority": "P0",
+    "test": "tests/usecases/modules/filemanagement.TestUC_FM_01_QuotaReservationVisibilityCleanupAndTabular",
+    "subtests": [
+      "negative-quota-403-and-spoofed-mime-rejected",
+      "happy-visibility-filter-and-cleanup-purge",
+      "boundary-tabular-csv-formula-injection-neutralized"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-FM-001"]
+  },
+  {
+    "id": "UC-APR-01",
+    "priority": "P0",
+    "test": "tests/usecases/modules/approval.TestUC_APR_01_MakerCheckerReassignReturnAndDynamicWorkflow",
+    "subtests": [
+      "negative-maker-checker-and-reassign-self-approval-denied",
+      "happy-reassign-and-return-to-stage-cancels-pending",
+      "boundary-dynamic-workflow-spec-compilation-and-cycle-guard"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-APR-001"]
+  },
+  {
+    "id": "UC-TM-01",
+    "priority": "P0",
+    "test": "tests/usecases/modules/tenantmanagement.TestUC_TM_01_HostControlPlaneIsolationAndReplay",
+    "subtests": [
+      "happy-host-lifecycle-create-lookup-rename-suspend",
+      "negative-non-host-403-and-invalid-trace-rejected",
+      "boundary-events-dead-replay-and-jobs-cancel-in-uow"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": [],
+    "invariants": ["INV-TM-001"]
   }
 ]

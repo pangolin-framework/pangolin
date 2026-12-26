@@ -1250,5 +1250,103 @@
         "platform/tabular/excel.TestUC_TAB_01_ExcelStreamingAndFormulaDefense"
       ]
     }
+  },
+  {
+    "id": "INV-PII-001",
+    "owner": "security/pii",
+    "statement": "PII 欄位加密嚴格綁定 (tenant, table, column) AAD，盲索引跨租戶隔離，解密必經授權與可寫 UOW 稽核，未遮罩敏感 diff 鍵一律拒收。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-2",
+    "usecases": ["UC-PII-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "跨租戶/表/欄解密拒絕、Encrypted JSON/String 遮罩不外洩、UOW 外 Unmask 拒絕、獨立 Observer 核對 pii.unmask 與 masked diff 稽核列。",
+      "sources": [
+        "tests/usecases/security/pii.TestUC_PII_01_ClassificationMaskingAndAuditDiff"
+      ]
+    }
+  },
+  {
+    "id": "INV-OM-001",
+    "owner": "modules/objectmetadata",
+    "statement": "ObjectMetadata 嚴格受 Scope 隔離與每物件鍵數／值長上限限制，ExistsSubquery 拒絕 SQL 識別字注入並可在三庫原生執行。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-3",
+    "usecases": ["UC-OM-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "真 SQL EXISTS 子查詢篩選命中目標列、跨租戶讀取不到、SQLi 識別字與超過 MaxKeysPerObject/MaxLength 均被拒絕，獨立 Observer 核對列數。",
+      "sources": [
+        "tests/usecases/modules/objectmetadata.TestUC_OM_01_MetadataSubqueryIsolationAndLimits"
+      ]
+    }
+  },
+  {
+    "id": "INV-OL-001",
+    "owner": "modules/objectlocking",
+    "statement": "ObjectLocking 以雜湊權杖強制排他編輯鎖、跨租戶隔離、逾時租約接管與強制破鎖同交易稽核。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-3",
+    "usecases": ["UC-OL-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "無權杖或錯權杖寫入拒絕、並行搶鎖回 OBJECT_LOCKED、假時鐘逾時接管成功、Break 寫入 objectlock.break 稽核列並由 Observer 核對。",
+      "sources": [
+        "tests/usecases/modules/objectlocking.TestUC_OL_01_OptimisticVersionAndLeaseFencing"
+      ]
+    }
+  },
+  {
+    "id": "INV-NOTI-001",
+    "owner": "modules/notification",
+    "statement": "郵件標頭拒絕 CRLF 注入且 HTML 模板自動轉義；強制型安全通知禁止使用者關閉訂閱，一般類別尊重退訂偏好。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-5",
+    "usecases": ["UC-NOTI-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "CRLF 注入回 ErrHeaderInjection、HTML script 自動轉義、強制分類退訂回 ErrInvalid，Observer 核對訊息筆數與外送次數。",
+      "sources": [
+        "tests/usecases/modules/notification.TestUC_NOTI_01_MailSanitizationTemplateAndPreferenceRouting"
+      ]
+    }
+  },
+  {
+    "id": "INV-FM-001",
+    "owner": "modules/filemanagement",
+    "statement": "檔案管理以短交易配額預留阻擋超額（403）與偽造 MIME，VisibilityFilter 隱藏不可見祖先子樹，RunCleanup 回收逾期預留／過期垃圾桶與實體 Blob，CSV 預設中和公式注入。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-6",
+    "usecases": ["UC-FM-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "超額回 ErrQuotaExceeded、偽造 PNG 回 ErrScanRejected、祖先隱藏子樹不可見、RunCleanup 清除資料列與 Blob，CSV 前綴單引號中和。",
+      "sources": [
+        "tests/usecases/modules/filemanagement.TestUC_FM_01_QuotaReservationVisibilityCleanupAndTabular"
+      ]
+    }
+  },
+  {
+    "id": "INV-APR-001",
+    "owner": "modules/approval",
+    "statement": "審批流程強制 Maker != Checker（含轉派），退回關卡原子取消當前待辦並寫入稽核，動態工作流編譯攔截無等待節點之同步循環。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-7",
+    "usecases": ["UC-APR-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "自審與轉派給發起人皆回 ErrSelfApproval、ReturnToStage 取消原關卡待辦並寫入 approval.returned 稽核、同步循環編譯失敗。",
+      "sources": [
+        "tests/usecases/modules/approval.TestUC_APR_01_MakerCheckerReassignReturnAndDynamicWorkflow"
+      ]
+    }
+  },
+  {
+    "id": "INV-TM-001",
+    "owner": "modules/tenantmanagement",
+    "statement": "TenantManagement HTTP 控制面強制 Host-only（403）且絕不回傳明文 DSN；Events/Jobs 死信重送與取消嚴格驗證 trace 並於可寫 UOW 內寫入稽核。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-8",
+    "usecases": ["UC-TM-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "非 Host 呼叫建立與查詢皆回 403、建立回應不含明文 DSN、非法 trace 回 400、重送與取消由獨立 Observer 核對稽核列。",
+      "sources": [
+        "tests/usecases/modules/tenantmanagement.TestUC_TM_01_HostControlPlaneIsolationAndReplay"
+      ]
+    }
   }
 ]
