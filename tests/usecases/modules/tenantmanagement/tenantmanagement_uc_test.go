@@ -28,6 +28,19 @@ import (
 	"github.com/pangolin-framework/pangolin/tests/usecases/internal/ucharness"
 )
 
+// Only the host control plane owns tenant lifecycle operations. Queue requests
+// below retain the exact tenant binding that owns the event and job.
+type hostScopeProvider struct{}
+
+func (hostScopeProvider) Kinds() []string { return []string{"host"} }
+func (hostScopeProvider) Resolve(_ context.Context, principal scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	if ref != (scope.ScopeRef{TenantID: "host", Kind: "host", ID: "host"}) || principal.ID != "ops" {
+		return scope.ScopeBinding{}, scope.ErrDenied
+	}
+	return scope.ScopeBinding{Ref: ref, Principal: principal, AuthorityRevision: "1"}, nil
+}
+func (hostScopeProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
 type permAuthz map[string]bool
 
 func (a permAuthz) Authorize(_ context.Context, perm string) error {
@@ -68,8 +81,10 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 		if _, err := kr.EnsureActive(context.Background(), tm.PurposeTenantDSN, keyring.AlgAES256GCM); err != nil {
 			t.Fatal(err)
 		}
-		isHost := true
-		tmSvc, err := tm.NewService(tmStore, func(context.Context) bool { return isHost },
+		tmSvc, err := tm.NewService(tmStore, func(ctx context.Context) bool {
+			b, ok := scope.Current(ctx)
+			return ok && b.Ref.Kind == "host"
+		},
 			tm.WithClock(clk),
 			tm.WithKeyRing(kr),
 		)
@@ -78,14 +93,14 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 		}
 		mgr := env.NewUOW()
 		allowAll := permAuthz{
-			tmhttp.PermissionRead:    true,
-			tmhttp.PermissionWrite:   true,
-			evdb.PermissionQueueRead: true,
+			tmhttp.PermissionRead:      true,
+			tmhttp.PermissionWrite:     true,
+			evdb.PermissionQueueRead:   true,
 			evdb.PermissionQueueReplay: true,
-			"jobs.enqueue":           true,
-			jobshttp.PermissionRead:   true,
-			jobshttp.PermissionReplay: true,
-			jobshttp.PermissionCancel: true,
+			"jobs.enqueue":             true,
+			jobshttp.PermissionRead:    true,
+			jobshttp.PermissionReplay:  true,
+			jobshttp.PermissionCancel:  true,
 		}
 		tmH, err := tmhttp.NewHandler(tmSvc, mgr, allowAll)
 		if err != nil {
@@ -96,7 +111,8 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		evH, err := evhttp.NewHandler(evStore, mgr, allowAll)
+		// The application can append events, but only the worker can replay them.
+		evH, err := evhttp.NewHandler(evStore, env.NewWorkerUOW(), allowAll)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,14 +138,25 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
-			return scope.PrincipalRef{Kind: "user", ID: "ops"}, "t-host", true
+		bind := func(ref scope.ScopeRef) context.Context {
+			t.Helper()
+			idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+				return scope.PrincipalRef{Kind: "user", ID: "ops"}, ref.TenantID, true
+			}
+			reg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn}, hostScopeProvider{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, err := reg.Bind(context.Background(), ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ctx
 		}
-		sReg, _ := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
-		hostCtx, _ := sReg.Bind(context.Background(), scope.ScopeRef{TenantID: "t-host", Kind: "tenant", ID: "t-host"})
+		hostCtx := bind(scope.ScopeRef{TenantID: "host", Kind: "host", ID: "host"})
+		tenantCtx := bind(scope.ScopeRef{TenantID: "t-host", Kind: "tenant", ID: "t-host"})
 
 		t.Run("happy-host-lifecycle-create-lookup-rename-suspend", func(t *testing.T) {
-			isHost = true
 			rec := httptest.NewRecorder()
 			tmH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/tenants", bytes.NewBufferString(`{"id":"t-acme","name":"Acme Corp","dedicated_dsn":"postgres://secret:pw@db/acme"}`)).WithContext(hostCtx))
 			if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), "secret:pw") {
@@ -160,7 +187,6 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 		})
 
 		t.Run("negative-non-host-403-and-invalid-trace-rejected", func(t *testing.T) {
-			isHost = false
 			for _, tc := range []struct {
 				method, path, body string
 			}{
@@ -168,19 +194,18 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 				{http.MethodGet, "/tenants/t-acme", ""},
 			} {
 				rec := httptest.NewRecorder()
-				tmH.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)).WithContext(hostCtx))
+				tmH.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)).WithContext(tenantCtx))
 				if rec.Code != http.StatusForbidden {
 					t.Fatalf("non-host %s %s = %d, want 403", tc.method, tc.path, rec.Code)
 				}
 			}
-			isHost = true
 			rec := httptest.NewRecorder()
-			evH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/events/queues/outbox/dead/replay", bytes.NewBufferString(`{"event_ids":["e1"],"trace":"bad trace!"}`)).WithContext(hostCtx))
+			evH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/events/queues/outbox/dead/replay", bytes.NewBufferString(`{"event_ids":["e1"],"trace":"bad trace!"}`)).WithContext(tenantCtx))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("invalid events trace = %d, want 400", rec.Code)
 			}
 			rec = httptest.NewRecorder()
-			jH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/dead/replay", bytes.NewBufferString(`{"ids":["j1"],"trace":"bad trace!"}`)).WithContext(hostCtx))
+			jH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/dead/replay", bytes.NewBufferString(`{"ids":["j1"],"trace":"bad trace!"}`)).WithContext(tenantCtx))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("invalid jobs trace = %d, want 400", rec.Code)
 			}
@@ -193,7 +218,7 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 				Producer: "ops", CorrelationID: "c1", Payload: json.RawMessage(`{"id":"t-acme"}`),
 			}
 			rawEvt, _ := distributed.Encode(evtEnv)
-			if err := mgr.Within(hostCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+			if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 				return evStore.Append(txCtx, evtEnv, rawEvt)
 			}); err != nil {
 				t.Fatal(err)
@@ -203,22 +228,22 @@ func TestUC_TM_01_HostControlPlaneIsolationAndReplay(t *testing.T) {
 				"evt-uc-1",
 			)
 			rec := httptest.NewRecorder()
-			evH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/events/queues/outbox/dead/replay", bytes.NewBufferString(`{"event_ids":["evt-uc-1"],"trace":"uc-tm-replay"}`)).WithContext(hostCtx))
+			evH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/events/queues/outbox/dead/replay", bytes.NewBufferString(`{"event_ids":["evt-uc-1"],"trace":"uc-tm-replay"}`)).WithContext(tenantCtx))
 			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"replayed":1`) {
 				t.Fatalf("events replay = %d %s", rec.Code, rec.Body.String())
 			}
-			b, _ := scope.Current(hostCtx)
+			b, _ := scope.Current(tenantCtx)
 			job := jobs.Job{
 				ID: "job-uc-cancel", Type: "ops.sync", Version: 1, Owner: b.Ref, Actor: b.Principal,
 				Payload: json.RawMessage(`{}`), DueAt: clk.Now(), Deadline: clk.Now().Add(time.Hour),
 			}
-			if err := mgr.Within(hostCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+			if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 				return jStore.Enqueue(txCtx, job)
 			}); err != nil {
 				t.Fatal(err)
 			}
 			rec = httptest.NewRecorder()
-			jH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/job-uc-cancel/cancel", bytes.NewBufferString(`{"trace":"uc-tm-cancel"}`)).WithContext(hostCtx))
+			jH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/job-uc-cancel/cancel", bytes.NewBufferString(`{"trace":"uc-tm-cancel"}`)).WithContext(tenantCtx))
 			if rec.Code != http.StatusNoContent {
 				t.Fatalf("jobs cancel = %d %s", rec.Code, rec.Body.String())
 			}
