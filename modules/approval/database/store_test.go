@@ -183,6 +183,47 @@ func TestApprovalStoreSQLiteCRUDAndDelegations(t *testing.T) {
 	if _, err := st.ListTasksByRequestStage(closedCtx, "apr-1", "mgr"); !errors.Is(err, uow.ErrClosed) {
 		t.Fatal(err)
 	}
+	// TaskAdminStore: ReassignTask & UpdateRequestStage (happy path, conflicts, scope/UOW errors).
+	if err := st.ReassignTask(ctx, "t-r", carol, "x"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if err := st.ReassignTask(aCtx, "t-r", carol, "x"); !errors.Is(err, uow.ErrRequired) {
+		t.Fatal(err)
+	}
+	if err := st.UpdateRequestStage(ctx, "apr-r", "s2", 1, now); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if err := st.UpdateRequestStage(aCtx, "apr-r", "s2", 1, now); !errors.Is(err, uow.ErrRequired) {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		reqR := req
+		reqR.ID = "apr-r"
+		if err := st.InsertRequest(uCtx, reqR); err != nil {
+			return err
+		}
+		if err := st.InsertTask(uCtx, approval.Task{ID: "t-r", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1", RequestID: "apr-r", Stage: "mgr", Assignee: bob, State: "pending", CreatedAt: now}); err != nil {
+			return err
+		}
+		if err := st.ReassignTask(uCtx, "missing", carol, "x"); !errors.Is(err, approval.ErrConflict) {
+			t.Fatal(err)
+		}
+		if err := st.ReassignTask(uCtx, "t-r", carol, "delegated"); err != nil {
+			return err
+		}
+		if err := st.UpdateRequestStage(uCtx, "apr-r", "prep", 99, now); !errors.Is(err, approval.ErrConflict) {
+			t.Fatal(err)
+		}
+		if err := st.UpdateRequestStage(uCtx, "missing", "prep", 1, now); !errors.Is(err, approval.ErrConflict) {
+			t.Fatal(err)
+		}
+		if err := st.UpdateRequestStage(uCtx, "apr-r", "prep", 1, now); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	_ = res.Pool().Close()
 	if _, _, err := st.GetRequest(aCtx, "apr-1"); err == nil {
 		t.Fatal("expected closed DB error")

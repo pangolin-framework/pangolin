@@ -308,6 +308,69 @@ func TestFileManagementStoreSQLiteQuotaConflictsMoveAndTrash(t *testing.T) {
 	if _, err := st.ListChildren(closedCtx, ""); !errors.Is(err, uow.ErrClosed) {
 		t.Fatal(err)
 	}
+	// CleanupStore: scope/UOW errors, ReclaimExpiredReservations, PurgeExpiredTrash (nested dirs + failed child + empty).
+	if _, err := st.ReclaimExpiredReservations(ctx, now); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if _, err := st.ReclaimExpiredReservations(aCtx, now); !errors.Is(err, uow.ErrRequired) {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PurgeExpiredTrash(ctx, now); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if _, _, err := st.PurgeExpiredTrash(aCtx, now); !errors.Is(err, uow.ErrRequired) {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		// Nothing expired yet.
+		if n, err := st.ReclaimExpiredReservations(uCtx, now); err != nil || n != 0 {
+			t.Fatalf("empty reclaim = (%d, %v)", n, err)
+		}
+		if keys, n, err := st.PurgeExpiredTrash(uCtx, now.Add(-time.Hour)); err != nil || n != 0 || len(keys) != 0 {
+			t.Fatalf("empty purge = (%v, %d, %v)", keys, n, err)
+		}
+		// Expired reservation + pending file -> reclaimed.
+		ef, rf := mkFile("f-exp-s", "", "exp-s.bin", "r-exp-s", 15)
+		rf.ExpiresAt = now.Add(-time.Minute)
+		if err := st.ReserveUpload(uCtx, ef, rf, 1000); err != nil {
+			return err
+		}
+		if n, err := st.ReclaimExpiredReservations(uCtx, now); err != nil || n != 1 {
+			t.Fatalf("reclaim = (%d, %v)", n, err)
+		}
+		// Nested trashed directories with a ready child file AND a failed child file.
+		if err := st.CreateDirectory(uCtx, mkDir("d-p", "", "purge-parent")); err != nil {
+			return err
+		}
+		if err := st.CreateDirectory(uCtx, mkDir("d-c", "d-p", "purge-child")); err != nil {
+			return err
+		}
+		fp, rp := mkFile("f-pf", "d-c", "leaf.txt", "r-pf", 20)
+		if err := st.ReserveUpload(uCtx, fp, rp, 1000); err != nil {
+			return err
+		}
+		if _, _, err := st.FinalizeUpload(uCtx, "f-pf", "r-pf", 10, "shap", "text/plain", fm.ConflictFail, now); err != nil {
+			return err
+		}
+		ff, rf2 := mkFile("f-fail-child", "d-p", "dead.txt", "r-fail-child", 10)
+		if err := st.ReserveUpload(uCtx, ff, rf2, 1000); err != nil {
+			return err
+		}
+		if err := st.FailUpload(uCtx, "f-fail-child", "r-fail-child", now); err != nil {
+			return err
+		}
+		if _, err := st.SoftDeleteSubtree(uCtx, "d-p", now.Add(time.Minute)); err != nil {
+			return err
+		}
+		keys, purged, err := st.PurgeExpiredTrash(uCtx, now.Add(2*time.Minute))
+		// Includes earlier ConflictOverwrite-trashed f1 alongside d-p, d-c, and f-pf (dead failed child f-fail-child is removed without counting in purged).
+		if err != nil || purged != 4 || len(keys) != 2 {
+			t.Fatalf("PurgeExpiredTrash = (%v, %d, %v), want purged=4 len(keys)=2", keys, purged, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	_ = res.Pool().Close()
 	if _, _, err := st.GetEntry(aCtx, "d-root"); err == nil {
 		t.Fatal("expected closed DB GetEntry error")

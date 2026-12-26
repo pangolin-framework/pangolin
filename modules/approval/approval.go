@@ -139,6 +139,13 @@ type SubmitRequest struct {
 	QuorumRequired     int
 }
 
+// TaskAdminStore is optionally implemented by stores supporting task reassignment
+// and returning an approval request to a prior stage.
+type TaskAdminStore interface {
+	ReassignTask(ctx context.Context, id string, newAssignee scope.PrincipalRef, comment string) error
+	UpdateRequestStage(ctx context.Context, id, stage string, expectedVersion int64, updatedAt time.Time) error
+}
+
 // Service coordinates approval submission, anti-self-approval, quorum tallying,
 // delegation cycle checks, snapshot tamper checks, and workflow event emission.
 type Service struct {
@@ -492,6 +499,166 @@ func (s *Service) AddSigner(ctx context.Context, requestID string, assignee scop
 
 func (s *Service) ListInbox(ctx context.Context, assignee scope.PrincipalRef, limit int) ([]Task, error) {
 	return s.store.ListPendingTasksForAssignee(ctx, assignee, limit)
+}
+
+// Reassign moves a pending task to another assignee while preserving Maker != Checker.
+func (s *Service) Reassign(ctx context.Context, taskID string, newAssignee scope.PrincipalRef, comment string) (Task, error) {
+	if strings.TrimSpace(taskID) == "" || newAssignee.ID == "" {
+		return Task{}, ErrInvalid
+	}
+	if _, ok := scope.Current(ctx); !ok {
+		return Task{}, scope.ErrDenied
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return Task{}, err
+	}
+	ts, ok := s.store.(TaskAdminStore)
+	if !ok {
+		return Task{}, ErrInvalid
+	}
+	task, found, err := s.store.GetTask(ctx, taskID)
+	if err != nil || !found {
+		return Task{}, ErrNotFound
+	}
+	if task.State != "pending" {
+		return Task{}, ErrConflict
+	}
+	req, found, err := s.store.GetRequest(ctx, task.RequestID)
+	if err != nil || !found {
+		return Task{}, ErrNotFound
+	}
+	if req.Status != "pending" {
+		return Task{}, ErrConflict
+	}
+	if newAssignee.ID == req.Maker.ID {
+		return Task{}, ErrSelfApproval
+	}
+	if err := ts.ReassignTask(ctx, task.ID, newAssignee, comment); err != nil {
+		return Task{}, err
+	}
+	task.Assignee = newAssignee
+	task.Comment = comment
+	if s.hasAudit {
+		rec := s.auditRec
+		rec.Clock = s.clock
+		if err := rec.Record(ctx, audit.Record{
+			Action:   "approval.reassigned",
+			Resource: req.ResourceType + ":" + req.ResourceID,
+			Result:   "reassigned",
+			Trace:    req.ID,
+		}); err != nil {
+			return Task{}, errors.Join(ErrConflict, err)
+		}
+	}
+	return task, nil
+}
+
+// ReturnToStage cancels pending tasks in the current stage, moves the request
+// back to targetStage, and creates deduplicated pending tasks for assignees.
+func (s *Service) ReturnToStage(ctx context.Context, taskID, targetStage string, assignees []scope.PrincipalRef, comment string) (Request, []Task, error) {
+	targetStage = strings.TrimSpace(targetStage)
+	if strings.TrimSpace(taskID) == "" || targetStage == "" || len(assignees) == 0 {
+		return Request{}, nil, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return Request{}, nil, scope.ErrDenied
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return Request{}, nil, err
+	}
+	ts, ok := s.store.(TaskAdminStore)
+	if !ok {
+		return Request{}, nil, ErrInvalid
+	}
+	task, found, err := s.store.GetTask(ctx, taskID)
+	if err != nil || !found {
+		return Request{}, nil, ErrNotFound
+	}
+	if task.State != "pending" {
+		return Request{}, nil, ErrConflict
+	}
+	req, found, err := s.store.GetRequest(ctx, task.RequestID)
+	if err != nil || !found {
+		return Request{}, nil, ErrNotFound
+	}
+	if req.Status != "pending" {
+		return Request{}, nil, ErrConflict
+	}
+	if b.Principal != task.Assignee {
+		active, err := s.store.ListActiveDelegations(ctx, s.now())
+		if err != nil {
+			return Request{}, nil, err
+		}
+		if !isDelegatedFor(active, task.Assignee.ID, b.Principal.ID) {
+			return Request{}, nil, scope.ErrDenied
+		}
+	}
+	if b.Principal.ID == req.Maker.ID || task.Assignee.ID == req.Maker.ID {
+		return Request{}, nil, ErrSelfApproval
+	}
+	seen := map[scope.PrincipalRef]bool{}
+	var validAssignees []scope.PrincipalRef
+	for _, a := range assignees {
+		if a.ID == "" || seen[a] {
+			continue
+		}
+		seen[a] = true
+		validAssignees = append(validAssignees, a)
+	}
+	if len(validAssignees) == 0 {
+		return Request{}, nil, ErrInvalid
+	}
+	now := s.now()
+	if err := s.store.CancelPendingTasks(ctx, req.ID, task.Stage, now); err != nil {
+		return Request{}, nil, err
+	}
+	if err := ts.UpdateRequestStage(ctx, req.ID, targetStage, req.Version, now); err != nil {
+		return Request{}, nil, err
+	}
+	req.CurrentStage = targetStage
+	req.Version++
+	req.UpdatedAt = now
+	newTasks := make([]Task, 0, len(validAssignees))
+	for _, a := range validAssignees {
+		nt := Task{
+			ID:        "apt_" + rand.Text(),
+			TenantID:  b.Ref.TenantID,
+			ScopeKind: b.Ref.Kind,
+			ScopeID:   b.Ref.ID,
+			RequestID: req.ID,
+			Stage:     targetStage,
+			Assignee:  a,
+			State:     "pending",
+			Comment:   comment,
+			CreatedAt: now,
+		}
+		if err := s.store.InsertTask(ctx, nt); err != nil {
+			return Request{}, nil, err
+		}
+		newTasks = append(newTasks, nt)
+	}
+	if s.hasAudit {
+		rec := s.auditRec
+		rec.Clock = s.clock
+		if err := rec.Record(ctx, audit.Record{
+			Action:   "approval.returned",
+			Resource: req.ResourceType + ":" + req.ResourceID,
+			Result:   "returned",
+			Trace:    req.ID,
+		}); err != nil {
+			return Request{}, nil, errors.Join(ErrConflict, err)
+		}
+	}
+	if s.wf != nil && req.WorkflowInstanceID != "" {
+		if _, err := s.wf.PublishEvent(ctx, "approval.returned", req.ID, map[string]string{
+			"request_id": req.ID,
+			"stage":      targetStage,
+		}); err != nil {
+			return Request{}, nil, err
+		}
+	}
+	return req, newTasks, nil
 }
 
 func isDelegatedFor(active []Delegation, delegatorID, targetDelegateeID string) bool {

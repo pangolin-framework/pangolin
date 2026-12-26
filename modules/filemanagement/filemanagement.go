@@ -170,15 +170,33 @@ type UploadRequest struct {
 	Reader          io.Reader
 }
 
+// VisibilityFilter reports whether the caller may browse entry in list views.
+type VisibilityFilter func(ctx context.Context, entry Entry) bool
+
+// CleanupReport summarizes expired reservations released and trash purged.
+type CleanupReport struct {
+	ReservationsReleased int64
+	TrashPurged          int64
+	BlobsDeleted         int64
+}
+
+// CleanupStore is optionally implemented by stores supporting expired
+// reservation reclamation and expired trash purging.
+type CleanupStore interface {
+	ReclaimExpiredReservations(ctx context.Context, now time.Time) (int64, error)
+	PurgeExpiredTrash(ctx context.Context, cutoff time.Time) ([]string, int64, error)
+}
+
 // Service orchestrates virtual file operations outside long DB transactions.
 type Service struct {
-	store     Store
-	blobs     blob.Provider
-	uowMgr    uow.UnitOfWorkManager
-	quotaFn   func(context.Context) (int64, error)
-	validator ContentValidator
-	clock     clock.Clock
-	resTTL    time.Duration
+	store      Store
+	blobs      blob.Provider
+	uowMgr     uow.UnitOfWorkManager
+	quotaFn    func(context.Context) (int64, error)
+	validator  ContentValidator
+	visibility VisibilityFilter
+	clock      clock.Clock
+	resTTL     time.Duration
 }
 
 type Option func(*Service)
@@ -197,6 +215,10 @@ func WithQuotaLimitFunc(fn func(context.Context) (int64, error)) Option {
 
 func WithContentValidator(v ContentValidator) Option {
 	return func(s *Service) { s.validator = v }
+}
+
+func WithVisibilityFilter(fn VisibilityFilter) Option {
+	return func(s *Service) { s.visibility = fn }
 }
 
 func NewService(store Store, blobs blob.Provider, uowMgr uow.UnitOfWorkManager, opts ...Option) (*Service, error) {
@@ -422,4 +444,86 @@ func (s *Service) Open(ctx context.Context, id string) (Entry, io.ReadCloser, er
 		return Entry{}, nil, err
 	}
 	return entry, rc, nil
+}
+
+// ListVisibleChildren returns children of parentID filtered by VisibilityFilter.
+// If any ancestor directory up to root is missing, deleted, or invisible, nil is returned.
+func (s *Service) ListVisibleChildren(ctx context.Context, parentID string) ([]Entry, error) {
+	parentID = strings.TrimSpace(parentID)
+	if s.visibility != nil && parentID != "" {
+		cur := parentID
+		seen := map[string]bool{}
+		for cur != "" {
+			if seen[cur] {
+				return nil, nil
+			}
+			seen[cur] = true
+			anc, found, err := s.store.GetEntry(ctx, cur)
+			if err != nil {
+				return nil, err
+			}
+			if !found || anc.DeletedAt != nil || !s.visibility(ctx, anc) {
+				return nil, nil
+			}
+			cur = anc.ParentID
+		}
+	}
+	children, err := s.store.ListChildren(ctx, parentID)
+	if err != nil || s.visibility == nil {
+		return children, err
+	}
+	out := make([]Entry, 0, len(children))
+	for _, ch := range children {
+		if s.visibility(ctx, ch) {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
+}
+
+// RunCleanup reclaims expired upload reservations and purges trashed entries
+// older than trashRetention inside a short UOW, then deletes purged physical
+// blobs outside the transaction.
+func (s *Service) RunCleanup(ctx context.Context, trashRetention time.Duration) (CleanupReport, error) {
+	if ctx == nil || trashRetention < 0 {
+		return CleanupReport{}, ErrInvalid
+	}
+	if err := uow.Check(ctx, false); err == nil {
+		return CleanupReport{}, ErrTxForbidden
+	}
+	cs, ok := s.store.(CleanupStore)
+	if !ok {
+		return CleanupReport{}, ErrInvalid
+	}
+	now := s.now()
+	cutoff := now.Add(-trashRetention)
+	var (
+		rep  CleanupReport
+		keys []string
+	)
+	if err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		released, err := cs.ReclaimExpiredReservations(txCtx, now)
+		if err != nil {
+			return err
+		}
+		purgedKeys, purgedCount, err := cs.PurgeExpiredTrash(txCtx, cutoff)
+		if err != nil {
+			return err
+		}
+		rep.ReservationsReleased = released
+		rep.TrashPurged = purgedCount
+		keys = purgedKeys
+		return nil
+	}); err != nil {
+		return CleanupReport{}, err
+	}
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if err := s.blobs.Delete(ctx, key); err == nil {
+			rep.BlobsDeleted++
+		}
+	}
+	return rep, nil
 }

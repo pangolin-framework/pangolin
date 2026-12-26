@@ -48,6 +48,7 @@ type Store struct {
 }
 
 var _ fm.Store = (*Store)(nil)
+var _ fm.CleanupStore = (*Store)(nil)
 
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	if db == nil {
@@ -512,6 +513,163 @@ func (s *Store) RestoreBatch(ctx context.Context, batchAt, now time.Time) (int64
 		restored += res.RowsAffected
 	}
 	return restored, nil
+}
+
+// ReclaimExpiredReservations releases active reservations past expires_at,
+// marks still-pending entries failed, and subtracts reserved bytes from quotas.
+func (s *Store) ReclaimExpiredReservations(ctx context.Context, now time.Time) (int64, error) {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return 0, scope.ErrDenied
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return 0, err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return 0, err
+	}
+	d := s.Dialect.Effective()
+	nowTS := dbport.TimestampParam(d, now.UTC())
+	sel := fmt.Sprintf(
+		"SELECT id, entry_id, reserved_bytes FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND state = 'active' AND expires_at <= %s",
+		s.resTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	rows, err := ex.Query(ctx, sel, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, nowTS)
+	if err != nil {
+		return 0, err
+	}
+	type expiredRes struct {
+		id, entryID string
+		bytes       int64
+	}
+	var list []expiredRes
+	for rows.Next() {
+		var er expiredRes
+		if err := rows.Scan(&er.id, &er.entryID, &er.bytes); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		list = append(list, er)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(list) == 0 {
+		return 0, err
+	}
+	var totalBytes int64
+	updRes := fmt.Sprintf("UPDATE %s SET state = 'released' WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND state = 'active'", s.resTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4))
+	updEntry := fmt.Sprintf("UPDATE %s SET state = 'failed', active_name_key = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND state = 'pending'", s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5))
+	for _, er := range list {
+		if _, err := ex.Exec(ctx, updRes, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, er.id); err != nil {
+			return 0, err
+		}
+		if _, err := ex.Exec(ctx, updEntry, nowTS, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, er.entryID); err != nil {
+			return 0, err
+		}
+		totalBytes += er.bytes
+	}
+	if totalBytes > 0 {
+		updQuota := fmt.Sprintf(
+			"UPDATE %s SET reserved_bytes = CASE WHEN reserved_bytes > %s THEN reserved_bytes - %s ELSE 0 END, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+			s.quotasTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		)
+		if _, err := ex.Exec(ctx, updQuota, totalBytes, totalBytes, nowTS, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
+			return 0, err
+		}
+	}
+	return int64(len(list)), nil
+}
+
+// PurgeExpiredTrash permanently deletes trashed entries older than cutoff
+// (children before parents), decrements quotas.used_bytes, and returns
+// deleted file storage keys for out-of-transaction physical blob removal.
+func (s *Store) PurgeExpiredTrash(ctx context.Context, cutoff time.Time) ([]string, int64, error) {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, 0, scope.ErrDenied
+	}
+	if err := uow.Check(ctx, true); err != nil {
+		return nil, 0, err
+	}
+	d := s.Dialect.Effective()
+	cutTS := dbport.TimestampParam(d, cutoff.UTC())
+	sel := fmt.Sprintf(
+		"SELECT id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, storage_key, content_type, size_bytes, sha256, state, deleted_at, deleted_batch_at, created_by, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND deleted_at IS NOT NULL AND deleted_at <= %s",
+		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	items, err := s.queryEntries(ctx, sel, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, cutTS)
+	if err != nil || len(items) == 0 {
+		return nil, 0, err
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	remaining := make(map[string]fm.Entry, len(items))
+	var storageKeys []string
+	var reclaimedBytes int64
+	for _, e := range items {
+		remaining[e.ID] = e
+		if e.Kind == fm.KindFile && e.State == fm.StateReady {
+			if e.StorageKey != "" {
+				storageKeys = append(storageKeys, e.StorageKey)
+			}
+			reclaimedBytes += e.SizeBytes
+		}
+	}
+	delFailedSQL := fmt.Sprintf(
+		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND parent_id = %s AND state = 'failed'",
+		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	delSQL := fmt.Sprintf(
+		"DELETE FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	var purged int64
+	for len(remaining) > 0 {
+		hasChild := make(map[string]bool, len(remaining))
+		for _, e := range remaining {
+			if e.ParentID != "" {
+				if _, ok := remaining[e.ParentID]; ok {
+					hasChild[e.ParentID] = true
+				}
+			}
+		}
+		var batch []string
+		for id := range remaining {
+			if !hasChild[id] {
+				batch = append(batch, id)
+			}
+		}
+		if len(batch) == 0 {
+			return nil, 0, fm.ErrConflict
+		}
+		for _, id := range batch {
+			if remaining[id].Kind == fm.KindDirectory {
+				if _, err := ex.Exec(ctx, delFailedSQL, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id); err != nil {
+					return nil, 0, err
+				}
+			}
+			res, err := ex.Exec(ctx, delSQL, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id)
+			if err != nil {
+				return nil, 0, err
+			}
+			purged += res.RowsAffected
+			delete(remaining, id)
+		}
+	}
+	if reclaimedBytes > 0 {
+		nowTS := dbport.TimestampParam(d, cutoff.UTC())
+		updQuota := fmt.Sprintf(
+			"UPDATE %s SET used_bytes = CASE WHEN used_bytes > %s THEN used_bytes - %s ELSE 0 END, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+			s.quotasTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		)
+		if _, err := ex.Exec(ctx, updQuota, reclaimedBytes, reclaimedBytes, nowTS, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
+			return nil, 0, err
+		}
+	}
+	return storageKeys, purged, nil
 }
 
 type stdRows struct{ *sql.Rows }

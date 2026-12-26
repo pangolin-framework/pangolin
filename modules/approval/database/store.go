@@ -46,6 +46,7 @@ type Store struct {
 }
 
 var _ approval.Store = (*Store)(nil)
+var _ approval.TaskAdminStore = (*Store)(nil)
 
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	if db == nil {
@@ -259,6 +260,54 @@ func (s *Store) CancelPendingTasks(ctx context.Context, requestID, stage string,
 	)
 	_, err = ex.Exec(ctx, q, dbport.TimestampParam(d, actedAt.UTC()), b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, requestID, stage)
 	return err
+}
+
+func (s *Store) ReassignTask(ctx context.Context, id string, newAssignee scope.PrincipalRef, comment string) error {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET assignee_kind = %s, assignee_id = %s, comment = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND state = 'pending'",
+		s.taskTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+	)
+	res, err := ex.Exec(ctx, q, newAssignee.Kind, newAssignee.ID, comment, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected == 0 {
+		return approval.ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) UpdateRequestStage(ctx context.Context, id, stage string, expectedVersion int64, updatedAt time.Time) error {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET current_stage = %s, version = version + 1, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND version = %s AND status = 'pending'",
+		s.reqTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+	)
+	res, err := ex.Exec(ctx, q, stage, dbport.TimestampParam(d, updatedAt.UTC()), b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id, expectedVersion)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected == 0 {
+		return approval.ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) InsertDelegation(ctx context.Context, del approval.Delegation) error {

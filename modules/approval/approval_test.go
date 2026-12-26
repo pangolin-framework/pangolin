@@ -135,4 +135,212 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Reassign & ReturnToStage on a fresh request.
+	var req2 approval.Request
+	var tasks2 []approval.Task
+	err = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		req2, tasks2, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po",
+			ResourceID:   "po-2",
+			Snapshot:     snap,
+			Stage:        "finance",
+			Assignees:    []scope.PrincipalRef{{Kind: "user", ID: "bob"}},
+			QuorumMode:   approval.QuorumAny,
+		})
+		return sErr
+	})
+	if err != nil || len(tasks2) != 1 || req2.CurrentStage != "finance" {
+		t.Fatalf("Submit po-2 = (%+v, %v, %v)", req2, tasks2, err)
+	}
+	daveCtx := bindAs("dave")
+	err = mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "alice"}, "bad"); !errors.Is(rErr, approval.ErrSelfApproval) {
+			t.Fatalf("reassign to maker = %v, want ErrSelfApproval", rErr)
+		}
+		reassigned, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "dave"}, "ooo")
+		if rErr != nil || reassigned.Assignee.ID != "dave" {
+			t.Fatalf("Reassign = (%+v, %v)", reassigned, rErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mgr.Within(daveCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		retReq, retTasks, rErr := svc.ReturnToStage(txCtx, tasks2[0].ID, "prep", []scope.PrincipalRef{{Kind: "user", ID: "carol"}, {Kind: "user", ID: "carol"}}, "fix memo")
+		if rErr != nil || retReq.CurrentStage != "prep" || len(retTasks) != 1 || retTasks[0].Assignee.ID != "carol" {
+			t.Fatalf("ReturnToStage = (%+v, %+v, %v)", retReq, retTasks, rErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Additional error/branch coverage for NewService, CreateDelegation, Submit, AddSigner, ListInbox, Reassign, ReturnToStage.
+	if _, err := approval.NewService(nil); !errors.Is(err, approval.ErrInvalid) {
+		t.Fatal(err)
+	}
+	plainSvc, _ := approval.NewService(plainApprovalStore{store}, approval.WithClock(clk))
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, err := svc.CreateDelegation(txCtx, "bob", "bob", clk.Now(), clk.Now().Add(time.Hour)); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.Submit(txCtx, approval.SubmitRequest{}); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.Submit(txCtx, approval.SubmitRequest{ResourceType: "po", ResourceID: "x", Assignees: []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, QuorumMode: approval.QuorumCustom, QuorumRequired: 5}); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.Submit(txCtx, approval.SubmitRequest{ResourceType: "po", ResourceID: "x", Assignees: []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, QuorumMode: "bogus"}); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reassign(txCtx, "", scope.PrincipalRef{Kind: "user", ID: "carol"}, "x"); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, err := plainSvc.Reassign(txCtx, tasks[0].ID, scope.PrincipalRef{Kind: "user", ID: "carol"}, "x"); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reassign(txCtx, "missing", scope.PrincipalRef{Kind: "user", ID: "carol"}, "x"); !errors.Is(err, approval.ErrNotFound) {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reassign(txCtx, tasks[0].ID, scope.PrincipalRef{Kind: "user", ID: "carol"}, "x"); !errors.Is(err, approval.ErrConflict) {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.ReturnToStage(txCtx, "", "s", []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, "x"); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, _, err := plainSvc.ReturnToStage(txCtx, tasks[0].ID, "s", []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, "x"); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.ReturnToStage(txCtx, "missing", "s", []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, "x"); !errors.Is(err, approval.ErrNotFound) {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.ReturnToStage(txCtx, tasks[0].ID, "s", []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, "x"); !errors.Is(err, approval.ErrConflict) {
+			t.Fatal(err)
+		}
+		inbox, err := svc.ListInbox(txCtx, scope.PrincipalRef{Kind: "user", ID: "carol"}, 10)
+		if err != nil || len(inbox) == 0 {
+			t.Fatalf("ListInbox = (%+v, %v)", inbox, err)
+		}
+		added, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{Kind: "user", ID: "eve"})
+		if err != nil || added.Assignee.ID != "eve" {
+			t.Fatalf("AddSigner = (%+v, %v)", added, err)
+		}
+		if _, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{}); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		// Unauthorized ReturnToStage by non-assignee/non-delegatee.
+		if _, _, err := svc.ReturnToStage(txCtx, added.ID, "prep2", []scope.PrincipalRef{{Kind: "user", ID: "frank"}}, "no"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("unauth return = %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		inbox, err := svc.ListInbox(txCtx, scope.PrincipalRef{Kind: "user", ID: "carol"}, 10)
+		if err != nil || len(inbox) == 0 {
+			t.Fatalf("carol inbox = (%+v, %v)", inbox, err)
+		}
+		// Invalid empty assignees list after skipping empty IDs.
+		if _, _, err := svc.ReturnToStage(txCtx, inbox[0].ID, "prep2", []scope.PrincipalRef{{Kind: "user", ID: ""}}, "no"); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatalf("empty assignee return = %v", err)
+		}
+		// Valid self-return rejection when maker tries to act via delegation/self.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Self-approval guard on ReturnToStage + rejection quorum outcome.
+	err = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, tSelf, err := svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-self", Snapshot: snap,
+			Assignees: []scope.PrincipalRef{{Kind: "user", ID: "alice"}}, QuorumMode: approval.QuorumAny,
+		})
+		if err != nil {
+			return err
+		}
+		if _, _, err := svc.ReturnToStage(txCtx, tSelf[0].ID, "prep", []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, "no"); !errors.Is(err, approval.ErrSelfApproval) {
+			t.Fatalf("self return = %v, want ErrSelfApproval", err)
+		}
+		if _, err := svc.Decide(txCtx, tSelf[0].ID, false, snap, "no"); !errors.Is(err, approval.ErrSelfApproval) {
+			t.Fatalf("self decide = %v, want ErrSelfApproval", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unauthorized Decide + rejection outcome path.
+	var rejTasks []approval.Task
+	err = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, rejTasks, err = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-rej", Snapshot: snap,
+			Assignees: []scope.PrincipalRef{{Kind: "user", ID: "bob"}, {Kind: "user", ID: "carol"}}, QuorumMode: approval.QuorumAll,
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mgr.Within(daveCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, err := svc.Decide(txCtx, rejTasks[1].ID, false, snap, "unauth"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("unauth decide = %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		r, err := svc.Decide(txCtx, rejTasks[1].ID, false, snap, "reject")
+		if err != nil || r.Status != "rejected" {
+			t.Fatalf("reject = (%+v, %v)", r, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing scope / outside UOW checks.
+	if _, err := svc.Reassign(ctx, "t", scope.PrincipalRef{Kind: "user", ID: "bob"}, "x"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Reassign(bobCtx, "t", scope.PrincipalRef{Kind: "user", ID: "bob"}, "x"); !errors.Is(err, uow.ErrRequired) {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.ReturnToStage(ctx, "t", "s", []scope.PrincipalRef{{Kind: "user", ID: "bob"}}, "x"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.ReturnToStage(bobCtx, "t", "s", []scope.PrincipalRef{{Kind: "user", ID: "bob"}}, "x"); !errors.Is(err, uow.ErrRequired) {
+		t.Fatal(err)
+	}
+	// Reassign & ReturnToStage on closed/rejected request + audit/workflow hook path on Decide/Reassign/ReturnToStage.
+	err = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		req3, t3, err := svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-3", Snapshot: snap,
+			Assignees: []scope.PrincipalRef{{Kind: "user", ID: "bob"}}, QuorumMode: approval.QuorumAll,
+		})
+		if err != nil {
+			return err
+		}
+		if err := store.UpdateRequestStatus(txCtx, req3.ID, "rejected", req3.Version, clk.Now()); err != nil {
+			return err
+		}
+		if _, err := svc.Reassign(txCtx, t3[0].ID, scope.PrincipalRef{Kind: "user", ID: "carol"}, "x"); !errors.Is(err, approval.ErrConflict) {
+			t.Fatalf("reassign closed req = %v", err)
+		}
+		if _, _, err := svc.ReturnToStage(txCtx, t3[0].ID, "prep", []scope.PrincipalRef{{Kind: "user", ID: "carol"}}, "x"); !errors.Is(err, approval.ErrConflict) {
+			t.Fatalf("return closed req = %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
+
+type plainApprovalStore struct{ approval.Store }

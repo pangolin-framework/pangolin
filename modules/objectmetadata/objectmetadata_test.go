@@ -132,10 +132,49 @@ func TestObjectMetadataLifecycleBatchLookupAndExistsSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// ExistsSubquery syntax sanity.
-	sqlClause, args, err := objectmetadata.ExistsSubquery(dbport.PostgresDialect, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}, "order", "o.id", "erp.sync", "external_id", "ERP-99", 2)
-	if err != nil || !strings.Contains(sqlClause, "EXISTS") || len(args) != 7 {
-		t.Fatalf("ExistsSubquery = (%q, %v, %v)", sqlClause, args, err)
+	// ExistsSubquery syntax sanity and adversarial input rejections.
+	owner := scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}
+	sqlClause, args, err := objectmetadata.ExistsSubquery(dbport.PostgresDialect, owner, "order", "o.id", "erp.sync", "external_id", "ERP-99", 2)
+	if err != nil || !strings.Contains(sqlClause, "EXISTS") || !strings.Contains(sqlClause, "$2") || len(args) != 7 {
+		t.Fatalf("ExistsSubquery PG = (%q, %v, %v)", sqlClause, args, err)
+	}
+	myClause, myArgs, err := objectmetadata.ExistsSubquery(dbport.MySQLDialect, owner, "order", "o.id", "erp.sync", "external_id", "ERP-99", 1)
+	if err != nil || !strings.Contains(myClause, "?") || len(myArgs) != 7 {
+		t.Fatalf("ExistsSubquery MySQL = (%q, %v, %v)", myClause, myArgs, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		owner scope.ScopeRef
+		expr  string
+		ns    string
+		val   string
+		idx   int
+	}{
+		{"sqli-expr", owner, "o.id OR 1=1; --", "erp.sync", "v", 1},
+		{"empty-expr", owner, "", "erp.sync", "v", 1},
+		{"bad-owner", scope.ScopeRef{}, "o.id", "erp.sync", "v", 1},
+		{"bad-ns", owner, "o.id", "BAD.NS", "v", 1},
+		{"bad-idx", owner, "o.id", "erp.sync", "v", 0},
+		{"oversized-val", owner, "o.id", "erp.sync", strings.Repeat("x", objectmetadata.MaxValueLength+1), 1},
+	} {
+		if _, _, err := objectmetadata.ExistsSubquery(dbport.SQLiteDialect, tc.owner, "order", tc.expr, tc.ns, "external_id", tc.val, tc.idx); !errors.Is(err, objectmetadata.ErrInvalid) && !errors.Is(err, scope.ErrInvalid) {
+			t.Fatalf("ExistsSubquery(%s) = %v, want invalid", tc.name, err)
+		}
+	}
+	// Real SQLite query execution using ExistsSubquery.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE test_orders (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO test_orders (id) VALUES ('ord-1'), ('ord-2')`); err != nil {
+		t.Fatal(err)
+	}
+	sqClause, sqArgs, err := objectmetadata.ExistsSubquery(dbport.SQLiteDialect, owner, "order", "o.id", "erp.sync", "external_id", "ERP-99", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matchedID string
+	if err := db.QueryRowContext(ctx, "SELECT o.id FROM test_orders o WHERE "+sqClause, sqArgs...).Scan(&matchedID); err != nil || matchedID != "ord-1" {
+		t.Fatalf("SQLite ExistsSubquery query = (%q, %v), want ord-1", matchedID, err)
 	}
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
 		entries, err := fs.ReadDir(omdb.MigrationsFor(eng), ".")

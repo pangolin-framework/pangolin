@@ -114,4 +114,115 @@ func TestFileManagementQuotaUploadMoveTrashAndRestore(t *testing.T) {
 	if err != nil || restored != 2 {
 		t.Fatalf("RestoreBatch = (%d, %v), want 2", restored, err)
 	}
+
+	// VisibilityFilter hides parent and descendants.
+	hiddenSvc, err := fm.NewService(store, memBlob, mgr,
+		fm.WithClock(clk),
+		fm.WithVisibilityFilter(func(_ context.Context, e fm.Entry) bool { return e.ID != dir.ID }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootVis, err := hiddenSvc.ListVisibleChildren(aCtx, ""); err != nil || len(rootVis) != 0 {
+		t.Fatalf("hidden root ListVisibleChildren = (%+v, %v)", rootVis, err)
+	}
+	if childVis, err := hiddenSvc.ListVisibleChildren(aCtx, dir.ID); err != nil || len(childVis) != 0 {
+		t.Fatalf("child under hidden parent = (%+v, %v)", childVis, err)
+	}
+	if allVis, err := svc.ListVisibleChildren(aCtx, dir.ID); err != nil || len(allVis) != 1 {
+		t.Fatalf("visible child = (%+v, %v)", allVis, err)
+	}
+
+	// RunCleanup rejects active UOW and negative retention.
+	if _, err := svc.RunCleanup(aCtx, -time.Second); !errors.Is(err, fm.ErrInvalid) {
+		t.Fatalf("negative retention = %v", err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadOnly, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, cErr := svc.RunCleanup(txCtx, time.Hour)
+		return cErr
+	}); !errors.Is(err, fm.ErrTxForbidden) {
+		t.Fatalf("cleanup in UOW = %v, want ErrTxForbidden", err)
+	}
+
+	// Seed expired active reservation and delete subtree into trash, then run cleanup.
+	if _, err := db.ExecContext(ctx, `INSERT INTO pangolin_filemanagement_entries (id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, active_name_key, storage_key, content_type, size_bytes, sha256, state, created_by, version, created_at, updated_at) VALUES ('f-exp','t-alpha','tenant','t-alpha','file',NULL,'exp.bin','exp.bin',NULL,'fm/exp','application/octet-stream',0,'','pending','alice',1,'2026-12-24T00:00:00Z','2026-12-24T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pangolin_filemanagement_reservations (id, tenant_id, scope_kind, scope_id, entry_id, reserved_bytes, principal_id, state, expires_at, created_at) VALUES ('r-exp','t-alpha','tenant','t-alpha','f-exp',5,'alice','active','2026-12-24T01:00:00Z','2026-12-24T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE pangolin_filemanagement_quotas SET reserved_bytes = 5 WHERE tenant_id='t-alpha'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.DeleteSoft(aCtx, dir.ID); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(48 * time.Hour)
+	rep, err := svc.RunCleanup(aCtx, 24*time.Hour)
+	if err != nil || rep.ReservationsReleased != 1 || rep.TrashPurged != 2 || rep.BlobsDeleted != 1 {
+		t.Fatalf("RunCleanup = (%+v, %v), want released=1 purged=2 blobs=1", rep, err)
+	}
+	var used, reserved int64
+	if err := db.QueryRowContext(ctx, `SELECT used_bytes, reserved_bytes FROM pangolin_filemanagement_quotas WHERE tenant_id='t-alpha'`).Scan(&used, &reserved); err != nil || used != 0 || reserved != 0 {
+		t.Fatalf("post-cleanup quota = (%d, %d, %v), want (0, 0)", used, reserved, err)
+	}
+	if _, err := memBlob.Get(ctx, f.StorageKey); err == nil {
+		t.Fatal("expected physical blob deleted after cleanup")
+	}
+
+	// Additional edge-case coverage for ListVisibleChildren, RunCleanup, Move, Open, Upload.
+	if _, err := fm.NewService(nil, memBlob, mgr); !errors.Is(err, fm.ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := svc.ListVisibleChildren(aCtx, "missing-dir"); err != nil {
+		t.Fatalf("missing ancestor = %v", err)
+	}
+	if rootChildren, err := svc.ListVisibleChildren(aCtx, ""); err != nil || len(rootChildren) != 0 {
+		t.Fatalf("empty root = (%+v, %v)", rootChildren, err)
+	}
+	d2, err := svc.CreateDirectory(aCtx, "", "MoveSrc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Move(aCtx, "", "", "x"); !errors.Is(err, fm.ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Move(aCtx, d2.ID, "", "MoveDst"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Open(aCtx, d2.ID); !errors.Is(err, fm.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "too-big.txt", ExpectedMaxSize: 3, Reader: bytes.NewReader([]byte("12345"))}); !errors.Is(err, fm.ErrTooLarge) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "dup.txt", ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("ab"))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "dup.txt", ConflictPolicy: fm.ConflictOverwrite, ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("cd"))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "dup.txt", ConflictPolicy: fm.ConflictAutoRename, ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("ef"))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "../bad", ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("x"))}); !errors.Is(err, fm.ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "ok.txt", ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("x"))}); err != nil {
+		t.Fatal(err)
+	}
+	errQuotaSvc, _ := fm.NewService(store, memBlob, mgr, fm.WithQuotaLimitFunc(func(context.Context) (int64, error) { return 0, errors.New("quota boom") }))
+	if _, err := errQuotaSvc.Upload(aCtx, fm.UploadRequest{Name: "q.txt", ExpectedMaxSize: 2, Reader: bytes.NewReader([]byte("x"))}); err == nil {
+		t.Fatal("expected quotaFn error")
+	}
+	// RunCleanup with nil ctx and non-CleanupStore fake store.
+	if _, err := svc.RunCleanup(nil, time.Hour); !errors.Is(err, fm.ErrInvalid) { //nolint:staticcheck // testing nil context rejection
+		t.Fatal(err)
+	}
+	plainSvc, _ := fm.NewService(plainFMStore{store}, memBlob, mgr, fm.WithClock(clk))
+	if _, err := plainSvc.RunCleanup(aCtx, time.Hour); !errors.Is(err, fm.ErrInvalid) {
+		t.Fatal(err)
+	}
 }
+
+type plainFMStore struct{ fm.Store }
