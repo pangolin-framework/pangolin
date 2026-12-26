@@ -76,6 +76,8 @@ func (s *Store) Acquire(ctx context.Context, lock objectlocking.Lock, now time.T
 	var q string
 	switch d.Engine {
 	case dbport.EngineMySQL:
+		// MySQL evaluates assignments left to right. Update expires_at last
+		// so every field tests the previous lease's expiry.
 		q = fmt.Sprintf(
 			"INSERT INTO %s (tenant_id, scope_kind, scope_id, object_type, object_id, token_hash, holder_principal_kind, holder_principal_id, acquired_at, expires_at, reason) VALUES (%s) "+
 				"ON DUPLICATE KEY UPDATE "+
@@ -83,8 +85,8 @@ func (s *Store) Acquire(ctx context.Context, lock objectlocking.Lock, now time.T
 				"holder_principal_kind = IF(expires_at <= %s, VALUES(holder_principal_kind), holder_principal_kind), "+
 				"holder_principal_id = IF(expires_at <= %s, VALUES(holder_principal_id), holder_principal_id), "+
 				"acquired_at = IF(expires_at <= %s, VALUES(acquired_at), acquired_at), "+
-				"expires_at = IF(expires_at <= %s, VALUES(expires_at), expires_at), "+
-				"reason = IF(expires_at <= %s, VALUES(reason), reason)",
+				"reason = IF(expires_at <= %s, VALUES(reason), reason), "+
+				"expires_at = IF(expires_at <= %s, VALUES(expires_at), expires_at)",
 			tbl, d.Placeholders(1, 11),
 			d.Placeholder(12), d.Placeholder(13), d.Placeholder(14),
 			d.Placeholder(15), d.Placeholder(16), d.Placeholder(17),
@@ -135,14 +137,40 @@ func (s *Store) Get(ctx context.Context, target objectlocking.Target) (objectloc
 		"SELECT tenant_id, scope_kind, scope_id, object_type, object_id, token_hash, holder_principal_kind, holder_principal_id, acquired_at, expires_at, reason FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND object_type = %s AND object_id = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
-	var row dbport.Row
+	args := []any{b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, target.ObjectType, target.ObjectID}
 	if ex, err := dbport.Current(ctx); err == nil {
-		row = ex.QueryRow(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, target.ObjectType, target.ObjectID)
-	} else if errors.Is(err, uow.ErrRequired) {
-		row = s.DB.QueryRowContext(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, target.ObjectType, target.ObjectID)
-	} else {
+		return scanLock(ex.QueryRow(ctx, q, args...))
+	} else if !errors.Is(err, uow.ErrRequired) {
 		return objectlocking.Lock{}, false, err
 	}
+	if d.Engine != dbport.EnginePostgres {
+		return scanLock(s.DB.QueryRowContext(ctx, q, args...))
+	}
+
+	// FORCE RLS hides a live lock on an unscoped connection. Keep the
+	// trusted binding and lookup on one connection and local to this read.
+	//archguard:allow-raw-sql reason=infrastructure object lock standalone read transaction setting PostgreSQL FORCE RLS scope outside business UOW
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return objectlocking.Lock{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`SELECT set_config('app.tenant_id',$1,true), set_config('app.scope_kind',$2,true), set_config('app.scope_id',$3,true)`,
+		b.Ref.TenantID, b.Ref.Kind, b.Ref.ID); err != nil {
+		return objectlocking.Lock{}, false, err
+	}
+	lock, found, err := scanLock(tx.QueryRowContext(ctx, q, args...))
+	if err != nil {
+		return objectlocking.Lock{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return objectlocking.Lock{}, false, err
+	}
+	return lock, found, nil
+}
+
+func scanLock(row dbport.Row) (objectlocking.Lock, bool, error) {
 	var l objectlocking.Lock
 	var rawAcq, rawExp any
 	if err := row.Scan(&l.TenantID, &l.ScopeKind, &l.ScopeID, &l.ObjectType, &l.ObjectID, &l.TokenHash, &l.Holder.Kind, &l.Holder.ID, &rawAcq, &rawExp, &l.Reason); err != nil {
