@@ -128,7 +128,9 @@ func setupDeclEnv(t *testing.T, env *ucharness.Env) (*hierarchy.DeclarativeStore
 	uc := &shMemUseChecker{blocked: map[scope.ScopeRef]bool{}}
 	useReg := scope.NewUseCheckerRegistry()
 	_ = useReg.Register("biz", uc)
-	ds, err := hierarchy.NewDeclarativeStore(env.AppDB, env.Dialect, clk, useReg)
+	// Pre-binding lookups and startup inventory use the read-only scope authority.
+	// Mutations continue to use the scoped application UOW.
+	ds, err := hierarchy.NewDeclarativeStore(env.WorkerDB, env.Dialect, clk, useReg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +256,7 @@ func TestUC_SH_02_DomainOwnedCustomScopeLifecycle(t *testing.T) {
 				t.Fatalf("expected ErrInUse, got %v", err)
 			}
 			// CheckInventory blocks startup when provider missing for stored kind.
-			kinds, err := scopecatalog.ListKinds(context.Background(), env.AppDB, env.Dialect)
+			kinds, err := scopecatalog.ListKinds(context.Background(), env.WorkerDB, env.Dialect)
 			if err != nil || !slices.Contains(kinds, "hospital.department") {
 				t.Fatalf("ListKinds = (%v, %v)", kinds, err)
 			}
@@ -320,7 +322,7 @@ func TestUC_SH_04_AncestrySnapshotAndReparentInvalidation(t *testing.T) {
 			}
 			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
 				Kind: "git.repo", Parents: []scope.ParentEdge{{ParentKind: "org.organization", Mode: scope.InheritPermissions}},
-				AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+				AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			})
 			bBefore, err := prov.Resolve(aliceBase, scope.PrincipalRef{Kind: "user", ID: "alice"}, repo)
 			if err != nil {
@@ -413,7 +415,7 @@ func TestUC_SH_06_HarborProjectRobotExactIsolation(t *testing.T) {
 				return nil
 			})
 			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
-				Kind: "harbor.project", AuthorityDB: env.AppDB, Dialect: env.Dialect,
+				Kind: "harbor.project", AuthorityDB: env.WorkerDB, Dialect: env.Dialect,
 				Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			})
 			pipe, _ := secid.NewPipeline(shStaticVerifier{
@@ -454,7 +456,7 @@ func TestUC_SH_07_ParentScopeSubtreeAndAllowlistRobot(t *testing.T) {
 			})
 			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
 				Kind: "harbor.project", Parents: []scope.ParentEdge{{ParentKind: "org.organization", Mode: scope.InheritPermissions}},
-				AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+				AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			})
 			pipe, _ := secid.NewPipeline(shStaticVerifier{
 				kind: secid.APIKeyKind,
@@ -496,7 +498,7 @@ func TestUC_SH_08_CreatorBoundKeyAcrossCustomHierarchy(t *testing.T) {
 				return ds.SetMembership(uCtx, repo, bob, "maintainer")
 			})
 			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
-				Kind: "git.repo", AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+				Kind: "git.repo", AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			})
 			if _, err := prov.CheckMembership(context.Background(), bob, repo); err != nil {
 				t.Fatal(err)

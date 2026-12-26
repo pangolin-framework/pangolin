@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,7 +100,7 @@ func TestUC_SH_12_RouteSlugResolverAndRenameSafety(t *testing.T) {
 				return ds.SetMembership(uCtx, r1, scope.PrincipalRef{Kind: "user", ID: "alice"}, "owner")
 			})
 			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
-				Kind: "git.repo", AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+				Kind: "git.repo", AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			})
 			rb, _ := scope.NewRegistryBuilder(secid.Identity)
 			_ = rb.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: secid.Identity}})
@@ -181,7 +180,7 @@ func TestUC_SH_13_PublicInternalPrivateVisibility(t *testing.T) {
 				return ds.SetMembership(uCtx, priv, scope.PrincipalRef{Kind: "user", ID: "alice"}, "owner")
 			})
 			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
-				Kind: "harbor.project", AuthorityDB: env.AppDB, Dialect: env.Dialect,
+				Kind: "harbor.project", AuthorityDB: env.WorkerDB, Dialect: env.Dialect,
 				Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 				AuthorizeFunc: func(_ context.Context, snap hierarchy.Snapshot, perm string) error {
 					if snap.Role == hierarchy.DefaultInternalReadRole || snap.Role == hierarchy.DefaultPublicReadRole {
@@ -254,39 +253,48 @@ func TestUC_SH_15_BarrierConcurrencyRaceAndRevocation(t *testing.T) {
 			ds, mgr, _, _ := setupDeclEnv(t, env)
 			aliceBase := authUserCtx(t, "t-alpha", "alice")
 			tReg, _ := scope.NewRegistry(secid.Identity, scope.TenantScopeProvider{Identity: secid.Identity})
-			aCtx, _ := tReg.Bind(aliceBase, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+			aCtx, err := tReg.Bind(aliceBase, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+			if err != nil {
+				t.Fatal(err)
+			}
 			proj := scope.ScopeRef{TenantID: "t-alpha", Kind: "harbor.project", ID: "conc-p1"}
 			if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
-				_, _ = ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: proj, Slug: "cp1"})
+				if _, err := ds.CreateNode(uCtx, hierarchy.DeclarativeNode{Ref: proj, Slug: "cp1"}); err != nil {
+					return err
+				}
 				return ds.SetMembership(uCtx, proj, scope.PrincipalRef{Kind: "user", ID: "alice"}, "owner")
 			}); err != nil {
 				t.Fatal(err)
 			}
-			prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
-				Kind: "harbor.project", AuthorityDB: env.AppDB, Dialect: env.Dialect,
+			prov, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+				Kind: "harbor.project", AuthorityDB: env.WorkerDB, Dialect: env.Dialect,
 				Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			})
-			const workers = 8
-			b := ucharness.NewBarrier(workers)
-			var wg sync.WaitGroup
-			var okOps atomic.Int32
-			wg.Add(workers)
-			for i := range workers {
-				go func(idx int) {
-					defer wg.Done()
-					b.Wait()
-					if idx == 0 {
-						_ = mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
-							return ds.RemoveMembership(uCtx, proj, scope.PrincipalRef{Kind: "user", ID: "alice"})
-						})
-						return
-					}
-					if _, err := prov.Resolve(aliceBase, scope.PrincipalRef{Kind: "user", ID: "alice"}, proj); err == nil {
-						okOps.Add(1)
-					}
-				}(i)
+			if err != nil {
+				t.Fatal(err)
 			}
-			wg.Wait()
+			if _, err := prov.Resolve(aliceBase, scope.PrincipalRef{Kind: "user", ID: "alice"}, proj); err != nil {
+				t.Fatalf("expected membership before revocation: %v", err)
+			}
+			const workers = 8
+			var okOps atomic.Int32
+			errs := ucharness.RunBarrier(workers, func(idx int) error {
+				if idx == 0 {
+					return mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+						return ds.RemoveMembership(uCtx, proj, scope.PrincipalRef{Kind: "user", ID: "alice"})
+					})
+				}
+				_, err := prov.Resolve(aliceBase, scope.PrincipalRef{Kind: "user", ID: "alice"}, proj)
+				if err == nil {
+					okOps.Add(1)
+				} else if !errors.Is(err, scope.ErrDenied) {
+					return err
+				}
+				return nil
+			})
+			if len(errs) != 0 {
+				t.Fatalf("concurrent revoke: %v", errs)
+			}
 			// After revocation barrier completes, future Resolve MUST fail closed.
 			if _, err := prov.Resolve(aliceBase, scope.PrincipalRef{Kind: "user", ID: "alice"}, proj); !errors.Is(err, scope.ErrDenied) {
 				t.Fatalf("post-revoke Resolve = %v, want ErrDenied (concurrent ok=%d)", err, okOps.Load())
@@ -476,7 +484,7 @@ func TestJRN_SH_01_HarborProjectAndScopedRobotJourney(t *testing.T) {
 		)
 		clk := clock.NewFake(time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC))
 		useReg := scope.NewUseCheckerRegistry()
-		ds, err := hierarchy.NewDeclarativeStore(env.AppDB, env.Dialect, clk, useReg)
+		ds, err := hierarchy.NewDeclarativeStore(env.WorkerDB, env.Dialect, clk, useReg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -505,7 +513,7 @@ func TestJRN_SH_01_HarborProjectAndScopedRobotJourney(t *testing.T) {
 		}
 		prov, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
 			Kind: "harbor.project", Parents: []scope.ParentEdge{{ParentKind: "org.organization", Mode: scope.InheritPermissions}},
-			AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+			AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 			AuthorizeFunc: func(_ context.Context, snap hierarchy.Snapshot, perm string) error {
 				if snap.Role == hierarchy.DefaultPublicReadRole && perm != "artifacts.pull" {
 					return scope.ErrDenied
@@ -626,7 +634,7 @@ func TestJRN_SH_02_GitRepoTransferAndFourLayerEnvJourney(t *testing.T) {
 			"t-alpha", "user", "alice", "active", 1,
 		)
 		clk := clock.NewFake(time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC))
-		ds, err := hierarchy.NewDeclarativeStore(env.AppDB, env.Dialect, clk, scope.NewUseCheckerRegistry())
+		ds, err := hierarchy.NewDeclarativeStore(env.WorkerDB, env.Dialect, clk, scope.NewUseCheckerRegistry())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -652,11 +660,11 @@ func TestJRN_SH_02_GitRepoTransferAndFourLayerEnvJourney(t *testing.T) {
 		}
 		repoProv, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
 			Kind: "git.repo", Parents: []scope.ParentEdge{{ParentKind: "org.organization", Mode: scope.InheritPermissions}},
-			AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+			AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 		})
 		envProv, _ := hierarchy.NewProvider(hierarchy.ProviderConfig{
 			Kind: "workspace.env", Parents: []scope.ParentEdge{{ParentKind: "git.repo", Mode: scope.InheritPermissions}},
-			AuthorityDB: env.AppDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
+			AuthorityDB: env.WorkerDB, Dialect: env.Dialect, Identity: secid.Identity, LoadNode: ds.LoadNodeFunc(),
 		})
 		rb, _ := scope.NewRegistryBuilder(secid.Identity)
 		_ = rb.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: secid.Identity}})
