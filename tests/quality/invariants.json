@@ -1348,5 +1348,75 @@
         "tests/usecases/modules/tenantmanagement.TestUC_TM_01_HostControlPlaneIsolationAndReplay"
       ]
     }
+  },
+  {
+    "id": "INV-CACHE-001",
+    "owner": "kernel/cache",
+    "statement": "Host DI 內建注入 kernel/cache.Store 與 kernel/cache.Options Singleton（套用 KeyPrefix），當 cache.require_distributed=true 且後端為 memory 或 nop 時於 StartupChecks 前 fail-closed 拒絕啟動。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "預設後端為 memory 且套用 KeyPrefix/config 覆蓋；require_distributed=true 搭 memory/nop 回錯拒啟，搭自訂分散式後端通過啟動。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_01_HostDIAndRequireDistributedStartupGuard"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-002",
+    "owner": "persistence/uow",
+    "statement": "uow.InWriteTransaction 於 ReadWrite root 與其巢狀 ReadOnly child 皆回傳 true 並繞過快取讀寫；CacheInvalidateAfterCommit 僅於交易 Committed 後執行，Rollback 絕不觸發失效。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-02"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "ReadOnly root 命中快取且 load=1；ReadWrite root 與巢狀 ReadOnly child 繞過快取；Rollback 後 epoch 鍵維持原值。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_02_UOWRYOWChildReadOnlyBypassAndNoRollbackPoisoning"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-003",
+    "owner": "tenancy",
+    "statement": "版本戳讀取透過 SetNX Epoch 與 CacheReadStamped 防止並行慢讀回填舊值，撤權與成員失效後下一讀取即刻看到最新授權狀態，Singleflight leader 取消不毒害 waiter。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-03"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "慢讀於屏障中停頓期間撤權失效，放行後下次 Check 回傳 fresh 或 ErrDenied；leader cancel 後 waiter 正常獲得 winner。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_03_ImmediateRevocationUnderConcurrentSlowReaderBarrier"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-004",
+    "owner": "security/keyring",
+    "statement": "外部快取不存放明文金鑰或敏感機密；快取故障一律降級回權威來源而不 fail-open；platform/cache.NewScoped 對 AuthorityRevision 做 SHA-256 摘要並以資源層 pver 執行 O(1) 私有失效。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-04"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "攔截寫入外部快取之 value 確認不含明文金鑰；failing store 下仍回傳 ErrDenied；Scoped Private Delete 後 Get 立即 miss。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_04_NoSecretInExternalCacheAndNeverFailOpen"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-005",
+    "owner": "kernel/cache",
+    "statement": "單請求 memo 僅於顯式安裝 WithRequestMemo 時去重，共享 context.Background 絕不快取，且 uow.Detach 與 Impersonate 必須清除既有請求 memo。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-05"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "同請求內 Check 僅執行 1 次；Background 兩次呼叫執行 2 次；Detach 與 Impersonate 後 MemoGet 回傳 false。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear"
+      ]
+    }
   }
 ]

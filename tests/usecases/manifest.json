@@ -4417,5 +4417,75 @@
     "status": "catalogued",
     "spec": [],
     "invariants": ["INV-TM-001"]
+  },
+  {
+    "id": "UC-CACHE-01",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/cache.TestUC_CACHE_01_HostDIAndRequireDistributedStartupGuard",
+    "subtests": [
+      "happy-host-injects-memory-singleton-and-options",
+      "negative-require-distributed-rejects-memory-and-nop",
+      "boundary-custom-distributed-backend-passes-startup-guard"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR27"],
+    "invariants": ["INV-CACHE-001"]
+  },
+  {
+    "id": "UC-CACHE-02",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/cache.TestUC_CACHE_02_UOWRYOWChildReadOnlyBypassAndNoRollbackPoisoning",
+    "subtests": [
+      "happy-readonly-root-reads-and-populates-stamped-cache",
+      "negative-rw-root-and-ro-child-bypass-cache",
+      "boundary-rollback-skips-post-commit-invalidation"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR27"],
+    "invariants": ["INV-CACHE-002"]
+  },
+  {
+    "id": "UC-CACHE-03",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/cache.TestUC_CACHE_03_ImmediateRevocationUnderConcurrentSlowReaderBarrier",
+    "subtests": [
+      "happy-concurrent-slow-reader-never-poisons-revoked-epoch",
+      "negative-invalidated-membership-reloads-fresh-authority",
+      "boundary-singleflight-leader-cancel-does-not-poison-waiter"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR27"],
+    "invariants": ["INV-CACHE-003"]
+  },
+  {
+    "id": "UC-CACHE-04",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/cache.TestUC_CACHE_04_NoSecretInExternalCacheAndNeverFailOpen",
+    "subtests": [
+      "happy-keyring-stores-only-non-secret-epoch-stamps",
+      "negative-cache-outage-falls-back-without-fail-open",
+      "boundary-scoped-cache-hashes-authority-revision-and-invalidates-private-o1"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR27"],
+    "invariants": ["INV-CACHE-004"]
+  },
+  {
+    "id": "UC-CACHE-05",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/cache.TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear",
+    "subtests": [
+      "happy-memo-deduplicates-within-single-request",
+      "negative-detach-and-impersonation-clear-memo",
+      "boundary-background-context-without-memo-never-caches"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR27"],
+    "invariants": ["INV-CACHE-005"]
   }
 ]

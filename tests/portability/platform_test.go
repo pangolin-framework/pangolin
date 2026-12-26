@@ -2425,6 +2425,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	t.Run("V011ModulesPortability", func(t *testing.T) {
 		testV011ModulesPortability(t, h, dialect, mgr, aliceCtx, eventStore, cronStore, alice)
 	})
+	t.Run("CachePortability", func(t *testing.T) {
+		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
+	})
 }
 
 func testV011ModulesPortability(

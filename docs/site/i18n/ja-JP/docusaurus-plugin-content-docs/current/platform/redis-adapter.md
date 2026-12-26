@@ -20,7 +20,7 @@ go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
 
 | コンストラクタ | 対応ポート／用途 | 関連ドキュメント |
 |---|---|---|
-| `NewKernelCache` / `Module` | 複数インスタンス共有の `kernel/cache.Store` を提供し、監査付き `b.Replace` で Host 標準の DI シングルトンを置換（`AppName`／`AppVersion` 指定時は `platform/cache.NewScoped` もエクスポート） | [キャッシュと短期状態](cache.md) |
+| `NewKernelCache` / `Module` | 複数インスタンス共有の `kernel/cache.Store`／`SetNXStore`（参照カウント付き Singleflight）を提供し、監査付き `b.Replace` で Host 標準の DI シングルトンを置換。`CacheOptions == nil` の場合はホストの `di.CacheOptionsKey` を保持し `KeyPrefix` を継承（`AppName`／`AppVersion` 指定時は `platform/cache.NewScoped` もエクスポート） | [キャッシュと短期状態](cache.md) |
 | `NewCache` | 複数インスタンス共有の `cache.Store`（自動 Scope キーと明示的 `HostResource`） | [キャッシュと短期状態](cache.md) |
 | `NewEphemeralStore` | 短期認証状態 `cache.EphemeralStore`（`SetNX`・`GetAndDelete`・`CompareAndSwap`・`IncrementWindow`） | [キャッシュと短期状態](cache.md) |
 | `NewLocker` | Cluster Hash Tag 付き Lua スクリプトで原子ロック取得＋単調増加 Fencing Token を実現 | [分散ロック](distributed-locks-and-redis.md) |

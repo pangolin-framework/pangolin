@@ -12,4 +12,4 @@ NewMemory 可另注入一個 Publisher。Delete 先移除本機值，再發布�
 
 ## 橋接 `kernel/cache.Store`（v0.11.0-dev）
 
-`NewScoped(store, application, version)` 將 Host DI 注入的統一 `kernel/cache.Store`（例如預設單機 `Memory` 或 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，讓既有 Scoped Cache 呼叫端與底層分散式快取共享同一後端。
+`NewScoped(store, application, version)` 將 Host DI 注入的統一 `kernel/cache.Store`（例如預設單機 `Memory` 或 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，讓既有 Scoped Cache 呼叫端與底層分散式快取共享同一後端。`AuthorityRevision` 先以 SHA-256 摘要避免大型 HMAC 膨脹外部鍵長，且 `Private: true` 資源以資源層 `pver` 版本鍵實現 O(1) 全變體失效。

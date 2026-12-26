@@ -71,7 +71,8 @@
         "transport/http:FuzzRouteScopeResolver",
         "security/scope:FuzzScopeAncestryChain",
         "security/pii:FuzzPIICodecAndBlindIndex",
-        "kernel/cache:FuzzKeyEncodeAndMemoryStore"
+        "kernel/cache:FuzzKeyEncodeAndMemoryStore",
+        "security/policy:FuzzCachedGrantStoreMatchesInner"
       ]
     },
     "T3_adversarial_security": {

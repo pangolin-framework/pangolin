@@ -107,10 +107,11 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 `v0.11.0` 新增零內部依賴的 `kernel/cache` 作為全框架統一的快取 Port，並比照 `kernel/clock` 由 Host 透過 DI 內建注入：
 
 - **鍵結構與防碰撞**：`kernel/cache.NewKey` 與 `HostKey` 使用互斥分區標記（`:t:`／`:h:`），並轉義 `:` 與拒絕萬用字元 `*`。
-- **Host 組裝與啟動防呆**：`kernel/runtime` 預設註冊單機有界 `kernel/cache.Memory` Singleton；可透過 `app.WithCache(store)` 與 `app.WithCacheOptions(opts)` 覆蓋，並於多實例環境設定 `cache.require_distributed=true`（啟動前若後端仍為 `memory` 或 `nop`，立即 fail-closed 拒絕啟動）。
-- **UOW 交易感知輔助**：`persistence/uow` 提供 `InWriteTransaction`、`AfterCommit`、`CacheReadThrough` 與 `CacheInvalidateAfterCommit`；處於 `ReadWrite` UOW 時繞過快取讀寫，失效一律延後至 Commit 成功後執行，`uow.Detach` 同步清除請求級 Memo。
-- **橋接 Scoped Cache**：`platform/cache.NewScoped(store, appName, appVersion)` 可將注入的 `kernel/cache.Store`（例如 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`。
-- **外部快取零密鑰原則**：`security/keyring`（僅存非機密版本戳）、`modules/identity`（脫敏快照）、`platform/settings`（密文維持密文）與 `persistence/tenantdb`（僅存 `EncryptedDSN` 密文）皆不將明文機密寫入外部快取；熱路徑全面採用 O(1) 版本戳／Epoch 失效。
+- **Host 組裝、建構子注入與啟動防呆**：`kernel/runtime` 預設註冊單機有界 `kernel/cache.Memory` Singleton（O(log N) min-heap 最早過期淘汰並套用 `Options.KeyPrefix`）；框架模組採顯式建構子注入（`foundation` 範本匯出 `ScopedCache`、以 `policy.NewCachedGrantStore` 包裝授權儲存，並以 `kcache.Nop()` 包裝 `tenancy.CachedAuthority` 僅啟用單請求 Memo）；可透過 `app.WithCache(store)` 與 `app.WithCacheOptions(opts)` 覆蓋，並於多實例環境設定 `cache.require_distributed=true`（啟動前若後端仍為 `memory` 或 `nop`，立即 fail-closed 拒絕啟動）。
+- **UOW 交易感知與版本戳慢讀防護**：`persistence/uow` 提供 `InWriteTransaction`（`ReadWrite` root 與其內巢狀 `ReadOnly` child 皆為 `true`）、`AfterCommit`、`CacheReadThrough`、`CacheReadStamped`（搭配 `kcache.LoadEpoch` 的 `SetNX` 隨機 token 收斂防止並行慢讀回填舊值）與 `CacheInvalidateAfterCommit`；失效一律延後至 Commit 成功後執行。
+- **單請求 Memo 入口與清除**：HTTP `Pipeline`、`Endpoints`、`platform/jobs.Worker` 與 `events/inbox.Worker` 統一安裝 `kcache.WithRequestMemo`，使同請求內 `tenancy.CachedAuthority` 去重；`uow.Detach` 與 `security/identity.Impersonate` 同步清除既有請求 Memo。
+- **橋接 Scoped Cache**：`platform/cache.NewScoped(store, appName, appVersion)` 將注入的 `kernel/cache.Store`（例如 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，對 `AuthorityRevision` 做 SHA-256 摘要並以資源層 `pver` 實現 `Private: true` O(1) 失效。
+- **跨請求權限快取邊界與零密鑰原則**：`modules/organization` 與 `security/scope/hierarchy` 的 `Admit`／`CheckMembership` 預設繞過跨請求快取，僅於顯式開啟 `AllowCrossRequestAdmitCache: true` 時啟用；外部更新 `pangolin_security.tenant_memberships` 時必須呼叫 `tenancy.InvalidateTenantMembership`（否則以 TTL 為陳舊上限）。`security/keyring`（僅存非機密版本戳）、`modules/identity`（脫敏快照與 `accsessver`）、`platform/settings`（密文維持密文）與 `persistence/tenantdb`（僅存 `EncryptedDSN` 密文且熱連線池命中時仍驗證金鑰未撤銷）皆不將明文機密寫入外部快取。
 
 ## 下一步
 

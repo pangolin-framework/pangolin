@@ -107,10 +107,11 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 `v0.11.0` ではフレームワーク全体で共有する内部依存ゼロの統一キャッシュポート `kernel/cache` を追加し、`kernel/clock` と同様に Host DI コンテナから標準注入します：
 
 - **衝突しないパーティションキー**：`kernel/cache.NewKey` と `HostKey` は排他的なマーカー（`:t:`／`:h:`）を用い、コロンをエスケープし、ワイルドカード `*` を拒否します。
-- **Host 組み立てと起動時フェイルクローズ**：`kernel/runtime` は既定で上限付き単一ノードの `kernel/cache.Memory` シングルトンを登録します。`app.WithCache(store)` と `app.WithCacheOptions(opts)` で差し替え可能で、`cache.require_distributed=true` を有効にすると、バックエンドが `memory` または `nop` のままでは `StartupChecks` 前に起動を拒否します。
-- **UOW 連携ヘルパー**：`persistence/uow` は `InWriteTransaction`、`AfterCommit`、`CacheReadThrough`、`CacheInvalidateAfterCommit` を提供します。`ReadWrite` UOW 内ではキャッシュの読み書きをバイパスし、無効化はコミット後のみ実行し、`uow.Detach` はリクエスト単位のメモを消去します。
-- **Scoped ブリッジ**：`platform/cache.NewScoped(store, appName, appVersion)` は注入された `kernel/cache.Store`（例：`platform/cache/redis.KernelCache`）を完全な Tenant／Scope キー自動付与の `platform/cache.Store` へ変換します。
-- **外部キャッシュへの機密非保存**：`security/keyring`（非機密バージョンスタンプのみ）、`modules/identity`（マスク済みスナップショット）、`platform/settings`（暗号文のまま保持）、`persistence/tenantdb`（`EncryptedDSN` のみ）はいずれも平文の機密情報を外部キャッシュへ保存せず、ホットパスは O(1) バージョンスタンプ／Epoch 無効化を採用しています。
+- **Host 組み立て・コンストラクタ DI・起動時フェイルクローズ**：`kernel/runtime` は既定で上限付き単一ノードの `kernel/cache.Memory` シングルトン（O(log N) min-heap 期限切れ優先削除、`Options.KeyPrefix` 適用）を登録します。フレームワークモジュールは明示的なコンストラクタ注入を採用し（`foundation` テンプレートは `ScopedCache` をエクスポートし、`policy.NewCachedGrantStore` で認可ストアをラップし、`tenancy.CachedAuthority` は `kcache.Nop()` でリクエスト単位メモのみ有効化）、`app.WithCache(store)` と `app.WithCacheOptions(opts)` で差し替え可能です。`cache.require_distributed=true` を有効にすると、`memory` または `nop` のままでは `StartupChecks` 前に起動を拒否します。
+- **UOW 連携ヘルパーとバージョンスタンプ**：`persistence/uow` は `InWriteTransaction`（`ReadWrite` ルートおよび入れ子の `ReadOnly` 子トランザクション双方で `true`）、`AfterCommit`、`CacheReadThrough`、`CacheReadStamped`（`kcache.LoadEpoch` の `SetNX` 収束と併用して遅延読み取りの汚染を防止）、`CacheInvalidateAfterCommit` を提供し、無効化はコミット成功後のみ実行します。
+- **リクエストメモ入口とクリア**：HTTP `Pipeline`・`Endpoints`・`platform/jobs.Worker`・`events/inbox.Worker` が `kcache.WithRequestMemo` を設定して同一リクエスト内の `tenancy.CachedAuthority` を重複排除し、`uow.Detach` と `security/identity.Impersonate` が既存メモを消去します。
+- **Scoped ブリッジ**：`platform/cache.NewScoped(store, appName, appVersion)` は注入された `kernel/cache.Store`（例：`platform/cache/redis.KernelCache`）を自動分離の `platform/cache.Store` へ変換し、`AuthorityRevision` を SHA-256 でハッシュ化し、`Private: true` をリソース単位の `pver` で O(1) 無効化します。
+- **クロスリクエスト認可キャッシュ境界と機密非保存**：`modules/organization` と `security/scope/hierarchy` の `Admit`／`CheckMembership` は既定でクロスリクエストキャッシュをバイパスし、`AllowCrossRequestAdmitCache: true` 指定時のみ有効化します。外部から `pangolin_security.tenant_memberships` を更新する場合は `tenancy.InvalidateTenantMembership` を呼び出す必要があります（未呼び出し時は TTL が整合性境界）。`security/keyring`（バージョンスタンプのみ）、`modules/identity`（マスク済みスナップショットと `accsessver`）、`platform/settings`（暗号文のまま保持）、`persistence/tenantdb`（`EncryptedDSN` のみ保存し、接続プールヒット時も鍵失効を検証）はいずれも平文の機密情報を外部キャッシュへ保存しません。
 
 ## 次のステップ
 

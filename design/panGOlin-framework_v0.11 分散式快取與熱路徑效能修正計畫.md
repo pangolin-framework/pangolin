@@ -520,3 +520,14 @@ python -m unittest discover -v -s tests/verification -p test_*.py
 2. **WP-C2**：`security/keyring` → `modules/identity` → `modules/apikey`（含 Touch 節流）→ `tenancy`（含 Request Memo）→ `security/scope`（`organization` / `hierarchy`）→ `security/policy`（`CachedGrantStore`）。
 3. **WP-C3**：`platform/settings` → `platform/features` → `platform/i18n` → `persistence/tenantdb`（`RouteCache`）→ `modules/tenantmanagement`。
 4. **WP-C4**：`ADR27`、T1–T6 測試與 `Fuzz*`、`contracts.py freeze-api`、`template_bundle.py`、文件與三語系同步、全量驗證報告。
+
+---
+
+<a id="s-cache-invariants"></a>
+## 9. 核心快取不變量（INV-CACHE-001–INV-CACHE-005）
+
+- **`INV-CACHE-001`（Host DI 與分散式啟動防呆）**：`kernel/runtime` 與 `kernel/app` 內建注入 `kernel/cache.Store` 與 `kernel/cache.Options` Singleton（`KeyPrefix` 套用至預設 `Memory`）；當 `cache.require_distributed=true` 且解析後端為 `memory` 或 `nop` 時，必須於 `StartupChecks` 前 fail-closed 拒絕啟動。
+- **`INV-CACHE-002`（UOW 寫入繞過與無回滾污染）**：`uow.InWriteTransaction` 在 `ReadWrite` root 與其內巢狀 `ReadOnly` child 皆回傳 `true` 並繞過快取讀寫；`CacheInvalidateAfterCommit` 僅於交易 `Committed` 後執行，`Rollback` 或 `Unknown` 不得使快取失效或寫入髒資料。
+- **`INV-CACHE-003`（並行慢讀屏障與即時撤權）**：版本戳讀取必須透過 `kcache.LoadEpoch`（`SetNX` 隨機 token 收斂）＋ `uow.CacheReadStamped`（先取戳後查 DB、寫入前核對戳記）；多層祖先快取使用 seqlock 驗證；並行慢讀絕不得於撤權／停用／刪除提交後把舊值回填進新版本戳。
+- **`INV-CACHE-004`（零機密外洩與永不 Fail-Open）**：外部共享快取不得存放明文密碼雜湊、私鑰／對稱金鑰材料、TOTP 密鑰或明文 DSN；`platform/cache.NewScoped` 對 `AuthorityRevision` 做 SHA-256 摘要並以資源層 `pver` 實現 `Private` O(1) 失效；快取故障一律降級回權威來源並維持 Fail-Closed，`PurposeDSNEncryption` 金鑰撤銷於熱連線池命中時仍即刻拒絕。
+- **`INV-CACHE-005`（單請求 Memo 去重與邊界清除）**：HTTP `Pipeline`、`Endpoints`、`platform/jobs.Worker` 與 `events/inbox.Worker` 入口統一安裝 `kcache.WithRequestMemo`，使同請求內 `tenancy.CachedAuthority` 去重；無 memo 的共享 `context.Background()` 永不快取；`uow.Detach` 與 `security/identity.Impersonate` 必須清除既有請求 Memo。
