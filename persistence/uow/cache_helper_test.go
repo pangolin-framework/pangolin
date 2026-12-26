@@ -182,4 +182,139 @@ func TestUOWCacheHelpersAfterCommitAndDetachMemo(t *testing.T) {
 	if _, ok := kcache.MemoGet[string](detached, key); ok {
 		t.Fatal("uow.Detach must clear request memo")
 	}
+
+	// Nil/nop/zero-TTL fast paths bypass cache cleanly.
+	if v, err := uow.CacheReadThrough(ctx, nil, key, time.Minute, func(context.Context) (string, error) { return "nil", nil }); err != nil || v != "nil" {
+		t.Fatalf("nil store: %q %v", v, err)
+	}
+	if v, err := uow.CacheReadThrough(ctx, kcache.Nop(), key, time.Minute, func(context.Context) (string, error) { return "nop", nil }); err != nil || v != "nop" {
+		t.Fatalf("nop store: %q %v", v, err)
+	}
+	if v, err := uow.CacheReadThrough(ctx, mem, key, 0, func(context.Context) (string, error) { return "zero", nil }); err != nil || v != "zero" {
+		t.Fatalf("zero ttl: %q %v", v, err)
+	}
+	if err := uow.CacheInvalidateAfterCommit(ctx, nil, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := uow.CacheInvalidateAfterCommit(ctx, kcache.Nop(), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := uow.CacheInvalidateAfterCommit(ctx, mem); err != nil {
+		t.Fatal(err)
+	}
+	// Set error degrades gracefully while returning loaded value.
+	setOnlyErr := failingSetCache{inner: mem, setErr: errors.New("write fail")}
+	if v, err := uow.CacheReadThrough(ctx, setOnlyErr, key, time.Minute, func(context.Context) (string, error) { return "ok-write-fail", nil }); err != nil || v != "ok-write-fail" {
+		t.Fatalf("set err degrade: %q %v", v, err)
+	}
+}
+
+type failingSetCache struct {
+	inner  *kcache.Memory
+	setErr error
+}
+
+func (f failingSetCache) Get(ctx context.Context, k kcache.Key) ([]byte, bool, error) {
+	return f.inner.Get(ctx, k)
+}
+func (f failingSetCache) Set(context.Context, kcache.Key, []byte, time.Duration) error {
+	return f.setErr
+}
+func (f failingSetCache) Delete(ctx context.Context, k kcache.Key) error {
+	return f.inner.Delete(ctx, k)
+}
+func (f failingSetCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error {
+	return f.inner.DeleteMany(ctx, keys...)
+}
+func (f failingSetCache) GetMany(ctx context.Context, keys []kcache.Key) (map[kcache.Key][]byte, error) {
+	return f.inner.GetMany(ctx, keys)
+}
+func (f failingSetCache) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
+	return f.inner.SetMany(ctx, items, ttl)
+}
+func (f failingSetCache) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
+	return f.inner.Load(ctx, k, ttl, load)
+}
+
+func TestManagedFIFONextAndRollbackStatusHelpers(t *testing.T) {
+	if err := uow.RollbackStatus(context.Background()); !errors.Is(err, uow.ErrRequired) {
+		t.Fatalf("RollbackStatus outside UOW: %v", err)
+	}
+	if err := uow.ForceRootRollback(context.Background(), nil); !errors.Is(err, uow.ErrRequired) {
+		t.Fatalf("ForceRootRollback outside UOW: %v", err)
+	}
+
+	limitErr := errors.New("limit reached")
+	q := uow.NewManagedFIFO[string](1, limitErr)
+	mgr, err := uow.NewManager(cacheTestResource{}, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: identity.PrincipalUser, ID: "u1"}, "t1", true
+	}
+	reg, _ := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	ctx, _ := reg.Bind(t.Context(), scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	attached := q.Attach(ctx)
+	// Outside UOW Next returns zero/false/nil safely.
+	if _, ok, err := q.Next(attached); err != nil || ok {
+		t.Fatalf("unscoped Next: ok=%v err=%v", ok, err)
+	}
+	// Inside ReadWrite UOW: Append, Next, empty Next closes queue, then ErrClosed.
+	if err := mgr.Within(attached, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := uow.RollbackStatus(txCtx); err != nil {
+			return err
+		}
+		if err := uow.CheckStatement(txCtx, "WITH cte AS (SELECT 1) SELECT * FROM cte"); err != nil {
+			return err
+		}
+		if err := uow.CheckStatement(txCtx, "UPDATE t SET a = 1"); err != nil {
+			return err
+		}
+		if err := uow.CheckStatement(txCtx, "INSERT INTO t VALUES (1)"); err != nil {
+			return err
+		}
+		if err := uow.CheckStatement(txCtx, "DELETE FROM t WHERE id = 1"); err != nil {
+			return err
+		}
+		if err := q.Append(txCtx, "hello"); err != nil {
+			return err
+		}
+		if v, ok, err := q.Next(txCtx); err != nil || !ok || v != "hello" {
+			t.Fatalf("Next item: %q %v %v", v, ok, err)
+		}
+		if _, ok, err := q.Next(txCtx); err != nil || ok {
+			t.Fatalf("Next empty close: %v %v", ok, err)
+		}
+		if err := q.Append(txCtx, "after-close"); !errors.Is(err, uow.ErrClosed) {
+			t.Fatalf("Append after close: %v", err)
+		}
+		if err := uow.ForceRootRollback(txCtx, errors.New("forced")); err != nil {
+			return err
+		}
+		if err := uow.RollbackStatus(txCtx); !errors.Is(err, uow.ErrRollbackOnly) {
+			t.Fatalf("expected ErrRollbackOnly after ForceRootRollback, got %v", err)
+		}
+		return nil
+	}); !errors.Is(err, uow.ErrRollbackOnly) {
+		t.Fatalf("expected ErrRollbackOnly from Within, got %v", err)
+	}
+	// Limit exceeded marks rollback.
+	if err := mgr.Within(attached, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if err := q.Append(txCtx, "a"); err != nil {
+			return err
+		}
+		if err := q.Append(txCtx, "b"); !errors.Is(err, limitErr) {
+			t.Fatalf("expected limitErr, got %v", err)
+		}
+		return nil
+	}); !errors.Is(err, uow.ErrRollbackOnly) && !errors.Is(err, limitErr) {
+		t.Fatalf("expected rollback error from Within, got %v", err)
+	}
 }

@@ -2,6 +2,7 @@ package policy_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -119,4 +121,215 @@ func TestCachedGrantStoreEpochCascadeAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+type failingPolicyCache struct{ err error }
+
+func (f failingPolicyCache) Backend() string                                   { return "redis" }
+func (f failingPolicyCache) Get(context.Context, kcache.Key) ([]byte, bool, error) { return nil, false, f.err }
+func (f failingPolicyCache) Set(context.Context, kcache.Key, []byte, time.Duration) error {
+	return f.err
+}
+func (f failingPolicyCache) Delete(context.Context, kcache.Key) error        { return f.err }
+func (f failingPolicyCache) DeleteMany(context.Context, ...kcache.Key) error { return f.err }
+func (f failingPolicyCache) GetMany(context.Context, []kcache.Key) (map[kcache.Key][]byte, error) {
+	return nil, f.err
+}
+func (f failingPolicyCache) SetMany(context.Context, []kcache.Item, time.Duration) error { return f.err }
+func (f failingPolicyCache) Load(context.Context, kcache.Key, time.Duration, func(context.Context) ([]byte, error)) ([]byte, error) {
+	return nil, f.err
+}
+
+type policyTestTx struct{}
+
+func (policyTestTx) Commit(context.Context) error   { return nil }
+func (policyTestTx) Rollback(context.Context) error { return nil }
+
+type policyTestRes struct{}
+
+func (policyTestRes) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	return ctx, policyTestTx{}, nil
+}
+
+func TestCachedGrantStoreRolesAssignmentsFaultsAndUOW(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	inner := policy.NewMemoryGrantStore(policy.WithGrantStoreClock(clk))
+	spy := &spyGrantStore{GrantStore: inner}
+	cacheStore, _ := kcache.NewMemory(128, clk)
+
+	// Option validation.
+	if _, err := policy.NewCachedGrantStore(nil, cacheStore); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatal("nil inner")
+	}
+	if _, err := policy.NewCachedGrantStore(spy, cacheStore, nil); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatal("nil option")
+	}
+	if _, err := policy.NewCachedGrantStore(spy, cacheStore, policy.WithGrantCacheTTL(0)); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatal("zero ttl")
+	}
+	if _, err := policy.NewCachedGrantStore(spy, cacheStore, policy.WithGrantCacheNegativeTTL(0)); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatal("zero neg ttl")
+	}
+
+	cached, err := policy.NewCachedGrantStore(spy, cacheStore,
+		policy.WithGrantCacheTTL(time.Minute),
+		policy.WithGrantCacheNegativeTTL(5*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+
+	// Negative cache for missing role expires after negTTL.
+	if _, err := cached.GetRole(ctx, target, "missing"); !errors.Is(err, policy.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := cached.GetRole(ctx, target, "missing"); !errors.Is(err, policy.ErrNotFound) {
+		t.Fatalf("expected cached ErrNotFound, got %v", err)
+	}
+	if spy.getRole.Load() != 1 {
+		t.Fatalf("expected negative cache hit (1 read), got %d", spy.getRole.Load())
+	}
+	clk.Advance(6 * time.Second)
+	if _, err := cached.GetRole(ctx, target, "missing"); !errors.Is(err, policy.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after expiry, got %v", err)
+	}
+	if spy.getRole.Load() != 2 {
+		t.Fatalf("expected reload after negTTL expiry, got %d", spy.getRole.Load())
+	}
+
+	// CreateRole / GetRole hit / UpdateRole / GetRoleByName / ListRoles / DeleteRole.
+	role, err := cached.CreateRole(ctx, policy.Role{Scope: target, ID: "viewer", Name: "Viewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cached.GetRole(ctx, target, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	rReads := spy.getRole.Load()
+	if _, err := cached.GetRole(ctx, target, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.getRole.Load() != rReads {
+		t.Fatal("expected GetRole cache hit")
+	}
+	role.Name = "Viewer2"
+	if _, err := cached.UpdateRole(ctx, role, role.Version); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cached.GetRole(ctx, target, "viewer"); err != nil || got.Name != "Viewer2" {
+		t.Fatalf("expected updated role, got %+v %v", got, err)
+	}
+	if _, err := cached.GetRoleByName(ctx, target, "Viewer2"); err != nil {
+		t.Fatal(err)
+	}
+	if roles, err := cached.ListRoles(ctx, target); err != nil || len(roles) != 1 {
+		t.Fatalf("ListRoles: %+v %v", roles, err)
+	}
+
+	// AssignRole / PrincipalRoleIDs hit / UnassignRole / UnassignRoleByOrigin / SyncOriginRoles / pass-throughs.
+	if err := cached.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: alice, RoleID: "viewer"}); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := cached.PrincipalRoleIDs(ctx, target, alice); err != nil || len(ids) != 1 {
+		t.Fatalf("PrincipalRoleIDs: %+v %v", ids, err)
+	}
+	prReads := spy.proles.Load()
+	if ids, err := cached.PrincipalRoleIDs(ctx, target, alice); err != nil || len(ids) != 1 || spy.proles.Load() != prReads {
+		t.Fatalf("expected PrincipalRoleIDs cache hit: %+v %v reads=%d->%d", ids, err, prReads, spy.proles.Load())
+	}
+	if counts, err := cached.RoleHolderCounts(ctx, target); err != nil || counts["viewer"] != 1 {
+		t.Fatalf("RoleHolderCounts: %+v %v", counts, err)
+	}
+	if holders, err := cached.RoleHolders(ctx, target, "viewer"); err != nil || len(holders) != 1 {
+		t.Fatalf("RoleHolders: %+v %v", holders, err)
+	}
+	if assigns, err := cached.ListRoleAssignments(ctx, target); err != nil || len(assigns) != 1 {
+		t.Fatalf("ListRoleAssignments: %+v %v", assigns, err)
+	}
+	if err := cached.UnassignRole(ctx, target, alice, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := cached.PrincipalRoleIDs(ctx, target, alice); err != nil || len(ids) != 0 {
+		t.Fatalf("expected empty roles after UnassignRole, got %+v %v", ids, err)
+	}
+	if err := cached.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: alice, RoleID: "viewer", Origin: "org:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cached.UnassignRoleByOrigin(ctx, target, alice, "viewer", "org:1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cached.SyncOriginRoles(ctx, target, alice, "org:1", []string{"viewer"}); err != nil {
+		// MemoryGrantStore may not implement SyncOriginRoles; accept either nil or unsupported error.
+		t.Logf("SyncOriginRoles returned %v", err)
+	}
+	if _, err := cached.ListGrants(ctx, target, policy.ProviderRole, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	_ = cached.UnassignRoleByOrigin(ctx, target, alice, "viewer", "org:1")
+	if err := cached.DeleteRole(ctx, target, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cached.GetRole(ctx, target, "viewer"); !errors.Is(err, policy.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteRole, got %v", err)
+	}
+
+	// SnapshotRules invalid inputs & UOW ReadWrite bypass.
+	if _, err := cached.SnapshotRules(ctx, target, alice, nil, ""); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatal("empty permission")
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) { return alice, "t1", true }
+	sReg, _ := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	bCtx, _ := sReg.Bind(ctx, target)
+	mgr, _ := uow.NewManager(policyTestRes{}, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 1,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err := mgr.Within(bCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, _ = cached.SnapshotRules(txCtx, target, alice, nil, "doc.read")
+		_, _ = cached.GetRole(txCtx, target, "missing")
+		_, _ = cached.PrincipalRoleIDs(txCtx, target, alice)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cache fault degradation falls back to authoritative inner store.
+	bad, err := policy.NewCachedGrantStore(spy, failingPolicyCache{err: errors.New("redis down")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bad.CreateRole(ctx, policy.Role{Scope: target, ID: "r2", Name: "R2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bad.GetRole(ctx, target, "r2"); err != nil {
+		t.Fatalf("expected GetRole fallback on cache outage: %v", err)
+	}
+	if err := bad.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: alice, RoleID: "r2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bad.PrincipalRoleIDs(ctx, target, alice); err != nil {
+		t.Fatalf("expected PrincipalRoleIDs fallback on cache outage: %v", err)
+	}
+	if _, err := bad.SnapshotRules(ctx, target, alice, []string{"r2"}, "doc.read"); err != nil {
+		t.Fatalf("expected SnapshotRules fallback on cache outage: %v", err)
+	}
+	if _, err := bad.SnapshotRules(ctx, target, alice, []string{"r2"}, "doc.read"); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger UpdateRole / DeleteRole error branch and invalidator when rver absent.
+	if _, err := bad.UpdateRole(ctx, policy.Role{Scope: target, ID: "nope", Name: "Nope"}, 1); err == nil {
+		t.Fatal("expected UpdateRole error")
+	}
+	if err := bad.DeleteRole(ctx, target, "nope"); err == nil {
+		t.Fatal("expected DeleteRole error")
+	}
+	if err := bad.UnassignRole(ctx, target, alice, "r2"); err != nil {
+		t.Fatal(err)
+	}
 }

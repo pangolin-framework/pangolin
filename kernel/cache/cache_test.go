@@ -679,3 +679,28 @@ func FuzzKeyEncodeAndMemoryStore(f *testing.F) {
 		}
 	})
 }
+
+func BenchmarkKeyEncodeAndMemoryStore(b *testing.B) {
+	ctx := context.Background()
+	mem, err := kcache.NewMemory(256, clock.NewSentinelFake())
+	if err != nil {
+		b.Fatal(err)
+	}
+	k, err := kcache.NewKey("identity", "tenant-1", "acc", "user-42")
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := []byte(`{"id":"user-42","state":"active"}`)
+	if err := mem.Set(ctx, k, payload, time.Minute); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := kcache.Encode("pg", k); err != nil {
+			b.Fatal(err)
+		}
+		if _, hit, err := mem.Get(ctx, k); err != nil || !hit {
+			b.Fatalf("hit=%v err=%v", hit, err)
+		}
+	}
+}

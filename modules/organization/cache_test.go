@@ -1,0 +1,224 @@
+package organization
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+type countingOrgCache struct {
+	inner *kcache.Memory
+	gets  atomic.Int32
+	sets  atomic.Int32
+	dels  atomic.Int32
+	err   error
+}
+
+func (c *countingOrgCache) Backend() string { return "redis" }
+func (c *countingOrgCache) Get(ctx context.Context, k kcache.Key) ([]byte, bool, error) {
+	c.gets.Add(1)
+	if c.err != nil {
+		return nil, false, c.err
+	}
+	return c.inner.Get(ctx, k)
+}
+func (c *countingOrgCache) Set(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) error {
+	c.sets.Add(1)
+	if c.err != nil {
+		return c.err
+	}
+	return c.inner.Set(ctx, k, v, ttl)
+}
+func (c *countingOrgCache) Delete(ctx context.Context, k kcache.Key) error {
+	c.dels.Add(1)
+	if c.err != nil {
+		return c.err
+	}
+	return c.inner.Delete(ctx, k)
+}
+func (c *countingOrgCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error {
+	c.dels.Add(1)
+	if c.err != nil {
+		return c.err
+	}
+	return c.inner.DeleteMany(ctx, keys...)
+}
+func (c *countingOrgCache) GetMany(ctx context.Context, keys []kcache.Key) (map[kcache.Key][]byte, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.inner.GetMany(ctx, keys)
+}
+func (c *countingOrgCache) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
+	if c.err != nil {
+		return c.err
+	}
+	return c.inner.SetMany(ctx, items, ttl)
+}
+func (c *countingOrgCache) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.inner.Load(ctx, k, ttl, load)
+}
+
+func TestOrganizationScopeCacheSnapshotsParentsMemoAndFaults(t *testing.T) {
+	f := newSQLiteOrgFixture(t, "org-cache")
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	mem, err := kcache.NewMemory(128, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := &countingOrgCache{inner: mem}
+	f.store.options.Cache = cc
+	// Leave CacheTTL zero first to exercise defaultScopeCacheTTL (30s).
+	if f.store.cacheTTL() != 30*time.Second {
+		t.Fatalf("expected default 30s cache TTL, got %v", f.store.cacheTTL())
+	}
+	f.store.options.CacheTTL = time.Minute
+
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	bob := scope.PrincipalRef{Kind: "user", ID: "bob"}
+	f.seedTenantMember(alice)
+	f.seedTenantMember(bob)
+	ctx := f.tenantCtx(alice)
+
+	ent, err := f.store.CreateEnterprise(ctx, contracts.CreateEnterprise{
+		TenantID:       f.tenant,
+		Slug:           "ent-one",
+		IdempotencyKey: "create-ent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := f.store.CreateOrganization(ctx, contracts.CreateOrganization{
+		TenantID:       f.tenant,
+		Slug:           "org-one",
+		EnterpriseID:   &ent.Ref.ID,
+		IdempotencyKey: "create-org",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Snapshot populates cache and hits on second call.
+	snap1, err := f.store.snapshot(ctx, alice, org.Ref)
+	if err != nil || snap1.State != "active" || snap1.ParentID != ent.Ref.ID {
+		t.Fatalf("snap1: %+v err=%v", snap1, err)
+	}
+	setsAfterFirst := cc.sets.Load()
+	snap2, err := f.store.snapshot(ctx, alice, org.Ref)
+	if err != nil || snap2.Version != snap1.Version || cc.sets.Load() != setsAfterFirst {
+		t.Fatalf("expected cached snapshot hit: sets %d->%d err=%v", setsAfterFirst, cc.sets.Load(), err)
+	}
+
+	// Parents populates cache and hits on second call.
+	orgBind := scope.ScopeBinding{Ref: org.Ref, Principal: alice}
+	p1, err := f.store.Parents(ctx, orgBind)
+	if err != nil || len(p1) != 1 || p1[0].Ref != ent.Ref {
+		t.Fatalf("p1: %+v err=%v", p1, err)
+	}
+	pSets := cc.sets.Load()
+	p2, err := f.store.Parents(ctx, orgBind)
+	if err != nil || len(p2) != 1 || cc.sets.Load() != pSets {
+		t.Fatalf("expected cached parents hit: sets %d->%d err=%v", pSets, cc.sets.Load(), err)
+	}
+
+	// Per-request memo hit avoids even external cache Get, and InvalidateScopeCache / Detach clear it.
+	memoCtx := kcache.WithRequestMemo(ctx)
+	getsBeforeMemo := cc.gets.Load()
+	if _, err := f.store.snapshot(memoCtx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	getsAfterPrime := cc.gets.Load()
+	if _, err := f.store.snapshot(memoCtx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if cc.gets.Load() != getsAfterPrime {
+		t.Fatalf("expected request memo hit (0 extra gets): %d->%d (before=%d)", getsAfterPrime, cc.gets.Load(), getsBeforeMemo)
+	}
+	if _, err := f.store.Parents(memoCtx, orgBind); err != nil {
+		t.Fatal(err)
+	}
+	getsAfterPPrime := cc.gets.Load()
+	if _, err := f.store.Parents(memoCtx, orgBind); err != nil {
+		t.Fatal(err)
+	}
+	if cc.gets.Load() != getsAfterPPrime {
+		t.Fatalf("expected parents request memo hit: %d->%d", getsAfterPPrime, cc.gets.Load())
+	}
+	if err := f.store.InvalidateScopeCache(memoCtx, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if mk, _ := orgSnapMemoKey(org.Ref, alice); func() bool { _, ok := kcache.MemoGet[Snapshot](memoCtx, mk); return ok }() {
+		t.Fatal("InvalidateScopeCache must clear orgSnapMemoKey on caller ctx")
+	}
+	if mk, _ := orgParentsMemoKey(org.Ref); func() bool { _, ok := kcache.MemoGet[[]scope.ParentLink](memoCtx, mk); return ok }() {
+		t.Fatal("InvalidateScopeCache must clear orgParentsMemoKey on caller ctx")
+	}
+
+	// Parent enterprise Suspend invalidates enterprise ver -> child org snapshot reloads and fails closed with ErrNotFound.
+	if err := f.store.Suspend(ctx, contracts.Command{Target: ent.Ref, ExpectedVersion: ent.Version, IdempotencyKey: "susp-ent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.snapshot(ctx, alice, org.Ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected child snapshot to fail closed with ErrNotFound when parent suspended, got %v", err)
+	}
+
+	// Resume enterprise and verify membership mutation invalidates org snapshot.
+	if err := f.store.Resume(ctx, contracts.Command{Target: ent.Ref, ExpectedVersion: ent.Version + 1, IdempotencyKey: "res-ent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.SetOrganizationMembership(ctx, contracts.SetMembership{
+		Command:   contracts.Command{Target: org.Ref, ExpectedVersion: org.Version, IdempotencyKey: "add-bob"},
+		Principal: bob,
+		Role:      "member",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bobSnap, err := f.store.snapshot(f.tenantCtx(bob), bob, org.Ref)
+	if err != nil || bobSnap.Role != "member" {
+		t.Fatalf("expected bob member snapshot, got %+v err=%v", bobSnap, err)
+	}
+
+	// UOW ReadWrite bypasses cache read/write; rollback preserves clean state.
+	rollbackErr := errors.New("rollback")
+	_ = f.mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		sets0 := cc.sets.Load()
+		if _, err := f.store.snapshot(txCtx, alice, org.Ref); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.Parents(txCtx, orgBind); err != nil {
+			t.Fatal(err)
+		}
+		if cc.sets.Load() != sets0 {
+			t.Fatal("ReadWrite UOW must bypass cache writes")
+		}
+		return rollbackErr
+	})
+
+	// Cache fault degradation falls back cleanly to authoritative DB.
+	cc.err = errors.New("redis down")
+	if snap, err := f.store.snapshot(ctx, alice, org.Ref); err != nil || snap.State != "active" {
+		t.Fatalf("expected snapshot fallback on cache outage: %+v err=%v", snap, err)
+	}
+	if p, err := f.store.Parents(ctx, orgBind); err != nil || len(p) != 1 {
+		t.Fatalf("expected parents fallback on cache outage: %+v err=%v", p, err)
+	}
+	// Nil/empty InvalidateScopeCache safety.
+	var nilStore *Store
+	if err := nilStore.InvalidateScopeCache(ctx, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.InvalidateScopeCache(ctx, scope.ScopeRef{}); err != nil {
+		t.Fatal(err)
+	}
+}

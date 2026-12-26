@@ -15,6 +15,7 @@ import (
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -158,3 +159,174 @@ func TestAPIKeyCacheTouchThrottleAndRevoke(t *testing.T) {
 type allowAuthz struct{}
 
 func (allowAuthz) Authorize(context.Context, string) error { return nil }
+
+type failingAPIKeyCache struct{ err error }
+
+func (f failingAPIKeyCache) Backend() string { return "redis" }
+func (f failingAPIKeyCache) Get(context.Context, kcache.Key) ([]byte, bool, error) {
+	return nil, false, f.err
+}
+func (f failingAPIKeyCache) Set(context.Context, kcache.Key, []byte, time.Duration) error {
+	return f.err
+}
+func (f failingAPIKeyCache) Delete(context.Context, kcache.Key) error        { return f.err }
+func (f failingAPIKeyCache) DeleteMany(context.Context, ...kcache.Key) error { return f.err }
+func (f failingAPIKeyCache) GetMany(context.Context, []kcache.Key) (map[kcache.Key][]byte, error) {
+	return nil, f.err
+}
+func (f failingAPIKeyCache) SetMany(context.Context, []kcache.Item, time.Duration) error {
+	return f.err
+}
+func (f failingAPIKeyCache) Load(context.Context, kcache.Key, time.Duration, func(context.Context) ([]byte, error)) ([]byte, error) {
+	return nil, f.err
+}
+
+func TestAPIKeyCacheRotateAuthorizerRevalidateAndNegative(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "apikey-cache2.db"), MaxOpen: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Pool().Close() }()
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"apikey": apikeydb.MigrationsFor(dialect.Engine),
+	}), 4500001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "apikey", Directory: "apikey"}}); err != nil {
+		t.Fatal(err)
+	}
+	mem, err := apikeydb.NewStore(res.Pool(), dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &spyKeyRepo{Store: mem}
+	cacheStore, _ := kcache.NewMemory(64, clk)
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 1,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:       spy,
+		Clock:       clk,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Cache:       cacheStore,
+		CacheTTL:    time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin"}, "t1", true
+	}
+	sReg, _ := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	admCtx, _ := sReg.Bind(ctx, target)
+	issued, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{Name: "rot", Permissions: []string{"doc.read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative ErrNotFound caching uses short negCacheTTL (5s).
+	if _, err := svc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: "pgk_missing_0000000000000000"}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("expected unauthenticated for missing key, got %v", err)
+	}
+	h0 := spy.hashReads.Load()
+	if _, err := svc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: "pgk_missing_0000000000000000"}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatal("expected cached negative miss")
+	}
+	if spy.hashReads.Load() != h0 {
+		t.Fatalf("expected negative cache hit, reads %d->%d", h0, spy.hashReads.Load())
+	}
+	clk.Advance(6 * time.Second)
+	_, _ = svc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: "pgk_missing_0000000000000000"})
+	if spy.hashReads.Load() != h0+1 {
+		t.Fatalf("expected reload after negCacheTTL expiry, reads %d->%d", h0, spy.hashReads.Load())
+	}
+
+	// NewAuthorizer + CurrentKey hit getCached with 0 extra DB Get calls on second call.
+	authz, err := svc.NewAuthorizer(apikey.AuthorizerConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPrincipal := scope.PrincipalRef{Kind: secid.PrincipalService, ID: "apikey:" + issued.Key.ID}
+	keyIDFn := func(context.Context) (scope.PrincipalRef, string, bool) { return keyPrincipal, "t1", true }
+	keyReg, _ := scope.NewRegistry(keyIDFn, scope.TenantScopeProvider{Identity: keyIDFn})
+	keyCtx, _ := keyReg.Bind(ctx, target)
+	if _, err := svc.CurrentKey(keyCtx); err != nil {
+		t.Fatal(err)
+	}
+	g0 := spy.idReads.Load()
+	if err := authz.Authorize(keyCtx, "doc.read"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.idReads.Load() != g0 {
+		t.Fatalf("expected Authorizer getCached hit: %d->%d", g0, spy.idReads.Load())
+	}
+
+	// Revalidate LockRow=false uses cache; LockRow=true inside ReadWrite UOW calls GetForShare.
+	workerFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: secid.PrincipalService, ID: "worker-1"}, "t1", true
+	}
+	wReg, _ := scope.NewRegistry(workerFn, scope.TenantScopeProvider{Identity: workerFn})
+	wCtx, _ := wReg.Bind(ctx, target)
+	if _, err := svc.Revalidate(wCtx, apikey.RevalidateRequest{Target: target, KeyID: issued.Key.ID, Permission: "doc.read", LockRow: false}); err != nil {
+		t.Fatal(err)
+	}
+	if spy.idReads.Load() != g0 || spy.shareRead.Load() != 0 {
+		t.Fatalf("expected LockRow=false cache hit: idReads=%d->%d share=%d", g0, spy.idReads.Load(), spy.shareRead.Load())
+	}
+	if err := mgr.Within(wCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		req, err := apikey.NewWorkerRevalidateRequest(target, issued.Key.ID, "doc.read", nil, nil)
+		if err != nil {
+			return err
+		}
+		_, err = svc.Revalidate(txCtx, req)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if spy.shareRead.Load() != 1 {
+		t.Fatalf("expected LockRow=true to call GetForShare, got %d", spy.shareRead.Load())
+	}
+
+	// Rotate evicts old and new hashes cleanly; both work during grace period.
+	rotated, err := svc.Rotate(admCtx, allowAuthz{}, issued.Key.ID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}); err != nil {
+		t.Fatalf("old secret should work during grace period: %v", err)
+	}
+	if _, err := svc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotated.Secret}); err != nil {
+		t.Fatalf("new secret must verify: %v", err)
+	}
+
+	// Cache outage degrades gracefully to authoritative store.
+	badSvc, err := apikey.NewService(apikey.Config{
+		Store:       spy,
+		Clock:       clk,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Cache:       failingAPIKeyCache{err: errors.New("redis down")},
+		CacheTTL:    time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: rotated.Secret}); err != nil {
+		t.Fatalf("expected Verify fallback on cache outage: %v", err)
+	}
+	if _, err := badSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: "pgk_missing_0000000000000000"}); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatal("expected unauthenticated fallback on negative cache outage")
+	}
+}
