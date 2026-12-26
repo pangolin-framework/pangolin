@@ -414,6 +414,12 @@ type Config struct {
 	Cache kcache.Store
 	// CacheTTL sets the TTL for cached API key metadata (default 30s).
 	CacheTTL time.Duration
+	// CacheEpochTTL optionally overrides the TTL for API key version-stamp
+	// epoch keys (0 defaults to max(CacheTTL*4, 5m); negative returns ErrInvalid).
+	CacheEpochTTL time.Duration
+	// NegativeCacheTTL optionally overrides the negative cache TTL for
+	// ErrNotFound lookups (0 defaults to min(CacheTTL, 5s); negative returns ErrInvalid).
+	NegativeCacheTTL time.Duration
 	// LastUsedTouchInterval throttles TouchLastUsed DB writes in Verify
 	// (default 30s; negative disables throttling and writes on every Verify).
 	LastUsedTouchInterval time.Duration
@@ -464,6 +470,9 @@ func NewService(cfg Config) (*Service, error) {
 	cfg.Cache = kcache.Effective(cfg.Cache)
 	if cfg.CacheTTL <= 0 {
 		cfg.CacheTTL = defaultAPIKeyCacheTTL
+	}
+	if cfg.CacheEpochTTL < 0 || cfg.NegativeCacheTTL < 0 {
+		return nil, fmt.Errorf("%w: cache epoch and negative TTLs must not be negative", ErrInvalid)
 	}
 	if cfg.LastUsedTouchInterval == 0 {
 		cfg.LastUsedTouchInterval = defaultLastUsedTouchWindow
@@ -864,7 +873,8 @@ func (s *Service) Verify(ctx context.Context, cred secid.Credential) (secid.Resu
 			return secid.Result{}, secid.ErrUnauthenticated
 		}
 	}
-	if s.cfg.LastUsedTouchInterval < 0 || k.LastUsedAt == nil || !now.Before(k.LastUsedAt.Add(s.cfg.LastUsedTouchInterval)) {
+	touchInterval := s.effectiveLastUsedTouchInterval(ctx, k.Scope)
+	if touchInterval <= 0 || k.LastUsedAt == nil || !now.Before(k.LastUsedAt.Add(touchInterval)) {
 		if err := s.cfg.Store.TouchLastUsed(ctx, k.Scope, k.ID, now); err == nil {
 			s.invalidateKey(ctx, k.Scope, k.ID, k.SecretHash, k.PrevSecretHash)
 		}

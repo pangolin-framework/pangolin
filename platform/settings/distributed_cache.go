@@ -24,7 +24,8 @@ type ConfigDigester interface {
 }
 
 type distCacheConfig struct {
-	ttl time.Duration
+	ttl      time.Duration
+	epochTTL time.Duration
 }
 
 // DistributedCacheOption customizes WithDistributedCache.
@@ -38,6 +39,18 @@ func WithDistributedCacheTTL(d time.Duration) DistributedCacheOption {
 			return fmt.Errorf("%w: distributed cache TTL must be positive", ErrInvalid)
 		}
 		c.ttl = d
+		return nil
+	}
+}
+
+// WithDistributedCacheEpochTTL overrides the TTL for the global distributed
+// settings version-stamp epoch key (default max(ttl*4, 5m)).
+func WithDistributedCacheEpochTTL(d time.Duration) DistributedCacheOption {
+	return func(c *distCacheConfig) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: distributed cache epoch TTL must be positive", ErrInvalid)
+		}
+		c.epochTTL = d
 		return nil
 	}
 }
@@ -61,6 +74,7 @@ func WithDistributedCache(store kcache.Store, opts ...DistributedCacheOption) Se
 		}
 		s.distCache = store
 		s.distTTL = cfg.ttl
+		s.distEpochTTL = cfg.epochTTL
 		return nil
 	}
 }
@@ -89,10 +103,7 @@ func (s *Service) resolveDistCacheKey(ctx context.Context, b scope.ScopeBinding,
 	if err != nil {
 		return kcache.Key{}, false
 	}
-	epochTTL := s.distTTL * 4
-	if epochTTL < 5*time.Minute {
-		epochTTL = 5 * time.Minute
-	}
+	epochTTL := kcache.EffectiveEpochTTL(s.distTTL, s.distEpochTTL)
 	ver, err := kcache.LoadEpoch(ctx, s.distCache, vk, epochTTL)
 	if err != nil || ver == "" {
 		if err != nil {

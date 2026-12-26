@@ -104,6 +104,9 @@ func (s *Service) cacheActive() bool {
 }
 
 func (s *Service) negCacheTTL() time.Duration {
+	if s.cfg.NegativeCacheTTL > 0 {
+		return s.cfg.NegativeCacheTTL
+	}
 	if s.cfg.CacheTTL > 0 && s.cfg.CacheTTL < defaultAPIKeyNegativeTTL {
 		return s.cfg.CacheTTL
 	}
@@ -125,7 +128,7 @@ func (s *Service) readAPIKeyStamped(
 			return kcache.Entry[cachedAPIKey]{}, lerr
 		}
 		return kcache.Entry[cachedAPIKey]{Found: true, Value: toCachedAPIKey(found)}, nil
-	})
+	}, uow.WithEpochTTL(kcache.EffectiveEpochTTL(s.cfg.CacheTTL, s.cfg.CacheEpochTTL)))
 	if err != nil {
 		return APIKey{}, err
 	}

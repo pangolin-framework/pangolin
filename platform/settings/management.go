@@ -410,13 +410,14 @@ func (s *Service) resolveDetailed(
 	r cache.Resource,
 	raw []byte,
 	hit bool,
+	useScopedCache bool,
 ) (Result, error) {
 	ds, err := dp.ReadDetailed(ctx, o.addrs, d.Key)
 	if err != nil {
 		return Result{}, err
 	}
 	locked := ds.Locked || s.isLocked(d.Key)
-	if !d.Encrypted && hit {
+	if useScopedCache && !d.Encrypted && hit {
 		var cached struct {
 			Result   Result
 			Layers   []Layer
@@ -463,7 +464,7 @@ func (s *Service) resolveDetailed(
 	result.Value = append(json.RawMessage(nil), result.Candidates[0]...)
 
 	// Never cache decrypted secrets in the shared/in-memory cache.
-	if !d.Encrypted {
+	if useScopedCache && !d.Encrypted {
 		encoded, _ := json.Marshal(struct {
 			Result   Result
 			Layers   []Layer
