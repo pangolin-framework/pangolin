@@ -20,6 +20,7 @@ import (
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
 	jobshttp "github.com/pangolin-framework/pangolin/platform/jobs/http"
+	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -352,4 +353,134 @@ func setupClosedJobsHandler(t *testing.T, auth permAuthz) (*jobshttp.Handler, co
 		t.Fatal(err)
 	}
 	return h, aCtx, func() { _ = db.Close() }
+}
+
+func TestJobsHTTPHandlerCronPauseAndManualTrigger(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "jobs_http_cron.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	sources := migration.JoinFS(map[string]fs.FS{
+		"audit": audit.MigrationsFor(dbport.EngineSQLite),
+		"scope": migration.ScopeMigrationsFor(dbport.EngineSQLite),
+		"jobs":  jobsdb.MigrationsFor(dbport.EngineSQLite),
+		"cron":  jobsdb.CronMigrationsFor(dbport.EngineSQLite),
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, sources, 0, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "audit", Directory: "audit"},
+		{Module: "scope", DependsOn: []string{"audit"}, Directory: "scope"},
+		{Module: "jobs", DependsOn: []string{"scope"}, Directory: "jobs"},
+		{Module: "cron", DependsOn: []string{"jobs"}, Directory: "cron"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pangolin_resource_scopes(tenant_id,scope_kind,scope_id,state,version) VALUES('t1','tenant','t1','active',1)`); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewFake(time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC))
+	reg, err := jobs.NewRegistry(64<<10, jobs.Definition{
+		Type: "emails.send", Version: 1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle:   func(context.Context, jobs.Job) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := jobs.Policy{
+		Lease: 5 * time.Second, ExecutionTimeout: 3 * time.Second, CleanupTimeout: time.Second,
+		PollInterval: 50 * time.Millisecond, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second,
+		MaxAttempts: 2, Concurrency: 1, BatchSize: 1, MaxPending: 10, Retention: time.Hour,
+	}
+	allow := permAuthz{
+		jobshttp.PermissionCronRead:   true,
+		jobshttp.PermissionCronManage: true,
+	}
+	st, err := jobsdb.NewStore(db, dbport.SQLiteDialect, reg, pol, func(ctx context.Context, perm string) error {
+		return allow.Authorize(ctx, perm)
+	}, jobsdb.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := jobsdb.NewCronStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "ops"}, "t1", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := jobshttp.NewHandler(st, cs, mgr, allow, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := map[string]int{}
+	sched, err := jobs.NewCronScheduler(lock.NewMemory(), cs, func(_ context.Context, job jobs.Job) error {
+		fired[job.Type]++
+		return nil
+	}, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, expr := range map[string]string{"paused": "* * * * *", "manual": "0 3 * * *"} {
+		if err := sched.Register(jobs.ScheduledJob{
+			Name: name, CronExpr: expr, JobType: name, SchemaVersion: 1,
+			FixedOwner: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}, Misfire: jobs.MisfireSkip,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]int{"paused/pause": http.StatusNoContent, "manual/trigger": http.StatusAccepted} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/cron/"+path, nil).WithContext(aCtx))
+		if rec.Code != want {
+			t.Fatalf("%s = %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	rep, err := sched.Tick(aCtx)
+	if err != nil || len(rep.Errors) > 0 {
+		t.Fatalf("first Tick = (%+v, %v)", rep, err)
+	}
+	if fired["paused"] != 0 || fired["manual"] != 1 {
+		t.Fatalf("after pause+trigger Tick: paused=%d manual=%d", fired["paused"], fired["manual"])
+	}
+	// Second tick consumes nothing extra for manual and keeps paused silent.
+	rep2, err := sched.Tick(aCtx)
+	if err != nil || len(rep2.Errors) > 0 || fired["paused"] != 0 || fired["manual"] != 1 {
+		t.Fatalf("second Tick = (%+v, %v) fired=%+v", rep2, err, fired)
+	}
+	// Resume paused schedule and verify recurring firing resumes.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/cron/paused/resume", nil).WithContext(aCtx))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("resume = %d %s", rec.Code, rec.Body.String())
+	}
+	rep3, err := sched.Tick(aCtx)
+	if err != nil || len(rep3.Errors) > 0 || fired["paused"] != 1 {
+		t.Fatalf("after resume Tick = (%+v, %v) fired=%+v", rep3, err, fired)
+	}
 }

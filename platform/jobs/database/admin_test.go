@@ -57,6 +57,22 @@ func TestCronControlAndReplayDeadBatch(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].ManualTriggerAt == nil {
 		t.Fatalf("ListCronControls = (%+v, %v)", list, err)
 	}
+	ctrl, found, err := cs.GetCronControl(ctx, "nightly")
+	if err != nil || !found || !ctrl.Paused || ctrl.ManualTriggerAt == nil {
+		t.Fatalf("GetCronControl = (%+v, %v, %v)", ctrl, found, err)
+	}
+	if fresh, err := cs.RecordManualDispatch(ctx, "nightly", "t1", now.Add(time.Minute), "manual:nightly:t1:1"); err != nil || !fresh {
+		t.Fatalf("RecordManualDispatch first = (%v, %v)", fresh, err)
+	}
+	if fresh, err := cs.RecordManualDispatch(ctx, "nightly", "t1", now.Add(time.Minute), "manual:nightly:t1:1"); err != nil || fresh {
+		t.Fatalf("RecordManualDispatch dup = (%v, %v)", fresh, err)
+	}
+	if consumed, err := cs.ConsumeManualTrigger(ctx, "nightly", now.Add(time.Minute)); err != nil || !consumed {
+		t.Fatalf("ConsumeManualTrigger first = (%v, %v)", consumed, err)
+	}
+	if consumed, err := cs.ConsumeManualTrigger(ctx, "nightly", now.Add(time.Minute)); err != nil || consumed {
+		t.Fatalf("ConsumeManualTrigger second = (%v, %v)", consumed, err)
+	}
 	// Exercise MySQL dialect upsert branch.
 	myCS, _ := jobsdb.NewCronStore(res.Pool(), dbport.MySQLDialect)
 	_ = myCS.SetPaused(ctx, "nightly", false, "ops", now)

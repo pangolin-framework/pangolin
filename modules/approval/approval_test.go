@@ -126,6 +126,9 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, dErr := svc.Decide(txCtx, tasks[1].ID, true, nil, "missing snapshot"); !errors.Is(dErr, approval.ErrSnapshotMismatch) {
+			t.Fatalf("nil snapshot approval = %v, want ErrSnapshotMismatch", dErr)
+		}
 		r, dErr := svc.Decide(txCtx, tasks[1].ID, true, snap, "ok")
 		if dErr != nil || r.Status != "approved" {
 			t.Fatalf("after 2/2 = (%+v, %v)", r, dErr)
@@ -155,19 +158,38 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 		t.Fatalf("Submit po-2 = (%+v, %v, %v)", req2, tasks2, err)
 	}
 	daveCtx := bindAs("dave")
-	err = mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
-		if _, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "alice"}, "bad"); !errors.Is(rErr, approval.ErrSelfApproval) {
-			t.Fatalf("reassign to maker = %v, want ErrSelfApproval", rErr)
-		}
-		reassigned, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "dave"}, "ooo")
-		if rErr != nil || reassigned.Assignee.ID != "dave" {
-			t.Fatalf("Reassign = (%+v, %v)", reassigned, rErr)
+	otherCtx := bindAs("other")
+	err = mgr.Within(otherCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "other"}, "hijack"); !errors.Is(rErr, scope.ErrDenied) {
+			t.Fatalf("unrelated principal reassign = %v, want ErrDenied", rErr)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Active delegatee of Bob may reassign Bob's task (while reassigning to Maker stays blocked).
+	err = mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, dErr := svc.CreateDelegation(txCtx, "bob", "carol", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour))
+		return dErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "alice"}, "bad"); !errors.Is(rErr, approval.ErrSelfApproval) {
+			t.Fatalf("delegatee reassign to maker = %v, want ErrSelfApproval", rErr)
+		}
+		reassigned, rErr := svc.Reassign(txCtx, tasks2[0].ID, scope.PrincipalRef{Kind: "user", ID: "dave"}, "delegate ooo")
+		if rErr != nil || reassigned.Assignee.ID != "dave" {
+			t.Fatalf("delegatee Reassign = (%+v, %v)", reassigned, rErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Assign back to Bob via Dave to preserve subsequent ReturnToStage check.
 	err = mgr.Within(daveCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 		retReq, retTasks, rErr := svc.ReturnToStage(txCtx, tasks2[0].ID, "prep", []scope.PrincipalRef{{Kind: "user", ID: "carol"}, {Kind: "user", ID: "carol"}}, "fix memo")
 		if rErr != nil || retReq.CurrentStage != "prep" || len(retTasks) != 1 || retTasks[0].Assignee.ID != "carol" {

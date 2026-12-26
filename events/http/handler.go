@@ -30,12 +30,22 @@ type Handler struct {
 	store      *eventsdb.Store
 	uow        uow.UnitOfWorkManager
 	authorizer policy.Authorizer
+	isHost     func(context.Context) bool
 	mux        *http.ServeMux
 	handler    http.Handler
 }
 
+// HandlerOption customizes events HTTP control-plane behavior.
+type HandlerOption func(*Handler)
+
+// WithHostChecker enables ?scope=global observability for verified Host callers
+// holding events.queue.read.global.
+func WithHostChecker(fn func(context.Context) bool) HandlerOption {
+	return func(h *Handler) { h.isHost = fn }
+}
+
 // NewHandler creates an events HTTP control-plane handler wrapped with admin security headers.
-func NewHandler(store *eventsdb.Store, mgr uow.UnitOfWorkManager, auth policy.Authorizer) (*Handler, error) {
+func NewHandler(store *eventsdb.Store, mgr uow.UnitOfWorkManager, auth policy.Authorizer, opts ...HandlerOption) (*Handler, error) {
 	if store == nil || mgr == nil || auth == nil {
 		return nil, scope.ErrInvalid
 	}
@@ -44,6 +54,11 @@ func NewHandler(store *eventsdb.Store, mgr uow.UnitOfWorkManager, auth policy.Au
 		uow:        mgr,
 		authorizer: auth,
 		mux:        http.NewServeMux(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
 	}
 	h.mux.HandleFunc("GET /events/queues/{queue}/stats", h.stats)
 	h.mux.HandleFunc("GET /events/queues/{queue}/dead", h.listDead)
@@ -96,8 +111,31 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+func (h *Handler) resolveReadScope(w http.ResponseWriter, r *http.Request) (global bool, ok bool) {
+	switch strings.TrimSpace(r.URL.Query().Get("scope")) {
+	case "", "owner":
+		if !h.auth(w, r, eventsdb.PermissionQueueRead) {
+			return false, false
+		}
+		return false, true
+	case "global":
+		if h.isHost == nil || !h.isHost(r.Context()) {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return false, false
+		}
+		if !h.auth(w, r, eventsdb.PermissionQueueReadGlobal) {
+			return false, false
+		}
+		return true, true
+	default:
+		writeErr(w, http.StatusBadRequest, "INVALID_FILTER", "scope must be owner or global.")
+		return false, false
+	}
+}
+
 func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
-	if !h.auth(w, r, eventsdb.PermissionQueueRead) {
+	global, ok := h.resolveReadScope(w, r)
+	if !ok {
 		return
 	}
 	queue := r.PathValue("queue")
@@ -105,8 +143,20 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_QUEUE", "queue must be outbox or inbox.")
 		return
 	}
-	st, err := h.store.AdminStats(r.Context(), queue)
+	var (
+		st  eventsdb.QueueStats
+		err error
+	)
+	if global {
+		st, err = h.store.AdminStatsGlobal(r.Context(), queue)
+	} else {
+		st, err = h.store.AdminStats(r.Context(), queue)
+	}
 	if err != nil {
+		if errors.Is(err, scope.ErrDenied) {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to load queue stats.")
 		return
 	}
@@ -114,7 +164,8 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listDead(w http.ResponseWriter, r *http.Request) {
-	if !h.auth(w, r, eventsdb.PermissionQueueRead) {
+	global, ok := h.resolveReadScope(w, r)
+	if !ok {
 		return
 	}
 	queue := r.PathValue("queue")
@@ -141,8 +192,20 @@ func (h *Handler) listDead(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = v
 	}
-	entries, err := h.store.ListDead(r.Context(), queue, limit, offset)
+	var (
+		entries []eventsdb.DeadEntry
+		err     error
+	)
+	if global {
+		entries, err = h.store.ListDeadGlobal(r.Context(), queue, limit, offset)
+	} else {
+		entries, err = h.store.ListDead(r.Context(), queue, limit, offset)
+	}
 	if err != nil {
+		if errors.Is(err, scope.ErrDenied) {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list dead-letter entries.")
 		return
 	}

@@ -326,12 +326,16 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 		return nil
 	})
 	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
-		_, dErr := errSvc.Decide(uCtx, wTasks[0].ID, true, nil, "ok")
+		_, dErr := errSvc.Decide(uCtx, wTasks[0].ID, true, map[string]int{"w": 1}, "ok")
 		return dErr
 	}); err == nil {
 		t.Fatal("expected workflow PublishEvent error")
 	}
 	// Store error injection covering missing request, closed request, and store failures.
+	stubHash, err := approval.ComputeSnapshotHash(map[string]int{"s": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	stub := &errApprovalStore{
 		reqErr: nil,
 		task:   approval.Task{ID: "t-x", RequestID: "r-x", Stage: "s", Assignee: bob, State: "pending"},
@@ -339,23 +343,23 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 	}
 	sSvc, _ := approval.NewService(stub, approval.WithClock(clk))
 	_ = mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
-		if _, err := sSvc.Decide(uCtx, "t-x", true, nil, ""); !errors.Is(err, approval.ErrNotFound) {
+		if _, err := sSvc.Decide(uCtx, "t-x", true, map[string]int{"s": 1}, ""); !errors.Is(err, approval.ErrNotFound) {
 			t.Fatalf("missing req = %v", err)
 		}
 		stub.hasR = true
-		stub.req = approval.Request{ID: "r-x", Status: "approved", Maker: scope.PrincipalRef{Kind: "user", ID: "alice"}}
-		if _, err := sSvc.Decide(uCtx, "t-x", true, nil, ""); !errors.Is(err, approval.ErrConflict) {
+		stub.req = approval.Request{ID: "r-x", Status: "approved", SnapshotHash: stubHash, Maker: scope.PrincipalRef{Kind: "user", ID: "alice"}}
+		if _, err := sSvc.Decide(uCtx, "t-x", true, map[string]int{"s": 1}, ""); !errors.Is(err, approval.ErrConflict) {
 			t.Fatalf("closed req = %v", err)
 		}
 		stub.req.Status = "pending"
 		stub.req.QuorumRequired = 1
 		stub.completeErr = errors.New("db")
-		if _, err := sSvc.Decide(uCtx, "t-x", true, nil, ""); err == nil {
+		if _, err := sSvc.Decide(uCtx, "t-x", true, map[string]int{"s": 1}, ""); err == nil {
 			t.Fatal("expected CompleteTask err")
 		}
 		stub.completeErr = nil
 		stub.listErr = errors.New("db")
-		if _, err := sSvc.Decide(uCtx, "t-x", true, nil, ""); err == nil {
+		if _, err := sSvc.Decide(uCtx, "t-x", true, map[string]int{"s": 1}, ""); err == nil {
 			t.Fatal("expected ListTasks err")
 		}
 		stub.delErr = errors.New("db")

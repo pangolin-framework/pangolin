@@ -94,6 +94,54 @@ func TestWaitForEventWithTimeoutSLATransition(t *testing.T) {
 	sReg, _ := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
 	aCtx, _ := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t-1", Kind: "tenant", ID: "t-1"})
 
+	// Dynamic compiled v3 preserves DefinitionVersion and coexists with v1.
+	actReg := workflow.NewActivityRegistry()
+	if err := actReg.Register("v1_act", func(context.Context, *workflow.StepContext) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := actReg.Register("v3_act", func(context.Context, *workflow.StepContext) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	dynV1, err := workflow.CompileDefinitionSpec(workflow.DefinitionSpec{
+		Name: "dyn_ver", Version: 1, FirstStep: "s1",
+		Steps: []workflow.StepSpec{{Name: "s1", Kind: "task", Activity: "v1_act"}},
+	}, actReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Register(dynV1); err != nil {
+		t.Fatal(err)
+	}
+	instV1, err := eng.Start(aCtx, "dyn_ver", nil)
+	if err != nil || instV1.DefinitionVersion != 1 {
+		t.Fatalf("v1 start = (%+v, %v), want version 1", instV1, err)
+	}
+	dynV3, err := workflow.CompileDefinitionSpec(workflow.DefinitionSpec{
+		Name: "dyn_ver", Version: 3, FirstStep: "s3",
+		Steps: []workflow.StepSpec{{Name: "s3", Kind: "task", Activity: "v3_act"}},
+	}, actReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Register(dynV3); err != nil {
+		t.Fatal(err)
+	}
+	instV3, err := eng.Start(aCtx, "dyn_ver", nil)
+	if err != nil || instV3.DefinitionVersion != 3 || instV3.CurrentStep != "s3" {
+		t.Fatalf("v3 start = (%+v, %v), want version 3 step s3", instV3, err)
+	}
+	// Existing v1 instance continues executing v1 step s1.
+	if steppedV1, err := eng.StepOnce(aCtx, "t-1", instV1.ID); err != nil || steppedV1.Status != workflow.StatusCompleted {
+		t.Fatalf("v1 StepOnce = (%+v, %v)", steppedV1, err)
+	}
+	// Negative version rejected.
+	if _, err := workflow.CompileDefinitionSpec(workflow.DefinitionSpec{
+		Name: "bad_ver", Version: -1, FirstStep: "s1",
+		Steps: []workflow.StepSpec{{Name: "s1", Kind: "task", Activity: "v1_act"}},
+	}, actReg); !errors.Is(err, workflow.ErrInvalid) {
+		t.Fatalf("negative version expected ErrInvalid, got %v", err)
+	}
+
 	inst, err := eng.Start(aCtx, "sla_demo", map[string]string{"po": "1"})
 	if err != nil {
 		t.Fatal(err)
@@ -102,6 +150,18 @@ func TestWaitForEventWithTimeoutSLATransition(t *testing.T) {
 	inst, err = eng.StepOnce(aCtx, "t-1", inst.ID)
 	if err != nil || inst.Status != workflow.StatusWaiting || inst.NextWakeAt == nil {
 		t.Fatalf("after entering wait = (%+v, %v)", inst, err)
+	}
+	// Suspend & Resume must preserve SLA deadline (NextWakeAt).
+	origDeadline := *inst.NextWakeAt
+	if err := eng.Suspend(aCtx, inst.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Resume(aCtx, inst.ID); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := eng.Get(aCtx, inst.ID)
+	if err != nil || resumed.Status != workflow.StatusWaiting || resumed.NextWakeAt == nil || !resumed.NextWakeAt.Equal(origDeadline) {
+		t.Fatalf("Resume lost SLA deadline: got %+v want %v err=%v", resumed, origDeadline, err)
 	}
 	// Advance clock past SLA deadline -> transitions to escalate!
 	clk.Advance(11 * time.Minute)

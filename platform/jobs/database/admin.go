@@ -101,6 +101,62 @@ func (s *CronStore) GetControl(ctx context.Context, scheduleName string) (CronCo
 	return cc, true, nil
 }
 
+// GetCronControl implements jobs.CronControlStore.
+func (s *CronStore) GetCronControl(ctx context.Context, scheduleName string) (jobs.CronControlState, bool, error) {
+	cc, found, err := s.GetControl(ctx, scheduleName)
+	if err != nil || !found {
+		return jobs.CronControlState{}, found, err
+	}
+	return jobs.CronControlState{
+		Paused:          cc.Paused,
+		ManualTriggerAt: cc.ManualTriggerAt,
+	}, true, nil
+}
+
+// RecordManualDispatch records an idempotent manual trigger dispatch key
+// without modifying the recurring cron watermark.
+func (s *CronStore) RecordManualDispatch(ctx context.Context, scheduleName, tenantID string, firedAt time.Time, dispatchKey string) (bool, error) {
+	if ctx == nil || strings.TrimSpace(scheduleName) == "" || strings.TrimSpace(dispatchKey) == "" {
+		return false, jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, firedAt.UTC())
+	ins := d.InsertIgnoreSQL(s.dispatchesTable(), []string{"dispatch_key", "schedule_name", "tenant_id", "fired_at"})
+	res, err := s.DB.ExecContext(ctx, ins, dispatchKey, scheduleName, tenantID, ts)
+	if err != nil {
+		return false, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return aff > 0, nil
+}
+
+// ConsumeManualTrigger clears manual_trigger_at when it matches or predates triggerAt.
+func (s *CronStore) ConsumeManualTrigger(ctx context.Context, scheduleName string, triggerAt time.Time) (bool, error) {
+	if ctx == nil || strings.TrimSpace(scheduleName) == "" {
+		return false, jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, triggerAt.UTC())
+	q := fmt.Sprintf(
+		"UPDATE %s SET manual_trigger_at = NULL WHERE schedule_name = %s AND manual_trigger_at IS NOT NULL AND manual_trigger_at <= %s",
+		s.controlsTable(), d.Placeholder(1), d.Placeholder(2),
+	)
+	res, err := s.DB.ExecContext(ctx, q, scheduleName, ts)
+	if err != nil {
+		return false, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return aff > 0, nil
+}
+
+var _ jobs.CronControlStore = (*CronStore)(nil)
+
 // ListCronControls returns all configured Cron control states.
 func (s *CronStore) ListCronControls(ctx context.Context) ([]CronControl, error) {
 	q := fmt.Sprintf("SELECT schedule_name, paused, manual_trigger_at, updated_by, updated_at FROM %s ORDER BY schedule_name", s.controlsTable())

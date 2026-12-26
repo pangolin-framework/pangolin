@@ -87,30 +87,64 @@ func TestEventsAdminStatsListDeadAndReplay(t *testing.T) {
 	}
 	_, _ = db.ExecContext(ctx, `UPDATE pangolin_events_inbox SET state='dead', attempts=3 WHERE event_id='evt-dead-1'`)
 
-	// Invalid queue name rejected.
-	if _, err := st.AdminStats(ctx, "bogus"); !errors.Is(err, evdb.ErrCapacity) {
+	// Unbound context denied for owner-scoped methods; invalid queue name rejected on bound ctx.
+	if _, err := st.AdminStats(ctx, "outbox"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unbound AdminStats = %v, want ErrDenied", err)
+	}
+	if _, err := st.ListDead(ctx, "outbox", 10, 0); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unbound ListDead = %v, want ErrDenied", err)
+	}
+	if _, err := st.AdminStats(aCtx, "bogus"); !errors.Is(err, evdb.ErrCapacity) {
 		t.Fatalf("bad AdminStats = %v", err)
 	}
-	if _, err := st.ListDead(ctx, "bogus", 10, 0); !errors.Is(err, evdb.ErrCapacity) {
+	if _, err := st.ListDead(aCtx, "bogus", 10, 0); !errors.Is(err, evdb.ErrCapacity) {
 		t.Fatalf("bad ListDead = %v", err)
 	}
 
-	// AdminStats & ListDead for outbox and inbox.
-	outStats, err := st.AdminStats(ctx, "outbox")
+	// Owner isolation: t2 dead event is hidden from t1 scoped queries, visible to Global.
+	if _, err := db.ExecContext(ctx, `INSERT INTO pangolin_resource_scopes(tenant_id,scope_kind,scope_id,state,version) VALUES('t2','tenant','t2','active',1)`); err != nil {
+		t.Fatal(err)
+	}
+	env2 := env
+	env2.ID = "evt-dead-t2"
+	env2.TenantID = "t2"
+	env2.ScopeID = "t2"
+	raw2, err := distributed.Encode(env2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Persist(ctx, "g1", env2, raw2, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE pangolin_events_inbox SET state='dead', attempts=3 WHERE event_id='evt-dead-t2'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// AdminStats & ListDead for outbox and inbox (scoped to t1).
+	outStats, err := st.AdminStats(aCtx, "outbox")
 	if err != nil || outStats.Dead != 1 {
 		t.Fatalf("outStats = (%+v, %v)", outStats, err)
 	}
-	inStats, err := st.AdminStats(ctx, "inbox")
+	inStats, err := st.AdminStats(aCtx, "inbox")
 	if err != nil || inStats.Dead != 1 {
 		t.Fatalf("inStats = (%+v, %v)", inStats, err)
 	}
-	outDead, err := st.ListDead(ctx, "outbox", 0, -5)
+	outDead, err := st.ListDead(aCtx, "outbox", 0, -5)
 	if err != nil || len(outDead) != 1 || outDead[0].LastError != "boom" {
 		t.Fatalf("outDead = (%+v, %v)", outDead, err)
 	}
-	inDead, err := st.ListDead(ctx, "inbox", 500, 0)
+	inDead, err := st.ListDead(aCtx, "inbox", 500, 0)
 	if err != nil || len(inDead) != 1 || inDead[0].ConsumerGroup != "g1" {
 		t.Fatalf("inDead = (%+v, %v)", inDead, err)
+	}
+	// Global observability sees both t1 and t2.
+	inGlobalStats, err := st.AdminStatsGlobal(ctx, "inbox")
+	if err != nil || inGlobalStats.Dead != 2 {
+		t.Fatalf("inGlobalStats = (%+v, %v), want dead=2", inGlobalStats, err)
+	}
+	inGlobalDead, err := st.ListDeadGlobal(ctx, "inbox", 50, 0)
+	if err != nil || len(inGlobalDead) != 2 {
+		t.Fatalf("inGlobalDead = (%+v, %v), want len=2", inGlobalDead, err)
 	}
 
 	// ReplayDeadBatch guardrails.

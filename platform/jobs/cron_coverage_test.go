@@ -222,3 +222,194 @@ func (emptyJobStore) Finish(context.Context, jobs.Claim, bool, time.Duration, st
 }
 func (emptyJobStore) Cancelled(context.Context, jobs.Claim) (bool, error) { return false, nil }
 func (emptyJobStore) Release(context.Context, jobs.Claim) error           { return nil }
+
+type stubCronControlState struct {
+	*jobs.MemoryCronStateStore
+	ctrl       map[string]jobs.CronControlState
+	dispatched map[string]bool
+	getErr     error
+	recErr     error
+	consErr    error
+	consumed   int
+}
+
+func (s *stubCronControlState) GetCronControl(_ context.Context, name string) (jobs.CronControlState, bool, error) {
+	if s.getErr != nil {
+		return jobs.CronControlState{}, false, s.getErr
+	}
+	c, ok := s.ctrl[name]
+	return c, ok, nil
+}
+
+func (s *stubCronControlState) RecordManualDispatch(_ context.Context, _, _ string, _ time.Time, key string) (bool, error) {
+	if s.recErr != nil {
+		return false, s.recErr
+	}
+	if s.dispatched[key] {
+		return false, nil
+	}
+	s.dispatched[key] = true
+	return true, nil
+}
+
+func (s *stubCronControlState) ConsumeManualTrigger(_ context.Context, name string, _ time.Time) (bool, error) {
+	if s.consErr != nil {
+		return false, s.consErr
+	}
+	s.consumed++
+	c := s.ctrl[name]
+	c.ManualTriggerAt = nil
+	s.ctrl[name] = c
+	return true, nil
+}
+
+type uniqueErr struct{}
+
+func (uniqueErr) Error() string      { return "UNIQUE constraint failed" }
+func (uniqueErr) UniqueViolation() bool { return true }
+
+func TestCronSchedulerControlPauseAndManualTrigger(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	owner := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+
+	newCtrl := func() *stubCronControlState {
+		return &stubCronControlState{
+			MemoryCronStateStore: jobs.NewMemoryCronStateStore(),
+			ctrl:                 map[string]jobs.CronControlState{},
+			dispatched:           map[string]bool{},
+		}
+	}
+
+	// 1. Paused skips recurring; manual trigger fires once and is consumed.
+	st := newCtrl()
+	trig := now
+	st.ctrl["paused"] = jobs.CronControlState{Paused: true}
+	st.ctrl["manual"] = jobs.CronControlState{ManualTriggerAt: &trig}
+	fired := map[string]int{}
+	sched, err := jobs.NewCronScheduler(lock.NewMemory(), st, func(_ context.Context, j jobs.Job) error {
+		fired[j.Type]++
+		return nil
+	}, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, expr := range map[string]string{"paused": "* * * * *", "manual": "0 3 * * *"} {
+		if err := sched.Register(jobs.ScheduledJob{
+			Name: name, CronExpr: expr, JobType: name, SchemaVersion: 1,
+			FixedOwner: owner, Misfire: jobs.MisfireSkip,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := sched.Tick(ctx)
+	if err != nil || len(rep.Errors) != 0 || rep.Dispatched != 1 || rep.Skipped != 1 || fired["paused"] != 0 || fired["manual"] != 1 || st.consumed != 1 {
+		t.Fatalf("first Tick = (%+v, %v) fired=%+v consumed=%d", rep, err, fired, st.consumed)
+	}
+	// Duplicate unique error during manual trigger is tolerated and consumed cleanly.
+	trig2 := now.Add(time.Second)
+	st.ctrl["manual"] = jobs.CronControlState{ManualTriggerAt: &trig2}
+	dupSched, err := jobs.NewCronScheduler(lock.NewMemory(), st, func(context.Context, jobs.Job) error {
+		return uniqueErr{}
+	}, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dupSched.Register(jobs.ScheduledJob{
+		Name: "manual", CronExpr: "0 3 * * *", JobType: "manual", SchemaVersion: 1,
+		FixedOwner: owner, Misfire: jobs.MisfireSkip,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := dupSched.Tick(ctx); err != nil || len(rep.Errors) != 0 || rep.Dispatched != 0 {
+		t.Fatalf("unique violation manual Tick = (%+v, %v)", rep, err)
+	}
+
+	// 2. Error branches: GetCronControl, PerTenant nil/enum err, enqueue err, RecordManualDispatch err, ConsumeManualTrigger err.
+	st.getErr = errors.New("ctrl down")
+	if rep, err := sched.Tick(ctx); err != nil || len(rep.Errors) != 2 {
+		t.Fatalf("getErr Tick = (%+v, %v), want 2 errors", rep, err)
+	}
+	st.getErr = nil
+
+	ptState := newCtrl()
+	ptState.ctrl["pt"] = jobs.CronControlState{ManualTriggerAt: &trig}
+	ptNil, err := jobs.NewCronScheduler(lock.NewMemory(), ptState, func(context.Context, jobs.Job) error { return nil }, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ptNil.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := ptNil.Tick(ctx); err != nil || len(rep.Errors) == 0 {
+		t.Fatalf("PerTenant nil tenants manual Tick = (%+v, %v)", rep, err)
+	}
+	ptEnumErr, err := jobs.NewCronScheduler(lock.NewMemory(), ptState, func(context.Context, jobs.Job) error { return nil },
+		jobs.WithCronClock(clk),
+		jobs.WithCronTenants(func(context.Context) ([]string, error) { return nil, errors.New("enum fail") }, nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ptEnumErr.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := ptEnumErr.Tick(ctx); err != nil || len(rep.Errors) == 0 {
+		t.Fatalf("PerTenant enum err manual Tick = (%+v, %v)", rep, err)
+	}
+	ptOK, err := jobs.NewCronScheduler(lock.NewMemory(), ptState, func(context.Context, jobs.Job) error { return nil },
+		jobs.WithCronClock(clk),
+		jobs.WithCronTenants(func(context.Context) ([]string, error) { return []string{"t1", "t2"}, nil }, nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ptOK.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := ptOK.Tick(ctx); err != nil || len(rep.Errors) != 0 || rep.Dispatched != 2 {
+		t.Fatalf("PerTenant manual Tick = (%+v, %v), want 2 dispatched", rep, err)
+	}
+
+	errEnqState := newCtrl()
+	errEnqState.ctrl["m"] = jobs.CronControlState{ManualTriggerAt: &trig}
+	errEnqSched, err := jobs.NewCronScheduler(lock.NewMemory(), errEnqState, func(context.Context, jobs.Job) error { return errors.New("enq boom") }, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errEnqSched.Register(jobs.ScheduledJob{Name: "m", CronExpr: "0 3 * * *", JobType: "m", SchemaVersion: 1, FixedOwner: owner, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := errEnqSched.Tick(ctx); err != nil || len(rep.Errors) != 1 || errEnqState.ctrl["m"].ManualTriggerAt == nil {
+		t.Fatalf("enqueue err must keep ManualTriggerAt: (%+v, %v)", rep, err)
+	}
+
+	recErrState := newCtrl()
+	recErrState.ctrl["m"] = jobs.CronControlState{ManualTriggerAt: &trig}
+	recErrState.recErr = errors.New("rec boom")
+	recErrSched, err := jobs.NewCronScheduler(lock.NewMemory(), recErrState, func(context.Context, jobs.Job) error { return nil }, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recErrSched.Register(jobs.ScheduledJob{Name: "m", CronExpr: "0 3 * * *", JobType: "m", SchemaVersion: 1, FixedOwner: owner, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := recErrSched.Tick(ctx); err != nil || len(rep.Errors) != 1 || recErrState.ctrl["m"].ManualTriggerAt == nil {
+		t.Fatalf("recErr must keep ManualTriggerAt: (%+v, %v)", rep, err)
+	}
+
+	consErrState := newCtrl()
+	consErrState.ctrl["m"] = jobs.CronControlState{ManualTriggerAt: &trig}
+	consErrState.consErr = errors.New("cons boom")
+	consErrSched, err := jobs.NewCronScheduler(lock.NewMemory(), consErrState, func(context.Context, jobs.Job) error { return nil }, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := consErrSched.Register(jobs.ScheduledJob{Name: "m", CronExpr: "0 3 * * *", JobType: "m", SchemaVersion: 1, FixedOwner: owner, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := consErrSched.Tick(ctx); err != nil || len(rep.Errors) != 1 {
+		t.Fatalf("consErr expected 1 error: (%+v, %v)", rep, err)
+	}
+}
