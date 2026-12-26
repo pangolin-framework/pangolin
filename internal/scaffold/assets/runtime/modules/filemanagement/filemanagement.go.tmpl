@@ -10,7 +10,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -134,9 +136,19 @@ func NormalizeName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
-// ActiveNameKey builds the cross-database unique key for active ready siblings.
+// ActiveNameKey builds the NUL-free, fixed-length cross-database unique key
+// for active ready siblings using a length-prefixed SHA-256 digest.
 func ActiveNameKey(parentID, name string) string {
-	return parentID + "\x00" + NormalizeName(name)
+	norm := NormalizeName(name)
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(parentID)))
+	h.Write(lenBuf[:])
+	h.Write([]byte(parentID))
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(norm)))
+	h.Write(lenBuf[:])
+	h.Write([]byte(norm))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ValidName rejects empty, slash-containing, or traversal names.
@@ -386,6 +398,10 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Entry, error) 
 		final, oldKey, fErr = s.store.FinalizeUpload(txCtx, entryID, resID, int64(len(raw)), shaHex, entry.ContentType, policy, s.now())
 		return fErr
 	}); err != nil {
+		// Ambiguous commit outcome: preserve the uploaded blob until reconciled.
+		if errors.Is(err, uow.ErrCommitUnknown) {
+			return Entry{}, err
+		}
 		return failAndClean(err)
 	}
 	if oldKey != "" && oldKey != storageKey {

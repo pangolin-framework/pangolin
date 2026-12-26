@@ -376,8 +376,11 @@ func (s *Service) Decide(ctx context.Context, taskID string, approve bool, curre
 		return Request{}, ErrSelfApproval
 	}
 
-	// Verify snapshot hash integrity before approving.
-	if approve && currentSnapshot != nil {
+	// Verify snapshot hash integrity before approving (nil snapshot rejected).
+	if approve {
+		if currentSnapshot == nil {
+			return Request{}, ErrSnapshotMismatch
+		}
 		curHash, err := ComputeSnapshotHash(currentSnapshot)
 		if err != nil {
 			return Request{}, err
@@ -506,7 +509,8 @@ func (s *Service) Reassign(ctx context.Context, taskID string, newAssignee scope
 	if strings.TrimSpace(taskID) == "" || newAssignee.ID == "" {
 		return Task{}, ErrInvalid
 	}
-	if _, ok := scope.Current(ctx); !ok {
+	b, ok := scope.Current(ctx)
+	if !ok {
 		return Task{}, scope.ErrDenied
 	}
 	if err := uow.Check(ctx, true); err != nil {
@@ -530,7 +534,16 @@ func (s *Service) Reassign(ctx context.Context, taskID string, newAssignee scope
 	if req.Status != "pending" {
 		return Task{}, ErrConflict
 	}
-	if newAssignee.ID == req.Maker.ID {
+	if b.Principal != task.Assignee {
+		active, err := s.store.ListActiveDelegations(ctx, s.now())
+		if err != nil {
+			return Task{}, err
+		}
+		if !isDelegatedFor(active, task.Assignee.ID, b.Principal.ID) {
+			return Task{}, scope.ErrDenied
+		}
+	}
+	if b.Principal.ID == req.Maker.ID || task.Assignee.ID == req.Maker.ID || newAssignee.ID == req.Maker.ID {
 		return Task{}, ErrSelfApproval
 	}
 	if err := ts.ReassignTask(ctx, task.ID, newAssignee, comment); err != nil {

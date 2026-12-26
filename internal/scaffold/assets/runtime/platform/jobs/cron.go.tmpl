@@ -359,6 +359,21 @@ type CronStateStore interface {
 	MarkDispatched(ctx context.Context, scheduleName, tenantID string, fireAt time.Time, dispatchKey string) (bool, error)
 }
 
+// CronControlState holds operator pause/resume and manual trigger state for a
+// Cron schedule.
+type CronControlState struct {
+	Paused          bool
+	ManualTriggerAt *time.Time
+}
+
+// CronControlStore is optionally implemented by CronStateStore backends to
+// honor operator pause/resume and deduplicated manual triggers during Tick.
+type CronControlStore interface {
+	GetCronControl(ctx context.Context, scheduleName string) (CronControlState, bool, error)
+	RecordManualDispatch(ctx context.Context, scheduleName, tenantID string, firedAt time.Time, dispatchKey string) (bool, error)
+	ConsumeManualTrigger(ctx context.Context, scheduleName string, triggerAt time.Time) (bool, error)
+}
+
 // TenantEnumerator lists active tenant IDs for PerTenant scheduled jobs.
 type TenantEnumerator func(ctx context.Context) ([]string, error)
 
@@ -523,7 +538,22 @@ func (s *CronScheduler) Tick(ctx context.Context) (TickReport, error) {
 	list := append([]compiledSchedule(nil), s.schedules...)
 	s.mu.RUnlock()
 
+	ctrlStore, hasCtrlStore := s.state.(CronControlStore)
 	for _, cs := range list {
+		if hasCtrlStore {
+			ctrl, hasCtrl, cerr := ctrlStore.GetCronControl(ctx, cs.def.Name)
+			if cerr != nil {
+				rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: cerr})
+				continue
+			}
+			if hasCtrl && ctrl.ManualTriggerAt != nil {
+				s.dispatchManual(ctx, ctrlStore, cs, *ctrl.ManualTriggerAt, now, &rep)
+			}
+			if hasCtrl && ctrl.Paused {
+				rep.Skipped++
+				continue
+			}
+		}
 		if !cs.def.PerTenant {
 			loc := cs.def.Timezone
 			if loc == nil {
@@ -559,6 +589,67 @@ func (s *CronScheduler) Tick(ctx context.Context) (TickReport, error) {
 		}
 	}
 	return rep, nil
+}
+
+func (s *CronScheduler) dispatchManual(ctx context.Context, ctrlStore CronControlStore, cs compiledSchedule, trigAt, now time.Time, rep *TickReport) {
+	var owners []scope.ScopeRef
+	if !cs.def.PerTenant {
+		owners = []scope.ScopeRef{cs.def.FixedOwner}
+	} else {
+		if s.tenants == nil {
+			rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: ErrInvalid})
+			return
+		}
+		tenants, err := s.tenants(ctx)
+		if err != nil {
+			rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: err})
+			return
+		}
+		owners = make([]scope.ScopeRef, 0, len(tenants))
+		for _, tid := range tenants {
+			owners = append(owners, scope.ScopeRef{TenantID: tid, Kind: "tenant", ID: tid})
+		}
+	}
+	allOK := true
+	trigMicro := trigAt.UTC().UnixMicro()
+	for _, owner := range owners {
+		dispatchKey := buildDispatchKey("manual", cs.def.Name, owner.TenantID, trigMicro)
+		job := Job{
+			ID:          dispatchKey,
+			Type:        cs.def.JobType,
+			Version:     cs.def.SchemaVersion,
+			Owner:       owner,
+			Actor:       cs.def.Actor,
+			Payload:     cs.def.Payload,
+			DueAt:       now,
+			Deadline:    now.Add(cs.def.DeadlineWindow),
+			OperationID: dispatchKey,
+		}
+		alreadyEnqueued := false
+		if err := s.enqueue(ctx, job); err != nil {
+			if dbport.IsUniqueViolation(err) {
+				alreadyEnqueued = true
+			} else {
+				rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: owner.TenantID, Err: err})
+				allOK = false
+				continue
+			}
+		}
+		fresh, err := ctrlStore.RecordManualDispatch(ctx, cs.def.Name, owner.TenantID, now, dispatchKey)
+		if err != nil {
+			rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: owner.TenantID, Err: err})
+			allOK = false
+			continue
+		}
+		if fresh && !alreadyEnqueued {
+			rep.Dispatched++
+		}
+	}
+	if allOK {
+		if _, err := ctrlStore.ConsumeManualTrigger(ctx, cs.def.Name, trigAt); err != nil {
+			rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: err})
+		}
+	}
 }
 
 func buildDispatchKey(prefix, scheduleName, tenantID string, unixSec int64) string {

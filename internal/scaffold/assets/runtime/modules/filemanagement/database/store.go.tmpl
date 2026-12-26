@@ -154,7 +154,7 @@ func (s *Store) FindActiveByName(ctx context.Context, parentID, normalizedName s
 		return fm.Entry{}, false, scope.ErrDenied
 	}
 	d := s.Dialect.Effective()
-	key := parentID + "\x00" + normalizedName
+	key := fm.ActiveNameKey(parentID, normalizedName)
 	q := fmt.Sprintf(
 		"SELECT id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, storage_key, content_type, size_bytes, sha256, state, deleted_at, deleted_batch_at, created_by, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND active_name_key = %s",
 		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
@@ -615,7 +615,11 @@ func (s *Store) PurgeExpiredTrash(ctx context.Context, cutoff time.Time) ([]stri
 			if e.StorageKey != "" {
 				storageKeys = append(storageKeys, e.StorageKey)
 			}
-			reclaimedBytes += e.SizeBytes
+			// Overwritten rows have DeletedBatchAt == nil because FinalizeUpload
+			// already deducted their size from quotas.used_bytes.
+			if e.DeletedBatchAt != nil {
+				reclaimedBytes += e.SizeBytes
+			}
 		}
 	}
 	delFailedSQL := fmt.Sprintf(
