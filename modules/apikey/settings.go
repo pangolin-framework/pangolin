@@ -201,7 +201,7 @@ func (s *Service) effectiveLastUsedTouchInterval(ctx context.Context, target sco
 		return fallback
 	}
 	if err != nil {
-		if errors.Is(err, settings.ErrInvalid) {
+		if errors.Is(err, settings.ErrNotDefined) {
 			return fallback
 		}
 		slog.WarnContext(ctx, "apikey last_used_touch_interval setting resolution failed; falling back to config", "error", err)

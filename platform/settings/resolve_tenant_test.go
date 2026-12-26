@@ -109,14 +109,14 @@ func TestResolveTenantIsolationCachingLockAndEncryption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.ResolveTenant(ctx, "t-alpha", "missing.key"); !errors.Is(err, settings.ErrInvalid) {
-		t.Fatalf("unregistered key expected ErrInvalid, got %v", err)
+	if _, err := svc.ResolveTenant(ctx, "t-alpha", "missing.key"); !errors.Is(err, settings.ErrInvalid) || !errors.Is(err, settings.ErrNotDefined) {
+		t.Fatalf("unregistered key expected ErrInvalid+ErrNotDefined, got %v", err)
 	}
-	if _, err := svc.ResolveTenant(ctx, "t-alpha", "ui.theme"); !errors.Is(err, settings.ErrInvalid) {
-		t.Fatalf("DisallowUserLayer=false key expected ErrInvalid, got %v", err)
+	if _, err := svc.ResolveTenant(ctx, "t-alpha", "ui.theme"); !errors.Is(err, settings.ErrInvalid) || errors.Is(err, settings.ErrNotDefined) {
+		t.Fatalf("DisallowUserLayer=false key expected ErrInvalid (not ErrNotDefined), got %v", err)
 	}
-	if _, err := svc.ResolveTenant(ctx, "", "auth.ttl"); !errors.Is(err, settings.ErrInvalid) {
-		t.Fatalf("empty tenant expected ErrInvalid, got %v", err)
+	if _, err := svc.ResolveTenant(ctx, "", "auth.ttl"); !errors.Is(err, settings.ErrInvalid) || errors.Is(err, settings.ErrNotDefined) {
+		t.Fatalf("empty tenant expected ErrInvalid (not ErrNotDefined), got %v", err)
 	}
 	svcBasic, err := settings.NewWithOptions(basicOnlyProvider{inner: memProv}, memCache, nil, time.Minute, settings.WithDefinitions(defs...))
 	if err != nil {

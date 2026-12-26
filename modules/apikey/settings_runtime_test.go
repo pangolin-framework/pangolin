@@ -185,4 +185,59 @@ func TestAPIKeyRuntimeTouchIntervalAndCacheOptionValidation(t *testing.T) {
 	if spy.touches.Load() != tStub {
 		t.Fatalf("empty Value stub should fall back to 1m Config.LastUsedTouchInterval: %d->%d", tStub, spy.touches.Load())
 	}
+
+	// Real *settings.Service: unregistered key (ErrNotDefined) silently falls back,
+	// and corrupt JSON stored directly in provider logs warning and falls back to Config.
+	emptyScoped, err := cache.NewMemory("apikey-test-empty", "v1", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptySetSvc, err := settings.NewWithOptions(settings.NewMemoryProvider(nil), emptyScoped, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	undefSvc, err := apikey.NewService(apikey.Config{
+		Store:                 spy,
+		Clock:                 clk,
+		DefaultMode:           apikey.AuthorityModeIndependentService,
+		Settings:              emptySetSvc,
+		LastUsedTouchInterval: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := undefSvc.Verify(ctx, cred); err != nil {
+		t.Fatal(err)
+	}
+	if spy.touches.Load() != tStub {
+		t.Fatalf("unregistered setting key should fall back to 1m Config.LastUsedTouchInterval: %d->%d", tStub, spy.touches.Load())
+	}
+	corruptProv := settings.NewMemoryProvider(nil)
+	if _, err := corruptProv.Put(ctx, settings.Layer{Ref: scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}}, apikey.SettingKeyLastUsedTouchInterval, json.RawMessage(`"not-a-duration"`)); err != nil {
+		t.Fatal(err)
+	}
+	corruptScoped, err := cache.NewMemory("apikey-test-corrupt", "v1", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptSetSvc, err := settings.NewWithOptions(corruptProv, corruptScoped, nil, time.Minute, settings.WithDefinitions(defs...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptSvc, err := apikey.NewService(apikey.Config{
+		Store:                 spy,
+		Clock:                 clk,
+		DefaultMode:           apikey.AuthorityModeIndependentService,
+		Settings:              corruptSetSvc,
+		LastUsedTouchInterval: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corruptSvc.Verify(ctx, cred); err != nil {
+		t.Fatal(err)
+	}
+	if spy.touches.Load() != tStub {
+		t.Fatalf("corrupt setting should warn and fall back to 1m Config.LastUsedTouchInterval: %d->%d", tStub, spy.touches.Load())
+	}
 }

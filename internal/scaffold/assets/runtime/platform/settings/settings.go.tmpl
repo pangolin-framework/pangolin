@@ -23,6 +23,7 @@ import (
 
 var (
 	ErrInvalid           = errors.New("SETTING_INVALID")
+	ErrNotDefined        = errors.New("SETTING_NOT_DEFINED")
 	ErrLocked            = errors.New("SETTING_LOCKED")
 	ErrDeleteProtected   = errors.New("SETTING_DELETE_PROTECTED")
 	ErrEncryptorRequired = errors.New("SETTING_ENCRYPTOR_REQUIRED")
@@ -338,7 +339,7 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	}
 	d, ok := s.definitions[key]
 	if !ok {
-		return Result{}, ErrInvalid
+		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, ErrNotDefined)
 	}
 	o, err := s.order(ctx, b, d)
 	if err != nil {
@@ -431,7 +432,10 @@ func (s *Service) ResolveTenant(ctx context.Context, tenantID, key string) (Resu
 		return Result{}, ErrInvalid
 	}
 	d, ok := s.definitions[key]
-	if !ok || !d.DisallowUserLayer {
+	if !ok {
+		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, ErrNotDefined)
+	}
+	if !d.DisallowUserLayer {
 		return Result{}, ErrInvalid
 	}
 	o := standardOrder{

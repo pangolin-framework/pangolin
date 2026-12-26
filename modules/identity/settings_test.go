@@ -2,8 +2,10 @@ package identity_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -215,9 +217,28 @@ func TestIdentitySettingsDefinitionsRuntimePrecedenceAndFailClosed(t *testing.T)
 	if spyProv.reads.Load() != reads0 {
 		t.Fatalf("expected 0 settings DB reads on warm dist cache: %d->%d", reads0, spyProv.reads.Load())
 	}
-	// Impersonate honors SettingKeyImpersonationTTL.
-	if impTok, err := svc.Impersonate(alphaCtx, allowAll{}, pendingAcc.ID, "support"); err != nil || impTok == "" {
+	// Impersonate honors SettingKeyImpersonationTTL in signed JWT claims.
+	impTok, err := svc.Impersonate(alphaCtx, allowAll{}, pendingAcc.ID, "support")
+	if err != nil || impTok == "" {
 		t.Fatalf("Impersonate failed: %v", err)
+	}
+	parts := strings.Split(impTok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3-part JWT, got %d parts", len(parts))
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode JWT payload: %v", err)
+	}
+	var claims struct {
+		IssuedAt  int64 `json:"iat"`
+		ExpiresAt int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		t.Fatalf("unmarshal JWT claims: %v", err)
+	}
+	if got := time.Duration(claims.ExpiresAt-claims.IssuedAt) * time.Second; got != 4*time.Minute {
+		t.Fatalf("expected impersonation JWT exp-iat = 4m, got %v (iat=%d exp=%d)", got, claims.IssuedAt, claims.ExpiresAt)
 	}
 
 	// Idle timeout triggers at +3m.
@@ -251,6 +272,7 @@ func TestIdentitySettingsDefinitionsRuntimePrecedenceAndFailClosed(t *testing.T)
 
 	// Fail-closed on settings store outage / corrupt JSON across Register, Login, Refresh, VerifySession, Impersonate.
 	outageErr := errors.New("settings store unavailable")
+	var failAuditCalls atomic.Int32
 	failSvc, err := identity.NewService(identity.Config{
 		Store:    baseStore,
 		KeyRing:  kr,
@@ -259,6 +281,7 @@ func TestIdentitySettingsDefinitionsRuntimePrecedenceAndFailClosed(t *testing.T)
 		Clock:    clk,
 		Settings: failingTenantSettings{err: outageErr},
 		ImpersonationAudit: func(context.Context, scope.PrincipalRef, scope.PrincipalRef, string, string) error {
+			failAuditCalls.Add(1)
 			return nil
 		},
 	})
@@ -283,7 +306,103 @@ func TestIdentitySettingsDefinitionsRuntimePrecedenceAndFailClosed(t *testing.T)
 	if _, err := failSvc.Impersonate(alphaCtx, allowAll{}, pendingAcc.ID, "support"); !errors.Is(err, outageErr) {
 		t.Fatalf("Impersonate must fail closed on settings outage: %v", err)
 	}
-	// Corrupt JSON value also fails closed.
+	if got := failAuditCalls.Load(); got != 0 {
+		t.Fatalf("ImpersonationAudit must not be called when settings resolution fails, got %d calls", got)
+	}
+	// Real *settings.Service: unregistered key (ErrNotDefined) falls back cleanly to Config.
+	emptyScoped, err := cache.NewMemory("id-set-empty", "v1", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptySetSvc, err := settings.NewWithOptions(settings.NewMemoryProvider(nil), emptyScoped, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackSvc, err := identity.NewService(identity.Config{
+		Store:     baseStore,
+		KeyRing:   kr,
+		Issuer:    "https://issuer.test",
+		Audience:  "api",
+		Clock:     clk,
+		AccessTTL: 7 * time.Minute,
+		Settings:  emptySetSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbToks, err := fallbackSvc.Login(ctx, identity.LoginRequest{TenantID: "t-alpha", Identifier: "pend@example.com", Password: "StrongPassword!123"})
+	if err != nil {
+		t.Fatalf("unregistered settings key must fall back to Config: %v", err)
+	}
+	if gotDur := fbToks.ExpiresAt.Sub(clk.Now()); gotDur != 7*time.Minute {
+		t.Fatalf("expected Config fallback AccessTTL 7m, got %v", gotDur)
+	}
+	// Real *settings.Service: corrupt JSON stored directly in provider MUST fail closed (not treated as ErrNotDefined).
+	corruptProv := settings.NewMemoryProvider(nil)
+	alphaLayer := settings.Layer{Ref: scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}}
+	for _, k := range []string{identity.SettingKeyAccessTTL, identity.SettingKeyIdleTimeout} {
+		if _, err := corruptProv.Put(ctx, alphaLayer, k, json.RawMessage(`"not-a-duration"`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corruptScoped, err := cache.NewMemory("id-set-corrupt", "v1", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptSetSvc, err := settings.NewWithOptions(corruptProv, corruptScoped, nil, time.Minute,
+		settings.WithDefinitions(defs...),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptRealSvc, err := identity.NewService(identity.Config{
+		Store:    baseStore,
+		KeyRing:  kr,
+		Issuer:   "https://issuer.test",
+		Audience: "api",
+		Clock:    clk,
+		Settings: corruptSetSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corruptRealSvc.Login(ctx, identity.LoginRequest{TenantID: "t-alpha", Identifier: "pend@example.com", Password: "StrongPassword!123"}); !errors.Is(err, settings.ErrInvalid) || errors.Is(err, settings.ErrNotDefined) {
+		t.Fatalf("real settings.Service corrupt access_ttl on Login must fail closed with ErrInvalid (not ErrNotDefined), got %v", err)
+	}
+	if _, _, err := corruptRealSvc.VerifySession(ctx, fbToks.SessionToken); !errors.Is(err, settings.ErrInvalid) || errors.Is(err, settings.ErrNotDefined) {
+		t.Fatalf("real settings.Service corrupt idle_timeout on VerifySession must fail closed with ErrInvalid (not ErrNotDefined), got %v", err)
+	}
+	// Real *settings.Service: definition with DisallowUserLayer=false MUST fail closed (not treated as ErrNotDefined).
+	weakScoped, err := cache.NewMemory("id-set-weak", "v1", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakSetSvc, err := settings.NewWithOptions(settings.NewMemoryProvider(nil), weakScoped, nil, time.Minute,
+		settings.WithDefinitions(settings.Definition{
+			Key:               identity.SettingKeyAccessTTL,
+			Default:           json.RawMessage(`"15m"`),
+			Inherit:           true,
+			DisallowUserLayer: false,
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakSvc, err := identity.NewService(identity.Config{
+		Store:    baseStore,
+		KeyRing:  kr,
+		Issuer:   "https://issuer.test",
+		Audience: "api",
+		Clock:    clk,
+		Settings: weakSetSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := weakSvc.Login(ctx, identity.LoginRequest{TenantID: "t-alpha", Identifier: "pend@example.com", Password: "StrongPassword!123"}); !errors.Is(err, settings.ErrInvalid) || errors.Is(err, settings.ErrNotDefined) {
+		t.Fatalf("DisallowUserLayer=false definition must fail closed with ErrInvalid (not ErrNotDefined), got %v", err)
+	}
+	// Corrupt JSON value from stub also fails closed.
 	corruptSvc, err := identity.NewService(identity.Config{
 		Store:    baseStore,
 		KeyRing:  kr,

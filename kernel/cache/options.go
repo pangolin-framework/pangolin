@@ -19,7 +19,9 @@ const (
 )
 
 // Options configures host-level cache defaults, key prefixing, memory bounds,
-// epoch stamp minimums, and distributed backend enforcement.
+// epoch stamp minimums (consumed by callers via o.EffectiveEpochTTL; it does
+// not automatically override independently constructed module cache instances),
+// and distributed backend enforcement.
 type Options struct {
 	KeyPrefix          string
 	DisableKeyPrefix   bool
@@ -43,21 +45,37 @@ func DefaultOptions() Options {
 }
 
 // EffectiveEpochTTL returns explicitEpochTTL when positive; otherwise it
-// computes an overflow-safe max(posTTL*4, 5m) floor.
+// computes an overflow-safe max(posTTL*4, 5m) floor. Callers with a custom
+// Options.MinEpochTTL should use (Options).EffectiveEpochTTL instead.
 func EffectiveEpochTTL(posTTL, explicitEpochTTL time.Duration) time.Duration {
+	return effectiveEpochTTL(posTTL, explicitEpochTTL, defaultMinEpochTTL)
+}
+
+// EffectiveEpochTTL returns explicitEpochTTL when positive; otherwise it
+// computes an overflow-safe max(posTTL*4, floor), where floor is o.MinEpochTTL
+// when positive or 5m otherwise. This helper does not automatically override
+// independently constructed module cache instances.
+func (o Options) EffectiveEpochTTL(posTTL, explicitEpochTTL time.Duration) time.Duration {
+	return effectiveEpochTTL(posTTL, explicitEpochTTL, o.MinEpochTTL)
+}
+
+func effectiveEpochTTL(posTTL, explicitEpochTTL, minFloor time.Duration) time.Duration {
 	if explicitEpochTTL > 0 {
 		return explicitEpochTTL
 	}
+	if minFloor <= 0 {
+		minFloor = defaultMinEpochTTL
+	}
 	if posTTL <= 0 {
-		return defaultMinEpochTTL
+		return minFloor
 	}
 	if posTTL > maxDuration/4 {
 		return maxDuration
 	}
-	if posTTL*4 > defaultMinEpochTTL {
+	if posTTL*4 > minFloor {
 		return posTTL * 4
 	}
-	return defaultMinEpochTTL
+	return minFloor
 }
 
 // Clone returns a deep copy of o (isolating NamespaceTTLs).

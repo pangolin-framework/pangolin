@@ -1325,12 +1325,12 @@ func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targ
 	if s.cfg.ImpersonationAudit == nil {
 		return "", secid.ErrImpersonationAuditFailed
 	}
-	if err := s.cfg.ImpersonationAudit(ctx, b.Principal, targetRef, b.Ref.TenantID, reason); err != nil {
-		return "", errors.Join(secid.ErrImpersonationAuditFailed, err)
-	}
 	impTTL, err := s.resolveDurationSetting(ctx, target.TenantID, SettingKeyImpersonationTTL, false, s.cfg.ImpersonationTTL)
 	if err != nil {
 		return "", err
+	}
+	if err := s.cfg.ImpersonationAudit(ctx, b.Principal, targetRef, b.Ref.TenantID, reason); err != nil {
+		return "", errors.Join(secid.ErrImpersonationAuditFailed, err)
 	}
 	actor := b.Principal
 	now := s.now()

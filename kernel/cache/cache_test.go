@@ -711,6 +711,22 @@ func TestTypedNopOptionsAndMemo(t *testing.T) {
 	if got := kcache.EffectiveEpochTTL(time.Duration(1<<62), 0); got != time.Duration(1<<63-1) {
 		t.Fatalf("overflow-safe epoch TTL=%v", got)
 	}
+	// (Options).EffectiveEpochTTL honors custom MinEpochTTL; explicit still takes precedence.
+	if got := opts.EffectiveEpochTTL(10*time.Second, 0); got != 10*time.Minute {
+		t.Fatalf("opts.EffectiveEpochTTL floor=%v, want 10m", got)
+	}
+	if got := opts.EffectiveEpochTTL(10*time.Second, 2*time.Minute); got != 2*time.Minute {
+		t.Fatalf("opts.EffectiveEpochTTL explicit=%v, want 2m", got)
+	}
+	if got := opts.EffectiveEpochTTL(3*time.Minute, 0); got != 12*time.Minute {
+		t.Fatalf("opts.EffectiveEpochTTL 4x=%v, want 12m", got)
+	}
+	if got := (kcache.Options{}).EffectiveEpochTTL(10*time.Second, 0); got != 5*time.Minute {
+		t.Fatalf("zero Options.EffectiveEpochTTL=%v, want 5m", got)
+	}
+	if got := (kcache.Options{MinEpochTTL: -time.Second}).EffectiveEpochTTL(10*time.Second, 0); got != 5*time.Minute {
+		t.Fatalf("negative MinEpochTTL fallback=%v, want 5m", got)
+	}
 	// Normalize rejects negative fields and conflicting prefix flags, fills zero defaults.
 	for _, bad := range []kcache.Options{
 		{DisableKeyPrefix: true, KeyPrefix: "pg"},

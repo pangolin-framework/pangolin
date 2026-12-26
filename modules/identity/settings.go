@@ -272,7 +272,7 @@ func (s *Service) resolveDurationSetting(ctx context.Context, tenantID, key stri
 	}
 	res, err := s.cfg.Settings.ResolveTenant(ctx, tenantID, key)
 	if err != nil {
-		if errors.Is(err, settings.ErrInvalid) {
+		if errors.Is(err, settings.ErrNotDefined) {
 			return fallback, nil
 		}
 		return 0, err
@@ -290,7 +290,7 @@ func (s *Service) resolveBoolSetting(ctx context.Context, tenantID, key string, 
 	}
 	res, err := s.cfg.Settings.ResolveTenant(ctx, tenantID, key)
 	if err != nil {
-		if errors.Is(err, settings.ErrInvalid) {
+		if errors.Is(err, settings.ErrNotDefined) {
 			return fallback, nil
 		}
 		return false, err
