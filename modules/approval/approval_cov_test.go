@@ -100,15 +100,15 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 			return sErr
 		}
 		// Dynamic AddSigner.
-		if _, err := svc.AddSigner(uCtx, req.ID, dave); err != nil {
-			return err
-		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Delegation validation & cycle detection (executed by delegator Bob).
+	// Delegation validation, cycle detection & authorized AddSigner (executed by pending assignee Bob).
 	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		if _, err := svc.AddSigner(uCtx, req.ID, dave); err != nil {
+			return err
+		}
 		if _, err := svc.CreateDelegation(uCtx, "bob", "bob", clk.Now(), clk.Now().Add(time.Hour)); !errors.Is(err, approval.ErrInvalid) {
 			t.Fatalf("self delegation = %v", err)
 		}
@@ -167,19 +167,19 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 	}
 	// Self-approval denied + unauthorized non-assignee denied + already-acted task conflict.
 	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
-		ar, ts, err := svc.Submit(uCtx, approval.SubmitRequest{ResourceType: "po", ResourceID: "po-2", Snapshot: map[string]int{"n": 1}, Assignees: []scope.PrincipalRef{bob}})
+		_, ts, err := svc.Submit(uCtx, approval.SubmitRequest{ResourceType: "po", ResourceID: "po-2", Snapshot: map[string]int{"n": 1}, Assignees: []scope.PrincipalRef{bob}})
 		if err != nil {
 			return err
 		}
 		if _, err := svc.Decide(uCtx, ts[0].ID, true, nil, "self"); !errors.Is(err, scope.ErrDenied) && !errors.Is(err, approval.ErrSelfApproval) {
 			t.Fatalf("maker decide = %v", err)
 		}
-		// Add alice as signer -> still blocked by ErrSelfApproval.
-		at, err := svc.AddSigner(uCtx, ar.ID, scope.PrincipalRef{Kind: "user", ID: "alice"})
+		// Direct self-assigned request still blocked by ErrSelfApproval.
+		_, selfTasks, err := svc.Submit(uCtx, approval.SubmitRequest{ResourceType: "po", ResourceID: "po-2-self", Snapshot: map[string]int{"n": 1}, Assignees: []scope.PrincipalRef{{Kind: "user", ID: "alice"}}})
 		if err != nil {
 			return err
 		}
-		if _, err := svc.Decide(uCtx, at.ID, true, nil, "self"); !errors.Is(err, approval.ErrSelfApproval) {
+		if _, err := svc.Decide(uCtx, selfTasks[0].ID, true, nil, "self"); !errors.Is(err, approval.ErrSelfApproval) {
 			t.Fatalf("self approval = %v", err)
 		}
 		return nil
@@ -389,6 +389,8 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 		if _, _, err := sSvc.Submit(uCtx, approval.SubmitRequest{ResourceType: "po", ResourceID: "x", Assignees: []scope.PrincipalRef{bob}}); err == nil {
 			t.Fatal("expected InsertTask err")
 		}
+		stub.listErr = nil
+		stub.tasks = []approval.Task{stub.task}
 		if _, err := sSvc.AddSigner(uCtx, "r-x", dave); err == nil {
 			t.Fatal("expected AddSigner InsertTask err")
 		}
@@ -408,6 +410,7 @@ func (e *errSpyWF) PublishEvent(context.Context, string, string, any) (int, erro
 type errApprovalStore struct {
 	approval.Store
 	task                                         approval.Task
+	tasks                                        []approval.Task
 	req                                          approval.Request
 	hasT, hasR                                   bool
 	reqErr, completeErr, listErr, delErr         error
@@ -424,7 +427,7 @@ func (s *errApprovalStore) CompleteTask(context.Context, string, string, string,
 	return s.completeErr
 }
 func (s *errApprovalStore) ListTasksByRequestStage(context.Context, string, string) ([]approval.Task, error) {
-	return nil, s.listErr
+	return s.tasks, s.listErr
 }
 func (s *errApprovalStore) ListActiveDelegations(context.Context, time.Time) ([]approval.Delegation, error) {
 	return nil, s.delErr

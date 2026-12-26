@@ -20,7 +20,7 @@ import (
 func TestFileManagementStoreSQLiteQuotaConflictsMoveAndTrash(t *testing.T) {
 	ctx := context.Background()
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(fmdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(fmdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("MigrationsFor(%s): %v %v", eng, entries, err)
 		}
 	}
@@ -366,6 +366,67 @@ func TestFileManagementStoreSQLiteQuotaConflictsMoveAndTrash(t *testing.T) {
 		// Includes earlier ConflictOverwrite-trashed f1 alongside d-p, d-c, and f-pf (dead failed child f-fail-child is removed without counting in purged).
 		if err != nil || purged != 4 || len(keys) != 2 {
 			t.Fatalf("PurgeExpiredTrash = (%v, %d, %v), want purged=4 len(keys)=2", keys, purged, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		if err := st.CreateDirectory(uCtx, mkDir("d-bad-parent", "missing-parent", "x")); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("missing parent dir = %v, want ErrNotFound", err)
+		}
+		if err := st.CreateDirectory(uCtx, mkDir("d-file-parent", "f3", "x")); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("file parent dir = %v, want ErrNotFound", err)
+		}
+		foreignDir := mkDir("d-foreign", "", "foreign")
+		foreignDir.TenantID = "t-other"
+		if err := st.CreateDirectory(uCtx, foreignDir); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("scope mismatch CreateDirectory = %v, want scope.ErrDenied", err)
+		}
+		fForeign, rForeign := mkFile("f-foreign", "", "x.bin", "r-foreign", 10)
+		fForeign.TenantID = "t-other"
+		if err := st.ReserveUpload(uCtx, fForeign, rForeign, 100); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("scope mismatch ReserveUpload = %v, want scope.ErrDenied", err)
+		}
+		fZero, rZero := mkFile("f-zero", "d-root", "zero.bin", "r-zero", 0)
+		if err := st.ReserveUpload(uCtx, fZero, rZero, 100); !errors.Is(err, fm.ErrInvalid) {
+			t.Fatalf("zero reserve = %v, want ErrInvalid", err)
+		}
+		fOvf, rOvf := mkFile("f-ovf", "d-root", "ovf.bin", "r-ovf", 1<<63-2)
+		if err := st.ReserveUpload(uCtx, fOvf, rOvf, 100); !errors.Is(err, fm.ErrQuotaExceeded) {
+			t.Fatalf("overflow quota = %v, want ErrQuotaExceeded", err)
+		}
+		if _, _, err := st.FinalizeUpload(uCtx, "f1", "r1", -1, "s", "text/plain", fm.ConflictFail, now); !errors.Is(err, fm.ErrInvalid) {
+			t.Fatalf("negative sizeBytes = %v, want ErrInvalid", err)
+		}
+		if _, err := st.MoveEntry(uCtx, "f2", "f-ovf", "x", now); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("non-existent MoveEntry parent = %v, want ErrNotFound", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Overflow on reserved + res.ReservedBytes with unlimited cap (-1) returns ErrInvalid.
+	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_filemanagement_quotas SET used_bytes = 0, reserved_bytes = 10 WHERE tenant_id = 't1'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		fOvfUnl, rOvfUnl := mkFile("f-ovf-u", "d-root", "ovf-u.bin", "r-ovf-u", 1<<63-2)
+		if err := st.ReserveUpload(uCtx, fOvfUnl, rOvfUnl, -1); !errors.Is(err, fm.ErrInvalid) {
+			t.Fatalf("unlimited reserved overflow = %v, want ErrInvalid", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Overflow on used_bytes + reserved_bytes returns ErrQuotaExceeded cleanly.
+	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_filemanagement_quotas SET used_bytes = ?, reserved_bytes = ? WHERE tenant_id = 't1'", int64(1<<62), int64(1<<62)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		fOvf2, rOvf2 := mkFile("f-ovf2", "d-root", "ovf2.bin", "r-ovf2", 5)
+		if err := st.ReserveUpload(uCtx, fOvf2, rOvf2, 100); !errors.Is(err, fm.ErrQuotaExceeded) {
+			t.Fatalf("used+reserved overflow = %v, want ErrQuotaExceeded", err)
 		}
 		return nil
 	}); err != nil {

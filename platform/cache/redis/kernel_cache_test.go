@@ -399,6 +399,107 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 	if _, hit, err := kcFailSet.Get(ctx, kFailSet); err != nil || hit {
 		t.Fatalf("failed Set after Delete must still clean up stale value: hit=%v err=%v", hit, err)
 	}
+
+	// Cross-instance same-value Set after Delete must survive cleanup Lua script.
+	sharedFake := &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}
+	kcA, err := NewKernelCache(sharedFake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kcB, err := NewKernelCache(sharedFake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kCross, err := kcache.NewKey("app", "tenant", "data", "cross")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedFake.onSetNX = func(_ string) {
+		if err := kcA.Delete(ctx, kCross); err != nil {
+			t.Errorf("kcA Delete failed: %v", err)
+		}
+		if err := kcB.Set(ctx, kCross, []byte("new"), time.Minute); err != nil {
+			t.Errorf("kcB Set failed: %v", err)
+		}
+	}
+	if _, err := kcA.Load(ctx, kCross, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("new"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if val, hit, err := kcA.Get(ctx, kCross); err != nil || !hit || string(val) != "new" {
+		t.Fatalf("cross-instance same-value Set lost: hit=%v val=%q err=%v", hit, val, err)
+	}
+
+	// Same-value Set arriving AFTER unlock and immediately BEFORE EvalSha must survive.
+	hookBefore := &beforeEvalShaRedisClient{setNXHookRedisClient: &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}}
+	kcBefore, err := NewKernelCache(hookBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kBefore, err := kcache.NewKey("app", "tenant", "data", "beforelua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookBefore.onSetNX = func(_ string) {
+		if err := kcBefore.Delete(ctx, kBefore); err != nil {
+			t.Errorf("concurrent Delete failed: %v", err)
+		}
+	}
+	hookBefore.before = func() {
+		if err := kcBefore.Set(ctx, kBefore, []byte("new"), time.Minute); err != nil {
+			t.Errorf("before-Lua Set failed: %v", err)
+		}
+	}
+	if _, err := kcBefore.Load(ctx, kBefore, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("new"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if val, hit, err := kcBefore.Get(ctx, kBefore); err != nil || !hit || string(val) != "new" {
+		t.Fatalf("before-Lua same-value Set lost: hit=%v val=%q err=%v", hit, val, err)
+	}
+
+	// Raw legacy un-enveloped bytes and payloads beginning with envelope magic round-trip cleanly.
+	rawFake := newFakeRedis()
+	kcEnv, err := NewKernelCache(rawFake, WithPrefix(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kLegacy, err := kcache.NewKey("app", "tenant", "data", "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ekLegacy, err := kcEnv.fullKey(kLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawFake.kv[ekLegacy] = []byte("plain-legacy")
+	if val, hit, err := kcEnv.Get(ctx, kLegacy); err != nil || !hit || string(val) != "plain-legacy" {
+		t.Fatalf("legacy raw Get = (%q, %v, %v)", val, hit, err)
+	}
+	magicPayload := append(append([]byte(nil), kernelEnvelopeMagic...), make([]byte, kernelEnvelopeTokenLen)...)
+	magicPayload = append(magicPayload, []byte("payload")...)
+	if err := kcEnv.Set(ctx, kLegacy, magicPayload, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if val, hit, err := kcEnv.Get(ctx, kLegacy); err != nil || !hit || string(val) != string(magicPayload) {
+		t.Fatalf("magic-prefixed payload round-trip mismatch: hit=%v len=%d err=%v", hit, len(val), err)
+	}
+}
+
+type beforeEvalShaRedisClient struct {
+	*setNXHookRedisClient
+	before func()
+}
+
+func (c *beforeEvalShaRedisClient) EvalSha(ctx context.Context, sha string, keys []string, args ...any) *goredis.Cmd {
+	if c.before != nil {
+		fn := c.before
+		c.before = nil
+		fn()
+	}
+	return c.fakeRedisClient.EvalSha(ctx, sha, keys, args...)
 }
 
 type delTrackingRedisClient struct {

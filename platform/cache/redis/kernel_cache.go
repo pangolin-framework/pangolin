@@ -1,7 +1,9 @@
 package redis
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"strings"
 	"sync"
@@ -11,6 +13,28 @@ import (
 
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 )
+
+var kernelEnvelopeMagic = []byte{'\x00', 'P', 'G', 'K', 'C', '1', '\x00', '\x01'}
+
+const (
+	kernelEnvelopeTokenLen  = 16
+	kernelEnvelopeHeaderLen = 8 + kernelEnvelopeTokenLen
+)
+
+func encodeKernelValue(payload []byte) []byte {
+	out := make([]byte, kernelEnvelopeHeaderLen+len(payload))
+	copy(out, kernelEnvelopeMagic)
+	_, _ = rand.Read(out[len(kernelEnvelopeMagic):kernelEnvelopeHeaderLen])
+	copy(out[kernelEnvelopeHeaderLen:], payload)
+	return out
+}
+
+func decodeKernelValue(raw []byte) []byte {
+	if len(raw) >= kernelEnvelopeHeaderLen && bytes.Equal(raw[:len(kernelEnvelopeMagic)], kernelEnvelopeMagic) {
+		return raw[kernelEnvelopeHeaderLen:]
+	}
+	return raw
+}
 
 var scriptDeleteIfEqual = goredis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -91,7 +115,7 @@ func (c *KernelCache) Get(ctx context.Context, k kcache.Key) ([]byte, bool, erro
 	if err != nil {
 		return nil, false, err
 	}
-	return val, true, nil
+	return decodeKernelValue(val), true, nil
 }
 
 func (c *KernelCache) Set(ctx context.Context, k kcache.Key, value []byte, ttl time.Duration) error {
@@ -103,7 +127,7 @@ func (c *KernelCache) Set(ctx context.Context, k kcache.Key, value []byte, ttl t
 		return err
 	}
 	c.fenceFlight(ek)
-	err = c.client.Set(ctx, ek, value, ttl).Err()
+	err = c.client.Set(ctx, ek, encodeKernelValue(value), ttl).Err()
 	if err == nil {
 		c.recordWrite(ek)
 	}
@@ -119,7 +143,7 @@ func (c *KernelCache) SetNX(ctx context.Context, k kcache.Key, value []byte, ttl
 	if err != nil {
 		return false, err
 	}
-	ok, err := c.client.SetNX(ctx, ek, value, ttl).Result()
+	ok, err := c.client.SetNX(ctx, ek, encodeKernelValue(value), ttl).Result()
 	if err != nil {
 		return false, err
 	}
@@ -195,7 +219,7 @@ func (c *KernelCache) GetMany(ctx context.Context, keys []kcache.Key) (map[kcach
 		if cerr != nil {
 			return nil, cerr
 		}
-		out[keys[i]] = val
+		out[keys[i]] = decodeKernelValue(val)
 	}
 	return out, nil
 }
@@ -218,7 +242,7 @@ func (c *KernelCache) SetMany(ctx context.Context, items []kcache.Item, ttl time
 	pipe := c.client.Pipeline()
 	for i, ek := range encoded {
 		c.fenceFlight(ek)
-		pipe.Set(ctx, ek, items[i].Value, ttl)
+		pipe.Set(ctx, ek, encodeKernelValue(items[i].Value), ttl)
 	}
 	_, err := pipe.Exec(ctx)
 	if err == nil {
@@ -305,12 +329,13 @@ func (c *KernelCache) runFlight(ek string, f *kFlight, loadCtx context.Context, 
 	startGen := c.opGen
 	c.mu.Unlock()
 	if shouldWrite {
-		if setOK, setErr := c.client.SetNX(loadCtx, ek, val, ttl).Result(); setErr == nil && setOK {
+		wrapped := encodeKernelValue(val)
+		if setOK, setErr := c.client.SetNX(loadCtx, ek, wrapped, ttl).Result(); setErr == nil && setOK {
 			c.mu.Lock()
 			shouldDelete := f.deleteGen > startGen && f.deleteGen > f.writeGen
 			c.mu.Unlock()
 			if shouldDelete {
-				_, _ = scriptDeleteIfEqual.Run(loadCtx, c.client, []string{ek}, val).Result()
+				_, _ = scriptDeleteIfEqual.Run(loadCtx, c.client, []string{ek}, wrapped).Result()
 			}
 		}
 	}

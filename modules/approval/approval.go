@@ -30,6 +30,9 @@ const (
 	// PermissionDelegationManage allows creating approval delegations on behalf
 	// of another delegator within the bound scope.
 	PermissionDelegationManage = "approval.delegation.manage"
+	// PermissionSignerManage allows dynamically adding approvers to a pending
+	// approval request within the bound scope.
+	PermissionSignerManage = "approval.signer.manage"
 )
 
 type QuorumMode string
@@ -80,6 +83,7 @@ type Request struct {
 	SnapshotHash       string             `json:"snapshot_hash"`
 	Maker              scope.PrincipalRef `json:"maker"`
 	CurrentStage       string             `json:"current_stage"`
+	CurrentStageRound  int64              `json:"current_stage_round,omitempty"`
 	QuorumMode         QuorumMode         `json:"quorum_mode"`
 	QuorumRequired     int                `json:"quorum_required"`
 	Status             string             `json:"status"`
@@ -96,6 +100,7 @@ type Task struct {
 	ScopeID         string             `json:"scope_id"`
 	RequestID       string             `json:"request_id"`
 	Stage           string             `json:"stage"`
+	StageRound      int64              `json:"stage_round,omitempty"`
 	Assignee        scope.PrincipalRef `json:"assignee"`
 	State           string             `json:"state"`
 	ActedByID       string             `json:"acted_by_id,omitempty"`
@@ -153,6 +158,14 @@ type TaskAdminStore interface {
 	UpdateRequestStage(ctx context.Context, id, stage string, expectedVersion int64, updatedAt time.Time) error
 }
 
+// StageRoundStore is optionally implemented by stores supporting per-round
+// stage task isolation and atomic quorum threshold updates.
+type StageRoundStore interface {
+	UpdateRequestStageRound(ctx context.Context, id, stage string, stageRound int64, quorumRequired int, expectedVersion int64, updatedAt time.Time) error
+	UpdateRequestQuorum(ctx context.Context, id string, quorumRequired int, expectedVersion int64, updatedAt time.Time) error
+	ListTasksByRequestStageRound(ctx context.Context, requestID, stage string, stageRound int64) ([]Task, error)
+}
+
 // Service coordinates approval submission, anti-self-approval, quorum tallying,
 // delegation cycle checks, snapshot tamper checks, and workflow event emission.
 type Service struct {
@@ -183,6 +196,12 @@ func WithAuditRecorder(rec audit.Recorder) Option {
 		s.auditRec = rec
 		s.hasAudit = true
 	}
+}
+
+// WithAuthorizer wires the policy.Authorizer used for approval governance
+// operations (PermissionDelegationManage and PermissionSignerManage).
+func WithAuthorizer(auth policy.Authorizer) Option {
+	return func(s *Service) { s.authz = auth }
 }
 
 // WithDelegationAuthorizer allows principals holding PermissionDelegationManage
@@ -288,6 +307,18 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (Request, []Tas
 	if err != nil {
 		return Request{}, nil, err
 	}
+	seen := map[scope.PrincipalRef]bool{}
+	validAssignees := make([]scope.PrincipalRef, 0, len(req.Assignees))
+	for _, a := range req.Assignees {
+		if a.ID == "" || seen[a] {
+			continue
+		}
+		seen[a] = true
+		validAssignees = append(validAssignees, a)
+	}
+	if len(validAssignees) == 0 {
+		return Request{}, nil, ErrInvalid
+	}
 	mode := req.QuorumMode
 	if mode == "" {
 		mode = QuorumAny
@@ -297,9 +328,9 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (Request, []Tas
 	case QuorumAny:
 		reqCount = 1
 	case QuorumAll:
-		reqCount = len(req.Assignees)
+		reqCount = len(validAssignees)
 	case QuorumCustom:
-		if reqCount < 1 || reqCount > len(req.Assignees) {
+		if reqCount < 1 || reqCount > len(validAssignees) {
 			return Request{}, nil, ErrInvalid
 		}
 	default:
@@ -321,6 +352,7 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (Request, []Tas
 		SnapshotHash:       hash,
 		Maker:              b.Principal,
 		CurrentStage:       stage,
+		CurrentStageRound:  1,
 		QuorumMode:         mode,
 		QuorumRequired:     reqCount,
 		Status:             "pending",
@@ -331,23 +363,19 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (Request, []Tas
 	if err := s.store.InsertRequest(ctx, ar); err != nil {
 		return Request{}, nil, err
 	}
-	var tasks []Task
-	seen := map[scope.PrincipalRef]bool{}
-	for _, a := range req.Assignees {
-		if a.ID == "" || seen[a] {
-			continue
-		}
-		seen[a] = true
+	tasks := make([]Task, 0, len(validAssignees))
+	for _, a := range validAssignees {
 		t := Task{
-			ID:        "apt_" + rand.Text(),
-			TenantID:  b.Ref.TenantID,
-			ScopeKind: b.Ref.Kind,
-			ScopeID:   b.Ref.ID,
-			RequestID: ar.ID,
-			Stage:     stage,
-			Assignee:  a,
-			State:     "pending",
-			CreatedAt: now,
+			ID:         "apt_" + rand.Text(),
+			TenantID:   b.Ref.TenantID,
+			ScopeKind:  b.Ref.Kind,
+			ScopeID:    b.Ref.ID,
+			RequestID:  ar.ID,
+			Stage:      stage,
+			StageRound: 1,
+			Assignee:   a,
+			State:      "pending",
+			CreatedAt:  now,
 		}
 		if err := s.store.InsertTask(ctx, t); err != nil {
 			return Request{}, nil, err
@@ -355,6 +383,23 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (Request, []Tas
 		tasks = append(tasks, t)
 	}
 	return ar, tasks, nil
+}
+
+func (s *Service) listCurrentRoundTasks(ctx context.Context, req Request) ([]Task, error) {
+	if srs, ok := s.store.(StageRoundStore); ok && req.CurrentStageRound > 0 {
+		return srs.ListTasksByRequestStageRound(ctx, req.ID, req.CurrentStage, req.CurrentStageRound)
+	}
+	all, err := s.store.ListTasksByRequestStage(ctx, req.ID, req.CurrentStage)
+	if err != nil || req.CurrentStageRound <= 0 {
+		return all, err
+	}
+	filtered := make([]Task, 0, len(all))
+	for _, t := range all {
+		if t.StageRound == 0 || t.StageRound == req.CurrentStageRound {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered, nil
 }
 
 // Decide records an approve/reject vote, enforcing Maker != Checker even
@@ -380,6 +425,9 @@ func (s *Service) Decide(ctx context.Context, taskID string, approve bool, curre
 		return Request{}, ErrNotFound
 	}
 	if req.Status != "pending" {
+		return Request{}, ErrConflict
+	}
+	if task.Stage != req.CurrentStage || (req.CurrentStageRound > 0 && task.StageRound > 0 && task.StageRound != req.CurrentStageRound) {
 		return Request{}, ErrConflict
 	}
 
@@ -424,8 +472,8 @@ func (s *Service) Decide(ctx context.Context, taskID string, approve bool, curre
 		return Request{}, err
 	}
 
-	// Tally deduplicated votes across the stage.
-	stageTasks, err := s.store.ListTasksByRequestStage(ctx, req.ID, task.Stage)
+	// Tally deduplicated votes across the current stage round only.
+	stageTasks, err := s.listCurrentRoundTasks(ctx, req)
 	if err != nil {
 		return Request{}, err
 	}
@@ -493,6 +541,9 @@ func (s *Service) Decide(ctx context.Context, taskID string, approve bool, curre
 }
 
 // AddSigner dynamically appends an approver task to an active pending stage.
+// Requires either PermissionSignerManage or being a current pending assignee
+// (or active non-maker delegatee thereof), updates QuorumAll thresholds
+// atomically, and records an audit entry when configured.
 func (s *Service) AddSigner(ctx context.Context, requestID string, assignee scope.PrincipalRef) (Task, error) {
 	if assignee.ID == "" {
 		return Task{}, ErrInvalid
@@ -508,19 +559,85 @@ func (s *Service) AddSigner(ctx context.Context, requestID string, assignee scop
 	if err != nil || !found || req.Status != "pending" {
 		return Task{}, ErrNotFound
 	}
+	currentTasks, err := s.listCurrentRoundTasks(ctx, req)
+	if err != nil {
+		return Task{}, err
+	}
+	authorized := s.authz != nil && policy.Require(ctx, s.authz, PermissionSignerManage, nil) == nil
+	if !authorized && b.Principal.ID != req.Maker.ID {
+		for _, st := range currentTasks {
+			if st.State == "pending" && st.Assignee == b.Principal {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			active, dErr := s.store.ListActiveDelegations(ctx, s.now())
+			if dErr != nil {
+				return Task{}, dErr
+			}
+			for _, st := range currentTasks {
+				if st.State == "pending" && st.Assignee.ID != req.Maker.ID && isDelegatedFor(active, st.Assignee.ID, b.Principal.ID) {
+					authorized = true
+					break
+				}
+			}
+		}
+	}
+	if !authorized {
+		return Task{}, scope.ErrDenied
+	}
+	if assignee.ID == req.Maker.ID {
+		return Task{}, ErrSelfApproval
+	}
+	activeCount := 0
+	for _, st := range currentTasks {
+		if st.State == "cancelled" {
+			continue
+		}
+		if st.Assignee == assignee {
+			return Task{}, ErrConflict
+		}
+		activeCount++
+	}
+	round := req.CurrentStageRound
+	if round <= 0 {
+		round = 1
+	}
+	now := s.now()
 	t := Task{
-		ID:        "apt_" + rand.Text(),
-		TenantID:  b.Ref.TenantID,
-		ScopeKind: b.Ref.Kind,
-		ScopeID:   b.Ref.ID,
-		RequestID: req.ID,
-		Stage:     req.CurrentStage,
-		Assignee:  assignee,
-		State:     "pending",
-		CreatedAt: s.now(),
+		ID:         "apt_" + rand.Text(),
+		TenantID:   b.Ref.TenantID,
+		ScopeKind:  b.Ref.Kind,
+		ScopeID:    b.Ref.ID,
+		RequestID:  req.ID,
+		Stage:      req.CurrentStage,
+		StageRound: round,
+		Assignee:   assignee,
+		State:      "pending",
+		CreatedAt:  now,
 	}
 	if err := s.store.InsertTask(ctx, t); err != nil {
 		return Task{}, err
+	}
+	if req.QuorumMode == QuorumAll {
+		if srs, ok := s.store.(StageRoundStore); ok {
+			if err := srs.UpdateRequestQuorum(ctx, req.ID, activeCount+1, req.Version, now); err != nil {
+				return Task{}, err
+			}
+		}
+	}
+	if s.hasAudit {
+		rec := s.auditRec
+		rec.Clock = s.clock
+		if err := rec.Record(ctx, audit.Record{
+			Action:   "approval.signer_added",
+			Resource: req.ResourceType + ":" + req.ResourceID,
+			Result:   "added",
+			Trace:    req.ID,
+		}); err != nil {
+			return Task{}, errors.Join(ErrConflict, err)
+		}
 	}
 	return t, nil
 }
@@ -623,6 +740,9 @@ func (s *Service) ReturnToStage(ctx context.Context, taskID, targetStage string,
 	if req.Status != "pending" {
 		return Request{}, nil, ErrConflict
 	}
+	if task.Stage != req.CurrentStage || (req.CurrentStageRound > 0 && task.StageRound > 0 && task.StageRound != req.CurrentStageRound) {
+		return Request{}, nil, ErrConflict
+	}
 	if b.Principal != task.Assignee {
 		active, err := s.store.ListActiveDelegations(ctx, s.now())
 		if err != nil {
@@ -647,29 +767,51 @@ func (s *Service) ReturnToStage(ctx context.Context, taskID, targetStage string,
 	if len(validAssignees) == 0 {
 		return Request{}, nil, ErrInvalid
 	}
+	nextRound := req.CurrentStageRound + 1
+	if req.CurrentStageRound <= 0 {
+		nextRound = 2
+	}
+	nextQuorum := req.QuorumRequired
+	switch req.QuorumMode {
+	case QuorumAny:
+		nextQuorum = 1
+	case QuorumAll:
+		nextQuorum = len(validAssignees)
+	case QuorumCustom:
+		if len(validAssignees) < req.QuorumRequired {
+			return Request{}, nil, ErrInvalid
+		}
+	}
 	now := s.now()
 	if err := s.store.CancelPendingTasks(ctx, req.ID, task.Stage, now); err != nil {
 		return Request{}, nil, err
 	}
-	if err := ts.UpdateRequestStage(ctx, req.ID, targetStage, req.Version, now); err != nil {
+	if srs, ok := s.store.(StageRoundStore); ok {
+		if err := srs.UpdateRequestStageRound(ctx, req.ID, targetStage, nextRound, nextQuorum, req.Version, now); err != nil {
+			return Request{}, nil, err
+		}
+	} else if err := ts.UpdateRequestStage(ctx, req.ID, targetStage, req.Version, now); err != nil {
 		return Request{}, nil, err
 	}
 	req.CurrentStage = targetStage
+	req.CurrentStageRound = nextRound
+	req.QuorumRequired = nextQuorum
 	req.Version++
 	req.UpdatedAt = now
 	newTasks := make([]Task, 0, len(validAssignees))
 	for _, a := range validAssignees {
 		nt := Task{
-			ID:        "apt_" + rand.Text(),
-			TenantID:  b.Ref.TenantID,
-			ScopeKind: b.Ref.Kind,
-			ScopeID:   b.Ref.ID,
-			RequestID: req.ID,
-			Stage:     targetStage,
-			Assignee:  a,
-			State:     "pending",
-			Comment:   comment,
-			CreatedAt: now,
+			ID:         "apt_" + rand.Text(),
+			TenantID:   b.Ref.TenantID,
+			ScopeKind:  b.Ref.Kind,
+			ScopeID:    b.Ref.ID,
+			RequestID:  req.ID,
+			Stage:      targetStage,
+			StageRound: nextRound,
+			Assignee:   a,
+			State:      "pending",
+			Comment:    comment,
+			CreatedAt:  now,
 		}
 		if err := s.store.InsertTask(ctx, nt); err != nil {
 			return Request{}, nil, err

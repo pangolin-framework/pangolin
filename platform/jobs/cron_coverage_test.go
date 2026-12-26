@@ -502,9 +502,26 @@ func TestCronSchedulerScopedControlStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep, err := sched.Tick(ctx)
-	if err != nil || len(rep.Errors) != 0 || len(fired) != 2 || len(st.consumedIDs) != 4 || rep.Skipped != 1 {
+	if err != nil || len(rep.Errors) != 2 || len(fired) != 2 || len(st.consumedIDs) != 3 || rep.Skipped != 1 {
 		t.Fatalf("scoped Tick = (%+v, %v) fired=%v consumed=%v", rep, err, fired, st.consumedIDs)
 	}
+	if !errors.Is(rep.Errors[0].Err, scope.ErrDenied) || !errors.Is(rep.Errors[1].Err, jobs.ErrInvalid) {
+		t.Fatalf("unexpected scoped tick errors: %+v", rep.Errors)
+	}
+	if len(st.pending["pt"]) != 1 || st.pending["pt"][0].ID != "pt-ghost" {
+		t.Fatalf("inactive PerTenant trigger must remain pending, got %+v", st.pending["pt"])
+	}
+	// Clear pt-ghost before subsequent error-injection checks.
+	st.pending["pt"] = nil
+	// Verify defense-in-depth fallback when legacy manual_trigger_at exists without queue rows.
+	legacyAt := now
+	st.ctrl["fixed"] = jobs.CronControlState{ManualTriggerAt: &legacyAt}
+	st.ownerPaused["fixed|t1|tenant|t1"] = false
+	if repLegacy, lErr := sched.Tick(ctx); lErr != nil || len(repLegacy.Errors) != 0 || repLegacy.Dispatched != 2 {
+		t.Fatalf("legacy fallback Tick = (%+v, %v), want 1 legacy manual + 1 recurring", repLegacy, lErr)
+	}
+	st.ctrl["fixed"] = jobs.CronControlState{}
+	st.ownerPaused["fixed|t1|tenant|t1"] = true
 
 	// Error paths: ListPendingManualTriggers, IsOwnerPaused (fixed + PerTenant), ConsumeManualTriggerByID,
 	// enqueue error, RecordManualDispatch error, PerTenant nil/enum error on manual triggers.

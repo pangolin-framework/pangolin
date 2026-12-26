@@ -15,6 +15,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -247,16 +248,8 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 		if err != nil || len(inbox) == 0 {
 			t.Fatalf("ListInbox = (%+v, %v)", inbox, err)
 		}
-		added, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{Kind: "user", ID: "eve"})
-		if err != nil || added.Assignee.ID != "eve" {
-			t.Fatalf("AddSigner = (%+v, %v)", added, err)
-		}
-		if _, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{}); !errors.Is(err, approval.ErrInvalid) {
-			t.Fatal(err)
-		}
-		// Unauthorized ReturnToStage by non-assignee/non-delegatee.
-		if _, _, err := svc.ReturnToStage(txCtx, added.ID, "prep2", []scope.PrincipalRef{{Kind: "user", ID: "frank"}}, "no"); !errors.Is(err, scope.ErrDenied) {
-			t.Fatalf("unauth return = %v", err)
+		if _, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{Kind: "user", ID: "eve"}); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("non-assignee AddSigner = %v, want scope.ErrDenied", err)
 		}
 		return nil
 	}); err != nil {
@@ -266,6 +259,23 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 		inbox, err := svc.ListInbox(txCtx, scope.PrincipalRef{Kind: "user", ID: "carol"}, 10)
 		if err != nil || len(inbox) == 0 {
 			t.Fatalf("carol inbox = (%+v, %v)", inbox, err)
+		}
+		added, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{Kind: "user", ID: "eve"})
+		if err != nil || added.Assignee.ID != "eve" {
+			t.Fatalf("carol AddSigner = (%+v, %v)", added, err)
+		}
+		if _, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{}); !errors.Is(err, approval.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{Kind: "user", ID: "eve"}); !errors.Is(err, approval.ErrConflict) {
+			t.Fatalf("duplicate AddSigner = %v, want ErrConflict", err)
+		}
+		if _, err := svc.AddSigner(txCtx, req2.ID, scope.PrincipalRef{Kind: "user", ID: "alice"}); !errors.Is(err, approval.ErrSelfApproval) {
+			t.Fatalf("maker AddSigner = %v, want ErrSelfApproval", err)
+		}
+		// Unauthorized ReturnToStage by non-assignee/non-delegatee.
+		if _, _, err := svc.ReturnToStage(txCtx, added.ID, "prep2", []scope.PrincipalRef{{Kind: "user", ID: "frank"}}, "no"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("unauth return = %v", err)
 		}
 		// Invalid empty assignees list after skipping empty IDs.
 		if _, _, err := svc.ReturnToStage(txCtx, inbox[0].ID, "prep2", []scope.PrincipalRef{{Kind: "user", ID: ""}}, "no"); !errors.Is(err, approval.ErrInvalid) {
@@ -366,6 +376,19 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 }
 
 type plainApprovalStore struct{ approval.Store }
+
+type plainAdminApprovalStore struct {
+	approval.Store
+	admin approval.TaskAdminStore
+}
+
+func (s plainAdminApprovalStore) ReassignTask(ctx context.Context, id string, newAssignee scope.PrincipalRef, comment string) error {
+	return s.admin.ReassignTask(ctx, id, newAssignee, comment)
+}
+
+func (s plainAdminApprovalStore) UpdateRequestStage(ctx context.Context, id, stage string, expectedVersion int64, updatedAt time.Time) error {
+	return s.admin.UpdateRequestStage(ctx, id, stage, expectedVersion, updatedAt)
+}
 
 type delegationAuthz map[string]bool
 
@@ -495,6 +518,395 @@ func TestApprovalCreateDelegationAuthz(t *testing.T) {
 		del, dErr := allowAdminSvc.CreateDelegation(txCtx, "bob", "dave", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour))
 		if dErr != nil || del.DelegatorID != "bob" || del.DelegateeID != "dave" {
 			t.Fatalf("authorized admin delegation = (%+v, %v)", del, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApprovalSignerAuthzQuorumAllAndStageRounds(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "appr-r3.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"ap": apdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960010, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "ap", Directory: "ap"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := apdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindAs := func(user string) context.Context {
+		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "user", ID: user}, "t-alpha", true
+		}
+		sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	user := func(id string) scope.PrincipalRef { return scope.PrincipalRef{Kind: "user", ID: id} }
+	aliceCtx := bindAs("alice")
+	bobCtx := bindAs("bob")
+	carolCtx := bindAs("carol")
+	daveCtx := bindAs("dave")
+	adminCtx := bindAs("admin")
+	snap := map[string]any{"amount": 50000}
+
+	svc, err := approval.NewService(store, approval.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unrelated carol cannot AddSigner herself to bob's QuorumAny request.
+	var r1 approval.Request
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		r1, _, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-selfadd", Snapshot: snap, Stage: "finance",
+			Assignees: []scope.PrincipalRef{user("bob")}, QuorumMode: approval.QuorumAny,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, aErr := svc.AddSigner(txCtx, r1.ID, user("carol")); !errors.Is(aErr, scope.ErrDenied) {
+			t.Fatalf("unrelated carol AddSigner = %v, want scope.ErrDenied", aErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, aErr := svc.AddSigner(txCtx, r1.ID, user("carol")); !errors.Is(aErr, scope.ErrDenied) {
+			t.Fatalf("maker AddSigner without perm = %v, want scope.ErrDenied", aErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit WithAuthorizer + PermissionSignerManage allows admin AddSigner.
+	adminSvc, err := approval.NewService(store, approval.WithClock(clk), approval.WithAuthorizer(delegationAuthz{
+		approval.PermissionSignerManage: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(adminCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		added, aErr := adminSvc.AddSigner(txCtx, r1.ID, user("dave"))
+		if aErr != nil || added.Assignee.ID != "dave" {
+			t.Fatalf("admin AddSigner = (%+v, %v)", added, aErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. QuorumAll AddSigner bumps quorum_required so Bob alone remains pending.
+	var rAll approval.Request
+	var tAll []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		rAll, tAll, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-all-add", Snapshot: snap, Stage: "finance",
+			Assignees: []scope.PrincipalRef{user("bob")}, QuorumMode: approval.QuorumAll,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var addedCarol approval.Task
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var aErr error
+		addedCarol, aErr = svc.AddSigner(txCtx, rAll.ID, user("carol"))
+		return aErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		resReq, dErr := svc.Decide(txCtx, tAll[0].ID, true, snap, "ok")
+		if dErr != nil || resReq.Status != "pending" {
+			t.Fatalf("QuorumAll after AddSigner + 1/2 vote = (%+v, %v), want pending", resReq, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		resReq, dErr := svc.Decide(txCtx, addedCarol.ID, true, snap, "ok")
+		if dErr != nil || resReq.Status != "approved" {
+			t.Fatalf("QuorumAll after 2/2 vote = (%+v, %v), want approved", resReq, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Submit QuorumAll deduplicates assignees BEFORE setting QuorumRequired.
+	var rDup approval.Request
+	var tDup []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		rDup, tDup, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-dup-all", Snapshot: snap, Stage: "finance",
+			Assignees: []scope.PrincipalRef{user("bob"), user("bob")}, QuorumMode: approval.QuorumAll,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rDup.QuorumRequired != 1 || len(tDup) != 1 {
+		t.Fatalf("dedup QuorumAll = (required=%d, tasks=%d), want 1/1", rDup.QuorumRequired, len(tDup))
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		resReq, dErr := svc.Decide(txCtx, tDup[0].ID, true, snap, "ok")
+		if dErr != nil || resReq.Status != "approved" {
+			t.Fatalf("dedup QuorumAll vote = (%+v, %v), want approved", resReq, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Re-entering a previously visited stage isolates rounds (no stale Round 1 votes).
+	var tRound []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		_, tRound, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-rounds", Snapshot: snap, Stage: "finance",
+			Assignees: []scope.PrincipalRef{user("bob"), user("carol")}, QuorumMode: approval.QuorumAll,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		resReq, dErr := svc.Decide(txCtx, tRound[0].ID, true, snap, "r1-ok")
+		if dErr != nil || resReq.Status != "pending" {
+			t.Fatalf("round 1 bob vote = (%+v, %v)", resReq, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var prepTasks []approval.Task
+	if err := mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var rErr error
+		_, prepTasks, rErr = svc.ReturnToStage(txCtx, tRound[1].ID, "prep", []scope.PrincipalRef{user("dave")}, "redo")
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var r2Tasks []approval.Task
+	if err := mgr.Within(daveCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var rErr error
+		_, r2Tasks, rErr = svc.ReturnToStage(txCtx, prepTasks[0].ID, "finance", []scope.PrincipalRef{user("carol"), user("ellen")}, "resubmit")
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		resReq, dErr := svc.Decide(txCtx, r2Tasks[0].ID, true, snap, "r2-ok")
+		if dErr != nil || resReq.Status != "pending" {
+			t.Fatalf("round 2 carol vote must stay pending, got (%+v, %v)", resReq, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Additional branch coverage: stale-round Decide/ReturnToStage, delegatee AddSigner,
+	// empty filtered Submit assignees, QuorumCustom ReturnToStage too few, and non-StageRoundStore fallback.
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, _, sErr := svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-empty", Snapshot: snap,
+			Assignees: []scope.PrincipalRef{{}}, QuorumMode: approval.QuorumAny,
+		}); !errors.Is(sErr, approval.ErrInvalid) {
+			t.Fatalf("all-empty assignees Submit = %v, want ErrInvalid", sErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, dErr := svc.Decide(txCtx, r2Tasks[0].ID, true, snap, "acted"); !errors.Is(dErr, approval.ErrConflict) {
+			t.Fatalf("already-acted decide = %v, want ErrConflict", dErr)
+		}
+		_, dErr := svc.CreateDelegation(txCtx, "bob", "dave", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour))
+		return dErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var delReq approval.Request
+	var delTasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		delReq, delTasks, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-del-add", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob"), user("carol")}, QuorumMode: approval.QuorumCustom, QuorumRequired: 2,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(daveCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, aErr := svc.AddSigner(txCtx, delReq.ID, user("ellen")); aErr != nil {
+			t.Fatalf("delegatee AddSigner = %v", aErr)
+		}
+		if _, rErr := svc.Reassign(txCtx, delTasks[0].ID, user("frank"), "delegate move"); rErr != nil {
+			t.Fatalf("delegatee Reassign = %v", rErr)
+		}
+		if _, _, rErr := svc.ReturnToStage(txCtx, delTasks[1].ID, "s0", []scope.PrincipalRef{user("carol")}, "no"); !errors.Is(rErr, scope.ErrDenied) {
+			t.Fatalf("unauth ReturnToStage = %v, want scope.ErrDenied", rErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Delegatee of Bob (via bob->dave) attempting ReturnToStage with too few assignees for QuorumCustom -> ErrInvalid.
+	var customTasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		_, customTasks, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-custom-ret", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob"), user("carol")}, QuorumMode: approval.QuorumCustom, QuorumRequired: 2,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, _, rErr := svc.ReturnToStage(txCtx, customTasks[0].ID, "s0", []scope.PrincipalRef{user("carol")}, "too few"); !errors.Is(rErr, approval.ErrInvalid) {
+			t.Fatalf("QuorumCustom ReturnToStage too few = %v, want ErrInvalid", rErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Non-StageRoundStore wrapper (implements TaskAdminStore) exercises listCurrentRoundTasks and ReturnToStage fallback branches.
+	plainSvc, err := approval.NewService(plainAdminApprovalStore{Store: store, admin: store}, approval.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pReq approval.Request
+	var pTasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		pReq, pTasks, sErr = plainSvc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-plain", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob")}, QuorumMode: approval.QuorumAll,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, aErr := plainSvc.AddSigner(txCtx, pReq.ID, user("carol")); aErr != nil {
+			t.Fatalf("plain AddSigner = %v", aErr)
+		}
+		if _, _, rErr := plainSvc.ReturnToStage(txCtx, pTasks[0].ID, "s1", []scope.PrincipalRef{user("dave")}, "retry"); rErr != nil {
+			t.Fatalf("plain ReturnToStage = %v", rErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify non-StageRoundStore listCurrentRoundTasks filters out stale round 1 tasks on Decide.
+	var pRound2 []approval.Task
+	if err := mgr.Within(daveCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		pRound2, err = plainSvc.ListInbox(txCtx, user("dave"), 20)
+		if err != nil {
+			return err
+		}
+		for _, pt := range pRound2 {
+			if pt.RequestID == pReq.ID {
+				if _, dErr := plainSvc.Decide(txCtx, pt.ID, true, snap, "ok"); dErr != nil {
+					return dErr
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Audit recorder failure during AddSigner fails closed with ErrConflict.
+	failAuditSvc, err := approval.NewService(store, approval.WithClock(clk), approval.WithAuditRecorder(audit.NewRecorder(dbport.SQLiteDialect)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aReq approval.Request
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		aReq, _, sErr = failAuditSvc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-audit-fail", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob")}, QuorumMode: approval.QuorumAny,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, aErr := failAuditSvc.AddSigner(txCtx, aReq.ID, user("carol"))
+		return aErr
+	}); !errors.Is(err, approval.ErrConflict) {
+		t.Fatalf("AddSigner without audit table = %v, want ErrConflict", err)
+	}
+	// Stale round task rejected by Decide & ReturnToStage.
+	var srTasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		_, srTasks, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-stale", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob")}, QuorumMode: approval.QuorumAny,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE pangolin_approval_tasks SET stage_round = 1 WHERE id = ?", srTasks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE pangolin_approval_requests SET current_stage_round = 2 WHERE id = ?", srTasks[0].RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, dErr := svc.Decide(txCtx, srTasks[0].ID, true, snap, "old"); !errors.Is(dErr, approval.ErrConflict) {
+			t.Fatalf("stale-round Decide = %v, want ErrConflict", dErr)
+		}
+		if _, _, rErr := svc.ReturnToStage(txCtx, srTasks[0].ID, "s0", []scope.PrincipalRef{user("carol")}, "old"); !errors.Is(rErr, approval.ErrConflict) {
+			t.Fatalf("stale-round ReturnToStage = %v, want ErrConflict", rErr)
 		}
 		return nil
 	}); err != nil {

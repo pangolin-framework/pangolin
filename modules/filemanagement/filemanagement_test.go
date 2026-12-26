@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -450,5 +451,110 @@ func TestFileManagementLegacyActiveNameKeyCompatibility(t *testing.T) {
 	}
 	if newKey != fm.ActiveNameKey("", "DOCS") {
 		t.Fatalf("self rename did not upgrade active_name_key: got %q", newKey)
+	}
+}
+
+func TestFileManagementCrossTenantParentAndQuotaOverflow(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "fm-r3.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"fm": fmdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960008, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "fm", Directory: "fm"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := fmdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memBlob := blob.NewMemoryProvider()
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewFake(time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	svc, err := fm.NewService(store, memBlob, mgr,
+		fm.WithClock(clk),
+		fm.WithQuotaLimitFunc(func(context.Context) (int64, error) { return 20, nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindTenant := func(user, tid string) context.Context {
+		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "user", ID: user}, tid, true
+		}
+		sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: tid, Kind: "tenant", ID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	aCtx := bindTenant("alice", "t-alpha")
+	bCtx := bindTenant("bob", "t-beta")
+
+	dir, err := svc.CreateDirectory(aCtx, "", "Docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cross-tenant CreateDirectory and Upload referencing t-alpha's dir must fail with ErrNotFound.
+	if _, err := svc.CreateDirectory(bCtx, dir.ID, "B"); !errors.Is(err, fm.ErrNotFound) {
+		t.Fatalf("cross-tenant CreateDirectory = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.Upload(bCtx, fm.UploadRequest{ParentID: dir.ID, Name: "evil.txt", ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("x"))}); !errors.Is(err, fm.ErrNotFound) {
+		t.Fatalf("cross-tenant Upload = %v, want ErrNotFound", err)
+	}
+	// Original tenant soft-delete + cleanup succeeds without foreign blocker.
+	if _, err := svc.DeleteSoft(aCtx, dir.ID); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	rep, err := svc.RunCleanup(aCtx, 0)
+	if err != nil || rep.TrashPurged != 1 {
+		t.Fatalf("t-alpha cleanup = (%+v, %v), want purged=1", rep, err)
+	}
+
+	// Quota int64 overflow attempts must be rejected cleanly.
+	dir2, err := svc.CreateDirectory(aCtx, "", "Quota")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{ParentID: dir2.ID, Name: "small.txt", ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("hello"))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{ParentID: dir2.ID, Name: "ovf.txt", ExpectedMaxSize: 1<<63 - 2, Reader: bytes.NewReader([]byte("123456789012345678901"))}); !errors.Is(err, fm.ErrQuotaExceeded) {
+		t.Fatalf("overflow upload = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{ParentID: dir2.ID, Name: "max.txt", ExpectedMaxSize: math.MaxInt64, Reader: bytes.NewReader([]byte("x"))}); !errors.Is(err, fm.ErrInvalid) {
+		t.Fatalf("MaxInt64 upload = %v, want ErrInvalid", err)
+	}
+	var used int64
+	if err := db.QueryRowContext(ctx, "SELECT used_bytes FROM pangolin_filemanagement_quotas WHERE tenant_id = 't-alpha'").Scan(&used); err != nil {
+		t.Fatal(err)
+	}
+	if used != 5 {
+		t.Fatalf("used_bytes = %d, want 5", used)
 	}
 }

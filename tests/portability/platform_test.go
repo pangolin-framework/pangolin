@@ -229,7 +229,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if dialect.Engine == dbport.EnginePostgres {
 		mods = append(mods, migration.ModuleMigrations{Module: "scopecatalog", DependsOn: []string{"scope"}, Directory: "scopecatalog"})
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4960013, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4960015, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}

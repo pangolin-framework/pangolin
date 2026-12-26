@@ -20,7 +20,7 @@ import (
 func TestApprovalStoreSQLiteCRUDAndDelegations(t *testing.T) {
 	ctx := context.Background()
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(apdb.MigrationsFor(eng), "."); err != nil || len(entries) != 1 {
+		if entries, err := fs.ReadDir(apdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
 			t.Fatalf("MigrationsFor(%s): %v %v", eng, entries, err)
 		}
 	}
@@ -220,9 +220,43 @@ func TestApprovalStoreSQLiteCRUDAndDelegations(t *testing.T) {
 		if err := st.UpdateRequestStage(uCtx, "apr-r", "prep", 1, now); err != nil {
 			return err
 		}
+		if err := st.UpdateRequestQuorum(uCtx, "apr-r", 99, 99, now); !errors.Is(err, approval.ErrConflict) {
+			t.Fatalf("stale UpdateRequestQuorum = %v", err)
+		}
+		if err := st.UpdateRequestQuorum(uCtx, "apr-r", 3, 2, now); err != nil {
+			return err
+		}
+		if err := st.UpdateRequestStageRound(uCtx, "apr-r", "finance", 3, 2, 99, now); !errors.Is(err, approval.ErrConflict) {
+			t.Fatalf("stale UpdateRequestStageRound = %v", err)
+		}
+		if err := st.UpdateRequestStageRound(uCtx, "apr-r", "finance", 3, 2, 3, now); err != nil {
+			return err
+		}
+		if err := st.InsertTask(uCtx, approval.Task{ID: "t-r3", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1", RequestID: "apr-r", Stage: "finance", StageRound: 3, Assignee: carol, State: "pending", CreatedAt: now}); err != nil {
+			return err
+		}
+		roundTasks, err := st.ListTasksByRequestStageRound(uCtx, "apr-r", "finance", 3)
+		if err != nil || len(roundTasks) != 1 || roundTasks[0].ID != "t-r3" {
+			t.Fatalf("ListTasksByRequestStageRound = (%+v, %v)", roundTasks, err)
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if err := st.UpdateRequestQuorum(ctx, "apr-r", 2, 1, now); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unbound UpdateRequestQuorum = %v", err)
+	}
+	if err := st.UpdateRequestQuorum(aCtx, "apr-r", 2, 1, now); !errors.Is(err, uow.ErrRequired) {
+		t.Fatalf("no-uow UpdateRequestQuorum = %v", err)
+	}
+	if err := st.UpdateRequestStageRound(ctx, "apr-r", "f", 2, 1, 1, now); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unbound UpdateRequestStageRound = %v", err)
+	}
+	if err := st.UpdateRequestStageRound(aCtx, "apr-r", "f", 2, 1, 1, now); !errors.Is(err, uow.ErrRequired) {
+		t.Fatalf("no-uow UpdateRequestStageRound = %v", err)
+	}
+	if _, err := st.ListTasksByRequestStageRound(ctx, "apr-r", "finance", 3); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unbound ListTasksByRequestStageRound = %v", err)
 	}
 	_ = res.Pool().Close()
 	if _, _, err := st.GetRequest(aCtx, "apr-1"); err == nil {

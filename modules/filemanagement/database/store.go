@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -75,8 +76,41 @@ func (s *Store) lockSuffix() string {
 	return " FOR UPDATE"
 }
 
+func (s *Store) verifyParentDir(ctx context.Context, tenantID, scopeKind, scopeID, parentID string) error {
+	if strings.TrimSpace(parentID) == "" {
+		return nil
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT kind, deleted_at, state FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	var kindStr, stateStr string
+	var rawDel any
+	if err := ex.QueryRow(ctx, q, tenantID, scopeKind, scopeID, parentID).Scan(&kindStr, &rawDel, &stateStr); err != nil {
+		if errors.Is(err, dbport.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
+			return fm.ErrNotFound
+		}
+		return err
+	}
+	if fm.EntryKind(kindStr) != fm.KindDirectory || rawDel != nil || fm.EntryState(stateStr) != fm.StateReady {
+		return fm.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) CreateDirectory(ctx context.Context, e fm.Entry) error {
 	if err := uow.Check(ctx, true); err != nil {
+		return err
+	}
+	if b, ok := scope.Current(ctx); ok && (b.Ref.TenantID != e.TenantID || b.Ref.Kind != e.ScopeKind || b.Ref.ID != e.ScopeID) {
+		return scope.ErrDenied
+	}
+	if err := s.verifyParentDir(ctx, e.TenantID, e.ScopeKind, e.ScopeID, e.ParentID); err != nil {
 		return err
 	}
 	if _, exists, err := s.findActiveByNameForScope(ctx, e.TenantID, e.ScopeKind, e.ScopeID, e.ParentID, e.NormalizedName); err != nil {
@@ -194,6 +228,12 @@ func (s *Store) ReserveUpload(ctx context.Context, e fm.Entry, res fm.Reservatio
 	if err := uow.Check(ctx, true); err != nil {
 		return err
 	}
+	if b, ok := scope.Current(ctx); ok && (b.Ref.TenantID != e.TenantID || b.Ref.Kind != e.ScopeKind || b.Ref.ID != e.ScopeID) {
+		return scope.ErrDenied
+	}
+	if err := s.verifyParentDir(ctx, e.TenantID, e.ScopeKind, e.ScopeID, e.ParentID); err != nil {
+		return err
+	}
 	ex, err := dbport.Current(ctx)
 	if err != nil {
 		return err
@@ -210,8 +250,20 @@ func (s *Store) ReserveUpload(ctx context.Context, e fm.Entry, res fm.Reservatio
 	if err := ex.QueryRow(ctx, selQuota, e.TenantID, e.ScopeKind, e.ScopeID).Scan(&used, &reserved); err != nil {
 		return err
 	}
-	if quotaLimitBytes >= 0 && used+reserved+res.ReservedBytes > quotaLimitBytes {
+	if res.ReservedBytes <= 0 || used < 0 || reserved < 0 {
+		return fm.ErrInvalid
+	}
+	if used > math.MaxInt64-reserved {
 		return fm.ErrQuotaExceeded
+	}
+	committed := used + reserved
+	if quotaLimitBytes >= 0 {
+		if committed > quotaLimitBytes || res.ReservedBytes > quotaLimitBytes-committed {
+			return fm.ErrQuotaExceeded
+		}
+	}
+	if res.ReservedBytes > math.MaxInt64-reserved {
+		return fm.ErrInvalid
 	}
 	updQuota := fmt.Sprintf("UPDATE %s SET reserved_bytes = reserved_bytes + %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s",
 		s.quotasTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5))
@@ -234,6 +286,9 @@ func (s *Store) ReserveUpload(ctx context.Context, e fm.Entry, res fm.Reservatio
 }
 
 func (s *Store) FinalizeUpload(ctx context.Context, entryID, resID string, sizeBytes int64, sha, contentType string, policy fm.ConflictPolicy, now time.Time) (fm.Entry, string, error) {
+	if sizeBytes < 0 {
+		return fm.Entry{}, "", fm.ErrInvalid
+	}
 	b, ok := scope.Current(ctx)
 	if !ok {
 		return fm.Entry{}, "", scope.ErrDenied
@@ -375,7 +430,7 @@ func (s *Store) MoveEntry(ctx context.Context, id, newParentID, newName string, 
 			return fm.Entry{}, fm.ErrConflict
 		}
 		p, pFound, pErr := s.GetEntry(ctx, cur)
-		if pErr != nil || !pFound || p.Kind != fm.KindDirectory || p.DeletedAt != nil {
+		if pErr != nil || !pFound || p.Kind != fm.KindDirectory || p.DeletedAt != nil || p.State != fm.StateReady {
 			return fm.Entry{}, fm.ErrNotFound
 		}
 		cur = p.ParentID
