@@ -2,7 +2,6 @@ package settings
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -90,10 +89,12 @@ func (s *Service) resolveDistCacheKey(ctx context.Context, b scope.ScopeBinding,
 	if err != nil {
 		return kcache.Key{}, false
 	}
-	rawVer, err := s.distCache.Load(ctx, vk, s.distTTL, func(context.Context) ([]byte, error) {
-		return []byte(rand.Text()), nil
-	})
-	if err != nil || len(rawVer) == 0 {
+	epochTTL := s.distTTL * 4
+	if epochTTL < 5*time.Minute {
+		epochTTL = 5 * time.Minute
+	}
+	ver, err := kcache.LoadEpoch(ctx, s.distCache, vk, epochTTL)
+	if err != nil || ver == "" {
 		if err != nil {
 			slog.WarnContext(ctx, "settings distributed cache epoch lookup degraded", "error", err)
 		}
@@ -124,7 +125,7 @@ func (s *Service) resolveDistCacheKey(ctx context.Context, b scope.ScopeBinding,
 		"settings", b.Ref.TenantID, "val",
 		b.Ref.Kind, b.Ref.ID,
 		b.Principal.Kind, b.Principal.ID,
-		string(rawVer), cfgDigest, lockedFlag, layersDigest, key,
+		ver, cfgDigest, lockedFlag, layersDigest, key,
 	)
 	if err != nil {
 		return kcache.Key{}, false

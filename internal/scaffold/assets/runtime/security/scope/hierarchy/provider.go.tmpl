@@ -114,6 +114,11 @@ type ProviderConfig struct {
 	Cache kcache.Store
 	// CacheTTL sets the TTL for cached entries (default 30s).
 	CacheTTL time.Duration
+	// AllowCrossRequestAdmitCache opts Admit and CheckMembership into reading
+	// and populating the cross-request distributed cache. By default (false),
+	// Admit and CheckMembership allow per-request memoization only so new
+	// top-level UOWs and creator-bound API keys always observe live state.
+	AllowCrossRequestAdmitCache bool
 }
 
 type ancestorStamp struct {
@@ -497,15 +502,20 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 			if !ok || actual != principal || tenant != ref.TenantID {
 				return Snapshot{}, scope.ErrDenied
 			}
+		} else if !requireCallerID && p.cfg.Identity != nil {
+			if _, tenant, ok := p.cfg.Identity(ctx); ok && tenant != ref.TenantID {
+				return Snapshot{}, scope.ErrDenied
+			}
 		}
+	}
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
+		return Snapshot{}, scope.ErrDenied
 	}
 
 	var snap Snapshot
-	var snapCacheKey kcache.Key
-	if cached, ck, hit := p.readCachedSnapshot(ctx, principal, ref, anonymous); hit {
+	cached, snapState, hit := p.readCachedSnapshot(ctx, principal, ref, anonymous)
+	if hit {
 		return cached, nil
-	} else {
-		snapCacheKey = ck
 	}
 	err := p.withQueryer(ctx, ref.TenantID, func(q Queryer) error {
 		catRec, err := p.readCatalogRecord(ctx, q, ref)
@@ -615,7 +625,7 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 	if err != nil {
 		return Snapshot{}, err
 	}
-	p.storeCachedSnapshot(ctx, principal, ref, anonymous, snapCacheKey, snap)
+	p.storeCachedSnapshot(ctx, principal, ref, anonymous, snapState, snap)
 	return snap, nil
 }
 
@@ -643,6 +653,14 @@ func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.P
 	if p == nil || ctx == nil || scope.Validate(b.Ref) != nil || b.Ref.Kind != p.cfg.Kind {
 		return nil, scope.ErrDenied
 	}
+	if cur, ok := scope.Current(ctx); ok && cur.Ref.TenantID != b.Ref.TenantID {
+		return nil, scope.ErrDenied
+	}
+	if p.cfg.Identity != nil {
+		if _, tenant, ok := p.cfg.Identity(ctx); ok && tenant != b.Ref.TenantID {
+			return nil, scope.ErrDenied
+		}
+	}
 	cachedLinks, parentCacheKey, hit := p.readCachedParents(ctx, b)
 	if hit {
 		return cachedLinks, nil
@@ -668,7 +686,7 @@ func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.P
 
 // CheckMembership implements scope.MembershipChecker without mutating ctx identity.
 func (p *Provider) CheckMembership(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef) (string, error) {
-	snap, err := p.buildSnapshot(ctx, principal, ref, false, false)
+	snap, err := p.buildSnapshot(scope.WithFreshAuthority(ctx), principal, ref, false, false)
 	if err != nil {
 		return "", err
 	}

@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"log/slog"
 	"slices"
@@ -18,9 +17,18 @@ const (
 	defaultGrantNegativeTTL = 5 * time.Second
 )
 
-// CachedGrantStore wraps a GrantStore with atomic-entity caching and O(1)
-// random-token Epoch stamps (gver, sys_gver, rver). It NEVER caches final
-// boolean authorization decisions and NEVER scans Redis keys.
+// PermissionGrantLister is optionally implemented by GrantStore backends (such
+// as MemoryGrantStore and security/policy/database.Store) so CachedGrantStore
+// can fetch target-scope and system grants for a single permission in one query
+// instead of pulling all grants for the entire scope twice.
+type PermissionGrantLister interface {
+	ListGrantsForPermission(ctx context.Context, target scope.ScopeRef, permission string) ([]Grant, error)
+}
+
+// CachedGrantStore wraps a GrantStore with atomic-entity version-stamped
+// caching and O(1) random-token Epoch stamps (gver, sys_gver, rver, prver,
+// rolever). It NEVER caches final boolean authorization decisions and NEVER
+// scans Redis keys.
 type CachedGrantStore struct {
 	inner  GrantStore
 	store  kcache.Store
@@ -31,8 +39,8 @@ type CachedGrantStore struct {
 // CachedGrantStoreOption customizes CachedGrantStore.
 type CachedGrantStoreOption func(*CachedGrantStore) error
 
-// WithGrantCacheTTL sets the cache TTL for roles, epochs, principal roles, and
-// raw grant lists (default 30s).
+// WithGrantCacheTTL sets the cache TTL for roles, principal roles, and raw
+// grant lists (default 30s).
 func WithGrantCacheTTL(d time.Duration) CachedGrantStoreOption {
 	return func(c *CachedGrantStore) error {
 		if d <= 0 {
@@ -80,6 +88,13 @@ func (c *CachedGrantStore) cacheActive(ctx context.Context) bool {
 	return c != nil && kcache.BackendOf(c.store) != "nop" && !uow.InWriteTransaction(ctx)
 }
 
+func (c *CachedGrantStore) epochTTL() time.Duration {
+	if c.posTTL*4 > 5*time.Minute {
+		return c.posTTL * 4
+	}
+	return 5 * time.Minute
+}
+
 func policyGverKey(target scope.ScopeRef) (kcache.Key, error) {
 	return kcache.NewKey("policy", target.TenantID, "gver", target.Kind, target.ID)
 }
@@ -92,25 +107,23 @@ func policyRverKey(target scope.ScopeRef) (kcache.Key, error) {
 	return kcache.NewKey("policy", target.TenantID, "rver", target.Kind, target.ID)
 }
 
-func policyRoleKey(target scope.ScopeRef, roleID string) (kcache.Key, error) {
-	return kcache.NewKey("policy", target.TenantID, "role", target.Kind, target.ID, roleID)
+func policyPrverKey(target scope.ScopeRef, p scope.PrincipalRef) (kcache.Key, error) {
+	return kcache.NewKey("policy", target.TenantID, "prver", target.Kind, target.ID, p.Kind, p.ID)
 }
 
-func policyProlesKey(target scope.ScopeRef, rver string, p scope.PrincipalRef) (kcache.Key, error) {
-	return kcache.NewKey("policy", target.TenantID, "proles", target.Kind, target.ID, rver, p.Kind, p.ID)
+func policyRoleVerKey(target scope.ScopeRef, roleID string) (kcache.Key, error) {
+	return kcache.NewKey("policy", target.TenantID, "rolever", target.Kind, target.ID, roleID)
 }
 
 func (c *CachedGrantStore) loadEpoch(ctx context.Context, k kcache.Key) (string, bool) {
-	raw, err := c.store.Load(ctx, k, c.posTTL, func(context.Context) ([]byte, error) {
-		return []byte(rand.Text()), nil
-	})
-	if err != nil || len(raw) == 0 {
+	ver, err := kcache.LoadEpoch(ctx, c.store, k, c.epochTTL())
+	if err != nil || ver == "" {
 		if err != nil {
 			slog.WarnContext(ctx, "policy cache epoch lookup degraded", "kind", k.Kind, "error", err)
 		}
 		return "", false
 	}
-	return string(raw), true
+	return ver, true
 }
 
 func (c *CachedGrantStore) invalidateKeys(ctx context.Context, keys ...kcache.Key) {
@@ -124,24 +137,9 @@ func (c *CachedGrantStore) invalidatePrincipalRoles(ctx context.Context, target 
 	if kcache.BackendOf(c.store) == "nop" {
 		return
 	}
-	rk, err := policyRverKey(target)
-	if err != nil {
-		return
+	if pk, err := policyPrverKey(target, p); err == nil {
+		c.invalidateKeys(ctx, pk)
 	}
-	_ = uow.AfterCommit(ctx, func(hctx context.Context) error {
-		raw, hit, gerr := c.store.Get(hctx, rk)
-		if gerr != nil {
-			return c.store.Delete(hctx, rk)
-		}
-		if !hit || len(raw) == 0 {
-			return nil
-		}
-		pk, perr := policyProlesKey(target, string(raw), p)
-		if perr != nil {
-			return c.store.Delete(hctx, rk)
-		}
-		return c.store.Delete(hctx, pk)
-	})
 }
 
 func (c *CachedGrantStore) SetGrant(ctx context.Context, g Grant) error {
@@ -189,6 +187,9 @@ func (c *CachedGrantStore) SnapshotRules(ctx context.Context, target scope.Scope
 		return c.inner.SnapshotRules(ctx, target, principal, roleIDs, permission)
 	}
 	grants, err := uow.CacheReadThrough(ctx, c.store, grantsKey, c.posTTL, func(lctx context.Context) ([]Grant, error) {
+		if lister, ok := c.inner.(PermissionGrantLister); ok {
+			return lister.ListGrantsForPermission(lctx, target, permission)
+		}
 		scopedGrants, gerr := c.inner.ListGrants(lctx, target, "", "")
 		if gerr != nil {
 			return nil, gerr
@@ -260,7 +261,7 @@ func (c *CachedGrantStore) CreateRole(ctx context.Context, role Role) (Role, err
 	if err != nil {
 		return Role{}, err
 	}
-	if k, kerr := policyRoleKey(created.Scope, created.ID); kerr == nil {
+	if k, kerr := policyRoleVerKey(created.Scope, created.ID); kerr == nil {
 		c.invalidateKeys(ctx, k)
 	}
 	return created, nil
@@ -271,7 +272,7 @@ func (c *CachedGrantStore) UpdateRole(ctx context.Context, role Role, expectedVe
 	if err != nil {
 		return Role{}, err
 	}
-	if k, kerr := policyRoleKey(updated.Scope, updated.ID); kerr == nil {
+	if k, kerr := policyRoleVerKey(updated.Scope, updated.ID); kerr == nil {
 		c.invalidateKeys(ctx, k)
 	}
 	return updated, nil
@@ -282,7 +283,7 @@ func (c *CachedGrantStore) DeleteRole(ctx context.Context, target scope.ScopeRef
 		return err
 	}
 	var keys []kcache.Key
-	if k, err := policyRoleKey(target, roleID); err == nil {
+	if k, err := policyRoleVerKey(target, roleID); err == nil {
 		keys = append(keys, k)
 	}
 	if gk, err := policyGverKey(target); err == nil {
@@ -297,7 +298,7 @@ func (c *CachedGrantStore) DeleteRoleCascade(ctx context.Context, target scope.S
 		return err
 	}
 	var keys []kcache.Key
-	if k, err := policyRoleKey(target, roleID); err == nil {
+	if k, err := policyRoleVerKey(target, roleID); err == nil {
 		keys = append(keys, k)
 	}
 	if gk, err := policyGverKey(target); err == nil {
@@ -314,32 +315,29 @@ func (c *CachedGrantStore) GetRole(ctx context.Context, target scope.ScopeRef, r
 	if !c.cacheActive(ctx) {
 		return c.inner.GetRole(ctx, target, roleID)
 	}
-	k, err := policyRoleKey(target, roleID)
+	vk, err := policyRoleVerKey(target, roleID)
 	if err != nil {
 		return c.inner.GetRole(ctx, target, roleID)
 	}
-	typed, err := kcache.NewTyped[kcache.Entry[Role]](c.store)
-	if err != nil {
-		return c.inner.GetRole(ctx, target, roleID)
-	}
-	if entry, hit, gerr := typed.Get(ctx, k); gerr == nil && hit {
-		if !entry.Found {
-			return Role{}, ErrNotFound
+	entry, err := uow.CacheReadStamped(ctx, c.store, vk, func(ver string) (kcache.Key, error) {
+		return kcache.NewKey("policy", target.TenantID, "role", target.Kind, target.ID, roleID, ver)
+	}, c.posTTL, c.negTTL, func(lctx context.Context) (kcache.Entry[Role], error) {
+		role, gerr := c.inner.GetRole(lctx, target, roleID)
+		if errors.Is(gerr, ErrNotFound) {
+			return kcache.Entry[Role]{Found: false}, nil
 		}
-		return entry.Value, nil
-	} else if gerr != nil {
-		slog.WarnContext(ctx, "policy role cache read degraded", "error", gerr)
-	}
-	role, err := c.inner.GetRole(ctx, target, roleID)
-	if errors.Is(err, ErrNotFound) {
-		_ = typed.Set(ctx, k, kcache.Entry[Role]{Found: false}, c.negTTL)
-		return Role{}, err
-	}
+		if gerr != nil {
+			return kcache.Entry[Role]{}, gerr
+		}
+		return kcache.Entry[Role]{Found: true, Value: role}, nil
+	})
 	if err != nil {
 		return Role{}, err
 	}
-	_ = typed.Set(ctx, k, kcache.Entry[Role]{Found: true, Value: role}, c.posTTL)
-	return role, nil
+	if !entry.Found {
+		return Role{}, ErrNotFound
+	}
+	return entry.Value, nil
 }
 
 func (c *CachedGrantStore) GetRoleByName(ctx context.Context, target scope.ScopeRef, name string) (Role, error) {
@@ -386,25 +384,28 @@ func (c *CachedGrantStore) PrincipalRoleIDs(ctx context.Context, target scope.Sc
 	if !c.cacheActive(ctx) {
 		return c.inner.PrincipalRoleIDs(ctx, target, principal)
 	}
-	rk, err := policyRverKey(target)
-	if err != nil {
+	rk, err1 := policyRverKey(target)
+	prk, err2 := policyPrverKey(target, principal)
+	if err1 != nil || err2 != nil {
 		return c.inner.PrincipalRoleIDs(ctx, target, principal)
 	}
 	rver, ok := c.loadEpoch(ctx, rk)
 	if !ok {
 		return c.inner.PrincipalRoleIDs(ctx, target, principal)
 	}
-	pk, err := policyProlesKey(target, rver, principal)
-	if err != nil {
-		return c.inner.PrincipalRoleIDs(ctx, target, principal)
-	}
-	ids, err := uow.CacheReadThrough(ctx, c.store, pk, c.posTTL, func(lctx context.Context) ([]string, error) {
-		return c.inner.PrincipalRoleIDs(lctx, target, principal)
+	entry, err := uow.CacheReadStamped(ctx, c.store, prk, func(prver string) (kcache.Key, error) {
+		return kcache.NewKey("policy", target.TenantID, "proles", target.Kind, target.ID, rver, prver, principal.Kind, principal.ID)
+	}, c.posTTL, c.posTTL, func(lctx context.Context) (kcache.Entry[[]string], error) {
+		ids, gerr := c.inner.PrincipalRoleIDs(lctx, target, principal)
+		if gerr != nil {
+			return kcache.Entry[[]string]{}, gerr
+		}
+		return kcache.Entry[[]string]{Found: true, Value: ids}, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return slices.Clone(ids), nil
+	return slices.Clone(entry.Value), nil
 }
 
 func (c *CachedGrantStore) RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error) {

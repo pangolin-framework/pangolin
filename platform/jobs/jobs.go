@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/outbox"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
 	"github.com/pangolin-framework/pangolin/observability"
@@ -258,6 +259,7 @@ func (w *Worker) Process(ctx context.Context) (processed bool, err error) {
 	}()
 	execute, cancel := context.WithTimeout(work, w.policy.ExecutionTimeout)
 	defer cancel()
+	execute = kcache.WithRequestMemo(execute)
 	if until := clock.Until(w.clock, claim.Job.Deadline); until < w.policy.ExecutionTimeout {
 		var stop context.CancelFunc
 		if until <= 0 {

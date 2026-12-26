@@ -58,11 +58,11 @@ func (s *Store) invalidateCache(ctx context.Context, tenantTZ string) {
 		return
 	}
 	var keys []kcache.Key
-	if vk, err := kcache.HostKey("i18n", "ver", "global"); err == nil {
+	if vk, err := kcache.HostKey("i18n", "verepoch", "global"); err == nil {
 		keys = append(keys, vk)
 	}
 	if tenantTZ != "" {
-		if tk, err := kcache.NewKey("i18n", tenantTZ, "tz", "iana"); err == nil {
+		if tk, err := kcache.NewKey("i18n", tenantTZ, "tzver", "iana"); err == nil {
 			keys = append(keys, tk)
 		}
 	}

@@ -3,7 +3,6 @@ package apikey
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"slices"
 	"time"
 
@@ -14,9 +13,9 @@ import (
 )
 
 const (
-	defaultAPIKeyCacheTTL       = 30 * time.Second
-	defaultAPIKeyNegativeTTL    = 5 * time.Second
-	defaultLastUsedTouchWindow  = 30 * time.Second
+	defaultAPIKeyCacheTTL      = 30 * time.Second
+	defaultAPIKeyNegativeTTL   = 5 * time.Second
+	defaultLastUsedTouchWindow = 30 * time.Second
 )
 
 // cachedAPIKey preserves SecretHash and PrevSecretHash (which carry json:"-" on
@@ -92,12 +91,12 @@ func (c cachedAPIKey) toAPIKey() APIKey {
 	}
 }
 
-func apiKeyIDCacheKey(target scope.ScopeRef, keyID string) (kcache.Key, error) {
-	return kcache.NewKey("apikey", target.TenantID, "id", target.Kind, target.ID, keyID)
+func apiKeyIDVerKey(target scope.ScopeRef, keyID string) (kcache.Key, error) {
+	return kcache.NewKey("apikey", target.TenantID, "idver", target.Kind, target.ID, keyID)
 }
 
-func apiKeyHashCacheKey(secretHash string) (kcache.Key, error) {
-	return kcache.HostKey("apikey", "hash", secretHash)
+func apiKeyHashVerKey(secretHash string) (kcache.Key, error) {
+	return kcache.HostKey("apikey", "hashver", secretHash)
 }
 
 func (s *Service) cacheActive() bool {
@@ -111,61 +110,42 @@ func (s *Service) negCacheTTL() time.Duration {
 	return defaultAPIKeyNegativeTTL
 }
 
-func (s *Service) readAPIKeyCached(ctx context.Context, k kcache.Key, load func(context.Context) (APIKey, error)) (APIKey, error) {
-	if !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
-		return load(ctx)
-	}
-	typed, err := kcache.NewTyped[kcache.Entry[cachedAPIKey]](s.cfg.Cache)
+func (s *Service) readAPIKeyStamped(
+	ctx context.Context,
+	verKey kcache.Key,
+	dataKey func(ver string) (kcache.Key, error),
+	load func(context.Context) (APIKey, error),
+) (APIKey, error) {
+	entry, err := uow.CacheReadStamped(ctx, s.cfg.Cache, verKey, dataKey, s.cfg.CacheTTL, s.negCacheTTL(), func(lctx context.Context) (kcache.Entry[cachedAPIKey], error) {
+		found, lerr := load(lctx)
+		if errors.Is(lerr, ErrNotFound) {
+			return kcache.Entry[cachedAPIKey]{Found: false}, nil
+		}
+		if lerr != nil {
+			return kcache.Entry[cachedAPIKey]{}, lerr
+		}
+		return kcache.Entry[cachedAPIKey]{Found: true, Value: toCachedAPIKey(found)}, nil
+	})
 	if err != nil {
-		return load(ctx)
+		return APIKey{}, err
 	}
-	if entry, hit, gerr := typed.Get(ctx, k); gerr == nil && hit {
-		if !entry.Found {
-			return APIKey{}, ErrNotFound
-		}
-		return entry.Value.toAPIKey(), nil
-	} else if gerr != nil {
-		slog.WarnContext(ctx, "apikey cache read degraded to authoritative store",
-			"namespace", k.Namespace,
-			"kind", k.Kind,
-			"error", gerr,
-		)
-	}
-	found, lerr := load(ctx)
-	if errors.Is(lerr, ErrNotFound) {
-		if negTTL := s.negCacheTTL(); negTTL > 0 {
-			if serr := typed.Set(ctx, k, kcache.Entry[cachedAPIKey]{Found: false}, negTTL); serr != nil {
-				slog.WarnContext(ctx, "apikey negative cache write skipped",
-					"namespace", k.Namespace,
-					"kind", k.Kind,
-					"error", serr,
-				)
-			}
-		}
+	if !entry.Found {
 		return APIKey{}, ErrNotFound
 	}
-	if lerr != nil {
-		return APIKey{}, lerr
-	}
-	if serr := typed.Set(ctx, k, kcache.Entry[cachedAPIKey]{Found: true, Value: toCachedAPIKey(found)}, s.cfg.CacheTTL); serr != nil {
-		slog.WarnContext(ctx, "apikey cache write skipped after authoritative load",
-			"namespace", k.Namespace,
-			"kind", k.Kind,
-			"error", serr,
-		)
-	}
-	return found, nil
+	return entry.Value.toAPIKey(), nil
 }
 
 func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string) (APIKey, error) {
 	if !s.cacheActive() {
 		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
 	}
-	k, err := apiKeyHashCacheKey(secretHash)
+	vk, err := apiKeyHashVerKey(secretHash)
 	if err != nil {
 		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
 	}
-	return s.readAPIKeyCached(ctx, k, func(lctx context.Context) (APIKey, error) {
+	return s.readAPIKeyStamped(ctx, vk, func(ver string) (kcache.Key, error) {
+		return kcache.HostKey("apikey", "hash", secretHash, ver)
+	}, func(lctx context.Context) (APIKey, error) {
 		return s.cfg.Store.FindBySecretHash(lctx, secretHash)
 	})
 }
@@ -174,11 +154,13 @@ func (s *Service) getCached(ctx context.Context, target scope.ScopeRef, keyID st
 	if !s.cacheActive() {
 		return s.cfg.Store.Get(ctx, target, keyID)
 	}
-	k, err := apiKeyIDCacheKey(target, keyID)
+	vk, err := apiKeyIDVerKey(target, keyID)
 	if err != nil {
 		return s.cfg.Store.Get(ctx, target, keyID)
 	}
-	return s.readAPIKeyCached(ctx, k, func(lctx context.Context) (APIKey, error) {
+	return s.readAPIKeyStamped(ctx, vk, func(ver string) (kcache.Key, error) {
+		return kcache.NewKey("apikey", target.TenantID, "id", target.Kind, target.ID, keyID, ver)
+	}, func(lctx context.Context) (APIKey, error) {
 		return s.cfg.Store.Get(lctx, target, keyID)
 	})
 }
@@ -189,7 +171,7 @@ func (s *Service) invalidateKey(ctx context.Context, target scope.ScopeRef, keyI
 	}
 	var keys []kcache.Key
 	if keyID != "" {
-		if k, err := apiKeyIDCacheKey(target, keyID); err == nil {
+		if k, err := apiKeyIDVerKey(target, keyID); err == nil {
 			keys = append(keys, k)
 		}
 	}
@@ -199,7 +181,7 @@ func (s *Service) invalidateKey(ctx context.Context, target scope.ScopeRef, keyI
 			continue
 		}
 		seen[h] = true
-		if k, err := apiKeyHashCacheKey(h); err == nil {
+		if k, err := apiKeyHashVerKey(h); err == nil {
 			keys = append(keys, k)
 		}
 	}

@@ -166,8 +166,8 @@ func TestSQLiteI18nStoreCacheInvalidation(t *testing.T) {
 	}
 	store.Cache = mem
 
-	verKey, _ := kcache.HostKey("i18n", "ver", "global")
-	tzKey, _ := kcache.NewKey("i18n", "t1", "tz", "iana")
+	verKey, _ := kcache.HostKey("i18n", "verepoch", "global")
+	tzKey, _ := kcache.NewKey("i18n", "t1", "tzver", "iana")
 
 	// SetOverride evicts global version key.
 	_ = mem.Set(ctx, verKey, []byte("v1"), time.Minute)

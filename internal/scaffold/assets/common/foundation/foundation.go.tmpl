@@ -20,12 +20,14 @@ import (
 	broker "github.com/pangolin-framework/pangolin/events/nats"
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	eventpg "github.com/pangolin-framework/pangolin/events/postgres"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/postgres"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
+	pcache "github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -78,6 +80,7 @@ func (m *Module) ModuleMetadata() module.Metadata {
 var (
 	UnitOfWork          = module.Contract[uow.UnitOfWorkManager]()
 	Scopes              = module.Contract[ScopeAccess]()
+	ScopedCache         = module.Contract[pcache.Store]()
 	Effects             = module.Service[EventEffects]()
 	Publisher           = module.Service[*outbox.Publisher]()
 	Idempotency         = module.Service[*idempotency.Store]()
@@ -139,6 +142,7 @@ func (m *Module) Configure(b module.RootBuilder) error {
 		Singleton(newIdempotency).
 		Singleton(newEffects).
 		Singleton(newScopes, module.As(Scopes)).
+		Singleton(newScopedCache, module.As(ScopedCache)).
 		Err(); err != nil {
 		return err
 	}
@@ -148,7 +152,7 @@ func (m *Module) Configure(b module.RootBuilder) error {
 		return err
 	}
 	return module.Register(b.Services()).
-		Export(ApplicationDatabase, AuthorityDatabase, Tenants, Validator, Publisher, UnitOfWork, Idempotency, Effects, Scopes, ApplicationRegistry(), OptionalHandler).
+		Export(ApplicationDatabase, AuthorityDatabase, Tenants, Validator, Publisher, UnitOfWork, Idempotency, Effects, Scopes, ScopedCache, ApplicationRegistry(), OptionalHandler).
 		Err()
 }
 
@@ -183,8 +187,16 @@ func newAuthorityDatabase(ctx context.Context) (AuthorityDB, func(context.Contex
 	return AuthorityDB{Pool: pool}, func(context.Context) error { pool.Close(); return nil }, nil
 }
 
+func newScopedCache(store kcache.Store) (*pcache.Scoped, error) {
+	return pcache.NewScoped(store, "bookstore", "0.1.0")
+}
+
 func newTenants(db AuthorityDB) (*tenancy.Resolver, error) {
-	return tenancy.NewResolver(identity.Identity, tenantpg.Authority{Pool: db.Pool})
+	authority, err := tenancy.NewCachedAuthority(tenantpg.Authority{Pool: db.Pool}, kcache.Nop())
+	if err != nil {
+		return nil, err
+	}
+	return tenancy.NewResolver(identity.Identity, authority)
 }
 
 func newValidator() *authn.Validator {
@@ -368,15 +380,31 @@ func seedDemoTenantGrants(store *policy.MemoryGrantStore) error {
 	return nil
 }
 
-func newScopes(db AuthorityDB) (*scope.Registry, error) {
-	_, authz, err := newPolicyStore()
+func newScopes(db AuthorityDB, cache kcache.Store, opts kcache.Options) (*scope.Registry, error) {
+	store, baseAuthz, err := newPolicyStore()
+	if err != nil {
+		return nil, err
+	}
+	var cacheOpts []policy.CachedGrantStoreOption
+	if ttl := opts.TTLFor("policy", 0); ttl > 0 {
+		cacheOpts = append(cacheOpts, policy.WithGrantCacheTTL(ttl))
+	}
+	if opts.NegativeTTL > 0 {
+		cacheOpts = append(cacheOpts, policy.WithGrantCacheNegativeTTL(opts.NegativeTTL))
+	}
+	cachedStore, err := policy.NewCachedGrantStore(store, cache, cacheOpts...)
+	if err != nil {
+		return nil, err
+	}
+	authz := &policy.GrantAuthorizer{Store: cachedStore, Registry: baseAuthz.Registry}
+	authority, err := tenancy.NewCachedAuthority(tenantpg.Authority{Pool: db.Pool}, kcache.Nop())
 	if err != nil {
 		return nil, err
 	}
 	perm := func(ctx context.Context, b scope.ScopeBinding, action string) error {
 		return authz.AuthorizePrincipal(ctx, b.Ref, b.Principal, action)
 	}
-	return scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: db.Pool}, Permission: perm})
+	return scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: authority, Permission: perm})
 }
 
 func baseSchemas() []distributed.Schema {

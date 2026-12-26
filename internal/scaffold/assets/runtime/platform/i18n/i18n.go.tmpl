@@ -493,7 +493,7 @@ func (m *Manager) Invalidate() {
 	cacheStore := m.cache
 	m.mu.Unlock()
 	if cacheStore != nil && kcache.BackendOf(cacheStore) != "nop" {
-		if k, err := i18nGlobalVerKey(); err == nil {
+		if k, err := i18nGlobalVerEpochKey(); err == nil {
 			_ = cacheStore.Delete(context.Background(), k)
 		}
 	}

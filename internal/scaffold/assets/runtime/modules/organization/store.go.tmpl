@@ -96,6 +96,11 @@ type StoreOptions struct {
 	Cache kcache.Store
 	// CacheTTL sets the TTL for cached scope entries (default 30s).
 	CacheTTL time.Duration
+	// AllowCrossRequestAdmitCache opts Admit and CheckMembership into reading
+	// and populating the cross-request distributed cache. By default (false),
+	// Admit and CheckMembership allow per-request memoization only so new
+	// top-level UOWs and creator-bound API keys always observe live state.
+	AllowCrossRequestAdmitCache bool
 }
 type Store struct {
 	options    StoreOptions
@@ -251,7 +256,7 @@ func (s *Store) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref s
 	if s == nil {
 		return "", scope.ErrDenied
 	}
-	snapshot, err := s.snapshotForPrincipal(ctx, p, ref, false, "active")
+	snapshot, err := s.snapshotForPrincipal(scope.WithFreshAuthority(ctx), p, ref, false, "active")
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", scope.ErrDenied
@@ -275,6 +280,14 @@ func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.Pare
 	}
 	if b.Ref.Kind != contracts.OrganizationKind || !validOrganizationID(b.Ref.ID) {
 		return nil, scope.ErrDenied
+	}
+	if cur, ok := scope.Current(ctx); ok && cur.Ref.TenantID != b.Ref.TenantID {
+		return nil, scope.ErrDenied
+	}
+	if s.options.Identity != nil {
+		if _, tenant, ok := s.options.Identity(ctx); ok && tenant != b.Ref.TenantID {
+			return nil, scope.ErrDenied
+		}
 	}
 	cachedLinks, parentCacheKey, parentHit := s.readCachedParents(ctx, b.Ref)
 	if parentHit {
@@ -393,22 +406,7 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 		if !ok || principal != p || tenant != ref.TenantID {
 			return Snapshot{}, scope.ErrDenied
 		}
-	}
-	activeOnly := len(allowedStates) == 1 && allowedStates[0] == "active"
-	var snapCacheKey kcache.Key
-	if activeOnly {
-		if cached, ck, _, _, hit := s.readCachedSnapshot(ctx, p, ref); hit {
-			return cached, nil
-		} else {
-			snapCacheKey = ck
-		}
-	}
-	var (
-		tx     authTx
-		ownsTx bool
-		err    error
-	)
-	if !requireCallerIdentity {
+	} else {
 		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
 			return Snapshot{}, scope.ErrDenied
 		}
@@ -417,6 +415,23 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 				return Snapshot{}, scope.ErrDenied
 			}
 		}
+	}
+	activeOnly := len(allowedStates) == 1 && allowedStates[0] == "active"
+	var snapState orgSnapReadState
+	if activeOnly {
+		var cached Snapshot
+		var hit bool
+		cached, snapState, hit = s.readCachedSnapshot(ctx, p, ref)
+		if hit {
+			return cached, nil
+		}
+	}
+	var (
+		tx     authTx
+		ownsTx bool
+		err    error
+	)
+	if !requireCallerIdentity {
 		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == ref.TenantID {
 			if ex, uowErr := dbport.Current(ctx); uowErr == nil {
 				tx = uowAuthTx{ex: ex}
@@ -540,7 +555,7 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
 	if activeOnly {
-		s.storeCachedSnapshot(ctx, p, ref, snapCacheKey, result)
+		s.storeCachedSnapshot(ctx, p, ref, snapState, result)
 	}
 	return result, nil
 }

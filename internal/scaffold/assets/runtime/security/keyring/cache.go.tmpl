@@ -2,7 +2,6 @@ package keyring
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -108,16 +107,18 @@ func (cs *keyCacheState) loadVersion(ctx context.Context, purpose string) (strin
 	if err != nil {
 		return "", false
 	}
-	raw, err := cs.store.Load(ctx, k, cs.ttl, func(context.Context) ([]byte, error) {
-		return []byte(rand.Text()), nil
-	})
-	if err != nil || len(raw) == 0 {
+	epochTTL := cs.ttl * 4
+	if epochTTL < 5*time.Minute {
+		epochTTL = 5 * time.Minute
+	}
+	ver, err := kcache.LoadEpoch(ctx, cs.store, k, epochTTL)
+	if err != nil || ver == "" {
 		if err != nil {
 			slog.WarnContext(ctx, "keyring cache version lookup degraded to store", "purpose", purpose, "error", err)
 		}
 		return "", false
 	}
-	return string(raw), true
+	return ver, true
 }
 
 func (cs *keyCacheState) getActiveLocal(purpose, ver string, now time.Time) (Key, bool) {

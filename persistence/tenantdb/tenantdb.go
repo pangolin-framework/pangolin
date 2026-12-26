@@ -621,6 +621,10 @@ type RouterConfig struct {
 	RouteCacheTTL time.Duration
 	// RouteNegativeTTL sets the TTL for negative shared-DB entries (default 10s).
 	RouteNegativeTTL time.Duration
+	// KeyRing optionally supplies the keyring used to verify envelope key
+	// revocation status on warm byEncHash pool hits (auto-detected from
+	// *keyring.AESGCMEncryptor when omitted).
+	KeyRing keyring.KeyRing
 }
 
 const (
@@ -631,7 +635,6 @@ const (
 // cachedRouteRecord explicitly serializes EncryptedDSN (ciphertext only; NEVER
 // plaintext DSN) while Record.EncryptedDSN remains json:"-" for public APIs.
 type cachedRouteRecord struct {
-	Found        bool          `json:"f"`
 	TenantID     string        `json:"tenant_id,omitempty"`
 	Driver       dbport.Engine `json:"driver,omitempty"`
 	EncryptedDSN string        `json:"encrypted_dsn,omitempty"`
@@ -639,8 +642,8 @@ type cachedRouteRecord struct {
 	UpdatedAt    time.Time     `json:"updated_at,omitempty"`
 }
 
-func routeCacheKey(tenantID string) (kcache.Key, error) {
-	return kcache.HostKey("tenantdb", "route", tenantID)
+func routeVerKey(tenantID string) (kcache.Key, error) {
+	return kcache.HostKey("tenantdb", "routever", tenantID)
 }
 
 // TenantResourceRouter routes each root UOW to either the shared default
@@ -652,6 +655,7 @@ type TenantResourceRouter struct {
 	defaultDSN       string
 	store            Store
 	encryptor        keyring.EnvelopeEncryptor
+	ring             keyring.KeyRing
 	cache            *PoolCache
 	clock            clock.Clock
 	requireDedicated bool
@@ -683,12 +687,19 @@ func NewTenantResourceRouter(cfg RouterConfig) (*TenantResourceRouter, error) {
 	if cfg.RouteNegativeTTL <= 0 {
 		cfg.RouteNegativeTTL = defaultRouteNegativeTTL
 	}
+	ring := cfg.KeyRing
+	if ring == nil {
+		if kp, ok := cfg.Encryptor.(interface{ KeyRing() keyring.KeyRing }); ok {
+			ring = kp.KeyRing()
+		}
+	}
 	return &TenantResourceRouter{
 		defaultRes:       cfg.DefaultResource,
 		defaultDriver:    driver,
 		defaultDSN:       cfg.DefaultDSN,
 		store:            cfg.Store,
 		encryptor:        cfg.Encryptor,
+		ring:             ring,
 		cache:            cfg.Cache,
 		clock:            clock.Effective(cfg.Clock),
 		requireDedicated: cfg.RequireDedicated,
@@ -704,7 +715,7 @@ func (r *TenantResourceRouter) invalidateRouteAfterCommit(ctx context.Context, t
 		if kcache.BackendOf(r.routeCache) == "nop" {
 			return nil
 		}
-		if rk, err := routeCacheKey(tenantID); err == nil {
+		if rk, err := routeVerKey(tenantID); err == nil {
 			if derr := r.routeCache.Delete(hctx, rk); derr != nil {
 				slog.WarnContext(hctx, "tenantdb route cache invalidation failed", "error", derr)
 				return derr
@@ -718,49 +729,45 @@ func (r *TenantResourceRouter) getRouteCached(ctx context.Context, tenantID stri
 	if kcache.BackendOf(r.routeCache) == "nop" || uow.InWriteTransaction(ctx) {
 		return r.store.Get(ctx, tenantID)
 	}
-	rk, err := routeCacheKey(tenantID)
+	vk, err := routeVerKey(tenantID)
 	if err != nil {
 		return r.store.Get(ctx, tenantID)
 	}
-	typed, err := kcache.NewTyped[cachedRouteRecord](r.routeCache)
-	if err != nil {
-		return r.store.Get(ctx, tenantID)
-	}
-	if entry, hit, gerr := typed.Get(ctx, rk); gerr == nil && hit {
-		if !entry.Found {
-			return Record{}, false, nil
+	entry, err := uow.CacheReadStamped(ctx, r.routeCache, vk, func(ver string) (kcache.Key, error) {
+		return kcache.HostKey("tenantdb", "route", tenantID, ver)
+	}, r.routeTTL, r.routeNegTTL, func(lctx context.Context) (kcache.Entry[cachedRouteRecord], error) {
+		rec, found, gerr := r.store.Get(lctx, tenantID)
+		if gerr != nil {
+			return kcache.Entry[cachedRouteRecord]{}, gerr
 		}
-		return Record{
-			TenantID:     entry.Value_TenantID(),
-			Driver:       entry.Driver,
-			EncryptedDSN: entry.EncryptedDSN,
-			State:        entry.State,
-			UpdatedAt:    entry.UpdatedAt,
-		}, true, nil
-	} else if gerr != nil {
-		slog.WarnContext(ctx, "tenantdb route cache read degraded", "error", gerr)
-	}
-	rec, found, err := r.store.Get(ctx, tenantID)
+		if !found {
+			return kcache.Entry[cachedRouteRecord]{Found: false}, nil
+		}
+		return kcache.Entry[cachedRouteRecord]{
+			Found: true,
+			Value: cachedRouteRecord{
+				TenantID:     rec.TenantID,
+				Driver:       rec.Driver,
+				EncryptedDSN: rec.EncryptedDSN,
+				State:        rec.State,
+				UpdatedAt:    rec.UpdatedAt,
+			},
+		}, nil
+	})
 	if err != nil {
 		return Record{}, false, err
 	}
-	ttl := r.routeNegTTL
-	entry := cachedRouteRecord{Found: found}
-	if found {
-		ttl = r.routeTTL
-		entry.TenantID = rec.TenantID
-		entry.Driver = rec.Driver
-		entry.EncryptedDSN = rec.EncryptedDSN
-		entry.State = rec.State
-		entry.UpdatedAt = rec.UpdatedAt
+	if !entry.Found {
+		return Record{}, false, nil
 	}
-	if serr := typed.Set(ctx, rk, entry, ttl); serr != nil {
-		slog.WarnContext(ctx, "tenantdb route cache write skipped", "error", serr)
-	}
-	return rec, found, nil
+	return Record{
+		TenantID:     entry.Value.TenantID,
+		Driver:       entry.Value.Driver,
+		EncryptedDSN: entry.Value.EncryptedDSN,
+		State:        entry.Value.State,
+		UpdatedAt:    entry.Value.UpdatedAt,
+	}, true, nil
 }
-
-func (c cachedRouteRecord) Value_TenantID() string { return c.TenantID }
 
 func dsnAAD(tenantID string, driver dbport.Engine) []byte {
 	return []byte("tenantdb:" + tenantID + ":" + string(driver))
@@ -855,6 +862,24 @@ func (r *TenantResourceRouter) Resolve(ctx context.Context) (uow.Resource, error
 	}
 	if rec.State != StateActive {
 		return nil, fmt.Errorf("%w: tenant %q database is %s", ErrTenantDisabled, tid, rec.State)
+	}
+	// Preserve crypto-shred/key-revocation semantics even on warm byEncHash pool hits.
+	if r.ring != nil {
+		if kid, ok := keyring.EnvelopeKeyID([]byte(rec.EncryptedDSN)); ok {
+			key, kerr := r.ring.Get(ctx, PurposeDSNEncryption, kid)
+			if kerr != nil {
+				r.cache.EvictTenant(tid)
+				if errors.Is(kerr, keyring.ErrKeyRevoked) || errors.Is(kerr, keyring.ErrKeyNotFound) {
+					return nil, fmt.Errorf("%w: %w", keyring.ErrDecryptFailed, kerr)
+				}
+				return nil, kerr
+			}
+			key.Material.Zero()
+			if key.State != keyring.StateActive && key.State != keyring.StateRetiring {
+				r.cache.EvictTenant(tid)
+				return nil, fmt.Errorf("%w: %w", keyring.ErrDecryptFailed, keyring.ErrKeyRevoked)
+			}
+		}
 	}
 	encHash := sha256Hex(rec.EncryptedDSN)
 	handle, err := r.cache.acquireWithEncryptedDSN(ctx, tid, rec.Driver, encHash, func() (string, error) {

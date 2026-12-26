@@ -2,8 +2,8 @@ package organization
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"slices"
 	"time"
@@ -17,7 +17,20 @@ const defaultScopeCacheTTL = 30 * time.Second
 
 type orgCachedSnapshot struct {
 	Snapshot  Snapshot `json:"s"`
+	ParentID  string   `json:"pid,omitempty"`
 	ParentVer string   `json:"pv,omitempty"`
+}
+
+type orgSnapReadState struct {
+	ck           kcache.Key
+	nodeVerKey   kcache.Key
+	nodeVer      string
+	tenantMemKey kcache.Key
+	tenantMemVer string
+	preParentID  string
+	preParentKey kcache.Key
+	preParentVer string
+	distAllowed  bool
 }
 
 func (s *Store) cacheStore() kcache.Store {
@@ -31,12 +44,27 @@ func (s *Store) cacheTTL() time.Duration {
 	return defaultScopeCacheTTL
 }
 
+func (s *Store) epochTTL() time.Duration {
+	if s.cacheTTL()*4 > 5*time.Minute {
+		return s.cacheTTL() * 4
+	}
+	return 5 * time.Minute
+}
+
 func (s *Store) cacheActive() bool {
 	return kcache.BackendOf(s.cacheStore()) != "nop"
 }
 
 func orgNodeVerKey(ref scope.ScopeRef) (kcache.Key, error) {
 	return kcache.NewKey("scope", ref.TenantID, "ver", ref.Kind, ref.ID)
+}
+
+func orgParentHintKey(ref scope.ScopeRef) (kcache.Key, error) {
+	return kcache.NewKey("scope", ref.TenantID, "orgphint", ref.Kind, ref.ID)
+}
+
+func tenantMemVerKey(tenantID string, p scope.PrincipalRef) (kcache.Key, error) {
+	return kcache.NewKey("tenancy", tenantID, "memver", p.Kind, p.ID)
 }
 
 func orgSnapMemoKey(ref scope.ScopeRef, p scope.PrincipalRef) (kcache.Key, error) {
@@ -47,21 +75,15 @@ func orgParentsMemoKey(ref scope.ScopeRef) (kcache.Key, error) {
 	return kcache.NewKey("scope", ref.TenantID, "orgpmemo", ref.Kind, ref.ID)
 }
 
-func (s *Store) loadNodeVer(ctx context.Context, ref scope.ScopeRef) (string, bool) {
-	vk, err := orgNodeVerKey(ref)
-	if err != nil {
-		return "", false
-	}
-	raw, err := s.cacheStore().Load(ctx, vk, s.cacheTTL(), func(context.Context) ([]byte, error) {
-		return []byte(rand.Text()), nil
-	})
-	if err != nil || len(raw) == 0 {
+func (s *Store) loadVerKey(ctx context.Context, vk kcache.Key) (string, bool) {
+	ver, err := kcache.LoadEpoch(ctx, s.cacheStore(), vk, s.epochTTL())
+	if err != nil || ver == "" {
 		if err != nil {
-			slog.WarnContext(ctx, "organization scope cache version lookup degraded", "kind", ref.Kind, "error", err)
+			slog.WarnContext(ctx, "organization scope cache version lookup degraded", "kind", vk.Kind, "error", err)
 		}
 		return "", false
 	}
-	return string(raw), true
+	return ver, true
 }
 
 func (s *Store) getNodeVer(ctx context.Context, ref scope.ScopeRef) (string, bool) {
@@ -92,6 +114,9 @@ func (s *Store) InvalidateScopeCache(ctx context.Context, refs ...scope.ScopeRef
 		if vk, err := orgNodeVerKey(ref); err == nil {
 			verKeys = append(verKeys, vk)
 		}
+		if hk, err := orgParentHintKey(ref); err == nil {
+			verKeys = append(verKeys, hk)
+		}
 		if mk, err := orgParentsMemoKey(ref); err == nil {
 			memoKeys = append(memoKeys, mk)
 		}
@@ -110,80 +135,171 @@ func (s *Store) InvalidateScopeCache(ctx context.Context, refs ...scope.ScopeRef
 	return uow.CacheInvalidateAfterCommit(ctx, s.cacheStore(), verKeys...)
 }
 
-func (s *Store) readCachedSnapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (Snapshot, kcache.Key, string, string, bool) {
+func (s *Store) allowCrossRequestCache(ctx context.Context) bool {
+	if !s.cacheActive() {
+		return false
+	}
+	if scope.RequiresFreshAuthority(ctx) && !s.options.AllowCrossRequestAdmitCache {
+		return false
+	}
+	return true
+}
+
+func (s *Store) readCachedSnapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (Snapshot, orgSnapReadState, bool) {
 	if uow.InWriteTransaction(ctx) {
-		return Snapshot{}, kcache.Key{}, "", "", false
+		return Snapshot{}, orgSnapReadState{}, false
 	}
 	if mk, err := orgSnapMemoKey(ref, p); err == nil {
 		if snap, ok := kcache.MemoGet[Snapshot](ctx, mk); ok {
-			return snap, kcache.Key{}, "", "", true
+			return snap, orgSnapReadState{}, true
 		}
 	}
-	if !s.cacheActive() {
-		return Snapshot{}, kcache.Key{}, "", "", false
+	if !s.allowCrossRequestCache(ctx) {
+		return Snapshot{}, orgSnapReadState{}, false
 	}
-	nodeVer, ok := s.loadNodeVer(ctx, ref)
+	nvk, err1 := orgNodeVerKey(ref)
+	tvk, err2 := tenantMemVerKey(ref.TenantID, p)
+	if err1 != nil || err2 != nil {
+		return Snapshot{}, orgSnapReadState{}, false
+	}
+	nodeVer, ok := s.loadVerKey(ctx, nvk)
 	if !ok {
-		return Snapshot{}, kcache.Key{}, "", "", false
+		return Snapshot{}, orgSnapReadState{}, false
 	}
-	tenantRef := scope.ScopeRef{TenantID: ref.TenantID, Kind: "tenant", ID: ref.TenantID}
-	tenantVer, ok := s.loadNodeVer(ctx, tenantRef)
+	tenantMemVer, ok := s.loadVerKey(ctx, tvk)
 	if !ok {
-		return Snapshot{}, kcache.Key{}, "", "", false
+		return Snapshot{}, orgSnapReadState{}, false
 	}
-	ck, err := kcache.NewKey("scope", ref.TenantID, "orgsnap", ref.Kind, ref.ID, nodeVer, tenantVer, p.Kind, p.ID)
+	st := orgSnapReadState{
+		nodeVerKey:   nvk,
+		nodeVer:      nodeVer,
+		tenantMemKey: tvk,
+		tenantMemVer: tenantMemVer,
+		distAllowed:  true,
+	}
+	// Seqlock: pre-load parent enterprise version stamp BEFORE DB read using cached hint.
+	if hk, herr := orgParentHintKey(ref); herr == nil {
+		if rawHint, hhit, gerr := s.cacheStore().Get(ctx, hk); gerr == nil && hhit && len(rawHint) > 0 {
+			pid := string(rawHint)
+			parentRef := scope.ScopeRef{TenantID: ref.TenantID, Kind: "org.enterprise", ID: pid}
+			if pvk, perr := orgNodeVerKey(parentRef); perr == nil {
+				if pver, pok := s.loadVerKey(ctx, pvk); pok {
+					st.preParentID = pid
+					st.preParentKey = pvk
+					st.preParentVer = pver
+				}
+			}
+		}
+	}
+	ck, err := kcache.NewKey("scope", ref.TenantID, "orgsnap", ref.Kind, ref.ID, nodeVer, tenantMemVer, p.Kind, p.ID)
 	if err != nil {
-		return Snapshot{}, kcache.Key{}, "", "", false
+		return Snapshot{}, orgSnapReadState{}, false
 	}
+	st.ck = ck
 	raw, hit, err := s.cacheStore().Get(ctx, ck)
 	if err != nil {
 		slog.WarnContext(ctx, "organization scope cache read degraded", "kind", ref.Kind, "error", err)
-		return Snapshot{}, ck, nodeVer, tenantVer, false
+		return Snapshot{}, st, false
 	}
 	if !hit {
-		return Snapshot{}, ck, nodeVer, tenantVer, false
+		return Snapshot{}, st, false
 	}
 	var cached orgCachedSnapshot
 	if json.Unmarshal(raw, &cached) != nil {
-		return Snapshot{}, ck, nodeVer, tenantVer, false
+		return Snapshot{}, st, false
 	}
-	if cached.Snapshot.ParentID != "" {
-		parentRef := scope.ScopeRef{TenantID: ref.TenantID, Kind: "org.enterprise", ID: cached.Snapshot.ParentID}
+	if cached.ParentID != "" {
+		parentRef := scope.ScopeRef{TenantID: ref.TenantID, Kind: "org.enterprise", ID: cached.ParentID}
 		pver, ok := s.getNodeVer(ctx, parentRef)
 		if !ok || pver != cached.ParentVer {
-			return Snapshot{}, ck, nodeVer, tenantVer, false
+			return Snapshot{}, st, false
 		}
 	}
 	if mk, err := orgSnapMemoKey(ref, p); err == nil {
 		kcache.MemoSet(ctx, mk, cached.Snapshot)
 	}
-	return cached.Snapshot, ck, nodeVer, tenantVer, true
+	return cached.Snapshot, st, true
 }
 
-func (s *Store) storeCachedSnapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef, ck kcache.Key, snap Snapshot) {
+func (s *Store) confirmParentState(ctx context.Context, tenantID, parentID, wantState string, wantVer int64) bool {
+	tx, err := s.authority.BeginReadTx(ctx)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(clean)
+	}()
+	d := s.dialect
+	q := fmt.Sprintf("SELECT state, version FROM %s WHERE tenant_id=%s AND scope_kind='org.enterprise' AND scope_id=%s",
+		s.tbl("pangolin", "resource_scopes"), d.Placeholder(1), d.Placeholder(2))
+	var st string
+	var ver int64
+	if err := tx.QueryRow(ctx, q, tenantID, parentID).Scan(&st, &ver); err != nil {
+		return false
+	}
+	return st == wantState && ver == wantVer
+}
+
+func (s *Store) storeCachedSnapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef, st orgSnapReadState, snap Snapshot) {
 	if uow.InWriteTransaction(ctx) {
 		return
 	}
 	if mk, err := orgSnapMemoKey(ref, p); err == nil {
 		kcache.MemoSet(ctx, mk, snap)
 	}
-	if !s.cacheActive() || ck.Namespace == "" {
+	if !st.distAllowed || st.ck.Namespace == "" || !s.cacheActive() {
 		return
 	}
-	entry := orgCachedSnapshot{Snapshot: snap}
+	entry := orgCachedSnapshot{Snapshot: snap, ParentID: snap.ParentID}
+	verifyKeys := []kcache.Key{st.nodeVerKey, st.tenantMemKey}
+	wantVers := map[kcache.Key]string{
+		st.nodeVerKey:   st.nodeVer,
+		st.tenantMemKey: st.tenantMemVer,
+	}
 	if snap.ParentID != "" {
 		parentRef := scope.ScopeRef{TenantID: ref.TenantID, Kind: "org.enterprise", ID: snap.ParentID}
-		pver, ok := s.loadNodeVer(ctx, parentRef)
-		if !ok {
+		if st.preParentID == snap.ParentID && st.preParentVer != "" {
+			entry.ParentVer = st.preParentVer
+			verifyKeys = append(verifyKeys, st.preParentKey)
+			wantVers[st.preParentKey] = st.preParentVer
+		} else {
+			// Cold parent discovery: seed parent version stamp, store hint, and
+			// confirm parent (state, version) wasn't modified concurrently.
+			pvk, perr := orgNodeVerKey(parentRef)
+			if perr != nil {
+				return
+			}
+			pver, ok := s.loadVerKey(ctx, pvk)
+			if !ok {
+				return
+			}
+			if hk, herr := orgParentHintKey(ref); herr == nil {
+				_ = s.cacheStore().Set(ctx, hk, []byte(snap.ParentID), s.epochTTL())
+			}
+			if !s.confirmParentState(ctx, ref.TenantID, snap.ParentID, snap.ParentState, snap.ParentVersion) {
+				return
+			}
+			entry.ParentVer = pver
+			verifyKeys = append(verifyKeys, pvk)
+			wantVers[pvk] = pver
+		}
+	}
+	got, gerr := s.cacheStore().GetMany(ctx, verifyKeys)
+	if gerr != nil {
+		return
+	}
+	for vk, want := range wantVers {
+		if raw, exists := got[vk]; !exists || string(raw) != want {
 			return
 		}
-		entry.ParentVer = pver
 	}
 	encoded, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
-	if err := s.cacheStore().Set(ctx, ck, encoded, s.cacheTTL()); err != nil {
+	if err := s.cacheStore().Set(ctx, st.ck, encoded, s.cacheTTL()); err != nil {
 		slog.WarnContext(ctx, "organization scope cache write skipped", "kind", ref.Kind, "error", err)
 	}
 }
@@ -197,10 +313,14 @@ func (s *Store) readCachedParents(ctx context.Context, ref scope.ScopeRef) ([]sc
 			return slices.Clone(links), kcache.Key{}, true
 		}
 	}
-	if !s.cacheActive() {
+	if !s.allowCrossRequestCache(ctx) {
 		return nil, kcache.Key{}, false
 	}
-	nodeVer, ok := s.loadNodeVer(ctx, ref)
+	nvk, err := orgNodeVerKey(ref)
+	if err != nil {
+		return nil, kcache.Key{}, false
+	}
+	nodeVer, ok := s.loadVerKey(ctx, nvk)
 	if !ok {
 		return nil, kcache.Key{}, false
 	}
@@ -229,7 +349,7 @@ func (s *Store) storeCachedParents(ctx context.Context, ref scope.ScopeRef, ck k
 	if mk, err := orgParentsMemoKey(ref); err == nil {
 		kcache.MemoSet(ctx, mk, slices.Clone(links))
 	}
-	if !s.cacheActive() || ck.Namespace == "" {
+	if !s.allowCrossRequestCache(ctx) || ck.Namespace == "" {
 		return
 	}
 	if encoded, err := json.Marshal(links); err == nil {

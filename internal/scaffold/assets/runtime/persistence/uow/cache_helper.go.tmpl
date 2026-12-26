@@ -54,6 +54,77 @@ func CacheReadThrough[T any](
 	return val, nil
 }
 
+// CacheReadStamped reads a typed Entry[T] using a per-entity version stamp
+// acquired BEFORE calling load(ctx), eliminating the cache-aside race where a
+// slow reader writes stale state after a writer commits and deletes the stamp.
+// It bypasses cache reads/writes whenever store is nil/nop, posTTL <= 0, or ctx
+// is inside a live ReadWrite root UOW (including Required ReadOnly children).
+func CacheReadStamped[T any](
+	ctx context.Context,
+	store kcache.Store,
+	verKey kcache.Key,
+	dataKey func(ver string) (kcache.Key, error),
+	posTTL, negTTL time.Duration,
+	load func(context.Context) (kcache.Entry[T], error),
+) (kcache.Entry[T], error) {
+	var zero kcache.Entry[T]
+	if load == nil || dataKey == nil {
+		return zero, kcache.ErrInvalid
+	}
+	if kcache.IsNilStore(store) || kcache.BackendOf(store) == "nop" || posTTL <= 0 || InWriteTransaction(ctx) {
+		return load(ctx)
+	}
+	epochTTL := posTTL * 4
+	if epochTTL < 5*time.Minute {
+		epochTTL = 5 * time.Minute
+	}
+	ver, err := kcache.LoadEpoch(ctx, store, verKey, epochTTL)
+	if err != nil {
+		slog.WarnContext(ctx, "cache epoch lookup degraded to authoritative store",
+			"namespace", verKey.Namespace,
+			"kind", verKey.Kind,
+			"error", err,
+		)
+		return load(ctx)
+	}
+	dk, err := dataKey(ver)
+	if err != nil {
+		return load(ctx)
+	}
+	typed, err := kcache.NewTyped[kcache.Entry[T]](store)
+	if err != nil {
+		return load(ctx)
+	}
+	if entry, hit, gerr := typed.Get(ctx, dk); gerr == nil && hit {
+		return entry, nil
+	} else if gerr != nil {
+		slog.WarnContext(ctx, "stamped cache read degraded to authoritative store",
+			"namespace", dk.Namespace,
+			"kind", dk.Kind,
+			"error", gerr,
+		)
+	}
+	entry, err := load(ctx)
+	if err != nil {
+		return zero, err
+	}
+	ttl := posTTL
+	if !entry.Found {
+		if negTTL <= 0 {
+			return entry, nil
+		}
+		ttl = negTTL
+	}
+	if serr := typed.Set(ctx, dk, entry, ttl); serr != nil {
+		slog.WarnContext(ctx, "stamped cache write skipped after authoritative load",
+			"namespace", dk.Namespace,
+			"kind", dk.Kind,
+			"error", serr,
+		)
+	}
+	return entry, nil
+}
+
 // CacheInvalidateAfterCommit deletes keys from store only after the active UOW
 // commits (or immediately when no UOW is active). Deletion failures are logged
 // and returned to the caller/observer without altering committed DB outcomes.

@@ -12,7 +12,8 @@ import (
 const defaultOverrideCacheTTL = 30 * time.Second
 
 // CachedOverrideStore wraps an OverrideStore to cache the global override
-// version and per-tenant IANA timezone entries in a shared kernel/cache.Store.
+// version and per-tenant IANA timezone entries using version-stamped keys in
+// a shared kernel/cache.Store.
 type CachedOverrideStore struct {
 	inner OverrideStore
 	store kcache.Store
@@ -55,25 +56,35 @@ func NewCachedOverrideStore(inner OverrideStore, store kcache.Store, opts ...Cac
 	return c, nil
 }
 
-func i18nGlobalVerKey() (kcache.Key, error) {
-	return kcache.HostKey("i18n", "ver", "global")
+func i18nGlobalVerEpochKey() (kcache.Key, error) {
+	return kcache.HostKey("i18n", "verepoch", "global")
 }
 
-func i18nTenantTZKey(tenantID string) (kcache.Key, error) {
-	return kcache.NewKey("i18n", tenantID, "tz", "iana")
+func i18nTenantTZVerKey(tenantID string) (kcache.Key, error) {
+	return kcache.NewKey("i18n", tenantID, "tzver", "iana")
 }
 
 func (c *CachedOverrideStore) Version(ctx context.Context) (int64, error) {
 	if c == nil || c.inner == nil {
 		return 0, ErrInvalid
 	}
-	k, err := i18nGlobalVerKey()
+	vk, err := i18nGlobalVerEpochKey()
 	if err != nil {
 		return c.inner.Version(ctx)
 	}
-	return uow.CacheReadThrough(ctx, c.store, k, c.ttl, func(lctx context.Context) (int64, error) {
-		return c.inner.Version(lctx)
+	entry, err := uow.CacheReadStamped(ctx, c.store, vk, func(ver string) (kcache.Key, error) {
+		return kcache.HostKey("i18n", "ver", "global", ver)
+	}, c.ttl, c.ttl, func(lctx context.Context) (kcache.Entry[int64], error) {
+		v, gerr := c.inner.Version(lctx)
+		if gerr != nil {
+			return kcache.Entry[int64]{}, gerr
+		}
+		return kcache.Entry[int64]{Found: true, Value: v}, nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	return entry.Value, nil
 }
 
 func (c *CachedOverrideStore) ListOverrides(ctx context.Context, tenantID string) ([]Override, error) {
@@ -84,7 +95,7 @@ func (c *CachedOverrideStore) SetOverride(ctx context.Context, o Override) error
 	if err := c.inner.SetOverride(ctx, o); err != nil {
 		return err
 	}
-	if k, err := i18nGlobalVerKey(); err == nil {
+	if k, err := i18nGlobalVerEpochKey(); err == nil {
 		_ = uow.CacheInvalidateAfterCommit(ctx, c.store, k)
 	}
 	return nil
@@ -94,7 +105,7 @@ func (c *CachedOverrideStore) DeleteOverride(ctx context.Context, tenantID, reso
 	if err := c.inner.DeleteOverride(ctx, tenantID, resource, locale, key); err != nil {
 		return err
 	}
-	if k, err := i18nGlobalVerKey(); err == nil {
+	if k, err := i18nGlobalVerEpochKey(); err == nil {
 		_ = uow.CacheInvalidateAfterCommit(ctx, c.store, k)
 	}
 	return nil
@@ -105,11 +116,13 @@ func (c *CachedOverrideStore) GetTenantTimezone(ctx context.Context, tenantID st
 	if tid == "" {
 		return c.inner.GetTenantTimezone(ctx, tenantID)
 	}
-	k, err := i18nTenantTZKey(tid)
+	vk, err := i18nTenantTZVerKey(tid)
 	if err != nil {
 		return c.inner.GetTenantTimezone(ctx, tenantID)
 	}
-	entry, err := uow.CacheReadThrough(ctx, c.store, k, c.ttl, func(lctx context.Context) (kcache.Entry[string], error) {
+	entry, err := uow.CacheReadStamped(ctx, c.store, vk, func(ver string) (kcache.Key, error) {
+		return kcache.NewKey("i18n", tid, "tz", "iana", ver)
+	}, c.ttl, c.ttl, func(lctx context.Context) (kcache.Entry[string], error) {
 		tz, found, gerr := c.inner.GetTenantTimezone(lctx, tid)
 		if gerr != nil {
 			return kcache.Entry[string]{}, gerr
@@ -127,10 +140,10 @@ func (c *CachedOverrideStore) SetTenantTimezone(ctx context.Context, tenantID, t
 		return err
 	}
 	var keys []kcache.Key
-	if vk, err := i18nGlobalVerKey(); err == nil {
+	if vk, err := i18nGlobalVerEpochKey(); err == nil {
 		keys = append(keys, vk)
 	}
-	if tk, err := i18nTenantTZKey(strings.TrimSpace(tenantID)); err == nil {
+	if tk, err := i18nTenantTZVerKey(strings.TrimSpace(tenantID)); err == nil {
 		keys = append(keys, tk)
 	}
 	_ = uow.CacheInvalidateAfterCommit(ctx, c.store, keys...)

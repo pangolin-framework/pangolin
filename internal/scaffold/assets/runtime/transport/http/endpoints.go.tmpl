@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/pangolin-framework/pangolin/application"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/identity"
@@ -517,6 +518,7 @@ func (ep *Endpoints) newQueryHandler[Res any](
 func (ep *Endpoints) admit(w http.ResponseWriter, r *http.Request, resolved endpointOptions) (ctx context.Context, cancel context.CancelFunc, cloned *http.Request, fail func(error), ok bool) {
 	cfg := ep.config
 	ctx, cancel = context.WithTimeout(r.Context(), resolved.timeout)
+	ctx = kcache.WithRequestMemo(ctx)
 	cloned = r.Clone(ctx)
 	cloned.Header.Set("X-Request-ID", rand.Text())
 	fail = func(err error) {

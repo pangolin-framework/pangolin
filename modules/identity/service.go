@@ -241,6 +241,11 @@ func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.
 			if tokenHash == "" {
 				tokenHash = sess.TokenHash
 			}
+			if tokenHash == "" && s.cacheActive() {
+				if full, gerr := s.cfg.Store.GetSession(ctx, sess.TenantID, sess.ID); gerr == nil {
+					tokenHash = full.TokenHash
+				}
+			}
 			s.invalidateSession(ctx, sess.TenantID, sess.ID, tokenHash)
 		}
 	}
@@ -297,7 +302,7 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 		return ErrSessionRevoked
 	}
 	now := s.now()
-	sess, err := s.getSessionCached(ctx, claims.TenantID, claims.SessionID)
+	sess, err := s.getSessionCached(ctx, claims.TenantID, claims.Subject, claims.SessionID)
 	if err != nil || sess.AccountID != claims.Subject || sess.Revoked || !sess.ExpiresAt.After(now) {
 		return ErrSessionRevoked
 	}
@@ -833,6 +838,7 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 		return Account{}, err
 	}
 	s.invalidateAccount(ctx, tenantID, accountID)
+	s.invalidateAccountSessions(ctx, tenantID, accountID)
 	if keepSessionID != "" {
 		var keepTokenHash string
 		if s.cacheActive() {
@@ -924,6 +930,7 @@ func (s *Service) DeleteAccount(ctx context.Context, authz policy.Authorizer, ac
 		return err
 	}
 	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
+	s.invalidateAccountSessions(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.deleted", "", b.Principal.ID)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
@@ -974,6 +981,7 @@ func (s *Service) ResetPasswordSystem(ctx context.Context, tenantID, accountID, 
 		return Account{}, err
 	}
 	s.invalidateAccount(ctx, tenantID, accountID)
+	s.invalidateAccountSessions(ctx, tenantID, accountID)
 	s.recordEvent(ctx, tenantID, accountID, "password.reset", "", "")
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
@@ -1050,6 +1058,7 @@ func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, a
 		return Account{}, err
 	}
 	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
+	s.invalidateAccountSessions(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.suspended", "", reason)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")

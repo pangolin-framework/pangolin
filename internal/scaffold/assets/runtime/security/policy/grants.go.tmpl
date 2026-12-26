@@ -307,6 +307,30 @@ func (m *MemoryGrantStore) ListGrants(ctx context.Context, target scope.ScopeRef
 	return out, nil
 }
 
+// ListGrantsForPermission returns target-scope and system grants matching
+// permission in a single lock acquisition, implementing PermissionGrantLister.
+func (m *MemoryGrantStore) ListGrantsForPermission(ctx context.Context, target scope.ScopeRef, permission string) ([]Grant, error) {
+	if ctx == nil || scope.Validate(target) != nil || permission == "" {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []Grant
+	sysScope := scope.ScopeRef{}
+	for _, g := range m.grants {
+		if g.Permission != permission {
+			continue
+		}
+		if g.Scope == target || (g.Scope == sysScope && g.Provider == ProviderSystem && g.ProviderKey == "system") {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
 func mergeUserDecision(current, next Decision) Decision {
 	if current == Deny || next == Deny {
 		return Deny

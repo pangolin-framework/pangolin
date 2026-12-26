@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
@@ -57,6 +58,9 @@ func (a accountAuthSnapshot) toAccount() Account {
 }
 
 // sessionAuthSnapshot omits TokenHash so only metadata lives in external cache.
+// AccSessVer binds the cached session to its account's session epoch so
+// RevokeAllAccountSessions / RevokeOtherSessions invalidate even legacy
+// AccountRevision == 0 sessions immediately in O(1).
 type sessionAuthSnapshot struct {
 	ID              string    `json:"id"`
 	AccountID       string    `json:"account_id"`
@@ -69,9 +73,10 @@ type sessionAuthSnapshot struct {
 	ExpiresAt       time.Time `json:"expires_at"`
 	CreatedAt       time.Time `json:"created_at"`
 	LastSeenAt      time.Time `json:"last_seen_at"`
+	AccSessVer      string    `json:"asv,omitempty"`
 }
 
-func snapshotFromSession(s Session) sessionAuthSnapshot {
+func snapshotFromSession(s Session, accSessVer string) sessionAuthSnapshot {
 	return sessionAuthSnapshot{
 		ID:              s.ID,
 		AccountID:       s.AccountID,
@@ -84,6 +89,7 @@ func snapshotFromSession(s Session) sessionAuthSnapshot {
 		ExpiresAt:       s.ExpiresAt,
 		CreatedAt:       s.CreatedAt,
 		LastSeenAt:      s.LastSeenAt,
+		AccSessVer:      accSessVer,
 	}
 }
 
@@ -103,31 +109,44 @@ func (s sessionAuthSnapshot) toSession() Session {
 	}
 }
 
-func accountCacheKey(tenantID, accountID string) (kcache.Key, error) {
-	return kcache.NewKey("identity", tenantID, "acc", accountID)
+func accountVerKey(tenantID, accountID string) (kcache.Key, error) {
+	return kcache.NewKey("identity", tenantID, "accver", accountID)
 }
 
-func sessionCacheKey(tenantID, sessionID string) (kcache.Key, error) {
-	return kcache.NewKey("identity", tenantID, "sess", sessionID)
+func accountSessionsVerKey(tenantID, accountID string) (kcache.Key, error) {
+	return kcache.NewKey("identity", tenantID, "accsessver", accountID)
 }
 
-func sessionHashCacheKey(tokenHash string) (kcache.Key, error) {
-	return kcache.HostKey("identity", "sesshash", tokenHash)
+func sessionVerKey(tenantID, sessionID string) (kcache.Key, error) {
+	return kcache.NewKey("identity", tenantID, "sessver", sessionID)
+}
+
+func sessionHashVerKey(tokenHash string) (kcache.Key, error) {
+	return kcache.HostKey("identity", "sesshashver", tokenHash)
 }
 
 func (s *Service) cacheActive() bool {
 	return s.cfg.Cache != nil && kcache.BackendOf(s.cfg.Cache) != "nop"
 }
 
+func (s *Service) identityEpochTTL() time.Duration {
+	if s.cfg.CacheTTL*4 > 5*time.Minute {
+		return s.cfg.CacheTTL * 4
+	}
+	return 5 * time.Minute
+}
+
 func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID string) (Account, error) {
 	if !s.cacheActive() {
 		return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 	}
-	k, err := accountCacheKey(tenantID, accountID)
+	vk, err := accountVerKey(tenantID, accountID)
 	if err != nil {
 		return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 	}
-	entry, err := uow.CacheReadThrough(ctx, s.cfg.Cache, k, s.cfg.CacheTTL, func(lctx context.Context) (kcache.Entry[accountAuthSnapshot], error) {
+	entry, err := uow.CacheReadStamped(ctx, s.cfg.Cache, vk, func(ver string) (kcache.Key, error) {
+		return kcache.NewKey("identity", tenantID, "acc", accountID, ver)
+	}, s.cfg.CacheTTL, s.cfg.CacheTTL, func(lctx context.Context) (kcache.Entry[accountAuthSnapshot], error) {
 		acc, gerr := s.cfg.Store.GetAccount(lctx, tenantID, accountID)
 		if errors.Is(gerr, ErrNotFound) {
 			return kcache.Entry[accountAuthSnapshot]{Found: false}, nil
@@ -146,65 +165,141 @@ func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID stri
 	return entry.Value.toAccount(), nil
 }
 
-func (s *Service) getSessionCached(ctx context.Context, tenantID, sessionID string) (Session, error) {
+func (s *Service) readSessionStamped(
+	ctx context.Context,
+	verKey kcache.Key,
+	dataKey func(ver string) (kcache.Key, error),
+	knownAccountID string,
+	load func(context.Context) (Session, error),
+) (Session, error) {
+	if !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
+		return load(ctx)
+	}
+	epochTTL := s.identityEpochTTL()
+	ver, err := kcache.LoadEpoch(ctx, s.cfg.Cache, verKey, epochTTL)
+	if err != nil || ver == "" {
+		return load(ctx)
+	}
+	var preAccSessVer string
+	if knownAccountID != "" {
+		if asvk, aerr := accountSessionsVerKey(verKey.Partition, knownAccountID); aerr == nil {
+			if av, averr := kcache.LoadEpoch(ctx, s.cfg.Cache, asvk, epochTTL); averr == nil {
+				preAccSessVer = av
+			}
+		}
+	}
+	dk, err := dataKey(ver)
+	if err != nil {
+		return load(ctx)
+	}
+	typed, err := kcache.NewTyped[kcache.Entry[sessionAuthSnapshot]](s.cfg.Cache)
+	if err != nil {
+		return load(ctx)
+	}
+	if entry, hit, gerr := typed.Get(ctx, dk); gerr == nil && hit {
+		if !entry.Found {
+			return Session{}, ErrNotFound
+		}
+		snap := entry.Value
+		if snap.AccSessVer != "" && snap.TenantID != "" && snap.AccountID != "" {
+			if asvk, aerr := accountSessionsVerKey(snap.TenantID, snap.AccountID); aerr == nil {
+				if raw, rhit, rerr := s.cfg.Cache.Get(ctx, asvk); rerr == nil && rhit && string(raw) == snap.AccSessVer {
+					return snap.toSession(), nil
+				}
+			}
+		}
+	} else if gerr != nil {
+		slog.WarnContext(ctx, "identity session cache read degraded", "error", gerr)
+	}
+
+	sess, lerr := load(ctx)
+	if errors.Is(lerr, ErrNotFound) {
+		_ = typed.Set(ctx, dk, kcache.Entry[sessionAuthSnapshot]{Found: false}, s.cfg.CacheTTL)
+		return Session{}, ErrNotFound
+	}
+	if lerr != nil {
+		return Session{}, lerr
+	}
+
+	// Seqlock: verify account session epoch was known before DB read (or confirm
+	// after seeding it) and verify both stamps still match before caching.
+	accSessVer := preAccSessVer
+	asvk, aerr := accountSessionsVerKey(sess.TenantID, sess.AccountID)
+	if aerr != nil {
+		return sess, nil
+	}
+	if knownAccountID == "" || knownAccountID != sess.AccountID || accSessVer == "" {
+		seeded, serr := kcache.LoadEpoch(ctx, s.cfg.Cache, asvk, epochTTL)
+		if serr != nil || seeded == "" {
+			return sess, nil
+		}
+		accSessVer = seeded
+		// Re-read authoritative session once to guarantee the loaded row isn't
+		// older than the freshly seeded epoch.
+		confirm, cerr := s.cfg.Store.GetSession(ctx, sess.TenantID, sess.ID)
+		if cerr != nil {
+			if errors.Is(cerr, ErrNotFound) {
+				return Session{}, ErrNotFound
+			}
+			return sess, nil
+		}
+		if sess.TokenHash != "" && confirm.TokenHash != sess.TokenHash {
+			return sess, nil
+		}
+		sess = confirm
+	}
+	check, merr := s.cfg.Cache.GetMany(ctx, []kcache.Key{verKey, asvk})
+	if merr != nil || string(check[verKey]) != ver || string(check[asvk]) != accSessVer {
+		return sess, nil
+	}
+	_ = typed.Set(ctx, dk, kcache.Entry[sessionAuthSnapshot]{Found: true, Value: snapshotFromSession(sess, accSessVer)}, s.cfg.CacheTTL)
+	return sess, nil
+}
+
+func (s *Service) getSessionCached(ctx context.Context, tenantID, accountID, sessionID string) (Session, error) {
 	if !s.cacheActive() {
 		return s.cfg.Store.GetSession(ctx, tenantID, sessionID)
 	}
-	k, err := sessionCacheKey(tenantID, sessionID)
+	vk, err := sessionVerKey(tenantID, sessionID)
 	if err != nil {
 		return s.cfg.Store.GetSession(ctx, tenantID, sessionID)
 	}
-	entry, err := uow.CacheReadThrough(ctx, s.cfg.Cache, k, s.cfg.CacheTTL, func(lctx context.Context) (kcache.Entry[sessionAuthSnapshot], error) {
-		sess, gerr := s.cfg.Store.GetSession(lctx, tenantID, sessionID)
-		if errors.Is(gerr, ErrNotFound) {
-			return kcache.Entry[sessionAuthSnapshot]{Found: false}, nil
-		}
-		if gerr != nil {
-			return kcache.Entry[sessionAuthSnapshot]{}, gerr
-		}
-		return kcache.Entry[sessionAuthSnapshot]{Found: true, Value: snapshotFromSession(sess)}, nil
+	return s.readSessionStamped(ctx, vk, func(ver string) (kcache.Key, error) {
+		return kcache.NewKey("identity", tenantID, "sess", sessionID, ver)
+	}, accountID, func(lctx context.Context) (Session, error) {
+		return s.cfg.Store.GetSession(lctx, tenantID, sessionID)
 	})
-	if err != nil {
-		return Session{}, err
-	}
-	if !entry.Found {
-		return Session{}, ErrNotFound
-	}
-	return entry.Value.toSession(), nil
 }
 
 func (s *Service) getSessionByHashCached(ctx context.Context, tokenHash string) (Session, error) {
 	if !s.cacheActive() {
 		return s.cfg.Store.GetSessionByTokenHash(ctx, tokenHash)
 	}
-	k, err := sessionHashCacheKey(tokenHash)
+	vk, err := sessionHashVerKey(tokenHash)
 	if err != nil {
 		return s.cfg.Store.GetSessionByTokenHash(ctx, tokenHash)
 	}
-	entry, err := uow.CacheReadThrough(ctx, s.cfg.Cache, k, s.cfg.CacheTTL, func(lctx context.Context) (kcache.Entry[sessionAuthSnapshot], error) {
-		sess, gerr := s.cfg.Store.GetSessionByTokenHash(lctx, tokenHash)
-		if errors.Is(gerr, ErrNotFound) {
-			return kcache.Entry[sessionAuthSnapshot]{Found: false}, nil
-		}
-		if gerr != nil {
-			return kcache.Entry[sessionAuthSnapshot]{}, gerr
-		}
-		return kcache.Entry[sessionAuthSnapshot]{Found: true, Value: snapshotFromSession(sess)}, nil
+	return s.readSessionStamped(ctx, vk, func(ver string) (kcache.Key, error) {
+		return kcache.HostKey("identity", "sesshash", tokenHash, ver)
+	}, "", func(lctx context.Context) (Session, error) {
+		return s.cfg.Store.GetSessionByTokenHash(lctx, tokenHash)
 	})
-	if err != nil {
-		return Session{}, err
-	}
-	if !entry.Found {
-		return Session{}, ErrNotFound
-	}
-	return entry.Value.toSession(), nil
 }
 
 func (s *Service) invalidateAccount(ctx context.Context, tenantID, accountID string) {
 	if !s.cacheActive() {
 		return
 	}
-	if k, err := accountCacheKey(tenantID, accountID); err == nil {
+	if k, err := accountVerKey(tenantID, accountID); err == nil {
+		_ = uow.CacheInvalidateAfterCommit(ctx, s.cfg.Cache, k)
+	}
+}
+
+func (s *Service) invalidateAccountSessions(ctx context.Context, tenantID, accountID string) {
+	if !s.cacheActive() {
+		return
+	}
+	if k, err := accountSessionsVerKey(tenantID, accountID); err == nil {
 		_ = uow.CacheInvalidateAfterCommit(ctx, s.cfg.Cache, k)
 	}
 }
@@ -215,12 +310,12 @@ func (s *Service) invalidateSession(ctx context.Context, tenantID, sessionID, to
 	}
 	var keys []kcache.Key
 	if sessionID != "" {
-		if k, err := sessionCacheKey(tenantID, sessionID); err == nil {
+		if k, err := sessionVerKey(tenantID, sessionID); err == nil {
 			keys = append(keys, k)
 		}
 	}
 	if tokenHash != "" {
-		if k, err := sessionHashCacheKey(tokenHash); err == nil {
+		if k, err := sessionHashVerKey(tokenHash); err == nil {
 			keys = append(keys, k)
 		}
 	}

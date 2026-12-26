@@ -4,9 +4,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/pangolin-framework/pangolin/kernel/di"
 	"strings"
+
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	"github.com/pangolin-framework/pangolin/kernel/di"
 )
+
+var freshAuthorityVar = ambient.New[bool]()
+
+// WithFreshAuthority marks ctx so ScopeProviders bypass cross-request admission
+// caches (unless explicitly opted in via AllowCrossRequestAdmitCache) while
+// preserving per-request memoization.
+func WithFreshAuthority(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return freshAuthorityVar.With(ctx, true)
+}
+
+// RequiresFreshAuthority reports whether ctx demands fresh authority resolution
+// (for example, inside Registry.Admit for a new top-level UOW).
+func RequiresFreshAuthority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := freshAuthorityVar.Current(ctx)
+	return ok && v
+}
 
 // RegistryKey is the explicit singleton capability used by Runtime at startup.
 var RegistryKey = di.NewKey[*Registry]("security.scope.registry")
@@ -129,14 +153,15 @@ func (r *Registry) Admit(ctx context.Context, b ScopeBinding) (ScopeBinding, err
 		current ScopeBinding
 		err     error
 	)
+	admitCtx := WithFreshAuthority(ctx)
 	if b.Principal.Kind == PrincipalAnonymous {
 		asp, isAnon := p.(AnonymousScopeProvider)
 		if !isAnon || b.Principal.ID != PrincipalAnonymous {
 			return ScopeBinding{}, ErrDenied
 		}
-		current, err = asp.ResolveAnonymous(ctx, b.Ref)
+		current, err = asp.ResolveAnonymous(admitCtx, b.Ref)
 	} else {
-		current, err = p.Resolve(ctx, b.Principal, b.Ref)
+		current, err = p.Resolve(admitCtx, b.Principal, b.Ref)
 	}
 	if err != nil {
 		return ScopeBinding{}, err
