@@ -617,15 +617,15 @@ func (s *Service) AddSigner(ctx context.Context, requestID string, assignee scop
 		State:      "pending",
 		CreatedAt:  now,
 	}
-	if err := s.store.InsertTask(ctx, t); err != nil {
-		return Task{}, err
-	}
 	if req.QuorumMode == QuorumAll {
 		if srs, ok := s.store.(StageRoundStore); ok {
 			if err := srs.UpdateRequestQuorum(ctx, req.ID, activeCount+1, req.Version, now); err != nil {
 				return Task{}, err
 			}
 		}
+	}
+	if err := s.store.InsertTask(ctx, t); err != nil {
+		return Task{}, err
 	}
 	if s.hasAudit {
 		rec := s.auditRec
@@ -676,6 +676,9 @@ func (s *Service) Reassign(ctx context.Context, taskID string, newAssignee scope
 	if req.Status != "pending" {
 		return Task{}, ErrConflict
 	}
+	if task.Stage != req.CurrentStage || (req.CurrentStageRound > 0 && task.StageRound > 0 && task.StageRound != req.CurrentStageRound) {
+		return Task{}, ErrConflict
+	}
 	if b.Principal != task.Assignee {
 		active, err := s.store.ListActiveDelegations(ctx, s.now())
 		if err != nil {
@@ -687,6 +690,15 @@ func (s *Service) Reassign(ctx context.Context, taskID string, newAssignee scope
 	}
 	if b.Principal.ID == req.Maker.ID || task.Assignee.ID == req.Maker.ID || newAssignee.ID == req.Maker.ID {
 		return Task{}, ErrSelfApproval
+	}
+	currentTasks, err := s.listCurrentRoundTasks(ctx, req)
+	if err != nil {
+		return Task{}, err
+	}
+	for _, st := range currentTasks {
+		if st.ID != task.ID && st.State != "cancelled" && st.Assignee.ID == newAssignee.ID {
+			return Task{}, ErrConflict
+		}
 	}
 	if err := ts.ReassignTask(ctx, task.ID, newAssignee, comment); err != nil {
 		return Task{}, err
@@ -783,14 +795,14 @@ func (s *Service) ReturnToStage(ctx context.Context, taskID, targetStage string,
 		}
 	}
 	now := s.now()
-	if err := s.store.CancelPendingTasks(ctx, req.ID, task.Stage, now); err != nil {
-		return Request{}, nil, err
-	}
 	if srs, ok := s.store.(StageRoundStore); ok {
 		if err := srs.UpdateRequestStageRound(ctx, req.ID, targetStage, nextRound, nextQuorum, req.Version, now); err != nil {
 			return Request{}, nil, err
 		}
 	} else if err := ts.UpdateRequestStage(ctx, req.ID, targetStage, req.Version, now); err != nil {
+		return Request{}, nil, err
+	}
+	if err := s.store.CancelPendingTasks(ctx, req.ID, task.Stage, now); err != nil {
 		return Request{}, nil, err
 	}
 	req.CurrentStage = targetStage

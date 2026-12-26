@@ -572,11 +572,14 @@ func (s *CronScheduler) Tick(ctx context.Context) (TickReport, error) {
 					rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: terr})
 					continue
 				}
-				if len(triggers) > 0 {
-					for _, trig := range triggers {
-						s.dispatchPendingManualTrigger(ctx, scopedCtrl, cs, trig, now, &rep)
+				hasGlobalTrigger := false
+				for _, trig := range triggers {
+					if trig.IsGlobal {
+						hasGlobalTrigger = true
 					}
-				} else if hasCtrl && ctrl.ManualTriggerAt != nil {
+					s.dispatchPendingManualTrigger(ctx, scopedCtrl, cs, trig, now, &rep)
+				}
+				if !hasGlobalTrigger && hasCtrl && ctrl.ManualTriggerAt != nil {
 					// Defense-in-depth fallback for pre-4960013 manual_trigger_at markers.
 					s.dispatchManual(ctx, ctrlStore, cs, *ctrl.ManualTriggerAt, now, &rep)
 				}

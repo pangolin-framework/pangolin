@@ -262,7 +262,7 @@ func (s *Store) ReserveUpload(ctx context.Context, e fm.Entry, res fm.Reservatio
 			return fm.ErrQuotaExceeded
 		}
 	}
-	if res.ReservedBytes > math.MaxInt64-reserved {
+	if res.ReservedBytes > math.MaxInt64-committed {
 		return fm.ErrInvalid
 	}
 	updQuota := fmt.Sprintf("UPDATE %s SET reserved_bytes = reserved_bytes + %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s",
@@ -311,6 +311,9 @@ func (s *Store) FinalizeUpload(ctx context.Context, entryID, resID string, sizeB
 	entry, found, err := s.GetEntry(ctx, entryID)
 	if err != nil || !found {
 		return fm.Entry{}, "", fm.ErrNotFound
+	}
+	if err := s.verifyParentDir(ctx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, entry.ParentID); err != nil {
+		return fm.Entry{}, "", err
 	}
 	finalName := entry.Name
 	oldKey := ""
@@ -420,7 +423,7 @@ func (s *Store) MoveEntry(ctx context.Context, id, newParentID, newName string, 
 		return fm.Entry{}, err
 	}
 	entry, found, err := s.GetEntry(ctx, id)
-	if err != nil || !found || entry.DeletedAt != nil {
+	if err != nil || !found || entry.DeletedAt != nil || entry.State != fm.StateReady {
 		return fm.Entry{}, fm.ErrNotFound
 	}
 	// Prevent moving a directory into itself or any of its descendants.
@@ -474,7 +477,7 @@ func (s *Store) SoftDeleteSubtree(ctx context.Context, rootID string, batchAt ti
 		return 0, err
 	}
 	root, found, err := s.GetEntry(ctx, rootID)
-	if err != nil || !found || root.DeletedAt != nil {
+	if err != nil || !found || root.DeletedAt != nil || root.State != fm.StateReady {
 		return 0, fm.ErrNotFound
 	}
 	ids := []string{rootID}
@@ -561,6 +564,17 @@ func (s *Store) RestoreBatch(ctx context.Context, batchAt, now time.Time) (int64
 	items, err := s.queryEntries(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, batchTS)
 	if err != nil {
 		return 0, err
+	}
+	inBatch := make(map[string]bool, len(items))
+	for _, e := range items {
+		inBatch[e.ID] = true
+	}
+	for _, e := range items {
+		if e.ParentID != "" && !inBatch[e.ParentID] {
+			if err := s.verifyParentDir(ctx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, e.ParentID); err != nil {
+				return 0, err
+			}
+		}
 	}
 	ex, err := dbport.Current(ctx)
 	if err != nil {

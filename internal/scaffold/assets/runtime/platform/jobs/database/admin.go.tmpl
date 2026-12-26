@@ -317,11 +317,23 @@ func (s *CronStore) ConsumeManualTriggerByID(ctx context.Context, triggerID stri
 			return false, err
 		}
 		if rem == 0 {
+			var rawMax any
+			maxQ := fmt.Sprintf("SELECT MAX(requested_at) FROM %s WHERE schedule_name = %s AND is_global = %s AND consumed_at IS NOT NULL",
+				s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2))
+			if err := tx.QueryRowContext(ctx, maxQ, schedName, true).Scan(&rawMax); err != nil {
+				return false, err
+			}
+			clearUpTo := reqAt.UTC()
+			if rawMax != nil {
+				if maxTS, err := dbport.ParseTimestamp(rawMax); err == nil && maxTS.After(clearUpTo) {
+					clearUpTo = maxTS.UTC()
+				}
+			}
 			clrQ := fmt.Sprintf(
 				"UPDATE %s SET manual_trigger_at = NULL WHERE schedule_name = %s AND manual_trigger_at IS NOT NULL AND manual_trigger_at <= %s",
 				s.controlsTable(), d.Placeholder(1), d.Placeholder(2),
 			)
-			if _, err := tx.ExecContext(ctx, clrQ, schedName, dbport.TimestampParam(d, reqAt.UTC())); err != nil {
+			if _, err := tx.ExecContext(ctx, clrQ, schedName, dbport.TimestampParam(d, clearUpTo)); err != nil {
 				return false, err
 			}
 		}
