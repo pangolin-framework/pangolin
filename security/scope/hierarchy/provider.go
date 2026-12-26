@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/scopecatalog"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -108,6 +109,11 @@ type ProviderConfig struct {
 	AllowAnonymousPermission func(permission string) bool
 	// SigningKey optionally pins the HMAC signing key (32 bytes); random per instance when zero.
 	SigningKey [32]byte
+	// Cache optionally injects a shared kernel/cache.Store for O(1) version-stamped
+	// snapshots and parent links (default Nop).
+	Cache kcache.Store
+	// CacheTTL sets the TTL for cached entries (default 30s).
+	CacheTTL time.Duration
 }
 
 type ancestorStamp struct {
@@ -177,6 +183,10 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 		cfg.RobotRole = DefaultRobotRole
 	}
 	cfg.Parents = slices.Clone(cfg.Parents)
+	cfg.Cache = kcache.Effective(cfg.Cache)
+	if cfg.CacheTTL <= 0 {
+		cfg.CacheTTL = defaultHierarchyCacheTTL
+	}
 	key := cfg.SigningKey
 	if key == ([32]byte{}) {
 		if _, err := rand.Read(key[:]); err != nil {
@@ -491,6 +501,12 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 	}
 
 	var snap Snapshot
+	var snapCacheKey kcache.Key
+	if cached, ck, hit := p.readCachedSnapshot(ctx, principal, ref, anonymous); hit {
+		return cached, nil
+	} else {
+		snapCacheKey = ck
+	}
 	err := p.withQueryer(ctx, ref.TenantID, func(q Queryer) error {
 		catRec, err := p.readCatalogRecord(ctx, q, ref)
 		if err != nil {
@@ -599,6 +615,7 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 	if err != nil {
 		return Snapshot{}, err
 	}
+	p.storeCachedSnapshot(ctx, principal, ref, anonymous, snapCacheKey, snap)
 	return snap, nil
 }
 
@@ -626,6 +643,10 @@ func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.P
 	if p == nil || ctx == nil || scope.Validate(b.Ref) != nil || b.Ref.Kind != p.cfg.Kind {
 		return nil, scope.ErrDenied
 	}
+	cachedLinks, parentCacheKey, hit := p.readCachedParents(ctx, b)
+	if hit {
+		return cachedLinks, nil
+	}
 	var links []scope.ParentLink
 	err := p.withQueryer(ctx, b.Ref.TenantID, func(q Queryer) error {
 		node, err := p.cfg.LoadNode(ctx, q, b.Ref, b.Principal)
@@ -641,6 +662,7 @@ func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.P
 	if err != nil {
 		return nil, err
 	}
+	p.storeCachedParents(ctx, b, parentCacheKey, links)
 	return links, nil
 }
 
