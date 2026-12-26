@@ -13,6 +13,30 @@ import TabItem from '@theme/TabItem';
 
 ---
 
+## 從 `v0.10.0` 升級至 `v0.11.0-dev`（預覽：企業合規、業務協作與維運控制面）
+
+:::tip[New in v0.11.0-dev]
+`v0.11.0-dev` 建構於 `v0.10.0` 之上，交付可自訂／宣告式權限階層（`security/scope/hierarchy`、`persistence/scopecatalog`、`--preset scope`）、PII 欄位加密與稽核差異（`security/pii`、`platform/audit`）、物件中繼資料／評論／編輯鎖、郵件與站內通知、檔案管理與表格匯出入（`platform/tabular` + 隔離子模組 `platform/tabular/excel`）、審批與動態工作流，以及 Host 控制面與 Events／Jobs HTTP 配接層。**根 `go.mod` 零新增第三方依賴、零修改歷史遷移檔。**
+:::
+
+1. **選配新增子模組**：`.xlsx` 串流讀寫隔離於獨立子模組 `platform/tabular/excel`（唯一引入 `excelize/v2` 之套件），僅需 Excel 功能的專案才需安裝。
+2. **附加型遷移（`4960001`–`4960012`，僅套用啟用模組）**：
+   - `4960001_scope_authority_open_catalog.sql`（`persistence/scopecatalog`，僅 PostgreSQL）
+   - `4960002_aiworkspace_ancestry_rls.sql`（`modules/aiworkspace/database`，僅 PostgreSQL）
+   - `4960003_declarative_scopes.sql`（`security/scope/hierarchy/database`，三庫）
+   - `4960004_objectmetadata.sql`（`modules/objectmetadata/database`，三庫）
+   - `4960005_objectlocking.sql`（`modules/objectlocking/database`，三庫）
+   - `4960006_sharelink_v2.sql`（`modules/sharelink/database`，三庫）
+   - `4960007_notification.sql`（`modules/notification/database`，三庫）
+   - `4960008_filemanagement.sql`（`modules/filemanagement/database`，三庫）
+   - `4960009_workflow_dynamic.sql`（`modules/workflow/database`，三庫）
+   - `4960010_approval.sql`（`modules/approval/database`，三庫）
+   - `4960011_tenantmanagement.sql`（`modules/tenantmanagement/database`，三庫）
+   - `4960012_jobs_cron_control.sql`（`platform/jobs/database`，三庫）
+3. **新增可選 HTTP 控制面與中介層**：`modules/tenantmanagement/http`（強制 `Host-only`）、`events/http`（死信檢視／重送與 trace 驗證）、`platform/jobs/http`（UOW 內取消／重送與 Cron 控制），以及 `modules/sharelink/http` 短碼端點與 `SuspendMiddleware()`。
+
+---
+
 ## 從 `v0.9.2` 升級至 `v0.10.0`（AI 鐵籠、Scope DAG SPI、PG RLS 雙態、`pangolintest` 與網路邊界）
 
 :::tip[New in v0.10.0]

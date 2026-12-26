@@ -24,7 +24,10 @@ const (
 	DefaultMaxBatch   = 100
 )
 
-var dottedNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$`)
+var (
+	dottedNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$`)
+	sqlIdentRe   = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.]*$`)
+)
 
 var (
 	ErrInvalid      = metaErr{code: "OBJECTMETADATA_INVALID", status: http.StatusBadRequest}
@@ -261,7 +264,7 @@ func ExistsSubquery(d dbport.Dialect, owner scope.ScopeRef, objectType, objectID
 	if !ValidDottedName(objectType) || !ValidDottedName(namespace) || !ValidDottedName(key) {
 		return "", nil, ErrInvalid
 	}
-	if strings.TrimSpace(objectIDExpr) == "" || startArgIndex < 1 {
+	if !sqlIdentRe.MatchString(objectIDExpr) || len(value) > MaxValueLength || startArgIndex < 1 {
 		return "", nil, ErrInvalid
 	}
 	de := d.Effective()
