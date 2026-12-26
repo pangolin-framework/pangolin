@@ -109,3 +109,69 @@ func TestCachedAuthorityMemoNegativeAndNoUnavailableCache(t *testing.T) {
 		t.Fatalf("ErrAuthorityUnavailable must never be cached, got %d calls", inner.calls.Load())
 	}
 }
+
+type barrierAuthority struct {
+	entered chan struct{}
+	release chan struct{}
+	first   atomic.Bool
+	rev     atomic.Value
+}
+
+func (b *barrierAuthority) Check(context.Context, scope.PrincipalRef, string) (string, error) {
+	if b.first.CompareAndSwap(false, true) {
+		close(b.entered)
+		<-b.release
+		return "rev-stale", nil
+	}
+	v, _ := b.rev.Load().(string)
+	return v, nil
+}
+
+func TestCachedAuthoritySlowReaderBarrier(t *testing.T) {
+	clk := clock.NewSentinelFake()
+	store, err := kcache.NewMemory(32, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ba := &barrierAuthority{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	ba.rev.Store("rev-fresh")
+	auth, err := tenancy.NewCachedAuthority(ba, store, tenancy.WithAuthorityClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := scope.PrincipalRef{Kind: "user", ID: "alice"}
+
+	done := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		rev, cerr := auth.Check(t.Context(), p, "t1")
+		done <- rev
+		errCh <- cerr
+	}()
+
+	<-ba.entered
+	// Concurrent revocation deletes memver while the slow reader is still in DB.
+	if err := tenancy.InvalidateTenantMembership(t.Context(), store, "t1", p); err != nil {
+		t.Fatal(err)
+	}
+	close(ba.release)
+
+	gotRev := <-done
+	if err := <-errCh; err != nil {
+		t.Fatalf("slow reader returned unexpected error: %v", err)
+	}
+	if gotRev != "rev-stale" {
+		t.Fatalf("unexpected first read result: %q", gotRev)
+	}
+	// Next read MUST NOT see "rev-stale" under the new version stamp.
+	nextRev, err := auth.Check(t.Context(), p, "t1")
+	if err != nil {
+		t.Fatalf("follow-up Check failed: %v", err)
+	}
+	if nextRev != "rev-fresh" {
+		t.Fatalf("slow reader poisoned cache with %q, want rev-fresh", nextRev)
+	}
+}

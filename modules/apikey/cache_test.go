@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -328,5 +329,154 @@ func TestAPIKeyCacheRotateAuthorizerRevalidateAndNegative(t *testing.T) {
 	}
 	if _, err := badSvc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: "pgk_missing_0000000000000000"}); !errors.Is(err, secid.ErrUnauthenticated) {
 		t.Fatal("expected unauthenticated fallback on negative cache outage")
+	}
+}
+
+type barrierAPIKeyRepo struct {
+	*spyKeyRepo
+	entered chan struct{}
+	release chan struct{}
+	pause   atomic.Bool
+}
+
+func (b *barrierAPIKeyRepo) FindBySecretHash(ctx context.Context, h string) (apikey.APIKey, error) {
+	k, err := b.spyKeyRepo.FindBySecretHash(ctx, h)
+	if b.pause.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+	}
+	return k, err
+}
+
+func TestAPIKeySlowReaderBarrierAndConcurrentRotateRevoke(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "apikey-barrier.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := res.Pool().Close(); cerr != nil {
+			t.Errorf("close sqlite: %v", cerr)
+		}
+	}()
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"apikey": apikeydb.MigrationsFor(dialect.Engine),
+	}), 4500001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "apikey", Directory: "apikey"}}); err != nil {
+		t.Fatal(err)
+	}
+	dbStore, err := apikeydb.NewStore(res.Pool(), dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &spyKeyRepo{Store: dbStore}
+	repo := &barrierAPIKeyRepo{
+		spyKeyRepo: spy,
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	cacheStore, err := kcache.NewMemory(128, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := apikey.NewService(apikey.Config{
+		Store:       repo,
+		Clock:       clk,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Cache:       cacheStore,
+		CacheTTL:    time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin"}, "t1", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{Name: "bar", Permissions: []string{"doc.read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}
+
+	// Slow-reader barrier: reader loads valid key, pauses while Revoke commits, and must NOT poison hash cache.
+	repo.pause.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, verr := svc.Verify(ctx, cred)
+		errCh <- verr
+	}()
+	<-repo.entered
+	if err := svc.Revoke(admCtx, allowAuthz{}, issued.Key.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(repo.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("in-flight Verify before revoke commit failed unexpectedly: %v", err)
+	}
+	if _, err := svc.Verify(ctx, cred); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("slow reader poisoned hash cache after Revoke: got %v", err)
+	}
+
+	// Barrier-synchronized concurrent Rotate + Revoke + Verify: after all finish, key must fail Verify.
+	issued2, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{Name: "conc", Permissions: []string{"doc.read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred2 := secid.Credential{Kind: secid.APIKeyKind, Value: issued2.Secret}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var rotatedSecret atomic.Value
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		rot, rerr := svc.Rotate(admCtx, allowAuthz{}, issued2.Key.ID, time.Minute)
+		if rerr == nil {
+			rotatedSecret.Store(rot.Secret)
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if rerr := svc.Revoke(admCtx, allowAuthz{}, issued2.Key.ID); rerr != nil {
+			t.Errorf("concurrent Revoke: %v", rerr)
+		}
+	}()
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 10 {
+				_, verr := svc.Verify(ctx, cred2)
+				if verr != nil && !errors.Is(verr, secid.ErrUnauthenticated) {
+					t.Errorf("unexpected Verify error: %v", verr)
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if _, err := svc.Verify(ctx, cred2); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("revoked original secret must fail Verify after concurrent Rotate+Revoke: %v", err)
+	}
+	if s, ok := rotatedSecret.Load().(string); ok && s != "" {
+		if _, err := svc.Verify(ctx, secid.Credential{Kind: secid.APIKeyKind, Value: s}); !errors.Is(err, secid.ErrUnauthenticated) {
+			t.Fatalf("revoked rotated secret must fail Verify after concurrent Rotate+Revoke: %v", err)
+		}
 	}
 }

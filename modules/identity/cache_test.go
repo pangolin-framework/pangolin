@@ -3,6 +3,8 @@ package identity_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -428,5 +430,211 @@ func TestMFAChallengeValidateHashAndImportIdentifiers(t *testing.T) {
 	}
 	if _, _, _, err := identity.ImportIdentifiers(baseStore, "bad", "alice", false); err == nil {
 		t.Fatal("ImportIdentifiers invalid email should fail")
+	}
+}
+
+type barrierIdentityStore struct {
+	*spyIdentityStore
+	entered     chan struct{}
+	release     chan struct{}
+	pauseGetAcc atomic.Bool
+	forceRev0   atomic.Bool
+}
+
+func (b *barrierIdentityStore) GetAccount(ctx context.Context, tid, aid string) (identity.Account, error) {
+	acc, err := b.spyIdentityStore.GetAccount(ctx, tid, aid)
+	if b.pauseGetAcc.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+	}
+	return acc, err
+}
+
+func (b *barrierIdentityStore) GetSession(ctx context.Context, tid, sid string) (identity.Session, error) {
+	sess, err := b.spyIdentityStore.GetSession(ctx, tid, sid)
+	if err == nil && b.forceRev0.Load() {
+		sess.AccountRevision = 0
+	}
+	return sess, err
+}
+
+func (b *barrierIdentityStore) GetSessionByTokenHash(ctx context.Context, h string) (identity.Session, error) {
+	sess, err := b.spyIdentityStore.GetSessionByTokenHash(ctx, h)
+	if err == nil && b.forceRev0.Load() {
+		sess.AccountRevision = 0
+	}
+	return sess, err
+}
+
+func TestIdentitySlowReaderBarrierMaybeTouchAndLegacyRevision(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	baseStore := identity.NewMemoryStore()
+	spy := &spyIdentityStore{Store: baseStore}
+	bs := &barrierIdentityStore{
+		spyIdentityStore: spy,
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	memRing, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(memRing, keyring.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519); err != nil {
+		t.Fatal(err)
+	}
+	cacheStore, err := kcache.NewMemory(128, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := identity.NewService(identity.Config{
+		Store:                bs,
+		KeyRing:              kr,
+		Issuer:               "https://issuer.test",
+		Audience:             "api",
+		Clock:                clk,
+		Cache:                cacheStore,
+		CacheTTL:             time.Minute,
+		SessionTouchInterval: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := svc.Register(ctx, identity.RegisterRequest{
+		TenantID: "t1",
+		Email:    "barrier@example.com",
+		Password: "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := svc.Login(ctx, identity.LoginRequest{
+		TenantID:   "t1",
+		Identifier: "barrier@example.com",
+		Password:   "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Slow-reader barrier: pause inside GetAccount while SuspendAccount commits.
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "t1", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs.pauseGetAcc.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, verr := svc.VerifySession(ctx, tok.SessionToken)
+		errCh <- verr
+	}()
+	<-bs.entered
+	if _, err := svc.SuspendAccount(admCtx, allowAll{}, acc.ID, "compromised"); err != nil {
+		t.Fatal(err)
+	}
+	close(bs.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("in-flight read before commit unexpectedly failed: %v", err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok.SessionToken); err == nil {
+		t.Fatal("slow reader poisoned acc cache after SuspendAccount")
+	}
+
+	// Reactivate account and test maybeTouchSession evicting sesshashver.
+	if _, err := svc.ActivateAccount(admCtx, allowAll{}, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	tok2, err := svc.Login(ctx, identity.LoginRequest{
+		TenantID:   "t1",
+		Identifier: "barrier@example.com",
+		Password:   "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok2.SessionToken); err != nil {
+		t.Fatal(err)
+	}
+	// Advance past SessionTouchInterval so JWT check triggers maybeTouchSession (with empty tokenHash arg).
+	clk.Advance(31 * time.Second)
+	verifier := svc.AccessTokenVerifier()
+	if _, err := verifier.Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: tok2.AccessToken}); err != nil {
+		t.Fatalf("JWT verify triggering maybeTouchSession failed: %v", err)
+	}
+	shBefore := spy.sessHashReads.Load()
+	sessAfter, _, err := svc.VerifySession(ctx, tok2.SessionToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spy.sessHashReads.Load() != shBefore+1 {
+		t.Fatalf("expected maybeTouchSession to evict sesshashver so VerifySession reloads DB: %d->%d", shBefore, spy.sessHashReads.Load())
+	}
+	if !sessAfter.LastSeenAt.Equal(clk.Now().UTC()) {
+		t.Fatalf("expected updated LastSeenAt %v, got %v", clk.Now().UTC(), sessAfter.LastSeenAt)
+	}
+
+	// 2. Legacy AccountRevision == 0 sessions must be rejected immediately via accsessver
+	// after ResetPasswordSystem, ChangePassword, and DeleteAccount.
+	// MemoryStore coerces <=0 to 1 on insert, so bs.forceRev0 returns AccountRevision == 0
+	// on reads to faithfully simulate a pre-revision legacy row.
+	bs.forceRev0.Store(true)
+	hashToken := func(raw string) string {
+		sum := sha256.Sum256([]byte(raw))
+		return hex.EncodeToString(sum[:])
+	}
+	seedLegacy := func(id, raw string) {
+		if err := baseStore.CreateSession(ctx, identity.Session{
+			ID:              id,
+			TenantID:        "t1",
+			AccountID:       acc.ID,
+			TokenHash:       hashToken(raw),
+			AccountRevision: 0,
+			ExpiresAt:       clk.Now().Add(time.Hour),
+			CreatedAt:       clk.Now(),
+			LastSeenAt:      clk.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.VerifySession(ctx, raw); err != nil {
+			t.Fatalf("seed legacy session %s VerifySession: %v", id, err)
+		}
+	}
+
+	const rawLegacyReset = "pgs_legacy_rev0_reset"
+	seedLegacy("sess-legacy-reset", rawLegacyReset)
+	if _, err := svc.ResetPasswordSystem(ctx, "t1", acc.ID, "ResetStrongPass!789"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, rawLegacyReset); !errors.Is(err, identity.ErrSessionRevoked) {
+		t.Fatalf("legacy rev-0 session survived ResetPasswordSystem: %v", err)
+	}
+
+	const rawLegacyChange = "pgs_legacy_rev0_change"
+	seedLegacy("sess-legacy-change", rawLegacyChange)
+	if _, err := svc.ChangePassword(ctx, "t1", acc.ID, "ResetStrongPass!789", "ChangedPass!987", "", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, rawLegacyChange); !errors.Is(err, identity.ErrSessionRevoked) {
+		t.Fatalf("legacy rev-0 session survived ChangePassword: %v", err)
+	}
+
+	const rawLegacyDel = "pgs_legacy_rev0_delete"
+	seedLegacy("sess-legacy-del", rawLegacyDel)
+	if err := svc.DeleteAccount(admCtx, allowAll{}, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, rawLegacyDel); err == nil {
+		t.Fatal("legacy rev-0 session survived DeleteAccount")
 	}
 }

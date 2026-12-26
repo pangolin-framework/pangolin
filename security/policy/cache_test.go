@@ -106,21 +106,44 @@ func TestCachedGrantStoreEpochCascadeAndConcurrency(t *testing.T) {
 		t.Fatal("deleted role must immediately deny via rver/gver invalidation")
 	}
 
-	// Concurrent SetGrant + Authorize race smoke.
+	// Concurrent SetGrant + Authorize with start barrier and strict error/invariant checks.
+	start := make(chan struct{})
+	errCh := make(chan error, 16)
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			<-start
 			dec := policy.Allow
 			if i%2 == 0 {
 				dec = policy.Deny
 			}
-			_ = cached.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: "doc.read", Decision: dec})
+			if serr := cached.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: "doc.read", Decision: dec}); serr != nil {
+				errCh <- serr
+				return
+			}
 			_ = authz.AuthorizePrincipal(ctx, target, alice, "doc.read")
 		}(i)
 	}
+	close(start)
 	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent SetGrant failed: %v", err)
+	}
+	// After all concurrent writers finish, cached SnapshotRules MUST match inner SnapshotRules exactly.
+	gotRules, err := cached.SnapshotRules(ctx, target, alice, nil, "doc.read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRules, err := inner.SnapshotRules(ctx, target, alice, nil, "doc.read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.Allowed(gotRules) != policy.Allowed(wantRules) {
+		t.Fatalf("cached decision diverged from inner after concurrency: got=%+v want=%+v", gotRules, wantRules)
+	}
 }
 
 type failingPolicyCache struct{ err error }
@@ -262,8 +285,10 @@ func TestCachedGrantStoreRolesAssignmentsFaultsAndUOW(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := cached.SyncOriginRoles(ctx, target, alice, "org:1", []string{"viewer"}); err != nil {
-		// MemoryGrantStore may not implement SyncOriginRoles; accept either nil or unsupported error.
-		t.Logf("SyncOriginRoles returned %v", err)
+		t.Fatalf("SyncOriginRoles failed: %v", err)
+	}
+	if ids, err := cached.PrincipalRoleIDs(ctx, target, alice); err != nil || len(ids) != 1 || ids[0] != "viewer" {
+		t.Fatalf("expected [viewer] after SyncOriginRoles, got %+v err=%v", ids, err)
 	}
 	if _, err := cached.ListGrants(ctx, target, policy.ProviderRole, "viewer"); err != nil {
 		t.Fatal(err)
@@ -332,4 +357,87 @@ func TestCachedGrantStoreRolesAssignmentsFaultsAndUOW(t *testing.T) {
 	if err := bad.UnassignRole(ctx, target, alice, "r2"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func FuzzCachedGrantStoreMatchesInner(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	f.Add([]byte{0, 10, 20, 30, 40, 50, 60})
+	f.Fuzz(func(t *testing.T, ops []byte) {
+		ctx := t.Context()
+		clk := clock.NewSentinelFake()
+		inner := policy.NewMemoryGrantStore(policy.WithGrantStoreClock(clk))
+		store, err := kcache.NewMemory(256, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cached, err := policy.NewCachedGrantStore(inner, store, policy.WithGrantCacheTTL(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		roleIDs := []string{"r0", "r1"}
+		perms := []string{"p0", "p1"}
+		decisions := []policy.Decision{policy.Abstain, policy.Allow, policy.Deny}
+		for _, rid := range roleIDs {
+			if _, err := cached.CreateRole(ctx, policy.Role{Scope: target, ID: rid, Name: rid}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, b := range ops {
+			rid := roleIDs[int(b)%len(roleIDs)]
+			perm := perms[int(b>>1)%len(perms)]
+			dec := decisions[int(b>>2)%len(decisions)]
+			switch b % 6 {
+			case 0:
+				if err := cached.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: perm, Decision: dec}); err != nil {
+					t.Fatal(err)
+				}
+			case 1:
+				if err := cached.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderRole, ProviderKey: rid, Permission: perm, Decision: dec}); err != nil {
+					t.Fatal(err)
+				}
+			case 2:
+				if err := cached.SetGrant(ctx, policy.Grant{Provider: policy.ProviderSystem, ProviderKey: "system", Permission: perm, Decision: dec}); err != nil {
+					t.Fatal(err)
+				}
+			case 3:
+				if err := cached.AssignRole(ctx, policy.RoleAssignment{Scope: target, Principal: alice, RoleID: rid}); err != nil {
+					t.Fatal(err)
+				}
+			case 4:
+				if err := cached.UnassignRole(ctx, target, alice, rid); err != nil {
+					t.Fatal(err)
+				}
+			case 5:
+				if err := cached.SetGrant(ctx, policy.Grant{Scope: target, Provider: policy.ProviderTenant, ProviderKey: target.TenantID, Permission: perm, Decision: dec}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gotRoles, err := cached.PrincipalRoleIDs(ctx, target, alice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRoles, err := inner.PrincipalRoleIDs(ctx, target, alice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gotRoles) != len(wantRoles) {
+				t.Fatalf("role count mismatch: got=%v want=%v", gotRoles, wantRoles)
+			}
+			for _, p := range perms {
+				gotRules, err := cached.SnapshotRules(ctx, target, alice, gotRoles, p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantRules, err := inner.SnapshotRules(ctx, target, alice, wantRoles, p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if policy.Allowed(gotRules) != policy.Allowed(wantRules) {
+					t.Fatalf("decision mismatch perm=%s got=%+v want=%+v", p, gotRules, wantRules)
+				}
+			}
+		}
+	})
 }

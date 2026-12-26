@@ -11,6 +11,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/features"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 type spyEditionStore struct {
@@ -216,5 +217,78 @@ func TestCachedEditionStoreNegativeErrorsAndOptions(t *testing.T) {
 	if err := eval.RequireQuota(ctx, "billing.seats", 10); err == nil {
 		t.Fatal("expected quota denial without context")
 	}
+	// Real bound tenant context: within quota passes, exceeding quota returns ErrQuotaExceeded.
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "u1"}, "t-new", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t-new", Kind: "tenant", ID: "t-new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eval.RequireQuota(boundCtx, "billing.seats", 5); err != nil {
+		t.Fatalf("expected quota <= 5 to pass, got %v", err)
+	}
+	if err := eval.RequireQuota(boundCtx, "billing.seats", 6); !errors.Is(err, features.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for 6 > 5, got %v", err)
+	}
 	_ = uow.InWriteTransaction(ctx)
+}
+
+type barrierEditionStore struct {
+	*features.MemoryEditionStore
+	entered chan struct{}
+	release chan struct{}
+	pause   atomic.Bool
+}
+
+func (b *barrierEditionStore) GetEdition(ctx context.Context, id string) (features.Edition, bool, error) {
+	ed, found, err := b.MemoryEditionStore.GetEdition(ctx, id)
+	if b.pause.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+	}
+	return ed, found, err
+}
+
+func TestCachedEditionStoreSlowReaderBarrier(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewSentinelFake()
+	dist, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := features.NewMemoryEditionStore()
+	bs := &barrierEditionStore{
+		MemoryEditionStore: base,
+		entered:            make(chan struct{}),
+		release:            make(chan struct{}),
+	}
+	cs, err := features.NewCachedEditionStore(bs, dist, features.WithEditionCacheTTL(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.UpsertEdition(ctx, features.Edition{ID: "pro", Code: "pro", Features: map[string]string{"export": "true"}}); err != nil {
+		t.Fatal(err)
+	}
+	bs.pause.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, gerr := cs.GetEdition(ctx, "pro")
+		errCh <- gerr
+	}()
+	<-bs.entered
+	if err := cs.DeleteEdition(ctx, "pro"); err != nil {
+		t.Fatal(err)
+	}
+	close(bs.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("in-flight GetEdition failed unexpectedly: %v", err)
+	}
+	if _, found, err := cs.GetEdition(ctx, "pro"); err != nil || found {
+		t.Fatalf("slow reader poisoned edition cache after DeleteEdition: found=%v err=%v", found, err)
+	}
 }

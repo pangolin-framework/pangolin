@@ -12,6 +12,7 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
 )
 
 type countingOrgCache struct {
@@ -220,5 +221,163 @@ func TestOrganizationScopeCacheSnapshotsParentsMemoAndFaults(t *testing.T) {
 	}
 	if err := f.store.InvalidateScopeCache(ctx, scope.ScopeRef{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type barrierOrgAuthBackend struct {
+	inner   authorityBackend
+	entered chan struct{}
+	release chan struct{}
+	pause   atomic.Bool
+}
+
+func (b *barrierOrgAuthBackend) Query(ctx context.Context, q string, args ...any) (authRows, error) {
+	return b.inner.Query(ctx, q, args...)
+}
+
+func (b *barrierOrgAuthBackend) BeginReadTx(ctx context.Context) (authTx, error) {
+	tx, err := b.inner.BeginReadTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &barrierOrgAuthTx{authTx: tx, parent: b}, nil
+}
+
+type barrierOrgAuthTx struct {
+	authTx
+	parent *barrierOrgAuthBackend
+}
+
+func (t *barrierOrgAuthTx) Commit(ctx context.Context) error {
+	// Commit FIRST so SQLite releases locks before Suspend runs.
+	err := t.authTx.Commit(ctx)
+	if t.parent.pause.CompareAndSwap(true, false) {
+		close(t.parent.entered)
+		<-t.parent.release
+	}
+	return err
+}
+
+func TestOrganizationParentSuspendSeqlockCrossTenantAndAdmitOptIn(t *testing.T) {
+	f := newSQLiteOrgFixture(t, "org-seqlock")
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	mem, err := kcache.NewMemory(128, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := &countingOrgCache{inner: mem}
+	f.store.options.Cache = cc
+	f.store.options.CacheTTL = time.Minute
+
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	f.seedTenantMember(alice)
+	ctx := f.tenantCtx(alice)
+
+	ent, err := f.store.CreateEnterprise(ctx, contracts.CreateEnterprise{
+		TenantID:       f.tenant,
+		Slug:           "ent-seq",
+		IdempotencyKey: "create-ent-seq",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := f.store.CreateOrganization(ctx, contracts.CreateOrganization{
+		TenantID:       f.tenant,
+		Slug:           "org-seq",
+		EnterpriseID:   &ent.Ref.ID,
+		IdempotencyKey: "create-org-seq",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default CheckMembership bypasses cross-request cache (AllowCrossRequestAdmitCache=false).
+	if _, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	sets0 := cc.sets.Load()
+	if _, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if cc.sets.Load() != sets0 {
+		t.Fatalf("default CheckMembership must not populate cross-request cache: sets %d->%d", sets0, cc.sets.Load())
+	}
+
+	// 2. Opt-in AllowCrossRequestAdmitCache=true caches CheckMembership and respects InvalidateTenantMembership.
+	f.store.options.AllowCrossRequestAdmitCache = true
+	if _, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	getsAfterPrime := cc.gets.Load()
+	setsAfterPrime := cc.sets.Load()
+	if _, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if cc.sets.Load() != setsAfterPrime || cc.gets.Load() <= getsAfterPrime {
+		t.Fatalf("opt-in CheckMembership should hit cross-request cache: gets %d->%d sets %d->%d", getsAfterPrime, cc.gets.Load(), setsAfterPrime, cc.sets.Load())
+	}
+	if err := tenancy.InvalidateTenantMembership(ctx, mem, f.tenant, alice); err != nil {
+		t.Fatal(err)
+	}
+	setsBeforeReload := cc.sets.Load()
+	if _, err := f.store.CheckMembership(ctx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if cc.sets.Load() == setsBeforeReload {
+		t.Fatal("InvalidateTenantMembership must invalidate opt-in organization membership cache")
+	}
+
+	// 3. Cross-tenant adversarial test: ctx bound to another tenant calling CheckMembership/Parents -> ErrDenied.
+	otherIDFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "mallory"}, "other-tenant", true
+	}
+	otherReg, err := scope.NewRegistry(otherIDFn, scope.TenantScopeProvider{Identity: otherIDFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCtx, err := otherReg.Bind(t.Context(), scope.ScopeRef{TenantID: "other-tenant", Kind: "tenant", ID: "other-tenant"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CheckMembership(otherCtx, alice, org.Ref); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant CheckMembership must fail with ErrDenied, got %v", err)
+	}
+	if _, err := f.store.Parents(otherCtx, scope.ScopeBinding{Ref: org.Ref, Principal: alice}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant Parents must fail with ErrDenied, got %v", err)
+	}
+
+	// 4. Parent-enterprise suspend seqlock barrier: prime parent hint, pause after read-tx commit while parent suspends.
+	f.store.options.AllowCrossRequestAdmitCache = false
+	if _, err := f.store.snapshot(ctx, alice, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.InvalidateScopeCache(ctx, org.Ref); err != nil {
+		t.Fatal(err)
+	}
+	origAuth := f.store.authority
+	bar := &barrierOrgAuthBackend{
+		inner:   origAuth,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	f.store.authority = bar
+	t.Cleanup(func() { f.store.authority = origAuth })
+
+	bar.pause.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, serr := f.store.snapshot(ctx, alice, org.Ref)
+		errCh <- serr
+	}()
+	<-bar.entered
+	if err := f.store.Suspend(ctx, contracts.Command{Target: ent.Ref, ExpectedVersion: ent.Version, IdempotencyKey: "susp-ent-seq"}); err != nil {
+		t.Fatal(err)
+	}
+	close(bar.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("in-flight snapshot before Suspend commit failed unexpectedly: %v", err)
+	}
+	if _, err := f.store.snapshot(ctx, alice, org.Ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("slow reader poisoned child org snapshot after parent Suspend: got %v", err)
 	}
 }

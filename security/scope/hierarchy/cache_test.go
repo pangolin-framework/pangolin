@@ -13,6 +13,7 @@ import (
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/security/scope/hierarchy"
+	"github.com/pangolin-framework/pangolin/tenancy"
 )
 
 type faultableHierarchyCache struct {
@@ -314,4 +315,238 @@ func TestHierarchyProviderAndDeclarativeCache(t *testing.T) {
 	_, _ = reg.Bind(kBaseNone, teamRef)
 	_, _ = teamProv.Parents(t.Context(), scope.ScopeBinding{Ref: teamRef, Principal: scope.PrincipalRef{Kind: "user", ID: "alice"}})
 	_, _ = teamProv.Parents(t.Context(), scope.ScopeBinding{Ref: teamRef, Principal: scope.PrincipalRef{Kind: "user", ID: "alice"}})
+}
+
+func TestHierarchyAncestorSeqlockCrossTenantAndAdmitOptIn(t *testing.T) {
+	db, mgr, clk := setupHierarchySQLite(t)
+	mem, err := kcache.NewMemory(256, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := hierarchy.NewDeclarativeStore(db, dbport.SQLiteDialect, clk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetCache(mem)
+
+	baseLoad := store.LoadNodeFunc()
+	var loadCalls atomic.Int32
+	var pause atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	spyLoad := func(ctx context.Context, q hierarchy.Queryer, ref scope.ScopeRef, principal scope.PrincipalRef) (hierarchy.NodeSnapshot, error) {
+		loadCalls.Add(1)
+		snap, err := baseLoad(ctx, q, ref, principal)
+		if ref.Kind == "corp.team" && pause.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return snap, err
+	}
+	idFn := secid.Identity
+	groupProv, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+		Kind:                        "corp.group",
+		Parents:                     []scope.ParentEdge{{ParentKind: "tenant", Mode: scope.GovernanceOnly}},
+		AuthorityDB:                 db,
+		Dialect:                     dbport.SQLiteDialect,
+		Identity:                    idFn,
+		LoadNode:                    spyLoad,
+		Cache:                       mem,
+		CacheTTL:                    time.Minute,
+		AllowCrossRequestAdmitCache: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamProvDefault, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+		Kind:                        "corp.team",
+		Parents:                     []scope.ParentEdge{{ParentKind: "corp.group", Mode: scope.InheritPermissions}},
+		AuthorityDB:                 db,
+		Dialect:                     dbport.SQLiteDialect,
+		Identity:                    idFn,
+		LoadNode:                    spyLoad,
+		Cache:                       mem,
+		CacheTTL:                    time.Minute,
+		AllowCrossRequestAdmitCache: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamProvOptIn, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+		Kind:                        "corp.team",
+		Parents:                     []scope.ParentEdge{{ParentKind: "corp.group", Mode: scope.InheritPermissions}},
+		AuthorityDB:                 db,
+		Dialect:                     dbport.SQLiteDialect,
+		Identity:                    idFn,
+		LoadNode:                    spyLoad,
+		Cache:                       mem,
+		CacheTTL:                    2 * time.Minute,
+		AllowCrossRequestAdmitCache: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := scope.NewRegistryBuilder(idFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: idFn}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := groupProv.RegisterWithBuilder(rb); err != nil {
+		t.Fatal(err)
+	}
+	if err := teamProvDefault.RegisterWithBuilder(rb); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := rb.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupProv.SetRegistry(reg)
+	teamProvDefault.SetRegistry(reg)
+	teamProvOptIn.SetRegistry(reg)
+
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	alicePipe, err := secid.NewPipeline(fakeVerifier{
+		kind: secid.BearerKind,
+		res:  secid.Result{Status: secid.StatusAuthenticated, Principal: alice, Tenant: "t-alpha", Method: secid.MethodJWT},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceBase, err := alicePipe.AuthenticateCredential(t.Context(), secid.Credential{Kind: secid.BearerKind, Value: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantCtx, err := reg.Bind(aliceBase, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "corp.group", ID: "g-seq"}
+	teamRef := scope.ScopeRef{TenantID: "t-alpha", Kind: "corp.team", ID: "tm-seq"}
+	if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, err := store.CreateNode(txCtx, hierarchy.DeclarativeNode{Ref: groupRef, Slug: "g-seq", Visibility: hierarchy.VisibilityPublic, Parents: []scope.ParentLink{{Ref: scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"}}}}); err != nil {
+			return err
+		}
+		if _, err := store.CreateNode(txCtx, hierarchy.DeclarativeNode{Ref: teamRef, Slug: "tm-seq", Visibility: hierarchy.VisibilityPublic, Parents: []scope.ParentLink{{Ref: groupRef}}}); err != nil {
+			return err
+		}
+		if err := store.SetMembership(txCtx, groupRef, alice, "owner"); err != nil {
+			return err
+		}
+		return store.SetMembership(txCtx, teamRef, alice, "owner")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 0. Bind groupRef (CacheTTL=0 -> exercises defaultHierarchyCacheTTL=30s) and verify corrupt cache entry degrades cleanly.
+	if _, err := reg.Bind(aliceBase, groupRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Bind(aliceBase, groupRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := groupProv.Parents(aliceBase, scope.ScopeBinding{Ref: groupRef, Principal: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := teamProvDefault.Parents(aliceBase, scope.ScopeBinding{Ref: teamRef, Principal: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if hvk, err := kcache.NewKey("scope", "t-alpha", "ver", "corp.group", "g-seq"); err == nil {
+		if raw, hit, gerr := mem.Get(t.Context(), hvk); gerr == nil && hit {
+			if pk, perr := kcache.NewKey("scope", "t-alpha", "hparents", "corp.group", "g-seq", string(raw), "user", "alice"); perr == nil {
+				if serr := mem.Set(t.Context(), pk, []byte("{corrupt"), time.Minute); serr != nil {
+					t.Fatal(serr)
+				}
+				if _, perr := groupProv.Parents(aliceBase, scope.ScopeBinding{Ref: groupRef, Principal: alice}); perr != nil {
+					t.Fatalf("expected corrupt hparents entry to fall back cleanly: %v", perr)
+				}
+			}
+		}
+	}
+	// 1. Default CheckMembership bypasses cross-request cache (AllowCrossRequestAdmitCache=false).
+	if _, err := teamProvDefault.CheckMembership(aliceBase, alice, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	c0 := loadCalls.Load()
+	if _, err := teamProvDefault.CheckMembership(aliceBase, alice, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	if loadCalls.Load() == c0 {
+		t.Fatal("default CheckMembership must bypass cross-request cache")
+	}
+
+	// 2. Opt-in AllowCrossRequestAdmitCache=true caches CheckMembership, and InvalidateTenantMembership evicts it.
+	if _, err := teamProvOptIn.CheckMembership(aliceBase, alice, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	c1 := loadCalls.Load()
+	if _, err := teamProvOptIn.CheckMembership(aliceBase, alice, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	if loadCalls.Load() != c1 {
+		t.Fatalf("opt-in CheckMembership should hit cache: %d->%d", c1, loadCalls.Load())
+	}
+	if err := tenancy.InvalidateTenantMembership(t.Context(), mem, "t-alpha", alice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := teamProvOptIn.CheckMembership(aliceBase, alice, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	if loadCalls.Load() == c1 {
+		t.Fatal("InvalidateTenantMembership must invalidate cached hierarchy snapshot")
+	}
+
+	// 3. Cross-tenant adversarial test: ctx bound to tenant t-beta calling CheckMembership/Parents on cached t-alpha node -> ErrDenied.
+	betaPipe, err := secid.NewPipeline(fakeVerifier{
+		kind: secid.BearerKind,
+		res:  secid.Result{Status: secid.StatusAuthenticated, Principal: alice, Tenant: "t-beta", Method: secid.MethodJWT},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaBase, err := betaPipe.AuthenticateCredential(t.Context(), secid.Credential{Kind: secid.BearerKind, Value: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaCtx, err := reg.Bind(betaBase, scope.ScopeRef{TenantID: "t-beta", Kind: "tenant", ID: "t-beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := teamProvOptIn.CheckMembership(betaCtx, alice, teamRef); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant CheckMembership must fail with ErrDenied, got %v", err)
+	}
+	if _, err := teamProvOptIn.Parents(betaCtx, scope.ScopeBinding{Ref: teamRef, Principal: alice}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-tenant Parents must fail with ErrDenied, got %v", err)
+	}
+
+	// 4. Ancestor suspend seqlock barrier: prime team hint, pause team LoadNode while parent group is suspended.
+	if _, err := reg.Bind(aliceBase, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	if err := teamProvDefault.InvalidateNode(aliceBase, teamRef); err != nil {
+		t.Fatal(err)
+	}
+	// Restore hint via one clean Bind after invalidation, then pause on fresh load.
+	pause.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, berr := reg.Bind(aliceBase, teamRef)
+		errCh <- berr
+	}()
+	<-entered
+	if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, serr := store.SetState(txCtx, groupRef, "suspended")
+		return serr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("in-flight Bind before ancestor suspend failed unexpectedly: %v", err)
+	}
+	if _, err := reg.Bind(aliceBase, teamRef); err == nil {
+		t.Fatal("slow reader poisoned child team snapshot after ancestor suspend")
+	}
 }

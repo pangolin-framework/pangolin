@@ -188,3 +188,132 @@ func TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt(t *testing.T) {
 		t.Fatal("expected fallback to shared DB after RemoveTenantDatabase")
 	}
 }
+
+type barrierRouteStore struct {
+	*spyRouteStore
+	entered chan struct{}
+	release chan struct{}
+	pause   atomic.Bool
+}
+
+func (b *barrierRouteStore) Get(ctx context.Context, tid string) (tenantdb.Record, bool, error) {
+	rec, ok, err := b.spyRouteStore.Get(ctx, tid)
+	if b.pause.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+	}
+	return rec, ok, err
+}
+
+func TestTenantDBRouteCacheSlowReaderBarrierAndRevokedKeyWarmPool(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewSentinelFake()
+	memRing, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(memRing, keyring.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeKey, err := kr.EnsureActive(ctx, tenantdb.PurposeDSNEncryption, keyring.AlgAES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := keyring.NewAESGCMEncryptor(kr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseStore := &spyRouteStore{recs: map[string]tenantdb.Record{}}
+	store := &barrierRouteStore{
+		spyRouteStore: baseStore,
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	poolCache, err := tenantdb.NewPoolCache(tenantdb.CacheConfig{
+		MaxPools: 8,
+		IdleTTL:  time.Minute,
+		Clock:    clk,
+		Opener: func(_ context.Context, _ dbport.Engine, dsn string) (dbport.Resource, func() error, error) {
+			return dummyDBRes{key: dsn}, func() error { return nil }, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := poolCache.Close(); cerr != nil {
+			t.Errorf("poolCache.Close: %v", cerr)
+		}
+	}()
+	rc, err := kcache.NewMemory(32, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
+		DefaultResource:  dummyDBRes{key: "shared"},
+		Store:            store,
+		Encryptor:        enc,
+		Cache:            poolCache,
+		Clock:            clk,
+		RouteCache:       rc,
+		RouteCacheTTL:    time.Minute,
+		RouteNegativeTTL: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := router.SetTenantDatabase(ctx, "t-rev", dbport.EnginePostgres, "postgres://u:p@db/t1", tenantdb.StateActive); err != nil {
+		t.Fatal(err)
+	}
+	tCtx := tenantCtxForRoute(t, "t-rev")
+	// Warm both RouteCache and PoolCache.
+	r1, err := router.Resolve(tCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.(interface{ Release() }).Release()
+
+	// Revoke PurposeDSNEncryption key -> warm PoolCache hit MUST fail closed immediately!
+	if err := kr.Revoke(ctx, tenantdb.PurposeDSNEncryption, activeKey.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.Resolve(tCtx); err == nil {
+		t.Fatal("warm PoolCache Resolve must fail closed immediately after PurposeDSNEncryption key revoke")
+	}
+
+	// Slow-reader barrier: reader loads active record, pauses while RemoveTenantDatabase commits,
+	// and must NOT poison RouteCache with the deleted route.
+	if _, err := kr.EnsureActive(ctx, tenantdb.PurposeDSNEncryption, keyring.AlgAES256GCM); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.SetTenantDatabase(ctx, "t-bar", dbport.EnginePostgres, "postgres://u:p@db/bar", tenantdb.StateActive); err != nil {
+		t.Fatal(err)
+	}
+	barCtx := tenantCtxForRoute(t, "t-bar")
+	store.pause.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		r, rerr := router.Resolve(barCtx)
+		if rerr == nil {
+			r.(interface{ Release() }).Release()
+		}
+		errCh <- rerr
+	}()
+	<-store.entered
+	if err := router.RemoveTenantDatabase(ctx, "t-bar"); err != nil {
+		t.Fatal(err)
+	}
+	close(store.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("slow reader returned error: %v", err)
+	}
+	after, err := router.Resolve(barCtx)
+	if err != nil {
+		t.Fatalf("Resolve after remove failed: %v", err)
+	}
+	if got := after.(interface{ DatabaseKey() string }).DatabaseKey(); got != "shared" {
+		t.Fatalf("slow reader poisoned RouteCache: got %q, want shared", got)
+	}
+}
