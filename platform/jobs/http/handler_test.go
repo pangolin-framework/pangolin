@@ -850,7 +850,7 @@ func TestJobsHTTPHandlerCronPartialWriteLegacyAndInactiveOwner(t *testing.T) {
 		t.Fatalf("retry active Tick = (%+v, %v) fired=%v", repAct, err, fired)
 	}
 
-	// 2. Legacy 4960012 manual_trigger_at row is migrated by 4960013 and dispatched once.
+	// 2. Legacy 4960012 manual_trigger_at row is migrated by 4960016 and dispatched once.
 	resLeg, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "jobs_http_legacy.db"), MaxOpen: 4})
 	if err != nil {
 		t.Fatal(err)

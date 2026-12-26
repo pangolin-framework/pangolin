@@ -480,6 +480,19 @@ func (s *Service) Decide(ctx context.Context, taskID string, approve bool, curre
 	approvedBy := map[string]bool{}
 	rejectedBy := map[string]bool{}
 	pendingCount := 0
+	// A Store wrapper need not expose StageRoundStore. The active task set
+	// remains authoritative even when AddSigner cannot persist a new threshold.
+	if req.QuorumMode == QuorumAll {
+		req.QuorumRequired = 0
+		for _, st := range stageTasks {
+			if st.State != "cancelled" {
+				req.QuorumRequired++
+			}
+		}
+		if req.QuorumRequired == 0 {
+			return Request{}, ErrConflict
+		}
+	}
 	for _, st := range stageTasks {
 		switch st.State {
 		case "approved":
@@ -500,7 +513,7 @@ func (s *Service) Decide(ctx context.Context, taskID string, approve bool, curre
 	}
 
 	outcome := "pending"
-	if len(approvedBy) >= req.QuorumRequired {
+	if len(approvedBy) >= req.QuorumRequired && (req.QuorumMode != QuorumAll || (pendingCount == 0 && len(rejectedBy) == 0)) {
 		outcome = "approved"
 	} else if len(approvedBy)+pendingCount < req.QuorumRequired || (req.QuorumMode == QuorumAll && len(rejectedBy) > 0) {
 		outcome = "rejected"

@@ -193,7 +193,7 @@ def merge_profiles(paths, output):
 def validate_commands(commands, race):
     required = {
         "inventory", "build", "vet", "go-module-verify",
-        "python-gates", "unit", "integration", "e2e",
+        "python-gates", "unit", "unit-redis", "integration", "e2e",
         "template-source", "cli-build", "templates", "cli-coverage",
         "generation-version", "generation",
         "coverage", "quality-gate", "coverage-html",
@@ -244,8 +244,19 @@ def validate_report(report, commit, directory):
         if expected != uc_records[module]: raise ValueError("UC evidence differs from raw log: " + module)
     mapping = release_manifest.load_mapping(ROOT)
     required = set((mapping.get("unit_tests") or {}).values())
-    if not required <= set(report["tests"]):
-        raise ValueError("required unit case evidence missing")
+    required.update(mapping.get("regression_tests") or [])
+    # Rebuild the case list from the hashed Go logs. A stale summary must
+    # never substitute for a missing root or nested-module test run.
+    actual = set()
+    for name in ("unit", "unit-redis"):
+        logs = [c["log"] for c in report["commands"] if c["name"] == name]
+        if len(logs) != 1:
+            raise ValueError("expected one unit log for " + name)
+        cases = [case for case in required if
+                 case.startswith("github.com/pangolin-framework/pangolin/platform/cache/redis:") == (name == "unit-redis")]
+        actual.update(validate_tests((directory / logs[0]).read_text(encoding="utf-8"), cases))
+    if actual != set(report["tests"]):
+        raise ValueError("unit case evidence differs from raw logs")
 
 
 def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
@@ -329,7 +340,15 @@ def verify(args, mapping, extra_steps=None, coverage_steps=None, prepare=None):
             unit_cmd.append("-race")
         unit_cmd.extend(["-covermode=atomic", "-coverpkg=" + packages, "-coverprofile=" + str(output / "unit.out"), *unit_dirs])
         unit = execute(unit_cmd, "unit")
-        report["tests"] = validate_tests(unit, [*(mapping.get("unit_tests") or {}).values(), *(mapping.get("regression_tests") or [])])
+        # Redis is a separate Go module. Neither the root unit command nor
+        # the TestUC_ filter below executes its kernel cache regressions.
+        redis_cmd = ["go", "-C", "platform/cache/redis", "test", "-count=1", "-json"]
+        if args.race:
+            redis_cmd.append("-race")
+        redis_cmd.extend(["-run", "^Test(RegressionRedisData|KernelCacheUnitAndModuleReplacement)$", "."])
+        redis_unit = execute(redis_cmd, "unit-redis")
+        required = [*(mapping.get("unit_tests") or {}).values(), *(mapping.get("regression_tests") or [])]
+        report["tests"] = validate_tests(unit + "\n" + redis_unit, required)
         for pkg_dir in INTEGRATION_PACKAGES:
             if not (ROOT / pkg_dir.removeprefix("./")).is_dir():
                 raise ValueError("required integration suite directory missing: " + pkg_dir)

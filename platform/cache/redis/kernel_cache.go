@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"strings"
 	"sync"
@@ -14,24 +15,34 @@ import (
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 )
 
-var kernelEnvelopeMagic = []byte{'\x00', 'P', 'G', 'K', 'C', '1', '\x00', '\x01'}
+var kernelEnvelopeMagic = []byte{'\x00', 'P', 'G', 'K', 'C', '2', '\x00', '\x01'}
 
 const (
 	kernelEnvelopeTokenLen  = 16
-	kernelEnvelopeHeaderLen = 8 + kernelEnvelopeTokenLen
+	kernelEnvelopeHeaderLen = 8 + kernelEnvelopeTokenLen + sha256.Size
 )
 
 func encodeKernelValue(payload []byte) []byte {
 	out := make([]byte, kernelEnvelopeHeaderLen+len(payload))
 	copy(out, kernelEnvelopeMagic)
-	_, _ = rand.Read(out[len(kernelEnvelopeMagic):kernelEnvelopeHeaderLen])
-	copy(out[kernelEnvelopeHeaderLen:], payload)
+	// A magic prefix alone is not a format discriminator for binary values.
+	// Bind the random write token to the payload. This is a framing checksum,
+	// not authentication. Legacy bytes without a valid frame stay opaque.
+	body := out[len(kernelEnvelopeMagic)+sha256.Size:]
+	_, _ = rand.Read(body[:kernelEnvelopeTokenLen])
+	copy(body[kernelEnvelopeTokenLen:], payload)
+	digest := sha256.Sum256(body)
+	copy(out[len(kernelEnvelopeMagic):], digest[:])
 	return out
 }
 
 func decodeKernelValue(raw []byte) []byte {
 	if len(raw) >= kernelEnvelopeHeaderLen && bytes.Equal(raw[:len(kernelEnvelopeMagic)], kernelEnvelopeMagic) {
-		return raw[kernelEnvelopeHeaderLen:]
+		body := raw[len(kernelEnvelopeMagic)+sha256.Size:]
+		digest := sha256.Sum256(body)
+		if bytes.Equal(raw[len(kernelEnvelopeMagic):len(kernelEnvelopeMagic)+sha256.Size], digest[:]) {
+			return body[kernelEnvelopeTokenLen:]
+		}
 	}
 	return raw
 }

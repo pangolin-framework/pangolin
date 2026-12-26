@@ -1,6 +1,7 @@
 package redis_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/cache/redis"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -33,6 +35,31 @@ func TestUC_CCH_06_RedisSubModuleContractParity(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("happy-cache-ephemeral-and-locker-contracts-pass", func(t *testing.T) {
+		kernel, err := redis.NewKernelCache(cli, redis.WithPrefix(prefix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyKey, err := kcache.HostKey("app", "data", "legacy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wireKey, err := kcache.Encode(prefix, legacyKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := []byte("\x00PGKC1\x00\x011234567890abcdefpayload")
+		if err := cli.Set(ctx, wireKey, raw, time.Minute).Err(); err != nil {
+			t.Fatal(err)
+		}
+		single, hit, err := kernel.Get(ctx, legacyKey)
+		if err != nil || !hit || !bytes.Equal(single, raw) {
+			t.Fatalf("legacy Get hit=%v size=%d err=%v", hit, len(single), err)
+		}
+		batch, err := kernel.GetMany(ctx, []kcache.Key{legacyKey})
+		if err != nil || !bytes.Equal(batch[legacyKey], raw) {
+			t.Fatalf("legacy GetMany size=%d err=%v", len(batch[legacyKey]), err)
+		}
+
 		c, err := redis.NewCache(cli, "app", "v1", redis.WithPrefix(prefix))
 		if err != nil {
 			t.Fatalf("NewCache: %v", err)

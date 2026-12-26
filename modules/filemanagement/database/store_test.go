@@ -21,7 +21,7 @@ import (
 func TestFileManagementStoreSQLiteQuotaConflictsMoveAndTrash(t *testing.T) {
 	ctx := context.Background()
 	for _, eng := range []dbport.Engine{dbport.EnginePostgres, dbport.EngineMySQL, dbport.EngineSQLite} {
-		if entries, err := fs.ReadDir(fmdb.MigrationsFor(eng), "."); err != nil || len(entries) != 2 {
+		if entries, err := fs.ReadDir(fmdb.MigrationsFor(eng), "."); err != nil || len(entries) != 3 {
 			t.Fatalf("MigrationsFor(%s): %v %v", eng, entries, err)
 		}
 	}
