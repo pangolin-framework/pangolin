@@ -289,12 +289,22 @@ type PlanEvaluator struct {
 }
 
 // NewPlanEvaluator creates a PlanEvaluator. authorizer is required when any
-// FeatureDefinition declares a Permission.
-func NewPlanEvaluator(reg *Registry, store EditionStore, authorizer policy.Authorizer) (*PlanEvaluator, error) {
+// FeatureDefinition declares a Permission. Optional PlanEvaluatorOptions (such
+// as WithPlanCache) customize caching without breaking existing call sites.
+func NewPlanEvaluator(reg *Registry, store EditionStore, authorizer policy.Authorizer, opts ...PlanEvaluatorOption) (*PlanEvaluator, error) {
 	if reg == nil || store == nil {
 		return nil, ErrInvalid
 	}
-	return &PlanEvaluator{registry: reg, store: store, authorizer: authorizer}, nil
+	e := &PlanEvaluator{registry: reg, store: store, authorizer: authorizer}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, ErrInvalid
+		}
+		if err := opt(e); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
 }
 
 // Registry returns the underlying feature Registry.

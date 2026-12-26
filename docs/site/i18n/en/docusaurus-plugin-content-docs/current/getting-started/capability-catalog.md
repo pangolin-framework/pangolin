@@ -72,10 +72,13 @@ This page is the single authoritative package selection guide for engineers and 
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/idempotency` | Core | Yes | Exact-owner idempotency keys |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/seed` | Core | No | Dialect-neutral idempotent seeding |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/tenantdb` | Core | Yes | Per-tenant dedicated DB routing |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/scopecatalog` | Core | Yes (PG additive `4960001`) | Open `resource_scopes` catalog helper |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/identity` | Core | No | Auth pipeline, `KeyScopeConstraint`, anonymous reads |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/authn` | Core | No | JWT validator |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/keyring` | Core | Yes (`database` subpackage) | Key rotation & revocation |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/pii` | Core | No | AES-256-GCM fields, HMAC blind indexes, audited unmask |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope` | Core | No | Custom/parallel DAG hierarchy SPI |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/hierarchy` | Core | Yes (`4960003`) | Declarative multi-parent/parallel scope hierarchies |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | Core | Yes (`database` subpackage) | `GrantAuthorizer`, inheritance, deny-wins |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | Core | Yes (`database` subpackage) | Tenant resolution & single-tenant defaults |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | Core | No | Versioned `Envelope` |
@@ -83,6 +86,7 @@ This page is the single authoritative package selection guide for engineers and 
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/outbox` | Core | No | Reliable Outbox publisher |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/inbox` | Core | No | Idempotent Inbox consumer |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/database` | Core | Yes | Three-DB Outbox / Inbox |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/http` | Core | No | DLQ stats/list/replay HTTP control plane (no `modules/*` imports) |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/nats` | Core | No | NATS JetStream adapter |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/modules/realtime` | Optional | No | SignalR realtime hub |
 | **Transport & Outbound** | `github.com/pangolin-framework/pangolin/transport/http` | Core | No | CORS, CSRF, multi-location versioning, SSE, streaming |
@@ -99,13 +103,23 @@ This page is the single authoritative package selection guide for engineers and 
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/blob` | Core | Yes (`database` subpackage) | Blob storage & orphan GC |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/definitions` | Core | Yes (`database` subpackage) | Dynamic definitions |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs` | Core | Yes (`database` subpackage) | 5-field cron & background jobs |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs/http` | Core | No | Jobs & Cron control-plane HTTP (`uow.ReadWrite` audited) |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | Core | No | Pure-stdlib SMTP/TLS/CRLF guard & multipart templates |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular` | Core | No | Zero-dep streaming CSV & formula-injection defense |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular/excel` | Sub-module | No | Separate `go get` (isolates `excelize/v2` `.xlsx` streaming) |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/sequence` | Core | Yes | Sequence counters |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/organization` | Optional | Yes | Enterprise / organization governance |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/webhook` | Optional | Yes | Outbound webhooks + SSRF guard |
-| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/sharelink` | Optional | Yes | Expiring share links |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/sharelink` | Optional | Yes | Expiring share links (incl. v2 short-code hash `4960006`) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objecttags` | Optional | Yes | Polymorphic tags (`string` `object_id`) |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectmetadata` | Optional | Yes (`4960004`) | Non-invasive external metadata |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectlocking` | Optional | Yes (`4960005`) | WebDAV-style checkout edit locks (hashed tokens only) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectversioning` | Optional | Yes | Polymorphic version snapshots |
-| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | Optional | Yes | Durable workflow engine |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/notification` | Optional | Yes (`4960007`) | In-app inbox & mandatory security categories |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/filemanagement` | Optional | Yes (`4960008`) | Virtual directory tree & short-UOW quota reservations |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | Optional | Yes | Durable workflow engine & dynamic JSON graphs (`4960009`) |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | Optional | Yes (`4960010`) | Approval governance, anti-self-approval, snapshot hash |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/tenantmanagement` | Optional | Yes (`4960011`) | Host-only tenant lifecycle & encrypted DSNs (incl. `http`) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/processmanager` | Optional | Yes | Event-driven saga manager |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/ai` | Optional | No | AI model contracts |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aitools` | Optional | No | Policy-gated tool calls |

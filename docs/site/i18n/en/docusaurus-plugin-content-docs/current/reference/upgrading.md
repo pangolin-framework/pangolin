@@ -13,6 +13,30 @@ This guide corresponds to **panGOlin v0.10.0** (released `v0.9.2`, `v0.9.1`, `v0
 
 ---
 
+## Upgrading from `v0.10.0` to `v0.11.0-dev` (Preview: Enterprise Compliance, Collaboration & Ops Control Plane)
+
+:::tip[New in v0.11.0-dev]
+`v0.11.0-dev` builds on `v0.10.0` with declarative custom scope hierarchies (`security/scope/hierarchy`, `persistence/scopecatalog`, `--preset scope`), PII field encryption & audit diffs (`security/pii`, `platform/audit`), object metadata/comments/edit locks, mail & in-app notifications, file management & tabular I/O (`platform/tabular` + isolated `platform/tabular/excel`), approvals & dynamic workflows, and Host/Events/Jobs HTTP control planes. **Zero new third-party dependencies in root `go.mod` and zero historical migration edits.**
+:::
+
+1. **Optional sub-module**: `.xlsx` streaming I/O is isolated in `platform/tabular/excel` (`excelize/v2`), installed only by projects that need Excel export/import.
+2. **Additive migrations (`4960001`–`4960012`, apply only for enabled modules)**:
+   - `4960001_scope_authority_open_catalog.sql` (`persistence/scopecatalog`, PostgreSQL only)
+   - `4960002_aiworkspace_ancestry_rls.sql` (`modules/aiworkspace/database`, PostgreSQL only)
+   - `4960003_declarative_scopes.sql` (`security/scope/hierarchy/database`, 3 engines)
+   - `4960004_objectmetadata.sql` (`modules/objectmetadata/database`, 3 engines)
+   - `4960005_objectlocking.sql` (`modules/objectlocking/database`, 3 engines)
+   - `4960006_sharelink_v2.sql` (`modules/sharelink/database`, 3 engines)
+   - `4960007_notification.sql` (`modules/notification/database`, 3 engines)
+   - `4960008_filemanagement.sql` (`modules/filemanagement/database`, 3 engines)
+   - `4960009_workflow_dynamic.sql` (`modules/workflow/database`, 3 engines)
+   - `4960010_approval.sql` (`modules/approval/database`, 3 engines)
+   - `4960011_tenantmanagement.sql` (`modules/tenantmanagement/database`, 3 engines)
+   - `4960012_jobs_cron_control.sql` (`platform/jobs/database`, 3 engines)
+3. **New optional HTTP control planes & middleware**: `modules/tenantmanagement/http` (`Host-only`), `events/http` (dead-letter replay with trace validation), `platform/jobs/http` (UOW cancel/replay & Cron controls), and `modules/sharelink/http` short-code endpoints plus `SuspendMiddleware()`.
+
+---
+
 ## Upgrading from `v0.9.2` to `v0.10.0` (AI Iron Cage, Scope DAG SPI, Dual-Mode PG RLS, `pangolintest` & Network Boundaries)
 
 :::tip[New in v0.10.0]

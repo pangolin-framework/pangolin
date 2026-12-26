@@ -1,0 +1,529 @@
+// Package filemanagement implements a virtual file/directory tree backed by
+// platform/blob with short-UOW quota reservations (403 QUOTA_EXCEEDED),
+// non-transactional streaming uploads, content/malware validation hooks,
+// zero-copy directory moves/renames, trash with rootsOnly subtree collapse,
+// and decoupled objectversioning/sharelink bridges.
+package filemanagement
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/platform/blob"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+type EntryKind string
+
+const (
+	KindFile      EntryKind = "file"
+	KindDirectory EntryKind = "directory"
+)
+
+type EntryState string
+
+const (
+	StatePending EntryState = "pending"
+	StateReady   EntryState = "ready"
+	StateFailed  EntryState = "failed"
+)
+
+type ConflictPolicy string
+
+const (
+	ConflictFail       ConflictPolicy = "fail"
+	ConflictAutoRename ConflictPolicy = "auto_rename"
+	ConflictOverwrite  ConflictPolicy = "overwrite"
+)
+
+var (
+	ErrInvalid       = fmErr{code: "FM_INVALID", status: http.StatusBadRequest}
+	ErrNotFound      = fmErr{code: "FM_NOT_FOUND", status: http.StatusNotFound}
+	ErrConflict      = fmErr{code: "FM_CONFLICT", status: http.StatusConflict}
+	ErrQuotaExceeded = fmErr{code: "QUOTA_EXCEEDED", status: http.StatusForbidden}
+	ErrTooLarge      = fmErr{code: "FM_FILE_TOO_LARGE", status: http.StatusRequestEntityTooLarge}
+	ErrScanRejected  = fmErr{code: "FM_CONTENT_REJECTED", status: http.StatusUnprocessableEntity}
+	ErrTxForbidden   = fmErr{code: "FM_BLOB_IO_IN_TX", status: http.StatusConflict}
+)
+
+type fmErr struct {
+	code   string
+	status int
+}
+
+func (e fmErr) Error() string   { return e.code }
+func (e fmErr) Code() string    { return e.code }
+func (e fmErr) HTTPStatus() int { return e.status }
+
+// Entry represents one virtual file or directory node. StorageKey is internal
+// and omitted from JSON transport responses.
+type Entry struct {
+	ID             string     `json:"id"`
+	TenantID       string     `json:"tenant_id"`
+	ScopeKind      string     `json:"scope_kind"`
+	ScopeID        string     `json:"scope_id"`
+	Kind           EntryKind  `json:"kind"`
+	ParentID       string     `json:"parent_id,omitempty"`
+	Name           string     `json:"name"`
+	NormalizedName string     `json:"normalized_name"`
+	StorageKey     string     `json:"-"`
+	ContentType    string     `json:"content_type,omitempty"`
+	SizeBytes      int64      `json:"size_bytes"`
+	SHA256         string     `json:"sha256,omitempty"`
+	State          EntryState `json:"state"`
+	DeletedAt      *time.Time `json:"deleted_at,omitempty"`
+	DeletedBatchAt *time.Time `json:"deleted_batch_at,omitempty"`
+	CreatedBy      string     `json:"created_by,omitempty"`
+	Version        int64      `json:"version"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// Reservation tracks hard quota bytes reserved before streaming Blob I/O.
+type Reservation struct {
+	ID            string
+	TenantID      string
+	ScopeKind     string
+	ScopeID       string
+	EntryID       string
+	ReservedBytes int64
+	PrincipalID   string
+	State         string
+	ExpiresAt     time.Time
+	CreatedAt     time.Time
+}
+
+// ContentValidator validates uploaded content (MIME magic header, policy, or AV scan).
+type ContentValidator interface {
+	Validate(ctx context.Context, declaredContentType string, header []byte, storageKey string) error
+}
+
+// MagicHeaderValidator checks basic MIME sniffing consistency against declared types.
+type MagicHeaderValidator struct{}
+
+func (MagicHeaderValidator) Validate(_ context.Context, declared string, header []byte, _ string) error {
+	if len(header) == 0 || declared == "" {
+		return nil
+	}
+	sniffed := http.DetectContentType(header)
+	decl := strings.ToLower(strings.TrimSpace(strings.Split(declared, ";")[0]))
+	if (decl == "image/png" || decl == "image/jpeg" || decl == "application/pdf") &&
+		!strings.HasPrefix(sniffed, decl) {
+		return fmt.Errorf("%w: declared %s does not match detected %s", ErrScanRejected, decl, sniffed)
+	}
+	return nil
+}
+
+// PresignedUploadPort is the optional S3/object-storage direct-upload port.
+type PresignedUploadPort interface {
+	PresignPut(ctx context.Context, storageKey, contentType string, maxBytes int64, ttl time.Duration) (string, error)
+}
+
+// NormalizeName lowercases and trims sibling names for case-insensitive uniqueness.
+func NormalizeName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// ActiveNameKey builds the cross-database unique key for active ready siblings.
+func ActiveNameKey(parentID, name string) string {
+	return parentID + "\x00" + NormalizeName(name)
+}
+
+// ValidName rejects empty, slash-containing, or traversal names.
+func ValidName(name string) bool {
+	t := strings.TrimSpace(name)
+	return t != "" && t != "." && t != ".." && !strings.ContainsAny(t, `/\`) && len(t) <= 255
+}
+
+// Store persists virtual file entries, quotas, and reservations.
+type Store interface {
+	CreateDirectory(ctx context.Context, e Entry) error
+	GetEntry(ctx context.Context, id string) (Entry, bool, error)
+	ListChildren(ctx context.Context, parentID string) ([]Entry, error)
+	FindActiveByName(ctx context.Context, parentID, normalizedName string) (Entry, bool, error)
+	ReserveUpload(ctx context.Context, entry Entry, res Reservation, quotaLimitBytes int64) error
+	FinalizeUpload(ctx context.Context, entryID, resID string, sizeBytes int64, sha string, contentType string, policy ConflictPolicy, now time.Time) (Entry, string, error)
+	FailUpload(ctx context.Context, entryID, resID string, now time.Time) error
+	MoveEntry(ctx context.Context, id, newParentID, newName string, now time.Time) (Entry, error)
+	SoftDeleteSubtree(ctx context.Context, id string, batchAt time.Time) (int64, error)
+	ListTrash(ctx context.Context, rootsOnly bool) ([]Entry, error)
+	RestoreBatch(ctx context.Context, batchAt time.Time, now time.Time) (int64, error)
+}
+
+// UploadRequest configures a two-phase non-transactional streaming upload.
+type UploadRequest struct {
+	ParentID        string
+	Name            string
+	ContentType     string
+	ExpectedMaxSize int64
+	ConflictPolicy  ConflictPolicy
+	Reader          io.Reader
+}
+
+// VisibilityFilter reports whether the caller may browse entry in list views.
+type VisibilityFilter func(ctx context.Context, entry Entry) bool
+
+// CleanupReport summarizes expired reservations released and trash purged.
+type CleanupReport struct {
+	ReservationsReleased int64
+	TrashPurged          int64
+	BlobsDeleted         int64
+}
+
+// CleanupStore is optionally implemented by stores supporting expired
+// reservation reclamation and expired trash purging.
+type CleanupStore interface {
+	ReclaimExpiredReservations(ctx context.Context, now time.Time) (int64, error)
+	PurgeExpiredTrash(ctx context.Context, cutoff time.Time) ([]string, int64, error)
+}
+
+// Service orchestrates virtual file operations outside long DB transactions.
+type Service struct {
+	store      Store
+	blobs      blob.Provider
+	uowMgr     uow.UnitOfWorkManager
+	quotaFn    func(context.Context) (int64, error)
+	validator  ContentValidator
+	visibility VisibilityFilter
+	clock      clock.Clock
+	resTTL     time.Duration
+}
+
+type Option func(*Service)
+
+func WithClock(c clock.Clock) Option {
+	return func(s *Service) {
+		if c != nil {
+			s.clock = c
+		}
+	}
+}
+
+func WithQuotaLimitFunc(fn func(context.Context) (int64, error)) Option {
+	return func(s *Service) { s.quotaFn = fn }
+}
+
+func WithContentValidator(v ContentValidator) Option {
+	return func(s *Service) { s.validator = v }
+}
+
+func WithVisibilityFilter(fn VisibilityFilter) Option {
+	return func(s *Service) { s.visibility = fn }
+}
+
+func NewService(store Store, blobs blob.Provider, uowMgr uow.UnitOfWorkManager, opts ...Option) (*Service, error) {
+	if store == nil || blobs == nil || uowMgr == nil {
+		return nil, ErrInvalid
+	}
+	s := &Service{
+		store:     store,
+		blobs:     blobs,
+		uowMgr:    uowMgr,
+		validator: MagicHeaderValidator{},
+		resTTL:    15 * time.Minute,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	s.clock = clock.Effective(s.clock)
+	return s, nil
+}
+
+func (s *Service) now() time.Time { return clock.Effective(s.clock).Now().UTC() }
+
+// CreateDirectory creates a virtual directory inside a short writable UOW.
+func (s *Service) CreateDirectory(ctx context.Context, parentID, name string) (Entry, error) {
+	if !ValidName(name) {
+		return Entry{}, ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return Entry{}, scope.ErrDenied
+	}
+	now := s.now()
+	entry := Entry{
+		ID:             "fmd_" + rand.Text(),
+		TenantID:       b.Ref.TenantID,
+		ScopeKind:      b.Ref.Kind,
+		ScopeID:        b.Ref.ID,
+		Kind:           KindDirectory,
+		ParentID:       strings.TrimSpace(parentID),
+		Name:           strings.TrimSpace(name),
+		NormalizedName: NormalizeName(name),
+		State:          StateReady,
+		CreatedBy:      b.Principal.ID,
+		Version:        1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return s.store.CreateDirectory(txCtx, entry)
+	})
+	if err != nil {
+		return Entry{}, err
+	}
+	return entry, nil
+}
+
+// Upload performs Short UOW 1 (reserve quota) -> external streaming Blob Put +
+// content/malware validation -> Short UOW 2 (finalize or fail+cleanup).
+// Explicitly refuses to run inside an already-open DB transaction!
+func (s *Service) Upload(ctx context.Context, req UploadRequest) (Entry, error) {
+	if ctx == nil || !ValidName(req.Name) || req.Reader == nil || req.ExpectedMaxSize <= 0 {
+		return Entry{}, ErrInvalid
+	}
+	if err := uow.Check(ctx, false); err == nil {
+		return Entry{}, ErrTxForbidden
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return Entry{}, scope.ErrDenied
+	}
+	policy := req.ConflictPolicy
+	if policy == "" {
+		policy = ConflictFail
+	}
+	quotaLimit := int64(-1)
+	if s.quotaFn != nil {
+		q, err := s.quotaFn(ctx)
+		if err != nil {
+			return Entry{}, err
+		}
+		quotaLimit = q
+	}
+	now := s.now()
+	entryID := "fmf_" + rand.Text()
+	resID := "fmr_" + rand.Text()
+	storageKey := fmt.Sprintf("fm/%s/%s/%s/%s", b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, entryID)
+	entry := Entry{
+		ID:             entryID,
+		TenantID:       b.Ref.TenantID,
+		ScopeKind:      b.Ref.Kind,
+		ScopeID:        b.Ref.ID,
+		Kind:           KindFile,
+		ParentID:       strings.TrimSpace(req.ParentID),
+		Name:           strings.TrimSpace(req.Name),
+		NormalizedName: NormalizeName(req.Name),
+		StorageKey:     storageKey,
+		ContentType:    strings.TrimSpace(req.ContentType),
+		State:          StatePending,
+		CreatedBy:      b.Principal.ID,
+		Version:        1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	res := Reservation{
+		ID:            resID,
+		TenantID:      b.Ref.TenantID,
+		ScopeKind:     b.Ref.Kind,
+		ScopeID:       b.Ref.ID,
+		EntryID:       entryID,
+		ReservedBytes: req.ExpectedMaxSize,
+		PrincipalID:   b.Principal.ID,
+		State:         "active",
+		ExpiresAt:     now.Add(s.resTTL),
+		CreatedAt:     now,
+	}
+
+	// Short UOW 1: reserve quota + pending entry.
+	if err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return s.store.ReserveUpload(txCtx, entry, res, quotaLimit)
+	}); err != nil {
+		return Entry{}, err
+	}
+
+	failAndClean := func(cause error) (Entry, error) {
+		_ = s.blobs.Delete(context.WithoutCancel(ctx), storageKey)
+		_ = s.uowMgr.Within(context.WithoutCancel(ctx), uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+			return s.store.FailUpload(txCtx, entryID, resID, s.now())
+		})
+		return Entry{}, cause
+	}
+
+	// Outside transaction: read bounded by ReservedBytes + 1 to detect oversized streams.
+	limited := io.LimitReader(req.Reader, req.ExpectedMaxSize+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return failAndClean(err)
+	}
+	if int64(len(raw)) > req.ExpectedMaxSize {
+		return failAndClean(ErrTooLarge)
+	}
+	if s.validator != nil {
+		head := raw
+		if len(head) > 512 {
+			head = head[:512]
+		}
+		if err := s.validator.Validate(ctx, entry.ContentType, head, storageKey); err != nil {
+			return failAndClean(err)
+		}
+	}
+	sum := sha256.Sum256(raw)
+	shaHex := hex.EncodeToString(sum[:])
+	if err := s.blobs.Put(ctx, storageKey, bytes.NewReader(raw), int64(len(raw)), entry.ContentType); err != nil {
+		return failAndClean(err)
+	}
+
+	// Short UOW 2: finalize to Ready, consume reservation, update quota ledger.
+	var (
+		final Entry
+		oldKey string
+	)
+	if err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var fErr error
+		final, oldKey, fErr = s.store.FinalizeUpload(txCtx, entryID, resID, int64(len(raw)), shaHex, entry.ContentType, policy, s.now())
+		return fErr
+	}); err != nil {
+		return failAndClean(err)
+	}
+	if oldKey != "" && oldKey != storageKey {
+		_ = s.blobs.Delete(context.WithoutCancel(ctx), oldKey)
+	}
+	return final, nil
+}
+
+func (s *Service) Move(ctx context.Context, id, newParentID, newName string) (Entry, error) {
+	if !ValidName(newName) || strings.TrimSpace(id) == "" {
+		return Entry{}, ErrInvalid
+	}
+	var moved Entry
+	err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var mErr error
+		moved, mErr = s.store.MoveEntry(txCtx, id, strings.TrimSpace(newParentID), strings.TrimSpace(newName), s.now())
+		return mErr
+	})
+	return moved, err
+}
+
+func (s *Service) DeleteSoft(ctx context.Context, id string) (int64, error) {
+	var n int64
+	err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var dErr error
+		n, dErr = s.store.SoftDeleteSubtree(txCtx, id, s.now())
+		return dErr
+	})
+	return n, err
+}
+
+func (s *Service) ListTrash(ctx context.Context, rootsOnly bool) ([]Entry, error) {
+	return s.store.ListTrash(ctx, rootsOnly)
+}
+
+func (s *Service) RestoreBatch(ctx context.Context, batchAt time.Time) (int64, error) {
+	var n int64
+	err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var rErr error
+		n, rErr = s.store.RestoreBatch(txCtx, batchAt, s.now())
+		return rErr
+	})
+	return n, err
+}
+
+func (s *Service) Open(ctx context.Context, id string) (Entry, io.ReadCloser, error) {
+	entry, found, err := s.store.GetEntry(ctx, id)
+	if err != nil {
+		return Entry{}, nil, err
+	}
+	if !found || entry.State != StateReady || entry.DeletedAt != nil || entry.Kind != KindFile {
+		return Entry{}, nil, ErrNotFound
+	}
+	rc, err := s.blobs.Get(ctx, entry.StorageKey)
+	if err != nil {
+		return Entry{}, nil, err
+	}
+	return entry, rc, nil
+}
+
+// ListVisibleChildren returns children of parentID filtered by VisibilityFilter.
+// If any ancestor directory up to root is missing, deleted, or invisible, nil is returned.
+func (s *Service) ListVisibleChildren(ctx context.Context, parentID string) ([]Entry, error) {
+	parentID = strings.TrimSpace(parentID)
+	if s.visibility != nil && parentID != "" {
+		cur := parentID
+		seen := map[string]bool{}
+		for cur != "" {
+			if seen[cur] {
+				return nil, nil
+			}
+			seen[cur] = true
+			anc, found, err := s.store.GetEntry(ctx, cur)
+			if err != nil {
+				return nil, err
+			}
+			if !found || anc.DeletedAt != nil || !s.visibility(ctx, anc) {
+				return nil, nil
+			}
+			cur = anc.ParentID
+		}
+	}
+	children, err := s.store.ListChildren(ctx, parentID)
+	if err != nil || s.visibility == nil {
+		return children, err
+	}
+	out := make([]Entry, 0, len(children))
+	for _, ch := range children {
+		if s.visibility(ctx, ch) {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
+}
+
+// RunCleanup reclaims expired upload reservations and purges trashed entries
+// older than trashRetention inside a short UOW, then deletes purged physical
+// blobs outside the transaction.
+func (s *Service) RunCleanup(ctx context.Context, trashRetention time.Duration) (CleanupReport, error) {
+	if ctx == nil || trashRetention < 0 {
+		return CleanupReport{}, ErrInvalid
+	}
+	if err := uow.Check(ctx, false); err == nil {
+		return CleanupReport{}, ErrTxForbidden
+	}
+	cs, ok := s.store.(CleanupStore)
+	if !ok {
+		return CleanupReport{}, ErrInvalid
+	}
+	now := s.now()
+	cutoff := now.Add(-trashRetention)
+	var (
+		rep  CleanupReport
+		keys []string
+	)
+	if err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		released, err := cs.ReclaimExpiredReservations(txCtx, now)
+		if err != nil {
+			return err
+		}
+		purgedKeys, purgedCount, err := cs.PurgeExpiredTrash(txCtx, cutoff)
+		if err != nil {
+			return err
+		}
+		rep.ReservationsReleased = released
+		rep.TrashPurged = purgedCount
+		keys = purgedKeys
+		return nil
+	}); err != nil {
+		return CleanupReport{}, err
+	}
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if err := s.blobs.Delete(ctx, key); err == nil {
+			rep.BlobsDeleted++
+		}
+	}
+	return rep, nil
+}

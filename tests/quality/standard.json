@@ -27,7 +27,8 @@
     "persistence/bob",
     "persistence/ent",
     "platform/blob/s3",
-    "platform/cache/redis"
+    "platform/cache/redis",
+    "platform/tabular/excel"
   ],
   "dimensions": {
     "T1_unit_and_coverage": {
@@ -66,7 +67,12 @@
         "persistence/migration:FuzzExtractPostgresRLS",
         "transport/http:FuzzCORSMiddlewareOrigin",
         "transport/http:FuzzVersionedRouterDispatch",
-        "platform/httpclient:FuzzValidateTargetURLAndRedact"
+        "platform/httpclient:FuzzValidateTargetURLAndRedact",
+        "transport/http:FuzzRouteScopeResolver",
+        "security/scope:FuzzScopeAncestryChain",
+        "security/pii:FuzzPIICodecAndBlindIndex",
+        "kernel/cache:FuzzKeyEncodeAndMemoryStore",
+        "security/policy:FuzzCachedGrantStoreMatchesInner"
       ]
     },
     "T3_adversarial_security": {
@@ -115,7 +121,15 @@
         "modules/aiworkspace:TestMCPConnectionSecretRefAndSSRFValidation",
         "modules/aiagent/http:TestAgentSSEClearsWriteDeadlineAndRejectsUnauthenticated",
         "tools/archguard:TestAppArchitectureIronCage",
-        "security/scope:TestRegistryBuilderValidationAndDiamondKahnLinearization"
+        "security/scope:TestRegistryBuilderValidationAndDiamondKahnLinearization",
+        "kernel/cache:TestKeyValidationAndCollisionFreedom",
+        "security/keyring:TestKeyRingCacheNoSecretInExternalStoreAndClusterInvalidation",
+        "modules/identity:TestIdentityCacheRedactionHitsAndImmediateRevocation",
+        "persistence/tenantdb:TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt",
+        "persistence/uow:TestInWriteTransactionReadOnlyChildInsideRWRoot",
+        "tenancy:TestCachedAuthorityReadWriteAdmitBypassesRequestMemo",
+        "platform/cache:TestScopedZeroWriteMissLongTTLAndBoundedKey",
+        "modules/organization:TestOrganizationReadWriteAdmitBypassesRequestMemo"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -146,7 +160,18 @@
         "modules/aitools:TestExecutorApprovalLifecycleConcurrencyAndUnknownReconciliation",
         "modules/aitools/database:TestApprovalStoreSQLiteCRUDIsolationEncryptionAndCAS",
         "modules/aiagent:TestAgentMultiToolPauseResumeNoReplayAndRevocationBlocked",
-        "security/scope:TestAncestorsConcurrentLinearization"
+        "security/scope:TestAncestorsConcurrentLinearization",
+        "kernel/cache:TestSingleflightBarrierCancelFenceAndPanic",
+        "security/policy:TestCachedGrantStoreEpochCascadeAndConcurrency",
+        "persistence/uow:TestCacheReadStampedSlowReaderBarrier",
+        "persistence/uow:TestCacheInvalidateAfterCommitNestedSavepoints",
+        "security/keyring:TestKeyRingCacheSlowReaderBarrierWithDeleteFailure",
+        "tenancy:TestCachedAuthoritySlowReaderBarrier",
+        "security/scope/hierarchy:TestHierarchyAncestorSeqlockCrossTenantAndAdmitOptIn",
+        "modules/organization:TestOrganizationParentSuspendSeqlockCrossTenantAndAdmitOptIn",
+        "modules/identity:TestIdentitySlowReaderBarrierMaybeTouchAndLegacyRevision",
+        "modules/apikey:TestAPIKeySlowReaderBarrierAndConcurrentRotateRevoke",
+        "modules/tenantmanagement:TestTenantManagementSlowReaderBarrierDSNCiphertextAndLifecycleSync"
       ]
     },
     "T5_real_3db_portability": {
@@ -197,7 +222,8 @@
         "modules/serialnumber",
         "modules/objectversioning",
         "modules/aitools",
-        "modules/aiworkspace"
+        "modules/aiworkspace",
+        "kernel/cache"
       ]
     }
   }

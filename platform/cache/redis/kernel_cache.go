@@ -1,0 +1,331 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+)
+
+type kFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	value    []byte
+	err      error
+	panicked bool
+	panicVal any
+	fenced   bool
+	deleted  bool
+}
+
+// KernelCache implements kernel/cache.Store and kernel/cache.SetNXStore on top
+// of a go-redis UniversalClient using collision-free key encoding, pipelined
+// batch operations, and ref-counted in-process singleflight coalescing with
+// write/delete fencing (leader cancellation never poisons live waiters).
+type KernelCache struct {
+	client goredis.UniversalClient
+	prefix string
+
+	mu      sync.Mutex
+	flights map[string]*kFlight
+}
+
+var (
+	_ kcache.Store            = (*KernelCache)(nil)
+	_ kcache.SetNXStore       = (*KernelCache)(nil)
+	_ kcache.BackendDescriber = (*KernelCache)(nil)
+)
+
+// NewKernelCache creates a Redis-backed kernel/cache.Store.
+func NewKernelCache(client goredis.UniversalClient, opts ...Option) (*KernelCache, error) {
+	if client == nil {
+		return nil, kcache.ErrInvalid
+	}
+	prefix := strings.TrimSuffix(resolvePrefix(opts), ":")
+	if prefix != "" {
+		if _, err := kcache.Encode(prefix, kcache.Key{Namespace: "n", Partition: "p", Kind: "k", ID: "i"}); err != nil {
+			return nil, err
+		}
+	}
+	return &KernelCache{
+		client:  client,
+		prefix:  prefix,
+		flights: make(map[string]*kFlight),
+	}, nil
+}
+
+// Backend implements kernel/cache.BackendDescriber.
+func (*KernelCache) Backend() string { return "redis" }
+
+func (c *KernelCache) fullKey(k kcache.Key) (string, error) {
+	return kcache.Encode(c.prefix, k)
+}
+
+func (c *KernelCache) Get(ctx context.Context, k kcache.Key) ([]byte, bool, error) {
+	if ctx == nil {
+		return nil, false, kcache.ErrInvalid
+	}
+	ek, err := c.fullKey(k)
+	if err != nil {
+		return nil, false, err
+	}
+	val, err := c.client.Get(ctx, ek).Bytes()
+	if errors.Is(err, goredis.Nil) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return val, true, nil
+}
+
+func (c *KernelCache) Set(ctx context.Context, k kcache.Key, value []byte, ttl time.Duration) error {
+	if ctx == nil || ttl <= 0 {
+		return kcache.ErrInvalid
+	}
+	ek, err := c.fullKey(k)
+	if err != nil {
+		return err
+	}
+	c.fenceFlight(ek, false)
+	return c.client.Set(ctx, ek, value, ttl).Err()
+}
+
+// SetNX atomically sets k only if it does not already exist in Redis.
+func (c *KernelCache) SetNX(ctx context.Context, k kcache.Key, value []byte, ttl time.Duration) (bool, error) {
+	if ctx == nil || ttl <= 0 {
+		return false, kcache.ErrInvalid
+	}
+	ek, err := c.fullKey(k)
+	if err != nil {
+		return false, err
+	}
+	ok, err := c.client.SetNX(ctx, ek, value, ttl).Result()
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		c.fenceFlight(ek, false)
+	}
+	return ok, nil
+}
+
+func (c *KernelCache) Delete(ctx context.Context, k kcache.Key) error {
+	return c.DeleteMany(ctx, k)
+}
+
+func (c *KernelCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error {
+	if ctx == nil {
+		return kcache.ErrInvalid
+	}
+	if len(keys) == 0 {
+		return ctx.Err()
+	}
+	encoded := make([]string, len(keys))
+	for i, k := range keys {
+		ek, err := c.fullKey(k)
+		if err != nil {
+			return err
+		}
+		encoded[i] = ek
+	}
+	for _, ek := range encoded {
+		c.fenceFlight(ek, true)
+	}
+	return c.client.Del(ctx, encoded...).Err()
+}
+
+func (c *KernelCache) GetMany(ctx context.Context, keys []kcache.Key) (map[kcache.Key][]byte, error) {
+	if ctx == nil {
+		return nil, kcache.ErrInvalid
+	}
+	if len(keys) == 0 {
+		return map[kcache.Key][]byte{}, nil
+	}
+	encoded := make([]string, len(keys))
+	for i, k := range keys {
+		ek, err := c.fullKey(k)
+		if err != nil {
+			return nil, err
+		}
+		encoded[i] = ek
+	}
+	pipe := c.client.Pipeline()
+	cmds := make([]*goredis.StringCmd, len(encoded))
+	for i, ek := range encoded {
+		cmds[i] = pipe.Get(ctx, ek)
+	}
+	_, err := pipe.Exec(ctx)
+	if err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+	out := make(map[kcache.Key][]byte, len(keys))
+	for i, cmd := range cmds {
+		val, cerr := cmd.Bytes()
+		if errors.Is(cerr, goredis.Nil) {
+			continue
+		}
+		if cerr != nil {
+			return nil, cerr
+		}
+		out[keys[i]] = val
+	}
+	return out, nil
+}
+
+func (c *KernelCache) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
+	if ctx == nil || ttl <= 0 {
+		return kcache.ErrInvalid
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	encoded := make([]string, len(items))
+	for i, it := range items {
+		ek, err := c.fullKey(it.Key)
+		if err != nil {
+			return err
+		}
+		encoded[i] = ek
+	}
+	pipe := c.client.Pipeline()
+	for i, ek := range encoded {
+		c.fenceFlight(ek, false)
+		pipe.Set(ctx, ek, items[i].Value, ttl)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+func (c *KernelCache) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
+	if ctx == nil || ttl <= 0 || load == nil {
+		return nil, kcache.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if val, hit, err := c.Get(ctx, k); err != nil || hit {
+		return val, err
+	}
+	ek, err := c.fullKey(k)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	var (
+		f      *kFlight
+		leader bool
+	)
+	if existing := c.flights[ek]; existing != nil && !existing.fenced {
+		f = existing
+		f.waiters++
+	} else {
+		leader = true
+		loadCtx, loadCancel := context.WithCancel(context.WithoutCancel(ctx))
+		f = &kFlight{
+			done:    make(chan struct{}),
+			cancel:  loadCancel,
+			waiters: 1,
+		}
+		c.flights[ek] = f
+		go c.runFlight(ek, f, loadCtx, load, ttl)
+	}
+	c.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		c.leaveFlight(ek, f)
+		return nil, ctx.Err()
+	case <-f.done:
+		if leader && f.panicked {
+			panic(f.panicVal)
+		}
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]byte(nil), f.value...), nil
+	}
+}
+
+func (c *KernelCache) runFlight(ek string, f *kFlight, loadCtx context.Context, load func(context.Context) ([]byte, error), ttl time.Duration) {
+	defer f.cancel()
+	var (
+		val      []byte
+		err      error
+		panicked bool
+		panicVal any
+	)
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				panicked = true
+				panicVal = p
+				err = kcache.ErrInvalid
+			}
+		}()
+		val, err = load(loadCtx)
+		if err == nil {
+			err = loadCtx.Err()
+		}
+	}()
+	c.mu.Lock()
+	shouldWrite := err == nil && !f.fenced && f.waiters > 0
+	c.mu.Unlock()
+	if shouldWrite {
+		if setOK, setErr := c.client.SetNX(loadCtx, ek, val, ttl).Result(); setErr == nil && setOK {
+			c.mu.Lock()
+			wasDeleted := f.deleted
+			c.mu.Unlock()
+			if wasDeleted {
+				_ = c.client.Del(loadCtx, ek).Err()
+			}
+		}
+	}
+	c.finishFlight(ek, f, val, err, panicked, panicVal)
+}
+
+func (c *KernelCache) leaveFlight(ek string, f *kFlight) {
+	c.mu.Lock()
+	f.waiters--
+	shouldCancel := f.waiters == 0
+	if shouldCancel && c.flights[ek] == f {
+		delete(c.flights, ek)
+	}
+	cancel := f.cancel
+	c.mu.Unlock()
+	if shouldCancel && cancel != nil {
+		cancel()
+	}
+}
+
+func (c *KernelCache) fenceFlight(ek string, isDelete bool) {
+	c.mu.Lock()
+	if f := c.flights[ek]; f != nil {
+		f.fenced = true
+		if isDelete {
+			f.deleted = true
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *KernelCache) finishFlight(ek string, f *kFlight, val []byte, err error, panicked bool, panicVal any) {
+	c.mu.Lock()
+	if err == nil {
+		f.value = append([]byte(nil), val...)
+	}
+	f.err = err
+	f.panicked = panicked
+	f.panicVal = panicVal
+	if c.flights[ek] == f {
+		delete(c.flights, ek)
+	}
+	close(f.done)
+	c.mu.Unlock()
+}

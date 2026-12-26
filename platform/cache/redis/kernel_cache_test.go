@@ -1,0 +1,350 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	kconfig "github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/kernel/di"
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	"github.com/pangolin-framework/pangolin/kernel/runtime"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+)
+
+func (p *fakePipeline) GetDel(context.Context, string) *goredis.StringCmd { return nil }
+
+func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
+	if _, err := NewKernelCache(nil); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatal("nil client")
+	}
+	if _, err := NewKernelCache(newFakeRedis(), WithPrefix("bad*")); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatal("bad prefix")
+	}
+	fake := newFakeRedis()
+	kc, err := NewKernelCache(fake, WithPrefix("app:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kcache.BackendOf(kc) != "redis" {
+		t.Fatalf("backend=%q", kcache.BackendOf(kc))
+	}
+	ctx := t.Context()
+	k1, _ := kcache.NewKey("ns", "t1", "k", "1")
+	k2, _ := kcache.NewKey("ns", "t1", "k", "2")
+	hk, _ := kcache.HostKey("ns", "k", "1")
+
+	if err := kc.Set(ctx, k1, []byte("a"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := kc.Set(ctx, hk, []byte("h"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if v, hit, err := kc.Get(ctx, k1); err != nil || !hit || string(v) != "a" {
+		t.Fatalf("Get k1: %q %v %v", v, hit, err)
+	}
+	if v, hit, err := kc.Get(ctx, hk); err != nil || !hit || string(v) != "h" {
+		t.Fatalf("Get hk: %q %v %v", v, hit, err)
+	}
+	if _, hit, err := kc.Get(ctx, k2); err != nil || hit {
+		t.Fatalf("Get missing k2: %v %v", hit, err)
+	}
+	if err := kc.SetMany(ctx, []kcache.Item{{Key: k1, Value: []byte("a1")}, {Key: k2, Value: []byte("a2")}}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	many, err := kc.GetMany(ctx, []kcache.Key{k1, k2, hk})
+	if err != nil || len(many) != 3 || string(many[k2]) != "a2" {
+		t.Fatalf("GetMany: %+v %v", many, err)
+	}
+	if err := kc.DeleteMany(ctx, k1, k2); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, _ := kc.Get(ctx, k1); hit {
+		t.Fatal("k1 should be deleted")
+	}
+
+	// Singleflight + delete fence.
+	ksf, _ := kcache.NewKey("ns", "t1", "sf", "1")
+	var loads atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = kc.Load(ctx, ksf, time.Minute, func(context.Context) ([]byte, error) {
+			loads.Add(1)
+			close(entered)
+			<-release
+			return []byte("stale"), nil
+		})
+	}()
+	<-entered
+	go func() {
+		defer wg.Done()
+		_ = kc.Delete(ctx, ksf)
+		close(release)
+	}()
+	wg.Wait()
+	if loads.Load() != 1 {
+		t.Fatalf("expected 1 load, got %d", loads.Load())
+	}
+
+	// SetNX creates once, rejects duplicate.
+	knx, _ := kcache.NewKey("ns", "t1", "nx", "1")
+	if ok, err := kc.SetNX(ctx, knx, []byte("first"), time.Minute); err != nil || !ok {
+		t.Fatalf("first SetNX: ok=%v err=%v", ok, err)
+	}
+	if ok, err := kc.SetNX(ctx, knx, []byte("second"), time.Minute); err != nil || ok {
+		t.Fatalf("second SetNX must return false: ok=%v err=%v", ok, err)
+	}
+
+	// Leader cancellation must NOT poison live waiters in KernelCache.Load.
+	klc, _ := kcache.NewKey("ns", "t1", "sf", "leadercancel")
+	lcEntered := make(chan struct{})
+	lcRelease := make(chan struct{})
+	leaderCtx, leaderCancel := context.WithCancel(ctx)
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := kc.Load(leaderCtx, klc, time.Minute, func(lctx context.Context) ([]byte, error) {
+			close(lcEntered)
+			<-lcRelease
+			if lctx.Err() != nil {
+				return nil, lctx.Err()
+			}
+			return []byte("redis-survived"), nil
+		})
+		leaderErr <- err
+	}()
+	<-lcEntered
+	waitVal := make(chan string, 1)
+	waitErr := make(chan error, 1)
+	go func() {
+		v, err := kc.Load(ctx, klc, time.Minute, func(context.Context) ([]byte, error) {
+			t.Error("waiter must coalesce")
+			return nil, nil
+		})
+		waitErr <- err
+		waitVal <- string(v)
+	}()
+	// Wait until waiter joins flight map.
+	eklc, _ := kcache.Encode("app", klc)
+	for {
+		kc.mu.Lock()
+		f := kc.flights[eklc]
+		waiting := f != nil && f.waiters >= 2
+		kc.mu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waiter exited early: %v", err)
+		default:
+		}
+	}
+	leaderCancel()
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled leader expected context.Canceled, got %v", err)
+	}
+	close(lcRelease)
+	if err := <-waitErr; err != nil {
+		t.Fatalf("live waiter poisoned by leader cancel: %v", err)
+	}
+	if got := <-waitVal; got != "redis-survived" {
+		t.Fatalf("waiter value=%q, want redis-survived", got)
+	}
+
+	// Fault propagation.
+	fake.forceErr = errors.New("boom")
+	if _, _, err := kc.Get(ctx, k1); err == nil {
+		t.Fatal("expected redis error")
+	}
+	if _, err := kc.GetMany(ctx, []kcache.Key{k1}); err == nil {
+		t.Fatal("expected redis GetMany error")
+	}
+	fake.forceErr = nil
+
+	// redis.Module preserves config-bound CacheOptions (KeyPrefix & RequireDistributed) when CacheOptions is nil.
+	rm := &Module{
+		Client:     fake,
+		AppName:    "demo",
+		AppVersion: "v1",
+	}
+	defaults := []kconfig.Source{{Name: "defaults", Values: map[string]string{
+		"uow.default_timeout":        "5s",
+		"uow.cleanup_timeout":        "2s",
+		"uow.hook_timeout":           "1s",
+		"uow.max_requires_new_depth": "4",
+		"cache.require_distributed":  "true",
+		"cache.key_prefix":           "cfgpfx",
+	}}}
+	h, err := runtime.New(runtime.Options{
+		DrainTimeout:   time.Second,
+		CleanupTimeout: time.Second,
+		Clock:          clock.NewSentinelFake(),
+	}, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartRoot(ctx, h, rm, &redisConsumerMod{}); err != nil {
+		t.Fatalf("StartRoot with redis.Module: %v", err)
+	}
+	_ = h.Stop(ctx)
+
+	// Nil Client fails closed.
+	var badMod Module
+	if err := badMod.Configure(nil); err == nil || !strings.Contains(err.Error(), "nil Client") {
+		t.Fatalf("expected nil Client error, got %v", err)
+	}
+
+	// #4: redis.Module distinguishes explicit WithPrefix("") from omitted WithPrefix,
+	// and forwards ScopedOptions to platform/cache.NewScoped.
+	rmEmpty := &Module{
+		Client:        fake,
+		Options:       []Option{WithPrefix("")},
+		AppName:       "demo",
+		AppVersion:    "v1",
+		ScopedOptions: []cache.ScopedOption{cache.WithMinPrivateVersionTTL(5 * time.Minute)},
+	}
+	hEmpty, err := runtime.New(runtime.Options{
+		DrainTimeout:   time.Second,
+		CleanupTimeout: time.Second,
+		Clock:          clock.NewSentinelFake(),
+	}, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartRoot(ctx, hEmpty, rmEmpty, &emptyPrefixConsumerMod{}); err != nil {
+		t.Fatalf("StartRoot with explicit empty prefix: %v", err)
+	}
+	if err := hEmpty.Stop(ctx); err != nil {
+		t.Fatalf("hEmpty.Stop: %v", err)
+	}
+
+	// #8.1: KernelCache.runFlight uses SetNX (never overwrites concurrent Set).
+	fake2 := newFakeRedis()
+	kc2, err := NewKernelCache(fake2, WithPrefix("sf2:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	knw, err := kcache.NewKey("ns", "t1", "sf", "no-overwrite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nwEntered := make(chan struct{})
+	nwRelease := make(chan struct{})
+	loadDone := make(chan error, 1)
+	go func() {
+		_, lerr := kc2.Load(ctx, knw, time.Minute, func(context.Context) ([]byte, error) {
+			close(nwEntered)
+			<-nwRelease
+			return []byte("stale-from-load"), nil
+		})
+		loadDone <- lerr
+	}()
+	<-nwEntered
+	if err := kc2.Set(ctx, knw, []byte("fresh-from-set"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	close(nwRelease)
+	if err := <-loadDone; err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := kc2.Get(ctx, knw); err != nil || !hit || string(got) != "fresh-from-set" {
+		t.Fatalf("slow Load overwrote concurrent Set: hit=%v val=%q err=%v", hit, got, err)
+	}
+
+	// #8.1b: Delete racing after SetNX succeeds triggers cleanup Del via f.deleted fence.
+	hookFake := &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}
+	kc3, err := NewKernelCache(hookFake, WithPrefix("sf3:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kdel, err := kcache.NewKey("ns", "t1", "sf", "delete-after-setnx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookFake.onSetNX = func(key string) {
+		if err := kc3.Delete(ctx, kdel); err != nil {
+			t.Errorf("concurrent Delete failed: %v", err)
+		}
+	}
+	if _, err := kc3.Load(ctx, kdel, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("raced-val"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := kc3.Get(ctx, kdel); err != nil || hit {
+		t.Fatalf("Delete racing after SetNX must clean up key: hit=%v err=%v", hit, err)
+	}
+}
+
+type setNXHookRedisClient struct {
+	*fakeRedisClient
+	onSetNX func(key string)
+}
+
+func (s *setNXHookRedisClient) SetNX(ctx context.Context, key string, value any, ttl time.Duration) *goredis.BoolCmd {
+	cmd := s.fakeRedisClient.SetNX(ctx, key, value, ttl)
+	if ok, err := cmd.Result(); err == nil && ok && s.onSetNX != nil {
+		fn := s.onSetNX
+		s.onSetNX = nil
+		fn(key)
+	}
+	return cmd
+}
+
+type emptyPrefixConsumerMod struct{}
+
+func (*emptyPrefixConsumerMod) ModuleMetadata() module.Metadata {
+	return module.Metadata{Name: "empty-prefix-consumer", Version: "0.1.0"}
+}
+func (*emptyPrefixConsumerMod) DependsOn() []module.Ref { return []module.Ref{module.Of[Module]()} }
+func (*emptyPrefixConsumerMod) Start(ctx context.Context, rt module.Runtime) error {
+	ks, err := di.ResolveCache(ctx, rt.Services())
+	if err != nil {
+		return err
+	}
+	kc, ok := ks.(*KernelCache)
+	if !ok || kc.prefix != "" {
+		return errors.New("explicit WithPrefix(\"\") must override host key_prefix")
+	}
+	return nil
+}
+
+type redisConsumerMod struct{}
+
+func (*redisConsumerMod) ModuleMetadata() module.Metadata {
+	return module.Metadata{Name: "consumer", Version: "0.1.0"}
+}
+func (*redisConsumerMod) DependsOn() []module.Ref { return []module.Ref{module.Of[Module]()} }
+func (*redisConsumerMod) Start(ctx context.Context, rt module.Runtime) error {
+	ks, err := di.ResolveCache(ctx, rt.Services())
+	if err != nil || kcache.BackendOf(ks) != "redis" {
+		return errors.New("expected redis kernel/cache.Store")
+	}
+	opts, err := di.ResolveCacheOptions(ctx, rt.Services())
+	if err != nil || !opts.RequireDistributed || opts.KeyPrefix != "cfgpfx" {
+		return errors.New("expected config-bound CacheOptions preserved")
+	}
+	kc, ok := ks.(*KernelCache)
+	if !ok || kc.prefix != "cfgpfx" {
+		return errors.New("expected KernelCache to inherit config key_prefix")
+	}
+	ps, err := module.Resolve[cache.Store](ctx, rt.Services())
+	if err != nil || ps == nil {
+		return errors.New("expected exported platform/cache.Store")
+	}
+	return nil
+}
+
+var _ goredis.UniversalClient = (*fakeRedisClient)(nil)

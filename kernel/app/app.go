@@ -9,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -42,6 +43,8 @@ type runOptions struct {
 	participants   []runtime.Participant
 	clock          clock.Clock
 	uid            uid.Generator
+	cache          cache.Store
+	cacheOptions   *cache.Options
 	onReady        []func()
 	rootVisitor    runtime.RootVisitor
 	hasRootVisitor bool
@@ -85,6 +88,20 @@ func WithClock(clk clock.Clock) RunOption {
 // kernel/runtime for the application composition.
 func WithUID(gen uid.Generator) RunOption {
 	return func(o *runOptions) { o.uid = gen }
+}
+
+// WithCache overrides the shared Singleton kernel/cache.Store registered by
+// kernel/runtime for the application composition.
+func WithCache(store cache.Store) RunOption {
+	return func(o *runOptions) { o.cache = store }
+}
+
+// WithCacheOptions sets host cache option defaults before config.Reader overlays cache.*.
+func WithCacheOptions(opts cache.Options) RunOption {
+	return func(o *runOptions) {
+		cloned := opts.Clone()
+		o.cacheOptions = &cloned
+	}
 }
 
 // WithRootVisitor registers a single-pass RootVisitor executed once per module
@@ -168,6 +185,8 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 		StartupChecks:  o.startupChecks,
 		Clock:          o.clock,
 		UID:            o.uid,
+		Cache:          o.cache,
+		CacheOptions:   o.cacheOptions,
 	}, sources, o.participants...)
 	if err != nil {
 		return err

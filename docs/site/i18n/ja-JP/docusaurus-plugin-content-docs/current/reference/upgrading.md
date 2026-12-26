@@ -13,6 +13,30 @@ import TabItem from '@theme/TabItem';
 
 ---
 
+## `v0.10.0` から `v0.11.0-dev` へのアップグレード（プレビュー：コンプライアンス・業務協業・運用コントロールプレーン）
+
+:::tip[New in v0.11.0-dev]
+`v0.11.0-dev` は `v0.10.0` 上に構築され、宣言的カスタム Scope 階層（`security/scope/hierarchy`・`persistence/scopecatalog`・`--preset scope`）、PII フィールド暗号化と監査差分（`security/pii`・`platform/audit`）、オブジェクトメタデータ／コメント／編集ロック、メールとアプリ内通知、ファイル管理と表形式 I/O（`platform/tabular` + 分離サブモジュール `platform/tabular/excel`）、承認と動的ワークフロー、および Host／Events／Jobs HTTP コントロールプレーンを提供します。**ルート `go.mod` への新規サードパーティ依存なし・履歴マイグレーション変更なし。**
+:::
+
+1. **オプション新規サブモジュール**：`.xlsx` ストリーミング I/O は独立サブモジュール `platform/tabular/excel`（`excelize/v2`）に分離され、Excel 機能が必要なプロジェクトのみ導入します。
+2. **追加型マイグレーション（`4960001`–`4960012`、有効化モジュールのみ適用）**：
+   - `4960001_scope_authority_open_catalog.sql`（`persistence/scopecatalog`、PostgreSQL 専用）
+   - `4960002_aiworkspace_ancestry_rls.sql`（`modules/aiworkspace/database`、PostgreSQL 専用）
+   - `4960003_declarative_scopes.sql`（`security/scope/hierarchy/database`、3 エンジン）
+   - `4960004_objectmetadata.sql`（`modules/objectmetadata/database`、3 エンジン）
+   - `4960005_objectlocking.sql`（`modules/objectlocking/database`、3 エンジン）
+   - `4960006_sharelink_v2.sql`（`modules/sharelink/database`、3 エンジン）
+   - `4960007_notification.sql`（`modules/notification/database`、3 エンジン）
+   - `4960008_filemanagement.sql`（`modules/filemanagement/database`、3 エンジン）
+   - `4960009_workflow_dynamic.sql`（`modules/workflow/database`、3 エンジン）
+   - `4960010_approval.sql`（`modules/approval/database`、3 エンジン）
+   - `4960011_tenantmanagement.sql`（`modules/tenantmanagement/database`、3 エンジン）
+   - `4960012_jobs_cron_control.sql`（`platform/jobs/database`、3 エンジン）
+3. **新規オプション HTTP コントロールプレーンとミドルウェア**：`modules/tenantmanagement/http`（`Host-only`）、`events/http`（trace 検証付きデッドレター再送）、`platform/jobs/http`（UOW 内キャンセル／再送および Cron 制御）、`modules/sharelink/http` 短縮コード API・`SuspendMiddleware()`。
+
+---
+
 ## `v0.9.2` から `v0.10.0` へのアップグレード（AI 鉄籠・Scope DAG SPI・PG RLS 2 モード・`pangolintest`・ネットワーク境界）
 
 :::tip[New in v0.10.0]

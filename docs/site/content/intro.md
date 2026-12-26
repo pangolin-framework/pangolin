@@ -64,28 +64,52 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 本版本（v0.10.0）支援現況
+## 版本演進與目前支援現況（v0.11.0-dev）
 
-本文件對應 **panGOlin Framework v0.10.0** 正式版本（已發布版本 `v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於上方版本選單的 **`v0.9.2`**／**`v0.9.1`**／**`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 歷史快照中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本完整取代）。
+本分支為開發中的 **panGOlin Framework `v0.11.0-dev`**（建構於 `v0.10.0` 正式版本之上）。已發布版本（`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）之完整文件保留於上方版本選單；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代。
 
-- **v0.1.0 基座功能**：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與高階 `CommandResult`／`QueryResult`、PostgreSQL／MySQL／SQLite 中立資料存取、可擴充身分驗證與多租戶／可選組織治理、Local Event 與 Outbox／Inbox 可靠配送、持久化背景工作（Jobs）與容量背壓、OpenTelemetry 觀測與健康檢查、分層 Settings／Features／Scoped Cache、可選 SignalR 即時通訊，以及 `pangolin` CLI。
-- **v0.2.0 新增能力**：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`kernel/config` 環境變數命名風格（`EnvSource`）](fundamentals/configuration.mdx)、[Entity-First 與設定驅動跨資料庫設計](data/entity-first.md)、[型別安全 DataFilter 與查詢建構](data/data-filtering-and-queries.md)、[可選 `persistence/bob` Adapter](data/bob-adapter.md)、[資料種子（`persistence/seed`）與 `pangolin seed`](data/seeding.md)、[架構護欄（`tools/archguard`）與反模式指南](reference/archguard-and-anti-patterns.md)，以及多國語言文件（`zh-Hant`、`en`、`ja-JP`）。
-- **v0.3.0 新增能力與 `v0.2.0` 缺陷修正**：[內建認證模組總覽](security/auth-modules/overview.md)（[帳號與登入](security/auth-modules/accounts.md)、[OIDC](security/auth-modules/oidc.md)、[API Key](security/auth-modules/api-keys.md)、[裝置金鑰](security/auth-modules/device-login.md)）、[持久化金鑰庫（`security/keyring`）](security/keyring.md)、[單租戶模式預設](security/single-tenant.md)、[權限定義註冊表與自訂角色](security/authorization.mdx)、[持久化加密設定與組態鎖定](platform/settings.mdx)、[HTTP 安全強化](security/http-hardening.md)與[嵌入式 SPA 託管](security/spa-hosting.md)、[API 版本控管與 OpenAPI](security/api-versioning.md)，以及[18 項 `v0.2.0` 核心審計缺陷修正（`PGL-001`–`PGL-018`）與升級遷移指南](reference/upgrading.md)。
-- **v0.4.0 新增能力（分散式基礎設施與 SaaS 營運）**：[Typed／Batch／Ephemeral 快取](platform/cache.md)與[獨立 `platform/cache/redis` 子模組](platform/redis-adapter.md)、[分散式鎖（Memory／PG Advisory Lock／Redis Lua + Fencing Token）](platform/distributed-locks-and-redis.md)、[多維度限流與登入防爆破節流](platform/rate-limiting.md)、[執行期多國語系（VFS + DB 覆寫 + `archguard` 靜態鍵檢查）與租戶時區](platform/i18n-and-timezones.md)、[方案與配額管理（Editions / Plans）](platform/editions-and-quotas.md)、[Blob 容器儲存（Local + 獨立 `platform/blob/s3` + 配額與孤兒 GC）](platform/blob-storage.md)、[稽核 SHA-256 Hash-Chain／驗證後歸檔／查詢匯出](platform/audit-logging.md)與[純標準庫 5 欄位 Cron 排程](platform/jobs.md)，以及 [Outgoing Webhooks（SSRF 防護／簽章輪替）](platform/webhooks-and-sharelinks.md)與[受限分享碼（Share Links）](security/share-links.md)。
-- **v0.5.0 新增能力（業務文件模組、工作流與多服務演進）**：[宣告式狀態機與三庫遷移歷史（`platform/statemachine`）](platform/state-machine.md)、[三庫原子序列與租戶自組里程表發號機（`platform/sequence` + `modules/serialnumber` 含 `OverflowTiers`）](platform/serial-numbers.md)、[物件標籤與獨立 ShareLink 橋接（`modules/objecttags`）](modules/object-tags.md)、[物件版本、正規化去重與 Blob 覆寫留版橋接（`modules/objectversioning`）](modules/object-versioning.md)、[DB-Backed 長流程引擎（`modules/workflow`）](modules/workflow-and-saga.md)與[事件驅動 Saga（`modules/processmanager`）](modules/process-manager-saga.md)，以及[簽章跨服務 Context 傳遞](security/http-propagation.md)、[動態定義儲存](platform/dynamic-definitions.md)、[Per-Tenant 獨立資料庫路由](platform/multi-service-and-tenant-db.md)與[實體擴充欄位（`ExtraProperties`）](domain/extra-properties.md)。
-- **v0.6.0 新增能力（公鑰帶外認證標準化與稽核四層擴充）**：[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`，遵循 RFC 10027 Section 6.1.16 並正式取代作廢之 `modules/deviceauth`）](security/auth-modules/pubkey-auth.md)，以及 [`platform/audit` 與 `platform/audit/http` 四層正交擴充（`domain.ExtraProperties`、敏感鍵防護、跨三庫 B-Tree `record_attributes`、多動作／Keyset 遊標與可插拔雜湊鏈）](platform/audit-logging.md)。
-- **v0.7.0 新增能力與修復（全模組 UOW 對齊、企業認證／權限／API Key 與離線稽核驗證）**：修復 OIDC `RequireApproval` 漏存 `ExternalLink`、保留當前 Session 改密後修訂號同步與六組 DB Store（`identity`/`oidc`/`pubkeyauth`/`apikey`/`keyring`/`settings`）納入 `persistence/uow` 交易邊界；擴充[選填 Email 與帳號生命週期／動態 TTL／閒置逾時](security/auth-modules/accounts.md)、[企業私網／自簽 CA OIDC 與外接 `StateStore`](security/auth-modules/oidc.md)、[角色名反查／批次計數／原子級聯刪除](security/authorization.mdx)、[公鑰撤銷元資料與 Base64 相容](security/auth-modules/pubkey-auth.md)、[標準 Base62 API Key 前綴設定連動與撤銷原因](security/auth-modules/api-keys.md)，以及[稽核歸檔乾跑預覽與離線雜湊鏈端對端驗證](platform/audit-logging.md)。
-- **v0.7.1 統一可 DI 時鐘與靜態反繞過護欄（取代並 `retract v0.7.0`）**：新增零依賴 [`kernel/clock` 統一可注入時鐘與 Host 內建自動注入](fundamentals/clock.md)（全倉 47 組件遷移＋23 處 SQL `now()` 參數化）、[`tools/archguard` 五條時鐘反繞過靜態規則與嵌套子模組動態掃描](reference/archguard-and-anti-patterns.md)，以及[根與子模組 `retract v0.7.0` 與嚴格兩段式發版硬鎖](reference/upgrading.md)（零新增資料庫遷移）。
-- **v0.8.0 安全、交易圍欄與防回歸全面加固**：導入 [Creator-bound API Key 即時建立者授權與穩定 Policy 組合（`4920001`）](security/auth-modules/api-keys.md)、[OIDC 信任世代／設定 Revision／Incarnation／實例級 LinkID 圍欄與多來源角色所有權（`4920004`–`4920006`、`4920008`–`4920009`）](security/auth-modules/oidc.md)、[Blob 硬配額帳本／硬上傳租約／晚到寫入圍欄墓碑與 ObjectVersioning 交易墓碑修剪（`4920002`–`4920003`）](platform/blob-storage.md)、PostgreSQL `FORCE RLS` 全覆蓋（`security/policy/database` UOW 外短交易 RLS）與 `postgres.ValidateAppRole` 啟動角色檢查（`4920007`），以及[完整升級與破壞性變更指南](reference/upgrading.md)。
-- **v0.8.1 修補版本（零新依賴、零新遷移）**：修復 [`modules/identity` Session 閒置逾時排他截止邊界（`now >= LastSeenAt + IdleTimeout`）與全數驗證通過後才觸達 `TouchSession`](security/auth-modules/accounts.md)、修復 [`modules/identity/oidc` 原樣保留 `IssuerURL` 尾端斜線以符合 OpenID Connect Discovery 1.0 §4.3 精確比對](security/auth-modules/oidc.md)，以及修正 `pangolin new` 範本 `README.md` 版本號渲染與三語系文件同步。
-- **v0.8.2 下游產品導入缺口修補與資料鎖／分頁補強（零新依賴、附加索引遷移 `4930001`）**：支援 [`persistence/migration` 跨命名空間預設亂序補跑（`WithAllowOutOfOrder(true)`）與 `CheckModulesCompatibility` 模組完整集合核對](data/migrations.md)、[`application.Runner` 預設 UOW 內授權時機（`AuthzTimingInUOW`）](security/authorization.mdx)、[跨三庫中立列鎖 `RowLock`／誠實能力旗標與 PostgreSQL 交易諮詢鎖 `AdvisoryXactLock`](data/database.md)、[`modules/apikey` Cursor／Offset 分頁（`ListPage`／`ListByCreatorPage` 與 `4930001` 複合索引）](security/auth-modules/api-keys.md)，以及 [`modules/identity/oidc` 嚴格 `ValidateSubject` 驗證並移除靜默 `TrimSpace`](security/auth-modules/oidc.md)。
-- **v0.8.3 組織模組修補**　修正 MySQL 後裝 Organization 或 Jobs 的外鍵錯誤，以及 PostgreSQL 專用讀取帳號的權限缺漏。請先閱讀[升級步驟](reference/upgrading.md)。
-- **v0.8.5** 修正[有效權限清單](security/authorization.mdx)誤列組織治理已拒絕的權限。
-- **v0.9.0 新增能力**：交付[巢狀工作單元與不可變 Value Object（ADR22）](data/value-objects.md)、[選配 Headless OIDC Server 子模組（`modules/oidcserver`，`4940001`）](security/auth-modules/oidcserver.md)、[選配 `kernel/options` 與 `transport/http.Application` Middleware 組裝（ADR24）](security/http-middleware.md)、[選配 MVC／Pages／靜態檔／隔離模板與模組 Web 資源（ADR25）](security/web-resources-mvc-pages.md)、[四層隔離 AI Agent／工具治理／Workspace／多組織 MCP 堆疊（`4950001`–`4950003`）](ai/index.md)、`persistence/ent` 子模組，以及 `modules/identity` 大小寫使用者名稱政策（`4930002`）、原子登入 Session／Refresh、`modules/accountimport`、委託 API Key 天花板稽核與 HTTP Quiesce 503／`BeforeCancel` 優雅停機。
-- **v0.9.1 模組安裝修補與真實 `go get` CI Gate（取代並 `retract v0.9.0`）**：重新命名 `design/` 兩份含頓號（`、`）之規劃書以修復 `go get @v0.9.0` 建立模組 zip 失敗的問題、於根模組與全部 8 個可發布子模組宣告 `retract v0.9.0`，並在 CI／Pre-Push／Release 流程加入真實 `go get` 端對端模組下載與套件解析驗證（零新依賴、零新資料庫遷移；見[升級指南](reference/upgrading.md)）。
-- **v0.9.2 公鑰認證擁有者帳號即時活性修補（零新依賴、零新遷移）**：修復已停權／非啟用帳號仍能透過 `modules/pubkeyauth` 裝置公鑰通過驗證或發起挑戰／註冊／輪換的缺陷（不含已作廢之 `modules/deviceauth`）。`Config.Accounts` 改為預設 fail-closed 必填（`*identity.Service` 可直接傳入，另提供選配 `Config.Membership` 與顯式退回 `WithoutAccountCheck()`），並新增 `RevokeOwnerKeys` 與收緊 `authorizeUserScope`；詳見[公鑰認證文件](security/auth-modules/pubkey-auth.md)與[升級指南](reference/upgrading.md)。
-- **v0.10.0 AI 鐵籠護欄、公開測試工具箱、可自訂 Scope DAG、PG RLS 雙態與網路邊界補完（零新依賴、零新遷移）**：新增[功能與套件選型導覽](getting-started/capability-catalog.md)（自動置頂編入 `llms.txt`）、[選配可 DI UUID（`kernel/uid`）](fundamentals/uid.md)、[PostgreSQL RLS 雙態（`enforced`/`app_only`）與雙向 `reconcile-rls`](data/postgresql.md)、[可自訂／平行 DAG Scope 階層 SPI 與核心模組去硬編碼](security/resource-scopes.md)、[公開整合測試工具箱（`pangolintest`）](reference/testing-harness.md)、[`CORS`／`CSRF`／`SSEEndpoint`／串流上下傳](security/http-middleware.md)、[全模式 API 版本控管（`Path`/`Query`/`Header`）](security/api-versioning.md)、[`platform/httpclient` SSRF／熔斷與 RFC 8693 換證](security/http-propagation.md)、[`tools/archguard` 應用鐵籠與 `pangolin check`](reference/archguard-and-anti-patterns.md)，以及 [`pangolin module add --preset crud` 與 `modules/books/` 範本](reference/cli.md)（已完整包含 `v0.9.2` 修補；見[升級指南](reference/upgrading.md)）。
-- **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
+- **v0.1.0** — 核心基座
+  - 模組與交易：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與 `CommandResult`／`QueryResult`
+  - 資料與安全：PostgreSQL／MySQL／SQLite 中立存取、可擴充驗證、多租戶與可選組織治理
+  - 事件與工具：Local Event／Outbox／Inbox、持久化 Jobs、OpenTelemetry、分層 Settings／Features／Cache、可選 SignalR 與 `pangolin` CLI
+- **v0.2.0** — 跨資料庫工程與三語系文件
+  - 資料與組態：[模組資源疊層（`kernel/vfs`）](fundamentals/vfs.md)、[`EnvSource` 命名風格](fundamentals/configuration.mdx)、[Entity-First](data/entity-first.md)、[DataFilter](data/data-filtering-and-queries.md)、[`persistence/bob`](data/bob-adapter.md) 與[資料種子](data/seeding.md)
+  - 品質與文件：[架構護欄（`tools/archguard`）](reference/archguard-and-anti-patterns.md)與多國語言文件（`zh-Hant`、`en`、`ja-JP`）
+- **v0.3.0** — 內建認證、金鑰庫與 HTTP 安全（含 18 項 `v0.2.0` 修正）
+  - 身分與權限：[內建認證模組](security/auth-modules/overview.md)（[帳號](security/auth-modules/accounts.md)、[OIDC](security/auth-modules/oidc.md)、[API Key](security/auth-modules/api-keys.md)、[裝置金鑰](security/auth-modules/device-login.md)）、[KeyRing](security/keyring.md)、[單租戶預設](security/single-tenant.md)與[權限註冊表／自訂角色](security/authorization.mdx)
+  - Web 與組態：[加密設定與鎖定](platform/settings.mdx)、[HTTP 安全強化](security/http-hardening.md)、[SPA 託管](security/spa-hosting.md)與 [API 版本控管／OpenAPI](security/api-versioning.md)
+  - 缺陷修復：[18 項審計修復（`PGL-001`–`PGL-018`）與升級指南](reference/upgrading.md)
+- **v0.4.0** — 分散式基礎設施與 SaaS 營運
+  - 快取、鎖與限流：[Typed／Batch 快取](platform/cache.md)與 [`platform/cache/redis`](platform/redis-adapter.md)、[分散式鎖](platform/distributed-locks-and-redis.md)、[多維度限流](platform/rate-limiting.md)
+  - 平台服務：[執行期 i18n 與時區](platform/i18n-and-timezones.md)、[方案與配額](platform/editions-and-quotas.md)、[Blob 儲存與 `platform/blob/s3`](platform/blob-storage.md)
+  - 稽核與整合：[稽核雜湊鏈與歸檔](platform/audit-logging.md)、[5 欄位 Cron](platform/jobs.md)、[Outgoing Webhooks](platform/webhooks-and-sharelinks.md)與[分享碼](security/share-links.md)
+- **v0.5.0** — 業務文件模組、工作流與多服務演進
+  - 文件與發號：[狀態機（`platform/statemachine`）](platform/state-machine.md)、[原子序列與發號機](platform/serial-numbers.md)、[物件標籤](modules/object-tags.md)與[物件版本](modules/object-versioning.md)
+  - 流程編排：[長流程引擎（`modules/workflow`）](modules/workflow-and-saga.md)與[事件驅動 Saga](modules/process-manager-saga.md)
+  - 多服務擴充：[簽章 Context 傳播](security/http-propagation.md)、[動態定義儲存](platform/dynamic-definitions.md)、[Per-Tenant DB 路由](platform/multi-service-and-tenant-db.md)與 [`ExtraProperties`](domain/extra-properties.md)
+- **v0.6.0** — 公鑰帶外認證標準化與稽核四層擴充
+  - 認證標準化：[`modules/pubkeyauth`（RFC 10027，取代作廢之 `modules/deviceauth`）](security/auth-modules/pubkey-auth.md)
+  - 稽核擴充：[`platform/audit` 四層正交擴充（`ExtraProperties`、敏感鍵防護、`record_attributes`、Keyset 遊標）](platform/audit-logging.md)
+- **v0.7.x** — 全模組 UOW 對齊與統一 DI 時鐘（`v0.7.0` 已 `retract`，由 `v0.7.1` 取代）
+  - `v0.7.0`：六組 DB Store 對齊 UOW，並強化[帳號生命週期](security/auth-modules/accounts.md)、[私網／CA OIDC](security/auth-modules/oidc.md)、[角色反查與級聯刪除](security/authorization.mdx)、[Base62 API Key](security/auth-modules/api-keys.md)與[離線稽核驗證](platform/audit-logging.md)
+  - `v0.7.1`：導入零依賴 [`kernel/clock` 統一 DI 時鐘](fundamentals/clock.md)、[5 條時鐘反繞過護欄](reference/archguard-and-anti-patterns.md)與嚴格發版硬鎖
+- **v0.8.x** — 安全圍欄、導入缺口修補與列鎖
+  - `v0.8.0`：[Creator-bound API Key（`4920001`）](security/auth-modules/api-keys.md)、[OIDC 世代與 `LinkID` 圍欄](security/auth-modules/oidc.md)、[Blob 硬配額租約](platform/blob-storage.md)與 PostgreSQL `FORCE RLS` 全覆蓋
+  - `v0.8.1–v0.8.2`：[閒置逾時與 `IssuerURL` 修正](security/auth-modules/accounts.md)、[亂序遷移補跑](data/migrations.md)、[`AuthzTimingInUOW`](security/authorization.mdx)、[三庫 `RowLock`／`AdvisoryXactLock`](data/database.md)與 [API Key 分頁（`4930001`）](security/auth-modules/api-keys.md)
+  - `v0.8.3–v0.8.5`：MySQL Organization／Jobs 外鍵與 PG 讀取角色修補，以及[有效權限清單](security/authorization.mdx)修正
+- **v0.9.x** — 巢狀工作單元、Web／MVC、OIDC Server 與 AI／MCP（`v0.9.0` 已 `retract`，由 `v0.9.1` 取代）
+  - `v0.9.0–v0.9.1`：[Nested UOW 與值物件](data/value-objects.md)、[`modules/oidcserver`](security/auth-modules/oidcserver.md)、[HTTP Middleware](security/http-middleware.md)、[MVC／Pages／Web 資源](security/web-resources-mvc-pages.md)、[AI／Workspace／MCP](ai/index.md)、`persistence/ent` 與真實 `go get` CI Gate
+  - `v0.9.2`：修復 [`modules/pubkeyauth` 擁有者帳號即時活性檢查](security/auth-modules/pubkey-auth.md)（`Config.Accounts` 預設 fail-closed）
+- **v0.10.0** — AI 鐵籠、`pangolintest`、Scope DAG 與 PG RLS 雙態
+  - 開發體驗：[功能與套件選型導覽](getting-started/capability-catalog.md)（置頂於 `llms.txt`）、[公開測試工具箱（`pangolintest`）](reference/testing-harness.md)、[`--preset crud` 與 `modules/books/`](reference/cli.md)
+  - 隔離與資料：[選配 `kernel/uid`](fundamentals/uid.md)、[PostgreSQL RLS 雙態與 `reconcile-rls`](data/postgresql.md)、[可自訂／平行 Scope DAG SPI](security/resource-scopes.md)
+  - 邊界與護欄：[`CORS`／`CSRF`／`SSE`／串流上下傳](security/http-middleware.md)、[全模式 API 版本控管](security/api-versioning.md)、[`platform/httpclient` 與 RFC 8693 換證](security/http-propagation.md)、[`pangolin check` 鐵籠護欄](reference/archguard-and-anti-patterns.md)
+- **v0.11.0-dev** — 企業合規、業務協作與維運控制面（開發中）
+  - Scope 與合規：[`security/scope/hierarchy`、`persistence/scopecatalog` 與 `--preset scope`](security/resource-scopes.md)、[PII 欄位加密／盲索引與稽核差異](security/pii-and-audit-diff.md)
+  - 業務協作與檔案：[物件中繼資料／評論／編輯鎖](modules/object-collaboration.md)、[郵件與站內通知](modules/notifications-and-mail.md)、[檔案管理、CSV 與隔離 `platform/tabular/excel`](modules/file-management-and-tabular.md)
+  - 審批與維運：[審批流程與動態工作流](modules/approvals-and-dynamic-workflow.md)、[Tenant 管理與 Events／Jobs HTTP 控制面](platform/tenant-management-and-ops.md)
+
+> **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 
 ---
 

@@ -100,6 +100,19 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 ログイン Challenge、Device Registration、Nonce リプレイ防止、スロットリングカウンタは共通インターフェース `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`）を利用し、単一ノードでは `cache.NewMemoryEphemeral`、複数ノードでは `platform/cache/redis` の Lua バックエンドを同一契約で切り替えられます（詳細は **[Redis アダプタ](redis-adapter.md)** を参照）。
 
+---
+
+## 7. 統一キャッシュポートと Host DI 注入（`kernel/cache`、v0.11.0 開発中）
+
+`v0.11.0` ではフレームワーク全体で共有する内部依存ゼロの統一キャッシュポート `kernel/cache` を追加し、`kernel/clock` と同様に Host DI コンテナから標準注入します：
+
+- **衝突しないパーティションキー**：`kernel/cache.NewKey` と `HostKey` は排他的なマーカー（`:t:`／`:h:`）を用い、コロンをエスケープし、ワイルドカード `*` を拒否し、`Encode` は `Key.ID` 内の未エスケープな `:` を拒否します。
+- **Host 組み立て・コンストラクタ DI・起動時フェイルクローズ**：`kernel/runtime` は既定で上限付き単一ノードの `kernel/cache.Memory` シングルトン（O(log N) min-heap 期限切れ優先削除、常駐 sweeper goroutine なし；`Options.Normalize()` は負値と競合フラグを拒否して既定値を補完し、`DisableKeyPrefix: true` または `cache.key_prefix=""` 指定時のみ `"pg"` プレフィックスを無効化；`cache.min_epoch_ttl` と共通の `EffectiveEpochTTL`／`(Options).EffectiveEpochTTL` を提供し、`Options.MinEpochTTL` は呼び出し側が `opts.EffectiveEpochTTL(...)` で参照するものであり、個別に構築された各モジュールのキャッシュインスタンスを自動上書きするものではありません）を登録します。フレームワークモジュールは明示的なコンストラクタ注入を採用し（`foundation` テンプレートは `AppName`／`AppVersion`／`ScopedCacheOptions` と環境変数 `PANGOLIN_APP_NAME`／`PANGOLIN_APP_VERSION` に対応し、`ScopedCache` をエクスポートして `policy.NewCachedGrantStore` で認可ストアをラップし、`tenancy.CachedAuthority` は `kcache.Nop()` でリクエスト単位メモのみ有効化）、`app.WithCache(store)` と `app.WithCacheOptions(opts)` で差し替え可能です。`cache.require_distributed=true` を有効にすると、`memory` または `nop` のままでは `StartupChecks` 前に起動を拒否します。
+- **UOW 連携ヘルパーとバージョンスタンプ**：`persistence/uow` は `InWriteTransaction`（`ReadWrite` ルートおよび入れ子の `ReadOnly` 子トランザクション双方で `true`）、`AfterCommit`、`CacheReadThrough`、`CacheReadStamped`（`kcache.LoadEpoch` の `SetNX` 収束と併用して遅延読み取りの汚染を防止）、`CacheInvalidateAfterCommit` を提供し、無効化は最外層コミット成功後のみ実行します（入れ子 Savepoint を含む）。
+- **リクエストメモ入口とクリア**：HTTP `Pipeline`・`Endpoints`・`platform/jobs.Worker`・`events/inbox.Worker` が `kcache.WithRequestMemo`（既存の有効メモを再利用）を設定して同一リクエスト内の `tenancy.CachedAuthority` を重複排除し、ルート `ReadWrite` UOW の `scope.Admit` は一時的な `scope.WithLiveAuthority`（直後に `ClearLiveAuthority`）でメモと分散キャッシュ双方をバイパスします。`uow.Detach` と `security/identity.Impersonate` は既存メモを消去します。
+- **Scoped ブリッジ**：`platform/cache.NewScoped(store, appName, appVersion, opts...)` は注入された `kernel/cache.Store`（例：`platform/cache/redis.KernelCache`）を自動分離の `platform/cache.Store` へ変換し、`AuthorityRevision` を SHA-256 でハッシュ化します。`Private: true` のコールド読み取りミス（`Get`／`GetMany`）はゼロ書き込みを維持し、書き込み時のみ `LoadEpoch` でリソース単位の `pver`（動的 TTL `max(dataTTL*2, floor)`、既定 `24h`・`WithMinPrivateVersionTTL` で変更可、オーバーフロー防止付き）を初期化して O(1) 無効化を実現します。
+- **クロスリクエスト認可キャッシュ境界・Optional TTL・機密非保存**：`uow.CacheReadStamped` は `uow.WithEpochTTL` に対応し、12 個のキャッシュモジュールすべてで Epoch／Negative／Cleanup／Capacity オプションを公開しています（`i18n.NewManager` はオプションエラーをもみ消さず返却）。`modules/organization` と `security/scope/hierarchy` の `Admit`／`CheckMembership` は既定でクロスリクエストキャッシュをバイパスし、`AllowCrossRequestAdmitCache: true` 指定時のみ有効化します。外部から `pangolin_security.tenant_memberships` を更新する場合は `tenancy.InvalidateTenantMembership` を呼び出す必要があります（未呼び出し時は TTL が整合性境界）。`security/keyring`（バージョンスタンプのみ、ローカル `gen` と外部 `versionMatches` による復活防止および上書き／削除時の `Zero()`）、`modules/identity`（マスク済みスナップショットと `accsessver`、ネガティブキャッシュ既定上限 5s・`NegativeCacheTTL` で変更可）、`platform/settings`（暗号文のまま保持）、`persistence/tenantdb`（`EncryptedDSN` のみ保存し、カスタム `EnvelopeEncryptor` は `KeyRing()` を転送するか `RouterConfig.KeyRing` を設定して `keyring.WithCache` と併用することで、接続プールヒット時の DB 読み取り 0 回と鍵失効の即時検出を実現）はいずれも平文の機密情報を外部キャッシュへ保存しません。
+
 ## 次のステップ
 
 - **[分散ロック（platform/lock）](distributed-locks-and-redis.md)**：`Locker`・`Lease`・Fencing Token・PostgreSQL Advisory Lock の実装を学びます。

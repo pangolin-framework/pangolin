@@ -174,7 +174,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | Local／Integration Event、Outbox／Inbox | `events/local`、`events/distributed`、`events/outbox`、`events/inbox` | §6 |
 | 必要稽核與安全事件 | `platform/audit` | §9.1；必要稽核同業務交易，失敗安全事件走獨立日誌 |
 | Settings／Features | `platform/settings`、`platform/features` | §9.2、§7.10；分層解析、版本失效與 Permission 優先 |
-| 快取 | `platform/cache` | §9.3；key 含 application／version／tenant／完整 scope，權限相關結果另含 principal／revision |
+| 快取 | `kernel/cache`、`platform/cache`、`platform/cache/redis` | §9.3、ADR27；統一 `kernel/cache.Store`／`SetNXStore`（`LoadEpoch`）與 Host DI 內建注入（`app.WithCache`／`Options`／`cache.require_distributed`），`foundation` 匯出 `ScopedCache`／`CachedGrantStore`／memo-only `CachedAuthority`，HTTP／jobs／inbox 安裝 `WithRequestMemo`，`organization`／`hierarchy` 預設關閉 `AllowCrossRequestAdmitCache` 且外部寫入 `tenant_memberships` 須呼叫 `tenancy.InvalidateTenantMembership` |
 | 背景工作 | `platform/jobs` | §9.4、§14.3 |
 | Logs／Metrics／Tracing／Health | `observability` | §9.6；敏感內容遮罩，不以無界租戶／組織 labels 建 Metrics |
 | CLI、兩種 Profile 範本與 Bookstore | `cmd/pangolin`、`examples/bookstore/cmd/{api,worker}`、`examples/bookstore` | §10、§12、§13.4 |

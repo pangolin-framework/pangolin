@@ -16,14 +16,14 @@ import TabItem from '@theme/TabItem';
 ## 1. 語法與旗標說明
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service|crud]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope]
 ```
 
 | 參數／旗標 | 必填 | 預設值 | 說明 |
 |---|---|---|---|
 | `NAME` | 是（須在 flags 之前） | 無 | 模組套件名稱。須符合 `^[a-z][a-z0-9_]{0,47}$`，不可為 Go 保留字或 `main`，亦不可與既有模組重名 |
 | `--depends` | 否 | 空 | 以逗號分隔的模組相依清單（例如 `persistence,authorization`、`organization`、`realtime` 或其他已註冊的使用者模組） |
-| `--preset` | 否 | 空（精簡骨架） | 傳入 `service` 生成精簡應用服務垂直切片，或傳入 `crud` 生成完整合規 CRUD 垂直切片（含權限、雙權限 `ResourcePolicy`、遷移與真實 SQLite 測試）；未知 preset 一律拒絕 |
+| `--preset` | 否 | 空（精簡骨架） | 傳入 `service` 生成精簡應用服務垂直切片、`crud` 生成完整合規 CRUD 垂直切片，或 `scope` 生成宣告式自訂權限階層模組（搭配 `security/scope/hierarchy` 與選配 `persistence/scopecatalog`，可與 `modules/organization` 並存）；未知 preset 一律拒絕 |
 
 ---
 
@@ -168,3 +168,9 @@ Generated pricing preset skeleton
 - `module.go`（僅 `Export(contracts.Service)`）、`permissions.go`（`read`/`create`/`update`/`update.any`/`delete`/`delete.any` 並自動註冊進 `foundation`）、`contracts/contracts.go`、`domain/<name>.go`（含 `Audited` + `Versioned`）。
 - `infrastructure/repository.go`（方言中立 CRUD）、`application/service.go`（雙權限 `ResourcePolicy`，無 `isAdmin`）、`http/routes.go`（全部端點帶 `WithPermission` 與 `Idempotency-Key`）。
 - `migrations/<5000xxx>_<name>.sql`（無 `CHECK(scope_kind='tenant')`）、`module_test.go`（真實 SQLite `pangolintest` + `idempotency.Store` 驗證交易、租戶隔離與 `*.update.any`）。
+
+---
+
+## `v0.11.0-dev`：`--preset scope` 自訂權限階層模組
+
+`pangolin module add <name> --preset scope --depends persistence,authorization` 可快速產生採用 `security/scope/hierarchy`（及選配 PostgreSQL `persistence/scopecatalog`）的自訂 ScopeKind 模組骨架，支援宣告父層邊界、`Visibility`（`private`/`internal`/`public`）與 Slug 路由綁定，並可與既有 `modules/organization` 安全並存（詳見 [可自訂資源 Scope 階層](../security/resource-scopes.md)）。

@@ -38,6 +38,25 @@ func NewAESGCMEncryptor(ring KeyRing, autoInit bool) (*AESGCMEncryptor, error) {
 	return &AESGCMEncryptor{ring: ring, autoInit: autoInit}, nil
 }
 
+// KeyRing returns the underlying KeyRing backing this encryptor so callers such
+// as persistence/tenantdb can verify key revocation status on warm pools.
+func (e *AESGCMEncryptor) KeyRing() KeyRing {
+	if e == nil {
+		return nil
+	}
+	return e.ring
+}
+
+// EnvelopeKeyID extracts the key ID embedded in a pgk1 envelope header without
+// performing decryption.
+func EnvelopeKeyID(ciphertext []byte) (string, bool) {
+	kid, _, _, err := parseEnvelope(ciphertext)
+	if err != nil || kid == "" {
+		return "", false
+	}
+	return kid, true
+}
+
 // Encrypt seals plaintext under the active AES-256-GCM key for purpose.
 func (e *AESGCMEncryptor) Encrypt(ctx context.Context, purpose string, plaintext, aad []byte) ([]byte, error) {
 	if e == nil || e.ring == nil || ctx == nil {

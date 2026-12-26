@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -265,5 +266,42 @@ func TestWorkerSkipsLockedHeadOfLineCandidate(t *testing.T) {
 	bs.batchErr = boom
 	if _, err := w.Process(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("expected batchErr propagation, got %v", err)
+	}
+}
+
+func TestWorkerInstallsRequestMemoBeforeBind(t *testing.T) {
+	ev := fact()
+	bs := &batchStore{
+		candidates: []Candidate{{Group: "g", ID: ev.ID, Envelope: ev, Version: 1}},
+		lockByID:   map[string]bool{ev.ID: true},
+	}
+	memoKey, err := kcache.NewKey("inbox", "t", "memo", "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bindSawMemo, handleSawMemo bool
+	w, err := NewWorker(bs, manager(t), "g",
+		func(ctx context.Context, _ Candidate) (context.Context, error) {
+			kcache.MemoSet(ctx, memoKey, "seen-in-bind")
+			_, bindSawMemo = kcache.MemoGet[string](ctx, memoKey)
+			r := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+				return scope.PrincipalRef{ID: "svc", Kind: "service"}, "t", true
+			})
+			return r.Bind(ctx, scope.ScopeRef{TenantID: "t", Kind: "tenant", ID: "t"})
+		},
+		func(ctx context.Context, _ distributed.Envelope) error {
+			val, ok := kcache.MemoGet[string](ctx, memoKey)
+			handleSawMemo = ok && val == "seen-in-bind"
+			return nil
+		}, 1, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := w.Process(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("Process: ok=%v err=%v", ok, err)
+	}
+	if !bindSawMemo || !handleSawMemo {
+		t.Fatalf("expected request memo installed before bind and visible in handler: bind=%v handle=%v", bindSawMemo, handleSawMemo)
 	}
 }

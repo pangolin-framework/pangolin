@@ -157,6 +157,8 @@ panGOlin defines the underlying state contracts for multi-step login protocols a
 
 Once authenticated, downstream code can retrieve the identity via `identity.Identity(ctx)` and the login method and assurance via `identity.Method(ctx)`. **Raw token or session strings are never stored in the context.**
 
+> **Runtime Tenant Policies (`platform/settings`)**: `modules/identity` exports `SettingDefinitions` / `SettingConverters` for 7 tenant-adjustable policies (`identity.access_ttl`, `identity.refresh_ttl`, `identity.session_ttl`, `identity.idle_timeout`, `identity.session_touch_interval`, `identity.impersonation_ttl`, and `identity.require_approval`, all with `DisallowUserLayer: true`), and `modules/apikey` exposes `apikeys.last_used_touch_interval`. Both resolve dynamically via `settings.Service.ResolveTenant` (`identity` precedence: `Config < Settings < TTLResolver`, failing closed on settings store errors or corrupt JSON during issuance, verification, registration, and impersonation).
+
 ## Next Steps
 
 Now that you have verified "who you are," head over to **[Multi-Tenancy & Data Isolation](multi-tenancy.md)** to learn how to verify current tenant qualification and install an unforgeable `ScopeRef`.

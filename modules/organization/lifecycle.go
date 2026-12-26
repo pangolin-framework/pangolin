@@ -59,6 +59,7 @@ func (s *Store) JoinAsOwner(ctx context.Context, c contracts.Command) error {
 		if err != nil {
 			return nil, err
 		}
+		_ = s.InvalidateScopeCache(work, c.Target)
 		return struct{}{}, s.emit(work, b, c.Target, "organization.membership.changed", version, c.Target)
 	})
 	return err
@@ -149,6 +150,7 @@ func (s *Store) Recover(ctx context.Context, c contracts.Command, p scope.Princi
 		if err != nil {
 			return nil, err
 		}
+		_ = s.InvalidateScopeCache(work, c.Target)
 		return struct{}{}, s.emit(work, b, c.Target, "scope.active", version, p)
 	})
 	return err

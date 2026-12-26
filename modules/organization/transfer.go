@@ -416,6 +416,11 @@ func (s *Store) Import(ctx context.Context, bundle Bundle) error {
 				return err
 			}
 		}
+		invRefs := make([]scope.ScopeRef, 0, len(bundle.Catalog))
+		for _, c := range bundle.Catalog {
+			invRefs = append(invRefs, c.Ref)
+		}
+		_ = s.InvalidateScopeCache(work, invRefs...)
 		return s.emit(work, b, b.Ref, "organization.provider.imported", 1, struct {
 			Version int
 			Count   int

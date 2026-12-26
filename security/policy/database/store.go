@@ -414,6 +414,63 @@ func (s *Store) listGrantsWith(ctx context.Context, exec queryExec, target scope
 	return out, nil
 }
 
+// ListGrantsForPermission returns all target-scope and system grants for a
+// single permission in one query, implementing policy.PermissionGrantLister.
+func (s *Store) ListGrantsForPermission(ctx context.Context, target scope.ScopeRef, permission string) ([]policy.Grant, error) {
+	if s == nil || s.DB == nil || ctx == nil || scope.Validate(target) != nil || permission == "" {
+		return nil, policy.ErrInvalid
+	}
+	var out []policy.Grant
+	err := s.readScoped(ctx, func(exec queryExec) error {
+		d := s.Dialect.Effective()
+		query := fmt.Sprintf(
+			"SELECT tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision, updated_at FROM %s WHERE permission = %s AND ((tenant_id = %s AND scope_kind = %s AND scope_id = %s) OR (tenant_id = '' AND scope_kind = '' AND scope_id = '' AND provider = 'system' AND provider_key = 'system')) ORDER BY provider ASC, provider_key ASC",
+			s.grantsTable(),
+			d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+		)
+		rows, err := exec.query(ctx, query, permission, target.TenantID, target.Kind, target.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				tid, sk, sid, prov, pkey, perm, dec string
+				updatedRaw                          any
+			)
+			if err := rows.Scan(&tid, &sk, &sid, &prov, &pkey, &perm, &dec, &updatedRaw); err != nil {
+				return err
+			}
+			isTarget := tid == target.TenantID && sk == target.Kind && sid == target.ID
+			isSys := tid == "" && sk == "" && sid == "" && policy.ProviderKind(prov) == policy.ProviderSystem && pkey == "system"
+			if perm != permission || (!isTarget && !isSys) {
+				continue
+			}
+			decision, err := policy.ParseDecision(dec)
+			if err != nil {
+				return err
+			}
+			updatedAt, err := dbport.ParseTimestamp(updatedRaw)
+			if err != nil {
+				return err
+			}
+			out = append(out, policy.Grant{
+				Scope:       scope.ScopeRef{TenantID: tid, Kind: sk, ID: sid},
+				Provider:    policy.ProviderKind(prov),
+				ProviderKey: pkey,
+				Permission:  perm,
+				Decision:    decision,
+				UpdatedAt:   updatedAt,
+			})
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SnapshotRules loads the authoritative decision snapshot across user, role,
 // tenant, and system layers for one exact scope and permission.
 func (s *Store) SnapshotRules(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (policy.Rules, error) {

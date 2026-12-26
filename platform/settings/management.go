@@ -231,6 +231,7 @@ func (s *Service) HandleChange(ctx context.Context, ch Change) error {
 	if _, ok := scope.Current(ctx); ok {
 		err = s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: ch.Key, Private: true})
 	}
+	err = errors.Join(err, s.invalidateDistCache(ctx))
 	s.notifyReload(ctx, ch)
 	return err
 }
@@ -409,13 +410,14 @@ func (s *Service) resolveDetailed(
 	r cache.Resource,
 	raw []byte,
 	hit bool,
+	useScopedCache bool,
 ) (Result, error) {
 	ds, err := dp.ReadDetailed(ctx, o.addrs, d.Key)
 	if err != nil {
 		return Result{}, err
 	}
 	locked := ds.Locked || s.isLocked(d.Key)
-	if !d.Encrypted && hit {
+	if useScopedCache && !d.Encrypted && hit {
 		var cached struct {
 			Result   Result
 			Layers   []Layer
@@ -462,7 +464,7 @@ func (s *Service) resolveDetailed(
 	result.Value = append(json.RawMessage(nil), result.Candidates[0]...)
 
 	// Never cache decrypted secrets in the shared/in-memory cache.
-	if !d.Encrypted {
+	if useScopedCache && !d.Encrypted {
 		encoded, _ := json.Marshal(struct {
 			Result   Result
 			Layers   []Layer
@@ -693,7 +695,7 @@ func (s *Service) putLayerInternal(ctx context.Context, layer Layer, key string,
 	}
 	version, err := w.Put(ctx, layer, key, toStore)
 	if version > 0 {
-		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}))
+		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}), s.invalidateDistCache(ctx))
 		s.notifyReload(ctx, Change{Layer: layer, Key: key, Version: version})
 	}
 	return version, err
@@ -797,7 +799,7 @@ func (s *Service) DeleteLayer(ctx context.Context, a policy.Authorizer, layerNam
 	}
 	version, err := del.Delete(ctx, layer, key)
 	if version > 0 {
-		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}))
+		err = errors.Join(err, s.cache.Delete(ctx, cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}), s.invalidateDistCache(ctx))
 		s.notifyReload(ctx, Change{Layer: layer, Key: key, Version: version})
 	}
 	return version, err

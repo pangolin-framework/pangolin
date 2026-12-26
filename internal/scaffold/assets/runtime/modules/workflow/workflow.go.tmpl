@@ -61,8 +61,9 @@ type Instance struct {
 	TenantID      string     `json:"tenant_id"`
 	ScopeKind     string     `json:"scope_kind"`
 	ScopeID       string     `json:"scope_id"`
-	WorkflowName  string     `json:"workflow_name"`
-	Status        Status     `json:"status"`
+	WorkflowName      string     `json:"workflow_name"`
+	DefinitionVersion int64      `json:"definition_version,omitempty"`
+	Status            Status     `json:"status"`
 	CurrentStep   string     `json:"current_step"`
 	StateJSON     string     `json:"state_json"`
 	StateFormat   string     `json:"state_format"`
@@ -303,11 +304,13 @@ type stepDef struct {
 	kind       stepKind
 	taskFn     func(context.Context, *StepContext) error
 	branchFn   func(context.Context, *StepContext) (string, error)
-	eventName  string
-	eventKeyFn func(*StepContext) string
-	delayFn    func(*StepContext) time.Duration
-	nextStep   string
-	compensate func(context.Context, *StepContext) error
+	eventName     string
+	eventKeyFn    func(*StepContext) string
+	timeoutFn     func(*StepContext) time.Duration
+	onTimeoutStep string
+	delayFn       func(*StepContext) time.Duration
+	nextStep      string
+	compensate    func(context.Context, *StepContext) error
 }
 
 // Definition is a code-declared workflow graph.
@@ -354,6 +357,24 @@ func (d *Definition) Branch(name string, fn func(context.Context, *StepContext) 
 // WaitForEvent pauses the instance until PublishEvent matches (tenant_id, eventName, keyFn(sc)).
 func (d *Definition) WaitForEvent(name, eventName string, keyFn func(*StepContext) string) *Definition {
 	return d.appendStep(&stepDef{name: strings.TrimSpace(name), kind: kindWaitEvent, eventName: strings.TrimSpace(eventName), eventKeyFn: keyFn})
+}
+
+// WaitForEventWithTimeout races external event arrival against an SLA deadline.
+// Whichever wins under the wf:inst -> wf:ev lock order and Version CAS clears
+// the other side and transitions deterministically.
+func (d *Definition) WaitForEventWithTimeout(name, eventName string, keyFn func(*StepContext) string, timeout time.Duration, onTimeoutStep string) *Definition {
+	var tfn func(*StepContext) time.Duration
+	if timeout > 0 {
+		tfn = func(*StepContext) time.Duration { return timeout }
+	}
+	return d.appendStep(&stepDef{
+		name:          strings.TrimSpace(name),
+		kind:          kindWaitEvent,
+		eventName:     strings.TrimSpace(eventName),
+		eventKeyFn:    keyFn,
+		timeoutFn:     tfn,
+		onTimeoutStep: strings.TrimSpace(onTimeoutStep),
+	})
 }
 
 // WaitUntil pauses the instance until delayFn(sc) has elapsed.
@@ -1141,7 +1162,64 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 		}
 	}
 	if step.kind == kindWaitEvent && es.WaitingEventStep == step.name && es.EventReceivedStep != step.name {
-		if inst.Status == StatusWaiting && inst.NextWakeAt == nil {
+		// Check SLA timeout race cleanly under wf:inst -> wf:ev lock order.
+		if step.timeoutFn != nil && inst.NextWakeAt != nil && !now.Before(*inst.NextWakeAt) {
+			evLease, lErr := e.acquireEventLock(workCtx, expectedRef, inst.WaitEventName, inst.WaitEventKey)
+			if lErr != nil {
+				return Instance{}, lErr
+			}
+			defer func() { _ = evLease.Release(context.WithoutCancel(workCtx)) }()
+			var timedOut Instance
+			if err := e.withinTx(workCtx, func(txCtx context.Context) error {
+				cur, f, gErr := e.store.GetInstance(txCtx, inst.TenantID, inst.ID)
+				if gErr != nil || !f || cur.Version != inst.Version || cur.Status != StatusWaiting || cur.CurrentStep != step.name {
+					timedOut = cur
+					return gErr
+				}
+				var curES engineState
+				if uErr := json.Unmarshal([]byte(cur.StateJSON), &curES); uErr != nil {
+					return uErr
+				}
+				if curES.EventReceivedStep == step.name {
+					timedOut = cur
+					return nil
+				}
+				curES.WaitingEventStep = ""
+				curES.EventReceivedStep = ""
+				stBytes, mErr := json.Marshal(curES)
+				if mErr != nil {
+					return mErr
+				}
+				prevVer := cur.Version
+				cur.StateJSON = string(stBytes)
+				cur.WaitEventName = ""
+				cur.WaitEventKey = ""
+				cur.UpdatedAt = now
+				cur.Version++
+				if step.onTimeoutStep == "" {
+					cur.CurrentStep = ""
+					cur.Status = StatusFailed
+					cur.NextWakeAt = nil
+					cur.CompletedAt = &now
+				} else {
+					cur.CurrentStep = step.onTimeoutStep
+					cur.Status = StatusRunning
+					cur.NextWakeAt = &now
+				}
+				if uErr := e.store.UpdateInstance(txCtx, cur, prevVer); uErr != nil {
+					return uErr
+				}
+				if dErr := e.store.DeleteSubscriptionsForInstance(txCtx, cur.TenantID, cur.ID); dErr != nil {
+					return dErr
+				}
+				timedOut = cur
+				return nil
+			}); err != nil {
+				return Instance{}, err
+			}
+			return timedOut, nil
+		}
+		if inst.Status == StatusWaiting && ((step.timeoutFn == nil && inst.NextWakeAt == nil) || (step.timeoutFn != nil && inst.NextWakeAt != nil)) {
 			return inst, nil
 		}
 		var repaired Instance
@@ -1149,7 +1227,9 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 			instCopy := cloneInstance(inst)
 			prevVer := instCopy.Version
 			instCopy.Status = StatusWaiting
-			instCopy.NextWakeAt = nil
+			if step.timeoutFn == nil {
+				instCopy.NextWakeAt = nil
+			}
 			instCopy.UpdatedAt = now
 			instCopy.Version++
 			if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
@@ -1286,7 +1366,16 @@ func (e *Engine) StepOnce(ctx context.Context, tenantID, instanceID string) (Ins
 					instCopy.StateJSON = string(stBytes)
 					instCopy.WaitEventName = step.eventName
 					instCopy.WaitEventKey = waitEventKey
-					instCopy.NextWakeAt = nil
+					if step.timeoutFn != nil {
+						if td := step.timeoutFn(sc); td > 0 {
+							wake := now.Add(td)
+							instCopy.NextWakeAt = &wake
+						} else {
+							instCopy.NextWakeAt = nil
+						}
+					} else {
+						instCopy.NextWakeAt = nil
+					}
 					instCopy.UpdatedAt = now
 					instCopy.Version++
 					if err := e.store.UpdateInstance(txCtx, instCopy, prevVer); err != nil {
