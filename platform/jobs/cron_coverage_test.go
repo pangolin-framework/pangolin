@@ -619,4 +619,32 @@ func TestCronSchedulerScopedControlStore(t *testing.T) {
 	if rep, err := sPTEnumErr.Tick(ctx); err != nil || len(rep.Errors) < 2 {
 		t.Fatalf("PerTenant enum error Tick = (%+v, %v)", rep, err)
 	}
+
+	// Pending owner manual trigger for an inactive tenant must NOT starve a legacy global manual_trigger_at.
+	stNoStarve := newScoped()
+	legacyTS := now.Add(-time.Minute)
+	stNoStarve.ctrl["pt"] = jobs.CronControlState{ManualTriggerAt: &legacyTS}
+	stNoStarve.pending["pt"] = []jobs.PendingManualTrigger{
+		{ID: "pt-inactive", Schedule: "pt", IsGlobal: false, Owner: scope.ScopeRef{TenantID: "inactive", Kind: "tenant", ID: "inactive"}, RequestedAt: now},
+	}
+	var legacyFired []string
+	sNoStarve, err := jobs.NewCronScheduler(lock.NewMemory(), stNoStarve, func(_ context.Context, j jobs.Job) error {
+		legacyFired = append(legacyFired, j.Owner.TenantID)
+		return nil
+	}, jobs.WithCronClock(clk), jobs.WithCronTenants(func(context.Context) ([]string, error) {
+		return []string{"t1"}, nil
+	}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sNoStarve.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	repNoStarve, err := sNoStarve.Tick(ctx)
+	if err != nil || repNoStarve.Dispatched != 1 || len(legacyFired) != 1 || legacyFired[0] != "t1" {
+		t.Fatalf("owner trigger starved legacy fallback: rep=%+v err=%v fired=%v", repNoStarve, err, legacyFired)
+	}
+	if stNoStarve.ctrl["pt"].ManualTriggerAt != nil {
+		t.Fatalf("legacy ManualTriggerAt should be consumed, got %v", stNoStarve.ctrl["pt"].ManualTriggerAt)
+	}
 }

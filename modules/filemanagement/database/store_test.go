@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -406,18 +407,76 @@ func TestFileManagementStoreSQLiteQuotaConflictsMoveAndTrash(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Overflow on reserved + res.ReservedBytes with unlimited cap (-1) returns ErrInvalid.
-	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_filemanagement_quotas SET used_bytes = 0, reserved_bytes = 10 WHERE tenant_id = 't1'"); err != nil {
+	// Overflow on used + reserved + res.ReservedBytes with unlimited cap (-1) returns ErrInvalid.
+	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_filemanagement_quotas SET used_bytes = ?, reserved_bytes = 0 WHERE tenant_id = 't1'", int64(1<<62)); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
-		fOvfUnl, rOvfUnl := mkFile("f-ovf-u", "d-root", "ovf-u.bin", "r-ovf-u", 1<<63-2)
+		fOvfUnl, rOvfUnl := mkFile("f-ovf-u", "d-root", "ovf-u.bin", "r-ovf-u", 1<<62)
 		if err := st.ReserveUpload(uCtx, fOvfUnl, rOvfUnl, -1); !errors.Is(err, fm.ErrInvalid) {
-			t.Fatalf("unlimited reserved overflow = %v, want ErrInvalid", err)
+			t.Fatalf("unlimited committed overflow = %v, want ErrInvalid", err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// RestoreBatch rejects restoring a child whose parent dir was deleted in another batch.
+	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_filemanagement_quotas SET used_bytes = 0, reserved_bytes = 0 WHERE tenant_id = 't1'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
+		if err := st.CreateDirectory(uCtx, mkDir("d-trash-p", "", "trash-p")); err != nil {
+			return err
+		}
+		fp, rp := mkFile("f-trash-c", "d-trash-p", "trash-c.txt", "r-trash-c", 10)
+		if err := st.ReserveUpload(uCtx, fp, rp, 1000); err != nil {
+			return err
+		}
+		if _, _, err := st.FinalizeUpload(uCtx, "f-trash-c", "r-trash-c", 5, "shatc", "text/plain", fm.ConflictFail, now); err != nil {
+			return err
+		}
+		childBatch := now.Add(10 * time.Minute)
+		parentBatch := now.Add(11 * time.Minute)
+		if _, err := st.SoftDeleteSubtree(uCtx, "f-trash-c", childBatch); err != nil {
+			return err
+		}
+		if _, err := st.SoftDeleteSubtree(uCtx, "d-trash-p", parentBatch); err != nil {
+			return err
+		}
+		if _, err := st.RestoreBatch(uCtx, childBatch, now.Add(12*time.Minute)); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("RestoreBatch with trashed parent = %v, want ErrNotFound", err)
+		}
+		// MoveEntry and SoftDeleteSubtree reject pending/failed entries.
+		fPend, rPend := mkFile("f-pend-op", "", "pend-op.txt", "r-pend-op", 10)
+		if err := st.ReserveUpload(uCtx, fPend, rPend, 1000); err != nil {
+			return err
+		}
+		if _, err := st.MoveEntry(uCtx, "f-pend-op", "", "pend-moved.txt", now); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("MoveEntry pending = %v, want ErrNotFound", err)
+		}
+		if _, err := st.SoftDeleteSubtree(uCtx, "f-pend-op", now); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("SoftDeleteSubtree pending = %v, want ErrNotFound", err)
+		}
+		if err := st.FailUpload(uCtx, "f-pend-op", "r-pend-op", now); err != nil {
+			return err
+		}
+		if _, err := st.MoveEntry(uCtx, "f-pend-op", "", "fail-moved.txt", now); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("MoveEntry failed = %v, want ErrNotFound", err)
+		}
+		if _, err := st.SoftDeleteSubtree(uCtx, "f-pend-op", now); !errors.Is(err, fm.ErrNotFound) {
+			t.Fatalf("SoftDeleteSubtree failed = %v, want ErrNotFound", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Assert MySQL 4960015 splits ADD UNIQUE KEY and ADD CONSTRAINT fk_fm_scoped_parent into separate ALTER TABLE statements.
+	mysqlMig, err := fs.ReadFile(fmdb.MigrationsFor(dbport.EngineMySQL), "4960015_filemanagement_scoped_parent.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(mysqlMig), "ALTER TABLE pangolin_filemanagement_entries"); got != 2 {
+		t.Fatalf("MySQL 4960015 ALTER TABLE count = %d, want 2:\n%s", got, mysqlMig)
 	}
 	// Overflow on used_bytes + reserved_bytes returns ErrQuotaExceeded cleanly.
 	if _, err := res.Pool().ExecContext(ctx, "UPDATE pangolin_filemanagement_quotas SET used_bytes = ?, reserved_bytes = ? WHERE tenant_id = 't1'", int64(1<<62), int64(1<<62)); err != nil {

@@ -557,4 +557,65 @@ func TestFileManagementCrossTenantParentAndQuotaOverflow(t *testing.T) {
 	if used != 5 {
 		t.Fatalf("used_bytes = %d, want 5", used)
 	}
+
+	// Upload-vs-SoftDelete race: soft-deleting parent while streaming causes FinalizeUpload
+	// to fail with ErrNotFound, deletes the blob, marks entry failed, and RunCleanup purges cleanly.
+	raceDir, err := svc.CreateDirectory(aCtx, "", "RaceDir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &hookReader{
+		data: []byte("abc"),
+		onRead: func() error {
+			_, dErr := svc.DeleteSoft(aCtx, raceDir.ID)
+			return dErr
+		},
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{
+		ParentID: raceDir.ID, Name: "raced.txt", ContentType: "text/plain",
+		ExpectedMaxSize: 5, Reader: reader,
+	}); !errors.Is(err, fm.ErrNotFound) {
+		t.Fatalf("Upload with parent deleted mid-stream = %v, want ErrNotFound", err)
+	}
+	var racedKey, racedState string
+	if err := db.QueryRowContext(ctx, "SELECT storage_key, state FROM pangolin_filemanagement_entries WHERE name = 'raced.txt'").Scan(&racedKey, &racedState); err != nil {
+		t.Fatal(err)
+	}
+	if racedState != string(fm.StateFailed) {
+		t.Fatalf("raced upload state = %q, want failed", racedState)
+	}
+	if _, err := memBlob.Get(ctx, racedKey); err == nil {
+		t.Fatal("expected raced blob to be deleted by failAndClean")
+	}
+	clk.Advance(time.Minute)
+	raceRep, err := svc.RunCleanup(aCtx, 0)
+	if err != nil || raceRep.TrashPurged != 1 {
+		t.Fatalf("RunCleanup after raced upload = (%+v, %v), want TrashPurged=1", raceRep, err)
+	}
+}
+
+type hookReader struct {
+	data   []byte
+	done   bool
+	onRead func() error
+}
+
+func (r *hookReader) Read(p []byte) (int, error) {
+	if r.onRead != nil {
+		fn := r.onRead
+		r.onRead = nil
+		if err := fn(); err != nil {
+			return 0, err
+		}
+	}
+	if r.done {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	if n == len(r.data) {
+		r.done = true
+	} else {
+		r.data = r.data[n:]
+	}
+	return n, nil
 }

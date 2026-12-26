@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,13 @@ func TestJobsMigrationsV051PresentAcrossEngines(t *testing.T) {
 		if err != nil || !slices.Equal(names, []string{"4700005_jobs_cron.sql", "4800021_jobs_cron_v051.sql", "4960012_jobs_cron_control.sql", "4960013_jobs_cron_owner_controls.sql"}) {
 			t.Fatalf("CronMigrationsFor(%s): entries=%v err=%v", eng, cronEntries, err)
 		}
+	}
+	mysql4960013, err := fs.ReadFile(jobsdb.CronMigrationsFor(dbport.EngineMySQL), "4960013_jobs_cron_owner_controls.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mysql4960013), "id VARCHAR(191) COLLATE utf8mb4_bin NOT NULL") {
+		t.Fatalf("MySQL 4960013 must widen cron_manual_triggers.id to VARCHAR(191):\n%s", mysql4960013)
 	}
 }
 

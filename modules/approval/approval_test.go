@@ -908,8 +908,99 @@ func TestApprovalSignerAuthzQuorumAllAndStageRounds(t *testing.T) {
 		if _, _, rErr := svc.ReturnToStage(txCtx, srTasks[0].ID, "s0", []scope.PrincipalRef{user("carol")}, "old"); !errors.Is(rErr, approval.ErrConflict) {
 			t.Fatalf("stale-round ReturnToStage = %v, want ErrConflict", rErr)
 		}
+		if _, rErr := svc.Reassign(txCtx, srTasks[0].ID, user("carol"), "old"); !errors.Is(rErr, approval.ErrConflict) {
+			t.Fatalf("stale-round Reassign = %v, want ErrConflict", rErr)
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	// Reassign rejects target who already holds a non-cancelled task in the same round (QuorumAll deadlock prevention).
+	var dupReassignTasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		_, dupReassignTasks, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-dup-reassign", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob"), user("carol")}, QuorumMode: approval.QuorumAll,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, rErr := svc.Reassign(txCtx, dupReassignTasks[0].ID, user("carol"), "dup target"); !errors.Is(rErr, approval.ErrConflict) {
+			t.Fatalf("duplicate-assignee Reassign = %v, want ErrConflict", rErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Optimistic conflict in UpdateRequestQuorum / UpdateRequestStageRound must not leave orphan tasks or cancel pending tasks.
+	var ordReq approval.Request
+	var ordTasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		ordReq, ordTasks, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po", ResourceID: "po-cas-order", Snapshot: snap, Stage: "s1",
+			Assignees: []scope.PrincipalRef{user("bob")}, QuorumMode: approval.QuorumAll,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	casStore := &casConflictApprovalStore{Store: store, admin: store, rounds: store}
+	casSvc, err := approval.NewService(casStore, approval.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, aErr := casSvc.AddSigner(txCtx, ordReq.ID, user("carol")); !errors.Is(aErr, approval.ErrConflict) {
+			t.Fatalf("CAS-conflict AddSigner = %v, want ErrConflict", aErr)
+		}
+		if _, _, rErr := casSvc.ReturnToStage(txCtx, ordTasks[0].ID, "s0", []scope.PrincipalRef{user("carol")}, "cas"); !errors.Is(rErr, approval.ErrConflict) {
+			t.Fatalf("CAS-conflict ReturnToStage = %v, want ErrConflict", rErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var afterTasks []approval.Task
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadOnly}, func(roCtx context.Context) error {
+		var lErr error
+		afterTasks, lErr = store.ListTasksByRequestStageRound(roCtx, ordReq.ID, "s1", 1)
+		return lErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterTasks) != 1 || afterTasks[0].State != "pending" {
+		t.Fatalf("CAS conflicts mutated tasks: %+v", afterTasks)
+	}
+}
+
+type casConflictApprovalStore struct {
+	approval.Store
+	admin  approval.TaskAdminStore
+	rounds approval.StageRoundStore
+}
+
+func (s *casConflictApprovalStore) ReassignTask(ctx context.Context, id string, newAssignee scope.PrincipalRef, comment string) error {
+	return s.admin.ReassignTask(ctx, id, newAssignee, comment)
+}
+
+func (s *casConflictApprovalStore) UpdateRequestStage(ctx context.Context, id, stage string, expectedVersion int64, updatedAt time.Time) error {
+	return approval.ErrConflict
+}
+
+func (s *casConflictApprovalStore) UpdateRequestStageRound(ctx context.Context, id, stage string, stageRound int64, quorumRequired int, expectedVersion int64, updatedAt time.Time) error {
+	return approval.ErrConflict
+}
+
+func (s *casConflictApprovalStore) UpdateRequestQuorum(ctx context.Context, id string, quorumRequired int, expectedVersion int64, updatedAt time.Time) error {
+	return approval.ErrConflict
+}
+
+func (s *casConflictApprovalStore) ListTasksByRequestStageRound(ctx context.Context, requestID, stage string, stageRound int64) ([]approval.Task, error) {
+	return s.rounds.ListTasksByRequestStageRound(ctx, requestID, stage, stageRound)
 }

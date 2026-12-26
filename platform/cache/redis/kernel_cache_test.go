@@ -486,6 +486,113 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 	if val, hit, err := kcEnv.Get(ctx, kLegacy); err != nil || !hit || string(val) != string(magicPayload) {
 		t.Fatalf("magic-prefixed payload round-trip mismatch: hit=%v len=%d err=%v", hit, len(val), err)
 	}
+
+	// Fenced-and-replaced flight + concurrent Delete + canceled waiter:
+	// flight 1's delayed SetNX must still run compensating scriptDeleteIfEqual
+	// with a non-canceled context even after flight 2 replaced c.flights[ek],
+	// leaving Redis and tracking maps empty.
+	var evalCalls atomic.Int32
+	var evalCtxErr atomic.Bool
+	hookRepl := &evalCountingRedisClient{
+		setNXHookRedisClient: &setNXHookRedisClient{fakeRedisClient: newFakeRedis()},
+		onEval: func(ectx context.Context) {
+			evalCalls.Add(1)
+			if ectx.Err() != nil {
+				evalCtxErr.Store(true)
+			}
+		},
+	}
+	kcRepl, err := NewKernelCache(hookRepl, WithPrefix("repl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kRepl, err := kcache.NewKey("app", "tenant", "data", "replaced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ekRepl, err := kcRepl.fullKey(kRepl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1Ctx, f1Cancel := context.WithCancel(ctx)
+	f1Entered := make(chan struct{})
+	f1SetNXStarted := make(chan struct{})
+	f1AllowEval := make(chan struct{})
+	f2Done := make(chan error, 1)
+	f1Done := make(chan error, 1)
+	hookRepl.onSetNX = func(_ string) {
+		close(f1SetNXStarted)
+		<-f1AllowEval
+	}
+	go func() {
+		_, lerr := kcRepl.Load(f1Ctx, kRepl, time.Minute, func(context.Context) ([]byte, error) {
+			close(f1Entered)
+			return []byte("f1-stale"), nil
+		})
+		f1Done <- lerr
+	}()
+	<-f1Entered
+	<-f1SetNXStarted
+	// Fence flight 1 via Delete, then spawn flight 2 replacing c.flights[ekRepl].
+	if err := kcRepl.Delete(ctx, kRepl); err != nil {
+		t.Fatal(err)
+	}
+	f2Started := make(chan struct{})
+	f2Release := make(chan struct{})
+	go func() {
+		_, lerr := kcRepl.Load(ctx, kRepl, time.Minute, func(context.Context) ([]byte, error) {
+			close(f2Started)
+			<-f2Release
+			return nil, errors.New("f2-abort")
+		})
+		f2Done <- lerr
+	}()
+	<-f2Started
+	// Cancel flight 1's waiter so loadCtx is canceled before compensating scriptDeleteIfEqual runs.
+	f1Cancel()
+	if err := <-f1Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("f1 Load returned %v, want context.Canceled", err)
+	}
+	close(f1AllowEval)
+	// Wait until f1's background goroutine finishes and decrements active count to f2 only (1).
+	for {
+		kcRepl.mu.Lock()
+		n := kcRepl.active[ekRepl]
+		kcRepl.mu.Unlock()
+		if n == 1 {
+			break
+		}
+	}
+	close(f2Release)
+	if err := <-f2Done; err == nil {
+		t.Fatal("expected f2 abort error")
+	}
+	if _, hit, err := kcRepl.Get(ctx, kRepl); err != nil || hit {
+		t.Fatalf("f1 stale SetNX survived after flight replacement + Delete: hit=%v err=%v", hit, err)
+	}
+	kcRepl.mu.Lock()
+	leftActive := kcRepl.active[ekRepl]
+	leftDel := len(kcRepl.deleteGen)
+	leftWrt := len(kcRepl.writeGen)
+	kcRepl.mu.Unlock()
+	if leftActive != 0 || leftDel != 0 || leftWrt != 0 {
+		t.Fatalf("tracking maps leaked: active=%d deleteGen=%d writeGen=%d", leftActive, leftDel, leftWrt)
+	}
+	if evalCalls.Load() != 1 || evalCtxErr.Load() {
+		t.Fatalf("expected 1 compensating EvalSha with live ctx, got calls=%d ctxCanceled=%v", evalCalls.Load(), evalCtxErr.Load())
+	}
+}
+
+type evalCountingRedisClient struct {
+	*setNXHookRedisClient
+	onEval func(context.Context)
+}
+
+func (c *evalCountingRedisClient) EvalSha(ctx context.Context, sha string, keys []string, args ...any) *goredis.Cmd {
+	if c.onEval != nil {
+		c.onEval(ctx)
+	}
+	return c.fakeRedisClient.EvalSha(ctx, sha, keys, args...)
 }
 
 type beforeEvalShaRedisClient struct {

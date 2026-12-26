@@ -240,6 +240,29 @@ func TestCronOwnerControlsAndManualTriggerQueue(t *testing.T) {
 		t.Fatalf("manual_trigger_at must clear when all global triggers consumed: (%+v, %v, %v)", ccDone, found, err)
 	}
 
+	// Out-of-order consumption: global trigger #2 (T+1s) consumed BEFORE #1 (T)
+	// must still clear cron_controls.manual_trigger_at once rem == 0.
+	if err := cs.TriggerNow(ctx, "ooo-job", "host", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.TriggerNow(ctx, "ooo-job", "host", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ooo, err := cs.ListPendingManualTriggers(ctx, "ooo-job")
+	if err != nil || len(ooo) != 2 {
+		t.Fatalf("ooo ListPendingManualTriggers = (%+v, %v)", ooo, err)
+	}
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, ooo[1].ID, now.Add(2*time.Second)); err != nil || !ok {
+		t.Fatalf("consume ooo newer = (%v, %v)", ok, err)
+	}
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, ooo[0].ID, now.Add(3*time.Second)); err != nil || !ok {
+		t.Fatalf("consume ooo older = (%v, %v)", ok, err)
+	}
+	ccOOO, found, err := cs.GetControl(ctx, "ooo-job")
+	if err != nil || !found || ccOOO.ManualTriggerAt != nil {
+		t.Fatalf("manual_trigger_at left stale after out-of-order consume: (%+v, %v, %v)", ccOOO, found, err)
+	}
+
 	// Exercise MySQL SQL formatting branches for SetOwnerPaused & TriggerOwnerNow (errors ignored because SQLite rejects MySQL syntax).
 	myCS, err := jobsdb.NewCronStore(res.Pool(), dbport.MySQLDialect)
 	if err != nil {

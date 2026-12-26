@@ -44,16 +44,14 @@ return 0
 `)
 
 type kFlight struct {
-	done      chan struct{}
-	cancel    context.CancelFunc
-	waiters   int
-	value     []byte
-	err       error
-	panicked  bool
-	panicVal  any
-	fenced    bool
-	deleteGen uint64
-	writeGen  uint64
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	value    []byte
+	err      error
+	panicked bool
+	panicVal any
+	fenced   bool
 }
 
 // KernelCache implements kernel/cache.Store and kernel/cache.SetNXStore on top
@@ -64,9 +62,12 @@ type KernelCache struct {
 	client goredis.UniversalClient
 	prefix string
 
-	mu      sync.Mutex
-	opGen   uint64
-	flights map[string]*kFlight
+	mu        sync.Mutex
+	opGen     uint64
+	flights   map[string]*kFlight
+	active    map[string]int
+	deleteGen map[string]uint64
+	writeGen  map[string]uint64
 }
 
 var (
@@ -87,9 +88,12 @@ func NewKernelCache(client goredis.UniversalClient, opts ...Option) (*KernelCach
 		}
 	}
 	return &KernelCache{
-		client:  client,
-		prefix:  prefix,
-		flights: make(map[string]*kFlight),
+		client:    client,
+		prefix:    prefix,
+		flights:   make(map[string]*kFlight),
+		active:    make(map[string]int),
+		deleteGen: make(map[string]uint64),
+		writeGen:  make(map[string]uint64),
 	}, nil
 }
 
@@ -284,6 +288,7 @@ func (c *KernelCache) Load(ctx context.Context, k kcache.Key, ttl time.Duration,
 			waiters: 1,
 		}
 		c.flights[ek] = f
+		c.active[ek]++
 		go c.runFlight(ek, f, loadCtx, load, ttl)
 	}
 	c.mu.Unlock()
@@ -332,10 +337,14 @@ func (c *KernelCache) runFlight(ek string, f *kFlight, loadCtx context.Context, 
 		wrapped := encodeKernelValue(val)
 		if setOK, setErr := c.client.SetNX(loadCtx, ek, wrapped, ttl).Result(); setErr == nil && setOK {
 			c.mu.Lock()
-			shouldDelete := f.deleteGen > startGen && f.deleteGen > f.writeGen
+			delGen := c.deleteGen[ek]
+			wrtGen := c.writeGen[ek]
+			shouldDelete := delGen > startGen && delGen > wrtGen
 			c.mu.Unlock()
 			if shouldDelete {
-				_, _ = scriptDeleteIfEqual.Run(loadCtx, c.client, []string{ek}, wrapped).Result()
+				delCtx, delCancel := context.WithTimeout(context.WithoutCancel(loadCtx), 2*time.Second)
+				_, _ = scriptDeleteIfEqual.Run(delCtx, c.client, []string{ek}, wrapped).Result()
+				delCancel()
 			}
 		}
 	}
@@ -367,10 +376,11 @@ func (c *KernelCache) fenceFlight(ek string) {
 func (c *KernelCache) recordDelete(ek string) {
 	c.mu.Lock()
 	c.opGen++
-	gen := c.opGen
+	if c.active[ek] > 0 {
+		c.deleteGen[ek] = c.opGen
+	}
 	if f := c.flights[ek]; f != nil {
 		f.fenced = true
-		f.deleteGen = gen
 	}
 	c.mu.Unlock()
 }
@@ -378,10 +388,11 @@ func (c *KernelCache) recordDelete(ek string) {
 func (c *KernelCache) recordWrite(ek string) {
 	c.mu.Lock()
 	c.opGen++
-	gen := c.opGen
+	if c.active[ek] > 0 {
+		c.writeGen[ek] = c.opGen
+	}
 	if f := c.flights[ek]; f != nil {
 		f.fenced = true
-		f.writeGen = gen
 	}
 	c.mu.Unlock()
 }
@@ -396,6 +407,12 @@ func (c *KernelCache) finishFlight(ek string, f *kFlight, val []byte, err error,
 	f.panicVal = panicVal
 	if c.flights[ek] == f {
 		delete(c.flights, ek)
+	}
+	c.active[ek]--
+	if c.active[ek] <= 0 {
+		delete(c.active, ek)
+		delete(c.deleteGen, ek)
+		delete(c.writeGen, ek)
 	}
 	close(f.done)
 	c.mu.Unlock()

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS pangolin_jobs_cron_owner_controls (
   PRIMARY KEY (schedule_name, tenant_id, scope_kind, scope_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE IF NOT EXISTS pangolin_jobs_cron_manual_triggers (
-  id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+  id VARCHAR(191) COLLATE utf8mb4_bin NOT NULL,
   schedule_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
   is_global TINYINT(1) NOT NULL DEFAULT 0,
   tenant_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
