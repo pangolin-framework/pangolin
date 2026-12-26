@@ -52,9 +52,9 @@ func TestUC_OL_01_OptimisticVersionAndLeaseFencing(t *testing.T) {
 		aliceCtx := bind("t-alpha", "alice")
 		bobCtx := bind("t-alpha", "bob")
 		betaCtx := bind("t-beta", "carol")
-		tgt := objectlocking.Target{ObjectType: "contract", ObjectID: "c-101"}
 
 		t.Run("happy-exclusive-acquire-verify-refresh-release", func(t *testing.T) {
+			tgt := objectlocking.Target{ObjectType: "contract", ObjectID: "c-101"}
 			var tok string
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 				_, raw, aErr := svc.Acquire(txCtx, tgt, 5*time.Minute, "drafting")
@@ -62,6 +62,14 @@ func TestUC_OL_01_OptimisticVersionAndLeaseFencing(t *testing.T) {
 				return aErr
 			}); err != nil {
 				t.Fatal(err)
+			}
+			// Read as the application role outside a UOW. A missing PostgreSQL
+			// RLS scope must not turn a committed lock into an unlocked object.
+			if _, found, err := store.Get(betaCtx, tgt); err != nil || found {
+				t.Fatalf("foreign lock visible: found=%v err=%v", found, err)
+			}
+			if lock, found, err := store.Get(bobCtx, tgt); err != nil || !found || lock.Holder.ID != "alice" {
+				t.Fatalf("same-scope lock lookup: found=%v holder=%q err=%v", found, lock.Holder.ID, err)
 			}
 			if err := svc.VerifyWrite(aliceCtx, tgt, ""); !errors.Is(err, objectlocking.ErrLocked) {
 				t.Fatalf("missing token VerifyWrite = %v, want ErrLocked", err)
@@ -86,6 +94,7 @@ func TestUC_OL_01_OptimisticVersionAndLeaseFencing(t *testing.T) {
 		})
 
 		t.Run("negative-contention-wrong-token-and-cross-scope-isolation", func(t *testing.T) {
+			tgt := objectlocking.Target{ObjectType: "contract", ObjectID: "c-102"}
 			var tok string
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 				_, raw, aErr := svc.Acquire(txCtx, tgt, 5*time.Minute, "review")
@@ -110,13 +119,15 @@ func TestUC_OL_01_OptimisticVersionAndLeaseFencing(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("cross-tenant Acquire failed: %v", err)
 			}
-			// Clean up alice lock for next subtest.
-			_ = mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 				return svc.Release(txCtx, tgt, tok)
-			})
+			}); err != nil {
+				t.Fatal(err)
+			}
 		})
 
 		t.Run("boundary-expiry-takeover-and-audited-break", func(t *testing.T) {
+			tgt := objectlocking.Target{ObjectType: "contract", ObjectID: "c-103"}
 			if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 				_, _, aErr := svc.Acquire(txCtx, tgt, 5*time.Minute, "hold")
 				return aErr
@@ -131,6 +142,12 @@ func TestUC_OL_01_OptimisticVersionAndLeaseFencing(t *testing.T) {
 				return aErr
 			}); err != nil {
 				t.Fatalf("expired lease takeover failed: %v", err)
+			}
+			if lock, found, err := store.Get(bobCtx, tgt); err != nil || !found || lock.Holder.ID != "bob" || lock.Reason != "takeover" {
+				t.Fatalf("takeover read: found=%v holder=%q reason=%q err=%v", found, lock.Holder.ID, lock.Reason, err)
+			}
+			if err := svc.VerifyWrite(bobCtx, tgt, ""); !errors.Is(err, objectlocking.ErrLocked) {
+				t.Fatalf("missing takeover token = %v, want ErrLocked", err)
 			}
 			if err := svc.VerifyWrite(bobCtx, tgt, bobTok); err != nil {
 				t.Fatalf("takeover token invalid: %v", err)
