@@ -5,7 +5,9 @@ CREATE TABLE IF NOT EXISTS pangolin_objectmetadata_entries (
   scope_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
   object_type VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
   object_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-  namespace VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+  -- ValidDottedName requires ASCII. This keeps both full index definitions
+  -- at 2944 bytes, below the 3072-byte InnoDB limit, without truncating keys.
+  namespace VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   meta_key VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
   meta_value VARCHAR(500) COLLATE utf8mb4_bin NOT NULL,
   updated_by VARCHAR(128) COLLATE utf8mb4_bin NOT NULL DEFAULT '',

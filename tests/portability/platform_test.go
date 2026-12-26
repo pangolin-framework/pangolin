@@ -2459,6 +2459,18 @@ func testV011ModulesPortability(
 	}); err != nil {
 		t.Fatalf("[%s] objectmetadata register: %v", h.Name, err)
 	}
+	// Exercise the full composite key, including the last byte of a namespace.
+	// A prefix-only unique key would silently upsert the second row over the first.
+	longType, longKey := strings.Repeat("t", 128), strings.Repeat("k", 128)
+	namespaces := []string{strings.Repeat("n", 127) + "a", strings.Repeat("n", 127) + "b"}
+	for _, ns := range namespaces {
+		if err := omReg.Register(objectmetadata.NamespaceDefinition{
+			Namespace: ns, AppliesTo: []string{longType},
+			Keys: map[string]objectmetadata.KeyDefinition{longKey: {Kind: objectmetadata.KindString}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_ = omReg.Seal()
 	omStore, err := omdb.NewStore(h.AuthorityDB, dialect, omReg, clk)
 	if err != nil {
@@ -2473,6 +2485,26 @@ func testV011ModulesPortability(
 	if err != nil || !found || omEntry.Value != "cc-100" {
 		t.Fatalf("[%s] objectmetadata.Get = (%+v, %v, %v)", h.Name, omEntry, found, err)
 	}
+
+	t.Run("FullMetadataKey", func(t *testing.T) {
+		objectID := strings.Repeat("📄", 32) // 128 UTF-8 bytes
+		if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(ctx context.Context) error {
+			for _, ns := range namespaces {
+				if err := omStore.Set(ctx, longType, objectID, ns, longKey, ns); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, ns := range namespaces {
+			got, found, err := omStore.Get(aliceCtx, longType, objectID, ns, longKey)
+			if err != nil || !found || got.Value != ns {
+				t.Fatalf("namespace %q: got %q, found=%v, err=%v", ns, got.Value, found, err)
+			}
+		}
+	})
 
 	// 2. objectlocking
 	olStore, err := oldb.NewStore(h.AuthorityDB, dialect)
