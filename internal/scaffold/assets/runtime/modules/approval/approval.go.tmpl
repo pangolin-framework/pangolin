@@ -22,7 +22,14 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/workflow"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
+	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+const (
+	// PermissionDelegationManage allows creating approval delegations on behalf
+	// of another delegator within the bound scope.
+	PermissionDelegationManage = "approval.delegation.manage"
 )
 
 type QuorumMode string
@@ -153,6 +160,7 @@ type Service struct {
 	wf       workflow.Runtime
 	auditRec audit.Recorder
 	hasAudit bool
+	authz    policy.Authorizer
 	clock    clock.Clock
 }
 
@@ -175,6 +183,12 @@ func WithAuditRecorder(rec audit.Recorder) Option {
 		s.auditRec = rec
 		s.hasAudit = true
 	}
+}
+
+// WithDelegationAuthorizer allows principals holding PermissionDelegationManage
+// to create delegations on behalf of another delegator within the bound scope.
+func WithDelegationAuthorizer(auth policy.Authorizer) Option {
+	return func(s *Service) { s.authz = auth }
 }
 
 func NewService(store Store, opts ...Option) (*Service, error) {
@@ -207,6 +221,14 @@ func (s *Service) CreateDelegation(ctx context.Context, delegatorID, delegateeID
 	if err := uow.Check(ctx, true); err != nil {
 		return Delegation{}, err
 	}
+	authorized := b.Principal.ID == delegatorID
+	if !authorized && s.authz != nil {
+		authorized = policy.Require(ctx, s.authz, PermissionDelegationManage, nil) == nil
+	}
+	// Fail closed before reading active delegations for unrelated third parties (prevents graph probing).
+	if !authorized && b.Principal.ID != delegateeID {
+		return Delegation{}, scope.ErrDenied
+	}
 	active, err := s.store.ListActiveDelegations(ctx, startsAt)
 	if err != nil {
 		return Delegation{}, err
@@ -229,6 +251,9 @@ func (s *Service) CreateDelegation(ctx context.Context, delegatorID, delegateeID
 				queue = append(queue, d.DelegateeID)
 			}
 		}
+	}
+	if !authorized {
+		return Delegation{}, scope.ErrDenied
 	}
 	del := Delegation{
 		ID:          "del_" + rand.Text(),

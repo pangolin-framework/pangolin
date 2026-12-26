@@ -79,6 +79,11 @@ func (s *Store) CreateDirectory(ctx context.Context, e fm.Entry) error {
 	if err := uow.Check(ctx, true); err != nil {
 		return err
 	}
+	if _, exists, err := s.findActiveByNameForScope(ctx, e.TenantID, e.ScopeKind, e.ScopeID, e.ParentID, e.NormalizedName); err != nil {
+		return err
+	} else if exists {
+		return fm.ErrConflict
+	}
 	ex, err := dbport.Current(ctx)
 	if err != nil {
 		return err
@@ -153,13 +158,29 @@ func (s *Store) FindActiveByName(ctx context.Context, parentID, normalizedName s
 	if !ok {
 		return fm.Entry{}, false, scope.ErrDenied
 	}
+	return s.findActiveByNameForScope(ctx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, parentID, normalizedName)
+}
+
+func (s *Store) findActiveByNameForScope(ctx context.Context, tenantID, scopeKind, scopeID, parentID, normalizedName string) (fm.Entry, bool, error) {
 	d := s.Dialect.Effective()
-	key := fm.ActiveNameKey(parentID, normalizedName)
-	q := fmt.Sprintf(
-		"SELECT id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, storage_key, content_type, size_bytes, sha256, state, deleted_at, deleted_batch_at, created_by, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND active_name_key = %s",
-		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
-	)
-	list, err := s.queryEntries(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, key)
+	norm := fm.NormalizeName(normalizedName)
+	key := fm.ActiveNameKey(parentID, norm)
+	var q string
+	var args []any
+	if parentID == "" {
+		q = fmt.Sprintf(
+			"SELECT id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, storage_key, content_type, size_bytes, sha256, state, deleted_at, deleted_batch_at, created_by, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND (active_name_key = %s OR (parent_id IS NULL AND normalized_name = %s AND deleted_at IS NULL AND state = 'ready')) LIMIT 1",
+			s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+		)
+		args = []any{tenantID, scopeKind, scopeID, key, norm}
+	} else {
+		q = fmt.Sprintf(
+			"SELECT id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, storage_key, content_type, size_bytes, sha256, state, deleted_at, deleted_batch_at, created_by, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND (active_name_key = %s OR (parent_id = %s AND normalized_name = %s AND deleted_at IS NULL AND state = 'ready')) LIMIT 1",
+			s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		)
+		args = []any{tenantID, scopeKind, scopeID, key, parentID, norm}
+	}
+	list, err := s.queryEntries(ctx, q, args...)
 	if err != nil {
 		return fm.Entry{}, false, err
 	}
@@ -365,6 +386,11 @@ func (s *Store) MoveEntry(ctx context.Context, id, newParentID, newName string, 
 	}
 	d := s.Dialect.Effective()
 	norm := fm.NormalizeName(newName)
+	if existing, exists, err := s.findActiveByNameForScope(ctx, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, newParentID, norm); err != nil {
+		return fm.Entry{}, err
+	} else if exists && existing.ID != id {
+		return fm.Entry{}, fm.ErrConflict
+	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET parent_id = %s, name = %s, normalized_name = %s, active_name_key = %s, version = version + 1, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		s.entriesTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),

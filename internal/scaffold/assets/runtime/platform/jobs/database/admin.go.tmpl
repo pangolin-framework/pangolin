@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -26,6 +27,14 @@ type CronControl struct {
 
 func (s *CronStore) controlsTable() string {
 	return s.Dialect.Effective().Table("pangolin_jobs", "cron_controls")
+}
+
+func (s *CronStore) ownerControlsTable() string {
+	return s.Dialect.Effective().Table("pangolin_jobs", "cron_owner_controls")
+}
+
+func (s *CronStore) manualTriggersTable() string {
+	return s.Dialect.Effective().Table("pangolin_jobs", "cron_manual_triggers")
 }
 
 // SetPaused pauses or resumes a Cron schedule across all worker instances.
@@ -75,7 +84,231 @@ func (s *CronStore) TriggerNow(ctx context.Context, scheduleName, actorID string
 		)
 	}
 	_, err := s.DB.ExecContext(ctx, q, scheduleName, false, ts, actorID, ts)
+	if err != nil {
+		return err
+	}
+	ins := fmt.Sprintf(
+		"INSERT INTO %s (id, schedule_name, is_global, tenant_id, scope_kind, scope_id, requested_by, requested_at, consumed_at) VALUES (%s)",
+		s.manualTriggersTable(), d.Placeholders(1, 9),
+	)
+	_, err = s.DB.ExecContext(ctx, ins, "cmt_"+rand.Text(), scheduleName, true, "", "", "", actorID, ts, nil)
 	return err
+}
+
+// SetOwnerPaused pauses or resumes a Cron schedule strictly for owner.
+func (s *CronStore) SetOwnerPaused(ctx context.Context, scheduleName string, owner scope.ScopeRef, paused bool, actorID string, now time.Time) error {
+	if strings.TrimSpace(scheduleName) == "" || scope.Validate(owner) != nil {
+		return jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, now.UTC())
+	var q string
+	if d.Engine == dbport.EngineMySQL {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, tenant_id, scope_kind, scope_id, paused, updated_by, updated_at) VALUES (%s) "+
+				"ON DUPLICATE KEY UPDATE paused = VALUES(paused), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
+			s.ownerControlsTable(), d.Placeholders(1, 7),
+		)
+	} else {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, tenant_id, scope_kind, scope_id, paused, updated_by, updated_at) VALUES (%s) "+
+				"ON CONFLICT (schedule_name, tenant_id, scope_kind, scope_id) DO UPDATE SET paused = EXCLUDED.paused, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
+			s.ownerControlsTable(), d.Placeholders(1, 7),
+		)
+	}
+	_, err := s.DB.ExecContext(ctx, q, scheduleName, owner.TenantID, owner.Kind, owner.ID, paused, actorID, ts)
+	return err
+}
+
+// TriggerOwnerNow queues a new owner-scoped manual trigger request without
+// overwriting earlier accepted requests or unpausing an owner's schedule.
+func (s *CronStore) TriggerOwnerNow(ctx context.Context, scheduleName string, owner scope.ScopeRef, actorID string, now time.Time) error {
+	if strings.TrimSpace(scheduleName) == "" || scope.Validate(owner) != nil {
+		return jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, now.UTC())
+	ins := fmt.Sprintf(
+		"INSERT INTO %s (id, schedule_name, is_global, tenant_id, scope_kind, scope_id, requested_by, requested_at, consumed_at) VALUES (%s)",
+		s.manualTriggersTable(), d.Placeholders(1, 9),
+	)
+	if _, err := s.DB.ExecContext(ctx, ins, "cmt_"+rand.Text(), scheduleName, false, owner.TenantID, owner.Kind, owner.ID, actorID, ts, nil); err != nil {
+		return err
+	}
+	var q string
+	if d.Engine == dbport.EngineMySQL {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, tenant_id, scope_kind, scope_id, paused, updated_by, updated_at) VALUES (%s) "+
+				"ON DUPLICATE KEY UPDATE updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
+			s.ownerControlsTable(), d.Placeholders(1, 7),
+		)
+	} else {
+		q = fmt.Sprintf(
+			"INSERT INTO %s (schedule_name, tenant_id, scope_kind, scope_id, paused, updated_by, updated_at) VALUES (%s) "+
+				"ON CONFLICT (schedule_name, tenant_id, scope_kind, scope_id) DO UPDATE SET updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
+			s.ownerControlsTable(), d.Placeholders(1, 7),
+		)
+	}
+	_, err := s.DB.ExecContext(ctx, q, scheduleName, owner.TenantID, owner.Kind, owner.ID, false, actorID, ts)
+	return err
+}
+
+// IsOwnerPaused reports whether owner has paused scheduleName.
+func (s *CronStore) IsOwnerPaused(ctx context.Context, scheduleName string, owner scope.ScopeRef) (bool, error) {
+	if strings.TrimSpace(scheduleName) == "" || scope.Validate(owner) != nil {
+		return false, jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT paused FROM %s WHERE schedule_name = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+		s.ownerControlsTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	var rawPaused any
+	if err := s.DB.QueryRowContext(ctx, q, scheduleName, owner.TenantID, owner.Kind, owner.ID).Scan(&rawPaused); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	paused, err := dbport.ParseBool(rawPaused)
+	if err != nil {
+		return false, err
+	}
+	return paused, nil
+}
+
+// ListOwnerCronControls returns Cron control states belonging strictly to owner.
+func (s *CronStore) ListOwnerCronControls(ctx context.Context, owner scope.ScopeRef) ([]CronControl, error) {
+	if scope.Validate(owner) != nil {
+		return nil, jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT c.schedule_name, c.paused, "+
+			"(SELECT MAX(t.requested_at) FROM %s t WHERE t.schedule_name = c.schedule_name AND t.is_global = %s AND t.tenant_id = c.tenant_id AND t.scope_kind = c.scope_kind AND t.scope_id = c.scope_id AND t.consumed_at IS NULL) AS manual_trigger_at, "+
+			"c.updated_by, c.updated_at FROM %s c WHERE c.tenant_id = %s AND c.scope_kind = %s AND c.scope_id = %s ORDER BY c.schedule_name",
+		s.manualTriggersTable(), d.Placeholder(1), s.ownerControlsTable(), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	rows, err := s.DB.QueryContext(ctx, q, false, owner.TenantID, owner.Kind, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []CronControl
+	for rows.Next() {
+		var cc CronControl
+		var rawPaused, rawTrig, rawU any
+		if err := rows.Scan(&cc.ScheduleName, &rawPaused, &rawTrig, &cc.UpdatedBy, &rawU); err != nil {
+			return nil, err
+		}
+		cc.Paused, _ = dbport.ParseBool(rawPaused)
+		if rawTrig != nil {
+			if ts, err := dbport.ParseTimestamp(rawTrig); err == nil {
+				cc.ManualTriggerAt = &ts
+			}
+		}
+		cc.UpdatedAt, _ = dbport.ParseTimestamp(rawU)
+		out = append(out, cc)
+	}
+	return out, rows.Err()
+}
+
+// ListPendingManualTriggers returns unconsumed manual triggers for scheduleName in FIFO order.
+func (s *CronStore) ListPendingManualTriggers(ctx context.Context, scheduleName string) ([]jobs.PendingManualTrigger, error) {
+	if strings.TrimSpace(scheduleName) == "" {
+		return nil, jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT id, schedule_name, is_global, tenant_id, scope_kind, scope_id, requested_at FROM %s WHERE schedule_name = %s AND consumed_at IS NULL ORDER BY requested_at ASC, id ASC",
+		s.manualTriggersTable(), d.Placeholder(1),
+	)
+	rows, err := s.DB.QueryContext(ctx, q, scheduleName)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobs.PendingManualTrigger
+	for rows.Next() {
+		var trig jobs.PendingManualTrigger
+		var rawGlobal, rawReq any
+		if err := rows.Scan(&trig.ID, &trig.Schedule, &rawGlobal, &trig.Owner.TenantID, &trig.Owner.Kind, &trig.Owner.ID, &rawReq); err != nil {
+			return nil, err
+		}
+		isGlobal, err := dbport.ParseBool(rawGlobal)
+		if err != nil {
+			return nil, err
+		}
+		reqAt, err := dbport.ParseTimestamp(rawReq)
+		if err != nil {
+			return nil, err
+		}
+		trig.IsGlobal = isGlobal
+		trig.RequestedAt = reqAt
+		out = append(out, trig)
+	}
+	return out, rows.Err()
+}
+
+// ConsumeManualTriggerByID marks a single manual trigger consumed and clears
+// cron_controls.manual_trigger_at once no unconsumed global triggers remain.
+func (s *CronStore) ConsumeManualTriggerByID(ctx context.Context, triggerID string, consumedAt time.Time) (bool, error) {
+	if ctx == nil || strings.TrimSpace(triggerID) == "" {
+		return false, jobs.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	ts := dbport.TimestampParam(d, consumedAt.UTC())
+	q := fmt.Sprintf(
+		"UPDATE %s SET consumed_at = %s WHERE id = %s AND consumed_at IS NULL",
+		s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2),
+	)
+	res, err := s.DB.ExecContext(ctx, q, ts, triggerID)
+	if err != nil {
+		return false, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if aff == 0 {
+		return false, nil
+	}
+	var (
+		schedName string
+		rawGlobal any
+		rawReq    any
+	)
+	sel := fmt.Sprintf("SELECT schedule_name, is_global, requested_at FROM %s WHERE id = %s",
+		s.manualTriggersTable(), d.Placeholder(1))
+	if err := s.DB.QueryRowContext(ctx, sel, triggerID).Scan(&schedName, &rawGlobal, &rawReq); err != nil {
+		return false, err
+	}
+	isGlobal, err := dbport.ParseBool(rawGlobal)
+	if err != nil {
+		return false, err
+	}
+	if isGlobal {
+		reqAt, err := dbport.ParseTimestamp(rawReq)
+		if err != nil {
+			return false, err
+		}
+		var rem int64
+		cntQ := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE schedule_name = %s AND is_global = %s AND consumed_at IS NULL",
+			s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2))
+		if err := s.DB.QueryRowContext(ctx, cntQ, schedName, true).Scan(&rem); err != nil {
+			return false, err
+		}
+		if rem == 0 {
+			clrQ := fmt.Sprintf(
+				"UPDATE %s SET manual_trigger_at = NULL WHERE schedule_name = %s AND manual_trigger_at IS NOT NULL AND manual_trigger_at <= %s",
+				s.controlsTable(), d.Placeholder(1), d.Placeholder(2),
+			)
+			if _, err := s.DB.ExecContext(ctx, clrQ, schedName, dbport.TimestampParam(d, reqAt.UTC())); err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 // GetControl returns the control-plane status for scheduleName.
@@ -152,10 +385,23 @@ func (s *CronStore) ConsumeManualTrigger(ctx context.Context, scheduleName strin
 	if err != nil {
 		return false, err
 	}
-	return aff > 0, nil
+	trigQ := fmt.Sprintf(
+		"UPDATE %s SET consumed_at = %s WHERE schedule_name = %s AND is_global = %s AND consumed_at IS NULL AND requested_at <= %s",
+		s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
+	)
+	trigRes, err := s.DB.ExecContext(ctx, trigQ, ts, scheduleName, true, ts)
+	if err != nil {
+		return false, err
+	}
+	trigAff, err := trigRes.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return aff > 0 || trigAff > 0, nil
 }
 
 var _ jobs.CronControlStore = (*CronStore)(nil)
+var _ jobs.CronScopedControlStore = (*CronStore)(nil)
 
 // ListCronControls returns all configured Cron control states.
 func (s *CronStore) ListCronControls(ctx context.Context) ([]CronControl, error) {
