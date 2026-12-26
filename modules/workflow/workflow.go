@@ -565,9 +565,6 @@ func (e *Engine) getLatestDef(name string) (*Definition, error) {
 func (e *Engine) getDefVersion(name string, version int64) (*Definition, error) {
 	e.mu.RLock()
 	d, ok := e.defs[defKey{name: name, version: version}]
-	if !ok && version == 0 {
-		d, ok = e.latest[name]
-	}
 	e.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: workflow %q version %d not registered", ErrNotFound, name, version)

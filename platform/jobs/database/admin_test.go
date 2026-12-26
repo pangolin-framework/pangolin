@@ -115,3 +115,192 @@ func TestCronControlAndReplayDeadBatch(t *testing.T) {
 		t.Fatalf("auditCnt = (%d, %v)", auditCnt, err)
 	}
 }
+
+func TestCronOwnerControlsAndManualTriggerQueue(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "cron_owner.db"), MaxOpen: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cerr := res.Pool().Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	r, err := migration.New(res.Pool(), dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"cron": jobsdb.CronMigrationsFor(dbport.EngineSQLite),
+	}), 4700005, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Apply(ctx, []migration.ModuleMigrations{{Module: "cron", Directory: "cron"}}); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := jobsdb.NewCronStore(res.Pool(), dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	t2 := scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}
+
+	// Validation errors.
+	if err := cs.SetOwnerPaused(ctx, "", t1, true, "ops", now); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("empty sched SetOwnerPaused = %v", err)
+	}
+	if err := cs.SetOwnerPaused(ctx, "s", scope.ScopeRef{}, true, "ops", now); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("invalid owner SetOwnerPaused = %v", err)
+	}
+	if err := cs.TriggerOwnerNow(ctx, "", t1, "ops", now); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("empty sched TriggerOwnerNow = %v", err)
+	}
+	if _, err := cs.IsOwnerPaused(ctx, "", t1); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("empty sched IsOwnerPaused = %v", err)
+	}
+	if _, err := cs.ListOwnerCronControls(ctx, scope.ScopeRef{}); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("invalid owner ListOwnerCronControls = %v", err)
+	}
+	if _, err := cs.ListPendingManualTriggers(ctx, ""); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("empty sched ListPendingManualTriggers = %v", err)
+	}
+	if _, err := cs.ConsumeManualTriggerByID(ctx, "", now); !errors.Is(err, jobs.ErrInvalid) {
+		t.Fatalf("empty id ConsumeManualTriggerByID = %v", err)
+	}
+
+	// Owner-scoped pause isolation.
+	if paused, err := cs.IsOwnerPaused(ctx, "monthly", t1); err != nil || paused {
+		t.Fatalf("unset IsOwnerPaused = (%v, %v)", paused, err)
+	}
+	if err := cs.SetOwnerPaused(ctx, "monthly", t1, true, "ops1", now); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := cs.IsOwnerPaused(ctx, "monthly", t1); err != nil || !paused {
+		t.Fatalf("t1 IsOwnerPaused = (%v, %v), want true", paused, err)
+	}
+	if paused, err := cs.IsOwnerPaused(ctx, "monthly", t2); err != nil || paused {
+		t.Fatalf("t2 IsOwnerPaused = (%v, %v), want false", paused, err)
+	}
+
+	// TriggerOwnerNow queues two distinct requests without unpausing t1.
+	if err := cs.TriggerOwnerNow(ctx, "monthly", t1, "ops1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.TriggerOwnerNow(ctx, "monthly", t1, "ops1", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := cs.IsOwnerPaused(ctx, "monthly", t1); err != nil || !paused {
+		t.Fatalf("TriggerOwnerNow must preserve t1 paused state: (%v, %v)", paused, err)
+	}
+	t1Ctrls, err := cs.ListOwnerCronControls(ctx, t1)
+	if err != nil || len(t1Ctrls) != 1 || !t1Ctrls[0].Paused || t1Ctrls[0].ManualTriggerAt == nil {
+		t.Fatalf("t1 ListOwnerCronControls = (%+v, %v)", t1Ctrls, err)
+	}
+	t2Ctrls, err := cs.ListOwnerCronControls(ctx, t2)
+	if err != nil || len(t2Ctrls) != 0 {
+		t.Fatalf("t2 ListOwnerCronControls = (%+v, %v), want empty", t2Ctrls, err)
+	}
+	pending, err := cs.ListPendingManualTriggers(ctx, "monthly")
+	if err != nil || len(pending) != 2 || pending[0].IsGlobal || pending[0].Owner != t1 || pending[1].Owner != t1 {
+		t.Fatalf("ListPendingManualTriggers = (%+v, %v)", pending, err)
+	}
+	// Consume first trigger; idempotent second consume returns false.
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, pending[0].ID, now.Add(2*time.Second)); err != nil || !ok {
+		t.Fatalf("ConsumeManualTriggerByID first = (%v, %v)", ok, err)
+	}
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, pending[0].ID, now.Add(2*time.Second)); err != nil || ok {
+		t.Fatalf("ConsumeManualTriggerByID dup = (%v, %v)", ok, err)
+	}
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, pending[1].ID, now.Add(2*time.Second)); err != nil || !ok {
+		t.Fatalf("ConsumeManualTriggerByID second = (%v, %v)", ok, err)
+	}
+
+	// Global TriggerNow queues global trigger and ConsumeManualTriggerByID clears manual_trigger_at when last global consumed.
+	if err := cs.TriggerNow(ctx, "global-job", "host", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.TriggerNow(ctx, "global-job", "host", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	gp, err := cs.ListPendingManualTriggers(ctx, "global-job")
+	if err != nil || len(gp) != 2 || !gp[0].IsGlobal || !gp[1].IsGlobal {
+		t.Fatalf("global ListPendingManualTriggers = (%+v, %v)", gp, err)
+	}
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, gp[0].ID, now.Add(2*time.Second)); err != nil || !ok {
+		t.Fatalf("consume global 1 = (%v, %v)", ok, err)
+	}
+	ccMid, found, err := cs.GetControl(ctx, "global-job")
+	if err != nil || !found || ccMid.ManualTriggerAt == nil {
+		t.Fatalf("manual_trigger_at must remain while 1 global trigger pending: (%+v, %v, %v)", ccMid, found, err)
+	}
+	if ok, err := cs.ConsumeManualTriggerByID(ctx, gp[1].ID, now.Add(2*time.Second)); err != nil || !ok {
+		t.Fatalf("consume global 2 = (%v, %v)", ok, err)
+	}
+	ccDone, found, err := cs.GetControl(ctx, "global-job")
+	if err != nil || !found || ccDone.ManualTriggerAt != nil {
+		t.Fatalf("manual_trigger_at must clear when all global triggers consumed: (%+v, %v, %v)", ccDone, found, err)
+	}
+
+	// Exercise MySQL SQL formatting branches for SetOwnerPaused & TriggerOwnerNow (errors ignored because SQLite rejects MySQL syntax).
+	myCS, err := jobsdb.NewCronStore(res.Pool(), dbport.MySQLDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := myCS.SetOwnerPaused(ctx, "monthly", t1, false, "ops", now); err == nil {
+		t.Fatal("expected SQLite to reject MySQL ON DUPLICATE KEY syntax in SetOwnerPaused")
+	}
+	if err := myCS.TriggerOwnerNow(ctx, "monthly", t1, "ops", now); err == nil {
+		t.Fatal("expected SQLite to reject MySQL ON DUPLICATE KEY syntax in TriggerOwnerNow")
+	}
+
+	// Corrupt row values exercise ParseBool/ParseTimestamp error paths cleanly.
+	if _, err := res.Pool().ExecContext(ctx, `UPDATE pangolin_jobs_cron_owner_controls SET paused = 3.14 WHERE schedule_name = 'monthly'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.IsOwnerPaused(ctx, "monthly", t1); err == nil {
+		t.Fatal("expected ParseBool error on IsOwnerPaused")
+	}
+	if _, err := res.Pool().ExecContext(ctx, `INSERT INTO pangolin_jobs_cron_manual_triggers (id, schedule_name, is_global, tenant_id, scope_kind, scope_id, requested_by, requested_at, consumed_at) VALUES ('bad-bool','bad-trig',3.14,'t1','tenant','t1','ops','2026-12-26T00:00:00Z',NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.ListPendingManualTriggers(ctx, "bad-trig"); err == nil {
+		t.Fatal("expected ParseBool error on ListPendingManualTriggers")
+	}
+	if _, err := res.Pool().ExecContext(ctx, `UPDATE pangolin_jobs_cron_manual_triggers SET is_global = 1, requested_at = 'bad-ts' WHERE id = 'bad-bool'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.ListPendingManualTriggers(ctx, "bad-trig"); err == nil {
+		t.Fatal("expected ParseTimestamp error on ListPendingManualTriggers")
+	}
+	if _, err := cs.ConsumeManualTriggerByID(ctx, "bad-bool", now); err == nil {
+		t.Fatal("expected ParseTimestamp error on ConsumeManualTriggerByID")
+	}
+
+	// Missing tables / closed DB exercise query & exec error branches.
+	if _, err := res.Pool().ExecContext(ctx, `DROP TABLE pangolin_jobs_cron_manual_triggers`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.TriggerNow(ctx, "dropped", "ops", now); err == nil {
+		t.Fatal("expected TriggerNow insert error when manual_triggers dropped")
+	}
+	if err := cs.TriggerOwnerNow(ctx, "dropped", t1, "ops", now); err == nil {
+		t.Fatal("expected TriggerOwnerNow insert error when manual_triggers dropped")
+	}
+	if _, err := cs.ListOwnerCronControls(ctx, t1); err == nil {
+		t.Fatal("expected ListOwnerCronControls error when manual_triggers dropped")
+	}
+	if _, err := cs.ListPendingManualTriggers(ctx, "monthly"); err == nil {
+		t.Fatal("expected ListPendingManualTriggers error when manual_triggers dropped")
+	}
+	if _, err := cs.ConsumeManualTriggerByID(ctx, "id", now); err == nil {
+		t.Fatal("expected ConsumeManualTriggerByID error when manual_triggers dropped")
+	}
+	if _, err := cs.ConsumeManualTrigger(ctx, "monthly", now); err == nil {
+		t.Fatal("expected ConsumeManualTrigger error when manual_triggers dropped")
+	}
+	if err := res.Pool().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.IsOwnerPaused(ctx, "monthly", t1); err == nil {
+		t.Fatal("expected IsOwnerPaused error on closed DB")
+	}
+}

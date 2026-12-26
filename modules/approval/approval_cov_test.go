@@ -103,7 +103,12 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 		if _, err := svc.AddSigner(uCtx, req.ID, dave); err != nil {
 			return err
 		}
-		// Delegation validation & cycle detection.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Delegation validation & cycle detection (executed by delegator Bob).
+	if err := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
 		if _, err := svc.CreateDelegation(uCtx, "bob", "bob", clk.Now(), clk.Now().Add(time.Hour)); !errors.Is(err, approval.ErrInvalid) {
 			t.Fatalf("self delegation = %v", err)
 		}
@@ -277,7 +282,11 @@ func TestApprovalFullLifecycleAuditWorkflowAndErrors(t *testing.T) {
 		if err != nil || len(ts) != 2 {
 			t.Fatalf("dedup Submit = (%d, %v)", len(ts), err)
 		}
-		// Unmarshalable currentSnapshot in Decide.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(carolCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uCtx context.Context) error {
 		if _, err := svc.CreateDelegation(uCtx, "carol", "eve", clk.Now(), clk.Now().Add(time.Hour)); err != nil {
 			return err
 		}

@@ -484,3 +484,222 @@ func TestJobsHTTPHandlerCronPauseAndManualTrigger(t *testing.T) {
 		t.Fatalf("after resume Tick = (%+v, %v) fired=%+v", rep3, err, fired)
 	}
 }
+
+func TestJobsHTTPHandlerCronScopeAndDoubleTrigger(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "jobs_http_scope.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	sources := migration.JoinFS(map[string]fs.FS{
+		"audit": audit.MigrationsFor(dbport.EngineSQLite),
+		"scope": migration.ScopeMigrationsFor(dbport.EngineSQLite),
+		"jobs":  jobsdb.MigrationsFor(dbport.EngineSQLite),
+		"cron":  jobsdb.CronMigrationsFor(dbport.EngineSQLite),
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, sources, 0, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{
+		{Module: "audit", Directory: "audit"},
+		{Module: "scope", DependsOn: []string{"audit"}, Directory: "scope"},
+		{Module: "jobs", DependsOn: []string{"scope"}, Directory: "jobs"},
+		{Module: "cron", DependsOn: []string{"jobs"}, Directory: "cron"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewFake(time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC))
+	reg, err := jobs.NewRegistry(64<<10, jobs.Definition{
+		Type: "emails.send", Version: 1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle:   func(context.Context, jobs.Job) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := jobs.Policy{
+		Lease: 5 * time.Second, ExecutionTimeout: 3 * time.Second, CleanupTimeout: time.Second,
+		PollInterval: 50 * time.Millisecond, RetryInitial: 50 * time.Millisecond, RetryMax: time.Second,
+		MaxAttempts: 2, Concurrency: 1, BatchSize: 1, MaxPending: 10, Retention: time.Hour,
+	}
+	allowOwner := permAuthz{
+		jobshttp.PermissionCronRead:   true,
+		jobshttp.PermissionCronManage: true,
+	}
+	st, err := jobsdb.NewStore(db, dbport.SQLiteDialect, reg, pol, func(ctx context.Context, perm string) error {
+		return allowOwner.Authorize(ctx, perm)
+	}, jobsdb.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := jobsdb.NewCronStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second,
+		MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindTenant := func(tid string) context.Context {
+		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "user", ID: "ops-" + tid}, tid, true
+		}
+		sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: tid, Kind: "tenant", ID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	t1Ctx := bindTenant("t1")
+	t2Ctx := bindTenant("t2")
+
+	// Handler without host checker: tenant-scoped operations only.
+	hOwner, err := jobshttp.NewHandler(st, cs, mgr, allowOwner, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var owners []string
+	sched, err := jobs.NewCronScheduler(lock.NewMemory(), cs, func(_ context.Context, j jobs.Job) error {
+		owners = append(owners, j.Owner.TenantID)
+		return nil
+	}, jobs.WithCronClock(clk), jobs.WithCronTenants(func(context.Context) ([]string, error) {
+		return []string{"t1", "t2"}, nil
+	}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.Register(jobs.ScheduledJob{
+		Name: "monthly", CronExpr: "* * * * *", JobType: "emails.send", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unbound context -> 403; invalid scope -> 400; ?scope=global without HostChecker -> 403.
+	for _, tc := range []struct {
+		ctx  context.Context
+		path string
+		want int
+	}{
+		{ctx, "/jobs/cron/monthly/trigger", http.StatusForbidden},
+		{t1Ctx, "/jobs/cron/monthly/trigger?scope=bad", http.StatusBadRequest},
+		{t1Ctx, "/jobs/cron/monthly/trigger?scope=global", http.StatusForbidden},
+		{t1Ctx, "/jobs/cron?scope=global", http.StatusForbidden},
+	} {
+		rec := httptest.NewRecorder()
+		method := http.MethodPost
+		if strings.HasPrefix(tc.path, "/jobs/cron?") {
+			method = http.MethodGet
+		}
+		hOwner.ServeHTTP(rec, httptest.NewRequest(method, tc.path, nil).WithContext(tc.ctx))
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s = %d, want %d (%s)", method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// Tenant t1 triggers twice 1s apart + pauses monthly: both manual triggers fire ONLY t1,
+	// while recurring tick still fires t2 (not paused) and skips t1 (paused).
+	for range 2 {
+		rec := httptest.NewRecorder()
+		hOwner.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/cron/monthly/trigger", nil).WithContext(t1Ctx))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("t1 trigger = %d %s", rec.Code, rec.Body.String())
+		}
+		clk.Advance(time.Second)
+	}
+	rec := httptest.NewRecorder()
+	hOwner.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/cron/monthly/pause", nil).WithContext(t1Ctx))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("t1 pause = %d %s", rec.Code, rec.Body.String())
+	}
+	// List visibility isolated per tenant.
+	recT2 := httptest.NewRecorder()
+	hOwner.ServeHTTP(recT2, httptest.NewRequest(http.MethodGet, "/jobs/cron", nil).WithContext(t2Ctx))
+	if recT2.Code != http.StatusOK || strings.Contains(recT2.Body.String(), "monthly") {
+		t.Fatalf("t2 list must not see t1 controls: %d %s", recT2.Code, recT2.Body.String())
+	}
+	recT1 := httptest.NewRecorder()
+	hOwner.ServeHTTP(recT1, httptest.NewRequest(http.MethodGet, "/jobs/cron", nil).WithContext(t1Ctx))
+	if recT1.Code != http.StatusOK || !strings.Contains(recT1.Body.String(), "monthly") {
+		t.Fatalf("t1 list must see monthly: %d %s", recT1.Code, recT1.Body.String())
+	}
+
+	rep, err := sched.Tick(ctx)
+	if err != nil || len(rep.Errors) != 0 {
+		t.Fatalf("Tick = (%+v, %v)", rep, err)
+	}
+	// Expect exactly 2 manual triggers for t1 and 1 recurring firing for t2.
+	counts := map[string]int{}
+	for _, o := range owners {
+		counts[o]++
+	}
+	if counts["t1"] != 2 || counts["t2"] != 1 {
+		t.Fatalf("after t1 double-trigger + pause, owners=%v (counts=%v), want t1=2 t2=1", owners, counts)
+	}
+
+	// Host checker WITHOUT global perm -> 403; WITH global perm -> triggers both t1 and t2.
+	hostCtx := bindTenant("host")
+	isHost := func(c context.Context) bool {
+		b, ok := scope.Current(c)
+		return ok && b.Ref.TenantID == "host"
+	}
+	hHostNoPerm, err := jobshttp.NewHandler(st, cs, mgr, allowOwner, clk, jobshttp.WithHostChecker(isHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recNoPerm := httptest.NewRecorder()
+	hHostNoPerm.ServeHTTP(recNoPerm, httptest.NewRequest(http.MethodPost, "/jobs/cron/monthly/trigger?scope=global", nil).WithContext(hostCtx))
+	if recNoPerm.Code != http.StatusForbidden {
+		t.Fatalf("global without perm = %d, want 403", recNoPerm.Code)
+	}
+
+	allowGlobal := permAuthz{
+		jobshttp.PermissionCronReadGlobal:   true,
+		jobshttp.PermissionCronManageGlobal: true,
+	}
+	hGlobal, err := jobshttp.NewHandler(st, cs, mgr, allowGlobal, clk, jobshttp.WithHostChecker(isHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recGlobal := httptest.NewRecorder()
+	hGlobal.ServeHTTP(recGlobal, httptest.NewRequest(http.MethodPost, "/jobs/cron/monthly/trigger?scope=global", nil).WithContext(hostCtx))
+	if recGlobal.Code != http.StatusAccepted {
+		t.Fatalf("global trigger = %d %s", recGlobal.Code, recGlobal.Body.String())
+	}
+	recGlobalList := httptest.NewRecorder()
+	hGlobal.ServeHTTP(recGlobalList, httptest.NewRequest(http.MethodGet, "/jobs/cron?scope=global", nil).WithContext(hostCtx))
+	if recGlobalList.Code != http.StatusOK || !strings.Contains(recGlobalList.Body.String(), "monthly") {
+		t.Fatalf("global list = %d %s", recGlobalList.Code, recGlobalList.Body.String())
+	}
+	recGlobalPause := httptest.NewRecorder()
+	hGlobal.ServeHTTP(recGlobalPause, httptest.NewRequest(http.MethodPost, "/jobs/cron/monthly/pause?scope=global", nil).WithContext(hostCtx))
+	if recGlobalPause.Code != http.StatusNoContent {
+		t.Fatalf("global pause = %d %s", recGlobalPause.Code, recGlobalPause.Body.String())
+	}
+	owners = nil
+	rep2, err := sched.Tick(ctx)
+	if err != nil || len(rep2.Errors) != 0 {
+		t.Fatalf("global Tick = (%+v, %v)", rep2, err)
+	}
+	counts2 := map[string]int{}
+	for _, o := range owners {
+		counts2[o]++
+	}
+	if counts2["t1"] != 1 || counts2["t2"] != 1 {
+		t.Fatalf("after global trigger + pause, owners=%v (counts=%v), want t1=1 t2=1", owners, counts2)
+	}
+}

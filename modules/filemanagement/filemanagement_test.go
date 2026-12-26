@@ -365,3 +365,90 @@ func TestFileManagementOverwriteQuotaCommitUnknownAndActiveNameKey(t *testing.T)
 		t.Fatalf("body=%q err=%v", body, err)
 	}
 }
+
+func TestFileManagementLegacyActiveNameKeyCompatibility(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "fm-legacy.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"fm": fmdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960008, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "fm", Directory: "fm"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := fmdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memBlob := blob.NewMemoryProvider()
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewFake(time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	svc, err := fm.NewService(store, memBlob, mgr,
+		fm.WithClock(clk),
+		fm.WithQuotaLimitFunc(func(context.Context) (int64, error) { return 40, nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "alice"}, "t-alpha", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := svc.CreateDirectory(aCtx, "", "Docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := svc.CreateDirectory(aCtx, "", "Other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE pangolin_filemanagement_entries SET active_name_key = ? WHERE id = ?", "\x00docs", dir.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateDirectory(aCtx, "", "DOCS"); !errors.Is(err, fm.ErrConflict) {
+		t.Fatalf("duplicate CreateDirectory with legacy key = %v, want ErrConflict", err)
+	}
+	if _, err := svc.Upload(aCtx, fm.UploadRequest{Name: "DOCS", ExpectedMaxSize: 5, Reader: bytes.NewReader([]byte("x"))}); !errors.Is(err, fm.ErrConflict) {
+		t.Fatalf("duplicate Upload with legacy key = %v, want ErrConflict", err)
+	}
+	if _, err := svc.Move(aCtx, other.ID, "", "DOCS"); !errors.Is(err, fm.ErrConflict) {
+		t.Fatalf("colliding Move with legacy key = %v, want ErrConflict", err)
+	}
+	if _, err := svc.Move(aCtx, dir.ID, "", "DOCS"); err != nil {
+		t.Fatalf("self case-rename should succeed: %v", err)
+	}
+	var newKey string
+	if err := db.QueryRowContext(ctx, "SELECT active_name_key FROM pangolin_filemanagement_entries WHERE id = ?", dir.ID).Scan(&newKey); err != nil {
+		t.Fatal(err)
+	}
+	if newKey != fm.ActiveNameKey("", "DOCS") {
+		t.Fatalf("self rename did not upgrade active_name_key: got %q", newKey)
+	}
+}

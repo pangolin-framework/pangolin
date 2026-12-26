@@ -58,7 +58,7 @@ type MigrationSource struct {
 
 const (
 	MinMigrationVersion int64 = 3000001
-	MaxMigrationVersion int64 = 4960012
+	MaxMigrationVersion int64 = 4960013
 )
 
 // Migrate applies real framework migrations via migration.New(..., JoinFS(...)).

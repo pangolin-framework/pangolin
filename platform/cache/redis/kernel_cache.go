@@ -20,26 +20,28 @@ return 0
 `)
 
 type kFlight struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	waiters  int
-	value    []byte
-	err      error
-	panicked bool
-	panicVal any
-	fenced   bool
-	deleted  bool
+	done      chan struct{}
+	cancel    context.CancelFunc
+	waiters   int
+	value     []byte
+	err       error
+	panicked  bool
+	panicVal  any
+	fenced    bool
+	deleteGen uint64
+	writeGen  uint64
 }
 
 // KernelCache implements kernel/cache.Store and kernel/cache.SetNXStore on top
 // of a go-redis UniversalClient using collision-free key encoding, pipelined
 // batch operations, and ref-counted in-process singleflight coalescing with
-// write/delete fencing (leader cancellation never poisons live waiters).
+// write/delete generation fencing (leader cancellation never poisons live waiters).
 type KernelCache struct {
 	client goredis.UniversalClient
 	prefix string
 
 	mu      sync.Mutex
+	opGen   uint64
 	flights map[string]*kFlight
 }
 
@@ -100,8 +102,12 @@ func (c *KernelCache) Set(ctx context.Context, k kcache.Key, value []byte, ttl t
 	if err != nil {
 		return err
 	}
-	c.fenceFlight(ek, false)
-	return c.client.Set(ctx, ek, value, ttl).Err()
+	c.fenceFlight(ek)
+	err = c.client.Set(ctx, ek, value, ttl).Err()
+	if err == nil {
+		c.recordWrite(ek)
+	}
+	return err
 }
 
 // SetNX atomically sets k only if it does not already exist in Redis.
@@ -118,7 +124,7 @@ func (c *KernelCache) SetNX(ctx context.Context, k kcache.Key, value []byte, ttl
 		return false, err
 	}
 	if ok {
-		c.fenceFlight(ek, false)
+		c.recordWrite(ek)
 	}
 	return ok, nil
 }
@@ -143,7 +149,7 @@ func (c *KernelCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error 
 		encoded[i] = ek
 	}
 	for _, ek := range encoded {
-		c.fenceFlight(ek, true)
+		c.recordDelete(ek)
 	}
 	if len(encoded) == 1 {
 		return c.client.Del(ctx, encoded[0]).Err()
@@ -211,10 +217,15 @@ func (c *KernelCache) SetMany(ctx context.Context, items []kcache.Item, ttl time
 	}
 	pipe := c.client.Pipeline()
 	for i, ek := range encoded {
-		c.fenceFlight(ek, false)
+		c.fenceFlight(ek)
 		pipe.Set(ctx, ek, items[i].Value, ttl)
 	}
 	_, err := pipe.Exec(ctx)
+	if err == nil {
+		for _, ek := range encoded {
+			c.recordWrite(ek)
+		}
+	}
 	return err
 }
 
@@ -291,13 +302,14 @@ func (c *KernelCache) runFlight(ek string, f *kFlight, loadCtx context.Context, 
 	}()
 	c.mu.Lock()
 	shouldWrite := err == nil && !f.fenced && f.waiters > 0
+	startGen := c.opGen
 	c.mu.Unlock()
 	if shouldWrite {
 		if setOK, setErr := c.client.SetNX(loadCtx, ek, val, ttl).Result(); setErr == nil && setOK {
 			c.mu.Lock()
-			wasDeleted := f.deleted
+			shouldDelete := f.deleteGen > startGen && f.deleteGen > f.writeGen
 			c.mu.Unlock()
-			if wasDeleted {
+			if shouldDelete {
 				_, _ = scriptDeleteIfEqual.Run(loadCtx, c.client, []string{ek}, val).Result()
 			}
 		}
@@ -319,13 +331,32 @@ func (c *KernelCache) leaveFlight(ek string, f *kFlight) {
 	}
 }
 
-func (c *KernelCache) fenceFlight(ek string, isDelete bool) {
+func (c *KernelCache) fenceFlight(ek string) {
 	c.mu.Lock()
 	if f := c.flights[ek]; f != nil {
 		f.fenced = true
-		if isDelete {
-			f.deleted = true
-		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *KernelCache) recordDelete(ek string) {
+	c.mu.Lock()
+	c.opGen++
+	gen := c.opGen
+	if f := c.flights[ek]; f != nil {
+		f.fenced = true
+		f.deleteGen = gen
+	}
+	c.mu.Unlock()
+}
+
+func (c *KernelCache) recordWrite(ek string) {
+	c.mu.Lock()
+	c.opGen++
+	gen := c.opGen
+	if f := c.flights[ek]; f != nil {
+		f.fenced = true
+		f.writeGen = gen
 	}
 	c.mu.Unlock()
 }

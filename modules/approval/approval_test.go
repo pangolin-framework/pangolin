@@ -366,3 +366,138 @@ func TestApprovalAntiSelfDelegationQuorumAndSnapshotHash(t *testing.T) {
 }
 
 type plainApprovalStore struct{ approval.Store }
+
+type delegationAuthz map[string]bool
+
+func (a delegationAuthz) Authorize(_ context.Context, perm string) error {
+	if a[perm] {
+		return nil
+	}
+	return scope.ErrDenied
+}
+
+func TestApprovalCreateDelegationAuthz(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "appr-authz.db"), MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := res.Pool()
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("db.Close: %v", cerr)
+		}
+	})
+	runner, err := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{
+		"ap": apdb.MigrationsFor(dbport.EngineSQLite),
+	}), 4960010, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "ap", Directory: "ap"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := apdb.NewStore(db, dbport.SQLiteDialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindAs := func(user string) context.Context {
+		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "user", ID: user}, "t-alpha", true
+		}
+		sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t-alpha", Kind: "tenant", ID: "t-alpha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	svc, err := approval.NewService(store, approval.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCtx := bindAs("alice")
+	otherCtx := bindAs("other")
+	var tasks []approval.Task
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var sErr error
+		_, tasks, sErr = svc.Submit(txCtx, approval.SubmitRequest{
+			ResourceType: "po",
+			ResourceID:   "po-authz",
+			Snapshot:     map[string]any{"amount": 100},
+			Assignees:    []scope.PrincipalRef{{Kind: "user", ID: "bob"}},
+			QuorumMode:   approval.QuorumAny,
+		})
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.Within(otherCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, dErr := svc.CreateDelegation(txCtx, "bob", "other", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour)); !errors.Is(dErr, scope.ErrDenied) {
+			t.Fatalf("other self-delegation for bob = %v, want scope.ErrDenied", dErr)
+		}
+		if _, dErr := svc.CreateDelegation(txCtx, "bob", "carol", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour)); !errors.Is(dErr, scope.ErrDenied) {
+			t.Fatalf("other third-party delegation = %v, want scope.ErrDenied", dErr)
+		}
+		if _, rErr := svc.Reassign(txCtx, tasks[0].ID, scope.PrincipalRef{Kind: "user", ID: "other"}, "hijack"); !errors.Is(rErr, scope.ErrDenied) {
+			t.Fatalf("other reassign = %v, want scope.ErrDenied", rErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pangolin_approval_delegations`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 delegations persisted after denied attempts, got %d", count)
+	}
+
+	denyAdminSvc, err := approval.NewService(store, approval.WithClock(clk), approval.WithDelegationAuthorizer(delegationAuthz{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCtx := bindAs("admin")
+	if err := mgr.Within(adminCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		if _, dErr := denyAdminSvc.CreateDelegation(txCtx, "bob", "dave", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour)); !errors.Is(dErr, scope.ErrDenied) {
+			t.Fatalf("denied admin delegation = %v, want scope.ErrDenied", dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	allowAdminSvc, err := approval.NewService(store, approval.WithClock(clk), approval.WithDelegationAuthorizer(delegationAuthz{
+		approval.PermissionDelegationManage: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(adminCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		del, dErr := allowAdminSvc.CreateDelegation(txCtx, "bob", "dave", clk.Now().Add(-time.Hour), clk.Now().Add(time.Hour))
+		if dErr != nil || del.DelegatorID != "bob" || del.DelegateeID != "dave" {
+			t.Fatalf("authorized admin delegation = (%+v, %v)", del, dErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

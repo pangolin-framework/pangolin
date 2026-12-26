@@ -413,3 +413,193 @@ func TestCronSchedulerControlPauseAndManualTrigger(t *testing.T) {
 		t.Fatalf("consErr expected 1 error: (%+v, %v)", rep, err)
 	}
 }
+
+type stubScopedCronControlState struct {
+	*stubCronControlState
+	ownerPaused map[string]bool
+	pending     map[string][]jobs.PendingManualTrigger
+	pauseErr    error
+	listErr     error
+	consByIDErr error
+	consumedIDs []string
+}
+
+func (s *stubScopedCronControlState) IsOwnerPaused(_ context.Context, name string, owner scope.ScopeRef) (bool, error) {
+	if s.pauseErr != nil {
+		return false, s.pauseErr
+	}
+	return s.ownerPaused[name+"|"+owner.TenantID+"|"+owner.Kind+"|"+owner.ID], nil
+}
+
+func (s *stubScopedCronControlState) ListPendingManualTriggers(_ context.Context, name string) ([]jobs.PendingManualTrigger, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return append([]jobs.PendingManualTrigger(nil), s.pending[name]...), nil
+}
+
+func (s *stubScopedCronControlState) ConsumeManualTriggerByID(_ context.Context, id string, _ time.Time) (bool, error) {
+	if s.consByIDErr != nil {
+		return false, s.consByIDErr
+	}
+	s.consumedIDs = append(s.consumedIDs, id)
+	for name, list := range s.pending {
+		filtered := list[:0]
+		for _, trig := range list {
+			if trig.ID != id {
+				filtered = append(filtered, trig)
+			}
+		}
+		s.pending[name] = filtered
+	}
+	return true, nil
+}
+
+func TestCronSchedulerScopedControlStore(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	t2 := scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}
+
+	newScoped := func() *stubScopedCronControlState {
+		return &stubScopedCronControlState{
+			stubCronControlState: &stubCronControlState{
+				MemoryCronStateStore: jobs.NewMemoryCronStateStore(),
+				ctrl:                 map[string]jobs.CronControlState{},
+				dispatched:           map[string]bool{},
+			},
+			ownerPaused: map[string]bool{},
+			pending:     map[string][]jobs.PendingManualTrigger{},
+		}
+	}
+
+	// Fixed-owner mismatch & PerTenant missing owner are consumed without enqueueing.
+	st := newScoped()
+	st.pending["fixed"] = []jobs.PendingManualTrigger{
+		{ID: "tr-wrong", Schedule: "fixed", IsGlobal: false, Owner: t2, RequestedAt: now},
+		{ID: "tr-ok", Schedule: "fixed", IsGlobal: false, Owner: t1, RequestedAt: now},
+		{ID: "tr-global", Schedule: "fixed", IsGlobal: true, RequestedAt: now},
+	}
+	st.pending["pt"] = []jobs.PendingManualTrigger{
+		{ID: "pt-ghost", Schedule: "pt", IsGlobal: false, Owner: scope.ScopeRef{TenantID: "ghost", Kind: "tenant", ID: "ghost"}, RequestedAt: now},
+	}
+	st.ownerPaused["fixed|t1|tenant|t1"] = true
+	var fired []string
+	sched, err := jobs.NewCronScheduler(lock.NewMemory(), st, func(_ context.Context, j jobs.Job) error {
+		fired = append(fired, j.Type+":"+j.Owner.TenantID)
+		return nil
+	}, jobs.WithCronClock(clk), jobs.WithCronTenants(func(context.Context) ([]string, error) {
+		return []string{"t1", "t2"}, nil
+	}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.Register(jobs.ScheduledJob{Name: "fixed", CronExpr: "* * * * *", JobType: "fixed", SchemaVersion: 1, FixedOwner: t1, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := sched.Tick(ctx)
+	if err != nil || len(rep.Errors) != 0 || len(fired) != 2 || len(st.consumedIDs) != 4 || rep.Skipped != 1 {
+		t.Fatalf("scoped Tick = (%+v, %v) fired=%v consumed=%v", rep, err, fired, st.consumedIDs)
+	}
+
+	// Error paths: ListPendingManualTriggers, IsOwnerPaused (fixed + PerTenant), ConsumeManualTriggerByID,
+	// enqueue error, RecordManualDispatch error, PerTenant nil/enum error on manual triggers.
+	st.listErr = errors.New("list boom")
+	if rep, err := sched.Tick(ctx); err != nil || len(rep.Errors) != 2 {
+		t.Fatalf("listErr Tick = (%+v, %v)", rep, err)
+	}
+	st.listErr = nil
+	st.pauseErr = errors.New("pause boom")
+	if rep, err := sched.Tick(ctx); err != nil || len(rep.Errors) != 3 {
+		t.Fatalf("pauseErr Tick = (%+v, %v)", rep, err)
+	}
+	st.pauseErr = nil
+	st.ownerPaused["fixed|t1|tenant|t1"] = false
+
+	st.pending["fixed"] = []jobs.PendingManualTrigger{{ID: "tr-cons", Schedule: "fixed", IsGlobal: false, Owner: t1, RequestedAt: now}}
+	st.consByIDErr = errors.New("consume boom")
+	if rep, err := sched.Tick(ctx); err != nil || len(rep.Errors) != 1 {
+		t.Fatalf("consByIDErr Tick = (%+v, %v)", rep, err)
+	}
+	st.consByIDErr = nil
+
+	// Enqueue & RecordManualDispatch errors keep trigger pending.
+	stErr := newScoped()
+	stErr.pending["m"] = []jobs.PendingManualTrigger{{ID: "tr-enq", Schedule: "m", IsGlobal: true, RequestedAt: now}}
+	sEnqErr, err := jobs.NewCronScheduler(lock.NewMemory(), stErr, func(context.Context, jobs.Job) error {
+		return errors.New("enq boom")
+	}, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sEnqErr.Register(jobs.ScheduledJob{Name: "m", CronExpr: "0 3 * * *", JobType: "m", SchemaVersion: 1, FixedOwner: t1, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := sEnqErr.Tick(ctx); err != nil || len(rep.Errors) != 1 || len(stErr.pending["m"]) != 1 {
+		t.Fatalf("enq error must keep pending trigger: (%+v, %v)", rep, err)
+	}
+
+	stErr.recErr = errors.New("rec boom")
+	sRecErr, err := jobs.NewCronScheduler(lock.NewMemory(), stErr, func(context.Context, jobs.Job) error {
+		return nil
+	}, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sRecErr.Register(jobs.ScheduledJob{Name: "m", CronExpr: "0 3 * * *", JobType: "m", SchemaVersion: 1, FixedOwner: t1, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := sRecErr.Tick(ctx); err != nil || len(rep.Errors) != 1 || len(stErr.pending["m"]) != 1 {
+		t.Fatalf("rec error must keep pending trigger: (%+v, %v)", rep, err)
+	}
+
+	// Unique violation on enqueue tolerated and consumed cleanly.
+	stDup := newScoped()
+	stDup.pending["m"] = []jobs.PendingManualTrigger{{ID: "tr-dup", Schedule: "m", IsGlobal: false, Owner: t1, RequestedAt: now}}
+	sDup, err := jobs.NewCronScheduler(lock.NewMemory(), stDup, func(context.Context, jobs.Job) error {
+		return uniqueErr{}
+	}, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sDup.Register(jobs.ScheduledJob{Name: "m", CronExpr: "0 3 * * *", JobType: "m", SchemaVersion: 1, FixedOwner: t1, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := sDup.Tick(ctx); err != nil || len(rep.Errors) != 0 || rep.Dispatched != 0 || len(stDup.pending["m"]) != 0 {
+		t.Fatalf("unique violation trigger Tick = (%+v, %v)", rep, err)
+	}
+
+	// PerTenant missing tenants & tenant enumerator error on manual triggers.
+	stPT := newScoped()
+	stPT.pending["pt"] = []jobs.PendingManualTrigger{
+		{ID: "pt-g", Schedule: "pt", IsGlobal: true, RequestedAt: now},
+		{ID: "pt-o", Schedule: "pt", IsGlobal: false, Owner: t1, RequestedAt: now},
+	}
+	sPTNil, err := jobs.NewCronScheduler(lock.NewMemory(), stPT, func(context.Context, jobs.Job) error { return nil }, jobs.WithCronClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sPTNil.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := sPTNil.Tick(ctx); err != nil || len(rep.Errors) < 2 {
+		t.Fatalf("PerTenant nil tenants Tick = (%+v, %v)", rep, err)
+	}
+	sPTEnumErr, err := jobs.NewCronScheduler(lock.NewMemory(), stPT, func(context.Context, jobs.Job) error { return nil },
+		jobs.WithCronClock(clk),
+		jobs.WithCronTenants(func(context.Context) ([]string, error) { return nil, errors.New("enum boom") }, nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sPTEnumErr.Register(jobs.ScheduledJob{Name: "pt", CronExpr: "0 3 * * *", JobType: "pt", SchemaVersion: 1, PerTenant: true, Misfire: jobs.MisfireSkip}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := sPTEnumErr.Tick(ctx); err != nil || len(rep.Errors) < 2 {
+		t.Fatalf("PerTenant enum error Tick = (%+v, %v)", rep, err)
+	}
+}

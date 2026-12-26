@@ -461,6 +461,13 @@ func (s *Service) RotateDSN(ctx context.Context, id, newDSN string, expectedVers
 	if err != nil {
 		return 0, err
 	}
+	cur, found, err := s.store.GetByID(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, ErrNotFound
+	}
 	ver, err := s.store.UpdateDSN(ctx, id, ct, expectedVersion, s.now())
 	if err != nil {
 		return 0, err
@@ -470,15 +477,8 @@ func (s *Service) RotateDSN(ctx context.Context, id, newDSN string, expectedVers
 			return 0, err
 		}
 	}
-	cur, found, _ := s.store.GetByID(ctx, id)
-	if found {
-		if err := s.invalidateKeys(ctx, id, cur.NormalizedName); err != nil {
-			return 0, err
-		}
-	} else {
-		if err := s.invalidateKeys(ctx, id); err != nil {
-			return 0, err
-		}
+	if err := s.invalidateKeys(ctx, id, cur.NormalizedName); err != nil {
+		return 0, err
 	}
 	return ver, nil
 }
@@ -508,13 +508,23 @@ func (s *Service) FindByIDOrName(ctx context.Context, idOrName string) (Tenant, 
 	}
 	if ivk, err := tenantIDVerKey(trimmed); err == nil {
 		idEntry, err := uow.CacheReadStamped(ctx, s.cache, ivk, func(ver string) (kcache.Key, error) {
-			return kcache.HostKey("tenantmgmt", "id", trimmed, ver)
+			return kcache.HostKey("tenantmgmt", "idv2", trimmed, ver)
 		}, s.posTTL, s.negTTL, loadID, uow.WithEpochTTL(epochTTL))
 		if err != nil {
 			return Tenant{}, false, err
 		}
 		if idEntry.Found {
-			return idEntry.Value.toTenant(), true, nil
+			if idEntry.Value.ID == "" {
+				t, found, dbErr := s.store.GetByID(ctx, trimmed)
+				if dbErr != nil {
+					return Tenant{}, false, dbErr
+				}
+				if found {
+					return t, true, nil
+				}
+			} else {
+				return idEntry.Value.toTenant(), true, nil
+			}
 		}
 	} else {
 		t, found, err := s.store.GetByID(ctx, trimmed)
@@ -541,13 +551,16 @@ func (s *Service) FindByIDOrName(ctx context.Context, idOrName string) (Tenant, 
 	}
 	if nvk, err := tenantNameVerKey(key); err == nil {
 		nameEntry, err := uow.CacheReadStamped(ctx, s.cache, nvk, func(ver string) (kcache.Key, error) {
-			return kcache.HostKey("tenantmgmt", "name", key, ver)
+			return kcache.HostKey("tenantmgmt", "namev2", key, ver)
 		}, s.posTTL, s.negTTL, loadName, uow.WithEpochTTL(epochTTL))
 		if err != nil {
 			return Tenant{}, false, err
 		}
 		if !nameEntry.Found {
 			return Tenant{}, false, nil
+		}
+		if nameEntry.Value.ID == "" {
+			return s.store.GetByNormalizedName(ctx, key)
 		}
 		return nameEntry.Value.toTenant(), true, nil
 	}

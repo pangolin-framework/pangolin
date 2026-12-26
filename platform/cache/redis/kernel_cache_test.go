@@ -343,6 +343,62 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 	if _, hit, err := kcCluster.Get(ctx, ck2); err != nil || hit {
 		t.Fatalf("ck2 should be deleted: hit=%v err=%v", hit, err)
 	}
+
+	// Same-value Delete followed by Set("new") after SetNX must preserve "new" via write-generation fence.
+	hookSame := &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}
+	kcSame, err := NewKernelCache(hookSame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kSame, err := kcache.NewKey("app", "tenant", "data", "same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookSame.onSetNX = func(_ string) {
+		if err := kcSame.Delete(ctx, kSame); err != nil {
+			t.Errorf("concurrent Delete failed: %v", err)
+		}
+		if err := kcSame.Set(ctx, kSame, []byte("new"), time.Minute); err != nil {
+			t.Errorf("concurrent Set failed: %v", err)
+		}
+	}
+	if _, err := kcSame.Load(ctx, kSame, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("new"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if val, hit, err := kcSame.Get(ctx, kSame); err != nil || !hit || string(val) != "new" {
+		t.Fatalf("after Delete then same-value Set hit=%v val=%q err=%v", hit, val, err)
+	}
+
+	// If Set fails after Delete, deleteGen still exceeds writeGen and stale value is cleaned up.
+	hookFailSet := &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}
+	kcFailSet, err := NewKernelCache(hookFailSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kFailSet, err := kcache.NewKey("app", "tenant", "data", "failset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookFailSet.onSetNX = func(_ string) {
+		if err := kcFailSet.Delete(ctx, kFailSet); err != nil {
+			t.Errorf("concurrent Delete failed: %v", err)
+		}
+		hookFailSet.forceErr = errors.New("set failed")
+		if err := kcFailSet.Set(ctx, kFailSet, []byte("new"), time.Minute); err == nil {
+			t.Errorf("expected Set error")
+		}
+		hookFailSet.forceErr = nil
+	}
+	if _, err := kcFailSet.Load(ctx, kFailSet, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("new"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := kcFailSet.Get(ctx, kFailSet); err != nil || hit {
+		t.Fatalf("failed Set after Delete must still clean up stale value: hit=%v err=%v", hit, err)
+	}
 }
 
 type delTrackingRedisClient struct {

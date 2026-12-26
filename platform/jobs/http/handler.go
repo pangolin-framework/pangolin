@@ -23,11 +23,13 @@ import (
 )
 
 const (
-	PermissionRead       = "jobs.read"
-	PermissionReplay     = "jobs.replay"
-	PermissionCancel     = "jobs.cancel"
-	PermissionCronRead   = "jobs.cron.read"
-	PermissionCronManage = "jobs.cron.manage"
+	PermissionRead             = "jobs.read"
+	PermissionReplay           = "jobs.replay"
+	PermissionCancel           = "jobs.cancel"
+	PermissionCronRead         = "jobs.cron.read"
+	PermissionCronManage       = "jobs.cron.manage"
+	PermissionCronReadGlobal   = "jobs.cron.read.global"
+	PermissionCronManageGlobal = "jobs.cron.manage.global"
 
 	maxJSONBodyBytes = 64 << 10
 	maxReplayBatch   = 200
@@ -39,15 +41,25 @@ type Handler struct {
 	cron       *jobsdb.CronStore
 	uow        uow.UnitOfWorkManager
 	authorizer policy.Authorizer
+	isHost     func(context.Context) bool
 	clock      clock.Clock
 	mux        *http.ServeMux
 	handler    http.Handler
 }
 
+// HandlerOption customizes jobs HTTP control-plane behavior.
+type HandlerOption func(*Handler)
+
+// WithHostChecker enables ?scope=global Cron operations for verified Host callers
+// holding jobs.cron.read.global / jobs.cron.manage.global.
+func WithHostChecker(fn func(context.Context) bool) HandlerOption {
+	return func(h *Handler) { h.isHost = fn }
+}
+
 // NewHandler creates a jobs HTTP control-plane handler wrapped with admin
 // security headers. cron is optional; when nil, /jobs/cron* routes return 501.
 // clk is optional and defaults to clock.Effective(nil).
-func NewHandler(store *jobsdb.Store, cron *jobsdb.CronStore, mgr uow.UnitOfWorkManager, auth policy.Authorizer, clk clock.Clock) (*Handler, error) {
+func NewHandler(store *jobsdb.Store, cron *jobsdb.CronStore, mgr uow.UnitOfWorkManager, auth policy.Authorizer, clk clock.Clock, opts ...HandlerOption) (*Handler, error) {
 	if store == nil || mgr == nil || auth == nil {
 		return nil, jobs.ErrInvalid
 	}
@@ -58,6 +70,11 @@ func NewHandler(store *jobsdb.Store, cron *jobsdb.CronStore, mgr uow.UnitOfWorkM
 		authorizer: auth,
 		clock:      clock.Effective(clk),
 		mux:        http.NewServeMux(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
 	}
 	h.mux.HandleFunc("GET /jobs/stats", h.stats)
 	h.mux.HandleFunc("POST /jobs/dead/replay", h.replayDead)
@@ -241,11 +258,47 @@ func actorID(ctx context.Context) string {
 	return b.Principal.ID
 }
 
+func (h *Handler) resolveCronScope(w http.ResponseWriter, r *http.Request, ownerPerm, globalPerm string) (owner scope.ScopeRef, global bool, ok bool) {
+	switch strings.TrimSpace(r.URL.Query().Get("scope")) {
+	case "", "owner":
+		if !h.auth(w, r, ownerPerm) {
+			return scope.ScopeRef{}, false, false
+		}
+		b, bound := scope.Current(r.Context())
+		if !bound {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return scope.ScopeRef{}, false, false
+		}
+		return b.Ref, false, true
+	case "global":
+		if h.isHost == nil || !h.isHost(r.Context()) {
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+			return scope.ScopeRef{}, false, false
+		}
+		if !h.auth(w, r, globalPerm) {
+			return scope.ScopeRef{}, false, false
+		}
+		return scope.ScopeRef{}, true, true
+	default:
+		writeErr(w, http.StatusBadRequest, "INVALID_FILTER", "scope must be owner or global.")
+		return scope.ScopeRef{}, false, false
+	}
+}
+
 func (h *Handler) listCron(w http.ResponseWriter, r *http.Request) {
-	if !h.auth(w, r, PermissionCronRead) || !h.requireCron(w) {
+	owner, global, ok := h.resolveCronScope(w, r, PermissionCronRead, PermissionCronReadGlobal)
+	if !ok || !h.requireCron(w) {
 		return
 	}
-	controls, err := h.cron.ListCronControls(r.Context())
+	var (
+		controls []jobsdb.CronControl
+		err      error
+	)
+	if global {
+		controls, err = h.cron.ListCronControls(r.Context())
+	} else {
+		controls, err = h.cron.ListOwnerCronControls(r.Context(), owner)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list cron controls.")
 		return
@@ -265,7 +318,8 @@ func (h *Handler) resumeCron(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) setCronPaused(w http.ResponseWriter, r *http.Request, paused bool) {
-	if !h.auth(w, r, PermissionCronManage) || !h.requireCron(w) {
+	owner, global, ok := h.resolveCronScope(w, r, PermissionCronManage, PermissionCronManageGlobal)
+	if !ok || !h.requireCron(w) {
 		return
 	}
 	name := strings.TrimSpace(r.PathValue("name"))
@@ -273,7 +327,13 @@ func (h *Handler) setCronPaused(w http.ResponseWriter, r *http.Request, paused b
 		writeErr(w, http.StatusBadRequest, "JOB_INVALID", "Invalid schedule name.")
 		return
 	}
-	if err := h.cron.SetPaused(r.Context(), name, paused, actorID(r.Context()), h.now()); err != nil {
+	var err error
+	if global {
+		err = h.cron.SetPaused(r.Context(), name, paused, actorID(r.Context()), h.now())
+	} else {
+		err = h.cron.SetOwnerPaused(r.Context(), name, owner, paused, actorID(r.Context()), h.now())
+	}
+	if err != nil {
 		writeJobErr(w, err, "Failed to update cron control.")
 		return
 	}
@@ -281,7 +341,8 @@ func (h *Handler) setCronPaused(w http.ResponseWriter, r *http.Request, paused b
 }
 
 func (h *Handler) triggerCron(w http.ResponseWriter, r *http.Request) {
-	if !h.auth(w, r, PermissionCronManage) || !h.requireCron(w) {
+	owner, global, ok := h.resolveCronScope(w, r, PermissionCronManage, PermissionCronManageGlobal)
+	if !ok || !h.requireCron(w) {
 		return
 	}
 	name := strings.TrimSpace(r.PathValue("name"))
@@ -289,7 +350,13 @@ func (h *Handler) triggerCron(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "JOB_INVALID", "Invalid schedule name.")
 		return
 	}
-	if err := h.cron.TriggerNow(r.Context(), name, actorID(r.Context()), h.now()); err != nil {
+	var err error
+	if global {
+		err = h.cron.TriggerNow(r.Context(), name, actorID(r.Context()), h.now())
+	} else {
+		err = h.cron.TriggerOwnerNow(r.Context(), name, owner, actorID(r.Context()), h.now())
+	}
+	if err != nil {
 		writeJobErr(w, err, "Failed to trigger cron schedule.")
 		return
 	}

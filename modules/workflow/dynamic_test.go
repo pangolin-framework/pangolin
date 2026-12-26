@@ -174,3 +174,44 @@ func TestWaitForEventWithTimeoutSLATransition(t *testing.T) {
 		t.Fatalf("after escalate = (%+v, escalated=%v, err=%v)", inst, escalated, err)
 	}
 }
+
+func TestWorkflowRestartDoesNotFallbackV0ToLatest(t *testing.T) {
+	store, mgr, cleanup := openWF(t)
+	defer cleanup()
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "alice"}, "t-1", true
+	}
+	reg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(t.Context(), scope.ScopeRef{TenantID: "t-1", Kind: "tenant", ID: "t-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEng, err := workflow.NewEngine(store, workflow.WithUOWManager(mgr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oldEng.Register(workflow.NewDefinition("flow").Step("do", func(context.Context, *workflow.StepContext) error { return nil })); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := oldEng.Start(ctx, "flow", nil)
+	if err != nil || inst.DefinitionVersion != 0 {
+		t.Fatalf("Start = (%+v, %v)", inst, err)
+	}
+	newEng, err := workflow.NewEngine(store, workflow.WithUOWManager(mgr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	defV3 := workflow.NewDefinition("flow").Step("do", func(context.Context, *workflow.StepContext) error { ran = true; return nil })
+	defV3.Version = 3
+	if err := newEng.Register(defV3); err != nil {
+		t.Fatal(err)
+	}
+	res, err := newEng.StepOnce(ctx, "t-1", inst.ID)
+	if ran || !errors.Is(err, workflow.ErrNotFound) {
+		t.Fatalf("v0 instance after restart = (%+v, ran=%v, err=%v), want ErrNotFound without running v3", res, ran, err)
+	}
+}

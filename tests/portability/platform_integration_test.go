@@ -187,6 +187,8 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_aiworkspace_mcp_connections",
 			"pangolin_aiworkspace_tool_policies",
 			"pangolin_aiworkspace_workspaces",
+			"pangolin_jobs_cron_manual_triggers",
+			"pangolin_jobs_cron_owner_controls",
 			"pangolin_jobs_cron_controls",
 			"pangolin_tenantdb_databases",
 			"pangolin_definitions_entries",
