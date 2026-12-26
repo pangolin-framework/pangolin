@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -57,6 +58,20 @@ type Store struct {
 	Dialect   dbport.Dialect
 	Publisher settings.Publisher
 	Clock     clock.Clock
+	// Cache optionally invalidates HostKey("settings", "ver", "global") after
+	// committed writes so distributed caches stay synchronized across nodes.
+	Cache kcache.Store
+}
+
+func (s *Store) invalidateCache(ctx context.Context) error {
+	if kcache.IsNilStore(s.Cache) || kcache.BackendOf(s.Cache) == "nop" {
+		return nil
+	}
+	vk, err := kcache.HostKey("settings", "ver", "global")
+	if err != nil {
+		return err
+	}
+	return uow.CacheInvalidateAfterCommit(ctx, s.Cache, vk)
 }
 
 // NewStore validates db and constructs a persistent settings Store.
@@ -292,6 +307,7 @@ func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value jso
 		if e := s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version}); e != nil {
 			return 0, uow.Fail(ctx, e)
 		}
+		_ = s.invalidateCache(ctx)
 		return version, nil
 	}
 	//archguard:allow-raw-sql reason=infrastructure settings store atomic write and version bump outside business UOW
@@ -307,6 +323,7 @@ func (s *Store) Put(ctx context.Context, l settings.Layer, key string, value jso
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	_ = s.invalidateCache(ctx)
 	if s.Publisher != nil {
 		if err := s.Publisher.Publish(ctx, settings.Change{Layer: l, Key: key, Version: version}); err != nil {
 			return version, fmt.Errorf("setting stored at version %d; invalidation failed: %w", version, err)
@@ -371,6 +388,7 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 		if e := s.deferPublishInUOW(ctx, settings.Change{Layer: l, Key: key, Version: version}); e != nil {
 			return 0, uow.Fail(ctx, e)
 		}
+		_ = s.invalidateCache(ctx)
 		return version, nil
 	}
 	//archguard:allow-raw-sql reason=infrastructure settings store atomic delete and version bump outside business UOW
@@ -386,6 +404,7 @@ func (s *Store) Delete(ctx context.Context, l settings.Layer, key string) (uint6
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	_ = s.invalidateCache(ctx)
 	if s.Publisher != nil {
 		if err := s.Publisher.Publish(ctx, settings.Change{Layer: l, Key: key, Version: version}); err != nil {
 			return version, fmt.Errorf("setting deleted at version %d; invalidation failed: %w", version, err)
@@ -480,6 +499,9 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 				return runErr
 			}
 		}
+		if len(changes) > 0 {
+			_ = s.invalidateCache(ctx)
+		}
 		completed = true
 		return nil
 	}
@@ -503,6 +525,9 @@ func (s *Store) RunAtomic(ctx context.Context, fn func(tx settings.WritableProvi
 	changes := txp.takeChangesAndClose()
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if len(changes) > 0 {
+		_ = s.invalidateCache(ctx)
 	}
 	if s.Publisher != nil {
 		var pubErrs []error

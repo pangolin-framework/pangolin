@@ -12,8 +12,10 @@ import (
 	"strings"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/i18n"
 )
 
@@ -47,6 +49,24 @@ type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
 	Clock   clock.Clock
+	// Cache optionally invalidates i18n version/timezone keys after committed writes.
+	Cache kcache.Store
+}
+
+func (s *Store) invalidateCache(ctx context.Context, tenantTZ string) {
+	if kcache.IsNilStore(s.Cache) || kcache.BackendOf(s.Cache) == "nop" {
+		return
+	}
+	var keys []kcache.Key
+	if vk, err := kcache.HostKey("i18n", "ver", "global"); err == nil {
+		keys = append(keys, vk)
+	}
+	if tenantTZ != "" {
+		if tk, err := kcache.NewKey("i18n", tenantTZ, "tz", "iana"); err == nil {
+			keys = append(keys, tk)
+		}
+	}
+	_ = uow.CacheInvalidateAfterCommit(ctx, s.Cache, keys...)
 }
 
 // NewStore validates db and constructs a persistent i18n Store.
@@ -158,7 +178,11 @@ func (s *Store) SetOverride(ctx context.Context, o i18n.Override) error {
 	if _, err := tx.ExecContext(ctx, upsert, tid, strings.TrimSpace(o.Resource), loc, strings.TrimSpace(o.Key), o.Value, ver, ts); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateCache(ctx, "")
+	return nil
 }
 
 func (s *Store) DeleteOverride(ctx context.Context, tenantID, resource, locale, key string) error {
@@ -184,7 +208,11 @@ func (s *Store) DeleteOverride(ctx context.Context, tenantID, resource, locale, 
 	if _, err := tx.ExecContext(ctx, qDel, strings.TrimSpace(tenantID), strings.TrimSpace(resource), i18n.NormalizeLocale(locale), strings.TrimSpace(key)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateCache(ctx, "")
+	return nil
 }
 
 func (s *Store) GetTenantTimezone(ctx context.Context, tenantID string) (string, bool, error) {
@@ -239,7 +267,11 @@ func (s *Store) SetTenantTimezone(ctx context.Context, tenantID, timezone string
 	if _, err := tx.ExecContext(ctx, upsert, strings.TrimSpace(tenantID), strings.TrimSpace(timezone), ts); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateCache(ctx, strings.TrimSpace(tenantID))
+	return nil
 }
 
 var _ i18n.OverrideStore = (*Store)(nil)

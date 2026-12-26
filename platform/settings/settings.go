@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -159,6 +161,8 @@ type Service struct {
 	ancestry          Ancestry
 	scopeAncestry     scope.Ancestry
 	ttl               time.Duration
+	distCache         kcache.Store
+	distTTL           time.Duration
 	definitions       map[string]Definition
 	encryptor         keyring.EnvelopeEncryptor
 	encryptionPurpose string
@@ -340,10 +344,24 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 		return Result{}, err
 	}
 	layers := o.addrs
+	useDist := s.distCacheActive() && !d.Encrypted && !uow.InWriteTransaction(ctx)
+	var distKey kcache.Key
+	if useDist {
+		if ck, ok := s.resolveDistCacheKey(ctx, b, layers, key); ok {
+			distKey = ck
+			if res, hit := s.readDistCached(ctx, ck); hit {
+				return res, nil
+			}
+		}
+	}
 	r := cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}
 	raw, hit, cacheErr := s.cache.Get(ctx, r)
 	if dp, ok := s.provider.(DetailedProvider); ok && isDetailedProvider(dp) {
-		return s.resolveDetailed(ctx, dp, d, o, r, raw, hit && cacheErr == nil)
+		res, err := s.resolveDetailed(ctx, dp, d, o, r, raw, hit && cacheErr == nil)
+		if err == nil && useDist && distKey.Namespace != "" {
+			s.writeDistCached(ctx, distKey, res)
+		}
+		return res, err
 	}
 	if d.Encrypted {
 		return Result{}, ErrEncryptorRequired
@@ -387,6 +405,9 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	}{result, layers, snapshot.Revision, locked})
 	// Cache is optional acceleration; authoritative reads remain usable.
 	_ = s.cache.Set(ctx, r, encoded, s.ttl)
+	if useDist && distKey.Namespace != "" {
+		s.writeDistCached(ctx, distKey, result)
+	}
 	return result, nil
 }
 

@@ -13,13 +13,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/domain"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -99,9 +100,8 @@ type Store interface {
 }
 
 type cacheEntry struct {
-	tenant    Tenant
-	found     bool
-	expiresAt time.Time
+	Found  bool   `json:"f"`
+	Tenant Tenant `json:"t"`
 }
 
 // Service manages Host-only tenant lifecycle with negative caching and post-commit invalidation.
@@ -113,10 +113,8 @@ type Service struct {
 	clock     clock.Clock
 	negTTL    time.Duration
 	posTTL    time.Duration
-
-	mu     sync.RWMutex
-	byID   map[string]cacheEntry
-	byName map[string]cacheEntry
+	cache     kcache.Store
+	typed     *kcache.Typed[cacheEntry]
 }
 
 type Option func(*Service)
@@ -148,6 +146,15 @@ func WithCacheTTLs(positive, negative time.Duration) Option {
 	}
 }
 
+// WithCache replaces the default single-node bounded memory cache with a
+// shared kernel/cache.Store (e.g. Redis) for immediate multi-node tenant
+// suspension, rename, and soft-delete synchronization.
+func WithCache(store kcache.Store) Option {
+	return func(s *Service) {
+		s.cache = kcache.Effective(store)
+	}
+}
+
 func NewService(store Store, isHost HostChecker, opts ...Option) (*Service, error) {
 	if store == nil || isHost == nil {
 		return nil, ErrInvalid
@@ -157,8 +164,6 @@ func NewService(store Store, isHost HostChecker, opts ...Option) (*Service, erro
 		isHost: isHost,
 		posTTL: 5 * time.Minute,
 		negTTL: 30 * time.Second,
-		byID:   map[string]cacheEntry{},
-		byName: map[string]cacheEntry{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -166,6 +171,20 @@ func NewService(store Store, isHost HostChecker, opts ...Option) (*Service, erro
 		}
 	}
 	s.clock = clock.Effective(s.clock)
+	if s.cache == nil {
+		// Backward-compatible single-node default preserving existing positive/negative
+		// cache tests when WithCache is omitted.
+		mem, err := kcache.NewMemory(4096, s.clock)
+		if err != nil {
+			return nil, err
+		}
+		s.cache = mem
+	}
+	typed, err := kcache.NewTyped[cacheEntry](s.cache)
+	if err != nil {
+		return nil, err
+	}
+	s.typed = typed
 	return s, nil
 }
 
@@ -183,17 +202,30 @@ func (s *Service) IsHost(ctx context.Context) bool {
 	return s.requireHost(ctx) == nil
 }
 
-func (s *Service) invalidate(id string, names ...string) {
-	s.mu.Lock()
+func tenantIDCacheKey(id string) (kcache.Key, error) {
+	return kcache.HostKey("tenantmgmt", "id", id)
+}
+
+func tenantNameCacheKey(norm string) (kcache.Key, error) {
+	return kcache.HostKey("tenantmgmt", "name", norm)
+}
+
+func (s *Service) invalidateKeys(ctx context.Context, id string, names ...string) error {
+	var keys []kcache.Key
 	if id != "" {
-		delete(s.byID, id)
-	}
-	for _, n := range names {
-		if n != "" {
-			delete(s.byName, strings.ToLower(strings.TrimSpace(n)))
+		if k, err := tenantIDCacheKey(id); err == nil {
+			keys = append(keys, k)
 		}
 	}
-	s.mu.Unlock()
+	for _, n := range names {
+		norm := strings.ToLower(strings.TrimSpace(n))
+		if norm != "" {
+			if k, err := tenantNameCacheKey(norm); err == nil {
+				keys = append(keys, k)
+			}
+		}
+	}
+	return uow.CacheInvalidateAfterCommit(ctx, s.cache, keys...)
 }
 
 func (s *Service) encryptDSN(ctx context.Context, tenantID, dsn string) (string, error) {
@@ -281,10 +313,7 @@ func (s *Service) Create(ctx context.Context, id, name, dedicatedDSN string, ext
 			return Tenant{}, err
 		}
 	}
-	if err := uow.OnCompleted(ctx, func(context.Context, uow.Completion) error {
-		s.invalidate(t.ID, t.NormalizedName)
-		return nil
-	}); err != nil {
+	if err := s.invalidateKeys(ctx, t.ID, t.NormalizedName); err != nil {
 		return Tenant{}, err
 	}
 	return t, nil
@@ -312,10 +341,7 @@ func (s *Service) Rename(ctx context.Context, id, newName string, expectedVersio
 	if err := s.store.UpdateName(ctx, id, strings.TrimSpace(newName), norm, expectedVersion, s.now()); err != nil {
 		return err
 	}
-	if err := uow.OnCompleted(ctx, func(context.Context, uow.Completion) error {
-		s.invalidate(id, cur.NormalizedName, norm)
-		return nil
-	}); err != nil {
+	if err := s.invalidateKeys(ctx, id, cur.NormalizedName, norm); err != nil {
 		return err
 	}
 	return nil
@@ -346,10 +372,7 @@ func (s *Service) setState(ctx context.Context, id, state string, deletedAt *tim
 	if err := s.store.UpdateState(ctx, id, state, deletedAt, expectedVersion, s.now()); err != nil {
 		return err
 	}
-	if err := uow.OnCompleted(ctx, func(context.Context, uow.Completion) error {
-		s.invalidate(id, cur.NormalizedName)
-		return nil
-	}); err != nil {
+	if err := s.invalidateKeys(ctx, id, cur.NormalizedName); err != nil {
 		return err
 	}
 	return nil
@@ -378,10 +401,7 @@ func (s *Service) RotateDSN(ctx context.Context, id, newDSN string, expectedVers
 	}
 	cur, found, _ := s.store.GetByID(ctx, id)
 	if found {
-		if err := uow.OnCompleted(ctx, func(context.Context, uow.Completion) error {
-			s.invalidate(id, cur.NormalizedName)
-			return nil
-		}); err != nil {
+		if err := s.invalidateKeys(ctx, id, cur.NormalizedName); err != nil {
 			return 0, err
 		}
 	}
@@ -395,23 +415,32 @@ func (s *Service) FindByIDOrName(ctx context.Context, idOrName string) (Tenant, 
 	if trimmed == "" || len(trimmed) > MaxNameLength {
 		return Tenant{}, false, ErrInvalid
 	}
-	now := s.now()
 	isUUID := uuidPattern.MatchString(trimmed)
 	key := strings.ToLower(trimmed)
-	s.mu.RLock()
-	var ce cacheEntry
-	var hit bool
-	if isUUID {
-		ce, hit = s.byID[trimmed]
-	} else {
-		ce, hit = s.byName[key]
-		if !hit {
-			ce, hit = s.byID[trimmed]
+	cacheActive := kcache.BackendOf(s.cache) != "nop" && !uow.InWriteTransaction(ctx)
+	if cacheActive {
+		if isUUID {
+			if ik, err := tenantIDCacheKey(trimmed); err == nil {
+				if ce, hit, gerr := s.typed.Get(ctx, ik); gerr == nil && hit {
+					return ce.Tenant, ce.Found, nil
+				} else if gerr != nil {
+					slog.WarnContext(ctx, "tenantmanagement cache read degraded", "error", gerr)
+				}
+			}
+		} else {
+			if nk, err := tenantNameCacheKey(key); err == nil {
+				if ce, hit, gerr := s.typed.Get(ctx, nk); gerr == nil && hit {
+					return ce.Tenant, ce.Found, nil
+				} else if gerr != nil {
+					slog.WarnContext(ctx, "tenantmanagement cache read degraded", "error", gerr)
+				}
+			}
+			if ik, err := tenantIDCacheKey(trimmed); err == nil {
+				if ce, hit, gerr := s.typed.Get(ctx, ik); gerr == nil && hit {
+					return ce.Tenant, ce.Found, nil
+				}
+			}
 		}
-	}
-	s.mu.RUnlock()
-	if hit && now.Before(ce.expiresAt) {
-		return ce.tenant, ce.found, nil
 	}
 
 	var t Tenant
@@ -428,21 +457,29 @@ func (s *Service) FindByIDOrName(ctx context.Context, idOrName string) (Tenant, 
 	if err != nil {
 		return Tenant{}, false, err
 	}
-	ttl := s.negTTL
-	if found {
-		ttl = s.posTTL
-	}
-	entry := cacheEntry{tenant: t, found: found, expiresAt: now.Add(ttl)}
-	s.mu.Lock()
-	if isUUID {
-		s.byID[trimmed] = entry
-	} else {
-		s.byName[key] = entry
+	if cacheActive {
+		ttl := s.negTTL
 		if found {
-			s.byID[t.ID] = entry
+			ttl = s.posTTL
+		}
+		entry := cacheEntry{Found: found, Tenant: t}
+		if isUUID {
+			if ik, kerr := tenantIDCacheKey(trimmed); kerr == nil {
+				if serr := s.typed.Set(ctx, ik, entry, ttl); serr != nil {
+					slog.WarnContext(ctx, "tenantmanagement cache write skipped", "error", serr)
+				}
+			}
+		} else {
+			if nk, kerr := tenantNameCacheKey(key); kerr == nil {
+				_ = s.typed.Set(ctx, nk, entry, ttl)
+			}
+			if found {
+				if ik, kerr := tenantIDCacheKey(t.ID); kerr == nil {
+					_ = s.typed.Set(ctx, ik, entry, ttl)
+				}
+			}
 		}
 	}
-	s.mu.Unlock()
 	if found && t.State != StateActive {
 		return t, true, nil
 	}

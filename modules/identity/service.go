@@ -692,9 +692,15 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	now := s.now()
 	if rt.UsedAt != nil {
 		// Replay attack detected: revoke the entire family + session!
+		var tokenHash string
+		if s.cacheActive() {
+			if sess, gerr := s.cfg.Store.GetSession(ctx, rt.TenantID, rt.SessionID); gerr == nil {
+				tokenHash = sess.TokenHash
+			}
+		}
 		famErr := s.cfg.Store.RevokeRefreshFamily(ctx, rt.FamilyID)
 		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
-		s.invalidateSession(ctx, rt.TenantID, rt.SessionID, "")
+		s.invalidateSession(ctx, rt.TenantID, rt.SessionID, tokenHash)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
 		if s.cfg.OnSessionRevoked != nil {
 			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
@@ -828,7 +834,13 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 	}
 	s.invalidateAccount(ctx, tenantID, accountID)
 	if keepSessionID != "" {
-		s.invalidateSession(ctx, tenantID, keepSessionID, "")
+		var keepTokenHash string
+		if s.cacheActive() {
+			if sess, gerr := s.cfg.Store.GetSession(ctx, tenantID, keepSessionID); gerr == nil {
+				keepTokenHash = sess.TokenHash
+			}
+		}
+		s.invalidateSession(ctx, tenantID, keepSessionID, keepTokenHash)
 	}
 	s.recordEvent(ctx, tenantID, accountID, "password.changed", clientIP, "")
 	if s.cfg.OnSessionRevoked != nil {

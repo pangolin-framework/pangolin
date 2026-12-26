@@ -84,17 +84,37 @@ func (p *Provider) loadVer(ctx context.Context, ref scope.ScopeRef) (string, boo
 	return string(raw), true
 }
 
+func clearHierarchyMemo(ctx context.Context, ref scope.ScopeRef) {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return
+	}
+	var keys []kcache.Key
+	if mk, err := hierarchyMemoKey(ctx, ref, b.Principal, false); err == nil {
+		keys = append(keys, mk)
+	}
+	if mk, err := hierarchyMemoKey(ctx, ref, b.Principal, true); err == nil {
+		keys = append(keys, mk)
+	}
+	if mk, err := hierarchyParentsMemoKey(ref, b.Principal); err == nil {
+		keys = append(keys, mk)
+	}
+	if len(keys) > 0 {
+		kcache.MemoDelete(ctx, keys...)
+	}
+}
+
 // InvalidateNode removes the node version stamp in O(1) after commit and clears
 // any matching per-request memo entry.
 func (p *Provider) InvalidateNode(ctx context.Context, ref scope.ScopeRef) error {
 	if p == nil || scope.Validate(ref) != nil {
 		return nil
 	}
+	clearHierarchyMemo(ctx, ref)
 	vk, err := hierarchyVerKey(ref)
 	if err != nil {
 		return nil
 	}
-	kcache.MemoDelete(ctx, vk)
 	if !p.cacheActive() {
 		return nil
 	}
@@ -258,6 +278,7 @@ func (p *Provider) storeCachedParents(ctx context.Context, b scope.ScopeBinding,
 }
 
 func (s *DeclarativeStore) invalidateNode(ctx context.Context, ref scope.ScopeRef) {
+	clearHierarchyMemo(ctx, ref)
 	if s == nil || s.cache == nil || kcache.BackendOf(s.cache) == "nop" {
 		return
 	}

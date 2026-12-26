@@ -22,6 +22,8 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/vfs"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -173,6 +175,9 @@ type Manager struct {
 	// staticTexts[resource][locale][key] = value (merged from VFS in Module DAG order)
 	staticTexts map[string]map[string]map[string]string
 	store       OverrideStore
+	cache       kcache.Store
+	cacheTTL    time.Duration
+	clock       clock.Clock
 
 	mu            sync.RWMutex
 	overrideVer   int64
@@ -188,6 +193,26 @@ type ManagerOption func(*Manager)
 // WithOverrideStore attaches a persistent DB override & tenant timezone store.
 func WithOverrideStore(store OverrideStore) ManagerOption {
 	return func(m *Manager) { m.store = store }
+}
+
+// WithCache attaches a shared kernel/cache.Store to cache DB override versions
+// and tenant timezones across requests and nodes.
+func WithCache(store kcache.Store, ttl time.Duration) ManagerOption {
+	return func(m *Manager) {
+		m.cache = kcache.Effective(store)
+		if ttl > 0 {
+			m.cacheTTL = ttl
+		}
+	}
+}
+
+// WithClock attaches an optional clock.Clock on Manager.
+func WithClock(clk clock.Clock) ManagerOption {
+	return func(m *Manager) {
+		if clk != nil {
+			m.clock = clk
+		}
+	}
 }
 
 // NewManager builds a localization Manager from a VFS overlay, default locale,
@@ -235,6 +260,18 @@ func NewManager(overlay *vfs.Overlay, defaultLocale string, supportedLocales []s
 	for _, opt := range opts {
 		if opt != nil {
 			opt(m)
+		}
+	}
+	m.clock = clock.Effective(m.clock)
+	if m.cache != nil && kcache.BackendOf(m.cache) != "nop" && m.store != nil {
+		if _, already := m.store.(*CachedOverrideStore); !already {
+			var copts []CachedOverrideStoreOption
+			if m.cacheTTL > 0 {
+				copts = append(copts, WithOverrideCacheTTL(m.cacheTTL))
+			}
+			if wrapped, err := NewCachedOverrideStore(m.store, m.cache, copts...); err == nil {
+				m.store = wrapped
+			}
 		}
 	}
 
@@ -449,11 +486,17 @@ func (m *Manager) CheckCompleteness(targetLocales ...string) []MissingTranslatio
 // lookups reload fresh values from OverrideStore.
 func (m *Manager) Invalidate() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.invalidateGen++
 	m.overrideVer = -1
 	m.overrides = make(map[string]map[string]map[string]map[string]string)
 	m.tzCache = make(map[string]*time.Location)
+	cacheStore := m.cache
+	m.mu.Unlock()
+	if cacheStore != nil && kcache.BackendOf(cacheStore) != "nop" {
+		if k, err := i18nGlobalVerKey(); err == nil {
+			_ = cacheStore.Delete(context.Background(), k)
+		}
+	}
 }
 
 func buildOverrideBucket(list []Override) map[string]map[string]map[string]string {

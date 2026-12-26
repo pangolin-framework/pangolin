@@ -84,6 +84,7 @@ func (s *Store) InvalidateScopeCache(ctx context.Context, refs ...scope.ScopeRef
 	}
 	var verKeys []kcache.Key
 	var memoKeys []kcache.Key
+	b, hasBinding := scope.Current(ctx)
 	for _, ref := range refs {
 		if scope.Validate(ref) != nil {
 			continue
@@ -93,6 +94,11 @@ func (s *Store) InvalidateScopeCache(ctx context.Context, refs ...scope.ScopeRef
 		}
 		if mk, err := orgParentsMemoKey(ref); err == nil {
 			memoKeys = append(memoKeys, mk)
+		}
+		if hasBinding {
+			if mk, err := orgSnapMemoKey(ref, b.Principal); err == nil {
+				memoKeys = append(memoKeys, mk)
+			}
 		}
 	}
 	if len(memoKeys) > 0 {

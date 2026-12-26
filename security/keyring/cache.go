@@ -3,7 +3,6 @@ package keyring
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -245,14 +244,4 @@ func (m *Manager) cachedGet(ctx context.Context, purpose, keyID string) (Key, er
 	}
 	m.keyCache.putByIDLocal(purpose, keyID, ver, k, now)
 	return k, nil
-}
-
-func joinNonCommitErr(primary, inval error) error {
-	if inval == nil {
-		return primary
-	}
-	if errors.Is(primary, ErrKeyNotFound) {
-		return primary
-	}
-	return errors.Join(primary, inval)
 }
