@@ -38,15 +38,42 @@ func (s *spyRouteStore) List(context.Context) ([]tenantdb.Record, error) { retur
 
 type spyEncryptor struct {
 	inner    keyring.EnvelopeEncryptor
+	ring     keyring.KeyRing
 	decrypts atomic.Int32
 }
 
+func (e *spyEncryptor) KeyRing() keyring.KeyRing { return e.ring }
 func (e *spyEncryptor) Encrypt(ctx context.Context, purpose string, plaintext, aad []byte) ([]byte, error) {
 	return e.inner.Encrypt(ctx, purpose, plaintext, aad)
 }
 func (e *spyEncryptor) Decrypt(ctx context.Context, purpose string, ciphertext, aad []byte) ([]byte, error) {
 	e.decrypts.Add(1)
 	return e.inner.Decrypt(ctx, purpose, ciphertext, aad)
+}
+
+type spyKeyRingStore struct {
+	inner keyring.Store
+	gets  atomic.Int32
+}
+
+func (s *spyKeyRingStore) Active(ctx context.Context, purpose string) (keyring.Key, error) {
+	return s.inner.Active(ctx, purpose)
+}
+func (s *spyKeyRingStore) Get(ctx context.Context, purpose, keyID string) (keyring.Key, error) {
+	s.gets.Add(1)
+	return s.inner.Get(ctx, purpose, keyID)
+}
+func (s *spyKeyRingStore) List(ctx context.Context, purpose string) ([]keyring.KeyMetadata, error) {
+	return s.inner.List(ctx, purpose)
+}
+func (s *spyKeyRingStore) PutIfNoActive(ctx context.Context, k keyring.Key) (keyring.Key, bool, error) {
+	return s.inner.PutIfNoActive(ctx, k)
+}
+func (s *spyKeyRingStore) Rotate(ctx context.Context, next keyring.Key) error {
+	return s.inner.Rotate(ctx, next)
+}
+func (s *spyKeyRingStore) Revoke(ctx context.Context, purpose, keyID string) error {
+	return s.inner.Revoke(ctx, purpose, keyID)
 }
 
 type captureRouteCache struct {
@@ -105,10 +132,13 @@ func TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt(t *testing.T) {
 	ctx := t.Context()
 	clk := clock.NewSentinelFake()
 	memRing, _ := keyring.NewMemoryStore()
-	kr, _ := keyring.NewManager(memRing, keyring.WithClock(clk))
-	_, _ = kr.EnsureActive(ctx, tenantdb.PurposeDSNEncryption, keyring.AlgAES256GCM)
+	spyRing := &spyKeyRingStore{inner: memRing}
+	rawRC, _ := kcache.NewMemory(32, clk)
+	capRC := &captureRouteCache{inner: rawRC}
+	kr, _ := keyring.NewManager(spyRing, keyring.WithClock(clk), keyring.WithCache(capRC))
+	activeKey, _ := kr.EnsureActive(ctx, tenantdb.PurposeDSNEncryption, keyring.AlgAES256GCM)
 	baseEnc, _ := keyring.NewAESGCMEncryptor(kr, false)
-	enc := &spyEncryptor{inner: baseEnc}
+	enc := &spyEncryptor{inner: baseEnc, ring: kr}
 	store := &spyRouteStore{recs: map[string]tenantdb.Record{}}
 	poolCache, _ := tenantdb.NewPoolCache(tenantdb.CacheConfig{
 		MaxPools: 8,
@@ -119,8 +149,6 @@ func TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt(t *testing.T) {
 		},
 	})
 	defer func() { _ = poolCache.Close() }()
-	rawRC, _ := kcache.NewMemory(32, clk)
-	capRC := &captureRouteCache{inner: rawRC}
 
 	router, err := tenantdb.NewTenantResourceRouter(tenantdb.RouterConfig{
 		DefaultResource:  dummyDBRes{key: "shared"},
@@ -159,14 +187,14 @@ func TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt(t *testing.T) {
 		t.Fatal(err)
 	}
 	r1.(interface{ Release() }).Release()
-	reads0, dec0 := store.reads.Load(), enc.decrypts.Load()
+	reads0, dec0, kr0 := store.reads.Load(), enc.decrypts.Load(), spyRing.gets.Load()
 	r2, err := router.Resolve(dedCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r2.(interface{ Release() }).Release()
-	if store.reads.Load() != reads0 || enc.decrypts.Load() != dec0 {
-		t.Fatalf("expected 0 DB reads & 0 decrypts on warm pool: reads %d->%d dec %d->%d", reads0, store.reads.Load(), dec0, enc.decrypts.Load())
+	if store.reads.Load() != reads0 || enc.decrypts.Load() != dec0 || spyRing.gets.Load() != kr0 {
+		t.Fatalf("expected 0 DB reads, 0 decrypts, and 0 keyring DB reads on warm pool: reads %d->%d dec %d->%d kr %d->%d", reads0, store.reads.Load(), dec0, enc.decrypts.Load(), kr0, spyRing.gets.Load())
 	}
 
 	// SECURITY: Plaintext DSN must NEVER appear in RouteCache values.
@@ -174,6 +202,20 @@ func TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt(t *testing.T) {
 		if bytes.Contains(raw, []byte(plainDSN)) || bytes.Contains(raw, []byte("supersecret")) {
 			t.Fatal("SECURITY VIOLATION: plaintext DSN leaked into RouteCache!")
 		}
+	}
+
+	// Revoking PurposeDSNEncryption key immediately fails closed even with warm PoolCache + KeyRing cache.
+	if err := kr.Revoke(ctx, tenantdb.PurposeDSNEncryption, activeKey.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.Resolve(dedCtx); err == nil {
+		t.Fatal("warm PoolCache Resolve must fail closed immediately after PurposeDSNEncryption key revoke")
+	}
+	if _, err := kr.EnsureActive(ctx, tenantdb.PurposeDSNEncryption, keyring.AlgAES256GCM); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.SetTenantDatabase(ctx, "ded-t", dbport.EnginePostgres, plainDSN, tenantdb.StateActive); err != nil {
+		t.Fatal(err)
 	}
 
 	// RemoveTenantDatabase invalidates RouteCache and PoolCache.

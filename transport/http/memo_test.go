@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,11 +18,15 @@ import (
 )
 
 type spyMemoAuthority struct {
-	calls atomic.Int32
+	calls  atomic.Int32
+	denied atomic.Bool
 }
 
 func (s *spyMemoAuthority) Check(context.Context, scope.PrincipalRef, string) (string, error) {
 	s.calls.Add(1)
+	if s.denied.Load() {
+		return "", scope.ErrDenied
+	}
 	return "rev-1", nil
 }
 
@@ -59,6 +64,7 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 
 	t.Run("pipeline-readonly", func(t *testing.T) {
 		spy.calls.Store(0)
+		spy.denied.Store(false)
 		p, err := NewPipeline(PipelineOptions{
 			Timeout:      time.Second,
 			MaxBodyBytes: 64,
@@ -73,14 +79,7 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 			},
 			Entry:  func(context.Context) error { return nil },
 			Decode: func([]byte) (any, error) { return struct{}{}, nil },
-			Work: func(c context.Context, _ any) (any, error) {
-				b, ok := scope.Current(c)
-				if !ok {
-					return nil, scope.ErrDenied
-				}
-				if _, aerr := reg.Admit(c, b); aerr != nil {
-					return nil, aerr
-				}
+			Work: func(context.Context, any) (any, error) {
 				return map[string]bool{"ok": true}, nil
 			},
 		})
@@ -95,14 +94,16 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("req %d failed: %d %s", reqIdx, w.Code, w.Body.String())
 			}
+			// ResolveTenant + Scope.Bind + ReadOnly UOW Admit all share the single request memo.
 			if got := spy.calls.Load(); got != reqIdx {
-				t.Fatalf("req %d: expected %d total spy.Check calls across ResolveTenant->Bind->Admit, got %d", reqIdx, reqIdx, got)
+				t.Fatalf("req %d: expected %d spy.Check calls across ResolveTenant->Bind->ReadOnly Admit, got %d", reqIdx, reqIdx, got)
 			}
 		}
 	})
 
-	t.Run("pipeline-command-bypasses-memo-in-write-tx", func(t *testing.T) {
+	t.Run("pipeline-command-bypasses-memo-in-readwrite-admit", func(t *testing.T) {
 		spy.calls.Store(0)
+		spy.denied.Store(false)
 		p, err := NewPipeline(PipelineOptions{
 			Timeout:      time.Second,
 			MaxBodyBytes: 64,
@@ -117,14 +118,8 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 			},
 			Entry:  func(context.Context) error { return nil },
 			Decode: func([]byte) (any, error) { return struct{}{}, nil },
-			Work: func(c context.Context, _ any) (any, error) {
-				b, ok := scope.Current(c)
-				if !ok {
-					return nil, scope.ErrDenied
-				}
-				if _, aerr := reg.Admit(c, b); aerr != nil {
-					return nil, aerr
-				}
+			Work: func(context.Context, any) (any, error) {
+				// No artificial reg.Admit call: uow.Within(ReadWrite)'s built-in scope.Admit must re-check live authority.
 				return map[string]bool{"ok": true}, nil
 			},
 		})
@@ -139,15 +134,16 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("req %d failed: %d %s", reqIdx, w.Code, w.Body.String())
 			}
-			// ResolveTenant+Bind share 1 memoized call; Admit inside ReadWrite tx intentionally bypasses memo (+1).
+			// 1 call shared by ResolveTenant+Bind + 1 live check by ReadWrite root uow.Within scope.Admit = 2/req.
 			if got := spy.calls.Load(); got != reqIdx*2 {
-				t.Fatalf("req %d: expected %d spy.Check calls (1 pre-tx memo + 1 write-tx live check), got %d", reqIdx, reqIdx*2, got)
+				t.Fatalf("req %d: expected %d spy.Check calls (1 pre-tx memo + 1 ReadWrite Admit live check), got %d", reqIdx, reqIdx*2, got)
 			}
 		}
 	})
 
-	t.Run("endpoints", func(t *testing.T) {
+	t.Run("endpoints-query", func(t *testing.T) {
 		spy.calls.Store(0)
+		spy.denied.Store(false)
 		ep, err := NewEndpoints(EndpointConfig{
 			Timeout:      time.Second,
 			MaxBodyBytes: 64,
@@ -166,14 +162,7 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		handler, err := QueryEndpoint(ep, func(c context.Context, _ QueryInput) (map[string]bool, error) {
-			b, ok := scope.Current(c)
-			if !ok {
-				return nil, scope.ErrDenied
-			}
-			if _, aerr := reg.Admit(c, b); aerr != nil {
-				return nil, aerr
-			}
+		handler, err := QueryEndpoint(ep, func(context.Context, QueryInput) (map[string]bool, error) {
 			return map[string]bool{"ok": true}, nil
 		}, WithEntry(func(context.Context) error { return nil }))
 		if err != nil {
@@ -188,8 +177,72 @@ func TestPipelineAndEndpointsDeduplicateAuthorityCheckPerRequest(t *testing.T) {
 				t.Fatalf("req %d failed: %d %s", reqIdx, w.Code, w.Body.String())
 			}
 			if got := spy.calls.Load(); got != reqIdx {
-				t.Fatalf("req %d: expected %d total spy.Check calls across ResolveTenant->Bind->Admit, got %d", reqIdx, reqIdx, got)
+				t.Fatalf("req %d: expected %d spy.Check calls across ResolveTenant->Bind->Query Admit, got %d", reqIdx, reqIdx, got)
 			}
+		}
+	})
+
+	t.Run("endpoints-command-bypasses-memo-in-readwrite-admit", func(t *testing.T) {
+		spy.calls.Store(0)
+		spy.denied.Store(false)
+		ep, err := NewEndpoints(EndpointConfig{
+			Timeout:      time.Second,
+			MaxBodyBytes: 64,
+			Manager:      mgr,
+			AuthenticateCredential: func(c context.Context, _ identity.Credential) (context.Context, error) {
+				return c, nil
+			},
+			ResolveTenant: func(c context.Context, _ *http.Request) (context.Context, error) {
+				return tenantResolver.Resolve(c, "", "")
+			},
+			ResolveScope: func(c context.Context, _ *http.Request) (context.Context, error) {
+				return reg.Bind(c, tenantRef)
+			},
+			Authorize: func(context.Context, string) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler, err := CommandEndpoint(ep, func(context.Context, Input[struct{}]) (map[string]bool, error) {
+			return map[string]bool{"ok": true}, nil
+		}, WithEntry(func(context.Context) error { return nil }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for reqIdx := int32(1); reqIdx <= 2; reqIdx++ {
+			r := httptest.NewRequest(http.MethodPost, "/memo", strings.NewReader("{}"))
+			r.Header.Set("Authorization", "Bearer valid")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("req %d failed: %d %s", reqIdx, w.Code, w.Body.String())
+			}
+			if got := spy.calls.Load(); got != reqIdx*2 {
+				t.Fatalf("req %d: expected %d spy.Check calls (1 pre-tx memo + 1 ReadWrite Admit live check), got %d", reqIdx, reqIdx*2, got)
+			}
+		}
+	})
+
+	t.Run("readwrite-uow-rejects-revoked-authority-despite-warm-request-memo", func(t *testing.T) {
+		spy.calls.Store(0)
+		spy.denied.Store(false)
+		reqCtx := kcache.WithRequestMemo(context.Background())
+		tCtx, err := tenantResolver.Resolve(reqCtx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := reg.Bind(tCtx, tenantRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Revoke AFTER Bind populated RequestMemo on the same context.
+		spy.denied.Store(true)
+		err = mgr.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error {
+			t.Fatal("ReadWrite callback must never execute after concurrent revocation")
+			return nil
+		})
+		if !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("ReadWrite uow.Within must reject revoked authority despite warm memo: got %v", err)
 		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"sync"
@@ -17,6 +18,8 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/runtime"
+	"github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	pcache "github.com/pangolin-framework/pangolin/platform/cache"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
@@ -327,6 +330,96 @@ func TestUC_CACHE_02_UOWRYOWChildReadOnlyBypassAndNoRollbackPoisoning(t *testing
 			t.Fatalf("rollback must NOT execute post-commit invalidation: before=%q after=%q hit=%v err=%v", before, after, hit, err)
 		}
 	})
+
+	t.Run("boundary-nested-savepoints-defer-invalidation-to-outer-commit", func(t *testing.T) {
+		res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "uc-sp.db"), MaxOpen: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cerr := res.Pool().Close(); cerr != nil {
+				t.Errorf("sqlite close: %v", cerr)
+			}
+		})
+		spMgr, err := uow.NewManager(res, uow.DefaultOptions{
+			DefaultTimeout:      5 * time.Second,
+			CleanupTimeout:      time.Second,
+			HookTimeout:         time.Second,
+			MaxRequiresNewDepth: 2,
+			DefaultIsolation:    uow.Serializable,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spKey, err := kcache.NewKey("uc", "t1", "sp", "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prime := func() {
+			if serr := store.Set(ctx, spKey, []byte("warm"), time.Minute); serr != nil {
+				t.Fatal(serr)
+			}
+		}
+		// Ensure dialect is used cleanly (real SQLite savepoint executes via persistence/sqlite).
+		if res.Dialect().Engine != database.EngineSQLite {
+			t.Fatalf("expected sqlite engine, got %s", res.Dialect().Engine)
+		}
+		// 1. Nested rollback + outer commit -> NO invalidation.
+		prime()
+		nestedAbort := errors.New("nested abort")
+		if err := spMgr.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(outer context.Context) error {
+			nerr := spMgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested, Transaction: uow.Transactional}, func(inner context.Context) error {
+				if ierr := uow.CacheInvalidateAfterCommit(inner, store, spKey); ierr != nil {
+					return ierr
+				}
+				return nestedAbort
+			})
+			if !errors.Is(nerr, uow.ErrNestedRolledBack) {
+				t.Fatalf("expected ErrNestedRolledBack, got %v", nerr)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, hit, err := store.Get(ctx, spKey); err != nil || !hit {
+			t.Fatalf("nested rollback + outer commit must NOT invalidate: hit=%v err=%v", hit, err)
+		}
+		// 2. Nested release + outer rollback -> NO invalidation.
+		prime()
+		outerAbort := errors.New("outer abort")
+		err = spMgr.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(outer context.Context) error {
+			if nerr := spMgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested, Transaction: uow.Transactional}, func(inner context.Context) error {
+				return uow.CacheInvalidateAfterCommit(inner, store, spKey)
+			}); nerr != nil {
+				return nerr
+			}
+			return outerAbort
+		})
+		if !errors.Is(err, outerAbort) {
+			t.Fatalf("expected outerAbort, got %v", err)
+		}
+		if _, hit, err := store.Get(ctx, spKey); err != nil || !hit {
+			t.Fatalf("nested release + outer rollback must NOT invalidate: hit=%v err=%v", hit, err)
+		}
+		// 3. Nested release + outer commit -> invalidates ONLY after outer commit.
+		prime()
+		if err := spMgr.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(outer context.Context) error {
+			if nerr := spMgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested, Transaction: uow.Transactional}, func(inner context.Context) error {
+				return uow.CacheInvalidateAfterCommit(inner, store, spKey)
+			}); nerr != nil {
+				return nerr
+			}
+			if _, hit, gerr := store.Get(ctx, spKey); gerr != nil || !hit {
+				t.Fatalf("key must remain cached until outer commit: hit=%v err=%v", hit, gerr)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, hit, err := store.Get(ctx, spKey); err != nil || hit {
+			t.Fatalf("nested release + outer commit must invalidate key: hit=%v err=%v", hit, err)
+		}
+	})
 }
 
 type ucBarrierAuth struct {
@@ -544,6 +637,75 @@ func TestUC_CACHE_04_NoSecretInExternalCacheAndNeverFailOpen(t *testing.T) {
 			t.Fatalf("private resource Delete must invalidate O(1) via pver: hit=%v err=%v", hit, err)
 		}
 	})
+
+	t.Run("boundary-scoped-zero-write-miss-dynamic-ttl-and-bounded-key", func(t *testing.T) {
+		var sets atomic.Int32
+		rawMem, err := kcache.NewMemory(64, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spy := &countingSetStore{Store: rawMem, sets: &sets}
+		scoped, err := pcache.NewScoped(spy, "uc-app", "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hugeRev := strings.Repeat("r", 16<<10)
+		auth := &ucFuncAuth{fn: func() (string, error) { return hugeRev, nil }}
+		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1", true
+		}
+		tr, err := tenancy.NewResolver(idFn, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tCtx, err := tr.Resolve(ctx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg, err := scope.NewRegistry(tenancy.Identity, tenancy.Provider{
+			Authority:  auth,
+			Permission: func(context.Context, scope.ScopeBinding, string) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := reg.Bind(tCtx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coldRes := pcache.Resource{Module: "docs", Kind: "item", ID: "cold", Private: true}
+		if _, hit, err := scoped.Get(bound, coldRes); err != nil || hit {
+			t.Fatalf("cold Get expected miss: hit=%v err=%v", hit, err)
+		}
+		if sets.Load() != 0 {
+			t.Fatalf("cold Scoped Get miss must perform 0 writes, got %d", sets.Load())
+		}
+		if err := scoped.Set(bound, coldRes, []byte("long"), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(15 * time.Minute)
+		if got, hit, err := scoped.Get(bound, coldRes); err != nil || !hit || string(got) != "long" {
+			t.Fatalf("Scoped Set(1h) must survive 15m without pver expiry: hit=%v val=%q err=%v", hit, got, err)
+		}
+	})
+}
+
+type countingSetStore struct {
+	kcache.Store
+	sets *atomic.Int32
+}
+
+func (c *countingSetStore) Set(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) error {
+	c.sets.Add(1)
+	return c.Store.Set(ctx, k, v, ttl)
+}
+func (c *countingSetStore) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
+	c.sets.Add(1)
+	return c.Store.SetMany(ctx, items, ttl)
+}
+func (c *countingSetStore) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
+	c.sets.Add(1)
+	return c.Store.Load(ctx, k, ttl, load)
 }
 
 func TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear(t *testing.T) {
@@ -620,6 +782,63 @@ func TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear(t *t
 		}
 		if calls.Load() != 2 {
 			t.Fatalf("context.Background without WithRequestMemo must never cache, got %d calls", calls.Load())
+		}
+	})
+
+	t.Run("negative-readwrite-uow-admit-bypasses-warm-memo", func(t *testing.T) {
+		var allowed atomic.Bool
+		allowed.Store(true)
+		dyn := &ucFuncAuth{fn: func() (string, error) {
+			if allowed.Load() {
+				return "rev-1", nil
+			}
+			return "", scope.ErrDenied
+		}}
+		cachedAuth, err := tenancy.NewCachedAuthority(dyn, kcache.Nop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1", true
+		}
+		tr, err := tenancy.NewResolver(idFn, cachedAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg, err := scope.NewRegistry(tenancy.Identity, tenancy.Provider{
+			Authority:  cachedAuth,
+			Permission: func(context.Context, scope.ScopeBinding, string) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := uow.NewManager(ucRes{}, uow.DefaultOptions{
+			DefaultTimeout:      5 * time.Second,
+			CleanupTimeout:      time.Second,
+			HookTimeout:         time.Second,
+			MaxRequiresNewDepth: 2,
+			DefaultIsolation:    uow.ReadCommitted,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqCtx := kcache.WithRequestMemo(ctx)
+		tCtx, err := tr.Resolve(reqCtx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := reg.Bind(tCtx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Revoke live authority after request memo was warmed by Bind.
+		allowed.Store(false)
+		rwErr := mgr.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error {
+			t.Fatal("ReadWrite UOW must NOT admit revoked authority via warm request memo")
+			return nil
+		})
+		if !errors.Is(rwErr, scope.ErrDenied) {
+			t.Fatalf("expected scope.ErrDenied on ReadWrite Admit after revocation despite warm memo, got %v", rwErr)
 		}
 	})
 }

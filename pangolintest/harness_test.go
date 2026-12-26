@@ -16,7 +16,9 @@ import (
 
 	"github.com/pangolin-framework/pangolin/application"
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/uid"
 	"github.com/pangolin-framework/pangolin/pangolintest"
@@ -31,16 +33,22 @@ import (
 )
 
 type sampleModule struct {
-	started bool
-	stopped bool
+	started   bool
+	stopped   bool
+	cacheOpts kcache.Options
 }
 
 func (m *sampleModule) ModuleMetadata() module.Metadata {
 	return module.Metadata{Name: "sample"}
 }
 
-func (m *sampleModule) Start(context.Context, module.Runtime) error {
+func (m *sampleModule) Start(ctx context.Context, rt module.Runtime) error {
 	m.started = true
+	opts, err := di.ResolveCacheOptions(ctx, rt.Services())
+	if err != nil {
+		return err
+	}
+	m.cacheOpts = opts
 	return nil
 }
 
@@ -82,6 +90,12 @@ DROP TABLE items;
 	}
 	if !mod.started {
 		t.Fatal("expected root module to be started")
+	}
+	if mod.cacheOpts.KeyPrefix != "pg" {
+		t.Fatalf("expected default cache KeyPrefix \"pg\", got %q", mod.cacheOpts.KeyPrefix)
+	}
+	if mod.cacheOpts.MemoryCapacity != kcache.DefaultOptions().MemoryCapacity {
+		t.Fatalf("expected default cache MemoryCapacity %d, got %d", kcache.DefaultOptions().MemoryCapacity, mod.cacheOpts.MemoryCapacity)
 	}
 
 	// Deterministic UID and Clock.

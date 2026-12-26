@@ -146,7 +146,7 @@ func (s *Store) allowCrossRequestCache(ctx context.Context) bool {
 }
 
 func (s *Store) readCachedSnapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (Snapshot, orgSnapReadState, bool) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return Snapshot{}, orgSnapReadState{}, false
 	}
 	if mk, err := orgSnapMemoKey(ref, p); err == nil {
@@ -243,7 +243,7 @@ func (s *Store) confirmParentState(ctx context.Context, tenantID, parentID, want
 }
 
 func (s *Store) storeCachedSnapshot(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef, st orgSnapReadState, snap Snapshot) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return
 	}
 	if mk, err := orgSnapMemoKey(ref, p); err == nil {
@@ -305,7 +305,7 @@ func (s *Store) storeCachedSnapshot(ctx context.Context, p scope.PrincipalRef, r
 }
 
 func (s *Store) readCachedParents(ctx context.Context, ref scope.ScopeRef) ([]scope.ParentLink, kcache.Key, bool) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return nil, kcache.Key{}, false
 	}
 	if mk, err := orgParentsMemoKey(ref); err == nil {
@@ -343,7 +343,7 @@ func (s *Store) readCachedParents(ctx context.Context, ref scope.ScopeRef) ([]sc
 }
 
 func (s *Store) storeCachedParents(ctx context.Context, ref scope.ScopeRef, ck kcache.Key, links []scope.ParentLink) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return
 	}
 	if mk, err := orgParentsMemoKey(ref); err == nil {

@@ -480,3 +480,134 @@ func TestAPIKeySlowReaderBarrierAndConcurrentRotateRevoke(t *testing.T) {
 		}
 	}
 }
+
+type claimReleaseAPIKeyRepo struct {
+	*apikeydb.Store
+	released atomic.Int32
+}
+
+func (r *claimReleaseAPIKeyRepo) ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error {
+	r.released.Add(1)
+	return r.Store.ReleaseExpiryNotificationClaim(ctx, target, keyID, claimedAt)
+}
+
+func TestAPIKeyNotifyExpiringAndReleaseInvalidation(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "apikey-notify.db"), MaxOpen: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := res.Pool().Close(); cerr != nil {
+			t.Errorf("close sqlite: %v", cerr)
+		}
+	}()
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"apikey": apikeydb.MigrationsFor(dialect.Engine),
+	}), 4500001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "apikey", Directory: "apikey"}}); err != nil {
+		t.Fatal(err)
+	}
+	dbStore, err := apikeydb.NewStore(res.Pool(), dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &claimReleaseAPIKeyRepo{Store: dbStore}
+	cacheStore, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hookErr error
+	svc, err := apikey.NewService(apikey.Config{
+		Store:       repo,
+		Clock:       clk,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Cache:       cacheStore,
+		CacheTTL:    time.Minute,
+		OnExpiring: func(context.Context, apikey.APIKey) error {
+			return hookErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin"}, "t1", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admCtx, err := sReg.Bind(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyCtxFor := func(k apikey.APIKey) context.Context {
+		kIDFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+			return k.PrincipalRef(), "t1", true
+		}
+		kReg, kerr := scope.NewRegistry(kIDFn, scope.TenantScopeProvider{Identity: kIDFn})
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		kc, kerr := kReg.Bind(ctx, target)
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		return kc
+	}
+
+	// 1. MarkExpiryNotified invalidates cache so CurrentKey sees ExpiryNotifiedAt immediately.
+	exp1 := clk.Now().Add(30 * time.Minute)
+	issued1, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{
+		Name:        "notify-ok",
+		Permissions: []string{"doc.read"},
+		ExpiresAt:   &exp1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kCtx1 := keyCtxFor(issued1.Key)
+	if got, err := svc.CurrentKey(kCtx1); err != nil || got.ExpiryNotifiedAt != nil {
+		t.Fatalf("warm CurrentKey before notify: %+v err=%v", got, err)
+	}
+	notified, err := svc.NotifyExpiring(ctx, target, time.Hour)
+	if err != nil || len(notified) != 1 {
+		t.Fatalf("NotifyExpiring ok: len=%d err=%v", len(notified), err)
+	}
+	if got, err := svc.CurrentKey(kCtx1); err != nil || got.ExpiryNotifiedAt == nil {
+		t.Fatalf("expected CurrentKey to observe ExpiryNotifiedAt immediately after NotifyExpiring: %+v err=%v", got, err)
+	}
+
+	// 2. Hook failure releases expiry claim and invalidates cache so CurrentKey sees ExpiryNotifiedAt == nil.
+	exp2 := clk.Now().Add(30 * time.Minute)
+	issued2, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{
+		Name:        "notify-fail",
+		Permissions: []string{"doc.read"},
+		ExpiresAt:   &exp2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kCtx2 := keyCtxFor(issued2.Key)
+	if got, err := svc.CurrentKey(kCtx2); err != nil || got.ExpiryNotifiedAt != nil {
+		t.Fatalf("warm CurrentKey before failing notify: %+v err=%v", got, err)
+	}
+	wantHookErr := errors.New("webhook unavailable")
+	hookErr = wantHookErr
+	if _, err := svc.NotifyExpiring(ctx, target, time.Hour); !errors.Is(err, wantHookErr) {
+		t.Fatalf("expected hookErr, got %v", err)
+	}
+	if repo.released.Load() != 1 {
+		t.Fatalf("expected ReleaseExpiryNotificationClaim called once, got %d", repo.released.Load())
+	}
+	if got, err := svc.CurrentKey(kCtx2); err != nil || got.ExpiryNotifiedAt != nil {
+		t.Fatalf("expected ExpiryNotifiedAt cleared in cache after ReleaseExpiryNotificationClaim: %+v err=%v", got, err)
+	}
+}

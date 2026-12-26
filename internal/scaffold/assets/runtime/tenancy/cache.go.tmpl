@@ -132,7 +132,7 @@ func (a *CachedAuthority) Check(ctx context.Context, p scope.PrincipalRef, tenan
 	if a == nil || a.inner == nil {
 		return "", scope.ErrAuthorityUnavailable
 	}
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return a.inner.Check(ctx, p, tenantID)
 	}
 	mk, mErr := authorityMemoKey(tenantID, p)

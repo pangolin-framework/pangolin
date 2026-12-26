@@ -104,8 +104,8 @@ func Encode(prefix string, k Key) (string, error) {
 	if err := validateSegment(k.Kind); err != nil {
 		return "", fmt.Errorf("%w: kind", err)
 	}
-	if err := validateSegment(k.ID); err != nil {
-		return "", fmt.Errorf("%w: id", err)
+	if err := validateSegment(k.ID); err != nil || strings.ContainsRune(k.ID, ':') {
+		return "", fmt.Errorf("%w: id", ErrInvalid)
 	}
 	var body string
 	if k.Partition == hostPartition {

@@ -649,6 +649,30 @@ func TestTypedNopOptionsAndMemo(t *testing.T) {
 	if opts.TTLFor("other", 12*time.Second) != 12*time.Second || opts.TTLFor("other", 0) != 30*time.Second {
 		t.Fatal("TTLFor fallback wrong")
 	}
+
+	// #5: Direct Key struct with unescaped ':' in ID must be rejected by Encode.
+	if _, err := kcache.Encode("pg", kcache.Key{Namespace: "ns", Partition: "t1", Kind: "k", ID: "x:y"}); !errors.Is(err, kcache.ErrInvalid) {
+		t.Fatalf("Encode must reject unescaped ':' in ID, got %v", err)
+	}
+	// #8.3: Calling WithRequestMemo on a ctx with an active memo reuses it; ClearRequestMemo resets it.
+	mk, err := kcache.NewKey("ns", "t1", "memo", "reuse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mCtx1 := kcache.WithRequestMemo(ctx)
+	kcache.MemoSet(mCtx1, mk, "kept")
+	mCtx2 := kcache.WithRequestMemo(mCtx1)
+	if v, ok := kcache.MemoGet[string](mCtx2, mk); !ok || v != "kept" {
+		t.Fatalf("WithRequestMemo must reuse active memo: ok=%v val=%q", ok, v)
+	}
+	mCleared := kcache.ClearRequestMemo(mCtx2)
+	if _, ok := kcache.MemoGet[string](mCleared, mk); ok {
+		t.Fatal("ClearRequestMemo must drop active memo")
+	}
+	mFresh := kcache.WithRequestMemo(mCleared)
+	if _, ok := kcache.MemoGet[string](mFresh, mk); ok {
+		t.Fatal("WithRequestMemo after ClearRequestMemo must start fresh")
+	}
 	var r config.Reader = mapReader{
 		"cache.key_prefix":          "app",
 		"cache.default_ttl":         "1m",

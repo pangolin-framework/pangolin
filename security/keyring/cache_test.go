@@ -148,10 +148,107 @@ func TestKeyRingCacheNoSecretInExternalStoreAndClusterInvalidation(t *testing.T)
 		t.Fatalf("m2 allowed revoked key: %v", err)
 	}
 	// Verify no rotated secret leaked either.
-	rotSecret := k2.Material.Bytes()
 	for _, v := range inspector.values {
-		if bytes.Contains(v, rotSecret) {
+		if bytes.Contains(v, k2.Material.Bytes()) {
 			t.Fatal("SECURITY VIOLATION: rotated keyring secret written to external cache store!")
 		}
+	}
+}
+
+type barrierKeyStore struct {
+	keyring.Store
+	entered chan struct{}
+	release chan struct{}
+	pause   atomic.Bool
+}
+
+func (b *barrierKeyStore) Get(ctx context.Context, purpose, keyID string) (keyring.Key, error) {
+	k, err := b.Store.Get(ctx, purpose, keyID)
+	if b.pause.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+	}
+	return k, err
+}
+
+type failDeleteKeyCache struct {
+	inner      *kcache.Memory
+	failDelete atomic.Bool
+}
+
+func (c *failDeleteKeyCache) Backend() string { return "redis" }
+func (c *failDeleteKeyCache) Get(ctx context.Context, k kcache.Key) ([]byte, bool, error) {
+	return c.inner.Get(ctx, k)
+}
+func (c *failDeleteKeyCache) Set(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) error {
+	return c.inner.Set(ctx, k, v, ttl)
+}
+func (c *failDeleteKeyCache) Delete(ctx context.Context, k kcache.Key) error {
+	if c.failDelete.Load() {
+		return errors.New("redis delete transient error")
+	}
+	return c.inner.Delete(ctx, k)
+}
+func (c *failDeleteKeyCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error {
+	if c.failDelete.Load() {
+		return errors.New("redis delete transient error")
+	}
+	return c.inner.DeleteMany(ctx, keys...)
+}
+func (c *failDeleteKeyCache) GetMany(ctx context.Context, keys []kcache.Key) (map[kcache.Key][]byte, error) {
+	return c.inner.GetMany(ctx, keys)
+}
+func (c *failDeleteKeyCache) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
+	return c.inner.SetMany(ctx, items, ttl)
+}
+func (c *failDeleteKeyCache) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
+	return c.inner.Load(ctx, k, ttl, load)
+}
+
+func TestKeyRingCacheSlowReaderBarrierWithDeleteFailure(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewSentinelFake()
+	memStore, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := &barrierKeyStore{
+		Store:   memStore,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	rawCache, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fdc := &failDeleteKeyCache{inner: rawCache}
+	mgr, err := keyring.NewManager(bs, keyring.WithClock(clk), keyring.WithCache(fdc, keyring.WithCacheTTL(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := mgr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgAES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pause slow reader inside store.Get while Revoke commits AND external Delete fails
+	// (leaving the stale ver stamp in external cache). Local gen fence MUST still block resurrection!
+	bs.pause.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, gerr := mgr.Get(ctx, keyring.PurposeJWTSigning, k1.ID)
+		errCh <- gerr
+	}()
+	<-bs.entered
+	fdc.failDelete.Store(true)
+	// Revoke logs failing cache.Delete while DB revoke & clearPurposeLocal (gen++) already ran.
+	if err := mgr.Revoke(ctx, keyring.PurposeJWTSigning, k1.ID); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
+	close(bs.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("in-flight Get before Revoke returned unexpected error: %v", err)
+	}
+	if _, err := mgr.Get(ctx, keyring.PurposeJWTSigning, k1.ID); !errors.Is(err, keyring.ErrKeyRevoked) {
+		t.Fatalf("slow reader resurrected revoked key into local cache: got %v", err)
 	}
 }

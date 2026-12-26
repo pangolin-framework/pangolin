@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,5 +122,121 @@ func TestScopedAdapterIsolationBatchAndHostKeys(t *testing.T) {
 	}
 	if _, hit, err := sc.Get(ctxBigBob, rPriv); err != nil || hit {
 		t.Fatalf("bob private entry must also be invalidated via pver: hit=%v err=%v", hit, err)
+	}
+}
+
+type spyScopedBackend struct {
+	inner     *kcache.Memory
+	setCalls  atomic.Int32
+	setNXCall atomic.Int32
+	seenKeys  []string
+}
+
+func (s *spyScopedBackend) Backend() string { return "redis" }
+func (s *spyScopedBackend) Get(ctx context.Context, k kcache.Key) ([]byte, bool, error) {
+	if enc, err := kcache.Encode("pg", k); err == nil {
+		s.seenKeys = append(s.seenKeys, enc)
+	}
+	return s.inner.Get(ctx, k)
+}
+func (s *spyScopedBackend) Set(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) error {
+	s.setCalls.Add(1)
+	if enc, err := kcache.Encode("pg", k); err == nil {
+		s.seenKeys = append(s.seenKeys, enc)
+	}
+	return s.inner.Set(ctx, k, v, ttl)
+}
+func (s *spyScopedBackend) SetNX(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) (bool, error) {
+	s.setNXCall.Add(1)
+	if enc, err := kcache.Encode("pg", k); err == nil {
+		s.seenKeys = append(s.seenKeys, enc)
+	}
+	return s.inner.SetNX(ctx, k, v, ttl)
+}
+func (s *spyScopedBackend) Delete(ctx context.Context, k kcache.Key) error {
+	return s.inner.Delete(ctx, k)
+}
+func (s *spyScopedBackend) DeleteMany(ctx context.Context, keys ...kcache.Key) error {
+	return s.inner.DeleteMany(ctx, keys...)
+}
+func (s *spyScopedBackend) GetMany(ctx context.Context, keys []kcache.Key) (map[kcache.Key][]byte, error) {
+	return s.inner.GetMany(ctx, keys)
+}
+func (s *spyScopedBackend) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
+	s.setCalls.Add(int32(len(items)))
+	return s.inner.SetMany(ctx, items, ttl)
+}
+func (s *spyScopedBackend) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
+	s.setCalls.Add(1)
+	return s.inner.Load(ctx, k, ttl, load)
+}
+
+func TestScopedZeroWriteMissLongTTLAndBoundedKey(t *testing.T) {
+	clk := clock.NewSentinelFake()
+	mem, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &spyScopedBackend{inner: mem}
+	sc, err := pcache.NewScoped(spy, "app", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigRev := strings.Repeat("Z", 16*1024)
+	ctx := scopedCtxFor(t, "tenant-a", "alice", bigRev)
+	rPriv := pcache.Resource{Module: "docs", Kind: "secret", ID: "cold-1", Private: true}
+
+	// Cold Get and GetMany miss MUST perform ZERO Set/SetNX writes.
+	if _, hit, err := sc.Get(ctx, rPriv); err != nil || hit {
+		t.Fatalf("cold Get: hit=%v err=%v", hit, err)
+	}
+	if m, err := sc.GetMany(ctx, []pcache.Resource{rPriv}); err != nil || len(m) != 0 {
+		t.Fatalf("cold GetMany: %+v err=%v", m, err)
+	}
+	if spy.setCalls.Load() != 0 || spy.setNXCall.Load() != 0 {
+		t.Fatalf("cold Private Get/GetMany must not write pver: set=%d setNX=%d", spy.setCalls.Load(), spy.setNXCall.Load())
+	}
+
+	// Long TTL (1h) survives past 15m without premature pver expiry.
+	if err := sc.Set(ctx, rPriv, []byte("long-lived"), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(15 * time.Minute)
+	got, hit, err := sc.Get(ctx, rPriv)
+	if err != nil || !hit || string(got) != "long-lived" {
+		t.Fatalf("expected 1h private entry to still hit after 15m: hit=%v val=%q err=%v", hit, got, err)
+	}
+	// Encoded keys must never embed raw 16KB AuthorityRevision and stay bounded.
+	for _, ek := range spy.seenKeys {
+		if strings.Contains(ek, bigRev) || len(ek) >= 512 {
+			t.Fatalf("encoded key leaked raw revision or exceeded bound: len=%d", len(ek))
+		}
+	}
+
+	// Cover warm batch GetMany for private key, overflow-safe pver TTL, and invalid-TTL guards.
+	if m, err := sc.GetMany(ctx, []pcache.Resource{rPriv}); err != nil || string(m[rPriv]) != "long-lived" {
+		t.Fatalf("warm private GetMany failed: %+v err=%v", m, err)
+	}
+	rMax := pcache.Resource{Module: "docs", Kind: "secret", ID: "max-ttl", Private: true}
+	if err := sc.Set(ctx, rMax, []byte("max"), time.Duration(1<<62)); err != nil {
+		t.Fatalf("Set overflow-safe TTL failed: %v", err)
+	}
+	if got, hit, err := sc.Get(ctx, rMax); err != nil || !hit || string(got) != "max" {
+		t.Fatalf("Get max-ttl failed: hit=%v val=%q err=%v", hit, got, err)
+	}
+	if err := sc.Set(ctx, rPriv, []byte("bad"), 0); !errors.Is(err, pcache.ErrInvalid) {
+		t.Fatalf("Set ttl=0 expected ErrInvalid, got %v", err)
+	}
+	if err := sc.SetMany(ctx, []pcache.Item{{Resource: rPriv, Value: []byte("bad")}}, 0); !errors.Is(err, pcache.ErrInvalid) {
+		t.Fatalf("SetMany ttl=0 expected ErrInvalid, got %v", err)
+	}
+	if _, err := sc.Load(ctx, rPriv, 0, nil); !errors.Is(err, pcache.ErrInvalid) {
+		t.Fatalf("Load ttl=0 expected ErrInvalid, got %v", err)
+	}
+	if err := sc.Delete(ctx, rMax); err != nil {
+		t.Fatalf("Delete rMax failed: %v", err)
+	}
+	if _, hit, err := sc.Get(ctx, rMax); err != nil || hit {
+		t.Fatalf("expected rMax evicted after Delete: hit=%v err=%v", hit, err)
 	}
 }

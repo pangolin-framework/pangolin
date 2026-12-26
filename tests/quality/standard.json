@@ -125,7 +125,11 @@
         "kernel/cache:TestKeyValidationAndCollisionFreedom",
         "security/keyring:TestKeyRingCacheNoSecretInExternalStoreAndClusterInvalidation",
         "modules/identity:TestIdentityCacheRedactionHitsAndImmediateRevocation",
-        "persistence/tenantdb:TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt"
+        "persistence/tenantdb:TestTenantDBRouteCacheNegativeNoPlaintextAndSkipDecrypt",
+        "persistence/uow:TestInWriteTransactionReadOnlyChildInsideRWRoot",
+        "tenancy:TestCachedAuthorityReadWriteAdmitBypassesRequestMemo",
+        "platform/cache:TestScopedZeroWriteMissLongTTLAndBoundedKey",
+        "modules/organization:TestOrganizationReadWriteAdmitBypassesRequestMemo"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -158,7 +162,16 @@
         "modules/aiagent:TestAgentMultiToolPauseResumeNoReplayAndRevocationBlocked",
         "security/scope:TestAncestorsConcurrentLinearization",
         "kernel/cache:TestSingleflightBarrierCancelFenceAndPanic",
-        "security/policy:TestCachedGrantStoreEpochCascadeAndConcurrency"
+        "security/policy:TestCachedGrantStoreEpochCascadeAndConcurrency",
+        "persistence/uow:TestCacheReadStampedSlowReaderBarrier",
+        "persistence/uow:TestCacheInvalidateAfterCommitNestedSavepoints",
+        "security/keyring:TestKeyRingCacheSlowReaderBarrierWithDeleteFailure",
+        "tenancy:TestCachedAuthoritySlowReaderBarrier",
+        "security/scope/hierarchy:TestHierarchyAncestorSeqlockCrossTenantAndAdmitOptIn",
+        "modules/organization:TestOrganizationParentSuspendSeqlockCrossTenantAndAdmitOptIn",
+        "modules/identity:TestIdentitySlowReaderBarrierMaybeTouchAndLegacyRevision",
+        "modules/apikey:TestAPIKeySlowReaderBarrierAndConcurrentRotateRevoke",
+        "modules/tenantmanagement:TestTenantManagementSlowReaderBarrierDSNCiphertextAndLifecycleSync"
       ]
     },
     "T5_real_3db_portability": {

@@ -205,6 +205,116 @@ func TestKernelCacheUnitAndModuleReplacement(t *testing.T) {
 	if err := badMod.Configure(nil); err == nil || !strings.Contains(err.Error(), "nil Client") {
 		t.Fatalf("expected nil Client error, got %v", err)
 	}
+
+	// #4: redis.Module distinguishes explicit WithPrefix("") from omitted WithPrefix.
+	rmEmpty := &Module{
+		Client:  fake,
+		Options: []Option{WithPrefix("")},
+	}
+	hEmpty, err := runtime.New(runtime.Options{
+		DrainTimeout:   time.Second,
+		CleanupTimeout: time.Second,
+		Clock:          clock.NewSentinelFake(),
+	}, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartRoot(ctx, hEmpty, rmEmpty, &emptyPrefixConsumerMod{}); err != nil {
+		t.Fatalf("StartRoot with explicit empty prefix: %v", err)
+	}
+	if err := hEmpty.Stop(ctx); err != nil {
+		t.Fatalf("hEmpty.Stop: %v", err)
+	}
+
+	// #8.1: KernelCache.runFlight uses SetNX (never overwrites concurrent Set).
+	fake2 := newFakeRedis()
+	kc2, err := NewKernelCache(fake2, WithPrefix("sf2:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	knw, err := kcache.NewKey("ns", "t1", "sf", "no-overwrite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nwEntered := make(chan struct{})
+	nwRelease := make(chan struct{})
+	loadDone := make(chan error, 1)
+	go func() {
+		_, lerr := kc2.Load(ctx, knw, time.Minute, func(context.Context) ([]byte, error) {
+			close(nwEntered)
+			<-nwRelease
+			return []byte("stale-from-load"), nil
+		})
+		loadDone <- lerr
+	}()
+	<-nwEntered
+	if err := kc2.Set(ctx, knw, []byte("fresh-from-set"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	close(nwRelease)
+	if err := <-loadDone; err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := kc2.Get(ctx, knw); err != nil || !hit || string(got) != "fresh-from-set" {
+		t.Fatalf("slow Load overwrote concurrent Set: hit=%v val=%q err=%v", hit, got, err)
+	}
+
+	// #8.1b: Delete racing after SetNX succeeds triggers cleanup Del via f.deleted fence.
+	hookFake := &setNXHookRedisClient{fakeRedisClient: newFakeRedis()}
+	kc3, err := NewKernelCache(hookFake, WithPrefix("sf3:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kdel, err := kcache.NewKey("ns", "t1", "sf", "delete-after-setnx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookFake.onSetNX = func(key string) {
+		if err := kc3.Delete(ctx, kdel); err != nil {
+			t.Errorf("concurrent Delete failed: %v", err)
+		}
+	}
+	if _, err := kc3.Load(ctx, kdel, time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("raced-val"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := kc3.Get(ctx, kdel); err != nil || hit {
+		t.Fatalf("Delete racing after SetNX must clean up key: hit=%v err=%v", hit, err)
+	}
+}
+
+type setNXHookRedisClient struct {
+	*fakeRedisClient
+	onSetNX func(key string)
+}
+
+func (s *setNXHookRedisClient) SetNX(ctx context.Context, key string, value any, ttl time.Duration) *goredis.BoolCmd {
+	cmd := s.fakeRedisClient.SetNX(ctx, key, value, ttl)
+	if ok, err := cmd.Result(); err == nil && ok && s.onSetNX != nil {
+		fn := s.onSetNX
+		s.onSetNX = nil
+		fn(key)
+	}
+	return cmd
+}
+
+type emptyPrefixConsumerMod struct{}
+
+func (*emptyPrefixConsumerMod) ModuleMetadata() module.Metadata {
+	return module.Metadata{Name: "empty-prefix-consumer", Version: "0.1.0"}
+}
+func (*emptyPrefixConsumerMod) DependsOn() []module.Ref { return []module.Ref{module.Of[Module]()} }
+func (*emptyPrefixConsumerMod) Start(ctx context.Context, rt module.Runtime) error {
+	ks, err := di.ResolveCache(ctx, rt.Services())
+	if err != nil {
+		return err
+	}
+	kc, ok := ks.(*KernelCache)
+	if !ok || kc.prefix != "" {
+		return errors.New("explicit WithPrefix(\"\") must override host key_prefix")
+	}
+	return nil
 }
 
 type redisConsumerMod struct{}

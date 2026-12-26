@@ -638,3 +638,174 @@ func TestIdentitySlowReaderBarrierMaybeTouchAndLegacyRevision(t *testing.T) {
 		t.Fatal("legacy rev-0 session survived DeleteAccount")
 	}
 }
+
+type partialFailIdentityStore struct {
+	*spyIdentityStore
+	failRevokeAll     atomic.Bool
+	failRevokeRefresh atomic.Bool
+	err               error
+}
+
+func (p *partialFailIdentityStore) RevokeAllAccountSessions(ctx context.Context, tid, aid string) error {
+	if p.failRevokeAll.Load() {
+		return p.err
+	}
+	return p.spyIdentityStore.RevokeAllAccountSessions(ctx, tid, aid)
+}
+
+func (p *partialFailIdentityStore) RevokeAccountRefreshTokens(ctx context.Context, tid, aid, keep string) error {
+	if p.failRevokeRefresh.Load() {
+		return p.err
+	}
+	return p.spyIdentityStore.RevokeAccountRefreshTokens(ctx, tid, aid, keep)
+}
+
+func TestIdentityPartialFailureInvalidationAndShortNegCacheTTL(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	baseStore := identity.NewMemoryStore()
+	spy := &spyIdentityStore{Store: baseStore}
+	pf := &partialFailIdentityStore{
+		spyIdentityStore: spy,
+		err:              errors.New("revoke step failed"),
+	}
+	memRing, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(memRing, keyring.WithClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519); err != nil {
+		t.Fatal(err)
+	}
+	cacheStore, err := kcache.NewMemory(128, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := identity.NewService(identity.Config{
+		Store:    pf,
+		KeyRing:  kr,
+		Issuer:   "https://issuer.test",
+		Audience: "api",
+		Clock:    clk,
+		Cache:    cacheStore,
+		CacheTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "admin"}, "t1", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := svc.Register(ctx, identity.RegisterRequest{
+		TenantID: "t1",
+		Email:    "partial@example.com",
+		Password: "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := svc.Login(ctx, identity.LoginRequest{
+		TenantID:   "t1",
+		Identifier: "partial@example.com",
+		Password:   "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. SuspendAccount fails at RevokeAllAccountSessions after UpdateAccountState -> account cache must already be invalidated.
+	if err := svc.CheckAccountActive(ctx, "t1", acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok.SessionToken); err != nil {
+		t.Fatal(err)
+	}
+	pf.failRevokeAll.Store(true)
+	if _, err := svc.SuspendAccount(admCtx, allowAll{}, acc.ID, "partial"); !errors.Is(err, pf.err) {
+		t.Fatalf("expected RevokeAllAccountSessions error, got %v", err)
+	}
+	if err := svc.CheckAccountActive(ctx, "t1", acc.ID); !errors.Is(err, identity.ErrAccountSuspended) {
+		t.Fatalf("expected immediate ErrAccountSuspended after partial SuspendAccount failure, got %v", err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok.SessionToken); !errors.Is(err, identity.ErrAccountSuspended) {
+		t.Fatalf("expected VerifySession to reject suspended account after partial failure, got %v", err)
+	}
+	pf.failRevokeAll.Store(false)
+
+	// 2. ChangePassword fails at RevokeAccountRefreshTokens after UpdateAccountPassword + RevokeOtherSessions -> caches invalidated.
+	if _, err := svc.ActivateAccount(admCtx, allowAll{}, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	tok2, err := svc.Login(ctx, identity.LoginRequest{
+		TenantID:   "t1",
+		Identifier: "partial@example.com",
+		Password:   "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok2.SessionToken); err != nil {
+		t.Fatal(err)
+	}
+	pf.failRevokeRefresh.Store(true)
+	if _, err := svc.ChangePassword(ctx, "t1", acc.ID, "StrongPassword!123", "NewStrongPass!456", "", "127.0.0.1"); !errors.Is(err, pf.err) {
+		t.Fatalf("expected RevokeAccountRefreshTokens error, got %v", err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok2.SessionToken); !errors.Is(err, identity.ErrSessionRevoked) {
+		t.Fatalf("expected revoked session after partial ChangePassword failure, got %v", err)
+	}
+	pf.failRevokeRefresh.Store(false)
+
+	// 3. ResetPasswordSystem fails at RevokeAllAccountSessions after UpdateAccountPassword -> account cache invalidated immediately.
+	tok3, err := svc.Login(ctx, identity.LoginRequest{
+		TenantID:   "t1",
+		Identifier: "partial@example.com",
+		Password:   "NewStrongPass!456",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.VerifySession(ctx, tok3.SessionToken); err != nil {
+		t.Fatal(err)
+	}
+	pf.failRevokeAll.Store(true)
+	if _, err := svc.ResetPasswordSystem(ctx, "t1", acc.ID, "ResetStrongPass!789"); !errors.Is(err, pf.err) {
+		t.Fatalf("expected ResetPasswordSystem revoke error, got %v", err)
+	}
+	// Revision bumped from 3 -> 4, so cached session with old rev must be rejected even though RevokeAll failed.
+	if _, _, err := svc.VerifySession(ctx, tok3.SessionToken); !errors.Is(err, identity.ErrSessionRevoked) {
+		t.Fatalf("expected ErrSessionRevoked after partial ResetPasswordSystem failure, got %v", err)
+	}
+	pf.failRevokeAll.Store(false)
+
+	// 4. Negative cache TTL is capped at 5s even when CacheTTL is 1m.
+	if err := svc.CheckAccountActive(ctx, "t1", "missing-usr"); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	readsAfterMiss := spy.accReads.Load()
+	clk.Advance(4 * time.Second)
+	if err := svc.CheckAccountActive(ctx, "t1", "missing-usr"); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("expected cached ErrNotFound at 4s, got %v", err)
+	}
+	if spy.accReads.Load() != readsAfterMiss {
+		t.Fatalf("expected negative cache hit at 4s: %d->%d", readsAfterMiss, spy.accReads.Load())
+	}
+	clk.Advance(2 * time.Second)
+	if err := svc.CheckAccountActive(ctx, "t1", "missing-usr"); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("expected reloaded ErrNotFound at 6s, got %v", err)
+	}
+	if spy.accReads.Load() != readsAfterMiss+1 {
+		t.Fatalf("expected negative cache expiry after 5s (<1m CacheTTL): %d->%d", readsAfterMiss, spy.accReads.Load())
+	}
+}

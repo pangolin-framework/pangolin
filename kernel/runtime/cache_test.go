@@ -152,4 +152,49 @@ func TestRuntimeBuiltInCacheAndRequireDistributed(t *testing.T) {
 		t.Fatalf("legacy Start: %v", err)
 	}
 	_ = legacyHost.Stop(t.Context())
+
+	// 6. Audited di.ReplaceCacheOptions overrides RequireDistributed=true to false,
+	// and valid DefaultOptions() with explicit KeyPrefix="" is preserved.
+	overrideOpts := kcache.DefaultOptions()
+	overrideOpts.RequireDistributed = false
+	overrideOpts.KeyPrefix = ""
+	overrideMod := &optionsOverrideMod{opts: overrideOpts}
+	hOverride, err := runtime.New(runtime.Options{
+		DrainTimeout:   time.Second,
+		CleanupTimeout: time.Second,
+		Clock:          fakeClk,
+		CacheOptions:   &kcache.Options{RequireDistributed: true, MemoryCapacity: 64},
+	}, []config.Source{{Name: "defaults", Values: reqDefaults}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartRoot(t.Context(), hOverride, overrideMod); err != nil {
+		t.Fatalf("ReplaceCacheOptions(RequireDistributed=false) should override host option, got %v", err)
+	}
+	if overrideMod.gotOpts.RequireDistributed || overrideMod.gotOpts.KeyPrefix != "" {
+		t.Fatalf("unexpected overridden opts: %+v", overrideMod.gotOpts)
+	}
+	_ = hOverride.Stop(t.Context())
+}
+
+type optionsOverrideMod struct {
+	opts    kcache.Options
+	gotOpts kcache.Options
+}
+
+func (*optionsOverrideMod) ModuleMetadata() module.Metadata {
+	return module.Metadata{Name: "opts-override", Version: "0.1.0"}
+}
+
+func (m *optionsOverrideMod) Configure(b module.RootBuilder) error {
+	return di.ReplaceCacheOptions(b, &m.opts, "explicit test override")
+}
+
+func (m *optionsOverrideMod) Start(ctx context.Context, rt module.Runtime) error {
+	opts, err := di.ResolveCacheOptions(ctx, rt.Services())
+	if err != nil {
+		return err
+	}
+	m.gotOpts = opts
+	return nil
 }

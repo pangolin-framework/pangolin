@@ -91,5 +91,80 @@ func TestCacheDIProvidersAndReplacement(t *testing.T) {
 	if err := di.ReplaceCacheOptions(nil, nil, "r"); err == nil {
 		t.Fatal("nil builder ReplaceCacheOptions")
 	}
+
+	// #4: Partial struct literal (&Options{MemoryCapacity: 500}) keeps default "pg" prefix,
+	// whereas valid DefaultOptions() with explicit KeyPrefix: "" preserves empty prefix.
+	regPartial, err := di.NewRegistry(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := di.ProvideClock(regPartial, fakeClk); err != nil {
+		t.Fatal(err)
+	}
+	partial := kcache.Options{MemoryCapacity: 500}
+	if err := di.ProvideCache(regPartial, nil, &partial); err != nil {
+		t.Fatal(err)
+	}
+	cPartial, err := regPartial.Seal(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := cPartial.Close(t.Context()); cerr != nil {
+			t.Errorf("close cPartial: %v", cerr)
+		}
+	}()
+	sPartial, err := di.ResolveCache(t.Context(), cPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sPartial.Set(t.Context(), k, []byte("prefixed"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	memPartial, ok := sPartial.(*kcache.Memory)
+	if !ok {
+		t.Fatalf("expected *kcache.Memory for partial options, got %T", sPartial)
+	}
+	if _, hit, gerr := memPartial.Get(t.Context(), k); gerr != nil || !hit {
+		t.Fatalf("expected hit with default 'pg' prefix before clearing: hit=%v err=%v", hit, gerr)
+	}
+	memPartial.SetKeyPrefix("")
+	if _, hit, gerr := memPartial.Get(t.Context(), k); gerr != nil || hit {
+		t.Fatalf("partial Options{MemoryCapacity: 500} must preserve default 'pg' key prefix: hit=%v err=%v", hit, gerr)
+	}
+
+	regEmpty, err := di.NewRegistry(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := di.ProvideClock(regEmpty, fakeClk); err != nil {
+		t.Fatal(err)
+	}
+	emptyPref := kcache.DefaultOptions()
+	emptyPref.KeyPrefix = ""
+	if err := di.ProvideCache(regEmpty, nil, &emptyPref); err != nil {
+		t.Fatal(err)
+	}
+	cEmpty, err := regEmpty.Seal(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := cEmpty.Close(t.Context()); cerr != nil {
+			t.Errorf("close cEmpty: %v", cerr)
+		}
+	}()
+	sEmpty, err := di.ResolveCache(t.Context(), cEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sEmpty.Set(t.Context(), k, []byte("unprefixed"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	memEmpty := sEmpty.(*kcache.Memory)
+	memEmpty.SetKeyPrefix("pg")
+	if _, hit, gerr := memEmpty.Get(t.Context(), k); gerr != nil || hit {
+		t.Fatalf("valid DefaultOptions() with explicit KeyPrefix=\"\" must NOT force 'pg' prefix: hit=%v err=%v", hit, gerr)
+	}
 	_ = context.Background()
 }

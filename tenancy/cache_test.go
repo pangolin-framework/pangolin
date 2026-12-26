@@ -175,3 +175,73 @@ func TestCachedAuthoritySlowReaderBarrier(t *testing.T) {
 		t.Fatalf("slow reader poisoned cache with %q, want rev-fresh", nextRev)
 	}
 }
+
+type memRevTestRes struct{}
+type memRevTestTx struct{}
+
+func (memRevTestRes) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	return ctx, memRevTestTx{}, nil
+}
+func (memRevTestTx) Commit(context.Context) error   { return nil }
+func (memRevTestTx) Rollback(context.Context) error { return nil }
+
+func TestCachedAuthorityReadWriteAdmitBypassesRequestMemo(t *testing.T) {
+	clk := clock.NewSentinelFake()
+	var revoked atomic.Bool
+	inner := &dynamicTenancyAuth{fn: func() (string, error) {
+		if revoked.Load() {
+			return "", scope.ErrDenied
+		}
+		return "rev-1", nil
+	}}
+	auth, err := tenancy.NewCachedAuthority(inner, kcache.Nop(), tenancy.WithAuthorityClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1", true
+	}
+	tr, err := tenancy.NewResolver(idFn, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := scope.NewRegistry(tenancy.Identity, tenancy.Provider{
+		Authority:  auth,
+		Permission: func(context.Context, scope.ScopeBinding, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(memRevTestRes{}, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := kcache.WithRequestMemo(t.Context())
+	tCtx, err := tr.Resolve(reqCtx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := reg.Bind(tCtx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked.Store(true)
+	err = mgr.Within(bound, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error {
+		t.Fatal("ReadWrite callback must NOT run after concurrent revocation")
+		return nil
+	})
+	if !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("expected ReadWrite Admit to bypass RequestMemo and return ErrDenied, got %v", err)
+	}
+}
+
+type dynamicTenancyAuth struct{ fn func() (string, error) }
+
+func (d *dynamicTenancyAuth) Check(context.Context, scope.PrincipalRef, string) (string, error) {
+	return d.fn()
+}

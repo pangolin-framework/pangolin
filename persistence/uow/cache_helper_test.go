@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/internal/savepoint"
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -467,5 +468,114 @@ func TestManagedFIFONextAndRollbackStatusHelpers(t *testing.T) {
 		return nil
 	}); !errors.Is(err, uow.ErrRollbackOnly) && !errors.Is(err, limitErr) {
 		t.Fatalf("expected rollback error from Within, got %v", err)
+	}
+}
+
+type spCacheResource struct {
+	exec func(context.Context, string) error
+}
+
+func (r spCacheResource) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.Context, uow.Transaction, error) {
+	ctx = savepoint.With(ctx, savepoint.Control{
+		Execute:   r.exec,
+		Duplicate: func(error) bool { return false },
+	})
+	return ctx, cacheTestTx{}, nil
+}
+
+func TestCacheInvalidateAfterCommitNestedSavepoints(t *testing.T) {
+	mgr, err := uow.NewManager(spCacheResource{
+		exec: func(context.Context, string) error { return nil },
+	}, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.ReadCommitted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: identity.PrincipalUser, ID: "u1"}, "t1", true
+	}
+	reg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(t.Context(), scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := kcache.NewMemory(32, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := kcache.NewKey("test", "t1", "sp", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prime := func() {
+		if serr := mem.Set(ctx, key, []byte("warm"), time.Minute); serr != nil {
+			t.Fatal(serr)
+		}
+	}
+
+	// 1. Nested rollback + outer commit -> NO invalidation.
+	prime()
+	nestedAbort := errors.New("nested abort")
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(outer context.Context) error {
+		nerr := mgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested, Transaction: uow.Transactional}, func(inner context.Context) error {
+			if ierr := uow.CacheInvalidateAfterCommit(inner, mem, key); ierr != nil {
+				return ierr
+			}
+			return nestedAbort
+		})
+		if !errors.Is(nerr, uow.ErrNestedRolledBack) {
+			t.Fatalf("expected ErrNestedRolledBack, got %v", nerr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("outer commit failed: %v", err)
+	}
+	if _, hit, err := mem.Get(ctx, key); err != nil || !hit {
+		t.Fatalf("nested rollback + outer commit must NOT invalidate key: hit=%v err=%v", hit, err)
+	}
+
+	// 2. Nested release + outer rollback -> NO invalidation.
+	prime()
+	outerAbort := errors.New("outer abort")
+	err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(outer context.Context) error {
+		if nerr := mgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested, Transaction: uow.Transactional}, func(inner context.Context) error {
+			return uow.CacheInvalidateAfterCommit(inner, mem, key)
+		}); nerr != nil {
+			return nerr
+		}
+		return outerAbort
+	})
+	if !errors.Is(err, outerAbort) {
+		t.Fatalf("expected outerAbort, got %v", err)
+	}
+	if _, hit, err := mem.Get(ctx, key); err != nil || !hit {
+		t.Fatalf("nested release + outer rollback must NOT invalidate key: hit=%v err=%v", hit, err)
+	}
+
+	// 3. Nested release + outer commit -> invalidates ONLY after outer commit.
+	prime()
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(outer context.Context) error {
+		if nerr := mgr.Within(outer, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested, Transaction: uow.Transactional}, func(inner context.Context) error {
+			return uow.CacheInvalidateAfterCommit(inner, mem, key)
+		}); nerr != nil {
+			return nerr
+		}
+		if _, hit, gerr := mem.Get(ctx, key); gerr != nil || !hit {
+			t.Fatalf("key must remain warm after nested release before outer commit: hit=%v err=%v", hit, gerr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("outer commit failed: %v", err)
+	}
+	if _, hit, err := mem.Get(ctx, key); err != nil || hit {
+		t.Fatalf("nested release + outer commit MUST invalidate key after outer commit: hit=%v err=%v", hit, err)
 	}
 }

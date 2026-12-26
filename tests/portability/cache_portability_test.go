@@ -3,13 +3,19 @@ package portability_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/domain"
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/apikey"
+	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	tm "github.com/pangolin-framework/pangolin/modules/tenantmanagement"
+	tmdb "github.com/pangolin-framework/pangolin/modules/tenantmanagement/database"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -21,11 +27,13 @@ import (
 	i18ndb "github.com/pangolin-framework/pangolin/platform/i18n/database"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
+	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
 )
 
@@ -263,6 +271,128 @@ func runCachePortabilityChecks(
 	if err := router.RemoveTenantDatabase(ctx, target.TenantID); err != nil {
 		t.Fatalf("[%s] RemoveTenantDatabase: %v", h.Name, err)
 	}
+
+	// 5. modules/apikey/database Touch throttle + immediate Revoke invalidation.
+	akStore, err := apikeydb.NewStore(h.AdminDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] apikeydb.NewStore: %v", h.Name, err)
+	}
+	akSvc, err := apikey.NewService(apikey.Config{
+		Store:                 akStore,
+		Clock:                 clk,
+		DefaultMode:           apikey.AuthorityModeIndependentService,
+		Cache:                 sharedCache,
+		CacheTTL:              time.Minute,
+		LastUsedTouchInterval: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("[%s] apikey.NewService: %v", h.Name, err)
+	}
+	var issued apikey.IssuedKey
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var cerr error
+		issued, cerr = akSvc.Create(txCtx, cachePortAllowAll{}, apikey.CreateRequest{
+			Name:        "cache-port-ak",
+			Permissions: []string{"cacheport.doc.read"},
+		})
+		return cerr
+	}); err != nil {
+		t.Fatalf("[%s] apikey Create: %v", h.Name, err)
+	}
+	cred := secid.Credential{Kind: secid.APIKeyKind, Value: issued.Secret}
+	if _, err := akSvc.Verify(ctx, cred); err != nil {
+		t.Fatalf("[%s] apikey first Verify: %v", h.Name, err)
+	}
+	firstKey, err := akStore.Get(ctx, target, issued.Key.ID)
+	if err != nil || firstKey.LastUsedAt == nil {
+		t.Fatalf("[%s] apikey expected LastUsedAt set after first Verify: %+v err=%v", h.Name, firstKey, err)
+	}
+	firstTouch := *firstKey.LastUsedAt
+	clk.Advance(10 * time.Second)
+	if _, err := akSvc.Verify(ctx, cred); err != nil {
+		t.Fatalf("[%s] apikey second Verify (throttled): %v", h.Name, err)
+	}
+	secondKey, err := akStore.Get(ctx, target, issued.Key.ID)
+	if err != nil || secondKey.LastUsedAt == nil || !secondKey.LastUsedAt.Equal(firstTouch) {
+		t.Fatalf("[%s] apikey TouchLastUsed should be throttled inside 30s: %v -> %v err=%v", h.Name, firstTouch, secondKey.LastUsedAt, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return akSvc.Revoke(txCtx, cachePortAllowAll{}, issued.Key.ID)
+	}); err != nil {
+		t.Fatalf("[%s] apikey Revoke: %v", h.Name, err)
+	}
+	if _, err := akSvc.Verify(ctx, cred); err == nil {
+		t.Fatalf("[%s] revoked apikey must fail Verify immediately", h.Name)
+	}
+
+	// 6. modules/tenantmanagement/database DSNCiphertext hit/miss parity + Suspend invalidation.
+	if _, err := kr.EnsureActive(ctx, tm.PurposeTenantDSN, keyring.AlgAES256GCM); err != nil {
+		t.Fatalf("[%s] kr.EnsureActive(PurposeTenantDSN): %v", h.Name, err)
+	}
+	tmStore, err := tmdb.NewStore(h.AdminDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] tmdb.NewStore: %v", h.Name, err)
+	}
+	tmNodeA, err := tm.NewService(tmStore, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache), tm.WithKeyRing(kr))
+	if err != nil {
+		t.Fatalf("[%s] tmNodeA: %v", h.Name, err)
+	}
+	tmNodeB, err := tm.NewService(tmStore, func(context.Context) bool { return true }, tm.WithClock(clk), tm.WithCache(sharedCache), tm.WithKeyRing(kr))
+	if err != nil {
+		t.Fatalf("[%s] tmNodeB: %v", h.Name, err)
+	}
+	const tmID = "t-cache-port-dsn"
+	const tmName = "CachePortCorp"
+	const tmNorm = "cacheportcorp"
+	var tmCreated tm.Tenant
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		var cerr error
+		tmCreated, cerr = tmNodeA.Create(txCtx, tmID, tmName, "postgres://secret@db/cacheportcorp", domain.ExtraProperties{})
+		return cerr
+	}); err != nil {
+		t.Fatalf("[%s] tmNodeA.Create: %v", h.Name, err)
+	}
+	tmMiss, found, err := tmNodeB.FindByIDOrName(ctx, tmNorm)
+	if err != nil || !found || tmMiss.DSNCiphertext == "" || tmMiss.DSNCiphertext != tmCreated.DSNCiphertext {
+		t.Fatalf("[%s] tm miss DSNCiphertext mismatch: found=%v err=%v", h.Name, found, err)
+	}
+	tmHit, found, err := tmNodeB.FindByIDOrName(ctx, tmNorm)
+	if err != nil || !found || tmHit.DSNCiphertext != tmCreated.DSNCiphertext {
+		t.Fatalf("[%s] tm hit DSNCiphertext mismatch: found=%v err=%v", h.Name, found, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		return tmNodeA.Suspend(txCtx, tmID, 1)
+	}); err != nil {
+		t.Fatalf("[%s] tmNodeA.Suspend: %v", h.Name, err)
+	}
+	if _, err := tmNodeB.CheckActive(ctx, tmNorm); err == nil {
+		t.Fatalf("[%s] tmNodeB must reject suspended tenant immediately", h.Name)
+	}
+
+	// 7. tenancy/database CachedAuthority + InvalidateTenantMembership.
+	tenantAuth := tenancydb.Authority{DB: h.AuthorityDB, Dialect: dialect}
+	cachedAuth, err := tenancy.NewCachedAuthority(tenantAuth, sharedCache, tenancy.WithAuthorityClock(clk))
+	if err != nil {
+		t.Fatalf("[%s] tenancy.NewCachedAuthority: %v", h.Name, err)
+	}
+	var rev1, rev2 string
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly, Transaction: uow.Transactional}, func(roCtx context.Context) error {
+		var cerr error
+		rev1, cerr = cachedAuth.Check(roCtx, alice, target.TenantID)
+		return cerr
+	}); err != nil || rev1 == "" {
+		t.Fatalf("[%s] cachedAuth.Check first: rev=%q err=%v", h.Name, rev1, err)
+	}
+	if err := tenancy.InvalidateTenantMembership(ctx, sharedCache, target.TenantID, alice); err != nil {
+		t.Fatalf("[%s] InvalidateTenantMembership: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly, Transaction: uow.Transactional}, func(roCtx context.Context) error {
+		var cerr error
+		rev2, cerr = cachedAuth.Check(roCtx, alice, target.TenantID)
+		return cerr
+	}); err != nil || rev2 != rev1 {
+		t.Fatalf("[%s] cachedAuth.Check after invalidation: rev1=%q rev2=%q err=%v", h.Name, rev1, rev2, err)
+	}
 }
 
 func TestCachePortabilitySQLite(t *testing.T) {
@@ -279,12 +409,14 @@ func TestCachePortabilitySQLite(t *testing.T) {
 	}()
 	dialect := res.Dialect()
 	sources := migration.JoinFS(map[string]fs.FS{
-		"tenant":      tenancydb.MigrationsFor(dialect.Engine),
-		"permissions": policydb.MigrationsFor(dialect.Engine),
-		"settings":    settingsdb.MigrationsFor(dialect.Engine),
-		"i18n":        i18ndb.MigrationsFor(dialect.Engine),
-		"keyring":     keyringdb.MigrationsFor(dialect.Engine),
-		"tenantdb":    tdbstore.MigrationsFor(dialect.Engine),
+		"tenant":           tenancydb.MigrationsFor(dialect.Engine),
+		"permissions":      policydb.MigrationsFor(dialect.Engine),
+		"settings":         settingsdb.MigrationsFor(dialect.Engine),
+		"i18n":             i18ndb.MigrationsFor(dialect.Engine),
+		"keyring":          keyringdb.MigrationsFor(dialect.Engine),
+		"tenantdb":         tdbstore.MigrationsFor(dialect.Engine),
+		"apikey":           apikeydb.MigrationsFor(dialect.Engine),
+		"tenantmanagement": tmdb.MigrationsFor(dialect.Engine),
 	})
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
@@ -293,12 +425,19 @@ func TestCachePortabilitySQLite(t *testing.T) {
 		{Module: "i18n", DependsOn: []string{"tenant"}, Directory: "i18n"},
 		{Module: "keyring", DependsOn: []string{"tenant"}, Directory: "keyring"},
 		{Module: "tenantdb", DependsOn: []string{"tenant"}, Directory: "tenantdb"},
+		{Module: "apikey", DependsOn: []string{"tenant"}, Directory: "apikey"},
+		{Module: "tenantmanagement", DependsOn: []string{"tenant"}, Directory: "tenantmanagement"},
 	}
 	runner, err := migration.New(res.Pool(), dialect, sources, 4960012, 5000000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := runner.Apply(ctx, mods); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := res.Pool().ExecContext(ctx,
+		fmt.Sprintf("INSERT INTO %s(tenant_id, principal_kind, principal_id, state, revision) VALUES('cache-port-t1', 'user', 'alice', 'active', 1)",
+			dialect.Table("pangolin_security", "tenant_memberships"))); err != nil {
 		t.Fatal(err)
 	}
 	mgr, err := uow.NewManager(res, uow.DefaultOptions{

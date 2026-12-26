@@ -521,14 +521,26 @@ func TestHierarchyAncestorSeqlockCrossTenantAndAdmitOptIn(t *testing.T) {
 		t.Fatalf("cross-tenant Parents must fail with ErrDenied, got %v", err)
 	}
 
-	// 4. Ancestor suspend seqlock barrier: prime team hint, pause team LoadNode while parent group is suspended.
+	// 4. Ancestor suspend seqlock barrier (warm hint path): prime team snapshot (populating
+	// hierarchyVerKey + hierarchyAncHintKey), then delete ONLY child hierarchyVerKey directly
+	// so hanc stays warm while the slow reader pauses inside LoadNode.
 	if _, err := reg.Bind(aliceBase, teamRef); err != nil {
 		t.Fatal(err)
 	}
-	if err := teamProvDefault.InvalidateNode(aliceBase, teamRef); err != nil {
+	tvk, err := kcache.NewKey("scope", "t-alpha", "ver", "corp.team", "tm-seq")
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Restore hint via one clean Bind after invalidation, then pause on fresh load.
+	if err := mem.Delete(t.Context(), tvk); err != nil {
+		t.Fatal(err)
+	}
+	thk, err := kcache.NewKey("scope", "t-alpha", "hanc", "corp.team", "tm-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := mem.Get(t.Context(), thk); err != nil || !hit {
+		t.Fatalf("expected hanc hint to remain warm for seqlock barrier test: hit=%v err=%v", hit, err)
+	}
 	pause.Store(true)
 	errCh := make(chan error, 1)
 	go func() {
@@ -548,5 +560,52 @@ func TestHierarchyAncestorSeqlockCrossTenantAndAdmitOptIn(t *testing.T) {
 	}
 	if _, err := reg.Bind(aliceBase, teamRef); err == nil {
 		t.Fatal("slow reader poisoned child team snapshot after ancestor suspend")
+	}
+
+	// 5. ReadWrite UOW admission bypasses warm request memo even with AllowCrossRequestAdmitCache=true.
+	if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, serr := store.SetState(txCtx, groupRef, "active")
+		return serr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	memoRB, err := scope.NewRegistryBuilder(func(ctx context.Context) (scope.PrincipalRef, string, bool) {
+		return secid.Identity(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := memoRB.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: func(ctx context.Context) (scope.PrincipalRef, string, bool) { return secid.Identity(ctx) }}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := memoRB.RegisterKind(scope.KindRegistration{Kind: "corp.group", Provider: groupProv, Parents: []scope.ParentEdge{{ParentKind: "tenant", Mode: scope.GovernanceOnly, Optional: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := memoRB.RegisterKind(scope.KindRegistration{Kind: "corp.team", Provider: teamProvOptIn, Parents: []scope.ParentEdge{{ParentKind: "corp.group", Mode: scope.InheritPermissions, Optional: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	memoReg, err := memoRB.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupProv.SetRegistry(memoReg)
+	teamProvOptIn.SetRegistry(memoReg)
+	memoBase := kcache.WithRequestMemo(aliceBase)
+	teamCtx, err := memoReg.Bind(memoBase, teamRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Within(tenantCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		_, serr := store.SetState(txCtx, groupRef, "suspended")
+		return serr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rwErr := mgr.Within(teamCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error {
+		t.Fatal("ReadWrite UOW must NOT admit team scope after ancestor group suspend")
+		return nil
+	})
+	if rwErr == nil {
+		t.Fatal("expected ReadWrite UOW admission rejection despite warm request memo")
 	}
 }

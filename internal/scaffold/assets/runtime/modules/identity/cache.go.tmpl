@@ -136,6 +136,14 @@ func (s *Service) identityEpochTTL() time.Duration {
 	return 5 * time.Minute
 }
 
+func (s *Service) identityNegCacheTTL() time.Duration {
+	const maxNeg = 5 * time.Second
+	if s.cfg.CacheTTL > 0 && s.cfg.CacheTTL < maxNeg {
+		return s.cfg.CacheTTL
+	}
+	return maxNeg
+}
+
 func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID string) (Account, error) {
 	if !s.cacheActive() {
 		return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
@@ -146,7 +154,7 @@ func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID stri
 	}
 	entry, err := uow.CacheReadStamped(ctx, s.cfg.Cache, vk, func(ver string) (kcache.Key, error) {
 		return kcache.NewKey("identity", tenantID, "acc", accountID, ver)
-	}, s.cfg.CacheTTL, s.cfg.CacheTTL, func(lctx context.Context) (kcache.Entry[accountAuthSnapshot], error) {
+	}, s.cfg.CacheTTL, s.identityNegCacheTTL(), func(lctx context.Context) (kcache.Entry[accountAuthSnapshot], error) {
 		acc, gerr := s.cfg.Store.GetAccount(lctx, tenantID, accountID)
 		if errors.Is(gerr, ErrNotFound) {
 			return kcache.Entry[accountAuthSnapshot]{Found: false}, nil
@@ -214,7 +222,7 @@ func (s *Service) readSessionStamped(
 
 	sess, lerr := load(ctx)
 	if errors.Is(lerr, ErrNotFound) {
-		_ = typed.Set(ctx, dk, kcache.Entry[sessionAuthSnapshot]{Found: false}, s.cfg.CacheTTL)
+		_ = typed.Set(ctx, dk, kcache.Entry[sessionAuthSnapshot]{Found: false}, s.identityNegCacheTTL())
 		return Session{}, ErrNotFound
 	}
 	if lerr != nil {

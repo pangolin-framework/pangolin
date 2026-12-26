@@ -346,13 +346,26 @@ func TestOrganizationParentSuspendSeqlockCrossTenantAndAdmitOptIn(t *testing.T) 
 		t.Fatalf("cross-tenant Parents must fail with ErrDenied, got %v", err)
 	}
 
-	// 4. Parent-enterprise suspend seqlock barrier: prime parent hint, pause after read-tx commit while parent suspends.
+	// 4. Parent-enterprise suspend seqlock barrier (warm hint path):
+	// prime org snapshot (populating orgNodeVerKey + orgParentHintKey), then delete ONLY
+	// child orgNodeVerKey directly so orgphint stays warm while the slow reader pauses.
 	f.store.options.AllowCrossRequestAdmitCache = false
 	if _, err := f.store.snapshot(ctx, alice, org.Ref); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.store.InvalidateScopeCache(ctx, org.Ref); err != nil {
+	nvk, err := orgNodeVerKey(org.Ref)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := mem.Delete(ctx, nvk); err != nil {
+		t.Fatal(err)
+	}
+	hk, err := orgParentHintKey(org.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := mem.Get(ctx, hk); err != nil || !hit {
+		t.Fatalf("expected orgphint to remain warm for seqlock barrier test: hit=%v err=%v", hit, err)
 	}
 	origAuth := f.store.authority
 	bar := &barrierOrgAuthBackend{
@@ -379,5 +392,70 @@ func TestOrganizationParentSuspendSeqlockCrossTenantAndAdmitOptIn(t *testing.T) 
 	}
 	if _, err := f.store.snapshot(ctx, alice, org.Ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("slow reader poisoned child org snapshot after parent Suspend: got %v", err)
+	}
+}
+
+func TestOrganizationReadWriteAdmitBypassesRequestMemo(t *testing.T) {
+	f := newSQLiteOrgFixture(t, "org-rw-memo")
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	mem, err := kcache.NewMemory(128, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.options.Cache = mem
+	f.store.options.CacheTTL = time.Minute
+	f.store.options.AllowCrossRequestAdmitCache = true
+
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	f.seedTenantMember(alice)
+	tenantCtx := f.tenantCtx(alice)
+	ent, err := f.store.CreateEnterprise(tenantCtx, contracts.CreateEnterprise{
+		TenantID:       f.tenant,
+		Slug:           "ent-rw",
+		IdempotencyKey: "create-ent-rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := f.store.CreateOrganization(tenantCtx, contracts.CreateOrganization{
+		TenantID:       f.tenant,
+		Slug:           "org-rw",
+		EnterpriseID:   &ent.Ref.ID,
+		IdempotencyKey: "create-org-rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm request memo AND distributed cache via Bind on org.Ref.
+	memoCtx := kcache.WithRequestMemo(tenantCtx)
+	orgCtx, err := f.registry.Bind(memoCtx, org.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk, err := orgSnapMemoKey(org.Ref, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := kcache.MemoGet[Snapshot](orgCtx, mk); !ok {
+		t.Fatal("expected orgSnapMemoKey warm after Bind")
+	}
+
+	// Suspend parent enterprise using a fresh context without memo.
+	if err := f.store.Suspend(tenantCtx, contracts.Command{
+		Target:          ent.Ref,
+		ExpectedVersion: ent.Version,
+		IdempotencyKey:  "susp-ent-rw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// ReadWrite UOW admission MUST bypass warm request memo and reject immediately.
+	err = f.mgr.Within(orgCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(context.Context) error {
+		t.Fatal("ReadWrite UOW must NOT admit org scope after parent enterprise Suspend")
+		return nil
+	})
+	if err == nil || (!errors.Is(err, scope.ErrDenied) && !errors.Is(err, ErrNotFound)) {
+		t.Fatalf("expected ReadWrite Admit rejection after parent Suspend despite warm memo, got %v", err)
 	}
 }

@@ -622,8 +622,13 @@ type RouterConfig struct {
 	// RouteNegativeTTL sets the TTL for negative shared-DB entries (default 10s).
 	RouteNegativeTTL time.Duration
 	// KeyRing optionally supplies the keyring used to verify envelope key
+	// KeyRing optionally overrides the keyring.KeyRing queried to enforce key
 	// revocation status on warm byEncHash pool hits (auto-detected from
-	// *keyring.AESGCMEncryptor when omitted).
+	// *keyring.AESGCMEncryptor when omitted). Custom wrappers around
+	// EnvelopeEncryptor must either forward KeyRing() keyring.KeyRing or set
+	// this field explicitly; attach keyring.WithCache on the manager so warm
+	// pool hits stay at zero database queries while still failing closed on
+	// key revocation.
 	KeyRing keyring.KeyRing
 }
 
