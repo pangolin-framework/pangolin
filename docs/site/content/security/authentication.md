@@ -156,6 +156,8 @@ panGOlin 在底層提供多步驟登入協定的狀態契約，並附帶完整�
 
 驗證成功後，下游可用 `identity.Identity(ctx)` 取得身分、用 `identity.Method(ctx)` 取得登入方式與 assurance；**原始 Token／Session 字串絕不會被存進 context**。
 
+> **執行期租戶策略（`platform/settings`）**：`modules/identity` 提供 `SettingDefinitions`／`SettingConverters`（含 `identity.access_ttl`、`identity.refresh_ttl`、`identity.session_ttl`、`identity.idle_timeout`、`identity.session_touch_interval`、`identity.impersonation_ttl`、`identity.require_approval`，皆設定 `DisallowUserLayer: true`），`modules/apikey` 亦提供 `apikeys.last_used_touch_interval`；兩者皆透過 `settings.Service.ResolveTenant` 動態生效（`identity` 優先序為 `Config < Settings < TTLResolver`，設定源異常或毀損 JSON 於簽發／驗證／註冊／模擬登入皆 fail-closed）。
+
 ## 下一步
 
 確認了「你是誰」之後，立刻前往 **[多租戶與資料隔離](multi-tenancy.md)**，學習如何核對當前租戶資格並安裝不可偽造的 `ScopeRef`。

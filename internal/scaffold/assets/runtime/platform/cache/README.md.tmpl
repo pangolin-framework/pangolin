@@ -12,4 +12,4 @@ NewMemory 可另注入一個 Publisher。Delete 先移除本機值，再發布�
 
 ## 橋接 `kernel/cache.Store`（v0.11.0-dev）
 
-`NewScoped(store, application, version)` 將 Host DI 注入的統一 `kernel/cache.Store`（例如預設單機 `Memory` 或 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，讓既有 Scoped Cache 呼叫端與底層分散式快取共享同一後端。`AuthorityRevision` 先以 SHA-256 摘要避免大型 HMAC 膨脹外部鍵長；`Private: true` 資源的冷讀取（`Get`／`GetMany` miss）維持零寫入，僅於寫入路徑透過 `LoadEpoch` 初始化資源層 `pver` 版本鍵，並採動態 TTL `max(dataTTL*2, 24h)`（含溢位保護）實現 O(1) 全變體失效。
+`NewScoped(store, application, version, opts...)` 將 Host DI 注入的統一 `kernel/cache.Store`（例如預設單機 `Memory` 或 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，讓既有 Scoped Cache 呼叫端與底層分散式快取共享同一後端。`AuthorityRevision` 先以 SHA-256 摘要避免大型 HMAC 膨脹外部鍵長；`Private: true` 資源的冷讀取（`Get`／`GetMany` miss）維持零寫入，僅於寫入路徑透過 `LoadEpoch` 初始化資源層 `pver` 版本鍵，並採動態 TTL `max(dataTTL*2, floor)`（預設 `24h`，可由 `WithMinPrivateVersionTTL` 覆寫，含溢位保護）實現 O(1) 全變體失效。

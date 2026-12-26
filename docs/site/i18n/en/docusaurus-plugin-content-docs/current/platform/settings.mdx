@@ -237,6 +237,7 @@ func setupProductionSettings(
 
 - **`Resolve(ctx, key)`** is for **backend business code**: it decrypts `Encrypted: true` secrets and returns the final effective value. Never serialize raw `Resolve` output directly to an admin UI.
 - **`Inspect(ctx, key)`** is for **admin dashboards**: it masks every encrypted value as `"[REDACTED]"` and returns `Locked`, `EffectiveLayer`, and the complete `Chain` array (`Defined`, `Value`, `Active`, `Locked` for every layer from `User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default`) so admins see at a glance why a setting is locked or which layer overrides it.
+- **`ResolveTenant(ctx, tenantID, key)`** is for authentication and verification paths where `scope.Current(ctx)` is not yet bound (such as `apikeys.last_used_touch_interval` in `modules/apikey` and the 7 `identity.*` policies in `modules/identity`): it strictly requires `DisallowUserLayer: true`, walks Tenant/Global/Config/Default layers according to `Inherit`, honors locks and encryption, and caches under a fixed system marker when `WithDistributedCache` (plus optional `WithDistributedCacheEpochTTL`) is enabled for zero DB reads and O(1) epoch invalidation.
 - **Cross-Node Instant Reload**: When your message broker delivers a remote setting change, call `svc.HandleChange(ctx, change)` or `svc.Reload(ctx)` to evict local caches and invoke all `OnReload` listeners immediately.
 
 ## Next Steps

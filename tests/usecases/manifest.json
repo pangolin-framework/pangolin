@@ -1626,7 +1626,12 @@
     "id": "UC-SET-01",
     "priority": "P0",
     "test": "tests/usecases/platform/settings.TestUC_SET_01_LayeredPrecedenceResolveAndInspect",
-    "subtests": ["happy-precedence-default-config-global-tenant-user-and-inspect", "negative-undefined-setting-key-rejected", "boundary-delete-user-layer-falls-back-to-tenant"],
+    "subtests": [
+      "happy-precedence-default-config-global-tenant-user-and-inspect",
+      "negative-undefined-setting-key-rejected",
+      "boundary-delete-user-layer-falls-back-to-tenant",
+      "happy-resolve-tenant-without-scope-binding-enforces-disallow-user-layer"
+    ],
     "engines": ["sqlite", "postgres", "mysql"],
     "status": "catalogued",
     "spec": ["A65", "A80"],
@@ -1856,7 +1861,12 @@
     "id": "UC-ACC-02",
     "priority": "P0",
     "test": "tests/usecases/modules/identity.TestUC_ACC_02_PasswordLoginAndNonEnumeratingGenericError",
-    "subtests": ["happy-valid-password-issues-short-jwt-and-refresh-token", "negative-wrong-password-and-unknown-user-return-identical-generic-error", "boundary-cross-tenant-login-cannot-authenticate-alpha-account"],
+    "subtests": [
+      "happy-valid-password-issues-short-jwt-and-refresh-token",
+      "negative-wrong-password-and-unknown-user-return-identical-generic-error",
+      "boundary-cross-tenant-login-cannot-authenticate-alpha-account",
+      "happy-runtime-tenant-policies-via-settings-and-fail-closed-on-outage"
+    ],
     "engines": ["sqlite"],
     "status": "catalogued",
     "spec": [],
@@ -1956,7 +1966,12 @@
     "id": "UC-AK-04",
     "priority": "P0",
     "test": "tests/usecases/modules/apikey.TestUC_AK_04_RotationGracePeriodInstantRevocationAndExpiry",
-    "subtests": ["happy-old-key-valid-during-grace-then-rejected-after-grace", "negative-revoke-takes-effect-immediately-and-fires-hook", "boundary-expired-key-returns-ErrUnauthenticated"],
+    "subtests": [
+      "happy-old-key-valid-during-grace-then-rejected-after-grace",
+      "negative-revoke-takes-effect-immediately-and-fires-hook",
+      "boundary-expired-key-returns-ErrUnauthenticated",
+      "happy-runtime-last-used-touch-interval-via-settings"
+    ],
     "engines": ["sqlite"],
     "status": "catalogued",
     "spec": [],
@@ -4425,7 +4440,8 @@
     "subtests": [
       "happy-host-injects-memory-singleton-and-options",
       "negative-require-distributed-rejects-memory-and-nop",
-      "boundary-custom-distributed-backend-passes-startup-guard"
+      "boundary-custom-distributed-backend-passes-startup-guard",
+      "boundary-options-normalize-disable-prefix-and-reject-negatives"
     ],
     "engines": [],
     "status": "catalogued",

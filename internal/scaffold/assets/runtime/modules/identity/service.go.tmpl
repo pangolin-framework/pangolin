@@ -44,8 +44,17 @@ type Config struct {
 	SessionTouchInterval time.Duration
 	ImpersonationTTL     time.Duration
 	// TTLResolver optionally resolves dynamic token/session TTLs per tenant at
-	// issuance and verification time. Zero-value fields fall back to Config TTLs.
+	// issuance and verification time. Precedence (lowest to highest):
+	// Config static defaults < Config.Settings (runtime platform/settings) <
+	// non-zero TTLResolver fields.
 	TTLResolver func(ctx context.Context, tenantID string) TTLPolicy
+	// Settings optionally resolves runtime tenant/global identity policies via
+	// platform/settings (register identity.SettingDefinitions). Unregistered
+	// keys (settings.ErrInvalid) fall back to Config fields; store outages or
+	// corrupt values fail closed on issuance, verification, registration, and
+	// impersonation paths (only post-verification maybeTouchSession falls back
+	// with a warning log). *settings.Service satisfies this interface directly.
+	Settings TenantSettingsResolver
 	// Permissions optionally overrides the default permission codes checked by
 	// admin methods. Zero-value fields fall back to package defaults.
 	Permissions        *PermissionCodes
@@ -55,7 +64,13 @@ type Config struct {
 	// Account/Session authentication snapshots (default Nop).
 	Cache kcache.Store
 	// CacheTTL sets the TTL for cached identity snapshots (default 30s).
-	CacheTTL           time.Duration
+	CacheTTL time.Duration
+	// CacheEpochTTL optionally overrides the TTL for identity version-stamp
+	// epoch keys (0 defaults to max(CacheTTL*4, 5m); negative returns ErrInvalid).
+	CacheEpochTTL time.Duration
+	// NegativeCacheTTL optionally overrides the negative cache TTL for
+	// ErrNotFound lookups (0 defaults to min(CacheTTL, 5s); negative returns ErrInvalid).
+	NegativeCacheTTL   time.Duration
 	ImpersonationAudit func(ctx context.Context, actor, target scope.PrincipalRef, tenantID, reason string) error
 	// OnSessionRevoked is an optional hook (for example to disconnect live realtime sessions).
 	OnSessionRevoked func(ctx context.Context, tenantID, accountID, sessionID string)
@@ -150,6 +165,9 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.CacheTTL <= 0 {
 		cfg.CacheTTL = defaultIdentityCacheTTL
 	}
+	if cfg.CacheEpochTTL < 0 || cfg.NegativeCacheTTL < 0 {
+		return nil, fmt.Errorf("%w: cache epoch and negative TTLs must not be negative", ErrInvalid)
+	}
 	cfg.Clock = clock.Effective(cfg.Clock)
 	cfg.PasswordParams = cfg.PasswordParams.normalized()
 	dummyPW := "pangolin-dummy-timing-guard"
@@ -204,12 +222,28 @@ func (s *Service) permImpersonate() string {
 	return PermissionImpersonate
 }
 
-func (s *Service) effectiveTTL(ctx context.Context, tenantID string) TTLPolicy {
+func (s *Service) effectiveTTL(ctx context.Context, tenantID string) (TTLPolicy, error) {
+	accessTTL, err := s.resolveDurationSetting(ctx, tenantID, SettingKeyAccessTTL, false, s.cfg.AccessTTL)
+	if err != nil {
+		return TTLPolicy{}, err
+	}
+	refreshTTL, err := s.resolveDurationSetting(ctx, tenantID, SettingKeyRefreshTTL, false, s.cfg.RefreshTTL)
+	if err != nil {
+		return TTLPolicy{}, err
+	}
+	sessionTTL, err := s.resolveDurationSetting(ctx, tenantID, SettingKeySessionTTL, false, s.cfg.SessionTTL)
+	if err != nil {
+		return TTLPolicy{}, err
+	}
+	idleTimeout, err := s.resolveDurationSetting(ctx, tenantID, SettingKeyIdleTimeout, true, s.cfg.IdleTimeout)
+	if err != nil {
+		return TTLPolicy{}, err
+	}
 	p := TTLPolicy{
-		AccessTTL:   s.cfg.AccessTTL,
-		RefreshTTL:  s.cfg.RefreshTTL,
-		SessionTTL:  s.cfg.SessionTTL,
-		IdleTimeout: s.cfg.IdleTimeout,
+		AccessTTL:   accessTTL,
+		RefreshTTL:  refreshTTL,
+		SessionTTL:  sessionTTL,
+		IdleTimeout: idleTimeout,
 	}
 	if s.cfg.TTLResolver != nil {
 		dyn := s.cfg.TTLResolver(ctx, tenantID)
@@ -226,7 +260,20 @@ func (s *Service) effectiveTTL(ctx context.Context, tenantID string) TTLPolicy {
 			p.IdleTimeout = dyn.IdleTimeout
 		}
 	}
-	return p
+	return p, nil
+}
+
+func (s *Service) effectiveIdleTimeout(ctx context.Context, tenantID string) (time.Duration, error) {
+	idle, err := s.resolveDurationSetting(ctx, tenantID, SettingKeyIdleTimeout, true, s.cfg.IdleTimeout)
+	if err != nil {
+		return 0, err
+	}
+	if s.cfg.TTLResolver != nil {
+		if dyn := s.cfg.TTLResolver(ctx, tenantID); dyn.IdleTimeout > 0 {
+			idle = dyn.IdleTimeout
+		}
+	}
+	return idle, nil
 }
 
 // isSessionIdleExpired reports whether sess has reached or passed its exclusive
@@ -236,7 +283,8 @@ func (s *Service) isSessionIdleExpired(sess Session, now time.Time, idleTimeout 
 }
 
 func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.Time, tokenHash string) {
-	if !now.Before(sess.LastSeenAt.Add(s.cfg.SessionTouchInterval)) {
+	interval := s.resolveTouchIntervalBestEffort(ctx, sess.TenantID)
+	if !now.Before(sess.LastSeenAt.Add(interval)) {
 		if err := s.cfg.Store.TouchSession(ctx, sess.TenantID, sess.ID, now); err == nil {
 			if tokenHash == "" {
 				tokenHash = sess.TokenHash
@@ -251,10 +299,14 @@ func (s *Service) maybeTouchSession(ctx context.Context, sess Session, now time.
 	}
 }
 
-func (s *Service) resolveInitialState(override AccountState) (AccountState, error) {
+func (s *Service) resolveInitialState(ctx context.Context, tenantID string, override AccountState) (AccountState, error) {
 	switch override {
 	case "":
-		if s.cfg.RequireApproval {
+		requireApproval, err := s.resolveBoolSetting(ctx, tenantID, SettingKeyRequireApproval, s.cfg.RequireApproval)
+		if err != nil {
+			return "", err
+		}
+		if requireApproval {
 			return StatePending, nil
 		}
 		return StateActive, nil
@@ -313,8 +365,11 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	} else if claims.AccountRevision > 0 && acc.Revision != claims.AccountRevision {
 		return ErrSessionRevoked
 	}
-	ttl := s.effectiveTTL(ctx, claims.TenantID)
-	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
+	idleTimeout, err := s.effectiveIdleTimeout(ctx, claims.TenantID)
+	if err != nil {
+		return err
+	}
+	if s.isSessionIdleExpired(sess, now, idleTimeout) {
 		return ErrSessionRevoked
 	}
 	if err := ctx.Err(); err != nil {
@@ -384,8 +439,11 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if err != nil || sess.Revoked || sess.TenantID == "" || sess.AccountID == "" || !sess.ExpiresAt.After(now) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
-	ttl := s.effectiveTTL(ctx, sess.TenantID)
-	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
+	idleTimeout, err := s.effectiveIdleTimeout(ctx, sess.TenantID)
+	if err != nil {
+		return Session{}, Account{}, err
+	}
+	if s.isSessionIdleExpired(sess, now, idleTimeout) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
 	acc, err := s.getAccountCached(ctx, sess.TenantID, sess.AccountID)
@@ -450,7 +508,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (Account, e
 	if err != nil {
 		return Account{}, err
 	}
-	state, err := s.resolveInitialState(req.InitialState)
+	state, err := s.resolveInitialState(ctx, strings.TrimSpace(req.TenantID), req.InitialState)
 	if err != nil {
 		return Account{}, err
 	}
@@ -606,7 +664,10 @@ func (s *Service) verifyTOTP(ctx context.Context, acc Account, req MFARequest) (
 
 func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []string, mfaVerified bool, clientIP, userAgent string) (AuthTokens, error) {
 	now := s.now()
-	ttl := s.effectiveTTL(ctx, acc.TenantID)
+	ttl, err := s.effectiveTTL(ctx, acc.TenantID)
+	if err != nil {
+		return AuthTokens{}, err
+	}
 	sessID, err := generateID("ses")
 	if err != nil {
 		return AuthTokens{}, err
@@ -732,7 +793,10 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
 		return AuthTokens{}, ErrSessionRevoked
 	}
-	ttl := s.effectiveTTL(ctx, acc.TenantID)
+	ttl, err := s.effectiveTTL(ctx, acc.TenantID)
+	if err != nil {
+		return AuthTokens{}, err
+	}
 	if s.isSessionIdleExpired(sess, now, ttl.IdleTimeout) {
 		return AuthTokens{}, ErrSessionRevoked
 	}
@@ -1264,6 +1328,10 @@ func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targ
 	if err := s.cfg.ImpersonationAudit(ctx, b.Principal, targetRef, b.Ref.TenantID, reason); err != nil {
 		return "", errors.Join(secid.ErrImpersonationAuditFailed, err)
 	}
+	impTTL, err := s.resolveDurationSetting(ctx, target.TenantID, SettingKeyImpersonationTTL, false, s.cfg.ImpersonationTTL)
+	if err != nil {
+		return "", err
+	}
 	actor := b.Principal
 	now := s.now()
 	tok, err := s.jwt.Sign(ctx, authn.TokenClaims{
@@ -1273,7 +1341,7 @@ func (s *Service) Impersonate(ctx context.Context, authz policy.Authorizer, targ
 		Actor:           &actor,
 		AMR:             []string{"impersonated"},
 		IssuedAt:        now.Unix(),
-		ExpiresAt:       now.Add(s.cfg.ImpersonationTTL).Unix(),
+		ExpiresAt:       now.Add(impTTL).Unix(),
 	})
 	if err != nil {
 		return "", err
@@ -1308,7 +1376,7 @@ func (s *Service) CreateExternalAccountWithOptions(ctx context.Context, req Exte
 	if err != nil {
 		return Account{}, err
 	}
-	state, err := s.resolveInitialState(req.InitialState)
+	state, err := s.resolveInitialState(ctx, strings.TrimSpace(req.TenantID), req.InitialState)
 	if err != nil {
 		return Account{}, err
 	}

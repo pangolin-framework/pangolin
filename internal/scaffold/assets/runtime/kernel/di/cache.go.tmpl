@@ -32,10 +32,11 @@ func CacheOptionsProvider(opts *kcache.Options) Provider {
 		Factory: func(context.Context, Resolver) (any, Cleanup, error) {
 			eff := kcache.DefaultOptions()
 			if opts != nil {
-				eff = opts.Clone()
-			}
-			if err := eff.Validate(); err != nil {
-				return nil, nil, err
+				var err error
+				eff, err = opts.Normalize()
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 			return eff, nil, nil
 		},
@@ -67,15 +68,10 @@ func CacheProvider(store kcache.Store, opts *kcache.Options) Provider {
 			resolvedClk = clock.Effective(resolvedClk)
 			effOpts := kcache.DefaultOptions()
 			if opts != nil {
-				if opts.Validate() == nil {
-					effOpts = opts.Clone()
-				} else {
-					if opts.KeyPrefix != "" {
-						effOpts.KeyPrefix = opts.KeyPrefix
-					}
-					if opts.MemoryCapacity > 0 {
-						effOpts.MemoryCapacity = opts.MemoryCapacity
-					}
+				var err error
+				effOpts, err = opts.Normalize()
+				if err != nil {
+					return nil, nil, err
 				}
 			}
 			mem, err := kcache.NewMemoryWithOptions(effOpts, resolvedClk)

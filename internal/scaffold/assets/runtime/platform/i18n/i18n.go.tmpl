@@ -177,6 +177,8 @@ type Manager struct {
 	store       OverrideStore
 	cache       kcache.Store
 	cacheTTL    time.Duration
+	cacheOpts   []CachedOverrideStoreOption
+	cacheErr    error
 	clock       clock.Clock
 
 	mu            sync.RWMutex
@@ -197,12 +199,17 @@ func WithOverrideStore(store OverrideStore) ManagerOption {
 
 // WithCache attaches a shared kernel/cache.Store to cache DB override versions
 // and tenant timezones across requests and nodes.
-func WithCache(store kcache.Store, ttl time.Duration) ManagerOption {
+func WithCache(store kcache.Store, ttl time.Duration, opts ...CachedOverrideStoreOption) ManagerOption {
 	return func(m *Manager) {
 		m.cache = kcache.Effective(store)
+		if ttl < 0 {
+			m.cacheErr = fmt.Errorf("%w: cache TTL must not be negative", ErrInvalid)
+			return
+		}
 		if ttl > 0 {
 			m.cacheTTL = ttl
 		}
+		m.cacheOpts = append([]CachedOverrideStoreOption(nil), opts...)
 	}
 }
 
@@ -262,6 +269,20 @@ func NewManager(overlay *vfs.Overlay, defaultLocale string, supportedLocales []s
 			opt(m)
 		}
 	}
+	if m.cacheErr != nil {
+		return nil, m.cacheErr
+	}
+	if len(m.cacheOpts) > 0 {
+		var probe CachedOverrideStore
+		for _, opt := range m.cacheOpts {
+			if opt == nil {
+				return nil, fmt.Errorf("%w: nil cache option", ErrInvalid)
+			}
+			if err := opt(&probe); err != nil {
+				return nil, err
+			}
+		}
+	}
 	m.clock = clock.Effective(m.clock)
 	if m.cache != nil && kcache.BackendOf(m.cache) != "nop" && m.store != nil {
 		if _, already := m.store.(*CachedOverrideStore); !already {
@@ -269,9 +290,12 @@ func NewManager(overlay *vfs.Overlay, defaultLocale string, supportedLocales []s
 			if m.cacheTTL > 0 {
 				copts = append(copts, WithOverrideCacheTTL(m.cacheTTL))
 			}
-			if wrapped, err := NewCachedOverrideStore(m.store, m.cache, copts...); err == nil {
-				m.store = wrapped
+			copts = append(copts, m.cacheOpts...)
+			wrapped, err := NewCachedOverrideStore(m.store, m.cache, copts...)
+			if err != nil {
+				return nil, err
 			}
+			m.store = wrapped
 		}
 	}
 

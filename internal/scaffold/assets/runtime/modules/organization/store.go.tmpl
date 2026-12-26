@@ -96,6 +96,12 @@ type StoreOptions struct {
 	Cache kcache.Store
 	// CacheTTL sets the TTL for cached scope entries (default 30s).
 	CacheTTL time.Duration
+	// CacheEpochTTL optionally overrides the TTL for scope version-stamp epoch
+	// keys (0 defaults to max(CacheTTL*4, 5m); negative returns scope.ErrInvalid).
+	CacheEpochTTL time.Duration
+	// CacheCleanupTimeout sets the bounded timeout for detached confirmation
+	// reads on cold parent discovery (0 defaults to 1s; negative returns scope.ErrInvalid).
+	CacheCleanupTimeout time.Duration
 	// AllowCrossRequestAdmitCache opts Admit and CheckMembership into reading
 	// and populating the cross-request distributed cache. By default (false),
 	// Admit and CheckMembership allow per-request memoization only so new
@@ -137,6 +143,9 @@ func NewStore(o StoreOptions) (*Store, error) {
 	o.Cache = kcache.Effective(o.Cache)
 	if o.CacheTTL <= 0 {
 		o.CacheTTL = defaultScopeCacheTTL
+	}
+	if o.CacheEpochTTL < 0 || o.CacheCleanupTimeout < 0 {
+		return nil, scope.ErrInvalid
 	}
 	d := o.Dialect.Effective()
 	var auth authorityBackend

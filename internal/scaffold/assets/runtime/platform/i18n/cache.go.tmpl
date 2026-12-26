@@ -9,15 +9,20 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
 
-const defaultOverrideCacheTTL = 30 * time.Second
+const (
+	defaultOverrideCacheTTL       = 30 * time.Second
+	defaultOverrideNegativeTTL    = 5 * time.Second
+)
 
 // CachedOverrideStore wraps an OverrideStore to cache the global override
 // version and per-tenant IANA timezone entries using version-stamped keys in
 // a shared kernel/cache.Store.
 type CachedOverrideStore struct {
-	inner OverrideStore
-	store kcache.Store
-	ttl   time.Duration
+	inner    OverrideStore
+	store    kcache.Store
+	ttl      time.Duration
+	negTTL   time.Duration
+	epochTTL time.Duration
 }
 
 // CachedOverrideStoreOption customizes CachedOverrideStore.
@@ -33,6 +38,40 @@ func WithOverrideCacheTTL(d time.Duration) CachedOverrideStoreOption {
 		c.ttl = d
 		return nil
 	}
+}
+
+// WithOverrideNegativeCacheTTL sets the negative cache TTL for missing tenant
+// timezone lookups (default min(ttl, 5s)).
+func WithOverrideNegativeCacheTTL(d time.Duration) CachedOverrideStoreOption {
+	return func(c *CachedOverrideStore) error {
+		if d <= 0 {
+			return ErrInvalid
+		}
+		c.negTTL = d
+		return nil
+	}
+}
+
+// WithOverrideCacheEpochTTL overrides the TTL for i18n version-stamp epoch
+// keys (default max(ttl*4, 5m)).
+func WithOverrideCacheEpochTTL(d time.Duration) CachedOverrideStoreOption {
+	return func(c *CachedOverrideStore) error {
+		if d <= 0 {
+			return ErrInvalid
+		}
+		c.epochTTL = d
+		return nil
+	}
+}
+
+func (c *CachedOverrideStore) effectiveNegTTL() time.Duration {
+	if c.negTTL > 0 {
+		return c.negTTL
+	}
+	if c.ttl > 0 && c.ttl < defaultOverrideNegativeTTL {
+		return c.ttl
+	}
+	return defaultOverrideNegativeTTL
 }
 
 // NewCachedOverrideStore wraps inner with store.
@@ -80,7 +119,7 @@ func (c *CachedOverrideStore) Version(ctx context.Context) (int64, error) {
 			return kcache.Entry[int64]{}, gerr
 		}
 		return kcache.Entry[int64]{Found: true, Value: v}, nil
-	})
+	}, uow.WithEpochTTL(kcache.EffectiveEpochTTL(c.ttl, c.epochTTL)))
 	if err != nil {
 		return 0, err
 	}
@@ -122,13 +161,13 @@ func (c *CachedOverrideStore) GetTenantTimezone(ctx context.Context, tenantID st
 	}
 	entry, err := uow.CacheReadStamped(ctx, c.store, vk, func(ver string) (kcache.Key, error) {
 		return kcache.NewKey("i18n", tid, "tz", "iana", ver)
-	}, c.ttl, c.ttl, func(lctx context.Context) (kcache.Entry[string], error) {
+	}, c.ttl, c.effectiveNegTTL(), func(lctx context.Context) (kcache.Entry[string], error) {
 		tz, found, gerr := c.inner.GetTenantTimezone(lctx, tid)
 		if gerr != nil {
 			return kcache.Entry[string]{}, gerr
 		}
 		return kcache.Entry[string]{Found: found, Value: tz}, nil
-	})
+	}, uow.WithEpochTTL(kcache.EffectiveEpochTTL(c.ttl, c.epochTTL)))
 	if err != nil {
 		return "", false, err
 	}

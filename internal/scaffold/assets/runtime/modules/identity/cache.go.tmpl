@@ -130,13 +130,13 @@ func (s *Service) cacheActive() bool {
 }
 
 func (s *Service) identityEpochTTL() time.Duration {
-	if s.cfg.CacheTTL*4 > 5*time.Minute {
-		return s.cfg.CacheTTL * 4
-	}
-	return 5 * time.Minute
+	return kcache.EffectiveEpochTTL(s.cfg.CacheTTL, s.cfg.CacheEpochTTL)
 }
 
 func (s *Service) identityNegCacheTTL() time.Duration {
+	if s.cfg.NegativeCacheTTL > 0 {
+		return s.cfg.NegativeCacheTTL
+	}
 	const maxNeg = 5 * time.Second
 	if s.cfg.CacheTTL > 0 && s.cfg.CacheTTL < maxNeg {
 		return s.cfg.CacheTTL
@@ -163,7 +163,7 @@ func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID stri
 			return kcache.Entry[accountAuthSnapshot]{}, gerr
 		}
 		return kcache.Entry[accountAuthSnapshot]{Found: true, Value: snapshotFromAccount(acc)}, nil
-	})
+	}, uow.WithEpochTTL(s.identityEpochTTL()))
 	if err != nil {
 		return Account{}, err
 	}

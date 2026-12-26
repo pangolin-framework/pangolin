@@ -12,13 +12,32 @@ import (
 )
 
 const (
-	minScopedPrivateVersionTTL = 24 * time.Hour
-	maxDuration                = time.Duration(1<<63 - 1)
+	defaultMinScopedPrivateVersionTTL = 24 * time.Hour
+	maxDuration                       = time.Duration(1<<63 - 1)
 )
 
-func scopedPrivateVersionTTL(dataTTL time.Duration) time.Duration {
+// ScopedOption customizes Scoped created by NewScoped.
+type ScopedOption func(*Scoped) error
+
+// WithMinPrivateVersionTTL overrides the minimum TTL floor for Private resource
+// version stamps (pver, default 24h).
+func WithMinPrivateVersionTTL(d time.Duration) ScopedOption {
+	return func(s *Scoped) error {
+		if d <= 0 {
+			return ErrInvalid
+		}
+		s.minPrivateVersionTTL = d
+		return nil
+	}
+}
+
+func (s *Scoped) privateVersionTTL(dataTTL time.Duration) time.Duration {
+	floor := s.minPrivateVersionTTL
+	if floor <= 0 {
+		floor = defaultMinScopedPrivateVersionTTL
+	}
 	if dataTTL <= 0 {
-		return minScopedPrivateVersionTTL
+		return floor
 	}
 	var doubled time.Duration
 	if dataTTL > maxDuration/2 {
@@ -26,8 +45,8 @@ func scopedPrivateVersionTTL(dataTTL time.Duration) time.Duration {
 	} else {
 		doubled = dataTTL * 2
 	}
-	if doubled < minScopedPrivateVersionTTL {
-		return minScopedPrivateVersionTTL
+	if doubled < floor {
+		return floor
 	}
 	return doubled
 }
@@ -41,9 +60,10 @@ func scopedPrivateVersionTTL(dataTTL time.Duration) time.Duration {
 // (pver) seeded only on writes so cold reads perform zero writes and Delete
 // invalidates all principal and revision variants in O(1).
 type Scoped struct {
-	backend     kcache.Store
-	application string
-	version     string
+	backend              kcache.Store
+	application          string
+	version              string
+	minPrivateVersionTTL time.Duration
 }
 
 var (
@@ -52,17 +72,27 @@ var (
 )
 
 // NewScoped creates a platform/cache.Store backed by backend.
-func NewScoped(backend kcache.Store, application, version string) (*Scoped, error) {
+func NewScoped(backend kcache.Store, application, version string, opts ...ScopedOption) (*Scoped, error) {
 	if kcache.IsNilStore(backend) ||
 		strings.TrimSpace(application) != application || application == "" ||
 		strings.TrimSpace(version) != version || version == "" {
 		return nil, ErrInvalid
 	}
-	return &Scoped{
-		backend:     backend,
-		application: application,
-		version:     version,
-	}, nil
+	s := &Scoped{
+		backend:              backend,
+		application:          application,
+		version:              version,
+		minPrivateVersionTTL: defaultMinScopedPrivateVersionTTL,
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, ErrInvalid
+		}
+		if err := opt(s); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 // Backend reports the underlying kernel/cache.Store backend name.
@@ -147,7 +177,7 @@ func (s *Scoped) toKernelKeyForWrite(ctx context.Context, r Resource, ttl time.D
 		if err != nil {
 			return kcache.Key{}, ErrInvalid
 		}
-		v, err := kcache.LoadEpoch(ctx, s.backend, vk, scopedPrivateVersionTTL(ttl))
+		v, err := kcache.LoadEpoch(ctx, s.backend, vk, s.privateVersionTTL(ttl))
 		if err != nil {
 			return kcache.Key{}, err
 		}

@@ -47,10 +47,7 @@ func (p *Provider) cacheTTL() time.Duration {
 }
 
 func (p *Provider) epochTTL() time.Duration {
-	if p.cacheTTL()*4 > 5*time.Minute {
-		return p.cacheTTL() * 4
-	}
-	return 5 * time.Minute
+	return kcache.EffectiveEpochTTL(p.cacheTTL(), p.cfg.CacheEpochTTL)
 }
 
 func (p *Provider) cacheActive() bool {

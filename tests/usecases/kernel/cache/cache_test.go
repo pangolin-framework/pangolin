@@ -208,6 +208,28 @@ func TestUC_CACHE_01_HostDIAndRequireDistributedStartupGuard(t *testing.T) {
 			t.Fatalf("expected redis backend, got %q", kcache.BackendOf(probe.gotStore))
 		}
 	})
+
+	t.Run("boundary-options-normalize-disable-prefix-and-reject-negatives", func(t *testing.T) {
+		partial := kcache.Options{DefaultTTL: 45 * time.Second, NegativeTTL: 10 * time.Second, MemoryCapacity: 500}
+		norm, err := partial.Normalize()
+		if err != nil {
+			t.Fatalf("Normalize partial failed: %v", err)
+		}
+		if norm.KeyPrefix != "pg" || norm.MinEpochTTL != 5*time.Minute {
+			t.Fatalf("expected default pg prefix and 5m min epoch TTL, got %+v", norm)
+		}
+		noPrefix := kcache.Options{DisableKeyPrefix: true}
+		normEmpty, err := noPrefix.Normalize()
+		if err != nil || normEmpty.KeyPrefix != "" || !normEmpty.DisableKeyPrefix {
+			t.Fatalf("expected DisableKeyPrefix empty prefix preserved: %+v err=%v", normEmpty, err)
+		}
+		if _, err := (kcache.Options{DefaultTTL: -time.Second}).Normalize(); !errors.Is(err, kcache.ErrInvalid) {
+			t.Fatalf("negative DefaultTTL expected ErrInvalid, got %v", err)
+		}
+		if _, err := (kcache.Options{DisableKeyPrefix: true, KeyPrefix: "app"}).Normalize(); !errors.Is(err, kcache.ErrInvalid) {
+			t.Fatalf("conflicting DisableKeyPrefix+KeyPrefix expected ErrInvalid, got %v", err)
+		}
+	})
 }
 
 type ucTx struct{}
@@ -644,7 +666,7 @@ func TestUC_CACHE_04_NoSecretInExternalCacheAndNeverFailOpen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		spy := &countingSetStore{Store: rawMem, sets: &sets}
+		spy := &countingSetStore{Memory: rawMem, sets: &sets}
 		scoped, err := pcache.NewScoped(spy, "uc-app", "1")
 		if err != nil {
 			t.Fatal(err)
@@ -687,25 +709,61 @@ func TestUC_CACHE_04_NoSecretInExternalCacheAndNeverFailOpen(t *testing.T) {
 		if got, hit, err := scoped.Get(bound, coldRes); err != nil || !hit || string(got) != "long" {
 			t.Fatalf("Scoped Set(1h) must survive 15m without pver expiry: hit=%v val=%q err=%v", hit, got, err)
 		}
+		if spy.setNXCalls.Load() == 0 {
+			t.Fatal("expected countingSetStore to exercise and record SetNXStore path for LoadEpoch")
+		}
+		spy.mu.Lock()
+		recorded := append([]string(nil), spy.seenKeys...)
+		spy.mu.Unlock()
+		if len(recorded) == 0 {
+			t.Fatal("expected at least one recorded encoded key")
+		}
+		for _, ek := range recorded {
+			if len(ek) >= 512 || strings.Contains(ek, hugeRev) {
+				t.Fatalf("encoded key exceeded bound or leaked raw AuthorityRevision: len=%d", len(ek))
+			}
+		}
 	})
 }
 
 type countingSetStore struct {
-	kcache.Store
-	sets *atomic.Int32
+	*kcache.Memory
+	sets       *atomic.Int32
+	setNXCalls atomic.Int32
+	mu         sync.Mutex
+	seenKeys   []string
+}
+
+func (c *countingSetStore) recordKey(k kcache.Key) {
+	if enc, err := kcache.Encode("pg", k); err == nil {
+		c.mu.Lock()
+		c.seenKeys = append(c.seenKeys, enc)
+		c.mu.Unlock()
+	}
 }
 
 func (c *countingSetStore) Set(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) error {
 	c.sets.Add(1)
-	return c.Store.Set(ctx, k, v, ttl)
+	c.recordKey(k)
+	return c.Memory.Set(ctx, k, v, ttl)
+}
+func (c *countingSetStore) SetNX(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) (bool, error) {
+	c.sets.Add(1)
+	c.setNXCalls.Add(1)
+	c.recordKey(k)
+	return c.Memory.SetNX(ctx, k, v, ttl)
 }
 func (c *countingSetStore) SetMany(ctx context.Context, items []kcache.Item, ttl time.Duration) error {
-	c.sets.Add(1)
-	return c.Store.SetMany(ctx, items, ttl)
+	c.sets.Add(int32(len(items)))
+	for _, it := range items {
+		c.recordKey(it.Key)
+	}
+	return c.Memory.SetMany(ctx, items, ttl)
 }
 func (c *countingSetStore) Load(ctx context.Context, k kcache.Key, ttl time.Duration, load func(context.Context) ([]byte, error)) ([]byte, error) {
 	c.sets.Add(1)
-	return c.Store.Load(ctx, k, ttl, load)
+	c.recordKey(k)
+	return c.Memory.Load(ctx, k, ttl, load)
 }
 
 func TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear(t *testing.T) {

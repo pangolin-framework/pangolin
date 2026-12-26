@@ -237,6 +237,7 @@ func setupProductionSettings(
 
 - **`Resolve(ctx, key)`** 是給**後端業務程式**用的：它會解密 `Encrypted: true` 的明文並回傳最終生效值，絕不應直接整包序列化回傳給前端管理畫面。
 - **`Inspect(ctx, key)`** 是給**管理後台 UI** 用的：它會把加密欄位一律遮罩成 `"[REDACTED]"`，同時回傳 `Locked` 旗標、`EffectiveLayer` 與完整的 `Chain` 陣列（每一層 `User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default` 各自的 `Defined`、`Value`、`Active`、`Locked`），讓管理員一眼看懂為什麼某個設定目前無法修改、或被哪一層覆蓋。
+- **`ResolveTenant(ctx, tenantID, key)`** 是給尚未綁定 `scope.Current(ctx)` 的認證與驗證熱路徑（例如 `modules/apikey` 的 `apikeys.last_used_touch_interval` 與 `modules/identity` 的 7 項 `identity.*` 策略）使用的：它強制要求定義設定 `DisallowUserLayer: true`，依 `Inherit` 解析租戶／全域／組態／預設層並遵守鎖定與加密規則；啟用 `WithDistributedCache`（含 `WithDistributedCacheEpochTTL`）時會以固定系統標記鍵達到 0 DB 查詢且受全域版本戳 O(1) 失效保護。
 - **跨節點即時重載**：搭配訊息佇列收到遠端變更通知時，呼叫 `svc.HandleChange(ctx, change)` 或 `svc.Reload(ctx)`，即可立即清除本機快取並觸發所有 `OnReload` 監聽器。
 
 ## 下一步

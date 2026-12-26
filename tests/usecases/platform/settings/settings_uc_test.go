@@ -110,6 +110,33 @@ func TestUC_SET_01_LayeredPrecedenceResolveAndInspect(t *testing.T) {
 				t.Fatalf("after Delete User got %s, want tenant-theme", string(r.Value))
 			}
 		})
+
+		t.Run("happy-resolve-tenant-without-scope-binding-enforces-disallow-user-layer", func(t *testing.T) {
+			memT := settings.NewMemoryProvider(nil)
+			cT, cerr := cache.NewMemory("uc-set-tenant", "v1", 32)
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
+			tSvc, serr := settings.NewWithOptions(memT, cT, nil, time.Minute,
+				settings.WithDefinitions(
+					settings.Definition{Key: "auth.policy", Default: json.RawMessage(`"def"`), Inherit: true, DisallowUserLayer: true},
+					settings.Definition{Key: "ui.pref", Default: json.RawMessage(`"light"`), Inherit: true, DisallowUserLayer: false},
+				),
+			)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			if _, err := tSvc.UpdateLayer(ctx, allowAllAuthz{}, settings.LayerTenant, "auth.policy", json.RawMessage(`"tenant-val"`)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := tSvc.ResolveTenant(context.Background(), "t-alpha", "auth.policy")
+			if err != nil || string(got.Value) != `"tenant-val"` {
+				t.Fatalf("ResolveTenant(auth.policy) = (%s, %v)", got.Value, err)
+			}
+			if _, err := tSvc.ResolveTenant(context.Background(), "t-alpha", "ui.pref"); !errors.Is(err, settings.ErrInvalid) {
+				t.Fatalf("ResolveTenant must reject DisallowUserLayer=false key, got %v", err)
+			}
+		})
 	})
 }
 

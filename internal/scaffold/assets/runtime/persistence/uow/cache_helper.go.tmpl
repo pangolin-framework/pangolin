@@ -54,6 +54,25 @@ func CacheReadThrough[T any](
 	return val, nil
 }
 
+type stampedConfig struct {
+	epochTTL time.Duration
+}
+
+// StampedOption customizes CacheReadStamped.
+type StampedOption func(*stampedConfig) error
+
+// WithEpochTTL sets an explicit TTL for the version-stamp epoch key used by
+// CacheReadStamped instead of the default max(posTTL*4, 5m) floor.
+func WithEpochTTL(d time.Duration) StampedOption {
+	return func(c *stampedConfig) error {
+		if d <= 0 {
+			return kcache.ErrInvalid
+		}
+		c.epochTTL = d
+		return nil
+	}
+}
+
 // CacheReadStamped reads a typed Entry[T] using a per-entity version stamp
 // acquired BEFORE calling load(ctx), eliminating the cache-aside race where a
 // slow reader writes stale state after a writer commits and deletes the stamp.
@@ -66,18 +85,25 @@ func CacheReadStamped[T any](
 	dataKey func(ver string) (kcache.Key, error),
 	posTTL, negTTL time.Duration,
 	load func(context.Context) (kcache.Entry[T], error),
+	opts ...StampedOption,
 ) (kcache.Entry[T], error) {
 	var zero kcache.Entry[T]
 	if load == nil || dataKey == nil {
 		return zero, kcache.ErrInvalid
 	}
+	var cfg stampedConfig
+	for _, opt := range opts {
+		if opt == nil {
+			return zero, kcache.ErrInvalid
+		}
+		if err := opt(&cfg); err != nil {
+			return zero, err
+		}
+	}
 	if kcache.IsNilStore(store) || kcache.BackendOf(store) == "nop" || posTTL <= 0 || InWriteTransaction(ctx) {
 		return load(ctx)
 	}
-	epochTTL := posTTL * 4
-	if epochTTL < 5*time.Minute {
-		epochTTL = 5 * time.Minute
-	}
+	epochTTL := kcache.EffectiveEpochTTL(posTTL, cfg.epochTTL)
 	ver, err := kcache.LoadEpoch(ctx, store, verKey, epochTTL)
 	if err != nil {
 		slog.WarnContext(ctx, "cache epoch lookup degraded to authoritative store",

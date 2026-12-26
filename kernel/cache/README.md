@@ -9,7 +9,7 @@
 - `Typed[T]`、`Entry[T]`：泛型 JSON 序列化包裝（支援負快取 `Found: false`）。
 - `Memory`、`NewMemory`、`NewMemoryWithOptions`：O(log N) min-heap 最早過期淘汰、有界容量、值副本隔離、無常駐背景 sweeper goroutine、`KeyPrefix` 前綴支援、引用計數 Singleflight 防擊穿（`Load` 僅於單次 flight 期間啟動短生命週期 goroutine，leader 取消不毒害 waiter、Panic 喚醒 waiter 後重拋、`Set`/`Delete` fencing）且綁定 `clock.Clock` 的單機記憶體後端。
 - `Nop`、`Effective`、`IsNilStore`、`BackendOf`：安全預設空操作後端與 nil/typed-nil 判斷輔助。
-- `Options`、`BindOptions`：解析 `cache.key_prefix`、`cache.default_ttl`、`cache.negative_ttl`、`cache.memory_capacity` 與 `cache.require_distributed` 等組態選項；`Validate()` 合法的 `Options` 會完整保留（含明確空前綴 `KeyPrefix: ""`），部分欄位結構則合併至 `DefaultOptions()` 以保留 `"pg"` 前綴。
+- `Options`、`BindOptions`、`Normalize`、`EffectiveEpochTTL`：解析 `cache.key_prefix`、`cache.default_ttl`、`cache.negative_ttl`、`cache.min_epoch_ttl`、`cache.memory_capacity` 與 `cache.require_distributed` 等組態選項；`Normalize()` 明確拒絕負值與衝突旗標並補齊預設值（唯有 `DisableKeyPrefix: true` 或 `cache.key_prefix=""` 會停用 `"pg"` 前綴），`EffectiveEpochTTL` 提供溢位安全的 `max(posTTL*4, 5m)` 計算。
 - 請求級 Memo（`WithRequestMemo`、`ClearRequestMemo`、`MemoGet`、`MemoSet`、`MemoDelete`）：由 HTTP `Pipeline`／`Endpoints`、`platform/jobs.Worker` 與 `events/inbox.Worker` 統一安裝；對已有活躍 Memo 的 `ctx` 呼叫 `WithRequestMemo` 會直接重用既有 Memo，並由 `uow.Detach` 與 `security/identity.Impersonate` 自動清除。
 
 ## Host DI 與交易輔助
