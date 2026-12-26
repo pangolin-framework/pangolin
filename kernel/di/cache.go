@@ -67,11 +67,15 @@ func CacheProvider(store kcache.Store, opts *kcache.Options) Provider {
 			resolvedClk = clock.Effective(resolvedClk)
 			effOpts := kcache.DefaultOptions()
 			if opts != nil {
-				if opts.KeyPrefix != "" || opts.MemoryCapacity > 0 {
-					effOpts.KeyPrefix = opts.KeyPrefix
-				}
-				if opts.MemoryCapacity > 0 {
-					effOpts.MemoryCapacity = opts.MemoryCapacity
+				if opts.Validate() == nil {
+					effOpts = opts.Clone()
+				} else {
+					if opts.KeyPrefix != "" {
+						effOpts.KeyPrefix = opts.KeyPrefix
+					}
+					if opts.MemoryCapacity > 0 {
+						effOpts.MemoryCapacity = opts.MemoryCapacity
+					}
 				}
 			}
 			mem, err := kcache.NewMemoryWithOptions(effOpts, resolvedClk)

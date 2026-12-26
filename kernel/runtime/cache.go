@@ -13,22 +13,26 @@ import (
 func resolveCacheOptions(base *kcache.Options, reader config.Reader) (kcache.Options, error) {
 	opts := kcache.DefaultOptions()
 	if base != nil {
-		if base.KeyPrefix != "" {
-			opts.KeyPrefix = base.KeyPrefix
+		if base.Validate() == nil {
+			opts = base.Clone()
+		} else {
+			if base.KeyPrefix != "" {
+				opts.KeyPrefix = base.KeyPrefix
+			}
+			if base.DefaultTTL > 0 {
+				opts.DefaultTTL = base.DefaultTTL
+			}
+			if base.NegativeTTL > 0 {
+				opts.NegativeTTL = base.NegativeTTL
+			}
+			if base.MemoryCapacity > 0 {
+				opts.MemoryCapacity = base.MemoryCapacity
+			}
+			if base.NamespaceTTLs != nil {
+				opts.NamespaceTTLs = base.Clone().NamespaceTTLs
+			}
+			opts.RequireDistributed = base.RequireDistributed
 		}
-		if base.DefaultTTL > 0 {
-			opts.DefaultTTL = base.DefaultTTL
-		}
-		if base.NegativeTTL > 0 {
-			opts.NegativeTTL = base.NegativeTTL
-		}
-		if base.MemoryCapacity > 0 {
-			opts.MemoryCapacity = base.MemoryCapacity
-		}
-		if base.NamespaceTTLs != nil {
-			opts.NamespaceTTLs = base.Clone().NamespaceTTLs
-		}
-		opts.RequireDistributed = base.RequireDistributed
 	}
 	if err := kcache.BindOptions(reader, &opts); err != nil {
 		return kcache.Options{}, err
@@ -43,9 +47,7 @@ func checkCacheBackend(ctx context.Context, c di.Container, hostOpts kcache.Opti
 	}
 	requireDist := hostOpts.RequireDistributed
 	if containerOpts, optErr := di.ResolveCacheOptions(ctx, c); optErr == nil {
-		if containerOpts.RequireDistributed {
-			requireDist = true
-		}
+		requireDist = containerOpts.RequireDistributed
 	}
 	backend := kcache.BackendOf(store)
 	attrs := []any{

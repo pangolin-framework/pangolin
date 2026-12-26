@@ -11,6 +11,7 @@ import (
 )
 
 var freshAuthorityVar = ambient.New[bool]()
+var liveAuthorityVar = ambient.New[bool]()
 
 // WithFreshAuthority marks ctx so ScopeProviders bypass cross-request admission
 // caches (unless explicitly opted in via AllowCrossRequestAdmitCache) while
@@ -29,6 +30,35 @@ func RequiresFreshAuthority(ctx context.Context) bool {
 		return false
 	}
 	v, ok := freshAuthorityVar.Current(ctx)
+	return ok && v
+}
+
+// WithLiveAuthority marks ctx so authority and scope checks bypass BOTH
+// per-request memoization and cross-request caches (used for ReadWrite root
+// UOW admission so ORG-007/A88 always observes live revoked state).
+func WithLiveAuthority(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return liveAuthorityVar.With(ctx, true)
+}
+
+// ClearLiveAuthority removes the transient live-authority marker from ctx
+// after admission completes without clearing the admitted binding or memo.
+func ClearLiveAuthority(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return liveAuthorityVar.Clear(ctx)
+}
+
+// RequiresLiveAuthority reports whether ctx must bypass both per-request
+// memoization and cross-request caches and query live authority directly.
+func RequiresLiveAuthority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := liveAuthorityVar.Current(ctx)
 	return ok && v
 }
 

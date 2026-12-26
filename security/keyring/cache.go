@@ -33,8 +33,16 @@ type keyCacheState struct {
 	capacity int
 
 	mu     sync.RWMutex
+	gen    uint64
 	active map[string]localKeyEntry
 	byID   map[localKeyID]localKeyEntry
+}
+
+func (cs *keyCacheState) currentGen() uint64 {
+	cs.mu.RLock()
+	g := cs.gen
+	cs.mu.RUnlock()
+	return g
 }
 
 // CacheOption customizes optional Manager caching enabled via WithCache.
@@ -131,16 +139,24 @@ func (cs *keyCacheState) getActiveLocal(purpose, ver string, now time.Time) (Key
 	return e.key.Clone(), true
 }
 
-func (cs *keyCacheState) putActiveLocal(purpose, ver string, k Key, now time.Time) {
+func (cs *keyCacheState) putActiveLocal(purpose, ver string, startGen uint64, k Key, now time.Time) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if _, exists := cs.active[purpose]; !exists && len(cs.active) >= cs.capacity {
+	if cs.gen != startGen {
+		return
+	}
+	if prev, exists := cs.active[purpose]; exists {
+		prev.key.Material.Zero()
+	} else if len(cs.active) >= cs.capacity {
 		var victim string
 		var earliest time.Time
 		for p, e := range cs.active {
 			if victim == "" || e.expiresAt.Before(earliest) {
 				victim, earliest = p, e.expiresAt
 			}
+		}
+		if prev, ok := cs.active[victim]; ok {
+			prev.key.Material.Zero()
 		}
 		delete(cs.active, victim)
 	}
@@ -157,11 +173,16 @@ func (cs *keyCacheState) getByIDLocal(purpose, keyID, ver string, now time.Time)
 	return e.key.Clone(), true
 }
 
-func (cs *keyCacheState) putByIDLocal(purpose, keyID, ver string, k Key, now time.Time) {
+func (cs *keyCacheState) putByIDLocal(purpose, keyID, ver string, startGen uint64, k Key, now time.Time) {
 	id := localKeyID{purpose: purpose, keyID: keyID}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if _, exists := cs.byID[id]; !exists && len(cs.byID) >= cs.capacity {
+	if cs.gen != startGen {
+		return
+	}
+	if prev, exists := cs.byID[id]; exists {
+		prev.key.Material.Zero()
+	} else if len(cs.byID) >= cs.capacity {
 		var victim localKeyID
 		found := false
 		var earliest time.Time
@@ -170,6 +191,9 @@ func (cs *keyCacheState) putByIDLocal(purpose, keyID, ver string, k Key, now tim
 				victim, earliest, found = cur, e.expiresAt, true
 			}
 		}
+		if prev, ok := cs.byID[victim]; ok {
+			prev.key.Material.Zero()
+		}
 		delete(cs.byID, victim)
 	}
 	cs.byID[id] = localKeyEntry{key: k.Clone(), ver: ver, expiresAt: now.Add(cs.ttl)}
@@ -177,9 +201,14 @@ func (cs *keyCacheState) putByIDLocal(purpose, keyID, ver string, k Key, now tim
 
 func (cs *keyCacheState) clearPurposeLocal(purpose string) {
 	cs.mu.Lock()
-	delete(cs.active, purpose)
-	for id := range cs.byID {
+	cs.gen++
+	if prev, ok := cs.active[purpose]; ok {
+		prev.key.Material.Zero()
+		delete(cs.active, purpose)
+	}
+	for id, prev := range cs.byID {
 		if id.purpose == purpose {
+			prev.key.Material.Zero()
 			delete(cs.byID, id)
 		}
 	}
@@ -207,10 +236,20 @@ func (m *Manager) invalidatePurposeAfterCommit(ctx context.Context, purpose stri
 	})
 }
 
+func (cs *keyCacheState) versionMatches(ctx context.Context, purpose, ver string) bool {
+	k, err := keyringVersionKey(purpose)
+	if err != nil {
+		return false
+	}
+	raw, hit, gerr := cs.store.Get(ctx, k)
+	return gerr == nil && hit && string(raw) == ver
+}
+
 func (m *Manager) cachedActive(ctx context.Context, purpose string) (Key, error) {
 	if !m.keyCache.activeCacheUsable(ctx) {
 		return m.store.Active(ctx, purpose)
 	}
+	startGen := m.keyCache.currentGen()
 	ver, ok := m.keyCache.loadVersion(ctx, purpose)
 	if !ok {
 		return m.store.Active(ctx, purpose)
@@ -223,7 +262,9 @@ func (m *Manager) cachedActive(ctx context.Context, purpose string) (Key, error)
 	if err != nil {
 		return Key{}, err
 	}
-	m.keyCache.putActiveLocal(purpose, ver, k, now)
+	if m.keyCache.versionMatches(ctx, purpose, ver) {
+		m.keyCache.putActiveLocal(purpose, ver, startGen, k, now)
+	}
 	return k, nil
 }
 
@@ -231,6 +272,7 @@ func (m *Manager) cachedGet(ctx context.Context, purpose, keyID string) (Key, er
 	if !m.keyCache.activeCacheUsable(ctx) {
 		return m.store.Get(ctx, purpose, keyID)
 	}
+	startGen := m.keyCache.currentGen()
 	ver, ok := m.keyCache.loadVersion(ctx, purpose)
 	if !ok {
 		return m.store.Get(ctx, purpose, keyID)
@@ -243,6 +285,8 @@ func (m *Manager) cachedGet(ctx context.Context, purpose, keyID string) (Key, er
 	if err != nil {
 		return Key{}, err
 	}
-	m.keyCache.putByIDLocal(purpose, keyID, ver, k, now)
+	if m.keyCache.versionMatches(ctx, purpose, ver) {
+		m.keyCache.putByIDLocal(purpose, keyID, ver, startGen, k, now)
+	}
 	return k, nil
 }

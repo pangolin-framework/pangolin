@@ -55,7 +55,9 @@ type flight struct {
 // min-heap earliest-expiry eviction, defensive byte copies, ref-counted
 // singleflight Load coalescing (leader cancellation never poisons live
 // waiters), write/delete fencing, SetNX support, KeyPrefix isolation, and
-// injectable clock.Clock support. It starts zero background goroutines.
+// injectable clock.Clock support. It starts zero persistent background
+// sweeper goroutines (Load spawns a short-lived per-flight goroutine
+// decoupled from leader cancellation).
 type Memory struct {
 	mu       sync.Mutex
 	capacity int

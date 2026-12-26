@@ -21,6 +21,7 @@ type kFlight struct {
 	panicked bool
 	panicVal any
 	fenced   bool
+	deleted  bool
 }
 
 // KernelCache implements kernel/cache.Store and kernel/cache.SetNXStore on top
@@ -92,7 +93,7 @@ func (c *KernelCache) Set(ctx context.Context, k kcache.Key, value []byte, ttl t
 	if err != nil {
 		return err
 	}
-	c.fenceFlight(ek)
+	c.fenceFlight(ek, false)
 	return c.client.Set(ctx, ek, value, ttl).Err()
 }
 
@@ -110,7 +111,7 @@ func (c *KernelCache) SetNX(ctx context.Context, k kcache.Key, value []byte, ttl
 		return false, err
 	}
 	if ok {
-		c.fenceFlight(ek)
+		c.fenceFlight(ek, false)
 	}
 	return ok, nil
 }
@@ -135,7 +136,7 @@ func (c *KernelCache) DeleteMany(ctx context.Context, keys ...kcache.Key) error 
 		encoded[i] = ek
 	}
 	for _, ek := range encoded {
-		c.fenceFlight(ek)
+		c.fenceFlight(ek, true)
 	}
 	return c.client.Del(ctx, encoded...).Err()
 }
@@ -195,7 +196,7 @@ func (c *KernelCache) SetMany(ctx context.Context, items []kcache.Item, ttl time
 	}
 	pipe := c.client.Pipeline()
 	for i, ek := range encoded {
-		c.fenceFlight(ek)
+		c.fenceFlight(ek, false)
 		pipe.Set(ctx, ek, items[i].Value, ttl)
 	}
 	_, err := pipe.Exec(ctx)
@@ -277,7 +278,14 @@ func (c *KernelCache) runFlight(ek string, f *kFlight, loadCtx context.Context, 
 	shouldWrite := err == nil && !f.fenced && f.waiters > 0
 	c.mu.Unlock()
 	if shouldWrite {
-		_ = c.client.Set(loadCtx, ek, val, ttl).Err()
+		if setOK, setErr := c.client.SetNX(loadCtx, ek, val, ttl).Result(); setErr == nil && setOK {
+			c.mu.Lock()
+			wasDeleted := f.deleted
+			c.mu.Unlock()
+			if wasDeleted {
+				_ = c.client.Del(loadCtx, ek).Err()
+			}
+		}
 	}
 	c.finishFlight(ek, f, val, err, panicked, panicVal)
 }
@@ -296,10 +304,13 @@ func (c *KernelCache) leaveFlight(ek string, f *kFlight) {
 	}
 }
 
-func (c *KernelCache) fenceFlight(ek string) {
+func (c *KernelCache) fenceFlight(ek string, isDelete bool) {
 	c.mu.Lock()
 	if f := c.flights[ek]; f != nil {
 		f.fenced = true
+		if isDelete {
+			f.deleted = true
+		}
 	}
 	c.mu.Unlock()
 }

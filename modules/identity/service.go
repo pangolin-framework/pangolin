@@ -824,6 +824,7 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	if keepSessionID != "" {
 		if adv, ok := s.cfg.Store.(sessionRevisionAdvancer); ok {
 			if err := adv.AdvanceSessionRevision(ctx, tenantID, accountID, keepSessionID, acc.Revision, updated.Revision); err != nil {
@@ -834,11 +835,10 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 	if err := s.cfg.Store.RevokeOtherSessions(ctx, tenantID, accountID, keepSessionID); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccountSessions(ctx, tenantID, accountID)
 	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, keepSessionID); err != nil {
 		return Account{}, err
 	}
-	s.invalidateAccount(ctx, tenantID, accountID)
-	s.invalidateAccountSessions(ctx, tenantID, accountID)
 	if keepSessionID != "" {
 		var keepTokenHash string
 		if s.cacheActive() {
@@ -974,14 +974,14 @@ func (s *Service) ResetPasswordSystem(ctx context.Context, tenantID, accountID, 
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	if err := s.cfg.Store.RevokeAllAccountSessions(ctx, tenantID, accountID); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccountSessions(ctx, tenantID, accountID)
 	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, ""); err != nil {
 		return Account{}, err
 	}
-	s.invalidateAccount(ctx, tenantID, accountID)
-	s.invalidateAccountSessions(ctx, tenantID, accountID)
 	s.recordEvent(ctx, tenantID, accountID, "password.reset", "", "")
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
@@ -1051,14 +1051,14 @@ func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, a
 	if err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	if err := s.cfg.Store.RevokeAllAccountSessions(ctx, b.Ref.TenantID, accountID); err != nil {
 		return Account{}, err
 	}
+	s.invalidateAccountSessions(ctx, b.Ref.TenantID, accountID)
 	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, b.Ref.TenantID, accountID, ""); err != nil {
 		return Account{}, err
 	}
-	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
-	s.invalidateAccountSessions(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.suspended", "", reason)
 	if s.cfg.OnSessionRevoked != nil {
 		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")

@@ -153,7 +153,7 @@ func New(t testing.TB, opts Options) *Harness {
 	cacheStore := opts.Cache
 	if kcache.IsNilStore(cacheStore) {
 		var cErr error
-		cacheStore, cErr = kcache.NewMemory(kcache.DefaultOptions().MemoryCapacity, clk)
+		cacheStore, cErr = kcache.NewMemoryWithOptions(kcache.DefaultOptions(), clk)
 		if cErr != nil {
 			t.Fatalf("pangolintest: create cache store: %v", cErr)
 		}

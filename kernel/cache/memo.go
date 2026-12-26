@@ -20,12 +20,16 @@ func MemoSlot() ambient.Slot {
 	return memoVar
 }
 
-// WithRequestMemo returns a derived context carrying a fresh, isolated
-// per-request memoization table. MemoGet and MemoSet are no-ops unless
-// WithRequestMemo has been installed on the request context.
+// WithRequestMemo returns a derived context carrying an isolated per-request
+// memoization table. If ctx already carries an active memo, it is returned
+// unchanged so nested entrypoints (for example middleware + Endpoints.admit)
+// share the same request memo. Use ClearRequestMemo to isolate boundaries.
 func WithRequestMemo(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if m, ok := memoVar.Current(ctx); ok && m != nil {
+		return ctx
 	}
 	return memoVar.With(ctx, &requestMemo{entries: make(map[Key]any)})
 }

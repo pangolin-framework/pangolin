@@ -11,7 +11,26 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
-const defaultScopedPrivateVersionTTL = 10 * time.Minute
+const (
+	minScopedPrivateVersionTTL = 24 * time.Hour
+	maxDuration                = time.Duration(1<<63 - 1)
+)
+
+func scopedPrivateVersionTTL(dataTTL time.Duration) time.Duration {
+	if dataTTL <= 0 {
+		return minScopedPrivateVersionTTL
+	}
+	var doubled time.Duration
+	if dataTTL > maxDuration/2 {
+		doubled = maxDuration
+	} else {
+		doubled = dataTTL * 2
+	}
+	if doubled < minScopedPrivateVersionTTL {
+		return minScopedPrivateVersionTTL
+	}
+	return doubled
+}
 
 // Scoped adapts a backend-neutral kernel/cache.Store to platform/cache.Store
 // while preserving strict application/version/tenant/scope/principal/revision
@@ -19,7 +38,8 @@ const defaultScopedPrivateVersionTTL = 10 * time.Minute
 //
 // AuthorityRevision is hashed with SHA-256 so large HMAC payloads never bloat
 // external Redis keys. Private resources carry a resource-level version stamp
-// so Delete invalidates all principal and revision variants in O(1).
+// (pver) seeded only on writes so cold reads perform zero writes and Delete
+// invalidates all principal and revision variants in O(1).
 type Scoped struct {
 	backend     kcache.Store
 	application string
@@ -57,8 +77,56 @@ func (s *Scoped) privateVersionKey(b scope.ScopeBinding, r Resource) (kcache.Key
 	return kcache.NewKey("platform_cache", b.Ref.TenantID, "pver", s.application, s.version, b.Ref.Kind, b.Ref.ID, r.Module, r.Kind, r.ID)
 }
 
-func (s *Scoped) toKernelKey(ctx context.Context, r Resource, loadPrivVer bool) (kcache.Key, error) {
-	// Validate via the canonical Key function first so error semantics match Memory.
+func (s *Scoped) buildDataKey(b scope.ScopeBinding, r Resource, pver string) (kcache.Key, error) {
+	parts := []string{s.application, s.version, b.Ref.Kind, b.Ref.ID, r.Kind, r.ID}
+	if r.Private {
+		parts = append(parts, pver, b.Principal.Kind, b.Principal.ID, digestAuthorityRevision(b.AuthorityRevision))
+	}
+	k, err := kcache.NewKey("platform_cache", b.Ref.TenantID, r.Module, parts...)
+	if err != nil {
+		return kcache.Key{}, ErrInvalid
+	}
+	return k, nil
+}
+
+func (s *Scoped) toKernelKeyForRead(ctx context.Context, r Resource) (kcache.Key, bool, error) {
+	if _, err := Key(ctx, s.application, s.version, r); err != nil {
+		return kcache.Key{}, false, err
+	}
+	if r.Host {
+		k, err := kcache.HostKey("platform_cache", r.Module, s.application, s.version, r.Kind, r.ID)
+		if err != nil {
+			return kcache.Key{}, false, ErrInvalid
+		}
+		return k, true, nil
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return kcache.Key{}, false, scope.ErrDenied
+	}
+	pver := ""
+	if r.Private {
+		vk, err := s.privateVersionKey(b, r)
+		if err != nil {
+			return kcache.Key{}, false, ErrInvalid
+		}
+		raw, hit, err := s.backend.Get(ctx, vk)
+		if err != nil {
+			return kcache.Key{}, false, err
+		}
+		if !hit || len(raw) == 0 {
+			return kcache.Key{}, false, nil
+		}
+		pver = string(raw)
+	}
+	k, err := s.buildDataKey(b, r, pver)
+	if err != nil {
+		return kcache.Key{}, false, err
+	}
+	return k, true, nil
+}
+
+func (s *Scoped) toKernelKeyForWrite(ctx context.Context, r Resource, ttl time.Duration) (kcache.Key, error) {
 	if _, err := Key(ctx, s.application, s.version, r); err != nil {
 		return kcache.Key{}, err
 	}
@@ -73,35 +141,27 @@ func (s *Scoped) toKernelKey(ctx context.Context, r Resource, loadPrivVer bool) 
 	if !ok {
 		return kcache.Key{}, scope.ErrDenied
 	}
-	parts := []string{s.application, s.version, b.Ref.Kind, b.Ref.ID, r.Kind, r.ID}
+	pver := ""
 	if r.Private {
-		pver := "0"
-		if loadPrivVer {
-			vk, err := s.privateVersionKey(b, r)
-			if err != nil {
-				return kcache.Key{}, ErrInvalid
-			}
-			v, err := kcache.LoadEpoch(ctx, s.backend, vk, defaultScopedPrivateVersionTTL)
-			if err != nil {
-				return kcache.Key{}, err
-			}
-			pver = v
+		vk, err := s.privateVersionKey(b, r)
+		if err != nil {
+			return kcache.Key{}, ErrInvalid
 		}
-		parts = append(parts, pver, b.Principal.Kind, b.Principal.ID, digestAuthorityRevision(b.AuthorityRevision))
+		v, err := kcache.LoadEpoch(ctx, s.backend, vk, scopedPrivateVersionTTL(ttl))
+		if err != nil {
+			return kcache.Key{}, err
+		}
+		pver = v
 	}
-	k, err := kcache.NewKey("platform_cache", b.Ref.TenantID, r.Module, parts...)
-	if err != nil {
-		return kcache.Key{}, ErrInvalid
-	}
-	return k, nil
+	return s.buildDataKey(b, r, pver)
 }
 
 func (s *Scoped) Get(ctx context.Context, r Resource) ([]byte, bool, error) {
 	if ctx == nil {
 		return nil, false, ErrInvalid
 	}
-	k, err := s.toKernelKey(ctx, r, r.Private)
-	if err != nil {
+	k, ok, err := s.toKernelKeyForRead(ctx, r)
+	if err != nil || !ok {
 		return nil, false, err
 	}
 	return s.backend.Get(ctx, k)
@@ -111,7 +171,7 @@ func (s *Scoped) Set(ctx context.Context, r Resource, value []byte, ttl time.Dur
 	if ctx == nil || ttl <= 0 {
 		return ErrInvalid
 	}
-	k, err := s.toKernelKey(ctx, r, r.Private)
+	k, err := s.toKernelKeyForWrite(ctx, r, ttl)
 	if err != nil {
 		return err
 	}
@@ -136,7 +196,7 @@ func (s *Scoped) Delete(ctx context.Context, r Resource) error {
 		}
 		return s.backend.Delete(ctx, vk)
 	}
-	k, err := s.toKernelKey(ctx, r, false)
+	k, err := s.toKernelKeyForWrite(ctx, r, 0)
 	if err != nil {
 		return err
 	}
@@ -153,15 +213,72 @@ func (s *Scoped) GetMany(ctx context.Context, resources []Resource) (map[Resourc
 	if len(resources) == 0 {
 		return map[Resource][]byte{}, nil
 	}
-	keys := make([]kcache.Key, len(resources))
+	type pendingPriv struct {
+		res Resource
+		b   scope.ScopeBinding
+		vk  kcache.Key
+	}
+	keys := make([]kcache.Key, 0, len(resources))
 	byKey := make(map[kcache.Key]Resource, len(resources))
-	for i, r := range resources {
-		k, err := s.toKernelKey(ctx, r, r.Private)
+	var privs []pendingPriv
+	var pverKeys []kcache.Key
+	seenPver := make(map[kcache.Key]struct{})
+	for _, r := range resources {
+		if _, err := Key(ctx, s.application, s.version, r); err != nil {
+			return nil, err
+		}
+		if r.Host {
+			k, err := kcache.HostKey("platform_cache", r.Module, s.application, s.version, r.Kind, r.ID)
+			if err != nil {
+				return nil, ErrInvalid
+			}
+			keys = append(keys, k)
+			byKey[k] = r
+			continue
+		}
+		b, ok := scope.Current(ctx)
+		if !ok {
+			return nil, scope.ErrDenied
+		}
+		if r.Private {
+			vk, err := s.privateVersionKey(b, r)
+			if err != nil {
+				return nil, ErrInvalid
+			}
+			privs = append(privs, pendingPriv{res: r, b: b, vk: vk})
+			if _, exists := seenPver[vk]; !exists {
+				seenPver[vk] = struct{}{}
+				pverKeys = append(pverKeys, vk)
+			}
+			continue
+		}
+		k, err := s.buildDataKey(b, r, "")
 		if err != nil {
 			return nil, err
 		}
-		keys[i] = k
+		keys = append(keys, k)
 		byKey[k] = r
+	}
+	if len(pverKeys) > 0 {
+		pvers, err := s.backend.GetMany(ctx, pverKeys)
+		if err != nil {
+			return nil, err
+		}
+		for _, pp := range privs {
+			raw, hit := pvers[pp.vk]
+			if !hit || len(raw) == 0 {
+				continue
+			}
+			k, err := s.buildDataKey(pp.b, pp.res, string(raw))
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, k)
+			byKey[k] = pp.res
+		}
+	}
+	if len(keys) == 0 {
+		return map[Resource][]byte{}, nil
 	}
 	raw, err := s.backend.GetMany(ctx, keys)
 	if err != nil {
@@ -188,7 +305,7 @@ func (s *Scoped) SetMany(ctx context.Context, items []Item, ttl time.Duration) e
 	}
 	kitems := make([]kcache.Item, len(items))
 	for i, it := range items {
-		k, err := s.toKernelKey(ctx, it.Resource, it.Resource.Private)
+		k, err := s.toKernelKeyForWrite(ctx, it.Resource, ttl)
 		if err != nil {
 			return err
 		}
@@ -201,7 +318,7 @@ func (s *Scoped) Load(ctx context.Context, r Resource, ttl time.Duration, load f
 	if ctx == nil || ttl <= 0 || load == nil {
 		return nil, ErrInvalid
 	}
-	k, err := s.toKernelKey(ctx, r, r.Private)
+	k, err := s.toKernelKeyForWrite(ctx, r, ttl)
 	if err != nil {
 		return nil, err
 	}

@@ -308,9 +308,16 @@ func (m *manager) Within(ctx context.Context, o Options, callback func(context.C
 		if o.Propagation == Nested {
 			return reject(ErrRequired, nil)
 		}
-		admitted, admissionErr := scope.Admit(ctx)
+		admitCtx := ctx
+		if o.Mode == ReadWrite {
+			admitCtx = scope.WithLiveAuthority(ctx)
+		}
+		admitted, admissionErr := scope.Admit(admitCtx)
 		if admissionErr != nil {
 			return reject(admissionErr, admissionErr)
+		}
+		if o.Mode == ReadWrite {
+			admitted = scope.ClearLiveAuthority(admitted)
 		}
 		ctx = admitted
 		b, _ = scope.Current(ctx)

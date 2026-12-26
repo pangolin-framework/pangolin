@@ -58,7 +58,7 @@ func (m *Module) Configure(b module.RootBuilder) error {
 			opt(&explicitCfg)
 		}
 	}
-	hasExplicitPrefix := explicitCfg.prefix != ""
+	hasExplicitPrefix := explicitCfg.prefixSet
 	client := m.Client
 	baseOpts := append([]Option(nil), m.Options...)
 	provider := di.Provider{
@@ -68,7 +68,7 @@ func (m *Module) Configure(b module.RootBuilder) error {
 		Factory: func(ctx context.Context, r di.Resolver) (any, di.Cleanup, error) {
 			effectiveOpts := baseOpts
 			if !hasExplicitPrefix {
-				if hostOpts, err := di.ResolveCacheOptions(ctx, r); err == nil && hostOpts.KeyPrefix != "" {
+				if hostOpts, err := di.ResolveCacheOptions(ctx, r); err == nil {
 					effectiveOpts = append([]Option{WithPrefix(hostOpts.KeyPrefix)}, baseOpts...)
 				}
 			}

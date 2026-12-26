@@ -156,7 +156,7 @@ func (p *Provider) InvalidateNode(ctx context.Context, ref scope.ScopeRef) error
 }
 
 func (p *Provider) readCachedSnapshot(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef, anonymous bool) (Snapshot, hierarchyReadState, bool) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return Snapshot{}, hierarchyReadState{}, false
 	}
 	mk, mkErr := hierarchyMemoKey(ctx, ref, principal, anonymous)
@@ -296,7 +296,7 @@ func (p *Provider) confirmAncestors(ctx context.Context, tenantID string, missin
 }
 
 func (p *Provider) storeCachedSnapshot(ctx context.Context, principal scope.PrincipalRef, ref scope.ScopeRef, anonymous bool, st hierarchyReadState, snap Snapshot) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return
 	}
 	if mk, err := hierarchyMemoKey(ctx, ref, principal, anonymous); err == nil {
@@ -373,7 +373,7 @@ func (p *Provider) storeCachedSnapshot(ctx context.Context, principal scope.Prin
 }
 
 func (p *Provider) readCachedParents(ctx context.Context, b scope.ScopeBinding) ([]scope.ParentLink, kcache.Key, bool) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return nil, kcache.Key{}, false
 	}
 	if mk, err := hierarchyParentsMemoKey(b.Ref, b.Principal); err == nil {
@@ -411,7 +411,7 @@ func (p *Provider) readCachedParents(ctx context.Context, b scope.ScopeBinding) 
 }
 
 func (p *Provider) storeCachedParents(ctx context.Context, b scope.ScopeBinding, ck kcache.Key, links []scope.ParentLink) {
-	if uow.InWriteTransaction(ctx) {
+	if uow.InWriteTransaction(ctx) || scope.RequiresLiveAuthority(ctx) {
 		return
 	}
 	if mk, err := hierarchyParentsMemoKey(b.Ref, b.Principal); err == nil {
@@ -430,7 +430,14 @@ func (s *DeclarativeStore) invalidateNode(ctx context.Context, ref scope.ScopeRe
 	if s == nil || s.cache == nil || kcache.BackendOf(s.cache) == "nop" {
 		return
 	}
+	var keys []kcache.Key
 	if vk, err := hierarchyVerKey(ref); err == nil {
-		_ = uow.CacheInvalidateAfterCommit(ctx, s.cache, vk)
+		keys = append(keys, vk)
+	}
+	if hk, err := hierarchyAncHintKey(ref); err == nil {
+		keys = append(keys, hk)
+	}
+	if len(keys) > 0 {
+		_ = uow.CacheInvalidateAfterCommit(ctx, s.cache, keys...)
 	}
 }

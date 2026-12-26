@@ -799,10 +799,12 @@ func (s *Service) NotifyExpiring(ctx context.Context, target scope.ScopeRef, win
 			}
 			return notified, err
 		}
+		s.invalidateKey(ctx, target, k.ID, k.SecretHash, k.PrevSecretHash)
 		if s.cfg.OnExpiring != nil {
 			if err := s.cfg.OnExpiring(ctx, k); err != nil {
 				if rel, ok := s.cfg.Store.(expiryNotificationReleaser); ok {
 					_ = rel.ReleaseExpiryNotificationClaim(ctx, target, k.ID, now)
+					s.invalidateKey(ctx, target, k.ID, k.SecretHash, k.PrevSecretHash)
 				}
 				return notified, err
 			}
