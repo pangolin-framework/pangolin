@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -130,6 +131,7 @@ func Detach(ctx context.Context) context.Context {
 		return nil
 	}
 	ctx = clearSlots(ctx)
+	ctx = kcache.ClearRequestMemo(ctx)
 	ctx = completingVar.Clear(ctx)
 	ctx = scopeVar.Clear(ctx)
 	return ctx

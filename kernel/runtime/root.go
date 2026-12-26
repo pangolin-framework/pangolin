@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/di"
 	"github.com/pangolin-framework/pangolin/kernel/module"
@@ -179,6 +180,13 @@ func (h *host) startRoot(ctx context.Context, visit RootVisitor, roots []any) (e
 	if err = comp.provideBuiltIn(di.UIDGeneratorProvider(h.options.UID, nil)); err != nil {
 		return err
 	}
+	resolvedCacheOpts := cache.DefaultOptions()
+	if err = comp.provideBuiltIn(di.CacheOptionsProvider(&resolvedCacheOpts)); err != nil {
+		return err
+	}
+	if err = comp.provideBuiltIn(di.CacheProvider(h.options.Cache, &resolvedCacheOpts)); err != nil {
+		return err
+	}
 	defaults := map[string]string{}
 	var pending []pendingConfig
 	// Full phase barriers: all modules per phase, then the next phase. Each
@@ -222,7 +230,13 @@ func (h *host) startRoot(ctx context.Context, visit RootVisitor, roots []any) (e
 			return fmt.Errorf("options %s: %w", step.owner, err)
 		}
 	}
+	if resolvedCacheOpts, err = resolveCacheOptions(h.options.CacheOptions, h.reader); err != nil {
+		return err
+	}
 	if h.container, err = comp.seal(ctx); err != nil {
+		return err
+	}
+	if err = checkCacheBackend(ctx, h.container, resolvedCacheOpts); err != nil {
 		return err
 	}
 	if visit != nil {

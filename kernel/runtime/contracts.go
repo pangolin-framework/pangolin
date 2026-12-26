@@ -5,6 +5,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/uid"
@@ -22,6 +23,11 @@ type Options struct {
 	// UID injects the optional shared Singleton uid.Generator into the DI
 	// container (defaults to uid.NewV7 backed by the resolved Clock).
 	UID uid.Generator
+	// Cache injects the optional shared Singleton kernel/cache.Store into the
+	// DI container (defaults to bounded kernel/cache.Memory backed by Clock).
+	Cache cache.Store
+	// CacheOptions overrides host cache defaults before config.Reader overlays cache.*.
+	CacheOptions *cache.Options
 }
 
 type Host interface {
