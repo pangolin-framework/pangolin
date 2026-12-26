@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -293,7 +294,7 @@ func (s *Service) CreateDirectory(ctx context.Context, parentID, name string) (E
 // content/malware validation -> Short UOW 2 (finalize or fail+cleanup).
 // Explicitly refuses to run inside an already-open DB transaction!
 func (s *Service) Upload(ctx context.Context, req UploadRequest) (Entry, error) {
-	if ctx == nil || !ValidName(req.Name) || req.Reader == nil || req.ExpectedMaxSize <= 0 {
+	if ctx == nil || !ValidName(req.Name) || req.Reader == nil || req.ExpectedMaxSize <= 0 || req.ExpectedMaxSize == math.MaxInt64 {
 		return Entry{}, ErrInvalid
 	}
 	if err := uow.Check(ctx, false); err == nil {

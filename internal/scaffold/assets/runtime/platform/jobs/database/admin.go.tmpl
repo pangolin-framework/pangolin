@@ -83,16 +83,22 @@ func (s *CronStore) TriggerNow(ctx context.Context, scheduleName, actorID string
 			s.controlsTable(), d.Placeholders(1, 5),
 		)
 	}
-	_, err := s.DB.ExecContext(ctx, q, scheduleName, false, ts, actorID, ts)
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, q, scheduleName, false, ts, actorID, ts); err != nil {
 		return err
 	}
 	ins := fmt.Sprintf(
 		"INSERT INTO %s (id, schedule_name, is_global, tenant_id, scope_kind, scope_id, requested_by, requested_at, consumed_at) VALUES (%s)",
 		s.manualTriggersTable(), d.Placeholders(1, 9),
 	)
-	_, err = s.DB.ExecContext(ctx, ins, "cmt_"+rand.Text(), scheduleName, true, "", "", "", actorID, ts, nil)
-	return err
+	if _, err := tx.ExecContext(ctx, ins, "cmt_"+rand.Text(), scheduleName, true, "", "", "", actorID, ts, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetOwnerPaused pauses or resumes a Cron schedule strictly for owner.
@@ -128,11 +134,16 @@ func (s *CronStore) TriggerOwnerNow(ctx context.Context, scheduleName string, ow
 	}
 	d := s.Dialect.Effective()
 	ts := dbport.TimestampParam(d, now.UTC())
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	ins := fmt.Sprintf(
 		"INSERT INTO %s (id, schedule_name, is_global, tenant_id, scope_kind, scope_id, requested_by, requested_at, consumed_at) VALUES (%s)",
 		s.manualTriggersTable(), d.Placeholders(1, 9),
 	)
-	if _, err := s.DB.ExecContext(ctx, ins, "cmt_"+rand.Text(), scheduleName, false, owner.TenantID, owner.Kind, owner.ID, actorID, ts, nil); err != nil {
+	if _, err := tx.ExecContext(ctx, ins, "cmt_"+rand.Text(), scheduleName, false, owner.TenantID, owner.Kind, owner.ID, actorID, ts, nil); err != nil {
 		return err
 	}
 	var q string
@@ -149,8 +160,10 @@ func (s *CronStore) TriggerOwnerNow(ctx context.Context, scheduleName string, ow
 			s.ownerControlsTable(), d.Placeholders(1, 7),
 		)
 	}
-	_, err := s.DB.ExecContext(ctx, q, scheduleName, owner.TenantID, owner.Kind, owner.ID, false, actorID, ts)
-	return err
+	if _, err := tx.ExecContext(ctx, q, scheduleName, owner.TenantID, owner.Kind, owner.ID, false, actorID, ts); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // IsOwnerPaused reports whether owner has paused scheduleName.
@@ -258,11 +271,16 @@ func (s *CronStore) ConsumeManualTriggerByID(ctx context.Context, triggerID stri
 	}
 	d := s.Dialect.Effective()
 	ts := dbport.TimestampParam(d, consumedAt.UTC())
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	q := fmt.Sprintf(
 		"UPDATE %s SET consumed_at = %s WHERE id = %s AND consumed_at IS NULL",
 		s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	res, err := s.DB.ExecContext(ctx, q, ts, triggerID)
+	res, err := tx.ExecContext(ctx, q, ts, triggerID)
 	if err != nil {
 		return false, err
 	}
@@ -280,7 +298,7 @@ func (s *CronStore) ConsumeManualTriggerByID(ctx context.Context, triggerID stri
 	)
 	sel := fmt.Sprintf("SELECT schedule_name, is_global, requested_at FROM %s WHERE id = %s",
 		s.manualTriggersTable(), d.Placeholder(1))
-	if err := s.DB.QueryRowContext(ctx, sel, triggerID).Scan(&schedName, &rawGlobal, &rawReq); err != nil {
+	if err := tx.QueryRowContext(ctx, sel, triggerID).Scan(&schedName, &rawGlobal, &rawReq); err != nil {
 		return false, err
 	}
 	isGlobal, err := dbport.ParseBool(rawGlobal)
@@ -295,7 +313,7 @@ func (s *CronStore) ConsumeManualTriggerByID(ctx context.Context, triggerID stri
 		var rem int64
 		cntQ := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE schedule_name = %s AND is_global = %s AND consumed_at IS NULL",
 			s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2))
-		if err := s.DB.QueryRowContext(ctx, cntQ, schedName, true).Scan(&rem); err != nil {
+		if err := tx.QueryRowContext(ctx, cntQ, schedName, true).Scan(&rem); err != nil {
 			return false, err
 		}
 		if rem == 0 {
@@ -303,10 +321,13 @@ func (s *CronStore) ConsumeManualTriggerByID(ctx context.Context, triggerID stri
 				"UPDATE %s SET manual_trigger_at = NULL WHERE schedule_name = %s AND manual_trigger_at IS NOT NULL AND manual_trigger_at <= %s",
 				s.controlsTable(), d.Placeholder(1), d.Placeholder(2),
 			)
-			if _, err := s.DB.ExecContext(ctx, clrQ, schedName, dbport.TimestampParam(d, reqAt.UTC())); err != nil {
+			if _, err := tx.ExecContext(ctx, clrQ, schedName, dbport.TimestampParam(d, reqAt.UTC())); err != nil {
 				return false, err
 			}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -373,11 +394,16 @@ func (s *CronStore) ConsumeManualTrigger(ctx context.Context, scheduleName strin
 	}
 	d := s.Dialect.Effective()
 	ts := dbport.TimestampParam(d, triggerAt.UTC())
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	q := fmt.Sprintf(
 		"UPDATE %s SET manual_trigger_at = NULL WHERE schedule_name = %s AND manual_trigger_at IS NOT NULL AND manual_trigger_at <= %s",
 		s.controlsTable(), d.Placeholder(1), d.Placeholder(2),
 	)
-	res, err := s.DB.ExecContext(ctx, q, scheduleName, ts)
+	res, err := tx.ExecContext(ctx, q, scheduleName, ts)
 	if err != nil {
 		return false, err
 	}
@@ -389,12 +415,15 @@ func (s *CronStore) ConsumeManualTrigger(ctx context.Context, scheduleName strin
 		"UPDATE %s SET consumed_at = %s WHERE schedule_name = %s AND is_global = %s AND consumed_at IS NULL AND requested_at <= %s",
 		s.manualTriggersTable(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
-	trigRes, err := s.DB.ExecContext(ctx, trigQ, ts, scheduleName, true, ts)
+	trigRes, err := tx.ExecContext(ctx, trigQ, ts, scheduleName, true, ts)
 	if err != nil {
 		return false, err
 	}
 	trigAff, err := trigRes.RowsAffected()
 	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return aff > 0 || trigAff > 0, nil

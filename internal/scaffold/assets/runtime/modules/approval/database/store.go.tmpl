@@ -47,6 +47,7 @@ type Store struct {
 
 var _ approval.Store = (*Store)(nil)
 var _ approval.TaskAdminStore = (*Store)(nil)
+var _ approval.StageRoundStore = (*Store)(nil)
 
 func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	if db == nil {
@@ -92,11 +93,15 @@ func (s *Store) InsertRequest(ctx context.Context, req approval.Request) error {
 	}
 	d := s.Dialect.Effective()
 	ts := dbport.TimestampParam(d, req.CreatedAt.UTC())
+	round := req.CurrentStageRound
+	if round <= 0 {
+		round = 1
+	}
 	q := fmt.Sprintf(
-		"INSERT INTO %s (id, tenant_id, scope_kind, scope_id, workflow_instance_id, resource_type, resource_id, snapshot_hash, maker_kind, maker_id, current_stage, quorum_mode, quorum_required, status, version, created_at, updated_at) VALUES (%s)",
-		s.reqTbl(), d.Placeholders(1, 17),
+		"INSERT INTO %s (id, tenant_id, scope_kind, scope_id, workflow_instance_id, resource_type, resource_id, snapshot_hash, maker_kind, maker_id, current_stage, current_stage_round, quorum_mode, quorum_required, status, version, created_at, updated_at) VALUES (%s)",
+		s.reqTbl(), d.Placeholders(1, 18),
 	)
-	_, err = ex.Exec(ctx, q, req.ID, req.TenantID, req.ScopeKind, req.ScopeID, req.WorkflowInstanceID, req.ResourceType, req.ResourceID, req.SnapshotHash, req.Maker.Kind, req.Maker.ID, req.CurrentStage, string(req.QuorumMode), req.QuorumRequired, req.Status, req.Version, ts, ts)
+	_, err = ex.Exec(ctx, q, req.ID, req.TenantID, req.ScopeKind, req.ScopeID, req.WorkflowInstanceID, req.ResourceType, req.ResourceID, req.SnapshotHash, req.Maker.Kind, req.Maker.ID, req.CurrentStage, round, string(req.QuorumMode), req.QuorumRequired, req.Status, req.Version, ts, ts)
 	return err
 }
 
@@ -107,7 +112,7 @@ func (s *Store) GetRequest(ctx context.Context, id string) (approval.Request, bo
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT id, tenant_id, scope_kind, scope_id, workflow_instance_id, resource_type, resource_id, snapshot_hash, maker_kind, maker_id, current_stage, quorum_mode, quorum_required, status, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		"SELECT id, tenant_id, scope_kind, scope_id, workflow_instance_id, resource_type, resource_id, snapshot_hash, maker_kind, maker_id, current_stage, current_stage_round, quorum_mode, quorum_required, status, version, created_at, updated_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		s.reqTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	row, err := s.readRow(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id)
@@ -117,7 +122,7 @@ func (s *Store) GetRequest(ctx context.Context, id string) (approval.Request, bo
 	var req approval.Request
 	var modeStr string
 	var rawC, rawU any
-	if err := row.Scan(&req.ID, &req.TenantID, &req.ScopeKind, &req.ScopeID, &req.WorkflowInstanceID, &req.ResourceType, &req.ResourceID, &req.SnapshotHash, &req.Maker.Kind, &req.Maker.ID, &req.CurrentStage, &modeStr, &req.QuorumRequired, &req.Status, &req.Version, &rawC, &rawU); err != nil {
+	if err := row.Scan(&req.ID, &req.TenantID, &req.ScopeKind, &req.ScopeID, &req.WorkflowInstanceID, &req.ResourceType, &req.ResourceID, &req.SnapshotHash, &req.Maker.Kind, &req.Maker.ID, &req.CurrentStage, &req.CurrentStageRound, &modeStr, &req.QuorumRequired, &req.Status, &req.Version, &rawC, &rawU); err != nil {
 		if errors.Is(err, dbport.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
 			return approval.Request{}, false, nil
 		}
@@ -159,11 +164,15 @@ func (s *Store) InsertTask(ctx context.Context, t approval.Task) error {
 		return err
 	}
 	d := s.Dialect.Effective()
+	round := t.StageRound
+	if round <= 0 {
+		round = 1
+	}
 	q := fmt.Sprintf(
-		"INSERT INTO %s (id, tenant_id, scope_kind, scope_id, request_id, stage, assignee_kind, assignee_id, state, created_at) VALUES (%s)",
-		s.taskTbl(), d.Placeholders(1, 10),
+		"INSERT INTO %s (id, tenant_id, scope_kind, scope_id, request_id, stage, stage_round, assignee_kind, assignee_id, state, created_at) VALUES (%s)",
+		s.taskTbl(), d.Placeholders(1, 11),
 	)
-	_, err = ex.Exec(ctx, q, t.ID, t.TenantID, t.ScopeKind, t.ScopeID, t.RequestID, t.Stage, t.Assignee.Kind, t.Assignee.ID, t.State, dbport.TimestampParam(d, t.CreatedAt.UTC()))
+	_, err = ex.Exec(ctx, q, t.ID, t.TenantID, t.ScopeKind, t.ScopeID, t.RequestID, t.Stage, round, t.Assignee.Kind, t.Assignee.ID, t.State, dbport.TimestampParam(d, t.CreatedAt.UTC()))
 	return err
 }
 
@@ -174,7 +183,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (approval.Task, bool, er
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
+		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, stage_round, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		s.taskTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
 	)
 	row, err := s.readRow(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id)
@@ -198,10 +207,23 @@ func (s *Store) ListTasksByRequestStage(ctx context.Context, requestID, stage st
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND request_id = %s AND stage = %s ORDER BY created_at ASC",
+		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, stage_round, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND request_id = %s AND stage = %s ORDER BY created_at ASC",
 		s.taskTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
 	)
 	return s.queryTasks(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, requestID, stage)
+}
+
+func (s *Store) ListTasksByRequestStageRound(ctx context.Context, requestID, stage string, stageRound int64) ([]approval.Task, error) {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, scope.ErrDenied
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, stage_round, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND request_id = %s AND stage = %s AND stage_round = %s ORDER BY created_at ASC",
+		s.taskTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	return s.queryTasks(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, requestID, stage, stageRound)
 }
 
 func (s *Store) ListPendingTasksForAssignee(ctx context.Context, assignee scope.PrincipalRef, limit int) ([]approval.Task, error) {
@@ -214,7 +236,7 @@ func (s *Store) ListPendingTasksForAssignee(ctx context.Context, assignee scope.
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND assignee_kind = %s AND assignee_id = %s AND state = 'pending' ORDER BY created_at ASC LIMIT %s",
+		"SELECT id, tenant_id, scope_kind, scope_id, request_id, stage, stage_round, assignee_kind, assignee_id, state, acted_by_id, delegated_from_id, comment, created_at, acted_at FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND assignee_kind = %s AND assignee_id = %s AND state = 'pending' ORDER BY created_at ASC LIMIT %s",
 		s.taskTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
 	)
 	return s.queryTasks(ctx, q, b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, assignee.Kind, assignee.ID, limit)
@@ -297,10 +319,58 @@ func (s *Store) UpdateRequestStage(ctx context.Context, id, stage string, expect
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET current_stage = %s, version = version + 1, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND version = %s AND status = 'pending'",
+		"UPDATE %s SET current_stage = %s, current_stage_round = current_stage_round + 1, version = version + 1, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND version = %s AND status = 'pending'",
 		s.reqTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
 	)
 	res, err := ex.Exec(ctx, q, stage, dbport.TimestampParam(d, updatedAt.UTC()), b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id, expectedVersion)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected == 0 {
+		return approval.ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) UpdateRequestStageRound(ctx context.Context, id, stage string, stageRound int64, quorumRequired int, expectedVersion int64, updatedAt time.Time) error {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET current_stage = %s, current_stage_round = %s, quorum_required = %s, version = version + 1, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND version = %s AND status = 'pending'",
+		s.reqTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+	)
+	res, err := ex.Exec(ctx, q, stage, stageRound, quorumRequired, dbport.TimestampParam(d, updatedAt.UTC()), b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id, expectedVersion)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected == 0 {
+		return approval.ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) UpdateRequestQuorum(ctx context.Context, id string, quorumRequired int, expectedVersion int64, updatedAt time.Time) error {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return scope.ErrDenied
+	}
+	ex, err := dbport.Current(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET quorum_required = %s, version = version + 1, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND version = %s AND status = 'pending'",
+		s.reqTbl(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7),
+	)
+	res, err := ex.Exec(ctx, q, quorumRequired, dbport.TimestampParam(d, updatedAt.UTC()), b.Ref.TenantID, b.Ref.Kind, b.Ref.ID, id, expectedVersion)
 	if err != nil {
 		return err
 	}
@@ -377,7 +447,7 @@ func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]approv
 func scanTask(r interface{ Scan(...any) error }) (approval.Task, error) {
 	var t approval.Task
 	var rawC, rawA any
-	if err := r.Scan(&t.ID, &t.TenantID, &t.ScopeKind, &t.ScopeID, &t.RequestID, &t.Stage, &t.Assignee.Kind, &t.Assignee.ID, &t.State, &t.ActedByID, &t.DelegatedFromID, &t.Comment, &rawC, &rawA); err != nil {
+	if err := r.Scan(&t.ID, &t.TenantID, &t.ScopeKind, &t.ScopeID, &t.RequestID, &t.Stage, &t.StageRound, &t.Assignee.Kind, &t.Assignee.ID, &t.State, &t.ActedByID, &t.DelegatedFromID, &t.Comment, &rawC, &rawA); err != nil {
 		return approval.Task{}, err
 	}
 	t.CreatedAt, _ = dbport.ParseTimestamp(rawC)

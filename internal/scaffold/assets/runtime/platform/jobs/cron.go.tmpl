@@ -572,8 +572,13 @@ func (s *CronScheduler) Tick(ctx context.Context) (TickReport, error) {
 					rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: terr})
 					continue
 				}
-				for _, trig := range triggers {
-					s.dispatchPendingManualTrigger(ctx, scopedCtrl, cs, trig, now, &rep)
+				if len(triggers) > 0 {
+					for _, trig := range triggers {
+						s.dispatchPendingManualTrigger(ctx, scopedCtrl, cs, trig, now, &rep)
+					}
+				} else if hasCtrl && ctrl.ManualTriggerAt != nil {
+					// Defense-in-depth fallback for pre-4960013 manual_trigger_at markers.
+					s.dispatchManual(ctx, ctrlStore, cs, *ctrl.ManualTriggerAt, now, &rep)
 				}
 			} else if hasCtrl && ctrl.ManualTriggerAt != nil {
 				s.dispatchManual(ctx, ctrlStore, cs, *ctrl.ManualTriggerAt, now, &rep)
@@ -666,6 +671,12 @@ func (s *CronScheduler) dispatchPendingManualTrigger(ctx context.Context, ctrlSt
 		if !cs.def.PerTenant {
 			if trig.Owner == cs.def.FixedOwner {
 				owners = []scope.ScopeRef{cs.def.FixedOwner}
+			} else {
+				rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, TenantID: trig.Owner.TenantID, Err: scope.ErrDenied})
+				if _, err := ctrlStore.ConsumeManualTriggerByID(ctx, trig.ID, now); err != nil {
+					rep.Errors = append(rep.Errors, TickError{Schedule: cs.def.Name, Err: err})
+				}
+				return
 			}
 		} else {
 			if s.tenants == nil {
@@ -679,6 +690,13 @@ func (s *CronScheduler) dispatchPendingManualTrigger(ctx context.Context, ctrlSt
 			}
 			if slices.Contains(tenants, trig.Owner.TenantID) {
 				owners = []scope.ScopeRef{trig.Owner}
+			} else {
+				rep.Errors = append(rep.Errors, TickError{
+					Schedule: cs.def.Name,
+					TenantID: trig.Owner.TenantID,
+					Err:      fmt.Errorf("%w: manual trigger %s target tenant %q not active", ErrInvalid, trig.ID, trig.Owner.TenantID),
+				})
+				return
 			}
 		}
 	}
