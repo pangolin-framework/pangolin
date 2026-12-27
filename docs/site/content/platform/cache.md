@@ -102,7 +102,7 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 ---
 
-## 7. 統一快取抽象與 Host DI 注入（`kernel/cache`，v0.11.0 開發中）
+## 7. 統一快取抽象與 Host DI 注入（`kernel/cache`，v0.11.0）
 
 `v0.11.0` 新增零內部依賴的 `kernel/cache` 作為全框架統一的快取 Port，並比照 `kernel/clock` 由 Host 透過 DI 內建注入：
 

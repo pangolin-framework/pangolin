@@ -40,7 +40,7 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 
 Passing `--preset crud --depends persistence,authorization` generates a compliant CRUD vertical slice without `isAdmin` bypasses or hardcoded `CHECK(scope_kind='tenant')` constraints (see details below). Unknown presets (such as `--preset unknown`) are rejected immediately without modifying any files.
 
-### `--preset scope` (`v0.11.0-dev`)
+### `--preset scope` (Supported Since `v0.11.0`)
 
 Passing `--preset scope --depends persistence,authorization` generates a declarative custom `ScopeKind` module backed by `security/scope/hierarchy` (with optional PostgreSQL `persistence/scopecatalog` support), ready for parent-edge declarations, `private`/`internal`/`public` visibility, and slug-based routing while coexisting safely with `modules/organization`. See [Resource Scopes](../security/resource-scopes.md).
 

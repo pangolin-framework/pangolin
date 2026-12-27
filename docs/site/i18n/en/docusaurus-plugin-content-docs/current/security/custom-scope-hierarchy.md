@@ -1,3 +1,8 @@
+---
+title: Custom Scope Hierarchies and Scoped Robots
+description: Mount multi-hop and diamond-DAG parallel isolation hierarchies using persistence/scopecatalog, security/scope/hierarchy, and CLI --preset scope with zero ALTER TABLE changes.
+---
+
 # Custom Scope Hierarchies and Scoped Robots
 
 panGOlin Framework v0.11.0 introduces `persistence/scopecatalog`, `security/scope/hierarchy`, and the CLI `--preset scope` generator so applications can mount arbitrary multi-hop (up to 8 levels) and diamond-DAG parallel isolation hierarchies with **zero `ALTER TABLE` changes** on existing `ScopeAware` tables.

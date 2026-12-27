@@ -49,7 +49,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   8. 用 CLI 生成獨立專案 ──▶ 9. 依需求深入資料存取、多租戶、可靠事件與背景工作
 ```
 
-1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.10.0` 套件。
+1. **[安裝與建立專案](getting-started/installation.md)**：建立獨立的 `hello-pangolin` Go 專案並安裝 `panGOlin v0.11.0` 套件。
 2. **[第一個應用](getting-started/quickstart.mdx)**：寫出第一個模組並透過 `app.Run` 啟動與優雅停機。
 3. **[安排你的應用程式（架構總覽）](concepts/architecture.md)**：先建立全站共用的心智地圖——看懂分層職責、啟動生命週期與單一請求管線。從 v0.9.0 起，也可從[實體](domain/entity.md)與[值物件](domain/value-objects.md)開始，再看[聚合根](domain/aggregate-root.md)如何維護規則、[領域服務](domain/domain-service.md)如何計算折扣、[儲存庫](domain/repository.md)如何保存訂單，以及[領域事件](domain/domain-event.md)如何傳遞結果。最後用[書店結帳實戰](domain/checkout.mdx)把六個概念串成 HTTP API。
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
@@ -64,9 +64,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 版本演進與目前支援現況（v0.11.0-dev）
+## 版本演進與目前支援現況（v0.11.0）
 
-本分支為開發中的 **panGOlin Framework `v0.11.0-dev`**（建構於 `v0.10.0` 正式版本之上）。已發布版本（`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）之完整文件保留於上方版本選單；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代。
+本分支對應 **panGOlin Framework `v0.11.0`** 正式版本。已發布版本（`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）之完整文件保留於上方版本選單；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代。
 
 - **v0.1.0** — 核心基座
   - 模組與交易：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與 `CommandResult`／`QueryResult`
@@ -104,10 +104,10 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   - 開發體驗：[功能與套件選型導覽](getting-started/capability-catalog.md)（置頂於 `llms.txt`）、[公開測試工具箱（`pangolintest`）](reference/testing-harness.md)、[`--preset crud` 與 `modules/books/`](reference/cli.md)
   - 隔離與資料：[選配 `kernel/uid`](fundamentals/uid.md)、[PostgreSQL RLS 雙態與 `reconcile-rls`](data/postgresql.md)、[可自訂／平行 Scope DAG SPI](security/resource-scopes.md)
   - 邊界與護欄：[`CORS`／`CSRF`／`SSE`／串流上下傳](security/http-middleware.md)、[全模式 API 版本控管](security/api-versioning.md)、[`platform/httpclient` 與 RFC 8693 換證](security/http-propagation.md)、[`pangolin check` 鐵籠護欄](reference/archguard-and-anti-patterns.md)
-- **v0.11.0-dev** — 企業合規、業務協作與維運控制面（開發中）
+- **v0.11.0** — 企業合規、業務協作、分散式快取與維運控制面
   - Scope 與合規：[`security/scope/hierarchy`、`persistence/scopecatalog` 與 `--preset scope`](security/resource-scopes.md)、[PII 欄位加密／盲索引與稽核差異](security/pii-and-audit-diff.md)
-  - 業務協作與檔案：[物件中繼資料／評論／編輯鎖](modules/object-collaboration.md)、[郵件與站內通知](modules/notifications-and-mail.md)、[檔案管理、CSV 與隔離 `platform/tabular/excel`](modules/file-management-and-tabular.md)
-  - 審批與維運：[審批流程與動態工作流](modules/approvals-and-dynamic-workflow.md)、[Tenant 管理與 Events／Jobs HTTP 控制面](platform/tenant-management-and-ops.md)
+  - 業務協作與檔案：[物件中繼資料、簽出鎖與分享連結 v2](modules/object-collaboration.md)、[郵件與站內通知](modules/notifications-and-mail.md)、[檔案管理、CSV 與隔離 `platform/tabular/excel`](modules/file-management-and-tabular.md)
+  - 審批、快取與維運：[審批流程與動態工作流](modules/approvals-and-dynamic-workflow.md)、[`kernel/cache` 統一快取抽象與 12 條熱路徑快取（ADR27）](platform/cache.md)、[Tenant 管理與 Events／Jobs HTTP 控制面](platform/tenant-management-and-ops.md)
 
 > **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 

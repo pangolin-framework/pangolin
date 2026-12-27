@@ -1,3 +1,8 @@
+---
+title: 自訂權限隔離階層與專案機器人
+description: 透過 persistence/scopecatalog、security/scope/hierarchy 與 CLI --preset scope，在不修改既有業務表的前提下掛載多層與平行菱形 DAG 權限隔離階層。
+---
+
 # 自訂權限隔離階層與專案機器人
 
 panGOlin Framework v0.11.0 透過 `persistence/scopecatalog`、`security/scope/hierarchy` 與 CLI `--preset scope`，讓下游專案能在**不修改既有業務表（零 `ALTER TABLE`、無 `CHECK(scope_kind='tenant')`）**的前提下，掛載任意深度（最多 8 層）與平行菱形 DAG 之權限隔離階層。

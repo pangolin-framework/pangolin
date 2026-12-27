@@ -51,7 +51,8 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | ドメイン | Go Import パス | 提供形態 | `MigrationsFor` | Scope 挙動 |
 |---|---|---|---|---|
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/ambient` | コア内蔵 | なし | 不変コンテキストチェーン |
-| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | コア内蔵 | なし | Host 起動・`WithUID` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | コア内蔵 | なし | Host 起動・`WithUID`・`WithCache` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/cache` | コア内蔵 | なし | 統一キャッシュポート・Min-heap・リクエストメモ |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/clock` | コア内蔵 | なし | 組み込み DI Singleton |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | コア内蔵 | なし | 階層設定・`EnvSource` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/di` | コア内蔵 | なし | 明示的可視性 DI |
@@ -129,4 +130,4 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | コア内蔵 | なし | 公開統合テストハーネス（SQLite/Goose） |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | コア内蔵 | なし | 静的ガードレール・AI 鉄籠 |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/observability` | コア内蔵 | なし | OpenTelemetry・`TraceParent` |
-| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | なし | `new`・`module add --preset crud`・`check`・`migrate reconcile-rls` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | なし | `new`・`module add --preset service\|crud\|scope`・`check`・`migrate reconcile-rls` |

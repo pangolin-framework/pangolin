@@ -104,7 +104,7 @@ python scripts/verify.py gate --commit <完整來源 SHA>
   - **T4 屏障併發、`-race` 與故障注入**：驗證單飛取消防毒化、CAS 競態、MySQL 無死鎖併發序列／稽核雜湊鏈與 UOW 故障復原。
   - **T5 真實三資料庫跨引擎測試**：透過 `./tests/database` 與 `./tests/portability` 在真實 PostgreSQL 18.7、MySQL 8.4 與 SQLite 驗證跨引擎與對抗邊界案例。
   - **T6 契約、架構護欄、獨立文件編譯與 E2E**：整合 `contracts.py`、`tools/archguard`、`check_docs_imports.py`、三語 Docusaurus 建置／版本驗證、分程序 E2E 與 5 項發布演練。
-  - **T7 效能基準防退化**：透過 `scripts/test_quality_gate.py --run-bench` 編譯並冒煙執行全部 14 個 `Benchmark*` 套件（`-benchtime=1x`）。
+  - **T7 效能基準防退化**：透過 `scripts/test_quality_gate.py --run-bench` 編譯並冒煙執行全部 15 個 `Benchmark*` 套件（`-benchtime=1x`）。
 
 ## 4. 清理隔離環境
 
@@ -118,6 +118,7 @@ docker compose -p pangolin-verify-dev -f deploy/compose/ci.yaml down --volumes -
 ## 延伸閱讀
 
 - [倉庫目錄指南](repository-layout.md)
+- [v0.11.0 驗收證據總覽](../evidence/v0.11.0.md)
 - [v0.10.0 驗收證據總覽](../evidence/v0.10.0.md)
 - [v0.9.2 驗收證據總覽](../evidence/v0.9.2.md)
 - [v0.9.1 驗收證據總覽](../evidence/v0.9.1.md)

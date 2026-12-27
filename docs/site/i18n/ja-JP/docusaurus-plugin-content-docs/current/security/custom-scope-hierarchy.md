@@ -1,3 +1,8 @@
+---
+title: カスタム権限分離階層とプロジェクトロボット
+description: persistence/scopecatalog・security/scope/hierarchy・CLI --preset scope を用いて、既存業務テーブルの ALTER TABLE なしで多段・並列ダイヤモンド DAG 分離階層を構築します。
+---
+
 # カスタム権限分離階層とプロジェクトロボット
 
 panGOlin Framework v0.11.0 は `persistence/scopecatalog`、`security/scope/hierarchy`、および CLI `--preset scope` を提供し、既存の `ScopeAware` 業務テーブルへの **`ALTER TABLE` なし**で、最大 8 階層の多段・並列ダイヤモンド DAG 分離階層を構築できます。

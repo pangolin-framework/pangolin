@@ -17,9 +17,9 @@ description: A modular application framework for Go engineers with explicit DI, 
 
 For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
 
-## Release History & Current Scope (`v0.11.0-dev`)
+## Release History & Current Scope (`v0.11.0`)
 
-This branch documents **panGOlin Framework `v0.11.0-dev`** (in development on top of `v0.10.0`). Released snapshots (`v0.10.0`, `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0`) remain frozen in the version switcher; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+.
+This branch documents **panGOlin Framework `v0.11.0`**. Released snapshots (`v0.10.0`, `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0`) remain frozen in the version switcher; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+.
 
 - **v0.1.0** — Core Foundation
   - Modules & UOW: Root assembly with constructor DI, layered config, graceful shutdown, UOW (`Required` / `RequiresNew`), and `CommandResult` / `QueryResult`
@@ -57,9 +57,9 @@ This branch documents **panGOlin Framework `v0.11.0-dev`** (in development on to
   - Developer Experience: [Capability & Package Catalog](getting-started/capability-catalog.md) (pinned in `llms.txt`), [`pangolintest` harness](reference/testing-harness.md), and [`--preset crud` / `modules/books/`](reference/cli.md)
   - Isolation & Data: [Optional `kernel/uid`](fundamentals/uid.md), [dual-mode PostgreSQL RLS & `reconcile-rls`](data/postgresql.md), and [custom/parallel Scope DAG SPI](security/resource-scopes.md)
   - Boundaries & Guardrails: [`CORS`/`CSRF`/`SSE`/streaming](security/http-middleware.md), [multi-mode API versioning](security/api-versioning.md), [`platform/httpclient` & RFC 8693 exchange](security/http-propagation.md), and [`pangolin check` iron cage](reference/archguard-and-anti-patterns.md)
-- **v0.11.0-dev** — Enterprise Compliance, Business Collaboration & Ops Control Plane (in development)
+- **v0.11.0** — Enterprise Compliance, Business Collaboration, Distributed Cache & Ops Control Plane
   - Scope & Compliance: [`security/scope/hierarchy`, `persistence/scopecatalog` & `--preset scope`](security/resource-scopes.md), and [PII field encryption, blind indexes & audit diff](security/pii-and-audit-diff.md)
-  - Collaboration & Files: [Object metadata, comments & edit locks](modules/object-collaboration.md), [mail & in-app notifications](modules/notifications-and-mail.md), and [file management, CSV & isolated `platform/tabular/excel`](modules/file-management-and-tabular.md)
-  - Approvals & Ops: [Approvals & dynamic workflow](modules/approvals-and-dynamic-workflow.md), and [tenant management & Events/Jobs HTTP control planes](platform/tenant-management-and-ops.md)
+  - Collaboration & Files: [Object metadata, edit locks & share links v2](modules/object-collaboration.md), [mail & in-app notifications](modules/notifications-and-mail.md), and [file management, CSV & isolated `platform/tabular/excel`](modules/file-management-and-tabular.md)
+  - Approvals, Cache & Ops: [Approvals & dynamic workflow](modules/approvals-and-dynamic-workflow.md), [`kernel/cache` unified cache port & 12 hot-path caches (ADR27)](platform/cache.md), and [tenant management & Events/Jobs HTTP control planes](platform/tenant-management-and-ops.md)
 
 > **Usage Boundary**: Public docs cover only implemented and verified features. Before adopting in production, review **[Feature Compatibility & Support Boundaries](reference/compatibility.md)** for database and module boundaries.

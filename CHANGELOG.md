@@ -5,6 +5,43 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-27
+
+Delivers developer-defined and parallel scope hierarchies (`security/scope/hierarchy`, `persistence/scopecatalog`, CLI `--preset scope`), field-level PII encryption/blind indexes and diff auditing (`security/pii`, `platform/audit/diff.go`), object collaboration (`modules/objectmetadata`, `modules/objectlocking`, `modules/sharelink` v2), stdlib SMTP mail and multi-channel notifications (`platform/mail`, `modules/notification`), virtual file management and streaming tabular I/O (`modules/filemanagement`, `platform/tabular`, isolated sub-module `platform/tabular/excel` using `excelize/v2`), dynamic workflow graphs and human approval governance (`modules/workflow`, `modules/approval`), Host tenant lifecycle and Events/Jobs HTTP control planes (`modules/tenantmanagement`, `events/http`, `platform/jobs/http`), and unified distributed caching with 12 hot-path caches (`kernel/cache`, `persistence/uow` tx-aware cache helpers, `platform/cache.NewScoped`, `platform/cache/redis.Module`, ADR27) plus `platform/settings.ResolveTenant`. Includes additive migrations `4959999` (PG/MySQL) and `4960001`–`4960018`, with zero new third-party dependencies in root `go.mod` and zero historical `.sql` migration edits.
+See [docs/release-notes/0.11.0.md](docs/release-notes/0.11.0.md) and [docs/evidence/v0.11.0.md](docs/evidence/v0.11.0.md).
+
+### Added
+
+- **Declarative & Parallel Scope Hierarchies (`persistence/scopecatalog`, `security/scope/hierarchy`, `modules/aiworkspace`, `cmd/pangolin`)**:
+  - Added open `resource_scopes` catalog helper (`4960001_scope_authority_open_catalog.sql`, PostgreSQL), `aiworkspace` ancestry RLS (`4960002_aiworkspace_ancestry_rls.sql`, PostgreSQL), and declarative multi-parent/parallel scope hierarchy module (`4960003_declarative_scopes.sql`, 3 engines), coexisting with `modules/organization` and zero `ALTER TABLE` on existing `ScopeAware` tables.
+  - Added `pangolin module add <name> --preset scope --depends persistence,authorization`.
+- **Field-Level PII Protection & Structured Audit Diffs (`security/pii`, `platform/audit`)**:
+  - Added `security/pii` with versioned AES-256-GCM encryption bound to `(tenant, table, column)` AAD, deterministic HMAC-SHA256 blind indexes, masking, and mandatory UOW-audited `Unmask`.
+  - Added `platform/audit/diff.go` (`NewDiff` / `DiffBuilder`) rejecting unmasked sensitive keys.
+- **Object Collaboration (`domain/lockable.go`, `modules/objectmetadata`, `modules/objectlocking`, `modules/sharelink`)**:
+  - Added `modules/objectmetadata` (`4960004_objectmetadata.sql`, FK-free namespace registry, `ExistsSubquery`, batch lookup, usage, orphan purge).
+  - Added `modules/objectlocking` (`4960005_objectlocking.sql`, WebDAV-style hashed `lkt_` tokens, ambient propagation cleared by `uow.Detach`, audited `ForceBreak`, plus `modules/objectversioning/objectlocking` bridge).
+  - Upgraded `modules/sharelink` v2 (`4960006_sharelink_v2.sql`, short-code hash lookups, `SuspendMiddleware()`, `modules/sharelink/organization` bridge, and verified downstream share claim propagation in `transport/http/propagation`).
+- **Stdlib Mail & Multi-Channel Notifications (`platform/mail`, `modules/notification`)**:
+  - Added pure-stdlib `platform/mail` (SMTP/STARTTLS/TLS, CRLF injection guard, localized `vfs` auto-escaped multipart templates) and `modules/notification` (`4960007_notification.sql`, inbox, opt-out preferences, mandatory security categories, and `modules/notification/realtime` bridge).
+- **Virtual File Management & Streaming Tabular I/O (`modules/filemanagement`, `platform/tabular`, `platform/tabular/excel`)**:
+  - Added `modules/filemanagement` (`4960008_filemanagement.sql`, `4960015_filemanagement_scoped_parent.sql`, `4959999_filemanagement_recover_parents.sql` PG/MySQL, `4960017_filemanagement_recover_parents.sql` SQLite) with short-UOW quota reservations (`403 QUOTA_EXCEEDED`), non-tx streaming I/O (`ErrTxForbidden`), magic-header MIME validation, `ActiveNameKey`, `VisibilityFilter`, trash/restore batching, and `RunCleanup`.
+  - Added zero-dep `platform/tabular` streaming CSV with formula/DDE injection guard and isolated publishable Go sub-module `platform/tabular/excel` (`excelize/v2`).
+- **Dynamic Workflow Graphs & Approval Governance (`modules/workflow`, `modules/approval`)**:
+  - Added dynamic JSON workflow graph compilation (`4960009_workflow_dynamic.sql`, rejecting unregistered activities and sync cycles, pinning `definition_version`) and `modules/approval` (`4960010_approval.sql`, `4960014_approval_stage_round.sql`, `4960018_approval_pending_rounds.sql`) with Maker != Checker penetrating delegation chains, quorum/stage rounds, snapshot SHA-256 verification, `Reassign`, and `ReturnToStage`.
+- **Host Tenant Lifecycle & Ops HTTP Control Planes (`modules/tenantmanagement`, `events/http`, `platform/jobs/http`)**:
+  - Added `modules/tenantmanagement` (`4960011_tenantmanagement.sql` + `Host-only` `http` with encrypted DSNs), `events/database/admin.go` + `events/http` (zero `modules/*` imports, DLQ stats/replay with trace validation), and `platform/jobs/database/admin.go` + `platform/jobs/http` (`4960012_jobs_cron_control.sql`, `4960013_jobs_cron_owner_controls.sql`, `4960016_jobs_cron_backfill.sql`).
+- **Unified Distributed Cache & Hot-Path Caching (`kernel/cache`, `persistence/uow`, `platform/cache`, `platform/cache/redis`, `platform/settings`, ADR27)**:
+  - Added zero-internal-dep `kernel/cache` (`Store`, `SetNXStore`/`LoadEpoch`, `Typed[T]`, O(log N) min-heap eviction, request-scoped memo installed at HTTP/jobs/inbox entrypoints and cleared on `uow.Detach`/`Impersonate`), host DI injection (`app.WithCache`, `app.WithCacheOptions`, `cache.require_distributed`), `persistence/uow` tx-aware helpers (`InWriteTransaction`, `AfterCommit`, `CacheReadThrough`, `CacheReadStamped`, `CacheInvalidateAfterCommit`), `platform/cache.NewScoped` (SHA-256 `AuthorityRevision` and `pver` O(1) invalidation), and `platform/cache/redis` `NewKernelCache`/`Module`.
+  - Wired 12 hot paths (`keyring`, `identity`, `apikey`, `tenancy`, `organization`, `scope/hierarchy`, `policy`, `settings`, `features`, `i18n`, `tenantmanagement`, `tenantdb`) and added `platform/settings.ResolveTenant` for runtime tenant policies on `identity` and `apikey`.
+
+### Fixed
+
+- Hardened `filemanagement` parent recovery uniqueness across PostgreSQL, MySQL (`COLLATE utf8mb4_bin` fix avoiding `Illegal mix of collations` on `utf8mb4_unicode_ci` DBs, canonical length-prefixed SHA-256 `active_name_key`), and SQLite (`uq_fm_active_root_name` partial unique index), with a real 3-DB dirty-upgrade integration test (`tests/portability/filemanagement_upgrade_test.go`).
+- Removed the dev-only cron checksum bypass in `persistence/migration/checksum.go` so tampered/backfilled cron migrations fail closed with `migration.ErrIncompatible`.
+- Fixed `objectmetadata` index sizing for MySQL InnoDB limits, scoped PostgreSQL `objectlocking` reads while preserving MySQL takeover reasons, enforced concurrent revocation checks, and tidied `modules/ai/openai` `go.mod`/`go.sum` for transitive `keyring`/`uow` dependencies.
+- Removed erroneous `modules/objectcomments` references from tri-locale docs and updated `platform/cache.md`, `intro.md`, `compatibility.md`, `upgrading.md`, and `capability-catalog.md` for `v0.11.0`.
+
 ## [0.10.0] - 2026-12-25
 
 Delivers the AI anti-bypass and permission-based authorization iron cage (`tools/archguard` + `pangolin check` + `pangolin module add --preset crud` + `modules/books/`), custom/parallel scope hierarchy core SPI and cross-module de-hardcoding, optional PostgreSQL RLS dual-mode (`enforced | app_only`) with bidirectional `pangolin migrate reconcile-rls`, public integration testing harness (`pangolintest`), optional DI UUID contract (`kernel/uid`), HTTP CORS/CSRF/multi-mode API versioning (`Path`/`Query`/`Header`)/SSE/streaming endpoints, resilient outbound HTTP client (`platform/httpclient`) with RFC 8693 token exchange (`transport/http/propagation/tokenexchange`), and the tri-locale Capability & Package Catalog pinned in `llms.txt`. Includes all `v0.9.2` `modules/pubkeyauth` live owner liveness fixes. Zero new third-party dependencies in root `go.mod`, zero historical `.sql` edits, and zero new database migrations.

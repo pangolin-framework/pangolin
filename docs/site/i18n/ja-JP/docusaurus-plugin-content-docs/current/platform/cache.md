@@ -102,7 +102,7 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 ---
 
-## 7. 統一キャッシュポートと Host DI 注入（`kernel/cache`、v0.11.0 開発中）
+## 7. 統一キャッシュポートと Host DI 注入（`kernel/cache`、v0.11.0）
 
 `v0.11.0` ではフレームワーク全体で共有する内部依存ゼロの統一キャッシュポート `kernel/cache` を追加し、`kernel/clock` と同様に Host DI コンテナから標準注入します：
 

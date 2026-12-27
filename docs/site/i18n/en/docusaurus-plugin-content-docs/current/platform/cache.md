@@ -102,7 +102,7 @@ Login challenges, device registrations, replay nonces, and window counters share
 
 ---
 
-## 7. Unified Cache Port & Host DI Injection (`kernel/cache`, v0.11.0-dev)
+## 7. Unified Cache Port & Host DI Injection (`kernel/cache`, v0.11.0)
 
 `v0.11.0` introduces `kernel/cache` as the zero-internal-dependency unified cache port injected by the Host DI container (following the same pattern as `kernel/clock`):
 

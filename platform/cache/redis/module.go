@@ -38,7 +38,7 @@ var (
 func (*Module) ModuleMetadata() module.Metadata {
 	return module.Metadata{
 		Name:    "platform/cache/redis",
-		Version: "0.11.0-dev",
+		Version: "0.11.0",
 	}
 }
 

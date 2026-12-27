@@ -13,7 +13,7 @@
   <a href="https://pkg.go.dev/github.com/pangolin-framework/pangolin"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/pangolin-framework/pangolin.svg" /></a>
   <a href="https://goreportcard.com/report/github.com/pangolin-framework/pangolin"><img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/pangolin-framework/pangolin" /></a>
   <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" />
-  <a href="docs/release-notes/0.10.0.md"><img alt="Version v0.10.0" src="https://img.shields.io/badge/version-v0.10.0-355f7f" /></a>
+  <a href="docs/release-notes/0.11.0.md"><img alt="Version v0.11.0" src="https://img.shields.io/badge/version-v0.11.0-355f7f" /></a>
   <img alt="Coverage 93%+" src="https://img.shields.io/badge/coverage-93%25%2B-2e7d32" />
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-765237" /></a>
 </p>
@@ -31,9 +31,9 @@
 
 **panGOlin** 是一個為中大型 Go 應用程式設計的模組化應用框架：先以**模組化單體（Modular Monolith）**高速交付，並透過公開 Application Port、受控 DI 可見性與版本化事件保留日後按領域拆分為獨立服務的能力。
 
-> **目前最新正式發布版本**：`v0.10.0`（`develop` 分支目前處於 `0.11.0-dev`，定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.10.0 發布說明](docs/release-notes/0.10.0.md) 與 [v0.10.0 驗收紀錄](docs/evidence/v0.10.0.md)。
+> **目前最新正式發布版本**：`v0.11.0`（定義於 [VERSION](VERSION)）。完整使用手冊請見 [官方文件網站](https://pangolin-framework.github.io/pangolin/)（支援繁體中文／English／日本語），交付範圍與檢核紀錄見 [0.11.0 發布說明](docs/release-notes/0.11.0.md) 與 [v0.11.0 驗收紀錄](docs/evidence/v0.11.0.md)。
 
-> **v0.11.0 開發中能力亮點（`0.11.0-dev`）**：`persistence/scopecatalog` 與 `security/scope/hierarchy`（可自訂／平行 Scope 階層與 CLI `--preset scope`）、`security/pii` 與 `platform/audit/diff.go`（欄位加密、HMAC 盲索引與差異稽核）、`modules/objectmetadata`／`modules/objectlocking`／`modules/sharelink` v2、`platform/mail` 與 `modules/notification`、`modules/filemanagement` 與 `platform/tabular`（含隔離 `excelize/v2` 之獨立子模組 `platform/tabular/excel`）、`modules/workflow` 動態流程圖與 `modules/approval`、以及 `modules/tenantmanagement`、`events/http`、`platform/jobs/http` 控制面配接層。
+> **v0.11.0 主要新增能力**：`persistence/scopecatalog` 與 `security/scope/hierarchy`（可自訂／平行 Scope 階層與 CLI `--preset scope`）、`security/pii` 與 `platform/audit/diff.go`（欄位加密、HMAC 盲索引與差異稽核）、`modules/objectmetadata`／`modules/objectlocking`／`modules/sharelink` v2、`platform/mail` 與 `modules/notification`、`modules/filemanagement` 與 `platform/tabular`（含隔離 `excelize/v2` 之獨立子模組 `platform/tabular/excel`）、`modules/workflow` 動態流程圖與 `modules/approval`、`modules/tenantmanagement`／`events/http`／`platform/jobs/http` 控制面配接層，以及統一分散式快取抽象 `kernel/cache`（ADR27、12 條熱路徑快取、`platform/cache.NewScoped`、`platform/cache/redis.Module` 與 `platform/settings.ResolveTenant`）。
 
 ## 核心設計特色
 
@@ -44,7 +44,7 @@
 - **分散式平台服務與企業 SaaS 能力**：`platform/cache`（`Typed[T]`、Batch `GetMany`/`SetMany`、`EphemeralStore` 與 `HostResource`）搭配獨立子模組 `platform/cache/redis`（Lua 原子腳本 + Cluster Hash-Tag）、`platform/lock`（Memory／PG Advisory Lock／Redis Lua + Fencing Token）、`platform/ratelimit`（4 種限流演算法 + 租戶時區日曆窗 + 三維度登入防爆破預扣）、`platform/i18n`（VFS JSON 合併 + DB 動態覆寫 + 租戶時區）、`platform/features` Editions／Plans、`platform/blob`（Local + 獨立子模組 `platform/blob/s3` + 配額與孤兒 GC）、`platform/audit`（SHA-256 Hash-Chain `v2`/`v3`、可插拔雜湊器、`domain.ExtraProperties`、跨三庫索引屬性、Keyset 遊標與歸檔前校驗）、`platform/jobs` 純標準庫 5 欄位 Cron（DST／Misfire／Per-Tenant）、`modules/webhook`（SSRF 防護 + 雙密鑰輪替）與 `modules/sharelink`。
 - **交易一致的可靠事件與即時通訊**：Local Event、有界 Outbox／Inbox（$O(1)$ `queue_counters` 併發容量背壓）、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`）、可選 SignalR 即時通訊模組（`modules/realtime`）與模組化資料種子（`persistence/seed`）。
 - **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW、軟刪除逃逸、未定義權限碼（`PERMISSION_UNDEFINED`）、缺失翻譯鍵（`I18N_KEY_MISSING`）、私下繞過 `kernel/clock`（5 條時鐘規則），以及 `EnforceAppArchitecture` AI 鐵籠與 RBAC `isAdmin` 繞過偵測，搭配外部 CLI 裁判 `pangolin check`（含 `archguard_test.go` 反竄改檢查）、[反模式防禦指南](docs/guides/anti-patterns.md)與 4 份 AI 工具規則檔（`AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` / `.cursor/rules/pangolin.mdc`）。
-- **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`／`--postgres-rls=enforced|app_only`）、`module add --preset service|crud`、`migrate reconcile-rls`、`seed`、`check [--json]`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
+- **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`／`--postgres-rls=enforced|app_only`）、`module add --preset service|crud|scope`、`migrate reconcile-rls`、`seed`、`check [--json]`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
 - **完整選型索引**：請參閱 [功能與套件選型導覽](docs/site/content/getting-started/capability-catalog.md)（含四大高頻決策矩陣與九大功能域套件清單）。
 
 ---
@@ -68,11 +68,11 @@ MODULEAPP_DEADLINE=2s go run .
 
 ### 2. 用 `pangolin` CLI 建立獨立應用專案
 
-安裝 `v0.10.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
+安裝 `v0.11.0` 版本的 `pangolin` CLI，即可在任意工作目錄生成包含登入、PostgreSQL、RLS、遷移、`archguard_test.go` 與 OpenAPI 的完整專案骨架：
 
 ```bash
 # 安裝 pangolin CLI（請確認 $(go env GOPATH)/bin 已加入 PATH）
-go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.10.0
+go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.0
 
 # 建立新專案
 pangolin new my-bookstore --template modular-monolith

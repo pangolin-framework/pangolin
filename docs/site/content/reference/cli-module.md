@@ -171,6 +171,6 @@ Generated pricing preset skeleton
 
 ---
 
-## `v0.11.0-dev`：`--preset scope` 自訂權限階層模組
+## `v0.11.0`：`--preset scope` 自訂權限階層模組
 
 `pangolin module add <name> --preset scope --depends persistence,authorization` 可快速產生採用 `security/scope/hierarchy`（及選配 PostgreSQL `persistence/scopecatalog`）的自訂 ScopeKind 模組骨架，支援宣告父層邊界、`Visibility`（`private`/`internal`/`public`）與 Slug 路由綁定，並可與既有 `modules/organization` 安全並存（詳見 [可自訂資源 Scope 階層](../security/resource-scopes.md)）。
