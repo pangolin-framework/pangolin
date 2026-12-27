@@ -26,7 +26,3 @@
 ## 部署資料轉換鎖
 
 `AcquireDeploymentLock(ctx, db, dialect, key)` 和 `SQLRunner.Apply` 共用鎖。先等 Apply 返回，再以相同的 key 取得部署鎖。PostgreSQL／MySQL 需保留持鎖連線及資料交易連線。SQLite 只在同一程序內序列化，部署時須排除其他程序。取得成功後以獨立有界 context 呼叫 `Release`，保留操作及清理兩種錯誤。不可在業務 UOW 中使用。
-
-### v0.11 開發版 Cron 遷移相容性
-
-4960013 曾在開發分支出現多個 SQL 版本。執行器保留原校驗紀錄，只在 4960013 原檔與 4960016 補償檔的完整校驗碼都符合對應引擎時接受已知的中間版本。其他差異仍回傳 `SCHEMA_INCOMPATIBLE`。請勿清空校驗表或改寫已套用的 SQL。

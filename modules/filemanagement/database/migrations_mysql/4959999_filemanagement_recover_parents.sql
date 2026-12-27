@@ -18,16 +18,23 @@ SELECT c.id, CASE WHEN EXISTS (
       WHERE sp.id = sibling.parent_id AND (sp.tenant_id <> sibling.tenant_id
         OR sp.scope_kind <> sibling.scope_kind OR sp.scope_id <> sibling.scope_id)
     ))
-) THEN CONCAT('recovered-', LOWER(HEX(RANDOM_BYTES(16)))) END AS replacement
+) THEN CONCAT('recovered-', LOWER(HEX(RANDOM_BYTES(16)))) COLLATE utf8mb4_bin END AS replacement
 FROM pangolin_filemanagement_entries c JOIN pangolin_filemanagement_entries p ON p.id = c.parent_id
 WHERE p.tenant_id <> c.tenant_id OR p.scope_kind <> c.scope_kind OR p.scope_id <> c.scope_id;
 
--- Use an ID-specific legacy key. The scoped normalized-name lookup also
--- covers these entries until the next move writes their canonical digest.
+-- Compute the canonical root ActiveNameKey (length-prefixed SHA-256 of "",
+-- normalized_name) so uq_fm_active_name immediately enforces uniqueness.
 UPDATE pangolin_filemanagement_entries AS e JOIN pg_fm_recovered r ON r.id = e.id
-SET parent_id = NULL, name = COALESCE(r.replacement, e.name),
+SET parent_id = NULL,
+    name = COALESCE(r.replacement, e.name),
     normalized_name = COALESCE(r.replacement, e.normalized_name),
-    active_name_key = CASE WHEN e.active_name_key IS NOT NULL THEN CONCAT('recovered:', e.id) END,
+    active_name_key = CASE WHEN e.active_name_key IS NOT NULL THEN
+      LOWER(SHA2(CONCAT(
+        UNHEX('0000000000000000'),
+        UNHEX(LPAD(HEX(OCTET_LENGTH(COALESCE(r.replacement, e.normalized_name))), 16, '0')),
+        CONVERT(COALESCE(r.replacement, e.normalized_name) USING binary)
+      ), 256))
+    END,
     version = e.version + 1;
 DROP TEMPORARY TABLE pg_fm_recovered;
 END IF;

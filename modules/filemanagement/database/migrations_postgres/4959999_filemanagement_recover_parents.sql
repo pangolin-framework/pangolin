@@ -20,12 +20,22 @@ SELECT c.id, CASE WHEN EXISTS (
 FROM pangolin_filemanagement.entries c JOIN pangolin_filemanagement.entries p ON p.id = c.parent_id
 WHERE p.tenant_id <> c.tenant_id OR p.scope_kind <> c.scope_kind OR p.scope_id <> c.scope_id;
 
--- Use an ID-specific legacy key. The scoped normalized-name lookup also
--- covers these entries until the next move writes their canonical digest.
+-- Compute the canonical root ActiveNameKey (length-prefixed SHA-256 of "",
+-- normalized_name) so uq_fm_active_name immediately enforces uniqueness.
 UPDATE pangolin_filemanagement.entries AS e
-SET parent_id = NULL, name = COALESCE(r.replacement, e.name),
+SET parent_id = NULL,
+    name = COALESCE(r.replacement, e.name),
     normalized_name = COALESCE(r.replacement, e.normalized_name),
-    active_name_key = CASE WHEN e.active_name_key IS NOT NULL THEN 'recovered:' || e.id END,
+    active_name_key = CASE WHEN e.active_name_key IS NOT NULL THEN
+      encode(
+        sha256(
+          int8send(0::bigint)
+          || int8send(octet_length(COALESCE(r.replacement, e.normalized_name))::bigint)
+          || convert_to(COALESCE(r.replacement, e.normalized_name), 'UTF8')
+        ),
+        'hex'
+      )
+    END,
     version = e.version + 1
 FROM pg_fm_recovered r WHERE r.id = e.id;
 DROP TABLE pg_fm_recovered;

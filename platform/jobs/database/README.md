@@ -9,4 +9,4 @@ Driver-neutral durable background job queue store across **PostgreSQL**, **MySQL
 
 ### Manual trigger upgrades
 
-4960013 retains the original queue schema. Migration 4960016 widens the MySQL trigger ID and transfers outstanding legacy markers without duplicating queued requests. Use the complete Cron migration bundle. Run `go test ./platform/jobs/database -run TestRegressionCronUpgrade` to check initial, interim and unexpected SQL histories.
+4960013 retains the original queue schema. Migration 4960016 widens the MySQL trigger ID and transfers outstanding legacy markers without duplicating queued requests. Use the complete Cron migration bundle. Run `go test ./platform/jobs/database -run TestRegressionCronUpgrade` to check `4960012`/`4960013` upgrades and strict checksum rejection of any modified SQL history.

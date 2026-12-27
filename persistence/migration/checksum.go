@@ -148,7 +148,7 @@ func verifyRecordedChecksums(ctx context.Context, db *sql.DB, table string, expe
 			return nil, err
 		}
 		recorded[version] = sum
-		if want, ok := expected[version]; ok && want.sha256 != sum && !knownCronUpgrade(want, sum, expected[4960016]) {
+		if want, ok := expected[version]; ok && want.sha256 != sum {
 			return nil, fmt.Errorf(
 				"%w: migration %d (%s) checksum mismatch (recorded %s, got %s)",
 				ErrIncompatible, version, want.filename, sum, want.sha256,
@@ -226,24 +226,4 @@ func recordAppliedChecksums(
 		recorded[ver] = want.sha256
 	}
 	return nil
-}
-
-// 4960013 had multiple embedded versions during 0.11 development. Keep the
-// original SQL and ledger immutable. Recognize only the exact historical pairs
-// when the corresponding compensating migration is also in the bundle.
-// A change to either SQL file or any other recorded digest still fails closed.
-func knownCronUpgrade(base migrationDigest, recorded string, repair migrationDigest) bool {
-	if base.filename != "4960013_jobs_cron_owner_controls.sql" || repair.filename != "4960016_jobs_cron_backfill.sql" {
-		return false
-	}
-	switch base.sha256 {
-	case "5794ef592c9b6faac0c827a327e01083933259b184aea1c3157a62f8d4b8e642": // sqlite
-		return repair.sha256 == "c974af4024b53af0a9c1ca9e69e1a25484950b106d441c3bab5f18d07465c609" && (recorded == "2067959e2faf00c7f5aa49fa85cf0f1832f31b09d60d6fd6852e3444531dc7bb")
-	case "fac506d9b4b1bf9d6c28a0da7f7b60bf373240ffbb1b3143e05ce3f66a654383": // postgres
-		return repair.sha256 == "76a0f770f26c3878b9a418b3e33d50225da324285e076e45b5b0492475d68e0f" && (recorded == "18a683b2f2aed8698e45836c5f15bd6185f6bed42d8efec331fa2143a27a2e8f")
-	case "a4226e72188d4717d5b67b3946bbb3144c23714c39404ec5c058a62588c23498": // mysql
-		return repair.sha256 == "e95be57956b29d2408cd63630f3a80ba04def8f822ca5ad8ba3e2d5c1b264137" && (recorded == "5bbdcbc64ca2aeb1a880f5e720847703166664f18a297da3e3a6f06828de2acf" ||
-			recorded == "42b3168701b0e21e3eebde20e335d1b046d7c992ba3863d719fe90ca2ac91d02")
-	}
-	return false
 }

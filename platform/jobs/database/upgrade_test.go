@@ -16,7 +16,7 @@ import (
 )
 
 func TestRegressionCronUpgrade(t *testing.T) {
-	for _, fixture := range []string{"initial", "backfilled", "tampered"} {
+	for _, fixture := range []string{"from_4960012", "initial", "backfilled", "tampered"} {
 		t.Run(fixture, func(t *testing.T) {
 			ctx := t.Context()
 			res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "cron.db"), MaxOpen: 4})
@@ -34,18 +34,20 @@ func TestRegressionCronUpgrade(t *testing.T) {
 				}
 				old[name] = &fstest.MapFile{Data: raw}
 			}
-			file := fixture
-			if file == "tampered" {
-				file = "initial"
+			if fixture != "from_4960012" {
+				file := fixture
+				if file == "tampered" {
+					file = "initial"
+				}
+				data, err := os.ReadFile("testdata/" + file + ".txt")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fixture == "tampered" {
+					data = append(data, []byte("-- unexpected change\n")...)
+				}
+				old["4960013_jobs_cron_owner_controls.sql"] = &fstest.MapFile{Data: data}
 			}
-			data, err := os.ReadFile("testdata/" + file + ".txt")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if fixture == "tampered" {
-				data = append(data, []byte("-- unexpected change\n")...)
-			}
-			old["4960013_jobs_cron_owner_controls.sql"] = &fstest.MapFile{Data: data}
 			apply := func(src fs.FS) error {
 				runner, e := migration.New(db, dbport.SQLiteDialect, migration.JoinFS(map[string]fs.FS{"cron": src}), 0, 5000000)
 				if e != nil {
@@ -65,9 +67,9 @@ func TestRegressionCronUpgrade(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = apply(source)
-			if fixture == "tampered" {
+			if fixture == "backfilled" || fixture == "tampered" {
 				if !errors.Is(err, migration.ErrIncompatible) {
-					t.Fatal("missing checksum rejection", err)
+					t.Fatalf("%s: expected ErrIncompatible checksum rejection, got %v", fixture, err)
 				}
 				return
 			}

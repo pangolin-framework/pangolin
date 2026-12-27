@@ -16,8 +16,8 @@ SELECT c.id, CASE WHEN EXISTS (
 FROM pangolin_filemanagement_entries c JOIN pangolin_filemanagement_entries p ON p.id = c.parent_id
 WHERE p.tenant_id <> c.tenant_id OR p.scope_kind <> c.scope_kind OR p.scope_id <> c.scope_id;
 
--- Use an ID-specific legacy key. The scoped normalized-name lookup also
--- covers these entries until the next move writes their canonical digest.
+-- uq_fm_active_root_name below enforces DB-level uniqueness for active ready
+-- root entries (including recovered rows whose legacy key is ID-specific).
 UPDATE pangolin_filemanagement_entries AS e
 SET parent_id = NULL, name = COALESCE(r.replacement, e.name),
     normalized_name = COALESCE(r.replacement, e.normalized_name),
@@ -25,5 +25,8 @@ SET parent_id = NULL, name = COALESCE(r.replacement, e.name),
     version = e.version + 1
 FROM pg_fm_recovered r WHERE r.id = e.id;
 DROP TABLE pg_fm_recovered;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_fm_active_root_name
+  ON pangolin_filemanagement_entries (tenant_id, scope_kind, scope_id, normalized_name)
+  WHERE parent_id IS NULL AND deleted_at IS NULL AND state = 'ready';
 -- +goose Down
 SELECT 1;
