@@ -41,6 +41,8 @@ jobs:
           go mod download all
           go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
           CGO_ENABLED=0 go build -o artifacts/test-idp ./internal/testkit/cmd/idp
+      - name: Verify release version consistency and sub-module manifests
+        run: python3 scripts/check_release_versions.py
       - name: Verify root and sub-modules install via go get
         env:
           GOMODCACHE: ${{ github.workspace }}/.cache/go-mod

@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import os
 from dataclasses import dataclass
 import json
@@ -144,6 +145,49 @@ def tracked_files(root: Path = ROOT, rev: str | None = None) -> list[str]:
     else:
         out = _run_git(["ls-files"], root=root)
     return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def untracked_files(root: Path = ROOT) -> list[str]:
+    out = _run_git(["ls-files", "--others", "--exclude-standard"], root=root)
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _read_repo_files_at_rev(rels: list[str], rev: str, root: Path = ROOT) -> dict[str, bytes]:
+    """Batch-read tracked blobs at `rev` using a single binary `git cat-file --batch` call."""
+    if not rels:
+        return {}
+    payload = "".join(f"{rev}:{rel}\n" for rel in rels).encode("utf-8")
+    proc = subprocess.Popen(
+        ["git", "-c", "core.quotepath=false", "cat-file", "--batch"],
+        cwd=root,
+        env=_git_subprocess_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stdout, stderr = proc.communicate(input=payload)
+    if proc.returncode != 0:
+        detail = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git cat-file --batch failed (exit {proc.returncode}): {detail}")
+    buf = io.BytesIO(stdout)
+    contents: dict[str, bytes] = {}
+    for rel in rels:
+        header = buf.readline()
+        if not header:
+            break
+        trimmed = header.rstrip(b"\r\n")
+        if trimmed.endswith(b" missing"):
+            continue
+        parts = trimmed.split()
+        if len(parts) < 3:
+            continue
+        obj_type = parts[1]
+        size = int(parts[2])
+        data = buf.read(size)
+        buf.read(1)  # consume trailing '\n' delimiter
+        if obj_type == b"blob":
+            contents[rel] = data
+    return contents
 
 
 def _read_repo_file(rel: str, root: Path = ROOT, rev: str | None = None) -> str:
@@ -607,9 +651,17 @@ def is_excluded(rel: str, older_versions: list[str]) -> bool:
     return False
 
 
-def check_docusaurus_labels(root: Path = ROOT) -> list[str]:
-    cfg_path = root / "docs" / "site" / "docusaurus.config.js"
-    text = cfg_path.read_text(encoding="utf-8")
+def check_docusaurus_labels(root: Path = ROOT, rev: str | None = None) -> list[str]:
+    rel = "docs/site/docusaurus.config.js"
+    if rev:
+        if rel not in set(tracked_files(root=root, rev=rev)):
+            return []
+        text = _read_repo_file(rel, root=root, rev=rev)
+    else:
+        cfg_path = root / rel
+        if not cfg_path.is_file():
+            return []
+        text = cfg_path.read_text(encoding="utf-8")
     errors: list[str] = []
     if re.search(r"version\.released\.map\(\s*name\s*=>\s*\[\s*name\s*,\s*\{\s*label:\s*name\b", text):
         errors.append(
@@ -617,6 +669,129 @@ def check_docusaurus_labels(root: Path = ROOT) -> list[str]:
             "(use `label: \\`v${name}\\`` to stay consistent with currentLabel)"
         )
     return errors
+
+
+def check_version_consistency(
+    root: Path = ROOT,
+    rev: str | None = None,
+    include_untracked: bool = True,
+    audit: bool = False,
+) -> tuple[list[str], list[str], str, list[str], list[SubModule]]:
+    """Run full release version, Docusaurus label, and sub-module go.mod consistency checks."""
+    if rev:
+        files = tracked_files(root=root, rev=rev)
+        file_set = set(files)
+        product_version = _read_repo_file("VERSION", root=root, rev=rev).strip()
+        released = (
+            json.loads(_read_repo_file("docs/site/versions.json", root=root, rev=rev))
+            if "docs/site/versions.json" in file_set
+            else []
+        )
+        retracted_in_gomod = (
+            parse_retracted_versions(_read_repo_file("go.mod", root=root, rev=rev))
+            if "go.mod" in file_set
+            else []
+        )
+        submodules = (
+            discover_publishable_submodules(root=root, rev=rev)
+            if "go.mod" in file_set
+            else []
+        )
+    else:
+        tracked = tracked_files(root=root)
+        files = sorted(set(tracked) | (set(untracked_files(root=root)) if include_untracked else set()))
+        product_version = (root / "VERSION").read_text(encoding="utf-8-sig").strip()
+        versions_file = root / "docs" / "site" / "versions.json"
+        released = json.loads(versions_file.read_text(encoding="utf-8")) if versions_file.is_file() else []
+        retracted_in_gomod = (
+            parse_retracted_versions((root / "go.mod").read_text(encoding="utf-8-sig"))
+            if (root / "go.mod").is_file()
+            else []
+        )
+        submodules = (
+            discover_publishable_submodules(root=root)
+            if (root / "go.mod").is_file()
+            else []
+        )
+
+    is_prerelease = "-" in product_version
+    older_versions: list[str] = []
+    for v in [*released, *retracted_in_gomod]:
+        if v != product_version and v not in older_versions:
+            older_versions.append(v)
+
+    violations: list[str] = []
+    violations.extend(check_docusaurus_labels(root=root, rev=rev))
+    if rev:
+        if "go.mod" in file_set:
+            violations.extend(check_submodule_go_mod_versions(product_version, root=root, rev=rev))
+    elif (root / "go.mod").is_file():
+        violations.extend(check_submodule_go_mod_versions(product_version, root=root))
+
+    dev_marker = f"{product_version}-dev"
+    stale_patterns: dict[str, list[re.Pattern[str]]] = {}
+    for old in older_versions:
+        esc = re.escape(old)
+        stale_patterns[old] = [
+            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/[A-Za-z0-9_./-]+)?@v{esc}\b"),
+            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/[A-Za-z0-9_./-]+)?\s+v{esc}\b"),
+            re.compile(rf"git clone\s+--branch\s+v{esc}\b"),
+            re.compile(rf"releases/tag/v{esc}\b"),
+            re.compile(rf"badge/version-v{esc}\b"),
+            re.compile(rf"Version v{esc}\b"),
+            re.compile(rf"panGOlin v{esc}\b"),
+            re.compile(rf"\bruntime {esc}\b"),
+            re.compile(rf"\btarget version:\s*{esc}\b"),
+            re.compile(rf"\bupgraded runtime to {esc}\b"),
+            re.compile(rf"產品版本(?:固定|為)?\s*`?v?{esc}`?"),
+            re.compile(rf"^#\s+pangolin\s+v?{esc}\b"),
+        ]
+
+    candidates = [rel for rel in files if not is_excluded(rel, older_versions)]
+    rev_contents = _read_repo_files_at_rev(candidates, rev=rev, root=root) if rev else None
+
+    audit_hits: list[str] = []
+    for rel in candidates:
+        if rev_contents is not None:
+            raw = rev_contents.get(rel)
+            if raw is None:
+                continue
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                continue
+        else:
+            path = root / rel
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError:
+                continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not is_prerelease and dev_marker in line:
+                violations.append(f"{rel}:{lineno}: stale prerelease marker {dev_marker!r} in stable release {product_version}")
+            for old, patterns in stale_patterns.items():
+                if old not in line:
+                    continue
+                if audit:
+                    audit_hits.append(f"  [AUDIT] {rel}:{lineno}: {line.strip()}")
+                if is_prerelease:
+                    # During -dev cycles, active docs still track the latest stable install tag
+                    # until the next release is cut; only enforce stale-old-version checks on
+                    # stable releases (or when older than the latest released version).
+                    if released and old == released[0]:
+                        continue
+                if any(hint in line for hint in HISTORICAL_CONTEXT_HINTS):
+                    continue
+                for pat in patterns:
+                    if pat.search(line):
+                        violations.append(
+                            f"{rel}:{lineno}: stale reference to old version {old} (current VERSION={product_version}): {line.strip()}"
+                        )
+                        break
+
+    return violations, audit_hits, product_version, older_versions, submodules
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -666,76 +841,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    product_version = (ROOT / "VERSION").read_text(encoding="utf-8-sig").strip()
-    is_prerelease = "-" in product_version
-    versions_file = ROOT / "docs" / "site" / "versions.json"
-    released = json.loads(versions_file.read_text(encoding="utf-8")) if versions_file.is_file() else []
-    retracted_in_gomod = (
-        parse_retracted_versions((ROOT / "go.mod").read_text(encoding="utf-8-sig"))
-        if (ROOT / "go.mod").is_file()
-        else []
+    violations, audit_hits, product_version, older_versions, submodules = check_version_consistency(
+        root=ROOT,
+        rev=args.rev,
+        include_untracked=(args.rev is None),
+        audit=args.audit,
     )
-    older_versions: list[str] = []
-    for v in [*released, *retracted_in_gomod]:
-        if v != product_version and v not in older_versions:
-            older_versions.append(v)
-
-    violations: list[str] = []
-    violations.extend(check_docusaurus_labels(ROOT))
-    violations.extend(check_submodule_go_mod_versions(product_version, root=ROOT))
-
-    dev_marker = f"{product_version}-dev"
-    stale_patterns: dict[str, list[re.Pattern[str]]] = {}
-    for old in older_versions:
-        esc = re.escape(old)
-        stale_patterns[old] = [
-            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/[A-Za-z0-9_./-]+)?@v{esc}\b"),
-            re.compile(rf"github\.com/pangolin-framework/pangolin(?:/[A-Za-z0-9_./-]+)?\s+v{esc}\b"),
-            re.compile(rf"git clone\s+--branch\s+v{esc}\b"),
-            re.compile(rf"releases/tag/v{esc}\b"),
-            re.compile(rf"badge/version-v{esc}\b"),
-            re.compile(rf"Version v{esc}\b"),
-            re.compile(rf"panGOlin v{esc}\b"),
-            re.compile(rf"\bruntime {esc}\b"),
-            re.compile(rf"\btarget version:\s*{esc}\b"),
-            re.compile(rf"\bupgraded runtime to {esc}\b"),
-            re.compile(rf"產品版本(?:固定|為)?\s*`?v?{esc}`?"),
-            re.compile(rf"^#\s+pangolin\s+v?{esc}\b"),
-        ]
-
-    audit_hits: list[str] = []
-    for rel in tracked_files(root=ROOT):
-        if is_excluded(rel, older_versions):
-            continue
-        path = ROOT / rel
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if not is_prerelease and dev_marker in line:
-                violations.append(f"{rel}:{lineno}: stale prerelease marker {dev_marker!r} in stable release {product_version}")
-            for old, patterns in stale_patterns.items():
-                if old not in line:
-                    continue
-                if args.audit:
-                    audit_hits.append(f"  [AUDIT] {rel}:{lineno}: {line.strip()}")
-                if is_prerelease:
-                    # During -dev cycles, active docs still track the latest stable install tag
-                    # until the next release is cut; only enforce stale-old-version checks on
-                    # stable releases (or when older than the latest released version).
-                    if released and old == released[0]:
-                        continue
-                if any(hint in line for hint in HISTORICAL_CONTEXT_HINTS):
-                    continue
-                for pat in patterns:
-                    if pat.search(line):
-                        violations.append(
-                            f"{rel}:{lineno}: stale reference to old version {old} (current VERSION={product_version}): {line.strip()}"
-                        )
-                        break
 
     if args.audit and audit_hits:
         print(f"Non-archived references to older versions {older_versions} ({len(audit_hits)} lines):")
@@ -748,9 +859,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {v}", file=sys.stderr)
         return 1
 
-    submodules = discover_publishable_submodules(root=ROOT)
+    scope = f" at {args.rev}" if args.rev else ""
     print(
-        f"PASS: release version consistency verified for {product_version} "
+        f"PASS: release version consistency verified for {product_version}{scope} "
         f"(older released: {older_versions}; publishable sub-modules: {[s.rel_dir for s in submodules]})."
     )
     return 0

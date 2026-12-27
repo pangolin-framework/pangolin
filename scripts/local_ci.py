@@ -804,7 +804,12 @@ def _check_tag_static_version(tag_name: str, target_commit: str, root: Path) -> 
             errors.append(
                 f"release tag {tag_name!r} (base {base_tag}) does not match VERSION ({version_text!r}) at {target_commit[:7]}"
             )
-        errors.extend(check_release_versions.check_submodule_go_mod_versions(version_text, root=root, rev=target_commit))
+        violations, _, _, _, _ = check_release_versions.check_version_consistency(
+            root=root,
+            rev=target_commit,
+            include_untracked=False,
+        )
+        errors.extend(violations)
     elif "go.mod" in tracked:
         errors.extend(check_release_versions.check_submodule_go_mod_versions(base_tag.lstrip("v"), root=root, rev=target_commit))
     return errors

@@ -46,6 +46,7 @@ description: >-
    python scripts/release_manifest.py --check
    python scripts/check_release_versions.py
    ```
+   **切版 commit 完成後、合併 `main` 之前，必須再跑一次 `python scripts/check_release_versions.py --rev HEAD`**，直接以目標 commit 與 `release.yml` 1:1 對帳（本機未加 `--rev` 時也會一併掃描未追蹤非忽略檔；Stage 1 `.github/workflows/ci.yml` 與 `.githooks/pre-push` 亦已強制檢查）。
    若公開 Go API 有變更，先行執行 `python scripts/contracts.py freeze-api`。
 
 ---
