@@ -51,7 +51,8 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | 功能域 | Go Import 路徑 | 安裝型態 | 含 `MigrationsFor` | Scope 行為 |
 |---|---|---|---|---|
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/ambient` | 核心內建 | 否 | 不可變情境鏈傳遞 |
-| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | 核心內建 | 否 | Host 啟動與 `WithUID` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | 核心內建 | 否 | Host 啟動與 `WithUID`／`WithCache` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/cache` | 核心內建 | 否 | 統一快取 Port、Min-heap 與請求 Memo |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/clock` | 核心內建 | 否 | Host 內建 Singleton |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | 核心內建 | 否 | 分層組態與 `EnvSource` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/di` | 核心內建 | 否 | 顯式可見性 DI |
@@ -72,10 +73,13 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/idempotency` | 核心內建 | 是 | 精確 owner 冪等鍵 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/seed` | 核心內建 | 否 | 方言中立冪等種子 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/tenantdb` | 核心內建 | 是 | 每租戶獨立資料庫路由 |
+| **Persistence** | `github.com/pangolin-framework/pangolin/persistence/scopecatalog` | 核心內建 | 是（PG 附加 `4960001`） | 開放式 `resource_scopes` 目錄讀寫 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/identity` | 核心內建 | 否 | 認證管線、`KeyScopeConstraint`、匿名讀取 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/authn` | 核心內建 | 否 | JWT 驗證器 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/keyring` | 核心內建 | 是（`database` 子套件） | 密鑰輪替與撤銷 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/pii` | 核心內建 | 否 | 欄位 AES-256-GCM、HMAC 盲索引與受稽核解遮罩 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope` | 核心內建 | 否 | 可自訂／平行 DAG 階層 SPI |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/hierarchy` | 核心內建 | 是（`4960003`） | 宣告式多父／平行 Scope 階層模組 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | 核心內建 | 是（`database` 子套件） | `GrantAuthorizer`、繼承與 Deny 優先 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | 核心內建 | 是（`database` 子套件） | Tenant 解析與單租戶預設 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | 核心內建 | 否 | 版本化 `Envelope` |
@@ -83,6 +87,7 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/outbox` | 核心內建 | 否 | 可靠 Outbox 發佈 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/inbox` | 核心內建 | 否 | 冪等 Inbox 消費 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/database` | 核心內建 | 是 | 三庫 Outbox / Inbox |
+| **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/http` | 核心內建 | 否 | DLQ 統計／查詢／批次重放控制面 HTTP（無 `modules/*` 依賴） |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/nats` | 核心內建 | 否 | NATS JetStream 配接 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/modules/realtime` | 選用模組 | 否 | SignalR 即時通訊 |
 | **Transport & Outbound** | `github.com/pangolin-framework/pangolin/transport/http` | 核心內建 | 否 | CORS、CSRF、全模式版本、SSE、串流上下傳 |
@@ -99,13 +104,23 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/blob` | 核心內建 | 是（`database` 子套件） | 物件儲存與孤兒 GC |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/definitions` | 核心內建 | 是（`database` 子套件） | 動態定義管理 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs` | 核心內建 | 是（`database` 子套件） | 5 欄位 Cron 與背景排程 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs/http` | 核心內建 | 否 | Jobs／Cron 控制面 HTTP（需 `uow.ReadWrite` 稽核） |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | 核心內建 | 否 | 純標準庫 SMTP／TLS／CRLF 防護與多部件模板 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular` | 核心內建 | 否 | 零依賴串流 CSV 與公式注入防護 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular/excel` | 獨立子模組 | 否 | 另行 `go get`（隔離 `excelize/v2` `.xlsx` 串流） |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/sequence` | 核心內建 | 是 | 業務序號發號 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/organization` | 選用模組 | 是 | 企業／組織多層治理 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/webhook` | 選用模組 | 是 | Outbound Webhook + SSRF |
-| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/sharelink` | 選用模組 | 是 | 時效分享連結 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/sharelink` | 選用模組 | 是 | 時效分享連結（含 v2 短碼雜湊 `4960006`） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objecttags` | 選用模組 | 是 | 多型標籤（`object_id` 為 `string`） |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectmetadata` | 選用模組 | 是（`4960004`） | 非侵略外掛詮釋資料 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectlocking` | 選用模組 | 是（`4960005`） | WebDAV 風格簽出鎖（僅存 token 雜湊） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectversioning` | 選用模組 | 是 | 多型版本快照 |
-| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | 選用模組 | 是 | 長流程引擎 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/notification` | 選用模組 | 是（`4960007`） | 站內通知與強制安全分類偏好 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/filemanagement` | 選用模組 | 是（`4960008`） | 虛擬目錄樹與短 UOW 配額預留 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | 選用模組 | 是 | 長流程引擎與動態 JSON 流程圖（`4960009`） |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | 選用模組 | 是（`4960010`） | 簽核治理、防自簽與快照雜湊校驗 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/tenantmanagement` | 選用模組 | 是（`4960011`） | Host 專屬租戶主檔與加密 DSN（含 `http` 子套件） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/processmanager` | 選用模組 | 是 | 事件驅動 Saga |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/ai` | 選用模組 | 否 | AI 模型契約 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aitools` | 選用模組 | 否 | 受權限控管工具呼叫 |
@@ -115,4 +130,4 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | 核心內建 | 否 | 公開整合測試工具箱（真實 SQLite/Goose） |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | 核心內建 | 否 | 靜態護欄與 AI 鐵籠模式 |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/observability` | 核心內建 | 否 | OpenTelemetry 與 `TraceParent` |
-| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI 工具 | 否 | `new`、`module add --preset crud`、`check`、`migrate reconcile-rls` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI 工具 | 否 | `new`、`module add --preset service\|crud\|scope`、`check`、`migrate reconcile-rls` |

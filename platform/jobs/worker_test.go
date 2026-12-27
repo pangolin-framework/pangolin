@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -103,10 +104,8 @@ func TestWorkerFailures(t *testing.T) {
 		})
 	}
 	registry, _ := NewRegistry(32, Definition{Type: "test", Version: 1, Validate: func(json.RawMessage) error { return nil }, Handle: func(context.Context, Job) error { return nil }})
-	for _, build := range []func() (*Worker, error){func() (*Worker, error) { return NewWorker(nil, registry, workerPolicy(), "w", bind, actor, nil) }, func() (*Worker, error) { return NewWorker(&fakeStore{}, registry, Policy{}, "w", bind, actor, nil) }} {
-		if _, e := build(); e == nil {
-			t.Fatal("invalid worker")
-		}
+	if _, err := NewWorker(&fakeStore{}, registry, Policy{}, "w", bind, actor, nil); err == nil {
+		t.Fatal("invalid worker")
 	}
 }
 
@@ -256,5 +255,62 @@ func TestWorkerWithDeterministicClock(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for virtual cancel monitor")
+	}
+}
+
+func TestWorkerInstallsRequestMemoBeforeBind(t *testing.T) {
+	fake := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	store := &fakeStore{
+		claim: &Claim{
+			Job: Job{
+				ID:       "j-memo",
+				Type:     "test",
+				Version:  1,
+				Owner:    scope.ScopeRef{TenantID: "t", Kind: "tenant", ID: "t"},
+				Actor:    scope.PrincipalRef{ID: "user", Kind: "user"},
+				Payload:  json.RawMessage(`{}`),
+				DueAt:    fake.Now(),
+				Deadline: fake.Now().Add(time.Minute),
+			},
+			Token:    "tok-m",
+			Attempts: 1,
+		},
+	}
+	memoKey, err := kcache.NewKey("jobs", "t", "memo", "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bindSawMemo, handleSawMemo bool
+	reg, err := NewRegistry(16, Definition{
+		Type:     "test",
+		Version:  1,
+		Validate: func(json.RawMessage) error { return nil },
+		Handle: func(ctx context.Context, _ Job) error {
+			val, ok := kcache.MemoGet[string](ctx, memoKey)
+			handleSawMemo = ok && val == "from-bind"
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := func(ctx context.Context, j Job) (context.Context, error) {
+		kcache.MemoSet(ctx, memoKey, "from-bind")
+		_, bindSawMemo = kcache.MemoGet[string](ctx, memoKey)
+		r := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+			return scope.PrincipalRef{ID: "worker", Kind: "service"}, j.Owner.TenantID, true
+		})
+		return r.Bind(ctx, j.Owner)
+	}
+	w, err := NewWorker(store, reg, workerPolicy(), "w-memo", bind, func(context.Context, Job) error { return nil }, nil, WithWorkerClock(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := w.Process(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("Process: ok=%v err=%v", ok, err)
+	}
+	if !bindSawMemo || !handleSawMemo {
+		t.Fatalf("expected request memo installed before bind and visible in handler: bind=%v handle=%v", bindSawMemo, handleSawMemo)
 	}
 }

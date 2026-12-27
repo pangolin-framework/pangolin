@@ -4,9 +4,63 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/pangolin-framework/pangolin/kernel/di"
 	"strings"
+
+	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	"github.com/pangolin-framework/pangolin/kernel/di"
 )
+
+var freshAuthorityVar = ambient.New[bool]()
+var liveAuthorityVar = ambient.New[bool]()
+
+// WithFreshAuthority marks ctx so ScopeProviders bypass cross-request admission
+// caches (unless explicitly opted in via AllowCrossRequestAdmitCache) while
+// preserving per-request memoization.
+func WithFreshAuthority(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return freshAuthorityVar.With(ctx, true)
+}
+
+// RequiresFreshAuthority reports whether ctx demands fresh authority resolution
+// (for example, inside Registry.Admit for a new top-level UOW).
+func RequiresFreshAuthority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := freshAuthorityVar.Current(ctx)
+	return ok && v
+}
+
+// WithLiveAuthority marks ctx so authority and scope checks bypass BOTH
+// per-request memoization and cross-request caches (used for ReadWrite root
+// UOW admission so ORG-007/A88 always observes live revoked state).
+func WithLiveAuthority(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return liveAuthorityVar.With(ctx, true)
+}
+
+// ClearLiveAuthority removes the transient live-authority marker from ctx
+// after admission completes without clearing the admitted binding or memo.
+func ClearLiveAuthority(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return liveAuthorityVar.Clear(ctx)
+}
+
+// RequiresLiveAuthority reports whether ctx must bypass both per-request
+// memoization and cross-request caches and query live authority directly.
+func RequiresLiveAuthority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := liveAuthorityVar.Current(ctx)
+	return ok && v
+}
 
 // RegistryKey is the explicit singleton capability used by Runtime at startup.
 var RegistryKey = di.NewKey[*Registry]("security.scope.registry")
@@ -129,14 +183,15 @@ func (r *Registry) Admit(ctx context.Context, b ScopeBinding) (ScopeBinding, err
 		current ScopeBinding
 		err     error
 	)
+	admitCtx := WithFreshAuthority(ctx)
 	if b.Principal.Kind == PrincipalAnonymous {
 		asp, isAnon := p.(AnonymousScopeProvider)
 		if !isAnon || b.Principal.ID != PrincipalAnonymous {
 			return ScopeBinding{}, ErrDenied
 		}
-		current, err = asp.ResolveAnonymous(ctx, b.Ref)
+		current, err = asp.ResolveAnonymous(admitCtx, b.Ref)
 	} else {
-		current, err = p.Resolve(ctx, b.Principal, b.Ref)
+		current, err = p.Resolve(admitCtx, b.Principal, b.Ref)
 	}
 	if err != nil {
 		return ScopeBinding{}, err

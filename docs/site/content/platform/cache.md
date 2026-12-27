@@ -100,6 +100,19 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 
 登入 Challenge、Device Registration、Nonce 重放防護與節流計數共用 `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`），單機使用 `cache.NewMemoryEphemeral`，多實例使用 `platform/cache/redis` 的 Lua 原子後端（見 **[Redis Adapter](redis-adapter.md)**）。
 
+---
+
+## 7. 統一快取抽象與 Host DI 注入（`kernel/cache`，v0.11.0）
+
+`v0.11.0` 新增零內部依賴的 `kernel/cache` 作為全框架統一的快取 Port，並比照 `kernel/clock` 由 Host 透過 DI 內建注入：
+
+- **鍵結構與防碰撞**：`kernel/cache.NewKey` 與 `HostKey` 使用互斥分區標記（`:t:`／`:h:`），轉義 `:`、拒絕萬用字元 `*`，且 `Encode` 拒絕 `Key.ID` 內含未轉義的 `:`。
+- **Host 組裝、建構子注入與啟動防呆**：`kernel/runtime` 預設註冊單機有界 `kernel/cache.Memory` Singleton（O(log N) min-heap 最早過期淘汰，無常駐背景 sweeper goroutine；`Options.Normalize()` 拒絕負值與衝突旗標並補齊預設值，唯有 `DisableKeyPrefix: true` 或 `cache.key_prefix=""` 會停用 `"pg"` 前綴，並支援 `cache.min_epoch_ttl` 與 `EffectiveEpochTTL`／`(Options).EffectiveEpochTTL`；`Options.MinEpochTTL` 供呼叫端透過 `opts.EffectiveEpochTTL(...)` 取用，不會自動覆寫獨立建立之各快取模組實例）；框架模組採顯式建構子注入（`foundation` 範本支援 `AppName`／`AppVersion`／`ScopedCacheOptions` 與環境變數 `PANGOLIN_APP_NAME`／`PANGOLIN_APP_VERSION`，匯出 `ScopedCache`、以 `policy.NewCachedGrantStore` 包裝授權儲存，並以 `kcache.Nop()` 包裝 `tenancy.CachedAuthority` 僅啟用單請求 Memo）；可透過 `app.WithCache(store)` 與 `app.WithCacheOptions(opts)` 覆蓋，並於多實例環境設定 `cache.require_distributed=true`（啟動前若後端仍為 `memory` 或 `nop`，立即 fail-closed 拒絕啟動）。
+- **UOW 交易感知與版本戳慢讀防護**：`persistence/uow` 提供 `InWriteTransaction`（`ReadWrite` root 與其內巢狀 `ReadOnly` child 皆為 `true`）、`AfterCommit`、`CacheReadThrough`、`CacheReadStamped`（搭配 `kcache.LoadEpoch` 的 `SetNX` 隨機 token 收斂防止並行慢讀回填舊值）與 `CacheInvalidateAfterCommit`；失效一律延後至最外層 Commit 成功後執行（巢狀 Savepoint 亦然）。
+- **單請求 Memo 入口與清除**：HTTP `Pipeline`、`Endpoints`、`platform/jobs.Worker` 與 `events/inbox.Worker` 統一安裝 `kcache.WithRequestMemo`（對已有活躍 Memo 的 `ctx` 直接重用），使同請求內 `tenancy.CachedAuthority` 去重；root `ReadWrite` UOW 呼叫 `scope.Admit` 時透過暫態 `scope.WithLiveAuthority`（隨後立即 `ClearLiveAuthority`）同時繞過 Memo 與分散式快取；`uow.Detach` 與 `security/identity.Impersonate` 同步清除既有請求 Memo。
+- **橋接 Scoped Cache**：`platform/cache.NewScoped(store, appName, appVersion, opts...)` 將注入的 `kernel/cache.Store`（例如 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，對 `AuthorityRevision` 做 SHA-256 摘要，`Private: true` 冷讀取（`Get`／`GetMany` miss）維持零寫入，僅於寫入時透過 `LoadEpoch` 建立資源層 `pver`（動態 TTL `max(dataTTL*2, floor)`，預設 `24h` 可由 `WithMinPrivateVersionTTL` 調整，含溢位保護）實現 O(1) 失效。
+- **跨請求權限快取邊界、Optional TTL 與零密鑰原則**：`uow.CacheReadStamped` 支援 `uow.WithEpochTTL`，12 個快取模組皆開放 Optional Epoch／Negative／Cleanup／Capacity 設定（`i18n.NewManager` 不再吞掉快取選項錯誤）。`modules/organization` 與 `security/scope/hierarchy` 的 `Admit`／`CheckMembership` 預設繞過跨請求快取，僅於顯式開啟 `AllowCrossRequestAdmitCache: true` 時啟用；外部更新 `pangolin_security.tenant_memberships` 時必須呼叫 `tenancy.InvalidateTenantMembership`（否則以 TTL 為陳舊上限）。`security/keyring`（僅存非機密版本戳，本地 `gen` 世代計數＋外部 `versionMatches` 防慢讀復活並於覆寫／淘汰／清除時 `Zero()`）、`modules/identity`（脫敏快照與 `accsessver`，負快取預設上限 5s 可由 `NegativeCacheTTL` 調整）、`platform/settings`（密文維持密文）與 `persistence/tenantdb`（僅存 `EncryptedDSN` 密文；自訂 `EnvelopeEncryptor` 包裝需轉發 `KeyRing()` 或設定 `RouterConfig.KeyRing`，搭配 `keyring.WithCache` 達成熱連線池 0 次 DB 讀取並即時偵測金鑰撤銷）皆不將明文機密寫入外部快取。
+
 ## 下一步
 
 - **[分散式鎖（platform/lock）](distributed-locks-and-redis.md)**：學習 `Locker`、`Lease`、Fencing Token 與 PostgreSQL Advisory Lock 實作。

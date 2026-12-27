@@ -32,12 +32,23 @@ import (
 	"github.com/pangolin-framework/pangolin/events/outbox"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/config"
+	aiwsdb "github.com/pangolin-framework/pangolin/modules/aiworkspace/database"
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	"github.com/pangolin-framework/pangolin/modules/approval"
+	appdb "github.com/pangolin-framework/pangolin/modules/approval/database"
 	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
+	fm "github.com/pangolin-framework/pangolin/modules/filemanagement"
+	fmdb "github.com/pangolin-framework/pangolin/modules/filemanagement/database"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	"github.com/pangolin-framework/pangolin/modules/notification"
+	notidb "github.com/pangolin-framework/pangolin/modules/notification/database"
+	"github.com/pangolin-framework/pangolin/modules/objectlocking"
+	oldb "github.com/pangolin-framework/pangolin/modules/objectlocking/database"
+	"github.com/pangolin-framework/pangolin/modules/objectmetadata"
+	omdb "github.com/pangolin-framework/pangolin/modules/objectmetadata/database"
 	"github.com/pangolin-framework/pangolin/modules/objecttags"
 	otdb "github.com/pangolin-framework/pangolin/modules/objecttags/database"
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
@@ -51,6 +62,8 @@ import (
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	shdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
+	tm "github.com/pangolin-framework/pangolin/modules/tenantmanagement"
+	tmdb "github.com/pangolin-framework/pangolin/modules/tenantmanagement/database"
 	"github.com/pangolin-framework/pangolin/modules/webhook"
 	whdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	"github.com/pangolin-framework/pangolin/modules/workflow"
@@ -58,6 +71,7 @@ import (
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/scopecatalog"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/tenantdb"
 	tdbstore "github.com/pangolin-framework/pangolin/persistence/tenantdb/database"
@@ -85,6 +99,7 @@ import (
 	"github.com/pangolin-framework/pangolin/security/policy"
 	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/security/scope/hierarchy"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
 )
@@ -127,38 +142,50 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 
 	// 1. Multi-engine deployment migrations + read-only compatibility check
-	sources := migration.JoinFS(map[string]fs.FS{
-		"tenant":           tenancydb.MigrationsFor(dialect.Engine),
-		"audit":            audit.MigrationsFor(dialect.Engine),
-		"scope":            migration.ScopeMigrationsFor(dialect.Engine),
-		"organization":     organization.MigrationsFor(dialect.Engine),
-		"events":           database.MigrationsFor(dialect.Engine),
-		"idempotency":      idempotency.MigrationsFor(dialect.Engine),
-		"jobs":             jobsdb.MigrationsFor(dialect.Engine),
-		"keyring":          keyringdb.MigrationsFor(dialect.Engine),
-		"permissions":      policydb.MigrationsFor(dialect.Engine),
-		"settings":         settingsdb.MigrationsFor(dialect.Engine),
-		"identity":         iddb.MigrationsFor(dialect.Engine),
-		"oidc":             os.DirFS(filepath.Join("..", "..", "modules", "identity", "oidc", "migrations_"+string(dialect.Engine))),
-		"apikey":           apikeydb.MigrationsFor(dialect.Engine),
-		"deviceauth":       devdb.MigrationsFor(dialect.Engine),
-		"i18n":             i18ndb.MigrationsFor(dialect.Engine),
-		"features":         featdb.MigrationsFor(dialect.Engine),
-		"blob":             blobdb.MigrationsFor(dialect.Engine),
-		"audit-chain":      audit.ChainMigrationsFor(dialect.Engine),
-		"jobs-cron":        jobsdb.CronMigrationsFor(dialect.Engine),
-		"webhook":          whdb.MigrationsFor(dialect.Engine),
-		"sharelink":        shdb.MigrationsFor(dialect.Engine),
-		"statemachine":     smdb.MigrationsFor(dialect.Engine),
-		"sequence":         sequence.MigrationsFor(dialect.Engine),
-		"objecttags":       otdb.MigrationsFor(dialect.Engine),
-		"objectversioning": ovdb.MigrationsFor(dialect.Engine),
-		"workflow":         wfdb.MigrationsFor(dialect.Engine),
-		"processmanager":   pmdb.MigrationsFor(dialect.Engine),
-		"definitions":      defdb.MigrationsFor(dialect.Engine),
-		"tenantdb":         tdbstore.MigrationsFor(dialect.Engine),
-		"pubkeyauth":       pkdb.MigrationsFor(dialect.Engine),
-	})
+	sourceMap := map[string]fs.FS{
+		"tenant":            tenancydb.MigrationsFor(dialect.Engine),
+		"audit":             audit.MigrationsFor(dialect.Engine),
+		"scope":             migration.ScopeMigrationsFor(dialect.Engine),
+		"organization":      organization.MigrationsFor(dialect.Engine),
+		"events":            database.MigrationsFor(dialect.Engine),
+		"idempotency":       idempotency.MigrationsFor(dialect.Engine),
+		"jobs":              jobsdb.MigrationsFor(dialect.Engine),
+		"keyring":           keyringdb.MigrationsFor(dialect.Engine),
+		"permissions":       policydb.MigrationsFor(dialect.Engine),
+		"settings":          settingsdb.MigrationsFor(dialect.Engine),
+		"identity":          iddb.MigrationsFor(dialect.Engine),
+		"oidc":              os.DirFS(filepath.Join("..", "..", "modules", "identity", "oidc", "migrations_"+string(dialect.Engine))),
+		"apikey":            apikeydb.MigrationsFor(dialect.Engine),
+		"deviceauth":        devdb.MigrationsFor(dialect.Engine),
+		"i18n":              i18ndb.MigrationsFor(dialect.Engine),
+		"features":          featdb.MigrationsFor(dialect.Engine),
+		"blob":              blobdb.MigrationsFor(dialect.Engine),
+		"audit-chain":       audit.ChainMigrationsFor(dialect.Engine),
+		"jobs-cron":         jobsdb.CronMigrationsFor(dialect.Engine),
+		"webhook":           whdb.MigrationsFor(dialect.Engine),
+		"sharelink":         shdb.MigrationsFor(dialect.Engine),
+		"statemachine":      smdb.MigrationsFor(dialect.Engine),
+		"sequence":          sequence.MigrationsFor(dialect.Engine),
+		"objecttags":        otdb.MigrationsFor(dialect.Engine),
+		"objectversioning":  ovdb.MigrationsFor(dialect.Engine),
+		"workflow":          wfdb.MigrationsFor(dialect.Engine),
+		"processmanager":    pmdb.MigrationsFor(dialect.Engine),
+		"definitions":       defdb.MigrationsFor(dialect.Engine),
+		"tenantdb":          tdbstore.MigrationsFor(dialect.Engine),
+		"pubkeyauth":        pkdb.MigrationsFor(dialect.Engine),
+		"aiworkspace":       aiwsdb.MigrationsFor(dialect.Engine),
+		"scope-declarative": hierarchy.DeclarativeMigrationsFor(dialect.Engine),
+		"objectmetadata":    omdb.MigrationsFor(dialect.Engine),
+		"objectlocking":     oldb.MigrationsFor(dialect.Engine),
+		"notification":      notidb.MigrationsFor(dialect.Engine),
+		"filemanagement":    fmdb.MigrationsFor(dialect.Engine),
+		"approval":          appdb.MigrationsFor(dialect.Engine),
+		"tenantmanagement":  tmdb.MigrationsFor(dialect.Engine),
+	}
+	if dialect.Engine == dbport.EnginePostgres {
+		sourceMap["scopecatalog"] = scopecatalog.MigrationsFor(dialect.Engine)
+	}
+	sources := migration.JoinFS(sourceMap)
 	mods := []migration.ModuleMigrations{
 		{Module: "tenant", Directory: "tenant"},
 		{Module: "audit", DependsOn: []string{"tenant"}, Directory: "audit"},
@@ -190,8 +217,19 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "definitions", DependsOn: []string{"sharelink"}, Directory: "definitions"},
 		{Module: "tenantdb", DependsOn: []string{"sharelink"}, Directory: "tenantdb"},
 		{Module: "pubkeyauth", DependsOn: []string{"sharelink"}, Directory: "pubkeyauth"},
+		{Module: "aiworkspace", DependsOn: []string{"scope"}, Directory: "aiworkspace"},
+		{Module: "scope-declarative", DependsOn: []string{"scope"}, Directory: "scope-declarative"},
+		{Module: "objectmetadata", DependsOn: []string{"scope"}, Directory: "objectmetadata"},
+		{Module: "objectlocking", DependsOn: []string{"scope"}, Directory: "objectlocking"},
+		{Module: "notification", DependsOn: []string{"scope"}, Directory: "notification"},
+		{Module: "filemanagement", DependsOn: []string{"scope"}, Directory: "filemanagement"},
+		{Module: "approval", DependsOn: []string{"scope"}, Directory: "approval"},
+		{Module: "tenantmanagement", DependsOn: []string{"tenant"}, Directory: "tenantmanagement"},
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4920005, 5000000)
+	if dialect.Engine == dbport.EnginePostgres {
+		mods = append(mods, migration.ModuleMigrations{Module: "scopecatalog", DependsOn: []string{"scope"}, Directory: "scopecatalog"})
+	}
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4960018, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -2384,6 +2422,214 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	t.Run("AccountImport", func(t *testing.T) {
 		testAccountImport(t, aliceCtx, mgr, polReg, polStore, idStore, idSvc, akStore, akSvc, pkStore, pkSvc)
 	})
+	t.Run("V011ModulesPortability", func(t *testing.T) {
+		testV011ModulesPortability(t, h, dialect, mgr, aliceCtx, eventStore, cronStore, alice)
+	})
+	t.Run("CachePortability", func(t *testing.T) {
+		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
+	})
+}
+
+func testV011ModulesPortability(
+	t *testing.T,
+	h engineHarness,
+	dialect dbport.Dialect,
+	mgr uow.UnitOfWorkManager,
+	aliceCtx context.Context,
+	eventStore *database.Store,
+	cronStore *jobsdb.CronStore,
+	alice scope.PrincipalRef,
+) {
+	t.Helper()
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	b, ok := scope.Current(aliceCtx)
+	if !ok {
+		t.Fatalf("[%s] V011ModulesPortability missing scope binding", h.Name)
+	}
+
+	// 1. objectmetadata
+	omReg := objectmetadata.NewRegistry()
+	if err := omReg.Register(objectmetadata.NamespaceDefinition{
+		Namespace: "erp.doc",
+		AppliesTo: []string{"invoice"},
+		Keys: map[string]objectmetadata.KeyDefinition{
+			"cost_center": {Kind: objectmetadata.KindString, MaxLength: 64},
+		},
+	}); err != nil {
+		t.Fatalf("[%s] objectmetadata register: %v", h.Name, err)
+	}
+	// Exercise the full composite key, including the last byte of a namespace.
+	// A prefix-only unique key would silently upsert the second row over the first.
+	longType, longKey := strings.Repeat("t", 128), strings.Repeat("k", 128)
+	namespaces := []string{strings.Repeat("n", 127) + "a", strings.Repeat("n", 127) + "b"}
+	for _, ns := range namespaces {
+		if err := omReg.Register(objectmetadata.NamespaceDefinition{
+			Namespace: ns, AppliesTo: []string{longType},
+			Keys: map[string]objectmetadata.KeyDefinition{longKey: {Kind: objectmetadata.KindString}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = omReg.Seal()
+	omStore, err := omdb.NewStore(h.AuthorityDB, dialect, omReg, clk)
+	if err != nil {
+		t.Fatalf("[%s] objectmetadata.NewStore: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return omStore.Set(uctx, "invoice", "inv-v11", "erp.doc", "cost_center", "cc-100")
+	}); err != nil {
+		t.Fatalf("[%s] objectmetadata.Set: %v", h.Name, err)
+	}
+	omEntry, found, err := omStore.Get(aliceCtx, "invoice", "inv-v11", "erp.doc", "cost_center")
+	if err != nil || !found || omEntry.Value != "cc-100" {
+		t.Fatalf("[%s] objectmetadata.Get = (%+v, %v, %v)", h.Name, omEntry, found, err)
+	}
+
+	t.Run("FullMetadataKey", func(t *testing.T) {
+		objectID := strings.Repeat("📄", 32) // 128 UTF-8 bytes
+		if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(ctx context.Context) error {
+			for _, ns := range namespaces {
+				if err := omStore.Set(ctx, longType, objectID, ns, longKey, ns); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, ns := range namespaces {
+			got, found, err := omStore.Get(aliceCtx, longType, objectID, ns, longKey)
+			if err != nil || !found || got.Value != ns {
+				t.Fatalf("namespace %q: got %q, found=%v, err=%v", ns, got.Value, found, err)
+			}
+		}
+	})
+
+	// 2. objectlocking
+	olStore, err := oldb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] objectlocking.NewStore: %v", h.Name, err)
+	}
+	target := objectlocking.Target{ObjectType: "invoice", ObjectID: "inv-v11"}
+	lock := objectlocking.Lock{
+		TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+		ObjectType: target.ObjectType, ObjectID: target.ObjectID,
+		TokenHash: objectlocking.HashToken("lkt_port_1"),
+		Holder:    alice, AcquiredAt: now, ExpiresAt: now.Add(time.Hour), Reason: "portability",
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		acq, aErr := olStore.Acquire(uctx, lock, now)
+		if aErr != nil || !acq {
+			return fmt.Errorf("acquire=(%v,%v)", acq, aErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] objectlocking.Acquire: %v", h.Name, err)
+	}
+	if got, ok, err := olStore.Get(aliceCtx, target); err != nil || !ok || got.Reason != "portability" {
+		t.Fatalf("[%s] objectlocking.Get = (%+v, %v, %v)", h.Name, got, ok, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return olStore.Release(uctx, target, lock.TokenHash)
+	}); err != nil {
+		t.Fatalf("[%s] objectlocking.Release: %v", h.Name, err)
+	}
+
+	// 3. notification
+	notiStore, err := notidb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] notification.NewStore: %v", h.Name, err)
+	}
+	msg := notification.Message{
+		ID: "msg-v11", TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+		Recipient: alice, Category: "approval", Severity: notification.SeverityInfo,
+		Title: "Review", Summary: "Please review", CreatedAt: now,
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		if err := notiStore.InsertMessage(uctx, msg); err != nil {
+			return err
+		}
+		return notiStore.SetPreference(uctx, alice, "approval", notification.ChannelEmail, false, now)
+	}); err != nil {
+		t.Fatalf("[%s] notification write: %v", h.Name, err)
+	}
+	if cnt, err := notiStore.UnreadCount(aliceCtx, alice); err != nil || cnt != 1 {
+		t.Fatalf("[%s] notification.UnreadCount = (%d, %v), want 1", h.Name, cnt, err)
+	}
+	if enabled, found, err := notiStore.GetPreference(aliceCtx, alice, "approval", notification.ChannelEmail); err != nil || !found || enabled {
+		t.Fatalf("[%s] notification.GetPreference = (%v, %v, %v)", h.Name, enabled, found, err)
+	}
+
+	// 4. filemanagement
+	fmStore, err := fmdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] filemanagement.NewStore: %v", h.Name, err)
+	}
+	dir := fm.Entry{
+		ID: "dir-v11", TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+		Kind: fm.KindDirectory, Name: "Docs", NormalizedName: fm.NormalizeName("Docs"),
+		State: fm.StateReady, CreatedBy: alice.ID, Version: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return fmStore.CreateDirectory(uctx, dir)
+	}); err != nil {
+		t.Fatalf("[%s] filemanagement.CreateDirectory: %v", h.Name, err)
+	}
+	if kids, err := fmStore.ListChildren(aliceCtx, ""); err != nil || len(kids) != 1 || kids[0].ID != "dir-v11" {
+		t.Fatalf("[%s] filemanagement.ListChildren = (%+v, %v)", h.Name, kids, err)
+	}
+
+	// 5. approval
+	appStore, err := appdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] approval.NewStore: %v", h.Name, err)
+	}
+	req := approval.Request{
+		ID: "apr-v11", TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+		ResourceType: "invoice", ResourceID: "inv-v11", SnapshotHash: "deadbeef",
+		Maker: alice, CurrentStage: "finance", QuorumMode: approval.QuorumAny, QuorumRequired: 1,
+		Status: "pending", Version: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return appStore.InsertRequest(uctx, req)
+	}); err != nil {
+		t.Fatalf("[%s] approval.InsertRequest: %v", h.Name, err)
+	}
+	if got, ok, err := appStore.GetRequest(aliceCtx, "apr-v11"); err != nil || !ok || got.Status != "pending" {
+		t.Fatalf("[%s] approval.GetRequest = (%+v, %v, %v)", h.Name, got, ok, err)
+	}
+
+	// 6. tenantmanagement
+	tmStore, err := tmdb.NewStore(h.AdminDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] tenantmanagement.NewStore: %v", h.Name, err)
+	}
+	tmRec := tm.Tenant{
+		ID: "t-v11-port", Name: "PortV11", NormalizedName: "portv11",
+		State: tm.StateActive, Version: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return tmStore.Insert(uctx, tmRec)
+	}); err != nil {
+		t.Fatalf("[%s] tenantmanagement.Insert: %v", h.Name, err)
+	}
+	if got, ok, err := tmStore.GetByNormalizedName(aliceCtx, "portv11"); err != nil || !ok || got.ID != "t-v11-port" {
+		t.Fatalf("[%s] tenantmanagement.GetByNormalizedName = (%+v, %v, %v)", h.Name, got, ok, err)
+	}
+
+	// 7. events/database AdminStats
+	if st, err := eventStore.AdminStats(aliceCtx, "outbox"); err != nil || st.Queue != "outbox" {
+		t.Fatalf("[%s] events AdminStats = (%+v, %v)", h.Name, st, err)
+	}
+
+	// 8. jobs/database CronControl
+	if err := cronStore.SetPaused(aliceCtx, "port-cron", true, alice.ID, now); err != nil {
+		t.Fatalf("[%s] jobs CronStore.SetPaused: %v", h.Name, err)
+	}
+	if cc, ok, err := cronStore.GetControl(aliceCtx, "port-cron"); err != nil || !ok || !cc.Paused {
+		t.Fatalf("[%s] jobs CronStore.GetControl = (%+v, %v, %v)", h.Name, cc, ok, err)
+	}
 }
 
 type portAllowAll struct{}

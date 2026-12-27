@@ -154,6 +154,8 @@ panGOlin はマルチステップログインプロトコル向けの状態契�
 
 認証成功後、下流からは `identity.Identity(ctx)` で ID を、`identity.Method(ctx)` でログイン方式と assurance を取得できます。**生の Token や Session 文字列が context に保存されることは決してありません。**
 
+> **実行時テナントポリシー（`platform/settings`）**：`modules/identity` は 7 つのテナント調整可能ポリシー（`identity.access_ttl`・`identity.refresh_ttl`・`identity.session_ttl`・`identity.idle_timeout`・`identity.session_touch_interval`・`identity.impersonation_ttl`・`identity.require_approval`、すべて `DisallowUserLayer: true`）の `SettingDefinitions`／`SettingConverters` を、`modules/apikey` は `apikeys.last_used_touch_interval` を提供します。いずれも `settings.Service.ResolveTenant` 経由で動的に反映されます（`identity` の優先順位は `Config < Settings < TTLResolver`、設定ストア障害や破損 JSON 時は発行／検証／登録／なりすましでフェイルクローズ）。
+
 ## 次のステップ
 
 「あなたが誰か」を確認したら、次は **[マルチテナンシーとデータ分離](multi-tenancy.md)** へ進み、現在のテナント資格を検証して改ざん不可能な `ScopeRef` をインストールする方法を学びましょう。

@@ -11,7 +11,7 @@ description: go-redis/v9 を隔離した独立 Go サブモジュール。複数
 ## サブモジュールのインストール
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.11.0
 ```
 
 ## 提供される Redis Lua バックエンド
@@ -20,6 +20,7 @@ go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
 
 | コンストラクタ | 対応ポート／用途 | 関連ドキュメント |
 |---|---|---|
+| `NewKernelCache` / `Module` | 複数インスタンス共有の `kernel/cache.Store`／`SetNXStore`（参照カウント付き Singleflight；`runFlight` は `SetNX` で書き戻し、競合 `Delete` 時は `deleted` フラグで `Del` 掃除）を提供し、監査付き `b.Replace` で Host 標準の DI シングルトンを置換。ホストの `di.CacheOptionsKey` を保持し、`WithPrefix` 省略時のみ `KeyPrefix` を継承（明示的な `WithPrefix("")` は空プレフィックスを保持；`AppName`／`AppVersion` 指定時は `ScopedOptions` を転送して `platform/cache.NewScoped` もエクスポート） | [キャッシュと短期状態](cache.md) |
 | `NewCache` | 複数インスタンス共有の `cache.Store`（自動 Scope キーと明示的 `HostResource`） | [キャッシュと短期状態](cache.md) |
 | `NewEphemeralStore` | 短期認証状態 `cache.EphemeralStore`（`SetNX`・`GetAndDelete`・`CompareAndSwap`・`IncrementWindow`） | [キャッシュと短期状態](cache.md) |
 | `NewLocker` | Cluster Hash Tag 付き Lua スクリプトで原子ロック取得＋単調増加 Fencing Token を実現 | [分散ロック](distributed-locks-and-redis.md) |

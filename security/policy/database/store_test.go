@@ -124,3 +124,103 @@ func TestMigrationsForReturnsAllEngines(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteListGrantsForPermission(t *testing.T) {
+	ctx := t.Context()
+	res, err := sqlite.Open(sqlite.Config{
+		Path:    filepath.Join(t.TempDir(), "policy-list.db"),
+		MaxOpen: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := res.Pool().Close(); cerr != nil {
+			t.Errorf("close sqlite: %v", cerr)
+		}
+	}()
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"permissions": policydb.MigrationsFor(dialect.Engine),
+	}), 4300001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "permissions", Directory: "permissions"}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := policydb.NewStore(res.Pool(), dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	t2 := scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+
+	if _, err := store.ListGrantsForPermission(ctx, t1, ""); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatalf("empty permission should return ErrInvalid, got %v", err)
+	}
+	if _, err := store.ListGrantsForPermission(ctx, scope.ScopeRef{}, "books.write"); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatalf("invalid scope should return ErrInvalid, got %v", err)
+	}
+	if _, err := store.ListGrantsForPermission(nil, t1, "books.write"); !errors.Is(err, policy.ErrInvalid) {
+		t.Fatalf("nil ctx should return ErrInvalid, got %v", err)
+	}
+	if _, err := store.ListGrantsForPermission(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}, "books.none"); err != nil {
+		t.Fatalf("empty grant list failed: %v", err)
+	}
+	for _, g := range []policy.Grant{
+		{Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: "books.write", Decision: policy.Allow},
+		{Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: "books.read", Decision: policy.Allow},
+		{Scope: t2, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: "books.write", Decision: policy.Deny},
+		{Scope: scope.ScopeRef{}, Provider: policy.ProviderSystem, ProviderKey: "system", Permission: "books.write", Decision: policy.Deny},
+		{Scope: scope.ScopeRef{}, Provider: policy.ProviderSystem, ProviderKey: "system", Permission: "books.read", Decision: policy.Allow},
+	} {
+		if err := store.SetGrant(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.ListGrantsForPermission(ctx, t1, "books.write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected exactly 2 grants (t1 + system for books.write), got %+v", got)
+	}
+	var sawTarget, sawSystem bool
+	for _, g := range got {
+		if g.Permission != "books.write" {
+			t.Fatalf("unexpected permission returned: %+v", g)
+		}
+		if g.Scope == t1 && g.Provider == policy.ProviderUser && g.Decision == policy.Allow {
+			sawTarget = true
+		} else if g.Scope == (scope.ScopeRef{}) && g.Provider == policy.ProviderSystem && g.Decision == policy.Deny {
+			sawSystem = true
+		} else {
+			t.Fatalf("unexpected grant leakage: %+v", g)
+		}
+	}
+	if !sawTarget || !sawSystem {
+		t.Fatalf("missing expected grants: target=%v system=%v got=%+v", sawTarget, sawSystem, got)
+	}
+	// Error path coverage: canceled context & invalid stored decision value.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.ListGrantsForPermission(cCtx, t1, "books.write"); err == nil {
+		t.Fatal("expected canceled context error from ListGrantsForPermission")
+	}
+	if _, err := res.Pool().ExecContext(ctx, `INSERT INTO pangolin_security_permission_grants (tenant_id, scope_kind, scope_id, provider, provider_key, permission, decision, updated_at) VALUES ('t1','tenant','t1','user','user:bad','books.bad','allow','not-a-ts')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ListGrantsForPermission(ctx, t1, "books.bad"); err == nil {
+		t.Fatal("expected ParseTimestamp error from ListGrantsForPermission on corrupt timestamp")
+	}
+	if _, err := res.Pool().ExecContext(ctx, `DELETE FROM pangolin_security_permission_grants WHERE permission='books.bad'`); err != nil {
+		t.Fatal(err)
+	}
+	// Also cover effectiveRLSMode with RLSAppOnly on a fresh Store instance.
+	appOnlyStore := &policydb.Store{DB: res.Pool(), Dialect: dialect, RLSMode: dbport.RLSAppOnly}
+	if _, err := appOnlyStore.ListGrantsForPermission(ctx, t1, "books.write"); err != nil {
+		t.Fatalf("RLSAppOnly ListGrantsForPermission failed: %v", err)
+	}
+}

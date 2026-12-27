@@ -6,7 +6,10 @@ import (
 	"io/fs"
 	"path/filepath"
 	"testing"
+	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+	"github.com/pangolin-framework/pangolin/kernel/clock"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
@@ -151,5 +154,49 @@ func TestSQLiteI18nStoreLifecycle(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSQLiteI18nStoreCacheInvalidation(t *testing.T) {
+	store := openSQLiteI18n(t)
+	ctx := t.Context()
+	mem, err := kcache.NewMemory(32, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Cache = mem
+
+	verKey, _ := kcache.HostKey("i18n", "verepoch", "global")
+	tzKey, _ := kcache.NewKey("i18n", "t1", "tzver", "iana")
+
+	// SetOverride evicts global version key.
+	_ = mem.Set(ctx, verKey, []byte("v1"), time.Minute)
+	if err := store.SetOverride(ctx, i18n.Override{TenantID: "t1", Resource: "orders", Locale: "en", Key: "title", Value: "Orders"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, _ := mem.Get(ctx, verKey); hit {
+		t.Fatal("SetOverride must invalidate i18n global version key")
+	}
+
+	// DeleteOverride evicts global version key.
+	_ = mem.Set(ctx, verKey, []byte("v2"), time.Minute)
+	if err := store.DeleteOverride(ctx, "t1", "orders", "en", "title"); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, _ := mem.Get(ctx, verKey); hit {
+		t.Fatal("DeleteOverride must invalidate i18n global version key")
+	}
+
+	// SetTenantTimezone evicts both global version key and tenant tz key.
+	_ = mem.Set(ctx, verKey, []byte("v3"), time.Minute)
+	_ = mem.Set(ctx, tzKey, []byte("UTC"), time.Minute)
+	if err := store.SetTenantTimezone(ctx, "t1", "Asia/Tokyo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, _ := mem.Get(ctx, verKey); hit {
+		t.Fatal("SetTenantTimezone must invalidate global version key")
+	}
+	if _, hit, _ := mem.Get(ctx, tzKey); hit {
+		t.Fatal("SetTenantTimezone must invalidate tenant tz key")
 	}
 }

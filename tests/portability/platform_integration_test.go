@@ -105,6 +105,14 @@ DO $$ BEGIN
     CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
   END IF;
 END $$;
+DROP SCHEMA IF EXISTS pangolin_tenantmanagement CASCADE;
+DROP SCHEMA IF EXISTS pangolin_approval CASCADE;
+DROP SCHEMA IF EXISTS pangolin_filemanagement CASCADE;
+DROP SCHEMA IF EXISTS pangolin_notification CASCADE;
+DROP SCHEMA IF EXISTS pangolin_objectlocking CASCADE;
+DROP SCHEMA IF EXISTS pangolin_objectmetadata CASCADE;
+DROP SCHEMA IF EXISTS pangolin_scopes CASCADE;
+DROP SCHEMA IF EXISTS pangolin_aiworkspace CASCADE;
 DROP SCHEMA IF EXISTS pangolin_tenantdb CASCADE;
 DROP SCHEMA IF EXISTS pangolin_definitions CASCADE;
 DROP SCHEMA IF EXISTS pangolin_processmanager CASCADE;
@@ -162,6 +170,26 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		defer db.Close()
 
 		tables := []string{
+			"pangolin_tenantmanagement_tenants",
+			"pangolin_approval_delegations",
+			"pangolin_approval_tasks",
+			"pangolin_approval_requests",
+			"pangolin_workflow_definitions",
+			"pangolin_filemanagement_reservations",
+			"pangolin_filemanagement_quotas",
+			"pangolin_filemanagement_entries",
+			"pangolin_notification_preferences",
+			"pangolin_notification_messages",
+			"pangolin_objectlocking_locks",
+			"pangolin_objectmetadata_entries",
+			"pangolin_scopes_memberships",
+			"pangolin_scopes_nodes",
+			"pangolin_aiworkspace_mcp_connections",
+			"pangolin_aiworkspace_tool_policies",
+			"pangolin_aiworkspace_workspaces",
+			"pangolin_jobs_cron_manual_triggers",
+			"pangolin_jobs_cron_owner_controls",
+			"pangolin_jobs_cron_controls",
 			"pangolin_tenantdb_databases",
 			"pangolin_definitions_entries",
 			"pangolin_processmanager_instances",

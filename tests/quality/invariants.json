@@ -1100,5 +1100,323 @@
         "tests/usecases/persistence/postgres.TestUC_PGRLS_04_ReconcileRLSBidirectionalUpgrade"
       ]
     }
+  },
+  {
+    "id": "INV-SH-001",
+    "owner": "security/scope",
+    "statement": "階層圖無環與存在性：未註冊必填父 Kind、重複 Kind 或存在有向環／超深之組裝，絕不得進入 Start 或 Ready。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-01", "UC-SH-02"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "啟動期 DAG 驗證攔截重複 Kind、缺少必填父 Kind 與有向環；CheckInventory 攔截缺 Provider。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_01_MultiModuleProviderDAG",
+        "tests/usecases/security/scope.TestUC_SH_02_DomainOwnedCustomScopeLifecycle"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-002",
+    "owner": "security/scope/hierarchy",
+    "statement": "Exact-Owner 與 parent-is-not-union：在任何父層 Scope 開啟之交易絕不得讀寫子層或兄弟層之業務資料列。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-03", "UC-SH-14"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "雙租戶同 ID 與父／子精確隔離，PG FORCE RLS 與 app_only 均零跨層外洩。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_03_LateAddedLayerZeroAlterTable",
+        "tests/usecases/security/scope.TestUC_SH_14_PostgresForceRLSAndAuthorityRoleMatrix"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-003",
+    "owner": "security/scope/hierarchy",
+    "statement": "父鏈版本連帶失效：任一祖先節點停用、撤權或子節點跨父搬移提交後，舊 AuthorityRevision 與快取於下一個頂層操作必失效。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-04", "UC-SH-08", "UC-SH-15"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "搬移遞增 resource_scopes.version、父層停用拒絕子層 Resolve、成員撤權即時斷流。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_04_AncestrySnapshotAndReparentInvalidation",
+        "tests/usecases/security/scope.TestUC_SH_08_CreatorBoundKeyAcrossCustomHierarchy",
+        "tests/usecases/security/scope.TestUC_SH_15_BarrierConcurrencyRaceAndRevocation"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-004",
+    "owner": "security/policy",
+    "statement": "上層 Deny 絕對優先與 GovernanceOnly 斷路：上層 Explicit Deny 永遠否決下層 Allow；正向授權不跨越 GovernanceOnly。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-05"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "Org Deny 否決 Env Allow；GovernanceOnly 阻斷 Enterprise 角色下溢。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_05_PolicyInheritanceModesAndExplicitDeny"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-005",
+    "owner": "modules/apikey",
+    "statement": "Scoped Robot 圍欄：Exact 機器人僅可存取自身 ScopeRef；Subtree/Allowlist 於子節點移出父樹後立即失權。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-06", "UC-SH-07"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "專案機器人跨專案拒絕；搬移後原組織 Allowlist 機器人立即失權。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_06_HarborProjectRobotExactIsolation",
+        "tests/usecases/security/scope.TestUC_SH_07_ParentScopeSubtreeAndAllowlistRobot"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-006",
+    "owner": "platform/settings",
+    "statement": "多層配額單調封頂與 AAD 隔離：子層絕不突破父層 Ceiling:true 上限；跨專案複製密文解密必失敗。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-09", "UC-SH-10", "UC-SH-11"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "多跳 Settings 解析、父層收緊即時壓低子層配額、自訂 Scope 限流與 AAD 跨 Scope 解密失敗。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_09_MultiHopSettingsResolutionAndLock",
+        "tests/usecases/security/scope.TestUC_SH_10_HierarchicalFeatureQuotaCeiling",
+        "tests/usecases/security/scope.TestUC_SH_11_RateLimitCustomScopeDimension"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-007",
+    "owner": "transport/http",
+    "statement": "Slug 改名零串讀與匿名唯讀硬邊界：改名重用絕不讀舊 Scope 資料；anonymous 僅限 Public 唯讀。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-12", "UC-SH-13"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "Header/Route 衝突拒絕、改名重用解析至新 UUID、匿名拒入 Private 與拒寫 Public。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_12_RouteSlugResolverAndRenameSafety",
+        "tests/usecases/security/scope.TestUC_SH_13_PublicInternalPrivateVisibility"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-008",
+    "owner": "persistence/scopecatalog",
+    "statement": "後期掛載零 ALTER TABLE 相容性：既有 ScopeAware 業務與平台表在新增自訂 ScopeKind 後無須修改結構即可並行讀寫。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-03", "UC-SH-16"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "CLI --preset scope 與零 ALTER 多層掛載測試通過。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_03_LateAddedLayerZeroAlterTable",
+        "tests/usecases/security/scope.TestUC_SH_16_CLIScaffoldPresetScopeAndArchGuard"
+      ]
+    }
+  },
+  {
+    "id": "INV-SH-009",
+    "owner": "security/scope",
+    "statement": "平行階層拓撲保序與優先級決定性：菱形 DAG Kahn 拓撲保序、拒絕平手歧義且平行 Ceiling 配額永遠取最小交集。",
+    "spec": "design/panGOlin-framework_可自訂權限隔離階層體系規劃書.md#s-5",
+    "usecases": ["UC-SH-17", "UC-SH-18"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "共同祖父不越級、平手優先級回 SCOPE_AMBIGUOUS_PRECEDENCE、HardRestriction Deny 與配額交集最小值。",
+      "sources": [
+        "tests/usecases/security/scope.TestUC_SH_17_DiamondParallelHierarchyAndPrecedence",
+        "tests/usecases/security/scope.TestUC_SH_18_ParallelConflictModesAndCeilingIntersection"
+      ]
+    }
+  },
+  {
+    "id": "INV-TAB-001",
+    "owner": "platform/tabular/excel",
+    "statement": "Excel (.xlsx) 串流匯出預設啟用公式注入中和，串流匯入以有界 RowError 精確回報欄位錯誤並於錯誤／取消時安全關閉檔案資源。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-6",
+    "usecases": ["UC-TAB-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "串流匯出／匯入往返一致、公式觸發字元預設中和、毀損輸入拒絕、無效工作表拒絕與 RowError 上限封頂。",
+      "sources": [
+        "platform/tabular/excel.TestUC_TAB_01_ExcelStreamingAndFormulaDefense"
+      ]
+    }
+  },
+  {
+    "id": "INV-PII-001",
+    "owner": "security/pii",
+    "statement": "PII 欄位加密嚴格綁定 (tenant, table, column) AAD，盲索引跨租戶隔離，解密必經授權與可寫 UOW 稽核，未遮罩敏感 diff 鍵一律拒收。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-2",
+    "usecases": ["UC-PII-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "跨租戶/表/欄解密拒絕、Encrypted JSON/String 遮罩不外洩、UOW 外 Unmask 拒絕、獨立 Observer 核對 pii.unmask 與 masked diff 稽核列。",
+      "sources": [
+        "tests/usecases/security/pii.TestUC_PII_01_ClassificationMaskingAndAuditDiff"
+      ]
+    }
+  },
+  {
+    "id": "INV-OM-001",
+    "owner": "modules/objectmetadata",
+    "statement": "ObjectMetadata 嚴格受 Scope 隔離與每物件鍵數／值長上限限制，ExistsSubquery 拒絕 SQL 識別字注入並可在三庫原生執行。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-3",
+    "usecases": ["UC-OM-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "真 SQL EXISTS 子查詢篩選命中目標列、跨租戶讀取不到、SQLi 識別字與超過 MaxKeysPerObject/MaxLength 均被拒絕，獨立 Observer 核對列數。",
+      "sources": [
+        "tests/usecases/modules/objectmetadata.TestUC_OM_01_MetadataSubqueryIsolationAndLimits"
+      ]
+    }
+  },
+  {
+    "id": "INV-OL-001",
+    "owner": "modules/objectlocking",
+    "statement": "ObjectLocking 以雜湊權杖強制排他編輯鎖、跨租戶隔離、逾時租約接管與強制破鎖同交易稽核。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-3",
+    "usecases": ["UC-OL-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "無權杖或錯權杖寫入拒絕、並行搶鎖回 OBJECT_LOCKED、假時鐘逾時接管成功、Break 寫入 objectlock.break 稽核列並由 Observer 核對。",
+      "sources": [
+        "tests/usecases/modules/objectlocking.TestUC_OL_01_OptimisticVersionAndLeaseFencing"
+      ]
+    }
+  },
+  {
+    "id": "INV-NOTI-001",
+    "owner": "modules/notification",
+    "statement": "郵件標頭拒絕 CRLF 注入且 HTML 模板自動轉義；強制型安全通知禁止使用者關閉訂閱，一般類別尊重退訂偏好。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-5",
+    "usecases": ["UC-NOTI-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "CRLF 注入回 ErrHeaderInjection、HTML script 自動轉義、強制分類退訂回 ErrInvalid，Observer 核對訊息筆數與外送次數。",
+      "sources": [
+        "tests/usecases/modules/notification.TestUC_NOTI_01_MailSanitizationTemplateAndPreferenceRouting"
+      ]
+    }
+  },
+  {
+    "id": "INV-FM-001",
+    "owner": "modules/filemanagement",
+    "statement": "檔案管理以短交易配額預留阻擋超額（403）與偽造 MIME，VisibilityFilter 隱藏不可見祖先子樹，RunCleanup 回收逾期預留／過期垃圾桶與實體 Blob，CSV 預設中和公式注入。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-6",
+    "usecases": ["UC-FM-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "超額回 ErrQuotaExceeded、偽造 PNG 回 ErrScanRejected、祖先隱藏子樹不可見、RunCleanup 清除資料列與 Blob，CSV 前綴單引號中和。",
+      "sources": [
+        "tests/usecases/modules/filemanagement.TestUC_FM_01_QuotaReservationVisibilityCleanupAndTabular"
+      ]
+    }
+  },
+  {
+    "id": "INV-APR-001",
+    "owner": "modules/approval",
+    "statement": "審批流程強制 Maker != Checker（含轉派），退回關卡原子取消當前待辦並寫入稽核，動態工作流編譯攔截無等待節點之同步循環。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-7",
+    "usecases": ["UC-APR-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "自審與轉派給發起人皆回 ErrSelfApproval、ReturnToStage 取消原關卡待辦並寫入 approval.returned 稽核、同步循環編譯失敗。",
+      "sources": [
+        "tests/usecases/modules/approval.TestUC_APR_01_MakerCheckerReassignReturnAndDynamicWorkflow"
+      ]
+    }
+  },
+  {
+    "id": "INV-TM-001",
+    "owner": "modules/tenantmanagement",
+    "statement": "TenantManagement HTTP 控制面強制 Host-only（403）且絕不回傳明文 DSN；Events/Jobs 死信重送與取消嚴格驗證 trace 並於可寫 UOW 內寫入稽核。",
+    "spec": "design/panGOlin-framework_v0.11 企業合規及業務協作與維運控制面規劃書.md#s-8",
+    "usecases": ["UC-TM-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "非 Host 呼叫建立與查詢皆回 403、建立回應不含明文 DSN、非法 trace 回 400、重送與取消由獨立 Observer 核對稽核列。",
+      "sources": [
+        "tests/usecases/modules/tenantmanagement.TestUC_TM_01_HostControlPlaneIsolationAndReplay"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-001",
+    "owner": "kernel/cache",
+    "statement": "Host DI 內建注入 kernel/cache.Store 與 kernel/cache.Options Singleton（套用 KeyPrefix），當 cache.require_distributed=true 且後端為 memory 或 nop 時於 StartupChecks 前 fail-closed 拒絕啟動。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "預設後端為 memory 且套用 KeyPrefix/config 覆蓋；require_distributed=true 搭 memory/nop 回錯拒啟，搭自訂分散式後端通過啟動。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_01_HostDIAndRequireDistributedStartupGuard"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-002",
+    "owner": "persistence/uow",
+    "statement": "uow.InWriteTransaction 於 ReadWrite root 與其巢狀 ReadOnly child 皆回傳 true 並繞過快取讀寫；CacheInvalidateAfterCommit 僅於交易 Committed 後執行，Rollback 絕不觸發失效。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-02"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "ReadOnly root 命中快取且 load=1；ReadWrite root 與巢狀 ReadOnly child 繞過快取；Rollback 後 epoch 鍵維持原值。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_02_UOWRYOWChildReadOnlyBypassAndNoRollbackPoisoning"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-003",
+    "owner": "tenancy",
+    "statement": "版本戳讀取透過 SetNX Epoch 與 CacheReadStamped 防止並行慢讀回填舊值，撤權與成員失效後下一讀取即刻看到最新授權狀態，Singleflight leader 取消不毒害 waiter。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-03"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "慢讀於屏障中停頓期間撤權失效，放行後下次 Check 回傳 fresh 或 ErrDenied；leader cancel 後 waiter 正常獲得 winner。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_03_ImmediateRevocationUnderConcurrentSlowReaderBarrier"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-004",
+    "owner": "security/keyring",
+    "statement": "外部快取不存放明文金鑰或敏感機密；快取故障一律降級回權威來源而不 fail-open；platform/cache.NewScoped 對 AuthorityRevision 做 SHA-256 摘要並以資源層 pver 執行 O(1) 私有失效。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-04"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "攔截寫入外部快取之 value 確認不含明文金鑰；failing store 下仍回傳 ErrDenied；Scoped Private Delete 後 Get 立即 miss。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_04_NoSecretInExternalCacheAndNeverFailOpen"
+      ]
+    }
+  },
+  {
+    "id": "INV-CACHE-005",
+    "owner": "kernel/cache",
+    "statement": "單請求 memo 僅於顯式安裝 WithRequestMemo 時去重，共享 context.Background 絕不快取，且 uow.Detach 與 Impersonate 必須清除既有請求 memo。",
+    "spec": "design/panGOlin-framework_v0.11 分散式快取與熱路徑效能修正計畫.md#s-cache-invariants",
+    "usecases": ["UC-CACHE-05"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "同請求內 Check 僅執行 1 次；Background 兩次呼叫執行 2 次；Detach 與 Impersonate 後 MemoGet 回傳 false。",
+      "sources": [
+        "tests/usecases/kernel/cache.TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear"
+      ]
+    }
   }
 ]

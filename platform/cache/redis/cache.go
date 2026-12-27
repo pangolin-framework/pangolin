@@ -40,13 +40,17 @@ type Cache struct {
 type Option func(*config)
 
 type config struct {
-	prefix string
-	clock  clock.Clock
+	prefix    string
+	prefixSet bool
+	clock     clock.Clock
 }
 
 // WithPrefix sets a global Redis key prefix (default "pg:").
 func WithPrefix(prefix string) Option {
-	return func(c *config) { c.prefix = prefix }
+	return func(c *config) {
+		c.prefix = prefix
+		c.prefixSet = true
+	}
 }
 
 // WithClock overrides the clock used by Redis adapters that compute local

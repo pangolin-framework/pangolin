@@ -21,22 +21,48 @@ const (
 	maxTTLSeconds    = 10 * 365 * 24 * 3600 // 10 years; prevents time.Duration overflow
 )
 
+// HandlerOption customizes a sharelink HTTP Handler.
+type HandlerOption func(*Handler)
+
+// WithFailureLimiter installs a failure-only rate limiter for short-code redemption.
+func WithFailureLimiter(l sharelink.FailureLimiter) HandlerOption {
+	return func(h *Handler) { h.limiter = l }
+}
+
+// SuspendMiddleware disables delegated share credentials on wrapped management
+// endpoints so share holders cannot mint, reset, or revoke share links.
+func SuspendMiddleware() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(sharelink.Suspend(r.Context())))
+		})
+	}
+}
+
 type Handler struct {
 	service    *sharelink.Service
 	authorizer policy.Authorizer
+	limiter    sharelink.FailureLimiter
 	mux        *http.ServeMux
 	handler    http.Handler
 }
 
-func NewHandler(svc *sharelink.Service, auth policy.Authorizer) (*Handler, error) {
+func NewHandler(svc *sharelink.Service, auth policy.Authorizer, opts ...HandlerOption) (*Handler, error) {
 	if svc == nil || auth == nil {
 		return nil, sharelink.ErrInvalid
 	}
 	h := &Handler{service: svc, authorizer: auth, mux: http.NewServeMux()}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
 	h.mux.HandleFunc("POST /share-links", h.create)
 	h.mux.HandleFunc("GET /share-links", h.list)
 	h.mux.HandleFunc("DELETE /share-links/{id}", h.revoke)
+	h.mux.HandleFunc("POST /share-links/{id}/short-code", h.assignShortCode)
 	h.mux.HandleFunc("POST /share-links/redeem", h.redeem)
+	h.mux.HandleFunc("POST /share-links/redeem-short", h.redeemShort)
 	h.handler = transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(h.mux)
 	return h, nil
 }
@@ -81,6 +107,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(sharelink.Suspend(r.Context()))
 	if !h.auth(w, r, sharelink.PermissionManage) {
 		return
 	}
@@ -122,6 +149,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(sharelink.Suspend(r.Context()))
 	if !h.auth(w, r, sharelink.PermissionRead) {
 		return
 	}
@@ -135,6 +163,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) revoke(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(sharelink.Suspend(r.Context()))
 	if !h.auth(w, r, sharelink.PermissionManage) {
 		return
 	}
@@ -181,6 +210,67 @@ func (h *Handler) redeem(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid redeem request.")
 		default:
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to redeem share link.")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, grant)
+}
+
+func (h *Handler) assignShortCode(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(sharelink.Suspend(r.Context()))
+	if !h.auth(w, r, sharelink.PermissionManage) {
+		return
+	}
+	code, err := h.service.AssignShortCode(r.Context(), r.PathValue("id"))
+	if err != nil {
+		switch {
+		case errors.Is(err, sharelink.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "SHARELINK_NOT_FOUND", "Share link not found.")
+		case errors.Is(err, sharelink.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid share link identifier.")
+		case errors.Is(err, scope.ErrDenied):
+			writeErr(w, http.StatusForbidden, "ACCESS_DENIED", "Forbidden.")
+		default:
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to assign short code.")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"short_code": code})
+}
+
+func (h *Handler) redeemShort(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Code   string `json:"code"`
+		Action string `json:"action"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	clientIP := r.RemoteAddr
+	if info, ok := transport.ClientFromContext(r.Context()); ok && info.IP.IsValid() {
+		clientIP = info.IP.String()
+	}
+	grant, err := h.service.RedeemShortCode(r.Context(), body.Code, body.Action, clientIP, h.limiter)
+	if err != nil {
+		switch {
+		case errors.Is(err, sharelink.ErrRateLimited):
+			writeErr(w, http.StatusTooManyRequests, "SHARELINK_RATE_LIMITED", "Too many failed attempts.")
+		case errors.Is(err, sharelink.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "SHARELINK_NOT_FOUND", "Invalid share code.")
+		case errors.Is(err, sharelink.ErrAuthRequired):
+			writeErr(w, http.StatusUnauthorized, "SHARELINK_AUTH_REQUIRED", "Authentication required.")
+		case errors.Is(err, sharelink.ErrRevoked):
+			writeErr(w, http.StatusForbidden, "SHARELINK_REVOKED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrExpired):
+			writeErr(w, http.StatusForbidden, "SHARELINK_EXPIRED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrUsageExhausted):
+			writeErr(w, http.StatusForbidden, "SHARELINK_USAGE_EXHAUSTED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrActionDenied):
+			writeErr(w, http.StatusForbidden, "SHARELINK_ACTION_DENIED", "Share link cannot be redeemed.")
+		case errors.Is(err, sharelink.ErrInvalid):
+			writeErr(w, http.StatusBadRequest, "SHARELINK_INVALID", "Invalid redeem request.")
+		default:
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to redeem share code.")
 		}
 		return
 	}

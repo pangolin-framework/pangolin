@@ -1,16 +1,16 @@
 ---
 title: 功能相容性與支援邊界
 sidebar_label: 相容性與邊界
-description: 一覽 panGOlin v0.10.0 所有已驗證交付的能力、三資料庫中立化範圍、工具鏈版本與尚未涵蓋的明確邊界，協助團隊評估導入範圍。
+description: 一覽 panGOlin v0.11.0 所有已驗證交付的能力、三資料庫中立化範圍、工具鏈版本與尚未涵蓋的明確邊界，協助團隊評估導入範圍。
 ---
 
-本頁對應 **panGOlin Framework v0.10.0** 正式版本（已發布版本 `v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整相容矩陣保留於版本選單的 **`v0.9.2`**／**`v0.9.1`**／**`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 快照中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本完整取代）。在將某項能力導入正式專案前，請先透過下表核對實際支援邊界。
+本頁對應 **panGOlin Framework v0.11.0** 正式版本（已發布版本 `v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整相容矩陣保留於版本選單的 **`v0.10.0`**／**`v0.9.2`**／**`v0.9.1`**／**`v0.8.5`**／**`v0.8.3`**／**`v0.8.2`**／**`v0.8.1`**／**`v0.7.1`**／**`v0.6.0`**／**`v0.5.1`**／**`v0.4.0`**／**`v0.3.0`**／**`v0.2.0`**／**`v0.1.0`** 快照中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本完整取代）。在將某項能力導入正式專案前，請先透過下表核對實際支援邊界。
 
 ---
 
 ## 1. 核心與平台能力矩陣
 
-| 能力模組 | v0.10.0 已交付並經驗證 ✅ | 導入前務必注意的明確邊界 ⚠️ |
+| 能力模組 | v0.11.0 已交付並經驗證 ✅ | 導入前務必注意的明確邊界 ⚠️ |
 |---|---|---|
 | **模組與生命週期** | Root Type 相依 DAG、穩定拓撲排序、三段 Configure、優雅停機 Drain、`kernel/vfs` 模組資源疊層 | 刻意不提供執行期動態熱插拔模組 |
 | **依賴注入（DI）與時鐘（Clock DI）** | 建構子自動解析、`AddSingleton`／`AddTransient`／`AddOperation`、泛型 `Resolve[T]`、`rt.OpenScope`、跨模組 `Export` 與顯式 `Replace` 紀錄；`kernel/clock` 雙層介面（`Clock`／`TimerClock`／`System()`／`*Fake`／`NewSentinelFake()`）由 Runtime 內建 Singleton 自動注入 | Singleton 不可捕獲 Operation 服務；建構子必須回傳具象型別；業務程式碼與 SQL DML 禁止私自呼叫 `time.Now()`／`time.Sleep()`／`NOW()` |
@@ -34,10 +34,17 @@ description: 一覽 panGOlin v0.10.0 所有已驗證交付的能力、三資料�
 | **選配 AI、工具治理、Workspace 與多組織 MCP（v0.9.0）** | `internal/jsonschema`、`modules/ai`、獨立子模組 `modules/ai/openai`、`modules/aitools`（`4950001`）、獨立子模組 `modules/mcp`、`modules/aiagent`（`4950002`）、`modules/aiworkspace`（`4950003`）、`AI_MODULE_ISOLATION` 與 `oidcserver.ProtectMCP` | `modules/ai/openai` 與 `modules/mcp` 為獨立 Go sub-module；根 `go.mod` 未新增第三方套件；`aiagent` 禁止在模型 I/O 前持有活躍 UOW；真實 OpenAI API 端到端呼叫需由外部金鑰與環境執行 |
 | **選配 Ent Adapter（v0.9.0）** | 獨立子模組 `persistence/ent`（將 Ent 查詢與交易綁定至目前 `persistence/uow`） | 為獨立 Go sub-module，僅供選用 Ent 的專案安裝 |
 | **選配 DI UUID 與 PostgreSQL RLS 雙態（v0.10.0）** | `kernel/uid`（RFC 9562 UUIDv7/v4、`NewFake`、Host 預設 Singleton）；`database.RLSMode`（`enforced` 預設／`app_only`）、`WithPostgresRLS(false)` 精準濾除、`rls_posture`、fail-closed 啟動檢查與雙向 `ReconcilePostgresRLS` | `kernel/uid` 純選配，不強制取代既有字串 ID；`app_only` 下 `Capabilities().RowLevelSecurity` 誠實回報 `false`，且僅限單一 Owner 託管庫或舊系統漸進搬遷 |
-| **可自訂／平行 Scope DAG SPI（v0.10.0）** | 多模組 `ScopeProvider`、Kahn 優先級線性化、`InstancePriority`、`GovernanceOnly`/`InheritPermissions`、`ParallelDenyWins`/`ParallelPrecedenceOverride`、`HardRestriction`，以及 `settings`/`policy`/`apikey`/`features`/`ratelimit`/`aiworkspace`/`mcp`/`RouteScopeResolver` 去 `org.*` 硬編碼 | 啟動期拒絕 DAG 環與平行優先級平手；`security/scope/hierarchy`、`persistence/scopecatalog` 與 `--preset scope` 留待 `v0.11.0` |
+| **可自訂／平行 Scope DAG SPI（v0.10.0–v0.11.0）** | 多模組 `ScopeProvider`、Kahn 優先級線性化、`InstancePriority`、`GovernanceOnly`/`InheritPermissions`、`ParallelDenyWins`/`ParallelPrecedenceOverride`、`HardRestriction`、`settings`/`policy`/`apikey`/`features`/`ratelimit`/`aiworkspace`/`mcp`/`RouteScopeResolver` 去硬編碼；`v0.11.0` 新增 `security/scope/hierarchy`（`4960003`）、`persistence/scopecatalog`（PG `4960001`）、`modules/aiworkspace` 祖先鏈 RLS（PG `4960002`）與 `--preset scope` | 啟動期拒絕 DAG 環與平行優先級平手；`scopecatalog` 僅適用於 PostgreSQL |
+| **PII 與稽核差異（v0.11.0）** | `security/pii`（AES-256-GCM 綁定 `(tenant, table, column)` AAD、HMAC-SHA256 盲索引、遮罩與強制 UOW 稽核 `Unmask`）與 `platform/audit.NewDiff` 結構化差異（敏感鍵未遮罩拒收） | 盲索引僅支援精確比對，不支援前綴／模糊查詢 |
+| **物件協作（v0.11.0）** | `modules/objectmetadata`（`4960004` + `ExistsSubquery`）、`modules/objectlocking`（`4960005` 雜湊權杖排他鎖與破鎖稽核，`domain/lockable.go`、`objectversioning/objectlocking`）與 `modules/sharelink` v2 短碼／`SuspendMiddleware()`／跨組織橋接（`4960006`） | 無外鍵耦合，目標表刪除需呼叫清理輔助 |
+| **通知與郵件（v0.11.0）** | `platform/mail`（純標準庫 SMTP／TLS、CRLF 注入防禦、`vfs` 多語系自動轉義模板）與 `modules/notification`（`4960007` 站內信箱、退訂偏好與強制安全類別） | 外送通道透過 UOW 內 Dispatcher 排程，實際寄送需另設 worker |
+| **檔案管理與表格（v0.11.0）** | `modules/filemanagement`（`4960008`、`4960015`、`4959999` PG/MySQL、`4960017` SQLite；短交易配額預留、非交易串流上傳、`VisibilityFilter`、`RunCleanup`）、`platform/tabular`（純標準庫串流 CSV + 公式中和）與隔離子模組 `platform/tabular/excel`（`excelize/v2`） | `.xlsx` 讀寫位於獨立子模組；禁止於活躍 UOW 內呼叫 `Upload`/`RunCleanup` |
+| **審批與動態工作流（v0.11.0）** | `modules/approval`（`4960010`、`4960014`、`4960018`；Maker != Checker 穿透代理鏈、快照雜湊、`Reassign`、`ReturnToStage`）與 `modules/workflow` 動態圖編譯（`4960009` 拒絕未註冊活動與無等待節點同步環） | 動態定義僅能引用編譯期註冊之 Go Activity |
+| **維運控制面（v0.11.0）** | `modules/tenantmanagement`（`4960011` + `http` 強制 `Host-only` 與 DSN 信封加密）、`events/http`（統計／死信重送）與 `platform/jobs/http`（UOW 內取消／重送與 Cron 控制 `4960012`、`4960013`、`4960016`） | 非 Host 呼叫 `tenantmanagement/http` 皆回 403；重送／取消均需有效 `trace` 與可寫 UOW |
+| **統一分散式快取與熱路徑（v0.11.0，ADR27）** | `kernel/cache`（`Store`／`SetNXStore`／`LoadEpoch`、O(log N) min-heap、請求 Memo）、`app.WithCache`／`cache.require_distributed`、`persistence/uow` 交易感知快取輔助、`platform/cache.NewScoped`、`platform/cache/redis.Module`、12 條熱路徑快取與 `platform/settings.ResolveTenant` | 預設 `Memory` 僅限單程序；跨請求 `Admit` 快取預設關閉；外部更新 `tenant_memberships` 須呼叫 `tenancy.InvalidateTenantMembership` |
 | **公開測試工具箱、Web／串流與出站 HTTP（v0.10.0）** | `pangolintest`（記憶體 SQLite／Goose／UOW／Policy／Fake Clock & UID）；`NewCORSMiddleware`、`NewCSRFProtector`、`NewVersionedRouterWithConfig`（`Path`/`Query`/`Header`、`AMBIGUOUS_API_VERSION`、`UnspecifiedPolicy`、OpenAPI 3.1 去重）、`SSEEndpoint`、`StreamUploadEndpoint`/`StreamDownloadEndpoint`；`platform/httpclient`（SSRF／熔斷／`TimerClock` 重試／脫敏）與 RFC 8693 `tokenexchange` | `CORS` 拒絕 `*` 併用 `AllowCredentials: true`；`tokenexchange` fail-closed 不退回原 Token、禁止 Redirect；SSE 使用短交易 `StreamOperation` |
 | **AI 鐵籠、選型導覽與 `pangolin check`（v0.10.0）** | `archguard.EnforceAppArchitecture`（`APP_NO_SHADOW_PACKAGES`、`AUTHZ_NO_RBAC_BYPASS` 等）、`pangolin check [--json]`（含反竄改驗證）、`modules/books/` 範本、4 份 AI 規則檔同步與三語系《功能與套件選型導覽》（置頂編入 `llms.txt`） | 預設 `MaxEscapeDirectives = 0`，逃生註解須於 `pangolin.json` 顯式核准 |
-| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`／`--postgres-rls=enforced\|app_only`）、`module add --preset service\|crud`、`migrate`（含 `reconcile-rls`）、`seed`、`check [--json]`、`doctor --live`、`generate openapi`、`middleware-check`、`upgrade`（同步 AI 規則檔） | 未知 preset 一律拒絕；多版本 OpenAPI 由實際註冊路由的 `VersionedRouter.OpenAPIHandler`／`WriteOpenAPIFiles` 輸出；生成專案內附同版 `framework/` 受管 bundle（供 `pangolin upgrade` 驗證與升級） |
+| **panGOlin CLI** | `new`（`tenant-only`／`organization`／`--realtime`／`--postgres-rls=enforced\|app_only`）、`module add --preset service\|crud\|scope`、`migrate`（含 `reconcile-rls`）、`seed`、`check [--json]`、`doctor --live`、`generate openapi`、`middleware-check`、`upgrade`（同步 AI 規則檔） | 未知 preset 一律拒絕；多版本 OpenAPI 由實際註冊路由的 `VersionedRouter.OpenAPIHandler`／`WriteOpenAPIFiles` 輸出；生成專案內附同版 `framework/` 受管 bundle（供 `pangolin upgrade` 驗證與升級） |
 
 ---
 

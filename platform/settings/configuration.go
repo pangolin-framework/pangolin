@@ -90,6 +90,28 @@ func (p *ConfigurationProvider) IsLocked(key string) bool {
 	return false
 }
 
+// ConfigDigest computes a deterministic in-memory digest of the startup
+// configuration value and lock state for key without touching the backing DB.
+func (p *ConfigurationProvider) ConfigDigest(key string) (string, bool, error) {
+	if p == nil {
+		return "none", false, nil
+	}
+	baseDigest := ""
+	baseLocked := false
+	if cd, ok := p.base.(ConfigDigester); ok {
+		var err error
+		baseDigest, baseLocked, err = cd.ConfigDigest(key)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	rawVal, found := p.configuration.Lookup("Settings:" + key)
+	locked := baseLocked || p.IsLocked(key)
+	stamp, _ := json.Marshal([]any{baseDigest, found, rawVal, locked})
+	sum := sha256.Sum256(stamp)
+	return fmt.Sprintf("%x", sum[:8]), locked, nil
+}
+
 func (p *ConfigurationProvider) readConfig(key string) (json.RawMessage, bool, string, error) {
 	value, found := p.configuration.Lookup("Settings:" + key)
 	if !found {

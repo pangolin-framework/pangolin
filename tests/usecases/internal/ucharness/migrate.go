@@ -13,19 +13,26 @@ import (
 
 	eventsdb "github.com/pangolin-framework/pangolin/events/database"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	approvaldb "github.com/pangolin-framework/pangolin/modules/approval/database"
 	deviceauthdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
+	filemgmtdb "github.com/pangolin-framework/pangolin/modules/filemanagement/database"
 	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	notificationdb "github.com/pangolin-framework/pangolin/modules/notification/database"
+	objectlockingdb "github.com/pangolin-framework/pangolin/modules/objectlocking/database"
+	objectmetadatadb "github.com/pangolin-framework/pangolin/modules/objectmetadata/database"
 	objecttagsdb "github.com/pangolin-framework/pangolin/modules/objecttags/database"
 	objectversioningdb "github.com/pangolin-framework/pangolin/modules/objectversioning/database"
 	"github.com/pangolin-framework/pangolin/modules/organization"
 	processmanagerdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 	pubkeyauthdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
 	sharelinkdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
+	tenantmgmtdb "github.com/pangolin-framework/pangolin/modules/tenantmanagement/database"
 	webhookdb "github.com/pangolin-framework/pangolin/modules/webhook/database"
 	workflowdb "github.com/pangolin-framework/pangolin/modules/workflow/database"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/scopecatalog"
 	tenantdbdb "github.com/pangolin-framework/pangolin/persistence/tenantdb/database"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	blobdb "github.com/pangolin-framework/pangolin/platform/blob/database"
@@ -38,6 +45,7 @@ import (
 	statemachinedb "github.com/pangolin-framework/pangolin/platform/statemachine/database"
 	keyringdb "github.com/pangolin-framework/pangolin/security/keyring/database"
 	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
+	"github.com/pangolin-framework/pangolin/security/scope/hierarchy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
 )
 
@@ -50,7 +58,7 @@ type MigrationSource struct {
 
 const (
 	MinMigrationVersion int64 = 3000001
-	MaxMigrationVersion int64 = 4930002
+	MaxMigrationVersion int64 = 4960018
 )
 
 // Migrate applies real framework migrations via migration.New(..., JoinFS(...)).
@@ -278,6 +286,38 @@ func DefinitionsMigration(e database.Engine) MigrationSource {
 
 func TenantDBMigration(e database.Engine) MigrationSource {
 	return MigrationSource{Module: "tenantdb", DependsOn: []string{"tenancy"}, FS: tenantdbdb.MigrationsFor(e)}
+}
+
+func ScopeCatalogOpenMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "scopecatalog", DependsOn: []string{"scope"}, FS: scopecatalog.MigrationsFor(e)}
+}
+
+func DeclarativeScopesMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "declarative_scopes", DependsOn: []string{"scope"}, FS: hierarchy.DeclarativeMigrationsFor(e)}
+}
+
+func ObjectMetadataMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "objectmetadata", DependsOn: []string{"scope"}, FS: objectmetadatadb.MigrationsFor(e)}
+}
+
+func ObjectLockingMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "objectlocking", DependsOn: []string{"scope"}, FS: objectlockingdb.MigrationsFor(e)}
+}
+
+func NotificationMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "notification", DependsOn: []string{"scope"}, FS: notificationdb.MigrationsFor(e)}
+}
+
+func FileManagementMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "filemanagement", DependsOn: []string{"scope"}, FS: filemgmtdb.MigrationsFor(e)}
+}
+
+func ApprovalMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "approval", DependsOn: []string{"scope"}, FS: approvaldb.MigrationsFor(e)}
+}
+
+func TenantManagementMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "tenantmanagement", DependsOn: []string{"tenancy"}, FS: tenantmgmtdb.MigrationsFor(e)}
 }
 
 // AllFrameworkMigrations returns every core/platform/module migration in valid DAG order.

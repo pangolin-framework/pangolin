@@ -11,7 +11,7 @@ description: 隔離 go-redis/v9 的獨立 Go sub-module，一次提供多實例 
 ## 安裝獨立 Sub-Module
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.11.0
 ```
 
 ## 涵蓋的 Redis Lua 後端
@@ -20,6 +20,7 @@ go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
 
 | 建構函式 | 對應抽象／用途 | 相關文件 |
 |---|---|---|
+| `NewKernelCache` / `Module` | 多實例共享 `kernel/cache.Store`／`SetNXStore`（引用計數 Singleflight，`runFlight` 以 `SetNX` 回填並以 `deleted` fence 於競態 `Delete` 後補刪）並以審計式 `b.Replace` 取代 Host 內建 DI Singleton；保留宿主既定 `di.CacheOptionsKey` 且僅在省略 `WithPrefix` 時繼承 `KeyPrefix`（明確傳入 `WithPrefix("")` 會覆蓋為空前綴；設定 `AppName`／`AppVersion` 時同步匯出 `platform/cache.NewScoped` 並轉發 `ScopedOptions`） | [快取與短期狀態](cache.md) |
 | `NewCache` | 多實例共享 `cache.Store`（自動隔離 Scope 鍵與顯式 `HostResource`） | [快取與短期狀態](cache.md) |
 | `NewEphemeralStore` | 短期認證狀態 `cache.EphemeralStore`（`SetNX`、`GetAndDelete`、`CompareAndSwap`、`IncrementWindow`） | [快取與短期狀態](cache.md) |
 | `NewLocker` | 單一 Lua 腳本原子搶鎖＋遞增 Fencing Token（搭配 Cluster Hash Tag） | [分散式鎖](distributed-locks-and-redis.md) |

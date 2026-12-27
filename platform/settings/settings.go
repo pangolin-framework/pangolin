@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -21,6 +23,7 @@ import (
 
 var (
 	ErrInvalid           = errors.New("SETTING_INVALID")
+	ErrNotDefined        = errors.New("SETTING_NOT_DEFINED")
 	ErrLocked            = errors.New("SETTING_LOCKED")
 	ErrDeleteProtected   = errors.New("SETTING_DELETE_PROTECTED")
 	ErrEncryptorRequired = errors.New("SETTING_ENCRYPTOR_REQUIRED")
@@ -159,6 +162,9 @@ type Service struct {
 	ancestry          Ancestry
 	scopeAncestry     scope.Ancestry
 	ttl               time.Duration
+	distCache         kcache.Store
+	distTTL           time.Duration
+	distEpochTTL      time.Duration
 	definitions       map[string]Definition
 	encryptor         keyring.EnvelopeEncryptor
 	encryptionPurpose string
@@ -333,17 +339,31 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	}
 	d, ok := s.definitions[key]
 	if !ok {
-		return Result{}, ErrInvalid
+		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, ErrNotDefined)
 	}
 	o, err := s.order(ctx, b, d)
 	if err != nil {
 		return Result{}, err
 	}
 	layers := o.addrs
+	useDist := s.distCacheActive() && !d.Encrypted && !uow.InWriteTransaction(ctx)
+	var distKey kcache.Key
+	if useDist {
+		if ck, ok := s.resolveDistCacheKey(ctx, b, layers, key); ok {
+			distKey = ck
+			if res, hit := s.readDistCached(ctx, ck); hit {
+				return res, nil
+			}
+		}
+	}
 	r := cache.Resource{Module: "settings", Kind: "value", ID: key, Private: true}
 	raw, hit, cacheErr := s.cache.Get(ctx, r)
 	if dp, ok := s.provider.(DetailedProvider); ok && isDetailedProvider(dp) {
-		return s.resolveDetailed(ctx, dp, d, o, r, raw, hit && cacheErr == nil)
+		res, err := s.resolveDetailed(ctx, dp, d, o, r, raw, hit && cacheErr == nil, true)
+		if err == nil && useDist && distKey.Namespace != "" {
+			s.writeDistCached(ctx, distKey, res)
+		}
+		return res, err
 	}
 	if d.Encrypted {
 		return Result{}, ErrEncryptorRequired
@@ -387,6 +407,87 @@ func (s *Service) Resolve(ctx context.Context, key string) (Result, error) {
 	}{result, layers, snapshot.Revision, locked})
 	// Cache is optional acceleration; authoritative reads remain usable.
 	_ = s.cache.Set(ctx, r, encoded, s.ttl)
+	if useDist && distKey.Namespace != "" {
+		s.writeDistCached(ctx, distKey, result)
+	}
+	return result, nil
+}
+
+// ResolveTenant resolves a tenant-level policy setting for authentication and
+// verification flows where scope.Current(ctx) has not been bound yet. It
+// strictly requires a registered definition with DisallowUserLayer: true so
+// personal LayerUser overrides can never participate.
+//
+// When WithDistributedCache is enabled and the definition is not Encrypted,
+// ResolveTenant caches under a fixed system principal marker so hot-path
+// auth checks perform zero database queries while staying invalidated in O(1)
+// via the global settings epoch stamp. Ambient scoped s.cache is intentionally
+// skipped so absent or unrelated request scopes never fail or leak.
+func (s *Service) ResolveTenant(ctx context.Context, tenantID, key string) (Result, error) {
+	if s == nil || ctx == nil {
+		return Result{}, ErrInvalid
+	}
+	tenantRef := scope.ScopeRef{TenantID: tenantID, Kind: "tenant", ID: tenantID}
+	if scope.Validate(tenantRef) != nil {
+		return Result{}, ErrInvalid
+	}
+	d, ok := s.definitions[key]
+	if !ok {
+		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, ErrNotDefined)
+	}
+	if !d.DisallowUserLayer {
+		return Result{}, ErrInvalid
+	}
+	o := standardOrder{
+		names: []LayerName{LayerTenant},
+		addrs: []Layer{{Ref: tenantRef}},
+	}
+	if d.Inherit {
+		o.names = append(o.names, LayerGlobal, LayerConfig, LayerDefault)
+		o.addrs = append(o.addrs, Layer{})
+	} else {
+		o.names = append(o.names, LayerDefault)
+	}
+	useDist := s.distCacheActive() && !d.Encrypted && !uow.InWriteTransaction(ctx)
+	var distKey kcache.Key
+	if useDist {
+		synthetic := scope.ScopeBinding{
+			Ref:       tenantRef,
+			Principal: scope.PrincipalRef{Kind: "system", ID: "__tenant__"},
+		}
+		if ck, ok := s.resolveDistCacheKey(ctx, synthetic, o.addrs, key); ok {
+			distKey = ck
+			if res, hit := s.readDistCached(ctx, ck); hit {
+				return res, nil
+			}
+		}
+	}
+	if dp, ok := s.provider.(DetailedProvider); ok && isDetailedProvider(dp) {
+		res, err := s.resolveDetailed(ctx, dp, d, o, cache.Resource{}, nil, false, false)
+		if err == nil && useDist && distKey.Namespace != "" {
+			s.writeDistCached(ctx, distKey, res)
+		}
+		return res, err
+	}
+	if d.Encrypted {
+		return Result{}, ErrEncryptorRequired
+	}
+	snapshot, err := s.provider.Read(ctx, o.addrs, key)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Version: snapshot.Version}
+	for _, value := range snapshot.Values {
+		if validateDefinitionValue(d, value) != nil {
+			return Result{}, ErrInvalid
+		}
+		result.Candidates = append(result.Candidates, append(json.RawMessage(nil), value...))
+	}
+	result.Candidates = append(result.Candidates, append(json.RawMessage(nil), d.Default...))
+	result.Value = append(json.RawMessage(nil), result.Candidates[0]...)
+	if useDist && distKey.Namespace != "" {
+		s.writeDistCached(ctx, distKey, result)
+	}
 	return result, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/events/distributed"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/observability"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -133,6 +134,7 @@ func (w *Worker) Process(ctx context.Context) (processed bool, err error) {
 }
 
 func (w *Worker) processCandidate(ctx context.Context, candidate Candidate) (processed bool, handled bool, err error) {
+	ctx = kcache.WithRequestMemo(ctx)
 	ctx = observability.WithOperation(observability.Restore(ctx, candidate.Envelope.TraceParent), candidate.Envelope.CorrelationID)
 	ctx = observability.WithMessage(ctx, "event", candidate.Envelope.ID)
 	ctx, finish := observability.Start(ctx, "consumer")

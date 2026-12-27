@@ -355,3 +355,59 @@ func scanConsumeLink(r dbport.Row) (bool, sharelink.Link, error) {
 }
 
 var _ sharelink.Store = (*Store)(nil)
+var _ sharelink.ShortCodeStore = (*Store)(nil)
+
+// SetShortCodeHash sets or replaces the SHA-256 hash of a link's Crockford Base32 short code.
+func (s *Store) SetShortCodeHash(ctx context.Context, tenantID, scopeKind, scopeID, id, shortCodeHash string) error {
+	r, err := s.runner(ctx)
+	if err != nil {
+		return err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf(
+		"UPDATE %s SET short_code_hash = %s WHERE id = %s AND tenant_id = %s AND scope_kind = %s AND scope_id = %s",
+		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
+	)
+	aff, err := r.exec(ctx, q, shortCodeHash, id, tenantID, scopeKind, scopeID)
+	if dbport.IsUniqueViolation(err) {
+		return sharelink.ErrInvalid
+	}
+	if err != nil {
+		return err
+	}
+	if aff == 0 {
+		return sharelink.ErrNotFound
+	}
+	return nil
+}
+
+// GetByShortCodeHash resolves a share link by its normalized Crockford short-code hash.
+func (s *Store) GetByShortCodeHash(ctx context.Context, shortCodeHash string) (sharelink.Link, bool, error) {
+	r, err := s.runner(ctx)
+	if err != nil {
+		return sharelink.Link{}, false, err
+	}
+	d := s.Dialect.Effective()
+	var q string
+	if d.Engine == dbport.EnginePostgres {
+		q = fmt.Sprintf(
+			"SELECT id, tenant_id, scope_kind, scope_id, created_by, resource_type, resource_id, allowed_actions_json, token_hash, allow_anonymous, max_uses, used_count, expires_at, revoked_at, created_at "+
+				"FROM pangolin_sharelink.get_by_short_code_hash(%s)",
+			d.Placeholder(1),
+		)
+	} else {
+		q = fmt.Sprintf(
+			"SELECT id, tenant_id, scope_kind, scope_id, created_by, resource_type, resource_id, allowed_actions_json, token_hash, allow_anonymous, max_uses, used_count, expires_at, revoked_at, created_at "+
+				"FROM %s WHERE short_code_hash = %s",
+			s.table(), d.Placeholder(1),
+		)
+	}
+	link, err := scanLink(r.queryRow(ctx, q, shortCodeHash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return sharelink.Link{}, false, nil
+	}
+	if err != nil {
+		return sharelink.Link{}, false, err
+	}
+	return link, true, nil
+}

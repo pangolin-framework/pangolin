@@ -39,3 +39,5 @@
 [ADR25 MVC、Pages、靜態檔、隔離模板與模組 Web 資源](ADR25-mvc-pages-web-resources.md)
 
 [ADR26 AI Agent、工具治理、Workspace 與多組織 MCP](ADR26-ai-agent-tools-and-mcp.md)
+
+[ADR27 分散式快取統一抽象、Host 內建 DI 注入與熱路徑效能修正](ADR27-distributed-cache-injection-and-hotpath.md)

@@ -145,7 +145,7 @@ func scopeOwner(ctx context.Context, tenantID string) (string, string, bool, err
 	return b.Ref.Kind, b.Ref.ID, true, nil
 }
 
-const instanceCols = "id, tenant_id, scope_kind, scope_id, workflow_name, status, current_step, state_json, state_format, version, wait_event_name, wait_event_key, next_wake_at, retry_count, created_at, updated_at, completed_at"
+const instanceCols = "id, tenant_id, scope_kind, scope_id, workflow_name, definition_version, status, current_step, state_json, state_format, version, wait_event_name, wait_event_key, next_wake_at, retry_count, created_at, updated_at, completed_at"
 
 func scanInstance(r dbport.Row) (workflow.Instance, error) {
 	var inst workflow.Instance
@@ -153,7 +153,7 @@ func scanInstance(r dbport.Row) (workflow.Instance, error) {
 	var rawWake, rawCreated, rawUpdated, rawCompleted any
 	if err := r.Scan(
 		&inst.ID, &inst.TenantID, &inst.ScopeKind, &inst.ScopeID,
-		&inst.WorkflowName, &statusStr, &inst.CurrentStep, &inst.StateJSON, &inst.StateFormat,
+		&inst.WorkflowName, &inst.DefinitionVersion, &statusStr, &inst.CurrentStep, &inst.StateJSON, &inst.StateFormat,
 		&inst.Version, &inst.WaitEventName, &inst.WaitEventKey, &rawWake, &inst.RetryCount,
 		&rawCreated, &rawUpdated, &rawCompleted,
 	); err != nil {
@@ -205,10 +205,10 @@ func (s *Store) InsertInstance(ctx context.Context, inst workflow.Instance) erro
 		}
 	}
 	d := s.Dialect.Effective()
-	q := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", s.instancesTable(), instanceCols, d.Placeholders(1, 17))
+	q := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", s.instancesTable(), instanceCols, d.Placeholders(1, 18))
 	_, err = r.exec(ctx, q,
 		inst.ID, inst.TenantID, inst.ScopeKind, inst.ScopeID,
-		inst.WorkflowName, string(inst.Status), inst.CurrentStep, inst.StateJSON, inst.StateFormat,
+		inst.WorkflowName, inst.DefinitionVersion, string(inst.Status), inst.CurrentStep, inst.StateJSON, inst.StateFormat,
 		inst.Version, inst.WaitEventName, inst.WaitEventKey, optTS(d, inst.NextWakeAt), inst.RetryCount,
 		dbport.TimestampParam(d, inst.CreatedAt.UTC()), dbport.TimestampParam(d, inst.UpdatedAt.UTC()), optTS(d, inst.CompletedAt),
 	)

@@ -16,14 +16,14 @@ import TabItem from '@theme/TabItem';
 ## 1. Syntax and Flags
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service|crud]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope]
 ```
 
 | Argument / Flag | Required | Default | Description |
 |---|---|---|---|
 | `NAME` | Yes (must precede flags) | None | Module package name. Must match `^[a-z][a-z0-9_]{0,47}$`, cannot be a Go keyword or `main`, and cannot duplicate an existing module |
 | `--depends` | No | Empty | Comma-separated list of module dependencies (e.g., `persistence,authorization`, `organization`, `realtime`, or another registered user module) |
-| `--preset` | No | Empty (minimal skeleton) | Pass `service` for a service vertical slice or `crud` for a full compliant CRUD vertical slice (permissions, dual-permission `ResourcePolicy`, migration, and real SQLite test); unknown presets are rejected |
+| `--preset` | No | Empty (minimal skeleton) | Pass `service` for a service vertical slice, `crud` for a full compliant CRUD vertical slice, or `scope` for a declarative custom scope hierarchy module (using `security/scope/hierarchy` and optional `persistence/scopecatalog`, coexisting safely with `modules/organization`); unknown presets are rejected |
 
 ---
 
@@ -39,6 +39,10 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 ### `--preset crud` (Supported Since `v0.10.0`)
 
 Passing `--preset crud --depends persistence,authorization` generates a compliant CRUD vertical slice without `isAdmin` bypasses or hardcoded `CHECK(scope_kind='tenant')` constraints (see details below). Unknown presets (such as `--preset unknown`) are rejected immediately without modifying any files.
+
+### `--preset scope` (Supported Since `v0.11.0`)
+
+Passing `--preset scope --depends persistence,authorization` generates a declarative custom `ScopeKind` module backed by `security/scope/hierarchy` (with optional PostgreSQL `persistence/scopecatalog` support), ready for parent-edge declarations, `private`/`internal`/`public` visibility, and slug-based routing while coexisting safely with `modules/organization`. See [Resource Scopes](../security/resource-scopes.md).
 
 ---
 

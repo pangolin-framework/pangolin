@@ -12,6 +12,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/lock"
@@ -307,6 +308,33 @@ func TestLiveRedisCacheEphemeralLockAndRateLimit(t *testing.T) {
 		dFam, err := lt.Reserve(ctx, "t1", "alice", "10.1.1.1")
 		if err != nil || !dFam.Allowed || !dFam.FamiliarSource {
 			t.Fatalf("expected redis familiar exemption, got %+v err=%v", dFam, err)
+		}
+	})
+
+	t.Run("kernel-cache-batch-and-singleflight", func(t *testing.T) {
+		kc, err := NewKernelCache(cli, WithPrefix(prefix+"kc:"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		k1, _ := kcache.NewKey("ns", "tenant-a", "item", "1")
+		k2, _ := kcache.NewKey("ns", "tenant-b", "item", "1")
+		hk, _ := kcache.HostKey("ns", "global", "cfg")
+		if err := kc.SetMany(ctx, []kcache.Item{{Key: k1, Value: []byte("a")}, {Key: hk, Value: []byte("g")}}, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if _, hit, err := kc.Get(ctx, k2); err != nil || hit {
+			t.Fatalf("tenant leak in live redis KernelCache: hit=%v err=%v", hit, err)
+		}
+		got, err := kc.GetMany(ctx, []kcache.Key{k1, k2, hk})
+		if err != nil || string(got[k1]) != "a" || string(got[hk]) != "g" {
+			t.Fatalf("live redis KernelCache GetMany: %+v err=%v", got, err)
+		}
+		if err := kc.DeleteMany(ctx, k1, hk); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := kc.Load(ctx, k1, 30*time.Second, func(context.Context) ([]byte, error) { return []byte("loaded"), nil })
+		if err != nil || string(loaded) != "loaded" {
+			t.Fatalf("live redis KernelCache Load: %q err=%v", loaded, err)
 		}
 	})
 }

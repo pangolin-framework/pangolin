@@ -237,6 +237,7 @@ func setupProductionSettings(
 
 - **`Resolve(ctx, key)`** は**バックエンド業務ロジック向け**です：`Encrypted: true` の値を復号して最終有効値を返すため、そのまま管理 UI へシリアライズして返却してはいけません。
 - **`Inspect(ctx, key)`** は**管理画面 UI 向け**です：暗号化項目は常に `"[REDACTED]"` へマスクされ、`Locked` フラグ・`EffectiveLayer`・完全な `Chain` 配列（`User` → `Organization` → `Enterprise` → `Tenant` → `Global` → `Config` → `Default` 各層の `Defined`・`Value`・`Active`・`Locked`）を返すため、管理者が「なぜ編集不可なのか／どの層が上書きしているのか」を一目で把握できます。
+- **`ResolveTenant(ctx, tenantID, key)`** は `scope.Current(ctx)` が未束縛の認証・検証パス（`modules/apikey` の `apikeys.last_used_touch_interval` や `modules/identity` の 7 つの `identity.*` ポリシーなど）向けです：`DisallowUserLayer: true` を必須とし、`Inherit` に応じて Tenant／Global／Config／Default 層を解決してロック・暗号化ルールを適用します。`WithDistributedCache`（および任意の `WithDistributedCacheEpochTTL`）有効時は固定システムマーカーでキャッシュし、DB 読み取り 0 回とグローバルエポックによる O(1) 無効化を実現します。
 - **クロスノード即時リロード**：メッセージブローカー経由で他ノードの変更通知を受け取ったら `svc.HandleChange(ctx, change)` または `svc.Reload(ctx)` を呼ぶことで、ローカルキャッシュを即時破棄し全 `OnReload` リスナーを発火できます。
 
 ## 次のステップ

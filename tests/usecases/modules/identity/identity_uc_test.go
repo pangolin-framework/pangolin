@@ -15,6 +15,8 @@ import (
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
 	idhttp "github.com/pangolin-framework/pangolin/modules/identity/http"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -135,7 +137,7 @@ func TestUC_ACC_01_RegisterUniquenessPerTenantVsGlobal(t *testing.T) {
 func TestUC_ACC_02_PasswordLoginAndNonEnumeratingGenericError(t *testing.T) {
 	env := ucharness.OpenSQLiteMemory(t, "acc_02")
 	clk := ucharness.NewDefaultClock()
-	svc, _, _, _ := newIdentityStack(t, env, modid.UniquenessPerTenant, clk)
+	svc, actors, _, _ := newIdentityStack(t, env, modid.UniquenessPerTenant, clk)
 
 	acc, err := svc.Register(context.Background(), modid.RegisterRequest{
 		TenantID: "t-alpha", Email: "alice@example.com", Username: "alice", Password: "CorrectHorseBattery!1",
@@ -184,6 +186,100 @@ func TestUC_ACC_02_PasswordLoginAndNonEnumeratingGenericError(t *testing.T) {
 			t.Fatalf("cross-tenant login err = %v, want ErrInvalidCredentials", err)
 		}
 	})
+
+	t.Run("happy-runtime-tenant-policies-via-settings-and-fail-closed-on-outage", func(t *testing.T) {
+		defs, derr := modid.SettingDefinitions()
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		memProv := settings.NewMemoryProvider(nil)
+		scCache, cerr := cache.NewMemory("uc-id-settings", "v1", 32)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		setSvc, serr := settings.NewWithOptions(memProv, scCache, nil, time.Minute, settings.WithDefinitions(defs...))
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		idStore, serr := identitydb.NewStore(env.AppDB, env.Dialect)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		jwtKey, kerr := keyring.GenerateKey(keyring.PurposeJWTSigning, keyring.AlgEd25519, clk.Now())
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		krStore, kerr := keyring.NewMemoryStore(jwtKey)
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		kr, kerr := keyring.NewManager(krStore)
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		rtSvc, serr := modid.NewService(modid.Config{
+			Store:          idStore,
+			KeyRing:        kr,
+			Issuer:         "https://auth.example.com",
+			Audience:       "pangolin-api",
+			Settings:       setSvc,
+			PasswordParams: modid.PasswordParams{MemoryKiB: 1024, Iterations: 1, Parallelism: 1},
+			Clock:          clk,
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		adminCtx := actors.AsUser(t, "t-alpha", "admin")
+		if _, err := setSvc.UpdateLayer(adminCtx, ucAllowAllAuthz{}, settings.LayerTenant, modid.SettingKeyAccessTTL, json.RawMessage(`"3m"`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := setSvc.UpdateLayer(adminCtx, ucAllowAllAuthz{}, settings.LayerTenant, modid.SettingKeyRequireApproval, json.RawMessage(`true`)); err != nil {
+			t.Fatal(err)
+		}
+		pend, err := rtSvc.Register(context.Background(), modid.RegisterRequest{
+			TenantID: "t-alpha", Email: "pending-uc@example.com", Username: "pending-uc", Password: "CorrectHorseBattery!1",
+		})
+		if err != nil || pend.State != modid.StatePending {
+			t.Fatalf("expected pending registration via settings, got %+v err=%v", pend, err)
+		}
+		toks, err := rtSvc.Login(context.Background(), modid.LoginRequest{
+			TenantID: "t-alpha", Identifier: "alice@example.com", Password: "CorrectHorseBattery!1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotDur := toks.ExpiresAt.Sub(clk.Now()); gotDur != 3*time.Minute {
+			t.Fatalf("expected 3m access TTL from settings, got %v", gotDur)
+		}
+		outageErr := errors.New("settings down")
+		failSvc, serr := modid.NewService(modid.Config{
+			Store:          idStore,
+			KeyRing:        kr,
+			Issuer:         "https://auth.example.com",
+			Audience:       "pangolin-api",
+			Settings:       ucFailingTenantSettings{err: outageErr},
+			PasswordParams: modid.PasswordParams{MemoryKiB: 1024, Iterations: 1, Parallelism: 1},
+			Clock:          clk,
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if _, err := failSvc.Register(context.Background(), modid.RegisterRequest{
+			TenantID: "t-alpha", Email: "outage@example.com", Username: "outage", Password: "CorrectHorseBattery!1",
+		}); !errors.Is(err, outageErr) {
+			t.Fatalf("Register must fail closed on settings outage, got %v", err)
+		}
+	})
+}
+
+type ucAllowAllAuthz struct{}
+
+func (ucAllowAllAuthz) Authorize(context.Context, string) error { return nil }
+
+type ucFailingTenantSettings struct{ err error }
+
+func (u ucFailingTenantSettings) ResolveTenant(context.Context, string, string) (settings.Result, error) {
+	return settings.Result{}, u.err
 }
 
 func TestUC_ACC_03_RefreshRotationAndReplayRevokesEntireFamily(t *testing.T) {

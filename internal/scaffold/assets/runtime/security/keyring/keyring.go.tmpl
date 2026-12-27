@@ -469,6 +469,7 @@ type Manager struct {
 	store    Store
 	autoInit map[string]Algorithm
 	clock    clock.Clock
+	keyCache *keyCacheState
 }
 
 func (m *Manager) now() time.Time { return clock.Effective(m.clock).Now().UTC() }
@@ -537,7 +538,7 @@ func (m *Manager) Active(ctx context.Context, purpose string) (Key, error) {
 	if err := validatePurpose(purpose); err != nil {
 		return Key{}, err
 	}
-	k, err := m.store.Active(ctx, purpose)
+	k, err := m.cachedActive(ctx, purpose)
 	if err == nil {
 		if k.State == StateRevoked {
 			return Key{}, ErrKeyRevoked
@@ -567,7 +568,7 @@ func (m *Manager) EnsureActive(ctx context.Context, purpose string, alg Algorith
 	if !alg.Valid() {
 		return Key{}, fmt.Errorf("%w: unsupported algorithm %q", ErrInvalid, alg)
 	}
-	if k, err := m.store.Active(ctx, purpose); err == nil {
+	if k, err := m.cachedActive(ctx, purpose); err == nil {
 		if k.State == StateRevoked {
 			return Key{}, ErrKeyRevoked
 		}
@@ -580,9 +581,12 @@ func (m *Manager) EnsureActive(ctx context.Context, purpose string, alg Algorith
 	if err != nil {
 		return Key{}, err
 	}
-	active, _, err := m.store.PutIfNoActive(ctx, candidate)
+	active, created, err := m.store.PutIfNoActive(ctx, candidate)
 	if err != nil {
 		return Key{}, err
+	}
+	if created {
+		_ = m.invalidatePurposeAfterCommit(ctx, purpose)
 	}
 	return active, nil
 }
@@ -599,7 +603,7 @@ func (m *Manager) Get(ctx context.Context, purpose, keyID string) (Key, error) {
 	if err := validatePurpose(purpose); err != nil {
 		return Key{}, err
 	}
-	k, err := m.store.Get(ctx, purpose, keyID)
+	k, err := m.cachedGet(ctx, purpose, keyID)
 	if err != nil {
 		return Key{}, err
 	}
@@ -639,6 +643,7 @@ func (m *Manager) Rotate(ctx context.Context, purpose string, alg Algorithm) (Ke
 	if err := m.store.Rotate(ctx, next); err != nil {
 		return Key{}, err
 	}
+	_ = m.invalidatePurposeAfterCommit(ctx, purpose)
 	return next, nil
 }
 
@@ -653,7 +658,11 @@ func (m *Manager) Revoke(ctx context.Context, purpose, keyID string) error {
 	if err := validatePurpose(purpose); err != nil {
 		return err
 	}
-	return m.store.Revoke(ctx, purpose, keyID)
+	if err := m.store.Revoke(ctx, purpose, keyID); err != nil {
+		return err
+	}
+	_ = m.invalidatePurposeAfterCommit(ctx, purpose)
+	return nil
 }
 
 var _ KeyRing = (*Manager)(nil)

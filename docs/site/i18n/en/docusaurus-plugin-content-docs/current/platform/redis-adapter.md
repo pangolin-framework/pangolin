@@ -11,7 +11,7 @@ description: Isolated Go sub-module encapsulating go-redis/v9 to provide atomic 
 ## Installing the Sub-Module
 
 ```bash
-go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.10.0
+go get github.com/pangolin-framework/pangolin/platform/cache/redis@v0.11.0
 ```
 
 ## Included Redis Lua Backends
@@ -20,6 +20,7 @@ To keep the root `go.mod` minimal, `platform/cache/redis` provides five shared R
 
 | Constructor | Backing Port / Purpose | Related Documentation |
 |---|---|---|
+| `NewKernelCache` / `Module` | Multi-instance shared `kernel/cache.Store` / `SetNXStore` (ref-counted singleflight; `runFlight` writes via `SetNX` and cleans up via `Del` if `Delete` raced) replacing the host's built-in DI singleton via audited `b.Replace`; preserves host `di.CacheOptionsKey` and inherits `KeyPrefix` unless `WithPrefix` was explicitly passed (including `WithPrefix("")`; also exports `platform/cache.NewScoped` forwarding `ScopedOptions` when `AppName` and `AppVersion` are set) | [Cache & Ephemeral Store](cache.md) |
 | `NewCache` | Multi-instance shared `cache.Store` (auto-scoped keys and explicit `HostResource`) | [Cache & Ephemeral Store](cache.md) |
 | `NewEphemeralStore` | Atomic auth state `cache.EphemeralStore` (`SetNX`, `GetAndDelete`, `CompareAndSwap`, `IncrementWindow`) | [Cache & Ephemeral Store](cache.md) |
 | `NewLocker` | Single Lua script for atomic lock acquire + monotonic fencing counter with Cluster hash tags | [Distributed Locks](distributed-locks-and-redis.md) |

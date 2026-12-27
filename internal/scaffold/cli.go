@@ -31,7 +31,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const Version = "0.10.0"
+const Version = "0.11.0"
 
 type commandError struct {
 	message string
@@ -103,7 +103,7 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
+		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
 		return nil
 	}
 	if args[0] == "--version" && len(args) == 1 {
@@ -429,14 +429,16 @@ func (c CLI) addModule(args []string) error {
 	name, rest, err := splitName(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(c.Out, "module add NAME [--depends persistence,authorization] [--preset service|crud]")
+			fmt.Fprintln(c.Out, "module add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND]")
 		}
 		return err
 	}
-	var deps, preset string
+	var deps, preset, scopeKind, parentKind string
 	f, err := c.flags("module add", rest, func(f *flag.FlagSet) {
 		f.StringVar(&deps, "depends", "", "comma-separated registered dependencies")
-		f.StringVar(&preset, "preset", "", "module generation preset: service or crud")
+		f.StringVar(&preset, "preset", "", "module generation preset: service, crud, or scope")
+		f.StringVar(&scopeKind, "kind", "", "custom scope kind for --preset scope (e.g. harbor.project)")
+		f.StringVar(&parentKind, "parent", "tenant", "parent scope kind for --preset scope (default tenant)")
 	})
 	if err != nil {
 		return err
@@ -445,8 +447,11 @@ func (c CLI) addModule(args []string) error {
 		return errors.New("unexpected arguments")
 	}
 	preset = strings.TrimSpace(strings.ToLower(preset))
-	if preset != "" && preset != "service" && preset != "crud" {
-		return fmt.Errorf("unsupported preset %q: only %q or %q is supported; no files changed", preset, "service", "crud")
+	if preset != "" && preset != "service" && preset != "crud" && preset != "scope" {
+		return fmt.Errorf("unsupported preset %q: only %q, %q, or %q is supported; no files changed", preset, "service", "crud", "scope")
+	}
+	if preset != "scope" && strings.TrimSpace(scopeKind) != "" {
+		return errors.New("--kind is only supported with --preset scope")
 	}
 	unlock, err := acquireProjectModuleLock(c.Dir)
 	if err != nil {
@@ -508,7 +513,12 @@ func (c CLI) addModule(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(stage)
-	if err = c.writePresetModule(stage, name, preset, p, dependencies); err != nil {
+	if preset == "scope" {
+		err = c.writeScopeModule(filepath.Join(stage, "module"), name, p, scopeKind, parentKind)
+	} else {
+		err = c.writePresetModule(stage, name, preset, p, dependencies)
+	}
+	if err != nil {
 		return err
 	}
 

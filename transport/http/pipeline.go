@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/pangolin-framework/pangolin/application"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/identity"
 )
@@ -57,6 +58,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	o := p.options
 	ctx, cancel := context.WithTimeout(r.Context(), o.Timeout)
 	defer cancel()
+	ctx = kcache.WithRequestMemo(ctx)
 	r = r.Clone(ctx)
 	r.Header.Set("X-Request-ID", rand.Text())
 	fail := func(err error) {

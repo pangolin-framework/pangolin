@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
+	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
@@ -84,11 +85,28 @@ type StoreOptions struct {
 	Tenants     TenantAccess
 	Permissions Permission
 	Effects     Effects
-	UseChecker  UseChecker
-	Idempotency *idempotency.Store
+	UseChecker       UseChecker
+	ExtraUseCheckers *scope.UseCheckerRegistry
+	Idempotency      *idempotency.Store
 	// PrivateSchema permits an independently deployed replacement to import the
 	// logical Bundle into its own tables. It never changes the neutral catalog.
 	PrivateSchema string
+	// Cache optionally injects a shared kernel/cache.Store for O(1) version-stamped
+	// scope snapshots and parent lookups (default Nop).
+	Cache kcache.Store
+	// CacheTTL sets the TTL for cached scope entries (default 30s).
+	CacheTTL time.Duration
+	// CacheEpochTTL optionally overrides the TTL for scope version-stamp epoch
+	// keys (0 defaults to max(CacheTTL*4, 5m); negative returns scope.ErrInvalid).
+	CacheEpochTTL time.Duration
+	// CacheCleanupTimeout sets the bounded timeout for detached confirmation
+	// reads on cold parent discovery (0 defaults to 1s; negative returns scope.ErrInvalid).
+	CacheCleanupTimeout time.Duration
+	// AllowCrossRequestAdmitCache opts Admit and CheckMembership into reading
+	// and populating the cross-request distributed cache. By default (false),
+	// Admit and CheckMembership allow per-request memoization only so new
+	// top-level UOWs and creator-bound API keys always observe live state.
+	AllowCrossRequestAdmitCache bool
 }
 type Store struct {
 	options    StoreOptions
@@ -120,6 +138,13 @@ func NewStore(o StoreOptions) (*Store, error) {
 		o.PrivateSchema = "pangolin_organization"
 	}
 	if !regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`).MatchString(o.PrivateSchema) {
+		return nil, scope.ErrInvalid
+	}
+	o.Cache = kcache.Effective(o.Cache)
+	if o.CacheTTL <= 0 {
+		o.CacheTTL = defaultScopeCacheTTL
+	}
+	if o.CacheEpochTTL < 0 || o.CacheCleanupTimeout < 0 {
 		return nil, scope.ErrInvalid
 	}
 	d := o.Dialect.Effective()
@@ -240,7 +265,7 @@ func (s *Store) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref s
 	if s == nil {
 		return "", scope.ErrDenied
 	}
-	snapshot, err := s.snapshotForPrincipal(ctx, p, ref, false, "active")
+	snapshot, err := s.snapshotForPrincipal(scope.WithFreshAuthority(ctx), p, ref, false, "active")
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", scope.ErrDenied
@@ -251,6 +276,81 @@ func (s *Store) CheckMembership(ctx context.Context, p scope.PrincipalRef, ref s
 }
 
 var _ scope.MembershipChecker = (*Store)(nil)
+
+// Parents returns the verified parent scope link for org.enterprise or
+// org.organization strictly from the authority snapshot (never from DTO hints).
+func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.ParentLink, error) {
+	if s == nil || ctx == nil || scope.Validate(b.Ref) != nil {
+		return nil, scope.ErrDenied
+	}
+	tenantRef := scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: "tenant", ID: b.Ref.TenantID}
+	if b.Ref.Kind == contracts.EnterpriseKind {
+		return []scope.ParentLink{{Ref: tenantRef, EdgeMode: scope.GovernanceOnly}}, nil
+	}
+	if b.Ref.Kind != contracts.OrganizationKind || !validOrganizationID(b.Ref.ID) {
+		return nil, scope.ErrDenied
+	}
+	if cur, ok := scope.Current(ctx); ok && cur.Ref.TenantID != b.Ref.TenantID {
+		return nil, scope.ErrDenied
+	}
+	if s.options.Identity != nil {
+		if _, tenant, ok := s.options.Identity(ctx); ok && tenant != b.Ref.TenantID {
+			return nil, scope.ErrDenied
+		}
+	}
+	cachedLinks, parentCacheKey, parentHit := s.readCachedParents(ctx, b.Ref)
+	if parentHit {
+		return cachedLinks, nil
+	}
+	var parentID sql.NullString
+	d := s.dialect
+	q := fmt.Sprintf(
+		"SELECT enterprise_id FROM %s WHERE tenant_id = %s AND id = %s",
+		s.tbl("pangolin_organization", "organizations"), d.Placeholder(1), d.Placeholder(2),
+	)
+	if ex, err := dbport.Current(ctx); err == nil {
+		err = ex.QueryRow(ctx, q, b.Ref.TenantID, b.Ref.ID).Scan(&parentID)
+		if isNoRows(err) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+	} else if errors.Is(err, uow.ErrRequired) {
+		tx, tErr := s.authority.BeginReadTx(ctx)
+		if tErr != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, tErr)
+		}
+		defer func() {
+			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_ = tx.Rollback(clean)
+		}()
+		err = tx.QueryRow(ctx, q, b.Ref.TenantID, b.Ref.ID).Scan(&parentID)
+		if isNoRows(err) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+		}
+	} else {
+		return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	var links []scope.ParentLink
+	if parentID.Valid && parentID.String != "" {
+		links = []scope.ParentLink{{
+			Ref:      scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: contracts.EnterpriseKind, ID: parentID.String},
+			EdgeMode: scope.GovernanceOnly,
+		}}
+	} else {
+		links = []scope.ParentLink{{Ref: tenantRef, EdgeMode: scope.GovernanceOnly}}
+	}
+	s.storeCachedParents(ctx, b.Ref, parentCacheKey, links)
+	return links, nil
+}
 
 func (s *Store) Authorize(ctx context.Context, b scope.ScopeBinding, action string) error {
 	if ctx == nil || action == "" || scope.Validate(b.Ref) != nil || !validPrincipal(b.Principal) || s.options.Permissions == nil {
@@ -315,13 +415,7 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 		if !ok || principal != p || tenant != ref.TenantID {
 			return Snapshot{}, scope.ErrDenied
 		}
-	}
-	var (
-		tx     authTx
-		ownsTx bool
-		err    error
-	)
-	if !requireCallerIdentity {
+	} else {
 		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != ref.TenantID {
 			return Snapshot{}, scope.ErrDenied
 		}
@@ -330,6 +424,23 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 				return Snapshot{}, scope.ErrDenied
 			}
 		}
+	}
+	activeOnly := len(allowedStates) == 1 && allowedStates[0] == "active"
+	var snapState orgSnapReadState
+	if activeOnly {
+		var cached Snapshot
+		var hit bool
+		cached, snapState, hit = s.readCachedSnapshot(ctx, p, ref)
+		if hit {
+			return cached, nil
+		}
+	}
+	var (
+		tx     authTx
+		ownsTx bool
+		err    error
+	)
+	if !requireCallerIdentity {
 		if b, ok := scope.Current(ctx); ok && b.Ref.TenantID == ref.TenantID {
 			if ex, uowErr := dbport.Current(ctx); uowErr == nil {
 				tx = uowAuthTx{ex: ex}
@@ -451,6 +562,9 @@ func (s *Store) snapshotForPrincipal(ctx context.Context, p scope.PrincipalRef, 
 	rows.Close()
 	if err = tx.Commit(ctx); err != nil {
 		return Snapshot{}, errors.Join(scope.ErrAuthorityUnavailable, err)
+	}
+	if activeOnly {
+		s.storeCachedSnapshot(ctx, p, ref, snapState, result)
 	}
 	return result, nil
 }

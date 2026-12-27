@@ -278,12 +278,16 @@ func TestSettingDefinitionsConvertersAndLockedConfiguration(t *testing.T) {
 	if _, err := apikey.SettingDefinitions(apikey.WithDefaultSecretLength(10)); !errors.Is(err, apikey.ErrInvalid) {
 		t.Fatalf("WithDefaultSecretLength invalid = %v, want ErrInvalid", err)
 	}
+	if _, err := apikey.SettingDefinitions(apikey.WithDefaultLastUsedTouchInterval(-time.Second)); !errors.Is(err, apikey.ErrInvalid) {
+		t.Fatalf("WithDefaultLastUsedTouchInterval negative = %v, want ErrInvalid", err)
+	}
 	defs, err := apikey.SettingDefinitions(
 		nil,
 		apikey.WithDefaultPrefix("custom_"),
 		apikey.WithDefaultSecretLength(36),
+		apikey.WithDefaultLastUsedTouchInterval(45*time.Second),
 	)
-	if err != nil || len(defs) != 2 {
+	if err != nil || len(defs) != 3 {
 		t.Fatalf("SettingDefinitions = (%d, %v)", len(defs), err)
 	}
 	for _, d := range defs {
@@ -303,6 +307,18 @@ func TestSettingDefinitionsConvertersAndLockedConfiguration(t *testing.T) {
 	for _, bad := range []string{``, `null`, `"32"`, `32.5`, `3.2e1`, `true`, `{}`, `29`, `129`, `32 64`, `9999999999999999999999999`} {
 		if err := lenDef.Validate(json.RawMessage(bad)); !errors.Is(err, apikey.ErrInvalid) {
 			t.Fatalf("lenDef.Validate(%s) = %v, want ErrInvalid", bad, err)
+		}
+	}
+	touchDef := defs[2]
+	if err := touchDef.Validate(json.RawMessage(`"0s"`)); err != nil {
+		t.Fatalf("touchDef.Validate(0s) = %v", err)
+	}
+	if err := touchDef.Validate(json.RawMessage(`"24h"`)); err != nil {
+		t.Fatalf("touchDef.Validate(24h) should have no upper cap: %v", err)
+	}
+	for _, bad := range []string{``, `null`, `30`, `"-1s"`, `"bad"`, `"30s" "1m"`} {
+		if err := touchDef.Validate(json.RawMessage(bad)); !errors.Is(err, apikey.ErrInvalid) {
+			t.Fatalf("touchDef.Validate(%s) = %v, want ErrInvalid", bad, err)
 		}
 	}
 

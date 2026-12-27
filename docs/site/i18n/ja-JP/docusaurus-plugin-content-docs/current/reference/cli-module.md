@@ -16,14 +16,14 @@ import TabItem from '@theme/TabItem';
 ## 1. 構文とフラグ一覧
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service|crud]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope]
 ```
 
 | 引数／フラグ | 必須 | デフォルト値 | 説明 |
 |---|---|---|---|
 | `NAME` | はい（flags より前に指定） | なし | モジュールのパッケージ名。`^[a-z][a-z0-9_]{0,47}$` に一致し、Go 予約語・`main`・既存モジュール名と重複しないこと |
 | `--depends` | いいえ | 空 | カンマ区切りの依存モジュール一覧（例：`persistence,authorization`、`organization`、`realtime`、または登録済みの他ユーザーモジュール） |
-| `--preset` | いいえ | 空（最小スケルトン） | `service` でサービス垂直スライス、`crud` で権限・二重権限 `ResourcePolicy`・マイグレーション・実 SQLite テスト付きの完全準拠 CRUD 垂直スライスを生成します。未知の preset は拒否されます |
+| `--preset` | いいえ | 空（最小スケルトン） | `service` でサービス垂直スライス、`crud` で完全準拠 CRUD 垂直スライス、`scope` で宣言的カスタム Scope 階層モジュール（`security/scope/hierarchy` および任意の `persistence/scopecatalog`、`modules/organization` と共存可能）を生成します。未知の preset は拒否されます |
 
 ---
 
@@ -39,6 +39,10 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 ### `--preset crud`（`v0.10.0` から対応）
 
 `--preset crud --depends persistence,authorization` を指定すると、`isAdmin` バイパスや固定 `CHECK(scope_kind='tenant')` を含まない完全準拠 CRUD 垂直スライスを生成します（詳細は下部を参照）。未知の preset（例：`--preset unknown`）はファイルを変更せず即座に拒否されます。
+
+### `--preset scope`（`v0.11.0` から対応）
+
+`--preset scope --depends persistence,authorization` を指定すると、`security/scope/hierarchy`（および任意の PostgreSQL `persistence/scopecatalog`）を用いた宣言的カスタム `ScopeKind` モジュール雛形を生成し、`modules/organization` と安全に共存できます。詳細は [リソース Scope 階層](../security/resource-scopes.md) を参照してください。
 
 ---
 

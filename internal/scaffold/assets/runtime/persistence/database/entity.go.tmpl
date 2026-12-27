@@ -39,6 +39,7 @@ type EntityMeta[T any] struct {
 	deletedByCol  string
 	versioned     bool
 	versionCol    string
+	lockable      bool
 	allowedSorts  map[string]string
 	maxLimit      int
 	filters       []FilterPredicate
@@ -47,6 +48,7 @@ type EntityMeta[T any] struct {
 var (
 	softDeleteIface = reflect.TypeFor[domain.SoftDeleteEntity]()
 	versionedIface  = reflect.TypeFor[domain.VersionedEntity]()
+	lockableIface   = reflect.TypeFor[domain.LockableEntity]()
 )
 
 func typeImplements(t, iface reflect.Type) bool {
@@ -72,6 +74,7 @@ func NewEntityMeta[T any](cfg EntityConfig) (*EntityMeta[T], error) {
 	t := reflect.TypeFor[T]()
 	isSoftDelete := typeImplements(t, softDeleteIface)
 	isVersioned := typeImplements(t, versionedIface)
+	isLockable := typeImplements(t, lockableIface)
 
 	softCol := strings.TrimSpace(cfg.SoftDeleteColumn)
 	deletedByCol := strings.TrimSpace(cfg.DeletedByColumn)
@@ -104,6 +107,7 @@ func NewEntityMeta[T any](cfg EntityConfig) (*EntityMeta[T], error) {
 		deletedByCol:  deletedByCol,
 		versioned:     isVersioned,
 		versionCol:    verCol,
+		lockable:      isLockable,
 		allowedSorts:  sorts,
 		maxLimit:      cfg.MaxLimit,
 		filters:       filters,
@@ -121,6 +125,7 @@ func MustEntityMeta[T any](cfg EntityConfig) *EntityMeta[T] {
 
 func (m *EntityMeta[T]) IsSoftDeletable() bool { return m.softDelete }
 func (m *EntityMeta[T]) IsVersioned() bool     { return m.versioned }
+func (m *EntityMeta[T]) IsLockable() bool      { return m.lockable }
 func (m *EntityMeta[T]) Table() string         { return m.table }
 
 func (m *EntityMeta[T]) baseSpec() QuerySpec {
@@ -358,4 +363,46 @@ func (m *EntityMeta[T]) BuildSoftDelete(
 		{Column: m.deletedByCol, Value: deletedBy},
 	}
 	return m.BuildOptimisticUpdate(ctx, d, sets, expectedVersion, whereFn)
+}
+
+// BuildLockAwareUpdate wraps BuildOptimisticUpdate for entities embedding
+// domain.Lockable, atomically checking checkout-lock ownership (or expiry) in
+// the same SQL WHERE clause and clearing expired stale lock columns on write.
+func (m *EntityMeta[T]) BuildLockAwareUpdate(
+	ctx context.Context,
+	d Dialect,
+	sets []ColumnValue,
+	expectedVersion int64,
+	presentedTokenHash string,
+	now time.Time,
+	bypass bool,
+	whereFn func(*WhereBuilder),
+) (string, []any, error) {
+	if !m.lockable {
+		return "", nil, fmt.Errorf("%w: entity for table %q does not implement domain.LockableEntity", ErrInvalidQuerySpec, m.table)
+	}
+	if bypass {
+		return m.BuildOptimisticUpdate(ctx, d, sets, expectedVersion, whereFn)
+	}
+	if now.IsZero() {
+		return "", nil, fmt.Errorf("%w: now must be non-zero", domain.ErrInvalidTimestamp)
+	}
+	ts := TimestampParam(d, now.UTC())
+	mergedSets := append([]ColumnValue(nil), sets...)
+	if presentedTokenHash == "" {
+		mergedSets = append(mergedSets,
+			ColumnValue{Column: "lock_token_hash", Value: ""},
+			ColumnValue{Column: "lock_holder_id", Value: ""},
+			ColumnValue{Column: "lock_expires_at", Value: nil},
+		)
+	}
+	sqlText, args, err := m.BuildOptimisticUpdate(ctx, d, mergedSets, expectedVersion, whereFn)
+	if err != nil {
+		return "", nil, err
+	}
+	de := d.Effective()
+	p1 := de.Placeholder(len(args) + 1)
+	p2 := de.Placeholder(len(args) + 2)
+	clause := fmt.Sprintf(" AND (lock_token_hash IS NULL OR lock_token_hash = '' OR lock_expires_at <= %s OR lock_token_hash = %s)", p1, p2)
+	return sqlText + clause, append(args, ts, presentedTokenHash), nil
 }

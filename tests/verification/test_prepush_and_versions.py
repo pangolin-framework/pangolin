@@ -106,7 +106,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
         real_submods = [s.rel_dir for s in check_release_versions.discover_publishable_submodules(ROOT)]
         self.assertEqual(
             real_submods,
-            ["modules/ai/openai", "modules/identity/oidc", "modules/mcp", "modules/oidcserver", "persistence/bob", "persistence/ent", "platform/blob/s3", "platform/cache/redis"],
+            ["modules/ai/openai", "modules/identity/oidc", "modules/mcp", "modules/oidcserver", "persistence/bob", "persistence/ent", "platform/blob/s3", "platform/cache/redis", "platform/tabular/excel"],
         )
         (ROOT / ".cache").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:
@@ -261,6 +261,66 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             subprocess.run(["git", "add", "modules/wrongdir/go.mod"], cwd=repo, check=True, capture_output=True, env=os.environ.copy())
             with self.assertRaises(ValueError):
                 check_release_versions.discover_publishable_submodules(root=repo)
+
+    def test_ci_workflow_runs_check_release_versions(self):
+        ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
+        self.assertIn("python3 scripts/check_release_versions.py", ci_workflow)
+
+    def test_untracked_file_and_prepush_commit_stale_dev_marker_blocked(self):
+        (ROOT / ".cache").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:
+            base = Path(tmp)
+            remote_dir = base / "remote.git"
+            repo = base / "repo"
+            repo.mkdir()
+            env = os.environ.copy()
+            subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True, env=env)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=repo, check=True, capture_output=True, env=env)
+
+            (repo / "VERSION").write_text("0.7.0\n", encoding="utf-8")
+            (repo / "go.mod").write_text("module example.org/fw\n\ngo 1.27.0\n", encoding="utf-8")
+            (repo / "modules" / "brandnew").mkdir(parents=True)
+            (repo / "modules" / "brandnew" / "go.mod").write_text(
+                "module example.org/fw/modules/brandnew\n\ngo 1.27.0\n\nrequire example.org/fw v0.7.0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "commit", "-m", "clean base"], cwd=repo, check=True, capture_output=True, env=env)
+
+            # Untracked evidence file containing stale prerelease marker MUST be caught before git add!
+            evidence_file = repo / "docs" / "evidence" / "v0.7.0.md"
+            evidence_file.parent.mkdir(parents=True)
+            evidence_file.write_text("# v0.7.0\n\nchecked 0.7.0-dev leftovers\n", encoding="utf-8")
+            violations, _, _, _, _ = check_release_versions.check_version_consistency(root=repo)
+            self.assertTrue(
+                any("docs/evidence/v0.7.0.md:3:" in v and "0.7.0-dev" in v for v in violations),
+                violations,
+            )
+
+            # Commit the bad evidence file, push main, then clean the working tree.
+            subprocess.run(["git", "add", "docs/evidence/v0.7.0.md"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "commit", "-m", "bad evidence"], cwd=repo, check=True, capture_output=True, env=env)
+            bad_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, env=env).strip()
+            subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "tag", "-a", "v0.7.0", bad_commit, "-m", "v0.7.0"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "tag", "-a", "modules/brandnew/v0.7.0", bad_commit, "-m", "sub"], cwd=repo, check=True, capture_output=True, env=env)
+            tag_root = subprocess.check_output(["git", "rev-parse", "refs/tags/v0.7.0"], cwd=repo, text=True, env=env).strip()
+            tag_sub = subprocess.check_output(["git", "rev-parse", "refs/tags/modules/brandnew/v0.7.0"], cwd=repo, text=True, env=env).strip()
+
+            # Modify working tree to look clean; pre-push MUST still inspect target_commit and reject BOTH tags!
+            evidence_file.write_text("# v0.7.0\n\nzero leftover dev markers\n", encoding="utf-8")
+            for ref, sha in (
+                (f"refs/tags/modules/brandnew/v0.7.0", tag_sub),
+                (f"refs/tags/v0.7.0", tag_root),
+            ):
+                stderr = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO(f"{ref} {sha} {ref} {'0' * 40}\n")), \
+                     mock.patch("sys.stderr", stderr):
+                    self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
+                self.assertIn("0.7.0-dev", stderr.getvalue())
 
 
 if __name__ == "__main__":

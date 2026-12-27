@@ -2,6 +2,7 @@ package apikey_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/pangolin-framework/pangolin/modules/apikey"
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
+	"github.com/pangolin-framework/pangolin/platform/cache"
+	"github.com/pangolin-framework/pangolin/platform/settings"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -331,4 +334,70 @@ func TestUC_AK_04_RotationGracePeriodInstantRevocationAndExpiry(t *testing.T) {
 			t.Fatalf("verify expired key err = %v, want ErrUnauthenticated", err)
 		}
 	})
+
+	t.Run("happy-runtime-last-used-touch-interval-via-settings", func(t *testing.T) {
+		defs, derr := apikey.SettingDefinitions()
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		memProv := settings.NewMemoryProvider(nil)
+		scCache, cerr := cache.NewMemory("uc-ak-settings", "v1", 32)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		setSvc, serr := settings.NewWithOptions(memProv, scCache, nil, time.Minute, settings.WithDefinitions(defs...))
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		store, serr := apikeydb.NewStore(env.AppDB, env.Dialect)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		akSvc, serr := apikey.NewService(apikey.Config{
+			Store:       store,
+			DefaultMode: apikey.AuthorityModeIndependentService,
+			Clock:       clk,
+			Settings:    setSvc,
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		issued, cerr := akSvc.Create(ctx, authz, apikey.CreateRequest{Name: "rt-touch", Permissions: []string{"orders.read"}})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		cred := secid.Credential{Kind: akSvc.Kind(), Value: issued.Secret}
+		if _, err := setSvc.UpdateLayer(ctx, ucAKAllowAll{}, settings.LayerTenant, apikey.SettingKeyLastUsedTouchInterval, json.RawMessage(`"2m"`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := akSvc.Verify(context.Background(), cred); err != nil {
+			t.Fatal(err)
+		}
+		first, err := store.Get(ctx, issued.Key.Scope, issued.Key.ID)
+		if err != nil || first.LastUsedAt == nil {
+			t.Fatalf("expected LastUsedAt recorded: %+v err=%v", first, err)
+		}
+		clk.Advance(30 * time.Second)
+		if _, err := akSvc.Verify(context.Background(), cred); err != nil {
+			t.Fatal(err)
+		}
+		throttled, err := store.Get(ctx, issued.Key.Scope, issued.Key.ID)
+		if err != nil || throttled.LastUsedAt == nil || !throttled.LastUsedAt.Equal(*first.LastUsedAt) {
+			t.Fatalf("expected throttled LastUsedAt inside 2m window: %v -> %v", first.LastUsedAt, throttled.LastUsedAt)
+		}
+		if _, err := setSvc.UpdateLayer(ctx, ucAKAllowAll{}, settings.LayerTenant, apikey.SettingKeyLastUsedTouchInterval, json.RawMessage(`"0s"`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := akSvc.Verify(context.Background(), cred); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := store.Get(ctx, issued.Key.Scope, issued.Key.ID)
+		if err != nil || updated.LastUsedAt == nil || !updated.LastUsedAt.After(*first.LastUsedAt) {
+			t.Fatalf("expected immediate touch after setting 0s: %v -> %v", first.LastUsedAt, updated.LastUsedAt)
+		}
+	})
 }
+
+type ucAKAllowAll struct{}
+
+func (ucAKAllowAll) Authorize(context.Context, string) error { return nil }

@@ -77,6 +77,68 @@ func (p *Provider) CheckMembership(ctx context.Context, principal scope.Principa
 
 var _ scope.MembershipChecker = (*Provider)(nil)
 
+// Parents implements scope.HierarchyProvider by delegating to an Authority
+// that exposes verified enterprise parent links for org.organization scopes.
+// org.enterprise always sits directly beneath its tenant scope (GovernanceOnly).
+func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.ParentLink, error) {
+	if p == nil || p.authority == nil || ctx == nil || scope.Validate(b.Ref) != nil {
+		return nil, scope.ErrDenied
+	}
+	if b.Ref.Kind == contracts.EnterpriseKind {
+		return []scope.ParentLink{{
+			Ref:      scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: "tenant", ID: b.Ref.TenantID},
+			EdgeMode: scope.GovernanceOnly,
+		}}, nil
+	}
+	if b.Ref.Kind != contracts.OrganizationKind || !validOrganizationID(b.Ref.ID) {
+		return nil, scope.ErrDenied
+	}
+	if hp, ok := p.authority.(interface {
+		Parents(context.Context, scope.ScopeBinding) ([]scope.ParentLink, error)
+	}); ok {
+		return hp.Parents(ctx, b)
+	}
+	return []scope.ParentLink{{
+		Ref:      scope.ScopeRef{TenantID: b.Ref.TenantID, Kind: "tenant", ID: b.Ref.TenantID},
+		EdgeMode: scope.GovernanceOnly,
+	}}, nil
+}
+
+var _ scope.HierarchyProvider = (*Provider)(nil)
+
+// RegisterWithBuilder registers org.enterprise and org.organization into a
+// multi-module scope.RegistryBuilder so downstream custom and parallel scope
+// hierarchies coexist seamlessly with modules/organization.
+func RegisterWithBuilder(b *scope.RegistryBuilder, authority Authority) (*Provider, error) {
+	if b == nil {
+		return nil, scope.ErrInvalid
+	}
+	provider, err := NewProvider(authority)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.RegisterKind(scope.KindRegistration{
+		Kind:     contracts.EnterpriseKind,
+		Provider: provider,
+		Parents: []scope.ParentEdge{
+			{ParentKind: "tenant", Mode: scope.GovernanceOnly},
+		},
+	}); err != nil {
+		return nil, err
+	}
+	if err := b.RegisterKind(scope.KindRegistration{
+		Kind:     contracts.OrganizationKind,
+		Provider: provider,
+		Parents: []scope.ParentEdge{
+			{ParentKind: contracts.EnterpriseKind, Mode: scope.GovernanceOnly, Optional: true},
+			{ParentKind: "tenant", Mode: scope.GovernanceOnly},
+		},
+	}); err != nil {
+		return nil, err
+	}
+	return provider, nil
+}
+
 // NewModule registers both kinds together; no standalone Enterprise module exists.
 // A deployment chooses this module or its replacement, never two authorities.
 func NewModule(identity scope.IdentityReader, authority Authority) (module.Module, error) {
@@ -98,7 +160,7 @@ func NewModuleWithTenantProvider(identity scope.IdentityReader, tenantProvider s
 	if err != nil {
 		return module.Module{}, err
 	}
-	return module.Module{Name: "organization", Version: "0.10.0", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
+	return module.Module{Name: "organization", Version: "0.11.0", RequiredScopeKinds: provider.Kinds(), Configure: func(b module.Builder) error {
 		return b.Provide(di.Provider{Key: scope.RegistryKey, Lifetime: di.Singleton, Factory: func(context.Context, di.Resolver) (any, di.Cleanup, error) { return registry, nil, nil }})
 	}}, nil
 }
