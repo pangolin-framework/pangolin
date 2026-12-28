@@ -251,3 +251,32 @@ type dynamicTenancyAuth struct{ fn func() (string, error) }
 func (d *dynamicTenancyAuth) Check(context.Context, scope.PrincipalRef, string) (string, error) {
 	return d.fn()
 }
+
+func TestCachedAuthorityDefaultHostTenantID(t *testing.T) {
+	clk := clock.NewSentinelFake()
+	store, err := kcache.NewMemory(32, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := &spyAuthority{rev: "rev-host"}
+	auth, err := tenancy.NewCachedAuthority(inner, store, tenancy.WithAuthorityClock(clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	rev, err := auth.Check(t.Context(), alice, tenancy.DefaultHostTenantID)
+	if err != nil || rev != "rev-host" {
+		t.Fatalf("first Check(host) = (%q, %v)", rev, err)
+	}
+	rev, err = auth.Check(t.Context(), alice, tenancy.DefaultHostTenantID)
+	if err != nil || rev != "rev-host" || inner.calls.Load() != 1 {
+		t.Fatalf("cached Check(host) = (%q, %v, calls=%d)", rev, err, inner.calls.Load())
+	}
+	if err := tenancy.InvalidateTenantMembership(t.Context(), store, tenancy.DefaultHostTenantID, alice); err != nil {
+		t.Fatalf("InvalidateTenantMembership(host): %v", err)
+	}
+	rev, err = auth.Check(t.Context(), alice, tenancy.DefaultHostTenantID)
+	if err != nil || rev != "rev-host" || inner.calls.Load() != 2 {
+		t.Fatalf("post-invalidate Check(host) = (%q, %v, calls=%d)", rev, err, inner.calls.Load())
+	}
+}

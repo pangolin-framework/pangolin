@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pangolin-framework/pangolin/internal/readsnapshot"
 	"github.com/pangolin-framework/pangolin/kernel/ambient"
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
@@ -317,6 +318,18 @@ func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.Pare
 			return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
 		}
 	} else if errors.Is(err, uow.ErrRequired) {
+		if sqlAuth, ok := s.authority.(sqlAuthority); ok {
+			if snapTx, ok := readsnapshot.Lookup(ctx, sqlAuth.db, b.Ref.TenantID); ok {
+				err = snapTx.QueryRowContext(ctx, q, b.Ref.TenantID, b.Ref.ID).Scan(&parentID)
+				if isNoRows(err) {
+					return nil, ErrNotFound
+				}
+				if err != nil {
+					return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
+				}
+				goto buildLinks
+			}
+		}
 		tx, tErr := s.authority.BeginReadTx(ctx)
 		if tErr != nil {
 			return nil, errors.Join(scope.ErrAuthorityUnavailable, tErr)
@@ -339,6 +352,7 @@ func (s *Store) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.Pare
 	} else {
 		return nil, errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
+buildLinks:
 	var links []scope.ParentLink
 	if parentID.Valid && parentID.String != "" {
 		links = []scope.ParentLink{{

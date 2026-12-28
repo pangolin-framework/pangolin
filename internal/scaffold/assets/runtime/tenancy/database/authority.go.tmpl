@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pangolin-framework/pangolin/internal/readsnapshot"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -81,6 +82,15 @@ func (a Authority) Check(ctx context.Context, p scope.PrincipalRef, tenant strin
 			rows, err = ex.Query(ctx, query, tenant, p.Kind, p.ID)
 		} else if !errors.Is(uowErr, uow.ErrRequired) {
 			return "", errors.Join(scope.ErrAuthorityUnavailable, uowErr)
+		}
+	}
+	if rows == nil && err == nil {
+		if snapTx, ok := readsnapshot.Lookup(ctx, a.DB, tenant); ok {
+			var stdRows *sql.Rows
+			stdRows, err = snapTx.QueryContext(ctx, query, tenant, p.Kind, p.ID)
+			if err == nil {
+				rows = stdMembershipRows{Rows: stdRows}
+			}
 		}
 	}
 	if rows == nil && err == nil {

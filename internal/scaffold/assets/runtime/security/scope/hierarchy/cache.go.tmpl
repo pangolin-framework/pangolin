@@ -277,9 +277,9 @@ func (p *Provider) confirmAncestors(ctx context.Context, tenantID string, missin
 	if len(missing) == 0 {
 		return true
 	}
-	err := p.withQueryer(ctx, tenantID, func(q Queryer) error {
+	err := p.withQueryer(ctx, tenantID, func(txCtx context.Context, q Queryer) error {
 		for _, anc := range missing {
-			rec, rerr := p.readCatalogRecord(ctx, q, anc.Ref)
+			rec, rerr := p.readCatalogRecord(txCtx, q, anc.Ref)
 			if rerr != nil {
 				return rerr
 			}

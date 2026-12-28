@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/security/scope/hierarchy"
+	"github.com/pangolin-framework/pangolin/tenancy"
+	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
 )
 
 func TestStoreParentsAndClosedUOW(t *testing.T) {
@@ -79,5 +83,89 @@ func TestStoreParentsAndClosedUOW(t *testing.T) {
 	}
 	if _, err := f.store.Parents(closedCtx, scope.ScopeBinding{Ref: childOrg.Ref}); !errors.Is(err, scope.ErrAuthorityUnavailable) {
 		t.Fatalf("closed UOW Parents = %v", err)
+	}
+}
+
+func TestHierarchyProviderAndOrgStoreShareSingleConn(t *testing.T) {
+	f := sqliteOrgFixtureWithReader(t, "t-share", false)
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	f.seedTenantMember(alice)
+	tenantCtx := f.tenantCtx(alice)
+
+	ent, err := f.store.CreateEnterprise(tenantCtx, contracts.CreateEnterprise{TenantID: f.tenant, Slug: "ent-share", IdempotencyKey: "es1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entID := ent.Ref.ID
+	org, err := f.store.CreateOrganization(tenantCtx, contracts.CreateOrganization{TenantID: f.tenant, EnterpriseID: &entID, Slug: "org-share", IdempotencyKey: "os1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(t.Context(),
+		`INSERT INTO pangolin_resource_scopes(tenant_id, scope_kind, scope_id, state, version) VALUES (?, 'project', 'p1', 'active', 1)`,
+		f.tenant,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Restrict the shared pool to 1 connection after seeding to verify Bind and
+	// Within (scope.Admit) reuse the active read-only snapshot across
+	// hierarchy.Provider, organization.Store.Parents, and tenancydb.Authority.
+	f.db.SetMaxOpenConns(1)
+
+	tenantAuth := tenancydb.Authority{DB: f.db, Dialect: f.res.Dialect()}
+	projProv, err := hierarchy.NewProvider(hierarchy.ProviderConfig{
+		Kind:        "project",
+		Parents:     []scope.ParentEdge{{ParentKind: contracts.OrganizationKind, Mode: scope.GovernanceOnly}},
+		AuthorityDB: f.db,
+		Dialect:     f.res.Dialect(),
+		Identity:    tenancy.Identity,
+		Tenants:     tenantAuth,
+		LoadNode: func(_ context.Context, _ hierarchy.Queryer, ref scope.ScopeRef, _ scope.PrincipalRef) (hierarchy.NodeSnapshot, error) {
+			return hierarchy.NodeSnapshot{
+				Ref:           ref,
+				State:         "active",
+				Visibility:    hierarchy.VisibilityPrivate,
+				Version:       1,
+				MemberRole:    "owner",
+				HasActiveRole: true,
+				Parents:       []scope.ParentLink{{Ref: org.Ref, EdgeMode: scope.GovernanceOnly}},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder, err := scope.NewRegistryBuilder(tenancy.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.RegisterKind(scope.KindRegistration{
+		Kind:     "tenant",
+		Provider: tenancy.Provider{Authority: tenantAuth, Permission: func(context.Context, scope.ScopeBinding, string) error { return nil }},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RegisterWithBuilder(builder, f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := projProv.RegisterWithBuilder(builder); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	projProv.SetRegistry(reg)
+
+	ctx, cancel := context.WithTimeout(tenantCtx, 5*time.Second)
+	defer cancel()
+	boundCtx, err := reg.Bind(ctx, scope.ScopeRef{TenantID: f.tenant, Kind: "project", ID: "p1"})
+	if err != nil {
+		t.Fatalf("Bind sharing single conn with organization.Store failed: %v", err)
+	}
+	if err := f.mgr.Within(boundCtx, uow.Options{Mode: uow.ReadOnly, Transaction: uow.Transactional}, func(context.Context) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("Within (scope.Admit) sharing single conn with organization.Store failed: %v", err)
 	}
 }
