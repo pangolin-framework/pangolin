@@ -6,7 +6,7 @@
 
 | 腳本 | 用途 |
 |---|---|
-| `local_ci.py` | 快速 pre-push 發布安全鎖（`--check-prepush`，< 2 秒強制四條不可變 tag 與兩段式發版規則，不要求本機重跑 Docker CI）與按需本機局部除錯工具（`--only`／`--pkg`／`--keep-compose`） |
+| `local_ci.py` | 快速 pre-push 發布安全鎖（`--check-prepush`，< 2 秒強制 `develop → rc → main` 流向、不可變 tag 與雙線兩段式發版規則，不要求本機重跑 Docker CI）與按需本機局部除錯工具（`--only`／`--pkg`／`--keep-compose`） |
 | `verify.py` | 統一累積驗證與同來源雙平台發布 Gate CLI（`verify`／`gate`，一次覆蓋 104 需求／593 子測、全部整合套件、官方 SignalR client 與五項演練） |
 | `linux_runner.py`／`linux_entry.py` | 固定 digest 的 Linux/amd64 OCI `-race` runner（使用 `deploy/docker/Dockerfile.ci-runner`） |
 | `check.ps1`／`check.sh` | 跨平台累積驗證包裝入口；Windows 可明示 `-Race`，Linux 必跑 `-race` |

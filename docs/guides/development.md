@@ -35,7 +35,7 @@ go vet ./...
 go test -count=1 ./...
 ```
 
-啟用本機 pre-push 發布安全鎖：`git config core.hooksPath .githooks`（< 2 秒完成，強制四條不可變 tag／兩段式發版硬鎖與動態多模組／靜態版本檢查，不再要求推前先於本機重跑慢速 Docker CI）。
+啟用本機 pre-push 發布安全鎖：`git config core.hooksPath .githooks`（< 2 秒完成，強制 `develop → rc → main` 流向、不可變 tag、雙線兩段式發版硬鎖與動態多模組／靜態版本檢查，不再要求推前先於本機重跑慢速 Docker CI）。
 
 若需要在本機局部除錯特定關卡或真實資料庫整合測試，可按需使用 `scripts/local_ci.py`：
 

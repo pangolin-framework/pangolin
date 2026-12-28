@@ -12,7 +12,7 @@ python -m unittest discover -v -s tests/verification -p test_*.py
 | `test_engineering_gates.py` | 綁定於 `tests/contract/verification.json` 的 A27／A32／A45／A69／A71／A82 工程閘門與 NATS fixture 命名空間防護 |
 | `test_release_gate.py` | 綁定於 `tests/contract/verification.json` 的 A70／A95 發布閘門、104 需求閉環、5 項演練稽核、關鍵套件覆蓋率與唯讀證據不可變性 |
 | `test_evidence_index.py` | 規範 §13.6 統一每 Profile 證據索引（`profile-evidence.json`）、TAP 官方客戶端日誌解析與累積閘門證據檢查 |
-| `test_prepush_and_versions.py` | 快速 pre-push 發布防呆硬鎖（四條不可變 tag／兩段式發版規則）、動態 Go 多模組探索、版本與 `go.mod` 一致性檢查 |
+| `test_prepush_and_versions.py` | 快速 pre-push 發布防呆硬鎖（`develop → rc → main` 流向、雙線 `hotfix`、不可變 tag／兩段式發版規則）、workflow／ruleset 契約、動態 Go 多模組探索、RC 與正式版 `go.mod` 一致性檢查 |
 | `test_database_wiring.py` | 統一 `deploy/compose/ci.yaml` 服務契約、PostgreSQL／MySQL DSN 解析與整合測試套件強制執行 |
 | `test_pg_clients.py` | PostgreSQL 18.7 `pg_dump`／`pg_restore` 本機或容器客戶端選擇 |
 | `test_client_dependencies.py` | SignalR 官方客戶端 npm 相依與授權雜湊檢查 |

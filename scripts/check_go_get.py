@@ -18,7 +18,7 @@ isolated temporary consumer module (zero `replace` directives, fresh `GOMODCACHE
   4. Runs real `go get` in a clean external consumer module (no `replace`),
      verifies the generated `@v/v<VERSION>.zip` archives exist in the fresh
      `GOMODCACHE`, and runs `go list <module>/...` from the unpacked zips.
-  5. On stable (non-prerelease) versions, verifies EVERY publishable sub-module
+  5. On publishable (stable and `-rc.N`) versions, verifies EVERY publishable sub-module
      individually in its own clean consumer module so cross-module `require`
      edges (with local `replace` ignored by Go) are proven installable.
 
@@ -410,7 +410,7 @@ def verify_go_get(
     if not check_release_versions.SEMVER_TAG_RE.fullmatch(root_tag):
         raise ValueError(f"invalid SemVer version for go get verification: {root_tag!r}")
 
-    is_prerelease = "-" in root_tag
+    use_isolated = check_release_versions.is_publishable_version(root_tag)
     submodules = check_release_versions.discover_publishable_submodules(root=root, rev=rev)
     sub_dirs = [s.rel_dir for s in submodules]
     all_modules = [root_module, *(s.module_path for s in submodules)]
@@ -484,7 +484,7 @@ def verify_go_get(
 
                 # 2. Verify all publishable Go sub-modules via real `go get`.
                 if submodules:
-                    if not is_prerelease:
+                    if use_isolated:
                         for idx, sub in enumerate(submodules):
                             sub_consumer = tmp_base / f"consumer-sub-{idx}"
                             sub_consumer.mkdir()
@@ -555,7 +555,7 @@ def verify_go_get(
         "version": root_tag,
         "commit": candidate_commit,
         "modules_verified": all_modules,
-        "mode": "per-module-isolated" if not is_prerelease else "co-versioned-prerelease",
+        "mode": "per-module-isolated" if use_isolated else "co-versioned-prerelease",
         "seconds": elapsed,
     }
 
