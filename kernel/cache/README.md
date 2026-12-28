@@ -5,7 +5,7 @@
 ## 核心元件
 
 - `Store`、`SetNXStore`：統一二進位 KV／批次／`SetNX`／防擊穿 `Load` 介面（`Get`、`Set`、`Delete`、`DeleteMany`、`GetMany`、`SetMany`、`Load`）與 `LoadEpoch` 原子隨機 token 收斂輔助。
-- `Key`、`NewKey`、`HostKey`、`Encode`：分區隔離鍵（租戶鍵與 Host 鍵使用互斥標記 `:t:`／`:h:`，並轉義 `:` 以確保無碰撞，禁止萬用字元；`Encode` 拒絕 `Key.ID` 內含未轉義的 `:`）。
+- `Key`、`NewKey`、`HostKey`、`Encode`：分區隔離鍵（租戶鍵與 Host 鍵使用內部 `host bool` 旗標與互斥編碼標記 `:t:`／`:h:`，並轉義 `:` 以確保無碰撞，禁止萬用字元；`Encode` 拒絕 `Key.ID` 內含未轉義的 `:`。自 `v0.11.1` 起，`NewKey` 允許單一租戶預設 `tenancy.DefaultHostTenantID`（`"host"`）作為租戶分區，且與 `HostKey` 在結構相等性、編碼、記憶體快取與請求 Memo 層均完全分離）。
 - `Typed[T]`、`Entry[T]`：泛型 JSON 序列化包裝（支援負快取 `Found: false`）。
 - `Memory`、`NewMemory`、`NewMemoryWithOptions`：O(log N) min-heap 最早過期淘汰、有界容量、值副本隔離、無常駐背景 sweeper goroutine、`KeyPrefix` 前綴支援、引用計數 Singleflight 防擊穿（`Load` 僅於單次 flight 期間啟動短生命週期 goroutine，leader 取消不毒害 waiter、Panic 喚醒 waiter 後重拋、`Set`/`Delete` fencing）且綁定 `clock.Clock` 的單機記憶體後端。
 - `Nop`、`Effective`、`IsNilStore`、`BackendOf`：安全預設空操作後端與 nil/typed-nil 判斷輔助。

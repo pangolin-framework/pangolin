@@ -49,7 +49,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   8. CLI で独立プロジェクトを生成 ──▶ 9. 必要に応じてデータアクセス、マルチテナント、イベント、ジョブを深掘り
 ```
 
-1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.11.0` パッケージを導入します。
+1. **[インストールとプロジェクト作成](getting-started/installation.md)**：独立した `hello-pangolin` Go プロジェクトを作成し、`panGOlin v0.11.1` パッケージを導入します。
 2. **[最初のアプリケーション](getting-started/quickstart.mdx)**：最初のモジュールを記述し、`app.Run` で起動とグレースフルシャットダウンを確認します。
 3. **[アプリケーションの構成（アーキテクチャ概要）](concepts/architecture.md)**：レイヤ責務、起動ライフサイクル、単一リクエストパイプラインの全体像を把握します。v0.9.0 からは[エンティティ](domain/entity.md)と[値オブジェクト](domain/value-objects.md)から始め、[集約ルート](domain/aggregate-root.md)によるルールの管理、[ドメインサービス](domain/domain-service.md)による割引計算、[リポジトリ](domain/repository.md)による注文の保存、[ドメインイベント](domain/domain-event.md)による結果の伝達を学べます。最後に[書店の会計](domain/checkout.mdx)で六つの概念を HTTP API にまとめます。
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
@@ -64,9 +64,9 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## バージョン履歴と現在のサポート状況（v0.11.0）
+## バージョン履歴と現在のサポート状況（v0.11.1）
 
-このブランチは **panGOlin Framework `v0.11.0`** 正式リリースに対応しています。リリース済み（`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）のドキュメントは上部バージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置換されました。
+このブランチは **panGOlin Framework `v0.11.1`** 正式リリースに対応しています。リリース済み（`v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）のドキュメントは上部バージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置換されました。
 
 - **v0.1.0** — コア基盤
   - モジュールと UOW：Root 組み立て・コンストラクタ DI・階層設定・グレースフル停止・UOW（`Required`／`RequiresNew`）・`CommandResult`／`QueryResult`
@@ -108,6 +108,9 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   - Scope と準拠：[`security/scope/hierarchy`・`persistence/scopecatalog`・`--preset scope`](security/resource-scopes.md)・[PII フィールド暗号化／ブラインドインデックス／監査差分](security/pii-and-audit-diff.md)
   - 協業とファイル：[オブジェクトメタデータ・編集ロック・共有リンク v2](modules/object-collaboration.md)・[メールとアプリ内通知](modules/notifications-and-mail.md)・[ファイル管理・CSV・分離サブモジュール `platform/tabular/excel`](modules/file-management-and-tabular.md)
   - 承認・キャッシュ・運用：[承認ワークフローと動的定義](modules/approvals-and-dynamic-workflow.md)・[`kernel/cache` 統一キャッシュポートと 12 ホットパス（ADR27）](platform/cache.md)・[テナント管理および Events／Jobs HTTP コントロールプレーン](platform/tenant-management-and-ops.md)
+- **v0.11.1** — 不具合修正（Hotfix）
+  - 権威読み取りスナップショット再利用：[`security/scope/hierarchy`](security/custom-scope-hierarchy.md) が UOW 外での解決時に `internal/readsnapshot` を通じて `modules/organization` および `tenancy/database.Authority.Check` へ単一の読み取り専用 `*sql.Tx` を引き継ぎ、接続プール枯渇デッドロックとスナップショット不整合を解消
+  - シングルテナントキャッシュ互換性：[`kernel/cache.Key`](platform/cache.md) で非公開の `host` フラグをパーティション名から分離し、既定シングルテナントの `tenancy.DefaultHostTenantID`（`"host"`）を `HostKey`（`:h:`）と構造的に分離したまま利用可能に修正
 
 > **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 

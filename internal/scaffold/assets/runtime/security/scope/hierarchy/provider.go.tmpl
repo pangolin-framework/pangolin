@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/internal/readsnapshot"
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/scopecatalog"
@@ -269,18 +270,21 @@ func (t sqlTxQueryer) Query(ctx context.Context, q string, args ...any) (dbport.
 	return sqlTxRows{Rows: rows}, nil
 }
 
-func (p *Provider) withQueryer(ctx context.Context, tenantID string, fn func(Queryer) error) error {
+func (p *Provider) withQueryer(ctx context.Context, tenantID string, fn func(context.Context, Queryer) error) error {
 	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != tenantID {
 		return scope.ErrDenied
 	}
 	// Always prefer active same-tenant UOW executor to prevent SQLite deadlocks.
 	if ex, err := dbport.Current(ctx); err == nil {
-		return fn(uowQueryer{ex: ex})
+		return fn(ctx, uowQueryer{ex: ex})
 	} else if !errors.Is(err, uow.ErrRequired) {
 		return errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
 	if p.cfg.AuthorityDB == nil {
 		return scope.ErrAuthorityUnavailable
+	}
+	if snapTx, ok := readsnapshot.Lookup(ctx, p.cfg.AuthorityDB, tenantID); ok {
+		return fn(ctx, sqlTxQueryer{tx: snapTx})
 	}
 	var opts *sql.TxOptions
 	if p.dialect.Engine != dbport.EngineSQLite {
@@ -291,15 +295,19 @@ func (p *Provider) withQueryer(ctx context.Context, tenantID string, fn func(Que
 	if err != nil {
 		return errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
+	txCtx, endSnapshot := readsnapshot.With(ctx, p.cfg.AuthorityDB, tenantID, tx)
+	txCtx = uow.AttachSlot(txCtx, readsnapshot.Slot())
 	defer func() {
+		endSnapshot()
 		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		_ = tx.Rollback()
 		_ = clean
 	}()
-	if err := fn(sqlTxQueryer{tx: tx}); err != nil {
+	if err := fn(txCtx, sqlTxQueryer{tx: tx}); err != nil {
 		return err
 	}
+	endSnapshot()
 	if err := tx.Commit(); err != nil {
 		return errors.Join(scope.ErrAuthorityUnavailable, err)
 	}
@@ -523,8 +531,8 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 	if hit {
 		return cached, nil
 	}
-	err := p.withQueryer(ctx, ref.TenantID, func(q Queryer) error {
-		catRec, err := p.readCatalogRecord(ctx, q, ref)
+	err := p.withQueryer(ctx, ref.TenantID, func(txCtx context.Context, q Queryer) error {
+		catRec, err := p.readCatalogRecord(txCtx, q, ref)
 		if err != nil {
 			if errors.Is(err, scopecatalog.ErrNotFound) {
 				return scope.ErrDenied
@@ -535,7 +543,7 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 			return scope.ErrDenied
 		}
 
-		node, err := p.cfg.LoadNode(ctx, q, ref, principal)
+		node, err := p.cfg.LoadNode(txCtx, q, ref, principal)
 		if err != nil {
 			return err
 		}
@@ -546,7 +554,7 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 			node.Visibility = VisibilityPrivate
 		}
 
-		ancNodes, ancStamps, err := p.collectAncestorsAndVerifyActive(ctx, q, ref, principal, node.Parents)
+		ancNodes, ancStamps, err := p.collectAncestorsAndVerifyActive(txCtx, q, ref, principal, node.Parents)
 		if err != nil {
 			return err
 		}
@@ -568,7 +576,7 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 			// Zero-glue Project Robot / Subtree / Allowlist admission.
 			if node.HasActiveRole {
 				isRobot = true
-			} else if p.verifyKeyScope(ctx, ref, ancNodes) {
+			} else if p.verifyKeyScope(txCtx, ref, ancNodes) {
 				isRobot = true
 				role = p.cfg.RobotRole
 			} else {
@@ -577,13 +585,13 @@ func (p *Provider) buildSnapshot(ctx context.Context, principal scope.PrincipalR
 		} else {
 			// Human user or non-apikey service principal.
 			if p.cfg.Tenants != nil && tenantRev == 0 {
-				if _, err := p.cfg.Tenants.Check(ctx, principal, ref.TenantID); err != nil {
+				if _, err := p.cfg.Tenants.Check(txCtx, principal, ref.TenantID); err != nil {
 					return err
 				}
 				tenantRev = 1
 			} else if tenantRev == 0 {
 				// Best-effort read of tenant_memberships when caller omitted TenantRevision.
-				rev, tErr := p.readTenantRevision(ctx, q, principal, ref.TenantID)
+				rev, tErr := p.readTenantRevision(txCtx, q, principal, ref.TenantID)
 				if tErr != nil {
 					return tErr
 				}
@@ -672,8 +680,8 @@ func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.P
 		return cachedLinks, nil
 	}
 	var links []scope.ParentLink
-	err := p.withQueryer(ctx, b.Ref.TenantID, func(q Queryer) error {
-		node, err := p.cfg.LoadNode(ctx, q, b.Ref, b.Principal)
+	err := p.withQueryer(ctx, b.Ref.TenantID, func(txCtx context.Context, q Queryer) error {
+		node, err := p.cfg.LoadNode(txCtx, q, b.Ref, b.Principal)
 		if err != nil {
 			return err
 		}
