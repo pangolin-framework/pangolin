@@ -633,7 +633,7 @@ func NewDeclarativeModule(spec DeclarativeSpec, store *DeclarativeStore, identit
 	key := di.NewKey[*Provider]("security.scope.hierarchy." + spec.Kind)
 	mod := module.Module{
 		Name:               "scope_" + strings.ReplaceAll(spec.Kind, ".", "_"),
-		Version:            "0.11.0",
+		Version:            "0.11.1",
 		RequiredScopeKinds: []string{spec.Kind},
 		Configure: func(b module.Builder) error {
 			return b.Provide(di.Provider{

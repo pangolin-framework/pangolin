@@ -17,9 +17,9 @@ description: A modular application framework for Go engineers with explicit DI, 
 
 For standalone runnable snippets, see **[Package Samples](samples/index.md)**.
 
-## Release History & Current Scope (`v0.11.0`)
+## Release History & Current Scope (`v0.11.1`)
 
-This branch documents **panGOlin Framework `v0.11.0`**. Released snapshots (`v0.10.0`, `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0`) remain frozen in the version switcher; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+.
+This branch documents **panGOlin Framework `v0.11.1`**. Released snapshots (`v0.11.0`, `v0.10.0`, `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0`) remain frozen in the version switcher; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+.
 
 - **v0.1.0** — Core Foundation
   - Modules & UOW: Root assembly with constructor DI, layered config, graceful shutdown, UOW (`Required` / `RequiresNew`), and `CommandResult` / `QueryResult`
@@ -61,5 +61,8 @@ This branch documents **panGOlin Framework `v0.11.0`**. Released snapshots (`v0.
   - Scope & Compliance: [`security/scope/hierarchy`, `persistence/scopecatalog` & `--preset scope`](security/resource-scopes.md), and [PII field encryption, blind indexes & audit diff](security/pii-and-audit-diff.md)
   - Collaboration & Files: [Object metadata, edit locks & share links v2](modules/object-collaboration.md), [mail & in-app notifications](modules/notifications-and-mail.md), and [file management, CSV & isolated `platform/tabular/excel`](modules/file-management-and-tabular.md)
   - Approvals, Cache & Ops: [Approvals & dynamic workflow](modules/approvals-and-dynamic-workflow.md), [`kernel/cache` unified cache port & 12 hot-path caches (ADR27)](platform/cache.md), and [tenant management & Events/Jobs HTTP control planes](platform/tenant-management-and-ops.md)
+- **v0.11.1** — Hotfix
+  - Authority snapshot reuse: [`security/scope/hierarchy`](security/custom-scope-hierarchy.md) propagates its active read-only `*sql.Tx` snapshot via `internal/readsnapshot` across `modules/organization` and `tenancy/database.Authority.Check` outside a UOW, preventing pool exhaustion deadlocks and torn ancestor/tenant reads
+  - Single-tenant cache compatibility: [`kernel/cache.Key`](platform/cache.md) decouples an unexported `host` flag from `Partition`, allowing default single-tenant `tenancy.DefaultHostTenantID` (`"host"`) keys while keeping them disjoint from `HostKey` (`:h:`)
 
 > **Usage Boundary**: Public docs cover only implemented and verified features. Before adopting in production, review **[Feature Compatibility & Support Boundaries](reference/compatibility.md)** for database and module boundaries.

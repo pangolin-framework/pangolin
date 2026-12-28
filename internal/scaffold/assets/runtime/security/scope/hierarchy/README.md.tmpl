@@ -6,7 +6,7 @@
 
 Wrap application-owned tables (e.g., `projects`, `repositories`) with `LoadNodeFunc`:
 
-- Prefers `database.Current(ctx)` inside an active UOW to avoid SQLite single-writer deadlocks, falling back to a repeatable-read read-only transaction on `AuthorityDB`.
+- Prefers `database.Current(ctx)` inside an active UOW to avoid SQLite single-writer deadlocks, falling back to a repeatable-read read-only transaction on `AuthorityDB`. Since `v0.11.1`, the active read-only snapshot `*sql.Tx` is propagated via `internal/readsnapshot` so nested ancestor `Parents` checks (including `modules/organization`) and `tenancy/database.Authority.Check` sharing the same `*sql.DB` and tenant reuse one connection and one consistent snapshot instead of acquiring a second pool connection.
 - HMAC-signs `AuthorityRevision` over the target node's state/version/visibility/role/denies **and** the full Kahn-linearized ancestry catalog versions, states, and parent priorities — reparenting or suspending any ancestor invalidates child bindings immediately.
 - Enforces `VisibilityPrivate`, `VisibilityInternal`, and opt-in read-only `VisibilityPublic` (`AnonymousScopeProvider`).
 - Admits verified `apikey:` service principals automatically when `identity.KeyScope(ctx)` matches (`Exact`, `Subtree`, or `Allowlist`) without manual `scope_grants` rows.

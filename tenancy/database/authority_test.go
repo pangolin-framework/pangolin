@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"testing"
 
+	"github.com/pangolin-framework/pangolin/internal/readsnapshot"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/migration"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -77,6 +78,20 @@ func TestAuthorityCheckPaths(t *testing.T) {
 	rev, err := auth.Check(ctx, user, "t1")
 	if err != nil || rev != "7" {
 		t.Fatalf("expected rev=7, got rev=%q err=%v", rev, err)
+	}
+
+	// Reuses active read-only snapshot from context on a single-connection pool.
+	db.SetMaxOpenConns(1)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	snapCtx, endSnap := readsnapshot.With(ctx, db, "t1", tx)
+	rev, err = auth.Check(snapCtx, user, "t1")
+	endSnap()
+	_ = tx.Rollback()
+	if err != nil || rev != "7" {
+		t.Fatalf("expected rev=7 via readsnapshot, got rev=%q err=%v", rev, err)
 	}
 
 	// Non-positive revision (simulated on a table lacking CHECK) -> ErrAuthorityUnavailable.

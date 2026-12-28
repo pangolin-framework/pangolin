@@ -5,6 +5,20 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-28
+
+Hotfix release on `main` (`v0.11.0` -> `v0.11.1`) fixing two defects reported in `v0.11.0` (`60af16b7`): concurrent `AuthorityDB` pool exhaustion / torn snapshot reads during `security/scope/hierarchy` resolution outside an active UOW, and `kernel/cache` rejecting the single-tenant default tenant ID `"host"` (`tenancy.DefaultHostTenantID`). Zero database migration changes and zero new third-party dependencies.
+See [docs/release-notes/0.11.1.md](docs/release-notes/0.11.1.md) and [docs/evidence/v0.11.1.md](docs/evidence/v0.11.1.md).
+
+### Fixed
+
+- **Single-Connection Authority Snapshot Reuse (`internal/readsnapshot`, `security/scope/hierarchy`, `modules/organization`, `tenancy/database`)**:
+  - Added internal ambient slot `internal/readsnapshot` to propagate an active read-only `*sql.Tx` keyed by `(*sql.DB, tenantID)` through `context.Context` (with deactivation on exit and automatic clearing via `uow.AttachSlot` / `uow.Detach` / `identity.Impersonate`).
+  - Updated `hierarchy.Provider.withQueryer` (and all callers in `buildSnapshot`, `Parents`, and `confirmAncestors`), `organization.Store.Parents`, and `tenancy/database.Authority.Check` to reuse the active read-only snapshot for the same `(*sql.DB, tenantID)` instead of opening a second pool connection. Eliminates pool deadlocks under concurrent resolution (`MaxOpen = N`) and single-connection SQLite (`MaxOpen = 1`), and ensures ancestor and tenant membership checks observe one consistent repeatable-read snapshot.
+- **Single-Tenant `"host"` Partition Support (`kernel/cache`, `tests/contract/api.json`)**:
+  - Added an unexported `host bool` flag to `kernel/cache.Key`, removed the `partition == "host"` rejection from `NewKey`, and switched `Encode` to check `k.host` instead of `k.Partition == "host"`.
+  - Allows default `tenancy.NewSingleTenant` deployments (`tenancy.DefaultHostTenantID = "host"`) to use `platform/cache.Scoped`, `platform/settings`, `tenancy.CachedAuthority`, and all tenant-partitioned caches cleanly (preventing `settings.Update` / `UpdateLayer` from returning `CACHE_INVALID` after persisting writes), while keeping tenant keys (`:t:host:`) and `HostKey` (`:h:`) completely disjoint in struct equality, wire encoding, `Memory`, and request memoization.
+
 ## [0.11.0] - 2026-12-27
 
 Delivers developer-defined and parallel scope hierarchies (`security/scope/hierarchy`, `persistence/scopecatalog`, CLI `--preset scope`), field-level PII encryption/blind indexes and diff auditing (`security/pii`, `platform/audit/diff.go`), object collaboration (`modules/objectmetadata`, `modules/objectlocking`, `modules/sharelink` v2), stdlib SMTP mail and multi-channel notifications (`platform/mail`, `modules/notification`), virtual file management and streaming tabular I/O (`modules/filemanagement`, `platform/tabular`, isolated sub-module `platform/tabular/excel` using `excelize/v2`), dynamic workflow graphs and human approval governance (`modules/workflow`, `modules/approval`), Host tenant lifecycle and Events/Jobs HTTP control planes (`modules/tenantmanagement`, `events/http`, `platform/jobs/http`), and unified distributed caching with 12 hot-path caches (`kernel/cache`, `persistence/uow` tx-aware cache helpers, `platform/cache.NewScoped`, `platform/cache/redis.Module`, ADR27) plus `platform/settings.ResolveTenant`. Includes additive migrations `4959999` (PG/MySQL) and `4960001`–`4960018`, with zero new third-party dependencies in root `go.mod` and zero historical `.sql` migration edits.

@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/pangolin-framework/pangolin v0.11.0
+	github.com/pangolin-framework/pangolin v0.11.1
 	github.com/xuri/excelize/v2 v2.11.1
 )
 

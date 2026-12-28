@@ -13,13 +13,16 @@ var ErrInvalid = errors.New("CACHE_INVALID")
 const hostPartition = "host"
 
 // Key is a comparable, structured cache key immune to delimiter injection.
-// Host-global entries always carry Partition == "host" and are encoded with a
-// disjoint ":h:" marker so tenant partitions (":t:") can never collide with them.
+// Host-global entries created via HostKey carry an unexported host marker
+// (with Partition == "host") and are encoded with a disjoint ":h:" marker so
+// tenant partitions (":t:") — including the single-tenant default "host" —
+// can never collide with them.
 type Key struct {
 	Namespace string
 	Partition string
 	Kind      string
 	ID        string
+	host      bool
 }
 
 func validateSegment(s string) error {
@@ -53,9 +56,6 @@ func buildKey(namespace, partition, kind string, parts []string, isHost bool) (K
 		if err := validateSegment(partition); err != nil {
 			return Key{}, fmt.Errorf("%w: partition", err)
 		}
-		if partition == hostPartition {
-			return Key{}, fmt.Errorf("%w: partition %q is reserved for HostKey", ErrInvalid, hostPartition)
-		}
 	}
 	if len(parts) == 0 {
 		return Key{}, fmt.Errorf("%w: at least one id part required", ErrInvalid)
@@ -72,11 +72,13 @@ func buildKey(namespace, partition, kind string, parts []string, isHost bool) (K
 		Partition: partition,
 		Kind:      kind,
 		ID:        strings.Join(escaped, "/"),
+		host:      isHost,
 	}, nil
 }
 
-// NewKey creates a tenant-partitioned structured cache key. The partition
-// "host" is reserved for HostKey so tenant IDs can never collide with global keys.
+// NewKey creates a tenant-partitioned structured cache key encoded under ":t:".
+// Tenant partitions — including tenancy.DefaultHostTenantID ("host") — stay
+// disjoint from host-global keys created via HostKey (encoded under ":h:").
 func NewKey(namespace, partition, kind string, parts ...string) (Key, error) {
 	return buildKey(namespace, partition, kind, parts, false)
 }
@@ -108,7 +110,7 @@ func Encode(prefix string, k Key) (string, error) {
 		return "", fmt.Errorf("%w: id", ErrInvalid)
 	}
 	var body string
-	if k.Partition == hostPartition {
+	if k.host {
 		body = escapeSegment(k.Namespace) + ":h:" + escapeSegment(k.Kind) + ":" + k.ID
 	} else {
 		body = escapeSegment(k.Namespace) + ":t:" + escapeSegment(k.Partition) + ":" + escapeSegment(k.Kind) + ":" + k.ID
