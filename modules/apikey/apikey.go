@@ -399,7 +399,9 @@ func (s *Service) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID
 	for _, k := range revoked {
 		s.invalidateKey(ctx, k.Scope, k.ID, k.SecretHash, k.PrevSecretHash)
 		if s.cfg.OnRevoked != nil {
-			s.cfg.OnRevoked(ctx, k.Scope, k.ID)
+			if err := uow.AfterCommit(ctx, func(c context.Context) error { s.cfg.OnRevoked(c, k.Scope, k.ID); return nil }); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return len(revoked), nil
@@ -462,7 +464,8 @@ type Config struct {
 // rotation, instant revocation, expiration notifications, verification,
 // authorization, and trusted worker revalidation.
 type Service struct {
-	cfg Config
+	cacheGuard uow.AuthCacheGuard
+	cfg        Config
 }
 
 // NewService constructs an API Key Service.

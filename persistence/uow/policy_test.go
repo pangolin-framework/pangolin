@@ -464,3 +464,37 @@ func (r pendingAttachResource) Begin(ctx context.Context, _ EffectiveOptions) (c
 	}
 	return ctx, r.tx, nil
 }
+
+func TestWriteAfterRootDisposedSurvivesRollback(t *testing.T) {
+	ctx := testContext(t)
+	if err := WriteAfterRootDisposed(ctx, nil); !errors.Is(err, ErrOptionsInvalid) {
+		t.Fatal(err)
+	}
+	if err := WriteAfterRootDisposed(ctx, func(context.Context) error { return nil }); !errors.Is(err, ErrRequired) {
+		t.Fatal(err)
+	}
+	m, err := NewManager(testResource{tx: &testTx{}}, defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort := errors.New("abort")
+	calls := 0
+	err = m.Within(ctx, Options{Mode: ReadWrite, Transaction: Transactional}, func(tx context.Context) error {
+		if err := WriteAfterRootDisposed(tx, func(c context.Context) error {
+			calls++
+			if !InWriteTransaction(c) || InWriteTransaction(tx) || c.Err() != nil {
+				t.Error("expected independent writable transaction after disposal")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if calls != 0 {
+			t.Fatal("ran before rollback")
+		}
+		return abort
+	})
+	if !errors.Is(err, abort) || calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls)
+	}
+}

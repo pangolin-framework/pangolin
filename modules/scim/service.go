@@ -62,10 +62,10 @@ func (s *Service) RoleOrigin() string { return "scim:" + s.cfg.ProviderID }
 func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
 
 func (s *Service) withinWrite(ctx context.Context, fn func(context.Context) error) error {
-	if s.cfg.UOW == nil {
-		return fn(ctx)
-	}
 	if sc, ok := uow.Current(ctx); ok && sc.Options().Mode == uow.ReadWrite {
+		return uow.Fail(ctx, fn(ctx))
+	}
+	if s.cfg.UOW == nil {
 		return fn(ctx)
 	}
 	return s.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
@@ -351,7 +351,8 @@ func (s *Service) DeleteUser(ctx context.Context, id string) error {
 }
 
 func (s *Service) reconcileUserActivationTx(txCtx context.Context, ref scope.ScopeRef, u UserResource, wasActive, nextActive bool, reason string) error {
-	if wasActive && !nextActive {
+	// A repeated disable repairs partial offboarding from an earlier attempt.
+	if !nextActive {
 		return s.deprovisionUserTx(txCtx, ref, u, reason)
 	}
 	if !wasActive && nextActive {

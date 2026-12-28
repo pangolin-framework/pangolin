@@ -65,6 +65,30 @@ func OnRootDisposed(c context.Context, fn func(context.Context, Completion) erro
 	return nil
 }
 
+// WriteAfterRootDisposed schedules an independent write after the root releases
+// its resources, regardless of its outcome. The new operation admits the original
+// binding again and uses the observer deadline. Errors follow observer policy.
+func WriteAfterRootDisposed(ctx context.Context, fn func(context.Context) error) error {
+	if ctx == nil || fn == nil {
+		return ErrOptionsInvalid
+	}
+	v := currentView(ctx)
+	if v == nil {
+		return ErrRequired
+	}
+	mgr := v.root.owner
+	detached := context.WithoutCancel(Detach(ctx))
+	return OnRootDisposed(ctx, func(hctx context.Context, _ Completion) error {
+		deadline, ok := hctx.Deadline()
+		if !ok {
+			return ErrOptionsInvalid
+		}
+		c, cancel := context.WithDeadline(detached, deadline)
+		defer cancel()
+		return mgr.Within(c, Options{Mode: ReadWrite, Transaction: Transactional}, fn)
+	})
+}
+
 // InWriteTransaction reports whether ctx carries a live ReadWrite root unit of
 // work (including Required ReadOnly child views joined inside a ReadWrite root).
 // Callers use this to bypass caches for Read-Your-Own-Writes consistency and

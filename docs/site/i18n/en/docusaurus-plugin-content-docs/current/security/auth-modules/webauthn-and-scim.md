@@ -24,3 +24,5 @@ Implemented in 100% pure Go stdlib (migration `4970005_scim.sql` and `modules/sc
   - `ParseFilter` caps length at `1024`, depth at `8`, restricts attributes to indexed allowlists, and compiles cleanly to `persistence/database.WhereBuilder`.
 - **Origin-scoped role sync**: Calls `policy.GrantStore.SyncOriginRoles` with `Origin = "scim:<provider_id>"`, never touching `manual` or `oidc:*` roles.
 - **Atomic full-chain deprovisioning**: On `active=false` or `DELETE /Users/{id}`, executes inside **one writable UOW**: (1) `Identity.SuspendAccountSystem` (bumping Revision & revoking sessions/refresh tokens), (2) `APIKeys.RevokeCreatorBoundByUser`, (3) `OIDCRevoker.RevokeSubjectGrants`, (4) clear SCIM-origin roles, and (5) record `platform/audit`.
+
+Apply identity migration `4970006` before rollout and connect `identityadapter.WebAuthnACR` to the OP. Existing sessions require fresh WebAuthn verification for AAL3. Clone detection freezes the credential and records an audit in a separate transaction after login rollback. Monitor in-process hook failures. SCIM returns success after commit and retries revocation on repeated disable requests.

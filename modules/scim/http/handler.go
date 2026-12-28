@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -53,7 +54,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 
-	guard := func(write bool, fn func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	guard := func(write bool, fn func(*http.Request) (int, any, error)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 			if opts.ResolveContext != nil {
@@ -85,12 +86,15 @@ func NewHandler(opts Options) (http.Handler, error) {
 					return
 				}
 			}
+			var status int
+			var payload any
 			exec := func(runCtx context.Context) error {
 				if err := policy.Require(runCtx, opts.Authorizer, scim.PermissionProvision, nil); err != nil {
 					return err
 				}
-				fn(w, r.WithContext(runCtx))
-				return nil
+				var err error
+				status, payload, err = fn(r.WithContext(runCtx))
+				return err
 			}
 			var err error
 			if opts.UOW != nil {
@@ -104,162 +108,116 @@ func NewHandler(opts Options) (http.Handler, error) {
 			}
 			if err != nil {
 				writeErr(w, err)
+				return
 			}
+			if status == http.StatusNoContent {
+				w.WriteHeader(status)
+				return
+			}
+			writeSCIM(w, status, payload)
 		}
 	}
 
-	decode := func(w http.ResponseWriter, r *http.Request, dst any) bool {
-		defer func() { _ = r.Body.Close() }()
+	decode := func(r *http.Request, dst any) error {
+		defer r.Body.Close()
 		raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 		if err != nil {
-			writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "failed to read body")
-			return false
+			return fmt.Errorf("%w: failed to read body", scim.ErrInvalidSyntax)
 		}
 		if int64(len(raw)) > maxBody {
-			writeSCIMError(w, http.StatusRequestEntityTooLarge, "tooMany", "request payload exceeds max size")
-			return false
+			return errBodyTooLarge
 		}
 		if len(bytes.TrimSpace(raw)) == 0 {
-			writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "empty request body")
-			return false
+			return fmt.Errorf("%w: empty request body", scim.ErrInvalidSyntax)
 		}
-		if err := json.Unmarshal(raw, dst); err != nil {
-			writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid JSON payload")
-			return false
+		if json.Unmarshal(raw, dst) != nil {
+			return fmt.Errorf("%w: invalid JSON payload", scim.ErrInvalidSyntax)
 		}
-		return true
+		return nil
 	}
 
-	mux.HandleFunc("GET "+base+"/ServiceProviderConfig", guard(false, func(w http.ResponseWriter, _ *http.Request) {
-		writeSCIM(w, http.StatusOK, opts.Service.ServiceProviderConfig())
+	mux.HandleFunc("GET "+base+"/ServiceProviderConfig", guard(false, func(_ *http.Request) (int, any, error) {
+		return http.StatusOK, opts.Service.ServiceProviderConfig(), nil
 	}))
-	mux.HandleFunc("GET "+base+"/ResourceTypes", guard(false, func(w http.ResponseWriter, _ *http.Request) {
-		writeSCIM(w, http.StatusOK, opts.Service.ResourceTypes())
+	mux.HandleFunc("GET "+base+"/ResourceTypes", guard(false, func(_ *http.Request) (int, any, error) {
+		return http.StatusOK, opts.Service.ResourceTypes(), nil
 	}))
-	mux.HandleFunc("GET "+base+"/Schemas", guard(false, func(w http.ResponseWriter, _ *http.Request) {
-		writeSCIM(w, http.StatusOK, opts.Service.Schemas())
+	mux.HandleFunc("GET "+base+"/Schemas", guard(false, func(_ *http.Request) (int, any, error) {
+		return http.StatusOK, opts.Service.Schemas(), nil
 	}))
 
-	mux.HandleFunc("GET "+base+"/Users", guard(false, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+base+"/Users", guard(false, func(r *http.Request) (int, any, error) {
 		start, count := parsePage(r)
 		resp, err := opts.Service.ListUsers(r.Context(), r.URL.Query().Get("filter"), start, count)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, resp)
+		return http.StatusOK, resp, err
 	}))
-	mux.HandleFunc("POST "+base+"/Users", guard(true, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+base+"/Users", guard(true, func(r *http.Request) (int, any, error) {
 		var req scim.UserResource
-		if !decode(w, r, &req) {
-			return
+		if err := decode(r, &req); err != nil {
+			return 0, nil, err
 		}
 		u, err := opts.Service.CreateUser(r.Context(), req)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusCreated, u)
+		return http.StatusCreated, u, err
 	}))
-	mux.HandleFunc("GET "+base+"/Users/{id}", guard(false, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+base+"/Users/{id}", guard(false, func(r *http.Request) (int, any, error) {
 		u, err := opts.Service.GetUser(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, u)
+		return http.StatusOK, u, err
 	}))
-	mux.HandleFunc("PUT "+base+"/Users/{id}", guard(true, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PUT "+base+"/Users/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		var req scim.UserResource
-		if !decode(w, r, &req) {
-			return
+		if err := decode(r, &req); err != nil {
+			return 0, nil, err
 		}
 		u, err := opts.Service.ReplaceUser(r.Context(), r.PathValue("id"), req)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, u)
+		return http.StatusOK, u, err
 	}))
-	mux.HandleFunc("PATCH "+base+"/Users/{id}", guard(true, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PATCH "+base+"/Users/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		var req scim.PatchOp
-		if !decode(w, r, &req) {
-			return
+		if err := decode(r, &req); err != nil {
+			return 0, nil, err
 		}
 		u, err := opts.Service.PatchUser(r.Context(), r.PathValue("id"), req.Operations)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, u)
+		return http.StatusOK, u, err
 	}))
-	mux.HandleFunc("DELETE "+base+"/Users/{id}", guard(true, func(w http.ResponseWriter, r *http.Request) {
-		if err := opts.Service.DeleteUser(r.Context(), r.PathValue("id")); err != nil {
-			writeErr(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+	mux.HandleFunc("DELETE "+base+"/Users/{id}", guard(true, func(r *http.Request) (int, any, error) {
+		return http.StatusNoContent, nil, opts.Service.DeleteUser(r.Context(), r.PathValue("id"))
 	}))
 
-	mux.HandleFunc("GET "+base+"/Groups", guard(false, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+base+"/Groups", guard(false, func(r *http.Request) (int, any, error) {
 		start, count := parsePage(r)
 		resp, err := opts.Service.ListGroups(r.Context(), r.URL.Query().Get("filter"), start, count)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, resp)
+		return http.StatusOK, resp, err
 	}))
-	mux.HandleFunc("POST "+base+"/Groups", guard(true, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+base+"/Groups", guard(true, func(r *http.Request) (int, any, error) {
 		var req scim.GroupResource
-		if !decode(w, r, &req) {
-			return
+		if err := decode(r, &req); err != nil {
+			return 0, nil, err
 		}
 		g, err := opts.Service.CreateGroup(r.Context(), req)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusCreated, g)
+		return http.StatusCreated, g, err
 	}))
-	mux.HandleFunc("GET "+base+"/Groups/{id}", guard(false, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+base+"/Groups/{id}", guard(false, func(r *http.Request) (int, any, error) {
 		g, err := opts.Service.GetGroup(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, g)
+		return http.StatusOK, g, err
 	}))
-	mux.HandleFunc("PUT "+base+"/Groups/{id}", guard(true, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PUT "+base+"/Groups/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		var req scim.GroupResource
-		if !decode(w, r, &req) {
-			return
+		if err := decode(r, &req); err != nil {
+			return 0, nil, err
 		}
 		g, err := opts.Service.ReplaceGroup(r.Context(), r.PathValue("id"), req)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, g)
+		return http.StatusOK, g, err
 	}))
-	mux.HandleFunc("PATCH "+base+"/Groups/{id}", guard(true, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PATCH "+base+"/Groups/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		var req scim.PatchOp
-		if !decode(w, r, &req) {
-			return
+		if err := decode(r, &req); err != nil {
+			return 0, nil, err
 		}
 		g, err := opts.Service.PatchGroup(r.Context(), r.PathValue("id"), req.Operations)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeSCIM(w, http.StatusOK, g)
+		return http.StatusOK, g, err
 	}))
-	mux.HandleFunc("DELETE "+base+"/Groups/{id}", guard(true, func(w http.ResponseWriter, r *http.Request) {
-		if err := opts.Service.DeleteGroup(r.Context(), r.PathValue("id")); err != nil {
-			writeErr(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+	mux.HandleFunc("DELETE "+base+"/Groups/{id}", guard(true, func(r *http.Request) (int, any, error) {
+		return http.StatusNoContent, nil, opts.Service.DeleteGroup(r.Context(), r.PathValue("id"))
 	}))
 
 	return transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(mux), nil
@@ -302,8 +260,12 @@ func writeSCIMError(w http.ResponseWriter, status int, scimType, detail string) 
 	})
 }
 
+var errBodyTooLarge = errors.New("request payload exceeds max size")
+
 func writeErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errBodyTooLarge):
+		writeSCIMError(w, http.StatusRequestEntityTooLarge, "tooMany", errBodyTooLarge.Error())
 	case errors.Is(err, scim.ErrInvalidFilter):
 		writeSCIMError(w, http.StatusBadRequest, "invalidFilter", err.Error())
 	case errors.Is(err, scim.ErrInvalidSyntax):

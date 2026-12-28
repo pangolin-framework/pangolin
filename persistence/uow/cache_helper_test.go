@@ -602,3 +602,37 @@ func TestCacheInvalidateAfterCommitNestedSavepoints(t *testing.T) {
 		t.Fatalf("custom WithEpochTTL read failed: %+v err=%v", got, err)
 	}
 }
+
+type deleteUnavailable struct{ kcache.Store }
+
+func (deleteUnavailable) DeleteMany(context.Context, ...kcache.Key) error {
+	return errors.New("delete unavailable")
+}
+
+func TestAuthCacheGuardRotationAndBypass(t *testing.T) {
+	ctx := t.Context()
+	mem, err := kcache.NewMemory(32, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := kcache.NewKey("auth", "tenant", "epoch", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var guard uow.AuthCacheGuard
+	if err := mem.Set(ctx, key, []byte("old"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	guard.Invalidate(ctx, deleteUnavailable{mem}, time.Minute, key)
+	if raw, hit, err := mem.Get(ctx, key); err != nil || !hit || string(raw) == "old" || len(raw) == 0 || guard.Bypass() {
+		t.Fatalf("epoch rotation: hit=%t err=%v bypass=%t", hit, err, guard.Bypass())
+	}
+	guard.Invalidate(ctx, mem, time.Minute, key)
+	if _, hit, err := mem.Get(ctx, key); err != nil || hit || guard.Bypass() {
+		t.Fatal("epoch deletion failed")
+	}
+	guard.Invalidate(ctx, failingCacheStore{errors.New("offline")}, time.Minute, key)
+	if !guard.Bypass() {
+		t.Fatal("reads should bypass failed cache")
+	}
+}

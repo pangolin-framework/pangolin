@@ -30,6 +30,9 @@ type spyKeyRepo struct {
 	failGet   atomic.Bool
 }
 
+func (s *spyKeyRepo) KeySnapshotCurrent(ctx context.Context, target scope.ScopeRef, id, hash string) (bool, error) {
+	return s.Store.(apikey.KeySnapshotValidator).KeySnapshotCurrent(ctx, target, id, hash)
+}
 func (s *spyKeyRepo) FindBySecretHash(ctx context.Context, h string) (apikey.APIKey, error) {
 	s.hashReads.Add(1)
 	return s.Store.FindBySecretHash(ctx, h)
@@ -50,7 +53,30 @@ func (s *spyKeyRepo) TouchLastUsed(ctx context.Context, target scope.ScopeRef, i
 	return s.Store.TouchLastUsed(ctx, target, id, at)
 }
 
+type failKeyDelete struct {
+	*kcache.Memory
+	fail bool
+}
+
+func (m *failKeyDelete) DeleteMany(ctx context.Context, keys ...kcache.Key) error {
+	if m.fail {
+		return errors.New("injected epoch deletion failure")
+	}
+	return m.Memory.DeleteMany(ctx, keys...)
+}
+
+func (m *failKeyDelete) Set(ctx context.Context, k kcache.Key, v []byte, ttl time.Duration) error {
+	if m.fail {
+		return errors.New("injected cache write failure")
+	}
+	return m.Memory.Set(ctx, k, v, ttl)
+}
+
 func TestAPIKeyCacheTouchThrottleAndRevoke(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) { testCacheRevoke(t, false) })
+	t.Run("write_outage", func(t *testing.T) { testCacheRevoke(t, true) })
+}
+func testCacheRevoke(t *testing.T, failWrites bool) {
 	ctx := t.Context()
 	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
 	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "apikey-cache.db"), MaxOpen: 2})
@@ -73,7 +99,8 @@ func TestAPIKeyCacheTouchThrottleAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	spy := &spyKeyRepo{Store: mem}
-	cacheStore, _ := kcache.NewMemory(64, clk)
+	memCache, _ := kcache.NewMemory(64, clk)
+	cacheStore := &failKeyDelete{Memory: memCache}
 
 	svc, err := apikey.NewService(apikey.Config{
 		Store:       spy,
@@ -132,17 +159,28 @@ func TestAPIKeyCacheTouchThrottleAndRevoke(t *testing.T) {
 	if _, err := svc.Verify(ctx, cred); err != nil {
 		t.Fatal(err)
 	}
+	cacheStore.fail = failWrites
 	spy.failGet.Store(true)
 	if err := svc.Revoke(admCtx, allowAuthz{}, issued.Key.ID); err != nil {
 		t.Fatal(err)
 	}
 	spy.failGet.Store(false)
+	cacheStore.fail = false
 	dbKey, err := mem.Get(admCtx, issued.Key.Scope, issued.Key.ID)
 	if err != nil || dbKey.RevokedAt == nil {
 		t.Fatalf("expected revoked in DB: key=%+v err=%v", dbKey, err)
 	}
 	if _, err := svc.Verify(ctx, cred); !errors.Is(err, secid.ErrUnauthenticated) {
 		t.Fatalf("revoked key must fail Verify immediately: %v", err)
+	}
+
+	// A second instance has no access to the writer's local bypass flag.
+	peer, err := apikey.NewService(apikey.Config{Store: mem, Clock: clk, DefaultMode: apikey.AuthorityModeIndependentService, Cache: cacheStore, CacheTTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Verify(ctx, cred); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Errorf("second service accepted revoked key: %v", err)
 	}
 
 	// Negative throttle disables throttling.

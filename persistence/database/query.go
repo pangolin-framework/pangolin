@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pangolin-framework/pangolin/domain"
 	"github.com/pangolin-framework/pangolin/persistence/datafilter"
@@ -230,6 +231,69 @@ func (w *WhereBuilder) LikeEscape(column, pattern, escape string) *WhereBuilder 
 	ph := w.nextPlaceholder()
 	w.clauses = append(w.clauses, colSQL+" LIKE "+ph+" ESCAPE '"+escSQL+"'")
 	w.args = append(w.args, pattern)
+	return w
+}
+
+// MatchLiteral appends a case-sensitive contains, startsWith or endsWith
+// condition. The literal is always bound as data, never as a LIKE pattern.
+func (w *WhereBuilder) MatchLiteral(column, method, literal string) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	col, err := w.col(column)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	if method != "contains" && method != "startsWith" && method != "endsWith" {
+		w.err = fmt.Errorf("%w: unsupported string predicate", ErrInvalidQuerySpec)
+		return w
+	}
+	ph := w.nextPlaceholder()
+	var clause string
+	switch w.dialect.Engine {
+	case EngineSQLite:
+		// BLOB operands preserve byte semantics even with NOCASE columns.
+		b := "CAST(" + col + " AS BLOB)"
+		arg := "CAST(" + ph + " AS BLOB)"
+		switch method {
+		case "contains":
+			clause = "instr(" + b + ", " + arg + ") > 0"
+		case "startsWith":
+			clause = "instr(" + b + ", " + arg + ") = 1"
+		case "endsWith":
+			if literal == "" {
+				return w.IsNotNull(column)
+			}
+			clause = fmt.Sprintf("substr(%s, -%d) = %s", b, len(literal), arg)
+		}
+	case EngineMySQL:
+		b := "CAST(" + col + " AS BINARY)"
+		arg := "CAST(" + ph + " AS BINARY)"
+		switch method {
+		case "contains":
+			clause = "LOCATE(" + arg + ", " + b + ") > 0"
+		case "startsWith":
+			clause = "LOCATE(" + arg + ", " + b + ") = 1"
+		case "endsWith":
+			clause = fmt.Sprintf("RIGHT(%s, %d) = %s", b, len(literal), arg)
+		}
+	case EnginePostgres:
+		b := col + ` COLLATE "C"`
+		switch method {
+		case "contains":
+			clause = "strpos(" + b + ", " + ph + ") > 0"
+		case "startsWith":
+			clause = "starts_with(" + b + ", " + ph + ")"
+		case "endsWith":
+			clause = fmt.Sprintf("right(%s, %d) = %s", b, utf8.RuneCountInString(literal), ph)
+		}
+	default:
+		w.err = ErrInvalidQuerySpec
+		return w
+	}
+	w.clauses = append(w.clauses, clause)
+	w.args = append(w.args, literal)
 	return w
 }
 

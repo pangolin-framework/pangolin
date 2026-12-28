@@ -360,7 +360,7 @@ func (s *Service) EvaluateDynamic(ctx context.Context, name string, inputJSON js
 			Undetermined: &UndeterminedReason{Code: CodeModelNotFound, Message: "unregistered decision " + name},
 		}
 	}
-	redIn, _ := RedactJSON(inputJSON, append(append([]string(nil), decl.SensitiveFields...), opt.SensitiveFields...))
+	redIn := redactDeclared(inputJSON, decl.inputType, append(append([]string(nil), decl.SensitiveFields...), opt.SensitiveFields...))
 	return s.evalInternal(ctx, name, decl, inputJSON, redIn, opt)
 }
 
@@ -612,7 +612,7 @@ func (s *Service) finishAndLog(ctx context.Context, decl Declaration, opt EvalOp
 		return res
 	}
 	sens := append(append([]string(nil), decl.SensitiveFields...), opt.SensitiveFields...)
-	redOut, _ := RedactJSON(res.ValueJSON, sens)
+	redOut := redactDeclared(res.ValueJSON, decl.outputType, sens)
 	rec := DecisionLogRecord{
 		DecisionID:       res.DecisionID,
 		ParentDecisionID: res.ParentDecisionID,

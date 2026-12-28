@@ -249,7 +249,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if dialect.Engine == dbport.EnginePostgres {
 		mods = append(mods, migration.ModuleMigrations{Module: "scopecatalog", DependsOn: []string{"scope"}, Directory: "scopecatalog"})
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4970005, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4970006, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -1007,6 +1007,28 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	if _, err := idSvc.SessionVerifier().Verify(ctx, secid.Credential{Kind: secid.SessionKind, Value: idTok1.SessionToken}); err != nil {
 		t.Fatalf("[%s] identity SessionVerifier: %v", h.Name, err)
+	}
+	if err := idStore.ValidateAuthSnapshot(ctx, tenantID, idAcc.ID, idTok1.SessionID, idAcc.Revision); err != nil {
+		t.Fatalf("[%s] validate active session: %v", h.Name, err)
+	}
+	if verified, err := idSvc.WebAuthnSessionVerified(ctx, tenantID, idAcc.ID, idTok1.SessionID); err != nil || verified {
+		t.Fatalf("password login has WebAuthn assurance: %v %v", verified, err)
+	}
+	passkey, err := idSvc.IssueTokensForPasskeyLogin(ctx, tenantID, idAcc.ID, []string{secid.MethodWebAuthn, "uv"}, true, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified, err := idSvc.WebAuthnSessionVerified(ctx, tenantID, idAcc.ID, passkey.SessionID); err != nil || !verified {
+		t.Fatalf("WebAuthn evidence missing: %v %v", verified, err)
+	}
+	if err := idSvc.RevokeSession(ctx, tenantID, idAcc.ID, passkey.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if verified, err := idSvc.WebAuthnSessionVerified(ctx, tenantID, idAcc.ID, passkey.SessionID); err != nil || verified {
+		t.Fatalf("revoked session has WebAuthn assurance: %v %v", verified, err)
+	}
+	if err := idStore.ValidateAuthSnapshot(ctx, tenantID, idAcc.ID, passkey.SessionID, idAcc.Revision); !errors.Is(err, modid.ErrSessionRevoked) {
+		t.Fatalf("[%s] validate revoked session: %v", h.Name, err)
 	}
 	idTok2, err := idSvc.Refresh(ctx, idTok1.RefreshToken, "127.0.0.1")
 	if err != nil || idTok2.RefreshToken == idTok1.RefreshToken {
@@ -2753,6 +2775,35 @@ func testV012ModulesPortability(
 		t.Fatalf("[%s] decisions.ListLogs = (%+v, %v)", h.Name, logs, err)
 	}
 
+	// Literal matches must ignore the database default collation.
+	for _, expr := range []string{`name.startsWith("A")`, `name.startsWith("a")`, `name.contains("LIC")`, `name.contains("li")`, `name.endsWith("CE")`, `name.endsWith("ce")`, `name.endsWith("")`, `name.contains("%")`, `name.endsWith("界")`} {
+		prog, err := cel.Compile(expr, cel.CompileOptions{Env: cel.NewTypeEnv().Declare("name", cel.TypeString)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pred, err := cel.CompilePredicateSQL(prog, cel.ColumnMap{"name": {Column: "name", Type: cel.TypeString}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clause, args, err := pred.ToSQL(dialect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"alice", "a%界"} {
+			want, err := prog.Eval(aliceCtx, map[string]any{"name": v})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := "SELECT " + clause + " FROM (SELECT " + dialect.Placeholder(len(args)+1) + " AS name) AS input_row"
+			var got bool
+			if err := h.AdminDB.QueryRowContext(aliceCtx, q, append(args, v)...).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("%s %q: SQL %v, CEL %v", expr, v, got, want)
+			}
+		}
+	}
 	// 2. decisions/cel/database (4970002)
 	celStore, err := celdb.NewStore(h.AuthorityDB, dialect)
 	if err != nil {

@@ -21,3 +21,5 @@ Engine-neutral enterprise decision evaluation layer with strict three-state sema
 ```sh
 go test -race -count=1 ./modules/decisions/...
 ```
+
+For declarations built with `Define`, log redaction uses the declared Go types for inputs and outputs, including batches and dynamic evaluation. Sensitive tags are masked and byte slices become digests. A failed typed decode logs a digest of the payload.

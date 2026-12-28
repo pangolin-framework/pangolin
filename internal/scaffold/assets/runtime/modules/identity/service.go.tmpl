@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -116,10 +118,11 @@ type AuthTokens struct {
 // Service implements account lifecycle, login, session & refresh rotation,
 // instant suspension, TOTP 2FA, approval queue, impersonation, and security events.
 type Service struct {
-	mfa       MFAProvider
-	cfg       StoreConfig
-	jwt       *authn.KeyRingJWT
-	dummyHash string
+	cacheGuard uow.AuthCacheGuard
+	mfa        MFAProvider
+	cfg        StoreConfig
+	jwt        *authn.KeyRingJWT
+	dummyHash  string
 }
 
 type sessionRevisionAdvancer interface {
@@ -327,7 +330,7 @@ func (s *Service) uniquenessScope(tenantID string) string {
 // checkTokenAccountStatus runs on every verified Access JWT so account suspension,
 // password changes, actor suspension, and session revocations take effect immediately.
 func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.TokenClaims) error {
-	acc, err := s.getAccountCached(ctx, claims.TenantID, claims.Subject)
+	acc, err := s.getAccountCached(ctx, claims.TenantID, claims.Subject, claims.SessionID)
 	if err != nil || acc.State != StateActive {
 		return ErrAccountSuspended
 	}
@@ -338,7 +341,7 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 			return ErrAccountSuspended
 		}
 		if claims.Actor.Kind == secid.PrincipalUser {
-			actorAcc, err := s.getAccountCached(ctx, claims.TenantID, claims.Actor.ID)
+			actorAcc, err := s.getAccountCached(ctx, claims.TenantID, claims.Actor.ID, "")
 			if err != nil || actorAcc.State != StateActive {
 				return ErrAccountSuspended
 			}
@@ -435,7 +438,7 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	}
 	now := s.now()
 	tokenHash := hashOpaqueToken(sessionToken)
-	sess, err := s.getSessionByHashCached(ctx, tokenHash)
+	sess, cached, err := s.getSessionByHashCached(ctx, tokenHash)
 	if err != nil || sess.Revoked || sess.TenantID == "" || sess.AccountID == "" || !sess.ExpiresAt.After(now) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
@@ -446,7 +449,14 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 	if s.isSessionIdleExpired(sess, now, idleTimeout) {
 		return Session{}, Account{}, ErrSessionRevoked
 	}
-	acc, err := s.getAccountCached(ctx, sess.TenantID, sess.AccountID)
+	var cachedSessionID string
+	if cached {
+		cachedSessionID = sess.ID
+	}
+	acc, err := s.getAccountCached(ctx, sess.TenantID, sess.AccountID, cachedSessionID)
+	if errors.Is(err, ErrSessionRevoked) {
+		return Session{}, Account{}, ErrSessionRevoked
+	}
 	if err != nil || acc.State != StateActive || acc.ID != sess.AccountID || acc.TenantID != sess.TenantID {
 		return Session{}, Account{}, ErrAccountSuspended
 	}
@@ -677,17 +687,18 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		return AuthTokens{}, err
 	}
 	sess := Session{
-		ID:              sessID,
-		AccountID:       acc.ID,
-		TenantID:        acc.TenantID,
-		AccountRevision: acc.Revision,
-		TokenHash:       hashOpaqueToken(sessToken),
-		ClientIP:        clientIP,
-		UserAgent:       userAgent,
-		MFAVerified:     mfaVerified,
-		ExpiresAt:       now.Add(ttl.SessionTTL),
-		CreatedAt:       now,
-		LastSeenAt:      now,
+		ID:               sessID,
+		AccountID:        acc.ID,
+		TenantID:         acc.TenantID,
+		AccountRevision:  acc.Revision,
+		TokenHash:        hashOpaqueToken(sessToken),
+		ClientIP:         clientIP,
+		UserAgent:        userAgent,
+		MFAVerified:      mfaVerified,
+		WebAuthnVerified: mfaVerified && slices.Contains(amr, secid.MethodWebAuthn),
+		ExpiresAt:        now.Add(ttl.SessionTTL),
+		CreatedAt:        now,
+		LastSeenAt:       now,
 	}
 	familyID, err := generateID("fam")
 	if err != nil {
@@ -1178,7 +1189,7 @@ func (s *Service) CheckAccountActive(ctx context.Context, tenantID, accountID st
 	if tenantID == "" || strings.TrimSpace(tenantID) != tenantID || accountID == "" || strings.TrimSpace(accountID) != accountID {
 		return errors.Join(scope.ErrDenied, ErrInvalid)
 	}
-	acc, err := s.getAccountCached(ctx, tenantID, accountID)
+	acc, err := s.getAccountCached(ctx, tenantID, accountID, "")
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return errors.Join(scope.ErrDenied, err)
@@ -1196,6 +1207,37 @@ func (s *Service) CheckAccountActive(ctx context.Context, tenantID, accountID st
 	default:
 		return errors.Join(scope.ErrDenied, ErrAccountSuspended)
 	}
+}
+
+// WebAuthnSessionVerified checks the persisted authentication method and
+// current account/session state without touching idle time or trusting cache.
+func (s *Service) WebAuthnSessionVerified(ctx context.Context, tenantID, accountID, sessionID string) (bool, error) {
+	if ctx == nil || tenantID == "" || accountID == "" || sessionID == "" {
+		return false, ErrInvalid
+	}
+	sess, err := s.cfg.Store.GetSession(ctx, tenantID, sessionID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	now := s.now()
+	if sess.ID != sessionID || sess.TenantID != tenantID || sess.AccountID != accountID || sess.Revoked || !sess.MFAVerified || !sess.WebAuthnVerified || !sess.ExpiresAt.After(now) {
+		return false, nil
+	}
+	idle, err := s.effectiveIdleTimeout(ctx, tenantID)
+	if err != nil || s.isSessionIdleExpired(sess, now, idle) {
+		return false, err
+	}
+	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return acc.TenantID == tenantID && acc.ID == accountID && acc.State == StateActive && acc.Revision == sess.AccountRevision, nil
 }
 
 // ListSessions lists sessions owned by accountID in tenantID.
@@ -1463,8 +1505,8 @@ func (s *Service) SuspendAccountSystem(ctx context.Context, tenantID, accountID,
 		if err != nil {
 			return Account{}, err
 		}
-		s.invalidateAccount(ctx, tenantID, accountID)
 	}
+	s.invalidateAccount(ctx, tenantID, accountID)
 	if err := s.cfg.Store.RevokeAllAccountSessions(ctx, tenantID, accountID); err != nil {
 		return Account{}, err
 	}
@@ -1474,7 +1516,9 @@ func (s *Service) SuspendAccountSystem(ctx context.Context, tenantID, accountID,
 	}
 	s.recordEvent(ctx, tenantID, accountID, "account.suspended", "", reason)
 	if s.cfg.OnSessionRevoked != nil {
-		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
+		if err := uow.AfterCommit(ctx, func(c context.Context) error { s.cfg.OnSessionRevoked(c, tenantID, accountID, ""); return nil }); err != nil {
+			return Account{}, err
+		}
 	}
 	return updated, nil
 }

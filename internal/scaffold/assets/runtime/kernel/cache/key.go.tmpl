@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -111,6 +112,9 @@ func Encode(prefix string, k Key) (string, error) {
 	}
 	var body string
 	if k.host {
+		if k.Partition != hostPartition {
+			return "", ErrInvalid
+		}
 		body = escapeSegment(k.Namespace) + ":h:" + escapeSegment(k.Kind) + ":" + k.ID
 	} else {
 		body = escapeSegment(k.Namespace) + ":t:" + escapeSegment(k.Partition) + ":" + escapeSegment(k.Kind) + ":" + k.ID
@@ -119,4 +123,38 @@ func Encode(prefix string, k Key) (string, error) {
 		return escapeSegment(prefix) + ":" + body, nil
 	}
 	return body, nil
+}
+
+// MarshalJSON preserves the distinction between host-global and tenant keys.
+func (k Key) MarshalJSON() ([]byte, error) {
+	if _, err := Encode("", k); err != nil {
+		return nil, err
+	}
+	type fields Key
+	return json.Marshal(struct {
+		fields
+		Host bool
+	}{fields(k), k.host})
+}
+
+// UnmarshalJSON rejects ambiguous legacy "host" partitions.
+func (k *Key) UnmarshalJSON(data []byte) error {
+	type fields Key
+	var wire struct {
+		fields
+		Host *bool
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	next := Key(wire.fields)
+	if wire.Host == nil && next.Partition == hostPartition {
+		return ErrInvalid
+	}
+	next.host = wire.Host != nil && *wire.Host
+	if _, err := Encode("", next); err != nil {
+		return err
+	}
+	*k = next
+	return nil
 }

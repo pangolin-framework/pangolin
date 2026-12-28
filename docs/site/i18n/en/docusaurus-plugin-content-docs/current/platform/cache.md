@@ -118,3 +118,5 @@ Login challenges, device registrations, replay nonces, and window counters share
 - **[Distributed Locks (`platform/lock`)](distributed-locks-and-redis.md)**: Learn `Locker`, `Lease`, fencing tokens, and PostgreSQL advisory locks.
 - **[Redis Adapter](redis-adapter.md)**: Switch `Cache`, `EphemeralStore`, `Locker`, rate limiting, and login throttling to the shared Redis Lua backend.
 - **[Persistent Background Jobs](jobs.md)**: Learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.
+
+Identity and API key cache hits require a live store check. Wrappers that omit `AuthSnapshotValidator` or `KeySnapshotValidator` cause direct store reads. If both epoch deletion and replacement fail, the instance bypasses the cache for its lifetime. JSON keys include `Host`. Rebuild legacy keys with the ambiguous `host` partition from their original scope.

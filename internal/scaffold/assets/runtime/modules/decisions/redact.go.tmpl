@@ -85,7 +85,30 @@ func RedactValue(v any, extraSensitive []string) (any, error) {
 	return redactReflect(reflect.ValueOf(v), sens), nil
 }
 
-// RedactJSON masks sensitive keys and base64-encoded binary fields inside raw
+// Recover the declared type before logging provider JSON. If decoding fails,
+// persist only a digest so malformed values cannot bypass tag-based redaction.
+func redactDeclared(raw json.RawMessage, t reflect.Type, fields []string) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	if t == nil {
+		b, _ := RedactJSON(raw, fields)
+		return b
+	}
+	v := reflect.New(t)
+	if json.Unmarshal(raw, v.Interface()) == nil {
+		cleaned, err := RedactValue(v.Elem().Interface(), fields)
+		if err == nil {
+			if b, err := json.Marshal(cleaned); err == nil {
+				return b
+			}
+		}
+	}
+	b, _ := json.Marshal(digestBytes(raw))
+	return b
+}
+
+// RedactJSON masks sensitive keys inside raw
 // JSON bytes. If raw is empty it returns nil. If raw is malformed JSON it
 // returns a redaction digest object so raw secrets are never persisted.
 func RedactJSON(raw []byte, extraSensitive []string) ([]byte, error) {

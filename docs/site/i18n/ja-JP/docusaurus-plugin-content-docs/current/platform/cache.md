@@ -118,3 +118,5 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 - **[分散ロック（platform/lock）](distributed-locks-and-redis.md)**：`Locker`・`Lease`・Fencing Token・PostgreSQL Advisory Lock の実装を学びます。
 - **[Redis アダプタ](redis-adapter.md)**：`Cache`・`EphemeralStore`・`Locker`・レート制限・ログインスロットリングを共有 Redis Lua バックエンドへ切り替えます。
 - **[永続化バックグラウンドジョブ（Jobs）](jobs.md)**：時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びます。
+
+Identity と API キーはキャッシュがヒットしても Store で有効性を確認します。ラッパーが `AuthSnapshotValidator` または `KeySnapshotValidator` を転送しない場合、Store を直接参照します。バージョンキーの削除と更新が両方失敗した場合、そのインスタンスはキャッシュの利用を停止します。JSON のキーには `Host` が含まれます。旧形式で区別できない `host` のキーは元のスコープから再作成してください。

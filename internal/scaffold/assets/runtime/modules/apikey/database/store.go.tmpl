@@ -554,3 +554,20 @@ var (
 	_ apikey.Store          = (*Store)(nil)
 	_ apikey.CreatorRevoker = (*Store)(nil)
 )
+
+// KeySnapshotCurrent checks the live secret generation and revocation state
+// without loading the entire key or its permission set.
+func (s *Store) KeySnapshotCurrent(ctx context.Context, target scope.ScopeRef, id, hash string) (bool, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return false, err
+	}
+	p := s.Dialect.Effective().Placeholder
+	q := fmt.Sprintf("SELECT 1 FROM %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND secret_hash = %s AND revoked_at IS NULL", s.table(), p(1), p(2), p(3), p(4), p(5))
+	var one int
+	err = exec.queryRow(ctx, q, target.TenantID, target.Kind, target.ID, id, hash).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}

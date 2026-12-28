@@ -13,3 +13,5 @@ Pure Go standard-library statically-typed CEL subset engine (zero ANTLR/Protobuf
 ```sh
 go test -count=1 ./modules/decisions/cel/...
 ```
+
+SQL translation of `contains`, `startsWith` and `endsWith` uses case-sensitive literal matching across PostgreSQL, MySQL and SQLite. Wildcard characters in the operand are literal.

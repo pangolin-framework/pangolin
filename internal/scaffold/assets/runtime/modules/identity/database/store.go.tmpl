@@ -644,17 +644,17 @@ func (s *Store) ConsumeRecoveryCode(ctx context.Context, tenantID, accountID, co
 	return n == 1, err
 }
 
-const sessionCols = "id, account_id, tenant_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, expires_at, created_at, last_seen_at"
+const sessionCols = "id, account_id, tenant_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, webauthn_verified, expires_at, created_at, last_seen_at"
 
 func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error) {
 	var (
 		sess                        modid.Session
-		revRaw, mfaRaw              any
+		revRaw, mfaRaw, webAuthnRaw any
 		expRaw, createdRaw, seenRaw any
 	)
 	if err := scanner.Scan(
 		&sess.ID, &sess.AccountID, &sess.TenantID, &sess.AccountRevision, &sess.TokenHash,
-		&sess.ClientIP, &sess.UserAgent, &revRaw, &mfaRaw, &expRaw, &createdRaw, &seenRaw,
+		&sess.ClientIP, &sess.UserAgent, &revRaw, &mfaRaw, &webAuthnRaw, &expRaw, &createdRaw, &seenRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return modid.Session{}, modid.ErrNotFound
@@ -683,6 +683,10 @@ func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error)
 	}
 	sess.Revoked = rev
 	sess.MFAVerified = mfa
+	sess.WebAuthnVerified, err = dbport.ParseBool(webAuthnRaw)
+	if err != nil {
+		return modid.Session{}, err
+	}
 	sess.ExpiresAt = exp
 	sess.CreatedAt = created
 	sess.LastSeenAt = seen
@@ -744,12 +748,12 @@ func (s *Store) insertSession(ctx context.Context, exec queryExec, sess modid.Se
 		accRev = 1
 	}
 	q := fmt.Sprintf(
-		"INSERT INTO %s(id, tenant_id, account_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, expires_at, created_at, last_seen_at) VALUES(%s)",
-		s.sessionsTable(), d.Placeholders(1, 12),
+		"INSERT INTO %s(id, tenant_id, account_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, webauthn_verified, expires_at, created_at, last_seen_at) VALUES(%s)",
+		s.sessionsTable(), d.Placeholders(1, 13),
 	)
 	n, err := exec.exec(ctx, q,
 		sess.ID, sess.TenantID, sess.AccountID, accRev, sess.TokenHash,
-		sess.ClientIP, sess.UserAgent, boolParam(d, sess.Revoked), boolParam(d, sess.MFAVerified),
+		sess.ClientIP, sess.UserAgent, boolParam(d, sess.Revoked), boolParam(d, sess.MFAVerified), boolParam(d, sess.WebAuthnVerified),
 		dbport.TimestampParam(d, sess.ExpiresAt),
 		dbport.TimestampParam(d, sess.CreatedAt),
 		dbport.TimestampParam(d, sess.LastSeenAt),
@@ -1344,3 +1348,25 @@ func (s *Store) ListSecurityEvents(ctx context.Context, tenantID, accountID stri
 }
 
 var _ modid.Store = (*Store)(nil)
+
+// ValidateAuthSnapshot checks account revision and optional session liveness
+// in one statement on the same executor as other authentication reads.
+func (s *Store) ValidateAuthSnapshot(ctx context.Context, tenantID, accountID, sessionID string, revision int64) error {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return err
+	}
+	p := s.Dialect.Effective().Placeholder
+	q := fmt.Sprintf("SELECT 1 FROM %s a WHERE a.tenant_id = %s AND a.id = %s AND a.state = %s AND a.revision = %s", s.accountsTable(), p(1), p(2), p(3), p(4))
+	args := []any{tenantID, accountID, string(modid.StateActive), revision}
+	if sessionID != "" {
+		q += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM %s s WHERE s.tenant_id = a.tenant_id AND s.account_id = a.id AND s.id = %s AND s.revoked = %s)", s.sessionsTable(), p(5), p(6))
+		args = append(args, sessionID, boolParam(s.Dialect, false))
+	}
+	var one int
+	err = exec.queryRow(ctx, q, args...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return modid.ErrSessionRevoked
+	}
+	return err
+}

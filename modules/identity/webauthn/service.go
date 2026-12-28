@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
@@ -423,8 +425,23 @@ func (s *Service) verifyAssertion(ctx context.Context, tenantID, expectAccount, 
 	// legitimately report signCount = 0 on every assertion. Only flag a clone
 	// when at least one count is non-zero and the counter did not strictly advance.
 	if (cred.SignCount > 0 || ad.SignCount > 0) && ad.SignCount <= cred.SignCount {
-		_ = s.cfg.Store.FreezeCredential(ctx, tenantID, cred.ID, "clone_detected", now)
-		_ = s.recordAudit(ctx, "webauthn.clone_detected", cred.ID, "frozen")
+		// Authentication failure rolls back its UOW. Persist the security
+		// response only after the root releases its connection (also on SQLite).
+		freeze := func(c context.Context) error {
+			if err := s.cfg.Store.FreezeCredential(c, tenantID, cred.ID, "clone_detected", now); err != nil {
+				return err
+			}
+			return s.recordAudit(c, "webauthn.clone_detected", cred.ID, "frozen")
+		}
+		var freezeErr error
+		if _, ok := uow.Current(ctx); ok {
+			freezeErr = uow.WriteAfterRootDisposed(ctx, freeze)
+		} else {
+			freezeErr = freeze(ctx)
+		}
+		if freezeErr != nil {
+			return VerifyResult{}, errors.Join(ErrCloneDetected, freezeErr)
+		}
 		return VerifyResult{}, ErrCloneDetected
 	}
 	if err := s.cfg.Store.UpdateCredentialUsage(ctx, tenantID, cred.ID, cred.SignCount, ad.SignCount, ad.Flags.BackupState(), now); err != nil {
@@ -565,11 +582,15 @@ func NewACRProvider(svc *Service) *ACRProvider { return &ACRProvider{svc: svc} }
 // SupportedACRs reports supported Authentication Context Class References.
 func (a *ACRProvider) SupportedACRs(_ string) []string { return []string{ACRLevelAAL3} }
 
-// ResolveACR returns ACRLevelAAL3 when mfaVerified is true and subject holds
-// at least one non-frozen WebAuthn credential in tenant.
-func (a *ACRProvider) ResolveACR(ctx context.Context, tenant, subject, _ string, mfaVerified bool) (string, error) {
-	if a == nil || a.svc == nil || !mfaVerified || tenant == "" || subject == "" {
+// ResolveACR returns ACRLevelAAL3 only for a live WebAuthn-verified session
+// whose account still holds an active credential.
+func (a *ACRProvider) ResolveACR(ctx context.Context, tenant, subject, sessionID string, mfaVerified bool) (string, error) {
+	if a == nil || a.svc == nil || a.svc.cfg.Identity == nil || sessionID == "" || !mfaVerified || tenant == "" || subject == "" {
 		return "", nil
+	}
+	verified, err := a.svc.cfg.Identity.WebAuthnSessionVerified(ctx, tenant, subject, sessionID)
+	if err != nil || !verified {
+		return "", err
 	}
 	creds, err := a.svc.ListCredentials(ctx, tenant, subject)
 	if err != nil {

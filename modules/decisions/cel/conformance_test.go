@@ -175,6 +175,10 @@ func TestCELPredicateSQLEquivalenceWithNullAndLikeEscape(t *testing.T) {
 		"age":  {Column: "age", Nullable: false},
 	}
 	exprs := []string{
+		`name != null && name.startsWith("A")`,
+		`name != null && name.contains("LIC")`,
+		`name != null && name.endsWith("CE")`,
+		`name != null && name.endsWith("")`,
 		`tier != "VIP"`,
 		`!(tier == "VIP")`,
 		`tier == null`,
