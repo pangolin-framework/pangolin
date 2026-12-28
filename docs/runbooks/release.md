@@ -54,29 +54,40 @@ host-run 步驟（僅在 runner 無工具且無 Docker 時）：
 - 演練只建立自己的資源：唯一資料庫（測試 cleanup 刪除，含失敗路徑）、一個 JetStream stream（測試刪除）、clean-source 匯出與建置快取（演練刪除）。不操作其他 project、不碰既有資料、不做全域 prune。
 - dirty 工作樹可跑除錯，但報告標記 `development-only`；只有乾淨 commit 的演練證據可進入 release gate 的 Verified 判定。
 
-## 嚴格兩段式遠端發布流程（Pre-Push 硬鎖）
+## 嚴格兩段式雙線遠端發布流程（Pre-Push 硬鎖）
 
-為防止遠端 CI 未過前誤推 tag、防止 GitHub Actions 單次推送超過 3 個 tag 靜默略過 `release.yml`，以及保護 Go Module Checksum Database（`sum.golang.org`）不可變性，`.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）強制執行四條硬鎖：
+為防止遠端 CI 未過前誤推 tag、防止 `develop` 繞過 `rc` 直衝 `main`、防止 GitHub Actions 單次推送超過 3 個 tag 靜默略過 `release.yml`，以及保護 Go Module Checksum Database（`sum.golang.org`）不可變性，`.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）強制執行四類硬鎖（遠端配合 [deploy/rulesets/](../../deploy/rulesets/README.md) 鎖死不可逆刪改）：
 
-1. **禁止刪除或移動任何已發布的 `v*` / `<submod>/v*` 遠端 tag**（修正已發布版本一律改發下一個 patch 版並在根模組與全部子模組 `go.mod` 宣告 `retract`）。
-2. **禁止同一次 `git push` 同時推送 `main` 與任何 release tag**。
-3. **推送任何 release tag 前，其指向的 commit 必須已存在於遠端 `origin/main`**。
-4. **禁止將根 tag `vX.Y.Z` 與超過 3 個 tag 合併於同一次 push**。
+1. **禁止刪除或移動任何已發布的 `v*` / `<submod>/v*` 遠端 tag**（含 `-rc.N`；修正已發布版本一律改發下一版號並在根模組與全部子模組 `go.mod` 宣告 `retract`）。
+2. **禁止同一次 `git push` 同時推送 `main`／`rc` 與任何 release tag**。
+3. **強制 `develop → rc → main` 流向與雙線 tag 歸屬**：
+   - `rc` 禁止推送 `-dev` 版本；`-rc.N` tag 必須指向遠端 `origin/rc` 上的 commit。
+   - `main` 僅收 `VERSION` 為正式版 `X.Y.Z`、tree 與第二父節點完全一致之 `--no-ff` merge commit，且第二父節點必須來自遠端 `origin/rc`（已切為同版號）或 `origin/hotfix/vX.Y.Z`（且不得夾帶領先 `origin/main` 的 `origin/develop` commit）；正式 tag 必須指向遠端 `origin/main` 上的 commit。
+   - 禁止推送 `-dev` 或非 `vX.Y.Z` / `vX.Y.Z-rc.N` 格式之 release tag。
+4. **禁止將根 tag 與超過 3 個 tag 合併於同一次 push**，並於推送根 tag 前驗證子模組 tag 齊全度、精確 `VERSION`／子模組 `go.mod` 一致性與真實 `go get`（含 `-rc.N` 逐子模組隔離驗證）。
 
-標準發布順序：
+標準雙線發布順序（`hotfix/vX.Y.0-rc.N` 與 `hotfix/vX.Y.Z` 皆須**先推遠端分支跑綠 CI** 再分別 `--no-ff` 合回 `rc` 或 `main`）：
 
 ```powershell
-# Stage 1：僅推送 main（確認遠端 ci.yml 與 docs.yml 全綠）
+# RC Stage 1：將 develop 合入 rc 並切版 X.Y.0-rc.N 後僅推送 rc（確認 ci.yml 與 docs.yml 全綠）
+git push origin rc
+
+# RC Stage 2a / 2b：先推全部子模組 -rc.N tag，再單獨推根模組 vX.Y.0-rc.N（建 Pre-release，不覆蓋 Pages）
+$submods = python scripts/check_release_versions.py --list-submodules --plain
+$rctags = $submods | ForEach-Object { "$_/vX.Y.0-rc.N" }
+git push origin $rctags
+git push origin vX.Y.0-rc.N
+
+# Stable Stage 1：先在 rc 切正為 X.Y.0 並跑綠 CI，再 --no-ff 合進 main 並僅推送 main（確認全綠）
 git push origin main
 
-# Stage 2a：先推送全部動態掃描的可發布 Go 子模組 tag（不觸發 release.yml）
-$submods = python scripts/check_release_versions.py --list-submodules --plain
+# Stable Stage 2a / 2b：先推全部子模組正式 tag，再單獨推根模組 vX.Y.Z（建 Release 並部署 Pages）
 $subtags = $submods | ForEach-Object { "$_/vX.Y.Z" }
 git push origin $subtags
-
-# Stage 2b：最後單獨推送根模組 tag（單一 tag 穩定觸發 release.yml 並通過 --verify-tags --remote origin）
 git push origin vX.Y.Z
 ```
+
+正式版發布完成後將 `rc` fast-forward 對齊 `main`，再將 `main` 同步回 `develop`；線上 `hotfix/vX.Y.Z` 發布完成後依序回流 `main` → `rc` → `develop`。
 
 ## 正式發版後版本推進（Post-Release）
 

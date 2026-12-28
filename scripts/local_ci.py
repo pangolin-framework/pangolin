@@ -3,10 +3,11 @@
 Pre-push hook (.githooks/pre-push -> --check-prepush) runs in < 2 seconds and
 enforces release safety WITHOUT requiring slow local Docker/CI runs:
   1. Never delete or move/overwrite any existing remote release tag (sum.golang.org immutability).
-  2. Never push `main` and release tags in the same push (strict two-stage release).
-  3. Require release tag commits to already exist on remote `origin/main` (Stage 1 CI green first).
+  2. Never push `main`/`rc` and release tags in the same push (strict two-stage release).
+  3. Enforce `develop -> rc -> main` branch flow and dual-track tag ancestry
+     (stable `vX.Y.Z` on `origin/main`, RC `vX.Y.Z-rc.N` on `origin/rc`; block `-dev` tags).
   4. Never push >3 tags together with a root release tag (GitHub Actions 3-tag trigger limit).
-  5. Verify dynamic Go multi-module tag completeness and static version/go.mod consistency.
+  5. Verify dynamic Go multi-module tag completeness and exact static version/go.mod consistency.
 
 Heavy Linux -race / 3-DB / E2E / SignalR / Drills / Docs verification runs in
 GitHub Actions Stage 1 (`ci.yml` + `docs.yml`). Developers may still invoke this
@@ -146,7 +147,7 @@ def _git_tree_sha(rev: str = "HEAD", root: Path = ROOT) -> str | None:
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=os.environ.copy(),
+        env=check_release_versions._git_subprocess_env(),
     )
     if probe.returncode == 0:
         out = probe.stdout.strip()
@@ -793,16 +794,26 @@ def _classify_release_tag(remote_ref: str) -> tuple[str, bool, bool]:
     return tag_name, is_root, is_sub
 
 
+def _release_tag_kind(tag_name: str) -> tuple[str, str]:
+    ver_tag = tag_name.rsplit("/", 1)[-1]
+    return ver_tag, check_release_versions.classify_version(ver_tag)
+
+
 def _check_tag_static_version(tag_name: str, target_commit: str, root: Path) -> list[str]:
     """Fast (< 1s) static version check at target_commit before publishing a release tag."""
-    base_tag = tag_name.rsplit("/", 1)[-1].split("-", 1)[0]
+    ver_tag, tag_kind = _release_tag_kind(tag_name)
+    if tag_kind not in ("stable", "rc"):
+        return [
+            f"release tag {tag_name!r} uses unsupported version {ver_tag!r} ({tag_kind}); "
+            "only stable (vX.Y.Z) and RC (vX.Y.Z-rc.N) tags may be pushed."
+        ]
     tracked = set(check_release_versions.tracked_files(root=root, rev=target_commit))
     errors: list[str] = []
     if "VERSION" in tracked:
         version_text = check_release_versions._read_repo_file("VERSION", root=root, rev=target_commit).strip()
-        if f"v{version_text.split('-', 1)[0]}" != base_tag:
+        if f"v{version_text}" != ver_tag:
             errors.append(
-                f"release tag {tag_name!r} (base {base_tag}) does not match VERSION ({version_text!r}) at {target_commit[:7]}"
+                f"release tag {tag_name!r} ({ver_tag}) does not match VERSION ({version_text!r}) at {target_commit[:7]}"
             )
         violations, _, _, _, _ = check_release_versions.check_version_consistency(
             root=root,
@@ -811,8 +822,128 @@ def _check_tag_static_version(tag_name: str, target_commit: str, root: Path) -> 
         )
         errors.extend(violations)
     elif "go.mod" in tracked:
-        errors.extend(check_release_versions.check_submodule_go_mod_versions(base_tag.lstrip("v"), root=root, rev=target_commit))
+        errors.extend(check_release_versions.check_submodule_go_mod_versions(ver_tag.lstrip("v"), root=root, rev=target_commit))
     return errors
+
+
+def _validate_rc_branch_push(
+    local_sha: str,
+    remote_sha: str,
+    remote_heads: dict[str, str],
+    remote: str,
+    root: Path,
+) -> list[str]:
+    del remote_sha, remote_heads, remote
+    try:
+        commit_sha = check_release_versions.deref_commit(local_sha, root=root)
+        tracked = set(check_release_versions.tracked_files(root=root, rev=commit_sha))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return [f"cannot inspect commit {local_sha[:7]} for refs/heads/rc: {exc}"]
+    if "VERSION" in tracked:
+        try:
+            version_text = check_release_versions._read_repo_file("VERSION", root=root, rev=commit_sha).strip()
+        except (RuntimeError, ValueError, OSError) as exc:
+            return [f"cannot read VERSION at {commit_sha[:7]} for refs/heads/rc: {exc}"]
+        kind = check_release_versions.classify_version(version_text)
+        if kind not in ("rc", "stable"):
+            return [
+                f"refs/heads/rc rejects VERSION={version_text!r} ({kind}) at {commit_sha[:7]}; "
+                "cut an RC version (X.Y.0-rc.N) or promoted stable version (X.Y.Z) before pushing to rc."
+            ]
+    return []
+
+
+def _validate_main_branch_push(
+    local_sha: str,
+    remote_sha: str,
+    remote_heads: dict[str, str],
+    remote: str,
+    root: Path,
+) -> list[str]:
+    del remote_sha
+    try:
+        commit_sha = check_release_versions.deref_commit(local_sha, root=root)
+        tracked = set(check_release_versions.tracked_files(root=root, rev=commit_sha))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return [f"cannot inspect commit {local_sha[:7]} for refs/heads/main: {exc}"]
+
+    version_text: str | None = None
+    if "VERSION" in tracked:
+        try:
+            version_text = check_release_versions._read_repo_file("VERSION", root=root, rev=commit_sha).strip()
+        except (RuntimeError, ValueError, OSError) as exc:
+            return [f"cannot read VERSION at {commit_sha[:7]} for refs/heads/main: {exc}"]
+        kind = check_release_versions.classify_version(version_text)
+        if kind != "stable":
+            return [
+                f"refs/heads/main rejects VERSION={version_text!r} ({kind}) at {commit_sha[:7]}; "
+                "only stable versions (X.Y.Z) may be pushed to main."
+            ]
+
+    remote_main = remote_heads.get("main")
+    if not remote_main or commit_sha == remote_main:
+        return []
+
+    try:
+        parents = check_release_versions.commit_parents(commit_sha, root=root)
+    except (RuntimeError, ValueError, OSError) as exc:
+        return [f"cannot inspect parent commits of {commit_sha[:7]} for refs/heads/main: {exc}"]
+    if len(parents) != 2 or parents[0] != remote_main:
+        return [
+            f"refs/heads/main requires a `--no-ff` merge commit on top of {remote}/main ({remote_main[:7]}); "
+            f"got {len(parents)} parent(s) {[p[:7] for p in parents]} at {commit_sha[:7]}."
+        ]
+
+    parent2 = parents[1]
+    merge_tree = _git_tree_sha(commit_sha, root=root)
+    source_tree = _git_tree_sha(parent2, root=root)
+    if not merge_tree or not source_tree or merge_tree != source_tree:
+        return [
+            f"refs/heads/main merge commit {commit_sha[:7]} tree ({(merge_tree or '?')[:7]}) "
+            f"does not match its merged source commit {parent2[:7]} tree ({(source_tree or '?')[:7]}); "
+            "do not add unverified edits in the merge commit, and sync any main hotfix back into rc before promoting rc to main."
+        ]
+
+    # Valid source A: promotion from remote `rc` branch.
+    remote_rc = remote_heads.get("rc")
+    if remote_rc and check_release_versions.is_ancestor(parent2, remote_rc, root=root):
+        if version_text is not None:
+            try:
+                p2_tracked = set(check_release_versions.tracked_files(root=root, rev=parent2))
+                if "VERSION" in p2_tracked:
+                    p2_version = check_release_versions._read_repo_file("VERSION", root=root, rev=parent2).strip()
+                    if p2_version != version_text:
+                        return [
+                            f"refs/heads/main merge source {parent2[:7]} has VERSION={p2_version!r}, "
+                            f"expected {version_text!r}; promote and verify {version_text} on `rc` before merging to `main`."
+                        ]
+            except (RuntimeError, ValueError, OSError) as exc:
+                return [f"cannot inspect VERSION on merge source {parent2[:7]}: {exc}"]
+        return []
+
+    # Valid source B: hotfix from remote `hotfix/vX.Y.Z` branch (must not smuggle ahead `develop`).
+    if version_text is not None:
+        hotfix_branch = f"hotfix/v{version_text}"
+        remote_hotfix = remote_heads.get(hotfix_branch)
+        if remote_hotfix and check_release_versions.is_ancestor(parent2, remote_hotfix, root=root):
+            remote_dev = remote_heads.get("develop")
+            if (
+                remote_dev
+                and not check_release_versions.is_ancestor(remote_dev, remote_main, root=root)
+                and check_release_versions.is_ancestor(remote_dev, parent2, root=root)
+            ):
+                return [
+                    f"refs/heads/main rejected {hotfix_branch} ({parent2[:7]}): it contains ahead commits from "
+                    f"{remote}/develop ({remote_dev[:7]}). Do not disguise develop changes as a hotfix; merge develop into rc first."
+                ]
+            return []
+
+    expected_hotfix = f"hotfix/v{version_text}" if version_text else "hotfix/vX.Y.Z"
+    return [
+        f"refs/heads/main merge source {parent2[:7]} is not on {remote}/rc or {remote}/{expected_hotfix}.",
+        f"Valid paths: (1) promote via `rc` (`git push {remote} rc`, confirm CI green, then `git merge --no-ff rc`), "
+        f"or (2) hotfix (`git push {remote} {expected_hotfix}`, confirm CI green, then `git merge --no-ff {expected_hotfix}`).",
+    ]
 
 
 def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
@@ -827,6 +958,7 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
     parsed_pushes: list[tuple[str, str, str, str]] = []
     staged_tag_commits: dict[str, str] = {}
     has_main_push = False
+    has_rc_push = False
     has_release_tag_push = False
     has_root_release_tag_push = False
 
@@ -867,27 +999,42 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
             )
             return 1
 
+        if is_release_tag:
+            ver_tag, tag_kind = _release_tag_kind(tag_name)
+            if tag_kind not in ("stable", "rc"):
+                print(
+                    f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: version {ver_tag!r} ({tag_kind}) "
+                    "is not publishable; only stable (vX.Y.Z) and RC (vX.Y.Z-rc.N) tags are allowed.",
+                    file=sys.stderr,
+                )
+                return 1
+
         parsed_pushes.append((local_ref, local_sha, remote_ref, remote_sha))
         if remote_ref == "refs/heads/main":
             has_main_push = True
+        elif remote_ref == "refs/heads/rc":
+            has_rc_push = True
         if is_release_tag:
             has_release_tag_push = True
             if is_root_tag:
                 has_root_release_tag_push = True
         if remote_ref.startswith("refs/tags/"):
-            staged_tag_commits[tag_name] = _git("rev-parse", f"{local_sha}^{{commit}}", root=root)
+            staged_tag_commits[tag_name] = check_release_versions.deref_commit(local_sha, root=root)
 
-    # Hard Lock 2: Strict Two-Stage Release — NEVER push `main` and release tags in the same push.
-    if has_main_push and has_release_tag_push:
+    # Hard Lock 2: Strict Two-Stage Release — NEVER push `main`/`rc` and release tags in the same push.
+    if (has_main_push or has_rc_push) and has_release_tag_push:
         print(
-            "[BLOCKED] Pre-push guard rejected pushing `main` together with release tags in a single push.",
+            "[BLOCKED] Pre-push guard rejected pushing `main`/`rc` together with release tags in a single push.",
             file=sys.stderr,
         )
         print(
             "[POLICY ] Enforce strict two-stage release so remote CI passes before any immutable tag is published:\n"
-            f"          Stage 1 : git push {remote} main   (wait for GitHub Actions ci.yml + docs.yml to pass green)\n"
-            f"          Stage 2a: git push {remote} <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...\n"
-            f"          Stage 2b: git push {remote} vX.Y.Z",
+            f"          Stable Stage 1 : git push {remote} main   (wait for GitHub Actions ci.yml + docs.yml green)\n"
+            f"          Stable Stage 2a: git push {remote} <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...\n"
+            f"          Stable Stage 2b: git push {remote} vX.Y.Z\n"
+            f"          RC     Stage 1 : git push {remote} rc     (wait for GitHub Actions ci.yml + docs.yml green)\n"
+            f"          RC     Stage 2a: git push {remote} <submod1>/vX.Y.0-rc.N <submod2>/vX.Y.0-rc.N ...\n"
+            f"          RC     Stage 2b: git push {remote} vX.Y.0-rc.N",
             file=sys.stderr,
         )
         return 1
@@ -910,26 +1057,42 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
         )
         return 1
 
-    remote_main_commit: str | None = None
+    remote_heads: dict[str, str] | None = None
     remote_tags: dict[str, str] | None = None
+    if has_main_push or has_rc_push or has_release_tag_push:
+        try:
+            remote_heads = check_release_versions.list_remote_head_commits(remote, root=root)
+        except RuntimeError as exc:
+            print(f"[BLOCKED] Pre-push guard could not verify remote {remote!r} branches before pushing: {exc}", file=sys.stderr)
+            return 1
     if has_release_tag_push:
         try:
-            remote_main_commit = check_release_versions.get_remote_branch_commit(remote, "main", root=root)
             remote_tags = check_release_versions.list_remote_tag_commits(remote, root=root)
         except RuntimeError as exc:
             print(f"[BLOCKED] Pre-push guard could not verify remote {remote!r} state before pushing release tags: {exc}", file=sys.stderr)
-            return 1
-        if not remote_main_commit:
-            print(
-                f"[BLOCKED] Pre-push guard rejected release tag push: remote `{remote}/main` does not exist yet.\n"
-                f"[POLICY ] Complete Stage 1 (`git push {remote} main`) and confirm GitHub Actions CI passes first.",
-                file=sys.stderr,
-            )
             return 1
 
     for local_ref, local_sha, remote_ref, _remote_sha in parsed_pushes:
         tag_name, is_root_release_tag, is_submod_release_tag = _classify_release_tag(remote_ref)
         is_release_tag = is_root_release_tag or is_submod_release_tag
+        if remote_ref == "refs/heads/main":
+            branch_errors = _validate_main_branch_push(local_sha, _remote_sha, remote_heads or {}, remote, root)
+            if branch_errors:
+                print(f"[BLOCKED] Pre-push guard rejected {remote_ref}:", file=sys.stderr)
+                for err in branch_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                return 1
+            print(f"[OK] Pre-push branch-flow guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
+            continue
+        if remote_ref == "refs/heads/rc":
+            branch_errors = _validate_rc_branch_push(local_sha, _remote_sha, remote_heads or {}, remote, root)
+            if branch_errors:
+                print(f"[BLOCKED] Pre-push guard rejected {remote_ref}:", file=sys.stderr)
+                for err in branch_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                return 1
+            print(f"[OK] Pre-push branch-flow guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
+            continue
         if not is_release_tag:
             print(f"[OK] Pre-push release-safety guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
             continue
@@ -944,20 +1107,29 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
             )
             return 1
 
-        # Hard Lock 3: Release tag commit MUST ALREADY exist on remote `origin/main`.
-        if remote_main_commit is not None:
-            if not check_release_versions.is_ancestor(target_commit, remote_main_commit, root=root):
-                print(
-                    f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: commit {target_commit[:7]} is NOT "
-                    f"on remote `{remote}/main` (currently at {remote_main_commit[:7]}).",
-                    file=sys.stderr,
-                )
-                print(
-                    f"[POLICY ] Complete Stage 1 (`git push {remote} main`) and verify GitHub Actions CI is green "
-                    "before pushing any release tag.",
-                    file=sys.stderr,
-                )
-                return 1
+        # Hard Lock 3: Dual-track release tag ancestry (stable -> origin/main, RC -> origin/rc).
+        _, tag_kind = _release_tag_kind(tag_name)
+        required_branch = "main" if tag_kind == "stable" else "rc"
+        required_commit = (remote_heads or {}).get(required_branch)
+        if not required_commit:
+            print(
+                f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: remote `{remote}/{required_branch}` does not exist yet.\n"
+                f"[POLICY ] Complete Stage 1 (`git push {remote} {required_branch}`) and confirm GitHub Actions CI passes first.",
+                file=sys.stderr,
+            )
+            return 1
+        if not check_release_versions.is_ancestor(target_commit, required_commit, root=root):
+            print(
+                f"[BLOCKED] Pre-push guard rejected release tag {tag_name!r}: commit {target_commit[:7]} is NOT "
+                f"on remote `{remote}/{required_branch}` (currently at {required_commit[:7]}).",
+                file=sys.stderr,
+            )
+            print(
+                f"[POLICY ] Complete Stage 1 (`git push {remote} {required_branch}`) and verify GitHub Actions CI is green "
+                "before pushing any release tag.",
+                file=sys.stderr,
+            )
+            return 1
 
         # Fast static version & go.mod consistency check at target_commit (no Docker / no slow test run).
         version_errors = _check_tag_static_version(tag_name, target_commit, root=root)

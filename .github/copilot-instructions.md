@@ -28,15 +28,15 @@ python scripts/local_ci.py --only <gate> --pkg <pkg>   # contracts,python,go-hos
 ## Two-Stage Release & Pre-Push Safety Locks
 
 `.githooks/pre-push` (`scripts/local_ci.py --check-prepush`) runs in under 2 seconds and enforces:
-1. Never delete or move any existing remote `v*` or `<submod>/v*` release tag (`sum.golang.org` immutability).
-2. Never push `main` and release tags in the same push.
-3. Require release tag commits to already exist on remote `origin/main` (Stage 1 CI green first).
-4. Never push >3 tags together with a root release tag (GitHub Actions 3-tag trigger limit), and verify dynamic Go multi-module tag completeness plus static `VERSION`/`go.mod` alignment.
+1. Never delete or move any existing remote `v*` or `<submod>/v*` release tag (including `-rc.N`; `sum.golang.org` immutability).
+2. Never push `main`/`rc` and release tags in the same push.
+3. Enforce `develop -> rc -> main` branch flow and dual-track tag ancestry (`rc` rejects `-dev`; `main` accepts only stable `--no-ff` merge commits whose tree matches their second parent from `origin/rc` or `origin/hotfix/vX.Y.Z` without smuggling ahead `origin/develop`; stable tags must be on `origin/main`, `-rc.N` tags on `origin/rc`, and `-dev` tags are rejected).
+4. Never push >3 tags together with a root release tag (GitHub Actions 3-tag trigger limit), and verify dynamic Go multi-module tag completeness plus exact `VERSION`/`go.mod` alignment and real `go get`.
 
 Standard release sequence:
-1. **Stage 1**: `git push origin main` → wait for GitHub Actions `ci.yml` + `docs.yml` green.
-2. **Stage 2a**: `git push origin <submod1>/vX.Y.Z <submod2>/vX.Y.Z ...`
-3. **Stage 2b**: `git push origin vX.Y.Z` (triggers `release.yml`).
+- **RC pre-release**: merge `develop` into `rc`, cut `X.Y.0-rc.N`, push `rc` (Stage 1: wait for `ci.yml` + `docs.yml` green) → Stage 2a push `<submod>/vX.Y.0-rc.N` → Stage 2b push `vX.Y.0-rc.N` (creates Pre-release, skips Pages deploy). Fix RC bugs on `hotfix/vX.Y.0-rc.N` (pushed & CI green first) merged back to `rc`.
+- **Stable release**: promote `VERSION` to `X.Y.0` on `rc` and pass CI → `--no-ff` merge `rc` into `main` → Stage 1 `git push origin main` (wait green) → Stage 2a push `<submod>/vX.Y.0` → Stage 2b push `vX.Y.0` (creates Release + deploys Pages) → fast-forward `rc` to `main`, sync `main` back to `develop`.
+- **Main hotfix**: branch `hotfix/vX.Y.Z` from `main`, push & pass CI first → `--no-ff` merge into `main` → Stage 1/2a/2b → backport `main -> rc -> develop`.
 
 ## Handling CI Failures
 

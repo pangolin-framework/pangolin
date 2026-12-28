@@ -1,9 +1,9 @@
 name: Cumulative verification gates
 on:
   push:
-    branches: [main, develop, 'candidate/**']
+    branches: [main, rc, develop, 'hotfix/**', 'candidate/**']
   pull_request:
-    branches: [main, develop]
+    branches: [main, rc, develop]
   workflow_dispatch:
 
 permissions:

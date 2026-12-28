@@ -26,7 +26,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 
 ## 開工前檢查
 
-1. **強制分支隔離（修改任何檔案前必做）**：確認工作目錄、checkout／worktree 與目前分支，先讀 `git status --short`；保留既有未提交修改，不覆寫不屬於本次任務的內容。**禁止直接在 `main` 或 `develop` 上修改程式碼或文件**——凡準備動手實作／修錯前，必須先自對應基底分支（一般開發自 `develop`、線上 hotfix 自 `main`）建立並切換至獨立任務分支（如 `feat/*`、`fix/*`、`chore/*`、`hotfix/*`）再改檔；發現仍在基底分支就直接切分支隔離。
+1. **強制分支隔離（修改任何檔案前必做）**：確認工作目錄、checkout／worktree 與目前分支，先讀 `git status --short`；保留既有未提交修改，不覆寫不屬於本次任務的內容。**禁止直接在 `main`、`rc` 或 `develop` 上修改程式碼或文件**——凡準備動手實作／修錯前，必須先自對應基底分支（一般開發自 `develop`、RC hotfix 自 `rc` 命名為 `hotfix/vX.Y.0-rc.N`、線上 hotfix 自 `main` 命名為 `hotfix/vX.Y.Z`）建立並切換至獨立任務分支再改檔；發現仍在基底分支就直接切分支隔離。
 2. 先讀實作規範 §1–§3，再依任務找到需求 ID、相關細則、§13 案例及里程碑規劃的工作包。不要只憑本檔摘要實作複雜機制。
 3. 檢查實際檔案與工具配置。規範 §10 是目標目錄，§12 是待交付 CLI，不是現有檔案清單或已可執行的命令。
 4. 確認工作前置條件。M0 已將 Go／PostgreSQL、module path、單一 Broker／Migration Tool 及本機配置選擇記錄於 `docs/adr/`、`deploy/toolchain.json` 與 `deploy/profiles/local.json`；公開 Port、fixture、估算及同版證據已通過 M0 Gate；Runtime 實作依 M1–M6 推進。不要將選型或示例當作 Runtime 已驗證。
@@ -43,15 +43,17 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
    - **七維度測試驗收標準（`tests/quality/standard.json` + `scripts/test_quality_gate.py`）**：強制查核 T1 覆蓋率（全倉原始 statement ≥ 92.00%、全框架 production package 逐一 ≥ 90.00%，含 8 個可選子模組）、T2 原生 `Fuzz*`（27 支）、T3 對抗式安全負向測試、T4 屏障併發／`-race`／故障注入測試、T5 真實三資料庫跨引擎測試（PostgreSQL 18.7 / MySQL 8.4 / SQLite）、T6 契約／ArchGuard／獨立文件範例編譯／E2E／演練，以及 T7 `Benchmark*` 冒煙（14 套件）。
 2. **快速本機 Pre-Push 發布安全鎖（< 2 秒，免跑本機 Docker CI）**：
    - 啟用一次：`git config core.hooksPath .githooks`。
-   - `.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）在**不強制本機 Docker 驗證章**的前提下，於 2 秒內強制把關四條不可變發版硬鎖 + 動態多模組與靜態版本一致檢查：
-     1. 禁止刪除或搬動遠端任何已存在的 `v*` / `<submod>/v*` release tag（保護 `sum.golang.org` 不可變性）。
-     2. 禁止同次推送 `main` 與 release tag（強制兩段式發版）。
-     3. 要求所有 release tag 的目標 commit 已存在於遠端 `origin/main`（確保 Stage 1 遠端 CI 先跑完）。
-     4. 禁止將根 tag `vX.Y.Z` 與超過 3 個 tag 同次推送（避開 GitHub Actions 3-tag 觸發上限），並動態查核所有可發布 Go 子模組 tag 齊全與 `VERSION`／子模組 `go.mod` 一致。
+   - `.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）在**不強制本機 Docker 驗證章**的前提下，於 2 秒內強制把關分支流向、不可變發版硬鎖與動態多模組／靜態版本一致檢查：
+     1. 禁止刪除或搬動遠端任何已存在的 `v*` / `<submod>/v*` release tag（含 `-rc.N`，保護 `sum.golang.org` 不可變性）。
+     2. 禁止同次推送 `main`／`rc` 與 release tag（強制兩段式發版）。
+     3. 強制 `develop → rc → main` 流向與雙線 tag 歸屬（`rc` 禁止推 `-dev`；`main` 僅收 `VERSION` 為正式版 `X.Y.Z` 且 tree 一致之 `--no-ff` merge commit，來源僅限遠端 `origin/rc` 或 `origin/hotfix/vX.Y.Z` 且不得夾帶領先 `origin/develop`；正式 tag 必須在 `origin/main`、`-rc.N` tag 必須在 `origin/rc`、禁推 `-dev` tag）。
+     4. 禁止將根 tag（`vX.Y.Z` 或 `vX.Y.0-rc.N`）與超過 3 個 tag 同次推送（避開 GitHub Actions 3-tag 觸發上限），並動態查核所有可發布 Go 子模組 tag 齊全、`VERSION` 精確一致與子模組 `go.mod` 對齊。
    - **AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
 3. **禁止未授權推送與嚴格兩段式遠端發版**：
    - 未經使用者明確指示，不得自行執行 `git push`、`git push --force`、刪除或移動遠端 tag。
-   - 標準兩段式發版順序：**Stage 1** 推 `main`（及 `develop`）→ 等待 GitHub Actions `ci.yml` + `docs.yml` 確認全綠 → **Stage 2a** 推全部動態掃描的子模組 tag → **Stage 2b** 單獨推根模組 `vX.Y.Z` 觸發 `release.yml`。
+   - 標準發版模型為 `develop → rc → main`（雙線 hotfix：`hotfix/vX.Y.0-rc.N` 先推遠端跑綠 CI 再合回 `rc`；`hotfix/vX.Y.Z` 先推遠端跑綠 CI 再合回 `main` 並回流 `rc` → `develop`）：
+     - **RC 預發**：切版 `X.Y.0-rc.N` 並推 `rc`（Stage 1，`ci.yml` + `docs.yml` 全綠）→ Stage 2a 推全部子模組 `-rc.N` tag → Stage 2b 單獨推根模組 `vX.Y.0-rc.N`（建 Pre-release，不覆蓋官網 Pages）。
+     - **正式發版**：先在 `rc` 切正為 `X.Y.0` 並跑綠遠端 CI → `--no-ff` merge `rc` 至 `main` → **Stage 1** 推 `main` 確認全綠 → **Stage 2a** 推全部子模組 tag → **Stage 2b** 單獨推根模組 `vX.Y.Z` 觸發 `release.yml`（建 Release + 部署 Pages）→ `rc` ff 對齊 `main`、`develop` 合併 `main`。
    - 若 GitHub Actions 出現失敗：先完整閱讀錯誤 log → 修正並以對應局部測試驗證 → 整理成乾淨提交後再請使用者確認推送，**絕不靠連推試錯**。
 
 ## 讀與改 Go 程式碼

@@ -5,13 +5,13 @@ Instead of relying on a fragile positive allowlist of files or sub-modules when
 cutting a release, this script dynamically scans EVERY tracked file and EVERY
 nested `go.mod` in the repository (`git ls-files` / `git ls-tree`) and fails
 closed if any invariant is violated:
-  1. `<VERSION>-dev` markers on a stable (non-prerelease) release.
+  1. `<base>-dev` markers on a publishable (`stable` or `-rc.N`) release.
   2. Stale install / CLI / clone / badge / GitHub Release / runtime output
      references pointing to an older released version from `docs/site/versions.json`.
   3. Inconsistent `v`-prefix version labels in `docs/site/docusaurus.config.js`.
   4. Any nested `go.mod` under the root module path whose `module` declaration
-     does not match its repository directory, or (on stable releases) whose
-     `require` on the root module / sibling sub-modules does not match `v<VERSION>`.
+     does not match its repository directory, or (on stable and `-rc.N` releases)
+     whose `require` on the root module / sibling sub-modules does not match `v<VERSION>`.
   5. (`--verify-tags <vX.Y.Z>`) Missing or commit-mismatched Go multi-module tags
      (`<rel_dir>/<tag>`) for ANY dynamically discovered publishable sub-module.
 
@@ -39,6 +39,41 @@ ROOT = Path(__file__).resolve().parents[1]
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 SUBMODULE_TAG_RE = re.compile(r"^(.+)/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$")
 MAJOR_SUFFIX_RE = re.compile(r"^v([2-9]|[1-9][0-9]+)$")
+STABLE_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+RC_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$")
+DEV_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-dev$")
+
+
+def classify_version(version: str) -> str:
+    """Classify a version or v-prefixed tag as stable, rc, dev, prerelease-other, or invalid."""
+    raw = version[1:] if version.startswith("v") else version
+    if STABLE_VERSION_RE.fullmatch(raw):
+        return "stable"
+    if RC_VERSION_RE.fullmatch(raw):
+        return "rc"
+    if DEV_VERSION_RE.fullmatch(raw):
+        return "dev"
+    if SEMVER_TAG_RE.fullmatch(f"v{raw}"):
+        return "prerelease-other"
+    return "invalid"
+
+
+def base_version(version: str) -> str:
+    """Strip an optional leading `v` and any prerelease suffix."""
+    raw = version[1:] if version.startswith("v") else version
+    return raw.split("-", 1)[0]
+
+
+def is_publishable_version(version: str) -> bool:
+    return classify_version(version) in ("stable", "rc")
+
+
+def is_rc_version(version: str) -> bool:
+    return classify_version(version) == "rc"
+
+
+def is_dev_version(version: str) -> bool:
+    return classify_version(version) == "dev"
 
 # Strictly immutable historical archives, lockfiles, and non-user-facing
 # internal test/policy files excluded from active version-drift checks.
@@ -322,24 +357,25 @@ def check_submodule_go_mod_versions(
     except (ValueError, RuntimeError, OSError) as exc:
         return [str(exc)]
 
-    is_prerelease = "-" in product_version
-    if is_prerelease:
+    ver_kind = classify_version(product_version)
+    if ver_kind not in ("stable", "rc"):
         return errors
 
     expected_ver = f"v{product_version}"
+    label = "RC" if ver_kind == "rc" else "stable"
     sibling_paths = {s.module_path for s in submodules}
     for sub in submodules:
         req_root = sub.requires.get(root_module)
         if req_root is not None and req_root != expected_ver:
             errors.append(
                 f"{sub.rel_dir}/go.mod requires {root_module} {req_root}, "
-                f"expected {expected_ver} for stable release {product_version}"
+                f"expected {expected_ver} for {label} release {product_version}"
             )
         for dep_path, dep_ver in sorted(sub.requires.items()):
             if dep_path in sibling_paths and dep_ver != expected_ver:
                 errors.append(
                     f"{sub.rel_dir}/go.mod requires sibling sub-module {dep_path} {dep_ver}, "
-                    f"expected {expected_ver} for stable release {product_version}"
+                    f"expected {expected_ver} for {label} release {product_version}"
                 )
     return errors
 
@@ -375,6 +411,24 @@ def parse_remote_tag_commits(ls_remote_output: str) -> dict[str, str]:
 def list_remote_tag_commits(remote: str = "origin", root: Path = ROOT) -> dict[str, str]:
     out = _run_git(["ls-remote", "--tags", remote], root=root)
     return parse_remote_tag_commits(out)
+
+
+def list_remote_head_commits(remote: str = "origin", root: Path = ROOT) -> dict[str, str]:
+    """Return {branch_name: commit_sha} for all refs/heads/* on <remote>."""
+    out = _run_git(["ls-remote", "--heads", remote], root=root)
+    heads: dict[str, str] = {}
+    for line in out.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+            heads[parts[1][len("refs/heads/"):]] = parts[0]
+    return heads
+
+
+def commit_parents(rev: str, root: Path = ROOT) -> list[str]:
+    """Return parent commit SHAs for `rev` in git order."""
+    out = _run_git(["rev-list", "--parents", "-n", "1", rev], root=root).strip()
+    parts = out.split()
+    return parts[1:] if len(parts) > 1 else []
 
 
 def get_remote_branch_commit(remote: str = "origin", branch: str = "main", root: Path = ROOT) -> str | None:
@@ -714,7 +768,8 @@ def check_version_consistency(
             else []
         )
 
-    is_prerelease = "-" in product_version
+    ver_kind = classify_version(product_version)
+    is_publishable = ver_kind in ("stable", "rc")
     older_versions: list[str] = []
     for v in [*released, *retracted_in_gomod]:
         if v != product_version and v not in older_versions:
@@ -728,7 +783,7 @@ def check_version_consistency(
     elif (root / "go.mod").is_file():
         violations.extend(check_submodule_go_mod_versions(product_version, root=root))
 
-    dev_marker = f"{product_version}-dev"
+    dev_marker = f"{base_version(product_version)}-dev"
     stale_patterns: dict[str, list[re.Pattern[str]]] = {}
     for old in older_versions:
         esc = re.escape(old)
@@ -769,16 +824,16 @@ def check_version_consistency(
             except UnicodeDecodeError:
                 continue
         for lineno, line in enumerate(text.splitlines(), 1):
-            if not is_prerelease and dev_marker in line:
-                violations.append(f"{rel}:{lineno}: stale prerelease marker {dev_marker!r} in stable release {product_version}")
+            if is_publishable and dev_marker in line:
+                violations.append(f"{rel}:{lineno}: stale dev marker {dev_marker!r} in {ver_kind} release {product_version}")
             for old, patterns in stale_patterns.items():
                 if old not in line:
                     continue
                 if audit:
                     audit_hits.append(f"  [AUDIT] {rel}:{lineno}: {line.strip()}")
-                if is_prerelease:
-                    # During -dev cycles, active docs still track the latest stable install tag
-                    # until the next release is cut; only enforce stale-old-version checks on
+                if ver_kind != "stable":
+                    # During -dev / -rc.N cycles, active docs still track the latest stable install tag
+                    # until the final stable release is cut; only enforce stale-old-version checks on
                     # stable releases (or when older than the latest released version).
                     if released and old == released[0]:
                         continue

@@ -1,5 +1,6 @@
 """Fast pre-push release-safety guard, dynamic Go multi-module tag checks, and optional local_ci cache tests."""
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -31,12 +32,12 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
         self.assertFalse(check_release_versions.is_excluded("docs/evidence/v0.9.0.md", ["0.8.5"]))
 
     def test_prepush_allows_branch_and_main_without_local_docker_stamp(self):
-        """Branch and Stage 1 `main` pushes pass immediately; heavy CI runs in GitHub Actions."""
+        """Non-protected branches pass immediately without a local Docker stamp; heavy CI runs in GitHub Actions."""
         (ROOT / ".cache").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as directory:
             root = Path(directory)
             unstamped = "d" * 40
-            for ref in ("refs/heads/develop", "refs/heads/main"):
+            for ref in ("refs/heads/develop", "refs/heads/feat/demo", "refs/heads/hotfix/v1.0.1"):
                 with self.subTest(ref=ref), mock.patch("sys.stdin", io.StringIO(f"{ref} {unstamped} {ref} {'0' * 40}\n")):
                     self.assertEqual(local_ci._verify_prepush_stdin(root=root), 0)
 
@@ -321,6 +322,330 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
                      mock.patch("sys.stderr", stderr):
                     self.assertEqual(local_ci._verify_prepush_stdin(root=repo, remote="origin"), 1)
                 self.assertIn("0.7.0-dev", stderr.getvalue())
+
+    def test_workflows_and_rulesets_enforce_rc_and_pages_isolation(self):
+        ci_wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
+        docs_wf = (ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8-sig")
+        rel_wf = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8-sig")
+
+        self.assertIn("branches: [main, rc, develop, 'hotfix/**', 'candidate/**']", ci_wf)
+        self.assertIn("branches: [main, rc, develop]", ci_wf)
+        self.assertIn("branches: [main, rc, develop, 'hotfix/**', 'candidate/**']", docs_wf)
+        self.assertIn("branches: [main, rc, develop]", docs_wf)
+        docs_pages_guard = (
+            "if: (github.event_name == 'release' && !github.event.release.prerelease) "
+            "|| (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')"
+        )
+        self.assertEqual(docs_wf.count(docs_pages_guard), 2)
+
+        self.assertIn("outputs:\n      is_prerelease: ${{ steps.verify.outputs.is_prerelease }}", rel_wf)
+        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*$", rel_wf)
+        self.assertIn('TARGET_BRANCH="rc"', rel_wf)
+        self.assertIn('[ "${TAG_NAME}" != "v${VERSION}" ]', rel_wf)
+        self.assertEqual(rel_wf.count("if: needs.release.outputs.is_prerelease != 'true'"), 2)
+
+        branch_ruleset = json.loads((ROOT / "deploy/rulesets/branches-protection.json").read_text(encoding="utf-8"))
+        self.assertEqual(branch_ruleset["target"], "branch")
+        self.assertEqual(branch_ruleset["enforcement"], "active")
+        self.assertEqual(branch_ruleset["bypass_actors"], [])
+        self.assertEqual(
+            branch_ruleset["conditions"]["ref_name"]["include"],
+            ["refs/heads/main", "refs/heads/rc", "refs/heads/develop"],
+        )
+        self.assertEqual([r["type"] for r in branch_ruleset["rules"]], ["deletion", "non_fast_forward"])
+
+        tag_ruleset = json.loads((ROOT / "deploy/rulesets/tags-immutable.json").read_text(encoding="utf-8"))
+        self.assertEqual(tag_ruleset["target"], "tag")
+        self.assertEqual(tag_ruleset["enforcement"], "active")
+        self.assertEqual(tag_ruleset["bypass_actors"], [])
+        self.assertEqual(tag_ruleset["conditions"]["ref_name"]["include"], ["refs/tags/v*", "refs/tags/*/v*"])
+        self.assertEqual([r["type"] for r in tag_ruleset["rules"]], ["deletion", "update", "non_fast_forward"])
+
+    def test_rc_version_checks_enforce_submodules_and_reject_dev_leftovers(self):
+        self.assertEqual(check_release_versions.classify_version("1.0.0"), "stable")
+        self.assertEqual(check_release_versions.classify_version("v1.0.0-rc.1"), "rc")
+        self.assertEqual(check_release_versions.classify_version("1.0.0-rc.0"), "prerelease-other")
+        self.assertEqual(check_release_versions.classify_version("0.12.0-dev"), "dev")
+        self.assertEqual(check_release_versions.classify_version("1.0.0-alpha.1"), "prerelease-other")
+        self.assertEqual(check_release_versions.classify_version("not-semver"), "invalid")
+
+        (ROOT / ".cache").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = os.environ.copy()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True, env=env)
+
+            (repo / "VERSION").write_text("1.0.0-rc.1\n", encoding="utf-8")
+            (repo / "go.mod").write_text("module example.org/fw\n\ngo 1.27.0\n", encoding="utf-8")
+            (repo / "modules" / "sub").mkdir(parents=True)
+            (repo / "modules" / "sub" / "go.mod").write_text(
+                "module example.org/fw/modules/sub\n\ngo 1.27.0\n\nrequire example.org/fw v0.11.1\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "site").mkdir(parents=True)
+            (repo / "docs" / "site" / "versions.json").write_text('["0.11.1", "0.10.0"]\n', encoding="utf-8")
+            (repo / "README.md").write_text(
+                "Install `github.com/pangolin-framework/pangolin@v0.11.1`\n"
+                "Leftover 1.0.0-dev marker\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "guide.md").write_text(
+                "Old `github.com/pangolin-framework/pangolin@v0.10.0`\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "commit", "-m", "rc1"], cwd=repo, check=True, capture_output=True, env=env)
+
+            violations, _, product_version, _, _ = check_release_versions.check_version_consistency(root=repo)
+            self.assertEqual(product_version, "1.0.0-rc.1")
+            self.assertTrue(
+                any("modules/sub/go.mod" in v and "expected v1.0.0-rc.1 for RC release 1.0.0-rc.1" in v for v in violations),
+                violations,
+            )
+            self.assertTrue(
+                any("README.md:2:" in v and "1.0.0-dev" in v for v in violations),
+                violations,
+            )
+            self.assertTrue(
+                any("docs/guide.md:1:" in v and "0.10.0" in v for v in violations),
+                violations,
+            )
+            self.assertFalse(any("README.md" in v and "0.11.1" in v for v in violations), violations)
+
+            (repo / "modules" / "sub" / "go.mod").write_text(
+                "module example.org/fw/modules/sub\n\ngo 1.27.0\n\nrequire example.org/fw v1.0.0-rc.1\n",
+                encoding="utf-8",
+            )
+            (repo / "README.md").write_text(
+                "Install `github.com/pangolin-framework/pangolin@v0.11.1`\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "guide.md").write_text(
+                "Latest stable `github.com/pangolin-framework/pangolin@v0.11.1`\n",
+                encoding="utf-8",
+            )
+            violations, _, _, _, _ = check_release_versions.check_version_consistency(root=repo)
+            self.assertEqual(violations, [])
+
+    def test_prepush_branch_flow_and_dual_track_rc_and_hotfix_locks(self):
+        (ROOT / ".cache").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:
+            base = Path(tmp)
+            remote_dir = base / "remote.git"
+            repo = base / "repo"
+            repo.mkdir()
+            env = check_release_versions._git_subprocess_env()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8", env=env
+                ).stdout.strip()
+
+            def set_version(ver: str):
+                (repo / "VERSION").write_text(f"{ver}\n", encoding="utf-8")
+                (repo / "modules" / "sub" / "go.mod").write_text(
+                    f"module example.org/fw/modules/sub\n\ngo 1.27.0\n\nrequire example.org/fw v{ver}\n",
+                    encoding="utf-8",
+                )
+
+            def prepush(stdin_text: str) -> tuple[int, str]:
+                stderr = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO(stdin_text)), mock.patch("sys.stderr", stderr):
+                    code = local_ci._verify_prepush_stdin(root=repo, remote="origin")
+                return code, stderr.getvalue()
+
+            subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True, env=env)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            git("remote", "add", "origin", str(remote_dir))
+
+            (repo / "go.mod").write_text("module example.org/fw\n\ngo 1.27.0\n", encoding="utf-8")
+            (repo / "modules" / "sub").mkdir(parents=True)
+            set_version("0.11.0")
+            git("add", "-A")
+            git("commit", "-m", "release v0.11.0")
+            c_base = git("rev-parse", "HEAD")
+
+            # Initial push of main, rc, and develop.
+            code, _ = prepush(f"refs/heads/main {c_base} refs/heads/main {'0' * 40}\n")
+            self.assertEqual(code, 0)
+            git("push", "origin", "main")
+            git("branch", "rc", c_base)
+            git("push", "origin", "rc")
+            git("checkout", "-b", "develop", c_base)
+            set_version("1.0.0-dev")
+            (repo / "feature.txt").write_text("v1 feature\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-m", "feat: v1.0.0 work")
+            c_dev = git("rev-parse", "HEAD")
+            git("push", "origin", "develop")
+
+            # 1. Pushing -dev to rc must be blocked.
+            code, err = prepush(f"refs/heads/develop {c_dev} refs/heads/rc {c_base}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("1.0.0-dev", err)
+
+            # 2. Cut 1.0.0-rc.1 on rc -> push rc passes; tags before rc push or mixed with rc blocked.
+            git("checkout", "rc")
+            git("merge", "--no-ff", "develop", "-m", "rc(v1.0.0-rc.1): open release candidate")
+            set_version("1.0.0-rc.1")
+            git("add", "-A")
+            git("commit", "-m", "release(v1.0.0-rc.1): cut v1.0.0-rc.1")
+            c_rc1 = git("rev-parse", "HEAD")
+
+            git("tag", "-a", "v1.0.0-rc.1", c_rc1, "-m", "rc1")
+            git("tag", "-a", "modules/sub/v1.0.0-rc.1", c_rc1, "-m", "rc1 sub")
+            git("tag", "-a", "v1.0.0-dev", c_dev, "-m", "dev tag")
+            git("tag", "-a", "v1.0.0-rc.2", c_rc1, "-m", "wrong rc tag")
+            t_rc1 = git("rev-parse", "refs/tags/v1.0.0-rc.1")
+            t_rc1_sub = git("rev-parse", "refs/tags/modules/sub/v1.0.0-rc.1")
+            t_dev = git("rev-parse", "refs/tags/v1.0.0-dev")
+            t_rc2_bad = git("rev-parse", "refs/tags/v1.0.0-rc.2")
+
+            code, err = prepush(
+                f"refs/heads/rc {c_rc1} refs/heads/rc {c_base}\n"
+                f"refs/tags/v1.0.0-rc.1 {t_rc1} refs/tags/v1.0.0-rc.1 {'0' * 40}\n"
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("two-stage", err.lower())
+
+            code, err = prepush(f"refs/tags/v1.0.0-rc.1 {t_rc1} refs/tags/v1.0.0-rc.1 {'0' * 40}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("origin/rc", err)
+
+            code, err = prepush(f"refs/tags/v1.0.0-dev {t_dev} refs/tags/v1.0.0-dev {'0' * 40}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("not publishable", err)
+
+            code, _ = prepush(f"refs/heads/rc {c_rc1} refs/heads/rc {c_base}\n")
+            self.assertEqual(code, 0)
+            git("push", "origin", "rc")
+
+            # Tag version mismatch (v1.0.0-rc.2 on VERSION=1.0.0-rc.1) must fail.
+            code, err = prepush(f"refs/tags/v1.0.0-rc.2 {t_rc2_bad} refs/tags/v1.0.0-rc.2 {'0' * 40}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("does not match VERSION", err)
+
+            # RC Stage 2a & 2b pass; deleting/moving published -rc.1 tag blocked.
+            code, _ = prepush(f"refs/tags/modules/sub/v1.0.0-rc.1 {t_rc1_sub} refs/tags/modules/sub/v1.0.0-rc.1 {'0' * 40}\n")
+            self.assertEqual(code, 0)
+            git("push", "origin", "modules/sub/v1.0.0-rc.1")
+            code, _ = prepush(f"refs/tags/v1.0.0-rc.1 {t_rc1} refs/tags/v1.0.0-rc.1 {'0' * 40}\n")
+            self.assertEqual(code, 0)
+            git("push", "origin", "v1.0.0-rc.1")
+
+            code, _ = prepush(f"(delete) {'0' * 40} refs/tags/v1.0.0-rc.1 {t_rc1}\n")
+            self.assertEqual(code, 1)
+            code, _ = prepush(f"refs/tags/v1.0.0-rc.1 {c_base} refs/tags/v1.0.0-rc.1 {t_rc1}\n")
+            self.assertEqual(code, 1)
+
+            # 3. Main branch-flow locks: reject -rc.1, single-parent direct, --ff-only, and direct develop merge.
+            code, err = prepush(f"refs/heads/rc {c_rc1} refs/heads/main {c_base}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("only stable", err.lower())
+
+            git("checkout", "main")
+            set_version("1.0.0")
+            git("add", "-A")
+            git("commit", "-m", "direct commit on main")
+            c_direct_main = git("rev-parse", "HEAD")
+            code, err = prepush(f"refs/heads/main {c_direct_main} refs/heads/main {c_base}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("--no-ff", err)
+            git("reset", "--hard", c_base)
+
+            # Direct develop -> main merge (even with stable VERSION=1.0.0) must be blocked.
+            git("checkout", "develop")
+            set_version("1.0.0")
+            git("add", "-A")
+            git("commit", "-m", "develop pretend 1.0.0")
+            c_dev_100 = git("rev-parse", "HEAD")
+            git("push", "origin", "develop")
+            git("checkout", "main")
+            git("merge", "--no-ff", "develop", "-m", "bypass rc")
+            c_bypass_main = git("rev-parse", "HEAD")
+            code, err = prepush(f"refs/heads/main {c_bypass_main} refs/heads/main {c_base}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("not on origin/rc", err)
+            git("reset", "--hard", c_base)
+
+            # 4. Promote 1.0.0 on rc -> ff-only blocked -> stable tag before main blocked -> sneak edit blocked -> clean --no-ff passes.
+            git("checkout", "rc")
+            set_version("1.0.0")
+            git("add", "-A")
+            git("commit", "-m", "release(v1.0.0): promote rc to 1.0.0")
+            c_rc_final = git("rev-parse", "HEAD")
+            git("push", "origin", "rc")
+
+            git("tag", "-a", "v1.0.0", c_rc_final, "-m", "v1.0.0 on rc only")
+            t_100_rc = git("rev-parse", "refs/tags/v1.0.0")
+            code, err = prepush(f"refs/tags/v1.0.0 {t_100_rc} refs/tags/v1.0.0 {'0' * 40}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("origin/main", err)
+            git("tag", "-d", "v1.0.0")
+
+            code, err = prepush(f"refs/heads/rc {c_rc_final} refs/heads/main {c_base}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("--no-ff", err)
+
+            git("checkout", "main")
+            git("merge", "--no-ff", "--no-commit", "rc")
+            (repo / "sneaky.txt").write_text("unverified edit\n", encoding="utf-8")
+            git("add", "sneaky.txt")
+            git("commit", "-m", "release v1.0.0 with sneaky edit")
+            c_sneaky = git("rev-parse", "HEAD")
+            code, err = prepush(f"refs/heads/main {c_sneaky} refs/heads/main {c_base}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("tree", err.lower())
+            git("reset", "--hard", c_base)
+
+            git("merge", "--no-ff", "rc", "-m", "release v1.0.0")
+            c_main_100 = git("rev-parse", "HEAD")
+            code, _ = prepush(f"refs/heads/main {c_main_100} refs/heads/main {c_base}\n")
+            self.assertEqual(code, 0)
+            git("push", "origin", "main")
+
+            # 5. Hotfix v1.0.1: blocked before pushing origin/hotfix/v1.0.1, passes after pushing.
+            git("checkout", "-b", "hotfix/v1.0.1", c_main_100)
+            (repo / "fix.txt").write_text("bugfix\n", encoding="utf-8")
+            set_version("1.0.1")
+            git("add", "-A")
+            git("commit", "-m", "release(v1.0.1): hotfix")
+            c_hf1 = git("rev-parse", "HEAD")
+            git("checkout", "main")
+            git("merge", "--no-ff", "hotfix/v1.0.1", "-m", "release v1.0.1")
+            c_main_101 = git("rev-parse", "HEAD")
+            code, err = prepush(f"refs/heads/main {c_main_101} refs/heads/main {c_main_100}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("hotfix/v1.0.1", err)
+
+            git("push", "origin", "hotfix/v1.0.1")
+            code, _ = prepush(f"refs/heads/main {c_main_101} refs/heads/main {c_main_100}\n")
+            self.assertEqual(code, 0)
+            git("push", "origin", "main")
+
+            # 6. Anti-bypass: disguising ahead origin/develop inside hotfix/v1.0.2 must be blocked.
+            git("checkout", "develop")
+            git("merge", "--no-ff", "-X", "theirs", "main", "-m", "sync v1.0.1 into develop")
+            (repo / "ahead.txt").write_text("next gen\n", encoding="utf-8")
+            git("add", "ahead.txt")
+            git("commit", "-m", "feat: next gen")
+            git("push", "origin", "develop")
+            git("checkout", "-b", "hotfix/v1.0.2", "develop")
+            set_version("1.0.2")
+            git("add", "-A")
+            git("commit", "-m", "disguised develop as hotfix")
+            git("push", "origin", "hotfix/v1.0.2")
+            git("checkout", "main")
+            git("merge", "--no-ff", "hotfix/v1.0.2", "-m", "release v1.0.2")
+            c_main_102 = git("rev-parse", "HEAD")
+            code, err = prepush(f"refs/heads/main {c_main_102} refs/heads/main {c_main_101}\n")
+            self.assertEqual(code, 1)
+            self.assertIn("origin/develop", err)
 
 
 if __name__ == "__main__":

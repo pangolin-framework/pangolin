@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing SemVer tag on main to release (e.g. v0.1.0)'
+        description: 'Existing SemVer tag on main (vX.Y.Z) or rc (vX.Y.Z-rc.N) to release'
         required: true
         type: string
 
@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      is_prerelease: ${{ steps.verify.outputs.is_prerelease }}
     env:
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -30,21 +32,28 @@ jobs:
           go-version: '1.27.4'
           cache: false
 
-      - name: Verify tag is on main, matches VERSION, and passes static release contracts
+      - id: verify
+        name: Verify tag branch ancestry (main or rc), exact VERSION match, and static release contracts
         run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor HEAD origin/main || {
-            echo "Release tag ${TAG_NAME} must point to a commit on main." >&2
-            exit 1
-          }
-          if ! printf '%s' "${TAG_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "Invalid SemVer tag: ${TAG_NAME}" >&2
+          if printf '%s' "${TAG_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            TARGET_BRANCH="main"
+            IS_PRERELEASE="false"
+          elif printf '%s' "${TAG_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$'; then
+            TARGET_BRANCH="rc"
+            IS_PRERELEASE="true"
+          else
+            echo "Unsupported release tag: ${TAG_NAME} (only vX.Y.Z and vX.Y.Z-rc.N are allowed)" >&2
             exit 1
           fi
-          BASE_TAG="${TAG_NAME%%-*}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          git fetch --no-tags origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          git merge-base --is-ancestor HEAD "origin/${TARGET_BRANCH}" || {
+            echo "Release tag ${TAG_NAME} must point to a commit on ${TARGET_BRANCH}." >&2
+            exit 1
+          }
           VERSION="$(tr -d ' \r\n' < VERSION)"
-          if [ "${BASE_TAG}" != "v${VERSION}" ]; then
-            echo "Tag ${TAG_NAME} (base ${BASE_TAG}) does not match VERSION (v${VERSION})" >&2
+          if [ "${TAG_NAME}" != "v${VERSION}" ]; then
+            echo "Tag ${TAG_NAME} does not exactly match VERSION (v${VERSION})" >&2
             exit 1
           fi
           mkdir -p .cache/go-mod .cache/go-tmp
@@ -144,6 +153,7 @@ jobs:
 
   build-pages:
     needs: [release]
+    if: needs.release.outputs.is_prerelease != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -177,6 +187,7 @@ jobs:
 
   deploy-pages:
     needs: [build-pages]
+    if: needs.release.outputs.is_prerelease != 'true'
     runs-on: ubuntu-24.04
     permissions:
       pages: write
