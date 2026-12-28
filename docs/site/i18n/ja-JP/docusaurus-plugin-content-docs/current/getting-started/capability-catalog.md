@@ -25,6 +25,8 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | 人間（パスワード・Session・JWT・2FA） | `github.com/pangolin-framework/pangolin/modules/identity` | Argon2id・短寿命 JWT・Refresh リプレイ防止・TOTP |
 | ヘッドレス機器／CLI 公開鍵チャレンジ応答 | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | 標準ライブラリ Ed25519（非推奨 `modules/deviceauth` の後継） |
 | システム間連携／委譲スクリプト | `github.com/pangolin-framework/pangolin/modules/apikey` | 作成者権限上限と `ScopePolicy`（`exact`/`subtree`/`allowlist`） |
+| フィッシング耐性 Passkeys / AAL3 MFA | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 純標準ライブラリ CBOR/COSE（ES256/EdDSA/RS256）・`signCount=0` 同期互換 |
+| 企業ディレクトリ同期と即時失効 | `github.com/pangolin-framework/pangolin/modules/scim` | 純標準ライブラリ RFC 7643/7644・Entra ID/Okta PATCH 互換・同一トランザクション失効 |
 | 自前マルチテナント IdP・MCP 保護 | `github.com/pangolin-framework/pangolin/modules/oidcserver` | 組み込み OIDC 認可サーバー |
 
 ### 3. HTTP・フロントエンド配信選定
@@ -43,6 +45,7 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | 単一集約の状態遷移制御 | `github.com/pangolin-framework/pangolin/platform/statemachine` | 軽量ライフサイクル管理 |
 | 永続化された多段階イベント待機・SLA | `github.com/pangolin-framework/pangolin/modules/workflow` | 長時間ワークフロー |
 | サービス間イベント駆動 Saga | `github.com/pangolin-framework/pangolin/modules/processmanager` | 非同期補償トランザクション |
+| 三態意思決定・静的型 CEL / DMN・時間条件ルール | `github.com/pangolin-framework/pangolin/modules/decisions`（`cel`、`ai`、`stateful`） | 純標準ライブラリ CGO ゼロ・3 DB SQL 変換・`modules/workflow/cel` 連携 |
 
 ---
 
@@ -122,10 +125,17 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | 任意モジュール | あり（`4960010`） | 承認ガバナンス・自己承認防止・スナップショット検証 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/tenantmanagement` | 任意モジュール | あり（`4960011`） | Host 専用テナント管理・暗号化 DSN（`http` 含む） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/processmanager` | 任意モジュール | あり | イベント駆動 Saga |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions` | 任意モジュール | あり（`4970001`） | 三態意思決定コア・`MinConfidence`・マスク済みログ |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/cel` | 任意モジュール | あり（`4970002`） | 純標準ライブラリ CEL / DMN / DAG・SQL 変換 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/stateful` | 任意モジュール | あり（`4970003`） | 8 種時間条件ルール・2 段階グループロック再計算 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow/cel` | ブリッジ | なし | 動的ワークフロー分岐 CEL 条件連携 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 任意モジュール | あり（`4970004`） | 純標準ライブラリ WebAuthn / Passkeys（AAL3 MFA） |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | 任意モジュール | あり（`4970005`） | RFC 7643/7644 プロビジョニング（`http` 含む） |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/ai` | 任意モジュール | なし | AI モデル契約 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aitools` | 任意モジュール | なし | 認可制御付きツール実行 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiagent` | 任意モジュール | なし | Agent ランタイム |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiworkspace` | 任意モジュール | あり | 動的 Scope 祖先チェーン解決 |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/decisions/ai` | ブリッジ | なし | 固定モデル AI 意思決定・一括構造化出力 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/mcp` | サブモジュール | なし | 別途 `go get`、`ScopeModeMultiScope` |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | コア内蔵 | なし | 公開統合テストハーネス（SQLite/Goose） |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | コア内蔵 | なし | 静的ガードレール・AI 鉄籠 |

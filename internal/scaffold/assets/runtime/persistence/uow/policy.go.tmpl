@@ -37,6 +37,34 @@ func OnCompleted(c context.Context, fn func(context.Context, Completion) error) 
 	return v.OnCompleted(fn)
 }
 
+// OnRootDisposed registers fn on the root operation's OnDisposed hook list,
+// ensuring fn runs strictly after the root transaction commits or rolls back
+// and releases its database connection and lock, even when registered inside a
+// Required or Nested child scope.
+func OnRootDisposed(c context.Context, fn func(context.Context, Completion) error) error {
+	if c == nil || fn == nil {
+		return ErrOptionsInvalid
+	}
+	v := currentView(c)
+	if v == nil {
+		return ErrRequired
+	}
+	r := v.root
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !v.live() {
+		return fail(ErrClosed, r.id, NotStarted, nil)
+	}
+	if r.completing && !(v.completion && !r.sealed) {
+		return fail(ErrBusy, r.id, NotStarted, nil)
+	}
+	if e := v.guardLocked(); e != nil {
+		return e
+	}
+	r.hooks[2] = append(r.hooks[2], fn)
+	return nil
+}
+
 // InWriteTransaction reports whether ctx carries a live ReadWrite root unit of
 // work (including Required ReadOnly child views joined inside a ReadWrite root).
 // Callers use this to bypass caches for Read-Your-Own-Writes consistency and

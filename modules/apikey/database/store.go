@@ -503,4 +503,54 @@ func (s *Store) ReleaseExpiryNotificationClaim(ctx context.Context, target scope
 	return err
 }
 
-var _ apikey.Store = (*Store)(nil)
+// RevokeCreatorBoundByUser atomically revokes every active creator_bound key
+// created by userID in tenantID inside the caller's writable UOW (or direct DB)
+// and returns the affected keys for cache invalidation and disconnect hooks.
+func (s *Store) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, reason string, at time.Time) ([]apikey.APIKey, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d := s.Dialect.Effective()
+	sel := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND creator_kind = 'user' AND creator_id = %s AND authority_mode = %s AND revoked_at IS NULL ORDER BY id ASC",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+	)
+	rows, err := exec.query(ctx, sel, tenantID, userID, string(apikey.AuthorityModeCreatorBound))
+	if err != nil {
+		return nil, err
+	}
+	var affected []apikey.APIKey
+	for rows.Next() {
+		k, err := scanAPIKey(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		affected = append(affected, k)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(affected) == 0 {
+		return nil, nil
+	}
+	ts := dbport.TimestampParam(d, at)
+	upd := fmt.Sprintf(
+		"UPDATE %s SET revoked_at = %s, revoke_reason = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND creator_kind = 'user' AND creator_id = %s AND authority_mode = %s AND revoked_at IS NULL",
+		s.table(),
+		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
+		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+	)
+	if _, err := exec.exec(ctx, upd, ts, reason, ts, tenantID, userID, string(apikey.AuthorityModeCreatorBound)); err != nil {
+		return nil, err
+	}
+	return affected, nil
+}
+
+var (
+	_ apikey.Store          = (*Store)(nil)
+	_ apikey.CreatorRevoker = (*Store)(nil)
+)

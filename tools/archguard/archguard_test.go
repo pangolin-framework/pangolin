@@ -580,3 +580,61 @@ var _ = m_notes.Input{}
 		t.Fatalf("unexpected contract/import violations: %+v (%v)", counts, violations)
 	}
 }
+
+func TestArchguardEnforcesV012ModuleIsolation(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const mp = "example.com/pf"
+	// Violations
+	write("platform/x/x.go", "package x\nimport _ \""+mp+"/modules/decisions\"\n")
+	write("modules/decisions/x.go", "package decisions\nimport _ \""+mp+"/modules/ai\"\n")
+	write("modules/workflow/x.go", "package workflow\nimport _ \""+mp+"/modules/decisions/cel\"\n")
+	write("modules/scim/x.go", "package scim\nimport _ \""+mp+"/transport/http\"\n")
+	write("modules/identity/x.go", "package identity\nimport _ \""+mp+"/modules/identity/webauthn\"\n")
+	write("modules/identity/y.go", "package identity\nimport _ \""+mp+"/modules/scim\"\n")
+	// Allowed bridges
+	write("modules/decisions/ai/bridge.go", "package ai\nimport _ \""+mp+"/modules/ai\"\n")
+	write("modules/workflow/cel/bridge.go", "package cel\nimport _ \""+mp+"/modules/decisions/cel\"\n")
+	write("modules/scim/http/handler.go", "package http\nimport _ \""+mp+"/transport/http\"\n")
+
+	violations, err := archguard.Check(archguard.Config{
+		RootDir:    root,
+		ModulePath: mp,
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	got := map[string]bool{}
+	for _, v := range violations {
+		if v.Rule == "V012_MODULE_ISOLATION" {
+			got[v.File] = true
+		}
+	}
+	wantBad := []string{
+		"platform/x/x.go",
+		"modules/decisions/x.go",
+		"modules/workflow/x.go",
+		"modules/scim/x.go",
+		"modules/identity/x.go",
+		"modules/identity/y.go",
+	}
+	for _, f := range wantBad {
+		if !got[f] {
+			t.Fatalf("expected V012_MODULE_ISOLATION on %s, got %v", f, got)
+		}
+	}
+	for _, okFile := range []string{"modules/decisions/ai/bridge.go", "modules/workflow/cel/bridge.go", "modules/scim/http/handler.go"} {
+		if got[okFile] {
+			t.Fatalf("unexpected V012_MODULE_ISOLATION on allowed bridge %s", okFile)
+		}
+	}
+}

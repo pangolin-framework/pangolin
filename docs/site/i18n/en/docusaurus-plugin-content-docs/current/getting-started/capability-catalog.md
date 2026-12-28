@@ -25,6 +25,8 @@ This page is the single authoritative package selection guide for engineers and 
 | Humans (passwords, sessions, JWT, 2FA) | `github.com/pangolin-framework/pangolin/modules/identity` | Argon2id, short-lived JWT, refresh replay guard, TOTP |
 | Headless devices / CLI public-key challenge-response | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | Pure stdlib Ed25519; replaces deprecated `modules/deviceauth` |
 | Service-to-service / delegated scripts | `github.com/pangolin-framework/pangolin/modules/apikey` | Creator-bound permission ceiling & `ScopePolicy` (`exact`/`subtree`/`allowlist`) |
+| Phishing-resistant Passkeys / AAL3 MFA | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 100% pure-stdlib CBOR/COSE (ES256/EdDSA/RS256) & synced `signCount=0` clone guard |
+| Enterprise directory sync & instant deprovisioning | `github.com/pangolin-framework/pangolin/modules/scim` | Pure-stdlib RFC 7643/7644, Entra ID/Okta PATCH quirks & atomic revocation |
 | Self-hosted multi-tenant IdP / MCP protection | `github.com/pangolin-framework/pangolin/modules/oidcserver` | Built-in OIDC authorization server |
 
 ### 3. HTTP & Frontend Delivery
@@ -43,6 +45,7 @@ This page is the single authoritative package selection guide for engineers and 
 | Single aggregate lifecycle transitions | `github.com/pangolin-framework/pangolin/platform/statemachine` | Lightweight state guard |
 | Durable multi-step event waits & SLAs | `github.com/pangolin-framework/pangolin/modules/workflow` | Persisted long-running workflows |
 | Cross-service event-driven sagas | `github.com/pangolin-framework/pangolin/modules/processmanager` | Asynchronous compensation coordination |
+| Tri-state decisions, static CEL / DMN & stateful rules | `github.com/pangolin-framework/pangolin/modules/decisions` (`cel`, `ai`, `stateful`) | Pure-stdlib zero CGO; 3-DB SQL transpilation & `modules/workflow/cel` bridge |
 
 ---
 
@@ -122,10 +125,17 @@ This page is the single authoritative package selection guide for engineers and 
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | Optional | Yes (`4960010`) | Approval governance, anti-self-approval, snapshot hash |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/tenantmanagement` | Optional | Yes (`4960011`) | Host-only tenant lifecycle & encrypted DSNs (incl. `http`) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/processmanager` | Optional | Yes | Event-driven saga manager |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions` | Optional | Yes (`4970001`) | Tri-state decision core, `MinConfidence` & redacted logs |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/cel` | Optional | Yes (`4970002`) | Pure-stdlib CEL / DMN tables / DAG & SQL transpilation |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/stateful` | Optional | Yes (`4970003`) | Eight stateful temporal rule classes & 2-stage recompute |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow/cel` | Bridge | No | Dynamic workflow branch CEL bridge |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | Optional | Yes (`4970004`) | Pure-stdlib WebAuthn / Passkeys (AAL3 MFA) |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | Optional | Yes (`4970005`) | RFC 7643/7644 provisioning (incl. `http` subpackage) |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/ai` | Optional | No | AI model contracts |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aitools` | Optional | No | Policy-gated tool calls |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiagent` | Optional | No | Agent runtime |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiworkspace` | Optional | Yes | Dynamic scope-ancestry policy resolution |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/decisions/ai` | Bridge | No | Pinned-model AI decision provider & batched outputs |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/mcp` | Sub-module | No | Separate `go get`; `ScopeModeMultiScope` |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | Core | No | Public integration test harness (SQLite/Goose) |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | Core | No | Static guardrails & AI iron cage |

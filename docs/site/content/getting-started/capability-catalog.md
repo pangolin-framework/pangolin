@@ -25,6 +25,8 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | 人（瀏覽器／App 帳密、Session、JWT、2FA） | `github.com/pangolin-framework/pangolin/modules/identity` | 含 Argon2id、短效 JWT、Refresh 防重放、TOTP 與代入 |
 | 無瀏覽器裝置／CLI 公鑰挑戰回應 | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | 純標準庫 Ed25519 認證，取代已棄用之 `modules/deviceauth` |
 | 系統對系統／委派腳本（權限天花板） | `github.com/pangolin-framework/pangolin/modules/apikey` | 含建立者權限天花板與 `ScopePolicy`（`exact`/`subtree`/`allowlist`） |
+| 防釣魚無密碼 Passkeys / AAL3 MFA | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 100% 純標準庫 CBOR/COSE（ES256/EdDSA/RS256）與同步型 `signCount=0` 複製偵測 |
+| 企業目錄自動佈建與離職即時斷流 | `github.com/pangolin-framework/pangolin/modules/scim` | 純標準庫 RFC 7643/7644、Entra ID/Okta PATCH 相容與同交易全鏈路撤權 |
 | 自建多租戶 IdP / 保護 MCP | `github.com/pangolin-framework/pangolin/modules/oidcserver` | 獨立 OIDC 授權伺服器模組 |
 
 ### 3. HTTP 與前端呈現選型
@@ -43,6 +45,7 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | 單一聚合根狀態圖與合法轉移 | `github.com/pangolin-framework/pangolin/platform/statemachine` | 輕量生命週期約束 |
 | 持久化多步驟等待事件與 SLA 計時 | `github.com/pangolin-framework/pangolin/modules/workflow` | 長流程持久化狀態 |
 | 跨服務事件驅動 Saga 與補償 | `github.com/pangolin-framework/pangolin/modules/processmanager` | 非同步分散式協調 |
+| 引擎中立三態決策、靜態型別 CEL / DMN 與跨時間規則 | `github.com/pangolin-framework/pangolin/modules/decisions`（含 `cel`、`ai`、`stateful`） | 純標準庫零 CGO；支援三庫 SQL 轉譯與 `modules/workflow/cel` 橋接 |
 
 ---
 
@@ -122,10 +125,17 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | 選用模組 | 是（`4960010`） | 簽核治理、防自簽與快照雜湊校驗 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/tenantmanagement` | 選用模組 | 是（`4960011`） | Host 專屬租戶主檔與加密 DSN（含 `http` 子套件） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/processmanager` | 選用模組 | 是 | 事件驅動 Saga |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions` | 選用模組 | 是（`4970001`） | 三態決策核心、`MinConfidence` 與脫敏紀錄 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/cel` | 選用模組 | 是（`4970002`） | 純標準庫 CEL / DMN 決策表 / DAG 與 SQL 轉譯 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/stateful` | 選用模組 | 是（`4970003`） | 八類跨時間狀態化規則與兩段組鎖重算 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow/cel` | 橋接套件 | 否 | 動態流程分支 CEL 條件橋接 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 選用模組 | 是（`4970004`） | 純標準庫 WebAuthn / Passkeys（AAL3 MFA） |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | 選用模組 | 是（`4970005`） | RFC 7643/7644 目錄佈建（含 `http` 子套件） |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/ai` | 選用模組 | 否 | AI 模型契約 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aitools` | 選用模組 | 否 | 受權限控管工具呼叫 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiagent` | 選用模組 | 否 | Agent 執行時期 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/aiworkspace` | 選用模組 | 是 | 動態 Scope 祖先鏈政策解析 |
+| **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/decisions/ai` | 橋接套件 | 否 | 固定版本 AI 決策提供者與多題批次輸出 |
 | **AI & MCP** | `github.com/pangolin-framework/pangolin/modules/mcp` | 獨立子模組 | 否 | 另行 `go get`，支援 `ScopeModeMultiScope` |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | 核心內建 | 否 | 公開整合測試工具箱（真實 SQLite/Goose） |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | 核心內建 | 否 | 靜態護欄與 AI 鐵籠模式 |

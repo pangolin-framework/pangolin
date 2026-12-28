@@ -17,6 +17,7 @@ const (
 	APIKeyKind    = "apikey"
 	DeviceKind    = "device"
 	PublicKeyKind = "pubkey"
+	WebAuthnKind  = "webauthn"
 )
 
 // Validated principal kinds. User and service identities stay distinct: a
@@ -35,6 +36,7 @@ const (
 	MethodAPIKey        = "apikey"
 	MethodDevice        = "device"
 	MethodPublicKey     = "pubkey"
+	MethodWebAuthn      = "webauthn"
 	MethodImpersonation = "impersonation"
 )
 

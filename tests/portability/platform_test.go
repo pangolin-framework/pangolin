@@ -37,12 +37,20 @@ import (
 	apikeydb "github.com/pangolin-framework/pangolin/modules/apikey/database"
 	"github.com/pangolin-framework/pangolin/modules/approval"
 	appdb "github.com/pangolin-framework/pangolin/modules/approval/database"
+	"github.com/pangolin-framework/pangolin/modules/decisions"
+	"github.com/pangolin-framework/pangolin/modules/decisions/cel"
+	celdb "github.com/pangolin-framework/pangolin/modules/decisions/cel/database"
+	decdb "github.com/pangolin-framework/pangolin/modules/decisions/database"
+	"github.com/pangolin-framework/pangolin/modules/decisions/stateful"
+	stfdb "github.com/pangolin-framework/pangolin/modules/decisions/stateful/database"
 	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
 	fm "github.com/pangolin-framework/pangolin/modules/filemanagement"
 	fmdb "github.com/pangolin-framework/pangolin/modules/filemanagement/database"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	iddb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	"github.com/pangolin-framework/pangolin/modules/identity/webauthn"
+	wadb "github.com/pangolin-framework/pangolin/modules/identity/webauthn/database"
 	"github.com/pangolin-framework/pangolin/modules/notification"
 	notidb "github.com/pangolin-framework/pangolin/modules/notification/database"
 	"github.com/pangolin-framework/pangolin/modules/objectlocking"
@@ -59,6 +67,8 @@ import (
 	pmdb "github.com/pangolin-framework/pangolin/modules/processmanager/database"
 	"github.com/pangolin-framework/pangolin/modules/pubkeyauth"
 	pkdb "github.com/pangolin-framework/pangolin/modules/pubkeyauth/database"
+	"github.com/pangolin-framework/pangolin/modules/scim"
+	scimdb "github.com/pangolin-framework/pangolin/modules/scim/database"
 	"github.com/pangolin-framework/pangolin/modules/serialnumber"
 	"github.com/pangolin-framework/pangolin/modules/sharelink"
 	shdb "github.com/pangolin-framework/pangolin/modules/sharelink/database"
@@ -143,44 +153,49 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 
 	// 1. Multi-engine deployment migrations + read-only compatibility check
 	sourceMap := map[string]fs.FS{
-		"tenant":            tenancydb.MigrationsFor(dialect.Engine),
-		"audit":             audit.MigrationsFor(dialect.Engine),
-		"scope":             migration.ScopeMigrationsFor(dialect.Engine),
-		"organization":      organization.MigrationsFor(dialect.Engine),
-		"events":            database.MigrationsFor(dialect.Engine),
-		"idempotency":       idempotency.MigrationsFor(dialect.Engine),
-		"jobs":              jobsdb.MigrationsFor(dialect.Engine),
-		"keyring":           keyringdb.MigrationsFor(dialect.Engine),
-		"permissions":       policydb.MigrationsFor(dialect.Engine),
-		"settings":          settingsdb.MigrationsFor(dialect.Engine),
-		"identity":          iddb.MigrationsFor(dialect.Engine),
-		"oidc":              os.DirFS(filepath.Join("..", "..", "modules", "identity", "oidc", "migrations_"+string(dialect.Engine))),
-		"apikey":            apikeydb.MigrationsFor(dialect.Engine),
-		"deviceauth":        devdb.MigrationsFor(dialect.Engine),
-		"i18n":              i18ndb.MigrationsFor(dialect.Engine),
-		"features":          featdb.MigrationsFor(dialect.Engine),
-		"blob":              blobdb.MigrationsFor(dialect.Engine),
-		"audit-chain":       audit.ChainMigrationsFor(dialect.Engine),
-		"jobs-cron":         jobsdb.CronMigrationsFor(dialect.Engine),
-		"webhook":           whdb.MigrationsFor(dialect.Engine),
-		"sharelink":         shdb.MigrationsFor(dialect.Engine),
-		"statemachine":      smdb.MigrationsFor(dialect.Engine),
-		"sequence":          sequence.MigrationsFor(dialect.Engine),
-		"objecttags":        otdb.MigrationsFor(dialect.Engine),
-		"objectversioning":  ovdb.MigrationsFor(dialect.Engine),
-		"workflow":          wfdb.MigrationsFor(dialect.Engine),
-		"processmanager":    pmdb.MigrationsFor(dialect.Engine),
-		"definitions":       defdb.MigrationsFor(dialect.Engine),
-		"tenantdb":          tdbstore.MigrationsFor(dialect.Engine),
-		"pubkeyauth":        pkdb.MigrationsFor(dialect.Engine),
-		"aiworkspace":       aiwsdb.MigrationsFor(dialect.Engine),
-		"scope-declarative": hierarchy.DeclarativeMigrationsFor(dialect.Engine),
-		"objectmetadata":    omdb.MigrationsFor(dialect.Engine),
-		"objectlocking":     oldb.MigrationsFor(dialect.Engine),
-		"notification":      notidb.MigrationsFor(dialect.Engine),
-		"filemanagement":    fmdb.MigrationsFor(dialect.Engine),
-		"approval":          appdb.MigrationsFor(dialect.Engine),
-		"tenantmanagement":  tmdb.MigrationsFor(dialect.Engine),
+		"tenant":             tenancydb.MigrationsFor(dialect.Engine),
+		"audit":              audit.MigrationsFor(dialect.Engine),
+		"scope":              migration.ScopeMigrationsFor(dialect.Engine),
+		"organization":       organization.MigrationsFor(dialect.Engine),
+		"events":             database.MigrationsFor(dialect.Engine),
+		"idempotency":        idempotency.MigrationsFor(dialect.Engine),
+		"jobs":               jobsdb.MigrationsFor(dialect.Engine),
+		"keyring":            keyringdb.MigrationsFor(dialect.Engine),
+		"permissions":        policydb.MigrationsFor(dialect.Engine),
+		"settings":           settingsdb.MigrationsFor(dialect.Engine),
+		"identity":           iddb.MigrationsFor(dialect.Engine),
+		"oidc":               os.DirFS(filepath.Join("..", "..", "modules", "identity", "oidc", "migrations_"+string(dialect.Engine))),
+		"apikey":             apikeydb.MigrationsFor(dialect.Engine),
+		"deviceauth":         devdb.MigrationsFor(dialect.Engine),
+		"i18n":               i18ndb.MigrationsFor(dialect.Engine),
+		"features":           featdb.MigrationsFor(dialect.Engine),
+		"blob":               blobdb.MigrationsFor(dialect.Engine),
+		"audit-chain":        audit.ChainMigrationsFor(dialect.Engine),
+		"jobs-cron":          jobsdb.CronMigrationsFor(dialect.Engine),
+		"webhook":            whdb.MigrationsFor(dialect.Engine),
+		"sharelink":          shdb.MigrationsFor(dialect.Engine),
+		"statemachine":       smdb.MigrationsFor(dialect.Engine),
+		"sequence":           sequence.MigrationsFor(dialect.Engine),
+		"objecttags":         otdb.MigrationsFor(dialect.Engine),
+		"objectversioning":   ovdb.MigrationsFor(dialect.Engine),
+		"workflow":           wfdb.MigrationsFor(dialect.Engine),
+		"processmanager":     pmdb.MigrationsFor(dialect.Engine),
+		"definitions":        defdb.MigrationsFor(dialect.Engine),
+		"tenantdb":           tdbstore.MigrationsFor(dialect.Engine),
+		"pubkeyauth":         pkdb.MigrationsFor(dialect.Engine),
+		"aiworkspace":        aiwsdb.MigrationsFor(dialect.Engine),
+		"scope-declarative":  hierarchy.DeclarativeMigrationsFor(dialect.Engine),
+		"objectmetadata":     omdb.MigrationsFor(dialect.Engine),
+		"objectlocking":      oldb.MigrationsFor(dialect.Engine),
+		"notification":       notidb.MigrationsFor(dialect.Engine),
+		"filemanagement":     fmdb.MigrationsFor(dialect.Engine),
+		"approval":           appdb.MigrationsFor(dialect.Engine),
+		"tenantmanagement":   tmdb.MigrationsFor(dialect.Engine),
+		"decisions":          decdb.MigrationsFor(dialect.Engine),
+		"decisions-cel":      celdb.MigrationsFor(dialect.Engine),
+		"decisions-stateful": stfdb.MigrationsFor(dialect.Engine),
+		"identity-webauthn":  wadb.MigrationsFor(dialect.Engine),
+		"scim":               scimdb.MigrationsFor(dialect.Engine),
 	}
 	if dialect.Engine == dbport.EnginePostgres {
 		sourceMap["scopecatalog"] = scopecatalog.MigrationsFor(dialect.Engine)
@@ -225,11 +240,16 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "filemanagement", DependsOn: []string{"scope"}, Directory: "filemanagement"},
 		{Module: "approval", DependsOn: []string{"scope"}, Directory: "approval"},
 		{Module: "tenantmanagement", DependsOn: []string{"tenant"}, Directory: "tenantmanagement"},
+		{Module: "decisions", DependsOn: []string{"scope"}, Directory: "decisions"},
+		{Module: "decisions-cel", DependsOn: []string{"decisions"}, Directory: "decisions-cel"},
+		{Module: "decisions-stateful", DependsOn: []string{"decisions"}, Directory: "decisions-stateful"},
+		{Module: "identity-webauthn", DependsOn: []string{"identity"}, Directory: "identity-webauthn"},
+		{Module: "scim", DependsOn: []string{"identity"}, Directory: "scim"},
 	}
 	if dialect.Engine == dbport.EnginePostgres {
 		mods = append(mods, migration.ModuleMigrations{Module: "scopecatalog", DependsOn: []string{"scope"}, Directory: "scopecatalog"})
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4960018, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4970005, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -2425,6 +2445,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	t.Run("V011ModulesPortability", func(t *testing.T) {
 		testV011ModulesPortability(t, h, dialect, mgr, aliceCtx, eventStore, cronStore, alice)
 	})
+	t.Run("V012ModulesPortability", func(t *testing.T) {
+		testV012ModulesPortability(t, h, dialect, mgr, aliceCtx)
+	})
 	t.Run("CachePortability", func(t *testing.T) {
 		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
 	})
@@ -2695,4 +2718,163 @@ func (a restrictedBooks) Authorize(ctx context.Context, code string) error {
 		return scope.ErrDenied
 	}
 	return a.Authorizer.Authorize(ctx, code)
+}
+
+func testV012ModulesPortability(
+	t *testing.T,
+	h engineHarness,
+	dialect dbport.Dialect,
+	mgr uow.UnitOfWorkManager,
+	aliceCtx context.Context,
+) {
+	t.Helper()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	b, ok := scope.Current(aliceCtx)
+	if !ok {
+		t.Fatalf("[%s] V012ModulesPortability missing scope binding", h.Name)
+	}
+
+	// 1. decisions/database (4970001)
+	decStore, err := decdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] decisions.NewStore: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return decStore.InsertLog(uctx, decisions.DecisionLogRecord{
+			TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+			DecisionID: "dec-v12-port", DecisionName: "port.credit", Provider: "cel",
+			Determined: true, InputRedacted: json.RawMessage(`{"secret":"***"}`), OutputRedacted: json.RawMessage(`true`), CreatedAt: now,
+		})
+	}); err != nil {
+		t.Fatalf("[%s] decisions.InsertLog: %v", h.Name, err)
+	}
+	if logs, err := decStore.ListLogs(aliceCtx, decisions.LogFilter{DecisionName: "port.credit", Limit: 10}); err != nil || len(logs) != 1 || logs[0].DecisionID != "dec-v12-port" {
+		t.Fatalf("[%s] decisions.ListLogs = (%+v, %v)", h.Name, logs, err)
+	}
+
+	// 2. decisions/cel/database (4970002)
+	celStore, err := celdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] cel.NewStore: %v", h.Name, err)
+	}
+	celMgr, err := cel.NewManager(celStore, clk, cel.DefaultCostLimits(), nil)
+	if err != nil {
+		t.Fatalf("[%s] cel.NewManager: %v", h.Name, err)
+	}
+	schema := map[string]any{"type": "object", "properties": map[string]any{"score": map[string]any{"type": "integer"}}}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		if _, err := celMgr.SaveDraft(uctx, b.Ref.TenantID, "port.score", schema, cel.RulesetSpec{Kind: cel.KindExpression, Expression: "score >= 70"}, "alice"); err != nil {
+			return err
+		}
+		if err := celMgr.UpsertTestCase(uctx, cel.TestCase{
+			TenantID: b.Ref.TenantID, DecisionName: "port.score", CaseID: "tc1", Name: "pass",
+			InputJSON: json.RawMessage(`{"score":80}`), ExpectedOutputJSON: json.RawMessage(`true`),
+		}); err != nil {
+			return err
+		}
+		_, err := celMgr.Publish(uctx, b.Ref.TenantID, "port.score", 1, schema)
+		return err
+	}); err != nil {
+		t.Fatalf("[%s] cel publish: %v", h.Name, err)
+	}
+	if rv, found, err := celStore.GetPublishedVersion(aliceCtx, b.Ref.TenantID, "port.score"); err != nil || !found || rv.Version != 1 {
+		t.Fatalf("[%s] cel.GetPublishedVersion = (%+v, %v, %v)", h.Name, rv, found, err)
+	}
+
+	// 3. decisions/stateful/database (4970003)
+	stfStore, err := stfdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] stateful.NewStore: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return stfStore.UpsertSubjectState(uctx, stateful.SubjectState{
+			TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+			RuleID: "port.hot", SubjectKey: "dev-1", GroupKey: "zone-a", State: stateful.StateActive,
+		}, 0)
+	}); err != nil {
+		t.Fatalf("[%s] stateful.UpsertSubjectState: %v", h.Name, err)
+	}
+	if cnt, err := stfStore.CountActiveSubjects(aliceCtx, "port.hot", "zone-a"); err != nil || cnt != 1 {
+		t.Fatalf("[%s] stateful.CountActiveSubjects = (%d, %v)", h.Name, cnt, err)
+	}
+
+	// 4. identity/webauthn/database (4970004)
+	waStore, err := wadb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] webauthn.NewStore: %v", h.Name, err)
+	}
+	cred := webauthn.Credential{
+		ID: "wac-port-1", TenantID: b.Ref.TenantID, AccountID: "alice", CredentialID: "cid-port-1",
+		PublicKeyCOSE: []byte{0xa1, 0x01, 0x02}, Algorithm: webauthn.AlgES256,
+		Name: "PortKey", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		return waStore.InsertCredential(uctx, cred)
+	}); err != nil {
+		t.Fatalf("[%s] webauthn.InsertCredential: %v", h.Name, err)
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		if err := waStore.UpdateCredentialUsage(uctx, b.Ref.TenantID, cred.ID, 0, 1, true, now.Add(time.Minute)); err != nil {
+			return err
+		}
+		return waStore.FreezeCredential(uctx, b.Ref.TenantID, cred.ID, "clone_detected", now.Add(2*time.Minute))
+	}); err != nil {
+		t.Fatalf("[%s] webauthn update/freeze: %v", h.Name, err)
+	}
+
+	// 5. scim/database (4970005)
+	scimStore, err := scimdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] scim.NewStore: %v", h.Name, err)
+	}
+	scimSvc, err := scim.NewService(scim.Config{ProviderID: "entra", Store: scimStore, UOW: mgr, Clock: clk})
+	if err != nil {
+		t.Fatalf("[%s] scim.NewService: %v", h.Name, err)
+	}
+	su, err := scimSvc.CreateUser(aliceCtx, scim.UserResource{
+		UserName: "port-scim@corp.test", DisplayName: "Port User",
+		Emails: []scim.EmailValue{{Value: "port-scim@corp.test", Primary: true}},
+	})
+	if err != nil {
+		t.Fatalf("[%s] scim.CreateUser: %v", h.Name, err)
+	}
+	if list, err := scimSvc.ListUsers(aliceCtx, `userName eq "port-scim@corp.test"`, 1, 10); err != nil || list.TotalResults != 1 {
+		t.Fatalf("[%s] scim.ListUsers = (%+v, %v)", h.Name, list, err)
+	}
+	if err := scimSvc.DeleteUser(aliceCtx, su.ID); err != nil {
+		t.Fatalf("[%s] scim.DeleteUser: %v", h.Name, err)
+	}
+}
+
+func TestV012PostgresRLSExtraction(t *testing.T) {
+	specs := []struct {
+		name string
+		fsys fs.FS
+		file string
+	}{
+		{"decisions", decdb.MigrationsFor(dbport.EnginePostgres), "4970001_decisions.sql"},
+		{"decisions-cel", celdb.MigrationsFor(dbport.EnginePostgres), "4970002_decisions_cel.sql"},
+		{"decisions-stateful", stfdb.MigrationsFor(dbport.EnginePostgres), "4970003_decisions_stateful.sql"},
+		{"identity-webauthn", wadb.MigrationsFor(dbport.EnginePostgres), "4970004_identity_webauthn.sql"},
+		{"scim", scimdb.MigrationsFor(dbport.EnginePostgres), "4970005_scim.sql"},
+	}
+	for _, sp := range specs {
+		t.Run(sp.name, func(t *testing.T) {
+			raw, err := fs.ReadFile(sp.fsys, sp.file)
+			if err != nil {
+				t.Fatalf("ReadFile %s: %v", sp.file, err)
+			}
+			filtered, rlsStmts, rlsTables, err := migration.ExtractPostgresRLS(raw)
+			if err != nil {
+				t.Fatalf("ExtractPostgresRLS(%s): %v", sp.file, err)
+			}
+			if len(filtered) == 0 || len(rlsStmts) == 0 || len(rlsTables) == 0 {
+				t.Fatalf("%s missing RLS extraction output: filtered=%d stmts=%d tables=%v", sp.file, len(filtered), len(rlsStmts), rlsTables)
+			}
+			if strings.Contains(strings.ToUpper(string(filtered)), "ROW LEVEL SECURITY") {
+				t.Fatalf("%s app_only filtered SQL still contains ROW LEVEL SECURITY", sp.file)
+			}
+		})
+	}
 }
