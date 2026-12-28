@@ -171,34 +171,28 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 	mux.HandleFunc("PUT "+base+"/Users/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		id := r.PathValue("id")
-		if err := checkUserIfMatch(r, opts.Service, id); err != nil {
-			return 0, nil, err
-		}
+		svc := opts.Service.WithIfMatch(strings.Join(r.Header.Values("If-Match"), ","))
 		var req scim.UserResource
 		if err := decode(r, &req); err != nil {
 			return 0, nil, err
 		}
-		u, err := opts.Service.ReplaceUser(r.Context(), id, req)
+		u, err := svc.ReplaceUser(r.Context(), id, req)
 		return http.StatusOK, u, err
 	}))
 	mux.HandleFunc("PATCH "+base+"/Users/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		id := r.PathValue("id")
-		if err := checkUserIfMatch(r, opts.Service, id); err != nil {
-			return 0, nil, err
-		}
+		svc := opts.Service.WithIfMatch(strings.Join(r.Header.Values("If-Match"), ","))
 		var req scim.PatchOp
 		if err := decode(r, &req); err != nil {
 			return 0, nil, err
 		}
-		u, err := opts.Service.PatchUser(r.Context(), id, req.Operations)
+		u, err := svc.PatchUser(r.Context(), id, req.Operations)
 		return http.StatusOK, u, err
 	}))
 	mux.HandleFunc("DELETE "+base+"/Users/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		id := r.PathValue("id")
-		if err := checkUserIfMatch(r, opts.Service, id); err != nil {
-			return 0, nil, err
-		}
-		return http.StatusNoContent, nil, opts.Service.DeleteUser(r.Context(), id)
+		svc := opts.Service.WithIfMatch(strings.Join(r.Header.Values("If-Match"), ","))
+		return http.StatusNoContent, nil, svc.DeleteUser(r.Context(), id)
 	}))
 
 	mux.HandleFunc("GET "+base+"/Groups", guard(false, func(r *http.Request) (int, any, error) {
@@ -226,34 +220,28 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 	mux.HandleFunc("PUT "+base+"/Groups/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		id := r.PathValue("id")
-		if err := checkGroupIfMatch(r, opts.Service, id); err != nil {
-			return 0, nil, err
-		}
+		svc := opts.Service.WithIfMatch(strings.Join(r.Header.Values("If-Match"), ","))
 		var req scim.GroupResource
 		if err := decode(r, &req); err != nil {
 			return 0, nil, err
 		}
-		g, err := opts.Service.ReplaceGroup(r.Context(), id, req)
+		g, err := svc.ReplaceGroup(r.Context(), id, req)
 		return http.StatusOK, g, err
 	}))
 	mux.HandleFunc("PATCH "+base+"/Groups/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		id := r.PathValue("id")
-		if err := checkGroupIfMatch(r, opts.Service, id); err != nil {
-			return 0, nil, err
-		}
+		svc := opts.Service.WithIfMatch(strings.Join(r.Header.Values("If-Match"), ","))
 		var req scim.PatchOp
 		if err := decode(r, &req); err != nil {
 			return 0, nil, err
 		}
-		g, err := opts.Service.PatchGroup(r.Context(), id, req.Operations)
+		g, err := svc.PatchGroup(r.Context(), id, req.Operations)
 		return http.StatusOK, g, err
 	}))
 	mux.HandleFunc("DELETE "+base+"/Groups/{id}", guard(true, func(r *http.Request) (int, any, error) {
 		id := r.PathValue("id")
-		if err := checkGroupIfMatch(r, opts.Service, id); err != nil {
-			return 0, nil, err
-		}
-		return http.StatusNoContent, nil, opts.Service.DeleteGroup(r.Context(), id)
+		svc := opts.Service.WithIfMatch(strings.Join(r.Header.Values("If-Match"), ","))
+		return http.StatusNoContent, nil, svc.DeleteGroup(r.Context(), id)
 	}))
 
 	return transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(mux), nil
@@ -279,43 +267,6 @@ func parsePage(r *http.Request) (startIndex, count int, countSet bool) {
 		}
 	}
 	return startIndex, 0, false
-}
-
-func checkIfMatch(r *http.Request, currentVersion string) error {
-	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
-	if ifMatch == "" || ifMatch == "*" {
-		return nil
-	}
-	for _, part := range strings.Split(ifMatch, ",") {
-		if strings.TrimSpace(part) == currentVersion {
-			return nil
-		}
-	}
-	return errPreconditionFailed
-}
-
-func checkUserIfMatch(r *http.Request, svc *scim.Service, id string) error {
-	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
-	if ifMatch == "" || ifMatch == "*" {
-		return nil
-	}
-	cur, err := svc.GetUser(r.Context(), id)
-	if err != nil {
-		return err
-	}
-	return checkIfMatch(r, cur.Meta.Version)
-}
-
-func checkGroupIfMatch(r *http.Request, svc *scim.Service, id string) error {
-	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
-	if ifMatch == "" || ifMatch == "*" {
-		return nil
-	}
-	cur, err := svc.GetGroup(r.Context(), id)
-	if err != nil {
-		return err
-	}
-	return checkIfMatch(r, cur.Meta.Version)
 }
 
 func writeSCIM(w http.ResponseWriter, status int, payload any) {
@@ -344,12 +295,11 @@ func writeSCIMError(w http.ResponseWriter, status int, scimType, detail string) 
 }
 
 var errBodyTooLarge = errors.New("request payload exceeds max size")
-var errPreconditionFailed = errors.New("precondition failed: ETag mismatch")
 
 func writeErr(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, errPreconditionFailed):
-		writeSCIMError(w, http.StatusPreconditionFailed, "", errPreconditionFailed.Error())
+	case errors.Is(err, scim.ErrPreconditionFailed):
+		writeSCIMError(w, http.StatusPreconditionFailed, "", scim.ErrPreconditionFailed.Error())
 	case errors.Is(err, errBodyTooLarge):
 		writeSCIMError(w, http.StatusRequestEntityTooLarge, "tooMany", errBodyTooLarge.Error())
 	case errors.Is(err, scim.ErrInvalidFilter):

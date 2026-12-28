@@ -22,3 +22,5 @@ Names are trimmed and stored with their spelling intact. Plain names use Go lowe
 Memory mode is immutable. To switch, rebuild from the authoritative data while offline and resolve conflicts before serving requests. The application owns database and keyring cleanup. Run `go test -count=1 ./modules/identity/...` and the separate OIDC module tests.
 
 Forward `AuthSnapshotValidator` through store wrappers to enable authentication caching. Cached grants require a live account revision and, when applicable, a non-revoked session. Stores without the validator are read directly. If deleting and replacing cache epochs both fail, the affected instance bypasses cached reads for its lifetime. `WebAuthnSessionVerified` reads the persisted session without extending idle time.
+
+If a cached account is inactive, the service reads its current state from the store before denying access. Reactivation never restores a revoked session.

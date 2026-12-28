@@ -32,9 +32,10 @@ type Config struct {
 // partition-locked recomputation (subject lock -> local event -> group lock
 // + SELECT COUNT(*)) and zero-drift Outbox emission.
 type Engine struct {
-	cfg   Config
-	mu    sync.RWMutex
-	rules map[string]RuleSpec
+	cfg    Config
+	mu     sync.RWMutex
+	rules  map[string]RuleSpec
+	leases sync.Map // leaseKey -> *heldLease
 }
 
 func NewEngine(cfg Config) (*Engine, error) {
@@ -125,6 +126,60 @@ func grpLockKey(ref scope.ScopeRef, ruleID, group string) string {
 	return fmt.Sprintf("stf:grp:%s:%s:%s:%s:%s", ref.TenantID, ref.Kind, ref.ID, ruleID, group)
 }
 
+type leaseKey struct{ root, key string }
+type heldLease struct {
+	ready chan struct{}
+	lease lock.Lease
+	err   error
+}
+
+// Scope.ID identifies the same root across Required/Nested views and local
+// dispatch. Never share a lease with an independent transaction.
+func (e *Engine) acquire(ctx context.Context, key string) (func(), error) {
+	sc, ok := uow.Current(ctx)
+	if !ok {
+		l, err := lock.AcquireWait(ctx, e.cfg.Locker, key, e.cfg.LockTTL)
+		if err != nil {
+			return nil, err
+		}
+		return func() { _ = l.Release(context.WithoutCancel(ctx)) }, nil
+	}
+	k := leaseKey{sc.ID(), key}
+	h := &heldLease{ready: make(chan struct{})}
+	if existing, loaded := e.leases.LoadOrStore(k, h); loaded {
+		prev := existing.(*heldLease)
+		select {
+		case <-prev.ready:
+			if prev.err != nil {
+				return nil, prev.err
+			}
+			// Revalidate ownership before reuse, including after long-running callbacks.
+			if err := prev.lease.Renew(ctx, e.cfg.LockTTL); err != nil {
+				return nil, uow.Fail(ctx, err)
+			}
+			return func() {}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	defer close(h.ready)
+	h.lease, h.err = lock.AcquireWait(ctx, e.cfg.Locker, key, e.cfg.LockTTL)
+	if h.err == nil {
+		h.err = uow.OnRootDisposed(ctx, func(c context.Context, _ uow.Completion) error {
+			defer e.leases.Delete(k)
+			return h.lease.Release(c)
+		})
+		if h.err != nil {
+			_ = h.lease.Release(context.WithoutCancel(ctx))
+		}
+	}
+	if h.err != nil {
+		e.leases.Delete(k)
+		return nil, h.err
+	}
+	return func() {}, nil
+}
+
 // IngestResult summarizes one observation or timer evaluation.
 type IngestResult struct {
 	State                 State
@@ -193,22 +248,11 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 		}
 	}
 
-	lease, err := lock.AcquireWait(ctx, e.cfg.Locker, subjLockKey(b.Ref, rule.ID, obs.SubjectKey), e.cfg.LockTTL)
+	release, err := e.acquire(ctx, subjLockKey(b.Ref, rule.ID, obs.SubjectKey))
 	if err != nil {
 		return IngestResult{}, err
 	}
-	releaseOnReturn := true
-	if uow.InWriteTransaction(ctx) {
-		if rErr := uow.OnRootDisposed(ctx, func(hctx context.Context, _ uow.Completion) error {
-			return lease.Release(context.WithoutCancel(hctx))
-		}); rErr == nil {
-			releaseOnReturn = false
-		}
-	}
-	if releaseOnReturn {
-		defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
-	}
-
+	defer release()
 	var out IngestResult
 	err = e.withinTx(ctx, func(txCtx context.Context) error {
 		st, exists, err := e.cfg.Store.GetSubjectState(txCtx, rule.ID, obs.SubjectKey)
@@ -341,22 +385,11 @@ func (e *Engine) RecomputeGroup(ctx context.Context, chg SubjectActiveChanged) (
 	if !found {
 		return nil, ErrNotFound
 	}
-	lease, err := lock.AcquireWait(ctx, e.cfg.Locker, grpLockKey(b.Ref, rule.ID, chg.GroupKey), e.cfg.LockTTL)
+	release, err := e.acquire(ctx, grpLockKey(b.Ref, rule.ID, chg.GroupKey))
 	if err != nil {
 		return nil, err
 	}
-	releaseOnReturn := true
-	if _, inUOW := uow.Current(ctx); inUOW {
-		if rErr := uow.OnRootDisposed(ctx, func(hctx context.Context, _ uow.Completion) error {
-			return lease.Release(context.WithoutCancel(hctx))
-		}); rErr == nil {
-			releaseOnReturn = false
-		}
-	}
-	if releaseOnReturn {
-		defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
-	}
-
+	defer release()
 	count, err := e.cfg.Store.CountActiveSubjects(ctx, rule.ID, chg.GroupKey)
 	if err != nil {
 		return nil, err
@@ -451,17 +484,9 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 		if !found {
 			continue
 		}
-		lease, err := lock.AcquireWait(ctx, e.cfg.Locker, subjLockKey(b.Ref, rule.ID, item.SubjectKey), e.cfg.LockTTL)
+		release, err := e.acquire(ctx, subjLockKey(b.Ref, rule.ID, item.SubjectKey))
 		if err != nil {
 			return processed, err
-		}
-		releaseAfterTx := true
-		if uow.InWriteTransaction(ctx) {
-			if rErr := uow.OnRootDisposed(ctx, func(hctx context.Context, _ uow.Completion) error {
-				return lease.Release(context.WithoutCancel(hctx))
-			}); rErr == nil {
-				releaseAfterTx = false
-			}
 		}
 		err = e.withinTx(ctx, func(txCtx context.Context) error {
 			st, exists, err := e.cfg.Store.GetSubjectState(txCtx, rule.ID, item.SubjectKey)
@@ -501,9 +526,7 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 			}
 			return nil
 		})
-		if releaseAfterTx {
-			_ = lease.Release(context.WithoutCancel(ctx))
-		}
+		release()
 		if err != nil {
 			return processed, err
 		}

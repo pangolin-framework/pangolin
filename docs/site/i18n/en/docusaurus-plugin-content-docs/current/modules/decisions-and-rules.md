@@ -41,3 +41,5 @@ panGOlin `v0.12.0` delivers a 100% pure Go stdlib, zero-CGO decision stack porta
 - Includes side-effect-free in-memory `Simulate` for pre-publish timeline previews.
 
 Decision logs redact inputs and outputs by declared type and digest binary fields. CEL prefix, suffix and substring predicates are case-sensitive on all three engines. Moving an active subject recomputes both groups.
+
+Logs apply redaction tags before expanding embedded fields. Numeric tables account for open endpoints and integer domains when analyzing `not(...)`. Repeated operations in a root unit of work renew the same partition lease. Loss of the lease forces rollback.

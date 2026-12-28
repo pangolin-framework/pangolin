@@ -120,3 +120,5 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 - **[永続化バックグラウンドジョブ（Jobs）](jobs.md)**：時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びます。
 
 Identity と API キーはキャッシュがヒットしても Store で有効性を確認します。ラッパーが `AuthSnapshotValidator` または `KeySnapshotValidator` を転送しない場合、Store を直接参照します。バージョンキーの削除と更新が両方失敗した場合、そのインスタンスはキャッシュの利用を停止します。JSON のキーには `Host` が含まれます。旧形式で区別できない `host` のキーは元のスコープから再作成してください。
+
+キャッシュでアカウントが無効な場合、Identity はストアで現在の状態を確認します。アカウントを再有効化しても失効したセッションは復活しません。

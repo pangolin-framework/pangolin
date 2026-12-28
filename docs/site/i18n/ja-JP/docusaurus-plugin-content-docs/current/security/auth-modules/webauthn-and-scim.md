@@ -26,3 +26,5 @@ description: panGOlin v0.12.0 純標準ライブラリ WebAuthn / Passkeys（AAL
 - **即時一括失効**：`active=false` または `DELETE /Users/{id}` 時に **単一の書込 UOW** 内でアカウント停止・全 Session / Refresh Token 失効・`APIKeys.RevokeCreatorBoundByUser`・`OIDCRevoker.RevokeSubjectGrants`・SCIM ロール解除・`platform/audit` 記録を原子実行します。
 
 更新前に identity のマイグレーション `4970006` を適用し、OP に `identityadapter.WebAuthnACR` を接続します。既存のセッションで AAL3 を取得するには WebAuthn で再認証してください。複製検出時はログインのロールバック後に別のトランザクションで資格情報を凍結し、監査記録を保存します。プロセス内のフックの失敗を監視してください。SCIM はコミット後に成功を返し、無効化要求の再送時も失効処理を行います。
+
+SCIM のユーザーとグループの PUT、PATCH、DELETE では `If-Match` を指定できます。バージョンが古い場合は 412、名前が重複する場合は 409 を返します。メール形式でないユーザー名を無効化するとき、メールアドレスを省略すると既存の値を保持します。

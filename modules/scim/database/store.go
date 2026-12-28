@@ -223,12 +223,22 @@ func (s *Store) UpdateUser(ctx context.Context, u scim.UserResource, expectedVer
 		return err
 	}
 	if res.RowsAffected == 0 {
-		return scim.ErrConflict
+		return scim.ErrVersionConflict
 	}
 	return nil
 }
 
-func (s *Store) DeleteUser(ctx context.Context, tenantID, id string) error {
+func (s *Store) DeleteUser(ctx context.Context, tenantID, id string, version int64, cleanup func() error) error {
+	if err := s.deleteResource(ctx, s.usersTable(), tenantID, id, version); err != nil {
+		return err
+	}
+	if cleanup != nil {
+		return uow.Fail(ctx, cleanup())
+	}
+	return nil
+}
+
+func (s *Store) deleteResource(ctx context.Context, table, tenantID, id string, version int64) error {
 	if err := requireTenantScope(ctx, tenantID); err != nil {
 		return err
 	}
@@ -240,15 +250,19 @@ func (s *Store) DeleteUser(ctx context.Context, tenantID, id string) error {
 		return err
 	}
 	d := s.Dialect.Effective()
-	q := fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND id = %s", s.usersTable(), d.Placeholder(1), d.Placeholder(2))
-	res, err := ex.Exec(ctx, q, tenantID, id)
+	q := fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND id = %s AND version = %s", table, d.Placeholder(1), d.Placeholder(2), d.Placeholder(3))
+	res, err := ex.Exec(ctx, q, tenantID, id, version)
 	if err != nil {
 		return err
 	}
 	if res.RowsAffected == 0 {
-		return scim.ErrNotFound
+		return scim.ErrVersionConflict
 	}
-	return nil
+	if table == s.groupsTable() {
+		// Also clean up when SQLite foreign-key enforcement is disabled.
+		_, err = ex.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND group_id = %s", s.membersTable(), d.Placeholder(1), d.Placeholder(2)), tenantID, id)
+	}
+	return err
 }
 
 func (s *Store) ListUsers(ctx context.Context, tenantID string, lq scim.ListQuery) ([]scim.UserResource, int, error) {
@@ -445,36 +459,13 @@ func (s *Store) UpdateGroup(ctx context.Context, g scim.GroupResource, expectedV
 		return err
 	}
 	if res.RowsAffected == 0 {
-		return scim.ErrConflict
+		return scim.ErrVersionConflict
 	}
 	return s.syncGroupMembersTx(ctx, ex, g)
 }
 
-func (s *Store) DeleteGroup(ctx context.Context, tenantID, id string) error {
-	if err := requireTenantScope(ctx, tenantID); err != nil {
-		return err
-	}
-	if err := uow.Check(ctx, true); err != nil {
-		return err
-	}
-	ex, err := dbport.Current(ctx)
-	if err != nil {
-		return err
-	}
-	d := s.Dialect.Effective()
-	delMem := fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND group_id = %s", s.membersTable(), d.Placeholder(1), d.Placeholder(2))
-	if _, err := ex.Exec(ctx, delMem, tenantID, id); err != nil {
-		return err
-	}
-	q := fmt.Sprintf("DELETE FROM %s WHERE tenant_id = %s AND id = %s", s.groupsTable(), d.Placeholder(1), d.Placeholder(2))
-	res, err := ex.Exec(ctx, q, tenantID, id)
-	if err != nil {
-		return err
-	}
-	if res.RowsAffected == 0 {
-		return scim.ErrNotFound
-	}
-	return nil
+func (s *Store) DeleteGroup(ctx context.Context, tenantID, id string, version int64) error {
+	return s.deleteResource(ctx, s.groupsTable(), tenantID, id, version)
 }
 
 func (s *Store) ListGroups(ctx context.Context, tenantID string, lq scim.ListQuery) ([]scim.GroupResource, int, error) {

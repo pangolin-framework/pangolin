@@ -2856,7 +2856,7 @@ func testV012ModulesPortability(
 		t.Fatalf("[%s] webauthn.NewStore: %v", h.Name, err)
 	}
 	cred := webauthn.Credential{
-		ID: "wac-port-1", TenantID: b.Ref.TenantID, AccountID: "alice", CredentialID: "cid-port-1",
+		ID: "wac-port-1", TenantID: b.Ref.TenantID, AccountID: "alice", CredentialID: strings.Repeat("x", 1364),
 		PublicKeyCOSE: []byte{0xa1, 0x01, 0x02}, Algorithm: webauthn.AlgES256,
 		Name: "PortKey", CreatedAt: now, UpdatedAt: now,
 	}
@@ -2893,7 +2893,43 @@ func testV012ModulesPortability(
 	if list, err := scimSvc.ListUsers(aliceCtx, `userName eq "port-scim@corp.test"`, 1, 10); err != nil || list.TotalResults != 1 {
 		t.Fatalf("[%s] scim.ListUsers = (%+v, %v)", h.Name, list, err)
 	}
-	if err := scimSvc.DeleteUser(aliceCtx, su.ID); err != nil {
+	gSCIM, err := scimSvc.CreateGroup(aliceCtx, scim.GroupResource{DisplayName: "Port team", Members: []scim.GroupMember{{Value: su.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(fn func(context.Context) error) error {
+		return mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
+	}
+	if err := write(func(tx context.Context) error {
+		return scimStore.DeleteGroup(tx, b.Ref.TenantID, gSCIM.ID, gSCIM.Version+1)
+	}); !errors.Is(err, scim.ErrVersionConflict) {
+		t.Fatalf("stale group delete: %v", err)
+	}
+	failed := errors.New("revocation failed")
+	for _, stale := range []bool{true, false} {
+		version, want := su.Version, failed
+		if stale {
+			version++
+			want = scim.ErrVersionConflict
+		}
+		called := false
+		err := write(func(tx context.Context) error {
+			return scimStore.DeleteUser(tx, b.Ref.TenantID, su.ID, version, func() error { called = true; return failed })
+		})
+		if !errors.Is(err, want) || called == stale {
+			t.Fatalf("stale=%t cleanup=%t error=%v", stale, called, err)
+		}
+		if got, err := scimSvc.GetUser(aliceCtx, su.ID); err != nil || got.Version != su.Version {
+			t.Fatalf("user after failed delete: %v %v", got, err)
+		}
+		if groups, err := scimStore.ListUserGroups(aliceCtx, b.Ref.TenantID, su.ID); err != nil || len(groups) != 1 || groups[0].ID != gSCIM.ID {
+			t.Fatalf("memberships after failed delete: %v %v", groups, err)
+		}
+	}
+	if err := scimSvc.WithIfMatch(gSCIM.Meta.Version).DeleteGroup(aliceCtx, gSCIM.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := scimSvc.WithIfMatch(su.Meta.Version).DeleteUser(aliceCtx, su.ID); err != nil {
 		t.Fatalf("[%s] scim.DeleteUser: %v", h.Name, err)
 	}
 }

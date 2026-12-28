@@ -334,3 +334,53 @@ func TestCELSQLTranspileDMNAndGraphFixes(t *testing.T) {
 		t.Fatalf("expected typed graph to reject unknown_var, got %v", err)
 	}
 }
+
+func TestComplementDomainOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		typ         cel.Type
+		left, right string
+		overlap     bool
+	}{
+		{cel.TypeInt, "not(>100)", "not(<=100)", false},
+		{cel.TypeDouble, "not(>100)", "not(<100)", true},
+		{cel.TypeDouble, "not(>=100)", "not(<100)", false},
+		{cel.TypeInt, "not(<=0)", "not(>=1)", false},
+		{cel.TypeDouble, "not(<=0)", "not(>=1)", true},
+		{cel.TypeUint, "not(>=0)", "-", false},
+		{cel.TypeInt, "not(-)", "-", false},
+		{cel.TypeInt, "not([1..4], >=8)", "not(<1, (4..8))", false},
+		{cel.TypeInt, "not(not(<=0))", "not(<=0)", false},
+		{cel.Type{Kind: cel.KindInt, Nullable: true}, "not(>100)", "not(<=100)", true},
+	} {
+		for _, pair := range [][2]string{{tc.left, tc.right}, {tc.right, tc.left}} {
+			_, err := cel.CompileDecisionTable(cel.DecisionTableSpec{HitPolicy: cel.HitUnique, Inputs: []string{"x"}, Outputs: []string{"out"}, Rules: []cel.TableRule{
+				{Inputs: []string{pair[0]}, Outputs: []any{"a"}}, {Inputs: []string{pair[1]}, Outputs: []any{"b"}}}}, cel.NewTypeEnv().Declare("x", tc.typ))
+			if (err != nil) != tc.overlap || err != nil && !strings.Contains(err.Error(), "overlap") {
+				t.Errorf("%v %v overlap=%v err=%v", tc.typ, pair, tc.overlap, err)
+			}
+		}
+	}
+}
+
+func TestComplementGapsAndRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		left string
+		gap  bool
+	}{{"not(>100)", false}, {"not(>=100)", true}} {
+		ct, err := cel.CompileDecisionTable(cel.DecisionTableSpec{HitPolicy: cel.HitUnique, Inputs: []string{"x"}, Outputs: []string{"out"}, Rules: []cel.TableRule{
+			{Inputs: []string{tc.left}, Outputs: []any{"a"}}, {Inputs: []string{"not(<=100)"}, Outputs: []any{"b"}}}}, cel.NewTypeEnv().Declare("x", cel.TypeInt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gaps := ct.Analysis.Gaps; tc.gap && (len(gaps) != 1 || gaps[0].Range != "[100..100]") || !tc.gap && len(gaps) != 0 {
+			t.Fatalf("gaps %v", gaps)
+		}
+		for x, want := range map[int64]string{99: "a", 100: "a", 101: "b"} {
+			got, ok, err := ct.Eval(t.Context(), map[string]any{"x": x})
+			missing := tc.gap && x == 100
+			if err != nil || ok == missing || ok && got != want {
+				t.Fatalf("x=%d result=%v matched=%t err=%v", x, got, ok, err)
+			}
+		}
+	}
+}

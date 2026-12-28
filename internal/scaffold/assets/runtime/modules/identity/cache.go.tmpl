@@ -189,30 +189,35 @@ func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID, ses
 		return entry.Value.toAccount(), nil
 	}
 	acc, err := read()
-	// Only a cold account and a freshly read session can skip revalidation.
-	if err != nil || acc.State != StateActive || (loaded && sessionID == "") {
-		return acc, err
+	if err != nil {
+		return Account{}, err
 	}
-
-	if err := v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, acc.Revision); err != nil {
-		if errors.Is(err, ErrSessionRevoked) && !loaded {
-			fresh, ferr := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
-			if ferr != nil || fresh.State != StateActive {
-				return fresh, ferr
-			}
-			if sessionID != "" {
-				if verr := v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, fresh.Revision); verr != nil {
-					if errors.Is(verr, ErrSessionRevoked) {
-						return Account{}, ErrSessionRevoked
-					}
-					return Account{}, verr
-				}
-			}
-			return fresh, nil
+	// A cached denial can outlive activation when the writer lost cache access.
+	// A fresh active account still needs to be checked against any cached session.
+	if !loaded && acc.State != StateActive {
+		fresh, e := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+		if e != nil {
+			return Account{}, e
 		}
-		if sessionID == "" && errors.Is(err, ErrSessionRevoked) {
-			return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+		acc = snapshotFromAccount(fresh).toAccount()
+		loaded = true
+	}
+	if acc.State != StateActive || (loaded && sessionID == "") {
+		return acc, nil
+	}
+	err = v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, acc.Revision)
+	if !loaded && errors.Is(err, ErrSessionRevoked) {
+		fresh, e := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+		if e != nil {
+			return Account{}, e
 		}
+		acc = snapshotFromAccount(fresh).toAccount()
+		if acc.State != StateActive || sessionID == "" {
+			return acc, nil
+		}
+		err = v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, acc.Revision)
+	}
+	if err != nil {
 		return Account{}, err
 	}
 	return acc, nil

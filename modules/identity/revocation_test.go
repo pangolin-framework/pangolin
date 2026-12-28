@@ -230,3 +230,68 @@ func TestRevokeSessionDeferredAndKeepSessionUnderCacheOutage(t *testing.T) {
 		t.Fatalf("kept session JWT unexpectedly rejected on peer after password change under cache outage: %v", err)
 	}
 }
+
+func TestReactivatedCache(t *testing.T) {
+	c := bound(t)
+	clk := clock.NewSentinelFake()
+	mem, e := kcache.NewMemory(128, clk)
+	must(t, e)
+	cs := &deleteError{Memory: mem, failSet: true}
+	ks, e := keyring.NewMemoryStore()
+	must(t, e)
+	kr, e := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+	must(t, e)
+	cfg := identity.Config{Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://t", Audience: "api", Cache: cs, CacheTTL: time.Minute, Clock: clk}
+	writer, e := identity.NewService(cfg)
+	must(t, e)
+	reader, e := identity.NewService(cfg)
+	must(t, e)
+	a, e := writer.CreateExternalAccount(c, "t-1", "alice@example.com", "alice", "Alice")
+	must(t, e)
+	_, e = writer.SuspendAccountSystem(c, "t-1", a.ID, "test")
+	must(t, e)
+	if reader.CheckAccountActive(c, "t-1", a.ID) == nil {
+		t.Fatal("expected suspension")
+	}
+	if _, _, err := reader.VerifySession(c, "invalid"); err == nil {
+		t.Fatal("accepted missing session")
+	}
+	cs.fail = true
+	a, e = writer.ActivateAccountSystem(c, "t-1", a.ID)
+	must(t, e)
+	cs.fail = false
+	tok, e := writer.IssueTokensForPasskeyLogin(c, "t-1", a.ID, nil, true, "", "")
+	must(t, e)
+	_, _, writerErr := writer.VerifySession(c, tok.SessionToken)
+	_, _, peerErr := reader.VerifySession(c, tok.SessionToken)
+	if peerErr != nil || writerErr != nil {
+		t.Errorf("state=%s, writer=%v peer=%v", a.State, writerErr, peerErr)
+	}
+
+	cs.fail = true
+	_, e = writer.SuspendAccountSystem(c, "t-1", a.ID, "second")
+	must(t, e)
+	_, e = writer.ActivateAccountSystem(c, "t-1", a.ID)
+	must(t, e)
+	cs.fail = false
+	if _, _, err := reader.VerifySession(c, tok.SessionToken); err == nil {
+		t.Fatal("reactivation revived revoked session")
+	}
+	fresh, e := writer.IssueTokensForPasskeyLogin(c, "t-1", a.ID, nil, true, "", "")
+	must(t, e)
+	_, _, e = reader.VerifySession(c, fresh.SessionToken)
+	must(t, e)
+	cfg.RequireApproval = true
+	approver, e := identity.NewService(cfg)
+	must(t, e)
+	b, e := approver.Register(c, identity.RegisterRequest{TenantID: "t-1", Username: "pending", Email: "pending@example.test", Password: "StrongPassword!123"})
+	must(t, e)
+	if !errors.Is(reader.CheckAccountActive(c, "t-1", b.ID), identity.ErrAccountPending) {
+		t.Fatal("expected pending")
+	}
+	cs.fail = true
+	_, e = approver.ApproveAccount(c, allowAll{}, b.ID)
+	must(t, e)
+	cs.fail = false
+	must(t, reader.CheckAccountActive(c, "t-1", b.ID))
+}

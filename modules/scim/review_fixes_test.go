@@ -217,3 +217,130 @@ func TestSCIMIdentitySyncPatchAndMemoryStore(t *testing.T) {
 		t.Fatalf("MemoryStore Meta.Version = %q", g2.Meta.Version)
 	}
 }
+
+func TestEmailFallbackOnDisable(t *testing.T) {
+	c := bindSCIMTenant(t, "t-1")
+	ks, e := keyring.NewMemoryStore()
+	if e != nil {
+		t.Fatal(e)
+	}
+	kr, e := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+	if e != nil {
+		t.Fatal(e)
+	}
+	ids, e := identity.NewService(identity.Config{Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://t", Audience: "api"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	svc, e := scim.NewService(scim.Config{ProviderID: "p", Store: scim.NewMemoryStore(), Identity: ids})
+	if e != nil {
+		t.Fatal(e)
+	}
+	u, e := svc.CreateUser(c, scim.UserResource{UserName: "alice@example.test", Emails: []scim.EmailValue{{Value: "alice@example.test"}}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	active := false
+	_, err := svc.ReplaceUser(c, u.ID, scim.UserResource{UserName: u.UserName, Active: &active})
+	acc, e := ids.GetAccount(c, "t-1", u.AccountID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if err != nil || acc.State != identity.StateSuspended {
+		t.Fatalf("PUT active=false error=%v identity=%s", err, acc.State)
+	}
+
+	u, err = svc.PatchUser(c, u.ID, []scim.PatchOperation{{Op: "replace", Path: "active", Value: true}, {Op: "replace", Path: "emails", Value: []any{map[string]any{"value": "different@example.test"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, e = ids.GetAccount(c, "t-1", u.AccountID)
+	if e != nil || acc.State != identity.StateActive || acc.Email != "different@example.test" {
+		t.Fatalf("reactivate: %v %v %s", e, acc.State, acc.Email)
+	}
+	_, err = svc.PatchUser(c, u.ID, []scim.PatchOperation{{Op: "remove", Path: "emails"}, {Op: "replace", Path: "active", Value: false}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, e = ids.GetAccount(c, "t-1", u.AccountID)
+	if e != nil || acc.State != identity.StateSuspended || acc.Email != u.UserName {
+		t.Fatalf("remove: %v %v %s", e, acc.State, acc.Email)
+	}
+
+	plain, err := svc.CreateUser(c, scim.UserResource{UserName: "plain", Emails: []scim.EmailValue{{Value: "plain@example.test"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		disabled, err := svc.ReplaceUser(c, plain.ID, scim.UserResource{UserName: plain.UserName, Active: &active})
+		if err != nil || disabled.IsActive() || disabled.PrimaryEmail() != "plain@example.test" {
+			t.Fatalf("disable non-email username: %+v %v", disabled, err)
+		}
+	}
+	acc, err = ids.GetAccount(c, "t-1", plain.AccountID)
+	if err != nil || acc.State != identity.StateSuspended || acc.Email != "plain@example.test" {
+		t.Fatalf("identity state %v email %q err %v", acc.State, acc.Email, err)
+	}
+}
+
+func TestConditionalMutationIsolation(t *testing.T) {
+	ctx := bindSCIMTenant(t, "t-1")
+	st := scim.NewMemoryStore()
+	svc, err := scim.NewService(scim.Config{ProviderID: "p", Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := svc.CreateUser(ctx, scim.UserResource{UserName: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := svc.CreateGroup(ctx, scim.GroupResource{DisplayName: "dev", Members: []scim.GroupMember{{Value: u.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := svc.WithIfMatch(`W/"7",W/"8"`)
+	ops := []scim.PatchOperation{{Op: "replace", Path: "displayName", Value: "new"}}
+	check := func(err error) {
+		t.Helper()
+		if !errors.Is(err, scim.ErrPreconditionFailed) {
+			t.Fatalf("expected precondition failure, got %v", err)
+		}
+	}
+	_, err = stale.ReplaceUser(ctx, u.ID, u)
+	check(err)
+	_, err = stale.PatchUser(ctx, u.ID, ops)
+	check(err)
+	_, err = stale.ReplaceGroup(ctx, g.ID, g)
+	check(err)
+	_, err = stale.PatchGroup(ctx, g.ID, ops)
+	check(err)
+	check(stale.DeleteGroup(ctx, g.ID))
+	check(stale.DeleteUser(ctx, u.ID))
+	check(svc.WithIfMatch("*").DeleteGroup(ctx, "missing"))
+	valid := svc.WithIfMatch(` W/"9", W/"1" `)
+	updated, err := valid.PatchGroup(ctx, g.ID, ops)
+	if err != nil || updated.Version != 2 {
+		t.Fatalf("conditional group patch: %+v %v", updated, err)
+	}
+	if err := st.DeleteGroup(ctx, "t-1", g.ID, g.Version); !errors.Is(err, scim.ErrVersionConflict) {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("revoke")
+	err = st.DeleteUser(ctx, "t-1", u.ID, u.Version, func() error {
+		if _, e := valid.PatchUser(ctx, u.ID, ops); !errors.Is(e, scim.ErrPreconditionFailed) {
+			t.Fatalf("update during delete: %v", e)
+		}
+		check(valid.DeleteUser(ctx, u.ID))
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatal(err)
+	}
+	if err := valid.DeleteUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(valid.DeleteUser(ctx, u.ID))
+	if err := svc.DeleteGroup(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+}
