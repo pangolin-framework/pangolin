@@ -310,22 +310,24 @@ func setEnterpriseField(u *UserResource, verb, field string, val any) error {
 		if !ok {
 			return fmt.Errorf("%w: manager must be object", ErrInvalidSyntax)
 		}
-		if eu.Manager == nil {
+		if verb == "replace" || eu.Manager == nil {
 			eu.Manager = &ManagerRef{}
 		}
-		if mv, ok := m["value"]; ok {
-			s, err := asString(mv)
-			if err != nil {
-				return err
+		for k, mv := range m {
+			switch strings.ToLower(k) {
+			case "value":
+				s, err := asString(mv)
+				if err != nil {
+					return err
+				}
+				eu.Manager.Value = s
+			case "displayname":
+				s, err := asString(mv)
+				if err != nil {
+					return err
+				}
+				eu.Manager.DisplayName = s
 			}
-			eu.Manager.Value = s
-		}
-		if md, ok := m["displayName"]; ok {
-			s, err := asString(md)
-			if err != nil {
-				return err
-			}
-			eu.Manager.DisplayName = s
 		}
 	case "manager.value":
 		if verb == "remove" {
@@ -452,13 +454,13 @@ func applyEmailFilterPatch(u *UserResource, verb, path string, val any) error {
 		}
 	}
 	if verb == "remove" && subAttr == "" {
-		kept := u.Emails[:0]
+		kept := make([]EmailValue, 0, len(u.Emails))
 		for _, e := range u.Emails {
 			if !matches(e) {
 				kept = append(kept, e)
 			}
 		}
-		u.Emails = append([]EmailValue(nil), kept...)
+		u.Emails = kept
 		return nil
 	}
 	if subAttr != "value" && subAttr != "type" && subAttr != "primary" {
@@ -536,13 +538,13 @@ func setGroupPath(g *GroupResource, verb, rawPath string, val any) error {
 			return fmt.Errorf("%w: invalid group member path filter %q", ErrInvalidSyntax, rawPath)
 		}
 		if verb == "remove" {
-			kept := g.Members[:0]
+			kept := make([]GroupMember, 0, len(g.Members))
 			for _, m := range g.Members {
 				if m.Value != condVal {
 					kept = append(kept, m)
 				}
 			}
-			g.Members = append([]GroupMember(nil), kept...)
+			g.Members = kept
 			return nil
 		}
 		return fmt.Errorf("%w: only remove is supported on filtered members path", ErrInvalidSyntax)
@@ -583,13 +585,13 @@ func setGroupPath(g *GroupResource, verb, rawPath string, val any) error {
 			for _, m := range toRemove {
 				rem[m.Value] = struct{}{}
 			}
-			kept := g.Members[:0]
+			kept := make([]GroupMember, 0, len(g.Members))
 			for _, m := range g.Members {
 				if _, drop := rem[m.Value]; !drop {
 					kept = append(kept, m)
 				}
 			}
-			g.Members = append([]GroupMember(nil), kept...)
+			g.Members = kept
 			return nil
 		}
 		list, err := decodeMemberList(val)

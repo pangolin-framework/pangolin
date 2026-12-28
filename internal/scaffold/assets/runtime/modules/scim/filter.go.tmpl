@@ -40,8 +40,9 @@ func (*FilterNotExpr) filterNode()     {}
 
 // FilterColumn maps one allowlisted canonical SCIM attribute to a SQL column.
 type FilterColumn struct {
-	Column   string
-	Nullable bool
+	Column    string
+	Nullable  bool
+	Lowercase bool
 }
 
 var userAllowedAttrs = map[string]string{
@@ -333,12 +334,47 @@ func (p *filterParser) parsePrimary(depth int) (FilterExpr, error) {
 		valTok := p.next()
 		switch valTok.kind {
 		case fString, fNumber, fBool, fNull:
+			if err := validateFilterOpValue(attr, op, valTok.val); err != nil {
+				return nil, err
+			}
 			return &FilterAttrExpr{Attr: attr, Op: op, Value: valTok.val}, nil
 		default:
 			return nil, fmt.Errorf("%w: expected literal value after %q", ErrInvalidFilter, op)
 		}
 	default:
 		return nil, fmt.Errorf("%w: unsupported operator %q", ErrInvalidFilter, opTok.raw)
+	}
+}
+
+func validateFilterOpValue(attr, op string, val any) error {
+	if attr == "active" {
+		if op != "eq" && op != "ne" {
+			return fmt.Errorf("%w: operator %q not supported for boolean attribute active", ErrInvalidFilter, op)
+		}
+		if val == nil {
+			return nil
+		}
+		if _, ok := val.(bool); !ok {
+			return fmt.Errorf("%w: attribute active requires boolean or null value", ErrInvalidFilter)
+		}
+		return nil
+	}
+	switch op {
+	case "eq", "ne":
+		if val == nil {
+			return nil
+		}
+		if _, ok := val.(string); !ok {
+			return fmt.Errorf("%w: attribute %q requires string or null value", ErrInvalidFilter, attr)
+		}
+		return nil
+	case "co", "sw", "ew", "gt", "ge", "lt", "le":
+		if _, ok := val.(string); !ok {
+			return fmt.Errorf("%w: operator %q on attribute %q requires string value", ErrInvalidFilter, op, attr)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported operator %q", ErrInvalidFilter, op)
 	}
 }
 
@@ -495,6 +531,19 @@ func compileFilterNode(expr FilterExpr, cols map[string]FilterColumn) (func(*dat
 		if !ok || strings.TrimSpace(col.Column) == "" {
 			return nil, fmt.Errorf("%w: attribute %q has no mapped SQL column", ErrInvalidFilter, n.Attr)
 		}
+		if n.Op != "pr" {
+			if err := validateFilterOpValue(n.Attr, n.Op, n.Value); err != nil {
+				return nil, err
+			}
+		}
+		normVal := func(v any) any {
+			if col.Lowercase {
+				if s, ok := v.(string); ok {
+					return strings.ToLower(s)
+				}
+			}
+			return v
+		}
 		switch n.Op {
 		case "pr":
 			return func(w *database.WhereBuilder) {
@@ -507,15 +556,37 @@ func compileFilterNode(expr FilterExpr, cols map[string]FilterColumn) (func(*dat
 			}, nil
 		case "eq":
 			if n.Value == nil {
+				if n.Attr != "active" {
+					if col.Nullable {
+						return func(w *database.WhereBuilder) {
+							w.Or(
+								func(b *database.WhereBuilder) { b.IsNull(col.Column) },
+								func(b *database.WhereBuilder) { b.Eq(col.Column, "") },
+							)
+						}, nil
+					}
+					return func(w *database.WhereBuilder) { w.Eq(col.Column, "") }, nil
+				}
 				return func(w *database.WhereBuilder) { w.IsNull(col.Column) }, nil
 			}
-			val := n.Value
+			val := normVal(n.Value)
 			return func(w *database.WhereBuilder) { w.Eq(col.Column, val) }, nil
 		case "ne":
 			if n.Value == nil {
+				if n.Attr != "active" {
+					if col.Nullable {
+						return func(w *database.WhereBuilder) {
+							w.And(func(b *database.WhereBuilder) {
+								b.IsNotNull(col.Column)
+								b.Neq(col.Column, "")
+							})
+						}, nil
+					}
+					return func(w *database.WhereBuilder) { w.Neq(col.Column, "") }, nil
+				}
 				return func(w *database.WhereBuilder) { w.IsNotNull(col.Column) }, nil
 			}
-			val := n.Value
+			val := normVal(n.Value)
 			if col.Nullable {
 				return func(w *database.WhereBuilder) {
 					w.Or(
@@ -530,28 +601,28 @@ func compileFilterNode(expr FilterExpr, cols map[string]FilterColumn) (func(*dat
 			if !ok {
 				return nil, fmt.Errorf("%w: %s requires string value", ErrInvalidFilter, n.Op)
 			}
-			esc := escapeSQLStringLike(s)
-			var pat string
-			switch n.Op {
-			case "co":
-				pat = "%" + esc + "%"
-			case "sw":
-				pat = esc + "%"
-			default:
-				pat = "%" + esc
+			if col.Lowercase {
+				s = strings.ToLower(s)
 			}
-			return func(w *database.WhereBuilder) { w.LikeEscape(col.Column, pat, `\`) }, nil
+			op := "contains"
+			switch n.Op {
+			case "sw":
+				op = "startsWith"
+			case "ew":
+				op = "endsWith"
+			}
+			return func(w *database.WhereBuilder) { w.MatchLiteral(col.Column, op, s) }, nil
 		case "gt":
-			val := n.Value
+			val := normVal(n.Value)
 			return func(w *database.WhereBuilder) { w.Gt(col.Column, val) }, nil
 		case "ge":
-			val := n.Value
+			val := normVal(n.Value)
 			return func(w *database.WhereBuilder) { w.Gte(col.Column, val) }, nil
 		case "lt":
-			val := n.Value
+			val := normVal(n.Value)
 			return func(w *database.WhereBuilder) { w.Lt(col.Column, val) }, nil
 		case "le":
-			val := n.Value
+			val := normVal(n.Value)
 			return func(w *database.WhereBuilder) { w.Lte(col.Column, val) }, nil
 		default:
 			return nil, fmt.Errorf("%w: unsupported operator %q", ErrInvalidFilter, n.Op)
@@ -559,17 +630,4 @@ func compileFilterNode(expr FilterExpr, cols map[string]FilterColumn) (func(*dat
 	default:
 		return nil, ErrInvalidFilter
 	}
-}
-
-func escapeSQLStringLike(s string) string {
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\', '%', '_':
-			sb.WriteByte('\\')
-		}
-		sb.WriteByte(s[i])
-	}
-	return sb.String()
 }

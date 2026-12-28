@@ -140,3 +140,93 @@ func testSuspension(t *testing.T, failSet bool) {
 		t.Errorf("store state=%v JWT error=%v session error=%v", got.State, jwtErr, sessErr)
 	}
 }
+
+func TestRevokeSessionDeferredAndKeepSessionUnderCacheOutage(t *testing.T) {
+	ctx := bound(t)
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	mem, e := kcache.NewMemory(128, clk)
+	must(t, e)
+	cs := &deleteError{Memory: mem, failSet: true}
+	ms, e := keyring.NewMemoryStore()
+	must(t, e)
+	kr, e := keyring.NewManager(ms, keyring.WithClock(clk))
+	must(t, e)
+	_, e = kr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519)
+	must(t, e)
+	res, e := sqlite.Open(sqlite.Config{Path: ":memory:", MaxOpen: 1})
+	must(t, e)
+	defer res.Pool().Close()
+	runner, e := migration.New(res.Pool(), res.Dialect(), migration.JoinFS(map[string]fs.FS{"identity": iddb.MigrationsFor(dbport.EngineSQLite)}), 4400001, 5000000)
+	must(t, e)
+	must(t, runner.Apply(ctx, []migration.ModuleMigrations{{Module: "identity", Directory: "identity"}}))
+	st, e := iddb.NewStore(res.Pool(), res.Dialect())
+	must(t, e)
+	mgr, e := uow.NewManager(res, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable})
+	must(t, e)
+	revocations := 0
+	cfg := identity.Config{
+		OnSessionRevoked: func(context.Context, string, string, string) { revocations++ },
+		Store:            st,
+		KeyRing:          kr,
+		Issuer:           "https://issuer.test",
+		Audience:         "api",
+		Clock:            clk,
+		Cache:            cs,
+		CacheTTL:         time.Minute,
+	}
+	svc, e := identity.NewService(cfg)
+	must(t, e)
+	peer, e := identity.NewService(cfg)
+	must(t, e)
+
+	_, e = svc.Register(ctx, identity.RegisterRequest{TenantID: "t-1", Email: "bob@example.com", Username: "bob", Password: "Old-Password-123!"})
+	must(t, e)
+	login1, e := svc.Login(ctx, identity.LoginRequest{TenantID: "t-1", Identifier: "bob", Password: "Old-Password-123!"})
+	must(t, e)
+	login2, e := svc.Login(ctx, identity.LoginRequest{TenantID: "t-1", Identifier: "bob", Password: "Old-Password-123!"})
+	must(t, e)
+
+	// Warm caches on peer.
+	_, _, e = peer.VerifySession(ctx, login1.SessionToken)
+	must(t, e)
+	_, e = peer.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: login2.AccessToken})
+	must(t, e)
+
+	// RevokeSession inside rolled-back UOW must NOT fire OnSessionRevoked.
+	rbErr := errors.New("abort revoke")
+	e = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		if err := svc.RevokeSession(tx, "t-1", login1.Account.ID, login2.SessionID); err != nil {
+			return err
+		}
+		return rbErr
+	})
+	if !errors.Is(e, rbErr) || revocations != 0 {
+		t.Fatalf("rolled back RevokeSession err=%v revocations=%d", e, revocations)
+	}
+
+	// Commit RevokeSession fires hook once and preserves ErrSessionRevoked (not ErrAccountSuspended).
+	must(t, mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		return svc.RevokeSession(tx, "t-1", login1.Account.ID, login2.SessionID)
+	}))
+	if revocations != 1 {
+		t.Fatalf("committed RevokeSession revocations=%d, want 1", revocations)
+	}
+	if _, err := peer.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: login2.AccessToken}); err == nil {
+		t.Fatal("expected revoked session JWT rejected on peer")
+	}
+	if _, _, err := peer.VerifySession(ctx, login2.SessionToken); !errors.Is(err, identity.ErrSessionRevoked) {
+		t.Fatalf("expected ErrSessionRevoked for revoked session on peer, got %v", err)
+	}
+
+	// ChangePassword(..., keepSessionID) under cache invalidation outage keeps login1 valid on peer.
+	cs.fail = true
+	_, e = svc.ChangePassword(ctx, "t-1", login1.Account.ID, "Old-Password-123!", "New-Password-456!", login1.SessionID, "")
+	must(t, e)
+	cs.fail = false
+	if _, _, err := peer.VerifySession(ctx, login1.SessionToken); err != nil {
+		t.Fatalf("kept session unexpectedly rejected on peer after password change under cache outage: %v", err)
+	}
+	if _, err := peer.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: login1.AccessToken}); err != nil {
+		t.Fatalf("kept session JWT unexpectedly rejected on peer after password change under cache outage: %v", err)
+	}
+}

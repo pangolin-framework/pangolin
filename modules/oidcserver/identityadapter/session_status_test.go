@@ -137,3 +137,24 @@ func TestWebAuthnACRBoundToVerifiedSession(t *testing.T) {
 		}
 	}
 }
+
+func TestRevokeSessionIgnoresNotFound(t *testing.T) {
+	ctx := t.Context()
+	ks, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := identity.Config{Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://test", Audience: "api"}
+	ids, err := identity.NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := identityadapter.New(ids, cfg)
+	if err := adapter.RevokeSession(ctx, "t-1", "acc-1", "does-not-exist"); err != nil {
+		t.Fatalf("expected nil on missing session, got %v", err)
+	}
+}

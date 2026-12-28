@@ -84,17 +84,23 @@ func TestWebAuthnCBORCOSEAuthDataServiceExtra(t *testing.T) {
 		t.Fatal("expected ErrInvalid zero COSEKey")
 	}
 	for _, m := range []webauthn.CBORMap{
-		{}, // missing kty
-		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: int64(-99)}},
-		{{Key: int64(1), Value: int64(2)}, {Key: int64(-1), Value: int64(2)}},
-		{{Key: int64(1), Value: int64(2)}, {Key: int64(-1), Value: int64(1)}, {Key: int64(-2), Value: make([]byte, 16)}, {Key: int64(-3), Value: make([]byte, 32)}},
-		{{Key: int64(1), Value: int64(2)}, {Key: int64(-1), Value: int64(1)}, {Key: int64(-2), Value: make([]byte, 32)}, {Key: int64(-3), Value: make([]byte, 32)}},
-		{{Key: int64(1), Value: int64(1)}, {Key: int64(3), Value: int64(-99)}},
-		{{Key: int64(1), Value: int64(1)}, {Key: int64(-1), Value: int64(7)}},
-		{{Key: int64(1), Value: int64(1)}, {Key: int64(-1), Value: int64(6)}, {Key: int64(-2), Value: make([]byte, 10)}},
-		{{Key: int64(1), Value: int64(3)}, {Key: int64(3), Value: int64(-99)}},
-		{{Key: int64(1), Value: int64(3)}, {Key: int64(-1), Value: []byte{}}, {Key: int64(-2), Value: []byte{}}},
-		{{Key: int64(1), Value: int64(3)}, {Key: int64(-1), Value: bytes.Repeat([]byte{0xff}, 256)}, {Key: int64(-2), Value: []byte{0x04}}}, // even exponent
+		{},                                 // missing kty
+		{{Key: int64(1), Value: int64(2)}}, // missing alg
+		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: "bad"}},                                                       // non-int alg
+		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: ^uint64(6)}},                                                  // uint64 wraparound
+		{{Key: int64(1), Value: int64(1)}, {Key: int64(3), Value: ^uint64(7)}},                                                  // uint64 wraparound
+		{{Key: int64(1), Value: int64(3)}, {Key: int64(3), Value: ^uint64(256)}},                                                // uint64 wraparound
+		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: int64(-99)}},                                                  // unsupported EC2 alg
+		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: int64(webauthn.AlgES256)}, {Key: int64(-1), Value: int64(2)}}, // wrong EC2 curve
+		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: int64(webauthn.AlgES256)}, {Key: int64(-1), Value: int64(1)}, {Key: int64(-2), Value: make([]byte, 16)}, {Key: int64(-3), Value: make([]byte, 32)}},
+		{{Key: int64(1), Value: int64(2)}, {Key: int64(3), Value: int64(webauthn.AlgES256)}, {Key: int64(-1), Value: int64(1)}, {Key: int64(-2), Value: make([]byte, 32)}, {Key: int64(-3), Value: make([]byte, 32)}},
+		{{Key: int64(1), Value: int64(1)}, {Key: int64(3), Value: int64(-99)}},                                                  // unsupported OKP alg
+		{{Key: int64(1), Value: int64(1)}, {Key: int64(3), Value: int64(webauthn.AlgEdDSA)}, {Key: int64(-1), Value: int64(7)}}, // wrong OKP curve
+		{{Key: int64(1), Value: int64(1)}, {Key: int64(3), Value: int64(webauthn.AlgEdDSA)}, {Key: int64(-1), Value: int64(6)}, {Key: int64(-2), Value: make([]byte, 10)}},
+		{{Key: int64(1), Value: int64(3)}, {Key: int64(3), Value: int64(-99)}}, // unsupported RSA alg
+		{{Key: int64(1), Value: int64(3)}, {Key: int64(3), Value: int64(webauthn.AlgRS256)}, {Key: int64(-1), Value: []byte{}}, {Key: int64(-2), Value: []byte{}}},
+		{{Key: int64(1), Value: int64(3)}, {Key: int64(3), Value: int64(webauthn.AlgRS256)}, {Key: int64(-1), Value: bytes.Repeat([]byte{0xff}, 256)}, {Key: int64(-2), Value: []byte{0x04}}},                   // even exponent
+		{{Key: int64(1), Value: int64(3)}, {Key: int64(3), Value: int64(webauthn.AlgRS256)}, {Key: int64(-1), Value: bytes.Repeat([]byte{0xff}, 256)}, {Key: int64(-2), Value: []byte{0x80, 0x00, 0x00, 0x01}}}, // exponent > 2^31-1
 	} {
 		raw, _ := webauthn.EncodeCBOR(m)
 		if _, err := webauthn.ParseCOSEPublicKey(raw); err == nil {

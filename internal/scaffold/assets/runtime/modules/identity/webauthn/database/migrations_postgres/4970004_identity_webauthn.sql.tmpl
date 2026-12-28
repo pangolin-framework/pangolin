@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS pangolin_identity.webauthn_credentials (
   tenant_id text NOT NULL,
   id varchar(128) NOT NULL,
   account_id varchar(128) NOT NULL,
-  credential_id varchar(512) NOT NULL,
+  credential_id varchar(1400) NOT NULL,
   public_key_cose bytea NOT NULL,
   algorithm integer NOT NULL,
   aaguid varchar(64) NOT NULL DEFAULT '',

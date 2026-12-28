@@ -184,7 +184,9 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 					undCode = decisions.CodeGeneral
 				}
 			} else {
-				_ = json.Unmarshal(cRes.ValueJSON, &cleared)
+				if err := json.Unmarshal(cRes.ValueJSON, &cleared); err != nil {
+					undCode = decisions.CodeTypeMismatch
+				}
 			}
 		} else if undCode == "" && !matched {
 			cleared = true
@@ -195,7 +197,17 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 	if err != nil {
 		return IngestResult{}, err
 	}
-	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
+	releaseOnReturn := true
+	if uow.InWriteTransaction(ctx) {
+		if rErr := uow.OnRootDisposed(ctx, func(hctx context.Context, _ uow.Completion) error {
+			return lease.Release(context.WithoutCancel(hctx))
+		}); rErr == nil {
+			releaseOnReturn = false
+		}
+	}
+	if releaseOnReturn {
+		defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
+	}
 
 	var out IngestResult
 	err = e.withinTx(ctx, func(txCtx context.Context) error {
@@ -333,7 +345,17 @@ func (e *Engine) RecomputeGroup(ctx context.Context, chg SubjectActiveChanged) (
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
+	releaseOnReturn := true
+	if _, inUOW := uow.Current(ctx); inUOW {
+		if rErr := uow.OnRootDisposed(ctx, func(hctx context.Context, _ uow.Completion) error {
+			return lease.Release(context.WithoutCancel(hctx))
+		}); rErr == nil {
+			releaseOnReturn = false
+		}
+	}
+	if releaseOnReturn {
+		defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
+	}
 
 	count, err := e.cfg.Store.CountActiveSubjects(ctx, rule.ID, chg.GroupKey)
 	if err != nil {
@@ -433,6 +455,14 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 		if err != nil {
 			return processed, err
 		}
+		releaseAfterTx := true
+		if uow.InWriteTransaction(ctx) {
+			if rErr := uow.OnRootDisposed(ctx, func(hctx context.Context, _ uow.Completion) error {
+				return lease.Release(context.WithoutCancel(hctx))
+			}); rErr == nil {
+				releaseAfterTx = false
+			}
+		}
 		err = e.withinTx(ctx, func(txCtx context.Context) error {
 			st, exists, err := e.cfg.Store.GetSubjectState(txCtx, rule.ID, item.SubjectKey)
 			if err != nil || !exists || st.DueAt == nil || st.DueAt.After(now) {
@@ -471,7 +501,9 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 			}
 			return nil
 		})
-		_ = lease.Release(context.WithoutCancel(ctx))
+		if releaseAfterTx {
+			_ = lease.Release(context.WithoutCancel(ctx))
+		}
 		if err != nil {
 			return processed, err
 		}
@@ -553,7 +585,6 @@ func advanceSubject(st *SubjectState, rule RuleSpec, now time.Time, matched, cle
 				hits := pruneWindow(append(st.WindowHits, now), now, rule.Window, rule.effectiveWindowKind())
 				st.WindowHits = hits
 				if len(hits) >= rule.MinOccurrences {
-					st.State = StateActive
 					st.TransitionSeq++
 					st.WindowHits = nil
 					events = append(events, EventConditionStarted)
@@ -586,6 +617,10 @@ func advanceSubject(st *SubjectState, rule RuleSpec, now time.Time, matched, cle
 		}
 		if st.State == StateActive && cleared {
 			return beginOrFinishClear(st, rule, now)
+		}
+		if st.State == StateActive && !cleared {
+			st.ClearSince = nil
+			st.DueAt = nil
 		}
 		return events
 	}
@@ -630,6 +665,10 @@ func advanceSubject(st *SubjectState, rule RuleSpec, now time.Time, matched, cle
 	}
 	if st.State == StateActive && cleared {
 		return beginOrFinishClear(st, rule, now)
+	}
+	if st.State == StateActive && !cleared {
+		st.ClearSince = nil
+		st.DueAt = nil
 	}
 	return events
 }

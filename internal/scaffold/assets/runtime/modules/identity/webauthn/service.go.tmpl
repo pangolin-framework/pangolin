@@ -257,7 +257,8 @@ func (s *Service) BeginRegistration(ctx context.Context, tenantID, accountID, us
 // FinishRegistration verifies attestationObject + clientDataJSON, consumes the
 // challenge atomically, and persists the new credential.
 func (s *Service) FinishRegistration(ctx context.Context, tenantID, accountID string, resp RegistrationResponse) (Credential, error) {
-	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+	name := strings.TrimSpace(resp.Name)
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" || len(name) > 128 {
 		return Credential{}, ErrInvalid
 	}
 	cd, err := s.verifyClientData(resp.ClientDataJSON, "webauthn.create")
@@ -287,7 +288,7 @@ func (s *Service) FinishRegistration(ctx context.Context, tenantID, accountID st
 		PublicKeyCOSE:  append([]byte(nil), att.AuthData.COSEKeyRaw...),
 		Algorithm:      att.AuthData.COSEKey.Algorithm,
 		AAGUID:         att.AuthData.AAGUID,
-		Name:           strings.TrimSpace(resp.Name),
+		Name:           name,
 		SignCount:      att.AuthData.SignCount,
 		BackupEligible: att.AuthData.Flags.BackupEligible(),
 		BackupState:    att.AuthData.Flags.BackupState(),
@@ -398,6 +399,12 @@ func (s *Service) verifyAssertion(ctx context.Context, tenantID, expectAccount, 
 	if expectAccount != "" && cred.AccountID != expectAccount {
 		return VerifyResult{}, ErrVerificationFailed
 	}
+	if resp.UserHandle != "" && resp.UserHandle != cred.AccountID {
+		decoded, dErr := base64.RawURLEncoding.DecodeString(resp.UserHandle)
+		if dErr != nil || string(decoded) != cred.AccountID {
+			return VerifyResult{}, ErrVerificationFailed
+		}
+	}
 	if cred.Frozen {
 		return VerifyResult{}, ErrCredentialFrozen
 	}
@@ -407,6 +414,9 @@ func (s *Service) verifyAssertion(ctx context.Context, tenantID, expectAccount, 
 	}
 	if err := s.verifyRPAndFlags(ad); err != nil {
 		return VerifyResult{}, err
+	}
+	if !cred.BackupEligible && ad.Flags.BackupState() {
+		return VerifyResult{}, fmt.Errorf("%w: backup state set on non-eligible credential", ErrVerificationFailed)
 	}
 	ck, err := ParseCOSEPublicKey(cred.PublicKeyCOSE)
 	if err != nil {
@@ -517,7 +527,7 @@ func (s *Service) DeleteCredential(ctx context.Context, tenantID, accountID, id 
 			if gErr != nil {
 				return gErr
 			}
-			hasOther = acc.PasswordHash != "" || acc.TOTPEnabled
+			hasOther = acc.PasswordHash != ""
 		}
 		if !hasOther {
 			return ErrLastFactorProtected

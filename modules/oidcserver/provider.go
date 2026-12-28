@@ -17,6 +17,7 @@ import (
 	p "github.com/luikyv/go-oidc/pkg/provider"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/scope"
 	"golang.org/x/oauth2"
 )
 
@@ -673,6 +674,10 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 		return revoked, nil
 	}
 	if sc, ok := uow.Current(ctx); ok && sc.Options().Mode == uow.ReadWrite {
+		b, hasScope := scope.Current(ctx)
+		if !hasScope || b.Ref.Kind != "tenant" || b.Ref.TenantID != s.cfg.Tenant || b.Ref.ID != s.cfg.Tenant {
+			return 0, invalid
+		}
 		return run(ctx)
 	}
 	bound, err := s.bind(ctx)

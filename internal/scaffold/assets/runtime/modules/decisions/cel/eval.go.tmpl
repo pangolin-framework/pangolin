@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -263,6 +265,12 @@ func (ev *evaluator) evalBinary(n *binaryExpr, env map[string]any) (any, error) 
 	case tokNeq:
 		return !valuesEqual(lv, rv), nil
 	case tokLt, tokLte, tokGt, tokGte:
+		if lf, ok := lv.(float64); ok && math.IsNaN(lf) {
+			return false, nil
+		}
+		if rf, ok := rv.(float64); ok && math.IsNaN(rf) {
+			return false, nil
+		}
 		cmp, err := compareValues(lv, rv)
 		if err != nil {
 			return nil, err
@@ -678,8 +686,9 @@ func (ev *evaluator) evalComp(n *compExpr, env map[string]any) (any, error) {
 	case []any:
 		items = tv
 	case map[string]any:
-		items = make([]any, 0, len(tv))
-		for k := range tv {
+		keys := slices.Sorted(maps.Keys(tv))
+		items = make([]any, 0, len(keys))
+		for _, k := range keys {
 			items = append(items, k)
 		}
 	default:
@@ -824,6 +833,9 @@ func toInt(v any) (int64, error) {
 		}
 		return int64(tv), nil
 	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) || tv < float64(math.MinInt64) || tv >= float64(math.MaxInt64) {
+			return 0, ErrOverflow
+		}
 		return int64(tv), nil
 	case string:
 		return strconv.ParseInt(tv, 10, 64)
@@ -844,7 +856,7 @@ func toUint(v any) (uint64, error) {
 		}
 		return uint64(tv), nil
 	case float64:
-		if tv < 0 {
+		if math.IsNaN(tv) || math.IsInf(tv, 0) || tv < 0 || tv >= float64(math.MaxUint64) {
 			return 0, ErrOverflow
 		}
 		return uint64(tv), nil
@@ -964,6 +976,9 @@ func compareValues(a, b any) (int, error) {
 	}
 	if af, aok := asFloat(a); aok {
 		if bf, bok := asFloat(b); bok {
+			if math.IsNaN(af) || math.IsNaN(bf) {
+				return 0, fmt.Errorf("%w: cannot order NaN", ErrEval)
+			}
 			switch {
 			case af < bf:
 				return -1, nil

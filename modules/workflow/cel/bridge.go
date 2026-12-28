@@ -4,7 +4,6 @@ package cel
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	decCEL "github.com/pangolin-framework/pangolin/modules/decisions/cel"
@@ -42,8 +41,12 @@ func (e *Evaluator) CompileCondition(expr string) (func(context.Context, *workfl
 	return func(ctx context.Context, sc *workflow.StepContext) (bool, error) {
 		vars := map[string]any{}
 		if sc != nil && len(sc.Data) > 0 {
-			if err := json.Unmarshal(sc.Data, &vars); err != nil {
+			decoded, err := decCEL.DecodeInputJSON(sc.Data, e.Env)
+			if err != nil {
 				return false, err
+			}
+			if decoded != nil {
+				vars = decoded
 			}
 		}
 		out, err := prog.Eval(ctx, vars)

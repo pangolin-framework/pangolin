@@ -259,9 +259,13 @@ func (m *Manager) LookupPublished(ctx context.Context, tenantID, decisionName st
 	if err != nil {
 		return decisions.PublishedVersion{}, false, err
 	}
+	sha := rv.SHA256
+	if len(sha) > 12 {
+		sha = sha[:12]
+	}
 	return decisions.PublishedVersion{
 		Provider:     ProviderName,
-		ModelVersion: fmt.Sprintf("v%d:%s", rv.Version, rv.SHA256[:12]),
+		ModelVersion: fmt.Sprintf("v%d:%s", rv.Version, sha),
 		Payload:      raw,
 	}, true, nil
 }
@@ -342,8 +346,8 @@ func (m *Manager) RunTests(ctx context.Context, tenantID, decisionName string, v
 	}
 	var diffs []TestCaseDiff
 	for _, tc := range cases {
-		var vars map[string]any
-		if err := json.Unmarshal(tc.InputJSON, &vars); err != nil {
+		vars, err := DecodeInputJSON(tc.InputJSON, env)
+		if err != nil {
 			diffs = append(diffs, TestCaseDiff{CaseID: tc.CaseID, Name: tc.Name, Expected: "valid input", Actual: err.Error(), Reason: "invalid test input"})
 			continue
 		}
@@ -416,8 +420,8 @@ func (m *Manager) Evaluate(ctx context.Context, req decisions.EvalRequest) decis
 	if err != nil {
 		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeParseError, Message: err.Error(), Cause: err}}
 	}
-	var vars map[string]any
-	if err := json.Unmarshal(req.InputJSON, &vars); err != nil {
+	vars, err := DecodeInputJSON(req.InputJSON, env)
+	if err != nil {
 		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeInvalidInput, Message: err.Error(), Cause: err}}
 	}
 	val, uErr := compiled.eval(ctx, vars, m.subEval)

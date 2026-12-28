@@ -7,6 +7,7 @@ package scim
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -487,7 +488,7 @@ func (m *MemoryStore) RemoveUserFromAllGroups(_ context.Context, tenantID, userI
 		if g.TenantID != tenantID {
 			continue
 		}
-		filtered := g.Members[:0]
+		filtered := make([]GroupMember, 0, len(g.Members))
 		changed := false
 		for _, mem := range g.Members {
 			if mem.Value == userID {
@@ -497,8 +498,9 @@ func (m *MemoryStore) RemoveUserFromAllGroups(_ context.Context, tenantID, userI
 			filtered = append(filtered, mem)
 		}
 		if changed {
-			g.Members = append([]GroupMember(nil), filtered...)
+			g.Members = filtered
 			g.Version++
+			g.Meta.Version = fmt.Sprintf(`W/"%d"`, g.Version)
 			m.groups[k] = g
 		}
 	}

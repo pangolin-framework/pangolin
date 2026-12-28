@@ -115,7 +115,11 @@ func (a *Adapter) CheckSession(ctx context.Context, tenant, subject, sid string)
 }
 
 func (a *Adapter) RevokeSession(ctx context.Context, tenant, subject, sid string) error {
-	return a.service.RevokeSession(ctx, tenant, subject, sid)
+	err := a.service.RevokeSession(ctx, tenant, subject, sid)
+	if errors.Is(err, identity.ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // WebAuthnACR adapts the standalone WebAuthn verifier to the OP claim contract.

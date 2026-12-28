@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -175,7 +176,7 @@ func (s *Service) CreateUser(ctx context.Context, req UserResource) (UserResourc
 	err = s.withinWrite(ctx, func(txCtx context.Context) error {
 		if s.cfg.Identity != nil {
 			email := u.PrimaryEmail()
-			if email == "" {
+			if email == "" && strings.Contains(u.UserName, "@") {
 				email = u.UserName
 			}
 			acc, err := s.cfg.Identity.CreateExternalAccountWithOptions(txCtx, identity.ExternalAccountRequest{
@@ -185,7 +186,7 @@ func (s *Service) CreateUser(ctx context.Context, req UserResource) (UserResourc
 				DisplayName: u.DisplayName,
 			})
 			if err != nil {
-				return err
+				return mapIdentityErr(err)
 			}
 			u.AccountID = acc.ID
 		} else {
@@ -281,6 +282,9 @@ func (s *Service) ReplaceUser(ctx context.Context, id string, req UserResource) 
 		if err := s.cfg.Store.UpdateUser(txCtx, updated, cur.Version); err != nil {
 			return err
 		}
+		if err := s.syncUserProfileTx(txCtx, ref, cur, updated); err != nil {
+			return err
+		}
 		return s.reconcileUserActivationTx(txCtx, ref, updated, wasActive, nextActive, "scim.user.deprovisioned")
 	})
 	if err != nil {
@@ -316,12 +320,44 @@ func (s *Service) PatchUser(ctx context.Context, id string, ops []PatchOperation
 		if err := s.cfg.Store.UpdateUser(txCtx, updated, cur.Version); err != nil {
 			return err
 		}
+		if err := s.syncUserProfileTx(txCtx, ref, cur, updated); err != nil {
+			return err
+		}
 		return s.reconcileUserActivationTx(txCtx, ref, updated, wasActive, nextActive, "scim.user.deprovisioned")
 	})
 	if err != nil {
 		return UserResource{}, err
 	}
 	return updated, nil
+}
+
+func mapIdentityErr(err error) error {
+	if errors.Is(err, identity.ErrConflict) {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	if errors.Is(err, identity.ErrInvalid) {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return err
+}
+
+func (s *Service) syncUserProfileTx(txCtx context.Context, ref scope.ScopeRef, cur, updated UserResource) error {
+	if s.cfg.Identity == nil || updated.AccountID == "" {
+		return nil
+	}
+	curEmail := cur.PrimaryEmail()
+	nextEmail := updated.PrimaryEmail()
+	if cur.DisplayName == updated.DisplayName && curEmail == nextEmail {
+		return nil
+	}
+	var emailPtr *string
+	if curEmail != nextEmail {
+		emailPtr = &nextEmail
+	}
+	if _, err := s.cfg.Identity.UpdateProfile(txCtx, ref.TenantID, updated.AccountID, updated.DisplayName, emailPtr); err != nil {
+		return mapIdentityErr(err)
+	}
+	return nil
 }
 
 // DeleteUser removes a user from all groups, atomically executes full-chain

@@ -1,0 +1,219 @@
+package scim_test
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/scim"
+	scimdb "github.com/pangolin-framework/pangolin/modules/scim/database"
+	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/migration"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
+	"github.com/pangolin-framework/pangolin/security/keyring"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+func bindSCIMTenant(t *testing.T, tenant string) context.Context {
+	t.Helper()
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
+	}
+	reg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := reg.Bind(context.Background(), scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
+
+func TestSCIMFilterTypingAndSQLiteNormParity(t *testing.T) {
+	// Invalid op/value combos rejected in both ParseFilter and CompileFilterSQL.
+	for _, bad := range []string{
+		`active gt true`,
+		`active eq "true"`,
+		`active co "t"`,
+		`userName eq 123`,
+		`userName eq true`,
+		`userName co 123`,
+		`displayName gt false`,
+	} {
+		if _, err := scim.ParseFilter("User", bad); !errors.Is(err, scim.ErrInvalidFilter) {
+			t.Fatalf("ParseFilter(%q) err = %v, want ErrInvalidFilter", bad, err)
+		}
+	}
+	cols := map[string]scim.FilterColumn{"active": {Column: "active"}, "userName": {Column: "user_name_norm", Lowercase: true}}
+	if _, err := scim.CompileFilterSQL(&scim.FilterAttrExpr{Attr: "active", Op: "eq", Value: "true"}, cols); !errors.Is(err, scim.ErrInvalidFilter) {
+		t.Fatal("CompileFilterSQL should reject string for active")
+	}
+	if _, err := scim.CompileFilterSQL(&scim.FilterAttrExpr{Attr: "userName", Op: "eq", Value: 123}, cols); !errors.Is(err, scim.ErrInvalidFilter) {
+		t.Fatal("CompileFilterSQL should reject number for userName")
+	}
+
+	// Real SQLite *_norm case-insensitive uniqueness, filter parity, MatchLiteral, eq/ne null, Count==0.
+	ctx := bindSCIMTenant(t, "t-1")
+	res, err := sqlite.Open(sqlite.Config{Path: ":memory:", MaxOpen: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Pool().Close()
+	runner, err := migration.New(res.Pool(), res.Dialect(), migration.JoinFS(map[string]fs.FS{"scim": scimdb.MigrationsFor(dbport.EngineSQLite)}), 4970005, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "scim", Directory: "scim"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := scimdb.NewStore(res.Pool(), res.Dialect())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second,
+		HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := scim.NewService(scim.Config{ProviderID: "idp", Store: st, UOW: mgr, Clock: clock.NewSentinelFake()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, err := svc.CreateUser(ctx, scim.UserResource{UserName: "Alice_100%_a\\b", DisplayName: "Alice Smith", Emails: []scim.EmailValue{{Value: "Alice@Corp.Test", Primary: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateUser(ctx, scim.UserResource{UserName: "alice_100%_a\\b"}); !errors.Is(err, scim.ErrConflict) {
+		t.Fatalf("case-insensitive duplicate userName err = %v, want ErrConflict", err)
+	}
+	if _, err := svc.CreateUser(ctx, scim.UserResource{UserName: "Bob", DisplayName: "Bob"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		filter string
+		want   int
+	}{
+		{`userName eq "ALICE_100%_A\\B"`, 1},
+		{`userName co "100%_A\\B"`, 1},
+		{`emails.value eq "alice@corp.test"`, 1},
+		{`externalId eq null`, 2},
+		{`externalId ne null`, 0},
+	} {
+		resp, err := svc.ListUsers(ctx, tc.filter, 1, 10)
+		if err != nil || resp.TotalResults != tc.want {
+			t.Fatalf("ListUsers(%q) = (%d, %v), want %d", tc.filter, resp.TotalResults, err, tc.want)
+		}
+	}
+	// Count == 0 on Store returns total only with empty slice.
+	items, total, err := st.ListUsers(ctx, "t-1", scim.ListQuery{StartIndex: 1, Count: 0})
+	if err != nil || total != 2 || len(items) != 0 {
+		t.Fatalf("Store.ListUsers(count=0) = (%d, %d, %v)", len(items), total, err)
+	}
+	g, err := svc.CreateGroup(ctx, scim.GroupResource{DisplayName: "Eng", Members: []scim.GroupMember{{Value: u1.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gItems, gTotal, err := st.ListGroups(ctx, "t-1", scim.ListQuery{StartIndex: 1, Count: 0})
+	if err != nil || gTotal != 1 || len(gItems) != 0 {
+		t.Fatalf("Store.ListGroups(count=0) = (%d, %d, %v)", len(gItems), gTotal, err)
+	}
+	// RemoveUserFromAllGroups bumps Meta.Version in DB store.
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		return st.RemoveUserFromAllGroups(tx, "t-1", u1.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gAfter, err := svc.GetGroup(ctx, g.ID)
+	if err != nil || gAfter.Meta.Version != `W/"2"` {
+		t.Fatalf("group Meta.Version after RemoveUserFromAllGroups = %q (%v)", gAfter.Meta.Version, err)
+	}
+}
+
+func TestSCIMIdentitySyncPatchAndMemoryStore(t *testing.T) {
+	ctx := bindSCIMTenant(t, "t-1")
+	ks, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idSvc, err := identity.NewService(identity.Config{
+		Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://t", Audience: "api",
+		AllowOptionalEmail: true, Clock: clock.NewSentinelFake(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := scim.NewMemoryStore()
+	svc, err := scim.NewService(scim.Config{ProviderID: "idp", Store: mem, Identity: idSvc, Clock: clock.NewSentinelFake()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-email userName without email leaves identity Email empty.
+	u, err := svc.CreateUser(ctx, scim.UserResource{UserName: "alice", DisplayName: "Alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := idSvc.GetAccount(ctx, "t-1", u.AccountID)
+	if err != nil || acc.Email != "" {
+		t.Fatalf("expected empty email for non-email userName, got %q (%v)", acc.Email, err)
+	}
+	// Duplicate userName maps identity.ErrConflict -> scim.ErrConflict.
+	if _, err := svc.CreateUser(ctx, scim.UserResource{UserName: "alice"}); !errors.Is(err, scim.ErrConflict) {
+		t.Fatalf("expected scim.ErrConflict, got %v", err)
+	}
+	// PatchUser & ReplaceUser sync DisplayName and Email to identity.
+	u, err = svc.PatchUser(ctx, u.ID, []scim.PatchOperation{
+		{Op: "replace", Path: "displayName", Value: "Alice Two"},
+		{Op: "replace", Path: "emails", Value: []any{map[string]any{"value": "alice@corp.test", "primary": true}}},
+		{Op: "replace", Path: scim.SchemaEnterpriseUser + ":manager", Value: map[string]any{"VALUE": "m1", "DISPLAYNAME": "Mgr One"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err = idSvc.GetAccount(ctx, "t-1", u.AccountID)
+	if err != nil || acc.DisplayName != "Alice Two" || acc.Email != "alice@corp.test" {
+		t.Fatalf("identity not synced after PatchUser: %+v (%v)", acc, err)
+	}
+	// Replacing manager clears omitted displayName.
+	if err := scim.ApplyUserPatch(&u, []scim.PatchOperation{
+		{Op: "replace", Path: scim.SchemaEnterpriseUser + ":manager", Value: map[string]any{"value": "m2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if u.EnterpriseUser == nil || u.EnterpriseUser.Manager == nil || u.EnterpriseUser.Manager.Value != "m2" || u.EnterpriseUser.Manager.DisplayName != "" {
+		t.Fatalf("manager replace did not clear omitted displayName: %+v", u.EnterpriseUser)
+	}
+	// Remove email does not mutate original backing slice.
+	origEmails := u.Emails
+	if err := scim.ApplyUserPatch(&u, []scim.PatchOperation{{Op: "remove", Path: `emails[value eq "alice@corp.test"]`}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(origEmails) != 1 || origEmails[0].Value != "alice@corp.test" {
+		t.Fatalf("backing slice mutated: %+v", origEmails)
+	}
+	// MemoryStore.RemoveUserFromAllGroups bumps Meta.Version.
+	g, err := svc.CreateGroup(ctx, scim.GroupResource{DisplayName: "Team", Members: []scim.GroupMember{{Value: u.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.RemoveUserFromAllGroups(ctx, "t-1", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	g2, _, err := mem.GetGroup(ctx, "t-1", g.ID)
+	if err != nil || g2.Meta.Version != `W/"2"` || !strings.Contains(g2.Meta.Version, "2") {
+		t.Fatalf("MemoryStore Meta.Version = %q", g2.Meta.Version)
+	}
+}

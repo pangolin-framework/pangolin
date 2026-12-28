@@ -107,8 +107,15 @@ func (p *HTTPProvider) Evaluate(ctx context.Context, req decisions.EvalRequest) 
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, p.maxRespBytes+1))
-	if err != nil || int64(len(raw)) > p.maxRespBytes {
-		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeParseError, Message: "invalid or oversized HTTP response"}}
+	if err != nil {
+		code := decisions.CodeProviderUnavailable
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			code = decisions.CodeTimeout
+		}
+		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: code, Message: err.Error(), Cause: err}}
+	}
+	if int64(len(raw)) > p.maxRespBytes {
+		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeParseError, Message: "oversized HTTP response"}}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeProviderUnavailable, Message: "upstream HTTP status " + resp.Status}}

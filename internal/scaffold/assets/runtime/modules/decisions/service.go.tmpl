@@ -260,29 +260,85 @@ func EvaluateBatch[In, Out any](ctx context.Context, s *Service, spec Spec[In, O
 	if uReason == nil {
 		if bp, ok := p.(BatchProvider); ok && p.Capabilities().SupportsBatch {
 			start := s.now()
-			reqs := make([]EvalRequest, len(inputs))
-			ids := make([]string, len(inputs))
-			redIns := make([]json.RawMessage, len(inputs))
 			timeout, existingDL := effectiveTimeout(ctx, decl, opt, s.cfg.DefaultTimeout)
 			evalCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			dl, _ := evalCtx.Deadline()
 			if !existingDL.IsZero() && existingDL.Before(dl) {
+				var dlCancel context.CancelFunc
+				evalCtx, dlCancel = context.WithDeadline(evalCtx, existingDL)
+				defer dlCancel()
 				dl = existingDL
 			}
+			sensFields := append(append([]string(nil), decl.SensitiveFields...), opt.SensitiveFields...)
+			redactItem := func(in In) json.RawMessage {
+				ri, _ := RedactValue(in, sensFields)
+				b, _ := json.Marshal(ri)
+				return b
+			}
+			evalCtx, parentID, frameErr := pushCallFrame(evalCtx, decl.Name, s.newDecisionID(), s.cfg.MaxDepth, dl)
+			if frameErr != nil {
+				for i, in := range inputs {
+					raw := s.finishAndLog(ctx, decl, opt, RawResult{
+						DecisionID:       s.newDecisionID(),
+						ParentDecisionID: parentID,
+						Undetermined:     &UndeterminedReason{Code: CodeProviderFatal, Message: frameErr.Error(), Cause: frameErr},
+						Duration:         s.now().Sub(start),
+					}, redactItem(in))
+					results[i] = decodeTypedResult[Out](raw)
+				}
+				return results
+			}
+			if err := evalCtx.Err(); err != nil {
+				for i, in := range inputs {
+					raw := s.finishAndLog(ctx, decl, opt, RawResult{
+						DecisionID:       s.newDecisionID(),
+						ParentDecisionID: parentID,
+						Undetermined:     &UndeterminedReason{Code: CodeTimeout, Message: err.Error(), Cause: err},
+						Duration:         s.now().Sub(start),
+					}, redactItem(in))
+					results[i] = decodeTypedResult[Out](raw)
+				}
+				return results
+			}
+			validReqs := make([]EvalRequest, 0, len(inputs))
+			origIdx := make([]int, 0, len(inputs))
+			validIDs := make([]string, 0, len(inputs))
+			validRedIns := make([]json.RawMessage, 0, len(inputs))
 			for i, in := range inputs {
+				redIn := redactItem(in)
+				id := s.newDecisionID()
 				rawIn, merr := json.Marshal(in)
 				if merr != nil {
-					results[i] = Result[Out]{DecisionID: s.newDecisionID(), Undetermined: &UndeterminedReason{Code: CodeInvalidInput, Message: merr.Error(), Cause: merr}}
+					raw := s.finishAndLog(ctx, decl, opt, RawResult{
+						DecisionID:       id,
+						ParentDecisionID: parentID,
+						Undetermined:     &UndeterminedReason{Code: CodeInvalidInput, Message: merr.Error(), Cause: merr},
+						Duration:         s.now().Sub(start),
+					}, redIn)
+					results[i] = decodeTypedResult[Out](raw)
 					continue
 				}
-				ri, _ := RedactValue(in, append(append([]string(nil), decl.SensitiveFields...), opt.SensitiveFields...))
-				redIns[i], _ = json.Marshal(ri)
-				id := s.newDecisionID()
-				ids[i] = id
-				reqs[i] = EvalRequest{
+				if verr := jsonschema.ValidateOutput(jsonschema.Compiled{MCP: decl.InputSchema}, rawIn); verr != nil {
+					code := CodeInvalidInput
+					if errors.Is(verr, jsonschema.ErrMalformedJSON) {
+						code = CodeParseError
+					}
+					raw := s.finishAndLog(ctx, decl, opt, RawResult{
+						DecisionID:       id,
+						ParentDecisionID: parentID,
+						Undetermined:     &UndeterminedReason{Code: code, Message: verr.Error(), Cause: verr},
+						Duration:         s.now().Sub(start),
+					}, redIn)
+					results[i] = decodeTypedResult[Out](raw)
+					continue
+				}
+				origIdx = append(origIdx, i)
+				validIDs = append(validIDs, id)
+				validRedIns = append(validRedIns, redIn)
+				validReqs = append(validReqs, EvalRequest{
 					DecisionID:       id,
-					ParentDecisionID: CurrentCallID(ctx),
+					ParentDecisionID: parentID,
 					DecisionName:     decl.Name,
 					TenantID:         tenantID,
 					ModelVersion:     modelVer,
@@ -292,21 +348,28 @@ func EvaluateBatch[In, Out any](ctx context.Context, s *Service, spec Spec[In, O
 					OutputSchema:     decl.OutputSchema,
 					Attachments:      opt.Attachments,
 					Deadline:         dl,
-				}
+				})
 			}
-			resps := bp.EvaluateBatch(evalCtx, reqs)
-			for i := range inputs {
-				if results[i].Undetermined != nil {
-					continue
-				}
+			if len(validReqs) == 0 {
+				return results
+			}
+			resps := bp.EvaluateBatch(evalCtx, validReqs)
+			for j, idx := range origIdx {
 				var resp EvalResponse
-				if i < len(resps) {
-					resp = resps[i]
+				if j < len(resps) {
+					resp = resps[j]
 				} else {
 					resp = EvalResponse{Undetermined: &UndeterminedReason{Code: CodeProviderFatal, Message: "batch response truncated"}}
 				}
-				raw := s.finalizeResponse(ctx, decl, opt, ids[i], CurrentCallID(ctx), p.Name(), modelVer, source, redIns[i], resp, start)
-				results[i] = decodeTypedResult[Out](raw)
+				itemVer := modelVer
+				if resp.ModelVersion != "" {
+					itemVer = resp.ModelVersion
+				}
+				if errors.Is(evalCtx.Err(), context.DeadlineExceeded) && resp.Undetermined == nil {
+					resp.Undetermined = &UndeterminedReason{Code: CodeTimeout, Message: "decision timed out", Cause: evalCtx.Err()}
+				}
+				raw := s.finalizeResponse(ctx, decl, opt, validIDs[j], parentID, p.Name(), itemVer, source, validRedIns[j], resp, start)
+				results[idx] = decodeTypedResult[Out](raw)
 			}
 			return results
 		}
@@ -462,6 +525,9 @@ func (s *Service) evalInternal(ctx context.Context, name string, fallbackDecl De
 	defer cancel()
 	dl, _ := evalCtx.Deadline()
 	if !existingDL.IsZero() && existingDL.Before(dl) {
+		var dlCancel context.CancelFunc
+		evalCtx, dlCancel = context.WithDeadline(evalCtx, existingDL)
+		defer dlCancel()
 		dl = existingDL
 	}
 	evalCtx, parentID, frameErr := pushCallFrame(evalCtx, decl.Name, decisionID, s.cfg.MaxDepth, dl)

@@ -187,6 +187,9 @@ func (g *AuthCacheGuard) Bypass() bool { return g.unsafe.Load() }
 // each epoch with a fresh token so other instances also reject old snapshots.
 // A backend refusing both operations disables local reads for this instance.
 func (g *AuthCacheGuard) Invalidate(ctx context.Context, store kcache.Store, ttl time.Duration, keys ...kcache.Key) {
+	if kcache.IsNilStore(store) || kcache.BackendOf(store) == "nop" || len(keys) == 0 {
+		return
+	}
 	copied := slices.Clone(keys)
 	err := AfterCommit(ctx, func(c context.Context) error {
 		delErr := store.DeleteMany(c, copied...)
