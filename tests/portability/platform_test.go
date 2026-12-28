@@ -1014,6 +1014,27 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if verified, err := idSvc.WebAuthnSessionVerified(ctx, tenantID, idAcc.ID, idTok1.SessionID); err != nil || verified {
 		t.Fatalf("password login has WebAuthn assurance: %v %v", verified, err)
 	}
+	abortPasskey := errors.New("abort passkey issuance")
+	var rolledBack string
+	if e := mgr.Within(bobCtx, uow.Options{Mode: uow.ReadWrite}, func(tx context.Context) error {
+		tok, e := idSvc.IssueTokensForPasskeyLogin(tx, tenantID, idAcc.ID, nil, true, "", "")
+		if e != nil {
+			return e
+		}
+		rolledBack = tok.SessionID
+		if ok, e := idStore.HasSessionAuthentication(tx, tenantID, rolledBack, secid.MethodWebAuthn); e != nil || !ok {
+			return fmt.Errorf("missing transactional evidence: %v", e)
+		}
+		return abortPasskey
+	}); !errors.Is(e, abortPasskey) {
+		t.Fatal(e)
+	}
+	if ok, e := idStore.HasSessionAuthentication(ctx, tenantID, rolledBack, secid.MethodWebAuthn); ok || e != nil {
+		t.Fatal("evidence after rollback", e)
+	}
+	if _, e := idStore.GetSession(ctx, tenantID, rolledBack); !errors.Is(e, modid.ErrNotFound) {
+		t.Fatal("session after rollback", e)
+	}
 	passkey, err := idSvc.IssueTokensForPasskeyLogin(ctx, tenantID, idAcc.ID, []string{secid.MethodWebAuthn, "uv"}, true, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -2138,6 +2159,32 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 
 	// 25. Neutral modules/workflow/database (4800005: start, wait-event, publish-event, complete)
 	wfStore, _ := wfdb.NewStore(h.AuthorityDB, dialect)
+	if e := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite}, func(tx context.Context) error {
+		plain := workflow.DefinitionSpec{Name: "port_dynamic", Version: 1, Steps: []workflow.StepSpec{{Name: "start", Kind: "task", Activity: "start"}}}
+		if e := wfStore.PublishDefinition(tx, plain, "alice", time.Now()); e != nil {
+			return e
+		}
+		conditional := workflow.ConditionalDefinitionSpec{Name: plain.Name, Version: 2, Steps: []workflow.ConditionalStepSpec{{StepSpec: workflow.StepSpec{Name: "route", Kind: "branch"}, Cases: []workflow.BranchCase{{Condition: "true"}}}}}
+		return wfStore.PublishConditionalDefinition(tx, conditional, "alice", time.Now())
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if e := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadOnly}, func(tx context.Context) error {
+		old, ok, e := wfStore.GetConditionalDefinition(tx, "port_dynamic", 1)
+		if e != nil || !ok || old.Steps[0].Activity != "start" {
+			return fmt.Errorf("workflow v1: %v", e)
+		}
+		latest, ok, e := wfStore.GetLatestConditionalDefinition(tx, "port_dynamic")
+		if e != nil || !ok || latest.Steps[0].Cases[0].Condition != "true" {
+			return fmt.Errorf("workflow v2: %v", e)
+		}
+		if _, ok, e := wfStore.GetLatestDefinition(tx, "port_dynamic"); ok || !errors.Is(e, workflow.ErrInvalid) {
+			return fmt.Errorf("lost workflow cases: %v", e)
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
 	wfEng, _ := workflow.NewEngine(wfStore, workflow.WithUOWManager(mgr))
 	_ = wfEng.Register(workflow.NewDefinition("port_wf").
 		Step("s1", func(context.Context, *workflow.StepContext) error { return nil }).
@@ -2468,7 +2515,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		testV011ModulesPortability(t, h, dialect, mgr, aliceCtx, eventStore, cronStore, alice)
 	})
 	t.Run("V012ModulesPortability", func(t *testing.T) {
-		testV012ModulesPortability(t, h, dialect, mgr, aliceCtx)
+		testV012ModulesPortability(t, h, dialect, mgr, aliceCtx, idSvc)
 	})
 	t.Run("CachePortability", func(t *testing.T) {
 		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
@@ -2748,6 +2795,7 @@ func testV012ModulesPortability(
 	dialect dbport.Dialect,
 	mgr uow.UnitOfWorkManager,
 	aliceCtx context.Context,
+	idSvc *modid.Service,
 ) {
 	t.Helper()
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
@@ -2856,7 +2904,7 @@ func testV012ModulesPortability(
 		t.Fatalf("[%s] webauthn.NewStore: %v", h.Name, err)
 	}
 	cred := webauthn.Credential{
-		ID: "wac-port-1", TenantID: b.Ref.TenantID, AccountID: "alice", CredentialID: "cid-port-1",
+		ID: "wac-port-1", TenantID: b.Ref.TenantID, AccountID: "alice", CredentialID: strings.Repeat("x", 1364),
 		PublicKeyCOSE: []byte{0xa1, 0x01, 0x02}, Algorithm: webauthn.AlgES256,
 		Name: "PortKey", CreatedAt: now, UpdatedAt: now,
 	}
@@ -2879,7 +2927,7 @@ func testV012ModulesPortability(
 	if err != nil {
 		t.Fatalf("[%s] scim.NewStore: %v", h.Name, err)
 	}
-	scimSvc, err := scim.NewService(scim.Config{ProviderID: "entra", Store: scimStore, UOW: mgr, Clock: clk})
+	scimSvc, err := scim.NewService(scim.Config{ProviderID: "entra", Store: scimStore, UOW: mgr, Clock: clk, Identity: idSvc})
 	if err != nil {
 		t.Fatalf("[%s] scim.NewService: %v", h.Name, err)
 	}
@@ -2893,9 +2941,95 @@ func testV012ModulesPortability(
 	if list, err := scimSvc.ListUsers(aliceCtx, `userName eq "port-scim@corp.test"`, 1, 10); err != nil || list.TotalResults != 1 {
 		t.Fatalf("[%s] scim.ListUsers = (%+v, %v)", h.Name, list, err)
 	}
-	if err := scimSvc.DeleteUser(aliceCtx, su.ID); err != nil {
-		t.Fatalf("[%s] scim.DeleteUser: %v", h.Name, err)
+	const address = "rename@corp.test"
+	renamed, err := scimSvc.CreateUser(aliceCtx, scim.UserResource{UserName: address})
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, active := range []bool{false, true, true} {
+		renamed, err = scimSvc.WithIfMatch(renamed.Meta.Version).ReplaceUser(aliceCtx, renamed.ID, scim.UserResource{UserName: "renamed", Active: &active})
+		if err != nil {
+			t.Fatal(err)
+		}
+		persisted, err := scimSvc.GetUser(aliceCtx, renamed.ID)
+		if err != nil || persisted.PrimaryEmail() != address || persisted.IsActive() != active {
+			t.Fatalf("SCIM after rename: %+v %v", persisted, err)
+		}
+		account, err := idSvc.GetAccount(aliceCtx, b.Ref.TenantID, renamed.AccountID)
+		if err != nil || account.Email != address || active && account.State != modid.StateActive || !active && account.State != modid.StateSuspended {
+			t.Fatalf("Identity state=%s email=%q err=%v", account.State, account.Email, err)
+		}
+	}
+	gSCIM, err := scimSvc.CreateGroup(aliceCtx, scim.GroupResource{DisplayName: "Port team", Members: []scim.GroupMember{{Value: su.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(fn func(context.Context) error) error {
+		return mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
+	}
+	if err := write(func(tx context.Context) error {
+		return scimStore.DeleteGroup(tx, b.Ref.TenantID, gSCIM.ID, gSCIM.Version+1)
+	}); !errors.Is(err, scim.ErrVersionConflict) {
+		t.Fatalf("stale group delete: %v", err)
+	}
+	failed := errors.New("revocation failed")
+	for _, stale := range []bool{true, false} {
+		version, want := su.Version, failed
+		if stale {
+			version++
+			want = scim.ErrVersionConflict
+		}
+		called := false
+		err := write(func(tx context.Context) error {
+			return scimStore.DeleteUser(tx, b.Ref.TenantID, su.ID, version, func() error { called = true; return failed })
+		})
+		if !errors.Is(err, want) || called == stale {
+			t.Fatalf("stale=%t cleanup=%t error=%v", stale, called, err)
+		}
+		if got, err := scimSvc.GetUser(aliceCtx, su.ID); err != nil || got.Version != su.Version {
+			t.Fatalf("user after failed delete: %v %v", got, err)
+		}
+		if groups, err := scimStore.ListUserGroups(aliceCtx, b.Ref.TenantID, su.ID); err != nil || len(groups) != 1 || groups[0].ID != gSCIM.ID {
+			t.Fatalf("memberships after failed delete: %v %v", groups, err)
+		}
+	}
+	// Force a zero-row group update after the matching user DELETE and suspension.
+	staleGroupSvc, err := scim.NewService(scim.Config{ProviderID: "entra", Store: staleGroupCleanup{Store: scimStore, group: gSCIM}, UOW: mgr, Identity: idSvc, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = staleGroupSvc.WithIfMatch(su.Meta.Version).DeleteUser(aliceCtx, su.ID)
+	if !errors.Is(err, scim.ErrVersionConflict) || errors.Is(err, scim.ErrPreconditionFailed) {
+		t.Fatalf("group conflict: %v", err)
+	}
+	if got, e := scimSvc.GetUser(aliceCtx, su.ID); e != nil || got.Version != su.Version {
+		t.Fatalf("user after conflict: %+v %v", got, e)
+	}
+	if acc, e := idSvc.GetAccount(aliceCtx, b.Ref.TenantID, su.AccountID); e != nil || acc.State != modid.StateActive {
+		t.Fatalf("suspension not rolled back: %s %v", acc.State, e)
+	}
+	if err := scimSvc.WithIfMatch(su.Meta.Version).DeleteUser(aliceCtx, su.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := scimSvc.WithIfMatch(gSCIM.Meta.Version).DeleteGroup(aliceCtx, gSCIM.ID); !errors.Is(err, scim.ErrPreconditionFailed) {
+		t.Fatalf("stale group tag: %v", err)
+	}
+	gSCIM, err = scimSvc.GetGroup(aliceCtx, gSCIM.ID)
+	if err != nil || len(gSCIM.Members) != 0 {
+		t.Fatalf("retry after conflict: %+v %v", gSCIM, err)
+	}
+	if err := scimSvc.WithIfMatch(gSCIM.Meta.Version).DeleteGroup(aliceCtx, gSCIM.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type staleGroupCleanup struct {
+	scim.Store
+	group scim.GroupResource
+}
+
+func (s staleGroupCleanup) RemoveUserFromAllGroups(ctx context.Context, tenantID, userID string) error {
+	return s.UpdateGroup(ctx, s.group, s.group.Version+1)
 }
 
 func TestV012PostgresRLSExtraction(t *testing.T) {
@@ -2909,6 +3043,7 @@ func TestV012PostgresRLSExtraction(t *testing.T) {
 		{"decisions-stateful", stfdb.MigrationsFor(dbport.EnginePostgres), "4970003_decisions_stateful.sql"},
 		{"identity-webauthn", wadb.MigrationsFor(dbport.EnginePostgres), "4970004_identity_webauthn.sql"},
 		{"scim", scimdb.MigrationsFor(dbport.EnginePostgres), "4970005_scim.sql"},
+		{"session-authentications", iddb.MigrationsFor(dbport.EnginePostgres), "4970006_identity_session_webauthn.sql"},
 	}
 	for _, sp := range specs {
 		t.Run(sp.name, func(t *testing.T) {

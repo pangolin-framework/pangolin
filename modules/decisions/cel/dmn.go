@@ -168,7 +168,7 @@ func CompileDecisionTable(spec DecisionTableSpec, env *TypeEnv) (*CompiledTable,
 	if len(diags) > 0 {
 		return nil, &CompileError{Diagnostics: diags}
 	}
-	ct := &CompiledTable{Spec: spec, Env: env, Rules: rules}
+	ct := &CompiledTable{Spec: spec, Env: env.Clone(), Rules: rules}
 	ct.Analysis = AnalyzeTable(ct)
 	if spec.HitPolicy == HitUnique && len(ct.Analysis.Overlaps) > 0 {
 		ov := ct.Analysis.Overlaps[0]
@@ -374,25 +374,10 @@ func intervalContains(iv numInterval, x float64) bool {
 	return true
 }
 
-func intervalsOverlap(a, b numInterval) bool {
-	if a.hi < b.lo || b.hi < a.lo {
-		return false
-	}
-	if a.hi == b.lo {
-		return a.hiClosed && b.loClosed
-	}
-	if b.hi == a.lo {
-		return b.hiClosed && a.loClosed
-	}
-	return true
-}
-
-func intervalsCoveredBy(target, cover []numInterval) bool {
-	if len(target) == 0 {
-		return true
-	}
+// complement returns the gaps in the union, including isolated endpoints.
+func complement(cover []numInterval) []numInterval {
 	if len(cover) == 0 {
-		return false
+		return []numInterval{{lo: math.Inf(-1), hi: math.Inf(1)}}
 	}
 	sorted := make([]numInterval, len(cover))
 	copy(sorted, cover)
@@ -417,24 +402,70 @@ func intervalsCoveredBy(target, cover []numInterval) bool {
 		}
 		merged = append(merged, iv)
 	}
-	for _, t := range target {
-		covered := false
-		for _, c := range merged {
-			loOK := c.lo < t.lo || (c.lo == t.lo && (c.loClosed || !t.loClosed))
-			hiOK := c.hi > t.hi || (c.hi == t.hi && (c.hiClosed || !t.hiClosed))
-			if loOK && hiOK {
-				covered = true
-				break
-			}
+	var gaps []numInterval
+	lo, closed := math.Inf(-1), false
+	for _, iv := range merged {
+		if lo < iv.lo || (lo == iv.lo && closed && !iv.loClosed) {
+			gaps = append(gaps, numInterval{lo: lo, loClosed: closed, hi: iv.lo, hiClosed: !iv.loClosed})
 		}
-		if !covered {
-			return false
-		}
+		lo, closed = iv.hi, !iv.hiClosed
 	}
-	return true
+	if !math.IsInf(lo, 1) {
+		gaps = append(gaps, numInterval{lo: lo, loClosed: closed, hi: math.Inf(1)})
+	}
+	return gaps
+}
+
+func numericIntervals(ut unaryTest) []numInterval {
+	switch ut.kind {
+	case utAny:
+		return complement(nil)
+	case utNot:
+		return complement(numericIntervals(*ut.inner))
+	default:
+		return ut.intervals
+	}
+}
+
+// A real interval can be nonempty while containing no representable integer.
+func hasNumber(iv numInterval, t Type) bool {
+	lo, hi := iv.lo, iv.hi
+	if !iv.loClosed {
+		lo = math.Nextafter(lo, math.Inf(1))
+	}
+	if !iv.hiClosed {
+		hi = math.Nextafter(hi, math.Inf(-1))
+	}
+	switch t.Kind {
+	case KindUint:
+		return max(math.Ceil(lo), 0) <= min(hi, float64(math.MaxUint64))
+	case KindInt:
+		return max(math.Ceil(lo), float64(math.MinInt64)) <= min(hi, float64(math.MaxInt64))
+	default:
+		return lo <= hi
+	}
 }
 
 func unaryTestsCanOverlap(a, b unaryTest, colType Type) bool {
+	if colType.IsNumeric() {
+		if colType.Nullable && a.match(nil) && b.match(nil) {
+			return true
+		}
+		left, right := numericIntervals(a), numericIntervals(b)
+		for _, x := range left {
+			for _, y := range right {
+				lo, hi := max(x.lo, y.lo), min(x.hi, y.hi)
+				if lo > hi {
+					continue
+				}
+				iv := numInterval{lo: lo, hi: hi, loClosed: intervalContains(x, lo) && intervalContains(y, lo), hiClosed: intervalContains(x, hi) && intervalContains(y, hi)}
+				if hasNumber(iv, colType) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	if a.kind == utAny || b.kind == utAny {
 		return true
 	}
@@ -443,16 +474,6 @@ func unaryTestsCanOverlap(a, b unaryTest, colType Type) bool {
 	}
 	if b.kind == utNot && b.inner != nil && b.inner.kind == utNot && b.inner.inner != nil {
 		return unaryTestsCanOverlap(a, *b.inner.inner, colType)
-	}
-	if a.kind == utIntervals && b.kind == utIntervals {
-		for _, ia := range a.intervals {
-			for _, ib := range b.intervals {
-				if intervalsOverlap(ia, ib) {
-					return true
-				}
-			}
-		}
-		return false
 	}
 	if a.kind == utValues && b.kind == utValues {
 		for _, va := range a.values {
@@ -507,9 +528,6 @@ func unaryTestsCanOverlap(a, b unaryTest, colType Type) bool {
 				}
 			}
 			return false
-		}
-		if other.kind == utIntervals && notUT.inner.kind == utIntervals {
-			return !intervalsCoveredBy(other.intervals, notUT.inner.intervals)
 		}
 		return true
 	}
@@ -580,42 +598,19 @@ func AnalyzeTable(ct *CompiledTable) AnalysisReport {
 			}
 		} else if t.IsNumeric() {
 			var all []numInterval
-			anyWild := false
+			coversNull := false
 			for _, r := range ct.Rules {
 				ut := r.tests[ci]
-				if ut.kind == utAny || ut.kind == utNot {
-					anyWild = true
-					break
-				}
-				all = append(all, ut.intervals...)
+				all = append(all, numericIntervals(ut)...)
+				coversNull = coversNull || ut.match(nil)
 			}
-			if !anyWild && len(all) > 0 {
-				sort.Slice(all, func(i, j int) bool {
-					if all[i].lo != all[j].lo {
-						return all[i].lo < all[j].lo
-					}
-					if all[i].loClosed != all[j].loClosed {
-						return all[i].loClosed
-					}
-					return all[i].hi < all[j].hi
-				})
-				curEnd := math.Inf(-1)
-				curClosed := false
-				if !math.IsInf(all[0].lo, -1) {
-					rep.Gaps = append(rep.Gaps, Gap{Column: name, Range: fmt.Sprintf("(-Inf..%v%s", all[0].lo, gapRight(all[0].loClosed))})
+			for _, iv := range complement(all) {
+				if hasNumber(iv, t) {
+					rep.Gaps = append(rep.Gaps, Gap{Column: name, Range: fmt.Sprintf("%s%v..%v%s", gapLeft(!iv.loClosed), iv.lo, iv.hi, gapRight(!iv.hiClosed))})
 				}
-				curEnd, curClosed = all[0].hi, all[0].hiClosed
-				for _, iv := range all[1:] {
-					if iv.lo > curEnd || (iv.lo == curEnd && !curClosed && !iv.loClosed) {
-						rep.Gaps = append(rep.Gaps, Gap{Column: name, Range: fmt.Sprintf("%s%v..%v%s", gapLeft(curClosed), curEnd, iv.lo, gapRight(iv.loClosed))})
-					}
-					if iv.hi > curEnd || (iv.hi == curEnd && iv.hiClosed) {
-						curEnd, curClosed = iv.hi, iv.hiClosed
-					}
-				}
-				if !math.IsInf(curEnd, 1) {
-					rep.Gaps = append(rep.Gaps, Gap{Column: name, Range: fmt.Sprintf("%s%v..+Inf)", gapLeft(curClosed), curEnd)})
-				}
+			}
+			if t.Nullable && !coversNull {
+				rep.Gaps = append(rep.Gaps, Gap{Column: name, Range: "null"})
 			}
 		}
 	}
@@ -636,6 +631,23 @@ func gapRight(nextClosed bool) string {
 	return "]"
 }
 
+// Check the numeric domain before applying negation. Absence is distinct
+// from an explicit null on a nullable column. A wildcard accepts either.
+func (ut unaryTest) matchInput(value any, present bool, typ Type) bool {
+	if typ.IsNumeric() && ut.kind != utAny {
+		if !present || (value == nil && !typ.Nullable) {
+			return false
+		}
+		if value != nil {
+			n, ok := asFloat(value)
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) || !hasNumber(numInterval{lo: n, hi: n, loClosed: true, hiClosed: true}, typ) {
+				return false
+			}
+		}
+	}
+	return ut.match(value)
+}
+
 // Eval evaluates the compiled DMN table against vars and applies its HitPolicy.
 func (ct *CompiledTable) Eval(ctx context.Context, vars map[string]any) (any, bool, error) {
 	if ct == nil {
@@ -650,8 +662,9 @@ func (ct *CompiledTable) Eval(ctx context.Context, vars map[string]any) (any, bo
 	for _, r := range ct.Rules {
 		ok := true
 		for ci, col := range ct.Spec.Inputs {
-			val := normalizeValue(vars[col])
-			if !r.tests[ci].match(val) {
+			val, present := vars[col]
+			typ, _ := ct.Env.Lookup(col)
+			if !r.tests[ci].matchInput(normalizeValue(val), present, typ) {
 				ok = false
 				break
 			}

@@ -43,3 +43,5 @@ SQLite 使用真實 Driver，PostgreSQL／MySQL 使用實際服務；三引擎�
 依賴 `NOWAIT`／`SKIP LOCKED` 或交易級 advisory lock 的組裝以 `Requirements{RowLockWaitOptions: true}`／`{TransactionAdvisoryLock: true}` 交給 `Admit` 檢查（[ADR21](../../docs/adr/ADR21-v082-framework-gap-remediation.md)）。
 
 `WhereBuilder.MatchLiteral` 接受 `startsWith`、`endsWith` 和 `contains`。三種引擎都以區分大小寫的字面值比對，百分號、底線與反斜線沒有萬用字元語意。其他方法會回傳 `ErrInvalidQuerySpec`。
+
+Use `Like` for a bound SQL pattern. Use `MatchLiteral` for literal substring, prefix or suffix checks, including values containing SQL wildcard characters.

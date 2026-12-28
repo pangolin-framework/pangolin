@@ -204,15 +204,7 @@ func redactReflect(rv reflect.Value, sens map[string]struct{}) any {
 				continue
 			}
 			name, _, _ := strings.Cut(jsonTag, ",")
-			if sf.Anonymous && name == "" {
-				nested := redactReflect(rv.Field(i), sens)
-				if nm, ok := nested.(map[string]any); ok {
-					for k, v := range nm {
-						out[k] = v
-					}
-					continue
-				}
-			}
+			inline := sf.Anonymous && name == ""
 			if name == "" {
 				name = sf.Name
 			}
@@ -223,6 +215,15 @@ func redactReflect(rv reflect.Value, sens map[string]struct{}) any {
 			if hasTagToken(sf.Tag.Get("decision"), "binary") {
 				out[name] = redactBinaryField(rv.Field(i))
 				continue
+			}
+			if inline {
+				nested := redactReflect(rv.Field(i), sens)
+				if nm, ok := nested.(map[string]any); ok {
+					for k, v := range nm {
+						out[k] = v
+					}
+					continue
+				}
 			}
 			out[name] = redactReflect(rv.Field(i), sens)
 		}
@@ -284,6 +285,11 @@ func redactBinaryField(fv reflect.Value) BinaryDigest {
 			return digestBytes(decoded)
 		}
 		return digestBytes([]byte(fv.String()))
+	}
+	if fv.Kind() == reflect.Struct && fv.CanInterface() {
+		if data, err := json.Marshal(fv.Interface()); err == nil {
+			return digestBytes(data)
+		}
 	}
 	return digestBytes(nil)
 }

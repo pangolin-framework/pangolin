@@ -120,3 +120,7 @@ Login challenges, device registrations, replay nonces, and window counters share
 - **[Persistent Background Jobs](jobs.md)**: Learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.
 
 Identity and API key cache hits require a live store check. Wrappers that omit `AuthSnapshotValidator` or `KeySnapshotValidator` cause direct store reads. If both epoch deletion and replacement fail, the instance bypasses the cache for its lifetime. JSON keys include `Host`. Rebuild legacy keys with the ambiguous `host` partition from their original scope.
+
+Identity rechecks cached inactive accounts against the store. Reactivating an account does not restore revoked sessions.
+
+Host-global keys and keys for a tenant named `host` can coexist. Duplicate JSON fields and contradictory `Host` flags are rejected.

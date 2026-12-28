@@ -28,3 +28,5 @@ go test -bench=BenchmarkMemoryStoreAtCapacity -benchtime=1x -run=^$ ./kernel/cac
 ```
 
 `Key` 的 JSON 包含 `Host` 布林值，用來區分全域鍵與名為 `host` 的租戶。舊資料若使用 `Partition="host"` 卻缺少標記，解碼會回傳 `ErrInvalid`。請用原始作用域重新建立鍵。後端的 `Encode` 格式維持不變。
+
+JSON preserves the Host flag. A tenant named `host` and a host-global key remain distinct through repeated round trips. Duplicate fields, contradictory host markers and an ambiguous `host` partition are rejected.

@@ -17,13 +17,15 @@ import (
 )
 
 var (
-	ErrInvalid       = errors.New("SCIM_INVALID")
-	ErrInvalidFilter = errors.New("SCIM_INVALID_FILTER")
-	ErrInvalidSyntax = errors.New("SCIM_INVALID_SYNTAX")
-	ErrMutability    = errors.New("SCIM_MUTABILITY")
-	ErrNotFound      = errors.New("SCIM_NOT_FOUND")
-	ErrConflict      = errors.New("SCIM_CONFLICT")
-	ErrTooMany       = errors.New("SCIM_TOO_MANY")
+	ErrInvalid            = errors.New("SCIM_INVALID")
+	ErrInvalidFilter      = errors.New("SCIM_INVALID_FILTER")
+	ErrInvalidSyntax      = errors.New("SCIM_INVALID_SYNTAX")
+	ErrMutability         = errors.New("SCIM_MUTABILITY")
+	ErrNotFound           = errors.New("SCIM_NOT_FOUND")
+	ErrConflict           = errors.New("SCIM_CONFLICT")
+	ErrPreconditionFailed = errors.New("SCIM_PRECONDITION_FAILED")
+	ErrVersionConflict    = fmt.Errorf("%w: resource version changed", ErrConflict)
+	ErrTooMany            = errors.New("SCIM_TOO_MANY")
 )
 
 const (
@@ -258,13 +260,15 @@ type Store interface {
 	CreateUser(ctx context.Context, u UserResource) error
 	GetUser(ctx context.Context, tenantID, id string) (UserResource, bool, error)
 	UpdateUser(ctx context.Context, u UserResource, expectedVersion int64) error
-	DeleteUser(ctx context.Context, tenantID, id string) error
+	// DeleteUser reserves the expected version before calling deprovision.
+	// A failed deprovision must leave the resource intact.
+	DeleteUser(ctx context.Context, tenantID, id string, expectedVersion int64, deprovision func() error) error
 	ListUsers(ctx context.Context, tenantID string, q ListQuery) ([]UserResource, int, error)
 
 	CreateGroup(ctx context.Context, g GroupResource) error
 	GetGroup(ctx context.Context, tenantID, id string) (GroupResource, bool, error)
 	UpdateGroup(ctx context.Context, g GroupResource, expectedVersion int64) error
-	DeleteGroup(ctx context.Context, tenantID, id string) error
+	DeleteGroup(ctx context.Context, tenantID, id string, expectedVersion int64) error
 	ListGroups(ctx context.Context, tenantID string, q ListQuery) ([]GroupResource, int, error)
 
 	ListUserGroups(ctx context.Context, tenantID, userID string) ([]GroupResource, error)
@@ -273,9 +277,10 @@ type Store interface {
 
 // MemoryStore is a concurrency-safe in-memory SCIM Store for tests and embedded use.
 type MemoryStore struct {
-	mu     sync.RWMutex
-	users  map[string]UserResource
-	groups map[string]GroupResource
+	mu       sync.RWMutex
+	users    map[string]UserResource
+	deleting map[string]bool
+	groups   map[string]GroupResource
 }
 
 // NewMemoryStore creates an empty MemoryStore.
@@ -345,11 +350,8 @@ func (m *MemoryStore) UpdateUser(_ context.Context, u UserResource, expectedVers
 	defer m.mu.Unlock()
 	k := sk(u.TenantID, u.ID)
 	cur, ok := m.users[k]
-	if !ok {
-		return ErrNotFound
-	}
-	if cur.Version != expectedVersion {
-		return ErrConflict
+	if !ok || m.deleting[k] || cur.Version != expectedVersion {
+		return ErrVersionConflict
 	}
 	for okID, ex := range m.users {
 		if okID != k && ex.TenantID == u.TenantID && strings.EqualFold(ex.UserName, u.UserName) {
@@ -360,14 +362,29 @@ func (m *MemoryStore) UpdateUser(_ context.Context, u UserResource, expectedVers
 	return nil
 }
 
-func (m *MemoryStore) DeleteUser(_ context.Context, tenantID, id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *MemoryStore) DeleteUser(_ context.Context, tenantID, id string, version int64, cleanup func() error) error {
 	k := sk(tenantID, id)
-	if _, ok := m.users[k]; !ok {
-		return ErrNotFound
+	m.mu.Lock()
+	cur, ok := m.users[k]
+	if !ok || cur.Version != version || m.deleting[k] {
+		m.mu.Unlock()
+		return ErrVersionConflict
 	}
+	if m.deleting == nil {
+		m.deleting = make(map[string]bool)
+	}
+	m.deleting[k] = true
+	m.mu.Unlock()
+	// The callback can call other Store methods. Never call it under the mutex.
+	defer func() { m.mu.Lock(); delete(m.deleting, k); m.mu.Unlock() }()
+	if cleanup != nil {
+		if err := cleanup(); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
 	delete(m.users, k)
+	m.mu.Unlock()
 	return nil
 }
 
@@ -419,11 +436,8 @@ func (m *MemoryStore) UpdateGroup(_ context.Context, g GroupResource, expectedVe
 	defer m.mu.Unlock()
 	k := sk(g.TenantID, g.ID)
 	cur, ok := m.groups[k]
-	if !ok {
-		return ErrNotFound
-	}
-	if cur.Version != expectedVersion {
-		return ErrConflict
+	if !ok || cur.Version != expectedVersion {
+		return ErrVersionConflict
 	}
 	for okID, ex := range m.groups {
 		if okID != k && ex.TenantID == g.TenantID && strings.EqualFold(ex.DisplayName, g.DisplayName) {
@@ -434,12 +448,12 @@ func (m *MemoryStore) UpdateGroup(_ context.Context, g GroupResource, expectedVe
 	return nil
 }
 
-func (m *MemoryStore) DeleteGroup(_ context.Context, tenantID, id string) error {
+func (m *MemoryStore) DeleteGroup(_ context.Context, tenantID, id string, expectedVersion int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := sk(tenantID, id)
-	if _, ok := m.groups[k]; !ok {
-		return ErrNotFound
+	if cur, ok := m.groups[k]; !ok || cur.Version != expectedVersion {
+		return ErrVersionConflict
 	}
 	delete(m.groups, k)
 	return nil

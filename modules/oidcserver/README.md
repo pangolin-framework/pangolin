@@ -125,3 +125,5 @@ OP 不供應頁面或靜態資產。授權或外部登入的有效回呼直接�
 由宿主在沒有既有 UOW 的背景工作呼叫 `Server.Cleanup(ctx, cursor, limit)`。從 `oidcserver.Cursor{}` 開始，每次掃描單一類別的 1 至 500 筆，只在成功時保存 `Batch.Next`，其 `Kind` 為空代表掃完。失敗或提交未確認時保留原游標。也可使用有 `clock.TimerClock` 的 `Server.RunCleanup(ctx, interval, limit)`，每個間隔做一頁，遇錯停止，宿主負責取消、等待和重新啟動。
 
 清理以租戶、類別、ID 及版本條件刪除。家族到期後另保留最長 Access Token 期限與保留時間，刪除 grant 後才清理對應 code、Refresh 摘要與同意。操作對帳保留 30 天再加保留時間。無法確定期限的歷史 Session 或對帳列會保留。此工作不刪除 Client、DCR 額度、Identity 資料或平台稽核。已驗項目與限制見[實作驗證紀錄](../../docs/evidence/oidcserver-implementation.md)。
+
+批次撤銷 `RevokeSubjectGrants` 時，只有 Identity 明確判定工作階段已不存在，才會繼續標記連結失效。其他錯誤會使本次撤銷回滾，修復後可重試。一般登出仍回傳撤銷錯誤。

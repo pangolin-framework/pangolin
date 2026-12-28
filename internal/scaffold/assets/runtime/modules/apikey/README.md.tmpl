@@ -27,3 +27,5 @@ Before enabling creator attribution with SQL auditing, apply both `audit.Migrati
 自訂 API key 驗證器必須回傳 `MethodAPIKey`。使用建立者身分時須保留 `Delegation`，即使建立者本身是 service 也一樣。官方未委派金鑰使用 `service` 主體和 `apikey:<id>` 識別碼。自訂驗證器可使用自己的服務名稱。若回傳 `apikey:<id>` assurance，必須與委派的金鑰 ID 一致。`Actor` 保留給管理員代理登入。
 
 For cached verification, forward `KeySnapshotValidator` through store wrappers. Positive hits check the active secret generation before use. Without the validator the service reads the store directly. If both epoch deletion and replacement fail, the affected instance bypasses cached reads for its lifetime.
+
+The shared invalidation policy lives in `modules/internal/authcache`. A peer checks the active secret generation even if the writer lost access to the cache.

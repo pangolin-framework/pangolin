@@ -31,6 +31,7 @@ import (
 
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/internal/authcache"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -464,7 +465,7 @@ type Config struct {
 // rotation, instant revocation, expiration notifications, verification,
 // authorization, and trusted worker revalidation.
 type Service struct {
-	cacheGuard uow.AuthCacheGuard
+	cacheGuard authcache.Guard
 	cfg        Config
 }
 

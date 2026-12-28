@@ -51,3 +51,5 @@ func snapshotDigest(payload map[string]any) (string, error) {
 	return approval.ComputeSnapshotHash(payload)
 }
 ```
+
+使用 `ConditionalDefinitionSpec` 和內嵌 `StepSpec` 的 `ConditionalStepSpec` 定義分支。用 `PublishConditionalDefinition` 發布，再用 `GetConditionalDefinition` 載入指定版本，交給 `CompileDefinitionSpecWithConditions` 編譯。兩種定義共用版本序列。一般讀取入口遇到條件分支會回傳 `workflow.ErrInvalid`。

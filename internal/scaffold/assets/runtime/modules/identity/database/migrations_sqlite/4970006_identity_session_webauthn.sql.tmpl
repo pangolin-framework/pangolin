@@ -1,6 +1,12 @@
 -- +goose Up
-ALTER TABLE pangolin_identity_sessions ADD COLUMN webauthn_verified INTEGER NOT NULL DEFAULT 0 CHECK (webauthn_verified IN (0, 1));
+CREATE TABLE pangolin_identity_session_authentications (
+  tenant_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  method TEXT NOT NULL,
+  verified_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, session_id, method),
+  FOREIGN KEY (tenant_id, session_id) REFERENCES pangolin_identity_sessions (tenant_id, id) ON DELETE CASCADE
+);
 
 -- +goose Down
--- Forward only. Older binaries ignore the additional column.
 SELECT 1;

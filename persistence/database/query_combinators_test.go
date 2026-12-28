@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestWhereBuilderCombinatorsAndLikeEscape(t *testing.T) {
+func TestWhereBuilderCombinatorsAndLike(t *testing.T) {
 	ctx := trustedContext(t, "t-1")
 
 	t.Run("postgres", func(t *testing.T) {
@@ -17,7 +17,7 @@ func TestWhereBuilderCombinatorsAndLikeEscape(t *testing.T) {
 			}).
 			Or(
 				func(b *WhereBuilder) { b.Eq("tier", "gold"); b.Gt("score", 10) },
-				func(b *WhereBuilder) { b.LikeEscape("name", `%a\_b%`, `\`) },
+				func(b *WhereBuilder) { b.Like("name", `%a\_b%`) },
 			).
 			Not(func(n *WhereBuilder) {
 				n.Eq("blocked", true)
@@ -31,7 +31,7 @@ func TestWhereBuilderCombinatorsAndLikeEscape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		want := `"u"."tenant_id" = $1 AND ("u"."active" = $2) AND (("u"."tier" = $3 AND "u"."score" > $4) OR ("u"."name" LIKE $5 ESCAPE '\')) AND NOT ("u"."blocked" = $6) AND 1 = 1`
+		want := `"u"."tenant_id" = $1 AND ("u"."active" = $2) AND (("u"."tier" = $3 AND "u"."score" > $4) OR ("u"."name" LIKE $5)) AND NOT ("u"."blocked" = $6) AND 1 = 1`
 		if sqlText != want {
 			t.Fatalf("sql mismatch:\ngot:  %s\nwant: %s", sqlText, want)
 		}
@@ -40,31 +40,18 @@ func TestWhereBuilderCombinatorsAndLikeEscape(t *testing.T) {
 		}
 	})
 
-	t.Run("mysql_backslash_escape", func(t *testing.T) {
+	t.Run("mysql_bound_pattern", func(t *testing.T) {
 		wb := NewWhereBuilder(MySQLDialect, "")
-		wb.LikeEscape("name", `foo\%bar`, `\`).AlwaysFalse()
+		wb.Like("name", `foo\%bar`).AlwaysFalse()
 		sqlText, args, err := wb.Build()
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		if !strings.Contains(sqlText, `LIKE ? ESCAPE '\\'`) || !strings.HasSuffix(sqlText, "1 = 0") {
+		if !strings.Contains(sqlText, `LIKE ?`) || !strings.HasSuffix(sqlText, "1 = 0") {
 			t.Fatalf("mysql sql = %s", sqlText)
 		}
 		if len(args) != 1 || args[0] != `foo\%bar` {
 			t.Fatalf("unexpected args: %#v", args)
-		}
-	})
-
-	t.Run("invalid_escape", func(t *testing.T) {
-		wb := NewWhereBuilder(SQLiteDialect, "")
-		wb.LikeEscape("name", "%x%", "ab")
-		if _, _, err := wb.Build(); !errors.Is(err, ErrInvalidQuerySpec) {
-			t.Fatalf("err = %v, want ErrInvalidQuerySpec", err)
-		}
-		wb2 := NewWhereBuilder(SQLiteDialect, "")
-		wb2.LikeEscape("name", "%x%", "'")
-		if _, _, err := wb2.Build(); !errors.Is(err, ErrInvalidQuerySpec) {
-			t.Fatalf("quote escape err = %v, want ErrInvalidQuerySpec", err)
 		}
 	})
 

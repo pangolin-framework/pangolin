@@ -209,31 +209,6 @@ func (w *WhereBuilder) Like(column string, pattern string) *WhereBuilder {
 	return w.compare(column, "LIKE", pattern)
 }
 
-// LikeEscape adds "<column> LIKE <ph> ESCAPE '<esc>'" with dialect-safe escape
-// literal formatting (MySQL doubles backslash inside string literals).
-func (w *WhereBuilder) LikeEscape(column, pattern, escape string) *WhereBuilder {
-	if w.err != nil {
-		return w
-	}
-	if len(escape) != 1 || escape == "'" || escape == "\x00" {
-		w.err = fmt.Errorf("%w: LIKE escape must be a single safe character", ErrInvalidQuerySpec)
-		return w
-	}
-	colSQL, err := w.col(column)
-	if err != nil {
-		w.err = err
-		return w
-	}
-	escSQL := escape
-	if escape == `\` && w.dialect.Engine == EngineMySQL {
-		escSQL = `\\`
-	}
-	ph := w.nextPlaceholder()
-	w.clauses = append(w.clauses, colSQL+" LIKE "+ph+" ESCAPE '"+escSQL+"'")
-	w.args = append(w.args, pattern)
-	return w
-}
-
 // MatchLiteral appends a case-sensitive contains, startsWith or endsWith
 // condition. The literal is always bound as data, never as a LIKE pattern.
 func (w *WhereBuilder) MatchLiteral(column, method, literal string) *WhereBuilder {

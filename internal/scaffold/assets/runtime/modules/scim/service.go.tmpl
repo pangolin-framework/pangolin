@@ -37,7 +37,8 @@ type Config struct {
 // Service implements tenant-isolated SCIM 2.0 User/Group provisioning,
 // origin-scoped role reconciliation, and atomic full-chain deprovisioning.
 type Service struct {
-	cfg Config
+	cfg     Config
+	ifMatch string
 }
 
 // NewService validates cfg and returns a SCIM provisioning Service.
@@ -55,6 +56,61 @@ func NewService(cfg Config) (*Service, error) {
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	cfg.Clock = clock.Effective(cfg.Clock)
 	return &Service{cfg: cfg}, nil
+}
+
+// WithIfMatch binds an ETag list to a request-local copy. The service checks
+// the tag on the exact snapshot used for the conditional mutation.
+func (s Service) WithIfMatch(value string) *Service {
+	s.ifMatch = strings.TrimSpace(value)
+	return &s
+}
+
+func (s *Service) checkVersion(found bool, version int64) error {
+	if !found {
+		if s.ifMatch != "" {
+			return ErrPreconditionFailed
+		}
+		return ErrNotFound
+	}
+	if s.ifMatch == "" || s.ifMatch == "*" {
+		return nil
+	}
+	current := fmt.Sprintf(`W/"%d"`, version)
+	for tag := range strings.SplitSeq(s.ifMatch, ",") {
+		if strings.TrimSpace(tag) == current {
+			return nil
+		}
+	}
+	return ErrPreconditionFailed
+}
+
+func (s *Service) writeError(err error) error {
+	if s.ifMatch != "" && errors.Is(err, ErrVersionConflict) {
+		return ErrPreconditionFailed
+	}
+	return err
+}
+
+func identityEmail(u UserResource) string {
+	if email := u.PrimaryEmail(); email != "" {
+		return email
+	}
+	if strings.Contains(u.UserName, "@") {
+		return strings.TrimSpace(u.UserName)
+	}
+	return ""
+}
+
+// A username used as the account email disappears on a rename to a plain
+// name. Materialize it before persisting the new resource so later writes
+// still have an address to synchronize. Explicit email changes take priority.
+func (s *Service) retainImplicitEmail(cur UserResource, next *UserResource) {
+	if s.cfg.Identity == nil || len(next.Emails) != 0 || cur.PrimaryEmail() != "" || identityEmail(*next) != "" {
+		return
+	}
+	if email := identityEmail(cur); email != "" {
+		next.Emails = []EmailValue{{Value: email, Primary: true}}
+	}
 }
 
 // RoleOrigin returns the policy.RoleAssignment origin ("scim:<provider_id>").
@@ -175,10 +231,7 @@ func (s *Service) CreateUser(ctx context.Context, req UserResource) (UserResourc
 
 	err = s.withinWrite(ctx, func(txCtx context.Context) error {
 		if s.cfg.Identity != nil {
-			email := u.PrimaryEmail()
-			if email == "" && strings.Contains(u.UserName, "@") {
-				email = u.UserName
-			}
+			email := identityEmail(u)
 			acc, err := s.cfg.Identity.CreateExternalAccountWithOptions(txCtx, identity.ExternalAccountRequest{
 				TenantID:    ref.TenantID,
 				Email:       email,
@@ -265,8 +318,8 @@ func (s *Service) ReplaceUser(ctx context.Context, id string, req UserResource) 
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if err := s.checkVersion(ok, cur.Version); err != nil {
+			return err
 		}
 		wasActive := cur.IsActive()
 		nextActive := req.IsActive()
@@ -276,11 +329,17 @@ func (s *Service) ReplaceUser(ctx context.Context, id string, req UserResource) 
 		updated.AccountID = cur.AccountID
 		updated.UserName = strings.TrimSpace(req.UserName)
 		updated.Active = &nextActive
+		// A retried PUT must retain the same address even after activation.
+		// An explicit empty list is distinct from an omitted field.
+		if (!nextActive || s.cfg.Identity != nil) && req.Emails == nil && identityEmail(updated) == "" {
+			updated.Emails = slices.Clone(cur.Emails)
+			s.retainImplicitEmail(cur, &updated)
+		}
 		updated.Version = cur.Version + 1
 		updated.Meta.Created = cur.Meta.Created
 		s.fillUserMeta(&updated, s.now())
 		if err := s.cfg.Store.UpdateUser(txCtx, updated, cur.Version); err != nil {
-			return err
+			return s.writeError(err)
 		}
 		if err := s.syncUserProfileTx(txCtx, ref, cur, updated); err != nil {
 			return err
@@ -305,8 +364,8 @@ func (s *Service) PatchUser(ctx context.Context, id string, ops []PatchOperation
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if err := s.checkVersion(ok, cur.Version); err != nil {
+			return err
 		}
 		wasActive := cur.IsActive()
 		updated = cloneUser(cur)
@@ -315,10 +374,11 @@ func (s *Service) PatchUser(ctx context.Context, id string, ops []PatchOperation
 		}
 		nextActive := updated.IsActive()
 		updated.Active = &nextActive
+		s.retainImplicitEmail(cur, &updated)
 		updated.Version = cur.Version + 1
 		s.fillUserMeta(&updated, s.now())
 		if err := s.cfg.Store.UpdateUser(txCtx, updated, cur.Version); err != nil {
-			return err
+			return s.writeError(err)
 		}
 		if err := s.syncUserProfileTx(txCtx, ref, cur, updated); err != nil {
 			return err
@@ -345,8 +405,8 @@ func (s *Service) syncUserProfileTx(txCtx context.Context, ref scope.ScopeRef, c
 	if s.cfg.Identity == nil || updated.AccountID == "" {
 		return nil
 	}
-	curEmail := cur.PrimaryEmail()
-	nextEmail := updated.PrimaryEmail()
+	curEmail := identityEmail(cur)
+	nextEmail := identityEmail(updated)
 	if cur.DisplayName == updated.DisplayName && curEmail == nextEmail {
 		return nil
 	}
@@ -373,16 +433,23 @@ func (s *Service) DeleteUser(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
-		}
-		if err := s.cfg.Store.RemoveUserFromAllGroups(txCtx, ref.TenantID, cur.ID); err != nil {
+		if err := s.checkVersion(ok, cur.Version); err != nil {
 			return err
 		}
-		if err := s.deprovisionUserTx(txCtx, ref, cur, "scim.user.deleted"); err != nil {
+		// The store calls cleanup only after it has secured the user's version.
+		// Conflicts during cleanup concern other resources, not this If-Match.
+		versionMatched := false
+		err = s.cfg.Store.DeleteUser(txCtx, ref.TenantID, cur.ID, cur.Version, func() error {
+			versionMatched = true
+			if err := s.deprovisionUserTx(txCtx, ref, cur, "scim.user.deleted"); err != nil {
+				return err
+			}
+			return s.cfg.Store.RemoveUserFromAllGroups(txCtx, ref.TenantID, cur.ID)
+		})
+		if versionMatched {
 			return err
 		}
-		return s.cfg.Store.DeleteUser(txCtx, ref.TenantID, cur.ID)
+		return s.writeError(err)
 	})
 }
 
@@ -607,8 +674,8 @@ func (s *Service) ReplaceGroup(ctx context.Context, id string, req GroupResource
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if err := s.checkVersion(ok, cur.Version); err != nil {
+			return err
 		}
 		affected := unionSets(memberIDSet(cur.Members), memberIDSet(req.Members))
 		updated = req
@@ -623,7 +690,7 @@ func (s *Service) ReplaceGroup(ctx context.Context, id string, req GroupResource
 		updated.Meta.Created = cur.Meta.Created
 		s.fillGroupMeta(&updated, s.now())
 		if err := s.cfg.Store.UpdateGroup(txCtx, updated, cur.Version); err != nil {
-			return err
+			return s.writeError(err)
 		}
 		return s.syncAffectedUsersTx(txCtx, ref, affected)
 	})
@@ -645,8 +712,8 @@ func (s *Service) PatchGroup(ctx context.Context, id string, ops []PatchOperatio
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if err := s.checkVersion(ok, cur.Version); err != nil {
+			return err
 		}
 		before := memberIDSet(cur.Members)
 		updated = cloneGroup(cur)
@@ -656,7 +723,7 @@ func (s *Service) PatchGroup(ctx context.Context, id string, ops []PatchOperatio
 		updated.Version = cur.Version + 1
 		s.fillGroupMeta(&updated, s.now())
 		if err := s.cfg.Store.UpdateGroup(txCtx, updated, cur.Version); err != nil {
-			return err
+			return s.writeError(err)
 		}
 		return s.syncAffectedUsersTx(txCtx, ref, unionSets(before, memberIDSet(updated.Members)))
 	})
@@ -678,12 +745,12 @@ func (s *Service) DeleteGroup(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return ErrNotFound
+		if err := s.checkVersion(ok, cur.Version); err != nil {
+			return err
 		}
 		affected := memberIDSet(cur.Members)
-		if err := s.cfg.Store.DeleteGroup(txCtx, ref.TenantID, cur.ID); err != nil {
-			return err
+		if err := s.cfg.Store.DeleteGroup(txCtx, ref.TenantID, cur.ID, cur.Version); err != nil {
+			return s.writeError(err)
 		}
 		if err := s.syncAffectedUsersTx(txCtx, ref, affected); err != nil {
 			return err

@@ -15,3 +15,5 @@ go test -count=1 ./modules/decisions/cel/...
 ```
 
 SQL translation of `contains`, `startsWith` and `endsWith` uses case-sensitive literal matching across PostgreSQL, MySQL and SQLite. Wildcard characters in the operand are literal.
+
+Numeric decision tables analyze `not(...)` as the complement of the union of its ranges. Overlaps and gaps account for open endpoints, integer domains and nullable inputs. Missing numeric fields do not satisfy numeric tests, including negations. A wildcard still matches. An explicit `null` participates in negation only on a nullable column.

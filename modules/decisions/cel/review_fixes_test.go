@@ -334,3 +334,115 @@ func TestCELSQLTranspileDMNAndGraphFixes(t *testing.T) {
 		t.Fatalf("expected typed graph to reject unknown_var, got %v", err)
 	}
 }
+
+func TestComplementDomainOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		typ         cel.Type
+		left, right string
+		overlap     bool
+	}{
+		{cel.TypeInt, "not(>100)", "not(<=100)", false},
+		{cel.TypeDouble, "not(>100)", "not(<100)", true},
+		{cel.TypeDouble, "not(>=100)", "not(<100)", false},
+		{cel.TypeInt, "not(<=0)", "not(>=1)", false},
+		{cel.TypeDouble, "not(<=0)", "not(>=1)", true},
+		{cel.TypeUint, "not(>=0)", "-", false},
+		{cel.TypeInt, "not(-)", "-", false},
+		{cel.TypeInt, "not([1..4], >=8)", "not(<1, (4..8))", false},
+		{cel.TypeInt, "not(not(<=0))", "not(<=0)", false},
+		{cel.Type{Kind: cel.KindInt, Nullable: true}, "not(>100)", "not(<=100)", true},
+	} {
+		for _, pair := range [][2]string{{tc.left, tc.right}, {tc.right, tc.left}} {
+			_, err := cel.CompileDecisionTable(cel.DecisionTableSpec{HitPolicy: cel.HitUnique, Inputs: []string{"x"}, Outputs: []string{"out"}, Rules: []cel.TableRule{
+				{Inputs: []string{pair[0]}, Outputs: []any{"a"}}, {Inputs: []string{pair[1]}, Outputs: []any{"b"}}}}, cel.NewTypeEnv().Declare("x", tc.typ))
+			if (err != nil) != tc.overlap || err != nil && !strings.Contains(err.Error(), "overlap") {
+				t.Errorf("%v %v overlap=%v err=%v", tc.typ, pair, tc.overlap, err)
+			}
+		}
+	}
+}
+
+func TestComplementGapsAndRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		left string
+		gap  bool
+	}{{"not(>100)", false}, {"not(>=100)", true}} {
+		ct, err := cel.CompileDecisionTable(cel.DecisionTableSpec{HitPolicy: cel.HitUnique, Inputs: []string{"x"}, Outputs: []string{"out"}, Rules: []cel.TableRule{
+			{Inputs: []string{tc.left}, Outputs: []any{"a"}}, {Inputs: []string{"not(<=100)"}, Outputs: []any{"b"}}}}, cel.NewTypeEnv().Declare("x", cel.TypeInt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gaps := ct.Analysis.Gaps; tc.gap && (len(gaps) != 1 || gaps[0].Range != "[100..100]") || !tc.gap && len(gaps) != 0 {
+			t.Fatalf("gaps %v", gaps)
+		}
+		for x, want := range map[int64]string{99: "a", 100: "a", 101: "b"} {
+			got, ok, err := ct.Eval(t.Context(), map[string]any{"x": x})
+			missing := tc.gap && x == 100
+			if err != nil || ok == missing || ok && got != want {
+				t.Fatalf("x=%d result=%v matched=%t err=%v", x, got, ok, err)
+			}
+		}
+	}
+}
+
+func TestNumericComplementMissingInput(t *testing.T) {
+	env, err := cel.EnvFromJSONSchema(map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "integer"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	low := cel.TableRule{Inputs: []string{"not(>100)"}, Outputs: []any{"low"}}
+	high := cel.TableRule{Inputs: []string{"not(<=100)"}, Outputs: []any{"high"}}
+	compile := func(policy cel.HitPolicy, env *cel.TypeEnv, rows ...cel.TableRule) *cel.CompiledTable {
+		t.Helper()
+		ct, err := cel.CompileDecisionTable(cel.DecisionTableSpec{HitPolicy: policy, Inputs: []string{"x"}, Outputs: []string{"result"}, Rules: rows}, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ct
+	}
+	for _, rows := range [][]cel.TableRule{{low, high}, {high, low}} {
+		ct := compile(cel.HitUnique, env, rows...)
+		for _, tc := range []struct {
+			input string
+			want  any
+		}{
+			{`{}`, nil}, {`{"x":null}`, nil}, {`{"x":"100"}`, nil}, {`{"x":false}`, nil},
+			{`{"x":0}`, "low"}, {`{"x":100}`, "low"}, {`{"x":101}`, "high"},
+		} {
+			t.Run(tc.input, func(t *testing.T) {
+				t.Parallel()
+				vars, e := cel.DecodeInputJSON(json.RawMessage(tc.input), ct.Env)
+				if e != nil {
+					t.Fatal(e)
+				}
+				got, ok, e := ct.Eval(t.Context(), vars)
+				if e != nil || got != tc.want || ok != (tc.want != nil) {
+					t.Fatalf("got %v matched=%v err=%v", got, ok, e)
+				}
+			})
+		}
+	}
+	wildcard := cel.TableRule{Inputs: []string{"-"}, Outputs: []any{"default"}}
+	ct := compile(cel.HitFirst, env, low, high, wildcard)
+	// Reusing the environment to compile another table must not change this one.
+	env.Declare("x", cel.TypeString)
+	if got, ok, e := ct.Eval(t.Context(), nil); got != "default" || !ok || e != nil {
+		t.Fatalf("wildcard=%v %v %v", got, ok, e)
+	}
+	nullable := cel.NewTypeEnv().Declare("x", cel.Type{Kind: cel.KindDouble, Nullable: true})
+	ct = compile(cel.HitFirst, nullable, low, wildcard)
+	for _, tc := range []struct {
+		vars map[string]any
+		want string
+	}{{nil, "default"}, {map[string]any{"x": nil}, "low"}, {map[string]any{"x": 100.1}, "default"}} {
+		if got, ok, e := ct.Eval(t.Context(), tc.vars); got != tc.want || !ok || e != nil {
+			t.Fatalf("nullable %v: %v %v %v", tc.vars, got, ok, e)
+		}
+	}
+	ct = compile(cel.HitUnique, cel.NewTypeEnv().Declare("x", cel.TypeUint), low, high)
+	for _, x := range []any{nil, -1, 0.5, math.NaN(), math.Inf(1)} {
+		if _, ok, e := ct.Eval(t.Context(), map[string]any{"x": x}); e != nil || ok {
+			t.Errorf("invalid unsigned input %v matched=%v err=%v", x, ok, e)
+		}
+	}
+}

@@ -13,7 +13,7 @@ import (
 )
 
 // SQLite RAISE(IGNORE) succeeds with zero rows affected. A nil driver error
-// alone cannot prove that both credentials were created.
+// alone cannot prove that all login records were created.
 func TestLoginIgnoredInsertRollsBack(t *testing.T) {
 	store, closeStore := openMigratedSQLiteStore(t)
 	defer closeStore()
@@ -27,7 +27,7 @@ func TestLoginIgnoredInsertRollsBack(t *testing.T) {
 	}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	must(store.CreateAccount(ctx, identity.Account{TenantID: "t", ID: "u", Username: "user", Email: "user@example.org", PasswordHash: "hash", State: identity.StateActive, Revision: 1, CreatedAt: now, UpdatedAt: now}, "t"))
-	sess := identity.Session{TenantID: "t", AccountID: "u", ID: "s", TokenHash: "session", CreatedAt: now, LastSeenAt: now, ExpiresAt: now.Add(time.Hour)}
+	sess := identity.Session{MFAVerified: true, TenantID: "t", AccountID: "u", ID: "s", TokenHash: "session", CreatedAt: now, LastSeenAt: now, ExpiresAt: now.Add(time.Hour)}
 	rt := identity.RefreshToken{TenantID: "t", AccountID: "u", ID: "r", SessionID: "s", FamilyID: "f", TokenHash: "refresh", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 	res, err := sqlite.Wrap(store.DB, "login")
 	must(err)
@@ -37,11 +37,11 @@ func TestLoginIgnoredInsertRollsBack(t *testing.T) {
 		return scope.PrincipalRef{Kind: "user", ID: "u"}, "t", true
 	}).Bind(ctx, scope.ScopeRef{Kind: "tenant", ID: "t", TenantID: "t"})
 	must(err)
-	for _, table := range []string{"sessions", "refresh_tokens"} {
+	for _, table := range []string{"sessions", "refresh_tokens", "session_authentications"} {
 		_, err = store.DB.ExecContext(ctx, "CREATE TRIGGER silent_failure BEFORE INSERT ON pangolin_identity_"+table+" BEGIN SELECT RAISE(IGNORE); END")
 		must(err)
 		write := func(c context.Context) error {
-			if e := store.CreateSessionWithRefreshToken(c, sess, rt); !errors.Is(e, identity.ErrConflict) {
+			if e := store.CreateAuthenticatedSession(c, sess, rt, "webauthn"); !errors.Is(e, identity.ErrConflict) {
 				t.Fatalf("%s: %v", table, e)
 			}
 			return nil // Deliberately swallow the insert error.
@@ -56,8 +56,22 @@ func TestLoginIgnoredInsertRollsBack(t *testing.T) {
 		if _, e := store.GetRefreshTokenByHash(ctx, "refresh"); !errors.Is(e, identity.ErrNotFound) {
 			t.Fatal("refresh leaked", e)
 		}
+		if found, e := store.HasSessionAuthentication(ctx, "t", "s", "webauthn"); e != nil || found {
+			t.Fatal("evidence leaked", e)
+		}
 		_, err = store.DB.ExecContext(ctx, "DROP TRIGGER silent_failure")
 		must(err)
 	}
-	must(store.CreateSessionWithRefreshToken(ctx, sess, rt))
+	must(store.CreateAuthenticatedSession(ctx, sess, rt, "webauthn"))
+	for _, pair := range [][2]string{{"t", "webauthn"}, {"other", "webauthn"}, {"t", "totp"}} {
+		if found, e := store.HasSessionAuthentication(ctx, pair[0], "s", pair[1]); e != nil || found != (pair[0] == "t" && pair[1] == "webauthn") {
+			t.Fatal(pair, found, e)
+		}
+	}
+	if _, e := store.DB.ExecContext(ctx, "DELETE FROM pangolin_identity_sessions WHERE tenant_id='t' AND id='s'"); e != nil {
+		t.Fatal(e)
+	}
+	if found, e := store.HasSessionAuthentication(ctx, "t", "s", "webauthn"); e != nil || found {
+		t.Fatal("orphaned evidence", e)
+	}
 }

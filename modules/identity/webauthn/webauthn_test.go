@@ -177,6 +177,11 @@ func (a *testAuth) assertResponse(t testing.TB, rpID, origin, challenge string, 
 }
 
 func newTestEnv(t testing.TB, uv webauthn.UserVerificationRequirement) (*webauthn.Service, *identity.Service, *clock.Fake, *webauthn.MemoryStore) {
+	svc, id, clk, st, _ := configuredEnv(t, uv)
+	return svc, id, clk, st
+}
+
+func configuredEnv(t testing.TB, uv webauthn.UserVerificationRequirement) (*webauthn.Service, *identity.Service, *clock.Fake, *webauthn.MemoryStore, identity.Config) {
 	t.Helper()
 	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
 	ms, err := keyring.NewMemoryStore()
@@ -190,13 +195,14 @@ func newTestEnv(t testing.TB, uv webauthn.UserVerificationRequirement) (*webauth
 	if err != nil {
 		t.Fatal(err)
 	}
-	idSvc, err := identity.NewService(identity.Config{
+	cfg := identity.Config{
 		Store:    identity.NewMemoryStore(),
 		KeyRing:  kr,
 		Issuer:   "https://id.test",
 		Audience: "https://api.test",
 		Clock:    clk,
-	})
+	}
+	idSvc, err := identity.NewService(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +225,7 @@ func newTestEnv(t testing.TB, uv webauthn.UserVerificationRequirement) (*webauth
 	if err != nil {
 		t.Fatal(err)
 	}
-	return svc, idSvc, clk, st
+	return svc, idSvc, clk, st, cfg
 }
 
 func TestWebAuthnAlgorithmsCeremoniesMFAAndACR(t *testing.T) {
@@ -233,8 +239,9 @@ func TestWebAuthnAlgorithmsCeremoniesMFAAndACR(t *testing.T) {
 		{"RS256", webauthn.AlgRS256},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, idSvc, _, _ := newTestEnv(t, webauthn.UserVerificationRequired)
-			acc, err := idSvc.CreateExternalAccount(ctx, "t-1", "alice@example.com", "alice", "Alice")
+			svc, idSvc, clk, mem, cfg := configuredEnv(t, webauthn.UserVerificationRequired)
+			const password = "New-Passphrase-473!"
+			acc, err := idSvc.Register(ctx, identity.RegisterRequest{TenantID: "t-1", Username: "alice", Email: "alice@example.com", Password: password})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -278,6 +285,37 @@ func TestWebAuthnAlgorithmsCeremoniesMFAAndACR(t *testing.T) {
 				t.Fatalf("MFA Verify = (%q, %v)", amr, err)
 			}
 			acr := webauthn.NewACRProvider(svc)
+			login, err := identity.NewServiceWithMFA(cfg, mfaProv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			challenge, e := svc.BeginMFA(ctx, "t-1", acc.ID)
+			if e != nil {
+				t.Fatal(e)
+			}
+			proof, e := json.Marshal(auth.assertResponse(t, "app.example.com", "https://app.example.com", challenge.Challenge, webauthn.FlagUP|webauthn.FlagUV, 0))
+			if e != nil {
+				t.Fatal(e)
+			}
+			second, e := login.Login(ctx, identity.LoginRequest{TenantID: "t-1", Identifier: "alice", Password: password, TOTPCode: string(proof)})
+			if e != nil {
+				t.Fatal(e)
+			}
+			if got, e := acr.ResolveACR(ctx, "t-1", acc.ID, second.SessionID, true); e != nil || got != webauthn.ACRLevelAAL3 {
+				t.Fatal("password and WebAuthn", got, e)
+			}
+			noUV, e := idSvc.IssueTokensForPasskeyLogin(ctx, "t-1", acc.ID, nil, false, "", "")
+			if e != nil {
+				t.Fatal(e)
+			}
+			if ok, e := cfg.Store.(identity.SessionAuthenticationStore).HasSessionAuthentication(ctx, "t-1", noUV.SessionID, secid.MethodWebAuthn); e != nil || !ok {
+				t.Fatal("lost passkey method", e)
+			}
+			for _, q := range [][3]string{{"t-1", acc.ID, noUV.SessionID}, {"t-2", acc.ID, tokens.SessionID}, {"t-1", "other", tokens.SessionID}} {
+				if got, e := acr.ResolveACR(ctx, q[0], q[1], q[2], true); e != nil || got != "" {
+					t.Fatal("wrong assurance", q, got, e)
+				}
+			}
 			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, "unrelated", true); err != nil || got != "" {
 				t.Errorf("unrelated session got %q, %v", got, err)
 			}
@@ -286,6 +324,12 @@ func TestWebAuthnAlgorithmsCeremoniesMFAAndACR(t *testing.T) {
 			}
 			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, tokens.SessionID, false); err != nil || got != "" {
 				t.Fatalf("ResolveACR(unverified) = (%q, %v)", got, err)
+			}
+			if e := mem.FreezeCredential(ctx, "t-1", cred.ID, "test", clk.Now()); e != nil {
+				t.Fatal(e)
+			}
+			if got, e := acr.ResolveACR(ctx, "t-1", acc.ID, tokens.SessionID, true); e != nil || got != "" {
+				t.Fatal("frozen credential", got, e)
 			}
 		})
 	}

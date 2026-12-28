@@ -388,6 +388,9 @@ func TestSessionRefreshRevisionRevocationErrorsAndMFAAssurance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := svc.WebAuthnSessionVerified(ctx, "t1", acc.ID, mfaTok.SessionID); err != nil || ok {
+		t.Fatal("TOTP upgraded to WebAuthn", err)
+	}
 	mfaRes, err := sv.Verify(ctx, secid.Credential{Kind: secid.SessionKind, Value: mfaTok.SessionToken})
 	if err != nil || !slices.Contains(mfaRes.Assurances, "mfa") {
 		t.Fatalf("MFA session assurances = (%+v, %v), want mfa", mfaRes, err)

@@ -179,6 +179,13 @@ func runFileManagementDirtyUpgrade(t *testing.T, db *sql.DB, dialect dbport.Dial
 }
 
 func TestRealThreeDatabasesFileManagementDirtyUpgrade(t *testing.T) {
+	withUpgradeDatabases(t, runFileManagementDirtyUpgrade)
+}
+func TestRealThreeDatabasesV012Upgrade(t *testing.T) {
+	withUpgradeDatabases(t, runV012Upgrade)
+}
+
+func withUpgradeDatabases(t *testing.T, run func(*testing.T, *sql.DB, dbport.Dialect)) {
 	t.Run("postgres", func(t *testing.T) {
 		ctx := context.Background()
 		adminDSN := os.Getenv("PANGOLIN_TEST_POSTGRES_DSN")
@@ -195,7 +202,7 @@ func TestRealThreeDatabasesFileManagementDirtyUpgrade(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pgxpool.New(admin): %v", err)
 		}
-		dbName := "fm_upgrade_" + randomHex(8)
+		dbName := "upgrade_" + randomHex(8)
 		if _, err := bootstrapPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %q`, dbName)); err != nil {
 			bootstrapPool.Close()
 			t.Fatalf("CREATE DATABASE %s: %v", dbName, err)
@@ -228,7 +235,7 @@ CREATE SCHEMA IF NOT EXISTS pangolin;`
 		if _, err := db.ExecContext(ctx, setupSQL); err != nil {
 			t.Fatalf("postgres setup: %v", err)
 		}
-		runFileManagementDirtyUpgrade(t, db, dbport.PostgresDialect)
+		run(t, db, dbport.PostgresDialect)
 	})
 
 	t.Run("mysql", func(t *testing.T) {
@@ -245,7 +252,7 @@ CREATE SCHEMA IF NOT EXISTS pangolin;`
 		if err != nil {
 			t.Fatalf("mysql.Open(admin): %v", err)
 		}
-		dbName := "fm_upgrade_" + randomHex(8)
+		dbName := "upgrade_" + randomHex(8)
 		// Deliberately use utf8mb4_unicode_ci as the database default to verify
 		// 4959999 avoids Illegal mix of collations against utf8mb4_bin columns.
 		if _, err := adminRes.Pool().ExecContext(ctx, fmt.Sprintf("CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName)); err != nil {
@@ -262,7 +269,7 @@ CREATE SCHEMA IF NOT EXISTS pangolin;`
 			t.Fatalf("mysql.Open: %v", err)
 		}
 		defer res.Pool().Close()
-		runFileManagementDirtyUpgrade(t, res.Pool(), dbport.MySQLDialect)
+		run(t, res.Pool(), dbport.MySQLDialect)
 	})
 
 	t.Run("sqlite", func(t *testing.T) {
@@ -272,6 +279,6 @@ CREATE SCHEMA IF NOT EXISTS pangolin;`
 			t.Fatalf("sqlite.Open: %v", err)
 		}
 		defer res.Pool().Close()
-		runFileManagementDirtyUpgrade(t, res.Pool(), dbport.SQLiteDialect)
+		run(t, res.Pool(), dbport.SQLiteDialect)
 	})
 }

@@ -607,7 +607,7 @@ func (a *ACRProvider) ResolveACR(ctx context.Context, tenant, subject, sessionID
 		return "", err
 	}
 	for _, c := range creds {
-		if !c.Frozen {
+		if c.TenantID == tenant && c.AccountID == subject && !c.Frozen {
 			return ACRLevelAAL3, nil
 		}
 	}

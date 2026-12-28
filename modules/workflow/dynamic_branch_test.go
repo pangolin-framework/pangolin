@@ -32,18 +32,28 @@ func TestDynamicDefinitionBranchAndCycleChecks(t *testing.T) {
 	_ = reg.Register("manual", func(context.Context, *workflow.StepContext) error { chosen = "manual"; return nil })
 
 	// Branch without ConditionEvaluator fails.
-	spec := workflow.DefinitionSpec{
+	spec := workflow.ConditionalDefinitionSpec{
 		Name: "br_flow", Version: 1, FirstStep: "decide",
-		Steps: []workflow.StepSpec{
-			{Name: "decide", Kind: "branch", Cases: []workflow.BranchCase{{Condition: "fast", NextStep: "go_fast"}}, DefaultNextStep: "go_manual"},
-			{Name: "go_fast", Kind: "task", Activity: "fast"},
-			{Name: "go_manual", Kind: "task", Activity: "manual"},
+		Steps: []workflow.ConditionalStepSpec{
+			{StepSpec: workflow.StepSpec{Name: "decide", Kind: "branch"}, Cases: []workflow.BranchCase{{Condition: "fast", NextStep: "go_fast"}}, DefaultNextStep: "go_manual"},
+			{StepSpec: workflow.StepSpec{Name: "go_fast", Kind: "task", Activity: "fast"}},
+			{StepSpec: workflow.StepSpec{Name: "go_manual", Kind: "task", Activity: "manual"}},
 		},
 	}
-	if _, err := workflow.CompileDefinitionSpec(spec, reg); !errors.Is(err, workflow.ErrInvalid) {
+	if _, err := workflow.CompileDefinitionSpecWithConditions(spec, reg, nil); !errors.Is(err, workflow.ErrInvalid) {
 		t.Fatalf("missing evaluator = %v, want ErrInvalid", err)
 	}
 
+	for _, bad := range []workflow.ConditionalStepSpec{
+		{StepSpec: workflow.StepSpec{Name: "decide", Kind: "task", Activity: "fast"}, DefaultNextStep: "go_manual"},
+		{StepSpec: workflow.StepSpec{Name: "decide", Kind: "branch", NextStep: "go_manual"}, Cases: spec.Steps[0].Cases},
+	} {
+		invalid := spec
+		invalid.Steps = append([]workflow.ConditionalStepSpec{bad}, spec.Steps[1:]...)
+		if _, err := workflow.CompileDefinitionSpecWithConditions(invalid, reg, stubCondEval{}); !errors.Is(err, workflow.ErrInvalid) {
+			t.Fatal("ignored routing", err)
+		}
+	}
 	// Valid branch compiles and executes.
 	def, err := workflow.CompileDefinitionSpecWithConditions(spec, reg, stubCondEval{})
 	if err != nil {
@@ -87,11 +97,11 @@ func TestDynamicDefinitionBranchAndCycleChecks(t *testing.T) {
 	}
 
 	// Synchronous cycle through branch is rejected.
-	cycleSpec := workflow.DefinitionSpec{
+	cycleSpec := workflow.ConditionalDefinitionSpec{
 		Name: "br_cycle", Version: 1, FirstStep: "decide",
-		Steps: []workflow.StepSpec{
-			{Name: "decide", Kind: "branch", Cases: []workflow.BranchCase{{Condition: "fast", NextStep: "loop"}}, DefaultNextStep: ""},
-			{Name: "loop", Kind: "task", Activity: "fast", NextStep: "decide"},
+		Steps: []workflow.ConditionalStepSpec{
+			{StepSpec: workflow.StepSpec{Name: "decide", Kind: "branch"}, Cases: []workflow.BranchCase{{Condition: "fast", NextStep: "loop"}}, DefaultNextStep: ""},
+			{StepSpec: workflow.StepSpec{Name: "loop", Kind: "task", Activity: "fast", NextStep: "decide"}},
 		},
 	}
 	if _, err := workflow.CompileDefinitionSpecWithConditions(cycleSpec, reg, stubCondEval{}); !errors.Is(err, workflow.ErrInvalid) {
@@ -99,10 +109,10 @@ func TestDynamicDefinitionBranchAndCycleChecks(t *testing.T) {
 	}
 
 	// Invalid condition expression rejected at compile time.
-	badSpec := workflow.DefinitionSpec{
+	badSpec := workflow.ConditionalDefinitionSpec{
 		Name: "br_bad", Version: 1, FirstStep: "decide",
-		Steps: []workflow.StepSpec{
-			{Name: "decide", Kind: "branch", Cases: []workflow.BranchCase{{Condition: "bad", NextStep: ""}}},
+		Steps: []workflow.ConditionalStepSpec{
+			{StepSpec: workflow.StepSpec{Name: "decide", Kind: "branch"}, Cases: []workflow.BranchCase{{Condition: "bad", NextStep: ""}}},
 		},
 	}
 	if _, err := workflow.CompileDefinitionSpecWithConditions(badSpec, reg, stubCondEval{}); !errors.Is(err, workflow.ErrInvalid) {

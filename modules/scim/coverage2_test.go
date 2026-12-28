@@ -29,7 +29,7 @@ func TestSCIMExtraEdgeCases(t *testing.T) {
 	if err := ms.CreateUser(ctx, scim.UserResource{TenantID: "t-1", ID: "u2", UserName: "ALICE@X", Version: 1}); !errors.Is(err, scim.ErrConflict) {
 		t.Fatal("dup username")
 	}
-	if err := ms.UpdateUser(ctx, scim.UserResource{TenantID: "t-1", ID: "missing"}, 1); !errors.Is(err, scim.ErrNotFound) {
+	if err := ms.UpdateUser(ctx, scim.UserResource{TenantID: "t-1", ID: "missing"}, 1); !errors.Is(err, scim.ErrVersionConflict) {
 		t.Fatal("update missing")
 	}
 	if err := ms.UpdateUser(ctx, u, 99); !errors.Is(err, scim.ErrConflict) {
@@ -39,7 +39,7 @@ func TestSCIMExtraEdgeCases(t *testing.T) {
 	if err := ms.UpdateUser(ctx, scim.UserResource{TenantID: "t-1", ID: "u3", UserName: "alice@x", Version: 1}, 1); !errors.Is(err, scim.ErrConflict) {
 		t.Fatal("update dup username")
 	}
-	if err := ms.DeleteUser(ctx, "t-1", "missing"); !errors.Is(err, scim.ErrNotFound) {
+	if err := ms.DeleteUser(ctx, "t-1", "missing", 1, nil); !errors.Is(err, scim.ErrVersionConflict) {
 		t.Fatal("delete missing")
 	}
 	// Out-of-bounds slicePage.
@@ -55,7 +55,7 @@ func TestSCIMExtraEdgeCases(t *testing.T) {
 	if err := ms.CreateGroup(ctx, scim.GroupResource{TenantID: "t-1", ID: "g2", DisplayName: "ENG", Version: 1}); !errors.Is(err, scim.ErrConflict) {
 		t.Fatal("dup group name")
 	}
-	if err := ms.UpdateGroup(ctx, scim.GroupResource{TenantID: "t-1", ID: "missing"}, 1); !errors.Is(err, scim.ErrNotFound) {
+	if err := ms.UpdateGroup(ctx, scim.GroupResource{TenantID: "t-1", ID: "missing"}, 1); !errors.Is(err, scim.ErrVersionConflict) {
 		t.Fatal("upd missing group")
 	}
 	if err := ms.UpdateGroup(ctx, g, 99); !errors.Is(err, scim.ErrConflict) {
@@ -65,7 +65,7 @@ func TestSCIMExtraEdgeCases(t *testing.T) {
 	if err := ms.UpdateGroup(ctx, scim.GroupResource{TenantID: "t-1", ID: "g3", DisplayName: "eng", Version: 1}, 1); !errors.Is(err, scim.ErrConflict) {
 		t.Fatal("upd dup group name")
 	}
-	if err := ms.DeleteGroup(ctx, "t-1", "missing"); !errors.Is(err, scim.ErrNotFound) {
+	if err := ms.DeleteGroup(ctx, "t-1", "missing", 1); !errors.Is(err, scim.ErrVersionConflict) {
 		t.Fatal("del missing group")
 	}
 	// Filter compile errors & eval mismatches.

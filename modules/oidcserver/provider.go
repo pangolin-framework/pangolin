@@ -659,7 +659,14 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 			if err != nil || v == 0 || link.Subject != subject || link.Revoked {
 				return false, err
 			}
-			if err := s.endSession(c, id, v); err != nil {
+			if err := s.cfg.Identity.RevokeSession(c, s.cfg.Tenant, link.Subject, link.Session); err != nil {
+				classifier, ok := s.cfg.Identity.(interface{ IsSessionNotFound(error) bool })
+				if !ok || !classifier.IsSessionNotFound(err) {
+					return false, err
+				}
+			}
+			link.Revoked = true
+			if err := save(c, db, "session", id, v, link); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -678,7 +685,8 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 		if !hasScope || b.Ref.Kind != "tenant" || b.Ref.TenantID != s.cfg.Tenant || b.Ref.ID != s.cfg.Tenant {
 			return 0, invalid
 		}
-		return run(ctx)
+		n, err := run(ctx)
+		return n, uow.Fail(ctx, err)
 	}
 	bound, err := s.bind(ctx)
 	if err != nil {

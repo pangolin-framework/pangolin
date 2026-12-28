@@ -119,19 +119,18 @@ type Account struct {
 
 // Session represents a stateful browser/API login session.
 type Session struct {
-	ID               string    `json:"id"`
-	AccountID        string    `json:"account_id"`
-	TenantID         string    `json:"tenant_id"`
-	AccountRevision  int64     `json:"account_revision,omitempty"`
-	TokenHash        string    `json:"-"`
-	ClientIP         string    `json:"client_ip,omitempty"`
-	UserAgent        string    `json:"user_agent,omitempty"`
-	Revoked          bool      `json:"revoked"`
-	MFAVerified      bool      `json:"mfa_verified"`
-	WebAuthnVerified bool      `json:"-"`
-	ExpiresAt        time.Time `json:"expires_at"`
-	CreatedAt        time.Time `json:"created_at"`
-	LastSeenAt       time.Time `json:"last_seen_at"`
+	ID              string    `json:"id"`
+	AccountID       string    `json:"account_id"`
+	TenantID        string    `json:"tenant_id"`
+	AccountRevision int64     `json:"account_revision,omitempty"`
+	TokenHash       string    `json:"-"`
+	ClientIP        string    `json:"client_ip,omitempty"`
+	UserAgent       string    `json:"user_agent,omitempty"`
+	Revoked         bool      `json:"revoked"`
+	MFAVerified     bool      `json:"mfa_verified"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
 }
 
 // RefreshToken tracks one opaque refresh token inside a rotation family.
@@ -175,6 +174,13 @@ type SecurityEvent struct {
 // Custom stores without this capability support only the default mode.
 type UsernameCaseProvider interface {
 	CaseSensitiveUsername() bool
+}
+
+// SessionAuthenticationStore records verified methods atomically with login.
+// A store must implement this port to issue sessions with method evidence.
+type SessionAuthenticationStore interface {
+	CreateAuthenticatedSession(ctx context.Context, sess Session, rt RefreshToken, method string) error
+	HasSessionAuthentication(ctx context.Context, tenantID, sessionID, method string) (bool, error)
 }
 
 // Store is the driver-neutral persistence Port for modules/identity.

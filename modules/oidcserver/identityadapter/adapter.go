@@ -115,11 +115,19 @@ func (a *Adapter) CheckSession(ctx context.Context, tenant, subject, sid string)
 }
 
 func (a *Adapter) RevokeSession(ctx context.Context, tenant, subject, sid string) error {
-	err := a.service.RevokeSession(ctx, tenant, subject, sid)
-	if errors.Is(err, identity.ErrNotFound) {
-		return nil
+	return a.service.RevokeSession(ctx, tenant, subject, sid)
+}
+
+// IsSessionNotFound identifies a missing session for bulk deprovisioning.
+// Do not suppress joined failures, even when one cause is ErrNotFound.
+func (*Adapter) IsSessionNotFound(err error) bool {
+	for err != nil {
+		if err == identity.ErrNotFound {
+			return true
+		}
+		err = errors.Unwrap(err)
 	}
-	return err
+	return false
 }
 
 // WebAuthnACR adapts the standalone WebAuthn verifier to the OP claim contract.

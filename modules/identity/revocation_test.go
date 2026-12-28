@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,6 +100,16 @@ func testSuspension(t *testing.T, failSet bool) {
 	if !ok {
 		t.Fatal("missing persisted WebAuthn evidence")
 	}
+	plainCfg := cfg
+	plainCfg.Store = struct{ identity.Store }{st}
+	plain, e := identity.NewService(plainCfg)
+	must(t, e)
+	if _, err := plain.IssueTokensForPasskeyLogin(ctx, "t-1", a.ID, nil, true, "", ""); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatal("issued without evidence store", err)
+	}
+	if ok, e := plain.WebAuthnSessionVerified(ctx, "t-1", a.ID, tok.SessionID); e != nil || ok {
+		t.Fatal("unexpected assurance", e)
+	}
 	v := svc.AccessTokenVerifier()
 	cred := secid.Credential{Kind: secid.BearerKind, Value: tok.AccessToken}
 	_, e = v.Verify(ctx, cred)
@@ -116,6 +127,8 @@ func testSuspension(t *testing.T, failSet bool) {
 		t.Fatalf("rollback err=%v notifications=%d", e, revocations)
 	}
 	_, _, e = peer.VerifySession(ctx, tok.SessionToken)
+	must(t, e)
+	_, _, e = plain.VerifySession(ctx, tok.SessionToken)
 	must(t, e)
 	cs.fail = true
 	must(t, mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
@@ -138,6 +151,31 @@ func testSuspension(t *testing.T, failSet bool) {
 	}
 	if got.State != identity.StateSuspended || jwtErr == nil || sessErr == nil {
 		t.Errorf("store state=%v JWT error=%v session error=%v", got.State, jwtErr, sessErr)
+	}
+	var wg sync.WaitGroup
+	for _, reader := range []*identity.Service{plain, peer} {
+		for range 4 {
+			wg.Go(func() {
+				if _, err := reader.AccessTokenVerifier().Verify(ctx, cred); err == nil {
+					t.Error("stale bearer")
+				}
+				if _, _, err := reader.VerifySession(ctx, tok.SessionToken); err == nil {
+					t.Error("stale session")
+				}
+			})
+		}
+	}
+	wg.Wait()
+	_, e = svc.ActivateAccountSystem(ctx, "t-1", a.ID)
+	must(t, e)
+	fresh, e := svc.IssueTokensForPasskeyLogin(ctx, "t-1", a.ID, nil, true, "", "")
+	must(t, e)
+	for _, reader := range []*identity.Service{plain, peer} {
+		if _, _, e := reader.VerifySession(ctx, tok.SessionToken); e == nil {
+			t.Fatal("reactivation revived old session")
+		}
+		_, _, e = reader.VerifySession(ctx, fresh.SessionToken)
+		must(t, e)
 	}
 }
 
@@ -229,4 +267,69 @@ func TestRevokeSessionDeferredAndKeepSessionUnderCacheOutage(t *testing.T) {
 	if _, err := peer.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: login1.AccessToken}); err != nil {
 		t.Fatalf("kept session JWT unexpectedly rejected on peer after password change under cache outage: %v", err)
 	}
+}
+
+func TestReactivatedCache(t *testing.T) {
+	c := bound(t)
+	clk := clock.NewSentinelFake()
+	mem, e := kcache.NewMemory(128, clk)
+	must(t, e)
+	cs := &deleteError{Memory: mem, failSet: true}
+	ks, e := keyring.NewMemoryStore()
+	must(t, e)
+	kr, e := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+	must(t, e)
+	cfg := identity.Config{Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://t", Audience: "api", Cache: cs, CacheTTL: time.Minute, Clock: clk}
+	writer, e := identity.NewService(cfg)
+	must(t, e)
+	reader, e := identity.NewService(cfg)
+	must(t, e)
+	a, e := writer.CreateExternalAccount(c, "t-1", "alice@example.com", "alice", "Alice")
+	must(t, e)
+	_, e = writer.SuspendAccountSystem(c, "t-1", a.ID, "test")
+	must(t, e)
+	if reader.CheckAccountActive(c, "t-1", a.ID) == nil {
+		t.Fatal("expected suspension")
+	}
+	if _, _, err := reader.VerifySession(c, "invalid"); err == nil {
+		t.Fatal("accepted missing session")
+	}
+	cs.fail = true
+	a, e = writer.ActivateAccountSystem(c, "t-1", a.ID)
+	must(t, e)
+	cs.fail = false
+	tok, e := writer.IssueTokensForPasskeyLogin(c, "t-1", a.ID, nil, true, "", "")
+	must(t, e)
+	_, _, writerErr := writer.VerifySession(c, tok.SessionToken)
+	_, _, peerErr := reader.VerifySession(c, tok.SessionToken)
+	if peerErr != nil || writerErr != nil {
+		t.Errorf("state=%s, writer=%v peer=%v", a.State, writerErr, peerErr)
+	}
+
+	cs.fail = true
+	_, e = writer.SuspendAccountSystem(c, "t-1", a.ID, "second")
+	must(t, e)
+	_, e = writer.ActivateAccountSystem(c, "t-1", a.ID)
+	must(t, e)
+	cs.fail = false
+	if _, _, err := reader.VerifySession(c, tok.SessionToken); err == nil {
+		t.Fatal("reactivation revived revoked session")
+	}
+	fresh, e := writer.IssueTokensForPasskeyLogin(c, "t-1", a.ID, nil, true, "", "")
+	must(t, e)
+	_, _, e = reader.VerifySession(c, fresh.SessionToken)
+	must(t, e)
+	cfg.RequireApproval = true
+	approver, e := identity.NewService(cfg)
+	must(t, e)
+	b, e := approver.Register(c, identity.RegisterRequest{TenantID: "t-1", Username: "pending", Email: "pending@example.test", Password: "StrongPassword!123"})
+	must(t, e)
+	if !errors.Is(reader.CheckAccountActive(c, "t-1", b.ID), identity.ErrAccountPending) {
+		t.Fatal("expected pending")
+	}
+	cs.fail = true
+	_, e = approver.ApproveAccount(c, allowAll{}, b.ID)
+	must(t, e)
+	cs.fail = false
+	must(t, reader.CheckAccountActive(c, "t-1", b.ID))
 }

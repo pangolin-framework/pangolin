@@ -71,10 +71,10 @@ func TestSCIMDBStoreAdditionalCoverage(t *testing.T) {
 	}
 	// Missing DeleteUser / GetGroup / DeleteGroup.
 	if err := mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
-		if err := st.DeleteUser(txCtx, "t-1", "none"); !errors.Is(err, scim.ErrNotFound) {
+		if err := st.DeleteUser(txCtx, "t-1", "none", 1, nil); !errors.Is(err, scim.ErrVersionConflict) {
 			return errors.New("expected DeleteUser ErrNotFound")
 		}
-		if err := st.DeleteGroup(txCtx, "t-1", "none"); !errors.Is(err, scim.ErrNotFound) {
+		if err := st.DeleteGroup(txCtx, "t-1", "none", 1); !errors.Is(err, scim.ErrVersionConflict) {
 			return errors.New("expected DeleteGroup ErrNotFound")
 		}
 		return nil
@@ -125,7 +125,7 @@ func TestSCIMDBStoreAdditionalCoverage(t *testing.T) {
 	if err := st.UpdateUser(ctx, u, 1); !errors.Is(err, scope.ErrDenied) {
 		t.Fatal("expected scope denied UpdateUser")
 	}
-	if err := st.DeleteUser(ctx, "t-1", u.ID); !errors.Is(err, scope.ErrDenied) {
+	if err := st.DeleteUser(ctx, "t-1", u.ID, 1, nil); !errors.Is(err, scope.ErrDenied) {
 		t.Fatal("expected scope denied DeleteUser")
 	}
 	if err := st.CreateGroup(ctx, g); !errors.Is(err, scope.ErrDenied) {
@@ -134,7 +134,7 @@ func TestSCIMDBStoreAdditionalCoverage(t *testing.T) {
 	if err := st.UpdateGroup(ctx, g, 1); !errors.Is(err, scope.ErrDenied) {
 		t.Fatal("expected scope denied UpdateGroup")
 	}
-	if err := st.DeleteGroup(ctx, "t-1", g.ID); !errors.Is(err, scope.ErrDenied) {
+	if err := st.DeleteGroup(ctx, "t-1", g.ID, 1); !errors.Is(err, scope.ErrDenied) {
 		t.Fatal("expected scope denied DeleteGroup")
 	}
 	if err := st.RemoveUserFromAllGroups(ctx, "t-1", u.ID); !errors.Is(err, scope.ErrDenied) {
@@ -149,13 +149,13 @@ func TestSCIMDBStoreAdditionalCoverage(t *testing.T) {
 	if err := st.UpdateUser(aCtx, u, 1); err == nil {
 		t.Fatal("expected UOW required")
 	}
-	if err := st.DeleteUser(aCtx, "t-1", u.ID); err == nil {
+	if err := st.DeleteUser(aCtx, "t-1", u.ID, 1, nil); err == nil {
 		t.Fatal("expected UOW required")
 	}
 	if err := st.UpdateGroup(aCtx, g, 1); err == nil {
 		t.Fatal("expected UOW required")
 	}
-	if err := st.DeleteGroup(aCtx, "t-1", g.ID); err == nil {
+	if err := st.DeleteGroup(aCtx, "t-1", g.ID, 1); err == nil {
 		t.Fatal("expected UOW required")
 	}
 	if err := st.RemoveUserFromAllGroups(aCtx, "t-1", u.ID); err == nil {
@@ -284,10 +284,10 @@ func TestSCIMDBStoreAdditionalCoverage(t *testing.T) {
 	for _, fn := range []func(context.Context) error{
 		func(c context.Context) error { return st.CreateUser(c, u) },
 		func(c context.Context) error { return st.UpdateUser(c, u, 1) },
-		func(c context.Context) error { return st.DeleteUser(c, "t-1", u.ID) },
+		func(c context.Context) error { return st.DeleteUser(c, "t-1", u.ID, 1, nil) },
 		func(c context.Context) error { return st.CreateGroup(c, g) },
 		func(c context.Context) error { return st.UpdateGroup(c, g, 1) },
-		func(c context.Context) error { return st.DeleteGroup(c, "t-1", g.ID) },
+		func(c context.Context) error { return st.DeleteGroup(c, "t-1", g.ID, 1) },
 		func(c context.Context) error { return st.RemoveUserFromAllGroups(c, "t-1", u.ID) },
 	} {
 		_ = mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
