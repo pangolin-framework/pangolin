@@ -222,3 +222,87 @@ func TestConditionalDeleteFailurePreservesMembership(t *testing.T) {
 	}
 	must(t, svc.WithIfMatch("*").DeleteGroup(ctx, group.ID))
 }
+
+type pausedMembershipCleanup struct {
+	*scim.MemoryStore
+	once         atomic.Bool
+	read, resume chan struct{}
+}
+
+func (s *pausedMembershipCleanup) RemoveUserFromAllGroups(ctx context.Context, tid, id string) error {
+	if s.once.CompareAndSwap(false, true) {
+		groups, err := s.ListUserGroups(ctx, tid, id)
+		if err != nil {
+			return err
+		}
+		g := groups[0]
+		close(s.read)
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		g.Members = nil
+		g.Version++
+		return s.UpdateGroup(ctx, g, g.Version-1)
+	}
+	return s.MemoryStore.RemoveUserFromAllGroups(ctx, tid, id)
+}
+
+func TestDeleteGroupConflictIsNotUserPrecondition(t *testing.T) {
+	for _, tag := range []string{`W/"1"`, "*", ""} {
+		t.Run("tag="+tag, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(bound(t), 5*time.Second)
+			defer cancel()
+			st := &pausedMembershipCleanup{MemoryStore: scim.NewMemoryStore(), read: make(chan struct{}), resume: make(chan struct{})}
+			svc, e := scim.NewService(scim.Config{ProviderID: "p", Store: st})
+			must(t, e)
+			user, e := svc.CreateUser(ctx, scim.UserResource{UserName: "alice"})
+			must(t, e)
+			g, e := svc.CreateGroup(ctx, scim.GroupResource{DisplayName: "team", Members: []scim.GroupMember{{Value: user.ID}}})
+			must(t, e)
+			h, e := scimhttp.NewHandler(scimhttp.Options{Service: svc, Authorizer: &grantStub{}})
+			must(t, e)
+			del := func(etag string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest("DELETE", "/scim/v2/Users/"+user.ID, nil).WithContext(ctx)
+				if etag != "" {
+					r.Header.Set("If-Match", etag)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				return w
+			}
+			first := make(chan *httptest.ResponseRecorder, 1)
+			go func() { first <- del(tag) }()
+			select {
+			case <-st.read:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			g.DisplayName = "renamed"
+			g, e = svc.WithIfMatch(g.Meta.Version).ReplaceGroup(ctx, g.ID, g)
+			must(t, e)
+			close(st.resume)
+			w := <-first
+			if w.Code != 409 || strings.Contains(w.Body.String(), "uniqueness") {
+				t.Errorf("group conflict: %d %s", w.Code, w.Body.String())
+			}
+			got, e := svc.GetUser(ctx, user.ID)
+			must(t, e)
+			if got.Meta.Version != user.Meta.Version {
+				t.Fatal("user changed on group conflict")
+			}
+			if w := del(`W/"8"`); w.Code != 412 {
+				t.Fatalf("stale user: %d", w.Code)
+			}
+			if w := del(user.Meta.Version); w.Code != 204 {
+				t.Fatalf("retry: %d", w.Code)
+			}
+			after, e := svc.GetGroup(ctx, g.ID)
+			must(t, e)
+			if after.DisplayName != "renamed" || len(after.Members) != 0 || after.Version != g.Version+1 {
+				t.Fatalf("lost group change: %+v", after)
+			}
+		})
+	}
+}

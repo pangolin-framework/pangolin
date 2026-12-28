@@ -79,6 +79,69 @@ func TestWorkflowDynamicDefinitionsAndVersionPinning(t *testing.T) {
 	if _, ok, err := st.GetLatestDefinition(aCtx, "nope"); err != nil || ok {
 		t.Fatalf("missing latest = (%v, %v)", ok, err)
 	}
+	// A version sequence may switch either way, without changing pinned graphs.
+	historical, ok, err := st.GetConditionalDefinition(aCtx, "po_wf", 1)
+	if err != nil || !ok || historical.Steps[0].StepSpec != spec1.Steps[0] {
+		t.Fatal(historical, ok, err)
+	}
+	spec3 := workflow.ConditionalDefinitionSpec{Name: "po_wf", Version: 3, FirstStep: "route", Steps: []workflow.ConditionalStepSpec{
+		{StepSpec: workflow.StepSpec{Name: "route", Kind: "branch"}, Cases: []workflow.BranchCase{{Condition: "true", NextStep: "s1"}}, DefaultNextStep: "s1"},
+		{StepSpec: spec1.Steps[0]},
+	}}
+	publish := func(write func(context.Context) error) error {
+		return mgr.Within(aCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, write)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() {
+			<-start
+			results <- publish(func(c context.Context) error { return st.PublishConditionalDefinition(c, spec3, "alice", now) })
+		}()
+	}
+	close(start)
+	won := 0
+	for range cap(results) {
+		if err := <-results; err == nil {
+			won++
+		} else if !errors.Is(err, workflow.ErrConflict) {
+			t.Fatal(err)
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d published", won)
+	}
+	if _, ok, e := st.GetDefinition(aCtx, "po_wf", 3); ok || !errors.Is(e, workflow.ErrInvalid) {
+		t.Fatal("lost cases", e)
+	}
+	if _, ok, e := st.GetLatestDefinition(aCtx, "po_wf"); ok || !errors.Is(e, workflow.ErrInvalid) {
+		t.Fatal("lost latest cases", e)
+	}
+	if _, ok, e := st.GetLatestConditionalDefinition(scopedCtx(t, "t2"), "po_wf"); ok || e != nil {
+		t.Fatal("scope leak", e)
+	}
+	branched, ok, e := st.GetLatestConditionalDefinition(aCtx, "po_wf")
+	if !ok || e != nil || branched.Steps[0].Cases[0] != spec3.Steps[0].Cases[0] || branched.Steps[0].DefaultNextStep != "s1" {
+		t.Fatal(branched, e)
+	}
+	reg := workflow.NewActivityRegistry()
+	if err := reg.Register("approve", func(context.Context, *workflow.StepContext) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := workflow.CompileDefinitionSpecWithConditions(branched, reg, alwaysTrue{}); e != nil {
+		t.Fatal(e)
+	}
+	spec4 := spec1
+	spec4.Version = 4
+	if e := publish(func(c context.Context) error { return st.PublishDefinition(c, spec4, "alice", now) }); e != nil {
+		t.Fatal(e)
+	}
+	if latest, ok, e := st.GetLatestDefinition(aCtx, "po_wf"); !ok || e != nil || latest.Version != 4 {
+		t.Fatal(latest, e)
+	}
+	if pinned, ok, e := st.GetConditionalDefinition(aCtx, "po_wf", 3); !ok || e != nil || pinned.Steps[0].Cases[0].Condition != "true" {
+		t.Fatal(pinned, e)
+	}
 	// Instance.DefinitionVersion round-trips through InsertInstance & GetInstance.
 	inst := workflow.Instance{
 		ID: "i-ver", TenantID: "t1", ScopeKind: "tenant", ScopeID: "t1",
@@ -93,4 +156,10 @@ func TestWorkflowDynamicDefinitionsAndVersionPinning(t *testing.T) {
 	if err != nil || !ok || gotInst.DefinitionVersion != 2 {
 		t.Fatalf("gotInst = (%+v, %v, %v), want DefinitionVersion=2", gotInst, ok, err)
 	}
+}
+
+type alwaysTrue struct{}
+
+func (alwaysTrue) CompileCondition(string) (func(context.Context, *workflow.StepContext) (bool, error), error) {
+	return func(context.Context, *workflow.StepContext) (bool, error) { return true, nil }, nil
 }

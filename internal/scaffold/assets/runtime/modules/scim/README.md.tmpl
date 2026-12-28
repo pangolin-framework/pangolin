@@ -9,4 +9,4 @@
 
 Use one writable UOW across provisioning stores. Failed revocations mark the joined transaction for rollback. Repeating an inactive update reruns deprovisioning, so revocation adapters must tolerate retries.
 
-Use `Service.WithIfMatch` for a single request. Both update and delete operations check the version of the resource being changed. `Store.DeleteUser` runs the deprovision callback only after securing the expected version. An explicit primary email takes precedence over an email-shaped user name. Disabling a plain user name without an email field retains the existing address. Run `go test ./modules/scim/...`.
+Use `Service.WithIfMatch` for a single request. Both update and delete operations check the version of the resource being changed. `Store.DeleteUser` runs the deprovision callback only after securing the expected version. An explicit primary email takes precedence over an email-shaped user name. For linked accounts, PUT without `emails` retains the current address when the user name is not an email. A rename from an email to a plain name preserves the implicit address as the primary email, including on PATCH. Run `go test ./modules/scim/...`.

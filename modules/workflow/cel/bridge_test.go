@@ -16,16 +16,16 @@ func TestWorkflowCELBridgeCompileAndRoute(t *testing.T) {
 	_ = reg.Register("review", func(context.Context, *workflow.StepContext) error { return nil })
 	eval := wfcel.NewEvaluator(nil, decCEL.DefaultCostLimits())
 
-	def, err := workflow.CompileDefinitionSpecWithConditions(workflow.DefinitionSpec{
+	def, err := workflow.CompileDefinitionSpecWithConditions(workflow.ConditionalDefinitionSpec{
 		Name: "order_route", Version: 1, FirstStep: "route",
-		Steps: []workflow.StepSpec{
+		Steps: []workflow.ConditionalStepSpec{
 			{
-				Name: "route", Kind: "branch",
+				StepSpec:        workflow.StepSpec{Name: "route", Kind: "branch"},
 				Cases:           []workflow.BranchCase{{Condition: `amount >= 1000 && vip == true`, NextStep: "go_review"}},
 				DefaultNextStep: "go_auto",
 			},
-			{Name: "go_review", Kind: "task", Activity: "review"},
-			{Name: "go_auto", Kind: "task", Activity: "auto"},
+			{StepSpec: workflow.StepSpec{Name: "go_review", Kind: "task", Activity: "review"}},
+			{StepSpec: workflow.StepSpec{Name: "go_auto", Kind: "task", Activity: "auto"}},
 		},
 	}, reg, eval)
 	if err != nil {

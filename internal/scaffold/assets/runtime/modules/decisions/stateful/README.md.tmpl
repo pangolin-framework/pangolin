@@ -6,4 +6,4 @@ Supports all 8 rule types: state-based, event-based, duration (`for`), absence (
 
 When a determined observation moves an active subject, the engine recomputes affected groups in sorted key order. An undetermined observation leaves group membership unchanged.
 
-Repeated operations on the same subject or group in a root unit of work reuse the lease after renewal. A lost lease marks the transaction for rollback. The root releases its leases on disposal. Run `go test ./modules/decisions/stateful`.
+Ingest and ScanDue acquire the subject lease inside the write scope. Local event handlers in that root unit of work reuse the lease after renewal, whether the caller or the engine opened the transaction. A lost lease marks the transaction for rollback. The root releases its leases on disposal. Run `go test ./modules/decisions/stateful`.

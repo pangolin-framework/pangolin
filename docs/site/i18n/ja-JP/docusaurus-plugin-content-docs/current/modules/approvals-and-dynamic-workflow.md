@@ -51,3 +51,5 @@ func snapshotDigest(payload map[string]any) (string, error) {
 	return approval.ComputeSnapshotHash(payload)
 }
 ```
+
+分岐は `ConditionalDefinitionSpec` と `StepSpec` を埋め込んだ `ConditionalStepSpec` で定義します。`PublishConditionalDefinition` で公開し、`GetConditionalDefinition` で指定バージョンを読み込み、`CompileDefinitionSpecWithConditions` でコンパイルします。通常の定義とバージョンを共有します。通常の読み取りで分岐を検出すると `workflow.ErrInvalid` を返します。

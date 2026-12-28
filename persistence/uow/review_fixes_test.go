@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
-	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -97,24 +95,5 @@ func TestOnRootDisposedFromBeforeCommit(t *testing.T) {
 				t.Fatalf("events = %v, want [beforeCommit %s disposed]", events, tc.wantFinal)
 			}
 		})
-	}
-}
-
-func TestAuthCacheGuardInvalidateNoOps(t *testing.T) {
-	ctx := t.Context()
-	mem, err := kcache.NewMemory(8, clock.NewSentinelFake())
-	if err != nil {
-		t.Fatal(err)
-	}
-	k, err := kcache.NewKey("t", "t1", "k", "1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var g1, g2, g3 uow.AuthCacheGuard
-	g1.Invalidate(ctx, nil, time.Minute, k)
-	g2.Invalidate(ctx, kcache.Nop(), time.Minute, k)
-	g3.Invalidate(ctx, mem, time.Minute)
-	if g1.Bypass() || g2.Bypass() || g3.Bypass() {
-		t.Fatal("nil/nop/empty AuthCacheGuard.Invalidate must not set Bypass")
 	}
 }

@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,8 +145,51 @@ func (k *Key) UnmarshalJSON(data []byte) error {
 		fields
 		Host *bool
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	// Duplicate fields (including case variants) can change a key's scope
+	// depending on which value the decoder keeps.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ErrInvalid
+	}
+	seen := make(map[string]bool, 5)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := tok.(string)
+		if !ok {
+			return ErrInvalid
+		}
+		name = strings.ToLower(name)
+		if seen[name] {
+			return ErrInvalid
+		}
+		seen[name] = true
+		var dest any
+		switch name {
+		case "namespace":
+			dest = &wire.Namespace
+		case "partition":
+			dest = &wire.Partition
+		case "kind":
+			dest = &wire.Kind
+		case "id":
+			dest = &wire.ID
+		case "host":
+			dest = &wire.Host
+		default:
+			dest = new(json.RawMessage)
+		}
+		if err := dec.Decode(dest); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
 		return err
+	}
+	if seen["host"] && wire.Host == nil {
+		return ErrInvalid
 	}
 	next := Key(wire.fields)
 	if wire.Host == nil && next.Partition == hostPartition {

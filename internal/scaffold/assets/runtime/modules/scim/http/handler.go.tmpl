@@ -314,6 +314,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		writeSCIMError(w, http.StatusForbidden, "", "forbidden")
 	case errors.Is(err, scim.ErrNotFound):
 		writeSCIMError(w, http.StatusNotFound, "", "resource not found")
+	case errors.Is(err, scim.ErrVersionConflict):
+		writeSCIMError(w, http.StatusConflict, "", scim.ErrVersionConflict.Error())
 	case errors.Is(err, scim.ErrConflict):
 		writeSCIMError(w, http.StatusConflict, "uniqueness", err.Error())
 	case errors.Is(err, scim.ErrTooMany):

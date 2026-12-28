@@ -344,3 +344,123 @@ func TestConditionalMutationIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRenameAndDisableWithImplicitEmail(t *testing.T) {
+	for _, method := range []string{"PUT", "PATCH", "pathless"} {
+		t.Run(method, func(t *testing.T) {
+			c := bindSCIMTenant(t, "t-1")
+			ks, err := keyring.NewMemoryStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			kr, err := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids, err := identity.NewService(identity.Config{Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://t", Audience: "api"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := scim.NewService(scim.Config{ProviderID: "p", Store: scim.NewMemoryStore(), Identity: ids})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const email = "alice@example.test"
+			req := scim.UserResource{UserName: email}
+			if method == "pathless" {
+				req.Emails = []scim.EmailValue{}
+			}
+			u, err := svc.CreateUser(c, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tok, err := ids.IssueTokensForPasskeyLogin(c, "t-1", u.AccountID, nil, true, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			change := func(name string, active bool) {
+				t.Helper()
+				old := u
+				writer := svc.WithIfMatch(old.Meta.Version)
+				switch method {
+				case "PUT":
+					u, err = writer.ReplaceUser(c, old.ID, scim.UserResource{UserName: name, Active: &active})
+				case "PATCH":
+					u, err = writer.PatchUser(c, old.ID, []scim.PatchOperation{{Op: "replace", Path: "active", Value: active}, {Op: "replace", Path: "userName", Value: name}})
+				case "pathless":
+					u, err = writer.PatchUser(c, old.ID, []scim.PatchOperation{{Op: "replace", Value: map[string]any{"userName": name, "active": active}}})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if u.Version != old.Version+1 || u.UserName != name || u.IsActive() != active || u.AccountID != old.AccountID {
+					t.Fatalf("unexpected user: %+v", u)
+				}
+				if name == "alice" && u.PrimaryEmail() != email {
+					t.Fatalf("lost derived email: %+v", u.Emails)
+				}
+				acc, e := ids.GetAccount(c, "t-1", u.AccountID)
+				if e != nil || acc.Email != email || active && acc.State != identity.StateActive || !active && acc.State != identity.StateSuspended {
+					t.Fatalf("identity: %s %s %v", acc.Email, acc.State, e)
+				}
+				if _, _, e := ids.VerifySession(c, tok.SessionToken); e == nil {
+					t.Fatal("revoked session restored")
+				}
+				if _, e := writer.PatchUser(c, u.ID, []scim.PatchOperation{{Op: "replace", Path: "active", Value: !active}}); !errors.Is(e, scim.ErrPreconditionFailed) {
+					t.Fatalf("stale retry: %v", e)
+				}
+			}
+			change("alice", false)
+			change("alice", false)
+			change("alice", true)
+			change("alice", true)
+			change(email, true)
+			// An explicit replacement wins over the old implicit address.
+			off := false
+			u, err = svc.ReplaceUser(c, u.ID, scim.UserResource{UserName: "alice", Active: &off, Emails: []scim.EmailValue{{Value: "other@example.test"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			acc, err := ids.GetAccount(c, "t-1", u.AccountID)
+			if err != nil || acc.Email != "other@example.test" || acc.State != identity.StateSuspended {
+				t.Fatalf("explicit replacement: %s %s %v", acc.Email, acc.State, err)
+			}
+			// A rename-and-disable racing a profile update must not execute
+			// the losing writer's identity or session side effects.
+			u, err = svc.ReplaceUser(c, u.ID, scim.UserResource{UserName: email})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer := svc.WithIfMatch(u.Meta.Version)
+			start := make(chan struct{})
+			done := make(chan error, 2)
+			go func() {
+				<-start
+				_, err := writer.ReplaceUser(c, u.ID, scim.UserResource{UserName: "alice", Active: &off})
+				done <- err
+			}()
+			go func() {
+				<-start
+				_, err := writer.PatchUser(c, u.ID, []scim.PatchOperation{{Op: "replace", Path: "displayName", Value: "Winner"}})
+				done <- err
+			}()
+			close(start)
+			first, second := <-done, <-done
+			if first == nil {
+				first, second = second, first
+			}
+			if !errors.Is(first, scim.ErrPreconditionFailed) || second != nil {
+				t.Fatalf("race results: %v %v", first, second)
+			}
+			got, err := svc.GetUser(c, u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			acc, err = ids.GetAccount(c, "t-1", u.AccountID)
+			if err != nil || got.Version != u.Version+1 || got.IsActive() != (acc.State == identity.StateActive) || got.DisplayName != acc.DisplayName || acc.Email != email {
+				t.Fatalf("divergent race result: user=%+v state=%s display=%s err=%v", got, acc.State, acc.DisplayName, err)
+			}
+
+		})
+	}
+}

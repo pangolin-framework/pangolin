@@ -644,17 +644,17 @@ func (s *Store) ConsumeRecoveryCode(ctx context.Context, tenantID, accountID, co
 	return n == 1, err
 }
 
-const sessionCols = "id, account_id, tenant_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, webauthn_verified, expires_at, created_at, last_seen_at"
+const sessionCols = "id, account_id, tenant_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, expires_at, created_at, last_seen_at"
 
 func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error) {
 	var (
 		sess                        modid.Session
-		revRaw, mfaRaw, webAuthnRaw any
+		revRaw, mfaRaw              any
 		expRaw, createdRaw, seenRaw any
 	)
 	if err := scanner.Scan(
 		&sess.ID, &sess.AccountID, &sess.TenantID, &sess.AccountRevision, &sess.TokenHash,
-		&sess.ClientIP, &sess.UserAgent, &revRaw, &mfaRaw, &webAuthnRaw, &expRaw, &createdRaw, &seenRaw,
+		&sess.ClientIP, &sess.UserAgent, &revRaw, &mfaRaw, &expRaw, &createdRaw, &seenRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return modid.Session{}, modid.ErrNotFound
@@ -683,10 +683,6 @@ func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error)
 	}
 	sess.Revoked = rev
 	sess.MFAVerified = mfa
-	sess.WebAuthnVerified, err = dbport.ParseBool(webAuthnRaw)
-	if err != nil {
-		return modid.Session{}, err
-	}
 	sess.ExpiresAt = exp
 	sess.CreatedAt = created
 	sess.LastSeenAt = seen
@@ -696,6 +692,29 @@ func scanSession(scanner interface{ Scan(...any) error }) (modid.Session, error)
 // CreateSessionWithRefreshToken persists the initial login credentials as
 // one unit. Never retry against the pool after an ambient executor fails.
 func (s *Store) CreateSessionWithRefreshToken(ctx context.Context, sess modid.Session, rt modid.RefreshToken) (err error) {
+	return s.createLogin(ctx, sess, rt, "")
+}
+
+func (s *Store) CreateAuthenticatedSession(ctx context.Context, sess modid.Session, rt modid.RefreshToken, method string) error {
+	if method == "" {
+		return modid.ErrInvalid
+	}
+	return s.createLogin(ctx, sess, rt, method)
+}
+
+func (s *Store) HasSessionAuthentication(ctx context.Context, tenantID, sessionID, method string) (bool, error) {
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return false, err
+	}
+	d := s.Dialect.Effective()
+	q := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE tenant_id = %s AND session_id = %s AND method = %s", d.Table("pangolin_identity", "session_authentications"), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3))
+	var count int
+	err = exec.queryRow(ctx, q, tenantID, sessionID, method).Scan(&count)
+	return count == 1, err
+}
+
+func (s *Store) createLogin(ctx context.Context, sess modid.Session, rt modid.RefreshToken, method string) (err error) {
 	if err = sess.ValidateInitialRefreshToken(rt); err != nil {
 		return err
 	}
@@ -707,7 +726,16 @@ func (s *Store) CreateSessionWithRefreshToken(ctx context.Context, sess modid.Se
 		if e := s.insertSession(ctx, exec, sess); e != nil {
 			return e
 		}
-		return s.insertRefreshToken(ctx, exec, rt)
+		if e := s.insertRefreshToken(ctx, exec, rt); e != nil || method == "" {
+			return e
+		}
+		d := s.Dialect.Effective()
+		q := fmt.Sprintf("INSERT INTO %s (tenant_id,session_id,method,verified_at) VALUES (%s)", d.Table("pangolin_identity", "session_authentications"), d.Placeholders(1, 4))
+		n, e := exec.exec(ctx, q, sess.TenantID, sess.ID, method, dbport.TimestampParam(d, sess.CreatedAt))
+		if e == nil && n != 1 {
+			return modid.ErrConflict
+		}
+		return e
 	}
 	if inUOW {
 		if err = uow.Check(ctx, true); err != nil {
@@ -748,12 +776,12 @@ func (s *Store) insertSession(ctx context.Context, exec queryExec, sess modid.Se
 		accRev = 1
 	}
 	q := fmt.Sprintf(
-		"INSERT INTO %s(id, tenant_id, account_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, webauthn_verified, expires_at, created_at, last_seen_at) VALUES(%s)",
-		s.sessionsTable(), d.Placeholders(1, 13),
+		"INSERT INTO %s(id, tenant_id, account_id, account_revision, token_hash, client_ip, user_agent, revoked, mfa_verified, expires_at, created_at, last_seen_at) VALUES(%s)",
+		s.sessionsTable(), d.Placeholders(1, 12),
 	)
 	n, err := exec.exec(ctx, q,
 		sess.ID, sess.TenantID, sess.AccountID, accRev, sess.TokenHash,
-		sess.ClientIP, sess.UserAgent, boolParam(d, sess.Revoked), boolParam(d, sess.MFAVerified), boolParam(d, sess.WebAuthnVerified),
+		sess.ClientIP, sess.UserAgent, boolParam(d, sess.Revoked), boolParam(d, sess.MFAVerified),
 		dbport.TimestampParam(d, sess.ExpiresAt),
 		dbport.TimestampParam(d, sess.CreatedAt),
 		dbport.TimestampParam(d, sess.LastSeenAt),

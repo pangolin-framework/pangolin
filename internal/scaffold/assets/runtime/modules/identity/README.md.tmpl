@@ -24,3 +24,5 @@ Memory mode is immutable. To switch, rebuild from the authoritative data while o
 Forward `AuthSnapshotValidator` through store wrappers to enable authentication caching. Cached grants require a live account revision and, when applicable, a non-revoked session. Stores without the validator are read directly. If deleting and replacing cache epochs both fail, the affected instance bypasses cached reads for its lifetime. `WebAuthnSessionVerified` reads the persisted session without extending idle time.
 
 If a cached account is inactive, the service reads its current state from the store before denying access. Reactivation never restores a revoked session.
+
+Stores issuing WebAuthn sessions implement `SessionAuthenticationStore` for atomic method recording. Both direct passkeys and password plus WebAuthn record the method. MFA status alone never establishes WebAuthn assurance.

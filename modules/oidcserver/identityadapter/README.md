@@ -21,3 +21,5 @@ go -C modules/oidcserver test -count=1 ./identityadapter
 ```
 
 將 `identityadapter.WebAuthnACR{Provider: webauthn.NewACRProvider(svc)}` 接到 OP 的 `ACRProvider`。請先套用 identity 遷移 4970006，並將同一個 Identity 服務傳給 WebAuthn。只有通過 WebAuthn 且仍有效的工作階段能取得 AAL3。
+
+`Adapter.RevokeSession` 會回傳 `identity.ErrNotFound`。批次撤銷透過 `IsSessionNotFound` 辨別已消失的工作階段，合併了其他錯誤的結果仍會使交易回滾。

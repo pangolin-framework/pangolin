@@ -12,6 +12,7 @@ import (
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
+	"github.com/pangolin-framework/pangolin/modules/internal/authcache"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/authn"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
@@ -118,7 +119,7 @@ type AuthTokens struct {
 // Service implements account lifecycle, login, session & refresh rotation,
 // instant suspension, TOTP 2FA, approval queue, impersonation, and security events.
 type Service struct {
-	cacheGuard uow.AuthCacheGuard
+	cacheGuard authcache.Guard
 	mfa        MFAProvider
 	cfg        StoreConfig
 	jwt        *authn.KeyRingJWT
@@ -707,18 +708,17 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 		return AuthTokens{}, err
 	}
 	sess := Session{
-		ID:               sessID,
-		AccountID:        acc.ID,
-		TenantID:         acc.TenantID,
-		AccountRevision:  acc.Revision,
-		TokenHash:        hashOpaqueToken(sessToken),
-		ClientIP:         clientIP,
-		UserAgent:        userAgent,
-		MFAVerified:      mfaVerified,
-		WebAuthnVerified: mfaVerified && slices.Contains(amr, secid.MethodWebAuthn),
-		ExpiresAt:        now.Add(ttl.SessionTTL),
-		CreatedAt:        now,
-		LastSeenAt:       now,
+		ID:              sessID,
+		AccountID:       acc.ID,
+		TenantID:        acc.TenantID,
+		AccountRevision: acc.Revision,
+		TokenHash:       hashOpaqueToken(sessToken),
+		ClientIP:        clientIP,
+		UserAgent:       userAgent,
+		MFAVerified:     mfaVerified,
+		ExpiresAt:       now.Add(ttl.SessionTTL),
+		CreatedAt:       now,
+		LastSeenAt:      now,
 	}
 	familyID, err := generateID("fam")
 	if err != nil {
@@ -758,7 +758,16 @@ func (s *Service) issueSessionAndTokens(ctx context.Context, acc Account, amr []
 	if err != nil {
 		return AuthTokens{}, err
 	}
-	if err := s.cfg.Store.CreateSessionWithRefreshToken(ctx, sess, rt); err != nil {
+	if slices.Contains(amr, secid.MethodWebAuthn) {
+		store, ok := s.cfg.Store.(SessionAuthenticationStore)
+		if !ok {
+			return AuthTokens{}, ErrInvalid
+		}
+		err = store.CreateAuthenticatedSession(ctx, sess, rt, secid.MethodWebAuthn)
+	} else {
+		err = s.cfg.Store.CreateSessionWithRefreshToken(ctx, sess, rt)
+	}
+	if err != nil {
 		return AuthTokens{}, err
 	}
 	s.recordEvent(ctx, acc.TenantID, acc.ID, "login.succeeded", clientIP, sess.ID)
@@ -1243,7 +1252,7 @@ func (s *Service) WebAuthnSessionVerified(ctx context.Context, tenantID, account
 		return false, err
 	}
 	now := s.now()
-	if sess.ID != sessionID || sess.TenantID != tenantID || sess.AccountID != accountID || sess.Revoked || !sess.MFAVerified || !sess.WebAuthnVerified || !sess.ExpiresAt.After(now) {
+	if sess.ID != sessionID || sess.TenantID != tenantID || sess.AccountID != accountID || sess.Revoked || !sess.MFAVerified || !sess.ExpiresAt.After(now) {
 		return false, nil
 	}
 	idle, err := s.effectiveIdleTimeout(ctx, tenantID)
@@ -1257,7 +1266,14 @@ func (s *Service) WebAuthnSessionVerified(ctx context.Context, tenantID, account
 	if err != nil {
 		return false, err
 	}
-	return acc.TenantID == tenantID && acc.ID == accountID && acc.State == StateActive && acc.Revision == sess.AccountRevision, nil
+	if acc.TenantID != tenantID || acc.ID != accountID || acc.State != StateActive || acc.Revision != sess.AccountRevision {
+		return false, nil
+	}
+	store, ok := s.cfg.Store.(SessionAuthenticationStore)
+	if !ok {
+		return false, nil
+	}
+	return store.HasSessionAuthentication(ctx, tenantID, sessionID, secid.MethodWebAuthn)
 }
 
 // ListSessions lists sessions owned by accountID in tenantID.

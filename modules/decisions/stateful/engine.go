@@ -108,14 +108,21 @@ func (e *Engine) getRule(id string) (RuleSpec, bool) {
 
 func (e *Engine) now() time.Time { return clock.Effective(e.cfg.Clock).Now().UTC() }
 
-func (e *Engine) withinTx(ctx context.Context, fn func(context.Context) error) error {
-	if e.cfg.UOW == nil {
-		return fn(ctx)
+// Acquire inside the actual write scope, including when the engine opens it.
+// Local handlers can then reuse this exact lease during BeforeCommit.
+func (e *Engine) withSubject(ctx context.Context, key string, fn func(context.Context) error) error {
+	run := func(txCtx context.Context) error {
+		release, err := e.acquire(txCtx, key)
+		if err != nil {
+			return err
+		}
+		defer release()
+		return fn(txCtx)
 	}
-	if sc, ok := uow.Current(ctx); ok && sc.Options().Mode == uow.ReadWrite {
-		return fn(ctx)
+	if sc, ok := uow.Current(ctx); e.cfg.UOW == nil || (ok && sc.Options().Mode == uow.ReadWrite) {
+		return run(ctx)
 	}
-	return e.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
+	return e.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, run)
 }
 
 func subjLockKey(ref scope.ScopeRef, ruleID, subject string) string {
@@ -248,13 +255,8 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 		}
 	}
 
-	release, err := e.acquire(ctx, subjLockKey(b.Ref, rule.ID, obs.SubjectKey))
-	if err != nil {
-		return IngestResult{}, err
-	}
-	defer release()
 	var out IngestResult
-	err = e.withinTx(ctx, func(txCtx context.Context) error {
+	err := e.withSubject(ctx, subjLockKey(b.Ref, rule.ID, obs.SubjectKey), func(txCtx context.Context) error {
 		st, exists, err := e.cfg.Store.GetSubjectState(txCtx, rule.ID, obs.SubjectKey)
 		if err != nil {
 			return err
@@ -484,11 +486,7 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 		if !found {
 			continue
 		}
-		release, err := e.acquire(ctx, subjLockKey(b.Ref, rule.ID, item.SubjectKey))
-		if err != nil {
-			return processed, err
-		}
-		err = e.withinTx(ctx, func(txCtx context.Context) error {
+		err := e.withSubject(ctx, subjLockKey(b.Ref, rule.ID, item.SubjectKey), func(txCtx context.Context) error {
 			st, exists, err := e.cfg.Store.GetSubjectState(txCtx, rule.ID, item.SubjectKey)
 			if err != nil || !exists || st.DueAt == nil || st.DueAt.After(now) {
 				return err
@@ -526,7 +524,6 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 			}
 			return nil
 		})
-		release()
 		if err != nil {
 			return processed, err
 		}

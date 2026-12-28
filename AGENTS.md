@@ -176,7 +176,9 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | Local／Integration Event、Outbox／Inbox | `events/local`、`events/distributed`、`events/outbox`、`events/inbox` | §6 |
 | 必要稽核與安全事件 | `platform/audit` | §9.1；必要稽核同業務交易，失敗安全事件走獨立日誌 |
 | Settings／Features | `platform/settings`、`platform/features` | §9.2、§7.10；分層解析、版本失效與 Permission 優先 |
-| 目錄佈建與決策 | [SCIM](modules/scim/README.md)、[Decisions](modules/decisions/README.md)、[Stateful](modules/decisions/stateful/README.md) | SCIM 寫入須以同一版本驗證與異動，決策日誌先遮蔽再展開欄位，同一根工作單元重用分區鎖 |
+| 條件工作流程 | [Workflow](modules/workflow/README.md)、[SQL](modules/workflow/database/README.md) | 條件圖使用 `ConditionalDefinitionSpec` 及獨立讀寫入口，與一般定義共用版本序列 |
+| 工作階段與驗證快取 | [WebAuthn](modules/identity/webauthn/README.md)、[快取失效](modules/internal/authcache/README.md) | 4970006 將驗證方法與登入資料同交易保存。全域及租戶快取鍵以 Host 區分 |
+| 目錄佈建與決策 | [SCIM](modules/scim/README.md)、[Decisions](modules/decisions/README.md)、[Stateful](modules/decisions/stateful/README.md) | SCIM 寫入須以同一版本驗證與異動，僅目標資源的條件不符回傳 412，決策日誌先遮蔽再展開欄位，同一根工作單元重用分區鎖 |
 | 快取 | `kernel/cache`、`platform/cache`、`platform/cache/redis` | §9.3、ADR27；統一 `kernel/cache.Store`／`SetNXStore`（`LoadEpoch`）與 Host DI 內建注入（`app.WithCache`／`Options`／`cache.require_distributed`），`foundation` 匯出 `ScopedCache`／`CachedGrantStore`／memo-only `CachedAuthority`，HTTP／jobs／inbox 安裝 `WithRequestMemo`，`organization`／`hierarchy` 預設關閉 `AllowCrossRequestAdmitCache` 且外部寫入 `tenant_memberships` 須呼叫 `tenancy.InvalidateTenantMembership`。Identity 與 API Key Store 包裝層須轉發 `AuthSnapshotValidator`／`KeySnapshotValidator` 才會使用驗證快取 |
 | 背景工作 | `platform/jobs` | §9.4、§14.3 |
 | Logs／Metrics／Tracing／Health | `observability` | §9.6；敏感內容遮罩，不以無界租戶／組織 labels 建 Metrics |

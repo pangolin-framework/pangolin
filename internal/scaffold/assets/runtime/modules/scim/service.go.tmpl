@@ -101,6 +101,18 @@ func identityEmail(u UserResource) string {
 	return ""
 }
 
+// A username used as the account email disappears on a rename to a plain
+// name. Materialize it before persisting the new resource so later writes
+// still have an address to synchronize. Explicit email changes take priority.
+func (s *Service) retainImplicitEmail(cur UserResource, next *UserResource) {
+	if s.cfg.Identity == nil || len(next.Emails) != 0 || cur.PrimaryEmail() != "" || identityEmail(*next) != "" {
+		return
+	}
+	if email := identityEmail(cur); email != "" {
+		next.Emails = []EmailValue{{Value: email, Primary: true}}
+	}
+}
+
 // RoleOrigin returns the policy.RoleAssignment origin ("scim:<provider_id>").
 func (s *Service) RoleOrigin() string { return "scim:" + s.cfg.ProviderID }
 
@@ -317,8 +329,11 @@ func (s *Service) ReplaceUser(ctx context.Context, id string, req UserResource) 
 		updated.AccountID = cur.AccountID
 		updated.UserName = strings.TrimSpace(req.UserName)
 		updated.Active = &nextActive
-		if !nextActive && req.Emails == nil && identityEmail(updated) == "" {
+		// A retried PUT must retain the same address even after activation.
+		// An explicit empty list is distinct from an omitted field.
+		if (!nextActive || s.cfg.Identity != nil) && req.Emails == nil && identityEmail(updated) == "" {
 			updated.Emails = slices.Clone(cur.Emails)
+			s.retainImplicitEmail(cur, &updated)
 		}
 		updated.Version = cur.Version + 1
 		updated.Meta.Created = cur.Meta.Created
@@ -359,6 +374,7 @@ func (s *Service) PatchUser(ctx context.Context, id string, ops []PatchOperation
 		}
 		nextActive := updated.IsActive()
 		updated.Active = &nextActive
+		s.retainImplicitEmail(cur, &updated)
 		updated.Version = cur.Version + 1
 		s.fillUserMeta(&updated, s.now())
 		if err := s.cfg.Store.UpdateUser(txCtx, updated, cur.Version); err != nil {
@@ -420,12 +436,19 @@ func (s *Service) DeleteUser(ctx context.Context, id string) error {
 		if err := s.checkVersion(ok, cur.Version); err != nil {
 			return err
 		}
+		// The store calls cleanup only after it has secured the user's version.
+		// Conflicts during cleanup concern other resources, not this If-Match.
+		versionMatched := false
 		err = s.cfg.Store.DeleteUser(txCtx, ref.TenantID, cur.ID, cur.Version, func() error {
+			versionMatched = true
 			if err := s.deprovisionUserTx(txCtx, ref, cur, "scim.user.deleted"); err != nil {
 				return err
 			}
 			return s.cfg.Store.RemoveUserFromAllGroups(txCtx, ref.TenantID, cur.ID)
 		})
+		if versionMatched {
+			return err
+		}
 		return s.writeError(err)
 	})
 }

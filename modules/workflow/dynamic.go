@@ -83,16 +83,21 @@ type ConditionEvaluator interface {
 
 // StepSpec describes one declarative node in a runtime-published workflow definition.
 type StepSpec struct {
-	Name            string       `json:"name"`
-	Kind            string       `json:"kind"` // "task", "branch", "wait_event", "wait_until"
-	Activity        string       `json:"activity,omitempty"`
-	Compensate      string       `json:"compensate,omitempty"`
-	EventName       string       `json:"event_name,omitempty"`
-	EventKeyField   string       `json:"event_key_field,omitempty"`
-	TimeoutSeconds  int64        `json:"timeout_seconds,omitempty"`
-	OnTimeoutStep   string       `json:"on_timeout_step,omitempty"`
-	DelaySeconds    int64        `json:"delay_seconds,omitempty"`
-	NextStep        string       `json:"next_step,omitempty"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"` // "task", "wait_event", "wait_until"
+	Activity       string `json:"activity,omitempty"`
+	Compensate     string `json:"compensate,omitempty"`
+	EventName      string `json:"event_name,omitempty"`
+	EventKeyField  string `json:"event_key_field,omitempty"`
+	TimeoutSeconds int64  `json:"timeout_seconds,omitempty"`
+	OnTimeoutStep  string `json:"on_timeout_step,omitempty"`
+	DelaySeconds   int64  `json:"delay_seconds,omitempty"`
+	NextStep       string `json:"next_step,omitempty"`
+}
+
+// ConditionalStepSpec adds declarative routing to an ordinary step.
+type ConditionalStepSpec struct {
+	StepSpec
 	Cases           []BranchCase `json:"cases,omitempty"`
 	DefaultNextStep string       `json:"default_next_step,omitempty"`
 }
@@ -112,20 +117,42 @@ type DefinitionStore interface {
 	GetLatestDefinition(ctx context.Context, workflowName string) (DefinitionSpec, bool, error)
 }
 
+// ConditionalDefinitionSpec is a versioned JSON-serializable workflow graph.
+type ConditionalDefinitionSpec struct {
+	Name      string                `json:"name"`
+	Version   int64                 `json:"version"`
+	FirstStep string                `json:"first_step"`
+	Steps     []ConditionalStepSpec `json:"steps"`
+}
+
+// ConditionalDefinitionStore persists immutable published ConditionalDefinitionSpecs.
+type ConditionalDefinitionStore interface {
+	PublishConditionalDefinition(ctx context.Context, spec ConditionalDefinitionSpec, publishedBy string, publishedAt time.Time) error
+	GetConditionalDefinition(ctx context.Context, workflowName string, version int64) (ConditionalDefinitionSpec, bool, error)
+	GetLatestConditionalDefinition(ctx context.Context, workflowName string) (ConditionalDefinitionSpec, bool, error)
+}
+
 // CompileDefinitionSpec validates registered activities, reachability (no orphan
 // nodes), and absence of synchronous cycles containing no Wait* pause node.
 func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definition, error) {
-	return CompileDefinitionSpecWithConditions(spec, reg, nil)
+	steps := make([]ConditionalStepSpec, len(spec.Steps))
+	for i, step := range spec.Steps {
+		steps[i].StepSpec = step
+	}
+	return CompileDefinitionSpecWithConditions(ConditionalDefinitionSpec{Name: spec.Name, Version: spec.Version, FirstStep: spec.FirstStep, Steps: steps}, reg, nil)
 }
 
 // CompileDefinitionSpecWithConditions compiles spec while enabling declarative
 // "branch" nodes evaluated via condEval (e.g. modules/workflow/cel).
-func CompileDefinitionSpecWithConditions(spec DefinitionSpec, reg *ActivityRegistry, condEval ConditionEvaluator) (*Definition, error) {
+func CompileDefinitionSpecWithConditions(spec ConditionalDefinitionSpec, reg *ActivityRegistry, condEval ConditionEvaluator) (*Definition, error) {
 	if reg == nil || strings.TrimSpace(spec.Name) == "" || len(spec.Steps) == 0 || spec.Version < 0 {
 		return nil, ErrInvalid
 	}
-	byName := make(map[string]StepSpec, len(spec.Steps))
+	byName := make(map[string]ConditionalStepSpec, len(spec.Steps))
 	for _, st := range spec.Steps {
+		if st.Kind != "branch" && (len(st.Cases) > 0 || st.DefaultNextStep != "") {
+			return nil, fmt.Errorf("%w: conditions require a branch step", ErrInvalid)
+		}
 		name := strings.TrimSpace(st.Name)
 		if name == "" {
 			return nil, fmt.Errorf("%w: empty step name", ErrInvalid)
@@ -172,6 +199,9 @@ func CompileDefinitionSpecWithConditions(spec DefinitionSpec, reg *ActivityRegis
 				}
 			}
 		case "branch":
+			if st.NextStep != "" || st.OnTimeoutStep != "" {
+				return nil, fmt.Errorf("%w: branch %q must use cases and default_next_step", ErrInvalid, st.Name)
+			}
 			if condEval == nil {
 				return nil, fmt.Errorf("%w: branch step %q requires a ConditionEvaluator", ErrInvalid, st.Name)
 			}

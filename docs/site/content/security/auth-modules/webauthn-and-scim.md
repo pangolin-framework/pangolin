@@ -28,3 +28,7 @@ description: panGOlin v0.12.0 純標準庫 WebAuthn / Passkeys（AAL3 防釣魚�
 升級前先套用 identity 遷移 `4970006`，並透過 `identityadapter.WebAuthnACR` 接入 OP。舊工作階段須重新通過 WebAuthn 才能取得 AAL3。若登入交易回滾，複製偵測會在交易釋放後另開交易凍結憑證並寫入稽核。請監控程序內回呼的錯誤。SCIM 會等交易成功後才送出成功回應，重送停用要求會再次執行撤銷。
 
 SCIM 的使用者與群組支援在 PUT、PATCH、DELETE 傳入 `If-Match`。版本過期回傳 412，名稱重複回傳 409。停用使用者時，若未提供電子郵件且使用者名稱不是信箱，會保留原地址。
+
+使用者的 If-Match 仍有效，但刪除時遇到群組版本衝突，會回傳 409。連結 Identity 的帳號從信箱改為一般名稱時，若未指定電子郵件，會保留原信箱作為主要地址。
+
+直接 Passkey 登入及密碼加 WebAuthn 都會透過 `SessionAuthenticationStore` 將驗證方法、工作階段和初始 refresh token 一起提交。只有 MFA 標記或 TOTP 無法取得 AAL3。批次撤銷可略過已確認不存在的工作階段，一般登出仍會回報錯誤。

@@ -23,3 +23,5 @@ Identity(ctx) 回傳 Principal、憑證攜帶的 Tenant hint 與安裝狀態；M
 Pipeline 組裝後只讀註冊表，沒有背景 worker 或待關閉資源。Session Store、連線池、金鑰更新與清理由各 Verifier 模組擁有。
 
 測試：`go test ./security/identity ./security/authn ./transport/http ./examples/bookstore/transport/http`。涵蓋分派、未完成狀態、取消及 metadata；跨入口仍需確認目前 Tenant／Scope／Permission，不能以安裝身分代替授權驗收。
+
+WebAuthn is an authentication method (`MethodWebAuthn`). The Identity MFA provider verifies assertions. A successful login issues ordinary session and bearer credentials.

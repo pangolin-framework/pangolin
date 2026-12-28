@@ -51,3 +51,5 @@ func snapshotDigest(payload map[string]any) (string, error) {
 	return approval.ComputeSnapshotHash(payload)
 }
 ```
+
+Define branches with `ConditionalDefinitionSpec` and a `ConditionalStepSpec` embedding `StepSpec`. Publish with `PublishConditionalDefinition`, load a pinned version with `GetConditionalDefinition` and compile with `CompileDefinitionSpecWithConditions`. Both graph types share a version sequence. Ordinary readers return `workflow.ErrInvalid` for a branch.

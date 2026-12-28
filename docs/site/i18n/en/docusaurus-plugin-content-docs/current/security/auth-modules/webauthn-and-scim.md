@@ -28,3 +28,7 @@ Implemented in 100% pure Go stdlib (migration `4970005_scim.sql` and `modules/sc
 Apply identity migration `4970006` before rollout and connect `identityadapter.WebAuthnACR` to the OP. Existing sessions require fresh WebAuthn verification for AAL3. Clone detection freezes the credential and records an audit in a separate transaction after login rollback. Monitor in-process hook failures. SCIM returns success after commit and retries revocation on repeated disable requests.
 
 Use `If-Match` on PUT, PATCH and DELETE for SCIM users and groups. Stale versions return 412 and duplicate names return 409. Disabling a user with a non-email user name preserves the current email when omitted.
+
+A group version conflict during user deletion returns 409 when the user’s If-Match is valid. Renaming a linked account from an email to a plain name retains the original email as primary when omitted.
+
+Direct passkeys and password plus WebAuthn use `SessionAuthenticationStore` to commit the method, session and initial refresh token together. MFA status or TOTP alone cannot grant AAL3. Bulk revocation can skip confirmed missing sessions. Ordinary logout propagates the error.

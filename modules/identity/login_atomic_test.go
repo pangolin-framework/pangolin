@@ -12,7 +12,7 @@ import (
 func TestMemoryLoginAtomicity(t *testing.T) {
 	ctx := t.Context()
 	store := identity.NewMemoryStore()
-	sess := identity.Session{ID: "s", TenantID: "t", AccountID: "u", TokenHash: "s-hash", AccountRevision: 1}
+	sess := identity.Session{MFAVerified: true, ID: "s", TenantID: "t", AccountID: "u", TokenHash: "s-hash", AccountRevision: 1}
 	rt := identity.RefreshToken{ID: "r", FamilyID: "f", TenantID: "t", AccountID: "u", SessionID: "s", TokenHash: "r-hash", AccountRevision: 1}
 	for _, change := range []func(*identity.RefreshToken){
 		func(r *identity.RefreshToken) { r.AccountID = "other" },
@@ -48,7 +48,7 @@ func TestMemoryLoginAtomicity(t *testing.T) {
 			r.SessionID = s.ID
 			r.ID = fmt.Sprintf("r-%d", i)
 			<-gate
-			if err := store.CreateSessionWithRefreshToken(ctx, s, r); err != nil && !errors.Is(err, identity.ErrConflict) {
+			if err := store.CreateAuthenticatedSession(ctx, s, r, "webauthn"); err != nil && !errors.Is(err, identity.ErrConflict) {
 				t.Error(err)
 			}
 		})
@@ -65,6 +65,10 @@ func TestMemoryLoginAtomicity(t *testing.T) {
 		t.Fatal("inconsistent refresh owner", err)
 	}
 	for i := range n {
+		id := fmt.Sprintf("s-%d", i)
+		if ok, e := store.HasSessionAuthentication(ctx, "t", id, "webauthn"); e != nil || ok != (id == winner.ID) {
+			t.Fatal("wrong evidence", id, ok, e)
+		}
 		hash := fmt.Sprintf("hash-s-%d", i)
 		found, err := store.GetSessionByTokenHash(ctx, hash)
 		if hash == winner.TokenHash {
@@ -74,6 +78,9 @@ func TestMemoryLoginAtomicity(t *testing.T) {
 		} else if !errors.Is(err, identity.ErrNotFound) {
 			t.Fatal("losing hash still visible", err)
 		}
+	}
+	if ok, e := store.HasSessionAuthentication(ctx, "other", winner.ID, "webauthn"); e != nil || ok {
+		t.Fatal("cross tenant evidence", e)
 	}
 	rt.SessionID = winner.ID
 	rt.TokenHash = "second"

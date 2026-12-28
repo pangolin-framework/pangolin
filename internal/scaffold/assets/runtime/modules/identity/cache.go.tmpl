@@ -62,55 +62,52 @@ func (a accountAuthSnapshot) toAccount() Account {
 // RevokeAllAccountSessions / RevokeOtherSessions invalidate even legacy
 // AccountRevision == 0 sessions immediately in O(1).
 type sessionAuthSnapshot struct {
-	ID               string    `json:"id"`
-	AccountID        string    `json:"account_id"`
-	TenantID         string    `json:"tenant_id"`
-	AccountRevision  int64     `json:"account_revision,omitempty"`
-	ClientIP         string    `json:"client_ip,omitempty"`
-	UserAgent        string    `json:"user_agent,omitempty"`
-	Revoked          bool      `json:"revoked"`
-	MFAVerified      bool      `json:"mfa_verified"`
-	WebAuthnVerified bool      `json:"webauthn_verified,omitempty"`
-	ExpiresAt        time.Time `json:"expires_at"`
-	CreatedAt        time.Time `json:"created_at"`
-	LastSeenAt       time.Time `json:"last_seen_at"`
-	AccSessVer       string    `json:"asv,omitempty"`
-	SessVer          string    `json:"sv,omitempty"`
+	ID              string    `json:"id"`
+	AccountID       string    `json:"account_id"`
+	TenantID        string    `json:"tenant_id"`
+	AccountRevision int64     `json:"account_revision,omitempty"`
+	ClientIP        string    `json:"client_ip,omitempty"`
+	UserAgent       string    `json:"user_agent,omitempty"`
+	Revoked         bool      `json:"revoked"`
+	MFAVerified     bool      `json:"mfa_verified"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
+	AccSessVer      string    `json:"asv,omitempty"`
+	SessVer         string    `json:"sv,omitempty"`
 }
 
 func snapshotFromSession(s Session, accSessVer, sessVer string) sessionAuthSnapshot {
 	return sessionAuthSnapshot{
-		ID:               s.ID,
-		AccountID:        s.AccountID,
-		TenantID:         s.TenantID,
-		AccountRevision:  s.AccountRevision,
-		ClientIP:         s.ClientIP,
-		UserAgent:        s.UserAgent,
-		Revoked:          s.Revoked,
-		MFAVerified:      s.MFAVerified,
-		WebAuthnVerified: s.WebAuthnVerified,
-		ExpiresAt:        s.ExpiresAt,
-		CreatedAt:        s.CreatedAt,
-		LastSeenAt:       s.LastSeenAt,
-		AccSessVer:       accSessVer,
-		SessVer:          sessVer,
+		ID:              s.ID,
+		AccountID:       s.AccountID,
+		TenantID:        s.TenantID,
+		AccountRevision: s.AccountRevision,
+		ClientIP:        s.ClientIP,
+		UserAgent:       s.UserAgent,
+		Revoked:         s.Revoked,
+		MFAVerified:     s.MFAVerified,
+		ExpiresAt:       s.ExpiresAt,
+		CreatedAt:       s.CreatedAt,
+		LastSeenAt:      s.LastSeenAt,
+		AccSessVer:      accSessVer,
+		SessVer:         sessVer,
 	}
 }
 
 func (s sessionAuthSnapshot) toSession() Session {
 	return Session{
-		ID:               s.ID,
-		AccountID:        s.AccountID,
-		TenantID:         s.TenantID,
-		AccountRevision:  s.AccountRevision,
-		ClientIP:         s.ClientIP,
-		UserAgent:        s.UserAgent,
-		Revoked:          s.Revoked,
-		MFAVerified:      s.MFAVerified,
-		WebAuthnVerified: s.WebAuthnVerified,
-		ExpiresAt:        s.ExpiresAt,
-		CreatedAt:        s.CreatedAt,
-		LastSeenAt:       s.LastSeenAt,
+		ID:              s.ID,
+		AccountID:       s.AccountID,
+		TenantID:        s.TenantID,
+		AccountRevision: s.AccountRevision,
+		ClientIP:        s.ClientIP,
+		UserAgent:       s.UserAgent,
+		Revoked:         s.Revoked,
+		MFAVerified:     s.MFAVerified,
+		ExpiresAt:       s.ExpiresAt,
+		CreatedAt:       s.CreatedAt,
+		LastSeenAt:      s.LastSeenAt,
 	}
 }
 

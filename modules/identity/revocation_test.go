@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,6 +100,16 @@ func testSuspension(t *testing.T, failSet bool) {
 	if !ok {
 		t.Fatal("missing persisted WebAuthn evidence")
 	}
+	plainCfg := cfg
+	plainCfg.Store = struct{ identity.Store }{st}
+	plain, e := identity.NewService(plainCfg)
+	must(t, e)
+	if _, err := plain.IssueTokensForPasskeyLogin(ctx, "t-1", a.ID, nil, true, "", ""); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatal("issued without evidence store", err)
+	}
+	if ok, e := plain.WebAuthnSessionVerified(ctx, "t-1", a.ID, tok.SessionID); e != nil || ok {
+		t.Fatal("unexpected assurance", e)
+	}
 	v := svc.AccessTokenVerifier()
 	cred := secid.Credential{Kind: secid.BearerKind, Value: tok.AccessToken}
 	_, e = v.Verify(ctx, cred)
@@ -116,6 +127,8 @@ func testSuspension(t *testing.T, failSet bool) {
 		t.Fatalf("rollback err=%v notifications=%d", e, revocations)
 	}
 	_, _, e = peer.VerifySession(ctx, tok.SessionToken)
+	must(t, e)
+	_, _, e = plain.VerifySession(ctx, tok.SessionToken)
 	must(t, e)
 	cs.fail = true
 	must(t, mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
@@ -138,6 +151,31 @@ func testSuspension(t *testing.T, failSet bool) {
 	}
 	if got.State != identity.StateSuspended || jwtErr == nil || sessErr == nil {
 		t.Errorf("store state=%v JWT error=%v session error=%v", got.State, jwtErr, sessErr)
+	}
+	var wg sync.WaitGroup
+	for _, reader := range []*identity.Service{plain, peer} {
+		for range 4 {
+			wg.Go(func() {
+				if _, err := reader.AccessTokenVerifier().Verify(ctx, cred); err == nil {
+					t.Error("stale bearer")
+				}
+				if _, _, err := reader.VerifySession(ctx, tok.SessionToken); err == nil {
+					t.Error("stale session")
+				}
+			})
+		}
+	}
+	wg.Wait()
+	_, e = svc.ActivateAccountSystem(ctx, "t-1", a.ID)
+	must(t, e)
+	fresh, e := svc.IssueTokensForPasskeyLogin(ctx, "t-1", a.ID, nil, true, "", "")
+	must(t, e)
+	for _, reader := range []*identity.Service{plain, peer} {
+		if _, _, e := reader.VerifySession(ctx, tok.SessionToken); e == nil {
+			t.Fatal("reactivation revived old session")
+		}
+		_, _, e = reader.VerifySession(ctx, fresh.SessionToken)
+		must(t, e)
 	}
 }
 

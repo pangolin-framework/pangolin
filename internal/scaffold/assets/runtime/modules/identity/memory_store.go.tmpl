@@ -28,18 +28,19 @@ type recoveryRecord struct {
 // MemoryStore is a concurrency-safe in-memory implementation of Store for
 // tests and lightweight single-process deployments.
 type MemoryStore struct {
-	exact         bool
-	mu            sync.RWMutex
-	accounts      map[accountKey]Account
-	uniqueScopes  map[accountKey]string
-	emailIndex    map[uniqueKey]accountKey
-	usernameIndex map[uniqueKey]accountKey
-	recovery      map[accountKey][]recoveryRecord
-	sessions      map[string]Session
-	sessionByHash map[string]string
-	refresh       map[string]RefreshToken
-	refreshByHash map[string]string
-	events        []SecurityEvent
+	exact           bool
+	mu              sync.RWMutex
+	accounts        map[accountKey]Account
+	uniqueScopes    map[accountKey]string
+	emailIndex      map[uniqueKey]accountKey
+	usernameIndex   map[uniqueKey]accountKey
+	recovery        map[accountKey][]recoveryRecord
+	sessions        map[string]Session
+	authentications map[string]map[string]time.Time
+	sessionByHash   map[string]string
+	refresh         map[string]RefreshToken
+	refreshByHash   map[string]string
+	events          []SecurityEvent
 }
 
 // NewMemoryStore creates an empty in-memory identity Store.
@@ -53,16 +54,17 @@ func (m *MemoryStore) CaseSensitiveUsername() bool { return m.exact }
 // NewMemoryStoreWithUsernameCase creates a store with the specified name comparison mode.
 func NewMemoryStoreWithUsernameCase(exact bool) *MemoryStore {
 	return &MemoryStore{
-		exact:         exact,
-		accounts:      map[accountKey]Account{},
-		uniqueScopes:  map[accountKey]string{},
-		emailIndex:    map[uniqueKey]accountKey{},
-		usernameIndex: map[uniqueKey]accountKey{},
-		recovery:      map[accountKey][]recoveryRecord{},
-		sessions:      map[string]Session{},
-		sessionByHash: map[string]string{},
-		refresh:       map[string]RefreshToken{},
-		refreshByHash: map[string]string{},
+		exact:           exact,
+		accounts:        map[accountKey]Account{},
+		uniqueScopes:    map[accountKey]string{},
+		emailIndex:      map[uniqueKey]accountKey{},
+		usernameIndex:   map[uniqueKey]accountKey{},
+		recovery:        map[accountKey][]recoveryRecord{},
+		sessions:        map[string]Session{},
+		authentications: map[string]map[string]time.Time{},
+		sessionByHash:   map[string]string{},
+		refresh:         map[string]RefreshToken{},
+		refreshByHash:   map[string]string{},
 	}
 }
 
@@ -248,6 +250,7 @@ func (m *MemoryStore) DeleteAccount(_ context.Context, tenantID, accountID strin
 		if s.TenantID == tenantID && s.AccountID == accountID {
 			delete(m.sessionByHash, s.TokenHash)
 			delete(m.sessions, id)
+			delete(m.authentications, id)
 		}
 	}
 	for id, rt := range m.refresh {
@@ -355,6 +358,27 @@ func (m *MemoryStore) ConsumeRecoveryCode(_ context.Context, tenantID, accountID
 
 // CreateSessionWithRefreshToken publishes both records under one lock.
 func (m *MemoryStore) CreateSessionWithRefreshToken(ctx context.Context, sess Session, rt RefreshToken) error {
+	return m.createLogin(ctx, sess, rt, "")
+}
+
+func (m *MemoryStore) CreateAuthenticatedSession(ctx context.Context, sess Session, rt RefreshToken, method string) error {
+	if method == "" {
+		return ErrInvalid
+	}
+	return m.createLogin(ctx, sess, rt, method)
+}
+
+func (m *MemoryStore) HasSessionAuthentication(ctx context.Context, tenantID, sessionID, method string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, ok := m.authentications[sessionID][method]
+	return ok && m.sessions[sessionID].TenantID == tenantID, nil
+}
+
+func (m *MemoryStore) createLogin(ctx context.Context, sess Session, rt RefreshToken, method string) error {
 	if err := sess.ValidateInitialRefreshToken(rt); err != nil {
 		return err
 	}
@@ -372,6 +396,9 @@ func (m *MemoryStore) CreateSessionWithRefreshToken(ctx context.Context, sess Se
 	}
 	m.insertSessionLocked(sess)
 	m.insertRefreshLocked(rt)
+	if method != "" {
+		m.authentications[sess.ID] = map[string]time.Time{method: sess.CreatedAt}
+	}
 	return nil
 }
 
@@ -386,6 +413,7 @@ func (m *MemoryStore) insertSessionLocked(sess Session) {
 	if sess.AccountRevision <= 0 {
 		sess.AccountRevision = 1
 	}
+	delete(m.authentications, sess.ID)
 	m.sessions[sess.ID] = sess
 	m.sessionByHash[sess.TokenHash] = sess.ID
 }

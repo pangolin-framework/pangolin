@@ -168,7 +168,7 @@ func CompileDecisionTable(spec DecisionTableSpec, env *TypeEnv) (*CompiledTable,
 	if len(diags) > 0 {
 		return nil, &CompileError{Diagnostics: diags}
 	}
-	ct := &CompiledTable{Spec: spec, Env: env, Rules: rules}
+	ct := &CompiledTable{Spec: spec, Env: env.Clone(), Rules: rules}
 	ct.Analysis = AnalyzeTable(ct)
 	if spec.HitPolicy == HitUnique && len(ct.Analysis.Overlaps) > 0 {
 		ov := ct.Analysis.Overlaps[0]
@@ -631,6 +631,23 @@ func gapRight(nextClosed bool) string {
 	return "]"
 }
 
+// Check the numeric domain before applying negation. Absence is distinct
+// from an explicit null on a nullable column. A wildcard accepts either.
+func (ut unaryTest) matchInput(value any, present bool, typ Type) bool {
+	if typ.IsNumeric() && ut.kind != utAny {
+		if !present || (value == nil && !typ.Nullable) {
+			return false
+		}
+		if value != nil {
+			n, ok := asFloat(value)
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) || !hasNumber(numInterval{lo: n, hi: n, loClosed: true, hiClosed: true}, typ) {
+				return false
+			}
+		}
+	}
+	return ut.match(value)
+}
+
 // Eval evaluates the compiled DMN table against vars and applies its HitPolicy.
 func (ct *CompiledTable) Eval(ctx context.Context, vars map[string]any) (any, bool, error) {
 	if ct == nil {
@@ -645,8 +662,9 @@ func (ct *CompiledTable) Eval(ctx context.Context, vars map[string]any) (any, bo
 	for _, r := range ct.Rules {
 		ok := true
 		for ci, col := range ct.Spec.Inputs {
-			val := normalizeValue(vars[col])
-			if !r.tests[ci].match(val) {
+			val, present := vars[col]
+			typ, _ := ct.Env.Lookup(col)
+			if !r.tests[ci].matchInput(normalizeValue(val), present, typ) {
 				ok = false
 				break
 			}

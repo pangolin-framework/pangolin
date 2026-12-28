@@ -122,3 +122,5 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 驗證快取命中時，Identity 與 API Key 會向 Store 核對有效狀態。自訂包裝層若未轉發 `AuthSnapshotValidator` 或 `KeySnapshotValidator`，服務會直接查詢 Store。刪除和重寫版本鍵都失敗時，該服務實例會持續略過快取。JSON 鍵保留 `Host`，舊資料中缺少此欄位的 `host` 分區鍵須從原作用域重建。
 
 快取顯示帳號未啟用時，Identity 會回查目前狀態。重新啟用帳號不會恢復已撤銷的工作階段。
+
+全域鍵和名為 `host` 的租戶鍵可以同時存在。JSON 內重複的欄位或矛盾的 `Host` 標記會被拒絕。

@@ -235,6 +235,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_identity_oidc_providers",
 			"pangolin_identity_security_events",
 			"pangolin_identity_refresh_tokens",
+			"pangolin_identity_session_authentications",
 			"pangolin_identity_sessions",
 			"pangolin_identity_totp_recovery_codes",
 			"pangolin_identity_accounts",

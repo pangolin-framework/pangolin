@@ -159,6 +159,13 @@ func testCacheRevoke(t *testing.T, failWrites bool) {
 	if _, err := svc.Verify(ctx, cred); err != nil {
 		t.Fatal(err)
 	}
+	plain, err := apikey.NewService(apikey.Config{Store: struct{ apikey.Store }{mem}, Clock: clk, DefaultMode: apikey.AuthorityModeIndependentService, Cache: cacheStore, CacheTTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plain.Verify(ctx, cred); err != nil {
+		t.Fatal(err)
+	}
 	cacheStore.fail = failWrites
 	spy.failGet.Store(true)
 	if err := svc.Revoke(admCtx, allowAuthz{}, issued.Key.ID); err != nil {
@@ -183,6 +190,17 @@ func testCacheRevoke(t *testing.T, failWrites bool) {
 		t.Errorf("second service accepted revoked key: %v", err)
 	}
 
+	var readers sync.WaitGroup
+	for _, reader := range []*apikey.Service{peer, plain} {
+		for range 4 {
+			readers.Go(func() {
+				if _, err := reader.Verify(ctx, cred); !errors.Is(err, secid.ErrUnauthenticated) {
+					t.Errorf("stale API key: %v", err)
+				}
+			})
+		}
+	}
+	readers.Wait()
 	// Negative throttle disables throttling.
 	svcNoThrottle, err := apikey.NewService(apikey.Config{
 		Store:                 spy,

@@ -3,19 +3,29 @@ package oidcserver_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/modules/identity"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	opdb "github.com/pangolin-framework/pangolin/modules/oidcserver/database"
+	"github.com/pangolin-framework/pangolin/modules/oidcserver/identityadapter"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
+
+type failedSession struct {
+	op.Identity
+	cause error
+}
+
+func (f failedSession) RevokeSession(context.Context, string, string, string) error { return f.cause }
 
 func TestRevokeSubjectGrants(t *testing.T) {
 	ctx := context.Background()
@@ -47,6 +57,29 @@ func TestRevokeSubjectGrants(t *testing.T) {
 		Authorize:       func(context.Context, op.Access) error { return nil },
 	}
 	srv := must(op.New(ctx, cfg))
+	challenges := identityadapter.ChallengeStore{Store: dbStore}
+	if _, e := challenges.FindChallenge(ctx, "missing"); e == nil {
+		t.Fatal("unbound challenge lookup")
+	}
+	if e := challenges.ConsumeChallenge(ctx, "missing"); e == nil {
+		t.Fatal("unbound challenge consumption")
+	}
+	// An unbound operation must fail before reading or changing any link.
+	if _, e := dbStore.IDs(ctx, "session", "", 100); e == nil {
+		t.Fatal("unbound scan")
+	}
+	if _, _, e := dbStore.Read(ctx, "session", "s-alice"); e == nil {
+		t.Fatal("unbound read")
+	}
+	if e := dbStore.Write(ctx, "session", "s-alice", 0, nil); e == nil {
+		t.Fatal("unbound write")
+	}
+	if _, e := dbStore.Delete(ctx, "session", "s-alice", 1); e == nil {
+		t.Fatal("unbound delete")
+	}
+	if e := dbStore.Lock(ctx, "session", "s-alice"); e == nil {
+		t.Fatal("unbound lock")
+	}
 
 	bound, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
 		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
@@ -66,6 +99,13 @@ func TestRevokeSubjectGrants(t *testing.T) {
 		}
 	}
 	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		if _, e := challenges.FindChallenge(c, "missing"); !errors.Is(e, identity.ErrInvalidCredentials) {
+			t.Fatal("missing challenge", e)
+		}
+		if e := challenges.ConsumeChallenge(c, "missing"); !errors.Is(e, identity.ErrInvalidCredentials) {
+			t.Fatal("consumed missing challenge", e)
+		}
+		writeRec(c, "session", "s-alice", map[string]any{"Subject": "alice", "Session": "missing"})
 		writeRec(c, "grant", "g-alice", g.Grant{ID: "g-alice", Subject: "alice", ClientID: "app1", Scopes: "openid"})
 		writeRec(c, "grant", "g-bob", g.Grant{ID: "g-bob", Subject: "bob", ClientID: "app1", Scopes: "openid"})
 		writeRec(c, "consent", "c-alice", map[string]any{"Client": "app1", "Subject": "alice", "Scopes": "openid", "Revoked": false})
@@ -74,6 +114,29 @@ func TestRevokeSubjectGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	failure := errors.New("session store unavailable")
+	cfg.Identity = failedSession{n.identity, failure}
+	broken := must(op.New(ctx, cfg))
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		if count, e := broken.RevokeSubjectGrants(c, "alice", "fail"); count != 0 || !errors.Is(e, failure) {
+			t.Fatalf("partial result: %d %v", count, e)
+		}
+		return nil
+	}); !errors.Is(err, failure) {
+		t.Fatalf("expected rollback: %v", err)
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		raw, v, e := dbStore.Read(c, "session", "s-alice")
+		if e != nil || v != 1 {
+			t.Fatalf("rollback left session at revision %d: %v", v, e)
+		}
+		if e := dbStore.Write(c, "session", "s-alice", v+1, raw); e == nil {
+			t.Fatal("accepted stale session revision")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var revoked int
 	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
 		r, err := srv.RevokeSubjectGrants(c, "alice", "scim.deprovision")
@@ -82,8 +145,23 @@ func TestRevokeSubjectGrants(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RevokeSubjectGrants: %v", err)
 	}
-	if revoked != 2 {
-		t.Fatalf("revoked = %d, want 2 (grant + consent)", revoked)
+	if revoked != 3 {
+		t.Fatalf("revoked = %d, want 3 (grant + consent + missing session)", revoked)
+	}
+	retries := make(chan error, 6)
+	for range cap(retries) {
+		go func() {
+			n, err := srv.RevokeSubjectGrants(ctx, "alice", "repeat")
+			if n != 0 {
+				err = errors.New("double revocation")
+			}
+			retries <- err
+		}()
+	}
+	for range cap(retries) {
+		if err := <-retries; err != nil {
+			t.Fatal(err)
+		}
 	}
 	n2, err := srv.RevokeSubjectGrants(ctx, "alice", "repeat")
 	if err != nil || n2 != 0 {

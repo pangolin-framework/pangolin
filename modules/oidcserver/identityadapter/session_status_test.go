@@ -36,6 +36,16 @@ func TestSessionStatusDoesNotExtendIdleDeadline(t *testing.T) {
 		t.Fatal(e)
 	}
 	adapter := identityadapter.New(s, cfg)
+	invalidLogin := op.LoginRequest{TenantID: "a", Identifier: "reader", Password: "wrong"}
+	if _, e := adapter.Login(ctx, invalidLogin); !errors.Is(e, identity.ErrInvalidCredentials) {
+		t.Fatal(e)
+	}
+	if _, _, e := adapter.BeginLogin(ctx, invalidLogin); !errors.Is(e, identity.ErrInvalidCredentials) {
+		t.Fatal(e)
+	}
+	if _, e := adapter.CompleteLogin(ctx, op.FactorRequest{TenantID: "a", Challenge: "missing", Code: "000000"}); e == nil {
+		t.Fatal("missing MFA challenge")
+	}
 	if _, err := adapter.VerifySession(ctx, "invalid"); err == nil {
 		t.Fatal("invalid cookie")
 	}
@@ -113,6 +123,13 @@ func TestWebAuthnACRBoundToVerifiedSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var empty identityadapter.WebAuthnACR
+	if len(empty.SupportedACRs("tenant")) != 0 {
+		t.Fatal("ACR without provider")
+	}
+	if got, e := empty.ResolveACR(ctx, op.ACRRequest{Tenant: "tenant", Subject: acc.ID, MFAVerified: true}); got != "" || e != nil {
+		t.Fatal(got, e)
+	}
 	adapter := identityadapter.WebAuthnACR{Provider: webauthn.NewACRProvider(wa)}
 	if got := adapter.SupportedACRs("tenant"); len(got) != 1 || got[0] != webauthn.ACRLevelAAL3 {
 		t.Fatal(got)
@@ -138,7 +155,7 @@ func TestWebAuthnACRBoundToVerifiedSession(t *testing.T) {
 	}
 }
 
-func TestRevokeSessionIgnoresNotFound(t *testing.T) {
+func TestRevokeSessionReturnsNotFound(t *testing.T) {
 	ctx := t.Context()
 	ks, err := keyring.NewMemoryStore()
 	if err != nil {
@@ -154,7 +171,10 @@ func TestRevokeSessionIgnoresNotFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := identityadapter.New(ids, cfg)
-	if err := adapter.RevokeSession(ctx, "t-1", "acc-1", "does-not-exist"); err != nil {
-		t.Fatalf("expected nil on missing session, got %v", err)
+	if err := adapter.RevokeSession(ctx, "t-1", "acc-1", "does-not-exist"); !errors.Is(err, identity.ErrNotFound) || !adapter.IsSessionNotFound(err) {
+		t.Fatalf("expected missing session, got %v", err)
+	}
+	if adapter.IsSessionNotFound(errors.Join(identity.ErrNotFound, context.Canceled)) {
+		t.Fatal("suppressed independent failure")
 	}
 }
