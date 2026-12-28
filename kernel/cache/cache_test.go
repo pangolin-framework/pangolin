@@ -55,9 +55,73 @@ func (e errStore) Load(context.Context, kcache.Key, time.Duration, func(context.
 }
 
 func TestKeyValidationAndCollisionFreedom(t *testing.T) {
-	// Reserved host partition rejected by NewKey.
-	if _, err := kcache.NewKey("ns", "host", "k", "id"); !errors.Is(err, kcache.ErrInvalid) {
-		t.Fatalf("expected ErrInvalid for partition=host, got %v", err)
+	// Tenant partition "host" (tenancy.DefaultHostTenantID) is valid and stays
+	// completely disjoint from HostKey in struct equality, encoding, Memory, and Memo.
+	tkHost, err := kcache.NewKey("ns", "host", "k", "id")
+	if err != nil {
+		t.Fatalf("NewKey with partition=host failed: %v", err)
+	}
+	hkSame, err := kcache.HostKey("ns", "k", "id")
+	if err != nil {
+		t.Fatalf("HostKey failed: %v", err)
+	}
+	if tkHost == hkSame {
+		t.Fatalf("tenant key with partition=host must not equal HostKey: %+v", tkHost)
+	}
+	if encT, err := kcache.Encode("pg", tkHost); err != nil || encT != "pg:ns:t:host:k:id" {
+		t.Fatalf("Encode(tkHost) = (%q, %v), want pg:ns:t:host:k:id", encT, err)
+	}
+	if encH, err := kcache.Encode("pg", hkSame); err != nil || encH != "pg:ns:h:k:id" {
+		t.Fatalf("Encode(hkSame) = (%q, %v), want pg:ns:h:k:id", encH, err)
+	}
+	// Direct struct literal cannot forge a host-global key.
+	litHost := kcache.Key{Namespace: "ns", Partition: "host", Kind: "k", ID: "id"}
+	if encLit, err := kcache.Encode("pg", litHost); err != nil || encLit != "pg:ns:t:host:k:id" {
+		t.Fatalf("struct literal with Partition=host must encode as tenant key, got (%q, %v)", encLit, err)
+	}
+	hostMem, err := kcache.NewMemory(8, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostCtx := kcache.WithRequestMemo(t.Context())
+	if err := hostMem.Set(hostCtx, tkHost, []byte("tenant-host"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostMem.Set(hostCtx, hkSame, []byte("global-host"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := hostMem.Get(hostCtx, tkHost); err != nil || !hit || string(got) != "tenant-host" {
+		t.Fatalf("Memory.Get(tkHost) = (%q, %v, %v)", got, hit, err)
+	}
+	if got, hit, err := hostMem.Get(hostCtx, hkSame); err != nil || !hit || string(got) != "global-host" {
+		t.Fatalf("Memory.Get(hkSame) = (%q, %v, %v)", got, hit, err)
+	}
+	if many, err := hostMem.GetMany(hostCtx, []kcache.Key{tkHost, hkSame}); err != nil || string(many[tkHost]) != "tenant-host" || string(many[hkSame]) != "global-host" {
+		t.Fatalf("Memory.GetMany(tkHost, hkSame) = (%+v, %v)", many, err)
+	}
+	if err := hostMem.Delete(hostCtx, tkHost); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := hostMem.Get(hostCtx, tkHost); err != nil || hit {
+		t.Fatalf("tkHost should be deleted: hit=%v err=%v", hit, err)
+	}
+	if got, hit, err := hostMem.Get(hostCtx, hkSame); err != nil || !hit || string(got) != "global-host" {
+		t.Fatalf("deleting tkHost must not affect hkSame: (%q, %v, %v)", got, hit, err)
+	}
+	kcache.MemoSet(hostCtx, tkHost, "memo-tenant")
+	kcache.MemoSet(hostCtx, hkSame, "memo-global")
+	if v, ok := kcache.MemoGet[string](hostCtx, tkHost); !ok || v != "memo-tenant" {
+		t.Fatalf("MemoGet(tkHost) = (%q, %v)", v, ok)
+	}
+	if v, ok := kcache.MemoGet[string](hostCtx, hkSame); !ok || v != "memo-global" {
+		t.Fatalf("MemoGet(hkSame) = (%q, %v)", v, ok)
+	}
+	kcache.MemoDelete(hostCtx, tkHost)
+	if _, ok := kcache.MemoGet[string](hostCtx, tkHost); ok {
+		t.Fatal("tkHost memo entry should be deleted")
+	}
+	if v, ok := kcache.MemoGet[string](hostCtx, hkSame); !ok || v != "memo-global" {
+		t.Fatalf("deleting tkHost memo must not affect hkSame memo: (%q, %v)", v, ok)
 	}
 	// Wildcard, control char, whitespace, empty rejected.
 	for _, bad := range []string{"", " a", "a ", "a*b", "a\x00b", "a\nb", "a\x7fb"} {
@@ -927,6 +991,7 @@ func TestTypedNopOptionsAndMemo(t *testing.T) {
 func FuzzKeyEncodeAndMemoryStore(f *testing.F) {
 	f.Add("pg", "identity", "tenant-1", "acc", "user/1:2", "val")
 	f.Add("", "scope", "tenant:a/b", "ver", "org%2F1", "")
+	f.Add("pg", "platform_cache", "host", "m", "k/1", "v")
 	f.Fuzz(func(t *testing.T, prefix, ns, partition, kind, id, payload string) {
 		k, err := kcache.NewKey(ns, partition, kind, id)
 		if err != nil {

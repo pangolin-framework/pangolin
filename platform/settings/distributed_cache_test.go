@@ -11,7 +11,9 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/platform/settings"
+	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/tenancy"
 )
 
 type spySettingsProvider struct {
@@ -114,5 +116,87 @@ func TestDistributedSettingsCacheZeroDBReadAndConfigDigest(t *testing.T) {
 	r5, err := svc.Resolve(ctx, "site.name")
 	if err != nil || string(r5.Value) != `"beta"` {
 		t.Fatalf("delete did not invalidate distributed cache: %s %v", r5.Value, err)
+	}
+}
+
+type singleTenantTestVerifier struct{ tenant string }
+
+func (singleTenantTestVerifier) Kind() string { return "test" }
+func (v singleTenantTestVerifier) Verify(context.Context, identity.Credential) (identity.Result, error) {
+	return identity.Result{
+		Status:    identity.StatusAuthenticated,
+		Principal: scope.PrincipalRef{Kind: "user", ID: "alice"},
+		Tenant:    v.tenant,
+		Method:    "test",
+	}, nil
+}
+
+func TestDefaultSingleTenantScopedAndDistributedCache(t *testing.T) {
+	for _, tenant := range []string{"acme", tenancy.DefaultHostTenantID} {
+		t.Run(tenant, func(t *testing.T) {
+			single, err := tenancy.NewSingleTenant(tenancy.SingleTenantOptions{
+				TenantID:   tenant,
+				Identity:   identity.Identity,
+				Permission: func(context.Context, scope.ScopeBinding, string) error { return nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pipeline, err := identity.NewPipeline(singleTenantTestVerifier{tenant})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, err := pipeline.AuthenticateCredential(t.Context(), identity.Credential{Kind: "test", Value: "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, err = single.ResolveAndBind(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			memory, err := kcache.NewMemory(100, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scoped, err := cache.NewScoped(memory, "app", "1")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := scoped.Set(ctx, cache.Resource{Module: "m", Kind: "k", ID: "1"}, []byte("v"), time.Minute); err != nil {
+				t.Fatalf("Scoped.Set: %v", err)
+			}
+
+			svc, err := settings.NewWithOptions(settings.NewMemoryProvider(nil), scoped, nil, time.Minute,
+				settings.WithDefinitions(settings.Definition{Key: "limit", Default: json.RawMessage(`1`), Inherit: true}),
+				settings.WithDistributedCache(memory, settings.WithDistributedCacheTTL(time.Minute)),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := svc.Update(ctx, allowSettingsAuthz{}, "limit", json.RawMessage(`2`))
+			if err != nil {
+				got, rerr := svc.Resolve(ctx, "limit")
+				t.Fatalf("settings.Update: version %d, error %v; value is now %s (%v)", version, err, got.Value, rerr)
+			}
+			got, err := svc.Resolve(ctx, "limit")
+			if err != nil || string(got.Value) != "2" {
+				t.Fatalf("settings.Resolve after Update = (%s, %v)", got.Value, err)
+			}
+			if _, err := svc.UpdateLayer(ctx, allowSettingsAuthz{}, settings.LayerTenant, "limit", json.RawMessage(`3`)); err != nil {
+				t.Fatalf("settings.UpdateLayer: %v", err)
+			}
+			got, err = svc.Resolve(ctx, "limit")
+			if err != nil || string(got.Value) != "3" {
+				t.Fatalf("settings.Resolve after UpdateLayer = (%s, %v)", got.Value, err)
+			}
+			if _, err := svc.Delete(ctx, allowSettingsAuthz{}, "limit"); err != nil {
+				t.Fatalf("settings.Delete: %v", err)
+			}
+			got, err = svc.Resolve(ctx, "limit")
+			if err != nil || string(got.Value) != "1" {
+				t.Fatalf("settings.Resolve after Delete = (%s, %v)", got.Value, err)
+			}
+		})
 	}
 }

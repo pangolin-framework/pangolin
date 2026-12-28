@@ -259,3 +259,56 @@ func TestScopedZeroWriteMissLongTTLAndBoundedKey(t *testing.T) {
 		t.Fatalf("custom floor hit failed: hit=%v val=%q err=%v", hit, got, err)
 	}
 }
+
+func TestScopedDefaultHostTenantDisjointFromHostResource(t *testing.T) {
+	mem, err := kcache.NewMemory(64, clock.NewSentinelFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := pcache.NewScoped(mem, "app", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostTenantCtx := scopedCtxFor(t, "host", "alice", "r1")
+	rTenant := pcache.Resource{Module: "m", Kind: "k", ID: "1"}
+	rPriv := pcache.Resource{Module: "m", Kind: "k", ID: "1", Private: true}
+	rHost := pcache.HostResource("m", "k", "1")
+
+	if err := sc.Set(hostTenantCtx, rTenant, []byte("tenant-pub"), time.Minute); err != nil {
+		t.Fatalf("Scoped.Set tenant=host: %v", err)
+	}
+	if err := sc.Set(hostTenantCtx, rPriv, []byte("tenant-priv"), time.Minute); err != nil {
+		t.Fatalf("Scoped.Set private tenant=host: %v", err)
+	}
+	if err := sc.Set(hostTenantCtx, rHost, []byte("host-global"), time.Minute); err != nil {
+		t.Fatalf("Scoped.Set HostResource: %v", err)
+	}
+	if got, hit, err := sc.Get(hostTenantCtx, rTenant); err != nil || !hit || string(got) != "tenant-pub" {
+		t.Fatalf("Get tenant=host pub = (%q, %v, %v)", got, hit, err)
+	}
+	if got, hit, err := sc.Get(hostTenantCtx, rPriv); err != nil || !hit || string(got) != "tenant-priv" {
+		t.Fatalf("Get tenant=host priv = (%q, %v, %v)", got, hit, err)
+	}
+	if got, hit, err := sc.Get(hostTenantCtx, rHost); err != nil || !hit || string(got) != "host-global" {
+		t.Fatalf("Get HostResource = (%q, %v, %v)", got, hit, err)
+	}
+	many, err := sc.GetMany(hostTenantCtx, []pcache.Resource{rTenant, rPriv, rHost})
+	if err != nil || string(many[rTenant]) != "tenant-pub" || string(many[rPriv]) != "tenant-priv" || string(many[rHost]) != "host-global" {
+		t.Fatalf("GetMany tenant=host = (%+v, %v)", many, err)
+	}
+	if err := sc.Delete(hostTenantCtx, rTenant); err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := sc.Get(hostTenantCtx, rHost); err != nil || !hit || string(got) != "host-global" {
+		t.Fatalf("deleting tenant=host resource must not evict HostResource: (%q, %v, %v)", got, hit, err)
+	}
+	if err := sc.Delete(hostTenantCtx, rPriv); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.SetMany(hostTenantCtx, []pcache.Item{{Resource: rTenant, Value: []byte("batch-v")}}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sc.Load(hostTenantCtx, rPriv, time.Minute, func(context.Context) ([]byte, error) { return []byte("loaded-priv"), nil }); err != nil || string(got) != "loaded-priv" {
+		t.Fatalf("Load private tenant=host = (%q, %v)", got, err)
+	}
+}
