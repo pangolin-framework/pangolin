@@ -69,18 +69,32 @@ func (r *ActivityRegistry) getCompensate(name string) (ActivityFunc, bool) {
 	return fn, ok
 }
 
+// BranchCase maps a compiled boolean condition expression to a target step.
+type BranchCase struct {
+	Condition string `json:"condition"`
+	NextStep  string `json:"next_step"`
+}
+
+// ConditionEvaluator compiles declarative branch expressions (for example via
+// the independent modules/workflow/cel bridge) into deterministic predicates.
+type ConditionEvaluator interface {
+	CompileCondition(expr string) (func(context.Context, *StepContext) (bool, error), error)
+}
+
 // StepSpec describes one declarative node in a runtime-published workflow definition.
 type StepSpec struct {
-	Name           string `json:"name"`
-	Kind           string `json:"kind"` // "task", "wait_event", "wait_until"
-	Activity       string `json:"activity,omitempty"`
-	Compensate     string `json:"compensate,omitempty"`
-	EventName      string `json:"event_name,omitempty"`
-	EventKeyField  string `json:"event_key_field,omitempty"`
-	TimeoutSeconds int64  `json:"timeout_seconds,omitempty"`
-	OnTimeoutStep  string `json:"on_timeout_step,omitempty"`
-	DelaySeconds   int64  `json:"delay_seconds,omitempty"`
-	NextStep       string `json:"next_step,omitempty"`
+	Name            string       `json:"name"`
+	Kind            string       `json:"kind"` // "task", "branch", "wait_event", "wait_until"
+	Activity        string       `json:"activity,omitempty"`
+	Compensate      string       `json:"compensate,omitempty"`
+	EventName       string       `json:"event_name,omitempty"`
+	EventKeyField   string       `json:"event_key_field,omitempty"`
+	TimeoutSeconds  int64        `json:"timeout_seconds,omitempty"`
+	OnTimeoutStep   string       `json:"on_timeout_step,omitempty"`
+	DelaySeconds    int64        `json:"delay_seconds,omitempty"`
+	NextStep        string       `json:"next_step,omitempty"`
+	Cases           []BranchCase `json:"cases,omitempty"`
+	DefaultNextStep string       `json:"default_next_step,omitempty"`
 }
 
 // DefinitionSpec is a versioned JSON-serializable workflow graph.
@@ -101,6 +115,12 @@ type DefinitionStore interface {
 // CompileDefinitionSpec validates registered activities, reachability (no orphan
 // nodes), and absence of synchronous cycles containing no Wait* pause node.
 func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definition, error) {
+	return CompileDefinitionSpecWithConditions(spec, reg, nil)
+}
+
+// CompileDefinitionSpecWithConditions compiles spec while enabling declarative
+// "branch" nodes evaluated via condEval (e.g. modules/workflow/cel).
+func CompileDefinitionSpecWithConditions(spec DefinitionSpec, reg *ActivityRegistry, condEval ConditionEvaluator) (*Definition, error) {
 	if reg == nil || strings.TrimSpace(spec.Name) == "" || len(spec.Steps) == 0 || spec.Version < 0 {
 		return nil, ErrInvalid
 	}
@@ -123,7 +143,13 @@ func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definit
 		return nil, fmt.Errorf("%w: first step %q missing", ErrInvalid, first)
 	}
 
-	// Validate edges and registered activities.
+	type compiledCase struct {
+		pred func(context.Context, *StepContext) (bool, error)
+		next string
+	}
+	compiledBranches := map[string][]compiledCase{}
+
+	// Validate edges, registered activities, and branch conditions.
 	for _, st := range spec.Steps {
 		if st.NextStep != "" {
 			if _, ok := byName[st.NextStep]; !ok {
@@ -145,6 +171,35 @@ func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definit
 					return nil, fmt.Errorf("%w: unregistered compensate %q", ErrInvalid, st.Compensate)
 				}
 			}
+		case "branch":
+			if condEval == nil {
+				return nil, fmt.Errorf("%w: branch step %q requires a ConditionEvaluator", ErrInvalid, st.Name)
+			}
+			if len(st.Cases) == 0 {
+				return nil, fmt.Errorf("%w: branch step %q requires at least one case", ErrInvalid, st.Name)
+			}
+			if st.DefaultNextStep != "" {
+				if _, ok := byName[st.DefaultNextStep]; !ok {
+					return nil, fmt.Errorf("%w: branch %q points to unknown default_next_step %q", ErrInvalid, st.Name, st.DefaultNextStep)
+				}
+			}
+			cases := make([]compiledCase, 0, len(st.Cases))
+			for i, bc := range st.Cases {
+				if bc.NextStep != "" {
+					if _, ok := byName[bc.NextStep]; !ok {
+						return nil, fmt.Errorf("%w: branch %q case %d points to unknown next_step %q", ErrInvalid, st.Name, i, bc.NextStep)
+					}
+				}
+				pred, err := condEval.CompileCondition(bc.Condition)
+				if err != nil {
+					return nil, fmt.Errorf("%w: branch %q case %d condition invalid: %w", ErrInvalid, st.Name, i, err)
+				}
+				if pred == nil {
+					return nil, fmt.Errorf("%w: branch %q case %d compiled nil predicate", ErrInvalid, st.Name, i)
+				}
+				cases = append(cases, compiledCase{pred: pred, next: bc.NextStep})
+			}
+			compiledBranches[st.Name] = cases
 		case "wait_event":
 			if strings.TrimSpace(st.EventName) == "" {
 				return nil, fmt.Errorf("%w: wait_event %q missing event_name", ErrInvalid, st.Name)
@@ -169,13 +224,19 @@ func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definit
 		st := byName[name]
 		mark(st.NextStep)
 		mark(st.OnTimeoutStep)
+		if st.Kind == "branch" {
+			for _, bc := range st.Cases {
+				mark(bc.NextStep)
+			}
+			mark(st.DefaultNextStep)
+		}
 	}
 	mark(first)
 	if len(reachable) != len(byName) {
 		return nil, fmt.Errorf("%w: workflow contains unreachable orphan step", ErrInvalid)
 	}
 
-	// Reject synchronous cycles containing NO Wait* pause step.
+	// Reject synchronous cycles containing NO Wait* pause step (including through branch nodes).
 	state := map[string]int{} // 0=unvisited, 1=visiting, 2=done
 	var hasSyncCycle func(string) bool
 	hasSyncCycle = func(name string) bool {
@@ -193,14 +254,23 @@ func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definit
 			return false
 		}
 		state[name] = 1
-		if hasSyncCycle(st.NextStep) {
+		if st.Kind == "branch" {
+			for _, bc := range st.Cases {
+				if hasSyncCycle(bc.NextStep) {
+					return true
+				}
+			}
+			if hasSyncCycle(st.DefaultNextStep) {
+				return true
+			}
+		} else if hasSyncCycle(st.NextStep) {
 			return true
 		}
 		state[name] = 2
 		return false
 	}
 	for _, st := range spec.Steps {
-		if st.Kind == "task" && hasSyncCycle(st.Name) {
+		if (st.Kind == "task" || st.Kind == "branch") && hasSyncCycle(st.Name) {
 			return nil, fmt.Errorf("%w: synchronous cycle detected involving %q", ErrInvalid, st.Name)
 		}
 	}
@@ -217,6 +287,27 @@ func CompileDefinitionSpec(spec DefinitionSpec, reg *ActivityRegistry) (*Definit
 			sd := &stepDef{name: stCopy.Name, kind: kindTask, taskFn: fn, nextStep: stCopy.NextStep}
 			if stCopy.Compensate != "" {
 				sd.compensate, _ = reg.getCompensate(stCopy.Compensate)
+			}
+			def.steps[stCopy.Name] = sd
+			def.order = append(def.order, stCopy.Name)
+		case "branch":
+			cases := compiledBranches[stCopy.Name]
+			defNext := stCopy.DefaultNextStep
+			sd := &stepDef{
+				name: stCopy.Name,
+				kind: kindBranch,
+				branchFn: func(ctx context.Context, sc *StepContext) (string, error) {
+					for _, bc := range cases {
+						ok, err := bc.pred(ctx, sc)
+						if err != nil {
+							return "", err
+						}
+						if ok {
+							return bc.next, nil
+						}
+					}
+					return defNext, nil
+				},
 			}
 			def.steps[stCopy.Name] = sd
 			def.order = append(def.order, stCopy.Name)

@@ -208,6 +208,131 @@ func (w *WhereBuilder) Like(column string, pattern string) *WhereBuilder {
 	return w.compare(column, "LIKE", pattern)
 }
 
+// LikeEscape adds "<column> LIKE <ph> ESCAPE '<esc>'" with dialect-safe escape
+// literal formatting (MySQL doubles backslash inside string literals).
+func (w *WhereBuilder) LikeEscape(column, pattern, escape string) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	if len(escape) != 1 || escape == "'" || escape == "\x00" {
+		w.err = fmt.Errorf("%w: LIKE escape must be a single safe character", ErrInvalidQuerySpec)
+		return w
+	}
+	colSQL, err := w.col(column)
+	if err != nil {
+		w.err = err
+		return w
+	}
+	escSQL := escape
+	if escape == `\` && w.dialect.Engine == EngineMySQL {
+		escSQL = `\\`
+	}
+	ph := w.nextPlaceholder()
+	w.clauses = append(w.clauses, colSQL+" LIKE "+ph+" ESCAPE '"+escSQL+"'")
+	w.args = append(w.args, pattern)
+	return w
+}
+
+// subBuilder creates a child WhereBuilder sharing the current argument offset
+// so placeholder indices remain strictly contiguous across nested groups.
+func (w *WhereBuilder) subBuilder() *WhereBuilder {
+	sub := &WhereBuilder{
+		dialect: w.dialect,
+		alias:   w.alias,
+	}
+	if len(w.args) > 0 {
+		sub.args = make([]any, len(w.args))
+	}
+	return sub
+}
+
+func (w *WhereBuilder) absorbSub(sub *WhereBuilder) (string, bool) {
+	if sub.err != nil {
+		w.err = sub.err
+		return "", false
+	}
+	if len(sub.clauses) == 0 {
+		return "", false
+	}
+	offset := len(w.args)
+	w.args = append(w.args, sub.args[offset:]...)
+	return strings.Join(sub.clauses, " AND "), true
+}
+
+// And groups predicates added by fn in parentheses. Empty groups are ignored.
+func (w *WhereBuilder) And(fn func(*WhereBuilder)) *WhereBuilder {
+	if w.err != nil || fn == nil {
+		return w
+	}
+	sub := w.subBuilder()
+	fn(sub)
+	clause, ok := w.absorbSub(sub)
+	if ok {
+		w.clauses = append(w.clauses, "("+clause+")")
+	}
+	return w
+}
+
+// Or joins non-empty branches in parenthesized disjunction so outer Owner,
+// Tenant, and SoftDelete AND predicates can never be bypassed by precedence.
+func (w *WhereBuilder) Or(fns ...func(*WhereBuilder)) *WhereBuilder {
+	if w.err != nil || len(fns) == 0 {
+		return w
+	}
+	parts := make([]string, 0, len(fns))
+	for _, fn := range fns {
+		if fn == nil {
+			continue
+		}
+		sub := w.subBuilder()
+		fn(sub)
+		clause, ok := w.absorbSub(sub)
+		if w.err != nil {
+			return w
+		}
+		if ok {
+			parts = append(parts, "("+clause+")")
+		}
+	}
+	if len(parts) == 0 {
+		return w
+	}
+	w.clauses = append(w.clauses, "("+strings.Join(parts, " OR ")+")")
+	return w
+}
+
+// Not negates predicates added by fn in parentheses. Empty groups are ignored.
+func (w *WhereBuilder) Not(fn func(*WhereBuilder)) *WhereBuilder {
+	if w.err != nil || fn == nil {
+		return w
+	}
+	sub := w.subBuilder()
+	fn(sub)
+	clause, ok := w.absorbSub(sub)
+	if ok {
+		w.clauses = append(w.clauses, "NOT ("+clause+")")
+	}
+	return w
+}
+
+// AlwaysFalse appends "1 = 0".
+func (w *WhereBuilder) AlwaysFalse() *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	w.clauses = append(w.clauses, "1 = 0")
+	return w
+}
+
+// AlwaysTrue appends "1 = 1".
+func (w *WhereBuilder) AlwaysTrue() *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	w.clauses = append(w.clauses, "1 = 1")
+	return w
+}
+
 // In adds "<column> IN ($1, $2, ...)". An empty values slice adds "1 = 0" so
 // empty IN lists never fail with invalid SQL or accidentally match all rows.
 func (w *WhereBuilder) In(column string, values ...any) *WhereBuilder {

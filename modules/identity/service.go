@@ -57,9 +57,9 @@ type Config struct {
 	Settings TenantSettingsResolver
 	// Permissions optionally overrides the default permission codes checked by
 	// admin methods. Zero-value fields fall back to package defaults.
-	Permissions        *PermissionCodes
-	PasswordParams     PasswordParams
-	Clock              clock.Clock
+	Permissions    *PermissionCodes
+	PasswordParams PasswordParams
+	Clock          clock.Clock
 	// Cache optionally injects a shared kernel/cache.Store for redacted
 	// Account/Session authentication snapshots (default Nop).
 	Cache kcache.Store
@@ -1418,6 +1418,89 @@ func (s *Service) IssueTokensForExternalLogin(ctx context.Context, tenantID, acc
 		return AuthTokens{}, ErrAccountSuspended
 	}
 	return s.issueSessionAndTokens(ctx, acc, []string{"oidc:" + provider}, false, clientIP, userAgent)
+}
+
+// IssueTokensForPasskeyLogin mints an atomic session, refresh token family, and
+// short-lived access JWT for an active account authenticated via WebAuthn/Passkey.
+func (s *Service) IssueTokensForPasskeyLogin(ctx context.Context, tenantID, accountID string, amr []string, mfaVerified bool, clientIP, userAgent string) (AuthTokens, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return AuthTokens{}, ErrInvalid
+	}
+	acc, err := s.cfg.Store.GetAccount(ctx, strings.TrimSpace(tenantID), strings.TrimSpace(accountID))
+	if err != nil {
+		return AuthTokens{}, err
+	}
+	switch acc.State {
+	case StatePending:
+		return AuthTokens{}, ErrAccountPending
+	case StateSuspended, StateRejected:
+		return AuthTokens{}, ErrAccountSuspended
+	}
+	if len(amr) == 0 {
+		amr = []string{secid.MethodWebAuthn}
+	}
+	return s.issueSessionAndTokens(ctx, acc, append([]string(nil), amr...), mfaVerified, clientIP, userAgent)
+}
+
+// SuspendAccountSystem is the privileged internal entry point (used by trusted
+// provisioning modules such as modules/scim that enforce their own permission)
+// that suspends an account, bumps Revision to invalidate access JWTs, and
+// revokes all active sessions and refresh tokens inside the caller's UOW.
+// Calling it on an already-suspended account idempotently ensures revocation.
+func (s *Service) SuspendAccountSystem(ctx context.Context, tenantID, accountID, reason string) (Account, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return Account{}, ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	if err != nil {
+		return Account{}, err
+	}
+	updated := acc
+	if acc.State != StateSuspended {
+		updated, err = s.cfg.Store.UpdateAccountState(ctx, tenantID, accountID, StateSuspended, acc.Revision, s.now())
+		if err != nil {
+			return Account{}, err
+		}
+		s.invalidateAccount(ctx, tenantID, accountID)
+	}
+	if err := s.cfg.Store.RevokeAllAccountSessions(ctx, tenantID, accountID); err != nil {
+		return Account{}, err
+	}
+	s.invalidateAccountSessions(ctx, tenantID, accountID)
+	if err := s.cfg.Store.RevokeAccountRefreshTokens(ctx, tenantID, accountID, ""); err != nil {
+		return Account{}, err
+	}
+	s.recordEvent(ctx, tenantID, accountID, "account.suspended", "", reason)
+	if s.cfg.OnSessionRevoked != nil {
+		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
+	}
+	return updated, nil
+}
+
+// ActivateAccountSystem is the privileged internal counterpart to
+// SuspendAccountSystem for trusted provisioning modules such as modules/scim.
+func (s *Service) ActivateAccountSystem(ctx context.Context, tenantID, accountID string) (Account, error) {
+	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return Account{}, ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	acc, err := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	if err != nil {
+		return Account{}, err
+	}
+	if acc.State == StateActive {
+		return acc, nil
+	}
+	updated, err := s.cfg.Store.UpdateAccountState(ctx, tenantID, accountID, StateActive, acc.Revision, s.now())
+	if err != nil {
+		return Account{}, err
+	}
+	s.invalidateAccount(ctx, tenantID, accountID)
+	s.recordEvent(ctx, tenantID, accountID, "account.activated", "", "system")
+	return updated, nil
 }
 
 func (s *Service) totpAAD(acc Account) []byte {

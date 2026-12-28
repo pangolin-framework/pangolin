@@ -1,0 +1,5 @@
+# modules/decisions/stateful
+
+Cross-time stateful condition engine built on `modules/decisions`, `platform/lock`, `persistence/uow`, `events/local`, and `events/outbox`.
+
+Supports all 8 rule types: state-based, event-based, duration (`for`), absence (`absentFor`), sliding/fixed window count, group correlation (`groupBy` + `minSubjects`), clear hysteresis (`clear` / `clearFor`), and composites. Uses two-stage partition-locked recomputation (`subj -> grp` lock order, `SELECT COUNT(*)` from DB — zero `+=1/-1` drift) and preserves state on `Undetermined` or out-of-order `EventTime` inputs. Provides pure in-memory `Simulate(...)`.

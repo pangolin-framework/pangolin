@@ -72,7 +72,12 @@
         "security/scope:FuzzScopeAncestryChain",
         "security/pii:FuzzPIICodecAndBlindIndex",
         "kernel/cache:FuzzKeyEncodeAndMemoryStore",
-        "security/policy:FuzzCachedGrantStoreMatchesInner"
+        "security/policy:FuzzCachedGrantStoreMatchesInner",
+        "modules/decisions:FuzzRedactionAndDottedName",
+        "modules/decisions/cel:FuzzCELParseTypeCheckEvalAndSQL",
+        "modules/decisions/cel:FuzzDMNTableUnaryTestAndAnalysis",
+        "modules/identity/webauthn:FuzzCBORCOSEAndAuthData",
+        "modules/scim:FuzzSCIMFilterAndPatchDecode"
       ]
     },
     "T3_adversarial_security": {
@@ -129,7 +134,13 @@
         "persistence/uow:TestInWriteTransactionReadOnlyChildInsideRWRoot",
         "tenancy:TestCachedAuthorityReadWriteAdmitBypassesRequestMemo",
         "platform/cache:TestScopedZeroWriteMissLongTTLAndBoundedKey",
-        "modules/organization:TestOrganizationReadWriteAdmitBypassesRequestMemo"
+        "modules/organization:TestOrganizationReadWriteAdmitBypassesRequestMemo",
+        "modules/decisions:TestDecisionsThreeStateConfidenceResolutionAndRedaction",
+        "modules/decisions/cel:TestCELSecurityCostBudgetReDoSAndSQLInjectionBlocked",
+        "modules/decisions/ai:TestAIDecisionRejectsFloatingModelAndBatchesQuestions",
+        "modules/decisions/stateful:TestStatefulUndeterminedPreservesStateAndEventTimeOutOfOrder",
+        "modules/identity/webauthn:TestWebAuthnCloneDetectionReplayOriginAndLastFactor",
+        "modules/scim:TestSCIMImmediateDeprovisionRevokesAllAndFilterAllowlist"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -171,7 +182,12 @@
         "modules/organization:TestOrganizationParentSuspendSeqlockCrossTenantAndAdmitOptIn",
         "modules/identity:TestIdentitySlowReaderBarrierMaybeTouchAndLegacyRevision",
         "modules/apikey:TestAPIKeySlowReaderBarrierAndConcurrentRotateRevoke",
-        "modules/tenantmanagement:TestTenantManagementSlowReaderBarrierDSNCiphertextAndLifecycleSync"
+        "modules/tenantmanagement:TestTenantManagementSlowReaderBarrierDSNCiphertextAndLifecycleSync",
+        "modules/decisions/database:TestDecisionLogSQLiteRollbackPreservesLogWithoutDeadlock",
+        "modules/decisions/cel:TestDecisionGraphParallelEvalAndCycleGuards",
+        "modules/decisions/stateful:TestStatefulGroupLockRecomputeConcurrentNoDrift",
+        "modules/identity/webauthn:TestWebAuthnConcurrentChallengeConsumeAndSignCountRace",
+        "modules/scim:TestSCIMConcurrentDeprovisionAndRoleSyncIsolation"
       ]
     },
     "T5_real_3db_portability": {
@@ -203,7 +219,8 @@
         "tools/archguard:TestArchguardDetectsViolationsAndHonorsEscapeHatches",
         "tools/archguard:TestArchguardV051AuditRegressions",
         "tools/archguard:TestArchguardClockDisciplineAdversarialBypasses",
-        "tools/archguard:TestArchguardEnforcesAIModuleIsolation"
+        "tools/archguard:TestArchguardEnforcesAIModuleIsolation",
+        "tools/archguard:TestArchguardEnforcesV012ModuleIsolation"
       ]
     },
     "T7_benchmark_and_resource_leak": {
@@ -223,7 +240,12 @@
         "modules/objectversioning",
         "modules/aitools",
         "modules/aiworkspace",
-        "kernel/cache"
+        "kernel/cache",
+        "modules/decisions",
+        "modules/decisions/cel",
+        "modules/decisions/stateful",
+        "modules/identity/webauthn",
+        "modules/scim"
       ]
     }
   }

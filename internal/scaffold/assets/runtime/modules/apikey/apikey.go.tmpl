@@ -155,25 +155,25 @@ type PermissionCodes struct {
 // APIKey stores non-secret API Key metadata and secret hashes. Plaintext key
 // material is returned ONCE on Create or Rotate and is never stored.
 type APIKey struct {
-	ID               string             `json:"id"`
-	Scope            scope.ScopeRef     `json:"scope"`
-	Name             string             `json:"name"`
-	Prefix           string             `json:"prefix"`
-	SecretHash       string             `json:"-"`
-	PrevSecretHash   string             `json:"-"`
-	PrevExpiresAt    *time.Time         `json:"prev_expires_at,omitempty"`
-	Creator          scope.PrincipalRef `json:"creator"`
-	AuthorityMode    AuthorityMode      `json:"authority_mode"`
+	ID               string               `json:"id"`
+	Scope            scope.ScopeRef       `json:"scope"`
+	Name             string               `json:"name"`
+	Prefix           string               `json:"prefix"`
+	SecretHash       string               `json:"-"`
+	PrevSecretHash   string               `json:"-"`
+	PrevExpiresAt    *time.Time           `json:"prev_expires_at,omitempty"`
+	Creator          scope.PrincipalRef   `json:"creator"`
+	AuthorityMode    AuthorityMode        `json:"authority_mode"`
 	Permissions      []string             `json:"permissions"`
 	ScopePolicy      secid.KeyScopePolicy `json:"scope_policy,omitempty"`
 	AllowedScopes    []scope.ScopeRef     `json:"allowed_scopes,omitempty"`
 	ExpiresAt        *time.Time           `json:"expires_at,omitempty"`
-	ExpiryNotifiedAt *time.Time         `json:"expiry_notified_at,omitempty"`
-	RevokedAt        *time.Time         `json:"revoked_at,omitempty"`
-	RevokeReason     string             `json:"revoke_reason,omitempty"`
-	LastUsedAt       *time.Time         `json:"last_used_at,omitempty"`
-	CreatedAt        time.Time          `json:"created_at"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	ExpiryNotifiedAt *time.Time           `json:"expiry_notified_at,omitempty"`
+	RevokedAt        *time.Time           `json:"revoked_at,omitempty"`
+	RevokeReason     string               `json:"revoke_reason,omitempty"`
+	LastUsedAt       *time.Time           `json:"last_used_at,omitempty"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
 }
 
 // PrincipalRef returns the canonical service PrincipalRef for this API key.
@@ -370,6 +370,39 @@ type Store interface {
 
 type expiryNotificationReleaser interface {
 	ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error
+}
+
+// CreatorRevoker is an optional Store extension that atomically revokes every
+// unrevoked creator_bound API key owned by a user inside a tenant (used during
+// immediate account deprovisioning such as SCIM deactivation).
+type CreatorRevoker interface {
+	RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, reason string, at time.Time) ([]APIKey, error)
+}
+
+// RevokeCreatorBoundByUser revokes all active creator_bound API keys created
+// by userID in tenantID, invalidates their caches, and fires OnRevoked hooks.
+// Intended for trusted internal provisioning paths (such as modules/scim).
+func (s *Service) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, reason string) (int, error) {
+	if s == nil || s.cfg.Store == nil || ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(userID) == "" {
+		return 0, ErrInvalid
+	}
+	revoker, ok := s.cfg.Store.(CreatorRevoker)
+	if !ok {
+		return 0, ErrInvalid
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	userID = strings.TrimSpace(userID)
+	revoked, err := revoker.RevokeCreatorBoundByUser(ctx, tenantID, userID, strings.TrimSpace(reason), s.now())
+	if err != nil {
+		return 0, err
+	}
+	for _, k := range revoked {
+		s.invalidateKey(ctx, k.Scope, k.ID, k.SecretHash, k.PrevSecretHash)
+		if s.cfg.OnRevoked != nil {
+			s.cfg.OnRevoked(ctx, k.Scope, k.ID)
+		}
+	}
+	return len(revoked), nil
 }
 
 // Config configures the API Key Service.

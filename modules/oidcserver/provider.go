@@ -15,6 +15,7 @@ import (
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
 	p "github.com/luikyv/go-oidc/pkg/provider"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"golang.org/x/oauth2"
 )
@@ -585,6 +586,108 @@ func (s *Server) revoke(ctx context.Context, id string, rev int64, action string
 	}
 	x.RevokedAt = int(s.cfg.Clock.Now().Unix())
 	return save(ctx, s.cfg.Store, "grant", id, v, x)
+}
+
+// RevokeSubjectGrants revokes every active grant, consent, and linked session
+// belonging to subject inside the server's tenant. When ctx already carries a
+// writable UOW it joins that transaction so deprovisioning callers (such as
+// modules/scim) achieve atomic full-chain revocation; otherwise it opens a
+// short writable UOW.
+func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string) (int, error) {
+	subject = strings.TrimSpace(subject)
+	if s == nil || ctx == nil || subject == "" {
+		return 0, invalid
+	}
+	run := func(c context.Context) (int, error) {
+		db := s.cfg.Store
+		revoked := 0
+		nowUnix := int(s.cfg.Clock.Now().Unix())
+		scan := func(kind string, handle func(id string) (bool, error)) error {
+			after := ""
+			for {
+				ids, err := db.IDs(c, kind, after, 100)
+				if err != nil {
+					return err
+				}
+				if len(ids) == 0 {
+					return nil
+				}
+				for _, id := range ids {
+					changed, err := handle(id)
+					if err != nil {
+						return err
+					}
+					if changed {
+						revoked++
+					}
+				}
+				if len(ids) < 100 {
+					return nil
+				}
+				after = ids[len(ids)-1]
+			}
+		}
+		if err := scan("grant", func(id string) (bool, error) {
+			x, v, err := load[g.Grant](c, db, "grant", id)
+			if err != nil || v == 0 || x.Subject != subject || x.RevokedAt != 0 {
+				return false, err
+			}
+			x.RevokedAt = nowUnix
+			if err := save(c, db, "grant", id, v, x); err != nil {
+				return false, err
+			}
+			return true, nil
+		}); err != nil {
+			return 0, err
+		}
+		if err := scan("consent", func(id string) (bool, error) {
+			item, v, err := load[consent](c, db, "consent", id)
+			if err != nil || v == 0 || item.Subject != subject || item.Revoked {
+				return false, err
+			}
+			item.Revoked = true
+			if err := save(c, db, "consent", id, v, item); err != nil {
+				return false, err
+			}
+			return true, nil
+		}); err != nil {
+			return 0, err
+		}
+		if err := scan("session", func(id string) (bool, error) {
+			link, v, err := load[sessionLink](c, db, "session", id)
+			if err != nil || v == 0 || link.Subject != subject || link.Revoked {
+				return false, err
+			}
+			if err := s.endSession(c, id, v); err != nil {
+				return false, err
+			}
+			return true, nil
+		}); err != nil {
+			return 0, err
+		}
+		if revoked > 0 {
+			if err := s.record(c, "subject.revoke", subject+":"+strings.TrimSpace(reason)); err != nil {
+				return 0, err
+			}
+		}
+		return revoked, nil
+	}
+	if sc, ok := uow.Current(ctx); ok && sc.Options().Mode == uow.ReadWrite {
+		return run(ctx)
+	}
+	bound, err := s.bind(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	if err := s.cfg.UOW.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		n, e := run(c)
+		count = n
+		return e
+	}); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // Only the outer, registered callback is trusted. Never parse an unsupported

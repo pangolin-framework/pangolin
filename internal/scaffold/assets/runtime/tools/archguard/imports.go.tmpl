@@ -75,7 +75,84 @@ func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath stri
 				Remediation: rem,
 			})
 		}
+
+		// Rule: v0.12 decisions, workflow/cel, webauthn, and scim isolation.
+		if msg, rem := checkV012ModuleIsolation(relSlash, imp, modulePath); msg != "" {
+			*out = append(*out, Violation{
+				Rule:        "V012_MODULE_ISOLATION",
+				File:        relSlash,
+				Line:        line,
+				Message:     msg,
+				Remediation: rem,
+			})
+		}
 	}
+}
+
+func checkV012ModuleIsolation(relSlash, imp, modulePath string) (string, string) {
+	prefix := strings.TrimSuffix(modulePath, "/")
+	if prefix == "" {
+		return "", ""
+	}
+	inDir := func(dir string) bool {
+		return relSlash == dir || strings.HasPrefix(relSlash, dir+"/")
+	}
+	matchesImp := func(target string) bool {
+		return imp == target || strings.HasPrefix(imp, target+"/")
+	}
+
+	// Core layers must never import optional v0.12 modules.
+	for _, core := range []string{"kernel", "application", "domain", "persistence", "security", "tenancy", "events", "platform", "transport"} {
+		if inDir(core) {
+			for _, mod := range []string{"modules/decisions", "modules/scim", "modules/identity/webauthn"} {
+				if matchesImp(prefix + "/" + mod) {
+					return fmt.Sprintf("core package %q imports optional v0.12 module %q", relSlash, imp),
+						"keep core layers independent of optional decisions, scim, and webauthn modules"
+				}
+			}
+		}
+	}
+
+	// modules/decisions (excluding modules/decisions/ai) must stay isolated from AI/MCP, workflow, scim, and HTTP.
+	if inDir("modules/decisions") && !inDir("modules/decisions/ai") {
+		for _, target := range []string{
+			"modules/ai", "modules/aitools", "modules/aiagent", "modules/aiworkspace",
+			"modules/mcp", "modules/workflow", "modules/scim", "transport/http",
+		} {
+			if matchesImp(prefix + "/" + target) {
+				return fmt.Sprintf("decisions package %q imports forbidden package %q", relSlash, imp),
+					"keep cross-module integrations inside dedicated bridge packages (e.g. modules/decisions/ai or modules/workflow/cel)"
+			}
+		}
+	}
+
+	// modules/workflow (excluding modules/workflow/cel) must never import modules/decisions.
+	if inDir("modules/workflow") && !inDir("modules/workflow/cel") {
+		if matchesImp(prefix + "/modules/decisions") {
+			return fmt.Sprintf("workflow core package %q imports modules/decisions (%q)", relSlash, imp),
+				"keep workflow core decoupled from decisions; place CEL condition bridges inside modules/workflow/cel"
+		}
+	}
+
+	// modules/scim (excluding modules/scim/http) must never import transport/http.
+	if inDir("modules/scim") && !inDir("modules/scim/http") {
+		if matchesImp(prefix + "/transport/http") {
+			return fmt.Sprintf("non-HTTP SCIM package %q imports transport/http (%q)", relSlash, imp),
+				"move HTTP adapters strictly into modules/scim/http"
+		}
+	}
+
+	// modules/identity (excluding modules/identity/http and modules/identity/webauthn) must never import scim or webauthn.
+	if inDir("modules/identity") && !inDir("modules/identity/http") && !inDir("modules/identity/webauthn") {
+		for _, target := range []string{"modules/scim", "modules/identity/webauthn"} {
+			if matchesImp(prefix + "/" + target) {
+				return fmt.Sprintf("identity core package %q imports %q", relSlash, imp),
+					"keep modules/identity core decoupled from webauthn and scim"
+			}
+		}
+	}
+
+	return "", ""
 }
 
 func checkAIModuleIsolation(relSlash, imp, modulePath string) (string, string) {
