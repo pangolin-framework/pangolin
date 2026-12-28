@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"math/big"
 )
 
@@ -38,11 +39,14 @@ func parseCOSEMap(m CBORMap, raw []byte) (COSEKey, error) {
 		return COSEKey{}, fmt.Errorf("%w: COSE_Key missing kty", ErrInvalid)
 	}
 	alg, hasAlg := getCOSEInt(m, 3)
+	if !hasAlg {
+		return COSEKey{}, fmt.Errorf("%w: COSE_Key missing alg", ErrInvalid)
+	}
 	rawCopy := append([]byte(nil), raw...)
 
 	switch kty {
 	case 2: // EC2 (P-256 / ES256)
-		if hasAlg && alg != AlgES256 {
+		if alg != AlgES256 {
 			return COSEKey{}, fmt.Errorf("%w: unsupported EC2 COSE algorithm %d", ErrInvalid, alg)
 		}
 		crv, ok := getCOSEInt(m, -1)
@@ -70,7 +74,7 @@ func parseCOSEMap(m CBORMap, raw []byte) (COSEKey, error) {
 		return COSEKey{Algorithm: AlgES256, Raw: rawCopy, pub: pub}, nil
 
 	case 1: // OKP (Ed25519 / EdDSA)
-		if hasAlg && alg != AlgEdDSA {
+		if alg != AlgEdDSA {
 			return COSEKey{}, fmt.Errorf("%w: unsupported OKP COSE algorithm %d", ErrInvalid, alg)
 		}
 		crv, ok := getCOSEInt(m, -1)
@@ -85,7 +89,7 @@ func parseCOSEMap(m CBORMap, raw []byte) (COSEKey, error) {
 		return COSEKey{Algorithm: AlgEdDSA, Raw: rawCopy, pub: pub}, nil
 
 	case 3: // RSA (RS256 >= 2048-bit)
-		if hasAlg && alg != AlgRS256 {
+		if alg != AlgRS256 {
 			return COSEKey{}, fmt.Errorf("%w: unsupported RSA COSE algorithm %d", ErrInvalid, alg)
 		}
 		nBytes, okN := getCOSEBytes(m, -1)
@@ -98,7 +102,7 @@ func parseCOSEMap(m CBORMap, raw []byte) (COSEKey, error) {
 			return COSEKey{}, fmt.Errorf("%w: RSA modulus must be at least 2048 bits (got %d)", ErrInvalid, n.BitLen())
 		}
 		eBig := new(big.Int).SetBytes(eBytes)
-		if !eBig.IsInt64() {
+		if !eBig.IsInt64() || eBig.BitLen() > 31 {
 			return COSEKey{}, fmt.Errorf("%w: RSA exponent out of range", ErrInvalid)
 		}
 		e := int(eBig.Int64())
@@ -145,8 +149,14 @@ func getCOSEInt(m CBORMap, key int64) (int, bool) {
 	}
 	switch n := v.(type) {
 	case int64:
+		if int64(int(n)) != n {
+			return 0, false
+		}
 		return int(n), true
 	case uint64:
+		if n > uint64(math.MaxInt) {
+			return 0, false
+		}
 		return int(n), true
 	default:
 		return 0, false

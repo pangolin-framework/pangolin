@@ -113,6 +113,13 @@ func CompileDecisionTable(spec DecisionTableSpec, env *TypeEnv) (*CompiledTable,
 	default:
 		return nil, diagErr("TABLE_HIT_POLICY", fmt.Sprintf("invalid hit policy %q", spec.HitPolicy), "/hit_policy", 0, 0, 0)
 	}
+	if spec.HitPolicy == HitCollect {
+		switch spec.CollectOp {
+		case "", CollectList, CollectSum, CollectMin, CollectMax, CollectCount:
+		default:
+			return nil, diagErr("TABLE_COLLECT_OP", fmt.Sprintf("invalid collect op %q", spec.CollectOp), "/collect_op", 0, 0, 0)
+		}
+	}
 	if len(spec.Inputs) == 0 || len(spec.Outputs) == 0 {
 		return nil, diagErr("TABLE_SHAPE", "decision table requires at least one input and output column", "", 0, 0, 0)
 	}
@@ -247,11 +254,11 @@ func parseNumericUnary(p string) (numInterval, error) {
 			return numInterval{}, fmt.Errorf("invalid interval %q", p)
 		}
 		lo, err := strconv.ParseFloat(strings.TrimSpace(loStr), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(lo) || math.IsInf(lo, 0) {
 			return numInterval{}, fmt.Errorf("invalid interval lower bound %q", loStr)
 		}
 		hi, err := strconv.ParseFloat(strings.TrimSpace(hiStr), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(hi) || math.IsInf(hi, 0) {
 			return numInterval{}, fmt.Errorf("invalid interval upper bound %q", hiStr)
 		}
 		if lo > hi || (lo == hi && (!loClosed || !hiClosed)) {
@@ -262,7 +269,7 @@ func parseNumericUnary(p string) (numInterval, error) {
 	for _, op := range []string{"<=", ">=", "==", "!=", "<", ">"} {
 		if strings.HasPrefix(p, op) {
 			num, err := strconv.ParseFloat(strings.TrimSpace(p[len(op):]), 64)
-			if err != nil {
+			if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
 				return numInterval{}, fmt.Errorf("invalid numeric bound %q", p)
 			}
 			switch op {
@@ -282,7 +289,7 @@ func parseNumericUnary(p string) (numInterval, error) {
 		}
 	}
 	num, err := strconv.ParseFloat(p, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
 		return numInterval{}, fmt.Errorf("invalid numeric literal %q", p)
 	}
 	return numInterval{lo: num, hi: num, loClosed: true, hiClosed: true}, nil
@@ -380,9 +387,62 @@ func intervalsOverlap(a, b numInterval) bool {
 	return true
 }
 
+func intervalsCoveredBy(target, cover []numInterval) bool {
+	if len(target) == 0 {
+		return true
+	}
+	if len(cover) == 0 {
+		return false
+	}
+	sorted := make([]numInterval, len(cover))
+	copy(sorted, cover)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].lo != sorted[j].lo {
+			return sorted[i].lo < sorted[j].lo
+		}
+		if sorted[i].loClosed != sorted[j].loClosed {
+			return sorted[i].loClosed
+		}
+		return sorted[i].hi < sorted[j].hi
+	})
+	merged := []numInterval{sorted[0]}
+	for _, iv := range sorted[1:] {
+		last := &merged[len(merged)-1]
+		if iv.lo < last.hi || (iv.lo == last.hi && (last.hiClosed || iv.loClosed)) {
+			if iv.hi > last.hi || (iv.hi == last.hi && iv.hiClosed) {
+				last.hi = iv.hi
+				last.hiClosed = iv.hiClosed
+			}
+			continue
+		}
+		merged = append(merged, iv)
+	}
+	for _, t := range target {
+		covered := false
+		for _, c := range merged {
+			loOK := c.lo < t.lo || (c.lo == t.lo && (c.loClosed || !t.loClosed))
+			hiOK := c.hi > t.hi || (c.hi == t.hi && (c.hiClosed || !t.hiClosed))
+			if loOK && hiOK {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
 func unaryTestsCanOverlap(a, b unaryTest, colType Type) bool {
 	if a.kind == utAny || b.kind == utAny {
 		return true
+	}
+	if a.kind == utNot && a.inner != nil && a.inner.kind == utNot && a.inner.inner != nil {
+		return unaryTestsCanOverlap(*a.inner.inner, b, colType)
+	}
+	if b.kind == utNot && b.inner != nil && b.inner.kind == utNot && b.inner.inner != nil {
+		return unaryTestsCanOverlap(a, *b.inner.inner, colType)
 	}
 	if a.kind == utIntervals && b.kind == utIntervals {
 		for _, ia := range a.intervals {
@@ -411,7 +471,45 @@ func unaryTestsCanOverlap(a, b unaryTest, colType Type) bool {
 					return true
 				}
 			}
+			if colType.Nullable && a.match(nil) && b.match(nil) {
+				return true
+			}
 			return false
+		}
+		if len(colType.Enum) > 0 {
+			for _, ev := range colType.Enum {
+				if a.match(ev) && b.match(ev) {
+					return true
+				}
+			}
+			if colType.Nullable && a.match(nil) && b.match(nil) {
+				return true
+			}
+			return false
+		}
+		if a.kind == utNot && b.kind == utNot {
+			return true
+		}
+		notUT, other := a, b
+		if b.kind == utNot {
+			notUT, other = b, a
+		}
+		if notUT.inner == nil {
+			return true
+		}
+		if notUT.inner.kind == utAny {
+			return false
+		}
+		if other.kind == utValues && notUT.inner.kind == utValues {
+			for _, v := range other.values {
+				if !notUT.inner.match(v) {
+					return true
+				}
+			}
+			return false
+		}
+		if other.kind == utIntervals && notUT.inner.kind == utIntervals {
+			return !intervalsCoveredBy(other.intervals, notUT.inner.intervals)
 		}
 		return true
 	}

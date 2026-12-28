@@ -195,6 +195,21 @@ func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID, ses
 	}
 
 	if err := v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, acc.Revision); err != nil {
+		if errors.Is(err, ErrSessionRevoked) && !loaded {
+			fresh, ferr := s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+			if ferr != nil || fresh.State != StateActive {
+				return fresh, ferr
+			}
+			if sessionID != "" {
+				if verr := v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, fresh.Revision); verr != nil {
+					if errors.Is(verr, ErrSessionRevoked) {
+						return Account{}, ErrSessionRevoked
+					}
+					return Account{}, verr
+				}
+			}
+			return fresh, nil
+		}
 		if sessionID == "" && errors.Is(err, ErrSessionRevoked) {
 			return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 		}

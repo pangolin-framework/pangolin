@@ -331,6 +331,9 @@ func (s *Service) uniquenessScope(tenantID string) string {
 // password changes, actor suspension, and session revocations take effect immediately.
 func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.TokenClaims) error {
 	acc, err := s.getAccountCached(ctx, claims.TenantID, claims.Subject, claims.SessionID)
+	if errors.Is(err, ErrSessionRevoked) {
+		return ErrSessionRevoked
+	}
 	if err != nil || acc.State != StateActive {
 		return ErrAccountSuspended
 	}
@@ -363,7 +366,11 @@ func (s *Service) checkTokenAccountStatus(ctx context.Context, claims authn.Toke
 	}
 	if sess.AccountRevision > 0 {
 		if sess.AccountRevision != acc.Revision {
-			return ErrSessionRevoked
+			fresh, ferr := s.cfg.Store.GetSession(ctx, claims.TenantID, claims.SessionID)
+			if ferr != nil || fresh.AccountID != claims.Subject || fresh.Revoked || !fresh.ExpiresAt.After(now) || (fresh.AccountRevision > 0 && fresh.AccountRevision != acc.Revision) {
+				return ErrSessionRevoked
+			}
+			sess = fresh
 		}
 	} else if claims.AccountRevision > 0 && acc.Revision != claims.AccountRevision {
 		return ErrSessionRevoked
@@ -461,7 +468,20 @@ func (s *Service) VerifySession(ctx context.Context, sessionToken string) (Sessi
 		return Session{}, Account{}, ErrAccountSuspended
 	}
 	if sess.AccountRevision > 0 && sess.AccountRevision != acc.Revision {
-		return Session{}, Account{}, ErrSessionRevoked
+		if !cached {
+			return Session{}, Account{}, ErrSessionRevoked
+		}
+		fresh, ferr := s.cfg.Store.GetSessionByTokenHash(ctx, tokenHash)
+		if ferr != nil || fresh.Revoked || fresh.TenantID != sess.TenantID || fresh.AccountID != sess.AccountID || !fresh.ExpiresAt.After(now) {
+			return Session{}, Account{}, ErrSessionRevoked
+		}
+		if s.isSessionIdleExpired(fresh, now, idleTimeout) {
+			return Session{}, Account{}, ErrSessionRevoked
+		}
+		if fresh.AccountRevision > 0 && fresh.AccountRevision != acc.Revision {
+			return Session{}, Account{}, ErrSessionRevoked
+		}
+		sess = fresh
 	}
 	if err := ctx.Err(); err != nil {
 		return Session{}, Account{}, err
@@ -1260,7 +1280,12 @@ func (s *Service) RevokeSession(ctx context.Context, tenantID, accountID, sessio
 	s.invalidateSession(ctx, tenantID, sessionID, sess.TokenHash)
 	s.recordEvent(ctx, tenantID, accountID, "session.revoked", "", sessionID)
 	if s.cfg.OnSessionRevoked != nil {
-		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, sessionID)
+		if err := uow.AfterCommit(ctx, func(c context.Context) error {
+			s.cfg.OnSessionRevoked(c, tenantID, accountID, sessionID)
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

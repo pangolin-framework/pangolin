@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/scim"
@@ -66,17 +67,17 @@ func (s *Store) membersTable() string {
 }
 
 var userFilterCols = map[string]scim.FilterColumn{
-	"userName":     {Column: "user_name"},
-	"externalId":   {Column: "external_id"},
+	"userName":     {Column: "user_name_norm", Lowercase: true},
+	"externalId":   {Column: "external_id_norm", Lowercase: true},
 	"id":           {Column: "id"},
 	"active":       {Column: "active"},
-	"displayName":  {Column: "display_name"},
-	"emails.value": {Column: "primary_email"},
+	"displayName":  {Column: "display_name_norm", Lowercase: true},
+	"emails.value": {Column: "primary_email_norm", Lowercase: true},
 }
 
 var groupFilterCols = map[string]scim.FilterColumn{
-	"displayName": {Column: "display_name"},
-	"externalId":  {Column: "external_id"},
+	"displayName": {Column: "display_name_norm", Lowercase: true},
+	"externalId":  {Column: "external_id_norm", Lowercase: true},
 	"id":          {Column: "id"},
 }
 
@@ -132,13 +133,19 @@ func (s *Store) CreateUser(ctx context.Context, u scim.UserResource) error {
 		return err
 	}
 	d := s.Dialect.Effective()
+	primaryEmail := u.PrimaryEmail()
 	q := fmt.Sprintf(
-		"INSERT INTO %s (tenant_id, id, account_id, user_name, external_id, active, display_name, primary_email, resource_json, version, created_at, updated_at) VALUES (%s)",
-		s.usersTable(), d.Placeholders(1, 12),
+		"INSERT INTO %s (tenant_id, id, account_id, user_name, user_name_norm, external_id, external_id_norm, active, display_name, display_name_norm, primary_email, primary_email_norm, resource_json, version, created_at, updated_at) VALUES (%s)",
+		s.usersTable(), d.Placeholders(1, 16),
 	)
 	_, err = ex.Exec(ctx, q,
-		u.TenantID, u.ID, u.AccountID, u.UserName, u.ExternalID, u.IsActive(), u.DisplayName,
-		u.PrimaryEmail(), string(raw), u.Version,
+		u.TenantID, u.ID, u.AccountID,
+		u.UserName, strings.ToLower(u.UserName),
+		u.ExternalID, strings.ToLower(u.ExternalID),
+		u.IsActive(),
+		u.DisplayName, strings.ToLower(u.DisplayName),
+		primaryEmail, strings.ToLower(primaryEmail),
+		string(raw), u.Version,
 		dbport.TimestampParam(d, tsOrZero(u.Meta.Created)),
 		dbport.TimestampParam(d, tsOrZero(u.Meta.LastModified)),
 	)
@@ -190,16 +197,23 @@ func (s *Store) UpdateUser(ctx context.Context, u scim.UserResource, expectedVer
 		return err
 	}
 	d := s.Dialect.Effective()
+	primaryEmail := u.PrimaryEmail()
 	q := fmt.Sprintf(
-		"UPDATE %s SET account_id = %s, user_name = %s, external_id = %s, active = %s, display_name = %s, primary_email = %s, resource_json = %s, version = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND version = %s",
+		"UPDATE %s SET account_id = %s, user_name = %s, user_name_norm = %s, external_id = %s, external_id_norm = %s, active = %s, display_name = %s, display_name_norm = %s, primary_email = %s, primary_email_norm = %s, resource_json = %s, version = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND version = %s",
 		s.usersTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
-		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
-		d.Placeholder(10), d.Placeholder(11), d.Placeholder(12),
+		d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9), d.Placeholder(10),
+		d.Placeholder(11), d.Placeholder(12), d.Placeholder(13),
+		d.Placeholder(14), d.Placeholder(15), d.Placeholder(16),
 	)
 	res, err := ex.Exec(ctx, q,
-		u.AccountID, u.UserName, u.ExternalID, u.IsActive(), u.DisplayName,
-		u.PrimaryEmail(), string(raw), u.Version, dbport.TimestampParam(d, tsOrZero(u.Meta.LastModified)),
+		u.AccountID,
+		u.UserName, strings.ToLower(u.UserName),
+		u.ExternalID, strings.ToLower(u.ExternalID),
+		u.IsActive(),
+		u.DisplayName, strings.ToLower(u.DisplayName),
+		primaryEmail, strings.ToLower(primaryEmail),
+		string(raw), u.Version, dbport.TimestampParam(d, tsOrZero(u.Meta.LastModified)),
 		u.TenantID, u.ID, expectedVersion,
 	)
 	if dbport.IsUniqueViolation(err) {
@@ -263,6 +277,9 @@ func (s *Store) ListUsers(ctx context.Context, tenantID string, lq scim.ListQuer
 	cntQ := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.usersTable(), whereSQL)
 	if err := qr(cntQ, args...).Scan(&total); err != nil {
 		return nil, 0, err
+	}
+	if lq.Count == 0 {
+		return []scim.UserResource{}, total, nil
 	}
 	offset := lq.StartIndex - 1
 	if offset < 0 {
@@ -336,11 +353,14 @@ func (s *Store) CreateGroup(ctx context.Context, g scim.GroupResource) error {
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"INSERT INTO %s (tenant_id, id, display_name, external_id, role_ids_json, resource_json, version, created_at, updated_at) VALUES (%s)",
-		s.groupsTable(), d.Placeholders(1, 9),
+		"INSERT INTO %s (tenant_id, id, display_name, display_name_norm, external_id, external_id_norm, role_ids_json, resource_json, version, created_at, updated_at) VALUES (%s)",
+		s.groupsTable(), d.Placeholders(1, 11),
 	)
 	_, err = ex.Exec(ctx, q,
-		g.TenantID, g.ID, g.DisplayName, g.ExternalID, string(rolesRaw), string(raw), g.Version,
+		g.TenantID, g.ID,
+		g.DisplayName, strings.ToLower(g.DisplayName),
+		g.ExternalID, strings.ToLower(g.ExternalID),
+		string(rolesRaw), string(raw), g.Version,
 		dbport.TimestampParam(d, tsOrZero(g.Meta.Created)),
 		dbport.TimestampParam(d, tsOrZero(g.Meta.LastModified)),
 	)
@@ -405,13 +425,16 @@ func (s *Store) UpdateGroup(ctx context.Context, g scim.GroupResource, expectedV
 	}
 	d := s.Dialect.Effective()
 	q := fmt.Sprintf(
-		"UPDATE %s SET display_name = %s, external_id = %s, role_ids_json = %s, resource_json = %s, version = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND version = %s",
+		"UPDATE %s SET display_name = %s, display_name_norm = %s, external_id = %s, external_id_norm = %s, role_ids_json = %s, resource_json = %s, version = %s, updated_at = %s WHERE tenant_id = %s AND id = %s AND version = %s",
 		s.groupsTable(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4),
-		d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8), d.Placeholder(9),
+		d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
+		d.Placeholder(9), d.Placeholder(10), d.Placeholder(11),
 	)
 	res, err := ex.Exec(ctx, q,
-		g.DisplayName, g.ExternalID, string(rolesRaw), string(raw), g.Version,
+		g.DisplayName, strings.ToLower(g.DisplayName),
+		g.ExternalID, strings.ToLower(g.ExternalID),
+		string(rolesRaw), string(raw), g.Version,
 		dbport.TimestampParam(d, tsOrZero(g.Meta.LastModified)),
 		g.TenantID, g.ID, expectedVersion,
 	)
@@ -480,6 +503,9 @@ func (s *Store) ListGroups(ctx context.Context, tenantID string, lq scim.ListQue
 	cntQ := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.groupsTable(), whereSQL)
 	if err := qr(cntQ, args...).Scan(&total); err != nil {
 		return nil, 0, err
+	}
+	if lq.Count == 0 {
+		return []scim.GroupResource{}, total, nil
 	}
 	offset := lq.StartIndex - 1
 	if offset < 0 {
@@ -571,6 +597,7 @@ func (s *Store) RemoveUserFromAllGroups(ctx context.Context, tenantID, userID st
 		expected := g.Version
 		g.Members = filtered
 		g.Version++
+		g.Meta.Version = fmt.Sprintf(`W/"%d"`, g.Version)
 		if err := s.UpdateGroup(ctx, g, expected); err != nil {
 			return err
 		}

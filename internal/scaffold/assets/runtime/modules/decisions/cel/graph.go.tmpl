@@ -130,7 +130,7 @@ func CompileDecisionGraph(spec DecisionGraphSpec, env *TypeEnv, limits CostLimit
 			cn := compiledNode{spec: ns}
 			switch ns.Kind {
 			case NodeExpression:
-				prog, err := Compile(ns.Expression, CompileOptions{Env: nodeEnv, Limits: limits, AllowDyn: true})
+				prog, err := Compile(ns.Expression, CompileOptions{Env: nodeEnv, Limits: limits, AllowDyn: env != nil && env.allowDyn})
 				if err != nil {
 					return nil, err
 				}

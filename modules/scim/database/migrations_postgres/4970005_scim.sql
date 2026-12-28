@@ -7,22 +7,28 @@ CREATE TABLE IF NOT EXISTS pangolin_scim.users (
   id varchar(128) NOT NULL,
   account_id varchar(128) NOT NULL DEFAULT '',
   user_name varchar(255) NOT NULL,
+  user_name_norm varchar(255) NOT NULL,
   external_id varchar(255) NOT NULL DEFAULT '',
+  external_id_norm varchar(255) NOT NULL DEFAULT '',
   active boolean NOT NULL DEFAULT true,
   display_name varchar(255) NOT NULL DEFAULT '',
+  display_name_norm varchar(255) NOT NULL DEFAULT '',
   primary_email varchar(255) NOT NULL DEFAULT '',
+  primary_email_norm varchar(255) NOT NULL DEFAULT '',
   resource_json text NOT NULL,
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   created_at timestamptz NOT NULL,
   updated_at timestamptz NOT NULL,
   PRIMARY KEY (tenant_id, id),
-  UNIQUE (tenant_id, user_name)
+  UNIQUE (tenant_id, user_name_norm)
 );
 
 CREATE INDEX IF NOT EXISTS idx_scim_users_external
-  ON pangolin_scim.users (tenant_id, external_id);
+  ON pangolin_scim.users (tenant_id, external_id_norm);
 CREATE INDEX IF NOT EXISTS idx_scim_users_email
-  ON pangolin_scim.users (tenant_id, primary_email);
+  ON pangolin_scim.users (tenant_id, primary_email_norm);
+CREATE INDEX IF NOT EXISTS idx_scim_users_display
+  ON pangolin_scim.users (tenant_id, display_name_norm);
 CREATE INDEX IF NOT EXISTS idx_scim_users_active
   ON pangolin_scim.users (tenant_id, active);
 
@@ -30,18 +36,20 @@ CREATE TABLE IF NOT EXISTS pangolin_scim.groups (
   tenant_id text NOT NULL,
   id varchar(128) NOT NULL,
   display_name varchar(255) NOT NULL,
+  display_name_norm varchar(255) NOT NULL,
   external_id varchar(255) NOT NULL DEFAULT '',
+  external_id_norm varchar(255) NOT NULL DEFAULT '',
   role_ids_json text NOT NULL DEFAULT '[]',
   resource_json text NOT NULL,
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   created_at timestamptz NOT NULL,
   updated_at timestamptz NOT NULL,
   PRIMARY KEY (tenant_id, id),
-  UNIQUE (tenant_id, display_name)
+  UNIQUE (tenant_id, display_name_norm)
 );
 
 CREATE INDEX IF NOT EXISTS idx_scim_groups_external
-  ON pangolin_scim.groups (tenant_id, external_id);
+  ON pangolin_scim.groups (tenant_id, external_id_norm);
 
 CREATE TABLE IF NOT EXISTS pangolin_scim.group_members (
   tenant_id text NOT NULL,

@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS `pangolin_identity_webauthn_credentials` (
   `tenant_id` VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `id` VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `account_id` VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  `credential_id` VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `credential_id` VARCHAR(1400) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `public_key_cose` BLOB NOT NULL,
   `algorithm` INT NOT NULL,
   `aaguid` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',

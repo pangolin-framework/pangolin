@@ -2,6 +2,7 @@ package cel
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
@@ -81,6 +82,21 @@ func transpileExpr(e expr, cols ColumnMap, negated bool) (func(*database.WhereBu
 				w.AlwaysFalse()
 			}
 		}, nil
+	case *identExpr, *selectExpr:
+		col, ok := resolveField(n, cols)
+		if !ok {
+			return nil, fmt.Errorf("%w: identifier is not an allowlisted column", ErrNotSQLTranspilable)
+		}
+		if col.Type.Kind != KindBool {
+			return nil, fmt.Errorf("%w: bare column %q must have bool type", ErrNotSQLTranspilable, col.Column)
+		}
+		if negated {
+			if col.Nullable {
+				return nil, fmt.Errorf("%w: negated bool column %q has incompatible NULL semantics", ErrNotSQLTranspilable, col.Column)
+			}
+			return func(w *database.WhereBuilder) { w.Eq(col.Column, false) }, nil
+		}
+		return func(w *database.WhereBuilder) { w.Eq(col.Column, true) }, nil
 	case *unaryExpr:
 		if n.op != tokNot {
 			return nil, fmt.Errorf("%w: unary operator not SQL-transpilable", ErrNotSQLTranspilable)
@@ -188,12 +204,12 @@ func transpileCompare(n *binaryExpr, cols ColumnMap, negated bool) (func(*databa
 	if op == tokIn {
 		return transpileIn(col, n.right, false)
 	}
-	lit, ok := n.right.(*litExpr)
+	litVal, ok := extractLiteral(n.right)
 	if !ok {
 		return nil, fmt.Errorf("%w: right operand must be a literal value", ErrNotSQLTranspilable)
 	}
 	// Null comparisons.
-	if lit.val == nil {
+	if litVal == nil {
 		if op == tokEq {
 			return func(w *database.WhereBuilder) { w.IsNull(col.Column) }, nil
 		}
@@ -202,7 +218,7 @@ func transpileCompare(n *binaryExpr, cols ColumnMap, negated bool) (func(*databa
 		}
 		return nil, fmt.Errorf("%w: ordering comparison with null not allowed", ErrNotSQLTranspilable)
 	}
-	val := lit.val
+	val := litVal
 	switch op {
 	case tokEq:
 		return func(w *database.WhereBuilder) { w.Eq(col.Column, val) }, nil
@@ -239,15 +255,15 @@ func transpileIn(col ColumnSpec, right expr, negated bool) (func(*database.Where
 	var vals []any
 	hasNull := false
 	for _, el := range list.elems {
-		lit, ok := el.(*litExpr)
+		litVal, ok := extractLiteral(el)
 		if !ok {
 			return nil, fmt.Errorf("%w: 'in' list elements must be literals", ErrNotSQLTranspilable)
 		}
-		if lit.val == nil {
+		if litVal == nil {
 			hasNull = true
 			continue
 		}
-		vals = append(vals, lit.val)
+		vals = append(vals, litVal)
 	}
 	if !negated {
 		if !hasNull {
@@ -546,9 +562,37 @@ func transpileUnaryTest(ut unaryTest, col ColumnSpec, negated bool) (func(*datab
 	}
 }
 
+func extractLiteral(e expr) (any, bool) {
+	switch n := e.(type) {
+	case *litExpr:
+		return n.val, true
+	case *unaryExpr:
+		if n.op != tokMinus {
+			return nil, false
+		}
+		lit, ok := n.operand.(*litExpr)
+		if !ok {
+			return nil, false
+		}
+		switch v := lit.val.(type) {
+		case int64:
+			if v == math.MinInt64 {
+				return nil, false
+			}
+			return -v, true
+		case float64:
+			return -v, true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
 func applyInterval(w *database.WhereBuilder, col string, iv numInterval) {
-	isNegInf := iv.lo < -1e307 && iv.lo == iv.lo-1
-	isPosInf := iv.hi > 1e307 && iv.hi == iv.hi+1
+	isNegInf := math.IsInf(iv.lo, -1)
+	isPosInf := math.IsInf(iv.hi, 1)
 	if iv.lo == iv.hi && iv.loClosed && iv.hiClosed && !isNegInf && !isPosInf {
 		w.Eq(col, iv.lo)
 		return

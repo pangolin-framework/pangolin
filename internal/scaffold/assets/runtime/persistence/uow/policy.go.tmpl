@@ -55,7 +55,7 @@ func OnRootDisposed(c context.Context, fn func(context.Context, Completion) erro
 	if !v.live() {
 		return fail(ErrClosed, r.id, NotStarted, nil)
 	}
-	if r.completing && !(v.completion && !r.sealed) {
+	if r.completing && !((v.completion || isCompleting(c, r)) && !r.sealed) {
 		return fail(ErrBusy, r.id, NotStarted, nil)
 	}
 	if e := v.guardLocked(); e != nil {

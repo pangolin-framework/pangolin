@@ -243,7 +243,7 @@ func TestWebAuthnAlgorithmsCeremoniesMFAAndACR(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cred, err := svc.FinishRegistration(ctx, "t-1", acc.ID, auth.regResponse(t, "app.example.com", "https://app.example.com", regOpts.Challenge, webauthn.FlagUP|webauthn.FlagUV, 0))
+			cred, err := svc.FinishRegistration(ctx, "t-1", acc.ID, auth.regResponse(t, "app.example.com", "https://app.example.com", regOpts.Challenge, webauthn.FlagUP|webauthn.FlagUV|webauthn.FlagBE, 0))
 			if err != nil {
 				t.Fatalf("FinishRegistration: %v", err)
 			}

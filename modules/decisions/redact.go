@@ -112,6 +112,10 @@ func redactDeclared(raw json.RawMessage, t reflect.Type, fields []string) json.R
 // JSON bytes. If raw is empty it returns nil. If raw is malformed JSON it
 // returns a redaction digest object so raw secrets are never persisted.
 func RedactJSON(raw []byte, extraSensitive []string) ([]byte, error) {
+	return redactJSONWithSet(raw, buildSensitiveSet(extraSensitive))
+}
+
+func redactJSONWithSet(raw []byte, sens map[string]struct{}) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -125,7 +129,6 @@ func RedactJSON(raw []byte, extraSensitive []string) ([]byte, error) {
 	if err := dec.Decode(&parsed); err != nil {
 		return json.Marshal(digestBytes(raw))
 	}
-	sens := buildSensitiveSet(extraSensitive)
 	clean := redactAnyJSON(parsed, sens)
 	return json.Marshal(clean)
 }
@@ -177,7 +180,7 @@ func redactReflect(rv reflect.Value, sens map[string]struct{}) any {
 		return digestBytes(rv.Bytes())
 	}
 	if rv.Type() == rawJSONType {
-		redacted, err := RedactJSON(rv.Bytes(), nil)
+		redacted, err := redactJSONWithSet(rv.Bytes(), sens)
 		if err != nil {
 			return digestBytes(rv.Bytes())
 		}
