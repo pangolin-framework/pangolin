@@ -312,6 +312,9 @@ func runCachePortabilityChecks(
 	if _, err := akSvc.Verify(ctx, cred); err != nil {
 		t.Fatalf("[%s] apikey second Verify (throttled): %v", h.Name, err)
 	}
+	if _, err := akSvc.Verify(ctx, cred); err != nil {
+		t.Fatalf("[%s] apikey warm Verify: %v", h.Name, err)
+	}
 	secondKey, err := akStore.Get(ctx, target, issued.Key.ID)
 	if err != nil || secondKey.LastUsedAt == nil || !secondKey.LastUsedAt.Equal(firstTouch) {
 		t.Fatalf("[%s] apikey TouchLastUsed should be throttled inside 30s: %v -> %v err=%v", h.Name, firstTouch, secondKey.LastUsedAt, err)

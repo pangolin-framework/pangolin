@@ -605,3 +605,20 @@ func (m *MemoryStore) ListSecurityEvents(_ context.Context, tenantID, accountID 
 }
 
 var _ Store = (*MemoryStore)(nil)
+
+// ValidateAuthSnapshot verifies cached login state under one read lock.
+func (m *MemoryStore) ValidateAuthSnapshot(_ context.Context, tenantID, accountID, sessionID string, revision int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	acc, ok := m.accounts[accountKey{tenantID: tenantID, accountID: accountID}]
+	if !ok || acc.State != StateActive || acc.Revision != revision {
+		return ErrSessionRevoked
+	}
+	if sessionID != "" {
+		sess, ok := m.sessions[sessionID]
+		if !ok || sess.TenantID != tenantID || sess.AccountID != accountID || sess.Revoked {
+			return ErrSessionRevoked
+		}
+	}
+	return nil
+}

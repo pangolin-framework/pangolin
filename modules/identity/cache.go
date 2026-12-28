@@ -62,52 +62,55 @@ func (a accountAuthSnapshot) toAccount() Account {
 // RevokeAllAccountSessions / RevokeOtherSessions invalidate even legacy
 // AccountRevision == 0 sessions immediately in O(1).
 type sessionAuthSnapshot struct {
-	ID              string    `json:"id"`
-	AccountID       string    `json:"account_id"`
-	TenantID        string    `json:"tenant_id"`
-	AccountRevision int64     `json:"account_revision,omitempty"`
-	ClientIP        string    `json:"client_ip,omitempty"`
-	UserAgent       string    `json:"user_agent,omitempty"`
-	Revoked         bool      `json:"revoked"`
-	MFAVerified     bool      `json:"mfa_verified"`
-	ExpiresAt       time.Time `json:"expires_at"`
-	CreatedAt       time.Time `json:"created_at"`
-	LastSeenAt      time.Time `json:"last_seen_at"`
-	AccSessVer      string    `json:"asv,omitempty"`
-	SessVer         string    `json:"sv,omitempty"`
+	ID               string    `json:"id"`
+	AccountID        string    `json:"account_id"`
+	TenantID         string    `json:"tenant_id"`
+	AccountRevision  int64     `json:"account_revision,omitempty"`
+	ClientIP         string    `json:"client_ip,omitempty"`
+	UserAgent        string    `json:"user_agent,omitempty"`
+	Revoked          bool      `json:"revoked"`
+	MFAVerified      bool      `json:"mfa_verified"`
+	WebAuthnVerified bool      `json:"webauthn_verified,omitempty"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	CreatedAt        time.Time `json:"created_at"`
+	LastSeenAt       time.Time `json:"last_seen_at"`
+	AccSessVer       string    `json:"asv,omitempty"`
+	SessVer          string    `json:"sv,omitempty"`
 }
 
 func snapshotFromSession(s Session, accSessVer, sessVer string) sessionAuthSnapshot {
 	return sessionAuthSnapshot{
-		ID:              s.ID,
-		AccountID:       s.AccountID,
-		TenantID:        s.TenantID,
-		AccountRevision: s.AccountRevision,
-		ClientIP:        s.ClientIP,
-		UserAgent:       s.UserAgent,
-		Revoked:         s.Revoked,
-		MFAVerified:     s.MFAVerified,
-		ExpiresAt:       s.ExpiresAt,
-		CreatedAt:       s.CreatedAt,
-		LastSeenAt:      s.LastSeenAt,
-		AccSessVer:      accSessVer,
-		SessVer:         sessVer,
+		ID:               s.ID,
+		AccountID:        s.AccountID,
+		TenantID:         s.TenantID,
+		AccountRevision:  s.AccountRevision,
+		ClientIP:         s.ClientIP,
+		UserAgent:        s.UserAgent,
+		Revoked:          s.Revoked,
+		MFAVerified:      s.MFAVerified,
+		WebAuthnVerified: s.WebAuthnVerified,
+		ExpiresAt:        s.ExpiresAt,
+		CreatedAt:        s.CreatedAt,
+		LastSeenAt:       s.LastSeenAt,
+		AccSessVer:       accSessVer,
+		SessVer:          sessVer,
 	}
 }
 
 func (s sessionAuthSnapshot) toSession() Session {
 	return Session{
-		ID:              s.ID,
-		AccountID:       s.AccountID,
-		TenantID:        s.TenantID,
-		AccountRevision: s.AccountRevision,
-		ClientIP:        s.ClientIP,
-		UserAgent:       s.UserAgent,
-		Revoked:         s.Revoked,
-		MFAVerified:     s.MFAVerified,
-		ExpiresAt:       s.ExpiresAt,
-		CreatedAt:       s.CreatedAt,
-		LastSeenAt:      s.LastSeenAt,
+		ID:               s.ID,
+		AccountID:        s.AccountID,
+		TenantID:         s.TenantID,
+		AccountRevision:  s.AccountRevision,
+		ClientIP:         s.ClientIP,
+		UserAgent:        s.UserAgent,
+		Revoked:          s.Revoked,
+		MFAVerified:      s.MFAVerified,
+		WebAuthnVerified: s.WebAuthnVerified,
+		ExpiresAt:        s.ExpiresAt,
+		CreatedAt:        s.CreatedAt,
+		LastSeenAt:       s.LastSeenAt,
 	}
 }
 
@@ -146,33 +149,58 @@ func (s *Service) identityNegCacheTTL() time.Duration {
 	return maxNeg
 }
 
-func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID string) (Account, error) {
-	if !s.cacheActive() {
+// AuthSnapshotValidator lets shared stores reject stale allow decisions even
+// when the writer could not reach the cache. A non-empty session must be live.
+type AuthSnapshotValidator interface {
+	ValidateAuthSnapshot(ctx context.Context, tenantID, accountID, sessionID string, revision int64) error
+}
+
+func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID, sessionID string) (Account, error) {
+	v, ok := s.cfg.Store.(AuthSnapshotValidator)
+	if !ok || !s.cacheActive() || uow.InWriteTransaction(ctx) {
 		return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 	}
-	vk, err := accountVerKey(tenantID, accountID)
-	if err != nil {
-		return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+	loaded := false
+	read := func() (Account, error) {
+		vk, err := accountVerKey(tenantID, accountID)
+		if err != nil || s.cacheGuard.Bypass() {
+			loaded = true
+			return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
+		}
+		entry, err := uow.CacheReadStamped(ctx, s.cfg.Cache, vk, func(ver string) (kcache.Key, error) {
+			return kcache.NewKey("identity", tenantID, "acc", accountID, ver)
+		}, s.cfg.CacheTTL, s.identityNegCacheTTL(), func(lctx context.Context) (kcache.Entry[accountAuthSnapshot], error) {
+			loaded = true
+			acc, gerr := s.cfg.Store.GetAccount(lctx, tenantID, accountID)
+			if errors.Is(gerr, ErrNotFound) {
+				return kcache.Entry[accountAuthSnapshot]{Found: false}, nil
+			}
+			if gerr != nil {
+				return kcache.Entry[accountAuthSnapshot]{}, gerr
+			}
+			return kcache.Entry[accountAuthSnapshot]{Found: true, Value: snapshotFromAccount(acc)}, nil
+		}, uow.WithEpochTTL(s.identityEpochTTL()))
+		if err != nil {
+			return Account{}, err
+		}
+		if !entry.Found {
+			return Account{}, ErrNotFound
+		}
+		return entry.Value.toAccount(), nil
 	}
-	entry, err := uow.CacheReadStamped(ctx, s.cfg.Cache, vk, func(ver string) (kcache.Key, error) {
-		return kcache.NewKey("identity", tenantID, "acc", accountID, ver)
-	}, s.cfg.CacheTTL, s.identityNegCacheTTL(), func(lctx context.Context) (kcache.Entry[accountAuthSnapshot], error) {
-		acc, gerr := s.cfg.Store.GetAccount(lctx, tenantID, accountID)
-		if errors.Is(gerr, ErrNotFound) {
-			return kcache.Entry[accountAuthSnapshot]{Found: false}, nil
+	acc, err := read()
+	// Only a cold account and a freshly read session can skip revalidation.
+	if err != nil || acc.State != StateActive || (loaded && sessionID == "") {
+		return acc, err
+	}
+
+	if err := v.ValidateAuthSnapshot(ctx, tenantID, accountID, sessionID, acc.Revision); err != nil {
+		if sessionID == "" && errors.Is(err, ErrSessionRevoked) {
+			return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 		}
-		if gerr != nil {
-			return kcache.Entry[accountAuthSnapshot]{}, gerr
-		}
-		return kcache.Entry[accountAuthSnapshot]{Found: true, Value: snapshotFromAccount(acc)}, nil
-	}, uow.WithEpochTTL(s.identityEpochTTL()))
-	if err != nil {
 		return Account{}, err
 	}
-	if !entry.Found {
-		return Account{}, ErrNotFound
-	}
-	return entry.Value.toAccount(), nil
+	return acc, nil
 }
 
 func (s *Service) readSessionStamped(
@@ -183,7 +211,7 @@ func (s *Service) readSessionStamped(
 	isHashLookup bool,
 	load func(context.Context) (Session, error),
 ) (Session, error) {
-	if !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
+	if _, ok := s.cfg.Store.(AuthSnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
 		return load(ctx)
 	}
 	epochTTL := s.identityEpochTTL()
@@ -306,7 +334,7 @@ func (s *Service) readSessionStamped(
 }
 
 func (s *Service) getSessionCached(ctx context.Context, tenantID, accountID, sessionID string) (Session, error) {
-	if !s.cacheActive() {
+	if _, ok := s.cfg.Store.(AuthSnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() {
 		return s.cfg.Store.GetSession(ctx, tenantID, sessionID)
 	}
 	vk, err := sessionVerKey(tenantID, sessionID)
@@ -320,19 +348,22 @@ func (s *Service) getSessionCached(ctx context.Context, tenantID, accountID, ses
 	})
 }
 
-func (s *Service) getSessionByHashCached(ctx context.Context, tokenHash string) (Session, error) {
-	if !s.cacheActive() {
-		return s.cfg.Store.GetSessionByTokenHash(ctx, tokenHash)
+// getSessionByHashCached also reports whether the session came from cache.
+func (s *Service) getSessionByHashCached(ctx context.Context, tokenHash string) (Session, bool, error) {
+	loaded := false
+	load := func(c context.Context) (Session, error) {
+		loaded = true
+		return s.cfg.Store.GetSessionByTokenHash(c, tokenHash)
 	}
 	vk, err := sessionHashVerKey(tokenHash)
 	if err != nil {
-		return s.cfg.Store.GetSessionByTokenHash(ctx, tokenHash)
+		sess, err := load(ctx)
+		return sess, false, err
 	}
-	return s.readSessionStamped(ctx, vk, func(ver string) (kcache.Key, error) {
+	sess, err := s.readSessionStamped(ctx, vk, func(ver string) (kcache.Key, error) {
 		return kcache.HostKey("identity", "sesshash", tokenHash, ver)
-	}, "", true, func(lctx context.Context) (Session, error) {
-		return s.cfg.Store.GetSessionByTokenHash(lctx, tokenHash)
-	})
+	}, "", true, load)
+	return sess, !loaded, err
 }
 
 func (s *Service) invalidateAccount(ctx context.Context, tenantID, accountID string) {
@@ -340,7 +371,7 @@ func (s *Service) invalidateAccount(ctx context.Context, tenantID, accountID str
 		return
 	}
 	if k, err := accountVerKey(tenantID, accountID); err == nil {
-		_ = uow.CacheInvalidateAfterCommit(ctx, s.cfg.Cache, k)
+		s.cacheGuard.Invalidate(ctx, s.cfg.Cache, s.identityEpochTTL(), k)
 	}
 }
 
@@ -349,7 +380,7 @@ func (s *Service) invalidateAccountSessions(ctx context.Context, tenantID, accou
 		return
 	}
 	if k, err := accountSessionsVerKey(tenantID, accountID); err == nil {
-		_ = uow.CacheInvalidateAfterCommit(ctx, s.cfg.Cache, k)
+		s.cacheGuard.Invalidate(ctx, s.cfg.Cache, s.identityEpochTTL(), k)
 	}
 }
 
@@ -369,6 +400,6 @@ func (s *Service) invalidateSession(ctx context.Context, tenantID, sessionID, to
 		}
 	}
 	if len(keys) > 0 {
-		_ = uow.CacheInvalidateAfterCommit(ctx, s.cfg.Cache, keys...)
+		s.cacheGuard.Invalidate(ctx, s.cfg.Cache, s.identityEpochTTL(), keys...)
 	}
 }

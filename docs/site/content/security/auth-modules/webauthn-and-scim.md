@@ -24,3 +24,5 @@ description: panGOlin v0.12.0 純標準庫 WebAuthn / Passkeys（AAL3 防釣魚�
   - `ParseFilter` 限制長度 `<= 1024`、深度 `<= 8`，僅允許已建索引的白名單屬性，並直接編譯至 `persistence/database.WhereBuilder` 防 SQL 注入與全表掃描。
 - **多來源角色精確對帳**：以 `Origin = "scim:<provider_id>"` 呼叫 `policy.GrantStore.SyncOriginRoles`，絕不誤刪手動或 `oidc:*` 角色。
 - **離職／停用即時全鏈路斷流**：收到 `active=false` 或 `DELETE /Users/{id}` 時，於**單一可寫 UOW** 內原子執行：(1) `Identity.SuspendAccountSystem` 推進 Revision 並撤銷所有 Session / Refresh Token；(2) `APIKeys.RevokeCreatorBoundByUser`；(3) `OIDCRevoker.RevokeSubjectGrants`；(4) 清空該 SCIM 來源角色；(5) 寫入 `platform/audit` 紀錄。
+
+升級前先套用 identity 遷移 `4970006`，並透過 `identityadapter.WebAuthnACR` 接入 OP。舊工作階段須重新通過 WebAuthn 才能取得 AAL3。若登入交易回滾，複製偵測會在交易釋放後另開交易凍結憑證並寫入稽核。請監控程序內回呼的錯誤。SCIM 會等交易成功後才送出成功回應，重送停用要求會再次執行撤銷。

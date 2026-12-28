@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -216,9 +217,6 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 				State:      StateInactive,
 			}
 		}
-		if obs.GroupKey != "" {
-			st.GroupKey = obs.GroupKey
-		}
 
 		// Watermarked EventTime out-of-order guard.
 		if rule.effectiveTimeMode() == TimeModeEvent && st.LastEventTime != nil {
@@ -244,6 +242,10 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 		}
 
 		prevActive := st.State == StateActive
+		oldGroup := st.GroupKey
+		if obs.GroupKey != "" {
+			st.GroupKey = obs.GroupKey
+		}
 		st.LastUndeterminedCode = ""
 		st.LastDecisionID = decID
 		st.LastEvaluatedAt = &evalAt
@@ -258,12 +260,22 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 		out.State = st.State
 
 		if rule.isGrouped() {
-			if prevActive != (st.State == StateActive) && st.GroupKey != "" {
+			// Recompute every group whose active membership changed, in stable lock order.
+			var changed []string
+			active := st.State == StateActive
+			if prevActive && oldGroup != "" && (!active || oldGroup != st.GroupKey) {
+				changed = append(changed, oldGroup)
+			}
+			if active && st.GroupKey != "" && (!prevActive || oldGroup != st.GroupKey) {
+				changed = append(changed, st.GroupKey)
+			}
+			slices.Sort(changed)
+			for _, group := range changed {
 				chg := SubjectActiveChanged{
 					TenantID:   b.Ref.TenantID,
 					Scope:      b.Ref,
 					RuleID:     rule.ID,
-					GroupKey:   st.GroupKey,
+					GroupKey:   group,
 					OccurredAt: evalAt,
 					DecisionID: decID,
 				}

@@ -26,6 +26,9 @@ type spyIdentityStore struct {
 	failGetSession atomic.Bool
 }
 
+func (s *spyIdentityStore) ValidateAuthSnapshot(ctx context.Context, tid, aid, sid string, rev int64) error {
+	return s.Store.(identity.AuthSnapshotValidator).ValidateAuthSnapshot(ctx, tid, aid, sid, rev)
+}
 func (s *spyIdentityStore) GetAccount(ctx context.Context, tid, aid string) (identity.Account, error) {
 	s.accReads.Add(1)
 	return s.Store.GetAccount(ctx, tid, aid)

@@ -296,18 +296,19 @@ type RawFallbackFunc func(ctx context.Context, inputJSON json.RawMessage) EvalRe
 // Declaration holds the engine-neutral metadata and compiled JSON schemas of a
 // named decision.
 type Declaration struct {
-	Name            string
-	Description     string
-	Provider        string
-	InputSchema     map[string]any
-	OutputSchema    map[string]any
-	MinConfidence   *float64
-	LogPolicy       LogPolicy
-	Timeout         time.Duration
-	SensitiveFields []string
-	RequireBatch    bool
-	RequireBinary   bool
-	Fallback        RawFallbackFunc
+	inputType, outputType reflect.Type
+	Name                  string
+	Description           string
+	Provider              string
+	InputSchema           map[string]any
+	OutputSchema          map[string]any
+	MinConfidence         *float64
+	LogPolicy             LogPolicy
+	Timeout               time.Duration
+	SensitiveFields       []string
+	RequireBatch          bool
+	RequireBinary         bool
+	Fallback              RawFallbackFunc
 }
 
 // DeclareOption customizes a decision Declaration or Spec[In, Out].
@@ -403,6 +404,7 @@ func Define[In, Out any](name string, opts ...DeclareOption) (Spec[In, Out], err
 		return Spec[In, Out]{}, fmt.Errorf("%w: output schema for %s: %w", ErrInvalid, name, err)
 	}
 	decl := Declaration{
+		inputType: reflect.TypeFor[In](), outputType: reflect.TypeFor[Out](),
 		Name:         name,
 		InputSchema:  inSchema,
 		OutputSchema: outSchema,

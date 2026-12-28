@@ -22,15 +22,15 @@ const (
 // APIKey) so constant-time hash comparison works on cache hits. Plaintext API
 // key secrets are NEVER stored in cache.
 type cachedAPIKey struct {
-	ID               string             `json:"id"`
-	Scope            scope.ScopeRef     `json:"scope"`
-	Name             string             `json:"name"`
-	Prefix           string             `json:"prefix"`
-	SecretHash       string             `json:"secret_hash"`
-	PrevSecretHash   string             `json:"prev_secret_hash,omitempty"`
-	PrevExpiresAt    *time.Time         `json:"prev_expires_at,omitempty"`
-	Creator          scope.PrincipalRef `json:"creator"`
-	AuthorityMode    AuthorityMode      `json:"authority_mode"`
+	ID               string               `json:"id"`
+	Scope            scope.ScopeRef       `json:"scope"`
+	Name             string               `json:"name"`
+	Prefix           string               `json:"prefix"`
+	SecretHash       string               `json:"secret_hash"`
+	PrevSecretHash   string               `json:"prev_secret_hash,omitempty"`
+	PrevExpiresAt    *time.Time           `json:"prev_expires_at,omitempty"`
+	Creator          scope.PrincipalRef   `json:"creator"`
+	AuthorityMode    AuthorityMode        `json:"authority_mode"`
 	Permissions      []string             `json:"permissions"`
 	ScopePolicy      secid.KeyScopePolicy `json:"scope_policy,omitempty"`
 	AllowedScopes    []scope.ScopeRef     `json:"allowed_scopes,omitempty"`
@@ -39,9 +39,9 @@ type cachedAPIKey struct {
 	RevokedAt        *time.Time           `json:"revoked_at,omitempty"`
 	RevokeReason     string               `json:"revoke_reason,omitempty"`
 	LastUsedAt       *time.Time           `json:"last_used_at,omitempty"`
-	CreatedAt        time.Time          `json:"created_at"`
-	UpdatedAt        time.Time          `json:"updated_at"`
-	IDVer            string             `json:"idv,omitempty"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
+	IDVer            string               `json:"idv,omitempty"`
 }
 
 func toCachedAPIKey(k APIKey) cachedAPIKey {
@@ -114,13 +114,27 @@ func (s *Service) negCacheTTL() time.Duration {
 	return defaultAPIKeyNegativeTTL
 }
 
+// KeySnapshotValidator lets shared stores reject stale key generations.
+type KeySnapshotValidator interface {
+	KeySnapshotCurrent(ctx context.Context, target scope.ScopeRef, id, hash string) (bool, error)
+}
+
+func (s *Service) currentKey(ctx context.Context, k cachedAPIKey) (bool, error) {
+	if v, ok := s.cfg.Store.(KeySnapshotValidator); ok && k.RevokedAt == nil {
+		return v.KeySnapshotCurrent(ctx, k.Scope, k.ID, k.SecretHash)
+	}
+	return true, nil
+}
+
 func (s *Service) readAPIKeyStamped(
 	ctx context.Context,
 	verKey kcache.Key,
 	dataKey func(ver string) (kcache.Key, error),
 	load func(context.Context) (APIKey, error),
 ) (APIKey, error) {
+	loaded := false
 	entry, err := uow.CacheReadStamped(ctx, s.cfg.Cache, verKey, dataKey, s.cfg.CacheTTL, s.negCacheTTL(), func(lctx context.Context) (kcache.Entry[cachedAPIKey], error) {
+		loaded = true
 		found, lerr := load(lctx)
 		if errors.Is(lerr, ErrNotFound) {
 			return kcache.Entry[cachedAPIKey]{Found: false}, nil
@@ -136,11 +150,20 @@ func (s *Service) readAPIKeyStamped(
 	if !entry.Found {
 		return APIKey{}, ErrNotFound
 	}
+	if !loaded {
+		current, err := s.currentKey(ctx, entry.Value)
+		if err != nil {
+			return APIKey{}, err
+		}
+		if !current {
+			return load(ctx)
+		}
+	}
 	return entry.Value.toAPIKey(), nil
 }
 
 func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string) (APIKey, error) {
-	if !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
+	if _, ok := s.cfg.Store.(KeySnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
 		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
 	}
 	hvk, err := apiKeyHashVerKey(secretHash)
@@ -168,7 +191,13 @@ func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string)
 		if snap.IDVer != "" && snap.ID != "" {
 			if ivk, ierr := apiKeyIDVerKey(snap.Scope, snap.ID); ierr == nil {
 				if raw, rhit, rerr := s.cfg.Cache.Get(ctx, ivk); rerr == nil && rhit && string(raw) == snap.IDVer {
-					return snap.toAPIKey(), nil
+					current, err := s.currentKey(ctx, snap)
+					if err != nil {
+						return APIKey{}, err
+					}
+					if current {
+						return snap.toAPIKey(), nil
+					}
 				}
 			}
 		}
@@ -218,7 +247,7 @@ func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string)
 }
 
 func (s *Service) getCached(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error) {
-	if !s.cacheActive() {
+	if _, ok := s.cfg.Store.(KeySnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() {
 		return s.cfg.Store.Get(ctx, target, keyID)
 	}
 	vk, err := apiKeyIDVerKey(target, keyID)
@@ -253,6 +282,6 @@ func (s *Service) invalidateKey(ctx context.Context, target scope.ScopeRef, keyI
 		}
 	}
 	if len(keys) > 0 {
-		_ = uow.CacheInvalidateAfterCommit(ctx, s.cfg.Cache, keys...)
+		s.cacheGuard.Invalidate(ctx, s.cfg.Cache, kcache.EffectiveEpochTTL(s.cfg.CacheTTL, s.cfg.CacheEpochTTL), keys...)
 	}
 }

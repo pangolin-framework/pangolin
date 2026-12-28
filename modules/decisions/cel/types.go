@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 )
 
 var (
@@ -404,17 +403,4 @@ func isValidIdent(s string) bool {
 		}
 	}
 	return true
-}
-
-func escapeLikeLiteral(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 4)
-	for i := range len(s) {
-		c := s[i]
-		if c == '\\' || c == '%' || c == '_' {
-			b.WriteByte('\\')
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
 }

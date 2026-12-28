@@ -305,29 +305,19 @@ func transpileStringMethod(n *callExpr, cols ColumnMap, negated bool) (func(*dat
 	if !ok {
 		return nil, fmt.Errorf("%w: %s argument must be string", ErrNotSQLTranspilable, n.name)
 	}
-	esc := escapeLikeLiteral(s)
-	var pattern string
 	switch n.name {
-	case "contains":
-		pattern = "%" + esc + "%"
-	case "startsWith":
-		pattern = esc + "%"
-	case "endsWith":
-		pattern = "%" + esc
+	case "contains", "startsWith", "endsWith":
 	default:
 		return nil, fmt.Errorf("%w: method %q is not SQL-transpilable", ErrNotSQLTranspilable, n.name)
 	}
-	if !negated {
-		return func(w *database.WhereBuilder) {
-			w.LikeEscape(col.Column, pattern, `\`)
-		}, nil
+	if negated && col.Nullable {
+		return nil, fmt.Errorf("%w: negated %s on nullable column %q has incompatible NULL semantics", ErrNotSQLTranspilable, n.name, col.Column)
 	}
-	if col.Nullable {
-		return nil, fmt.Errorf("%w: negated %s on nullable column %q has incompatible NULL semantics (guard with %s != null)", ErrNotSQLTranspilable, n.name, col.Column, col.Column)
+	apply := func(w *database.WhereBuilder) { w.MatchLiteral(col.Column, n.name, s) }
+	if negated {
+		return func(w *database.WhereBuilder) { w.Not(apply) }, nil
 	}
-	return func(w *database.WhereBuilder) {
-		w.Not(func(nb *database.WhereBuilder) { nb.LikeEscape(col.Column, pattern, `\`) })
-	}, nil
+	return apply, nil
 }
 
 // CompileTablePredicateSQL compiles a single-output boolean DMN decision table

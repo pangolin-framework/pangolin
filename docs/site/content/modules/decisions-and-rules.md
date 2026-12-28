@@ -39,3 +39,5 @@ panGOlin `v0.12.0` 提供 100% 純 Go 標準庫、零 CGO、跨 PostgreSQL / MyS
 - 遇到 `Undetermined` 保留原狀態不誤報也不誤解除；支援 `EventTime` 水位線防亂序。
 - **兩段分區鎖實表重算**：對象鎖更新狀態後，於同交易透過 `events/local`（`Engine.LocalHandler()` / `HandleLocalEvent`）觸發組鎖 `SELECT COUNT(*)` 實表重算，徹底杜絕 `+1 / -1` 增量漂移，並以單調 `transition_seq` 為冪等鍵寫入 Outbox。
 - 提供無副作用記憶體模擬 API `Simulate` 供規則發佈前預覽觸發時間軸。
+
+決策日誌依宣告型別遮蔽輸入及輸出，二進位欄位只保留摘要。三庫的 CEL 字串前綴、後綴及包含比對均區分大小寫。活躍成員轉組時會重新計算新舊兩組。

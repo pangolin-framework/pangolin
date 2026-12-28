@@ -39,3 +39,5 @@ panGOlin `v0.12.0` delivers a 100% pure Go stdlib, zero-CGO decision stack porta
 - Preserves state on `Undetermined` results and guards out-of-order `EventTime` inputs with `WatermarkLag`.
 - **Two-stage partition-locked recomputation**: Subject lock updates row state, then emits `SubjectActiveChanged` via `events/local` (`Engine.LocalHandler()` / `HandleLocalEvent`) so Stage 2 executes `SELECT COUNT(*)` under the group lock—eliminating `+1 / -1` counter drift.
 - Includes side-effect-free in-memory `Simulate` for pre-publish timeline previews.
+
+Decision logs redact inputs and outputs by declared type and digest binary fields. CEL prefix, suffix and substring predicates are case-sensitive on all three engines. Moving an active subject recomputes both groups.

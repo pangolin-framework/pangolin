@@ -8,8 +8,10 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/identity/webauthn"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/identityadapter"
+	"github.com/pangolin-framework/pangolin/platform/cache"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 )
 
@@ -78,5 +80,60 @@ func TestSessionStatusDoesNotExtendIdleDeadline(t *testing.T) {
 	now = now.Add(15 * time.Second)
 	if e = adapter.CheckSession(ctx, "a", a.ID, l.SessionID); !errors.Is(e, identity.ErrSessionRevoked) {
 		t.Fatal(e)
+	}
+}
+
+func TestWebAuthnACRBoundToVerifiedSession(t *testing.T) {
+	ctx := t.Context()
+	ks, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(ks, keyring.WithAutoInit(map[string]keyring.Algorithm{keyring.PurposeJWTSigning: keyring.AlgHS256}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := identity.NewService(identity.Config{Store: identity.NewMemoryStore(), KeyRing: kr, Issuer: "https://test", Audience: "api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := ids.CreateExternalAccount(ctx, "tenant", "reader@example.com", "reader", "Reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials := webauthn.NewMemoryStore()
+	if err := credentials.InsertCredential(ctx, webauthn.Credential{ID: "id", TenantID: "tenant", AccountID: acc.ID, CredentialID: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	challenges, err := cache.NewMemoryEphemeral(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wa, err := webauthn.NewService(webauthn.Config{RPID: "example.com", AllowedOrigins: []string{"https://example.com"}, Store: credentials, Challenges: challenges, Identity: ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := identityadapter.WebAuthnACR{Provider: webauthn.NewACRProvider(wa)}
+	if got := adapter.SupportedACRs("tenant"); len(got) != 1 || got[0] != webauthn.ACRLevelAAL3 {
+		t.Fatal(got)
+	}
+	for _, tc := range []struct {
+		amr  []string
+		want string
+	}{{[]string{"pwd", "totp"}, ""}, {[]string{"webauthn"}, webauthn.ACRLevelAAL3}} {
+		tok, err := ids.IssueTokensForPasskeyLogin(ctx, "tenant", acc.ID, tc.amr, true, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := op.ACRRequest{Tenant: "tenant", Subject: acc.ID, SessionID: tok.SessionID, MFAVerified: true}
+		if got, err := adapter.ResolveACR(ctx, req); err != nil || got != tc.want {
+			t.Errorf("amr=%v acr=%q err=%v", tc.amr, got, err)
+		}
+		if err := ids.RevokeSession(ctx, "tenant", acc.ID, tok.SessionID); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := adapter.ResolveACR(ctx, req); err != nil || got != "" {
+			t.Errorf("revoked acr=%q err=%v", got, err)
+		}
 	}
 }

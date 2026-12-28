@@ -8,6 +8,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/identity"
+	"github.com/pangolin-framework/pangolin/modules/identity/webauthn"
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 )
 
@@ -115,4 +116,23 @@ func (a *Adapter) CheckSession(ctx context.Context, tenant, subject, sid string)
 
 func (a *Adapter) RevokeSession(ctx context.Context, tenant, subject, sid string) error {
 	return a.service.RevokeSession(ctx, tenant, subject, sid)
+}
+
+// WebAuthnACR adapts the standalone WebAuthn verifier to the OP claim contract.
+type WebAuthnACR struct{ Provider *webauthn.ACRProvider }
+
+var _ op.ACRProvider = WebAuthnACR{}
+
+func (a WebAuthnACR) SupportedACRs(tenant string) []string {
+	if a.Provider == nil {
+		return nil
+	}
+	return a.Provider.SupportedACRs(tenant)
+}
+
+func (a WebAuthnACR) ResolveACR(ctx context.Context, req op.ACRRequest) (string, error) {
+	if a.Provider == nil {
+		return "", nil
+	}
+	return a.Provider.ResolveACR(ctx, req.Tenant, req.Subject, req.SessionID, req.MFAVerified)
 }

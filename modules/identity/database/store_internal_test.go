@@ -74,11 +74,12 @@ func TestScanSessionParseErrors(t *testing.T) {
 		s    fakeScanner
 	}{
 		{"scan err", fakeScanner{err: errors.New("boom")}},
-		{"bad rev bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", struct{}{}, false, now, now, now}}},
-		{"bad mfa bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, struct{}{}, now, now, now}}},
-		{"bad exp", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, "not-a-time", now, now}}},
-		{"bad created", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, now, "not-a-time", now}}},
-		{"bad seen", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, now, now, "not-a-time"}}},
+		{"bad rev bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", struct{}{}, false, false, now, now, now}}},
+		{"bad mfa bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, struct{}{}, false, now, now, now}}},
+		{"bad exp", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, false, "not-a-time", now, now}}},
+		{"bad created", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, false, now, "not-a-time", now}}},
+		{"bad seen", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, false, now, now, "not-a-time"}}},
+		{"bad webauthn bool", fakeScanner{vals: []any{"id", "a", "t1", int64(1), "h", "ip", "ua", false, false, struct{}{}, now, now, now}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

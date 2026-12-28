@@ -105,6 +105,15 @@ func TestStoreCRUDRotateRevokeTouchAndExpiryNotifications(t *testing.T) {
 	}
 
 	// Duplicate secret_hash / primary key fails with conflict error.
+	if current, err := store.KeySnapshotCurrent(ctx, t1, k1.ID, k1.SecretHash); err != nil || !current {
+		t.Fatalf("live key: %v %v", current, err)
+	}
+	if current, err := store.KeySnapshotCurrent(ctx, t2, k1.ID, k1.SecretHash); err != nil || current {
+		t.Fatalf("wrong tenant: %v %v", current, err)
+	}
+	if current, err := store.KeySnapshotCurrent(ctx, t1, k1.ID, k1.PrevSecretHash); err != nil || current {
+		t.Fatalf("old generation: %v %v", current, err)
+	}
 	if err := store.Create(ctx, k1); err == nil {
 		t.Fatalf("duplicate Create k1 succeeded, want error")
 	}
@@ -233,6 +242,9 @@ func TestStoreCRUDRotateRevokeTouchAndExpiryNotifications(t *testing.T) {
 		t.Fatalf("Revoke state mismatch: %+v, err=%v", revKey, err)
 	}
 	// Rotating an already revoked key returns ErrRevoked.
+	if current, err := store.KeySnapshotCurrent(ctx, t1, k1.ID, k1.SecretHash); err != nil || current {
+		t.Fatalf("revoked: %v %v", current, err)
+	}
 	if _, err := store.Rotate(ctx, t1, "ak_1", k1.SecretHash, "pgak_x", apikey.HashSecret("x"), "", nil, now); !errors.Is(err, apikey.ErrRevoked) {
 		t.Fatalf("Rotate revoked key = %v, want ErrRevoked", err)
 	}

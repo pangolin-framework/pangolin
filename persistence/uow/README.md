@@ -37,3 +37,7 @@ Resource 由 DI 綁定 DatabaseKey，PostgreSQL 以 Pool 身分預設；同根�
 ## v0.9.0 新增
 
 用 Within(ctx, Options{Propagation: Nested}, fn) 加入可寫交易。成功只合併，局部失敗於確認撤銷後回 ErrNestedRolledBack。先查 RollbackStatus，再判斷預期的業務錯誤。ForceRootRollback 會阻止整筆交易提交。Registry 在 Manager 建立時封存，Register 與 ValueResource 以純函式合併分支增量。MaxNestedDepth 和 MaxNestedCount 預設 8、128。
+
+`AuthCacheGuard.Invalidate` 在提交後刪除驗證快取的版本鍵。刪除失敗時重新寫入隨機版本，若寫入也失敗，該服務實例會持續略過快取。
+
+`WriteAfterRootDisposed` 在根交易釋放資源後，以原作用域開啟獨立寫入，即使原交易回滾也會執行。此程序內回呼受 HookTimeout 限制，失敗由 observer 回報，程序中斷時沒有持久重試保證。

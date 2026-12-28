@@ -38,3 +38,5 @@ panGOlin `v0.12.0` は 100% 純 Go 標準ライブラリ・CGO ゼロで Postgre
 - 即時状態・単発イベント・継続 `for`・途絶 `absentFor`・窓カウント `window`・グループ相関 `groupBy`・復帰ヒステリシス `clearFor`・複合ルールの全 8 種に対応。
 - `Undetermined` 時は既存状態を保持し、`EventTime` では `WatermarkLag` により遅延イベントを遮断。
 - **2 段階パーティションロック再計算**：対象ロック更新後に `events/local`（`Engine.LocalHandler()` / `HandleLocalEvent`）経由でグループロック内 `SELECT COUNT(*)` を実行し、`+1 / -1` ドリフトを根絶。公開前確認用の副作用ゼロ `Simulate` を提供します。
+
+決定ログでは宣言された型に従って入出力をマスクし、バイナリはダイジェストを保存します。CEL の前方一致、後方一致、部分一致では 3 種の DB すべてで大文字と小文字を区別します。アクティブなメンバーが移動すると移動元と移動先の両方を再計算します。

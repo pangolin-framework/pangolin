@@ -278,10 +278,13 @@ func TestWebAuthnAlgorithmsCeremoniesMFAAndACR(t *testing.T) {
 				t.Fatalf("MFA Verify = (%q, %v)", amr, err)
 			}
 			acr := webauthn.NewACRProvider(svc)
-			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, "s1", true); err != nil || got != webauthn.ACRLevelAAL3 {
+			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, "unrelated", true); err != nil || got != "" {
+				t.Errorf("unrelated session got %q, %v", got, err)
+			}
+			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, tokens.SessionID, true); err != nil || got != webauthn.ACRLevelAAL3 {
 				t.Fatalf("ResolveACR = (%q, %v)", got, err)
 			}
-			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, "s1", false); err != nil || got != "" {
+			if got, err := acr.ResolveACR(ctx, "t-1", acc.ID, tokens.SessionID, false); err != nil || got != "" {
 				t.Fatalf("ResolveACR(unverified) = (%q, %v)", got, err)
 			}
 		})

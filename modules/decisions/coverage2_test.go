@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,15 +173,18 @@ func TestDecisionsExtraCoverage(t *testing.T) {
 	if _, err := memLog.ListLogs(ctx, decisions.LogFilter{}); err == nil {
 		t.Fatal("expected scope denied")
 	}
-	errCount := 0
-	aw := decisions.NewAsyncLogWriter(errLogStore{err: errors.New("write fail")}, nil, 1, func(error) { errCount++ })
+	var errCount atomic.Int32
+	aw := decisions.NewAsyncLogWriter(errLogStore{err: errors.New("write fail")}, nil, 1, func(error) { errCount.Add(1) })
 	aw.Start()
 	aw.Enqueue(aCtx, decisions.DecisionLogRecord{DecisionID: "1", DecisionName: "x"})
 	aw.Enqueue(aCtx, decisions.DecisionLogRecord{DecisionID: "2", DecisionName: "x"})
 	aw.Enqueue(aCtx, decisions.DecisionLogRecord{DecisionID: "3", DecisionName: "x"})
-	_ = aw.Close(ctx)
-	if errCount == 0 {
-		t.Fatal("expected AsyncLogWriter error callback triggered")
+	if err := aw.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Every enqueue either overflows the queue or reaches the failing store.
+	if got := errCount.Load(); got != 3 {
+		t.Fatalf("error callbacks = %d, want 3", got)
 	}
 	// Nil service EvaluateBatch/EvaluateDynamic safety.
 	var nilSvc *decisions.Service
