@@ -461,7 +461,7 @@ func (a *adapter) SaveGrant(c context.Context, x *g.Grant) error {
 	}
 	if x.Subject != "" {
 		if x.RevokedAt == 0 {
-			if err := putSubjectIndex(c, a.cfg.Store, "sub_grant", x.Subject, x.ID); err != nil {
+			if _, err := a.putSubjectIndex(c, a.cfg.Store, "sub_grant", x.Subject, x.ID); err != nil {
 				return a.fail(err)
 			}
 		} else if err := dropSubjectIndex(c, a.cfg.Store, "sub_grant", x.Subject, x.ID); err != nil {
@@ -714,10 +714,9 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 							}
 							if changed {
 								revoked++
+							} else if _, err := db.Delete(c, subKind, idxKey, idxRev); err != nil {
+								return err
 							}
-						}
-						if _, err := db.Delete(c, subKind, idxKey, idxRev); err != nil {
-							return err
 						}
 					}
 					if done || len(ids) < 100 {
@@ -741,16 +740,33 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 		} else {
 			backfilled := 0
 			complete := true
+			var pending []pendingSubjectIndex
 			maybeBackfill := func(subKind, recSubject, id string) error {
-				if recSubject == "" || recSubject == subject {
+				if recSubject == "" || recSubject == subject || !complete {
 					return nil
+				}
+				key := subjectIndexKey(recSubject, id)
+				_, rev, err := db.Read(c, subKind, key)
+				if err != nil || rev > 0 {
+					return err
 				}
 				if backfilled >= maxBackfillPerCall {
 					complete = false
 					return nil
 				}
 				backfilled++
-				return putSubjectIndex(c, db, subKind, recSubject, id)
+				pending = append(pending, pendingSubjectIndex{
+					subKind: subKind,
+					key:     key,
+					ref:     subjectRef{ID: id, Subject: recSubject},
+				})
+				if len(pending) >= backfillSavepointBatch {
+					if err := s.flushSubjectIndexBatch(c, db, pending); err != nil {
+						return err
+					}
+					pending = pending[:0]
+				}
+				return nil
 			}
 			scan := func(kind string, handle func(id string) (bool, error)) error {
 				after := ""
@@ -812,6 +828,11 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 				return revokeSession(id)
 			}); err != nil {
 				return 0, err
+			}
+			if len(pending) > 0 {
+				if err := s.flushSubjectIndexBatch(c, db, pending); err != nil {
+					return 0, err
+				}
 			}
 			if complete {
 				if err := s.saveSubjectIndexState(c, db, stateRev, subjectIndexState{Ready: true}); err != nil {

@@ -51,7 +51,8 @@ func (a *adapter) saveConsent(ctx context.Context, x *g.Grant, cl Client) error 
 		return err
 	}
 	if con.Subject != "" && !con.Revoked {
-		return putSubjectIndex(ctx, a.cfg.Store, "sub_consent", con.Subject, x.ID)
+		_, err := a.putSubjectIndex(ctx, a.cfg.Store, "sub_consent", con.Subject, x.ID)
+		return err
 	}
 	return nil
 }

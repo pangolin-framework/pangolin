@@ -15,6 +15,7 @@ import (
 	"github.com/pangolin-framework/pangolin/persistence/sqlite"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/lock"
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 type trackingLocker struct {
@@ -370,4 +371,258 @@ func TestSubjectLeaseAcrossLocalDispatch(t *testing.T) {
 			})
 		}
 	}
+}
+
+type dueUOWSpyStore struct {
+	stateful.Store
+	mu     sync.Mutex
+	inUOW  bool
+	mode   uow.AccessMode
+	uowID  string
+	called int
+}
+
+func (s *dueUOWSpyStore) ListDueSubjects(ctx context.Context, now time.Time, limit int) ([]stateful.SubjectState, error) {
+	sc, ok := uow.Current(ctx)
+	s.mu.Lock()
+	s.called++
+	s.inUOW = ok
+	if ok {
+		s.mode = sc.Options().Mode
+		s.uowID = sc.ID()
+	} else {
+		s.mode = uow.AccessDefault
+		s.uowID = ""
+	}
+	s.mu.Unlock()
+	if !ok {
+		return nil, errors.New("ListDueSubjects called without active UOW")
+	}
+	return s.Store.ListDueSubjects(ctx, now, limit)
+}
+
+func TestScanDueEntersReadOnlyUOWForListDueSubjects(t *testing.T) {
+	ctx := bindTenant(t, "t-1")
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	dec, err := decisions.NewService(decisions.Config{Clock: clk})
+	must(t, err)
+	type in struct {
+		Match bool `json:"match"`
+	}
+	sp, err := decisions.Define[in, bool]("due.check")
+	must(t, err)
+	sp = sp.WithFallback(func(_ context.Context, i in) (bool, *float64, error) { return i.Match, nil, nil })
+	must(t, decisions.RegisterSpec(dec, sp))
+
+	res, err := sqlite.Open(sqlite.Config{Path: "stateful_due_uow", Memory: true, MaxOpen: 4})
+	must(t, err)
+	defer res.Pool().Close()
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second,
+		HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	must(t, err)
+	spy := &dueUOWSpyStore{Store: stateful.NewMemoryStore()}
+	eng, err := stateful.NewEngine(stateful.Config{Decisions: dec, Store: spy, UOW: mgr, Clock: clk})
+	must(t, err)
+	must(t, eng.RegisterRule(stateful.RuleSpec{ID: "r-due", DecisionName: "due.check", For: 5 * time.Second}))
+
+	_, err = eng.Ingest(ctx, stateful.Observation{RuleID: "r-due", SubjectKey: "s1", Input: json.RawMessage(`{"match":true}`)})
+	must(t, err)
+	clk.Advance(6 * time.Second)
+
+	n, err := eng.ScanDue(ctx, 10)
+	if err != nil || n != 1 || !spy.inUOW || spy.mode != uow.ReadOnly {
+		t.Fatalf("ScanDue outside UOW = (n=%d, err=%v, inUOW=%v, mode=%v), want (1, nil, true, ReadOnly)", n, err, spy.inUOW, spy.mode)
+	}
+	st, ok, err := spy.Store.GetSubjectState(ctx, "r-due", "s1")
+	must(t, err)
+	if !ok || st.State != stateful.StateActive {
+		t.Fatalf("subject state = %+v (ok=%v), want StateActive", st, ok)
+	}
+
+	var outerID string
+	err = mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
+		sc, _ := uow.Current(txCtx)
+		outerID = sc.ID()
+		_, serr := eng.ScanDue(txCtx, 10)
+		return serr
+	})
+	must(t, err)
+	if !spy.inUOW || spy.uowID != outerID {
+		t.Fatalf("ScanDue inside RW UOW used id=%q, want outer %q", spy.uowID, outerID)
+	}
+}
+
+type fakeScopeProvider struct{ kind string }
+
+func (p fakeScopeProvider) Kinds() []string { return []string{p.kind} }
+func (p fakeScopeProvider) Resolve(_ context.Context, pr scope.PrincipalRef, ref scope.ScopeRef) (scope.ScopeBinding, error) {
+	return scope.ScopeBinding{Principal: pr, Ref: ref, AuthorityRevision: "v1"}, nil
+}
+func (fakeScopeProvider) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+func bindCustomScope(t *testing.T, tenant, kind, id string) context.Context {
+	t.Helper()
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "ops"}, tenant, true
+	}
+	reg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn}, fakeScopeProvider{kind: kind})
+	must(t, err)
+	ctx, err := reg.Bind(context.Background(), scope.ScopeRef{TenantID: tenant, Kind: kind, ID: id})
+	must(t, err)
+	return ctx
+}
+
+func TestStatefulIdempotencyAndLockKeysAreScopeAndColonCollisionFree(t *testing.T) {
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	dec, err := decisions.NewService(decisions.Config{Clock: clk})
+	must(t, err)
+	type in struct {
+		Match bool `json:"match"`
+	}
+	sp, err := decisions.Define[in, bool]("col.check")
+	must(t, err)
+	sp = sp.WithFallback(func(_ context.Context, i in) (bool, *float64, error) { return i.Match, nil, nil })
+	must(t, decisions.RegisterSpec(dec, sp))
+
+	store := stateful.NewMemoryStore()
+	locker := &trackingLocker{inner: lock.NewMemory(lock.WithClock(clk))}
+	eng, err := stateful.NewEngine(stateful.Config{Decisions: dec, Store: store, Locker: locker, Clock: clk})
+	must(t, err)
+	must(t, eng.RegisterRule(stateful.RuleSpec{ID: "r1", DecisionName: "col.check"}))
+	must(t, eng.RegisterRule(stateful.RuleSpec{ID: "r1-grp", DecisionName: "col.check", GroupBy: "g", MinSubjects: 1}))
+	must(t, eng.RegisterRule(stateful.RuleSpec{ID: "r1-for", DecisionName: "col.check", For: 2 * time.Second}))
+
+	idemSeen := map[string]string{}
+	recordIdem := func(label string, evs []stateful.ConditionEvent) {
+		t.Helper()
+		if len(evs) == 0 {
+			t.Fatalf("%s emitted no events", label)
+		}
+		for _, ev := range evs {
+			if prev, dup := idemSeen[ev.IdempotencyKey]; dup {
+				t.Errorf("IdempotencyKey collision %q between %s and %s", ev.IdempotencyKey, prev, label)
+			}
+			idemSeen[ev.IdempotencyKey] = label
+		}
+	}
+
+	// 1. Same tenant, two distinct org scopes: Ingest (ungrouped + grouped) and ScanDue must produce distinct keys.
+	orgA := bindCustomScope(t, "t-1", "org", "org-a")
+	orgB := bindCustomScope(t, "t-1", "org", "org-b")
+	for _, sc := range []struct {
+		name string
+		ctx  context.Context
+	}{{"org-a", orgA}, {"org-b", orgB}} {
+		r, err := eng.Ingest(sc.ctx, stateful.Observation{RuleID: "r1", SubjectKey: "s1", Input: json.RawMessage(`{"match":true}`)})
+		must(t, err)
+		recordIdem(sc.name+"/ungrouped", r.EventsEmitted)
+
+		rg, err := eng.Ingest(sc.ctx, stateful.Observation{RuleID: "r1-grp", SubjectKey: "s1", GroupKey: "west", Input: json.RawMessage(`{"match":true}`)})
+		must(t, err)
+		recordIdem(sc.name+"/grouped", rg.EventsEmitted)
+
+		_, err = eng.Ingest(sc.ctx, stateful.Observation{RuleID: "r1-for", SubjectKey: "s1", Input: json.RawMessage(`{"match":true}`)})
+		must(t, err)
+	}
+	var scanEvs []stateful.ConditionEvent
+	obsEng, err := stateful.NewEngine(stateful.Config{
+		Decisions: dec, Store: store, Locker: locker, Clock: clk,
+		Outbox: outboxFunc(func(_ context.Context, ev stateful.ConditionEvent) error {
+			scanEvs = append(scanEvs, ev)
+			return nil
+		}),
+	})
+	must(t, err)
+	must(t, obsEng.RegisterRule(stateful.RuleSpec{ID: "r1-for", DecisionName: "col.check", For: 2 * time.Second}))
+	clk.Advance(3 * time.Second)
+	for _, sc := range []struct {
+		name string
+		ctx  context.Context
+	}{{"org-a", orgA}, {"org-b", orgB}} {
+		scanEvs = nil
+		n, err := obsEng.ScanDue(sc.ctx, 10)
+		must(t, err)
+		if n != 1 {
+			t.Fatalf("%s ScanDue = %d, want 1", sc.name, n)
+		}
+		recordIdem(sc.name+"/scandue", scanEvs)
+	}
+
+	// 2. Colon/escape collisions: SubjectKey "grp:west" vs GroupKey "west", "x:y" vs "x%3Ay", and scope ID "a:b"+"c" vs "a"+"b:c".
+	rSubjGrp, err := eng.Ingest(orgA, stateful.Observation{RuleID: "r1", SubjectKey: "grp:west", Input: json.RawMessage(`{"match":true}`)})
+	must(t, err)
+	recordIdem("subj=grp:west", rSubjGrp.EventsEmitted)
+
+	rColon, err := eng.Ingest(orgA, stateful.Observation{RuleID: "r1", SubjectKey: "x:y", Input: json.RawMessage(`{"match":true}`)})
+	must(t, err)
+	recordIdem("subj=x:y", rColon.EventsEmitted)
+
+	rEsc, err := eng.Ingest(orgA, stateful.Observation{RuleID: "r1", SubjectKey: "x%3Ay", Input: json.RawMessage(`{"match":true}`)})
+	must(t, err)
+	recordIdem("subj=x%3Ay", rEsc.EventsEmitted)
+
+	rSplit1, err := eng.Ingest(bindCustomScope(t, "t-1", "org", "a:b"), stateful.Observation{RuleID: "r1", SubjectKey: "c", Input: json.RawMessage(`{"match":true}`)})
+	must(t, err)
+	recordIdem("scope=a:b/subj=c", rSplit1.EventsEmitted)
+
+	rSplit2, err := eng.Ingest(bindCustomScope(t, "t-1", "org", "a"), stateful.Observation{RuleID: "r1", SubjectKey: "b:c", Input: json.RawMessage(`{"match":true}`)})
+	must(t, err)
+	recordIdem("scope=a/subj=b:c", rSplit2.EventsEmitted)
+
+	// Verify lock keys acquired for distinct scope/subject pairs are distinct (exclude ScanDue re-locking r1-for).
+	lockPair := func(label string, fn func()) string {
+		t.Helper()
+		locker.mu.Lock()
+		before := len(locker.acquired)
+		locker.mu.Unlock()
+		fn()
+		locker.mu.Lock()
+		defer locker.mu.Unlock()
+		if len(locker.acquired) <= before {
+			t.Fatalf("%s acquired no lock", label)
+		}
+		return locker.acquired[before]
+	}
+	l1 := lockPair("org-a/r1", func() {
+		_, err := eng.Ingest(orgA, stateful.Observation{RuleID: "r1", SubjectKey: "s1", Input: json.RawMessage(`{"match":false}`)})
+		must(t, err)
+	})
+	l2 := lockPair("org-b/r1", func() {
+		_, err := eng.Ingest(orgB, stateful.Observation{RuleID: "r1", SubjectKey: "s1", Input: json.RawMessage(`{"match":false}`)})
+		must(t, err)
+	})
+	l3 := lockPair("subj=x:y", func() {
+		_, err := eng.Ingest(orgA, stateful.Observation{RuleID: "r1", SubjectKey: "x:y", Input: json.RawMessage(`{"match":false}`)})
+		must(t, err)
+	})
+	l4 := lockPair("subj=x%3Ay", func() {
+		_, err := eng.Ingest(orgA, stateful.Observation{RuleID: "r1", SubjectKey: "x%3Ay", Input: json.RawMessage(`{"match":false}`)})
+		must(t, err)
+	})
+	l5 := lockPair("scope=a:b/subj=c", func() {
+		_, err := eng.Ingest(bindCustomScope(t, "t-1", "org", "a:b"), stateful.Observation{RuleID: "r1", SubjectKey: "c", Input: json.RawMessage(`{"match":false}`)})
+		must(t, err)
+	})
+	l6 := lockPair("scope=a/subj=b:c", func() {
+		_, err := eng.Ingest(bindCustomScope(t, "t-1", "org", "a"), stateful.Observation{RuleID: "r1", SubjectKey: "b:c", Input: json.RawMessage(`{"match":false}`)})
+		must(t, err)
+	})
+	seenLock := map[string]string{}
+	for label, key := range map[string]string{
+		"org-a/r1": l1, "org-b/r1": l2, "subj=x:y": l3, "subj=x%3Ay": l4,
+		"scope=a:b/subj=c": l5, "scope=a/subj=b:c": l6,
+	} {
+		if prev, dup := seenLock[key]; dup {
+			t.Errorf("lock key collision %q between %s and %s", key, prev, label)
+		}
+		seenLock[key] = label
+	}
+}
+
+type outboxFunc func(context.Context, stateful.ConditionEvent) error
+
+func (f outboxFunc) EmitConditionEvent(ctx context.Context, ev stateful.ConditionEvent) error {
+	return f(ctx, ev)
 }

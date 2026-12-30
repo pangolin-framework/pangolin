@@ -13,6 +13,8 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/identity"
 	"github.com/pangolin-framework/pangolin/modules/scim"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/keyring"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -425,5 +427,136 @@ func TestSCIMProvisioningWithSelfServiceRequireApprovalAndPendingGuard(t *testin
 	}
 	if _, err := svc.PatchUser(ctx, "scim-pend", []scim.PatchOperation{{Op: "replace", Path: "active", Value: true}}); !errors.Is(err, scim.ErrInvalid) {
 		t.Fatalf("reactivating pending account = %v, want ErrInvalid", err)
+	}
+}
+
+type readUOWSpySCIMStore struct {
+	scim.Store
+	mu     sync.Mutex
+	calls  []readUOWObs
+}
+
+type readUOWObs struct {
+	op    string
+	inUOW bool
+	mode  uow.AccessMode
+	id    string
+}
+
+func (s *readUOWSpySCIMStore) record(ctx context.Context, op string) {
+	sc, ok := uow.Current(ctx)
+	var obs readUOWObs
+	obs.op = op
+	obs.inUOW = ok
+	if ok {
+		obs.mode = sc.Options().Mode
+		obs.id = sc.ID()
+	}
+	s.mu.Lock()
+	s.calls = append(s.calls, obs)
+	s.mu.Unlock()
+}
+
+func (s *readUOWSpySCIMStore) GetUser(ctx context.Context, tenantID, id string) (scim.UserResource, bool, error) {
+	s.record(ctx, "GetUser")
+	return s.Store.GetUser(ctx, tenantID, id)
+}
+
+func (s *readUOWSpySCIMStore) ListUsers(ctx context.Context, tenantID string, q scim.ListQuery) ([]scim.UserResource, int, error) {
+	s.record(ctx, "ListUsers")
+	return s.Store.ListUsers(ctx, tenantID, q)
+}
+
+func (s *readUOWSpySCIMStore) GetGroup(ctx context.Context, tenantID, id string) (scim.GroupResource, bool, error) {
+	s.record(ctx, "GetGroup")
+	return s.Store.GetGroup(ctx, tenantID, id)
+}
+
+func (s *readUOWSpySCIMStore) ListGroups(ctx context.Context, tenantID string, q scim.ListQuery) ([]scim.GroupResource, int, error) {
+	s.record(ctx, "ListGroups")
+	return s.Store.ListGroups(ctx, tenantID, q)
+}
+
+func TestSCIMReadsEnterReadOnlyUOWWhenConfigured(t *testing.T) {
+	res, err := sqlite.Open(sqlite.Config{Path: "scim_read_uow", Memory: true, MaxOpen: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Pool().Close() })
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      2 * time.Second,
+		HookTimeout:         2 * time.Second,
+		MaxRequiresNewDepth: 2,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &readUOWSpySCIMStore{Store: scim.NewMemoryStore()}
+	svc, err := scim.NewService(scim.Config{
+		ProviderID: "entra",
+		Store:      spy,
+		UOW:        mgr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := bindTenant(t, "t-1")
+	u, err := svc.CreateUser(ctx, scim.UserResource{UserName: "alice@corp.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := svc.CreateGroup(ctx, scim.GroupResource{DisplayName: "Eng"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spy.calls = nil
+	if _, err := svc.GetUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ListUsers(ctx, "", 1, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetGroup(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ListGroups(ctx, "", 1, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(spy.calls) != 4 {
+		t.Fatalf("got %d read calls, want 4", len(spy.calls))
+	}
+	for _, c := range spy.calls {
+		if !c.inUOW || c.mode != uow.ReadOnly {
+			t.Errorf("%s outside ReadOnly UOW: inUOW=%v mode=%v", c.op, c.inUOW, c.mode)
+		}
+	}
+
+	// Inside an existing ReadOnly UOW, reuse the outer scope ID.
+	spy.calls = nil
+	var outerID string
+	if err := mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(roCtx context.Context) error {
+		sc, _ := uow.Current(roCtx)
+		outerID = sc.ID()
+		if _, err := svc.GetUser(roCtx, u.ID); err != nil {
+			return err
+		}
+		if _, err := svc.ListUsers(roCtx, "", 1, 10); err != nil {
+			return err
+		}
+		if _, err := svc.GetGroup(roCtx, g.ID); err != nil {
+			return err
+		}
+		_, err := svc.ListGroups(roCtx, "", 1, 10)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range spy.calls {
+		if !c.inUOW || c.id != outerID {
+			t.Errorf("%s did not reuse outer UOW %q: got inUOW=%v id=%q", c.op, outerID, c.inUOW, c.id)
+		}
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/apikey"
@@ -48,6 +50,42 @@ func MigrationsFor(engine dbport.Engine) fs.FS {
 type Store struct {
 	DB      *sql.DB
 	Dialect dbport.Dialect
+}
+
+type sqliteDBLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	sqliteWriteLocksMu sync.Mutex
+	sqliteWriteLocks   = map[*sql.DB]*sqliteDBLock{}
+)
+
+func (s *Store) lockSQLiteWrite(d dbport.Dialect) func() {
+	if s == nil || s.DB == nil || d.Effective().Engine != dbport.EngineSQLite {
+		return func() {}
+	}
+	db := s.DB
+	sqliteWriteLocksMu.Lock()
+	entry := sqliteWriteLocks[db]
+	if entry == nil {
+		entry = &sqliteDBLock{}
+		sqliteWriteLocks[db] = entry
+	}
+	entry.refs++
+	sqliteWriteLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		sqliteWriteLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqliteWriteLocks, db)
+		}
+		sqliteWriteLocksMu.Unlock()
+	}
 }
 
 // NewStore validates db and constructs a persistent API Key Store.
@@ -232,11 +270,14 @@ func (s *Store) Create(ctx context.Context, k apikey.APIKey) error {
 	if !k.AuthorityMode.Valid() {
 		return apikey.ErrInvalid
 	}
-	exec, _, err := s.resolveExec(ctx)
+	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
+	if !inUOW {
+		defer s.lockSQLiteWrite(d)()
+	}
 	perms := k.Permissions
 	if perms == nil {
 		perms = []string{}
@@ -362,11 +403,14 @@ func (s *Store) ListByCreator(ctx context.Context, target scope.ScopeRef, creato
 }
 
 func (s *Store) Rotate(ctx context.Context, target scope.ScopeRef, keyID, expectedSecretHash, newPrefix, newSecretHash, prevSecretHash string, prevExpiresAt *time.Time, now time.Time) (apikey.APIKey, error) {
-	exec, _, err := s.resolveExec(ctx)
+	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return apikey.APIKey{}, err
 	}
 	d := s.Dialect.Effective()
+	if !inUOW {
+		defer s.lockSQLiteWrite(d)()
+	}
 	tsNow := dbport.TimestampParam(d, now)
 	q := fmt.Sprintf(
 		"UPDATE %s SET prefix = %s, secret_hash = %s, prev_secret_hash = %s, prev_expires_at = %s, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND secret_hash = %s AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > %s)",
@@ -402,11 +446,14 @@ func (s *Store) Revoke(ctx context.Context, target scope.ScopeRef, keyID string,
 }
 
 func (s *Store) RevokeWithReason(ctx context.Context, target scope.ScopeRef, keyID, reason string, at time.Time) error {
-	exec, _, err := s.resolveExec(ctx)
+	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
+	if !inUOW {
+		defer s.lockSQLiteWrite(d)()
+	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET revoked_at = %s, revoke_reason = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND revoked_at IS NULL",
 		s.table(),
@@ -438,6 +485,9 @@ func (s *Store) TouchLastUsed(ctx context.Context, target scope.ScopeRef, keyID 
 		}
 	}
 	d := s.Dialect.Effective()
+	if !inUOW {
+		defer s.lockSQLiteWrite(d)()
+	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET last_used_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
@@ -474,11 +524,14 @@ func (s *Store) ListExpiringUnnotified(ctx context.Context, target scope.ScopeRe
 }
 
 func (s *Store) MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, keyID string, at time.Time) error {
-	exec, _, err := s.resolveExec(ctx)
+	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
+	if !inUOW {
+		defer s.lockSQLiteWrite(d)()
+	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET expiry_notified_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND expiry_notified_at IS NULL AND revoked_at IS NULL",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
@@ -499,11 +552,14 @@ func (s *Store) MarkExpiryNotified(ctx context.Context, target scope.ScopeRef, k
 // ReleaseExpiryNotificationClaim clears expiry_notified_at when the caller's
 // OnExpiring hook fails, matching claimedAt so another worker's claim is untouched.
 func (s *Store) ReleaseExpiryNotificationClaim(ctx context.Context, target scope.ScopeRef, keyID string, claimedAt time.Time) error {
-	exec, _, err := s.resolveExec(ctx)
+	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return err
 	}
 	d := s.Dialect.Effective()
+	if !inUOW {
+		defer s.lockSQLiteWrite(d)()
+	}
 	q := fmt.Sprintf(
 		"UPDATE %s SET expiry_notified_at = NULL WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND expiry_notified_at = %s",
 		s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), d.Placeholder(4), d.Placeholder(5),
@@ -539,51 +595,17 @@ func (s *Store) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, 
 	)
 	ts := dbport.TimestampParam(d, at)
 
-	revoke := func(exec queryExec) ([]apikey.APIKey, error) {
-		var out []apikey.APIKey
-		for {
-			rows, err := exec.queryWrite(ctx, sel, tenantID, userID, string(apikey.AuthorityModeCreatorBound))
-			if err != nil {
-				return nil, err
-			}
-			var batch []apikey.APIKey
-			for rows.Next() {
-				k, serr := scanAPIKey(rows)
-				if serr != nil {
-					rows.Close()
-					return nil, serr
-				}
-				batch = append(batch, k)
-			}
-			rerr := rows.Err()
-			rows.Close()
-			if rerr != nil {
-				return nil, rerr
-			}
-			if len(batch) == 0 {
-				return out, nil
-			}
-			for _, k := range batch {
-				n, uerr := exec.exec(ctx, upd, ts, reason, ts, k.Scope.TenantID, k.Scope.Kind, k.Scope.ID, k.ID, k.SecretHash)
-				if uerr != nil {
-					return nil, uerr
-				}
-				if n == 1 {
-					out = append(out, k)
-				}
-			}
-		}
-	}
 	if inUOW {
 		if err = uow.Check(ctx, true); err != nil {
 			return nil, err
 		}
-		out, rerr := revoke(exec)
+		out, rerr := s.revokeCreatorBoundWith(ctx, exec, sel, upd, tenantID, userID, reason, ts)
 		if rerr != nil {
 			return nil, uow.Fail(ctx, rerr)
 		}
 		return out, nil
 	}
+	defer s.lockSQLiteWrite(d)()
 	//archguard:allow-raw-sql reason=infrastructure apikey store atomic creator-bound revocation outside business UOW
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -594,7 +616,16 @@ func (s *Store) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, 
 			err = errors.Join(err, rollback)
 		}
 	}()
-	affected, err = revoke(stdExec{db: tx})
+	if d.Engine == dbport.EngineSQLite {
+		// Acquire the writer reservation with a parameterized zero-row UPDATE
+		// before the first SELECT so SQLite honors busy_timeout instead of
+		// failing with SQLITE_BUSY_SNAPSHOT when upgrading a WAL read snapshot.
+		reserve := fmt.Sprintf("UPDATE %s SET updated_at = updated_at WHERE tenant_id = %s AND id = %s", s.table(), d.Placeholder(1), d.Placeholder(2))
+		if _, err = tx.ExecContext(ctx, reserve, tenantID, ""); err != nil {
+			return nil, err
+		}
+	}
+	affected, err = s.revokeCreatorBoundWith(ctx, stdExec{db: tx}, sel, upd, tenantID, userID, reason, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -602,6 +633,60 @@ func (s *Store) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, 
 		return nil, err
 	}
 	return affected, nil
+}
+
+func (s *Store) revokeCreatorBoundWith(ctx context.Context, exec queryExec, sel, upd, tenantID, userID, reason string, ts any) ([]apikey.APIKey, error) {
+	var (
+		out          []apikey.APIKey
+		prevPairs    []string
+		zeroProgress int
+	)
+	for {
+		rows, err := exec.queryWrite(ctx, sel, tenantID, userID, string(apikey.AuthorityModeCreatorBound))
+		if err != nil {
+			return nil, err
+		}
+		var batch []apikey.APIKey
+		for rows.Next() {
+			k, serr := scanAPIKey(rows)
+			if serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			batch = append(batch, k)
+		}
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if len(batch) == 0 {
+			return out, nil
+		}
+		curPairs := make([]string, len(batch))
+		batchRevoked := 0
+		for i, k := range batch {
+			curPairs[i] = k.ID + ":" + k.SecretHash
+			n, uerr := exec.exec(ctx, upd, ts, reason, ts, k.Scope.TenantID, k.Scope.Kind, k.Scope.ID, k.ID, k.SecretHash)
+			if uerr != nil {
+				return nil, uerr
+			}
+			if n == 1 {
+				out = append(out, k)
+				batchRevoked++
+			}
+		}
+		if batchRevoked == 0 {
+			zeroProgress++
+			if slices.Equal(curPairs, prevPairs) || zeroProgress >= 4 {
+				return nil, fmt.Errorf("%w: creator-bound revocation made no progress", apikey.ErrConflict)
+			}
+			prevPairs = curPairs
+		} else {
+			zeroProgress = 0
+			prevPairs = nil
+		}
+	}
 }
 
 var (

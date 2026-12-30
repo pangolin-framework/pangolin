@@ -2,6 +2,7 @@ package oidcserver_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	op "github.com/pangolin-framework/pangolin/modules/oidcserver"
 	opdb "github.com/pangolin-framework/pangolin/modules/oidcserver/database"
 	"github.com/pangolin-framework/pangolin/modules/oidcserver/identityadapter"
+	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/audit"
 	"github.com/pangolin-framework/pangolin/security/keyring"
@@ -395,6 +397,360 @@ func TestRevokeSubjectGrantsIndexedAvoidsFullTenantScan(t *testing.T) {
 			if len(ids) != 0 {
 				t.Errorf("expected %s index entries purged by Cleanup, found %d", subKind, len(ids))
 			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shaPrefix32(v string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(v)))[:32] + ":"
+}
+
+func TestRevokeSubjectGrantsMultiCallBackfillOverBudget(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	tenant := "tbf500"
+	kr := must(keyring.NewManager(must(keyring.NewMemoryStore()), keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning:         keyring.AlgHS256,
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		"oidc." + tenant:                  keyring.AlgRS256,
+		"oidc.records." + tenant:          keyring.AlgAES256GCM,
+	})))
+	n := openNode(t, "sqlite", filepath.Join(t.TempDir(), "op-bf500.db"), kr)
+	enc := must(keyring.NewAESGCMEncryptor(kr, true))
+	dbStore := must(opdb.New(n.d, enc))
+	spy := &readCountingStore{Store: dbStore}
+	srv := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: spy, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	bound, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
+	}).Bind(ctx, scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRec := func(c context.Context, kind, id string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dbStore.Write(c, kind, id, 0, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nowUnix := clk.Now().Unix()
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		for i := range 220 {
+			sub := fmt.Sprintf("other-%03d", i)
+			gid := fmt.Sprintf("g-%03d", i)
+			writeRec(c, "grant", gid, g.Grant{ID: gid, Subject: sub, ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+			writeRec(c, "consent", gid, map[string]any{"Client": "app1", "Subject": sub, "Scopes": "openid", "Revoked": false})
+			writeRec(c, "session", fmt.Sprintf("s-%03d", i), map[string]any{"Subject": sub, "Session": fmt.Sprintf("ms-%03d", i), "expires_at": nowUnix + 3600})
+		}
+		for _, tgt := range []string{"target-1", "target-2", "target-3"} {
+			gid := "g-" + tgt
+			writeRec(c, "grant", gid, g.Grant{ID: gid, Subject: tgt, ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+			writeRec(c, "consent", gid, map[string]any{"Client": "app1", "Subject": tgt, "Scopes": "openid", "Revoked": false})
+			writeRec(c, "session", "s-"+tgt, map[string]any{"Subject": tgt, "Session": "missing-" + tgt, "expires_at": nowUnix + 3600})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inspectIndex := func() (total int, stateRev int64, ready bool) {
+		t.Helper()
+		if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+			for _, subKind := range []string{"sub_grant", "sub_consent", "sub_session"} {
+				ids, err := dbStore.IDs(c, subKind, "", 1000)
+				if err != nil {
+					return err
+				}
+				total += len(ids)
+			}
+			raw, rev, err := dbStore.Read(c, "index_state", "subject_index_v1")
+			if err != nil {
+				return err
+			}
+			stateRev = rev
+			if rev > 0 {
+				var st struct {
+					Ready bool `json:"ready"`
+				}
+				if err := json.Unmarshal(raw, &st); err != nil {
+					return err
+				}
+				ready = st.Ready
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return total, stateRev, ready
+	}
+
+	// Call 1: revokes target-1 (3), backfills 500 entries, does NOT seal yet.
+	if n1, err := srv.RevokeSubjectGrants(ctx, "target-1", "r1"); err != nil || n1 != 3 {
+		t.Fatalf("call 1 = (%d, %v), want (3, nil)", n1, err)
+	}
+	total1, rev1, ready1 := inspectIndex()
+	if total1 != 500 || rev1 != 0 || ready1 {
+		t.Fatalf("after call 1: total=%d rev=%d ready=%v, want total=500 rev=0 ready=false", total1, rev1, ready1)
+	}
+
+	// Call 2: revokes target-2 (3), advances past 500 and seals index Ready=true.
+	if n2, err := srv.RevokeSubjectGrants(ctx, "target-2", "r2"); err != nil || n2 != 3 {
+		t.Fatalf("call 2 = (%d, %v), want (3, nil)", n2, err)
+	}
+	total2, rev2, ready2 := inspectIndex()
+	if total2 != 663 || rev2 == 0 || !ready2 {
+		t.Fatalf("after call 2: total=%d rev=%d ready=%v, want total=663 rev>0 ready=true", total2, rev2, ready2)
+	}
+
+	// Call 3: uses sealed index O(K) for target-3.
+	spy.reset()
+	var n3 int
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		var rerr error
+		n3, rerr = srv.RevokeSubjectGrants(c, "target-3", "r3")
+		return rerr
+	}); err != nil {
+		t.Fatalf("call 3 err: %v", err)
+	}
+	if n3 != 3 {
+		t.Fatalf("call 3 revoked=%d, want 3", n3)
+	}
+	if got := spy.total("grant", "consent", "session"); got > 6 {
+		t.Fatalf("call 3 scanned %d records across grant/consent/session, want <= 6", got)
+	}
+}
+
+func TestRevokeSubjectGrantsScanIndexPreservesCollidingPrefixOtherSubject(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	tenant := "tcoll"
+	kr := must(keyring.NewManager(must(keyring.NewMemoryStore()), keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning:         keyring.AlgHS256,
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		"oidc." + tenant:                  keyring.AlgRS256,
+		"oidc.records." + tenant:          keyring.AlgAES256GCM,
+	})))
+	n := openNode(t, "sqlite", filepath.Join(t.TempDir(), "op-coll.db"), kr)
+	enc := must(keyring.NewAESGCMEncryptor(kr, true))
+	dbStore := must(opdb.New(n.d, enc))
+	srv := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: dbStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	bound, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
+	}).Bind(ctx, scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bobKey := shaPrefix32("alice") + "ffffffffffffffffffffffffffffffff"
+	aliceOrphanKey := shaPrefix32("alice") + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	writeRec := func(c context.Context, kind, id string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dbStore.Write(c, kind, id, 0, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		writeRec(c, "index_state", "subject_index_v1", map[string]any{"ready": true})
+		writeRec(c, "grant", "g-bob", g.Grant{ID: "g-bob", Subject: "bob", ClientID: "app1", Scopes: "openid"})
+		writeRec(c, "sub_grant", bobKey, map[string]any{"id": "g-bob", "sub": "bob"})
+		writeRec(c, "sub_grant", aliceOrphanKey, map[string]any{"id": "g-missing", "sub": "alice"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if r, err := srv.RevokeSubjectGrants(ctx, "alice", "collision"); err != nil || r != 0 {
+		t.Fatalf("RevokeSubjectGrants(alice) = (%d, %v), want (0, nil)", r, err)
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		raw, rev, err := dbStore.Read(c, "grant", "g-bob")
+		if err != nil || rev == 0 {
+			t.Fatalf("bob grant missing: rev=%d err=%v", rev, err)
+		}
+		var gr g.Grant
+		if err := json.Unmarshal(raw, &gr); err != nil {
+			return err
+		}
+		if gr.RevokedAt != 0 {
+			t.Fatalf("bob grant unexpectedly revoked: %+v", gr)
+		}
+		if _, rev, err := dbStore.Read(c, "sub_grant", bobKey); err != nil || rev == 0 {
+			t.Fatalf("bob colliding-prefix sub_grant index deleted: rev=%d err=%v", rev, err)
+		}
+		if _, rev, err := dbStore.Read(c, "sub_grant", aliceOrphanKey); err != nil || rev != 0 {
+			t.Fatalf("alice orphan sub_grant index retained: rev=%d err=%v", rev, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type faultInjectStore struct {
+	op.Store
+	mu          sync.Mutex
+	onWriteHook func(kind, id string, rev int64) error
+}
+
+func (s *faultInjectStore) Write(ctx context.Context, kind, id string, rev int64, data []byte) error {
+	s.mu.Lock()
+	hook := s.onWriteHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(kind, id, rev); err != nil {
+			return err
+		}
+	}
+	return s.Store.Write(ctx, kind, id, rev, data)
+}
+
+func TestRevokeSubjectGrantsConcurrentInitialBackfillAndSaveError(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	tenant := "trace"
+	kr := must(keyring.NewManager(must(keyring.NewMemoryStore()), keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning:         keyring.AlgHS256,
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		"oidc." + tenant:                  keyring.AlgRS256,
+		"oidc.records." + tenant:          keyring.AlgAES256GCM,
+	})))
+	n := openNode(t, "sqlite", filepath.Join(t.TempDir(), "op-race.db"), kr)
+	enc := must(keyring.NewAESGCMEncryptor(kr, true))
+	dbStore := must(opdb.New(n.d, enc))
+	bound, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
+	}).Bind(ctx, scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		raw, _ := json.Marshal(g.Grant{ID: "g-legacy", Subject: "bob", ClientID: "app1", Scopes: "openid"})
+		return dbStore.Write(c, "grant", "g-legacy", 0, raw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part B first (before sealing): non-conflict Write error on index_state must propagate, not be swallowed.
+	errKeyringOffline := errors.New("keyring offline")
+	errStore := &faultInjectStore{
+		Store: dbStore,
+		onWriteHook: func(kind, _ string, _ int64) error {
+			if kind == "index_state" {
+				return errKeyringOffline
+			}
+			return nil
+		},
+	}
+	srvErr := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: errStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	if _, err := srvErr.RevokeSubjectGrants(ctx, "nobody", "save-err"); !errors.Is(err, errKeyringOffline) {
+		t.Fatalf("expected errKeyringOffline to propagate, got %v", err)
+	}
+
+	// Part A1: simulated unique violation on initial sub_grant and index_state inserts inside outer RW UOW must not poison root UOW.
+	var (
+		subOnce   bool
+		stateOnce bool
+		raceMu    sync.Mutex
+	)
+	raceStore := &faultInjectStore{
+		Store: dbStore,
+		onWriteHook: func(kind, _ string, rev int64) error {
+			raceMu.Lock()
+			defer raceMu.Unlock()
+			if kind == "sub_grant" && rev == 0 && !subOnce {
+				subOnce = true
+				return database.ErrUniqueViolation
+			}
+			if kind == "index_state" && rev == 0 && !stateOnce {
+				stateOnce = true
+				return database.ErrUniqueViolation
+			}
+			return nil
+		},
+	}
+	srvRace := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: raceStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		_, rerr := srvRace.RevokeSubjectGrants(c, "nobody", "unique-race")
+		return rerr
+	}); err != nil {
+		t.Fatalf("outer RW UOW poisoned by simulated unique race: %v", err)
+	}
+
+	// Part A2: 6 goroutines concurrently enter initial backfill inside outer RW UOWs.
+	srv := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: dbStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+				_, rerr := srv.RevokeSubjectGrants(c, "nobody", "concurrent-init")
+				return rerr
+			})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Errorf("concurrent initial backfill err: %v", e)
+		}
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		raw, rev, err := dbStore.Read(c, "index_state", "subject_index_v1")
+		if err != nil || rev == 0 {
+			t.Fatalf("index_state not sealed: rev=%d err=%v", rev, err)
+		}
+		var st struct {
+			Ready bool `json:"ready"`
+		}
+		if err := json.Unmarshal(raw, &st); err != nil || !st.Ready {
+			t.Fatalf("index_state=%s err=%v, want ready=true", raw, err)
 		}
 		return nil
 	}); err != nil {

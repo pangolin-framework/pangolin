@@ -464,25 +464,48 @@ func (s *Service) resolveProvider(ctx context.Context, tenantID string, decl Dec
 		}
 	}
 	if s.cfg.VersionSource != nil {
-		if tenantID != "" && tenantID != HostTenantID {
-			pv, ok, err := s.cfg.VersionSource.LookupPublished(ctx, tenantID, decl.Name)
+		var (
+			pv     PublishedVersion
+			ok     bool
+			source ResolutionSource
+			vsErr  error
+		)
+		lookup := func(rCtx context.Context) error {
+			if tenantID != "" && tenantID != HostTenantID {
+				p, found, err := s.cfg.VersionSource.LookupPublished(rCtx, tenantID, decl.Name)
+				if err != nil {
+					vsErr = err
+					return err
+				}
+				if found {
+					pv = p
+					ok = true
+					source = SourceTenantPublished
+					return nil
+				}
+			}
+			p, found, err := s.cfg.VersionSource.LookupPublished(rCtx, HostTenantID, decl.Name)
 			if err != nil {
+				vsErr = err
+				return err
+			}
+			if found {
+				pv = p
+				ok = true
+				source = SourceHostPublished
+			}
+			return nil
+		}
+		_, inUOW := uow.Current(ctx)
+		_, hasScope := scope.Current(ctx)
+		if !inUOW && s.cfg.UOWManager != nil && hasScope {
+			if err := s.cfg.UOWManager.Within(ctx, uow.Options{Mode: uow.ReadOnly}, lookup); err != nil {
+				if vsErr != nil {
+					err = vsErr
+				}
 				return nil, "", nil, "", &UndeterminedReason{Code: CodeProviderUnavailable, Message: err.Error(), Cause: err}
 			}
-			if ok {
-				pName := pv.Provider
-				if pName == "" {
-					pName = decl.Provider
-				}
-				p, exists := getProv(pName)
-				if !exists {
-					return nil, "", nil, "", &UndeterminedReason{Code: CodeProviderUnavailable, Message: "published provider not found: " + pName}
-				}
-				return p, pv.ModelVersion, pv.Payload, SourceTenantPublished, nil
-			}
-		}
-		pv, ok, err := s.cfg.VersionSource.LookupPublished(ctx, HostTenantID, decl.Name)
-		if err != nil {
+		} else if err := lookup(ctx); err != nil {
 			return nil, "", nil, "", &UndeterminedReason{Code: CodeProviderUnavailable, Message: err.Error(), Cause: err}
 		}
 		if ok {
@@ -492,9 +515,13 @@ func (s *Service) resolveProvider(ctx context.Context, tenantID string, decl Dec
 			}
 			p, exists := getProv(pName)
 			if !exists {
-				return nil, "", nil, "", &UndeterminedReason{Code: CodeProviderUnavailable, Message: "host published provider not found: " + pName}
+				prefix := "published provider not found: "
+				if source == SourceHostPublished {
+					prefix = "host published provider not found: "
+				}
+				return nil, "", nil, "", &UndeterminedReason{Code: CodeProviderUnavailable, Message: prefix + pName}
 			}
-			return p, pv.ModelVersion, pv.Payload, SourceHostPublished, nil
+			return p, pv.ModelVersion, pv.Payload, source, nil
 		}
 	}
 	if decl.Fallback != nil {

@@ -105,6 +105,10 @@ DO $$ BEGIN
     CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
   END IF;
 END $$;
+DROP SCHEMA IF EXISTS pangolin_scim CASCADE;
+DROP SCHEMA IF EXISTS pangolin_decisions_stateful CASCADE;
+DROP SCHEMA IF EXISTS pangolin_decisions_cel CASCADE;
+DROP SCHEMA IF EXISTS pangolin_decisions CASCADE;
 DROP SCHEMA IF EXISTS pangolin_tenantmanagement CASCADE;
 DROP SCHEMA IF EXISTS pangolin_approval CASCADE;
 DROP SCHEMA IF EXISTS pangolin_filemanagement CASCADE;
@@ -170,6 +174,15 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		defer db.Close()
 
 		tables := []string{
+			"pangolin_scim_group_members",
+			"pangolin_scim_groups",
+			"pangolin_scim_users",
+			"pangolin_decisions_stateful_group_states",
+			"pangolin_decisions_stateful_subject_states",
+			"pangolin_decisions_cel_test_cases",
+			"pangolin_decisions_cel_ruleset_versions",
+			"pangolin_decisions_decision_logs",
+			"pangolin_identity_webauthn_credentials",
 			"pangolin_tenantmanagement_tenants",
 			"pangolin_approval_delegations",
 			"pangolin_approval_tasks",

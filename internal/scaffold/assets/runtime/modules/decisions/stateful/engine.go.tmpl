@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -125,12 +127,24 @@ func (e *Engine) withSubject(ctx context.Context, key string, fn func(context.Co
 	return e.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, run)
 }
 
+func escKeyPart(s string) string {
+	return strings.ReplaceAll(url.PathEscape(s), ":", "%3A")
+}
+
 func subjLockKey(ref scope.ScopeRef, ruleID, subject string) string {
-	return fmt.Sprintf("stf:subj:%s:%s:%s:%s:%s", ref.TenantID, ref.Kind, ref.ID, ruleID, subject)
+	return fmt.Sprintf("stf:subj:%s:%s:%s:%s:%s", escKeyPart(ref.TenantID), escKeyPart(ref.Kind), escKeyPart(ref.ID), escKeyPart(ruleID), escKeyPart(subject))
 }
 
 func grpLockKey(ref scope.ScopeRef, ruleID, group string) string {
-	return fmt.Sprintf("stf:grp:%s:%s:%s:%s:%s", ref.TenantID, ref.Kind, ref.ID, ruleID, group)
+	return fmt.Sprintf("stf:grp:%s:%s:%s:%s:%s", escKeyPart(ref.TenantID), escKeyPart(ref.Kind), escKeyPart(ref.ID), escKeyPart(ruleID), escKeyPart(group))
+}
+
+func subjIdempotencyKey(ref scope.ScopeRef, ruleID, subject string, seq int64) string {
+	return fmt.Sprintf("stf:subj:%s:%s:%s:%s:%s:%d", escKeyPart(ref.TenantID), escKeyPart(ref.Kind), escKeyPart(ref.ID), escKeyPart(ruleID), escKeyPart(subject), seq)
+}
+
+func grpIdempotencyKey(ref scope.ScopeRef, ruleID, group string, seq int64) string {
+	return fmt.Sprintf("stf:grp:%s:%s:%s:%s:%s:%d", escKeyPart(ref.TenantID), escKeyPart(ref.Kind), escKeyPart(ref.ID), escKeyPart(ruleID), escKeyPart(group), seq)
 }
 
 type leaseKey struct{ root, key string }
@@ -354,7 +368,7 @@ func (e *Engine) Ingest(ctx context.Context, obs Observation) (IngestResult, err
 		for _, et := range evTypes {
 			ev := ConditionEvent{
 				EventType:      et,
-				IdempotencyKey: fmt.Sprintf("stf:%s:%s:%s:%d", b.Ref.TenantID, rule.ID, st.SubjectKey, st.TransitionSeq),
+				IdempotencyKey: subjIdempotencyKey(b.Ref, rule.ID, st.SubjectKey, st.TransitionSeq),
 				TenantID:       b.Ref.TenantID,
 				Scope:          b.Ref,
 				RuleID:         rule.ID,
@@ -425,7 +439,7 @@ func (e *Engine) RecomputeGroup(ctx context.Context, chg SubjectActiveChanged) (
 		gs.TransitionSeq++
 		emitted = append(emitted, ConditionEvent{
 			EventType:      EventConditionStarted,
-			IdempotencyKey: fmt.Sprintf("stf:%s:%s:grp:%s:%d", b.Ref.TenantID, rule.ID, chg.GroupKey, gs.TransitionSeq),
+			IdempotencyKey: grpIdempotencyKey(b.Ref, rule.ID, chg.GroupKey, gs.TransitionSeq),
 			TenantID:       b.Ref.TenantID,
 			Scope:          b.Ref,
 			RuleID:         rule.ID,
@@ -443,7 +457,7 @@ func (e *Engine) RecomputeGroup(ctx context.Context, chg SubjectActiveChanged) (
 		gs.TransitionSeq++
 		emitted = append(emitted, ConditionEvent{
 			EventType:      EventConditionEnded,
-			IdempotencyKey: fmt.Sprintf("stf:%s:%s:grp:%s:%d", b.Ref.TenantID, rule.ID, chg.GroupKey, gs.TransitionSeq),
+			IdempotencyKey: grpIdempotencyKey(b.Ref, rule.ID, chg.GroupKey, gs.TransitionSeq),
 			TenantID:       b.Ref.TenantID,
 			Scope:          b.Ref,
 			RuleID:         rule.ID,
@@ -476,7 +490,18 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 		return 0, scope.ErrDenied
 	}
 	now := e.now()
-	due, err := e.cfg.Store.ListDueSubjects(ctx, now, limit)
+	var due []SubjectState
+	listDue := func(rCtx context.Context) error {
+		var lerr error
+		due, lerr = e.cfg.Store.ListDueSubjects(rCtx, now, limit)
+		return lerr
+	}
+	var err error
+	if _, inUOW := uow.Current(ctx); !inUOW && e.cfg.UOW != nil {
+		err = e.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadOnly}, listDue)
+	} else {
+		err = listDue(ctx)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -512,7 +537,7 @@ func (e *Engine) ScanDue(ctx context.Context, limit int) (int, error) {
 			for _, et := range evTypes {
 				ev := ConditionEvent{
 					EventType:      et,
-					IdempotencyKey: fmt.Sprintf("stf:%s:%s:%s:%d", b.Ref.TenantID, rule.ID, st.SubjectKey, st.TransitionSeq),
+					IdempotencyKey: subjIdempotencyKey(b.Ref, rule.ID, st.SubjectKey, st.TransitionSeq),
 					TenantID:       b.Ref.TenantID, Scope: b.Ref, RuleID: rule.ID, ScopeKey: st.SubjectKey,
 					TransitionSeq: st.TransitionSeq, OccurredAt: now,
 				}
