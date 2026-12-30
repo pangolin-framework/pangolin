@@ -941,9 +941,19 @@ def _validate_main_branch_push(
     expected_hotfix = f"hotfix/v{version_text}" if version_text else "hotfix/vX.Y.Z"
     return [
         f"refs/heads/main merge source {parent2[:7]} is not on {remote}/rc or {remote}/{expected_hotfix}.",
-        f"Valid paths: (1) promote via `rc` (`git push {remote} rc`, confirm CI green, then `git merge --no-ff rc`), "
-        f"or (2) hotfix (`git push {remote} {expected_hotfix}`, confirm CI green, then `git merge --no-ff {expected_hotfix}`).",
+        f"Valid paths: (1) promote via `rc` (`git push {remote} rc`, confirm CI green, then `git merge --no-ff rc -m \"release vX.Y.Z\" -m \"- <release details>\"`), "
+        f"or (2) hotfix (`git push {remote} {expected_hotfix}`, confirm CI green, then `git merge --no-ff {expected_hotfix} -m \"release vX.Y.Z\" -m \"- <hotfix details>\"`).",
     ]
+
+
+def _validate_branch_merge_messages(local_sha: str, remote_sha: str, remote: str, root: Path) -> list[str]:
+    zero_sha = "0" * 40
+    if remote_sha != zero_sha and contracts._git_commit_exists(root, remote_sha):
+        exclude_args: tuple[str, ...] = ("--not", remote_sha)
+    else:
+        exclude_args = ("--not", f"--remotes={remote}")
+    violations = contracts.collect_merge_policy_violations(root=root, target_rev=local_sha, exclude_args=exclude_args)
+    return [f"{sha[:7]} ({title!r}): " + "; ".join(errs) for sha, title, errs in violations]
 
 
 def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
@@ -1082,6 +1092,13 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                 for err in branch_errors:
                     print(f"          - {err}", file=sys.stderr)
                 return 1
+            merge_errors = _validate_branch_merge_messages(local_sha, _remote_sha, remote, root)
+            if merge_errors:
+                print(f"[BLOCKED] Pre-push guard rejected merge commit message(s) on {remote_ref}:", file=sys.stderr)
+                for err in merge_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                print('[HINT   ] Amend with: git commit --amend -m "<合併原因 Title>" -m "- <合併細節 Body>"', file=sys.stderr)
+                return 1
             print(f"[OK] Pre-push branch-flow guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
             continue
         if remote_ref == "refs/heads/rc":
@@ -1091,7 +1108,24 @@ def _verify_prepush_stdin(root: Path = ROOT, remote: str = "origin") -> int:
                 for err in branch_errors:
                     print(f"          - {err}", file=sys.stderr)
                 return 1
+            merge_errors = _validate_branch_merge_messages(local_sha, _remote_sha, remote, root)
+            if merge_errors:
+                print(f"[BLOCKED] Pre-push guard rejected merge commit message(s) on {remote_ref}:", file=sys.stderr)
+                for err in merge_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                print('[HINT   ] Amend with: git commit --amend -m "<合併原因 Title>" -m "- <合併細節 Body>"', file=sys.stderr)
+                return 1
             print(f"[OK] Pre-push branch-flow guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
+            continue
+        if remote_ref.startswith("refs/heads/"):
+            merge_errors = _validate_branch_merge_messages(local_sha, _remote_sha, remote, root)
+            if merge_errors:
+                print(f"[BLOCKED] Pre-push guard rejected merge commit message(s) on {remote_ref}:", file=sys.stderr)
+                for err in merge_errors:
+                    print(f"          - {err}", file=sys.stderr)
+                print('[HINT   ] Amend with: git commit --amend -m "<合併原因 Title>" -m "- <合併細節 Body>"', file=sys.stderr)
+                return 1
+            print(f"[OK] Pre-push release-safety guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)
             continue
         if not is_release_tag:
             print(f"[OK] Pre-push release-safety guard passed for {remote_ref} (full CI runs on GitHub Actions).", file=sys.stderr)

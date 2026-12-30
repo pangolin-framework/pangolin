@@ -18,6 +18,17 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = "github.com/pangolin-framework/pangolin"
+MERGE_POLICY_BASELINE = "df61885f31feb8cd8305885a297d5f74620f4b10"
+_MAIN_MERGE_POLICY_BASELINE = "1b15cf45dbde61ca468e126b18b67d578c63478f"
+MIN_MERGE_TITLE_NONSPACE_LEN = 10
+_FORBIDDEN_MERGE_TITLE_RE = re.compile(
+    r"^(?:"
+    r"merge\s+(?:branch|remote-tracking\s+branch|pull\s+request|tag|commit)\b"
+    r"|merge\s+from\s+"
+    r"|merge\s+.+\s+into\s+"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def load(path):
@@ -315,9 +326,117 @@ def check_data(root=ROOT):
     return {"groups": len(matrix["groups"]), "named_subtests": sum(len(g["subtests"]) for g in matrix["groups"]), "profiles": 3, "fixture_files": len(fixtures["files"])}
 
 
+def _git_clean_env():
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    return env
+
+
+def _git_commit_exists(root, rev):
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "cat-file", "-e", f"{rev}^{{commit}}"],
+        cwd=root,
+        env=_git_clean_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return res.returncode == 0
+
+
+def _existing_merge_baselines(root=ROOT, baselines=None):
+    candidates = (MERGE_POLICY_BASELINE, _MAIN_MERGE_POLICY_BASELINE) if baselines is None else tuple(baselines)
+    return [b for b in candidates if b and _git_commit_exists(root, b)]
+
+
+def validate_merge_commit_message(message):
+    """Validate a new merge commit message (Title = reason, blank line, Body = details)."""
+    normalized = (message or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line for line in normalized.split("\n") if not line.startswith("#")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    errors = []
+    if not lines or not lines[0].strip():
+        return ["merge commit title (line 1) must not be empty"]
+    title = lines[0].strip()
+    if _FORBIDDEN_MERGE_TITLE_RE.search(title):
+        errors.append(f"forbidden default/plumbing merge title: {title!r}")
+    if len("".join(title.split())) < MIN_MERGE_TITLE_NONSPACE_LEN:
+        errors.append(f"merge commit title is too short ({len(''.join(title.split()))} < {MIN_MERGE_TITLE_NONSPACE_LEN} non-space chars): {title!r}")
+    if len(lines) < 3:
+        errors.append("merge commit requires a blank line on line 2 and a non-empty body from line 3 onward")
+        return errors
+    if lines[1].strip() != "":
+        errors.append("merge commit line 2 must be a blank line separating title and body")
+    if not "\n".join(lines[2:]).strip():
+        errors.append("merge commit body (line 3+) must not be empty")
+    return errors
+
+
+def collect_merge_policy_violations(root=ROOT, target_rev="HEAD", exclude_args=(), baselines=None):
+    """Return list of `(sha, title, errors)` for violating merge commits reachable from `target_rev`."""
+    root = Path(root)
+    if not _git_commit_exists(root, target_rev):
+        return []
+    # In `git rev-list`, `--not` is a stateful toggle rather than a unary prefix;
+    # emit `--not` exactly once before all excluded commits/refs.
+    exclusions = [arg for arg in exclude_args if arg != "--not"]
+    exclusions.extend(_existing_merge_baselines(root, baselines))
+    args = ["git", "-c", "core.quotepath=false", "rev-list", "--merges", target_rev]
+    if exclusions:
+        args.append("--not")
+        args.extend(exclusions)
+    rev_res = subprocess.run(
+        args,
+        cwd=root,
+        env=_git_clean_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    shas = [line.strip() for line in rev_res.stdout.splitlines() if line.strip()]
+    violations = []
+    for sha in shas:
+        msg_res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "log", "-1", "--format=%B", sha],
+            cwd=root,
+            env=_git_clean_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        msg = msg_res.stdout
+        title = next((line.strip() for line in msg.splitlines() if line.strip()), "")
+        errs = validate_merge_commit_message(msg)
+        if errs:
+            violations.append((sha, title, errs))
+    return violations
+
+
+def check_merge_commits(root=ROOT, target_rev="HEAD", exclude_args=(), baselines=None):
+    violations = collect_merge_policy_violations(root=root, target_rev=target_rev, exclude_args=exclude_args, baselines=baselines)
+    if not violations:
+        return
+    details = []
+    for sha, title, errs in violations:
+        details.append(f"  - {sha[:7]} ({title!r}): " + "; ".join(errs))
+    raise ValueError(
+        "merge commit message policy violation:\n"
+        + "\n".join(details)
+        + '\nFix with: git commit --amend -m "<合併原因 Title>" -m "- <合併細節 Body>"'
+    )
+
+
 def check(root=ROOT):
     import product_version
     framework_version = product_version.check(root)
+    if _go_git_scope(root):
+        check_merge_commits(root)
     result = check_data(root)
     check_api(load(root / "tests/contract/api.json"), api_surface(root))
     packages = json_stream(command(["go", "list", "-json", *go_packages(root)], root))

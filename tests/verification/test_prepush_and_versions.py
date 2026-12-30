@@ -12,6 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_release_versions
+import contracts
 import local_ci
 
 
@@ -491,7 +492,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
 
             # 2. Cut 1.0.0-rc.1 on rc -> push rc passes; tags before rc push or mixed with rc blocked.
             git("checkout", "rc")
-            git("merge", "--no-ff", "develop", "-m", "rc(v1.0.0-rc.1): open release candidate")
+            git("merge", "--no-ff", "develop", "-m", "rc(v1.0.0-rc.1): open release candidate", "-m", "- Promote v1.0.0 features for release candidate verification.")
             set_version("1.0.0-rc.1")
             git("add", "-A")
             git("commit", "-m", "release(v1.0.0-rc.1): cut v1.0.0-rc.1")
@@ -566,7 +567,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             c_dev_100 = git("rev-parse", "HEAD")
             git("push", "origin", "develop")
             git("checkout", "main")
-            git("merge", "--no-ff", "develop", "-m", "bypass rc")
+            git("merge", "--no-ff", "develop", "-m", "bypass rc gate check", "-m", "- Negative test attempting to bypass rc promotion.")
             c_bypass_main = git("rev-parse", "HEAD")
             code, err = prepush(f"refs/heads/main {c_bypass_main} refs/heads/main {c_base}\n")
             self.assertEqual(code, 1)
@@ -596,14 +597,14 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             git("merge", "--no-ff", "--no-commit", "rc")
             (repo / "sneaky.txt").write_text("unverified edit\n", encoding="utf-8")
             git("add", "sneaky.txt")
-            git("commit", "-m", "release v1.0.0 with sneaky edit")
+            git("commit", "-m", "release v1.0.0 with sneaky edit", "-m", "- Negative test with unverified edit on merge commit.")
             c_sneaky = git("rev-parse", "HEAD")
             code, err = prepush(f"refs/heads/main {c_sneaky} refs/heads/main {c_base}\n")
             self.assertEqual(code, 1)
             self.assertIn("tree", err.lower())
             git("reset", "--hard", c_base)
 
-            git("merge", "--no-ff", "rc", "-m", "release v1.0.0")
+            git("merge", "--no-ff", "rc", "-m", "release v1.0.0", "-m", "- Deliver verified v1.0.0 release.")
             c_main_100 = git("rev-parse", "HEAD")
             code, _ = prepush(f"refs/heads/main {c_main_100} refs/heads/main {c_base}\n")
             self.assertEqual(code, 0)
@@ -617,7 +618,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             git("commit", "-m", "release(v1.0.1): hotfix")
             c_hf1 = git("rev-parse", "HEAD")
             git("checkout", "main")
-            git("merge", "--no-ff", "hotfix/v1.0.1", "-m", "release v1.0.1")
+            git("merge", "--no-ff", "hotfix/v1.0.1", "-m", "release v1.0.1", "-m", "- Ship v1.0.1 hotfix.")
             c_main_101 = git("rev-parse", "HEAD")
             code, err = prepush(f"refs/heads/main {c_main_101} refs/heads/main {c_main_100}\n")
             self.assertEqual(code, 1)
@@ -630,7 +631,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
 
             # 6. Anti-bypass: disguising ahead origin/develop inside hotfix/v1.0.2 must be blocked.
             git("checkout", "develop")
-            git("merge", "--no-ff", "-X", "theirs", "main", "-m", "sync v1.0.1 into develop")
+            git("merge", "--no-ff", "-X", "theirs", "main", "-m", "sync v1.0.1 into develop", "-m", "- Backport v1.0.1 hotfix release.")
             (repo / "ahead.txt").write_text("next gen\n", encoding="utf-8")
             git("add", "ahead.txt")
             git("commit", "-m", "feat: next gen")
@@ -641,11 +642,138 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
             git("commit", "-m", "disguised develop as hotfix")
             git("push", "origin", "hotfix/v1.0.2")
             git("checkout", "main")
-            git("merge", "--no-ff", "hotfix/v1.0.2", "-m", "release v1.0.2")
+            git("merge", "--no-ff", "hotfix/v1.0.2", "-m", "release v1.0.2", "-m", "- Negative test with disguised ahead develop commit.")
             c_main_102 = git("rev-parse", "HEAD")
             code, err = prepush(f"refs/heads/main {c_main_102} refs/heads/main {c_main_101}\n")
             self.assertEqual(code, 1)
             self.assertIn("origin/develop", err)
+
+    def test_merge_commit_message_policy_and_baseline_exemption(self):
+        # (a) Forbidden plumbing titles rejected even with a body.
+        for bad_title in (
+            "Merge branch 'feat/demo'",
+            "Merge remote-tracking branch 'origin/main'",
+            "Merge pull request #12 from org/feat",
+            "Merge tag 'v1.0.0'",
+            "Merge commit 'abc1234'",
+            "Merge from feat/demo",
+            "Merge feat/demo into develop",
+        ):
+            with self.subTest(bad_title=bad_title):
+                errs = contracts.validate_merge_commit_message(f"{bad_title}\n\n- Some substantive detail.")
+                self.assertTrue(errs, f"expected rejection for {bad_title!r}")
+
+        # (b) Missing blank line, missing body, comment-only body, and short title rejected.
+        for label, bad_msg in (
+            ("empty", ""),
+            ("single-line", "fix(v1.0.0): harden cache recovery"),
+            ("no-blank-line", "fix(v1.0.0): harden cache recovery\n- details immediately on line 2"),
+            ("comment-only-body", "fix(v1.0.0): harden cache recovery\n\n# only comment"),
+            ("short-title", "fix bug\n\n- details"),
+        ):
+            with self.subTest(case=label):
+                errs = contracts.validate_merge_commit_message(bad_msg)
+                self.assertTrue(errs, f"expected rejection for {label!r}")
+
+        # (c) Valid reason-title + blank line + details-body accepted (including release v1.0.0).
+        for good_msg in (
+            "release v1.0.0\n\n- Deliver verified v1.0.0 release.",
+            "fix(v1.0.0): harden cache recovery and hooks\n\n- Self-healing BypassOrRecover.\n- Defer revocation hooks via AfterCommit.",
+        ):
+            with self.subTest(good_msg=good_msg.splitlines()[0]):
+                self.assertEqual(contracts.validate_merge_commit_message(good_msg), [])
+
+        # (d) Baseline SHA exemption in a disposable repo + bare origin.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            remote_dir = root / "origin.git"
+            repo.mkdir()
+            env = check_release_versions._git_subprocess_env()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8", env=env
+                ).stdout.strip()
+
+            def prepush(stdin_text: str) -> tuple[int, str]:
+                stderr = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO(stdin_text)), mock.patch("sys.stderr", stderr):
+                    code = local_ci._verify_prepush_stdin(root=repo, remote="origin")
+                return code, stderr.getvalue()
+
+            subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True, env=env)
+            git("init", "-b", "develop")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            git("remote", "add", "origin", str(remote_dir))
+
+            (repo / "base.txt").write_text("base\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-m", "initial commit")
+            c_base = git("rev-parse", "HEAD")
+
+            # Legacy merge with default Git plumbing message before baseline.
+            git("checkout", "-b", "legacy-feature", c_base)
+            (repo / "legacy.txt").write_text("legacy\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-m", "feat: legacy")
+            git("checkout", "develop")
+            git("merge", "--no-ff", "legacy-feature", "-m", "Merge branch 'legacy-feature'")
+            c_baseline = git("rev-parse", "HEAD")
+            git("push", "origin", "develop")
+
+            with mock.patch.object(contracts, "MERGE_POLICY_BASELINE", c_baseline):
+                # Exempt baseline itself passes both contracts and pre-push checks.
+                contracts.check_merge_commits(repo)
+                self.assertFalse((repo / ".cache").exists(), "merge policy check must not create .cache in target repo")
+                code, err = prepush(f"refs/heads/develop {c_baseline} refs/heads/develop {c_base}\n")
+                self.assertEqual(code, 0, err)
+
+                # New valid --no-ff merge on top of baseline passes both checks.
+                git("checkout", "-b", "feat/good", c_baseline)
+                (repo / "good.txt").write_text("good\n", encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-m", "feat: good change")
+                git("checkout", "develop")
+                git("merge", "--no-ff", "feat/good", "-m", "feat: integrate good change", "-m", "- Add good.txt with policy-compliant merge message.")
+                c_good = git("rev-parse", "HEAD")
+                contracts.check_merge_commits(repo)
+                code, err = prepush(f"refs/heads/develop {c_good} refs/heads/develop {c_baseline}\n")
+                self.assertEqual(code, 0, err)
+
+                # New default plumbing merge fails closed in both contracts and pre-push (update + new branch).
+                git("checkout", "-b", "feat/bad", c_good)
+                (repo / "bad.txt").write_text("bad\n", encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-m", "feat: bad merge test")
+                git("checkout", "develop")
+                git("merge", "--no-ff", "feat/bad", "-m", "Merge branch 'feat/bad'")
+                c_bad = git("rev-parse", "HEAD")
+                with self.assertRaises(ValueError):
+                    contracts.check_merge_commits(repo)
+                code, err = prepush(f"refs/heads/develop {c_bad} refs/heads/develop {c_good}\n")
+                self.assertEqual(code, 1)
+                self.assertIn("BLOCKED", err)
+                code, err = prepush(f"refs/heads/new-branch {c_bad} refs/heads/new-branch {'0' * 40}\n")
+                self.assertEqual(code, 1)
+                self.assertIn("BLOCKED", err)
+                git("reset", "--hard", c_good)
+
+                # New body-less merge also fails closed.
+                git("checkout", "-b", "feat/no-body", c_good)
+                (repo / "nobody.txt").write_text("no body\n", encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-m", "feat: no body merge test")
+                git("checkout", "develop")
+                git("merge", "--no-ff", "feat/no-body", "-m", "fix(v1.0.0): valid title without body")
+                c_nobody = git("rev-parse", "HEAD")
+                with self.assertRaises(ValueError):
+                    contracts.check_merge_commits(repo)
+                code, err = prepush(f"refs/heads/develop {c_nobody} refs/heads/develop {c_good}\n")
+                self.assertEqual(code, 1)
+                self.assertIn("body", err.lower())
+                git("reset", "--hard", c_good)
 
 
 if __name__ == "__main__":
