@@ -86,6 +86,7 @@ description: >-
    - 推送 `develop`、`feat/*`、`fix/*`、`hotfix/*` 等一般分支**不再要求本機 Docker 驗證章**，直接交由 GitHub Actions 驗證。
    - 推送 `rc` 強制 `VERSION` 不得為 `-dev`；推送 `main` 強制 `VERSION` 為正式版 `X.Y.Z`、必須是基於 `origin/main` 的 `--no-ff` merge commit（tree 與第二父節點完全一致），且來源僅限遠端 `origin/rc`（已切為同版號）或 `origin/hotfix/vX.Y.Z`（且不得夾帶領先 `origin/main` 的 `origin/develop` commit）。
    - 推送任何 release tag 時，`.githooks/pre-push` 自動強制檢查不可變硬鎖 + 雙線歸屬（正式 tag 鎖 `origin/main`、`-rc.N` tag 鎖 `origin/rc`、禁推 `-dev` tag）+ 動態 Go 子模組 tag 齊全度 + 精確 `VERSION`／子模組 `go.mod` 一致性 + 真實 `go get`。**禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
+   - 所有**新** `--no-ff` merge commit（`df61885f` 及之前歷史豁免）必須以雙 `-m` 格式提供「合併原因 Title（禁用 `Merge branch/from/into` 流水帳）+ 空行 + 實質細節 Body」，由 `scripts/contracts.py check` 與 `.githooks/pre-push` 共同把關。
 3. **按需局部除錯（僅於遠端 CI 報錯或深度除錯時使用）**：
    - `python scripts/local_ci.py --only <gate> --pkg <pkg>`（支援 `--keep-compose` / `--down-compose` 與原子雜湊快取）。
 
@@ -96,22 +97,22 @@ description: >-
 常駐三條主線為 `develop` → `rc` → `main`（非 RC 期間 `rc` 須對齊 `main`），另搭配兩類短命 hotfix 分支：`hotfix/vX.Y.0-rc.N`（自 `rc` 切出，僅合回 `rc`）與 `hotfix/vX.Y.Z`（自 `main` 切出，僅合回 `main`）。
 
 1. **開啟 RC 與發布預發版（`vX.Y.0-rc.1`）**：
-   - `git checkout rc && git merge --no-ff develop -m "rc(vX.Y.0-rc.1): open release candidate"`，切版 commit 固定格式：`release(vX.Y.0-rc.1): cut vX.Y.0-rc.1 manifests, runtime bundle, and sub-module requires`（`VERSION = X.Y.0-rc.1`，全部可發布子模組 `go.mod` 對齊 `vX.Y.0-rc.1`，禁止殘留 `X.Y.0-dev`；敘述性文件保留現行最新正式版安裝範例直至轉正）。
+   - `git checkout rc && git merge --no-ff develop -m "rc(vX.Y.0-rc.1): open release candidate" -m "- Open vX.Y.0-rc.1 release candidate from validated develop changes."`，切版 commit 固定格式：`release(vX.Y.0-rc.1): cut vX.Y.0-rc.1 manifests, runtime bundle, and sub-module requires`（`VERSION = X.Y.0-rc.1`，全部可發布子模組 `go.mod` 對齊 `vX.Y.0-rc.1`，禁止殘留 `X.Y.0-dev`；敘述性文件保留現行最新正式版安裝範例直至轉正）。
    - **RC Stage 1**：`git push origin rc` → 等待 `ci.yml`（含逐子模組獨立 `go get`）與 `docs.yml` 全綠。
    - **RC Stage 2a / 2b**：先推全部 `<submod>/vX.Y.0-rc.1`，再單獨推 `vX.Y.0-rc.1` → `release.yml` 建立 GitHub **Pre-release** 並**跳過 GitHub Pages 部署**（絕不覆蓋正式官網）。
    - **RC 期間避免衝突建議**：若同時開發下一版新功能，先留在 `feat/*` 分支，待正式版發布與同步完成後再合入 `develop`。
 2. **RC 實測發現問題（RC Hotfix → `vX.Y.0-rc.N`）**：
    - 自 `rc` 切 `hotfix/vX.Y.0-rc.N` → 修錯並切版 `X.Y.0-rc.N` → **先 `git push origin hotfix/vX.Y.0-rc.N` 等遠端 CI 全綠**（連 `rc` 都不被紅燈污染）。
-   - `git checkout rc && git merge --no-ff hotfix/vX.Y.0-rc.N -m "release vX.Y.0-rc.N"` → 推 `rc` → Stage 2a/2b 推 `vX.Y.0-rc.N`（`-rc.1` 不可刪改，修正一律升號）。
+   - `git checkout rc && git merge --no-ff hotfix/vX.Y.0-rc.N -m "release vX.Y.0-rc.N" -m "- Integrate verified RC hotfix fixes for vX.Y.0-rc.N."` → 推 `rc` → Stage 2a/2b 推 `vX.Y.0-rc.N`（`-rc.1` 不可刪改，修正一律升號）。
 3. **RC 轉正與發布正式版（`vX.Y.0`）**：
    - **一律先在 `rc` 切正並跑完最後一次全綠 CI，禁止把切版 commit 直接塞進 `main`！**
    - 在 `rc` 切版 commit（固定格式：`release(vX.Y.0): cut vX.Y.0 manifests, runtime bundle, release notes, evidence, and docs`），完成 `VERSION = X.Y.0`、全子模組 `go.mod` 與三語系網站實審 → `git push origin rc` → 等遠端 `ci.yml` + `docs.yml` 全綠。
-   - **合併 `rc` 至 `main`（一律 `--no-ff`，不得混入未驗證改動）**：`git checkout main && git merge --no-ff rc -m "release vX.Y.0"`（tree 必須與 `rc` 100% 相同；`main` 的 first-parent 歷史保持每版唯一 `release vX.Y.0` 節點）。
+   - **合併 `rc` 至 `main`（一律 `--no-ff`，不得混入未驗證改動）**：`git checkout main && git merge --no-ff rc -m "release vX.Y.0" -m "- Deliver verified vX.Y.0 release (see docs/release-notes/X.Y.0.md)."`（tree 必須與 `rc` 100% 相同；`main` 的 first-parent 歷史保持每版唯一 `release vX.Y.0` 節點）。
    - **Stable Stage 1**：`git push origin main` → 等待 `ci.yml` + `docs.yml` 全綠。
    - **Stable Stage 2a / 2b**：先推全部 `<submod>/vX.Y.0`，再單獨推 `vX.Y.0` → `release.yml` 建立正式 GitHub Release 並部署正式 GitHub Pages。
 4. **線上正式版修補（Main Hotfix → `vX.Y.Z`）**：
    - 自 `main` 切 `hotfix/vX.Y.Z` → 修錯並切版 `X.Y.Z` → **先 `git push origin hotfix/vX.Y.Z` 等遠端 CI 全綠**（不得夾帶領先 `origin/main` 的 `origin/develop` commit）。
-   - `git checkout main && git merge --no-ff hotfix/vX.Y.Z -m "release vX.Y.Z"` → 推 `main` → Stage 2a/2b 推 `vX.Y.Z`。
+   - `git checkout main && git merge --no-ff hotfix/vX.Y.Z -m "release vX.Y.Z" -m "- Ship verified vX.Y.Z hotfix (see docs/release-notes/X.Y.Z.md)."` → 推 `main` → Stage 2a/2b 推 `vX.Y.Z`。
    - **Hotfix 回流順序**：`main` → `rc`（空窗期 ff；若正有 RC 進行中則 merge 並跑 CI）→ `develop`。
 5. **不可變 Annotated Tag 與 3-Tag 拆分硬鎖**：
    - 根模組 Tag 建於對應主線合併節點上：`git tag -a vX.Y.Z -m "panGOlin Framework vX.Y.Z"`（RC 同理：`vX.Y.0-rc.N`）。
@@ -124,5 +125,5 @@ description: >-
      1. **Stage 2a（先推全部動態掃描的子模組 tag）**：`git push origin <submod1>/<TAG> <submod2>/<TAG> ...`
      2. **Stage 2b（最後單獨推根模組 tag）**：`git push origin <TAG>`
 6. **發版後同步與遠端操作保護**：
-   - 正式版發布完成後：先將 `rc` fast-forward 對齊 `main`（`git checkout rc && git merge --ff-only main`），再將 `main` 同步回 `develop` → 向維護者確認下一預計版號 → 凍結剛發布正式版的 Docusaurus 快照（`docs(versioning): freeze vX.Y.Z tri-locale Docusaurus snapshot`）→ 推進開發主線至 `<next>-dev`（`chore(version): advance develop to <next>-dev`）。
+   - 正式版發布完成後：先將 `rc` fast-forward 對齊 `main`（`git checkout rc && git merge --ff-only main`），再將 `main` 同步回 `develop`（若產生 `--no-ff` merge commit，同樣須附原因 Title 與 `- ` 細節 Body）→ 向維護者確認下一預計版號 → 凍結剛發布正式版的 Docusaurus 快照（`docs(versioning): freeze vX.Y.Z tri-locale Docusaurus snapshot`）→ 推進開發主線至 `<next>-dev`（`chore(version): advance develop to <next>-dev`）。
    - 未經維護者明確指示，**禁止執行 `git push`、`git push --force`、刪除或移動遠端 tag**。

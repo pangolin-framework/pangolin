@@ -265,6 +265,9 @@ func (a *adapter) interact(w http.ResponseWriter, r *http.Request, x *g.AuthnSes
 			if e = save(c, a.cfg.Store, "session", digest(sess.ID), 0, sessionLink{ExpiresAt: sess.ExpiresAt.Unix(), Subject: sess.AccountID, Session: sess.ID}); e != nil {
 				return g.StatusFailure, a.fail(e)
 			}
+			if _, e = a.putSubjectIndex(c, a.cfg.Store, "sub_session", sess.AccountID, digest(sess.ID)); e != nil {
+				return g.StatusFailure, a.fail(e)
+			}
 		} else if link.Subject != sess.AccountID || link.Session != sess.ID || link.Revoked {
 			return rejected()
 		}

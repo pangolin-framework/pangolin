@@ -128,6 +128,13 @@ func (s *Service) withinWrite(ctx context.Context, fn func(context.Context) erro
 	return s.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, fn)
 }
 
+func (s *Service) withinRead(ctx context.Context, fn func(context.Context) error) error {
+	if _, ok := uow.Current(ctx); ok || s.cfg.UOW == nil {
+		return fn(ctx)
+	}
+	return s.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadOnly}, fn)
+}
+
 func newID(prefix string) (string, error) {
 	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -233,10 +240,11 @@ func (s *Service) CreateUser(ctx context.Context, req UserResource) (UserResourc
 		if s.cfg.Identity != nil {
 			email := identityEmail(u)
 			acc, err := s.cfg.Identity.CreateExternalAccountWithOptions(txCtx, identity.ExternalAccountRequest{
-				TenantID:    ref.TenantID,
-				Email:       email,
-				Username:    u.UserName,
-				DisplayName: u.DisplayName,
+				TenantID:     ref.TenantID,
+				Email:        email,
+				Username:     u.UserName,
+				DisplayName:  u.DisplayName,
+				InitialState: identity.StateActive,
 			})
 			if err != nil {
 				return mapIdentityErr(err)
@@ -267,8 +275,15 @@ func (s *Service) GetUser(ctx context.Context, id string) (UserResource, error) 
 	if err != nil {
 		return UserResource{}, err
 	}
-	u, ok, err := s.cfg.Store.GetUser(ctx, ref.TenantID, id)
-	if err != nil {
+	var (
+		u  UserResource
+		ok bool
+	)
+	if err := s.withinRead(ctx, func(rCtx context.Context) error {
+		var rerr error
+		u, ok, rerr = s.cfg.Store.GetUser(rCtx, ref.TenantID, id)
+		return rerr
+	}); err != nil {
 		return UserResource{}, err
 	}
 	if !ok {
@@ -288,10 +303,17 @@ func (s *Service) ListUsers(ctx context.Context, filter string, startIndex, coun
 		return ListResponse{}, err
 	}
 	startIndex, count = s.normalizePage(startIndex, count)
-	items, total, err := s.cfg.Store.ListUsers(ctx, ref.TenantID, ListQuery{
-		Filter: expr, StartIndex: startIndex, Count: count,
-	})
-	if err != nil {
+	var (
+		items []UserResource
+		total int
+	)
+	if err := s.withinRead(ctx, func(rCtx context.Context) error {
+		var rerr error
+		items, total, rerr = s.cfg.Store.ListUsers(rCtx, ref.TenantID, ListQuery{
+			Filter: expr, StartIndex: startIndex, Count: count,
+		})
+		return rerr
+	}); err != nil {
 		return ListResponse{}, err
 	}
 	return ListResponse{
@@ -461,7 +483,7 @@ func (s *Service) reconcileUserActivationTx(txCtx context.Context, ref scope.Sco
 	if !wasActive && nextActive {
 		if s.cfg.Identity != nil && u.AccountID != "" {
 			if _, err := s.cfg.Identity.ActivateAccountSystem(txCtx, ref.TenantID, u.AccountID); err != nil {
-				return err
+				return mapIdentityErr(err)
 			}
 		}
 		if err := s.syncUserRolesTx(txCtx, ref, u); err != nil {
@@ -480,7 +502,7 @@ func (s *Service) deprovisionUserTx(txCtx context.Context, ref scope.ScopeRef, u
 	}
 	if s.cfg.Identity != nil && u.AccountID != "" {
 		if _, err := s.cfg.Identity.SuspendAccountSystem(txCtx, ref.TenantID, u.AccountID, reason); err != nil {
-			return err
+			return mapIdentityErr(err)
 		}
 	}
 	if s.cfg.APIKeys != nil {
@@ -623,8 +645,15 @@ func (s *Service) GetGroup(ctx context.Context, id string) (GroupResource, error
 	if err != nil {
 		return GroupResource{}, err
 	}
-	g, ok, err := s.cfg.Store.GetGroup(ctx, ref.TenantID, id)
-	if err != nil {
+	var (
+		g  GroupResource
+		ok bool
+	)
+	if err := s.withinRead(ctx, func(rCtx context.Context) error {
+		var rerr error
+		g, ok, rerr = s.cfg.Store.GetGroup(rCtx, ref.TenantID, id)
+		return rerr
+	}); err != nil {
 		return GroupResource{}, err
 	}
 	if !ok {
@@ -644,10 +673,17 @@ func (s *Service) ListGroups(ctx context.Context, filter string, startIndex, cou
 		return ListResponse{}, err
 	}
 	startIndex, count = s.normalizePage(startIndex, count)
-	items, total, err := s.cfg.Store.ListGroups(ctx, ref.TenantID, ListQuery{
-		Filter: expr, StartIndex: startIndex, Count: count,
-	})
-	if err != nil {
+	var (
+		items []GroupResource
+		total int
+	)
+	if err := s.withinRead(ctx, func(rCtx context.Context) error {
+		var rerr error
+		items, total, rerr = s.cfg.Store.ListGroups(rCtx, ref.TenantID, ListQuery{
+			Filter: expr, StartIndex: startIndex, Count: count,
+		})
+		return rerr
+	}); err != nil {
 		return ListResponse{}, err
 	}
 	return ListResponse{

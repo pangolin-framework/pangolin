@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -188,6 +189,11 @@ func NewService(cfg Config) (*Service, error) {
 	}
 
 	s := &Service{cfg: StoreConfig{Config: cfg}, dummyHash: dummyHash}
+	if s.cacheActive() {
+		if _, ok := cfg.Store.(AuthSnapshotValidator); !ok {
+			slog.Warn("identity: Store does not implement AuthSnapshotValidator; authentication cache is disabled")
+		}
+	}
 	jwtSvc, err := authn.NewKeyRingJWT(cfg.KeyRing, authn.KeyRingJWTConfig{
 		Purpose:        keyring.PurposeJWTSigning,
 		Issuer:         cfg.Issuer,
@@ -201,6 +207,16 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	s.jwt = jwtSvc
 	return s, nil
+}
+
+func (s *Service) notifySessionRevoked(ctx context.Context, tenantID, accountID, sessionID string) error {
+	if s.cfg.OnSessionRevoked == nil {
+		return nil
+	}
+	return uow.AfterCommit(ctx, func(c context.Context) error {
+		s.cfg.OnSessionRevoked(c, tenantID, accountID, sessionID)
+		return nil
+	})
 }
 
 func (s *Service) now() time.Time { return clock.Effective(s.cfg.Clock).Now().UTC() }
@@ -808,11 +824,9 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
 		s.invalidateSession(ctx, rt.TenantID, rt.SessionID, tokenHash)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
-		if s.cfg.OnSessionRevoked != nil {
-			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
-		}
-		if famErr != nil || sessErr != nil {
-			return AuthTokens{}, errors.Join(ErrRefreshReplay, famErr, sessErr)
+		hookErr := s.notifySessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
+		if famErr != nil || sessErr != nil || hookErr != nil {
+			return AuthTokens{}, errors.Join(ErrRefreshReplay, famErr, sessErr, hookErr)
 		}
 		return AuthTokens{}, ErrRefreshReplay
 	}
@@ -870,11 +884,9 @@ func (s *Service) Refresh(ctx context.Context, opaqueRefreshToken, clientIP stri
 		sessErr := s.cfg.Store.RevokeSession(ctx, rt.TenantID, rt.SessionID)
 		s.invalidateSession(ctx, rt.TenantID, rt.SessionID, sess.TokenHash)
 		s.recordEvent(ctx, rt.TenantID, rt.AccountID, "refresh.replay_detected", clientIP, rt.FamilyID)
-		if s.cfg.OnSessionRevoked != nil {
-			s.cfg.OnSessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
-		}
-		if famErr != nil || sessErr != nil {
-			return AuthTokens{}, errors.Join(ErrRefreshReplay, famErr, sessErr)
+		hookErr := s.notifySessionRevoked(ctx, rt.TenantID, rt.AccountID, rt.SessionID)
+		if famErr != nil || sessErr != nil || hookErr != nil {
+			return AuthTokens{}, errors.Join(ErrRefreshReplay, famErr, sessErr, hookErr)
 		}
 		return AuthTokens{}, ErrRefreshReplay
 	}
@@ -953,8 +965,8 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID, accountID, oldPa
 		s.invalidateSession(ctx, tenantID, keepSessionID, keepTokenHash)
 	}
 	s.recordEvent(ctx, tenantID, accountID, "password.changed", clientIP, "")
-	if s.cfg.OnSessionRevoked != nil {
-		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
+	if err := s.notifySessionRevoked(ctx, tenantID, accountID, ""); err != nil {
+		return Account{}, err
 	}
 	return updated, nil
 }
@@ -1036,8 +1048,8 @@ func (s *Service) DeleteAccount(ctx context.Context, authz policy.Authorizer, ac
 	s.invalidateAccount(ctx, b.Ref.TenantID, accountID)
 	s.invalidateAccountSessions(ctx, b.Ref.TenantID, accountID)
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.deleted", "", b.Principal.ID)
-	if s.cfg.OnSessionRevoked != nil {
-		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
+	if err := s.notifySessionRevoked(ctx, b.Ref.TenantID, accountID, ""); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1087,8 +1099,8 @@ func (s *Service) ResetPasswordSystem(ctx context.Context, tenantID, accountID, 
 		return Account{}, err
 	}
 	s.recordEvent(ctx, tenantID, accountID, "password.reset", "", "")
-	if s.cfg.OnSessionRevoked != nil {
-		s.cfg.OnSessionRevoked(ctx, tenantID, accountID, "")
+	if err := s.notifySessionRevoked(ctx, tenantID, accountID, ""); err != nil {
+		return Account{}, err
 	}
 	return updated, nil
 }
@@ -1164,8 +1176,8 @@ func (s *Service) SuspendAccount(ctx context.Context, authz policy.Authorizer, a
 		return Account{}, err
 	}
 	s.recordEvent(ctx, b.Ref.TenantID, accountID, "account.suspended", "", reason)
-	if s.cfg.OnSessionRevoked != nil {
-		s.cfg.OnSessionRevoked(ctx, b.Ref.TenantID, accountID, "")
+	if err := s.notifySessionRevoked(ctx, b.Ref.TenantID, accountID, ""); err != nil {
+		return Account{}, err
 	}
 	return updated, nil
 }
@@ -1295,13 +1307,8 @@ func (s *Service) RevokeSession(ctx context.Context, tenantID, accountID, sessio
 	}
 	s.invalidateSession(ctx, tenantID, sessionID, sess.TokenHash)
 	s.recordEvent(ctx, tenantID, accountID, "session.revoked", "", sessionID)
-	if s.cfg.OnSessionRevoked != nil {
-		if err := uow.AfterCommit(ctx, func(c context.Context) error {
-			s.cfg.OnSessionRevoked(c, tenantID, accountID, sessionID)
-			return nil
-		}); err != nil {
-			return err
-		}
+	if err := s.notifySessionRevoked(ctx, tenantID, accountID, sessionID); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1556,16 +1563,16 @@ func (s *Service) SuspendAccountSystem(ctx context.Context, tenantID, accountID,
 		return Account{}, err
 	}
 	s.recordEvent(ctx, tenantID, accountID, "account.suspended", "", reason)
-	if s.cfg.OnSessionRevoked != nil {
-		if err := uow.AfterCommit(ctx, func(c context.Context) error { s.cfg.OnSessionRevoked(c, tenantID, accountID, ""); return nil }); err != nil {
-			return Account{}, err
-		}
+	if err := s.notifySessionRevoked(ctx, tenantID, accountID, ""); err != nil {
+		return Account{}, err
 	}
 	return updated, nil
 }
 
 // ActivateAccountSystem is the privileged internal counterpart to
 // SuspendAccountSystem for trusted provisioning modules such as modules/scim.
+// It reactivates StateSuspended accounts (idempotent on StateActive) and rejects
+// StatePending or StateRejected accounts so approval gates cannot be bypassed.
 func (s *Service) ActivateAccountSystem(ctx context.Context, tenantID, accountID string) (Account, error) {
 	if ctx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
 		return Account{}, ErrInvalid
@@ -1578,6 +1585,9 @@ func (s *Service) ActivateAccountSystem(ctx context.Context, tenantID, accountID
 	}
 	if acc.State == StateActive {
 		return acc, nil
+	}
+	if acc.State != StateSuspended {
+		return Account{}, fmt.Errorf("%w: account is not suspended", ErrInvalid)
 	}
 	updated, err := s.cfg.Store.UpdateAccountState(ctx, tenantID, accountID, StateActive, acc.Revision, s.now())
 	if err != nil {

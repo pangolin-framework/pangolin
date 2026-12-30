@@ -158,6 +158,11 @@ func (s *Server) register(ctx context.Context, w http.ResponseWriter, r *http.Re
 		if e = save(tx, db, "quota", "dcr", v, n+1); e != nil {
 			return e
 		}
+		if n == 0 {
+			if e = s.ensureEmptyTenantSubjectIndex(tx, db); e != nil {
+				return e
+			}
+		}
 		if e = save(tx, db, "client", c.ID, 0, clientRecord{Client: c}); e != nil {
 			return e
 		}

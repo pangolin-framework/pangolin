@@ -113,14 +113,16 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 - **Scoped ブリッジ**：`platform/cache.NewScoped(store, appName, appVersion, opts...)` は注入された `kernel/cache.Store`（例：`platform/cache/redis.KernelCache`）を自動分離の `platform/cache.Store` へ変換し、`AuthorityRevision` を SHA-256 でハッシュ化します。`Private: true` のコールド読み取りミス（`Get`／`GetMany`）はゼロ書き込みを維持し、書き込み時のみ `LoadEpoch` でリソース単位の `pver`（動的 TTL `max(dataTTL*2, floor)`、既定 `24h`・`WithMinPrivateVersionTTL` で変更可、オーバーフロー防止付き）を初期化して O(1) 無効化を実現します。
 - **クロスリクエスト認可キャッシュ境界・Optional TTL・機密非保存**：`uow.CacheReadStamped` は `uow.WithEpochTTL` に対応し、12 個のキャッシュモジュールすべてで Epoch／Negative／Cleanup／Capacity オプションを公開しています（`i18n.NewManager` はオプションエラーをもみ消さず返却）。`modules/organization` と `security/scope/hierarchy` の `Admit`／`CheckMembership` は既定でクロスリクエストキャッシュをバイパスし、`AllowCrossRequestAdmitCache: true` 指定時のみ有効化します。外部から `pangolin_security.tenant_memberships` を更新する場合は `tenancy.InvalidateTenantMembership` を呼び出す必要があります（未呼び出し時は TTL が整合性境界）。`security/keyring`（バージョンスタンプのみ、ローカル `gen` と外部 `versionMatches` による復活防止および上書き／削除時の `Zero()`）、`modules/identity`（マスク済みスナップショットと `accsessver`、ネガティブキャッシュ既定上限 5s・`NegativeCacheTTL` で変更可）、`platform/settings`（暗号文のまま保持）、`persistence/tenantdb`（`EncryptedDSN` のみ保存し、カスタム `EnvelopeEncryptor` は `KeyRing()` を転送するか `RouterConfig.KeyRing` を設定して `keyring.WithCache` と併用することで、接続プールヒット時の DB 読み取り 0 回と鍵失効の即時検出を実現）はいずれも平文の機密情報を外部キャッシュへ保存しません。
 
+Identity と API キーのキャッシュヒット時は、書き込み側がキャッシュ接続を失った場合でも他インスタンスで失効・ローテーションを即座に拒否できるよう、Store に対して軽量なライブ検証（`SELECT 1`）を 1 回実行します。ラッパーが `AuthSnapshotValidator` または `KeySnapshotValidator` を転送しない場合、`NewService` は警告を出力してキャッシュを無効化し、Store を直接参照します。バージョンキーの削除と更新が両方失敗した場合、未反映キーを上限 4096 件までキューに記録して一時的にキャッシュをバイパスし、バックエンド復旧後に `BypassOrRecover` が単一実行で補完・再開します（上限超過時のみメモリ保護のため永続バイパスへ移行）。
+
+JSON のキーには `Host` が含まれます。ゼロ値 `Key{}` は `null` としてシリアライズされ、トップレベルの `null` は何も変更せずスキップされるため、構造体の任意フィールドと互換性を保ちます。旧形式で区別できない `host` のキーは元のスコープから再作成してください。
+
+キャッシュでアカウントが無効な場合、Identity はストアで現在の状態を確認します。アカウントを再有効化しても失効したセッションは復活しません。
+
+ホスト全体のキーと `host` テナントのキーは共存できます。JSON フィールドの重複や矛盾する `Host` フラグは拒否されます。
+
 ## 次のステップ
 
 - **[分散ロック（platform/lock）](distributed-locks-and-redis.md)**：`Locker`・`Lease`・Fencing Token・PostgreSQL Advisory Lock の実装を学びます。
 - **[Redis アダプタ](redis-adapter.md)**：`Cache`・`EphemeralStore`・`Locker`・レート制限・ログインスロットリングを共有 Redis Lua バックエンドへ切り替えます。
 - **[永続化バックグラウンドジョブ（Jobs）](jobs.md)**：時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びます。
-
-Identity と API キーはキャッシュがヒットしても Store で有効性を確認します。ラッパーが `AuthSnapshotValidator` または `KeySnapshotValidator` を転送しない場合、Store を直接参照します。バージョンキーの削除と更新が両方失敗した場合、そのインスタンスはキャッシュの利用を停止します。JSON のキーには `Host` が含まれます。旧形式で区別できない `host` のキーは元のスコープから再作成してください。
-
-キャッシュでアカウントが無効な場合、Identity はストアで現在の状態を確認します。アカウントを再有効化しても失効したセッションは復活しません。
-
-ホスト全体のキーと `host` テナントのキーは共存できます。JSON フィールドの重複や矛盾する `Host` フラグは拒否されます。

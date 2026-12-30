@@ -680,3 +680,129 @@ func TestAPIKeyNotifyExpiringAndReleaseInvalidation(t *testing.T) {
 		t.Fatalf("expected ExpiryNotifiedAt cleared in cache after ReleaseExpiryNotificationClaim: %+v err=%v", got, err)
 	}
 }
+
+func TestAPIKeyCacheSelfHealingAndDeferredRevokeHook(t *testing.T) {
+	ctx := t.Context()
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "apikey-heal.db"), MaxOpen: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Pool().Close() }()
+	dialect := res.Dialect()
+	runner, err := migration.New(res.Pool(), dialect, migration.JoinFS(map[string]fs.FS{
+		"apikey": apikeydb.MigrationsFor(dialect.Engine),
+	}), 4500001, 5000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Apply(ctx, []migration.ModuleMigrations{{Module: "apikey", Directory: "apikey"}}); err != nil {
+		t.Fatal(err)
+	}
+	dbStore, err := apikeydb.NewStore(res.Pool(), dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &spyKeyRepo{Store: dbStore}
+	memCache, err := kcache.NewMemory(64, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheStore := &failKeyDelete{Memory: memCache}
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout:      5 * time.Second,
+		CleanupTimeout:      time.Second,
+		HookTimeout:         time.Second,
+		MaxRequiresNewDepth: 1,
+		DefaultIsolation:    uow.Serializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hookCalls int
+	svc, err := apikey.NewService(apikey.Config{
+		Store:       spy,
+		Clock:       clk,
+		DefaultMode: apikey.AuthorityModeIndependentService,
+		Cache:       cacheStore,
+		CacheTTL:    time.Minute,
+		OnRevoked:   func(context.Context, scope.ScopeRef, string) { hookCalls++ },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin"}, "t1", true
+	}
+	sReg, err := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admCtx, err := sReg.Bind(ctx, scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{Name: "k1", Permissions: []string{"doc.read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := svc.Create(admCtx, allowAuthz{}, apikey.CreateRequest{Name: "k2", Permissions: []string{"doc.read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred1 := secid.Credential{Kind: secid.APIKeyKind, Value: k1.Secret}
+	cred2 := secid.Credential{Kind: secid.APIKeyKind, Value: k2.Secret}
+
+	// Warm k2 cache (two verifies: first touches LastUsedAt, second populates cache).
+	if _, err := svc.Verify(ctx, cred2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Verify(ctx, cred2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Verify(ctx, cred1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Rolled-back Revoke inside UOW must NOT fire OnRevoked.
+	rbErr := errors.New("abort revoke")
+	err = mgr.Within(admCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		if rerr := svc.RevokeWithReason(tx, allowAuthz{}, k1.Key.ID, "rollback"); rerr != nil {
+			return rerr
+		}
+		if hookCalls != 0 {
+			t.Errorf("OnRevoked fired before commit: %d", hookCalls)
+		}
+		return rbErr
+	})
+	if !errors.Is(err, rbErr) || hookCalls != 0 {
+		t.Fatalf("rolled-back Revoke err=%v hookCalls=%d", err, hookCalls)
+	}
+
+	// 2. Outage during committed Revoke fires hook once and puts guard in bypass;
+	// after cache recovers, Verify on active k2 self-heals and resumes cached hits.
+	cacheStore.fail = true
+	if err := mgr.Within(admCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		return svc.Revoke(tx, allowAuthz{}, k1.Key.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hookCalls != 1 {
+		t.Fatalf("committed Revoke hookCalls=%d, want 1", hookCalls)
+	}
+	cacheStore.fail = false
+	if _, err := svc.Verify(ctx, cred2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Verify(ctx, cred1); !errors.Is(err, secid.ErrUnauthenticated) {
+		t.Fatalf("revoked k1 accepted after recovery: %v", err)
+	}
+	hBefore := spy.hashReads.Load()
+	if _, err := svc.Verify(ctx, cred2); err != nil {
+		t.Fatal(err)
+	}
+	if spy.hashReads.Load() != hBefore {
+		t.Fatalf("expected Verify cache hits to resume after recovery: hashReads %d->%d", hBefore, spy.hashReads.Load())
+	}
+}

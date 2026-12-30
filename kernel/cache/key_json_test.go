@@ -78,3 +78,46 @@ func TestConcurrentHostTenantKeyRoundTrip(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestZeroAndNullKeyJSONCompatibility(t *testing.T) {
+	var zero kcache.Key
+	raw, err := json.Marshal(zero)
+	must(t, err)
+	if string(raw) != "null" {
+		t.Fatalf("zero Key MarshalJSON = %s, want null", raw)
+	}
+	var decoded kcache.Key
+	must(t, json.Unmarshal(raw, &decoded))
+	if decoded != zero {
+		t.Fatalf("decoded zero Key = %+v, want zero", decoded)
+	}
+
+	type holder struct {
+		Name string
+		Key  kcache.Key
+	}
+	in := holder{Name: "optional"}
+	data, err := json.Marshal(in)
+	must(t, err)
+	var out holder
+	must(t, json.Unmarshal(data, &out))
+	if out != in {
+		t.Fatalf("holder round-trip = %+v, want %+v", out, in)
+	}
+
+	populated, err := kcache.NewKey("ns", "t1", "kind", "id")
+	must(t, err)
+	keep := populated
+	must(t, json.Unmarshal([]byte(" null "), &keep))
+	if keep != populated {
+		t.Fatalf("unmarshaling null modified populated key: got %+v want %+v", keep, populated)
+	}
+
+	partial := kcache.Key{Namespace: "ns"}
+	if _, err := json.Marshal(partial); err == nil {
+		t.Fatal("partial non-zero Key should fail MarshalJSON")
+	}
+	if err := json.Unmarshal([]byte(`{"Namespace":"ns","Kind":"kind","ID":"id","Partition":"host","Host":null}`), &keep); err == nil || keep != populated {
+		t.Fatalf("Host:null must still be rejected without mutating receiver: err=%v key=%+v", err, keep)
+	}
+}

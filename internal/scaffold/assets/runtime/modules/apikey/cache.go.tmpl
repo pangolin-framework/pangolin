@@ -163,7 +163,7 @@ func (s *Service) readAPIKeyStamped(
 }
 
 func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string) (APIKey, error) {
-	if _, ok := s.cfg.Store.(KeySnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
+	if _, ok := s.cfg.Store.(KeySnapshotValidator); !ok || s.cacheGuard.BypassOrRecover(ctx, s.cfg.Cache) || !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
 		return s.cfg.Store.FindBySecretHash(ctx, secretHash)
 	}
 	hvk, err := apiKeyHashVerKey(secretHash)
@@ -247,7 +247,7 @@ func (s *Service) findBySecretHashCached(ctx context.Context, secretHash string)
 }
 
 func (s *Service) getCached(ctx context.Context, target scope.ScopeRef, keyID string) (APIKey, error) {
-	if _, ok := s.cfg.Store.(KeySnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() {
+	if _, ok := s.cfg.Store.(KeySnapshotValidator); !ok || s.cacheGuard.BypassOrRecover(ctx, s.cfg.Cache) || !s.cacheActive() {
 		return s.cfg.Store.Get(ctx, target, keyID)
 	}
 	vk, err := apiKeyIDVerKey(target, keyID)

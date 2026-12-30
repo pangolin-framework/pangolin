@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -332,4 +333,270 @@ func TestReactivatedCache(t *testing.T) {
 	must(t, e)
 	cs.fail = false
 	must(t, reader.CheckAccountActive(c, "t-1", b.ID))
+}
+
+type authReadSpy struct {
+	identity.Store
+	accReads      atomic.Int32
+	sessHashReads atomic.Int32
+}
+
+func (s *authReadSpy) ValidateAuthSnapshot(ctx context.Context, tid, aid, sid string, rev int64) error {
+	return s.Store.(identity.AuthSnapshotValidator).ValidateAuthSnapshot(ctx, tid, aid, sid, rev)
+}
+
+func (s *authReadSpy) CreateAuthenticatedSession(ctx context.Context, sess identity.Session, rt identity.RefreshToken, method string) error {
+	return s.Store.(identity.SessionAuthenticationStore).CreateAuthenticatedSession(ctx, sess, rt, method)
+}
+
+func (s *authReadSpy) HasSessionAuthentication(ctx context.Context, tid, sid, method string) (bool, error) {
+	return s.Store.(identity.SessionAuthenticationStore).HasSessionAuthentication(ctx, tid, sid, method)
+}
+
+func (s *authReadSpy) GetAccount(ctx context.Context, tid, aid string) (identity.Account, error) {
+	s.accReads.Add(1)
+	return s.Store.GetAccount(ctx, tid, aid)
+}
+
+func (s *authReadSpy) GetSessionByTokenHash(ctx context.Context, h string) (identity.Session, error) {
+	s.sessHashReads.Add(1)
+	return s.Store.GetSessionByTokenHash(ctx, h)
+}
+
+func TestAuthCacheSelfHealingResumesCachedReadsAfterOutage(t *testing.T) {
+	ctx := bound(t)
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	mem, e := kcache.NewMemory(128, clk)
+	must(t, e)
+	cs := &deleteError{Memory: mem, failSet: true}
+	ms, e := keyring.NewMemoryStore()
+	must(t, e)
+	kr, e := keyring.NewManager(ms, keyring.WithClock(clk))
+	must(t, e)
+	_, e = kr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519)
+	must(t, e)
+	spy := &authReadSpy{Store: identity.NewMemoryStore()}
+	cfg := identity.Config{Store: spy, KeyRing: kr, Issuer: "https://issuer.test", Audience: "api", Clock: clk, Cache: cs, CacheTTL: time.Minute}
+	svc, e := identity.NewService(cfg)
+	must(t, e)
+	peer, e := identity.NewService(cfg)
+	must(t, e)
+
+	a1, e := svc.CreateExternalAccount(ctx, "t-1", "a1@example.com", "a1", "A1")
+	must(t, e)
+	a2, e := svc.CreateExternalAccount(ctx, "t-1", "a2@example.com", "a2", "A2")
+	must(t, e)
+	tok1, e := svc.IssueTokensForPasskeyLogin(ctx, "t-1", a1.ID, nil, true, "", "")
+	must(t, e)
+	tok2, e := svc.IssueTokensForPasskeyLogin(ctx, "t-1", a2.ID, nil, true, "", "")
+	must(t, e)
+
+	// Warm caches on both instances.
+	_, _, e = svc.VerifySession(ctx, tok1.SessionToken)
+	must(t, e)
+	_, e = svc.AccessTokenVerifier().Verify(ctx, secid.Credential{Kind: secid.BearerKind, Value: tok1.AccessToken})
+	must(t, e)
+	_, _, e = svc.VerifySession(ctx, tok2.SessionToken)
+	must(t, e)
+	_, _, e = peer.VerifySession(ctx, tok1.SessionToken)
+	must(t, e)
+
+	// Outage during suspension puts svc into bypass mode; peer still rejects immediately.
+	cs.fail = true
+	_, e = svc.SuspendAccountSystem(ctx, "t-1", a1.ID, "offboard")
+	must(t, e)
+	if _, _, err := peer.VerifySession(ctx, tok1.SessionToken); err == nil {
+		t.Fatal("peer accepted suspended account during cache outage")
+	}
+
+	// Cache recovers; verifying active tok2 flushes pending invalidations and resumes cached reads.
+	cs.fail = false
+	_, _, e = svc.VerifySession(ctx, tok2.SessionToken)
+	must(t, e)
+	if _, _, err := svc.VerifySession(ctx, tok1.SessionToken); err == nil {
+		t.Fatal("svc accepted suspended account after recovery")
+	}
+	accBefore := spy.accReads.Load()
+	hashBefore := spy.sessHashReads.Load()
+	_, _, e = svc.VerifySession(ctx, tok2.SessionToken)
+	must(t, e)
+	if spy.accReads.Load() != accBefore || spy.sessHashReads.Load() != hashBefore {
+		t.Fatalf("expected cache reads to resume after recovery: acc %d->%d sessHash %d->%d",
+			accBefore, spy.accReads.Load(), hashBefore, spy.sessHashReads.Load())
+	}
+}
+
+func TestActivateAccountSystemRejectsPendingAndRejected(t *testing.T) {
+	ctx := bound(t)
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	ms, e := keyring.NewMemoryStore()
+	must(t, e)
+	kr, e := keyring.NewManager(ms, keyring.WithClock(clk))
+	must(t, e)
+	_, e = kr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519)
+	must(t, e)
+	svc, e := identity.NewService(identity.Config{
+		Store:           identity.NewMemoryStore(),
+		KeyRing:         kr,
+		Issuer:          "https://issuer.test",
+		Audience:        "api",
+		Clock:           clk,
+		RequireApproval: true,
+	})
+	must(t, e)
+
+	pendingAcc, e := svc.Register(ctx, identity.RegisterRequest{
+		TenantID: "t-1", Email: "pend@example.com", Username: "pend", Password: "StrongPassword!123",
+	})
+	must(t, e)
+	if pendingAcc.State != identity.StatePending {
+		t.Fatalf("expected pending state, got %s", pendingAcc.State)
+	}
+	if _, err := svc.ActivateAccountSystem(ctx, "t-1", pendingAcc.ID); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("ActivateAccountSystem(pending) = %v, want ErrInvalid", err)
+	}
+	gotPend, e := svc.GetAccount(ctx, "t-1", pendingAcc.ID)
+	must(t, e)
+	if gotPend.State != identity.StatePending {
+		t.Fatalf("pending account mutated to %s", gotPend.State)
+	}
+
+	rejectedAcc, e := svc.Register(ctx, identity.RegisterRequest{
+		TenantID: "t-1", Email: "rej@example.com", Username: "rej", Password: "StrongPassword!123",
+	})
+	must(t, e)
+	rejectedAcc, e = svc.RejectAccount(ctx, allowAll{}, rejectedAcc.ID, "denied")
+	must(t, e)
+	if _, err := svc.ActivateAccountSystem(ctx, "t-1", rejectedAcc.ID); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("ActivateAccountSystem(rejected) = %v, want ErrInvalid", err)
+	}
+	gotRej, e := svc.GetAccount(ctx, "t-1", rejectedAcc.ID)
+	must(t, e)
+	if gotRej.State != identity.StateRejected {
+		t.Fatalf("rejected account mutated to %s", gotRej.State)
+	}
+
+	approved, e := svc.ApproveAccount(ctx, allowAll{}, pendingAcc.ID)
+	must(t, e)
+	if act, e := svc.ActivateAccountSystem(ctx, "t-1", approved.ID); e != nil || act.State != identity.StateActive {
+		t.Fatalf("idempotent activate active = (%+v, %v)", act, e)
+	}
+	_, e = svc.SuspendAccountSystem(ctx, "t-1", approved.ID, "pause")
+	must(t, e)
+	if act, e := svc.ActivateAccountSystem(ctx, "t-1", approved.ID); e != nil || act.State != identity.StateActive {
+		t.Fatalf("reactivate suspended = (%+v, %v)", act, e)
+	}
+}
+
+func TestAllRevocationPathsDeferOnSessionRevokedUntilCommit(t *testing.T) {
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: secid.PrincipalUser, ID: "admin"}, "t-1", true
+	}
+	reg, e := scope.NewRegistry(idFn, scope.TenantScopeProvider{Identity: idFn})
+	must(t, e)
+	ctx, e := reg.Bind(context.Background(), scope.ScopeRef{TenantID: "t-1", Kind: "tenant", ID: "t-1"})
+	must(t, e)
+
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	ms, e := keyring.NewMemoryStore()
+	must(t, e)
+	kr, e := keyring.NewManager(ms, keyring.WithClock(clk))
+	must(t, e)
+	_, e = kr.EnsureActive(ctx, keyring.PurposeJWTSigning, keyring.AlgEd25519)
+	must(t, e)
+	res, e := sqlite.Open(sqlite.Config{Path: ":memory:", MaxOpen: 1})
+	must(t, e)
+	defer res.Pool().Close()
+	runner, e := migration.New(res.Pool(), res.Dialect(), migration.JoinFS(map[string]fs.FS{"identity": iddb.MigrationsFor(dbport.EngineSQLite)}), 4400001, 5000000)
+	must(t, e)
+	must(t, runner.Apply(ctx, []migration.ModuleMigrations{{Module: "identity", Directory: "identity"}}))
+	st, e := iddb.NewStore(res.Pool(), res.Dialect())
+	must(t, e)
+	mgr, e := uow.NewManager(res, uow.DefaultOptions{DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second, HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 4, DefaultIsolation: uow.Serializable})
+	must(t, e)
+
+	var calls int
+	svc, e := identity.NewService(identity.Config{
+		Store:            st,
+		KeyRing:          kr,
+		Issuer:           "https://issuer.test",
+		Audience:         "api",
+		Clock:            clk,
+		PasswordParams:   identity.PasswordParams{MemoryKiB: 8192, Iterations: 1, Parallelism: 1, MinLength: 8},
+		OnSessionRevoked: func(context.Context, string, string, string) { calls++ },
+	})
+	must(t, e)
+
+	acc, e := svc.Register(ctx, identity.RegisterRequest{
+		TenantID: "t-1", Email: "defer@example.com", Username: "defer", Password: "Old-Password-123!",
+	})
+	must(t, e)
+	tok, e := svc.Login(ctx, identity.LoginRequest{
+		TenantID: "t-1", Identifier: "defer", Password: "Old-Password-123!",
+	})
+	must(t, e)
+	// Rotate once so tok.RefreshToken is already marked used for replay detection.
+	_, e = svc.Refresh(ctx, tok.RefreshToken, "127.0.0.1")
+	must(t, e)
+
+	abort := errors.New("abort uow")
+	cases := []struct {
+		name string
+		op   func(tx context.Context) error
+	}{
+		{"ChangePassword", func(tx context.Context) error {
+			_, err := svc.ChangePassword(tx, "t-1", acc.ID, "Old-Password-123!", "New-Password-456!", "", "127.0.0.1")
+			return err
+		}},
+		{"ResetPasswordSystem", func(tx context.Context) error {
+			_, err := svc.ResetPasswordSystem(tx, "t-1", acc.ID, "Reset-Password-789!")
+			return err
+		}},
+		{"SuspendAccount", func(tx context.Context) error {
+			_, err := svc.SuspendAccount(tx, allowAll{}, acc.ID, "policy")
+			return err
+		}},
+		{"DeleteAccount", func(tx context.Context) error {
+			return svc.DeleteAccount(tx, allowAll{}, acc.ID)
+		}},
+		{"RefreshReplay", func(tx context.Context) error {
+			_, err := svc.Refresh(tx, tok.RefreshToken, "127.0.0.1")
+			if !errors.Is(err, identity.ErrRefreshReplay) {
+				return err
+			}
+			return nil
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"_rollback", func(t *testing.T) {
+			calls = 0
+			err := mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+				if err := tc.op(tx); err != nil {
+					return err
+				}
+				if calls != 0 {
+					t.Errorf("%s fired OnSessionRevoked before commit", tc.name)
+				}
+				return abort
+			})
+			if !errors.Is(err, abort) || calls != 0 {
+				t.Fatalf("%s rollback err=%v calls=%d, want abort and 0", tc.name, err, calls)
+			}
+		})
+	}
+
+	// Verify commit fires the hook strictly after commit.
+	calls = 0
+	var insideCalls int
+	must(t, mgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		if _, err := svc.SuspendAccount(tx, allowAll{}, acc.ID, "commit"); err != nil {
+			return err
+		}
+		insideCalls = calls
+		return nil
+	}))
+	if insideCalls != 0 || calls != 1 {
+		t.Fatalf("SuspendAccount commit inside=%d after=%d, want 0 and 1", insideCalls, calls)
+	}
 }

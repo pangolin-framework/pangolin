@@ -13,6 +13,32 @@ import TabItem from '@theme/TabItem';
 
 ---
 
+## 從 `v0.11.1` 升級至 `v0.12.0-dev`（預覽：決策引擎、WebAuthn/Passkeys、SCIM 2.0 與契約強化）
+
+:::tip[New in v0.12.0-dev]
+`v0.12.0-dev` 建構於 `v0.11.1` 之上，新增決策與規則模組（`modules/decisions`、`modules/decisions/cel`、`modules/decisions/stateful`、`modules/decisions/ai`）、WebAuthn/Passkeys（`modules/identity/webauthn`）、SCIM 2.0（`modules/scim`）與宣告式條件工作流（`modules/workflow/cel`）。同時維持 `workflow.StepSpec` 與 `identity.Session` 既有值語意與結構形狀相容（改採獨立 `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` 與 `SessionAuthenticationStore` 介面）。
+:::
+
+1. **附加型遷移（`4970001`–`4970006`，僅套用啟用模組）**：
+   - `4970001_decisions.sql`（`modules/decisions/database`，三庫）
+   - `4970002_decisions_cel.sql`（`modules/decisions/cel/database`，三庫）
+   - `4970003_decisions_stateful.sql`（`modules/decisions/stateful/database`，三庫）
+   - `4970004_identity_webauthn.sql`（`modules/identity/webauthn/database`，三庫）
+   - `4970005_scim.sql`（`modules/scim/database`，三庫）
+   - `4970006_identity_session_webauthn.sql`（`modules/identity/database`，三庫；新增 `session_authentications` 表以同交易記錄驗證方法證據）
+2. **驗證快取契約與自癒行為**：
+   - 自訂 `identity.Store` 或 `apikey.Store` 包裝層必須轉發 `AuthSnapshotValidator`／`KeySnapshotValidator`；未轉發時，`NewService` 會輸出警告並停用快取直接讀取 Store。
+   - 正向快取命中仍會執行一次輕量級 `SELECT 1` 即時核對（`ValidateAuthSnapshot`／`KeySnapshotCurrent`），確保寫入端失去快取連線時其他實例仍可立即拒絕已撤銷或已輪替的憑證。
+   - `modules/internal/authcache.Guard` 在版本鍵刪除與輪替皆失敗時，將漏失的鍵排入上限 4096 筆的待補清單並暫時略過快取；快取恢復後透過 `BypassOrRecover` 自動單一執行補清並恢復快取（超出上限才會永久略過以保護記憶體）。
+   - `kernel/cache.Key` 零值序列化為 JSON `null`，頂層 `null` 反序列化為無操作，維持既有結構選填欄位的相容性。
+3. **生命週期、回呼與查詢行為強化**：
+   - `identity.Service.ActivateAccountSystem` 嚴格限制僅能從 `StateSuspended` 轉回 `StateActive`（對 `StateActive` 保持冪等，拒絕 `StatePending` 與 `StateRejected` 以防繞過審核流程）。SCIM `CreateUser` 改為顯式帶入 `InitialState: identity.StateActive`。
+   - 所有 `identity.Config.OnSessionRevoked` 與 `apikey.Config.OnRevoked` 回呼統一透過 `uow.AfterCommit` 延後至交易提交後執行；`apikey/database.Store.RevokeCreatorBoundByUser` 改以寫入鎖定分批重讀迴圈與 `secret_hash` 條件更新，確保並發建立／輪替時不遺漏回傳已撤銷金鑰。
+   - `oidcserver.Server.RevokeSubjectGrants` 使用既有加密 Store 維護有效主體索引（新租戶於首次建立 Client 或 DCR 註冊自動啟用，舊租戶於 `RevokeSubjectGrants` 有界回填，`Cleanup` 僅負責回收過期項目），將穩態撤銷收斂為 `O(K)` 查詢且免新增 SQL 遷移。
+   - `persistence/database.WhereBuilder.Not` 收到 `nil` 或空群組時改為附加 `1 = 0`（fail-closed），避免意外放寬條件。
+
+---
+
 ## 從 `v0.11.0` 升級至 `v0.11.1`（權威快照複用與單租戶快取相容性修補）
 
 :::tip[New in v0.11.1]

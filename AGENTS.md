@@ -48,6 +48,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
      2. 禁止同次推送 `main`／`rc` 與 release tag（強制兩段式發版）。
      3. 強制 `develop → rc → main` 流向與雙線 tag 歸屬（`rc` 禁止推 `-dev`；`main` 僅收 `VERSION` 為正式版 `X.Y.Z` 且 tree 一致之 `--no-ff` merge commit，來源僅限遠端 `origin/rc` 或 `origin/hotfix/vX.Y.Z` 且不得夾帶領先 `origin/develop`；正式 tag 必須在 `origin/main`、`-rc.N` tag 必須在 `origin/rc`、禁推 `-dev` tag）。
      4. 禁止將根 tag（`vX.Y.Z` 或 `vX.Y.0-rc.N`）與超過 3 個 tag 同次推送（避開 GitHub Actions 3-tag 觸發上限），並動態查核所有可發布 Go 子模組 tag 齊全、`VERSION` 精確一致與子模組 `go.mod` 對齊。
+     5. 所有**新** `--no-ff` merge commit（豁免基線 `df61885f31feb8cd8305885a297d5f74620f4b10` 及之前歷史，絕不回溯改寫）必須採「第 1 行 Title = 合併原因／目的（禁用 `Merge branch/remote-tracking branch/pull request/tag/commit`、`Merge from `、`Merge ... into `，非空白長度至少 10 字元，支援 `release vX.Y.Z`）＋第 2 行空行＋第 3 行起必填 Body 實質變更細節」，由 `scripts/contracts.py check` 與 `.githooks/pre-push`（`scripts/local_ci.py --check-prepush`）以純 Python 強制把關（不新增 `#!/bin/sh` 或 `#!/usr/bin/env python3` `.githooks/commit-msg`，避免 Windows 沙盒 MSYS2 `0xC0000022`）。
    - **AI 代理禁止設定 `PANGOLIN_SKIP_PREPUSH=1` 或使用 `--no-verify` 繞過。**
 3. **禁止未授權推送與嚴格兩段式遠端發版**：
    - 未經使用者明確指示，不得自行執行 `git push`、`git push --force`、刪除或移動遠端 tag。

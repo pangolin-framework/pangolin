@@ -160,7 +160,7 @@ func (s *Service) getAccountCached(ctx context.Context, tenantID, accountID, ses
 	loaded := false
 	read := func() (Account, error) {
 		vk, err := accountVerKey(tenantID, accountID)
-		if err != nil || s.cacheGuard.Bypass() {
+		if err != nil || s.cacheGuard.BypassOrRecover(ctx, s.cfg.Cache) {
 			loaded = true
 			return s.cfg.Store.GetAccount(ctx, tenantID, accountID)
 		}
@@ -228,7 +228,7 @@ func (s *Service) readSessionStamped(
 	isHashLookup bool,
 	load func(context.Context) (Session, error),
 ) (Session, error) {
-	if _, ok := s.cfg.Store.(AuthSnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
+	if _, ok := s.cfg.Store.(AuthSnapshotValidator); !ok || s.cacheGuard.BypassOrRecover(ctx, s.cfg.Cache) || !s.cacheActive() || s.cfg.CacheTTL <= 0 || uow.InWriteTransaction(ctx) {
 		return load(ctx)
 	}
 	epochTTL := s.identityEpochTTL()
@@ -351,7 +351,7 @@ func (s *Service) readSessionStamped(
 }
 
 func (s *Service) getSessionCached(ctx context.Context, tenantID, accountID, sessionID string) (Session, error) {
-	if _, ok := s.cfg.Store.(AuthSnapshotValidator); !ok || s.cacheGuard.Bypass() || !s.cacheActive() {
+	if _, ok := s.cfg.Store.(AuthSnapshotValidator); !ok || s.cacheGuard.BypassOrRecover(ctx, s.cfg.Cache) || !s.cacheActive() {
 		return s.cfg.Store.GetSession(ctx, tenantID, sessionID)
 	}
 	vk, err := sessionVerKey(tenantID, sessionID)

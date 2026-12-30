@@ -127,7 +127,11 @@ func Encode(prefix string, k Key) (string, error) {
 }
 
 // MarshalJSON preserves the distinction between host-global and tenant keys.
+// The zero Key marshals as JSON null for optional struct fields.
 func (k Key) MarshalJSON() ([]byte, error) {
+	if k == (Key{}) {
+		return []byte("null"), nil
+	}
 	if _, err := Encode("", k); err != nil {
 		return nil, err
 	}
@@ -139,7 +143,14 @@ func (k Key) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON rejects ambiguous legacy "host" partitions.
+// A top-level JSON null is a no-op, leaving the receiver unchanged.
 func (k *Key) UnmarshalJSON(data []byte) error {
+	if k == nil {
+		return ErrInvalid
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
 	type fields Key
 	var wire struct {
 		fields

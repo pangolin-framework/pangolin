@@ -113,14 +113,16 @@ Login challenges, device registrations, replay nonces, and window counters share
 - **Scoped bridge**: `platform/cache.NewScoped(store, appName, appVersion, opts...)` adapts an injected `kernel/cache.Store` (such as `platform/cache/redis.KernelCache`) into an auto-scoped `platform/cache.Store`, hashing `AuthorityRevision` with SHA-256, performing zero writes on cold `Private: true` `Get`/`GetMany` misses, and initializing resource-level `pver` only on writes with dynamic TTL `max(dataTTL*2, floor)` (default `24h`, overridable via `WithMinPrivateVersionTTL`, overflow-safe) for O(1) invalidation.
 - **Cross-request admission boundary, optional TTLs & zero secrets**: `uow.CacheReadStamped` accepts `uow.WithEpochTTL`, and all 12 cached modules expose optional epoch/negative/cleanup/capacity controls (`i18n.NewManager` no longer swallows cache option errors). `Admit` and `CheckMembership` in `modules/organization` and `security/scope/hierarchy` bypass cross-request caching unless `AllowCrossRequestAdmitCache: true` is opted in; external updates to `pangolin_security.tenant_memberships` must call `tenancy.InvalidateTenantMembership` (otherwise TTL bounds staleness). `security/keyring` (version stamps only, local `gen` fence plus external `versionMatches`, zeroing key material on overwrite/eviction/clear), `modules/identity` (redacted snapshots plus `accsessver`, negative cache capped at 5s by default and overridable via `NegativeCacheTTL`), `platform/settings` (ciphertext only), and `persistence/tenantdb` (encrypted DSN only; custom `EnvelopeEncryptor` wrappers must forward `KeyRing()` or set `RouterConfig.KeyRing`, pairing with `keyring.WithCache` for zero DB reads and immediate revocation on warm pool hits) never expose plaintext secrets to shared caches.
 
+Positive cache hits in Identity and API Key still run one lightweight live check (`SELECT 1`) against the store so revoked or rotated credentials are rejected immediately across instances even when a writer loses cache access. Wrappers that omit `AuthSnapshotValidator` or `KeySnapshotValidator` emit a startup warning and disable caching (direct store reads). If both epoch deletion and replacement fail, the instance queues missed keys (up to 4096) and temporarily bypasses the cache; once the backend recovers, `BypassOrRecover` single-flight flushes every pending epoch key and resumes cached reads automatically (bypassing permanently only if the pending cap is exceeded to bound memory).
+
+JSON keys include `Host`. A zero `Key{}` marshals as `null` and top-level `null` unmarshals as a no-op to stay compatible with optional struct fields. Rebuild legacy keys with the ambiguous `host` partition from their original scope.
+
+Identity rechecks cached inactive accounts against the store. Reactivating an account does not restore revoked sessions.
+
+Host-global keys and keys for a tenant named `host` can coexist. Duplicate JSON fields and contradictory `Host` flags are rejected.
+
 ## Next Steps
 
 - **[Distributed Locks (`platform/lock`)](distributed-locks-and-redis.md)**: Learn `Locker`, `Lease`, fencing tokens, and PostgreSQL advisory locks.
 - **[Redis Adapter](redis-adapter.md)**: Switch `Cache`, `EphemeralStore`, `Locker`, rate limiting, and login throttling to the shared Redis Lua backend.
 - **[Persistent Background Jobs](jobs.md)**: Learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.
-
-Identity and API key cache hits require a live store check. Wrappers that omit `AuthSnapshotValidator` or `KeySnapshotValidator` cause direct store reads. If both epoch deletion and replacement fail, the instance bypasses the cache for its lifetime. JSON keys include `Host`. Rebuild legacy keys with the ambiguous `host` partition from their original scope.
-
-Identity rechecks cached inactive accounts against the store. Reactivating an account does not restore revoked sessions.
-
-Host-global keys and keys for a tenant named `host` can coexist. Duplicate JSON fields and contradictory `Host` flags are rejected.

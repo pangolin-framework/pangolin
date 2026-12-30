@@ -79,11 +79,18 @@ func (p *HTTPProvider) Capabilities() decisions.ProviderCapabilities {
 func (p *HTTPProvider) ValidateDeclaration(decisions.Declaration) error { return nil }
 
 func (p *HTTPProvider) Evaluate(ctx context.Context, req decisions.EvalRequest) decisions.EvalResponse {
+	reqModel := p.modelVersion
+	if req.ModelVersion != "" {
+		if err := ValidatePinnedModel(req.ModelVersion); err != nil {
+			return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeInvalidInput, Message: err.Error(), Cause: err}}
+		}
+		reqModel = strings.TrimSpace(req.ModelVersion)
+	}
 	body, err := json.Marshal(map[string]any{
 		"decision_id":   req.DecisionID,
 		"decision_name": req.DecisionName,
 		"tenant_id":     req.TenantID,
-		"model_version": p.modelVersion,
+		"model_version": reqModel,
 		"input":         json.RawMessage(req.InputJSON),
 	})
 	if err != nil {
@@ -128,9 +135,12 @@ func (p *HTTPProvider) Evaluate(ctx context.Context, req decisions.EvalRequest) 
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeParseError, Message: err.Error(), Cause: err}}
 	}
-	ver := p.modelVersion
+	ver := reqModel
 	if out.Model != "" {
-		ver = out.Model
+		if err := ValidatePinnedModel(out.Model); err != nil {
+			return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeParseError, Message: err.Error(), Cause: err}}
+		}
+		ver = strings.TrimSpace(out.Model)
 	}
 	return decisions.EvalResponse{ValueJSON: out.Value, Confidence: out.Confidence, ModelVersion: ver}
 }

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/decisions"
+	"github.com/pangolin-framework/pangolin/persistence/sqlite"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 )
 
 type spyBatchProvider struct {
@@ -124,4 +127,142 @@ func TestEvaluateBatchValidationTimeoutModelVersionAndRedactRawJSON(t *testing.T
 	// Trigger evalInternal deadline tightening and CodeTimeout when provider ignores ctx.
 	bp.fn = nil
 	_ = errors.New
+}
+
+type singleCapBatchProvider struct {
+	*spyBatchProvider
+}
+
+func (p *singleCapBatchProvider) Evaluate(_ context.Context, req decisions.EvalRequest) decisions.EvalResponse {
+	return decisions.EvalResponse{ValueJSON: json.RawMessage(`true`), ModelVersion: req.ModelVersion}
+}
+
+type rlsVersionSourceSpy struct {
+	mu    sync.Mutex
+	calls []struct {
+		tenant string
+		inUOW  bool
+		mode   uow.AccessMode
+		id     string
+	}
+}
+
+func (s *rlsVersionSourceSpy) LookupPublished(ctx context.Context, tenantID, _ string) (decisions.PublishedVersion, bool, error) {
+	sc, ok := uow.Current(ctx)
+	var mode uow.AccessMode
+	var id string
+	if ok {
+		mode = sc.Options().Mode
+		id = sc.ID()
+	}
+	s.mu.Lock()
+	s.calls = append(s.calls, struct {
+		tenant string
+		inUOW  bool
+		mode   uow.AccessMode
+		id     string
+	}{tenant: tenantID, inUOW: ok, mode: mode, id: id})
+	s.mu.Unlock()
+	if ok && tenantID == "t-1" {
+		return decisions.PublishedVersion{
+			Provider:     "batch-spy",
+			ModelVersion: "v2:tenant",
+		}, true, nil
+	}
+	return decisions.PublishedVersion{}, false, nil
+}
+
+func TestResolveProviderEntersReadOnlyUOWForVersionSource(t *testing.T) {
+	res, err := sqlite.Open(sqlite.Config{Path: "decisions_vs_uow", Memory: true, MaxOpen: 4})
+	must(t, err)
+	defer res.Pool().Close()
+	mgr, err := uow.NewManager(res, uow.DefaultOptions{
+		DefaultTimeout: 5 * time.Second, CleanupTimeout: 2 * time.Second,
+		HookTimeout: 2 * time.Second, MaxRequiresNewDepth: 2, DefaultIsolation: uow.Serializable,
+	})
+	must(t, err)
+
+	vs := &rlsVersionSourceSpy{}
+	svc, err := decisions.NewService(decisions.Config{
+		VersionSource: vs,
+		UOWManager:    mgr,
+	})
+	must(t, err)
+	bp := &spyBatchProvider{
+		name: "batch-spy",
+		fn: func(_ context.Context, reqs []decisions.EvalRequest) []decisions.EvalResponse {
+			out := make([]decisions.EvalResponse, len(reqs))
+			for i := range reqs {
+				out[i] = decisions.EvalResponse{ValueJSON: json.RawMessage(`true`), ModelVersion: reqs[i].ModelVersion}
+			}
+			return out
+		},
+	}
+	must(t, svc.RegisterProvider(&singleCapBatchProvider{spyBatchProvider: bp}))
+
+	type in struct {
+		Age int `json:"age"`
+	}
+	sp, err := decisions.Define[in, bool]("rls.check")
+	must(t, err)
+	sp = sp.WithFallback(func(_ context.Context, _ in) (bool, *float64, error) { return false, nil, nil })
+	must(t, decisions.RegisterSpec(svc, sp))
+
+	ctx := bindTenant(t, "t-1")
+
+	// 1. Evaluate outside UOW enters ReadOnly UOW and resolves tenant published version.
+	vs.calls = nil
+	r1 := decisions.Evaluate(ctx, svc, sp, in{Age: 20})
+	if !r1.Determined || !r1.Value || r1.ResolutionSource != decisions.SourceTenantPublished || r1.ModelVersion != "v2:tenant" {
+		t.Fatalf("Evaluate = %+v, want SourceTenantPublished v2:tenant", r1)
+	}
+	if len(vs.calls) == 0 || !vs.calls[0].inUOW || vs.calls[0].mode != uow.ReadOnly {
+		t.Fatalf("Evaluate LookupPublished calls = %+v, want ReadOnly UOW", vs.calls)
+	}
+
+	// 2. EvaluateBatch outside UOW enters ReadOnly UOW.
+	vs.calls = nil
+	rb := decisions.EvaluateBatch(ctx, svc, sp, []in{{Age: 20}})
+	if !rb[0].Determined || rb[0].ResolutionSource != decisions.SourceTenantPublished || rb[0].ModelVersion != "v2:tenant" {
+		t.Fatalf("EvaluateBatch = %+v, want SourceTenantPublished v2:tenant", rb[0])
+	}
+	if len(vs.calls) == 0 || !vs.calls[0].inUOW || vs.calls[0].mode != uow.ReadOnly {
+		t.Fatalf("EvaluateBatch LookupPublished calls = %+v, want ReadOnly UOW", vs.calls)
+	}
+
+	// 3. EvaluateDynamic outside UOW enters ReadOnly UOW.
+	vs.calls = nil
+	rd := svc.EvaluateDynamic(ctx, "rls.check", json.RawMessage(`{"age":20}`))
+	if !rd.Determined || rd.ResolutionSource != decisions.SourceTenantPublished || rd.ModelVersion != "v2:tenant" {
+		t.Fatalf("EvaluateDynamic = %+v, want SourceTenantPublished v2:tenant", rd)
+	}
+	if len(vs.calls) == 0 || !vs.calls[0].inUOW || vs.calls[0].mode != uow.ReadOnly {
+		t.Fatalf("EvaluateDynamic LookupPublished calls = %+v, want ReadOnly UOW", vs.calls)
+	}
+
+	// 4. Inside an existing UOW, reuse that UOW ID.
+	vs.calls = nil
+	var outerID string
+	must(t, mgr.Within(ctx, uow.Options{Mode: uow.ReadOnly}, func(roCtx context.Context) error {
+		sc, _ := uow.Current(roCtx)
+		outerID = sc.ID()
+		rx := decisions.Evaluate(roCtx, svc, sp, in{Age: 20})
+		if rx.ResolutionSource != decisions.SourceTenantPublished {
+			t.Errorf("in-UOW Evaluate = %+v, want SourceTenantPublished", rx)
+		}
+		return nil
+	}))
+	if len(vs.calls) == 0 || vs.calls[0].id != outerID {
+		t.Fatalf("in-UOW LookupPublished calls = %+v, want outerID %q", vs.calls, outerID)
+	}
+
+	// 5. Unbound context (no scope.Current) calls VersionSource directly without UOW error and falls back cleanly.
+	vs.calls = nil
+	ru := decisions.Evaluate(context.Background(), svc, sp, in{Age: 20})
+	if !ru.Determined || ru.ResolutionSource != decisions.SourceCodeFallback {
+		t.Fatalf("unbound Evaluate = %+v, want SourceCodeFallback", ru)
+	}
+	if len(vs.calls) == 0 || vs.calls[0].inUOW {
+		t.Fatalf("unbound LookupPublished calls = %+v, want inUOW=false", vs.calls)
+	}
 }
