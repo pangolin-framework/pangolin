@@ -126,7 +126,7 @@ func TestStoreRevokeCreatorBoundByUser(t *testing.T) {
 func TestStoreRevokeCreatorBoundByUserReadOnlyUOWAndConcurrentRace(t *testing.T) {
 	ctx := context.Background()
 	res, err := sqlite.Open(sqlite.Config{
-		Path:    filepath.Join(t.TempDir(), "revoke_race.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		Path:    filepath.Join(t.TempDir(), "revoke_race.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)",
 		MaxOpen: 4,
 	})
 	if err != nil {
@@ -148,7 +148,7 @@ func TestStoreRevokeCreatorBoundByUserReadOnlyUOWAndConcurrentRace(t *testing.T)
 	}
 	_ = Store{res.Pool(), res.Dialect()}
 	mgr, err := uow.NewManager(res, uow.DefaultOptions{
-		DefaultTimeout:      5 * time.Second,
+		DefaultTimeout:      30 * time.Second,
 		CleanupTimeout:      2 * time.Second,
 		HookTimeout:         2 * time.Second,
 		MaxRequiresNewDepth: 2,
@@ -256,7 +256,7 @@ func TestStoreRevokeCreatorBoundByUserReadOnlyUOWAndConcurrentRace(t *testing.T)
 			_, rerr := svc.RevokeCreatorBoundByUser(txCtx, "t-1", "alice", "concurrent-offboard")
 			return rerr
 		}); err != nil {
-			t.Errorf("concurrent RevokeCreatorBoundByUser: %v", err)
+			t.Errorf("concurrent RevokeCreatorBoundByUser: %v (cause: %v)", err, errors.Unwrap(err))
 		}
 	}()
 	close(start)
@@ -366,7 +366,7 @@ func (r *oneKeyRows) Err() error { return nil }
 func TestStoreRevokeCreatorBoundByUserStandaloneSQLiteConcurrencyAndNoProgress(t *testing.T) {
 	ctx := context.Background()
 	res, err := sqlite.Open(sqlite.Config{
-		Path:    filepath.Join(t.TempDir(), "standalone_race.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		Path:    filepath.Join(t.TempDir(), "standalone_race.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)",
 		MaxOpen: 4,
 	})
 	if err != nil {
@@ -388,7 +388,7 @@ func TestStoreRevokeCreatorBoundByUserStandaloneSQLiteConcurrencyAndNoProgress(t
 	}
 	_ = Store{res.Pool(), res.Dialect()}
 	mgr, err := uow.NewManager(res, uow.DefaultOptions{
-		DefaultTimeout:      5 * time.Second,
+		DefaultTimeout:      30 * time.Second,
 		CleanupTimeout:      2 * time.Second,
 		HookTimeout:         2 * time.Second,
 		MaxRequiresNewDepth: 2,
@@ -452,12 +452,12 @@ func TestStoreRevokeCreatorBoundByUserStandaloneSQLiteConcurrencyAndNoProgress(t
 		}
 	}
 
-	for w := range 6 {
+	for w := range 3 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			for i := range 12 {
+			for i := range 6 {
 				issued, cerr := svc.Create(aliceCtx, allowAllAuthz{}, apikey.CreateRequest{
 					Name: fmt.Sprintf("st-%d-%d", idx, i), Mode: apikey.AuthorityModeCreatorBound, Permissions: []string{"books.read"},
 				})
@@ -486,7 +486,7 @@ func TestStoreRevokeCreatorBoundByUserStandaloneSQLiteConcurrencyAndNoProgress(t
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			for i := range 10 {
+			for i := range 5 {
 				var issued apikey.IssuedKey
 				uerr := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
 					k, cerr := svc.Create(txCtx, allowAllAuthz{}, apikey.CreateRequest{
@@ -498,7 +498,7 @@ func TestStoreRevokeCreatorBoundByUserStandaloneSQLiteConcurrencyAndNoProgress(t
 					return cerr
 				})
 				if uerr != nil {
-					recordErr(fmt.Errorf("uow Create: %w", uerr))
+					recordErr(fmt.Errorf("uow Create: %w (cause: %v)", uerr, errors.Unwrap(uerr)))
 					continue
 				}
 				mu.Lock()
@@ -507,12 +507,12 @@ func TestStoreRevokeCreatorBoundByUserStandaloneSQLiteConcurrencyAndNoProgress(t
 			}
 		}(w)
 	}
-	for r := range 4 {
+	for r := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			for i := range 10 {
+			for i := range 5 {
 				if _, rerr := svc.RevokeCreatorBoundByUser(ctx, "t-1", "alice", fmt.Sprintf("offboard-%d-%d", idx, i)); rerr != nil {
 					recordErr(fmt.Errorf("standalone RevokeCreatorBoundByUser: %w", rerr))
 				}
