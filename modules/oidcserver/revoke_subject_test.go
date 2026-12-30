@@ -757,3 +757,198 @@ func TestRevokeSubjectGrantsConcurrentInitialBackfillAndSaveError(t *testing.T) 
 		t.Fatal(err)
 	}
 }
+
+func TestRevokeSubjectGrantsBackfillCollisionStormExceedingMaxNestedCount(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	tenant := "tstorm"
+	kr := must(keyring.NewManager(must(keyring.NewMemoryStore()), keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning:         keyring.AlgHS256,
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		"oidc." + tenant:                  keyring.AlgRS256,
+		"oidc.records." + tenant:          keyring.AlgAES256GCM,
+	})))
+	n := openNode(t, "sqlite", filepath.Join(t.TempDir(), "op-storm.db"), kr)
+	enc := must(keyring.NewAESGCMEncryptor(kr, true))
+	dbStore := must(opdb.New(n.d, enc))
+	bound, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
+	}).Bind(ctx, scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRec := func(c context.Context, kind, id string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dbStore.Write(c, kind, id, 0, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nowUnix := clk.Now().Unix()
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		for i := range 200 {
+			sub := fmt.Sprintf("other-%03d", i)
+			gid := fmt.Sprintf("g-%03d", i)
+			writeRec(c, "grant", gid, g.Grant{ID: gid, Subject: sub, ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+		}
+		writeRec(c, "grant", "g-z-alice", g.Grant{ID: "g-z-alice", Subject: "alice", ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+		writeRec(c, "consent", "g-z-alice", map[string]any{"Client": "app1", "Subject": "alice", "Scopes": "openid", "Revoked": false})
+		writeRec(c, "session", "s-z-alice", map[string]any{"Subject": "alice", "Session": "missing-alice", "expires_at": nowUnix + 3600})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Storm of >128 consecutive unique violations on sub_grant must NOT abort outer RW UOW or skip alice's revocation.
+	stormStore := &faultInjectStore{
+		Store: dbStore,
+		onWriteHook: func(kind, _ string, rev int64) error {
+			if kind == "sub_grant" && rev == 0 {
+				return database.ErrUniqueViolation
+			}
+			return nil
+		},
+	}
+	srvStorm := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: stormStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	var revoked int
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		var rerr error
+		revoked, rerr = srvStorm.RevokeSubjectGrants(c, "alice", "scim.user.deleted")
+		return rerr
+	}); err != nil {
+		t.Fatalf("collision storm aborted outer RW UOW: %v", err)
+	}
+	if revoked != 3 {
+		t.Fatalf("revoked = %d, want 3", revoked)
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		rawG, revG, err := dbStore.Read(c, "grant", "g-z-alice")
+		if err != nil || revG == 0 {
+			t.Fatalf("alice grant read: rev=%d err=%v", revG, err)
+		}
+		var gr g.Grant
+		if err := json.Unmarshal(rawG, &gr); err != nil || gr.RevokedAt == 0 {
+			t.Fatalf("alice grant not revoked: %+v err=%v", gr, err)
+		}
+		rawC, revC, err := dbStore.Read(c, "consent", "g-z-alice")
+		if err != nil || revC == 0 {
+			t.Fatalf("alice consent read: rev=%d err=%v", revC, err)
+		}
+		var con struct {
+			Revoked bool `json:"Revoked"`
+		}
+		if err := json.Unmarshal(rawC, &con); err != nil || !con.Revoked {
+			t.Fatalf("alice consent not revoked: %+v err=%v", con, err)
+		}
+		rawS, revS, err := dbStore.Read(c, "session", "s-z-alice")
+		if err != nil || revS == 0 {
+			t.Fatalf("alice session read: rev=%d err=%v", revS, err)
+		}
+		var sess struct {
+			Revoked bool `json:"Revoked"`
+		}
+		if err := json.Unmarshal(rawS, &sess); err != nil || !sess.Revoked {
+			t.Fatalf("alice session not revoked: %+v err=%v", sess, err)
+		}
+		if _, rev, err := dbStore.Read(c, "index_state", "subject_index_v1"); err != nil || rev != 0 {
+			t.Fatalf("index_state prematurely sealed during deferred backfill: rev=%d err=%v", rev, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Non-conflict storage error during batch flush must still fail closed.
+	errStorageOffline := errors.New("storage offline")
+	failStore := &faultInjectStore{
+		Store: dbStore,
+		onWriteHook: func(kind, _ string, rev int64) error {
+			if kind == "sub_grant" && rev == 0 {
+				return errStorageOffline
+			}
+			return nil
+		},
+	}
+	srvFail := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: failStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	if _, err := srvFail.RevokeSubjectGrants(ctx, "nobody", "storage-err"); !errors.Is(err, errStorageOffline) {
+		t.Fatalf("expected errStorageOffline to fail closed, got %v", err)
+	}
+
+	// 3. Pre-exhausted root MaxNestedCount (2) still revokes target bob without failing on ErrDepthExceeded.
+	tightDefaults := n.defaults
+	tightDefaults.MaxNestedCount = 2
+	tightMgr := must(uow.NewManager(n.res, tightDefaults))
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		writeRec(c, "grant", "g-z-bob", g.Grant{ID: "g-z-bob", Subject: "bob", ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srvTight := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: tightMgr, Store: dbStore, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	var bobRevoked int
+	if err := tightMgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		for range 2 {
+			if err := tightMgr.Within(c, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested}, func(context.Context) error {
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		var rerr error
+		bobRevoked, rerr = srvTight.RevokeSubjectGrants(c, "bob", "tight-nested")
+		return rerr
+	}); err != nil {
+		t.Fatalf("pre-exhausted MaxNestedCount aborted RevokeSubjectGrants: %v", err)
+	}
+	if bobRevoked != 1 {
+		t.Fatalf("bobRevoked = %d, want 1", bobRevoked)
+	}
+
+	// 4. Once contention clears, a follow-up call finishes backfill and seals index_state Ready=true with all 200 sub_grant entries.
+	stormStore.mu.Lock()
+	stormStore.onWriteHook = nil
+	stormStore.mu.Unlock()
+	if r, err := srvStorm.RevokeSubjectGrants(ctx, "nobody", "finish-backfill"); err != nil || r != 0 {
+		t.Fatalf("finish backfill = (%d, %v), want (0, nil)", r, err)
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		raw, rev, err := dbStore.Read(c, "index_state", "subject_index_v1")
+		if err != nil || rev == 0 {
+			t.Fatalf("index_state not sealed after contention cleared: rev=%d err=%v", rev, err)
+		}
+		var st struct {
+			Ready bool `json:"ready"`
+		}
+		if err := json.Unmarshal(raw, &st); err != nil || !st.Ready {
+			t.Fatalf("index_state=%s err=%v, want ready=true", raw, err)
+		}
+		ids, err := dbStore.IDs(c, "sub_grant", "", 1000)
+		if err != nil || len(ids) != 200 {
+			t.Fatalf("sub_grant count=%d err=%v, want 200", len(ids), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

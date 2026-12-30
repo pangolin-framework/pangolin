@@ -2,6 +2,7 @@ package oidcserver
 
 import (
 	"context"
+	"errors"
 
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -12,6 +13,7 @@ const (
 	subjectIndexName       = "subject_index_v1"
 	maxBackfillPerCall     = 500
 	backfillSavepointBatch = 50
+	maxBackfillSavepoints  = 32
 )
 
 type subjectRef struct {
@@ -73,8 +75,15 @@ func (s *Server) putSubjectIndex(ctx context.Context, db Store, subKind, subject
 	return true, nil
 }
 
-func (s *Server) flushSubjectIndexBatch(ctx context.Context, db Store, batch []pendingSubjectIndex) error {
+func (s *Server) flushSubjectIndexBatch(ctx context.Context, db Store, batch []pendingSubjectIndex, attempts *int) (bool, error) {
 	for len(batch) > 0 {
+		if err := uow.RollbackStatus(ctx); err != nil {
+			return false, err
+		}
+		if *attempts >= maxBackfillSavepoints {
+			return true, nil
+		}
+		*attempts++
 		failedIdx := -1
 		err := s.cfg.UOW.Within(ctx, uow.Options{Mode: uow.ReadWrite, Propagation: uow.Nested}, func(nc context.Context) error {
 			for i, it := range batch {
@@ -86,29 +95,44 @@ func (s *Server) flushSubjectIndexBatch(ctx context.Context, db Store, batch []p
 			return nil
 		})
 		if err == nil {
-			return nil
+			return false, nil
 		}
 		if rb := uow.RollbackStatus(ctx); rb != nil {
-			return rb
+			return false, rb
+		}
+		if errors.Is(err, uow.ErrDepthExceeded) {
+			return true, nil
 		}
 		if failedIdx < 0 {
-			return err
+			return false, err
 		}
 		_, curRev, rerr := db.Read(ctx, batch[failedIdx].subKind, batch[failedIdx].key)
 		if rerr != nil {
-			return rerr
+			return false, rerr
 		}
 		if curRev == 0 && !database.IsUniqueViolation(err) {
-			return err
+			return false, err
 		}
 		if failedIdx > 0 {
-			if err := s.flushSubjectIndexBatch(ctx, db, batch[:failedIdx]); err != nil {
-				return err
+			def, ferr := s.flushSubjectIndexBatch(ctx, db, batch[:failedIdx], attempts)
+			if ferr != nil || def {
+				return def, ferr
 			}
 		}
-		batch = batch[failedIdx+1:]
+		tail := batch[failedIdx+1:]
+		filtered := tail[:0]
+		for _, it := range tail {
+			_, rev, rerr := db.Read(ctx, it.subKind, it.key)
+			if rerr != nil {
+				return false, rerr
+			}
+			if rev == 0 {
+				filtered = append(filtered, it)
+			}
+		}
+		batch = filtered
 	}
-	return nil
+	return false, nil
 }
 
 func dropSubjectIndex(ctx context.Context, db Store, subKind, subject, id string) error {
@@ -131,6 +155,9 @@ func (s *Server) saveSubjectIndexState(ctx context.Context, db Store, rev int64,
 	if err != nil {
 		if rb := uow.RollbackStatus(ctx); rb != nil {
 			return rb
+		}
+		if errors.Is(err, uow.ErrDepthExceeded) {
+			return nil
 		}
 		cur, curRev, rerr := load[subjectIndexState](ctx, db, subjectIndexCategory, subjectIndexName)
 		if rerr != nil {

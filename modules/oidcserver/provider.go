@@ -739,6 +739,7 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 			}
 		} else {
 			backfilled := 0
+			savepointAttempts := 0
 			complete := true
 			var pending []pendingSubjectIndex
 			maybeBackfill := func(subKind, recSubject, id string) error {
@@ -761,10 +762,14 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 					ref:     subjectRef{ID: id, Subject: recSubject},
 				})
 				if len(pending) >= backfillSavepointBatch {
-					if err := s.flushSubjectIndexBatch(c, db, pending); err != nil {
+					def, err := s.flushSubjectIndexBatch(c, db, pending, &savepointAttempts)
+					pending = pending[:0]
+					if err != nil {
 						return err
 					}
-					pending = pending[:0]
+					if def {
+						complete = false
+					}
 				}
 				return nil
 			}
@@ -830,8 +835,12 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 				return 0, err
 			}
 			if len(pending) > 0 {
-				if err := s.flushSubjectIndexBatch(c, db, pending); err != nil {
+				def, err := s.flushSubjectIndexBatch(c, db, pending, &savepointAttempts)
+				if err != nil {
 					return 0, err
+				}
+				if def {
+					complete = false
 				}
 			}
 			if complete {
