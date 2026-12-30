@@ -106,6 +106,10 @@ go -C modules/oidcserver vet ./...
 
 `GET audit` 接受 `action`、`actor`、`result`、`resourceHash`、`from`、`to` 和 `after`。時間為 RFC 3339，起訖皆包含，資源用 64 位十六進位摘要。回傳目前租戶的 OIDC 事件，先檢查 `audit.read`，再逐項以事件 ID 驗權，不提供原始紀錄或擴充欄位。`after` 使用上次的 `next`，是即時分頁的位移量。新增事件可能改變排序位置。
 
+## 主體批次撤銷索引
+
+`RevokeSubjectGrants` 在既有加密 Store 中維護有效主體索引（`sub_grant`、`sub_consent`、`sub_session` 與狀態列 `index_state`），免新增 SQL 遷移。索引就緒後，撤銷單一主體僅需依前綴查詢 `O(K)` 筆資料；新租戶於首次建立 Client 或 DCR 註冊時自動啟用索引，升級的舊租戶則於 `RevokeSubjectGrants` 時以有界預算（單次上限 500 筆）自動回填並在完成後封存啟用。過期主體索引由 `Cleanup` 一併清除。
+
 ## 單一 owner 與角色投影
 
 搭配內建 Organization 時，將 [database.CatalogMembership](database/membership.go) 設為 `OwnerPolicy.Membership`。注入既有會員資格 Provider、租戶 Authority 和資料庫方言。它在目前 UOW 使用中立目錄版本與租戶資格版本比對授權，每次仍呼叫會員資格 Provider。組裝範例見 [TestOwnerAcrossNodes](authority_test.go)。

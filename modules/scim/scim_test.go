@@ -352,3 +352,78 @@ func BenchmarkSCIMFilterParse(b *testing.B) {
 		}
 	}
 }
+
+func TestSCIMProvisioningWithSelfServiceRequireApprovalAndPendingGuard(t *testing.T) {
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	ms, err := keyring.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := keyring.NewManager(ms, keyring.WithClock(clk), keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning:         keyring.AlgHS256,
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idSvc, err := identity.NewService(identity.Config{
+		Store:           identity.NewMemoryStore(),
+		KeyRing:         kr,
+		Issuer:          "https://id.test",
+		Audience:        "https://api.test",
+		Clock:           clk,
+		RequireApproval: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scimStore := scim.NewMemoryStore()
+	svc, err := scim.NewService(scim.Config{
+		ProviderID: "entra",
+		Store:      scimStore,
+		Identity:   idSvc,
+		Clock:      clk,
+		BaseURL:    "https://api.test/scim/v2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := bindTenant(t, "t-1")
+
+	// SCIM-created active user must bypass self-service approval and land in StateActive.
+	u, err := svc.CreateUser(ctx, scim.UserResource{
+		UserName:    "scim-active@corp.example",
+		DisplayName: "SCIM Active",
+		Emails:      []scim.EmailValue{{Value: "scim-active@corp.example", Type: "work", Primary: true}},
+	})
+	if err != nil {
+		t.Fatalf("SCIM CreateUser with RequireApproval=true: %v", err)
+	}
+	if err := idSvc.CheckAccountActive(ctx, "t-1", u.AccountID); err != nil {
+		t.Fatalf("SCIM-created user must be active: %v", err)
+	}
+	if _, err := svc.PatchUser(ctx, u.ID, []scim.PatchOperation{{Op: "replace", Path: "active", Value: false}}); err != nil {
+		t.Fatalf("SCIM suspend: %v", err)
+	}
+	if _, err := svc.PatchUser(ctx, u.ID, []scim.PatchOperation{{Op: "replace", Path: "active", Value: true}}); err != nil {
+		t.Fatalf("SCIM reactivate suspended: %v", err)
+	}
+
+	// Self-service pending or rejected account linked to a SCIM user must NOT be bypassed by PATCH active=true.
+	pendingAcc, err := idSvc.Register(ctx, identity.RegisterRequest{
+		TenantID: "t-1", Email: "pending@corp.example", Username: "pending", Password: "StrongPassword!123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inactive := false
+	if err := scimStore.CreateUser(ctx, scim.UserResource{
+		ID: "scim-pend", TenantID: "t-1", AccountID: pendingAcc.ID,
+		UserName: "pending@corp.example", Active: &inactive, Version: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PatchUser(ctx, "scim-pend", []scim.PatchOperation{{Op: "replace", Path: "active", Value: true}}); !errors.Is(err, scim.ErrInvalid) {
+		t.Fatalf("reactivating pending account = %v, want ErrInvalid", err)
+	}
+}

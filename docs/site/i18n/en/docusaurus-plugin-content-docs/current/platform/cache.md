@@ -119,7 +119,9 @@ Login challenges, device registrations, replay nonces, and window counters share
 - **[Redis Adapter](redis-adapter.md)**: Switch `Cache`, `EphemeralStore`, `Locker`, rate limiting, and login throttling to the shared Redis Lua backend.
 - **[Persistent Background Jobs](jobs.md)**: Learn how to enqueue long-running tasks atomically in the same transaction as business writes and execute them reliably.
 
-Identity and API key cache hits require a live store check. Wrappers that omit `AuthSnapshotValidator` or `KeySnapshotValidator` cause direct store reads. If both epoch deletion and replacement fail, the instance bypasses the cache for its lifetime. JSON keys include `Host`. Rebuild legacy keys with the ambiguous `host` partition from their original scope.
+Positive cache hits in Identity and API Key still run one lightweight live check (`SELECT 1`) against the store so revoked or rotated credentials are rejected immediately across instances even when a writer loses cache access. Wrappers that omit `AuthSnapshotValidator` or `KeySnapshotValidator` emit a startup warning and disable caching (direct store reads). If both epoch deletion and replacement fail, the instance queues missed keys (up to 4096) and temporarily bypasses the cache; once the backend recovers, `BypassOrRecover` single-flight flushes every pending epoch key and resumes cached reads automatically (bypassing permanently only if the pending cap is exceeded to bound memory).
+
+JSON keys include `Host`. A zero `Key{}` marshals as `null` and top-level `null` unmarshals as a no-op to stay compatible with optional struct fields. Rebuild legacy keys with the ambiguous `host` partition from their original scope.
 
 Identity rechecks cached inactive accounts against the store. Reactivating an account does not restore revoked sessions.
 

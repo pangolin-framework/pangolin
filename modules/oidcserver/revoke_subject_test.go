@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,3 +251,153 @@ func (orgScopeStub) Resolve(_ context.Context, p scope.PrincipalRef, ref scope.S
 	return scope.ScopeBinding{Principal: p, Ref: ref, AuthorityRevision: "v1"}, nil
 }
 func (orgScopeStub) Authorize(context.Context, scope.ScopeBinding, string) error { return nil }
+
+type readCountingStore struct {
+	op.Store
+	mu    sync.Mutex
+	reads map[string]int
+}
+
+func (s *readCountingStore) Read(ctx context.Context, kind, id string) ([]byte, int64, error) {
+	s.mu.Lock()
+	if s.reads == nil {
+		s.reads = map[string]int{}
+	}
+	s.reads[kind]++
+	s.mu.Unlock()
+	return s.Store.Read(ctx, kind, id)
+}
+
+func (s *readCountingStore) reset() {
+	s.mu.Lock()
+	s.reads = map[string]int{}
+	s.mu.Unlock()
+}
+
+func (s *readCountingStore) total(kinds ...string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sum := 0
+	for _, k := range kinds {
+		sum += s.reads[k]
+	}
+	return sum
+}
+
+func TestRevokeSubjectGrantsIndexedAvoidsFullTenantScan(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	tenant := "tidx"
+	kr := must(keyring.NewManager(must(keyring.NewMemoryStore()), keyring.WithAutoInit(map[string]keyring.Algorithm{
+		keyring.PurposeJWTSigning:         keyring.AlgHS256,
+		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		"oidc." + tenant:                  keyring.AlgRS256,
+		"oidc.records." + tenant:          keyring.AlgAES256GCM,
+	})))
+	n := openNode(t, "sqlite", filepath.Join(t.TempDir(), "op-idx.db"), kr)
+	enc := must(keyring.NewAESGCMEncryptor(kr, true))
+	dbStore := must(opdb.New(n.d, enc))
+	spy := &readCountingStore{Store: dbStore}
+	srv := must(op.New(ctx, op.Config{
+		Tenant: tenant, Issuer: "https://id.test/t/" + tenant, Product: "TestOP",
+		UserAudience: "https://api.test/user", ServiceAudience: "https://api.test/svc",
+		Scopes: []string{"profile"}, Clock: clk, Keys: kr, Identity: n.identity,
+		UOW: n.mgr, Store: spy, Audit: audit.NewRecorder(n.d),
+		Authorize: func(context.Context, op.Access) error { return nil },
+	}))
+	bound, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "service", ID: "scim"}, tenant, true
+	}).Bind(ctx, scope.ScopeRef{TenantID: tenant, Kind: "tenant", ID: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRec := func(c context.Context, kind, id string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dbStore.Write(c, kind, id, 0, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nowUnix := clk.Now().Unix()
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		for i := range 150 {
+			sub := fmt.Sprintf("other-user-%03d", i)
+			gid := fmt.Sprintf("g-%03d", i)
+			writeRec(c, "grant", gid, g.Grant{ID: gid, Subject: sub, ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+			writeRec(c, "consent", gid, map[string]any{"Client": "app1", "Subject": sub, "Scopes": "openid", "Revoked": false})
+			writeRec(c, "session", fmt.Sprintf("s-%03d", i), map[string]any{"Subject": sub, "Session": fmt.Sprintf("ms-%03d", i), "expires_at": nowUnix + 3600})
+		}
+		writeRec(c, "grant", "g-target", g.Grant{ID: "g-target", Subject: "target-user", ClientID: "app1", Scopes: "openid", CreatedAt: int(nowUnix)})
+		writeRec(c, "consent", "g-target", map[string]any{"Client": "app1", "Subject": "target-user", "Scopes": "openid", "Revoked": false})
+		writeRec(c, "session", "s-target", map[string]any{"Subject": "target-user", "Session": "missing-target", "expires_at": nowUnix + 3600})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger legacy backfill and index sealing via one RevokeSubjectGrants call.
+	if n0, err := srv.RevokeSubjectGrants(ctx, "legacy-probe", "backfill"); err != nil || n0 != 0 {
+		t.Fatalf("backfill probe = (%d, %v), want (0, nil)", n0, err)
+	}
+	// Fresh Cleanup sweep must retain all active sub_* index entries without deleting them.
+	var cursor op.Cursor
+	for range 200 {
+		batch, err := srv.Cleanup(ctx, cursor, 100)
+		if err != nil {
+			t.Fatalf("Cleanup fresh: %v", err)
+		}
+		if batch.Next.Kind == "" {
+			break
+		}
+		cursor = batch.Next
+	}
+
+	// Now RevokeSubjectGrants MUST use the index instead of scanning 150+ records.
+	spy.reset()
+	var revoked int
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadWrite}, func(c context.Context) error {
+		r, err := srv.RevokeSubjectGrants(c, "target-user", "scim.deprovision")
+		revoked = r
+		return err
+	}); err != nil {
+		t.Fatalf("RevokeSubjectGrants: %v", err)
+	}
+	if revoked != 3 {
+		t.Fatalf("revoked = %d, want 3", revoked)
+	}
+	if got := spy.total("grant", "consent", "session"); got > 6 {
+		t.Fatalf("RevokeSubjectGrants scanned %d records across grant/consent/session, want <= 6 (indexed O(K))", got)
+	}
+
+	// Advance clock past family + retention and verify Cleanup purges stale sub_* index entries.
+	clk.Advance(10 * 24 * time.Hour)
+	cursor = op.Cursor{}
+	for range 400 {
+		batch, err := srv.Cleanup(ctx, cursor, 100)
+		if err != nil {
+			t.Fatalf("Cleanup purge: %v", err)
+		}
+		if batch.Next.Kind == "" {
+			break
+		}
+		cursor = batch.Next
+	}
+	if err := n.mgr.Within(bound, uow.Options{Mode: uow.ReadOnly}, func(c context.Context) error {
+		for _, subKind := range []string{"sub_grant", "sub_consent", "sub_session"} {
+			ids, err := dbStore.IDs(c, subKind, "", 10)
+			if err != nil {
+				return err
+			}
+			if len(ids) != 0 {
+				t.Errorf("expected %s index entries purged by Cleanup, found %d", subKind, len(ids))
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

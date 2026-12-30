@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	g "github.com/luikyv/go-oidc/pkg/goidc"
@@ -32,7 +33,7 @@ type Batch struct {
 	Next             Cursor
 }
 
-var sweepKinds = []string{"interaction", "logout", "external", "upstream_state", "upstream_ticket", "mfa_challenge", "jti", "approval", "grant", "code", "refresh", "consent", "session", "operation"}
+var sweepKinds = []string{"interaction", "logout", "external", "upstream_state", "upstream_ticket", "mfa_challenge", "jti", "approval", "grant", "code", "refresh", "consent", "session", "sub_grant", "sub_consent", "sub_session", "operation"}
 
 // Cleanup scans a bounded page of a single category. Callers only advance
 // the cursor after a confirmed commit. No client, quota or audit row is purged.
@@ -137,6 +138,13 @@ func (s *Server) expired(c context.Context, kind, id string, raw []byte, cutoff 
 			return false, e
 		}
 		deadline += 3600
+	case "sub_grant", "sub_consent", "sub_session":
+		var ref subjectRef
+		if e := json.Unmarshal(raw, &ref); e != nil {
+			return false, e
+		}
+		_, rev, e := s.cfg.Store.Read(c, strings.TrimPrefix(kind, "sub_"), ref.ID)
+		return e == nil && rev == 0, e
 	case "external":
 		var link externalState
 		if e := json.Unmarshal(raw, &link); e != nil {

@@ -119,7 +119,9 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 - **[Redis アダプタ](redis-adapter.md)**：`Cache`・`EphemeralStore`・`Locker`・レート制限・ログインスロットリングを共有 Redis Lua バックエンドへ切り替えます。
 - **[永続化バックグラウンドジョブ（Jobs）](jobs.md)**：時間のかかる処理を業務書き込みと同一トランザクションで受け付けて確実に実行する方法を学びます。
 
-Identity と API キーはキャッシュがヒットしても Store で有効性を確認します。ラッパーが `AuthSnapshotValidator` または `KeySnapshotValidator` を転送しない場合、Store を直接参照します。バージョンキーの削除と更新が両方失敗した場合、そのインスタンスはキャッシュの利用を停止します。JSON のキーには `Host` が含まれます。旧形式で区別できない `host` のキーは元のスコープから再作成してください。
+Identity と API キーのキャッシュヒット時は、書き込み側がキャッシュ接続を失った場合でも他インスタンスで失効・ローテーションを即座に拒否できるよう、Store に対して軽量なライブ検証（`SELECT 1`）を 1 回実行します。ラッパーが `AuthSnapshotValidator` または `KeySnapshotValidator` を転送しない場合、`NewService` は警告を出力してキャッシュを無効化し、Store を直接参照します。バージョンキーの削除と更新が両方失敗した場合、未反映キーを上限 4096 件までキューに記録して一時的にキャッシュをバイパスし、バックエンド復旧後に `BypassOrRecover` が単一実行で補完・再開します（上限超過時のみメモリ保護のため永続バイパスへ移行）。
+
+JSON のキーには `Host` が含まれます。ゼロ値 `Key{}` は `null` としてシリアライズされ、トップレベルの `null` は何も変更せずスキップされるため、構造体の任意フィールドと互換性を保ちます。旧形式で区別できない `host` のキーは元のスコープから再作成してください。
 
 キャッシュでアカウントが無効な場合、Identity はストアで現在の状態を確認します。アカウントを再有効化しても失効したセッションは復活しません。
 

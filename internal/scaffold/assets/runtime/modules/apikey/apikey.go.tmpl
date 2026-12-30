@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -515,7 +516,13 @@ func NewService(cfg Config) (*Service, error) {
 		cfg.LastUsedTouchInterval = defaultLastUsedTouchWindow
 	}
 	cfg.Clock = clock.Effective(cfg.Clock)
-	return &Service{cfg: cfg}, nil
+	svc := &Service{cfg: cfg}
+	if svc.cacheActive() {
+		if _, ok := cfg.Store.(KeySnapshotValidator); !ok {
+			slog.Warn("apikey: Store does not implement KeySnapshotValidator; authentication cache is disabled")
+		}
+	}
+	return svc, nil
 }
 
 func (s *Service) allowsMode(m AuthorityMode) bool {
@@ -784,7 +791,12 @@ func (s *Service) RevokeWithReason(ctx context.Context, authz policy.Authorizer,
 	}
 	s.invalidateKey(ctx, b.Ref, keyID, oldHashes...)
 	if s.cfg.OnRevoked != nil {
-		s.cfg.OnRevoked(ctx, b.Ref, keyID)
+		if err := uow.AfterCommit(ctx, func(c context.Context) error {
+			s.cfg.OnRevoked(c, b.Ref, keyID)
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

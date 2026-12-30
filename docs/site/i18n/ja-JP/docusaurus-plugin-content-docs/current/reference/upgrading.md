@@ -13,6 +13,32 @@ import TabItem from '@theme/TabItem';
 
 ---
 
+## `v0.11.1` から `v0.12.0-dev` へのアップグレード（プレビュー：決定エンジン・WebAuthn/Passkeys・SCIM 2.0・契約強化）
+
+:::tip[New in v0.12.0-dev]
+`v0.12.0-dev` は `v0.11.1` 上に構築され、決定／ルールエンジン（`modules/decisions`・`modules/decisions/cel`・`modules/decisions/stateful`・`modules/decisions/ai`）、WebAuthn/Passkeys（`modules/identity/webauthn`）、SCIM 2.0（`modules/scim`）、および宣言的条件ワークフロー（`modules/workflow/cel`）を追加します。既存の `workflow.StepSpec` および `identity.Session` の構造体形状と比較可能性は、独立した `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` および `SessionAuthenticationStore` 契約により維持されます。
+:::
+
+1. **追加型マイグレーション（`4970001`–`4970006`、有効化モジュールのみ適用）**：
+   - `4970001_decisions.sql`（`modules/decisions/database`、3 エンジン）
+   - `4970002_decisions_cel.sql`（`modules/decisions/cel/database`、3 エンジン）
+   - `4970003_decisions_stateful.sql`（`modules/decisions/stateful/database`、3 エンジン）
+   - `4970004_identity_webauthn.sql`（`modules/identity/webauthn/database`、3 エンジン）
+   - `4970005_scim.sql`（`modules/scim/database`、3 エンジン）
+   - `4970006_identity_session_webauthn.sql`（`modules/identity/database`、3 エンジン；認証方式の証跡を同一トランザクションで保存する `session_authentications` テーブルを追加）
+2. **認証キャッシュ契約と自動復旧**：
+   - カスタムの `identity.Store`／`apikey.Store` ラッパーは `AuthSnapshotValidator`／`KeySnapshotValidator` を転送する必要があります。未転送の場合、`NewService` は警告を出力しキャッシュを無効化して Store を直接参照します。
+   - キャッシュヒット時も、書き込み側がキャッシュ接続を失った場合に他インスタンスで即時失効させるため、軽量な `SELECT 1` ライブ検証（`ValidateAuthSnapshot`／`KeySnapshotCurrent`）を 1 回実行します。
+   - エポックの削除と置換が両方失敗した場合、`modules/internal/authcache.Guard` は未反映キーを上限 4096 件まで記録して一時的にキャッシュをバイパスし、復旧後に `BypassOrRecover` が単一実行で補完して自動再開します（上限超過時のみメモリ保護のため永続バイパスへ移行）。
+   - ゼロ値 `kernel/cache.Key` は JSON `null` としてシリアライズされ、トップレベルの `null` は何も変更せずスキップされるため、構造体の任意フィールドと互換性を保ちます。
+3. **ライフサイクル・フック・クエリ強化**：
+   - `identity.Service.ActivateAccountSystem` は `StateSuspended -> StateActive` のみを許可し（`StateActive` に対しては冪等、承認待ちや却下済みアカウントを `ErrInvalid` で拒否して承認フローのバイパスを防止）、SCIM の `CreateUser` は `InitialState: identity.StateActive` を明示します。
+   - すべての `identity.Config.OnSessionRevoked` と `apikey.Config.OnRevoked` コールバックは `uow.AfterCommit` でコミット後へ遅延実行されます。`apikey/database.Store.RevokeCreatorBoundByUser` は書き込みロック付きの再読み取りループと `secret_hash` 条件更新を用い、並行作成・ローテーション下でも失効した全キーを確実に返却します。
+   - `oidcserver.Server.RevokeSubjectGrants` は既存の暗号化 Store 内に有効主体インデックスを保持し（新規 SQL マイグレーション不要、定常時 `O(K)` 参照；新規テナントは初回クライアント／DCR 登録時に有効化、既存テナントは `RevokeSubjectGrants` 時に上限付きでバックフィル、`Cleanup` は孤立エントリの削除のみ担当）。
+   - `persistence/database.WhereBuilder.Not` は `nil` または空グループに対して `1 = 0` を追加し、否定条件の省略時にフェイルクローズします。
+
+---
+
 ## `v0.11.0` から `v0.11.1` へのアップグレード（権威スナップショット再利用とシングルテナントキャッシュ修正）
 
 :::tip[New in v0.11.1]

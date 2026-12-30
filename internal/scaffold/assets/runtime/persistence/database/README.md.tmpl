@@ -45,3 +45,7 @@ SQLite 使用真實 Driver，PostgreSQL／MySQL 使用實際服務；三引擎�
 `WhereBuilder.MatchLiteral` 接受 `startsWith`、`endsWith` 和 `contains`。三種引擎都以區分大小寫的字面值比對，百分號、底線與反斜線沒有萬用字元語意。其他方法會回傳 `ErrInvalidQuerySpec`。
 
 Use `Like` for a bound SQL pattern. Use `MatchLiteral` for literal substring, prefix or suffix checks, including values containing SQL wildcard characters.
+
+`WhereBuilder.Not` 收到 `nil` 或空群組時會附加 `1 = 0`（fail-closed），避免省略否定條件時意外放寬為符合所有資料列。
+
+`WhereBuilder.Not` appends `1 = 0` for `nil` or empty groups so an omitted negated predicate fails closed rather than matching every row.

@@ -72,7 +72,10 @@ func (s *Server) endSession(ctx context.Context, id string, rev int64) error {
 		return e
 	}
 	item.Revoked = true
-	return save(ctx, s.cfg.Store, "session", id, v, item)
+	if e = save(ctx, s.cfg.Store, "session", id, v, item); e != nil {
+		return e
+	}
+	return dropSubjectIndex(ctx, s.cfg.Store, "sub_session", item.Subject, id)
 }
 
 type receipt struct {
@@ -459,6 +462,11 @@ func (s *Server) manage(ctx context.Context, actor string, r *http.Request, path
 		entry.Client.Revision = op.Revision
 		if e := save(ctx, db, "client", id, v, entry); e != nil {
 			return nil, e
+		}
+		if action == "client.create" {
+			if e := s.ensureEmptyTenantSubjectIndex(ctx, db); e != nil {
+				return nil, e
+			}
 		}
 		out["client"] = entry.Client
 	}

@@ -5,6 +5,34 @@ All notable changes to **panGOlin Framework** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 0.12.0-dev
+
+### Added
+
+- **Decisions, Rules, WebAuthn/Passkeys, SCIM 2.0 & Conditional Workflows** (additive migrations `4970001_decisions.sql` through `4970006_identity_session_webauthn.sql`, PostgreSQL / MySQL / SQLite):
+  - `modules/decisions`, `modules/decisions/cel`, `modules/decisions/stateful`, `modules/decisions/ai`.
+  - `modules/identity/webauthn` and `security/identity.MethodWebAuthn`.
+  - `modules/scim` (`modules/scim/database`, `modules/scim/http`).
+  - `modules/workflow/cel` with separate `ConditionalDefinitionSpec`, `ConditionalStepSpec`, and `ConditionalDefinitionStore` contracts preserving `workflow.StepSpec` comparability and literal shape.
+  - `identity.SessionAuthenticationStore` and `4970006_identity_session_webauthn.sql` preserving `identity.Session` literal shape and comparability.
+  - Optional store extensions `AuthSnapshotValidator`, `KeySnapshotValidator`, `CreatorRevoker`; `persistence/database.WhereBuilder` combinators (`And`, `Or`, `Not`, `MatchLiteral`, `AlwaysTrue`, `AlwaysFalse`); `persistence/uow.OnRootDisposed` and `WriteAfterRootDisposed`; `oidcserver.Server.RevokeSubjectGrants` and `identityadapter.Adapter.IsSessionNotFound`.
+
+### Changed
+
+- **Authentication Cache Validation & Self-Healing (`modules/internal/authcache`, `modules/identity`, `modules/apikey`)**:
+  - Positive cache hits execute one lightweight live check (`ValidateAuthSnapshot` / `KeySnapshotCurrent`, `SELECT 1`) so cross-instance revocations and secret rotations take effect immediately even when a writer loses cache connectivity.
+  - `NewService` logs a warning when caching is enabled with a custom `Store` wrapper that does not implement `AuthSnapshotValidator` / `KeySnapshotValidator` (failing closed to direct store reads).
+  - `authcache.Guard` queues missed epoch keys (up to 4096) when both delete and fallback epoch replacement fail, temporarily bypassing cache reads, and automatically flushes and resumes via `BypassOrRecover` once the cache recovers (bypassing permanently only if the cap is exceeded).
+- **Zero/Null `kernel/cache.Key` JSON Compatibility**: `Key.MarshalJSON` emits `null` for the zero `Key{}` and `UnmarshalJSON` treats top-level `null` as a no-op while keeping ambiguous/duplicate `Host` object fields strictly rejected.
+- **`oidcserver.RevokeSubjectGrants` Subject Indexing**: Maintains encrypted active-subject index entries (`sub_grant`, `sub_consent`, `sub_session`, `index_state`) in the existing Store for `O(K)` steady-state revocation without new SQL migrations (new tenants enable on first client/DCR creation; legacy tenants backfill boundedly during `RevokeSubjectGrants`; `Cleanup` remains read-only on fresh pages and purges orphaned index rows).
+
+### Fixed
+
+- **`identity.Service.ActivateAccountSystem` Approval Guard**: Restricts reactivation strictly to `StateSuspended -> StateActive` (idempotent on `StateActive`), rejecting `StatePending` and `StateRejected` with `ErrInvalid`. SCIM `CreateUser` explicitly passes `InitialState: identity.StateActive` so directory provisioning continues to work when self-service `RequireApproval` is enabled.
+- **Consistent Post-Commit Revocation Hooks (`modules/identity`, `modules/apikey`)**: All `OnSessionRevoked` sites (including `Refresh` replay, `ChangePassword`, `ResetPasswordSystem`, `SuspendAccount`, `DeleteAccount`) and `apikey.Service.RevokeWithReason` now defer via `uow.AfterCommit`.
+- **`apikey/database.Store.RevokeCreatorBoundByUser` Atomicity**: Uses a write-locked re-read loop (`FOR UPDATE` on PostgreSQL/MySQL; writer transaction serialization on SQLite; local `BeginTx` outside a UOW) with conditional `secret_hash` updates so every revoked key is returned for cache invalidation and hooks under concurrent creation or rotation.
+- **`persistence/database.WhereBuilder.Not` Fail-Closed**: Appends `1 = 0` for `nil` or empty groups instead of silently omitting the negated predicate.
+
 ## [0.11.1] - 2026-12-28
 
 Hotfix release on `main` (`v0.11.0` -> `v0.11.1`) fixing two defects reported in `v0.11.0` (`60af16b7`): concurrent `AuthorityDB` pool exhaustion / torn snapshot reads during `security/scope/hierarchy` resolution outside an active UOW, and `kernel/cache` rejecting the single-tenant default tenant ID `"host"` (`tenancy.DefaultHostTenantID`). Zero database migration changes and zero new third-party dependencies.

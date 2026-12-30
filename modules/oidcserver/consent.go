@@ -47,7 +47,13 @@ func (a *adapter) saveConsent(ctx context.Context, x *g.Grant, cl Client) error 
 			return err
 		}
 	}
-	return save(ctx, a.cfg.Store, "consent", x.ID, 0, con)
+	if err := save(ctx, a.cfg.Store, "consent", x.ID, 0, con); err != nil {
+		return err
+	}
+	if con.Subject != "" && !con.Revoked {
+		return putSubjectIndex(ctx, a.cfg.Store, "sub_consent", con.Subject, x.ID)
+	}
+	return nil
 }
 
 func (a *adapter) sourceActive(ctx context.Context, id, key string) (consent, int64, error) {

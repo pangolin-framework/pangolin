@@ -459,6 +459,15 @@ func (a *adapter) SaveGrant(c context.Context, x *g.Grant) error {
 	if x.RefreshTokenExpiresAt > end {
 		x.RefreshTokenExpiresAt = end
 	}
+	if x.Subject != "" {
+		if x.RevokedAt == 0 {
+			if err := putSubjectIndex(c, a.cfg.Store, "sub_grant", x.Subject, x.ID); err != nil {
+				return a.fail(err)
+			}
+		} else if err := dropSubjectIndex(c, a.cfg.Store, "sub_grant", x.Subject, x.ID); err != nil {
+			return a.fail(err)
+		}
+	}
 	a.changed = x.ID
 	return a.write(c, "grant", x.ID, x)
 }
@@ -574,6 +583,9 @@ func (s *Server) revoke(ctx context.Context, id string, rev int64, action string
 		if e = save(ctx, s.cfg.Store, "consent", id, v, item); e != nil {
 			return e
 		}
+		if e = dropSubjectIndex(ctx, s.cfg.Store, "sub_consent", item.Subject, id); e != nil {
+			return e
+		}
 	}
 	x, v, e := load[g.Grant](ctx, s.cfg.Store, "grant", id)
 	if e != nil {
@@ -586,14 +598,19 @@ func (s *Server) revoke(ctx context.Context, id string, rev int64, action string
 		return conflict
 	}
 	x.RevokedAt = int(s.cfg.Clock.Now().Unix())
-	return save(ctx, s.cfg.Store, "grant", id, v, x)
+	if e = save(ctx, s.cfg.Store, "grant", id, v, x); e != nil {
+		return e
+	}
+	return dropSubjectIndex(ctx, s.cfg.Store, "sub_grant", x.Subject, id)
 }
 
 // RevokeSubjectGrants revokes every active grant, consent, and linked session
-// belonging to subject inside the server's tenant. When ctx already carries a
-// writable UOW it joins that transaction so deprovisioning callers (such as
-// modules/scim) achieve atomic full-chain revocation; otherwise it opens a
-// short writable UOW.
+// belonging to subject inside the server's tenant. Once the encrypted active
+// subject index is ready, revocation runs in O(K) over subject entries; before
+// that (legacy upgrades), it scans and progressively backfills up to a bounded
+// budget, sealing the index when complete. When ctx already carries a writable
+// UOW it joins that transaction so callers achieve atomic full-chain revocation;
+// otherwise it opens a short writable UOW.
 func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string) (int, error) {
 	subject = strings.TrimSpace(subject)
 	if s == nil || ctx == nil || subject == "" {
@@ -603,32 +620,7 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 		db := s.cfg.Store
 		revoked := 0
 		nowUnix := int(s.cfg.Clock.Now().Unix())
-		scan := func(kind string, handle func(id string) (bool, error)) error {
-			after := ""
-			for {
-				ids, err := db.IDs(c, kind, after, 100)
-				if err != nil {
-					return err
-				}
-				if len(ids) == 0 {
-					return nil
-				}
-				for _, id := range ids {
-					changed, err := handle(id)
-					if err != nil {
-						return err
-					}
-					if changed {
-						revoked++
-					}
-				}
-				if len(ids) < 100 {
-					return nil
-				}
-				after = ids[len(ids)-1]
-			}
-		}
-		if err := scan("grant", func(id string) (bool, error) {
+		revokeGrant := func(id string) (bool, error) {
 			x, v, err := load[g.Grant](c, db, "grant", id)
 			if err != nil || v == 0 || x.Subject != subject || x.RevokedAt != 0 {
 				return false, err
@@ -637,11 +629,12 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 			if err := save(c, db, "grant", id, v, x); err != nil {
 				return false, err
 			}
+			if err := dropSubjectIndex(c, db, "sub_grant", x.Subject, id); err != nil {
+				return false, err
+			}
 			return true, nil
-		}); err != nil {
-			return 0, err
 		}
-		if err := scan("consent", func(id string) (bool, error) {
+		revokeConsent := func(id string) (bool, error) {
 			item, v, err := load[consent](c, db, "consent", id)
 			if err != nil || v == 0 || item.Subject != subject || item.Revoked {
 				return false, err
@@ -650,11 +643,12 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 			if err := save(c, db, "consent", id, v, item); err != nil {
 				return false, err
 			}
+			if err := dropSubjectIndex(c, db, "sub_consent", item.Subject, id); err != nil {
+				return false, err
+			}
 			return true, nil
-		}); err != nil {
-			return 0, err
 		}
-		if err := scan("session", func(id string) (bool, error) {
+		revokeSession := func(id string) (bool, error) {
 			link, v, err := load[sessionLink](c, db, "session", id)
 			if err != nil || v == 0 || link.Subject != subject || link.Revoked {
 				return false, err
@@ -669,9 +663,161 @@ func (s *Server) RevokeSubjectGrants(ctx context.Context, subject, reason string
 			if err := save(c, db, "session", id, v, link); err != nil {
 				return false, err
 			}
+			if err := dropSubjectIndex(c, db, "sub_session", link.Subject, id); err != nil {
+				return false, err
+			}
 			return true, nil
-		}); err != nil {
+		}
+
+		idxState, stateRev, err := load[subjectIndexState](c, db, subjectIndexCategory, subjectIndexName)
+		if err != nil {
 			return 0, err
+		}
+		if stateRev == 0 || !idxState.Ready {
+			if err := db.Lock(c, subjectIndexCategory, subjectIndexName); err != nil {
+				return 0, err
+			}
+			idxState, stateRev, err = load[subjectIndexState](c, db, subjectIndexCategory, subjectIndexName)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if stateRev > 0 && idxState.Ready {
+			prefix := subjectIndexPrefix(subject)
+			scanIndex := func(subKind string, handle func(id string) (bool, error)) error {
+				after := prefix
+				for {
+					ids, err := db.IDs(c, subKind, after, 100)
+					if err != nil {
+						return err
+					}
+					if len(ids) == 0 {
+						return nil
+					}
+					done := false
+					for _, idxKey := range ids {
+						if !strings.HasPrefix(idxKey, prefix) {
+							done = true
+							break
+						}
+						ref, idxRev, err := load[subjectRef](c, db, subKind, idxKey)
+						if err != nil {
+							return err
+						}
+						if idxRev == 0 {
+							continue
+						}
+						if ref.Subject == subject {
+							changed, err := handle(ref.ID)
+							if err != nil {
+								return err
+							}
+							if changed {
+								revoked++
+							}
+						}
+						if _, err := db.Delete(c, subKind, idxKey, idxRev); err != nil {
+							return err
+						}
+					}
+					if done || len(ids) < 100 {
+						return nil
+					}
+					after = ids[len(ids)-1]
+				}
+			}
+			for _, step := range []struct {
+				subKind string
+				handle  func(string) (bool, error)
+			}{
+				{"sub_grant", revokeGrant},
+				{"sub_consent", revokeConsent},
+				{"sub_session", revokeSession},
+			} {
+				if err := scanIndex(step.subKind, step.handle); err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			backfilled := 0
+			complete := true
+			maybeBackfill := func(subKind, recSubject, id string) error {
+				if recSubject == "" || recSubject == subject {
+					return nil
+				}
+				if backfilled >= maxBackfillPerCall {
+					complete = false
+					return nil
+				}
+				backfilled++
+				return putSubjectIndex(c, db, subKind, recSubject, id)
+			}
+			scan := func(kind string, handle func(id string) (bool, error)) error {
+				after := ""
+				for {
+					ids, err := db.IDs(c, kind, after, 100)
+					if err != nil {
+						return err
+					}
+					if len(ids) == 0 {
+						return nil
+					}
+					for _, id := range ids {
+						changed, err := handle(id)
+						if err != nil {
+							return err
+						}
+						if changed {
+							revoked++
+						}
+					}
+					if len(ids) < 100 {
+						return nil
+					}
+					after = ids[len(ids)-1]
+				}
+			}
+			if err := scan("grant", func(id string) (bool, error) {
+				x, v, err := load[g.Grant](c, db, "grant", id)
+				if err != nil || v == 0 || x.RevokedAt != 0 {
+					return false, err
+				}
+				if x.Subject != subject {
+					return false, maybeBackfill("sub_grant", x.Subject, id)
+				}
+				return revokeGrant(id)
+			}); err != nil {
+				return 0, err
+			}
+			if err := scan("consent", func(id string) (bool, error) {
+				item, v, err := load[consent](c, db, "consent", id)
+				if err != nil || v == 0 || item.Revoked {
+					return false, err
+				}
+				if item.Subject != subject {
+					return false, maybeBackfill("sub_consent", item.Subject, id)
+				}
+				return revokeConsent(id)
+			}); err != nil {
+				return 0, err
+			}
+			if err := scan("session", func(id string) (bool, error) {
+				link, v, err := load[sessionLink](c, db, "session", id)
+				if err != nil || v == 0 || link.Revoked {
+					return false, err
+				}
+				if link.Subject != subject {
+					return false, maybeBackfill("sub_session", link.Subject, id)
+				}
+				return revokeSession(id)
+			}); err != nil {
+				return 0, err
+			}
+			if complete {
+				if err := s.saveSubjectIndexState(c, db, stateRev, subjectIndexState{Ready: true}); err != nil {
+					return 0, err
+				}
+			}
 		}
 		if revoked > 0 {
 			if err := s.record(c, "subject.revoke", subject+":"+strings.TrimSpace(reason)); err != nil {

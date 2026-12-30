@@ -119,7 +119,9 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 - **[Redis Adapter](redis-adapter.md)**：將 `Cache`、`EphemeralStore`、`Locker` 與限流／登入節流切換至共享 Redis Lua 後端。
 - **[持久化背景工作（Jobs）](jobs.md)**：學習如何把耗時任務與業務寫入同交易接單並可靠執行。
 
-驗證快取命中時，Identity 與 API Key 會向 Store 核對有效狀態。自訂包裝層若未轉發 `AuthSnapshotValidator` 或 `KeySnapshotValidator`，服務會直接查詢 Store。刪除和重寫版本鍵都失敗時，該服務實例會持續略過快取。JSON 鍵保留 `Host`，舊資料中缺少此欄位的 `host` 分區鍵須從原作用域重建。
+驗證快取命中時，Identity 與 API Key 會向 Store 執行一次輕量級即時查核（`SELECT 1`），確保某寫入端失去快取連線時，其他實例仍可立即拒絕已撤銷或已輪替的憑證。自訂包裝層若未轉發 `AuthSnapshotValidator` 或 `KeySnapshotValidator`，`NewService` 會輸出警告並停用快取直接查詢 Store。刪除和重寫版本鍵都失敗時，該服務實例會將漏失的鍵排入上限 4096 筆的待補清單並暫時略過快取；快取恢復後，`BypassOrRecover` 會以單一執行者自動刪除或輪替補清並恢復快取讀取（僅在待補清單超出上限時永久略過以保護記憶體）。
+
+JSON 鍵保留 `Host`，零值 `Key{}` 序列化為 `null` 且頂層 `null` 反序列化為無操作，維持結構選填欄位相容性。舊資料中缺少 `Host` 欄位的 `host` 分區鍵須從原作用域重建。
 
 快取顯示帳號未啟用時，Identity 會回查目前狀態。重新啟用帳號不會恢復已撤銷的工作階段。
 

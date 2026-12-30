@@ -78,6 +78,7 @@ type sqlDBLike interface {
 type queryExec interface {
 	exec(ctx context.Context, query string, args ...any) (int64, error)
 	query(ctx context.Context, query string, args ...any) (sqlRows, error)
+	queryWrite(ctx context.Context, query string, args ...any) (sqlRows, error)
 	queryRow(ctx context.Context, query string, args ...any) dbport.Row
 }
 
@@ -93,6 +94,10 @@ func (e uowExec) exec(ctx context.Context, query string, args ...any) (int64, er
 
 func (e uowExec) query(ctx context.Context, query string, args ...any) (sqlRows, error) {
 	return e.ex.Query(ctx, query, args...)
+}
+
+func (e uowExec) queryWrite(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.ex.QueryWrite(ctx, query, args...)
 }
 
 func (e uowExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
@@ -115,6 +120,10 @@ func (e stdExec) query(ctx context.Context, query string, args ...any) (sqlRows,
 		return nil, err
 	}
 	return stdRows{Rows: rows}, nil
+}
+
+func (e stdExec) queryWrite(ctx context.Context, query string, args ...any) (sqlRows, error) {
+	return e.query(ctx, query, args...)
 }
 
 func (e stdExec) queryRow(ctx context.Context, query string, args ...any) dbport.Row {
@@ -504,47 +513,92 @@ func (s *Store) ReleaseExpiryNotificationClaim(ctx context.Context, target scope
 }
 
 // RevokeCreatorBoundByUser atomically revokes every active creator_bound key
-// created by userID in tenantID inside the caller's writable UOW (or direct DB)
-// and returns the affected keys for cache invalidation and disconnect hooks.
-func (s *Store) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, reason string, at time.Time) ([]apikey.APIKey, error) {
-	exec, _, err := s.resolveExec(ctx)
+// created by userID in tenantID inside the caller's writable UOW (or a short
+// local transaction when called outside a UOW) and returns the exact keys
+// revoked so cache invalidation and disconnect hooks cannot miss concurrent writes.
+func (s *Store) RevokeCreatorBoundByUser(ctx context.Context, tenantID, userID, reason string, at time.Time) (affected []apikey.APIKey, err error) {
+	exec, inUOW, err := s.resolveExec(ctx)
 	if err != nil {
 		return nil, err
 	}
 	d := s.Dialect.Effective()
-	sel := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE tenant_id = %s AND creator_kind = 'user' AND creator_id = %s AND authority_mode = %s AND revoked_at IS NULL ORDER BY id ASC",
-		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
-	)
-	rows, err := exec.query(ctx, sel, tenantID, userID, string(apikey.AuthorityModeCreatorBound))
+	lockClause, err := d.RowLockClause(dbport.RowLockUpdate)
 	if err != nil {
 		return nil, err
 	}
-	var affected []apikey.APIKey
-	for rows.Next() {
-		k, err := scanAPIKey(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		affected = append(affected, k)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	if len(affected) == 0 {
-		return nil, nil
-	}
-	ts := dbport.TimestampParam(d, at)
+	sel := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE tenant_id = %s AND creator_kind = 'user' AND creator_id = %s AND authority_mode = %s AND revoked_at IS NULL ORDER BY id ASC%s",
+		apiKeyCols, s.table(), d.Placeholder(1), d.Placeholder(2), d.Placeholder(3), lockClause,
+	)
 	upd := fmt.Sprintf(
-		"UPDATE %s SET revoked_at = %s, revoke_reason = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND creator_kind = 'user' AND creator_id = %s AND authority_mode = %s AND revoked_at IS NULL",
+		"UPDATE %s SET revoked_at = %s, revoke_reason = %s, prev_secret_hash = NULL, prev_expires_at = NULL, updated_at = %s WHERE tenant_id = %s AND scope_kind = %s AND scope_id = %s AND id = %s AND secret_hash = %s AND revoked_at IS NULL",
 		s.table(),
 		d.Placeholder(1), d.Placeholder(2), d.Placeholder(3),
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6),
+		d.Placeholder(7), d.Placeholder(8),
 	)
-	if _, err := exec.exec(ctx, upd, ts, reason, ts, tenantID, userID, string(apikey.AuthorityModeCreatorBound)); err != nil {
+	ts := dbport.TimestampParam(d, at)
+
+	revoke := func(exec queryExec) ([]apikey.APIKey, error) {
+		var out []apikey.APIKey
+		for {
+			rows, err := exec.queryWrite(ctx, sel, tenantID, userID, string(apikey.AuthorityModeCreatorBound))
+			if err != nil {
+				return nil, err
+			}
+			var batch []apikey.APIKey
+			for rows.Next() {
+				k, serr := scanAPIKey(rows)
+				if serr != nil {
+					rows.Close()
+					return nil, serr
+				}
+				batch = append(batch, k)
+			}
+			rerr := rows.Err()
+			rows.Close()
+			if rerr != nil {
+				return nil, rerr
+			}
+			if len(batch) == 0 {
+				return out, nil
+			}
+			for _, k := range batch {
+				n, uerr := exec.exec(ctx, upd, ts, reason, ts, k.Scope.TenantID, k.Scope.Kind, k.Scope.ID, k.ID, k.SecretHash)
+				if uerr != nil {
+					return nil, uerr
+				}
+				if n == 1 {
+					out = append(out, k)
+				}
+			}
+		}
+	}
+	if inUOW {
+		if err = uow.Check(ctx, true); err != nil {
+			return nil, err
+		}
+		out, rerr := revoke(exec)
+		if rerr != nil {
+			return nil, uow.Fail(ctx, rerr)
+		}
+		return out, nil
+	}
+	//archguard:allow-raw-sql reason=infrastructure apikey store atomic creator-bound revocation outside business UOW
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if rollback := tx.Rollback(); rollback != nil && !errors.Is(rollback, sql.ErrTxDone) {
+			err = errors.Join(err, rollback)
+		}
+	}()
+	affected, err = revoke(stdExec{db: tx})
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
 	return affected, nil

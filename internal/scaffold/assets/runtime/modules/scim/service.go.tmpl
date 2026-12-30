@@ -233,10 +233,11 @@ func (s *Service) CreateUser(ctx context.Context, req UserResource) (UserResourc
 		if s.cfg.Identity != nil {
 			email := identityEmail(u)
 			acc, err := s.cfg.Identity.CreateExternalAccountWithOptions(txCtx, identity.ExternalAccountRequest{
-				TenantID:    ref.TenantID,
-				Email:       email,
-				Username:    u.UserName,
-				DisplayName: u.DisplayName,
+				TenantID:     ref.TenantID,
+				Email:        email,
+				Username:     u.UserName,
+				DisplayName:  u.DisplayName,
+				InitialState: identity.StateActive,
 			})
 			if err != nil {
 				return mapIdentityErr(err)
@@ -461,7 +462,7 @@ func (s *Service) reconcileUserActivationTx(txCtx context.Context, ref scope.Sco
 	if !wasActive && nextActive {
 		if s.cfg.Identity != nil && u.AccountID != "" {
 			if _, err := s.cfg.Identity.ActivateAccountSystem(txCtx, ref.TenantID, u.AccountID); err != nil {
-				return err
+				return mapIdentityErr(err)
 			}
 		}
 		if err := s.syncUserRolesTx(txCtx, ref, u); err != nil {
@@ -480,7 +481,7 @@ func (s *Service) deprovisionUserTx(txCtx context.Context, ref scope.ScopeRef, u
 	}
 	if s.cfg.Identity != nil && u.AccountID != "" {
 		if _, err := s.cfg.Identity.SuspendAccountSystem(txCtx, ref.TenantID, u.AccountID, reason); err != nil {
-			return err
+			return mapIdentityErr(err)
 		}
 	}
 	if s.cfg.APIKeys != nil {

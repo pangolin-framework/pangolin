@@ -340,17 +340,28 @@ func (w *WhereBuilder) Or(fns ...func(*WhereBuilder)) *WhereBuilder {
 	return w
 }
 
-// Not negates predicates added by fn in parentheses. Empty groups are ignored.
+// Not negates predicates added by fn in parentheses. Nil or empty groups
+// append "1 = 0" so an omitted negated predicate fails closed instead of
+// matching every row.
 func (w *WhereBuilder) Not(fn func(*WhereBuilder)) *WhereBuilder {
-	if w.err != nil || fn == nil {
+	if w.err != nil {
+		return w
+	}
+	if fn == nil {
+		w.clauses = append(w.clauses, "1 = 0")
 		return w
 	}
 	sub := w.subBuilder()
 	fn(sub)
 	clause, ok := w.absorbSub(sub)
-	if ok {
-		w.clauses = append(w.clauses, "NOT ("+clause+")")
+	if w.err != nil {
+		return w
 	}
+	if !ok {
+		w.clauses = append(w.clauses, "1 = 0")
+		return w
+	}
+	w.clauses = append(w.clauses, "NOT ("+clause+")")
 	return w
 }
 

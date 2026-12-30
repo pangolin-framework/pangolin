@@ -13,6 +13,32 @@ This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `
 
 ---
 
+## Upgrading from `v0.11.1` to `v0.12.0-dev` (Preview: Decisions, WebAuthn/Passkeys, SCIM 2.0 & Contract Hardening)
+
+:::tip[New in v0.12.0-dev]
+`v0.12.0-dev` builds on `v0.11.1` with decision and rule engines (`modules/decisions`, `modules/decisions/cel`, `modules/decisions/stateful`, `modules/decisions/ai`), WebAuthn/Passkeys (`modules/identity/webauthn`), SCIM 2.0 (`modules/scim`), and declarative conditional workflows (`modules/workflow/cel`). Existing `workflow.StepSpec` and `identity.Session` struct shapes and comparability are preserved via separate `ConditionalDefinitionSpec` / `ConditionalStepSpec` / `ConditionalDefinitionStore` and `SessionAuthenticationStore` contracts.
+:::
+
+1. **Additive migrations (`4970001`–`4970006`, apply only for enabled modules)**:
+   - `4970001_decisions.sql` (`modules/decisions/database`, 3 engines)
+   - `4970002_decisions_cel.sql` (`modules/decisions/cel/database`, 3 engines)
+   - `4970003_decisions_stateful.sql` (`modules/decisions/stateful/database`, 3 engines)
+   - `4970004_identity_webauthn.sql` (`modules/identity/webauthn/database`, 3 engines)
+   - `4970005_scim.sql` (`modules/scim/database`, 3 engines)
+   - `4970006_identity_session_webauthn.sql` (`modules/identity/database`, 3 engines; adds `session_authentications` for atomic method evidence)
+2. **Authentication cache contract & self-healing behavior**:
+   - Custom `identity.Store` and `apikey.Store` wrappers must forward `AuthSnapshotValidator` / `KeySnapshotValidator`; otherwise `NewService` logs a warning and disables caching (direct store reads).
+   - Positive cache hits still execute one lightweight `SELECT 1` live check (`ValidateAuthSnapshot` / `KeySnapshotCurrent`) so cross-instance revocation takes effect immediately even if a writer loses cache connectivity.
+   - When both epoch deletion and replacement fail, `modules/internal/authcache.Guard` queues missed keys (capped at 4096) and temporarily bypasses the cache; once the backend recovers, `BypassOrRecover` single-flight flushes pending invalidations and resumes caching automatically (permanently bypassing only if the cap is exceeded to bound memory).
+   - Zero-value `kernel/cache.Key` marshals as JSON `null` and top-level `null` unmarshals as a no-op to stay compatible with optional struct fields.
+3. **Lifecycle, hook & query hardening**:
+   - `identity.Service.ActivateAccountSystem` strictly transitions `StateSuspended -> StateActive` (idempotent on `StateActive`, rejecting `StatePending` and `StateRejected` with `ErrInvalid` so approval queues cannot be bypassed). SCIM `CreateUser` explicitly sets `InitialState: identity.StateActive`.
+   - All `identity.Config.OnSessionRevoked` and `apikey.Config.OnRevoked` callbacks defer via `uow.AfterCommit`; `apikey/database.Store.RevokeCreatorBoundByUser` uses a write-locked re-read loop with conditional `secret_hash` updates so every revoked row is returned for cache invalidation and hooks even under concurrent creation or rotation.
+   - `oidcserver.Server.RevokeSubjectGrants` maintains encrypted active-subject indexes in the existing Store (`O(K)` steady-state lookups with zero SQL migrations; enabled on first client/DCR creation for new tenants, boundedly backfilled during `RevokeSubjectGrants` for legacy tenants, and purged of orphaned entries by `Cleanup`).
+   - `persistence/database.WhereBuilder.Not` appends `1 = 0` for `nil` or empty groups so omitted negated predicates fail closed.
+
+---
+
 ## Upgrading from `v0.11.0` to `v0.11.1` (Authority Snapshot Reuse & Single-Tenant Cache Hotfix)
 
 :::tip[New in v0.11.1]

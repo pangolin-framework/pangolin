@@ -21,8 +21,10 @@ Names are trimmed and stored with their spelling intact. Plain names use Go lowe
 
 Memory mode is immutable. To switch, rebuild from the authoritative data while offline and resolve conflicts before serving requests. The application owns database and keyring cleanup. Run `go test -count=1 ./modules/identity/...` and the separate OIDC module tests.
 
-Forward `AuthSnapshotValidator` through store wrappers to enable authentication caching. Cached grants require a live account revision and, when applicable, a non-revoked session. Stores without the validator are read directly. If deleting and replacing cache epochs both fail, the affected instance bypasses cached reads for its lifetime. `WebAuthnSessionVerified` reads the persisted session without extending idle time.
+Forward `AuthSnapshotValidator` through store wrappers to enable authentication caching. `NewService` emits a warning if caching is configured with a store that does not implement `AuthSnapshotValidator`, and reads go directly to the store. Positive cache hits still perform one lightweight live check (`ValidateAuthSnapshot`, `SELECT 1`) to guarantee immediate cross-instance revocation even when another writer lost cache access. If deleting and replacing cache epochs both fail, the guard queues missed keys (capped at 4096) and bypasses the cache until `BypassOrRecover` flushes them once the cache backend recovers; exceeding the cap bypasses the cache permanently for that instance. `WebAuthnSessionVerified` reads the persisted session without extending idle time.
 
 If a cached account is inactive, the service reads its current state from the store before denying access. Reactivation never restores a revoked session.
+
+`ActivateAccountSystem` strictly transitions `StateSuspended` to `StateActive` (idempotent on `StateActive`) and rejects `StatePending` or `StateRejected` accounts with `ErrInvalid` so approval workflows cannot be bypassed. All `OnSessionRevoked` notifications defer via `uow.AfterCommit` so rolled-back transactions never disconnect active sessions.
 
 Stores issuing WebAuthn sessions implement `SessionAuthenticationStore` for atomic method recording. Both direct passkeys and password plus WebAuthn record the method. MFA status alone never establishes WebAuthn assurance.
