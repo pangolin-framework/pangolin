@@ -1,11 +1,18 @@
 package config_test
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/config"
+	"github.com/pangolin-framework/pangolin/kernel/config/oskeyring"
+	"github.com/pangolin-framework/pangolin/kernel/module"
+	"github.com/pangolin-framework/pangolin/kernel/runtime"
 )
 
 func TestUC_CFG_01_LayerPrecedenceAndFallback(t *testing.T) {
@@ -403,6 +410,256 @@ func TestUC_CFG_07_SealedReaderImmutableAgainstExternalMutation(t *testing.T) {
 		}
 		if got, ok := r.Lookup("app:name"); !ok || got != "immutable" {
 			t.Fatalf("Lookup(app:name) after raw mutation = (%q, %v)", got, ok)
+		}
+	})
+}
+
+func TestUC_CFG_08_BuilderOrderedOverrideAndReordering(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("happy-last-in-wins-and-insert-remove-reorder", func(t *testing.T) {
+		b := config.NewBuilder().
+			Add(config.StaticProvider("base", map[string]string{"app.name": "base", "app.env": "dev"})).
+			Add(config.StaticProvider("override", map[string]string{"app.env": "staging"}))
+		if err := b.Insert(len(b.Sources()), config.StaticProvider("top", map[string]string{"app.env": "prod"})); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		r, err := b.Build(ctx)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		if got, _ := r.Lookup("app.env"); got != "prod" {
+			t.Fatalf("app.env = %q, want prod", got)
+		}
+		if err := b.Remove(len(b.Sources()) - 1); err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		r2, err := b.Build(ctx)
+		if err != nil {
+			t.Fatalf("Build after remove: %v", err)
+		}
+		if got, _ := r2.Lookup("app.env"); got != "staging" {
+			t.Fatalf("app.env after remove = %q, want staging", got)
+		}
+	})
+
+	t.Run("negative-nil-context-nil-provider-and-out-of-range-index", func(t *testing.T) {
+		b := config.NewBuilder()
+		if _, err := b.Build(nil); !errors.Is(err, config.ErrInvalidSource) {
+			t.Fatalf("nil ctx Build = %v", err)
+		}
+		if err := b.Insert(0, nil); !errors.Is(err, config.ErrInvalidSource) {
+			t.Fatalf("nil provider Insert = %v", err)
+		}
+		if err := b.Remove(0); !errors.Is(err, config.ErrInvalidSource) {
+			t.Fatalf("out-of-range Remove = %v", err)
+		}
+	})
+
+	t.Run("boundary-five-layer-loader-keeps-secrets-between-file-and-env", func(t *testing.T) {
+		loader := config.NewLoader(nil)
+		r, err := loader.Load([]config.Source{
+			{Name: "defaults", Values: map[string]string{"k": "d"}},
+			{Name: "file", Values: map[string]string{"k": "f"}},
+			{Name: "secrets", Values: map[string]string{"k": "s"}},
+		})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, _ := r.Lookup("k"); got != "s" {
+			t.Fatalf("expected secrets to override file, got %q", got)
+		}
+		r2, err := loader.Load([]config.Source{
+			{Name: "file", Values: map[string]string{"k": "f"}},
+			{Name: "secrets", Values: map[string]string{"k": "s"}},
+			{Name: "environment", Values: map[string]string{"k": "e"}},
+		})
+		if err != nil {
+			t.Fatalf("Load with env: %v", err)
+		}
+		if got, _ := r2.Lookup("k"); got != "e" {
+			t.Fatalf("expected env to override secrets, got %q", got)
+		}
+	})
+}
+
+type ucFailingSecretStore struct{ err error }
+
+func (f ucFailingSecretStore) Get(context.Context, string) (string, error) { return "", f.err }
+
+func TestUC_CFG_09_MultiSourceSecretsRoutingChainAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("happy-router-and-chain-resolve-multi-source-secrets", func(t *testing.T) {
+		primary := config.NewMapStore(map[string]string{"db.pass": "pw-primary"})
+		fallback := config.NewMapStore(map[string]string{"mail.key": "key-fallback"})
+		chain, err := config.NewChainStore(primary, fallback)
+		if err != nil {
+			t.Fatalf("NewChainStore: %v", err)
+		}
+		router, err := config.NewRouterStore(map[string]config.SecretStore{"chain": chain, "local": primary}, nil)
+		if err != nil {
+			t.Fatalf("NewRouterStore: %v", err)
+		}
+		src, err := config.SecretSource(ctx, map[string]string{
+			"db:pass":  "local://db.pass",
+			"mail:key": "chain://mail.key",
+		}, router, config.SecretProviderOptions{})
+		if err != nil {
+			t.Fatalf("SecretSource: %v", err)
+		}
+		if src.Values["db:pass"] != "pw-primary" || src.Values["mail:key"] != "key-fallback" {
+			t.Fatalf("unexpected resolved values: %+v", src.Values)
+		}
+	})
+
+	t.Run("negative-backend-error-never-falls-through-and-unknown-scheme-fails", func(t *testing.T) {
+		chain, _ := config.NewChainStore(ucFailingSecretStore{err: errors.New("boom")}, config.NewMapStore(map[string]string{"k": "dev-pw"}))
+		if _, err := chain.Get(ctx, "k"); err == nil || strings.Contains(err.Error(), "dev-pw") {
+			t.Fatalf("ChainStore must fail closed without leaking fallback: %v", err)
+		}
+		router, _ := config.NewRouterStore(map[string]config.SecretStore{"mem": config.NewMapStore(nil)}, nil)
+		if _, err := router.Get(ctx, "vault://k"); !errors.Is(err, config.ErrSecretUnknownScheme) {
+			t.Fatalf("expected ErrSecretUnknownScheme, got %v", err)
+		}
+	})
+
+	t.Run("boundary-invalid-secret-map-rejects-non-string-and-empty-ref", func(t *testing.T) {
+		if _, err := config.ParseSecretMapJSON([]byte(`{"db":{"pass":123}}`), config.SecretMapOptions{}); !errors.Is(err, config.ErrSecretInvalidMap) {
+			t.Fatalf("non-string leaf = %v", err)
+		}
+		if _, err := config.ParseSecretMapJSON([]byte(`{"db":{"pass":""}}`), config.SecretMapOptions{}); !errors.Is(err, config.ErrSecretInvalidMap) {
+			t.Fatalf("empty ref = %v", err)
+		}
+	})
+}
+
+func TestUC_CFG_10_DirAndUserSecretsStoreBoundaries(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	t.Run("happy-dir-and-user-secrets-crud-and-list", func(t *testing.T) {
+		secDir := filepath.Join(tmp, "k8s-secrets")
+		if err := os.MkdirAll(secDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(secDir, "db_pass"), []byte("k8s-pw\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ds, err := config.NewDirStore(secDir, config.DirStoreOptions{})
+		if err != nil {
+			t.Fatalf("NewDirStore: %v", err)
+		}
+		if v, err := ds.Get(ctx, "db_pass"); err != nil || v != "k8s-pw" {
+			t.Fatalf("DirStore.Get = %q err=%v", v, err)
+		}
+
+		us, err := config.NewUserSecretsStore(config.UserSecretsOptions{Service: "uc-app", BaseDir: filepath.Join(tmp, "us")})
+		if err != nil {
+			t.Fatalf("NewUserSecretsStore: %v", err)
+		}
+		if err := us.Set(ctx, "api.token", "tok-123"); err != nil {
+			t.Fatalf("UserSecretsStore.Set: %v", err)
+		}
+		if v, err := us.Get(ctx, "api.token"); err != nil || v != "tok-123" {
+			t.Fatalf("UserSecretsStore.Get = %q err=%v", v, err)
+		}
+		if err := us.Clear(ctx); err != nil {
+			t.Fatalf("UserSecretsStore.Clear: %v", err)
+		}
+	})
+
+	t.Run("negative-dir-store-blocks-traversal-and-user-secrets-refuses-corrupt-json", func(t *testing.T) {
+		secDir := filepath.Join(tmp, "sec-neg")
+		_ = os.MkdirAll(secDir, 0o700)
+		ds, _ := config.NewDirStore(secDir, config.DirStoreOptions{})
+		if _, err := ds.Get(ctx, "../escape"); err == nil {
+			t.Fatal("expected traversal rejection")
+		}
+
+		us, _ := config.NewUserSecretsStore(config.UserSecretsOptions{Service: "corrupt", BaseDir: filepath.Join(tmp, "us-neg")})
+		_ = os.MkdirAll(filepath.Dir(us.Path()), 0o700)
+		_ = os.WriteFile(us.Path(), []byte(`{invalid`), 0o600)
+		if _, err := us.Get(ctx, "k"); !errors.Is(err, config.ErrSecretBackend) {
+			t.Fatalf("corrupted file error = %v", err)
+		}
+	})
+
+	t.Run("boundary-optional-missing-dir-returns-not-found-and-empty-list", func(t *testing.T) {
+		ds, err := config.NewDirStore(filepath.Join(tmp, "absent"), config.DirStoreOptions{Optional: true})
+		if err != nil {
+			t.Fatalf("optional NewDirStore: %v", err)
+		}
+		if _, err := ds.Get(ctx, "k"); !errors.Is(err, config.ErrSecretNotFound) {
+			t.Fatalf("optional Get = %v", err)
+		}
+		if list, err := ds.List(ctx); err != nil || len(list) != 0 {
+			t.Fatalf("optional List = %v err=%v", list, err)
+		}
+	})
+}
+
+func TestUC_CFG_11_OSKeyringContractAndRuntimeConfigBuilder(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("happy-runtime-uses-config-builder-and-enforces-startup-rules", func(t *testing.T) {
+		var got string
+		h, err := runtime.New(runtime.Options{
+			DrainTimeout:   time.Second,
+			CleanupTimeout: time.Second,
+			ConfigBuilder: config.NewBuilder().Add(
+				config.StaticProvider("defaults", map[string]string{
+					"uow.default_timeout":        "5s",
+					"uow.cleanup_timeout":        "2s",
+					"uow.hook_timeout":           "1s",
+					"uow.max_requires_new_depth": "4",
+				}),
+				config.SecretProvider(map[string]string{"svc:token": "tok"}, config.NewMapStore(map[string]string{"tok": "rt-secret"}), config.SecretProviderOptions{}),
+			),
+		}, nil)
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		err = h.Start(ctx, []module.Module{{
+			Name:    "m",
+			Version: "1.0.0",
+			Start: func(_ context.Context, rt module.Runtime) error {
+				got, _ = rt.Config().Lookup("svc:token")
+				return nil
+			},
+		}})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer h.Stop(ctx)
+		if got != "rt-secret" {
+			t.Fatalf("svc:token = %q, want rt-secret", got)
+		}
+	})
+
+	t.Run("negative-oskeyring-rejects-blank-service-and-runtime-rejects-mixed-sources", func(t *testing.T) {
+		if _, err := oskeyring.New(oskeyring.Options{Service: "   "}); !errors.Is(err, oskeyring.ErrInvalidInput) {
+			t.Fatalf("oskeyring.New blank service = %v", err)
+		}
+		if _, err := runtime.New(runtime.Options{
+			DrainTimeout:   time.Second,
+			CleanupTimeout: time.Second,
+			ConfigBuilder:  config.NewBuilder(),
+		}, []config.Source{{Name: "defaults", Values: nil}}); err == nil {
+			t.Fatal("expected mutual exclusion error")
+		}
+	})
+
+	t.Run("boundary-oskeyring-validates-control-chars-and-windows-limit-constant", func(t *testing.T) {
+		if oskeyring.WindowsMaxSecretBytes != 2560 {
+			t.Fatalf("WindowsMaxSecretBytes = %d, want 2560", oskeyring.WindowsMaxSecretBytes)
+		}
+		s, err := oskeyring.New(oskeyring.Options{Service: "uc-cfg-11-service"})
+		if err != nil {
+			t.Fatalf("oskeyring.New: %v", err)
+		}
+		if _, err := s.Get(ctx, "bad\nref"); !errors.Is(err, oskeyring.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for control char ref, got %v", err)
 		}
 	})
 }

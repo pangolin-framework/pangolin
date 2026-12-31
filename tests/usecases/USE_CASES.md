@@ -79,6 +79,10 @@
 - UC-CFG-05 [P1][U] `URL("https")` 拒絕 `http://`、`file://` 和空 host。
 - UC-CFG-06 [P1][U] 驗證失敗時，錯誤字串和 log 都不含 secret（以 `Secret: true` 規則斷言）。
 - UC-CFG-07 [P2][U] 封存後的 Reader 不能被外部修改（修改取回的 map／slice 不影響後續讀取）。
+- UC-CFG-08 [P0][U] 可重排 `config.Builder` 後加入覆寫前者，支援 `Insert`／`Remove`；nil ctx/provider 與越界索引拒絕；五層 `NewLoader` 將 `secrets` 置於 `file` 與 `environment` 之間。
+- UC-CFG-09 [P0][U] 多來源 Secrets 透過 `RouterStore` 與 `ChainStore` 解析；非 `ErrSecretNotFound` 後端錯誤立即 fail-closed 不退回；未知 scheme 與非法 JSON mapping（非字串／空 ref）拒絕。
+- UC-CFG-10 [P0][U] `DirStore`（`os.OpenRoot`）與 `UserSecretsStore`（家目錄 `0600` JSON 檔）支援 CRUD／List；阻擋路徑穿越與損毀 JSON 覆寫；可選缺少目錄回傳 `ErrSecretNotFound` 與空清單。
+- UC-CFG-11 [P0][U] `oskeyring` 公開契約驗證與 `runtime.Options.ConfigBuilder` 整合；強制執行 `StartupRules()`、拒絕與 legacy `sources` 混用、驗證空白/控制字元與 Windows 2560 bytes 上限常數。
 
 #### kernel/di（DI）（A46、MOD-003）
 - UC-DI-01 [P0][U] Singleton 每次解析是同一個實例；Transient 每次是新的；Operation 在同一 scope 內相同、跨 scope 不同。

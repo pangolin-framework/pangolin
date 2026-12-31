@@ -24,17 +24,18 @@ type Participant interface {
 }
 
 type host struct {
-	mu           sync.Mutex
-	ready        atomic.Bool
-	options      Options
-	sources      []config.Source
-	participants []Participant
-	started      []module.Module
-	rootStarted  []rootStarted
-	container    di.Container
-	reader       config.Reader
-	attempted    bool
-	stopped      bool
+	mu            sync.Mutex
+	ready         atomic.Bool
+	options       Options
+	sources       []config.Source
+	configBuilder *config.Builder
+	participants  []Participant
+	started       []module.Module
+	rootStarted   []rootStarted
+	container     di.Container
+	reader        config.Reader
+	attempted     bool
+	stopped       bool
 }
 
 // New creates a one-shot host. A failed/stopped host is replaced, never restarted.
@@ -42,7 +43,14 @@ func New(options Options, sources []config.Source, participants ...Participant) 
 	if options.DrainTimeout <= 0 || options.CleanupTimeout <= 0 {
 		return nil, fmt.Errorf("runtime timeouts must be positive")
 	}
-	h := &host{options: options, participants: append([]Participant(nil), participants...)}
+	if options.ConfigBuilder != nil && len(sources) > 0 {
+		return nil, fmt.Errorf("cannot combine runtime ConfigBuilder with legacy sources")
+	}
+	h := &host{
+		options:       options,
+		configBuilder: options.ConfigBuilder.Clone(),
+		participants:  append([]Participant(nil), participants...),
+	}
 	h.options.StartupChecks = append([]func(context.Context, module.Runtime) error(nil), options.StartupChecks...)
 	for _, check := range h.options.StartupChecks {
 		if check == nil {
@@ -183,8 +191,7 @@ func (h *host) Start(ctx context.Context, modules []module.Module) (err error) {
 			}
 		}
 	}
-	sources := append([]config.Source(nil), h.sources...)
-	if h.reader, err = config.NewLoader(config.StartupRules()).Load(h.mergeDefaults(sources, b.defaults)); err != nil {
+	if h.reader, err = h.loadConfig(ctx, b.defaults); err != nil {
 		return err
 	}
 	if resolvedCacheOpts, err = resolveCacheOptions(h.options.CacheOptions, h.reader); err != nil {
@@ -290,6 +297,19 @@ func (h *host) mergeDefaults(sources []config.Source, defaults map[string]string
 		sources = append(sources, config.Source{Name: "defaults", Values: defaults})
 	}
 	return sources
+}
+
+func (h *host) loadConfig(ctx context.Context, defaults map[string]string) (config.Reader, error) {
+	if h.configBuilder != nil {
+		b := h.configBuilder.Clone()
+		if len(defaults) > 0 {
+			if err := b.Insert(0, config.StaticProvider("module.defaults", defaults)); err != nil {
+				return nil, err
+			}
+		}
+		return b.Build(ctx, config.StartupRules()...)
+	}
+	return h.readerWithDefaults(defaults)
 }
 
 func (h *host) readerWithDefaults(defaults map[string]string) (config.Reader, error) {

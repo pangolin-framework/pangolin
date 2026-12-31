@@ -34,10 +34,54 @@ func (r jsonReader) Lookup(key string) (string, bool) {
 	return *v, true
 }
 
+// JSONOptions configures flattened JSON key generation.
+type JSONOptions struct {
+	// Separator joins nested object keys and array indices. Defaults to ":".
+	Separator string
+}
+
+type jsonEntry struct {
+	key string
+	val *string
+}
+
 // ParseJSON implements the .NET 10 JSON Configuration flatmap: colon paths,
 // decimal array indexes, case-insensitive keys, nullable scalars, and empty
 // container behavior. The resulting Reader is immutable and owns its values.
 func ParseJSON(input []byte) (Reader, error) {
+	entries, err := parseJSONEntries(input, ":")
+	if err != nil {
+		return nil, err
+	}
+	result := make(jsonReader, len(entries))
+	for ord, entry := range entries {
+		result[ord] = entry.val
+	}
+	return result, nil
+}
+
+// ParseJSONMap flattens a JSON/JSONC document using the same rules as ParseJSON
+// while returning original-cased keys joined by opts.Separator (default ":").
+// Null scalars and empty objects are omitted; empty arrays map to "".
+func ParseJSONMap(input []byte, opts JSONOptions) (map[string]string, error) {
+	sep := opts.Separator
+	if sep == "" {
+		sep = ":"
+	}
+	entries, err := parseJSONEntries(input, sep)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.val != nil {
+			out[entry.key] = *entry.val
+		}
+	}
+	return out, nil
+}
+
+func parseJSONEntries(input []byte, sep string) (map[string]jsonEntry, error) {
 	data, err := configurationJSON(input)
 	if err != nil {
 		return nil, err
@@ -48,7 +92,7 @@ func ParseJSON(input []byte) (Reader, error) {
 	if err != nil || token != json.Delim('{') {
 		return nil, ErrJSON
 	}
-	result := jsonReader{}
+	result := map[string]jsonEntry{}
 	var value func(string, int) error
 	var object func(string, int, bool) error
 	object = func(path string, depth int, root bool) error {
@@ -68,7 +112,7 @@ func ParseJSON(input []byte) (Reader, error) {
 			}
 			child := name
 			if !root {
-				child = path + ":" + name
+				child = path + sep + name
 			}
 			if err = value(child, depth+1); err != nil {
 				return err
@@ -79,7 +123,7 @@ func ParseJSON(input []byte) (Reader, error) {
 			return ErrJSON
 		}
 		if empty && !root {
-			result[ordinalKey(path)] = nil
+			result[ordinalKey(path)] = jsonEntry{key: path, val: nil}
 		}
 		return nil
 	}
@@ -98,7 +142,7 @@ func ParseJSON(input []byte) (Reader, error) {
 				}
 				index := 0
 				for d.More() {
-					if err = value(path+":"+strconv.Itoa(index), depth+1); err != nil {
+					if err = value(path+sep+strconv.Itoa(index), depth+1); err != nil {
 						return err
 					}
 					index++
@@ -109,7 +153,7 @@ func ParseJSON(input []byte) (Reader, error) {
 				}
 				if index == 0 {
 					empty := ""
-					result[ordinalKey(path)] = &empty
+					result[ordinalKey(path)] = jsonEntry{key: path, val: &empty}
 				}
 				return nil
 			default:
@@ -123,7 +167,7 @@ func ParseJSON(input []byte) (Reader, error) {
 		var text string
 		switch v := token.(type) {
 		case nil:
-			result[key] = nil
+			result[key] = jsonEntry{key: path, val: nil}
 			return nil
 		case string:
 			text = v
@@ -138,7 +182,7 @@ func ParseJSON(input []byte) (Reader, error) {
 		default:
 			return ErrJSON
 		}
-		result[key] = &text
+		result[key] = jsonEntry{key: path, val: &text}
 		return nil
 	}
 	if err = object("", 1, true); err != nil {

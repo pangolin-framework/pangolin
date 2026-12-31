@@ -7,6 +7,7 @@ import (
 
 	"github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	"github.com/pangolin-framework/pangolin/kernel/uid"
 )
@@ -28,6 +29,11 @@ type Options struct {
 	Cache cache.Store
 	// CacheOptions overrides host cache defaults before config.Reader overlays cache.*.
 	CacheOptions *cache.Options
+	// ConfigBuilder supplies an optional reorderable last-in-wins configuration
+	// builder. It is mutually exclusive with legacy sources passed to New; module
+	// SetDefault entries are always inserted at index 0 below caller providers,
+	// and StartupRules are enforced before DI seal and Start.
+	ConfigBuilder *config.Builder
 }
 
 type Host interface {

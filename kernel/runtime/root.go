@@ -219,7 +219,7 @@ func (h *host) startRoot(ctx context.Context, visit RootVisitor, roots []any) (e
 			}
 		}
 	}
-	if h.reader, err = h.readerWithDefaults(defaults); err != nil {
+	if h.reader, err = h.loadConfig(ctx, defaults); err != nil {
 		return err
 	}
 	for _, step := range pending {

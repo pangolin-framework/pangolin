@@ -22,6 +22,8 @@ defer done() // 必須在 Tx／cursor／lease 釋放後才呼叫
 
 Scope 能力由 scope.RegistryKey 的 singleton Registry 提供；Start 之前核對所有模組 RequiredScopeKinds。缺少 Registry／Kind 或重複 Provider 皆不能 Ready。測試包含 tenant-only、organization-enabled 與替代 Provider 組裝。
 
+`Options.ConfigBuilder`（`0.12.0-dev`）提供選配的 ASP.NET Core 風格可重排 `config.Builder`（與 legacy `sources` 互斥）。Host 會於建構時複製 builder，並在載入時將模組 `SetDefault` 插入 index 0，最後一律強制執行 `config.StartupRules()`。
+
 `Options.StartupChecks` 在封存 Provider 後、任何 Module.Start 前依序執行。持久化應用在此註冊 Goose Schema Compatibility 與完整 Scope Inventory；失敗回收已取得資源，不能 Ready。檢查 slice 在建構時複製，nil callback 拒絕；具體 DB／組織查驗經注入 Port，Runtime 不 import Adapter。
 
 ## Root 裝配模式
