@@ -57,7 +57,8 @@ This page is the single authoritative package selection guide for engineers and 
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | Core | No | Host runner, `WithUID` & `WithCache` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/cache` | Core | No | Unified cache port, min-heap & request memo |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/clock` | Core | No | Built-in DI Singleton |
-| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | Core | No | Layered config & `EnvSource` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | Core | No | Layered config, reorderable `Builder`, `EnvSource` & multi-source `SecretStore` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config/oskeyring` | Core | No | Pure-Go zero-CGO OS credential manager `SecretStore` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/di` | Core | No | Explicit visibility DI |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/module` | Core | No | Compile-time DAG |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/options` | Core | No | Typed module options |
@@ -140,4 +141,4 @@ This page is the single authoritative package selection guide for engineers and 
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | Core | No | Public integration test harness (SQLite/Goose) |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | Core | No | Static guardrails & AI iron cage |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/observability` | Core | No | OpenTelemetry & `TraceParent` |
-| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | No | `new`, `module add --preset service\|crud\|scope`, `check`, `migrate reconcile-rls` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | No | `new`, `module add --preset service\|crud\|scope`, `check`, `secrets`, `migrate reconcile-rls` |

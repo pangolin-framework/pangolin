@@ -26,6 +26,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/kernel/config"
 	"github.com/pangolin-framework/pangolin/kernel/module"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	_ "modernc.org/sqlite"
@@ -60,12 +61,15 @@ type Project struct {
 }
 type CLI struct {
 	Dir                 string
+	In                  io.Reader
 	Out, Err            io.Writer
 	Command             func(context.Context, string, ...string) ([]byte, error)
 	HTTPClient          HTTPDoer
 	PingDatabase        func(context.Context, string) error
 	ReadMigrationLedger func(context.Context, string) ([]MigrationLedgerEntry, error)
 	Clock               clock.Clock
+	ReadSecret          func(context.Context) (string, error)
+	SecretStoreFactory  func(storeKind, service, baseDir string) (config.SecretStore, error)
 }
 
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
@@ -103,7 +107,7 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
+		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nsecrets <set|get|remove|list|clear> [--store user-secrets|oskeyring] [--service NAME] [--dir PATH]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
 		return nil
 	}
 	if args[0] == "--version" && len(args) == 1 {
@@ -130,6 +134,8 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		}
 	case "check":
 		return c.checkProject(args[1:])
+	case "secrets":
+		return c.secrets(ctx, args[1:])
 	case "doctor":
 		return c.doctor(ctx, args[1:])
 	case "seed":

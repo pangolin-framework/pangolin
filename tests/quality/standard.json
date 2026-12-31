@@ -77,7 +77,8 @@
         "modules/decisions/cel:FuzzCELParseTypeCheckEvalAndSQL",
         "modules/decisions/cel:FuzzDMNTableUnaryTestAndAnalysis",
         "modules/identity/webauthn:FuzzCBORCOSEAndAuthData",
-        "modules/scim:FuzzSCIMFilterAndPatchDecode"
+        "modules/scim:FuzzSCIMFilterAndPatchDecode",
+        "kernel/config:FuzzParseSecretMapJSONAndRouterRef"
       ]
     },
     "T3_adversarial_security": {
@@ -140,7 +141,8 @@
         "modules/decisions/ai:TestAIDecisionRejectsFloatingModelAndBatchesQuestions",
         "modules/decisions/stateful:TestStatefulUndeterminedPreservesStateAndEventTimeOutOfOrder",
         "modules/identity/webauthn:TestWebAuthnCloneDetectionReplayOriginAndLastFactor",
-        "modules/scim:TestSCIMImmediateDeprovisionRevokesAllAndFilterAllowlist"
+        "modules/scim:TestSCIMImmediateDeprovisionRevokesAllAndFilterAllowlist",
+        "kernel/config:TestConfigSecretsAdversarialSecurity"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -187,7 +189,8 @@
         "modules/decisions/cel:TestDecisionGraphParallelEvalAndCycleGuards",
         "modules/decisions/stateful:TestStatefulGroupLockRecomputeConcurrentNoDrift",
         "modules/identity/webauthn:TestWebAuthnConcurrentChallengeConsumeAndSignCountRace",
-        "modules/scim:TestSCIMConcurrentDeprovisionAndRoleSyncIsolation"
+        "modules/scim:TestSCIMConcurrentDeprovisionAndRoleSyncIsolation",
+        "kernel/config:TestConfigBuilderAndSecretsConcurrentRaceAndFault"
       ]
     },
     "T5_real_3db_portability": {
@@ -245,7 +248,8 @@
         "modules/decisions/cel",
         "modules/decisions/stateful",
         "modules/identity/webauthn",
-        "modules/scim"
+        "modules/scim",
+        "kernel/config"
       ]
     }
   }

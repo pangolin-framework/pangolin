@@ -20,13 +20,13 @@ type snapshot map[string]string
 
 func (s snapshot) Lookup(key string) (string, bool) { v, ok := s[key]; return v, ok }
 
-// NewLoader seals a copy of four named layers: defaults, file, environment, cli.
+// NewLoader seals a copy of five named layers: defaults, file, secrets, environment, cli.
 func NewLoader(rules []Rule) Loader { return &loader{rules: append([]Rule(nil), rules...)} }
 func (l *loader) Load(sources []Source) (Reader, error) {
 	layers := map[string]map[string]string{}
 	for _, source := range sources {
 		switch source.Name {
-		case "defaults", "file", "environment", "cli":
+		case "defaults", "file", "secrets", "environment", "cli":
 		default:
 			return nil, fmt.Errorf("unknown configuration source %q", source.Name)
 		}
@@ -36,7 +36,7 @@ func (l *loader) Load(sources []Source) (Reader, error) {
 		layers[source.Name] = source.Values
 	}
 	values := snapshot{}
-	for _, name := range []string{"defaults", "file", "environment", "cli"} {
+	for _, name := range []string{"defaults", "file", "secrets", "environment", "cli"} {
 		for k, v := range layers[name] {
 			if strings.TrimSpace(k) == "" {
 				return nil, fmt.Errorf("empty configuration key")
@@ -44,18 +44,33 @@ func (l *loader) Load(sources []Source) (Reader, error) {
 			values[k] = v
 		}
 	}
-	for _, rule := range l.rules {
-		v, ok := values[rule.Key]
+	if err := validateSnapshot(values, l.rules, false); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+func validateSnapshot(values map[string]string, rules []Rule, caseInsensitive bool) error {
+	lookup := func(key string) (string, bool) {
+		if caseInsensitive {
+			v, ok := values[ordinalKey(key)]
+			return v, ok
+		}
+		v, ok := values[key]
+		return v, ok
+	}
+	for _, rule := range rules {
+		v, ok := lookup(rule.Key)
 		if (!ok || v == "") && rule.Required {
-			return nil, fmt.Errorf("missing configuration %s (provide via defaults, config file, environment variable, or CLI flag)", rule.Key)
+			return fmt.Errorf("missing configuration %s (provide via defaults, config file, secrets, environment variable, or CLI flag)", rule.Key)
 		}
 		if ok && rule.Validate != nil {
 			if err := rule.Validate(v); err != nil {
-				return nil, fmt.Errorf("invalid configuration %s: %v", rule.Key, err)
+				return fmt.Errorf("invalid configuration %s: %v", rule.Key, err)
 			}
 		}
 	}
-	return values, nil
+	return nil
 }
 
 // StartupRules are the mandatory kernel settings; adapters add their own rules.

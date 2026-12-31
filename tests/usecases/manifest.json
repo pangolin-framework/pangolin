@@ -50,6 +50,46 @@
     "invariants": ["INV-RUNTIME"]
   },
   {
+    "id": "UC-CFG-08",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_08_BuilderOrderedOverrideAndReordering",
+    "subtests": ["happy-last-in-wins-and-insert-remove-reorder", "negative-nil-context-nil-provider-and-out-of-range-index", "boundary-five-layer-loader-keeps-secrets-between-file-and-env"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["CFG-001"],
+    "invariants": ["INV-RUNTIME"]
+  },
+  {
+    "id": "UC-CFG-09",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_09_MultiSourceSecretsRoutingChainAndFailClosed",
+    "subtests": ["happy-router-and-chain-resolve-multi-source-secrets", "negative-backend-error-never-falls-through-and-unknown-scheme-fails", "boundary-invalid-secret-map-rejects-non-string-and-empty-ref"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["CFG-001"],
+    "invariants": ["INV-RUNTIME"]
+  },
+  {
+    "id": "UC-CFG-10",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_10_DirAndUserSecretsStoreBoundaries",
+    "subtests": ["happy-dir-and-user-secrets-crud-and-list", "negative-dir-store-blocks-traversal-and-user-secrets-refuses-corrupt-json", "boundary-optional-missing-dir-returns-not-found-and-empty-list"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["CFG-001"],
+    "invariants": ["INV-RUNTIME"]
+  },
+  {
+    "id": "UC-CFG-11",
+    "priority": "P0",
+    "test": "tests/usecases/kernel/config.TestUC_CFG_11_OSKeyringContractAndRuntimeConfigBuilder",
+    "subtests": ["happy-runtime-uses-config-builder-and-enforces-startup-rules", "negative-oskeyring-rejects-blank-service-and-runtime-rejects-mixed-sources", "boundary-oskeyring-validates-control-chars-and-windows-limit-constant"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["CFG-001"],
+    "invariants": ["INV-RUNTIME"]
+  },
+  {
     "id": "UC-DI-01",
     "priority": "P0",
     "test": "tests/usecases/kernel/di.TestUC_DI_01_LifetimesSingletonTransientOperation",

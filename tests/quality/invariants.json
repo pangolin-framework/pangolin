@@ -39,7 +39,11 @@
       "UC-RUN-04",
       "UC-RUN-05",
       "UC-APP-03",
-      "UC-VFS-01"
+      "UC-VFS-01",
+      "UC-CFG-08",
+      "UC-CFG-09",
+      "UC-CFG-10",
+      "UC-CFG-11"
     ],
     "oracle": {
       "kind": "observable-contract",
@@ -79,7 +83,11 @@
         "tests/usecases/kernel/runtime.TestUC_RUN_04_StartFailureReclaimsStartedParticipantsAndModules",
         "tests/usecases/kernel/runtime.TestUC_RUN_05_StartupCheckFailurePreventsReadyAndModuleStart",
         "tests/usecases/kernel/app.TestUC_APP_03_StartupChecksErrorWrappedWithCause",
-        "tests/usecases/kernel/vfs.TestUC_VFS_01_LaterModuleOverridesSamePathEarlierInherited"
+        "tests/usecases/kernel/vfs.TestUC_VFS_01_LaterModuleOverridesSamePathEarlierInherited",
+        "tests/usecases/kernel/config.TestUC_CFG_08_BuilderOrderedOverrideAndReordering",
+        "tests/usecases/kernel/config.TestUC_CFG_09_MultiSourceSecretsRoutingChainAndFailClosed",
+        "tests/usecases/kernel/config.TestUC_CFG_10_DirAndUserSecretsStoreBoundaries",
+        "tests/usecases/kernel/config.TestUC_CFG_11_OSKeyringContractAndRuntimeConfigBuilder"
       ]
     }
   },

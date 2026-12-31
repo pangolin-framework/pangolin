@@ -37,18 +37,20 @@ var builtinDefaults = map[string]string{
 }
 
 type runOptions struct {
-	roots          []any
-	sources        []config.Source
-	startupChecks  []func(context.Context, module.Runtime) error
-	participants   []runtime.Participant
-	clock          clock.Clock
-	uid            uid.Generator
-	cache          cache.Store
-	cacheOptions   *cache.Options
-	onReady        []func()
-	rootVisitor    runtime.RootVisitor
-	hasRootVisitor bool
-	optionErr      error
+	roots            []any
+	sources          []config.Source
+	configBuilder    *config.Builder
+	hasConfigBuilder bool
+	startupChecks    []func(context.Context, module.Runtime) error
+	participants     []runtime.Participant
+	clock            clock.Clock
+	uid              uid.Generator
+	cache            cache.Store
+	cacheOptions     *cache.Options
+	onReady          []func()
+	rootVisitor      runtime.RootVisitor
+	hasRootVisitor   bool
+	optionErr        error
 }
 
 type RunOption func(*runOptions)
@@ -66,6 +68,27 @@ func Roots(instances ...any) RunOption {
 // mutated, and invalid values fail the config StartupRules validation.
 func Sources(sources ...config.Source) RunOption {
 	return func(o *runOptions) { o.sources = append(o.sources, sources...) }
+}
+
+// WithConfigBuilder supplies an optional reorderable last-in-wins config.Builder
+// (mutually exclusive with Sources). Built-in defaults are inserted at index 0
+// above module SetDefault values and below caller providers.
+func WithConfigBuilder(b *config.Builder) RunOption {
+	return func(o *runOptions) {
+		if o.optionErr != nil {
+			return
+		}
+		if b == nil {
+			o.optionErr = errors.New("config builder is required")
+			return
+		}
+		if o.hasConfigBuilder {
+			o.optionErr = errors.New("config builder may only be configured once")
+			return
+		}
+		o.configBuilder = b.Clone()
+		o.hasConfigBuilder = true
+	}
 }
 
 // StartupChecks registers the existing post-seal, pre-Start compatibility checks.
@@ -177,8 +200,23 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 	if o.optionErr != nil {
 		return o.optionErr
 	}
-	defaults, sources := mergedDefaults(o.sources)
-	sources = append(sources, config.Source{Name: "defaults", Values: defaults})
+	if o.hasConfigBuilder && len(o.sources) > 0 {
+		return errors.New("cannot combine app.WithConfigBuilder with app.Sources")
+	}
+	var (
+		sources       []config.Source
+		configBuilder *config.Builder
+	)
+	if o.hasConfigBuilder {
+		configBuilder = o.configBuilder.Clone()
+		if err := configBuilder.Insert(0, config.StaticProvider("defaults", builtinDefaults)); err != nil {
+			return err
+		}
+	} else {
+		var defaults map[string]string
+		defaults, sources = mergedDefaults(o.sources)
+		sources = append(sources, config.Source{Name: "defaults", Values: defaults})
+	}
 	host, err := runtime.New(runtime.Options{
 		DrainTimeout:   defaultDrainTimeout,
 		CleanupTimeout: defaultCleanupTimeout,
@@ -187,6 +225,7 @@ func Run(ctx context.Context, root any, opts ...RunOption) error {
 		UID:            o.uid,
 		Cache:          o.cache,
 		CacheOptions:   o.cacheOptions,
+		ConfigBuilder:  configBuilder,
 	}, sources, o.participants...)
 	if err != nil {
 		return err

@@ -57,7 +57,8 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | コア内蔵 | なし | Host 起動・`WithUID`・`WithCache` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/cache` | コア内蔵 | なし | 統一キャッシュポート・Min-heap・リクエストメモ |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/clock` | コア内蔵 | なし | 組み込み DI Singleton |
-| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | コア内蔵 | なし | 階層設定・`EnvSource` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | コア内蔵 | なし | 5 層設定・並べ替え可能 `Builder`・`EnvSource`・マルチソース `SecretStore` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config/oskeyring` | コア内蔵 | なし | 純 Go・CGO ゼロ OS キーリング `SecretStore` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/di` | コア内蔵 | なし | 明示的可視性 DI |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/module` | コア内蔵 | なし | コンパイル時 DAG |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/options` | コア内蔵 | なし | 型安全モジュールオプション |
@@ -140,4 +141,4 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | コア内蔵 | なし | 公開統合テストハーネス（SQLite/Goose） |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | コア内蔵 | なし | 静的ガードレール・AI 鉄籠 |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/observability` | コア内蔵 | なし | OpenTelemetry・`TraceParent` |
-| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | なし | `new`・`module add --preset service\|crud\|scope`・`check`・`migrate reconcile-rls` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI | なし | `new`・`module add --preset service\|crud\|scope`・`check`・`secrets`・`migrate reconcile-rls` |

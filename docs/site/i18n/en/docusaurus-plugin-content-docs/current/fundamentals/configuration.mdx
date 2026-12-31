@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import source from '../_snippets/configuration.go';
 
-> **Where You Are in the Architecture**: `Application Entry main.go` **`[ Load & Validate Startup Config (defaults < file < environment < cli) ]`** `→ Produce Read-Only config.Reader → Pass to Module Start`
+> **Where You Are in the Architecture**: `Application Entry main.go` **`[ Load & Validate Startup Config (defaults < file < secrets < environment < cli) ]`** `→ Produce Read-Only config.Reader → Pass to Module Start`
 >
 > **Prerequisites**: Complete the [Greeting Application Tutorial](../tutorials/greeting-application.mdx) first.
 
@@ -161,6 +161,17 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 	KnownKeys: config.KnownKeysFromRules(config.StartupRules()),
 })
 ```
+
+## 6. Reorderable `Builder`, Multi-Source Secrets, and `pangolin secrets`
+
+:::tip[New in 0.12.0-dev]
+This section documents the zero-dependency dual-mode configuration and multi-source secrets capabilities arriving before the `v1.0.0` freeze.
+:::
+
+- **Five-Layer Default Loader**: `config.NewLoader(rules)` extends backward-compatibly to `defaults < file < secrets < environment < cli`.
+- **Reorderable `config.Builder` (last-in wins)**: Modeled after ASP.NET Core's `IConfigurationBuilder`, compose and reorder multiple JSON files, secret sources, env providers, and `KeyPerFileProvider` (`os.OpenRoot`) with `Add` / `Insert` / `Remove` / `Clear`, wired into the host via `runtime.Options.ConfigBuilder` or `app.WithConfigBuilder(b)` (mutually exclusive with legacy `sources` / `Sources`; module `SetDefault` stays at index 0).
+- **Multi-Source Secrets**: Parse reference-only JSON/JSONC maps with `config.ParseSecretMapJSON`, backed by pure-stdlib `MapStore`, `ChainStore`, `RouterStore`, `DirStore`, `UserSecretsStore`, and pure-Go zero-CGO `kernel/config/oskeyring`.
+- **Full Guide & CLI**: See **[Reorderable Config & Multi-Source Secrets](secrets.md)** and **[Local Dev Secrets: `pangolin secrets`](../reference/cli-secrets.md)**.
 
 ## Next Steps
 

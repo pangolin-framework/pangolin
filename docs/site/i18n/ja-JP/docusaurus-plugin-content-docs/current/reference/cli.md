@@ -50,6 +50,7 @@ pangolin --help
 コマンドを実行する場所には、明確な原則が 1 つあります。
 
 - **`pangolin new`**: 作成先プロジェクトディレクトリの**親ディレクトリ**で実行する必要があります（現在のディレクトリ配下に `<name>/` を新規作成します）。
+- **`pangolin secrets`**: 親ディレクトリ方向へ `pangolin.json` または `go.mod` を探索して `--service` を自動解決します。`--service NAME` を明示指定すれば任意のディレクトリで実行できます。
 - **その他のプロジェクト内サブコマンド**（`module add`、`migrate`、`doctor`、`seed`、`generate openapi`、`upgrade`）: 必ず**生成プロジェクトのルートディレクトリ**（通常ファイル `pangolin.json` が存在するディレクトリ）で実行してください。
 
 プロジェクトルート以外（または `pangolin.json` が通常ファイルでない場合、あるいは CLI とバージョンが一致しない場合）でプロジェクト内コマンドを実行すると、CLI は即座に中断し、非ゼロの終了コードを返します。
@@ -71,6 +72,7 @@ pangolin --help
 | **仕様出力** | `pangolin generate openapi` | [仕様出力：`pangolin generate openapi`](cli-openapi-upgrade.md) |
 | **ランタイム安全アップグレード** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [安全アップグレード：`pangolin upgrade`](cli-upgrade.md) |
 | **Middleware 順序検査** | `pangolin middleware-check -dir .` | [HTTP ミドルウェアと DI バインディング](../security/http-middleware.md) |
+| **ローカル開発シークレット** | `pangolin secrets set\|get\|remove\|list\|clear [--store user-secrets\|oskeyring] [--service NAME]` | [ローカル開発シークレット：`pangolin secrets`](cli-secrets.md) |
 | **バージョンとヘルプ** | `pangolin --version`、`pangolin --help` | 本ページ |
 
 ---
