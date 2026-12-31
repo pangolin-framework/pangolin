@@ -265,6 +265,16 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 }
 ```
 
+### Scope 範囲の絞り込み（`ScopePolicy`）
+
+API Key 発行時に `CreateRequest.ScopePolicy`（`identity.KeyScopePolicy`）と `AllowedScopes` を指定することで、アクセス可能な対象 Scope を制限できます：
+
+- **`exact`**（`identity.ScopePolicyExact`・既定）：キーが束縛された単一の `ScopeRef` のみに厳密制限します（`AllowedScopes` は空必須）。
+- **`subtree`**（`identity.ScopePolicySubtree`）：束縛 Scope とその動的な子孫ノードを許可します（`apikey.Config.Ancestry` の設定が必須、`AllowedScopes` は空必須）。
+- **`allowlist`**（`identity.ScopePolicyAllowlist`）：束縛 Scope および `AllowedScopes` に明記した同一テナントの子孫のみを許可し、チェックごとにライブの祖先チェーンを再検証するため、別親へ付け替え（re-parent）られた場合は即座に fail-closed で拒否されます。
+
+API Key の `Permissions` と `ScopePolicy` は `permission_grants` に新たな `ProviderKind` を追加する代わりに、`Service.NewAuthorizer`（および `creator_bound` モード時のリアルタイム `CreatorAuthority`）を通じて 4 層 Grant と積集合を取る資格情報シーリングとして機能します。全体の設計境界は[権限定義とロール §5](../permissions/definitions-and-grants.md)を参照してください。
+
 ---
 
 ## ステップ 3.5：カスタムプレフィックス・鍵長調整と `platform/settings` 連動

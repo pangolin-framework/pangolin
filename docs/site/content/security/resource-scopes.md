@@ -109,3 +109,7 @@ func OrganizationModule(authority organization.Authority) (module.Module, error)
 - **Kahn 拓撲優先級線性化（`Ancestry`）**：多父節點（含 `InstancePriority` 覆寫）保證子層必排在共同祖先之前，並同時計算 `PositiveReachable` 與 `HardRestriction` 聯集。
 - **平行衝突裁決與擴充**：`security/policy.GrantAuthorizer` 支援預設 `ParallelDenyWins` 與顯式 `ParallelPrecedenceOverride`；`DefinitionBuilder.ExtendScopeKinds` 允許後期擴充既有權限適用階層。
 - **路由 Slug 解析與公開匿名唯讀**：`transport/http.RouteScopeResolver` 將可改名 Slug 安全轉譯為不可變 `ScopeRef`（Header 衝突回 `400 SCOPE_HINT_CONFLICT`）；`transport/http.WithAnonymousAllowed` 僅允許唯讀端點對 `AnonymousScopeProvider` 放行匿名讀取，`persistence/uow` 硬拒匿名寫入。
+
+:::note[`Role.Inheritable` 持久化現況]
+`policy.Role.Inheritable` 目前僅由 `policy.MemoryGrantStore` 保存在記憶體中；三庫 SQL 實作 `security/policy/database`（`pangolin_security.roles`）尚未包含 `inheritable` 欄位。使用持久化 SQL 儲存並搭配 `InheritPermissions` 邊時，請明確透過 `GrantAuthorizer.InheritableRoles`（以角色 ID 或角色名稱）設定允許向下繼承的角色。
+:::

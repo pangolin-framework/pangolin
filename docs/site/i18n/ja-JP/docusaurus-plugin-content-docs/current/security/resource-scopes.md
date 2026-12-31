@@ -105,7 +105,11 @@ func OrganizationModule(authority organization.Authority) (module.Module, error)
 
 `v0.10.0` で `security/scope` に複数モジュール登録・複数親（ダイヤモンド DAG）対応の階層 SPI を追加しました：
 
-- **`RegistryBuilder` と `KindRegistration`**：起動時に循環・最大深度（`MaxScopeDepth = 8`）・並列 `Priority` 同率曖昧さ（`ErrAmbiguousPrecedence`）を検証します。
+- **`RegistryBuilder` と `KindRegistration`**：起動時に循環・最大深度（`MaxScopeDepth = 8`）・並列 `Priority` 同率曖昧さ（`ErrAmbiguousPrecedence`）を検証します。`GovernanceOnly` は上位ロールの正向伝播を遮断しつつ明示的 `Deny` を下位へ伝え、`InheritPermissions` は直接ユーザー Grant および `Inheritable: true` のロールを下位へ伝播します。
 - **Kahn トポロジカル優先度線形化（`Ancestry`）**：共通祖先が子分岐を追い越さない順序を保証し、`PositiveReachable` と `HardRestriction` の和集合を算出します。
 - **並列衝突戦略と拡張**：`security/policy.GrantAuthorizer` が既定 `ParallelDenyWins` と明示 `ParallelPrecedenceOverride` をサポートし、`DefinitionBuilder.ExtendScopeKinds` で既存権限の適用階層を拡張できます。
 - **Slug 解決と匿名読取**：`transport/http.RouteScopeResolver` は可変 Slug を不変 `ScopeRef` に解決し、`WithAnonymousAllowed` は読取専用端点のみ許可します（`uow` は匿名書込を拒否）。
+
+:::note[`Role.Inheritable` の永続化状況]
+`policy.Role.Inheritable` は現在 `policy.MemoryGrantStore` のメモリ内でのみ保持され、3DB SQL 実装 `security/policy/database`（`pangolin_security.roles`）にはまだ `inheritable` カラムがありません。永続化 SQL ストアで `InheritPermissions` エッジを利用する場合は、`GrantAuthorizer.InheritableRoles` に継承を許可するロール ID またはロール名を明示設定してください。
+:::

@@ -269,6 +269,16 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 }
 ```
 
+### Scope 範圍縮限（`ScopePolicy`）
+
+建立 API Key 時可透過 `CreateRequest.ScopePolicy`（`identity.KeyScopePolicy`）與 `AllowedScopes` 限制該金鑰能存取的目標 Scope：
+
+- **`exact`**（`identity.ScopePolicyExact`，預設）：嚴格限定僅能存取該金鑰綁定的單一 `ScopeRef`（`AllowedScopes` 必須留空）。
+- **`subtree`**（`identity.ScopePolicySubtree`）：可存取綁定 Scope 與其即時子孫節點（需於 `apikey.Config.Ancestry` 注入階層解析器；`AllowedScopes` 必須留空）。
+- **`allowlist`**（`identity.ScopePolicyAllowlist`）：僅可存取綁定 Scope 與 `AllowedScopes` 中明確列出的同租戶子孫；每次授權都會即時重驗祖先鏈，若子節點已被重新掛載（re-parent）離開原綁定 Scope 便會立即 fail-closed 拒絕。
+
+API Key 的 `Permissions` 與 `ScopePolicy` 皆屬憑證層縮限天花板：透過 `Service.NewAuthorizer`（以及 `creator_bound` 模式的即時 `CreatorAuthority`）與四層 Grant 取交集，而不會在 `permission_grants` 新增獨立的 `ProviderKind`。完整設計邊界請見[權限定義與角色 §5](../permissions/definitions-and-grants.md)。
+
 ---
 
 ## 步驟 3.5：自訂前綴、可調長度與 `platform/settings` 多租戶連動

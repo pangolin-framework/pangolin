@@ -282,6 +282,61 @@ func manageRolesGrantsAndOrigins(ctx context.Context) error {
 
 ---
 
+## 5. 認可モデルの設計境界：エンティティ分担・固定 4 層 Grant・資格情報シーリング
+
+### 5.1 エンティティ階層と周辺テーブルの境界
+
+panGOlin は「起動時の不変権限定義カタログ」「実行時の認可エンティティ」「メンバーシップ／ガバナンス構造」を明確に分離しています。
+
+```text
+[起動時の不変カタログ (In-Memory)]      [実行時の認可エンティティ (Schema: pangolin_security)]
+  PermissionGroup                        ┌─ roles ◀──(同一 Scope FK)── role_assignments
+  PermissionDefinition                   │                               │ (origin + ロック表)
+       │ (階層 / ScopeKind を起動時検証)  │                         role_origin_locks
+       ▼                                 └─ permission_grants (user / role / tenant / system)
+  *policy.Registry
+       │ (マルチサービスで任意にスナップショット公開)
+       ▼
+  pangolin_definitions.entries (platform/definitions)
+```
+
+- **起動時の不変カタログ（メモリ内）**：`PermissionGroup` と `PermissionDefinition` は `DefinitionBuilder.Build()` で `*policy.Registry` に封入され、`pangolin_security` テーブルには保存されません。マルチサービス構成では、必要に応じて `platform/definitions` から `pangolin_definitions.entries` にスナップショットを公開できます。
+- **実行時の認可エンティティ（Schema：`pangolin_security`）**：`roles`、`role_assignments`（複合主キーに `origin` を含み、同一 Scope 外部キーで `roles` を参照）、`role_origin_locks`（`SyncOriginRoles` が空集合の並行同期で安定行ロックを取得するための補助表）、および `permission_grants`（`Abstain` を書き込むと該当行を削除、`ProviderSystem` は空の `ScopeRef{}` が必須）で構成されます。システム以外の全行は `ScopeRef = (tenant_id, scope_kind, scope_id)` を複合キー先頭に持ちます。
+- **直交する周辺テーブル**（`scope.Registry` と `GrantAuthorizer.Ancestry` で合成し、Grant 行には混在させません）：
+  - `pangolin_security.tenant_memberships`：テナント参加資格と `revision`。
+  - `pangolin.resource_scopes`：中立な Scope の存在とライフサイクル状態のカタログ。
+  - オプションの `pangolin_organization.*` / `pangolin_scopes.*`：組織ガバナンスおよび宣言的階層のノード／メンバーシップ。
+  - `platform/features` と `platform/settings`：`policy.Rules` には含まれず、常に Permission と AND 条件になり、単独で権限を付与することはありません。
+
+### 5.2 なぜ `ProviderKind` はオープンな Value Provider ではなく固定 4 層なのか
+
+`permission_grants` は `(provider, provider_key, permission, decision)` という多態的な保存構造ですが、`ProviderKind` は Go（`ProviderKind.Valid()`）と SQL（`CHECK` 制約）の両方で **`user`・`role`・`tenant`・`system` の 4 層に意図的に限定**されており、純粋関数 `policy.Allowed(Rules)` が固定順序で評価します。
+
+これにより「デフォルト拒否」「明示的 `Deny` 優先」「Feature／Settings が決して権限を付与しない」という 3 つの安全不変条件を、カスタムプラグインによる事故から守ります。panGOlin で実際に開放されている Provider／拡張ポイントは次の 3 つです：
+
+1. **`policy.DefinitionProvider`**：起動時に権限コード・グループ・親子階層・`AllowedScopeKinds` を宣言します。
+2. **`scope.ScopeProvider`／`scope.HierarchyProvider`**：新しい分離軸（組織・プロジェクト・環境など）を追加します。各 Scope 内では同じ固定 4 層 Grant を再利用し、階層間の伝播は `Ancestry` が制御します。
+3. **`policy.GrantStore` と `policy.Authorizer`**：ストレージやキャッシュ（メモリ・3DB SQL・`CachedGrantStore`）の差し替え、および絞り込み専用デコレーターによるラップを行います。
+
+### 5.3 Grant ∩ 資格情報シーリング：拡張ポイント早見表
+
+資格情報（API Key や OAuth／OIDC アクセストークン）はアクセスを**狭める**ことのみ可能で、単独で権限を付与しません。
+
+`実効アクセス = 固定 4 層 Grant ∩ 資格情報シーリング（ScopeConstraint / Authorizer デコレーター）`
+
+| ユースケース | 適切な拡張ポイント | 参照先 |
+|---|---|---|
+| 新しい分離軸の追加（組織／プロジェクト／環境） | `scope.ScopeProvider` を実装するか `security/scope/hierarchy` を使い、各 Scope で同じ 4 層 Grant を再利用する | [リソース Scope](../resource-scopes.md)、[カスタム権限分離階層](../custom-scope-hierarchy.md) |
+| API Key（独立サービスまたは作成者委任） | `modules/apikey` を使用する。`APIKey.Permissions` が権限上限、`ScopePolicy` が対象 Scope 制約となり、`Service.NewAuthorizer` で合成する。独立キーは `PrincipalRef{Kind: "service", ID: "apikey:<id>"}`（既存の `ProviderUser`／`ProviderRole` を再利用）、`creator_bound` で `CreatorAsPrincipal` を有効にすると `policy.Require` が `identity.KeyDelegation` を検証する | [API Key 認証](../auth-modules/api-keys.md) |
+| OIDC サービスクライアント（`client_credentials`） | `modules/oidcserver` の `kind: "service"` クライアントは認証後に `PrincipalRef{Kind: "service", ID: "<clientID>"}` となり、既存の `ProviderUser`（`service:<clientID>`）または `ProviderRole` で直接制御できる | [OIDC Server](../auth-modules/oidcserver.md) |
+| OIDC 対話型クライアント／OAuth `scope` 絞り込み | OP 側では `oidcserver.OwnerPolicy` で単一の `ScopeRef` と権限に固定できる。リソース側では、パッケージ非公開の `ambient.Var` に検証済みトークンメタデータを保持し、絞り込み専用の `policy.Authorizer` デコレーターでラップする（`mcp.OAuthCeilingAuthorizer` を参照） | [MCP 連携](../../ai/mcp.md) |
+
+:::note[現在の実装境界]
+`security/identity` 組み込みの `KeyDelegation` と `KeyScopeConstraint` は現在 `MethodAPIKey` のみに制限されており、コアの JWT 検証器（`security/authn`）は OAuth `scope` による絞り込みを自動実行しません。MCP 以外の一般的な REST API で OAuth `scope` の上限を強制する場合は、`mcp.OAuthCeilingAuthorizer` と同じパターン（カスタム `Verifier` が検証済み `client_id`／`scopes` を非公開 `ambient.Var` に保存し、絞り込み専用の `policy.Authorizer` デコレーターで内側をラップする）を採用してください。
+:::
+
+---
+
 ## 次のステップ
 
 **[3DB 永続化・FORCE RLS・管理 HTTP API](storage-and-http.md)** へ進み、PostgreSQL / MySQL 8.4 / SQLite への永続化と管理エンドポイントのマウント方法を学びましょう。

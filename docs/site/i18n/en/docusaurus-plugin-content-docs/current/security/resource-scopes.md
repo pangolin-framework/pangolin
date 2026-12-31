@@ -109,3 +109,7 @@ Need full organization creation, membership management, transfers, Ownerless rec
 - **Kahn Topological Priority Linearization (`Ancestry`)**: Guarantees children precede shared ancestors (including `InstancePriority` overrides) while unioning `PositiveReachable` and `HardRestriction`.
 - **Conflict Modes & Extensions**: `security/policy.GrantAuthorizer` supports `ParallelDenyWins` (default) and `ParallelPrecedenceOverride`; `DefinitionBuilder.ExtendScopeKinds` lets late-added custom kinds reuse existing permissions.
 - **Slug Routing & Opt-In Anonymous Reads**: `transport/http.RouteScopeResolver` resolves mutable slugs to immutable `ScopeRef` values (`400 SCOPE_HINT_CONFLICT` on mismatch). `transport/http.WithAnonymousAllowed` is read-only only and `persistence/uow` hard-blocks anonymous `ReadWrite` transactions.
+
+:::note[`Role.Inheritable` Persistence Status]
+`policy.Role.Inheritable` is currently persisted only in `policy.MemoryGrantStore`. The SQL-backed `security/policy/database` store (`pangolin_security.roles`) does not yet include an `inheritable` column. For persistent SQL deployments using `InheritPermissions` edges, configure inheritable roles explicitly via `GrantAuthorizer.InheritableRoles` (keyed by role ID or role name).
+:::
