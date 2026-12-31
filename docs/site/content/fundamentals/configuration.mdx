@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import source from '../_snippets/configuration.go';
 
-> **你在架構中的位置**：`應用入口 main.go` **`[ 讀取並驗證啟動設定（defaults < file < environment < cli）]`** `→ 轉成只讀 config.Reader → 交給模組 Start 使用`
+> **你在架構中的位置**：`應用入口 main.go` **`[ 讀取並驗證啟動設定（defaults < file < secrets < environment < cli）]`** `→ 轉成只讀 config.Reader → 交給模組 Start 使用`
 >
 > **前置建議**：先完成[問候服務教學](../tutorials/greeting-application.mdx)。
 
@@ -161,6 +161,17 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 	KnownKeys: config.KnownKeysFromRules(config.StartupRules()),
 })
 ```
+
+## 6. 可重排 `Builder`、多來源 Secrets 與 `pangolin secrets`
+
+:::tip[New in 0.12.0-dev]
+本小節記錄即將於 `v1.0.0` 前凍結的雙模式組態與多來源密鑰功能（零新增外部依賴）。
+:::
+
+- **五層預設 Loader**：既有 `config.NewLoader(rules)` 向後相容擴充為 `defaults < file < secrets < environment < cli`。
+- **可重排 `config.Builder`（last-in wins）**：比照 ASP.NET Core `IConfigurationBuilder`，可用 `Add`／`Insert`／`Remove`／`Clear` 自由排列多個 JSON 檔、Secrets 來源、環境變數與 `KeyPerFileProvider`（基於 `os.OpenRoot`），透過 `runtime.Options.ConfigBuilder` 或 `app.WithConfigBuilder(b)` 接入宿主（與 legacy `sources`／`Sources` 互斥，模組 `SetDefault` 固定墊在最底層）。
+- **多來源 Secrets**：透過 `config.ParseSecretMapJSON` 解析只含參照（絕不含明文）的 JSON/JSONC 映射檔，再搭配純標準庫 `MapStore`、`ChainStore`、`RouterStore`、`DirStore`、`UserSecretsStore` 與純 Go 零 CGO 的 `kernel/config/oskeyring`。
+- **完整教學與 CLI**：請閱讀 **[可重排組態與多來源密鑰（Secrets）](secrets.md)** 與 **[本機開發密鑰：`pangolin secrets`](../reference/cli-secrets.md)**。
 
 ## 下一步
 

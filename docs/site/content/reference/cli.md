@@ -50,6 +50,7 @@ pangolin --help
 執行位置只有一條核心原則：
 
 - **`pangolin new`**：必須在「目標專案目錄的**上層資料夾**」執行（會在目前目錄下新建 `<name>/`）。
+- **`pangolin secrets`**：自動向上尋找 `pangolin.json` 或 `go.mod` 推導 `--service`；若明確傳入 `--service NAME`，可在任意目錄執行。
 - **其餘所有專案內子命令**（`module add`、`migrate`、`doctor`、`seed`、`generate openapi`、`upgrade`）：一律在「**生成專案的根目錄**」（包含一般檔案 `pangolin.json` 的目錄）執行。
 
 若在非專案目錄（或 `pangolin.json` 非一般檔案、版本與 CLI 不符）執行專案內命令，CLI 會立即中止並回傳非零結束碼。
@@ -71,6 +72,7 @@ pangolin --help
 | **規格輸出** | `pangolin generate openapi` | [規格輸出：`pangolin generate openapi`](cli-openapi-upgrade.md) |
 | **Runtime 安全升級** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [安全升級：`pangolin upgrade`](cli-upgrade.md) |
 | **Middleware 順序檢查** | `pangolin middleware-check -dir .` | [HTTP Middleware 組裝與 DI 綁定](../security/http-middleware.md) |
+| **本機開發密鑰** | `pangolin secrets set\|get\|remove\|list\|clear [--store user-secrets\|oskeyring] [--service NAME]` | [本機開發密鑰：`pangolin secrets`](cli-secrets.md) |
 | **版本與說明** | `pangolin --version`、`pangolin --help` | 本頁 |
 
 ---

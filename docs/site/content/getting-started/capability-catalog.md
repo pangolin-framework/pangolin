@@ -57,7 +57,8 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/app` | 核心內建 | 否 | Host 啟動與 `WithUID`／`WithCache` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/cache` | 核心內建 | 否 | 統一快取 Port、Min-heap 與請求 Memo |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/clock` | 核心內建 | 否 | Host 內建 Singleton |
-| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | 核心內建 | 否 | 分層組態與 `EnvSource` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config` | 核心內建 | 否 | 五層組態、可重排 `Builder`、`EnvSource` 與多來源 `SecretStore` |
+| **Kernel** | `github.com/pangolin-framework/pangolin/kernel/config/oskeyring` | 核心內建 | 否 | 純 Go 零 CGO 作業系統金鑰圈 `SecretStore` |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/di` | 核心內建 | 否 | 顯式可見性 DI |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/module` | 核心內建 | 否 | 編譯期 DAG 拓撲 |
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/options` | 核心內建 | 否 | 強型別模組選項 |
@@ -140,4 +141,4 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/pangolintest` | 核心內建 | 否 | 公開整合測試工具箱（真實 SQLite/Goose） |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/tools/archguard` | 核心內建 | 否 | 靜態護欄與 AI 鐵籠模式 |
 | **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/observability` | 核心內建 | 否 | OpenTelemetry 與 `TraceParent` |
-| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI 工具 | 否 | `new`、`module add --preset service\|crud\|scope`、`check`、`migrate reconcile-rls` |
+| **Testing & Guardrails** | `github.com/pangolin-framework/pangolin/cmd/pangolin` | CLI 工具 | 否 | `new`、`module add --preset service\|crud\|scope`、`check`、`secrets`、`migrate reconcile-rls` |

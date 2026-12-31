@@ -50,6 +50,7 @@ You can also download the prebuilt binary for your OS from [GitHub Releases](htt
 There is one core rule governing where commands must be executed:
 
 - **`pangolin new`**: Must be run from the **parent directory** of your target project directory (it creates `<name>/` under the current directory).
+- **`pangolin secrets`**: Walks upward for `pangolin.json` or `go.mod` to resolve `--service`; with explicit `--service NAME`, it can run from any directory.
 - **All other project-scoped subcommands** (`module add`, `migrate`, `doctor`, `seed`, `generate openapi`, `upgrade`): Must always be run from the **root directory of the generated project** (the directory containing the regular file `pangolin.json`).
 
 If you run a project-scoped subcommand outside a project root (or if `pangolin.json` is not a regular file, or its version does not match the CLI), the CLI aborts immediately with a non-zero exit code.
@@ -71,6 +72,7 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 | **Spec Export** | `pangolin generate openapi` | [Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md) |
 | **Safe Runtime Upgrade** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [Safe Upgrade: `pangolin upgrade`](cli-upgrade.md) |
 | **Middleware Order Check** | `pangolin middleware-check -dir .` | [HTTP Middleware & DI Binding](../security/http-middleware.md) |
+| **Local Dev Secrets** | `pangolin secrets set\|get\|remove\|list\|clear [--store user-secrets\|oskeyring] [--service NAME]` | [Local Dev Secrets: `pangolin secrets`](cli-secrets.md) |
 | **Version & Help** | `pangolin --version`, `pangolin --help` | This page |
 
 ---

@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import source from '../_snippets/configuration.go';
 
-> **アーキテクチャ上の位置づけ**：`アプリエントリ main.go` **`[ 起動時設定の読み込みと検証（defaults < file < environment < cli）]`** `→ 読み取り専用 config.Reader に変換 → モジュールの Start へ渡す`
+> **アーキテクチャ上の位置づけ**：`アプリエントリ main.go` **`[ 起動時設定の読み込みと検証（defaults < file < secrets < environment < cli）]`** `→ 読み取り専用 config.Reader に変換 → モジュールの Start へ渡す`
 >
 > **前提知識**：先に[挨拶サービスチュートリアル](../tutorials/greeting-application.mdx)を完了しておくことを推奨します。
 
@@ -161,6 +161,17 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 	KnownKeys: config.KnownKeysFromRules(config.StartupRules()),
 })
 ```
+
+## 6. 並べ替え可能な `Builder`、マルチソース Secrets、`pangolin secrets`
+
+:::tip[New in 0.12.0-dev]
+本セクションでは、`v1.0.0` 凍結前に提供される依存ゼロのデュアルモード設定およびマルチソースシークレット機能を紹介します。
+:::
+
+- **5 層デフォルト Loader**: 既存の `config.NewLoader(rules)` は後方互換を維持しつつ `defaults < file < secrets < environment < cli` に拡張されました。
+- **並べ替え可能な `config.Builder`（last-in wins）**: ASP.NET Core の `IConfigurationBuilder` と同様に、`Add` / `Insert` / `Remove` / `Clear` で複数の JSON ファイル・シークレットソース・環境変数・`KeyPerFileProvider`（`os.OpenRoot`）を自由に構成し、`runtime.Options.ConfigBuilder` または `app.WithConfigBuilder(b)` 経由でホストに接続します（従来の `sources` / `Sources` とは排他、モジュールの `SetDefault` は常に最下層）。
+- **マルチソース Secrets**: 参照のみを含む JSON/JSONC マップファイルを `config.ParseSecretMapJSON` で解析し、純標準ライブラリの `MapStore`、`ChainStore`、`RouterStore`、`DirStore`、`UserSecretsStore`、および純 Go・CGO ゼロの `kernel/config/oskeyring` と組み合わせます。
+- **詳細ガイドと CLI**: **[並べ替え可能な設定とマルチソース Secrets](secrets.md)** および **[ローカル開発シークレット：`pangolin secrets`](../reference/cli-secrets.md)** を参照してください。
 
 ## 次のステップ
 
