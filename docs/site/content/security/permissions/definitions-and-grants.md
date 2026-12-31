@@ -286,6 +286,61 @@ func manageRolesGrantsAndOrigins(ctx context.Context) error {
 
 ---
 
+## 5. 授權模型設計邊界：實體分工、封閉四層 Grant 與憑證縮限
+
+### 5.1 實體分層與外圍資料表邊界
+
+panGOlin 將「靜態權限定義目錄」、「執行期授權規則實體」與「成員資格／治理結構」清楚拆開，避免互相混淆：
+
+```text
+[啟動期不可變目錄 (In-Memory)]          [執行期授權實體 (Schema: pangolin_security)]
+  PermissionGroup                        ┌─ roles ◀──(同 Scope FK)── role_assignments
+  PermissionDefinition                   │                              │ (origin 隔離 + 鎖表)
+       │ (啟動期驗證樹狀階層 / ScopeKind) │                         role_origin_locks
+       ▼                                 └─ permission_grants (user / role / tenant / system)
+  *policy.Registry
+       │ (多微服務可選：發布目錄快照)
+       ▼
+  pangolin_definitions.entries (platform/definitions)
+```
+
+- **啟動期不可變目錄（記憶體內）**：`PermissionGroup` 與 `PermissionDefinition` 經 `DefinitionBuilder.Build()` 封存為 `*policy.Registry`，不會寫入 `pangolin_security` 授權表；多微服務共用資料庫時，可另透過 `platform/definitions` 將目錄快照發布至 `pangolin_definitions.entries`。
+- **執行期授權實體（Schema：`pangolin_security`）**：包含 `roles`、`role_assignments`（以 `origin` 欄位加入複合主鍵並以同 Scope 外鍵參照 `roles`）、`role_origin_locks`（供 `SyncOriginRoles` 在空集合併發同步時鎖定穩定列）與 `permission_grants`（寫入 `Abstain` 即刪除該列；`ProviderSystem` 強制使用空 `ScopeRef{}`）。所有非系統列皆以精確擁有者三元組 `ScopeRef = (tenant_id, scope_kind, scope_id)` 作為複合鍵前綴。
+- **正交的外圍資料表（透過 `scope.Registry` 與 `GrantAuthorizer.Ancestry` 組合，不與 Grant 混存）**：
+  - `pangolin_security.tenant_memberships`：管理租戶准入資格與 `revision`。
+  - `pangolin.resource_scopes`：中立的 Scope 存在性與生命週期狀態目錄。
+  - 選配的 `pangolin_organization.*` 與 `pangolin_scopes.*`：分別承載組織治理與宣告式階層節點／成員關係。
+  - `platform/features` 與 `platform/settings`：完全不進入 `policy.Rules`，與 Permission 採 AND 關係，永遠不會授予權限。
+
+### 5.2 為什麼 `ProviderKind` 是封閉四層，而非開放式 Value Provider 責任鏈？
+
+雖然 `permission_grants` 採用 `(provider, provider_key, permission, decision)` 的多型儲存欄位，但 `ProviderKind` 在 Go（`ProviderKind.Valid()`）與 SQL（`CHECK` 約束）中都**刻意鎖定為四層**：`user`、`role`、`tenant` 與 `system`，並由純函式 `policy.Allowed(Rules)` 依固定順序求值。
+
+這樣設計的目的是保證「預設拒絕」、「顯式 `Deny` 優先」與「Feature／Settings 絕不放行權限」這三條安全不變量，不會因為業務模組插入自訂授權 Provider 而被意外破壞。panGOlin 真正開放的 Provider 與擴充點共有三個：
+
+1. **`policy.DefinitionProvider`**：在啟動期宣告權限碼、群組、父子階層與 `AllowedScopeKinds`。
+2. **`scope.ScopeProvider`／`scope.HierarchyProvider`**：擴充新的隔離維度（如組織、專案、環境）；每個 Scope 內都重用同一套封閉四層 `Grant`，跨層則交由 `Ancestry` 規則串接。
+3. **`policy.GrantStore` 與 `policy.Authorizer`**：抽換儲存／快取實作（記憶體、三庫 SQL、`CachedGrantStore`），或以外層裝飾器對授權結果施加額外縮限。
+
+### 5.3 Grant ∩ 憑證縮限：擴充點與實務對照
+
+在 panGOlin 中，憑證（API Key、OAuth／OIDC Access Token）**只能縮小邊界，絕不能單獨授予權限**：
+
+`有效存取 = 封閉四層 Grant ∩ 憑證層縮限（Ceiling / ScopeConstraint / Authorizer 裝飾器）`
+
+| 需求情境 | 正確擴充點與實作方式 | 參考文件 |
+|---|---|---|
+| 新增隔離維度（組織／專案／環境） | 實作 `scope.ScopeProvider` 或使用 `security/scope/hierarchy` 宣告階層，並在每個 Scope 重用同一套四層 Grant | [資源 Scope](../resource-scopes.md)、[自訂權限隔離階層](../custom-scope-hierarchy.md) |
+| API Key（獨立服務或建立者委派） | 使用 `modules/apikey`：`APIKey.Permissions` 作為權限上限、`ScopePolicy` 縮限目標 Scope，並透過 `Service.NewAuthorizer` 組合。`independent_service` 使用 `PrincipalRef{Kind: "service", ID: "apikey:<id>"}`（可直接掛在既有 `ProviderUser`／`ProviderRole`）；`creator_bound` 啟用 `CreatorAsPrincipal` 後會掛載 `identity.KeyDelegation`，由 `policy.Require` 強制檢查 | [API Key 認證](../auth-modules/api-keys.md) |
+| OIDC 服務型 Client（`client_credentials`） | `modules/oidcserver` 的 `kind: "service"` Client 驗證後對應 `PrincipalRef{Kind: "service", ID: "<clientID>"}`，可直接透過 `ProviderUser`（`service:<clientID>`）或 `ProviderRole` 控管 | [OIDC Server](../auth-modules/oidcserver.md) |
+| OIDC 互動式 Client／OAuth `scope` 縮限 | OP 端可透過 `oidcserver.OwnerPolicy` 將 Client 鎖定於單一 `ScopeRef` 與指定權限；資源端則以 `policy.Authorizer` 裝飾器讀取套件私有 `ambient.Var` 中的已驗證 Token 元資料，施加 `scope` 上限（參考 `mcp.OAuthCeilingAuthorizer`） | [MCP 工具整合](../../ai/mcp.md) |
+
+:::note[目前的實作邊界]
+`security/identity` 內建的 `KeyDelegation` 與 `KeyScopeConstraint` 目前僅開放給 `MethodAPIKey`，且核心 JWT 驗證器（`security/authn`）不會自動執行 OAuth `scope` 縮限。若一般非 MCP 的 REST API 需要依 OIDC Client 的 OAuth `scope` 進一步縮限權限，請比照 `mcp.OAuthCeilingAuthorizer` 的模式：自訂 `Verifier` 將已驗證的 `client_id`／`scopes` 存入套件私有 `ambient.Var`，再包一層只縮限、不單獨放行的 `policy.Authorizer` 裝飾器。
+:::
+
+---
+
 ## 下一步
 
 前往 **[跨三庫持久化、RLS 與管理 HTTP API](storage-and-http.md)**，學習如何啟用 `security/policy/database`（PostgreSQL `FORCE RLS`、MySQL 8.4、SQLite）並掛載內建管理端 HTTP 路由。

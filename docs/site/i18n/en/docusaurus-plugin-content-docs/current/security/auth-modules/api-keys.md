@@ -267,6 +267,16 @@ func createAPIKey(ctx context.Context, svc *apikey.Service, creatorAuthz policy.
 }
 ```
 
+### Scope Narrowing (`ScopePolicy`)
+
+When issuing an API key, `CreateRequest.ScopePolicy` (`identity.KeyScopePolicy`) and `AllowedScopes` restrict which target scopes the key may access:
+
+- **`exact`** (`identity.ScopePolicyExact`, default): restricts the key strictly to its bound `ScopeRef` (`AllowedScopes` must be empty).
+- **`subtree`** (`identity.ScopePolicySubtree`): permits the bound `ScopeRef` and its live descendants (requires `apikey.Config.Ancestry`; `AllowedScopes` must be empty).
+- **`allowlist`** (`identity.ScopePolicyAllowlist`): permits the bound `ScopeRef` plus explicit same-tenant descendants listed in `AllowedScopes`, re-verifying live ancestry on every check so re-parented scopes fail closed immediately.
+
+API key `Permissions` and `ScopePolicy` act strictly as a credential ceiling intersected via `Service.NewAuthorizer` (and live `CreatorAuthority` in `creator_bound` mode), rather than adding a new `ProviderKind` to `permission_grants`. See [Definitions & Roles §5](../permissions/definitions-and-grants.md) for the full boundary overview.
+
 ---
 
 ## Step 3.5: Custom Prefix, Configurable Length, and `platform/settings` Integration
