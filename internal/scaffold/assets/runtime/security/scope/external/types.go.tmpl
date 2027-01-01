@@ -146,10 +146,11 @@ type ProviderConfig struct {
 	RequestFreshnessWindow time.Duration
 	Cache                  kcache.Store
 	CacheTTL               time.Duration
-	ForbidFetchInWriteTx   *bool
-	SigningKey             [32]byte
-	SnapshotTTL            time.Duration
-	FetchTimeout           time.Duration
-	Clock                  clock.Clock
-	AllowAnonymousPerm     func(permission string) bool
+	// Deprecated: active UOWs always require a valid bound snapshot.
+	ForbidFetchInWriteTx *bool
+	SigningKey           [32]byte
+	SnapshotTTL          time.Duration
+	FetchTimeout         time.Duration
+	Clock                clock.Clock
+	AllowAnonymousPerm   func(permission string) bool
 }

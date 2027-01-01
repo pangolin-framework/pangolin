@@ -7,14 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	transport "github.com/pangolin-framework/pangolin/transport/http"
 )
 
 const (
@@ -83,38 +82,16 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	if !h.auth(w, r, objectversioning.PermissionRead) {
 		return
 	}
-	q := r.URL.Query()
-	limit := defaultListLimit
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		v, err := strconv.Atoi(rawLimit)
-		if err != nil || v <= 0 {
-			writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid limit.")
-			return
-		}
-		if v > maxListLimit {
-			v = maxListLimit
-		}
-		limit = v
-	}
-	offset := 0
-	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
-		v, err := strconv.Atoi(rawOffset)
-		if err != nil || v < 0 {
-			writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid offset.")
-			return
-		}
-		offset = v
-	}
-	cursor := q.Get("cursor")
-	if offset > 0 && cursor != "" {
-		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Cursor and offset are mutually exclusive.")
+	req, err := transport.ParsePageRequestRaw(r)
+	if err != nil || (req.Offset > 0 && req.Cursor != "") || len(req.Sorts) > 0 {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid pagination.")
 		return
 	}
-	page, err := h.service.ListPage(r.Context(), r.PathValue("type"), r.PathValue("id"), paging.PageRequest{
-		Limit:  limit,
-		Offset: offset,
-		Cursor: cursor,
-	})
+	if req.Limit == 0 {
+		req.Limit = defaultListLimit
+	}
+	req.Limit = min(req.Limit, maxListLimit)
+	page, err := h.service.ListPage(r.Context(), r.PathValue("type"), r.PathValue("id"), req)
 	if err != nil {
 		mapVerErr(w, err)
 		return

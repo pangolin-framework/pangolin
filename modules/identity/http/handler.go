@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/pangolin-framework/pangolin/application/paging"
@@ -27,32 +26,14 @@ const (
 )
 
 func parsePageRequest(r *http.Request) (paging.PageRequest, error) {
-	var req paging.PageRequest
-	q := r.URL.Query()
-	req.Limit = defaultPageLimit
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		n, parseErr := strconv.Atoi(raw)
-		if parseErr != nil || n <= 0 {
-			return req, modid.ErrInvalid
-		}
-		if n > maxPageLimit {
-			n = maxPageLimit
-		}
-		req.Limit = n
+	req, err := transport.ParsePageRequestRaw(r)
+	if err != nil || (req.Offset > 0 && req.Cursor != "") || len(req.Sorts) > 0 {
+		return paging.PageRequest{}, modid.ErrInvalid
 	}
-	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
-		n, parseErr := strconv.Atoi(raw)
-		if parseErr != nil || n < 0 {
-			return req, modid.ErrInvalid
-		}
-		req.Offset = n
+	if req.Limit == 0 {
+		req.Limit = defaultPageLimit
 	}
-	if raw := q.Get("cursor"); raw != "" {
-		req.Cursor = raw
-	}
-	if req.Offset > 0 && req.Cursor != "" {
-		return req, modid.ErrInvalid
-	}
+	req.Limit = min(req.Limit, maxPageLimit)
 	return req, nil
 }
 

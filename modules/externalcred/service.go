@@ -280,8 +280,16 @@ func (s *Service) DeleteConnection(ctx context.Context, tenantID, connectionID s
 // StartOAuth2 initiates an S256 PKCE OAuth2 authorization flow without
 // requiring id_token (supporting GitHub OAuth Apps, Gitea, GitLab, etc.).
 func (s *Service) StartOAuth2(ctx context.Context, tenantID, connectionID string, principal scope.PrincipalRef, scopes string) (OAuthStartResult, error) {
-	if !validPrincipal(principal) {
+	if ctx == nil || !validID(tenantID) || !validID(connectionID) || !validPrincipal(principal) {
 		return OAuthStartResult{}, ErrInvalid
+	}
+	flow, ok := s.cfg.Store.(OAuthFlowStore)
+	if !ok {
+		return OAuthStartResult{}, fmt.Errorf("%w: PKCE requires OAuthFlowStore", ErrInvalid)
+	}
+	rev, err := flow.OAuthRevision(ctx, tenantID, connectionID, principal)
+	if err != nil {
+		return OAuthStartResult{}, err
 	}
 	conn, err := s.cfg.Store.GetConnection(ctx, tenantID, connectionID)
 	if err != nil {
@@ -292,6 +300,9 @@ func (s *Service) StartOAuth2(ctx context.Context, tenantID, connectionID string
 	}
 	if conn.AuthType != AuthTypeOAuth2PKCE {
 		return OAuthStartResult{}, fmt.Errorf("%w: connection is not oauth2_pkce", ErrInvalid)
+	}
+	if rev.ConnectionVersion != conn.Version {
+		return OAuthStartResult{}, ErrOAuthState
 	}
 	verifier, challenge, err := generatePKCEVerifier()
 	if err != nil {
@@ -304,6 +315,7 @@ func (s *Service) StartOAuth2(ctx context.Context, tenantID, connectionID string
 	exp := s.clk.Now().UTC().Add(s.cfg.StateTTL)
 	nonce := base64.RawURLEncoding.EncodeToString(nonceRaw[:])
 	state, err := signOAuthState(s.stateKey, OAuthStatePayload{
+		Revision:     rev,
 		TenantID:     tenantID,
 		ConnectionID: connectionID,
 		Principal:    principal,
@@ -346,6 +358,17 @@ func (s *Service) CompleteOAuth2(ctx context.Context, state, code string) (Princ
 	if !conn.Enabled {
 		return PrincipalToken{}, ErrDisabled
 	}
+	flow, ok := s.cfg.Store.(OAuthFlowStore)
+	if !ok || conn.AuthType != AuthTypeOAuth2PKCE || conn.Version != payload.Revision.ConnectionVersion {
+		return PrincipalToken{}, ErrOAuthState
+	}
+	current, err := flow.OAuthRevision(ctx, conn.TenantID, conn.ConnectionID, payload.Principal)
+	if err != nil {
+		return PrincipalToken{}, err
+	}
+	if current != payload.Revision {
+		return PrincipalToken{}, ErrOAuthState
+	}
 	clientSecret, err := s.decryptSecret(ctx, ConnectionAAD(conn.TenantID, conn.ConnectionID), conn.ClientSecretEnc)
 	if err != nil {
 		return PrincipalToken{}, err
@@ -380,7 +403,7 @@ func (s *Service) CompleteOAuth2(ctx context.Context, state, code string) (Princ
 	defer ex.AccessToken.Zero()
 	defer ex.RefreshToken.Zero()
 
-	return s.BindToken(ctx, BindTokenInput{
+	return s.bindToken(ctx, BindTokenInput{
 		TenantID:          payload.TenantID,
 		ConnectionID:      payload.ConnectionID,
 		Principal:         payload.Principal,
@@ -390,11 +413,17 @@ func (s *Service) CompleteOAuth2(ctx context.Context, state, code string) (Princ
 		TokenType:         ex.TokenType,
 		Scopes:            ex.Scopes,
 		ExpiresAt:         ex.ExpiresAt,
+	}, func(ctx context.Context, tok PrincipalToken) (PrincipalToken, error) {
+		return flow.BindOAuthToken(ctx, tok, payload.Revision)
 	})
 }
 
 // BindToken encrypts and upserts a principal-bound token for connectionID.
 func (s *Service) BindToken(ctx context.Context, in BindTokenInput) (PrincipalToken, error) {
+	return s.bindToken(ctx, in, s.cfg.Store.UpsertPrincipalToken)
+}
+
+func (s *Service) bindToken(ctx context.Context, in BindTokenInput, store func(context.Context, PrincipalToken) (PrincipalToken, error)) (PrincipalToken, error) {
 	if ctx == nil || in.AccessToken.IsEmpty() {
 		return PrincipalToken{}, ErrInvalid
 	}
@@ -411,7 +440,7 @@ func (s *Service) BindToken(ctx context.Context, in BindTokenInput) (PrincipalTo
 	if tokType == "" {
 		tokType = "Bearer"
 	}
-	stored, err := s.cfg.Store.UpsertPrincipalToken(ctx, PrincipalToken{
+	stored, err := store(ctx, PrincipalToken{
 		TenantID:          in.TenantID,
 		ConnectionID:      in.ConnectionID,
 		Principal:         in.Principal,

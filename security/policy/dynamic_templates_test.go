@@ -308,6 +308,31 @@ func TestCachedGrantStoreTemplateEpochsAndManagerTenantCheck(t *testing.T) {
 	if err != nil || got["writer"] != policy.Allow {
 		t.Fatalf("SnapshotTemplateRules = (%v, %v), want Allow", got, err)
 	}
+	foreign := bindTestScope(t, admin, scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"})
+	for _, templates := range []policy.RoleTemplateStore{mem, cached} {
+		tpl := policy.RoleTemplate{TenantID: "t1", TargetScopeKind: "git.repo", ID: "writer", Name: "Override"}
+		_, createErr := templates.CreateRoleTemplate(foreign, tpl)
+		_, updateErr := templates.UpdateRoleTemplate(foreign, tpl, 1)
+		deleteErr := templates.DeleteRoleTemplate(foreign, "t1", "git.repo", "writer")
+		_, listErr := templates.ListRoleTemplates(foreign, "t1", "git.repo")
+		_, grantsErr := templates.ListTemplateGrants(foreign, "t1", "git.repo", "writer")
+		for op, err := range map[string]error{"create": createErr, "update": updateErr, "delete": deleteErr, "list": listErr, "grants": grantsErr} {
+			if !errors.Is(err, scope.ErrDenied) {
+				t.Errorf("foreign %s: %v", op, err)
+			}
+		}
+		if _, err := templates.SnapshotTemplateRules(foreign, "t1", "git.repo", []string{"writer"}, "ci.deploy.prod"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("foreign warmed snapshot: %v", err)
+		}
+		if _, err := templates.GetRoleTemplate(foreign, "t1", "git.repo", "writer"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("foreign read: %v", err)
+		}
+		for _, tenant := range []string{"", "t1"} {
+			if err := templates.SetTemplateGrant(foreign, policy.RoleTemplateGrant{TenantID: tenant, RoleID: "writer", TargetScopeKind: "git.repo", Permission: "ci.deploy.prod", Decision: policy.Deny}); !errors.Is(err, scope.ErrDenied) {
+				t.Fatalf("foreign grant: %v", err)
+			}
+		}
+	}
 	// Updating template grant invalidates tplver epoch immediately.
 	if err := mgr.SetTemplateGrant(adminTenantCtx, "git.repo", "writer", "ci.deploy.prod", policy.Deny); err != nil {
 		t.Fatal(err)

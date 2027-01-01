@@ -85,6 +85,7 @@ func mapBooksPage[D any, R any](page paging.PageResult[D], fn func(D) R) paging.
 - `pangolin module add <name> --preset crud --depends persistence,authorization` 直接產生具 `List<Entity>Query`、`EntityMeta` keyset `ListPage`（`MaxLimit: 101`）、`paging.MapPage`、`GET /<name>`（`TypedQueryEndpoint`）與分頁防重放測試的完整垂直切片。
 
 `DecodeQuery` 和 `ParsePageRequestRaw` 遇到無效的百分比編碼或未跳脫的分號時，會拒絕整個查詢並回傳 HTTP 400，即使允許未知參數也一樣。OpenAPI 3.1 將 `[]byte` 表示為 `contentEncoding: base64` 的字串，`[N]byte` 保留固定長度陣列。遞迴指標、切片和 map 會使 schema 編譯失敗。版本路由會在掛載 handler 前完成 schema 驗證，修正後可以用相同路徑重試。
+內建列表會拒絕格式錯誤的查詢及重複的分頁純量參數。檔案子項目游標上限為 4096 bytes，請原樣回傳 `NextCursor`。`SlicePage` 在高限額下仍以剩餘筆數限制切片範圍。OpenAPI 將 nil 位元組切片表示為 `null`，空切片表示為空字串，並將 `json:",string"` 的數值及布林欄位表示為字串。
 
 ## 下一步
 

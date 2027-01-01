@@ -932,7 +932,7 @@ func (a *GrantAuthorizer) resolveAllRoles(ctx context.Context, target scope.Scop
 		}
 	}
 	for _, r := range a.RoleResolvers {
-		if r == nil {
+		if !appliesToKind(r, target.Kind) {
 			continue
 		}
 		dyn, rerr := r.ResolveRoles(ctx, target, principal)
@@ -999,7 +999,7 @@ func (a *GrantAuthorizer) prepareDynamicBatch(ctx context.Context, target scope.
 	out := make(dynamicBatchMap, len(a.RuleEvaluators))
 	for i, ev := range a.RuleEvaluators {
 		bev, ok := ev.(BatchRuleEvaluator)
-		if !ok || bev == nil {
+		if !ok || !appliesToKind(bev, target.Kind) {
 			continue
 		}
 		res, err := bev.EvaluateBatch(ctx, target, principal, codes)
@@ -1018,7 +1018,7 @@ func (a *GrantAuthorizer) evalDynamicRules(ctx context.Context, target scope.Sco
 	denied := false
 	allowed := false
 	for i, ev := range a.RuleEvaluators {
-		if ev == nil {
+		if !appliesToKind(ev, target.Kind) {
 			continue
 		}
 		var (
@@ -1210,10 +1210,33 @@ func hasLayerExplicitDeny(rules Rules, providers ...ProviderKind) bool {
 	return false
 }
 
+// Providers without a kind declaration remain applicable to every scope.
+func appliesToKind(provider any, kind string) bool {
+	if provider == nil {
+		return false
+	}
+	scoped, ok := provider.(interface{ Kinds() []string })
+	return !ok || slices.Contains(scoped.Kinds(), kind)
+}
+
+func (a *GrantAuthorizer) dynamicFor(kind string) bool {
+	for _, r := range a.RoleResolvers {
+		if appliesToKind(r, kind) {
+			return true
+		}
+	}
+	for _, ev := range a.RuleEvaluators {
+		if appliesToKind(ev, kind) {
+			return true
+		}
+	}
+	return false
+}
+
 // Dynamic authorization treats explicit system and tenant denials as hard
 // restrictions, including on permission ancestors. Keep static precedence intact.
-func (a *GrantAuthorizer) allowed(rules Rules) bool {
-	if (len(a.RoleResolvers) > 0 || len(a.RuleEvaluators) > 0) && hasLayerExplicitDeny(rules, ProviderSystem, ProviderTenant) {
+func (a *GrantAuthorizer) allowed(target scope.ScopeRef, rules Rules) bool {
+	if hasLayerExplicitDeny(rules, ProviderSystem, ProviderTenant) && a.dynamicFor(target.Kind) {
 		return false
 	}
 	return Allowed(rules)
@@ -1228,7 +1251,7 @@ func (a *GrantAuthorizer) snapshotWithPermissionAncestors(ctx context.Context, t
 			}
 			if RulesExplicitlyDenied(ar) {
 				anyAncDenied = true
-				if !a.allowed(ar) {
+				if !a.allowed(target, ar) {
 					ancDenied = true
 				}
 			}
@@ -1259,7 +1282,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	}
 	// Hard boundaries (always evaluated before positive grants in every mode):
 	// 1. Target scope explicit deny (un-overridden) on permission or permission ancestors.
-	if targetAncDenied || (RulesExplicitlyDenied(targetRules) && !a.allowed(targetRules)) {
+	if targetAncDenied || (RulesExplicitlyDenied(targetRules) && !a.allowed(target, targetRules)) {
 		return false, nil
 	}
 	// 2. System/Tenant layer explicit deny at target.
@@ -1313,13 +1336,13 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 			allAncDeny: allAncDeny,
 		}
 		// Hard boundaries: HardRestriction ancestor deny, or ProviderSystem/ProviderTenant deny.
-		if anc.HardRestriction && (allAncDeny || (RulesExplicitlyDenied(allRules) && !a.allowed(allRules))) {
+		if anc.HardRestriction && (allAncDeny || (RulesExplicitlyDenied(allRules) && !a.allowed(anc.Ref, allRules))) {
 			return false, nil
 		}
 		if hasLayerExplicitDeny(allRules, ProviderSystem, ProviderTenant) {
 			return false, nil
 		}
-		if anc.Ref.Kind == "tenant" && (allAncDeny || (RulesExplicitlyDenied(allRules) && !a.allowed(allRules))) {
+		if anc.Ref.Kind == "tenant" && (allAncDeny || (RulesExplicitlyDenied(allRules) && !a.allowed(anc.Ref, allRules))) {
 			return false, nil
 		}
 		evals[i] = ev
@@ -1345,7 +1368,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	}
 
 	if conflictMode == scope.ParallelPrecedenceOverride {
-		if a.allowed(targetRules) {
+		if a.allowed(target, targetRules) {
 			return true, nil
 		}
 		for i := range evals {
@@ -1355,8 +1378,8 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 					return false, err
 				}
 			}
-			deniedHere := ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !a.allowed(ev.allRules))
-			if ev.node.PositiveReachable && !deniedHere && !ev.posAncDeny && a.allowed(ev.posRules) {
+			deniedHere := ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !a.allowed(ev.node.Ref, ev.allRules))
+			if ev.node.PositiveReachable && !deniedHere && !ev.posAncDeny && a.allowed(ev.node.Ref, ev.posRules) {
 				return true, nil
 			}
 			if deniedHere {
@@ -1369,11 +1392,11 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	// Default: ParallelDenyWins (fail-closed intersection).
 	for i := range evals {
 		ev := &evals[i]
-		if ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !a.allowed(ev.allRules)) {
+		if ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !a.allowed(ev.node.Ref, ev.allRules)) {
 			return false, nil
 		}
 	}
-	if a.allowed(targetRules) {
+	if a.allowed(target, targetRules) {
 		return true, nil
 	}
 	for i := range evals {
@@ -1384,7 +1407,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 		if err := loadPositive(ev); err != nil {
 			return false, err
 		}
-		if !ev.posAncDeny && a.allowed(ev.posRules) {
+		if !ev.posAncDeny && a.allowed(ev.node.Ref, ev.posRules) {
 			return true, nil
 		}
 	}
@@ -1415,7 +1438,7 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 			if err != nil {
 				return err
 			}
-			if RulesExplicitlyDenied(ancRules) && !a.allowed(ancRules) {
+			if RulesExplicitlyDenied(ancRules) && !a.allowed(target, ancRules) {
 				return scope.ErrDenied
 			}
 			dynAnc, err := a.evalDynamicRules(ctx, target, principal, anc, nil)
@@ -1438,7 +1461,7 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 	if dynDec == Deny {
 		return scope.ErrDenied
 	}
-	if a.allowed(rules) {
+	if a.allowed(target, rules) {
 		return nil
 	}
 	if dynDec == Allow && !RulesExplicitlyDenied(rules) {
@@ -1582,7 +1605,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 			deniedAncestors[d.Code] = true
 			continue
 		}
-		isAllowed := a.allowed(rules)
+		isAllowed := a.allowed(b.Ref, rules)
 		if RulesExplicitlyDenied(rules) && !isAllowed {
 			deniedAncestors[d.Code] = true
 		}

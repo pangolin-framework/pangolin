@@ -19,7 +19,7 @@ import TabItem from '@theme/TabItem';
 `v0.12.0-dev` 建構於 `v0.11.1` 之上，交付五大主軸：(1) 決策與規則模組（`modules/decisions`、`modules/decisions/cel`、`modules/decisions/stateful`、`modules/decisions/ai`、`modules/workflow/cel`）；(2) WebAuthn/Passkeys（`modules/identity/webauthn`）與 SCIM 2.0（`modules/scim`）；(3) 可重排 `config.Builder`、多來源 `SecretStore` 與純 Go `kernel/config/oskeyring`；(4) 動態與外部權限授權 Mode C（ADR28、`security/scope/external`、`modules/externalcred`、`modules/decisions/policy`）；(5) 統一分頁契約、Keyset SQL 與強型別 Query DTO（ADR29、`application/paging`、`TypedQueryEndpoint`）。同時維持 `workflow.StepSpec` 與 `identity.Session` 既有值語意與結構形狀相容（改採獨立 `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` 與 `SessionAuthenticationStore` 介面）。**尚未發布正式 `v0.12.0` tag，正式專案仍應固定 `@v0.11.1`。**
 :::
 
-1. **附加型遷移（`4970001`–`4970006` 與 `4980001`–`4980002`，僅套用啟用模組）**：
+1. **附加型遷移（`4970001`–`4970006` 與 `4980001`–`4980003`，僅套用啟用模組）**：
    - `4970001_decisions.sql`（`modules/decisions/database`，三庫）
    - `4970002_decisions_cel.sql`（`modules/decisions/cel/database`，三庫）
    - `4970003_decisions_stateful.sql`（`modules/decisions/stateful/database`，三庫）
@@ -28,11 +28,12 @@ import TabItem from '@theme/TabItem';
    - `4970006_identity_session_webauthn.sql`（`modules/identity/database`，三庫；新增 `session_authentications` 表以同交易記錄驗證方法證據）
    - `4980001_policy_role_templates.sql`（`security/policy/database`，三庫；三層角色模板覆寫）
    - `4980002_externalcred.sql`（`modules/externalcred/database`，三庫；無 `id_token` S256 PKCE OAuth2 與機器憑證庫）
+   - 請先套用 `4980003_oauth_generations.sql`，再一起升級所有副本並重新開始待完成的授權。自訂 PKCE 儲存區須實作 `OAuthFlowStore`。撤銷帳號憑證、更新連線或刪除後重建同一 ID 都會使舊回呼失效。服務在兌碼前與寫入時分別核對版本。權杖回應可省略 `expires_in`，提供時須為可表示的正整數秒數。
 2. **可重排組態、多來源 Secrets 與 `oskeyring`**：
    - 保留向後相容的五層 `config.NewLoader`（`defaults < file < secrets < environment < cli`），新增可重排 `config.Builder` 與 `app.WithConfigBuilder`（與 `app.Sources` 互斥，同時傳入會拒絕啟動）。
    - 新增純標準庫 `SecretStore` 家族（`MapStore`、`ChainStore`、`RouterStore`、`DirStore`、`UserSecretsStore`、`KeyPerFileProvider`）與純 Go 零 CGO `kernel/config/oskeyring`（Windows 單筆上限 2560 bytes；Linux 無 D-Bus 環境回傳 `ErrUnavailable`），搭配 CLI [`pangolin secrets`](cli-secrets.md)。詳見[可重排組態與多來源密鑰](../fundamentals/secrets.md)。
 3. **動態與外部權限授權（Mode C，ADR28）**：
-   - 新增 `security/scope/external`（交易外預取並以 HMAC-SHA256 簽入 `ScopeBinding.AuthorityRevision`，`ForbidFetchInWriteTx = true`）、`policy.RoleResolver`／`RuleEvaluator`／`BatchRuleEvaluator`／`RoleTemplateStore`、`modules/externalcred`（`keyring.PurposeExternalCred`）與 `modules/decisions/policy`（`RestrictOnly: true`，`Undetermined` fail-closed）。
+   - 新增 `security/scope/external`（交易外預取並以 HMAC-SHA256 簽入 `ScopeBinding.AuthorityRevision`，禁止在 UOW 內重新擷取快照）、`policy.RoleResolver`／`RuleEvaluator`／`BatchRuleEvaluator`／`RoleTemplateStore`、`modules/externalcred`（`keyring.PurposeExternalCred`）與 `modules/decisions/policy`（`RestrictOnly: true`，`Undetermined` fail-closed）。
    - CLI 新增 `pangolin module add <name> --preset scope --kind <KIND> --parent <PARENT> --authority external`；`pangolin check` 與 `pangolin doctor` 執行非阻斷式 `archguard.CheckAuthzDesign`（可於 `pangolin.json` 顯式啟用 `"strictAuthzDesign": true`）。詳見[動態與外部權限授權](../security/dynamic-and-external-authorization.md)。
 4. **統一分頁契約與強型別 Query DTO（ADR29）**：
    - 新增純標準庫 `application/paging`（由 `PAGING_CONTRACT_PURITY` 把關）、`persistence/database` `WhereBuilder.KeysetAfter`／`EntitySelect.After`（由 `PERSISTENCE_NO_APPLICATION_IMPORT` 把關）、`transport/http` `DecodeQuery`／`TypedQueryEndpoint`（納入 `AUTHZ_ENDPOINT_REQUIRES_POLICY`），以及 `VersionedRouter` 自動編譯 OpenAPI 3.1 DTO Schema。

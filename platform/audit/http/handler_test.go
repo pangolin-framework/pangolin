@@ -76,6 +76,8 @@ func TestAuditHTTPHandlerCoverage(t *testing.T) {
 		{h, ctx, http.MethodGet, "/audit/export", http.StatusOK},
 		{h, ctx, http.MethodGet, "/audit/export?format=xml", http.StatusBadRequest},
 		// M10: invalid filter parameters return 400 Bad Request on both /records and /export.
+		{h, ctx, http.MethodGet, "/audit/records?limit=1&cursor=%zz", http.StatusBadRequest},
+		{h, ctx, http.MethodGet, "/audit/records?limit=2&limit=3", http.StatusBadRequest},
 		{h, ctx, http.MethodGet, "/audit/records?limit=0", http.StatusBadRequest},
 		{h, ctx, http.MethodGet, "/audit/records?limit=abc", http.StatusBadRequest},
 		{h, ctx, http.MethodGet, "/audit/records?offset=-1", http.StatusBadRequest},

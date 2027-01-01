@@ -44,7 +44,7 @@ UnitOfWork / application.Runner / AuthorizedCommand
 | **This Page (Overview & Authz Model)** | Runnable quickstart, `policy.Allowed` layered evaluation, 3 security rules, `policy.Require`, `AuthorizedCommand`, `Runner` (`AuthzTiming`), and `policy.Host` | Integrating authorization into application use cases and entrypoints |
 | **[Definitions, Roles, 4-Layer Grants & Multi-Origin Sync](permissions/definitions-and-grants.md)** | `DefinitionProvider`, `Registry`, `archguard` static checks, 4-layer `Grant`, wiring `GrantAuthorizer` into `scope.Registry`, custom roles, and `Origin`-scoped role sync | Declaring module permission codes, RBAC/ABAC setup, or OIDC/SCIM role sync |
 | **[Cross-3-DB Persistence, RLS & Management HTTP API](permissions/storage-and-http.md)** | `security/policy/database` (PostgreSQL / MySQL 8.4 / SQLite), 4 migrations, standalone `FORCE RLS`, `policy.Manager`, and all 10 admin HTTP routes | Persisting roles/grants in SQL and mounting the admin HTTP endpoints |
-| **[Dynamic & External Authorization (Mode C)](dynamic-and-external-authorization.md)** | 4-tier decision ladder, `security/scope/external`, `RoleTemplateStore` (`4980001`), `modules/externalcred` (`4980002`), and `modules/decisions/policy` | Integrating live Git / K8s / IAM authority or CEL dynamic rules |
+| **[Dynamic & External Authorization (Mode C)](dynamic-and-external-authorization.md)** | 4-tier decision ladder, `security/scope/external`, `RoleTemplateStore` (`4980001`), `modules/externalcred` (`4980002`–`4980003`), and `modules/decisions/policy` | Integrating live Git / K8s / IAM authority or CEL dynamic rules |
 
 ---
 

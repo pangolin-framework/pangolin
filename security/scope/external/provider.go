@@ -28,14 +28,13 @@ import (
 // HMAC-signs them into ScopeBinding.AuthorityRevision, and serves RoleResolver
 // and BatchRuleEvaluator strictly from the verified snapshot inside UOWs.
 type Provider struct {
-	cfg                  ProviderConfig
-	dialect              dbport.Dialect
-	signingKey           [32]byte
-	forbidFetchInWriteTx bool
-	flights              *flightGroup
-	clk                  clock.Clock
-	cache                kcache.Store
-	restrictions         policy.RestrictionChecker
+	cfg          ProviderConfig
+	dialect      dbport.Dialect
+	signingKey   [32]byte
+	flights      *flightGroup
+	clk          clock.Clock
+	cache        kcache.Store
+	restrictions policy.RestrictionChecker
 
 	mu       sync.RWMutex
 	registry *scope.Registry
@@ -103,10 +102,6 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 	if cfg.FetchTimeout <= 0 {
 		cfg.FetchTimeout = DefaultFetchTimeout
 	}
-	forbidWriteTx := true
-	if cfg.ForbidFetchInWriteTx != nil {
-		forbidWriteTx = *cfg.ForbidFetchInWriteTx
-	}
 	key := cfg.SigningKey
 	if key == ([32]byte{}) {
 		if _, err := rand.Read(key[:]); err != nil {
@@ -115,14 +110,13 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 	}
 	cfg.Parents = slices.Clone(cfg.Parents)
 	return &Provider{
-		cfg:                  cfg,
-		dialect:              cfg.Dialect.Effective(),
-		signingKey:           key,
-		forbidFetchInWriteTx: forbidWriteTx,
-		flights:              newFlightGroup(),
-		clk:                  clock.Effective(cfg.Clock),
-		cache:                kcache.Effective(cfg.Cache),
-		restrictions:         restrictions,
+		cfg:          cfg,
+		dialect:      cfg.Dialect.Effective(),
+		signingKey:   key,
+		flights:      newFlightGroup(),
+		clk:          clock.Effective(cfg.Clock),
+		cache:        kcache.Effective(cfg.Cache),
+		restrictions: restrictions,
 	}, nil
 }
 
@@ -255,6 +249,14 @@ func (p *Provider) storeL1(ctx context.Context, snap signedSnapshot) {
 }
 
 func (p *Provider) acquireSnapshot(ctx context.Context, ref scope.ScopeRef, principal scope.PrincipalRef, anon bool, bypassAll bool) (signedSnapshot, error) {
+	// Inside a UOW only the already verified binding may be used. Never
+	// refresh via memo, distributed cache, catalog or network mid-transaction.
+	if !errors.Is(uow.Check(ctx, false), uow.ErrRequired) {
+		return signedSnapshot{}, scope.ErrAuthorityUnavailable
+	}
+	if err := p.checkCatalog(ctx, ref); err != nil {
+		return signedSnapshot{}, err
+	}
 	liveReq := scope.RequiresLiveAuthority(ctx)
 	freshReq := scope.RequiresFreshAuthority(ctx)
 
@@ -288,19 +290,6 @@ func (p *Provider) acquireSnapshot(ctx context.Context, ref scope.ScopeRef, prin
 		} else {
 			useL2 = false
 		}
-	}
-
-	if p.forbidFetchInWriteTx && uow.InWriteTransaction(ctx) {
-		slog.ErrorContext(ctx, "blocked synchronous external authority fetch inside active write UOW",
-			"scope_kind", ref.Kind,
-			"scope_id", ref.ID,
-			"tenant_id", ref.TenantID,
-		)
-		return signedSnapshot{}, scope.ErrAuthorityUnavailable
-	}
-
-	if err := p.checkCatalog(ctx, ref); err != nil {
-		return signedSnapshot{}, err
 	}
 
 	flightKey := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t", ref.TenantID, ref.Kind, ref.ID, principal.Kind, principal.ID, anon)

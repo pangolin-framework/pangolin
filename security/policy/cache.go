@@ -595,6 +595,9 @@ func (c *CachedGrantStore) invalidateTemplateEpoch(ctx context.Context, tenantID
 }
 
 func (c *CachedGrantStore) CreateRoleTemplate(ctx context.Context, tpl RoleTemplate) (RoleTemplate, error) {
+	if err := CheckTemplateAccess(ctx, tpl.TenantID, true); err != nil {
+		return RoleTemplate{}, err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return RoleTemplate{}, err
@@ -608,6 +611,9 @@ func (c *CachedGrantStore) CreateRoleTemplate(ctx context.Context, tpl RoleTempl
 }
 
 func (c *CachedGrantStore) UpdateRoleTemplate(ctx context.Context, tpl RoleTemplate, expectedVersion int64) (RoleTemplate, error) {
+	if err := CheckTemplateAccess(ctx, tpl.TenantID, true); err != nil {
+		return RoleTemplate{}, err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return RoleTemplate{}, err
@@ -621,6 +627,9 @@ func (c *CachedGrantStore) UpdateRoleTemplate(ctx context.Context, tpl RoleTempl
 }
 
 func (c *CachedGrantStore) DeleteRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) error {
+	if err := CheckTemplateAccess(ctx, tenantID, true); err != nil {
+		return err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return err
@@ -633,6 +642,9 @@ func (c *CachedGrantStore) DeleteRoleTemplate(ctx context.Context, tenantID, tar
 }
 
 func (c *CachedGrantStore) GetRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) (RoleTemplate, error) {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return RoleTemplate{}, err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return RoleTemplate{}, err
@@ -641,6 +653,9 @@ func (c *CachedGrantStore) GetRoleTemplate(ctx context.Context, tenantID, target
 }
 
 func (c *CachedGrantStore) ListRoleTemplates(ctx context.Context, tenantID, targetScopeKind string) ([]RoleTemplate, error) {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return nil, err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return nil, err
@@ -649,6 +664,9 @@ func (c *CachedGrantStore) ListRoleTemplates(ctx context.Context, tenantID, targ
 }
 
 func (c *CachedGrantStore) SetTemplateGrant(ctx context.Context, g RoleTemplateGrant) error {
+	if err := CheckTemplateAccess(ctx, g.TenantID, true); err != nil {
+		return err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return err
@@ -661,6 +679,9 @@ func (c *CachedGrantStore) SetTemplateGrant(ctx context.Context, g RoleTemplateG
 }
 
 func (c *CachedGrantStore) ListTemplateGrants(ctx context.Context, tenantID, targetScopeKind, roleID string) ([]RoleTemplateGrant, error) {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return nil, err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return nil, err
@@ -669,11 +690,14 @@ func (c *CachedGrantStore) ListTemplateGrants(ctx context.Context, tenantID, tar
 }
 
 func (c *CachedGrantStore) SnapshotTemplateRules(ctx context.Context, tenantID, targetScopeKind string, roleIDs []string, permission string) (map[string]Decision, error) {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return nil, err
+	}
 	ts, err := c.innerTemplateStore()
 	if err != nil {
 		return nil, err
 	}
-	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || permission == "" {
+	if ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || permission == "" {
 		return nil, ErrInvalid
 	}
 	if len(roleIDs) == 0 {

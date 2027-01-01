@@ -1,6 +1,7 @@
 package externalcred
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,12 +29,28 @@ import (
 
 const maxTokenResponseBytes = 64 * 1024
 
+// OAuthRevision identifies a connection incarnation, configuration and
+// principal revocation boundary. Generations survive deletion and recreation.
+type OAuthRevision struct {
+	ConnectionVersion    int64 `json:"v"`
+	ConnectionGeneration int64 `json:"c"`
+	PrincipalGeneration  int64 `json:"p"`
+}
+
+// OAuthFlowStore is required for PKCE. The final conditional write must
+// serialize with connection changes and principal revocation across replicas.
+type OAuthFlowStore interface {
+	OAuthRevision(ctx context.Context, tenantID, connectionID string, principal scope.PrincipalRef) (OAuthRevision, error)
+	BindOAuthToken(ctx context.Context, token PrincipalToken, expected OAuthRevision) (PrincipalToken, error)
+}
+
 // OAuthStatePayload carries the HMAC-signed PKCE state bound to one tenant,
 // connection, and principal. It deliberately omits secrets and id_token.
 type OAuthStatePayload struct {
 	TenantID     string             `json:"t"`
 	ConnectionID string             `json:"c"`
 	Principal    scope.PrincipalRef `json:"p"`
+	Revision     OAuthRevision      `json:"r"`
 	// Deprecated: verifiers live only in the server-side OAuthStateStore.
 	Verifier    string `json:"-"`
 	Nonce       string `json:"n"`
@@ -137,7 +155,7 @@ func VerifyOAuthState(key [32]byte, clk clock.Clock, state string) (OAuthStatePa
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return OAuthStatePayload{}, ErrOAuthState
 	}
-	if !validID(p.TenantID) || !validID(p.ConnectionID) || !validPrincipal(p.Principal) || p.Nonce == "" || p.ExpiresUnix <= 0 {
+	if !validID(p.TenantID) || !validID(p.ConnectionID) || !validPrincipal(p.Principal) || p.Nonce == "" || p.ExpiresUnix <= 0 || p.Revision.ConnectionVersion <= 0 {
 		return OAuthStatePayload{}, ErrOAuthState
 	}
 	if !clock.Effective(clk).Now().UTC().Before(time.Unix(p.ExpiresUnix, 0).UTC()) {
@@ -221,10 +239,11 @@ func parseTokenResponse(contentType string, body []byte, now time.Time) (Exchang
 		refreshToken string
 		tokenType    string
 		scopeStr     string
-		expiresIn    int64
+		expiresIn    *int64
 	)
+	body = bytes.TrimSpace(body)
 	ct := strings.ToLower(contentType)
-	if strings.Contains(ct, "application/x-www-form-urlencoded") || (len(body) > 0 && body[0] != '{') {
+	if strings.Contains(ct, "application/x-www-form-urlencoded") || (!strings.Contains(ct, "json") && len(body) > 0 && body[0] != '{') {
 		vals, err := url.ParseQuery(strings.TrimSpace(string(body)))
 		if err != nil {
 			return ExchangedToken{}, fmt.Errorf("%w: malformed form token response", ErrRefreshFail)
@@ -236,20 +255,21 @@ func parseTokenResponse(contentType string, body []byte, now time.Time) (Exchang
 		refreshToken = vals.Get("refresh_token")
 		tokenType = vals.Get("token_type")
 		scopeStr = vals.Get("scope")
-		if raw := vals.Get("expires_in"); raw != "" {
-			n, perr := strconv.ParseInt(raw, 10, 64)
-			if perr == nil && n > 0 {
-				expiresIn = n
+		if vals.Has("expires_in") {
+			n, err := strconv.ParseInt(vals.Get("expires_in"), 10, 64)
+			if err != nil || len(vals["expires_in"]) != 1 {
+				return ExchangedToken{}, fmt.Errorf("%w: invalid expires_in", ErrRefreshFail)
 			}
+			expiresIn = &n
 		}
 	} else {
 		var parsed struct {
-			Error        string `json:"error"`
-			AccessToken  string `json:"access_token"`
-			RefreshToken string `json:"refresh_token"`
-			TokenType    string `json:"token_type"`
-			Scope        string `json:"scope"`
-			ExpiresIn    int64  `json:"expires_in"`
+			Error        string          `json:"error"`
+			AccessToken  string          `json:"access_token"`
+			RefreshToken string          `json:"refresh_token"`
+			TokenType    string          `json:"token_type"`
+			Scope        string          `json:"scope"`
+			ExpiresIn    json.RawMessage `json:"expires_in"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			return ExchangedToken{}, fmt.Errorf("%w: malformed json token response", ErrRefreshFail)
@@ -261,7 +281,13 @@ func parseTokenResponse(contentType string, body []byte, now time.Time) (Exchang
 		refreshToken = parsed.RefreshToken
 		tokenType = parsed.TokenType
 		scopeStr = parsed.Scope
-		expiresIn = parsed.ExpiresIn
+		if parsed.ExpiresIn != nil {
+			n, err := strconv.ParseInt(string(parsed.ExpiresIn), 10, 64)
+			if err != nil {
+				return ExchangedToken{}, fmt.Errorf("%w: invalid expires_in", ErrRefreshFail)
+			}
+			expiresIn = &n
+		}
 	}
 	if strings.TrimSpace(accessToken) == "" {
 		return ExchangedToken{}, fmt.Errorf("%w: empty access_token in response", ErrRefreshFail)
@@ -270,8 +296,11 @@ func parseTokenResponse(contentType string, body []byte, now time.Time) (Exchang
 		tokenType = "Bearer"
 	}
 	var exp *time.Time
-	if expiresIn > 0 {
-		t := now.UTC().Add(time.Duration(expiresIn) * time.Second)
+	if expiresIn != nil {
+		if *expiresIn <= 0 || *expiresIn > math.MaxInt64/int64(time.Second) {
+			return ExchangedToken{}, fmt.Errorf("%w: invalid expires_in", ErrRefreshFail)
+		}
+		t := now.UTC().Add(time.Duration(*expiresIn) * time.Second)
 		exp = &t
 	}
 	out := ExchangedToken{

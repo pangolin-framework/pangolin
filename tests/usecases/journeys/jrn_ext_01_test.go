@@ -98,7 +98,7 @@ func TestJRN_EXT_01_DroneStyleDynamicGitAuthorization(t *testing.T) {
 	t1 := scope.ScopeRef{TenantID: "acme", Kind: "tenant", ID: "acme"}
 	repo := scope.ScopeRef{TenantID: "acme", Kind: "git.repo", ID: "repo-42"}
 
-	// Real SQLite database with both 4980001 (role templates) and 4980002 (externalcred).
+	// Real SQLite database with both 4980001 (role templates) and 4980002–4980003 (externalcred).
 	res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "drone.db"), MaxOpen: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestJRN_EXT_01_DroneStyleDynamicGitAuthorization(t *testing.T) {
 	mrun, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
 		"permissions":  policydb.MigrationsFor(d.Engine),
 		"externalcred": ecdb.MigrationsFor(d.Engine),
-	}), 4980001, 5000000)
+	}), 4980003, 5000000)
 	if err != nil {
 		t.Fatal(err)
 	}

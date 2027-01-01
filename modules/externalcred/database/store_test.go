@@ -34,7 +34,7 @@ func TestSQLiteExternalCredStoreAndUOW(t *testing.T) {
 	d := res.Dialect()
 	mrun, err := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{
 		"externalcred": ecdb.MigrationsFor(d.Engine),
-	}), 4980002, 5000000)
+	}), 4980003, 5000000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,14 +268,56 @@ func TestSQLiteExternalCredStoreAndUOW(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("OAuthRevisionBoundaries", func(t *testing.T) {
+		if _, err := store.OAuthRevision(nil, "t1", "gitea", alice); !errors.Is(err, externalcred.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if _, err := store.OAuthRevision(tctx, "t2", "gitea", alice); !errors.Is(err, scope.ErrDenied) {
+			t.Fatal(err)
+		}
+		if _, err := store.OAuthRevision(ctx, "t1", "missing", alice); !errors.Is(err, externalcred.ErrNotFound) {
+			t.Fatal(err)
+		}
+		rev, err := store.OAuthRevision(ctx, "t1", "gitea", alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Within(tctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+			_, err := store.BindOAuthToken(tx, tok, rev)
+			return err
+		}); !errors.Is(err, externalcred.ErrInvalid) {
+			t.Fatalf("exchange in UOW: %v", err)
+		}
+		if err := store.RevokeAllPrincipalTokens(ctx, "t1", scope.PrincipalRef{Kind: "connection", ID: "gitea"}); !errors.Is(err, externalcred.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if err := store.RevokeAllPrincipalTokens(ctx, "t1", alice); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.BindOAuthToken(ctx, tok, rev); !errors.Is(err, externalcred.ErrOAuthState) {
+			t.Fatalf("stale bind: %v", err)
+		}
+		if got, err := store.GetPrincipalToken(ctx, "t1", "gitea", alice); err != nil || got.State != externalcred.TokenStateRevoked {
+			t.Fatalf("stale write changed state: %v %v", got.State, err)
+		}
+	})
 	// Delete a fresh connection with no tokens.
 	conn2 := conn
 	conn2.ConnectionID = "temp"
 	if _, err := store.CreateConnection(ctx, conn2); err != nil {
 		t.Fatal(err)
 	}
+	pending, err := store.OAuthRevision(ctx, "t1", "temp", alice)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.DeleteConnection(ctx, "t1", "temp"); err != nil {
 		t.Fatal(err)
+	}
+	pendingToken := tok
+	pendingToken.ConnectionID = "temp"
+	if _, err := store.BindOAuthToken(ctx, pendingToken, pending); !errors.Is(err, externalcred.ErrNotFound) {
+		t.Fatalf("deleted connection: %v", err)
 	}
 	// Missing token returns ErrNotFound.
 	if _, err := store.GetPrincipalToken(ctx, "t1", "gitea", scope.PrincipalRef{Kind: "user", ID: "ghost"}); !errors.Is(err, externalcred.ErrNotFound) {

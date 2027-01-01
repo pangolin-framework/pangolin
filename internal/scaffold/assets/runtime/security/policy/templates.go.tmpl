@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
 // RoleTemplate defines a reusable role shared across every scope instance of
@@ -49,6 +51,18 @@ type RoleTemplateStore interface {
 	// roleIDs, permission), merging tenant template overrides over system defaults
 	// (tenant_id = "") per roleID.
 	SnapshotTemplateRules(ctx context.Context, tenantID, targetScopeKind string, roleIDs []string, permission string) (map[string]Decision, error)
+}
+
+// CheckTemplateAccess enforces the trusted tenant on direct store calls.
+// Bound callers can read system defaults but cannot modify them.
+func CheckTemplateAccess(ctx context.Context, tenantID string, write bool) error {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != tenantID && (tenantID != "" || write) {
+		return scope.ErrDenied
+	}
+	return ctx.Err()
 }
 
 // ValidateTemplateTenant checks that tenantID is either "" (system default) or
@@ -117,10 +131,7 @@ type templateGrantKey struct {
 }
 
 func (m *MemoryGrantStore) CreateRoleTemplate(ctx context.Context, tpl RoleTemplate) (RoleTemplate, error) {
-	if ctx == nil {
-		return RoleTemplate{}, ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tpl.TenantID, true); err != nil {
 		return RoleTemplate{}, err
 	}
 	if err := ValidateRoleTemplate(tpl); err != nil {
@@ -149,11 +160,11 @@ func (m *MemoryGrantStore) CreateRoleTemplate(ctx context.Context, tpl RoleTempl
 }
 
 func (m *MemoryGrantStore) UpdateRoleTemplate(ctx context.Context, tpl RoleTemplate, expectedVersion int64) (RoleTemplate, error) {
-	if ctx == nil || expectedVersion <= 0 {
-		return RoleTemplate{}, ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tpl.TenantID, true); err != nil {
 		return RoleTemplate{}, err
+	}
+	if expectedVersion <= 0 {
+		return RoleTemplate{}, ErrInvalid
 	}
 	if err := ValidateRoleTemplate(tpl); err != nil {
 		return RoleTemplate{}, err
@@ -189,11 +200,11 @@ func (m *MemoryGrantStore) UpdateRoleTemplate(ctx context.Context, tpl RoleTempl
 }
 
 func (m *MemoryGrantStore) DeleteRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) error {
-	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
-		return ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tenantID, true); err != nil {
 		return err
+	}
+	if ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
+		return ErrInvalid
 	}
 	roleID = strings.TrimSpace(roleID)
 	m.mu.Lock()
@@ -216,11 +227,11 @@ func (m *MemoryGrantStore) DeleteRoleTemplate(ctx context.Context, tenantID, tar
 }
 
 func (m *MemoryGrantStore) GetRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) (RoleTemplate, error) {
-	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
-		return RoleTemplate{}, ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
 		return RoleTemplate{}, err
+	}
+	if ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
+		return RoleTemplate{}, ErrInvalid
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -232,11 +243,11 @@ func (m *MemoryGrantStore) GetRoleTemplate(ctx context.Context, tenantID, target
 }
 
 func (m *MemoryGrantStore) ListRoleTemplates(ctx context.Context, tenantID, targetScopeKind string) ([]RoleTemplate, error) {
-	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil {
-		return nil, ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
 		return nil, err
+	}
+	if ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil {
+		return nil, ErrInvalid
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -256,10 +267,7 @@ func (m *MemoryGrantStore) ListRoleTemplates(ctx context.Context, tenantID, targ
 }
 
 func (m *MemoryGrantStore) SetTemplateGrant(ctx context.Context, g RoleTemplateGrant) error {
-	if ctx == nil {
-		return ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, g.TenantID, true); err != nil {
 		return err
 	}
 	if err := ValidateRoleTemplateGrant(g); err != nil {
@@ -284,11 +292,11 @@ func (m *MemoryGrantStore) SetTemplateGrant(ctx context.Context, g RoleTemplateG
 }
 
 func (m *MemoryGrantStore) ListTemplateGrants(ctx context.Context, tenantID, targetScopeKind, roleID string) ([]RoleTemplateGrant, error) {
-	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil {
-		return nil, ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
 		return nil, err
+	}
+	if ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil {
+		return nil, ErrInvalid
 	}
 	roleID = strings.TrimSpace(roleID)
 	m.mu.RLock()
@@ -313,11 +321,11 @@ func (m *MemoryGrantStore) ListTemplateGrants(ctx context.Context, tenantID, tar
 }
 
 func (m *MemoryGrantStore) SnapshotTemplateRules(ctx context.Context, tenantID, targetScopeKind string, roleIDs []string, permission string) (map[string]Decision, error) {
-	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(permission) == "" {
-		return nil, ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
+	if err := CheckTemplateAccess(ctx, tenantID, false); err != nil {
 		return nil, err
+	}
+	if ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(permission) == "" {
+		return nil, ErrInvalid
 	}
 	if len(roleIDs) == 0 {
 		return nil, nil

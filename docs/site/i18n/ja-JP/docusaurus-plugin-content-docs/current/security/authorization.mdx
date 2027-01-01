@@ -44,7 +44,7 @@ UnitOfWork / application.Runner / AuthorizedCommand
 | **本ページ（概要と認可モデル）** | 実行可能なクイックスタート、`policy.Allowed` の階層評価ルール、三大セキュリティ鉄則、`policy.Require`・`AuthorizedCommand`・`Runner`（`AuthzTiming`）・`policy.Host` | ユースケースやエントリーポイントに認可チェックを組み込むとき |
 | **[権限定義・ロール・4 層 Grant・多由来同期](permissions/definitions-and-grants.md)** | `DefinitionProvider`・`Registry`・`archguard` 静的検査・4 層 `Grant`・`scope.Registry` 接続・カスタムロールライフサイクル・`Origin` 別ロール同期 | モジュール権限の宣言、RBAC/ABAC 設計、OIDC/SCIM ロール同期の実装時 |
 | **[3DB 永続化・FORCE RLS・管理 HTTP API](permissions/storage-and-http.md)** | `security/policy/database`（PostgreSQL / MySQL 8.4 / SQLite）・4 マイグレーション・UOW 外短トランザクション `FORCE RLS`・`policy.Manager`・管理用 10 ルート | 権限データの DB 永続化や管理 HTTP API のマウント時 |
-| **[動的・外部権限認可（Mode C）](dynamic-and-external-authorization.md)** | 4 段階ラダー・`security/scope/external`・`RoleTemplateStore`（`4980001`）・`modules/externalcred`（`4980002`）・`modules/decisions/policy` | Git / K8s / IAM 等の外部権威や CEL 動的ルールを連携するとき |
+| **[動的・外部権限認可（Mode C）](dynamic-and-external-authorization.md)** | 4 段階ラダー・`security/scope/external`・`RoleTemplateStore`（`4980001`）・`modules/externalcred`（`4980002`–`4980003`）・`modules/decisions/policy` | Git / K8s / IAM 等の外部権威や CEL 動的ルールを連携するとき |
 
 ---
 

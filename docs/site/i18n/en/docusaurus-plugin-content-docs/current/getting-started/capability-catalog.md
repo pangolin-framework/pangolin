@@ -108,7 +108,7 @@ This page is the single authoritative package selection guide for engineers and 
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | Optional | Yes (`database` subpackage, `4900001`–`4910003`) | RFC 10027 public-key OOB auth (replaces `deviceauth`) |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/accountimport` | Optional | No | Offline per-row atomic account & credential import |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | Optional | Yes (`4970005`) | RFC 7643/7644 provisioning (incl. `http` subpackage) |
-| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | Optional | Yes (`database` subpackage, `4980002`) | S256 PKCE OAuth2 without `id_token`, machine tokens & locked refresh |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | Optional | Yes (`database` subpackage, `4980002`–`4980003`) | S256 PKCE OAuth2 without `id_token`, machine tokens & locked refresh |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | Core | Yes (`database` subpackage) | Tenant resolution & single-tenant defaults |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | Core | No | Versioned `Envelope` |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | Core | No | In-process transactional events |

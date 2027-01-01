@@ -121,7 +121,7 @@ func TestControlPlaneRoutes(t *testing.T) {
 	}
 }
 func TestControlPlaneRejectsBeforeTransaction(t *testing.T) {
-	for _, tc := range []struct{ method, path, body, key string }{{"POST", "/organizations", `{"slug":"org","TenantID":"victim"}`, "key"}, {"POST", "/organizations", `{`, "key"}, {"POST", "/organizations", `{"slug":"org"}`, ""}, {"POST", "/organizations", `{}`, "key"}, {"PUT", "/organizations/org/memberships", `{}`, "key"}, {"GET", "/organizations?limit=0", "", ""}, {"GET", "/organizations?limit=101", "", ""}, {"GET", "/organizations?limit=1", "{}", ""}, {"POST", "/organizations", strings.Repeat("x", 513), "key"}} {
+	for _, tc := range []struct{ method, path, body, key string }{{"POST", "/organizations", `{"slug":"org","TenantID":"victim"}`, "key"}, {"POST", "/organizations", `{`, "key"}, {"POST", "/organizations", `{"slug":"org"}`, ""}, {"POST", "/organizations", `{}`, "key"}, {"PUT", "/organizations/org/memberships", `{}`, "key"}, {"GET", "/organizations?limit=1&cursor=%zz", "", ""}, {"GET", "/organizations?limit=2&limit=3", "", ""}, {"GET", "/organizations?limit=0", "", ""}, {"GET", "/organizations?limit=101", "", ""}, {"GET", "/organizations?limit=1", "{}", ""}, {"POST", "/organizations", strings.Repeat("x", 513), "key"}} {
 		o, m, r := fixture(t)
 		w := serve(t, o, tc.method, tc.path, tc.body, tc.key)
 		if w.Code < 400 || m.calls != 0 || r.begins != 0 {

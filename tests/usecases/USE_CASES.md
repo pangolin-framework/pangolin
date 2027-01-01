@@ -603,7 +603,7 @@
 | JRN-07 | **CLI／裝置客戶端**：裝置登入 → 簽章呼叫 API → 為 CI 建 API key → 觸發限流 → 撤銷 → 拒絕 | deviceauth、apikey、ratelimit、identity | S |
 | JRN-08 | **Per-tenant DB**：把 tenant 移到獨立 DB → 該 tenant 的 job 和 workflow 照常運作，其他 tenant 不受影響 | tenantdb、jobs、workflow | S P |
 | JRN-09 | **簽核流程**：workflow WaitForEvent 等待核准 → 依 tenant 語系與時區產生通知文字 → cron 提醒 job | workflow、i18n、jobs、settings | S |
-| JRN-EXT-01 | **Drone-CI 風格動態 Git 專案授權**：角色模板 (`4980001`) → `externalcred` PKCE 無 `id_token` 綁定 (`4980002`) → `RouteScopeResolver` + `scope/external` 單次預取進 ReadWrite UOW → 模板關閉即時 403 → 本地 `User Deny` 壓過 `git.admin` → Creator-bound API key 隨外部撤權失效 → Git 斷線 503 → `modules/decisions/policy` `RestrictOnly` 維護時段與 `Undetermined` fail-closed | policy、scope/external、externalcred、decisions/policy、identity、transport | S |
+| JRN-EXT-01 | **Drone-CI 風格動態 Git 專案授權**：角色模板 (`4980001`) → `externalcred` PKCE 無 `id_token` 綁定 (`4980002`–`4980003`) → `RouteScopeResolver` + `scope/external` 單次預取進 ReadWrite UOW → 模板關閉即時 403 → 本地 `User Deny` 壓過 `git.admin` → Creator-bound API key 隨外部撤權失效 → Git 斷線 503 → `modules/decisions/policy` `RestrictOnly` 維護時段與 `Undetermined` fail-closed | policy、scope/external、externalcred、decisions/policy、identity、transport | S |
 
 #### security/scope/external、policy 模板、externalcred、decisions/policy（EXT，ADR28）
 - UC-EXT-01 [P0][U] `RoleResolver` + `RoleTemplateStore` 動態角色轉細粒度權限與 `EffectivePermissions`（單次請求 1 次外部查詢）。
@@ -611,10 +611,10 @@
 - UC-EXT-03 [P0][U] `CustomAuthorizeEscapeHatch` 必填 `Reason`、啟動警告，且執行期仍遭 `CheckDelegation` 與 `Restrictions` 攔截。
 - UC-EXT-04 [P0][U] 外部 `5xx`／逾時回 `503 SCOPE_AUTHORITY_UNAVAILABLE`，過期 L2 快取絕不回退。
 - UC-EXT-05 [P0][U] 外部 `401`／`403`／`404` 統一收斂 `403 PERMISSION_DENIED`（防存在性探測）。
-- UC-EXT-06 [P0][U] `FreshnessWithinWindow` 防 ReadWrite UOW 雙打外部 API、`ForbidFetchInWriteTx` 擋死交易內遠端 HTTP。
+- UC-EXT-06 [P0][U] `FreshnessWithinWindow` 防 ReadWrite UOW 雙打外部 API、唯讀與可寫交易內禁止重新取得外部快照。
 - UC-EXT-07 [P0][I:S] `4980001` `RoleTemplateStore` 三層覆寫（實例 > 租戶模板 > 系統模板）與 `tenant` Scope `targetScopeKind` 校驗。
 - UC-EXT-08 [P0][U] Creator-bound API Key 隨外部撤權立即失效（經 `MembershipChecker`）。
-- UC-EXT-09 [P0][I:S] `4980002` `modules/externalcred` 加密 AAD 隔離、JSON 脫敏與 `RevokeAccountTokensHook`。
+- UC-EXT-09 [P0][I:S] `4980002`–`4980003` `modules/externalcred` 加密 AAD 隔離、JSON 脫敏與 `RevokeAccountTokensHook`。
 - UC-EXT-10 [P0][U] 16 goroutine 併發 `AcquireAccessToken` 旋轉式 refresh 僅換發 1 次且全員成功。
 - UC-EXT-11 [P0][U] `modules/decisions/policy` `RestrictOnly` 抑制 allow 且 `Undetermined` fail-closed。
 - UC-EXT-12 [P0][U] `archguard.CheckAuthzDesign` 非阻斷輸出 `[ADVISORY]`，不進入 blocking Violation。

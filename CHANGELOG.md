@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Apply external credential migrations through `4980003` before upgrading all replicas together. Restart outstanding PKCE flows. Custom stores supporting PKCE must implement `OAuthFlowStore`. Account revocation and connection changes invalidate earlier callbacks, including exchanges already in progress.
+- Check the local catalog before using cached authority. Active units of work require a verified snapshot even when the deprecated `ForbidFetchInWriteTx` is false. Keep static precedence for unrelated scope kinds and enforce the bound tenant on template stores.
+- Reject malformed and duplicate paging parameters, round-trip long file cursors and handle large offsets safely. OpenAPI now reflects nil byte slices and quoted JSON scalars.
+
 - Enforce system and tenant denials in dynamic grants and require restriction checks for custom authorization. External providers abstain on unrelated kinds. Only live fetches populate the admission memo.
 - Keep PKCE verifiers server-side and consume each nonce once. Share `Config.StateStore` and `StateSigningKey` across replicas. Restart pending flows on upgrade. Reject token exchanges in UOWs, cross-tenant credential access, and SQL fallback from closed units.
 - Reject ambiguous keys within one case-insensitive source and malformed queries. Validate schemas before publishing routes, reject recursive containers and describe byte slices as base64 strings.

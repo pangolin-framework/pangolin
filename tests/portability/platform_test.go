@@ -255,7 +255,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if dialect.Engine == dbport.EnginePostgres {
 		mods = append(mods, migration.ModuleMigrations{Module: "scopecatalog", DependsOn: []string{"scope"}, Directory: "scopecatalog"})
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4980002, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4980003, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -3384,6 +3384,12 @@ func testExternalAuthzPortability(
 			t.Fatalf("[%s] SetTemplateGrant(system %s): %v", h.Name, perm, err)
 		}
 	}
+	if _, err := polStore.GetRoleTemplate(aliceCtx, tenantID+"-other", "git.repo", "git.writer"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("foreign template read: %v", err)
+	}
+	if err := polStore.SetTemplateGrant(aliceCtx, policy.RoleTemplateGrant{TenantID: tenantID + "-other", TargetScopeKind: "git.repo", RoleID: "git.writer", Permission: "ci.repo.read", Decision: policy.Allow}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("foreign grant: %v", err)
+	}
 	tenantTpl, err := polStore.CreateRoleTemplate(aliceCtx, policy.RoleTemplate{
 		TenantID: tenantID, TargetScopeKind: "git.repo", ID: "git.writer", Name: "Tenant Git Writer",
 	})
@@ -3452,7 +3458,7 @@ func testExternalAuthzPortability(
 		t.Fatalf("[%s] ListTemplateGrants after delete = (%+v, %v)", h.Name, gs, err)
 	}
 
-	// Part B: 4980002 modules/externalcred/database + externalcred.Service.
+	// Part B: 4980002–4980003 modules/externalcred/database + externalcred.Service.
 	ecStore, err := ecdb.NewStore(h.AuthorityDB, dialect)
 	if err != nil {
 		t.Fatalf("[%s] ecdb.NewStore: %v", h.Name, err)
@@ -3497,6 +3503,45 @@ func testExternalAuthzPortability(
 	if err := ecStore.DeleteConnection(ended, tenantID, "gitea-port"); !errors.Is(err, uow.ErrClosed) {
 		t.Errorf("expired context: %v", err)
 	}
+	// A pending first grant has no token row. Revocation must still survive
+	// commit, and rollback must not invalidate the next grant.
+	revision := func() externalcred.OAuthRevision {
+		rev, err := ecStore.OAuthRevision(aliceCtx, tenantID, "gitea-port", alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	pending := revision()
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		return ecStore.RevokeAllPrincipalTokens(tx, tenantID, alice)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grant := externalcred.PrincipalToken{TenantID: tenantID, ConnectionID: "gitea-port", Principal: alice, AccessTokenEnc: "pgk1:fixture"}
+	if _, err := ecStore.BindOAuthToken(aliceCtx, grant, pending); !errors.Is(err, externalcred.ErrOAuthState) {
+		t.Fatalf("post-revoke bind: %v", err)
+	}
+	current := revision()
+	rollback := errors.New("abort revocation")
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		if err := ecStore.RevokeAllPrincipalTokens(tx, tenantID, alice); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) || current != revision() {
+		t.Fatalf("rollback: %v", err)
+	}
+	if err := ecStore.DeleteConnection(aliceCtx, tenantID, "gitea-port"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ecStore.CreateConnection(aliceCtx, createdConn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ecStore.BindOAuthToken(aliceCtx, grant, current); !errors.Is(err, externalcred.ErrOAuthState) {
+		t.Fatalf("recreated connection bind: %v", err)
+	}
+	beforeUpdate := revision()
 	fetchedConn, err := ecStore.GetConnection(aliceCtx, tenantID, "gitea-port")
 	if err != nil || fetchedConn.ClientSecretEnc == "" || strings.Contains(fetchedConn.ClientSecretEnc, "port-client-secret") {
 		t.Fatalf("[%s] GetConnection encryption check failed: %+v err=%v", h.Name, fetchedConn, err)
@@ -3510,6 +3555,17 @@ func testExternalAuthzPortability(
 	updatedConn, err := ecSvc.UpdateConnection(aliceCtx, updIn, 1)
 	if err != nil || updatedConn.Version != 2 {
 		t.Fatalf("[%s] UpdateConnection = (%+v, %v)", h.Name, updatedConn, err)
+	}
+	if _, err := ecStore.BindOAuthToken(aliceCtx, grant, beforeUpdate); !errors.Is(err, externalcred.ErrOAuthState) {
+		t.Fatalf("changed connection bind: %v", err)
+	}
+	grant.Principal = scope.PrincipalRef{Kind: "user", ID: "fresh-grant"}
+	rev, err := ecStore.OAuthRevision(aliceCtx, tenantID, grant.ConnectionID, grant.Principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ecStore.BindOAuthToken(aliceCtx, grant, rev); err != nil {
+		t.Fatalf("fresh bind: %v", err)
 	}
 	exp := now.Add(time.Hour)
 	if _, err := ecSvc.BindToken(aliceCtx, externalcred.BindTokenInput{

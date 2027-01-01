@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/organization"
@@ -113,11 +112,11 @@ func NewHandler(o Options) (http.Handler, error) {
 						if len(bytes.TrimSpace(raw)) != 0 {
 							return nil, scope.ErrInvalid
 						}
-						limit, e := strconv.Atoi(r.URL.Query().Get("limit"))
-						if e != nil || limit < 1 || limit > 100 {
+						page, e := transport.ParsePageRequestRaw(r)
+						if e != nil || page.Limit < 1 || page.Limit > 100 || page.Offset != 0 || len(page.Sorts) != 0 {
 							return nil, scope.ErrInvalid
 						}
-						return contracts.PageRequest{Limit: limit, Cursor: r.URL.Query().Get("cursor")}, nil
+						return contracts.PageRequest{Limit: page.Limit, Cursor: page.Cursor}, nil
 					}
 					if key == "" || len(key) > 128 {
 						return nil, scope.ErrInvalid

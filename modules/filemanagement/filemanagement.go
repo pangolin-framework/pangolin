@@ -174,6 +174,10 @@ type Store interface {
 	RestoreBatch(ctx context.Context, batchAt time.Time, now time.Time) (int64, error)
 }
 
+// A 255-byte name can expand sixfold in JSON before base64 encoding.
+// Reserve space for the entry ID, binding and envelope as well.
+const childrenCursorLimit = 4096
+
 // EntryCursor identifies the last directory child returned in
 // (kind DESC, normalized_name ASC, id ASC) order.
 type EntryCursor struct {
@@ -626,9 +630,10 @@ func (s *Service) ListVisibleChildrenPage(ctx context.Context, parentID string, 
 	}
 	parentID = strings.TrimSpace(parentID)
 	norm, err := (paging.Config{
-		DefaultLimit: paging.DefaultLimit,
-		MaxLimit:     500,
-		MaxOffset:    paging.DefaultMaxOffset,
+		MaxCursorLength: childrenCursorLimit,
+		DefaultLimit:    paging.DefaultLimit,
+		MaxLimit:        500,
+		MaxOffset:       paging.DefaultMaxOffset,
 	}).Normalize(req)
 	if err != nil {
 		return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
@@ -642,7 +647,7 @@ func (s *Service) ListVisibleChildrenPage(ctx context.Context, parentID string, 
 		Digest()
 	var after *EntryCursor
 	if norm.UsingCursor() {
-		cur, err := paging.DecodeCursor[EntryCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		cur, err := paging.DecodeCursor[EntryCursor](norm.Cursor, binding, nil, childrenCursorLimit)
 		if err != nil {
 			return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 		}

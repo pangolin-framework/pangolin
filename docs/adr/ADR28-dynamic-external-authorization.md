@@ -23,10 +23,10 @@ panGOlin 既有授權架構以封閉四層 `ProviderKind`（`user` / `role` / `t
    - 覆寫優先序固定為 `單一實例 permission_grants > 租戶 role_template_grants > 系統 role_template_grants (tenant_id='')`，跨角色 `Deny` 優先。
    - `Manager` 寫入模板 Grant 時強制於 Tenant 控制面並以 `targetScopeKind` 驗證 `AllowedScopeKinds`；`CachedGrantStore` 以 `tplver` / `systplver` 做 O(1) epoch 失效（動態角色絕不進 `prver` 快取）。
 3. **新增 Mode C `security/scope/external`（零 DB 交易強制耦合）**：
-   - UOW 前預取外部快照並 HMAC-SHA256 簽入 `AuthorityRevision`；UOW 內實作 `RoleResolver` 與 `BatchRuleEvaluator` 僅驗簽讀快照（0 網路 I/O），並以 `ForbidFetchInWriteTx`（預設 `true`）阻斷寫交易內同步遠端 HTTP。
+   - UOW 前預取外部快照並 HMAC-SHA256 簽入 `AuthorityRevision`；UOW 內實作 `RoleResolver` 與 `BatchRuleEvaluator` 僅驗簽讀快照（0 網路 I/O），唯讀與可寫 UOW 缺少有效快照時一律拒絕重新取得。`ForbidFetchInWriteTx` 僅保留來源相容性。
    - 預設 `FreshnessWithinWindow`（`2s`，限同請求 Memo 內複用）避免 `ReadWrite` UOW 雙打外部 API；提供 `FreshnessAlwaysLiveOnWrite`；L2 可選快取採 `MaxStale = 0` fail-closed；`singleflight` 採 leader-cancel 隔離。
    - 最後退路 `CustomAuthorizeEscapeHatch` 必填 `Reason`、啟動記錄 `slog.Warn`，且執行期強制先過 `identity.CheckDelegation` 與 `RestrictionChecker`。
-4. **新增純 stdlib `modules/externalcred`（遷移 `4980002_externalcred.sql`）與 `keyring.PurposeExternalCred`**：
+4. **新增純 stdlib `modules/externalcred`（遷移 `4980002_externalcred.sql`、`4980003_oauth_generations.sql`）與 `keyring.PurposeExternalCred`**：
    - 獨立處理非 OIDC OAuth2 PKCE 與機器憑證，走 `platform/httpclient` SSRF 防護與 `keyring.EnvelopeEncryptor` AAD 加密；併發換發採 `singleflight` + `platform/lock` 雙重序列化；提供 `RevokeAccountTokensHook()` 銜接 `identity.Config.OnAccountDeleted`。
 5. **新增橋接子套件 `modules/decisions/policy`（嚴守 `V012_MODULE_ISOLATION`）**：
    - 單向依賴 `modules/decisions` 與 `security/policy`；`Undetermined` 一律 fail-closed 回傳錯誤；支援 `RestrictOnly: true`。
@@ -42,5 +42,9 @@ panGOlin 既有授權架構以封閉四層 `ProviderKind`（`user` / `role` / `t
 ## 後果
 
 - 根 `go.mod` 維持零新增第三方依賴、100% 零 CGO。
-- 歷史遷移零修改；新增 `4980001` 與 `4980002` 支援 PostgreSQL（`FORCE RLS` + `app_only`）、MySQL 8.4 與 SQLite。
+- 歷史遷移零修改；新增 `4980001` 至 `4980003` 支援 PostgreSQL（`FORCE RLS` + `app_only`）、MySQL 8.4 與 SQLite。
 - `security/policy` 既有 `GrantStore` 實作 100% 原始碼相容；所有既有 `104 / 602` 鎖定測試契約不受影響。
+
+## OAuth 回呼與撤銷的一致性
+
+`OAuthFlowStore` 在授權開始時讀取設定版本、連線刪除次數與主體撤銷次數，將其簽入 state。兌碼前比對版本，兌碼後由同一筆交易鎖定主體版本、鎖定連線並再次比對，才允許寫入。外部請求在交易外完成。即使沒有已綁定 Token，撤銷仍須留下紀錄。連線刪除後保留版本，避免重建同一 ID 時舊 state 再度有效。多副本需共用這些紀錄與一次性 verifier 儲存區。
