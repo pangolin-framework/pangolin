@@ -13,7 +13,7 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 
 | 需求情境 | 推薦方案 | 關鍵考量 |
 |---|---|---|
-| 跨 PostgreSQL / MySQL / SQLite 三庫零外部依賴、框架模組標準 | `github.com/pangolin-framework/pangolin/persistence/database`（`EntityMeta[T]`、`CurrentWithScope`） | 原生配合 UOW、`datafilter` 與 `dialect` 佔位符 |
+| 跨 PostgreSQL / MySQL / SQLite 三庫零外部依賴、框架模組標準 | `github.com/pangolin-framework/pangolin/persistence/database`（`EntityMeta[T]`、`CurrentWithScope`、`After` keyset 分頁） | 原生配合 UOW、`datafilter` 與 `dialect` 佔位符 |
 | 強型別 SQL QueryMod 與複雜 JOIN 查詢 | `github.com/pangolin-framework/pangolin/persistence/bob` | 獨立 Go 子模組（另行 `go get`），提供 `ContextualMods` |
 | Ent Schema 驅動專案 | `github.com/pangolin-framework/pangolin/persistence/ent` | 獨立 Go 子模組，需搭配 `uow` 邊界 |
 | 需要 SQLite / PG / MySQL 可攜遷移與 PG RLS 雙態控制 | `github.com/pangolin-framework/pangolin/persistence/migration` | 支援 `WithPostgresRLS(false)` 與 `reconcile-rls` |
@@ -33,7 +33,7 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 
 | 互動型態 | 推薦方案 | 說明 |
 |---|---|---|
-| 純 JSON API 與多版本契約 | `github.com/pangolin-framework/pangolin/transport/http`（`Endpoints`、`NewVersionedRouterWithConfig`） | 支援 `Path`/`Query`/`Header` 單選與三合一、OpenAPI 3.1 去重 |
+| 純 JSON API 與多版本契約 | `github.com/pangolin-framework/pangolin/transport/http`（`Endpoints`、`TypedQueryEndpoint`、`DecodeQuery`、`NewVersionedRouterWithConfig`） | 支援 `Path`/`Query`/`Header` 單選與三合一、自動編譯 OpenAPI 3.1 DTO Schema |
 | 內嵌 SPA 前端與跨來源控管 | `transport/http`（`NewSPAHandler`、`NewCORSMiddleware`） | Fail-closed Origin 白名單、禁止 `*` 併用 `AllowCredentials` |
 | 伺服器渲染 HTML 與表單防偽 | `transport/http/mvc`、`transport/http/pages`、`transport/http/views`、`NewCSRFProtector` | 綁定 Session ID 與 `security/keyring` HMAC |
 | 單向即時串流 vs 雙向 Hub | `SSEEndpoint` vs `github.com/pangolin-framework/pangolin/modules/realtime` | SSE 無需外部 Broker；SignalR 雙向推播搭配 NATS JetStream |
@@ -77,6 +77,7 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/vfs` | 核心內建 | 否 | 模組資源疊層 |
 | **Domain / App** | `github.com/pangolin-framework/pangolin/domain` | 核心內建 | 否 | 純標準庫 Mixin |
 | **Domain / App** | `github.com/pangolin-framework/pangolin/application` | 核心內建 | 否 | `Runner` 與交易政策 |
+| **Domain / App** | `github.com/pangolin-framework/pangolin/application/paging` | 核心內建 | 否 | 純標準庫分頁契約、綁定 Cursor 與顯式零反射 DTO 映射 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/uow` | 核心內建 | 否 | `Required`/`RequiresNew`、禁匿名寫入 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/database` | 核心內建 | 否 | 方言中立、`RLSMode` 雙態 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/datafilter` | 核心內建 | 否 | 強制 owner 與軟刪除條件 |

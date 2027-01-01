@@ -52,6 +52,8 @@ func TestArchitectureGuardrails(t *testing.T) {
 |---|---|---|
 | `LAYER_DOMAIN_PURITY` | 禁止 `domain/` 匯入 `database/sql`、`net/http`、DB driver 或 `persistence/`、`transport/` | 無（強制純淨） |
 | `LAYER_APPLICATION_BOUNDARY` | 禁止 `application/` 匯入具體 DB driver 或 `transport/http` | 無 |
+| `PAGING_CONTRACT_PURITY` | 限制 `application/paging` 僅依賴 Go 標準庫（禁止內部套件、第三方依賴、`database/sql`、`database/sql/driver` 與 `net/http`） | 無 |
+| `PERSISTENCE_NO_APPLICATION_IMPORT` | 禁止 `persistence/*` 反向匯入 `application` 或 `application/paging` | 無 |
 | `LAYER_NO_EXAMPLES_IMPORT` | 禁止 production 套件反向匯入 `examples/` | 無 |
 | `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | 禁止業務套件直接呼叫 `sql.Open`、`pgxpool.New`、`pgx.Connect*`、`.Begin()`、`.BeginTx()`、`.Conn()`、`.Acquire()`、`.Pool()` 或在 UOW 外直接執行 `QueryRowContext`（`v0.8.0` 補齊） | `//archguard:allow-raw-sql reason=...` |
 | `DATAFILTER_SOFT_DELETE_ESCAPE` | 掃描對 `SoftDeleteTables` 的 Raw SQL `SELECT`/`UPDATE` 是否漏寫 `WHERE`/`ON` `deleted_at` 條件（已剔除 SQL 註解、防堵 `SELECT deleted_at` 偽裝，並於 `v0.8.0` 補堵 `WHERE ... OR` 恆真繞過與未過濾的 `UNION` 分支） | `//archguard:allow-soft-delete-escape reason=...` |
@@ -100,7 +102,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`：禁止業務套件直接呼叫 `http.ListenAndServe*`、`http.DefaultServeMux`、`http.Handle*`。
 - `GOMOD_NO_COMPETING_STACK`：阻擋私引平行 ORM / Router / Config（可於 `pangolin.json` 顯式列例外）。
 - `DIRECTIVE_BUDGET_LOCK`：預設 `EnforceZeroEscapeBudget: true`（未核准之 `//archguard:allow-*` 配額為 `0`）。
-- `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`：攔截 `IsAdmin` / `HasRole` 與角色字串比對，要求所有 `transport/*Endpoint` 顯式傳入 `WithPermission` 或 `WithPublicEntry`。
+- `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`：攔截 `IsAdmin` / `HasRole` 與角色字串比對，要求所有 `transport/*Endpoint`（含 `CommandEndpoint`、`QueryEndpoint`、`TypedQueryEndpoint`、HTML、SSE 與串流端點）顯式傳入 `WithPermission`、`WithPublicEntry` 或 `WithEntry`。
 - `CheckArchguardTestIntegrity`：若專案根目錄 `archguard_test.go` 被刪除、加上 `//go:build ignore`、呼叫 `t.Skip*` 或關閉必要旗標，立即回報 `ARCHGUARD_TAMPERED`。
 
 :::tip[非阻斷授權設計建議（`CheckAuthzDesign`）]

@@ -108,3 +108,11 @@ func buildCountBooksSQL(ctx context.Context, dialect database.Dialect, status st
 - **`BuildInsert(dialect, cols, vals)`** / **`BuildInsertIgnore(dialect, cols, vals)`**：通常挿入および 3 エンジン対応の冪等挿入（`ON CONFLICT DO NOTHING` / `INSERT IGNORE` / `INSERT OR IGNORE`）を生成します。
 - **`BuildOptimisticUpdate(ctx, dialect, sets, whereFn, expectedVersion)`**：`domain.VersionedEntity` に対して `expectedVersion <= 0` を拒否（`domain.ErrInvalidVersion`）し、`WHERE version = ?` と `version = version + 1` を自動付与します。
 - **`BuildSoftDelete(ctx, dialect, whereFn, deletedAt, deletedBy)`**：未削除の行のみを対象に UTC の `deleted_at` / `deleted_by` を書き込みます。
+
+---
+
+## 4. 上限付き Offset と Keyset Cursor ページング
+
+- `QuerySpec` と `EntityMeta[T]` は既定上限 `DefaultMaxOffset = 10000`（`MaxOffset` で調整可）を強制します。深いページでは `WhereBuilder.KeysetAfter(bounds...)` または `EntitySelect.After(bounds...)` による辞書順 Keyset を利用してください。
+- `KeysetAfter` は `Offset > 0` と排他で、先頭 `OrderBy` 接頭辞および `AllowedSorts` の検証を受けます。`time.Time` 値は `TimestampParam` で 3 DB 共通の順序へ自動変換されます。
+- 契約全体・Cursor リプレイ防止・ゼロリフレクション DTO 変換・`TypedQueryEndpoint` の詳細は [統一ページング契約・Keyset SQL・型付き Query DTO](paging-and-dto.md) を参照してください。

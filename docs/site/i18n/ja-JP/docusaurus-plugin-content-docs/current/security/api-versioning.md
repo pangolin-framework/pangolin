@@ -178,3 +178,9 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 - 複数指定が競合した場合は `400 AMBIGUOUS_API_VERSION`、未対応バージョンは `400 UNSUPPORTED_API_VERSION` と `API-Supported-Versions` を返します（`Path` 単独は `404` 維持）。
 - `UnspecifiedPolicy` で `UnspecifiedReject`・`UnspecifiedAssumeVersion`・`UnspecifiedAssumeLatestActive` を選択できます。
 - `Header` 有効時は `Vary: <HeaderName>` を付与し、`OpenAPIDocuments` は `PrimaryLocation` 基準で重複排除します。
+
+---
+
+## 6. DTO OpenAPI 3.1 スキーマの自動コンパイル
+
+`VersionedRouter` に `CommandEndpoint`・`QueryEndpoint`・`TypedQueryEndpoint` を登録する際（または `RouteMeta.{RequestBody,QueryParams,ResponseBody}` を明示指定する際）、`internal/jsonschema.CompileOpenAPIType` がリクエストボディ・クエリ／パスパラメータ・レスポンスのスキーマを自動生成します（`map[string]any`・ルート slice/array・非公開匿名埋め込み構造体の昇格フィールドを許可し、channel・func・非文字列マップキー・再帰循環型は fail-closed で拒否）。詳細は [統一ページング契約・Keyset SQL・型付き Query DTO](../data/paging-and-dto.md) を参照してください。

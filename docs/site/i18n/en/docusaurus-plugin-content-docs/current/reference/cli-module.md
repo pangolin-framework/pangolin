@@ -170,8 +170,8 @@ Create database migrations for your new business module and run health checks: p
 Starting in `v0.10.0`, `pangolin module add <name> --preset crud --depends persistence,authorization` is implemented:
 
 - Generates `module.go` (exporting only `contracts.Service`), `permissions.go` (`read`/`create`/`update`/`update.any`/`delete`/`delete.any` auto-registered in `foundation`), `contracts/contracts.go`, and `domain/<name>.go` (`Audited` + `Versioned`).
-- Generates dialect-neutral `infrastructure/repository.go`, `application/service.go` (dual-permission `ResourcePolicy`, no `isAdmin`), and `http/routes.go` (`WithPermission` + `Idempotency-Key`).
-- Generates `migrations/<5000xxx>_<name>.sql` (without `CHECK(scope_kind='tenant')`) and `module_test.go` using real SQLite via `pangolintest` and `idempotency.Store`.
+- Generates dialect-neutral `infrastructure/repository.go` (with `EntityMeta` keyset `ListPage`, `MaxLimit: 101`), `application/service.go` (dual-permission `ResourcePolicy`, `paging.Config`/`MapPage`, no `isAdmin`), and `http/routes.go` (`GET /<name>` via `TypedQueryEndpoint`, `WithPermission`, and `Idempotency-Key` on writes).
+- Generates `migrations/<5000xxx>_<name>.sql` (without `CHECK(scope_kind='tenant')`) and `module_test.go` using real SQLite via `pangolintest` and `idempotency.Store`, verifying offset/keyset cursor traversal, `NamePrefix` filtering, and cross-tenant cursor replay rejection.
 
 ---
 

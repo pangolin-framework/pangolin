@@ -52,6 +52,8 @@ func TestArchitectureGuardrails(t *testing.T) {
 |---|---|---|
 | `LAYER_DOMAIN_PURITY` | `domain/` が `database/sql`、`net/http`、DB ドライバ、または `persistence/`、`transport/` を import することを禁止 | なし（純粋性を強制） |
 | `LAYER_APPLICATION_BOUNDARY` | `application/` が具体的な DB ドライバや `transport/http` を import することを禁止 | なし |
+| `PAGING_CONTRACT_PURITY` | `application/paging` を Go 標準ライブラリのみに制限（内部パッケージ・外部依存・`database/sql`・`database/sql/driver`・`net/http` を禁止） | なし |
+| `PERSISTENCE_NO_APPLICATION_IMPORT` | `persistence/*` から `application` または `application/paging` への逆 import を禁止 | なし |
 | `LAYER_NO_EXAMPLES_IMPORT` | production パッケージが `examples/` を逆 import することを禁止 | なし |
 | `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | 業務パッケージが `sql.Open`、`pgxpool.New`、`pgx.Connect*`、`.Begin()`、`.BeginTx()`、`.Conn()`、`.Acquire()`、`.Pool()` や生 `QueryRowContext` を直接呼び出すことを禁止（`v0.8.0` で拡充） | `//archguard:allow-raw-sql reason=...` |
 | `DATAFILTER_SOFT_DELETE_ESCAPE` | `SoftDeleteTables` に対する Raw SQL `SELECT`/`UPDATE` で `WHERE`/`ON` 句内の `deleted_at` 条件漏れを検査（SQL コメント除去・`SELECT deleted_at` 偽装対策に加え、`v0.8.0` で `WHERE ... OR` 恒真式および未フィルタ `UNION` 分岐の検知を強化） | `//archguard:allow-soft-delete-escape reason=...` |
@@ -100,7 +102,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`：業務コードでの `http.ListenAndServe*` / `http.Handle*` 等を禁止。
 - `GOMOD_NO_COMPETING_STACK`：競合 ORM／ルーター／設定ライブラリの無断追加を防止。
 - `DIRECTIVE_BUDGET_LOCK`：既定で未承認の `//archguard:allow-*` 予算は `0`。
-- `AUTHZ_NO_RBAC_BYPASS` / `AUTHZ_ENDPOINT_REQUIRES_POLICY`：`IsAdmin`・ロール文字列比較を禁止し、端点への `WithPermission` / `WithPublicEntry` 明示を強制。
+- `AUTHZ_NO_RBAC_BYPASS` / `AUTHZ_ENDPOINT_REQUIRES_POLICY`：`IsAdmin`・ロール文字列比較を禁止し、全 `transport/*Endpoint`（`CommandEndpoint`・`QueryEndpoint`・`TypedQueryEndpoint`・HTML・SSE・ストリーム端点を含む）への `WithPermission` / `WithPublicEntry` / `WithEntry` 明示を強制。
 - `CheckArchguardTestIntegrity`：`archguard_test.go` の削除・`//go:build ignore`・`t.Skip*`・フラグ無効化を `ARCHGUARD_TAMPERED` として検知。
 
 :::tip[非ブロック認可設計アドバイザリ（`CheckAuthzDesign`）]

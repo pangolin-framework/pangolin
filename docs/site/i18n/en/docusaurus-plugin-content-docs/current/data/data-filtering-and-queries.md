@@ -108,3 +108,11 @@ func buildCountBooksSQL(ctx context.Context, dialect database.Dialect, status st
 - **`BuildInsert(dialect, cols, vals)`** / **`BuildInsertIgnore(dialect, cols, vals)`**: Generates standard inserts or engine-specific idempotent inserts (`ON CONFLICT DO NOTHING` / `INSERT IGNORE` / `INSERT OR IGNORE`).
 - **`BuildOptimisticUpdate(ctx, dialect, sets, whereFn, expectedVersion)`**: For `domain.VersionedEntity`, rejects `expectedVersion <= 0` (`domain.ErrInvalidVersion`), appends `WHERE version = ?`, and increments `version = version + 1`.
 - **`BuildSoftDelete(ctx, dialect, whereFn, deletedAt, deletedBy)`**: Stamps UTC `deleted_at` and `deleted_by` only on rows not already soft-deleted.
+
+---
+
+## 4. Bounded Offset & Keyset Cursor Pagination
+
+- `QuerySpec` and `EntityMeta[T]` enforce `DefaultMaxOffset = 10000` (configurable via `MaxOffset`). Use lexicographic keyset continuation for deep pages via `WhereBuilder.KeysetAfter(bounds...)` or `EntitySelect.After(bounds...)`.
+- `KeysetAfter` is mutually exclusive with `Offset > 0`, must match the leading `OrderBy` prefix, and checks `AllowedSorts`; `time.Time` values convert automatically via `TimestampParam` for consistent PG/MySQL/SQLite ordering.
+- See [Unified Paging, Keyset SQL & Typed Query DTOs](paging-and-dto.md) for the full contract, cursor replay protection, zero-reflection mapping, and `TypedQueryEndpoint`.

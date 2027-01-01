@@ -13,7 +13,7 @@ This page is the single authoritative package selection guide for engineers and 
 
 | Need | Recommended Option | Notes |
 |---|---|---|
-| Zero-extra-dependency portability across PostgreSQL / MySQL / SQLite | `github.com/pangolin-framework/pangolin/persistence/database` (`EntityMeta[T]`, `CurrentWithScope`) | Native UOW, `datafilter`, and dialect placeholder support |
+| Zero-extra-dependency portability across PostgreSQL / MySQL / SQLite | `github.com/pangolin-framework/pangolin/persistence/database` (`EntityMeta[T]`, `CurrentWithScope`, `After` keyset paging) | Native UOW, `datafilter`, and dialect placeholder support |
 | Strongly typed SQL QueryMod and complex joins | `github.com/pangolin-framework/pangolin/persistence/bob` | Separate Go sub-module (`go get`) with `ContextualMods` |
 | Ent schema-driven application | `github.com/pangolin-framework/pangolin/persistence/ent` | Separate Go sub-module paired with `uow` |
 | Portable migrations and PostgreSQL RLS dual-mode | `github.com/pangolin-framework/pangolin/persistence/migration` | Supports `WithPostgresRLS(false)` and `reconcile-rls` |
@@ -33,7 +33,7 @@ This page is the single authoritative package selection guide for engineers and 
 
 | Pattern | Recommended Option | Notes |
 |---|---|---|
-| JSON APIs & multi-location versioning | `github.com/pangolin-framework/pangolin/transport/http` (`Endpoints`, `NewVersionedRouterWithConfig`) | `Path`/`Query`/`Header` single or combined modes, deduplicated OpenAPI 3.1 |
+| JSON APIs & multi-location versioning | `github.com/pangolin-framework/pangolin/transport/http` (`Endpoints`, `TypedQueryEndpoint`, `DecodeQuery`, `NewVersionedRouterWithConfig`) | `Path`/`Query`/`Header` single or combined modes, automatic OpenAPI 3.1 DTO schemas |
 | Embedded SPA & cross-origin controls | `transport/http` (`NewSPAHandler`, `NewCORSMiddleware`) | Fail-closed origin allowlist; forbids wildcard with `AllowCredentials` |
 | Server-rendered HTML & anti-CSRF forms | `transport/http/mvc`, `transport/http/pages`, `transport/http/views`, `NewCSRFProtector` | Session-bound HMAC backed by `security/keyring` |
 | One-way streaming vs bidirectional Hub | `SSEEndpoint` vs `github.com/pangolin-framework/pangolin/modules/realtime` | SSE requires no broker; SignalR Hub integrates NATS JetStream |
@@ -77,6 +77,7 @@ This page is the single authoritative package selection guide for engineers and 
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/vfs` | Core | No | Module resource overlays |
 | **Domain / App** | `github.com/pangolin-framework/pangolin/domain` | Core | No | Stdlib-only mixins |
 | **Domain / App** | `github.com/pangolin-framework/pangolin/application` | Core | No | `Runner` & tx policies |
+| **Domain / App** | `github.com/pangolin-framework/pangolin/application/paging` | Core | No | Pure-stdlib paging contract, bound cursors & explicit zero-reflection DTO mapping |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/uow` | Core | No | `Required`/`RequiresNew`, blocks anonymous writes |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/database` | Core | No | Dialect-neutral & `RLSMode` |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/datafilter` | Core | No | Mandatory owner & soft-delete predicates |
