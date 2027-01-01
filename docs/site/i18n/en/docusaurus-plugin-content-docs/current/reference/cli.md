@@ -6,13 +6,13 @@ description: How to install the pangolin CLI, working directory rules, subcomman
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. Both this CLI release and the generated runtime are version `0.11.1`.
+> **Prerequisite**: If this is your first time using the CLI, we recommend following [Build Your Own Bookstore with the CLI](../tutorials/generated-bookstore.md) first. The development branch CLI and generated runtime track **`0.12.0-dev`** (latest released stable version: **`v0.11.1`**).
 
 ---
 
 ## 1. Install and Verify the `pangolin` CLI
 
-Install version `v0.11.1` of the `pangolin` CLI using standard `go install`, and confirm that the reported version is `0.11.1`:
+Install the latest released stable version **`v0.11.1`** of the `pangolin` CLI using standard `go install` (no `v0.12.0` tag has been published yet), and verify its version output:
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -64,7 +64,7 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 | Category | Core Commands | Detailed Guide |
 |---|---|---|
 | **Create Project** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced\|app_only]` | [Creating a Project: `pangolin new`](cli-new.md) |
-| **Add Business Module** | `pangolin module add NAME [--depends ...] [--preset service\|crud]` | [Adding Modules: `pangolin module add`](cli-module.md) |
+| **Add Business Module** | `pangolin module add NAME [--depends ...] [--preset service\|crud\|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local\|external]` | [Adding Modules: `pangolin module add`](cli-module.md) |
 | **Database Migrations** | `pangolin migrate create`, `pangolin migrate status`, `pangolin migrate reconcile-rls --mode=enforced\|app_only`, `go run ./cmd/migrate` | [Database Migrations: `pangolin migrate`](cli-migrate-doctor.md) |
 | **Architecture Iron Cage Check** | `pangolin check [--json]` | [Architecture Guardrails & AI Anti-Patterns](archguard-and-anti-patterns.md) |
 | **Environment Diagnostics** | `pangolin doctor [--live]` | [Environment Diagnostics: `pangolin doctor`](cli-doctor.md) |
@@ -72,6 +72,7 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 | **Spec Export** | `pangolin generate openapi` | [Spec Export: `pangolin generate openapi`](cli-openapi-upgrade.md) |
 | **Safe Runtime Upgrade** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [Safe Upgrade: `pangolin upgrade`](cli-upgrade.md) |
 | **Middleware Order Check** | `pangolin middleware-check -dir .` | [HTTP Middleware & DI Binding](../security/http-middleware.md) |
+| **Value Object Codec Generation** | `pangolin vo -dir <pkg> -versions <N> [-check]` | [Value Objects (`tools/vogen`)](../data/value-objects.md) |
 | **Local Dev Secrets** | `pangolin secrets set\|get\|remove\|list\|clear [--store user-secrets\|oskeyring] [--service NAME]` | [Local Dev Secrets: `pangolin secrets`](cli-secrets.md) |
 | **Version & Help** | `pangolin --version`, `pangolin --help` | This page |
 
@@ -84,7 +85,7 @@ Every command supports `--help` (for example, `pangolin new --help`, `pangolin m
 - **Argument position**: The positional `NAME` argument must appear **before** any flags; subsequent flags may be provided in any order.
 - **Project name** (`new NAME`): Must match `^[a-z][a-z0-9_-]{0,47}$` (starts with a lowercase letter, max 48 characters, only lowercase letters, digits, `_`, and `-`).
 - **Module and migration names** (`module add NAME`, `migrate create NAME`): Must match `^[a-z][a-z0-9_]{0,47}$` (starts with a lowercase letter, max 48 characters, only lowercase letters, digits, and `_`; all Go keywords and `main` are rejected).
-- **Strict argument validation**: Any unknown flag, extra positional argument, or unknown preset is rejected immediately without producing partial files (`--preset` supports `service` and `crud`).
+- **Strict argument validation**: Any unknown flag, extra positional argument, or unknown preset is rejected immediately without producing partial files (`--preset` supports `service`, `crud`, and `scope`).
 
 ### Atomic Writes and File Protection
 

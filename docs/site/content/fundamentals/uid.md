@@ -1,5 +1,6 @@
 ---
 title: 選配可 DI UUID（kernel/uid）
+sidebar_label: 可注入 UUID
 description: 零外部依賴的 UUIDv7/v4 與確定性測試替身介面，比照 kernel/clock 採建構子注入並由 Host 自動提供預設 Singleton。
 ---
 

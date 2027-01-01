@@ -255,4 +255,4 @@ func cliRotateDeviceKey(ctx context.Context, devSvc *deviceauth.Service, deviceI
 
 ## 下一步
 
-四個內建認證模組已全部掌握！接下來前往 **[持久化金鑰庫（KeyRing）](../keyring.md)** 確認金鑰生命週期管理，或前往 **[HTTP 安全強化與 SPA](../http-hardening.md)** 強化你的對外 HTTP 邊界。
+你已了解 `deviceauth` 的遷移脈絡；請改用 **[公鑰帶外認證（`modules/pubkeyauth`）](pubkey-auth.md)**，並參閱 **[認證模組總覽](overview.md)** 瀏覽所有 7 個現役認證模組（含 **[WebAuthn / Passkeys](webauthn.md)** 與 **[SCIM 2.0](scim.md)**），或前往 **[持久化金鑰庫（KeyRing）](../keyring.md)** 與 **[反向代理信任與安全標頭](../http-hardening.md)**。

@@ -206,7 +206,7 @@ pg_restore --exit-on-error --dbname="$RESTORE_DSN" "$BACKUP_FILE"
 
 ## 4. 同系統アップグレード検証フロー
 
-アップグレード前に、アプリケーション Runtime、`pangolin` CLI、および対象リリースバージョンの整合性を確保してください（詳細なアップグレード手順は[バージョンの選択とアップグレード](../reference/upgrading.md)および[仕様・アップグレード CLI マニュアル](../reference/cli-openapi-upgrade.md)を参照してください）。CLI で生成されたプロジェクトルートで順に実行します。
+アップグレード前に、アプリケーション Runtime、`pangolin` CLI、および対象リリースバージョンの整合性を確保してください（詳細なアップグレード手順は[バージョンの選択とアップグレード](../reference/upgrading.md)および[安全アップグレード CLI マニュアル](../reference/cli-upgrade.md)を参照してください）。CLI で生成されたプロジェクトルートで順に実行します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">

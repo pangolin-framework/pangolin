@@ -6,6 +6,10 @@ description: 使用純標準庫 application/paging、persistence/database keyset
 
 # 統一分頁契約、Keyset SQL 與強型別 Query DTO
 
+:::tip[New in v0.12.0]
+本頁介紹統一分頁契約 `application/paging`、`persistence/database` Keyset SQL 原語、`transport/http` `TypedQueryEndpoint` 與 OpenAPI 3.1 自動 DTO Schema（ADR29）。
+:::
+
 panGOlin Framework 以三個職責嚴格分離的套件提供完整的分頁與 DTO ergonomics（設計決策見 ADR29），並明確維持兩項非目標：**不引入反射 AutoMapper，也不提供萬用 `CrudAppService`**。
 
 ## 1. 純標準庫分頁契約（`application/paging`）
@@ -79,3 +83,8 @@ func mapBooksPage[D any, R any](page paging.PageResult[D], fn func(D) R) paging.
   - `security/policy`（`PagedGrantStore`、`ListRolesPage`、`ListRoleAssignmentsPage`）
   - `platform/features`（`PagedEditionStore`、`ListEditionsPage`，批次 `IN` 載入 `edition_features`）
 - `pangolin module add <name> --preset crud --depends persistence,authorization` 直接產生具 `List<Entity>Query`、`EntityMeta` keyset `ListPage`（`MaxLimit: 101`）、`paging.MapPage`、`GET /<name>`（`TypedQueryEndpoint`）與分頁防重放測試的完整垂直切片。
+
+## 下一步
+
+- 搭配複雜查詢條件與篩選器：**[資料查詢與篩選（Data Filtering）](data-filtering-and-queries.md)**。
+- 透過 CLI 直接產生含分頁 DTO 的 CRUD 模組：**[新增模組：`pangolin module add`](../reference/cli-module.md)**。

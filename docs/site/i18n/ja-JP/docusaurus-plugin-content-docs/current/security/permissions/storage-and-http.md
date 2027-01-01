@@ -172,5 +172,5 @@ func setupPersistentPermissionsHTTP(
 
 ## 次のステップ
 
-- **[HTTP エントリーと監査](../http-and-audit.md)** へ進み、認証・認可・トランザクション・セキュリティ拒否ログを業務 API へ接続しましょう。
-- **[HTTP セキュリティ強化と SPA](../http-hardening.md)** でセキュリティヘッダー・CORS・Cookie CSRF 保護を構成できます。
+- **[HTTP リクエストパイプラインと Endpoints](../http-and-audit.md)** および **[監査ログとハッシュチェーン](../../platform/audit-logging.md)** へ進み、認証・認可・トランザクション・セキュリティ拒否ログを業務 API へ接続しましょう。
+- **[リバースプロキシ信頼解決とセキュリティヘッダー](../http-hardening.md)** でセキュリティヘッダー・CORS・Cookie CSRF 保護を構成できます。

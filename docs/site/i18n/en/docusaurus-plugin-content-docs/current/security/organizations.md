@@ -92,4 +92,4 @@ When you later need to replace the underlying organization storage implementatio
 
 ## Next Steps
 
-Head to **[HTTP Entrypoints and Audit](http-and-audit.md)** to learn how to standardize the entire security pipeline across every HTTP API and record non-repudiable audit logs.
+Head to **[HTTP Request Pipeline & Endpoints](http-and-audit.md)** and **[Audit Logging & Hash Chain](../platform/audit-logging.md)** to learn how to standardize the entire security pipeline across every HTTP API and record non-repudiable audit logs.

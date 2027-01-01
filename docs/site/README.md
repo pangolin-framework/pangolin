@@ -20,7 +20,7 @@ Docusaurus 3.10.2、React 與 Markdown／MDX，使用 `@easyops-cn/docusaurus-se
 | `Dockerfile`、`compose.yaml` | Node 建置 → 非 root Nginx 執行 |
 | `versioned_docs/`、`versioned_sidebars/`、`versions.json` | 首次正式發布後才產生並追蹤的快照 |
 
-共有十二份完整程式（其中 authorization 與 platform-services 不需外部服務），另有 `examples/moduleapp` 契約組合示範可直接執行；`sync-snippets.mjs` 會連同其 contracts 契約檔一起摘錄。transactions 需先設定 disposable Bookstore 的 PANGOLIN_DSN，再執行 `python scripts/docs_examples.py --database`，實際驗證父回滾／子提交。
+`examples/basics` 共有十六份獨立範例目錄（含 `checkout`、`jetstream`、`external-authz` 與 `paging-dto`；其中 `authorization` 與 `platform-services` 不需外部服務），另有 `examples/moduleapp` 契約組合示範與 `examples/realtime` 即時通訊示範可直接執行；`sync-snippets.mjs` 會連同其 `contracts` 契約檔一起摘錄。`transactions` 需先設定 disposable Bookstore 的 `PANGOLIN_DSN`，再執行 `python scripts/docs_examples.py --database`，實際驗證父回滾／子提交。
 
 Go 模組 README 仍維護該 package 的責任／API／設定／測試；網站維護使用者流程。變更模組時同步修改對應教學，不將規劃中的 API 寫成已可執行。ADR／evidence 留在各自目錄，網站不直接複製或發布全部維護檔案。
 
@@ -105,7 +105,7 @@ Remove-Item Env:DOCS_URL, Env:DOCS_BASE_URL
 
 ## 版本與發布
 
-0.1.0 文件由根目錄 [VERSION](../../VERSION) 對齊 `package.json` 與 `package-lock.json`。當開始準備下一個版本（例如 `0.2.0`）時，執行 `npm run docusaurus -- docs:version 0.1.0` 並提交產生的 `versions.json`、`versioned_docs/` 與 `versioned_sidebars/`；網站會將 `current` 移至 `Next（開發中）`，以凍結的 `0.1.0` 作預設版本。未來更新 `VERSION` 時同步 `package.json` 與 lockfile，版本不符會失敗。
+目前 `versions.json` 已追蹤 `0.1.0` 至 `0.11.1` 的凍結版本快照，開發中分支的 `current` 文件與根目錄 [VERSION](../../VERSION)（`0.12.0-dev`）保持對齊。未來發布新正式版（例如 `0.12.0`）前，仍維持 `docs/site/content/` 與 `i18n/{en,ja-JP}/docusaurus-plugin-content-docs/current/` 為當次發布版內容，再執行 `npm run docusaurus -- docs:version <X.Y.Z>` 並提交產生的 `versions.json`、`versioned_docs/` 與 `versioned_sidebars/`；網站會維持 `current` 為開發中版本並以最新凍結正式版作預設版本。更新 `VERSION` 時須同步 `package.json` 與 lockfile，版本不符會失敗。
 
 頁首原生版本選單切換到同一 doc ID 的另一版；該頁不存在時退回該版首頁。搜尋索引由 plugin 按版本建立，不混合不同版本的手冊。
 

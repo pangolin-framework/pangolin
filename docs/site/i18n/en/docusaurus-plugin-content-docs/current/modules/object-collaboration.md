@@ -1,5 +1,6 @@
 ---
 title: "Object Collaboration: Metadata, Checkout Locks & Share Links v2"
+sidebar_label: Object Collaboration
 description: Attach non-invasive metadata, checkout edit locks, and enhanced share links to polymorphic business objects.
 ---
 

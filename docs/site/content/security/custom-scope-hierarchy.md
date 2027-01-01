@@ -1,5 +1,6 @@
 ---
 title: 自訂權限隔離階層與專案機器人
+sidebar_label: 自訂 Scope 階層
 description: 透過 persistence/scopecatalog、security/scope/hierarchy 與 CLI --preset scope，在不修改既有業務表的前提下掛載多層與平行菱形 DAG 權限隔離階層。
 ---
 

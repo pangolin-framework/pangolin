@@ -9,29 +9,40 @@ import TabItem from '@theme/TabItem';
 
 > **Where You Are in the Architecture**: `Version Governance & Maintenance` **`[ Pin Release Tag -> Preview Upgrade Impact (upgrade plan) -> Backup & Migrate -> Verify & Rollback Plan ]`**
 
-This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+ respectively). When future versions are released, historical docs and code samples are frozen and preserved.
+This guide tracks **panGOlin v0.12.0-dev** (latest released stable version: **`v0.11.1`**; released `v0.11.0`, `v0.10.0`, `v0.9.2`, `v0.9.1`, `v0.8.5`, `v0.8.3`, `v0.8.2`, `v0.8.1`, `v0.7.1`, `v0.6.0`, `v0.5.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`, and `v0.1.0` snapshots remain frozen in the version dropdown; `v0.7.0` and `v0.9.0` are retracted and superseded by `v0.7.1` and `v0.9.1`+ respectively). When future versions are released, historical docs and code samples are frozen and preserved.
 
 ---
 
-## Upgrading from `v0.11.1` to `v0.12.0-dev` (Preview: Decisions, WebAuthn/Passkeys, SCIM 2.0 & Contract Hardening)
+## Upgrading from `v0.11.1` to `v0.12.0-dev` (Preview: Decisions, WebAuthn/Passkeys, SCIM 2.0, Secrets Builder, Mode C External Authz & Paging DTOs)
 
 :::tip[New in v0.12.0-dev]
-`v0.12.0-dev` builds on `v0.11.1` with decision and rule engines (`modules/decisions`, `modules/decisions/cel`, `modules/decisions/stateful`, `modules/decisions/ai`), WebAuthn/Passkeys (`modules/identity/webauthn`), SCIM 2.0 (`modules/scim`), and declarative conditional workflows (`modules/workflow/cel`). Existing `workflow.StepSpec` and `identity.Session` struct shapes and comparability are preserved via separate `ConditionalDefinitionSpec` / `ConditionalStepSpec` / `ConditionalDefinitionStore` and `SessionAuthenticationStore` contracts.
+`v0.12.0-dev` builds on `v0.11.1` across five pillars: (1) decision and rule engines (`modules/decisions`, `modules/decisions/cel`, `modules/decisions/stateful`, `modules/decisions/ai`, `modules/workflow/cel`); (2) WebAuthn/Passkeys (`modules/identity/webauthn`) and SCIM 2.0 (`modules/scim`); (3) reorderable `config.Builder`, multi-source `SecretStore`, and pure-Go `kernel/config/oskeyring`; (4) dynamic & external authorization Mode C (ADR28, `security/scope/external`, `modules/externalcred`, `modules/decisions/policy`); and (5) unified paging contracts, keyset SQL, and typed query DTOs (ADR29, `application/paging`, `TypedQueryEndpoint`). Existing `workflow.StepSpec` and `identity.Session` struct shapes and comparability are preserved via separate `ConditionalDefinitionSpec` / `ConditionalStepSpec` / `ConditionalDefinitionStore` and `SessionAuthenticationStore` contracts. **No `v0.12.0` release tag has been published yet; production projects should stay pinned to `@v0.11.1`.**
 :::
 
-1. **Additive migrations (`4970001`–`4970006`, apply only for enabled modules)**:
+1. **Additive migrations (`4970001`–`4970006` and `4980001`–`4980002`, apply only for enabled modules)**:
    - `4970001_decisions.sql` (`modules/decisions/database`, 3 engines)
    - `4970002_decisions_cel.sql` (`modules/decisions/cel/database`, 3 engines)
    - `4970003_decisions_stateful.sql` (`modules/decisions/stateful/database`, 3 engines)
    - `4970004_identity_webauthn.sql` (`modules/identity/webauthn/database`, 3 engines)
    - `4970005_scim.sql` (`modules/scim/database`, 3 engines)
    - `4970006_identity_session_webauthn.sql` (`modules/identity/database`, 3 engines; adds `session_authentications` for atomic method evidence)
-2. **Authentication cache contract & self-healing behavior**:
+   - `4980001_policy_role_templates.sql` (`security/policy/database`, 3 engines; 3-layer role template overrides)
+   - `4980002_externalcred.sql` (`modules/externalcred/database`, 3 engines; non-OIDC S256 PKCE OAuth2 & machine credential vault)
+2. **Reorderable configuration, multi-source secrets & `oskeyring`**:
+   - Keeps the backward-compatible 5-layer `config.NewLoader` (`defaults < file < secrets < environment < cli`) and adds reorderable `config.Builder` + `app.WithConfigBuilder` (mutually exclusive with `app.Sources`).
+   - Adds stdlib-only `SecretStore` providers (`MapStore`, `ChainStore`, `RouterStore`, `DirStore`, `UserSecretsStore`, `KeyPerFileProvider`) and pure-Go CGO-free `kernel/config/oskeyring` (Windows 2560-byte cap; headless Linux returns `ErrUnavailable`), paired with [`pangolin secrets`](cli-secrets.md). See [Configuration Builder & Multi-Source Secrets](../fundamentals/secrets.md).
+3. **Dynamic & external authorization (Mode C, ADR28)**:
+   - Adds `security/scope/external` (pre-UOW prefetch signed into `ScopeBinding.AuthorityRevision` via HMAC-SHA256, `ForbidFetchInWriteTx = true`), `policy.RoleResolver` / `RuleEvaluator` / `BatchRuleEvaluator` / `RoleTemplateStore`, `modules/externalcred` (`keyring.PurposeExternalCred`), and `modules/decisions/policy` (`RestrictOnly: true`, `Undetermined` fails closed).
+   - Adds `pangolin module add <name> --preset scope --kind <KIND> --parent <PARENT> --authority external`; `pangolin check` and `pangolin doctor` run non-blocking `archguard.CheckAuthzDesign` (opt into enforcement via `"strictAuthzDesign": true` in `pangolin.json`). See [Dynamic & External Authorization](../security/dynamic-and-external-authorization.md).
+4. **Unified paging contracts & typed query DTOs (ADR29)**:
+   - Adds stdlib-only `application/paging` (`PAGING_CONTRACT_PURITY`), `persistence/database` `WhereBuilder.KeysetAfter` / `EntitySelect.After` (`PERSISTENCE_NO_APPLICATION_IMPORT`), `transport/http` `DecodeQuery` / `TypedQueryEndpoint` (`AUTHZ_ENDPOINT_REQUIRES_POLICY`), and automatic OpenAPI 3.1 DTO schema compilation in `VersionedRouter`.
+   - Adds optional `Paged*Store` interfaces (keeping existing Store contracts intact) across `modules/identity`, `modules/filemanagement`, `modules/objectversioning`, `security/policy`, and `platform/features`; `--preset crud` scaffolds a full paged DTO vertical slice. See [Unified Paging & Typed Query DTOs](../data/paging-and-dto.md).
+5. **Authentication cache contract & self-healing behavior**:
    - Custom `identity.Store` and `apikey.Store` wrappers must forward `AuthSnapshotValidator` / `KeySnapshotValidator`; otherwise `NewService` logs a warning and disables caching (direct store reads).
    - Positive cache hits still execute one lightweight `SELECT 1` live check (`ValidateAuthSnapshot` / `KeySnapshotCurrent`) so cross-instance revocation takes effect immediately even if a writer loses cache connectivity.
    - When both epoch deletion and replacement fail, `modules/internal/authcache.Guard` queues missed keys (capped at 4096) and temporarily bypasses the cache; once the backend recovers, `BypassOrRecover` single-flight flushes pending invalidations and resumes caching automatically (permanently bypassing only if the cap is exceeded to bound memory).
    - Zero-value `kernel/cache.Key` marshals as JSON `null` and top-level `null` unmarshals as a no-op to stay compatible with optional struct fields.
-3. **Lifecycle, hook & query hardening**:
+6. **Lifecycle, hook & query hardening**:
    - `identity.Service.ActivateAccountSystem` strictly transitions `StateSuspended -> StateActive` (idempotent on `StateActive`, rejecting `StatePending` and `StateRejected` with `ErrInvalid` so approval queues cannot be bypassed). SCIM `CreateUser` explicitly sets `InitialState: identity.StateActive`.
    - All `identity.Config.OnSessionRevoked` and `apikey.Config.OnRevoked` callbacks defer via `uow.AfterCommit`; `apikey/database.Store.RevokeCreatorBoundByUser` uses a write-locked re-read loop with conditional `secret_hash` updates so every revoked row is returned for cache invalidation and hooks even under concurrent creation or rotation.
    - `oidcserver.Server.RevokeSubjectGrants` maintains encrypted active-subject indexes in the existing Store (`O(K)` steady-state lookups with zero SQL migrations; enabled on first client/DCR creation for new tenants, boundedly backfilled during `RevokeSubjectGrants` for legacy tenants, and purged of orphaned entries by `Cleanup`).
@@ -53,7 +64,7 @@ This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `
    # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis,
    # platform/tabular/excel
    ```
-2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-openapi-upgrade.md).
+2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-upgrade.md).
 3. **Compatibility & migrations**: No database migrations are required; `tenancy.DefaultHostTenantID` remains `"host"` with full backward compatibility. Full notes: [v0.11.1 release notes](https://github.com/pangolin-framework/pangolin/blob/v0.11.1/docs/release-notes/0.11.1.md).
 
 ---
@@ -72,7 +83,7 @@ This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `
    # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis,
    # platform/tabular/excel
    ```
-2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-openapi-upgrade.md).
+2. **CLI-generated projects**: Install `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-upgrade.md).
 3. **Additive migrations (`4959999` PG/MySQL and `4960001`–`4960018`, apply only for enabled modules)**:
    - `4960001_scope_authority_open_catalog.sql` (`persistence/scopecatalog`, PostgreSQL only)
    - `4960002_aiworkspace_ancestry_rls.sql` (`modules/aiworkspace/database`, PostgreSQL only)
@@ -101,7 +112,7 @@ This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `
 :::
 
 1. **Upgrade root and optional sub-modules**: Follow the **Upgrading from `v0.11.0` to `v0.11.1`** section above to install `v0.11.1` packages and CLI.
-2. **CLI-generated projects**: Use the `v0.11.1` CLI above and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-openapi-upgrade.md) (`upgrade runtime` automatically syncs `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `.cursor/rules/pangolin.mdc`).
+2. **CLI-generated projects**: Use the `v0.11.1` CLI above and run `pangolin upgrade` from the project root per [Runtime Upgrade](cli-upgrade.md) (`upgrade runtime` automatically syncs `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `.cursor/rules/pangolin.mdc`).
 3. **Configuration & behavior checks**:
    - Existing PostgreSQL deployments stay on `database.postgres.rls_mode = enforced` (`FORCE RLS` + three-role separation) by default; opt into `PANGOLIN_POSTGRES_RLS_MODE=app_only` only for single-owner managed PostgreSQL or strangler-fig migrations.
    - `pangolin module add <name> --preset crud --depends persistence,authorization` is now supported; update any test asserting `--preset crud` fails to assert an unknown preset (e.g. `--preset unknown`).
@@ -117,7 +128,7 @@ This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `
 :::
 
 1. **Upgrade root and optional sub-modules**: Follow the **Upgrading from `v0.11.0` to `v0.11.1`** section above to install `v0.11.1` packages and CLI.
-2. **CLI-generated projects**: Use the `v0.11.1` CLI above and follow [Runtime Upgrade](cli-openapi-upgrade.md) (`pangolin upgrade`).
+2. **CLI-generated projects**: Use the `v0.11.1` CLI above and follow [Runtime Upgrade](cli-upgrade.md) (`pangolin upgrade`).
 3. **Required configuration update (`modules/pubkeyauth` fail-closed)**:
    - `pubkeyauth.Config.Accounts` (`pubkeyauth.AccountChecker`) is now **required by default**: `NewService` returns `ErrAccountCheckerRequired` for untyped `nil` or typed-nil values.
    - `*modules/identity.Service` directly satisfies `AccountChecker` via `CheckAccountActive(ctx, tenantID, accountID) error` — pass `Accounts: idSvc` with zero wrapper or cross-module import. Optionally set `Membership: scopeRegistry` to revalidate `Key.Scope` admission.
@@ -161,14 +172,14 @@ This guide corresponds to **panGOlin v0.11.1** (released `v0.11.0`, `v0.10.0`, `
 
 ## Upgrading from `v0.8.3` to `v0.8.5`
 
-Update the Go module or [upgrade the bundled runtime](cli-openapi-upgrade.md) with the v0.8.5 CLI. No database migration is required. If your UI uses the [effective permission list](../security/authorization.mdx), refresh it and check that restricted actions are hidden.
+Update the Go module or [upgrade the bundled runtime](cli-upgrade.md) with the v0.8.5 CLI. No database migration is required. If your UI uses the [effective permission list](../security/authorization.mdx), refresh it and check that restricted actions are hidden.
 
 ## Upgrading from `v0.8.2` to `v0.8.3`
 
 1. Back up the database. Upgrade the runner and enabled modules together. Keep out-of-order migrations enabled and apply them before starting the new services. Strict ordering rejects lower versions.
 2. **MySQL 8.4** — Stop affected writers before applying the [Organization and Jobs migrations](../data/migrations.md). Versions `3100000` and `4000000` handle parent tables already using `utf8mb4_bin`. If `3100002` failed with 3780, rerun deployment. If parent and child IDs differ in case, reconcile them first. Keep the original tables and migration history.
 3. **PostgreSQL** — Keep the original Tenant migration source and apply `3100005`. Follow the [Organization guide](../security/organizations.md) to provision a dedicated read-only login. New projects can set `PANGOLIN_SCOPE_AUTHORITY_DSN`. Leaving it unset preserves the existing connection.
-4. **Existing CLI projects** — Check the root `go.mod` after the [runtime upgrade](cli-openapi-upgrade.md). To adopt the dedicated login, compare `foundation/profile.go`, `compose.yaml` and `deploy/init/002-organization.sql` with the new Organization template and provision the role separately on existing databases. The upgrade preserves these project files.
+4. **Existing CLI projects** — Check the root `go.mod` after the [runtime upgrade](cli-upgrade.md). To adopt the dedicated login, compare `foundation/profile.go`, `compose.yaml` and `deploy/init/002-organization.sql` with the new Organization template and provision the role separately on existing databases. The upgrade preserves these project files.
 
 ---
 

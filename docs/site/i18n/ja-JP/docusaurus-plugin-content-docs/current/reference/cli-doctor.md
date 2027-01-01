@@ -28,6 +28,7 @@ pangolin doctor [--live]
 | `[PASS] project files` | `pangolin.json` が有効で CLI と互換バージョンであり、`go.mod` と `modules/registry.go` が通常ファイルであること | プロジェクトルートにいない、または主要ファイルが欠落・シンボリックリンク化している |
 | `[PASS] runtime manifest` | `framework/go.mod` が存在し、`runtime-manifest.json` 内の全管理対象ファイルの SHA-256 がローカルの `framework/` と一致すること | `framework/` 配下のファイルを手動変更した、または `runtime-manifest.json` が破損している |
 | `[PASS] go build ./...` | `go build -mod=readonly ./...` でプロジェクト全体をコンパイルし、ビルド前後で `go.mod` と `go.sum` が 1 バイトも変化していないことを検証 | コンパイルエラー、または `go.mod` / `go.sum` が tidy されていない |
+| `[PASS] archguard check` / `[PASS] archguard` | `pangolin check` を実行（`archguard` AI 鉄籠・`archguard_test.go` 改ざん検知・非ブロッキング `CheckAuthzDesign` `[ADVISORY]` 警告；`"strictAuthzDesign": true` 時はエラー終了） | 規約違反、未承認のエスケープ指示子、または `archguard_test.go` の改変 |
 | `[SKIP] database, requires --live` | オフラインモードのためデータベース接続検査をスキップしたことを明示 | — |
 | `[SKIP] migrations, requires --live` | オフラインモードのためマイグレーション台帳検査をスキップしたことを明示 | — |
 
@@ -91,6 +92,8 @@ PANGOLIN_API_URL='http://127.0.0.1:18281' \
 [PASS] project files
 [PASS] runtime manifest
 [PASS] go build ./...
+[PASS] archguard check
+[PASS] archguard
 [PASS] compose state
 [PASS] database connection
 [PASS] migration ledger

@@ -343,7 +343,7 @@ if err != nil {
 ## Ent をトランザクションに参加させる
 
 :::tip[New in v0.9.0]
-`persistence/ent.NewDriver(resource.Dialect())` で driver を作成し、読み書きに Within の context を渡します。UOW 外では `UOW_REQUIRED` を返します。`client.Tx` は現在のトランザクションに参加し、内側のロールバックでルートのコミットも禁止されます。SQLite の同じプールで親が書き込んだ後の書き込み用 `RequiresNew` は `UOW_SQLITE_WRITER_CONFLICT` を返します。一緒に取り消す場合は `Required` を使います。
+`persistence/ent.NewDriver(resource.Dialect())` で driver を作成し、読み書きに Within の context を渡します。UOW 外では `UOW_REQUIRED` を返します。`client.Tx` は現在のトランザクションに参加し、内側のロールバックでルートのコミットも禁止されます。SQLite の同じプールで親が書き込んだ後の書き込み用 `RequiresNew` は `UOW_SQLITE_WRITER_CONFLICT` を返します。一緒に取り消す場合は `Required` を使います。導入と詳細は **[Ent アダプタ](ent-adapter.md)** を参照してください。
 :::
 
 ## 任意の処理が失敗しても注文を続ける

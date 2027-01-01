@@ -1,5 +1,6 @@
 ---
 title: PII 欄位加密、盲索引與稽核差異記錄
+sidebar_label: PII 加密與稽核差異
 description: 使用 security/pii 進行跨三庫欄位級加密與 HMAC 盲索引，並以 platform/audit.DiffBuilder 安全記錄欄位變更差異。
 ---
 

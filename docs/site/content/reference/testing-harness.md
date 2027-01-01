@@ -1,5 +1,6 @@
 ---
 title: 下游公開整合測試工具箱（pangolintest）
+sidebar_label: 測試工具箱（pangolintest）
 description: 以真實 SQLite、Goose 遷移、UOW、identity.Pipeline 與 GrantAuthorizer 取代手刻假 Stub 的公開測試夾具。
 ---
 

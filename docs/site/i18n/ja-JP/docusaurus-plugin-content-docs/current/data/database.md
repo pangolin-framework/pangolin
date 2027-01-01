@@ -189,4 +189,5 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 - **[PostgreSQL Adapter の組み立て](postgresql.md)**（完全な RLS とすべての高度なプラットフォーム Adapter に対応）
 - **[MySQL Adapter の組み立て](mysql.md)**
 - **[SQLite Adapter の組み立て](sqlite.md)**（DB サーバ不要、軽量サービスやローカル統合テストに最適）
+- オプションの ORM ブリッジ：**[Bob アダプタ](bob-adapter.md)** と **[Ent アダプタ](ent-adapter.md)**
 - 続けて **[Command の冪等性と結果突合](idempotency.md)** と **[データベースマイグレーションのデプロイ](migrations.md)** をご覧ください。

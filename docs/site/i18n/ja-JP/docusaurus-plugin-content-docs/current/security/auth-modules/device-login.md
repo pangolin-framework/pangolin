@@ -250,4 +250,4 @@ func cliRotateDeviceKey(ctx context.Context, devSvc *deviceauth.Service, deviceI
 
 ## 次のステップ
 
-4 つの組み込み認証モジュールをすべて習得しました！次は **[永続キーリング（KeyRing）](../keyring.md)** または **[HTTP セキュリティ強化と SPA](../http-hardening.md)** へ進みましょう。
+旧 `deviceauth` の移行背景を確認できました。新規・既存システムとも **[公開鍵アウトオブバンド認証（`modules/pubkeyauth`）](pubkey-auth.md)** へ移行し、全 7 種の現行認証モジュール（**[WebAuthn / Passkeys](webauthn.md)** および **[SCIM 2.0](scim.md)** を含む）は **[認証モジュール概要](overview.md)** を、鍵管理と HTTP 境界は **[永続キーリング（KeyRing）](../keyring.md)**・**[リバースプロキシ信頼解決とセキュリティヘッダー](../http-hardening.md)** を参照してください。

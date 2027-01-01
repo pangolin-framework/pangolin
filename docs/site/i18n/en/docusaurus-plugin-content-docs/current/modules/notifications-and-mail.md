@@ -1,5 +1,6 @@
 ---
 title: Notification Center & Stdlib Mail
+sidebar_label: Notifications & Mail
 description: Send CRLF-safe transactional emails with platform/mail and manage in-app inboxes and mandatory preferences with modules/notification.
 ---
 

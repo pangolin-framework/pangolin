@@ -1,5 +1,6 @@
 ---
 title: Approvals, Maker-Checker & Dynamic Workflows
+sidebar_label: Approvals & Dynamic Flow
 description: Publish immutable JSON workflow graphs with modules/workflow and enforce anti-self-approval, quorum voting, and snapshot hashing with modules/approval.
 ---
 
@@ -52,4 +53,15 @@ func snapshotDigest(payload map[string]any) (string, error) {
 }
 ```
 
-Define branches with `ConditionalDefinitionSpec` and a `ConditionalStepSpec` embedding `StepSpec`. Publish with `PublishConditionalDefinition`, load a pinned version with `GetConditionalDefinition` and compile with `CompileDefinitionSpecWithConditions`. Both graph types share a version sequence. Ordinary readers return `workflow.ErrInvalid` for a branch.
+### Conditional Branches (`ConditionalDefinitionSpec`)
+
+:::tip[New in v0.12.0]
+Pairs with `modules/workflow/cel` to support declarative branch conditions while keeping the existing `workflow.StepSpec` struct shape unchanged.
+:::
+
+Define branches with `ConditionalDefinitionSpec` and a `ConditionalStepSpec` embedding `StepSpec`. Publish with `PublishConditionalDefinition`, load a pinned version with `GetConditionalDefinition`, and compile with `CompileDefinitionSpecWithConditions`. Both graph types share a version sequence; ordinary readers return `workflow.ErrInvalid` for a branch. See **[Decisions Core, CEL / DMN Rules & Stateful Engine](decisions-and-rules.md)** for CEL syntax and governance.
+
+## Next Steps
+
+- Learn CEL branch conditions and decision engines: **[Decisions Core, CEL / DMN Rules & Stateful Engine](decisions-and-rules.md)**.
+- Review long-running workflows and Sagas: **[Workflow & Saga](workflow-and-saga.md)**.

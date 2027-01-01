@@ -164,8 +164,8 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 
 ## 6. 並べ替え可能な `Builder`、マルチソース Secrets、`pangolin secrets`
 
-:::tip[New in 0.12.0-dev]
-本セクションでは、`v1.0.0` 凍結前に提供される依存ゼロのデュアルモード設定およびマルチソースシークレット機能を紹介します。
+:::tip[New in v0.12.0]
+本セクションでは、依存ゼロのデュアルモード設定およびマルチソースシークレット機能を紹介します。
 :::
 
 - **5 層デフォルト Loader**: 既存の `config.NewLoader(rules)` は後方互換を維持しつつ `defaults < file < secrets < environment < cli` に拡張されました。

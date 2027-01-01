@@ -93,7 +93,7 @@ func (s *Service) Create(
 }
 ```
 
-> `Service.Create` を呼び出す前に、エントリポイント側で[HTTP と監査](../security/http-and-audit.md)に従い認証と Tenant／Scope バインディングを完了している必要があります。
+> `Service.Create` を呼び出す前に、エントリポイント側で[HTTP リクエストパイプラインと Endpoints](../security/http-and-audit.md)に従い認証と Tenant／Scope バインディングを完了している必要があります。
 
 ---
 

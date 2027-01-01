@@ -1,29 +1,33 @@
 ---
 title: 內建認證模組總覽
 sidebar_label: 內建認證模組
-description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 五個現役內建認證模組（帳號與登入、OIDC Client、API Key、公鑰挑戰—回應、OIDC Server），並看懂它們如何與 security/identity.Pipeline 及 modules/identity 協作。
+description: 從呼叫端主體類型出發，快速選出適合你的 panGOlin 七個現役內建認證與目錄佈建模組（帳號與登入、WebAuthn / Passkeys、OIDC Client、API Key、公鑰挑戰—回應、OIDC Server、SCIM 2.0），並看懂它們如何與 security/identity.Pipeline 及 modules/identity 協作。
 ---
 
-> **你在架構中的位置**：`HTTP / CLI / S2S / RP 入口 →` **`[ modules/identity | modules/identity/oidc | modules/apikey | modules/pubkeyauth | modules/oidcserver ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
+> **你在架構中的位置**：`HTTP / CLI / S2S / RP / IdP 入口 →` **`[ modules/identity (+ webauthn) | modules/identity/oidc | modules/apikey | modules/pubkeyauth | modules/oidcserver | modules/scim ]`** `→ security/identity.Pipeline → Resolve Tenant / Scope`
 >
 > **前置建議**：先閱讀[可擴充登入與身分驗證](../authentication.md)與[持久化金鑰庫（KeyRing）](../keyring.md)。
 
-:::tip[New in v0.3.0 – v0.9.0]
-panGOlin 提供五個可選組裝的現役認證模組，涵蓋「人、外部 SSO、系統、裝置、跨應用 OP」情境（`v0.3.0` 起陸續加入，`v0.6.0` 以 `modules/pubkeyauth` 取代已作廢的 `modules/deviceauth`，`v0.9.0` 新增獨立子模組 `modules/oidcserver`）。
+:::tip[New in v0.3.0 – v0.12.0]
+panGOlin 提供七個可選組裝的現役認證與目錄佈建模組，涵蓋「人、無密碼 Passkeys、外部 SSO、系統、裝置、跨應用 OP、企業目錄同步」情境（`v0.3.0` 起陸續加入，`v0.6.0` 以 `modules/pubkeyauth` 取代已作廢的 `modules/deviceauth`，`v0.9.0` 新增獨立子模組 `modules/oidcserver`，`v0.12.0` 新增純標準庫 `modules/identity/webauthn` 與 `modules/scim`）。
 :::
 
 ## 1. 先按「呼叫主體」挑選要啟用的模組
 
-剛導入 panGOlin 時，**不需要**把五個現役模組一次全裝起來。請先看你的系統會有哪些呼叫端，按需選擇對應章節閱讀與組裝：
+剛導入 panGOlin 時，**不需要**把七個現役模組一次全裝起來。請先看你的系統會有哪些呼叫端，按需選擇對應章節閱讀與組裝：
 
 | 呼叫主體是誰？ | 對應模組 | 核發主體／憑證類型 | 資料庫遷移檔 | 完整接入教學 |
 |---|---|---|---|---|
-| **一般人類使用者（密碼 / 瀏覽器 / App）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql` | [帳號與登入（Identity）](accounts.md) |
+| **一般人類使用者（密碼 / 瀏覽器 / App）** | `modules/identity` + `security/authn.KeyRingJWT` | `PrincipalUser` | `4400001_identity.sql`–`4970006` | [帳號與登入（Identity）](accounts.md) |
+| **防釣魚無密碼 Passkeys / AAL3 MFA** | `modules/identity/webauthn`（`v0.12.0`） | `PrincipalUser`（搭配 `SessionAuthenticationStore`） | `4970004_identity_webauthn.sql` + `4970006` | [WebAuthn / Passkeys](webauthn.md) |
 | **用 Google / 企業 SSO 登入的使用者** | `modules/identity/oidc`（獨立 Go 子模組） | `PrincipalUser`（透過 `modules/identity` 核發） | `4400002_identity_oidc.sql` | [外部登入（OIDC Client）](oidc.md) |
 | **外部系統 / CI / 背景排程（S2S）** | `modules/apikey` | `PrincipalService` | `4500001_apikey.sql` | [API Key 認證](api-keys.md) |
 | **開發者 CLI / Daemon / 桌面端（公鑰挑戰—回應）** | `modules/pubkeyauth`（v0.6.0 新增，取代已作廢的 `modules/deviceauth`） | `PrincipalUser`（經 `Config.Accounts` 驗證帳號活性） | `4900001_pubkeyauth.sql` | [公鑰帶外註冊與挑戰—回應認證](pubkey-auth.md) |
 | **跨應用單一登入（由 panGOlin 擔任 OP）** | `modules/oidcserver`（獨立 Go 子模組，`v0.9.0`） | ID Token 與 Access Token（由 `modules/identity` 驗證帳號） | `4940001_oidc_records.sql` | [OIDC Server（登入與授權）](oidcserver.md) |
+| **企業 IdP 入站帳號佈建與離職即時斷流** | `modules/scim`（`v0.12.0`） | SCIM 2.0 佈建端點（`/scim/v2/*`） | `4970005_scim.sql` | [SCIM 2.0 目錄同步](scim.md) |
 
+> **相關輔助模組提醒**：離線批次匯入既有帳號請見 **[帳號與登入（`modules/accountimport`）](accounts.md)**；對接外部控制面的出站 OAuth2 S256 PKCE／機器憑證請見 **[動態與外部權限授權（`modules/externalcred`）](../dynamic-and-external-authorization.md)**。
+>
 > **已作廢模組提醒**：`modules/deviceauth` 已於 **v0.6.0** 宣告作廢，僅保留舊版相容（詳見[裝置金鑰登入（已作廢）](device-login.md)），新專案請改用 `modules/pubkeyauth`。
 
 ---
@@ -125,3 +129,5 @@ func buildUnifiedAuthPipeline(
 3. **[API Key 認證（`modules/apikey`）](api-keys.md)** — 建立者權限天花板、零停機輪換寬限期、`OnRevoked` 鉤子、到期提醒排程與完整 `Pipeline`／`Authorizer` 串接。
 4. **[公鑰帶外註冊與挑戰—回應認證（`modules/pubkeyauth`，v0.6.0 新增）](pubkey-auth.md)** — 本機 Ed25519 金鑰對、帶外註冊、RFC 10027 Section 6.1.16 反向確認碼、手動匯入公鑰、三標頭 NUL 分隔 Audience 綁定單次挑戰驗證與雙重證明金鑰輪換（取代已作廢的 [`modules/deviceauth`](device-login.md)）。
 5. **[OIDC Server（`modules/oidcserver`，`v0.9.0`）](oidcserver.md)** — 以既有 `modules/identity` 帳號擔任 OpenID Provider（OP），提供授權碼 + PKCE、Client 註冊、ID／Access Token 簽發、MFA 串接與管理 API（獨立 Go 子模組，可透過 `go get github.com/pangolin-framework/pangolin/modules/oidcserver@v0.11.1` 安裝）。
+6. **[WebAuthn / Passkeys（`modules/identity/webauthn`，`v0.12.0`）](webauthn.md)** — 100% 純標準庫 CBOR／COSE、同步型 Passkey 複製偵測、防誤鎖、`SessionAuthenticationStore` 原子證據與 AAL3 `ACRProvider`。
+7. **[SCIM 2.0 目錄同步（`modules/scim`，`v0.12.0`）](scim.md)** — 純標準庫 RFC 7643／7644 入站佈建、Entra ID／Okta PATCH 相容、`If-Match` 樂觀鎖、來源隔離角色同步與單一 UOW 離職即時斷流。

@@ -1,5 +1,6 @@
 ---
 title: オブジェクト協調：外部メタデータ・チェックアウトロック・共有リンク v2
+sidebar_label: オブジェクト協業
 description: modules/objectmetadata、modules/objectlocking、modules/sharelink v2 で多相業務オブジェクトに非侵襲の協調機能を追加します。
 ---
 

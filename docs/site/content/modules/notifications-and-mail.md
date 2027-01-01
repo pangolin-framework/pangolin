@@ -1,5 +1,6 @@
 ---
 title: 通知中心與純標準庫寄信
+sidebar_label: 通知與寄信
 description: 使用 platform/mail 寄送防 CRLF 注入郵件，並透過 modules/notification 管理站內收件匣與強制安全分類訂閱偏好。
 ---
 

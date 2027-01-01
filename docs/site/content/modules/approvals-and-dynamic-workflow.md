@@ -1,5 +1,6 @@
 ---
 title: 簽核治理、Maker-Checker 與動態工作流
+sidebar_label: 簽核與動態工作流
 description: 使用 modules/workflow 動態發布不可變版本流程圖，並以 modules/approval 實作防自簽、快照雜湊校驗與會簽/多數決。
 ---
 
@@ -52,4 +53,15 @@ func snapshotDigest(payload map[string]any) (string, error) {
 }
 ```
 
-使用 `ConditionalDefinitionSpec` 和內嵌 `StepSpec` 的 `ConditionalStepSpec` 定義分支。用 `PublishConditionalDefinition` 發布，再用 `GetConditionalDefinition` 載入指定版本，交給 `CompileDefinitionSpecWithConditions` 編譯。兩種定義共用版本序列。一般讀取入口遇到條件分支會回傳 `workflow.ErrInvalid`。
+### 條件分支定義（`ConditionalDefinitionSpec`）
+
+:::tip[New in v0.12.0]
+搭配 `modules/workflow/cel` 支援宣告式條件分支，維持既有 `workflow.StepSpec` 結構形狀相容。
+:::
+
+使用 `ConditionalDefinitionSpec` 和內嵌 `StepSpec` 的 `ConditionalStepSpec` 定義分支。用 `PublishConditionalDefinition` 發布，再用 `GetConditionalDefinition` 載入指定版本，交給 `CompileDefinitionSpecWithConditions` 編譯。兩種定義共用版本序列，一般讀取入口遇到條件分支會回傳 `workflow.ErrInvalid`。條件運算式語法與規則治理詳見 **[決策核心、CEL / DMN 規則與狀態化條件引擎](decisions-and-rules.md)**。
+
+## 下一步
+
+- 學習 CEL 分支條件與決策引擎：**[決策核心、CEL / DMN 規則與狀態化條件引擎](decisions-and-rules.md)**。
+- 回顧長流程與 Saga 編排：**[工作流與 Saga](workflow-and-saga.md)**。

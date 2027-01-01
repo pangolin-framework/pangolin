@@ -9,29 +9,40 @@ import TabItem from '@theme/TabItem';
 
 > **アーキテクチャ上の現在地**: `バージョンガバナンスとメンテナンス` **`[ 正式リリース Tag の固定 -> アップグレード影響プレビュー (upgrade plan) -> バックアップと移行 -> 検証とロールバック計画 ]`**
 
-本ドキュメントは **panGOlin v0.11.1** 正式リリースに対応しています（公開済みの `v0.11.0`・`v0.10.0`・`v0.9.2`・`v0.9.1`・`v0.8.5`・`v0.8.3`・`v0.8.2`・`v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置き換えられました）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
+本ドキュメントは開発中の **panGOlin v0.12.0-dev** に対応しています（最新公開安定版は **`v0.11.1`**。公開済みの `v0.11.0`・`v0.10.0`・`v0.9.2`・`v0.9.1`・`v0.8.5`・`v0.8.3`・`v0.8.2`・`v0.8.1`・`v0.7.1`・`v0.6.0`・`v0.5.1`・`v0.4.0`・`v0.3.0`・`v0.2.0`・`v0.1.0` はヘッダーのバージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置き換えられました）。今後の新バージョン公開後も、過去のドキュメントおよびサンプルコードは凍結・保存されます。
 
 ---
 
-## `v0.11.1` から `v0.12.0-dev` へのアップグレード（プレビュー：決定エンジン・WebAuthn/Passkeys・SCIM 2.0・契約強化）
+## `v0.11.1` から `v0.12.0-dev` へのアップグレード（プレビュー：決定エンジン・WebAuthn/Passkeys・SCIM 2.0・シークレット Builder・Mode C 外部認可・ページング DTO）
 
 :::tip[New in v0.12.0-dev]
-`v0.12.0-dev` は `v0.11.1` 上に構築され、決定／ルールエンジン（`modules/decisions`・`modules/decisions/cel`・`modules/decisions/stateful`・`modules/decisions/ai`）、WebAuthn/Passkeys（`modules/identity/webauthn`）、SCIM 2.0（`modules/scim`）、および宣言的条件ワークフロー（`modules/workflow/cel`）を追加します。既存の `workflow.StepSpec` および `identity.Session` の構造体形状と比較可能性は、独立した `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` および `SessionAuthenticationStore` 契約により維持されます。
+`v0.12.0-dev` は `v0.11.1` 上に構築され、5 つの柱を追加します：(1) 決定／ルールエンジン（`modules/decisions`・`modules/decisions/cel`・`modules/decisions/stateful`・`modules/decisions/ai`・`modules/workflow/cel`）；(2) WebAuthn/Passkeys（`modules/identity/webauthn`）および SCIM 2.0（`modules/scim`）；(3) 並べ替え可能 `config.Builder`・マルチソース `SecretStore`・純 Go `kernel/config/oskeyring`；(4) 動的・外部認可 Mode C（ADR28、`security/scope/external`・`modules/externalcred`・`modules/decisions/policy`）；(5) 統一ページング契約・Keyset SQL・型安全 Query DTO（ADR29、`application/paging`・`TypedQueryEndpoint`）。既存の `workflow.StepSpec` および `identity.Session` の構造体形状と比較可能性は、独立した `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` および `SessionAuthenticationStore` 契約により維持されます。**正式な `v0.12.0` タグは未公開のため、本番プロジェクトは引き続き `@v0.11.1` に固定してください。**
 :::
 
-1. **追加型マイグレーション（`4970001`–`4970006`、有効化モジュールのみ適用）**：
+1. **追加型マイグレーション（`4970001`–`4970006` および `4980001`–`4980002`、有効化モジュールのみ適用）**：
    - `4970001_decisions.sql`（`modules/decisions/database`、3 エンジン）
    - `4970002_decisions_cel.sql`（`modules/decisions/cel/database`、3 エンジン）
    - `4970003_decisions_stateful.sql`（`modules/decisions/stateful/database`、3 エンジン）
    - `4970004_identity_webauthn.sql`（`modules/identity/webauthn/database`、3 エンジン）
    - `4970005_scim.sql`（`modules/scim/database`、3 エンジン）
    - `4970006_identity_session_webauthn.sql`（`modules/identity/database`、3 エンジン；認証方式の証跡を同一トランザクションで保存する `session_authentications` テーブルを追加）
-2. **認証キャッシュ契約と自動復旧**：
+   - `4980001_policy_role_templates.sql`（`security/policy/database`、3 エンジン；3 層ロールテンプレート上書き）
+   - `4980002_externalcred.sql`（`modules/externalcred/database`、3 エンジン；`id_token` 不要 S256 PKCE OAuth2 とマシン資格情報ストア）
+2. **並べ替え可能設定・マルチソースシークレット・`oskeyring`**：
+   - 後方互換の 5 層 `config.NewLoader`（`defaults < file < secrets < environment < cli`）を維持し、並べ替え可能な `config.Builder` と `app.WithConfigBuilder`（`app.Sources` とは排他）を追加しました。
+   - 純標準ライブラリ `SecretStore` 群（`MapStore`・`ChainStore`・`RouterStore`・`DirStore`・`UserSecretsStore`・`KeyPerFileProvider`）および純 Go／CGO ゼロの `kernel/config/oskeyring`（Windows 上限 2560 bytes、ヘッドレス Linux では `ErrUnavailable`）を [`pangolin secrets`](cli-secrets.md) とともに提供します。詳細は [設定 Builder とマルチソースシークレット](../fundamentals/secrets.md) を参照してください。
+3. **動的・外部認可（Mode C、ADR28）**：
+   - `security/scope/external`（UOW 外でプリフェッチして HMAC-SHA256 で `ScopeBinding.AuthorityRevision` に署名、`ForbidFetchInWriteTx = true`）、`policy.RoleResolver`／`RuleEvaluator`／`BatchRuleEvaluator`／`RoleTemplateStore`、`modules/externalcred`（`keyring.PurposeExternalCred`）、および `modules/decisions/policy`（`RestrictOnly: true`、`Undetermined` は fail-closed）を追加しました。
+   - CLI に `pangolin module add <name> --preset scope --kind <KIND> --parent <PARENT> --authority external` を追加しました。`pangolin check` と `pangolin doctor` は非ブロッキングの `archguard.CheckAuthzDesign` を実行します（`pangolin.json` の `"strictAuthzDesign": true` で厳格化可能）。詳細は [動的・外部認可](../security/dynamic-and-external-authorization.md) を参照してください。
+4. **統一ページング契約と型安全 Query DTO（ADR29）**：
+   - 純標準ライブラリの `application/paging`（`PAGING_CONTRACT_PURITY` 検査）、`persistence/database` の `WhereBuilder.KeysetAfter`／`EntitySelect.After`（`PERSISTENCE_NO_APPLICATION_IMPORT` 検査）、`transport/http` の `DecodeQuery`／`TypedQueryEndpoint`（`AUTHZ_ENDPOINT_REQUIRES_POLICY` 対象）、および `VersionedRouter` の OpenAPI 3.1 DTO スキーマ自動生成を追加しました。
+   - 既存 Store 契約を維持したまま 5 モジュール（`modules/identity`・`modules/filemanagement`・`modules/objectversioning`・`security/policy`・`platform/features`）に任意の `Paged*Store` を追加し、`--preset crud` でページング DTO 垂直スライスを直接生成できます。詳細は [統一ページングと Query DTO](../data/paging-and-dto.md) を参照してください。
+5. **認証キャッシュ契約と自動復旧**：
    - カスタムの `identity.Store`／`apikey.Store` ラッパーは `AuthSnapshotValidator`／`KeySnapshotValidator` を転送する必要があります。未転送の場合、`NewService` は警告を出力しキャッシュを無効化して Store を直接参照します。
    - キャッシュヒット時も、書き込み側がキャッシュ接続を失った場合に他インスタンスで即時失効させるため、軽量な `SELECT 1` ライブ検証（`ValidateAuthSnapshot`／`KeySnapshotCurrent`）を 1 回実行します。
    - エポックの削除と置換が両方失敗した場合、`modules/internal/authcache.Guard` は未反映キーを上限 4096 件まで記録して一時的にキャッシュをバイパスし、復旧後に `BypassOrRecover` が単一実行で補完して自動再開します（上限超過時のみメモリ保護のため永続バイパスへ移行）。
    - ゼロ値 `kernel/cache.Key` は JSON `null` としてシリアライズされ、トップレベルの `null` は何も変更せずスキップされるため、構造体の任意フィールドと互換性を保ちます。
-3. **ライフサイクル・フック・クエリ強化**：
+6. **ライフサイクル・フック・クエリ強化**：
    - `identity.Service.ActivateAccountSystem` は `StateSuspended -> StateActive` のみを許可し（`StateActive` に対しては冪等、承認待ちや却下済みアカウントを `ErrInvalid` で拒否して承認フローのバイパスを防止）、SCIM の `CreateUser` は `InitialState: identity.StateActive` を明示します。
    - すべての `identity.Config.OnSessionRevoked` と `apikey.Config.OnRevoked` コールバックは `uow.AfterCommit` でコミット後へ遅延実行されます。`apikey/database.Store.RevokeCreatorBoundByUser` は書き込みロック付きの再読み取りループと `secret_hash` 条件更新を用い、並行作成・ローテーション下でも失効した全キーを確実に返却します。
    - `oidcserver.Server.RevokeSubjectGrants` は既存の暗号化 Store 内に有効主体インデックスを保持し（新規 SQL マイグレーション不要、定常時 `O(K)` 参照；新規テナントは初回クライアント／DCR 登録時に有効化、既存テナントは `RevokeSubjectGrants` 時に上限付きでバックフィル、`Cleanup` は孤立エントリの削除のみ担当）。
@@ -53,7 +64,7 @@ import TabItem from '@theme/TabItem';
    # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis,
    # platform/tabular/excel
    ```
-2. **CLI 生成プロジェクト**: `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` を導入し、プロジェクトルートで [ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください。
+2. **CLI 生成プロジェクト**: `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` を導入し、プロジェクトルートで [ランタイムの更新](cli-upgrade.md)（`pangolin upgrade`）を実行してください。
 3. **互換性とマイグレーション**：データベースマイグレーションは不要です。`tenancy.DefaultHostTenantID` は `"host"` のまま後方互換を維持します。詳細: [v0.11.1 リリースノート](https://github.com/pangolin-framework/pangolin/blob/v0.11.1/docs/release-notes/0.11.1.md)。
 
 ---
@@ -72,7 +83,7 @@ import TabItem from '@theme/TabItem';
    # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis,
    # platform/tabular/excel
    ```
-2. **CLI 生成プロジェクト**: `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` を導入し、プロジェクトルートで [ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください。
+2. **CLI 生成プロジェクト**: `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1` を導入し、プロジェクトルートで [ランタイムの更新](cli-upgrade.md)（`pangolin upgrade`）を実行してください。
 3. **追加型マイグレーション（`4959999` PG/MySQL および `4960001`–`4960018`、有効化モジュールのみ適用）**：
    - `4960001_scope_authority_open_catalog.sql`（`persistence/scopecatalog`、PostgreSQL 専用）
    - `4960002_aiworkspace_ancestry_rls.sql`（`modules/aiworkspace/database`、PostgreSQL 専用）
@@ -101,7 +112,7 @@ import TabItem from '@theme/TabItem';
 :::
 
 1. **ルートおよび使用中のオプションサブモジュールを更新**: 上記「`v0.11.0` から `v0.11.1` へのアップグレード」の手順に従い、最新の `v0.11.1` パッケージおよび CLI を導入してください。
-2. **CLI 生成プロジェクト**: 上記の `v0.11.1` CLI を使用して [ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください（`upgrade runtime` 時に `AGENTS.md`・`CLAUDE.md`・`.github/copilot-instructions.md`・`.cursor/rules/pangolin.mdc` の 4 種の AI ルールが同期更新されます）。
+2. **CLI 生成プロジェクト**: 上記の `v0.11.1` CLI を使用して [ランタイムの更新](cli-upgrade.md)（`pangolin upgrade`）を実行してください（`upgrade runtime` 時に `AGENTS.md`・`CLAUDE.md`・`.github/copilot-instructions.md`・`.cursor/rules/pangolin.mdc` の 4 種の AI ルールが同期更新されます）。
 3. **設定・挙動の確認**:
    - 既存 PostgreSQL 環境は既定で `database.postgres.rls_mode = enforced`（`FORCE RLS` + 3 ロール分離）を維持します。単一 Owner マネージド PG や段階移行時のみ `PANGOLIN_POSTGRES_RLS_MODE=app_only` を明示指定してください。
    - `pangolin module add <name> --preset crud --depends persistence,authorization` が実装されました。`--preset crud` の失敗を検証していた既存テストは未知の preset（例: `--preset unknown`）へ更新してください。
@@ -117,7 +128,7 @@ import TabItem from '@theme/TabItem';
 :::
 
 1. **ルートおよび使用中のオプションサブモジュールを更新**: 上記「`v0.11.0` から `v0.11.1` へのアップグレード」の手順に従い、最新の `v0.11.1` パッケージおよび CLI を導入してください。
-2. **CLI 生成プロジェクト**: 上記の `v0.11.1` CLI を使用して [ランタイムの更新](cli-openapi-upgrade.md)（`pangolin upgrade`）を実行してください。
+2. **CLI 生成プロジェクト**: 上記の `v0.11.1` CLI を使用して [ランタイムの更新](cli-upgrade.md)（`pangolin upgrade`）を実行してください。
 3. **設定変更（`modules/pubkeyauth` fail-closed 必須化）**:
    - `pubkeyauth.Config.Accounts`（`pubkeyauth.AccountChecker`）が**既定で必須**となりました。未指定または typed-nil の場合、`NewService` は `ErrAccountCheckerRequired` を返します。
    - `*modules/identity.Service` は `CheckAccountActive(ctx, tenantID, accountID) error` をそのまま満たすため、ラッパーやモジュール間 import なしで `Accounts: idSvc` を渡せます。任意で `Membership: scopeRegistry` を指定すると `Key.Scope` 所属も再検証します。
@@ -161,14 +172,14 @@ import TabItem from '@theme/TabItem';
 
 ## `v0.8.3` から `v0.8.5` へのアップグレード
 
-Go モジュールを更新するか、v0.8.5 の CLI で[同梱ランタイムを更新](cli-openapi-upgrade.md)してください。データベースのマイグレーションは不要です。[有効な権限一覧](../security/authorization.mdx)でボタンの表示を制御している場合は、一覧を再取得し、組織が制限した操作が非表示になることを確認してください。
+Go モジュールを更新するか、v0.8.5 の CLI で[同梱ランタイムを更新](cli-upgrade.md)してください。データベースのマイグレーションは不要です。[有効な権限一覧](../security/authorization.mdx)でボタンの表示を制御している場合は、一覧を再取得し、組織が制限した操作が非表示になることを確認してください。
 
 ## `v0.8.2` から `v0.8.3` へのアップグレード
 
 1. データベースをバックアップし、Runner と有効なモジュールを一緒に更新します。既定の順不同適用を有効にしたまま、サービスの起動前にマイグレーションを実行します。厳密な昇順モードでは、番号の小さい未適用の処理が拒否されます。
 2. **MySQL 8.4** では、[Organization と Jobs のマイグレーション](../data/migrations.md)の前に関連する書き込みを停止します。`3100000` と `4000000` は親テーブルがすでに `utf8mb4_bin` の場合に対応します。`3100002` がエラー 3780 で失敗した場合はデプロイを再実行してください。親子の ID の大文字と小文字が一致しない場合は、元のテーブルと履歴を保持し、先にデータを照合してください。
 3. **PostgreSQL** では従来の Tenant マイグレーションのソースを維持し、`3100005` を適用します。[組織の権限設定](../security/organizations.md)に従って読み取り専用のログインを用意します。新しいテンプレートで `PANGOLIN_SCOPE_AUTHORITY_DSN` を省略すると従来の接続が使われます。
-4. **既存の CLI プロジェクト** では[ランタイムの更新](cli-openapi-upgrade.md)後にルートの `go.mod` を確認します。専用ログインを使う場合は新しい組織テンプレートの `foundation/profile.go`、`compose.yaml`、`deploy/init/002-organization.sql` と比較し、既存のデータベースにロールを別途設定してください。これらのプロジェクトファイルは自動的には上書きされません。
+4. **既存の CLI プロジェクト** では[ランタイムの更新](cli-upgrade.md)後にルートの `go.mod` を確認します。専用ログインを使う場合は新しい組織テンプレートの `foundation/profile.go`、`compose.yaml`、`deploy/init/002-organization.sql` と比較し、既存のデータベースにロールを別途設定してください。これらのプロジェクトファイルは自動的には上書きされません。
 
 ---
 

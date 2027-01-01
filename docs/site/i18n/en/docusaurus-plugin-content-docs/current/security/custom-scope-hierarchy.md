@@ -1,5 +1,6 @@
 ---
 title: Custom Scope Hierarchies and Scoped Robots
+sidebar_label: Custom Scope Hierarchy
 description: Mount multi-hop and diamond-DAG parallel isolation hierarchies using persistence/scopecatalog, security/scope/hierarchy, and CLI --preset scope with zero ALTER TABLE changes.
 ---
 

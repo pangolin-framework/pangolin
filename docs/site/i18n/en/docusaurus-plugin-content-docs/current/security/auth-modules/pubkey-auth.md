@@ -407,4 +407,4 @@ func clientRotateKey(
 
 ## Next Steps
 
-All four active built-in auth modules are ready! Continue to **[Persistent KeyRing](../keyring.md)** for key lifecycle management, or **[HTTP Entrypoints and Security Audit](../http-and-audit.md)** for v0.6.0 audit extensions, indexed attributes, and cursor pagination.
+Continue to the **[Auth Modules Overview](overview.md)** to explore **[WebAuthn / Passkeys](webauthn.md)** and **[SCIM 2.0 Provisioning](scim.md)**, visit **[Persistent KeyRing](../keyring.md)** for key lifecycle management, or read **[Audit Logging & Hash Chain](../../platform/audit-logging.md)** for v0.6.0 audit extensions, indexed attributes, and cursor pagination.

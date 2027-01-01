@@ -92,4 +92,4 @@ description: オプションの modules/organization モジュールについて
 
 ## 次のステップ
 
-**[HTTP エントリーと監査](http-and-audit.md)** へ進み、一連のセキュリティチェックをすべての HTTP API へ標準的に組み込み、否認防止可能な監査ログを記録する方法を学びましょう。
+**[HTTP リクエストパイプラインと Endpoints](http-and-audit.md)** および **[監査ログとハッシュチェーン](../platform/audit-logging.md)** へ進み、一連のセキュリティチェックをすべての HTTP API へ標準的に組み込み、否認防止可能な監査ログを記録する方法を学びましょう。

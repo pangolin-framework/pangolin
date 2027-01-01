@@ -318,4 +318,7 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 ## 次のステップ
 
 - Google・Microsoft Entra ID・Okta 連携を導入したい場合は **[OIDC 外部ログイン](oidc.md)** へ進みましょう。
+- フィッシング耐性 Passkeys／AAL3（マイグレーション `4970006` と `SessionAuthenticationStore`）が必要なら **[WebAuthn / Passkeys](webauthn.md)** をご覧ください。
+- 企業ディレクトリ同期と即時一括失効（厳格な `ActivateAccountSystem` 状態遷移を含む）が必要なら **[SCIM 2.0 プロビジョニング](scim.md)** をご覧ください。
 - バッチ処理や外部システム連携向けの認証が必要なら **[API Key 認証](api-keys.md)** をご覧ください。
+- アカウント一覧のカーソル／オフセットページング（`AccountPageStore`／`ListAccountsPage`）については **[統一ページング・Keyset SQL・型付き Query DTO](../../data/paging-and-dto.md)** を参照してください。

@@ -288,6 +288,6 @@ docker compose down --volumes --rmi local
 
 ## Next Steps
 
-- Browse all CLI subcommands, flags, and environment variables in the [pangolin CLI Reference](../reference/cli.md) (including [New Project](../reference/cli-new.md), [Add Module](../reference/cli-module.md), [Migrations & Doctor](../reference/cli-migrate-doctor.md), and [OpenAPI & Upgrade](../reference/cli-openapi-upgrade.md)).
+- Browse all CLI subcommands, flags, and environment variables in the [pangolin CLI Reference](../reference/cli.md) (including [New Project](../reference/cli-new.md), [Add Module](../reference/cli-module.md), [Migrations](../reference/cli-migrate-doctor.md), [Doctor](../reference/cli-doctor.md), [Seed](../reference/cli-seed.md), [Secrets](../reference/cli-secrets.md), [OpenAPI Export](../reference/cli-openapi-upgrade.md), and [Safe Upgrade](../reference/cli-upgrade.md)).
 - Add multi-tenant dynamic preferences and caching to your module: [Layered Settings and Features](../platform/settings.mdx).
 - Learn how to safely upgrade the framework runtime in generated projects: [Versioning and Upgrades](../reference/upgrading.md).

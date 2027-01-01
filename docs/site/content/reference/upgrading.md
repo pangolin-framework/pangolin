@@ -9,29 +9,40 @@ import TabItem from '@theme/TabItem';
 
 > **你在架構中的位置**：`版本治理與維護` **`[ 鎖定正式版本 Tag → 預覽升級影響（upgrade plan）→ 備份遷移 → 驗證與回滾預案 ]`**
 
-本文件對應 **panGOlin v0.11.1** 正式版本（已發布之 `v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
+本文件對應開發中的 **panGOlin v0.12.0-dev**（最新已發布正式版為 **`v0.11.1`**；已發布之 `v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0` 與 `v0.1.0` 完整文件保留於頁首版本選單中；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代）。未來發布新版本後，歷史版本文件與程式碼範例將會凍結保留。
 
 ---
 
-## 從 `v0.11.1` 升級至 `v0.12.0-dev`（預覽：決策引擎、WebAuthn/Passkeys、SCIM 2.0 與契約強化）
+## 從 `v0.11.1` 升級至 `v0.12.0-dev`（預覽：決策引擎、WebAuthn/Passkeys、SCIM 2.0、密鑰 Builder、Mode C 外部授權與統一分頁 DTO）
 
 :::tip[New in v0.12.0-dev]
-`v0.12.0-dev` 建構於 `v0.11.1` 之上，新增決策與規則模組（`modules/decisions`、`modules/decisions/cel`、`modules/decisions/stateful`、`modules/decisions/ai`）、WebAuthn/Passkeys（`modules/identity/webauthn`）、SCIM 2.0（`modules/scim`）與宣告式條件工作流（`modules/workflow/cel`）。同時維持 `workflow.StepSpec` 與 `identity.Session` 既有值語意與結構形狀相容（改採獨立 `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` 與 `SessionAuthenticationStore` 介面）。
+`v0.12.0-dev` 建構於 `v0.11.1` 之上，交付五大主軸：(1) 決策與規則模組（`modules/decisions`、`modules/decisions/cel`、`modules/decisions/stateful`、`modules/decisions/ai`、`modules/workflow/cel`）；(2) WebAuthn/Passkeys（`modules/identity/webauthn`）與 SCIM 2.0（`modules/scim`）；(3) 可重排 `config.Builder`、多來源 `SecretStore` 與純 Go `kernel/config/oskeyring`；(4) 動態與外部權限授權 Mode C（ADR28、`security/scope/external`、`modules/externalcred`、`modules/decisions/policy`）；(5) 統一分頁契約、Keyset SQL 與強型別 Query DTO（ADR29、`application/paging`、`TypedQueryEndpoint`）。同時維持 `workflow.StepSpec` 與 `identity.Session` 既有值語意與結構形狀相容（改採獨立 `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` 與 `SessionAuthenticationStore` 介面）。**尚未發布正式 `v0.12.0` tag，正式專案仍應固定 `@v0.11.1`。**
 :::
 
-1. **附加型遷移（`4970001`–`4970006`，僅套用啟用模組）**：
+1. **附加型遷移（`4970001`–`4970006` 與 `4980001`–`4980002`，僅套用啟用模組）**：
    - `4970001_decisions.sql`（`modules/decisions/database`，三庫）
    - `4970002_decisions_cel.sql`（`modules/decisions/cel/database`，三庫）
    - `4970003_decisions_stateful.sql`（`modules/decisions/stateful/database`，三庫）
    - `4970004_identity_webauthn.sql`（`modules/identity/webauthn/database`，三庫）
    - `4970005_scim.sql`（`modules/scim/database`，三庫）
    - `4970006_identity_session_webauthn.sql`（`modules/identity/database`，三庫；新增 `session_authentications` 表以同交易記錄驗證方法證據）
-2. **驗證快取契約與自癒行為**：
+   - `4980001_policy_role_templates.sql`（`security/policy/database`，三庫；三層角色模板覆寫）
+   - `4980002_externalcred.sql`（`modules/externalcred/database`，三庫；無 `id_token` S256 PKCE OAuth2 與機器憑證庫）
+2. **可重排組態、多來源 Secrets 與 `oskeyring`**：
+   - 保留向後相容的五層 `config.NewLoader`（`defaults < file < secrets < environment < cli`），新增可重排 `config.Builder` 與 `app.WithConfigBuilder`（與 `app.Sources` 互斥，同時傳入會拒絕啟動）。
+   - 新增純標準庫 `SecretStore` 家族（`MapStore`、`ChainStore`、`RouterStore`、`DirStore`、`UserSecretsStore`、`KeyPerFileProvider`）與純 Go 零 CGO `kernel/config/oskeyring`（Windows 單筆上限 2560 bytes；Linux 無 D-Bus 環境回傳 `ErrUnavailable`），搭配 CLI [`pangolin secrets`](cli-secrets.md)。詳見[可重排組態與多來源密鑰](../fundamentals/secrets.md)。
+3. **動態與外部權限授權（Mode C，ADR28）**：
+   - 新增 `security/scope/external`（交易外預取並以 HMAC-SHA256 簽入 `ScopeBinding.AuthorityRevision`，`ForbidFetchInWriteTx = true`）、`policy.RoleResolver`／`RuleEvaluator`／`BatchRuleEvaluator`／`RoleTemplateStore`、`modules/externalcred`（`keyring.PurposeExternalCred`）與 `modules/decisions/policy`（`RestrictOnly: true`，`Undetermined` fail-closed）。
+   - CLI 新增 `pangolin module add <name> --preset scope --kind <KIND> --parent <PARENT> --authority external`；`pangolin check` 與 `pangolin doctor` 執行非阻斷式 `archguard.CheckAuthzDesign`（可於 `pangolin.json` 顯式啟用 `"strictAuthzDesign": true`）。詳見[動態與外部權限授權](../security/dynamic-and-external-authorization.md)。
+4. **統一分頁契約與強型別 Query DTO（ADR29）**：
+   - 新增純標準庫 `application/paging`（由 `PAGING_CONTRACT_PURITY` 把關）、`persistence/database` `WhereBuilder.KeysetAfter`／`EntitySelect.After`（由 `PERSISTENCE_NO_APPLICATION_IMPORT` 把關）、`transport/http` `DecodeQuery`／`TypedQueryEndpoint`（納入 `AUTHZ_ENDPOINT_REQUIRES_POLICY`），以及 `VersionedRouter` 自動編譯 OpenAPI 3.1 DTO Schema。
+   - 五個內建模組新增選配 `Paged*Store` 介面（保留既有 Store 介面）：`modules/identity`、`modules/filemanagement`、`modules/objectversioning`、`security/policy` 與 `platform/features`；`--preset crud` 直接產生完整分頁 DTO 垂直切片。詳見[統一分頁契約與 Query DTO](../data/paging-and-dto.md)。
+5. **驗證快取契約與自癒行為**：
    - 自訂 `identity.Store` 或 `apikey.Store` 包裝層必須轉發 `AuthSnapshotValidator`／`KeySnapshotValidator`；未轉發時，`NewService` 會輸出警告並停用快取直接讀取 Store。
    - 正向快取命中仍會執行一次輕量級 `SELECT 1` 即時核對（`ValidateAuthSnapshot`／`KeySnapshotCurrent`），確保寫入端失去快取連線時其他實例仍可立即拒絕已撤銷或已輪替的憑證。
    - `modules/internal/authcache.Guard` 在版本鍵刪除與輪替皆失敗時，將漏失的鍵排入上限 4096 筆的待補清單並暫時略過快取；快取恢復後透過 `BypassOrRecover` 自動單一執行補清並恢復快取（超出上限才會永久略過以保護記憶體）。
    - `kernel/cache.Key` 零值序列化為 JSON `null`，頂層 `null` 反序列化為無操作，維持既有結構選填欄位的相容性。
-3. **生命週期、回呼與查詢行為強化**：
+6. **生命週期、回呼與查詢行為強化**：
    - `identity.Service.ActivateAccountSystem` 嚴格限制僅能從 `StateSuspended` 轉回 `StateActive`（對 `StateActive` 保持冪等，拒絕 `StatePending` 與 `StateRejected` 以防繞過審核流程）。SCIM `CreateUser` 改為顯式帶入 `InitialState: identity.StateActive`。
    - 所有 `identity.Config.OnSessionRevoked` 與 `apikey.Config.OnRevoked` 回呼統一透過 `uow.AfterCommit` 延後至交易提交後執行；`apikey/database.Store.RevokeCreatorBoundByUser` 改以寫入鎖定分批重讀迴圈與 `secret_hash` 條件更新，確保並發建立／輪替時不遺漏回傳已撤銷金鑰。
    - `oidcserver.Server.RevokeSubjectGrants` 使用既有加密 Store 維護有效主體索引（新租戶於首次建立 Client 或 DCR 註冊自動啟用，舊租戶於 `RevokeSubjectGrants` 有界回填，`Cleanup` 僅負責回收過期項目），將穩態撤銷收斂為 `O(K)` 查詢且免新增 SQL 遷移。
@@ -53,7 +64,7 @@ import TabItem from '@theme/TabItem';
    # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis,
    # platform/tabular/excel
    ```
-2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1`，於生成專案根目錄依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`。
+2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1`，於生成專案根目錄依 [Runtime 升級](cli-upgrade.md) 執行 `pangolin upgrade`。
 3. **相容性與遷移**：無需執行資料庫遷移；`tenancy.DefaultHostTenantID` 維持 `"host"`，既有資料與快取設定完全相容。完整清單見 [0.11.1 發布說明](https://github.com/pangolin-framework/pangolin/blob/v0.11.1/docs/release-notes/0.11.1.md)。
 
 ---
@@ -72,7 +83,7 @@ import TabItem from '@theme/TabItem';
    # persistence/bob, persistence/ent, platform/blob/s3, platform/cache/redis,
    # platform/tabular/excel
    ```
-2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1`，於生成專案根目錄依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`。
+2. **CLI 專案升級**：安裝 `go install github.com/pangolin-framework/pangolin/cmd/pangolin@v0.11.1`，於生成專案根目錄依 [Runtime 升級](cli-upgrade.md) 執行 `pangolin upgrade`。
 3. **附加型遷移（`4959999` PG/MySQL 與 `4960001`–`4960018`，僅套用啟用模組）**：
    - `4960001_scope_authority_open_catalog.sql`（`persistence/scopecatalog`，僅 PostgreSQL）
    - `4960002_aiworkspace_ancestry_rls.sql`（`modules/aiworkspace/database`，僅 PostgreSQL）
@@ -101,7 +112,7 @@ import TabItem from '@theme/TabItem';
 :::
 
 1. **更新根模組與選配子模組**：請直接依上方「從 `v0.11.0` 升級至 `v0.11.1`」安裝最新 `v0.11.1` 套件與 CLI。
-2. **CLI 專案升級**：請直接使用上方 `v0.11.1` CLI 並依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`（`upgrade runtime` 會同步維護 `AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` 與 `.cursor/rules/pangolin.mdc` 四份 AI 規則檔）。
+2. **CLI 專案升級**：請直接使用上方 `v0.11.1` CLI 並依 [Runtime 升級](cli-upgrade.md) 執行 `pangolin upgrade`（`upgrade runtime` 會同步維護 `AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` 與 `.cursor/rules/pangolin.mdc` 四份 AI 規則檔）。
 3. **組態與行為檢查**：
    - 既有 PostgreSQL 專案預設維持 `database.postgres.rls_mode = enforced`（`FORCE RLS` 與三角色分離）；僅於單一 Owner 雲端託管庫或舊系統共用同座資料庫漸進搬遷時顯式設定 `PANGOLIN_POSTGRES_RLS_MODE=app_only`。
    - `pangolin module add <name> --preset crud --depends persistence,authorization` 已正式實作；若既有測試斷言 `--preset crud` 失敗，請改測未知 preset（例如 `--preset unknown`）。
@@ -117,7 +128,7 @@ import TabItem from '@theme/TabItem';
 :::
 
 1. **更新根模組與選配子模組**：請直接依上方「從 `v0.11.0` 升級至 `v0.11.1`」安裝最新 `v0.11.1` 套件與 CLI。
-2. **CLI 專案升級**：請直接使用上方 `v0.11.1` CLI 並依 [Runtime 升級](cli-openapi-upgrade.md) 執行 `pangolin upgrade`。
+2. **CLI 專案升級**：請直接使用上方 `v0.11.1` CLI 並依 [Runtime 升級](cli-upgrade.md) 執行 `pangolin upgrade`。
 3. **組態必要更新（`modules/pubkeyauth` fail-closed）**：
    - `pubkeyauth.Config.Accounts`（`pubkeyauth.AccountChecker`）現改為**預設必填**：`NewService` 若收到 `nil` 或 typed-nil 會直接回傳 `ErrAccountCheckerRequired`。
    - `*modules/identity.Service` 直接實作 `CheckAccountActive(ctx, tenantID, accountID) error`，可直接傳入 `Accounts: idSvc`（零包裝、零跨模組 import）；另可選配 `Membership: scopeRegistry` 同步重驗 `Key.Scope` 成員資格。
@@ -161,14 +172,14 @@ import TabItem from '@theme/TabItem';
 
 ## 從 `v0.8.3` 升級至 `v0.8.5`
 
-更新 Go 模組，或使用 v0.8.5 CLI [升級內附 Runtime](cli-openapi-upgrade.md)。無需資料庫遷移。若前端依[有效權限清單](../security/authorization.mdx)顯示按鈕，請重新取得清單，確認受組織治理限制的操作已隱藏。
+更新 Go 模組，或使用 v0.8.5 CLI [升級內附 Runtime](cli-upgrade.md)。無需資料庫遷移。若前端依[有效權限清單](../security/authorization.mdx)顯示按鈕，請重新取得清單，確認受組織治理限制的操作已隱藏。
 
 ## 從 `v0.8.2` 升級至 `v0.8.3`
 
 1. 先備份資料庫，讓 Runner 與已啟用的模組一起升級。保留預設的亂序補跑，部署時先執行遷移，再啟動新版服務。嚴格遞增模式會拒絕補跑低版號。
 2. **MySQL 8.4** 套用 [Organization 與 Jobs 遷移](../data/migrations.md) 前先停止相關寫入。`3100000` 與 `4000000` 處理父表已改用 `utf8mb4_bin` 的情況。若先前 `3100002` 遇到 3780，直接重跑部署。若父子 ID 大小寫不符，先對帳，保留原表與遷移紀錄。
 3. **PostgreSQL** 保留原 Tenant 遷移來源並補跑 `3100005`。依[組織權限說明](../security/organizations.md)設定獨立唯讀帳號。新範本可用 `PANGOLIN_SCOPE_AUTHORITY_DSN`，未設定時沿用既有連線。
-4. **既有 CLI 專案** 執行 [Runtime 升級](cli-openapi-upgrade.md) 後，核對根目錄 `go.mod`。如需專用讀取帳號，請對照新版組織範本的 `foundation/profile.go`、`compose.yaml` 和 `deploy/init/002-organization.sql`，在既有資料庫另行設定角色。升級不會覆寫這些專案檔案。
+4. **既有 CLI 專案** 執行 [Runtime 升級](cli-upgrade.md) 後，核對根目錄 `go.mod`。如需專用讀取帳號，請對照新版組織範本的 `foundation/profile.go`、`compose.yaml` 和 `deploy/init/002-organization.sql`，在既有資料庫另行設定角色。升級不會覆寫這些專案檔案。
 
 ---
 

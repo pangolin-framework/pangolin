@@ -89,4 +89,4 @@ func buildSingleTenantEndpoints(
 
 ## 次のステップ
 
-- 続いて **[認可とリソースポリシー](authorization.mdx)** でロールと権限を設定するか、**[HTTP セキュリティ強化と SPA](http-hardening.md)** へ進みましょう。
+- 続いて **[認可とリソースポリシー](authorization.mdx)** でロールと権限を設定するか、**[リバースプロキシ信頼解決とセキュリティヘッダー](http-hardening.md)** へ進みましょう。

@@ -16,7 +16,7 @@ import TabItem from '@theme/TabItem';
 ## 1. 構文とフラグ一覧
 
 ```text
-pangolin new NAME --template modular-monolith [--with organization] [--realtime]
+pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]
 ```
 
 | 引数／フラグ | 必須 | デフォルト値 | 有効値と説明 |
@@ -25,6 +25,7 @@ pangolin new NAME --template modular-monolith [--with organization] [--realtime]
 | `--template` | いいえ | `modular-monolith` | プロジェクトテンプレート。現在は `modular-monolith` のみ対応 |
 | `--with` | いいえ | 空（`tenant-only`） | `organization` を指定すると `organization-enabled` プロファイルに切り替わります |
 | `--realtime` | いいえ | `false` | オプションの SignalR リアルタイム通信モジュール（`/hub`、`/hub/negotiate`、`REALTIME.md`）を追加します。デフォルトまたは `--with organization` と併用可能 |
+| `--postgres-rls` | いいえ | `enforced` | プロジェクト既定の PostgreSQL RLS モード（`enforced` または `app_only`）を `pangolin.json` と `foundation` に設定します（`PANGOLIN_POSTGRES_RLS_MODE` で上書き可） |
 
 ---
 
@@ -52,6 +53,9 @@ bookstore/
 ├── compose.yaml                # ローカル Docker Compose（postgres、idp、migrate、api）
 ├── Dockerfile / .dockerignore  # マルチバイナリビルド（api、migrate、devidp）
 ├── README.md / PROFILE.md      # プロジェクトおよび現在のプロファイル説明（--realtime 時は REALTIME.md も生成）
+├── AGENTS.md / CLAUDE.md       # AI ルールファイル（.github/copilot-instructions.md、.cursor/rules/pangolin.mdc を含む）
+├── .githooks/pre-commit        # pangolin check 鉄籠検査を自動実行
+├── archguard_test.go           # ルート直下のアーキテクチャ守護テスト（pangolin check で改ざん検知）
 ├── cmd/
 │   ├── api/main.go             # API エントリポイント（起動前にスキーマとプロファイル互換性を検証）
 │   ├── migrate/main.go         # デプロイ専用 DB マイグレーションエントリポイント（--seed 対応）
@@ -59,12 +63,10 @@ bookstore/
 ├── deploy/init/001-roles.sql   # ローカル DB 最小権限ロール初期化（app / worker / owner）
 ├── foundation/                 # プラットフォーム基盤モジュール：DB/UOW/Scope/Outbox を所有し公開契約を Export
 ├── internal/
-│   ├── app/                    # アプリケーションルートモジュール（HTTP ルート、Drain Participant、Migration 配線）
-│   ├── domain/                 # 純粋な Go ドメインモデルと単体テスト
-│   ├── application/            # ユースケース（application.Runner と明示的トランザクションポリシーを使用）
-│   └── infrastructure/         # リポジトリと SQL クエリ
+│   └── app/                    # アプリケーションルートモジュール（HTTP ルート、Drain Participant、Migration 配線）
 ├── modules/
-│   └── registry.go             # CLI 管理の UserRoot 集約ファイル（pangolin module add で更新）
+│   ├── registry.go             # CLI 管理の UserRoot 集約ファイル（pangolin module add で更新）
+│   └── books/                  # 標準サンプル業務モジュール（CHECK(scope_kind='tenant') の直書きなし）
 ├── contracts/runtime_test.go   # 生成プロジェクトの契約テスト
 └── framework/                  # CLI と同バージョンの同梱ランタイムソース（pangolin upgrade で管理）
 ```
@@ -163,12 +165,3 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## 次のステップ
 
 プロジェクトの作成と起動確認ができたら、次は **[モジュール追加：`pangolin module add`](cli-module.md)** で最初の独自業務モジュールを追加しましょう。
-
-
----
-
-## `v0.10.0` 追加オプションと出力
-
-- **`--postgres-rls=enforced|app_only`**：`pangolin.json` と `foundation` の既定 PostgreSQL RLS モードを指定します（`PANGOLIN_POSTGRES_RLS_MODE` で上書き可）。
-- **標準 `modules/books/` サンプル**：`internal/` から移行し、`CHECK(scope_kind='tenant')` を撤去しました。
-- **4 種類の AI ルールファイルとフック**：`AGENTS.md`・`CLAUDE.md`・`.github/copilot-instructions.md`・`.cursor/rules/pangolin.mdc`・`.githooks/pre-commit` を生成し、`pangolin upgrade runtime` 時に同期更新します。

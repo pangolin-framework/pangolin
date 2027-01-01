@@ -250,4 +250,4 @@ func cliRotateDeviceKey(ctx context.Context, devSvc *deviceauth.Service, deviceI
 
 ## Next Steps
 
-All four built-in auth modules are ready! Next, visit **[Persistent KeyRing](../keyring.md)** for key lifecycle management or **[HTTP Hardening & SPA](../http-hardening.md)** to harden your external HTTP boundary.
+You now understand the legacy `deviceauth` migration path; migrate to **[Public-Key Out-of-Band Auth (`modules/pubkeyauth`)](pubkey-auth.md)** and check the **[Auth Modules Overview](overview.md)** for all 7 active modules (including **[WebAuthn / Passkeys](webauthn.md)** and **[SCIM 2.0](scim.md)**), or continue to **[Persistent KeyRing](../keyring.md)** and **[Reverse-Proxy Trust & Security Headers](../http-hardening.md)**.

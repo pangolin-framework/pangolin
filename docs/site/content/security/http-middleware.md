@@ -144,7 +144,7 @@ func (m *ServerModule) Start(ctx context.Context, rt module.Runtime) error {
 
 ## 4. 安全不變量與官方中介順序
 
-搭配 [HTTP 入口與安全稽核](http-and-audit.md) 與 [HTTP 安全強化與 SPA](http-hardening.md) 時，受保護的 `Pipeline`／`Endpoints` 一律維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序，且 commit 成功後才寫 `2xx`、未知提交結果回傳 `UOW_COMMIT_UNKNOWN`。`ServerParticipant.Wrap` 必須保持在最外層負責 admission 與 drain。
+搭配 [HTTP 請求管線與 Endpoints](http-and-audit.md) 與 [反向代理信任與安全標頭](http-hardening.md) 時，受保護的 `Pipeline`／`Endpoints` 一律維持 `Authenticate → ResolveTenant → ResolveScope` 固定順序，且 commit 成功後才寫 `2xx`、未知提交結果回傳 `UOW_COMMIT_UNKNOWN`。`ServerParticipant.Wrap` 必須保持在最外層負責 admission 與 drain。
 
 | 中介 | 需要的前置資料 | 建議位置 | 錯序／誤用後果 |
 |---|---|---|---|

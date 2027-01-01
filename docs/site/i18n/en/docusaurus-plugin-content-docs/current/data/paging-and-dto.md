@@ -6,6 +6,10 @@ description: Build bounded offset and keyset cursor pagination, explicit zero-re
 
 # Unified Paging, Keyset SQL & Typed Query DTOs
 
+:::tip[New in v0.12.0]
+This page documents the unified `application/paging` contract, `persistence/database` keyset SQL primitives, `transport/http` `TypedQueryEndpoint`, and automatic OpenAPI 3.1 DTO schemas (ADR29).
+:::
+
 panGOlin Framework provides full-stack pagination and DTO ergonomics across three strictly decoupled packages (ADR29), while preserving two deliberate non-goals: **no reflection AutoMapper and no universal `CrudAppService`**.
 
 ## 1. Pure Stdlib Paging Contract (`application/paging`)
@@ -79,3 +83,8 @@ func mapBooksPage[D any, R any](page paging.PageResult[D], fn func(D) R) paging.
   - `security/policy` (`PagedGrantStore`, `ListRolesPage`, `ListRoleAssignmentsPage`)
   - `platform/features` (`PagedEditionStore`, `ListEditionsPage`, batch-loading `edition_features` via `IN`)
 - `pangolin module add <name> --preset crud --depends persistence,authorization` generates `List<Entity>Query`, `EntityMeta` keyset `ListPage` (`MaxLimit: 101`), `paging.MapPage`, `GET /<name>` (`TypedQueryEndpoint`), and pagination/replay tests.
+
+## Next Steps
+
+- Combine with filters and complex query builders: **[Data Filtering & Queries](data-filtering-and-queries.md)**.
+- Scaffold a full paged CRUD vertical slice with the CLI: **[Adding Modules: `pangolin module add`](../reference/cli-module.md)**.

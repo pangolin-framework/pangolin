@@ -7,8 +7,8 @@ description: "pangolin secrets CLI のサブコマンド、フラグ、--service
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-:::tip[New in 0.12.0-dev]
-本ページは `v1.0.0` 凍結前に提供される **0.12.0-dev** の機能を紹介します（追加の外部依存ゼロ・純 Go・CGO ゼロ）。
+:::tip[New in v0.12.0]
+本ページは `pangolin secrets` ローカル開発シークレット管理コマンドを紹介します（追加の外部依存ゼロ・純 Go・CGO ゼロ）。
 :::
 
 > **関連コンセプト**: 並べ替え可能な `config.Builder`、参照専用マッピングファイル `appsettings.secrets.json`、コンテナマウント、および各種 `SecretStore` については、先に **[並べ替え可能な設定とマルチソース Secrets](../fundamentals/secrets.md)** を参照してください。

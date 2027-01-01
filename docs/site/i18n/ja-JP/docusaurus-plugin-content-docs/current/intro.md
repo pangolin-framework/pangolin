@@ -64,9 +64,9 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 
 ---
 
-## バージョン履歴と現在のサポート状況（v0.11.1）
+## バージョン履歴と現在のサポート状況（v0.12.0-dev）
 
-このブランチは **panGOlin Framework `v0.11.1`** 正式リリースに対応しています。リリース済み（`v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）のドキュメントは上部バージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置換されました。
+このブランチは現在開発中の **`panGOlin Framework v0.12.0-dev`** に対応しています。最新の公開済み正式リリースは **`v0.11.1`** です。リリース済み（`v0.11.1`、`v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）のドキュメントは上部バージョンメニューに凍結保存されており、`v0.7.0` と `v0.9.0` は `retract` されそれぞれ `v0.7.1` と `v0.9.1` 以降に置換されました。
 
 - **v0.1.0** — コア基盤
   - モジュールと UOW：Root 組み立て・コンストラクタ DI・階層設定・グレースフル停止・UOW（`Required`／`RequiresNew`）・`CommandResult`／`QueryResult`
@@ -98,7 +98,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   - `v0.8.1–v0.8.2`：[アイドルタイムアウト／`IssuerURL` 修正](security/auth-modules/accounts.md)・[順不同マイグレーション補完](data/migrations.md)・[`AuthzTimingInUOW`](security/authorization.mdx)・[`RowLock`／`AdvisoryXactLock`](data/database.md)・[API Key ページング（`4930001`）](security/auth-modules/api-keys.md)
   - `v0.8.3–v0.8.5`：MySQL Organization／Jobs 外部キーおよび PG 読み取りロール修正、[有効な権限一覧](security/authorization.mdx)の修正
 - **v0.9.x** — Nested UOW・Web／MVC・OIDC Server・AI／MCP（`v0.9.0` は `retract`・`v0.9.1` で置換）
-  - `v0.9.0–v0.9.1`：[Nested UOW と値オブジェクト](data/value-objects.md)・[`modules/oidcserver`](security/auth-modules/oidcserver.md)・[HTTP ミドルウェア](security/http-middleware.md)・[MVC／Pages／Web リソース](security/web-resources-mvc-pages.md)・[AI／Workspace／MCP](ai/index.md)・`persistence/ent`・実 `go get` CI ゲート
+  - `v0.9.0–v0.9.1`：[Nested UOW と値オブジェクト](data/value-objects.md)・[`modules/oidcserver`](security/auth-modules/oidcserver.md)・[HTTP ミドルウェア](security/http-middleware.md)・[MVC／Pages／Web リソース](security/web-resources-mvc-pages.md)・[AI／Workspace／MCP](ai/index.md)・[`persistence/ent`](data/ent-adapter.md)・実 `go get` CI ゲート
   - `v0.9.2`：[`modules/pubkeyauth` 所有者アカウント活性チェック](security/auth-modules/pubkey-auth.md)（fail-closed `Config.Accounts`）
 - **v0.10.0** — AI ガードレール・`pangolintest`・Scope DAG・PG RLS 2 モード
   - 開発体験：[機能・パッケージ選定ガイド](getting-started/capability-catalog.md)（`llms.txt` 先頭組み込み）・[公開テストハーネス（`pangolintest`）](reference/testing-harness.md)・[`--preset crud`／`modules/books/`](reference/cli.md)
@@ -111,6 +111,12 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 - **v0.11.1** — 不具合修正（Hotfix）
   - 権威読み取りスナップショット再利用：[`security/scope/hierarchy`](security/custom-scope-hierarchy.md) が UOW 外での解決時に `internal/readsnapshot` を通じて `modules/organization` および `tenancy/database.Authority.Check` へ単一の読み取り専用 `*sql.Tx` を引き継ぎ、接続プール枯渇デッドロックとスナップショット不整合を解消
   - シングルテナントキャッシュ互換性：[`kernel/cache.Key`](platform/cache.md) で非公開の `host` フラグをパーティション名から分離し、既定シングルテナントの `tenancy.DefaultHostTenantID`（`"host"`）を `HostKey`（`:h:`）と構造的に分離したまま利用可能に修正
+- **v0.12.0-dev** — 決定・ルール・パスワードレス・SCIM 2.0・マルチソースシークレット・外部認可・ページング DTO（開発中）
+  - 決定・ルールエンジン：[`modules/decisions`・`cel`・`stateful`・`ai` および `modules/workflow/cel`](modules/decisions-and-rules.md)（`4970001`–`4970003`）と[条件分岐付き動的ワークフロー](modules/approvals-and-dynamic-workflow.md)
+  - パスワードレスとディレクトリ：[WebAuthn / Passkeys（`modules/identity/webauthn`・`4970004`・`4970006`）](security/auth-modules/webauthn.md)と [SCIM 2.0（`modules/scim`・`4970005`）](security/auth-modules/scim.md)
+  - 設定とシークレット：[並べ替え可能な `config.Builder`・マルチソース `SecretStore`・`kernel/config/oskeyring`](fundamentals/secrets.md)と [`pangolin secrets` CLI](reference/cli-secrets.md)
+  - 動的・外部認可（Mode C / ADR-28）：[`security/scope/external`・`RoleTemplateStore`（`4980001`）・`modules/externalcred`（`4980002`）・`modules/decisions/policy`](security/dynamic-and-external-authorization.md)・`--authority external`・非ブロック `CheckAuthzDesign`
+  - 統一ページングと Query DTO（ADR-29）：[`application/paging`・Keyset SQL・`DecodeQuery`・`TypedQueryEndpoint`・OpenAPI 3.1 自動 DTO スキーマ・5 モジュール `Paged*Store`](data/paging-and-dto.md)
 
 > **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。
 

@@ -206,7 +206,7 @@ Do **not point the API or Worker at the restored database** until all 4 checks p
 
 ## 4. Co-Versioned Upgrade Verification Flow
 
-Before upgrading, ensure the application Runtime, `pangolin` CLI, and target release version align (see [Choosing a Version and Upgrading](../reference/upgrading.md) and [Spec and Upgrade CLI Reference](../reference/cli-openapi-upgrade.md) for detailed steps). Run the following in sequence at the CLI-generated project root:
+Before upgrading, ensure the application Runtime, `pangolin` CLI, and target release version align (see [Choosing a Version and Upgrading](../reference/upgrading.md) and [Safe Upgrade CLI Reference](../reference/cli-upgrade.md) for detailed steps). Run the following in sequence at the CLI-generated project root:
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">

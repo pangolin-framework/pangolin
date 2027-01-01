@@ -1,5 +1,6 @@
 ---
 title: 公開統合テストハーネス（pangolintest）
+sidebar_label: テストハーネス
 description: 実 SQLite・Goose マイグレーション・UOW・identity.Pipeline・GrantAuthorizer を組み込む公開テストハーネス。
 ---
 

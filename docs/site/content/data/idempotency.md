@@ -93,7 +93,7 @@ func (s *Service) Create(
 }
 ```
 
-> 呼叫 `Service.Create` 前，入口仍須依[HTTP 與稽核](../security/http-and-audit.md)完成身分驗證與 Tenant／Scope 綁定。
+> 呼叫 `Service.Create` 前，入口仍須依[HTTP 請求管線與 Endpoints](../security/http-and-audit.md)完成身分驗證與 Tenant／Scope 綁定。
 
 ---
 

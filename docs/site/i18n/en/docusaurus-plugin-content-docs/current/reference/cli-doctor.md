@@ -28,6 +28,7 @@ Runs the following checks in sequence (2-minute timeout cap):
 | `[PASS] project files` | `pangolin.json` is valid and version-compatible with the CLI; `go.mod` and `modules/registry.go` are regular files | Not in project root, or key project files are missing or converted into symlinks |
 | `[PASS] runtime manifest` | `framework/go.mod` exists, and every managed file's SHA-256 in `runtime-manifest.json` matches local `framework/` | Manual edits inside `framework/`, or a corrupted `runtime-manifest.json` |
 | `[PASS] go build ./...` | Compiles the entire project with `go build -mod=readonly ./...` and verifies `go.mod` and `go.sum` are byte-identical before and after | Compilation errors, or `go.mod` / `go.sum` not yet tidied |
+| `[PASS] archguard check` / `[PASS] archguard` | Runs `pangolin check` (`archguard` AI iron cage, `archguard_test.go` integrity verification, and non-blocking `CheckAuthzDesign` `[ADVISORY]` warnings unless `"strictAuthzDesign": true`) | Guardrail violation, unapproved escape directive, or tampered `archguard_test.go` |
 | `[SKIP] database, requires --live` | Explicitly reports that database connectivity checks are skipped in offline mode | — |
 | `[SKIP] migrations, requires --live` | Explicitly reports that migration ledger checks are skipped in offline mode | — |
 
@@ -91,6 +92,8 @@ PANGOLIN_API_URL='http://127.0.0.1:18281' \
 [PASS] project files
 [PASS] runtime manifest
 [PASS] go build ./...
+[PASS] archguard check
+[PASS] archguard
 [PASS] compose state
 [PASS] database connection
 [PASS] migration ledger

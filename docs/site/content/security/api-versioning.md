@@ -6,7 +6,7 @@ description: 學習如何使用 transport/http.VersionedRouter 註冊版本化 A
 
 > **你在架構中的位置**：`HTTP 入口 →` **`[ transport/http.VersionedRouter（版本前綴 + 棄用標頭 + OpenAPI 匯出）]`** `→ 各版本 Handler / 未版本化健康檢查`
 >
-> **前置建議**：先閱讀[HTTP 入口與安全稽核](http-and-audit.md)與[HTTP 安全強化與 SPA](http-hardening.md)。
+> **前置建議**：先閱讀[HTTP 請求管線與 Endpoints](http-and-audit.md)與[反向代理信任與安全標頭](http-hardening.md)。
 
 :::tip[New in v0.3.0]
 `transport/http.VersionedRouter` 是 **v0.3.0** 新增的 API 版本路由與 OpenAPI 3.1 分組生成工具，完全以**應用程式實際註冊的路由**作為單一真相來源。

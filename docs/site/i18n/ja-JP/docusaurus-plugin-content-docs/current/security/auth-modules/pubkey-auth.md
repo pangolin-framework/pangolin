@@ -407,4 +407,4 @@ func clientRotateKey(
 
 ## 次のステップ
 
-現行 4 種類の組み込み認証モジュールを習得しました！次は **[永続キーリング（KeyRing）](../keyring.md)** または **[HTTP エントリーとセキュリティ監査（Pipeline & Audit）](../http-and-audit.md)** で v0.6.0 の監査拡張属性とカーソルページネーションを確認しましょう。
+続いて **[認証モジュール概要](overview.md)** から **[WebAuthn / Passkeys](webauthn.md)** や **[SCIM 2.0 プロビジョニング](scim.md)** を確認するか、**[永続キーリング（KeyRing）](../keyring.md)**、および v0.6.0 の監査拡張属性とカーソルページネーションを扱う **[監査ログとハッシュチェーン](../../platform/audit-logging.md)** へ進みましょう。

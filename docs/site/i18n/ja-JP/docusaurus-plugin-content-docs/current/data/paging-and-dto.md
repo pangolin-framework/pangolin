@@ -6,6 +6,10 @@ description: 純標準ライブラリの application/paging、persistence/databa
 
 # 統一ページング契約・Keyset SQL・型付き Query DTO
 
+:::tip[New in v0.12.0]
+本ページは統一ページング契約 `application/paging`、`persistence/database` Keyset SQL プリミティブ、`transport/http` `TypedQueryEndpoint`、および OpenAPI 3.1 DTO スキーマ自動生成（ADR29）を紹介します。
+:::
+
 panGOlin Framework は責務分離された 3 パッケージによってページングと DTO の利便性を提供します（ADR29）。なお、意図的な非目標として **リフレクション AutoMapper および汎用 `CrudAppService` は導入しません**。
 
 ## 1. 純標準ライブラリページング契約（`application/paging`）
@@ -79,3 +83,8 @@ func mapBooksPage[D any, R any](page paging.PageResult[D], fn func(D) R) paging.
   - `security/policy`（`PagedGrantStore`・`ListRolesPage`・`ListRoleAssignmentsPage`）
   - `platform/features`（`PagedEditionStore`・`ListEditionsPage`、`IN` クエリによる `edition_features` 一括取得）
 - `pangolin module add <name> --preset crud --depends persistence,authorization` は `List<Entity>Query`、`EntityMeta` keyset `ListPage`（`MaxLimit: 101`）、`paging.MapPage`、`GET /<name>`（`TypedQueryEndpoint`）、ページング／リプレイ検証テストを一括生成します。
+
+## 次のステップ
+
+- 複雑なフィルタ条件やクエリビルダーと組み合わせる：**[データフィルタリングとクエリ](data-filtering-and-queries.md)**。
+- ページング DTO を含む CRUD 垂直スライスを CLI で生成する：**[モジュール追加：`pangolin module add`](../reference/cli-module.md)**。

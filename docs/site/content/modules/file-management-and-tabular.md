@@ -1,5 +1,6 @@
 ---
 title: 虛擬檔案管理與串流表格匯出入
+sidebar_label: 檔案管理與表格
 description: 使用 modules/filemanagement 管理目錄樹與配額預留，並以 platform/tabular（CSV）及獨立子模組 platform/tabular/excel（XLSX）安全匯出入資料。
 ---
 

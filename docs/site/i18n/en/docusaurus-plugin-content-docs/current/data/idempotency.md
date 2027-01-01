@@ -93,7 +93,7 @@ func (s *Service) Create(
 }
 ```
 
-> Before calling `Service.Create`, the entry point must still complete authentication and Tenant/Scope binding as described in [HTTP & Audit](../security/http-and-audit.md).
+> Before calling `Service.Create`, the entry point must still complete authentication and Tenant/Scope binding as described in [HTTP Request Pipeline & Endpoints](../security/http-and-audit.md).
 
 ---
 

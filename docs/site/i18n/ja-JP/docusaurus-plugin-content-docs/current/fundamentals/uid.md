@@ -1,5 +1,6 @@
 ---
 title: 任意 DI UUID（kernel/uid）
+sidebar_label: DI 対応 UUID
 description: kernel/clock に準拠した外部依存ゼロの UUIDv7/v4 生成器と決定論的テストダブル。
 ---
 

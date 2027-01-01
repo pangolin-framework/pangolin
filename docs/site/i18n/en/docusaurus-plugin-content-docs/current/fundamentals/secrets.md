@@ -4,8 +4,8 @@ sidebar_label: "Secrets & Builder"
 description: "Learn panGOlin's dual-mode startup configuration (five-layer NewLoader and reorderable config.Builder), reference-only secret maps, pure-stdlib SecretStores, and pure-Go oskeyring."
 ---
 
-:::tip[New in 0.12.0-dev]
-This page documents the dual-mode configuration, multi-source secrets, and `kernel/config/oskeyring` features arriving before the `v1.0.0` freeze (zero new external dependencies, pure Go, no CGO).
+:::tip[New in v0.12.0]
+This page documents the dual-mode configuration, multi-source secrets, and `kernel/config/oskeyring` features (zero new external dependencies, pure Go, no CGO).
 :::
 
 > **Where You Are in the Architecture**: `Local Dev / Mounted Volumes / Env Vars` **`[ Resolve & Validate via SecretStore + config.Builder ]`** `→ Immutable config.Reader → Passed to Module Start`

@@ -1,5 +1,6 @@
 ---
 title: 仮想ファイル管理とストリーム表入出力
+sidebar_label: ファイル管理と表形式
 description: modules/filemanagement による仮想ディレクトリ・クォータ予約と、platform/tabular および独立サブモジュール platform/tabular/excel による安全な CSV/XLSX 入出力。
 ---
 

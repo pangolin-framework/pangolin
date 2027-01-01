@@ -7,8 +7,8 @@ description: "說明 pangolin secrets CLI 子命令、旗標、--service 自動�
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-:::tip[New in 0.12.0-dev]
-本頁介紹即將於 `v1.0.0` 前凍結的 **0.12.0-dev** 功能（零新增外部依賴、純 Go 無 CGO）。
+:::tip[New in v0.12.0]
+本頁介紹 `pangolin secrets` 本機開發密鑰管理指令（零新增外部依賴、純 Go 無 CGO）。
 :::
 
 > **相關概念**：若想了解可重排 `config.Builder`、參照檔 `appsettings.secrets.json`、容器掛載目錄與多種 `SecretStore`，請先閱讀 **[可重排組態與多來源密鑰（Secrets）](../fundamentals/secrets.md)**。
