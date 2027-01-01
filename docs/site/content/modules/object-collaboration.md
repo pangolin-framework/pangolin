@@ -1,5 +1,6 @@
 ---
 title: 物件協作：外掛詮釋資料、簽出鎖與分享連結 v2
+sidebar_label: 物件協作（中繼資料與鎖）
 description: 以 modules/objectmetadata、modules/objectlocking 與 modules/sharelink v2 為多型業務物件加上零侵略協作能力。
 ---
 

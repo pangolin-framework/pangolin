@@ -189,4 +189,5 @@ func NewDatabaseService(resource database.Resource) (*Service, error) {
 - **[PostgreSQL Adapter 組裝](postgresql.md)**（支援完整 RLS 與所有進階平台 Adapter）
 - **[MySQL Adapter 組裝](mysql.md)**
 - **[SQLite Adapter 組裝](sqlite.md)**（免安裝資料庫，適合輕量服務與本機整合測試）
+- 選配 ORM 橋接：**[Bob Adapter](bob-adapter.md)** 與 **[Ent Adapter](ent-adapter.md)**
 - 接著閱讀 **[Command 冪等與結果對帳](idempotency.md)** 與 **[部署資料庫遷移](migrations.md)**。

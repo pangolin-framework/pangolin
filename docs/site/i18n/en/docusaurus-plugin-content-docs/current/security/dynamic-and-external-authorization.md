@@ -6,6 +6,10 @@ description: Follow the 4-tier authorization ladder using security/scope/externa
 
 # Dynamic & External Authorization
 
+:::tip[New in v0.12.0]
+This page documents Mode C external authority authorization (`security/scope/external`), 3-layer role templates (`4980001`), the external credential vault (`modules/externalcred`, `4980002`), and the CEL policy bridge (`modules/decisions/policy`) (ADR28).
+:::
+
 When your platform reads permissions live from an external system (such as **Drone CI** calling a Git server, a **Kubernetes** control plane calling `SubjectAccessReview`, or **IAM / LDAP** groups) or evaluates contextual rules (maintenance windows, IP CIDRs, branch protection), follow panGOlin's **4-tier authorization decision ladder** instead of hardcoding rules inside `ScopeProvider.Authorize`.
 
 ## 1. 4-Tier Authorization Decision Ladder
@@ -23,6 +27,8 @@ When your platform reads permissions live from an external system (such as **Dro
 - **No double-fetch, no deadlocks**: Default `FreshnessWithinWindow` (`2s`) avoids calling the Git API twice when `ResolveScope` precedes a `ReadWrite` UOW; `ForbidFetchInWriteTx` defaults to `true`; `singleflight` deduplicates concurrent calls without poisoning waiters when the leader cancels.
 - **Fail-closed error mapping**: Upstream `401`/`403`/`404` map to `scope.ErrDenied` (`403`); `429`/`5xx`/timeouts map to `scope.ErrAuthorityUnavailable` (`503`), and L2 cache strictly enforces `MaxStale = 0`.
 - **Three-layer template precedence (migration `4980001_policy_role_templates.sql`)**: Per `role_id`, `instance permission_grants > tenant role_template_grants > system role_template_grants (tenant_id='')`; across different roles `Deny` always wins. `policy.Manager` requires `tenant` scope and validates `AllowedScopeKinds` against `targetScopeKind`.
+
+### Minimal Wiring Example
 
 For the full runnable example, see `examples/basics/external-authz/main.go` (run `go -C examples/basics run ./external-authz`):
 
@@ -70,3 +76,9 @@ func wireExternalScope(
 - **Non-blocking advisory**: `pangolin check` and `pangolin doctor` run `archguard.CheckAuthzDesign` and emit `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]` while keeping exit code `0` by default (opt-in `"strictAuthzDesign": true` in `pangolin.json`).
 - **External credential vault (`modules/externalcred`, migration `4980002`)**: Pure-stdlib S256 PKCE OAuth2 (no `id_token` required) and machine tokens encrypted under `keyring.PurposeExternalCred` with `singleflight` + `platform/lock` refresh and `RevokeAccountTokensHook()`.
 - **CEL policy bridge (`modules/decisions/policy`)**: One-way bridge to `policy.BatchRuleEvaluator` supporting `RestrictOnly: true`; `Undetermined` always fails closed.
+
+## Next Steps
+
+- Pair with decision tables and CEL rules: **[Decisions & Stateful Rules](../modules/decisions-and-rules.md)**.
+- Review permission definitions, grants, and role templates: **[Permission Definitions & Grants](permissions/definitions-and-grants.md)**.
+- Scaffold an external-authority scope module via CLI: **[Adding Modules: `pangolin module add`](../reference/cli-module.md)**.

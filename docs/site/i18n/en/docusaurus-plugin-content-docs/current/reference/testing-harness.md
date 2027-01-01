@@ -1,5 +1,6 @@
 ---
 title: Public Integration Test Harness (pangolintest)
+sidebar_label: Testing Harness
 description: Zero-boilerplate public test harness running real SQLite, Goose migrations, UOW, identity.Pipeline, and GrantAuthorizer.
 ---
 

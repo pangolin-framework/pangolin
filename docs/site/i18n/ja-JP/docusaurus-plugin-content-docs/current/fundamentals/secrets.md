@@ -4,8 +4,8 @@ sidebar_label: "Secrets と Builder"
 description: "panGOlin のデュアルモード起動設定（5 層 NewLoader と並べ替え可能な config.Builder）、参照専用 secrets マップファイル、純標準ライブラリ SecretStore、純 Go oskeyring を解説します。"
 ---
 
-:::tip[New in 0.12.0-dev]
-本ページでは、`v1.0.0` 凍結前に提供されるデュアルモード設定、マルチソース Secrets、および `kernel/config/oskeyring`（追加の外部依存ゼロ・純 Go・CGO ゼロ）を紹介します。
+:::tip[New in v0.12.0]
+本ページでは、デュアルモード設定、マルチソース Secrets、および `kernel/config/oskeyring`（追加の外部依存ゼロ・純 Go・CGO ゼロ）を紹介します。
 :::
 
 > **アーキテクチャ上の位置づけ**：`ローカル開発／コンテナマウント／環境変数` **`[ SecretStore と config.Builder で解決・検証 ]`** `→ 不変 config.Reader → モジュールの Start へ渡す`

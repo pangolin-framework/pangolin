@@ -172,5 +172,5 @@ func setupPersistentPermissionsHTTP(
 
 ## 下一步
 
-- 前往 **[HTTP 入口與稽核](../http-and-audit.md)**，將認證 Pipeline、權限授權、交易與安全拒絕日誌接進每支業務 API。
-- 前往 **[HTTP 安全強化與 SPA](../http-hardening.md)**，設定管理端與公開端點的安全標頭、CORS 與 Cookie CSRF 保護。
+- 前往 **[HTTP 請求管線與 Endpoints](../http-and-audit.md)** 與 **[稽核紀錄與雜湊鏈](../../platform/audit-logging.md)**，將認證 Pipeline、權限授權、交易與安全拒絕日誌接進每支業務 API。
+- 前往 **[反向代理信任與安全標頭](../http-hardening.md)**，設定管理端與公開端點的安全標頭、CORS 與 Cookie CSRF 保護。

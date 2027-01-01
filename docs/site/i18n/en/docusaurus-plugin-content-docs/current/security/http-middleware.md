@@ -144,7 +144,7 @@ func (m *ServerModule) Start(ctx context.Context, rt module.Runtime) error {
 
 ## 4. Security Invariants and Official Middleware Ordering
 
-When combined with [HTTP Entry & Audit](http-and-audit.md) and [HTTP Hardening & SPA](http-hardening.md), protected `Pipeline`/`Endpoints` keep the fixed `Authenticate → ResolveTenant → ResolveScope` sequence, commit before writing `2xx`, and report `UOW_COMMIT_UNKNOWN` for uncertain commit outcomes. Keep `ServerParticipant.Wrap` outermost for admission and drain.
+When combined with [HTTP Request Pipeline & Endpoints](http-and-audit.md) and [Reverse-Proxy Trust & Security Headers](http-hardening.md), protected `Pipeline`/`Endpoints` keep the fixed `Authenticate → ResolveTenant → ResolveScope` sequence, commit before writing `2xx`, and report `UOW_COMMIT_UNKNOWN` for uncertain commit outcomes. Keep `ServerParticipant.Wrap` outermost for admission and drain.
 
 | Middleware | Prerequisite Data | Recommended Layer | Consequence of Misordering / Misuse |
 |---|---|---|---|

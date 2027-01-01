@@ -34,7 +34,8 @@ my-app/
   cmd/
     api/main.go             ← [入口與組裝層] 讀取環境、建立 DB/Broker、將根模組交給 app.Run
     worker/main.go          ← [背景入口] 獨立啟動 Outbox/Inbox/Jobs Worker
-  internal/
+  modules/
+    registry.go             ← [模組註冊聚合] 匯出應用所有業務模組給根模組
     books/                  ← [功能模組 A：書籍]（先按擁有者切開）
       contracts/            ← 公開給其他模組呼叫的穩定介面與 DTO（僅跨模組需要時建立）
       domain/               ← 業務實體、值物件與不變條件（不依賴 DB/HTTP/框架 Runtime）
@@ -136,12 +137,12 @@ app.Run(ctx, rootModule, opts...)
 
 當你準備用 panGOlin 開發專案裡的第一個真實業務功能（例如「訂單 `orders`」）時，照著這個順序做最不容易走彎路：
 
-1. **先寫 Domain 與不變條件**（`internal/orders/domain/`）：定義資料結構、建構函式驗證規則與自己的 `Repository` 介面（Port），不引入任何框架 DB 套件。
-2. **撰寫 Application Use Case**（`internal/orders/application/`）：透過建構子接收 `uow.UnitOfWorkManager` 與 `domain.Repository`，用 `application.CommandResult`（寫入）與 `application.QueryResult`（查詢）包住交易邊界，敏感操作加上 `policy.Require`。
-3. **實作 Infrastructure Repository**（`internal/orders/infrastructure/`）：實作 `domain.Repository`，統一從回呼傳入的 `work` context 呼叫 `database.Current(work)` 與 `database.CurrentOwner(work)` 執行參數化 SQL，並撰寫對應的 SQL Migration（含租戶／Owner 條件與唯一鍵）。
-4. **掛接 Transport 入口**（`internal/orders/transport/http/`）：使用 `transport/http` 管線完成驗證、租戶解析與解碼，再呼叫 Application Service。
-5. **封裝成 panGOlin Module**（`internal/orders/module.go`）：宣告 `ModuleMetadata()`、`DependsOn()`，在 `Configure` 註冊建構子；若其他模組需要呼叫訂單服務，才把介面放進 `internal/orders/contracts/` 並由 `orders` 模組呼叫 `b.Services().Export(...)`。
-6. **掛回根模組並驗證**：在應用的根模組 `DependsOn()` 加入 `module.Of[orders.Module]()`，執行 `go test ./...` 與啟動檢查。
+1. **先寫 Domain 與不變條件**（`modules/orders/domain/`）：定義資料結構、建構函式驗證規則與自己的 `Repository` 介面（Port），不引入任何框架 DB 套件。
+2. **撰寫 Application Use Case**（`modules/orders/application/`）：透過建構子接收 `uow.UnitOfWorkManager` 與 `domain.Repository`，用 `application.CommandResult`（寫入）與 `application.QueryResult`（查詢）包住交易邊界，敏感操作加上 `policy.Require`。
+3. **實作 Infrastructure Repository**（`modules/orders/infrastructure/`）：實作 `domain.Repository`，統一從回呼傳入的 `work` context 呼叫 `database.Current(work)` 與 `database.CurrentOwner(work)` 執行參數化 SQL，並撰寫對應的 SQL Migration（含租戶／Owner 條件與唯一鍵）。
+4. **掛接 Transport 入口**（`modules/orders/transport/http/`）：使用 `transport/http` 管線完成驗證、租戶解析與解碼，再呼叫 Application Service。
+5. **封裝成 panGOlin Module**（`modules/orders/module.go`）：宣告 `ModuleMetadata()`、`DependsOn()`，在 `Configure` 註冊建構子；若其他模組需要呼叫訂單服務，才把介面放進 `modules/orders/contracts/` 並由 `orders` 模組呼叫 `b.Services().Export(...)`。
+6. **掛回根模組並驗證**：透過 `modules/registry.go`（CLI 生成專案由 `pangolin module add` 自動維護）在應用的根模組 `DependsOn()` 加入 `module.Of[orders.Module]()`，執行 `go test ./...` 與啟動檢查。
 
 ---
 

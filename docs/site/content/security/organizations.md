@@ -92,4 +92,4 @@ description: 深入了解可選 modules/organization 模組的組裝相依、成
 
 ## 下一步
 
-前往 **[HTTP 入口與稽核](http-and-audit.md)**，學習如何把整套安全檢查標準化地接進每支 HTTP API 並記錄不可抵賴的稽核日誌。
+前往 **[HTTP 請求管線與 Endpoints](http-and-audit.md)** 與 **[稽核紀錄與雜湊鏈](../platform/audit-logging.md)**，學習如何把整套安全檢查標準化地接進每支 HTTP API 並記錄不可抵賴的稽核日誌。

@@ -16,7 +16,7 @@ import TabItem from '@theme/TabItem';
 ## 1. 語法與旗標說明
 
 ```text
-pangolin new NAME --template modular-monolith [--with organization] [--realtime]
+pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]
 ```
 
 | 參數／旗標 | 必填 | 預設值 | 合法值與說明 |
@@ -25,6 +25,7 @@ pangolin new NAME --template modular-monolith [--with organization] [--realtime]
 | `--template` | 否 | `modular-monolith` | 專案範本，目前僅支援 `modular-monolith` |
 | `--with` | 否 | 空（`tenant-only`） | 傳入 `organization` 時切換為 `organization-enabled` Profile |
 | `--realtime` | 否 | `false` | 額外加入可選 SignalR 即時通訊模組（`/hub`、`/hub/negotiate` 與 `REALTIME.md`），可與預設或 `--with organization` 併用 |
+| `--postgres-rls` | 否 | `enforced` | 設定專案預設 PostgreSQL RLS 模式（`enforced` 或 `app_only`），寫入 `pangolin.json` 與 `foundation` 預設值，可於執行期以 `PANGOLIN_POSTGRES_RLS_MODE` 覆寫 |
 
 ---
 
@@ -52,6 +53,9 @@ bookstore/
 ├── compose.yaml                # 本機 Docker Compose（postgres、idp、migrate、api）
 ├── Dockerfile / .dockerignore  # 多二進位檔建置（api、migrate、devidp）
 ├── README.md / PROFILE.md      # 專案與當前 Profile 說明（--realtime 另含 REALTIME.md）
+├── AGENTS.md / CLAUDE.md       # AI 代理規範檔（另含 .github/copilot-instructions.md 與 .cursor/rules/pangolin.mdc）
+├── .githooks/pre-commit        # 自動執行 pangolin check 鐵籠護欄
+├── archguard_test.go           # 根目錄架構守護測試（由 pangolin check 防竄改）
 ├── cmd/
 │   ├── api/main.go             # API 入口（啟動前驗證 Schema 與 Profile 相容性）
 │   ├── migrate/main.go         # 部署專用資料庫遷移入口（支援 --seed）
@@ -59,12 +63,10 @@ bookstore/
 ├── deploy/init/001-roles.sql   # 本機資料庫最小權限角色初始化（app / worker / owner）
 ├── foundation/                 # 平台基礎模組：擁有 DB/UOW/Scope/Outbox 並 Export 公開契約
 ├── internal/
-│   ├── app/                    # 應用根模組（HTTP 路由、Drain Participant、Migration 組裝）
-│   ├── domain/                 # 純 Go 領域模型與單元測試
-│   ├── application/            # Use Case（使用 application.Runner 與明確交易政策）
-│   └── infrastructure/         # Repository 與 SQL 查詢
+│   └── app/                    # 應用根模組（HTTP 路由、Drain Participant、Migration 組裝）
 ├── modules/
-│   └── registry.go             # CLI 管理的 UserRoot 聚合檔（供 pangolin module add 更新）
+│   ├── registry.go             # CLI 管理的 UserRoot 聚合檔（供 pangolin module add 更新）
+│   └── books/                  # 標準示範業務模組（無寫死 CHECK(scope_kind='tenant')）
 ├── contracts/runtime_test.go   # 生成專案契約測試
 └── framework/                  # 與 CLI 同版的內附 Runtime 原始碼（由 pangolin upgrade 管理）
 ```
@@ -163,12 +165,3 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## 下一步
 
 專案建立並跑通後，接著學習用 **[新增模組：`pangolin module add`](cli-module.md)** 加入第一個自己的業務模組。
-
-
----
-
-## `v0.10.0` 新增選項與產出
-
-- **`--postgres-rls=enforced|app_only`**：設定專案預設 PostgreSQL RLS 模式（寫入 `pangolin.json` 與 `foundation` 預設值，可於執行期以 `PANGOLIN_POSTGRES_RLS_MODE` 覆寫）。
-- **標準 `modules/books/` 示範**：不再放置於 `internal/{domain,application,infrastructure}`，並移除 `tenant-only` 業務表上寫死的 `CHECK(scope_kind='tenant')`。
-- **四份 AI 規則檔與 Hook**：自動產出 `AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`.cursor/rules/pangolin.mdc` 及 `.githooks/pre-commit`（執行 `pangolin check`），並於 `pangolin upgrade runtime` 同步維護。

@@ -34,7 +34,8 @@ my-app/
   cmd/
     api/main.go             <- [Entry & Composition] Read env, wire DB/Broker, pass root module to app.Run
     worker/main.go          <- [Background Entry] Run Outbox/Inbox/Jobs workers independently
-  internal/
+  modules/
+    registry.go             <- [Module Registry] Aggregates application business modules for the root module
     books/                  <- [Module A: Books] (split by owner first)
       contracts/            <- Stable public interfaces and DTOs for other modules (created only when needed)
       domain/               <- Business entities, value objects, invariants (no DB/HTTP/runtime deps)
@@ -136,12 +137,12 @@ Incoming HTTP Write Request (e.g., POST /books)
 
 When you are ready to build your first real business module in panGOlin (for example `orders`), follow this sequence:
 
-1. **Write Domain and invariants first** (`internal/orders/domain/`): define structs, constructor validation rules, and your `Repository` interface (port) with zero framework DB imports.
-2. **Write Application Use Cases** (`internal/orders/application/`): accept `uow.UnitOfWorkManager` and `domain.Repository` via constructors, wrap transaction boundaries with `application.CommandResult` (writes) and `application.QueryResult` (reads), and guard sensitive operations with `policy.Require`.
-3. **Implement the Infrastructure Repository** (`internal/orders/infrastructure/`): implement `domain.Repository`, always obtain the controlled executor from the callback's `work` context via `database.Current(work)` and `database.CurrentOwner(work)` for parameterized SQL, and write the corresponding SQL migrations (including tenant/owner predicates and unique keys).
-4. **Attach the Transport entry point** (`internal/orders/transport/http/`): use the `transport/http` pipeline for authentication, tenant resolution, and decoding before calling the Application service.
-5. **Package as a panGOlin Module** (`internal/orders/module.go`): implement `ModuleMetadata()`, `DependsOn()`, and register constructors in `Configure`; only if another module needs to call your service, place the interface in `internal/orders/contracts/` and call `b.Services().Export(...)`.
-6. **Wire into the Root Module and verify**: add `module.Of[orders.Module]()` to your root module's `DependsOn()`, then run `go test ./...` and startup checks.
+1. **Write Domain and invariants first** (`modules/orders/domain/`): define structs, constructor validation rules, and your `Repository` interface (port) with zero framework DB imports.
+2. **Write Application Use Cases** (`modules/orders/application/`): accept `uow.UnitOfWorkManager` and `domain.Repository` via constructors, wrap transaction boundaries with `application.CommandResult` (writes) and `application.QueryResult` (reads), and guard sensitive operations with `policy.Require`.
+3. **Implement the Infrastructure Repository** (`modules/orders/infrastructure/`): implement `domain.Repository`, always obtain the controlled executor from the callback's `work` context via `database.Current(work)` and `database.CurrentOwner(work)` for parameterized SQL, and write the corresponding SQL migrations (including tenant/owner predicates and unique keys).
+4. **Attach the Transport entry point** (`modules/orders/transport/http/`): use the `transport/http` pipeline for authentication, tenant resolution, and decoding before calling the Application service.
+5. **Package as a panGOlin Module** (`modules/orders/module.go`): implement `ModuleMetadata()`, `DependsOn()`, and register constructors in `Configure`; only if another module needs to call your service, place the interface in `modules/orders/contracts/` and call `b.Services().Export(...)`.
+6. **Wire into the Root Module and verify**: register `module.Of[orders.Module]()` via `modules/registry.go` (maintained automatically by `pangolin module add` in CLI-generated projects), then run `go test ./...` and startup checks.
 
 ---
 

@@ -164,8 +164,8 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 
 ## 6. 可重排 `Builder`、多來源 Secrets 與 `pangolin secrets`
 
-:::tip[New in 0.12.0-dev]
-本小節記錄即將於 `v1.0.0` 前凍結的雙模式組態與多來源密鑰功能（零新增外部依賴）。
+:::tip[New in v0.12.0]
+本小節記錄雙模式組態與多來源密鑰功能（零新增外部依賴）。
 :::
 
 - **五層預設 Loader**：既有 `config.NewLoader(rules)` 向後相容擴充為 `defaults < file < secrets < environment < cli`。

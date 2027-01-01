@@ -16,7 +16,7 @@ import TabItem from '@theme/TabItem';
 ## 1. 語法與旗標說明
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local|external]
 ```
 
 | 參數／旗標 | 必填 | 預設值 | 說明 |
@@ -24,6 +24,9 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 | `NAME` | 是（須在 flags 之前） | 無 | 模組套件名稱。須符合 `^[a-z][a-z0-9_]{0,47}$`，不可為 Go 保留字或 `main`，亦不可與既有模組重名 |
 | `--depends` | 否 | 空 | 以逗號分隔的模組相依清單（例如 `persistence,authorization`、`organization`、`realtime` 或其他已註冊的使用者模組） |
 | `--preset` | 否 | 空（精簡骨架） | 傳入 `service` 生成精簡應用服務垂直切片、`crud` 生成完整合規 CRUD 垂直切片，或 `scope` 生成宣告式自訂權限階層模組（搭配 `security/scope/hierarchy` 與選配 `persistence/scopecatalog`，可與 `modules/organization` 並存）；未知 preset 一律拒絕 |
+| `--kind` | 否 | 依 `NAME` 推導 | 僅搭配 `--preset scope`：指定宣告式或外部權威之 `ScopeKind` 名稱（例如 `git.repo`） |
+| `--parent` | 否 | `tenant` | 僅搭配 `--preset scope`：指定父層 Scope 種類（例如 `tenant`） |
+| `--authority` | 否 | `local` | 僅搭配 `--preset scope`：選擇 `local`（本地目錄）或 `external`（Mode C 外部權威骨架，`security/scope/external`） |
 
 ---
 
@@ -152,12 +155,7 @@ Generated pricing preset skeleton
 | `dependency path <name> -> <dep>: missing module; valid candidates: ...` | 指定的相依模組尚未註冊，或目前 Profile 未啟用該能力（例如 `tenant-only` 下寫 `organization`） | 依錯誤訊息列出的 `valid candidates` 修正 `--depends` |
 | `module registry was edited; existing files preserved` | `modules/registry.go` 與 `pangolin.json` 推算出的內容不一致（被手動改動） | 還原 `modules/registry.go` 為 CLI 產生格式，或選擇自行手工維護模組接線 |
 | `module generation already in progress; project files preserved` | 專案根目錄存在 `.pangolin-module.lock` 併發鎖 | 等待另一個 CLI 指令完成；若確認前次程序異常中止，手動檢查後刪除殘留鎖檔 |
-| `unsupported preset "<name>": only "service" or "crud" is supported; no files changed` | 傳入了不支援的未知 preset 值 | 改用 `--preset service`、`--preset crud` 或省略 `--preset` |
-
-## 下一步
-
-為新建立的業務模組產生資料庫遷移並執行健康檢查：前往 **[遷移與健檢：`pangolin migrate` 與 `pangolin doctor`](cli-migrate-doctor.md)**。
-
+| `unsupported preset "<name>": only "service", "crud", or "scope" is supported; no files changed` | 傳入了不支援的未知 preset 值 | 改用 `--preset service`、`--preset crud`、`--preset scope` 或省略 `--preset` |
 
 ---
 
@@ -184,3 +182,8 @@ pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --aut
 ```
 
 產生之模組採 `security/scope/external` + `DefaultRoleTemplates()` + `*policy.GrantAuthorizer`（零 `AuthorizeFunc`、零硬寫規則），僅需實作 `authority.go` 中的 `FetchAuthority`。
+
+## 下一步
+
+- 為新建立的業務模組產生與套用資料庫遷移：前往 **[資料庫遷移：`pangolin migrate`](cli-migrate-doctor.md)**。
+- 執行離線與實機環境健檢：前往 **[環境健檢：`pangolin doctor`](cli-doctor.md)**。

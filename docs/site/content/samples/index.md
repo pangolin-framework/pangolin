@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 這一頁彙整了 panGOlin 所有可直接執行的範例程式。你可以先從**無需啟動外部服務**的基礎範例跑起，確認行為符合預期後，再直接參考或搬移到自己的專案。
 
-**選擇範例版本**　書店結帳需要包含 `examples/basics/checkout` 的 **v0.11.1**。已有這份原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
+**選擇範例版本**　以下多數範例位於已發布的 **v0.11.1** tag（`external-authz` 與 `paging-dto` 位於 **`v0.12.0-dev`** 開發原始碼）。已有倉庫原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
 
 若要執行已發布的 **v0.11.1** 基礎範例，可先執行 `git clone --branch v0.11.1 https://github.com/pangolin-framework/pangolin.git`，再從下載位置進入範例目錄。
 
@@ -46,6 +46,8 @@ cd pangolin/examples/basics
 | 手動檢查 Host 就緒狀態 | `go run ./lifecycle` | 兩個模組啟動後印出 `ready: true`，再反序停止 | [應用啟停](../fundamentals/application-startup.mdx) |
 | 獨立低階 DI 容器（`di.NewRegistry`／`Seal`） | `go run ./dependency-injection` | `Hello, Alice!` | [依賴注入](../fundamentals/dependency-injection.mdx) |
 | 權限判斷、User 明確 Deny 與 Feature 不授權 | `go run ./authorization` | `read allowed`、`write denied`、`feature enabled: write denied` | [權限與資源政策](../security/authorization.mdx) |
+| Mode C 外部權威、`RoleTemplateStore` 與 `GrantAuthorizer`（`v0.12.0-dev`） | `go run ./external-authz` | `external authorization allowed` | [動態與外部權限授權](../security/dynamic-and-external-authorization.md) |
+| 統一分頁契約、Keyset SQL、`DecodeQuery` 與 OpenAPI 3.1（`v0.12.0-dev`） | `go run ./paging-dto` | `page1=2 has_more=true page2=1 replay_rejected=true`、`keyset_sql_ok=true`、`decoded_org=acme decoded_limit=2 openapi_params_ok=true` | [分頁與 Query DTO](../data/paging-and-dto.md) |
 | 分層設定、配額與租戶快取 | `go run ./platform-services` | `Setting layers: [user tenant global config default]`、`Effective quota: 10` 等 8 行 | [分層設定與 Features](../platform/settings.mdx) |
 | 建立與反序列化版本化 Event Envelope | `go run ./event-envelope` | 事件 ID、型別、Schema 版本與書籍 JSON | [事件格式與設計](../events/integration-events.mdx) |
 | OpenTelemetry Trace、JSON Log 與 `/livez`／`/readyz` | `go run ./observability` | `Trace correlated: true`、`/livez: 204`、`/readyz: 204` | [觀測與 Health](../platform/observability.mdx) |
@@ -115,3 +117,5 @@ MODULEAPP_DEADLINE=2s go run .
    - 印出 5 行 `true`，實際驗證 `Required` 共根、`RequiresNew` 獨立提交、父回滾不影響子提交與舊 Scope 失效。
 3. **[用 CLI 生成獨立專案](../tutorials/generated-bookstore.md)**
    - 學會使用 `pangolin new` 產出專屬於你自己的專案骨架。
+
+> **其他需外部服務的範例**：`examples/basics/jetstream` 為 Bookstore 教學用的 NATS JetStream 串流初始化工具；`examples/realtime` 示範 SignalR 即時通訊 Hub（詳見 [SignalR 即時通知](../platform/realtime.md)）。

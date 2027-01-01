@@ -6,7 +6,7 @@ description: Learn how to register versioned API groups with transport/http.Vers
 
 > **Where You Are in the Architecture**: `HTTP Entry →` **`[ transport/http.VersionedRouter (Version Prefix + Deprecation Headers + OpenAPI Export) ]`** `→ Versioned Handlers / Unversioned Health Checks`
 >
-> **Recommended Prerequisites**: Read [HTTP Entrypoints & Audit](http-and-audit.md) and [HTTP Hardening & SPA](http-hardening.md) first.
+> **Recommended Prerequisites**: Read [HTTP Request Pipeline & Endpoints](http-and-audit.md) and [Reverse-Proxy Trust & Security Headers](http-hardening.md) first.
 
 :::tip[New in v0.3.0]
 `transport/http.VersionedRouter` is added in **v0.3.0**, using your **actually registered application routes** as the single source of truth for per-version OpenAPI 3.1 output.

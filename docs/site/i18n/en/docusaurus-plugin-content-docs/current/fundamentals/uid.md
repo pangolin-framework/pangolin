@@ -1,5 +1,6 @@
 ---
 title: Optional DI UUID (kernel/uid)
+sidebar_label: Injectable UUID
 description: Zero-dependency injectable UUIDv7/v4 generator and deterministic test fake following the kernel/clock DI pattern.
 ---
 

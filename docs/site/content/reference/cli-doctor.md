@@ -28,6 +28,7 @@ pangolin doctor [--live]
 | `[PASS] project files` | `pangolin.json` 合法且版本與 CLI 相容、`go.mod` 與 `modules/registry.go` 均為一般檔案 | 不在專案根目錄，或關鍵專案檔案遺失／變成符號連結 |
 | `[PASS] runtime manifest` | `framework/go.mod` 存在，且 `runtime-manifest.json` 內每一個受管檔案的 SHA-256 皆與本地 `framework/` 一致 | 手動修改了 `framework/` 內檔案，或 `runtime-manifest.json` 損毀 |
 | `[PASS] go build ./...` | 以 `go build -mod=readonly ./...` 完整編譯整個專案，並驗證 `go.mod` 與 `go.sum` 在編譯前後位元組完全未變動 | 程式碼編譯錯誤，或 `go.mod`／`go.sum` 尚未 tidy |
+| `[PASS] archguard check` / `[PASS] archguard` | 呼叫 `pangolin check`（`archguard` AI 鐵籠、`archguard_test.go` 防竄改檢查與非阻斷 `CheckAuthzDesign` `[ADVISORY]` 提示；`"strictAuthzDesign": true` 時會轉為失敗） | 出現違規規則、逃生註解超標或 `archguard_test.go` 遭停用／修改 |
 | `[SKIP] database, requires --live` | 明確告知離線模式略過資料庫連線檢查 | — |
 | `[SKIP] migrations, requires --live` | 明確告知離線模式略過遷移 Ledger 檢查 | — |
 
@@ -91,6 +92,8 @@ PANGOLIN_API_URL='http://127.0.0.1:18281' \
 [PASS] project files
 [PASS] runtime manifest
 [PASS] go build ./...
+[PASS] archguard check
+[PASS] archguard
 [PASS] compose state
 [PASS] database connection
 [PASS] migration ledger

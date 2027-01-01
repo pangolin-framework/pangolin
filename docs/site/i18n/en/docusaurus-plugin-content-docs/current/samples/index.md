@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 This page indexes all runnable panGOlin sample programs. Start with the foundational samples that require **no external services**, verify their behavior, and then copy or adapt the patterns into your own project.
 
-**Choose the right source version.** Bookstore checkout requires the **v0.11.1 source** containing `examples/basics/checkout`. With that source, run `cd examples/basics` from the repository root.
+**Choose the right source version.** Most samples below are included in the released **v0.11.1** tag (`external-authz` and `paging-dto` live in the **`v0.12.0-dev`** development source). With a checkout in hand, run `cd examples/basics` from the repository root.
 
 For the released **v0.11.1** basics, run `git clone --branch v0.11.1 https://github.com/pangolin-framework/pangolin.git` and enter the sample directory from the parent of the clone.
 
@@ -46,6 +46,8 @@ These samples do not require Docker, a database, or any external services and pr
 | Inspect host readiness | `go run ./lifecycle` | `ready: true` after both starts, then reverse shutdown | [Application lifecycle](../fundamentals/application-startup.mdx) |
 | Standalone low-level DI container (`di.NewRegistry` / `Seal`) | `go run ./dependency-injection` | `Hello, Alice!` | [Dependency Injection](../fundamentals/dependency-injection.mdx) |
 | Permission evaluation, explicit User deny, and non-authorizing Features | `go run ./authorization` | `read allowed`, `write denied`, `feature enabled: write denied` | [Authorization and Resource Policy](../security/authorization.mdx) |
+| Mode C external authority, `RoleTemplateStore`, and `GrantAuthorizer` (`v0.12.0-dev`) | `go run ./external-authz` | `external authorization allowed` | [Dynamic & External Authz](../security/dynamic-and-external-authorization.md) |
+| Unified paging, keyset SQL, `DecodeQuery`, and OpenAPI 3.1 (`v0.12.0-dev`) | `go run ./paging-dto` | `page1=2 has_more=true page2=1 replay_rejected=true`, `keyset_sql_ok=true`, `decoded_org=acme decoded_limit=2 openapi_params_ok=true` | [Paging & Query DTOs](../data/paging-and-dto.md) |
 | Setting layers, quotas and tenant cache | `go run ./platform-services` | Eight lines including `Setting layers: [user tenant global config default]` and `Effective quota: 10` | [Settings and features](../platform/settings.mdx) |
 | Creating and deserializing versioned Event Envelopes | `go run ./event-envelope` | Event ID, type, schema version, and book JSON | [Event Format and Design](../events/integration-events.mdx) |
 | OpenTelemetry Trace, JSON Log, and `/livez` / `/readyz` | `go run ./observability` | `Trace correlated: true`, `/livez: 204`, `/readyz: 204` | [Observability and Health](../platform/observability.mdx) |
@@ -115,3 +117,5 @@ These three guides cover the full bookstore, transaction exercises using its dat
    - Prints 5 `true` lines verifying `Required` root sharing, `RequiresNew` independent commits, parent rollback isolation, and old Scope invalidation.
 3. **[Scaffold a Standalone Project with the CLI](../tutorials/generated-bookstore.md)**
    - Learn how to generate your own standalone project skeleton with `pangolin new`.
+
+> **Additional samples requiring external services**: `examples/basics/jetstream` initializes the NATS JetStream stream for the Bookstore tutorial; `examples/realtime` demonstrates the SignalR realtime hub (see [SignalR Realtime](../platform/realtime.md)).

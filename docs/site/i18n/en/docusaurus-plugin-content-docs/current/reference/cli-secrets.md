@@ -7,8 +7,8 @@ description: "Reference for pangolin secrets subcommands, flags, --service auto-
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-:::tip[New in 0.12.0-dev]
-This page documents a **0.12.0-dev** feature arriving before the `v1.0.0` freeze (zero new external dependencies, pure Go, no CGO).
+:::tip[New in v0.12.0]
+This page documents the `pangolin secrets` local development secrets CLI (zero new external dependencies, pure Go, no CGO).
 :::
 
 > **Related Concepts**: For reorderable `config.Builder`, the reference-only `appsettings.secrets.json` map, container secret mounts, and built-in `SecretStore` implementations, read **[Reorderable Config & Multi-Source Secrets](../fundamentals/secrets.md)** first.

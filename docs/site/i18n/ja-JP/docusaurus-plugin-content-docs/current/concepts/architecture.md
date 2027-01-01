@@ -34,7 +34,8 @@ my-app/
   cmd/
     api/main.go             ← [エントリーと組み立て層] 環境読込、DB/Broker 構築、ルートモジュールを app.Run へ渡す
     worker/main.go          ← [バックグラウンド入口] Outbox/Inbox/Jobs Worker を独立起動
-  internal/
+  modules/
+    registry.go             ← [モジュールレジストリ] ルートモジュールへ業務モジュールを集約
     books/                  ← [機能モジュール A：書籍]（まず所有者単位で分割）
       contracts/            ← 他モジュールから呼ばれる安定した公開インターフェースと DTO（必要時のみ作成）
       domain/               ← ドメインエンティティ、値オブジェクト、不変条件（DB/HTTP/Runtime 非依存）
@@ -136,12 +137,12 @@ app.Run(ctx, rootModule, opts...)
 
 panGOlin で最初の本格的な業務機能（例：「注文 `orders`」）を開発する際は、次の順序で進めると迷いません：
 
-1. **まず Domain と不変条件を書く**（`internal/orders/domain/`）：データ構造、コンストラクタの検証ルール、および自身の `Repository` インターフェース（Port）を定義します。フレームワークの DB パッケージは import しません。
-2. **Application ユースケースを書く**（`internal/orders/application/`）：コンストラクタで `uow.UnitOfWorkManager` と `domain.Repository` を受け取り、`application.CommandResult`（書き込み）と `application.QueryResult`（参照）でトランザクション境界を囲み、重要操作に `policy.Require` を配置します。
-3. **Infrastructure Repository を実装する**（`internal/orders/infrastructure/`）：`domain.Repository` を実装し、コールバックから渡される `work` context 経由で `database.Current(work)` と `database.CurrentOwner(work)` を呼んでパラメータ化 SQL を実行します。あわせて SQL マイグレーション（テナント / Owner 条件と一意制約を含む）を作成します。
-4. **Transport エントリーポイントを接続する**（`internal/orders/transport/http/`）：`transport/http` パイプラインを使って認証・テナント解決・デコードを行い、Application サービスを呼び出します。
-5. **panGOlin Module としてパッケージ化する**（`internal/orders/module.go`）：`ModuleMetadata()`、`DependsOn()` を宣言し、`Configure` でコンストラクタを登録します。他モジュールが注文サービスを呼ぶ必要がある場合のみ、インターフェースを `internal/orders/contracts/` に切り出して `b.Services().Export(...)` します。
-6. **ルートモジュールへ組み込み検証する**：ルートモジュールの `DependsOn()` に `module.Of[orders.Module]()` を追加し、`go test ./...` と起動チェックを実行します。
+1. **まず Domain と不変条件を書く**（`modules/orders/domain/`）：データ構造、コンストラクタの検証ルール、および自身の `Repository` インターフェース（Port）を定義します。フレームワークの DB パッケージは import しません。
+2. **Application ユースケースを書く**（`modules/orders/application/`）：コンストラクタで `uow.UnitOfWorkManager` と `domain.Repository` を受け取り、`application.CommandResult`（書き込み）と `application.QueryResult`（参照）でトランザクション境界を囲み、重要操作に `policy.Require` を配置します。
+3. **Infrastructure Repository を実装する**（`modules/orders/infrastructure/`）：`domain.Repository` を実装し、コールバックから渡される `work` context 経由で `database.Current(work)` と `database.CurrentOwner(work)` を呼んでパラメータ化 SQL を実行します。あわせて SQL マイグレーション（テナント / Owner 条件と一意制約を含む）を作成します。
+4. **Transport エントリーポイントを接続する**（`modules/orders/transport/http/`）：`transport/http` パイプラインを使って認証・テナント解決・デコードを行い、Application サービスを呼び出します。
+5. **panGOlin Module としてパッケージ化する**（`modules/orders/module.go`）：`ModuleMetadata()`、`DependsOn()` を宣言し、`Configure` でコンストラクタを登録します。他モジュールが注文サービスを呼ぶ必要がある場合のみ、インターフェースを `modules/orders/contracts/` に切り出して `b.Services().Export(...)` します。
+6. **ルートモジュールへ組み込み検証する**：`modules/registry.go`（CLI 生成プロジェクトでは `pangolin module add` が自動更新）経由でルートモジュールの `DependsOn()` に `module.Of[orders.Module]()` を追加し、`go test ./...` と起動チェックを実行します。
 
 ---
 

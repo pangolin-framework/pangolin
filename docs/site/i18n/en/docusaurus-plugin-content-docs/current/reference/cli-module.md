@@ -16,7 +16,7 @@ import TabItem from '@theme/TabItem';
 ## 1. Syntax and Flags
 
 ```text
-pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope]
+pangolin module add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local|external]
 ```
 
 | Argument / Flag | Required | Default | Description |
@@ -24,6 +24,9 @@ pangolin module add NAME [--depends persistence,authorization] [--preset service
 | `NAME` | Yes (must precede flags) | None | Module package name. Must match `^[a-z][a-z0-9_]{0,47}$`, cannot be a Go keyword or `main`, and cannot duplicate an existing module |
 | `--depends` | No | Empty | Comma-separated list of module dependencies (e.g., `persistence,authorization`, `organization`, `realtime`, or another registered user module) |
 | `--preset` | No | Empty (minimal skeleton) | Pass `service` for a service vertical slice, `crud` for a full compliant CRUD vertical slice, or `scope` for a declarative custom scope hierarchy module (using `security/scope/hierarchy` and optional `persistence/scopecatalog`, coexisting safely with `modules/organization`); unknown presets are rejected |
+| `--kind` | No | Derived from `NAME` | `--preset scope` only: specifies the declarative or external `ScopeKind` name (e.g., `git.repo`) |
+| `--parent` | No | `tenant` | `--preset scope` only: specifies the parent scope kind (e.g., `tenant`) |
+| `--authority` | No | `local` | `--preset scope` only: selects `local` (local catalog) or `external` (Mode C external authority via `security/scope/external`) |
 
 ---
 
@@ -156,12 +159,7 @@ Running `go test ./...` afterward should pass completely.
 | `dependency path <name> -> <dep>: missing module; valid candidates: ...` | The requested dependency is not registered yet or is unavailable in the active profile (e.g., `organization` under `tenant-only`) | Update `--depends` using the `valid candidates` listed in the error |
 | `module registry was edited; existing files preserved` | `modules/registry.go` differs from what `pangolin.json` produces (manually edited) | Restore `modules/registry.go` to the CLI-generated format, or continue maintaining module wiring manually |
 | `module generation already in progress; project files preserved` | The `.pangolin-module.lock` concurrency lock file exists in the project root | Wait for the other CLI command to finish; if an earlier run crashed, inspect and remove the stale lock file manually |
-| `unsupported preset "<name>": only "service" or "crud" is supported; no files changed` | Unsupported unknown preset value was supplied | Use `--preset service`, `--preset crud`, or omit `--preset` |
-
-## Next Step
-
-Create database migrations for your new business module and run health checks: proceed to **[Migrations & Health Checks: `pangolin migrate` and `pangolin doctor`](cli-migrate-doctor.md)**.
-
+| `unsupported preset "<name>": only "service", "crud", or "scope" is supported; no files changed` | Unsupported unknown preset value was supplied | Use `--preset service`, `--preset crud`, `--preset scope`, or omit `--preset` |
 
 ---
 
@@ -184,3 +182,8 @@ pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --aut
 ```
 
 The generated module wires `security/scope/external`, `DefaultRoleTemplates()`, and `*policy.GrantAuthorizer` (zero `AuthorizeFunc`, zero hardcoded rules), leaving only `FetchAuthority` in `authority.go`.
+
+## Next Steps
+
+- Create and apply database migrations for your new module: **[Database Migrations: `pangolin migrate`](cli-migrate-doctor.md)**.
+- Run offline and live environment checks: **[Environment Diagnostics: `pangolin doctor`](cli-doctor.md)**.

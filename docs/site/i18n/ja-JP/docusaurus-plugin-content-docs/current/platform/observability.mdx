@@ -72,7 +72,7 @@ JSON log recorded: true
 | **Outbox／Inbox** | Worker 起動時に `telemetry.Context(workerCtx)` を渡す | Envelope に保存された `traceparent` を通じて非同期コンシューマーを元の HTTP リクエストへ連結 |
 | **Jobs Worker** | `bind` でサービス認可を完了した後に `telemetry.Context(bound)` を返す | JobID、OperationID、元の `traceparent` を一気通貫で関連付け |
 
-> **Audit と Trace を混同しないこと**：本番環境では Trace は通常一部のみサンプリング（Sampling）されます。**必須のセキュリティ監査（[platform/audit](../security/http-and-audit.md)）は必ず独立して同一トランザクション内でデータベースに書き込む**必要があり、Trace がサンプリングされなかったことを理由に監査記録が欠落してはなりません。
+> **Audit と Trace を混同しないこと**：本番環境では Trace は通常一部のみサンプリング（Sampling）されます。**必須のセキュリティ監査（[platform/audit](audit-logging.md)）は必ず独立して同一トランザクション内でデータベースに書き込む**必要があり、Trace がサンプリングされなかったことを理由に監査記録が欠落してはなりません。
 
 ---
 

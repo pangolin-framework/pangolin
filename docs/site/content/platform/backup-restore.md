@@ -206,7 +206,7 @@ pg_restore --exit-on-error --dbname="$RESTORE_DSN" "$BACKUP_FILE"
 
 ## 4. 同源升級檢查流程
 
-升級前應確保應用 Runtime、`pangolin` CLI 與目標發行版本保持一致（詳細升級步驟見[選擇版本與升級](../reference/upgrading.md)與[規格與升級 CLI 手冊](../reference/cli-openapi-upgrade.md)）。在 CLI 生成專案根目錄依序執行：
+升級前應確保應用 Runtime、`pangolin` CLI 與目標發行版本保持一致（詳細升級步驟見[選擇版本與升級](../reference/upgrading.md)與[安全升級 CLI 手冊](../reference/cli-upgrade.md)）。在 CLI 生成專案根目錄依序執行：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">

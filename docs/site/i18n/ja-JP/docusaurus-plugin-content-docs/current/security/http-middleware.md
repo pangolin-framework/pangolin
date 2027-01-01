@@ -144,7 +144,7 @@ func (m *ServerModule) Start(ctx context.Context, rt module.Runtime) error {
 
 ## 4. セキュリティ不変条件と公式ミドルウェア順序
 
-[HTTP エントリとセキュリティ監査](http-and-audit.md) および [HTTP ハードニングと SPA](http-hardening.md) と併用する場合、保護された `Pipeline`／`Endpoints` は `Authenticate → ResolveTenant → ResolveScope` の固定順序を維持し、コミット成功後にのみ `2xx` を返却し、結果不明時は `UOW_COMMIT_UNKNOWN` を返します。admission と drain のため `ServerParticipant.Wrap` は最外層に配置してください。
+[HTTP リクエストパイプラインと Endpoints](http-and-audit.md) および [リバースプロキシ信頼解決とセキュリティヘッダー](http-hardening.md) と併用する場合、保護された `Pipeline`／`Endpoints` は `Authenticate → ResolveTenant → ResolveScope` の固定順序を維持し、コミット成功後にのみ `2xx` を返却し、結果不明時は `UOW_COMMIT_UNKNOWN` を返します。admission と drain のため `ServerParticipant.Wrap` は最外層に配置してください。
 
 | ミドルウェア | 前提データ | 推奨レイヤー | 順序誤り／誤用の影響 |
 |---|---|---|---|

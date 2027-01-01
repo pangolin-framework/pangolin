@@ -72,7 +72,7 @@ Configure the OpenTelemetry SDK at application startup (attaching your environme
 | **Outbox / Inbox** | Pass `telemetry.Context(workerCtx)` when starting Workers | Links asynchronous consumers back to the originating HTTP request via the `traceparent` stored in the Envelope |
 | **Jobs Worker** | Return `telemetry.Context(bound)` after `bind` finishes service authorization | Correlates JobID, OperationID, and the originating `traceparent` end-to-end |
 
-> **Do not conflate Audit and Trace**: Production tracing is usually sampled; **mandatory security audit records ([platform/audit](../security/http-and-audit.md)) must be written independently to the database in the same transaction**—never miss an audit entry simply because a trace wasn't sampled.
+> **Do not conflate Audit and Trace**: Production tracing is usually sampled; **mandatory security audit records ([platform/audit](audit-logging.md)) must be written independently to the database in the same transaction**—never miss an audit entry simply because a trace wasn't sampled.
 
 ---
 

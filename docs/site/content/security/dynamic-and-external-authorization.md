@@ -6,6 +6,10 @@ description: 依四級授權決策階梯整合 security/scope/external、policy.
 
 # 動態與外部權限授權（Dynamic & External Authorization）
 
+:::tip[New in v0.12.0]
+本頁介紹 Mode C 外部權威授權（`security/scope/external`）、三層角色模板（`4980001`）、外部憑證庫（`modules/externalcred`，`4980002`）與 CEL 決策橋接（`modules/decisions/policy`）（ADR28）。
+:::
+
 當你的平台需要即時對接外部權威（如 **Drone CI** 讀取 Git Server 權限、**K8s 控制面** `SubjectAccessReview`、**IAM / LDAP** 群組），或依動態脈絡（維護時段、IP CIDR、受保護分支）執行授權時，請遵循 panGOlin 的**四級授權決策階梯**，避免在 `ScopeProvider.Authorize` 中硬寫規則而繞過 `*policy.GrantAuthorizer`。
 
 ## 1. 四級授權決策階梯
@@ -72,3 +76,9 @@ func wireExternalScope(
 - **非阻斷診斷**：`pangolin check` 與 `pangolin doctor` 會執行 `archguard.CheckAuthzDesign`，對硬寫 `ScopeProvider.Authorize`／`AuthorizeFunc`／`CustomAuthorizeEscapeHatch` 輸出 `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]`，預設結束碼維持 `0`（進階團隊可在 `pangolin.json` 顯式設定 `"strictAuthzDesign": true`）。
 - **外部憑證庫（`modules/externalcred`，遷移 `4980002`）**：純標準庫支援無 `id_token` 的 S256 PKCE OAuth2 與機器憑證，搭配 `keyring.PurposeExternalCred`、`singleflight` + `platform/lock` 刷新與 `RevokeAccountTokensHook()`。
 - **CEL 決策橋接（`modules/decisions/policy`）**：單向橋接 `modules/decisions` 至 `policy.BatchRuleEvaluator`，支援 `RestrictOnly: true`，且 `Undetermined` 一律 fail-closed 回傳錯誤。
+
+## 下一步
+
+- 搭配決策表與 CEL 規則引擎：**[決策引擎與狀態化規則](../modules/decisions-and-rules.md)**。
+- 回顧權限定義、Grant 與角色模板管理：**[權限定義與授予](permissions/definitions-and-grants.md)**。
+- 透過 CLI 建立外部權威 Scope 模組骨架：**[新增模組：`pangolin module add`](../reference/cli-module.md)**。

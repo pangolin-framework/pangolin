@@ -6,13 +6,13 @@ description: pangolin CLI のインストール方法、作業ディレクトリ
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。本バージョンの CLI と生成されるランタイムはいずれも `0.11.1` です。
+> **前提手順**: CLI を初めて利用する場合は、先に [CLI で独自の Bookstore を構築する](../tutorials/generated-bookstore.md) を進めることを推奨します。開発ブランチの CLI および生成ランタイムは **`0.12.0-dev`** です（最新公開安定版は **`v0.11.1`**）。
 
 ---
 
 ## 1. `pangolin` CLI のインストールと確認
 
-標準の `go install` を使用して `v0.11.1` の `pangolin` CLI をインストールし、出力バージョンが `0.11.1` であることを確認します。
+標準の `go install` を使用して最新公開安定版 **`v0.11.1`** の `pangolin` CLI をインストールし（`v0.12.0` タグは未公開）、出力バージョンを確認します。
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -64,7 +64,7 @@ pangolin --help
 | サブコマンド分類 | 主要コマンド | 詳細ガイド |
 |---|---|---|
 | **プロジェクト作成** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced\|app_only]` | [プロジェクト作成：`pangolin new`](cli-new.md) |
-| **業務モジュール追加** | `pangolin module add NAME [--depends ...] [--preset service\|crud]` | [モジュール追加：`pangolin module add`](cli-module.md) |
+| **業務モジュール追加** | `pangolin module add NAME [--depends ...] [--preset service\|crud\|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local\|external]` | [モジュール追加：`pangolin module add`](cli-module.md) |
 | **データベースマイグレーション** | `pangolin migrate create`、`pangolin migrate status`、`pangolin migrate reconcile-rls --mode=enforced\|app_only`、`go run ./cmd/migrate` | [データベースマイグレーション：`pangolin migrate`](cli-migrate-doctor.md) |
 | **アーキテクチャ鉄籠検査** | `pangolin check [--json]` | [アーキテクチャガードレールとアンチパターン](archguard-and-anti-patterns.md) |
 | **環境診断** | `pangolin doctor [--live]` | [環境診断：`pangolin doctor`](cli-doctor.md) |
@@ -72,6 +72,7 @@ pangolin --help
 | **仕様出力** | `pangolin generate openapi` | [仕様出力：`pangolin generate openapi`](cli-openapi-upgrade.md) |
 | **ランタイム安全アップグレード** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [安全アップグレード：`pangolin upgrade`](cli-upgrade.md) |
 | **Middleware 順序検査** | `pangolin middleware-check -dir .` | [HTTP ミドルウェアと DI バインディング](../security/http-middleware.md) |
+| **Value Object コーデック生成** | `pangolin vo -dir <pkg> -versions <N> [-check]` | [Value Objects（`tools/vogen`）](../data/value-objects.md) |
 | **ローカル開発シークレット** | `pangolin secrets set\|get\|remove\|list\|clear [--store user-secrets\|oskeyring] [--service NAME]` | [ローカル開発シークレット：`pangolin secrets`](cli-secrets.md) |
 | **バージョンとヘルプ** | `pangolin --version`、`pangolin --help` | 本ページ |
 
@@ -84,7 +85,7 @@ pangolin --help
 - **引数の位置**: 位置引数である `NAME` は、必ずすべての flags より**前**に指定してください。後続の flags は任意の順序で指定できます。
 - **プロジェクト名**（`new NAME`）: 正規表現 `^[a-z][a-z0-9_-]{0,47}$` に一致する必要があります（英小文字で始まり、最大 48 文字、使用可能文字は英小文字・数字・`_`・`-` のみ）。
 - **モジュール名とマイグレーション名**（`module add NAME`、`migrate create NAME`）: 正規表現 `^[a-z][a-z0-9_]{0,47}$` に一致する必要があります（英小文字で始まり、最大 48 文字、英小文字・数字・`_` のみ。Go の予約語および `main` は拒否されます）。
-- **厳格な引数検証**: 未知の flag、余分な位置引数、または未対応の preset は即座に拒否され、中途半端なファイルは一切生成されません（`--preset` は `service` および `crud` をサポート）。
+- **厳格な引数検証**: 未知の flag、余分な位置引数、または未対応の preset は即座に拒否され、中途半端なファイルは一切生成されません（`--preset` は `service`・`crud`・`scope` をサポート）。
 
 ### アトミック書き込みとファイル保護
 

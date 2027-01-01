@@ -16,7 +16,7 @@ import TabItem from '@theme/TabItem';
 ## 1. Syntax and Flags
 
 ```text
-pangolin new NAME --template modular-monolith [--with organization] [--realtime]
+pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]
 ```
 
 | Argument / Flag | Required | Default | Valid Values & Description |
@@ -25,6 +25,7 @@ pangolin new NAME --template modular-monolith [--with organization] [--realtime]
 | `--template` | No | `modular-monolith` | Project template; currently only `modular-monolith` is supported |
 | `--with` | No | Empty (`tenant-only`) | Pass `organization` to switch to the `organization-enabled` profile |
 | `--realtime` | No | `false` | Adds the optional SignalR realtime module (`/hub`, `/hub/negotiate`, and `REALTIME.md`); combinable with default or `--with organization` |
+| `--postgres-rls` | No | `enforced` | Sets the default PostgreSQL RLS posture (`enforced` or `app_only`) in `pangolin.json` and `foundation` (overridable via `PANGOLIN_POSTGRES_RLS_MODE`) |
 
 ---
 
@@ -52,6 +53,9 @@ bookstore/
 ├── compose.yaml                # Local Docker Compose (postgres, idp, migrate, api)
 ├── Dockerfile / .dockerignore  # Multi-binary build (api, migrate, devidp)
 ├── README.md / PROFILE.md      # Project & active profile docs (--realtime also adds REALTIME.md)
+├── AGENTS.md / CLAUDE.md       # AI agent rules (plus .github/copilot-instructions.md and .cursor/rules/pangolin.mdc)
+├── .githooks/pre-commit        # Runs pangolin check iron-cage verification
+├── archguard_test.go           # Root architecture guard test (integrity-checked by pangolin check)
 ├── cmd/
 │   ├── api/main.go             # API entrypoint (checks schema & profile compatibility on startup)
 │   ├── migrate/main.go         # Deployment-only migration entrypoint (supports --seed)
@@ -59,12 +63,10 @@ bookstore/
 ├── deploy/init/001-roles.sql   # Least-privilege local DB roles (app / worker / owner)
 ├── foundation/                 # Platform foundation module: owns DB/UOW/Scope/Outbox and exports contracts
 ├── internal/
-│   ├── app/                    # Root application module (HTTP routes, Drain Participant, migration wiring)
-│   ├── domain/                 # Pure Go domain models and unit tests
-│   ├── application/            # Use cases (using application.Runner and explicit transaction policies)
-│   └── infrastructure/         # Repositories and SQL queries
+│   └── app/                    # Root application module (HTTP routes, Drain Participant, migration wiring)
 ├── modules/
-│   └── registry.go             # CLI-managed UserRoot aggregation file (updated by pangolin module add)
+│   ├── registry.go             # CLI-managed UserRoot aggregation file (updated by pangolin module add)
+│   └── books/                  # Standard starter business module (no hardcoded CHECK(scope_kind='tenant'))
 ├── contracts/runtime_test.go   # Generated project contract tests
 └── framework/                  # Bundled runtime source matching CLI version (managed by pangolin upgrade)
 ```
@@ -163,12 +165,3 @@ PANGOLIN_PG_PORT=15643 PANGOLIN_IDP_PORT=18290 PANGOLIN_API_PORT=18291 \
 ## Next Step
 
 Once your project builds and boots cleanly, learn how to add your first business module with **[Adding Modules: `pangolin module add`](cli-module.md)**.
-
-
----
-
-## `v0.10.0` Options & Output
-
-- **`--postgres-rls=enforced|app_only`**: Sets the project's default PostgreSQL RLS posture in `pangolin.json` and `foundation` (overridable via `PANGOLIN_POSTGRES_RLS_MODE`).
-- **Standard `modules/books/` starter**: Moved out of `internal/{domain,application,infrastructure}` and removes hardcoded `CHECK(scope_kind='tenant')` constraints.
-- **Four AI rule files & pre-commit hook**: Generates `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/pangolin.mdc`, and `.githooks/pre-commit` (calling `pangolin check`), refreshed automatically on `pangolin upgrade runtime`.

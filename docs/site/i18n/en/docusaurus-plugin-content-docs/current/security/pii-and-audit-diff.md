@@ -1,5 +1,6 @@
 ---
 title: PII Encryption, Blind Indexes & Audit Diff
+sidebar_label: PII & Audit Diff
 description: Use security/pii for portable field-level encryption and HMAC blind indexes, and platform/audit.DiffBuilder for safe change tracking.
 ---
 

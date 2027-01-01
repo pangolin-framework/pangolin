@@ -4,8 +4,8 @@ sidebar_label: "密鑰與 Builder"
 description: "掌握 panGOlin 雙模式啟動組態（五層 NewLoader 與可重排 config.Builder）、只含參照的 secrets 映射檔、五種純標準庫 SecretStore 與純 Go oskeyring。"
 ---
 
-:::tip[New in 0.12.0-dev]
-本頁介紹即將於 `v1.0.0` 前凍結的雙模式組態、多來源 Secrets 與 `kernel/config/oskeyring` 能力（零新增外部依賴、純 Go 無 CGO）。
+:::tip[New in v0.12.0]
+本頁介紹雙模式組態、多來源 Secrets 與 `kernel/config/oskeyring` 能力（零新增外部依賴、純 Go 無 CGO）。
 :::
 
 > **你在架構中的位置**：`開發者本機／容器掛載／環境變數` **`[ 經 SecretStore 與 config.Builder 解析驗證 ]`** `→ 不可變 config.Reader → 交給模組 Start 使用`

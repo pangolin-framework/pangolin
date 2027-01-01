@@ -72,7 +72,7 @@ JSON log recorded: true
 | **Outbox／Inbox** | 啟動 Worker 時傳入 `telemetry.Context(workerCtx)` | 透過 Envelope 保存的 `traceparent` 把非同步消費者連回原始 HTTP 請求 |
 | **Jobs Worker** | 在 `bind` 完成服務授權後回傳 `telemetry.Context(bound)` | 完整關聯 JobID、OperationID 與原始 `traceparent` |
 
-> **Audit 與 Trace 不可混為一談**：Trace 在生產環境通常只做部分取樣（Sampling）；**必要安全稽核（[platform/audit](../security/http-and-audit.md)）必須獨立同交易寫入資料庫**，絕不可因 Trace 沒抽樣就遺漏稽核。
+> **Audit 與 Trace 不可混為一談**：Trace 在生產環境通常只做部分取樣（Sampling）；**必要安全稽核（[platform/audit](audit-logging.md)）必須獨立同交易寫入資料庫**，絕不可因 Trace 沒抽樣就遺漏稽核。
 
 ---
 

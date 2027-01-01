@@ -1,5 +1,6 @@
 ---
 title: カスタム権限分離階層とプロジェクトロボット
+sidebar_label: カスタム Scope 階層
 description: persistence/scopecatalog・security/scope/hierarchy・CLI --preset scope を用いて、既存業務テーブルの ALTER TABLE なしで多段・並列ダイヤモンド DAG 分離階層を構築します。
 ---
 

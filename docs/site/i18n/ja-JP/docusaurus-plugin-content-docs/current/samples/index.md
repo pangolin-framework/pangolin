@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 このページでは、すぐに実行できる panGOlin の全サンプルプログラムをまとめています。まずは**外部サービスの起動が不要**な基礎サンプルから動かし、期待どおりの挙動を確認してから自分のプロジェクトへパターンを取り入れてみてください。
 
-**サンプルのバージョンを選ぶ**　書店の会計には `examples/basics/checkout` が含まれる **v0.11.1** が必要です。手元にある場合はリポジトリ直下で `cd examples/basics` を実行します。
+**サンプルのバージョンを選ぶ**　以下のほとんどのサンプルは公開済みの **v0.11.1** タグに含まれています（`external-authz` と `paging-dto` は **`v0.12.0-dev`** 開発ソースにあります）。手元にリポジトリがある場合は直下で `cd examples/basics` を実行します。
 
 リリース済みの **v0.11.1** の基本サンプルを試す場合は `git clone --branch v0.11.1 https://github.com/pangolin-framework/pangolin.git` を実行し、複製先の親ディレクトリから次のように移動します。
 
@@ -46,6 +46,8 @@ cd pangolin/examples/basics
 | ホストの準備状態を確認 | `go run ./lifecycle` | 両モジュールの起動後に `ready: true`、その後は逆順に停止 | [起動と停止](../fundamentals/application-startup.mdx) |
 | 独立した低レベル DI コンテナ（`di.NewRegistry` / `Seal`） | `go run ./dependency-injection` | `Hello, Alice!` | [依存性注入 (DI)](../fundamentals/dependency-injection.mdx) |
 | 権限判定、User 明示 Deny、Feature による非認可 | `go run ./authorization` | `read allowed`、`write denied`、`feature enabled: write denied` | [認可とリソースポリシー](../security/authorization.mdx) |
+| Mode C 外部権威・`RoleTemplateStore`・`GrantAuthorizer`（`v0.12.0-dev`） | `go run ./external-authz` | `external authorization allowed` | [動的・外部認可](../security/dynamic-and-external-authorization.md) |
+| 統一ページング・Keyset SQL・`DecodeQuery`・OpenAPI 3.1（`v0.12.0-dev`） | `go run ./paging-dto` | `page1=2 has_more=true page2=1 replay_rejected=true`、`keyset_sql_ok=true`、`decoded_org=acme decoded_limit=2 openapi_params_ok=true` | [ページングと Query DTO](../data/paging-and-dto.md) |
 | 設定の階層、クォータ、テナントキャッシュ | `go run ./platform-services` | `Setting layers: [user tenant global config default]`、`Effective quota: 10` など 8 行 | [設定と機能](../platform/settings.mdx) |
 | バージョン付き Event Envelope の生成とデシリアライズ | `go run ./event-envelope` | イベント ID、型、スキーマバージョン、書籍 JSON | [イベント形式と設計](../events/integration-events.mdx) |
 | OpenTelemetry Trace、JSON Log、`/livez` / `/readyz` | `go run ./observability` | `Trace correlated: true`、`/livez: 204`、`/readyz: 204` | [可観測性と Health](../platform/observability.mdx) |
@@ -115,3 +117,5 @@ MODULEAPP_DEADLINE=2s go run .
    - 5 行の `true` が出力され、`Required` のルート共有、`RequiresNew` の独立コミット、親ロールバック時の分離、古い Scope の無効化を検証できます。
 3. **[CLI で独立プロジェクトを生成する](../tutorials/generated-bookstore.md)**
    - `pangolin new` を使って自分のプロジェクト雛形を生成する方法を学びます。
+
+> **外部サービスが必要なその他のサンプル**：`examples/basics/jetstream` は Bookstore チュートリアル用の NATS JetStream ストリーム初期化ツール、`examples/realtime` は SignalR リアルタイム Hub のデモです（詳細は [SignalR リアルタイム通知](../platform/realtime.md) を参照）。

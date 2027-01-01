@@ -172,5 +172,5 @@ func setupPersistentPermissionsHTTP(
 
 ## Next Steps
 
-- Continue to **[HTTP Entrypoints and Audit](../http-and-audit.md)** to wire authentication, authorization, transactions, and security rejection logs into your business endpoints.
-- Continue to **[HTTP Security Hardening and SPA](../http-hardening.md)** for response headers, CORS, and cookie CSRF protection.
+- Continue to **[HTTP Request Pipeline & Endpoints](../http-and-audit.md)** and **[Audit Logging & Hash Chain](../../platform/audit-logging.md)** to wire authentication, authorization, transactions, and security rejection logs into your business endpoints.
+- Continue to **[Reverse-Proxy Trust & Security Headers](../http-hardening.md)** for response headers, CORS, and cookie CSRF protection.

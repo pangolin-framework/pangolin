@@ -407,4 +407,4 @@ func clientRotateKey(
 
 ## 下一步
 
-四個現役內建認證模組已全部掌握！接下來可前往 **[持久化金鑰庫（KeyRing）](../keyring.md)** 確認金鑰生命週期管理，或前往 **[HTTP 入口與安全稽核（Pipeline & Audit）](../http-and-audit.md)** 了解 v0.6.0 新增的稽核擴充屬性與遊標分頁。
+接下來可前往 **[認證模組總覽](overview.md)** 繼續探索 **[WebAuthn / Passkeys](webauthn.md)** 與 **[SCIM 2.0 目錄同步](scim.md)**，或前往 **[持久化金鑰庫（KeyRing）](../keyring.md)** 確認金鑰生命週期管理，以及 **[稽核紀錄與雜湊鏈（Audit Logging）](../../platform/audit-logging.md)** 了解 v0.6.0 新增的稽核擴充屬性與遊標分頁。

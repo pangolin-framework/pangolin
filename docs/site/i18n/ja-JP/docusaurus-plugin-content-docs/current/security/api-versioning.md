@@ -6,7 +6,7 @@ description: transport/http.VersionedRouter でバージョン別 API グルー�
 
 > **アーキテクチャ上の位置づけ**：`HTTP 入口 →` **`[ transport/http.VersionedRouter（バージョン接頭辞 + 非推奨ヘッダー + OpenAPI 書き出し）]`** `→ 各バージョンハンドラー / 非バージョン化ヘルスチェック`
 >
-> **前提のおすすめ**：先に[HTTP エントリーと監査](http-and-audit.md)と[HTTP セキュリティ強化と SPA](http-hardening.md)をお読みください。
+> **前提のおすすめ**：先に[HTTP リクエストパイプラインと Endpoints](http-and-audit.md)と[リバースプロキシ信頼解決とセキュリティヘッダー](http-hardening.md)をお読みください。
 
 :::tip[New in v0.3.0]
 `transport/http.VersionedRouter` は **v0.3.0** で追加された API バージョンルーター兼 OpenAPI 3.1 分割生成機構です。**アプリが実際に登録したルート**を単一の信頼ソース（Single Source of Truth）とします。

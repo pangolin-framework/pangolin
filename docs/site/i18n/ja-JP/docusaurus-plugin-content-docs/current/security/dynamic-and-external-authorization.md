@@ -6,6 +6,10 @@ description: 4 段階の認可決定ラダーに従い security/scope/external�
 
 # 動的・外部権限認可（Dynamic & External Authorization）
 
+:::tip[New in v0.12.0]
+本ページは Mode C 外部権威認可（`security/scope/external`）・3 層ロールテンプレート（`4980001`）・外部資格情報ストア（`modules/externalcred`、`4980002`）・CEL 決定ブリッジ（`modules/decisions/policy`）（ADR28）を紹介します。
+:::
+
 **Drone CI** のように外部 Git サーバーからライブで権限を取得する場合や、**Kubernetes** の `SubjectAccessReview`、**IAM / LDAP** グループ、時間帯・IP 条件に基づく動的認可を実装する場合は、`ScopeProvider.Authorize` へルールを直書きせず、panGOlin の **4 段階認可決定ラダー**に従ってください。
 
 ## 1. 4 段階認可決定ラダー
@@ -23,6 +27,8 @@ description: 4 段階の認可決定ラダーに従い security/scope/external�
 - **二重取得・デッドロック防止**：既定 `FreshnessWithinWindow`（`2s`）により `ResolveScope` 後の `ReadWrite` UOW で二重呼び出しを防ぎます。既定 `ForbidFetchInWriteTx = true` と `singleflight`（leader cancel 非伝播）を備えます。
 - **厳格なエラー変換**：`401`／`403`／`404` は `scope.ErrDenied`（HTTP `403`）、`429`／`5xx`／タイムアウトは `scope.ErrAuthorityUnavailable`（HTTP `503`）。L2 キャッシュは `MaxStale = 0` です。
 - **3 層テンプレート優先順位（マイグレーション `4980001_policy_role_templates.sql`）**：同一ロールは `インスタンス permission_grants > テナント role_template_grants > システム role_template_grants (tenant_id='')`。異ロール間では `Deny` が常に優先します。
+
+### 最小構成の配線例
 
 実行可能な完全サンプルは `examples/basics/external-authz/main.go`（`go -C examples/basics run ./external-authz` で実行）を参照してください：
 
@@ -70,3 +76,9 @@ func wireExternalScope(
 - **非ブロック診断**：`pangolin check` および `pangolin doctor` は `archguard.CheckAuthzDesign` を実行し、`[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]` を出力しても既定の終了コードは `0` のままです（`pangolin.json` の `"strictAuthzDesign": true` で厳格化可能）。
 - **外部資格情報ストア（`modules/externalcred`、`4980002`）**：純標準ライブラリの S256 PKCE OAuth2（`id_token` 不要）とマシントークン管理。`keyring.PurposeExternalCred`、`singleflight` + `platform/lock` リフレッシュ、`RevokeAccountTokensHook()` を提供します。
 - **CEL 決定ブリッジ（`modules/decisions/policy`）**：`policy.BatchRuleEvaluator` への一方向ブリッジ。`RestrictOnly: true` と `Undetermined` の fail-closed を強制します。
+
+## 次のステップ
+
+- 決定テーブルや CEL ルールと組み合わせる：**[決定エンジンと時間条件ルール](../modules/decisions-and-rules.md)**。
+- 権限定義・Grant・ロールテンプレートを確認する：**[権限定義と付与](permissions/definitions-and-grants.md)**。
+- CLI で外部権威 Scope モジュールを生成する：**[モジュール追加：`pangolin module add`](../reference/cli-module.md)**。

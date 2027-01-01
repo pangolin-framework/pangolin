@@ -1,5 +1,6 @@
 ---
 title: 通知センターと標準ライブラリメール送信
+sidebar_label: 通知とメール
 description: platform/mail による CRLF 対策済みメール送信と、modules/notification による受信トレイ・必須カテゴリ配信制御。
 ---
 

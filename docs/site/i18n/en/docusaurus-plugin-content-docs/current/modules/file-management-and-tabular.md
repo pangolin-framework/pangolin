@@ -1,5 +1,6 @@
 ---
 title: File Management & Streaming Tabular I/O
+sidebar_label: Files & Tabular I/O
 description: Manage virtual directories and quota reservations with modules/filemanagement, and stream safe CSV/XLSX data via platform/tabular and platform/tabular/excel.
 ---
 

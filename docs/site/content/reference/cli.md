@@ -6,13 +6,13 @@ description: pangolin CLI 建置方式、工作目錄規則、子命令導航、
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。本版本 CLI 與生成 Runtime 版本均為 `0.11.1`。
+> **前置操作**：第一次使用 CLI 時，建議先跟著實作一次 [用 CLI 建立自己的 Bookstore](../tutorials/generated-bookstore.md)。開發分支 CLI 與生成 Runtime 版本為 **`0.12.0-dev`**（最新已發布正式版為 **`v0.11.1`**）。
 
 ---
 
 ## 1. 安裝並驗證 `pangolin` CLI
 
-透過標準 `go install` 安裝 `v0.11.1` 版本的 `pangolin` CLI，並確認版本輸出為 `0.11.1`：
+透過標準 `go install` 安裝最新已發布正式版 **`v0.11.1`** 的 `pangolin` CLI（尚未發布 `v0.12.0` tag），並確認版本輸出：
 
 <Tabs groupId="os">
 <TabItem value="powershell" label="Windows PowerShell">
@@ -64,7 +64,7 @@ pangolin --help
 | 子命令分類 | 核心指令 | 詳細手冊 |
 |---|---|---|
 | **建立專案** | `pangolin new NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced\|app_only]` | [建立專案：`pangolin new`](cli-new.md) |
-| **新增業務模組** | `pangolin module add NAME [--depends ...] [--preset service\|crud]` | [新增模組：`pangolin module add`](cli-module.md) |
+| **新增業務模組** | `pangolin module add NAME [--depends ...] [--preset service\|crud\|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local\|external]` | [新增模組：`pangolin module add`](cli-module.md) |
 | **資料庫遷移** | `pangolin migrate create`、`pangolin migrate status`、`pangolin migrate reconcile-rls --mode=enforced\|app_only`、`go run ./cmd/migrate` | [資料庫遷移：`pangolin migrate`](cli-migrate-doctor.md) |
 | **架構鐵籠檢查** | `pangolin check [--json]` | [架構護欄與 AI 反模式指南](archguard-and-anti-patterns.md) |
 | **環境健檢** | `pangolin doctor [--live]` | [環境健檢：`pangolin doctor`](cli-doctor.md) |
@@ -72,6 +72,7 @@ pangolin --help
 | **規格輸出** | `pangolin generate openapi` | [規格輸出：`pangolin generate openapi`](cli-openapi-upgrade.md) |
 | **Runtime 安全升級** | `pangolin upgrade plan \| --dry-run \| runtime \| verify` | [安全升級：`pangolin upgrade`](cli-upgrade.md) |
 | **Middleware 順序檢查** | `pangolin middleware-check -dir .` | [HTTP Middleware 組裝與 DI 綁定](../security/http-middleware.md) |
+| **Value Object 編解碼生成** | `pangolin vo -dir <pkg> -versions <N> [-check]` | [Value Objects（`tools/vogen`）](../data/value-objects.md) |
 | **本機開發密鑰** | `pangolin secrets set\|get\|remove\|list\|clear [--store user-secrets\|oskeyring] [--service NAME]` | [本機開發密鑰：`pangolin secrets`](cli-secrets.md) |
 | **版本與說明** | `pangolin --version`、`pangolin --help` | 本頁 |
 
@@ -84,7 +85,7 @@ pangolin --help
 - **參數位置**：名稱參數（`NAME`）必須放在 flags **之前**，後續 flags 可任意順序排列。
 - **專案名稱**（`new NAME`）：正則 `^[a-z][a-z0-9_-]{0,47}$`（以小寫英文字母開頭，最長 48 字元，僅允許小寫字母、數字、`_`、`-`）。
 - **模組與遷移名稱**（`module add NAME`、`migrate create NAME`）：正則 `^[a-z][a-z0-9_]{0,47}$`（以小寫英文字母開頭，最長 48 字元，僅允許小寫字母、數字與 `_`；同時拒絕所有 Go 語言保留字與 `main`）。
-- **嚴格參數驗證**：任何未知 flag、多餘位置參數或未知 preset 一律直接拒絕，不產生半成品檔案（`--preset` 支援 `service` 與 `crud`）。
+- **嚴格參數驗證**：任何未知 flag、多餘位置參數或未知 preset 一律直接拒絕，不產生半成品檔案（`--preset` 支援 `service`、`crud` 與 `scope`）。
 
 ### 原子寫入與檔案防護
 

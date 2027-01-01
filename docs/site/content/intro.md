@@ -64,9 +64,9 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 
 ---
 
-## 版本演進與目前支援現況（v0.11.1）
+## 版本演進與目前支援現況（v0.12.0-dev）
 
-本分支對應 **panGOlin Framework `v0.11.1`** 正式版本。已發布版本（`v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）之完整文件保留於上方版本選單；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代。
+本分支目前對應開發中版本 **`panGOlin Framework v0.12.0-dev`**；最新已發布正式版為 **`v0.11.1`**。已發布版本（`v0.11.1`、`v0.11.0`、`v0.10.0`、`v0.9.2`、`v0.9.1`、`v0.8.5`、`v0.8.3`、`v0.8.2`、`v0.8.1`、`v0.7.1`、`v0.6.0`、`v0.5.1`、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.0`）之完整文件保留於上方版本選單；`v0.7.0` 與 `v0.9.0` 已宣告 `retract`，分別由 `v0.7.1` 與 `v0.9.1` 及後續版本取代。
 
 - **v0.1.0** — 核心基座
   - 模組與交易：Root 模組裝配與建構子 DI、組態分層與優雅停機、UOW（`Required`／`RequiresNew`）與 `CommandResult`／`QueryResult`
@@ -98,7 +98,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   - `v0.8.1–v0.8.2`：[閒置逾時與 `IssuerURL` 修正](security/auth-modules/accounts.md)、[亂序遷移補跑](data/migrations.md)、[`AuthzTimingInUOW`](security/authorization.mdx)、[三庫 `RowLock`／`AdvisoryXactLock`](data/database.md)與 [API Key 分頁（`4930001`）](security/auth-modules/api-keys.md)
   - `v0.8.3–v0.8.5`：MySQL Organization／Jobs 外鍵與 PG 讀取角色修補，以及[有效權限清單](security/authorization.mdx)修正
 - **v0.9.x** — 巢狀工作單元、Web／MVC、OIDC Server 與 AI／MCP（`v0.9.0` 已 `retract`，由 `v0.9.1` 取代）
-  - `v0.9.0–v0.9.1`：[Nested UOW 與值物件](data/value-objects.md)、[`modules/oidcserver`](security/auth-modules/oidcserver.md)、[HTTP Middleware](security/http-middleware.md)、[MVC／Pages／Web 資源](security/web-resources-mvc-pages.md)、[AI／Workspace／MCP](ai/index.md)、`persistence/ent` 與真實 `go get` CI Gate
+  - `v0.9.0–v0.9.1`：[Nested UOW 與值物件](data/value-objects.md)、[`modules/oidcserver`](security/auth-modules/oidcserver.md)、[HTTP Middleware](security/http-middleware.md)、[MVC／Pages／Web 資源](security/web-resources-mvc-pages.md)、[AI／Workspace／MCP](ai/index.md)、[`persistence/ent`](data/ent-adapter.md) 與真實 `go get` CI Gate
   - `v0.9.2`：修復 [`modules/pubkeyauth` 擁有者帳號即時活性檢查](security/auth-modules/pubkey-auth.md)（`Config.Accounts` 預設 fail-closed）
 - **v0.10.0** — AI 鐵籠、`pangolintest`、Scope DAG 與 PG RLS 雙態
   - 開發體驗：[功能與套件選型導覽](getting-started/capability-catalog.md)（置頂於 `llms.txt`）、[公開測試工具箱（`pangolintest`）](reference/testing-harness.md)、[`--preset crud` 與 `modules/books/`](reference/cli.md)
@@ -111,6 +111,12 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 - **v0.11.1** — 缺陷修補（Hotfix）
   - 權威唯讀快照複用：[`security/scope/hierarchy`](security/custom-scope-hierarchy.md) 於 UOW 外解析時透過 `internal/readsnapshot` 跨 `modules/organization` 與 `tenancy/database.Authority.Check` 沿用單一唯讀快照 `*sql.Tx`，消除連線池死鎖與跨交易快照撕裂
   - 單租戶快取相容：[`kernel/cache.Key`](platform/cache.md) 以未匯出 `host` 旗標取代保留分區名稱檢查，支援預設單租戶 `tenancy.DefaultHostTenantID`（`"host"`）且與 `HostKey`（`:h:`）結構完全分離
+- **v0.12.0-dev** — 決策與規則、無密碼認證、SCIM 2.0、多來源密鑰、外部授權與分頁 DTO（開發中）
+  - 決策與規則引擎：[`modules/decisions`、`cel`、`stateful`、`ai` 與 `modules/workflow/cel`](modules/decisions-and-rules.md)（`4970001`–`4970003`）與[條件分支動態工作流](modules/approvals-and-dynamic-workflow.md)
+  - 無密碼與企業目錄：[WebAuthn / Passkeys（`modules/identity/webauthn`，`4970004`、`4970006`）](security/auth-modules/webauthn.md)與 [SCIM 2.0（`modules/scim`，`4970005`）](security/auth-modules/scim.md)
+  - 組態與密鑰：[可重排 `config.Builder`、多來源 `SecretStore`、`kernel/config/oskeyring`](fundamentals/secrets.md)與 [`pangolin secrets` CLI](reference/cli-secrets.md)
+  - 動態與外部授權（Mode C / ADR-28）：[`security/scope/external`、`RoleTemplateStore`（`4980001`）、`modules/externalcred`（`4980002`）、`modules/decisions/policy`](security/dynamic-and-external-authorization.md)、`--authority external` 與非阻斷 `CheckAuthzDesign`
+  - 統一分頁與 Query DTO（ADR-29）：[`application/paging`、Keyset SQL、`DecodeQuery`、`TypedQueryEndpoint`、OpenAPI 3.1 自動 DTO Schema 與 5 模組 `Paged*Store`](data/paging-and-dto.md)
 
 > **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。
 

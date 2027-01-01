@@ -1,5 +1,6 @@
 ---
 title: 租戶生命週期管理與維運控制面 HTTP 配接層
+sidebar_label: 租戶與維運控制面
 description: 使用 modules/tenantmanagement、events/http 與 platform/jobs/http 安全暴露 Host 租戶管理、DLQ 批次重放與 Cron 控制端點。
 ---
 

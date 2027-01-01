@@ -113,13 +113,15 @@ func useTypedCache(ctx context.Context, store cache.Store) (PlanSummary, error) 
 - **橋接 Scoped Cache**：`platform/cache.NewScoped(store, appName, appVersion, opts...)` 將注入的 `kernel/cache.Store`（例如 `platform/cache/redis.KernelCache`）包裝為自動帶入完整 Tenant／Scope 鍵的 `platform/cache.Store`，對 `AuthorityRevision` 做 SHA-256 摘要，`Private: true` 冷讀取（`Get`／`GetMany` miss）維持零寫入，僅於寫入時透過 `LoadEpoch` 建立資源層 `pver`（動態 TTL `max(dataTTL*2, floor)`，預設 `24h` 可由 `WithMinPrivateVersionTTL` 調整，含溢位保護）實現 O(1) 失效。
 - **跨請求權限快取邊界、Optional TTL 與零密鑰原則**：`uow.CacheReadStamped` 支援 `uow.WithEpochTTL`，12 個快取模組皆開放 Optional Epoch／Negative／Cleanup／Capacity 設定（`i18n.NewManager` 不再吞掉快取選項錯誤）。`modules/organization` 與 `security/scope/hierarchy` 的 `Admit`／`CheckMembership` 預設繞過跨請求快取，僅於顯式開啟 `AllowCrossRequestAdmitCache: true` 時啟用；外部更新 `pangolin_security.tenant_memberships` 時必須呼叫 `tenancy.InvalidateTenantMembership`（否則以 TTL 為陳舊上限）。`security/keyring`（僅存非機密版本戳，本地 `gen` 世代計數＋外部 `versionMatches` 防慢讀復活並於覆寫／淘汰／清除時 `Zero()`）、`modules/identity`（脫敏快照與 `accsessver`，負快取預設上限 5s 可由 `NegativeCacheTTL` 調整）、`platform/settings`（密文維持密文）與 `persistence/tenantdb`（僅存 `EncryptedDSN` 密文；自訂 `EnvelopeEncryptor` 包裝需轉發 `KeyRing()` 或設定 `RouterConfig.KeyRing`，搭配 `keyring.WithCache` 達成熱連線池 0 次 DB 讀取並即時偵測金鑰撤銷）皆不將明文機密寫入外部快取。
 
-驗證快取命中時，Identity 與 API Key 會向 Store 執行一次輕量級即時查核（`SELECT 1`），確保某寫入端失去快取連線時，其他實例仍可立即拒絕已撤銷或已輪替的憑證。自訂包裝層若未轉發 `AuthSnapshotValidator` 或 `KeySnapshotValidator`，`NewService` 會輸出警告並停用快取直接查詢 Store。刪除和重寫版本鍵都失敗時，該服務實例會將漏失的鍵排入上限 4096 筆的待補清單並暫時略過快取；快取恢復後，`BypassOrRecover` 會以單一執行者自動刪除或輪替補清並恢復快取讀取（僅在待補清單超出上限時永久略過以保護記憶體）。
+### 7.1 驗證快取一致性與 `Key` JSON 強化（v0.12.0）
 
-JSON 鍵保留 `Host`，零值 `Key{}` 序列化為 `null` 且頂層 `null` 反序列化為無操作，維持結構選填欄位相容性。舊資料中缺少 `Host` 欄位的 `host` 分區鍵須從原作用域重建。
+:::tip[New in v0.12.0]
+強化 Identity／API Key 正向快取即時查核、版本鍵失敗自動恢復清單，以及 `kernel/cache.Key` 序列化安全性。
+:::
 
-快取顯示帳號未啟用時，Identity 會回查目前狀態。重新啟用帳號不會恢復已撤銷的工作階段。
-
-全域鍵和名為 `host` 的租戶鍵可以同時存在。JSON 內重複的欄位或矛盾的 `Host` 標記會被拒絕。
+- **正向快取即時核對與自癒**：驗證快取命中時，Identity 與 API Key 會向 Store 執行一次輕量級即時查核（`SELECT 1`），確保某寫入端失去快取連線時，其他實例仍可立即拒絕已撤銷或已輪替的憑證。自訂包裝層若未轉發 `AuthSnapshotValidator` 或 `KeySnapshotValidator`，`NewService` 會輸出警告並停用快取直接查詢 Store。刪除和重寫版本鍵都失敗時，該服務實例會將漏失的鍵排入上限 4096 筆的待補清單並暫時略過快取；快取恢復後，`BypassOrRecover` 會以單一執行者自動刪除或輪替補清並恢復快取讀取（僅在待補清單超出上限時永久略過以保護記憶體）。
+- **`Key` JSON 與 `host` 分區邊界**：JSON 鍵保留 `Host`，零值 `Key{}` 序列化為 `null` 且頂層 `null` 反序列化為無操作，維持結構選填欄位相容性；舊資料中缺少 `Host` 欄位的 `host` 分區鍵須從原作用域重建。全域鍵和名為 `host` 的租戶鍵可以同時存在，JSON 內重複的欄位或矛盾的 `Host` 標記會被拒絕。
+- **停權帳號回查**：快取顯示帳號未啟用時，Identity 會回查目前狀態；重新啟用帳號不會恢復已撤銷的工作階段。
 
 ## 下一步
 

@@ -330,4 +330,7 @@ func auditAwareHandler(ctx context.Context) (subjectID string, realActorID strin
 ## 下一步
 
 - 想支援 Google、Microsoft Entra ID 或企業 Okta 單一登入？繼續閱讀 **[外部登入（OIDC）](oidc.md)**。
+- 需要防釣魚無密碼 Passkeys／AAL3（遷移 `4970006` 與 `SessionAuthenticationStore`）？閱讀 **[WebAuthn / Passkeys](webauthn.md)**。
+- 需要企業目錄自動佈建與離職即時斷流（含 `ActivateAccountSystem` 嚴格狀態機）？閱讀 **[SCIM 2.0 目錄同步](scim.md)**。
 - 需要讓外部系統或排程程式呼叫你的 API？閱讀 **[API Key 認證](api-keys.md)**。
+- 帳號清單使用 Cursor／Offset 分頁（`AccountPageStore`／`ListAccountsPage`）？閱讀 **[統一分頁契約、Keyset SQL 與強型別 Query DTO](../../data/paging-and-dto.md)**。

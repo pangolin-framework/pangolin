@@ -288,6 +288,6 @@ docker compose down --volumes --rmi local
 
 ## 次のステップ
 
-- CLI の全サブコマンド・引数・環境変数一覧：[pangolin CLI リファレンス](../reference/cli.md)（[プロジェクト作成](../reference/cli-new.md)、[モジュール追加](../reference/cli-module.md)、[マイグレーションと診断](../reference/cli-migrate-doctor.md)、[OpenAPI とアップグレード](../reference/cli-openapi-upgrade.md) を含む）。
+- CLI の全サブコマンド・引数・環境変数一覧：[pangolin CLI リファレンス](../reference/cli.md)（[プロジェクト作成](../reference/cli-new.md)、[モジュール追加](../reference/cli-module.md)、[マイグレーション](../reference/cli-migrate-doctor.md)、[環境診断](../reference/cli-doctor.md)、[データシード](../reference/cli-seed.md)、[開発シークレット](../reference/cli-secrets.md)、[OpenAPI 出力](../reference/cli-openapi-upgrade.md)、[安全アップグレード](../reference/cli-upgrade.md) を含む）。
 - 新規モジュールにマルチテナント動的設定やキャッシュを追加する：[階層化設定と Features](../platform/settings.mdx)。
 - 生成プロジェクトの Framework Runtime を安全にアップグレードする方法：[バージョン選択とアップグレード](../reference/upgrading.md)。

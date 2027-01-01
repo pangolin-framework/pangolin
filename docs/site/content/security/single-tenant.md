@@ -91,4 +91,4 @@ func buildSingleTenantEndpoints(
 
 ## 下一步
 
-- 接下來前往 **[權限與資源政策](authorization.mdx)** 設定角色與權限定義，或前往 **[HTTP 安全強化與 SPA](http-hardening.md)** 強化對外 HTTP 邊界。
+- 接下來前往 **[權限與資源政策](authorization.mdx)** 設定角色與權限定義，或前往 **[反向代理信任與安全標頭](http-hardening.md)** 強化對外 HTTP 邊界。

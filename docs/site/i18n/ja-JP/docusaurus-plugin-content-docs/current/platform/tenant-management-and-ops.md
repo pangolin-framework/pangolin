@@ -1,5 +1,6 @@
 ---
 title: テナント管理と運用コントロールプレーン HTTP アダプタ
+sidebar_label: テナントと運用制御
 description: modules/tenantmanagement、events/http、platform/jobs/http による Host 専用テナント管理、DLQ バッチ再送、Cron 制御エンドポイント。
 ---
 

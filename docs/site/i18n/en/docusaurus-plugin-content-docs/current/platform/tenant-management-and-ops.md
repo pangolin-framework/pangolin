@@ -1,5 +1,6 @@
 ---
 title: Tenant Management & Ops Control-Plane HTTP Adapters
+sidebar_label: Tenant & Ops Control
 description: Expose Host-only tenant lifecycle management, DLQ batch replay, and Cron controls using modules/tenantmanagement, events/http, and platform/jobs/http.
 ---
 

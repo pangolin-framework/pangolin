@@ -322,4 +322,7 @@ Register `identity.accounts.import` with `modules/accountimport.RegisterPermissi
 ## Next Steps
 
 - Need Google, Microsoft Entra ID, or Okta single sign-on? Continue to **[OIDC External Login](oidc.md)**.
+- Need phishing-resistant Passkeys / AAL3 (migration `4970006` and `SessionAuthenticationStore`)? Continue to **[WebAuthn / Passkeys](webauthn.md)**.
+- Need enterprise directory provisioning and atomic offboarding (with strict `ActivateAccountSystem` state checks)? Continue to **[SCIM 2.0 Provisioning](scim.md)**.
 - Need service-to-service credentials for cron jobs or partners? Continue to **[API Key Auth](api-keys.md)**.
+- Need cursor/offset pagination on account listings (`AccountPageStore` / `ListAccountsPage`)? See **[Unified Paging, Keyset SQL & Typed Query DTOs](../../data/paging-and-dto.md)**.

@@ -288,6 +288,6 @@ docker compose down --volumes --rmi local
 
 ## 下一步
 
-- 查閱完整 CLI 各子命令參數與環境變數清單：[pangolin CLI 參考](../reference/cli.md)（包含[建立專案](../reference/cli-new.md)、[新增模組](../reference/cli-module.md)、[遷移與健檢](../reference/cli-migrate-doctor.md)與[規格與升級](../reference/cli-openapi-upgrade.md)）。
+- 查閱完整 CLI 各子命令參數與環境變數清單：[pangolin CLI 參考](../reference/cli.md)（包含[建立專案](../reference/cli-new.md)、[新增模組](../reference/cli-module.md)、[資料庫遷移](../reference/cli-migrate-doctor.md)、[環境健檢](../reference/cli-doctor.md)、[資料種子](../reference/cli-seed.md)、[開發密鑰](../reference/cli-secrets.md)、[規格輸出](../reference/cli-openapi-upgrade.md)與[安全升級](../reference/cli-upgrade.md)）。
 - 為你的新模組加入多租戶動態偏好與快取：[分層設定與 Features](../platform/settings.mdx)。
 - 了解日後如何安全升級生成專案的 Framework Runtime：[選擇版本與升級](../reference/upgrading.md)。

@@ -1,5 +1,6 @@
 ---
 title: PII 項目暗号化・ブラインドインデックス・監査差分
+sidebar_label: PII 暗号化と監査差分
 description: security/pii による 3 DB 可搬な項目暗号化と HMAC ブラインドインデックス、および platform/audit.DiffBuilder による安全な変更差分記録。
 ---
 

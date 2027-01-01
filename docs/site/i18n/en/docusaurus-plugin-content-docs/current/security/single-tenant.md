@@ -91,4 +91,4 @@ func buildSingleTenantEndpoints(
 
 ## Next Steps
 
-- Continue to **[Authorization & Resource Policies](authorization.mdx)** to configure roles and permissions, or **[HTTP Hardening & SPA](http-hardening.md)** to secure your external HTTP boundary.
+- Continue to **[Authorization & Resource Policies](authorization.mdx)** to configure roles and permissions, or **[Reverse-Proxy Trust & Security Headers](http-hardening.md)** to secure your external HTTP boundary.

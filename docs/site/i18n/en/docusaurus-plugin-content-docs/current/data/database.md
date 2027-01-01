@@ -189,4 +189,5 @@ Pick the assembly guide matching your project's database:
 - **[PostgreSQL Adapter Assembly](postgresql.md)** (supports full RLS and all advanced platform Adapters)
 - **[MySQL Adapter Assembly](mysql.md)**
 - **[SQLite Adapter Assembly](sqlite.md)** (zero-install database, great for lightweight services and local integration tests)
+- Optional ORM bridges: **[Bob Adapter](bob-adapter.md)** and **[Ent Adapter](ent-adapter.md)**
 - Next, read **[Command Idempotency & Reconciliation](idempotency.md)** and **[Deploying Database Migrations](migrations.md)**.
