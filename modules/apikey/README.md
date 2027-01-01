@@ -14,7 +14,7 @@ Optional API Key authentication, authorization, and lifecycle module (100% Go st
 
 ## 分頁列表
 
-`ListPage(ctx, authz, ListRequest)` 與 `ListByCreatorPage(ctx, authz, creator, ListRequest)` 回傳 `KeyPage`（`Items`、`Total`、`Limit`、`Offset`、`NextCursor`、`HasMore`），排序固定為 `created_at DESC, id ASC`。`Limit` 預設 `DefaultPageLimit`（50）、上限 `MaxPageLimit`（100）；`Offset` 上限 `MaxPageOffset`，與 `Cursor` 互斥；`Status` 可為 `active`、`expired`、`revoked`，`Mode` 可篩選授權模式。`NextCursor` 綁定目前 scope、creator 與篩選條件，重放到其他租戶、creator 或篩選條件回傳 `ErrInvalid`。`ListByCreatorPage` 查自己免 `apikeys.read`、查他人需要。回傳不含 secret hash。自訂 `Store` 須實作 `ListPage(ctx, target, PageQuery)` 並在資料庫分頁；三庫索引由 `4930001_apikey_list_indexes.sql` 提供。既有 `List`／`ListByCreator` 保留，新程式建議改用分頁 API（[ADR21](../../docs/adr/ADR21-v082-framework-gap-remediation.md)）。
+`ListPage(ctx, authz, ListRequest)` 與 `ListByCreatorPage(ctx, authz, creator, ListRequest)` 回傳 `KeyPage`（`Items`、`Total`、`Limit`、`Offset`、`NextCursor`、`HasMore`），排序固定為 `created_at DESC, id ASC`。`Limit` 預設 `DefaultPageLimit`（50）、上限 `MaxPageLimit`（100）；`Offset` 上限 `MaxPageOffset`，與 `Cursor` 互斥；`Status` 可為 `active`、`expired`、`revoked`，`Mode` 可篩選授權模式。`NextCursor` 綁定目前 scope、creator 與篩選條件，重放到其他租戶、creator 或篩選條件回傳 `ErrInvalid`。`ListByCreatorPage` 查自己免 `apikeys.read`、查他人需要。回傳不含 secret hash。自訂 `Store` 須實作 `ListPage(ctx, target, PageQuery)` 並在資料庫分頁；三庫索引由 `4930001_apikey_list_indexes.sql` 提供。既有 `List`／`ListByCreator` 保留，新程式建議改用分頁 API（[ADR21](../../docs/adr/ADR21-v082-framework-gap-remediation.md)）。內部已重用 `application/paging` 與 `persistence/database.WhereBuilder.KeysetAfter`，並完整保留 v0.8.2 raw base64url JSON cursor wire 格式（[ADR29](../../docs/adr/ADR29-application-paging-and-dto-ergonomics.md)）。
 
 ## Attribute a creator-bound action to its owner
 

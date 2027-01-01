@@ -3,13 +3,13 @@ package apikey
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
+	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
@@ -108,71 +108,69 @@ func cursorBinding(target scope.ScopeRef, q PageQuery) string {
 }
 
 func encodeCursor(binding string, last APIKey) string {
-	raw, _ := json.Marshal(cursorPayload{CreatedAt: last.CreatedAt.UTC().Format(time.RFC3339Nano), ID: last.ID, Binding: binding})
-	return base64.RawURLEncoding.EncodeToString(raw)
+	tok, err := paging.EncodeRawJSONCursor(cursorPayload{
+		CreatedAt: last.CreatedAt.UTC().Format(time.RFC3339Nano),
+		ID:        last.ID,
+		Binding:   binding,
+	})
+	if err != nil {
+		return ""
+	}
+	return tok
 }
 
 // decodeCursor validates cursor against binding and returns its position.
 func decodeCursor(binding, cursor string) (*PageCursor, error) {
-	if len(cursor) > maxCursorLength {
-		return nil, fmt.Errorf("%w: cursor too long", ErrInvalid)
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	p, err := paging.DecodeRawJSONCursor[cursorPayload](cursor, maxCursorLength)
 	if err != nil {
-		return nil, fmt.Errorf("%w: malformed cursor", ErrInvalid)
+		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	var p cursorPayload
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil || dec.More() {
-		return nil, fmt.Errorf("%w: malformed cursor", ErrInvalid)
-	}
-	if p.Binding != binding {
-		return nil, fmt.Errorf("%w: cursor does not match scope or filters", ErrInvalid)
+	if subtle.ConstantTimeCompare([]byte(p.Binding), []byte(binding)) != 1 {
+		return nil, fmt.Errorf("%w: %w: cursor does not match scope or filters", ErrInvalid, paging.ErrCursorMismatch)
 	}
 	t, err := time.Parse(time.RFC3339Nano, p.CreatedAt)
 	if err != nil || p.ID == "" || strings.TrimSpace(p.ID) != p.ID {
-		return nil, fmt.Errorf("%w: malformed cursor", ErrInvalid)
+		return nil, fmt.Errorf("%w: %w: malformed cursor", ErrInvalid, paging.ErrCursorInvalid)
 	}
 	return &PageCursor{CreatedAt: t.UTC(), ID: p.ID}, nil
 }
 
 // buildPageQuery validates req and produces the Store query; Limit is the
 // requested page size (callers fetch Limit+1 to detect more pages).
-func (s *Service) buildPageQuery(target scope.ScopeRef, creator *scope.PrincipalRef, req ListRequest) (PageQuery, string, int, error) {
-	limit := req.Limit
-	if limit == 0 {
-		limit = DefaultPageLimit
-	}
-	if limit < 0 || limit > MaxPageLimit {
-		return PageQuery{}, "", 0, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalid, MaxPageLimit)
-	}
-	if req.Offset < 0 || req.Offset > MaxPageOffset {
-		return PageQuery{}, "", 0, fmt.Errorf("%w: offset must be between 0 and %d", ErrInvalid, MaxPageOffset)
-	}
-	if req.Offset > 0 && req.Cursor != "" {
-		return PageQuery{}, "", 0, fmt.Errorf("%w: offset and cursor are mutually exclusive", ErrInvalid)
+func (s *Service) buildPageQuery(target scope.ScopeRef, creator *scope.PrincipalRef, req ListRequest) (PageQuery, string, paging.NormalizedRequest, error) {
+	norm, err := (paging.Config{
+		DefaultLimit:    DefaultPageLimit,
+		MaxLimit:        MaxPageLimit,
+		MaxOffset:       MaxPageOffset,
+		MaxCursorLength: maxCursorLength,
+	}).Normalize(paging.PageRequest{
+		Limit:  req.Limit,
+		Offset: req.Offset,
+		Cursor: req.Cursor,
+	})
+	if err != nil {
+		return PageQuery{}, "", paging.NormalizedRequest{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	if !req.Status.Valid() {
-		return PageQuery{}, "", 0, fmt.Errorf("%w: unsupported status %q", ErrInvalid, req.Status)
+		return PageQuery{}, "", paging.NormalizedRequest{}, fmt.Errorf("%w: unsupported status %q", ErrInvalid, req.Status)
 	}
 	if req.Mode != "" && !req.Mode.Valid() {
-		return PageQuery{}, "", 0, fmt.Errorf("%w: unsupported mode %q", ErrInvalid, req.Mode)
+		return PageQuery{}, "", paging.NormalizedRequest{}, fmt.Errorf("%w: unsupported mode %q", ErrInvalid, req.Mode)
 	}
-	q := PageQuery{Limit: limit + 1, Offset: req.Offset, Status: req.Status, Mode: req.Mode, Creator: creator, Now: s.now()}
+	q := PageQuery{Limit: norm.FetchLimit(), Offset: norm.Offset, Status: req.Status, Mode: req.Mode, Creator: creator, Now: s.now()}
 	binding := cursorBinding(target, q)
-	if req.Cursor != "" {
-		after, err := decodeCursor(binding, req.Cursor)
+	if norm.UsingCursor() {
+		after, err := decodeCursor(binding, norm.Cursor)
 		if err != nil {
-			return PageQuery{}, "", 0, err
+			return PageQuery{}, "", paging.NormalizedRequest{}, err
 		}
 		q.After = after
 	}
-	return q, binding, limit, nil
+	return q, binding, norm, nil
 }
 
 func (s *Service) listPage(ctx context.Context, target scope.ScopeRef, creator *scope.PrincipalRef, req ListRequest, fetch func(PageQuery) ([]APIKey, int64, error)) (KeyPage, error) {
-	q, binding, limit, err := s.buildPageQuery(target, creator, req)
+	q, binding, norm, err := s.buildPageQuery(target, creator, req)
 	if err != nil {
 		return KeyPage{}, err
 	}
@@ -180,21 +178,30 @@ func (s *Service) listPage(ctx context.Context, target scope.ScopeRef, creator *
 	if err != nil {
 		return KeyPage{}, err
 	}
-	page := KeyPage{Items: make([]APIKey, 0, min(len(items), limit)), Total: total, Limit: limit, Offset: req.Offset}
-	if len(items) > limit {
-		page.HasMore = true
-		items = items[:limit]
-	}
-	for _, k := range items {
-		if k.Scope != target {
+	visible := min(len(items), norm.Limit)
+	for i := range visible {
+		if items[i].Scope != target {
 			return KeyPage{}, scope.ErrDenied
 		}
-		page.Items = append(page.Items, sanitizeKey(k))
 	}
-	if page.HasMore {
-		page.NextCursor = encodeCursor(binding, items[len(items)-1])
+	sanitized := make([]APIKey, len(items))
+	for i := range visible {
+		sanitized[i] = sanitizeKey(items[i])
 	}
-	return page, nil
+	built, err := paging.BuildPage(sanitized, total, norm, func(last APIKey) (string, error) {
+		return encodeCursor(binding, last), nil
+	})
+	if err != nil {
+		return KeyPage{}, err
+	}
+	return KeyPage{
+		Items:      built.Items,
+		Total:      built.Total,
+		Limit:      built.Limit,
+		Offset:     built.Offset,
+		NextCursor: built.NextCursor,
+		HasMore:    built.HasMore,
+	}, nil
 }
 
 // ListPage returns one page of API keys inside the active scope. It requires

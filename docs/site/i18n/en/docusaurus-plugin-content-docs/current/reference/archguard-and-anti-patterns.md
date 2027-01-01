@@ -52,6 +52,8 @@ func TestArchitectureGuardrails(t *testing.T) {
 |---|---|---|
 | `LAYER_DOMAIN_PURITY` | Forbids `domain/` from importing `database/sql`, `net/http`, DB drivers, `persistence/`, or `transport/` | None (strictly pure) |
 | `LAYER_APPLICATION_BOUNDARY` | Forbids `application/` from importing concrete DB drivers or `transport/http` | None |
+| `PAGING_CONTRACT_PURITY` | Restricts `application/paging` to Go stdlib only (no internal packages, third-party modules, `database/sql`, `database/sql/driver`, or `net/http`) | None |
+| `PERSISTENCE_NO_APPLICATION_IMPORT` | Forbids `persistence/*` from importing `application` or `application/paging` | None |
 | `LAYER_NO_EXAMPLES_IMPORT` | Forbids production packages from importing `examples/` | None |
 | `UOW_NO_RAW_DB_OPEN` / `UOW_NO_BYPASS` | Forbids business packages from calling `sql.Open`, `pgxpool.New`, `pgx.Connect*`, `.Begin()`, `.BeginTx()`, `.Conn()`, `.Acquire()`, `.Pool()`, or raw `QueryRowContext` bypasses directly (expanded in `v0.8.0`) | `//archguard:allow-raw-sql reason=...` |
 | `DATAFILTER_SOFT_DELETE_ESCAPE` | Scans raw SQL `SELECT`/`UPDATE` against `SoftDeleteTables` for missing `deleted_at` conditions in `WHERE`/`ON` (strips SQL comments, blocks `SELECT deleted_at` spoofing, and since `v0.8.0` flags `WHERE ... OR` tautologies and unfiltered `UNION` branches) | `//archguard:allow-soft-delete-escape reason=...` |
@@ -100,7 +102,7 @@ During development, you can run the non-blocking static middleware ordering anal
 - `HTTP_NO_UNBOUNDED_MUX_OR_SERVE`: Forbids `http.ListenAndServe*`, `http.DefaultServeMux`, and `http.Handle*` outside host assembly.
 - `GOMOD_NO_COMPETING_STACK`: Blocks competing ORMs, routers, and config libraries unless allowlisted in `pangolin.json`.
 - `DIRECTIVE_BUDGET_LOCK`: Enforces zero unapproved `//archguard:allow-*` directives by default.
-- `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`: Blocks `IsAdmin`/`HasRole` and role-string comparisons, requiring `WithPermission` or `WithPublicEntry` on endpoints.
+- `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`: Blocks `IsAdmin`/`HasRole` and role-string comparisons, requiring `WithPermission`, `WithPublicEntry`, or `WithEntry` on all `transport/*Endpoint` constructors (including `CommandEndpoint`, `QueryEndpoint`, `TypedQueryEndpoint`, HTML, SSE, and stream endpoints).
 - `CheckArchguardTestIntegrity`: Emits `ARCHGUARD_TAMPERED` if `archguard_test.go` is deleted, build-constrained, skipped, or weakened.
 
 :::tip[Non-Blocking Authorization Design Advisory (`CheckAuthzDesign`)]

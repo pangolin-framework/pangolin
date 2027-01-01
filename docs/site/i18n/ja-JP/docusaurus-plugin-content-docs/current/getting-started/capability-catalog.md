@@ -13,7 +13,7 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 
 | 用途 | 推奨パッケージ | 備考 |
 |---|---|---|
-| PostgreSQL / MySQL / SQLite 3 DB 可搬・外部依存ゼロ | `github.com/pangolin-framework/pangolin/persistence/database`（`EntityMeta[T]`、`CurrentWithScope`） | UOW・`datafilter`・方言プレースホルダを標準対応 |
+| PostgreSQL / MySQL / SQLite 3 DB 可搬・外部依存ゼロ | `github.com/pangolin-framework/pangolin/persistence/database`（`EntityMeta[T]`、`CurrentWithScope`、`After` Keyset ページング） | UOW・`datafilter`・方言プレースホルダを標準対応 |
 | 型安全な SQL QueryMod と複雑な JOIN | `github.com/pangolin-framework/pangolin/persistence/bob` | 独立 Go サブモジュール（別途 `go get`） |
 | Ent スキーマ駆動開発 | `github.com/pangolin-framework/pangolin/persistence/ent` | 独立 Go サブモジュール（`uow` と併用） |
 | 3 DB マイグレーションと PG RLS 二態制御 | `github.com/pangolin-framework/pangolin/persistence/migration` | `WithPostgresRLS(false)`・`reconcile-rls` 対応 |
@@ -33,7 +33,7 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 
 | 構成 | 推奨パッケージ | 備考 |
 |---|---|---|
-| JSON API とマルチ方式バージョニング | `github.com/pangolin-framework/pangolin/transport/http`（`Endpoints`、`NewVersionedRouterWithConfig`） | `Path`/`Query`/`Header` 単一・併用、OpenAPI 3.1 重複排除 |
+| JSON API とマルチ方式バージョニング | `github.com/pangolin-framework/pangolin/transport/http`（`Endpoints`、`TypedQueryEndpoint`、`DecodeQuery`、`NewVersionedRouterWithConfig`） | `Path`/`Query`/`Header` 単一・併用、OpenAPI 3.1 DTO スキーマ自動生成 |
 | 埋め込み SPA と CORS 制御 | `transport/http`（`NewSPAHandler`、`NewCORSMiddleware`） | Fail-closed Origin 許可リスト、`*` と `AllowCredentials` 併用禁止 |
 | サーバー描画 HTML と CSRF 保護 | `transport/http/mvc`、`transport/http/pages`、`transport/http/views`、`NewCSRFProtector` | Session ID 紐付き HMAC（`security/keyring`） |
 | 単方向ストリーム vs 双方向 Hub | `SSEEndpoint` vs `github.com/pangolin-framework/pangolin/modules/realtime` | SSE は Broker 不要、SignalR は NATS JetStream 連携 |
@@ -77,6 +77,7 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Kernel** | `github.com/pangolin-framework/pangolin/kernel/vfs` | コア内蔵 | なし | リソースオーバーレイ |
 | **Domain / App** | `github.com/pangolin-framework/pangolin/domain` | コア内蔵 | なし | 標準ライブラリのみの Mixin |
 | **Domain / App** | `github.com/pangolin-framework/pangolin/application` | コア内蔵 | なし | `Runner`・トランザクション規約 |
+| **Domain / App** | `github.com/pangolin-framework/pangolin/application/paging` | コア内蔵 | なし | 純標準ライブラリページング契約・束縛 Cursor・ゼロリフレクション DTO 変換 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/uow` | コア内蔵 | なし | `Required`/`RequiresNew`、匿名書込拒否 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/database` | コア内蔵 | なし | 方言中立・`RLSMode` 二態 |
 | **Persistence** | `github.com/pangolin-framework/pangolin/persistence/datafilter` | コア内蔵 | なし | 必須 owner・論理削除フィルタ |

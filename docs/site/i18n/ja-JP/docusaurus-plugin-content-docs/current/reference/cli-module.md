@@ -170,8 +170,8 @@ Generated pricing preset skeleton
 `v0.10.0` から `pangolin module add <name> --preset crud --depends persistence,authorization` が実装されました：
 
 - `module.go`（`contracts.Service` のみ Export）・`permissions.go`（`read`/`create`/`update`/`update.any`/`delete`/`delete.any` を自動登録）・`contracts/contracts.go`・`domain/<name>.go`（`Audited` + `Versioned`）を生成。
-- 方言中立 `infrastructure/repository.go`・`application/service.go`（二重権限 `ResourcePolicy`、`isAdmin` なし）・`http/routes.go` を生成。
-- `CHECK(scope_kind='tenant')` なしのマイグレーションと、`pangolintest` + 実 `idempotency.Store` による `module_test.go` を生成。
+- 方言中立 `infrastructure/repository.go`（`EntityMeta` Keyset `ListPage`・`MaxLimit: 101`）・`application/service.go`（二重権限 `ResourcePolicy`・`paging.Config`／`MapPage`、`isAdmin` なし）・`http/routes.go`（`TypedQueryEndpoint` による `GET /<name>`、`WithPermission` および書込 `Idempotency-Key`）を生成。
+- `CHECK(scope_kind='tenant')` なしのマイグレーションと、`pangolintest` + 実 `idempotency.Store` による `module_test.go`（Offset/Keyset Cursor、`NamePrefix` フィルタ、クロステナント Cursor リプレイ拒否を検証）を生成。
 
 ---
 

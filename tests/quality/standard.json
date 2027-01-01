@@ -81,7 +81,9 @@
         "kernel/config:FuzzParseSecretMapJSONAndRouterRef",
         "security/policy:FuzzRoleTemplateValidationAndEval",
         "security/scope/external:FuzzExternalSnapshotVerifyAndClassify",
-        "modules/externalcred:FuzzExternalCredStateAndValidation"
+        "modules/externalcred:FuzzExternalCredStateAndValidation",
+        "application/paging:FuzzPagingCursorAndSortExpr",
+        "transport/http:FuzzDecodeQueryAndParsePageRequest"
       ]
     },
     "T3_adversarial_security": {
@@ -147,7 +149,10 @@
         "modules/scim:TestSCIMImmediateDeprovisionRevokesAllAndFilterAllowlist",
         "kernel/config:TestConfigSecretsAdversarialSecurity",
         "security/scope/external:TestExternalProviderEscapeHatchGuardrailsAnonymousAndCatalog",
-        "modules/decisions/policy:TestBridgeThreeStateRestrictOnlyAndBatch"
+        "modules/decisions/policy:TestBridgeThreeStateRestrictOnlyAndBatch",
+        "application/paging:TestPagingCursorReplayTamperAndBoundsFailClosed",
+        "persistence/database:TestQuerySpecMaxOffsetAndKeysetGuardFailClosed",
+        "transport/http:TestQueryDTOAndPagingAdversarialFailClosed"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -197,7 +202,9 @@
         "modules/scim:TestSCIMConcurrentDeprovisionAndRoleSyncIsolation",
         "kernel/config:TestConfigBuilderAndSecretsConcurrentRaceAndFault",
         "security/scope/external:TestSingleflightBarrierLeaderCancelIsolation",
-        "modules/externalcred:TestExternalCredOAuth2PKCEAndConcurrentRefresh"
+        "modules/externalcred:TestExternalCredOAuth2PKCEAndConcurrentRefresh",
+        "application/paging:TestPagingConcurrentNormalizeAndCursorCodec",
+        "transport/http:TestTypedQueryEndpointAndOpenAPIConcurrent"
       ]
     },
     "T5_real_3db_portability": {
@@ -259,7 +266,8 @@
         "kernel/config",
         "security/scope/external",
         "modules/externalcred",
-        "modules/decisions/policy"
+        "modules/decisions/policy",
+        "application/paging"
       ]
     }
   }

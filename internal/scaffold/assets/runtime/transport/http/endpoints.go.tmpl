@@ -90,8 +90,29 @@ type endpointOptions struct {
 	idempotencyRequired bool
 	resourcePolicy      func(context.Context, any) error
 	resourceCheck       func(context.Context, *http.Request) error
+	queryOpts           []QueryDecodeOption
 	allowAnonymous      bool
 	anonymousTenant     func(*http.Request) (string, error)
+}
+
+// WithQueryDecodeOptions configures strict query/path decoding on TypedQueryEndpoint.
+func WithQueryDecodeOptions(opts ...QueryDecodeOption) EndpointOption {
+	return func(o *endpointOptions) error {
+		for _, opt := range opts {
+			if opt == nil {
+				return uow.ErrOptionsInvalid
+			}
+		}
+		o.queryOpts = append(o.queryOpts, opts...)
+		return nil
+	}
+}
+
+// TypedQueryInput delivers the strictly decoded query/path DTO and cloned request
+// to a TypedQueryEndpoint handler.
+type TypedQueryInput[Req any] struct {
+	Query   Req
+	Request *http.Request
 }
 
 // WithAnonymousAllowed opts a strictly read-only endpoint into unauthenticated
@@ -228,6 +249,10 @@ func (ep *Endpoints) buildOptions(query bool, opts []EndpointOption) (endpointOp
 }
 
 func (ep *Endpoints) buildOptionsFor(query, html bool, opts []EndpointOption) (endpointOptions, error) {
+	return ep.buildOptionsForMode(query, false, html, opts)
+}
+
+func (ep *Endpoints) buildOptionsForMode(query, typedQuery, html bool, opts []EndpointOption) (endpointOptions, error) {
 	if ep == nil {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
@@ -255,7 +280,13 @@ func (ep *Endpoints) buildOptionsFor(query, html bool, opts []EndpointOption) (e
 	if resolved.permission != "" && ep.config.Authorize == nil {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
-	if query && (resolved.idempotencyHeader != "" || resolved.resourcePolicy != nil) {
+	if query && resolved.idempotencyHeader != "" {
+		return endpointOptions{}, uow.ErrOptionsInvalid
+	}
+	if query && !typedQuery && (resolved.resourcePolicy != nil || len(resolved.queryOpts) > 0) {
+		return endpointOptions{}, uow.ErrOptionsInvalid
+	}
+	if !query && len(resolved.queryOpts) > 0 {
 		return endpointOptions{}, uow.ErrOptionsInvalid
 	}
 	if !query && resolved.allowAnonymous {
@@ -280,7 +311,7 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	return ep.newCommandHandler(resolved, nil, func(c context.Context, _ di.Scope, in Input[Req]) (Res, error) {
+	h := ep.newCommandHandler(resolved, nil, func(c context.Context, _ di.Scope, in Input[Req]) (Res, error) {
 		return handler(c, in)
 	}, func(w http.ResponseWriter, cloned *http.Request, _ context.Context, wroteHeader *bool, opID string, result Res) {
 		encoded, marshalErr := marshalResponse(result)
@@ -295,6 +326,11 @@ func CommandEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, 
 		if _, writeErr := w.Write(encoded); writeErr != nil {
 			slog.Error("HTTP response failed after commit", "operation_id", opID, "outcome", "committed")
 		}
+	})
+	return wrapEndpointSchema(h, endpointSchemaMeta{
+		reqType:       reflect.TypeFor[Req](),
+		resType:       reflect.TypeFor[Res](),
+		successStatus: resolved.status,
 	}), nil
 }
 
@@ -421,11 +457,109 @@ func QueryEndpoint[Res any](ep *Endpoints, handler func(context.Context, QueryIn
 	if err != nil {
 		return nil, err
 	}
-	return ep.newQueryHandler(resolved, nil, func(c context.Context, _ di.Scope, in QueryInput) (Res, error) {
+	h := ep.newQueryHandler(resolved, nil, func(c context.Context, _ di.Scope, in QueryInput) (Res, error) {
 		return handler(c, in)
 	}, func(w http.ResponseWriter, cloned *http.Request, _ context.Context, wroteHeader *bool, _ func(error), result Res) {
 		*wroteHeader = true
 		writeResultWithStatus(w, cloned, resolved.status, result)
+	})
+	return wrapEndpointSchema(h, endpointSchemaMeta{
+		resType:       reflect.TypeFor[Res](),
+		successStatus: resolved.status,
+	}), nil
+}
+
+// TypedQueryEndpoint builds a startup-initialized, type-safe HTTP handler for a
+// read-only query that strictly decodes query and path parameters into Req
+// (including optional paging.PageRequest), invokes Req.Validate() before opening
+// a ReadOnly unit of work, supports WithResourcePolicy[Req], and advertises
+// OpenAPI 3.1 parameter and response schemas automatically via VersionedRouter.
+func TypedQueryEndpoint[Req, Res any](ep *Endpoints, handler func(context.Context, TypedQueryInput[Req]) (Res, error), opts ...EndpointOption) (http.Handler, error) {
+	if handler == nil {
+		return nil, uow.ErrOptionsInvalid
+	}
+	if _, err := compileQueryStruct(reflect.TypeFor[Req]()); err != nil {
+		return nil, errors.Join(uow.ErrOptionsInvalid, err)
+	}
+	resolved, err := ep.buildOptionsForMode(true, true, false, opts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := resolveQueryDecodeConfig(resolved.queryOpts); err != nil {
+		return nil, errors.Join(uow.ErrOptionsInvalid, err)
+	}
+	queryOpts := append([]QueryDecodeOption(nil), resolved.queryOpts...)
+	cfg := ep.config
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel, cloned, fail, ok := ep.admit(w, r, resolved)
+		if !ok {
+			if cancel != nil {
+				cancel()
+			}
+			return
+		}
+		defer cancel()
+		wroteHeader := false
+		defer func() {
+			if recover() != nil {
+				if wroteHeader {
+					slog.Error("HTTP query response panicked after header write", "trace_id", cloned.Header.Get("X-Request-ID"))
+					return
+				}
+				fail(errors.New("INTERNAL"))
+			}
+		}()
+
+		raw, err := readBoundedBody(w, cloned, resolved.maxBodyBytes)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if len(raw) != 0 {
+			fail(NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation))
+			return
+		}
+		reqDTO, err := DecodeQuery[Req](cloned, queryOpts...)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if _, exists := cfg.Manager.Current(ctx); exists {
+			fail(uow.ErrBusy)
+			return
+		}
+		var result Res
+		err = application.Query(ctx, cfg.Manager, func(c context.Context) error {
+			if resolved.resourcePolicy != nil {
+				if err := resolved.resourcePolicy(c, reqDTO); err != nil {
+					return err
+				}
+			}
+			if resolved.resourceCheck != nil {
+				if err := resolved.resourceCheck(c, cloned); err != nil {
+					return err
+				}
+			}
+			var workErr error
+			result, workErr = handler(c, TypedQueryInput[Req]{Query: reqDTO, Request: cloned})
+			return workErr
+		})
+		if err != nil {
+			fail(err)
+			return
+		}
+		if resolved.status == http.StatusNoContent {
+			wroteHeader = true
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		wroteHeader = true
+		writeResultWithStatus(w, cloned, resolved.status, result)
+	})
+	return wrapEndpointSchema(h, endpointSchemaMeta{
+		queryType:     reflect.TypeFor[Req](),
+		resType:       reflect.TypeFor[Res](),
+		successStatus: resolved.status,
 	}), nil
 }
 

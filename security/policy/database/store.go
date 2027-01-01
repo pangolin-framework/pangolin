@@ -1281,4 +1281,150 @@ func (s *Store) listRoleAssignmentsWith(ctx context.Context, exec queryExec, tar
 	return out, nil
 }
 
-var _ policy.GrantStore = (*Store)(nil)
+// ListRolesPage pages scope roles in SQL under scopedRead (preserving FORCE RLS)
+// ordered by (name ASC, role_id ASC).
+func (s *Store) ListRolesPage(ctx context.Context, q policy.RolePageQuery) ([]policy.Role, int64, error) {
+	if s == nil || s.DB == nil || ctx == nil || q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Target) != nil {
+		return nil, 0, policy.ErrInvalid
+	}
+	type pageRes struct {
+		items []policy.Role
+		total int64
+	}
+	res, err := scopedRead(ctx, s, func(exec queryExec) (pageRes, error) {
+		d := s.Dialect.Effective()
+		wb := dbport.NewWhereBuilder(d, "")
+		wb.Eq("tenant_id", q.Target.TenantID).Eq("scope_kind", q.Target.Kind).Eq("scope_id", q.Target.ID)
+		countWhere, countArgs, err := wb.Build()
+		if err != nil {
+			return pageRes{}, err
+		}
+		var total int64
+		if err := exec.queryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.rolesTable(), countWhere), countArgs...).Scan(&total); err != nil {
+			return pageRes{}, err
+		}
+		if q.After != nil {
+			wb.KeysetAfter(
+				dbport.KeysetBound{Field: "name", Desc: false, Value: q.After.Name},
+				dbport.KeysetBound{Field: "role_id", Desc: false, Value: q.After.ID},
+			)
+		}
+		whereSQL, args, err := wb.Build()
+		if err != nil {
+			return pageRes{}, err
+		}
+		query := fmt.Sprintf(
+			"SELECT tenant_id, scope_kind, scope_id, role_id, name, description, is_static, version, created_at, updated_at FROM %s WHERE %s ORDER BY name ASC, role_id ASC LIMIT %s",
+			s.rolesTable(), whereSQL, d.Placeholder(len(args)+1),
+		)
+		args = append(args, q.Limit)
+		if q.Offset > 0 {
+			query += " OFFSET " + d.Placeholder(len(args)+1)
+			args = append(args, q.Offset)
+		}
+		rows, err := exec.query(ctx, query, args...)
+		if err != nil {
+			return pageRes{}, err
+		}
+		defer rows.Close()
+		out := make([]policy.Role, 0, q.Limit)
+		for rows.Next() {
+			r, err := scanRole(rows)
+			if err != nil {
+				return pageRes{}, err
+			}
+			if r.Scope == q.Target {
+				out = append(out, r)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return pageRes{}, err
+		}
+		return pageRes{items: out, total: total}, nil
+	})
+	return res.items, res.total, err
+}
+
+// ListRoleAssignmentsPage pages scope role assignments in SQL under scopedRead
+// ordered by (role_id ASC, principal_kind ASC, principal_id ASC, origin ASC).
+func (s *Store) ListRoleAssignmentsPage(ctx context.Context, q policy.RoleAssignmentPageQuery) ([]policy.RoleAssignment, int64, error) {
+	if s == nil || s.DB == nil || ctx == nil || q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Target) != nil {
+		return nil, 0, policy.ErrInvalid
+	}
+	type pageRes struct {
+		items []policy.RoleAssignment
+		total int64
+	}
+	res, err := scopedRead(ctx, s, func(exec queryExec) (pageRes, error) {
+		d := s.Dialect.Effective()
+		wb := dbport.NewWhereBuilder(d, "")
+		wb.Eq("tenant_id", q.Target.TenantID).Eq("scope_kind", q.Target.Kind).Eq("scope_id", q.Target.ID)
+		countWhere, countArgs, err := wb.Build()
+		if err != nil {
+			return pageRes{}, err
+		}
+		var total int64
+		if err := exec.queryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.assignmentsTable(), countWhere), countArgs...).Scan(&total); err != nil {
+			return pageRes{}, err
+		}
+		if q.After != nil {
+			wb.KeysetAfter(
+				dbport.KeysetBound{Field: "role_id", Desc: false, Value: q.After.RoleID},
+				dbport.KeysetBound{Field: "principal_kind", Desc: false, Value: q.After.PrincipalKind},
+				dbport.KeysetBound{Field: "principal_id", Desc: false, Value: q.After.PrincipalID},
+				dbport.KeysetBound{Field: "origin", Desc: false, Value: q.After.Origin},
+			)
+		}
+		whereSQL, args, err := wb.Build()
+		if err != nil {
+			return pageRes{}, err
+		}
+		query := fmt.Sprintf(
+			"SELECT tenant_id, scope_kind, scope_id, principal_kind, principal_id, role_id, origin, assigned_at FROM %s WHERE %s ORDER BY role_id ASC, principal_kind ASC, principal_id ASC, origin ASC LIMIT %s",
+			s.assignmentsTable(), whereSQL, d.Placeholder(len(args)+1),
+		)
+		args = append(args, q.Limit)
+		if q.Offset > 0 {
+			query += " OFFSET " + d.Placeholder(len(args)+1)
+			args = append(args, q.Offset)
+		}
+		rows, err := exec.query(ctx, query, args...)
+		if err != nil {
+			return pageRes{}, err
+		}
+		defer rows.Close()
+		out := make([]policy.RoleAssignment, 0, q.Limit)
+		for rows.Next() {
+			var (
+				tid, sk, sid, pk, pid, rid, orig string
+				assignedRaw                      any
+			)
+			if err := rows.Scan(&tid, &sk, &sid, &pk, &pid, &rid, &orig, &assignedRaw); err != nil {
+				return pageRes{}, err
+			}
+			at, err := dbport.ParseTimestamp(assignedRaw)
+			if err != nil {
+				return pageRes{}, err
+			}
+			if tid == q.Target.TenantID && sk == q.Target.Kind && sid == q.Target.ID {
+				out = append(out, policy.RoleAssignment{
+					Scope:      scope.ScopeRef{TenantID: tid, Kind: sk, ID: sid},
+					Principal:  scope.PrincipalRef{Kind: pk, ID: pid},
+					RoleID:     rid,
+					Origin:     orig,
+					AssignedAt: at,
+				})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return pageRes{}, err
+		}
+		return pageRes{items: out, total: total}, nil
+	})
+	return res.items, res.total, err
+}
+
+var (
+	_ policy.GrantStore      = (*Store)(nil)
+	_ policy.PagedGrantStore = (*Store)(nil)
+)

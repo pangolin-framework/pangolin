@@ -46,6 +46,7 @@ module.exports = {manual: [
     'data/database',
     'data/entity-first',
     'data/data-filtering-and-queries',
+    'data/paging-and-dto',
     {type: 'category', label: '資料庫 Adapter', items: [
       'data/postgresql',
       'data/mysql',

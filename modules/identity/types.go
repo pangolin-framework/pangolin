@@ -221,3 +221,26 @@ type Store interface {
 	RecordSecurityEvent(ctx context.Context, evt SecurityEvent) error
 	ListSecurityEvents(ctx context.Context, tenantID, accountID string, limit int) ([]SecurityEvent, error)
 }
+
+// AccountCursor identifies the last account returned in created_at ASC, id ASC order.
+type AccountCursor struct {
+	CreatedAt time.Time `json:"created_at"`
+	ID        string    `json:"id"`
+}
+
+// AccountPageQuery specifies a bounded database-level page query for tenant accounts.
+type AccountPageQuery struct {
+	TenantID string
+	State    AccountState
+	Limit    int
+	Offset   int
+	After    *AccountCursor
+}
+
+// AccountPageStore is optionally implemented by Store backends that paginate
+// accounts directly in the database. Existing custom Store implementations keep
+// compiling unchanged; Service.ListAccountsPage falls back to ListAccounts +
+// in-memory slicing when absent.
+type AccountPageStore interface {
+	ListAccountsPage(ctx context.Context, q AccountPageQuery) ([]Account, int64, error)
+}

@@ -166,8 +166,8 @@ Generated pricing preset skeleton
 自 `v0.10.0` 起，`pangolin module add <name> --preset crud --depends persistence,authorization` 已正式實作，一次產生並註冊：
 
 - `module.go`（僅 `Export(contracts.Service)`）、`permissions.go`（`read`/`create`/`update`/`update.any`/`delete`/`delete.any` 並自動註冊進 `foundation`）、`contracts/contracts.go`、`domain/<name>.go`（含 `Audited` + `Versioned`）。
-- `infrastructure/repository.go`（方言中立 CRUD）、`application/service.go`（雙權限 `ResourcePolicy`，無 `isAdmin`）、`http/routes.go`（全部端點帶 `WithPermission` 與 `Idempotency-Key`）。
-- `migrations/<5000xxx>_<name>.sql`（無 `CHECK(scope_kind='tenant')`）、`module_test.go`（真實 SQLite `pangolintest` + `idempotency.Store` 驗證交易、租戶隔離與 `*.update.any`）。
+- `infrastructure/repository.go`（方言中立 CRUD 與 `EntityMeta` keyset `ListPage`、`MaxLimit: 101`）、`application/service.go`（雙權限 `ResourcePolicy`、`paging.Config`／`MapPage`，無 `isAdmin`）、`http/routes.go`（`GET /<name>` 採 `TypedQueryEndpoint`，全部端點帶 `WithPermission` 與寫入 `Idempotency-Key`）。
+- `migrations/<5000xxx>_<name>.sql`（無 `CHECK(scope_kind='tenant')`）、`module_test.go`（真實 SQLite `pangolintest` + `idempotency.Store` 驗證交易、租戶隔離、`*.update.any`、Offset／Keyset Cursor、`NamePrefix` 篩選與跨租戶 cursor 重放拒絕）。
 
 ---
 

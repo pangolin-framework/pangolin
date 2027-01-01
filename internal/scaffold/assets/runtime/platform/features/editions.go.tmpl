@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -269,6 +270,79 @@ type EditionStore interface {
 	SetTenantOverride(ctx context.Context, tenantID, featureName, value string) error
 	DeleteTenantOverride(ctx context.Context, tenantID, featureName string) error
 	ListTenantOverrides(ctx context.Context, tenantID string) (map[string]string, error)
+}
+
+// EditionCursor identifies the last edition returned in (code ASC, id ASC) order.
+type EditionCursor struct {
+	Code string `json:"c"`
+	ID   string `json:"i"`
+}
+
+// EditionPageQuery specifies a bounded database-level page query for editions.
+type EditionPageQuery struct {
+	Limit  int
+	Offset int
+	After  *EditionCursor
+}
+
+// PagedEditionStore is optionally implemented by EditionStore backends that
+// paginate editions directly in SQL with batch-loaded feature overrides.
+type PagedEditionStore interface {
+	ListEditionsPage(ctx context.Context, q EditionPageQuery) ([]Edition, int64, error)
+}
+
+// ListEditionsPage returns a bounded page of editions ordered by (code ASC, id ASC).
+// It delegates to PagedEditionStore when implemented and falls back to
+// ListEditions + paging.SlicePage for legacy custom stores.
+func ListEditionsPage(ctx context.Context, store EditionStore, req paging.PageRequest) (paging.PageResult[Edition], error) {
+	if ctx == nil || store == nil {
+		return paging.PageResult[Edition]{}, ErrInvalid
+	}
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[Edition]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	binding := paging.NewBinding().Add("module", "features.editions").Digest()
+	var after *EditionCursor
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[EditionCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[Edition]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if strings.TrimSpace(cur.ID) == "" || strings.TrimSpace(cur.ID) != cur.ID {
+			return paging.PageResult[Edition]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		after = &cur
+	}
+	encode := func(last Edition) (string, error) {
+		return paging.EncodeCursor(EditionCursor{Code: last.Code, ID: last.ID}, binding, nil)
+	}
+	if ps, ok := store.(PagedEditionStore); ok {
+		fetched, total, err := ps.ListEditionsPage(ctx, EditionPageQuery{
+			Limit:  norm.FetchLimit(),
+			Offset: norm.Offset,
+			After:  after,
+		})
+		if err != nil {
+			return paging.PageResult[Edition]{}, err
+		}
+		return paging.BuildPage(fetched, total, norm, encode)
+	}
+	all, err := store.ListEditions(ctx)
+	if err != nil {
+		return paging.PageResult[Edition]{}, err
+	}
+	var afterFn func(Edition) bool
+	if after != nil {
+		afterFn = func(ed Edition) bool {
+			return ed.Code > after.Code || (ed.Code == after.Code && ed.ID > after.ID)
+		}
+	}
+	return paging.SlicePage(all, norm, afterFn, encode)
 }
 
 // ResolvedFeature captures the winning value and layer ("default", "edition", "tenant").
@@ -569,6 +643,39 @@ func (m *MemoryEditionStore) ListEditions(_ context.Context) ([]Edition, error) 
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Code < out[j].Code })
 	return out, nil
+}
+
+func (m *MemoryEditionStore) ListEditionsPage(ctx context.Context, q EditionPageQuery) ([]Edition, int64, error) {
+	if ctx == nil || q.Limit <= 0 || q.Offset < 0 {
+		return nil, 0, ErrInvalid
+	}
+	all, err := m.ListEditions(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Code != all[j].Code {
+			return all[i].Code < all[j].Code
+		}
+		return all[i].ID < all[j].ID
+	})
+	total := int64(len(all))
+	var out []Edition
+	switch {
+	case q.After != nil:
+		for _, ed := range all {
+			if ed.Code > q.After.Code || (ed.Code == q.After.Code && ed.ID > q.After.ID) {
+				out = append(out, ed)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]Edition(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
 }
 
 func (m *MemoryEditionStore) DeleteEdition(_ context.Context, id string) error {

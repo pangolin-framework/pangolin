@@ -227,6 +227,11 @@ def check_imports(packages):
                 raise ValueError("forbidden Domain import: " + name + " -> " + imported)
             if "application" in role and concrete:
                 raise ValueError("forbidden Application import: " + name + " -> " + imported)
+            if name == MODULE + "/application/paging" or name.startswith(MODULE + "/application/paging/"):
+                if imported in {"database/sql", "database/sql/driver", "net/http"} or imported == MODULE or imported.startswith(MODULE + "/") or "." in imported.split("/")[0]:
+                    raise ValueError("forbidden application/paging import (stdlib-only contract): " + name + " -> " + imported)
+            if name.startswith(MODULE + "/persistence/") and (imported == MODULE + "/application" or imported.startswith(MODULE + "/application/")):
+                raise ValueError("forbidden persistence -> application import: " + name + " -> " + imported)
             if name.startswith(tuple(MODULE + "/" + path for path in ("kernel/", "persistence/uow", "security/scope", "tenancy", "events/"))) and imported.startswith(MODULE + "/modules/"):
                 raise ValueError("Core depends on organization implementation/contracts: " + name)
 

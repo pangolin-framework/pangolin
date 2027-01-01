@@ -56,6 +56,7 @@ def main():
         'observability': 'Trace correlated: true\n/livez: 204\n/readyz: 204\nJSON log recorded: true',
         'authorization': 'read allowed\nwrite denied\nfeature enabled: write denied',
         'external-authz': 'external authorization allowed',
+        'paging-dto': 'page1=2 has_more=true page2=1 replay_rejected=true\nkeyset_sql_ok=true\ndecoded_org=acme decoded_limit=2 openapi_params_ok=true',
         'platform-services': 'Tenant cache isolated: true\nTenant setting: "blue"\nJSON array setting: "mail"\nSetting layers: [user tenant global config default]\nEffective quota: 10\nFeature cannot grant permission: true\nStored update despite notification failure: true\nVersion converged: true',
     }
     for sample, expected in samples.items():

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
 	secid "github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/policy"
@@ -25,38 +26,34 @@ const (
 	maxPageLimit     = 500
 )
 
-func parsePagination(r *http.Request) (limit, offset int, err error) {
-	limit = defaultPageLimit
-	offset = 0
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+func parsePageRequest(r *http.Request) (paging.PageRequest, error) {
+	var req paging.PageRequest
+	q := r.URL.Query()
+	req.Limit = defaultPageLimit
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		n, parseErr := strconv.Atoi(raw)
 		if parseErr != nil || n <= 0 {
-			return 0, 0, modid.ErrInvalid
+			return req, modid.ErrInvalid
 		}
 		if n > maxPageLimit {
 			n = maxPageLimit
 		}
-		limit = n
+		req.Limit = n
 	}
-	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
 		n, parseErr := strconv.Atoi(raw)
 		if parseErr != nil || n < 0 {
-			return 0, 0, modid.ErrInvalid
+			return req, modid.ErrInvalid
 		}
-		offset = n
+		req.Offset = n
 	}
-	return limit, offset, nil
-}
-
-func paginateSlice[T any](items []T, limit, offset int) []T {
-	if offset >= len(items) {
-		return []T{}
+	if raw := q.Get("cursor"); raw != "" {
+		req.Cursor = raw
 	}
-	end := offset + limit
-	if end > len(items) {
-		end = len(items)
+	if req.Offset > 0 && req.Cursor != "" {
+		return req, modid.ErrInvalid
 	}
-	return items[offset:end]
+	return req, nil
 }
 
 // Options configures the modules/identity HTTP handler.
@@ -278,7 +275,7 @@ func newHandler(opts Options, challenges modid.MFAChallengeStore) (http.Handler,
 	}))
 
 	mux.HandleFunc("GET /me/sessions", withSelf(func(w http.ResponseWriter, r *http.Request, b scope.ScopeBinding) {
-		limit, offset, err := parsePagination(r)
+		req, err := parsePageRequest(r)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -288,12 +285,22 @@ func newHandler(opts Options, challenges modid.MFAChallengeStore) (http.Handler,
 			writeError(w, err)
 			return
 		}
-		page := paginateSlice(sessions, limit, offset)
+		norm, err := (paging.Config{DefaultLimit: defaultPageLimit, MaxLimit: maxPageLimit, MaxOffset: paging.DefaultMaxOffset}).Normalize(req)
+		if err != nil {
+			writeError(w, modid.ErrInvalid)
+			return
+		}
+		page, err := paging.SlicePage(sessions, norm, nil, nil)
+		if err != nil {
+			writeError(w, modid.ErrInvalid)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"sessions": page,
-			"total":    len(sessions),
-			"limit":    limit,
-			"offset":   offset,
+			"sessions": page.Items,
+			"total":    page.Total,
+			"limit":    page.Limit,
+			"offset":   page.Offset,
+			"has_more": page.HasMore,
 		})
 	}))
 
@@ -363,44 +370,52 @@ func newHandler(opts Options, challenges modid.MFAChallengeStore) (http.Handler,
 
 	// --- Admin Management Endpoints ---
 	mux.HandleFunc("GET /admin/accounts", withScope(func(w http.ResponseWriter, r *http.Request, _ scope.ScopeBinding) {
-		limit, offset, err := parsePagination(r)
+		req, err := parsePageRequest(r)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		state := modid.AccountState(strings.TrimSpace(r.URL.Query().Get("state")))
-		list, err := opts.Service.ListAccounts(r.Context(), opts.Authorizer, state)
+		page, err := opts.Service.ListAccountsPage(r.Context(), opts.Authorizer, state, req)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		page := paginateSlice(list, limit, offset)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"accounts": page,
-			"total":    len(list),
-			"limit":    limit,
-			"offset":   offset,
-		})
+		resp := map[string]any{
+			"accounts": page.Items,
+			"total":    page.Total,
+			"limit":    page.Limit,
+			"offset":   page.Offset,
+			"has_more": page.HasMore,
+		}
+		if page.NextCursor != "" {
+			resp["next_cursor"] = page.NextCursor
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}))
 
 	mux.HandleFunc("GET /admin/accounts/pending", withScope(func(w http.ResponseWriter, r *http.Request, _ scope.ScopeBinding) {
-		limit, offset, err := parsePagination(r)
+		req, err := parsePageRequest(r)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		list, err := opts.Service.ListAccounts(r.Context(), opts.Authorizer, modid.StatePending)
+		page, err := opts.Service.ListAccountsPage(r.Context(), opts.Authorizer, modid.StatePending, req)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		page := paginateSlice(list, limit, offset)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"accounts": page,
-			"total":    len(list),
-			"limit":    limit,
-			"offset":   offset,
-		})
+		resp := map[string]any{
+			"accounts": page.Items,
+			"total":    page.Total,
+			"limit":    page.Limit,
+			"offset":   page.Offset,
+			"has_more": page.HasMore,
+		}
+		if page.NextCursor != "" {
+			resp["next_cursor"] = page.NextCursor
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}))
 
 	mux.HandleFunc("POST /admin/accounts/{id}/approve", withScope(func(w http.ResponseWriter, r *http.Request, _ scope.ScopeBinding) {

@@ -7,11 +7,13 @@ package objectversioning
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -188,6 +190,22 @@ type Store interface {
 	InsertPin(ctx context.Context, pin Pin) error
 	DeletePin(ctx context.Context, owner scope.ScopeRef, versionID, holder string) error
 	ListPinnedVersionIDs(ctx context.Context, owner scope.ScopeRef, versionIDs []string) (map[string]bool, error)
+}
+
+// VersionPageQuery specifies a bounded database-level page query ordered by number DESC.
+type VersionPageQuery struct {
+	Owner       scope.ScopeRef
+	ObjectType  string
+	ObjectID    string
+	Limit       int
+	Offset      int
+	AfterNumber *int64
+}
+
+// PagedStore is optionally implemented by Store backends that paginate object
+// versions directly in the database.
+type PagedStore interface {
+	ListVersionsPage(ctx context.Context, q VersionPageQuery) ([]Version, int64, error)
 }
 
 // Service manages explicit object versioning, labels, pins, diff, restore, and pruning.
@@ -389,6 +407,77 @@ func (s *Service) List(ctx context.Context, objectType, objectID string) ([]Vers
 		return nil, ErrInvalid
 	}
 	return s.store.ListVersions(ctx, b.Ref, strings.TrimSpace(objectType), strings.TrimSpace(objectID))
+}
+
+type versionCursor struct {
+	Number int64 `json:"n"`
+}
+
+// ListPage returns a bounded page of versions of (objectType, objectID) ordered
+// by Number DESC. Cursors are bound to (owner, objectType, objectID).
+func (s *Service) ListPage(ctx context.Context, objectType, objectID string, req paging.PageRequest) (paging.PageResult[Version], error) {
+	b, err := activeBinding(ctx)
+	if err != nil {
+		return paging.PageResult[Version]{}, err
+	}
+	objType := strings.TrimSpace(objectType)
+	objID := strings.TrimSpace(objectID)
+	if objType == "" || objID == "" {
+		return paging.PageResult[Version]{}, ErrInvalid
+	}
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[Version]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	binding := paging.NewBinding().
+		Add("module", "objectversioning").
+		Add("tenant", b.Ref.TenantID).
+		Add("scope_kind", b.Ref.Kind).
+		Add("scope_id", b.Ref.ID).
+		Add("object_type", objType).
+		Add("object_id", objID).
+		Digest()
+	var afterNum *int64
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[versionCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[Version]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if cur.Number <= 0 {
+			return paging.PageResult[Version]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		afterNum = &cur.Number
+	}
+	encode := func(last Version) (string, error) {
+		return paging.EncodeCursor(versionCursor{Number: last.Number}, binding, nil)
+	}
+	if ps, ok := s.store.(PagedStore); ok {
+		fetched, total, err := ps.ListVersionsPage(ctx, VersionPageQuery{
+			Owner:       b.Ref,
+			ObjectType:  objType,
+			ObjectID:    objID,
+			Limit:       norm.FetchLimit(),
+			Offset:      norm.Offset,
+			AfterNumber: afterNum,
+		})
+		if err != nil {
+			return paging.PageResult[Version]{}, err
+		}
+		return paging.BuildPage(fetched, total, norm, encode)
+	}
+	all, err := s.store.ListVersions(ctx, b.Ref, objType, objID)
+	if err != nil {
+		return paging.PageResult[Version]{}, err
+	}
+	var afterFn func(Version) bool
+	if afterNum != nil {
+		afterFn = func(v Version) bool { return v.Number < *afterNum }
+	}
+	return paging.SlicePage(all, norm, afterFn, encode)
 }
 
 // GetByID retrieves one version owned by the active scope.

@@ -252,6 +252,109 @@ func (s *Store) ListEditions(ctx context.Context) ([]features.Edition, error) {
 	return out, nil
 }
 
+// ListEditionsPage pages editions in SQL ordered by (code ASC, id ASC) and
+// batch-loads feature overrides for the entire page in a single IN query.
+func (s *Store) ListEditionsPage(ctx context.Context, q features.EditionPageQuery) ([]features.Edition, int64, error) {
+	if ctx == nil || q.Limit <= 0 || q.Offset < 0 {
+		return nil, 0, features.ErrInvalid
+	}
+	d := s.Dialect.Effective()
+	//archguard:allow-raw-sql reason=infrastructure-edition-list-page-tx
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var total int64
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", s.editionsTable())).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	wb := dbport.NewWhereBuilder(d, "")
+	if q.After != nil {
+		wb.KeysetAfter(
+			dbport.KeysetBound{Field: "code", Desc: false, Value: q.After.Code},
+			dbport.KeysetBound{Field: "id", Desc: false, Value: q.After.ID},
+		)
+	}
+	whereSQL, args, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	query := fmt.Sprintf("SELECT id, code, display_name, description, updated_at FROM %s", s.editionsTable())
+	if whereSQL != "" {
+		query += " WHERE " + whereSQL
+	}
+	query += fmt.Sprintf(" ORDER BY code ASC, id ASC LIMIT %s", d.Placeholder(len(args)+1))
+	args = append(args, q.Limit)
+	if q.Offset > 0 {
+		query += " OFFSET " + d.Placeholder(len(args)+1)
+		args = append(args, q.Offset)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]features.Edition, 0, q.Limit)
+	idxByID := map[string]int{}
+	for rows.Next() {
+		var ed features.Edition
+		var rawAt any
+		if err := rows.Scan(&ed.ID, &ed.Code, &ed.DisplayName, &ed.Description, &rawAt); err != nil {
+			_ = rows.Close()
+			return nil, 0, err
+		}
+		if parsed, err := dbport.ParseTimestamp(rawAt); err == nil {
+			ed.UpdatedAt = parsed
+		}
+		ed.Features = map[string]string{}
+		idxByID[ed.ID] = len(out)
+		out = append(out, ed)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(out) > 0 {
+		phs := make([]string, len(out))
+		inArgs := make([]any, len(out))
+		for i, ed := range out {
+			phs[i] = d.Placeholder(i + 1)
+			inArgs[i] = ed.ID
+		}
+		fq := fmt.Sprintf("SELECT edition_id, feature_name, feature_value FROM %s WHERE edition_id IN (%s)",
+			s.editionFeaturesTable(), strings.Join(phs, ", "))
+		frows, err := tx.QueryContext(ctx, fq, inArgs...)
+		if err != nil {
+			return nil, 0, err
+		}
+		for frows.Next() {
+			var edID, k, v string
+			if err := frows.Scan(&edID, &k, &v); err != nil {
+				_ = frows.Close()
+				return nil, 0, err
+			}
+			if idx, ok := idxByID[edID]; ok {
+				out[idx].Features[k] = v
+			}
+		}
+		if err := frows.Close(); err != nil {
+			return nil, 0, err
+		}
+		if err := frows.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+var _ features.PagedEditionStore = (*Store)(nil)
+
 func (s *Store) DeleteEdition(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if ctx == nil || id == "" {

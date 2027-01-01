@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/platform/blob"
@@ -171,6 +172,44 @@ type Store interface {
 	SoftDeleteSubtree(ctx context.Context, id string, batchAt time.Time) (int64, error)
 	ListTrash(ctx context.Context, rootsOnly bool) ([]Entry, error)
 	RestoreBatch(ctx context.Context, batchAt time.Time, now time.Time) (int64, error)
+}
+
+// EntryCursor identifies the last directory child returned in
+// (kind DESC, normalized_name ASC, id ASC) order.
+type EntryCursor struct {
+	Kind           EntryKind `json:"k"`
+	NormalizedName string    `json:"n"`
+	ID             string    `json:"i"`
+}
+
+// TrashCursor identifies the last trashed entry returned in
+// (deleted_batch_at DESC, id ASC) order.
+type TrashCursor struct {
+	DeletedBatchAt time.Time `json:"b"`
+	ID             string    `json:"i"`
+}
+
+// ChildrenPageQuery specifies a bounded SQL page query for directory children.
+type ChildrenPageQuery struct {
+	ParentID string
+	Limit    int
+	Offset   int
+	After    *EntryCursor
+}
+
+// TrashPageQuery specifies a bounded SQL page query for trash entries.
+type TrashPageQuery struct {
+	RootsOnly bool
+	Limit     int
+	Offset    int
+	After     *TrashCursor
+}
+
+// PagedStore is optionally implemented by Store backends that paginate
+// directory children and trash directly in the database.
+type PagedStore interface {
+	ListChildrenPage(ctx context.Context, q ChildrenPageQuery) ([]Entry, int64, error)
+	ListTrashPage(ctx context.Context, q TrashPageQuery) ([]Entry, int64, error)
 }
 
 // UploadRequest configures a two-phase non-transactional streaming upload.
@@ -391,7 +430,7 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Entry, error) 
 
 	// Short UOW 2: finalize to Ready, consume reservation, update quota ledger.
 	var (
-		final Entry
+		final  Entry
 		oldKey string
 	)
 	if err := s.uowMgr.Within(ctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(txCtx context.Context) error {
@@ -436,6 +475,84 @@ func (s *Service) DeleteSoft(ctx context.Context, id string) (int64, error) {
 
 func (s *Service) ListTrash(ctx context.Context, rootsOnly bool) ([]Entry, error) {
 	return s.store.ListTrash(ctx, rootsOnly)
+}
+
+// ListTrashPage returns a bounded page of trashed entries in the active scope
+// ordered by (deleted_batch_at DESC, id ASC). Cursors are bound to the scope
+// and rootsOnly flag so cross-scope or cross-mode replay fails closed.
+func (s *Service) ListTrashPage(ctx context.Context, rootsOnly bool, req paging.PageRequest) (paging.PageResult[Entry], error) {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return paging.PageResult[Entry]{}, scope.ErrDenied
+	}
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	rootsFlag := "false"
+	if rootsOnly {
+		rootsFlag = "true"
+	}
+	binding := paging.NewBinding().
+		Add("module", "filemanagement.trash").
+		Add("tenant", b.Ref.TenantID).
+		Add("scope_kind", b.Ref.Kind).
+		Add("scope_id", b.Ref.ID).
+		Add("roots_only", rootsFlag).
+		Digest()
+	var after *TrashCursor
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[TrashCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if cur.DeletedBatchAt.IsZero() || strings.TrimSpace(cur.ID) == "" || strings.TrimSpace(cur.ID) != cur.ID {
+			return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		cur.DeletedBatchAt = cur.DeletedBatchAt.UTC()
+		after = &cur
+	}
+	encode := func(last Entry) (string, error) {
+		var batchAt time.Time
+		if last.DeletedBatchAt != nil {
+			batchAt = last.DeletedBatchAt.UTC()
+		}
+		return paging.EncodeCursor(TrashCursor{DeletedBatchAt: batchAt, ID: last.ID}, binding, nil)
+	}
+	if ps, ok := s.store.(PagedStore); ok {
+		fetched, total, err := ps.ListTrashPage(ctx, TrashPageQuery{
+			RootsOnly: rootsOnly,
+			Limit:     norm.FetchLimit(),
+			Offset:    norm.Offset,
+			After:     after,
+		})
+		if err != nil {
+			return paging.PageResult[Entry]{}, err
+		}
+		return paging.BuildPage(fetched, total, norm, encode)
+	}
+	all, err := s.store.ListTrash(ctx, rootsOnly)
+	if err != nil {
+		return paging.PageResult[Entry]{}, err
+	}
+	var afterFn func(Entry) bool
+	if after != nil {
+		afterFn = func(e Entry) bool {
+			if e.DeletedBatchAt == nil {
+				return false
+			}
+			t := e.DeletedBatchAt.UTC()
+			if !t.Equal(after.DeletedBatchAt) {
+				return t.Before(after.DeletedBatchAt)
+			}
+			return e.ID > after.ID
+		}
+	}
+	return paging.SlicePage(all, norm, afterFn, encode)
 }
 
 func (s *Service) RestoreBatch(ctx context.Context, batchAt time.Time) (int64, error) {
@@ -496,6 +613,140 @@ func (s *Service) ListVisibleChildren(ctx context.Context, parentID string) ([]E
 		}
 	}
 	return out, nil
+}
+
+// ListVisibleChildrenPage returns a bounded page of visible children under
+// parentID ordered by (kind DESC, normalized_name ASC, id ASC). When a
+// VisibilityFilter is installed, it scans bounded SQL batches via PagedStore
+// so invisible entries never leak into Items or Total.
+func (s *Service) ListVisibleChildrenPage(ctx context.Context, parentID string, req paging.PageRequest) (paging.PageResult[Entry], error) {
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return paging.PageResult[Entry]{}, scope.ErrDenied
+	}
+	parentID = strings.TrimSpace(parentID)
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	binding := paging.NewBinding().
+		Add("module", "filemanagement.children").
+		Add("tenant", b.Ref.TenantID).
+		Add("scope_kind", b.Ref.Kind).
+		Add("scope_id", b.Ref.ID).
+		Add("parent_id", parentID).
+		Digest()
+	var after *EntryCursor
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[EntryCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if cur.Kind == "" || strings.TrimSpace(cur.ID) == "" || strings.TrimSpace(cur.ID) != cur.ID {
+			return paging.PageResult[Entry]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		after = &cur
+	}
+	encode := func(last Entry) (string, error) {
+		return paging.EncodeCursor(EntryCursor{
+			Kind:           last.Kind,
+			NormalizedName: last.NormalizedName,
+			ID:             last.ID,
+		}, binding, nil)
+	}
+	if s.visibility != nil && parentID != "" {
+		cur := parentID
+		seen := map[string]bool{}
+		for cur != "" {
+			if seen[cur] {
+				return paging.BuildPage([]Entry{}, 0, norm, encode)
+			}
+			seen[cur] = true
+			anc, found, err := s.store.GetEntry(ctx, cur)
+			if err != nil {
+				return paging.PageResult[Entry]{}, err
+			}
+			if !found || anc.DeletedAt != nil || !s.visibility(ctx, anc) {
+				return paging.BuildPage([]Entry{}, 0, norm, encode)
+			}
+			cur = anc.ParentID
+		}
+	}
+	afterEntry := func(e Entry) bool {
+		if after == nil {
+			return true
+		}
+		if e.Kind != after.Kind {
+			return e.Kind < after.Kind
+		}
+		if e.NormalizedName != after.NormalizedName {
+			return e.NormalizedName > after.NormalizedName
+		}
+		return e.ID > after.ID
+	}
+	if ps, ok := s.store.(PagedStore); ok {
+		if s.visibility == nil {
+			fetched, total, err := ps.ListChildrenPage(ctx, ChildrenPageQuery{
+				ParentID: parentID,
+				Limit:    norm.FetchLimit(),
+				Offset:   norm.Offset,
+				After:    after,
+			})
+			if err != nil {
+				return paging.PageResult[Entry]{}, err
+			}
+			return paging.BuildPage(fetched, total, norm, encode)
+		}
+		// Bounded batch scan prevents loading an entire directory into memory
+		// while ensuring invisible entries never leak into Items or Total.
+		const batchSize = 200
+		var scanAfter *EntryCursor
+		var total int64
+		var skipped int
+		pageBuf := make([]Entry, 0, norm.FetchLimit())
+		for {
+			batch, _, err := ps.ListChildrenPage(ctx, ChildrenPageQuery{
+				ParentID: parentID,
+				Limit:    batchSize,
+				After:    scanAfter,
+			})
+			if err != nil {
+				return paging.PageResult[Entry]{}, err
+			}
+			for _, ch := range batch {
+				if !s.visibility(ctx, ch) {
+					continue
+				}
+				total++
+				if after != nil {
+					if !afterEntry(ch) {
+						continue
+					}
+				} else if skipped < norm.Offset {
+					skipped++
+					continue
+				}
+				if len(pageBuf) < norm.FetchLimit() {
+					pageBuf = append(pageBuf, ch)
+				}
+			}
+			if len(batch) < batchSize {
+				break
+			}
+			last := batch[len(batch)-1]
+			scanAfter = &EntryCursor{Kind: last.Kind, NormalizedName: last.NormalizedName, ID: last.ID}
+		}
+		return paging.BuildPage(pageBuf, total, norm, encode)
+	}
+	all, err := s.ListVisibleChildren(ctx, parentID)
+	if err != nil {
+		return paging.PageResult[Entry]{}, err
+	}
+	return paging.SlicePage(all, norm, afterEntry, encode)
 }
 
 // RunCleanup reclaims expired upload reservations and purges trashed entries

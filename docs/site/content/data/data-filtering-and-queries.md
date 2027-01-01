@@ -108,3 +108,11 @@ func buildCountBooksSQL(ctx context.Context, dialect database.Dialect, status st
 - **`BuildInsert(dialect, cols, vals)`**／**`BuildInsertIgnore(dialect, cols, vals)`**：分別生成一般插入與三引擎對應的冪等插入（`ON CONFLICT DO NOTHING`／`INSERT IGNORE`／`INSERT OR IGNORE`）。
 - **`BuildOptimisticUpdate(ctx, dialect, sets, whereFn, expectedVersion)`**：若 `T` 實作 `domain.VersionedEntity`，強制拒絕 `expectedVersion <= 0`（`domain.ErrInvalidVersion`），自動加上 `WHERE version = ?` 並將 `version = version + 1`。
 - **`BuildSoftDelete(ctx, dialect, whereFn, deletedAt, deletedBy)`**：將 `deleted_at` 與 `deleted_by` 以 UTC 時間寫入，僅針對尚未軟刪除的資料列生效。
+
+---
+
+## 4. 有界 Offset 與 Keyset Cursor 分頁
+
+- `QuerySpec` 與 `EntityMeta[T]` 內建 `DefaultMaxOffset = 10000` 上限（可透過 `MaxOffset` 調整），深層分頁請改用字典序 keyset continuation：`WhereBuilder.KeysetAfter(bounds...)` 或 `EntitySelect.After(bounds...)`。
+- `KeysetAfter` 與 `Offset > 0` 互斥，且必須對應 `OrderBy` 前綴並通過 `AllowedSorts`；`time.Time` 值會自動透過 `TimestampParam` 轉為跨三庫一致的排序格式。
+- 完整的分頁契約、Cursor 防重放綁定、零反射 DTO 映射與 `TypedQueryEndpoint` 教學請見 [統一分頁契約、Keyset SQL 與強型別 Query DTO](paging-and-dto.md)。

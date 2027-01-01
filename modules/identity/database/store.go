@@ -344,6 +344,64 @@ func (s *Store) ListAccounts(ctx context.Context, tenantID string, state modid.A
 	return out, rows.Err()
 }
 
+// ListAccountsPage pages accounts in SQL ordered by created_at ASC, id ASC.
+func (s *Store) ListAccountsPage(ctx context.Context, q modid.AccountPageQuery) ([]modid.Account, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 || strings.TrimSpace(q.TenantID) == "" {
+		return nil, 0, modid.ErrInvalid
+	}
+	exec, _, err := s.resolveExec(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	d := s.Dialect.Effective()
+	wb := dbport.NewWhereBuilder(d, "")
+	wb.Eq("tenant_id", q.TenantID)
+	if q.State != "" {
+		wb.Eq("state", string(q.State))
+	}
+	countWhere, countArgs, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int64
+	if err := exec.queryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.accountsTable(), countWhere), countArgs...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if q.After != nil {
+		wb.KeysetAfter(
+			dbport.KeysetBound{Field: "created_at", Desc: false, Value: q.After.CreatedAt},
+			dbport.KeysetBound{Field: "id", Desc: false, Value: q.After.ID},
+		)
+	}
+	whereSQL, args, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY created_at ASC, id ASC LIMIT %s",
+		accountCols, s.accountsTable(), whereSQL, d.Placeholder(len(args)+1))
+	args = append(args, q.Limit)
+	if q.Offset > 0 {
+		query += " OFFSET " + d.Placeholder(len(args)+1)
+		args = append(args, q.Offset)
+	}
+	rows, err := exec.query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]modid.Account, 0, q.Limit)
+	for rows.Next() {
+		acc, err := scanAccount(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, acc)
+	}
+	return out, total, rows.Err()
+}
+
+var _ modid.AccountPageStore = (*Store)(nil)
+
 func (s *Store) UpdateAccountState(ctx context.Context, tenantID, accountID string, state modid.AccountState, expectedRev int64, now time.Time) (modid.Account, error) {
 	exec, _, err := s.resolveExec(ctx)
 	if err != nil {

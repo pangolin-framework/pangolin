@@ -178,3 +178,9 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 - Conflicting selectors fail closed with `400 AMBIGUOUS_API_VERSION`; unknown versions return `400 UNSUPPORTED_API_VERSION` with `API-Supported-Versions` (pure path-only keeps `404`).
 - `UnspecifiedPolicy` supports `UnspecifiedReject` (default), `UnspecifiedAssumeVersion`, and `UnspecifiedAssumeLatestActive`.
 - Enabling `Header` emits `Vary: <HeaderName>`; `OpenAPIDocuments` deduplicates routes by `PrimaryLocation`.
+
+---
+
+## 6. Automatic DTO OpenAPI 3.1 Schemas
+
+When registering `CommandEndpoint`, `QueryEndpoint`, or `TypedQueryEndpoint` on `VersionedRouter` (or specifying `RouteMeta.{RequestBody,QueryParams,ResponseBody}` explicitly), panGOlin automatically compiles request body, query/path parameter, and response schemas via `internal/jsonschema.CompileOpenAPIType` (supporting `map[string]any`, root slices/arrays, and promoted fields from unexported anonymous embedded structs while still failing closed on channels, funcs, non-string map keys, and recursive cycles). See [Unified Paging, Keyset SQL & Typed Query DTOs](../data/paging-and-dto.md).

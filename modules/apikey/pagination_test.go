@@ -2,8 +2,10 @@ package apikey_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -283,4 +285,86 @@ func TestAPIKeyListPageRejectsInvalidAndReplayedRequests(t *testing.T) {
 	if _, _, err := f.store.ListPage(ctx, scope.ScopeRef{}, apikey.PageQuery{Limit: 1}); !errors.Is(err, apikey.ErrInvalid) {
 		t.Fatalf("store invalid target = %v", err)
 	}
+}
+
+func TestAPIKeyListPageLegacyCursorWireCompatibility(t *testing.T) {
+	// Verify v0.8.2 raw base64url JSON format {"t":...,"i":...,"b":...} continues
+	// to round-trip after refactoring onto application/paging helpers.
+	f := newPageFixture(t)
+	ctx := bindPrincipal(t, scope.PrincipalRef{Kind: "user", ID: "admin"}, "t1")
+	read := fixedAuthz{allowed: []string{apikey.PermissionRead}}
+	first, err := f.svc.ListPage(ctx, read, apikey.ListRequest{Limit: 2})
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("first page: %+v err=%v", first, err)
+	}
+	if strings.Contains(first.NextCursor, ".") {
+		t.Fatalf("legacy apikey cursor must remain unsigned raw base64url JSON, got %q", first.NextCursor)
+	}
+	second, err := f.svc.ListPage(ctx, read, apikey.ListRequest{Limit: 2, Cursor: first.NextCursor})
+	if err != nil || !equalStrings(ids(second.Items), ids(f.expected[2:4])) {
+		t.Fatalf("legacy cursor continuation failed: got=%v want=%v err=%v", ids(second.Items), ids(f.expected[2:4]), err)
+	}
+	// Malformed timestamp, zero timestamp, blank ID, and wrong binding in raw JSON cursor must fail closed.
+	for name, raw := range map[string]string{
+		"bad-time":   `{"t":"not-a-time","i":"ak_1","b":"abc"}`,
+		"zero-time":  `{"t":"0001-01-01T00:00:00Z","i":"ak_1","b":"abc"}`,
+		"blank-id":   `{"t":"2026-12-14T09:00:00Z","i":"  ","b":"abc"}`,
+		"wrong-bind": `{"t":"2026-12-14T09:00:00Z","i":"ak_1","b":"wrong"}`,
+	} {
+		tok := base64.RawURLEncoding.EncodeToString([]byte(raw))
+		if _, err := f.svc.ListPage(ctx, read, apikey.ListRequest{Cursor: tok}); !errors.Is(err, apikey.ErrInvalid) {
+			t.Fatalf("%s: expected ErrInvalid, got %v", name, err)
+		}
+	}
+	// Cross-scope and cross-creator rows returned by a misbehaving store fail closed.
+	t2Scope := scope.ScopeRef{TenantID: "t2", Kind: "tenant", ID: "t2"}
+	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	bob := scope.PrincipalRef{Kind: "user", ID: "bob"}
+	badStore := stubPageStore{
+		Store: f.store,
+		items: []apikey.APIKey{{ID: "ak_bad", Scope: t2Scope, Creator: bob, CreatedAt: f.now}},
+		total: 1,
+	}
+	badSvc, err := apikey.NewService(apikey.Config{
+		Store: badStore, DefaultMode: apikey.AuthorityModeIndependentService,
+		AllowedModes: []apikey.AuthorityMode{apikey.AuthorityModeIndependentService},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badSvc.ListPage(ctx, read, apikey.ListRequest{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-scope store row: got %v, want ErrDenied", err)
+	}
+	if _, err := badSvc.ListByCreatorPage(ctx, read, alice, apikey.ListRequest{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("cross-creator store row: got %v, want ErrDenied", err)
+	}
+	boom := errors.New("db boom")
+	errStore := stubPageStore{Store: f.store, err: boom}
+	errSvc, err := apikey.NewService(apikey.Config{
+		Store: errStore, DefaultMode: apikey.AuthorityModeIndependentService,
+		AllowedModes: []apikey.AuthorityMode{apikey.AuthorityModeIndependentService},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := errSvc.ListPage(ctx, read, apikey.ListRequest{}); !errors.Is(err, boom) {
+		t.Fatalf("store error propagation: got %v, want %v", err, boom)
+	}
+	if _, err := errSvc.ListByCreatorPage(ctx, read, alice, apikey.ListRequest{}); !errors.Is(err, boom) {
+		t.Fatalf("creator store error propagation: got %v, want %v", err, boom)
+	}
+	if _, err := f.svc.ListPage(context.Background(), read, apikey.ListRequest{}); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("unbound ListPage: got %v, want ErrDenied", err)
+	}
+}
+
+type stubPageStore struct {
+	apikey.Store
+	items []apikey.APIKey
+	total int64
+	err   error
+}
+
+func (s stubPageStore) ListPage(context.Context, scope.ScopeRef, apikey.PageQuery) ([]apikey.APIKey, int64, error) {
+	return s.items, s.total, s.err
 }

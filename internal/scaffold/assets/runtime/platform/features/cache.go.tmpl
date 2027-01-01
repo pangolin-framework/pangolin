@@ -194,6 +194,36 @@ func (c *CachedEditionStore) ListEditions(ctx context.Context) ([]Edition, error
 	return c.inner.ListEditions(ctx)
 }
 
+func (c *CachedEditionStore) ListEditionsPage(ctx context.Context, q EditionPageQuery) ([]Edition, int64, error) {
+	if ps, ok := c.inner.(PagedEditionStore); ok {
+		return ps.ListEditionsPage(ctx, q)
+	}
+	if ctx == nil || q.Limit <= 0 || q.Offset < 0 {
+		return nil, 0, ErrInvalid
+	}
+	all, err := c.inner.ListEditions(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	var out []Edition
+	switch {
+	case q.After != nil:
+		for _, ed := range all {
+			if ed.Code > q.After.Code || (ed.Code == q.After.Code && ed.ID > q.After.ID) {
+				out = append(out, ed)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]Edition(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
+}
+
 func (c *CachedEditionStore) DeleteEdition(ctx context.Context, id string) error {
 	if err := c.inner.DeleteEdition(ctx, id); err != nil {
 		return err

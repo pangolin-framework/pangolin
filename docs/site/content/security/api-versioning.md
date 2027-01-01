@@ -182,3 +182,9 @@ func exportOpenAPIFiles(vr *transport.VersionedRouter, outDir string) ([]string,
 - 多來源版本不一致時 fail-closed 回傳 `400 AMBIGUOUS_API_VERSION`；未知版本回傳 `400 UNSUPPORTED_API_VERSION` 並附 `API-Supported-Versions`（純 `Path` 模式維持 `404`）。
 - 未指定版本策略 `UnspecifiedPolicy` 支援 `UnspecifiedReject`（預設）、`UnspecifiedAssumeVersion` 與 `UnspecifiedAssumeLatestActive`。
 - 啟用 `Header` 時自動附加 `Vary: <HeaderName>`；`OpenAPIDocuments` 依 `PrimaryLocation` 去重輸出單一正規路徑。
+
+---
+
+## 6. 自動編譯 DTO OpenAPI 3.1 Schema
+
+透過 `VersionedRouter` 註冊 `CommandEndpoint`、`QueryEndpoint`、`TypedQueryEndpoint` 時（或於 `RouteMeta` 顯式指定 `RequestBody`、`QueryParams`、`ResponseBody`），框架會自動呼叫 `internal/jsonschema.CompileOpenAPIType` 產生對應的請求體、查詢／路徑參數與回應 Schema（支援 `map[string]any`、根層 slice／array 與未匯出匿名嵌入 struct 促進欄位，並持續 fail-closed 拒絕 channel、func、非字串 map key 與循環型別）。詳見 [統一分頁契約、Keyset SQL 與強型別 Query DTO](../data/paging-and-dto.md)。

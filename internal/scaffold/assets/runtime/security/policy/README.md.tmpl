@@ -20,3 +20,7 @@
 - `RoleTemplateStore`（遷移 `4980001_policy_role_templates.sql`）提供跨三庫共用的 Scope-Kind 角色模板（不改動既有 `GrantStore` 18 個方法）。同角色覆寫優先序為 `單一實例 permission_grants > 租戶 role_template_grants > 系統 role_template_grants (tenant_id='')`；跨角色間仍採 `Deny` 優先。
 - `Manager` 管理模板時必須位於 `tenant` Scope，並以 `targetScopeKind` 驗證權限碼的 `AllowedScopeKinds`。
 - 外部權威整合請優先使用 `security/scope/external`（Mode C），勿於 `ScopeProvider.Authorize` 硬寫規則。
+
+## 分頁列表
+
+`Manager.ListRolesPage(ctx, paging.PageRequest)` 與 `Manager.ListRoleAssignmentsPage(ctx, paging.PageRequest)` 分別依 `(name, role_id)` 與 `(role_id, principal_kind, principal_id, origin)` 提供有界 Offset／Keyset Cursor 分頁，cursor 綁定 scope 與資源類型。`security/policy/database`、`MemoryGrantStore` 與 `CachedGrantStore` 實作選配 `PagedGrantStore` 介面（未實作之自訂 Store 自動 fallback 至 `paging.SlicePage`）。HTTP `GET /roles` 在帶入 `limit`／`offset`／`cursor` 時回傳分頁回應（含 `has_more`／`next_cursor`），無參數時維持既有回應形狀。

@@ -23,7 +23,8 @@ const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
    - Guardrails: «tools/archguard» (static checks enforced by «pangolin check» and «archguard_test.go»).
    - Authorization: «security/policy» («PermissionDefinition», «policy.Require», «ResourcePolicy», «RoleTemplateStore», «RoleResolver», «BatchRuleEvaluator»), «security/scope/external» (Mode C external authority), «modules/externalcred» (OAuth2 PKCE without «id_token» + machine tokens), and «modules/decisions/policy» (CEL/DMN bridge).
    - Outbound HTTP: «platform/httpclient» (dial-time SSRF guard, circuit breaker, idempotent retries).
-   - HTTP web edge: «transport/http» («NewCORSMiddleware», «NewCSRFProtector», «NewVersionedRouterWithConfig», «SSEEndpoint», «StreamUploadEndpoint», «StreamDownloadEndpoint»).
+   - HTTP web edge: «transport/http» («NewCORSMiddleware», «NewCSRFProtector», «NewVersionedRouterWithConfig», «TypedQueryEndpoint», «SSEEndpoint», «StreamUploadEndpoint», «StreamDownloadEndpoint»).
+   - Paging & DTO ergonomics: «application/paging» («PageRequest», «PageResult[T]», «Config.Normalize», bound cursors «EncodeCursor»/«DecodeCursor», explicit zero-reflection «MapSlice»/«MapPage»), «persistence/database» («DefaultMaxOffset», «WhereBuilder.KeysetAfter», «EntitySelect.After» — never import «application/paging» from «persistence/*»), and «transport/http» («ParsePageRequest», «DecodeQuery[Req]», «TypedQueryEndpoint[Req, Res]», automatic OpenAPI 3.1 DTO schemas on «VersionedRouter»).
 
 2. **Fine-Grained Permission Model (NO RBAC «isAdmin» Bypasses)**:
    - NEVER add «IsAdmin»/«HasRole»/«RequireRole» fields or helpers, and NEVER compare role strings («"admin"», «"superadmin"», «"owner"») in business code (breaks creator-bound API key ceilings and explicit denies).

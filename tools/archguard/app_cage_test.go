@@ -75,6 +75,7 @@ import (
 )
 func Mount(ep *transport.Endpoints) {
 	_, _ = transport.QueryEndpoint[string](ep, func(context.Context, transport.QueryInput) (string, error) { return "", nil })
+	_, _ = transport.TypedQueryEndpoint[string, string](ep, func(context.Context, transport.TypedQueryInput[string]) (string, error) { return "", nil })
 	http.HandleFunc("/x", nil)
 }
 //archguard:allow-raw-sql reason=unapproved test escape
@@ -139,6 +140,7 @@ import (
 )
 func Mount(ep *transport.Endpoints) {
 	_, _ = transport.QueryEndpoint(ep, func(context.Context, transport.QueryInput) (string, error) { return "", nil }, transport.WithPermission("items.read"))
+	_, _ = transport.TypedQueryEndpoint(ep, func(context.Context, transport.TypedQueryInput[string]) (string, error) { return "", nil }, transport.WithPermission("items.read"))
 	_, _ = transport.QueryEndpoint(ep, func(context.Context, transport.QueryInput) (string, error) { return "", nil }, transport.WithPublicEntry("health check", func(context.Context) error { return nil }))
 }
 `)
