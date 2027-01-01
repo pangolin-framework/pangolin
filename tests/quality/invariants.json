@@ -1426,5 +1426,95 @@
         "tests/usecases/kernel/cache.TestUC_CACHE_05_PerRequestMemoDeduplicationAndDetachImpersonationClear"
       ]
     }
+  },
+  {
+    "id": "INV-EXT-001",
+    "owner": "security/scope/external",
+    "statement": "外部權威故障（429/5xx/逾時/網路異常）必回 503 SCOPE_AUTHORITY_UNAVAILABLE，絕不回退已過期快取；401/403/404 統一回 403 PERMISSION_DENIED。",
+    "spec": "design/panGOlin-framework_外部與動態權限授權體系規劃書.md#s-7",
+    "usecases": ["UC-EXT-04", "UC-EXT-05"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "過期 L2 快取疊加 503 回傳 ErrAuthorityUnavailable；401/403/404 統一收斂為 ErrDenied。",
+      "sources": [
+        "tests/usecases/security/externalauthz.TestUC_EXT_04_UpstreamOutage503AndNoStaleL2Fallback",
+        "tests/usecases/security/externalauthz.TestUC_EXT_05_Upstream401403404ConvergeToDenied"
+      ]
+    }
+  },
+  {
+    "id": "INV-EXT-002",
+    "owner": "security/policy",
+    "statement": "動態／外部 Allow 絕不突破 identity.CheckDelegation、本地 User/Tenant/System Deny 與父權限 Deny；CheckRestrictions 嚴格忽略動態 Allow；CustomAuthorizeEscapeHatch 亦強制執行兜底檢查。",
+    "spec": "design/panGOlin-framework_外部與動態權限授權體系規劃書.md#s-7",
+    "usecases": ["UC-EXT-02", "UC-EXT-03", "UC-EXT-08"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "本地各層 Deny 覆寫外部 Allow；EscapeHatch 缺原因拒啟且執行期仍遭 CheckDelegation 與 Restrictions 攔截；撤銷外部權限使 API Key 委派立即失效。",
+      "sources": [
+        "tests/usecases/security/externalauthz.TestUC_EXT_02_ExternalAllowCannotOverrideLocalDenies",
+        "tests/usecases/security/externalauthz.TestUC_EXT_03_EscapeHatchRequiresReasonAndEnforcesGuardrails",
+        "tests/usecases/security/externalauthz.TestUC_EXT_08_CreatorBoundAPIKeyRevokedWithExternalAuthority"
+      ]
+    }
+  },
+  {
+    "id": "INV-EXT-003",
+    "owner": "security/scope/external",
+    "statement": "活躍可寫 UOW 交易內禁止同步發起外部 HTTP（ForbidFetchInWriteTx 預設 fail-closed）；授權快照於 uow.Within Begin 前預取並以 HMAC-SHA256 驗簽，FreshnessWithinWindow 避免 ReadWrite 雙打。",
+    "spec": "design/panGOlin-framework_外部與動態權限授權體系規劃書.md#s-7",
+    "usecases": ["UC-EXT-06"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "同請求 Resolve + WithLiveAuthority Admit 僅發起 1 次外部查詢；可寫 UOW 內未命中快照立即回傳 ErrAuthorityUnavailable。",
+      "sources": [
+        "tests/usecases/security/externalauthz.TestUC_EXT_06_FreshnessWindowAndForbidFetchInWriteTx"
+      ]
+    }
+  },
+  {
+    "id": "INV-EXT-004",
+    "owner": "security/policy/database",
+    "statement": "RoleTemplateStore 跨三庫（PG FORCE RLS/app_only、MySQL 8.4、SQLite）遵守 單一實例 > 租戶模板 > 系統模板 覆寫順序，且 Manager 強制於 tenant Scope 以 targetScopeKind 驗證 AllowedScopeKinds。",
+    "spec": "design/panGOlin-framework_外部與動態權限授權體系規劃書.md#s-7",
+    "usecases": ["UC-EXT-01", "UC-EXT-07"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "SQLite 實庫驗證三層覆寫與 tenant Scope 限制，並通過 ExtractPostgresRLS 過濾驗證。",
+      "sources": [
+        "tests/usecases/security/externalauthz.TestUC_EXT_01_DynamicRoleTemplateMappingAndEffectivePermissions",
+        "tests/usecases/security/externalauthz.TestUC_EXT_07_SQLiteRoleTemplatePrecedenceAndTargetScopeValidation"
+      ]
+    }
+  },
+  {
+    "id": "INV-EXT-005",
+    "owner": "modules/externalcred",
+    "statement": "外部憑證密文以 PurposeExternalCred + 嚴格 Owner AAD 加密並於 JSON/slog 脫敏；16 goroutine 併發刷新以 singleflight + platform/lock + CAS 序列化；帳號刪除鈎子撤銷所有名下憑證。",
+    "spec": "design/panGOlin-framework_外部與動態權限授權體系規劃書.md#s-7",
+    "usecases": ["UC-EXT-09", "UC-EXT-10"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "跨租戶 AAD 解密失敗、JSON 不含密鑰、16 併發刷新僅呼叫 1 次上游、OnAccountDeleted hook 撤銷立即回傳 ErrTokenRevoked。",
+      "sources": [
+        "tests/usecases/security/externalauthz.TestUC_EXT_09_ExternalCredEncryptionRedactionAndDeletionHook",
+        "tests/usecases/security/externalauthz.TestUC_EXT_10_Concurrent16AccessTokenRefreshSerialized"
+      ]
+    }
+  },
+  {
+    "id": "INV-EXT-006",
+    "owner": "modules/decisions/policy",
+    "statement": "決策橋接遇 Undetermined 一律 fail-closed 回傳錯誤（絕不轉為 Abstain/Allow），RestrictOnly 抑制正向 allow；CheckAuthzDesign 非阻斷診斷預設退出碼為 0。",
+    "spec": "design/panGOlin-framework_外部與動態權限授權體系規劃書.md#s-7",
+    "usecases": ["UC-EXT-11", "UC-EXT-12"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "RestrictOnly 將 allow 收斂為 Abstain；Undetermined 包裝 ErrAuthorityUnavailable；CheckAuthzDesign 警告不進入 blocking Violation。",
+      "sources": [
+        "tests/usecases/security/externalauthz.TestUC_EXT_11_DecisionsBridgeRestrictOnlyAndUndeterminedFailClosed",
+        "tests/usecases/security/externalauthz.TestUC_EXT_12_ArchguardAuthzDesignAdvisoryNonBlocking"
+      ]
+    }
   }
 ]

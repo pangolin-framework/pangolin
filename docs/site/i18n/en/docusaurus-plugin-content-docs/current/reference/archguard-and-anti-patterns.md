@@ -102,3 +102,7 @@ During development, you can run the non-blocking static middleware ordering anal
 - `DIRECTIVE_BUDGET_LOCK`: Enforces zero unapproved `//archguard:allow-*` directives by default.
 - `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`: Blocks `IsAdmin`/`HasRole` and role-string comparisons, requiring `WithPermission` or `WithPublicEntry` on endpoints.
 - `CheckArchguardTestIntegrity`: Emits `ARCHGUARD_TAMPERED` if `archguard_test.go` is deleted, build-constrained, skipped, or weakened.
+
+:::tip[Non-Blocking Authorization Design Advisory (`CheckAuthzDesign`)]
+`pangolin check` and `pangolin doctor` also run `archguard.CheckAuthzDesign`. Custom `ScopeProvider.Authorize` methods that do not delegate to `policy`, as well as `hierarchy.ProviderConfig.AuthorizeFunc` and `external.ProviderConfig.CustomAuthorizeEscapeHatch`, emit `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]` (listed under `"advisories"` in `--json`). **Exit code remains `0` by default** and never consumes `DIRECTIVE_BUDGET_LOCK`. Teams may opt into failing CI by setting `"strictAuthzDesign": true` under `archguard` in `pangolin.json`.
+:::

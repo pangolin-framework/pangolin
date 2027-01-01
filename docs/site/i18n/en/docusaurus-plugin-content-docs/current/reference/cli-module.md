@@ -172,3 +172,15 @@ Starting in `v0.10.0`, `pangolin module add <name> --preset crud --depends persi
 - Generates `module.go` (exporting only `contracts.Service`), `permissions.go` (`read`/`create`/`update`/`update.any`/`delete`/`delete.any` auto-registered in `foundation`), `contracts/contracts.go`, and `domain/<name>.go` (`Audited` + `Versioned`).
 - Generates dialect-neutral `infrastructure/repository.go`, `application/service.go` (dual-permission `ResourcePolicy`, no `isAdmin`), and `http/routes.go` (`WithPermission` + `Idempotency-Key`).
 - Generates `migrations/<5000xxx>_<name>.sql` (without `CHECK(scope_kind='tenant')`) and `module_test.go` using real SQLite via `pangolintest` and `idempotency.Store`.
+
+---
+
+## `--preset scope --authority external` (Mode C External Authority)
+
+For Git Forge, Kubernetes, or IAM-backed dynamic scopes, scaffold a Mode C module:
+
+```bash
+pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external
+```
+
+The generated module wires `security/scope/external`, `DefaultRoleTemplates()`, and `*policy.GrantAuthorizer` (zero `AuthorizeFunc`, zero hardcoded rules), leaving only `FetchAuthority` in `authority.go`.

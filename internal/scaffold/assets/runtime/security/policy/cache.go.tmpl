@@ -172,6 +172,65 @@ func (c *CachedGrantStore) ListGrants(ctx context.Context, target scope.ScopeRef
 	return c.inner.ListGrants(ctx, target, provider, providerKey)
 }
 
+func (c *CachedGrantStore) ListGrantsForPermission(ctx context.Context, target scope.ScopeRef, permission string) ([]Grant, error) {
+	if ctx == nil || scope.Validate(target) != nil || permission == "" {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !c.cacheActive(ctx) {
+		return c.loadGrantsForPermission(ctx, target, permission)
+	}
+	gk, err1 := policyGverKey(target)
+	sk, err2 := policySysGverKey()
+	if err1 != nil || err2 != nil {
+		return c.loadGrantsForPermission(ctx, target, permission)
+	}
+	gver, ok1 := c.loadEpoch(ctx, gk)
+	sysGver, ok2 := c.loadEpoch(ctx, sk)
+	if !ok1 || !ok2 {
+		return c.loadGrantsForPermission(ctx, target, permission)
+	}
+	grantsKey, err := kcache.NewKey("policy", target.TenantID, "grants", target.Kind, target.ID, gver, sysGver, permission)
+	if err != nil {
+		return c.loadGrantsForPermission(ctx, target, permission)
+	}
+	grants, err := uow.CacheReadThrough(ctx, c.store, grantsKey, c.posTTL, func(lctx context.Context) ([]Grant, error) {
+		return c.loadGrantsForPermission(lctx, target, permission)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(grants), nil
+}
+
+func (c *CachedGrantStore) loadGrantsForPermission(lctx context.Context, target scope.ScopeRef, permission string) ([]Grant, error) {
+	if lister, ok := c.inner.(PermissionGrantLister); ok {
+		return lister.ListGrantsForPermission(lctx, target, permission)
+	}
+	scopedGrants, gerr := c.inner.ListGrants(lctx, target, "", "")
+	if gerr != nil {
+		return nil, gerr
+	}
+	sysGrants, serr := c.inner.ListGrants(lctx, scope.ScopeRef{}, ProviderSystem, "system")
+	if serr != nil {
+		return nil, serr
+	}
+	out := make([]Grant, 0, 8)
+	for _, g := range scopedGrants {
+		if g.Permission == permission {
+			out = append(out, g)
+		}
+	}
+	for _, g := range sysGrants {
+		if g.Permission == permission {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
 func (c *CachedGrantStore) SnapshotRules(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (Rules, error) {
 	if ctx == nil || permission == "" || scope.Validate(target) != nil || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
 		return Rules{}, ErrInvalid
@@ -430,4 +489,204 @@ func (c *CachedGrantStore) ListRoleAssignments(ctx context.Context, target scope
 	return c.inner.ListRoleAssignments(ctx, target)
 }
 
-var _ GrantStore = (*CachedGrantStore)(nil)
+var (
+	_ GrantStore            = (*CachedGrantStore)(nil)
+	_ PermissionGrantLister = (*CachedGrantStore)(nil)
+	_ RoleTemplateStore     = (*CachedGrantStore)(nil)
+)
+
+func policyTplVerKey(tenantID, targetScopeKind string) (kcache.Key, error) {
+	if tenantID == "" {
+		return kcache.HostKey("policy", "systplver", targetScopeKind)
+	}
+	return kcache.NewKey("policy", tenantID, "tplver", targetScopeKind)
+}
+
+func (c *CachedGrantStore) SupportsRoleTemplates() bool {
+	if c == nil || c.inner == nil {
+		return false
+	}
+	if capCheck, ok := c.inner.(interface{ SupportsRoleTemplates() bool }); ok {
+		return capCheck.SupportsRoleTemplates()
+	}
+	_, ok := c.inner.(RoleTemplateStore)
+	return ok
+}
+
+func (c *CachedGrantStore) innerTemplateStore() (RoleTemplateStore, error) {
+	if c == nil || c.inner == nil {
+		return nil, ErrInvalid
+	}
+	ts, ok := c.inner.(RoleTemplateStore)
+	if !ok {
+		return nil, ErrInvalid
+	}
+	return ts, nil
+}
+
+func (c *CachedGrantStore) invalidateTemplateEpoch(ctx context.Context, tenantID, targetScopeKind string) {
+	if kcache.BackendOf(c.store) == "nop" {
+		return
+	}
+	if k, err := policyTplVerKey(tenantID, targetScopeKind); err == nil {
+		c.invalidateKeys(ctx, k)
+	}
+}
+
+func (c *CachedGrantStore) CreateRoleTemplate(ctx context.Context, tpl RoleTemplate) (RoleTemplate, error) {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	created, err := ts.CreateRoleTemplate(ctx, tpl)
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	c.invalidateTemplateEpoch(ctx, created.TenantID, created.TargetScopeKind)
+	return created, nil
+}
+
+func (c *CachedGrantStore) UpdateRoleTemplate(ctx context.Context, tpl RoleTemplate, expectedVersion int64) (RoleTemplate, error) {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	updated, err := ts.UpdateRoleTemplate(ctx, tpl, expectedVersion)
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	c.invalidateTemplateEpoch(ctx, updated.TenantID, updated.TargetScopeKind)
+	return updated, nil
+}
+
+func (c *CachedGrantStore) DeleteRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) error {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return err
+	}
+	if err := ts.DeleteRoleTemplate(ctx, tenantID, targetScopeKind, roleID); err != nil {
+		return err
+	}
+	c.invalidateTemplateEpoch(ctx, tenantID, targetScopeKind)
+	return nil
+}
+
+func (c *CachedGrantStore) GetRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) (RoleTemplate, error) {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	return ts.GetRoleTemplate(ctx, tenantID, targetScopeKind, roleID)
+}
+
+func (c *CachedGrantStore) ListRoleTemplates(ctx context.Context, tenantID, targetScopeKind string) ([]RoleTemplate, error) {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return nil, err
+	}
+	return ts.ListRoleTemplates(ctx, tenantID, targetScopeKind)
+}
+
+func (c *CachedGrantStore) SetTemplateGrant(ctx context.Context, g RoleTemplateGrant) error {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return err
+	}
+	if err := ts.SetTemplateGrant(ctx, g); err != nil {
+		return err
+	}
+	c.invalidateTemplateEpoch(ctx, g.TenantID, g.TargetScopeKind)
+	return nil
+}
+
+func (c *CachedGrantStore) ListTemplateGrants(ctx context.Context, tenantID, targetScopeKind, roleID string) ([]RoleTemplateGrant, error) {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return nil, err
+	}
+	return ts.ListTemplateGrants(ctx, tenantID, targetScopeKind, roleID)
+}
+
+func (c *CachedGrantStore) SnapshotTemplateRules(ctx context.Context, tenantID, targetScopeKind string, roleIDs []string, permission string) (map[string]Decision, error) {
+	ts, err := c.innerTemplateStore()
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil || ValidateTemplateTenant(tenantID) != nil || ValidateScopeKind(targetScopeKind) != nil || permission == "" {
+		return nil, ErrInvalid
+	}
+	if len(roleIDs) == 0 {
+		return nil, nil
+	}
+	if !c.cacheActive(ctx) {
+		return ts.SnapshotTemplateRules(ctx, tenantID, targetScopeKind, roleIDs, permission)
+	}
+	sysKey, err1 := policyTplVerKey("", targetScopeKind)
+	if err1 != nil {
+		return ts.SnapshotTemplateRules(ctx, tenantID, targetScopeKind, roleIDs, permission)
+	}
+	sysVer, ok1 := c.loadEpoch(ctx, sysKey)
+	if !ok1 {
+		return ts.SnapshotTemplateRules(ctx, tenantID, targetScopeKind, roleIDs, permission)
+	}
+	tenantVer := "none"
+	var cacheKey kcache.Key
+	if tenantID != "" {
+		tk, terr := policyTplVerKey(tenantID, targetScopeKind)
+		if terr != nil {
+			return ts.SnapshotTemplateRules(ctx, tenantID, targetScopeKind, roleIDs, permission)
+		}
+		tv, tok := c.loadEpoch(ctx, tk)
+		if !tok {
+			return ts.SnapshotTemplateRules(ctx, tenantID, targetScopeKind, roleIDs, permission)
+		}
+		tenantVer = tv
+		cacheKey, err = kcache.NewKey("policy", tenantID, "tplgrants", targetScopeKind, tenantVer, sysVer, permission)
+	} else {
+		cacheKey, err = kcache.HostKey("policy", "systplgrants", targetScopeKind, sysVer, permission)
+	}
+	if err != nil {
+		return ts.SnapshotTemplateRules(ctx, tenantID, targetScopeKind, roleIDs, permission)
+	}
+	type tplSnapshotPayload struct {
+		Tenant map[string]Decision `json:"t,omitempty"`
+		System map[string]Decision `json:"s,omitempty"`
+	}
+	payload, err := uow.CacheReadThrough(ctx, c.store, cacheKey, c.posTTL, func(lctx context.Context) (tplSnapshotPayload, error) {
+		res := tplSnapshotPayload{System: map[string]Decision{}}
+		sysGrants, serr := ts.ListTemplateGrants(lctx, "", targetScopeKind, "")
+		if serr != nil {
+			return tplSnapshotPayload{}, serr
+		}
+		for _, g := range sysGrants {
+			if g.Permission == permission && g.Decision != Abstain {
+				res.System[g.RoleID] = g.Decision
+			}
+		}
+		if tenantID != "" {
+			res.Tenant = map[string]Decision{}
+			tGrants, terr := ts.ListTemplateGrants(lctx, tenantID, targetScopeKind, "")
+			if terr != nil {
+				return tplSnapshotPayload{}, terr
+			}
+			for _, g := range tGrants {
+				if g.Permission == permission && g.Decision != Abstain {
+					res.Tenant[g.RoleID] = g.Decision
+				}
+			}
+		}
+		return res, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Decision, len(roleIDs))
+	for _, rid := range roleIDs {
+		if d, ok := payload.Tenant[rid]; ok {
+			out[rid] = d
+		} else if d, ok := payload.System[rid]; ok {
+			out[rid] = d
+		}
+	}
+	return out, nil
+}

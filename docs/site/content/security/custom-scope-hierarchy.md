@@ -11,6 +11,7 @@ panGOlin Framework v0.11.0 透過 `persistence/scopecatalog`、`security/scope/h
 
 - **模式 A（領域自管型）**：使用 `hierarchy.NewProvider` 搭配自有業務表與 `LoadNode` 回呼，引擎負責 HMAC 祖先快照簽章、父鏈活躍檢查、UOW 複用（優先使用 `database.Current(ctx)`）、`Private`/`Internal`/`Public` 可見性與 Project Robot 自動准入。自 **`v0.11.1`** 起，在 UOW 外解析範圍時會透過 `internal/readsnapshot` 將目前唯讀快照 `*sql.Tx`（依 `(*sql.DB, tenantID)` 區隔）沿用至祖先 `Parents`（含 `modules/organization`）與 `tenancy/database.Authority.Check`，避免並行耗盡連線池或 SQLite `MaxOpen=1` 死鎖，並確保祖先與租戶檢查讀到同一快照。
 - **模式 B（宣告式純隔離層）**：使用 `hierarchy.NewDeclarativeStore` / `hierarchy.NewDeclarativeModule`（遷移 `4960003_declarative_scopes.sql`，共用 `pangolin_scopes.*`）。
+- **模式 C（外部權威即時讀取）**：改用 `security/scope/external`（零 DB 交易耦合、HMAC 快照與 `RoleResolver`／`RoleTemplateStore`），詳見 [動態與外部權限授權](dynamic-and-external-authorization.md)。
 
 ## CLI 腳手架
 

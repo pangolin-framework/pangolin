@@ -174,3 +174,13 @@ Generated pricing preset skeleton
 ## `v0.11.0`：`--preset scope` 自訂權限階層模組
 
 `pangolin module add <name> --preset scope --depends persistence,authorization` 可快速產生採用 `security/scope/hierarchy`（及選配 PostgreSQL `persistence/scopecatalog`）的自訂 ScopeKind 模組骨架，支援宣告父層邊界、`Visibility`（`private`/`internal`/`public`）與 Slug 路由綁定，並可與既有 `modules/organization` 安全並存（詳見 [可自訂資源 Scope 階層](../security/resource-scopes.md)）。
+
+### `--authority external`（Mode C 外部權威骨架）
+
+對接 Git Server、Kubernetes 或 IAM 等外部權威系統時，請加上 `--authority external`：
+
+```bash
+pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external
+```
+
+產生之模組採 `security/scope/external` + `DefaultRoleTemplates()` + `*policy.GrantAuthorizer`（零 `AuthorizeFunc`、零硬寫規則），僅需實作 `authority.go` 中的 `FetchAuthority`。

@@ -102,3 +102,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - `DIRECTIVE_BUDGET_LOCK`：既定で未承認の `//archguard:allow-*` 予算は `0`。
 - `AUTHZ_NO_RBAC_BYPASS` / `AUTHZ_ENDPOINT_REQUIRES_POLICY`：`IsAdmin`・ロール文字列比較を禁止し、端点への `WithPermission` / `WithPublicEntry` 明示を強制。
 - `CheckArchguardTestIntegrity`：`archguard_test.go` の削除・`//go:build ignore`・`t.Skip*`・フラグ無効化を `ARCHGUARD_TAMPERED` として検知。
+
+:::tip[非ブロック認可設計アドバイザリ（`CheckAuthzDesign`）]
+`pangolin check` および `pangolin doctor` は非ブロックの `archguard.CheckAuthzDesign` も実行します。`modules/*` 内の `policy` に委譲しない独自 `ScopeProvider.Authorize`、`hierarchy.ProviderConfig.AuthorizeFunc`、`external.ProviderConfig.CustomAuthorizeEscapeHatch` を検知すると `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]`（JSON では `"advisories"`）を出力しますが、**既定の終了コードは `0`** で `DIRECTIVE_BUDGET_LOCK` は消費しません。厳格にブロックしたい場合は `pangolin.json` で `"strictAuthzDesign": true` を指定してください。
+:::

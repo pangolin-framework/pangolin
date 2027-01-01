@@ -1,0 +1,72 @@
+---
+title: Dynamic & External Authorization (Mode C)
+sidebar_label: Dynamic & External Authz
+description: Follow the 4-tier authorization ladder using security/scope/external, policy.RoleResolver, RoleTemplateStore, modules/externalcred, and modules/decisions/policy.
+---
+
+# Dynamic & External Authorization
+
+When your platform reads permissions live from an external system (such as **Drone CI** calling a Git server, a **Kubernetes** control plane calling `SubjectAccessReview`, or **IAM / LDAP** groups) or evaluates contextual rules (maintenance windows, IP CIDRs, branch protection), follow panGOlin's **4-tier authorization decision ladder** instead of hardcoding rules inside `ScopeProvider.Authorize`.
+
+## 1. 4-Tier Authorization Decision Ladder
+
+| Tier | When to Use | Standard Choice | Goes Through `*policy.GrantAuthorizer` |
+|---|---|---|---|
+| **Tier 1 (Preferred)** | External system assigns roles/levels (Git `pull`/`push`/`admin`, K8s `view`/`edit`/`admin`) | `security/scope/external` + `policy.RoleResolver` + `policy.RoleTemplateStore` | Yes |
+| **Tier 2** | Dynamic attributes, time windows, or decision tables | `policy.RuleEvaluator` / `BatchRuleEvaluator` or `modules/decisions/policy` (CEL/DMN) | Yes (`Undetermined` fails closed) |
+| **Tier 3** | Single-row ownership or workflow state | `policy.ResourcePolicy` (dual permissions `*.update` / `*.update.any`) | Yes |
+| **Tier 4 (Last Resort)** | Rare legacy protocols that cannot map to `policy.Registry` | `external.ProviderConfig.CustomAuthorizeEscapeHatch` (requires non-empty `CustomAuthorizeReason`) | Still enforces `identity.CheckDelegation` and `Restrictions` |
+
+## 2. Mode C: `security/scope/external` & `RoleTemplateStore`
+
+- **Zero DB transaction coupling**: `FetchAuthority` runs before `uow.Within` and signs the snapshot with HMAC-SHA256 into `ScopeBinding.AuthorityRevision`. Inside the UOW, `ResolveRoles` and `EvaluateBatch` only verify the snapshot with zero network I/O.
+- **No double-fetch, no deadlocks**: Default `FreshnessWithinWindow` (`2s`) avoids calling the Git API twice when `ResolveScope` precedes a `ReadWrite` UOW; `ForbidFetchInWriteTx` defaults to `true`; `singleflight` deduplicates concurrent calls without poisoning waiters when the leader cancels.
+- **Fail-closed error mapping**: Upstream `401`/`403`/`404` map to `scope.ErrDenied` (`403`); `429`/`5xx`/timeouts map to `scope.ErrAuthorityUnavailable` (`503`), and L2 cache strictly enforces `MaxStale = 0`.
+- **Three-layer template precedence (migration `4980001_policy_role_templates.sql`)**: Per `role_id`, `instance permission_grants > tenant role_template_grants > system role_template_grants (tenant_id='')`; across different roles `Deny` always wins. `policy.Manager` requires `tenant` scope and validates `AllowedScopeKinds` against `targetScopeKind`.
+
+For the full runnable example, see `examples/basics/external-authz/main.go` (run `go -C examples/basics run ./external-authz`):
+
+```go
+package example
+
+import (
+	"context"
+
+	"github.com/pangolin-framework/pangolin/kernel/clock"
+	"github.com/pangolin-framework/pangolin/security/policy"
+	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/security/scope/external"
+)
+
+func wireExternalScope(
+	idFn scope.IdentityReader,
+	store policy.GrantStore,
+	polReg *policy.Registry,
+	clk clock.Clock,
+) (*external.Provider, *policy.GrantAuthorizer, error) {
+	ga := &policy.GrantAuthorizer{Store: store, Registry: polReg}
+	prov, err := external.NewProvider(external.ProviderConfig{
+		Kind:        "git.repo",
+		Parents:     []scope.ParentEdge{{ParentKind: "tenant", Mode: scope.GovernanceOnly}},
+		Identity:    idFn,
+		Permissions: ga,
+		Clock:       clk,
+		FetchAuthority: func(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
+			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	ga.RoleResolvers = []policy.RoleResolver{prov}
+	ga.RuleEvaluators = []policy.RuleEvaluator{prov}
+	return prov, ga, nil
+}
+```
+
+## 3. CLI Preset, Non-Blocking Advisory & Companion Modules
+
+- **Scaffold**: `pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external` (zero `AuthorizeFunc`).
+- **Non-blocking advisory**: `pangolin check` and `pangolin doctor` run `archguard.CheckAuthzDesign` and emit `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]` while keeping exit code `0` by default (opt-in `"strictAuthzDesign": true` in `pangolin.json`).
+- **External credential vault (`modules/externalcred`, migration `4980002`)**: Pure-stdlib S256 PKCE OAuth2 (no `id_token` required) and machine tokens encrypted under `keyring.PurposeExternalCred` with `singleflight` + `platform/lock` refresh and `RevokeAccountTokensHook()`.
+- **CEL policy bridge (`modules/decisions/policy`)**: One-way bridge to `policy.BatchRuleEvaluator` supporting `RestrictOnly: true`; `Undetermined` always fails closed.

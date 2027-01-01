@@ -47,6 +47,16 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | 跨服務事件驅動 Saga 與補償 | `github.com/pangolin-framework/pangolin/modules/processmanager` | 非同步分散式協調 |
 | 引擎中立三態決策、靜態型別 CEL / DMN 與跨時間規則 | `github.com/pangolin-framework/pangolin/modules/decisions`（含 `cel`、`ai`、`stateful`） | 純標準庫零 CGO；支援三庫 SQL 轉譯與 `modules/workflow/cel` 橋接 |
 
+### 5. 授權與外部動態權限選型（四級決策階梯）
+
+| 需求情境 | 推薦方案 | 說明 |
+|---|---|---|
+| 外部系統決定角色／能力（Git / K8s / IAM） | `github.com/pangolin-framework/pangolin/security/scope/external` + `policy.RoleResolver` + `RoleTemplateStore` | 首選正路；交易外預取並 HMAC 驗簽，保留 `*policy.GrantAuthorizer` Deny 優先（`--preset scope --authority external`） |
+| 動態條件／時段／決策表授權 | `policy.RuleEvaluator`／`BatchRuleEvaluator` 或 `github.com/pangolin-framework/pangolin/modules/decisions/policy` | CEL/DMN 橋接，`Undetermined` 一律 fail-closed |
+| 單筆資料列歸屬／狀態判斷 | `policy.ResourcePolicy` | 雙權限 `*.update` / `*.update.any`，僅讀 UOW 內狀態 |
+| 外部 OAuth2（無 `id_token`）與機器憑證管理 | `github.com/pangolin-framework/pangolin/modules/externalcred` | 純標準庫 S256 PKCE、`keyring.PurposeExternalCred` 與併發安全刷新 |
+| 無法對應 `policy.Registry` 之遺留協定（最後退路） | `external.ProviderConfig.CustomAuthorizeEscapeHatch` | 必填 `CustomAuthorizeReason`；執行期仍強制過 `CheckDelegation` 與 `Restrictions` |
+
 ---
 
 ## 九大功能域完整套件清單
@@ -84,7 +94,9 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/pii` | 核心內建 | 否 | 欄位 AES-256-GCM、HMAC 盲索引與受稽核解遮罩 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope` | 核心內建 | 否 | 可自訂／平行 DAG 階層 SPI |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/hierarchy` | 核心內建 | 是（`4960003`） | 宣告式多父／平行 Scope 階層模組 |
-| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | 核心內建 | 是（`database` 子套件） | `GrantAuthorizer`、繼承與 Deny 優先 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/external` | 核心內建 | 否（選配 `RoleTemplateStore` `4980001`） | Mode C 外部權威、零 DB tx 耦合、HMAC 快照 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | 核心內建 | 是（`database` 子套件，含 `4980001`） | `GrantAuthorizer`、角色模板、動態 SPI 與 Deny 優先 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | 選用模組 | 是（`database` 子套件，`4980002`） | 無 `id_token` S256 PKCE OAuth2、機器憑證與併發鎖刷新 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | 核心內建 | 是（`database` 子套件） | Tenant 解析與單租戶預設 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | 核心內建 | 否 | 版本化 `Envelope` |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | 核心內建 | 否 | 進程內交易事件 |
@@ -129,6 +141,7 @@ description: panGOlin Framework 四大高頻架構選型矩陣與九大功能域
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions` | 選用模組 | 是（`4970001`） | 三態決策核心、`MinConfidence` 與脫敏紀錄 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/cel` | 選用模組 | 是（`4970002`） | 純標準庫 CEL / DMN 決策表 / DAG 與 SQL 轉譯 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/stateful` | 選用模組 | 是（`4970003`） | 八類跨時間狀態化規則與兩段組鎖重算 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/policy` | 橋接套件 | 否 | 決策引擎至 `policy.BatchRuleEvaluator` 橋接（`RestrictOnly`） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow/cel` | 橋接套件 | 否 | 動態流程分支 CEL 條件橋接 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 選用模組 | 是（`4970004`） | 純標準庫 WebAuthn / Passkeys（AAL3 MFA） |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | 選用模組 | 是（`4970005`） | RFC 7643/7644 目錄佈建（含 `http` 子套件） |

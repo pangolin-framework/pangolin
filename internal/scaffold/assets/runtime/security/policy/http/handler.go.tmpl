@@ -53,6 +53,11 @@ type grantSetRequest struct {
 	Decision    policy.Decision     `json:"decision"`
 }
 
+type templateGrantSetRequest struct {
+	Permission string          `json:"permission"`
+	Decision   policy.Decision `json:"decision"`
+}
+
 // NewHandler constructs the permission management HTTP handler with admin
 // security headers (Cache-Control: no-store, strict CSP, nosniff).
 func NewHandler(opts Options) (http.Handler, error) {
@@ -251,6 +256,91 @@ func NewHandler(opts Options) (http.Handler, error) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "unassigned"})
+	}))
+
+	mux.HandleFunc("GET /role-templates/{scope_kind}", wrap(func(w http.ResponseWriter, r *http.Request) {
+		templates, err := opts.Manager.ListRoleTemplates(r.Context(), r.PathValue("scope_kind"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if templates == nil {
+			templates = []policy.RoleTemplate{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"role_templates": templates})
+	}))
+
+	mux.HandleFunc("POST /role-templates/{scope_kind}", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
+		var req roleCreateRequest
+		if err := decode(w, r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		tpl, err := opts.Manager.CreateRoleTemplate(r.Context(), r.PathValue("scope_kind"), req.ID, req.Name, req.Description)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, tpl)
+	}))
+
+	mux.HandleFunc("PUT /role-templates/{scope_kind}/{role_id}", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
+		var req roleUpdateRequest
+		if err := decode(w, r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		tpl, err := opts.Manager.UpdateRoleTemplate(r.Context(), r.PathValue("scope_kind"), r.PathValue("role_id"), req.Name, req.Description, req.ExpectedVersion)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, tpl)
+	}))
+
+	mux.HandleFunc("DELETE /role-templates/{scope_kind}/{role_id}", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
+		if err := opts.Manager.DeleteRoleTemplate(r.Context(), r.PathValue("scope_kind"), r.PathValue("role_id")); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	}))
+
+	mux.HandleFunc("GET /role-templates/{scope_kind}/{role_id}/grants", wrap(func(w http.ResponseWriter, r *http.Request) {
+		grants, err := opts.Manager.ListTemplateGrants(r.Context(), r.PathValue("scope_kind"), r.PathValue("role_id"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if grants == nil {
+			grants = []policy.RoleTemplateGrant{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"grants": grants})
+	}))
+
+	mux.HandleFunc("PUT /role-templates/{scope_kind}/{role_id}/grants", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if !requireManage(w, r) {
+			return
+		}
+		var req templateGrantSetRequest
+		if err := decode(w, r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		if err := opts.Manager.SetTemplateGrant(r.Context(), r.PathValue("scope_kind"), r.PathValue("role_id"), req.Permission, req.Decision); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	}))
 
 	return transport.SecurityHeaders(transport.AdminSecurityHeadersConfig())(mux), nil

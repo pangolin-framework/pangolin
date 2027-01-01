@@ -105,6 +105,7 @@ DO $$ BEGIN
     CREATE ROLE pangolin_worker NOLOGIN NOSUPERUSER NOBYPASSRLS;
   END IF;
 END $$;
+DROP SCHEMA IF EXISTS pangolin_externalcred CASCADE;
 DROP SCHEMA IF EXISTS pangolin_scim CASCADE;
 DROP SCHEMA IF EXISTS pangolin_decisions_stateful CASCADE;
 DROP SCHEMA IF EXISTS pangolin_decisions_cel CASCADE;
@@ -174,6 +175,8 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		defer db.Close()
 
 		tables := []string{
+			"pangolin_externalcred_principal_tokens",
+			"pangolin_externalcred_connections",
 			"pangolin_scim_group_members",
 			"pangolin_scim_groups",
 			"pangolin_scim_users",
@@ -255,6 +258,8 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 			"pangolin_identity_username_policy",
 			"pangolin_settings_entries",
 			"pangolin_settings_meta",
+			"pangolin_security_role_template_grants",
+			"pangolin_security_role_templates",
 			"pangolin_security_role_origin_locks",
 			"pangolin_security_legacy_role_origins",
 			"pangolin_security_origin_upgrade_guard",

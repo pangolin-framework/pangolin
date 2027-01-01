@@ -113,8 +113,8 @@ func checkV012ModuleIsolation(relSlash, imp, modulePath string) (string, string)
 		}
 	}
 
-	// modules/decisions (excluding modules/decisions/ai) must stay isolated from AI/MCP, workflow, scim, and HTTP.
-	if inDir("modules/decisions") && !inDir("modules/decisions/ai") {
+	// modules/decisions (excluding modules/decisions/ai and modules/decisions/policy) must stay isolated from AI/MCP, workflow, scim, and HTTP.
+	if inDir("modules/decisions") && !inDir("modules/decisions/ai") && !inDir("modules/decisions/policy") {
 		for _, target := range []string{
 			"modules/ai", "modules/aitools", "modules/aiagent", "modules/aiworkspace",
 			"modules/mcp", "modules/workflow", "modules/scim", "transport/http",

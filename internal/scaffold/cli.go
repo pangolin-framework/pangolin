@@ -48,6 +48,7 @@ var assets embed.FS
 type ProjectArchguard struct {
 	AllowedExternalModules []string            `json:"allowedExternalModules,omitempty"`
 	AllowedDirectives      map[string][]string `json:"allowedDirectives,omitempty"`
+	StrictAuthzDesign      bool                `json:"strictAuthzDesign,omitempty"`
 }
 
 type Project struct {
@@ -107,7 +108,7 @@ func (c CLI) run(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nsecrets <set|get|remove|list|clear> [--store user-secrets|oskeyring] [--service NAME] [--dir PATH]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
+		fmt.Fprintln(c.Out, "pangolin "+Version+"\nnew NAME --template modular-monolith [--with organization] [--realtime] [--postgres-rls=enforced|app_only]\nmodule add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local|external]\nmigrate create NAME --module MODULE\nmigrate status\nmigrate reconcile-rls --mode=enforced|app_only [--dsn DSN]\nsecrets <set|get|remove|list|clear> [--store user-secrets|oskeyring] [--service NAME] [--dir PATH]\nseed [--tenant ID] [--module NAME] [--dry-run]\ncheck [--json]\ndoctor [--live]\ngenerate openapi\nupgrade plan\nupgrade --dry-run\nupgrade runtime\nupgrade verify\nEach command accepts --help.")
 		return nil
 	}
 	if args[0] == "--version" && len(args) == 1 {
@@ -435,16 +436,17 @@ func (c CLI) addModule(args []string) error {
 	name, rest, err := splitName(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(c.Out, "module add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND]")
+			fmt.Fprintln(c.Out, "module add NAME [--depends persistence,authorization] [--preset service|crud|scope] [--kind SCOPE_KIND] [--parent PARENT_KIND] [--authority local|external]")
 		}
 		return err
 	}
-	var deps, preset, scopeKind, parentKind string
+	var deps, preset, scopeKind, parentKind, authority string
 	f, err := c.flags("module add", rest, func(f *flag.FlagSet) {
 		f.StringVar(&deps, "depends", "", "comma-separated registered dependencies")
 		f.StringVar(&preset, "preset", "", "module generation preset: service, crud, or scope")
 		f.StringVar(&scopeKind, "kind", "", "custom scope kind for --preset scope (e.g. harbor.project)")
 		f.StringVar(&parentKind, "parent", "tenant", "parent scope kind for --preset scope (default tenant)")
+		f.StringVar(&authority, "authority", "local", "authority mode for --preset scope: local or external")
 	})
 	if err != nil {
 		return err
@@ -456,8 +458,18 @@ func (c CLI) addModule(args []string) error {
 	if preset != "" && preset != "service" && preset != "crud" && preset != "scope" {
 		return fmt.Errorf("unsupported preset %q: only %q, %q, or %q is supported; no files changed", preset, "service", "crud", "scope")
 	}
+	authority = strings.TrimSpace(strings.ToLower(authority))
+	if authority == "" {
+		authority = "local"
+	}
+	if authority != "local" && authority != "external" {
+		return fmt.Errorf("unsupported --authority %q: only %q or %q is supported; no files changed", authority, "local", "external")
+	}
 	if preset != "scope" && strings.TrimSpace(scopeKind) != "" {
 		return errors.New("--kind is only supported with --preset scope")
+	}
+	if preset != "scope" && authority != "local" {
+		return errors.New("--authority is only supported with --preset scope")
 	}
 	unlock, err := acquireProjectModuleLock(c.Dir)
 	if err != nil {
@@ -520,7 +532,11 @@ func (c CLI) addModule(args []string) error {
 	}
 	defer os.RemoveAll(stage)
 	if preset == "scope" {
-		err = c.writeScopeModule(filepath.Join(stage, "module"), name, p, scopeKind, parentKind)
+		if authority == "external" {
+			err = c.writeExternalScopeModule(filepath.Join(stage, "module"), name, p, scopeKind, parentKind)
+		} else {
+			err = c.writeScopeModule(filepath.Join(stage, "module"), name, p, scopeKind, parentKind)
+		}
 	} else {
 		err = c.writePresetModule(stage, name, preset, p, dependencies)
 	}

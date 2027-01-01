@@ -4546,5 +4546,125 @@
     "status": "catalogued",
     "spec": ["ADR27"],
     "invariants": ["INV-CACHE-005"]
+  },
+  {
+    "id": "UC-EXT-01",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_01_DynamicRoleTemplateMappingAndEffectivePermissions",
+    "subtests": ["happy-single-fetch-effective-permissions", "negative-ungranted-permission-denied"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-004"]
+  },
+  {
+    "id": "UC-EXT-02",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_02_ExternalAllowCannotOverrideLocalDenies",
+    "subtests": ["negative-user-deny", "negative-tenant-and-parent-deny", "negative-system-deny"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-002"]
+  },
+  {
+    "id": "UC-EXT-03",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_03_EscapeHatchRequiresReasonAndEnforcesGuardrails",
+    "subtests": ["negative-missing-reason-rejected", "negative-delegation-and-restrictions-still-enforced"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-002"]
+  },
+  {
+    "id": "UC-EXT-04",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_04_UpstreamOutage503AndNoStaleL2Fallback",
+    "subtests": ["negative-expired-l2-outage-503"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-001"]
+  },
+  {
+    "id": "UC-EXT-05",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_05_Upstream401403404ConvergeToDenied",
+    "subtests": ["negative-401-403-404-denied"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-001"]
+  },
+  {
+    "id": "UC-EXT-06",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_06_FreshnessWindowAndForbidFetchInWriteTx",
+    "subtests": ["happy-freshness-window-single-fetch", "negative-write-tx-forbids-sync-fetch"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-003"]
+  },
+  {
+    "id": "UC-EXT-07",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_07_SQLiteRoleTemplatePrecedenceAndTargetScopeValidation",
+    "subtests": ["happy-three-layer-override-and-target-scope-validation"],
+    "engines": ["sqlite"],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-004"]
+  },
+  {
+    "id": "UC-EXT-08",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_08_CreatorBoundAPIKeyRevokedWithExternalAuthority",
+    "subtests": ["happy-active-delegation", "negative-revoked-external-membership"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-002"]
+  },
+  {
+    "id": "UC-EXT-09",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_09_ExternalCredEncryptionRedactionAndDeletionHook",
+    "subtests": ["happy-sqlite-encrypted-bind", "negative-cross-tenant-aad-and-json-redaction", "happy-account-deleted-hook-revokes"],
+    "engines": ["sqlite"],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-005"]
+  },
+  {
+    "id": "UC-EXT-10",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_10_Concurrent16AccessTokenRefreshSerialized",
+    "subtests": ["happy-16-goroutines-single-refresh"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-005"]
+  },
+  {
+    "id": "UC-EXT-11",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_11_DecisionsBridgeRestrictOnlyAndUndeterminedFailClosed",
+    "subtests": ["happy-restrict-only-suppresses-allow", "negative-undetermined-fail-closed"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-006"]
+  },
+  {
+    "id": "UC-EXT-12",
+    "priority": "P0",
+    "test": "tests/usecases/security/externalauthz.TestUC_EXT_12_ArchguardAuthzDesignAdvisoryNonBlocking",
+    "subtests": ["happy-advisory-emitted-and-non-blocking"],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR28"],
+    "invariants": ["INV-EXT-006"]
   }
 ]

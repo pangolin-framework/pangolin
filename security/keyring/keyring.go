@@ -47,6 +47,7 @@ const (
 	PurposeSettingsEncryption = "settings.encryption"
 	PurposeOIDCSecret         = "oidc.secret"
 	PurposeRequestSigning     = "request.signing"
+	PurposeExternalCred       = "external.credential"
 )
 
 // Algorithm identifies the cryptographic algorithm bound to a key.

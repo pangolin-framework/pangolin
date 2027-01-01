@@ -39,3 +39,10 @@ This guide lists high-frequency mistakes made by developers and AI coding agents
 - **Anti-pattern**: Importing `database/sql`, `pgx`, or `net/http` inside `domain/` packages, or concrete DB drivers inside `application/`.
 - **Correct approach**: Keep `domain` pure (stdlib + `domain` mixins). Keep `application` dependent only on domain/port interfaces and `persistence/uow`.
 - **Guardrail**: `archguard` rules `LAYER_DOMAIN_PURITY` and `LAYER_APPLICATION_BOUNDARY`.
+
+## 7. Hardcoding Dynamic Authorization Inside `ScopeProvider.Authorize`
+
+- **Anti-pattern**: Writing custom `if repo.Push { return nil }` branches inside `ScopeProvider.Authorize` or `hierarchy.ProviderConfig.AuthorizeFunc` for Git Forge, K8s, or IAM integrations.
+- **Why it breaks**: Silently bypasses `*policy.GrantAuthorizer`, local `User`/`Tenant`/`System` Deny overrides, `RoleTemplateStore` tenant customization, parent-permission inheritance, `EffectivePermissions`, and API key delegation ceilings.
+- **Correct approach**: Follow the 4-tier authorization ladder: (1) `security/scope/external` + `policy.RoleResolver` + `RoleTemplateStore` -> `*policy.GrantAuthorizer` (preferred), (2) `policy.RuleEvaluator`/`BatchRuleEvaluator` or `modules/decisions/policy` (CEL/DMN), (3) `policy.ResourcePolicy` for row ownership, (4) `CustomAuthorizeEscapeHatch` (last resort, requires `CustomAuthorizeReason`, logs a warning, and still enforces `identity.CheckDelegation` and `Restrictions`). Scaffold with `pangolin module add <name> --preset scope --kind <kind> --parent tenant --authority external`.
+- **Guardrail**: Non-blocking advisory `archguard.CheckAuthzDesign` (`AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY` via `pangolin check` / `pangolin doctor`, exit `0` by default unless `strictAuthzDesign: true`).

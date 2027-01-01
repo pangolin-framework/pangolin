@@ -102,3 +102,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 - `DIRECTIVE_BUDGET_LOCK`：預設 `EnforceZeroEscapeBudget: true`（未核准之 `//archguard:allow-*` 配額為 `0`）。
 - `AUTHZ_NO_RBAC_BYPASS` & `AUTHZ_ENDPOINT_REQUIRES_POLICY`：攔截 `IsAdmin` / `HasRole` 與角色字串比對，要求所有 `transport/*Endpoint` 顯式傳入 `WithPermission` 或 `WithPublicEntry`。
 - `CheckArchguardTestIntegrity`：若專案根目錄 `archguard_test.go` 被刪除、加上 `//go:build ignore`、呼叫 `t.Skip*` 或關閉必要旗標，立即回報 `ARCHGUARD_TAMPERED`。
+
+:::tip[非阻斷授權設計建議（`CheckAuthzDesign`）]
+`pangolin check` 與 `pangolin doctor` 亦會執行非阻斷的 `archguard.CheckAuthzDesign`，若在 `modules/*` 偵測到硬寫且未委派 `policy` 的 `ScopeProvider.Authorize`、`hierarchy.ProviderConfig.AuthorizeFunc` 或 `external.ProviderConfig.CustomAuthorizeEscapeHatch`，會輸出 `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]`（JSON 模式位於 `"advisories"`），**預設結束碼仍為 `0`**，不會觸發 `DIRECTIVE_BUDGET_LOCK`；若團隊希望在 CI 嚴格阻斷，可在 `pangolin.json` 的 `archguard` 設定 `"strictAuthzDesign": true`。
+:::

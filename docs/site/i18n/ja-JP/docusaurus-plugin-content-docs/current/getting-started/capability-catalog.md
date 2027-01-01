@@ -47,6 +47,16 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | サービス間イベント駆動 Saga | `github.com/pangolin-framework/pangolin/modules/processmanager` | 非同期補償トランザクション |
 | 三態意思決定・静的型 CEL / DMN・時間条件ルール | `github.com/pangolin-framework/pangolin/modules/decisions`（`cel`、`ai`、`stateful`） | 純標準ライブラリ CGO ゼロ・3 DB SQL 変換・`modules/workflow/cel` 連携 |
 
+### 5. 認可・外部動的権限選定（4 段階ラダー）
+
+| シナリオ | 推奨パッケージ | 備考 |
+|---|---|---|
+| 外部システムがロール／権限を決定（Git / K8s / IAM） | `github.com/pangolin-framework/pangolin/security/scope/external` + `policy.RoleResolver` + `RoleTemplateStore` | 最優先。UOW 外プリフェッチ＋HMAC 署名で `*policy.GrantAuthorizer` を維持（`--preset scope --authority external`） |
+| 動的属性・時間帯・決定テーブル認可 | `policy.RuleEvaluator`／`BatchRuleEvaluator` または `github.com/pangolin-framework/pangolin/modules/decisions/policy` | CEL/DMN ブリッジ。`Undetermined` は fail-closed |
+| 単一行所有権・業務状態 | `policy.ResourcePolicy` | 二重権限 `*.update` / `*.update.any`（UOW 内のみ参照） |
+| 外部 OAuth2（`id_token` 不要）とマシントークン | `github.com/pangolin-framework/pangolin/modules/externalcred` | 純標準ライブラリ S256 PKCE・`keyring.PurposeExternalCred`・ロック直列リフレッシュ |
+| `policy.Registry` に表現できないレガシープロトコル（最終手段） | `external.ProviderConfig.CustomAuthorizeEscapeHatch` | `CustomAuthorizeReason` 必須。`CheckDelegation` と `Restrictions` を強制 |
+
 ---
 
 ## 9 ドメイン完全パッケージ一覧
@@ -84,7 +94,9 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/pii` | コア内蔵 | なし | AES-256-GCM 項目暗号化・HMAC ブラインドインデックス・監査付き復号 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope` | コア内蔵 | なし | カスタム／並列 DAG 階層 SPI |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/hierarchy` | コア内蔵 | あり（`4960003`） | 宣言的複数親／並列 Scope 階層 |
-| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | コア内蔵 | あり（`database` サブパッケージ） | `GrantAuthorizer`・継承・Deny 優先 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/external` | コア内蔵 | なし（任意 `RoleTemplateStore` `4980001`） | Mode C 外部権威・DB tx 非結合・HMAC スナップショット |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | コア内蔵 | あり（`database` サブパッケージ、`4980001` 含む） | `GrantAuthorizer`・ロールテンプレート・動的 SPI・Deny 優先 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | 任意モジュール | あり（`database` サブパッケージ、`4980002`） | `id_token` 不要 S256 PKCE OAuth2・マシントークン・ロックリフレッシュ |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | コア内蔵 | あり（`database` サブパッケージ） | テナント解決・単一テナント既定 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | コア内蔵 | なし | バージョン付き `Envelope` |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | コア内蔵 | なし | プロセス内イベント |
@@ -129,6 +141,7 @@ description: panGOlin Framework の 4 大選定マトリクスと 9 ドメイン
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions` | 任意モジュール | あり（`4970001`） | 三態意思決定コア・`MinConfidence`・マスク済みログ |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/cel` | 任意モジュール | あり（`4970002`） | 純標準ライブラリ CEL / DMN / DAG・SQL 変換 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/stateful` | 任意モジュール | あり（`4970003`） | 8 種時間条件ルール・2 段階グループロック再計算 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/policy` | ブリッジ | なし | `policy.BatchRuleEvaluator` へのブリッジ（`RestrictOnly`） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow/cel` | ブリッジ | なし | 動的ワークフロー分岐 CEL 条件連携 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | 任意モジュール | あり（`4970004`） | 純標準ライブラリ WebAuthn / Passkeys（AAL3 MFA） |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | 任意モジュール | あり（`4970005`） | RFC 7643/7644 プロビジョニング（`http` 含む） |
