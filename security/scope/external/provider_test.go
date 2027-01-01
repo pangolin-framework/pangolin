@@ -262,8 +262,10 @@ func (nopResource) Begin(ctx context.Context, _ uow.EffectiveOptions) (context.C
 func TestExternalProviderEscapeHatchGuardrailsAnonymousAndCatalog(t *testing.T) {
 	// Missing reason rejected at construction.
 	if _, err := external.NewProvider(external.ProviderConfig{
-		Kind:                       "git.repo",
-		FetchAuthority:             func(context.Context, scope.PrincipalRef, scope.ScopeRef) (external.ExternalSnapshot, error) { return external.ExternalSnapshot{}, nil },
+		Kind: "git.repo",
+		FetchAuthority: func(context.Context, scope.PrincipalRef, scope.ScopeRef) (external.ExternalSnapshot, error) {
+			return external.ExternalSnapshot{}, nil
+		},
 		CustomAuthorizeEscapeHatch: func(context.Context, external.ExternalSnapshot, string) error { return nil },
 	}); !errors.Is(err, scope.ErrInvalid) {
 		t.Fatalf("missing reason error = %v, want ErrInvalid", err)
@@ -311,7 +313,7 @@ func TestExternalProviderEscapeHatchGuardrailsAnonymousAndCatalog(t *testing.T) 
 		t.Fatalf("expected allow for ci.repo.read, got %v", err)
 	}
 
-	// Anonymous read-only binding allows .read, blocks .trigger.
+	// A checker that does not support anonymous principals must fail closed.
 	anonReg, _ := scope.NewRegistry(identity.Identity, prov)
 	anonCtx, err := identity.WithAnonymous(context.Background(), "t1")
 	if err != nil {
@@ -321,8 +323,8 @@ func TestExternalProviderEscapeHatchGuardrailsAnonymousAndCatalog(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := anonReg.Authorize(anonBound, "ci.repo.read"); err != nil {
-		t.Fatalf("anonymous read should pass: %v", err)
+	if err := anonReg.Authorize(anonBound, "ci.repo.read"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("anonymous read bypassed the restriction checker: %v", err)
 	}
 	if err := anonReg.Authorize(anonBound, "ci.build.trigger"); !errors.Is(err, scope.ErrDenied) {
 		t.Fatalf("anonymous trigger must be denied: %v", err)
@@ -579,6 +581,7 @@ func TestExternalProviderValidationSnapshotAndErrorEdgeCases(t *testing.T) {
 		Identity:              identity.Identity,
 		Clock:                 clk,
 		CustomAuthorizeReason: "anon test",
+		Restrictions:          testRestrictions(func(context.Context, scope.ScopeRef, scope.PrincipalRef, string) error { return nil }),
 		CustomAuthorizeEscapeHatch: func(context.Context, external.ExternalSnapshot, string) error {
 			return nil
 		},
@@ -653,4 +656,107 @@ func (v delegatedTestVerifier) Verify(context.Context, identity.Credential) (ide
 			},
 		},
 	}, nil
+}
+
+type testRestrictions func(context.Context, scope.ScopeRef, scope.PrincipalRef, string) error
+
+func (f testRestrictions) CheckRestrictions(c context.Context, r scope.ScopeRef, p scope.PrincipalRef, s string) error {
+	return f(c, r, p, s)
+}
+
+func TestEscapeHatchRequiresRestrictions(t *testing.T) {
+	cfg := external.ProviderConfig{Kind: "git.repo", CustomAuthorizeReason: "legacy", CustomAuthorizeEscapeHatch: func(context.Context, external.ExternalSnapshot, string) error { return nil }, FetchAuthority: func(_ context.Context, _ scope.PrincipalRef, r scope.ScopeRef) (external.ExternalSnapshot, error) {
+		return external.ExternalSnapshot{Ref: r, Decisions: map[string]policy.Decision{"repo.read": policy.Deny}}, nil
+	}}
+	for _, checker := range []policy.RestrictionChecker{nil, (*policy.GrantAuthorizer)(nil)} {
+		cfg.Restrictions = checker
+		if _, err := external.NewProvider(cfg); !errors.Is(err, scope.ErrInvalid) {
+			t.Errorf("missing restriction checker: %v", err)
+		}
+	}
+	cfg.Restrictions = testRestrictions(func(context.Context, scope.ScopeRef, scope.PrincipalRef, string) error { return nil })
+	prov, err := external.NewProvider(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := scope.NewRegistry(idReader(scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1"), prov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := reg.Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: cfg.Kind, ID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Authorize(c, "repo.read"); !errors.Is(err, scope.ErrDenied) {
+		t.Errorf("snapshot deny ignored: %v", err)
+	}
+}
+
+func TestExternalL2CannotRefreshAdmission(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		clk := clock.NewSentinelFake()
+		l2, err := kcache.NewMemory(128, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		p, err := external.NewProvider(external.ProviderConfig{Kind: "git.repo", Clock: clk, Cache: l2, CacheTTL: 10 * time.Second, FetchAuthority: func(_ context.Context, _ scope.PrincipalRef, r scope.ScopeRef) (external.ExternalSnapshot, error) {
+			if calls.Add(1) > 1 {
+				return external.ExternalSnapshot{}, scope.ErrDenied
+			}
+			return external.ExternalSnapshot{Ref: r, Roles: []string{"reader"}}, nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg, err := scope.NewRegistry(idReader(scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1"), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c context.Context
+		for range 2 {
+			c, err = reg.Bind(kcache.WithRequestMemo(context.Background()), scope.ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if calls.Load() != 1 {
+			t.Fatal("L2 not exercised")
+		}
+		if live {
+			c = scope.WithLiveAuthority(c)
+		}
+		if _, err := scope.Admit(c); !errors.Is(err, scope.ErrDenied) || calls.Load() != 2 {
+			t.Errorf("live=%v calls=%d err=%v", live, calls.Load(), err)
+		}
+	}
+}
+
+func TestForeignKindAbstainsInSharedAuthorizer(t *testing.T) {
+	ctx := context.Background()
+	pr := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	ref := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+	store := policy.NewMemoryGrantStore()
+	if err := store.SetGrant(ctx, policy.Grant{Scope: ref, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(pr), Permission: "manage", Decision: policy.Allow}); err != nil {
+		t.Fatal(err)
+	}
+	a := &policy.GrantAuthorizer{Store: store}
+	p, err := external.NewProvider(external.ProviderConfig{Kind: "git.repo", Permissions: a, FetchAuthority: func(context.Context, scope.PrincipalRef, scope.ScopeRef) (external.ExternalSnapshot, error) {
+		t.Error("foreign fetch")
+		return external.ExternalSnapshot{}, scope.ErrDenied
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.RoleResolvers = []policy.RoleResolver{p}
+	a.RuleEvaluators = []policy.RuleEvaluator{p}
+	if err := a.AuthorizePrincipal(ctx, ref, pr, "manage"); err != nil {
+		t.Errorf("tenant grant: %v", err)
+	}
+	if got, err := p.EvaluateBatch(ctx, ref, pr, []string{"manage"}); err != nil || len(got) != 0 {
+		t.Errorf("batch=%v err=%v", got, err)
+	}
+	if _, err := p.Resolve(ctx, pr, ref); !errors.Is(err, scope.ErrDenied) {
+		t.Errorf("foreign resolve: %v", err)
+	}
 }

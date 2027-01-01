@@ -39,6 +39,13 @@ func NewMemoryStore(clk clock.Clock) *MemoryStore {
 
 func (m *MemoryStore) now() time.Time { return m.clk.Now().UTC() }
 
+func checkStoreContext(ctx context.Context, tenantID string) error {
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != tenantID {
+		return scope.ErrDenied
+	}
+	return ctx.Err()
+}
+
 func cloneConn(c Connection) Connection { return c }
 
 func cloneTok(t PrincipalToken) PrincipalToken {
@@ -53,7 +60,7 @@ func (m *MemoryStore) CreateConnection(ctx context.Context, conn Connection) (Co
 	if ctx == nil {
 		return Connection{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, conn.TenantID); err != nil {
 		return Connection{}, err
 	}
 	if err := ValidateConnection(conn); err != nil {
@@ -77,7 +84,7 @@ func (m *MemoryStore) UpdateConnection(ctx context.Context, conn Connection, exp
 	if ctx == nil || expectedVersion <= 0 {
 		return Connection{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, conn.TenantID); err != nil {
 		return Connection{}, err
 	}
 	if err := ValidateConnection(conn); err != nil {
@@ -104,7 +111,7 @@ func (m *MemoryStore) GetConnection(ctx context.Context, tenantID, connectionID 
 	if ctx == nil || !validID(tenantID) || !validID(connectionID) {
 		return Connection{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tenantID); err != nil {
 		return Connection{}, err
 	}
 	m.mu.RLock()
@@ -120,7 +127,7 @@ func (m *MemoryStore) ListConnections(ctx context.Context, tenantID string) ([]C
 	if ctx == nil || !validID(tenantID) {
 		return nil, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tenantID); err != nil {
 		return nil, err
 	}
 	m.mu.RLock()
@@ -141,7 +148,7 @@ func (m *MemoryStore) DeleteConnection(ctx context.Context, tenantID, connection
 	if ctx == nil || !validID(tenantID) || !validID(connectionID) {
 		return ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tenantID); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -163,7 +170,7 @@ func (m *MemoryStore) GetPrincipalToken(ctx context.Context, tenantID, connectio
 	if ctx == nil || !validID(tenantID) || !validID(connectionID) || !validPrincipal(principal) {
 		return PrincipalToken{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tenantID); err != nil {
 		return PrincipalToken{}, err
 	}
 	m.mu.RLock()
@@ -179,7 +186,7 @@ func (m *MemoryStore) UpsertPrincipalToken(ctx context.Context, tok PrincipalTok
 	if ctx == nil {
 		return PrincipalToken{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tok.TenantID); err != nil {
 		return PrincipalToken{}, err
 	}
 	if tok.State == "" {
@@ -214,7 +221,7 @@ func (m *MemoryStore) UpdatePrincipalTokenCAS(ctx context.Context, tok Principal
 	if ctx == nil || expectedVersion <= 0 {
 		return PrincipalToken{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tok.TenantID); err != nil {
 		return PrincipalToken{}, err
 	}
 	if tok.State == "" {
@@ -247,7 +254,7 @@ func (m *MemoryStore) RevokePrincipalToken(ctx context.Context, tenantID, connec
 	if ctx == nil || !validID(tenantID) || !validID(connectionID) || !validPrincipal(principal) {
 		return ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tenantID); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -270,7 +277,7 @@ func (m *MemoryStore) RevokeAllPrincipalTokens(ctx context.Context, tenantID str
 	if ctx == nil || !validID(tenantID) || !validPrincipal(principal) {
 		return ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkStoreContext(ctx, tenantID); err != nil {
 		return err
 	}
 	m.mu.Lock()

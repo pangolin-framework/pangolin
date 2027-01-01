@@ -173,6 +173,8 @@ This section documents the zero-dependency dual-mode configuration and multi-sou
 - **Multi-Source Secrets**: Parse reference-only JSON/JSONC maps with `config.ParseSecretMapJSON`, backed by pure-stdlib `MapStore`, `ChainStore`, `RouterStore`, `DirStore`, `UserSecretsStore`, and pure-Go zero-CGO `kernel/config/oskeyring`.
 - **Full Guide & CLI**: See **[Reorderable Config & Multi-Source Secrets](secrets.md)** and **[Local Dev Secrets: `pangolin secrets`](../reference/cli-secrets.md)**.
 
+With `SetCaseInsensitive(true)`, `Build` returns `ErrInvalidSource` if one provider returns both `Host` and `HOST`. Across providers the later value still wins. The default is case-sensitive.
+
 ## Next Steps
 
 Continue to **[Application Startup & Shutdown](application-startup.mdx)** to see how multiple modules start in dependency order and how services perform zero-data-loss graceful shutdown (Quiesce & Drain) while handling live traffic.

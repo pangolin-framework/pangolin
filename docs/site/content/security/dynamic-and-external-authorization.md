@@ -58,7 +58,7 @@ func wireExternalScope(
 		Permissions: ga,
 		Clock:       clk,
 		FetchAuthority: func(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
-			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.repo.writer"}}, nil
 		},
 	})
 	if err != nil {
@@ -76,6 +76,12 @@ func wireExternalScope(
 - **非阻斷診斷**：`pangolin check` 與 `pangolin doctor` 會執行 `archguard.CheckAuthzDesign`，對硬寫 `ScopeProvider.Authorize`／`AuthorizeFunc`／`CustomAuthorizeEscapeHatch` 輸出 `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]`，預設結束碼維持 `0`（進階團隊可在 `pangolin.json` 顯式設定 `"strictAuthzDesign": true`）。
 - **外部憑證庫（`modules/externalcred`，遷移 `4980002`）**：純標準庫支援無 `id_token` 的 S256 PKCE OAuth2 與機器憑證，搭配 `keyring.PurposeExternalCred`、`singleflight` + `platform/lock` 刷新與 `RevokeAccountTokensHook()`。
 - **CEL 決策橋接（`modules/decisions/policy`）**：單向橋接 `modules/decisions` 至 `policy.BatchRuleEvaluator`，支援 `RestrictOnly: true`，且 `Undetermined` 一律 fail-closed 回傳錯誤。
+
+動態授權時，系統與租戶對目標權限或父權限的明確拒絕會阻止放行，也會反映在有效權限清單。共用授權器的外部 provider 只對自己的 kind 提供角色與決策。寫入准入只可複用同一請求內直接取得且仍在新鮮度視窗內的快照，L2 命中無法延長視窗。
+
+`CustomAuthorizeEscapeHatch` 需要非空白理由和有效的 `RestrictionChecker`，可由 `Restrictions` 提供或由 `Permissions` 實作。匿名回呼也須通過檢查。快照明確拒絕時不會呼叫回呼。
+
+`StartOAuth2` 將 PKCE verifier 留在伺服器端。`CompleteOAuth2` 在兌碼前一次性取用，兌碼失敗須重新開始。預設每個 Service 最多保留 4096 筆待完成授權，重啟後失效。多副本須共用 `StateSigningKey` 和可原子取用的 `Config.StateStore`。兌碼、刷新和交換機器憑證須在 UOW 外進行，唯讀 UOW 也會在送出請求前遭拒。憑證存取限於已綁定的租戶，已結束的 UOW 不會退回獨立 SQL 交易。
 
 ## 下一步
 

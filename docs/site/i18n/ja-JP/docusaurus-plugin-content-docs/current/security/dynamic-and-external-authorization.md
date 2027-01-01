@@ -58,7 +58,7 @@ func wireExternalScope(
 		Permissions: ga,
 		Clock:       clk,
 		FetchAuthority: func(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
-			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.repo.writer"}}, nil
 		},
 	})
 	if err != nil {
@@ -76,6 +76,12 @@ func wireExternalScope(
 - **非ブロック診断**：`pangolin check` および `pangolin doctor` は `archguard.CheckAuthzDesign` を実行し、`[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]` を出力しても既定の終了コードは `0` のままです（`pangolin.json` の `"strictAuthzDesign": true` で厳格化可能）。
 - **外部資格情報ストア（`modules/externalcred`、`4980002`）**：純標準ライブラリの S256 PKCE OAuth2（`id_token` 不要）とマシントークン管理。`keyring.PurposeExternalCred`、`singleflight` + `platform/lock` リフレッシュ、`RevokeAccountTokensHook()` を提供します。
 - **CEL 決定ブリッジ（`modules/decisions/policy`）**：`policy.BatchRuleEvaluator` への一方向ブリッジ。`RestrictOnly: true` と `Undetermined` の fail-closed を強制します。
+
+動的認可では、対象権限や親権限に対するシステムまたはテナントの明示的な拒否を優先し、有効な権限一覧にも反映します。共有認可器の外部プロバイダーは、自身の kind にのみロールと判定を提供します。書き込み時に再利用できるのは同じリクエストで直接取得した有効期間内のスナップショットだけです。L2 のヒットで期間は延長されません。
+
+`CustomAuthorizeEscapeHatch` には理由と有効な `RestrictionChecker` が必要です。`Restrictions` で指定するか、`Permissions` に実装してください。匿名のコールバックも検査対象です。スナップショットに明示的な拒否がある場合は呼び出しません。
+
+`StartOAuth2` は PKCE verifier をサーバーに保存し、`CompleteOAuth2` はコード交換の直前に一度だけ取り出します。交換失敗時は最初からやり直してください。既定では Service ごとに最大 4096 件の認可を保持し、再起動時に失います。複数のレプリカでは `StateSigningKey` とアトミックに取り出せる `Config.StateStore` を共有してください。コード交換、トークン更新、マシン資格情報の交換は UOW の外で行います。読み取り専用 UOW でも送信前に拒否されます。資格情報へのアクセスはバインド済みテナントに限定されます。終了した UOW が独立した SQL トランザクションに切り替わることはありません。
 
 ## 次のステップ
 

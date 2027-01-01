@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -32,9 +33,64 @@ type OAuthStatePayload struct {
 	TenantID     string             `json:"t"`
 	ConnectionID string             `json:"c"`
 	Principal    scope.PrincipalRef `json:"p"`
-	Verifier     string             `json:"v"`
-	Nonce        string             `json:"n"`
-	ExpiresUnix  int64              `json:"e"`
+	// Deprecated: verifiers live only in the server-side OAuthStateStore.
+	Verifier    string `json:"-"`
+	Nonce       string `json:"n"`
+	ExpiresUnix int64  `json:"e"`
+}
+
+// OAuthStateStore holds secret PKCE verifiers until expiry. Put must reject
+// duplicate nonces. Take must atomically consume a live nonce exactly once,
+// returning ErrOAuthState if it is missing or expired.
+type OAuthStateStore interface {
+	Put(ctx context.Context, nonce, verifier string, expiresAt time.Time) error
+	Take(ctx context.Context, nonce string) (string, error)
+}
+
+type pendingAuthorization struct {
+	verifier  string
+	expiresAt time.Time
+}
+
+type memoryOAuthStates struct {
+	mu      sync.Mutex
+	clk     clock.Clock
+	pending map[string]pendingAuthorization
+}
+
+const maxPendingAuthorizations = 4096
+
+func (m *memoryOAuthStates) Put(ctx context.Context, nonce, verifier string, expiresAt time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.clk.Now()
+	for k, entry := range m.pending {
+		if !now.Before(entry.expiresAt) {
+			delete(m.pending, k)
+		}
+	}
+	if _, exists := m.pending[nonce]; exists || len(m.pending) >= maxPendingAuthorizations || !now.Before(expiresAt) {
+		return ErrOAuthState
+	}
+	m.pending[nonce] = pendingAuthorization{verifier, expiresAt}
+	return nil
+}
+
+func (m *memoryOAuthStates) Take(ctx context.Context, nonce string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.pending[nonce]
+	delete(m.pending, nonce)
+	if !ok || !m.clk.Now().Before(entry.expiresAt) {
+		return "", ErrOAuthState
+	}
+	return entry.verifier, nil
 }
 
 func generatePKCEVerifier() (verifier, challenge string, err error) {
@@ -81,7 +137,7 @@ func VerifyOAuthState(key [32]byte, clk clock.Clock, state string) (OAuthStatePa
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return OAuthStatePayload{}, ErrOAuthState
 	}
-	if !validID(p.TenantID) || !validID(p.ConnectionID) || !validPrincipal(p.Principal) || p.Verifier == "" || p.ExpiresUnix <= 0 {
+	if !validID(p.TenantID) || !validID(p.ConnectionID) || !validPrincipal(p.Principal) || p.Nonce == "" || p.ExpiresUnix <= 0 {
 		return OAuthStatePayload{}, ErrOAuthState
 	}
 	if !clock.Effective(clk).Now().UTC().Before(time.Unix(p.ExpiresUnix, 0).UTC()) {

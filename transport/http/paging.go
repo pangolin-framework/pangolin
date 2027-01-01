@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -19,7 +20,14 @@ func ParsePageRequestRaw(r *http.Request) (paging.PageRequest, error) {
 	if r == nil || r.URL == nil {
 		return paging.PageRequest{}, nil
 	}
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return paging.PageRequest{}, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation)
+	}
+	return parsePageValues(q)
+}
+
+func parsePageValues(q url.Values) (paging.PageRequest, error) {
 	var req paging.PageRequest
 
 	if vals, ok := q["limit"]; ok {

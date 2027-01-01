@@ -232,6 +232,7 @@ func TestUC_EXT_03_EscapeHatchRequiresReasonAndEnforcesGuardrails(t *testing.T) 
 		prov, err := external.NewProvider(external.ProviderConfig{
 			Kind: "git.repo", Identity: fixedID(alice, "t1"), Clock: clk,
 			CustomAuthorizeReason: "legacy-acl-audit",
+			Restrictions:          &policy.GrantAuthorizer{Store: policy.NewMemoryGrantStore(), Registry: ciRegistry(t)},
 			CustomAuthorizeEscapeHatch: func(_ context.Context, _ external.ExternalSnapshot, perm string) error {
 				if perm == "ci.repo.read" {
 					return nil

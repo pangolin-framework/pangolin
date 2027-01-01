@@ -479,3 +479,75 @@ type fakeExchanger struct {
 func (f fakeExchanger) Exchange(context.Context, Connection, keyring.SecretBytes, scope.PrincipalRef) (ExchangedToken, error) {
 	return ExchangedToken{}, f.err
 }
+
+func TestOAuthStateAtomicConsumptionExpiryAndCapacity(t *testing.T) {
+	clk := clock.NewSentinelFake()
+	ctx := context.Background()
+	m := &memoryOAuthStates{clk: clk, pending: make(map[string]pendingAuthorization)}
+	exp := clk.Now().Add(time.Minute)
+	if err := m.Put(ctx, "nonce", "secret", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(ctx, "nonce", "wrong", exp); !errors.Is(err, ErrOAuthState) {
+		t.Fatal(err)
+	}
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			verifier, err := m.Take(ctx, "nonce")
+			if err == nil && verifier == "secret" {
+				wins.Add(1)
+			} else if !errors.Is(err, ErrOAuthState) || verifier != "" {
+				t.Error("unexpected Take result")
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("consumed %d times", wins.Load())
+	}
+	for i := range maxPendingAuthorizations {
+		m.pending[string(rune(i))] = pendingAuthorization{"secret", exp}
+	}
+	if err := m.Put(ctx, "overflow", "secret", exp); !errors.Is(err, ErrOAuthState) {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	if _, err := m.Take(ctx, "x"); !errors.Is(err, ErrOAuthState) {
+		t.Fatal(err)
+	}
+	if err := m.Put(ctx, "new", "secret", exp.Add(time.Minute)); err != nil || len(m.pending) != 1 {
+		t.Fatal("expired records not released", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := m.Put(canceled, "nonce", "secret", exp); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := m.Take(canceled, "new"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestBoundMemoryStoreRejectsForeignTenant(t *testing.T) {
+	ctx, err := scope.NewTenantResolver(func(context.Context) (scope.PrincipalRef, string, bool) {
+		return scope.PrincipalRef{Kind: "user", ID: "alice"}, "t1", true
+	}).Bind(context.Background(), scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewMemoryStore(nil)
+	if _, err := store.ListConnections(ctx, "t2"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if err := store.DeleteConnection(ctx, "t2", "git"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatal(err)
+	}
+	if _, err := store.ListConnections(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+}

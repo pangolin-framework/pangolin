@@ -339,8 +339,9 @@ var baselinePermissions = []policy.PermissionDefinition{
 }
 
 var (
-	extraPermsMu sync.Mutex
-	extraPerms   []policy.PermissionDefinition
+	extraPermsMu   sync.Mutex
+	extraPerms     []policy.PermissionDefinition
+	scopeFactories []ScopeFactory
 )
 
 // RegisterModulePermissions registers additional module PermissionDefinitions
@@ -422,6 +423,42 @@ func seedDemoTenantGrants(store *policy.MemoryGrantStore) error {
 	return nil
 }
 
+// ScopeFactory attaches a module's providers before each registry is sealed.
+type ScopeFactory func(*scope.RegistryBuilder, scope.IdentityReader, *policy.GrantAuthorizer) error
+
+// RegisterModuleScopes is called by generated modules during initialization.
+func RegisterModuleScopes(factory ScopeFactory) {
+	extraPermsMu.Lock()
+	defer extraPermsMu.Unlock()
+	scopeFactories = append(scopeFactories, factory)
+}
+
+func buildScopeRegistry(authz *policy.GrantAuthorizer, providers ...scope.ScopeProvider) (*scope.Registry, error) {
+	extraPermsMu.Lock()
+	factories := append([]ScopeFactory(nil), scopeFactories...)
+	extraPermsMu.Unlock()
+	builder, err := scope.NewRegistryBuilder(tenancy.Identity)
+	if err != nil {
+		return nil, err
+	}
+	if err := builder.Register(providers...); err != nil {
+		return nil, err
+	}
+	for _, register := range factories {
+		if err := register(builder, tenancy.Identity, authz); err != nil {
+			return nil, err
+		}
+	}
+	registry, err := builder.Build()
+	if err != nil {
+		return nil, err
+	}
+	if len(factories) != 0 {
+		authz.Ancestry = registry
+	}
+	return registry, nil
+}
+
 func newScopes(db AuthorityDB, cache kcache.Store, opts kcache.Options) (*scope.Registry, error) {
 	store, baseAuthz, err := newPolicyStore()
 	if err != nil {
@@ -446,7 +483,7 @@ func newScopes(db AuthorityDB, cache kcache.Store, opts kcache.Options) (*scope.
 	perm := func(ctx context.Context, b scope.ScopeBinding, action string) error {
 		return authz.AuthorizePrincipal(ctx, b.Ref, b.Principal, action)
 	}
-	return scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: authority, Permission: perm})
+	return buildScopeRegistry(authz, tenancy.Provider{Authority: authority, Permission: perm})
 }
 
 func baseSchemas() []distributed.Schema {

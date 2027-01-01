@@ -47,6 +47,7 @@ Use `config.NewBuilder(rules...)` when you want to **freely order multiple JSON 
 - Builder methods: `Add`, `AddSource`, `AddRules`, `Insert`, `Remove`, `Clear`, `Sources`, `SetCaseInsensitive`, `Clone`, `Build`.
 - Built-in providers: `StaticProvider`, `SourceToProvider`, `JSONBytesProvider`, `JSONFileProvider`, `EnvProvider`, `EnvSliceProvider`, `KeyPerFileProvider`, `SecretProvider`, `SecretFileProvider`.
 - Case sensitivity: case-sensitive by default (matching `NewLoader`); call `SetCaseInsensitive(true)` for ordinal case-insensitive merging and lookups (matching ASP.NET Core).
+- With `SetCaseInsensitive(true)`, `Build` returns `ErrInvalidSource` if one provider returns both `Host` and `HOST`. Across providers the later value still wins. The default is case-sensitive.
 
 Common environment orderings:
 

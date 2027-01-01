@@ -348,3 +348,76 @@ func FuzzDecodeQueryAndParsePageRequest(f *testing.F) {
 		_, _ = DecodeQuery[sampleListQuery](req)
 	})
 }
+
+func TestStrictQueryRejectsPartialParse(t *testing.T) {
+	for _, q := range []string{"limit=%zz", "limit=2&limit=%zz", "limit=1;offset=1", "unknown=%xy"} {
+		req := httptest.NewRequest("GET", "/demo?"+q, nil)
+		if _, err := ParsePageRequestRaw(req); !errors.Is(err, ErrValidation) {
+			t.Errorf("page accepted %s: %v", q, err)
+		}
+		if _, err := DecodeQuery[struct{ paging.PageRequest }](req, AllowUnknownQueryParams()); !errors.Is(err, ErrValidation) {
+			t.Errorf("query accepted %s: %v", q, err)
+		}
+	}
+}
+
+func TestSchemaErrorDoesNotPublishRoute(t *testing.T) {
+	for _, locations := range [][]VersionLocation{{VersionLocationPath}, {VersionLocationQuery}, {VersionLocationPath, VersionLocationHeader}} {
+		cfg := defaultVersionRouterConfig()
+		cfg.Locations = locations
+		cfg.PrimaryLocation = locations[0]
+		r, err := NewVersionedRouterWithConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := r.Group(APIVersion{Name: "v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(201) })
+		type recursive *recursive
+		for _, hint := range []any{make(chan int), recursive(nil)} {
+			if err := g.Handle("GET", "/demo", h, RouteMeta{ResponseBody: hint}); !errors.Is(err, ErrInvalidVersion) {
+				t.Fatalf("schema %T: %v", hint, err)
+			}
+		}
+		for _, path := range []string{g.Version().Prefix + "/demo", r.basePath("/demo") + "?" + cfg.QueryParam + "=v1"} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", path, nil)
+			req.Header.Set(cfg.HeaderName, "v1")
+			r.ServeHTTP(rec, req)
+			if rec.Code == 201 || len(r.Routes("v1")) != 0 {
+				t.Errorf("registered rejected route %s", path)
+			}
+		}
+		if err := g.Handle("GET", "/demo", h); err != nil {
+			t.Errorf("retry failed: %v", err)
+		}
+	}
+}
+
+func TestOpenAPIByteResponseMatchesWire(t *testing.T) {
+	r := NewVersionedRouter()
+	g, err := r.Group(APIVersion{Name: "v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := []byte{1, 2, 3}
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := json.NewEncoder(w).Encode(sample); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := g.Handle("GET", "/binary", h, RouteMeta{ResponseBody: sample}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", g.Version().Prefix+"/binary", nil))
+	doc, err := json.Marshal(r.OpenAPIDocuments(OpenAPIInfo{})["v1"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(w.Body.String()) != `"AQID"` || !strings.Contains(string(doc), `"contentEncoding":"base64"`) || strings.Contains(string(doc), `"type":"array"`) {
+		t.Errorf("wire=%s schema=%s", w.Body.String(), doc)
+	}
+}

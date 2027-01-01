@@ -1210,6 +1210,15 @@ func hasLayerExplicitDeny(rules Rules, providers ...ProviderKind) bool {
 	return false
 }
 
+// Dynamic authorization treats explicit system and tenant denials as hard
+// restrictions, including on permission ancestors. Keep static precedence intact.
+func (a *GrantAuthorizer) allowed(rules Rules) bool {
+	if (len(a.RoleResolvers) > 0 || len(a.RuleEvaluators) > 0) && hasLayerExplicitDeny(rules, ProviderSystem, ProviderTenant) {
+		return false
+	}
+	return Allowed(rules)
+}
+
 func (a *GrantAuthorizer) snapshotWithPermissionAncestors(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (permRules Rules, ancDenied bool, anyAncDenied bool, err error) {
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
@@ -1219,7 +1228,7 @@ func (a *GrantAuthorizer) snapshotWithPermissionAncestors(ctx context.Context, t
 			}
 			if RulesExplicitlyDenied(ar) {
 				anyAncDenied = true
-				if !Allowed(ar) {
+				if !a.allowed(ar) {
 					ancDenied = true
 				}
 			}
@@ -1250,7 +1259,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	}
 	// Hard boundaries (always evaluated before positive grants in every mode):
 	// 1. Target scope explicit deny (un-overridden) on permission or permission ancestors.
-	if targetAncDenied || (RulesExplicitlyDenied(targetRules) && !Allowed(targetRules)) {
+	if targetAncDenied || (RulesExplicitlyDenied(targetRules) && !a.allowed(targetRules)) {
 		return false, nil
 	}
 	// 2. System/Tenant layer explicit deny at target.
@@ -1304,13 +1313,13 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 			allAncDeny: allAncDeny,
 		}
 		// Hard boundaries: HardRestriction ancestor deny, or ProviderSystem/ProviderTenant deny.
-		if anc.HardRestriction && (allAncDeny || (RulesExplicitlyDenied(allRules) && !Allowed(allRules))) {
+		if anc.HardRestriction && (allAncDeny || (RulesExplicitlyDenied(allRules) && !a.allowed(allRules))) {
 			return false, nil
 		}
 		if hasLayerExplicitDeny(allRules, ProviderSystem, ProviderTenant) {
 			return false, nil
 		}
-		if anc.Ref.Kind == "tenant" && (allAncDeny || (RulesExplicitlyDenied(allRules) && !Allowed(allRules))) {
+		if anc.Ref.Kind == "tenant" && (allAncDeny || (RulesExplicitlyDenied(allRules) && !a.allowed(allRules))) {
 			return false, nil
 		}
 		evals[i] = ev
@@ -1336,7 +1345,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	}
 
 	if conflictMode == scope.ParallelPrecedenceOverride {
-		if Allowed(targetRules) {
+		if a.allowed(targetRules) {
 			return true, nil
 		}
 		for i := range evals {
@@ -1346,8 +1355,8 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 					return false, err
 				}
 			}
-			deniedHere := ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !Allowed(ev.allRules))
-			if ev.node.PositiveReachable && !deniedHere && !ev.posAncDeny && Allowed(ev.posRules) {
+			deniedHere := ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !a.allowed(ev.allRules))
+			if ev.node.PositiveReachable && !deniedHere && !ev.posAncDeny && a.allowed(ev.posRules) {
 				return true, nil
 			}
 			if deniedHere {
@@ -1360,11 +1369,11 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	// Default: ParallelDenyWins (fail-closed intersection).
 	for i := range evals {
 		ev := &evals[i]
-		if ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !Allowed(ev.allRules)) {
+		if ev.allAncDeny || (RulesExplicitlyDenied(ev.allRules) && !a.allowed(ev.allRules)) {
 			return false, nil
 		}
 	}
-	if Allowed(targetRules) {
+	if a.allowed(targetRules) {
 		return true, nil
 	}
 	for i := range evals {
@@ -1375,7 +1384,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 		if err := loadPositive(ev); err != nil {
 			return false, err
 		}
-		if !ev.posAncDeny && Allowed(ev.posRules) {
+		if !ev.posAncDeny && a.allowed(ev.posRules) {
 			return true, nil
 		}
 	}
@@ -1406,7 +1415,7 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 			if err != nil {
 				return err
 			}
-			if RulesExplicitlyDenied(ancRules) && !Allowed(ancRules) {
+			if RulesExplicitlyDenied(ancRules) && !a.allowed(ancRules) {
 				return scope.ErrDenied
 			}
 			dynAnc, err := a.evalDynamicRules(ctx, target, principal, anc, nil)
@@ -1429,7 +1438,7 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 	if dynDec == Deny {
 		return scope.ErrDenied
 	}
-	if Allowed(rules) {
+	if a.allowed(rules) {
 		return nil
 	}
 	if dynDec == Allow && !RulesExplicitlyDenied(rules) {
@@ -1573,7 +1582,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 			deniedAncestors[d.Code] = true
 			continue
 		}
-		isAllowed := Allowed(rules)
+		isAllowed := a.allowed(rules)
 		if RulesExplicitlyDenied(rules) && !isAllowed {
 			deniedAncestors[d.Code] = true
 		}

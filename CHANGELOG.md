@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - 0.12.0-dev
 
+### Fixed
+
+- Enforce system and tenant denials in dynamic grants and require restriction checks for custom authorization. External providers abstain on unrelated kinds. Only live fetches populate the admission memo.
+- Keep PKCE verifiers server-side and consume each nonce once. Share `Config.StateStore` and `StateSigningKey` across replicas. Restart pending flows on upgrade. Reject token exchanges in UOWs, cross-tenant credential access, and SQL fallback from closed units.
+- Reject ambiguous keys within one case-insensitive source and malformed queries. Validate schemas before publishing routes, reject recursive containers and describe byte slices as base64 strings.
+- Register external scope providers, parent edges and kind-specific permissions in both generated foundation profiles.
+
 ### Added
 
 - **Decisions, Rules, WebAuthn/Passkeys, SCIM 2.0 & Conditional Workflows** (additive migrations `4970001_decisions.sql` through `4970006_identity_session_webauthn.sql`, PostgreSQL / MySQL / SQLite):

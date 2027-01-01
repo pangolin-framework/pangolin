@@ -34,7 +34,8 @@ const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
      1. External role mapping (Git/K8s/IAM) -> «security/scope/external» + «policy.RoleResolver» + «RoleTemplateStore» -> «*policy.GrantAuthorizer» (scaffold: «pangolin module add <name> --preset scope --kind <kind> --parent tenant --authority external»).
      2. Attribute/time/decision-table rules -> «policy.RuleEvaluator» / «BatchRuleEvaluator» or «modules/decisions/policy» (CEL/DMN, «Undetermined» fails closed).
      3. Single-row ownership/state -> «policy.ResourcePolicy» inside UOW (no remote HTTP inside write tx).
-     4. Last resort only -> «external.ProviderConfig.CustomAuthorizeEscapeHatch» (requires non-empty «CustomAuthorizeReason», emits startup warning, still enforces «identity.CheckDelegation» and «Restrictions»).
+     4. Last resort only -> «external.ProviderConfig.CustomAuthorizeEscapeHatch» (requires non-empty «CustomAuthorizeReason» and a non-nil «policy.RestrictionChecker», emits startup warning, still enforces «identity.CheckDelegation» and «Restrictions»).
+   - The external scope preset registers its kind, parent and permissions with foundation. Implement «FetchAuthority» and seed role templates and grants per tenant. Keep OAuth2 exchange and refresh outside UOWs. Replicas must share «StateSigningKey» and an atomic «StateStore».
    - Minimal external-authority wiring (< 30 lines):
      «««go
      ga := &policy.GrantAuthorizer{Store: store, Registry: polReg}
@@ -43,7 +44,7 @@ const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
          Parents: []scope.ParentEdge{{ParentKind: "tenant", Mode: scope.GovernanceOnly}},
          Identity: idFn, Permissions: ga, Clock: clk,
          FetchAuthority: func(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
-             return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+             return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.repo.writer"}}, nil
          },
      })
      ga.RoleResolvers = []policy.RoleResolver{prov}

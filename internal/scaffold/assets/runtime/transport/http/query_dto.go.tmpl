@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -308,7 +309,10 @@ func DecodeQuery[Req any](r *http.Request, opts ...QueryDecodeOption) (Req, erro
 	if r == nil || r.URL == nil {
 		return out, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation)
 	}
-	qValues := r.URL.Query()
+	qValues, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return out, NewProblemError(http.StatusBadRequest, "MALFORMED_REQUEST", ErrValidation)
+	}
 	if !cfg.allowUnknown {
 		for key := range qValues {
 			if _, ok := spec.knownQuery[key]; ok {
@@ -326,7 +330,7 @@ func DecodeQuery[Req any](r *http.Request, opts ...QueryDecodeOption) (Req, erro
 		fv := rv.FieldByIndex(f.index)
 		switch f.kind {
 		case pageRequestField:
-			pr, err := ParsePageRequestRaw(r)
+			pr, err := parsePageValues(qValues)
 			if err != nil {
 				return out, err
 			}

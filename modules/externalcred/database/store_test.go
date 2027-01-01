@@ -3,8 +3,12 @@ package database_test
 import (
 	"context"
 	"errors"
+	"github.com/pangolin-framework/pangolin/security/keyring"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +181,93 @@ func TestSQLiteExternalCredStoreAndUOW(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UOW store ops failed: %v", err)
 	}
+	t.Run("UOWBoundaries", func(t *testing.T) {
+		foreign := conn
+		foreign.TenantID = "t2"
+		if _, err := store.CreateConnection(ctx, foreign); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.GetConnection(tctx, "t2", "gitea"); !errors.Is(err, scope.ErrDenied) {
+			t.Errorf("bound cross-tenant read: %v", err)
+		}
+		var ended context.Context
+		if err := mgr.Within(tctx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+			ended = context.WithoutCancel(tx)
+			if _, err := store.GetConnection(tx, "t2", "gitea"); !errors.Is(err, scope.ErrDenied) {
+				t.Errorf("cross-tenant read: %v", err)
+			}
+			if err := store.DeleteConnection(tx, "t2", "gitea"); !errors.Is(err, scope.ErrDenied) {
+				t.Errorf("cross-tenant delete: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.GetConnection(ctx, "t2", "gitea"); err != nil {
+			t.Fatal(err)
+		}
+		late := conn
+		late.ConnectionID = "late"
+		if _, err := store.CreateConnection(ended, late); !errors.Is(err, uow.ErrClosed) {
+			t.Errorf("expired UOW write: %v", err)
+		}
+		if _, err := store.GetConnection(ctx, "t1", "late"); !errors.Is(err, externalcred.ErrNotFound) {
+			t.Errorf("unexpected commit: %v", err)
+		}
+	})
+	t.Run("ReadOnlyCannotRotate", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"new","refresh_token":"next","expires_in":3600}`))
+		}))
+		defer srv.Close()
+		ks, err := keyring.NewMemoryStore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ring, err := keyring.NewManager(ks, keyring.WithClock(clk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc, err := keyring.NewAESGCMEncryptor(ring, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc, err := externalcred.NewService(externalcred.Config{Store: store, Clock: clk, Encryptor: enc, HTTPClientFactory: func(bool, string) (*http.Client, error) { return srv.Client(), nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = svc.CreateConnection(ctx, externalcred.ConnectionInput{TenantID: "t1", ConnectionID: "git", Name: "git", AuthType: externalcred.AuthTypeOAuth2PKCE, AuthorizeURL: srv.URL + "/authorize", TokenURL: srv.URL + "/token", APIBaseURL: srv.URL, AllowPrivateNet: true, ClientID: "demo", Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, err := svc.StartOAuth2(ctx, "t1", "git", alice, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		expiry := clk.Now().Add(time.Second)
+		original, err := svc.BindToken(ctx, externalcred.BindTokenInput{TenantID: "t1", ConnectionID: "git", Principal: alice, AccessToken: keyring.NewSecretBytes([]byte("old")), RefreshToken: keyring.NewSecretBytes([]byte("prev")), ExpiresAt: &expiry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fn := range []func(context.Context) error{
+			func(tx context.Context) error { _, e := svc.AcquireAccessToken(tx, "t1", "git", alice); return e },
+			func(tx context.Context) error { _, e := svc.CompleteOAuth2(tx, start.State, "code"); return e },
+		} {
+			if err := mgr.Within(tctx, uow.Options{Mode: uow.ReadOnly}, fn); !errors.Is(err, externalcred.ErrRefreshFail) {
+				t.Errorf("read-only exchange: %v", err)
+			}
+		}
+		got, err := store.GetPrincipalToken(ctx, "t1", "git", alice)
+		if err != nil || calls.Load() != 0 || got.Version != original.Version {
+			t.Fatalf("calls=%d version=%d err=%v", calls.Load(), got.Version, err)
+		}
+		if _, err := svc.CompleteOAuth2(ctx, start.State, "code"); err != nil {
+			t.Fatal(err)
+		}
+	})
 	// Delete a fresh connection with no tokens.
 	conn2 := conn
 	conn2.ConnectionID = "temp"

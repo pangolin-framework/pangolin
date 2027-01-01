@@ -58,7 +58,7 @@ func wireExternalScope(
 		Permissions: ga,
 		Clock:       clk,
 		FetchAuthority: func(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
-			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.repo.writer"}}, nil
 		},
 	})
 	if err != nil {
@@ -76,6 +76,12 @@ func wireExternalScope(
 - **Non-blocking advisory**: `pangolin check` and `pangolin doctor` run `archguard.CheckAuthzDesign` and emit `[ADVISORY][AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY]` while keeping exit code `0` by default (opt-in `"strictAuthzDesign": true` in `pangolin.json`).
 - **External credential vault (`modules/externalcred`, migration `4980002`)**: Pure-stdlib S256 PKCE OAuth2 (no `id_token` required) and machine tokens encrypted under `keyring.PurposeExternalCred` with `singleflight` + `platform/lock` refresh and `RevokeAccountTokensHook()`.
 - **CEL policy bridge (`modules/decisions/policy`)**: One-way bridge to `policy.BatchRuleEvaluator` supporting `RestrictOnly: true`; `Undetermined` always fails closed.
+
+Explicit system and tenant denials on a permission or its parent block dynamic authorization and remove the permission from effective lists. Each external provider contributes roles and decisions only for its own kind. Write admission may reuse a recent direct fetch from the same request. An L2 hit cannot extend that window.
+
+`CustomAuthorizeEscapeHatch` requires a reason and a valid `RestrictionChecker` supplied through `Restrictions` or implemented by `Permissions`. The check also applies to anonymous callbacks. A snapshot denial blocks the callback.
+
+`StartOAuth2` keeps the PKCE verifier on the server. `CompleteOAuth2` consumes it once before exchange. Start again if exchange fails. Each Service holds up to 4096 pending flows by default and loses them on restart. Replicas must share `StateSigningKey` and a `Config.StateStore` with atomic consumption. Exchange codes, refresh tokens and exchange machine credentials outside any UOW. Even read-only units reject these operations before network I/O. A bound tenant limits credential access. A closed UOW cannot fall back to a standalone SQL transaction.
 
 ## Next Steps
 

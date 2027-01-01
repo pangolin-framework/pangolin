@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -49,6 +50,17 @@ var (
 	_ policy.BatchRuleEvaluator    = (*Provider)(nil)
 )
 
+func missingRestrictions(checker policy.RestrictionChecker) bool {
+	v := reflect.ValueOf(checker)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
+		return v.IsNil()
+	}
+	return false
+}
+
 // NewProvider validates cfg and constructs a Mode C external-authority Provider.
 func NewProvider(cfg ProviderConfig) (*Provider, error) {
 	kind := strings.TrimSpace(cfg.Kind)
@@ -67,7 +79,16 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 	if cfg.CustomAuthorizeEscapeHatch == nil && strings.TrimSpace(cfg.CustomAuthorizeReason) != "" {
 		return nil, fmt.Errorf("%w: CustomAuthorizeReason set without CustomAuthorizeEscapeHatch", scope.ErrInvalid)
 	}
+	restrictions := cfg.Restrictions
+	if restrictions == nil && cfg.Permissions != nil {
+		if rc, ok := cfg.Permissions.(policy.RestrictionChecker); ok {
+			restrictions = rc
+		}
+	}
 	if cfg.CustomAuthorizeEscapeHatch != nil {
+		if missingRestrictions(restrictions) {
+			return nil, fmt.Errorf("%w: CustomAuthorizeEscapeHatch requires a RestrictionChecker", scope.ErrInvalid)
+		}
 		slog.Warn("external scope provider using CustomAuthorizeEscapeHatch",
 			"scope_kind", kind,
 			"reason", strings.TrimSpace(cfg.CustomAuthorizeReason),
@@ -93,12 +114,6 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 		}
 	}
 	cfg.Parents = slices.Clone(cfg.Parents)
-	restrictions := cfg.Restrictions
-	if restrictions == nil && cfg.Permissions != nil {
-		if rc, ok := cfg.Permissions.(policy.RestrictionChecker); ok {
-			restrictions = rc
-		}
-	}
 	return &Provider{
 		cfg:                  cfg,
 		dialect:              cfg.Dialect.Effective(),
@@ -266,7 +281,7 @@ func (p *Provider) acquireSnapshot(ctx context.Context, ref scope.ScopeRef, prin
 			if raw, hit, gerr := p.cache.Get(ctx, l2Key); gerr == nil && hit {
 				var cached signedSnapshot
 				if json.Unmarshal(raw, &cached) == nil && cached.Ref == ref && cached.Principal == principal && cached.Anon == anon && p.clk.Now().UTC().Before(cached.expiresAt()) {
-					p.storeL1(ctx, cached)
+					// Only live fetches may populate the request memo used by admission.
 					return cached, nil
 				}
 			}
@@ -413,6 +428,10 @@ func (p *Provider) Parents(ctx context.Context, b scope.ScopeBinding) ([]scope.P
 }
 
 func (p *Provider) snapshotForEval(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) (signedSnapshot, error) {
+	// A shared authorizer invokes every dynamic provider for every kind.
+	if ctx != nil && scope.Validate(target) == nil && target.Kind != p.cfg.Kind {
+		return signedSnapshot{}, nil
+	}
 	if err := p.checkCallerTenant(ctx, principal, target, false); err != nil {
 		return signedSnapshot{}, err
 	}
@@ -470,6 +489,9 @@ func (p *Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permissi
 	if err != nil {
 		return err
 	}
+	if snap.Decisions[permission] == policy.Deny {
+		return scope.ErrDenied
+	}
 	if snap.Anon {
 		allowFn := p.cfg.AllowAnonymousPerm
 		if allowFn == nil {
@@ -478,22 +500,16 @@ func (p *Provider) Authorize(ctx context.Context, b scope.ScopeBinding, permissi
 		if !allowFn(permission) {
 			return scope.ErrDenied
 		}
-		if snap.Decisions != nil && snap.Decisions[permission] == policy.Deny {
-			return scope.ErrDenied
+		if p.cfg.CustomAuthorizeEscapeHatch == nil {
+			return nil
 		}
-		if p.cfg.CustomAuthorizeEscapeHatch != nil {
-			return p.cfg.CustomAuthorizeEscapeHatch(ctx, snap.toExternal(), permission)
-		}
-		return nil
 	}
 	if err := identity.CheckDelegation(ctx, permission); err != nil {
 		return err
 	}
 	if p.cfg.CustomAuthorizeEscapeHatch != nil {
-		if p.restrictions != nil {
-			if err := p.restrictions.CheckRestrictions(ctx, snap.Ref, snap.Principal, permission); err != nil {
-				return err
-			}
+		if err := p.restrictions.CheckRestrictions(ctx, snap.Ref, snap.Principal, permission); err != nil {
+			return err
 		}
 		return p.cfg.CustomAuthorizeEscapeHatch(ctx, snap.toExternal(), permission)
 	}

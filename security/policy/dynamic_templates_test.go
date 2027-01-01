@@ -781,3 +781,48 @@ func BenchmarkGrantAuthorizerWithTemplatesAndDynamic(b *testing.B) {
 		}
 	}
 }
+
+func TestDynamicTemplateCannotOverrideHardDeny(t *testing.T) {
+	ref := scope.ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "r1"}
+	pr := scope.PrincipalRef{Kind: "user", ID: "alice"}
+	ctx := bindTestScope(t, pr, ref)
+	reg, err := policy.NewRegistry(policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
+		b.Add(policy.PermissionDefinition{Code: "repo.read", Group: "repo"})
+		b.Add(policy.PermissionDefinition{Code: "repo.edit", Group: "repo", Parent: "repo.read"})
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, deny := range []policy.Grant{
+		{Provider: policy.ProviderSystem, ProviderKey: "system", Permission: "repo.read", Decision: policy.Deny},
+		{Scope: ref, Provider: policy.ProviderTenant, ProviderKey: "t1", Permission: "repo.read", Decision: policy.Deny},
+	} {
+		store := policy.NewMemoryGrantStore()
+		if _, err := store.CreateRoleTemplate(ctx, policy.RoleTemplate{TenantID: "t1", TargetScopeKind: ref.Kind, ID: "editor", Name: "editor"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, perm := range []string{"repo.read", "repo.edit"} {
+			if err := store.SetTemplateGrant(ctx, policy.RoleTemplateGrant{TenantID: "t1", TargetScopeKind: ref.Kind, RoleID: "editor", Permission: perm, Decision: policy.Allow}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := &policy.GrantAuthorizer{Store: store, Registry: reg, RoleResolvers: []policy.RoleResolver{policy.RoleResolverFunc(func(context.Context, scope.ScopeRef, scope.PrincipalRef) ([]string, error) {
+			return []string{"editor"}, nil
+		})}}
+		if err := a.Authorize(ctx, "repo.edit"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetGrant(ctx, deny); err != nil {
+			t.Fatal(err)
+		}
+		for _, perm := range []string{"repo.read", "repo.edit"} {
+			if err := a.AuthorizePrincipal(ctx, ref, pr, perm); !errors.Is(err, scope.ErrDenied) {
+				t.Errorf("%s deny overridden for %s: %v", deny.Provider, perm, err)
+			}
+		}
+		if got, err := a.EffectivePermissions(ctx); err != nil || len(got) != 0 {
+			t.Errorf("effective %v, %v", got, err)
+		}
+	}
+}

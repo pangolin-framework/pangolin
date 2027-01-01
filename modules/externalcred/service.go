@@ -39,6 +39,9 @@ type Config struct {
 	LockTTL           time.Duration
 	StateSigningKey   [32]byte
 	StateTTL          time.Duration
+	// StateStore must be shared together with StateSigningKey across replicas.
+	// The default stores up to 4096 pending authorizations per Service.
+	StateStore OAuthStateStore
 }
 
 // ConnectionInput describes connection creation/update parameters carrying
@@ -118,6 +121,9 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	if cfg.StateTTL <= 0 {
 		cfg.StateTTL = DefaultStateTTL
+	}
+	if cfg.StateStore == nil {
+		cfg.StateStore = &memoryOAuthStates{clk: clk, pending: make(map[string]pendingAuthorization)}
 	}
 	if cfg.HTTPClientFactory == nil {
 		cfg.HTTPClientFactory = defaultHTTPClient
@@ -296,12 +302,12 @@ func (s *Service) StartOAuth2(ctx context.Context, tenantID, connectionID string
 		return OAuthStartResult{}, err
 	}
 	exp := s.clk.Now().UTC().Add(s.cfg.StateTTL)
+	nonce := base64.RawURLEncoding.EncodeToString(nonceRaw[:])
 	state, err := signOAuthState(s.stateKey, OAuthStatePayload{
 		TenantID:     tenantID,
 		ConnectionID: connectionID,
 		Principal:    principal,
-		Verifier:     verifier,
-		Nonce:        base64.RawURLEncoding.EncodeToString(nonceRaw[:]),
+		Nonce:        nonce,
 		ExpiresUnix:  exp.Unix(),
 	})
 	if err != nil {
@@ -314,6 +320,9 @@ func (s *Service) StartOAuth2(ctx context.Context, tenantID, connectionID string
 	if err != nil {
 		return OAuthStartResult{}, err
 	}
+	if err := s.cfg.StateStore.Put(ctx, nonce, verifier, exp); err != nil {
+		return OAuthStartResult{}, errors.Join(ErrOAuthState, err)
+	}
 	return OAuthStartResult{AuthorizeURL: authURL, State: state, ExpiresAt: exp}, nil
 }
 
@@ -323,8 +332,8 @@ func (s *Service) CompleteOAuth2(ctx context.Context, state, code string) (Princ
 	if ctx == nil || strings.TrimSpace(code) == "" {
 		return PrincipalToken{}, ErrInvalid
 	}
-	if uow.InWriteTransaction(ctx) {
-		return PrincipalToken{}, fmt.Errorf("%w: refusing OAuth2 token exchange inside active write transaction", ErrRefreshFail)
+	if !errors.Is(uow.Check(ctx, false), uow.ErrRequired) {
+		return PrincipalToken{}, fmt.Errorf("%w: refusing OAuth2 token exchange inside a unit of work", ErrRefreshFail)
 	}
 	payload, err := VerifyOAuthState(s.stateKey, s.clk, state)
 	if err != nil {
@@ -343,11 +352,15 @@ func (s *Service) CompleteOAuth2(ctx context.Context, state, code string) (Princ
 	}
 	defer clientSecret.Zero()
 
+	verifier, err := s.cfg.StateStore.Take(ctx, payload.Nonce)
+	if err != nil || verifier == "" {
+		return PrincipalToken{}, errors.Join(ErrOAuthState, err)
+	}
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
 	form.Set("client_id", conn.ClientID)
-	form.Set("code_verifier", payload.Verifier)
+	form.Set("code_verifier", verifier)
 	if !clientSecret.IsEmpty() {
 		rawSecret := clientSecret.Bytes()
 		form.Set("client_secret", string(rawSecret))
@@ -446,8 +459,8 @@ func (s *Service) AcquireAccessToken(ctx context.Context, tenantID, connectionID
 		}
 		if s.cfg.TokenExchanger != nil {
 			defer secret.Zero()
-			if uow.InWriteTransaction(ctx) {
-				return AccessToken{}, fmt.Errorf("%w: refusing machine token exchange inside active write transaction", ErrRefreshFail)
+			if !errors.Is(uow.Check(ctx, false), uow.ErrRequired) {
+				return AccessToken{}, fmt.Errorf("%w: refusing machine token exchange inside a unit of work", ErrRefreshFail)
 			}
 			ex, eerr := s.cfg.TokenExchanger.Exchange(ctx, conn, secret, principal)
 			if eerr != nil {
@@ -511,8 +524,8 @@ func (s *Service) refreshSingleflight(ctx context.Context, conn Connection, prin
 	if err := ctx.Err(); err != nil {
 		return AccessToken{}, err
 	}
-	if uow.InWriteTransaction(ctx) {
-		return AccessToken{}, fmt.Errorf("%w: refusing OAuth2 refresh inside active write transaction", ErrRefreshFail)
+	if !errors.Is(uow.Check(ctx, false), uow.ErrRequired) {
+		return AccessToken{}, fmt.Errorf("%w: refusing OAuth2 refresh inside a unit of work", ErrRefreshFail)
 	}
 	key := conn.TenantID + "\x00" + conn.ConnectionID + "\x00" + principal.Kind + "\x00" + principal.ID
 	s.mu.Lock()

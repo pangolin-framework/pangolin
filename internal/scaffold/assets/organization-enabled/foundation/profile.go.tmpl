@@ -129,7 +129,7 @@ func newOrganizationRuntime(db AuthorityDB, reader organizationReader, units uow
 	perm := func(ctx context.Context, b scope.ScopeBinding, action string) error {
 		return authz.AuthorizePrincipal(ctx, b.Ref, b.Principal, action)
 	}
-	if rt.Registry, err = scope.NewRegistry(tenancy.Identity, tenancy.Provider{Authority: tenantpg.Authority{Pool: reader.pool}, Permission: perm}, provider); err != nil {
+	if rt.Registry, err = buildScopeRegistry(authz, tenancy.Provider{Authority: tenantpg.Authority{Pool: reader.pool}, Permission: perm}, provider); err != nil {
 		return nil, err
 	}
 	return rt, nil
