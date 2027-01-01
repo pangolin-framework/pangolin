@@ -91,6 +91,7 @@ module.exports = {manual: [
     {type: 'category', label: '權限與授權', link: {type: 'doc', id: 'security/authorization'}, items: [
       'security/permissions/definitions-and-grants',
       'security/permissions/storage-and-http',
+      'security/dynamic-and-external-authorization',
       'security/share-links',
     ]},
     {type: 'category', label: '多租戶與組織', items: [

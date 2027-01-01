@@ -11,6 +11,7 @@ panGOlin Framework v0.11.0 は `persistence/scopecatalog`、`security/scope/hier
 
 - **モード A（ドメイン自己管理型）**：`hierarchy.NewProvider` と `LoadNode` コールバックで独自テーブルに接続します。祖先スナップショットの HMAC 署名、親ノード状態検証、`database.Current(ctx)` の優先再利用、`Private`/`Internal`/`Public` 可視性、Project Robot の自動受け入れをエンジンが担います。**`v0.11.1`** からは UOW 外での解決時に `internal/readsnapshot` を通じて進行中の読み取り専用 `*sql.Tx`（`(*sql.DB, tenantID)` 単位）を祖先 `Parents`（`modules/organization` 含む）および `tenancy/database.Authority.Check` へ引き継ぎ、接続プール枯渇／SQLite `MaxOpen=1` デッドロックを防ぎつつ同一スナップショットで検証します。
 - **モード B（宣言型）**：`hierarchy.NewDeclarativeStore` / `hierarchy.NewDeclarativeModule`（マイグレーション `4960003_declarative_scopes.sql`、`pangolin_scopes.*` 共用）。
+- **モード C（外部権威）**：`security/scope/external`（DB トランザクション非結合・HMAC スナップショット・`RoleResolver` / `RoleTemplateStore`）を使用します。[動的・外部権限認可](dynamic-and-external-authorization.md)を参照してください。
 
 ## CLI スキャフォールド
 

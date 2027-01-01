@@ -11,6 +11,7 @@ panGOlin Framework v0.11.0 introduces `persistence/scopecatalog`, `security/scop
 
 - **Mode A (Domain-Owned)**: Use `hierarchy.NewProvider` with your domain tables and a `LoadNode` callback. The provider signs full Kahn-linearized ancestry snapshots, checks parent lifecycle state, prefers active `database.Current(ctx)` executors to avoid SQLite deadlocks, enforces `Private`/`Internal`/`Public` visibility, and supports zero-glue Project Robot admission. Starting in **`v0.11.1`**, resolving outside an active UOW propagates the active read-only `*sql.Tx` snapshot (keyed by `(*sql.DB, tenantID)`) via `internal/readsnapshot` across ancestor `Parents` (including `modules/organization`) and `tenancy/database.Authority.Check`, preventing concurrent `AuthorityDB` pool exhaustion / `MaxOpen=1` deadlocks and keeping ancestor and tenant checks on one repeatable-read snapshot.
 - **Mode B (Declarative)**: Use `hierarchy.NewDeclarativeStore` / `hierarchy.NewDeclarativeModule` backed by dialect-neutral `pangolin_scopes.*` tables (migration `4960003_declarative_scopes.sql`).
+- **Mode C (External Authority)**: Use `security/scope/external` (zero DB transaction coupling, HMAC snapshots, and `RoleResolver` / `RoleTemplateStore`); see [Dynamic & External Authorization](dynamic-and-external-authorization.md).
 
 ## CLI Scaffolding
 

@@ -317,6 +317,7 @@ Keeping those four layers closed preserves three security invariants: deny-by-de
 1. **`policy.DefinitionProvider`**: declares permission codes, groups, parent hierarchies, and `AllowedScopeKinds` at startup.
 2. **`scope.ScopeProvider` / `scope.HierarchyProvider`**: adds new isolation dimensions (such as organization, project, or environment). Every scope reuses the same fixed 4-layer grants, while cross-scope propagation is governed by `Ancestry`.
 3. **`policy.GrantStore` and `policy.Authorizer`**: swaps storage/caching backends (in-memory, 3-DB SQL, `CachedGrantStore`) or wraps authorization with narrowing decorators.
+4. **Dynamic role and rule SPI (`RoleResolver`, `RuleEvaluator` / `BatchRuleEvaluator`, `RoleTemplateStore`)**: while `ProviderKind` stays a closed 4-layer enum, dynamic roles participate in the `role` layer with `instance permission_grants > tenant role_template_grants > system role_template_grants` precedence; `RuleEvaluator` `Deny` acts as an explicit denial and dynamic `Allow` never overrides hard boundaries or local `User Deny` (see [Dynamic & External Authorization](../dynamic-and-external-authorization.md)).
 
 ### 5.3 Grant ∩ Credential Ceiling Composition Guide
 

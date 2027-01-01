@@ -172,3 +172,15 @@ Generated pricing preset skeleton
 - `module.go`（`contracts.Service` のみ Export）・`permissions.go`（`read`/`create`/`update`/`update.any`/`delete`/`delete.any` を自動登録）・`contracts/contracts.go`・`domain/<name>.go`（`Audited` + `Versioned`）を生成。
 - 方言中立 `infrastructure/repository.go`・`application/service.go`（二重権限 `ResourcePolicy`、`isAdmin` なし）・`http/routes.go` を生成。
 - `CHECK(scope_kind='tenant')` なしのマイグレーションと、`pangolintest` + 実 `idempotency.Store` による `module_test.go` を生成。
+
+---
+
+## `--preset scope --authority external`（Mode C 外部権威）
+
+Git Forge・Kubernetes・IAM などの外部権威から権限を取得する場合は `--authority external` を指定します：
+
+```bash
+pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external
+```
+
+生成モジュールは `security/scope/external`・`DefaultRoleTemplates()`・`*policy.GrantAuthorizer` を配線し（`AuthorizeFunc` やルール直書きなし）、`authority.go` の `FetchAuthority` 実装のみを残します。

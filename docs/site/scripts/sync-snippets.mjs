@@ -11,7 +11,7 @@ const snippetDirs = [
 ];
 for (const snippets of snippetDirs) {
   mkdirSync(snippets, {recursive: true});
-  for (const sample of ['hello', 'checkout', 'greeting-app', 'root-greeting', 'configuration', 'dependency-injection', 'root-lifecycle', 'lifecycle', 'event-envelope', 'transactions', 'authorization', 'observability', 'platform-services']) {
+  for (const sample of ['hello', 'checkout', 'greeting-app', 'root-greeting', 'configuration', 'dependency-injection', 'root-lifecycle', 'lifecycle', 'event-envelope', 'transactions', 'authorization', 'external-authz', 'observability', 'platform-services']) {
     copyFileSync(path.resolve(site, '../../examples/basics', sample, 'main.go'), path.join(snippets, `${sample}.go`));
   }
   const checkout = [

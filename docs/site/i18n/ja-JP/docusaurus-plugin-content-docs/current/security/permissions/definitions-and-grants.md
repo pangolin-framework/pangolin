@@ -317,6 +317,7 @@ panGOlin は「起動時の不変権限定義カタログ」「実行時の認�
 1. **`policy.DefinitionProvider`**：起動時に権限コード・グループ・親子階層・`AllowedScopeKinds` を宣言します。
 2. **`scope.ScopeProvider`／`scope.HierarchyProvider`**：新しい分離軸（組織・プロジェクト・環境など）を追加します。各 Scope 内では同じ固定 4 層 Grant を再利用し、階層間の伝播は `Ancestry` が制御します。
 3. **`policy.GrantStore` と `policy.Authorizer`**：ストレージやキャッシュ（メモリ・3DB SQL・`CachedGrantStore`）の差し替え、および絞り込み専用デコレーターによるラップを行います。
+4. **動的ロール・ルール拡張 SPI（`RoleResolver`・`RuleEvaluator`／`BatchRuleEvaluator`・`RoleTemplateStore`）**：固定 4 層 `ProviderKind` を維持したまま、動的ロールは `role` 層で `インスタンス permission_grants > テナント role_template_grants > システム role_template_grants` の優先順位で評価されます。`RuleEvaluator` の `Deny` は明示的拒否となり、動的 `Allow` がハード境界やローカル `User Deny` を上書きすることはありません（詳細は[動的・外部権限認可](../dynamic-and-external-authorization.md)を参照）。
 
 ### 5.3 Grant ∩ 資格情報シーリング：拡張ポイント早見表
 

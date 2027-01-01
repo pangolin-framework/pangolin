@@ -171,7 +171,7 @@ panGOlin-framework 是 Go 模組化應用框架，先以模組化單體交付，
 | 選配 AI Agent、工具治理、Workspace 與多組織 MCP | `internal/jsonschema`、`modules/ai`、`modules/ai/openai`、`modules/aitools`、`modules/mcp`、`modules/aiagent`、`modules/aiworkspace`、`modules/oidcserver/mcp.go` | ADR26；四層零根相依隔離（`AI_MODULE_ISOLATION`）、Operation-First HTTP 投影、單一安裝多組織 MCP、零持有 UOW 迴圈與硬上限策略解析 |
 | Use Case、Domain、HTTP 與錯誤 | `application`、`domain`、`transport/http`、`kernel/errors` | §1、§3、§4、§5.6 |
 | 工作單元、Repository、SQL、遷移 | `persistence/uow`、中立 `persistence/database`、各引擎 Adapter `persistence/{postgres,mysql,sqlite}`、`persistence/migration` | §5、§8；跨引擎補正見 ADR14 |
-| 身分、Permission、Tenant、Scope | `security/*`、`tenancy` | §7.1–§7.5、§7.7、§7.9–§7.10 |
+| 身分、Permission、Tenant、Scope | `security/*`、`tenancy`、`security/scope/external`、`modules/externalcred`、`modules/decisions/policy` | §7.1–§7.5、§7.7、§7.9–§7.10、ADR28（動態角色模板 `4980001`、外部憑證 `4980002`、非阻斷 `CheckAuthzDesign`） |
 | 帳號、登入與使用者名稱大小寫 | `modules/identity`、`modules/identity/database` | §7.4、§8.4；CaseSensitiveUsername 預設 false，離線切換與對帳見[運維手冊](docs/runbooks/operations.md) |
 | Enterprise／Organization／Membership | `modules/organization` | §7.6–§7.12 |
 | Local／Integration Event、Outbox／Inbox | `events/local`、`events/distributed`、`events/outbox`、`events/inbox` | §6 |

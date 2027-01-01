@@ -47,6 +47,16 @@ This page is the single authoritative package selection guide for engineers and 
 | Cross-service event-driven sagas | `github.com/pangolin-framework/pangolin/modules/processmanager` | Asynchronous compensation coordination |
 | Tri-state decisions, static CEL / DMN & stateful rules | `github.com/pangolin-framework/pangolin/modules/decisions` (`cel`, `ai`, `stateful`) | Pure-stdlib zero CGO; 3-DB SQL transpilation & `modules/workflow/cel` bridge |
 
+### 5. Authorization & External Dynamic Authz (4-Tier Ladder)
+
+| Scenario | Recommended Option | Notes |
+|---|---|---|
+| External system assigns roles/levels (Git / K8s / IAM) | `github.com/pangolin-framework/pangolin/security/scope/external` + `policy.RoleResolver` + `RoleTemplateStore` | Preferred path; prefetches outside UOW with HMAC snapshot and preserves `*policy.GrantAuthorizer` deny-wins (`--preset scope --authority external`) |
+| Dynamic attributes / time windows / decision tables | `policy.RuleEvaluator` / `BatchRuleEvaluator` or `github.com/pangolin-framework/pangolin/modules/decisions/policy` | CEL/DMN bridge; `Undetermined` always fails closed |
+| Single-row ownership / workflow state | `policy.ResourcePolicy` | Dual permissions `*.update` / `*.update.any`; reads UOW state only |
+| Outbound OAuth2 (no `id_token`) & machine credentials | `github.com/pangolin-framework/pangolin/modules/externalcred` | Pure-stdlib S256 PKCE, `keyring.PurposeExternalCred` & lock-serialized refresh |
+| Legacy protocol unmappable to `policy.Registry` (last resort) | `external.ProviderConfig.CustomAuthorizeEscapeHatch` | Requires `CustomAuthorizeReason`; still enforces `CheckDelegation` & `Restrictions` |
+
 ---
 
 ## Complete Nine-Domain Package Catalog
@@ -84,7 +94,9 @@ This page is the single authoritative package selection guide for engineers and 
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/pii` | Core | No | AES-256-GCM fields, HMAC blind indexes, audited unmask |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope` | Core | No | Custom/parallel DAG hierarchy SPI |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/hierarchy` | Core | Yes (`4960003`) | Declarative multi-parent/parallel scope hierarchies |
-| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | Core | Yes (`database` subpackage) | `GrantAuthorizer`, inheritance, deny-wins |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/scope/external` | Core | No (optional `RoleTemplateStore` `4980001`) | Mode C external authority, zero DB tx coupling, HMAC snapshots |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/security/policy` | Core | Yes (`database` subpackage, incl. `4980001`) | `GrantAuthorizer`, role templates, dynamic SPI, deny-wins |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | Optional | Yes (`database` subpackage, `4980002`) | S256 PKCE OAuth2 without `id_token`, machine tokens & locked refresh |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | Core | Yes (`database` subpackage) | Tenant resolution & single-tenant defaults |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | Core | No | Versioned `Envelope` |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | Core | No | In-process transactional events |
@@ -129,6 +141,7 @@ This page is the single authoritative package selection guide for engineers and 
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions` | Optional | Yes (`4970001`) | Tri-state decision core, `MinConfidence` & redacted logs |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/cel` | Optional | Yes (`4970002`) | Pure-stdlib CEL / DMN tables / DAG & SQL transpilation |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/stateful` | Optional | Yes (`4970003`) | Eight stateful temporal rule classes & 2-stage recompute |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/decisions/policy` | Bridge | No | Bridges decisions to `policy.BatchRuleEvaluator` (`RestrictOnly`) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow/cel` | Bridge | No | Dynamic workflow branch CEL bridge |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/identity/webauthn` | Optional | Yes (`4970004`) | Pure-stdlib WebAuthn / Passkeys (AAL3 MFA) |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | Optional | Yes (`4970005`) | RFC 7643/7644 provisioning (incl. `http` subpackage) |

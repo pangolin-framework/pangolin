@@ -321,6 +321,7 @@ panGOlin 將「靜態權限定義目錄」、「執行期授權規則實體」�
 1. **`policy.DefinitionProvider`**：在啟動期宣告權限碼、群組、父子階層與 `AllowedScopeKinds`。
 2. **`scope.ScopeProvider`／`scope.HierarchyProvider`**：擴充新的隔離維度（如組織、專案、環境）；每個 Scope 內都重用同一套封閉四層 `Grant`，跨層則交由 `Ancestry` 規則串接。
 3. **`policy.GrantStore` 與 `policy.Authorizer`**：抽換儲存／快取實作（記憶體、三庫 SQL、`CachedGrantStore`），或以外層裝飾器對授權結果施加額外縮限。
+4. **動態角色與規則貢獻 SPI（`RoleResolver`、`RuleEvaluator`／`BatchRuleEvaluator`、`RoleTemplateStore`）**：在不破壞封閉四層 `ProviderKind` 的前提下，動態角色仍歸屬 `role` 層並套用 `單一實例 permission_grants > 租戶 role_template_grants > 系統 role_template_grants` 覆寫順序；`RuleEvaluator` 回傳的 `Deny` 視為顯式拒絕，其 `Allow` 絕不覆寫硬邊界與本地 `User Deny`（詳見[動態與外部權限授權](../dynamic-and-external-authorization.md)）。
 
 ### 5.3 Grant ∩ 憑證縮限：擴充點與實務對照
 

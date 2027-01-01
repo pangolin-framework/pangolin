@@ -44,6 +44,7 @@ UnitOfWork / application.Runner / AuthorizedCommand
 | **本頁（總覽與授權模型）** | 可執行入門範例、`policy.Allowed` 逐層求值規則、三大安全鐵律、Use Case 雙層防護、`Runner` (`AuthzTiming`) 與 `policy.Host` | 初次導入授權、設計 Application Use Case 與入口防線時 |
 | **[權限定義、角色、四層授權與多來源同步](permissions/definitions-and-grants.md)** | `DefinitionProvider`、`Registry`、`archguard` 靜態掃描、四層 `Grant`、`GrantAuthorizer` 接入 `scope.Registry`、自訂角色生命週期與多來源 `Origin` 角色同步 | 模組宣告權限碼、組裝角色與 RBAC/ABAC、接 OIDC/SCIM 角色同步時 |
 | **[跨三庫持久化、RLS 與管理 HTTP API](permissions/storage-and-http.md)** | `security/policy/database`（PostgreSQL / MySQL 8.4 / SQLite）、4 支遷移、UOW 外短交易 `FORCE RLS`、`policy.Manager` 設定與 10 條管理端 HTTP 路由 | 將權限落地資料庫、掛載管理後台 API 與排查 HTTP 錯誤碼時 |
+| **[動態與外部權限授權（Mode C）](dynamic-and-external-authorization.md)** | 四級決策階梯、`security/scope/external`、`RoleTemplateStore`（`4980001`）、`modules/externalcred`（`4980002`）與 `modules/decisions/policy` | 即時對接 Git / K8s / IAM 外部權威或 CEL 動態規則時 |
 
 ---
 
