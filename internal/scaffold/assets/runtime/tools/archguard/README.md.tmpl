@@ -7,6 +7,9 @@ Zero-dependency Go stdlib static architectural and SQL-safety guardrail for panG
 - `LAYER_NO_EXAMPLES_IMPORT`: forbids framework production packages from importing `examples/`.
 - `LAYER_DOMAIN_PURITY`: forbids `domain` packages from importing runtime, HTTP, or database/driver packages.
 - `LAYER_APPLICATION_BOUNDARY`: forbids `application` packages from importing concrete DB drivers or transport adapters.
+- `PAGING_CONTRACT_PURITY`: restricts `application/paging` to Go stdlib only (no framework internal packages, third-party dependencies, `database/sql`, `database/sql/driver`, or `net/http`).
+- `PERSISTENCE_NO_APPLICATION_IMPORT`: forbids `persistence/*` from importing `application` or `application/paging`.
+- `AUTHZ_ENDPOINT_REQUIRES_POLICY`: enforces explicit `WithPermission`, `WithPublicEntry`, or `WithEntry` policy options on `transport/http` endpoint constructors including `CommandEndpoint`, `QueryEndpoint`, `TypedQueryEndpoint`, HTML, SSE, and stream endpoints.
 - `UOW_NO_RAW_DB_OPEN`: flags direct calls and function-value references to `database/sql.Open` / `OpenDB`, `pgx.Connect` / `ConnectConfig`, and `pgxpool.New` / `NewWithConfig` across aliased imports unless annotated with `//archguard:allow-raw-sql reason=<justification>`.
 - `UOW_NO_BYPASS`: flags `.Begin()` / `.BeginTx()` / `.Pool()` calls on resolved database handle types (`*sql.DB`, `*sql.Conn`, `*pgxpool.Pool`, `*pgxpool.Conn`, `persistence/database.SQLResource`, including handles acquired via `.Conn()` / `.Acquire()`) while avoiding false positives on unrelated domain types.
 - `DATAFILTER_SOFT_DELETE_ESCAPE`: strips SQL comments and flags raw SQL `SELECT`/`UPDATE` literals targeting declared `SoftDeleteTables` (including schema-qualified tables) when no `WHERE`/`ON` predicate references `SoftDeleteColumn` (e.g. `deleted_at IS NULL`), unless annotated with `//archguard:allow-soft-delete-escape reason=<justification>`.

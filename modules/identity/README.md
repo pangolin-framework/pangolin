@@ -28,3 +28,7 @@ If a cached account is inactive, the service reads its current state from the st
 `ActivateAccountSystem` strictly transitions `StateSuspended` to `StateActive` (idempotent on `StateActive`) and rejects `StatePending` or `StateRejected` accounts with `ErrInvalid` so approval workflows cannot be bypassed. All `OnSessionRevoked` notifications defer via `uow.AfterCommit` so rolled-back transactions never disconnect active sessions.
 
 Stores issuing WebAuthn sessions implement `SessionAuthenticationStore` for atomic method recording. Both direct passkeys and password plus WebAuthn record the method. MFA status alone never establishes WebAuthn assurance.
+
+## 分頁列表
+
+`ListAccountsPage(ctx, authz, state, paging.PageRequest)` 提供依 `created_at ASC, id ASC` 排序的有界 Offset／Keyset Cursor 帳號分頁；cursor 綁定 tenant 與 state 篩選條件。實作選配 `AccountPageStore` 介面的 Store（如 `modules/identity/database` 與 `MemoryStore`）直接於資料庫分頁，既有自訂 Store 自動 fallback 至 `ListAccounts` + `paging.SlicePage`。HTTP `/me/sessions` 亦支援統一分頁查詢參數解析。

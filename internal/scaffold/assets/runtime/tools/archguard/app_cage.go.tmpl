@@ -78,6 +78,7 @@ var forbiddenHTTPServeSymbols = map[string]bool{
 var endpointConstructors = map[string]bool{
 	"CommandEndpoint":        true,
 	"QueryEndpoint":          true,
+	"TypedQueryEndpoint":     true,
 	"HTMLCommandEndpoint":    true,
 	"HTMLQueryEndpoint":      true,
 	"SSEEndpoint":            true,

@@ -173,6 +173,31 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}))
 
 	mux.HandleFunc("GET /roles", wrap(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Has("limit") || q.Has("offset") || q.Has("cursor") {
+			req, err := transport.ParsePageRequestRaw(r)
+			if err != nil {
+				writeError(w, policy.ErrInvalid)
+				return
+			}
+			page, err := opts.Manager.ListRolesPage(r.Context(), req)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			resp := map[string]any{
+				"roles":    page.Items,
+				"total":    page.Total,
+				"limit":    page.Limit,
+				"offset":   page.Offset,
+				"has_more": page.HasMore,
+			}
+			if page.NextCursor != "" {
+				resp["next_cursor"] = page.NextCursor
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		roles, err := opts.Manager.ListRoles(r.Context())
 		if err != nil {
 			writeError(w, err)

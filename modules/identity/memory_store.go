@@ -154,6 +154,35 @@ func (m *MemoryStore) ListAccounts(_ context.Context, tenantID string, state Acc
 	return out, nil
 }
 
+func (m *MemoryStore) ListAccountsPage(ctx context.Context, q AccountPageQuery) ([]Account, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 || strings.TrimSpace(q.TenantID) == "" {
+		return nil, 0, ErrInvalid
+	}
+	all, err := m.ListAccounts(ctx, q.TenantID, q.State)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	var out []Account
+	switch {
+	case q.After != nil:
+		for _, a := range all {
+			if a.CreatedAt.After(q.After.CreatedAt) || (a.CreatedAt.Equal(q.After.CreatedAt) && a.ID > q.After.ID) {
+				out = append(out, a)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]Account(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
+}
+
+var _ AccountPageStore = (*MemoryStore)(nil)
+
 func (m *MemoryStore) UpdateAccountState(_ context.Context, tenantID, accountID string, state AccountState, expectedRev int64, now time.Time) (Account, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

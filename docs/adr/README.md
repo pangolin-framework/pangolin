@@ -43,3 +43,5 @@
 [ADR27 分散式快取統一抽象、Host 內建 DI 注入與熱路徑效能修正](ADR27-distributed-cache-injection-and-hotpath.md)
 
 [ADR28 外部與動態權限授權體系](ADR28-dynamic-external-authorization.md)
+
+[ADR29 統一分頁契約、強型別 Query DTO、OpenAPI 3.1 自動 Schema 與模組整合](ADR29-application-paging-and-dto-ergonomics.md)

@@ -49,3 +49,9 @@ Use `Like` for a bound SQL pattern. Use `MatchLiteral` for literal substring, pr
 `WhereBuilder.Not` 收到 `nil` 或空群組時會附加 `1 = 0`（fail-closed），避免省略否定條件時意外放寬為符合所有資料列。
 
 `WhereBuilder.Not` appends `1 = 0` for `nil` or empty groups so an omitted negated predicate fails closed rather than matching every row.
+
+## Keyset Pagination & Bounded Offset
+
+`WhereBuilder.KeysetAfter(terms ...KeysetBound)` renders a parenthesized lexicographic disjunction (`((c0 < $1) OR (c0 = $2 AND c1 > $3))`) so mixed-direction composite keyset pagination runs identically on PostgreSQL, MySQL, and SQLite without row-value comparisons or operator-precedence escapes. `time.Time` values are normalized via `TimestampParam`.
+
+`QuerySpec` and `EntityMeta[T]` enforce `MaxOffset` (default `DefaultMaxOffset = 10000`), reject `KeysetAfter` combined with `Offset > 0`, require `KeysetAfter` fields and directions to match the leading `Sorts` / `OrderBy` prefix and appear in `AllowedSorts`, and exclude `KeysetAfter` from `BuildCount`. `EntitySelect[T].After(bounds...)` exposes the fluent API. This package intentionally does not import `application/paging`.

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/security/identity"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -180,6 +181,44 @@ type GrantStore interface {
 	RoleHolderCounts(ctx context.Context, target scope.ScopeRef) (map[string]int, error)
 	RoleHolders(ctx context.Context, target scope.ScopeRef, roleID string) ([]scope.PrincipalRef, error)
 	ListRoleAssignments(ctx context.Context, target scope.ScopeRef) ([]RoleAssignment, error)
+}
+
+// RoleCursor identifies the last role returned in (name ASC, role_id ASC) order.
+type RoleCursor struct {
+	Name string `json:"n"`
+	ID   string `json:"i"`
+}
+
+// RolePageQuery specifies a bounded database-level page query for scope roles.
+type RolePageQuery struct {
+	Target scope.ScopeRef
+	Limit  int
+	Offset int
+	After  *RoleCursor
+}
+
+// RoleAssignmentCursor identifies the last role assignment returned in
+// (role_id ASC, principal_kind ASC, principal_id ASC, origin ASC) order.
+type RoleAssignmentCursor struct {
+	RoleID        string `json:"r"`
+	PrincipalKind string `json:"k"`
+	PrincipalID   string `json:"p"`
+	Origin        string `json:"o"`
+}
+
+// RoleAssignmentPageQuery specifies a bounded database-level page query for role assignments.
+type RoleAssignmentPageQuery struct {
+	Target scope.ScopeRef
+	Limit  int
+	Offset int
+	After  *RoleAssignmentCursor
+}
+
+// PagedGrantStore is optionally implemented by GrantStore backends that paginate
+// roles and role assignments directly in the database.
+type PagedGrantStore interface {
+	ListRolesPage(ctx context.Context, q RolePageQuery) ([]Role, int64, error)
+	ListRoleAssignmentsPage(ctx context.Context, q RoleAssignmentPageQuery) ([]RoleAssignment, int64, error)
 }
 
 type grantKey struct {
@@ -564,6 +603,33 @@ func (m *MemoryGrantStore) ListRoles(ctx context.Context, target scope.ScopeRef)
 	return out, nil
 }
 
+func (m *MemoryGrantStore) ListRolesPage(ctx context.Context, q RolePageQuery) ([]Role, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Target) != nil {
+		return nil, 0, ErrInvalid
+	}
+	all, err := m.ListRoles(ctx, q.Target)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	var out []Role
+	switch {
+	case q.After != nil:
+		for _, r := range all {
+			if r.Name > q.After.Name || (r.Name == q.After.Name && r.ID > q.After.ID) {
+				out = append(out, r)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]Role(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
+}
+
 func (m *MemoryGrantStore) AssignRole(ctx context.Context, a RoleAssignment) error {
 	if ctx == nil || scope.Validate(a.Scope) != nil || strings.TrimSpace(a.RoleID) == "" || a.Principal.ID == "" || (a.Principal.Kind != "user" && a.Principal.Kind != "service") {
 		return ErrInvalid
@@ -768,7 +834,50 @@ func (m *MemoryGrantStore) ListRoleAssignments(ctx context.Context, target scope
 	return out, nil
 }
 
-var _ GrantStore = (*MemoryGrantStore)(nil)
+func (m *MemoryGrantStore) ListRoleAssignmentsPage(ctx context.Context, q RoleAssignmentPageQuery) ([]RoleAssignment, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Target) != nil {
+		return nil, 0, ErrInvalid
+	}
+	all, err := m.ListRoleAssignments(ctx, q.Target)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	var out []RoleAssignment
+	switch {
+	case q.After != nil:
+		for _, a := range all {
+			if compareAssignmentAfter(a, *q.After) {
+				out = append(out, a)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]RoleAssignment(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
+}
+
+func compareAssignmentAfter(a RoleAssignment, after RoleAssignmentCursor) bool {
+	if a.RoleID != after.RoleID {
+		return a.RoleID > after.RoleID
+	}
+	if a.Principal.Kind != after.PrincipalKind {
+		return a.Principal.Kind > after.PrincipalKind
+	}
+	if a.Principal.ID != after.PrincipalID {
+		return a.Principal.ID > after.PrincipalID
+	}
+	return a.Origin > after.Origin
+}
+
+var (
+	_ GrantStore      = (*MemoryGrantStore)(nil)
+	_ PagedGrantStore = (*MemoryGrantStore)(nil)
+)
 
 // GrantAuthorizer evaluates permissions against a GrantStore and optional
 // PermissionDefinition Registry, honoring deny-by-default and explicit-deny
@@ -1757,6 +1866,66 @@ func (m *Manager) ListRoles(ctx context.Context) ([]Role, error) {
 	return m.store.ListRoles(ctx, b.Ref)
 }
 
+// ListRolesPage returns a bounded page of roles inside the caller's active scope
+// ordered by (name ASC, role_id ASC). Cursors are bound to the active scope.
+func (m *Manager) ListRolesPage(ctx context.Context, req paging.PageRequest) (paging.PageResult[Role], error) {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
+		return paging.PageResult[Role]{}, err
+	}
+	b, _ := scope.Current(ctx)
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[Role]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	binding := paging.NewBinding().
+		Add("module", "policy.roles").
+		Add("tenant", b.Ref.TenantID).
+		Add("scope_kind", b.Ref.Kind).
+		Add("scope_id", b.Ref.ID).
+		Digest()
+	var after *RoleCursor
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[RoleCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[Role]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if strings.TrimSpace(cur.ID) == "" || strings.TrimSpace(cur.ID) != cur.ID {
+			return paging.PageResult[Role]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		after = &cur
+	}
+	encode := func(last Role) (string, error) {
+		return paging.EncodeCursor(RoleCursor{Name: last.Name, ID: last.ID}, binding, nil)
+	}
+	if ps, ok := m.store.(PagedGrantStore); ok {
+		fetched, total, err := ps.ListRolesPage(ctx, RolePageQuery{
+			Target: b.Ref,
+			Limit:  norm.FetchLimit(),
+			Offset: norm.Offset,
+			After:  after,
+		})
+		if err != nil {
+			return paging.PageResult[Role]{}, err
+		}
+		return paging.BuildPage(fetched, total, norm, encode)
+	}
+	all, err := m.store.ListRoles(ctx, b.Ref)
+	if err != nil {
+		return paging.PageResult[Role]{}, err
+	}
+	var afterFn func(Role) bool
+	if after != nil {
+		afterFn = func(r Role) bool {
+			return r.Name > after.Name || (r.Name == after.Name && r.ID > after.ID)
+		}
+	}
+	return paging.SlicePage(all, norm, afterFn, encode)
+}
+
 // RoleHolderCounts returns the number of assigned principals per role ID in the active scope.
 func (m *Manager) RoleHolderCounts(ctx context.Context) (map[string]int, error) {
 	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
@@ -1782,6 +1951,71 @@ func (m *Manager) ListRoleAssignments(ctx context.Context) ([]RoleAssignment, er
 	}
 	b, _ := scope.Current(ctx)
 	return m.store.ListRoleAssignments(ctx, b.Ref)
+}
+
+// ListRoleAssignmentsPage returns a bounded page of role assignments inside the
+// caller's active scope ordered by (role_id, principal_kind, principal_id, origin).
+func (m *Manager) ListRoleAssignmentsPage(ctx context.Context, req paging.PageRequest) (paging.PageResult[RoleAssignment], error) {
+	if err := Require(ctx, m.authorizer, m.readPerm, nil); err != nil {
+		return paging.PageResult[RoleAssignment]{}, err
+	}
+	b, _ := scope.Current(ctx)
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[RoleAssignment]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	binding := paging.NewBinding().
+		Add("module", "policy.role_assignments").
+		Add("tenant", b.Ref.TenantID).
+		Add("scope_kind", b.Ref.Kind).
+		Add("scope_id", b.Ref.ID).
+		Digest()
+	var after *RoleAssignmentCursor
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[RoleAssignmentCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[RoleAssignment]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if cur.RoleID == "" || cur.PrincipalKind == "" || cur.PrincipalID == "" {
+			return paging.PageResult[RoleAssignment]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		after = &cur
+	}
+	encode := func(last RoleAssignment) (string, error) {
+		return paging.EncodeCursor(RoleAssignmentCursor{
+			RoleID:        last.RoleID,
+			PrincipalKind: last.Principal.Kind,
+			PrincipalID:   last.Principal.ID,
+			Origin:        last.Origin,
+		}, binding, nil)
+	}
+	if ps, ok := m.store.(PagedGrantStore); ok {
+		fetched, total, err := ps.ListRoleAssignmentsPage(ctx, RoleAssignmentPageQuery{
+			Target: b.Ref,
+			Limit:  norm.FetchLimit(),
+			Offset: norm.Offset,
+			After:  after,
+		})
+		if err != nil {
+			return paging.PageResult[RoleAssignment]{}, err
+		}
+		return paging.BuildPage(fetched, total, norm, encode)
+	}
+	all, err := m.store.ListRoleAssignments(ctx, b.Ref)
+	if err != nil {
+		return paging.PageResult[RoleAssignment]{}, err
+	}
+	var afterFn func(RoleAssignment) bool
+	if after != nil {
+		afterFn = func(a RoleAssignment) bool {
+			return compareAssignmentAfter(a, *after)
+		}
+	}
+	return paging.SlicePage(all, norm, afterFn, encode)
 }
 
 // AssignRole assigns an existing scope role to a principal.

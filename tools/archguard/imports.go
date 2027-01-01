@@ -11,6 +11,8 @@ import (
 func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath string, out *[]Violation) {
 	isDomain := relSlash == "domain" || strings.HasPrefix(relSlash, "domain/") || strings.Contains(relSlash, "/domain/")
 	isApplication := relSlash == "application" || strings.HasPrefix(relSlash, "application/") || strings.Contains(relSlash, "/application/")
+	isPaging := relSlash == "application/paging" || strings.HasPrefix(relSlash, "application/paging/")
+	isPersistence := relSlash == "persistence" || strings.HasPrefix(relSlash, "persistence/")
 	isExample := strings.HasPrefix(relSlash, "examples/")
 
 	for _, spec := range file.Imports {
@@ -50,6 +52,28 @@ func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath stri
 				Line:        line,
 				Message:     fmt.Sprintf("application package imports concrete adapter/driver %q", imp),
 				Remediation: "depend on domain/application ports and persistence/uow instead of concrete DB drivers or transport adapters",
+			})
+		}
+
+		// Rule: application/paging is a pure stdlib contract (no internal, third-party, SQL, or HTTP imports).
+		if isPaging && isForbiddenInPaging(imp, modulePath) {
+			*out = append(*out, Violation{
+				Rule:        "PAGING_CONTRACT_PURITY",
+				File:        relSlash,
+				Line:        line,
+				Message:     fmt.Sprintf("application/paging imports forbidden non-stdlib package %q", imp),
+				Remediation: "keep application/paging pure Go standard library without SQL, HTTP, or framework internal dependencies",
+			})
+		}
+
+		// Rule: persistence/* must never depend back on application or application/paging.
+		if isPersistence && isApplicationImport(imp, modulePath) {
+			*out = append(*out, Violation{
+				Rule:        "PERSISTENCE_NO_APPLICATION_IMPORT",
+				File:        relSlash,
+				Line:        line,
+				Message:     fmt.Sprintf("persistence package imports application package %q", imp),
+				Remediation: "keep persistence/database independent of application contracts; translate in repository/reader adapters",
 			})
 		}
 
@@ -345,4 +369,23 @@ func isForbiddenInApplication(imp, modulePath string) bool {
 		}
 	}
 	return false
+}
+
+func isForbiddenInPaging(imp, modulePath string) bool {
+	if imp == "database/sql" || imp == "database/sql/driver" || imp == "net/http" {
+		return true
+	}
+	if modulePath != "" && (imp == modulePath || strings.HasPrefix(imp, modulePath+"/")) {
+		return true
+	}
+	firstSeg, _, _ := strings.Cut(imp, "/")
+	return strings.Contains(firstSeg, ".")
+}
+
+func isApplicationImport(imp, modulePath string) bool {
+	if modulePath == "" {
+		return false
+	}
+	prefix := strings.TrimSuffix(modulePath, "/") + "/application"
+	return imp == prefix || strings.HasPrefix(imp, prefix+"/")
 }

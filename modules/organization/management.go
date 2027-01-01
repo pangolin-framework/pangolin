@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/modules/organization/contracts"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
@@ -720,9 +721,11 @@ func (s *Store) list(ctx context.Context, b scope.ScopeBinding, page contracts.P
 	if err = rows.Err(); err != nil {
 		return result, err
 	}
-	if len(result.Items) > limit {
-		result.Items = result.Items[:limit]
-		result.NextCursor = encodeCursor(result.Items[limit-1].Ref.ID)
+	built, err := paging.BuildPage(result.Items, 0, paging.NormalizedRequest{Limit: limit, Cursor: page.Cursor}, func(last contracts.Organization) (string, error) {
+		return encodeCursor(last.Ref.ID), nil
+	})
+	if err != nil {
+		return result, err
 	}
-	return result, nil
+	return contracts.OrganizationPage{Items: built.Items, NextCursor: built.NextCursor}, nil
 }

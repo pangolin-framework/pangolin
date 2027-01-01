@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
@@ -243,6 +244,63 @@ func (s *Store) ListVersions(ctx context.Context, owner scope.ScopeRef, objectTy
 	}
 	return out, rows.Err()
 }
+
+// ListVersionsPage pages object versions in SQL ordered by number DESC.
+func (s *Store) ListVersionsPage(ctx context.Context, q objectversioning.VersionPageQuery) ([]objectversioning.Version, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Owner) != nil ||
+		strings.TrimSpace(q.ObjectType) == "" || strings.TrimSpace(q.ObjectID) == "" {
+		return nil, 0, objectversioning.ErrInvalid
+	}
+	r, err := s.runner(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	d := s.Dialect.Effective()
+	wb := dbport.NewWhereBuilder(d, "")
+	wb.Eq("tenant_id", q.Owner.TenantID).
+		Eq("scope_kind", q.Owner.Kind).
+		Eq("scope_id", q.Owner.ID).
+		Eq("object_type", q.ObjectType).
+		Eq("object_id", q.ObjectID)
+	countWhere, countArgs, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int64
+	if err := r.queryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.versionsTable(), countWhere), countArgs...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if q.AfterNumber != nil {
+		wb.KeysetAfter(dbport.KeysetBound{Field: "number", Desc: true, Value: *q.AfterNumber})
+	}
+	whereSQL, args, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY number DESC LIMIT %s",
+		versionCols, s.versionsTable(), whereSQL, d.Placeholder(len(args)+1))
+	args = append(args, q.Limit)
+	if q.Offset > 0 {
+		query += " OFFSET " + d.Placeholder(len(args)+1)
+		args = append(args, q.Offset)
+	}
+	rows, err := r.query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]objectversioning.Version, 0, q.Limit)
+	for rows.Next() {
+		v, err := scanVersion(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, v)
+	}
+	return out, total, rows.Err()
+}
+
+var _ objectversioning.PagedStore = (*Store)(nil)
 
 func (s *Store) GetAsOf(ctx context.Context, owner scope.ScopeRef, objectType, objectID string, at time.Time) (objectversioning.Version, bool, error) {
 	r, err := s.runner(ctx)

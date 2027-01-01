@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pangolin-framework/pangolin/internal/jsonschema"
 )
 
 // ErrInvalidVersion reports a malformed, duplicate, or conflicting API version
@@ -51,6 +53,9 @@ type RouteMeta struct {
 	Tags               []string
 	SuccessStatus      int               // Optional HTTP success status code (defaults to 200 when <= 0).
 	Responses          map[string]string // Optional status code -> description overrides merged into OpenAPI responses.
+	RequestBody        any               // Optional request DTO struct/reflect.Type override for OpenAPI 3.1 requestBody schema.
+	QueryParams        any               // Optional query/path DTO struct/reflect.Type override for OpenAPI 3.1 parameters.
+	ResponseBody       any               // Optional response DTO struct/reflect.Type override for OpenAPI 3.1 success schema.
 	ExcludeFromOpenAPI bool              // When true, omits this route from OpenAPIDocuments.
 	OpenAPIPath        string            // Optional explicit OpenAPI path override to disambiguate colliding ServeMux patterns.
 	Deprecated         bool
@@ -62,11 +67,12 @@ type RouteMeta struct {
 
 // VersionedRoute is the immutable metadata record of one registered versioned route.
 type VersionedRoute struct {
-	Version  string
-	Method   string
-	Path     string
-	FullPath string
-	Meta     RouteMeta
+	Version    string
+	Method     string
+	Path       string
+	FullPath   string
+	Meta       RouteMeta
+	schemaMeta endpointSchemaMeta
 }
 
 // OpenAPIInfo supplies document-level OpenAPI metadata for OpenAPIDocuments.
@@ -629,6 +635,9 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 				doc.Paths[oaPath] = map[string]any{}
 			}
 			successCode := rt.Meta.SuccessStatus
+			if successCode <= 0 && rt.schemaMeta.successStatus > 0 {
+				successCode = rt.schemaMeta.successStatus
+			}
 			if successCode <= 0 {
 				successCode = http.StatusOK
 			}
@@ -636,8 +645,16 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 			if successDesc == "" {
 				successDesc = "Success"
 			}
+			successResp := map[string]any{"description": successDesc}
+			if rt.schemaMeta.resType != nil && successCode != http.StatusNoContent && !isEmptyStructType(rt.schemaMeta.resType) {
+				if resSchema, err := jsonschema.CompileOpenAPIType(rt.schemaMeta.resType); err == nil {
+					successResp["content"] = map[string]any{
+						"application/json": map[string]any{"schema": resSchema},
+					}
+				}
+			}
 			responses := map[string]any{
-				strconv.Itoa(successCode): map[string]any{"description": successDesc},
+				strconv.Itoa(successCode): successResp,
 				"400":                     map[string]any{"description": "Bad Request"},
 				"401":                     map[string]any{"description": "Unauthorized"},
 				"403":                     map[string]any{"description": "Forbidden"},
@@ -650,16 +667,47 @@ func (r *VersionedRouter) OpenAPIDocuments(info OpenAPIInfo) map[string]*OpenAPI
 				if strings.TrimSpace(desc) == "" {
 					desc = "Response"
 				}
-				responses[code] = map[string]any{"description": desc}
+				if existing, ok := responses[code].(map[string]any); ok {
+					existing["description"] = desc
+				} else {
+					responses[code] = map[string]any{"description": desc}
+				}
 			}
 			op := map[string]any{
 				"responses": responses,
+			}
+			if rt.schemaMeta.reqType != nil && !isEmptyStructType(rt.schemaMeta.reqType) {
+				if reqSchema, err := jsonschema.CompileOpenAPIType(rt.schemaMeta.reqType); err == nil {
+					op["requestBody"] = map[string]any{
+						"required": true,
+						"content": map[string]any{
+							"application/json": map[string]any{"schema": reqSchema},
+						},
+					}
+				}
 			}
 			paramSource := docRoutePath
 			if strings.TrimSpace(rt.Meta.OpenAPIPath) != "" {
 				paramSource = oaPath
 			}
 			params := extractPathParameters(paramSource)
+			if rt.schemaMeta.queryType != nil {
+				if dtoParams, err := buildQueryOpenAPIParams(rt.schemaMeta.queryType); err == nil {
+					seen := make(map[string]int, len(params))
+					for i, p := range params {
+						seen[fmt.Sprintf("%v:%v", p["in"], p["name"])] = i
+					}
+					for _, dp := range dtoParams {
+						k := fmt.Sprintf("%v:%v", dp["in"], dp["name"])
+						if idx, exists := seen[k]; exists {
+							params[idx] = dp
+						} else {
+							seen[k] = len(params)
+							params = append(params, dp)
+						}
+					}
+				}
+			}
 			switch r.cfg.PrimaryLocation {
 			case VersionLocationQuery:
 				params = append(params, map[string]any{
@@ -953,17 +1001,26 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 		}
 		slot.handlers[ver.Name] = wrapped
 	}
+	var sm endpointSchemaMeta
+	if !rm.ExcludeFromOpenAPI {
+		var err error
+		sm, err = resolveHandlerSchemaMeta(handler, rm)
+		if err != nil {
+			return err
+		}
+	}
 	g.router.seenRoutes[key] = true
 	if oaKey != "" {
 		g.router.seenOpenAPI[oaKey] = key
 		g.router.seenOpenAPITemplate[tplKey] = oaPath
 	}
 	g.routes = append(g.routes, VersionedRoute{
-		Version:  ver.Name,
-		Method:   m,
-		Path:     cleanPath,
-		FullPath: fullPath,
-		Meta:     rm,
+		Version:    ver.Name,
+		Method:     m,
+		Path:       cleanPath,
+		FullPath:   fullPath,
+		Meta:       rm,
+		schemaMeta: sm,
 	})
 	return nil
 }

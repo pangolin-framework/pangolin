@@ -473,6 +473,21 @@ func FuzzQuerySpecBuildAndIdentifiers(f *testing.F) {
 			if _, allowed := spec.AllowedSorts[sortField]; !allowed {
 				t.Fatalf("disallowed sort field %q accepted: %s", sortField, selSQL)
 			}
+			if offset > DefaultMaxOffset {
+				t.Fatalf("offset %d exceeding DefaultMaxOffset %d accepted: %s", offset, DefaultMaxOffset, selSQL)
+			}
+		}
+
+		// KeysetAfter invariants: mismatched sort/disallowed field/non-zero offset MUST fail closed.
+		ksSpec := spec
+		ksSpec.KeysetAfter = []KeysetBound{{Field: sortField, Desc: true, Value: "k"}}
+		if _, _, ksErr := ksSpec.BuildSelect(ctx, d); ksErr == nil {
+			if offset > 0 {
+				t.Fatalf("keyset + offset=%d accepted", offset)
+			}
+			if _, allowed := ksSpec.AllowedSorts[sortField]; !allowed {
+				t.Fatalf("disallowed keyset field %q accepted", sortField)
+			}
 		}
 
 		// BuildOptimisticUpdate invariants: owner columns and version column MUST fail closed.

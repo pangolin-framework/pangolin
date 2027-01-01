@@ -161,6 +161,63 @@ import _ "example.com/app/modules/aitools"
 	}
 }
 
+func TestArchguardEnforcesPagingAndPersistenceBoundaries(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, src string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	write("application/paging/ok.go", `package paging
+import (
+	"crypto/sha256"
+	"encoding/json"
+)
+var _ = sha256.Size
+var _ = json.Marshal
+`)
+	write("application/paging/bad.go", `package paging
+import (
+	_ "database/sql"
+	_ "database/sql/driver"
+	_ "net/http"
+	_ "example.com/app/kernel/clock"
+	_ "github.com/example/dep"
+)
+`)
+	write("persistence/database/bad.go", `package database
+import (
+	_ "example.com/app/application"
+	_ "example.com/app/application/paging"
+)
+`)
+	write("persistence/database/ok.go", `package database
+import _ "strings"
+`)
+	violations, err := archguard.Check(archguard.Config{
+		RootDir:    root,
+		ModulePath: "example.com/app",
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	counts := map[string]int{}
+	for _, v := range violations {
+		counts[v.Rule]++
+	}
+	if counts["PAGING_CONTRACT_PURITY"] != 5 {
+		t.Fatalf("expected 5 PAGING_CONTRACT_PURITY, got %+v (%+v)", counts, violations)
+	}
+	if counts["PERSISTENCE_NO_APPLICATION_IMPORT"] != 2 {
+		t.Fatalf("expected 2 PERSISTENCE_NO_APPLICATION_IMPORT, got %+v (%+v)", counts, violations)
+	}
+}
+
 func TestFrameworkRepositorySelfCheck(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

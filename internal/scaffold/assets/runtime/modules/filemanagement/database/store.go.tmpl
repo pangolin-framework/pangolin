@@ -58,9 +58,15 @@ func NewStore(db *sql.DB, dialect dbport.Dialect) (*Store, error) {
 	return &Store{DB: db, Dialect: dialect.Effective()}, nil
 }
 
-func (s *Store) entriesTbl() string { return s.Dialect.Effective().Table("pangolin_filemanagement", "entries") }
-func (s *Store) quotasTbl() string  { return s.Dialect.Effective().Table("pangolin_filemanagement", "quotas") }
-func (s *Store) resTbl() string     { return s.Dialect.Effective().Table("pangolin_filemanagement", "reservations") }
+func (s *Store) entriesTbl() string {
+	return s.Dialect.Effective().Table("pangolin_filemanagement", "entries")
+}
+func (s *Store) quotasTbl() string {
+	return s.Dialect.Effective().Table("pangolin_filemanagement", "quotas")
+}
+func (s *Store) resTbl() string {
+	return s.Dialect.Effective().Table("pangolin_filemanagement", "reservations")
+}
 
 func nullStr(v string) any {
 	if strings.TrimSpace(v) == "" {
@@ -186,6 +192,131 @@ func (s *Store) ListChildren(ctx context.Context, parentID string) ([]fm.Entry, 
 	}
 	return s.queryEntries(ctx, q, args...)
 }
+
+func (s *Store) queryCount(ctx context.Context, q string, args ...any) (int64, error) {
+	var row dbport.Row
+	if ex, eErr := dbport.Current(ctx); eErr == nil {
+		row = ex.QueryRow(ctx, q, args...)
+	} else if errors.Is(eErr, uow.ErrRequired) {
+		row = s.DB.QueryRowContext(ctx, q, args...)
+	} else {
+		return 0, eErr
+	}
+	var total int64
+	return total, row.Scan(&total)
+}
+
+// ListChildrenPage pages active directory children in SQL ordered by
+// (kind DESC, normalized_name ASC, id ASC).
+func (s *Store) ListChildrenPage(ctx context.Context, q fm.ChildrenPageQuery) ([]fm.Entry, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 {
+		return nil, 0, fm.ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, 0, scope.ErrDenied
+	}
+	d := s.Dialect.Effective()
+	wb := dbport.NewWhereBuilder(d, "")
+	wb.Eq("tenant_id", b.Ref.TenantID).
+		Eq("scope_kind", b.Ref.Kind).
+		Eq("scope_id", b.Ref.ID)
+	if q.ParentID == "" {
+		wb.IsNull("parent_id")
+	} else {
+		wb.Eq("parent_id", q.ParentID)
+	}
+	wb.IsNull("deleted_at").Eq("state", "ready")
+	countWhere, countArgs, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	total, err := s.queryCount(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s", s.entriesTbl(), countWhere), countArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	if q.After != nil {
+		wb.KeysetAfter(
+			dbport.KeysetBound{Field: "kind", Desc: true, Value: string(q.After.Kind)},
+			dbport.KeysetBound{Field: "normalized_name", Desc: false, Value: q.After.NormalizedName},
+			dbport.KeysetBound{Field: "id", Desc: false, Value: q.After.ID},
+		)
+	}
+	whereSQL, args, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	query := fmt.Sprintf(
+		"SELECT id, tenant_id, scope_kind, scope_id, kind, parent_id, name, normalized_name, storage_key, content_type, size_bytes, sha256, state, deleted_at, deleted_batch_at, created_by, version, created_at, updated_at FROM %s WHERE %s ORDER BY kind DESC, normalized_name ASC, id ASC LIMIT %s",
+		s.entriesTbl(), whereSQL, d.Placeholder(len(args)+1),
+	)
+	args = append(args, q.Limit)
+	if q.Offset > 0 {
+		query += " OFFSET " + d.Placeholder(len(args)+1)
+		args = append(args, q.Offset)
+	}
+	items, err := s.queryEntries(ctx, query, args...)
+	return items, total, err
+}
+
+// ListTrashPage pages trashed entries in SQL ordered by (deleted_batch_at DESC, id ASC).
+// When RootsOnly is true, child rows whose parent shares the exact same
+// deleted_batch_at are excluded in SQL via NOT EXISTS (portable across PG/MySQL/SQLite).
+func (s *Store) ListTrashPage(ctx context.Context, q fm.TrashPageQuery) ([]fm.Entry, int64, error) {
+	if q.Limit <= 0 || q.Offset < 0 {
+		return nil, 0, fm.ErrInvalid
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return nil, 0, scope.ErrDenied
+	}
+	d := s.Dialect.Effective()
+	tbl := s.entriesTbl()
+	wb := dbport.NewWhereBuilder(d, "e")
+	wb.Eq("tenant_id", b.Ref.TenantID).
+		Eq("scope_kind", b.Ref.Kind).
+		Eq("scope_id", b.Ref.ID).
+		IsNotNull("deleted_at").
+		IsNotNull("deleted_batch_at")
+	countWhere, countArgs, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	rootsFilter := ""
+	if q.RootsOnly {
+		rootsFilter = fmt.Sprintf(
+			" AND (e.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM %s p WHERE p.tenant_id = e.tenant_id AND p.scope_kind = e.scope_kind AND p.scope_id = e.scope_id AND p.id = e.parent_id AND p.deleted_batch_at = e.deleted_batch_at))",
+			tbl,
+		)
+	}
+	total, err := s.queryCount(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s e WHERE %s%s", tbl, countWhere, rootsFilter), countArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	if q.After != nil {
+		wb.KeysetAfter(
+			dbport.KeysetBound{Field: "deleted_batch_at", Desc: true, Value: q.After.DeletedBatchAt},
+			dbport.KeysetBound{Field: "id", Desc: false, Value: q.After.ID},
+		)
+	}
+	whereSQL, args, err := wb.Build()
+	if err != nil {
+		return nil, 0, err
+	}
+	query := fmt.Sprintf(
+		"SELECT e.id, e.tenant_id, e.scope_kind, e.scope_id, e.kind, e.parent_id, e.name, e.normalized_name, e.storage_key, e.content_type, e.size_bytes, e.sha256, e.state, e.deleted_at, e.deleted_batch_at, e.created_by, e.version, e.created_at, e.updated_at FROM %s e WHERE %s%s ORDER BY e.deleted_batch_at DESC, e.id ASC LIMIT %s",
+		tbl, whereSQL, rootsFilter, d.Placeholder(len(args)+1),
+	)
+	args = append(args, q.Limit)
+	if q.Offset > 0 {
+		query += " OFFSET " + d.Placeholder(len(args)+1)
+		args = append(args, q.Offset)
+	}
+	items, err := s.queryEntries(ctx, query, args...)
+	return items, total, err
+}
+
+var _ fm.PagedStore = (*Store)(nil)
 
 func (s *Store) FindActiveByName(ctx context.Context, parentID, normalizedName string) (fm.Entry, bool, error) {
 	b, ok := scope.Current(ctx)

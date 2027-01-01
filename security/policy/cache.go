@@ -489,9 +489,70 @@ func (c *CachedGrantStore) ListRoleAssignments(ctx context.Context, target scope
 	return c.inner.ListRoleAssignments(ctx, target)
 }
 
+func (c *CachedGrantStore) ListRolesPage(ctx context.Context, q RolePageQuery) ([]Role, int64, error) {
+	if ps, ok := c.inner.(PagedGrantStore); ok {
+		return ps.ListRolesPage(ctx, q)
+	}
+	if q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Target) != nil {
+		return nil, 0, ErrInvalid
+	}
+	all, err := c.inner.ListRoles(ctx, q.Target)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	var out []Role
+	switch {
+	case q.After != nil:
+		for _, r := range all {
+			if r.Name > q.After.Name || (r.Name == q.After.Name && r.ID > q.After.ID) {
+				out = append(out, r)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]Role(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
+}
+
+func (c *CachedGrantStore) ListRoleAssignmentsPage(ctx context.Context, q RoleAssignmentPageQuery) ([]RoleAssignment, int64, error) {
+	if ps, ok := c.inner.(PagedGrantStore); ok {
+		return ps.ListRoleAssignmentsPage(ctx, q)
+	}
+	if q.Limit <= 0 || q.Offset < 0 || scope.Validate(q.Target) != nil {
+		return nil, 0, ErrInvalid
+	}
+	all, err := c.inner.ListRoleAssignments(ctx, q.Target)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	var out []RoleAssignment
+	switch {
+	case q.After != nil:
+		for _, a := range all {
+			if compareAssignmentAfter(a, *q.After) {
+				out = append(out, a)
+				if len(out) >= q.Limit {
+					break
+				}
+			}
+		}
+	case q.Offset < len(all):
+		end := min(len(all), q.Offset+q.Limit)
+		out = append([]RoleAssignment(nil), all[q.Offset:end]...)
+	}
+	return out, total, nil
+}
+
 var (
 	_ GrantStore            = (*CachedGrantStore)(nil)
 	_ PermissionGrantLister = (*CachedGrantStore)(nil)
+	_ PagedGrantStore       = (*CachedGrantStore)(nil)
 	_ RoleTemplateStore     = (*CachedGrantStore)(nil)
 )
 

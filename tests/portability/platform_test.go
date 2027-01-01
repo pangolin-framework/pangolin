@@ -2530,6 +2530,307 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	t.Run("CachePortability", func(t *testing.T) {
 		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
 	})
+	t.Run("PagingPortability", func(t *testing.T) {
+		testPagingPortability(t, h, dialect, mgr, aliceCtx, idStore, polStore, featStore, ovStore)
+	})
+}
+
+func testPagingPortability(
+	t *testing.T,
+	h engineHarness,
+	dialect dbport.Dialect,
+	mgr uow.UnitOfWorkManager,
+	aliceCtx context.Context,
+	idStore *iddb.Store,
+	polStore *policydb.Store,
+	featStore *featdb.Store,
+	ovStore *ovdb.Store,
+) {
+	t.Helper()
+	b, ok := scope.Current(aliceCtx)
+	if !ok {
+		t.Fatalf("[%s] PagingPortability missing scope binding", h.Name)
+	}
+	now := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// 1. identity.ListAccountsPage (offset + keyset cursor + same-timestamp tie-break + state filter)
+	for _, spec := range []struct {
+		id    string
+		state modid.AccountState
+		at    time.Time
+	}{
+		{"pgport-acc-a", modid.StatePending, now},
+		{"pgport-acc-b", modid.StatePending, now},
+		{"pgport-acc-c", modid.StatePending, now.Add(time.Minute)},
+	} {
+		if err := idStore.CreateAccount(aliceCtx, modid.Account{
+			ID: spec.id, TenantID: b.Ref.TenantID, Username: spec.id, Email: spec.id + "@example.com",
+			State: spec.state, Revision: 1, CreatedAt: spec.at, UpdatedAt: spec.at,
+		}, b.Ref.TenantID); err != nil {
+			t.Fatalf("[%s] CreateAccount %s: %v", h.Name, spec.id, err)
+		}
+	}
+	var accIDs []string
+	var accAfter *modid.AccountCursor
+	var accTotal int64
+	for range 10 {
+		batch, total, err := idStore.ListAccountsPage(aliceCtx, modid.AccountPageQuery{
+			TenantID: b.Ref.TenantID, State: modid.StatePending, Limit: 2, After: accAfter,
+		})
+		if err != nil {
+			t.Fatalf("[%s] ListAccountsPage cursor: %v", h.Name, err)
+		}
+		accTotal = total
+		for _, a := range batch {
+			if slices.Contains(accIDs, a.ID) {
+				t.Fatalf("[%s] duplicate account %s across cursor pages", h.Name, a.ID)
+			}
+			accIDs = append(accIDs, a.ID)
+		}
+		if len(batch) < 2 {
+			break
+		}
+		last := batch[len(batch)-1]
+		accAfter = &modid.AccountCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+	}
+	if int64(len(accIDs)) != accTotal || accTotal < 3 {
+		t.Fatalf("[%s] ListAccountsPage traversed=%d total=%d ids=%v", h.Name, len(accIDs), accTotal, accIDs)
+	}
+	for _, want := range []string{"pgport-acc-a", "pgport-acc-b", "pgport-acc-c"} {
+		if !slices.Contains(accIDs, want) {
+			t.Fatalf("[%s] ListAccountsPage missing %s in %v", h.Name, want, accIDs)
+		}
+	}
+	accOff, _, err := idStore.ListAccountsPage(aliceCtx, modid.AccountPageQuery{
+		TenantID: b.Ref.TenantID, State: modid.StatePending, Limit: 2, Offset: 1,
+	})
+	if err != nil || len(accOff) != 2 || accOff[0].ID != accIDs[1] || accOff[1].ID != accIDs[2] {
+		t.Fatalf("[%s] ListAccountsPage offset mismatch: got=%+v want=%v err=%v", h.Name, accOff, accIDs[1:3], err)
+	}
+
+	// 2. filemanagement.ListChildrenPage + ListTrashPage (rootsOnly=true/false)
+	fmStore, err := fmdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] fmdb.NewStore: %v", h.Name, err)
+	}
+	mkDir := func(id, parent, name string) fm.Entry {
+		return fm.Entry{
+			ID: id, TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+			Kind: fm.KindDirectory, ParentID: parent, Name: name, NormalizedName: fm.NormalizeName(name),
+			State: fm.StateReady, CreatedBy: "alice", Version: 1, CreatedAt: now, UpdatedAt: now,
+		}
+	}
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(uctx context.Context) error {
+		for _, d := range []fm.Entry{
+			mkDir("pgport-dir-root", "", "pgport-root"),
+			mkDir("pgport-dir-a", "pgport-dir-root", "alpha"),
+			mkDir("pgport-dir-b", "pgport-dir-root", "beta"),
+			mkDir("pgport-dir-c", "pgport-dir-root", "gamma"),
+			mkDir("pgport-del-root", "", "pgport-trash-root"),
+			mkDir("pgport-del-child", "pgport-del-root", "pgport-trash-child"),
+		} {
+			if err := fmStore.CreateDirectory(uctx, d); err != nil {
+				return err
+			}
+		}
+		_, err := fmStore.SoftDeleteSubtree(uctx, "pgport-del-root", now.Add(2*time.Minute))
+		return err
+	}); err != nil {
+		t.Fatalf("[%s] seed filemanagement paging rows: %v", h.Name, err)
+	}
+	k1, kTot, err := fmStore.ListChildrenPage(aliceCtx, fm.ChildrenPageQuery{ParentID: "pgport-dir-root", Limit: 2})
+	if err != nil || kTot != 3 || len(k1) != 2 || k1[0].ID != "pgport-dir-a" || k1[1].ID != "pgport-dir-b" {
+		t.Fatalf("[%s] ListChildrenPage p1 = (%+v, tot=%d, %v)", h.Name, k1, kTot, err)
+	}
+	k2, _, err := fmStore.ListChildrenPage(aliceCtx, fm.ChildrenPageQuery{
+		ParentID: "pgport-dir-root", Limit: 2,
+		After: &fm.EntryCursor{Kind: k1[1].Kind, NormalizedName: k1[1].NormalizedName, ID: k1[1].ID},
+	})
+	if err != nil || len(k2) != 1 || k2[0].ID != "pgport-dir-c" {
+		t.Fatalf("[%s] ListChildrenPage p2 = (%+v, %v)", h.Name, k2, err)
+	}
+	kOff, _, err := fmStore.ListChildrenPage(aliceCtx, fm.ChildrenPageQuery{ParentID: "pgport-dir-root", Limit: 2, Offset: 1})
+	if err != nil || len(kOff) != 2 || kOff[0].ID != "pgport-dir-b" || kOff[1].ID != "pgport-dir-c" {
+		t.Fatalf("[%s] ListChildrenPage offset = (%+v, %v)", h.Name, kOff, err)
+	}
+	trAll, trAllTot, err := fmStore.ListTrashPage(aliceCtx, fm.TrashPageQuery{RootsOnly: false, Limit: 10})
+	if err != nil || trAllTot < 2 {
+		t.Fatalf("[%s] ListTrashPage(all) = (%+v, tot=%d, %v)", h.Name, trAll, trAllTot, err)
+	}
+	trAll1, _, err := fmStore.ListTrashPage(aliceCtx, fm.TrashPageQuery{RootsOnly: false, Limit: 1})
+	if err != nil || len(trAll1) != 1 || trAll1[0].DeletedBatchAt == nil {
+		t.Fatalf("[%s] ListTrashPage(cursor p1) = (%+v, %v)", h.Name, trAll1, err)
+	}
+	trAll2, _, err := fmStore.ListTrashPage(aliceCtx, fm.TrashPageQuery{
+		RootsOnly: false, Limit: 10,
+		After: &fm.TrashCursor{DeletedBatchAt: *trAll1[0].DeletedBatchAt, ID: trAll1[0].ID},
+	})
+	if err != nil || int64(len(trAll2)+1) != trAllTot {
+		t.Fatalf("[%s] ListTrashPage(cursor p2) = (%d+1 != %d, %v)", h.Name, len(trAll2), trAllTot, err)
+	}
+	trRoots, _, err := fmStore.ListTrashPage(aliceCtx, fm.TrashPageQuery{RootsOnly: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("[%s] ListTrashPage(rootsOnly): %v", h.Name, err)
+	}
+	var sawRoot, sawChild bool
+	for _, e := range trRoots {
+		if e.ID == "pgport-del-root" {
+			sawRoot = true
+		}
+		if e.ID == "pgport-del-child" {
+			sawChild = true
+		}
+	}
+	if !sawRoot || sawChild {
+		t.Fatalf("[%s] ListTrashPage(rootsOnly) sawRoot=%v sawChild=%v", h.Name, sawRoot, sawChild)
+	}
+
+	// 3. objectversioning.ListVersionsPage (number DESC)
+	for i := 1; i <= 3; i++ {
+		if err := ovStore.InsertVersion(aliceCtx, objectversioning.Version{
+			ID: fmt.Sprintf("pgport-ov-%d", i), TenantID: b.Ref.TenantID, ScopeKind: b.Ref.Kind, ScopeID: b.Ref.ID,
+			ObjectType: "pgport_doc", ObjectID: "pgport_d1", Number: int64(i),
+			Content: fmt.Sprintf(`{"n":%d}`, i), ContentHash: fmt.Sprintf("pgport-h-%d", i),
+			ActorID: "alice", CreatedAt: now.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatalf("[%s] InsertVersion %d: %v", h.Name, i, err)
+		}
+	}
+	ov1, ovTot, err := ovStore.ListVersionsPage(aliceCtx, objectversioning.VersionPageQuery{
+		Owner: b.Ref, ObjectType: "pgport_doc", ObjectID: "pgport_d1", Limit: 2,
+	})
+	if err != nil || ovTot != 3 || len(ov1) != 2 || ov1[0].Number != 3 || ov1[1].Number != 2 {
+		t.Fatalf("[%s] ListVersionsPage p1 = (%+v, tot=%d, %v)", h.Name, ov1, ovTot, err)
+	}
+	afterNum := ov1[1].Number
+	ov2, _, err := ovStore.ListVersionsPage(aliceCtx, objectversioning.VersionPageQuery{
+		Owner: b.Ref, ObjectType: "pgport_doc", ObjectID: "pgport_d1", Limit: 2, AfterNumber: &afterNum,
+	})
+	if err != nil || len(ov2) != 1 || ov2[0].Number != 1 {
+		t.Fatalf("[%s] ListVersionsPage p2 = (%+v, %v)", h.Name, ov2, err)
+	}
+	ovOff, _, err := ovStore.ListVersionsPage(aliceCtx, objectversioning.VersionPageQuery{
+		Owner: b.Ref, ObjectType: "pgport_doc", ObjectID: "pgport_d1", Limit: 2, Offset: 1,
+	})
+	if err != nil || len(ovOff) != 2 || ovOff[0].Number != 2 || ovOff[1].Number != 1 {
+		t.Fatalf("[%s] ListVersionsPage offset = (%+v, %v)", h.Name, ovOff, err)
+	}
+
+	// 4. policy.ListRolesPage + ListRoleAssignmentsPage
+	for _, rid := range []string{"pgport-r1", "pgport-r2", "pgport-r3"} {
+		if _, err := polStore.CreateRole(aliceCtx, policy.Role{Scope: b.Ref, ID: rid, Name: "PGPort " + rid}); err != nil {
+			t.Fatalf("[%s] CreateRole %s: %v", h.Name, rid, err)
+		}
+		if err := polStore.AssignRole(aliceCtx, policy.RoleAssignment{
+			Scope: b.Ref, Principal: scope.PrincipalRef{Kind: "user", ID: "u-" + rid}, RoleID: rid,
+		}); err != nil {
+			t.Fatalf("[%s] AssignRole %s: %v", h.Name, rid, err)
+		}
+	}
+	var roleIDs []string
+	var roleAfter *policy.RoleCursor
+	var roleTot int64
+	for range 10 {
+		batch, tot, err := polStore.ListRolesPage(aliceCtx, policy.RolePageQuery{Target: b.Ref, Limit: 2, After: roleAfter})
+		if err != nil {
+			t.Fatalf("[%s] ListRolesPage: %v", h.Name, err)
+		}
+		roleTot = tot
+		for _, r := range batch {
+			if slices.Contains(roleIDs, r.ID) {
+				t.Fatalf("[%s] duplicate role %s", h.Name, r.ID)
+			}
+			roleIDs = append(roleIDs, r.ID)
+		}
+		if len(batch) < 2 {
+			break
+		}
+		last := batch[len(batch)-1]
+		roleAfter = &policy.RoleCursor{Name: last.Name, ID: last.ID}
+	}
+	if int64(len(roleIDs)) != roleTot || roleTot < 3 {
+		t.Fatalf("[%s] ListRolesPage traversed=%d total=%d", h.Name, len(roleIDs), roleTot)
+	}
+	roleOff, _, err := polStore.ListRolesPage(aliceCtx, policy.RolePageQuery{Target: b.Ref, Limit: 2, Offset: 1})
+	if err != nil || len(roleOff) != 2 || roleOff[0].ID != roleIDs[1] || roleOff[1].ID != roleIDs[2] {
+		t.Fatalf("[%s] ListRolesPage offset mismatch: got=%+v want=%v err=%v", h.Name, roleOff, roleIDs[1:3], err)
+	}
+	var assignKeys []string
+	var assignAfter *policy.RoleAssignmentCursor
+	var assignTot int64
+	for range 10 {
+		batch, tot, err := polStore.ListRoleAssignmentsPage(aliceCtx, policy.RoleAssignmentPageQuery{Target: b.Ref, Limit: 2, After: assignAfter})
+		if err != nil {
+			t.Fatalf("[%s] ListRoleAssignmentsPage: %v", h.Name, err)
+		}
+		assignTot = tot
+		for _, a := range batch {
+			k := a.RoleID + "|" + a.Principal.Kind + "|" + a.Principal.ID + "|" + a.Origin
+			if slices.Contains(assignKeys, k) {
+				t.Fatalf("[%s] duplicate role assignment %s", h.Name, k)
+			}
+			assignKeys = append(assignKeys, k)
+		}
+		if len(batch) < 2 {
+			break
+		}
+		last := batch[len(batch)-1]
+		assignAfter = &policy.RoleAssignmentCursor{
+			RoleID: last.RoleID, PrincipalKind: last.Principal.Kind, PrincipalID: last.Principal.ID, Origin: last.Origin,
+		}
+	}
+	if int64(len(assignKeys)) != assignTot || assignTot < 3 {
+		t.Fatalf("[%s] ListRoleAssignmentsPage traversed=%d total=%d", h.Name, len(assignKeys), assignTot)
+	}
+
+	// 5. features.ListEditionsPage (with batch-loaded edition_features)
+	for _, spec := range []struct {
+		id, code, tier string
+	}{
+		{"pgport-e1", "pgport-alpha", "1"},
+		{"pgport-e2", "pgport-beta", "2"},
+		{"pgport-e3", "pgport-gamma", "3"},
+	} {
+		if err := featStore.UpsertEdition(aliceCtx, features.Edition{
+			ID: spec.id, Code: spec.code, DisplayName: spec.code,
+			Features: map[string]string{"tier": spec.tier},
+		}); err != nil {
+			t.Fatalf("[%s] UpsertEdition %s: %v", h.Name, spec.id, err)
+		}
+	}
+	var edIDs []string
+	var edAfter *features.EditionCursor
+	var edTot int64
+	seenTiers := map[string]string{}
+	for range 10 {
+		batch, tot, err := featStore.ListEditionsPage(aliceCtx, features.EditionPageQuery{Limit: 2, After: edAfter})
+		if err != nil {
+			t.Fatalf("[%s] ListEditionsPage: %v", h.Name, err)
+		}
+		edTot = tot
+		for _, ed := range batch {
+			if slices.Contains(edIDs, ed.ID) {
+				t.Fatalf("[%s] duplicate edition %s", h.Name, ed.ID)
+			}
+			edIDs = append(edIDs, ed.ID)
+			if strings.HasPrefix(ed.ID, "pgport-e") {
+				seenTiers[ed.ID] = ed.Features["tier"]
+			}
+		}
+		if len(batch) < 2 {
+			break
+		}
+		last := batch[len(batch)-1]
+		edAfter = &features.EditionCursor{Code: last.Code, ID: last.ID}
+	}
+	if int64(len(edIDs)) != edTot || edTot < 3 ||
+		seenTiers["pgport-e1"] != "1" || seenTiers["pgport-e2"] != "2" || seenTiers["pgport-e3"] != "3" {
+		t.Fatalf("[%s] ListEditionsPage traversed=%d total=%d tiers=%+v", h.Name, len(edIDs), edTot, seenTiers)
+	}
+	edOff, _, err := featStore.ListEditionsPage(aliceCtx, features.EditionPageQuery{Limit: 2, Offset: 1})
+	if err != nil || len(edOff) != 2 || edOff[0].ID != edIDs[1] || edOff[1].ID != edIDs[2] {
+		t.Fatalf("[%s] ListEditionsPage offset mismatch: got=%+v want=%v err=%v", h.Name, edOff, edIDs[1:3], err)
+	}
 }
 
 func testV011ModulesPortability(

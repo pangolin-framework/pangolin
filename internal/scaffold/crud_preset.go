@@ -118,6 +118,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/pangolin-framework/pangolin/application/paging"
 )
 
 var ErrInvalid = errors.New("VALIDATION_FAILED")
@@ -157,14 +159,32 @@ func (r Update%sRequest) Validate() error {
 	return nil
 }
 
+// List%sQuery validates pagination and prefix filtering for listing %s rows.
+type List%sQuery struct {
+	paging.PageRequest
+	NamePrefix string `+"`query:\"name_prefix\"`"+`
+}
+
+func (r List%sQuery) Validate() error {
+	if utf8.RuneCountInString(strings.TrimSpace(r.NamePrefix)) > 200 {
+		return ErrInvalid
+	}
+	return nil
+}
+
 // Service is the exported application contract of modules/%s.
 type Service interface {
 	Create(ctx context.Context, req Create%sRequest, idempotencyKey string) (%s, error)
 	Get(ctx context.Context, id string) (%s, error)
+	List(ctx context.Context, req List%sQuery) (paging.PageResult[%s], error)
 	Update(ctx context.Context, id string, req Update%sRequest, idempotencyKey string) (%s, error)
 	Delete(ctx context.Context, id string, expectedVersion int64, idempotencyKey string) error
 }
-`, entity, name, entity, entity, name, entity, entity, entity, entity, entity, name, entity, entity, entity, entity, entity),
+`, entity, name, entity,
+			entity, name, entity, entity,
+			entity, entity, entity,
+			entity, name, entity, entity,
+			name, entity, entity, entity, entity, entity, entity, entity),
 
 		"domain/" + name + ".go": fmt.Sprintf(`package domain
 
@@ -237,6 +257,20 @@ import (
 	"%s/modules/%s/domain"
 )
 
+const timestampLayout = "2006-01-02T15:04:05.000000000Z"
+
+var entityMeta = database.MustEntityMeta[domain.%s](database.EntityConfig{
+	Table:     "%s",
+	OwnerMode: database.OwnerModeScopeAware,
+	AllowedSorts: map[string]string{
+		"created_at": "created_at",
+		"id":         "id",
+		"name":       "name",
+	},
+	MaxLimit:  101,
+	MaxOffset: database.DefaultMaxOffset,
+})
+
 // Repository persists %s rows across PostgreSQL, MySQL, and SQLite via the active UOW executor.
 type Repository struct {
 	dialect database.Dialect
@@ -263,8 +297,8 @@ func (r *Repository) Insert(ctx context.Context, item domain.%s) error {
 	_, err = ex.Exec(ctx, query,
 		owner.TenantID, owner.Kind, owner.ID,
 		item.ID, item.Name, item.CreatorID, item.Version,
-		item.CreatedAt.UTC().Format(time.RFC3339Nano),
-		item.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		item.CreatedAt.UTC().Format(timestampLayout),
+		item.UpdatedAt.UTC().Format(timestampLayout),
 	)
 	return err
 }
@@ -295,6 +329,79 @@ func (r *Repository) Get(ctx context.Context, id string) (domain.%s, error) {
 	return item, nil
 }
 
+// ListPage queries a bounded page of %s rows ordered by (created_at DESC, id ASC).
+func (r *Repository) ListPage(
+	ctx context.Context,
+	namePrefix string,
+	limit, offset int,
+	afterCreatedAt time.Time,
+	afterID string,
+	hasAfter bool,
+) ([]domain.%s, int64, error) {
+	if limit <= 0 || offset < 0 {
+		return nil, 0, domain.ErrInvalid
+	}
+	ex, _, err := database.CurrentWithScope(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	d := r.dialect.Effective()
+	var whereFn func(*database.WhereBuilder)
+	if namePrefix != "" {
+		whereFn = func(wb *database.WhereBuilder) {
+			wb.MatchLiteral("name", "startsWith", namePrefix)
+		}
+	}
+	countSQL, countArgs, err := entityMeta.BuildCount(ctx, d, whereFn)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int64
+	if err := ex.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	sel := entityMeta.
+		Select("id", "name", "creator_id", "version", "created_at", "updated_at").
+		Where(whereFn).
+		OrderBy("created_at", true).
+		OrderBy("id", false).
+		Page(limit, offset)
+	if hasAfter {
+		sel.After(
+			database.KeysetBound{Field: "created_at", Desc: true, Value: afterCreatedAt.UTC().Format(timestampLayout)},
+			database.KeysetBound{Field: "id", Desc: false, Value: afterID},
+		)
+	}
+	querySQL, queryArgs, err := sel.Build(ctx, d)
+	if err != nil {
+		return nil, 0, err
+	}
+	rows, err := ex.Query(ctx, querySQL, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]domain.%s, 0, limit)
+	for rows.Next() {
+		var item domain.%s
+		var createdRaw, updatedRaw string
+		if err := rows.Scan(&item.ID, &item.Name, &item.CreatorID, &item.Version, &createdRaw, &updatedRaw); err != nil {
+			return nil, 0, err
+		}
+		createdAt, _ := time.Parse(time.RFC3339Nano, createdRaw)
+		updatedAt, _ := time.Parse(time.RFC3339Nano, updatedRaw)
+		item.CreatedAt = createdAt.UTC()
+		item.UpdatedAt = updatedAt.UTC()
+		item.CreatedBy = item.CreatorID
+		item.UpdatedBy = item.CreatorID
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
 func (r *Repository) Update(ctx context.Context, item domain.%s, expectedVersion int64) error {
 	if err := fwdomain.ValidateExpectedVersion(expectedVersion); err != nil {
 		return err
@@ -310,7 +417,7 @@ func (r *Repository) Update(ctx context.Context, item domain.%s, expectedVersion
 		d.Placeholder(4), d.Placeholder(5), d.Placeholder(6), d.Placeholder(7), d.Placeholder(8),
 	)
 	res, err := ex.Exec(ctx, query,
-		item.Name, item.Version, item.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		item.Name, item.Version, item.UpdatedAt.UTC().Format(timestampLayout),
 		owner.TenantID, owner.Kind, owner.ID, item.ID, expectedVersion,
 	)
 	if err != nil {
@@ -344,7 +451,12 @@ func (r *Repository) Delete(ctx context.Context, id string, expectedVersion int6
 	}
 	return nil
 }
-`, modulePath, name, name, entity, name, entity, entity, name, entity, entity, entity, name, name),
+`, modulePath, name, entity, name, name,
+			entity, name,
+			entity, entity, name, entity, entity,
+			name, entity, entity, entity,
+			entity, name,
+			name),
 
 		"application/service.go": fmt.Sprintf(`package application
 
@@ -352,8 +464,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
 
 	pangolinapp "github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/uid"
 	"github.com/pangolin-framework/pangolin/security/identity"
@@ -366,8 +481,14 @@ import (
 type Repository interface {
 	Insert(ctx context.Context, item domain.%s) error
 	Get(ctx context.Context, id string) (domain.%s, error)
+	ListPage(ctx context.Context, namePrefix string, limit, offset int, afterCreatedAt time.Time, afterID string, hasAfter bool) ([]domain.%s, int64, error)
 	Update(ctx context.Context, item domain.%s, expectedVersion int64) error
 	Delete(ctx context.Context, id string, expectedVersion int64) error
+}
+
+type listCursor struct {
+	CreatedAt time.Time `+"`json:\"t\"`"+`
+	ID        string    `+"`json:\"i\"`"+`
 }
 
 type Service struct {
@@ -451,6 +572,62 @@ func (s *Service) Get(ctx context.Context, id string) (contracts.%s, error) {
 	})
 }
 
+func (s *Service) List(ctx context.Context, req contracts.List%sQuery) (paging.PageResult[contracts.%s], error) {
+	if err := req.Validate(); err != nil {
+		return paging.PageResult[contracts.%s]{}, err
+	}
+	return pangolinapp.RunQuery(ctx, s.runner, pangolinapp.QuerySpec{
+		Permission: "%s.read",
+	}, func(c context.Context) (paging.PageResult[contracts.%s], error) {
+		norm, err := (paging.Config{
+			DefaultLimit: 20,
+			MaxLimit:     100,
+			MaxOffset:    paging.DefaultMaxOffset,
+		}).Normalize(req.PageRequest)
+		if err != nil {
+			return paging.PageResult[contracts.%s]{}, err
+		}
+		b, ok := scope.Current(c)
+		if !ok {
+			return paging.PageResult[contracts.%s]{}, scope.ErrDenied
+		}
+		prefix := strings.TrimSpace(req.NamePrefix)
+		binding := paging.NewBinding().
+			Add("module", "%s").
+			Add("tenant", b.Ref.TenantID).
+			Add("scope_kind", b.Ref.Kind).
+			Add("scope_id", b.Ref.ID).
+			Add("name_prefix", prefix).
+			Digest()
+		var afterCreatedAt time.Time
+		var afterID string
+		var hasAfter bool
+		if norm.UsingCursor() {
+			cur, err := paging.DecodeCursor[listCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+			if err != nil {
+				return paging.PageResult[contracts.%s]{}, err
+			}
+			if cur.CreatedAt.IsZero() || strings.TrimSpace(cur.ID) == "" || strings.TrimSpace(cur.ID) != cur.ID {
+				return paging.PageResult[contracts.%s]{}, paging.ErrCursorInvalid
+			}
+			afterCreatedAt = cur.CreatedAt.UTC()
+			afterID = cur.ID
+			hasAfter = true
+		}
+		rows, total, err := s.repo.ListPage(c, prefix, norm.FetchLimit(), norm.Offset, afterCreatedAt, afterID, hasAfter)
+		if err != nil {
+			return paging.PageResult[contracts.%s]{}, err
+		}
+		domPage, err := paging.BuildPage(rows, total, norm, func(last domain.%s) (string, error) {
+			return paging.EncodeCursor(listCursor{CreatedAt: last.CreatedAt.UTC(), ID: last.ID}, binding, nil)
+		})
+		if err != nil {
+			return paging.PageResult[contracts.%s]{}, err
+		}
+		return paging.MapPage(domPage, toDTO), nil
+	})
+}
+
 func (s *Service) Update(ctx context.Context, id string, req contracts.Update%sRequest, key string) (contracts.%s, error) {
 	if err := req.Validate(); err != nil {
 		return contracts.%s{}, err
@@ -509,10 +686,11 @@ func (s *Service) Delete(ctx context.Context, id string, expectedVersion int64, 
 	return err
 }
 `, modulePath, name, modulePath, name,
-			entity, entity, entity,
+			entity, entity, entity, entity,
 			entity, entity, entity,
 			entity, entity, entity, entity, name, name, entity, entity, entity, entity, entity, entity,
 			entity, name, entity, entity,
+			entity, entity, entity, name, entity, entity, entity, name, entity, entity, entity, entity, entity,
 			entity, entity, entity, entity, entity, name, name, entity, entity, entity, name, entity, entity, entity,
 			name, name, name),
 
@@ -523,6 +701,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/persistence/database"
 	transport "github.com/pangolin-framework/pangolin/transport/http"
 	"%s/modules/%s/contracts"
@@ -555,6 +734,13 @@ func RegisterRoutes(mux *http.ServeMux, ep *transport.Endpoints, svc contracts.S
 	if err != nil {
 		return err
 	}
+	listH, err := transport.TypedQueryEndpoint(ep, func(ctx context.Context, in transport.TypedQueryInput[contracts.List%sQuery]) (paging.PageResult[contracts.%s], error) {
+		res, err := svc.List(ctx, in.Query)
+		return res, mapError(err)
+	}, transport.WithPermission("%s.read"))
+	if err != nil {
+		return err
+	}
 	updateH, err := transport.CommandEndpoint(ep, func(ctx context.Context, in transport.Input[contracts.Update%sRequest]) (contracts.%s, error) {
 		res, err := svc.Update(ctx, in.Request.PathValue("id"), in.Body, in.IdempotencyKey)
 		return res, mapError(err)
@@ -570,12 +756,13 @@ func RegisterRoutes(mux *http.ServeMux, ep *transport.Endpoints, svc contracts.S
 		return err
 	}
 	mux.Handle("POST /%s", createH)
+	mux.Handle("GET /%s", listH)
 	mux.Handle("GET /%s/{id}", getH)
 	mux.Handle("PUT /%s/{id}", updateH)
 	mux.Handle("DELETE /%s/{id}", deleteH)
 	return nil
 }
-`, modulePath, name, entity, entity, name, entity, name, entity, entity, name, name, name, name, name, name),
+`, modulePath, name, entity, entity, name, entity, name, entity, entity, name, entity, entity, name, name, name, name, name, name, name),
 
 		fmt.Sprintf("migrations/%d_%s.sql", migVersion, name): fmt.Sprintf(`-- +goose Up
 CREATE TABLE %s (
@@ -610,6 +797,7 @@ import (
 	"time"
 
 	pangolinapp "github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/kernel/uid"
 	"github.com/pangolin-framework/pangolin/pangolintest"
@@ -695,12 +883,53 @@ func Test%sCRUDAndResourcePolicy(t *testing.T) {
 	if _, err := svc.Update(adminCtx, created.ID, contracts.Update%sRequest{Name: "override", ExpectedVersion: 2}, "k4"); err != nil {
 		t.Fatalf("privileged Update: %%v", err)
 	}
+	// Pagination: same-timestamp tie-breaking + advanced timestamp + prefix filter + cursor replay protection.
+	if _, err := svc.Create(aliceCtx, contracts.Create%sRequest{Name: "pref-a"}, "k5"); err != nil {
+		t.Fatalf("Create pref-a: %%v", err)
+	}
+	clk.Advance(time.Minute)
+	if _, err := svc.Create(aliceCtx, contracts.Create%sRequest{Name: "pref-b"}, "k6"); err != nil {
+		t.Fatalf("Create pref-b: %%v", err)
+	}
+	if _, err := svc.Create(aliceCtx, contracts.Create%sRequest{Name: "pref-c"}, "k7"); err != nil {
+		t.Fatalf("Create pref-c: %%v", err)
+	}
+	p1, err := svc.List(aliceCtx, contracts.List%sQuery{PageRequest: paging.PageRequest{Limit: 2}})
+	if err != nil || p1.Total != 4 || !p1.HasMore || len(p1.Items) != 2 || p1.NextCursor == "" {
+		t.Fatalf("List p1: %%+v err=%%v", p1, err)
+	}
+	p2, err := svc.List(aliceCtx, contracts.List%sQuery{PageRequest: paging.PageRequest{Limit: 2, Cursor: p1.NextCursor}})
+	if err != nil || p2.HasMore || len(p2.Items) != 2 {
+		t.Fatalf("List p2: %%+v err=%%v", p2, err)
+	}
+	seen := map[string]bool{}
+	for _, it := range append(p1.Items, p2.Items...) {
+		if seen[it.ID] {
+			t.Fatalf("duplicate id across cursor pages: %%s", it.ID)
+		}
+		seen[it.ID] = true
+	}
+	pOff, err := svc.List(aliceCtx, contracts.List%sQuery{PageRequest: paging.PageRequest{Limit: 2, Offset: 2}})
+	if err != nil || len(pOff.Items) != 2 || pOff.Items[0].ID != p2.Items[0].ID || pOff.Items[1].ID != p2.Items[1].ID {
+		t.Fatalf("List offset mismatch: %%+v want=%%+v err=%%v", pOff.Items, p2.Items, err)
+	}
+	pPref, err := svc.List(aliceCtx, contracts.List%sQuery{PageRequest: paging.PageRequest{Limit: 2}, NamePrefix: "pref-"})
+	if err != nil || pPref.Total != 3 || !pPref.HasMore || len(pPref.Items) != 2 {
+		t.Fatalf("List prefix: %%+v err=%%v", pPref, err)
+	}
+	if _, err := svc.List(aliceCtx, contracts.List%sQuery{PageRequest: paging.PageRequest{Cursor: p1.NextCursor}, NamePrefix: "pref-"}); !errors.Is(err, paging.ErrCursorMismatch) {
+		t.Fatalf("expected cross-filter cursor rejected, got %%v", err)
+	}
+	if _, err := svc.List(otherTenantCtx, contracts.List%sQuery{PageRequest: paging.PageRequest{Cursor: p1.NextCursor}}); !errors.Is(err, paging.ErrCursorMismatch) {
+		t.Fatalf("expected cross-tenant cursor rejected, got %%v", err)
+	}
 }
 `, name, name, modulePath, name, modulePath, name, modulePath, name, modulePath, name,
 			entity, name, name, name, name, name, name, name,
-			name, name, name, entity, entity, name, name, entity, name, name, entity),
+			name, name, name, entity, entity, name, name, entity, name, name, entity,
+			entity, entity, entity, entity, entity, entity, entity, entity, entity),
 
-		"README.md": fmt.Sprintf("# %s\n\nCRUD module generated by `pangolin module add %s --preset crud`.\n\n- Exports only `contracts.Service`.\n- Uses fine-grained permissions (`%s.read`, `%s.create`, `%s.update`, `%s.update.any`, `%s.delete`, `%s.delete.any`) with dual-permission `ResourcePolicy`.\n- Uses composite owner keys without `CHECK(scope_kind='tenant')` so custom/parallel scope hierarchies work without `ALTER TABLE`.\n- Tested with real SQLite via `pangolintest`.\n", name, name, name, name, name, name, name, name),
+		"README.md": fmt.Sprintf("# %s\n\nCRUD module generated by `pangolin module add %s --preset crud`.\n\n- Exports only `contracts.Service`.\n- Exposes paginated `GET /%s` using `application/paging`, `persistence/database.EntityMeta` keyset pagination, and `transport.TypedQueryEndpoint`.\n- Uses fine-grained permissions (`%s.read`, `%s.create`, `%s.update`, `%s.update.any`, `%s.delete`, `%s.delete.any`) with dual-permission `ResourcePolicy`.\n- Uses composite owner keys without `CHECK(scope_kind='tenant')` so custom/parallel scope hierarchies work without `ALTER TABLE`.\n- Tested with real SQLite via `pangolintest`.\n", name, name, name, name, name, name, name, name, name),
 	}
 
 	for rel, raw := range files {

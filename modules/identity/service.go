@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	kcache "github.com/pangolin-framework/pangolin/kernel/cache"
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	names "github.com/pangolin-framework/pangolin/modules/identity/internal/username"
@@ -1211,6 +1212,94 @@ func (s *Service) ListAccounts(ctx context.Context, authz policy.Authorizer, sta
 	}
 	b, _ := scope.Current(ctx)
 	return s.cfg.Store.ListAccounts(ctx, b.Ref.TenantID, state)
+}
+
+func validAccountStateFilter(state AccountState) bool {
+	switch state {
+	case "", StateActive, StatePending, StateSuspended, StateRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// ListAccountsPage returns a bounded page of accounts in the current tenant
+// ordered by created_at ASC, id ASC. Cursors are bound to the tenant and state
+// filter so cross-tenant or cross-filter replay fails closed with ErrInvalid.
+func (s *Service) ListAccountsPage(ctx context.Context, authz policy.Authorizer, state AccountState, req paging.PageRequest) (paging.PageResult[Account], error) {
+	if s == nil || s.cfg.Store == nil || ctx == nil {
+		return paging.PageResult[Account]{}, ErrInvalid
+	}
+	if err := policy.Require(ctx, authz, s.permAccountsRead(), nil); err != nil {
+		return paging.PageResult[Account]{}, err
+	}
+	b, ok := scope.Current(ctx)
+	if !ok {
+		return paging.PageResult[Account]{}, scope.ErrDenied
+	}
+	if !validAccountStateFilter(state) {
+		return paging.PageResult[Account]{}, fmt.Errorf("%w: unsupported account state %q", ErrInvalid, state)
+	}
+	norm, err := (paging.Config{
+		DefaultLimit: paging.DefaultLimit,
+		MaxLimit:     500,
+		MaxOffset:    paging.DefaultMaxOffset,
+	}).Normalize(req)
+	if err != nil {
+		return paging.PageResult[Account]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	binding := paging.NewBinding().
+		Add("module", "identity.accounts").
+		Add("tenant", b.Ref.TenantID).
+		Add("state", string(state)).
+		Digest()
+	var after *AccountCursor
+	if norm.UsingCursor() {
+		cur, err := paging.DecodeCursor[AccountCursor](norm.Cursor, binding, nil, paging.DefaultMaxCursorLength)
+		if err != nil {
+			return paging.PageResult[Account]{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if cur.CreatedAt.IsZero() || strings.TrimSpace(cur.ID) == "" || strings.TrimSpace(cur.ID) != cur.ID {
+			return paging.PageResult[Account]{}, fmt.Errorf("%w: %w", ErrInvalid, paging.ErrCursorInvalid)
+		}
+		cur.CreatedAt = cur.CreatedAt.UTC()
+		after = &cur
+	}
+	encode := func(last Account) (string, error) {
+		return paging.EncodeCursor(AccountCursor{CreatedAt: last.CreatedAt.UTC(), ID: last.ID}, binding, nil)
+	}
+	if ps, ok := s.cfg.Store.(AccountPageStore); ok {
+		fetched, total, err := ps.ListAccountsPage(ctx, AccountPageQuery{
+			TenantID: b.Ref.TenantID,
+			State:    state,
+			Limit:    norm.FetchLimit(),
+			Offset:   norm.Offset,
+			After:    after,
+		})
+		if err != nil {
+			return paging.PageResult[Account]{}, err
+		}
+		for i := range min(len(fetched), norm.Limit) {
+			if fetched[i].TenantID != b.Ref.TenantID {
+				return paging.PageResult[Account]{}, scope.ErrDenied
+			}
+		}
+		return paging.BuildPage(fetched, total, norm, encode)
+	}
+	all, err := s.cfg.Store.ListAccounts(ctx, b.Ref.TenantID, state)
+	if err != nil {
+		return paging.PageResult[Account]{}, err
+	}
+	var afterFn func(Account) bool
+	if after != nil {
+		afterFn = func(a Account) bool {
+			if !a.CreatedAt.Equal(after.CreatedAt) {
+				return a.CreatedAt.After(after.CreatedAt)
+			}
+			return a.ID > after.ID
+		}
+	}
+	return paging.SlicePage(all, norm, afterFn, encode)
 }
 
 // GetAccount loads one account inside tenantID.

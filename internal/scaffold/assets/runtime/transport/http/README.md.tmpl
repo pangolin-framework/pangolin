@@ -57,3 +57,9 @@ Challenge／Pending 分別映射 AUTHENTICATION_CHALLENGE_REQUIRED／AUTHENTICAT
 - Scoped 變體僅在 admission 與輸入驗證通過後才開啟單一 `Operation` DI Scope，並於結束／取消／panic 時以有界 `context.WithoutCancel` defer 關閉。
 - `Command` 提交確認後渲染失敗／panic／超限（尚未送出標頭時）回 `500` 問題回應並保留 `outcome: "committed"` 與 `operationId`；`Query` 渲染失敗不標 `committed`；`UOW_COMMIT_UNKNOWN` 回 `503`、`unknown` 且不渲染；`204` 跳過渲染，`HEAD` 不送 body。
 - 搭配子套件：[webassets](webassets/README.md)、[staticfiles](staticfiles/README.md)、[views](views/README.md)、[mvc](mvc/README.md)、[pages](pages/README.md)；完整說明見 [MVC、Pages 與模組 Web 資源指南](../../docs/guides/mvc-pages-web-resources.md)。
+
+## 分頁解析、強型別 Query DTO 與 OpenAPI 3.1 DTO Schema
+
+- `ParsePageRequestRaw(r)` 與 `ParsePageRequest(r, cfg)` 嚴格解析 `limit`、`offset`、`cursor` 與 `sort`（支援重複 `?sort=` 與逗號分隔），失敗回傳 400 Problem Details 並包裝 `ErrValidation` 與對應 `paging.Err*`；`WriteError` 直接將 `paging.Err*` 映射為 400。
+- `DecodeQuery[Req](r, opts...)` 與 `TypedQueryEndpoint[Req, Res](ep, handler, opts...)` 支援 `query:"name[,required][,csv]"`、`path:"name[,required]"`、內嵌／命名 `paging.PageRequest`、`time.Time`、`encoding.TextUnmarshaler`、指標與有界切片；預設拒絕未知參數、重複純量參數與非空 body，並自動執行 `Req.Validate()`（失敗回 `422 VALIDATION_FAILED`）。支援 `WithResourcePolicy[Req]` 與 `WithQueryDecodeOptions`。
+- `CommandEndpoint`、`QueryEndpoint`、`TypedQueryEndpoint` 自動附帶型別中繼資料，註冊到 `VersionGroup.Handle` 時透過 `internal/jsonschema.CompileOpenAPIType` 產生 OpenAPI 3.1 `requestBody`、`parameters` 與 success `responses` schema；亦可用 `RouteMeta.{RequestBody,QueryParams,ResponseBody}` 顯式覆寫。未提供 DTO 的既有路由輸出維持不變。

@@ -22,3 +22,7 @@ Definition.ScopeKinds 可明示允許的 Scope Kind；空值表示所有可信 K
 錯誤保留授權／來源 cause；非法型別、負配額、未知 enum 與重複 enum 選項回 FEATURE_INVALID。無背景資源需清理。`go test ./platform/features`；持久化來源由 Settings Provider 提供，Features 不實作管理 UI。
 
 功能值解析與權限判斷維持各自獨立職責；本套件在 `Evaluate` 組合兩者，固定先驗證 Permission、後解析 Feature。
+
+## 分頁列表
+
+`ListEditionsPage(ctx, store, paging.PageRequest)` 依 `(code ASC, id ASC)` 提供有界 Offset／Keyset Cursor 分頁。實作選配 `PagedEditionStore` 的 `platform/features/database`、`MemoryEditionStore` 與 `CachedEditionStore` 直接於 SQL 分頁，並以單一 `IN` 查詢批次載入當頁 `edition_features`；既有未實作 `PagedEditionStore` 的自訂 Store 自動 fallback 至 `ListEditions` + `paging.SlicePage`。HTTP `GET /editions` 維持既有限制夾逼契約並新增 `cursor`、`has_more` 與 `next_cursor` 支援。

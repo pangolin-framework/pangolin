@@ -22,6 +22,7 @@ type EntityConfig struct {
 	VersionColumn    string // defaults to "version" when T implements domain.VersionedEntity
 	AllowedSorts     map[string]string
 	MaxLimit         int
+	MaxOffset        int
 	Filters          []FilterPredicate
 }
 
@@ -42,6 +43,7 @@ type EntityMeta[T any] struct {
 	lockable      bool
 	allowedSorts  map[string]string
 	maxLimit      int
+	maxOffset     int
 	filters       []FilterPredicate
 }
 
@@ -110,6 +112,7 @@ func NewEntityMeta[T any](cfg EntityConfig) (*EntityMeta[T], error) {
 		lockable:      isLockable,
 		allowedSorts:  sorts,
 		maxLimit:      cfg.MaxLimit,
+		maxOffset:     cfg.MaxOffset,
 		filters:       filters,
 	}, nil
 }
@@ -137,6 +140,7 @@ func (m *EntityMeta[T]) baseSpec() QuerySpec {
 		Filters:          m.filters,
 		AllowedSorts:     m.allowedSorts,
 		MaxLimit:         m.maxLimit,
+		MaxOffset:        m.maxOffset,
 	}
 }
 
@@ -176,6 +180,17 @@ func (s *EntitySelect[T]) OrderBy(field string, desc bool) *EntitySelect[T] {
 func (s *EntitySelect[T]) Page(limit, offset int) *EntitySelect[T] {
 	s.spec.Limit = limit
 	s.spec.Offset = offset
+	return s
+}
+
+// After sets lexicographic keyset continuation bounds matching the leading
+// OrderBy prefix. Mutually exclusive with a non-zero Offset.
+func (s *EntitySelect[T]) After(bounds ...KeysetBound) *EntitySelect[T] {
+	if len(bounds) == 0 {
+		s.spec.KeysetAfter = nil
+		return s
+	}
+	s.spec.KeysetAfter = append([]KeysetBound(nil), bounds...)
 	return s
 }
 

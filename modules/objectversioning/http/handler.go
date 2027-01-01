@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/modules/objectversioning"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -104,26 +105,31 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = v
 	}
-	items, err := h.service.List(r.Context(), r.PathValue("type"), r.PathValue("id"))
+	cursor := q.Get("cursor")
+	if offset > 0 && cursor != "" {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Cursor and offset are mutually exclusive.")
+		return
+	}
+	page, err := h.service.ListPage(r.Context(), r.PathValue("type"), r.PathValue("id"), paging.PageRequest{
+		Limit:  limit,
+		Offset: offset,
+		Cursor: cursor,
+	})
 	if err != nil {
 		mapVerErr(w, err)
 		return
 	}
-	total := len(items)
-	if offset > total {
-		offset = total
+	resp := map[string]any{
+		"versions": page.Items,
+		"total":    page.Total,
+		"limit":    page.Limit,
+		"offset":   page.Offset,
+		"has_more": page.HasMore,
 	}
-	end := min(offset+limit, total)
-	page := items[offset:end]
-	if page == nil {
-		page = []objectversioning.Version{}
+	if page.NextCursor != "" {
+		resp["next_cursor"] = page.NextCursor
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"versions": page,
-		"total":    total,
-		"limit":    limit,
-		"offset":   offset,
-	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) commit(w http.ResponseWriter, r *http.Request) {

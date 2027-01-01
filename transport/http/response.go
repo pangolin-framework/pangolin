@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/pangolin-framework/pangolin/application"
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/persistence/idempotency"
 	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/identity"
@@ -40,6 +41,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		status int
 	}{
 		{identity.ErrUnauthenticated, 401}, {identity.ErrChallengeRequired, 401}, {identity.ErrPending, 401}, {scope.ErrDenied, 403}, {scope.ErrInvalid, 400}, {scope.ErrRequired, 400}, {scope.ErrHintConflict, 400}, {scope.ErrKindUnsupported, 400}, {tenancy.ErrHintConflict, 400}, {scope.ErrAuthorityUnavailable, 503}, {ErrAmbiguousCredential, 400}, {ErrCookieUnsafeMethod, 403}, {ErrValidation, 400}, {ErrBodyTooLarge, 413},
+		{paging.ErrInvalid, 400}, {paging.ErrLimitOutOfRange, 400}, {paging.ErrOffsetOutOfRange, 400}, {paging.ErrModeConflict, 400}, {paging.ErrCursorInvalid, 400}, {paging.ErrCursorMismatch, 400}, {paging.ErrDisallowedSort, 400},
 	} {
 		if errors.Is(err, entry.err) {
 			status, code = entry.status, entry.err.Error()

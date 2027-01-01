@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pangolin-framework/pangolin/application/paging"
 	"github.com/pangolin-framework/pangolin/platform/features"
 	"github.com/pangolin-framework/pangolin/security/policy"
 	"github.com/pangolin-framework/pangolin/security/scope"
@@ -128,27 +129,33 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-func parsePagination(r *http.Request) (limit, offset int, ok bool) {
-	limit = defaultPageLimit
-	offset = 0
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+func parsePageRequest(r *http.Request) (paging.PageRequest, bool) {
+	req := paging.PageRequest{Limit: defaultPageLimit}
+	q := r.URL.Query()
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n <= 0 {
-			return 0, 0, false
+			return paging.PageRequest{}, false
 		}
 		if n > maxPageLimit {
 			n = maxPageLimit
 		}
-		limit = n
+		req.Limit = n
 	}
-	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 0 {
-			return 0, 0, false
+			return paging.PageRequest{}, false
 		}
-		offset = n
+		req.Offset = n
 	}
-	return limit, offset, true
+	if raw := q.Get("cursor"); raw != "" {
+		req.Cursor = raw
+	}
+	if req.Offset > 0 && req.Cursor != "" {
+		return paging.PageRequest{}, false
+	}
+	return req, true
 }
 
 func (h *Handler) getDefinitions(w http.ResponseWriter, r *http.Request) {
@@ -165,33 +172,31 @@ func (h *Handler) listEditions(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.authorize(w, r, features.PermissionEditionsRead); !ok {
 		return
 	}
-	limit, offset, ok := parsePagination(r)
+	req, ok := parsePageRequest(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid pagination parameters.")
 		return
 	}
-	list, err := h.store.ListEditions(r.Context())
+	page, err := features.ListEditionsPage(r.Context(), h.store, req)
 	if err != nil {
+		if errors.Is(err, features.ErrInvalid) {
+			writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid pagination parameters.")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list editions.")
 		return
 	}
-	total := len(list)
-	var page []features.Edition
-	if offset >= total {
-		page = []features.Edition{}
-	} else {
-		end := offset + limit
-		if end > total {
-			end = total
-		}
-		page = list[offset:end]
+	resp := map[string]any{
+		"editions": page.Items,
+		"total":    page.Total,
+		"limit":    page.Limit,
+		"offset":   page.Offset,
+		"has_more": page.HasMore,
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"editions": page,
-		"total":    total,
-		"limit":    limit,
-		"offset":   offset,
-	})
+	if page.NextCursor != "" {
+		resp["next_cursor"] = page.NextCursor
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) upsertEdition(w http.ResponseWriter, r *http.Request) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/pangolin-framework/pangolin/domain"
@@ -23,7 +24,20 @@ const (
 	OwnerModeTenantOnly
 )
 
-const DefaultMaxLimit = 100
+const (
+	DefaultMaxLimit  = 100
+	DefaultMaxOffset = 10000
+)
+
+// KeysetBound represents one column comparison term in a lexicographic keyset
+// continuation predicate. Field holds a SQL column name when passed directly to
+// WhereBuilder.KeysetAfter, or a logical sort key mapped through AllowedSorts
+// when used in QuerySpec.KeysetAfter / EntitySelect.After.
+type KeysetBound struct {
+	Field string
+	Desc  bool
+	Value any
+}
 
 var (
 	// ErrInvalidQuerySpec reports a missing table/column, invalid pagination, or
@@ -435,6 +449,56 @@ func (w *WhereBuilder) IsNotNull(column string) *WhereBuilder {
 	return w
 }
 
+// KeysetAfter appends a parenthesized lexicographic disjunction implementing
+// keyset pagination strictly after terms across PostgreSQL, MySQL, and SQLite
+// without relying on row-value comparisons.
+// For (c0 DESC, c1 ASC) it emits:
+// ((c0 < $1) OR (c0 = $2 AND c1 > $3))
+// Values of type time.Time are converted via TimestampParam(w.dialect, t).
+func (w *WhereBuilder) KeysetAfter(terms ...KeysetBound) *WhereBuilder {
+	if w.err != nil {
+		return w
+	}
+	if len(terms) == 0 {
+		w.err = fmt.Errorf("%w: keyset requires at least one bound", ErrInvalidQuerySpec)
+		return w
+	}
+	cols := make([]string, len(terms))
+	vals := make([]any, len(terms))
+	for i, term := range terms {
+		col := strings.TrimSpace(term.Field)
+		if col == "" {
+			w.err = fmt.Errorf("%w: keyset bound column is required", ErrInvalidQuerySpec)
+			return w
+		}
+		if term.Value == nil {
+			w.err = fmt.Errorf("%w: keyset bound value for %q must not be nil", ErrInvalidQuerySpec, col)
+			return w
+		}
+		val := term.Value
+		if ts, ok := val.(time.Time); ok {
+			val = TimestampParam(w.dialect, ts)
+		}
+		cols[i] = col
+		vals[i] = val
+	}
+	fns := make([]func(*WhereBuilder), len(terms))
+	for i := range terms {
+		idx := i
+		fns[idx] = func(sub *WhereBuilder) {
+			for j := range idx {
+				sub.Eq(cols[j], vals[j])
+			}
+			if terms[idx].Desc {
+				sub.Lt(cols[idx], vals[idx])
+			} else {
+				sub.Gt(cols[idx], vals[idx])
+			}
+		}
+	}
+	return w.Or(fns...)
+}
+
 // Build returns the combined WHERE clause (without the leading "WHERE" keyword)
 // and ordered arguments.
 func (w *WhereBuilder) Build() (string, []any, error) {
@@ -464,6 +528,8 @@ type QuerySpec struct {
 	Limit            int
 	Offset           int
 	MaxLimit         int
+	MaxOffset        int
+	KeysetAfter      []KeysetBound
 	Where            func(*WhereBuilder)
 	// Lock appends an engine row-locking clause to BuildSelect; see RowLock.
 	// Locked SELECTs must run through QueryWrite/QueryRowWrite (Query and
@@ -476,6 +542,16 @@ func (q QuerySpec) effectiveMaxLimit() int {
 		return q.MaxLimit
 	}
 	return DefaultMaxLimit
+}
+
+func (q QuerySpec) effectiveMaxOffset() (int, error) {
+	if q.MaxOffset < 0 {
+		return 0, fmt.Errorf("%w: max offset must be >= 0, got %d", ErrInvalidQuerySpec, q.MaxOffset)
+	}
+	if q.MaxOffset > 0 {
+		return q.MaxOffset, nil
+	}
+	return DefaultMaxOffset, nil
 }
 
 func (q QuerySpec) tableSQL(d Dialect) (string, error) {
@@ -497,7 +573,7 @@ func (q QuerySpec) columnPrefix(d Dialect) string {
 	return ""
 }
 
-func (q QuerySpec) buildWhere(ctx context.Context, d Dialect, initialArgOffset int) (string, []any, error) {
+func (q QuerySpec) buildWhere(ctx context.Context, d Dialect, initialArgOffset int, includeKeyset bool) (string, []any, error) {
 	wb := NewWhereBuilder(d, q.Alias)
 	if wb.err != nil {
 		return "", nil, wb.err
@@ -512,6 +588,24 @@ func (q QuerySpec) buildWhere(ctx context.Context, d Dialect, initialArgOffset i
 	}
 	if q.Where != nil {
 		q.Where(wb)
+	}
+	if includeKeyset && len(q.KeysetAfter) > 0 {
+		if len(q.Sorts) < len(q.KeysetAfter) {
+			return "", nil, fmt.Errorf("%w: keyset bounds (%d) exceed sort prefix (%d)", ErrInvalidQuerySpec, len(q.KeysetAfter), len(q.Sorts))
+		}
+		resolved := make([]KeysetBound, len(q.KeysetAfter))
+		for i, k := range q.KeysetAfter {
+			col, ok := q.AllowedSorts[k.Field]
+			if !ok || strings.TrimSpace(col) == "" {
+				return "", nil, fmt.Errorf("%w: keyset field %q is not allowlisted", ErrDisallowedSort, k.Field)
+			}
+			if q.Sorts[i].Field != k.Field || q.Sorts[i].Desc != k.Desc {
+				return "", nil, fmt.Errorf("%w: keyset bound %d (%s desc=%v) must match sort prefix (%s desc=%v)",
+					ErrInvalidQuerySpec, i, k.Field, k.Desc, q.Sorts[i].Field, q.Sorts[i].Desc)
+			}
+			resolved[i] = KeysetBound{Field: col, Desc: k.Desc, Value: k.Value}
+		}
+		wb.KeysetAfter(resolved...)
 	}
 	clause, allArgs, err := wb.Build()
 	if err != nil {
@@ -537,8 +631,15 @@ func (q QuerySpec) BuildSelect(ctx context.Context, d Dialect) (string, []any, e
 	if q.Limit < 0 || q.Limit > maxLimit {
 		return "", nil, fmt.Errorf("%w: limit %d outside [0, %d]", ErrInvalidQuerySpec, q.Limit, maxLimit)
 	}
-	if q.Offset < 0 {
-		return "", nil, fmt.Errorf("%w: offset must be >= 0, got %d", ErrInvalidQuerySpec, q.Offset)
+	maxOffset, err := q.effectiveMaxOffset()
+	if err != nil {
+		return "", nil, err
+	}
+	if q.Offset < 0 || q.Offset > maxOffset {
+		return "", nil, fmt.Errorf("%w: offset %d outside [0, %d]", ErrInvalidQuerySpec, q.Offset, maxOffset)
+	}
+	if len(q.KeysetAfter) > 0 && q.Offset > 0 {
+		return "", nil, fmt.Errorf("%w: keyset and offset are mutually exclusive", ErrInvalidQuerySpec)
 	}
 	lockClause, err := d.RowLockClause(q.Lock)
 	if err != nil {
@@ -555,7 +656,7 @@ func (q QuerySpec) BuildSelect(ctx context.Context, d Dialect) (string, []any, e
 		cols[i] = prefix + d.Identifier(trimmed)
 	}
 
-	whereSQL, args, err := q.buildWhere(ctx, d, 0)
+	whereSQL, args, err := q.buildWhere(ctx, d, 0, true)
 	if err != nil {
 		return "", nil, err
 	}
@@ -616,7 +717,7 @@ func (q QuerySpec) BuildCount(ctx context.Context, d Dialect) (string, []any, er
 	if err != nil {
 		return "", nil, err
 	}
-	whereSQL, args, err := q.buildWhere(ctx, d, 0)
+	whereSQL, args, err := q.buildWhere(ctx, d, 0, false)
 	if err != nil {
 		return "", nil, err
 	}
@@ -699,7 +800,7 @@ func (q QuerySpec) BuildOptimisticUpdate(
 			origWhere(wb)
 		}
 	}
-	whereSQL, whereArgs, err := updateSpec.buildWhere(ctx, d, len(args))
+	whereSQL, whereArgs, err := updateSpec.buildWhere(ctx, d, len(args), false)
 	if err != nil {
 		return "", nil, err
 	}
