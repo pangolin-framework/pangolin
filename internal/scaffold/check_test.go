@@ -152,3 +152,67 @@ func TestUpgradeRuntimeSyncsAIGuardrailFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAuthzDesignAdvisoryExitZeroAndStrictOptIn(t *testing.T) {
+	dir := create(t, false)
+	if code, out := invoke(t, dir, "module", "add", "customauthz"); code != 0 {
+		t.Fatalf("module add customauthz failed (%d): %s", code, out)
+	}
+	modDir := filepath.Join(dir, "modules", "customauthz")
+	src := `package customauthz
+
+import (
+	"context"
+	"github.com/pangolin-framework/pangolin/security/scope"
+)
+
+type P struct{}
+
+func (P) Authorize(ctx context.Context, b scope.ScopeBinding, perm string) error {
+	return nil
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "provider.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Default: advisory emitted, exit code remains 0.
+	code, out := invoke(t, dir, "check")
+	if code != 0 {
+		t.Fatalf("advisory must NOT fail check by default (code=%d): %s", code, out)
+	}
+	if !strings.Contains(out, "[ADVISORY]") || !strings.Contains(out, "AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY") {
+		t.Fatalf("expected advisory warning in check output:\n%s", out)
+	}
+	// JSON mode includes "advisories" with ok=true.
+	code, out = invoke(t, dir, "check", "--json")
+	if code != 0 {
+		t.Fatalf("check --json must succeed with advisory (code=%d): %s", code, out)
+	}
+	var payload struct {
+		OK         bool `json:"ok"`
+		Advisories []struct {
+			Rule string `json:"rule"`
+		} `json:"advisories"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil || !payload.OK || len(payload.Advisories) != 1 || payload.Advisories[0].Rule != "AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY" {
+		t.Fatalf("unexpected check --json payload: err=%v raw=%s", err, out)
+	}
+	// Strict opt-in fails check.
+	pjPath := filepath.Join(dir, "pangolin.json")
+	raw, err := os.ReadFile(pjPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p Project
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Archguard = &ProjectArchguard{StrictAuthzDesign: true}
+	if err := os.WriteFile(pjPath, jsonBytes(p), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out = invoke(t, dir, "check")
+	if code == 0 || !strings.Contains(out, "strictAuthzDesign") {
+		t.Fatalf("expected strictAuthzDesign failure, got code=%d out=%s", code, out)
+	}
+}

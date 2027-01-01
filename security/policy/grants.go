@@ -204,11 +204,13 @@ type assignKey struct {
 // MemoryGrantStore is an in-memory, concurrency-safe GrantStore suitable for
 // tests and embedded single-process usage.
 type MemoryGrantStore struct {
-	mu          sync.RWMutex
-	grants      map[grantKey]Grant
-	roles       map[roleKey]Role
-	assignments map[assignKey]RoleAssignment
-	clock       clock.Clock
+	mu             sync.RWMutex
+	grants         map[grantKey]Grant
+	roles          map[roleKey]Role
+	assignments    map[assignKey]RoleAssignment
+	templates      map[roleTemplateKey]RoleTemplate
+	templateGrants map[templateGrantKey]RoleTemplateGrant
+	clock          clock.Clock
 }
 
 // MemoryGrantStoreOption customizes MemoryGrantStore.
@@ -226,9 +228,11 @@ func WithGrantStoreClock(c clock.Clock) MemoryGrantStoreOption {
 // NewMemoryGrantStore creates an empty in-memory GrantStore.
 func NewMemoryGrantStore(opts ...MemoryGrantStoreOption) *MemoryGrantStore {
 	m := &MemoryGrantStore{
-		grants:      map[grantKey]Grant{},
-		roles:       map[roleKey]Role{},
-		assignments: map[assignKey]RoleAssignment{},
+		grants:         map[grantKey]Grant{},
+		roles:          map[roleKey]Role{},
+		assignments:    map[assignKey]RoleAssignment{},
+		templates:      map[roleTemplateKey]RoleTemplate{},
+		templateGrants: map[templateGrantKey]RoleTemplateGrant{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -775,10 +779,259 @@ type GrantAuthorizer struct {
 	Registry         *Registry
 	Ancestry         scope.Ancestry
 	InheritableRoles map[string]bool
+
+	// Optional dynamic authorization extensions (zero values preserve legacy behavior).
+	TemplateStore  RoleTemplateStore
+	RoleResolvers  []RoleResolver
+	RuleEvaluators []RuleEvaluator
 }
 
 func validPolicyPrincipal(p scope.PrincipalRef) bool {
 	return p.ID != "" && strings.TrimSpace(p.ID) == p.ID && (p.Kind == "user" || p.Kind == "service")
+}
+
+func (a *GrantAuthorizer) effectiveTemplateStore() RoleTemplateStore {
+	if a.TemplateStore != nil {
+		return a.TemplateStore
+	}
+	if ts, ok := a.Store.(RoleTemplateStore); ok {
+		if capCheck, hasCap := a.Store.(interface{ SupportsRoleTemplates() bool }); hasCap && !capCheck.SupportsRoleTemplates() {
+			return nil
+		}
+		return ts
+	}
+	return nil
+}
+
+func (a *GrantAuthorizer) resolveAllRoles(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef) ([]string, error) {
+	baseRoles, err := a.Store.PrincipalRoleIDs(ctx, target, principal)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.RoleResolvers) == 0 {
+		return baseRoles, nil
+	}
+	seen := make(map[string]struct{}, len(baseRoles))
+	out := make([]string, 0, len(baseRoles))
+	for _, rid := range baseRoles {
+		if rid == "" {
+			continue
+		}
+		if _, dup := seen[rid]; !dup {
+			seen[rid] = struct{}{}
+			out = append(out, rid)
+		}
+	}
+	for _, r := range a.RoleResolvers {
+		if r == nil {
+			continue
+		}
+		dyn, rerr := r.ResolveRoles(ctx, target, principal)
+		if rerr != nil {
+			return nil, rerr
+		}
+		for _, rid := range dyn {
+			rid = strings.TrimSpace(rid)
+			if rid == "" {
+				continue
+			}
+			if _, dup := seen[rid]; !dup {
+				seen[rid] = struct{}{}
+				out = append(out, rid)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+type dynamicBatchMap []map[string]Decision
+
+func (a *GrantAuthorizer) prepareDynamicBatch(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, defs []PermissionDefinition, scopeKind string) (dynamicBatchMap, error) {
+	if len(a.RuleEvaluators) == 0 {
+		return nil, nil
+	}
+	hasBatch := false
+	for _, ev := range a.RuleEvaluators {
+		if _, ok := ev.(BatchRuleEvaluator); ok {
+			hasBatch = true
+			break
+		}
+	}
+	if !hasBatch {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(defs))
+	codes := make([]string, 0, len(defs))
+	addCode := func(code string) {
+		if code == "" {
+			return
+		}
+		if _, dup := seen[code]; !dup {
+			seen[code] = struct{}{}
+			codes = append(codes, code)
+		}
+	}
+	for _, d := range defs {
+		if !d.AllowsScopeKind(scopeKind) {
+			continue
+		}
+		addCode(d.Code)
+		if a.Registry != nil {
+			for _, anc := range a.Registry.Ancestors(d.Code) {
+				addCode(anc)
+			}
+		}
+	}
+	if len(codes) == 0 {
+		return nil, nil
+	}
+	slices.Sort(codes)
+	out := make(dynamicBatchMap, len(a.RuleEvaluators))
+	for i, ev := range a.RuleEvaluators {
+		bev, ok := ev.(BatchRuleEvaluator)
+		if !ok || bev == nil {
+			continue
+		}
+		res, err := bev.EvaluateBatch(ctx, target, principal, codes)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+func (a *GrantAuthorizer) evalDynamicRules(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string, batch dynamicBatchMap) (Decision, error) {
+	if len(a.RuleEvaluators) == 0 {
+		return Abstain, nil
+	}
+	denied := false
+	allowed := false
+	for i, ev := range a.RuleEvaluators {
+		if ev == nil {
+			continue
+		}
+		var (
+			d   Decision
+			err error
+		)
+		if i < len(batch) && batch[i] != nil {
+			d = batch[i][permission]
+		} else {
+			d, err = ev.Evaluate(ctx, target, principal, permission)
+			if err != nil {
+				return Abstain, err
+			}
+		}
+		switch d {
+		case Deny:
+			denied = true
+		case Allow:
+			allowed = true
+		case Abstain:
+		default:
+			return Abstain, fmt.Errorf("%w: invalid dynamic rule decision %d", ErrInvalid, d)
+		}
+	}
+	if denied {
+		return Deny, nil
+	}
+	if allowed {
+		return Allow, nil
+	}
+	return Abstain, nil
+}
+
+func (a *GrantAuthorizer) snapshotCombinedRules(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (Rules, error) {
+	tplStore := a.effectiveTemplateStore()
+	if tplStore == nil || len(roleIDs) == 0 {
+		return a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
+	}
+	var (
+		rules       Rules
+		instRoleDec = make(map[string]Decision, len(roleIDs))
+	)
+	if lister, ok := a.Store.(PermissionGrantLister); ok {
+		grants, err := lister.ListGrantsForPermission(ctx, target, permission)
+		if err != nil {
+			return Rules{}, err
+		}
+		canonicalPrincipal := PrincipalKey(principal)
+		roleSet := make(map[string]bool, len(roleIDs))
+		for _, rid := range roleIDs {
+			roleSet[rid] = true
+		}
+		for _, g := range grants {
+			if g.Permission != permission {
+				continue
+			}
+			switch g.Provider {
+			case ProviderUser:
+				if g.Scope == target && (g.ProviderKey == canonicalPrincipal || (principal.Kind == "user" && g.ProviderKey == principal.ID)) {
+					rules.User = mergeUserDecision(rules.User, g.Decision)
+				}
+			case ProviderRole:
+				if g.Scope == target && roleSet[g.ProviderKey] && g.Decision != Abstain {
+					instRoleDec[g.ProviderKey] = g.Decision
+				}
+			case ProviderTenant:
+				if g.Scope == target && g.ProviderKey == target.TenantID {
+					rules.Tenant = g.Decision
+				}
+			case ProviderSystem:
+				if g.Scope == (scope.ScopeRef{}) && g.ProviderKey == "system" {
+					rules.System = g.Decision
+				}
+			}
+		}
+	} else {
+		baseRules, err := a.Store.SnapshotRules(ctx, target, principal, nil, permission)
+		if err != nil {
+			return Rules{}, err
+		}
+		rules = baseRules
+		roleGrants, err := a.Store.ListGrants(ctx, target, ProviderRole, "")
+		if err != nil {
+			return Rules{}, err
+		}
+		roleSet := make(map[string]bool, len(roleIDs))
+		for _, rid := range roleIDs {
+			roleSet[rid] = true
+		}
+		for _, g := range roleGrants {
+			if g.Permission == permission && roleSet[g.ProviderKey] && g.Decision != Abstain {
+				instRoleDec[g.ProviderKey] = g.Decision
+			}
+		}
+	}
+	missing := make([]string, 0, len(roleIDs))
+	for _, rid := range roleIDs {
+		if _, hasInst := instRoleDec[rid]; !hasInst {
+			missing = append(missing, rid)
+		}
+	}
+	var tplDec map[string]Decision
+	if len(missing) > 0 {
+		var err error
+		tplDec, err = tplStore.SnapshotTemplateRules(ctx, target.TenantID, target.Kind, missing, permission)
+		if err != nil {
+			return Rules{}, err
+		}
+	}
+	rules.Roles = make([]Decision, 0, len(roleIDs))
+	for _, rid := range roleIDs {
+		if d, hasInst := instRoleDec[rid]; hasInst {
+			if d != Abstain {
+				rules.Roles = append(rules.Roles, d)
+			}
+			continue
+		}
+		if d, hasTpl := tplDec[rid]; hasTpl && d != Abstain {
+			rules.Roles = append(rules.Roles, d)
+		}
+	}
+	return rules, nil
 }
 
 // Authorize implements Authorizer for the current trusted scope binding.
@@ -805,7 +1058,7 @@ func (a *GrantAuthorizer) prepareEvaluation(ctx context.Context, target scope.Sc
 			return nil, fmt.Errorf("%w: %w", scope.ErrDenied, err)
 		}
 	}
-	return a.Store.PrincipalRoleIDs(ctx, target, principal)
+	return a.resolveAllRoles(ctx, target, principal)
 }
 
 func (a *GrantAuthorizer) filterInheritableRoles(ctx context.Context, target scope.ScopeRef, roleIDs []string) ([]string, error) {
@@ -851,7 +1104,7 @@ func hasLayerExplicitDeny(rules Rules, providers ...ProviderKind) bool {
 func (a *GrantAuthorizer) snapshotWithPermissionAncestors(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, roleIDs []string, permission string) (permRules Rules, ancDenied bool, anyAncDenied bool, err error) {
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
-			ar, e := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
+			ar, e := a.snapshotCombinedRules(ctx, target, principal, roleIDs, anc)
 			if e != nil {
 				return Rules{}, false, false, e
 			}
@@ -863,7 +1116,7 @@ func (a *GrantAuthorizer) snapshotWithPermissionAncestors(ctx context.Context, t
 			}
 		}
 	}
-	permRules, err = a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
+	permRules, err = a.snapshotCombinedRules(ctx, target, principal, roleIDs, permission)
 	return permRules, ancDenied, anyAncDenied, err
 }
 
@@ -874,7 +1127,7 @@ func (a *GrantAuthorizer) scopeBindingFor(ctx context.Context, target scope.Scop
 	return scope.ScopeBinding{Ref: target, Principal: principal}
 }
 
-func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string, targetRoleIDs []string) (bool, error) {
+func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string, targetRoleIDs []string, batch dynamicBatchMap) (bool, error) {
 	binding := a.scopeBindingFor(ctx, target, principal)
 	ancestors, err := a.Ancestry.Ancestors(ctx, binding)
 	if err != nil {
@@ -895,16 +1148,35 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 	if hasLayerExplicitDeny(targetRules, ProviderSystem, ProviderTenant) {
 		return false, nil
 	}
+	// 3. Dynamic rule explicit deny on permission ancestors or target permission.
+	if a.Registry != nil && len(a.RuleEvaluators) > 0 {
+		for _, anc := range a.Registry.Ancestors(permission) {
+			da, derr := a.evalDynamicRules(ctx, target, principal, anc, batch)
+			if derr != nil {
+				return false, derr
+			}
+			if da == Deny {
+				return false, nil
+			}
+		}
+	}
+	dynDec, err := a.evalDynamicRules(ctx, target, principal, permission, batch)
+	if err != nil {
+		return false, err
+	}
+	if dynDec == Deny {
+		return false, nil
+	}
 
 	type ancEval struct {
-		node        scope.AncestorNode
-		allRoles    []string
-		inhRoles    []string
-		allRules    Rules
-		allAncDeny  bool
-		posRules    Rules
-		posAncDeny  bool
-		posLoaded   bool
+		node       scope.AncestorNode
+		allRoles   []string
+		inhRoles   []string
+		allRules   Rules
+		allAncDeny bool
+		posRules   Rules
+		posAncDeny bool
+		posLoaded  bool
 	}
 	evals := make([]ancEval, len(ancestors))
 	for i, anc := range ancestors {
@@ -973,7 +1245,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 				return false, nil
 			}
 		}
-		return false, nil
+		return dynDec == Allow && targetRules.User == Abstain && !RulesExplicitlyDenied(targetRules), nil
 	}
 
 	// Default: ParallelDenyWins (fail-closed intersection).
@@ -998,7 +1270,7 @@ func (a *GrantAuthorizer) evaluateWithAncestry(ctx context.Context, target scope
 			return true, nil
 		}
 	}
-	return false, nil
+	return dynDec == Allow && targetRules.User == Abstain && !RulesExplicitlyDenied(targetRules), nil
 }
 
 // AuthorizePrincipal implements PrincipalAuthorizer by evaluating positive
@@ -1010,7 +1282,7 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 		return err
 	}
 	if a.Ancestry != nil {
-		ok, err := a.evaluateWithAncestry(ctx, target, principal, permission, roleIDs)
+		ok, err := a.evaluateWithAncestry(ctx, target, principal, permission, roleIDs, nil)
 		if err != nil {
 			return err
 		}
@@ -1021,29 +1293,46 @@ func (a *GrantAuthorizer) AuthorizePrincipal(ctx context.Context, target scope.S
 	}
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
-			ancRules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
+			ancRules, err := a.snapshotCombinedRules(ctx, target, principal, roleIDs, anc)
 			if err != nil {
 				return err
 			}
 			if RulesExplicitlyDenied(ancRules) && !Allowed(ancRules) {
 				return scope.ErrDenied
 			}
+			dynAnc, err := a.evalDynamicRules(ctx, target, principal, anc, nil)
+			if err != nil {
+				return err
+			}
+			if dynAnc == Deny {
+				return scope.ErrDenied
+			}
 		}
 	}
-	rules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
+	rules, err := a.snapshotCombinedRules(ctx, target, principal, roleIDs, permission)
 	if err != nil {
 		return err
 	}
-	if !Allowed(rules) {
+	dynDec, err := a.evalDynamicRules(ctx, target, principal, permission, nil)
+	if err != nil {
+		return err
+	}
+	if dynDec == Deny {
 		return scope.ErrDenied
 	}
-	return nil
+	if Allowed(rules) {
+		return nil
+	}
+	if dynDec == Allow && !RulesExplicitlyDenied(rules) {
+		return nil
+	}
+	return scope.ErrDenied
 }
 
 // CheckRestrictions implements RestrictionChecker by verifying scope-kind
 // validity and ensuring no explicit deny exists on the permission or any
-// ancestor across user, role, tenant, or system layers (and scope ancestors
-// when Ancestry is configured). It never grants positive access.
+// ancestor across user, role, tenant, system, template, or dynamic rule layers
+// (and scope ancestors when Ancestry is configured). It never grants positive access.
 func (a *GrantAuthorizer) CheckRestrictions(ctx context.Context, target scope.ScopeRef, principal scope.PrincipalRef, permission string) error {
 	roleIDs, err := a.prepareEvaluation(ctx, target, principal, permission)
 	if err != nil {
@@ -1070,20 +1359,34 @@ func (a *GrantAuthorizer) CheckRestrictions(ctx context.Context, target scope.Sc
 	}
 	if a.Registry != nil {
 		for _, anc := range a.Registry.Ancestors(permission) {
-			ancRules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, anc)
+			ancRules, err := a.snapshotCombinedRules(ctx, target, principal, roleIDs, anc)
 			if err != nil {
 				return err
 			}
 			if RulesExplicitlyDenied(ancRules) {
 				return scope.ErrDenied
 			}
+			dynAnc, err := a.evalDynamicRules(ctx, target, principal, anc, nil)
+			if err != nil {
+				return err
+			}
+			if dynAnc == Deny {
+				return scope.ErrDenied
+			}
 		}
 	}
-	rules, err := a.Store.SnapshotRules(ctx, target, principal, roleIDs, permission)
+	rules, err := a.snapshotCombinedRules(ctx, target, principal, roleIDs, permission)
 	if err != nil {
 		return err
 	}
 	if RulesExplicitlyDenied(rules) {
+		return scope.ErrDenied
+	}
+	dynDec, err := a.evalDynamicRules(ctx, target, principal, permission, nil)
+	if err != nil {
+		return err
+	}
+	if dynDec == Deny {
 		return scope.ErrDenied
 	}
 	return nil
@@ -1102,11 +1405,15 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	roleIDs, err := a.Store.PrincipalRoleIDs(ctx, b.Ref, b.Principal)
+	roleIDs, err := a.resolveAllRoles(ctx, b.Ref, b.Principal)
 	if err != nil {
 		return nil, err
 	}
 	defs := a.Registry.All()
+	batch, err := a.prepareDynamicBatch(ctx, b.Ref, b.Principal, defs, b.Ref.Kind)
+	if err != nil {
+		return nil, err
+	}
 	if a.Ancestry != nil {
 		var effective []string
 		for _, d := range defs {
@@ -1116,7 +1423,7 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			allowed, err := a.evaluateWithAncestry(ctx, b.Ref, b.Principal, d.Code, roleIDs)
+			allowed, err := a.evaluateWithAncestry(ctx, b.Ref, b.Principal, d.Code, roleIDs, batch)
 			if err != nil {
 				return nil, err
 			}
@@ -1145,15 +1452,23 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rules, err := a.Store.SnapshotRules(ctx, b.Ref, b.Principal, roleIDs, d.Code)
+		rules, err := a.snapshotCombinedRules(ctx, b.Ref, b.Principal, roleIDs, d.Code)
 		if err != nil {
 			return nil, err
+		}
+		dynDec, err := a.evalDynamicRules(ctx, b.Ref, b.Principal, d.Code, batch)
+		if err != nil {
+			return nil, err
+		}
+		if dynDec == Deny {
+			deniedAncestors[d.Code] = true
+			continue
 		}
 		isAllowed := Allowed(rules)
 		if RulesExplicitlyDenied(rules) && !isAllowed {
 			deniedAncestors[d.Code] = true
 		}
-		if isAllowed {
+		if isAllowed || (dynDec == Allow && !RulesExplicitlyDenied(rules)) {
 			allowedSet[d.Code] = true
 		}
 	}
@@ -1167,6 +1482,16 @@ func (a *GrantAuthorizer) EffectivePermissions(ctx context.Context) ([]string, e
 			if deniedAncestors[anc] {
 				blocked = true
 				break
+			}
+			if len(a.RuleEvaluators) > 0 {
+				dynAnc, derr := a.evalDynamicRules(ctx, b.Ref, b.Principal, anc, batch)
+				if derr != nil {
+					return nil, derr
+				}
+				if dynAnc == Deny {
+					blocked = true
+					break
+				}
 			}
 		}
 		if !blocked {
@@ -1208,14 +1533,23 @@ func WithPermissionCodes(readCode, manageCode string) ManagerOption {
 	}
 }
 
+// WithRoleTemplateStore attaches a RoleTemplateStore for managing scope-kind
+// role templates from the tenant control plane.
+func WithRoleTemplateStore(ts RoleTemplateStore) ManagerOption {
+	return func(m *Manager) {
+		m.templateStore = ts
+	}
+}
+
 // Manager is the authorized application port for managing custom roles,
 // role assignments, and permission grants within the active scope.
 type Manager struct {
-	store      GrantStore
-	registry   *Registry
-	authorizer Authorizer
-	readPerm   string
-	managePerm string
+	store         GrantStore
+	templateStore RoleTemplateStore
+	registry      *Registry
+	authorizer    Authorizer
+	readPerm      string
+	managePerm    string
 }
 
 // NewManager constructs a permission management service. When authorizer is nil,
@@ -1237,6 +1571,13 @@ func NewManager(store GrantStore, registry *Registry, authorizer Authorizer, opt
 	for _, opt := range opts {
 		if opt != nil {
 			opt(m)
+		}
+	}
+	if m.templateStore == nil {
+		if ts, ok := store.(RoleTemplateStore); ok {
+			if capCheck, hasCap := store.(interface{ SupportsRoleTemplates() bool }); !hasCap || capCheck.SupportsRoleTemplates() {
+				m.templateStore = ts
+			}
 		}
 	}
 	return m, nil
@@ -1463,4 +1804,110 @@ func (m *Manager) UnassignRole(ctx context.Context, principal scope.PrincipalRef
 	}
 	b, _ := scope.Current(ctx)
 	return m.store.UnassignRole(ctx, b.Ref, principal, roleID)
+}
+
+func (m *Manager) requireTenantScope(ctx context.Context, perm string) (scope.ScopeBinding, error) {
+	if m == nil || m.templateStore == nil {
+		return scope.ScopeBinding{}, ErrInvalid
+	}
+	if err := Require(ctx, m.authorizer, perm, nil); err != nil {
+		return scope.ScopeBinding{}, err
+	}
+	b, ok := scope.Current(ctx)
+	if !ok || b.Ref.Kind != "tenant" {
+		return scope.ScopeBinding{}, fmt.Errorf("%w: role templates must be managed from tenant scope", scope.ErrDenied)
+	}
+	return b, nil
+}
+
+// CreateRoleTemplate creates a tenant-scoped role template for targetScopeKind.
+func (m *Manager) CreateRoleTemplate(ctx context.Context, targetScopeKind, id, name, description string) (RoleTemplate, error) {
+	b, err := m.requireTenantScope(ctx, m.managePerm)
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	return m.templateStore.CreateRoleTemplate(ctx, RoleTemplate{
+		TenantID:        b.Ref.TenantID,
+		TargetScopeKind: targetScopeKind,
+		ID:              id,
+		Name:            name,
+		Description:     description,
+		IsStatic:        false,
+	})
+}
+
+// UpdateRoleTemplate updates a tenant-scoped role template with optimistic locking.
+func (m *Manager) UpdateRoleTemplate(ctx context.Context, targetScopeKind, id, name, description string, expectedVersion int64) (RoleTemplate, error) {
+	b, err := m.requireTenantScope(ctx, m.managePerm)
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	return m.templateStore.UpdateRoleTemplate(ctx, RoleTemplate{
+		TenantID:        b.Ref.TenantID,
+		TargetScopeKind: targetScopeKind,
+		ID:              id,
+		Name:            name,
+		Description:     description,
+	}, expectedVersion)
+}
+
+// DeleteRoleTemplate deletes a non-static tenant-scoped role template and its grants.
+func (m *Manager) DeleteRoleTemplate(ctx context.Context, targetScopeKind, roleID string) error {
+	b, err := m.requireTenantScope(ctx, m.managePerm)
+	if err != nil {
+		return err
+	}
+	return m.templateStore.DeleteRoleTemplate(ctx, b.Ref.TenantID, targetScopeKind, roleID)
+}
+
+// GetRoleTemplate retrieves one tenant-scoped role template.
+func (m *Manager) GetRoleTemplate(ctx context.Context, targetScopeKind, roleID string) (RoleTemplate, error) {
+	b, err := m.requireTenantScope(ctx, m.readPerm)
+	if err != nil {
+		return RoleTemplate{}, err
+	}
+	return m.templateStore.GetRoleTemplate(ctx, b.Ref.TenantID, targetScopeKind, roleID)
+}
+
+// ListRoleTemplates lists tenant-scoped role templates for targetScopeKind.
+func (m *Manager) ListRoleTemplates(ctx context.Context, targetScopeKind string) ([]RoleTemplate, error) {
+	b, err := m.requireTenantScope(ctx, m.readPerm)
+	if err != nil {
+		return nil, err
+	}
+	return m.templateStore.ListRoleTemplates(ctx, b.Ref.TenantID, targetScopeKind)
+}
+
+// SetTemplateGrant sets a permission grant on a tenant-scoped role template,
+// validating permission applicability against targetScopeKind (not tenant).
+func (m *Manager) SetTemplateGrant(ctx context.Context, targetScopeKind, roleID, permission string, decision Decision) error {
+	b, err := m.requireTenantScope(ctx, m.managePerm)
+	if err != nil {
+		return err
+	}
+	if err := ValidateScopeKind(targetScopeKind); err != nil {
+		return err
+	}
+	if err := m.registry.ValidateForScope(permission, targetScopeKind); err != nil {
+		return err
+	}
+	if _, err := m.templateStore.GetRoleTemplate(ctx, b.Ref.TenantID, targetScopeKind, roleID); err != nil {
+		return err
+	}
+	return m.templateStore.SetTemplateGrant(ctx, RoleTemplateGrant{
+		TenantID:        b.Ref.TenantID,
+		TargetScopeKind: targetScopeKind,
+		RoleID:          roleID,
+		Permission:      permission,
+		Decision:        decision,
+	})
+}
+
+// ListTemplateGrants lists permission grants on a tenant-scoped role template.
+func (m *Manager) ListTemplateGrants(ctx context.Context, targetScopeKind, roleID string) ([]RoleTemplateGrant, error) {
+	b, err := m.requireTenantScope(ctx, m.readPerm)
+	if err != nil {
+		return nil, err
+	}
+	return m.templateStore.ListTemplateGrants(ctx, b.Ref.TenantID, targetScopeKind, roleID)
 }

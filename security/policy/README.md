@@ -13,3 +13,10 @@
 在同一個可信 Scope binding 下，`Manager.EffectivePermissions(ctx)` 依權限碼排序，只列出 Registry 已宣告、適用此 Scope 且通過 `Require(ctx, mgr.Authorizer(), code, nil)` 的權限。一般拒絕會略過該項，授權來源故障或取消會讓整次查詢失敗。呼叫端仍須在操作時檢查特定資源。
 
 `NewManager(store, registry, nil)` 使用 `GrantAuthorizer`，只評估同一 Scope 的 Grant 與父權限拒絕。若組織治理由 Scope Registry 執行，第三個參數請傳入該 Registry。自訂授權器會逐項收到檢查，請留意大型權限集的查詢成本。
+
+## 動態授權 SPI 與 Scope-Kind 角色模板
+
+- `RoleResolver`、`RuleEvaluator` 與 `BatchRuleEvaluator` 為選配唯讀貢獻介面，掛載於 `GrantAuthorizer.{RoleResolvers, RuleEvaluators}`；零值維持既有行為不變。
+- `RoleTemplateStore`（遷移 `4980001_policy_role_templates.sql`）提供跨三庫共用的 Scope-Kind 角色模板（不改動既有 `GrantStore` 18 個方法）。同角色覆寫優先序為 `單一實例 permission_grants > 租戶 role_template_grants > 系統 role_template_grants (tenant_id='')`；跨角色間仍採 `Deny` 優先。
+- `Manager` 管理模板時必須位於 `tenant` Scope，並以 `targetScopeKind` 驗證權限碼的 `AllowedScopeKinds`。
+- 外部權威整合請優先使用 `security/scope/external`（Mode C），勿於 `ScopeProvider.Authorize` 硬寫規則。

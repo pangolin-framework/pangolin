@@ -39,6 +39,14 @@ func (c CLI) runArchguardCheck(p Project) ([]archguard.Violation, error) {
 	return vs, nil
 }
 
+func (c CLI) runAuthzDesignCheck(p Project) (archguard.AuthzDesignReport, error) {
+	return archguard.CheckAuthzDesign(archguard.AuthzDesignConfig{
+		RootDir:    c.Dir,
+		ModulePath: "example.com/" + p.Name,
+		SkipDirs:   []string{"framework"},
+	})
+}
+
 func (c CLI) checkProject(args []string) error {
 	var asJSON bool
 	f, err := c.flags("check", args, func(f *flag.FlagSet) {
@@ -61,24 +69,39 @@ func (c CLI) checkProject(args []string) error {
 	if err != nil {
 		return err
 	}
+	designReport, err := c.runAuthzDesignCheck(p)
+	if err != nil {
+		return err
+	}
+	advisories := designReport.Warnings
+	strictAdvisories := p.Archguard != nil && p.Archguard.StrictAuthzDesign
+	ok := len(vs) == 0 && (!strictAdvisories || len(advisories) == 0)
+
 	if asJSON {
 		payload := struct {
-			OK         bool                  `json:"ok"`
-			Violations []archguard.Violation `json:"violations"`
+			OK         bool                           `json:"ok"`
+			Violations []archguard.Violation          `json:"violations"`
+			Advisories []archguard.AuthzDesignWarning `json:"advisories,omitempty"`
 		}{
-			OK:         len(vs) == 0,
+			OK:         ok,
 			Violations: vs,
+			Advisories: advisories,
 		}
 		raw, mErr := json.MarshalIndent(payload, "", "  ")
 		if mErr != nil {
 			return mErr
 		}
 		fmt.Fprintln(c.Out, string(raw))
-	} else if len(vs) == 0 {
-		fmt.Fprintln(c.Out, "[PASS] archguard check")
 	} else {
-		for _, v := range vs {
-			fmt.Fprintln(c.Out, v.String())
+		if len(vs) == 0 {
+			fmt.Fprintln(c.Out, "[PASS] archguard check")
+		} else {
+			for _, v := range vs {
+				fmt.Fprintln(c.Out, v.String())
+			}
+		}
+		for _, w := range advisories {
+			fmt.Fprintln(c.Out, w.String())
 		}
 	}
 	if len(vs) > 0 {
@@ -87,6 +110,9 @@ func (c CLI) checkProject(args []string) error {
 			rules = append(rules, v.Rule)
 		}
 		return fmt.Errorf("archguard check failed (%d violation(s): %s)", len(vs), strings.Join(rules, ", "))
+	}
+	if strictAdvisories && len(advisories) > 0 {
+		return fmt.Errorf("archguard strictAuthzDesign failed (%d advisory warning(s): %s)", len(advisories), archguard.RuleAuthzCustomScopeAuthorizeAdvisory)
 	}
 	return nil
 }

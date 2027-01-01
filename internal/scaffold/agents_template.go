@@ -21,7 +21,7 @@ const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
    - Transactions: «persistence/uow» + «database.Current(ctx)» / «database.CurrentWithScope(ctx)» and «database.CurrentOwner(ctx)».
    - Seeding: «persistence/seed.Runner» via «pangolin seed --dry-run» before applying.
    - Guardrails: «tools/archguard» (static checks enforced by «pangolin check» and «archguard_test.go»).
-   - Authorization: «security/policy» («PermissionDefinition», «policy.Require», «ResourcePolicy»).
+   - Authorization: «security/policy» («PermissionDefinition», «policy.Require», «ResourcePolicy», «RoleTemplateStore», «RoleResolver», «BatchRuleEvaluator»), «security/scope/external» (Mode C external authority), «modules/externalcred» (OAuth2 PKCE without «id_token» + machine tokens), and «modules/decisions/policy» (CEL/DMN bridge).
    - Outbound HTTP: «platform/httpclient» (dial-time SSRF guard, circuit breaker, idempotent retries).
    - HTTP web edge: «transport/http» («NewCORSMiddleware», «NewCSRFProtector», «NewVersionedRouterWithConfig», «SSEEndpoint», «StreamUploadEndpoint», «StreamDownloadEndpoint»).
 
@@ -29,6 +29,25 @@ const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
    - NEVER add «IsAdmin»/«HasRole»/«RequireRole» fields or helpers, and NEVER compare role strings («"admin"», «"superadmin"», «"owner"») in business code (breaks creator-bound API key ceilings and explicit denies).
    - Use dual permissions for owner-or-privileged actions: check «<module>.update» at endpoint entry and, when «existing.CreatorID != principal.ID», call «policy.Require(ctx, authz, "<module>.update.any", nil)».
    - Every «transport/*Endpoint» call must supply «transport.WithPermission(...)» or «transport.WithPublicEntry("reason", fn)».
+   - **4-Tier Dynamic Authorization Decision Ladder (NEVER jump straight to custom «ScopeProvider.Authorize»)**:
+     1. External role mapping (Git/K8s/IAM) -> «security/scope/external» + «policy.RoleResolver» + «RoleTemplateStore» -> «*policy.GrantAuthorizer» (scaffold: «pangolin module add <name> --preset scope --kind <kind> --parent tenant --authority external»).
+     2. Attribute/time/decision-table rules -> «policy.RuleEvaluator» / «BatchRuleEvaluator» or «modules/decisions/policy» (CEL/DMN, «Undetermined» fails closed).
+     3. Single-row ownership/state -> «policy.ResourcePolicy» inside UOW (no remote HTTP inside write tx).
+     4. Last resort only -> «external.ProviderConfig.CustomAuthorizeEscapeHatch» (requires non-empty «CustomAuthorizeReason», emits startup warning, still enforces «identity.CheckDelegation» and «Restrictions»).
+   - Minimal external-authority wiring (< 30 lines):
+     «««go
+     ga := &policy.GrantAuthorizer{Store: store, Registry: polReg}
+     prov, err := external.NewProvider(external.ProviderConfig{
+         Kind: "git.repo",
+         Parents: []scope.ParentEdge{{ParentKind: "tenant", Mode: scope.GovernanceOnly}},
+         Identity: idFn, Permissions: ga, Clock: clk,
+         FetchAuthority: func(ctx context.Context, p scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
+             return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+         },
+     })
+     ga.RoleResolvers = []policy.RoleResolver{prov}
+     ga.RuleEvaluators = []policy.RuleEvaluator{prov}
+     »»»
 
 3. **Zero Escape Budget & External Gate**:
    - Run «pangolin check» and «go test ./...» before committing (also wired in «.githooks/pre-commit» and «pangolin doctor»).

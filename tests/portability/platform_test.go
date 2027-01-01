@@ -45,6 +45,8 @@ import (
 	stfdb "github.com/pangolin-framework/pangolin/modules/decisions/stateful/database"
 	"github.com/pangolin-framework/pangolin/modules/deviceauth"
 	devdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
+	"github.com/pangolin-framework/pangolin/modules/externalcred"
+	ecdb "github.com/pangolin-framework/pangolin/modules/externalcred/database"
 	fm "github.com/pangolin-framework/pangolin/modules/filemanagement"
 	fmdb "github.com/pangolin-framework/pangolin/modules/filemanagement/database"
 	modid "github.com/pangolin-framework/pangolin/modules/identity"
@@ -98,6 +100,7 @@ import (
 	i18ndb "github.com/pangolin-framework/pangolin/platform/i18n/database"
 	"github.com/pangolin-framework/pangolin/platform/jobs"
 	jobsdb "github.com/pangolin-framework/pangolin/platform/jobs/database"
+	"github.com/pangolin-framework/pangolin/platform/lock"
 	"github.com/pangolin-framework/pangolin/platform/sequence"
 	"github.com/pangolin-framework/pangolin/platform/settings"
 	settingsdb "github.com/pangolin-framework/pangolin/platform/settings/database"
@@ -109,6 +112,7 @@ import (
 	"github.com/pangolin-framework/pangolin/security/policy"
 	policydb "github.com/pangolin-framework/pangolin/security/policy/database"
 	"github.com/pangolin-framework/pangolin/security/scope"
+	"github.com/pangolin-framework/pangolin/security/scope/external"
 	"github.com/pangolin-framework/pangolin/security/scope/hierarchy"
 	"github.com/pangolin-framework/pangolin/tenancy"
 	tenancydb "github.com/pangolin-framework/pangolin/tenancy/database"
@@ -161,6 +165,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		"idempotency":        idempotency.MigrationsFor(dialect.Engine),
 		"jobs":               jobsdb.MigrationsFor(dialect.Engine),
 		"keyring":            keyringdb.MigrationsFor(dialect.Engine),
+		"externalcred":       ecdb.MigrationsFor(dialect.Engine),
 		"permissions":        policydb.MigrationsFor(dialect.Engine),
 		"settings":           settingsdb.MigrationsFor(dialect.Engine),
 		"identity":           iddb.MigrationsFor(dialect.Engine),
@@ -210,6 +215,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		{Module: "idempotency", DependsOn: []string{"events"}, Directory: "idempotency"},
 		{Module: "jobs", DependsOn: []string{"idempotency"}, Directory: "jobs"},
 		{Module: "keyring", DependsOn: []string{"jobs"}, Directory: "keyring"},
+		{Module: "externalcred", DependsOn: []string{"keyring"}, Directory: "externalcred"},
 		{Module: "permissions", DependsOn: []string{"keyring"}, Directory: "permissions"},
 		{Module: "settings", DependsOn: []string{"permissions"}, Directory: "settings"},
 		{Module: "identity", DependsOn: []string{"settings"}, Directory: "identity"},
@@ -249,7 +255,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	if dialect.Engine == dbport.EnginePostgres {
 		mods = append(mods, migration.ModuleMigrations{Module: "scopecatalog", DependsOn: []string{"scope"}, Directory: "scopecatalog"})
 	}
-	runner, err := migration.New(h.AdminDB, dialect, sources, 4970006, 5000000)
+	runner, err := migration.New(h.AdminDB, dialect, sources, 4980002, 5000000)
 	if err != nil {
 		t.Fatalf("[%s] migration.New: %v", h.Name, err)
 	}
@@ -789,6 +795,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	}
 	krMgr, err := keyring.NewManager(krStore, keyring.WithAutoInit(map[string]keyring.Algorithm{
 		keyring.PurposeSettingsEncryption: keyring.AlgAES256GCM,
+		keyring.PurposeExternalCred:       keyring.AlgAES256GCM,
 	}))
 	if err != nil {
 		t.Fatalf("[%s] keyring.NewManager: %v", h.Name, err)
@@ -2517,6 +2524,9 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 	t.Run("V012ModulesPortability", func(t *testing.T) {
 		testV012ModulesPortability(t, h, dialect, mgr, aliceCtx, idSvc)
 	})
+	t.Run("ExternalAuthzPortability", func(t *testing.T) {
+		testExternalAuthzPortability(t, h, dialect, aliceCtx, alice, polStore, enc)
+	})
 	t.Run("CachePortability", func(t *testing.T) {
 		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
 	})
@@ -3030,6 +3040,220 @@ type staleGroupCleanup struct {
 
 func (s staleGroupCleanup) RemoveUserFromAllGroups(ctx context.Context, tenantID, userID string) error {
 	return s.UpdateGroup(ctx, s.group, s.group.Version+1)
+}
+
+func testExternalAuthzPortability(
+	t *testing.T,
+	h engineHarness,
+	dialect dbport.Dialect,
+	aliceCtx context.Context,
+	alice scope.PrincipalRef,
+	polStore *policydb.Store,
+	enc keyring.EnvelopeEncryptor,
+) {
+	t.Helper()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	b, ok := scope.Current(aliceCtx)
+	if !ok {
+		t.Fatalf("[%s] ExternalAuthzPortability missing scope binding", h.Name)
+	}
+	tenantID := b.Ref.TenantID
+
+	// Part A: 4980001 policy.RoleTemplateStore across SQLite / PostgreSQL / MySQL.
+	ciReg, err := policy.NewRegistry(policy.DefinitionProviderFunc(func(db *policy.DefinitionBuilder) error {
+		db.Add(policy.PermissionDefinition{Code: "ci.repo.read", Group: "ci", AllowedScopeKinds: []string{"git.repo"}})
+		db.Add(policy.PermissionDefinition{Code: "ci.build.trigger", Group: "ci", Parent: "ci.repo.read", AllowedScopeKinds: []string{"git.repo"}})
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("[%s] ci registry: %v", h.Name, err)
+	}
+	sysCtx := context.Background()
+	if _, err := polStore.CreateRoleTemplate(sysCtx, policy.RoleTemplate{
+		TenantID: "", TargetScopeKind: "git.repo", ID: "git.writer", Name: "Git Writer", IsStatic: true,
+	}); err != nil {
+		t.Fatalf("[%s] CreateRoleTemplate(system): %v", h.Name, err)
+	}
+	for _, perm := range []string{"ci.repo.read", "ci.build.trigger"} {
+		if err := polStore.SetTemplateGrant(sysCtx, policy.RoleTemplateGrant{
+			TenantID: "", TargetScopeKind: "git.repo", RoleID: "git.writer", Permission: perm, Decision: policy.Allow,
+		}); err != nil {
+			t.Fatalf("[%s] SetTemplateGrant(system %s): %v", h.Name, perm, err)
+		}
+	}
+	tenantTpl, err := polStore.CreateRoleTemplate(aliceCtx, policy.RoleTemplate{
+		TenantID: tenantID, TargetScopeKind: "git.repo", ID: "git.writer", Name: "Tenant Git Writer",
+	})
+	if err != nil || tenantTpl.Version != 1 {
+		t.Fatalf("[%s] CreateRoleTemplate(tenant) = (%+v, %v)", h.Name, tenantTpl, err)
+	}
+	if _, err := polStore.UpdateRoleTemplate(aliceCtx, tenantTpl, 99); !errors.Is(err, policy.ErrConflict) {
+		t.Fatalf("[%s] UpdateRoleTemplate stale version = %v, want ErrConflict", h.Name, err)
+	}
+	tenantTpl.Description = "tenant override"
+	updatedTpl, err := polStore.UpdateRoleTemplate(aliceCtx, tenantTpl, 1)
+	if err != nil || updatedTpl.Version != 2 {
+		t.Fatalf("[%s] UpdateRoleTemplate = (%+v, %v)", h.Name, updatedTpl, err)
+	}
+	if err := polStore.SetTemplateGrant(aliceCtx, policy.RoleTemplateGrant{
+		TenantID: tenantID, TargetScopeKind: "git.repo", RoleID: "git.writer", Permission: "ci.build.trigger", Decision: policy.Deny,
+	}); err != nil {
+		t.Fatalf("[%s] SetTemplateGrant(tenant deny): %v", h.Name, err)
+	}
+	ga := &policy.GrantAuthorizer{Store: polStore, Registry: ciReg}
+	idFn := func(context.Context) (scope.PrincipalRef, string, bool) { return alice, tenantID, true }
+	extProv, err := external.NewProvider(external.ProviderConfig{
+		Kind:        "git.repo",
+		Identity:    idFn,
+		Permissions: ga,
+		Clock:       clk,
+		FetchAuthority: func(_ context.Context, _ scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
+			return external.ExternalSnapshot{Ref: ref, State: "active", Roles: []string{"git.writer"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("[%s] external.NewProvider: %v", h.Name, err)
+	}
+	ga.RoleResolvers = []policy.RoleResolver{extProv}
+	extReg, err := scope.NewRegistry(idFn, extProv)
+	if err != nil {
+		t.Fatalf("[%s] scope.NewRegistry(external): %v", h.Name, err)
+	}
+	repoRef := scope.ScopeRef{TenantID: tenantID, Kind: "git.repo", ID: "repo-port-1"}
+	bound, err := extReg.Bind(sysCtx, repoRef)
+	if err != nil {
+		t.Fatalf("[%s] extReg.Bind: %v", h.Name, err)
+	}
+	if err := extReg.Authorize(bound, "ci.repo.read"); err != nil {
+		t.Fatalf("[%s] Authorize(ci.repo.read) from system template: %v", h.Name, err)
+	}
+	if err := extReg.Authorize(bound, "ci.build.trigger"); !errors.Is(err, scope.ErrDenied) {
+		t.Fatalf("[%s] Authorize(ci.build.trigger) tenant deny = %v, want ErrDenied", h.Name, err)
+	}
+	if err := polStore.SetGrant(aliceCtx, policy.Grant{
+		Scope: repoRef, Provider: policy.ProviderRole, ProviderKey: "git.writer",
+		Permission: "ci.build.trigger", Decision: policy.Allow,
+	}); err != nil {
+		t.Fatalf("[%s] SetGrant(instance role override): %v", h.Name, err)
+	}
+	if err := extReg.Authorize(bound, "ci.build.trigger"); err != nil {
+		t.Fatalf("[%s] Authorize(ci.build.trigger) instance override: %v", h.Name, err)
+	}
+	if err := polStore.DeleteRoleTemplate(sysCtx, "", "git.repo", "git.writer"); !errors.Is(err, policy.ErrStaticRole) {
+		t.Fatalf("[%s] DeleteRoleTemplate(static) = %v, want ErrStaticRole", h.Name, err)
+	}
+	if err := polStore.DeleteRoleTemplate(aliceCtx, tenantID, "git.repo", "git.writer"); err != nil {
+		t.Fatalf("[%s] DeleteRoleTemplate(tenant): %v", h.Name, err)
+	}
+	if gs, err := polStore.ListTemplateGrants(aliceCtx, tenantID, "git.repo", "git.writer"); err != nil || len(gs) != 0 {
+		t.Fatalf("[%s] ListTemplateGrants after delete = (%+v, %v)", h.Name, gs, err)
+	}
+
+	// Part B: 4980002 modules/externalcred/database + externalcred.Service.
+	ecStore, err := ecdb.NewStore(h.AuthorityDB, dialect)
+	if err != nil {
+		t.Fatalf("[%s] ecdb.NewStore: %v", h.Name, err)
+	}
+	ecSvc, err := externalcred.NewService(externalcred.Config{
+		Store:     ecStore,
+		Encryptor: enc,
+		Locker:    lock.NewMemory(lock.WithClock(clk)),
+		Clock:     clk,
+	})
+	if err != nil {
+		t.Fatalf("[%s] externalcred.NewService: %v", h.Name, err)
+	}
+	connIn := externalcred.ConnectionInput{
+		TenantID:     tenantID,
+		ConnectionID: "gitea-port",
+		Name:         "Gitea Port",
+		AuthType:     externalcred.AuthTypeOAuth2PKCE,
+		AuthorizeURL: "https://git.example/oauth/authorize",
+		TokenURL:     "https://git.example/oauth/token",
+		APIBaseURL:   "https://git.example/api/v1",
+		ClientID:     "cid-port",
+		ClientSecret: keyring.NewSecretBytes([]byte("port-client-secret")),
+		RedirectURL:  "https://ci.example/cb",
+		Enabled:      true,
+	}
+	createdConn, err := ecSvc.CreateConnection(aliceCtx, connIn)
+	if err != nil || createdConn.Version != 1 {
+		t.Fatalf("[%s] CreateConnection = (%+v, %v)", h.Name, createdConn, err)
+	}
+	fetchedConn, err := ecStore.GetConnection(aliceCtx, tenantID, "gitea-port")
+	if err != nil || fetchedConn.ClientSecretEnc == "" || strings.Contains(fetchedConn.ClientSecretEnc, "port-client-secret") {
+		t.Fatalf("[%s] GetConnection encryption check failed: %+v err=%v", h.Name, fetchedConn, err)
+	}
+	updIn := connIn
+	updIn.ClientSecret = keyring.SecretBytes{}
+	updIn.Name = "Gitea Port Updated"
+	if _, err := ecSvc.UpdateConnection(aliceCtx, updIn, 99); !errors.Is(err, externalcred.ErrConflict) {
+		t.Fatalf("[%s] UpdateConnection stale version = %v, want ErrConflict", h.Name, err)
+	}
+	updatedConn, err := ecSvc.UpdateConnection(aliceCtx, updIn, 1)
+	if err != nil || updatedConn.Version != 2 {
+		t.Fatalf("[%s] UpdateConnection = (%+v, %v)", h.Name, updatedConn, err)
+	}
+	exp := now.Add(time.Hour)
+	if _, err := ecSvc.BindToken(aliceCtx, externalcred.BindTokenInput{
+		TenantID: tenantID, ConnectionID: "gitea-port", Principal: alice,
+		AccessToken:  keyring.NewSecretBytes([]byte("gho_port_v1")),
+		RefreshToken: keyring.NewSecretBytes([]byte("ghr_port_v1")),
+		ExpiresAt:    &exp,
+	}); err != nil {
+		t.Fatalf("[%s] BindToken v1: %v", h.Name, err)
+	}
+	tok2, err := ecSvc.BindToken(aliceCtx, externalcred.BindTokenInput{
+		TenantID: tenantID, ConnectionID: "gitea-port", Principal: alice,
+		AccessToken:  keyring.NewSecretBytes([]byte("gho_port_v2")),
+		RefreshToken: keyring.NewSecretBytes([]byte("ghr_port_v2")),
+		ExpiresAt:    &exp,
+	})
+	if err != nil || tok2.Version != 2 {
+		t.Fatalf("[%s] BindToken v2 = (%+v, %v), want version=2", h.Name, tok2, err)
+	}
+	gotTok, err := ecSvc.AcquireAccessToken(aliceCtx, tenantID, "gitea-port", alice)
+	if err != nil {
+		t.Fatalf("[%s] AcquireAccessToken(gitea-port): %v", h.Name, err)
+	}
+	tokStr := string(gotTok.Token.Bytes())
+	gotTok.Token.Zero()
+	if tokStr != "gho_port_v2" {
+		t.Fatalf("[%s] AcquireAccessToken = %q, want gho_port_v2", h.Name, tokStr)
+	}
+	if err := ecSvc.DeleteConnection(aliceCtx, tenantID, "gitea-port"); !errors.Is(err, externalcred.ErrConflict) {
+		t.Fatalf("[%s] DeleteConnection with active token = %v, want ErrConflict", h.Name, err)
+	}
+	if err := ecSvc.RevokeAccountTokensHook()(aliceCtx, tenantID, alice.ID); err != nil {
+		t.Fatalf("[%s] RevokeAccountTokensHook: %v", h.Name, err)
+	}
+	if _, err := ecSvc.AcquireAccessToken(aliceCtx, tenantID, "gitea-port", alice); !errors.Is(err, externalcred.ErrTokenRevoked) {
+		t.Fatalf("[%s] AcquireAccessToken after revoke = %v, want ErrTokenRevoked", h.Name, err)
+	}
+	if _, err := ecSvc.CreateConnection(aliceCtx, externalcred.ConnectionInput{
+		TenantID:     tenantID,
+		ConnectionID: "bot-port",
+		Name:         "Bot Port",
+		AuthType:     externalcred.AuthTypeMachineToken,
+		APIBaseURL:   "https://git.example/api/v1",
+		ClientSecret: keyring.NewSecretBytes([]byte("bot-pat-port")),
+		Enabled:      true,
+	}); err != nil {
+		t.Fatalf("[%s] CreateConnection(bot-port): %v", h.Name, err)
+	}
+	botTok, err := ecSvc.AcquireAccessToken(aliceCtx, tenantID, "bot-port", alice)
+	if err != nil {
+		t.Fatalf("[%s] AcquireAccessToken(bot-port): %v", h.Name, err)
+	}
+	botStr := string(botTok.Token.Bytes())
+	botTok.Token.Zero()
+	if botStr != "bot-pat-port" {
+		t.Fatalf("[%s] AcquireAccessToken(bot-port) = %q, want bot-pat-port", h.Name, botStr)
+	}
+	if err := ecSvc.DeleteConnection(aliceCtx, tenantID, "bot-port"); err != nil {
+		t.Fatalf("[%s] DeleteConnection(bot-port): %v", h.Name, err)
+	}
 }
 
 func TestV012PostgresRLSExtraction(t *testing.T) {

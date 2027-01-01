@@ -13,6 +13,12 @@ Endpoints:
 - `DELETE /roles/{id}` (`permissions.manage`)
 - `POST /roles/{id}/assignments` (`permissions.manage`)
 - `DELETE /roles/{id}/assignments` (`permissions.manage`)
+- `GET /role-templates/{scope_kind}` (`permissions.read`)
+- `POST /role-templates/{scope_kind}` (`permissions.manage`)
+- `PUT /role-templates/{scope_kind}/{role_id}` (`permissions.manage`)
+- `DELETE /role-templates/{scope_kind}/{role_id}` (`permissions.manage`)
+- `GET /role-templates/{scope_kind}/{role_id}/grants` (`permissions.read`)
+- `PUT /role-templates/{scope_kind}/{role_id}/grants` (`permissions.manage`)
 
 ## Effective permissions
 
